@@ -6,6 +6,10 @@ func windowsProcessExeBaseOS(pid int64) string {
 	return ""
 }
 
+func windowsProcessAUMIDOS(pid int64) string {
+	return ""
+}
+
 func windowsInspectWindowOS(pid, windowID int64) windowsWindowIdentity {
 	return windowsWindowIdentity{
 		Exists:  windowID > 0,
@@ -28,4 +32,8 @@ func windowsForegroundWindowOS() (int, int64, error) {
 
 func windowsIsLingerHostPIDOS(pid int) bool {
 	return false
+}
+
+func windowsEnumerateVisibleWindowsOS() ([]windowsWindowIdentity, error) {
+	return nil, nil
 }

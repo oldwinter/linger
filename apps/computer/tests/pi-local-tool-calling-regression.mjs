@@ -1156,6 +1156,7 @@ export const TOOL_CALLING_REGRESSION_CASES = [
         provider: "localmodels-lib-omlx-qwen",
         id: "localmodels-lib-omlx-qwen/Qwen3.5-9B-oQ4e",
         api: "openai-completions",
+        baseUrl: "http://127.0.0.1:8000/v1",
         contextWindow: 32768,
         maxTokens: 4096,
       };
@@ -1290,10 +1291,26 @@ export const TOOL_CALLING_REGRESSION_CASES = [
         },
       });
       const headerEvent = { headers: { Authorization: "Bearer local" } };
-      oneShotHandlers.get("before_provider_headers")(headerEvent);
+      oneShotHandlers.get("before_provider_headers")(headerEvent, {
+        model: {
+          provider: "localmodels-lib-omlx-qwen",
+          baseUrl: "http://127.0.0.1:8000/v1",
+        },
+      });
       assert.equal(
         headerEvent.headers[OMLX_CACHE_STORE_HEADER],
         OMLX_CACHE_STORE_OFF,
+      );
+      const remoteHeaderEvent = { headers: { Authorization: "Bearer remote" } };
+      oneShotHandlers.get("before_provider_headers")(remoteHeaderEvent, {
+        model: {
+          provider: "omlx",
+          baseUrl: "https://api.example.com/v1",
+        },
+      });
+      assert.equal(
+        remoteHeaderEvent.headers[OMLX_CACHE_STORE_HEADER],
+        undefined,
       );
 
       // 4. Verify oMLX prefix warmup uses standard max_tokens=1 without strata_pin.
@@ -1400,7 +1417,6 @@ export const TOOL_CALLING_REGRESSION_CASES = [
         turnIndex: 0,
         provider: "omlx-server",
         model: "Qwen3.5-9B-oQ4e",
-        strataPinActive: false,
         inputTokens: 600,
         cacheReadTokens: 3400,
         cacheWriteTokens: 0,

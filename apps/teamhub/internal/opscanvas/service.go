@@ -80,7 +80,13 @@ func New(cfg Config) *Service {
 		nowFn,
 	)
 	handoff.SetZonePauseChecker(zones.IsHandoffPausedByZone)
-	return &Service{
+	handoff.SetActiveZonesResolver(zones.ActiveZoneBindingsForHandoff)
+	handoff.SetZoneAttributionValidator(zones.ValidateHandoffZoneAttribution)
+	handoff.SetLegacyPauseEpochChecker(zones.HasStalePausedZoneForLegacyRun)
+	if cfg.Pool != nil {
+		handoff.SetCommittedDispatchLookup(newPostgresCommittedHandoffLookup(cfg.Pool))
+	}
+	svc := &Service{
 		reader:    reader,
 		store:     store,
 		queue:     queue,
@@ -90,6 +96,8 @@ func New(cfg Config) *Service {
 		logger:    logger,
 		now:       nowFn,
 	}
+	handoff.SetEndpointAuthorizer(svc.authorizeHandoffEndpoints)
+	return svc
 }
 
 // SetWakeCallback registers or replaces the callback invoked when a queue-after
@@ -145,7 +153,9 @@ func (s *Service) GetSnapshot(ctx context.Context, scope Scope) (Snapshot, error
 	if err != nil {
 		return Snapshot{}, err
 	}
-	wires, err := s.handoff.ListWiresForAccount(scope)
+	// BuildSnapshotWithWires filters wires against the already-loaded visible
+	// node map, so read account wires once without a second LoadRawState call.
+	wires, err := s.handoff.listWiresForAccountWithVisible(ctx, scope, nil)
 	if err != nil {
 		return Snapshot{}, err
 	}
@@ -190,15 +200,16 @@ func (s *Service) CancelQueueAfter(ctx context.Context, scope Scope, ruleID stri
 	return s.queue.Cancel(ctx, scope, ruleID)
 }
 
-// ListHandoffWires returns all live handoff wires owned by scope.AccountID in scope.TenantID.
-func (s *Service) ListHandoffWires(_ context.Context, scope Scope) ([]HandoffWire, error) {
-	if s == nil || s.handoff == nil {
+// ListHandoffWires returns all live handoff wires owned by scope.AccountID in
+// scope.TenantID whose source and target endpoints remain visible to scope.
+func (s *Service) ListHandoffWires(ctx context.Context, scope Scope) ([]HandoffWire, error) {
+	if s == nil || s.reader == nil || s.handoff == nil {
 		return nil, ErrUnavailable
 	}
 	if err := validateScope(scope); err != nil {
 		return nil, err
 	}
-	return s.handoff.ListWiresForAccount(scope)
+	return s.handoff.ListWiresForAccountContext(ctx, scope)
 }
 
 // CreateHandoffWire validates endpoint visibility, DAG acyclicity across enabled
@@ -275,6 +286,20 @@ func (s *Service) RejectHandoffWireRun(ctx context.Context, scope Scope, wireID,
 	return s.handoff.RejectRun(ctx, scope, wireID, operationID, reason)
 }
 
+// SendBackHandoffWireRun sends a deliverable paused at a node-level you_review
+// gate back to the upstream source step with structured owner revision feedback,
+// enforcing durable send_back_limit (default 3, hard ceiling 5) and tripping
+// the circuit breaker into needs_you_escalated once exhausted.
+func (s *Service) SendBackHandoffWireRun(ctx context.Context, scope Scope, wireID string, input SendBackHandoffInput) (HandoffSendBackResult, error) {
+	if s == nil || s.handoff == nil {
+		return HandoffSendBackResult{}, ErrUnavailable
+	}
+	if err := validateScope(scope); err != nil {
+		return HandoffSendBackResult{}, err
+	}
+	return s.handoff.SendBackRun(ctx, scope, wireID, input)
+}
+
 // TriggerHandoff evaluates all enabled handoff wires matching event inside event.TenantID.
 func (s *Service) TriggerHandoff(ctx context.Context, event HandoffTriggerEvent) ([]HandoffRunReceipt, error) {
 	if s == nil || s.handoff == nil {
@@ -311,9 +336,11 @@ func (s *Service) CreateZone(ctx context.Context, scope Scope, input CreateProje
 	return s.zones.Create(ctx, scope, input, visible)
 }
 
-// UpdateZone atomically updates an active Project Context Zone owned by scope.AccountID.
+// UpdateZone atomically updates an active Project Context Zone owned by
+// scope.AccountID, cancelling attributed pending handoff runs for any removed
+// members before committing and sweeping post-commit without swallowing errors.
 func (s *Service) UpdateZone(ctx context.Context, scope Scope, zoneID string, input UpdateProjectZoneInput) (ProjectZone, error) {
-	if s == nil || s.reader == nil || s.zones == nil {
+	if s == nil || s.reader == nil || s.zones == nil || s.handoff == nil {
 		return ProjectZone{}, ErrUnavailable
 	}
 	if err := validateScope(scope); err != nil {
@@ -323,19 +350,20 @@ func (s *Service) UpdateZone(ctx context.Context, scope Scope, zoneID string, in
 	if err != nil {
 		return ProjectZone{}, err
 	}
-	return s.zones.Update(ctx, scope, zoneID, input, visible)
+	return s.updateZoneWithHandoffRevocation(ctx, scope, zoneID, input, visible)
 }
 
-// DeleteZone deletes a Project Context Zone owned by scope.AccountID and
-// immediately revokes all mounted context slots contributed by that zone.
+// DeleteZone deletes a Project Context Zone owned by scope.AccountID,
+// cancelling attributed pending handoff runs before deleting and sweeping
+// post-commit so cancellation errors never acknowledge a partial delete.
 func (s *Service) DeleteZone(ctx context.Context, scope Scope, zoneID string) (DeleteProjectZoneResult, error) {
-	if s == nil || s.zones == nil {
+	if s == nil || s.zones == nil || s.handoff == nil {
 		return DeleteProjectZoneResult{}, ErrUnavailable
 	}
 	if err := validateScope(scope); err != nil {
 		return DeleteProjectZoneResult{}, err
 	}
-	return s.zones.Delete(ctx, scope, zoneID)
+	return s.deleteZoneWithHandoffRevocation(ctx, scope, zoneID)
 }
 
 // AddZoneMember drags a visible Room or Agent into an active zone and
@@ -354,22 +382,23 @@ func (s *Service) AddZoneMember(ctx context.Context, scope Scope, zoneID string,
 	return s.zones.AddMember(ctx, scope, zoneID, input, visible)
 }
 
-// RemoveZoneMember drags a Room or Agent out of a zone and immediately revokes
-// 100% of context slots contributed by that zone (zero residue).
+// RemoveZoneMember drags a Room or Agent out of a zone, cancelling attributed
+// pending handoff runs for the removed member before committing and sweeping
+// post-commit without swallowing cancellation errors.
 func (s *Service) RemoveZoneMember(ctx context.Context, scope Scope, zoneID string, input ZoneMemberMutationInput) (ZoneMemberMutationResult, error) {
-	if s == nil || s.zones == nil {
+	if s == nil || s.zones == nil || s.handoff == nil {
 		return ZoneMemberMutationResult{}, ErrUnavailable
 	}
 	if err := validateScope(scope); err != nil {
 		return ZoneMemberMutationResult{}, err
 	}
-	return s.zones.RemoveMember(ctx, scope, zoneID, input)
+	return s.removeZoneMemberWithHandoffRevocation(ctx, scope, zoneID, input)
 }
 
-// PauseZone marks an active zone paused, cancels pending queued and
-// awaiting_approval Track B2 handoff wire runs touching the zone, halts future
-// handoff wire dispatches and scheduled routines inside the zone, and preserves
-// currently running downstream executions truthfully.
+// PauseZone marks an active zone paused, cancelling attributed pending queued
+// and awaiting_approval handoff runs before committing pause and sweeping
+// post-commit, halting future dispatches and scheduled routines while
+// preserving currently running downstream executions truthfully.
 func (s *Service) PauseZone(ctx context.Context, scope Scope, zoneID string) (ProjectZonePauseResult, error) {
 	if s == nil || s.zones == nil || s.handoff == nil || s.reader == nil {
 		return ProjectZonePauseResult{}, ErrUnavailable
@@ -377,38 +406,12 @@ func (s *Service) PauseZone(ctx context.Context, scope Scope, zoneID string) (Pr
 	if err := validateScope(scope); err != nil {
 		return ProjectZonePauseResult{}, err
 	}
-	zone, err := s.zones.SetPaused(ctx, scope, zoneID, true)
-	if err != nil {
-		return ProjectZonePauseResult{}, err
-	}
-	matchedWires, cancelledPending, untouchedRunning, err := s.handoff.CancelPendingForZone(
-		ctx,
-		scope,
-		zone.ZoneID,
-		zone.MemberRoomIDs,
-		zone.MemberAgentIDs,
-		func(innerCtx context.Context, target HandoffEndpoint) (int, error) {
-			return s.countLiveRunningForTarget(innerCtx, scope, target)
-		},
-	)
-	if err != nil {
-		return ProjectZonePauseResult{}, err
-	}
-	pausedRoutines := 0
-	if raw, loadErr := s.reader.LoadRawState(ctx, scope, s.now().UTC()); loadErr == nil {
-		pausedRoutines = countEnabledRoutinesInZone(raw.Automations, scope.AccountID, zone.MemberRoomIDs, zone.MemberAgentIDs)
-	}
-	return ProjectZonePauseResult{
-		Zone:                         zone,
-		PausedHandoffWireCount:       matchedWires,
-		CancelledPendingHandoffCount: cancelledPending,
-		PausedRoutineCount:           pausedRoutines,
-		UntouchedRunningCount:        untouchedRunning,
-	}, nil
+	return s.pauseZoneWithHandoffRevocation(ctx, scope, zoneID)
 }
 
-// ResumeZone clears paused state on an active non-archived zone so handoff wires
-// and scheduled routines inside the zone can execute again.
+// ResumeZone sweeps any stale pre-pause pending runs and clears paused state
+// on an active non-archived zone so handoff wires and scheduled routines inside
+// the zone can execute again.
 func (s *Service) ResumeZone(ctx context.Context, scope Scope, zoneID string) (ProjectZoneResumeResult, error) {
 	if s == nil || s.zones == nil || s.handoff == nil || s.reader == nil {
 		return ProjectZoneResumeResult{}, ErrUnavailable
@@ -416,27 +419,11 @@ func (s *Service) ResumeZone(ctx context.Context, scope Scope, zoneID string) (P
 	if err := validateScope(scope); err != nil {
 		return ProjectZoneResumeResult{}, err
 	}
-	zone, err := s.zones.SetPaused(ctx, scope, zoneID, false)
-	if err != nil {
-		return ProjectZoneResumeResult{}, err
-	}
-	resumedWires, err := s.handoff.CountWiresForZone(scope, zone.MemberRoomIDs, zone.MemberAgentIDs)
-	if err != nil {
-		return ProjectZoneResumeResult{}, err
-	}
-	resumedRoutines := 0
-	if raw, loadErr := s.reader.LoadRawState(ctx, scope, s.now().UTC()); loadErr == nil {
-		resumedRoutines = countEnabledRoutinesInZone(raw.Automations, scope.AccountID, zone.MemberRoomIDs, zone.MemberAgentIDs)
-	}
-	return ProjectZoneResumeResult{
-		Zone:                    zone,
-		ResumedHandoffWireCount: resumedWires,
-		ResumedRoutineCount:     resumedRoutines,
-	}, nil
+	return s.resumeZoneWithHandoffSweep(ctx, scope, zoneID)
 }
 
-// ArchiveZone non-destructively archives a zone, immediately revoking 100% of
-// shared context slots and cancelling pending zone handoff runs while
+// ArchiveZone non-destructively archives a zone, cancelling attributed pending
+// zone handoff runs before committing archival and sweeping post-commit while
 // preserving 100% of underlying rooms, messages, agents, work items, and memory.
 func (s *Service) ArchiveZone(ctx context.Context, scope Scope, zoneID string) (ProjectZoneArchiveResult, error) {
 	if s == nil || s.zones == nil || s.handoff == nil {
@@ -445,25 +432,7 @@ func (s *Service) ArchiveZone(ctx context.Context, scope Scope, zoneID string) (
 	if err := validateScope(scope); err != nil {
 		return ProjectZoneArchiveResult{}, err
 	}
-	res, err := s.zones.Archive(ctx, scope, zoneID)
-	if err != nil {
-		return ProjectZoneArchiveResult{}, err
-	}
-	if _, _, _, cancelErr := s.handoff.CancelPendingForZone(
-		ctx,
-		scope,
-		res.Zone.ZoneID,
-		res.Zone.MemberRoomIDs,
-		res.Zone.MemberAgentIDs,
-		nil,
-	); cancelErr != nil {
-		s.logger.WarnContext(ctx, "ops_canvas.archive_zone_cancel_handoffs_failed",
-			"tenant_id", scope.TenantID,
-			"zone_id", res.Zone.ZoneID,
-			"error", cancelErr,
-		)
-	}
-	return res, nil
+	return s.archiveZoneWithHandoffRevocation(ctx, scope, zoneID)
 }
 
 // GetMountedContext inspects live read-only Project Context Zone slots currently
@@ -486,18 +455,31 @@ func (s *Service) GetMountedContext(ctx context.Context, scope Scope, kind ZoneM
 	if !isZoneMemberVisible(visible, kind, targetID) {
 		return MountedContextResult{}, fmt.Errorf("%w: %s:%s", ErrNodeNotFound, kind, targetID)
 	}
-	return s.zones.ResolveMountedContext(ctx, scope.TenantID, scope.AccountID, kind, targetID)
+	return s.zones.ResolveMountedContext(ctx, scope, kind, targetID)
 }
 
 // ResolveMountedZoneContextForAgent resolves live read-only Project Context Zone
-// slots currently mounted on agentActorID inside tenantID for AgentIdentity /
-// runtime prompt assembly. Removing the agent from a zone or archiving/deleting
-// the zone immediately returns 0 slots / 0 bytes for that zone.
-func (s *Service) ResolveMountedZoneContextForAgent(ctx context.Context, tenantID, agentActorID string) ([]MountedContextSlot, error) {
+// slots currently mounted on agentActorID inside tenantID strictly for
+// accountID (for AgentIdentity / runtime prompt assembly). It fails closed
+// whenever tenantID, accountID, or agentActorID is empty so cross-account zones
+// are never mixed on shared Agents. Removing the agent from a zone or
+// archiving/deleting the zone immediately returns 0 slots / 0 bytes for that zone.
+func (s *Service) ResolveMountedZoneContextForAgent(ctx context.Context, tenantID, accountID, agentActorID string) ([]MountedContextSlot, error) {
 	if s == nil || s.zones == nil {
 		return nil, nil
 	}
-	res, err := s.zones.ResolveMountedContext(ctx, tenantID, "", ZoneMemberKindAgent, agentActorID)
+	tenantID = strings.TrimSpace(tenantID)
+	accountID = strings.TrimSpace(accountID)
+	agentActorID = strings.TrimSpace(agentActorID)
+	if tenantID == "" || accountID == "" || agentActorID == "" {
+		return nil, nil
+	}
+	res, err := s.zones.ResolveMountedContext(
+		ctx,
+		Scope{TenantID: tenantID, AccountID: accountID},
+		ZoneMemberKindAgent,
+		agentActorID,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -688,7 +670,7 @@ func (s *Service) OnAgentWorkSettled(ctx context.Context, tenantID, agentActorID
 					if settled.RoomID != "" {
 						targetKeys = append(targetKeys, RoomNodeID(settled.RoomID))
 					}
-					if clearErr := s.handoff.ClearSettledNonSucceededLineage(tenantID, settled.SourceMessageIDs, targetKeys); clearErr != nil {
+					if clearErr := s.handoff.ClearSettledNonSucceededLineage(ctx, tenantID, settled.SourceMessageIDs, targetKeys); clearErr != nil {
 						s.logger.WarnContext(ctx, "ops_canvas.handoff_clear_stale_lineage_failed",
 							"tenant_id", tenantID,
 							"agent_actor_id", agentActorID,
@@ -873,6 +855,42 @@ func (s *Service) loadVisibleState(ctx context.Context, scope Scope) (RawState, 
 func (s *Service) loadVisibleNodes(ctx context.Context, scope Scope) (map[string]Node, error) {
 	_, visible, err := s.loadVisibleState(ctx, scope)
 	return visible, err
+}
+
+func (s *Service) authorizeHandoffEndpoints(
+	ctx context.Context,
+	scope Scope,
+	endpoints []HandoffEndpoint,
+) (map[string]bool, error) {
+	if s == nil || s.reader == nil {
+		return nil, ErrUnavailable
+	}
+	if err := validateScope(scope); err != nil {
+		return nil, err
+	}
+	unique := dedupeHandoffEndpoints(endpoints)
+	if len(unique) == 0 {
+		return map[string]bool{}, nil
+	}
+	if authorizer, ok := s.reader.(EndpointAuthorizer); ok {
+		authMap, err := authorizer.AuthorizeHandoffEndpoints(ctx, scope, unique)
+		if err != nil {
+			return nil, err
+		}
+		if authMap == nil {
+			return map[string]bool{}, nil
+		}
+		return authMap, nil
+	}
+	visible, err := s.loadVisibleNodes(ctx, scope)
+	if err != nil {
+		return nil, err
+	}
+	authorized := make(map[string]bool, len(unique))
+	for _, ep := range unique {
+		authorized[ep.CanonicalNodeID()] = isEndpointAuthorized(visible, ep)
+	}
+	return authorized, nil
 }
 
 func validateScope(scope Scope) error {

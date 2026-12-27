@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -25,17 +26,26 @@ import (
 
 const dateLayout = "2006-01-02"
 
+type editionLockEntry struct {
+	mu   sync.Mutex
+	refs int
+}
+
 // Service owns personal Ideas, Host-Verified Goals, and the Moments editorial
 // edition backed by TeamHub Postgres, Proactive Rules, Pocket Notes, and Wiki.
 type Service struct {
-	pool        *pgxpool.Pool
-	queries     *store.Queries
-	proactive   ProactiveBridge
-	memory      MemoryReader
-	workItems   WorkItemCreator
-	synthesizer Synthesizer
-	logger      *slog.Logger
-	nowFn       func() time.Time
+	pool            *pgxpool.Pool
+	queries         *store.Queries
+	proactive       ProactiveBridge
+	memory          MemoryReader
+	workItems       WorkItemCreator
+	actionHomeMutes ActionHomeMuteReader
+	enqueuer        SynthesisEnqueuer
+	synthesizer     Synthesizer
+	logger          *slog.Logger
+	nowFn           func() time.Time
+	editionLocksMu  sync.Mutex
+	editionLocks    map[string]*editionLockEntry
 }
 
 // NewService creates a Personal Pulse domain service.
@@ -45,13 +55,47 @@ func NewService(pool *pgxpool.Pool, proactiveBridge ProactiveBridge, memory Memo
 		q = store.New(pool)
 	}
 	return &Service{
-		pool:      pool,
-		queries:   q,
-		proactive: proactiveBridge,
-		memory:    memory,
-		workItems: workItems,
-		logger:    logger,
-		nowFn:     func() time.Time { return time.Now().UTC() },
+		pool:         pool,
+		queries:      q,
+		proactive:    proactiveBridge,
+		memory:       memory,
+		workItems:    workItems,
+		logger:       logger,
+		nowFn:        func() time.Time { return time.Now().UTC() },
+		editionLocks: make(map[string]*editionLockEntry),
+	}
+}
+
+func (s *Service) synthesisLogger() *slog.Logger {
+	return s.logger
+}
+
+func editionLockKey(tenantID, ownerActorID, editionDay, locale string) string {
+	return tenantID + "|" + ownerActorID + "|" + editionDay + "|" + locale
+}
+
+func (s *Service) lockEdition(key string) func() {
+	s.editionLocksMu.Lock()
+	if s.editionLocks == nil {
+		s.editionLocks = make(map[string]*editionLockEntry)
+	}
+	entry, ok := s.editionLocks[key]
+	if !ok {
+		entry = &editionLockEntry{}
+		s.editionLocks[key] = entry
+	}
+	entry.refs++
+	s.editionLocksMu.Unlock()
+
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		s.editionLocksMu.Lock()
+		entry.refs--
+		if entry.refs == 0 && s.editionLocks[key] == entry {
+			delete(s.editionLocks, key)
+		}
+		s.editionLocksMu.Unlock()
 	}
 }
 
@@ -59,6 +103,18 @@ func NewService(pool *pgxpool.Pool, proactiveBridge ProactiveBridge, memory Memo
 // Moments editorial digests, and Goal recommendations in the user's locale.
 func (s *Service) SetSynthesizer(synth Synthesizer) {
 	s.synthesizer = synth
+}
+
+// SetActionHomeMuteReader wires Action Home mute preferences so muted
+// categories stay silently suppressed in Personal Pulse as well.
+func (s *Service) SetActionHomeMuteReader(reader ActionHomeMuteReader) {
+	s.actionHomeMutes = reader
+}
+
+// SetSynthesisEnqueuer attaches an async job enqueuer (backed by River in
+// production) for nightly, incremental, and manual-refresh synthesis.
+func (s *Service) SetSynthesisEnqueuer(enqueuer SynthesisEnqueuer) {
+	s.enqueuer = enqueuer
 }
 
 func (s *Service) nowUTC() time.Time {
@@ -151,6 +207,16 @@ func (s *Service) CreateIdea(ctx context.Context, tenantID, ownerActorID string,
 		return Idea{}, err
 	}
 
+	sugCat := strings.TrimSpace(input.SuggestionCategory)
+	if sugCat == "" {
+		sugCat = "manual"
+	}
+	if !validSuggestionCategory(sugCat) {
+		return Idea{}, fmt.Errorf("%w: invalid suggestion_category", ErrInvalidInput)
+	}
+	runPrompt, _ := lifealchemy.ScrubPermanent(input.RunPrompt, 1200)
+	topicSig := computeSemanticTopicSignature(title, nil, nil)
+
 	row, err := s.queries.InsertPersonalIdea(ctx, store.InsertPersonalIdeaParams{
 		ID:                 ids.New("idea"),
 		TenantID:           tenantID,
@@ -166,6 +232,9 @@ func (s *Service) CreateIdea(ctx context.Context, tenantID, ownerActorID string,
 		TagsJson:           tagsJSON,
 		Confidence:         int32(computeIdeaSignalScore(max(1, len(evidence)), 0, 6, false)),
 		Locale:             DetectContentLocale(title, summary, whyNow, firstStep).String(),
+		SuggestionCategory: sugCat,
+		RunPrompt:          runPrompt,
+		TopicSignature:     topicSig,
 	})
 	if err != nil {
 		return Idea{}, err
@@ -174,15 +243,19 @@ func (s *Service) CreateIdea(ctx context.Context, tenantID, ownerActorID string,
 }
 
 type candidateIdea struct {
-	SourceKey          string
-	OriginKind         string
-	Title              string
-	Summary            string
-	WhyNow             string
-	SuggestedFirstStep string
-	Evidence           []EvidenceItem
-	Tags               []string
-	Confidence         int
+	SourceKey          string         `json:"source_key"`
+	OriginKind         string         `json:"origin_kind"`
+	Title              string         `json:"title"`
+	Summary            string         `json:"summary"`
+	WhyNow             string         `json:"why_now"`
+	SuggestedFirstStep string         `json:"suggested_first_step"`
+	Evidence           []EvidenceItem `json:"evidence"`
+	Tags               []string       `json:"tags"`
+	Confidence         int            `json:"confidence"`
+	SuggestionCategory string         `json:"suggestion_category,omitempty"`
+	RunPrompt          string         `json:"run_prompt,omitempty"`
+	TopicSignature     string         `json:"topic_signature,omitempty"`
+	EntityAnchors      []string       `json:"entity_anchors,omitempty"`
 }
 
 // UpdateIdea updates an Idea's status, copy, tags, or last Another Me run room.
@@ -202,6 +275,7 @@ func (s *Service) UpdateIdea(ctx context.Context, tenantID, ownerActorID, ideaID
 		return Idea{}, err
 	}
 	current := ideaFromRow(currentRow)
+	prevStatus := current.Status
 
 	if input.Status != nil {
 		st := strings.TrimSpace(*input.Status)
@@ -232,6 +306,22 @@ func (s *Service) UpdateIdea(ctx context.Context, tenantID, ownerActorID, ideaID
 	if input.LastRunRoomID != nil {
 		current.LastRunRoomID = truncateRunes(strings.TrimSpace(*input.LastRunRoomID), 128)
 	}
+	if input.SuggestionCategory != nil {
+		cat := strings.TrimSpace(*input.SuggestionCategory)
+		if !validSuggestionCategory(cat) {
+			return Idea{}, fmt.Errorf("%w: invalid suggestion_category", ErrInvalidInput)
+		}
+		current.SuggestionCategory = cat
+	}
+	if input.RunPrompt != nil {
+		current.RunPrompt, _ = lifealchemy.ScrubPermanent(*input.RunPrompt, 1200)
+	}
+	if current.SuggestionCategory == "" {
+		current.SuggestionCategory = "manual"
+	}
+	if current.TopicSignature == "" {
+		current.TopicSignature = computeSemanticTopicSignature(current.Title, nil, nil)
+	}
 
 	tagsJSON, err := json.Marshal(current.Tags)
 	if err != nil {
@@ -241,6 +331,7 @@ func (s *Service) UpdateIdea(ctx context.Context, tenantID, ownerActorID, ideaID
 	if current.PromotedGoalID != "" {
 		promotedGoal = pgtype.Text{String: current.PromotedGoalID, Valid: true}
 	}
+	now := s.nowUTC()
 	updated, err := s.queries.UpdatePersonalIdeaByIDForOwner(ctx, store.UpdatePersonalIdeaByIDForOwnerParams{
 		ID:                 ideaID,
 		TenantID:           tenantID,
@@ -253,11 +344,69 @@ func (s *Service) UpdateIdea(ctx context.Context, tenantID, ownerActorID, ideaID
 		TagsJson:           tagsJSON,
 		PromotedGoalID:     promotedGoal,
 		LastRunRoomID:      current.LastRunRoomID,
-		NowAt:              toPGTimestamptz(s.nowUTC()),
+		SuggestionCategory: current.SuggestionCategory,
+		RunPrompt:          current.RunPrompt,
+		TopicSignature:     current.TopicSignature,
+		NowAt:              toPGTimestamptz(now),
 	})
 	if err != nil {
 		return Idea{}, err
 	}
+
+	// Negative feedback loop: dismissing an Idea records a 30-day topic+entity
+	// cooldown in personal_pulse_suppressions; restoring removes it.
+	if current.Status == "dismissed" && prevStatus != "dismissed" {
+		anchors := make([]string, 0, len(current.Evidence))
+		for _, ev := range current.Evidence {
+			if ev.Ref != "" {
+				anchors = appendUniqueString(anchors, ev.Kind+":"+ev.Ref, 12)
+			}
+		}
+		anchorsJSON, mErr := json.Marshal(anchors)
+		if mErr != nil {
+			return Idea{}, mErr
+		}
+		if _, supErr := s.queries.UpsertPersonalPulseSuppression(ctx, store.UpsertPersonalPulseSuppressionParams{
+			ID:              ids.New("psup"),
+			TenantID:        tenantID,
+			OwnerActorID:    ownerActorID,
+			TopicKey:        current.TopicSignature,
+			EntityAnchors:   anchorsJSON,
+			Reason:          "dismissed",
+			ExposureCount:   0,
+			SuppressedUntil: toPGTimestamptz(now.AddDate(0, 0, SuppressionCooldownDays)),
+			NowAt:           toPGTimestamptz(now),
+		}); supErr != nil {
+			if s.logger != nil {
+				s.logger.Warn("personal pulse failed to persist idea dismiss suppression",
+					"tenant_id", tenantID,
+					"owner_actor_id", ownerActorID,
+					"idea_id", ideaID,
+					"topic_key", current.TopicSignature,
+					"error", supErr,
+				)
+			}
+			return Idea{}, supErr
+		}
+	} else if prevStatus == "dismissed" && current.Status != "dismissed" && current.TopicSignature != "" {
+		if delErr := s.queries.DeletePersonalPulseSuppressionByTopic(ctx, store.DeletePersonalPulseSuppressionByTopicParams{
+			TenantID:     tenantID,
+			OwnerActorID: ownerActorID,
+			TopicKey:     current.TopicSignature,
+		}); delErr != nil {
+			if s.logger != nil {
+				s.logger.Warn("personal pulse failed to clear idea dismiss suppression on restore",
+					"tenant_id", tenantID,
+					"owner_actor_id", ownerActorID,
+					"idea_id", ideaID,
+					"topic_key", current.TopicSignature,
+					"error", delErr,
+				)
+			}
+			return Idea{}, delErr
+		}
+	}
+
 	return ideaFromRow(updated), nil
 }
 
@@ -429,6 +578,10 @@ func (s *Service) PromoteIdeaToGoal(ctx context.Context, tenantID, ownerActorID,
 	}
 
 	tagsJSON, _ := json.Marshal(idea.Tags)
+	sugCat := idea.SuggestionCategory
+	if sugCat == "" {
+		sugCat = "manual"
+	}
 	updatedIdeaRow, err := qtx.UpdatePersonalIdeaByIDForOwner(ctx, store.UpdatePersonalIdeaByIDForOwnerParams{
 		ID:                 idea.ID,
 		TenantID:           tenantID,
@@ -441,6 +594,9 @@ func (s *Service) PromoteIdeaToGoal(ctx context.Context, tenantID, ownerActorID,
 		TagsJson:           tagsJSON,
 		PromotedGoalID:     pgtype.Text{String: goalID, Valid: true},
 		LastRunRoomID:      idea.LastRunRoomID,
+		SuggestionCategory: sugCat,
+		RunPrompt:          idea.RunPrompt,
+		TopicSignature:     idea.TopicSignature,
 		NowAt:              toPGTimestamptz(now),
 	})
 	if err != nil {
@@ -488,16 +644,61 @@ func (s *Service) ListGoals(ctx context.Context, tenantID, ownerActorID string, 
 		goals = append(goals, g)
 		samples = append(samples, g.Title, g.Outcome)
 	}
-	locale := ResolveLocale(input.Locale, input.AcceptLanguage, samples...)
+	accountLang := ""
+	if profileRow, pErr := s.queries.GetOwnerPulseMemoryProfile(ctx, store.GetOwnerPulseMemoryProfileParams{
+		TenantID:     tenantID,
+		OwnerActorID: ownerActorID,
+	}); pErr == nil {
+		accountLang = strings.TrimSpace(profileRow.GenerationLanguage)
+	}
+	locale := ResolveLocaleWithAccount(input.Locale, accountLang, input.AcceptLanguage, samples...)
 	hydrated, err := s.hydrateGoals(ctx, s.queries, tenantID, goals, now, locale)
 	if err != nil {
 		return GoalListResult{}, err
 	}
+
+	// Overlay cached LLM coaching nudges (active_goal_nudges) and goal
+	// recommendations from latest persisted edition when available.
+	var cachedRecs []GoalRecommendation
+	cachedMode := ""
+	if latestEd, edErr := s.queries.GetLatestPersonalPulseEditionForOwner(ctx, store.GetLatestPersonalPulseEditionForOwnerParams{
+		TenantID:     tenantID,
+		OwnerActorID: ownerActorID,
+	}); edErr == nil && NormalizeLocale(latestEd.Locale) == locale {
+		var nudges map[string]string
+		if json.Unmarshal(latestEd.ActiveGoalNudgesJson, &nudges) == nil && len(nudges) > 0 {
+			for i := range hydrated {
+				if nudge := strings.TrimSpace(nudges[hydrated[i].ID]); nudge != "" {
+					hydrated[i].NextStepNudge = nudge
+				}
+			}
+		}
+		if !input.Refresh && len(latestEd.GoalRecommendationsJson) > 2 {
+			if json.Unmarshal(latestEd.GoalRecommendationsJson, &cachedRecs) == nil && len(cachedRecs) > 0 {
+				if latestEd.GenerationSource == GenerationSourceLLM {
+					cachedMode = SynthesisModeLLM
+				} else {
+					cachedMode = SynthesisModeDeterministic
+				}
+			}
+		}
+	}
+	for i := range hydrated {
+		if hydrated[i].NextStepNudge == "" && hydrated[i].RecommendedNextStep != "" {
+			hydrated[i].NextStepNudge = hydrated[i].RecommendedNextStep
+		}
+	}
+
 	res := buildGoalListResultFromGoals(hydrated, statusFilter)
-	recs, mode := s.buildGoalRecommendations(ctx, tenantID, ownerActorID, hydrated, locale, input.Refresh, now)
-	res.Recommendations = recs
+	if len(cachedRecs) > 0 {
+		res.Recommendations = cachedRecs
+		res.SynthesisMode = cachedMode
+	} else {
+		recs, mode := s.buildGoalRecommendations(ctx, tenantID, ownerActorID, hydrated, locale, input.Refresh, now)
+		res.Recommendations = recs
+		res.SynthesisMode = mode
+	}
 	res.Locale = locale.String()
-	res.SynthesisMode = mode
 	return res, nil
 }
 
@@ -1130,131 +1331,222 @@ func (s *Service) GetMomentsEdition(ctx context.Context, tenantID, ownerActorID 
 	}
 	refDayStr := refDay.Format(dateLayout)
 	refDayEndUTC := time.Date(refDay.Year(), refDay.Month(), refDay.Day(), 0, 0, 0, 0, time.UTC).Add(24 * time.Hour).Add(-tzOffset)
-	recencyCutoffUTC := now.AddDate(0, 0, -30)
-	pastWindowStartUTC := refDayEndUTC.AddDate(0, 0, -14)
-	withinRefDay := func(ts time.Time) bool {
-		u := ts.UTC()
-		if hasExplicitPastDay {
-			return !u.After(refDayEndUTC) && !u.Before(pastWindowStartUTC)
-		}
-		return !u.Before(recencyCutoffUTC)
-	}
-	withinRefDayUrgent := func(ts time.Time) bool {
-		if hasExplicitPastDay {
-			return !ts.UTC().After(refDayEndUTC)
-		}
-		return true
-	}
+	_ = hasExplicitPastDay
 
 	var lastSeenAt *time.Time
 	var pulseState store.PersonalPulseState
-	hasPulseState := false
 	if stateRow, stateErr := s.queries.GetPersonalPulseState(ctx, store.GetPersonalPulseStateParams{
 		TenantID:     tenantID,
 		OwnerActorID: ownerActorID,
 	}); stateErr == nil {
 		pulseState = stateRow
-		hasPulseState = true
 		if stateRow.LastMomentsSeenAt.Valid {
 			ts := stateRow.LastMomentsSeenAt.Time.UTC()
 			lastSeenAt = &ts
 		}
 	}
 
-	goalRows, err := s.queries.ListPersonalGoalsByOwner(ctx, store.ListPersonalGoalsByOwnerParams{
+	// Resolve owner's authoritative locale early using accounts.generation_language
+	// so cache-first reads hit personal_pulse_editions in <10ms without heavy scans.
+	accountLang := ""
+	if profileRow, pErr := s.queries.GetOwnerPulseMemoryProfile(ctx, store.GetOwnerPulseMemoryProfileParams{
 		TenantID:     tenantID,
 		OwnerActorID: ownerActorID,
-		LimitRows:    MaxGoalsPerOwner,
+	}); pErr == nil {
+		accountLang = strings.TrimSpace(profileRow.GenerationLanguage)
+	}
+	fastLocale := ResolveLocaleWithAccount(input.Locale, accountLang, input.AcceptLanguage)
+
+	// Fast cache-first read path from public.personal_pulse_editions (<10ms, zero LLM wait).
+	cachedRow, cacheErr := s.queries.GetPersonalPulseEdition(ctx, store.GetPersonalPulseEditionParams{
+		TenantID:     tenantID,
+		OwnerActorID: ownerActorID,
+		EditionDay:   toPGDate(refDay),
+		Locale:       fastLocale.String(),
 	})
+	hasCached := cacheErr == nil
+
+	// Manual refresh=true enqueues high-priority async synthesis when River is wired.
+	var generating bool
+	if hasCached {
+		genAt := cachedRow.GeneratedAt.Time.UTC()
+		generating = isSynthesisGenerating(pulseState.SynthesisRequestedAt, &genAt, now)
+	} else {
+		generating = isSynthesisGenerating(pulseState.SynthesisRequestedAt, nil, now)
+	}
+
+	// Warm cache hit: serve persisted edition immediately (<10ms) and enqueue
+	// high-priority async refresh if requested while keeping generating honest.
+	if hasCached && (!input.Refresh || s.enqueuer != nil) {
+		if input.Refresh && s.enqueuer != nil {
+			if enqErr := s.enqueueOwnerSynthesis(ctx, SynthesisJobRequest{
+				TenantID:     tenantID,
+				OwnerActorID: ownerActorID,
+				EditionDay:   refDayStr,
+				Locale:       fastLocale.String(),
+				Force:        true,
+				Reason:       "manual_refresh",
+				HighPriority: true,
+			}, now); enqErr == nil {
+				generating = true
+			} else {
+				generating = false
+			}
+		}
+		return s.projectPersistedEdition(ctx, tenantID, ownerActorID, cachedRow, category, input.IncludeHidden, lastSeenAt, generating, now)
+	}
+
+	// Cold cache miss (or synchronous refresh when no async queue is wired):
+	// assemble Layer 1-3 fallback immediately.
+	fabric, err := s.loadContextFabric(ctx, tenantID, ownerActorID, input.Locale, input.AcceptLanguage, refDay, refDayEndUTC, now)
 	if err != nil {
 		return MomentsEditionResult{}, err
 	}
-	ideaRows, err := s.queries.ListPersonalIdeasByOwner(ctx, store.ListPersonalIdeasByOwnerParams{
-		TenantID:     tenantID,
-		OwnerActorID: ownerActorID,
-		LimitRows:    MaxIdeasQueryLimit,
-	})
-	if err != nil {
-		return MomentsEditionResult{}, err
+	slot := editionSlotForTime(localNow)
+	fallbackBundle, overflow, clusters := s.buildFallbackEditionBundle(fabric, refDayStr, refDayEndUTC, slot, now)
+
+	bundle := fallbackBundle
+	if s.enqueuer != nil {
+		// Frozen immediate async contract: when an async queue is configured,
+		// BOTH normal cold-start AND refresh=true return the instant fallback
+		// immediately with generating=true (if enqueue succeeds) without holding
+		// the HTTP request open for synchronous LLM inference.
+		if pErr := s.persistEditionBundle(ctx, tenantID, ownerActorID, refDay, bundle, now); pErr != nil && s.logger != nil {
+			s.logger.Warn("personal pulse failed to seed cold fallback edition cache",
+				"tenant_id", tenantID,
+				"owner_actor_id", ownerActorID,
+				"edition_day", refDayStr,
+				"locale", fabric.Locale.String(),
+				"error", pErr,
+			)
+		}
+		reason := "cold_start_upgrade"
+		if input.Refresh {
+			reason = "manual_refresh"
+		}
+		if enqErr := s.enqueueOwnerSynthesis(ctx, SynthesisJobRequest{
+			TenantID:     tenantID,
+			OwnerActorID: ownerActorID,
+			EditionDay:   refDayStr,
+			Locale:       fabric.Locale.String(),
+			Force:        input.Refresh,
+			Reason:       reason,
+			HighPriority: input.Refresh,
+		}, now); enqErr == nil {
+			generating = true
+		} else {
+			generating = false
+		}
+	} else if s.synthesizer != nil {
+		// Synchronous synthesis fallback only when no async queue is wired.
+		bundle = synthesizeFullEditionWithLLM(ctx, s.synthesizer, s.logger, fabric, clusters, fallbackBundle, false)
+		overflow = bundle.OverflowMoments
+		if pErr := s.persistEditionBundle(ctx, tenantID, ownerActorID, refDay, bundle, now); pErr != nil && s.logger != nil {
+			s.logger.Warn("personal pulse failed to persist synchronous edition",
+				"tenant_id", tenantID,
+				"owner_actor_id", ownerActorID,
+				"edition_day", refDayStr,
+				"locale", fabric.Locale.String(),
+				"error", pErr,
+			)
+		}
+	} else {
+		if pErr := s.persistEditionBundle(ctx, tenantID, ownerActorID, refDay, bundle, now); pErr != nil && s.logger != nil {
+			s.logger.Warn("personal pulse failed to persist fallback edition",
+				"tenant_id", tenantID,
+				"owner_actor_id", ownerActorID,
+				"edition_day", refDayStr,
+				"locale", fabric.Locale.String(),
+				"error", pErr,
+			)
+		}
 	}
-	workItems, err := s.queries.ListRecentOwnerWorkItemsForPulse(ctx, store.ListRecentOwnerWorkItemsForPulseParams{
-		TenantID:     tenantID,
-		OwnerActorID: ownerActorID,
-		LimitRows:    30,
-	})
-	if err != nil {
-		return MomentsEditionResult{}, err
+
+	s.recordEditionTopicExposures(ctx, tenantID, ownerActorID, bundle.CuratedCards, now)
+
+	metrics := computeMomentsMetrics(fabric, now)
+	focus := buildFocusPrioritiesLocalized(tenantID, fabric.Goals, fabric.WorkItems, fabric.Ideas, now, fabric.Locale)
+	dreamingRules := extractDreamingRuleViews(fabric.RuleBook)
+	curated, hiddenCount, newCount := applyLiveMomentOverlays(bundle.CuratedCards, fabric.FeedbackByKey, category, input.IncludeHidden, lastSeenAt, now)
+	overflowOut, hiddenOverflow, _ := applyLiveMomentOverlays(overflow, fabric.FeedbackByKey, category, input.IncludeHidden, lastSeenAt, now)
+	hiddenCount += hiddenOverflow
+
+	synthMode := SynthesisModeDeterministic
+	if bundle.GenerationSource == GenerationSourceLLM {
+		synthMode = SynthesisModeLLM
 	}
-	feedbackRows, err := s.queries.ListPersonalMomentFeedbackByOwner(ctx, store.ListPersonalMomentFeedbackByOwnerParams{
+
+	return MomentsEditionResult{
+		EditionSlot:      bundle.EditionSlot,
+		ReferenceDay:     refDayStr,
+		GeneratedAt:      bundle.GeneratedAt,
+		Headline:         bundle.Headline,
+		SummaryNarration: bundle.SummaryNarration,
+		Metrics:          metrics,
+		FocusPriorities:  focus,
+		Moments:          curated,
+		OverflowMoments:  overflowOut,
+		CuratedCount:     len(curated),
+		DreamingRules:    dreamingRules,
+		LastSeenAt:       lastSeenAt,
+		HiddenCount:      hiddenCount,
+		NewCount:         newCount,
+		CluesCount:       len(fabric.RuleBook.Clues),
+		Locale:           fabric.Locale.String(),
+		SynthesisMode:    synthMode,
+		GenerationSource: bundle.GenerationSource,
+		Generating:       generating,
+		ModelName:        bundle.ModelName,
+		Highlights:       bundle.Highlights,
+	}, nil
+}
+
+func (s *Service) projectPersistedEdition(
+	ctx context.Context,
+	tenantID, ownerActorID string,
+	row store.PersonalPulseEdition,
+	category string,
+	includeHidden bool,
+	lastSeenAt *time.Time,
+	generating bool,
+	now time.Time,
+) (MomentsEditionResult, error) {
+	var cards []MomentItem
+	if err := json.Unmarshal(row.CardsJson, &cards); err != nil && s.logger != nil {
+		s.logger.Warn("personal pulse failed to decode cached cards_json",
+			"tenant_id", tenantID,
+			"owner_actor_id", ownerActorID,
+			"error", err,
+		)
+	}
+	var overflowCards []MomentItem
+	if len(row.OverflowCardsJson) > 0 {
+		if err := json.Unmarshal(row.OverflowCardsJson, &overflowCards); err != nil && s.logger != nil {
+			s.logger.Warn("personal pulse failed to decode cached overflow_cards_json",
+				"tenant_id", tenantID,
+				"owner_actor_id", ownerActorID,
+				"error", err,
+			)
+		}
+	}
+	var highlights []string
+	if err := json.Unmarshal(row.HighlightsJson, &highlights); err != nil && s.logger != nil {
+		s.logger.Warn("personal pulse failed to decode cached highlights_json",
+			"tenant_id", tenantID,
+			"owner_actor_id", ownerActorID,
+			"error", err,
+		)
+	}
+
+	feedbackByKey := make(map[string]store.ListPersonalMomentFeedbackByOwnerRow)
+	if fbRows, fbErr := s.queries.ListPersonalMomentFeedbackByOwner(ctx, store.ListPersonalMomentFeedbackByOwnerParams{
 		TenantID:     tenantID,
 		OwnerActorID: ownerActorID,
 		LimitRows:    160,
-	})
-	if err != nil {
-		return MomentsEditionResult{}, err
-	}
-	feedbackByKey := make(map[string]store.ListPersonalMomentFeedbackByOwnerRow, len(feedbackRows))
-	for _, fb := range feedbackRows {
-		feedbackByKey[fb.MomentKey] = fb
-	}
-
-	notes, err := s.queries.ListPocketNotesInDateRange(ctx, store.ListPocketNotesInDateRangeParams{
-		TenantID:     tenantID,
-		OwnerActorID: ownerActorID,
-		StartDate:    toPGDate(refDay.AddDate(0, 0, -14)),
-		EndDate:      toPGDate(refDay.AddDate(0, 0, 1)),
-		LimitRows:    6,
-	})
-	if err != nil {
-		return MomentsEditionResult{}, err
-	}
-	meetings, err := s.queries.ListPulseFinalizedMeetingsWithNotesInRange(ctx, store.ListPulseFinalizedMeetingsWithNotesInRangeParams{
-		TenantID:     tenantID,
-		OwnerActorID: ownerActorID,
-		StartAt:      toPGTimestamptz(refDayEndUTC.AddDate(0, 0, -14)),
-		EndAt:        toPGTimestamptz(refDayEndUTC),
-		LimitRows:    6,
-	})
-	if err != nil {
-		return MomentsEditionResult{}, err
-	}
-	undercurrents, err := s.queries.ListLifeUndercurrentsByOwner(ctx, store.ListLifeUndercurrentsByOwnerParams{
-		TenantID:     tenantID,
-		OwnerActorID: ownerActorID,
-		LimitRows:    4,
-	})
-	if err != nil {
-		return MomentsEditionResult{}, err
-	}
-
-	// Additional real local sources (degrade cleanly if unavailable).
-	wikiProposals, propErr := s.queries.ListPendingOwnerWikiProposalsForPulse(ctx, store.ListPendingOwnerWikiProposalsForPulseParams{
-		TenantID:     tenantID,
-		OwnerActorID: ownerActorID,
-		LimitRows:    6,
-	})
-	if propErr != nil && s.logger != nil {
-		s.logger.Warn("moments wiki proposals scan skipped", "error", propErr)
-	}
-	routineRuns, runErr := s.queries.ListRecentOwnerRoutineRunsForPulse(ctx, store.ListRecentOwnerRoutineRunsForPulseParams{
-		TenantID:     tenantID,
-		OwnerActorID: ownerActorID,
-		StartAt:      toPGTimestamptz(refDayEndUTC.AddDate(0, 0, -14)),
-		EndAt:        toPGTimestamptz(refDayEndUTC),
-		LimitRows:    10,
-	})
-	if runErr != nil && s.logger != nil {
-		s.logger.Warn("moments automation runs scan skipped", "error", runErr)
-	}
-	chatMsgs, chatErr := s.queries.ListRecentHumanConversationMessagesForPulse(ctx, store.ListRecentHumanConversationMessagesForPulseParams{
-		TenantID:     tenantID,
-		OwnerActorID: ownerActorID,
-		StartAt:      toPGTimestamptz(refDayEndUTC.AddDate(0, 0, -7)),
-		EndAt:        toPGTimestamptz(refDayEndUTC),
-		LimitRows:    20,
-	})
-	if chatErr != nil && s.logger != nil {
-		s.logger.Warn("moments conversations scan skipped", "error", chatErr)
+	}); fbErr == nil {
+		for _, fb := range fbRows {
+			feedbackByKey[fb.MomentKey] = fb
+		}
 	}
 
 	var ruleBook proactive.RuleBook
@@ -1264,497 +1556,112 @@ func (s *Service) GetMomentsEdition(ctx context.Context, tenantID, ownerActorID 
 		}
 	}
 
+	// Lightweight metrics & focus overlay.
+	locale := ResolveLocale(row.Locale, "")
+	goalRows, _ := s.queries.ListPersonalGoalsByOwner(ctx, store.ListPersonalGoalsByOwnerParams{
+		TenantID:     tenantID,
+		OwnerActorID: ownerActorID,
+		LimitRows:    MaxGoalsPerOwner,
+	})
 	rawGoals := make([]Goal, 0, len(goalRows))
-	sampleTexts := make([]string, 0, 24)
-	for _, row := range goalRows {
-		g := goalFromRow(row)
-		rawGoals = append(rawGoals, g)
-		sampleTexts = append(sampleTexts, g.Title)
+	for _, gr := range goalRows {
+		rawGoals = append(rawGoals, goalFromRow(gr))
 	}
+	goals, _ := s.hydrateGoals(ctx, s.queries, tenantID, rawGoals, now, locale)
+	ideaRows, _ := s.queries.ListPersonalIdeasByOwner(ctx, store.ListPersonalIdeasByOwnerParams{
+		TenantID:     tenantID,
+		OwnerActorID: ownerActorID,
+		LimitRows:    MaxIdeasQueryLimit,
+	})
 	ideas := make([]Idea, 0, len(ideaRows))
-	for _, row := range ideaRows {
-		idea := ideaFromRow(row)
-		ideas = append(ideas, idea)
-		if len(sampleTexts) < 24 {
-			sampleTexts = append(sampleTexts, idea.Title)
-		}
+	for _, ir := range ideaRows {
+		ideas = append(ideas, ideaFromRow(ir))
 	}
-	for _, wi := range workItems {
-		if len(sampleTexts) < 24 {
-			sampleTexts = append(sampleTexts, wi.Title)
-		}
+	workItems, _ := s.queries.ListRecentOwnerWorkItemsForPulse(ctx, store.ListRecentOwnerWorkItemsForPulseParams{
+		TenantID:     tenantID,
+		OwnerActorID: ownerActorID,
+		LimitRows:    30,
+	})
+	miniFabric := &ContextFabric{
+		TenantID:  tenantID,
+		Goals:     goals,
+		Ideas:     ideas,
+		WorkItems: workItems,
+		RuleBook:  ruleBook,
 	}
-	for _, msg := range chatMsgs {
-		if len(sampleTexts) < 24 {
-			sampleTexts = append(sampleTexts, truncateRunes(msg.Body, 100))
-		}
-	}
-	locale := ResolveLocale(input.Locale, input.AcceptLanguage, sampleTexts...)
-	c := pulseCopy(locale)
-
-	goals, err := s.hydrateGoals(ctx, s.queries, tenantID, rawGoals, now, locale)
-	if err != nil {
-		return MomentsEditionResult{}, err
-	}
-
-	metrics := MomentsMetrics{}
-	for _, g := range goals {
-		if g.Status == "active" {
-			metrics.ActiveGoals++
-		}
-		if g.ContractLocked {
-			metrics.LockedContracts++
-		}
-		for _, cp := range g.Checkpoints {
-			if cp.Verified {
-				metrics.VerifiedCheckpoints++
-			}
-		}
-	}
-	for _, idea := range ideas {
-		if idea.Status == "fresh" {
-			metrics.FreshIdeas++
-		}
-	}
-	for _, wi := range workItems {
-		if !withinRefDay(wi.UpdatedAt.Time) {
-			continue
-		}
-		if workItemIsCompleted(wi.State, wi.Resolution.String) {
-			metrics.CompletedWorkItems++
-		}
-	}
-	dreamingRules := make([]DreamingRuleView, 0, MaxDreamingRulesInFeed)
-	for _, r := range ruleBook.Rules {
-		if r.Status == proactive.RuleActive {
-			metrics.ActiveProactiveRule++
-		}
-		if len(dreamingRules) < MaxDreamingRulesInFeed {
-			ts := r.CreatedAt
-			dreamingRules = append(dreamingRules, DreamingRuleView{
-				ID:        r.ID,
-				Text:      r.Text,
-				Status:    r.Status,
-				Source:    r.Source,
-				CreatedAt: &ts,
-			})
-		}
-	}
-
-	// Build Top 3 editorial focus priorities using real urgency & signal fit in user's locale.
+	metrics := computeMomentsMetrics(miniFabric, now)
 	focus := buildFocusPrioritiesLocalized(tenantID, goals, workItems, ideas, now, locale)
 
-	// Assemble Proof-of-Work & reflection moments stream with cross-entity dedup.
-	moments := make([]MomentItem, 0, 40)
-	coveredCompletedWorkIDs := make(map[string]struct{})
-	goalsWithReadyMoment := make(map[string]struct{})
-	goalsWithFailedWorkMoment := make(map[string]struct{})
-
-	// Pre-scan Work Items to know which Goals already get a dedicated work_failed card.
-	for _, wi := range workItems {
-		if wi.GoalID.Valid && wi.GoalID.String != "" && workItemIsFailed(wi.State, wi.Resolution.String, wi.TaskExecutionStatus.String) && withinRefDayUrgent(wi.UpdatedAt.Time) {
-			goalsWithFailedWorkMoment[wi.GoalID.String] = struct{}{}
-		}
+	curated, hiddenCount, newCount := applyLiveMomentOverlays(cards, feedbackByKey, category, includeHidden, lastSeenAt, now)
+	if len(curated) > MaxCuratedMomentsPerEdition {
+		curated = curated[:MaxCuratedMomentsPerEdition]
+	}
+	overflowOut, hiddenOverflow, _ := applyLiveMomentOverlays(overflowCards, feedbackByKey, category, includeHidden, lastSeenAt, now)
+	hiddenCount += hiddenOverflow
+	if overflowOut == nil {
+		overflowOut = []MomentItem{}
 	}
 
-	// A. Goal verified checkpoints, ready-to-verify checkpoints, and drifting/waiting goals.
-	for _, g := range goals {
-		for _, cp := range g.Checkpoints {
-			if cp.Verified {
-				ts := g.UpdatedAt
-				if cp.VerifiedAt != nil {
-					ts = *cp.VerifiedAt
-				}
-				if !withinRefDay(ts) {
-					continue
-				}
-				key := fmt.Sprintf("goal_cp:%s:%s", g.ID, cp.ID)
-				moments = append(moments, MomentItem{
-					Key:         key,
-					Category:    "goal_proof",
-					Kind:        "goal_checkpoint",
-					Title:       truncateRunes(fmt.Sprintf("%s · %s", g.Title, cp.Title), 160),
-					Summary:     firstNonEmpty(cp.EvidenceNote, fmt.Sprintf(c.momentCheckpointVerifiedSummary, g.ContractRevision, g.ProgressPercent)),
-					Timestamp:   ts,
-					SourceLabel: c.sourceGoalContract,
-					SourceRef:   g.ID,
-					GoalID:      g.ID,
-					RoutePath:   fmt.Sprintf("/t/%s/goals?goal=%s", tenantID, g.ID),
-					Proof: &MomentProof{
-						Label:  fmt.Sprintf(c.momentContractRevLabel, g.ContractRevision),
-						Status: "verified",
-						Digest: cp.EvidenceDigest,
-						Detail: cp.EvidenceNote,
-					},
-				})
-			} else if cp.ReadyToVerify && cp.LinkedWorkItem != nil {
-				ts := cp.LinkedWorkItem.UpdatedAt
-				if !withinRefDayUrgent(ts) {
-					continue
-				}
-				coveredCompletedWorkIDs[cp.LinkedWorkItem.ID] = struct{}{}
-				goalsWithReadyMoment[g.ID] = struct{}{}
-				key := fmt.Sprintf("goal_cp_ready:%s:%s", g.ID, cp.ID)
-				moments = append(moments, MomentItem{
-					Key:         key,
-					Category:    "needs_you",
-					Kind:        "checkpoint_ready",
-					Title:       truncateRunes(fmt.Sprintf("%s · %s", g.Title, cp.Title), 160),
-					Summary:     fmt.Sprintf(c.momentCheckpointReadySummary, cp.LinkedWorkItem.Number, cp.LinkedWorkItem.Title),
-					Timestamp:   ts,
-					SourceLabel: c.sourceGoalContract,
-					SourceRef:   g.ID,
-					GoalID:      g.ID,
-					RoutePath:   fmt.Sprintf("/t/%s/goals?goal=%s", tenantID, g.ID),
-					Proof: &MomentProof{
-						Label:  fmt.Sprintf(c.momentCheckpointReadyProofLabel, cp.LinkedWorkItem.Number),
-						Status: "waiting_on_you",
-						Detail: fmt.Sprintf(c.momentCheckpointReadyProofDetail, cp.Title, g.ContractRevision),
-					},
-				})
-			}
-		}
-		if g.Status == "active" && (g.Health == "drifting" || g.Health == "waiting_on_you") && withinRefDayUrgent(g.UpdatedAt) {
-			// Skip duplicate goal_drift when a more specific checkpoint_ready or work_failed card already alerts on this exact reason.
-			if g.HealthReason == "checkpoint_ready_to_verify" {
-				if _, already := goalsWithReadyMoment[g.ID]; already {
-					continue
-				}
-			}
-			if g.HealthReason == "work_item_failed" {
-				if _, already := goalsWithFailedWorkMoment[g.ID]; already {
-					continue
-				}
-			}
-			key := "goal_drift:" + g.ID
-			healthDesc := goalHealthSummaryTextLocalized(g, locale)
-			moments = append(moments, MomentItem{
-				Key:         key,
-				Category:    "needs_you",
-				Kind:        "goal_drift",
-				Title:       truncateRunes(g.Title, 160),
-				Summary:     firstNonEmpty(healthDesc, g.Outcome, c.momentGoalDriftFallback),
-				Timestamp:   g.UpdatedAt,
-				SourceLabel: c.sourceGoals,
-				SourceRef:   g.ID,
-				GoalID:      g.ID,
-				RoutePath:   fmt.Sprintf("/t/%s/goals?goal=%s", tenantID, g.ID),
-				Proof: &MomentProof{
-					Label:  fmt.Sprintf(c.momentPercentComplete, g.ProgressPercent),
-					Status: g.Health,
-					Detail: fmt.Sprintf(c.momentGoalDriftDetail, localizeCadenceWord(locale, g.Cadence), firstNonEmpty(healthDesc, g.HealthReason, g.Health)),
-				},
-			})
-		}
+	synthMode := SynthesisModeDeterministic
+	if row.GenerationSource == GenerationSourceLLM {
+		synthMode = SynthesisModeLLM
 	}
 
-	// B. Work Items (accurately distinguishing completed, failed, dismissed, waiting, running).
-	wiEmitted := 0
-	for _, wi := range workItems {
-		if wiEmitted >= 12 {
+	return MomentsEditionResult{
+		EditionSlot:      row.EditionSlot,
+		ReferenceDay:     row.EditionDay.Time.Format(dateLayout),
+		GeneratedAt:      row.GeneratedAt.Time.UTC(),
+		Headline:         row.Headline,
+		SummaryNarration: row.SummaryNarration,
+		Metrics:          metrics,
+		FocusPriorities:  focus,
+		Moments:          curated,
+		OverflowMoments:  overflowOut,
+		CuratedCount:     len(curated),
+		DreamingRules:    extractDreamingRuleViews(ruleBook),
+		LastSeenAt:       lastSeenAt,
+		HiddenCount:      hiddenCount,
+		NewCount:         newCount,
+		CluesCount:       len(ruleBook.Clues),
+		Locale:           row.Locale,
+		SynthesisMode:    synthMode,
+		GenerationSource: row.GenerationSource,
+		Generating:       generating,
+		ModelName:        row.ModelName,
+		Highlights:       highlights,
+	}, nil
+}
+
+func extractDreamingRuleViews(ruleBook proactive.RuleBook) []DreamingRuleView {
+	out := make([]DreamingRuleView, 0, MaxDreamingRulesInFeed)
+	for _, r := range ruleBook.Rules {
+		if len(out) >= MaxDreamingRulesInFeed {
 			break
 		}
-		if workItemIsDismissedResolution(wi.State, wi.Resolution.String) {
-			continue
-		}
-		titleClean, _ := lifealchemy.ScrubPermanent(wi.Title, 130)
-		descClean, _ := lifealchemy.ScrubPermanent(stripLegacyGoalFooter(wi.Description), 240)
-		if titleClean == "" {
-			continue
-		}
-
-		kind := "work_running"
-		cat := "agent_work"
-		proofStatus := wi.State
-		switch {
-		case workItemIsFailed(wi.State, wi.Resolution.String, wi.TaskExecutionStatus.String):
-			kind = "work_failed"
-			cat = "needs_you"
-			proofStatus = "failed"
-		case workItemIsCompleted(wi.State, wi.Resolution.String):
-			if _, covered := coveredCompletedWorkIDs[wi.ID]; covered {
-				continue
-			}
-			kind = "work_completed"
-			cat = "agent_work"
-			proofStatus = "verified"
-		case wi.TaskExecutionStatus.String == "waiting_for_approval":
-			cat = "needs_you"
-			proofStatus = "waiting_for_approval"
-		case wi.State == "waiting":
-			cat = "needs_you"
-			proofStatus = "waiting"
-		case wi.TaskExecutionStatus.String == "running":
-			proofStatus = "running"
-		}
-
-		if cat == "needs_you" {
-			if !withinRefDayUrgent(wi.UpdatedAt.Time) {
-				continue
-			}
-		} else if !withinRefDay(wi.UpdatedAt.Time) {
-			continue
-		}
-
-		summary := descClean
-		if summary == "" {
-			if wi.WaitReason.Valid && wi.WaitReason.String != "" {
-				summary, _ = lifealchemy.ScrubPermanent(wi.WaitReason.String, 220)
-			} else {
-				summary = fmt.Sprintf(c.momentTaskSummary, wi.Number, localizeStateWord(locale, proofStatus), localizePriorityWord(locale, wi.Priority))
-			}
-		}
-		key := "work_item:" + wi.ID
-		moments = append(moments, MomentItem{
-			Key:         key,
-			Category:    cat,
-			Kind:        kind,
-			Title:       titleClean,
-			Summary:     summary,
-			Timestamp:   wi.UpdatedAt.Time.UTC(),
-			SourceLabel: c.sourceWorkItems,
-			SourceRef:   wi.ID,
-			GoalID:      wi.GoalID.String,
-			RoutePath:   fmt.Sprintf("/t/%s/dashboard/%s", tenantID, wi.ID),
-			Proof: &MomentProof{
-				Label:  fmt.Sprintf(c.momentTaskLabel, wi.Number),
-				Status: proofStatus,
-				Digest: shortHash(wi.ID + ":" + wi.State + ":" + wi.Resolution.String),
-				Detail: fmt.Sprintf(c.momentTaskDetail, localizeStateWord(locale, proofStatus), localizePriorityWord(locale, wi.Priority)),
-			},
-		})
-		wiEmitted++
-	}
-
-	// C. Pending Personal Wiki proposals awaiting owner review.
-	for i, prop := range wikiProposals {
-		if i >= 2 || !withinRefDayUrgent(prop.CreatedAt.Time) {
-			continue
-		}
-		pt, _ := lifealchemy.ScrubPermanent(prop.Title, 120)
-		if pt == "" {
-			continue
-		}
-		pc, _ := lifealchemy.ScrubPermanent(prop.Content, 240)
-		moments = append(moments, MomentItem{
-			Key:         "wiki_proposal:" + prop.ID,
-			Category:    "needs_you",
-			Kind:        "checkpoint_ready",
-			Title:       truncateRunes(fmt.Sprintf(c.momentWikiProposalTitle, pt), 160),
-			Summary:     firstNonEmpty(pc, fmt.Sprintf(c.momentWikiProposalSummary, prop.PageKey)),
-			Timestamp:   prop.CreatedAt.Time.UTC(),
-			SourceLabel: c.sourcePersonalWiki,
-			SourceRef:   prop.ID,
-			RoutePath:   fmt.Sprintf("/t/%s/library/wiki", tenantID),
-			Proof: &MomentProof{
-				Label:  c.momentWikiProposalProofLabel,
-				Status: "waiting_on_you",
-				Detail: fmt.Sprintf(c.momentWikiProposalSummary, prop.PageKey),
-			},
+		ts := r.CreatedAt
+		out = append(out, DreamingRuleView{
+			ID:        r.ID,
+			Text:      r.Text,
+			Status:    r.Status,
+			Source:    r.Source,
+			CreatedAt: &ts,
 		})
 	}
+	return out
+}
 
-	// D. Recent Automation runs (failures -> needs_you, meaningful completions -> agent_work).
-	seenRoutine := make(map[string]struct{})
-	autoEmitted := 0
-	for _, run := range routineRuns {
-		if autoEmitted >= 3 {
-			break
-		}
-		if _, dup := seenRoutine[run.RoutineID]; dup {
-			continue
-		}
-		if !withinRefDay(run.EventAt.Time) {
-			continue
-		}
-		rName, _ := lifealchemy.ScrubPermanent(run.RoutineName, 110)
-		if rName == "" {
-			continue
-		}
-		seenRoutine[run.RoutineID] = struct{}{}
-		route := fmt.Sprintf("/t/%s/rooms/%s/chat", tenantID, run.RoomID)
-		if run.Status == "failed" {
-			errMsg, _ := lifealchemy.ScrubPermanent(firstNonEmpty(run.ErrorMessage, run.Summary), 240)
-			summary := c.momentAutomationFailedFallback
-			if errMsg != "" {
-				summary = fmt.Sprintf(c.momentAutomationFailedSummary, errMsg)
-			}
-			moments = append(moments, MomentItem{
-				Key:         "automation_run:" + run.ID,
-				Category:    "needs_you",
-				Kind:        "work_failed",
-				Title:       truncateRunes(fmt.Sprintf(c.momentAutomationFailedTitle, rName), 160),
-				Summary:     truncateRunes(summary, 480),
-				Timestamp:   run.EventAt.Time.UTC(),
-				SourceLabel: c.sourceAutomations,
-				SourceRef:   run.ID,
-				RoutePath:   route,
-				Proof: &MomentProof{
-					Label:  c.momentAutomationProofFailed,
-					Status: "failed",
-					Detail: errMsg,
-				},
-			})
-		} else {
-			sumClean, _ := lifealchemy.ScrubPermanent(run.Summary, 260)
-			if effectiveTextLength(sumClean) < 10 {
-				continue
-			}
-			moments = append(moments, MomentItem{
-				Key:         "automation_run:" + run.ID,
-				Category:    "agent_work",
-				Kind:        "work_completed",
-				Title:       truncateRunes(fmt.Sprintf(c.momentAutomationSucceededTitle, rName), 160),
-				Summary:     sumClean,
-				Timestamp:   run.EventAt.Time.UTC(),
-				SourceLabel: c.sourceAutomations,
-				SourceRef:   run.ID,
-				RoutePath:   route,
-				Proof: &MomentProof{
-					Label:  c.momentAutomationProofSucceeded,
-					Status: "verified",
-				},
-			})
-		}
-		autoEmitted++
-	}
-
-	// E. High-signal Fresh Ideas sparked locally (top 3 by signal score).
-	ideaLimit := 0
-	for _, idea := range ideas {
-		if idea.Status != "fresh" || ideaLimit >= 3 || !withinRefDay(idea.UpdatedAt) {
-			continue
-		}
-		key := "idea:" + idea.ID
-		moments = append(moments, MomentItem{
-			Key:         key,
-			Category:    "reflections",
-			Kind:        "idea_spark",
-			Title:       truncateRunes(idea.Title, 160),
-			Summary:     firstNonEmpty(idea.WhyNow, idea.Summary),
-			Timestamp:   idea.UpdatedAt,
-			SourceLabel: c.sourceIdeasDesk,
-			SourceRef:   idea.ID,
-			RoutePath:   fmt.Sprintf("/t/%s/ideas", tenantID),
-			Proof: &MomentProof{
-				Label:  fmt.Sprintf(c.momentIdeaFitLabel, idea.Confidence),
-				Status: idea.OriginKind,
-				Detail: idea.SuggestedFirstStep,
-			},
-		})
-		ideaLimit++
-	}
-
-	// F. Meetings & Pocket Notes reflections (using parsed quick_notes & CJK-aware extraction).
-	for i, m := range meetings {
-		if i >= 2 {
-			break
-		}
-		parsed := parseMeetingQuickNotes(m.QuickNotes)
-		mTitle, _ := lifealchemy.ScrubPermanent(firstNonEmpty(m.Title, parsed.Title), 120)
-		if mTitle == "" {
-			mTitle = c.momentMeetingFallbackTitle
-		}
-		mSummary, _ := lifealchemy.ScrubPermanent(parsed.Summary, 280)
-		if mSummary == "" && len(parsed.ActionItems) > 0 {
-			mSummary, _ = lifealchemy.ScrubPermanent(fmt.Sprintf(c.momentMeetingActionPrefix, strings.Join(parsed.ActionItems[:min(2, len(parsed.ActionItems))], " · ")), 280)
-		}
-		moments = append(moments, MomentItem{
-			Key:         "meeting:" + m.ID,
-			Category:    "agent_work",
-			Kind:        "meeting_digest",
-			Title:       mTitle,
-			Summary:     firstNonEmpty(mSummary, c.momentMeetingFallbackSummary),
-			Timestamp:   m.CreatedAt.Time.UTC(),
-			SourceLabel: c.sourceMeetings,
-			SourceRef:   m.ID,
-			RoutePath:   fmt.Sprintf("/t/%s/library/meetings?entry=%s", tenantID, m.ID),
-			Proof: &MomentProof{
-				Label:  c.momentLocalTranscript,
-				Status: "archived",
-			},
-		})
-	}
-	for i, n := range notes {
-		if i >= 2 {
-			break
-		}
-		thoughts := extractMeaningfulPocketThoughts(n.Body, 1)
-		if len(thoughts) == 0 {
-			continue
-		}
-		cleanLine, _ := lifealchemy.ScrubPermanent(thoughts[0], 180)
-		if cleanLine == "" {
-			continue
-		}
-		nd := n.NoteDate.Time.Format(dateLayout)
-		moments = append(moments, MomentItem{
-			Key:         "pocket:" + nd,
-			Category:    "reflections",
-			Kind:        "pocket_reflection",
-			Title:       truncateRunes(fmt.Sprintf(c.momentPocketTitle, nd), 160),
-			Summary:     cleanLine,
-			Timestamp:   n.UpdatedAt.Time.UTC(),
-			SourceLabel: c.sourcePocketNotes,
-			SourceRef:   nd,
-			RoutePath:   fmt.Sprintf("/t/%s/library/day", tenantID),
-			Proof: &MomentProof{
-				Label:  c.momentLocalScratchpad,
-				Status: "recorded",
-			},
-		})
-	}
-
-	// G. High-signal recent Human Conversation highlights (actionable discussions).
-	chatEmitted := 0
-	seenChatRoom := make(map[string]struct{})
-	for _, msg := range chatMsgs {
-		if chatEmitted >= 2 {
-			break
-		}
-		if _, usedRoom := seenChatRoom[msg.RoomID]; usedRoom {
-			continue
-		}
-		thoughts := extractConversationThoughts(msg.Body, 1)
-		if len(thoughts) == 0 {
-			continue
-		}
-		cleanLine, _ := lifealchemy.ScrubPermanent(thoughts[0], 220)
-		if effectiveTextLength(cleanLine) < 12 {
-			continue
-		}
-		// Require actionable intent unless the stream is otherwise quiet.
-		if actionableIntentBoost(cleanLine) < 2 && len(moments) >= 4 {
-			continue
-		}
-		seenChatRoom[msg.RoomID] = struct{}{}
-		roomName := firstNonEmpty(msg.RoomName, c.momentConversationFallbackRoom)
-		moments = append(moments, MomentItem{
-			Key:         "conversation:" + msg.ID,
-			Category:    "reflections",
-			Kind:        "pocket_reflection",
-			Title:       truncateRunes(fmt.Sprintf(c.momentConversationTitle, truncateRunes(roomName, 60)), 160),
-			Summary:     cleanLine,
-			Timestamp:   msg.CreatedAt.Time.UTC(),
-			SourceLabel: c.sourceConversations,
-			SourceRef:   msg.RoomID,
-			RoutePath:   fmt.Sprintf("/t/%s/rooms/%s/chat", tenantID, msg.RoomID),
-			Proof: &MomentProof{
-				Label:  c.momentConversationProofLabel,
-				Status: "recorded",
-			},
-		})
-		chatEmitted++
-	}
-
-	// H. Life Alchemy undercurrents (only once the quiet 14-day window settles).
-	moments = append(moments, buildUndercurrentMomentsLocalized(tenantID, undercurrents, withinRefDay, locale)...)
-
-	// Attach persisted feedback, snooze/mute suppression, read watermark, and priority ranking.
-	filtered := make([]MomentItem, 0, len(moments))
+func applyLiveMomentOverlays(
+	items []MomentItem,
+	feedbackByKey map[string]store.ListPersonalMomentFeedbackByOwnerRow,
+	category string,
+	includeHidden bool,
+	lastSeenAt *time.Time,
+	now time.Time,
+) ([]MomentItem, int, int) {
+	out := make([]MomentItem, 0, len(items))
 	hiddenCount := 0
 	newCount := 0
-	for _, item := range moments {
+	for _, item := range items {
 		if category != "all" && item.Category != category {
 			continue
 		}
@@ -1771,7 +1678,7 @@ func (s *Service) GetMomentsEdition(ctx context.Context, tenantID, ownerActorID 
 		isHidden := item.Muted || isSnoozed
 		if isHidden {
 			hiddenCount++
-			if !input.IncludeHidden {
+			if !includeHidden {
 				continue
 			}
 		}
@@ -1779,127 +1686,9 @@ func (s *Service) GetMomentsEdition(ctx context.Context, tenantID, ownerActorID 
 		if item.IsNew && !isHidden {
 			newCount++
 		}
-		item.PriorityScore = scoreMomentItem(item, now)
-		filtered = append(filtered, item)
+		out = append(out, item)
 	}
-	sort.SliceStable(filtered, func(i, j int) bool {
-		if filtered[i].PriorityScore != filtered[j].PriorityScore {
-			return filtered[i].PriorityScore > filtered[j].PriorityScore
-		}
-		if filtered[i].Timestamp.Equal(filtered[j].Timestamp) {
-			return filtered[i].Key < filtered[j].Key
-		}
-		return filtered[i].Timestamp.After(filtered[j].Timestamp)
-	})
-	// Deduplicate near-identical Moments within the same category keeping highest-priority item.
-	deduped := make([]MomentItem, 0, len(filtered))
-	seenByCat := make(map[string]map[string]struct{})
-	for _, item := range filtered {
-		topicKey := stableTopicHash(item.Title)
-		catSet := seenByCat[item.Category]
-		if catSet == nil {
-			catSet = make(map[string]struct{})
-			seenByCat[item.Category] = catSet
-		}
-		if _, dup := catSet[topicKey]; dup && item.Category == "reflections" {
-			continue
-		}
-		catSet[topicKey] = struct{}{}
-		deduped = append(deduped, item)
-		if len(deduped) >= MaxMomentsPerEdition {
-			break
-		}
-	}
-	filtered = deduped
-
-	slot := editionSlotForTime(localNow)
-	headline := buildEditionHeadlineLocalized(slot, metrics, filtered, locale)
-	narration := buildEditionNarrationLocalized(slot, metrics, focus, filtered, locale)
-	highlights := buildEditionHighlightsLocalized(goals, ideas, filtered, locale)
-	synthesisMode := SynthesisModeDeterministic
-
-	// Locale-aware editorial synthesis cache + optional LLM synthesis.
-	fingerprint := computeMomentsFingerprint(slot, metrics, focus, filtered)
-	usedCached := false
-	if !input.Refresh && hasPulseState && len(pulseState.MomentsSynthesisJson) > 2 {
-		var cached momentsSynthesisCache
-		if json.Unmarshal(pulseState.MomentsSynthesisJson, &cached) == nil &&
-			cached.ReferenceDay == refDayStr &&
-			cached.Locale == locale.String() &&
-			cached.Fingerprint == fingerprint &&
-			cached.Headline != "" &&
-			cached.SummaryNarration != "" &&
-			OutputMatchesLocale(locale, cached.Headline, cached.SummaryNarration) {
-			headline = cached.Headline
-			narration = cached.SummaryNarration
-			if len(cached.Highlights) > 0 {
-				highlights = cached.Highlights
-			}
-			if cached.SynthesisMode != "" {
-				synthesisMode = cached.SynthesisMode
-			}
-			usedCached = true
-		}
-	}
-	if !usedCached && s.synthesizer != nil && (len(focus) > 0 || len(filtered) > 0) {
-		if llmHeadline, llmNarration, llmHighlights, ok := refineMomentsEditorialWithLLM(
-			ctx, s.synthesizer, tenantID, ownerActorID, locale, slot, metrics, focus, filtered, input.Refresh,
-		); ok {
-			headline = llmHeadline
-			narration = llmNarration
-			if len(llmHighlights) > 0 {
-				highlights = llmHighlights
-			}
-			synthesisMode = SynthesisModeLLM
-			cacheBlob, marshalErr := json.Marshal(momentsSynthesisCache{
-				ReferenceDay:     refDayStr,
-				Locale:           locale.String(),
-				Fingerprint:      fingerprint,
-				Headline:         headline,
-				SummaryNarration: narration,
-				Highlights:       highlights,
-				SynthesisMode:    synthesisMode,
-				GeneratedAt:      now.Format(time.RFC3339),
-			})
-			if marshalErr == nil {
-				_ = s.queries.UpsertPersonalPulseMomentsSynthesis(ctx, store.UpsertPersonalPulseMomentsSynthesisParams{
-					TenantID:             tenantID,
-					OwnerActorID:         ownerActorID,
-					Locale:               locale.String(),
-					MomentsSynthesisJson: cacheBlob,
-					NowAt:                toPGTimestamptz(now),
-				})
-			}
-		} else if hasPulseState && pulseState.LastMomentsLocale != locale.String() {
-			// Clear stale-locale cached synthesis so locale switches never stick to old English text.
-			_ = s.queries.UpsertPersonalPulseMomentsSynthesis(ctx, store.UpsertPersonalPulseMomentsSynthesisParams{
-				TenantID:             tenantID,
-				OwnerActorID:         ownerActorID,
-				Locale:               locale.String(),
-				MomentsSynthesisJson: []byte("{}"),
-				NowAt:                toPGTimestamptz(now),
-			})
-		}
-	}
-
-	return MomentsEditionResult{
-		EditionSlot:      slot,
-		ReferenceDay:     refDayStr,
-		GeneratedAt:      now,
-		Headline:         headline,
-		SummaryNarration: narration,
-		Metrics:          metrics,
-		FocusPriorities:  focus,
-		Moments:          filtered,
-		DreamingRules:    dreamingRules,
-		LastSeenAt:       lastSeenAt,
-		HiddenCount:      hiddenCount,
-		NewCount:         newCount,
-		CluesCount:       len(ruleBook.Clues),
-		Locale:           locale.String(),
-		SynthesisMode:    synthesisMode,
-		Highlights:       highlights,
-	}, nil
+	return out, hiddenCount, newCount
 }
 
 // MarkMomentsSeen advances the owner's Moments read watermark to now so future
@@ -2082,6 +1871,63 @@ func (s *Service) RecordMomentFeedback(ctx context.Context, tenantID, ownerActor
 	})
 	if err != nil {
 		return RecordMomentFeedbackResult{}, err
+	}
+
+	// Wire negative/positive feedback into the topic suppression ledger so
+	// stay_silent imposes a 30-day topic+entity cooldown while positive
+	// engagement clears any exposure fatigue suppression. Propagate DB errors
+	// honestly rather than claiming success when suppression persistence fails.
+	topicSig := strings.TrimSpace(input.TopicSignature)
+	if topicSig == "" {
+		topicSig = computeSemanticTopicSignature(subject, input.EntityAnchors, nil)
+	}
+	if action == "stay_silent" && topicSig != "" {
+		anchorsJSON, mErr := json.Marshal(input.EntityAnchors)
+		if mErr != nil {
+			return RecordMomentFeedbackResult{}, mErr
+		}
+		if len(anchorsJSON) == 0 || string(anchorsJSON) == "null" {
+			anchorsJSON = []byte("[]")
+		}
+		if _, supErr := s.queries.UpsertPersonalPulseSuppression(ctx, store.UpsertPersonalPulseSuppressionParams{
+			ID:              ids.New("psup"),
+			TenantID:        tenantID,
+			OwnerActorID:    ownerActorID,
+			TopicKey:        topicSig,
+			EntityAnchors:   anchorsJSON,
+			Reason:          "muted",
+			ExposureCount:   0,
+			SuppressedUntil: toPGTimestamptz(now.AddDate(0, 0, SuppressionCooldownDays)),
+			NowAt:           toPGTimestamptz(now),
+		}); supErr != nil {
+			if s.logger != nil {
+				s.logger.Warn("personal pulse failed to persist stay_silent suppression",
+					"tenant_id", tenantID,
+					"owner_actor_id", ownerActorID,
+					"moment_key", momentKey,
+					"topic_key", topicSig,
+					"error", supErr,
+				)
+			}
+			return RecordMomentFeedbackResult{}, supErr
+		}
+	} else if (action == "tell_sooner" || action == "keep_note") && topicSig != "" {
+		if delErr := s.queries.DeletePersonalPulseSuppressionByTopic(ctx, store.DeletePersonalPulseSuppressionByTopicParams{
+			TenantID:     tenantID,
+			OwnerActorID: ownerActorID,
+			TopicKey:     topicSig,
+		}); delErr != nil {
+			if s.logger != nil {
+				s.logger.Warn("personal pulse failed to clear suppression after positive feedback",
+					"tenant_id", tenantID,
+					"owner_actor_id", ownerActorID,
+					"moment_key", momentKey,
+					"topic_key", topicSig,
+					"error", delErr,
+				)
+			}
+			return RecordMomentFeedbackResult{}, delErr
+		}
 	}
 
 	var outSnoozed *time.Time
@@ -2286,6 +2132,9 @@ func ideaFromRow(row store.PersonalIdea) Idea {
 		PromotedGoalID:     row.PromotedGoalID.String,
 		LastRunRoomID:      row.LastRunRoomID,
 		Locale:             row.Locale,
+		SuggestionCategory: row.SuggestionCategory,
+		RunPrompt:          row.RunPrompt,
+		TopicSignature:     row.TopicSignature,
 		CreatedAt:          row.CreatedAt.Time.UTC(),
 		UpdatedAt:          row.UpdatedAt.Time.UTC(),
 	}
@@ -2495,7 +2344,7 @@ func buildFocusPrioritiesLocalized(tenantID string, goals []Goal, workItems []st
 		} else {
 			sub = fmt.Sprintf(c.focusGoalSubtitle, g.ProgressPercent, localizeCadenceWord(locale, g.Cadence))
 			if g.ContractLocked {
-				sub = fmt.Sprintf(c.focusGoalLockedSubtitle, g.ContractRevision, sub)
+				sub = fmt.Sprintf(c.focusGoalLockedSubtitle, sub)
 			}
 		}
 		out = append(out, FocusPriority{
@@ -2562,7 +2411,7 @@ func buildFocusPrioritiesLocalized(tenantID string, goals []Goal, workItems []st
 		}
 		sub := firstNonEmpty(idea.WhyNow, idea.Summary)
 		if idea.SourceKey != "" && NormalizeLocale(idea.Locale) != locale && !OutputMatchesLocale(locale, sub) {
-			sub = fmt.Sprintf(c.momentIdeaFitLabel, idea.Confidence)
+			sub = c.momentIdeaFitLabel
 		}
 		out = append(out, FocusPriority{
 			Rank:        len(out) + 1,
@@ -2652,24 +2501,45 @@ func buildEditionHeadlineLocalized(slot string, m MomentsMetrics, moments []Mome
 
 func buildEditionNarrationLocalized(slot string, m MomentsMetrics, focus []FocusPriority, moments []MomentItem, locale Locale) string {
 	c := pulseCopy(locale)
-	slotWord := localizeEditionSlotWord(locale, slot)
-	parts := []string{
-		fmt.Sprintf(c.narrationLead, slotWord, m.ActiveGoals, m.LockedContracts, m.FreshIdeas, m.ActiveProactiveRule),
+	greeting := localizeGreetingWord(locale, slot)
+	if len(moments) == 0 && len(focus) == 0 && m.ActiveGoals == 0 {
+		return fmt.Sprintf(c.narrationQuiet, greeting)
 	}
+	titles := make([]string, 0, 2)
+	for _, item := range moments {
+		if t := strings.TrimSpace(item.Title); t != "" {
+			titles = append(titles, truncateRunes(t, 44))
+			if len(titles) >= 2 {
+				break
+			}
+		}
+	}
+	for _, f := range focus {
+		if len(titles) >= 2 {
+			break
+		}
+		if t := strings.TrimSpace(f.Title); t != "" {
+			titles = appendUniqueString(titles, truncateRunes(t, 44), 2)
+		}
+	}
+	var lead string
+	switch len(titles) {
+	case 2:
+		lead = fmt.Sprintf(c.narrationWarmWithTwo, greeting, titles[0], titles[1])
+	case 1:
+		lead = fmt.Sprintf(c.narrationWarmSingle, greeting, titles[0])
+	default:
+		lead = fmt.Sprintf(c.narrationWarmToday, greeting, max(1, m.ActiveGoals))
+	}
+	parts := []string{lead}
 	needsYouCount := 0
 	for _, item := range moments {
 		if item.Category == "needs_you" {
 			needsYouCount++
 		}
 	}
-	if needsYouCount > 0 {
+	if needsYouCount > 0 && len(titles) == 0 {
 		parts = append(parts, fmt.Sprintf(c.narrationNeedsYou, needsYouCount))
-	}
-	if len(focus) > 0 {
-		parts = append(parts, fmt.Sprintf(c.narrationTopFocus, focus[0].Title))
-	}
-	if len(moments) > 0 {
-		parts = append(parts, fmt.Sprintf(c.narrationLatestMoment, moments[0].Title))
 	}
 	sep := " "
 	if locale.IsChinese() {
@@ -2708,7 +2578,7 @@ func buildEditionHighlightsLocalized(goals []Goal, ideas []Idea, moments []Momen
 			break
 		}
 		if idea.Status == "fresh" {
-			out = append(out, truncateRunes(fmt.Sprintf(c.highlightTopSpark, truncateRunes(idea.Title, 60), idea.Confidence), 240))
+			out = append(out, truncateRunes(fmt.Sprintf(c.highlightTopSpark, truncateRunes(idea.Title, 60)), 240))
 			break
 		}
 	}

@@ -3,8 +3,6 @@ package localmodels
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
@@ -21,10 +20,12 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/kitpolicy"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/redact"
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
 	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
@@ -64,16 +65,16 @@ const (
 
 // Options configures a Library.
 type Options struct {
+	// StateDirectory locates the managed Pi profile even without a local
+	// installation (for example with pluggable backends or remote Kit models).
+	// When empty, Tool.StateDirectory is used.
+	StateDirectory string
 	// Tool is nil on a Computer the installer gave no localmodels tool.
 	Tool *Tool
 	// ToolHandle provides an atomic swappable tool handle shared across
 	// Library, ModelSource, SpeechLibrary, and TtsLibrary. When nil, New wraps
 	// Tool in a fresh ToolHandle.
 	ToolHandle *ToolHandle
-	// StateDirectory holds managed Pi profiles when operating with pluggable
-	// backends and without a legacy localmodels Tool. When empty, Tool.StateDirectory
-	// is used.
-	StateDirectory string
 	// Backends lists optional pluggable local inference backends (such as oMLX)
 	// whose snapshots and capabilities merge into the Library alongside or
 	// independently of the legacy external localmodels Tool.
@@ -82,9 +83,6 @@ type Options struct {
 	Environment map[string]string
 	// JobDirectory holds the output file of each running download or load.
 	JobDirectory string
-	// ProbeCacheDirectory holds concurrency-probes.json. When empty, New falls
-	// back to filepath.Dir(JobDirectory), then Tool.StateDirectory.
-	ProbeCacheDirectory string
 	// Publish receives every new snapshot, in order. It is called only from
 	// Act and Refresh and the jobs they start.
 	Publish func(wire.LocalModelsSnapshot)
@@ -104,7 +102,7 @@ type Options struct {
 	ActionTimeout    time.Duration
 	// EnsureLoadTimeout bounds EnsureLoaded's wait for one model.
 	EnsureLoadTimeout time.Duration
-	// WarmupPrefix runs post-load static prefix warm-up for loaded PolyStrata models.
+	// WarmupPrefix runs post-load static prefix warm-up for models with a Kit plan.
 	WarmupPrefix func(ctx context.Context, target PrefixWarmupTarget) (bool, error)
 	// WarmupOMLXPrefix runs post-load static prefix warm-up for loaded oMLX models.
 	WarmupOMLXPrefix func(ctx context.Context, target PrefixWarmupTarget) (bool, error)
@@ -136,27 +134,16 @@ type Options struct {
 	Now func() time.Time
 }
 
-// Library runs the localmodels tool for one Computer.
-//
-// Acknowledgement: an action is refused when the tool refuses it, and the
-// tool validates every precondition before it starts work. A download or
-// load therefore runs as a child process whose first event line decides the
-// answer: a progress or result line means the tool passed validation and
-// recorded its job (accepted); an error line before any progress is the
-// refusal, with the tool's code and structured fields; an exit without any
-// event is TOOL_FAILED. unload, remove and cancel are answered when the tool
-// finishes. When the command's expiry passes before the tool decides, the
-// Library gives no answer (the requester reports the action as unconfirmed)
-// and the outcome reaches the owner only through snapshots.
-//
-// Jobs outlive the Daemon: the child runs in its own process group and
-// writes to a file, not a pipe, so a Daemon restart neither signals it nor
-// breaks its output. A restarted Daemon trusts `library status`, which
-// reads the job records localmodels keeps on disk, and polls it while a job
-// it did not start is running.
+// Library publishes the Kit catalog and job events for one Computer.
+// The first progress or result event accepts a download or load. An earlier
+// error is a refusal. An expired UI deadline stops the answer, not the job.
+// Kit workers survive the Daemon. On restart, reconcile their state through
+// catalog snapshots until the live work finishes.
 type Library struct {
+	stateDirectory           string
+	remoteChecks             map[string]chan struct{}
+	remote                   map[string]*remoteLoad
 	toolHandle               *ToolHandle
-	stateDir                 string
 	backends                 []LocalModelBackend
 	environment              map[string]string
 	jobDirectory             string
@@ -180,8 +167,8 @@ type Library struct {
 	stop                     context.CancelFunc
 
 	// refreshMu serializes status reads so an older read never replaces a
-	// newer one.
-	refreshMu sync.Mutex
+	// newer one, while allowing context-bound callers to abort waiting.
+	refreshMu refreshMutex
 	// publishMu orders updates of current with their Publish calls.
 	publishMu sync.Mutex
 	// wg counts the goroutines Close waits for. Every Add happens under mu
@@ -209,19 +196,15 @@ type Library struct {
 	// status read (catalogKey); nil before the first one.
 	catalog *string
 	// unreadable is whether the last status read failed.
-	unreadable         bool
-	jobs               map[string]*job
-	cancelledDownloads map[string]bool
-	downloadTracker    *downloadProgressTracker
-	probes             map[string]*activeProbe
-	probeUnknown       map[string]probeTarget
-	probeDriftAttempts map[string]probeDriftState
-	polySlots          map[string]polySlotResult
-	// polySlotGenerations fences in-flight slot lookups against lifecycle changes.
-	polySlotGenerations          map[string]uint64
+	unreadable                   bool
+	jobs                         map[string]*job
+	cancelledDownloads           map[string]bool
+	downloadTracker              *downloadProgressTracker
+	probes                       map[string]*activeProbe
+	probeAttempts                map[string]probeTarget
+	runtimeByModel               map[string]runtimeObservation
 	engineTelemetryAuthBackoff   map[string]engineAuthBackoffEntry
 	engineTelemetryPreferredAuth map[string]enginePreferredAuthEntry
-	prober                       *concurrencyProber
 	warmupPrefix                 func(ctx context.Context, target PrefixWarmupTarget) (bool, error)
 	warmupOMLXPrefix             func(ctx context.Context, target PrefixWarmupTarget) (bool, error)
 	beforeModelTeardown          func()
@@ -267,6 +250,12 @@ type Library struct {
 	activity map[string]*modelActivity
 	// piInstances keeps a stable identity for each continuous model load.
 	piInstances map[string]*PiModelInstance
+	// kitGate protects child startup, shutdown and legacy pipe I/O. HTTP calls run outside it.
+	kitGate         chan struct{}
+	kitProcess      *kitProcess
+	activeKitCalls  int  // guarded by mu
+	kitStopDeferred bool // guarded by mu
+	kitSyncPending  bool // guarded by mu
 	// unloading tracks per-model reference-counted unload reservations so
 	// concurrent unloads, load --unload, resets, and lease acquisition share
 	// one atomic barrier under mu. unloadEpoch and unloadConfirmedEpoch track
@@ -298,14 +287,10 @@ type Library struct {
 	// runtime-index.json keyed by model ID so warm-cache health probes honor
 	// custom health paths without extra disk I/O.
 	healthURLs map[string]cachedHealthEndpoint
-	// diskEngines caches normalized serving engine names keyed by canonical
+	// diskEngines caches Kit serving hints keyed by canonical
 	// local Pi model selector for disk-synced models before a Python status
 	// snapshot populates current.
-	diskEngines map[string]string
-	// thinkingControls caches probed thinking-control modes keyed by
-	// "<normalizedBaseURL>|<servedModel>" so disk fast-path checks never hit
-	// the network on the user message -> provider_ready critical path.
-	thinkingControls map[string]string
+	diskEngines map[string]piServingHints
 	// settleOnce starts the one installer lock probe; settledCh closes when
 	// it ends.
 	settleOnce sync.Once
@@ -318,6 +303,7 @@ type Library struct {
 	lastRefreshAt      time.Time
 	installerLockWait  time.Duration
 	installerLockRetry time.Duration
+	kitSetupRunning    bool
 	// bgRefreshRunning and bgRefreshPending (guarded by mu) coalesce async
 	// background Refresh calls triggered by zero-Python fast paths while
 	// ensuring any invalidation arriving mid-refresh triggers one trailing
@@ -383,6 +369,7 @@ type modelActivity struct {
 
 type job struct {
 	action       Action
+	cancelled    atomic.Bool
 	autoRestart  bool
 	ensureOrigin bool
 	autoHandle   *crashAutoRestartJobHandle
@@ -419,7 +406,8 @@ func New(options Options) *Library {
 	}
 	initialTool := handle.Current()
 	library := &Library{
-		toolHandle: handle, stateDir: strings.TrimSpace(options.StateDirectory), backends: backends, environment: options.Environment, jobDirectory: options.JobDirectory,
+		stateDirectory: strings.TrimSpace(options.StateDirectory), remote: make(map[string]*remoteLoad), remoteChecks: make(map[string]chan struct{}),
+		toolHandle: handle, backends: backends, environment: options.Environment, jobDirectory: options.JobDirectory,
 		publish: options.Publish, runtimeChanged: options.RuntimeChanged, catalogChanged: options.CatalogChanged,
 		onModelUnloaded:  options.OnModelUnloaded,
 		progressInterval: options.ProgressInterval, statusTimeout: options.StatusTimeout, actionTimeout: options.ActionTimeout,
@@ -434,25 +422,24 @@ func New(options Options) *Library {
 		hostMetalWorkingSetBytes:  options.HostMetalWorkingSetBytes,
 		managedPiRoots:            options.ManagedPiRoots,
 		withPiSettingsSync:        options.WithPiSettingsSync,
-		now:                       nowFunc, healthCheck: gatewayAnswers, ctx: ctx, stop: stop, jobs: make(map[string]*job), downloadTracker: newDownloadProgressTracker(defaultDownloadStallGrace), probes: make(map[string]*activeProbe), probeUnknown: make(map[string]probeTarget), probeDriftAttempts: make(map[string]probeDriftState),
-		polySlots:           make(map[string]polySlotResult),
-		polySlotGenerations: make(map[string]uint64),
-		prefixWarmups:       make(map[string]*activePrefixWarmup), prefixWarmupInFlight: make(map[string][]<-chan struct{}), prefixWarmed: make(map[string]prefixWarmupFingerprint), prefixWarmupRetries: make(map[string]prefixWarmupRetryState),
-		causes:            make(map[string]*wire.LocalModelError),
-		installerLockWait: defaultInstallerLockWait, installerLockRetry: defaultInstallerLockRetry, settledCh: make(chan struct{}),
+		now:                       nowFunc, healthCheck: gatewayAnswers, ctx: ctx, stop: stop, jobs: make(map[string]*job), downloadTracker: newDownloadProgressTracker(defaultDownloadStallGrace), probes: make(map[string]*activeProbe), probeAttempts: make(map[string]probeTarget),
+		prefixWarmups: make(map[string]*activePrefixWarmup), prefixWarmupInFlight: make(map[string][]<-chan struct{}), prefixWarmed: make(map[string]prefixWarmupFingerprint),
+		prefixWarmupRetries: make(map[string]prefixWarmupRetryState),
+		causes:              make(map[string]*wire.LocalModelError),
+		installerLockWait:   defaultInstallerLockWait, installerLockRetry: defaultInstallerLockRetry, settledCh: make(chan struct{}),
 		changed: make(chan struct{}), leaseChanged: make(chan struct{}), idlePreempt: make(map[string][]*idleWarmupHandle), jobEnded: make(map[string]uint64), ensures: make(map[string]*ensureLoad),
 		activity: make(map[string]*modelActivity), unloading: make(map[string]int),
 		unloadEpoch:            make(map[string]uint64),
 		unloadConfirmedEpoch:   make(map[string]uint64),
 		loadCommitEpoch:        make(map[string]uint64),
 		piInstances:            make(map[string]*PiModelInstance),
+		kitGate:                make(chan struct{}, 1),
 		pendingEngineUpgrades:  make(map[string]pendingEngineUpgrade),
 		engineUpgrades:         make(map[string]*engineUpgradeOverlay),
 		engineUpgradeNotices:   make(map[string]*engineUpgradeNotice),
 		activeUpgradeModels:    make(map[string]int),
 		healthURLs:             make(map[string]cachedHealthEndpoint),
-		diskEngines:            make(map[string]string),
-		thinkingControls:       make(map[string]string),
+		diskEngines:            make(map[string]piServingHints),
 		bgRefreshDelay:         250 * time.Millisecond,
 		launchCtx:              launchCtx,
 		launchCancel:           launchCancel,
@@ -469,20 +456,6 @@ func New(options Options) *Library {
 		if omlxBackend, ok := backend.(*OMLXBackend); ok {
 			omlxBackend.setRestartFenceHook(library.FenceCrashAutoRestartsForTuning)
 		}
-	}
-	probeCacheDir := options.ProbeCacheDirectory
-	if probeCacheDir == "" && options.JobDirectory != "" {
-		probeCacheDir = filepath.Dir(options.JobDirectory)
-	}
-	toolStateDir := library.effectiveStateDir()
-	if probeCacheDir == "" {
-		probeCacheDir = toolStateDir
-	}
-	library.prober = newConcurrencyProber(probeCacheDir, toolStateDir)
-	library.prober.authLookup = library.lookupProbeAuth
-	library.prober.authLookupWithBinding = library.lookupProbeAuthWithBinding
-	if options.Now != nil {
-		library.prober.now = options.Now
 	}
 	if library.ensureLoadTimeout <= 0 {
 		library.ensureLoadTimeout = defaultEnsureLoadTimeout
@@ -509,7 +482,7 @@ func New(options Options) *Library {
 		// Output files of jobs a previous Daemon started are no longer read.
 		_ = os.RemoveAll(library.jobDirectory)
 	}
-	if initialTool != nil || len(library.backends) > 0 {
+	if library.idleUnloadTTL > 0 && (initialTool != nil || len(library.backends) > 0) {
 		library.ensureIdleSweeperRunning()
 	}
 	return library
@@ -523,10 +496,9 @@ func (l *Library) ToolHandle() *ToolHandle {
 	return l.toolHandle
 }
 
-// ActiveJobCount reports the number of active localmodels CLI download, load,
-// unload, pre-launch, or adopted jobs. Active LLM inference leases are
-// intentionally excluded so kit hot-swaps never wait on or interrupt chat turns.
-// ActiveInferenceLeaseCount reports active local-model inference leases.
+// ActiveInferenceLeaseCount reports the total number of active local model
+// inference leases across all models. Used by unified 3+1 kit swaps to wait
+// for active inference requests to drain without interrupting running turns.
 func (l *Library) ActiveInferenceLeaseCount() int {
 	if l == nil {
 		return 0
@@ -579,13 +551,16 @@ func (l *Library) beginUserPrefetchPreemption() func() {
 	}
 }
 
+// ActiveJobCount reports outstanding Kit calls and active download, load,
+// unload, pre-launch, or adopted jobs. Active LLM inference leases are
+// intentionally excluded so kit hot-swaps never wait on or interrupt chat turns.
 func (l *Library) ActiveJobCount() int {
 	if l == nil {
 		return 0
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	count := len(l.jobs) + l.activePreLaunch + l.activeUpgradeLaunches + len(l.unloading)
+	count := len(l.jobs) + l.activePreLaunch + l.activeKitCalls + l.activeUpgradeLaunches + len(l.unloading)
 	for id := range l.engineUpgrades {
 		if _, counted := l.jobs[id]; !counted {
 			count++
@@ -654,6 +629,10 @@ func (l *Library) Close() {
 	l.closed = true
 	l.closeDone = done
 	l.notifyLifecycleWaitersLocked()
+	for _, load := range l.remote {
+		load.spec.kit.Close()
+	}
+	clear(l.remote)
 	if l.progressTimer != nil {
 		l.progressTimer.Stop()
 		l.progressTimer = nil
@@ -688,6 +667,9 @@ func (l *Library) Close() {
 			}
 		}
 	}
+	l.kitGate <- struct{}{}
+	l.stopKitProcess()
+	<-l.kitGate
 }
 
 func (l *Library) effectiveStateDir() string {
@@ -697,7 +679,7 @@ func (l *Library) effectiveStateDir() string {
 	if tool := l.currentTool(); tool != nil && strings.TrimSpace(tool.StateDirectory) != "" {
 		return tool.StateDirectory
 	}
-	return l.stateDir
+	return l.stateDirectory
 }
 
 // HasAnySource reports whether this Library can serve local models via either
@@ -788,16 +770,6 @@ func (l *Library) leavePreLaunch() {
 	l.mu.Lock()
 	l.leavePreLaunchLocked()
 	l.mu.Unlock()
-}
-
-func (l *Library) reserveLaunch(gen uint64) *wire.LocalModelActionRefusal {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if refusal := l.launchRefusalLocked(gen); refusal != nil {
-		return refusal
-	}
-	l.wg.Add(2)
-	return nil
 }
 
 // beginStopAll cancels any in-flight startup restore and background engine
@@ -1023,22 +995,6 @@ func (l *Library) annotateSpecOwnership(specs []DirectPiModelSpec) []DirectPiMod
 	return out
 }
 
-// PiSpecForModel returns the cached DirectPiModelSpec for a loaded local model
-// matching piModel, if any.
-func (l *Library) PiSpecForModel(piModel string) (DirectPiModelSpec, bool) {
-	if l == nil || strings.TrimSpace(piModel) == "" {
-		return DirectPiModelSpec{}, false
-	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	for _, spec := range l.specs {
-		if sameLocalPiModel(spec.PiModel, piModel) {
-			return spec, true
-		}
-	}
-	return DirectPiModelSpec{}, false
-}
-
 // RefreshAsync schedules a coalesced background Refresh off the caller's
 // critical path so full catalog and pool metadata are populated without
 // blocking user requests. If another RefreshAsync arrives while one is already
@@ -1165,7 +1121,8 @@ func (l *Library) tryDiskLoadedFastPath(
 	rec diskModelRecord,
 	opts diskLoadedFastPathOptions,
 ) bool {
-	if rec.State != "loaded" {
+	// A disk record cannot authenticate the live supervised process.
+	if rec.State != "loaded" || l.currentTool().hasModelServer() {
 		return false
 	}
 	l.mu.Lock()
@@ -1242,7 +1199,7 @@ func (l *Library) directLoadStateFromDisk(ctx context.Context, rec diskModelReco
 // without spawning Python.
 func (l *Library) BootstrapDiskFastPath(ctx context.Context) {
 	tool := l.currentTool()
-	if tool == nil || !tool.installed() || tool.StateDirectory == "" {
+	if tool == nil || !tool.installed() || tool.StateDirectory == "" || tool.hasModelServer() {
 		return
 	}
 	stopping, startStopGen := l.stopState()
@@ -1265,8 +1222,7 @@ func (l *Library) BootstrapDiskFastPath(ctx context.Context) {
 			return
 		}
 		if spec, ok := rec.toDirectPiSpec(); ok {
-			enriched := l.enrichLocalSpecsThinkingControl(ctx, []DirectPiModelSpec{spec}, startStopGen)
-			l.ensureDiskPiProfileSynced(scan.records, enriched[0], startStopGen)
+			l.ensureDiskPiProfileSynced(scan.records, spec, startStopGen)
 		}
 	}
 }
@@ -1282,6 +1238,10 @@ func (l *Library) PublishCachedIfFresh(ctx context.Context) bool {
 	if tool == nil || !tool.installed() {
 		l.Refresh(ctx)
 		return true
+	}
+	if tool.ownsLifecycle() {
+		// Let the HTTP catalog verify current loads instead of probing engine ports.
+		return false
 	}
 	l.mu.Lock()
 	if l.closed || l.current == nil || !l.current.Available {
@@ -1402,189 +1362,8 @@ func sameDirectPiSpecConfig(a, b DirectPiModelSpec) bool {
 		strings.TrimSpace(a.Name) == strings.TrimSpace(b.Name) &&
 		strings.TrimSpace(a.APIKeyFile) == strings.TrimSpace(b.APIKeyFile) &&
 		strings.TrimSpace(a.DefaultEffort) == strings.TrimSpace(b.DefaultEffort) &&
-		normalizePiThinkingControl(a.ThinkingControl) == normalizePiThinkingControl(b.ThinkingControl) &&
+		reflect.DeepEqual(a.Adapter, b.Adapter) &&
 		slices.Equal(a.Efforts, b.Efforts)
-}
-
-func localThinkingControlKey(spec DirectPiModelSpec) string {
-	return normalizeEndpointURL(spec.BaseURL) + "|" + strings.TrimSpace(spec.Model)
-}
-
-func (l *Library) evictThinkingControlsForModelLocked(modelID string) {
-	if len(l.thinkingControls) == 0 || modelID == "" {
-		return
-	}
-	providerID := localPiProviderID(modelID)
-	var baseURLs []string
-	var piModels []string
-	if l.current != nil {
-		for _, row := range l.current.Models {
-			if row.ID != modelID {
-				continue
-			}
-			if row.Endpoint != nil {
-				if base := normalizeEndpointURL(row.Endpoint.BaseURL); base != "" {
-					baseURLs = append(baseURLs, base)
-				}
-			}
-			if norm := NormalizeLocalPiModel(row.PiModel); norm != "" {
-				piModels = append(piModels, norm)
-			}
-		}
-	}
-	for _, spec := range l.specs {
-		if spec.Provider == providerID || (spec.PiModel != "" && slices.Contains(piModels, NormalizeLocalPiModel(spec.PiModel))) {
-			delete(l.thinkingControls, localThinkingControlKey(spec))
-		}
-	}
-	for key := range l.thinkingControls {
-		base, model, ok := strings.Cut(key, "|")
-		if !ok {
-			continue
-		}
-		if slices.Contains(baseURLs, base) || model == modelID {
-			delete(l.thinkingControls, key)
-			continue
-		}
-		if providerID != "" && slices.Contains(piModels, NormalizeLocalPiModel(providerID+"/"+model)) {
-			delete(l.thinkingControls, key)
-		}
-	}
-}
-
-func (l *Library) pruneThinkingControlsLocked(activeSpecs []DirectPiModelSpec) {
-	if len(l.thinkingControls) == 0 {
-		return
-	}
-	if len(activeSpecs) == 0 {
-		clear(l.thinkingControls)
-		return
-	}
-	activeKeys := make(map[string]struct{}, len(activeSpecs))
-	for _, spec := range activeSpecs {
-		activeKeys[localThinkingControlKey(spec)] = struct{}{}
-	}
-	for key := range l.thinkingControls {
-		if _, ok := activeKeys[key]; !ok {
-			delete(l.thinkingControls, key)
-		}
-	}
-}
-
-func applyThinkingControlEfforts(spec *DirectPiModelSpec) {
-	if spec == nil || len(spec.Efforts) == 0 {
-		return
-	}
-	// PolyStrata models publish their own authoritative effort list (for example
-	// ["low", "high", "xhigh"]); never synthesize "none" onto them from fallback
-	// wire thinking_control defaults.
-	if isPolyStrataEngine(normalizeEngineName(spec.Engine)) {
-		return
-	}
-	if !LocalModelSupportsEnableThinkingToggle(spec.Model, spec.Family, spec.Name) {
-		return
-	}
-	switch normalizePiThinkingControl(spec.ThinkingControl) {
-	case piThinkingControlQwenChatTemplate, piThinkingControlReasoningEffortNone:
-		if !specAllowsThinkingLevel(spec.Efforts, "off") {
-			spec.Efforts = append([]string{"none"}, spec.Efforts...)
-		}
-	}
-}
-
-func (l *Library) applyCachedThinkingControls(specs []DirectPiModelSpec) []DirectPiModelSpec {
-	if l == nil || len(specs) == 0 {
-		return specs
-	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	out := slices.Clone(specs)
-	for i := range out {
-		if out[i].ThinkingControl == "" {
-			if cached, ok := l.thinkingControls[localThinkingControlKey(out[i])]; ok {
-				out[i].ThinkingControl = cached
-			}
-		}
-		applyThinkingControlEfforts(&out[i])
-	}
-	return out
-}
-
-func (l *Library) cachedPolyStrataThinkingControlLocked(baseURL string) string {
-	for _, result := range l.polySlots {
-		if result.status.hasStatus && sameEndpointRoot(result.target.baseURL, baseURL) {
-			return result.status.thinkingControl
-		}
-	}
-	return ""
-}
-
-func (l *Library) enrichLocalSpecsThinkingControl(ctx context.Context, specs []DirectPiModelSpec, expectedStopGen uint64) []DirectPiModelSpec {
-	if l == nil || len(specs) == 0 {
-		return specs
-	}
-	out := l.applyCachedThinkingControls(specs)
-	for i := range out {
-		spec := out[i]
-		api := strings.TrimSpace(spec.API)
-		if api == "" {
-			api = "openai-completions"
-		}
-		if api != "openai-completions" || len(spec.Efforts) == 0 {
-			continue
-		}
-		if _, ok := parseLoopbackHTTPURL(spec.BaseURL, true); !ok {
-			continue
-		}
-		engine := strings.TrimSpace(spec.Engine)
-		if engine == "" {
-			engine = l.EngineForModel(canonicalSpecPiModel(spec))
-		}
-		key := localThinkingControlKey(spec)
-		l.mu.Lock()
-		if l.closed || l.stoppingCount > 0 || l.stopGen != expectedStopGen {
-			l.mu.Unlock()
-			return out
-		}
-		if isPolyStrataEngine(normalizeEngineName(engine)) {
-			// Only cache authoritative status. Disk bootstrap can precede the probe.
-			if probed := l.cachedPolyStrataThinkingControlLocked(spec.BaseURL); probed != "" {
-				if l.thinkingControls == nil {
-					l.thinkingControls = make(map[string]string)
-				}
-				l.thinkingControls[key] = probed
-				out[i].ThinkingControl = probed
-			} else if spec.ThinkingControl == "" {
-				out[i].ThinkingControl = piThinkingControlReasoningEffortNone
-			}
-			applyThinkingControlEfforts(&out[i])
-			l.mu.Unlock()
-			continue
-		}
-		l.mu.Unlock()
-		if spec.ThinkingControl != "" {
-			applyThinkingControlEfforts(&out[i])
-			continue
-		}
-		probeCtx, cancel := context.WithTimeout(ctx, localLlamaPropsTimeout)
-		detected := probeLlamaThinkingControl(probeCtx, nil, spec.BaseURL, readLocalAPIKey(spec.APIKeyFile), true)
-		cancel()
-		if detected != "" {
-			l.mu.Lock()
-			if l.closed || l.stoppingCount > 0 || l.stopGen != expectedStopGen {
-				l.mu.Unlock()
-				return out
-			}
-			if l.thinkingControls == nil {
-				l.thinkingControls = make(map[string]string)
-			}
-			l.thinkingControls[key] = detected
-			l.mu.Unlock()
-			out[i].ThinkingControl = detected
-			applyThinkingControlEfforts(&out[i])
-		}
-	}
-	return out
 }
 
 func (l *Library) ensureDiskPiProfileSynced(records []diskModelRecord, targetSpec DirectPiModelSpec, expectedStopGen uint64) {
@@ -1596,9 +1375,6 @@ func (l *Library) ensureDiskPiProfileSynced(records []diskModelRecord, targetSpe
 	if targetSpec.PiModel == "" && targetSpec.Provider != "" && targetSpec.Model != "" {
 		targetSpec.PiModel = targetSpec.Provider + "/" + targetSpec.Model
 	}
-	if enriched := l.applyCachedThinkingControls([]DirectPiModelSpec{targetSpec}); len(enriched) == 1 {
-		targetSpec = enriched[0]
-	}
 	l.mu.Lock()
 	if l.closed || l.stoppingCount > 0 || l.stopGen != expectedStopGen {
 		l.mu.Unlock()
@@ -1607,6 +1383,7 @@ func (l *Library) ensureDiskPiProfileSynced(records []diskModelRecord, targetSpe
 	l.recordDiskEnginesLocked(records)
 	if rec, ok := matchDiskModelByPiModel(records, targetSpec.PiModel); ok {
 		l.observePiModelLocked(rec.ID, targetSpec.PiModel, targetSpec.BaseURL)
+		l.syncKitProcessLocked()
 	}
 	// Merge only targetSpec (never pre-unload disk records) and do not bump
 	// specGen so an authoritative Refresh still prunes unloaded providers.
@@ -1651,7 +1428,7 @@ func (l *Library) FastLoadedSpecsForApply(ctx context.Context, localModelID stri
 	cachedSpecs := slices.Clone(l.specs)
 	unloadingTarget := localModelID != "" && (l.isUnloadingLocked(localModelID) || l.isEngineRestartingLocked(localModelID))
 	l.mu.Unlock()
-	if unloadingTarget {
+	if unloadingTarget || slices.ContainsFunc(cachedSpecs, DirectPiModelSpec.kitExited) {
 		return nil, "", false
 	}
 	if known && snapshotTrusted {
@@ -1684,10 +1461,9 @@ func (l *Library) FastLoadedSpecsForApply(ctx context.Context, localModelID stri
 		}
 	}
 
-	if tool == nil || !tool.installed() || tool.StateDirectory == "" {
+	if tool == nil || !tool.installed() || tool.StateDirectory == "" || tool.hasModelServer() {
 		return nil, "", false
 	}
-
 	if localModelID != "" {
 		scan, rec, found := findDiskModelByID(tool.StateDirectory, localModelID)
 		if !found || rec.State != "loaded" {
@@ -1719,7 +1495,7 @@ func (l *Library) FastLoadedSpecsForApply(ctx context.Context, localModelID stri
 				}
 			}
 		}
-		loadedSpecs := l.applyCachedThinkingControls(collectLoadedDiskSpecs(scan.records, targetSpec))
+		loadedSpecs := collectLoadedDiskSpecs(scan.records, targetSpec)
 		l.mu.Lock()
 		l.recordDiskEnginesLocked(scan.records)
 		l.specs = loadedSpecs
@@ -1756,7 +1532,6 @@ func (l *Library) FastLoadedSpecsForApply(ctx context.Context, localModelID stri
 	if len(loadedSpecs) == 0 {
 		return nil, "", false
 	}
-	loadedSpecs = l.applyCachedThinkingControls(loadedSpecs)
 	l.mu.Lock()
 	l.recordDiskEnginesLocked(scan.records)
 	l.specs = loadedSpecs
@@ -1765,6 +1540,64 @@ func (l *Library) FastLoadedSpecsForApply(ctx context.Context, localModelID stri
 		l.scheduleBackgroundRefresh()
 	}
 	return loadedSpecs, "", true
+}
+
+// refreshMutex is a zero-value-usable, context-cancellable binary mutex for
+// serializing Library status reads while remaining compatible with Lock,
+// TryLock, and Unlock callers.
+type refreshMutex struct {
+	initOnce sync.Once
+	ch       chan struct{}
+}
+
+func (m *refreshMutex) tokenCh() chan struct{} {
+	m.initOnce.Do(func() {
+		m.ch = make(chan struct{}, 1)
+	})
+	return m.ch
+}
+
+func (m *refreshMutex) Lock() {
+	m.tokenCh() <- struct{}{}
+}
+
+func (m *refreshMutex) TryLock() bool {
+	select {
+	case m.tokenCh() <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (m *refreshMutex) LockContext(ctx context.Context) error {
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	ch := m.tokenCh()
+	select {
+	case ch <- struct{}{}:
+		return nil
+	default:
+	}
+	if ctx == nil {
+		ch <- struct{}{}
+		return nil
+	}
+	select {
+	case ch <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (m *refreshMutex) Unlock() {
+	select {
+	case <-m.tokenCh():
+	default:
+		panic("localmodels: unlock of unlocked refreshMutex")
+	}
 }
 
 // Refresh reads the library now, syncs the managed direct-Pi local model
@@ -1808,20 +1641,16 @@ func (l *Library) runWithPiSettingsSync(event string, fn func()) bool {
 	return invokeHookSafely(event, "", fn)
 }
 
-// detachProbeCancelLocked removes any active concurrency probe and cached slot
-// state for modelID under l.mu and returns its cancel callback to be invoked
-// AFTER unlocking l.mu so a panicking or re-entrant probe cancel can never
-// deadlock l.mu or bypass caller rollback defers.
+// detachProbeCancelLocked removes any active concurrency probe and cached
+// runtime observation for modelID under l.mu and returns its cancel callback
+// to be invoked AFTER unlocking l.mu so a panicking or re-entrant probe cancel
+// can never deadlock l.mu or bypass caller rollback defers.
 func (l *Library) detachProbeCancelLocked(modelID string) context.CancelFunc {
 	if modelID == "" {
 		return nil
 	}
-	delete(l.probeUnknown, modelID)
-	delete(l.probeDriftAttempts, modelID)
-	delete(l.polySlots, modelID)
-	if generation, ok := l.polySlotGenerations[modelID]; ok {
-		l.polySlotGenerations[modelID] = generation + 1
-	}
+	delete(l.probeAttempts, modelID)
+	delete(l.runtimeByModel, modelID)
 	active, ok := l.probes[modelID]
 	if !ok {
 		return nil
@@ -1899,7 +1728,12 @@ func (l *Library) refreshWithAllowedProbe(ctx context.Context, allowProbeModel s
 }
 
 func (l *Library) refreshWithAllowedProbeAndHook(ctx context.Context, allowProbeModel string, beforePublishLocked func()) wire.LocalModelsSnapshot {
-	l.refreshMu.Lock()
+	if err := l.refreshMu.LockContext(ctx); err != nil {
+		l.mu.Lock()
+		current := l.currentSnapshotLocked()
+		l.mu.Unlock()
+		return current
+	}
 	defer l.refreshMu.Unlock()
 	l.mu.Lock()
 	if l.stoppingCount > 0 {
@@ -1913,11 +1747,12 @@ func (l *Library) refreshWithAllowedProbeAndHook(ctx context.Context, allowProbe
 	unloadFence := l.unloadFenceAtReadStartLocked()
 	l.mu.Unlock()
 	readAfterSettle := l.settled()
-	snapshot, parsedSpecs := l.read(ctx)
-	return l.finishRefreshLocked(ctx, l.currentTool(), snapshot, parsedSpecs, startStopGen, readAfterSettle, startedJobs, readCrashGen, true, unloadFence, allowProbeModel, beforePublishLocked)
+	tool, gen := l.toolHandle.Snapshot()
+	snapshot, parsedSpecs := l.read(ctx, tool, gen)
+	return l.finishRefreshLocked(ctx, tool, gen, snapshot, parsedSpecs, startStopGen, readAfterSettle, startedJobs, readCrashGen, true, unloadFence, allowProbeModel, beforePublishLocked)
 }
 
-// refreshForKitSwap runs a single live `library status` against candidate
+// refreshForKitSwap reads the live deployment status from candidate
 // newTool while holding refreshMu so concurrent Refresh calls never observe an
 // unverified tool. If status mapping succeeds and does not wipe a previously
 // populated catalog, onVerified swaps ToolHandle before the verified snapshot
@@ -1926,6 +1761,7 @@ func (l *Library) refreshForKitSwap(
 	callerCtx context.Context,
 	verifyCtx context.Context,
 	newTool *Tool,
+	policy *kitpolicy.Policy,
 	prevAvailable bool,
 	prevModelCount int,
 	stopGenBefore uint64,
@@ -1948,7 +1784,7 @@ func (l *Library) refreshForKitSwap(
 	unloadFence := l.unloadFenceAtReadStartLocked()
 	l.mu.Unlock()
 	readAfterSettle := l.settled()
-	stdout, exitCode, runErr := l.runOnceWithTool(verifyCtx, newTool, Action{Name: ActionRefresh})
+	snapshot, parsedSpecs, runErr := verifyKitCandidate(verifyCtx, newTool, l.environment, policy, l.now())
 	if stoppingAfter, stopGenAfter := l.stopState(); stoppingAfter || stopGenAfter != stopGenBefore {
 		return &liveVerifyAbortError{code: "library_stopping", err: errors.New("local models library is stopping")}
 	}
@@ -1961,14 +1797,7 @@ func (l *Library) refreshForKitSwap(
 	if runErr != nil {
 		return fmt.Errorf("post-swap live status failed: %w", runErr)
 	}
-	if exitCode != 0 {
-		return fmt.Errorf("post-swap live status exited %d", exitCode)
-	}
 	now := l.now()
-	snapshot, parsedSpecs, mapErr := mapStatusWithSpecs(stdout, now)
-	if mapErr != nil {
-		return fmt.Errorf("post-swap live status failed mapping: %w", mapErr)
-	}
 	populateHostModelsDir(&snapshot, newTool)
 	l.restoreCauses(&snapshot)
 	baseTransientIDs := extractProducerTransientSignals(&snapshot)
@@ -1980,7 +1809,11 @@ func (l *Library) refreshForKitSwap(
 		onVerified()
 	}
 	newTool.CacheVersion(snapshot.ToolVersion)
-	l.finishRefreshLocked(verifyCtx, newTool, snapshot, parsedSpecs, stopGenBefore, readAfterSettle, startedJobs, readCrashGen, true, unloadFence, "", nil)
+	active, gen := l.toolHandle.Snapshot()
+	if active == nil || *active != *newTool {
+		return errors.New("Kit changed during verification")
+	}
+	committed := l.finishRefreshLocked(verifyCtx, active, gen, snapshot, parsedSpecs, stopGenBefore, readAfterSettle, startedJobs, readCrashGen, true, unloadFence, "", nil)
 	if stoppingAfter, stopGenAfter := l.stopState(); stoppingAfter || stopGenAfter != stopGenBefore {
 		return &liveVerifyAbortError{code: "library_stopping", err: errors.New("local models library is stopping")}
 	}
@@ -1989,6 +1822,9 @@ func (l *Library) refreshForKitSwap(
 	}
 	if verifyCtx.Err() != nil {
 		return fmt.Errorf("post-swap library refresh timed out: %w", verifyCtx.Err())
+	}
+	if !committed.Available {
+		return errors.New("could not activate the verified Kit and Pi profile")
 	}
 	return nil
 }
@@ -2181,7 +2017,7 @@ func mergeModelIDSet(dst *map[string]struct{}, src map[string]struct{}) {
 
 func (l *Library) finishRefreshLocked(
 	ctx context.Context,
-	tool *Tool,
+	tool *Tool, gen uint64,
 	snapshot wire.LocalModelsSnapshot,
 	parsedSpecs []DirectPiModelSpec,
 	startStopGen uint64,
@@ -2229,9 +2065,16 @@ func (l *Library) finishRefreshLocked(
 	var toolStateDir string
 	if snapshot.Available {
 		if len(activeUnloadIDs) == 0 {
-			l.reconcileProbes(ctx, &snapshot)
+			l.reconcileProbes(ctx, &snapshot, parsedSpecs)
 		} else {
 			probeSnap := cloneSnapshot(snapshot)
+			probeSpecs := make([]DirectPiModelSpec, 0, len(parsedSpecs))
+			for _, spec := range parsedSpecs {
+				if _, skip := activeUnloadIDs[spec.libraryID]; skip {
+					continue
+				}
+				probeSpecs = append(probeSpecs, spec)
+			}
 			for i := range probeSnap.Models {
 				if _, skip := activeUnloadIDs[probeSnap.Models[i].ID]; skip {
 					probeSnap.Models[i].State = "idle"
@@ -2239,7 +2082,7 @@ func (l *Library) finishRefreshLocked(
 					probeSnap.Models[i].ConcurrencyProbing = nil
 				}
 			}
-			l.reconcileProbes(ctx, &probeSnap)
+			l.reconcileProbes(ctx, &probeSnap, probeSpecs)
 			for i := range snapshot.Models {
 				if _, skip := activeUnloadIDs[snapshot.Models[i].ID]; skip {
 					continue
@@ -2253,6 +2096,29 @@ func (l *Library) finishRefreshLocked(
 		}
 		toolStateDir = l.effectiveStateDir()
 		rawSpecs := l.annotateSpecOwnership(specsFromSnapshot(toolStateDir, snapshot, parsedSpecs))
+		if len(rawSpecs) > 0 && tool != nil && tool.installed() {
+			var kitSpecs []DirectPiModelSpec
+			var backendSpecs []DirectPiModelSpec
+			for _, spec := range rawSpecs {
+				if isOMLXSpec(spec) || (spec.Managed != nil && !*spec.Managed) {
+					backendSpecs = append(backendSpecs, spec)
+				} else {
+					kitSpecs = append(kitSpecs, spec)
+				}
+			}
+			if len(kitSpecs) > 0 {
+				client, err := l.modelClient(ctx, tool, gen)
+				if err == nil {
+					kitSpecs, err = client.bindChat(kitSpecs, snapshot.Models)
+				}
+				if err != nil {
+					return l.commit(unavailable(CodeToolFailed, "Kit chat binding is unavailable", l.now()), readAfterSettle, startedJobs)
+				}
+				rawSpecs = make([]DirectPiModelSpec, 0, len(kitSpecs)+len(backendSpecs))
+				rawSpecs = append(rawSpecs, kitSpecs...)
+				rawSpecs = append(rawSpecs, backendSpecs...)
+			}
+		}
 		l.mu.Lock()
 		if l.stoppingCount > 0 || l.stopGen != startStopGen {
 			current := l.currentSnapshotLocked()
@@ -2261,24 +2127,13 @@ func (l *Library) finishRefreshLocked(
 		}
 		fencedIDs, fencedPiModels := l.fenceStaleLoadedRowsAfterUnloadLocked(&snapshot, unloadFence)
 		mergeModelIDSet(&fencedBeforeCommit, fencedIDs)
-		rawSpecs = filterSpecsExcludingModels(rawSpecs, fencedIDs, fencedPiModels)
-		l.pruneThinkingControlsLocked(rawSpecs)
-		l.mu.Unlock()
-		effectiveSpecs = l.enrichLocalSpecsThinkingControl(ctx, rawSpecs, startStopGen)
-		l.mu.Lock()
-		if l.stoppingCount > 0 || l.stopGen != startStopGen {
-			current := l.currentSnapshotLocked()
-			l.mu.Unlock()
-			return current
-		}
-		fencedIDs, fencedPiModels = l.fenceStaleLoadedRowsAfterUnloadLocked(&snapshot, unloadFence)
-		mergeModelIDSet(&fencedBeforeCommit, fencedIDs)
-		effectiveSpecs = filterSpecsExcludingModels(effectiveSpecs, fencedIDs, fencedPiModels)
+		effectiveSpecs = filterSpecsExcludingModels(rawSpecs, fencedIDs, fencedPiModels)
 		l.specs = effectiveSpecs
 		l.specGen++
 		refreshGen = l.specGen
 		l.mu.Unlock()
 		if toolStateDir != "" {
+			var bindingFailed bool
 			syncProfile := func() {
 				l.mu.Lock()
 				skipStale := l.closed || l.stoppingCount > 0 || l.stopGen != startStopGen || l.specGen != refreshGen
@@ -2287,21 +2142,27 @@ func (l *Library) finishRefreshLocked(
 					return
 				}
 				if _, _, err := syncLocalPiProfileWithActivePresets(toolStateDir, l.environment["HOME"], effectiveSpecs, "", l.activeLoadedPresetsSnapshot()); err != nil {
+					for _, spec := range effectiveSpecs {
+						if spec.kit != nil {
+							bindingFailed = true
+							break
+						}
+					}
 					slog.Warn("local_models.pi_profile_sync_failed", "error", err)
 				}
 			}
 			l.runWithPiSettingsSync("local_models.refresh_pi_profile_sync_panic", syncProfile)
+			if bindingFailed {
+				return l.commit(unavailable(CodeToolFailed, "Could not install the Kit chat profile", l.now()), readAfterSettle, startedJobs)
+			}
 		}
-		invokeHookSafely("local_models.refresh_warmup_reconcile_panic", "", func() {
-			l.reconcilePrefixWarmupsForRefresh(&snapshot, startStopGen, unloadFence)
-		})
 	} else {
 		l.cancelAllProbes()
-		invokeHookSafely("local_models.refresh_warmup_cancel_panic", "", l.cancelAllPrefixWarmups)
-		l.mu.Lock()
-		clear(l.thinkingControls)
-		l.mu.Unlock()
+		invokeHookSafely("local_models.refresh_teardown_hook_panic", "", l.notifyBeforeModelTeardown)
 	}
+	invokeHookSafely("local_models.refresh_warmup_reconcile_panic", "", func() {
+		l.reconcilePrefixWarmupsForRefresh(&snapshot, startStopGen, unloadFence)
+	})
 	var runtimeIndexHealth map[string]cachedHealthEndpoint
 	if snapshot.Available && toolStateDir != "" {
 		if idx, ok := readRuntimeIndex(toolStateDir); ok {
@@ -2386,45 +2247,6 @@ func (l *Library) finishRefreshLocked(
 	return committed
 }
 
-// PiModelContextWindow returns the current effective context window in tokens
-// for piModel from the latest local model library snapshot, or 0 if unknown.
-func (l *Library) PiModelContextWindow(piModel string) int {
-	if l == nil || piModel == "" {
-		return 0
-	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.current == nil || !l.current.Available {
-		return 0
-	}
-	for _, row := range l.current.Models {
-		if sameLocalPiModel(row.PiModel, piModel) {
-			return effectiveContextWindow(row)
-		}
-	}
-	return 0
-}
-
-// PiModelEffectiveContextWindow returns the clamped loaded effective posture
-// context window in tokens for piModel, or 0 when piModel is not loaded with
-// an effective posture context window.
-func (l *Library) PiModelEffectiveContextWindow(piModel string) int {
-	if l == nil || piModel == "" {
-		return 0
-	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.current == nil || !l.current.Available {
-		return 0
-	}
-	for _, row := range l.current.Models {
-		if sameLocalPiModel(row.PiModel, piModel) {
-			return loadedEffectiveContextWindow(row)
-		}
-	}
-	return 0
-}
-
 func (l *Library) syncPiCompactionSettings(snapshot wire.LocalModelsSnapshot) {
 	stateDir := l.effectiveStateDir()
 	if stateDir == "" {
@@ -2500,7 +2322,11 @@ func (l *Library) UnloadAllLoaded(ctx context.Context) {
 	if !hasLegacyTool && !l.hasIdleUnloadableBackend() {
 		return
 	}
-	loadedIDs, resolved := l.loadedModelIDsWithoutRefresh()
+	var loadedIDs []string
+	var resolved bool
+	if !tool.ownsLifecycle() {
+		loadedIDs, resolved = l.loadedModelIDsWithoutRefresh()
+	}
 	if !resolved {
 		snapshot := l.Refresh(ctx)
 		if !snapshot.Available {
@@ -2594,7 +2420,11 @@ func (l *Library) UnloadAllLoaded(ctx context.Context) {
 			if backend != nil {
 				err = backend.UnloadModel(unloadCtx, modelID)
 			} else {
-				_, exitCode, err = l.runOnceWithTool(unloadCtx, tool, Action{Name: ActionUnload, Model: modelID})
+				snapTool, gen := l.toolHandle.Snapshot()
+				if snapTool == nil {
+					snapTool = tool
+				}
+				_, exitCode, err = l.runOnceWithTool(unloadCtx, snapTool, gen, Action{Name: ActionUnload, Model: modelID})
 			}
 			cancel()
 
@@ -2689,7 +2519,6 @@ func (l *Library) markModelsUnloadedWithLoadEpoch(unloadedIDs map[string]struct{
 		l.unloadEpoch[id]++
 		l.unloadConfirmedEpoch[id]++
 		delete(l.piInstances, id)
-		l.evictThinkingControlsForModelLocked(id)
 		if pid := localPiProviderID(id); pid != "" {
 			unloadedProviders[pid] = struct{}{}
 		}
@@ -2697,6 +2526,7 @@ func (l *Library) markModelsUnloadedWithLoadEpoch(unloadedIDs map[string]struct{
 			unloadedProviders[omlxPID] = struct{}{}
 		}
 	}
+	l.syncKitProcessLocked()
 	if l.current != nil {
 		var unloadedPoolBytes map[string]uint64
 		var unloadedPools map[string]bool
@@ -2724,7 +2554,6 @@ func (l *Library) markModelsUnloadedWithLoadEpoch(unloadedIDs map[string]struct{
 			}
 			row.State = "idle"
 			row.Endpoint = nil
-			row.ConcurrencyProbing = nil
 		}
 		pruneUnloadedPools(l.current, effectiveIDs, unloadedPoolBytes, unloadedPools)
 		// Keep l.loaded untouched so the trailing Refresh detects the change
@@ -2925,7 +2754,7 @@ func (l *Library) EnsureLoadedByID(ctx context.Context, modelID string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if !unloading && hasLegacyTool && tool.StateDirectory != "" {
+	if !unloading && hasLegacyTool && tool.StateDirectory != "" && !tool.ownsLifecycle() {
 		if scan, rec, found := findDiskModelByID(tool.StateDirectory, modelID); found {
 			sameDeadURL := cachedLoadedUnhealthy && failedCachedHealthURL != "" && rec.healthURL() == failedCachedHealthURL
 			needBgRefresh := !read || !snapshotTrusted || cached == nil || cached.State != "loaded" || cachedLoadedUnhealthy
@@ -2967,16 +2796,24 @@ func (l *Library) EnsureLoadedByID(ctx context.Context, modelID string) error {
 	return l.ensureByID(ctx, row.ID, loadState(row), waitedFrom)
 }
 
-func (l *Library) read(ctx context.Context) (wire.LocalModelsSnapshot, []DirectPiModelSpec) {
+func (l *Library) read(ctx context.Context, tool *Tool, gen uint64) (wire.LocalModelsSnapshot, []DirectPiModelSpec) {
 	now := l.now()
 	var baseSnapshot wire.LocalModelsSnapshot
 	var baseSpecs []DirectPiModelSpec
-	tool := l.currentTool()
 	if tool == nil || !tool.installed() {
-		baseSnapshot = unavailable(CodeToolNotInstalled, "", now)
+		if l.toolHandle != nil && l.toolHandle.StartupFailed() {
+			baseSnapshot = unavailable(CodeToolFailed, "Could not prepare the LocalModels Kit.", now)
+		} else if l.toolHandle != nil && func() bool {
+			state := l.toolHandle.state.Load()
+			return state != nil && state.parkedReason == CodeToolInactive
+		}() {
+			baseSnapshot = unavailable(CodeToolInactive, "", now)
+		} else {
+			baseSnapshot = unavailable(CodeToolNotInstalled, "", now)
+		}
 	} else {
 		readCtx, cancel := context.WithTimeout(ctx, l.statusTimeout)
-		stdout, exitCode, err := l.runOnceWithTool(readCtx, tool, Action{Name: ActionRefresh})
+		stdout, exitCode, err := l.libraryStatus(readCtx, tool, gen)
 		cancel()
 		if err != nil || exitCode != 0 {
 			slog.Warn("local_models.status_failed", "exit_code", exitCode, "error", err)
@@ -3222,14 +3059,12 @@ func (l *Library) preserveSupervisedDownloadsLocked(snapshot *wire.LocalModelsSn
 		case "downloading":
 			model.Download = mergeModelDownloadProgressWithTracker(l.downloadTracker, model.ID, prevDL, model.Download, l.now())
 			model.Endpoint = nil
-			model.ConcurrencyProbing = nil
 			model.Error = nil
 			model.Note = nil
 		case "absent":
 			model.State = "downloading"
 			model.Download = cloneDownloadProgress(prevDL)
 			model.Endpoint = nil
-			model.ConcurrencyProbing = nil
 			model.Error = nil
 			model.Note = nil
 		}
@@ -3288,7 +3123,7 @@ func (l *Library) commitWithUnloadFenceAndPriorHook(snapshot wire.LocalModelsSna
 		if postSettle {
 			l.postSettleSnapshot = true
 		}
-		nextEngines := make(map[string]string, len(snapshot.Models))
+		nextEngines := make(map[string]piServingHints, len(snapshot.Models))
 		for _, row := range snapshot.Models {
 			if row.State == "failed" {
 				// Never bump activePresetGen while an active load/recovery is
@@ -3309,15 +3144,19 @@ func (l *Library) commitWithUnloadFenceAndPriorHook(snapshot wire.LocalModelsSna
 				}
 				continue
 			}
-			if engine := l.rowEngineLocked(row); engine != "" {
+			if observed := l.runtimeByModel[row.ID]; observed.matches(row) {
 				if norm := NormalizeLocalPiModel(row.PiModel); norm != "" {
-					nextEngines[norm] = engine
+					nextEngines[norm] = piServingHints{observed.engineFamily, observed.progress}
+				}
+			} else if engine := l.rowEngineLocked(row); engine != "" {
+				if norm := NormalizeLocalPiModel(row.PiModel); norm != "" {
+					nextEngines[norm] = piServingHints{family: engine}
 				}
 			}
 		}
 		l.diskEngines = nextEngines
 	} else {
-		l.diskEngines = make(map[string]string)
+		l.diskEngines = make(map[string]piServingHints)
 	}
 	if beforePublishLocked != nil {
 		beforePublishLocked()
@@ -3350,6 +3189,40 @@ func (l *Library) commitWithUnloadFenceAndPriorHook(snapshot wire.LocalModelsSna
 		}(retryTargets, retryStopGen)
 	}
 	return cloneSnapshot(published)
+}
+
+// A signed install can outlive the gateway request. Acknowledge scheduling
+// once and let the updater publish progress and the verified library snapshot.
+func (l *Library) startKitSetup(ctx context.Context, deadline time.Time) (*wire.LocalModelActionRefusal, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if ctx.Err() != nil || !time.Now().Before(deadline) {
+		return nil, false
+	}
+	if l.closed {
+		return &closedRefusal, true
+	}
+	if l.stoppingCount > 0 {
+		return &stoppingRefusal, true
+	}
+	if !l.kitSetupRunning {
+		l.kitSetupRunning = true
+		l.wg.Go(func() {
+			defer func() {
+				l.mu.Lock()
+				l.kitSetupRunning = false
+				l.mu.Unlock()
+			}()
+			if err := l.toolHandle.activate(l.ctx, true); err != nil && l.ctx.Err() == nil {
+				l.refreshMu.Lock()
+				defer l.refreshMu.Unlock()
+				if l.currentTool() == nil {
+					l.commit(unavailable(CodeToolFailed, "Could not prepare the LocalModels Kit.", l.now()), false, nil)
+				}
+			}
+		})
+	}
+	return nil, true
 }
 
 // Act starts one action and returns the tool's answer: accepted (nil) or
@@ -3390,6 +3263,17 @@ func (l *Library) actWithOrigin(ctx context.Context, action Action, deadline tim
 			emitCrashLogEntries(disarmLogs)
 			return l.runBackendUnloadAction(ctx, action, backend, engine, deadline, settleChans)
 		}
+	}
+	if action.Name == ActionRefresh && l.currentTool() == nil && l.toolHandle != nil {
+		if u := l.toolHandle.updater; u != nil && !u.disabled {
+			return l.startKitSetup(ctx, deadline)
+		}
+	}
+	if err := l.toolHandle.activate(ctx, false); err != nil {
+		if len(l.backends) == 0 {
+			return &wire.LocalModelActionRefusal{Code: CodeToolFailed, Detail: "Could not prepare the LocalModels Kit."}, true
+		}
+		slog.Warn("local_models.kit_activate_failed_with_backends", "error", err)
 	}
 	tool := l.currentTool()
 	if tool == nil || !tool.installed() {
@@ -3544,12 +3428,24 @@ func (l *Library) RemoveModelIfIdle(ctx context.Context, modelID string, deadlin
 // start or restart a long-lived server (the local model gateway) that
 // inherits its output and process group, and that server must survive.
 func (l *Library) runOnce(ctx context.Context, action Action) ([]byte, int, error) {
-	return l.runOnceWithTool(ctx, l.currentTool(), action)
+	tool, gen := l.toolHandle.Snapshot()
+	return l.runOnceWithTool(ctx, tool, gen, action)
 }
 
-func (l *Library) runOnceWithTool(ctx context.Context, tool *Tool, action Action) ([]byte, int, error) {
+func (l *Library) runOnceWithTool(ctx context.Context, tool *Tool, gen uint64, action Action) ([]byte, int, error) {
 	if tool == nil {
 		return nil, -1, errors.New("localmodels tool is not configured")
+	}
+	if tool.hasManagement() {
+		defer l.holdKit()()
+		c, err := l.modelClient(ctx, tool, gen)
+		if err != nil {
+			return nil, -1, err
+		}
+		if action.Name == ActionRefresh {
+			return c.librarySnapshot(ctx)
+		}
+		return c.runManagement(ctx, libraryActions, action)
 	}
 	limit := int64(maxEventLine)
 	if action.Name == ActionRefresh {
@@ -3644,6 +3540,12 @@ func (l *Library) runAction(ctx context.Context, action Action, deadline time.Ti
 		refusal := closedRefusal
 		return &refusal, true
 	}
+	var target *job
+	if action.Name == ActionCancel {
+		l.mu.Lock()
+		target = l.jobs[action.Model]
+		l.mu.Unlock()
+	}
 	answer := newPendingAnswer()
 	go func() {
 		defer l.wg.Done()
@@ -3712,7 +3614,6 @@ func (l *Library) runAction(ctx context.Context, action Action, deadline time.Ti
 			delete(l.pendingEngineUpgrades, action.Model)
 			delete(l.engineUpgradeNotices, action.Model)
 			invalidated, warmupCancels := l.cancelPrefixWarmupLocked(action.Model)
-			l.evictThinkingControlsForModelLocked(action.Model)
 			l.mu.Unlock()
 			defer releaseUnload()
 			invokeCancelFuncs(warmupCancels)
@@ -3724,6 +3625,11 @@ func (l *Library) runAction(ctx context.Context, action Action, deadline time.Ti
 		defer cancel()
 		stdout, exitCode, err := l.runOnce(runCtx, action)
 		refusal := documentRefusal(stdout, exitCode, err)
+		// The download can finish its cancellation and release its claim
+		// before Kit replies. Only that exact job can confirm the outcome.
+		if refusal != nil && refusal.Code == "INVALID_STATE" && target != nil && target.cancelled.Load() {
+			refusal = nil
+		}
 		slog.Info("local_models.action_finished", "action", action.Name, "model", action.Model,
 			"exit_code", exitCode, "refused", refusal != nil)
 		// Publish the refreshed snapshot before answering a successful action so
@@ -3792,18 +3698,45 @@ func unloadBackendModelForGeneration(ctx context.Context, backend LoadableBacken
 	return unloadable.UnloadModel(ctx, modelID)
 }
 
+const (
+	defaultDrainReconcileTimeout     = 10 * time.Second
+	defaultDrainCleanupReserve       = 2 * time.Second
+	defaultDrainReconcileMaxAttempts = 30
+	defaultDrainReconcileInterval    = 100 * time.Millisecond
+)
+
+func drainCleanupReserveFor(totalTimeout time.Duration) time.Duration {
+	if totalTimeout <= 0 {
+		return 0
+	}
+	return min(defaultDrainCleanupReserve, totalTimeout/4)
+}
+
 // drainFencedBackendLoad reconciles a fenced automatic backend load whose
 // worker returned after invalidation. A backend async load (HTTP 202) may
 // still be running server-side: poll snapshot state under an independent
 // bounded context until the load reaches a terminal state, corrective-
-// unload if it landed loaded, and confirm idle. Corrective cleanup is
-// bound strictly to the owning reservation: if a newer owner holds the
-// model, this stale worker must never unload it.
-func (l *Library) drainFencedBackendLoad(backend LoadableBackend, modelID string, ownReservation *loadReservation, expectGen uint64, expectExited, expectDone chan struct{}) {
+// unload if it landed loaded, and confirm idle. Reconciliation is strictly
+// bounded by max duration (with corrective cleanup reserved inside the total
+// deadline), max attempts, library shutdown, and unconfirmed-timeout /
+// unload-abort errors so a missing row after timeout never loops indefinitely
+// holding the reservation. When the original fenced load confirmed success
+// (synchronously or via final async tracker settlement) and reconciliation
+// exhausts its poll window with the row still hidden, a bounded
+// same-generation corrective unload runs inside the remaining total deadline
+// before releasing. Corrective cleanup is bound strictly to the owning
+// reservation: if a newer owner holds the model, this stale worker must never
+// unload it.
+func (l *Library) drainFencedBackendLoad(backend LoadableBackend, modelID string, ownReservation *loadReservation, expectGen uint64, expectExited, expectDone chan struct{}, confirmedLoad ...bool) {
+	l.drainFencedBackendLoadWithin(backend, modelID, ownReservation, expectGen, expectExited, expectDone, defaultDrainReconcileTimeout, confirmedLoad...)
+}
+
+func (l *Library) drainFencedBackendLoadWithin(backend LoadableBackend, modelID string, ownReservation *loadReservation, expectGen uint64, expectExited, expectDone chan struct{}, totalTimeout time.Duration, confirmedLoad ...bool) {
 	unloadable, ok := backend.(IdleUnloadableBackend)
 	if !ok {
 		return
 	}
+	loadConfirmed := len(confirmedLoad) > 0 && confirmedLoad[0]
 	// oMLX corrective cleanup requires an actual admitted operation
 	// captured at admission; with none (gen == 0 on a generation-aware
 	// backend) there is nothing to reconcile — release cleanly with
@@ -3842,18 +3775,26 @@ func (l *Library) drainFencedBackendLoad(backend LoadableBackend, modelID string
 		genNow, _ := genBackend.ProcessGenerationAndExited()
 		return genNow != expectGen
 	}
+	hasUnconfirmedTimeout := func() bool {
+		reporter, ok := backend.(interface {
+			hasUnconfirmedAsyncLoadTimeout(modelID string, expectGen uint64) bool
+		})
+		return ok && reporter.hasUnconfirmedAsyncLoadTimeout(modelID, expectGen)
+	}
 	// Accepted async (HTTP 202) operations are owned by the backend until
-	// confirmed terminal settlement; a queued loaded:false snapshot is not
-	// settlement. Wait for the ORIGINAL operation's done channel (carried
-	// from admission) first and reject a stale generation before any
-	// model-ID lookup, so a replacement operation can never rebind this
-	// drain to its own settlement. Backends without a carried done fall
-	// back to the model-ID settler lookup.
+	// confirmed terminal settlement, termination, or tracker timeout; a queued
+	// loaded:false snapshot is not settlement. Wait for the ORIGINAL
+	// operation's done channel (carried from admission) first and reject a
+	// stale generation before any model-ID lookup, so a replacement operation
+	// can never rebind this drain to its own settlement. Backends without a
+	// carried done fall back to the model-ID settler lookup.
 	waitOwnership := func() bool {
 		if expectGen != 0 && genStale() {
 			return false
 		}
 		if expectDone != nil {
+			renewTimer := time.NewTimer(crashBackendDrainTimeout)
+			defer renewTimer.Stop()
 			for {
 				if !owns() || genStale() {
 					return false
@@ -3865,9 +3806,10 @@ func (l *Library) drainFencedBackendLoad(backend LoadableBackend, modelID string
 					return false
 				case <-l.ctx.Done():
 					return true
-				case <-time.After(crashBackendDrainTimeout):
-					// Renew ownership checks; a timeout alone is
+				case <-renewTimer.C:
+					// Renew ownership checks; a poll window alone is
 					// never treated as settlement.
+					renewTimer.Reset(crashBackendDrainTimeout)
 				}
 			}
 		}
@@ -3879,7 +3821,7 @@ func (l *Library) drainFencedBackendLoad(backend LoadableBackend, modelID string
 			// ownership loss, or library shutdown. A settlement timeout is
 			// never treated as settled.
 			for {
-				if !owns() || l.ctx.Err() != nil {
+				if !owns() || genStale() || l.ctx.Err() != nil {
 					break
 				}
 				settleCtx, settleCancel := context.WithTimeout(l.ctx, crashBackendDrainTimeout)
@@ -3913,6 +3855,21 @@ func (l *Library) drainFencedBackendLoad(backend LoadableBackend, modelID string
 	if genStale() || !owns() {
 		return
 	}
+	if !loadConfirmed && (expectDone != nil || expectGen != 0) {
+		if reporter, ok := backend.(interface {
+			confirmedAsyncLoadLoaded(modelID string, expectGen uint64, expectDone chan struct{}) bool
+		}); ok && reporter.confirmedAsyncLoadLoaded(modelID, expectGen, expectDone) {
+			loadConfirmed = true
+		}
+	}
+	if totalTimeout <= 0 {
+		totalTimeout = defaultDrainReconcileTimeout
+	}
+	cleanupReserve := drainCleanupReserveFor(totalTimeout)
+	drainDeadline := time.Now().Add(totalTimeout)
+	pollDeadline := drainDeadline.Add(-cleanupReserve)
+	pollWindowTimer := time.NewTimer(time.Until(pollDeadline))
+	defer pollWindowTimer.Stop()
 
 	notifiedTeardown := false
 	didCorrectiveUnload := false
@@ -3953,22 +3910,85 @@ func (l *Library) drainFencedBackendLoad(backend LoadableBackend, modelID string
 		l.notifyPrefixWarmupInvalidatedModels(invalidated)
 	}
 
-	refreshRow := func() (*wire.LocalModel, bool) {
-		refreshCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	correctiveUnloadOnExhaustion := func() {
+		if !loadConfirmed || !owns() || genStale() {
+			return
+		}
+		if runner, ok := backend.(interface{ Running() bool }); ok && !runner.Running() {
+			return
+		}
+		if expectExited != nil {
+			select {
+			case <-expectExited:
+				return
+			default:
+			}
+		}
+		if hasUnconfirmedTimeout() {
+			return
+		}
+		if !time.Now().Before(drainDeadline) {
+			return
+		}
+		l.mu.Lock()
+		hasLeases := l.hasActiveLeasesLocked(modelID)
+		l.mu.Unlock()
+		if hasLeases {
+			return
+		}
+		notifyCorrectiveTeardown()
+		unloadDeadline := drainDeadline
+		if maxDeadline := time.Now().Add(5 * time.Second); maxDeadline.Before(unloadDeadline) {
+			unloadDeadline = maxDeadline
+		}
+		if l.ctx.Err() != nil {
+			if cancelCap := time.Now().Add(cleanupReserve); cancelCap.Before(unloadDeadline) {
+				unloadDeadline = cancelCap
+			}
+		}
+		correctCtx, correctCancel := context.WithDeadline(context.Background(), unloadDeadline)
+		defer correctCancel()
+		if err := unloadBackendModelForGeneration(correctCtx, backend, unloadable, modelID, expectGen, expectExited); err != nil {
+			slog.Warn("local_models.fenced_backend_drain_fallback_unload_failed", "model", modelID, "error", redact.Text(err.Error()))
+		} else {
+			l.finalizeUnloadedModelsWithDisarm(map[string]struct{}{modelID: {}}, false)
+		}
+	}
+	refreshRow := func() (*wire.LocalModel, bool, bool) {
+		remaining := time.Until(pollDeadline)
+		if remaining <= 0 || l.ctx.Err() != nil {
+			return nil, false, false
+		}
+		refreshCtx, cancel := context.WithTimeout(l.ctx, min(15*time.Second, remaining))
 		defer cancel()
+		if expectExited != nil {
+			stopWatch := make(chan struct{})
+			defer close(stopWatch)
+			go func() {
+				select {
+				case <-expectExited:
+					cancel()
+				case <-stopWatch:
+				}
+			}()
+		}
 		l.Refresh(refreshCtx)
+		if refreshCtx.Err() != nil {
+			return nil, false, false
+		}
 		l.mu.Lock()
 		defer l.mu.Unlock()
-		return l.rowByIDLocked(modelID), l.carriedRows[modelID]
+		return l.rowByIDLocked(modelID), l.carriedRows[modelID], true
 	}
-	ticker := time.NewTicker(100 * time.Millisecond)
+	ticker := time.NewTicker(defaultDrainReconcileInterval)
 	defer ticker.Stop()
 	// With the corrective unload barrier already held under l.mu, no new use
-	// leases can enter; wait for any already-active leases to drain to zero so
-	// corrective teardown never unloads a model underneath a live caller.
+	// leases can enter; wait boundedly for any already-active leases to drain
+	// to zero so corrective teardown never unloads a model underneath a live
+	// caller.
 	waitActiveLeasesDrained := func() bool {
 		for {
-			if !owns() || genStale() {
+			if !owns() || genStale() || !time.Now().Before(drainDeadline) {
 				return false
 			}
 			if runner, ok := backend.(interface{ Running() bool }); ok && !runner.Running() {
@@ -3998,32 +4018,20 @@ func (l *Library) drainFencedBackendLoad(backend LoadableBackend, modelID string
 				l.leaseChanged = ch
 			}
 			l.mu.Unlock()
-			if expectExited != nil {
-				select {
-				case <-ch:
-				case <-expectExited:
-					if didCorrectiveUnload && owns() && !genStale() {
-						l.finalizeUnloadedModelsWithDisarm(map[string]struct{}{modelID: {}}, false)
-					}
-					return false
-				case <-l.ctx.Done():
-					return false
-				case <-ticker.C:
+			select {
+			case <-ch:
+			case <-expectExited:
+				if didCorrectiveUnload && owns() && !genStale() {
+					l.finalizeUnloadedModelsWithDisarm(map[string]struct{}{modelID: {}}, false)
 				}
-			} else {
-				select {
-				case <-ch:
-				case <-l.ctx.Done():
-					return false
-				case <-ticker.C:
-				}
+				return false
+			case <-l.ctx.Done():
+				return false
+			case <-ticker.C:
 			}
 		}
 	}
-	// Ownership is renewed across bounded waits: this loop exits only on
-	// a fresh terminal row, confirmed process exit, ownership loss, or
-	// library shutdown — never merely because one poll window elapsed
-	// while the row is missing and the original process stays alive.
+	attempts := 0
 	for {
 		if !owns() || genStale() {
 			return
@@ -4036,17 +4044,26 @@ func (l *Library) drainFencedBackendLoad(backend LoadableBackend, modelID string
 			}
 			return
 		}
+		if hasUnconfirmedTimeout() {
+			slog.Warn("local_models.fenced_backend_drain_unconfirmed_timeout", "model", modelID, "attempts", attempts)
+			return
+		}
 		if l.ctx.Err() != nil {
-			// Library closing: best-effort single corrective unload if the
-			// last known row is loaded and no active lease holds it, then stop
-			// draining.
+			// Library closing: best-effort single corrective unload within the
+			// remaining drain deadline if the load confirmed or last known row
+			// is loaded and no active lease holds it, then stop draining
+			// without waiting on Refresh.
 			l.mu.Lock()
 			row := l.rowByIDLocked(modelID)
 			hasLeases := l.hasActiveLeasesLocked(modelID)
 			l.mu.Unlock()
-			if row != nil && row.State == "loaded" && !hasLeases && owns() && !genStale() {
+			if (loadConfirmed || (row != nil && row.State == "loaded")) && !hasLeases && owns() && !genStale() && time.Now().Before(drainDeadline) {
 				notifyCorrectiveTeardown()
-				correctCtx, correctCancel := context.WithTimeout(context.Background(), 10*time.Second)
+				unloadDeadline := drainDeadline
+				if capDeadline := time.Now().Add(cleanupReserve); capDeadline.Before(unloadDeadline) {
+					unloadDeadline = capDeadline
+				}
+				correctCtx, correctCancel := context.WithDeadline(context.Background(), unloadDeadline)
 				err := unloadBackendModelForGeneration(correctCtx, backend, unloadable, modelID, expectGen, expectExited)
 				correctCancel()
 				if err == nil {
@@ -4055,11 +4072,20 @@ func (l *Library) drainFencedBackendLoad(backend LoadableBackend, modelID string
 			}
 			return
 		}
-		row, carried := refreshRow()
+		if attempts >= defaultDrainReconcileMaxAttempts || !time.Now().Before(pollDeadline) {
+			correctiveUnloadOnExhaustion()
+			slog.Warn("local_models.fenced_backend_drain_exhausted", "model", modelID, "attempts", attempts)
+			return
+		}
+		attempts++
+		row, carried, refreshed := refreshRow()
+		if !refreshed {
+			continue
+		}
 		if row != nil {
 			switch row.State {
 			case "loading":
-				// Server-side async load still in flight: wait for terminal.
+				// Server-side async load still in flight: wait boundedly for terminal.
 			case "loaded":
 				if !waitActiveLeasesDrained() {
 					return
@@ -4077,12 +4103,24 @@ func (l *Library) drainFencedBackendLoad(backend LoadableBackend, modelID string
 					default:
 					}
 				}
+				if !time.Now().Before(drainDeadline) {
+					return
+				}
 				notifyCorrectiveTeardown()
-				correctCtx, correctCancel := context.WithTimeout(context.Background(), 10*time.Second)
-				_ = unloadBackendModelForGeneration(correctCtx, backend, unloadable, modelID, expectGen, expectExited)
+				correctCtx, correctCancel := context.WithDeadline(l.ctx, drainDeadline)
+				unloadErr := unloadBackendModelForGeneration(correctCtx, backend, unloadable, modelID, expectGen, expectExited)
 				correctCancel()
+				if unloadErr != nil && (errors.Is(unloadErr, ErrOMLXAsyncLoadUnconfirmed) ||
+					errors.Is(unloadErr, ErrOMLXAsyncLoadTimeout) ||
+					errors.Is(unloadErr, errOMLXDeliberateStop) ||
+					errors.Is(unloadErr, errOMLXGenerationChanged) ||
+					errors.Is(unloadErr, errOMLXProcessExited) ||
+					errors.Is(unloadErr, errOMLXBackendClosed)) {
+					slog.Warn("local_models.fenced_backend_drain_unload_aborted", "model", modelID, "attempts", attempts)
+					return
+				}
 				didCorrectiveUnload = true
-				// Loop to confirm a FRESH idle row (carried loaded rows
+				// Loop boundedly to confirm a FRESH idle row (carried loaded rows
 				// never confirm settlement).
 			case "idle", "failed", "absent":
 				if !carried {
@@ -4109,25 +4147,32 @@ func (l *Library) drainFencedBackendLoad(backend LoadableBackend, modelID string
 					// (or failed server-side). Nothing remains.
 					return
 				}
-				// Carried rows are stale: keep polling for a fresh read.
+				// Carried rows are stale: keep polling boundedly for a fresh read.
 			default:
 				// downloading etc.: not terminal settlement yet.
 			}
 		}
-		// nil/missing row is NEVER settlement: keep ownership and poll.
-		if expectExited != nil {
-			select {
-			case <-expectExited:
-				// Original child exited: corrective cleanup for it ends
-				// now — never POST against a replacement process.
-				if didCorrectiveUnload && owns() && !genStale() {
-					l.finalizeUnloadedModelsWithDisarm(map[string]struct{}{modelID: {}}, false)
-				}
-				return
-			case <-ticker.C:
+		if (row == nil || row.State != "loaded") && hasUnconfirmedTimeout() {
+			slog.Warn("local_models.fenced_backend_drain_unconfirmed_timeout", "model", modelID, "attempts", attempts)
+			return
+		}
+		// Missing/carried rows are not immediate settlement, but reconciliation
+		// remains strictly bounded by attempts, pollWindowTimer, and l.ctx.
+		select {
+		case <-expectExited:
+			// Original child exited: corrective cleanup for it ends
+			// now — never POST against a replacement process.
+			if didCorrectiveUnload && owns() && !genStale() {
+				l.finalizeUnloadedModelsWithDisarm(map[string]struct{}{modelID: {}}, false)
 			}
-		} else {
-			<-ticker.C
+			return
+		case <-l.ctx.Done():
+			// Re-enter the top-of-loop shutdown check for best-effort cleanup.
+		case <-pollWindowTimer.C:
+			correctiveUnloadOnExhaustion()
+			slog.Warn("local_models.fenced_backend_drain_exhausted", "model", modelID, "attempts", attempts)
+			return
+		case <-ticker.C:
 		}
 	}
 }
@@ -4218,6 +4263,7 @@ func (l *Library) runBackendLoadActionWithOptions(
 			fencedOMLX          *OMLXBackend
 			fencedExpectedEpoch uint64
 			fencedLoadCtx       context.Context
+			loadConfirmed       bool
 			err                 error
 		)
 		if opts.usePresetGen && (runCtx.Err() != nil || !l.isPresetGenerationCurrent(modelID, presetGen)) {
@@ -4250,6 +4296,9 @@ func (l *Library) runBackendLoadActionWithOptions(
 					loadCtx = fencedLoadCtx
 				}
 				err = backend.LoadModel(loadCtx, modelID)
+				if err == nil {
+					loadConfirmed = true
+				}
 				if err == nil && fencedOMLX != nil {
 					err = fencedOMLX.verifyTuningEpoch(fencedExpectedEpoch)
 				}
@@ -4278,7 +4327,7 @@ func (l *Library) runBackendLoadActionWithOptions(
 					if opts.bindingSlot != nil {
 						drainGen, drainExited, drainDone = opts.bindingSlot.gen, opts.bindingSlot.exited, opts.bindingSlot.done
 					}
-					l.drainFencedBackendLoad(backend, modelID, opts.workerReservation, drainGen, drainExited, drainDone)
+					l.drainFencedBackendLoad(backend, modelID, opts.workerReservation, drainGen, drainExited, drainDone, loadConfirmed)
 				}()
 				fenced := crashRestartFencedRefusal
 				answer.give(&fenced)
@@ -4671,7 +4720,7 @@ func (l *Library) startLoadWithOptions(ctx context.Context, action Action, deadl
 			l.mu.Unlock()
 			hadBusySettle := !snapshotTrusted || (!settledBefore && settleWaited)
 			tool := l.currentTool()
-			if hadBusySettle && !action.Force && len(action.UnloadFirst) == 0 && tool != nil {
+			if hadBusySettle && !action.Force && len(action.UnloadFirst) == 0 && tool != nil && !tool.ownsLifecycle() {
 				if scan, rec, found := findDiskModelByID(tool.StateDirectory, action.Model); found {
 					if l.tryDiskLoadedFastPath(launchCtx, scan, rec, diskLoadedFastPathOptions{
 						touchActivity:   true,
@@ -4817,7 +4866,7 @@ func (l *Library) startLoadWithOptions(ctx context.Context, action Action, deadl
 			answer.give(&r)
 			return
 		}
-		needsReset := l.needsUnloadBeforeLoadLocked(action.Model)
+		needsReset := !l.currentTool().ownsLifecycle() && l.needsUnloadBeforeLoadLocked(action.Model)
 		var releaseReset func()
 		var resetInvalidated []string
 		var resetCancels []context.CancelFunc
@@ -4929,7 +4978,140 @@ type jobLaunchOptions struct {
 	hasValidatedPreset bool
 }
 
-// launchJobWithOptions spawns a download or load child process and supervises it,
+// startLibraryStreamWithFence reserves the reader and publisher together
+// before a mutation can be accepted. Neither belongs to the UI request's
+// lifetime.
+func (l *Library) startLibraryStreamWithFence(
+	ctx context.Context,
+	action Action,
+	gen uint64,
+	fenceLocked func() bool,
+	autoHandle *crashAutoRestartJobHandle,
+) (func(func([]byte) bool) jobTailResult, *wire.LocalModelActionRefusal) {
+	l.mu.Lock()
+	var reserveRefusal *wire.LocalModelActionRefusal
+	if r := l.launchRefusalLocked(gen); r != nil {
+		reserveRefusal = r
+	} else if fenceLocked != nil && !fenceLocked() {
+		r := crashRestartFencedRefusal
+		reserveRefusal = &r
+	} else {
+		l.wg.Add(2)
+	}
+	l.mu.Unlock()
+	if reserveRefusal != nil {
+		return nil, reserveRefusal
+	}
+	ok := false
+	defer func() {
+		if !ok {
+			l.wg.Add(-2)
+		}
+	}()
+	tool, version := l.toolHandle.Snapshot()
+	if tool == nil || !tool.installed() {
+		return nil, &wire.LocalModelActionRefusal{Code: CodeToolNotInstalled}
+	}
+	failure := &wire.LocalModelActionRefusal{Code: CodeToolFailed, Detail: "the Computer could not start the model task"}
+	if tool.hasManagement() {
+		release := l.holdKit()
+		defer func() {
+			if !ok {
+				release()
+			}
+		}()
+		client, err := l.modelClient(ctx, tool, version)
+		if err != nil {
+			return nil, failure
+		}
+		job, err := client.startJob(ctx, libraryActions, action)
+		if err != nil {
+			return nil, failure
+		}
+		l.mu.Lock()
+		fenced := l.launchRefusalLocked(gen)
+		if fenced == nil && fenceLocked != nil && !fenceLocked() {
+			r := crashRestartFencedRefusal
+			fenced = &r
+		}
+		if fenced == nil && autoHandle != nil {
+			autoHandle.setKillChild(func() { job.cancel(context.Background()) })
+		}
+		l.mu.Unlock()
+		if fenced != nil {
+			job.cancel(context.Background())
+			return nil, fenced
+		}
+		ok = true
+		return func(consume func([]byte) bool) jobTailResult {
+			defer release()
+			code, err := job.follow(l.ctx, func(raw []byte) { consume(raw) })
+			if err != nil && l.ctx.Err() == nil {
+				l.scheduleBackgroundRefresh()
+			}
+			return jobTailResult{exitCode: code}
+		}, nil
+	}
+	output, err := legacyOutput(l.jobDirectory)
+	if err != nil {
+		return nil, failure
+	}
+	cmd := tool.command(l.environment, action)
+	cmd.Stdout, cmd.Stderr = output, output
+	process.Prepare(cmd)
+	err = cmd.Start()
+	_ = output.Close()
+	if err != nil {
+		_ = os.Remove(output.Name())
+		slog.Warn("local_models.job_start_failed", "action", action.Name, "error", err)
+		return nil, failure
+	}
+	l.mu.Lock()
+	fencedByStop := l.stoppingCount > 0 || l.stopGen != gen
+	fencedByEpoch := !fencedByStop && fenceLocked != nil && !fenceLocked()
+	if !fencedByStop && !fencedByEpoch && autoHandle != nil {
+		jobCmd := cmd
+		autoHandle.setKillChild(func() { _ = jobCmd.Process.Kill() })
+	}
+	l.mu.Unlock()
+	if fencedByStop || fencedByEpoch {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		_ = os.Remove(output.Name())
+		refusal := stoppingRefusal
+		if fencedByEpoch {
+			refusal = crashRestartFencedRefusal
+		}
+		return nil, &refusal
+	}
+	exited := legacyExit(cmd)
+	ok = true
+	return func(consume func([]byte) bool) jobTailResult {
+		return l.tailLegacy(action, output.Name(), exited, consume)
+	}, nil
+}
+
+func readKitEvents[T any](l *Library, follow func(func([]byte) bool) jobTailResult, parse func([]byte) (T, bool), supervise func(<-chan T, <-chan jobTailResult)) {
+	events := make(chan T, 64)
+	ended := make(chan jobTailResult, 1)
+	go func() {
+		defer l.wg.Done()
+		defer close(events)
+		ended <- follow(func(raw []byte) bool {
+			event, ok := parse(raw)
+			if ok {
+				select {
+				case events <- event:
+				case <-l.ctx.Done():
+				}
+			}
+			return ok
+		})
+	}()
+	go func() { defer l.wg.Done(); supervise(events, ended) }()
+}
+
+// launchJobWithOptions spawns a download or load job and supervises it,
 // giving the first refusal or acceptance to answer. When refreshOnRefusal is
 // true (a reset-unload already changed state on disk), any refusal refreshes
 // the snapshot and signals runtimeChanged so the idle state is published. It
@@ -4943,7 +5125,6 @@ func (l *Library) launchJobWithOptions(
 	opts jobLaunchOptions,
 ) bool {
 	refreshOnRefusal := opts.refreshOnRefusal
-	fenceLocked := opts.fenceLocked
 	releaseUnloadFirst := opts.releaseUnloadFirst
 	unloadFirstTransferred := false
 	superviseSpawned := false
@@ -4955,22 +5136,6 @@ func (l *Library) launchJobWithOptions(
 			opts.autoHandle.closeDone()
 		}
 	}()
-	checkFenced := func() *wire.LocalModelActionRefusal {
-		l.mu.Lock()
-		defer l.mu.Unlock()
-		if r := l.launchRefusalLocked(gen); r != nil {
-			return r
-		}
-		if fenceLocked != nil && !fenceLocked() {
-			r := crashRestartFencedRefusal
-			return &r
-		}
-		return nil
-	}
-	if fenced := checkFenced(); fenced != nil {
-		answer.give(fenced)
-		return false
-	}
 	validatedPreset := opts.validatedPreset
 	hasValidatedPreset := opts.hasValidatedPreset
 	if action.Name == ActionLoad && !hasValidatedPreset {
@@ -4986,10 +5151,9 @@ func (l *Library) launchJobWithOptions(
 		validatedPreset = resolved
 		hasValidatedPreset = true
 	}
-	output, err := l.jobOutput()
-	if err != nil {
-		slog.Warn("local_models.job_output_failed", "error", err)
-		answer.give(&wire.LocalModelActionRefusal{Code: CodeToolFailed, Detail: "the Computer could not start localmodels"})
+	follow, refusal := l.startLibraryStreamWithFence(launchCtx, action, gen, opts.fenceLocked, opts.autoHandle)
+	if refusal != nil {
+		answer.give(refusal)
 		if (refreshOnRefusal || answer.missed()) && launchCtx.Err() == nil {
 			l.Refresh(launchCtx)
 			if refreshOnRefusal {
@@ -4998,99 +5162,9 @@ func (l *Library) launchJobWithOptions(
 		}
 		return false
 	}
-	// tail and superviseJob are reserved before the job starts, so no job
-	// starts unsupervised after Close or after StopAll begins.
-	l.mu.Lock()
-	var reserveRefusal *wire.LocalModelActionRefusal
-	if r := l.launchRefusalLocked(gen); r != nil {
-		reserveRefusal = r
-	} else if fenceLocked != nil && !fenceLocked() {
-		r := crashRestartFencedRefusal
-		reserveRefusal = &r
-	} else {
-		l.wg.Add(2)
-	}
-	l.mu.Unlock()
-	if reserveRefusal != nil {
-		_ = output.Close()
-		_ = os.Remove(output.Name())
-		answer.give(reserveRefusal)
-		return false
-	}
-	tool := l.currentTool()
-	if tool == nil {
-		l.wg.Add(-2)
-		_ = output.Close()
-		_ = os.Remove(output.Name())
-		answer.give(&wire.LocalModelActionRefusal{Code: CodeToolNotInstalled})
-		return false
-	}
-	cmd := tool.command(l.environment, action)
-	cmd.Stdout, cmd.Stderr = output, output
-	// Its own process group, outside any job object: the job must outlive
-	// this Daemon.
-	process.Prepare(cmd)
-	if err := cmd.Start(); err != nil {
-		l.wg.Add(-2)
-		_ = output.Close()
-		_ = os.Remove(output.Name())
-		slog.Warn("local_models.job_start_failed", "action", action.Name, "error", err)
-		answer.give(&wire.LocalModelActionRefusal{Code: CodeToolFailed, Detail: "the Computer could not start localmodels"})
-		if (refreshOnRefusal || answer.missed()) && launchCtx.Err() == nil {
-			l.Refresh(launchCtx)
-			if refreshOnRefusal {
-				l.runtimeChanged()
-			}
-		}
-		return false
-	}
-	_ = output.Close()
-	// If StopAll began or the crash-restart epoch changed during cmd.Start,
-	// terminate the just-spawned child before leaving preLaunch so it cannot
-	// leak a loaded engine or resurrect an unloaded model. Normal Close
-	// (without StopAll) intentionally leaves started jobs running across
-	// Daemon restarts.
-	l.mu.Lock()
-	fencedByStop := l.stoppingCount > 0 || l.stopGen != gen
-	fencedByEpoch := !fencedByStop && fenceLocked != nil && !fenceLocked()
-	if !fencedByStop && !fencedByEpoch && opts.autoHandle != nil {
-		// Register the kill hook atomically with the fence pass: an
-		// invalidation after this point cancels and reaps this child.
-		jobCmd := cmd
-		opts.autoHandle.setKillChild(func() { _ = jobCmd.Process.Kill() })
-	}
-	l.mu.Unlock()
-	if fencedByStop || fencedByEpoch {
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-		_ = os.Remove(output.Name())
-		if opts.autoHandle != nil {
-			opts.autoHandle.closeDone()
-		}
-		l.wg.Add(-2)
-		refusal := stoppingRefusal
-		if fencedByEpoch {
-			refusal = crashRestartFencedRefusal
-		}
-		answer.give(&refusal)
-		return false
-	}
-	slog.Info("local_models.job_started", "action", action.Name, "model", action.Model, "pid", cmd.Process.Pid)
-	exited := make(chan int, 1)
-	go func() {
-		_ = cmd.Wait()
-		exited <- cmd.ProcessState.ExitCode()
-	}()
-	events := make(chan libraryEvent, 64)
-	ended := make(chan jobTailResult, 1)
-	go func() {
-		defer l.wg.Done()
-		ended <- l.tail(action, output.Name(), exited, events)
-	}()
 	unloadFirstTransferred = true
 	superviseSpawned = true
-	go func() {
-		defer l.wg.Done()
+	readKitEvents(l, follow, parseEvent, func(events <-chan libraryEvent, ended <-chan jobTailResult) {
 		defer func() {
 			if r := recover(); r != nil {
 				slog.Error("local_models.supervise_job_panic", "action", action.Name, "model", action.Model, "panic", redact.Text(fmt.Sprint(r)))
@@ -5111,19 +5185,8 @@ func (l *Library) launchJobWithOptions(
 			validatedPreset:    validatedPreset,
 			hasValidatedPreset: hasValidatedPreset,
 		})
-	}()
+	})
 	return true
-}
-
-func (l *Library) jobOutput() (*os.File, error) {
-	if err := os.MkdirAll(l.jobDirectory, 0o700); err != nil {
-		return nil, err
-	}
-	name := make([]byte, 12)
-	if _, err := rand.Read(name); err != nil {
-		return nil, err
-	}
-	return os.OpenFile(filepath.Join(l.jobDirectory, hex.EncodeToString(name)+".jsonl"), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 }
 
 type jobTailResult struct {
@@ -5132,23 +5195,9 @@ type jobTailResult struct {
 	suppressed int
 }
 
-// tail reads event lines from the job's output file until the job exits,
-// then returns its exit code and bounded redacted non-JSON stderr tail. It
-// closes events.
-func (l *Library) tail(action Action, path string, exited <-chan int, events chan<- libraryEvent) jobTailResult {
-	defer close(events)
+// Older installed Kits publish both upgrades and model actions to JSONL.
+func (l *Library) tailLegacy(action Action, path string, exited <-chan int, consume func([]byte) bool) jobTailResult {
 	defer func() { _ = os.Remove(path) }()
-	file, err := os.Open(path)
-	if err != nil {
-		// The job outlives Close, so do not wait for it past then.
-		select {
-		case code := <-exited:
-			return jobTailResult{exitCode: code}
-		case <-l.ctx.Done():
-			return jobTailResult{exitCode: -1}
-		}
-	}
-	defer file.Close()
 	var (
 		stderrRing []string
 		logged     int
@@ -5180,40 +5229,12 @@ func (l *Library) tail(action Action, path string, exited <-chan int, events cha
 		}
 		suppressed++
 	}
-	handleLine := func(raw []byte) bool {
-		trimmed := bytes.TrimSpace(raw)
-		if len(trimmed) == 0 {
-			return true
+	code, _ := followLegacy(l.ctx, path, exited, func(line []byte) {
+		if !consume(line) {
+			recordNonEvent(line)
 		}
-		if event, ok := parseEvent(trimmed); ok {
-			select {
-			case events <- event:
-				return true
-			case <-l.ctx.Done():
-				return false
-			}
-		}
-		recordNonEvent(trimmed)
-		return true
-	}
-	tailer := newBoundedLineTailer(file, maxEventLine)
-	ticker := time.NewTicker(tailPollInterval)
-	defer ticker.Stop()
-	for {
-		if !tailer.Drain(handleLine) {
-			return jobTailResult{exitCode: -1, stderrTail: stderrRing, suppressed: suppressed}
-		}
-		select {
-		case code := <-exited:
-			if !tailer.Drain(handleLine) || !tailer.Flush(handleLine) {
-				return jobTailResult{exitCode: -1, stderrTail: stderrRing, suppressed: suppressed}
-			}
-			return jobTailResult{exitCode: code, stderrTail: stderrRing, suppressed: suppressed}
-		case <-l.ctx.Done():
-			return jobTailResult{exitCode: -1, stderrTail: stderrRing, suppressed: suppressed}
-		case <-ticker.C:
-		}
-	}
+	})
+	return jobTailResult{exitCode: code, stderrTail: stderrRing, suppressed: suppressed}
 }
 
 // superviseJob answers the action from its first event, then follows the
@@ -5285,9 +5306,6 @@ func (l *Library) superviseJobWithMode(action Action, events <-chan libraryEvent
 		l.mu.Lock()
 		clearOwnedJobLocked()
 		l.downloadTracker.clear(action.Model)
-		if action.Name == ActionLoad {
-			l.evictThinkingControlsForModelLocked(action.Model)
-		}
 		l.mu.Unlock()
 		if action.Name == ActionLoad && presetGen != 0 {
 			l.InvalidatePresetGenerationIf(action.Model, presetGen)
@@ -5302,6 +5320,12 @@ func (l *Library) superviseJobWithMode(action Action, events <-chan libraryEvent
 			Detail: "model job supervisor panicked",
 		}
 	}()
+	active := &job{
+		action:       action,
+		autoRestart:  autoRestart,
+		ensureOrigin: opts.ensureOrigin,
+		autoHandle:   opts.handle,
+	}
 	answered := false
 	accepted := false
 	reply := func(refusal *wire.LocalModelActionRefusal) {
@@ -5312,7 +5336,6 @@ func (l *Library) superviseJobWithMode(action Action, events <-chan libraryEvent
 			if accepted {
 				var invalidated []string
 				var warmupCancels []context.CancelFunc
-				candidate := &job{action: action, autoRestart: autoRestart, ensureOrigin: opts.ensureOrigin, autoHandle: opts.handle}
 				l.mu.Lock()
 				if action.Name == ActionLoad {
 					presetGen = l.nextPresetGenerationLocked(action.Model)
@@ -5332,8 +5355,8 @@ func (l *Library) superviseJobWithMode(action Action, events <-chan libraryEvent
 					}
 				}
 				if l.jobs[action.Model] == nil {
-					l.jobs[action.Model] = candidate
-					ownedJob = candidate
+					l.jobs[action.Model] = active
+					ownedJob = active
 				}
 				delete(l.causes, action.Model)
 				l.mu.Unlock()
@@ -5425,6 +5448,9 @@ func (l *Library) superviseJobWithMode(action Action, events <-chan libraryEvent
 	} else if final != nil {
 		outcome = final.Code
 	}
+	if action.Name == ActionDownload && outcome == "CANCELLED" && exitCode == 130 {
+		active.cancelled.Store(true)
+	}
 	attrs := []any{"action", action.Name, "model", action.Model,
 		"exit_code", exitCode, "outcome", outcome, "accepted", accepted}
 	if final != nil && final.Event == "error" && strings.TrimSpace(final.Detail) != "" {
@@ -5457,13 +5483,10 @@ func (l *Library) superviseJobWithMode(action Action, events <-chan libraryEvent
 	delete(l.cancelledDownloads, action.Model)
 	l.downloadTracker.clear(action.Model)
 	l.jobEnded[action.Model] = l.commits
-	if action.Name == ActionLoad {
-		l.evictThinkingControlsForModelLocked(action.Model)
-		if final != nil && final.Event == "result" {
-			delete(l.piInstances, action.Model)
-			l.touchActivityLocked(action.Model)
-			l.bumpLoadCommitEpochLocked(action.Model)
-		}
+	if action.Name == ActionLoad && final != nil && final.Event == "result" {
+		delete(l.piInstances, action.Model)
+		l.touchActivityLocked(action.Model)
+		l.bumpLoadCommitEpochLocked(action.Model)
 	}
 	if final != nil && final.Event == "error" {
 		if cause := final.cause(); cause != nil {
@@ -5512,7 +5535,7 @@ func (l *Library) superviseJobWithMode(action Action, events <-chan libraryEvent
 		} else {
 			slog.Warn("local_models.preset_freeze_on_load_failed", "model", action.Model, "error", redact.Text(presetErr.Error()))
 		}
-		if tool := l.currentTool(); tool != nil {
+		if tool := l.currentTool(); tool != nil && !tool.ownsLifecycle() {
 			if models, exists := ReadResumeLocalModels(tool.StateDirectory); exists && len(models) == 0 {
 				if err := ClearResumeLocalModels(tool.StateDirectory); err != nil {
 					slog.Warn("local_models.standby_resume_clear_failed", "error", err)
@@ -5590,7 +5613,8 @@ func (l *Library) phaseStarted(event libraryEvent) {
 	startedJobs := l.jobsAtReadStartLocked()
 	unloadFence := l.unloadFenceAtReadStartLocked()
 	l.mu.Unlock()
-	snapshot, _ := l.read(l.ctx)
+	tool, gen := l.toolHandle.Snapshot()
+	snapshot, parsedSpecs := l.read(l.ctx, tool, gen)
 	if l.ctx.Err() != nil {
 		l.refreshMu.Unlock()
 		return
@@ -5604,7 +5628,7 @@ func (l *Library) phaseStarted(event libraryEvent) {
 	if event.Phase == "load" || event.Phase == "warm" {
 		applyProgress(&snapshot, event)
 	}
-	l.reconcileProbes(l.ctx, &snapshot)
+	l.reconcileProbes(l.ctx, &snapshot, parsedSpecs)
 	if l.ctx.Err() != nil {
 		l.refreshMu.Unlock()
 		return
@@ -5796,7 +5820,7 @@ func applyProgressWithTracker(
 			return applyModelDownloadProgress(model, event.Phase, event, tracker, now)
 		case "load", "warm":
 			tracker.clear(id)
-			model.State, model.Download, model.Endpoint, model.ConcurrencyProbing, model.Error, model.Note = "loading", nil, nil, nil, nil, nil
+			model.State, model.Download, model.Endpoint, model.Error, model.Note = "loading", nil, nil, nil, nil
 			return true
 		default:
 			if bytesValue(event.Done) == 0 && bytesValue(event.Total) == 0 && bytesValue(event.BytesPerSecond) == 0 && model.State != "downloading" {
@@ -5834,11 +5858,11 @@ func applyModelDownloadProgress(
 	merged := mergeModelDownloadProgressWithTracker(tracker, model.ID, prevDownload, incoming, now)
 	if model.State == "downloading" &&
 		modelDownloadProgressEqual(model.Download, merged) &&
-		model.Endpoint == nil && model.ConcurrencyProbing == nil &&
+		model.Endpoint == nil &&
 		model.Error == nil && model.Note == nil {
 		return false
 	}
-	model.State, model.Download, model.Endpoint, model.ConcurrencyProbing, model.Error, model.Note = "downloading", merged, nil, nil, nil, nil
+	model.State, model.Download, model.Endpoint, model.Error, model.Note = "downloading", merged, nil, nil, nil
 	return true
 }
 
@@ -5897,12 +5921,13 @@ func (l *Library) pollAdopted(retryFailedRead bool) {
 			}
 		}
 		stateDir := ""
-		if tool := l.currentTool(); tool != nil {
+		tool := l.currentTool()
+		if tool != nil {
 			stateDir = tool.StateDirectory
 		}
 		l.mu.Unlock()
 
-		if available {
+		if available && !tool.hasManagement() {
 			activeJobs := make([]diskLibraryJob, 0, len(adoptedIDs))
 			allActive := true
 			for _, id := range adoptedIDs {
@@ -6020,9 +6045,6 @@ func applyDiskLibraryJobWithTracker(
 		if model.State != "downloading" && model.State != "loading" {
 			return false, false
 		}
-		if model.ConcurrencyProbing != nil && *model.ConcurrencyProbing {
-			return false, false
-		}
 		switch job.Kind {
 		case "download":
 			step := "download"
@@ -6048,27 +6070,25 @@ func applyDiskLibraryJobWithTracker(
 			}, now)
 			if model.State == "downloading" &&
 				modelDownloadProgressEqual(model.Download, merged) &&
-				model.Endpoint == nil && model.ConcurrencyProbing == nil &&
+				model.Endpoint == nil &&
 				model.Error == nil && model.Note == nil {
 				return false, false
 			}
 			model.State = "downloading"
 			model.Download = merged
 			model.Endpoint = nil
-			model.ConcurrencyProbing = nil
 			model.Error = nil
 			model.Note = nil
 			return true, shouldPublishDownloadImmediately(prevState, prevStep, merged.Step, merged.DoneBytes, merged.TotalBytes)
 		case "load":
 			if model.State == "loading" && model.Download == nil &&
-				model.Endpoint == nil && model.ConcurrencyProbing == nil &&
+				model.Endpoint == nil &&
 				model.Error == nil && model.Note == nil {
 				return false, false
 			}
 			model.State = "loading"
 			model.Download = nil
 			model.Endpoint = nil
-			model.ConcurrencyProbing = nil
 			model.Error = nil
 			model.Note = nil
 			return true, true
@@ -6101,10 +6121,6 @@ func (l *Library) isAdoptedJobLocked(model *wire.LocalModel) bool {
 	if model.State != "downloading" && model.State != "loading" {
 		return false
 	}
-	// The probing overlay can outlive its entry in l.probes until the next refresh.
-	if model.ConcurrencyProbing != nil && *model.ConcurrencyProbing {
-		return false
-	}
 	_, probing := l.probes[model.ID]
 	_, supervised := l.jobs[model.ID]
 	return !probing && !supervised
@@ -6115,13 +6131,26 @@ func (l *Library) isAdoptedJobLocked(model *wire.LocalModel) bool {
 type LocalModelLoadError struct {
 	Code    string
 	ModelID string
+	// Cause preserves the underlying error (such as airgap.ErrBlocked) for errors.Is/As.
+	Cause error
 }
 
 func (e *LocalModelLoadError) Error() string {
+	if e.Code == airgap.ErrorCodeCloudModelBlocked {
+		return "Air-Gapped Mode is active: remote Kit endpoints are blocked. Switch to a local loopback model to continue."
+	}
 	if e.Code == CodeModelNotDownloaded {
 		return fmt.Sprintf("local model %s is not downloaded on this Computer", e.ModelID)
 	}
 	return fmt.Sprintf("local model %s could not be loaded on this Computer (%s)", e.ModelID, e.Code)
+}
+
+// Unwrap returns the underlying cause error for errors.Is and errors.As checks.
+func (e *LocalModelLoadError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Cause
 }
 
 // EnsureLoaded codes that are not the tool's own.
@@ -6153,13 +6182,32 @@ type ensureLoad struct {
 // stops waiting leaves the load running, so the next Run finds the model
 // loaded; concurrent callers for one model share one load.
 func (l *Library) EnsureLoaded(ctx context.Context, piModel string) error {
+	piModel = NormalizeLocalPiModel(piModel)
+	if IsRemoteKitModel(piModel) {
+		return l.ensureRemoteKit(ctx, piModel)
+	}
 	if piModel == "" {
 		return l.WaitPendingUnloads(ctx)
 	}
-	if !l.hasAnySource() {
+	if IsByokRuntimeModel(piModel) {
 		return nil
 	}
 	tool := l.currentTool()
+	if tool == nil && IsLocalRuntimeModel(piModel) {
+		if err := l.toolHandle.activate(ctx, false); err != nil {
+			if len(l.backends) == 0 {
+				return &LocalModelLoadError{Code: CodeToolFailed, ModelID: piModel}
+			}
+			slog.Warn("local_models.kit_activate_failed_with_backends", "error", err)
+		}
+		tool = l.currentTool()
+	}
+	if !l.hasAnySource() {
+		if IsLocalRuntimeModel(piModel) {
+			return &LocalModelLoadError{Code: CodeToolNotInstalled, ModelID: piModel}
+		}
+		return nil
+	}
 	hasLegacyTool := tool != nil && tool.installed()
 	waitedFrom := time.Now()
 	// On the path from a person's message to the model's first token: a
@@ -6187,6 +6235,10 @@ func (l *Library) EnsureLoaded(ctx context.Context, piModel string) error {
 			return err
 		}
 	}
+	verified, err := l.ensureChatBinding(ctx, piModel)
+	if err != nil {
+		return err
+	}
 	l.mu.Lock()
 	read = l.current != nil
 	known = read && l.current.Available
@@ -6200,7 +6252,7 @@ func (l *Library) EnsureLoaded(ctx context.Context, piModel string) error {
 	cachedLoadedUnhealthy := false
 	failedCachedHealthURL := ""
 	if known && snapshotTrusted && !unloading && cached.State == "loaded" {
-		if l.cachedLoadedHealthy(ctx, *cached) {
+		if verified || l.cachedLoadedHealthy(ctx, *cached) {
 			if l.touchActivityIfNotUnloading(cached.ID) {
 				return nil
 			}
@@ -6223,7 +6275,7 @@ func (l *Library) EnsureLoaded(ctx context.Context, piModel string) error {
 	// $LOCALMODELS_STATE/runtime-index.json (localmodels.runtime-index/v1)
 	// with fallback to $LOCALMODELS_STATE/library/models/*.json + direct
 	// loopback /health.
-	if !unloading && hasLegacyTool && tool.StateDirectory != "" {
+	if !unloading && hasLegacyTool && tool.StateDirectory != "" && !tool.ownsLifecycle() {
 		if scan, rec, found := findDiskModelByPiModel(tool.StateDirectory, piModel); found {
 			sameDeadURL := cachedLoadedUnhealthy && failedCachedHealthURL != "" && rec.healthURL() == failedCachedHealthURL
 			needBgRefresh := !read || !snapshotTrusted || cached == nil || cached.State != "loaded" || cachedLoadedUnhealthy
@@ -6603,6 +6655,9 @@ func (l *Library) isUnloadingLocked(id string) bool {
 // downloaded library model in idle, loading, or failed state, false when it is
 // already loaded, not downloaded, or outside the library.
 func (l *Library) WillLoad(piModel string) bool {
+	if IsRemoteKitModel(piModel) {
+		return false
+	}
 	tool := l.currentTool()
 	hasLegacyTool := tool != nil && tool.installed()
 	if piModel == "" || (!hasLegacyTool && !l.hasLoadableBackend()) {
@@ -6639,9 +6694,17 @@ func (l *Library) IsLoadedHealthy(ctx context.Context, piModel string) bool {
 	if piModel == "" {
 		return !l.HasPendingUnload()
 	}
+	if IsRemoteKitModel(piModel) {
+		// Remote discovery never starts or loads an engine.
+		return l.ensureRemoteKit(ctx, NormalizeLocalPiModel(piModel)) == nil
+	}
+	verified, err := l.ensureChatBinding(ctx, piModel)
+	if err != nil {
+		return false
+	}
 	tool := l.currentTool()
 	if (tool == nil || !tool.installed()) && len(l.backends) == 0 {
-		return true
+		return !IsLocalRuntimeModel(piModel)
 	}
 	l.mu.Lock()
 	read := l.current != nil
@@ -6659,14 +6722,14 @@ func (l *Library) IsLoadedHealthy(ctx context.Context, piModel string) bool {
 		if unloading || row.State != "loaded" {
 			return false
 		}
-		return l.cachedLoadedHealthy(ctx, *row)
+		return verified || l.cachedLoadedHealthy(ctx, *row)
 	}
 	l.mu.Unlock()
 
 	// Cold cache: inspect runtime-index.json (with fallback to
 	// library/models/*.json) + loopback /health directly in Go without spawning
 	// a 5s Python status call.
-	if tool != nil && tool.StateDirectory != "" {
+	if tool != nil && tool.StateDirectory != "" && !tool.ownsLifecycle() {
 		if scan, rec, found := findDiskModelByPiModel(tool.StateDirectory, piModel); found {
 			return l.tryDiskLoadedFastPath(ctx, scan, rec, diskLoadedFastPathOptions{})
 		}
@@ -6739,10 +6802,34 @@ func EngineSupportsNativeJSONSchema(engine string) bool {
 	}
 }
 
+func (l *Library) backendHandlesRowLocked(row wire.LocalModel) bool {
+	for _, backend := range l.backends {
+		if loadable, ok := backend.(LoadableBackend); ok && loadable.HandlesModel(row) {
+			return true
+		}
+		if unloadable, ok := backend.(IdleUnloadableBackend); ok && unloadable.HandlesModel(row) {
+			return true
+		}
+		if backend.SupportsNativeJSONSchema(row) {
+			return true
+		}
+	}
+	return false
+}
+
+func (l *Library) backendSupportsNativeJSONSchemaLocked(row wire.LocalModel) bool {
+	for _, backend := range l.backends {
+		if backend.SupportsNativeJSONSchema(row) {
+			return true
+		}
+	}
+	return false
+}
+
 // SupportsNativeJSONSchema reports whether piModel names a known local library
 // model backed by llama.cpp, oMLX, MLX, a registered pluggable backend, or a
-// loaded PolyStrata deployment that natively enforces JSON Schema and, when
-// requested, streams unbuffered output.
+// Kit-observed runtime that natively enforces JSON Schema and, when requested,
+// streams unbuffered output.
 func (l *Library) SupportsNativeJSONSchema(piModel string, streaming bool) bool {
 	if l == nil || piModel == "" {
 		return false
@@ -6756,28 +6843,13 @@ func (l *Library) SupportsNativeJSONSchema(piModel string, streaming bool) bool 
 	if row == nil {
 		return false
 	}
-	for _, backend := range l.backends {
-		if backend.SupportsNativeJSONSchema(*row) {
-			return true
-		}
-	}
-	if EngineSupportsNativeJSONSchema(row.Engine) {
+	if l.backendSupportsNativeJSONSchemaLocked(*row) || EngineSupportsNativeJSONSchema(row.Engine) {
 		return true
 	}
-	if !isPolyStrataEngine(normalizeEngineName(row.Engine)) || row.State != "loaded" || row.Endpoint == nil {
-		return false
+	if observed := l.runtimeByModel[row.ID]; observed.matches(*row) {
+		return observed.jsonSchema && (!streaming || observed.streamingJSONSchema)
 	}
-	baseURL, ok := parseLoopbackBaseURL(row.Endpoint.BaseURL)
-	if !ok {
-		return false
-	}
-	result, cached := l.polySlots[row.ID]
-	if !cached || !polySlotMatchesRow(result, l.current.ToolVersion, *row, baseURL) {
-		return false
-	}
-	st := result.status
-	return st.hasStructuredOutput && st.constrainedDecoding &&
-		(!streaming || (st.streamBuffered != nil && !*st.streamBuffered))
+	return false
 }
 
 func (l *Library) lookupProbeAuth(model wire.LocalModel, baseURL string) (requestModel, apiKey string, ok bool) {
@@ -6897,26 +6969,28 @@ func normalizeModelTelemetryEngine(raw string) string {
 
 func (l *Library) recordDiskEnginesLocked(records []diskModelRecord) {
 	if l.diskEngines == nil {
-		l.diskEngines = make(map[string]string, len(records))
+		l.diskEngines = make(map[string]piServingHints, len(records))
 	}
 	for _, rec := range records {
 		if rec.State != "loaded" {
 			continue
 		}
-		engine := normalizeModelTelemetryEngine(rec.Engine)
+		engine := kitFamily(rec.Engine)
 		if engine == "" {
 			continue
 		}
 		if norm := NormalizeLocalPiModel(rec.PiModel); norm != "" {
-			l.diskEngines[norm] = engine
+			l.diskEngines[norm] = piServingHints{engine, rec.Progress}
 		}
 		if spec, ok := rec.toDirectPiSpec(); ok {
 			if norm := NormalizeLocalPiModel(spec.PiModel); norm != "" {
-				l.diskEngines[norm] = engine
+				l.diskEngines[norm] = piServingHints{engine, rec.Progress}
 			}
 		}
 	}
 }
+
+type piServingHints struct{ family, progress string }
 
 func (l *Library) rowEngineLocked(row wire.LocalModel) string {
 	if engine := normalizeModelTelemetryEngine(row.Engine); engine != "" {
@@ -6939,6 +7013,21 @@ func (l *Library) rowEngineLocked(row wire.LocalModel) string {
 		}
 	}
 	return ""
+}
+
+// PiSpecForModel returns the active DirectPiModelSpec matching piModel, if any.
+func (l *Library) PiSpecForModel(piModel string) (DirectPiModelSpec, bool) {
+	if l == nil || strings.TrimSpace(piModel) == "" {
+		return DirectPiModelSpec{}, false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, spec := range l.specs {
+		if sameLocalPiModel(spec.PiModel, piModel) {
+			return spec, true
+		}
+	}
+	return DirectPiModelSpec{}, false
 }
 
 // EngineForModel returns the normalized serving engine ("polystrata", "omlx",
@@ -6969,7 +7058,7 @@ func (l *Library) EngineForModel(piModel string) string {
 			}
 		}
 	}
-	return l.diskEngines[norm]
+	return l.diskEngines[norm].family
 }
 
 func (l *Library) touchActivity(id string) {
@@ -7025,6 +7114,7 @@ func (l *Library) syncLoadedActivityLocked(snapshot wire.LocalModelsSnapshot) {
 			delete(l.piInstances, id)
 		}
 	}
+	l.syncKitProcessLocked()
 	for id, act := range l.activity {
 		if _, stillLoaded := loaded[id]; !stillLoaded && act.activeLeases == 0 {
 			delete(l.activity, id)
@@ -7169,12 +7259,12 @@ func (l *Library) idleUnloadOne(id string, ensure *ensureLoad) {
 		slog.Info("local_models.idle_unloaded", "model", id, "engine", targetRow.Engine, "idle_seconds", int64(idleFor.Seconds()))
 		return
 	}
-	tool := l.currentTool()
+	tool, gen := l.toolHandle.Snapshot()
 	if tool == nil || !tool.installed() {
 		cancel()
 		return
 	}
-	stdout, exitCode, err := l.runOnceWithTool(unloadCtx, tool, Action{Name: ActionUnload, Model: id})
+	stdout, exitCode, err := l.runOnceWithTool(unloadCtx, tool, gen, Action{Name: ActionUnload, Model: id})
 	cancel()
 	if l.ctx.Err() != nil {
 		return

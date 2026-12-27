@@ -2788,6 +2788,30 @@ operations:
     exemption_reason: human_device_pairing
     notes: Human Local Computer enrollment, browser pairing, grant revocation, or removal.
   - method: GET
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/cua-blocked-apps
+    operation_id: getLocalComputerCuaBlockedApps
+    domain: computer
+    status: exempt
+    exemption_reason: human_decider_only
+    hard_deny: true
+    notes: "Hard DENY: Human owner Computer Use blocked-apps privacy boundary must never be exposed to Agent API or CLI."
+  - method: PUT
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/cua-blocked-apps
+    operation_id: setLocalComputerCuaBlockedApps
+    domain: computer
+    status: exempt
+    exemption_reason: human_decider_only
+    hard_deny: true
+    notes: "Hard DENY: Human owner Computer Use blocked-apps privacy boundary must never be modified via Agent API or CLI."
+  - method: GET
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/cua-blocked-apps/running
+    operation_id: listLocalComputerCuaRunningApps
+    domain: computer
+    status: exempt
+    exemption_reason: human_decider_only
+    hard_deny: true
+    notes: "Hard DENY: Human Settings picker for local running apps used to configure assistant privacy exclusions must never be exposed to Agent API or CLI."
+  - method: GET
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-gateway
     operation_id: getLocalComputerLocalGateway
     domain: models
@@ -3900,6 +3924,27 @@ operations:
     exemption_reason: ui_workflow_only
     notes: Human Personal Profile UI workflow endpoint.
   - method: GET
+    path: /v0/tenants/{tenantId}/personal-pulse/curation
+    operation_id: getPersonalPulseCuration
+    domain: personal-pulse
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human private Personal Pulse curation settings UI workflow endpoint.
+  - method: PUT
+    path: /v0/tenants/{tenantId}/personal-pulse/curation
+    operation_id: updatePersonalPulseCuration
+    domain: personal-pulse
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Editing Personal Pulse focus directives, muted topics, and nightly synthesis schedule is strictly human-only.
+  - method: GET
+    path: /v0/tenants/{tenantId}/personal-pulse/dream-curation-status
+    operation_id: getPersonalPulseDreamCurationStatus
+    domain: personal-pulse
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Lightweight read-only nightly Dreaming curation status for Wiki home card without loading full Moments.
+  - method: GET
     path: /v0/tenants/{tenantId}/personal-pulse/goals
     operation_id: listPersonalGoals
     domain: personal-pulse
@@ -4575,6 +4620,20 @@ operations:
     status: exempt
     exemption_reason: ui_workflow_only
     notes: Human interactive voice capture session lifecycle in UI.
+  - method: PATCH
+    path: /v0/tenants/{tenantId}/voice-settings
+    operation_id: patchVoiceSettings
+    domain: capture
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human interactive voice capture session lifecycle in UI.
+  - method: GET
+    path: /v0/tenants/{tenantId}/voice-settings/vocabulary/wiki-suggestions
+    operation_id: listVoiceVocabularyWikiSuggestions
+    domain: capture
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human interactive personal vocabulary suggestion picker in UI.
   - method: GET
     path: /v0/tenants/{tenantId}/webhooks
     operation_id: listTenantWebhooks
@@ -6387,3 +6446,39 @@ operations:
     status: exempt
     exemption_reason: ui_workflow_only
     notes: Non-blocking browser UI lookup and background summary queue for collapsed Room activity groups.
+  - method: POST
+    path: /v0/tenants/{tenantId}/ops-canvas/handoff-wires/{wireId}/send-back
+    operation_id: sendBackOpsCanvasHandoffWire
+    domain: ops-canvas
+    status: exempt
+    exemption_reason: human_decider_only
+    hard_deny: true
+    notes: Human-owner-only review send-back gate with durable send_back_limit circuit breaker; agents must never bypass owner review.
+  - method: GET
+    path: /v0/tenants/{tenantId}/ops-canvas/workflow/export
+    operation_id: exportOpsCanvasWorkflow
+    domain: ops-canvas
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human-owned Agent Operations Canvas declarative .linger-workflow.yaml export.
+  - method: POST
+    path: /v0/tenants/{tenantId}/ops-canvas/workflow/validate
+    operation_id: validateOpsCanvasWorkflow
+    domain: ops-canvas
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Stateless fail-closed validation of declarative .linger-workflow.yaml templates for canvas authoring.
+  - method: POST
+    path: /v0/tenants/{tenantId}/ops-canvas/workflow/import
+    operation_id: importOpsCanvasWorkflow
+    domain: ops-canvas
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human-driven atomic instantiation of declarative .linger-workflow.yaml templates onto Ops Canvas handoff wires.
+  - method: POST
+    path: /v0/tenants/{tenantId}/ops-canvas/workflow/diff
+    operation_id: diffOpsCanvasWorkflow
+    domain: ops-canvas
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Risk-tiered template update diff preview surfacing review gate removals and privilege expansions before import.

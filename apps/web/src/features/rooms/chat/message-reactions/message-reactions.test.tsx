@@ -12,7 +12,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import type { ComponentProps, ReactNode } from "react";
+import { StrictMode, type ComponentProps, type ReactNode } from "react";
 import { MemoryRouter } from "react-router";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { translate } from "@/i18n/language";
@@ -40,6 +40,7 @@ import { MessageTimeline } from "../message-timeline";
 import { createRoomProjection } from "../room-projection";
 import emojiData from "@emoji-mart/data/sets/15/native.json";
 
+import { MessageReactionBar } from "./message-reaction-bar";
 import {
   buildReactionCatalog,
   reactionCategoryLabel,
@@ -47,6 +48,7 @@ import {
   searchReactionCatalog,
 } from "./reaction-catalog";
 import {
+  hasOwnReaction,
   messageSupportsReactions,
   toggleMessageReaction,
 } from "./reaction-state";
@@ -690,5 +692,33 @@ describe("Agent cheer on Reactions", () => {
       "[@media(pointer:coarse)]:min-h-9",
     );
     expect(chip).not.toHaveClass("h-6");
+  });
+
+  it("ignores null reaction elements cleanly under React.StrictMode (#2752)", () => {
+    const malformed = message({
+      reactions: [
+        null,
+        { reaction_id: "+1", actor_ids: ["human-1"] },
+        { emoji: "\u{1F525}", actor_ids: null },
+      ] as unknown as TeamHubMessage["reactions"],
+    });
+    expect(hasOwnReaction(malformed, "+1", "human-1")).toBe(true);
+    expect(
+      toggleMessageReaction(malformed.reactions, "+1", "human-1", false),
+    ).toEqual([{ emoji: "\u{1F525}", actor_ids: null }]);
+
+    render(
+      <StrictMode>
+        <MessageReactionBar
+          actorDisplayNames={{ "human-1": "Alex" }}
+          actorKinds={{ "human-1": "human" }}
+          currentActorId="human-1"
+          error={false}
+          message={malformed}
+        />
+      </StrictMode>,
+    );
+
+    expect(screen.getByRole("button", { name: /^Thumbs Up 1/ })).toBeVisible();
   });
 });

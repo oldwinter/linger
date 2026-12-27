@@ -17,6 +17,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/realtime"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
+	"golang.org/x/sync/errgroup"
 )
 
 const (
@@ -305,9 +306,54 @@ func (s *Service) AuthorizedRoom(ctx context.Context, accountID, roomID string) 
 // background Tasks currently running for visible Rooms; a running Room is not
 // also reported failed.
 func (s *Service) TenantRoomActivity(ctx context.Context, accountID, tenantID string) (httpapi.TenantRoomActivity, error) {
-	return tenantRoomActivity(ctx, s.queries, accountID, tenantID)
+	var (
+		workingIDs []string
+		failedRows []store.ListFailedRoomRunsForTenantAccountRow
+		taskRows   []store.ListTenantRunningTasksRow
+	)
+	g, groupCtx := errgroup.WithContext(ctx)
+	g.Go(func() error {
+		var err error
+		workingIDs, err = s.queries.ListRunningRoomIDsForTenantAccount(groupCtx, store.ListRunningRoomIDsForTenantAccountParams{
+			TenantID:  tenantID,
+			AccountID: accountID,
+		})
+		if err != nil {
+			return internal("load Room activity", err)
+		}
+		return nil
+	})
+	g.Go(func() error {
+		var err error
+		failedRows, err = s.queries.ListFailedRoomRunsForTenantAccount(groupCtx, store.ListFailedRoomRunsForTenantAccountParams{
+			TenantID:  tenantID,
+			AccountID: accountID,
+		})
+		if err != nil {
+			return internal("load failed Room activity", err)
+		}
+		return nil
+	})
+	g.Go(func() error {
+		var err error
+		taskRows, err = s.queries.ListTenantRunningTasks(groupCtx, store.ListTenantRunningTasksParams{
+			TenantID:  tenantID,
+			AccountID: accountID,
+		})
+		if err != nil {
+			return internal("load running Tasks activity", err)
+		}
+		return nil
+	})
+	if err := g.Wait(); err != nil {
+		return httpapi.TenantRoomActivity{}, err
+	}
+	return buildTenantRoomActivity(workingIDs, failedRows, taskRows), nil
 }
 
+// tenantRoomActivity runs the three activity queries sequentially so callers
+// bound to a single-connection pgx.Tx never issue concurrent queries on one
+// transaction.
 func tenantRoomActivity(ctx context.Context, queries *store.Queries, accountID, tenantID string) (httpapi.TenantRoomActivity, error) {
 	workingIDs, err := queries.ListRunningRoomIDsForTenantAccount(ctx, store.ListRunningRoomIDsForTenantAccountParams{TenantID: tenantID, AccountID: accountID})
 	if err != nil {
@@ -321,6 +367,14 @@ func tenantRoomActivity(ctx context.Context, queries *store.Queries, accountID, 
 	if err != nil {
 		return httpapi.TenantRoomActivity{}, internal("load running Tasks activity", err)
 	}
+	return buildTenantRoomActivity(workingIDs, failedRows, taskRows), nil
+}
+
+func buildTenantRoomActivity(
+	workingIDs []string,
+	failedRows []store.ListFailedRoomRunsForTenantAccountRow,
+	taskRows []store.ListTenantRunningTasksRow,
+) httpapi.TenantRoomActivity {
 	failedIDs, failedRooms := tenantFailedRoomModels(failedRows, workingIDs)
 	runningTasks := tenantRunningTaskModels(taskRows)
 	return httpapi.TenantRoomActivity{
@@ -328,7 +382,7 @@ func tenantRoomActivity(ctx context.Context, queries *store.Queries, accountID, 
 		FailedRoomIds:  failedIDs,
 		FailedRooms:    &failedRooms,
 		RunningTasks:   &runningTasks,
-	}, nil
+	}
 }
 
 // DismissTenantFailedRoomRuns idempotently persists per-Human dismissals for

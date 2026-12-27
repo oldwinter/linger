@@ -75,6 +75,7 @@ const nodeEntry = (target) =>
 // The Windows launcher serves as both the stable bin/linger-computer-*.exe
 // commands and the TeamHub CLI entry.
 const WINDOWS_LAUNCHER_ENTRY = "cli/teamhub.exe";
+const WINDOWS_INSTALLER_ENTRY = "installer/linger-computer.ps1";
 const INSTALLER_ENTRY = "installer/linger-computer.sh";
 const RELEASE_TIMESTAMP = new Date("2000-01-01T00:00:00.000Z");
 const GZIP_LEVEL = 9;
@@ -328,16 +329,27 @@ const buildApplicationArchives = async (
     path.join(applicationBundle, INSTALLER_ENTRY),
   );
   await chmod(path.join(applicationBundle, INSTALLER_ENTRY), 0o755);
+  // Self-update binds deployment metadata after both archive digests are known.
+  if (targets.some(windows)) {
+    await publishWindowsInstallers(path.join(applicationBundle, "installer"));
+  }
   const cliEntries = await validatedApplicationEntries(applicationBundle);
   await assertApplicationBundle(applicationBundle, cliEntries);
   const staging = path.join(temporaryRoot, "app-archives");
   // Stage Go binaries sequentially so each cross-compilation uses its own
   // Go build parallelism without launching 5 concurrent Go toolchains.
   const preparedTargets = [];
+  const buildErrors = [];
   for (const target of targets) {
     const bundle = path.join(temporaryRoot, "app", target);
     await cp(applicationBundle, bundle, { recursive: true });
-    await stageGoBinaries(bundle, target, version);
+    try {
+      await stageGoBinaries(bundle, target, version);
+    } catch (error) {
+      // Settle the remaining targets without publishing a partial release.
+      buildErrors.push(error);
+      continue;
+    }
     for (const entry of [daemonEntry(target), cliEntry(target)]) {
       if (
         !hasReleaseExecutableMode(
@@ -356,14 +368,16 @@ const buildApplicationArchives = async (
     }
     preparedTargets.push({ target, bundle });
   }
+  if (buildErrors.length) throw buildErrors[0];
   const archives = await allSettledOrThrow(
     preparedTargets.map(async ({ target, bundle }) => {
-      // Windows does not update itself, so it needs no bash installer.
       const entries = [
         ...cliEntries,
         cliEntry(target),
         daemonEntry(target),
-        ...(windows(target) ? [WINDOWS_LAUNCHER_ENTRY] : [INSTALLER_ENTRY]),
+        ...(windows(target)
+          ? [WINDOWS_LAUNCHER_ENTRY, WINDOWS_INSTALLER_ENTRY]
+          : [INSTALLER_ENTRY]),
       ].map((entry) => [entry, entry]);
       return [
         target,

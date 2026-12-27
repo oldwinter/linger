@@ -1,6 +1,5 @@
 import { Delete02Icon, Download01Icon } from "@hugeicons/core-free-icons";
 import { useId, type ReactNode } from "react";
-import { Link } from "react-router";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -30,6 +29,10 @@ import {
   voiceModelCapabilityLabels,
   voiceModelSummary,
 } from "./voice-model-choice";
+import {
+  VoiceSettingsLink,
+  VoiceUnavailableMessage,
+} from "./voice-settings-layout";
 import { voiceSettingsMessages as m } from "./voice-settings.messages";
 import {
   formatDownloadLiveAnnouncement,
@@ -37,7 +40,10 @@ import {
   formatSpeechSize,
   useSteadyModelDownload,
 } from "./voice-speech-copy";
-import { ttsFallbackReasonCopy, ttsUnavailableMessage } from "./voice-tts-copy";
+import {
+  ttsFallbackReasonCopy,
+  ttsUnavailableMessages,
+} from "./voice-tts-copy";
 import {
   TtsModelSpecStrip,
   VoiceFallbackBanner,
@@ -118,7 +124,7 @@ export function VoiceTtsModelRow({
           message={m.ttsUnavailableNoComputerBody}
           tags={{
             link: (text: ReactNode) => (
-              <ComputersLink tenantId={tenantId}>{text}</ComputersLink>
+              <VoiceSettingsLink tenantId={tenantId}>{text}</VoiceSettingsLink>
             ),
           }}
         />
@@ -170,7 +176,7 @@ export function VoiceTtsModelRow({
           message={m.ttsUnavailableOfflineBody}
           tags={{
             link: (text: ReactNode) => (
-              <ComputersLink tenantId={tenantId}>{text}</ComputersLink>
+              <VoiceSettingsLink tenantId={tenantId}>{text}</VoiceSettingsLink>
             ),
           }}
           values={{ name: resolvedName }}
@@ -199,13 +205,12 @@ export function VoiceTtsModelRow({
         }
         title={title}
       >
-        <RichMessage
-          message={ttsUnavailableMessage(code)}
-          tags={{
-            link: (text: ReactNode) => (
-              <ComputersLink tenantId={tenantId}>{text}</ComputersLink>
-            ),
-          }}
+        <VoiceUnavailableMessage
+          code={code}
+          computerId={computerId}
+          messages={ttsUnavailableMessages}
+          remote={view.remote}
+          tenantId={tenantId}
         />
       </TtsUnavailableRow>
     );
@@ -254,7 +259,11 @@ export function VoiceTtsModelRow({
 
   return (
     <div className="space-y-2" data-tts-model-row>
-      {view?.available && !view.viewer_is_owner ? (
+      {view?.remote ? (
+        <p className="px-1 text-xs text-muted-foreground">
+          {t(m.remoteSynthesis)}
+        </p>
+      ) : view?.available && !view.viewer_is_owner ? (
         <p className="px-1 text-xs text-muted-foreground">
           {t(m.ttsUnavailableReadOnly)}
         </p>
@@ -495,23 +504,6 @@ function TtsUnavailableRow({
         </div>
       ) : null}
     </div>
-  );
-}
-
-function ComputersLink({
-  children,
-  tenantId,
-}: {
-  children: ReactNode;
-  tenantId: string;
-}) {
-  return (
-    <Link
-      className="font-medium text-foreground underline underline-offset-2 hover:text-app-info focus-visible:rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-      to={`/t/${encodeURIComponent(tenantId)}/settings/computers`}
-    >
-      {children}
-    </Link>
   );
 }
 

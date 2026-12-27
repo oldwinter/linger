@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -118,7 +119,17 @@ func (s *Service) resolveArchiveRecoveryForSpeech(ctx context.Context, speechCfg
 	if err != nil || !ready {
 		return nil, defaultRecoveryBlockOptions, s.archiveRecoveryConcurrency, false, err
 	}
-	return s.archiveASR, defaultRecoveryBlockOptions, s.archiveRecoveryConcurrency, true, nil
+	asr := s.archiveASR
+	if keyed, ok := asr.(*voicetranscription.KeyedSonioxTranscriber); ok {
+		if speechCfg.Provider != "" || len(speechCfg.SpokenLanguages) > 0 || len(speechCfg.CustomVocabulary) > 0 || strings.TrimSpace(speechCfg.Language) != "" {
+			hints := speechCfg.SpokenLanguages
+			if len(hints) == 0 && speechCfg.Language != "" && speechCfg.Language != "auto" {
+				hints = []string{speechCfg.Language}
+			}
+			asr = keyed.WithSpeechOptions(hints, speechCfg.CustomVocabulary)
+		}
+	}
+	return asr, defaultRecoveryBlockOptions, s.archiveRecoveryConcurrency, true, nil
 }
 
 func (s *Service) SetArchiveRecoveryConcurrency(limit int) {

@@ -319,6 +319,10 @@ func (l *Library) RequiresUseLease(piModel string) bool {
 		l.mu.Unlock()
 		return false
 	}
+	if IsRemoteKitModel(trimmed) {
+		l.mu.Unlock()
+		return true
+	}
 	if isDefaultPiSelector(trimmed) {
 		pending := l.hasPendingLifecycleTransitionLocked()
 		hasLoaded := false
@@ -384,6 +388,17 @@ func (l *Library) hasActiveLeasesLocked(modelID string) bool {
 	return act != nil && act.activeLeases > 0
 }
 
+func (l *Library) remoteOriginAllowedLocked(norm string) (loaded bool, configured bool, allowed bool) {
+	if load := l.remote[norm]; load != nil {
+		return true, true, load.spec.kit != nil && isRemoteKitOriginAllowedByAirgap(load.spec.kit.origin)
+	}
+	conn, err := readRemoteConnection(l.stateDirectory, norm)
+	if err != nil {
+		return false, false, false
+	}
+	return false, true, isRemoteKitOriginAllowedByAirgap(conn.Origin)
+}
+
 // CanWakeModel reports whether piModel refers to a local library model that is
 // already loaded or can be loaded on demand (via the localmodels tool or a
 // pluggable LoadableBackend).
@@ -402,6 +417,10 @@ func (l *Library) CanWakeModel(piModel string) bool {
 	defer l.mu.Unlock()
 	if l.closed {
 		return false
+	}
+	if IsRemoteKitModel(trimmed) {
+		_, configured, allowed := l.remoteOriginAllowedLocked(NormalizeLocalPiModel(trimmed))
+		return configured && allowed
 	}
 	if row := l.rowByPiModelLocked(trimmed); row != nil {
 		if row.State == "loaded" {
@@ -799,7 +818,13 @@ func (l *Library) AcquireUseChecked(piModel string) (string, func(), bool) {
 
 	var ids []string
 	leasedPiModel := ""
-	if isDefaultPiSelector(trimmed) {
+	if IsRemoteKitModel(trimmed) {
+		norm := NormalizeLocalPiModel(trimmed)
+		if loaded, _, allowed := l.remoteOriginAllowedLocked(norm); loaded && allowed {
+			ids = []string{norm}
+			leasedPiModel = norm
+		}
+	} else if isDefaultPiSelector(trimmed) {
 		// Never grant a partial default-model lease while any local model is
 		// reserved for unloading or engine restart; callers wait for the
 		// transition to settle and reselect under l.mu.
@@ -878,7 +903,11 @@ func (l *Library) AcquireUseChecked(piModel string) (string, func(), bool) {
 		if l.isUnloadingLocked(id) || l.isEngineRestartingLocked(id) {
 			continue
 		}
-		if l.current != nil {
+		if IsRemoteKitModel(id) {
+			if loaded, _, allowed := l.remoteOriginAllowedLocked(id); !loaded || !allowed {
+				continue
+			}
+		} else if l.current != nil {
 			if !l.current.Available {
 				continue
 			}
@@ -914,7 +943,14 @@ func (l *Library) AcquireUseChecked(piModel string) (string, func(), bool) {
 		hadSnapshot := l.current != nil
 		expectedInstances := make(map[string]*PiModelInstance, len(leased))
 		expectedEndpoints := make(map[string]string, len(leased))
+		expectedRemotes := make(map[string]*remoteLoad, len(leased))
 		for _, id := range leased {
+			if IsRemoteKitModel(id) {
+				if load := l.remote[id]; load != nil {
+					expectedRemotes[id] = load
+				}
+				continue
+			}
 			if inst := l.piInstances[id]; inst != nil {
 				expectedInstances[id] = inst
 			}
@@ -929,7 +965,7 @@ func (l *Library) AcquireUseChecked(piModel string) (string, func(), bool) {
 			cancel()
 		}
 		lock()
-		if !l.verifyLeasedModelsLocked(trimmed, startStopGen, hadSnapshot, leased, expectedInstances, expectedEndpoints) {
+		if !l.verifyLeasedModelsLocked(trimmed, startStopGen, hadSnapshot, leased, expectedInstances, expectedEndpoints, expectedRemotes) {
 			return "", func() {}, false
 		}
 	}
@@ -956,6 +992,7 @@ func (l *Library) verifyLeasedModelsLocked(
 	leased []string,
 	expectedInstances map[string]*PiModelInstance,
 	expectedEndpoints map[string]string,
+	expectedRemotes map[string]*remoteLoad,
 ) bool {
 	if l.closed || l.stoppingCount > 0 || l.stopGen != startStopGen {
 		return false
@@ -963,12 +1000,33 @@ func (l *Library) verifyLeasedModelsLocked(
 	if isDefaultPiSelector(trimmedSelector) && l.hasPendingLifecycleTransitionLocked() {
 		return false
 	}
-	if hadSnapshot && (l.current == nil || !l.current.Available) {
+	hasLocalLeased := false
+	for _, id := range leased {
+		if !IsRemoteKitModel(id) {
+			hasLocalLeased = true
+			break
+		}
+	}
+	if hasLocalLeased && hadSnapshot && (l.current == nil || !l.current.Available) {
 		return false
 	}
 	for _, id := range leased {
 		if l.isUnloadingLocked(id) || l.isEngineRestartingLocked(id) {
 			return false
+		}
+		if IsRemoteKitModel(id) {
+			expectedRemote := expectedRemotes[id]
+			currentRemote := l.remote[id]
+			if expectedRemote == nil || currentRemote == nil || currentRemote != expectedRemote {
+				return false
+			}
+			if currentRemote.spec.kit == nil ||
+				currentRemote.spec.kit != expectedRemote.spec.kit ||
+				currentRemote.instance != expectedRemote.instance ||
+				!isRemoteKitOriginAllowedByAirgap(currentRemote.spec.kit.origin) {
+				return false
+			}
+			continue
 		}
 		if expectedInst := expectedInstances[id]; expectedInst != nil && l.piInstances[id] != expectedInst {
 			return false
@@ -1023,6 +1081,11 @@ func (l *Library) IsModelLoadedReady(piModelOrID string) bool {
 	if l.closed {
 		l.mu.Unlock()
 		return false
+	}
+	if IsRemoteKitModel(trimmed) {
+		loaded, _, allowed := l.remoteOriginAllowedLocked(NormalizeLocalPiModel(trimmed))
+		l.mu.Unlock()
+		return loaded && allowed
 	}
 	if l.current != nil {
 		if !l.current.Available {
@@ -1315,7 +1378,11 @@ func (l *Library) UnloadIdleModels(ctx context.Context, targetModelID string) Id
 			if backend != nil {
 				err = backend.UnloadModel(unloadCtx, modelID)
 			} else {
-				stdout, exitCode, err = l.runOnceWithTool(unloadCtx, tool, Action{Name: ActionUnload, Model: modelID})
+				snapTool, gen := l.toolHandle.Snapshot()
+				if snapTool == nil {
+					snapTool = tool
+				}
+				stdout, exitCode, err = l.runOnceWithTool(unloadCtx, snapTool, gen, Action{Name: ActionUnload, Model: modelID})
 			}
 			cancel()
 

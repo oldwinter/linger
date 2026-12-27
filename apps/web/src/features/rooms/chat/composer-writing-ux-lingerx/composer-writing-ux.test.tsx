@@ -14,6 +14,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { TeamHubMessage } from "@/features/teamhub/teamhub-types";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 import zhWritingShard from "@/i18n/locales/lingerx/composer-writing-ux.zh-CN.json";
+import {
+  InterfaceContext,
+  type useInterfaceMode,
+} from "../../interface-mode/workspace-context";
 import type { RoomComposerDocumentContext } from "../../room-drafts";
 import { ChatUxSettingsRow } from "../chat-ux-lingerx/chat-ux-settings-row";
 import {
@@ -670,13 +674,38 @@ describe("N1 Focus Writing Sheet lossless sync, modal A11y, and voice-risk compl
     expect(lengthStatus).toHaveClass("tabular-nums");
   });
 
-  it("hides contradictory delivery keycaps in mod-enter mode while keeping default enter mode unchanged", async () => {
+  it("hides contradictory delivery keycaps in mod-enter mode and Everyday mode while keeping Engineering enter mode unchanged", async () => {
     const onSend = vi.fn().mockResolvedValue(undefined);
-    renderWithQuery(<MessageComposer agentWorking onSend={onSend} />);
+    const engineeringMode = {
+      simple: false,
+    } as unknown as NonNullable<ReturnType<typeof useInterfaceMode>>;
+    const everydayMode = {
+      simple: true,
+    } as unknown as NonNullable<ReturnType<typeof useInterfaceMode>>;
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const renderMode = (
+      mode: NonNullable<ReturnType<typeof useInterfaceMode>>,
+    ) => (
+      <QueryClientProvider client={queryClient}>
+        <InterfaceContext value={mode}>
+          <MessageComposer agentWorking onSend={onSend} />
+        </InterfaceContext>
+      </QueryClientProvider>
+    );
+    const { rerender } = render(renderMode(engineeringMode));
+
+    // Empty composer while agentWorking shows zero Queue/Steer pill.
+    expect(screen.queryByTestId("composer-delivery-mode-toggle")).toBeNull();
+
+    const textarea = screen.getByRole("textbox", { name: "Message Room" });
+    fireEvent.change(textarea, { target: { value: "Follow-up task" } });
 
     const deliveryToggle = screen.getByTestId("composer-delivery-mode-toggle");
 
-    // Default "enter" mode: keycap visible and shortcut-bearing label preserved.
+    // Default "enter" mode in Engineering: keycap visible and shortcut-bearing label preserved.
     expect(deliveryToggle.querySelector("kbd")).not.toBeNull();
     expect(deliveryToggle.getAttribute("aria-label")).toMatch(
       /^Switch to Queue \((⌘↵|Ctrl\+↵)\)$/u,
@@ -684,6 +713,20 @@ describe("N1 Focus Writing Sheet lossless sync, modal A11y, and voice-risk compl
     expect(deliveryToggle.getAttribute("title")).toMatch(
       /^Switch to Queue \((⌘↵|Ctrl\+↵)\)$/u,
     );
+
+    // Everyday mode hides the ⌘↩ keycap even in default "enter" mode.
+    rerender(renderMode(everydayMode));
+    expect(
+      screen.getByTestId("composer-delivery-mode-toggle").querySelector("kbd"),
+    ).toBeNull();
+    expect(screen.getByTestId("composer-delivery-mode-toggle")).toHaveAttribute(
+      "aria-label",
+      "Switch to Queue",
+    );
+    rerender(renderMode(engineeringMode));
+    expect(
+      screen.getByTestId("composer-delivery-mode-toggle").querySelector("kbd"),
+    ).not.toBeNull();
 
     // Switch to "mod-enter" mode: keycap hidden and shortcut-free aria-label/title used.
     act(() => {

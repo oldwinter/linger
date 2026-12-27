@@ -415,11 +415,13 @@ export const runnerGatewayEnvelopeSchema = {
         "google_direct",
         "local_models_forward_compat",
         "local_speech_forward_compat",
+        "remote_audio_metadata",
         "windows_git_bash",
         "local_models_kit_update",
         "local_models_kit_current_engines",
         "local_models_kit_auto_update",
         "local_models_engine_upgrade",
+        "local_models_inactive",
         "byok_concurrency",
         "byok_display_name",
         "local_gateway_v1",
@@ -445,6 +447,7 @@ export const runnerGatewayEnvelopeSchema = {
         "dsh_extensions",
         "model_response_truncation",
         "system_telemetry_pinned_source",
+        "runtime_catalog_diagnostic_codes",
         "runtime_diagnostics_pending",
       ],
     },
@@ -554,6 +557,11 @@ export const runnerGatewayEnvelopeSchema = {
                 "RUNTIME_AUTHENTICATION_REQUIRED",
                 "RUNTIME_INCOMPATIBLE",
                 "RUNTIME_DIAGNOSTIC_FAILED",
+                "RUNTIME_PROXY_UNREACHABLE",
+                "RUNTIME_CATALOG_UPSTREAM_FAILED",
+                "RUNTIME_CATALOG_TIMEOUT",
+                "RUNTIME_CATALOG_EMPTY",
+                "RUNTIME_CATALOG_STALE",
               ],
             },
             message: {
@@ -4110,6 +4118,9 @@ export const runnerGatewayEnvelopeSchema = {
         "dsh_extensions_uninstall",
         "dsh_extensions_probe",
         "dsh_extensions_refresh_market",
+        "cua_blocked_apps_get",
+        "cua_blocked_apps_set",
+        "cua_blocked_apps_list_running",
         "local_benchmark_start",
         "local_benchmark_status",
         "local_benchmark_cancel",
@@ -5735,8 +5746,8 @@ export const runnerGatewayEnvelopeSchema = {
     },
     LocalModelsUnavailableCode: {
       description:
-        "Why a Computer reports no model library: TOOL_NOT_INSTALLED when the Computer config names no localmodels tool, TOOL_FAILED when the tool did not answer library status.",
-      enum: ["TOOL_NOT_INSTALLED", "TOOL_FAILED"],
+        "TOOL_NOT_INSTALLED means there is no Kit. TOOL_INACTIVE means an installed Kit is idle until requested. TOOL_FAILED means setup or library status failed.",
+      enum: ["TOOL_NOT_INSTALLED", "TOOL_INACTIVE", "TOOL_FAILED"],
     },
     LocalModelActionRefusalCode: {
       description:
@@ -7519,6 +7530,12 @@ export const runnerGatewayEnvelopeSchema = {
       pattern: "^(auto|[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*)$",
       maxLength: 32,
     },
+    LocalSpokenLanguage: {
+      type: "string",
+      pattern: "^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*$",
+      minLength: 2,
+      maxLength: 32,
+    },
     LocalSpeechEngine: {
       description:
         "Speech inference engine identifier (such as sherpa-onnx, whisper.cpp, or a newer localmodels speech engine). Engines outside sherpa-onnx and whisper.cpp travel only when runner.welcome service_features names local_speech_forward_compat.",
@@ -7801,6 +7818,10 @@ export const runnerGatewayEnvelopeSchema = {
       additionalProperties: false,
       required: ["available", "observed_at", "models"],
       properties: {
+        remote: {
+          type: "boolean",
+          description: "The remote Kit host manages this deployment.",
+        },
         available: {
           type: "boolean",
         },
@@ -8075,6 +8096,22 @@ export const runnerGatewayEnvelopeSchema = {
             },
             language: {
               $ref: "#/$defs/LocalSpeechLanguage",
+            },
+            spoken_languages: {
+              type: "array",
+              maxItems: 8,
+              items: {
+                $ref: "#/$defs/LocalSpokenLanguage",
+              },
+            },
+            custom_vocabulary: {
+              type: "array",
+              maxItems: 200,
+              items: {
+                type: "string",
+                minLength: 1,
+                maxLength: 64,
+              },
             },
             use_gpu: {
               type: "boolean",
@@ -8499,6 +8536,10 @@ export const runnerGatewayEnvelopeSchema = {
       additionalProperties: false,
       required: ["available", "observed_at", "models"],
       properties: {
+        remote: {
+          type: "boolean",
+          description: "The remote Kit host manages this deployment.",
+        },
         available: {
           type: "boolean",
         },

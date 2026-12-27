@@ -5,11 +5,15 @@ import dev.oldwinter.lingerx.R
 internal enum class PreferenceItem(val label: Int, val icon: Int) {
     MODE(R.string.mode_title, R.drawable.ic_graphite_monitor),
     APPEARANCE(R.string.connect_theme_label, R.drawable.ic_graphite_sun),
+    OLED_TRUE_BLACK(R.string.ux_pref_oled_true_black_label, R.drawable.ic_town_eye),
     LANGUAGE(R.string.connect_language_label, R.drawable.ic_town_globe),
     HAPTICS(R.string.more_haptics_label, R.drawable.ic_town_waveform),
     RICH_HAPTICS(R.string.ux_pref_rich_haptics_label, R.drawable.ic_town_sparkles),
     POWER_SAVE_MOTION_GUARD(R.string.ux_pref_power_save_motion_label, R.drawable.ic_town_flash),
     SWIPE_TO_REPLY(R.string.ux_pref_swipe_to_reply_label, R.drawable.ic_town_compose),
+    PROXIMITY_EARPIECE(R.string.ux_pref_proximity_earpiece_label, R.drawable.ic_town_phone),
+    FLIP_TO_MUTE(R.string.ux_pref_flip_to_mute_label, R.drawable.ic_town_mic_off),
+    LOCK_SCREEN_PRIVACY(R.string.ux_pref_lock_screen_privacy_label, R.drawable.ic_town_eye_off),
     RETURN_SENDS(R.string.settings_return_sends_label, R.drawable.ic_town_keyboard),
     LOCK(R.string.settings_biometric_label, R.drawable.ic_town_lock),
 }

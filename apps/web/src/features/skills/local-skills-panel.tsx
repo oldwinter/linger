@@ -31,6 +31,8 @@ import type {
 } from "@/features/teamhub/teamhub-types";
 import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
+import { uxA11yW2Messages as uxa } from "@/i18n/ux-a11y-w2.messages";
+import { compactAriaTarget } from "@/lib/aria-target";
 
 import {
   isSkillFilterActive,
@@ -934,6 +936,20 @@ export function LocalSkillsPanel({
                   const metadataItems = rawMetadataItems.filter((item) =>
                     item.label.trim(),
                   );
+                  const normalizedSkillName = compactAriaTarget(
+                    candidate.name,
+                  ).replace(/^\/+/, "");
+                  const skillTarget = normalizedSkillName
+                    ? `/${normalizedSkillName}`
+                    : "";
+                  const importActionLabel = isImportingThisRow
+                    ? t(m.localImportingButton)
+                    : existingOwned
+                      ? t(m.localUpdateLibraryButton)
+                      : t(m.localImportButton);
+                  const excerptActionLabel = t(
+                    isExpanded ? m.hideExcerpt : m.showExcerpt,
+                  );
 
                   return (
                     <li
@@ -1007,6 +1023,14 @@ export function LocalSkillsPanel({
                         <div className="flex shrink-0 items-center gap-1.5">
                           {isReady ? (
                             <Button
+                              aria-label={
+                                skillTarget
+                                  ? t(uxa.actionOnTarget, {
+                                      action: importActionLabel,
+                                      target: skillTarget,
+                                    })
+                                  : undefined
+                              }
                               data-voice-risk="never"
                               disabled={importMutation.isPending}
                               onClick={() =>
@@ -1023,18 +1047,20 @@ export function LocalSkillsPanel({
                               type="button"
                             >
                               <Icon icon={Download01Icon} size={12} />
-                              <span>
-                                {isImportingThisRow
-                                  ? t(m.localImportingButton)
-                                  : existingOwned
-                                    ? t(m.localUpdateLibraryButton)
-                                    : t(m.localImportButton)}
-                              </span>
+                              <span>{importActionLabel}</span>
                             </Button>
                           ) : null}
                           {candidate.manifest_excerpt ? (
                             <button
                               aria-expanded={isExpanded}
+                              aria-label={
+                                skillTarget
+                                  ? t(uxa.actionOnTarget, {
+                                      action: excerptActionLabel,
+                                      target: skillTarget,
+                                    })
+                                  : undefined
+                              }
                               className="inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-1 text-[11px] font-medium text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                               onClick={() =>
                                 setExpandedKey(isExpanded ? null : rowKey)
@@ -1049,7 +1075,7 @@ export function LocalSkillsPanel({
                                 }
                                 size={12}
                               />
-                              {t(isExpanded ? m.hideExcerpt : m.showExcerpt)}
+                              {excerptActionLabel}
                             </button>
                           ) : null}
                         </div>

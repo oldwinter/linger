@@ -19,6 +19,11 @@ import (
 // X-oMLX-Cache-Store: off so auxiliary calls do not evict hot dialog KV blocks.
 const PiOMLXCacheStoreOffEnvKey = "LINGER_PI_OMLX_CACHE_STORE_OFF"
 
+// PiOMLXCacheOffEnvKey instructs Pi extensions to set X-oMLX-Cache: off so
+// incognito/ephemeral chats and pure probes neither read nor write oMLX >= v0.8.6
+// prefix cache blocks.
+const PiOMLXCacheOffEnvKey = "LINGER_PI_OMLX_CACHE_OFF"
+
 //go:embed pi_structured_output.mjs
 var piStructuredOutputExtensionSource []byte
 
@@ -105,11 +110,11 @@ func WritePiRequestOptionsExtension(scratchDir string, opts PiRequestOptions) (s
 	if err := privatefs.EnsureDir(scratchDir); err != nil {
 		return "", err
 	}
-	options, err := json.Marshal(opts)
+	data, err := json.Marshal(opts)
 	if err != nil {
 		return "", err
 	}
-	if err := privatefs.WriteFile(filepath.Join(scratchDir, "structured.json"), options, true); err != nil {
+	if err := privatefs.WriteFile(filepath.Join(scratchDir, "structured.json"), data, true); err != nil {
 		return "", err
 	}
 	extPath := filepath.Join(scratchDir, "pi_structured_output.mjs")
@@ -140,7 +145,7 @@ func InvokePiModel(ctx context.Context, profile Profile, dir, scratchDir, instru
 
 // InvokePiModelWithExtension runs a single tool-free RPC turn on Pi and
 // optionally loads extensionFile (used to inject native response_format
-// json_schema for managed local models such as llama.cpp, oMLX, and MLX, or
+// json_schema on capable endpoints such as llama.cpp, oMLX, and MLX, or
 // X-oMLX-Cache-Store: off for one-shot auxiliary calls).
 func InvokePiModelWithExtension(ctx context.Context, profile Profile, dir, scratchDir, instructionsFile, extensionFile, model, prompt, effort string) (outcome Outcome, reportedModel string, err error) {
 	return InvokePiModelStreaming(ctx, profile, dir, scratchDir, instructionsFile, extensionFile, model, prompt, effort, nil)
@@ -241,11 +246,15 @@ func invokePiModelStreaming(ctx context.Context, profile Profile, dir, scratchDi
 	}
 	proc.sessionDir, proc.cancel, proc.releaseTemp = residencyKey, stop, releaseTemp
 	proc.providerEndpoints = piLoadProviderEndpoints(piAgentDirFromEnv(childEnvironment(env)))
-	proc.strataPinActive = strings.TrimSpace(env[piStrataPinEnvKey]) != ""
 	proc.res.bindLive(residencyKey, profile, "", proc.pid, "pi", proc.alive)
 	proc.run()
 	defer func() {
-		confirmed := proc.stop()
+		var confirmed bool
+		if ctx.Err() != nil {
+			confirmed = proc.stopAfterAbort()
+		} else {
+			confirmed = proc.stop()
+		}
 		if confirmed {
 			piResidents.forget(proc)
 		} else {
@@ -293,8 +302,8 @@ func invokePiModelStreaming(ctx context.Context, profile Profile, dir, scratchDi
 	defer cancel()
 	turn := newPiTurn(runCtx, cancel, proc, false, releaseFence{}, profile.Logger)
 	turn.operationID = profile.TaskID
-	turn.strataPinActive = proc.strataPinActive
 	turn.localEngine = normalizePiLocalEngine(profile.LocalEngine)
+	turn.omlxController = profile.OMLXController
 	turn.oneShot = true
 	turn.contextWindow = piModelPositiveInt(catalog.Model.ContextWindow)
 	turn.maxTokens = piModelPositiveInt(catalog.Model.MaxTokens)

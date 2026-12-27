@@ -29,6 +29,7 @@ internal class VoiceClient(
     private val client = Mutex()
     private data class Lease(val attempt: Long, val owner: LingerUiState)
     private var lease: Lease? = null // only under client, on IO
+    @Volatile private var reboundOwner: Pair<VoicePreparedSessionDto, LingerUiState>? = null
 
     @Volatile var generation = 0L
         private set
@@ -45,11 +46,38 @@ internal class VoiceClient(
     @MainThread
     fun current(attempt: Long) = attempt == generation && !closed && changes == 0
 
+    private fun effectiveLeaseOwner(active: Lease): LingerUiState {
+        val rebound = reboundOwner
+        val activeSession = active.owner.activeVoiceSession
+        if (rebound != null && activeSession != null && rebound.first === activeSession &&
+            LockedVoiceContinuationPolicy.matchesOriginalOwner(
+                origin = active.owner.identityKey(),
+                candidate = rebound.second.identityKey(),
+            )
+        ) {
+            return rebound.second.copy(activeVoiceSession = activeSession)
+        }
+        return active.owner
+    }
+
+    /**
+     * Rebinds the active voice lease to a newly verified same-owner workspace generation
+     * (e.g. G7 -> G9 after biometric unlock) so subsequent `voice.endSession` and
+     * `voice.refreshToken` carry the updated generation without crossing accounts/hosts.
+     */
+    @MainThread
+    fun rebindOwner(session: VoicePreparedSessionDto, newOwner: LingerUiState) {
+        if (closed) return
+        reboundOwner = session to newOwner
+    }
+
     private fun drain() {
         val previous = lease ?: return
+        val owner = effectiveLeaseOwner(previous)
         lease = null
+        reboundOwner = null
         try {
-            release(previous.owner)
+            release(owner)
         } catch (_: Exception) {
             // Best-effort once. A retry might target the next client.
         }
@@ -102,10 +130,19 @@ internal class VoiceClient(
     suspend fun refresh(
         session: VoicePreparedSessionDto,
         request: () -> VoiceConnectionCredentialDto?,
+    ) = refreshWithOwner(session) { request() }
+
+    suspend fun refreshWithOwner(
+        session: VoicePreparedSessionDto,
+        request: (LingerUiState) -> VoiceConnectionCredentialDto?,
     ) = withContext(io) {
         client.withLock {
             val active = lease
-            if (!closed && active?.attempt == generation && active.owner.activeVoiceSession === session) request() else null
+            if (!closed && active?.attempt == generation && active.owner.activeVoiceSession === session) {
+                request(effectiveLeaseOwner(active))
+            } else {
+                null
+            }
         }
     }
 

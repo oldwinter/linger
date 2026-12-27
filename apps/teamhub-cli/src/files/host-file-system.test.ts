@@ -1,8 +1,8 @@
-import { spawn } from "node:child_process";
 import * as fs from "node:fs/promises";
 import {
   mkdir,
   mkdtemp,
+  readdir,
   readFile,
   realpath,
   rm,
@@ -17,12 +17,19 @@ import {
 } from "@linger/service-kit/windows-private";
 import {
   createHostFileExclusive,
+  isWindowsFileSharingError,
   protectWindowsDirectories,
   replaceHostFile,
   type WindowsHelperExecOptions,
   type WindowsHelperExecResult,
 } from "./host-file-system.js";
 import { TeamHubFileError } from "./teamhub-working-copies.js";
+import {
+  createWindowsFileLockRegistry,
+  defaultForceKillChild,
+  runWithAttachedLockRelease,
+  type WindowsFileLockRegistry,
+} from "./windows-file-lock.test-helper.js";
 
 vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs/promises")>();
@@ -35,6 +42,14 @@ const rename = vi.mocked(fs.rename);
 const link = vi.mocked(fs.link);
 const platform = process.platform;
 const roots: string[] = [];
+const lockRegistry = createWindowsFileLockRegistry();
+const trackedRegistries = new Set<WindowsFileLockRegistry>();
+
+function trackLockRegistry(): WindowsFileLockRegistry {
+  const registry = createWindowsFileLockRegistry();
+  trackedRegistries.add(registry);
+  return registry;
+}
 
 function stubPlatform(value: NodeJS.Platform) {
   Object.defineProperty(process, "platform", { value, configurable: true });
@@ -55,55 +70,264 @@ afterEach(async () => {
   vi.useRealTimers();
   rename.mockReset().mockImplementation(actual.rename);
   link.mockReset().mockImplementation(actual.link);
-  await Promise.all(
-    roots.splice(0).map((value) =>
-      rm(value, {
-        recursive: true,
-        force: true,
-        maxRetries: 10,
-        retryDelay: 50,
-      }),
-    ),
-  );
+  const registries = [lockRegistry, ...trackedRegistries];
+  trackedRegistries.clear();
+  try {
+    const settled = await Promise.allSettled(
+      registries.map((registry) => registry.releaseAll({ force: true })),
+    );
+    const failures = settled.flatMap((result) =>
+      result.status === "rejected" ? [result.reason] : [],
+    );
+    if (failures.length === 1) throw failures[0];
+    if (failures.length > 1) {
+      throw new AggregateError(
+        failures,
+        `Failed to clean up ${String(failures.length)} lock registries`,
+      );
+    }
+  } finally {
+    await Promise.all(
+      roots.splice(0).map((value) =>
+        rm(value, {
+          recursive: true,
+          force: true,
+          maxRetries: 10,
+          retryDelay: 50,
+        }),
+      ),
+    );
+  }
 });
 
 describe("replaceHostFile", () => {
-  it("retries Windows sharing violations until the rename succeeds", async () => {
-    stubPlatform("win32");
-    rename
-      .mockRejectedValueOnce(errno("EBUSY"))
-      .mockRejectedValueOnce(errno("EBUSY"))
-      .mockResolvedValueOnce(undefined);
-    await expect(replaceHostFile("a", "b")).resolves.toBeUndefined();
-    expect(rename).toHaveBeenCalledTimes(3);
-  });
+  it.each(["EPERM", "EACCES", "EBUSY"])(
+    "retries transient Windows %s sharing violations until rename succeeds",
+    async (code) => {
+      let clock = 0;
+      const delays: number[] = [];
+      rename
+        .mockRejectedValueOnce(errno(code))
+        .mockRejectedValueOnce(errno(code))
+        .mockRejectedValueOnce(errno(code))
+        .mockResolvedValueOnce(undefined);
+      await expect(
+        replaceHostFile("a", "b", undefined, {
+          platform: "win32",
+          sleep: async (ms) => {
+            delays.push(ms);
+            clock += ms;
+          },
+          now: () => clock,
+        }),
+      ).resolves.toBeUndefined();
+      expect(rename).toHaveBeenCalledTimes(4);
+      expect(delays).toEqual([25, 50, 100]);
+    },
+  );
 
-  it("rethrows the original error once the Windows budget is spent", async () => {
+  it("caps exponential backoff and obeys the Windows retry budget", async () => {
     vi.useFakeTimers();
     stubPlatform("win32");
     const error = errno("EPERM");
+    const observedDelays: number[] = [];
+    const observedAttempts: number[] = [];
     rename.mockRejectedValue(error);
-    const pending = replaceHostFile("a", "b");
+    const pending = replaceHostFile("a", "b", undefined, {
+      onRetry: (retryError, attempt, delayMs) => {
+        expect(retryError).toBe(error);
+        observedAttempts.push(attempt);
+        observedDelays.push(delayMs);
+      },
+    });
     const outcome = expect(pending).rejects.toBe(error);
     await vi.runAllTimersAsync();
     await outcome;
-    expect(rename.mock.calls.length).toBeGreaterThan(2);
+
+    expect(observedDelays.slice(0, 6)).toEqual([25, 50, 100, 200, 250, 250]);
+    expect(Math.max(...observedDelays)).toBe(250);
+    expect(observedDelays.reduce((total, delay) => total + delay, 0)).toBe(
+      5_000,
+    );
+    expect(observedAttempts).toEqual(
+      Array.from({ length: observedDelays.length }, (_, index) => index + 1),
+    );
+    expect(rename).toHaveBeenCalledTimes(observedDelays.length + 1);
   });
 
-  it("does not retry other Windows errors", async () => {
-    stubPlatform("win32");
-    const error = errno("ENOENT");
-    rename.mockRejectedValue(error);
-    await expect(replaceHostFile("a", "b")).rejects.toBe(error);
-    expect(rename).toHaveBeenCalledTimes(1);
+  it("bounds Windows retries by elapsed wall-clock time when attempts are slow", async () => {
+    let clock = 0;
+    const delays: number[] = [];
+    const error = errno("EPERM");
+    rename.mockImplementation(async () => {
+      clock += 300;
+      throw error;
+    });
+    await expect(
+      replaceHostFile("a", "b", undefined, {
+        platform: "win32",
+        retryBudgetMs: 1_000,
+        sleep: async (ms) => {
+          delays.push(ms);
+          clock += ms;
+        },
+        now: () => clock,
+      }),
+    ).rejects.toBe(error);
+    expect(delays).toEqual([25, 50, 25]);
+    expect(rename).toHaveBeenCalledTimes(4);
+    expect(clock).toBe(1_300);
   });
 
-  it("does not retry outside Windows", async () => {
-    stubPlatform("linux");
-    const error = errno("EBUSY");
-    rename.mockRejectedValue(error);
-    await expect(replaceHostFile("a", "b")).rejects.toBe(error);
+  it("retries wrapped Windows sharing errors thrown by beforeReplace and reruns beforeReplace", async () => {
+    let clock = 0;
+    let checks = 0;
+    const delays: number[] = [];
+    const beforeReplace = vi.fn(async () => {
+      checks += 1;
+      if (checks <= 2) {
+        throw new Error("file unavailable", { cause: errno("EPERM") });
+      }
+    });
+    rename.mockResolvedValueOnce(undefined);
+    await expect(
+      replaceHostFile("a", "b", beforeReplace, {
+        platform: "win32",
+        sleep: async (ms) => {
+          delays.push(ms);
+          clock += ms;
+        },
+        now: () => clock,
+      }),
+    ).resolves.toBeUndefined();
+    expect(beforeReplace).toHaveBeenCalledTimes(3);
     expect(rename).toHaveBeenCalledTimes(1);
+    expect(delays).toEqual([25, 50]);
+  });
+
+  it("aborts immediately when beforeReplace throws a non-sharing error", async () => {
+    const failure = new Error("target changed");
+    const sleep = vi.fn(async () => {});
+    const onRetry = vi.fn();
+    const beforeReplace = vi.fn(async () => {
+      throw failure;
+    });
+    await expect(
+      replaceHostFile("a", "b", beforeReplace, {
+        platform: "win32",
+        sleep,
+        onRetry,
+      }),
+    ).rejects.toBe(failure);
+    expect(beforeReplace).toHaveBeenCalledTimes(1);
+    expect(rename).not.toHaveBeenCalled();
+    expect(sleep).not.toHaveBeenCalled();
+    expect(onRetry).not.toHaveBeenCalled();
+  });
+
+  it.each(["ENOENT", "EINVAL", "EISDIR"])(
+    "fails immediately on non-retryable Windows %s error without waiting",
+    async (code) => {
+      const error = errno(code);
+      const sleep = vi.fn(async () => {});
+      const onRetry = vi.fn();
+      rename.mockRejectedValue(error);
+      await expect(
+        replaceHostFile("a", "b", undefined, {
+          platform: "win32",
+          sleep,
+          onRetry,
+        }),
+      ).rejects.toBe(error);
+      expect(rename).toHaveBeenCalledTimes(1);
+      expect(sleep).not.toHaveBeenCalled();
+      expect(onRetry).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["linux", "darwin"] as const)(
+    "does not retry sharing errors on %s",
+    async (nonWindowsPlatform) => {
+      for (const code of ["EPERM", "EACCES", "EBUSY"]) {
+        rename.mockReset();
+        const error = errno(code);
+        const sleep = vi.fn(async () => {});
+        const onRetry = vi.fn();
+        rename.mockRejectedValue(error);
+        await expect(
+          replaceHostFile("a", "b", undefined, {
+            platform: nonWindowsPlatform,
+            sleep,
+            onRetry,
+          }),
+        ).rejects.toBe(error);
+        expect(rename).toHaveBeenCalledTimes(1);
+        expect(sleep).not.toHaveBeenCalled();
+        expect(onRetry).not.toHaveBeenCalled();
+      }
+    },
+  );
+
+  it("replaces real files without leaving stray temp files on success and preserves target on permanent failure", async () => {
+    const directory = await root();
+    const target = path.join(directory, "book.xlsx");
+    const source = path.join(directory, "book.tmp");
+    await writeFile(target, "old");
+    await writeFile(source, "new");
+
+    let clock = 0;
+    rename
+      .mockRejectedValueOnce(errno("EPERM"))
+      .mockImplementationOnce(actual.rename);
+    await replaceHostFile(source, target, undefined, {
+      platform: "win32",
+      sleep: async (ms) => {
+        clock += ms;
+      },
+      now: () => clock,
+    });
+    expect(await readFile(target, "utf8")).toBe("new");
+    expect(await readdir(directory)).toEqual(["book.xlsx"]);
+
+    const secondSource = path.join(directory, "book-2.tmp");
+    await writeFile(secondSource, "blocked");
+    const permanent = errno("EPERM");
+    rename.mockRejectedValue(permanent);
+    await expect(
+      replaceHostFile(secondSource, target, undefined, {
+        platform: "win32",
+        retryBudgetMs: 100,
+        sleep: async (ms) => {
+          clock += ms;
+        },
+        now: () => clock,
+      }),
+    ).rejects.toBe(permanent);
+    expect(await readFile(target, "utf8")).toBe("new");
+    expect(await readFile(secondSource, "utf8")).toBe("blocked");
+  });
+
+  it("classifies direct and wrapped Windows sharing errors accurately", () => {
+    expect(isWindowsFileSharingError(errno("EPERM"), "win32")).toBe(true);
+    expect(isWindowsFileSharingError(errno("EACCES"), "win32")).toBe(true);
+    expect(isWindowsFileSharingError(errno("EBUSY"), "win32")).toBe(true);
+    expect(
+      isWindowsFileSharingError(
+        new Error("wrapped", { cause: errno("EPERM") }),
+        "win32",
+      ),
+    ).toBe(true);
+    expect(
+      isWindowsFileSharingError(
+        Object.assign(new Error("direct", { cause: new Error("detail") }), {
+          code: "EPERM",
+        }),
+        "win32",
+      ),
+    ).toBe(true);
+    expect(isWindowsFileSharingError(errno("ENOENT"), "win32")).toBe(false);
+    expect(isWindowsFileSharingError(errno("EPERM"), "linux")).toBe(false);
+    expect(isWindowsFileSharingError("EPERM", "win32")).toBe(false);
   });
 });
 
@@ -164,39 +388,434 @@ describe("createHostFileExclusive", () => {
   );
 });
 
-describe("replaceHostFile on Windows", () => {
-  const powershell = path.win32.join(
-    process.env.SystemRoot ?? "C:\\Windows",
-    "System32",
-    "WindowsPowerShell",
-    "v1.0",
-    "powershell.exe",
-  );
-
-  // Holds the file open without delete sharing, as Office does.
-  async function holdOpen(file: string, milliseconds: number) {
-    const child = spawn(
-      powershell,
-      [
-        "-NoLogo",
-        "-NoProfile",
-        "-NonInteractive",
-        "-Command",
-        `$f = [IO.File]::Open($env:HOLD_PATH, 'Open', 'Read', 'None'); [Console]::Out.WriteLine('held'); Start-Sleep -Milliseconds ${milliseconds}; $f.Close()`,
+describe("Windows file lock test helper lifecycle", () => {
+  it("tracks a lock until exit and shares one idempotent release promise on graceful exit", async () => {
+    const registry = trackLockRegistry();
+    const lock = await registry.acquireLockProcess({
+      command: process.execPath,
+      args: [
+        "-e",
+        "process.stdin.once('data', () => process.exit(0)); process.stdin.once('end', () => process.exit(0)); process.stdout.write('held\\n');",
       ],
-      { env: { ...process.env, HOLD_PATH: file }, windowsHide: true },
-    );
-    await new Promise<void>((resolve, reject) => {
-      child.once("error", reject);
-      child.stdout.once("data", () => resolve());
+      label: "graceful-exit-fixture",
     });
-    return {
-      exited: new Promise<void>((resolve) =>
-        child.once("exit", () => resolve()),
-      ),
-    };
-  }
 
+    const pid = lock.pid!;
+    expect(pid).toBeTypeOf("number");
+    expect(registry.size).toBe(1);
+    expect(registry.has(lock)).toBe(true);
+
+    const first = lock.release();
+    const second = lock.release();
+    expect(second).toBe(first);
+    expect(await first).toBe(0);
+    expect(registry.size).toBe(0);
+    expect(registry.has(lock)).toBe(false);
+    expect(() => process.kill(pid, 0)).toThrow();
+  });
+
+  it("keeps a stuck child registered until exit and escalates release to force-kill after grace timeout", async () => {
+    const registry = trackLockRegistry();
+    const lock = await registry.acquireLockProcess(
+      {
+        command: process.execPath,
+        args: [
+          "-e",
+          "process.stdin.resume(); process.stdout.write('held\\n'); setInterval(() => {}, 60000);",
+        ],
+        label: "stuck-eof-fixture",
+      },
+      { gracefulExitMs: 120, forceKillMs: 2_000 },
+    );
+
+    const pid = lock.pid!;
+    expect(pid).toBeTypeOf("number");
+    expect(registry.size).toBe(1);
+    expect(registry.has(lock)).toBe(true);
+
+    const releasing = lock.release();
+    const concurrent = lock.release();
+    expect(concurrent).toBe(releasing);
+    // Must stay tracked after stdin EOF until the child actually terminates.
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(registry.size).toBe(1);
+    expect(registry.has(lock)).toBe(true);
+
+    await releasing;
+
+    expect(registry.size).toBe(0);
+    expect(registry.has(lock)).toBe(false);
+    expect(() => process.kill(pid, 0)).toThrow();
+  });
+
+  it("force-kills a lock still in graceful release when teardown runs after an interruption", async () => {
+    const registry = trackLockRegistry();
+    const lock = await registry.acquireLockProcess(
+      {
+        command: process.execPath,
+        args: [
+          "-e",
+          "process.stdin.resume(); process.stdout.write('held\\n'); setInterval(() => {}, 60000);",
+        ],
+        label: "interrupted-release-fixture",
+      },
+      { gracefulExitMs: 30_000, forceKillMs: 2_000 },
+    );
+
+    const pid = lock.pid!;
+    const graceful = lock.release();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(registry.size).toBe(1);
+    expect(registry.has(lock)).toBe(true);
+
+    await registry.releaseAll({ force: true });
+    await graceful;
+
+    expect(registry.size).toBe(0);
+    expect(registry.has(lock)).toBe(false);
+    expect(() => process.kill(pid, 0)).toThrow();
+  });
+
+  it("retries failed force-kill attempts after transient EPERM or false returns", async () => {
+    const registry = trackLockRegistry();
+    let simulateTransientFailure = false;
+    let killAttempts = 0;
+    const lock = await registry.acquireLockProcess(
+      {
+        command: process.execPath,
+        args: [
+          "-e",
+          "process.stdin.resume(); process.stdout.write('held\\n'); setInterval(() => {}, 60000);",
+        ],
+        label: "transient-kill-error-fixture",
+      },
+      {
+        gracefulExitMs: 50,
+        killRetryIntervalMs: 30,
+        forceKillMs: 2_000,
+        killChild: (child) => {
+          if (simulateTransientFailure) {
+            killAttempts += 1;
+            if (killAttempts === 1) throw errno("EPERM");
+            if (killAttempts === 2) return false;
+          }
+          return defaultForceKillChild(child);
+        },
+      },
+    );
+
+    const pid = lock.pid!;
+    try {
+      simulateTransientFailure = true;
+      await lock.release();
+    } finally {
+      simulateTransientFailure = false;
+    }
+
+    expect(killAttempts).toBe(3);
+    expect(registry.size).toBe(0);
+    expect(registry.has(lock)).toBe(false);
+    expect(() => process.kill(pid, 0)).toThrow();
+  });
+
+  it("rejects with the surviving PID when force-kill keeps failing and still retries on a later sweep", async () => {
+    const registry = trackLockRegistry();
+    let simulateKillFailure = false;
+    let killAttempts = 0;
+    const lock = await registry.acquireLockProcess(
+      {
+        command: process.execPath,
+        args: [
+          "-e",
+          "process.stdin.resume(); process.stdout.write('held\\n'); setInterval(() => {}, 60000);",
+        ],
+        label: "surviving-pid-fixture",
+      },
+      {
+        gracefulExitMs: 20,
+        killRetryIntervalMs: 30,
+        forceKillMs: 120,
+        killChild: (child) => {
+          if (simulateKillFailure) {
+            killAttempts += 1;
+            throw errno("EPERM");
+          }
+          return defaultForceKillChild(child);
+        },
+      },
+    );
+
+    const pid = lock.pid!;
+    try {
+      simulateKillFailure = true;
+      await expect(lock.release({ force: true })).rejects.toThrow(
+        new RegExp(`pid=${String(pid)}.*survived force-kill.*EPERM`, "u"),
+      );
+      expect(killAttempts).toBeGreaterThanOrEqual(2);
+      expect(registry.size).toBe(1);
+      expect(registry.has(lock)).toBe(true);
+      expect(() => process.kill(pid, 0)).not.toThrow();
+
+      await expect(registry.releaseAll({ force: true })).rejects.toThrow(
+        new RegExp(`pid=${String(pid)}.*survived force-kill`, "u"),
+      );
+      expect(registry.size).toBe(1);
+    } finally {
+      simulateKillFailure = false;
+      await registry.releaseAll({ force: true });
+    }
+
+    expect(registry.size).toBe(0);
+    expect(registry.has(lock)).toBe(false);
+    expect(() => process.kill(pid, 0)).toThrow();
+  });
+
+  it("attaches release initiated from onRetry so mid-retry release rejection avoids unhandledRejection and cleans up in finally", async () => {
+    const registry = trackLockRegistry();
+    const unhandled: unknown[] = [];
+    const onUnhandledRejection = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandledRejection);
+
+    let simulateKillFailure = false;
+    let forceDeadlinesHit = 0;
+    let pid: number;
+    let caught: unknown;
+    try {
+      const lock = await registry.acquireLockProcess(
+        {
+          command: process.execPath,
+          args: [
+            "-e",
+            "process.stdin.resume(); process.stdout.write('held\\n'); setInterval(() => {}, 60000);",
+          ],
+          label: "on-retry-release-rejection-fixture",
+        },
+        {
+          gracefulExitMs: 20,
+          killRetryIntervalMs: 20,
+          forceKillMs: 60,
+          killChild: (child) => {
+            if (simulateKillFailure && forceDeadlinesHit === 0) {
+              throw errno("EPERM");
+            }
+            return defaultForceKillChild(child);
+          },
+          isPidAlive: (targetPid) => {
+            forceDeadlinesHit += 1;
+            try {
+              process.kill(targetPid, 0);
+              return true;
+            } catch {
+              return false;
+            }
+          },
+        },
+      );
+
+      pid = lock.pid!;
+      rename
+        .mockRejectedValueOnce(errno("EPERM"))
+        .mockRejectedValueOnce(errno("EPERM"))
+        .mockResolvedValueOnce(undefined);
+
+      try {
+        simulateKillFailure = true;
+        await runWithAttachedLockRelease(lock, (triggerRelease) =>
+          replaceHostFile("a", "b", undefined, {
+            platform: "win32",
+            initialDelayMs: 120,
+            maxDelayMs: 120,
+            retryBudgetMs: 1_000,
+            onRetry: (_error, attempt) => {
+              if (attempt === 1) triggerRelease();
+            },
+          }),
+        );
+      } catch (error) {
+        caught = error;
+      } finally {
+        simulateKillFailure = false;
+      }
+    } finally {
+      process.off("unhandledRejection", onUnhandledRejection);
+    }
+
+    expect(unhandled).toEqual([]);
+    expect(caught).toBeInstanceOf(Error);
+    expect(caught).not.toBeInstanceOf(AggregateError);
+    expect(String(caught)).toMatch(
+      new RegExp(`pid=${String(pid)}.*survived force-kill.*EPERM`, "u"),
+    );
+    expect(registry.size).toBe(0);
+    expect(() => process.kill(pid, 0)).toThrow();
+  });
+
+  it("preserves operation error, first release error, and forced cleanup error in AggregateError on triple failure", async () => {
+    const registry = trackLockRegistry();
+    const unhandled: unknown[] = [];
+    const onUnhandledRejection = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandledRejection);
+
+    let simulateKillFailure = false;
+    let pid: number;
+    const eio = errno("EIO");
+    let caught: unknown;
+    try {
+      const lock = await registry.acquireLockProcess(
+        {
+          command: process.execPath,
+          args: [
+            "-e",
+            "process.stdin.resume(); process.stdout.write('held\\n'); setInterval(() => {}, 60000);",
+          ],
+          label: "triple-failure-fixture",
+        },
+        {
+          gracefulExitMs: 20,
+          killRetryIntervalMs: 20,
+          forceKillMs: 60,
+          killChild: (child) => {
+            if (simulateKillFailure) throw errno("EPERM");
+            return defaultForceKillChild(child);
+          },
+        },
+      );
+
+      pid = lock.pid!;
+      rename.mockRejectedValueOnce(errno("EPERM")).mockRejectedValueOnce(eio);
+
+      try {
+        simulateKillFailure = true;
+        await runWithAttachedLockRelease(lock, (triggerRelease) =>
+          replaceHostFile("a", "b", undefined, {
+            platform: "win32",
+            initialDelayMs: 120,
+            maxDelayMs: 120,
+            retryBudgetMs: 1_000,
+            onRetry: (_error, attempt) => {
+              if (attempt === 1) triggerRelease();
+            },
+          }),
+        );
+      } catch (error) {
+        caught = error;
+      } finally {
+        simulateKillFailure = false;
+        await registry.releaseAll({ force: true });
+      }
+    } finally {
+      process.off("unhandledRejection", onUnhandledRejection);
+    }
+
+    expect(unhandled).toEqual([]);
+    expect(caught).toBeInstanceOf(AggregateError);
+    if (!(caught instanceof AggregateError)) {
+      throw new Error("Expected AggregateError");
+    }
+    expect(caught.errors).toHaveLength(3);
+    expect(caught.errors[0]).toBe(eio);
+    expect(String(caught.errors[1])).toMatch(
+      new RegExp(`pid=${String(pid)}.*survived force-kill.*EPERM`, "u"),
+    );
+    expect(String(caught.errors[2])).toMatch(
+      new RegExp(`pid=${String(pid)}.*survived force-kill.*EPERM`, "u"),
+    );
+    expect(registry.size).toBe(0);
+    expect(() => process.kill(pid, 0)).toThrow();
+  });
+
+  it("preserves both operation error and cleanup rejection in AggregateError when onRetry was never triggered", async () => {
+    const registry = trackLockRegistry();
+    let simulateKillFailure = false;
+    const lock = await registry.acquireLockProcess(
+      {
+        command: process.execPath,
+        args: [
+          "-e",
+          "process.stdin.resume(); process.stdout.write('held\\n'); setInterval(() => {}, 60000);",
+        ],
+        label: "double-failure-no-retry-fixture",
+      },
+      {
+        gracefulExitMs: 20,
+        killRetryIntervalMs: 20,
+        forceKillMs: 60,
+        killChild: (child) => {
+          if (simulateKillFailure) throw errno("EPERM");
+          return defaultForceKillChild(child);
+        },
+      },
+    );
+
+    const pid = lock.pid!;
+    const eio = errno("EIO");
+    let caught: unknown;
+    try {
+      simulateKillFailure = true;
+      await runWithAttachedLockRelease(lock, async () => {
+        throw eio;
+      });
+    } catch (error) {
+      caught = error;
+    } finally {
+      simulateKillFailure = false;
+      await registry.releaseAll({ force: true });
+    }
+
+    expect(caught).toBeInstanceOf(AggregateError);
+    if (!(caught instanceof AggregateError)) {
+      throw new Error("Expected AggregateError");
+    }
+    expect(caught.errors).toHaveLength(2);
+    expect(caught.errors[0]).toBe(eio);
+    expect(String(caught.errors[1])).toMatch(
+      new RegExp(`pid=${String(pid)}.*survived force-kill.*EPERM`, "u"),
+    );
+    expect(registry.size).toBe(0);
+    expect(() => process.kill(pid, 0)).toThrow();
+  });
+
+  it("tracks a child stalled before emitting held and reaps it via releaseAll", async () => {
+    const registry = trackLockRegistry();
+    const acquiring = registry.acquireLockProcess({
+      command: process.execPath,
+      args: ["-e", "setInterval(() => {}, 60000);"],
+      label: "stalled-before-held-fixture",
+    });
+    const acquisitionOutcome = expect(acquiring).rejects.toThrow(
+      /before locking stalled-before-held-fixture/u,
+    );
+
+    expect(registry.size).toBe(1);
+    const [stalled] = [...registry];
+    expect(stalled).toBeDefined();
+    const pid = stalled!.pid!;
+    expect(pid).toBeTypeOf("number");
+
+    await registry.releaseAll({ force: true });
+    await acquisitionOutcome;
+    expect(registry.size).toBe(0);
+    expect(() => process.kill(pid, 0)).toThrow();
+  });
+
+  it("unregisters and rejects with stderr when the child exits before emitting held", async () => {
+    const registry = trackLockRegistry();
+    await expect(
+      registry.acquireLockProcess({
+        command: process.execPath,
+        args: ["-e", "process.stderr.write('boom'); process.exit(7);"],
+        label: "early-exit-fixture",
+      }),
+    ).rejects.toThrow(/code 7.*boom/u);
+    expect(registry.size).toBe(0);
+  });
+});
+
+describe("replaceHostFile on Windows", () => {
   it.runIf(process.platform === "win32")(
     "waits for a short-lived open handle to close",
     async () => {
@@ -205,13 +824,22 @@ describe("replaceHostFile on Windows", () => {
       const source = path.join(directory, "book.tmp");
       await writeFile(target, "old");
       await writeFile(source, "new");
-      const { exited } = await holdOpen(target, 250);
-      try {
-        await replaceHostFile(source, target);
-      } finally {
-        await exited;
-      }
+      let retries = 0;
+      const lock = await lockRegistry.holdWindowsFile(target);
+      const { exitCode } = await runWithAttachedLockRelease(
+        lock,
+        (triggerRelease) =>
+          replaceHostFile(source, target, undefined, {
+            onRetry: () => {
+              retries += 1;
+              if (retries === 1) triggerRelease();
+            },
+          }),
+      );
+      expect(retries).toBeGreaterThanOrEqual(1);
+      expect(exitCode).toBe(0);
       expect(await readFile(target, "utf8")).toBe("new");
+      expect(await readdir(directory)).toEqual(["book.xlsx"]);
     },
     15_000,
   );
@@ -224,17 +852,23 @@ describe("replaceHostFile on Windows", () => {
       const source = path.join(directory, "book.tmp");
       await writeFile(target, "old");
       await writeFile(source, "new");
-      const { exited } = await holdOpen(target, 6_000);
-      try {
-        const error = await replaceHostFile(source, target).then(
+      let retries = 0;
+      const lock = await lockRegistry.holdWindowsFile(target);
+      const { exitCode } = await runWithAttachedLockRelease(lock, async () => {
+        const error = await replaceHostFile(source, target, undefined, {
+          onRetry: () => {
+            retries += 1;
+          },
+        }).then(
           () => null,
           (reason: NodeJS.ErrnoException) => reason,
         );
         expect(["EPERM", "EACCES", "EBUSY"]).toContain(error?.code);
-      } finally {
-        await exited;
-      }
+        expect(retries).toBeGreaterThan(2);
+      });
+      expect(exitCode).toBe(0);
       expect(await readFile(target, "utf8")).toBe("old");
+      expect(await readFile(source, "utf8")).toBe("new");
     },
     20_000,
   );

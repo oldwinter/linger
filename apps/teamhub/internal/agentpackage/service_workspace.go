@@ -1028,7 +1028,7 @@ func (s *Service) importVoiceSettings(
 	targetComputerID string,
 	policy string,
 ) (string, string, error) {
-	_, err := queries.GetVoiceSettings(ctx, store.GetVoiceSettingsParams{
+	existing, err := queries.GetVoiceSettings(ctx, store.GetVoiceSettingsParams{
 		AccountID: accountID,
 		TenantID:  tenantID,
 	})
@@ -1085,6 +1085,19 @@ func (s *Service) importVoiceSettings(
 		ttsVolume = 100
 	}
 
+	customVocabulary := []byte("[]")
+	spokenLanguages := []byte("[]")
+	var summaryOutputLanguage pgtype.Text
+	if hasExisting {
+		if len(existing.CustomVocabulary) > 0 {
+			customVocabulary = existing.CustomVocabulary
+		}
+		if len(existing.SpokenLanguages) > 0 {
+			spokenLanguages = existing.SpokenLanguages
+		}
+		summaryOutputLanguage = existing.SummaryOutputLanguage
+	}
+
 	if _, err := queries.UpsertVoiceSettings(ctx, store.UpsertVoiceSettingsParams{
 		AccountID:             accountID,
 		TenantID:              tenantID,
@@ -1103,6 +1116,9 @@ func (s *Service) importVoiceSettings(
 		TtsSpeed:              ttsSpeed,
 		TtsVolume:             ttsVolume,
 		TtsCoexistPolicy:      coexist,
+		CustomVocabulary:      customVocabulary,
+		SpokenLanguages:       spokenLanguages,
+		SummaryOutputLanguage: summaryOutputLanguage,
 	}); err != nil {
 		return "", "", err
 	}

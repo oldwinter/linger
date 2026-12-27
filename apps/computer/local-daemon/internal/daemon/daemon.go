@@ -26,6 +26,7 @@ import (
 	lhealth "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localhealth"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels/multimodal"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
@@ -206,12 +207,11 @@ type Options struct {
 	// RuntimeSetup installs or updates managed local runtimes and drives their
 	// browser OAuth and API key flows.
 	RuntimeSetup RuntimeSetupManager
-	// WarmupRoomPrefix runs one detached Layer-2 cold-Room ephemeral prefix warm-up.
+	// WarmupRoomPrefix runs one detached Layer-2 cold-Room ephemeral prefix
+	// warm-up turn for a single-Agent Meta Room. Nil disables it.
 	WarmupRoomPrefix func(ctx context.Context, req RoomPrefixWarmupRequest) (int, error)
-	// ProbeRoomWarmupCapabilities probes the loaded PolyStrata server for warm-up gating.
-	ProbeRoomWarmupCapabilities func(ctx context.Context, model string) localmodels.PolyStrataWarmupCapabilities
-	// HostRAMBytes returns host total RAM in bytes as a fallback for warm-up gating.
-	HostRAMBytes func() uint64
+	// ProbeRoomWarmupCapabilities returns the Kit's decision for a cold Room.
+	ProbeRoomWarmupCapabilities func(ctx context.Context, model string) localmodels.RoomWarmupPlan
 	// SampleHostMemory overrides host RAM/swap memory pressure sampling (defaults to telemetry.SampleHostMemoryFast).
 	SampleHostMemory func() telemetry.HostMemorySnapshot
 	// LocalVaults manages zero-copy Obsidian / Markdown local vaults and FTS5 indexes.
@@ -405,6 +405,8 @@ type Daemon struct {
 	// localSpeechForwardCompat holds whether the current Agent Service declared
 	// serviceFeatureLocalSpeechForwardCompat in its welcome.
 	localSpeechForwardCompat atomic.Bool
+	remoteAudioMetadata      atomic.Bool
+	localModelsInactive      atomic.Bool
 	downloadSourceFile       string
 	legacyDownloadSourceFile string
 	downloadSourceEnv        map[string]string
@@ -490,8 +492,9 @@ type Daemon struct {
 	runtimeIdentityDiagnostics atomic.Bool
 	// runtimeHealth holds whether the current Agent Service declared
 	// serviceFeatureRuntimeHealth in its welcome.
-	runtimeHealth   atomic.Bool
-	runtimeCommands atomic.Bool
+	runtimeHealth                 atomic.Bool
+	runtimeCommands               atomic.Bool
+	runtimeCatalogDiagnosticCodes atomic.Bool
 	// sandboxPassport holds whether the current Agent Service declared
 	// serviceFeatureSandboxPassport in its welcome.
 	sandboxPassport atomic.Bool
@@ -639,8 +642,7 @@ type Daemon struct {
 	preparationWG                   sync.WaitGroup
 	roomWarmupWG                    sync.WaitGroup
 	warmupRoomPrefix                func(ctx context.Context, req RoomPrefixWarmupRequest) (int, error)
-	probeRoomWarmupCaps             func(ctx context.Context, model string) localmodels.PolyStrataWarmupCapabilities
-	hostRAMBytesFn                  func() uint64
+	probeRoomWarmupCaps             func(ctx context.Context, model string) localmodels.RoomWarmupPlan
 	roomWarmupDebounce              time.Duration
 	roomWarmupTimeout               time.Duration
 	roomWarmupMu                    sync.Mutex
@@ -842,7 +844,6 @@ func New(options Options) (*Daemon, error) {
 		touchParkedResident:            native.TouchParkedResidentForContextRuntime,
 		warmupRoomPrefix:               options.WarmupRoomPrefix,
 		probeRoomWarmupCaps:            options.ProbeRoomWarmupCapabilities,
-		hostRAMBytesFn:                 options.HostRAMBytes,
 		sampleHostMemory:               options.SampleHostMemory,
 		modelInvoker:                   options.ModelInvoker,
 		modelInvokes:                   make(map[string]*modelInvoke),
@@ -984,6 +985,16 @@ func New(options Options) (*Daemon, error) {
 			SetOutboundBreaker(localtools.OutboundBreaker)
 		}); ok {
 			breakerAware.SetOutboundBreaker(d.localAiControl)
+		}
+		if blockedAware, ok := d.localTools.(interface {
+			SetCuaBlockedApps(*permission.CuaBlockedAppsStore)
+		}); ok {
+			blockedAware.SetCuaBlockedApps(d.localAiControl.CuaBlockedAppsStore())
+		}
+		if runningAware, ok := d.localTools.(interface {
+			ListRunningCuaApps(context.Context) ([]permission.RunningCuaApp, error)
+		}); ok {
+			d.localAiControl.SetRunningCuaAppsLister(runningAware.ListRunningCuaApps)
 		}
 	}
 	if options.LocalModelsKit != nil {

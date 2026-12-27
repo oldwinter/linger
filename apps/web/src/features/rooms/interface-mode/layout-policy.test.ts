@@ -61,7 +61,7 @@ describe("interface layout policy", () => {
     expect(policy.showTurnCodeDiffDrawer).toBe(false);
     expect(policy.showLiveRunCliDetails).toBe(false);
     expect(policy.simplifyApprovalCards).toBe(true);
-    expect(policy.allowEverydayLabsEntries).toBe(true);
+    expect(policy.allowEverydayLabsEntries).toBe(false);
     expect(policy.allowedRightPanelTabs).toEqual(
       EVERYDAY_ALLOWED_RIGHT_PANEL_TABS,
     );
@@ -97,7 +97,7 @@ describe("interface layout policy", () => {
     expect(policy.showVoiceDiagnostics).toBe(true);
     expect(policy.showSystemEngineeringTabs).toBe(true);
     expect(policy.showComposerTerminalAction).toBe(true);
-    expect(policy.showIdleComposerNetworkPill).toBe(true);
+    expect(policy.showIdleComposerNetworkPill).toBe(false);
     expect(policy.contextGaugeThresholdPercent).toBe(60);
     expect(policy.defaultNaturalReading).toBe(false);
     expect(policy.showTurnCodeDiffDrawer).toBe(true);
@@ -242,17 +242,61 @@ describe("interface layout policy", () => {
     expect(restored.fellBackFromTabId).toBeNull();
   });
 
-  it("identifies Engineering-only routes for the direct-link banner", () => {
+  it("identifies Engineering-only routes for the direct-link banner without duplicating Labs route gates", () => {
     expect(isEngineeringOnlyRoute("/t/tenant-1/studio", "tenant-1")).toBe(
       false,
     );
     expect(
       isEngineeringOnlyRoute("/t/tenant-1/studio/session-2", "tenant-1"),
     ).toBe(false);
-    expect(isEngineeringOnlyRoute("/t/tenant-1/apps", "tenant-1")).toBe(true);
+    expect(isEngineeringOnlyRoute("/t/tenant-1/briefing", "tenant-1")).toBe(
+      false,
+    );
+    expect(isEngineeringOnlyRoute("/t/tenant-1/radio", "tenant-1")).toBe(false);
+    expect(isEngineeringOnlyRoute("/t/tenant-1/apps", "tenant-1")).toBe(false);
+    expect(isEngineeringOnlyRoute("/t/tenant-1/apps/", "tenant-1")).toBe(false);
+    expect(
+      isEngineeringOnlyRoute("/t/tenant-1/apps", "tenant-1", "?tab=connectors"),
+    ).toBe(false);
+    expect(
+      isEngineeringOnlyRoute(
+        "/t/tenant-1/apps",
+        "tenant-1",
+        "?category=productivity",
+      ),
+    ).toBe(false);
+    expect(
+      isEngineeringOnlyRoute("/t/tenant-1/apps", "tenant-1", "?tab=webhooks"),
+    ).toBe(true);
+    expect(
+      isEngineeringOnlyRoute("/t/tenant-1/apps/", "tenant-1", "?tab=Webhooks"),
+    ).toBe(true);
+    expect(
+      isEngineeringOnlyRoute(
+        "/t/tenant-1/apps",
+        "tenant-1",
+        "?category=%20webhooks%20",
+      ),
+    ).toBe(true);
+    expect(
+      isEngineeringOnlyRoute("/t/tenant%20a/apps", "tenant a", "?tab=webhooks"),
+    ).toBe(true);
     expect(
       isEngineeringOnlyRoute("/t/tenant-1/apps/webhooks", "tenant-1"),
     ).toBe(true);
+    expect(
+      isEngineeringOnlyRoute("/t/tenant-1/apps/webhooks/logs", "tenant-1"),
+    ).toBe(true);
+    expect(
+      isEngineeringOnlyRoute(
+        "/t/tenant-1/library",
+        "tenant-1",
+        "?tab=webhooks",
+      ),
+    ).toBe(false);
+    expect(isEngineeringOnlyRoute("/t/tenant-1/computers", "tenant-1")).toBe(
+      true,
+    );
     expect(
       isEngineeringOnlyRoute("/t/tenant-1/rooms/room-1/chat", "tenant-1"),
     ).toBe(false);
@@ -282,6 +326,8 @@ describe("interface layout policy", () => {
     expect(isEngineeringOnlySettingsSegment("phones")).toBe(false);
     expect(isEngineeringOnlySettingsSegment("resources")).toBe(false);
     expect(isEngineeringOnlySettingsSegment("privacy-router")).toBe(false);
+    expect(EVERYDAY_SETTINGS_ALLOWED_SEGMENTS.has("data")).toBe(true);
+    expect(isEngineeringOnlySettingsSegment("data")).toBe(false);
     for (const engSeg of [
       "mcp",
       "skills",
@@ -290,7 +336,6 @@ describe("interface layout policy", () => {
       "computers",
       "labs",
       "recovery",
-      "data",
       "modules",
     ]) {
       expect(isEngineeringOnlySettingsSegment(engSeg)).toBe(true);

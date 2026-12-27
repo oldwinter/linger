@@ -1477,3 +1477,510 @@ func TestCUAHintsStore_P3_3_CanonicalSymlinkAliasLockAndRefcountEviction(t *test
 		t.Fatalf("expected idle canonical lock entry to be evicted after release, got %+v", leaked)
 	}
 }
+
+func TestHumanTakeoverCapsule_HardPrivacyBeforeTruncationAndSampling(t *testing.T) {
+	t.Parallel()
+
+	longTitlePrefix := strings.Repeat("Quarterly Operations Overview ", 7)                     // > 160 runes
+	longURLPrefix := "https://workspace.example.com/reports/" + strings.Repeat("segment/", 70) // > 512 runes
+
+	makeBenignElements := func(n int) []TakeoverAXElementSummary {
+		els := make([]TakeoverAXElementSummary, 0, n)
+		for i := 0; i < n; i++ {
+			els = append(els, TakeoverAXElementSummary{
+				Role:  "AXButton",
+				Title: fmt.Sprintf("Toolbar Item %d", i),
+			})
+		}
+		return els
+	}
+
+	elementsWith21stSensitive := append(makeBenignElements(20), TakeoverAXElementSummary{
+		Role:  "AXStaticText",
+		Title: "Enter 2FA OTP verification code",
+		Label: "Master Password sk-proj-secret1234567890",
+	})
+
+	elementsWith21stExcluded := append(makeBenignElements(20), TakeoverAXElementSummary{
+		Role:  "AXStaticText",
+		Title: "AcmePayroll Export",
+	})
+
+	cases := []struct {
+		name       string
+		exclusions []PrivacyExclusionRule
+		afterSnap  TakeoverBoundarySnapshot
+	}{
+		{
+			name: "overlong_window_title_trailing_incognito",
+			afterSnap: TakeoverBoundarySnapshot{
+				AppBundleID: "com.google.chrome",
+				AppName:     "Google Chrome",
+				WindowTitle: longTitlePrefix + " - Google Chrome - Incognito",
+				Elements:    []TakeoverAXElementSummary{{Role: "AXButton", Title: "Apply Filter"}},
+			},
+		},
+		{
+			name: "element_index_20_otp_and_secret_token",
+			afterSnap: TakeoverBoundarySnapshot{
+				AppBundleID: "com.google.chrome",
+				AppName:     "Google Chrome",
+				WindowTitle: "Operations Dashboard",
+				Elements:    elementsWith21stSensitive,
+			},
+		},
+		{
+			name: "overlong_browser_url_trailing_token_and_vault",
+			afterSnap: TakeoverBoundarySnapshot{
+				AppBundleID: "com.google.chrome",
+				AppName:     "Google Chrome",
+				WindowTitle: "Operations Dashboard",
+				BrowserURL:  longURLPrefix + "?access_token=sk-proj-secret1234567890&vault=1password",
+				Elements:    []TakeoverAXElementSummary{{Role: "AXButton", Title: "Apply Filter"}},
+			},
+		},
+		{
+			name: "overlong_window_title_trailing_user_exclusion",
+			exclusions: []PrivacyExclusionRule{
+				{ID: "excl-payroll", Pattern: "AcmePayroll", Policy: PrivacyExclusionBlockAll},
+			},
+			afterSnap: TakeoverBoundarySnapshot{
+				AppBundleID: "com.google.chrome",
+				AppName:     "Google Chrome",
+				WindowTitle: longTitlePrefix + " - AcmePayroll",
+				Elements:    []TakeoverAXElementSummary{{Role: "AXButton", Title: "Apply Filter"}},
+			},
+		},
+		{
+			name: "overlong_browser_url_trailing_user_exclusion",
+			exclusions: []PrivacyExclusionRule{
+				{ID: "excl-payroll", Pattern: "AcmePayroll", Policy: PrivacyExclusionBlockAll},
+			},
+			afterSnap: TakeoverBoundarySnapshot{
+				AppBundleID: "com.google.chrome",
+				AppName:     "Google Chrome",
+				WindowTitle: "Operations Dashboard",
+				BrowserURL:  longURLPrefix + "?tenant=AcmePayroll",
+				Elements:    []TakeoverAXElementSummary{{Role: "AXButton", Title: "Apply Filter"}},
+			},
+		},
+		{
+			name: "element_index_20_user_exclusion",
+			exclusions: []PrivacyExclusionRule{
+				{ID: "excl-payroll", Pattern: "AcmePayroll", Policy: PrivacyExclusionBlockAll},
+			},
+			afterSnap: TakeoverBoundarySnapshot{
+				AppBundleID: "com.google.chrome",
+				AppName:     "Google Chrome",
+				WindowTitle: "Operations Dashboard",
+				Elements:    elementsWith21stExcluded,
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			wsDir := t.TempDir()
+			var calls atomic.Int32
+			ctrl := NewHumanTakeoverController(HumanTakeoverOptions{
+				Monitor:           &capsuleNoopInputMonitor{},
+				PrivacyExclusions: tc.exclusions,
+				BoundarySnapshotter: func(_ context.Context, _ HumanTakeoverOperation) (TakeoverBoundarySnapshot, error) {
+					if calls.Add(1) == 1 {
+						return TakeoverBoundarySnapshot{
+							AppBundleID: "com.google.chrome",
+							AppName:     "Google Chrome",
+							WindowTitle: "Operations Dashboard",
+							Elements:    []TakeoverAXElementSummary{{Role: "AXButton", Title: "Gear"}},
+						}, nil
+					}
+					return tc.afterSnap, nil
+				},
+			})
+			defer ctrl.Close()
+
+			snap := runTakeoverCycle(t, ctrl, HumanTakeoverOperation{
+				OperationID:  "op-trunc-" + tc.name,
+				RoomID:       "room-trunc-" + tc.name,
+				AgentID:      "agent-trunc",
+				WorkspaceDir: wsDir,
+			})
+			if snap.PendingCapsule != nil {
+				t.Fatalf("expected nil PendingCapsule for %s, got %+v", tc.name, snap.PendingCapsule)
+			}
+			if snap.LastCapsuleOutcome == nil || !snap.LastCapsuleOutcome.SensitiveSkipped {
+				t.Fatalf("expected SensitiveSkipped=true for %s, got %+v", tc.name, snap.LastCapsuleOutcome)
+			}
+			if ctrl.SensitiveSkippedCount() != 1 {
+				t.Fatalf("expected SensitiveSkippedCount=1 for %s, got %d", tc.name, ctrl.SensitiveSkippedCount())
+			}
+
+			// Built-in sensitive cases must also survive direct sanitization before evaluation.
+			if len(tc.exclusions) == 0 {
+				sanitized := SanitizeTakeoverBoundarySnapshot(tc.afterSnap)
+				if d := EvaluateTakeoverSnapshotPrivacy(&sanitized, nil); !d.Sensitive {
+					t.Fatalf("expected SanitizeTakeoverBoundarySnapshot + EvaluateTakeoverSnapshotPrivacy to stay sensitive for %s, got %+v", tc.name, d)
+				}
+			}
+		})
+	}
+}
+
+func TestCUAHintsStore_RememberBlocksUserExclusionKeywordsInConciseHint(t *testing.T) {
+	t.Parallel()
+	wsDir := t.TempDir()
+	store := NewCUAHintsStore(wsDir)
+	exclusions := []PrivacyExclusionRule{
+		{ID: "rule-payroll", Pattern: "AcmePayroll", Policy: PrivacyExclusionBlockAll},
+	}
+
+	if _, err := store.Remember(CUAHintEntry{
+		AppBundleID:        "com.google.chrome",
+		AppName:            "Google Chrome",
+		WindowTitlePattern: "Quarterly Dashboard",
+		ConciseHint:        "Open AcmePayroll export panel",
+	}, exclusions); !errors.Is(err, ErrCUAHintSensitive) {
+		t.Fatalf("expected ErrCUAHintSensitive for excluded keyword in ConciseHint, got %v", err)
+	}
+	if _, err := os.Stat(store.Path()); !os.IsNotExist(err) {
+		t.Fatalf("expected zero disk writes when ConciseHint hits exclusion rule, stat err=%v", err)
+	}
+
+	// Exclusion keyword placed past the 40-rune truncation boundary must also fail closed.
+	if _, err := store.Remember(CUAHintEntry{
+		AppBundleID:        "com.google.chrome",
+		AppName:            "Google Chrome",
+		WindowTitlePattern: "Quarterly Dashboard",
+		ConciseHint:        "Click toolbar button then open settings for AcmePayroll",
+	}, exclusions); !errors.Is(err, ErrCUAHintSensitive) {
+		t.Fatalf("expected ErrCUAHintSensitive for excluded keyword past 40-rune cap, got %v", err)
+	}
+	if _, err := os.Stat(store.Path()); !os.IsNotExist(err) {
+		t.Fatalf("expected zero disk writes when truncated tail hits exclusion rule, stat err=%v", err)
+	}
+
+	// Verify MatchForWindow also suppresses hints whose ConciseHint matches a newly added exclusion.
+	if _, err := store.Remember(CUAHintEntry{
+		AppBundleID:        "com.google.chrome",
+		AppName:            "Google Chrome",
+		WindowTitlePattern: "Quarterly Dashboard",
+		ConciseHint:        "Open AcmePayroll export panel",
+	}, nil); err != nil {
+		t.Fatalf("unexpected error remembering without exclusion: %v", err)
+	}
+	if matched := store.MatchForWindow("com.google.chrome", "Quarterly Dashboard", exclusions, 3, false); len(matched) != 0 {
+		t.Fatalf("expected MatchForWindow to suppress hint matching exclusion in ConciseHint, got %+v", matched)
+	}
+}
+
+func TestHumanTakeoverCapsule_RememberConcurrentTOCTOUFailClosedAndDismiss(t *testing.T) {
+	t.Parallel()
+
+	runScenario := func(
+		t *testing.T,
+		mutateDuringResolve func(ctrl *HumanTakeoverController, capsuleID, roomID string),
+		wantErr error,
+	) {
+		t.Helper()
+		wsDir := t.TempDir()
+		enteredResolve := make(chan struct{}, 1)
+		releaseResolve := make(chan struct{})
+		var resolveCalls atomic.Int32
+		var captureCalls atomic.Int32
+
+		ctrl := NewHumanTakeoverController(HumanTakeoverOptions{
+			Monitor: &capsuleNoopInputMonitor{},
+			BoundarySnapshotter: func(_ context.Context, _ HumanTakeoverOperation) (TakeoverBoundarySnapshot, error) {
+				if captureCalls.Add(1) == 1 {
+					return TakeoverBoundarySnapshot{
+						AppBundleID: "com.acme.bi",
+						AppName:     "BI Studio",
+						WindowTitle: "Quarterly Report",
+						Elements:    []TakeoverAXElementSummary{{Role: "AXButton", Title: "Gear"}},
+					}, nil
+				}
+				return TakeoverBoundarySnapshot{
+					AppBundleID: "com.acme.bi",
+					AppName:     "BI Studio",
+					WindowTitle: "Quarterly Report",
+					Elements:    []TakeoverAXElementSummary{{Role: "AXMenuItem", Title: "Export CSV", State: "selected"}},
+				}, nil
+			},
+			WorkspaceResolver: func(_ HumanTakeoverOperation) string {
+				if resolveCalls.Add(1) == 1 {
+					// Return empty during publish so RememberTakeoverCapsule invokes WorkspaceResolver.
+					return ""
+				}
+				select {
+				case enteredResolve <- struct{}{}:
+				default:
+				}
+				<-releaseResolve
+				return wsDir
+			},
+		})
+		defer ctrl.Close()
+
+		snap := runTakeoverCycle(t, ctrl, HumanTakeoverOperation{
+			OperationID: "op-toctou",
+			RoomID:      "room-toctou",
+			AgentID:     "agent-toctou",
+		})
+		if snap.PendingCapsule == nil {
+			t.Fatalf("expected pending capsule before RememberTakeoverCapsule")
+		}
+		capsuleID := snap.PendingCapsule.CapsuleID
+
+		errCh := make(chan error, 1)
+		go func() {
+			_, _, err := ctrl.RememberTakeoverCapsule(capsuleID, "room-toctou", "")
+			errCh <- err
+		}()
+
+		select {
+		case <-enteredResolve:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for RememberTakeoverCapsule to enter WorkspaceResolver")
+		}
+
+		mutateDuringResolve(ctrl, capsuleID, "room-toctou")
+		close(releaseResolve)
+
+		select {
+		case err := <-errCh:
+			if !errors.Is(err, wantErr) {
+				t.Fatalf("expected RememberTakeoverCapsule error %v, got %v", wantErr, err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for RememberTakeoverCapsule to return")
+		}
+
+		hintsPath := filepath.Join(wsDir, CUAHintsFileName)
+		if _, err := os.Stat(hintsPath); !os.IsNotExist(err) {
+			t.Fatalf("expected zero hints written to %s after concurrent invalidation, stat err=%v", hintsPath, err)
+		}
+	}
+
+	t.Run("fail_closed_and_dismiss_during_resolve", func(t *testing.T) {
+		t.Parallel()
+		runScenario(t, func(ctrl *HumanTakeoverController, capsuleID, roomID string) {
+			ctrl.SetPrivacyExclusionsWithFailClosed(nil, true)
+			ctrl.DismissTakeoverCapsule(capsuleID, roomID)
+		}, ErrCapsuleSensitiveSkipped)
+	})
+
+	t.Run("dismiss_only_during_resolve", func(t *testing.T) {
+		t.Parallel()
+		runScenario(t, func(ctrl *HumanTakeoverController, capsuleID, roomID string) {
+			ctrl.DismissTakeoverCapsule(capsuleID, roomID)
+		}, ErrCapsuleNotFound)
+	})
+
+	t.Run("matching_exclusion_added_during_resolve", func(t *testing.T) {
+		t.Parallel()
+		runScenario(t, func(ctrl *HumanTakeoverController, _, _ string) {
+			ctrl.SetPrivacyExclusions([]PrivacyExclusionRule{
+				{ID: "rule-bi", Pattern: "BI Studio", Policy: PrivacyExclusionBlockAll},
+			})
+		}, ErrCapsuleSensitiveSkipped)
+	})
+}
+
+func TestTakeoverSinglePassPrecomputedPrivacyAndIdleFastPath(t *testing.T) {
+	t.Parallel()
+
+	t.Run("single_pass_caps_elements_and_detects_tail_sensitivity_and_obfuscation", func(t *testing.T) {
+		t.Parallel()
+
+		// Benign 1000-row snapshot produces bounded 20-element slice + precomputed clean verdict.
+		benign := makeBenignTakeoverSnapshot(1000)
+		sanitized, decision := SanitizeAndEvaluateTakeoverSnapshot(benign, nil)
+		if decision.Sensitive {
+			t.Fatalf("expected benign 1000-row snapshot to be non-sensitive, got %+v", decision)
+		}
+		if len(sanitized.Elements) != MaxTakeoverBoundaryElements {
+			t.Fatalf("expected %d bounded elements, got %d", MaxTakeoverBoundaryElements, len(sanitized.Elements))
+		}
+		if sanitized.PrivacyVerdict == nil || sanitized.PrivacyVerdict.Sensitive {
+			t.Fatalf("expected precomputed non-sensitive verdict, got %+v", sanitized.PrivacyVerdict)
+		}
+
+		// Live metadata overwrite on a precomputed benign snapshot MUST still trip privacy.
+		liveMutated := sanitized
+		liveMutated.WindowTitle = "Portal Login - Incognito"
+		if d := EvaluateTakeoverSnapshotPrivacy(&liveMutated, nil); !d.Sensitive {
+			t.Fatalf("expected live Incognito title overwrite on precomputed snapshot to trip privacy, got %+v", d)
+		}
+		if _, d := SanitizeAndEvaluateTakeoverSnapshot(liveMutated, nil); !d.Sensitive {
+			t.Fatalf("expected SanitizeAndEvaluateTakeoverSnapshot on live-mutated snapshot to trip privacy, got %+v", d)
+		}
+
+		// Dynamic exclusion added later MUST still match retained display elements.
+		lateExcl := []PrivacyExclusionRule{{ID: "late", Pattern: "Toolbar Item 5", Policy: PrivacyExclusionBlockAll}}
+		if d := EvaluateTakeoverSnapshotPrivacy(&sanitized, lateExcl); !d.Sensitive {
+			t.Fatalf("expected dynamic exclusion to match retained element, got %+v", d)
+		}
+
+		// Sensitive row at index 999 (OTP, user exclusion, and control-char obfuscation) MUST fail closed.
+		tailCases := []struct {
+			name       string
+			el         TakeoverAXElementSummary
+			exclusions []PrivacyExclusionRule
+		}{
+			{
+				name: "tail_otp_index_999",
+				el:   TakeoverAXElementSummary{Role: "AXStaticText", Title: "Enter 2FA OTP verification code"},
+			},
+			{
+				name: "tail_control_char_obfuscated_password_index_999",
+				el:   TakeoverAXElementSummary{Role: "AXStaticText", Title: "Enter Pass\x00word"},
+			},
+			{
+				name:       "tail_user_exclusion_index_999",
+				el:         TakeoverAXElementSummary{Role: "AXStaticText", Title: "AcmePayroll Export"},
+				exclusions: []PrivacyExclusionRule{{ID: "excl-payroll", Pattern: "AcmePayroll", Policy: PrivacyExclusionBlockAll}},
+			},
+		}
+		for _, tc := range tailCases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				raw := makeBenignTakeoverSnapshot(1000)
+				raw.Elements[999] = tc.el
+				out, d := SanitizeAndEvaluateTakeoverSnapshot(raw, tc.exclusions)
+				if !d.Sensitive {
+					t.Fatalf("expected %s to trip single-pass privacy, got %+v", tc.name, d)
+				}
+				if len(out.Elements) != 0 {
+					t.Fatalf("expected sensitive snapshot to drop Elements, got len=%d", len(out.Elements))
+				}
+				if again := EvaluateTakeoverSnapshotPrivacy(&out, nil); !again.Sensitive {
+					t.Fatalf("expected precomputed sensitive snapshot to remain sensitive downstream, got %+v", again)
+				}
+			})
+		}
+	})
+
+	t.Run("idle_complete_observation_skips_privacy_scan_while_active_still_evaluates", func(t *testing.T) {
+		t.Parallel()
+		var providerCalls atomic.Int32
+		ctrl := NewHumanTakeoverController(HumanTakeoverOptions{
+			Monitor: &capsuleNoopInputMonitor{},
+			PrivacyExclusionsProvider: func() []PrivacyExclusionRule {
+				providerCalls.Add(1)
+				return []PrivacyExclusionRule{{ID: "excl-1", Pattern: "AcmePayroll", Policy: PrivacyExclusionBlockAll}}
+			},
+			BoundarySnapshotter: func(_ context.Context, _ HumanTakeoverOperation) (TakeoverBoundarySnapshot, error) {
+				return TakeoverBoundarySnapshot{
+					AppBundleID: "com.acme.bi",
+					AppName:     "BI Studio",
+					WindowTitle: "Dashboard",
+					Elements:    []TakeoverAXElementSummary{{Role: "AXButton", Title: "Gear"}},
+				}, nil
+			},
+		})
+		defer ctrl.Close()
+
+		_, release := ctrl.AcquireOperationLease(HumanTakeoverOperation{
+			OperationID:  "op-idle-fastpath",
+			RoomID:       "room-idle-fastpath",
+			AgentID:      "agent-idle-fastpath",
+			WorkspaceDir: t.TempDir(),
+		})
+		defer release()
+
+		// Idle completions must short-circuit before calling PrivacyExclusionsProvider or scanning AX rows.
+		largeSnap := makeBenignTakeoverSnapshot(1000)
+		for i := 0; i < 50; i++ {
+			ctrl.CompleteTakeoverCapsuleWithObservation("op-idle-fastpath", largeSnap)
+		}
+		if got := providerCalls.Load(); got != 0 {
+			t.Fatalf("expected 0 PrivacyExclusionsProvider calls on idle completion, got %d", got)
+		}
+
+		// Once paused and resumed (awaiting FreshObservation), completion MUST run privacy evaluation.
+		ctrl.HandleSignal(InputSignal{Kind: InputKindKeyboard})
+		waitCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if err := ctrl.WaitCapsuleIdle(waitCtx); err != nil {
+			t.Fatal(err)
+		}
+		ctrl.ResumeNow()
+		if err := ctrl.WaitCapsuleIdle(waitCtx); err != nil {
+			t.Fatal(err)
+		}
+		beforeFreshCalls := providerCalls.Load()
+		sensitiveTail := makeBenignTakeoverSnapshot(1000)
+		sensitiveTail.Elements[999] = TakeoverAXElementSummary{Role: "AXStaticText", Title: "AcmePayroll Export"}
+		ctrl.CompleteTakeoverCapsuleWithObservation("op-idle-fastpath", sensitiveTail)
+		if err := ctrl.WaitCapsuleIdle(waitCtx); err != nil {
+			t.Fatal(err)
+		}
+		if providerCalls.Load() <= beforeFreshCalls {
+			t.Fatalf("expected active post-resume completion to evaluate privacy exclusions")
+		}
+		snap := ctrl.Snapshot()
+		if snap.PendingCapsule != nil || snap.LastCapsuleOutcome == nil || !snap.LastCapsuleOutcome.SensitiveSkipped {
+			t.Fatalf("expected sensitive tail in post-resume FreshObservation to trip privacy, got %+v", snap)
+		}
+	})
+}
+
+func makeBenignTakeoverSnapshot(rowCount int) TakeoverBoundarySnapshot {
+	els := make([]TakeoverAXElementSummary, 0, rowCount)
+	for i := 0; i < rowCount; i++ {
+		els = append(els, TakeoverAXElementSummary{
+			Role:  "AXButton",
+			Title: fmt.Sprintf("Toolbar Item %d", i),
+			State: "enabled",
+		})
+	}
+	return TakeoverBoundarySnapshot{
+		AppBundleID: "com.acme.bi",
+		AppName:     "BI Studio",
+		WindowTitle: "Quarterly Operations Dashboard",
+		Elements:    els,
+	}
+}
+
+func BenchmarkCompleteTakeoverCapsuleWithObservationIdle(b *testing.B) {
+	for _, rowCount := range []int{200, 1000} {
+		b.Run(fmt.Sprintf("rows_%d", rowCount), func(b *testing.B) {
+			ctrl := NewHumanTakeoverController(HumanTakeoverOptions{
+				Monitor: &capsuleNoopInputMonitor{},
+			})
+			defer ctrl.Close()
+
+			_, release := ctrl.AcquireOperationLease(HumanTakeoverOperation{
+				OperationID: "op-bench-idle",
+				RoomID:      "room-bench-idle",
+				AgentID:     "agent-bench-idle",
+			})
+			defer release()
+
+			snap := makeBenignTakeoverSnapshot(rowCount)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				ctrl.CompleteTakeoverCapsuleWithObservation("op-bench-idle", snap)
+			}
+		})
+	}
+}
+
+func BenchmarkSanitizeAndEvaluateTakeoverBoundary(b *testing.B) {
+	exclusions := []PrivacyExclusionRule{
+		{ID: "excl-1", Pattern: "AcmePayroll*", Policy: PrivacyExclusionBlockAll},
+	}
+	for _, rowCount := range []int{200, 1000} {
+		b.Run(fmt.Sprintf("rows_%d", rowCount), func(b *testing.B) {
+			snap := makeBenignTakeoverSnapshot(rowCount)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				sanitized, _ := SanitizeAndEvaluateTakeoverSnapshot(snap, exclusions)
+				_ = EvaluateTakeoverSnapshotPrivacy(&sanitized, exclusions)
+			}
+		})
+	}
+}

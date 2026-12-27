@@ -164,6 +164,13 @@ func (d *Daemon) acquireLocalModelUseForHealthyCheck(ctx context.Context, runtim
 	}
 
 	leasedModel, release, acquired := guard.AcquireUseChecked(leaseTarget)
+	if !acquired && leaselm.IsRemoteKitModel(leaseTarget) {
+		// Remote Kit discovery never starts or wakes an engine; probe once so a
+		// healthy remote Kit can be leased even before startup restore finishes.
+		if d.isLocalModelLoadedHealthy(ctx, runtimeType, leaseTarget) {
+			leasedModel, release, acquired = guard.AcquireUseChecked(leaseTarget)
+		}
+	}
 	if !acquired {
 		// Fail closed: never allow a local-targeting call to proceed unleased.
 		return "", func() {}, false

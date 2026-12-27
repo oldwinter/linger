@@ -127,9 +127,11 @@ func TestClaudeFailureDiagnostics(t *testing.T) {
 }
 
 func TestClaudeBlockedTimingLogsDoNotStallOutcome(t *testing.T) {
+	t.Parallel()
 	result := `{"type":"result","result":"ok","terminal_reason":"completed"}`
 	for _, event := range []string{timingClaudeTurnResult, timingClaudeProcessExited, timingClaudeCleanupComplete} {
 		t.Run(event, func(t *testing.T) {
+			t.Parallel()
 			handler := &blockingHandler{entered: make(chan string, 8), release: make(chan struct{}), block: event}
 			defer close(handler.release)
 			profile := claudeFramesProfile(t, "frames", []string{result}, nil)

@@ -92,11 +92,13 @@ export type ServiceFeature =
   | "google_direct"
   | "local_models_forward_compat"
   | "local_speech_forward_compat"
+  | "remote_audio_metadata"
   | "windows_git_bash"
   | "local_models_kit_update"
   | "local_models_kit_current_engines"
   | "local_models_kit_auto_update"
   | "local_models_engine_upgrade"
+  | "local_models_inactive"
   | "byok_concurrency"
   | "byok_display_name"
   | "local_gateway_v1"
@@ -122,6 +124,7 @@ export type ServiceFeature =
   | "dsh_extensions"
   | "model_response_truncation"
   | "system_telemetry_pinned_source"
+  | "runtime_catalog_diagnostic_codes"
   | "runtime_diagnostics_pending";
 export type JsonValue =
   | null
@@ -307,6 +310,58 @@ export type CapabilityLocalAsrTranscribeExecute = LocalSkillCommandIdentity & {
   kind: "local_asr_transcribe";
   model_id?: LocalSpeechModelId;
   language?: LocalSpeechLanguage;
+  /**
+   * @maxItems 8
+   */
+  spoken_languages?:
+    | []
+    | [LocalSpokenLanguage]
+    | [LocalSpokenLanguage, LocalSpokenLanguage]
+    | [LocalSpokenLanguage, LocalSpokenLanguage, LocalSpokenLanguage]
+    | [
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+      ]
+    | [
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+      ]
+    | [
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+      ]
+    | [
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+      ]
+    | [
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+      ];
+  /**
+   * @maxItems 200
+   */
+  custom_vocabulary?: string[];
   use_gpu?: boolean;
   keep_loaded_seconds?: number;
   /**
@@ -315,6 +370,7 @@ export type CapabilityLocalAsrTranscribeExecute = LocalSkillCommandIdentity & {
   is_final?: boolean;
   audio_wav_base64: string;
 };
+export type LocalSpokenLanguage = string;
 /**
  * Ask the Computer to act on its localmodels tts library or runtime configuration.
  */
@@ -456,6 +512,9 @@ export type LocalAiControlAction =
   | "dsh_extensions_uninstall"
   | "dsh_extensions_probe"
   | "dsh_extensions_refresh_market"
+  | "cua_blocked_apps_get"
+  | "cua_blocked_apps_set"
+  | "cua_blocked_apps_list_running"
   | "local_benchmark_start"
   | "local_benchmark_status"
   | "local_benchmark_cancel"
@@ -1070,9 +1129,12 @@ export type ActiveOperation = OperationScope & {
 };
 export type NonNegativeInteger = number;
 /**
- * Why a Computer reports no model library: TOOL_NOT_INSTALLED when the Computer config names no localmodels tool, TOOL_FAILED when the tool did not answer library status.
+ * TOOL_NOT_INSTALLED means there is no Kit. TOOL_INACTIVE means an installed Kit is idle until requested. TOOL_FAILED means setup or library status failed.
  */
-export type LocalModelsUnavailableCode = "TOOL_NOT_INSTALLED" | "TOOL_FAILED";
+export type LocalModelsUnavailableCode =
+  | "TOOL_NOT_INSTALLED"
+  | "TOOL_INACTIVE"
+  | "TOOL_FAILED";
 /**
  * A place a model can live: gpu:<index>, system (RAM beside GPUs) or unified (RAM of a GPU-less or Apple silicon host).
  */
@@ -2900,7 +2962,12 @@ export interface RuntimeDiagnostic {
       | "RUNTIME_NOT_INSTALLED"
       | "RUNTIME_AUTHENTICATION_REQUIRED"
       | "RUNTIME_INCOMPATIBLE"
-      | "RUNTIME_DIAGNOSTIC_FAILED";
+      | "RUNTIME_DIAGNOSTIC_FAILED"
+      | "RUNTIME_PROXY_UNREACHABLE"
+      | "RUNTIME_CATALOG_UPSTREAM_FAILED"
+      | "RUNTIME_CATALOG_TIMEOUT"
+      | "RUNTIME_CATALOG_EMPTY"
+      | "RUNTIME_CATALOG_STALE";
     message: string;
   };
   managed_services?: ManagedServices;
@@ -4352,6 +4419,10 @@ export interface RunnerLocalSpeech {
   local_speech: LocalSpeechSnapshot;
 }
 export interface LocalSpeechSnapshot {
+  /**
+   * The remote Kit host manages this deployment.
+   */
+  remote?: boolean;
   available: boolean;
   reason?: LocalSpeechUnavailableReason;
   observed_at: Timestamp;
@@ -4435,6 +4506,10 @@ export interface RunnerLocalTts {
   local_tts: LocalTtsSnapshot;
 }
 export interface LocalTtsSnapshot {
+  /**
+   * The remote Kit host manages this deployment.
+   */
+  remote?: boolean;
   available: boolean;
   reason?: LocalTtsUnavailableReason;
   observed_at: Timestamp;

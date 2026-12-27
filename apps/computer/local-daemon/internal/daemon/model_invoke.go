@@ -19,6 +19,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/redact"
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
 )
 
 // modelInvokeLogReasonLimit keeps a failed call's log line short; the full
@@ -76,10 +77,21 @@ type modelInvokeRequest struct {
 	StreamDeltas              bool                       `json:"stream_deltas,omitempty"`
 	QueueWaitMs               *uint64                    `json:"queue_wait_ms,omitempty"`
 	Warmup                    bool                       `json:"warmup,omitempty"`
+	Ephemeral                 bool                       `json:"ephemeral,omitempty"`
+	Incognito                 bool                       `json:"incognito,omitempty"`
+	PureProbe                 bool                       `json:"pure_probe,omitempty"`
+	OMLXCacheOff              bool                       `json:"omlx_cache_off,omitempty"`
 }
 
 func (r modelInvokeRequest) wakeLocalModel() bool {
 	return r.WakeLocalModel == nil || *r.WakeLocalModel
+}
+
+func (r modelInvokeRequest) isEphemeralChat() bool {
+	if r.Warmup {
+		return false
+	}
+	return r.Ephemeral || r.Incognito || r.PureProbe || r.OMLXCacheOff
 }
 
 // handleModelInvoke admits one model call and runs it off the receive loop.
@@ -221,6 +233,11 @@ func (d *Daemon) runModelInvoke(ctx context.Context, stream transport.Stream, co
 	var result provider.ModelInvokeResult
 	var invokeFailureCode string
 	var gatewayMs float64
+	if command.RuntimeType == "pi" && isPiDefault(request.Model) && d.modelSource != nil {
+		if source, err := d.modelSource.Status(ctx); err == nil && source.Mode == "local" {
+			request.Model = managedPiSelector(command.RuntimeType, request.Model, source.RuntimeModel)
+		}
+	}
 	wake := request.wakeLocalModel()
 	workloadGroup := healthWorkloadInteractive
 	if !wake {
@@ -259,7 +276,11 @@ func (d *Daemon) runModelInvoke(ctx context.Context, stream transport.Stream, co
 			invokeFailureCode = modelGatewayFailureCode(ctx, failureCode)
 		} else if leasedModel, releaseLocalModel, failureCode, err := d.ensureAndAcquireLocalModelUse(ctx, command.RuntimeType, request.Model); err != nil {
 			result = localModelInvokeFailure(ctx, failureCode, err)
-			invokeFailureCode = localModelLoadFailureCode(ctx)
+			if failureCode == airgap.FailureCodeCloudModelBlocked {
+				invokeFailureCode = failureCode
+			} else {
+				invokeFailureCode = localModelLoadFailureCode(ctx)
+			}
 		} else {
 			effectiveModel := request.Model
 			if leasedModel != "" {
@@ -350,13 +371,15 @@ func (d *Daemon) runModelInvoke(ctx context.Context, stream transport.Stream, co
 
 func (d *Daemon) invokeModelWithLease(ctx context.Context, stream transport.Stream, command protocol.Command, request modelInvokeRequest, effectiveModel string, entry *modelInvoke, releaseLocalModel func()) provider.ModelInvokeResult {
 	defer releaseLocalModel()
-	piDir, model := d.managedPiDirForModel(command.RuntimeType, effectiveModel)
+	binding := d.resolvePiModel(command.RuntimeType, effectiveModel)
+	piDir, model := binding.Directory, binding.Selector(effectiveModel)
 	var envOverrides map[string]string
 	if piDir != "" {
 		envOverrides = map[string]string{"PI_CODING_AGENT_DIR": piDir}
 	}
-	piNativeJSONSchema := d.piSupportsNativeJSONSchema(command.RuntimeType, model, request.StreamDeltas)
-	reasoningEffort, reasoningBudget := d.resolveModelInvokeThinkingLevel(command.RuntimeType, model, request.Mode, request.ReasoningEffort, request.StreamDeltas, piNativeJSONSchema)
+	caps := binding.PiCapabilities
+	piNativeJSONSchema := caps.SupportsNativeJSONSchema(request.StreamDeltas)
+	reasoningEffort := caps.InvokeThinking(request.ReasoningEffort, request.StreamDeltas, request.Mode == provider.ModelInvokeStructured && piNativeJSONSchema)
 	piDisableThinking := d.piShouldDisableThinking(command.RuntimeType, model, request.ReasoningEffort, reasoningEffort)
 	timeout := time.Duration(request.TimeoutMS) * time.Millisecond
 	invokeCtx, cancelInvoke := context.WithTimeout(ctx, provider.ModelInvokeTimeout(timeout))
@@ -427,27 +450,21 @@ func (d *Daemon) invokeModelWithLease(ctx context.Context, stream transport.Stre
 		Instructions: request.Instructions, Input: request.Input, OutputSchema: request.OutputSchema,
 		WorkspaceFiles: request.WorkspaceFiles, Timeout: timeout,
 		SessionKey: request.SessionKey, ExpectedSessionInstanceID: request.ExpectedSessionInstanceID, MaxOutputChars: request.MaxOutputChars,
-		PiNativeJSONSchema:      piNativeJSONSchema,
-		PiReasoningBudgetTokens: reasoningBudget,
-		Temperature:             filterModelInvokeTemperature(command.RuntimeType, model, effectiveTemp),
-		MaxTokens:               effectiveMaxTokens,
-		PiDisableThinking:       piDisableThinking,
-		LocalEngine:             d.resolveLocalPiEngine(command.RuntimeType, model),
-		LocalOnly:               command.RuntimeType == "pi" && native.IsLocalManagedPiModel(model),
-		Environment:             envOverrides,
-		StreamDeltas:            request.StreamDeltas,
-		Warmup:                  request.Warmup,
-		OnDelta:                 onDelta,
+		PiNativeJSONSchema: piNativeJSONSchema,
+		Temperature:        filterModelInvokeTemperature(command.RuntimeType, model, effectiveTemp),
+		MaxTokens:          effectiveMaxTokens,
+		PiDisableThinking:  piDisableThinking,
+		LocalEngine:        caps.Engine,
+		LocalOnly:          command.RuntimeType == "pi" && native.IsLocalManagedPiModel(model),
+		OMLXCacheOff:       request.isEphemeralChat(),
+		OMLXController:     d.omlxRequestController(),
+		Environment:        envOverrides,
+		StreamDeltas:       request.StreamDeltas,
+		Warmup:             request.Warmup,
+		OnDelta:            onDelta,
 	}
-	if specs, ok := d.localModels.(localModelPiSpecProvider); ok && invokeReq.LocalEngine == "polystrata" &&
-		localmodels.IsLocalRuntimeModel(model) && request.Mode == provider.ModelInvokeStructured &&
-		!request.StreamDeltas && request.SessionKey == "" {
-		if spec, found := specs.PiSpecForModel(model); found {
-			if limit := d.resolveLocalModelContextWindow(command.RuntimeType, model, int(spec.ContextTokens)); limit > 0 {
-				spec.ContextTokens = uint64(limit)
-			}
-			invokeReq.PiPromptExceedsContext = spec.PolyStrataPromptExceedsContext
-		}
+	if request.Mode == provider.ModelInvokeStructured && !request.StreamDeltas && request.SessionKey == "" {
+		invokeReq.PiPromptExceedsContext = binding.PromptExceedsContext
 	}
 	result := d.networkUnavailableModelInvoke(ctx, entry.id, command.RuntimeType, model, d.modelInvoker.Invoke(ctx, invokeReq))
 	if piNativeJSONSchema &&
@@ -513,6 +530,12 @@ func (d *Daemon) sendModelInvokeDelta(ctx context.Context, stream transport.Stre
 func localModelInvokeFailure(ctx context.Context, _ string, err error) provider.ModelInvokeResult {
 	if ctx.Err() != nil {
 		return provider.ModelInvokeResult{Outcome: provider.ModelInvokeCanceled, Reason: "Model invocation was canceled"}
+	}
+	if errors.Is(err, airgap.ErrBlocked) {
+		return provider.ModelInvokeResult{
+			Outcome: provider.ModelInvokeFailed,
+			Reason:  airgap.ErrorCodeCloudModelBlocked + ": " + err.Error(),
+		}
 	}
 	if errors.Is(err, errLocalModelLeaseUnavailable) {
 		return provider.ModelInvokeResult{

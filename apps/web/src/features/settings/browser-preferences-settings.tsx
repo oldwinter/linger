@@ -1,6 +1,8 @@
 import { useEffect, useId, useState } from "react";
 
 import { Button } from "@/components/ui/button";
+import { artifactDiffExportMessages } from "@/features/artifacts/artifact-diff-export.messages";
+import { subscribeArtifactLastViewed } from "@/features/artifacts/artifact-last-viewed";
 import { subscribeBatchRows } from "@/features/agents/batch-rows/batch-storage";
 import { subscribeCommitmentLedgers } from "@/features/commitments/ledger";
 import { subscribeHelperSidebarPreferences } from "@/features/helpers/profile";
@@ -40,6 +42,8 @@ import { subscribeCommandPalettePins } from "@/features/search/command-palette-l
 import { sidebarStreamMessages } from "@/features/rooms/sidebar-stream-lingerx/sidebar-stream.messages";
 import { subscribeSidebarStreamPreferences } from "@/features/rooms/sidebar-stream-lingerx/sidebar-stream-storage";
 import { subscribeRememberedAgentModelReasoningEfforts } from "@/features/rooms/members/model-reasoning-effort-memory";
+import { htmlArtifactWorkbenchMessages } from "@/features/rooms/files/html-artifact-workbench-lingerx/html-artifact-workbench.messages";
+import { subscribeHtmlViewportPreferences } from "@/features/rooms/files/html-artifact-workbench-lingerx/html-viewport-preference";
 import { b14aModelCalmExportMessages } from "@/i18n/b14a-model-calm-export.messages";
 import { commonMessages } from "@/i18n/common.messages";
 import type { Message } from "@/i18n/messages";
@@ -95,6 +99,10 @@ const browserPreferenceLabels: Readonly<Record<string, Message<string>>> = {
     sidebarStreamMessages.browserPreferenceLabel,
   "features/rooms/members/model-reasoning-effort-memory.ts":
     b14aModelCalmExportMessages.browserPreferenceLabel,
+  "features/artifacts/artifact-last-viewed.ts":
+    artifactDiffExportMessages.browserPreferenceLabel,
+  "features/rooms/files/html-artifact-workbench-lingerx/html-viewport-preference.ts":
+    htmlArtifactWorkbenchMessages.browserPreferenceLabel,
 };
 
 /**
@@ -151,6 +159,8 @@ export function BrowserPreferencesSettings({
       subscribeCommandPalettePins(refresh),
       subscribeSidebarStreamPreferences(refresh),
       subscribeRememberedAgentModelReasoningEfforts(refresh),
+      subscribeArtifactLastViewed(refresh),
+      subscribeHtmlViewportPreferences(refresh),
     ];
     refresh();
     return () => {

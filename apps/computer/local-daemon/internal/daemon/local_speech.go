@@ -109,6 +109,9 @@ func (d *Daemon) PublishLocalSpeech(snapshot wire.LocalSpeechSnapshot) {
 	if !d.localSpeechForwardCompat.Load() {
 		snapshot = downgradeLocalSpeechSnapshot(snapshot)
 	}
+	if !d.remoteAudioMetadata.Load() {
+		snapshot.Remote = nil
+	}
 	d.localSpeechRevision++
 	sentAt := time.Now().UTC()
 	frame := wire.RunnerLocalSpeech{
@@ -374,6 +377,8 @@ func (d *Daemon) handleLocalAsrTranscribeCommand(ctx context.Context, stream tra
 	transcribeReq := localmodels.SpeechTranscribeRequest{
 		ModelID:           request.ModelID,
 		Language:          request.Language,
+		SpokenLanguages:   request.SpokenLanguages,
+		CustomVocabulary:  request.CustomVocabulary,
 		UseGPU:            request.UseGpu,
 		KeepLoadedSeconds: request.KeepLoadedSeconds,
 		AudioWavBase64:    request.AudioWavBase64,

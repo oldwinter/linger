@@ -1,16 +1,18 @@
 package app
 
 import (
+	"container/list"
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"net/http"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/jackc/pgx/v5"
+	"github.com/klauspost/compress/gzhttp"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/collaboration"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/realtime"
@@ -32,6 +34,12 @@ const (
 	agentEventStreamMaxStatusRunes          = 64
 	agentEventStreamMaxRoomBatchSize        = 100
 	agentEventStreamMaxTypeFilters          = 16
+	agentEventStreamMaxGapSpan              = 2048
+	agentEventStreamGapTTL                  = 30 * time.Second
+	agentEventStreamWriteCutoff             = 10 * time.Millisecond
+	agentEventStreamMaxRevokedRooms         = 256
+	agentEventStreamRetryBase               = 100 * time.Millisecond
+	agentEventStreamRetryMax                = 2 * time.Second
 )
 
 const (
@@ -53,7 +61,8 @@ var allowlistedAgentEventStreamTypes = map[string]bool{
 
 type agentEventStreamReader interface {
 	IsAgentAuthorizedEventRoom(ctx context.Context, tenantID, agentActorID, roomID string) (bool, error)
-	AgentRoomEventWatermark(ctx context.Context, tenantID, agentActorID, roomID string) (int64, error)
+	AgentRoomEventBaselines(ctx context.Context, tenantID, agentActorID string, roomIDs []string) (map[string]collaboration.AgentRoomEventBaseline, error)
+	AgentAuthorizedRoomEventWatermarks(ctx context.Context, tenantID, agentActorID string) (map[string]collaboration.AgentRoomEventBaseline, error)
 	ReadAgentRoomEventsThrough(ctx context.Context, scope collaboration.AgentRoomEventScope, roomID string, afterSeq, throughSeq int64, limit int32) ([]collaboration.AgentStreamRoomEvent, error)
 }
 
@@ -80,13 +89,93 @@ func (a *App) eventStreamReader() agentEventStreamReader {
 	return nil
 }
 
+func marshalAgentEventLine(item agentEventStreamItem) ([]byte, error) {
+	encoded, err := json.Marshal(item)
+	if err != nil {
+		return nil, err
+	}
+	return append(encoded, '\n'), nil
+}
+
+func agentEventStreamWorkExpired(streamCtx context.Context, streamWorkDeadline, now time.Time) bool {
+	return streamCtx.Err() != nil || !now.Before(streamWorkDeadline)
+}
+
+var agentEventStreamHeaderKeys = [...]string{
+	http.CanonicalHeaderKey(gzhttp.HeaderNoCompression),
+	"Content-Type",
+	"Cache-Control",
+	"X-Accel-Buffering",
+	"X-Content-Type-Options",
+}
+
+func snapshotAgentEventStreamHeaders(h http.Header) map[string][]string {
+	prev := make(map[string][]string, len(agentEventStreamHeaderKeys))
+	for _, key := range agentEventStreamHeaderKeys {
+		if vals, ok := h[key]; ok {
+			prev[key] = slices.Clone(vals)
+		}
+	}
+	return prev
+}
+
+func restoreAgentEventStreamHeaders(h http.Header, prev map[string][]string) {
+	for _, key := range agentEventStreamHeaderKeys {
+		if vals, ok := prev[key]; ok {
+			h[key] = vals
+			continue
+		}
+		h.Del(key)
+	}
+}
+
 func (a *App) streamAgentEvents(c *gin.Context) {
-	auth, ok := a.authorizeCliFacadeAction(c, "events_stream")
+	params := contractParams[teamhubagentapi.StreamAgentEventsParams](c)
+
+	// Start the single streamDeadline budget BEFORE entry credential
+	// authorization so DB pool contention during agentauth is bounded by
+	// timeout_seconds. Out-of-range timeout_seconds falls back to the default
+	// here and is still rejected with 400 after authentication.
+	timeoutDur := time.Duration(agentEventStreamDefaultTimeoutSeconds) * time.Second
+	if params.TimeoutSeconds != nil &&
+		*params.TimeoutSeconds >= agentEventStreamMinTimeoutSeconds &&
+		*params.TimeoutSeconds <= agentEventStreamMaxTimeoutSeconds {
+		timeoutDur = time.Duration(*params.TimeoutSeconds) * time.Second
+	}
+	if a.agentEventStreamTimeoutOverride > 0 {
+		timeoutDur = a.agentEventStreamTimeoutOverride
+	}
+
+	// Reserve a small tail margin before streamDeadline so streamCtx expires
+	// slightly before the socket hard deadline, allowing net/http to flush the
+	// chunked EOF trailer strictly within streamDeadline without ever extending
+	// the socket write deadline past streamDeadline.
+	writeCutoff := min(agentEventStreamWriteCutoff, timeoutDur/5)
+	streamDeadline := time.Now().Add(timeoutDur)
+	streamWorkDeadline := streamDeadline.Add(-writeCutoff)
+	reqCtx := c.Request.Context()
+	baseStreamCtx, cancelBaseStream := a.streamContext(reqCtx)
+	defer cancelBaseStream()
+	streamCtx, cancelStream := context.WithDeadline(baseStreamCtx, streamWorkDeadline)
+	defer cancelStream()
+	// Check the monotonic streamWorkDeadline synchronously alongside
+	// streamCtx.Err() and StopStreams so scheduler lag in context.WithDeadline
+	// or context.AfterFunc goroutines can never commit HTTP 200 or write a
+	// subsequent frame past streamWorkDeadline.
+	streamWorkExpired := func() bool {
+		return reqCtx.Err() != nil ||
+			(a.streamsDone != nil && a.streamsDone.Err() != nil) ||
+			baseStreamCtx.Err() != nil ||
+			agentEventStreamWorkExpired(streamCtx, streamWorkDeadline, time.Now())
+	}
+
+	if reqCtx.Err() != nil {
+		return
+	}
+	auth, ok := a.authorizeCliFacadeActionWithContext(streamCtx, c, "events_stream")
 	if !ok {
 		return
 	}
-
-	params := contractParams[teamhubagentapi.StreamAgentEventsParams](c)
 
 	var requestedRoomID string
 	if params.RoomId != nil {
@@ -103,9 +192,8 @@ func (a *App) streamAgentEvents(c *gin.Context) {
 		return
 	}
 
-	timeoutSeconds := agentEventStreamDefaultTimeoutSeconds
 	if params.TimeoutSeconds != nil {
-		timeoutSeconds = *params.TimeoutSeconds
+		timeoutSeconds := *params.TimeoutSeconds
 		if timeoutSeconds < agentEventStreamMinTimeoutSeconds || timeoutSeconds > agentEventStreamMaxTimeoutSeconds {
 			a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "timeout_seconds must be between 1 and 300")
 			return
@@ -159,36 +247,66 @@ func (a *App) streamAgentEvents(c *gin.Context) {
 		filterRoomID = ctxRoomID
 	}
 
-	ctx := c.Request.Context()
+	// Only return silently when the HTTP client itself canceled the request;
+	// server shutdown (StopStreams) or timeout before HTTP 200 headers are
+	// committed MUST return HTTP 503 rather than an empty HTTP 200.
+	if reqCtx.Err() != nil {
+		return
+	}
+	if streamWorkExpired() {
+		a.writeAgentAPIError(c, http.StatusServiceUnavailable, teamhubagentapi.AgentApiErrorCodeDependencyUnavailable, "Event stream initialization timed out")
+		return
+	}
+
+	heartbeatDur := time.Duration(heartbeatSeconds) * time.Second
+	if a.agentEventStreamHeartbeatOverride > 0 {
+		heartbeatDur = a.agentEventStreamHeartbeatOverride
+	}
+
+	// Subscribe to this Tenant's sharded broker topic BEFORE reading initial
+	// DB-authoritative room baselines so commits racing with stream open are
+	// either already included in the baseline snapshot or delivered as wakes.
+	subscription := a.broker.Subscribe(realtime.HumanEventsTenantTopic(tenantID))
+	defer subscription.Close()
+
+	tracker := newAgentRoomStateTracker()
 	if filterRoomID != "" {
-		authorized, authErr := reader.IsAgentAuthorizedEventRoom(ctx, tenantID, agentActorID, filterRoomID)
-		if authErr != nil {
-			a.writeAgentAPIError(c, http.StatusServiceUnavailable, teamhubagentapi.AgentApiErrorCodeDependencyUnavailable, "Event stream authorization is temporarily unavailable")
+		baselines, wmErr := reader.AgentRoomEventBaselines(streamCtx, tenantID, agentActorID, []string{filterRoomID})
+		if wmErr != nil {
+			if reqCtx.Err() != nil {
+				return
+			}
+			a.writeAgentAPIError(c, http.StatusServiceUnavailable, teamhubagentapi.AgentApiErrorCodeDependencyUnavailable, "Event stream initialization failed")
 			return
 		}
+		baseline, authorized := baselines[filterRoomID]
 		if !authorized {
 			a.writeAgentAPIError(c, http.StatusNotFound, teamhubagentapi.AgentApiErrorCodeNotFound, "Room was not found or is not accessible to this Agent")
 			return
 		}
-	}
-
-	// Subscribe to this Tenant's sharded broker topic BEFORE reading any
-	// initial room watermark so commits racing with stream open are never lost.
-	subscription := a.broker.Subscribe(realtime.HumanEventsTenantTopic(tenantID))
-	defer subscription.Close()
-
-	roomCursors := make(map[string]int64)
-	if filterRoomID != "" {
-		watermark, wmErr := reader.AgentRoomEventWatermark(ctx, tenantID, agentActorID, filterRoomID)
-		if errors.Is(wmErr, pgx.ErrNoRows) {
-			a.writeAgentAPIError(c, http.StatusNotFound, teamhubagentapi.AgentApiErrorCodeNotFound, "Room was not found or is not accessible to this Agent")
-			return
-		}
+		tracker.seedInitial(filterRoomID, baseline)
+	} else {
+		baselines, wmErr := reader.AgentAuthorizedRoomEventWatermarks(streamCtx, tenantID, agentActorID)
 		if wmErr != nil {
+			if reqCtx.Err() != nil {
+				return
+			}
 			a.writeAgentAPIError(c, http.StatusServiceUnavailable, teamhubagentapi.AgentApiErrorCodeDependencyUnavailable, "Event stream initialization failed")
 			return
 		}
-		roomCursors[filterRoomID] = watermark
+		for roomID, baseline := range baselines {
+			tracker.seedInitial(roomID, baseline)
+		}
+	}
+
+	initLine, marshalErr := marshalAgentEventLine(agentEventStreamItem{
+		Seq:        0,
+		Type:       agentEventTypeHeartbeat,
+		OccurredAt: time.Now().UTC().Format(time.RFC3339),
+	})
+	if marshalErr != nil {
+		a.writeAgentAPIError(c, http.StatusServiceUnavailable, teamhubagentapi.AgentApiErrorCodeDependencyUnavailable, "Event stream initialization failed")
+		return
 	}
 
 	writer, canStream := a.newSSEWriter(c)
@@ -196,52 +314,112 @@ func (a *App) streamAgentEvents(c *gin.Context) {
 		a.writeAgentAPIError(c, http.StatusServiceUnavailable, teamhubagentapi.AgentApiErrorCodeDependencyUnavailable, "Streaming response writer is unavailable")
 		return
 	}
-	defer writer.Close()
 
-	timeoutDur := time.Duration(timeoutSeconds) * time.Second
-	if a.agentEventStreamTimeoutOverride > 0 {
-		timeoutDur = a.agentEventStreamTimeoutOverride
+	// Single atomic gate BEFORE committing HTTP 200 headers: require streamCtx
+	// (deadline = streamDeadline - writeCutoff) and the synchronous wall clock
+	// to be before streamWorkDeadline AND the first write slot to be prepared
+	// within streamDeadline. Re-check cancellation and streamWorkDeadline AFTER
+	// prepareWriteUntil (which calls SetWriteDeadline) AND again right after
+	// response header preparation immediately before committing HTTP 200, so a
+	// concurrent StopStreams or streamWorkDeadline expiry during SetWriteDeadline
+	// or header preparation returns HTTP 503 cleanly instead of HTTP 200 even if
+	// context.WithDeadline's async timer goroutine has not yet fired.
+	if reqCtx.Err() != nil {
+		writer.detach()
+		return
 	}
-	heartbeatDur := time.Duration(heartbeatSeconds) * time.Second
-	if a.agentEventStreamHeartbeatOverride > 0 {
-		heartbeatDur = a.agentEventStreamHeartbeatOverride
+	if streamWorkExpired() || !writer.prepareWriteUntil(streamDeadline) {
+		if reqCtx.Err() != nil {
+			writer.detach()
+			return
+		}
+		writer.detachForError()
+		a.writeAgentAPIError(c, http.StatusServiceUnavailable, teamhubagentapi.AgentApiErrorCodeDependencyUnavailable, "Event stream initialization timed out")
+		return
 	}
-	streamDeadline := time.Now().Add(timeoutDur)
+	if reqCtx.Err() != nil {
+		writer.detach()
+		return
+	}
+	if streamWorkExpired() {
+		if reqCtx.Err() != nil {
+			writer.detach()
+			return
+		}
+		writer.detachForError()
+		a.writeAgentAPIError(c, http.StatusServiceUnavailable, teamhubagentapi.AgentApiErrorCodeDependencyUnavailable, "Event stream initialization timed out")
+		return
+	}
 
-	// Bypass gzhttp compression buffering and emit an immediate heartbeat frame
-	// so gzhttp and intermediate proxies deliver HTTP 200 headers promptly.
+	// Bypass gzhttp compression buffering and stage streaming response headers
+	// before the final pre-commit deadline check so expiry during header prep
+	// restores headers and returns HTTP 503 instead of committing HTTP 200.
+	priorHeaders := snapshotAgentEventStreamHeaders(c.Writer.Header())
 	sendAsStored(c)
 	c.Header("Content-Type", "application/x-ndjson")
 	c.Header("Cache-Control", "no-store")
 	c.Header("X-Accel-Buffering", "no")
 	c.Header("X-Content-Type-Options", "nosniff")
-	c.Status(http.StatusOK)
-
-	writeItem := func(item agentEventStreamItem) bool {
-		encoded, marshalErr := json.Marshal(item)
-		if marshalErr != nil {
-			return false
-		}
-		encoded = append(encoded, '\n')
-		return writer.writeLineUntil(encoded, streamDeadline)
+	if reqCtx.Err() != nil {
+		restoreAgentEventStreamHeaders(c.Writer.Header(), priorHeaders)
+		writer.detach()
+		return
 	}
+	if streamWorkExpired() {
+		restoreAgentEventStreamHeaders(c.Writer.Header(), priorHeaders)
+		if reqCtx.Err() != nil {
+			writer.detach()
+			return
+		}
+		writer.detachForError()
+		a.writeAgentAPIError(c, http.StatusServiceUnavailable, teamhubagentapi.AgentApiErrorCodeDependencyUnavailable, "Event stream initialization timed out")
+		return
+	}
+	defer writer.Close()
 
-	if !writeItem(agentEventStreamItem{
-		Seq:        0,
-		Type:       agentEventTypeHeartbeat,
-		OccurredAt: time.Now().UTC().Format(time.RFC3339),
-	}) {
+	c.Status(http.StatusOK)
+	if !writer.writePreparedLine(initLine) {
 		return
 	}
 
-	deadline := time.NewTimer(timeoutDur)
-	defer deadline.Stop()
+	writeItem := func(item agentEventStreamItem) bool {
+		if streamWorkExpired() {
+			return false
+		}
+		encoded, err := marshalAgentEventLine(item)
+		if err != nil {
+			return false
+		}
+		if streamWorkExpired() || !writer.prepareWriteUntil(streamDeadline) {
+			return false
+		}
+		if streamWorkExpired() {
+			writer.finishWrite()
+			return false
+		}
+		return writer.writePreparedLine(encoded)
+	}
+
 	heartbeat := time.NewTimer(heartbeatDur)
 	defer heartbeat.Stop()
 
-	var streamsDoneCh <-chan struct{}
-	if a.streamsDone != nil {
-		streamsDoneCh = a.streamsDone.Done()
+	flushHeartbeatIfDue := func() bool {
+		select {
+		case <-heartbeat.C:
+			if streamWorkExpired() {
+				return false
+			}
+			if !writeItem(agentEventStreamItem{
+				Seq:        0,
+				Type:       agentEventTypeHeartbeat,
+				OccurredAt: time.Now().UTC().Format(time.RFC3339),
+			}) {
+				return false
+			}
+			heartbeat.Reset(heartbeatDur)
+		default:
+		}
+		return true
 	}
 
 	scope := collaboration.AgentRoomEventScope{
@@ -252,9 +430,50 @@ func (a *App) streamAgentEvents(c *gin.Context) {
 	}
 
 	var (
-		seq     int64
-		emitted int
+		seq              int64
+		emitted          int
+		pendingReconcile bool
+		retryTimer       *time.Timer
+		retryCh          <-chan time.Time
+		retryDelay       = agentEventStreamRetryBase
 	)
+	defer func() {
+		if retryTimer != nil {
+			retryTimer.Stop()
+		}
+	}()
+
+	hasPendingRetry := func() bool {
+		return pendingReconcile || tracker.hasPendingRetries()
+	}
+
+	stopRetryTimer := func() {
+		if retryTimer != nil {
+			retryTimer.Stop()
+		}
+		retryCh = nil
+		retryDelay = agentEventStreamRetryBase
+	}
+
+	armRetryTimer := func(escalate bool) {
+		if !hasPendingRetry() || streamWorkExpired() {
+			stopRetryTimer()
+			return
+		}
+		if retryCh != nil {
+			return
+		}
+		delay := retryDelay
+		if escalate {
+			retryDelay = min(retryDelay*2, agentEventStreamRetryMax)
+		}
+		if retryTimer == nil {
+			retryTimer = time.NewTimer(delay)
+		} else {
+			retryTimer.Reset(delay)
+		}
+		retryCh = retryTimer.C
+	}
 
 	emitEvent := func(item agentEventStreamItem) (cont bool) {
 		if !allowedTypes[item.Type] {
@@ -272,76 +491,253 @@ func (a *App) streamAgentEvents(c *gin.Context) {
 		return emitted < maxEvents
 	}
 
-	syncRoomThrough := func(roomID string, minWakeSeq, targetSeq int64) bool {
-		if filterRoomID != "" && roomID != filterRoomID {
-			return true
+	syncRoomRange := func(roomID string, state *agentRoomCursor, afterSeq, throughSeq int64, recordTarget bool) (cont bool, transientErr bool) {
+		if afterSeq < 0 {
+			afterSeq = 0
 		}
-		authorized, authErr := reader.IsAgentAuthorizedEventRoom(ctx, tenantID, agentActorID, roomID)
-		if authErr != nil || !authorized {
-			delete(roomCursors, roomID)
-			return true
+		if throughSeq <= afterSeq {
+			tracker.clearPendingTargetIfReached(roomID, state, throughSeq)
+			return true, false
 		}
-		if _, tracked := roomCursors[roomID]; !tracked {
-			if minWakeSeq <= 0 {
-				if targetSeq <= 0 {
-					return true
-				}
-				minWakeSeq = targetSeq
+		scanCursor := afterSeq
+		for scanCursor < throughSeq {
+			if streamWorkExpired() || emitted >= maxEvents {
+				return false, false
 			}
-			roomCursors[roomID] = minWakeSeq - 1
-		}
-		for roomCursors[roomID] < targetSeq {
-			if emitted >= maxEvents {
-				return false
+			if !flushHeartbeatIfDue() {
+				return false, false
 			}
-			prevCursor := roomCursors[roomID]
 			rows, readErr := reader.ReadAgentRoomEventsThrough(
-				ctx,
+				streamCtx,
 				scope,
 				roomID,
-				prevCursor,
-				targetSeq,
+				scanCursor,
+				throughSeq,
 				agentEventStreamMaxRoomBatchSize,
 			)
 			if readErr != nil {
-				return ctx.Err() == nil
+				if streamWorkExpired() {
+					return false, false
+				}
+				tracker.setPendingTarget(roomID, state, throughSeq)
+				return true, true
 			}
+			if streamWorkExpired() {
+				return false, false
+			}
+			now := time.Now().UTC()
 			if len(rows) == 0 {
-				roomCursors[roomID] = max(roomCursors[roomID], targetSeq)
-				break
+				if recordTarget {
+					tracker.recordTargetSeen(roomID, state, throughSeq, now)
+				}
+				tracker.clearPendingTargetIfReached(roomID, state, throughSeq)
+				return true, false
 			}
 			progressed := false
-			now := time.Now().UTC()
 			for _, row := range rows {
-				if row.RoomSeq > roomCursors[roomID] {
-					roomCursors[roomID] = row.RoomSeq
+				if streamWorkExpired() {
+					return false, false
+				}
+				if row.RoomSeq > scanCursor {
+					scanCursor = row.RoomSeq
 					progressed = true
 				}
 				if row.TenantID != tenantID || row.RoomID != roomID {
 					continue
 				}
-				item, projected := projectAgentStreamRoomEvent(row, now)
-				if !projected {
+				if state.hasDelivered(row.RoomSeq) {
 					continue
 				}
-				if !emitEvent(item) {
-					return false
+				item, projected := projectAgentStreamRoomEvent(row, now)
+				if projected && allowedTypes[item.Type] {
+					if !emitEvent(item) {
+						return false, false
+					}
 				}
+				tracker.markDelivered(roomID, state, row.RoomSeq, now)
 			}
 			if len(rows) < agentEventStreamMaxRoomBatchSize || !progressed {
-				roomCursors[roomID] = max(roomCursors[roomID], targetSeq)
-				break
+				if recordTarget {
+					tracker.recordTargetSeen(roomID, state, throughSeq, now)
+				}
+				tracker.clearPendingTargetIfReached(roomID, state, throughSeq)
+				return true, false
+			}
+		}
+		if recordTarget {
+			tracker.recordTargetSeen(roomID, state, throughSeq, time.Now().UTC())
+		}
+		tracker.clearPendingTargetIfReached(roomID, state, throughSeq)
+		return true, false
+	}
+
+	syncRoomWithBaseline := func(
+		roomID string,
+		baseline collaboration.AgentRoomEventBaseline,
+		wakes []int64,
+		forwardHint int64,
+		fullReconcile bool,
+	) bool {
+		if streamWorkExpired() {
+			return false
+		}
+		if filterRoomID != "" && roomID != filterRoomID {
+			return true
+		}
+		now := time.Now().UTC()
+		state := tracker.applyBaseline(roomID, baseline, now)
+
+		target := max(state.highestSeen, baseline.Watermark)
+		if len(wakes) > 0 && wakes[len(wakes)-1] > target {
+			target = wakes[len(wakes)-1]
+		}
+		if forwardHint > target {
+			target = forwardHint
+		}
+		if state.pendingTarget > target {
+			target = state.pendingTarget
+		}
+
+		if fullReconcile || state.pendingTarget > state.contiguous {
+			if target <= state.contiguous {
+				tracker.clearPendingTargetIfReached(roomID, state, state.contiguous)
+				return true
+			}
+			cont, _ := syncRoomRange(roomID, state, state.contiguous, target, true)
+			return cont
+		}
+
+		backfillRanges := coalescePendingBackfillRanges(state, wakes)
+		for _, rg := range backfillRanges {
+			if rg.hi <= state.contiguous {
+				continue
+			}
+			lo := rg.lo
+			if state.contiguous < math.MaxInt64 && lo <= state.contiguous {
+				lo = state.contiguous + 1
+			}
+			if lo > rg.hi {
+				continue
+			}
+			cont, transientErr := syncRoomRange(roomID, state, lo-1, rg.hi, false)
+			if !cont {
+				return false
+			}
+			if transientErr {
+				// Preserve both the failed backfill and any forward target for
+				// retryPending; do not proceed to a forward scan that would
+				// clear pendingTarget above rg.hi.
+				tracker.setPendingTarget(roomID, state, max(target, rg.hi))
+				return true
+			}
+		}
+		if target > state.highestSeen {
+			cont, _ := syncRoomRange(roomID, state, state.highestSeen, target, true)
+			if !cont {
+				return false
+			}
+		}
+		return true
+	}
+
+	runReconcile := func(roomWakes map[string][]int64, roomForwardHints map[string]int64) bool {
+		if streamWorkExpired() {
+			return false
+		}
+		now := time.Now().UTC()
+		var (
+			reconcileBaselines map[string]collaboration.AgentRoomEventBaseline
+			wmErr              error
+		)
+		if filterRoomID != "" {
+			reconcileBaselines, wmErr = reader.AgentRoomEventBaselines(streamCtx, tenantID, agentActorID, []string{filterRoomID})
+			if wmErr == nil {
+				if _, ok := reconcileBaselines[filterRoomID]; !ok {
+					tracker.markRevoked(filterRoomID, now)
+				}
+			}
+		} else {
+			reconcileBaselines, wmErr = reader.AgentAuthorizedRoomEventWatermarks(streamCtx, tenantID, agentActorID)
+			if wmErr == nil {
+				var toRevoke []string
+				for roomID, st := range tracker.rooms {
+					if streamWorkExpired() {
+						return false
+					}
+					if !st.revoked {
+						if _, ok := reconcileBaselines[roomID]; !ok {
+							toRevoke = append(toRevoke, roomID)
+						}
+					}
+				}
+				slices.Sort(toRevoke)
+				for _, roomID := range toRevoke {
+					if streamWorkExpired() {
+						return false
+					}
+					tracker.markRevoked(roomID, now)
+				}
+			}
+		}
+		if wmErr != nil {
+			if streamWorkExpired() {
+				return false
+			}
+			pendingReconcile = true
+			return true
+		}
+		pendingReconcile = false
+
+		roomIDs := make([]string, 0, len(reconcileBaselines))
+		for roomID := range reconcileBaselines {
+			roomIDs = append(roomIDs, roomID)
+		}
+		slices.Sort(roomIDs)
+		for _, roomID := range roomIDs {
+			wakes := roomWakes[roomID]
+			if len(wakes) > 1 {
+				slices.Sort(wakes)
+				wakes = slices.Compact(wakes)
+			}
+			if !syncRoomWithBaseline(roomID, reconcileBaselines[roomID], wakes, roomForwardHints[roomID], true) {
+				return false
+			}
+		}
+		return true
+	}
+
+	retryPending := func() bool {
+		if streamWorkExpired() {
+			return false
+		}
+		if pendingReconcile {
+			return runReconcile(nil, nil)
+		}
+		pendingRooms := tracker.pendingRetryRoomIDs()
+		if len(pendingRooms) == 0 {
+			return true
+		}
+		baselines, wmErr := reader.AgentRoomEventBaselines(streamCtx, tenantID, agentActorID, pendingRooms)
+		if wmErr != nil {
+			return !streamWorkExpired()
+		}
+		now := time.Now().UTC()
+		for _, roomID := range pendingRooms {
+			baseline, authorized := baselines[roomID]
+			if !authorized {
+				tracker.markRevoked(roomID, now)
+				continue
+			}
+			if !syncRoomWithBaseline(roomID, baseline, nil, 0, false) {
+				return false
 			}
 		}
 		return true
 	}
 
 	handleBurst := func(wakes []realtime.Event) bool {
-		type seqBounds struct {
-			minSeq int64
-			maxSeq int64
-		}
-		roomSeqs := make(map[string]seqBounds)
+		roomWakes := make(map[string][]int64)
+		roomForwardHints := make(map[string]int64)
 		var invalidations []realtime.Invalidation
 		reconcile := false
 
@@ -357,22 +753,21 @@ func (a *App) streamAgentEvents(c *gin.Context) {
 				if filterRoomID != "" && roomID != filterRoomID {
 					continue
 				}
-				bounds, exists := roomSeqs[roomID]
-				if !exists {
-					roomSeqs[roomID] = seqBounds{minSeq: wake.Sequence, maxSeq: wake.Sequence}
-				} else {
-					if wake.Sequence < bounds.minSeq {
-						bounds.minSeq = wake.Sequence
-					}
-					if wake.Sequence > bounds.maxSeq {
-						bounds.maxSeq = wake.Sequence
-					}
-					roomSeqs[roomID] = bounds
-				}
+				roomWakes[roomID] = append(roomWakes[roomID], wake.Sequence)
 				continue
 			}
 			if hint, ok := realtime.InvalidationFromEvent(wake); ok {
 				if hint.TenantID != tenantID {
+					continue
+				}
+				if hint.Resource == realtime.InvalidateRoom && hint.RoomSeq > 0 {
+					roomID := strings.TrimSpace(hint.ID)
+					if roomID == "" || (filterRoomID != "" && roomID != filterRoomID) {
+						continue
+					}
+					if hint.RoomSeq > roomForwardHints[roomID] {
+						roomForwardHints[roomID] = hint.RoomSeq
+					}
 					continue
 				}
 				invalidations = append(invalidations, hint)
@@ -380,52 +775,110 @@ func (a *App) streamAgentEvents(c *gin.Context) {
 		}
 
 		if reconcile {
-			reconcileRooms := make([]string, 0, len(roomCursors))
-			for roomID := range roomCursors {
-				reconcileRooms = append(reconcileRooms, roomID)
+			if !runReconcile(roomWakes, roomForwardHints) {
+				return false
 			}
-			slices.Sort(reconcileRooms)
-			for _, roomID := range reconcileRooms {
-				wm, wmErr := reader.AgentRoomEventWatermark(ctx, tenantID, agentActorID, roomID)
-				if wmErr != nil {
-					if errors.Is(wmErr, pgx.ErrNoRows) {
-						delete(roomCursors, roomID)
+		} else if len(roomWakes) > 0 || len(roomForwardHints) > 0 {
+			now := time.Now().UTC()
+			candidateSet := make(map[string]struct{}, len(roomWakes)+len(roomForwardHints))
+			for roomID := range roomWakes {
+				candidateSet[roomID] = struct{}{}
+			}
+			for roomID := range roomForwardHints {
+				candidateSet[roomID] = struct{}{}
+			}
+			var roomsToQuery []string
+			for roomID := range candidateSet {
+				rw := roomWakes[roomID]
+				if len(rw) > 1 {
+					slices.Sort(rw)
+					rw = slices.Compact(rw)
+					roomWakes[roomID] = rw
+				}
+				fh := roomForwardHints[roomID]
+				state, tracked := tracker.rooms[roomID]
+				if !tracked || state.revoked {
+					// Never initialize an unseen or revoked Room from a bare
+					// invalidate.room hint (such as room_pin carrying an old
+					// RoomSeq); require a real room.event wake or reconcile.
+					if len(rw) == 0 {
+						continue
 					}
+					roomsToQuery = append(roomsToQuery, roomID)
 					continue
 				}
-				bounds, exists := roomSeqs[roomID]
-				if !exists {
-					roomSeqs[roomID] = seqBounds{minSeq: roomCursors[roomID] + 1, maxSeq: wm}
-				} else if wm > bounds.maxSeq {
-					bounds.maxSeq = wm
-					roomSeqs[roomID] = bounds
+				tracker.compactRoom(roomID, state, now)
+				backfills := coalescePendingBackfillRanges(state, rw)
+				maxTarget := state.highestSeen
+				if len(rw) > 0 && rw[len(rw)-1] > maxTarget {
+					maxTarget = rw[len(rw)-1]
+				}
+				if fh > maxTarget {
+					maxTarget = fh
+				}
+				if len(backfills) > 0 || maxTarget > state.highestSeen || state.pendingTarget > state.contiguous {
+					roomsToQuery = append(roomsToQuery, roomID)
 				}
 			}
-		}
+			slices.Sort(roomsToQuery)
 
-		if len(roomSeqs) > 0 {
-			roomIDs := make([]string, 0, len(roomSeqs))
-			for roomID := range roomSeqs {
-				roomIDs = append(roomIDs, roomID)
-			}
-			slices.Sort(roomIDs)
-			for _, roomID := range roomIDs {
-				bounds := roomSeqs[roomID]
-				if !syncRoomThrough(roomID, bounds.minSeq, bounds.maxSeq) {
+			if len(roomsToQuery) > 0 {
+				if streamWorkExpired() {
 					return false
+				}
+				burstBaselines, wmErr := reader.AgentRoomEventBaselines(streamCtx, tenantID, agentActorID, roomsToQuery)
+				if wmErr != nil {
+					if streamWorkExpired() {
+						return false
+					}
+					for _, roomID := range roomsToQuery {
+						state, tracked := tracker.rooms[roomID]
+						if !tracked || state.revoked {
+							pendingReconcile = true
+							continue
+						}
+						target := state.highestSeen
+						if rw := roomWakes[roomID]; len(rw) > 0 && rw[len(rw)-1] > target {
+							target = rw[len(rw)-1]
+						}
+						if fh := roomForwardHints[roomID]; fh > target {
+							target = fh
+						}
+						tracker.setPendingTarget(roomID, state, target)
+					}
+				} else {
+					for _, roomID := range roomsToQuery {
+						baseline, authorized := burstBaselines[roomID]
+						if !authorized {
+							tracker.markRevoked(roomID, now)
+							continue
+						}
+						if !syncRoomWithBaseline(roomID, baseline, roomWakes[roomID], roomForwardHints[roomID], false) {
+							return false
+						}
+					}
 				}
 			}
 		}
 
 		for _, hint := range invalidations {
+			if streamWorkExpired() {
+				return false
+			}
 			switch hint.Resource {
 			case realtime.InvalidateRoomRunStatus:
 				roomID := strings.TrimSpace(hint.ID)
 				if roomID == "" || (filterRoomID != "" && roomID != filterRoomID) || !allowedTypes[agentEventTypeRunUpdated] {
 					continue
 				}
-				authorized, authErr := reader.IsAgentAuthorizedEventRoom(ctx, tenantID, agentActorID, roomID)
-				if authErr != nil || !authorized {
+				authorized, authErr := reader.IsAgentAuthorizedEventRoom(streamCtx, tenantID, agentActorID, roomID)
+				if authErr != nil {
+					if streamWorkExpired() {
+						return false
+					}
+					continue
+				}
+				if !authorized {
 					continue
 				}
 				if !emitEvent(agentEventStreamItem{
@@ -443,20 +896,17 @@ func (a *App) streamAgentEvents(c *gin.Context) {
 				if roomID == "" || (filterRoomID != "" && roomID != filterRoomID) {
 					continue
 				}
-				if hint.RoomSeq > 0 {
-					if cur, tracked := roomCursors[roomID]; tracked && hint.RoomSeq <= cur {
-						continue
-					}
-					if !syncRoomThrough(roomID, hint.RoomSeq, hint.RoomSeq) {
+				if !allowedTypes[agentEventTypeRoomUpdated] {
+					continue
+				}
+				authorized, authErr := reader.IsAgentAuthorizedEventRoom(streamCtx, tenantID, agentActorID, roomID)
+				if authErr != nil {
+					if streamWorkExpired() {
 						return false
 					}
 					continue
 				}
-				if !allowedTypes[agentEventTypeRoomUpdated] {
-					continue
-				}
-				authorized, authErr := reader.IsAgentAuthorizedEventRoom(ctx, tenantID, agentActorID, roomID)
-				if authErr != nil || !authorized {
+				if !authorized {
 					continue
 				}
 				if !emitEvent(agentEventStreamItem{
@@ -486,20 +936,25 @@ func (a *App) streamAgentEvents(c *gin.Context) {
 				}
 			}
 		}
+
+		if hasPendingRetry() {
+			armRetryTimer(false)
+		} else {
+			stopRetryTimer()
+		}
 		return true
 	}
 
 	for {
 		select {
-		case <-ctx.Done():
-			return
-		case <-streamsDoneCh:
-			return
-		case <-deadline.C:
+		case <-streamCtx.Done():
 			return
 		case <-subscription.Done():
 			return
 		case <-heartbeat.C:
+			if streamWorkExpired() {
+				return
+			}
 			if !writeItem(agentEventStreamItem{
 				Seq:        0,
 				Type:       agentEventTypeHeartbeat,
@@ -508,12 +963,382 @@ func (a *App) streamAgentEvents(c *gin.Context) {
 				return
 			}
 			heartbeat.Reset(heartbeatDur)
+		case <-retryCh:
+			retryCh = nil
+			if streamWorkExpired() {
+				return
+			}
+			if !retryPending() {
+				return
+			}
+			if hasPendingRetry() {
+				armRetryTimer(true)
+			} else {
+				stopRetryTimer()
+			}
 		case wake := <-subscription.Events():
+			if streamWorkExpired() {
+				return
+			}
 			if !handleBurst(subscription.Drain(wake)) {
 				return
 			}
 		}
 	}
+}
+
+type agentRoomSeqRange struct {
+	lo int64
+	hi int64
+}
+
+type agentGapWindow struct {
+	lo         int64
+	hi         int64
+	observedAt time.Time
+}
+
+// agentRoomCursor tracks delivered Room Event sequences for one Room using a
+// monotonic contiguous watermark, a strictly bounded set of higher sequences
+// delivered ahead of uncommitted/rolled-back gaps, and per-gap observation
+// windows so older gaps expire independently of newer gaps.
+type agentRoomCursor struct {
+	contiguous        int64
+	highestSeen       int64
+	deliveredAbove    map[int64]struct{}
+	gapWindows        []agentGapWindow
+	membershipEpochID string
+	pendingTarget     int64
+	revoked           bool
+	revokedAt         time.Time
+	revokedElem       *list.Element
+}
+
+func newAgentRoomCursor(baseline int64, membershipEpochID string) *agentRoomCursor {
+	if baseline < 0 {
+		baseline = 0
+	}
+	return &agentRoomCursor{
+		contiguous:        baseline,
+		highestSeen:       baseline,
+		membershipEpochID: membershipEpochID,
+	}
+}
+
+// agentRoomStateTracker maintains per-room stream cursors with O(1) amortized
+// revoked-room eviction (capped at agentEventStreamMaxRevokedRooms) and an O(1)
+// pending-retry room index.
+type agentRoomStateTracker struct {
+	rooms          map[string]*agentRoomCursor
+	revokedOrder   *list.List
+	revokedCount   int
+	pendingRetries map[string]struct{}
+}
+
+func newAgentRoomStateTracker() *agentRoomStateTracker {
+	return &agentRoomStateTracker{
+		rooms:          make(map[string]*agentRoomCursor),
+		revokedOrder:   list.New(),
+		pendingRetries: make(map[string]struct{}),
+	}
+}
+
+func (t *agentRoomStateTracker) seedInitial(roomID string, baseline collaboration.AgentRoomEventBaseline) {
+	t.rooms[roomID] = newAgentRoomCursor(max(baseline.Watermark, baseline.MembershipFloorSeq), baseline.MembershipEpochID)
+}
+
+func (t *agentRoomStateTracker) applyBaseline(
+	roomID string,
+	baseline collaboration.AgentRoomEventBaseline,
+	now time.Time,
+) *agentRoomCursor {
+	state, tracked := t.rooms[roomID]
+	if !tracked {
+		state = newAgentRoomCursor(baseline.MembershipFloorSeq, baseline.MembershipEpochID)
+		t.rooms[roomID] = state
+		return state
+	}
+	t.compactRoom(roomID, state, now)
+	if baseline.MembershipFloorSeq > state.contiguous {
+		state.advanceFloor(baseline.MembershipFloorSeq, now)
+	}
+	if state.revoked {
+		if state.revokedElem != nil {
+			t.revokedOrder.Remove(state.revokedElem)
+			state.revokedElem = nil
+			t.revokedCount--
+		}
+		state.revoked = false
+		state.revokedAt = time.Time{}
+	}
+	if baseline.MembershipEpochID != "" {
+		state.membershipEpochID = baseline.MembershipEpochID
+	}
+	t.syncPendingRetry(roomID, state)
+	return state
+}
+
+func (t *agentRoomStateTracker) syncPendingRetry(roomID string, state *agentRoomCursor) {
+	if state == nil || state.revoked || state.pendingTarget <= state.contiguous {
+		if state != nil {
+			state.pendingTarget = 0
+		}
+		delete(t.pendingRetries, roomID)
+		return
+	}
+	t.pendingRetries[roomID] = struct{}{}
+}
+
+func (t *agentRoomStateTracker) compactRoom(roomID string, state *agentRoomCursor, now time.Time) {
+	if state == nil {
+		delete(t.pendingRetries, roomID)
+		return
+	}
+	state.compact(now)
+	t.syncPendingRetry(roomID, state)
+}
+
+func (t *agentRoomStateTracker) markDelivered(roomID string, state *agentRoomCursor, seq int64, now time.Time) {
+	state.markDelivered(seq, now)
+	t.syncPendingRetry(roomID, state)
+}
+
+func (t *agentRoomStateTracker) recordTargetSeen(roomID string, state *agentRoomCursor, targetSeq int64, now time.Time) {
+	state.recordTargetSeen(targetSeq, now)
+	t.syncPendingRetry(roomID, state)
+}
+
+func (t *agentRoomStateTracker) markRevoked(roomID string, now time.Time) {
+	state, ok := t.rooms[roomID]
+	if !ok {
+		return
+	}
+	state.pendingTarget = 0
+	delete(t.pendingRetries, roomID)
+	state.revokedAt = now
+	if state.revoked {
+		if state.revokedElem != nil {
+			t.revokedOrder.MoveToBack(state.revokedElem)
+		}
+		return
+	}
+	state.revoked = true
+	state.revokedElem = t.revokedOrder.PushBack(roomID)
+	t.revokedCount++
+
+	for t.revokedCount > agentEventStreamMaxRevokedRooms {
+		front := t.revokedOrder.Front()
+		if front == nil {
+			break
+		}
+		evictID, _ := front.Value.(string)
+		t.revokedOrder.Remove(front)
+		t.revokedCount--
+		delete(t.rooms, evictID)
+		delete(t.pendingRetries, evictID)
+	}
+}
+
+func (t *agentRoomStateTracker) setPendingTarget(roomID string, state *agentRoomCursor, targetSeq int64) {
+	state.recordPendingTarget(targetSeq)
+	t.syncPendingRetry(roomID, state)
+}
+
+func (t *agentRoomStateTracker) clearPendingTargetIfReached(roomID string, state *agentRoomCursor, reachedSeq int64) {
+	if state.pendingTarget <= reachedSeq {
+		state.pendingTarget = 0
+	}
+	t.syncPendingRetry(roomID, state)
+}
+
+func (t *agentRoomStateTracker) hasPendingRetries() bool {
+	return len(t.pendingRetries) > 0
+}
+
+func (t *agentRoomStateTracker) pendingRetryRoomIDs() []string {
+	if len(t.pendingRetries) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(t.pendingRetries))
+	for roomID := range t.pendingRetries {
+		st, ok := t.rooms[roomID]
+		if !ok || st.revoked || st.pendingTarget <= st.contiguous {
+			delete(t.pendingRetries, roomID)
+			continue
+		}
+		out = append(out, roomID)
+	}
+	slices.Sort(out)
+	return out
+}
+
+func (c *agentRoomCursor) recordPendingTarget(targetSeq int64) {
+	if targetSeq > c.pendingTarget {
+		c.pendingTarget = targetSeq
+	}
+}
+
+func (c *agentRoomCursor) hasDelivered(seq int64) bool {
+	if seq <= 0 || seq <= c.contiguous {
+		return true
+	}
+	_, ok := c.deliveredAbove[seq]
+	return ok
+}
+
+func (c *agentRoomCursor) markDelivered(seq int64, now time.Time) {
+	if seq <= 0 || seq <= c.contiguous {
+		return
+	}
+	if seq > c.highestSeen {
+		if seq-c.contiguous > agentEventStreamMaxGapSpan {
+			c.advanceContiguousTo(seq - agentEventStreamMaxGapSpan)
+		}
+		gapStart := max(c.highestSeen, c.contiguous)
+		if gapStart < seq-1 {
+			c.appendGapWindow(gapStart+1, seq-1, now)
+		}
+		c.highestSeen = seq
+	}
+	if c.contiguous < math.MaxInt64 && seq == c.contiguous+1 {
+		c.contiguous = seq
+		c.drainContiguous()
+		c.trimGapWindows()
+		c.compact(now)
+		return
+	}
+	if c.deliveredAbove == nil {
+		c.deliveredAbove = make(map[int64]struct{})
+	}
+	c.deliveredAbove[seq] = struct{}{}
+	c.compact(now)
+}
+
+func (c *agentRoomCursor) recordTargetSeen(targetSeq int64, now time.Time) {
+	if targetSeq > c.highestSeen {
+		if targetSeq-c.contiguous > agentEventStreamMaxGapSpan {
+			c.advanceContiguousTo(targetSeq - agentEventStreamMaxGapSpan)
+		}
+		gapStart := max(c.highestSeen, c.contiguous)
+		if gapStart < targetSeq {
+			c.appendGapWindow(gapStart+1, targetSeq, now)
+		}
+		c.highestSeen = targetSeq
+	}
+	c.compact(now)
+}
+
+func (c *agentRoomCursor) advanceFloor(floor int64, now time.Time) {
+	if floor <= c.contiguous {
+		return
+	}
+	if floor > c.highestSeen {
+		c.highestSeen = floor
+	}
+	c.advanceContiguousTo(floor)
+	if c.pendingTarget <= c.contiguous {
+		c.pendingTarget = 0
+	}
+	c.compact(now)
+}
+
+func (c *agentRoomCursor) appendGapWindow(lo, hi int64, now time.Time) {
+	if lo > hi {
+		return
+	}
+	if n := len(c.gapWindows); n > 0 && c.gapWindows[n-1].hi < math.MaxInt64 && c.gapWindows[n-1].hi+1 == lo && c.gapWindows[n-1].observedAt.Equal(now) {
+		c.gapWindows[n-1].hi = hi
+		return
+	}
+	c.gapWindows = append(c.gapWindows, agentGapWindow{
+		lo:         lo,
+		hi:         hi,
+		observedAt: now,
+	})
+}
+
+func (c *agentRoomCursor) trimGapWindows() {
+	drop := 0
+	for drop < len(c.gapWindows) && c.gapWindows[drop].hi <= c.contiguous {
+		drop++
+	}
+	if drop > 0 {
+		c.gapWindows = c.gapWindows[drop:]
+	}
+	if len(c.gapWindows) == 0 {
+		c.gapWindows = nil
+		return
+	}
+	if c.gapWindows[0].lo <= c.contiguous {
+		if c.contiguous == math.MaxInt64 {
+			c.gapWindows = nil
+			return
+		}
+		c.gapWindows[0].lo = c.contiguous + 1
+	}
+}
+
+func (c *agentRoomCursor) drainContiguous() {
+	for c.contiguous < math.MaxInt64 {
+		next := c.contiguous + 1
+		if _, ok := c.deliveredAbove[next]; !ok {
+			break
+		}
+		delete(c.deliveredAbove, next)
+		c.contiguous = next
+	}
+	if len(c.deliveredAbove) == 0 {
+		c.deliveredAbove = nil
+	}
+}
+
+func (c *agentRoomCursor) advanceContiguousTo(target int64) {
+	if target <= c.contiguous {
+		return
+	}
+	c.contiguous = target
+	for seq := range c.deliveredAbove {
+		if seq <= c.contiguous {
+			delete(c.deliveredAbove, seq)
+		}
+	}
+	c.drainContiguous()
+	c.trimGapWindows()
+}
+
+func (c *agentRoomCursor) compact(now time.Time) {
+	c.drainContiguous()
+	c.trimGapWindows()
+
+	if c.highestSeen > c.contiguous && c.highestSeen-c.contiguous > agentEventStreamMaxGapSpan {
+		c.advanceContiguousTo(c.highestSeen - agentEventStreamMaxGapSpan)
+	}
+
+	for !now.IsZero() && len(c.gapWindows) > 0 && now.Sub(c.gapWindows[0].observedAt) >= agentEventStreamGapTTL {
+		c.advanceContiguousTo(c.gapWindows[0].hi)
+	}
+
+	if c.pendingTarget <= c.contiguous {
+		c.pendingTarget = 0
+	}
+}
+
+func coalescePendingBackfillRanges(state *agentRoomCursor, sortedWakes []int64) []agentRoomSeqRange {
+	var ranges []agentRoomSeqRange
+	for _, seq := range sortedWakes {
+		if seq > state.highestSeen {
+			break
+		}
+		if state.hasDelivered(seq) {
+			continue
+		}
+		if n := len(ranges); n > 0 && ranges[n-1].hi < math.MaxInt64 && ranges[n-1].hi+1 == seq {
+			ranges[n-1].hi = seq
+		} else {
+			ranges = append(ranges, agentRoomSeqRange{lo: seq, hi: seq})
+		}
+	}
+	return ranges
 }
 
 func canReceiveTenantWorkItemInvalidations(auth agentauth.Authorization, filterRoomID string) bool {

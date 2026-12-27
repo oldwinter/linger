@@ -1,4 +1,8 @@
 import {
+  clearArtifactLastViewedHistory,
+  hasArtifactLastViewedHistory,
+} from "@/features/artifacts/artifact-last-viewed";
+import {
   clearBatchRows,
   hasBatchRows,
 } from "@/features/agents/batch-rows/batch-storage";
@@ -118,6 +122,10 @@ import {
   clearRememberedAgentModelReasoningEfforts,
   hasRememberedAgentModelReasoningEfforts,
 } from "@/features/rooms/members/model-reasoning-effort-memory";
+import {
+  clearHtmlViewportPreferences,
+  hasHtmlViewportPreferences,
+} from "@/features/rooms/files/html-artifact-workbench-lingerx/html-viewport-preference";
 
 export type BrowserActors = readonly TeamHubActor[] | undefined;
 
@@ -331,5 +339,18 @@ export const browserPreferences: readonly BrowserPreference[] = [
     hasAnything: hasRememberedAgentModelReasoningEfforts,
     label: "Remembered thinking depth per Agent and model",
     module: "features/rooms/members/model-reasoning-effort-memory.ts",
+  },
+  {
+    clear: clearArtifactLastViewedHistory,
+    hasAnything: hasArtifactLastViewedHistory,
+    label: "Last-viewed artifact versions",
+    module: "features/artifacts/artifact-last-viewed.ts",
+  },
+  {
+    clear: clearHtmlViewportPreferences,
+    hasAnything: hasHtmlViewportPreferences,
+    label: "HTML preview viewport presets",
+    module:
+      "features/rooms/files/html-artifact-workbench-lingerx/html-viewport-preference.ts",
   },
 ];

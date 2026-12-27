@@ -120,6 +120,73 @@ type DiagnosticError struct {
 	Message string `json:"message"`
 }
 
+// Structured runtime diagnostic error codes emitted across the Runner Gateway
+// and OpenAPI contracts.
+const (
+	RuntimeErrorCodeDiagnosticFailed      = "RUNTIME_DIAGNOSTIC_FAILED"
+	RuntimeErrorCodeProxyUnreachable      = "RUNTIME_PROXY_UNREACHABLE"
+	RuntimeErrorCodeCatalogUpstreamFailed = "RUNTIME_CATALOG_UPSTREAM_FAILED"
+	RuntimeErrorCodeCatalogTimeout        = "RUNTIME_CATALOG_TIMEOUT"
+	RuntimeErrorCodeCatalogEmpty          = "RUNTIME_CATALOG_EMPTY"
+	RuntimeErrorCodeCatalogStale          = "RUNTIME_CATALOG_STALE"
+)
+
+func isRuntimeDiagnosticErrorCode(code string) bool {
+	switch code {
+	case RuntimeErrorCodeDiagnosticFailed,
+		RuntimeErrorCodeProxyUnreachable,
+		RuntimeErrorCodeCatalogUpstreamFailed,
+		RuntimeErrorCodeCatalogTimeout,
+		RuntimeErrorCodeCatalogEmpty:
+		return true
+	default:
+		return false
+	}
+}
+
+func isRuntimeCatalogSpecificErrorCode(code string) bool {
+	switch code {
+	case RuntimeErrorCodeProxyUnreachable,
+		RuntimeErrorCodeCatalogUpstreamFailed,
+		RuntimeErrorCodeCatalogTimeout,
+		RuntimeErrorCodeCatalogEmpty,
+		RuntimeErrorCodeCatalogStale:
+		return true
+	default:
+		return false
+	}
+}
+
+// StripRuntimeCatalogDiagnosticCodes downgrades structured catalog diagnostic
+// error codes to legacy wire values for Agent Services that have not advertised
+// runtime_catalog_diagnostic_codes.
+func StripRuntimeCatalogDiagnosticCodes(observations []RuntimeDiagnostic) ([]RuntimeDiagnostic, bool) {
+	changed := false
+	for _, observation := range observations {
+		if observation.Error != nil && isRuntimeCatalogSpecificErrorCode(observation.Error.Code) {
+			changed = true
+			break
+		}
+	}
+	if !changed {
+		return observations, false
+	}
+	filtered := slices.Clone(observations)
+	for i := range filtered {
+		if filtered[i].Error == nil || !isRuntimeCatalogSpecificErrorCode(filtered[i].Error.Code) {
+			continue
+		}
+		if filtered[i].Status == "ready" && filtered[i].Error.Code == RuntimeErrorCodeCatalogStale {
+			filtered[i].Error = nil
+			continue
+		}
+		copied := *filtered[i].Error
+		copied.Code = RuntimeErrorCodeDiagnosticFailed
+		filtered[i].Error = &copied
+	}
+	return filtered, true
+}
+
 type DiscoveryResult struct {
 	Diagnostics   []RuntimeDiagnostic
 	Installations map[string]RuntimeDiagnostic
@@ -147,8 +214,8 @@ type DiscoveryOptions struct {
 	// SkipModelCatalog skips model catalog listing after protocol and
 	// authentication verification (used by stateless setup/auth probes).
 	SkipModelCatalog bool
-	// PinnedVersions maps Runtime kind to the latest pinned release carried by
-	// the installed localmodels kit so discovery can report AvailableVersion
+	// PinnedVersions maps Runtime kind to the release pinned by this Computer
+	// for managed installation so discovery can report AvailableVersion
 	// when strictly newer than the active executable's Version.
 	PinnedVersions map[string]string
 	// AuthProbeAttempts carries the monitor's per-runtime backoff attempt into
@@ -885,8 +952,8 @@ func diagnoseCandidate(ctx context.Context, kind, protocol string, candidate exe
 		defaultTimeout:                options.Timeout <= 0,
 	})
 	observation.Status = outcome.Status
-	observation.authProbeFailed = outcome.protocolVerified && outcome.Status == "error" && outcome.Code == "RUNTIME_DIAGNOSTIC_FAILED"
-	observation.authProbeTimedOut = outcome.Status == "error" && outcome.Code == "RUNTIME_DIAGNOSTIC_FAILED" && outcome.timedOut
+	observation.authProbeFailed = outcome.protocolVerified && outcome.Status == "error" && isRuntimeDiagnosticErrorCode(outcome.Code)
+	observation.authProbeTimedOut = outcome.Status == "error" && isRuntimeDiagnosticErrorCode(outcome.Code) && outcome.timedOut
 	observation.authProbeFailureKind = outcome.failureKind
 	if outcome.Status == "ready" {
 		observation.applyReadyIdentity(outcome)
@@ -1733,14 +1800,7 @@ func canonicalExecutable(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if runtime.GOOS == "windows" {
-		// Windows Store / MSIX App Execution Aliases report ModeIrregular.
-		if info.IsDir() || (!info.Mode().IsRegular() && info.Mode()&os.ModeIrregular == 0) {
-			return "", os.ErrNotExist
-		}
-		return resolved, nil
-	}
-	if !info.Mode().IsRegular() || info.Mode().Perm()&0111 == 0 {
+	if !executableMode(info.Mode()) {
 		return "", os.ErrNotExist
 	}
 	return resolved, nil
@@ -1753,6 +1813,13 @@ var (
 	ErrRuntimeExecutableChanged = errors.New("Runtime executable entry changed; waiting for full Runtime discovery")
 )
 
+func executableMode(mode os.FileMode) bool {
+	if runtime.GOOS == "windows" {
+		// Windows Store / MSIX App Execution Aliases report ModeIrregular.
+		return !mode.IsDir() && (mode.IsRegular() || mode&os.ModeIrregular != 0)
+	}
+	return mode.IsRegular() && mode.Perm()&0o111 != 0
+}
 func ValidateRuntimeExecutable(entry, expected string) error {
 	resolved, err := canonicalExecutable(entry)
 	if err != nil {

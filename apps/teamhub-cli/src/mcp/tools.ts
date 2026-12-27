@@ -1,12 +1,20 @@
 import path from "node:path";
 import { runCli, type CliDependencies } from "../cli.js";
-import type { CommandDefinition } from "../command-definition.js";
+import type {
+  CommandDefinition,
+  CommandOption,
+} from "../command-definition.js";
 import {
   resolveCommandApproval,
   resolveCommandApprovalForArgs,
   resolveCommandTier,
 } from "../command-manifest.js";
-import { EXIT_CODE_PENDING_CONFIRMATION } from "../confirmation-contract.js";
+import {
+  EXIT_CODE_PENDING_CONFIRMATION,
+  LEGACY_CONFIRM_STATUSES,
+  PENDING_CONFIRMATION_STATUS,
+  isValidConfirmationRequestId,
+} from "../confirmation-contract.js";
 import {
   commandDefinitions,
   commandOptions,
@@ -17,6 +25,7 @@ import {
   EXPECTED_VERSION_PATTERN,
 } from "../dry-run-contract.js";
 import { parseCliDurationMs } from "../duration.js";
+import { GLOBAL_OUTPUT_OPTIONS } from "../output-budget.js";
 import {
   JSONRPC_ERROR,
   McpProtocolError,
@@ -31,9 +40,34 @@ export interface McpToolDefinition {
   readonly inputSchema: Record<string, unknown>;
 }
 
+export type McpActionReceiptTransport = "mcp_stdio" | "mcp_http";
+export type McpActionReceiptTier = "A" | "B" | "C" | "unknown";
+export type McpActionReceiptOutcome =
+  | "succeeded"
+  | "approval_required"
+  | "denied"
+  | "failed";
+
+export interface McpActionReceipt {
+  readonly receipt_version: "v1";
+  readonly transport: McpActionReceiptTransport;
+  readonly command: string;
+  readonly tier: McpActionReceiptTier;
+  readonly read_only_enforced: boolean;
+  readonly dry_run: boolean;
+  readonly outcome: McpActionReceiptOutcome;
+  readonly exit_code: number;
+  readonly duration_ms: number;
+  readonly recorded_at: string;
+}
+
 export interface McpToolCallResult {
   readonly content: readonly [{ readonly type: "text"; readonly text: string }];
   readonly isError?: true;
+  readonly action_receipt?: McpActionReceipt;
+  readonly _meta?: {
+    readonly action_receipt: McpActionReceipt;
+  };
 }
 
 export interface McpExecutionEnvironment {
@@ -41,6 +75,7 @@ export interface McpExecutionEnvironment {
   readonly env: NodeJS.ProcessEnv;
   readonly fetch: typeof fetch;
   readonly readOnly: boolean;
+  readonly transport?: McpActionReceiptTransport;
   readonly timing?: CliDependencies["timing"];
   readonly lookupHost?: CliDependencies["lookupHost"];
   readonly sleep?: CliDependencies["sleep"];
@@ -149,12 +184,56 @@ export const MCP_META_TOOLS: readonly McpToolDefinition[] = [
   },
 ];
 
-const SAFE_CONFIRMATION_REQUEST_ID_RE = /^[a-zA-Z0-9_-]{4,128}$/u;
 const COMMAND_TOKEN_RE = /^[a-z0-9][a-z0-9-]{0,63}$/u;
 const MAX_ARGS_ITEMS = 128;
 const MAX_MCP_EVENTS_TAIL_EVENTS = 50;
 const MAX_MCP_EVENTS_TAIL_TIMEOUT_MS = 30_000;
 const MAX_FIELDS_LENGTH = 512;
+
+const PENDING_APPROVAL_OUTCOME_STATUSES: ReadonlySet<string> = new Set([
+  PENDING_CONFIRMATION_STATUS,
+  ...LEGACY_CONFIRM_STATUSES,
+  "approval_required",
+]);
+
+const NESTED_CONFIRMATION_PENDING_STATUSES: ReadonlySet<string> = new Set([
+  "pending",
+  ...PENDING_APPROVAL_OUTCOME_STATUSES,
+]);
+
+function hasPendingConfirmationField(obj: Record<string, unknown>): boolean {
+  if (
+    typeof obj.status === "string" &&
+    PENDING_APPROVAL_OUTCOME_STATUSES.has(obj.status)
+  ) {
+    return true;
+  }
+  if (obj.action === "confirmation_requested") {
+    return true;
+  }
+  if (
+    isPlainObject(obj.confirmation) &&
+    typeof obj.confirmation.status === "string" &&
+    NESTED_CONFIRMATION_PENDING_STATUSES.has(obj.confirmation.status)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function isPendingApprovalStructuredPayload(value: unknown): boolean {
+  if (!isPlainObject(value)) return false;
+  if (hasPendingConfirmationField(value)) {
+    return true;
+  }
+  if (
+    isPlainObject(value.result) &&
+    hasPendingConfirmationField(value.result)
+  ) {
+    return true;
+  }
+  return false;
+}
 
 /**
  * Commands marked `readOnly: true` for remote TeamHub API semantics that still
@@ -178,6 +257,108 @@ const READ_ONLY_LOCAL_IO_BLOCKED_COMMANDS: ReadonlySet<string> = new Set([
   "ocr",
 ]);
 
+/**
+ * Host-daemon inspection commands (Herdr Core) that can read arbitrary host or
+ * remote files, live terminal scrollback, running terminal processes/cwds, or
+ * machine inventories. Blocked fail-closed under `--read-only` together with a
+ * structural `computer hc` / `herdr_core_` namespace guard so newly added
+ * sibling readers cannot slip through.
+ */
+const READ_ONLY_HOST_INSPECTION_BLOCKED_COMMANDS: ReadonlySet<string> = new Set(
+  [
+    "computer hc file-read",
+    "computer hc read",
+    "computer hc get",
+    "computer hc ls",
+    "computer hc status",
+    "computer hc templates",
+    "computer hc machines",
+  ],
+);
+
+/**
+ * Commands that can read local daemon bridge config files, launch local host
+ * browsers (including signed-in browser sessions), or post interactive chat
+ * authorization/key/notice cards on fallback. Blocked fail-closed under
+ * `--read-only`.
+ */
+const READ_ONLY_LOCAL_BRIDGE_BLOCKED_COMMANDS: ReadonlySet<string> = new Set([
+  "web open",
+  "web search",
+]);
+
+// Derive blocked tool names from canonical command lists so compatibility
+// aliases sharing a blocked toolName cannot bypass `--read-only`.
+const READ_ONLY_LOCAL_IO_BLOCKED_TOOL_NAMES: ReadonlySet<string> = new Set(
+  commandDefinitions
+    .filter((def) =>
+      READ_ONLY_LOCAL_IO_BLOCKED_COMMANDS.has(def.command.join(" ")),
+    )
+    .map((def) => def.toolName),
+);
+
+const READ_ONLY_LOCAL_BRIDGE_BLOCKED_TOOL_NAMES: ReadonlySet<string> = new Set(
+  commandDefinitions
+    .filter((def) =>
+      READ_ONLY_LOCAL_BRIDGE_BLOCKED_COMMANDS.has(def.command.join(" ")),
+    )
+    .map((def) => def.toolName),
+);
+
+export type McpReadOnlyBlockKind =
+  | "recursion"
+  | "streaming"
+  | "docs_get"
+  | "local_io"
+  | "host_inspection"
+  | "local_bridge"
+  | "non_read_only";
+
+export function classifyMcpReadOnlyCommandBlock(
+  def: CommandDefinition,
+): McpReadOnlyBlockKind | undefined {
+  const commandName = def.command.join(" ");
+  if (def.command[0] === "mcp") {
+    return "recursion";
+  }
+  if (def.streaming && commandName !== "events tail") {
+    return "streaming";
+  }
+  if (commandName === "docs get") {
+    return "docs_get";
+  }
+  if (
+    READ_ONLY_LOCAL_IO_BLOCKED_COMMANDS.has(commandName) ||
+    READ_ONLY_LOCAL_IO_BLOCKED_TOOL_NAMES.has(def.toolName) ||
+    (def.fileRoute !== undefined && def.fileRoute !== "docs/ls")
+  ) {
+    return "local_io";
+  }
+  if (
+    READ_ONLY_HOST_INSPECTION_BLOCKED_COMMANDS.has(commandName) ||
+    (def.command[0] === "computer" && def.command[1] === "hc") ||
+    def.toolName.startsWith("herdr_core_")
+  ) {
+    return "host_inspection";
+  }
+  if (
+    READ_ONLY_LOCAL_BRIDGE_BLOCKED_COMMANDS.has(commandName) ||
+    READ_ONLY_LOCAL_BRIDGE_BLOCKED_TOOL_NAMES.has(def.toolName)
+  ) {
+    return "local_bridge";
+  }
+  const approval = resolveCommandApproval(def);
+  const tier = resolveCommandTier(def, approval);
+  if (!def.readOnly || tier !== "A" || approval !== "allow") {
+    return "non_read_only";
+  }
+  return undefined;
+}
+
+export function isMcpReadOnlyCommandAllowed(def: CommandDefinition): boolean {
+  return classifyMcpReadOnlyCommandBlock(def) === undefined;
+}
+
 const RESERVED_META_FLAGS = new Set(["--help", "-h", "--schema"]);
 const DISALLOWED_STDIN_VALUES = new Set([
   "-",
@@ -197,6 +378,29 @@ function toolError(payload: Record<string, unknown>): McpToolCallResult {
   return {
     content: [{ type: "text", text: JSON.stringify(payload) }],
     isError: true,
+  };
+}
+
+function toolSuccessWithReceipt(
+  payload: unknown,
+  receipt: McpActionReceipt,
+): McpToolCallResult {
+  return {
+    content: [{ type: "text", text: JSON.stringify(payload) }],
+    action_receipt: receipt,
+    _meta: { action_receipt: receipt },
+  };
+}
+
+function toolErrorWithReceipt(
+  payload: Record<string, unknown>,
+  receipt: McpActionReceipt,
+): McpToolCallResult {
+  return {
+    content: [{ type: "text", text: JSON.stringify(payload) }],
+    isError: true,
+    action_receipt: receipt,
+    _meta: { action_receipt: receipt },
   };
 }
 
@@ -254,6 +458,7 @@ export function findExactCommand(
 
 async function handleDiscoverCapabilities(
   args: Record<string, unknown>,
+  runtime: McpExecutionEnvironment,
 ): Promise<McpToolCallResult> {
   assertAllowedKeys(
     args,
@@ -308,10 +513,14 @@ async function handleDiscoverCapabilities(
     limit = rawLimit;
   }
 
+  const availableDefinitions = runtime.readOnly
+    ? commandDefinitions.filter(isMcpReadOnlyCommandAllowed)
+    : commandDefinitions;
+
   if (query.length > 0) {
     // Dynamic import keeps `teamhub-chunks/capabilities-index-*.js` as a lazy split chunk.
     const { searchCapabilities } = await import("../capabilities-index.js");
-    const result = searchCapabilities(query, commandDefinitions, {
+    const result = searchCapabilities(query, availableDefinitions, {
       ...(domain ? { domain } : {}),
       limit,
       resolveApproval: resolveCommandApproval,
@@ -335,7 +544,7 @@ async function handleDiscoverCapabilities(
   }
 
   // Query omitted: return bounded offline catalog slice filtered by optional domain.
-  const filtered = commandDefinitions
+  const filtered = availableDefinitions
     .filter((def) => {
       const defDomain = (def.command[0] ?? "").toLowerCase();
       if (domain && defDomain !== domain) return false;
@@ -367,6 +576,7 @@ async function handleDiscoverCapabilities(
 
 async function handleDescribeCapability(
   args: Record<string, unknown>,
+  runtime: McpExecutionEnvironment,
 ): Promise<McpToolCallResult> {
   assertAllowedKeys(args, new Set(["command"]), "describe_capability");
   const rawCommand = args.command;
@@ -399,6 +609,9 @@ async function handleDescribeCapability(
     tier,
     read_only: def.readOnly,
     approval,
+    ...(runtime.readOnly
+      ? { allowed_in_read_only: isMcpReadOnlyCommandAllowed(def) }
+      : {}),
     supports_dry_run: DRY_RUN_SUPPORTED_COMMANDS.has(commandName),
     input_schema: schemaDoc.input_schema,
     cli: schemaDoc.cli,
@@ -466,10 +679,17 @@ function convertObjectArgsToArgv(
       readonly json?: string;
     }
   >;
+  const schemaProperties =
+    def.inputSchema &&
+    isPlainObject(def.inputSchema) &&
+    isPlainObject(def.inputSchema.properties)
+      ? def.inputSchema.properties
+      : undefined;
   const positionalNames = extractPositionalNames(def);
   const positionalsByIndex = new Map<number, string>();
   const explicitPositionals: string[] = [];
   const flagTokens: string[] = [];
+  const emittedFlagNames = new Set<string>();
 
   for (const [key, value] of Object.entries(rawArgs)) {
     if (value === undefined) continue;
@@ -504,6 +724,11 @@ function convertObjectArgsToArgv(
     }
 
     const flagName = keyToFlagName(key);
+    const normalizedKey = key
+      .replace(/^--/u, "")
+      .replace(/([a-z0-9])([A-Z])/gu, "$1_$2")
+      .replaceAll("-", "_")
+      .toLowerCase();
     if (RESERVED_META_FLAGS.has(flagName) || flagName === "--json") {
       throw new McpProtocolError(
         JSONRPC_ERROR.INVALID_PARAMS,
@@ -512,6 +737,12 @@ function convertObjectArgsToArgv(
     }
 
     if (Object.hasOwn(allowedOptions, flagName)) {
+      if (emittedFlagNames.has(flagName)) {
+        throw new McpProtocolError(
+          JSONRPC_ERROR.INVALID_PARAMS,
+          `Duplicate or conflicting argument for flag "${flagName}".`,
+        );
+      }
       const opt = allowedOptions[flagName]!;
       if (opt.boolean) {
         if (typeof value !== "boolean") {
@@ -520,6 +751,7 @@ function convertObjectArgsToArgv(
             `Flag "${flagName}" expects a boolean value.`,
           );
         }
+        emittedFlagNames.add(flagName);
         if (value) {
           flagTokens.push(flagName);
         }
@@ -540,6 +772,11 @@ function convertObjectArgsToArgv(
         flagTokens.push(`${flagName}=${str}`);
       };
 
+      const propSchema =
+        schemaProperties && isPlainObject(schemaProperties[normalizedKey])
+          ? schemaProperties[normalizedKey]
+          : undefined;
+
       if (opt.repeatable && Array.isArray(value)) {
         if (value.length > 64) {
           throw new McpProtocolError(
@@ -547,16 +784,95 @@ function convertObjectArgsToArgv(
             `Flag "${flagName}" exceeds maximum repeatable length (64).`,
           );
         }
+        emittedFlagNames.add(flagName);
         for (const item of value) {
           emitValue(item);
         }
+      } else if (
+        opt.json === undefined &&
+        !opt.repeatable &&
+        Array.isArray(value) &&
+        propSchema?.type === "array"
+      ) {
+        if (value.length > 64) {
+          throw new McpProtocolError(
+            JSONRPC_ERROR.INVALID_PARAMS,
+            `Flag "${flagName}" exceeds maximum list length (64).`,
+          );
+        }
+        if (value.length === 0) {
+          if (
+            typeof propSchema.minItems === "number" &&
+            propSchema.minItems > 0
+          ) {
+            throw new McpProtocolError(
+              JSONRPC_ERROR.INVALID_PARAMS,
+              `Flag "${flagName}" requires at least ${propSchema.minItems} item(s).`,
+            );
+          }
+          emittedFlagNames.add(flagName);
+          continue;
+        }
+        const csvItems: string[] = [];
+        for (const item of value) {
+          const itemStr = scalarToCliString(item, key).trim();
+          if (!itemStr) {
+            throw new McpProtocolError(
+              JSONRPC_ERROR.INVALID_PARAMS,
+              `Argument "${key}" array entries must be non-empty.`,
+            );
+          }
+          if (itemStr.includes(",")) {
+            throw new McpProtocolError(
+              JSONRPC_ERROR.INVALID_PARAMS,
+              `Argument "${key}" array entries must not contain commas.`,
+            );
+          }
+          csvItems.push(itemStr);
+        }
+        emittedFlagNames.add(flagName);
+        flagTokens.push(`${flagName}=${csvItems.join(",")}`);
       } else {
+        emittedFlagNames.add(flagName);
         emitValue(value);
       }
       continue;
     }
 
-    const normalizedKey = key.replaceAll("-", "_").toLowerCase();
+    if (normalizedKey.endsWith("_ms") && normalizedKey.length > 3) {
+      const baseKey = normalizedKey.slice(0, -3);
+      const baseFlagName = keyToFlagName(baseKey);
+      const baseOpt = Object.hasOwn(allowedOptions, baseFlagName)
+        ? allowedOptions[baseFlagName]
+        : undefined;
+      if (
+        baseOpt &&
+        !baseOpt.boolean &&
+        schemaProperties &&
+        isPlainObject(schemaProperties[normalizedKey])
+      ) {
+        if (emittedFlagNames.has(baseFlagName)) {
+          throw new McpProtocolError(
+            JSONRPC_ERROR.INVALID_PARAMS,
+            `Conflicting arguments: do not pass both "${baseKey}" and "${key}".`,
+          );
+        }
+        if (
+          typeof value !== "number" ||
+          !Number.isSafeInteger(value) ||
+          value <= 0
+        ) {
+          throw new McpProtocolError(
+            JSONRPC_ERROR.INVALID_PARAMS,
+            `Argument "${key}" must be a positive integer number of milliseconds.`,
+          );
+        }
+        emittedFlagNames.add(baseFlagName);
+        flagTokens.push(`${baseFlagName}=${value}ms`);
+        continue;
+      }
+    }
+
     const posIndex = positionalNames.indexOf(normalizedKey);
     if (posIndex >= 0) {
       const str = scalarToCliString(value, key);
@@ -638,20 +954,269 @@ function validateArgvArray(rawArgs: readonly unknown[]): string[] {
         "Arguments must not contain NUL bytes.",
       );
     }
-    const lower = item.toLowerCase();
-    if (
-      RESERVED_META_FLAGS.has(lower) ||
-      lower.startsWith("--help=") ||
-      lower.startsWith("--schema=")
-    ) {
-      throw new McpProtocolError(
-        JSONRPC_ERROR.INVALID_PARAMS,
-        `Flag "${sanitizeSingleLineText(item, 32)}" is not allowed in invoke_capability; use describe_capability instead.`,
-      );
-    }
     out.push(item);
   }
   return out;
+}
+
+interface ScannedCliFlag {
+  readonly rawToken: string;
+  readonly name: string;
+  readonly lowerName: string;
+  readonly known: boolean;
+  readonly hasInlineValue: boolean;
+  readonly value: string | undefined;
+  readonly tokenIndex: number;
+}
+
+interface ScannedCliArgv {
+  readonly terminatorIndex: number;
+  readonly flags: readonly ScannedCliFlag[];
+  readonly positionals: readonly string[];
+  readonly firstSyntaxErrorIndex: number;
+}
+
+function lookupCommandOptionDefinition(
+  name: string,
+  definitions: Readonly<Record<string, CommandOption>>,
+  globalDefinitions: Readonly<Record<string, CommandOption>>,
+): CommandOption | undefined {
+  if (Object.hasOwn(definitions, name)) return definitions[name];
+  if (Object.hasOwn(globalDefinitions, name)) return globalDefinitions[name];
+  return undefined;
+}
+
+function hasRemainingPositionalArg(
+  argv: readonly string[],
+  startIndex: number,
+  definitions: Readonly<Record<string, CommandOption>>,
+  globalDefinitions: Readonly<Record<string, CommandOption>>,
+): boolean {
+  for (let index = startIndex; index < argv.length; index += 1) {
+    const token = argv[index]!;
+    if (token === "--") return index + 1 < argv.length;
+    if (!token.startsWith("-")) return true;
+    const separator = token.indexOf("=");
+    if (separator >= 0) continue;
+    const definition = lookupCommandOptionDefinition(
+      token,
+      definitions,
+      globalDefinitions,
+    );
+    if (!definition || definition.boolean) continue;
+    const next = argv[index + 1];
+    if (next === undefined) continue;
+    if (definition.optionalValue) {
+      if (
+        !next.startsWith("-") &&
+        (definition.optionalValueMatches === undefined ||
+          definition.optionalValueMatches(next))
+      ) {
+        index += 1;
+      }
+      continue;
+    }
+    index += 1;
+  }
+  return false;
+}
+
+function scanCommandArgv(
+  argv: readonly string[],
+  def: CommandDefinition,
+): ScannedCliArgv {
+  const definitions = commandOptions(def) as Readonly<
+    Record<string, CommandOption>
+  >;
+  const globalDefinitions = GLOBAL_OUTPUT_OPTIONS;
+  const flags: ScannedCliFlag[] = [];
+  const positionals: string[] = [];
+  const seenKnownFlags = new Set<string>();
+  const seenBareFlags = new Set<string>();
+  let terminatorIndex = -1;
+  let literal = false;
+  let firstSyntaxErrorIndex = -1;
+
+  const markSyntaxError = (index: number): void => {
+    if (firstSyntaxErrorIndex === -1) {
+      firstSyntaxErrorIndex = index;
+    }
+  };
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const token = argv[i]!;
+    if (!literal && token === "--") {
+      literal = true;
+      terminatorIndex = i;
+      continue;
+    }
+    if (literal || !token.startsWith("-")) {
+      positionals.push(token);
+      continue;
+    }
+
+    const eqIdx = token.indexOf("=");
+    const name = eqIdx < 0 ? token : token.slice(0, eqIdx);
+    const lowerName = name.toLowerCase();
+    const definition = lookupCommandOptionDefinition(
+      name,
+      definitions,
+      globalDefinitions,
+    );
+
+    if (!definition) {
+      markSyntaxError(i);
+      flags.push({
+        rawToken: token,
+        name,
+        lowerName,
+        known: false,
+        hasInlineValue: eqIdx >= 0,
+        value: eqIdx >= 0 ? token.slice(eqIdx + 1) : argv[i + 1],
+        tokenIndex: i,
+      });
+      continue;
+    }
+
+    if (seenKnownFlags.has(name) && !definition.repeatable) {
+      markSyntaxError(i);
+    }
+    seenKnownFlags.add(name);
+
+    if (definition.boolean) {
+      if (eqIdx >= 0) {
+        markSyntaxError(i);
+      }
+      flags.push({
+        rawToken: token,
+        name,
+        lowerName,
+        known: true,
+        hasInlineValue: eqIdx >= 0,
+        value: eqIdx >= 0 ? token.slice(eqIdx + 1) : undefined,
+        tokenIndex: i,
+      });
+      continue;
+    }
+
+    const rejectsLeadingHyphen =
+      definition.rejectLeadingHyphen === true ||
+      name === "--fields" ||
+      name === "--expected-version";
+
+    if (eqIdx >= 0) {
+      const inlineValue = token.slice(eqIdx + 1);
+      if (rejectsLeadingHyphen && inlineValue.startsWith("-")) {
+        markSyntaxError(i);
+      }
+      flags.push({
+        rawToken: token,
+        name,
+        lowerName,
+        known: true,
+        hasInlineValue: true,
+        value: inlineValue,
+        tokenIndex: i,
+      });
+      continue;
+    }
+
+    if (definition.optionalValue) {
+      const next = argv[i + 1];
+      const treatAsBare =
+        next === undefined ||
+        next.startsWith("-") ||
+        (definition.optionalValueMatches !== undefined &&
+          !definition.optionalValueMatches(next) &&
+          positionals.length === 0 &&
+          !hasRemainingPositionalArg(
+            argv,
+            i + 2,
+            definitions,
+            globalDefinitions,
+          ));
+      if (treatAsBare) {
+        if (seenBareFlags.has(name)) {
+          markSyntaxError(i);
+        }
+        seenBareFlags.add(name);
+        flags.push({
+          rawToken: token,
+          name,
+          lowerName,
+          known: true,
+          hasInlineValue: false,
+          value: undefined,
+          tokenIndex: i,
+        });
+        continue;
+      }
+    }
+
+    const next = argv[i + 1];
+    if (rejectsLeadingHyphen && (next === undefined || next.startsWith("-"))) {
+      markSyntaxError(i);
+      flags.push({
+        rawToken: token,
+        name,
+        lowerName,
+        known: true,
+        hasInlineValue: false,
+        value: next === "-" ? next : undefined,
+        tokenIndex: i,
+      });
+      continue;
+    }
+
+    if (next === undefined) {
+      markSyntaxError(i);
+      flags.push({
+        rawToken: token,
+        name,
+        lowerName,
+        known: true,
+        hasInlineValue: false,
+        value: undefined,
+        tokenIndex: i,
+      });
+      continue;
+    }
+
+    flags.push({
+      rawToken: token,
+      name,
+      lowerName,
+      known: true,
+      hasInlineValue: false,
+      value: next,
+      tokenIndex: i,
+    });
+    i += 1;
+  }
+
+  return {
+    terminatorIndex,
+    flags,
+    positionals,
+    firstSyntaxErrorIndex,
+  };
+}
+
+function findScannedFlags(
+  scanned: ScannedCliArgv,
+  flagName: string,
+): readonly ScannedCliFlag[] {
+  return scanned.flags.filter((flag) => flag.name === flagName);
+}
+
+function hasActiveBareFlag(scanned: ScannedCliArgv, flagName: string): boolean {
+  return scanned.flags.some(
+    (flag) =>
+      flag.name === flagName &&
+      !flag.hasInlineValue &&
+      (scanned.firstSyntaxErrorIndex === -1 ||
+        flag.tokenIndex < scanned.firstSyntaxErrorIndex),
+  );
 }
 
 function isDisallowedStdinPath(rawValue: string): boolean {
@@ -661,27 +1226,24 @@ function isDisallowedStdinPath(rawValue: string): boolean {
   return DISALLOWED_STDIN_VALUES.has(normalized);
 }
 
-function hasStdinFileReference(argv: readonly string[]): boolean {
-  for (let i = 0; i < argv.length; i += 1) {
-    const token = argv[i]!;
-    const eqIdx = token.indexOf("=");
-    if (eqIdx >= 0) {
-      const name = token.slice(0, eqIdx).toLowerCase();
-      const val = token.slice(eqIdx + 1);
-      if (
-        (name === "--file" || name.endsWith("-file")) &&
-        isDisallowedStdinPath(val)
-      ) {
-        return true;
-      }
-      continue;
-    }
-    const lower = token.toLowerCase();
-    if (lower === "--file" || lower.endsWith("-file")) {
-      const next = argv[i + 1];
-      if (next !== undefined && isDisallowedStdinPath(next)) {
-        return true;
-      }
+function isStdinFileFlagName(lowerName: string): boolean {
+  return (
+    lowerName === "--file" ||
+    lowerName === "-f" ||
+    lowerName.endsWith("-file") ||
+    lowerName === "--manifest" ||
+    lowerName.endsWith("-manifest")
+  );
+}
+
+function hasStdinFileReference(scanned: ScannedCliArgv): boolean {
+  for (const flag of scanned.flags) {
+    if (
+      isStdinFileFlagName(flag.lowerName) &&
+      flag.value !== undefined &&
+      isDisallowedStdinPath(flag.value)
+    ) {
+      return true;
     }
   }
   return false;
@@ -702,6 +1264,8 @@ function findDisallowedReadOnlyLocalFlag(
       lower.endsWith("-output") ||
       lower === "--file" ||
       lower.endsWith("-file") ||
+      lower === "--manifest" ||
+      lower.endsWith("-manifest") ||
       lower === "--path" ||
       lower === "--input"
     ) {
@@ -717,27 +1281,19 @@ function findDisallowedReadOnlyLocalFlag(
   return undefined;
 }
 
-function extractFlagValue(
-  argv: readonly string[],
-  flag: string,
-): string | undefined {
-  for (let i = 0; i < argv.length; i += 1) {
-    const token = argv[i]!;
-    if (token === flag) {
-      return argv[i + 1];
-    }
-    if (token.startsWith(`${flag}=`)) {
-      return token.slice(flag.length + 1);
-    }
-  }
-  return undefined;
-}
-
 function validateBoundedEventsTail(
-  argv: readonly string[],
+  scanned: ScannedCliArgv,
 ): string | undefined {
-  const rawMax = extractFlagValue(argv, "--max-events");
-  const rawTimeout = extractFlagValue(argv, "--timeout");
+  const maxFlags = findScannedFlags(scanned, "--max-events");
+  const timeoutFlags = findScannedFlags(scanned, "--timeout");
+  if (maxFlags.length > 1) {
+    return "events tail --max-events can be given only once under MCP.";
+  }
+  if (timeoutFlags.length > 1) {
+    return "events tail --timeout can be given only once under MCP.";
+  }
+  const rawMax = maxFlags[0]?.value;
+  const rawTimeout = timeoutFlags[0]?.value;
   if (rawMax === undefined || rawTimeout === undefined) {
     return `events tail via MCP requires explicit --max-events (1..${MAX_MCP_EVENTS_TAIL_EVENTS}) and --timeout (1s..30s) to prevent unbounded hangs.`;
   }
@@ -796,15 +1352,20 @@ function parseCapturedStdout(
 function buildApprovalRequiredPayload(
   rawStdout: string,
   commandName: string,
+  rawProjected?: Record<string, unknown>,
 ): Record<string, unknown> {
   let parsed: Record<string, unknown> = {};
-  try {
-    const decoded: unknown = JSON.parse(rawStdout.trim());
-    if (isPlainObject(decoded)) {
-      parsed = decoded;
+  if (isPlainObject(rawProjected)) {
+    parsed = rawProjected;
+  } else {
+    try {
+      const decoded: unknown = JSON.parse(rawStdout.trim());
+      if (isPlainObject(decoded)) {
+        parsed = decoded;
+      }
+    } catch {
+      parsed = {};
     }
-  } catch {
-    parsed = {};
   }
 
   const rawRequestId =
@@ -813,11 +1374,9 @@ function buildApprovalRequiredPayload(
       : typeof parsed.request_id === "string"
         ? parsed.request_id
         : undefined;
-  const validatedRequestId =
-    rawRequestId !== undefined &&
-    SAFE_CONFIRMATION_REQUEST_ID_RE.test(rawRequestId)
-      ? rawRequestId
-      : null;
+  const validatedRequestId = isValidConfirmationRequestId(rawRequestId)
+    ? rawRequestId
+    : null;
 
   const rawAction =
     typeof parsed.action_code === "string"
@@ -908,6 +1467,30 @@ async function handleInvokeCapability(
   args: Record<string, unknown>,
   runtime: McpExecutionEnvironment,
 ): Promise<McpToolCallResult> {
+  const startedAtMs = Date.now();
+  const transport: McpActionReceiptTransport =
+    runtime.transport === "mcp_http" ? "mcp_http" : "mcp_stdio";
+  const readOnlyEnforced = runtime.readOnly === true;
+  let dryRun = false;
+  let resolvedCommand = "unknown";
+  let resolvedTier: McpActionReceiptTier = "unknown";
+
+  const makeReceipt = (
+    outcome: McpActionReceiptOutcome,
+    exitCode: number,
+  ): McpActionReceipt => ({
+    receipt_version: "v1",
+    transport,
+    command: resolvedCommand,
+    tier: resolvedTier,
+    read_only_enforced: readOnlyEnforced,
+    dry_run: dryRun,
+    outcome,
+    exit_code: exitCode,
+    duration_ms: Math.max(0, Math.round(Date.now() - startedAtMs)),
+    recorded_at: new Date().toISOString(),
+  });
+
   assertAllowedKeys(
     args,
     new Set([
@@ -933,28 +1516,38 @@ async function handleInvokeCapability(
   const tokens = normalizeCommandPath(rawCommand);
   const def = tokens ? findExactCommand(tokens) : undefined;
   if (!def) {
-    return toolError({
-      code: "usage",
-      message: `Unregistered CLI capability "${sanitizeSingleLineText(rawCommand, 128)}". Use discover_capabilities first.`,
-      next_action: "fix_arguments",
-      retryable: false,
-    });
+    return toolErrorWithReceipt(
+      {
+        code: "usage",
+        message: `Unregistered CLI capability "${sanitizeSingleLineText(rawCommand, 128)}". Use discover_capabilities first.`,
+        next_action: "fix_arguments",
+        retryable: false,
+      },
+      makeReceipt("failed", 2),
+    );
   }
 
   const commandName = def.command.join(" ");
+  const approval = resolveCommandApproval(def);
+  const tier = resolveCommandTier(def, approval);
+  resolvedCommand = commandName;
+  resolvedTier = tier;
 
   // 1. Recursion guard: block all `mcp *` commands to prevent recursive server spawns or self-loops.
   if (def.command[0] === "mcp") {
-    return toolError({
-      code: "operation_forbidden",
-      message: `Command "${commandName}" cannot be invoked recursively through the MCP server.`,
-      command: commandName,
-      next_action: "check_capabilities",
-      retryable: false,
-    });
+    return toolErrorWithReceipt(
+      {
+        code: "operation_forbidden",
+        message: `Command "${commandName}" cannot be invoked recursively through the MCP server.`,
+        command: commandName,
+        next_action: "check_capabilities",
+        retryable: false,
+      },
+      makeReceipt("denied", 4),
+    );
   }
 
-  // 2. Validate and build CLI arguments.
+  // 2. Validate and build CLI arguments with option-value and `--` terminator awareness.
   let cliArgs: string[] = [];
   if (args.args !== undefined) {
     if (Array.isArray(args.args)) {
@@ -969,17 +1562,40 @@ async function handleInvokeCapability(
     }
   }
 
-  // Block stdin file reading inside MCP (stdin belongs to MCP transport or is unavailable).
-  if (hasStdinFileReference(cliArgs)) {
-    return toolError({
-      code: "invalid_input",
-      message:
-        "Reading stdin ('-') through file flags is not supported inside MCP invoke_capability; pass inline content instead.",
-      command: commandName,
-      next_action: "fix_arguments",
-      retryable: false,
-    });
+  const scannedArgs = scanCommandArgv(cliArgs, def);
+  for (const flag of scannedArgs.flags) {
+    if (RESERVED_META_FLAGS.has(flag.lowerName)) {
+      throw new McpProtocolError(
+        JSONRPC_ERROR.INVALID_PARAMS,
+        `Flag "${sanitizeSingleLineText(flag.rawToken, 32)}" is not allowed in invoke_capability; use describe_capability instead.`,
+      );
+    }
+    if (flag.lowerName === "--json" && flag.hasInlineValue) {
+      throw new McpProtocolError(
+        JSONRPC_ERROR.INVALID_PARAMS,
+        `Flag "${sanitizeSingleLineText(flag.rawToken, 32)}" does not accept a value.`,
+      );
+    }
   }
+
+  // Block stdin file reading inside MCP (stdin belongs to MCP transport or is unavailable).
+  if (hasStdinFileReference(scannedArgs)) {
+    return toolErrorWithReceipt(
+      {
+        code: "invalid_input",
+        message:
+          "Reading stdin ('-') through file flags is not supported inside MCP invoke_capability; pass inline content instead.",
+        command: commandName,
+        next_action: "fix_arguments",
+        retryable: false,
+      },
+      makeReceipt("failed", 2),
+    );
+  }
+
+  // Collect MCP-managed flags separately so they are always injected strictly
+  // before any user `--` terminator or dangling user option.
+  const managedFlags: string[] = [];
 
   // 3. Apply Wave 2 output budget options.
   if (args.fields !== undefined) {
@@ -1001,7 +1617,13 @@ async function handleInvokeCapability(
         "invoke_capability: fields must not start with '-'.",
       );
     }
-    cliArgs.push("--fields", args.fields);
+    if (findScannedFlags(scannedArgs, "--fields").length > 0) {
+      throw new McpProtocolError(
+        JSONRPC_ERROR.INVALID_PARAMS,
+        'invoke_capability: duplicate "--fields" flag passed in both args and fields parameter.',
+      );
+    }
+    managedFlags.push(`--fields=${args.fields}`);
   }
   if (args.compact !== undefined) {
     if (typeof args.compact !== "boolean") {
@@ -1010,8 +1632,21 @@ async function handleInvokeCapability(
         "invoke_capability: compact must be a boolean.",
       );
     }
-    if (args.compact) {
-      cliArgs.push("--compact");
+    const userCompactFlags = findScannedFlags(scannedArgs, "--compact");
+    if (userCompactFlags.some((flag) => flag.hasInlineValue)) {
+      throw new McpProtocolError(
+        JSONRPC_ERROR.INVALID_PARAMS,
+        'invoke_capability: flag "--compact" does not accept a value.',
+      );
+    }
+    if (!args.compact && userCompactFlags.length > 0) {
+      throw new McpProtocolError(
+        JSONRPC_ERROR.INVALID_PARAMS,
+        'invoke_capability: conflicting arguments: args includes "--compact" while compact is false.',
+      );
+    }
+    if (args.compact && userCompactFlags.length === 0) {
+      managedFlags.push("--compact");
     }
   }
   if (args.max_tokens !== undefined) {
@@ -1025,10 +1660,18 @@ async function handleInvokeCapability(
         "invoke_capability: max_tokens must be an integer >= 64.",
       );
     }
-    cliArgs.push("--max-tokens", String(args.max_tokens));
+    if (findScannedFlags(scannedArgs, "--max-tokens").length > 0) {
+      throw new McpProtocolError(
+        JSONRPC_ERROR.INVALID_PARAMS,
+        'invoke_capability: duplicate "--max-tokens" flag passed in both args and max_tokens parameter.',
+      );
+    }
+    managedFlags.push(`--max-tokens=${args.max_tokens}`);
   }
 
   // 4. Apply Wave 3 dry_run and expected_version flags.
+  const supportsDryRun = Object.hasOwn(def.options, "--dry-run");
+  const userDryRunFlags = findScannedFlags(scannedArgs, "--dry-run");
   if (args.dry_run !== undefined) {
     if (typeof args.dry_run !== "boolean") {
       throw new McpProtocolError(
@@ -1036,19 +1679,33 @@ async function handleInvokeCapability(
         "invoke_capability: dry_run must be a boolean.",
       );
     }
+    if (userDryRunFlags.some((flag) => flag.hasInlineValue)) {
+      throw new McpProtocolError(
+        JSONRPC_ERROR.INVALID_PARAMS,
+        'invoke_capability: flag "--dry-run" does not accept a value.',
+      );
+    }
     if (args.dry_run) {
-      if (!Object.hasOwn(def.options, "--dry-run")) {
-        return toolError({
-          code: "invalid_input",
-          message: `Command "${commandName}" does not support --dry-run.`,
-          command: commandName,
-          next_action: "fix_arguments",
-          retryable: false,
-        });
+      if (!supportsDryRun) {
+        return toolErrorWithReceipt(
+          {
+            code: "invalid_input",
+            message: `Command "${commandName}" does not support --dry-run.`,
+            command: commandName,
+            next_action: "fix_arguments",
+            retryable: false,
+          },
+          makeReceipt("failed", 2),
+        );
       }
-      if (!cliArgs.includes("--dry-run")) {
-        cliArgs.push("--dry-run");
-      }
+      // Always pass `--dry-run` so duplicate specification in both `args` and
+      // top-level `dry_run: true` fails identically to `--dry-run --dry-run`.
+      managedFlags.push("--dry-run");
+    } else if (userDryRunFlags.length > 0) {
+      throw new McpProtocolError(
+        JSONRPC_ERROR.INVALID_PARAMS,
+        'invoke_capability: conflicting arguments: args includes "--dry-run" while dry_run is false.',
+      );
     }
   }
   if (args.expected_version !== undefined) {
@@ -1062,99 +1719,139 @@ async function handleInvokeCapability(
       );
     }
     if (!Object.hasOwn(def.options, "--expected-version")) {
-      return toolError({
-        code: "invalid_input",
-        message: `Command "${commandName}" does not support --expected-version.`,
-        command: commandName,
-        next_action: "fix_arguments",
-        retryable: false,
-      });
+      return toolErrorWithReceipt(
+        {
+          code: "invalid_input",
+          message: `Command "${commandName}" does not support --expected-version.`,
+          command: commandName,
+          next_action: "fix_arguments",
+          retryable: false,
+        },
+        makeReceipt("failed", 2),
+      );
     }
-    cliArgs.push("--expected-version", args.expected_version);
+    if (findScannedFlags(scannedArgs, "--expected-version").length > 0) {
+      throw new McpProtocolError(
+        JSONRPC_ERROR.INVALID_PARAMS,
+        'invoke_capability: duplicate "--expected-version" flag passed in both args and expected_version parameter.',
+      );
+    }
+    managedFlags.push(`--expected-version=${args.expected_version}`);
   }
 
   // 5. Streaming / unbounded hang guard.
   if (def.streaming) {
     if (commandName === "events tail") {
-      const boundError = validateBoundedEventsTail(cliArgs);
+      const boundError = validateBoundedEventsTail(scannedArgs);
       if (boundError) {
-        return toolError({
-          code: "invalid_input",
-          message: boundError,
-          command: commandName,
-          next_action: "fix_arguments",
-          retryable: false,
-        });
+        return toolErrorWithReceipt(
+          {
+            code: "invalid_input",
+            message: boundError,
+            command: commandName,
+            next_action: "fix_arguments",
+            retryable: false,
+          },
+          makeReceipt("failed", 2),
+        );
       }
     } else {
-      return toolError({
-        code: "operation_forbidden",
-        message: `Streaming command "${commandName}" cannot be invoked through invoke_capability.`,
-        command: commandName,
-        next_action: "check_capabilities",
-        retryable: false,
-      });
+      return toolErrorWithReceipt(
+        {
+          code: "operation_forbidden",
+          message: `Streaming command "${commandName}" cannot be invoked through invoke_capability.`,
+          command: commandName,
+          next_action: "check_capabilities",
+          retryable: false,
+        },
+        makeReceipt("denied", 4),
+      );
     }
   }
 
   // 6. Local `--read-only` fail-closed enforcement (before ANY filesystem I/O or network call).
   if (runtime.readOnly) {
-    const approval = resolveCommandApproval(def);
-    const tier = resolveCommandTier(def, approval);
-    const effectiveApproval = resolveCommandApprovalForArgs(def, cliArgs);
+    const commandBlock = classifyMcpReadOnlyCommandBlock(def);
     if (
-      READ_ONLY_LOCAL_IO_BLOCKED_COMMANDS.has(commandName) ||
-      (def.fileRoute !== undefined && def.fileRoute !== "docs/ls")
+      commandBlock === "docs_get" ||
+      commandBlock === "local_io" ||
+      commandBlock === "host_inspection" ||
+      commandBlock === "local_bridge"
     ) {
-      return toolError({
-        code: "operation_forbidden",
-        message:
-          commandName === "docs get"
-            ? 'MCP server is running in --read-only mode; "docs get" writes local files/working copies and is blocked. Read documents via the linger://docs/{docId} MCP resource instead.'
-            : `MCP server is running in --read-only mode; command "${commandName}" performs local filesystem I/O and is blocked locally.`,
-        command: commandName,
-        next_action: "check_capabilities",
-        retryable: false,
-      });
+      const message =
+        commandBlock === "docs_get"
+          ? 'MCP server is running in --read-only mode; "docs get" writes local files/working copies and is blocked. Read documents via the linger://docs/{docId} MCP resource instead.'
+          : commandBlock === "host_inspection"
+            ? `MCP server is running in --read-only mode; host inspection command "${commandName}" is blocked locally.`
+            : commandBlock === "local_bridge"
+              ? `MCP server is running in --read-only mode; command "${commandName}" can invoke local browser bridges or post chat cards and is blocked locally.`
+              : `MCP server is running in --read-only mode; command "${commandName}" performs local filesystem I/O and is blocked locally.`;
+      return toolErrorWithReceipt(
+        {
+          code: "operation_forbidden",
+          message,
+          command: commandName,
+          next_action: "check_capabilities",
+          retryable: false,
+        },
+        makeReceipt("denied", 4),
+      );
     }
     const disallowedLocalFlag = findDisallowedReadOnlyLocalFlag(cliArgs);
     if (disallowedLocalFlag !== undefined) {
-      return toolError({
-        code: "operation_forbidden",
-        message: `MCP server is running in --read-only mode; local filesystem flag "${sanitizeSingleLineText(disallowedLocalFlag, 64)}" on "${commandName}" is blocked locally.`,
-        command: commandName,
-        next_action: "check_capabilities",
-        retryable: false,
-      });
+      return toolErrorWithReceipt(
+        {
+          code: "operation_forbidden",
+          message: `MCP server is running in --read-only mode; local filesystem flag "${sanitizeSingleLineText(disallowedLocalFlag, 64)}" on "${commandName}" is blocked locally.`,
+          command: commandName,
+          next_action: "check_capabilities",
+          retryable: false,
+        },
+        makeReceipt("denied", 4),
+      );
     }
-    if (!def.readOnly || tier !== "A" || effectiveApproval !== "allow") {
-      return toolError({
-        code: "operation_forbidden",
-        message: `MCP server is running in --read-only mode; command "${commandName}" (Tier ${tier}) is blocked locally.`,
-        command: commandName,
-        next_action: "check_capabilities",
-        retryable: false,
-      });
+    const effectiveApproval = resolveCommandApprovalForArgs(def, cliArgs);
+    if (
+      commandBlock !== undefined ||
+      !def.readOnly ||
+      tier !== "A" ||
+      effectiveApproval !== "allow"
+    ) {
+      return toolErrorWithReceipt(
+        {
+          code: "operation_forbidden",
+          message: `MCP server is running in --read-only mode; command "${commandName}" (Tier ${tier}) is blocked locally.`,
+          command: commandName,
+          next_action: "check_capabilities",
+          retryable: false,
+        },
+        makeReceipt("denied", 4),
+      );
     }
   }
 
   if (runtime.signal?.aborted) {
-    return toolError({
-      code: "connection_failed",
-      message: `Command "${commandName}" was cancelled before execution.`,
-      command: commandName,
-      next_action: "retry_later",
-      retryable: true,
-    });
+    return toolErrorWithReceipt(
+      {
+        code: "connection_failed",
+        message: `Command "${commandName}" was cancelled before execution.`,
+        command: commandName,
+        next_action: "retry_later",
+        retryable: true,
+      },
+      makeReceipt("failed", 1),
+    );
   }
 
   // 7. Execute in-process via runCli (NEVER spawns a shell or child process).
-  const finalArgv = cliArgs.includes("--json")
-    ? [...def.command, ...cliArgs]
-    : [...def.command, ...cliArgs, "--json"];
+  if (!hasActiveBareFlag(scannedArgs, "--json")) {
+    managedFlags.push("--json");
+  }
+  const finalArgv = [...def.command, ...managedFlags, ...cliArgs];
 
   const stdoutChunks: string[] = [];
   const stderrChunks: string[] = [];
+  let lastRawProjected: Record<string, unknown> | undefined;
 
   const exitCode = await runCli(finalArgv, {
     cwd: runtime.cwd,
@@ -1166,6 +1863,12 @@ async function handleInvokeCapability(
     stderr: (chunk) => {
       stderrChunks.push(chunk);
     },
+    onExecute: (input) => {
+      dryRun = supportsDryRun && input.dry_run === true;
+    },
+    onResult: (projected) => {
+      lastRawProjected = projected;
+    },
     ...(runtime.timing ? { timing: runtime.timing } : {}),
     ...(runtime.lookupHost ? { lookupHost: runtime.lookupHost } : {}),
     ...(runtime.sleep ? { sleep: runtime.sleep } : {}),
@@ -1176,14 +1879,31 @@ async function handleInvokeCapability(
   const rawStderr = stderrChunks.join("");
 
   if (exitCode === EXIT_CODE_PENDING_CONFIRMATION) {
-    return toolSuccess(buildApprovalRequiredPayload(rawStdout, commandName));
+    return toolSuccessWithReceipt(
+      buildApprovalRequiredPayload(rawStdout, commandName, lastRawProjected),
+      makeReceipt("approval_required", exitCode),
+    );
   }
 
   if (exitCode === 0) {
-    return toolSuccess(parseCapturedStdout(rawStdout, def.streaming));
+    const parsedStdout = parseCapturedStdout(rawStdout, def.streaming);
+    const pendingApproval =
+      !def.readOnly &&
+      (isPendingApprovalStructuredPayload(lastRawProjected) ||
+        isPendingApprovalStructuredPayload(parsedStdout));
+    return toolSuccessWithReceipt(
+      parsedStdout,
+      makeReceipt(pendingApproval ? "approval_required" : "succeeded", 0),
+    );
   }
 
-  return toolError(parseCapturedError(rawStderr, exitCode, commandName));
+  const parsedError = parseCapturedError(rawStderr, exitCode, commandName);
+  const errorOutcome: McpActionReceiptOutcome =
+    parsedError.code === "forbidden" ||
+    parsedError.code === "operation_forbidden"
+      ? "denied"
+      : "failed";
+  return toolErrorWithReceipt(parsedError, makeReceipt(errorOutcome, exitCode));
 }
 
 export async function dispatchMcpToolCall(
@@ -1200,9 +1920,9 @@ export async function dispatchMcpToolCall(
   }
   switch (name) {
     case "discover_capabilities":
-      return await handleDiscoverCapabilities(args);
+      return await handleDiscoverCapabilities(args, runtime);
     case "describe_capability":
-      return await handleDescribeCapability(args);
+      return await handleDescribeCapability(args, runtime);
     case "invoke_capability":
       return await handleInvokeCapability(args, runtime);
     default:

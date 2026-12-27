@@ -1,0 +1,75 @@
+import { defineMessages } from "@/i18n/messages";
+
+/**
+ * Fork-only copy for HTML Artifact Preview Workbench (K1a):
+ * viewport switcher, sandboxed runtime error capture, and numbered pin feedback.
+ */
+export const htmlArtifactWorkbenchMessages = defineMessages(
+  "htmlArtifactWorkbenchLingerx",
+  {
+    browserPreferenceLabel: "HTML preview viewport presets",
+    workbenchToolbarAria: "HTML preview controls",
+    viewportGroupAria: "Preview viewport width",
+    viewportAuto: "Auto",
+    viewportDesktop: "Desktop",
+    viewportTablet: "Tablet",
+    viewportMobile: "Mobile",
+    viewportScaleBadge: "{width} · {percent}%",
+    modeGroupAria: "Interaction mode",
+    modeView: "View",
+    modeAnnotate: "Annotate",
+    modeViewTitle: "View mode (V)",
+    modeAnnotateTitle: "Annotate mode (C)",
+    annotateHint: "Click any element on the page to pin feedback",
+    annotateFallbackHint: "Click anywhere on the preview to pin feedback",
+    runtimeErrorsCount: {
+      one: "{count} error",
+      other: "{count} errors",
+    },
+    runtimeErrorsToggleAria: {
+      one: "Toggle {count} runtime error",
+      other: "Toggle {count} runtime errors",
+    },
+    runtimeErrorsTitle: "Captured runtime errors",
+    clearErrors: "Clear",
+    askAssistantToFix: "Ask assistant to fix",
+    copyErrorsForAssistant: "Copy fix prompt",
+    errorsSentToDraft: "Added to reply draft",
+    errorsCopied: "Copied fix prompt",
+    errorLineLocation: "Line {line}",
+    errorLineColLocation: "Line {line}, col {col}",
+    errorRepeatCount: "×{count}",
+    errorKindRejection: "Promise",
+    errorKindRuntime: "Runtime",
+    pinBubbleTitle: "Note #{index}",
+    pinCommentPlaceholder: "Describe what should change…",
+    pinCommentAria: "Feedback note for pin #{index}",
+    pinSave: "Save",
+    pinCancel: "Cancel",
+    pinShortcutHint: "Ctrl/Cmd+Enter to save · Esc to cancel",
+    pinBadgeAria: "Open note #{index}",
+    annotationsTrayAria: "Feedback notes",
+    annotationsCount: {
+      one: "{count} note",
+      other: "{count} notes",
+    },
+    editPinAria: "Edit note #{index}",
+    deletePinAria: "Delete note #{index}",
+    clearAllPins: "Clear all",
+    sendMergedPins: "Merge & send to assistant ({count})",
+    copyMergedPins: "Copy merged notes ({count})",
+    pinsSentToDraft: "Notes added to reply draft",
+    pinsCopied: "Copied merged notes",
+    maxPinsReached: "Reached the 30-note limit for this preview",
+    loadingSource: "Preparing interactive preview…",
+    clipboardFailed: "Could not copy to clipboard",
+    unnamedRegion: "Selected area",
+    promptFixHeader:
+      'Please fix the following runtime errors found while previewing "{filename}" ({viewport}):',
+    promptAnnotationsHeader:
+      'Please update "{filename}" ({viewport}) based on these {count} review notes:',
+    promptTargetLabel: "Element",
+    promptTextLabel: "Text",
+    promptCoordsLabel: "Position",
+  },
+);

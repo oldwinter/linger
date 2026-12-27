@@ -2877,6 +2877,15 @@ func (p *AudioProvider) Transcribe(ctx context.Context, req localmodels.SpeechTr
 	}
 
 	lang := strings.TrimSpace(req.Language)
+	if len(req.SpokenLanguages) == 1 {
+		if single := strings.TrimSpace(req.SpokenLanguages[0]); single != "" && single != "auto" {
+			lang = single
+		}
+	} else if len(req.SpokenLanguages) > 1 {
+		// Multi-language spoken hints fall back to auto-detect on single-language
+		// local audio workers without failing the transcription request.
+		lang = "auto"
+	}
 	if lang == "" {
 		p.mu.Lock()
 		lang = p.cfg.SpeechLanguage
@@ -2893,6 +2902,10 @@ func (p *AudioProvider) Transcribe(ctx context.Context, req localmodels.SpeechTr
 		p.beginWorkerUse(worker, entry.ID)
 		defer p.endWorkerUse(worker, entry.ID, &opOK, freshlySpawned)
 
+		// AudioProvider HTTP workers (/v1/asr/transcribe for lx-qwen3-asr-1.7b-8bit
+		// and lx-funasr-nano-int8) currently accept only model and language;
+		// req.CustomVocabulary is intentionally ignored as a graceful no-op and
+		// never logged or forwarded as an unsupported parameter.
 		q := url.Values{}
 		q.Set("model", entry.ID)
 		if lang != "" {
@@ -2905,12 +2918,21 @@ func (p *AudioProvider) Transcribe(ctx context.Context, req localmodels.SpeechTr
 		}
 		httpReq.Header.Set("Authorization", "Bearer "+worker.bearerToken)
 		httpReq.Header.Set("Content-Type", "audio/wav")
+		httpReq.Header.Set("X-Linger-Cancel-On-Close", "1")
 
 		resp, doErr := p.httpClient.Do(httpReq)
 		if doErr != nil {
 			return doErr
 		}
-		defer resp.Body.Close()
+		var bodyCloseOnce sync.Once
+		closeRespBody := func() {
+			bodyCloseOnce.Do(func() {
+				_ = resp.Body.Close()
+			})
+		}
+		defer closeRespBody()
+		stopBodyClose := context.AfterFunc(leaseCtx, closeRespBody)
+		defer stopBodyClose()
 		body, readErr := io.ReadAll(io.LimitReader(resp.Body, audioMaxJSONResponseBytes))
 		if readErr != nil {
 			return readErr
@@ -3081,12 +3103,21 @@ func (p *AudioProvider) Synthesize(ctx context.Context, req localmodels.TtsSynth
 		}
 		httpReq.Header.Set("Authorization", "Bearer "+worker.bearerToken)
 		httpReq.Header.Set("Content-Type", "application/json")
+		httpReq.Header.Set("X-Linger-Cancel-On-Close", "1")
 
 		resp, doErr := p.httpClient.Do(httpReq)
 		if doErr != nil {
 			return doErr
 		}
-		defer resp.Body.Close()
+		var bodyCloseOnce sync.Once
+		closeRespBody := func() {
+			bodyCloseOnce.Do(func() {
+				_ = resp.Body.Close()
+			})
+		}
+		defer closeRespBody()
+		stopBodyClose := context.AfterFunc(leaseCtx, closeRespBody)
+		defer stopBodyClose()
 
 		if resp.StatusCode != http.StatusOK {
 			raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
@@ -3253,12 +3284,21 @@ func (p *AudioProvider) SynthesizeStream(
 		}
 		httpReq.Header.Set("Authorization", "Bearer "+worker.bearerToken)
 		httpReq.Header.Set("Content-Type", "application/json")
+		httpReq.Header.Set("X-Linger-Cancel-On-Close", "1")
 
 		resp, doErr := p.httpClient.Do(httpReq)
 		if doErr != nil {
 			return doErr
 		}
-		defer resp.Body.Close()
+		var bodyCloseOnce sync.Once
+		closeRespBody := func() {
+			bodyCloseOnce.Do(func() {
+				_ = resp.Body.Close()
+			})
+		}
+		defer closeRespBody()
+		stopBodyClose := context.AfterFunc(leaseCtx, closeRespBody)
+		defer stopBodyClose()
 
 		if resp.StatusCode != http.StatusOK {
 			raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
@@ -3312,6 +3352,9 @@ func (p *AudioProvider) SynthesizeStream(
 		var totalBytes uint64
 		var chunkCount uint64
 		for {
+			if leaseCtx.Err() != nil {
+				return leaseCtx.Err()
+			}
 			n, rErr := resp.Body.Read(buf)
 			if n > 0 {
 				chunk := buf[:n]
@@ -3329,6 +3372,9 @@ func (p *AudioProvider) SynthesizeStream(
 					if totalBytes > audioMaxStreamTotalBytes {
 						return &localmodels.TtsSynthesizeError{Code: "AUDIO_TOO_LARGE", Message: "Streamed PCM exceeded maximum byte cap.", Retryable: false}
 					}
+					if leaseCtx.Err() != nil {
+						return leaseCtx.Err()
+					}
 					chunkCount++
 					emitCopy := append([]byte(nil), chunk...)
 					if cbErr := onChunk(meta, emitCopy); cbErr != nil {
@@ -3337,6 +3383,9 @@ func (p *AudioProvider) SynthesizeStream(
 				}
 			}
 			if rErr != nil {
+				if leaseCtx.Err() != nil {
+					return leaseCtx.Err()
+				}
 				if errors.Is(rErr, io.EOF) {
 					break
 				}

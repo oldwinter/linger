@@ -9,9 +9,21 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+)
+
+var (
+	openReadHandle     = openHandle
+	openReadRetryDelay = []time.Duration{
+		5 * time.Millisecond,
+		10 * time.Millisecond,
+		20 * time.Millisecond,
+		40 * time.Millisecond,
+		80 * time.Millisecond,
+	}
 )
 
 func CurrentSID() (*windows.SID, error) {
@@ -239,11 +251,37 @@ func validateDescriptor(sd *windows.SECURITY_DESCRIPTOR, ownerOnly bool) error {
 	return nil
 }
 
+func openFileHandleWithRetry(path string, access uint32) (*os.File, error) {
+	for attempt := 0; ; attempt++ {
+		file, err := openReadHandle(path, access, windows.OPEN_EXISTING, nil)
+		if err == nil {
+			return file, nil
+		}
+		if !errors.Is(err, windows.ERROR_SHARING_VIOLATION) && !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+			return nil, err
+		}
+		if attempt >= len(openReadRetryDelay) {
+			return nil, err
+		}
+		time.Sleep(openReadRetryDelay[attempt])
+	}
+}
+
+// CheckPath validates that path refers to a safe directory or single regular
+// file owned by the current user without following a reparse point.
 func CheckPath(path, kind string, ownerOnly bool) error {
 	if kind != "file" && kind != "directory" {
 		return errors.New("invalid private path kind")
 	}
-	file, err := openHandle(path, windows.FILE_READ_ATTRIBUTES, windows.OPEN_EXISTING, nil)
+	var (
+		file *os.File
+		err  error
+	)
+	if kind == "file" {
+		file, err = openFileHandleWithRetry(path, windows.FILE_READ_ATTRIBUTES)
+	} else {
+		file, err = openHandle(path, windows.FILE_READ_ATTRIBUTES, windows.OPEN_EXISTING, nil)
+	}
 	if err != nil {
 		return err
 	}
@@ -256,13 +294,16 @@ func CheckFile(file *os.File, kind string, ownerOnly bool) error {
 	return validateHandle(file, kind, ownerOnly)
 }
 
+// OpenRead opens an existing regular file owned by the current user without
+// following a reparse point, retrying briefly when concurrent atomic
+// replacements or antivirus scans hold a transient sharing lock.
 func OpenRead(path string, ownerOnly bool) (*os.File, error) {
-	file, err := openHandle(path, windows.GENERIC_READ, windows.OPEN_EXISTING, nil)
+	file, err := openFileHandleWithRetry(path, windows.GENERIC_READ)
 	if err != nil {
 		return nil, err
 	}
 	if err := validateHandle(file, "file", ownerOnly); err != nil {
-		file.Close()
+		_ = file.Close()
 		return nil, err
 	}
 	return file, nil

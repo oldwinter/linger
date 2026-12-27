@@ -1,0 +1,343 @@
+components:
+  schemas:
+    AgentBriefConfirmationItem:
+      type: object
+      additionalProperties: false
+      description: >-
+        Sanitized pending Tier C confirmation card owned by the authenticated
+        Agent and Sponsor scope. Never includes raw request arguments or host paths.
+      required:
+        - request_id
+        - action
+        - room_id
+        - status
+      properties:
+        request_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        action:
+          type: string
+          minLength: 1
+          maxLength: 128
+        room_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        status:
+          $ref: "./agent-confirmations.yaml#/components/schemas/AgentConfirmationStatus"
+        summary:
+          type: string
+          maxLength: 512
+        expires_at:
+          type: string
+          format: date-time
+    AgentBriefWorkItem:
+      type: object
+      additionalProperties: false
+      description: Sanitized summary of an active Work Item visible to the authenticated Agent.
+      required:
+        - id
+        - title
+        - status
+        - updated_at
+      properties:
+        id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        room_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        title:
+          type: string
+          maxLength: 240
+        status:
+          type: string
+          minLength: 1
+          maxLength: 64
+        updated_at:
+          type: string
+          format: date-time
+    AgentBriefFailedRun:
+      type: object
+      additionalProperties: false
+      description: Sanitized summary of a recently failed Agent Run within the requested window.
+      required:
+        - run_id
+        - status
+        - updated_at
+      properties:
+        run_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        room_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        status:
+          type: string
+          minLength: 1
+          maxLength: 64
+        error_summary:
+          type: string
+          maxLength: 240
+        updated_at:
+          type: string
+          format: date-time
+    AgentBriefGoal:
+      type: object
+      additionalProperties: false
+      description: >-
+        Sanitized active Personal Pulse Goal included only when the caller is
+        authorized for get_personal_goals (AnotherMe outside Task Context).
+      required:
+        - id
+        - title
+        - status
+        - health
+        - progress_percent
+      properties:
+        id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        title:
+          type: string
+          maxLength: 240
+        status:
+          type: string
+          minLength: 1
+          maxLength: 64
+        health:
+          type: string
+          minLength: 1
+          maxLength: 64
+        progress_percent:
+          type: integer
+          minimum: 0
+          maximum: 100
+        target_date:
+          type: string
+          maxLength: 64
+    AgentBriefSummaryCounts:
+      type: object
+      additionalProperties: false
+      required:
+        - pending_confirmations
+        - active_work_items
+        - recent_failed_runs
+        - active_goals
+        - truncated
+      properties:
+        pending_confirmations:
+          type: integer
+          minimum: 0
+        active_work_items:
+          type: integer
+          minimum: 0
+        recent_failed_runs:
+          type: integer
+          minimum: 0
+        active_goals:
+          type: integer
+          minimum: 0
+        truncated:
+          type: boolean
+          description: True when one or more sections were capped by the per-section limit.
+    AgentTodayBriefResponse:
+      type: object
+      additionalProperties: false
+      description: >-
+        Composite daily brief aggregated server-side strictly within the
+        authenticated Agent's Tenant, Actor, and Room authorization scope.
+      required:
+        - generated_at
+        - window_hours
+        - pending_confirmations
+        - active_work_items
+        - recent_failed_runs
+        - active_goals
+        - summary_counts
+      properties:
+        generated_at:
+          type: string
+          format: date-time
+        window_hours:
+          type: integer
+          minimum: 1
+          maximum: 168
+        pending_confirmations:
+          type: array
+          maxItems: 25
+          items:
+            $ref: "#/components/schemas/AgentBriefConfirmationItem"
+        active_work_items:
+          type: array
+          maxItems: 25
+          items:
+            $ref: "#/components/schemas/AgentBriefWorkItem"
+        recent_failed_runs:
+          type: array
+          maxItems: 25
+          items:
+            $ref: "#/components/schemas/AgentBriefFailedRun"
+        active_goals:
+          type: array
+          maxItems: 25
+          items:
+            $ref: "#/components/schemas/AgentBriefGoal"
+        summary_counts:
+          $ref: "#/components/schemas/AgentBriefSummaryCounts"
+    AgentCatchupRoomKind:
+      type: string
+      enum:
+        - room
+        - direct
+        - thread
+      x-enum-varnames:
+        - AgentCatchupRoomKindRoom
+        - AgentCatchupRoomKindDirect
+        - AgentCatchupRoomKindThread
+    AgentCatchupRoom:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - name
+        - kind
+      properties:
+        id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        name:
+          type: string
+          maxLength: 200
+        kind:
+          $ref: "#/components/schemas/AgentCatchupRoomKind"
+    AgentCatchupWindow:
+      type: object
+      additionalProperties: false
+      required:
+        - since
+        - until
+        - message_count
+        - truncated
+      properties:
+        since:
+          type: string
+          format: date-time
+        until:
+          type: string
+          format: date-time
+        message_count:
+          type: integer
+          minimum: 0
+        truncated:
+          type: boolean
+    AgentCatchupHighlight:
+      type: object
+      additionalProperties: false
+      description: Sanitized, noise-filtered recent Room message highlight.
+      required:
+        - message_id
+        - author_actor_id
+        - author_display_name
+        - author_kind
+        - message_kind
+        - excerpt
+        - created_at
+      properties:
+        message_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        author_actor_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        author_display_name:
+          type: string
+          maxLength: 120
+        author_kind:
+          type: string
+          minLength: 1
+          maxLength: 32
+        message_kind:
+          type: string
+          minLength: 1
+          maxLength: 64
+        excerpt:
+          type: string
+          maxLength: 400
+        created_at:
+          type: string
+          format: date-time
+    AgentCatchupRunSummary:
+      type: object
+      additionalProperties: false
+      description: Sanitized summary of a recent Agent Run inside the Room.
+      required:
+        - run_id
+        - status
+        - updated_at
+      properties:
+        run_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        agent_actor_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        status:
+          type: string
+          minLength: 1
+          maxLength: 64
+        summary:
+          type: string
+          maxLength: 240
+        updated_at:
+          type: string
+          format: date-time
+    AgentRoomCatchupResponse:
+      type: object
+      additionalProperties: false
+      description: >-
+        Sanitized, noise-filtered Room catchup projection scoped strictly to an
+        authorized Room member in the authenticated Agent's Tenant.
+      required:
+        - room
+        - window
+        - highlights
+        - open_work_items
+        - pending_confirmations
+        - recent_runs
+      properties:
+        room:
+          $ref: "#/components/schemas/AgentCatchupRoom"
+        window:
+          $ref: "#/components/schemas/AgentCatchupWindow"
+        highlights:
+          type: array
+          maxItems: 100
+          items:
+            $ref: "#/components/schemas/AgentCatchupHighlight"
+        open_work_items:
+          type: array
+          maxItems: 25
+          items:
+            $ref: "#/components/schemas/AgentBriefWorkItem"
+        pending_confirmations:
+          type: array
+          maxItems: 25
+          items:
+            $ref: "#/components/schemas/AgentBriefConfirmationItem"
+        recent_runs:
+          type: array
+          maxItems: 25
+          items:
+            $ref: "#/components/schemas/AgentCatchupRunSummary"

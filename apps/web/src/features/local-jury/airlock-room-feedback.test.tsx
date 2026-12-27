@@ -10,6 +10,7 @@ import type {
   PrivacyRouterClient,
 } from "@/features/privacy-router/api";
 import type { TeamHubMessage } from "@/features/teamhub/teamhub-types";
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 
 import {
   AgentMessageAirlockReceiptBadge,
@@ -56,6 +57,7 @@ function makeAgentMessage(id: string): TeamHubMessage {
 
 afterEach(() => {
   purgeVolatileAirlockMessages();
+  resetLanguageForTest();
 });
 
 describe("Airlock room feedback & receipts", () => {
@@ -383,6 +385,87 @@ describe("Airlock room feedback & receipts", () => {
     expect(screen.getByText(/Restored 1/i)).toBeInTheDocument();
     expect(screen.getByText(/Paused for confirmation/i)).toBeInTheDocument();
     expect(screen.getByText(/API Keys ×1/i)).toBeInTheDocument();
+  });
+
+  it("formats BackendAirlockEventsList timestamps across same-day, prior-day, prior-year, and invalid inputs in en and zh-CN (#2171)", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-26T08:30:00.000Z"));
+    const OriginalDateTimeFormat = Intl.DateTimeFormat;
+    const dtfSpy = vi
+      .spyOn(Intl, "DateTimeFormat")
+      .mockImplementation(function MockDateTimeFormat(locales, options) {
+        return new OriginalDateTimeFormat(locales, {
+          timeZone: "Asia/Shanghai",
+          ...options,
+        });
+      });
+    try {
+      const events: AirlockAuditEvent[] = [
+        {
+          id: "ev_same",
+          timestamp: "2026-12-26T06:15:09.000Z",
+          action: "pseudonymize",
+          endpoint: "/v1/messages",
+          total_masked: 1,
+          rehydrated_count: 1,
+          entity_counts: { API_KEY: 1 },
+        },
+        {
+          id: "ev_prior_day",
+          timestamp: "2026-12-20T06:15:09.000Z",
+          action: "block",
+          endpoint: "/v1/messages",
+          total_masked: 1,
+          rehydrated_count: 0,
+          entity_counts: { PRIVATE_KEY: 1 },
+        },
+        {
+          id: "ev_prior_year",
+          timestamp: "2025-11-15T06:15:09.000Z",
+          action: "pseudonymize",
+          endpoint: "/v1/messages",
+          total_masked: 1,
+          rehydrated_count: 0,
+          entity_counts: { EMAIL: 1 },
+        },
+        {
+          id: "ev_invalid",
+          timestamp: "2026-02-30T01:02:03Z",
+          action: "pseudonymize",
+          endpoint: "/v1/messages",
+          total_masked: 1,
+          rehydrated_count: 0,
+          entity_counts: { PHONE: 1 },
+        },
+      ];
+
+      const { container, rerender } = render(
+        <BackendAirlockEventsList events={events} />,
+      );
+
+      const getTime = (id: string) =>
+        container
+          .querySelector(`[data-privacy-backend-event-id="${id}"] time`)
+          ?.textContent?.trim() ?? null;
+
+      expect(getTime("ev_same")).toBe("14:15:09");
+      expect(getTime("ev_prior_day")).toBe("Dec 20, 14:15:09");
+      expect(getTime("ev_prior_year")).toBe("Nov 15, 2025, 14:15:09");
+      expect(getTime("ev_invalid")).toBeNull();
+
+      await setLanguage("zh-CN");
+      rerender(<BackendAirlockEventsList events={events} />);
+
+      expect(getTime("ev_same")).toBe("14:15:09");
+      expect(getTime("ev_prior_day")).toBe("12\u670820\u65e5 14:15:09");
+      expect(getTime("ev_prior_year")).toBe(
+        "2025\u5e7411\u670815\u65e5 14:15:09",
+      );
+      expect(getTime("ev_invalid")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+      dtfSpy.mockRestore();
+    }
   });
 
   it("deduplicates same-tick double clicks and shows an error toast without unhandled rejection on 500 (#1455)", async () => {

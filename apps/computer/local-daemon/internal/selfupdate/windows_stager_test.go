@@ -31,7 +31,10 @@ type windowsRelease struct {
 // Agent Service does, and returns the matching request.
 func serveWindowsRelease(t *testing.T, edit func(metadata map[string]any)) windowsRelease {
 	t.Helper()
-	archives := map[string][]byte{"app": []byte("app archive"), "deps": []byte("deps archive")}
+	validAppTarGz := appArchive(t,
+		archiveEntry{name: "./daemon/linger-computer-daemon.exe", typeflag: tar.TypeReg, content: "app archive"},
+	)
+	archives := map[string][]byte{"app": validAppTarGz, "deps": appArchive(t, archiveEntry{name: "runtime/bin/node.exe", typeflag: tar.TypeReg, content: "deps archive"})}
 	files := map[string]map[string]any{}
 	served := map[string][]byte{}
 	request := StageRequest{Root: t.TempDir(), Target: "win32-x64"}
@@ -56,8 +59,10 @@ func serveWindowsRelease(t *testing.T, edit func(metadata map[string]any)) windo
 	if err != nil {
 		t.Fatal(err)
 	}
-	served["/install/linger-computer.ps1"] = []byte("$LingerRelease = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('" +
+	scriptBytes := []byte("$LingerRelease = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('" +
 		base64.StdEncoding.EncodeToString(encoded) + "')) | ConvertFrom-Json\n")
+	served["/install/linger-computer.ps1"] = scriptBytes
+	request.InstallerSHA256 = buildSHAOf(scriptBytes)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		content, ok := served[r.URL.Path]
 		if !ok {

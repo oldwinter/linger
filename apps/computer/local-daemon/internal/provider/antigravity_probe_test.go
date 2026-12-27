@@ -212,9 +212,9 @@ func TestProbeAntigravityEmptyCatalogRejectedUnlessCatalogSkipped(t *testing.T) 
 	}
 	diagnostic := result.Diagnostics[0]
 	if diagnostic.Status != "error" || !diagnostic.authProbeFailed || diagnostic.ModelCatalogError != "" ||
-		diagnostic.Error == nil || diagnostic.Error.Code != "RUNTIME_DIAGNOSTIC_FAILED" ||
+		diagnostic.Error == nil || diagnostic.Error.Code != RuntimeErrorCodeCatalogEmpty ||
 		diagnostic.Error.Message != "Antigravity returned no selectable models" {
-		t.Fatalf("empty-catalog Discover diagnostic = %+v, want error RUNTIME_DIAGNOSTIC_FAILED with authProbeFailed=true", diagnostic)
+		t.Fatalf("empty-catalog Discover diagnostic = %+v (err=%+v), want error RUNTIME_CATALOG_EMPTY with authProbeFailed=true", diagnostic, diagnostic.Error)
 	}
 	if !strings.Contains(logged.String(), "runner.runtime_auth.empty_catalog") {
 		t.Fatalf("expected runner.runtime_auth.empty_catalog log, got: %s", logged.String())

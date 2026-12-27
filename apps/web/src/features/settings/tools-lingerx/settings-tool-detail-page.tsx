@@ -13,37 +13,14 @@ import { settingsToolsMessages as tm } from "./settings-tools.messages";
 import {
   DEFAULT_SETTINGS_TOOL_ID,
   getSettingsToolDefinition,
+  isRetiredSettingsToolId,
   isSettingsToolId,
+  resolveRetiredToolRedirect,
 } from "./tools-registry";
 
-const LazyComputerUsePanel = lazy(() =>
-  import("./panels/tool-computer-use-panel").then((mod) => ({
-    default: mod.ToolComputerUsePanel,
-  })),
-);
-const LazyBrowserPanel = lazy(() =>
-  import("./panels/tool-browser-panel").then((mod) => ({
-    default: mod.ToolBrowserPanel,
-  })),
-);
-const LazyWebSearchPanel = lazy(() =>
-  import("./panels/tool-web-search-panel").then((mod) => ({
-    default: mod.ToolWebSearchPanel,
-  })),
-);
 const LazyKnowledgeVaultsPanel = lazy(() =>
   import("./panels/tool-knowledge-vaults-panel").then((mod) => ({
     default: mod.ToolKnowledgeVaultsPanel,
-  })),
-);
-const LazyUiWidgetsPanel = lazy(() =>
-  import("./panels/tool-ui-widgets-panel").then((mod) => ({
-    default: mod.ToolUiWidgetsPanel,
-  })),
-);
-const LazyConnectorsPanel = lazy(() =>
-  import("./panels/tool-connectors-panel").then((mod) => ({
-    default: mod.ToolConnectorsPanel,
   })),
 );
 const LazyCliToolsPanel = lazy(() =>
@@ -61,6 +38,11 @@ const LazyDshExtensionsPanel = lazy(() =>
     default: mod.ToolDshExtensionsPanel,
   })),
 );
+const LazyWebSearchPanel = lazy(() =>
+  import("./panels/tool-web-search-panel").then((mod) => ({
+    default: mod.ToolWebSearchPanel,
+  })),
+);
 
 function ToolDetailFallback({ label }: { readonly label: string }) {
   return (
@@ -76,10 +58,9 @@ function ToolDetailFallback({ label }: { readonly label: string }) {
 }
 
 /**
- * Resolves `/t/:tenantId/settings/tools/:toolId` into the corresponding
- * lazy-loaded Tool configuration panel. Unknown tool IDs redirect safely to the
- * default tool (`computer-use`), and tools gated by a disabled Core Module
- * render an inline re-enable surface before mounting any child queries.
+ * Resolves `/t/:tenantId/settings/tools/:toolId` into one of the 4 unique
+ * extension Tool panels. Retired duplicate tool IDs redirect to their
+ * canonical Settings/Apps homes, and unknown IDs fall back to the default tool.
  */
 export function SettingsToolDetailPage() {
   const t = useT();
@@ -87,6 +68,91 @@ export function SettingsToolDetailPage() {
   const { tenantId, toolId } = useParams();
   const location = useLocation();
   const coreModules = useCoreModules();
+
+  const externalConnectorsEnabled = coreModules.isEnabled(
+    "external-connectors",
+  );
+
+  // Wait for cold Desktop core-modules hydration before deciding whether
+  // `web-search` or `connectors` redirects into the gated `/apps` route.
+  if (
+    (toolId === "web-search" || toolId === "connectors") &&
+    !coreModules.hydrated
+  ) {
+    return <ToolDetailFallback label={t(commonMessages.loading)} />;
+  }
+
+  // When External Connectors is turned off, Web Search stays directly
+  // reachable inside Tools instead of redirecting to the gated `/apps` page.
+  if (toolId === "web-search" && !externalConnectorsEnabled) {
+    return (
+      <Suspense
+        fallback={<ToolDetailFallback label={t(commonMessages.loading)} />}
+      >
+        <LazyWebSearchPanel />
+      </Suspense>
+    );
+  }
+
+  // When External Connectors is turned off, legacy `/settings/tools/connectors`
+  // renders the inline disabled gate without firing connector queries.
+  if (toolId === "connectors" && !externalConnectorsEnabled) {
+    return (
+      <section
+        className="mx-auto flex max-w-md flex-col items-center justify-center px-4 py-16 text-center"
+        data-testid="tool-module-disabled-gate-external-connectors"
+      >
+        <span className="flex size-12 items-center justify-center rounded-2xl border border-border bg-muted/60 text-foreground/80">
+          <Icon icon={Layers01Icon} size={22} />
+        </span>
+        <h1 className="mt-4 text-lg font-semibold text-foreground">
+          {t(tm.connectorsModuleDisabledTitle)}
+        </h1>
+        <p className="mt-2 text-sm leading-6 text-muted-foreground">
+          {t(tm.connectorsModuleDisabledDescription)}
+        </p>
+        <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
+          <Button
+            data-testid="tool-module-enable-external-connectors"
+            onClick={() =>
+              void coreModules.setEnabled("external-connectors", true)
+            }
+            tone="primary"
+            type="button"
+          >
+            {t(tm.connectorsModuleEnableAction)}
+          </Button>
+          {tenantId ? (
+            <Button
+              onClick={() =>
+                void navigate(
+                  `/t/${encodeURIComponent(tenantId)}/settings/modules`,
+                )
+              }
+              tone="secondary"
+              type="button"
+            >
+              {t(tm.connectorsModuleManageAction)}
+            </Button>
+          ) : null}
+        </div>
+      </section>
+    );
+  }
+
+  if (isRetiredSettingsToolId(toolId) && tenantId) {
+    return (
+      <Navigate
+        replace
+        to={resolveRetiredToolRedirect(
+          toolId,
+          tenantId,
+          location.search,
+          location.hash,
+        )}
+      />
+    );
+  }
 
   if (!isSettingsToolId(toolId)) {
     const encodedTenant = tenantId ? encodeURIComponent(tenantId) : "";
@@ -154,18 +220,8 @@ export function SettingsToolDetailPage() {
     >
       {(() => {
         switch (toolId) {
-          case "computer-use":
-            return <LazyComputerUsePanel />;
-          case "browser":
-            return <LazyBrowserPanel />;
-          case "web-search":
-            return <LazyWebSearchPanel />;
           case "knowledge-vaults":
             return <LazyKnowledgeVaultsPanel />;
-          case "ui-widgets":
-            return <LazyUiWidgetsPanel />;
-          case "connectors":
-            return <LazyConnectorsPanel />;
           case "cli-tools":
             return <LazyCliToolsPanel />;
           case "credential-vault":

@@ -1250,15 +1250,23 @@ func TestHandoffWireOnApprovalAndEnterprisePolicyLock(t *testing.T) {
 		if rErr != nil {
 			return rErr
 		}
+		w := state.Wires[0]
+		prompt := SanitizeMultiline(w.HandoffPromptTemplate, MaxHandoffPromptRunes)
 		state.Wires[0].Runs = append(state.Wires[0].Runs, persistedHandoffRun{
-			OperationID:       "op-hop3-pending",
-			Status:            HandoffRunStatusAwaitingApproval,
-			ChainID:           "hchain_hop3",
-			HopCount:          3,
-			VisitedNodeIDs:    []string{"room:r0", "room:r1"},
-			ApprovalRequestID: "hwapr_hop3",
-			CreatedAt:         now,
-			UpdatedAt:         now,
+			OperationID:        "op-hop3-pending",
+			Status:             HandoffRunStatusAwaitingApproval,
+			ChainID:            "hchain_hop3",
+			HopCount:           3,
+			VisitedNodeIDs:     []string{"room:r0", "room:r1"},
+			ApprovalRequestID:  "hwapr_hop3",
+			WireConfigRevision: w.ConfigRevision,
+			SnapshotSource:     w.Source.Normalize(),
+			SnapshotTarget:     w.Target.Normalize(),
+			SnapshotTrigger:    w.Trigger,
+			PromptRendered:     prompt,
+			SnapshotDigest:     computeHandoffSnapshotDigest(w.Source.Normalize(), w.Target.Normalize(), w.Trigger, prompt),
+			CreatedAt:          now,
+			UpdatedAt:          now,
 		})
 		return svc.store.writeHandoffStateUnlocked("ten_pol", state)
 	}); err != nil {

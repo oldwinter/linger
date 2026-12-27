@@ -47,6 +47,7 @@ func TestResidentShapeEnvDropsTempAndGoTmpDir(t *testing.T) {
 }
 
 func TestResidentShapeEnvRetainsRotatingGitGatewayCredentials(t *testing.T) {
+	t.Parallel()
 	input := []string{
 		"PATH=/usr/bin",
 		"GITHUB_API_URL=http://127.0.0.1:1234/api",
@@ -64,6 +65,7 @@ func TestResidentShapeEnvRetainsRotatingGitGatewayCredentials(t *testing.T) {
 }
 
 func TestResidentGatewayShapeChangesAcrossCapabilityLeaseRotation(t *testing.T) {
+	t.Parallel()
 	base := map[string]string{"PATH": "/usr/bin", "GITHUB_API_URL": "http://127.0.0.1:1234/api"}
 	withToken := func(token string) map[string]string {
 		env := map[string]string{}
@@ -141,6 +143,7 @@ func TestCodexEnvDigestIgnoresLineageEnvVars(t *testing.T) {
 }
 
 func TestP0ResidentsIgnoreTransientTmpPrefix(t *testing.T) {
+	t.Parallel()
 	tempBase := t.TempDir()
 	opTempA := filepath.Join(tempBase, localworkspace.TaskTempDirPrefix+"a")
 	opTempB := filepath.Join(tempBase, localworkspace.TaskTempDirPrefix+"b")

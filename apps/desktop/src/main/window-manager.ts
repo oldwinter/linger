@@ -105,7 +105,9 @@ import {
   isVoiceIslandInsetFrameName,
 } from "./navigation.js";
 import {
+  type VoiceWindowArea,
   type VoiceWindowKind,
+  showVoiceWindowInactive,
   voiceIslandBounds,
   voiceIslandInset,
   voiceIslandMinSize,
@@ -845,8 +847,24 @@ export class WindowManagerModule implements Module {
   hasVoiceWindow(): boolean {
     return Boolean(this.#voiceWindow && !this.#voiceWindow.child.isDestroyed());
   }
+  // Reports whether a floating meeting Recording window is currently active.
+  hasActiveMeetingRecording(): boolean {
+    return Boolean(
+      this.#voiceWindow &&
+      !this.#voiceWindow.child.isDestroyed() &&
+      this.#voiceWindow.kind === "recording",
+    );
+  }
   closeFloatingVoiceWindow(): void {
     this.#voiceWindow?.close();
+  }
+  nudgeFloatingVoiceWindow(): boolean {
+    const active = this.#voiceWindow;
+    if (!active || active.child.isDestroyed()) return false;
+    return showVoiceWindowInactive(active.child, process.platform, {
+      resolveWorkArea: (bounds: VoiceWindowArea) =>
+        screen.getDisplayMatching(bounds).workArea,
+    });
   }
 
   // Delivers an in-app navigation intent to the SPA, queueing it until the
@@ -2490,6 +2508,14 @@ export class WindowManagerModule implements Module {
     contents.on("did-create-window", (child, details) => {
       const main = this.#window;
       const frameName = details?.frameName ?? "";
+      const resolveWorkArea = (bounds: VoiceWindowArea): VoiceWindowArea =>
+        screen.getDisplayMatching(bounds).workArea;
+      const displayReboundSources = [
+        [
+          screen,
+          ["display-added", "display-removed", "display-metrics-changed"],
+        ] as const,
+      ];
       markTransientOverlayWindow(child);
       if (frameName === "linger-commute-card") {
         this.#closeBriefing = acceptVoiceWindow(
@@ -2497,6 +2523,13 @@ export class WindowManagerModule implements Module {
           contents,
           this.#closeBriefing,
           process.platform,
+          [],
+          undefined,
+          {
+            resolveWorkArea,
+            reboundOn: displayReboundSources,
+            revealOnAdopt: true,
+          },
         );
         return;
       }
@@ -2518,44 +2551,65 @@ export class WindowManagerModule implements Module {
           ...(main && !main.isDestroyed()
             ? [[main, ["show", "restore", "focus"]] as const]
             : []),
-          [
-            screen,
-            ["display-added", "display-removed", "display-metrics-changed"],
-          ],
+          ...displayReboundSources,
         ],
         () => {
           if (!contents.isDestroyed())
             contents.send(IPC.voiceWindowClosed, frameName);
         },
+        {
+          resolveWorkArea,
+          reboundOn: displayReboundSources,
+        },
       );
       if (!close) return;
       const tracked = { child, close, frameName, inset, kind };
       this.#voiceWindow = tracked;
-      if (main && !main.isDestroyed()) {
-        const { workArea } = screen.getDisplayMatching(main.getBounds());
+      if (kind === "recording") {
+        this.#ctx?.bus.emit("meeting-recording.changed", true);
+      }
+      const targetWorkArea =
+        main && !main.isDestroyed()
+          ? screen.getDisplayMatching(main.getBounds()).workArea
+          : typeof child.getBounds === "function"
+            ? screen.getDisplayMatching(child.getBounds()).workArea
+            : undefined;
+      if (targetWorkArea && typeof child.getBounds === "function") {
         const current = child.getBounds();
         const clampedSize =
           kind === "island"
             ? {
-                width: Math.min(workArea.width, current.width),
-                height: Math.min(workArea.height, current.height),
+                width: Math.min(targetWorkArea.width, current.width),
+                height: Math.min(targetWorkArea.height, current.height),
               }
             : current;
-        const { x, y } = voiceWindowPosition(clampedSize, workArea, inset);
+        const { x, y } = voiceWindowPosition(
+          clampedSize,
+          targetWorkArea,
+          inset,
+        );
         if (
           kind === "island" &&
           (clampedSize.width !== current.width ||
             clampedSize.height !== current.height)
         ) {
-          const min = voiceIslandMinSize(false, workArea, inset);
+          const min = voiceIslandMinSize(false, targetWorkArea, inset);
           child.setMinimumSize(min.width, min.height);
           child.setBounds({ x, y, ...clampedSize });
         } else {
           child.setPosition(x, y);
         }
       }
+      // Reveal non-activatingly via `showInactive()` so opening the floating
+      // recording bar or island never steals focus from Zoom/Teams/Lark or main.
+      showVoiceWindowInactive(child, process.platform, { resolveWorkArea });
       child.on("closed", () => {
-        if (this.#voiceWindow === tracked) this.#voiceWindow = undefined;
+        if (this.#voiceWindow === tracked) {
+          this.#voiceWindow = undefined;
+          if (tracked.kind === "recording") {
+            this.#ctx?.bus.emit("meeting-recording.changed", false);
+          }
+        }
       });
     });
     contents.on("will-attach-webview", (event) => event.preventDefault());

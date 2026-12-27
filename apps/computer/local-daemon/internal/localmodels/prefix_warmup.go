@@ -3,13 +3,8 @@ package localmodels
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
 	"log/slog"
-	"math"
-	"net"
-	"net/http"
 	"slices"
 	"strings"
 	"sync"
@@ -20,270 +15,47 @@ import (
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
 
-// Supported prefix warm-up modes selected from a model's inference engine.
 const (
-	PrefixWarmupModeNone        = ""
-	PrefixWarmupModeStrataPin   = "strata_pin"
+	defaultPrefixWarmupRetryBaseDelay = 15 * time.Second
+	defaultPrefixWarmupMaxRetries     = 3
+
+	// PrefixWarmupModeNone disables post-load prefix warm-up for unsupported engines.
+	PrefixWarmupModeNone = ""
+	// PrefixWarmupModeStrataPin warms up and pins static prefixes via managed Kit plans.
+	PrefixWarmupModeStrataPin = "strata_pin"
+	// PrefixWarmupModeOMLXPrefill warms up oMLX/MLX models via direct prompt prefill.
 	PrefixWarmupModeOMLXPrefill = "omlx_prefill"
 )
 
-const (
-	polyStrataEffortProbeTimeout      = 2 * time.Second
-	defaultPrefixWarmupRetryBaseDelay = 15 * time.Second
-	defaultPrefixWarmupMaxRetries     = 3
-)
-
-var defaultPolyStrataEffortProbeClient = &http.Client{
-	Transport:     &http.Transport{Proxy: nil, DisableKeepAlives: true},
-	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-}
-
-// PolyStrataReasoningEffortMeta describes the reasoning_effort placement and
-// capabilities reported by a loaded PolyStrata server on GET /v1/status or
-// GET /props.
-type PolyStrataReasoningEffortMeta struct {
-	EffortPosition   string
-	DefaultEffort    string
-	SupportedEfforts []string
-}
-
-// PolyStrataWarmupCapabilities describes the PolyStrata state relevant to
-// deciding whether a room prefix warm-up is worthwhile.
-type PolyStrataWarmupCapabilities struct {
-	AllCached              *bool
-	EphemeralTransactional bool
-	PromptPerSecond        float64
-	RAMTotalGiB            float64
-	Probed                 bool
-}
-
-// ProbePolyStrataWarmupCapabilities reads warm-up capabilities from a local
-// PolyStrata status endpoint and returns empty capabilities on probe failure.
-func ProbePolyStrataWarmupCapabilities(ctx context.Context, client *http.Client, baseURL, apiKey string) PolyStrataWarmupCapabilities {
-	loopbackBase, ok := parseLoopbackBaseURL(baseURL)
-	if !ok {
-		return PolyStrataWarmupCapabilities{}
-	}
-	root := strings.TrimSuffix(strings.TrimRight(loopbackBase, "/"), "/v1")
-	safeClient := loopbackProbeClient(client)
-	probeCtx, cancel := context.WithTimeout(ctx, polyStrataEffortProbeTimeout)
-	defer cancel()
-	doc, err := readLoopbackJSON(probeCtx, safeClient, root+"/v1/status", apiKey)
-	if err != nil || doc == nil {
-		return PolyStrataWarmupCapabilities{}
-	}
-	return parsePolyStrataWarmupCapabilities(doc)
-}
-
-func parsePolyStrataWarmupCapabilities(doc map[string]any) PolyStrataWarmupCapabilities {
-	caps := PolyStrataWarmupCapabilities{Probed: true}
-	if allCached, ok := doc["all_cached"].(bool); ok {
-		v := allCached
-		caps.AllCached = &v
-	}
-	if tx, ok := doc["ephemeral_transactional"].(bool); ok {
-		caps.EphemeralTransactional = tx
-	}
-	if timings, ok := doc["last_timings"].(map[string]any); ok {
-		if pps, ok := positiveFiniteFloat64(timings["prompt_per_second"]); ok {
-			caps.PromptPerSecond = pps
-		}
-	}
-	if machine, ok := doc["machine"].(map[string]any); ok {
-		if ram, ok := machine["ram"].(map[string]any); ok {
-			if v, ok := positiveFiniteFloat64(ram["total_gib"]); ok {
-				caps.RAMTotalGiB = v
-			}
-		}
-	}
-	if caps.RAMTotalGiB <= 0 {
-		if hardware, ok := doc["hardware"].(map[string]any); ok {
-			if v, ok := positiveFiniteFloat64(hardware["ram_total_gib"]); ok {
-				caps.RAMTotalGiB = v
-			}
-		}
-	}
-	if caps.RAMTotalGiB <= 0 {
-		if v, ok := positiveFiniteFloat64(doc["ram_total_gib"]); ok {
-			caps.RAMTotalGiB = v
-		}
-	}
-	return caps
-}
-
-func positiveFiniteFloat64(raw any) (float64, bool) {
-	v, ok := raw.(float64)
-	return v, ok && !math.IsNaN(v) && !math.IsInf(v, 0) && v > 0
-}
-
-// ShouldRunRoomPrefixWarmup reports whether the observed capabilities warrant
-// room prefix warm-up and identifies the decision reason.
-func ShouldRunRoomPrefixWarmup(caps PolyStrataWarmupCapabilities, hostRAMBytes uint64) (bool, string) {
-	if !caps.EphemeralTransactional {
-		return false, "ephemeral_warmup_unsupported"
-	}
-	if caps.AllCached != nil && *caps.AllCached {
-		return false, "model_all_cached"
-	}
-	if caps.PromptPerSecond >= 600 && !math.IsNaN(caps.PromptPerSecond) && !math.IsInf(caps.PromptPerSecond, 0) {
-		return false, "fast_prefill"
-	}
-	if caps.AllCached != nil && !*caps.AllCached {
-		return true, "expert_offload"
-	}
-	if caps.PromptPerSecond > 0 && caps.PromptPerSecond < 500 && !math.IsNaN(caps.PromptPerSecond) && !math.IsInf(caps.PromptPerSecond, 0) {
-		return true, "slow_prefill"
-	}
-	ramGiB := caps.RAMTotalGiB
-	if math.IsNaN(ramGiB) || math.IsInf(ramGiB, 0) || ramGiB <= 0 {
-		if hostRAMBytes > 0 {
-			ramGiB = float64(hostRAMBytes) / (1024 * 1024 * 1024)
-		}
-	}
-	if ramGiB > 0 && ramGiB <= 24.5 {
-		return true, "low_ram_fallback"
-	}
-	return false, "sufficient_ram_or_unknown"
-}
-
-func loopbackProbeClient(client *http.Client) *http.Client {
-	if client == nil {
-		return defaultPolyStrataEffortProbeClient
-	}
-	cloned := *client
-	cloned.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	if cloned.Transport == nil {
-		cloned.Transport = defaultPolyStrataEffortProbeClient.Transport
-	} else if tr, ok := cloned.Transport.(*http.Transport); ok {
-		trCopy := tr.Clone()
-		trCopy.Proxy = nil
-		trCopy.DisableKeepAlives = true
-		cloned.Transport = trCopy
-	}
-	return &cloned
-}
-
-// ProbePolyStrataReasoningEffort queries a loopback PolyStrata server's
-// GET /v1/status endpoint and falls back to GET /props when /v1/status omits
-// reasoning_effort metadata. Older servers without the metadata or unreachable
-// endpoints return an empty struct so callers fall back conservatively to a
-// single default-effort warm-up.
-func ProbePolyStrataReasoningEffort(ctx context.Context, client *http.Client, baseURL, apiKey string) PolyStrataReasoningEffortMeta {
-	loopbackBase, ok := parseLoopbackBaseURL(baseURL)
-	if !ok {
-		return PolyStrataReasoningEffortMeta{}
-	}
-	root := strings.TrimSuffix(strings.TrimRight(loopbackBase, "/"), "/v1")
-	safeClient := loopbackProbeClient(client)
-	probeCtx, cancel := context.WithTimeout(ctx, polyStrataEffortProbeTimeout)
-	defer cancel()
-
-	statusDoc, err := readLoopbackJSON(probeCtx, safeClient, root+"/v1/status", apiKey)
-	if meta := parsePolyStrataReasoningEffortMeta(statusDoc); meta.EffortPosition != "" {
-		return meta
-	}
-	var opErr *net.OpError
-	if probeCtx.Err() != nil || isConnectionRefused(err) || (errors.As(err, &opErr) && opErr.Op == "dial") {
-		return PolyStrataReasoningEffortMeta{}
-	}
-	propsDoc, _ := readLoopbackJSON(probeCtx, safeClient, root+"/props", apiKey)
-	return parsePolyStrataReasoningEffortMeta(propsDoc)
-}
-
-func readLoopbackJSON(ctx context.Context, client *http.Client, targetURL, apiKey string) (map[string]any, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Accept", "application/json")
-	if apiKey != "" {
-		req.Header.Set("Authorization", "Bearer "+apiKey)
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, nil
-	}
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxProbeResponseBytes+1))
-	if err != nil || len(raw) > maxProbeResponseBytes {
-		return nil, err
-	}
-	var doc map[string]any
-	if err := json.Unmarshal(raw, &doc); err != nil {
-		return nil, err
-	}
-	return doc, nil
-}
-
-func parsePolyStrataReasoningEffortMeta(doc map[string]any) PolyStrataReasoningEffortMeta {
-	if len(doc) == 0 {
-		return PolyStrataReasoningEffortMeta{}
-	}
-	var meta PolyStrataReasoningEffortMeta
-	if block, ok := doc["reasoning_effort"].(map[string]any); ok {
-		if pos, ok := block["effort_position"].(string); ok {
-			meta.EffortPosition = normalizeEffortPosition(pos)
-		}
-		if def, ok := block["default_effort"].(string); ok {
-			meta.DefaultEffort = CanonicalReasoningEffort(def)
-		}
-		if rawList, ok := block["supported_efforts"].([]any); ok {
-			efforts := make([]string, 0, len(rawList))
-			for _, item := range rawList {
-				if value, ok := item.(string); ok {
-					efforts = append(efforts, value)
-				}
-			}
-			meta.SupportedEfforts = normalizedLocalEfforts(efforts)
-		}
-	}
-	if meta.EffortPosition == "" {
-		if pos, ok := doc["effort_position"].(string); ok {
-			meta.EffortPosition = normalizeEffortPosition(pos)
-		}
-	}
-	return meta
-}
-
-func normalizeEffortPosition(raw string) string {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "start":
-		return "start"
-	case "end":
-		return "end"
+// PrefixWarmupModeForEngine returns the prefix warm-up strategy for engine.
+func PrefixWarmupModeForEngine(engine string) string {
+	switch normalizeEngineName(engine) {
+	case "polystrata", "strata":
+		return PrefixWarmupModeStrataPin
+	case EngineOMLX, EngineMLX:
+		return PrefixWarmupModeOMLXPrefill
 	default:
-		return ""
+		return PrefixWarmupModeNone
 	}
-}
-
-// CanonicalReasoningEffort normalizes a reasoning effort name to lowercase and
-// maps the legacy "off" alias to "none".
-func CanonicalReasoningEffort(raw string) string {
-	normalized := strings.ToLower(strings.TrimSpace(raw))
-	if normalized == "off" {
-		return "none"
-	}
-	return normalized
 }
 
 // PrefixWarmupTarget identifies a loaded local model eligible for post-load
 // static system-prompt prefix warm-up and KV pinning.
 type PrefixWarmupTarget struct {
-	ModelID         string
-	PiModel         string
+	Plan            *PrefixWarmupPlan
+	Efforts         []string
+	DefaultEffort   string
+	EngineFamily    string
 	Engine          string
 	EngineLabel     string
 	WarmupMode      string
+	ModelID         string
+	PiModel         string
 	Pool            string
 	PoolTotalBytes  uint64
-	ContextTokens   uint64
 	EndpointBaseURL string
 	EndpointAPIKey  string
-	Efforts         []string
-	DefaultEffort   string
+	ContextTokens   uint64
 	// BeginIdleStep waits (until waitCtx expires) until the model has no active
 	// user leases and atomically registers a preemption handle derived from
 	// stepParentCtx that is cancelled immediately if AcquireUse takes a lease
@@ -296,12 +68,6 @@ type idleWarmupHandle struct {
 	cancel    context.CancelFunc
 }
 
-type prefixWarmupAuthSource struct {
-	toolStateDir   string
-	specBaseURL    string
-	specAPIKeyFile string
-}
-
 type prefixWarmupFingerprint struct {
 	ModelID         string
 	PiModel         string
@@ -309,6 +75,8 @@ type prefixWarmupFingerprint struct {
 	EngineLabel     string
 	WarmupMode      string
 	Pool            string
+	InstanceID      string
+	Plan            string
 	ContextTokens   uint64
 	EndpointBaseURL string
 	EffortsKey      string
@@ -316,10 +84,27 @@ type prefixWarmupFingerprint struct {
 	ToolVersion     string
 }
 
-type activePrefixWarmup struct {
-	fp     prefixWarmupFingerprint
-	cancel context.CancelFunc
-	done   chan struct{}
+func prefixWarmupFingerprintFor(toolVersion string, target PrefixWarmupTarget) prefixWarmupFingerprint {
+	plan := ""
+	if target.Plan != nil {
+		if encoded, err := json.Marshal(target.Plan.Steps); err == nil {
+			plan = string(encoded)
+		}
+	}
+	return prefixWarmupFingerprint{
+		ModelID:         target.ModelID,
+		PiModel:         NormalizeLocalPiModel(target.PiModel),
+		Engine:          target.Engine,
+		EngineLabel:     target.EngineLabel,
+		WarmupMode:      target.WarmupMode,
+		Pool:            target.Pool,
+		Plan:            plan,
+		ContextTokens:   target.ContextTokens,
+		EndpointBaseURL: target.EndpointBaseURL,
+		EffortsKey:      strings.Join(normalizedLocalEfforts(target.Efforts), ","),
+		DefaultEffort:   CanonicalReasoningEffort(target.DefaultEffort),
+		ToolVersion:     toolVersion,
+	}
 }
 
 type prefixWarmupRetryState struct {
@@ -331,43 +116,10 @@ type prefixWarmupRetryState struct {
 	awaitingIdle bool
 }
 
-func isPolyStrataEngine(engine string) bool {
-	return engine == "polystrata" || engine == "strata"
-}
-
-// PrefixWarmupModeForEngine maps an inference engine identifier to its
-// supported post-load prefix warm-up protocol, or PrefixWarmupModeNone.
-func PrefixWarmupModeForEngine(engine string) string {
-	switch {
-	case isPolyStrataEngine(engine):
-		return PrefixWarmupModeStrataPin
-	case engine == EngineOMLX || engine == EngineMLX:
-		return PrefixWarmupModeOMLXPrefill
-	default:
-		return PrefixWarmupModeNone
-	}
-}
-
-func prefixWarmupFingerprintFor(toolVersion string, target PrefixWarmupTarget) prefixWarmupFingerprint {
-	return prefixWarmupFingerprint{
-		ModelID:         target.ModelID,
-		PiModel:         target.PiModel,
-		Engine:          target.Engine,
-		EngineLabel:     target.EngineLabel,
-		WarmupMode:      target.WarmupMode,
-		Pool:            target.Pool,
-		ContextTokens:   target.ContextTokens,
-		EndpointBaseURL: target.EndpointBaseURL,
-		EffortsKey:      strings.Join(normalizedLocalEfforts(target.Efforts), ","),
-		DefaultEffort:   CanonicalReasoningEffort(target.DefaultEffort),
-		ToolVersion:     toolVersion,
-	}
-}
-
-func sameEndpointRoot(a, b string) bool {
-	ra := strings.TrimSuffix(normalizeEndpointURL(a), "/v1")
-	rb := strings.TrimSuffix(normalizeEndpointURL(b), "/v1")
-	return ra != "" && ra == rb
+type activePrefixWarmup struct {
+	fp     prefixWarmupFingerprint
+	cancel context.CancelFunc
+	done   chan struct{}
 }
 
 func (l *Library) broadcastLeaseIdleLocked() {
@@ -454,27 +206,8 @@ func (l *Library) beginIdleWarmupStep(stepParentCtx, waitCtx context.Context, mo
 	}
 }
 
-func resolveWarmupEndpointAPIKey(toolStateDir, modelID, baseURL, specBaseURL, specAPIKeyFile string) string {
-	if strings.TrimSpace(baseURL) == "" {
-		return ""
-	}
-	if strings.TrimSpace(specAPIKeyFile) != "" && sameEndpointRoot(specBaseURL, baseURL) {
-		if key := readTelemetryAPIKey(specAPIKeyFile); key != "" {
-			return key
-		}
-	}
-	if toolStateDir == "" {
-		return ""
-	}
-	if key, _ := lookupRuntimeIndexAuthWithPath(toolStateDir, modelID, baseURL); key != "" {
-		return key
-	}
-	_, key, _ := lookupEndpointBoundDeployAuthWithPath(toolStateDir, modelID, baseURL)
-	return key
-}
-
 // reconcilePrefixWarmups schedules one-shot background prefix warm-ups for
-// loaded PolyStrata and oMLX models without delaying availability or changing
+// loaded Kit-managed and oMLX models without delaying availability or changing
 // model.State.
 func (l *Library) reconcilePrefixWarmups(snapshot *wire.LocalModelsSnapshot, expectedStopGen uint64) {
 	l.reconcilePrefixWarmupsWithOpts(snapshot, expectedStopGen, false, nil, nil, nil)
@@ -528,6 +261,22 @@ func (l *Library) canLaunchPrefixWarmupLocked(id string, fp prefixWarmupFingerpr
 		return false
 	}
 	if verifyLive {
+		if IsRemoteKitModel(id) {
+			load := l.remote[id]
+			if load == nil || load.spec.kit == nil || !isRemoteKitOriginAllowedByAirgap(load.spec.kit.origin) {
+				return false
+			}
+			obs := load.spec.runtime
+			if obs.warmup == nil ||
+				obs.instanceID != fp.InstanceID ||
+				NormalizeLocalPiModel(obs.piModel) != fp.PiModel ||
+				obs.engineFamily != fp.Engine ||
+				obs.baseURL != fp.EndpointBaseURL ||
+				load.spec.ContextTokens != fp.ContextTokens {
+				return false
+			}
+			return true
+		}
 		if l.current == nil || !l.current.Available {
 			return false
 		}
@@ -538,12 +287,23 @@ func (l *Library) canLaunchPrefixWarmupLocked(id string, fp prefixWarmupFingerpr
 		if row == nil || row.State != "loaded" {
 			return false
 		}
+		if observed := l.runtimeByModel[id]; observed.matches(*row) {
+			if observed.warmup == nil ||
+				observed.instanceID != fp.InstanceID ||
+				NormalizeLocalPiModel(observed.piModel) != fp.PiModel ||
+				observed.engineFamily != fp.Engine ||
+				observed.baseURL != fp.EndpointBaseURL ||
+				effectiveContextTokens(*row) != fp.ContextTokens {
+				return false
+			}
+			return true
+		}
 		endpointURL := ""
 		if row.Endpoint != nil {
-			endpointURL = row.Endpoint.BaseURL
+			endpointURL = strings.TrimSpace(row.Endpoint.BaseURL)
 		}
-		if row.PiModel != fp.PiModel ||
-			row.Engine != fp.Engine ||
+		if NormalizeLocalPiModel(row.PiModel) != fp.PiModel ||
+			normalizeModelTelemetryEngine(row.Engine) != normalizeModelTelemetryEngine(fp.Engine) ||
 			row.EngineLabel != fp.EngineLabel ||
 			row.Pool != fp.Pool ||
 			effectiveContextTokens(*row) != fp.ContextTokens ||
@@ -562,107 +322,18 @@ func (l *Library) reconcilePrefixWarmupsWithOpts(
 	onlyModels map[string]struct{},
 	unloadFence *unloadFenceSnapshot,
 ) {
-	if (l.warmupPrefix == nil && l.warmupOMLXPrefix == nil && l.onPrefixWarmupInvalidated == nil) || snapshot == nil || !snapshot.Available {
+	if (l.warmupPrefix == nil && l.warmupOMLXPrefix == nil && l.onPrefixWarmupInvalidated == nil) || snapshot == nil {
 		return
 	}
-	l.mu.Lock()
-	if l.closed || l.ctx.Err() != nil || l.stoppingCount > 0 || l.stopGen != expectedStopGen {
-		l.mu.Unlock()
+	if retryTargets != nil && !snapshot.Available {
 		return
 	}
-	specs := slices.Clone(l.specs)
-	l.mu.Unlock()
-	toolStateDir := ""
-	if tool := l.currentTool(); tool != nil {
-		toolStateDir = tool.StateDirectory
-	}
-
-	type pendingWarmup struct {
-		target PrefixWarmupTarget
-		auth   prefixWarmupAuthSource
-		fp     prefixWarmupFingerprint
-		runner func(ctx context.Context, target PrefixWarmupTarget) (bool, error)
-	}
-	desired := make(map[string]pendingWarmup)
-	for i := range snapshot.Models {
-		model := &snapshot.Models[i]
-		if model.State != "loaded" || model.PiModel == "" {
-			continue
+	inScope := func(id string) bool {
+		if onlyModels == nil {
+			return true
 		}
-		if onlyModels != nil {
-			if _, wanted := onlyModels[model.ID]; !wanted {
-				continue
-			}
-		}
-		if retryTargets != nil {
-			if _, wanted := retryTargets[model.ID]; !wanted {
-				continue
-			}
-		}
-		mode := PrefixWarmupModeForEngine(model.Engine)
-		var runner func(ctx context.Context, target PrefixWarmupTarget) (bool, error)
-		switch mode {
-		case PrefixWarmupModeStrataPin:
-			runner = l.warmupPrefix
-		case PrefixWarmupModeOMLXPrefill:
-			runner = l.warmupOMLXPrefix
-		}
-		if runner == nil {
-			continue
-		}
-		endpointURL := ""
-		if model.Endpoint != nil {
-			endpointURL = model.Endpoint.BaseURL
-		}
-		poolTotalBytes := uint64(0)
-		for _, pool := range snapshot.Pools {
-			if pool.ID == model.Pool && pool.TotalBytes > 0 {
-				poolTotalBytes = pool.TotalBytes
-				break
-			}
-		}
-		if poolTotalBytes == 0 && model.Pool == "unified" {
-			poolTotalBytes = l.hostTotalMemoryBytes
-		}
-		var matchedSpec *DirectPiModelSpec
-		for j := range specs {
-			if sameLocalPiModel(specs[j].PiModel, model.PiModel) {
-				matchedSpec = &specs[j]
-				break
-			}
-		}
-		var efforts []string
-		defaultEffort := ""
-		auth := prefixWarmupAuthSource{toolStateDir: toolStateDir}
-		if matchedSpec != nil {
-			efforts = normalizedLocalEfforts(matchedSpec.Efforts)
-			defaultEffort = ResolveLocalDefaultEffort(matchedSpec.Efforts, matchedSpec.DefaultEffort)
-			auth.specBaseURL = matchedSpec.BaseURL
-			auth.specAPIKeyFile = matchedSpec.APIKeyFile
-		}
-		modelID := model.ID
-		target := PrefixWarmupTarget{
-			ModelID:         modelID,
-			PiModel:         model.PiModel,
-			Engine:          model.Engine,
-			EngineLabel:     model.EngineLabel,
-			WarmupMode:      mode,
-			Pool:            model.Pool,
-			PoolTotalBytes:  poolTotalBytes,
-			ContextTokens:   effectiveContextTokens(*model),
-			EndpointBaseURL: endpointURL,
-			Efforts:         efforts,
-			DefaultEffort:   defaultEffort,
-			BeginIdleStep: func(stepParentCtx, waitCtx context.Context) (context.Context, func() bool, func(), error) {
-				return l.beginIdleWarmupStep(stepParentCtx, waitCtx, modelID)
-			},
-		}
-		desired[modelID] = pendingWarmup{
-			target: target,
-			auth:   auth,
-			fp:     prefixWarmupFingerprintFor(snapshot.ToolVersion, target),
-			runner: runner,
-		}
+		_, ok := onlyModels[id]
+		return ok
 	}
 
 	l.mu.Lock()
@@ -674,174 +345,215 @@ func (l *Library) reconcilePrefixWarmupsWithOpts(
 		l.mu.Unlock()
 		return
 	}
-	if unloadFence != nil {
-		for id := range desired {
-			if l.isUnloadConfirmedSinceLocked(id, *unloadFence) {
-				delete(desired, id)
-			}
-		}
+	var (
+		invalidated  []string
+		staleCancels []context.CancelFunc
+		toLaunch     []preparedPrefixWarmupLaunch
+	)
+	if retryTargets == nil && !snapshot.Available && onlyModels == nil {
+		invalidated = append(invalidated, "")
 	}
-	var invalidated []string
-	recordInvalidated := func(piModel string) {
-		if piModel != "" && !slices.Contains(invalidated, piModel) {
-			invalidated = append(invalidated, piModel)
-		}
+	type pendingOMLXWarmup struct {
+		model     wire.LocalModel
+		engine    string
+		endpoint  string
+		ctxTokens uint64
+		fp        prefixWarmupFingerprint
 	}
-	var staleCancels []context.CancelFunc
-	if retryTargets == nil {
-		inScope := func(id string) bool {
-			if onlyModels == nil {
-				return true
-			}
-			_, ok := onlyModels[id]
-			return ok
-		}
-		for id, fp := range l.prefixWarmed {
-			if !inScope(id) {
-				continue
-			}
-			if want, ok := desired[id]; !ok || want.fp != fp {
-				delete(l.prefixWarmed, id)
-				recordInvalidated(fp.PiModel)
-			}
-		}
-		for id, retry := range l.prefixWarmupRetries {
-			if !inScope(id) {
-				continue
-			}
-			if want, ok := desired[id]; !ok || retry.fp != want.fp {
-				l.clearPrefixWarmupRetryLocked(id)
-			}
-		}
-		for id, active := range l.prefixWarmups {
-			if !inScope(id) {
-				continue
-			}
-			if want, ok := desired[id]; !ok || active.fp != want.fp {
-				if active.cancel != nil {
-					staleCancels = append(staleCancels, active.cancel)
-				}
-				delete(l.prefixWarmups, id)
-				recordInvalidated(active.fp.PiModel)
-			}
-		}
-		// Evict any disk-persisted pins left behind by offline unloads, engine
-		// switches, or machine reboots when a catalog row is not an active desired
-		// PolyStrata warm-up target.
-		for i := range snapshot.Models {
-			model := &snapshot.Models[i]
-			if !inScope(model.ID) {
-				continue
-			}
-			if _, wanted := desired[model.ID]; !wanted && strings.TrimSpace(model.PiModel) != "" {
-				recordInvalidated(model.PiModel)
-			}
-		}
-	}
-	type warmupLaunch struct {
-		runner  func(context.Context, PrefixWarmupTarget) (bool, error)
-		ctx     context.Context
-		active  *activePrefixWarmup
-		waitFor []<-chan struct{}
-		target  PrefixWarmupTarget
-		auth    prefixWarmupAuthSource
-		fp      prefixWarmupFingerprint
-	}
-	var toLaunch []warmupLaunch
+	var omlxCandidates []pendingOMLXWarmup
+	desired := make(map[string]bool)
+	desiredFP := make(map[string]prefixWarmupFingerprint)
 	now := l.now()
 	maxRetries := l.prefixWarmupRetryLimit()
-	if l.warmupPrefix != nil || l.warmupOMLXPrefix != nil {
-		for _, pending := range desired {
-			id := pending.target.ModelID
+	for i := range snapshot.Models {
+		model := &snapshot.Models[i]
+		modelID := model.ID
+		if !inScope(modelID) {
+			continue
+		}
+		if retryTargets == nil && model.State != "loaded" && model.PiModel != "" {
+			invalidated = append(invalidated, model.PiModel)
+		}
+		if !snapshot.Available || model.State != "loaded" || model.PiModel == "" {
+			continue
+		}
+		if unloadFence != nil && l.isUnloadConfirmedSinceLocked(modelID, *unloadFence) {
+			if retryTargets == nil {
+				invalidated = append(invalidated, model.PiModel)
+			}
+			continue
+		}
+		if retryTargets != nil {
+			if _, wanted := retryTargets[modelID]; !wanted {
+				continue
+			}
+		}
+		observed := l.runtimeByModel[modelID]
+		if observed.matches(*model) {
+			if observed.warmup != nil && l.probes[modelID] == nil {
+				desired[modelID] = true
+				target, fp := l.kitPrefixWarmupTargetAndFPLocked(modelID, observed, effectiveContextTokens(*model), snapshot.ToolVersion)
+				desiredFP[modelID] = fp
+				if unloadFence == nil || !l.isUnloadStartedOrActiveSinceLocked(modelID, *unloadFence) {
+					launch, repInv, repCancels := l.preparePrefixWarmupLaunchLocked(target, fp, l.warmupPrefix, expectedStopGen, verifyLive, retryTargets)
+					invalidated = append(invalidated, repInv...)
+					staleCancels = append(staleCancels, repCancels...)
+					if launch != nil {
+						toLaunch = append(toLaunch, *launch)
+					}
+				}
+			}
+			// A managed load without a plan must not fall back to direct prefill.
+			continue
+		}
+		if l.warmupOMLXPrefix != nil && isOMLXOrMLXEngine(model.Engine) && model.Endpoint != nil && strings.TrimSpace(model.Endpoint.BaseURL) != "" {
+			desired[modelID] = true
+			engine := normalizeModelTelemetryEngine(model.Engine)
+			endpoint := strings.TrimSpace(model.Endpoint.BaseURL)
+			ctxTokens := effectiveContextTokens(*model)
+			_, fp := l.omlxPrefixWarmupTargetAndFPLocked(snapshot, *model, engine, endpoint, "", ctxTokens, snapshot.ToolVersion)
+			desiredFP[modelID] = fp
 			if retryTargets != nil {
-				wantFP, ok := retryTargets[id]
-				if !ok || wantFP != pending.fp {
+				wantFP, ok := retryTargets[modelID]
+				if !ok || wantFP != fp {
 					continue
 				}
-				retry, ok := l.prefixWarmupRetries[id]
+				retry, ok := l.prefixWarmupRetries[modelID]
 				if !ok || retry.fp != wantFP || retry.stopGen != expectedStopGen || retry.attempts > maxRetries {
 					continue
 				}
 			}
-			if unloadFence != nil && l.isUnloadStartedOrActiveSinceLocked(id, *unloadFence) {
+			if unloadFence != nil && l.isUnloadStartedOrActiveSinceLocked(modelID, *unloadFence) {
 				continue
 			}
-			if !l.canLaunchPrefixWarmupLocked(id, pending.fp, verifyLive) {
+			if !l.canLaunchPrefixWarmupLocked(modelID, fp, verifyLive) {
 				if retryTargets != nil {
-					if retry, hasRetry := l.prefixWarmupRetries[id]; hasRetry && retry.fp == pending.fp && l.shouldPreserveAwaitingIdleLocked(id, retry) {
+					if retry, hasRetry := l.prefixWarmupRetries[modelID]; hasRetry && retry.fp == fp && l.shouldPreserveAwaitingIdleLocked(modelID, retry) {
 						retry.awaitingIdle = true
-						l.prefixWarmupRetries[id] = retry
+						l.prefixWarmupRetries[modelID] = retry
 					}
 				}
 				continue
 			}
-			if warmedFP, ok := l.prefixWarmed[id]; ok && warmedFP == pending.fp {
+			if warmed, ok := l.prefixWarmed[modelID]; ok && warmed == fp {
 				continue
 			}
-			if _, running := l.prefixWarmups[id]; running {
+			if active := l.prefixWarmups[modelID]; active != nil && active.fp == fp {
 				continue
 			}
 			// Never launch a competing oMLX background prefill while an active user
 			// Run or model_invoke holds a lease on this model. Record or update an
 			// awaitingIdle retry entry so releasing the final lease triggers warmup
 			// cleanly without leaving a dead timer-less entry or losing attempt #1.
-			if pending.target.WarmupMode == PrefixWarmupModeOMLXPrefill {
-				if act := l.activity[id]; act != nil && act.activeLeases > 0 {
-					l.deferOMLXPrefixWarmupUntilIdleLocked(id, pending.fp, expectedStopGen, now, true)
-					continue
-				}
+			if act := l.activity[modelID]; act != nil && act.activeLeases > 0 {
+				l.deferOMLXPrefixWarmupUntilIdleLocked(modelID, fp, expectedStopGen, now, true)
+				continue
 			}
-			if retry, ok := l.prefixWarmupRetries[id]; ok && retry.fp == pending.fp {
+			if retry, ok := l.prefixWarmupRetries[modelID]; ok && retry.fp == fp {
 				if retry.attempts > maxRetries || now.Before(retry.nextRetryAt) {
 					continue
 				}
-				if retry.timer != nil || retry.awaitingIdle {
-					if retry.timer != nil {
-						retry.timer.Stop()
-						retry.timer = nil
-					}
-					retry.awaitingIdle = false
-					l.prefixWarmupRetries[id] = retry
-				}
 			}
-			l.wg.Add(1)
-			parentCtx := l.launchCtx
-			if parentCtx == nil {
-				parentCtx = l.ctx
-			}
-			warmupCtx, warmupCancel := context.WithCancel(parentCtx)
-			done := make(chan struct{})
-			active := &activePrefixWarmup{fp: pending.fp, cancel: warmupCancel, done: done}
-			l.prefixWarmups[id] = active
-			if l.prefixWarmupInFlight == nil {
-				l.prefixWarmupInFlight = make(map[string][]<-chan struct{})
-			}
-			live := l.prefixWarmupInFlight[id][:0]
-			for _, ch := range l.prefixWarmupInFlight[id] {
-				select {
-				case <-ch:
-				default:
-					live = append(live, ch)
-				}
-			}
-			waitFor := append([]<-chan struct{}(nil), live...)
-			l.prefixWarmupInFlight[id] = append(live, done)
-			toLaunch = append(toLaunch, warmupLaunch{
-				runner:  pending.runner,
-				ctx:     warmupCtx,
-				active:  active,
-				waitFor: waitFor,
-				target:  pending.target,
-				auth:    pending.auth,
-				fp:      pending.fp,
+			omlxCandidates = append(omlxCandidates, pendingOMLXWarmup{
+				model:     *model,
+				engine:    engine,
+				endpoint:  endpoint,
+				ctxTokens: ctxTokens,
+				fp:        fp,
 			})
 		}
-
+	}
+	if retryTargets == nil {
+		// A refresh of on-device deployments cannot evict independent Kit loads.
+		for id, retry := range l.prefixWarmupRetries {
+			if !inScope(id) || IsRemoteKitModel(id) {
+				continue
+			}
+			if !desired[id] || (desiredFP[id].ModelID != "" && retry.fp != desiredFP[id]) {
+				l.clearPrefixWarmupRetryLocked(id)
+			}
+		}
+		for id, fp := range l.prefixWarmed {
+			if !inScope(id) || IsRemoteKitModel(id) {
+				continue
+			}
+			if !desired[id] || (desiredFP[id].ModelID != "" && fp != desiredFP[id]) {
+				inv, cancels := l.cancelPrefixWarmupLocked(id)
+				invalidated = append(invalidated, inv...)
+				staleCancels = append(staleCancels, cancels...)
+			}
+		}
+		for id, active := range l.prefixWarmups {
+			if !inScope(id) || IsRemoteKitModel(id) {
+				continue
+			}
+			if !desired[id] || (desiredFP[id].ModelID != "" && active.fp != desiredFP[id]) {
+				inv, cancels := l.cancelPrefixWarmupLocked(id)
+				invalidated = append(invalidated, inv...)
+				staleCancels = append(staleCancels, cancels...)
+			}
+		}
+		// Evict any disk-persisted pins left behind by offline unloads, engine
+		// switches, or machine reboots when a catalog row is not an active desired
+		// warm-up target.
+		for i := range snapshot.Models {
+			model := &snapshot.Models[i]
+			if !inScope(model.ID) {
+				continue
+			}
+			if !desired[model.ID] && strings.TrimSpace(model.PiModel) != "" {
+				invalidated = append(invalidated, model.PiModel)
+			}
+		}
 	}
 	l.mu.Unlock()
+	l.dispatchPreparedPrefixWarmups(toLaunch, staleCancels, invalidated)
+
+	for _, cand := range omlxCandidates {
+		_, apiKey, _ := l.lookupProbeAuth(cand.model, cand.endpoint)
+		l.mu.Lock()
+		if l.closed || l.ctx.Err() != nil || l.stoppingCount > 0 || l.stopGen != expectedStopGen {
+			l.mu.Unlock()
+			return
+		}
+		if verifyLive && (l.current == nil || !l.current.Available) {
+			l.mu.Unlock()
+			return
+		}
+		if unloadFence != nil && l.isUnloadStartedOrActiveSinceLocked(cand.model.ID, *unloadFence) {
+			l.mu.Unlock()
+			continue
+		}
+		target, fp := l.omlxPrefixWarmupTargetAndFPLocked(snapshot, cand.model, cand.engine, cand.endpoint, apiKey, cand.ctxTokens, snapshot.ToolVersion)
+		launch, repInv, repCancels := l.preparePrefixWarmupLaunchLocked(target, fp, l.warmupOMLXPrefix, expectedStopGen, verifyLive, retryTargets)
+		l.mu.Unlock()
+		var batch []preparedPrefixWarmupLaunch
+		if launch != nil {
+			batch = []preparedPrefixWarmupLaunch{*launch}
+		}
+		l.dispatchPreparedPrefixWarmups(batch, repCancels, repInv)
+	}
+}
+
+type preparedPrefixWarmupLaunch struct {
+	runner          func(context.Context, PrefixWarmupTarget) (bool, error)
+	ctx             context.Context
+	active          *activePrefixWarmup
+	waitFor         []<-chan struct{}
+	target          PrefixWarmupTarget
+	fp              prefixWarmupFingerprint
+	expectedStopGen uint64
+	verifyLive      bool
+}
+
+func (l *Library) dispatchPreparedPrefixWarmups(
+	toLaunch []preparedPrefixWarmupLaunch,
+	staleCancels []context.CancelFunc,
+	invalidated []string,
+) {
 	launched := make([]bool, len(toLaunch))
 	defer func() {
-		var aborted []warmupLaunch
+		var aborted []preparedPrefixWarmupLaunch
 		for i, item := range toLaunch {
 			if !launched[i] {
 				aborted = append(aborted, item)
@@ -877,7 +589,7 @@ func (l *Library) reconcilePrefixWarmupsWithOpts(
 	l.notifyPrefixWarmupInvalidatedModels(invalidated)
 	for i, item := range toLaunch {
 		launched[i] = true
-		go l.runPrefixWarmup(item.ctx, item.active, item.waitFor, item.target, item.auth, item.fp, item.runner, expectedStopGen, verifyLive)
+		go l.runPrefixWarmup(item.ctx, item.active, item.waitFor, item.target, item.fp, item.runner, item.expectedStopGen, item.verifyLive)
 	}
 }
 
@@ -899,6 +611,224 @@ func (l *Library) unlinkPrefixWarmupInFlightLocked(modelID string, done <-chan s
 	}
 }
 
+func (l *Library) omlxPrefixWarmupTargetAndFPLocked(
+	snapshot *wire.LocalModelsSnapshot,
+	model wire.LocalModel,
+	engine, endpointURL, apiKey string,
+	window uint64,
+	version string,
+) (PrefixWarmupTarget, prefixWarmupFingerprint) {
+	key := model.ID
+	poolTotalBytes, _ := unifiedPoolTotalBytes(snapshot, &model, l.hostTotalMemoryBytes)
+	target := PrefixWarmupTarget{
+		EngineFamily:    engine,
+		Engine:          engine,
+		EngineLabel:     model.EngineLabel,
+		WarmupMode:      PrefixWarmupModeOMLXPrefill,
+		ModelID:         key,
+		PiModel:         NormalizeLocalPiModel(model.PiModel),
+		Pool:            model.Pool,
+		PoolTotalBytes:  poolTotalBytes,
+		EndpointBaseURL: endpointURL,
+		EndpointAPIKey:  apiKey,
+		ContextTokens:   window,
+		BeginIdleStep: func(stepParentCtx, waitCtx context.Context) (context.Context, func() bool, func(), error) {
+			return l.beginIdleWarmupStep(stepParentCtx, waitCtx, key)
+		},
+	}
+	for _, spec := range l.specs {
+		if sameLocalPiModel(spec.PiModel, model.PiModel) {
+			target.Efforts = normalizedLocalEfforts(spec.Efforts)
+			target.DefaultEffort = ResolveLocalDefaultEffort(spec.Efforts, spec.DefaultEffort)
+			break
+		}
+	}
+	return target, prefixWarmupFingerprintFor(version, target)
+}
+
+func (l *Library) kitPrefixWarmupTargetAndFPLocked(
+	key string,
+	observed runtimeObservation,
+	window uint64,
+	version string,
+) (PrefixWarmupTarget, prefixWarmupFingerprint) {
+	target := PrefixWarmupTarget{
+		ModelID: key, PiModel: observed.piModel, Plan: observed.warmup, EngineFamily: observed.engineFamily,
+		Engine: observed.engineFamily, WarmupMode: PrefixWarmupModeStrataPin,
+		EndpointBaseURL: observed.baseURL,
+		ContextTokens:   window,
+		BeginIdleStep: func(stepParentCtx, waitCtx context.Context) (context.Context, func() bool, func(), error) {
+			return l.beginIdleWarmupStep(stepParentCtx, waitCtx, key)
+		},
+	}
+	fp := prefixWarmupFingerprintFor(version, target)
+	fp.InstanceID = observed.instanceID
+	return target, fp
+}
+
+// key is a local library ID or a fully qualified remote selector. Two servers
+// may serve the same library ID with unrelated idle leases and cache state.
+func (l *Library) schedulePrefixWarmupLocked(key string, observed runtimeObservation, window uint64, version string) {
+	l.schedulePrefixWarmupWithOptsLocked(key, observed, window, version, false, nil)
+}
+
+func (l *Library) schedulePrefixWarmupWithOptsLocked(
+	key string,
+	observed runtimeObservation,
+	window uint64,
+	version string,
+	verifyLive bool,
+	retryTargets map[string]prefixWarmupFingerprint,
+) {
+	if l.warmupPrefix == nil || l.closed || l.stoppingCount > 0 {
+		return
+	}
+	if observed.warmup == nil {
+		if retryTargets == nil {
+			_, cancels := l.cancelPrefixWarmupLocked(key)
+			if len(cancels) > 0 {
+				l.wg.Add(1)
+				go func() {
+					defer l.wg.Done()
+					invokeHookSafely("local_models.prefix_warmup_remote_cancel_panic", key, func() {
+						invokeCancelFuncs(cancels)
+					})
+				}()
+			}
+		}
+		return
+	}
+	target, fp := l.kitPrefixWarmupTargetAndFPLocked(key, observed, window, version)
+	launch, repInv, repCancels := l.preparePrefixWarmupLaunchLocked(target, fp, l.warmupPrefix, l.stopGen, verifyLive, retryTargets)
+	if launch == nil {
+		if len(repCancels) > 0 || len(repInv) > 0 {
+			l.wg.Add(1)
+			go func() {
+				defer l.wg.Done()
+				invokeHookSafely("local_models.prefix_warmup_remote_cancel_panic", key, func() {
+					invokeCancelFuncs(repCancels)
+				})
+				invokeHookSafely("local_models.prefix_warmup_remote_invalidation_panic", key, func() {
+					l.notifyPrefixWarmupInvalidatedModels(repInv)
+				})
+			}()
+		}
+		return
+	}
+	item := *launch
+	go func() {
+		invokeHookSafely("local_models.prefix_warmup_remote_cancel_panic", key, func() {
+			invokeCancelFuncs(repCancels)
+		})
+		invokeHookSafely("local_models.prefix_warmup_remote_invalidation_panic", key, func() {
+			l.notifyPrefixWarmupInvalidatedModels(repInv)
+		})
+		l.runPrefixWarmup(item.ctx, item.active, item.waitFor, item.target, item.fp, item.runner, item.expectedStopGen, item.verifyLive)
+	}()
+}
+
+func (l *Library) preparePrefixWarmupLaunchLocked(
+	target PrefixWarmupTarget,
+	fp prefixWarmupFingerprint,
+	runner func(context.Context, PrefixWarmupTarget) (bool, error),
+	expectedStopGen uint64,
+	verifyLive bool,
+	retryTargets map[string]prefixWarmupFingerprint,
+) (*preparedPrefixWarmupLaunch, []string, []context.CancelFunc) {
+	if runner == nil || l.closed || l.ctx.Err() != nil || l.stoppingCount > 0 || l.stopGen != expectedStopGen {
+		return nil, nil, nil
+	}
+	key := target.ModelID
+	maxRetries := l.prefixWarmupRetryLimit()
+	if retryTargets != nil {
+		wantFP, ok := retryTargets[key]
+		if !ok || wantFP != fp {
+			return nil, nil, nil
+		}
+		retry, ok := l.prefixWarmupRetries[key]
+		if !ok || retry.fp != wantFP || retry.stopGen != expectedStopGen || retry.attempts > maxRetries {
+			return nil, nil, nil
+		}
+	}
+	if !l.canLaunchPrefixWarmupLocked(key, fp, verifyLive) {
+		if retryTargets != nil {
+			if retry, hasRetry := l.prefixWarmupRetries[key]; hasRetry && retry.fp == fp && l.shouldPreserveAwaitingIdleLocked(key, retry) {
+				retry.awaitingIdle = true
+				l.prefixWarmupRetries[key] = retry
+			}
+		}
+		return nil, nil, nil
+	}
+	if warmed, ok := l.prefixWarmed[key]; ok && warmed == fp {
+		return nil, nil, nil
+	}
+	if active := l.prefixWarmups[key]; active != nil && active.fp == fp {
+		return nil, nil, nil
+	}
+	now := l.now()
+	if target.WarmupMode == PrefixWarmupModeOMLXPrefill {
+		if act := l.activity[key]; act != nil && act.activeLeases > 0 {
+			l.deferOMLXPrefixWarmupUntilIdleLocked(key, fp, expectedStopGen, now, true)
+			return nil, nil, nil
+		}
+	}
+	if retry, ok := l.prefixWarmupRetries[key]; ok {
+		if retry.fp != fp {
+			l.clearPrefixWarmupRetryLocked(key)
+		} else {
+			if retry.attempts > maxRetries || now.Before(retry.nextRetryAt) {
+				return nil, nil, nil
+			}
+			if retry.timer != nil || retry.awaitingIdle {
+				if retry.timer != nil {
+					retry.timer.Stop()
+					retry.timer = nil
+				}
+				retry.awaitingIdle = false
+				l.prefixWarmupRetries[key] = retry
+			}
+		}
+	}
+	var (
+		replaced        []string
+		replacedCancels []context.CancelFunc
+	)
+	if _, ok := l.prefixWarmed[key]; ok || l.prefixWarmups[key] != nil {
+		replaced, replacedCancels = l.cancelPrefixWarmupLocked(key)
+	}
+	parentCtx := l.launchCtx
+	if parentCtx == nil || IsRemoteKitModel(key) {
+		parentCtx = l.ctx
+	}
+	warmupCtx, cancel := context.WithCancel(parentCtx)
+	done := make(chan struct{})
+	active := &activePrefixWarmup{fp: fp, cancel: cancel, done: done}
+	if l.prefixWarmupInFlight == nil {
+		l.prefixWarmupInFlight = make(map[string][]<-chan struct{})
+	}
+	live := l.prefixWarmupInFlight[key][:0]
+	for _, ch := range l.prefixWarmupInFlight[key] {
+		select {
+		case <-ch:
+		default:
+			live = append(live, ch)
+		}
+	}
+	waitFor := append([]<-chan struct{}(nil), live...)
+	l.prefixWarmupInFlight[key] = append(live, done)
+	l.prefixWarmups[key] = active
+	l.wg.Add(1)
+	return &preparedPrefixWarmupLaunch{
+		runner:          runner,
+		ctx:             warmupCtx,
+		active:          active,
+		waitFor:         waitFor,
+		target:          target,
+		fp:              fp,
+		expectedStopGen: expectedStopGen,
+		verifyLive:      verifyLive,
+	}, replaced, replacedCancels
+}
 func (l *Library) canExecutePrefixWarmup(
 	ctx context.Context,
 	active *activePrefixWarmup,
@@ -934,7 +864,6 @@ func (l *Library) runPrefixWarmup(
 	active *activePrefixWarmup,
 	waitFor []<-chan struct{},
 	target PrefixWarmupTarget,
-	auth prefixWarmupAuthSource,
 	fp prefixWarmupFingerprint,
 	runner func(ctx context.Context, target PrefixWarmupTarget) (bool, error),
 	expectedStopGen uint64,
@@ -958,18 +887,6 @@ func (l *Library) runPrefixWarmup(
 		case <-ctx.Done():
 			return
 		}
-	}
-	if !l.canExecutePrefixWarmup(ctx, active, target, fp, expectedStopGen, verifyLive) {
-		return
-	}
-	if target.EndpointAPIKey == "" {
-		target.EndpointAPIKey = resolveWarmupEndpointAPIKey(
-			auth.toolStateDir,
-			target.ModelID,
-			target.EndpointBaseURL,
-			auth.specBaseURL,
-			auth.specAPIKeyFile,
-		)
 	}
 	if !l.canExecutePrefixWarmup(ctx, active, target, fp, expectedStopGen, verifyLive) {
 		return
@@ -1095,12 +1012,22 @@ func (l *Library) recordPrefixWarmupFailureLocked(modelID string, fp prefixWarmu
 
 func (l *Library) triggerPrefixWarmupRetry(modelID string, fp prefixWarmupFingerprint, expectedStopGen uint64) {
 	l.mu.Lock()
-	if l.closed || l.ctx.Err() != nil || l.stoppingCount > 0 || l.stopGen != expectedStopGen || l.current == nil || !l.current.Available {
+	if l.closed || l.ctx.Err() != nil || l.stoppingCount > 0 || l.stopGen != expectedStopGen {
 		l.mu.Unlock()
 		return
 	}
 	retry, ok := l.prefixWarmupRetries[modelID]
 	if !ok || retry.fp != fp || retry.attempts > l.prefixWarmupRetryLimit() || l.now().Before(retry.nextRetryAt) {
+		l.mu.Unlock()
+		return
+	}
+	// Independent Kit loads are absent from the on-device snapshot.
+	if IsRemoteKitModel(modelID) {
+		if l.canLaunchPrefixWarmupLocked(modelID, fp, true) {
+			if load := l.remote[modelID]; load != nil && load.spec.kit != nil && isRemoteKitOriginAllowedByAirgap(load.spec.kit.origin) {
+				l.schedulePrefixWarmupWithOptsLocked(modelID, load.spec.runtime, load.spec.ContextTokens, "", true, map[string]prefixWarmupFingerprint{modelID: fp})
+			}
+		}
 		l.mu.Unlock()
 		return
 	}
@@ -1287,6 +1214,13 @@ func (l *Library) takeIdleDeferredPrefixWarmupRetryLocked(modelID string, now ti
 	return retry.fp, true
 }
 
+func (l *Library) notifyBeforeModelTeardown() {
+	if l == nil || l.beforeModelTeardown == nil {
+		return
+	}
+	l.beforeModelTeardown()
+}
+
 func (l *Library) notifyPrefixWarmupInvalidated(piModel string) {
 	if l != nil && l.onPrefixWarmupInvalidated != nil {
 		l.onPrefixWarmupInvalidated(piModel)
@@ -1440,47 +1374,6 @@ func (l *Library) stopAllPrefixWarmupsLocked() []context.CancelFunc {
 	return cancels
 }
 
-// PolyStrataWarmupEndpoint returns the loopback endpoint and API key for a loaded PolyStrata model.
-func (l *Library) PolyStrataWarmupEndpoint(model string) (baseURL, apiKey string, ok bool) {
-	if l == nil || strings.TrimSpace(model) == "" {
-		return "", "", false
-	}
-	l.mu.Lock()
-	var modelID, endpointURL, specBaseURL, specAPIKeyFile string
-	if l.current != nil && l.current.Available {
-		for i := range l.current.Models {
-			m := &l.current.Models[i]
-			if m.State != "loaded" || !isPolyStrataEngine(m.Engine) {
-				continue
-			}
-			if !sameLocalPiModel(m.PiModel, model) && !strings.EqualFold(strings.TrimSpace(m.ID), strings.TrimSpace(model)) {
-				continue
-			}
-			if m.Endpoint == nil || strings.TrimSpace(m.Endpoint.BaseURL) == "" {
-				continue
-			}
-			modelID, endpointURL = m.ID, m.Endpoint.BaseURL
-			for j := range l.specs {
-				if sameLocalPiModel(l.specs[j].PiModel, m.PiModel) {
-					specBaseURL, specAPIKeyFile = l.specs[j].BaseURL, l.specs[j].APIKeyFile
-					break
-				}
-			}
-			break
-		}
-	}
-	l.mu.Unlock()
-	if endpointURL == "" {
-		return "", "", false
-	}
-	toolStateDir := ""
-	if tool := l.currentTool(); tool != nil {
-		toolStateDir = tool.StateDirectory
-	}
-	apiKey = resolveWarmupEndpointAPIKey(toolStateDir, modelID, endpointURL, specBaseURL, specAPIKeyFile)
-	return endpointURL, apiKey, true
-}
-
 // HostRAMBytes returns the latest reported host total RAM in bytes.
 func (l *Library) HostRAMBytes() uint64 {
 	if l == nil {
@@ -1492,10 +1385,4 @@ func (l *Library) HostRAMBytes() uint64 {
 		return 0
 	}
 	return l.current.Host.RamTotalBytes
-}
-
-func (l *Library) notifyBeforeModelTeardown() {
-	if l != nil && l.beforeModelTeardown != nil {
-		l.beforeModelTeardown()
-	}
 }

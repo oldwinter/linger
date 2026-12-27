@@ -137,6 +137,12 @@ func (p *piProcess) answerDialog(frame []byte) {
 		}
 		return
 	}
+	if request.Method == "setStatus" && request.StatusKey == piOMLXRequestStatusKey {
+		if turn := p.boundTurn(); turn != nil {
+			turn.observeOMLXRequest(request.StatusText)
+		}
+		return
+	}
 	switch request.Method {
 	case "select", "confirm", "input", "editor":
 	default:
@@ -212,28 +218,34 @@ func (t *piTurn) review(payload string) piVerdict {
 		return piVerdict{Allow: true}
 	}
 	var call struct {
-		ToolCallID string         `json:"toolCallId"`
-		ToolName   string         `json:"toolName"`
-		Input      map[string]any `json:"input"`
+		ToolCallID string          `json:"toolCallId"`
+		ToolName   string          `json:"toolName"`
+		Input      json.RawMessage `json:"input"`
 	}
 	if json.Unmarshal([]byte(payload), &call) != nil || call.ToolName == "" {
 		return piVerdict{Message: "The tool call could not be read for permission review"}
 	}
-	if t.runCommunicationBridgeActive && isQualifiedRunCommunicationTool(call.ToolName) {
+	var input map[string]any
+	if len(bytes.TrimSpace(call.Input)) > 0 {
+		if json.Unmarshal(call.Input, &input) != nil {
+			return piVerdict{Message: "The tool call could not be read for permission review"}
+		}
+	}
+	if shouldAutoAllowActiveRunCommunicationToolCall(t.runCommunicationBridgeActive, t.reviewer, call.ToolName, call.Input) {
 		// The bridge performs the only permission review for its exact MCP
 		// names, preserving its denied latch and typed receipt.
 		return piVerdict{Allow: true}
 	}
 	if call.ToolName == "write" || call.ToolName == "edit" {
 		if t.reviewer.PolicyMode() != permission.PolicyModeReadOnlySweep &&
-			piWorkspaceFileMutationAllowed(call.Input, t.dir, t.sharedTaskLink) {
+			piWorkspaceFileMutationAllowed(input, t.dir, t.sharedTaskLink) {
 			return piVerdict{Allow: true}
 		}
 		reviewToolName := "Write"
 		if call.ToolName == "edit" {
 			reviewToolName = "Edit"
 		}
-		prepared := prepareToolReview("pi", acpUpdate{}, reviewToolName, false, call.Input, t.dir, t.reviewer, nil)
+		prepared := prepareToolReview("pi", acpUpdate{}, reviewToolName, false, input, t.dir, t.reviewer, nil)
 		verdict := t.reviewer.Review(t.runCtx, prepared.request)
 		if verdict.Decision != permission.Allow {
 			t.recordDeniedCall(call.ToolCallID, call.ToolName)
@@ -241,7 +253,7 @@ func (t *piTurn) review(payload string) piVerdict {
 		return piVerdict{Allow: verdict.Decision == permission.Allow, Message: verdict.Message}
 	}
 	isCommand := call.ToolName == "bash" || call.ToolName == "powershell"
-	prepared := prepareToolReview("pi", acpUpdate{}, call.ToolName, isCommand, call.Input, t.dir, t.reviewer, nil)
+	prepared := prepareToolReview("pi", acpUpdate{}, call.ToolName, isCommand, input, t.dir, t.reviewer, nil)
 	if prepared.localDeny {
 		t.recordDeniedCall(call.ToolCallID, call.ToolName)
 		return piVerdict{Allow: false, Message: prepared.denyMsg}

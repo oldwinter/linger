@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -2865,12 +2864,14 @@ func TestPostTransitionReconciliationSkipsUnloadedPeerModel(t *testing.T) {
 			targetLoaded["engine"] = "polystrata"
 			targetLoaded["concurrency"] = 1
 			targetLoaded["endpoint"] = map[string]any{"base_url": "http://127.0.0.1:18831/v1", "gateway_model": "localmodels-library/" + targetID}
+			withWarmup(targetLoaded)
 
 			peerLoaded := model(peerID, "loaded")
 			peerLoaded["pi_model"] = peerPi
 			peerLoaded["engine"] = "polystrata"
 			peerLoaded["concurrency"] = 1
 			peerLoaded["endpoint"] = map[string]any{"base_url": "http://127.0.0.1:18832/v1", "gateway_model": "localmodels-library/" + peerID}
+			withWarmup(peerLoaded)
 
 			fake.write("status.json", status(targetLoaded, peerLoaded))
 
@@ -2881,6 +2882,8 @@ func TestPostTransitionReconciliationSkipsUnloadedPeerModel(t *testing.T) {
 			targetAfter["concurrency"] = 1
 			targetAfter["endpoint"] = map[string]any{"base_url": "http://127.0.0.1:18833/v1", "gateway_model": "localmodels-library/" + targetID}
 			targetAfter["engine_update"] = map[string]any{"available": false, "upgradeable": false}
+			withWarmup(targetAfter)
+			targetAfter["instance_id"] = strings.Repeat("b", 32)
 
 			peerIdle := model(peerID, "idle")
 			peerIdle["pi_model"] = peerPi
@@ -3350,39 +3353,31 @@ func TestPostUpgradeAndPostReloadPublishLiveServingSlotsBeforeLeaseRelease(t *te
 				modelID = "m1-live-slots"
 				piModel = "local/m1-live-slots"
 			)
-			var servingSlots atomic.Int64
-			servingSlots.Store(4)
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				slots := servingSlots.Load()
-				w.Header().Set("Content-Type", "application/json")
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"status": "ok",
-					"concurrency": map[string]any{
-						"serving": slots,
-					},
-					"total_slots": slots,
-				})
-			}))
-			defer server.Close()
-
 			fake := newFakeTool(t)
 			writeEngineUpgradeCapableKit(t, fake)
+			fake.serveRuntime(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusServiceUnavailable)
+			})
 
 			beforeRow := modelWithEngineUpdate(modelID, "loaded", true, "")
 			beforeRow["pi_model"] = piModel
 			beforeRow["engine"] = "polystrata"
 			beforeRow["concurrency"] = 4
-			beforeRow["endpoint"] = map[string]any{"base_url": server.URL + "/v1", "gateway_model": "localmodels-library/" + modelID}
+			beforeRow["endpoint"] = map[string]any{"base_url": "http://127.0.0.1:18844/v1", "gateway_model": "localmodels-library/" + modelID}
+			servingFixture(beforeRow)
 			fake.write("status.json", status(beforeRow))
 
 			// StatusAfter deliberately still advertises raw configured
-			// concurrency=4 while the live PolyStrata server serves 1 slot.
+			// concurrency=4 while carrying a pending Kit probe_key that
+			// reconcileProbes must clamp to 1 slot BEFORE leases reopen.
 			afterRow := model(modelID, "loaded")
 			afterRow["pi_model"] = piModel
 			afterRow["engine"] = "polystrata"
 			afterRow["concurrency"] = 4
-			afterRow["endpoint"] = map[string]any{"base_url": server.URL + "/v1", "gateway_model": "localmodels-library/" + modelID}
+			afterRow["endpoint"] = map[string]any{"base_url": "http://127.0.0.1:18844/v1", "gateway_model": "localmodels-library/" + modelID}
 			afterRow["engine_update"] = map[string]any{"available": false, "upgradeable": false}
+			servingFixture(afterRow)["probe_key"] = strings.Repeat("d", 64)
+			afterRow["instance_id"] = strings.Repeat("c", 32)
 			afterStatus, _ := json.Marshal(status(afterRow))
 
 			gate := filepath.Join(fake.state, "slots-gate")
@@ -3411,13 +3406,12 @@ func TestPostUpgradeAndPostReloadPublishLiveServingSlotsBeforeLeaseRelease(t *te
 
 			record := &recorder{}
 			lib := New(Options{
-				Tool:                &fake.tool,
-				Environment:         map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PATH": os.Getenv("PATH")},
-				JobDirectory:        filepath.Join(t.TempDir(), "jobs"),
-				ProbeCacheDirectory: filepath.Join(t.TempDir(), "probe-cache"),
-				Publish:             record.publish,
-				RuntimeChanged:      record.runtimeChanged,
-				ProgressInterval:    10 * time.Millisecond,
+				Tool:             &fake.tool,
+				Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PATH": os.Getenv("PATH")},
+				JobDirectory:     filepath.Join(t.TempDir(), "jobs"),
+				Publish:          record.publish,
+				RuntimeChanged:   record.runtimeChanged,
+				ProgressInterval: 10 * time.Millisecond,
 			})
 			t.Cleanup(lib.Close)
 
@@ -3448,10 +3442,6 @@ func TestPostUpgradeAndPostReloadPublishLiveServingSlotsBeforeLeaseRelease(t *te
 					return lib.HasPendingUnload() && len(callsWithPrefix(fake, "load ")) == 1
 				})
 			}
-
-			// Switch live PolyStrata server from 4 slots to 1 slot before the
-			// transition finishes.
-			servingSlots.Store(1)
 
 			// Spin on AcquireUseChecked concurrently so we verify the VERY FIRST
 			// lease granted after the transition observes Concurrency == 1 (never 4).
@@ -5362,6 +5352,18 @@ func TestPrefixWarmupInvalidationPanicUnlinksAbortedInFlightDoneChannels(t *test
 
 	lib.mu.Lock()
 	lib.current = snap
+	lib.runtimeByModel = make(map[string]runtimeObservation, 3)
+	for _, m := range snap.Models {
+		if m.State == "loaded" && m.Endpoint != nil {
+			lib.runtimeByModel[m.ID] = runtimeObservation{
+				modelID:    m.ID,
+				instanceID: testLoadID,
+				piModel:    m.PiModel,
+				baseURL:    m.Endpoint.BaseURL,
+				warmup:     &PrefixWarmupPlan{Steps: []PrefixWarmupStep{{}}},
+			}
+		}
+	}
 	stopGen := lib.stopGen
 	lib.mu.Unlock()
 
@@ -5397,38 +5399,37 @@ func TestPrefixWarmupInvalidationPanicUnlinksAbortedInFlightDoneChannels(t *test
 }
 
 func TestDeferredEngineUpgradePreservedThroughConcurrencyProbeCompletion(t *testing.T) {
-	newProbeServer := func(t *testing.T) (srv *httptest.Server, entered <-chan struct{}, release func()) {
+	wireCapacityProbe := func(t *testing.T, fake *fakeTool, modelID string, doneStatus []byte) (entered <-chan struct{}, release func()) {
 		t.Helper()
 		probeEntered := make(chan struct{}, 1)
 		probeGate := make(chan struct{})
 		var releaseOnce sync.Once
 		release = func() { releaseOnce.Do(func() { close(probeGate) }) }
-
-		srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path == "/v1/models" {
-				select {
-				case probeEntered <- struct{}{}:
-				default:
-				}
-				select {
-				case <-probeGate:
-				case <-r.Context().Done():
-					return
-				}
-				w.Header().Set("Content-Type", "application/json")
-				_, _ = w.Write([]byte(`{"data":[]}`))
-				return
-			}
-			if r.URL.Path == "/v1/chat/completions" {
-				w.Header().Set("Content-Type", "application/json")
-				_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"OK"}}],"usage":{"prompt_tokens":16,"completion_tokens":1}}`))
-				return
-			}
-			http.NotFound(w, r)
-		}))
-		t.Cleanup(srv.Close)
 		t.Cleanup(release)
-		return srv, probeEntered, release
+
+		fake.serveRuntime(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/v1/runtimes/"+modelID+"/capacity" {
+				http.NotFound(w, r)
+				return
+			}
+			select {
+			case probeEntered <- struct{}{}:
+			default:
+			}
+			select {
+			case <-probeGate:
+			case <-r.Context().Done():
+				return
+			}
+			fake.write("status.json", json.RawMessage(doneStatus))
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"model_id":    modelID,
+				"instance_id": testLoadID,
+				"probe_usage": [][2]int{{12, 3}},
+			})
+		})
+		return probeEntered, release
 	}
 
 	t.Run("after_load_reservation_releases_into_active_concurrency_probe", func(t *testing.T) {
@@ -5436,8 +5437,6 @@ func TestDeferredEngineUpgradePreservedThroughConcurrencyProbeCompletion(t *test
 			modelID = "m1-probe-after-load-res-upgrade"
 			piModel = "local/m1-probe-after-load-res-upgrade"
 		)
-		srv, probeEntered, releaseProbe := newProbeServer(t)
-
 		fake := newFakeTool(t)
 		writeEngineUpgradeCapableKit(t, fake)
 
@@ -5452,17 +5451,29 @@ func TestDeferredEngineUpgradePreservedThroughConcurrencyProbeCompletion(t *test
 		probedRow["engine"] = "llama.cpp"
 		probedRow["concurrency"] = 2
 		probedRow["endpoint"] = map[string]any{
-			"base_url":      srv.URL + "/v1",
+			"base_url":      "http://127.0.0.1:18851/v1",
 			"gateway_model": piModel,
 		}
+		probedDoneRow := modelWithEngineUpdate(modelID, "loaded", true, "")
+		probedDoneRow["pi_model"] = piModel
+		probedDoneRow["engine"] = "llama.cpp"
+		probedDoneRow["concurrency"] = 2
+		probedDoneRow["endpoint"] = map[string]any{
+			"base_url":      "http://127.0.0.1:18851/v1",
+			"gateway_model": piModel,
+		}
+		servingFixture(probedDoneRow)
+		probedDoneStatus, _ := json.Marshal(status(probedDoneRow))
+		servingFixture(probedRow)["probe_key"] = strings.Repeat("d", 64)
 		probedStatus, _ := json.Marshal(status(probedRow))
+		probeEntered, releaseProbe := wireCapacityProbe(t, fake, modelID, probedDoneStatus)
 
 		afterRow := model(modelID, "loaded")
 		afterRow["pi_model"] = piModel
 		afterRow["engine"] = "llama.cpp"
 		afterRow["concurrency"] = 2
 		afterRow["endpoint"] = map[string]any{
-			"base_url":      srv.URL + "/v1",
+			"base_url":      "http://127.0.0.1:18851/v1",
 			"gateway_model": piModel,
 		}
 		afterRow["engine_update"] = map[string]any{"available": false, "upgradeable": false}
@@ -5500,17 +5511,13 @@ func TestDeferredEngineUpgradePreservedThroughConcurrencyProbeCompletion(t *test
 
 		record := &recorder{}
 		lib := New(Options{
-			Tool:                &fake.tool,
-			Environment:         map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PATH": os.Getenv("PATH")},
-			JobDirectory:        filepath.Join(t.TempDir(), "jobs"),
-			ProbeCacheDirectory: t.TempDir(),
-			Publish:             record.publish,
-			RuntimeChanged:      record.runtimeChanged,
-			ProgressInterval:    10 * time.Millisecond,
+			Tool:             &fake.tool,
+			Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PATH": os.Getenv("PATH")},
+			JobDirectory:     filepath.Join(t.TempDir(), "jobs"),
+			Publish:          record.publish,
+			RuntimeChanged:   record.runtimeChanged,
+			ProgressInterval: 10 * time.Millisecond,
 		})
-		lib.prober.cfg.promptWords = 16
-		lib.prober.cfg.readinessPollInterval = time.Millisecond
-		lib.prober.cfg.noiseAllowance = 500 * time.Millisecond
 		t.Cleanup(lib.Close)
 
 		lib.Refresh(t.Context())
@@ -5611,8 +5618,6 @@ func TestDeferredEngineUpgradePreservedThroughConcurrencyProbeCompletion(t *test
 			modelID = "m1-probe-direct-lease-upgrade"
 			piModel = "local/m1-probe-direct-lease-upgrade"
 		)
-		srv, probeEntered, releaseProbe := newProbeServer(t)
-
 		fake := newFakeTool(t)
 		writeEngineUpgradeCapableKit(t, fake)
 
@@ -5627,16 +5632,28 @@ func TestDeferredEngineUpgradePreservedThroughConcurrencyProbeCompletion(t *test
 		probedRow["engine"] = "llama.cpp"
 		probedRow["concurrency"] = 2
 		probedRow["endpoint"] = map[string]any{
-			"base_url":      srv.URL + "/v1",
+			"base_url":      "http://127.0.0.1:18852/v1",
 			"gateway_model": piModel,
 		}
+		probedDoneRow := modelWithEngineUpdate(modelID, "loaded", true, "")
+		probedDoneRow["pi_model"] = piModel
+		probedDoneRow["engine"] = "llama.cpp"
+		probedDoneRow["concurrency"] = 2
+		probedDoneRow["endpoint"] = map[string]any{
+			"base_url":      "http://127.0.0.1:18852/v1",
+			"gateway_model": piModel,
+		}
+		servingFixture(probedDoneRow)
+		probedDoneStatus, _ := json.Marshal(status(probedDoneRow))
+		servingFixture(probedRow)["probe_key"] = strings.Repeat("d", 64)
+		probeEntered, releaseProbe := wireCapacityProbe(t, fake, modelID, probedDoneStatus)
 
 		afterRow := model(modelID, "loaded")
 		afterRow["pi_model"] = piModel
 		afterRow["engine"] = "llama.cpp"
 		afterRow["concurrency"] = 2
 		afterRow["endpoint"] = map[string]any{
-			"base_url":      srv.URL + "/v1",
+			"base_url":      "http://127.0.0.1:18852/v1",
 			"gateway_model": piModel,
 		}
 		afterRow["engine_update"] = map[string]any{"available": false, "upgradeable": false}
@@ -5660,17 +5677,13 @@ func TestDeferredEngineUpgradePreservedThroughConcurrencyProbeCompletion(t *test
 
 		record := &recorder{}
 		lib := New(Options{
-			Tool:                &fake.tool,
-			Environment:         map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PATH": os.Getenv("PATH")},
-			JobDirectory:        filepath.Join(t.TempDir(), "jobs"),
-			ProbeCacheDirectory: t.TempDir(),
-			Publish:             record.publish,
-			RuntimeChanged:      record.runtimeChanged,
-			ProgressInterval:    10 * time.Millisecond,
+			Tool:             &fake.tool,
+			Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PATH": os.Getenv("PATH")},
+			JobDirectory:     filepath.Join(t.TempDir(), "jobs"),
+			Publish:          record.publish,
+			RuntimeChanged:   record.runtimeChanged,
+			ProgressInterval: 10 * time.Millisecond,
 		})
-		lib.prober.cfg.promptWords = 16
-		lib.prober.cfg.readinessPollInterval = time.Millisecond
-		lib.prober.cfg.noiseAllowance = 500 * time.Millisecond
 		t.Cleanup(lib.Close)
 
 		lib.Refresh(t.Context())

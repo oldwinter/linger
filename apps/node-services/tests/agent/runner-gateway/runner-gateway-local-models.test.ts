@@ -231,11 +231,13 @@ describe("Runner Gateway local models", () => {
     "quota_limit_metadata",
     "local_models_forward_compat",
     "local_speech_forward_compat",
+    "remote_audio_metadata",
     "windows_git_bash",
     "local_models_kit_update",
     "local_models_kit_current_engines",
     "local_models_kit_auto_update",
     "local_models_engine_upgrade",
+    "local_models_inactive",
     "byok_concurrency",
     "byok_display_name",
     "local_gateway_v1",
@@ -255,6 +257,7 @@ describe("Runner Gateway local models", () => {
     "dsh_extensions",
     "model_response_truncation",
     "system_telemetry_pinned_source",
+    "runtime_catalog_diagnostic_codes",
     "runtime_diagnostics_pending",
   ] as const;
 

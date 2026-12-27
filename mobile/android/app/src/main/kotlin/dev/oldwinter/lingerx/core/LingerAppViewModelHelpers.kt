@@ -39,8 +39,13 @@ internal fun LingerAppViewModel.applyHelpersSnapshotElement(el: JsonElement?) {
 internal fun LingerAppViewModel.routeDeepLinkUri(uri: String) {
     when (val dest = DeepLinkRoutes.resolve(uri)) {
         is DeepLinkDestination.Pair -> requestExternalPairConfirmation(uri)
+        is DeepLinkDestination.Rooms -> selectTab(RootTab.ROOMS)
         is DeepLinkDestination.Room -> openRoom(dest.roomId)
-        is DeepLinkDestination.Approvals -> setRoute(AppRoute.Main(RootTab.LIVE))
+        is DeepLinkDestination.Approvals -> openApprovalsTab(
+            decisionId = DeepLinkRoutes.extractApprovalDecisionId(uri),
+            roomId = DeepLinkRoutes.extractQueryParams(uri, "room_id")
+                .firstOrNull(NotificationActionPolicy::isValidEntityId),
+        )
         is DeepLinkDestination.Helpers -> openHelpers()
         is DeepLinkDestination.Helper -> openHelperDetail(dest.helperId)
         DeepLinkDestination.None -> Unit

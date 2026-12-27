@@ -665,6 +665,9 @@ describe("offline capabilities search", () => {
       ["\u67e5\u770b\u786c\u4ef6\u52a0\u901f\u8bbe\u7f6e", "models accel get"],
       ["\u5217\u51fa\u8fdc\u7a0b\u673a\u5668", "computer hc machines"],
       ["\u5217\u51fa\u5916\u90e8\u63d0\u95ee\u8005", "channel askers list"],
+      ["\u6bcf\u65e5\u7b80\u62a5", "brief today"],
+      ["\u623f\u95f4\u901f\u89c8", "room catchup"],
+      ["\u6280\u80fd\u81ea\u68c0", "skills preflight"],
     ];
     for (const [query, expectedCommand] of zhQueries) {
       const res = await runOffline(["capabilities", "search", query, "--json"]);

@@ -63,7 +63,7 @@ func (d *Daemon) networkUnavailableModelInvoke(ctx context.Context, invokeID, ru
 // connection; a Runtime whose endpoints are unknown falls back to the route.
 func (d *Daemon) modelNetworkUnavailable(ctx context.Context, runtimeType, model string) bool {
 	if runtimeType == "pi" && model != "" {
-		if localmodels.IsLocalRuntimeModel(model) {
+		if localmodels.IsLocalRuntimeModel(model) && !localmodels.IsRemoteKitModel(model) {
 			return false
 		}
 		if localmodels.IsByokRuntimeModel(model) {
@@ -104,10 +104,11 @@ func (d *Daemon) routeAvailable(ctx context.Context) bool {
 }
 
 func (d *Daemon) modelEndpointReachable(ctx context.Context, endpoint *url.URL) bool {
-	overrides := computerconfig.RuntimeProxyEnvironment()
+	overrides := computerconfig.ResolveHealthyRuntimeProxyEnvironment(ctx)
 	cfg := httpproxy.FromEnvironment()
 	cfg.HTTPSProxy = cmp.Or(overrides["HTTPS_PROXY"], cfg.HTTPSProxy)
 	cfg.HTTPProxy = cmp.Or(overrides["HTTP_PROXY"], cfg.HTTPProxy)
+	cfg.NoProxy = cmp.Or(overrides["NO_PROXY"], cfg.NoProxy)
 	proxy, _ := cfg.ProxyFunc()(endpoint)
 	if proxy == nil || proxy.Hostname() == "" {
 		return d.dial(ctx, "tcp", endpointAddress(endpoint)) == nil

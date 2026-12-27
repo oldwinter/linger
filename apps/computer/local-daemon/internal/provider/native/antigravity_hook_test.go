@@ -27,6 +27,7 @@ import (
 )
 
 func TestAntigravityHookEndpointWritesHooksConfigAndRoutesBySession(t *testing.T) {
+	t.Parallel()
 	if AntigravityHookTimeout != 15*time.Second {
 		t.Fatalf("AntigravityHookTimeout = %v, want 15s", AntigravityHookTimeout)
 	}
@@ -319,6 +320,7 @@ func TestAntigravitySharedHookEndpointCloseCleansTempDir(t *testing.T) {
 }
 
 func TestAntigravityHookEndpointCanonicalizesDir(t *testing.T) {
+	t.Parallel()
 	ep, err := newAntigravityHookEndpoint("/bin/daemon", "")
 	if err != nil {
 		t.Fatal(err)
@@ -335,6 +337,7 @@ func TestAntigravityHookEndpointCanonicalizesDir(t *testing.T) {
 }
 
 func TestAntigravityHookCommandForOS(t *testing.T) {
+	t.Parallel()
 	const endpointURL = "http://127.0.0.1:54321/antigravity-hook/0123456789abcdef"
 
 	winStandard := antigravityHookCommandForOS("windows", `C:\Program Files\Linger\linger-computer-daemon.exe`, endpointURL)
@@ -427,6 +430,7 @@ func TestAntigravityHookEndpointUsesOperationTempBaseAndCleansUp(t *testing.T) {
 }
 
 func TestAntigravityHookEndpointCloseJoinsRemoveRootError(t *testing.T) {
+	t.Parallel()
 	sentinel := os.ErrPermission
 	ep := &AntigravityHookEndpoint{
 		dir:        t.TempDir(),
@@ -709,6 +713,7 @@ func (w *lockedTestWriter) Write(p []byte) (int, error) {
 }
 
 func TestAntigravityTurnChildHookPolicyIsolation(t *testing.T) {
+	t.Parallel()
 	ep, err := newAntigravityHookEndpoint("/bin/daemon", "")
 	if err != nil {
 		t.Fatal(err)
@@ -953,6 +958,7 @@ func TestAntigravityHookEndpointLateChildAfterParentEndDowngradedAndFailClosed(t
 }
 
 func TestAntigravityHookEndpointMatchesWorkspaceSubdirectoryAndRejectsNestedAmbiguity(t *testing.T) {
+	t.Parallel()
 	ep, err := newAntigravityHookEndpoint("/bin/daemon", "")
 	if err != nil {
 		t.Fatal(err)
@@ -1198,6 +1204,7 @@ func TestAntigravityHookEndpointConcurrentStormRace(t *testing.T) {
 }
 
 func TestAntigravityRelativeWriteHook(t *testing.T) {
+	t.Parallel()
 	ep, err := newAntigravityHookEndpoint("daemon", "")
 	if err != nil {
 		t.Fatal(err)
@@ -1240,6 +1247,7 @@ func TestAntigravityRelativeWriteHook(t *testing.T) {
 }
 
 func TestAntigravityContextViewWrites(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	views := filepath.Join(root, "context-views")
 	dir := filepath.Join(views, "0123456789abcdef0123456789ab7910", "workspace")
@@ -1300,6 +1308,7 @@ func TestAntigravityContextViewWrites(t *testing.T) {
 }
 
 func TestAntigravityUnnamedEditPermission(t *testing.T) {
+	t.Parallel()
 	views := filepath.Join(t.TempDir(), "context-views")
 	for _, tc := range []struct{ kind, view, decision string }{
 		{"edit", "other", "deny"}, {"edit", "current", "allow"}, {"read", "other", "allow"},
@@ -1342,6 +1351,7 @@ func checkFilePermission(t *testing.T, dir string, call map[string]any, want str
 }
 
 func TestAntigravityWriteHookMetadata(t *testing.T) {
+	t.Parallel()
 	ep, err := newAntigravityHookEndpoint("daemon", "")
 	if err != nil {
 		t.Fatal(err)
@@ -1404,6 +1414,7 @@ func TestAntigravityWriteHookMetadata(t *testing.T) {
 }
 
 func TestAntigravityRelativeWriteThroughDirectoryLink(t *testing.T) {
+	t.Parallel()
 	views := filepath.Join(t.TempDir(), "context-views")
 	dir := filepath.Join(views, "a", "workspace")
 	other := filepath.Join(views, "b", "workspace")
@@ -1426,6 +1437,7 @@ func TestAntigravityRelativeWriteThroughDirectoryLink(t *testing.T) {
 }
 
 func TestAntigravityFileMatcherFailures(t *testing.T) {
+	t.Parallel()
 	const url = "http://127.0.0.1:1/unused?tool="
 	for _, tc := range []struct{ tool, input, want string }{
 		{"write_file", "{", "deny"},
@@ -1467,6 +1479,7 @@ func physicalTestDir(t *testing.T, dir string) string {
 }
 
 func TestAntigravityChildFileHooksFollowActiveProcess(t *testing.T) {
+	t.Parallel()
 	ep, err := newAntigravityHookEndpoint("daemon", "")
 	if err != nil {
 		t.Fatal(err)
@@ -1557,6 +1570,7 @@ func TestAntigravityChildWriteInheritsProcessRoute(t *testing.T) {
 }
 
 func TestAntigravityFileRequestMetadata(t *testing.T) {
+	t.Parallel()
 	ep, err := newAntigravityHookEndpoint("daemon", "")
 	if err != nil {
 		t.Fatal(err)
@@ -1630,6 +1644,7 @@ func TestAntigravityFileRequestMetadata(t *testing.T) {
 }
 
 func TestAntigravityChildDirectoryAliases(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	primary := filepath.Join(root, "Workspace")
 	sub := filepath.Join(primary, "sub")
@@ -1665,6 +1680,7 @@ func TestAntigravityChildDirectoryAliases(t *testing.T) {
 }
 
 func TestAntigravityFileLocations(t *testing.T) {
+	t.Parallel()
 	views := filepath.Join(t.TempDir(), "context-views")
 	dir := filepath.Join(views, "current", "workspace")
 	local := filepath.Join(dir, "ok")

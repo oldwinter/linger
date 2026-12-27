@@ -1,7 +1,6 @@
 package unifiedgateway
 
 import (
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
@@ -18,10 +17,10 @@ func (s *Service) buildGatewayHandler() http.Handler {
 			return
 		}
 
-		lanEffective, port, boundLANIPs, cfg, expectedKey := s.runtimeSecuritySnapshot()
+		secSnap := s.runtimeSecuritySnapshot()
 
 		// Reject DNS rebinding via unapproved Host headers.
-		if !isHostAllowed(r.Host, port, lanEffective, boundLANIPs) {
+		if !isHostAllowed(r.Host, secSnap.port, secSnap.lanEffective, secSnap.boundLANIPs) {
 			writeProtocolError(w, proto, http.StatusForbidden, "permission_error", "host_forbidden", "Forbidden Host header.")
 			s.recordBlockedMetric("metadata", "host_forbidden", "blocked", http.StatusForbidden)
 			return
@@ -30,9 +29,9 @@ func (s *Service) buildGatewayHandler() http.Handler {
 		// Determine network boundary from peer IP and listener socket boundary.
 		// Requests arriving on a LAN listener NEVER downgrade to "local".
 		listenerBoundary, _ := r.Context().Value(listenerBoundaryKey{}).(string)
-		boundary, peerOK := classifyPeer(r.RemoteAddr, lanEffective)
+		boundary, peerOK := classifyPeer(r.RemoteAddr, secSnap.lanEffective)
 		if listenerBoundary == listenerBoundaryLAN {
-			if !lanEffective {
+			if !secSnap.lanEffective {
 				peerOK = false
 			} else if peerOK {
 				boundary = listenerBoundaryLAN
@@ -57,7 +56,8 @@ func (s *Service) buildGatewayHandler() http.Handler {
 		}
 
 		// Constant-time API key authentication.
-		if !authenticate(r, boundary, cfg, expectedKey) {
+		allowed, authenticated := authenticate(r, boundary, secSnap.cfg, secSnap.key)
+		if !allowed {
 			writeProtocolError(w, proto, http.StatusUnauthorized, "authentication_error", "invalid_api_key", "Missing or invalid API key.")
 			s.recordBlockedMetric("metadata", "auth_failed", boundary, http.StatusUnauthorized)
 			return
@@ -95,7 +95,12 @@ func (s *Service) buildGatewayHandler() http.Handler {
 				writeProtocolError(w, protoOpenAIResponses, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed.")
 				return
 			}
-			s.handleResponses(w, r, boundary)
+			s.handleResponses(w, r, responsesAuthContext{
+				boundary:      boundary,
+				authenticated: authenticated,
+				keyVersion:    secSnap.keyVersion,
+				storeEpoch:    secSnap.storeEpochs.forBoundary(boundary),
+			})
 		case r.URL.Path == "/v1/messages":
 			if r.Method != http.MethodPost {
 				writeProtocolError(w, protoAnthropic, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed.")
@@ -168,15 +173,21 @@ func (s *Service) handleListModels(w http.ResponseWriter, r *http.Request, bound
 		data = append(data, openAIModelObject(m, created))
 	}
 	cw := newCountingResponseWriter(w, s.clientWriteTimeout, nil)
-	cw.Header().Set("Content-Type", "application/json")
-	cw.WriteHeader(http.StatusOK)
-	encErr := json.NewEncoder(cw).Encode(map[string]any{
+	encoded, encErr := marshalJSONResponse(map[string]any{
 		"object": "list",
 		"data":   data,
 	})
+	if encErr != nil {
+		writeProtocolError(cw, protoOpenAIChat, http.StatusInternalServerError, "api_error", "encode_failed", "Failed to encode model list response.")
+		s.recordRequestMetric(started, "models", "models", boundary, http.StatusInternalServerError, s.now().Sub(started).Milliseconds(), 0, 0, 0, cw.written, "failed")
+		return
+	}
+	cw.Header().Set("Content-Type", "application/json")
+	cw.WriteHeader(http.StatusOK)
+	_, writeErr := cw.Write(encoded)
 	status := http.StatusOK
 	state := "complete"
-	if encErr != nil || cw.writeErr != nil {
+	if writeErr != nil || cw.writeErr != nil {
 		if r.Context().Err() != nil {
 			status = 499
 			state = "cancelled"
@@ -219,12 +230,18 @@ func (s *Service) handleGetModel(w http.ResponseWriter, r *http.Request, request
 		s.recordRequestMetric(started, "models", "unexposed", boundary, http.StatusNotFound, 0, 0, 0, 0, cw.written, "failed")
 		return
 	}
+	encoded, encErr := marshalJSONResponse(openAIModelObject(model, s.now().Unix()))
+	if encErr != nil {
+		writeProtocolError(cw, protoOpenAIChat, http.StatusInternalServerError, "api_error", "encode_failed", "Failed to encode model response.")
+		s.recordRequestMetric(started, "models", model.ID, boundary, http.StatusInternalServerError, s.now().Sub(started).Milliseconds(), 0, 0, 0, cw.written, "failed")
+		return
+	}
 	cw.Header().Set("Content-Type", "application/json")
 	cw.WriteHeader(http.StatusOK)
-	encErr := json.NewEncoder(cw).Encode(openAIModelObject(model, s.now().Unix()))
+	_, writeErr := cw.Write(encoded)
 	status := http.StatusOK
 	state := "complete"
-	if encErr != nil || cw.writeErr != nil {
+	if writeErr != nil || cw.writeErr != nil {
 		if r.Context().Err() != nil {
 			status = 499
 			state = "cancelled"

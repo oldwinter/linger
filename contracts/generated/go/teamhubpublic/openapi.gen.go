@@ -3632,6 +3632,81 @@ func (e CrewUnchangedGuaranteeCode) Valid() bool {
 	}
 }
 
+// Defines values for CuaBlockedAppMatchKind.
+const (
+	CuaBlockedAppMatchKindAumid       CuaBlockedAppMatchKind = "aumid"
+	CuaBlockedAppMatchKindBundleId    CuaBlockedAppMatchKind = "bundle_id"
+	CuaBlockedAppMatchKindProcessName CuaBlockedAppMatchKind = "process_name"
+	CuaBlockedAppMatchKindWmClass     CuaBlockedAppMatchKind = "wm_class"
+)
+
+// Valid indicates whether the value is a known member of the CuaBlockedAppMatchKind enum.
+func (e CuaBlockedAppMatchKind) Valid() bool {
+	switch e {
+	case CuaBlockedAppMatchKindAumid:
+		return true
+	case CuaBlockedAppMatchKindBundleId:
+		return true
+	case CuaBlockedAppMatchKindProcessName:
+		return true
+	case CuaBlockedAppMatchKindWmClass:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CuaBlockedAppSource.
+const (
+	CuaBlockedAppSourceCustom                CuaBlockedAppSource = "custom"
+	CuaBlockedAppSourceImportedPrivacyShield CuaBlockedAppSource = "imported_privacy_shield"
+	CuaBlockedAppSourcePicker                CuaBlockedAppSource = "picker"
+	CuaBlockedAppSourcePreset                CuaBlockedAppSource = "preset"
+	CuaBlockedAppSourceSystem                CuaBlockedAppSource = "system"
+)
+
+// Valid indicates whether the value is a known member of the CuaBlockedAppSource enum.
+func (e CuaBlockedAppSource) Valid() bool {
+	switch e {
+	case CuaBlockedAppSourceCustom:
+		return true
+	case CuaBlockedAppSourceImportedPrivacyShield:
+		return true
+	case CuaBlockedAppSourcePicker:
+		return true
+	case CuaBlockedAppSourcePreset:
+		return true
+	case CuaBlockedAppSourceSystem:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CuaBlockedAppUserSource.
+const (
+	CuaBlockedAppUserSourceCustom                CuaBlockedAppUserSource = "custom"
+	CuaBlockedAppUserSourceImportedPrivacyShield CuaBlockedAppUserSource = "imported_privacy_shield"
+	CuaBlockedAppUserSourcePicker                CuaBlockedAppUserSource = "picker"
+	CuaBlockedAppUserSourcePreset                CuaBlockedAppUserSource = "preset"
+)
+
+// Valid indicates whether the value is a known member of the CuaBlockedAppUserSource enum.
+func (e CuaBlockedAppUserSource) Valid() bool {
+	switch e {
+	case CuaBlockedAppUserSourceCustom:
+		return true
+	case CuaBlockedAppUserSourceImportedPrivacyShield:
+		return true
+	case CuaBlockedAppUserSourcePicker:
+		return true
+	case CuaBlockedAppUserSourcePreset:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for CurrentIdentityServerCapabilities.
 const (
 	LocalComputerEnrollmentDaemonId CurrentIdentityServerCapabilities = "local_computer_enrollment_daemon_id"
@@ -9318,6 +9393,7 @@ func (e LocalModelsRefreshAcceptedAction) Valid() bool {
 const (
 	LocalModelsViewNotReported      LocalModelsViewUnavailableReasonCode = "NOT_REPORTED"
 	LocalModelsViewToolFailed       LocalModelsViewUnavailableReasonCode = "TOOL_FAILED"
+	LocalModelsViewToolInactive     LocalModelsViewUnavailableReasonCode = "TOOL_INACTIVE"
 	LocalModelsViewToolNotInstalled LocalModelsViewUnavailableReasonCode = "TOOL_NOT_INSTALLED"
 )
 
@@ -9327,6 +9403,8 @@ func (e LocalModelsViewUnavailableReasonCode) Valid() bool {
 	case LocalModelsViewNotReported:
 		return true
 	case LocalModelsViewToolFailed:
+		return true
+	case LocalModelsViewToolInactive:
 		return true
 	case LocalModelsViewToolNotInstalled:
 		return true
@@ -9664,9 +9742,14 @@ const (
 	LocalRuntimeDiagnosticErrorCodeLOCALCOMPUTEROFFLINE          LocalRuntimeDiagnosticErrorCode = "LOCAL_COMPUTER_OFFLINE"
 	LocalRuntimeDiagnosticErrorCodeLOCALCOMPUTERUPGRADEREQUIRED  LocalRuntimeDiagnosticErrorCode = "LOCAL_COMPUTER_UPGRADE_REQUIRED"
 	LocalRuntimeDiagnosticErrorCodeRUNTIMEAUTHENTICATIONREQUIRED LocalRuntimeDiagnosticErrorCode = "RUNTIME_AUTHENTICATION_REQUIRED"
+	LocalRuntimeDiagnosticErrorCodeRUNTIMECATALOGEMPTY           LocalRuntimeDiagnosticErrorCode = "RUNTIME_CATALOG_EMPTY"
+	LocalRuntimeDiagnosticErrorCodeRUNTIMECATALOGSTALE           LocalRuntimeDiagnosticErrorCode = "RUNTIME_CATALOG_STALE"
+	LocalRuntimeDiagnosticErrorCodeRUNTIMECATALOGTIMEOUT         LocalRuntimeDiagnosticErrorCode = "RUNTIME_CATALOG_TIMEOUT"
+	LocalRuntimeDiagnosticErrorCodeRUNTIMECATALOGUPSTREAMFAILED  LocalRuntimeDiagnosticErrorCode = "RUNTIME_CATALOG_UPSTREAM_FAILED"
 	LocalRuntimeDiagnosticErrorCodeRUNTIMEDIAGNOSTICFAILED       LocalRuntimeDiagnosticErrorCode = "RUNTIME_DIAGNOSTIC_FAILED"
 	LocalRuntimeDiagnosticErrorCodeRUNTIMEINCOMPATIBLE           LocalRuntimeDiagnosticErrorCode = "RUNTIME_INCOMPATIBLE"
 	LocalRuntimeDiagnosticErrorCodeRUNTIMENOTINSTALLED           LocalRuntimeDiagnosticErrorCode = "RUNTIME_NOT_INSTALLED"
+	LocalRuntimeDiagnosticErrorCodeRUNTIMEPROXYUNREACHABLE       LocalRuntimeDiagnosticErrorCode = "RUNTIME_PROXY_UNREACHABLE"
 )
 
 // Valid indicates whether the value is a known member of the LocalRuntimeDiagnosticErrorCode enum.
@@ -9678,11 +9761,21 @@ func (e LocalRuntimeDiagnosticErrorCode) Valid() bool {
 		return true
 	case LocalRuntimeDiagnosticErrorCodeRUNTIMEAUTHENTICATIONREQUIRED:
 		return true
+	case LocalRuntimeDiagnosticErrorCodeRUNTIMECATALOGEMPTY:
+		return true
+	case LocalRuntimeDiagnosticErrorCodeRUNTIMECATALOGSTALE:
+		return true
+	case LocalRuntimeDiagnosticErrorCodeRUNTIMECATALOGTIMEOUT:
+		return true
+	case LocalRuntimeDiagnosticErrorCodeRUNTIMECATALOGUPSTREAMFAILED:
+		return true
 	case LocalRuntimeDiagnosticErrorCodeRUNTIMEDIAGNOSTICFAILED:
 		return true
 	case LocalRuntimeDiagnosticErrorCodeRUNTIMEINCOMPATIBLE:
 		return true
 	case LocalRuntimeDiagnosticErrorCodeRUNTIMENOTINSTALLED:
+		return true
+	case LocalRuntimeDiagnosticErrorCodeRUNTIMEPROXYUNREACHABLE:
 		return true
 	default:
 		return false
@@ -11788,19 +11881,23 @@ func (e OpsCanvasEdgeKind) Valid() bool {
 
 // Defines values for OpsCanvasHandoffRunStatus.
 const (
-	OpsCanvasHandoffRunStatusAwaitingApproval OpsCanvasHandoffRunStatus = "awaiting_approval"
-	OpsCanvasHandoffRunStatusBlockedCycle     OpsCanvasHandoffRunStatus = "blocked_cycle"
-	OpsCanvasHandoffRunStatusBlockedMaxHops   OpsCanvasHandoffRunStatus = "blocked_max_hops"
-	OpsCanvasHandoffRunStatusCancelled        OpsCanvasHandoffRunStatus = "cancelled"
-	OpsCanvasHandoffRunStatusDispatched       OpsCanvasHandoffRunStatus = "dispatched"
-	OpsCanvasHandoffRunStatusFailed           OpsCanvasHandoffRunStatus = "failed"
-	OpsCanvasHandoffRunStatusQueued           OpsCanvasHandoffRunStatus = "queued"
+	OpsCanvasHandoffRunStatusAwaitingApproval  OpsCanvasHandoffRunStatus = "awaiting_approval"
+	OpsCanvasHandoffRunStatusAwaitingReview    OpsCanvasHandoffRunStatus = "awaiting_review"
+	OpsCanvasHandoffRunStatusBlockedCycle      OpsCanvasHandoffRunStatus = "blocked_cycle"
+	OpsCanvasHandoffRunStatusBlockedMaxHops    OpsCanvasHandoffRunStatus = "blocked_max_hops"
+	OpsCanvasHandoffRunStatusCancelled         OpsCanvasHandoffRunStatus = "cancelled"
+	OpsCanvasHandoffRunStatusDispatched        OpsCanvasHandoffRunStatus = "dispatched"
+	OpsCanvasHandoffRunStatusFailed            OpsCanvasHandoffRunStatus = "failed"
+	OpsCanvasHandoffRunStatusNeedsYouEscalated OpsCanvasHandoffRunStatus = "needs_you_escalated"
+	OpsCanvasHandoffRunStatusQueued            OpsCanvasHandoffRunStatus = "queued"
 )
 
 // Valid indicates whether the value is a known member of the OpsCanvasHandoffRunStatus enum.
 func (e OpsCanvasHandoffRunStatus) Valid() bool {
 	switch e {
 	case OpsCanvasHandoffRunStatusAwaitingApproval:
+		return true
+	case OpsCanvasHandoffRunStatusAwaitingReview:
 		return true
 	case OpsCanvasHandoffRunStatusBlockedCycle:
 		return true
@@ -11811,6 +11908,8 @@ func (e OpsCanvasHandoffRunStatus) Valid() bool {
 	case OpsCanvasHandoffRunStatusDispatched:
 		return true
 	case OpsCanvasHandoffRunStatusFailed:
+		return true
+	case OpsCanvasHandoffRunStatusNeedsYouEscalated:
 		return true
 	case OpsCanvasHandoffRunStatusQueued:
 		return true
@@ -12017,6 +12116,45 @@ func (e OpsCanvasViewMode) Valid() bool {
 	case OpsCanvasViewModeLanes:
 		return true
 	case OpsCanvasViewModeTopology:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for OpsCanvasWorkflowDiffRiskLevel.
+const (
+	OpsCanvasWorkflowDiffRiskLevelElevated OpsCanvasWorkflowDiffRiskLevel = "elevated"
+	OpsCanvasWorkflowDiffRiskLevelLow      OpsCanvasWorkflowDiffRiskLevel = "low"
+)
+
+// Valid indicates whether the value is a known member of the OpsCanvasWorkflowDiffRiskLevel enum.
+func (e OpsCanvasWorkflowDiffRiskLevel) Valid() bool {
+	switch e {
+	case OpsCanvasWorkflowDiffRiskLevelElevated:
+		return true
+	case OpsCanvasWorkflowDiffRiskLevelLow:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for OpsCanvasWorkflowHandInKind.
+const (
+	OpsCanvasWorkflowHandInKindDocument OpsCanvasWorkflowHandInKind = "document"
+	OpsCanvasWorkflowHandInKindNote     OpsCanvasWorkflowHandInKind = "note"
+	OpsCanvasWorkflowHandInKindOutcome  OpsCanvasWorkflowHandInKind = "outcome"
+)
+
+// Valid indicates whether the value is a known member of the OpsCanvasWorkflowHandInKind enum.
+func (e OpsCanvasWorkflowHandInKind) Valid() bool {
+	switch e {
+	case OpsCanvasWorkflowHandInKindDocument:
+		return true
+	case OpsCanvasWorkflowHandInKindNote:
+		return true
+	case OpsCanvasWorkflowHandInKindOutcome:
 		return true
 	default:
 		return false
@@ -12269,6 +12407,33 @@ func (e PersonalIdeaStatus) Valid() bool {
 	}
 }
 
+// Defines values for PersonalIdeaSuggestionCategory.
+const (
+	PersonalIdeaSuggestionCategoryConnection PersonalIdeaSuggestionCategory = "connection"
+	PersonalIdeaSuggestionCategoryErrand     PersonalIdeaSuggestionCategory = "errand"
+	PersonalIdeaSuggestionCategoryManual     PersonalIdeaSuggestionCategory = "manual"
+	PersonalIdeaSuggestionCategoryUnblock    PersonalIdeaSuggestionCategory = "unblock"
+	PersonalIdeaSuggestionCategoryWikiGap    PersonalIdeaSuggestionCategory = "wiki_gap"
+)
+
+// Valid indicates whether the value is a known member of the PersonalIdeaSuggestionCategory enum.
+func (e PersonalIdeaSuggestionCategory) Valid() bool {
+	switch e {
+	case PersonalIdeaSuggestionCategoryConnection:
+		return true
+	case PersonalIdeaSuggestionCategoryErrand:
+		return true
+	case PersonalIdeaSuggestionCategoryManual:
+		return true
+	case PersonalIdeaSuggestionCategoryUnblock:
+		return true
+	case PersonalIdeaSuggestionCategoryWikiGap:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for PersonalMomentCategory.
 const (
 	PersonalMomentCategoryAgentWork   PersonalMomentCategory = "agent_work"
@@ -12359,6 +12524,33 @@ func (e PersonalMomentKind) Valid() bool {
 	case PersonalMomentKindWorkFailed:
 		return true
 	case PersonalMomentKindWorkRunning:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for PersonalMomentRecommendedActionActionKind.
+const (
+	PersonalMomentActionChat     PersonalMomentRecommendedActionActionKind = "chat"
+	PersonalMomentActionDelegate PersonalMomentRecommendedActionActionKind = "delegate"
+	PersonalMomentActionOpen     PersonalMomentRecommendedActionActionKind = "open"
+	PersonalMomentActionReview   PersonalMomentRecommendedActionActionKind = "review"
+	PersonalMomentActionVerify   PersonalMomentRecommendedActionActionKind = "verify"
+)
+
+// Valid indicates whether the value is a known member of the PersonalMomentRecommendedActionActionKind enum.
+func (e PersonalMomentRecommendedActionActionKind) Valid() bool {
+	switch e {
+	case PersonalMomentActionChat:
+		return true
+	case PersonalMomentActionDelegate:
+		return true
+	case PersonalMomentActionOpen:
+		return true
+	case PersonalMomentActionReview:
+		return true
+	case PersonalMomentActionVerify:
 		return true
 	default:
 		return false
@@ -12527,6 +12719,24 @@ func (e PersonalProfileTimelineEntryKind) Valid() bool {
 	case Education:
 		return true
 	case Employment:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for PersonalPulseGenerationSource.
+const (
+	PersonalPulseGenerationSourceFallback PersonalPulseGenerationSource = "fallback"
+	PersonalPulseGenerationSourceLLM      PersonalPulseGenerationSource = "llm"
+)
+
+// Valid indicates whether the value is a known member of the PersonalPulseGenerationSource enum.
+func (e PersonalPulseGenerationSource) Valid() bool {
+	switch e {
+	case PersonalPulseGenerationSourceFallback:
+		return true
+	case PersonalPulseGenerationSourceLLM:
 		return true
 	default:
 		return false
@@ -17354,6 +17564,36 @@ func (e VoiceTtsEngine) Valid() bool {
 	case VoiceTtsEngineLocal:
 		return true
 	case VoiceTtsEngineSystem:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for VoiceVocabularyWikiSuggestionSourceKind.
+const (
+	VoiceVocabularyWikiSuggestionSourceKindClient   VoiceVocabularyWikiSuggestionSourceKind = "client"
+	VoiceVocabularyWikiSuggestionSourceKindContact  VoiceVocabularyWikiSuggestionSourceKind = "contact"
+	VoiceVocabularyWikiSuggestionSourceKindEntity   VoiceVocabularyWikiSuggestionSourceKind = "entity"
+	VoiceVocabularyWikiSuggestionSourceKindGlossary VoiceVocabularyWikiSuggestionSourceKind = "glossary"
+	VoiceVocabularyWikiSuggestionSourceKindProject  VoiceVocabularyWikiSuggestionSourceKind = "project"
+	VoiceVocabularyWikiSuggestionSourceKindTopic    VoiceVocabularyWikiSuggestionSourceKind = "topic"
+)
+
+// Valid indicates whether the value is a known member of the VoiceVocabularyWikiSuggestionSourceKind enum.
+func (e VoiceVocabularyWikiSuggestionSourceKind) Valid() bool {
+	switch e {
+	case VoiceVocabularyWikiSuggestionSourceKindClient:
+		return true
+	case VoiceVocabularyWikiSuggestionSourceKindContact:
+		return true
+	case VoiceVocabularyWikiSuggestionSourceKindEntity:
+		return true
+	case VoiceVocabularyWikiSuggestionSourceKindGlossary:
+		return true
+	case VoiceVocabularyWikiSuggestionSourceKindProject:
+		return true
+	case VoiceVocabularyWikiSuggestionSourceKindTopic:
 		return true
 	default:
 		return false
@@ -22475,16 +22715,22 @@ type CreateMobileRelayNodeRequest struct {
 
 // CreateOpsCanvasHandoffWireRequest defines model for CreateOpsCanvasHandoffWireRequest.
 type CreateOpsCanvasHandoffWireRequest struct {
-	Enabled               *bool                  `json:"enabled,omitempty"`
-	HandoffPromptTemplate string                 `json:"handoffPromptTemplate"`
-	MaxHops               *int                   `json:"maxHops,omitempty"`
-	OperationId           *string                `json:"operationId,omitempty"`
-	RequireOwnerApproval  *bool                  `json:"requireOwnerApproval,omitempty"`
-	Source                OpsCanvasHandoffSource `json:"source"`
-	Target                OpsCanvasHandoffTarget `json:"target"`
+	Enabled               *bool   `json:"enabled,omitempty"`
+	HandoffPromptTemplate string  `json:"handoffPromptTemplate"`
+	MaxHops               *int    `json:"maxHops,omitempty"`
+	OperationId           *string `json:"operationId,omitempty"`
+	RequireOwnerApproval  *bool   `json:"requireOwnerApproval,omitempty"`
+
+	// SendBackLimit Optional durable send-back circuit-breaker limit in 1..5 (defaults to 3 on server when omitted).
+	SendBackLimit *int                   `json:"sendBackLimit,omitempty"`
+	Source        OpsCanvasHandoffSource `json:"source"`
+	Target        OpsCanvasHandoffTarget `json:"target"`
 
 	// Trigger Lifecycle event that triggers evaluation of a live handoff wire.
 	Trigger OpsCanvasHandoffTrigger `json:"trigger"`
+
+	// YouReview Optional node-level owner review pause gate (defaults to false on server when omitted).
+	YouReview *bool `json:"youReview,omitempty"`
 }
 
 // CreateOpsCanvasProjectZoneRequest defines model for CreateOpsCanvasProjectZoneRequest.
@@ -22522,11 +22768,15 @@ type CreatePersonalIdeaRequest struct {
 
 	// OriginKind Local context source that sparked an Idea.
 	OriginKind         *PersonalIdeaOriginKind `json:"origin_kind,omitempty"`
+	RunPrompt          *string                 `json:"run_prompt,omitempty"`
 	SuggestedFirstStep *string                 `json:"suggested_first_step,omitempty"`
-	Summary            *string                 `json:"summary,omitempty"`
-	Tags               *[]string               `json:"tags,omitempty"`
-	Title              string                  `json:"title"`
-	WhyNow             *string                 `json:"why_now,omitempty"`
+
+	// SuggestionCategory Actionable human-first category of a suggested or captured Idea.
+	SuggestionCategory *PersonalIdeaSuggestionCategory `json:"suggestion_category,omitempty"`
+	Summary            *string                         `json:"summary,omitempty"`
+	Tags               *[]string                       `json:"tags,omitempty"`
+	Title              string                          `json:"title"`
+	WhyNow             *string                         `json:"why_now,omitempty"`
 }
 
 // CreatePinnedWidgetRequest defines model for CreatePinnedWidgetRequest.
@@ -23283,6 +23533,33 @@ type CrewWindowMetrics struct {
 	Since      *Timestamp `json:"since,omitempty"`
 	WindowDays int        `json:"window_days"`
 }
+
+// CuaBlockedAppEntry defines model for CuaBlockedAppEntry.
+type CuaBlockedAppEntry struct {
+	Id        string                 `json:"id"`
+	Label     string                 `json:"label"`
+	MatchKind CuaBlockedAppMatchKind `json:"match_kind"`
+	Pattern   string                 `json:"pattern"`
+	Source    CuaBlockedAppSource    `json:"source"`
+}
+
+// CuaBlockedAppInput defines model for CuaBlockedAppInput.
+type CuaBlockedAppInput struct {
+	Id        *string                  `json:"id,omitempty"`
+	Label     *string                  `json:"label,omitempty"`
+	MatchKind CuaBlockedAppMatchKind   `json:"match_kind"`
+	Pattern   string                   `json:"pattern"`
+	Source    *CuaBlockedAppUserSource `json:"source,omitempty"`
+}
+
+// CuaBlockedAppMatchKind defines model for CuaBlockedAppMatchKind.
+type CuaBlockedAppMatchKind string
+
+// CuaBlockedAppSource defines model for CuaBlockedAppSource.
+type CuaBlockedAppSource string
+
+// CuaBlockedAppUserSource defines model for CuaBlockedAppUserSource.
+type CuaBlockedAppUserSource string
 
 // CurrentIdentity defines model for CurrentIdentity.
 type CurrentIdentity struct {
@@ -28703,6 +28980,30 @@ type LocalComputerWorkspaceGrant struct {
 // LocalComputerWorkspaceGrantMode defines model for LocalComputerWorkspaceGrant.Mode.
 type LocalComputerWorkspaceGrantMode string
 
+// LocalCuaBlockedAppsUpdateRequest defines model for LocalCuaBlockedAppsUpdateRequest.
+type LocalCuaBlockedAppsUpdateRequest struct {
+	Entries []CuaBlockedAppInput `json:"entries"`
+}
+
+// LocalCuaBlockedAppsView defines model for LocalCuaBlockedAppsView.
+type LocalCuaBlockedAppsView struct {
+	ComputerId       string               `json:"computer_id"`
+	Entries          []CuaBlockedAppEntry `json:"entries"`
+	FailClosed       bool                 `json:"fail_closed"`
+	FailClosedReason *string              `json:"fail_closed_reason,omitempty"`
+	Online           bool                 `json:"online"`
+	SystemEntries    []CuaBlockedAppEntry `json:"system_entries"`
+	Unsupported      *bool                `json:"unsupported,omitempty"`
+	UpdatedAt        *string              `json:"updated_at,omitempty"`
+}
+
+// LocalCuaRunningAppsView defines model for LocalCuaRunningAppsView.
+type LocalCuaRunningAppsView struct {
+	Apps       []RunningCuaApp `json:"apps"`
+	ComputerId string          `json:"computer_id"`
+	Platform   string          `json:"platform"`
+}
+
 // LocalCustomModelCategory defines model for LocalCustomModelCategory.
 type LocalCustomModelCategory string
 
@@ -31174,11 +31475,14 @@ type LocalSpeechView struct {
 	Models    []LocalSpeechModel  `json:"models"`
 
 	// ObservedAt UTC timestamp in RFC 3339 format with an explicit offset.
-	ObservedAt    *Timestamp                        `json:"observed_at,omitempty"`
-	Reason        *LocalSpeechViewUnavailableReason `json:"reason,omitempty"`
-	Runtime       *LocalSpeechRuntime               `json:"runtime,omitempty"`
-	ToolVersion   *string                           `json:"tool_version,omitempty"`
-	ViewerIsOwner bool                              `json:"viewer_is_owner"`
+	ObservedAt *Timestamp                        `json:"observed_at,omitempty"`
+	Reason     *LocalSpeechViewUnavailableReason `json:"reason,omitempty"`
+
+	// Remote True when a remote Kit handles inference and only its host can manage models. Omitted for on-device deployments.
+	Remote        *bool               `json:"remote,omitempty"`
+	Runtime       *LocalSpeechRuntime `json:"runtime,omitempty"`
+	ToolVersion   *string             `json:"tool_version,omitempty"`
+	ViewerIsOwner bool                `json:"viewer_is_owner"`
 }
 
 // LocalSpeechViewUnavailableReason defines model for LocalSpeechViewUnavailableReason.
@@ -31372,11 +31676,14 @@ type LocalTtsView struct {
 	Models    []LocalTtsModel     `json:"models"`
 
 	// ObservedAt UTC timestamp in RFC 3339 format with an explicit offset.
-	ObservedAt    *Timestamp                     `json:"observed_at,omitempty"`
-	Reason        *LocalTtsViewUnavailableReason `json:"reason,omitempty"`
-	Runtime       *LocalTtsRuntime               `json:"runtime,omitempty"`
-	ToolVersion   *string                        `json:"tool_version,omitempty"`
-	ViewerIsOwner bool                           `json:"viewer_is_owner"`
+	ObservedAt *Timestamp                     `json:"observed_at,omitempty"`
+	Reason     *LocalTtsViewUnavailableReason `json:"reason,omitempty"`
+
+	// Remote True when a remote Kit handles inference and only its host can manage models. Omitted for on-device deployments.
+	Remote        *bool            `json:"remote,omitempty"`
+	Runtime       *LocalTtsRuntime `json:"runtime,omitempty"`
+	ToolVersion   *string          `json:"tool_version,omitempty"`
+	ViewerIsOwner bool             `json:"viewer_is_owner"`
 }
 
 // LocalTtsViewUnavailableReason defines model for LocalTtsViewUnavailableReason.
@@ -32872,12 +33179,18 @@ type OpsCanvasGroupGeometry struct {
 
 // OpsCanvasHandoffRunReceipt defines model for OpsCanvasHandoffRunReceipt.
 type OpsCanvasHandoffRunReceipt struct {
-	ApprovalRequestId *string `json:"approvalRequestId,omitempty"`
-	ChainId           *string `json:"chainId,omitempty"`
-	HopCount          int     `json:"hopCount"`
-	Message           *string `json:"message,omitempty"`
-	OperationId       string  `json:"operationId"`
-	ReasonCode        *string `json:"reasonCode,omitempty"`
+	ApprovalRequestId     *string                           `json:"approvalRequestId,omitempty"`
+	ChainId               *string                           `json:"chainId,omitempty"`
+	CircuitBreakerTripped *bool                             `json:"circuitBreakerTripped,omitempty"`
+	HopCount              int                               `json:"hopCount"`
+	LastSendBackFeedback  *string                           `json:"lastSendBackFeedback,omitempty"`
+	LastSendBackReason    *string                           `json:"lastSendBackReason,omitempty"`
+	Message               *string                           `json:"message,omitempty"`
+	OperationId           string                            `json:"operationId"`
+	ReasonCode            *string                           `json:"reasonCode,omitempty"`
+	SendBackCount         *int                              `json:"sendBackCount,omitempty"`
+	SendBackHistory       *[]OpsCanvasHandoffSendBackRecord `json:"sendBackHistory,omitempty"`
+	SendBackLimit         *int                              `json:"sendBackLimit,omitempty"`
 
 	// Status Execution lifecycle status of one handoff wire dispatch attempt.
 	Status    OpsCanvasHandoffRunStatus `json:"status"`
@@ -32886,6 +33199,15 @@ type OpsCanvasHandoffRunReceipt struct {
 
 // OpsCanvasHandoffRunStatus Execution lifecycle status of one handoff wire dispatch attempt.
 type OpsCanvasHandoffRunStatus string
+
+// OpsCanvasHandoffSendBackRecord defines model for OpsCanvasHandoffSendBackRecord.
+type OpsCanvasHandoffSendBackRecord struct {
+	Attempt             int       `json:"attempt"`
+	Feedback            string    `json:"feedback"`
+	Reason              *string   `json:"reason,omitempty"`
+	SendBackOperationId *string   `json:"sendBackOperationId,omitempty"`
+	SentAt              time.Time `json:"sentAt"`
+}
 
 // OpsCanvasHandoffSource defines model for OpsCanvasHandoffSource.
 type OpsCanvasHandoffSource struct {
@@ -32916,19 +33238,25 @@ type OpsCanvasHandoffTrigger string
 type OpsCanvasHandoffWire struct {
 	CreatedAt             time.Time                          `json:"createdAt"`
 	Enabled               bool                               `json:"enabled"`
+	HandIn                *string                            `json:"handIn,omitempty"`
 	HandoffPromptTemplate string                             `json:"handoffPromptTemplate"`
 	LastRunReceipt        OpsCanvasNullableHandoffRunReceipt `json:"lastRunReceipt"`
 	MaxHops               int                                `json:"maxHops"`
 	OperationId           *string                            `json:"operationId,omitempty"`
 	PendingRuns           []OpsCanvasHandoffRunReceipt       `json:"pendingRuns"`
 	RequireOwnerApproval  bool                               `json:"requireOwnerApproval"`
+	SendBackLimit         *int                               `json:"sendBackLimit,omitempty"`
 	Source                OpsCanvasHandoffSource             `json:"source"`
+	SourceStepId          *string                            `json:"sourceStepId,omitempty"`
 	Target                OpsCanvasHandoffTarget             `json:"target"`
+	TargetStepId          *string                            `json:"targetStepId,omitempty"`
 
 	// Trigger Lifecycle event that triggers evaluation of a live handoff wire.
-	Trigger   OpsCanvasHandoffTrigger `json:"trigger"`
-	UpdatedAt time.Time               `json:"updatedAt"`
-	WireId    string                  `json:"wireId"`
+	Trigger            OpsCanvasHandoffTrigger `json:"trigger"`
+	UpdatedAt          time.Time               `json:"updatedAt"`
+	WireId             string                  `json:"wireId"`
+	WorkflowTemplateId *string                 `json:"workflowTemplateId,omitempty"`
+	YouReview          *bool                   `json:"youReview,omitempty"`
 }
 
 // OpsCanvasHandoffWireDecisionRequest defines model for OpsCanvasHandoffWireDecisionRequest.
@@ -32953,6 +33281,28 @@ type OpsCanvasHandoffWireListResponse struct {
 type OpsCanvasHandoffWireMutationResponse struct {
 	IdempotentReplay bool                 `json:"idempotentReplay"`
 	Wire             OpsCanvasHandoffWire `json:"wire"`
+}
+
+// OpsCanvasHandoffWireSendBackRequest defines model for OpsCanvasHandoffWireSendBackRequest.
+type OpsCanvasHandoffWireSendBackRequest struct {
+	// Feedback Structured revision feedback sent back to the upstream step/agent.
+	Feedback    string `json:"feedback"`
+	OperationId string `json:"operationId"`
+
+	// Reason Optional short category or reason for sending back.
+	Reason              *string `json:"reason,omitempty"`
+	SendBackOperationId *string `json:"sendBackOperationId,omitempty"`
+}
+
+// OpsCanvasHandoffWireSendBackResponse defines model for OpsCanvasHandoffWireSendBackResponse.
+type OpsCanvasHandoffWireSendBackResponse struct {
+	CircuitBreakerTripped bool                       `json:"circuitBreakerTripped"`
+	IdempotentReplay      bool                       `json:"idempotentReplay"`
+	Receipt               OpsCanvasHandoffRunReceipt `json:"receipt"`
+	RemainingSendBacks    int                        `json:"remainingSendBacks"`
+	SendBackCount         int                        `json:"sendBackCount"`
+	SendBackLimit         int                        `json:"sendBackLimit"`
+	Wire                  OpsCanvasHandoffWire       `json:"wire"`
 }
 
 // OpsCanvasHandoffWireUpdateResponse defines model for OpsCanvasHandoffWireUpdateResponse.
@@ -33262,6 +33612,166 @@ type OpsCanvasViewport struct {
 	Zoom float64 `json:"zoom"`
 }
 
+// OpsCanvasWorkflowDiffChange defines model for OpsCanvasWorkflowDiffChange.
+type OpsCanvasWorkflowDiffChange struct {
+	AfterValue  *string `json:"afterValue,omitempty"`
+	BeforeValue *string `json:"beforeValue,omitempty"`
+	Field       *string `json:"field,omitempty"`
+	HandoffKey  *string `json:"handoffKey,omitempty"`
+	Kind        string  `json:"kind"`
+	Message     string  `json:"message"`
+
+	// RiskImpact Risk tier computed when comparing two declarative workflow templates.
+	RiskImpact OpsCanvasWorkflowDiffRiskLevel `json:"riskImpact"`
+	StepId     *string                        `json:"stepId,omitempty"`
+}
+
+// OpsCanvasWorkflowDiffReason defines model for OpsCanvasWorkflowDiffReason.
+type OpsCanvasWorkflowDiffReason struct {
+	Code       string  `json:"code"`
+	Field      *string `json:"field,omitempty"`
+	HandoffKey *string `json:"handoffKey,omitempty"`
+	Message    string  `json:"message"`
+
+	// Severity Risk tier computed when comparing two declarative workflow templates.
+	Severity OpsCanvasWorkflowDiffRiskLevel `json:"severity"`
+	StepId   *string                        `json:"stepId,omitempty"`
+}
+
+// OpsCanvasWorkflowDiffRequest defines model for OpsCanvasWorkflowDiffRequest.
+type OpsCanvasWorkflowDiffRequest struct {
+	NextYaml string `json:"nextYaml"`
+
+	// PreviousYaml Optional baseline .linger-workflow.yaml; when omitted, compares against the caller's current exported Ops Canvas workflow.
+	PreviousYaml *string `json:"previousYaml,omitempty"`
+}
+
+// OpsCanvasWorkflowDiffResponse defines model for OpsCanvasWorkflowDiffResponse.
+type OpsCanvasWorkflowDiffResponse struct {
+	Changes        []OpsCanvasWorkflowDiffChange `json:"changes"`
+	NextSha256     string                        `json:"nextSha256"`
+	PreviousSha256 string                        `json:"previousSha256"`
+	Reasons        []OpsCanvasWorkflowDiffReason `json:"reasons"`
+
+	// RiskLevel Risk tier computed when comparing two declarative workflow templates.
+	RiskLevel OpsCanvasWorkflowDiffRiskLevel `json:"riskLevel"`
+	Summary   OpsCanvasWorkflowDiffSummary   `json:"summary"`
+}
+
+// OpsCanvasWorkflowDiffRiskLevel Risk tier computed when comparing two declarative workflow templates.
+type OpsCanvasWorkflowDiffRiskLevel string
+
+// OpsCanvasWorkflowDiffSummary defines model for OpsCanvasWorkflowDiffSummary.
+type OpsCanvasWorkflowDiffSummary struct {
+	ElevatedReasonCount int `json:"elevatedReasonCount"`
+	HandoffsAdded       int `json:"handoffsAdded"`
+	HandoffsModified    int `json:"handoffsModified"`
+	HandoffsRemoved     int `json:"handoffsRemoved"`
+	StepsAdded          int `json:"stepsAdded"`
+	StepsModified       int `json:"stepsModified"`
+	StepsRemoved        int `json:"stepsRemoved"`
+}
+
+// OpsCanvasWorkflowExportResponse defines model for OpsCanvasWorkflowExportResponse.
+type OpsCanvasWorkflowExportResponse struct {
+	Filename  string                    `json:"filename"`
+	Sha256    string                    `json:"sha256"`
+	SizeBytes int                       `json:"sizeBytes"`
+	Template  OpsCanvasWorkflowTemplate `json:"template"`
+	Yaml      string                    `json:"yaml"`
+}
+
+// OpsCanvasWorkflowHandInKind Everyday collaboration deliverable kind produced by a workflow step.
+type OpsCanvasWorkflowHandInKind string
+
+// OpsCanvasWorkflowHandoff defines model for OpsCanvasWorkflowHandoff.
+type OpsCanvasWorkflowHandoff struct {
+	From          string  `json:"from"`
+	MaxHops       int     `json:"maxHops"`
+	Prompt        *string `json:"prompt,omitempty"`
+	SendBackLimit *int    `json:"sendBackLimit,omitempty"`
+	To            string  `json:"to"`
+
+	// Trigger Lifecycle event that triggers evaluation of a live handoff wire.
+	Trigger     OpsCanvasHandoffTrigger `json:"trigger"`
+	WhenOutcome *string                 `json:"whenOutcome,omitempty"`
+	YouReview   *bool                   `json:"youReview,omitempty"`
+}
+
+// OpsCanvasWorkflowImportRequest defines model for OpsCanvasWorkflowImportRequest.
+type OpsCanvasWorkflowImportRequest struct {
+	DryRun          *bool   `json:"dryRun,omitempty"`
+	OperationId     *string `json:"operationId,omitempty"`
+	ReplaceExisting *bool   `json:"replaceExisting,omitempty"`
+
+	// StepBindings Optional explicit mapping from workflow step IDs to visible Ops Canvas room, agent, or task endpoints.
+	StepBindings *map[string]OpsCanvasHandoffSource `json:"stepBindings,omitempty"`
+	Yaml         string                             `json:"yaml"`
+}
+
+// OpsCanvasWorkflowImportResponse defines model for OpsCanvasWorkflowImportResponse.
+type OpsCanvasWorkflowImportResponse struct {
+	CreatedWireCount int                       `json:"createdWireCount"`
+	DryRun           bool                      `json:"dryRun"`
+	IdempotentReplay bool                      `json:"idempotentReplay"`
+	NormalizedYaml   string                    `json:"normalizedYaml"`
+	RemovedWireCount int                       `json:"removedWireCount"`
+	Sha256           string                    `json:"sha256"`
+	Template         OpsCanvasWorkflowTemplate `json:"template"`
+	UpdatedWireCount int                       `json:"updatedWireCount"`
+	Wires            []OpsCanvasHandoffWire    `json:"wires"`
+}
+
+// OpsCanvasWorkflowStep defines model for OpsCanvasWorkflowStep.
+type OpsCanvasWorkflowStep struct {
+	AgentRole    *string `json:"agentRole,omitempty"`
+	AssigneeHint *string `json:"assigneeHint,omitempty"`
+	Description  *string `json:"description,omitempty"`
+
+	// HandIn Everyday collaboration deliverable kind produced by a workflow step.
+	HandIn        OpsCanvasWorkflowHandInKind `json:"handIn"`
+	Id            string                      `json:"id"`
+	Name          string                      `json:"name"`
+	Outcomes      *[]string                   `json:"outcomes,omitempty"`
+	Permissions   *[]string                   `json:"permissions,omitempty"`
+	Prompt        string                      `json:"prompt"`
+	SendBackLimit int                         `json:"sendBackLimit"`
+	Tools         *[]string                   `json:"tools,omitempty"`
+	YouReview     bool                        `json:"youReview"`
+}
+
+// OpsCanvasWorkflowTemplate defines model for OpsCanvasWorkflowTemplate.
+type OpsCanvasWorkflowTemplate struct {
+	Description   *string                    `json:"description,omitempty"`
+	Handoffs      []OpsCanvasWorkflowHandoff `json:"handoffs"`
+	Id            string                     `json:"id"`
+	Name          string                     `json:"name"`
+	SchemaVersion string                     `json:"schemaVersion"`
+	Steps         []OpsCanvasWorkflowStep    `json:"steps"`
+}
+
+// OpsCanvasWorkflowValidateRequest defines model for OpsCanvasWorkflowValidateRequest.
+type OpsCanvasWorkflowValidateRequest struct {
+	Yaml string `json:"yaml"`
+}
+
+// OpsCanvasWorkflowValidateResponse defines model for OpsCanvasWorkflowValidateResponse.
+type OpsCanvasWorkflowValidateResponse struct {
+	Errors         []OpsCanvasWorkflowValidationIssue `json:"errors"`
+	NormalizedYaml *string                            `json:"normalizedYaml,omitempty"`
+	Sha256         *string                            `json:"sha256,omitempty"`
+	SizeBytes      int                                `json:"sizeBytes"`
+	Template       *OpsCanvasWorkflowTemplate         `json:"template,omitempty"`
+	Valid          bool                               `json:"valid"`
+}
+
+// OpsCanvasWorkflowValidationIssue defines model for OpsCanvasWorkflowValidationIssue.
+type OpsCanvasWorkflowValidationIssue struct {
+	Code    string `json:"code"`
+	Field   string `json:"field"`
+	Message string `json:"message"`
+}
+
 // OpsCanvasZoneMemberKind Entity kind eligible for dynamic membership in a Project Context Zone.
 type OpsCanvasZoneMemberKind string
 
@@ -33376,7 +33886,10 @@ type PersonalGoal struct {
 	LastCheckinAt     *Timestamp                    `json:"last_checkin_at,omitempty"`
 	LinkedWorkItemIds []Id                          `json:"linked_work_item_ids"`
 	LinkedWorkItems   *[]PersonalGoalLinkedWorkItem `json:"linked_work_items,omitempty"`
-	Outcome           string                        `json:"outcome"`
+
+	// NextStepNudge Optional coach-style LLM next-step nudge synthesized for this active Goal.
+	NextStepNudge *string `json:"next_step_nudge,omitempty"`
+	Outcome       string  `json:"outcome"`
 
 	// OwnerActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	OwnerActorId          Id                      `json:"owner_actor_id"`
@@ -33540,18 +34053,27 @@ type PersonalIdea struct {
 	OwnerActorId Id `json:"owner_actor_id"`
 
 	// PromotedGoalId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
-	PromotedGoalId *Id     `json:"promoted_goal_id,omitempty"`
-	SourceKey      *string `json:"source_key,omitempty"`
+	PromotedGoalId *Id `json:"promoted_goal_id,omitempty"`
+
+	// RunPrompt Ready-to-run natural language prompt for handing this Idea directly to Another Me.
+	RunPrompt *string `json:"run_prompt,omitempty"`
+	SourceKey *string `json:"source_key,omitempty"`
 
 	// Status Lifecycle state of an Idea card.
 	Status             PersonalIdeaStatus `json:"status"`
 	SuggestedFirstStep string             `json:"suggested_first_step"`
-	Summary            string             `json:"summary"`
-	Tags               []string           `json:"tags"`
+
+	// SuggestionCategory Actionable human-first category of a suggested or captured Idea.
+	SuggestionCategory *PersonalIdeaSuggestionCategory `json:"suggestion_category,omitempty"`
+	Summary            string                          `json:"summary"`
+	Tags               []string                        `json:"tags"`
 
 	// TenantId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	TenantId Id     `json:"tenant_id"`
 	Title    string `json:"title"`
+
+	// TopicSignature Semantic topic signature used for cross-source deduplication and negative-feedback cooldown.
+	TopicSignature *string `json:"topic_signature,omitempty"`
 
 	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
 	UpdatedAt Timestamp `json:"updated_at"`
@@ -33589,6 +34111,9 @@ type PersonalIdeaOriginKind string
 // PersonalIdeaStatus Lifecycle state of an Idea card.
 type PersonalIdeaStatus string
 
+// PersonalIdeaSuggestionCategory Actionable human-first category of a suggested or captured Idea.
+type PersonalIdeaSuggestionCategory string
+
 // PersonalInsight defines model for PersonalInsight.
 type PersonalInsight struct {
 	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
@@ -33622,11 +34147,14 @@ type PersonalMomentFeedbackAction string
 
 // PersonalMomentFeedbackRequest defines model for PersonalMomentFeedbackRequest.
 type PersonalMomentFeedbackRequest struct {
-	Action     PersonalMomentFeedbackAction `json:"action"`
-	Locale     *string                      `json:"locale,omitempty"`
-	MomentKey  string                       `json:"moment_key"`
-	MomentKind *string                      `json:"moment_kind,omitempty"`
-	Note       *string                      `json:"note,omitempty"`
+	Action PersonalMomentFeedbackAction `json:"action"`
+
+	// EntityAnchors Optional entity anchors associated with the suppressed topic.
+	EntityAnchors *[]string `json:"entity_anchors,omitempty"`
+	Locale        *string   `json:"locale,omitempty"`
+	MomentKey     string    `json:"moment_key"`
+	MomentKind    *string   `json:"moment_kind,omitempty"`
+	Note          *string   `json:"note,omitempty"`
 
 	// PromoteToRule When true, explicitly writes a permanent human Proactive Rule instead of only recording a Dreaming clue.
 	PromoteToRule *bool `json:"promote_to_rule,omitempty"`
@@ -33637,6 +34165,9 @@ type PersonalMomentFeedbackRequest struct {
 	// SnoozeHours Optional snooze duration in hours for follow_up_later (defaults to 8 hours).
 	SnoozeHours  *int    `json:"snooze_hours,omitempty"`
 	SubjectTitle *string `json:"subject_title,omitempty"`
+
+	// TopicSignature Optional semantic topic signature for 30-day negative-feedback suppression.
+	TopicSignature *string `json:"topic_signature,omitempty"`
 }
 
 // PersonalMomentFeedbackResponse defines model for PersonalMomentFeedbackResponse.
@@ -33659,6 +34190,7 @@ type PersonalMomentFeedbackResponse struct {
 // PersonalMomentItem defines model for PersonalMomentItem.
 type PersonalMomentItem struct {
 	Category       PersonalMomentCategory        `json:"category"`
+	EvidenceRefs   *[]PersonalIdeaEvidenceItem   `json:"evidence_refs,omitempty"`
 	FeedbackAction *PersonalMomentFeedbackAction `json:"feedback_action,omitempty"`
 	FeedbackRuleId *string                       `json:"feedback_rule_id,omitempty"`
 
@@ -33666,13 +34198,14 @@ type PersonalMomentItem struct {
 	GoalId *Id `json:"goal_id,omitempty"`
 
 	// IsNew True when this Moment occurred after the Human's last seen Moments watermark.
-	IsNew         *bool                `json:"is_new,omitempty"`
-	Key           string               `json:"key"`
-	Kind          PersonalMomentKind   `json:"kind"`
-	Muted         *bool                `json:"muted,omitempty"`
-	PriorityScore *int                 `json:"priority_score,omitempty"`
-	Proof         *PersonalMomentProof `json:"proof,omitempty"`
-	RoutePath     *string              `json:"route_path,omitempty"`
+	IsNew             *bool                            `json:"is_new,omitempty"`
+	Key               string                           `json:"key"`
+	Kind              PersonalMomentKind               `json:"kind"`
+	Muted             *bool                            `json:"muted,omitempty"`
+	PriorityScore     *int                             `json:"priority_score,omitempty"`
+	Proof             *PersonalMomentProof             `json:"proof,omitempty"`
+	RecommendedAction *PersonalMomentRecommendedAction `json:"recommended_action,omitempty"`
+	RoutePath         *string                          `json:"route_path,omitempty"`
 
 	// SnoozedUntil UTC timestamp in RFC 3339 format with an explicit offset.
 	SnoozedUntil *Timestamp `json:"snoozed_until,omitempty"`
@@ -33681,8 +34214,9 @@ type PersonalMomentItem struct {
 	Summary      string     `json:"summary"`
 
 	// Timestamp UTC timestamp in RFC 3339 format with an explicit offset.
-	Timestamp Timestamp `json:"timestamp"`
-	Title     string    `json:"title"`
+	Timestamp      Timestamp `json:"timestamp"`
+	Title          string    `json:"title"`
+	TopicSignature *string   `json:"topic_signature,omitempty"`
 }
 
 // PersonalMomentKind defines model for PersonalMomentKind.
@@ -33695,6 +34229,17 @@ type PersonalMomentProof struct {
 	Label  string  `json:"label"`
 	Status string  `json:"status"`
 }
+
+// PersonalMomentRecommendedAction defines model for PersonalMomentRecommendedAction.
+type PersonalMomentRecommendedAction struct {
+	ActionKind PersonalMomentRecommendedActionActionKind `json:"action_kind"`
+	Label      string                                    `json:"label"`
+	RoutePath  *string                                   `json:"route_path,omitempty"`
+	RunPrompt  *string                                   `json:"run_prompt,omitempty"`
+}
+
+// PersonalMomentRecommendedActionActionKind defines model for PersonalMomentRecommendedAction.ActionKind.
+type PersonalMomentRecommendedActionActionKind string
 
 // PersonalMomentsDreamingRule defines model for PersonalMomentsDreamingRule.
 type PersonalMomentsDreamingRule struct {
@@ -33709,14 +34254,23 @@ type PersonalMomentsDreamingRule struct {
 // PersonalMomentsEditionResponse defines model for PersonalMomentsEditionResponse.
 type PersonalMomentsEditionResponse struct {
 	// CluesCount Number of quiet learning clues waiting for nightly Dreaming.
-	CluesCount      *int                           `json:"clues_count,omitempty"`
+	CluesCount *int `json:"clues_count,omitempty"`
+
+	// CuratedCount Number of top curated cards placed in the primary Moments stream (capped at 5).
+	CuratedCount    *int                           `json:"curated_count,omitempty"`
 	DreamingRules   []PersonalMomentsDreamingRule  `json:"dreaming_rules"`
 	EditionSlot     PersonalMomentsEditionSlot     `json:"edition_slot"`
 	FocusPriorities []PersonalMomentsFocusPriority `json:"focus_priorities"`
 
 	// GeneratedAt UTC timestamp in RFC 3339 format with an explicit offset.
 	GeneratedAt Timestamp `json:"generated_at"`
-	Headline    string    `json:"headline"`
+
+	// Generating True while an asynchronous synthesis job is currently refreshing this edition in the background.
+	Generating *bool `json:"generating,omitempty"`
+
+	// GenerationSource Whether a persisted Pulse edition was synthesized by an LLM or built from offline human-voice fallback templates.
+	GenerationSource *PersonalPulseGenerationSource `json:"generation_source,omitempty"`
+	Headline         string                         `json:"headline"`
 
 	// HiddenCount Number of snoozed or muted Moment cards omitted from the default stream.
 	HiddenCount *int `json:"hidden_count,omitempty"`
@@ -33728,12 +34282,16 @@ type PersonalMomentsEditionResponse struct {
 	LastSeenAt *Timestamp             `json:"last_seen_at,omitempty"`
 	Locale     *string                `json:"locale,omitempty"`
 	Metrics    PersonalMomentsMetrics `json:"metrics"`
+	ModelName  *string                `json:"model_name,omitempty"`
 	Moments    []PersonalMomentItem   `json:"moments"`
 
 	// NewCount Number of visible Moments newer than last_seen_at.
-	NewCount         *int   `json:"new_count,omitempty"`
-	ReferenceDay     string `json:"reference_day"`
-	SummaryNarration string `json:"summary_narration"`
+	NewCount *int `json:"new_count,omitempty"`
+
+	// OverflowMoments Additional lower-priority Moments placed outside the curated top-5 primary stream.
+	OverflowMoments  *[]PersonalMomentItem `json:"overflow_moments,omitempty"`
+	ReferenceDay     string                `json:"reference_day"`
+	SummaryNarration string                `json:"summary_narration"`
 
 	// SynthesisMode Whether recommendations were refined by an available model or generated purely deterministically.
 	SynthesisMode *PersonalPulseSynthesisMode `json:"synthesis_mode,omitempty"`
@@ -33954,6 +34512,38 @@ type PersonalProfileTimelineEntry struct {
 
 // PersonalProfileTimelineEntryKind Whether a timeline entry represents formal employment (jobs, internships, founding or running a company, faculty or research appointments, or ongoing consulting/independent practice — never individual papers, projects, or conference reviewing/submissions) or education (schools, degrees, academic programs).
 type PersonalProfileTimelineEntryKind string
+
+// PersonalPulseCuration defines model for PersonalPulseCuration.
+type PersonalPulseCuration struct {
+	AutoNightlyEnabled bool `json:"auto_nightly_enabled"`
+
+	// FocusPrompt Owner's explicit natural-language curation directive for upcoming Pulse editions.
+	FocusPrompt      string   `json:"focus_prompt"`
+	LocalMorningHour int      `json:"local_morning_hour"`
+	MutedTopics      []string `json:"muted_topics"`
+	Timezone         string   `json:"timezone"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt *Timestamp `json:"updated_at,omitempty"`
+}
+
+// PersonalPulseDreamCurationStatusResponse defines model for PersonalPulseDreamCurationStatusResponse.
+type PersonalPulseDreamCurationStatusResponse struct {
+	ActiveProactiveRules int                           `json:"active_proactive_rules"`
+	AutoNightlyEnabled   bool                          `json:"auto_nightly_enabled"`
+	CluesCount           int                           `json:"clues_count"`
+	DreamingRules        []PersonalMomentsDreamingRule `json:"dreaming_rules"`
+	Generating           *bool                         `json:"generating,omitempty"`
+
+	// LastSynthesizedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	LastSynthesizedAt    *Timestamp `json:"last_synthesized_at,omitempty"`
+	LocalMorningHour     int        `json:"local_morning_hour"`
+	ShadowProactiveRules int        `json:"shadow_proactive_rules"`
+	Timezone             string     `json:"timezone"`
+}
+
+// PersonalPulseGenerationSource Whether a persisted Pulse edition was synthesized by an LLM or built from offline human-voice fallback templates.
+type PersonalPulseGenerationSource string
 
 // PersonalPulseSynthesisMode Whether recommendations were refined by an available model or generated purely deterministically.
 type PersonalPulseSynthesisMode string
@@ -36582,6 +37172,13 @@ type RunLocalHealthCheckupResponse struct {
 
 	// Report Complete locally computed diagnostic checkup report with ranked findings and frozen metrics.
 	Report LocalHealthReport `json:"report"`
+}
+
+// RunningCuaApp defines model for RunningCuaApp.
+type RunningCuaApp struct {
+	Label     string                 `json:"label"`
+	MatchKind CuaBlockedAppMatchKind `json:"match_kind"`
+	Pattern   string                 `json:"pattern"`
 }
 
 // RuntimeCommand defines model for RuntimeCommand.
@@ -39305,11 +39902,13 @@ type UpdateOpsCanvasHandoffWireRequest struct {
 	HandoffPromptTemplate *string                 `json:"handoffPromptTemplate,omitempty"`
 	MaxHops               *int                    `json:"maxHops,omitempty"`
 	RequireOwnerApproval  *bool                   `json:"requireOwnerApproval,omitempty"`
+	SendBackLimit         *int                    `json:"sendBackLimit,omitempty"`
 	Source                *OpsCanvasHandoffSource `json:"source,omitempty"`
 	Target                *OpsCanvasHandoffTarget `json:"target,omitempty"`
 
 	// Trigger Lifecycle event that triggers evaluation of a live handoff wire.
-	Trigger *OpsCanvasHandoffTrigger `json:"trigger,omitempty"`
+	Trigger   *OpsCanvasHandoffTrigger `json:"trigger,omitempty"`
+	YouReview *bool                    `json:"youReview,omitempty"`
 }
 
 // UpdateOpsCanvasProjectZoneRequest defines model for UpdateOpsCanvasProjectZoneRequest.
@@ -39349,14 +39948,27 @@ type UpdatePersonalGoalRequest struct {
 // UpdatePersonalIdeaRequest defines model for UpdatePersonalIdeaRequest.
 type UpdatePersonalIdeaRequest struct {
 	LastRunRoomId *string `json:"last_run_room_id,omitempty"`
+	RunPrompt     *string `json:"run_prompt,omitempty"`
 
 	// Status Lifecycle state of an Idea card.
 	Status             *PersonalIdeaStatus `json:"status,omitempty"`
 	SuggestedFirstStep *string             `json:"suggested_first_step,omitempty"`
-	Summary            *string             `json:"summary,omitempty"`
-	Tags               *[]string           `json:"tags,omitempty"`
-	Title              *string             `json:"title,omitempty"`
-	WhyNow             *string             `json:"why_now,omitempty"`
+
+	// SuggestionCategory Actionable human-first category of a suggested or captured Idea.
+	SuggestionCategory *PersonalIdeaSuggestionCategory `json:"suggestion_category,omitempty"`
+	Summary            *string                         `json:"summary,omitempty"`
+	Tags               *[]string                       `json:"tags,omitempty"`
+	Title              *string                         `json:"title,omitempty"`
+	WhyNow             *string                         `json:"why_now,omitempty"`
+}
+
+// UpdatePersonalPulseCurationRequest defines model for UpdatePersonalPulseCurationRequest.
+type UpdatePersonalPulseCurationRequest struct {
+	AutoNightlyEnabled *bool     `json:"auto_nightly_enabled,omitempty"`
+	FocusPrompt        *string   `json:"focus_prompt,omitempty"`
+	LocalMorningHour   *int      `json:"local_morning_hour,omitempty"`
+	MutedTopics        *[]string `json:"muted_topics,omitempty"`
+	Timezone           *string   `json:"timezone,omitempty"`
 }
 
 // UpdatePinnedWidgetRequest defines model for UpdatePinnedWidgetRequest.
@@ -39413,7 +40025,9 @@ type UpdateTeamBotRequest struct {
 
 // UpdateVoiceSettingsRequest defines model for UpdateVoiceSettingsRequest.
 type UpdateVoiceSettingsRequest struct {
-	KeepLoadedSeconds *int `json:"keep_loaded_seconds,omitempty"`
+	// CustomVocabulary Personal ASR and summary proper-noun/jargon vocabulary hints (1..64 Unicode runes each, no control characters, deduplicated preserving first-seen casing/order). Omitted preserves existing; [] or null clears.
+	CustomVocabulary  *[]string `json:"custom_vocabulary,omitempty"`
+	KeepLoadedSeconds *int      `json:"keep_loaded_seconds,omitempty"`
 
 	// Language Speech recognition language: auto (default) or an ISO-639-1 / BCP-47 language tag such as zh, en, ja, ko, or yue.
 	Language *LocalSpeechLanguage `json:"language,omitempty"`
@@ -39425,11 +40039,17 @@ type UpdateVoiceSettingsRequest struct {
 	LocalModelId *LocalSpeechModelId `json:"local_model_id,omitempty"`
 
 	// SilenceTimeoutSeconds Seconds of silence before dictation auto-stops (0 disables auto-stop). Enforced client-side by the Web dictation client across both local and cloud transcription.
-	SilenceTimeoutSeconds *int                   `json:"silence_timeout_seconds,omitempty"`
-	SpeechProvider        *VoiceSpeechProvider   `json:"speech_provider,omitempty"`
-	TtsAutoReadReply      *bool                  `json:"tts_auto_read_reply,omitempty"`
-	TtsCoexistPolicy      *VoiceTtsCoexistPolicy `json:"tts_coexist_policy,omitempty"`
-	TtsEngine             *VoiceTtsEngine        `json:"tts_engine,omitempty"`
+	SilenceTimeoutSeconds *int                 `json:"silence_timeout_seconds,omitempty"`
+	SpeechProvider        *VoiceSpeechProvider `json:"speech_provider,omitempty"`
+
+	// SpokenLanguages Ordered BCP-47 / ISO-639 spoken language hints for ASR (e.g. ["zh", "en"]). Omitted preserves existing; [] or null clears and falls back to legacy language or auto-detect.
+	SpokenLanguages *[]string `json:"spoken_languages,omitempty"`
+
+	// SummaryOutputLanguage Summary and quick-notes output language ("auto_dominant" matches the meeting's dominant language without forced translation, or an explicit BCP-47 / ISO-639 language code).
+	SummaryOutputLanguage *VoiceSummaryOutputLanguage `json:"summary_output_language,omitempty"`
+	TtsAutoReadReply      *bool                       `json:"tts_auto_read_reply,omitempty"`
+	TtsCoexistPolicy      *VoiceTtsCoexistPolicy      `json:"tts_coexist_policy,omitempty"`
+	TtsEngine             *VoiceTtsEngine             `json:"tts_engine,omitempty"`
 
 	// TtsModelId Stable localmodels tts catalog id, such as kokoro-v1.0-int8, moss-tts-nano-100m, qwen3-tts-0.6b-customvoice, or qwen3-tts-1.7b-customvoice.
 	TtsModelId        *LocalTtsModelId `json:"tts_model_id,omitempty"`
@@ -39969,6 +40589,9 @@ type VoiceConnectionCredential struct {
 	Generation int64     `json:"generation"`
 }
 
+// VoiceCustomVocabulary Personal ASR and summary proper-noun/jargon vocabulary hints (1..64 Unicode runes each, no control characters, deduplicated preserving first-seen casing/order).
+type VoiceCustomVocabulary = []string
+
 // VoiceDictationCommitReceipt defines model for VoiceDictationCommitReceipt.
 type VoiceDictationCommitReceipt struct {
 	// RequestId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
@@ -40160,6 +40783,9 @@ type VoiceSessionStatus string
 
 // VoiceSettings defines model for VoiceSettings.
 type VoiceSettings struct {
+	// CustomVocabulary Personal ASR and summary proper-noun/jargon vocabulary hints (1..64 Unicode runes each, no control characters, deduplicated preserving first-seen casing/order).
+	CustomVocabulary *VoiceCustomVocabulary `json:"custom_vocabulary,omitempty"`
+
 	// KeepLoadedSeconds -1 never unloads while sidecar runs; 0 unloads immediately; positive values set idle TTL in seconds (default 900).
 	KeepLoadedSeconds int `json:"keep_loaded_seconds"`
 
@@ -40175,6 +40801,12 @@ type VoiceSettings struct {
 	// SilenceTimeoutSeconds Seconds of silence before dictation auto-stops (0 disables auto-stop). Enforced client-side by the Web dictation client across both local and cloud transcription.
 	SilenceTimeoutSeconds int                 `json:"silence_timeout_seconds"`
 	SpeechProvider        VoiceSpeechProvider `json:"speech_provider"`
+
+	// SpokenLanguages Ordered BCP-47 / ISO-639 spoken language hints for ASR (e.g. ["zh", "en"]). Empty falls back to legacy language or auto-detect.
+	SpokenLanguages *VoiceSpokenLanguages `json:"spoken_languages,omitempty"`
+
+	// SummaryOutputLanguage Summary and quick-notes output language ("auto_dominant" matches the meeting's dominant language without forced translation, or an explicit BCP-47 / ISO-639 language code).
+	SummaryOutputLanguage *VoiceSummaryOutputLanguage `json:"summary_output_language,omitempty"`
 
 	// TtsAutoReadReply Whether to automatically read each completed assistant reply aloud (default false).
 	TtsAutoReadReply *bool                  `json:"tts_auto_read_reply,omitempty"`
@@ -40197,6 +40829,12 @@ type VoiceSettings struct {
 
 // VoiceSpeechProvider defines model for VoiceSpeechProvider.
 type VoiceSpeechProvider string
+
+// VoiceSpokenLanguages Ordered BCP-47 / ISO-639 spoken language hints for ASR (e.g. ["zh", "en"]). Empty falls back to legacy language or auto-detect.
+type VoiceSpokenLanguages = []string
+
+// VoiceSummaryOutputLanguage Summary and quick-notes output language ("auto_dominant" matches the meeting's dominant language without forced translation, or an explicit BCP-47 / ISO-639 language code).
+type VoiceSummaryOutputLanguage = string
 
 // VoiceTranscriptEvent defines model for VoiceTranscriptEvent.
 type VoiceTranscriptEvent struct {
@@ -40249,6 +40887,25 @@ type VoiceTtsCoexistPolicy string
 
 // VoiceTtsEngine defines model for VoiceTtsEngine.
 type VoiceTtsEngine string
+
+// VoiceVocabularyWikiSuggestion defines model for VoiceVocabularyWikiSuggestion.
+type VoiceVocabularyWikiSuggestion struct {
+	AlreadyInVocabulary bool `json:"already_in_vocabulary"`
+
+	// PageId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	PageId     Id                                      `json:"page_id"`
+	PageTitle  string                                  `json:"page_title"`
+	SourceKind VoiceVocabularyWikiSuggestionSourceKind `json:"source_kind"`
+	Term       string                                  `json:"term"`
+}
+
+// VoiceVocabularyWikiSuggestionSourceKind defines model for VoiceVocabularyWikiSuggestionSourceKind.
+type VoiceVocabularyWikiSuggestionSourceKind string
+
+// VoiceVocabularyWikiSuggestionsResponse defines model for VoiceVocabularyWikiSuggestionsResponse.
+type VoiceVocabularyWikiSuggestionsResponse struct {
+	Suggestions []VoiceVocabularyWikiSuggestion `json:"suggestions"`
+}
 
 // WebFreeSearchSource Built-in keyless free search source run locally in parallel.
 type WebFreeSearchSource string
@@ -42700,6 +43357,18 @@ type CreateOpsCanvasHandoffWireParams struct {
 	IdempotencyKey *string `json:"Idempotency-Key,omitempty"`
 }
 
+// SendBackOpsCanvasHandoffWireParams defines parameters for SendBackOpsCanvasHandoffWire.
+type SendBackOpsCanvasHandoffWireParams struct {
+	// IdempotencyKey Optional client-generated idempotency key equivalent to request body sendBackOperationId.
+	IdempotencyKey *string `json:"Idempotency-Key,omitempty"`
+}
+
+// ImportOpsCanvasWorkflowParams defines parameters for ImportOpsCanvasWorkflow.
+type ImportOpsCanvasWorkflowParams struct {
+	// IdempotencyKey Optional client-generated idempotency key equivalent to request body operationId.
+	IdempotencyKey *string `json:"Idempotency-Key,omitempty"`
+}
+
 // ListOpsCanvasZonesParams defines parameters for ListOpsCanvasZones.
 type ListOpsCanvasZonesParams struct {
 	IncludeArchived *bool `form:"includeArchived,omitempty" json:"includeArchived,omitempty"`
@@ -43732,6 +44401,9 @@ type PostLocalComputerBrowserPairingJSONRequestBody = BrowserPairingStartRequest
 // StartLocalComputerCliToolJobJSONRequestBody defines body for StartLocalComputerCliToolJob for application/json ContentType.
 type StartLocalComputerCliToolJobJSONRequestBody = CliToolJobRequest
 
+// SetLocalComputerCuaBlockedAppsJSONRequestBody defines body for SetLocalComputerCuaBlockedApps for application/json ContentType.
+type SetLocalComputerCuaBlockedAppsJSONRequestBody = LocalCuaBlockedAppsUpdateRequest
+
 // InstallLocalComputerDshExtensionJSONRequestBody defines body for InstallLocalComputerDshExtension for application/json ContentType.
 type InstallLocalComputerDshExtensionJSONRequestBody = LocalDshExtensionInstallRequest
 
@@ -43939,11 +44611,23 @@ type ApproveOpsCanvasHandoffWireJSONRequestBody = OpsCanvasHandoffWireDecisionRe
 // RejectOpsCanvasHandoffWireJSONRequestBody defines body for RejectOpsCanvasHandoffWire for application/json ContentType.
 type RejectOpsCanvasHandoffWireJSONRequestBody = OpsCanvasHandoffWireDecisionRequest
 
+// SendBackOpsCanvasHandoffWireJSONRequestBody defines body for SendBackOpsCanvasHandoffWire for application/json ContentType.
+type SendBackOpsCanvasHandoffWireJSONRequestBody = OpsCanvasHandoffWireSendBackRequest
+
 // PutOpsCanvasLayoutJSONRequestBody defines body for PutOpsCanvasLayout for application/json ContentType.
 type PutOpsCanvasLayoutJSONRequestBody = OpsCanvasLayoutUpdateRequest
 
 // CreateOpsCanvasQueueAfterJSONRequestBody defines body for CreateOpsCanvasQueueAfter for application/json ContentType.
 type CreateOpsCanvasQueueAfterJSONRequestBody = CreateOpsCanvasQueueAfterRequest
+
+// DiffOpsCanvasWorkflowJSONRequestBody defines body for DiffOpsCanvasWorkflow for application/json ContentType.
+type DiffOpsCanvasWorkflowJSONRequestBody = OpsCanvasWorkflowDiffRequest
+
+// ImportOpsCanvasWorkflowJSONRequestBody defines body for ImportOpsCanvasWorkflow for application/json ContentType.
+type ImportOpsCanvasWorkflowJSONRequestBody = OpsCanvasWorkflowImportRequest
+
+// ValidateOpsCanvasWorkflowJSONRequestBody defines body for ValidateOpsCanvasWorkflow for application/json ContentType.
+type ValidateOpsCanvasWorkflowJSONRequestBody = OpsCanvasWorkflowValidateRequest
 
 // CreateOpsCanvasZoneJSONRequestBody defines body for CreateOpsCanvasZone for application/json ContentType.
 type CreateOpsCanvasZoneJSONRequestBody = CreateOpsCanvasProjectZoneRequest
@@ -43959,6 +44643,9 @@ type CreatePersonalProfileGenerationJSONRequestBody = PersonalProfileGenerationC
 
 // ReplacePersonalProfileJSONRequestBody defines body for ReplacePersonalProfile for application/json ContentType.
 type ReplacePersonalProfileJSONRequestBody = PersonalProfileReplaceRequest
+
+// UpdatePersonalPulseCurationJSONRequestBody defines body for UpdatePersonalPulseCuration for application/json ContentType.
+type UpdatePersonalPulseCurationJSONRequestBody = UpdatePersonalPulseCurationRequest
 
 // CreatePersonalGoalJSONRequestBody defines body for CreatePersonalGoal for application/json ContentType.
 type CreatePersonalGoalJSONRequestBody = CreatePersonalGoalRequest
@@ -44148,6 +44835,9 @@ type UpdateVaultMirrorSettingsJSONRequestBody = VaultMirrorSettingsPatchRequest
 
 // SubmitVoiceCompanionBargeInJSONRequestBody defines body for SubmitVoiceCompanionBargeIn for application/json ContentType.
 type SubmitVoiceCompanionBargeInJSONRequestBody = VoiceCompanionBargeInRequest
+
+// PatchVoiceSettingsJSONRequestBody defines body for PatchVoiceSettings for application/json ContentType.
+type PatchVoiceSettingsJSONRequestBody = UpdateVoiceSettingsRequest
 
 // UpdateVoiceSettingsJSONRequestBody defines body for UpdateVoiceSettings for application/json ContentType.
 type UpdateVoiceSettingsJSONRequestBody = UpdateVoiceSettingsRequest

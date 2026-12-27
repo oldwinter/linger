@@ -1836,6 +1836,10 @@ paths:
     $ref: '../paths/teamhub-public-cli-tools.yaml#/getLocalComputerCliToolJob'
   /v0/tenants/{tenantId}/local-computers/{computerId}/cli-tools/jobs/{jobId}/cancel:
     $ref: '../paths/teamhub-public-cli-tools.yaml#/cancelLocalComputerCliToolJob'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/cua-blocked-apps:
+    $ref: '../paths/teamhub-public-cua-blocked-apps.yaml#/localComputerCuaBlockedApps'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/cua-blocked-apps/running:
+    $ref: '../paths/teamhub-public-cua-blocked-apps.yaml#/listLocalComputerCuaRunningApps'
   /v0/tenants/{tenantId}/local-computers/{computerId}/dsh-extensions:
     parameters:
       - $ref: '#/components/parameters/TenantId'
@@ -4674,6 +4678,10 @@ paths:
     parameters:
       - $ref: '#/components/parameters/TenantId'
     $ref: '../paths/teamhub-public-voice-media.yaml#/tenantVoiceSettings'
+  /v0/tenants/{tenantId}/voice-settings/vocabulary/wiki-suggestions:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+    $ref: '../paths/teamhub-public-voice-media.yaml#/tenantVoiceVocabularyWikiSuggestions'
   /v0/voice-provider-keys/{provider}:
     parameters:
       - name: provider
@@ -9475,6 +9483,16 @@ paths:
     $ref: '../paths/teamhub-public-ops-canvas-lingerx.yaml#/tenantOpsCanvasHandoffWireApprove'
   /v0/tenants/{tenantId}/ops-canvas/handoff-wires/{wireId}/reject:
     $ref: '../paths/teamhub-public-ops-canvas-lingerx.yaml#/tenantOpsCanvasHandoffWireReject'
+  /v0/tenants/{tenantId}/ops-canvas/handoff-wires/{wireId}/send-back:
+    $ref: '../paths/teamhub-public-ops-canvas-lingerx.yaml#/tenantOpsCanvasHandoffWireSendBack'
+  /v0/tenants/{tenantId}/ops-canvas/workflow/export:
+    $ref: '../paths/teamhub-public-ops-canvas-lingerx.yaml#/tenantOpsCanvasWorkflowExport'
+  /v0/tenants/{tenantId}/ops-canvas/workflow/validate:
+    $ref: '../paths/teamhub-public-ops-canvas-lingerx.yaml#/tenantOpsCanvasWorkflowValidate'
+  /v0/tenants/{tenantId}/ops-canvas/workflow/import:
+    $ref: '../paths/teamhub-public-ops-canvas-lingerx.yaml#/tenantOpsCanvasWorkflowImport'
+  /v0/tenants/{tenantId}/ops-canvas/workflow/diff:
+    $ref: '../paths/teamhub-public-ops-canvas-lingerx.yaml#/tenantOpsCanvasWorkflowDiff'
   /v0/tenants/{tenantId}/ops-canvas/zones:
     $ref: '../paths/teamhub-public-ops-canvas-lingerx.yaml#/tenantOpsCanvasZones'
   /v0/tenants/{tenantId}/ops-canvas/zones/{zoneId}:
@@ -9513,6 +9531,10 @@ paths:
     $ref: '../paths/teamhub-public-personal-pulse.yaml#/tenantPersonalGoal'
   /v0/tenants/{tenantId}/personal-pulse/goals/{goalId}/spawn-work-item:
     $ref: '../paths/teamhub-public-personal-pulse.yaml#/tenantPersonalGoalSpawnWorkItem'
+  /v0/tenants/{tenantId}/personal-pulse/curation:
+    $ref: '../paths/teamhub-public-personal-pulse.yaml#/tenantPersonalPulseCuration'
+  /v0/tenants/{tenantId}/personal-pulse/dream-curation-status:
+    $ref: '../paths/teamhub-public-personal-pulse.yaml#/tenantPersonalPulseDreamCurationStatus'
   /v0/tenants/{tenantId}/crew/overview:
     $ref: '../paths/teamhub-public-crew.yaml#/crewOverview'
   /v0/tenants/{tenantId}/crew/diagnose:

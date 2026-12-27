@@ -319,9 +319,9 @@ export async function runWithModelErrorObservation(
   if (primary) throw primary.error;
 }
 
-export function waitForComposerPrivacyShield(page: Page) {
+export function waitForRoomComposer(page: Page) {
   return page
-    .locator('[data-composer-privacy-shield-trigger="true"]')
+    .locator(".message-composer-toolbar")
     .waitFor({ state: "attached" });
 }
 

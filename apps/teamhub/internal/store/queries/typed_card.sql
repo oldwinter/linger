@@ -37,6 +37,14 @@ FROM message_cards
 WHERE message_id=ANY(sqlc.arg(message_ids)::text[])
 ORDER BY array_position(sqlc.arg(message_ids)::text[],message_id);
 
+-- name: ListMessageCardsByTenant :many
+SELECT message_id,tenant_id,room_id,work_item_id,
+       decision_owner_actor_id,card_type,intent,version,created_at,updated_at
+FROM message_cards
+WHERE tenant_id=sqlc.arg(tenant_id)::text
+  AND message_id=ANY(sqlc.arg(message_ids)::text[])
+ORDER BY array_position(sqlc.arg(message_ids)::text[],message_id);
+
 -- name: GetTypedCardWorkItem :one
 SELECT id,tenant_id,number,kind,title,description,priority,state,resolution,version,
        created_by_actor_id,updated_by_actor_id,archived_at,created_at,updated_at,

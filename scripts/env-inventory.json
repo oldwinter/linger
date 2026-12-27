@@ -154,6 +154,7 @@
         "LINGER_OPENCODE_PATH",
         "LINGER_PI_PATH",
         "LINGER_PI_SESSION_ROOT",
+        "LINGER_PI_STREAM_FIELDS",
         "LINGER_TOOLS_NODE_PATH",
         "LINGER_WEB_ACCESS_CONFIG",
         "LINGER_WEB_URL",
@@ -225,6 +226,11 @@
         "XDG_STATE_HOME"
       ]
     },
+    "computer-kit-fixture": {
+      "owner": "out-of-env",
+      "description": "GitHub Actions supplies the runner identity and temporary cache directory for Computer tests that verify and unpack the pinned Kit.",
+      "names": ["GITHUB_ACTIONS", "RUNNER_TEMP"]
+    },
     "installer": {
       "owner": "out-of-env",
       "description": "Read by the local installer, @linger/local-installation, and the Local Computer Daemon on user machines: the effective Linger app version (LINGER_APP_VERSION) used to verify active localmodels kit compatibility, the installer home, the local models tool and its optional pre-bundled kit archive, the app model gateway passed to natively started services, a package registry and Go module proxy the person configured for native source, the download region (SIMPLEX_REGION: cn, global or auto; the installer passes its resolved region to node-services, while localmodels children receive only an explicit cn/global override or auto and never SIMPLEX_REGION_FILE, see scripts/installs/README.md), the proxy and NO_PROXY rules the desktop resolved from the login shell or OS system proxy (LINGER_SYSTEM_HTTPS_PROXY, LINGER_SYSTEM_NO_PROXY), which the installer passes as HTTPS_PROXY and merged NO_PROXY to TeamHub and node-services only, the pre-reserved voice tools bin directory (TEAMHUB_VOICE_TOOLS_BIN) passed to TeamHub while voice tools extract asynchronously, V2 decoupled bundle runtime directories, and Python variables cleared before running it. Not part of .env.",
@@ -257,6 +263,7 @@
         "LINGER_NATIVE_VOICE_TOOLS_JSON",
         "LINGER_RUNTIME_HTTP_PROXY",
         "LINGER_RUNTIME_HTTPS_PROXY",
+        "LINGER_RUNTIME_NO_PROXY",
         "LINGER_SYSTEM_HTTPS_PROXY",
         "LINGER_SYSTEM_NO_PROXY",
         "LINGER_VOICE_RUNTIME_DIR",
@@ -444,6 +451,11 @@
         "GIT_CONFIG_NOSYSTEM",
         "LINGER_GIT_GATEWAY_AUTH_HEADER_FILE"
       ]
+    },
+    "daemon-test-gorace": {
+      "owner": "out-of-env",
+      "description": "Go race detector runtime option (GORACE) read only by the test-only helper apps/computer/local-daemon/internal/testgorace to propagate atexit_sleep_ms=0 into sanitized fake os.Executable() test subprocesses without altering production environment sanitizers. Not part of .env.",
+      "names": ["GORACE"]
     }
   }
 }

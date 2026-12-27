@@ -1386,3 +1386,257 @@ func TestProbeResultUntrimmedModelIDsNormalizedForBudgetAndResidency(t *testing.
 		}
 	})
 }
+
+func TestNegativeBridgeModelMemoryDoesNotPoisonCatalogBaselineAfterDisconnectOrReprobe(t *testing.T) {
+	baselineCatalog := DefaultCatalog()
+	var wantTinyBaselineBytes int64
+	for _, m := range baselineCatalog {
+		if m.ID == ModelTinyText05B {
+			wantTinyBaselineBytes = m.MemoryBytes
+			break
+		}
+	}
+	if wantTinyBaselineBytes <= 0 {
+		t.Fatalf("expected positive catalog baseline for %s, got %d", ModelTinyText05B, wantTinyBaselineBytes)
+	}
+
+	em := New(config.EdgeAIPreferences{
+		Enabled:           true,
+		Backend:           "auto",
+		MaxMemoryMB:       1024,
+		MinBatteryPercent: 20,
+		ThermalGuard:      "balanced",
+	})
+	em.SetTelemetryProvider(budgetTestTelemetry{tel: DeviceTelemetry{
+		BatteryPercent:    90,
+		AvailableMemoryMB: 4096,
+		Thermal:           ThermalNominal,
+	}})
+
+	malformedBridge := &fakeBridgeEngine{
+		name: BackendLlamaCpp,
+		probeFn: func(_ context.Context) (ProbeResult, error) {
+			return ProbeResult{
+				Reachable: true,
+				Backend:   BackendLlamaCpp,
+				Models:    []string{string(ModelTinyText05B)},
+				ModelDetails: []BridgeModelInfo{
+					{ID: string(ModelTinyText05B), MemoryMB: -100, Status: ModelStateReady},
+				},
+			}, nil
+		},
+	}
+
+	// 1. While the malformed bridge is active, fail closed without mutating the catalog baseline.
+	em.SetBridgeEngine(malformedBridge)
+	st := em.ProbeBridge(context.Background())
+	if prof := findModelProfile(t, st.Models, ModelTinyText05B); prof.MemoryBytes != math.MaxInt64 {
+		t.Fatalf("expected active malformed bridge status to fail-closed with MaxInt64, got %d", prof.MemoryBytes)
+	}
+	if dec := em.EvaluateBudget(ModelTinyText05B); dec.Allowed || !dec.Degraded || dec.ReasonCode != "memory_budget_exceeded" {
+		t.Fatalf("expected EvaluateBudget fail-closed while malformed bridge active, got %+v", dec)
+	}
+	if err := em.LoadModel(ModelTinyText05B); err == nil || !strings.Contains(err.Error(), "memory_budget_exceeded") {
+		t.Fatalf("expected LoadModel fail-closed while malformed bridge active, got err=%v", err)
+	}
+	if eng, kind := em.activeBridgeIfAllowed(ModelTinyText05B); eng != nil || kind != BackendBuiltin {
+		t.Fatalf("expected activeBridgeIfAllowed fallback while malformed bridge active, got eng=%v kind=%s", eng, kind)
+	}
+
+	// Verify immutable internal catalog baseline was never overwritten.
+	em.mu.RLock()
+	var internalBaseline int64
+	for _, prof := range em.models {
+		if prof.ID == ModelTinyText05B {
+			internalBaseline = prof.MemoryBytes
+			break
+		}
+	}
+	em.mu.RUnlock()
+	if internalBaseline != wantTinyBaselineBytes {
+		t.Fatalf("catalog baseline was mutated: got %d, want %d", internalBaseline, wantTinyBaselineBytes)
+	}
+
+	// 2. Disconnecting via SetBridgeEngine(nil) immediately restores clean baseline and allows EvaluateBudget + LoadModel.
+	em.SetBridgeEngine(nil)
+	stAfterDisconnect := em.Status()
+	if prof := findModelProfile(t, stAfterDisconnect.Models, ModelTinyText05B); prof.MemoryBytes != wantTinyBaselineBytes {
+		t.Fatalf("expected Status().Models baseline %d after SetBridgeEngine(nil), got %d", wantTinyBaselineBytes, prof.MemoryBytes)
+	}
+	if dec := em.EvaluateBudget(ModelTinyText05B); !dec.Allowed || dec.Degraded {
+		t.Fatalf("expected EvaluateBudget to recover after SetBridgeEngine(nil), got %+v", dec)
+	}
+	if err := em.LoadModel(ModelTinyText05B); err != nil {
+		t.Fatalf("expected LoadModel to succeed after SetBridgeEngine(nil), got %v", err)
+	}
+
+	// 3. Re-attach malformed bridge, then recover by re-probing a healthy bridge that omits MemoryMB (0 -> baseline).
+	em.SetBridgeEngine(malformedBridge)
+	_ = em.ProbeBridge(context.Background())
+	if dec := em.EvaluateBudget(ModelTinyText05B); dec.Allowed {
+		t.Fatalf("expected EvaluateBudget fail-closed on re-attached malformed bridge, got %+v", dec)
+	}
+	em.SetBridgeEngine(&fakeBridgeEngine{
+		name: BackendLlamaCpp,
+		probeFn: func(_ context.Context) (ProbeResult, error) {
+			return ProbeResult{
+				Reachable: true,
+				Backend:   BackendLlamaCpp,
+				Models:    []string{string(ModelTinyText05B)},
+				ModelDetails: []BridgeModelInfo{
+					{ID: string(ModelTinyText05B), MemoryMB: 0, Status: ModelStateReady},
+				},
+			}, nil
+		},
+	})
+	stHealthy := em.ProbeBridge(context.Background())
+	if prof := findModelProfile(t, stHealthy.Models, ModelTinyText05B); prof.MemoryBytes != wantTinyBaselineBytes {
+		t.Fatalf("expected healthy re-probe with MemoryMB=0 to use baseline %d, got %d", wantTinyBaselineBytes, prof.MemoryBytes)
+	}
+	if dec := em.EvaluateBudget(ModelTinyText05B); !dec.Allowed || dec.Degraded {
+		t.Fatalf("expected EvaluateBudget allowed after healthy re-probe, got %+v", dec)
+	}
+}
+
+func TestNegativeBridgeHealthMemoryLimitFailsClosedAndRecovers(t *testing.T) {
+	for _, negLimit := range []int{-1, -512, math.MinInt} {
+		em := New(config.EdgeAIPreferences{
+			Enabled:           true,
+			Backend:           "auto",
+			MaxMemoryMB:       4096,
+			MinBatteryPercent: 20,
+			ThermalGuard:      "balanced",
+		})
+		em.SetTelemetryProvider(budgetTestTelemetry{tel: DeviceTelemetry{
+			BatteryPercent:    95,
+			AvailableMemoryMB: 8192,
+			Thermal:           ThermalNominal,
+		}})
+
+		var limit atomic.Int64
+		limit.Store(int64(negLimit))
+		em.SetBridgeEngine(&fakeBridgeEngine{
+			name: BackendAppleFM,
+			probeFn: func(_ context.Context) (ProbeResult, error) {
+				safe := true
+				return ProbeResult{
+					Reachable: true,
+					Backend:   BackendAppleFM,
+					Models:    []string{string(ModelTinyText05B)},
+					ModelDetails: []BridgeModelInfo{
+						{ID: string(ModelTinyText05B), MemoryMB: 384, Status: ModelStateReady},
+					},
+					Health: &BridgeHealth{
+						Status:        "ok",
+						Backend:       BackendAppleFM,
+						ThermalState:  ThermalNominal,
+						BatterySafe:   &safe,
+						MemoryLimitMB: int(limit.Load()),
+					},
+				}, nil
+			},
+		})
+
+		st := em.ProbeBridge(context.Background())
+		if st.Budget.Allowed || !st.Budget.Degraded || st.Budget.ReasonCode != "memory_budget_exceeded" || st.Budget.MaxRecommendedModelBytes != 0 {
+			t.Fatalf("limit=%d: expected Status().Budget fail-closed, got %+v", negLimit, st.Budget)
+		}
+		if !st.Guardrails.Degraded || st.Guardrails.ReasonCode != "memory_budget_exceeded" || st.Guardrails.MemoryLimitMB != 0 {
+			t.Fatalf("limit=%d: expected Status().Guardrails fail-closed, got %+v", negLimit, st.Guardrails)
+		}
+		if st.ActiveBackend != BackendBuiltin {
+			t.Fatalf("limit=%d: expected ActiveBackend degraded to builtin, got %s", negLimit, st.ActiveBackend)
+		}
+		if gs := em.GuardrailStatus(); !gs.Degraded || gs.ReasonCode != "memory_budget_exceeded" || gs.MemoryLimitMB != 0 {
+			t.Fatalf("limit=%d: expected GuardrailStatus fail-closed, got %+v", negLimit, gs)
+		}
+		if dec := em.EvaluateBudget(ModelTinyText05B); dec.Allowed || !dec.Degraded || dec.ReasonCode != "memory_budget_exceeded" || dec.MaxRecommendedModelBytes != 0 {
+			t.Fatalf("limit=%d: expected EvaluateBudget fail-closed, got %+v", negLimit, dec)
+		}
+		if err := em.LoadModel(ModelTinyText05B); err == nil || !strings.Contains(err.Error(), "memory_budget_exceeded") {
+			t.Fatalf("limit=%d: expected LoadModel fail-closed, got err=%v", negLimit, err)
+		}
+		if eng, kind := em.activeBridgeIfAllowed(ModelTinyText05B); eng != nil || kind != BackendBuiltin {
+			t.Fatalf("limit=%d: expected activeBridgeIfAllowed fallback to builtin, got eng=%v kind=%s", negLimit, eng, kind)
+		}
+
+		// Recovery on healthy re-probe.
+		limit.Store(1024)
+		stRec := em.ProbeBridge(context.Background())
+		if !stRec.Budget.Allowed || stRec.Budget.Degraded || stRec.Guardrails.Degraded || stRec.Guardrails.MemoryLimitMB != 1024 {
+			t.Fatalf("limit=%d: expected recovery on positive MemoryLimitMB, got budget=%+v guardrails=%+v", negLimit, stRec.Budget, stRec.Guardrails)
+		}
+		if dec := em.EvaluateBudget(ModelTinyText05B); !dec.Allowed || dec.Degraded {
+			t.Fatalf("limit=%d: expected EvaluateBudget allowed after recovery, got %+v", negLimit, dec)
+		}
+
+		// Re-inject negative limit and verify SetBridgeEngine(nil) also recovers cleanly.
+		limit.Store(int64(negLimit))
+		_ = em.ProbeBridge(context.Background())
+		if dec := em.EvaluateBudget(ModelTinyText05B); dec.Allowed {
+			t.Fatalf("limit=%d: expected EvaluateBudget blocked again, got %+v", negLimit, dec)
+		}
+		em.SetBridgeEngine(nil)
+		if dec := em.EvaluateBudget(ModelTinyText05B); !dec.Allowed || dec.Degraded {
+			t.Fatalf("limit=%d: expected EvaluateBudget allowed after SetBridgeEngine(nil), got %+v", negLimit, dec)
+		}
+	}
+}
+
+func TestConcurrentMalformedBridgeProbeAndDisconnectRaceFree(t *testing.T) {
+	em := New(config.EdgeAIPreferences{
+		Enabled:           true,
+		Backend:           "auto",
+		MaxMemoryMB:       1024,
+		MinBatteryPercent: 20,
+		ThermalGuard:      "balanced",
+	})
+	em.SetTelemetryProvider(budgetTestTelemetry{tel: DeviceTelemetry{
+		BatteryPercent:    90,
+		AvailableMemoryMB: 4096,
+		Thermal:           ThermalNominal,
+	}})
+
+	badBridge := &fakeBridgeEngine{
+		name: BackendLlamaCpp,
+		probeFn: func(_ context.Context) (ProbeResult, error) {
+			return ProbeResult{
+				Reachable: true,
+				Backend:   BackendLlamaCpp,
+				Models:    []string{string(ModelTinyText05B)},
+				ModelDetails: []BridgeModelInfo{
+					{ID: string(ModelTinyText05B), MemoryMB: -100, Status: ModelStateReady},
+				},
+				Health: &BridgeHealth{
+					Status:        "ok",
+					MemoryLimitMB: -1,
+				},
+			}, nil
+		},
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			for j := 0; j < 25; j++ {
+				if (idx+j)%2 == 0 {
+					em.SetBridgeEngine(badBridge)
+					_ = em.ProbeBridge(context.Background())
+				} else {
+					em.SetBridgeEngine(nil)
+				}
+				_ = em.EvaluateBudget(ModelTinyText05B)
+				_ = em.GuardrailStatus()
+				_ = em.Status()
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	em.SetBridgeEngine(nil)
+	if dec := em.EvaluateBudget(ModelTinyText05B); !dec.Allowed || dec.Degraded {
+		t.Fatalf("expected clean baseline recovery after concurrent race stress, got %+v", dec)
+	}
+}

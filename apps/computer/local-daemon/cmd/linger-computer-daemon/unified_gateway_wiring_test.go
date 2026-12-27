@@ -1,9 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"image"
+	"image/color"
+	"image/png"
 	"io"
 	"net"
 	"net/http"
@@ -520,8 +524,8 @@ func TestOCRGatewayAdapterLoopbackDescriptorSecurityAndEndToEnd(t *testing.T) {
 		t.Fatalf("svc.Start: %v", err)
 	}
 	apiKey, _ := svc.SecretAPIKey()
-	png := []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d}
-	req, _ := http.NewRequest(http.MethodPost, status.BaseURL+"/ocr", strings.NewReader(string(png)))
+	png := minimalValidTestPNG(t)
+	req, _ := http.NewRequest(http.MethodPost, status.BaseURL+"/ocr", bytes.NewReader(png))
 	req.Header.Set("Authorization", "Bearer "+apiKey)
 	req.Header.Set("Content-Type", "image/png")
 	res, err := http.DefaultClient.Do(req)
@@ -690,7 +694,7 @@ func TestOCRGatewayAdapterProbeFailuresAndErrorRedaction(t *testing.T) {
 		t.Fatalf("Start: %v", err)
 	}
 	apiKey, _ := svc.SecretAPIKey()
-	png := []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d}
+	png := minimalValidTestPNG(t)
 
 	// 1. Probe 5xx under Air-Gap MUST return 503 (never 404/409) for both default and explicit model.
 	statusMode.Store(1)
@@ -831,4 +835,15 @@ func TestOCRGatewayAdapterProbeFailuresAndErrorRedaction(t *testing.T) {
 			}
 		})
 	}
+}
+
+func minimalValidTestPNG(t *testing.T) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, 1, 1))
+	img.Set(0, 0, color.RGBA{R: 255, G: 255, B: 255, A: 255})
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("encode test png: %v", err)
+	}
+	return buf.Bytes()
 }

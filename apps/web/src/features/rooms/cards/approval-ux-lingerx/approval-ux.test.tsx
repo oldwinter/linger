@@ -32,6 +32,8 @@ import {
 beforeAll(async () => {
   await Promise.all([
     import("../decision-card"),
+    import("../decision-agent-change-view"),
+    import("../decision-room-creation-view"),
     import("../decision-runtime-permission-view"),
     import("../decision-connector-write-view"),
     import("../decision-cli-action-view"),
@@ -1863,5 +1865,194 @@ describe("Gate Round 1 P1/P2 regressions (StrictMode)", () => {
     composer.dispatchEvent(emptyCooldownEnter);
     expect(emptyCooldownEnter.defaultPrevented).toBe(true);
     expect(onDecision).not.toHaveBeenCalled();
+  });
+
+  it("handles null and non-array elements in agent_change.changes and room_creation.initial_message_segments without crashing (#2751)", async () => {
+    const agentChangeWithNull = {
+      agent_change: {
+        action: "update",
+        agent_name: "Nova",
+        changes: [null, { after: "b", before: "a", field: "prompt" }],
+      },
+      card_type: "personal_notice",
+      decision_id: "dec_agent_null_2751",
+      decision_owner: sponsor,
+      expires_at: futureIso(),
+      intent: "decision_requested",
+      kind: "agent_change",
+      payload_digest:
+        "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      requester: agent,
+      status: "pending",
+      title: "Update Nova instructions",
+      version: 1,
+    } as unknown as DecisionMessageCard;
+
+    const agentChangeOnlyNull = {
+      ...agentChangeWithNull,
+      agent_change: {
+        action: "update",
+        agent_name: "Nova",
+        changes: [null],
+      },
+      decision_id: "dec_agent_only_null_2751",
+    } as unknown as DecisionMessageCard;
+
+    const agentChangeNonArray = {
+      ...agentChangeWithNull,
+      agent_change: {
+        action: "update",
+        agent_name: "Nova",
+        changes: "malformed",
+      },
+      decision_id: "dec_agent_non_array_2751",
+    } as unknown as DecisionMessageCard;
+
+    const roomCreationWithNull = {
+      card_type: "personal_notice",
+      decision_id: "dec_room_null_2751",
+      decision_owner: sponsor,
+      expires_at: futureIso(),
+      intent: "decision_requested",
+      kind: "room_creation",
+      payload_digest:
+        "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      requester: agent,
+      room_creation: {
+        initial_message_segments: [null, { content: "hi", type: "text" }],
+        member_ids: [null, sponsor.id],
+        name: "Launch Ops",
+      },
+      status: "pending",
+      title: "Create Launch Ops room",
+      version: 1,
+    } as unknown as DecisionMessageCard;
+
+    const roomCreationOnlyNull = {
+      ...roomCreationWithNull,
+      decision_id: "dec_room_only_null_2751",
+      room_creation: {
+        initial_message_segments: [null],
+        member_ids: [sponsor.id],
+        name: "Empty Ops",
+      },
+    } as unknown as DecisionMessageCard;
+
+    const roomCreationNonArray = {
+      ...roomCreationWithNull,
+      decision_id: "dec_room_non_array_2751",
+      room_creation: {
+        initial_message_segments: "malformed",
+        member_ids: "malformed",
+        name: "Malformed Ops",
+      },
+    } as unknown as DecisionMessageCard;
+
+    // Pure detector preserves valid truncation detection and never throws on null/non-array payloads.
+    expect(
+      detectApprovalPayloadTruncation({
+        card: agentChangeWithNull,
+        guardedSurface: true,
+        isExpanded: false,
+      }),
+    ).toEqual({
+      isTruncatedOrCollapsed: true,
+      reason: "collapsed_details",
+    });
+    expect(
+      detectApprovalPayloadTruncation({
+        card: agentChangeOnlyNull,
+        guardedSurface: true,
+        isExpanded: false,
+      }),
+    ).toEqual({ isTruncatedOrCollapsed: false, reason: "none" });
+    expect(
+      detectApprovalPayloadTruncation({
+        card: agentChangeNonArray,
+        guardedSurface: true,
+        isExpanded: false,
+      }),
+    ).toEqual({ isTruncatedOrCollapsed: false, reason: "none" });
+
+    expect(
+      detectApprovalPayloadTruncation({
+        card: roomCreationWithNull,
+        guardedSurface: true,
+        isExpanded: false,
+      }),
+    ).toEqual({
+      isTruncatedOrCollapsed: true,
+      reason: "collapsed_details",
+    });
+    expect(
+      detectApprovalPayloadTruncation({
+        card: roomCreationOnlyNull,
+        guardedSurface: true,
+        isExpanded: false,
+      }),
+    ).toEqual({ isTruncatedOrCollapsed: false, reason: "none" });
+    expect(
+      detectApprovalPayloadTruncation({
+        card: roomCreationNonArray,
+        guardedSurface: true,
+        isExpanded: false,
+      }),
+    ).toEqual({ isTruncatedOrCollapsed: false, reason: "none" });
+
+    // Full RoomMessageCard rendering in StrictMode (both guarded and non-guarded surfaces).
+    const unguardedAgentChange = {
+      ...agentChangeWithNull,
+      decision_id: "dec_agent_unguarded_2751",
+      payload_digest: undefined,
+    } as unknown as DecisionMessageCard;
+    const unguardedRoomCreation = {
+      ...roomCreationWithNull,
+      decision_id: "dec_room_unguarded_2751",
+      payload_digest: undefined,
+    } as unknown as DecisionMessageCard;
+
+    render(
+      <StrictMode>
+        <ApprovalKeyboardHost roomId="room_2751" tenantId="tenant_1">
+          <RoomMessageCard
+            card={agentChangeWithNull}
+            currentActorId={sponsor.id}
+            messageId="msg_agent_guarded_2751"
+            onDecision={vi.fn().mockResolvedValue(undefined)}
+            roomId="room_2751"
+            tenantId="tenant_1"
+          />
+          <RoomMessageCard
+            card={unguardedAgentChange}
+            currentActorId={sponsor.id}
+            messageId="msg_agent_unguarded_2751"
+            onDecision={vi.fn().mockResolvedValue(undefined)}
+            roomId="room_2751"
+            tenantId="tenant_1"
+          />
+          <RoomMessageCard
+            card={roomCreationWithNull}
+            currentActorId={sponsor.id}
+            messageId="msg_room_guarded_2751"
+            onDecision={vi.fn().mockResolvedValue(undefined)}
+            roomId="room_2751"
+            tenantId="tenant_1"
+          />
+          <RoomMessageCard
+            actorDisplayNames={{ [sponsor.id]: sponsor.display_name }}
+            card={unguardedRoomCreation}
+            currentActorId={sponsor.id}
+            messageId="msg_room_unguarded_2751"
+            onDecision={vi.fn().mockResolvedValue(undefined)}
+            roomId="room_2751"
+            tenantId="tenant_1"
+          />
+        </ApprovalKeyboardHost>
+      </StrictMode>,
+    );
+
+    await flushLazyCard();
+    expect(screen.getAllByText(/Nova/i).length).toBeGreaterThan(0);
+    expect(screen.getByText("hi")).toBeVisible();
   });
 });

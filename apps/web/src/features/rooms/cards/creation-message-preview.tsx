@@ -60,7 +60,14 @@ export function CreationMessagePreview({
   segments: readonly TeamHubMessageSegment[];
 }) {
   const t = useT();
-  const safeSegments = Array.isArray(segments) ? segments : [];
+  const safeSegments = Array.isArray(segments)
+    ? segments.filter(
+        (segment): segment is TeamHubMessageSegment =>
+          segment !== null &&
+          typeof segment === "object" &&
+          typeof segment.type === "string",
+      )
+    : [];
   const occurrences = new Map<string, number>();
   const structuredSegments = safeSegments.flatMap((segment) => {
     if (segment.type === "text") {
@@ -72,12 +79,13 @@ export function CreationMessagePreview({
     return [{ key: `${fingerprint}:${occurrence}`, segment }];
   });
   const visibleContent = safeSegments
-    .flatMap((segment) =>
-      segment.type === "text" &&
-      (segment.content ?? "").startsWith(taskOutputRequirementsPrefix)
+    .flatMap((segment) => {
+      const text = typeof segment.content === "string" ? segment.content : "";
+      return segment.type === "text" &&
+        text.startsWith(taskOutputRequirementsPrefix)
         ? []
-        : [segment.content ?? ""],
-    )
+        : [text];
+    })
     .join("");
 
   return (

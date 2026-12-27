@@ -23,6 +23,9 @@ import { TearOffHandle } from "@/features/rooms/chat/message-action-button";
 import { OwnMessageReceipts } from "@/features/rooms/chat/own-message-receipts";
 import { InterfaceContext } from "@/features/rooms/interface-mode/workspace-context";
 import { LayoutLauncher } from "@/features/rooms/living-ui/launcher";
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import uxA11yW1ZhCN from "@/i18n/locales/lingerx/ux-a11y-w1.zh-CN.json";
+import zhCN from "@/i18n/locales/zh-CN.json";
 import type { TeamHubMessage } from "@/features/teamhub/teamhub-types";
 
 import {
@@ -106,6 +109,7 @@ describe("Experimental features (Labs)", () => {
   });
 
   afterEach(() => {
+    resetLanguageForTest();
     vi.restoreAllMocks();
     window.localStorage.clear();
     resetExperimentalFeaturesSessionFallback();
@@ -114,7 +118,7 @@ describe("Experimental features (Labs)", () => {
     resetBotFmSession();
   });
 
-  it("defaults all Labs to off and allows only Studio and Briefing in Everyday mode", () => {
+  it("defaults all Labs to off and enforces strict Everyday mode isolation across every feature", () => {
     expect(EXPERIMENTAL_FEATURE_IDS).toEqual([
       "living-ui",
       "life-alchemy",
@@ -126,9 +130,7 @@ describe("Experimental features (Labs)", () => {
     ]);
     for (const def of EXPERIMENTAL_FEATURES) {
       expect(def.defaultEnabled).toBe(false);
-      expect(def.allowInSimpleMode).toBe(
-        def.id === "voice-companion-bot-fm" || def.id === "live-studio",
-      );
+      expect(def.allowInSimpleMode).toBe(false);
     }
     expect(experimentalFeatureForNavItem("studio")).toBe("live-studio");
     expect(experimentalFeatureForNavItem("briefing")).toBe(
@@ -237,8 +239,8 @@ describe("Experimental features (Labs)", () => {
     expect(screen.getByTestId("nav-studio").textContent).toBe("true");
     expect(screen.getByTestId("jump-briefing").textContent).toBe("true");
 
-    // Switching to Everyday Mode hides engineering-only labs (Instant Replay)
-    // while honoring the user's Labs toggle for Everyday-friendly Studio, Voice Companion and World Radio.
+    // Switching to Everyday Mode hides every experimental entry (including Studio and Briefing/Radio)
+    // while preserving the raw stored preferences for Engineering Mode.
     rerender(
       <InterfaceContext value={createInterfaceContextValue(true)}>
         <ExperimentalFeaturesProvider accountId="acct_sync">
@@ -250,8 +252,8 @@ describe("Experimental features (Labs)", () => {
     expect(screen.getByTestId("raw").textContent).toBe("true");
     expect(screen.getByTestId("effective").textContent).toBe("false");
     expect(screen.queryByTestId("gated-child")).toBeNull();
-    expect(screen.getByTestId("nav-studio").textContent).toBe("true");
-    expect(screen.getByTestId("jump-briefing").textContent).toBe("true");
+    expect(screen.getByTestId("nav-studio").textContent).toBe("false");
+    expect(screen.getByTestId("jump-briefing").textContent).toBe("false");
   });
 
   it("renders Settings -> Experimental features with live toggle, Open link, Disable all + Undo, and preserves feature data", () => {
@@ -349,7 +351,7 @@ describe("Experimental features (Labs)", () => {
   });
 
   it.each(["life-alchemy", "live-studio", "voice-companion-bot-fm"] as const)(
-    "keeps the opt-in gate and shows Everyday restrictions only where applicable for %s",
+    "keeps the opt-in gate and shows Everyday restrictions for %s",
     async (featureId) => {
       const load = vi.fn(async () => ({
         Component: () => <div>Loaded lab</div>,
@@ -368,7 +370,7 @@ describe("Experimental features (Labs)", () => {
       expect(await screen.findByText("Loaded lab")).toBeVisible();
       expect(
         Boolean(screen.queryByTestId("experimental-route-simple-banner")),
-      ).toBe(featureId === "life-alchemy");
+      ).toBe(true);
     },
   );
 
@@ -701,4 +703,68 @@ describe("Experimental features (Labs)", () => {
     });
     expect(screen.getByTestId("fallback-flag").textContent).toBe("false");
   });
+
+  it.each(["en", "zh-CN"] as const)(
+    "gives every enabled experimental Open link a unique target-scoped accessible name while keeping compact visible text (%s)",
+    async (language) => {
+      await setLanguage(language);
+      const routeFeatures = EXPERIMENTAL_FEATURES.filter((feature) =>
+        Boolean(feature.routeSuffix),
+      );
+      expect(routeFeatures).toHaveLength(4);
+      for (const feature of routeFeatures) {
+        setExperimentalFeatureEnabled("acct_a11y", feature.id, true);
+      }
+
+      render(
+        <MemoryRouter initialEntries={["/t/tenant_1/settings/labs"]}>
+          <InterfaceContext value={createInterfaceContextValue(false)}>
+            <ExperimentalFeaturesProvider accountId="acct_a11y">
+              <Routes>
+                <Route
+                  element={<LabsSettingsPage />}
+                  path="/t/:tenantId/settings/labs"
+                />
+              </Routes>
+            </ExperimentalFeaturesProvider>
+          </InterfaceContext>
+        </MemoryRouter>,
+      );
+
+      const expectedVisibleLabel =
+        language === "zh-CN" ? zhCN.labs.openFeature : "Open";
+      const expectedFeatureTitles =
+        language === "zh-CN"
+          ? [
+              zhCN.labs.featureLifeAlchemyTitle,
+              zhCN.labs.featureTearOffPinnedCardsTitle,
+              zhCN.labs.featureLiveStudioTitle,
+              zhCN.labs.featureVoiceCompanionBotFmTitle,
+            ]
+          : [
+              "Monthly receipts & Sunday Zine",
+              "Commute briefing tear-off & Pinned live cards",
+              "Live Studio & Supervisor Whip",
+              "Soundscape & World Radio (Bot FM)",
+            ];
+      const expectedAriaNames = expectedFeatureTitles.map((featureTitle) =>
+        language === "zh-CN"
+          ? uxA11yW1ZhCN.uxA11yW1.openLabFeatureTarget.replace(
+              "{feature}",
+              featureTitle,
+            )
+          : `Open ${featureTitle}`,
+      );
+
+      const links = screen.getAllByRole("link");
+      expect(links).toHaveLength(4);
+      const ariaNames = links.map((link) => link.getAttribute("aria-label"));
+      expect(ariaNames).toEqual(expectedAriaNames);
+      expect(new Set(ariaNames).size).toBe(4);
+      for (const link of links) {
+        expect(link.textContent?.trim()).toBe(expectedVisibleLabel);
+        expect(link.getAttribute("aria-label")).not.toMatch(/undefined|:\s*$/);
+      }
+    },
+  );
 });

@@ -20,11 +20,127 @@ const (
 	byokDetectedBackendLMStudio = "lmstudio"
 	byokDetectedBackendLlamaCpp = "llamacpp"
 
+	byokLlamaPropsTimeout   = 1500 * time.Millisecond
 	byokNativeProbeTimeout  = 1500 * time.Millisecond
 	byokNativeShowTimeout   = 800 * time.Millisecond
 	byokNativeMaxProbeBytes = 2 << 20
 	byokMaxOllamaShowModels = 8
 )
+
+func isBuiltinDeveloperRoleCompatHost(rawBaseURL string) bool {
+	parsed, err := url.Parse(strings.TrimSpace(rawBaseURL))
+	if err != nil {
+		return false
+	}
+	host := strings.TrimRight(strings.ToLower(parsed.Hostname()), ".")
+	return host == "api.openai.com" || host == "openrouter.ai" || strings.HasSuffix(host, ".openrouter.ai")
+}
+
+func llamaPropsURL(rawBaseURL string) string {
+	parsed, err := url.Parse(strings.TrimSpace(rawBaseURL))
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		return ""
+	}
+	p := strings.TrimRight(parsed.Path, "/")
+	p = strings.TrimSuffix(p, "/v1")
+	parsed.Path = p + "/props"
+	parsed.RawPath = ""
+	parsed.RawQuery = ""
+	parsed.Fragment = ""
+	return parsed.String()
+}
+
+func fetchLlamaPropsDoc(ctx context.Context, client *http.Client, baseURL, apiKey string, private bool) (doc map[string]any, definitiveNonLlama bool) {
+	if !private || isBuiltinDeveloperRoleCompatHost(baseURL) {
+		return nil, true
+	}
+	propsURL := llamaPropsURL(baseURL)
+	if propsURL == "" {
+		return nil, false
+	}
+	probeCtx := ctx
+	var cancel context.CancelFunc
+	if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > byokLlamaPropsTimeout {
+		probeCtx, cancel = context.WithTimeout(ctx, byokLlamaPropsTimeout)
+		defer cancel()
+	}
+	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, propsURL, nil)
+	if err != nil {
+		return nil, false
+	}
+	setByokHeaders(req, "openai-chat", apiKey)
+	httpClient := byokHTTPClient(client, req.URL)
+	if client == nil {
+		defer httpClient.CloseIdleConnections()
+	}
+	resp, err := doObserved(httpClient, req, "probe", "metadata")
+	if err != nil {
+		return nil, false
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode == http.StatusTooManyRequests ||
+		(resp.StatusCode >= 500 && resp.StatusCode != http.StatusNotImplemented) {
+		return nil, false
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, true
+	}
+	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, maxByokProbeBytes+1))
+	if readErr != nil {
+		return nil, false
+	}
+	if len(raw) > maxByokProbeBytes {
+		return nil, true
+	}
+	var parsed map[string]any
+	if json.Unmarshal(raw, &parsed) != nil {
+		return nil, true
+	}
+	return parsed, false
+}
+
+func extractLlamaPropsSlots(doc map[string]any, limit uint64) uint64 {
+	if doc == nil {
+		return 0
+	}
+	_, hasGenSettings := doc["default_generation_settings"].(map[string]any)
+	modelPath, _ := doc["model_path"].(string)
+	buildInfo, _ := doc["build_info"].(string)
+	if !hasGenSettings && strings.TrimSpace(modelPath) == "" && strings.TrimSpace(buildInfo) == "" {
+		return 0
+	}
+	slots, ok := parsePositiveUint64(doc["total_slots"], limit)
+	if !ok {
+		return 0
+	}
+	return slots
+}
+
+func parsePositiveUint64(raw any, limit uint64) (uint64, bool) {
+	switch value := raw.(type) {
+	case float64:
+		if value < 1 || value > float64(limit) || value != float64(uint64(value)) {
+			return 0, false
+		}
+		return uint64(value), true
+	case int:
+		if value < 1 || uint64(value) > limit {
+			return 0, false
+		}
+		return uint64(value), true
+	case int64:
+		if value < 1 || uint64(value) > limit {
+			return 0, false
+		}
+		return uint64(value), true
+	case uint64:
+		if value < 1 || value > limit {
+			return 0, false
+		}
+		return value, true
+	}
+	return 0, false
+}
 
 // LlamaPropsMetadata holds extended read-only metadata extracted from a private
 // llama.cpp GET /props response.
@@ -99,12 +215,11 @@ func byokNativeJSONRequest(
 		return nil, false
 	}
 	setByokHeaders(req, "openai-chat", apiKey)
-	plainHTTP := strings.EqualFold(req.URL.Scheme, "http")
-	httpClient := byokHTTPClient(client, private, plainHTTP)
+	httpClient := byokHTTPClient(client, req.URL)
 	if client == nil {
 		defer httpClient.CloseIdleConnections()
 	}
-	resp, err := httpClient.Do(req)
+	resp, err := doObserved(httpClient, req, "probe", "metadata")
 	if err != nil {
 		return nil, false
 	}
@@ -574,7 +689,7 @@ func enrichByokModelList(
 	endpoint ByokEndpoint,
 	rows []wire.ByokModel,
 ) string {
-	if !endpoint.Private || piHostUsesBuiltinDeveloperRoleCompat(endpoint.BaseURL) {
+	if !endpoint.Private || isBuiltinDeveloperRoleCompatHost(endpoint.BaseURL) {
 		return ""
 	}
 	origin := byokOriginURL(endpoint.BaseURL)
@@ -659,7 +774,7 @@ func probeByokNativeModelInfo(
 	client *http.Client,
 	endpoint ByokEndpoint,
 ) (string, *wire.ByokModel) {
-	if !endpoint.Private || piHostUsesBuiltinDeveloperRoleCompat(endpoint.BaseURL) {
+	if !endpoint.Private || isBuiltinDeveloperRoleCompatHost(endpoint.BaseURL) {
 		return "", nil
 	}
 	origin := byokOriginURL(endpoint.BaseURL)

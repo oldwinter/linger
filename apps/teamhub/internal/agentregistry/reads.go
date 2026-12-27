@@ -135,61 +135,188 @@ func (s *Service) AgentIdentity(ctx context.Context, agentID string) (teamhubint
 		identity.KnowledgeSources = &projected
 	}
 	if provider := s.getZoneContextProvider(); provider != nil {
-		zoneSources, zoneErr := provider(ctx, registration.TenantID, registration.ActorID)
-		if zoneErr != nil {
+		zoneOwnerAccountID, ownerErr := s.resolveZoneOwnerAccountID(ctx, registration, sponsor)
+		if ownerErr != nil {
 			if s.logger != nil {
-				s.logger.WarnContext(ctx, "agentregistry.zone_context_resolve_failed",
+				s.logger.WarnContext(ctx, "agentregistry.zone_owner_resolve_failed",
 					"tenant_id", registration.TenantID,
 					"agent_actor_id", registration.ActorID,
-					"error", zoneErr,
+					"error", ownerErr,
 				)
 			}
-		} else if len(zoneSources) > 0 {
-			const maxIdentityKnowledgeSources = 50
-			var projected []teamhubinternal.AgentIdentityKnowledgeSource
-			if identity.KnowledgeSources != nil {
-				projected = append(projected, (*identity.KnowledgeSources)...)
-			}
-			for _, zs := range zoneSources {
-				if len(projected) >= maxIdentityKnowledgeSources {
-					break
+		} else if zoneOwnerAccountID != "" {
+			zoneSources, zoneErr := provider(ctx, registration.TenantID, zoneOwnerAccountID, registration.ActorID)
+			if zoneErr != nil {
+				if s.logger != nil {
+					s.logger.WarnContext(ctx, "agentregistry.zone_context_resolve_failed",
+						"tenant_id", registration.TenantID,
+						"account_id", zoneOwnerAccountID,
+						"agent_actor_id", registration.ActorID,
+						"error", zoneErr,
+					)
 				}
-				if strings.TrimSpace(zs.ID) == "" || strings.TrimSpace(zs.Title) == "" {
-					continue
-				}
-				kind := teamhubinternal.HelperKnowledgeSourceKind(zs.SourceKind)
-				if kind != teamhubinternal.HelperKnowledgeSourceKindDocument && kind != teamhubinternal.HelperKnowledgeSourceKindWikiPage {
-					continue
-				}
-				item := teamhubinternal.AgentIdentityKnowledgeSource{
-					Id:         zs.ID,
-					SourceKind: kind,
-					Title:      truncateKnowledgeExcerpt(zs.Title, 200),
-				}
-				if zs.DocumentID != "" {
-					docID := zs.DocumentID
-					item.DocumentId = &docID
-				}
-				if zs.WikiPageKey != "" {
-					pageKey := zs.WikiPageKey
-					item.WikiPageKey = &pageKey
-				}
-				if zs.ProvenanceLabel != "" {
-					label := truncateKnowledgeExcerpt(zs.ProvenanceLabel, 200)
-					item.ProvenanceLabel = &label
-				}
-				if zs.Excerpt != "" {
-					excerpt := truncateKnowledgeExcerpt(zs.Excerpt, 1200)
-					item.Excerpt = &excerpt
-				}
-				projected = append(projected, item)
-			}
-			if len(projected) > 0 {
-				identity.KnowledgeSources = &projected
+			} else if len(zoneSources) > 0 {
+				identity.KnowledgeSources = mergeZoneKnowledgeSources(identity.KnowledgeSources, zoneSources)
 			}
 		}
 	}
 	return identity, nil
+}
+
+func resolveZoneOwnerActorID(registration store.GetAgentRegistrationForIdentityByExternalIDRow) string {
+	// AgentIdentity has no per-request initiating caller account, so only a
+	// strictly single-human-exclusive sponsor-scoped agent may project its
+	// owner's personal Project Context Zone knowledge sources.
+	if strings.TrimSpace(registration.VisibilityScope) != "sponsor" {
+		return ""
+	}
+	sponsorID := strings.TrimSpace(registration.CreatedByActorID)
+	if sponsorID == "" {
+		return ""
+	}
+	var ownerID string
+	if registration.AgentType == "anotherme" {
+		if registration.UserArtifactOwnerActorID.Valid {
+			ownerID = strings.TrimSpace(registration.UserArtifactOwnerActorID.String)
+		}
+		if ownerID == "" && registration.RepresentedHumanActorID.Valid {
+			ownerID = strings.TrimSpace(registration.RepresentedHumanActorID.String)
+		}
+		if registration.RepresentedHumanActorID.Valid {
+			if repID := strings.TrimSpace(registration.RepresentedHumanActorID.String); repID != "" && repID != ownerID {
+				return ""
+			}
+		}
+	} else if registration.UserArtifactOwnerActorID.Valid {
+		ownerID = strings.TrimSpace(registration.UserArtifactOwnerActorID.String)
+	}
+	if ownerID == "" || ownerID != sponsorID {
+		// When created_by_actor_id differs from the owner, the sponsor can still
+		// reach the agent (for example via Direct Room), so fail closed.
+		return ""
+	}
+	return ownerID
+}
+
+func (s *Service) resolveZoneOwnerAccountID(
+	ctx context.Context,
+	registration store.GetAgentRegistrationForIdentityByExternalIDRow,
+	sponsor store.Actor,
+) (string, error) {
+	ownerActorID := resolveZoneOwnerActorID(registration)
+	if ownerActorID == "" {
+		// Workspace-shared or ownerless agent: fail closed with no personal zone context.
+		return "", nil
+	}
+	if ownerActorID != sponsor.ID || sponsor.Kind != "human" || !sponsor.AccountID.Valid {
+		return "", nil
+	}
+	ownerAccountID := strings.TrimSpace(sponsor.AccountID.String)
+	if ownerAccountID == "" {
+		return "", nil
+	}
+	// Even a sponsor-scoped agent becomes multi-account accessible once it shares
+	// an active room with another human actor; fail closed unless strictly exclusive.
+	shared, err := s.agentHasOtherHumanRoomMember(ctx, registration.TenantID, registration.ActorID, ownerActorID)
+	if err != nil {
+		return "", err
+	}
+	if shared {
+		return "", nil
+	}
+	return ownerAccountID, nil
+}
+
+func (s *Service) agentHasOtherHumanRoomMember(ctx context.Context, tenantID, agentActorID, ownerActorID string) (bool, error) {
+	if s == nil {
+		return true, nil
+	}
+	if s.agentSharedRoomCheck != nil {
+		return s.agentSharedRoomCheck(ctx, tenantID, agentActorID, ownerActorID)
+	}
+	if s.pool == nil {
+		return true, nil
+	}
+	var shared bool
+	err := s.pool.QueryRow(ctx, `
+SELECT (
+	EXISTS (
+		SELECT 1
+		FROM active_room_members agent_m
+		JOIN active_room_members other_m
+		  ON other_m.room_id = agent_m.room_id
+		 AND other_m.tenant_id = agent_m.tenant_id
+		JOIN actors other_actor
+		  ON other_actor.id = other_m.actor_id
+		 AND other_actor.tenant_id = other_m.tenant_id
+		 AND other_actor.kind = 'human'
+		WHERE agent_m.tenant_id = $1
+		  AND agent_m.actor_id = $2
+		  AND other_actor.id <> $3
+	)
+	OR EXISTS (
+		SELECT 1
+		FROM rooms dr
+		WHERE dr.tenant_id = $1
+		  AND dr.direct_agent_actor_id = $2
+		  AND dr.deleted_at IS NULL
+		  AND dr.direct_human_actor_id IS NOT NULL
+		  AND dr.direct_human_actor_id <> $3
+	)
+)`, tenantID, agentActorID, ownerActorID).Scan(&shared)
+	if err != nil {
+		return true, err
+	}
+	return shared, nil
+}
+
+func mergeZoneKnowledgeSources(
+	existing *[]teamhubinternal.AgentIdentityKnowledgeSource,
+	zoneSources []ZoneKnowledgeSource,
+) *[]teamhubinternal.AgentIdentityKnowledgeSource {
+	const maxIdentityKnowledgeSources = 50
+	var projected []teamhubinternal.AgentIdentityKnowledgeSource
+	if existing != nil {
+		projected = append(projected, (*existing)...)
+	}
+	for _, zs := range zoneSources {
+		if len(projected) >= maxIdentityKnowledgeSources {
+			break
+		}
+		if strings.TrimSpace(zs.ID) == "" || strings.TrimSpace(zs.Title) == "" {
+			continue
+		}
+		kind := teamhubinternal.HelperKnowledgeSourceKind(zs.SourceKind)
+		if kind != teamhubinternal.HelperKnowledgeSourceKindDocument && kind != teamhubinternal.HelperKnowledgeSourceKindWikiPage {
+			continue
+		}
+		item := teamhubinternal.AgentIdentityKnowledgeSource{
+			Id:         zs.ID,
+			SourceKind: kind,
+			Title:      truncateKnowledgeExcerpt(zs.Title, 200),
+		}
+		if zs.DocumentID != "" {
+			docID := zs.DocumentID
+			item.DocumentId = &docID
+		}
+		if zs.WikiPageKey != "" {
+			pageKey := zs.WikiPageKey
+			item.WikiPageKey = &pageKey
+		}
+		if zs.ProvenanceLabel != "" {
+			label := truncateKnowledgeExcerpt(zs.ProvenanceLabel, 200)
+			item.ProvenanceLabel = &label
+		}
+		if zs.Excerpt != "" {
+			excerpt := truncateKnowledgeExcerpt(zs.Excerpt, 1200)
+			item.Excerpt = &excerpt
+		}
+		projected = append(projected, item)
+	}
+	if len(projected) == 0 {
+		return existing
+	}
+	return &projected
 }
 
 func knowledgeExcerpt(content, label string) string {

@@ -11,14 +11,18 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 	artifactstore "github.com/simplexai-labs/linger/apps/teamhub/internal/artifact"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/platform/migrations"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	testdb "github.com/simplexai-labs/linger/apps/teamhub/tests/testsupport/database"
 )
 
@@ -933,5 +937,908 @@ func TestLibraryGalleryPostgresHiddenOnlyCursorPagination65Items(t *testing.T) {
 		Limit:      30,
 	}); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("cross-mode cursor err=%v want ErrInvalidInput", err)
+	}
+}
+
+func TestLibraryGalleryPostgresAccessParityWithResolveV2(t *testing.T) {
+	pool, _ := setupIsolatedGalleryPool(t)
+	ctx := t.Context()
+	svc := New(pool)
+
+	const (
+		tenantID     = "tenant_gal_parity"
+		accountAlice = "acc_gal_parity_alice"
+		accountBob   = "acc_gal_parity_bob"
+		accountCarol = "acc_gal_parity_carol"
+		actorAlice   = "act_gal_parity_alice"
+		actorBob     = "act_gal_parity_bob"
+		actorCarol   = "act_gal_parity_carol"
+
+		agentAlice        = "ag_gal_parity_alice"
+		agentBobAnotherMe = "ag_gal_parity_bob_anotherme"
+		agentOverrideCar  = "ag_gal_parity_override_carol"
+		agentRevokedAlice = "ag_gal_parity_revoked_alice"
+
+		roomShared   = "room_gal_parity_shared"
+		roomExtraBob = "room_gal_parity_extra_bob"
+		roomDelBob   = "room_gal_parity_del_bob"
+	)
+
+	mustExec := func(sql string, args ...any) {
+		t.Helper()
+		if _, err := pool.Exec(ctx, sql, args...); err != nil {
+			t.Fatalf("exec %q: %v", sql, err)
+		}
+	}
+
+	mustExec(`INSERT INTO accounts(id, email, password_hash) VALUES
+		($1, 'alice-parity@example.test', 'h1'),
+		($2, 'bob-parity@example.test', 'h2'),
+		($3, 'carol-parity@example.test', 'h3')`,
+		accountAlice, accountBob, accountCarol)
+
+	mustExec(`INSERT INTO actors(id, tenant_id, kind, display_name, account_id, handle) VALUES
+		($1, $4, 'human', 'Alice', $5, NULL),
+		($2, $4, 'human', 'Bob', $6, NULL),
+		($3, $4, 'human', 'Carol', $7, NULL),
+		($8, $4, 'agent', 'Alice Agent', NULL, 'alice_agent'),
+		($9, $4, 'agent', 'Bob AnotherMe', NULL, 'bob_anotherme'),
+		($10, $4, 'agent', 'Override Agent', NULL, 'override_agent'),
+		($11, $4, 'agent', 'Revoked Agent', NULL, 'revoked_agent')`,
+		actorAlice, actorBob, actorCarol, tenantID,
+		accountAlice, accountBob, accountCarol,
+		agentAlice, agentBobAnotherMe, agentOverrideCar, agentRevokedAlice)
+
+	// Four agents exercising COALESCE(user_artifact_owner_actor_id, represented_human_actor_id, created_by_actor_id)
+	// plus revoked agent status parity with resolve_human_document_access_v2.
+	mustExec(`INSERT INTO agent_registrations(
+		actor_id, tenant_id, agent_management_id, status, instructions, runtime_model,
+		created_by_actor_id, agent_type, represented_human_actor_id, user_artifact_owner_actor_id,
+		computer_id, local_runtime_type, workspace_grant_id
+	) VALUES
+		($1, $5, 'agm_p_alice', 'active', 'inst', 'model', $6, 'general', NULL, NULL, 'comp1', 'codex', 'grant1'),
+		($2, $5, 'agm_p_bob_am', 'active', 'inst', 'model', $6, 'anotherme', $7, NULL, 'comp1', 'codex', 'grant1'),
+		($3, $5, 'agm_p_override', 'active', 'inst', 'model', $6, 'general', NULL, $8, 'comp1', 'codex', 'grant1'),
+		($4, $5, 'agm_p_revoked', 'revoked', 'inst', 'model', $6, 'general', NULL, NULL, NULL, NULL, NULL)`,
+		agentAlice, agentBobAnotherMe, agentOverrideCar, agentRevokedAlice,
+		tenantID, actorAlice, actorBob, actorCarol)
+
+	// Migration 00852's BEFORE INSERT trigger initialize_agent_user_artifact_owner
+	// auto-populates user_artifact_owner_actor_id from created_by_actor_id on INSERT
+	// for general agents, but leaves NULL untouched on UPDATE. Clear it explicitly so
+	// agentAlice exercises a genuine NULL user_artifact_owner_actor_id fallback to
+	// created_by_actor_id in COALESCE(user_artifact_owner_actor_id, represented_human_actor_id, created_by_actor_id).
+	mustExec(`UPDATE agent_registrations
+		SET user_artifact_owner_actor_id = NULL
+		WHERE tenant_id = $1 AND actor_id = $2`,
+		tenantID, agentAlice)
+	var aliceAgentOwnerIsNull, aliceAgentRepIsNull bool
+	var aliceAgentCreatedBy string
+	if err := pool.QueryRow(ctx, `
+		SELECT user_artifact_owner_actor_id IS NULL,
+		       represented_human_actor_id IS NULL,
+		       created_by_actor_id
+		FROM agent_registrations
+		WHERE tenant_id = $1 AND actor_id = $2`,
+		tenantID, agentAlice).Scan(&aliceAgentOwnerIsNull, &aliceAgentRepIsNull, &aliceAgentCreatedBy); err != nil {
+		t.Fatalf("verify NULL owner fixture for %s: %v", agentAlice, err)
+	}
+	if !aliceAgentOwnerIsNull || !aliceAgentRepIsNull || aliceAgentCreatedBy != actorAlice {
+		t.Fatalf("agent %s fixture must have NULL user_artifact_owner_actor_id and represented_human_actor_id with created_by=%q: owner_is_null=%v rep_is_null=%v created_by=%q",
+			agentAlice, actorAlice, aliceAgentOwnerIsNull, aliceAgentRepIsNull, aliceAgentCreatedBy)
+	}
+
+	mustExec(`INSERT INTO rooms(id, tenant_id, name, created_by_actor_id, deletion_started_at, deletion_started_by_actor_id) VALUES
+		($1, $4, 'Shared Gallery Room', $5, NULL, NULL),
+		($2, $4, 'Bob Extra Room', $5, NULL, NULL),
+		($3, $4, 'Deleting Bob Room', $5, now(), $5)`,
+		roomShared, roomExtraBob, roomDelBob, tenantID, actorAlice)
+
+	for _, m := range [][2]string{
+		{roomShared, actorAlice},
+		{roomShared, actorBob},
+		{roomShared, actorCarol},
+		{roomExtraBob, actorBob},
+		{roomDelBob, actorBob},
+	} {
+		mustExec(`INSERT INTO room_members(room_id, tenant_id, actor_id, role, added_by_actor_id, membership_epoch_id)
+			VALUES($1, $2, $3, 'member', $4, $5)`,
+			m[0], tenantID, m[1], actorAlice, "ep_p_"+m[0]+"_"+m[1])
+	}
+
+	// Work items for all five task-access branches.
+	mustExec(`INSERT INTO work_items(id, tenant_id, number, kind, title, created_by_actor_id, updated_by_actor_id) VALUES
+		('wi_p_creator_bob', $1, 1, 'task', 'Bob Task', $3, $3),
+		('wi_p_assign_carol', $1, 2, 'task', 'Carol Assigned', $2, $2),
+		('wi_p_desc_carol', $1, 3, 'task', 'Carol Desc Ref', $2, $2),
+		('wi_p_comment_bob', $1, 4, 'task', 'Bob Comment Ref', $2, $2),
+		('wi_p_grant_carol', $1, 5, 'task', 'Carol Grant', $2, $2)`,
+		tenantID, actorAlice, actorBob)
+	mustExec(`INSERT INTO work_item_assignments(work_item_id, tenant_id, actor_id, assigned_by_actor_id)
+		VALUES('wi_p_assign_carol', $1, $2, $3)`, tenantID, actorCarol, actorAlice)
+	mustExec(`INSERT INTO work_item_description_references(work_item_id, tenant_id, actor_id, ordinal)
+		VALUES('wi_p_desc_carol', $1, $2, 0)`, tenantID, actorCarol)
+	mustExec(`INSERT INTO work_item_comments(id, work_item_id, tenant_id, author_actor_id, body, segments)
+		VALUES('wic_p_1', 'wi_p_comment_bob', $1, $2, 'ref', '[{"type":"text","content":"ref"}]'::jsonb)`, tenantID, actorAlice)
+	mustExec(`INSERT INTO work_item_comment_references(comment_id, work_item_id, tenant_id, actor_id)
+		VALUES('wic_p_1', 'wi_p_comment_bob', $1, $2)`, tenantID, actorBob)
+	mustExec(`INSERT INTO work_item_access_grants(work_item_id, tenant_id, actor_id, granted_by_actor_id)
+		VALUES('wi_p_grant_carol', $1, $2, $3)`, tenantID, actorCarol, actorAlice)
+
+	// Personal wikis: active for Carol, soft-deleted for Bob.
+	mustExec(`INSERT INTO personal_wikis(id, tenant_id, owner_actor_id, deleted_at) VALUES
+		('wiki_p_carol', $1, $2, NULL),
+		('wiki_p_bob_del', $1, $3, now())`, tenantID, actorCarol, actorBob)
+
+	type seededDoc struct {
+		docID string
+		verID string
+	}
+	baseTime := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+	seq := 0
+	allDocs := make([]seededDoc, 0, 20)
+	insertDocWithMsg := func(slug, ownerID, ownerKind string, trash, purge bool) seededDoc {
+		t.Helper()
+		seq++
+		docID := "doc_p_" + slug
+		verID := "ver_p_" + slug
+		msgID := "msg_p_" + slug
+		filename := slug + ".png"
+		sha := fmt.Sprintf("%064x", seq)
+		createdAt := baseTime.Add(time.Duration(seq) * time.Minute)
+		mustExec(`INSERT INTO documents(
+			id, tenant_id, title, format, owner_actor_id, owner_actor_kind,
+			creator_actor_id, creator_actor_kind, status, created_at, updated_at
+		) VALUES($1, $2, $3, 'binary', $4, $5, $4, $5, 'active', $6, $6)`,
+			docID, tenantID, filename, ownerID, ownerKind, createdAt)
+		source := "ordinary_upload"
+		if ownerKind == "agent" {
+			source = "agent_publication"
+		}
+		mustExec(`INSERT INTO document_versions(
+			id, tenant_id, document_id, version_number, filename, representation_format,
+			media_type, size_bytes, sha256, content_object_id, source, created_by_actor_id,
+			image_width, image_height, created_at
+		) VALUES($1, $2, $3, 1, $4, 'binary', 'image/png', 1024, $5, $6, $7, $8, 128, 128, $9)`,
+			verID, tenantID, docID, filename, sha, "obj_p_"+slug, source, ownerID, createdAt)
+		mustExec(`UPDATE documents SET current_version_id = $1 WHERE id = $2`, verID, docID)
+		if trash || purge {
+			trashedAt := createdAt.Add(time.Second)
+			mustExec(`UPDATE documents SET status = 'trashed', trashed_at = $1, updated_at = $1 WHERE id = $2`, trashedAt, docID)
+			if purge {
+				purgedAt := trashedAt.Add(time.Second)
+				mustExec(`UPDATE documents SET purged_at = $1, updated_at = $1 WHERE id = $2`, purgedAt, docID)
+			}
+		}
+
+		segmentsJSON, _ := json.Marshal([]map[string]any{{
+			"type":                "file",
+			"content":             filename,
+			"document_id":         docID,
+			"document_version_id": verID,
+			"filename":            filename,
+			"media_type":          "image/png",
+		}})
+		attachmentsJSON, _ := json.Marshal([]map[string]any{{
+			"id":                  "att_p_" + slug,
+			"document_id":         docID,
+			"document_version_id": verID,
+			"filename":            filename,
+			"media_type":          "image/png",
+			"size_bytes":          1024,
+			"sha256":              sha,
+		}})
+		mustExec(`INSERT INTO messages(
+			id, tenant_id, room_id, author_actor_id, body, created_at, segments, attachments
+		) VALUES($1, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb)`,
+			msgID, tenantID, roomShared, actorAlice, filename, createdAt, string(segmentsJSON), string(attachmentsJSON))
+
+		sd := seededDoc{docID: docID, verID: verID}
+		allDocs = append(allDocs, sd)
+		return sd
+	}
+
+	// Branch 1 & Branch 2 (human owner + agent effective owner precedence + enterprise isolation).
+	_ = insertDocWithMsg("owner_alice", actorAlice, "human", false, false)
+	agentAliceDoc := insertDocWithMsg("agent_alice", agentAlice, "agent", false, false)
+	bobAnotherMeDoc := insertDocWithMsg("agent_bob_anotherme", agentBobAnotherMe, "agent", false, false)
+	carolOverrideDoc := insertDocWithMsg("agent_override_carol", agentOverrideCar, "agent", false, false)
+	_ = insertDocWithMsg("agent_revoked_alice", agentRevokedAlice, "agent", false, false)
+
+	// Branch 3: direct collaborator active vs revoked.
+	collabActive := insertDocWithMsg("collab_active_bob", actorAlice, "human", false, false)
+	mustExec(`INSERT INTO document_direct_collaborators(
+		id, tenant_id, document_id, target_actor_id, role, status, grantor_actor_id, version, revoked_at
+	) VALUES('dc_p_active', $1, $2, $3, 'viewer', 'active', $4, 1, NULL)`,
+		tenantID, collabActive.docID, actorBob, actorAlice)
+	collabRevoked := insertDocWithMsg("collab_revoked_bob", actorAlice, "human", false, false)
+	mustExec(`INSERT INTO document_direct_collaborators(
+		id, tenant_id, document_id, target_actor_id, role, status, grantor_actor_id, version, revoked_at
+	) VALUES('dc_p_revoked', $1, $2, $3, 'editor', 'revoked', $4, 1, now())`,
+		tenantID, collabRevoked.docID, actorBob, actorAlice)
+
+	// Branch 4: room binding active on another room, deleting room, and suspended binding.
+	roomActive := insertDocWithMsg("room_bind_bob", actorAlice, "human", false, false)
+	mustExec(`INSERT INTO document_context_bindings(id, tenant_id, document_id, binding_kind, room_id, status, role)
+		VALUES('dcb_p_room_act', $1, $2, 'room', $3, 'active', 'viewer')`,
+		tenantID, roomActive.docID, roomExtraBob)
+	roomDeleting := insertDocWithMsg("room_bind_deleting_bob", actorAlice, "human", false, false)
+	mustExec(`INSERT INTO document_context_bindings(id, tenant_id, document_id, binding_kind, room_id, status, role)
+		VALUES('dcb_p_room_del', $1, $2, 'room', $3, 'active', 'editor')`,
+		tenantID, roomDeleting.docID, roomDelBob)
+	roomSuspended := insertDocWithMsg("room_bind_suspended_bob", actorAlice, "human", false, false)
+	mustExec(`INSERT INTO document_context_bindings(id, tenant_id, document_id, binding_kind, room_id, status, role)
+		VALUES('dcb_p_room_susp', $1, $2, 'room', $3, 'suspended', 'editor')`,
+		tenantID, roomSuspended.docID, roomExtraBob)
+
+	// Branch 5: all five work_item access paths.
+	taskCreator := insertDocWithMsg("task_creator_bob", actorAlice, "human", false, false)
+	mustExec(`INSERT INTO document_context_bindings(id, tenant_id, document_id, binding_kind, work_item_id, status, role)
+		VALUES('dcb_p_t1', $1, $2, 'task', 'wi_p_creator_bob', 'active', 'viewer')`, tenantID, taskCreator.docID)
+	taskAssign := insertDocWithMsg("task_assign_carol", actorAlice, "human", false, false)
+	mustExec(`INSERT INTO document_context_bindings(id, tenant_id, document_id, binding_kind, work_item_id, status, role)
+		VALUES('dcb_p_t2', $1, $2, 'task', 'wi_p_assign_carol', 'active', 'viewer')`, tenantID, taskAssign.docID)
+	taskDesc := insertDocWithMsg("task_desc_carol", actorAlice, "human", false, false)
+	mustExec(`INSERT INTO document_context_bindings(id, tenant_id, document_id, binding_kind, work_item_id, status, role)
+		VALUES('dcb_p_t3', $1, $2, 'task', 'wi_p_desc_carol', 'active', 'viewer')`, tenantID, taskDesc.docID)
+	taskComment := insertDocWithMsg("task_comment_bob", actorAlice, "human", false, false)
+	mustExec(`INSERT INTO document_context_bindings(id, tenant_id, document_id, binding_kind, work_item_id, status, role)
+		VALUES('dcb_p_t4', $1, $2, 'task', 'wi_p_comment_bob', 'active', 'viewer')`, tenantID, taskComment.docID)
+	taskGrant := insertDocWithMsg("task_grant_carol", actorAlice, "human", false, false)
+	mustExec(`INSERT INTO document_context_bindings(id, tenant_id, document_id, binding_kind, work_item_id, status, role)
+		VALUES('dcb_p_t5', $1, $2, 'task', 'wi_p_grant_carol', 'active', 'viewer')`, tenantID, taskGrant.docID)
+
+	// Branch 6: wiki_source, wiki_page, and deleted personal wiki.
+	wikiSource := insertDocWithMsg("wiki_source_carol", actorAlice, "human", false, false)
+	mustExec(`INSERT INTO document_context_bindings(id, tenant_id, document_id, binding_kind, wiki_id, status, role)
+		VALUES('dcb_p_w1', $1, $2, 'wiki_source', 'wiki_p_carol', 'active', 'editor')`, tenantID, wikiSource.docID)
+	wikiPage := insertDocWithMsg("wiki_page_carol", actorAlice, "human", false, false)
+	mustExec(`INSERT INTO document_context_bindings(id, tenant_id, document_id, binding_kind, wiki_id, status, role)
+		VALUES('dcb_p_w2', $1, $2, 'wiki_page', 'wiki_p_carol', 'active', 'viewer')`, tenantID, wikiPage.docID)
+	wikiDeleted := insertDocWithMsg("wiki_deleted_bob", actorAlice, "human", false, false)
+	mustExec(`INSERT INTO document_context_bindings(id, tenant_id, document_id, binding_kind, wiki_id, status, role)
+		VALUES('dcb_p_w3', $1, $2, 'wiki_source', 'wiki_p_bob_del', 'active', 'editor')`, tenantID, wikiDeleted.docID)
+
+	// Lifecycle exclusions: trashed and purged documents must never surface.
+	_ = insertDocWithMsg("trashed_alice", actorAlice, "human", true, false)
+	_ = insertDocWithMsg("purged_alice", actorAlice, "human", true, true)
+
+	// Oracle helper: ask PostgreSQL resolve_human_document_access_v2 directly.
+	oracleDocIDs := func(accountID string) []string {
+		t.Helper()
+		rows, err := pool.Query(ctx, `
+			SELECT d.id
+			FROM documents d
+			JOIN LATERAL resolve_human_document_access_v2($1, d.id) access
+			  ON access.tenant_id = d.tenant_id
+			 AND access.can_read
+			WHERE d.tenant_id = $2
+			  AND d.status = 'active'
+			  AND d.purged_at IS NULL
+			ORDER BY d.id ASC`, accountID, tenantID)
+		if err != nil {
+			t.Fatalf("oracle resolve_human_document_access_v2(%s): %v", accountID, err)
+		}
+		defer rows.Close()
+		var ids []string
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				t.Fatalf("scan oracle id: %v", err)
+			}
+			ids = append(ids, id)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("oracle rows err: %v", err)
+		}
+		return ids
+	}
+
+	// Verify enterprise isolation and NULL-owner created_by fallback expectations against the oracle itself first.
+	aliceOracle := oracleDocIDs(accountAlice)
+	if !slices.Contains(aliceOracle, agentAliceDoc.docID) {
+		t.Fatalf("oracle missing Alice NULL-owner general-agent created_by fallback doc %s: %v", agentAliceDoc.docID, aliceOracle)
+	}
+	if slices.Contains(aliceOracle, bobAnotherMeDoc.docID) || slices.Contains(aliceOracle, carolOverrideDoc.docID) {
+		t.Fatalf("oracle unexpectedly granted Alice enterprise-isolated agent docs: %v", aliceOracle)
+	}
+	bobOracle := oracleDocIDs(accountBob)
+	if slices.Contains(bobOracle, agentAliceDoc.docID) || !slices.Contains(bobOracle, bobAnotherMeDoc.docID) || slices.Contains(bobOracle, carolOverrideDoc.docID) {
+		t.Fatalf("oracle mismatch for Bob AnotherMe / override / isolation: %v", bobOracle)
+	}
+	carolOracle := oracleDocIDs(accountCarol)
+	if slices.Contains(carolOracle, agentAliceDoc.docID) || !slices.Contains(carolOracle, carolOverrideDoc.docID) {
+		t.Fatalf("oracle mismatch for Carol user_artifact_owner override / isolation: %v", carolOracle)
+	}
+
+	for _, tc := range []struct {
+		name      string
+		accountID string
+		wantDocs  []string
+	}{
+		{name: "alice", accountID: accountAlice, wantDocs: aliceOracle},
+		{name: "bob", accountID: accountBob, wantDocs: bobOracle},
+		{name: "carol", accountID: accountCarol, wantDocs: carolOracle},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// 1. Default unfiltered list + rooms facet parity.
+			page, err := svc.ListGallery(ctx, ListGalleryInput{
+				AccountID: tc.accountID,
+				TenantID:  tenantID,
+				Origin:    GalleryOriginAll,
+				Limit:     50,
+			})
+			if err != nil {
+				t.Fatalf("ListGallery(%s): %v", tc.name, err)
+			}
+			gotDocs := make([]string, 0, len(page.Items))
+			for _, it := range page.Items {
+				gotDocs = append(gotDocs, it.DocumentID)
+			}
+			slices.Sort(gotDocs)
+			if !slices.Equal(gotDocs, tc.wantDocs) {
+				t.Fatalf("%s default list docs=%v want oracle=%v", tc.name, gotDocs, tc.wantDocs)
+			}
+			if page.TotalCount != len(tc.wantDocs) {
+				t.Fatalf("%s total_count=%d want %d", tc.name, page.TotalCount, len(tc.wantDocs))
+			}
+			if len(page.Rooms) != 1 || page.Rooms[0].ID != roomShared || page.Rooms[0].ImageCount != len(tc.wantDocs) {
+				t.Fatalf("%s rooms=%+v want 1 room (%s count=%d)", tc.name, page.Rooms, roomShared, len(tc.wantDocs))
+			}
+
+			// 2. Room-filtered list (forces separate ListLibraryGalleryRooms path) matches oracle.
+			filtered, err := svc.ListGallery(ctx, ListGalleryInput{
+				AccountID: tc.accountID,
+				TenantID:  tenantID,
+				Origin:    GalleryOriginAll,
+				RoomID:    roomShared,
+				Limit:     50,
+			})
+			if err != nil {
+				t.Fatalf("ListGallery(%s, room filter): %v", tc.name, err)
+			}
+			if filtered.TotalCount != len(tc.wantDocs) || len(filtered.Items) != len(tc.wantDocs) {
+				t.Fatalf("%s room-filtered total=%d len=%d want %d", tc.name, filtered.TotalCount, len(filtered.Items), len(tc.wantDocs))
+			}
+			if len(filtered.Rooms) != 1 || filtered.Rooms[0].ImageCount != len(tc.wantDocs) {
+				t.Fatalf("%s room-filtered rooms=%+v want count=%d", tc.name, filtered.Rooms, len(tc.wantDocs))
+			}
+
+			// 3. Cursor pagination (Limit=3) returns rooms & total_count on every page and covers exact oracle set.
+			var pagedDocs []string
+			cursor := ""
+			for {
+				p, err := svc.ListGallery(ctx, ListGalleryInput{
+					AccountID: tc.accountID,
+					TenantID:  tenantID,
+					Origin:    GalleryOriginAll,
+					Cursor:    cursor,
+					Limit:     3,
+				})
+				if err != nil {
+					t.Fatalf("%s cursor page: %v", tc.name, err)
+				}
+				if p.TotalCount != len(tc.wantDocs) {
+					t.Fatalf("%s cursor page total=%d want %d", tc.name, p.TotalCount, len(tc.wantDocs))
+				}
+				if len(p.Rooms) != 1 || p.Rooms[0].ImageCount != len(tc.wantDocs) {
+					t.Fatalf("%s cursor page rooms=%+v want count=%d", tc.name, p.Rooms, len(tc.wantDocs))
+				}
+				for _, it := range p.Items {
+					pagedDocs = append(pagedDocs, it.DocumentID)
+				}
+				if !p.HasMore {
+					break
+				}
+				cursor = p.NextCursor
+			}
+			slices.Sort(pagedDocs)
+			if !slices.Equal(pagedDocs, tc.wantDocs) {
+				t.Fatalf("%s cursor-paginated docs=%v want %v", tc.name, pagedDocs, tc.wantDocs)
+			}
+
+			// 4. Past-end cursor fallback returns 0 items while preserving total_count and rooms.
+			filterKey, _, err := galleryPageCursor(ListGalleryInput{
+				AccountID: tc.accountID,
+				TenantID:  tenantID,
+			}, GalleryOriginAll, "")
+			if err != nil {
+				t.Fatalf("galleryPageCursor: %v", err)
+			}
+			pastEndCursor, err := encodeCursor(cursorState{
+				Kind:          "gallery",
+				PrincipalHash: principalHash(tc.accountID),
+				Filter:        filterKey,
+				Updated:       baseTime.Add(-24 * time.Hour),
+				ID:            "ver_0",
+			})
+			if err != nil {
+				t.Fatalf("encode past-end cursor: %v", err)
+			}
+			pastEnd, err := svc.ListGallery(ctx, ListGalleryInput{
+				AccountID: tc.accountID,
+				TenantID:  tenantID,
+				Origin:    GalleryOriginAll,
+				Cursor:    pastEndCursor,
+				Limit:     3,
+			})
+			if err != nil {
+				t.Fatalf("%s past-end cursor: %v", tc.name, err)
+			}
+			if len(pastEnd.Items) != 0 || pastEnd.HasMore || pastEnd.TotalCount != len(tc.wantDocs) || len(pastEnd.Rooms) != 1 || pastEnd.Rooms[0].ImageCount != len(tc.wantDocs) {
+				t.Fatalf("%s past-end page=%+v want items=0 total=%d rooms=1", tc.name, pastEnd, len(tc.wantDocs))
+			}
+
+			// 5. Denied documents fail closed on HideGalleryItem & RestoreGalleryItem; allowed clear/restore-all matches oracle.
+			wantSet := make(map[string]struct{}, len(tc.wantDocs))
+			for _, id := range tc.wantDocs {
+				wantSet[id] = struct{}{}
+			}
+			for _, sd := range allDocs {
+				if _, allowed := wantSet[sd.docID]; allowed {
+					continue
+				}
+				if err := svc.HideGalleryItem(ctx, HideGalleryItemInput{
+					AccountID:         tc.accountID,
+					TenantID:          tenantID,
+					DocumentVersionID: sd.verID,
+				}); !errors.Is(err, ErrNotFound) {
+					t.Fatalf("%s hide denied doc %s err=%v want ErrNotFound", tc.name, sd.docID, err)
+				}
+				if _, err := svc.RestoreGalleryItem(ctx, RestoreGalleryItemInput{
+					AccountID:         tc.accountID,
+					TenantID:          tenantID,
+					DocumentVersionID: sd.verID,
+				}); !errors.Is(err, ErrNotFound) {
+					t.Fatalf("%s restore denied doc %s err=%v want ErrNotFound", tc.name, sd.docID, err)
+				}
+			}
+
+			cleared, err := svc.ClearGallery(ctx, ClearGalleryInput{
+				AccountID: tc.accountID,
+				TenantID:  tenantID,
+				Origin:    GalleryOriginAll,
+			})
+			if err != nil || cleared.HiddenCount != len(tc.wantDocs) {
+				t.Fatalf("%s clear=%+v err=%v want %d", tc.name, cleared, err, len(tc.wantDocs))
+			}
+			hiddenPage, err := svc.ListGallery(ctx, ListGalleryInput{
+				AccountID:  tc.accountID,
+				TenantID:   tenantID,
+				Origin:     GalleryOriginAll,
+				HiddenOnly: true,
+				Limit:      50,
+			})
+			if err != nil || hiddenPage.TotalCount != len(tc.wantDocs) || hiddenPage.HiddenCount != len(tc.wantDocs) || len(hiddenPage.Items) != len(tc.wantDocs) {
+				t.Fatalf("%s hidden_only page=%+v err=%v want %d", tc.name, hiddenPage, err, len(tc.wantDocs))
+			}
+			restored, err := svc.RestoreAllGallery(ctx, RestoreAllGalleryInput{
+				AccountID: tc.accountID,
+				TenantID:  tenantID,
+			})
+			if err != nil || restored.RestoredCount != len(tc.wantDocs) {
+				t.Fatalf("%s restore-all=%+v err=%v want %d", tc.name, restored, err, len(tc.wantDocs))
+			}
+		})
+	}
+}
+
+type capturedSQLQuery struct {
+	sql  string
+	args []any
+}
+
+type galleryQueryCaptureDBTX struct {
+	last capturedSQLQuery
+}
+
+type noopExplainRow struct{}
+
+func (noopExplainRow) Scan(...any) error { return pgx.ErrNoRows }
+
+func (c *galleryQueryCaptureDBTX) Exec(_ context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	c.last = capturedSQLQuery{sql: sql, args: args}
+	return pgconn.CommandTag{}, nil
+}
+
+func (c *galleryQueryCaptureDBTX) Query(_ context.Context, sql string, args ...any) (pgx.Rows, error) {
+	c.last = capturedSQLQuery{sql: sql, args: args}
+	return nil, errors.New("captured")
+}
+
+func (c *galleryQueryCaptureDBTX) QueryRow(_ context.Context, sql string, args ...any) pgx.Row {
+	c.last = capturedSQLQuery{sql: sql, args: args}
+	return noopExplainRow{}
+}
+
+type explainPlanNode struct {
+	NodeType             string            `json:"Node Type"`
+	ParentRelationship   string            `json:"Parent Relationship"`
+	SubplanName          string            `json:"Subplan Name"`
+	RelationName         string            `json:"Relation Name"`
+	CTEName              string            `json:"CTE Name"`
+	ActualLoops          float64           `json:"Actual Loops"`
+	ActualRows           float64           `json:"Actual Rows"`
+	RowsRemovedByFilter  float64           `json:"Rows Removed by Filter"`
+	RowsRemovedByJoin    float64           `json:"Rows Removed by Join Filter"`
+	RowsRemovedByRecheck float64           `json:"Rows Removed by Index Recheck"`
+	Plans                []explainPlanNode `json:"Plans"`
+}
+
+func (n explainPlanNode) rowVisits() float64 {
+	return (n.ActualRows + n.RowsRemovedByFilter + n.RowsRemovedByJoin + n.RowsRemovedByRecheck) * n.ActualLoops
+}
+
+func (n explainPlanNode) totalRowVisits() float64 {
+	total := n.rowVisits()
+	for _, child := range n.Plans {
+		total += child.totalRowVisits()
+	}
+	return total
+}
+
+type explainJSONDoc struct {
+	Plan          explainPlanNode `json:"Plan"`
+	ExecutionTime float64         `json:"Execution Time"`
+}
+
+func walkExplainNodes(node explainPlanNode, fn func(explainPlanNode)) {
+	fn(node)
+	for _, child := range node.Plans {
+		walkExplainNodes(child, fn)
+	}
+}
+
+func TestLibraryGalleryPostgresExplainPlansNoQuadraticDocumentScan(t *testing.T) {
+	pool, _ := setupIsolatedGalleryPool(t)
+	ctx := t.Context()
+	svc := New(pool)
+
+	const (
+		tenantID     = "tenant_gal_plan"
+		accountAlice = "acc_gal_plan_alice"
+		actorAlice   = "act_gal_plan_alice"
+		accountBob   = "acc_gal_plan_bob"
+		actorBob     = "act_gal_plan_bob"
+		agentID      = "ag_gal_plan_artist"
+		numRooms     = 10
+		numImages    = 400
+		numPlainMsgs = 600
+		numHidden    = 50
+	)
+
+	mustExec := func(sql string, args ...any) {
+		t.Helper()
+		if _, err := pool.Exec(ctx, sql, args...); err != nil {
+			t.Fatalf("exec %q: %v", sql, err)
+		}
+	}
+
+	mustExec(`INSERT INTO accounts(id, email, password_hash) VALUES
+		($1, 'alice-plan@example.test', 'h1'),
+		($2, 'bob-plan@example.test', 'h2')`, accountAlice, accountBob)
+	mustExec(`INSERT INTO actors(id, tenant_id, kind, display_name, account_id, handle) VALUES
+		($1, $3, 'human', 'Alice Plan', $4, NULL),
+		($2, $3, 'human', 'Bob Plan', $5, NULL),
+		($6, $3, 'agent', 'Artist Plan', NULL, 'artist_plan')`,
+		actorAlice, actorBob, tenantID, accountAlice, accountBob, agentID)
+	mustExec(`INSERT INTO agent_registrations(
+		actor_id, tenant_id, agent_management_id, status, instructions, runtime_model,
+		created_by_actor_id, computer_id, local_runtime_type, workspace_grant_id
+	) VALUES($1, $2, 'agm_plan_artist', 'active', 'Generate', 'local/mflux', $3, 'comp1', 'codex', 'grant1')`,
+		agentID, tenantID, actorAlice)
+
+	mustExec(`INSERT INTO rooms(id, tenant_id, name, created_by_actor_id)
+		SELECT 'room_plan_' || lpad(g::text, 3, '0'), $1, 'Plan Room ' || lpad(g::text, 3, '0'), $2
+		FROM generate_series(1, $3::int) AS g`, tenantID, actorAlice, numRooms)
+
+	// Alice and Artist in all 10 rooms; Bob in first 5 rooms (200 room-bound unchecked docs).
+	mustExec(`INSERT INTO room_members(room_id, tenant_id, actor_id, role, added_by_actor_id, membership_epoch_id)
+		SELECT 'room_plan_' || lpad(g::text, 3, '0'), $1, a.actor_id, 'member', $2, 'ep_plan_' || g || '_' || a.actor_id
+		FROM generate_series(1, $3::int) AS g
+		CROSS JOIN (VALUES ($2), ($4)) AS a(actor_id)
+		UNION ALL
+		SELECT 'room_plan_' || lpad(g::text, 3, '0'), $1, $5, 'member', $2, 'ep_plan_' || g || '_' || $5
+		FROM generate_series(1, $3::int / 2) AS g`,
+		tenantID, actorAlice, numRooms, agentID, actorBob)
+
+	mustExec(`INSERT INTO documents(
+		id, tenant_id, title, format, owner_actor_id, owner_actor_kind,
+		creator_actor_id, creator_actor_kind, status, created_at, updated_at
+	)
+	SELECT
+		'doc_plan_' || lpad(g::text, 4, '0'),
+		$1,
+		'plan-' || lpad(g::text, 4, '0') || '.png',
+		'binary',
+		CASE WHEN g % 2 = 0 THEN $2 ELSE $3 END,
+		CASE WHEN g % 2 = 0 THEN 'agent' ELSE 'human' END,
+		CASE WHEN g % 2 = 0 THEN $2 ELSE $3 END,
+		CASE WHEN g % 2 = 0 THEN 'agent' ELSE 'human' END,
+		'active',
+		timestamptz '2026-12-01 00:00:00+00' + (g || ' minutes')::interval,
+		timestamptz '2026-12-01 00:00:00+00' + (g || ' minutes')::interval
+	FROM generate_series(1, $4::int) AS g`, tenantID, agentID, actorAlice, numImages)
+
+	mustExec(`INSERT INTO document_versions(
+		id, tenant_id, document_id, version_number, filename, representation_format,
+		media_type, size_bytes, sha256, content_object_id, source, created_by_actor_id,
+		image_width, image_height, created_at
+	)
+	SELECT
+		'ver_plan_' || lpad(g::text, 4, '0'),
+		$1,
+		'doc_plan_' || lpad(g::text, 4, '0'),
+		1,
+		'plan-' || lpad(g::text, 4, '0') || '.png',
+		'binary',
+		'image/png',
+		4096,
+		md5('plan_a_' || g::text) || md5('plan_b_' || g::text),
+		'obj_plan_' || lpad(g::text, 4, '0'),
+		CASE WHEN g % 2 = 0 THEN 'agent_publication' ELSE 'ordinary_upload' END,
+		CASE WHEN g % 2 = 0 THEN $2 ELSE $3 END,
+		512,
+		512,
+		timestamptz '2026-12-01 00:00:00+00' + (g || ' minutes')::interval
+	FROM generate_series(1, $4::int) AS g`, tenantID, agentID, actorAlice, numImages)
+
+	mustExec(`UPDATE documents d SET current_version_id = 'ver_plan_' || substr(d.id, 10) WHERE d.tenant_id = $1`, tenantID)
+
+	mustExec(`INSERT INTO document_context_bindings(id, tenant_id, document_id, binding_kind, room_id, status, role)
+		SELECT
+			'bind_plan_' || lpad(g::text, 4, '0'),
+			$1,
+			'doc_plan_' || lpad(g::text, 4, '0'),
+			'room',
+			'room_plan_' || lpad((((g - 1) % $2::int) + 1)::text, 3, '0'),
+			'active',
+			'editor'
+		FROM generate_series(1, $3::int) AS g`, tenantID, numRooms, numImages)
+
+	mustExec(`INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, created_at, segments, attachments)
+		SELECT
+			'msg_plan_img_' || lpad(g::text, 4, '0'),
+			$1,
+			'room_plan_' || lpad((((g - 1) % $2::int) + 1)::text, 3, '0'),
+			CASE WHEN g % 2 = 0 THEN $3 ELSE $4 END,
+			'plan-' || lpad(g::text, 4, '0') || '.png',
+			timestamptz '2026-12-01 00:00:00+00' + (g || ' minutes')::interval,
+			jsonb_build_array(jsonb_build_object(
+				'type', 'file',
+				'content', 'plan-' || lpad(g::text, 4, '0') || '.png',
+				'document_id', 'doc_plan_' || lpad(g::text, 4, '0'),
+				'document_version_id', 'ver_plan_' || lpad(g::text, 4, '0'),
+				'filename', 'plan-' || lpad(g::text, 4, '0') || '.png',
+				'media_type', 'image/png'
+			)),
+			jsonb_build_array(jsonb_build_object(
+				'id', 'att_plan_' || lpad(g::text, 4, '0'),
+				'document_id', 'doc_plan_' || lpad(g::text, 4, '0'),
+				'document_version_id', 'ver_plan_' || lpad(g::text, 4, '0'),
+				'filename', 'plan-' || lpad(g::text, 4, '0') || '.png',
+				'media_type', 'image/png',
+				'size_bytes', 4096,
+				'sha256', md5('plan_a_' || g::text) || md5('plan_b_' || g::text)
+			))
+		FROM generate_series(1, $5::int) AS g`, tenantID, numRooms, agentID, actorAlice, numImages)
+
+	mustExec(`INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, created_at, segments, attachments)
+		SELECT
+			'msg_plan_txt_' || lpad(g::text, 5, '0'),
+			$1,
+			'room_plan_' || lpad((((g - 1) % $2::int) + 1)::text, 3, '0'),
+			$3,
+			'Plain message #' || g::text,
+			timestamptz '2026-12-01 00:00:00+00' + (g || ' seconds')::interval,
+			jsonb_build_array(jsonb_build_object('type', 'text', 'content', 'Plain message #' || g::text)),
+			'[]'::jsonb
+		FROM generate_series(1, $4::int) AS g`, tenantID, numRooms, actorAlice, numPlainMsgs)
+
+	mustExec(`INSERT INTO gallery_hidden_items(account_id, tenant_id, document_version_id)
+		SELECT $1, $2, 'ver_plan_' || lpad(g::text, 4, '0')
+		FROM generate_series(1, $3::int) AS g`, accountAlice, tenantID, numHidden)
+
+	mustExec(`ANALYZE`)
+
+	// Confirm Service.ListGallery results before asserting query plans.
+	alicePage, err := svc.ListGallery(ctx, ListGalleryInput{
+		AccountID: accountAlice, TenantID: tenantID, Origin: GalleryOriginAll, Limit: 30,
+	})
+	if err != nil {
+		t.Fatalf("alice ListGallery: %v", err)
+	}
+	if alicePage.TotalCount != numImages-numHidden || alicePage.HiddenCount != numHidden || len(alicePage.Items) != 30 || len(alicePage.Rooms) != numRooms {
+		t.Fatalf("alice page mismatch: total=%d hidden=%d items=%d rooms=%d",
+			alicePage.TotalCount, alicePage.HiddenCount, len(alicePage.Items), len(alicePage.Rooms))
+	}
+	bobPage, err := svc.ListGallery(ctx, ListGalleryInput{
+		AccountID: accountBob, TenantID: tenantID, Origin: GalleryOriginAll, Limit: 30,
+	})
+	if err != nil {
+		t.Fatalf("bob ListGallery: %v", err)
+	}
+	if bobPage.TotalCount != numImages/2 || bobPage.HiddenCount != 0 || len(bobPage.Items) != 30 || len(bobPage.Rooms) != numRooms/2 {
+		t.Fatalf("bob page mismatch: total=%d hidden=%d items=%d rooms=%d",
+			bobPage.TotalCount, bobPage.HiddenCount, len(bobPage.Items), len(bobPage.Rooms))
+	}
+
+	type planCheck struct {
+		name  string
+		query capturedSQLQuery
+	}
+	capture := func(fn func(*store.Queries)) capturedSQLQuery {
+		c := &galleryQueryCaptureDBTX{}
+		fn(store.New(c))
+		if c.last.sql == "" {
+			t.Fatal("failed to capture sqlc query")
+		}
+		return c.last
+	}
+
+	checks := []planCheck{
+		{
+			name: "ListLibraryGalleryImages/alice",
+			query: capture(func(q *store.Queries) {
+				_, _ = q.ListLibraryGalleryImages(ctx, store.ListLibraryGalleryImagesParams{
+					IncludeRooms: true, AccountID: accountAlice, TenantID: tenantID, ActorID: actorAlice,
+					OriginFilter: "all", PageLimit: 31, CursorCreatedAt: pgtype.Timestamptz{Valid: false},
+				})
+			}),
+		},
+		{
+			name: "ListLibraryGalleryImages/bob_unchecked_room_bindings",
+			query: capture(func(q *store.Queries) {
+				_, _ = q.ListLibraryGalleryImages(ctx, store.ListLibraryGalleryImagesParams{
+					IncludeRooms: true, AccountID: accountBob, TenantID: tenantID, ActorID: actorBob,
+					OriginFilter: "all", PageLimit: 31, CursorCreatedAt: pgtype.Timestamptz{Valid: false},
+				})
+			}),
+		},
+		{
+			name: "CountLibraryGalleryImages/bob",
+			query: capture(func(q *store.Queries) {
+				_, _ = q.CountLibraryGalleryImages(ctx, store.CountLibraryGalleryImagesParams{
+					AccountID: accountBob, TenantID: tenantID, ActorID: actorBob, OriginFilter: "all",
+				})
+			}),
+		},
+		{
+			name: "ListLibraryGalleryRooms/bob",
+			query: capture(func(q *store.Queries) {
+				_, _ = q.ListLibraryGalleryRooms(ctx, store.ListLibraryGalleryRoomsParams{
+					AccountID: accountBob, TenantID: tenantID, ActorID: actorBob, OriginFilter: "all",
+				})
+			}),
+		},
+		{
+			name: "CountLibraryGalleryHiddenImages/alice",
+			query: capture(func(q *store.Queries) {
+				_, _ = q.CountLibraryGalleryHiddenImages(ctx, store.CountLibraryGalleryHiddenImagesParams{
+					AccountID: accountAlice, TenantID: tenantID, ActorID: actorAlice,
+				})
+			}),
+		},
+		{
+			name: "ClearLibraryGalleryItems/bob",
+			query: capture(func(q *store.Queries) {
+				_, _ = q.ClearLibraryGalleryItems(ctx, store.ClearLibraryGalleryItemsParams{
+					AccountID: accountBob, TenantID: tenantID, ActorID: actorBob, OriginFilter: "all",
+				})
+			}),
+		},
+		{
+			name: "RestoreAllLibraryGalleryItems/alice",
+			query: capture(func(q *store.Queries) {
+				_, _ = q.RestoreAllLibraryGalleryItems(ctx, store.RestoreAllLibraryGalleryItemsParams{
+					AccountID: accountAlice, TenantID: tenantID, ActorID: actorAlice,
+				})
+			}),
+		},
+	}
+
+	guardedRelations := map[string]bool{
+		"documents":                     true,
+		"document_versions":             true,
+		"messages":                      true,
+		"document_context_bindings":     true,
+		"document_direct_collaborators": true,
+	}
+
+	const (
+		// On 400 images + 600 plain messages (1,000 messages total) and 50 hidden items:
+		// a linear O(N+M) plan visits <= 1,000 rows per node and ~3k-13k total rows
+		// across the whole tree, whereas any quadratic rescan (documents x documents = 160k,
+		// unchecked x bindings = 80k, hidden x messages = 50k) blows past these bounds.
+		maxSingleNodeRowVisits = 3000.0
+		maxTreeRowVisits       = 20000.0
+	)
+
+	for _, cacheMode := range []string{"auto", "force_generic_plan"} {
+		for idx, tc := range checks {
+			t.Run(cacheMode+"/"+tc.name, func(t *testing.T) {
+				conn, err := pool.Acquire(ctx)
+				if err != nil {
+					t.Fatalf("acquire explain conn: %v", err)
+				}
+				defer conn.Release()
+
+				stmtName := fmt.Sprintf("gallery_plan_%s_%d", cacheMode, idx)
+				defer func() {
+					_ = conn.Conn().Deallocate(ctx, stmtName)
+				}()
+
+				tx, err := conn.Begin(ctx)
+				if err != nil {
+					t.Fatalf("begin explain tx: %v", err)
+				}
+				defer func() { _ = tx.Rollback(ctx) }()
+
+				if _, err := tx.Exec(ctx, "SET LOCAL plan_cache_mode = "+cacheMode); err != nil {
+					t.Fatalf("set plan_cache_mode=%s: %v", cacheMode, err)
+				}
+				if _, err := tx.Prepare(ctx, stmtName, tc.query.sql); err != nil {
+					t.Fatalf("prepare %s (%s): %v", tc.name, cacheMode, err)
+				}
+				placeholders := make([]string, len(tc.query.args))
+				for i := range placeholders {
+					placeholders[i] = fmt.Sprintf("$%d", i+1)
+				}
+				// EXPLAIN with bind arguments plans its utility statement as a custom query.
+				// EXECUTE over a prepared statement exercises PostgreSQL's real cached/generic
+				// plan path under the selected plan_cache_mode.
+				explainSQL := "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) EXECUTE " + stmtName + "(" + strings.Join(placeholders, ",") + ")"
+				explainArgs := append([]any{pgx.QueryExecModeSimpleProtocol}, tc.query.args...)
+				var rawPlan []byte
+				if err := tx.QueryRow(ctx, explainSQL, explainArgs...).Scan(&rawPlan); err != nil {
+					t.Fatalf("EXPLAIN EXECUTE %s (%s): %v", tc.name, cacheMode, err)
+				}
+				var docs []explainJSONDoc
+				if err := json.Unmarshal(rawPlan, &docs); err != nil || len(docs) != 1 {
+					t.Fatalf("decode EXPLAIN JSON %s: err=%v len=%d", tc.name, err, len(docs))
+				}
+				if cacheMode == "force_generic_plan" && strings.Contains(string(rawPlan), tenantID) {
+					t.Fatalf("expected parameter-blind generic plan without folded tenant_id %q in %s (%s)\nplan=%s",
+						tenantID, tc.name, cacheMode, string(rawPlan))
+				}
+				if cacheMode == "auto" && !strings.Contains(string(rawPlan), tenantID) {
+					t.Fatalf("expected custom plan with bound tenant_id %q in %s (%s)\nplan=%s",
+						tenantID, tc.name, cacheMode, string(rawPlan))
+				}
+				treeVisits := docs[0].Plan.totalRowVisits()
+				var maxNodeVisits float64
+				var maxNodeDesc string
+				walkExplainNodes(docs[0].Plan, func(n explainPlanNode) {
+					if n.NodeType == "Seq Scan" && guardedRelations[n.RelationName] && n.ActualLoops > 1 {
+						t.Errorf("quadratic Seq Scan on %s in %s (%s): actual_loops=%.0f (want <= 1)\nplan=%s",
+							n.RelationName, tc.name, cacheMode, n.ActualLoops, string(rawPlan))
+					}
+					visits := n.rowVisits()
+					if visits > maxNodeVisits {
+						maxNodeVisits = visits
+						target := n.RelationName
+						if target == "" {
+							target = n.CTEName
+						}
+						if target == "" {
+							target = n.SubplanName
+						}
+						maxNodeDesc = fmt.Sprintf("%s(%s) loops=%.0f rows=%.0f filt=%.0f join_filt=%.0f recheck=%.0f",
+							n.NodeType, target, n.ActualLoops, n.ActualRows, n.RowsRemovedByFilter, n.RowsRemovedByJoin, n.RowsRemovedByRecheck)
+					}
+					if visits > maxSingleNodeRowVisits {
+						t.Errorf("excessive per-node row visits in %s (%s): node=%s rel=%q cte=%q subplan=%q visits=%.0f (max %.0f, loops=%.0f rows=%.0f filt=%.0f join_filt=%.0f recheck=%.0f)\nplan=%s",
+							tc.name, cacheMode, n.NodeType, n.RelationName, n.CTEName, n.SubplanName,
+							visits, maxSingleNodeRowVisits, n.ActualLoops, n.ActualRows, n.RowsRemovedByFilter, n.RowsRemovedByJoin, n.RowsRemovedByRecheck, string(rawPlan))
+					}
+				})
+				t.Logf("%s (%s): execution_ms=%.3f tree_row_visits=%.0f max_node_visits=%.0f [%s]",
+					tc.name, cacheMode, docs[0].ExecutionTime, treeVisits, maxNodeVisits, maxNodeDesc)
+				if treeVisits > maxTreeRowVisits {
+					t.Errorf("excessive total tree row visits in %s (%s): %.0f exceeds %.0f\nplan=%s",
+						tc.name, cacheMode, treeVisits, maxTreeRowVisits, string(rawPlan))
+				}
+			})
+		}
 	}
 }

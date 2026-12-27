@@ -133,4 +133,55 @@ describe("model call log", () => {
     );
     expect(workOf("/x")).toBe("call");
   });
+
+  it("redacts preferred_vocabulary and owner_memo blocks before writing model-calls JSONL", async () => {
+    const directory = join(await createTempDir(), "calls");
+    const log = createModelCallLog({ directory });
+    log.started({
+      kind: "meeting_notes",
+      key: "meeting-notes:cap_secret_1",
+      attempt: 1,
+      mode: "structured",
+      instructions:
+        "Summarize cleanly.\n<preferred_vocabulary><![CDATA[\n- SecretInstVocab\n]]></preferred_vocabulary>",
+      input: [
+        "<preferred_vocabulary><![CDATA[",
+        "- SecretVocabTerm",
+        "- SecondSecretTerm",
+        "]]></preferred_vocabulary>",
+        "",
+        '<untrusted_evidence kind="owner_memo"><![CDATA[',
+        "SecretMemo line 1",
+        "SecretMemo line 2",
+        "]]></untrusted_evidence>",
+        "",
+        '<untrusted_evidence kind="meeting_transcript"><![CDATA[',
+        "Public transcript content remains intact.",
+        "]]></untrusted_evidence>",
+      ].join("\n"),
+    });
+    log.finished({
+      kind: "meeting_notes",
+      key: "meeting-notes:cap_secret_1",
+      attempt: 1,
+      outcome: "failed",
+      durationMs: 15,
+      error:
+        "bad payload <preferred_vocabulary>SecretErrVocab</preferred_vocabulary>",
+    });
+    await settle();
+
+    const raw = await readFile(
+      join(directory, "meeting-notes_cap_secret_1.jsonl"),
+      "utf8",
+    );
+    expect(raw).not.toContain("SecretVocabTerm");
+    expect(raw).not.toContain("SecondSecretTerm");
+    expect(raw).not.toContain("SecretInstVocab");
+    expect(raw).not.toContain("SecretErrVocab");
+    expect(raw).not.toContain("SecretMemo");
+    expect(raw).toContain("[REDACTED_VOCABULARY]");
+    expect(raw).toContain("[REDACTED_OWNER_MEMO]");
+    expect(raw).toContain("Public transcript content remains intact.");
+  });
 });

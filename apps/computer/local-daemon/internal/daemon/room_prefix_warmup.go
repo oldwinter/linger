@@ -56,7 +56,7 @@ type roomWarmupWarmedEntry struct {
 }
 
 type roomWarmupCapEntry struct {
-	caps     localmodels.PolyStrataWarmupCapabilities
+	caps     localmodels.RoomWarmupPlan
 	probedAt time.Time
 }
 
@@ -159,13 +159,6 @@ func (d *Daemon) effectiveRoomWarmupTimeout() time.Duration {
 		return d.roomWarmupTimeout
 	}
 	return defaultRoomWarmupTimeout
-}
-
-func (d *Daemon) hostRAMBytes() uint64 {
-	if d == nil || d.hostRAMBytesFn == nil {
-		return 0
-	}
-	return d.hostRAMBytesFn()
 }
 
 // hasActiveRoomWarmupBlocker checks whether draining, active Operations, a
@@ -316,9 +309,9 @@ func (d *Daemon) roomContextRuntimeEligibleLocked(contextKey string, expectedEpo
 	return !exists || rec.runtimeType == "pi"
 }
 
-func (d *Daemon) probeRoomWarmupCapabilities(ctx context.Context, model string) localmodels.PolyStrataWarmupCapabilities {
+func (d *Daemon) probeRoomWarmupCapabilities(ctx context.Context, model string) localmodels.RoomWarmupPlan {
 	if d == nil || d.probeRoomWarmupCaps == nil || strings.TrimSpace(model) == "" {
-		return localmodels.PolyStrataWarmupCapabilities{}
+		return localmodels.RoomWarmupPlan{}
 	}
 	now := d.roomWarmupNow()
 	d.roomWarmupMu.Lock()
@@ -335,10 +328,8 @@ func (d *Daemon) probeRoomWarmupCapabilities(ctx context.Context, model string) 
 	if ctx.Err() != nil || !caps.Probed {
 		return caps
 	}
-	// Never cache affirmative capability decisions so a backend rolled back to
-	// an older PolyStrata version at the same endpoint within the TTL window is
-	// detected on the very next cold-Room compose probe.
-	if allow, _ := localmodels.ShouldRunRoomPrefixWarmup(caps, d.hostRAMBytes()); allow {
+	// Revalidate every positive decision in case the engine at this endpoint rolled back.
+	if caps.Request != nil {
 		return caps
 	}
 
@@ -380,32 +371,30 @@ func (d *Daemon) prepareRoomPrefixWarmupTarget(command protocol.Command, spec pr
 	if command.RuntimeType != "pi" || spec.OperationKind != "run.start" {
 		return roomPrefixWarmupTarget{}, false
 	}
-	model := strings.TrimSpace(spec.Model)
-	if model == "" || model == "pi-default" {
-		model = strings.TrimSpace(spec.DefaultModel)
-	}
-	if model == "" || model == "pi-default" {
+	model := managedPiSelector(spec.Provider, strings.TrimSpace(spec.Model), strings.TrimSpace(spec.DefaultModel))
+	if isPiDefault(model) {
 		return roomPrefixWarmupTarget{}, false
 	}
-	if _, normalized := d.managedPiDirForModel("pi", model); normalized != "" {
-		model = normalized
-	}
+	binding := d.resolvePiModel("pi", model)
+	model = binding.Selector(model)
 	if localmodels.IsByokRuntimeModel(model) || d.isByokRun(spec) {
 		return roomPrefixWarmupTarget{}, false
 	}
 	if d.isLocalModelStandby("pi", model) {
 		return roomPrefixWarmupTarget{}, false
 	}
+	if spec.LocalEngine == "" || spec.ContextWindow <= 0 {
+		spec.ContextWindow = d.applyLocalModelContextPresetCeiling("pi", model, binding.RunContextWindow(spec.ContextWindow))
+	}
 	if spec.LocalEngine == "" {
-		spec.LocalEngine = d.resolveLocalPiEngine("pi", model)
-		spec.ContextWindow = d.resolveLocalModelContextWindow("pi", model, spec.ContextWindow)
-	} else if spec.ContextWindow <= 0 {
-		spec.ContextWindow = d.resolveLocalModelContextWindow("pi", model, spec.ContextWindow)
+		spec.LocalEngine = binding.Engine
+		spec.ThinkingLevel = binding.ThinkingLevel(spec.ThinkingLevel)
 	}
 	if spec.ThinkingLevel == "" {
-		spec.ThinkingLevel = d.resolveLocalPiThinkingLevel("pi", model, spec.ThinkingLevel)
+		spec.ThinkingLevel = binding.ThinkingLevel(spec.ThinkingLevel)
 	}
-	if !native.IsPolyStrataLocalEngine(spec.LocalEngine) && !native.IsOMLXLocalEngine(spec.LocalEngine) {
+	directOMLX := binding.DirectOMLXWarmup && native.IsOMLXLocalEngine(spec.LocalEngine)
+	if !binding.RoomWarmup && !directOMLX {
 		return roomPrefixWarmupTarget{}, false
 	}
 	agentID, roomID, ok := parseMetaRoomContextKey(command.ExecutionContextKey)
@@ -468,6 +457,7 @@ func (d *Daemon) prepareRoomPrefixWarmupTarget(command protocol.Command, spec pr
 			Effort:        spec.ThinkingLevel,
 			Engine:        spec.LocalEngine,
 			ContextWindow: spec.ContextWindow,
+			DirectOMLX:    directOMLX,
 			WorkingDir:    workingDir,
 			SkillsDir:     skillsDir,
 			SystemPrompt:  effectivePrompt,
@@ -552,21 +542,22 @@ func (d *Daemon) runRoomPrefixWarmup(
 		return
 	}
 
-	if native.IsPolyStrataLocalEngine(target.req.Engine) {
+	if !target.req.DirectOMLX {
 		caps := d.probeRoomWarmupCapabilities(warmCtx, target.req.Model)
 		if warmCtx.Err() != nil {
 			return
 		}
-		if allow, reason := localmodels.ShouldRunRoomPrefixWarmup(caps, d.hostRAMBytes()); !allow {
+		if caps.Request == nil {
 			slog.Info("local_models.room_prefix_warmup_skipped",
 				"agent_id", target.agentID,
 				"room_id", target.roomID,
 				"model", target.req.Model,
 				"engine", target.req.Engine,
-				"reason", reason,
+				"reason", caps.Reason,
 			)
 			return
 		}
+		target.req.Request = *caps.Request
 	}
 	if d.executor.PiSessionHasHistory(target.spec) {
 		slog.Info("local_models.room_prefix_warmup_skipped",
@@ -593,7 +584,7 @@ func (d *Daemon) runRoomPrefixWarmup(
 		if err := warmCtx.Err(); err != nil {
 			return 0, err
 		}
-		// PolyStrata can evict the previous prefix even if this prefill fails
+		// The engine can evict the previous prefix even if this prefill fails
 		// or is canceled. Only the current generation may retire it.
 		d.roomWarmupMu.Lock()
 		if d.roomWarmupClosed || d.roomWarmupGen != gen {
@@ -659,8 +650,8 @@ func (d *Daemon) runRoomPrefixWarmup(
 }
 
 // maybeScheduleRoomPrefixWarmup schedules one detached, single-flight,
-// best-effort Layer-2 ephemeral warm-up for a cold single-Agent PolyStrata or
-// oMLX Meta Room after compose-intent provider.prepare.
+// best-effort Layer-2 warm-up for a cold single-Agent Kit or direct oMLX
+// Meta Room after compose-intent provider.prepare.
 func (d *Daemon) maybeScheduleRoomPrefixWarmup(command protocol.Command, spec provider.OperationSpec, expectedEpoch, composeSeq uint64) {
 	if d == nil || d.warmupRoomPrefix == nil {
 		return
@@ -729,7 +720,7 @@ func (d *Daemon) closeRoomPrefixWarmup() {
 
 // InvalidateRoomPrefixWarmups cancels any active Layer-2 Room warm-up,
 // invalidates outstanding Room prepare epochs, and clears both the
-// warmed-fingerprint and PolyStrata capability probe caches when local models
+// warmed-fingerprint and Kit capability probe caches when local models
 // unload, reload, or switch. It is safe to call on a nil Daemon.
 func (d *Daemon) InvalidateRoomPrefixWarmups() {
 	if d == nil {

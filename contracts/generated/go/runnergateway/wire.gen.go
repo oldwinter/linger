@@ -3645,6 +3645,7 @@ func (LocalSpeechUnavailableReason) RequiredFields() []string { return []string{
 
 // LocalSpeechSnapshot mirrors the LocalSpeechSnapshot schema shape.
 type LocalSpeechSnapshot struct {
+	Remote      *bool                         `json:"remote,omitempty"`
 	Available   bool                          `json:"available"`
 	Reason      *LocalSpeechUnavailableReason `json:"reason,omitempty"`
 	ObservedAt  string                        `json:"observed_at"`
@@ -3791,21 +3792,23 @@ func (CapabilityLocalSpeechActionRefused) RequiredFields() []string {
 
 // CapabilityLocalAsrTranscribeExecute mirrors the CapabilityLocalAsrTranscribeExecute schema shape.
 type CapabilityLocalAsrTranscribeExecute struct {
-	ProtocolVersion   string `json:"protocol_version"`
-	CommandID         string `json:"command_id"`
-	RunnerID          string `json:"runner_id"`
-	TenantID          string `json:"tenant_id"`
-	OwnerActorID      string `json:"owner_actor_id"`
-	ConnectionEpoch   uint64 `json:"connection_epoch"`
-	ExpiresAt         string `json:"expires_at"`
-	Type              string `json:"type"`
-	Kind              string `json:"kind"`
-	ModelID           string `json:"model_id,omitempty"`
-	Language          string `json:"language,omitempty"`
-	UseGpu            *bool  `json:"use_gpu,omitempty"`
-	KeepLoadedSeconds *int64 `json:"keep_loaded_seconds,omitempty"`
-	IsFinal           *bool  `json:"is_final,omitempty"`
-	AudioWavBase64    string `json:"audio_wav_base64"`
+	ProtocolVersion   string   `json:"protocol_version"`
+	CommandID         string   `json:"command_id"`
+	RunnerID          string   `json:"runner_id"`
+	TenantID          string   `json:"tenant_id"`
+	OwnerActorID      string   `json:"owner_actor_id"`
+	ConnectionEpoch   uint64   `json:"connection_epoch"`
+	ExpiresAt         string   `json:"expires_at"`
+	Type              string   `json:"type"`
+	Kind              string   `json:"kind"`
+	ModelID           string   `json:"model_id,omitempty"`
+	Language          string   `json:"language,omitempty"`
+	SpokenLanguages   []string `json:"spoken_languages,omitempty"`
+	CustomVocabulary  []string `json:"custom_vocabulary,omitempty"`
+	UseGpu            *bool    `json:"use_gpu,omitempty"`
+	KeepLoadedSeconds *int64   `json:"keep_loaded_seconds,omitempty"`
+	IsFinal           *bool    `json:"is_final,omitempty"`
+	AudioWavBase64    string   `json:"audio_wav_base64"`
 }
 
 // FixedFields lists the keys whose value the schema fixes for a CapabilityLocalAsrTranscribeExecute.
@@ -3987,6 +3990,7 @@ func (LocalTtsUnavailableReason) RequiredFields() []string { return []string{"co
 
 // LocalTtsSnapshot mirrors the LocalTtsSnapshot schema shape.
 type LocalTtsSnapshot struct {
+	Remote      *bool                      `json:"remote,omitempty"`
 	Available   bool                       `json:"available"`
 	Reason      *LocalTtsUnavailableReason `json:"reason,omitempty"`
 	ObservedAt  string                     `json:"observed_at"`

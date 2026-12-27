@@ -26,22 +26,14 @@ import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
 
 import { chatUxMessages } from "../chat/chat-ux-lingerx/chat-ux-lingerx.messages";
-import { composerMessages } from "../chat/composer.messages";
 import { agentRuntimeMessages } from "./agent-runtime.messages";
+import {
+  reasoningEffortLabel,
+  reasoningEffortMessages,
+} from "./reasoning-effort-label";
 import { runtimeModelLabel } from "./runtime-model-label";
 
-export const reasoningEffortMessages: Readonly<Record<string, Message>> = {
-  off: composerMessages.effortOff,
-  none: composerMessages.effortNone,
-  minimal: composerMessages.effortMinimal,
-  low: composerMessages.effortLow,
-  medium: composerMessages.effortMedium,
-  high: composerMessages.effortHigh,
-  xhigh: composerMessages.effortExtraHigh,
-  max: composerMessages.effortMaximum,
-  ultra: composerMessages.effortUltra,
-  persistent: composerMessages.effortPersistent,
-};
+export { reasoningEffortLabel, reasoningEffortMessages };
 
 const fidelityMessages: Readonly<
   Record<NonNullable<LocalModel["quant_fidelity"]>, Message<string>>
@@ -52,19 +44,6 @@ const fidelityMessages: Readonly<
   near_lossless: agentRuntimeMessages.quantFidelityNearLossless,
   ultra_compact: agentRuntimeMessages.quantFidelityUltraCompact,
 };
-
-/** The effort's name; a component passes its own `t` to follow the language. */
-export function reasoningEffortLabel(
-  value: TeamHubAgentReasoningEffort,
-  t: Translate = translate,
-) {
-  const message = Object.hasOwn(reasoningEffortMessages, value)
-    ? reasoningEffortMessages[value]
-    : undefined;
-  if (message) return t(message);
-  const words = value.replace(/[_-]+/g, " ").trim();
-  return words ? words.charAt(0).toUpperCase() + words.slice(1) : value;
-}
 
 const MAX_SHORT_EFFORT_CODE_POINTS = 20;
 
@@ -77,6 +56,7 @@ export function reasoningEffortShortLabel(
   value: TeamHubAgentReasoningEffort,
   t: Translate = translate,
 ): string {
+  if (typeof value !== "string") return "";
   const trimmed = value.trim();
   if (!trimmed) return value;
   const normalized = trimmed.toLowerCase();
@@ -191,9 +171,23 @@ export function useResolvedAgentModelDisplay(
     ...localComputersQueryOptions(client, tenantId),
     enabled: Boolean(computerId),
   });
-  const runtimeModels = computers.data?.items
-    .find((item) => item.computer_id === computerId)
-    ?.runtimes.find((item) => item.type === placement?.runtime_type)?.models;
+  const computerItems = Array.isArray(computers.data?.items)
+    ? computers.data.items
+    : undefined;
+  const matchedComputer = computerItems?.find(
+    (item) =>
+      item != null &&
+      typeof item === "object" &&
+      item.computer_id === computerId,
+  );
+  const runtimeModels = Array.isArray(matchedComputer?.runtimes)
+    ? matchedComputer.runtimes.find(
+        (item) =>
+          item != null &&
+          typeof item === "object" &&
+          item.type === placement?.runtime_type,
+      )?.models
+    : undefined;
   const catalogModel =
     placement?.runtime_type && runtime?.model
       ? findRuntimeModelMatch(

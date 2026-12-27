@@ -75,6 +75,7 @@ type hardeningFakeTx struct {
 	actors          map[string]store.Actor
 	anotherMeByUser map[string]string
 	boundDocs       []string
+	childThreads    []string
 	deletionMembers []store.ListRoomMembersForDeletionRow
 	pendingDecision map[string]bool
 	registrationErr error
@@ -99,15 +100,20 @@ func (tx *hardeningFakeTx) Exec(_ context.Context, sql string, args ...any) (pgc
 		agents := args[0].([]string)
 		tx.record("lock_contexts:" + strings.Join(agents, ","))
 		return pgconn.NewCommandTag("SELECT 0"), nil
+	case strings.Contains(sql, "-- name: LockTenantDeliveryRooms "):
+		rooms := args[1].([]string)
+		tx.record("lock_rooms:" + strings.Join(rooms, ","))
+		return pgconn.NewCommandTag("SELECT 0"), nil
 	case strings.Contains(sql, "lock_document_event_scopes"):
 		docs := args[0].([]string)
 		tx.record("lock_docs:" + strings.Join(docs, ","))
 		return pgconn.NewCommandTag("SELECT 1"), nil
-	case strings.Contains(sql, "-- name: CreateRoomHistoryShareMessage "):
+	case strings.Contains(sql, "-- name: CreateRoomHistoryShareMessages "):
+		presentations := args[3].([]string)
 		tx.mu.Lock()
-		tx.storedHistMsgs = append(tx.storedHistMsgs, string(args[3].([]byte)))
+		tx.storedHistMsgs = append(tx.storedHistMsgs, presentations...)
 		tx.mu.Unlock()
-		return pgconn.NewCommandTag("INSERT 0 1"), nil
+		return pgconn.NewCommandTag(fmt.Sprintf("INSERT 0 %d", len(presentations))), nil
 	default:
 		return pgconn.CommandTag{}, fmt.Errorf("unexpected Exec SQL: %s", sql)
 	}
@@ -265,6 +271,12 @@ func (tx *hardeningFakeTx) Query(_ context.Context, sql string, args ...any) (pg
 		return &fakeRows{}, nil
 	case strings.Contains(sql, "-- name: ListActiveStandardSideChatIDsByParentRoom "):
 		return &fakeRows{}, nil
+	case strings.Contains(sql, "-- name: ListActiveChildThreadIDsByParentRooms "):
+		rows := make([][]any, 0, len(tx.childThreads))
+		for _, id := range tx.childThreads {
+			rows = append(rows, []any{id})
+		}
+		return &fakeRows{values: rows}, nil
 	case strings.Contains(sql, "-- name: ListLiveChildSideChatIDsByParentRoom "):
 		return &fakeRows{}, nil
 	default:
@@ -336,7 +348,8 @@ func TestLockRoomAdmissionsAuthorizesEmptyIDsAndLocksInCanonicalOrder(t *testing
 			anotherMeByUser: map[string]string{
 				"human_b": "agent_a",
 			},
-			boundDocs: []string{"doc_1", "doc_2"},
+			childThreads: []string{"thread_1"},
+			boundDocs:    []string{"doc_1", "doc_2"},
 		}
 		if err := lockRoomAdmissions(t.Context(), tx, store.New(tx), "account_owner", "room_1", []string{"agent_c", "human_b"}); err != nil {
 			t.Fatalf("unexpected error: %v", err)
@@ -350,6 +363,7 @@ func TestLockRoomAdmissionsAuthorizesEmptyIDsAndLocksInCanonicalOrder(t *testing
 			"lock_member:room_1:agent_c",
 			"lock_member:room_1:human_b",
 			"lock_contexts:agent_a,agent_c,human_b",
+			"lock_rooms:room_1,thread_1",
 			"lock_docs:doc_1,doc_2",
 		}
 		if !slices.Equal(tx.events, want) {

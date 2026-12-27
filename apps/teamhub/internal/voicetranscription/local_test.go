@@ -115,6 +115,85 @@ func TestLocalTranscriberRelayAndSegments(t *testing.T) {
 	}
 }
 
+func TestLocalTranscriberPropagatesVocabularyAndSpokenLanguages(t *testing.T) {
+	// 1. Relay mode forwards spoken_languages and custom_vocabulary.
+	var relayBody map[string]any
+	relayClient := testHandlerClient(func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&relayBody); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"text":"oMLX ready","model":"whisper-large-v3-turbo","requested_device":"gpu"}`))
+	})
+	relayTranscriber, err := NewLocalTranscriber(LocalConfig{
+		RelayURL:   "http://node-services.local",
+		RelayToken: "secret",
+		HTTPClient: relayClient,
+	}, LocalTarget{
+		TenantID:         "ten_1",
+		OwnerActorID:     "act_1",
+		ComputerID:       "comp_1",
+		ModelID:          "whisper-large-v3-turbo",
+		SpokenLanguages:  []string{"zh", "en"},
+		CustomVocabulary: []string{"oMLX", "LingerX"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := relayTranscriber.TranscribeArchivePCM(context.Background(), make([]byte, 3200)); err != nil {
+		t.Fatal(err)
+	}
+	langs, _ := relayBody["spoken_languages"].([]any)
+	vocab, _ := relayBody["custom_vocabulary"].([]any)
+	if len(langs) != 2 || langs[0] != "zh" || len(vocab) != 2 || vocab[0] != "oMLX" {
+		t.Fatalf("unexpected relay spoken_languages/custom_vocabulary: %#v", relayBody)
+	}
+
+	// 2. Direct Whisper passes prompt + language_hints; SenseVoice gracefully omits prompt.
+	var gotPrompt, gotHints string
+	directClient := testHandlerClient(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseMultipartForm(1 << 20); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		gotPrompt = r.FormValue("prompt")
+		gotHints = r.FormValue("language_hints")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"text":"ok"}`))
+	})
+	whisperDirect, err := NewLocalTranscriber(LocalConfig{DirectURL: "http://127.0.0.1:8080", HTTPClient: directClient}, LocalTarget{
+		ModelID:          "whisper-large-v3-turbo",
+		SpokenLanguages:  []string{"zh", "en"},
+		CustomVocabulary: []string{"oMLX", "Noise_XK"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := whisperDirect.TranscribeArchivePCM(context.Background(), make([]byte, 3200)); err != nil {
+		t.Fatal(err)
+	}
+	if gotPrompt != "oMLX, Noise_XK" || gotHints != "zh,en" {
+		t.Fatalf("whisper direct got prompt=%q hints=%q", gotPrompt, gotHints)
+	}
+
+	gotPrompt, gotHints = "", ""
+	senseDirect, err := NewLocalTranscriber(LocalConfig{DirectURL: "http://127.0.0.1:8080", HTTPClient: directClient}, LocalTarget{
+		ModelID:          "sensevoice-small",
+		SpokenLanguages:  []string{"ja"},
+		CustomVocabulary: []string{"oMLX"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := senseDirect.TranscribeArchivePCM(context.Background(), make([]byte, 3200)); err != nil {
+		t.Fatal(err)
+	}
+	if gotPrompt != "" {
+		t.Fatalf("sensevoice should omit prompt gracefully, got %q", gotPrompt)
+	}
+}
+
 func TestLocalTranscriberDirectFallbackTextAndSilence(t *testing.T) {
 	var responseBody string
 	var gotModel, gotLang, gotFilename, gotPhase string

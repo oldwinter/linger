@@ -65,6 +65,10 @@ func (f *fakeTunableLibrary) IsLoadedHealthy(context.Context, string) bool {
 func (f *fakeTunableLibrary) AcquireUse(string) func()                 { return func() {} }
 func (f *fakeTunableLibrary) PiModelContextWindow(string) int          { return 32768 }
 func (f *fakeTunableLibrary) PiModelEffectiveContextWindow(string) int { return 32768 }
+func (f *fakeTunableLibrary) ResolvePiModel(string) localmodels.PiModelBinding {
+	return localmodels.PiModelBinding{}
+}
+
 func (f *fakeTunableLibrary) Snapshot() *wire.LocalModelsSnapshot {
 	f.mu.Lock()
 	defer f.mu.Unlock()

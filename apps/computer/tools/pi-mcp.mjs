@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
+import { channel as diagnosticsChannel } from "node:diagnostics_channel";
 import { readFileSync, lstatSync } from "node:fs";
 import { isAbsolute, posix, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -7,6 +8,7 @@ import { registerNetworkObservation } from "./pi-network-activity.mjs";
 import {
   buildUiObservationMaskStub,
   extractUiExecObservationMeta,
+  isManagedLocalLibraryProviderId,
   isPlainRecord,
   positiveInt,
   stripLeadingUiInvalidateBaselinesDirectives,
@@ -45,14 +47,18 @@ delete process.env.LINGER_PI_SHELL_TEXT_HOOK;
 // child processes never inherit it and WSL System32\bash.exe cannot hijack Pi.
 const windowsGitBashPath = process.env.LINGER_PI_GIT_BASH_PATH;
 delete process.env.LINGER_PI_GIT_BASH_PATH;
-// One-shot prefix warm-up pin metadata consumed at extension load; cleared
+// One-shot prefix warm-up options consumed at extension load; cleared
 // immediately so child processes never observe it.
-const strataPinEnvRaw = process.env.LINGER_PI_STRATA_PIN;
-delete process.env.LINGER_PI_STRATA_PIN;
+const warmupEnvRaw = process.env.LINGER_PI_PREFIX_WARMUP;
+delete process.env.LINGER_PI_PREFIX_WARMUP;
 // One-shot oMLX standard max_tokens=1 prefix warm-up flag consumed at
 // extension load; cleared immediately so child processes never observe it.
 const omlxWarmupEnabled = process.env.LINGER_PI_OMLX_WARMUP === "1";
 delete process.env.LINGER_PI_OMLX_WARMUP;
+// Ephemeral/incognito oMLX full prefix-cache isolation flag consumed at
+// extension load; cleared immediately so child processes never observe it.
+const omlxCacheOffEnabled = process.env.LINGER_PI_OMLX_CACHE_OFF === "1";
+delete process.env.LINGER_PI_OMLX_CACHE_OFF;
 // Universal external MCP deferral: all context windows (local and cloud)
 // defer non-core external MCP servers behind tool_search by default to keep
 // token-0 tool declarations lean. Keep LINGER_PI_DEFER_EXTERNAL_MCP readable
@@ -83,10 +89,28 @@ export function resolveDeferExternalMcp({ contextWindow, fallback } = {}) {
 // so child shells never inherit internal control variables.
 const uiFeaturesEnvRaw = process.env.LINGER_PI_UI_FEATURES;
 delete process.env.LINGER_PI_UI_FEATURES;
-// Opt-in flag forwarded from the Daemon only for foreground managed PolyStrata
+// Opt-in descriptor forwarded from the Daemon only for foreground managed local
 // Runs whose Runner Gateway advertised activity_progress.
+let streamFields;
+try {
+  streamFields = JSON.parse(process.env.LINGER_PI_STREAM_FIELDS ?? "{}");
+} catch {
+  // Standard Pi usage is still available if the optional projection is invalid.
+} finally {
+  delete process.env.LINGER_PI_STREAM_FIELDS;
+}
 const prefillProgressEnvRaw = process.env.LINGER_PI_PREFILL_PROGRESS;
 delete process.env.LINGER_PI_PREFILL_PROGRESS;
+let uiBudget;
+try {
+  if (process.env.LINGER_PI_UI_BUDGET) {
+    uiBudget = JSON.parse(process.env.LINGER_PI_UI_BUDGET);
+  }
+} catch {
+  // The optional hint cannot block the first turn.
+} finally {
+  delete process.env.LINGER_PI_UI_BUDGET;
+}
 
 const UI_FEATURE_KEYS = [
   "guide_v2",
@@ -1371,79 +1395,50 @@ export async function mountManagedMcp(
   return { sync, needsSyncForContextWindow };
 }
 
-const STRATA_PIN_NAME_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
-const STRATA_PIN_ALLOWED_KEYS = new Set([
-  "name",
-  "prefill_only",
-  "resident",
-  "anchor",
-  "require_transactional",
-]);
-
-/**
- * Validates and normalizes the PolyStrata `strata_pin` payload passed into
- * one-shot Pi warm-up turns via LINGER_PI_STRATA_PIN.
- */
-export function parseStrataPinConfig(raw) {
-  if (!raw || typeof raw !== "string") {
-    return undefined;
-  }
-  const parsed = JSON.parse(raw);
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new Error("Invalid LINGER_PI_STRATA_PIN payload");
-  }
-  for (const key of Object.keys(parsed)) {
-    if (!STRATA_PIN_ALLOWED_KEYS.has(key)) {
-      throw new Error(`Unsupported strata_pin field: ${key}`);
-    }
-  }
+// The Daemon binds host-owned strings before spawning this one-shot process.
+// Recheck the additive boundary before touching Pi's outbound request.
+export function parseWarmupRequest(raw) {
+  if (!raw) return undefined;
+  const request = JSON.parse(raw);
+  const headers = request?.headers;
+  const body = request?.extra_body;
   if (
-    typeof parsed.name !== "string" ||
-    parsed.name === "." ||
-    parsed.name === ".." ||
-    !STRATA_PIN_NAME_PATTERN.test(parsed.name)
-  ) {
-    throw new Error("Invalid strata_pin.name");
-  }
-  if (typeof parsed.prefill_only !== "boolean") {
-    throw new Error("Invalid strata_pin.prefill_only");
-  }
-  const resident = parsed.resident ?? "ram";
-  if (
-    resident !== "ram" &&
-    resident !== "disk" &&
-    !(resident === "cache" && parsed.prefill_only === true)
-  ) {
-    throw new Error("Invalid strata_pin.resident");
-  }
-  if (
-    parsed.anchor !== undefined &&
-    (typeof parsed.anchor !== "string" || parsed.anchor.length === 0)
-  ) {
-    throw new Error("Invalid strata_pin.anchor");
-  }
-  if (
-    parsed.require_transactional !== undefined &&
-    typeof parsed.require_transactional !== "boolean"
-  ) {
-    throw new Error("Invalid strata_pin.require_transactional");
-  }
-  if (parsed.require_transactional === true && resident !== "cache") {
-    throw new Error("Invalid strata_pin.require_transactional");
-  }
-  return {
-    name: parsed.name,
-    prefill_only: parsed.prefill_only,
-    resident,
-    ...(parsed.anchor !== undefined ? { anchor: parsed.anchor } : {}),
-    ...(parsed.require_transactional === true
-      ? { require_transactional: true }
-      : {}),
-  };
+    !isPlainRecord(headers) ||
+    Object.keys(headers).length > 1 ||
+    Object.entries(headers).some(
+      ([key, value]) =>
+        !/^x-[a-z0-9-]{1,40}-(params|warmup)$/i.test(key) ||
+        (value !== "true" && value !== "1"),
+    ) ||
+    !isPlainRecord(body) ||
+    Object.keys(body).length !== 1 ||
+    Object.entries(body).some(
+      ([key, options]) =>
+        !/^[a-z][a-z0-9_]{0,40}_(pin|warmup|cache_control)$/.test(key) ||
+        !isPlainRecord(options) ||
+        !Object.keys(options).length ||
+        Object.keys(options).length > 8 ||
+        Object.entries(options).some(
+          ([name, value]) =>
+            !/^[a-z][a-z0-9_]{0,40}$/.test(name) ||
+            name === "constructor" ||
+            name === "prototype" ||
+            (typeof value !== "string" && value !== true),
+        ),
+    )
+  )
+    throw new Error("Invalid prefix warm-up request");
+  return { headers, extraBody: body };
 }
 
+export const OMLX_CACHE_HEADER = "X-oMLX-Cache";
+export const OMLX_CACHE_OFF = "off";
 export const OMLX_CACHE_STORE_HEADER = "X-oMLX-Cache-Store";
 export const OMLX_CACHE_STORE_OFF = "off";
+export const OMLX_REQUEST_ID_HEADER = "x-omlx-request-id";
+export const OMLX_REQUEST_STATUS_KEY = "linger.omlx_request";
+
+const OMLX_REQUEST_ID_PATTERN = /^[A-Za-z0-9._:-]{1,256}$/u;
 
 const OMLX_DEFAULT_PORT = "8000";
 
@@ -1593,24 +1588,491 @@ export function registerOMLXPrefixWarmupHooks(pi) {
   });
 }
 
-/**
- * Injects the Bifrost extra-param passthrough header and top-level `strata_pin`
- * object onto Pi provider requests during post-load prefix warm-up.
- */
-export function registerStrataPinHooks(pi, pinSpec) {
-  pi.on("before_provider_headers", (event) => {
-    if (event?.headers && typeof event.headers === "object") {
-      event.headers["x-bf-passthrough-extra-params"] = "true";
+function parseStrictLoopbackOrigin(rawUrl) {
+  const value = rawUrl instanceof URL ? rawUrl.href : rawUrl;
+  if (typeof value !== "string" || !value.trim()) {
+    return "";
+  }
+  try {
+    const parsed = new URL(value.trim());
+    if (
+      (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+      parsed.username ||
+      parsed.password
+    ) {
+      return "";
     }
-  });
-  pi.on("before_provider_request", (event) => {
-    if (!event?.payload || typeof event.payload !== "object") {
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/gu, "");
+    if (host !== "127.0.0.1" && host !== "localhost" && host !== "::1") {
+      return "";
+    }
+    if (parsed.pathname.startsWith("/p/")) {
+      return "";
+    }
+    return parsed.origin;
+  } catch {
+    return "";
+  }
+}
+
+function hasStrictLoopbackTargetUrl(event, ctx) {
+  const candidates = [
+    event?.url,
+    event?.baseUrl,
+    event?.baseURL,
+    ctx?.model?.baseUrl,
+    ctx?.model?.baseURL,
+  ]
+    .map((value) => (value instanceof URL ? value.href : value))
+    .filter((value) => typeof value === "string" && value.trim() !== "");
+  if (candidates.length === 0) {
+    return false;
+  }
+  let expectedOrigin = "";
+  for (const candidate of candidates) {
+    const origin = parseStrictLoopbackOrigin(candidate);
+    if (!origin) {
+      return false;
+    }
+    if (!expectedOrigin) {
+      expectedOrigin = origin;
+    } else if (origin !== expectedOrigin) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Injects X-oMLX-Cache: off (and X-oMLX-Cache-Store: off for older oMLX) on
+ * incognito/ephemeral chats targeting verified loopback oMLX models so private
+ * sessions neither read nor write prefix cache blocks and cache headers never
+ * leak to non-loopback endpoints.
+ */
+export function registerOMLXCacheOffHooks(pi) {
+  if (typeof pi?.on !== "function") {
+    return false;
+  }
+  pi.on("before_provider_headers", (event, ctx) => {
+    if (!event?.headers || typeof event.headers !== "object") {
       return undefined;
     }
-    return {
-      ...event.payload,
-      strata_pin: pinSpec,
+    if (!isOMLXModel(ctx?.model) || !hasStrictLoopbackTargetUrl(event, ctx)) {
+      return undefined;
+    }
+    event.headers[OMLX_CACHE_HEADER] = OMLX_CACHE_OFF;
+    event.headers[OMLX_CACHE_STORE_HEADER] = OMLX_CACHE_STORE_OFF;
+    return undefined;
+  });
+  return true;
+}
+
+function readRawResponseHeader(rawHeaders, targetLower) {
+  if (!rawHeaders) {
+    return "";
+  }
+  if (Array.isArray(rawHeaders)) {
+    for (let i = 0; i + 1 < rawHeaders.length; i += 2) {
+      const key = Buffer.isBuffer(rawHeaders[i])
+        ? rawHeaders[i].toString("latin1")
+        : String(rawHeaders[i] ?? "");
+      if (key.toLowerCase() === targetLower) {
+        const val = Buffer.isBuffer(rawHeaders[i + 1])
+          ? rawHeaders[i + 1].toString("utf8")
+          : String(rawHeaders[i + 1] ?? "");
+        return val.trim();
+      }
+    }
+    return "";
+  }
+  if (typeof rawHeaders.get === "function") {
+    return String(rawHeaders.get(targetLower) ?? "").trim();
+  }
+  if (typeof rawHeaders === "object") {
+    for (const [key, val] of Object.entries(rawHeaders)) {
+      if (key.toLowerCase() === targetLower && typeof val === "string") {
+        return val.trim();
+      }
+    }
+  }
+  return "";
+}
+
+function sanitizeOmlxRequestId(raw) {
+  if (typeof raw !== "string") {
+    return "";
+  }
+  const trimmed = raw.trim();
+  if (
+    !trimmed ||
+    trimmed === "." ||
+    trimmed === ".." ||
+    trimmed.includes("..") ||
+    !OMLX_REQUEST_ID_PATTERN.test(trimmed)
+  ) {
+    return "";
+  }
+  return trimmed;
+}
+
+/**
+ * Observes HTTP response headers for foreground loopback oMLX inference
+ * requests via Node undici diagnostics channels (and after_provider_response)
+ * to capture X-oMLX-Request-ID before prefill finishes and forward its
+ * lifecycle (started / first_token / ended) to the Local Computer Daemon.
+ *
+ * Each matching HTTP POST stream gets its own isolated per-request state so
+ * overlapping concurrent requests never overwrite or tear down each other.
+ */
+export function registerOMLXRequestTracking(pi) {
+  if (typeof pi?.on !== "function") {
+    return false;
+  }
+  const guard = getForegroundRequestGuard(pi);
+  const requestStates = new WeakMap();
+  const inFlightStreams = new Set();
+  const fallbackStates = new Set();
+  const seenRequestIds = new Set();
+  const pendingConfigsByOrigin = new Map();
+  let pendingFallbackConfig = null;
+  const listeners = [];
+
+  const unsubscribeAll = () => {
+    for (const remove of listeners.splice(0)) {
+      remove();
+    }
+  };
+
+  const maybeUnsubscribe = () => {
+    if (inFlightStreams.size === 0 && pendingConfigsByOrigin.size === 0) {
+      unsubscribeAll();
+    }
+  };
+
+  const rememberRequestId = (requestId) => {
+    if (!requestId) {
+      return;
+    }
+    if (seenRequestIds.size >= 64) {
+      seenRequestIds.clear();
+    }
+    seenRequestIds.add(requestId);
+  };
+
+  const emitStarted = (streamState, rawRequestId) => {
+    if (!streamState || streamState.ended || streamState.requestId) {
+      return;
+    }
+    const requestId = sanitizeOmlxRequestId(rawRequestId);
+    if (!requestId) {
+      return;
+    }
+    streamState.requestId = requestId;
+    rememberRequestId(requestId);
+    try {
+      streamState.send(
+        OMLX_REQUEST_STATUS_KEY,
+        JSON.stringify({
+          state: "started",
+          requestId,
+          model: streamState.model,
+          baseUrl: streamState.baseUrl,
+        }),
+      );
+    } catch {
+      /* Best effort. */
+    }
+  };
+
+  const finishStreamState = (streamState, request) => {
+    if (!streamState || streamState.ended) {
+      return;
+    }
+    streamState.ended = true;
+    if (request) {
+      requestStates.delete(request);
+    }
+    inFlightStreams.delete(streamState);
+    fallbackStates.delete(streamState);
+    if (streamState.requestId) {
+      try {
+        streamState.send(
+          OMLX_REQUEST_STATUS_KEY,
+          JSON.stringify({ state: "ended", requestId: streamState.requestId }),
+        );
+      } catch {
+        /* Best effort. */
+      }
+    }
+    if (pendingConfigsByOrigin.size === 0) {
+      pendingFallbackConfig = null;
+    }
+    maybeUnsubscribe();
+  };
+
+  const clearFallbackStates = () => {
+    for (const fallbackState of [...fallbackStates]) {
+      finishStreamState(fallbackState);
+    }
+  };
+
+  const ensureListeners = () => {
+    if (listeners.length > 0) {
+      return;
+    }
+    const subscribe = (name, handler) => {
+      const channel = diagnosticsChannel("undici:" + name);
+      const safe = (event) => {
+        try {
+          handler(event);
+        } catch {
+          /* Best effort. */
+        }
+      };
+      channel.subscribe(safe);
+      listeners.push(() => channel.unsubscribe(safe));
     };
+
+    subscribe("request:create", ({ request }) => {
+      if (!request || request.method !== "POST") {
+        return;
+      }
+      const path = String(request.path ?? "").split("?", 1)[0];
+      if (!/\/(chat\/completions|messages|responses)$/u.test(path)) {
+        return;
+      }
+      const origin = String(request.origin ?? "");
+      if (!origin) {
+        return;
+      }
+      const queue = pendingConfigsByOrigin.get(origin);
+      if (!queue || queue.length === 0) {
+        return;
+      }
+      const cfg = queue.shift();
+      if (queue.length === 0) {
+        pendingConfigsByOrigin.delete(origin);
+      }
+      if (pendingFallbackConfig === cfg || pendingConfigsByOrigin.size === 0) {
+        pendingFallbackConfig = null;
+      }
+      const streamState = {
+        origin: cfg.origin,
+        baseUrl: cfg.baseUrl,
+        model: cfg.model,
+        send: cfg.send,
+        requestId: "",
+        firstTokenSent: false,
+        ended: false,
+      };
+      requestStates.set(request, streamState);
+      inFlightStreams.add(streamState);
+    });
+
+    subscribe("request:headers", ({ request, response }) => {
+      const streamState = requestStates.get(request);
+      if (!streamState || streamState.ended) {
+        return;
+      }
+      emitStarted(
+        streamState,
+        readRawResponseHeader(response?.headers, OMLX_REQUEST_ID_HEADER),
+      );
+    });
+
+    subscribe("request:trailers", ({ request }) => {
+      const streamState = requestStates.get(request);
+      if (streamState) {
+        finishStreamState(streamState, request);
+      }
+    });
+
+    subscribe("request:error", ({ request }) => {
+      const streamState = requestStates.get(request);
+      if (streamState) {
+        finishStreamState(streamState, request);
+      }
+    });
+  };
+
+  const resetWindow = () => {
+    pendingConfigsByOrigin.clear();
+    pendingFallbackConfig = null;
+    seenRequestIds.clear();
+    clearFallbackStates();
+    maybeUnsubscribe();
+  };
+
+  const shutdownAll = () => {
+    pendingConfigsByOrigin.clear();
+    pendingFallbackConfig = null;
+    seenRequestIds.clear();
+    clearFallbackStates();
+    for (const streamState of [...inFlightStreams]) {
+      finishStreamState(streamState);
+    }
+    unsubscribeAll();
+  };
+
+  guard.onReset(resetWindow);
+  pi.on("session_shutdown", shutdownAll);
+  pi.on("message_update", (event) => {
+    const updateType = event?.assistantMessageEvent?.type;
+    if (
+      updateType !== "text_start" &&
+      updateType !== "text_delta" &&
+      updateType !== "thinking_start" &&
+      updateType !== "thinking_delta" &&
+      updateType !== "toolcall_start" &&
+      updateType !== "toolcall_delta"
+    ) {
+      return undefined;
+    }
+    const targetId = sanitizeOmlxRequestId(event?.requestId);
+    const liveCount = inFlightStreams.size + fallbackStates.size;
+    if (!targetId && liveCount !== 1) {
+      return undefined;
+    }
+    for (const streamState of [...inFlightStreams, ...fallbackStates]) {
+      if (
+        streamState.ended ||
+        !streamState.requestId ||
+        streamState.firstTokenSent
+      ) {
+        continue;
+      }
+      if (targetId && streamState.requestId !== targetId) {
+        continue;
+      }
+      streamState.firstTokenSent = true;
+      try {
+        streamState.send(
+          OMLX_REQUEST_STATUS_KEY,
+          JSON.stringify({
+            state: "first_token",
+            requestId: streamState.requestId,
+          }),
+        );
+      } catch {
+        /* Best effort. */
+      }
+    }
+    return undefined;
+  });
+  pi.on("after_provider_response", (event) => {
+    const requestId = sanitizeOmlxRequestId(
+      readRawResponseHeader(event?.headers, OMLX_REQUEST_ID_HEADER),
+    );
+    if (!requestId || seenRequestIds.has(requestId)) {
+      return undefined;
+    }
+    for (const streamState of [...inFlightStreams, ...fallbackStates]) {
+      if (!streamState.ended && streamState.requestId === requestId) {
+        return undefined;
+      }
+    }
+    if (inFlightStreams.size === 1) {
+      const [singleStream] = inFlightStreams;
+      if (singleStream && !singleStream.ended && !singleStream.requestId) {
+        pendingFallbackConfig = null;
+        emitStarted(singleStream, requestId);
+        return undefined;
+      }
+    }
+    const cfg = pendingFallbackConfig;
+    if (!cfg) {
+      return undefined;
+    }
+    pendingFallbackConfig = null;
+    const pendingQueue = pendingConfigsByOrigin.get(cfg.origin);
+    if (pendingQueue && pendingQueue.length > 0) {
+      pendingQueue.shift();
+      if (pendingQueue.length === 0) {
+        pendingConfigsByOrigin.delete(cfg.origin);
+      }
+    }
+    maybeUnsubscribe();
+    const fallbackState = {
+      origin: cfg.origin,
+      baseUrl: cfg.baseUrl,
+      model: cfg.model,
+      send: cfg.send,
+      requestId: "",
+      firstTokenSent: false,
+      ended: false,
+    };
+    fallbackStates.add(fallbackState);
+    emitStarted(fallbackState, requestId);
+    return undefined;
+  });
+
+  guard.onForegroundRequest((event, ctx) => {
+    clearFallbackStates();
+    const model = ctx?.model;
+    const rawBase = model?.baseUrl ?? model?.baseURL;
+    if (
+      !isOMLXModel(model) ||
+      !hasStrictLoopbackTargetUrl(event, ctx) ||
+      typeof rawBase !== "string" ||
+      typeof ctx?.ui?.setStatus !== "function"
+    ) {
+      return;
+    }
+    let parsed;
+    try {
+      parsed = new URL(rawBase.trim());
+    } catch {
+      return;
+    }
+    if (
+      parsed.protocol !== "http:" ||
+      !parsed.port ||
+      parsed.search ||
+      parsed.hash
+    ) {
+      return;
+    }
+    const cfg = {
+      origin: parsed.origin,
+      baseUrl: parsed.origin,
+      model: typeof model.id === "string" ? model.id.trim() : "",
+      send: ctx.ui.setStatus.bind(ctx.ui),
+    };
+    const queue = pendingConfigsByOrigin.get(cfg.origin) ?? [];
+    queue.push(cfg);
+    pendingConfigsByOrigin.set(cfg.origin, queue);
+    pendingFallbackConfig = cfg;
+    ensureListeners();
+  });
+
+  return true;
+}
+
+function registerWarmupHooks(pi, request) {
+  const warmupFor = bindManagedOption(request);
+  getForegroundRequestGuard(pi).onHeaders((event, ctx) => {
+    if (!warmupFor(ctx?.model) || !isPlainRecord(event?.headers)) return;
+    for (const [key, value] of Object.entries(request.headers)) {
+      if (
+        !Object.keys(event.headers).some(
+          (name) => name.toLowerCase() === key.toLowerCase(),
+        )
+      ) {
+        event.headers[key] = value;
+      }
+    }
+  });
+  pi.on("before_provider_request", (event, ctx) => {
+    if (!warmupFor(ctx?.model) || !isPlainRecord(event?.payload))
+      return undefined;
+    if (
+      Object.keys(request.extraBody).some((key) =>
+        Object.hasOwn(event.payload, key),
+      )
+    ) {
+      throw new Error("Conflicting prefix warm-up option");
+    }
+    return { ...event.payload, ...request.extraBody };
   });
 }
 
@@ -1843,53 +2305,21 @@ export const PREFILL_PROGRESS_STATUS_KEY = "linger.prefill_progress";
 
 const PREFILL_PROGRESS_MIN_INTERVAL_MS = 250;
 const PREFILL_PROGRESS_MIN_PERCENT_DELTA = 1;
-const STRATA_PROGRESS_HEADER = "X-Strata-Progress";
-const STRATA_PROGRESS_HEADER_LOWER = "x-strata-progress";
-
-function isIPv4Loopback(host) {
-  const parts = host.split(".");
-  if (parts.length !== 4 || parts[0] !== "127") {
-    return false;
-  }
-  return parts.every((part) => {
-    if (!/^\d{1,3}$/.test(part)) {
-      return false;
-    }
-    const n = Number(part);
-    return Number.isInteger(n) && n >= 0 && n <= 255;
-  });
+const PROGRESS_HEADER = /^x-[a-z0-9-]{1,40}-progress$/i;
+function validProgressDescriptor(value) {
+  return (
+    isPlainRecord(value) &&
+    typeof value.header === "string" &&
+    PROGRESS_HEADER.test(value.header) &&
+    (value.value === "1" || value.value === "true") &&
+    typeof value.event === "string" &&
+    /^[a-z][a-z0-9_]{0,40}_progress$/.test(value.event)
+  );
 }
 
-function isLoopbackHttpBaseUrl(rawUrl) {
-  if (typeof rawUrl !== "string" || !rawUrl.trim()) {
-    return false;
-  }
-  try {
-    const parsed = new URL(rawUrl.trim());
-    if (
-      parsed.protocol !== "http:" ||
-      !parsed.port ||
-      parsed.username ||
-      parsed.password ||
-      parsed.search ||
-      parsed.hash
-    ) {
-      return false;
-    }
-    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
-    return host === "localhost" || host === "::1" || isIPv4Loopback(host);
-  } catch {
-    return false;
-  }
-}
-
-function isManagedLocalLibraryProviderId(provider) {
-  const normalized =
-    typeof provider === "string" ? provider.trim().toLowerCase() : "";
-  return normalized.startsWith("localmodels-lib-");
-}
-
-function isEligiblePrefillProgressModel(model, streamEvent) {
+// The Daemon writes these provider IDs only for its own engines and Kits, so
+// the ID identifies a managed model on any host.
+function isManagedRequestModel(model, streamEvent) {
   if (!isPlainRecord(model)) {
     return false;
   }
@@ -1898,8 +2328,7 @@ function isEligiblePrefillProgressModel(model, streamEvent) {
   const api = typeof model.api === "string" ? model.api.trim() : "";
   if (
     !isManagedLocalLibraryProviderId(provider) ||
-    api !== "openai-completions" ||
-    !isLoopbackHttpBaseUrl(model.baseUrl)
+    api !== "openai-completions"
   ) {
     return false;
   }
@@ -1928,18 +2357,28 @@ function isEligiblePrefillProgressModel(model, streamEvent) {
   return true;
 }
 
-function stripStrataProgressHeader(headers, modelHeaders) {
-  if (!headers || typeof headers !== "object") {
-    return;
-  }
-  for (const key of Object.keys(headers)) {
-    if (key.toLowerCase() === STRATA_PROGRESS_HEADER_LOWER) {
-      headers[key] = null;
+// A descriptor authorizes a single feature. Recheck the model on every use
+// because the resident process can change models between turns.
+function bindManagedOption(option, selector) {
+  return (model, event) => {
+    if (!option || !isManagedRequestModel(model, event)) return undefined;
+    if (
+      selector !== undefined &&
+      selector !== `${model.provider}/${String(model.id ?? "")}`
+    ) {
+      return undefined;
     }
-  }
-  if (modelHeaders && typeof modelHeaders === "object") {
-    for (const key of Object.keys(modelHeaders)) {
-      if (key.toLowerCase() === STRATA_PROGRESS_HEADER_LOWER) {
+    return option;
+  };
+}
+
+function stripProgressHeader(headers, modelHeaders, header) {
+  if (!headers || typeof headers !== "object") return;
+  const lower = header?.toLowerCase();
+  for (const source of [headers, modelHeaders]) {
+    if (!source || typeof source !== "object") continue;
+    for (const key of Object.keys(source)) {
+      if (lower ? key.toLowerCase() === lower : PROGRESS_HEADER.test(key)) {
         headers[key] = null;
       }
     }
@@ -1952,35 +2391,29 @@ function safeNonNegativeInt(value) {
     : undefined;
 }
 
-/**
- * Validates a PolyStrata opt-in `strata_progress` SSE event payload.
- * Returns normalized stage and progress fields, or undefined for unrelated events.
- */
-export function parseStrataProgressEvent(data) {
-  if (!isPlainRecord(data)) {
+// Only the Kit knows the field names and stage labels of an engine's SSE extension.
+export function parsePrefillProgressEvent(
+  data,
+  key,
+  fields = streamFields?.progress,
+) {
+  const raw = data?.[key];
+  if (!isPlainRecord(raw) || !fields) return undefined;
+  const value = raw[fields.stage];
+  const stage = typeof value === "string" ? value.trim() : "";
+  if (!stage || (stage !== fields.queued && stage !== fields.prefilling))
     return undefined;
-  }
-  const raw = isPlainRecord(data.strata_progress)
-    ? data.strata_progress
-    : undefined;
-  if (!raw) {
-    return undefined;
-  }
-  const stage = typeof raw.stage === "string" ? raw.stage.trim() : "";
-  if (stage !== "queued" && stage !== "prefilling") {
-    return undefined;
-  }
-  if (stage === "queued") {
+  if (stage === fields.queued) {
     return { stage: "queued" };
   }
   const cachedTokens =
-    raw.cached_tokens === undefined
+    raw[fields.cached] === undefined
       ? 0
-      : (safeNonNegativeInt(raw.cached_tokens) ?? 0);
+      : (safeNonNegativeInt(raw[fields.cached]) ?? 0);
   const prefillTotal =
-    raw.prefill_total === undefined ? 0 : safeNonNegativeInt(raw.prefill_total);
+    raw[fields.total] === undefined ? 0 : safeNonNegativeInt(raw[fields.total]);
   const prefillDoneRaw =
-    raw.prefill_done === undefined ? 0 : safeNonNegativeInt(raw.prefill_done);
+    raw[fields.done] === undefined ? 0 : safeNonNegativeInt(raw[fields.done]);
   if (
     prefillTotal === undefined ||
     prefillTotal === 0 ||
@@ -1996,11 +2429,11 @@ export function parseStrataProgressEvent(data) {
   const prefillDone = Math.min(prefillDoneRaw, prefillTotal);
   let percent;
   if (
-    typeof raw.percent === "number" &&
-    Number.isFinite(raw.percent) &&
-    raw.percent >= 0
+    typeof raw[fields.percent] === "number" &&
+    Number.isFinite(raw[fields.percent]) &&
+    raw[fields.percent] >= 0
   ) {
-    percent = Math.min(99, Math.max(0, Math.trunc(raw.percent)));
+    percent = Math.min(99, Math.max(0, Math.trunc(raw[fields.percent])));
   } else {
     percent = Math.min(
       99,
@@ -2016,17 +2449,14 @@ export function parseStrataProgressEvent(data) {
   };
 }
 
-/**
- * Applies request-scoped `X-Strata-Progress: 1` opt-in headers on eligible
- * foreground managed PolyStrata requests (stripping stray headers everywhere
- * else) and forwards per-request queue/prefill SSE progress until the first
- * output delta arrives.
- */
+// Scope opt-in headers and SSE updates to foreground requests until first output.
 export function registerPrefillProgressTelemetry(pi, options = {}) {
   if (typeof pi?.on !== "function") {
     return false;
   }
-  const enabled = Boolean(options?.enabled);
+  const descriptor = options.descriptor;
+  if (!validProgressDescriptor(descriptor)) return false;
+  const progressFor = bindManagedOption(options.enabled && descriptor);
   const nowFn =
     typeof options?.now === "function" ? options.now : () => Date.now();
   const minIntervalMs =
@@ -2068,14 +2498,14 @@ export function registerPrefillProgressTelemetry(pi, options = {}) {
     if (!event?.headers || typeof event.headers !== "object") {
       return;
     }
-    stripStrataProgressHeader(event.headers, ctx?.model?.headers);
-    if (enabled && isForeground && isEligiblePrefillProgressModel(ctx?.model)) {
-      event.headers[STRATA_PROGRESS_HEADER] = "1";
+    stripProgressHeader(event.headers, ctx?.model?.headers, descriptor.header);
+    if (isForeground && progressFor(ctx?.model) && !isOMLXModel(ctx?.model)) {
+      event.headers[descriptor.header] = descriptor.value;
     }
   });
 
   guard.onForegroundRequest((_event, ctx) => {
-    if (!enabled || !isEligiblePrefillProgressModel(ctx?.model)) {
+    if (!progressFor(ctx?.model)) {
       resetProgress();
       return;
     }
@@ -2085,13 +2515,17 @@ export function registerPrefillProgressTelemetry(pi, options = {}) {
   });
 
   pi.on("provider_stream_event", (event, ctx) => {
-    if (!enabled || !inEligibleRequest || guard.state.sawFirstOutput) {
+    if (!inEligibleRequest || guard.state.sawFirstOutput) {
       return undefined;
     }
-    if (!isEligiblePrefillProgressModel(ctx?.model, event)) {
+    if (!progressFor(ctx?.model, event)) {
       return undefined;
     }
-    const parsed = parseStrataProgressEvent(event?.data);
+    const parsed = parsePrefillProgressEvent(
+      event?.data,
+      descriptor.event,
+      options.progressFields,
+    );
     if (!parsed) {
       return undefined;
     }
@@ -2310,6 +2744,20 @@ function roundTelemetryFloat(value) {
 
 const BYOK_PROXY_PATH_RE = /^\/p\/[0-9a-f]+(?:\/|$)/i;
 
+function isIPv4Loopback(host) {
+  const parts = host.split(".");
+  if (parts.length !== 4 || parts[0] !== "127") {
+    return false;
+  }
+  return parts.every((part) => {
+    if (!/^\d{1,3}$/.test(part)) {
+      return false;
+    }
+    const n = Number(part);
+    return Number.isInteger(n) && n >= 0 && n <= 255;
+  });
+}
+
 function isStreamingUsageExplicitlyDisabled(model) {
   return (
     isPlainRecord(model) &&
@@ -2407,8 +2855,9 @@ export function extractStreamTimingsSummary(streamTimings) {
  * `cacheWrite`) into prompt token totals and `cacheRead / promptTokens` hit
  * ratio, falling back to raw OpenAI-compatible SSE usage fields (such as
  * `prompt_tokens_details.cached_tokens`, `cache_read_input_tokens`,
- * `cache_creation_input_tokens`, and `prompt_cache_hit_tokens`) and `llama.cpp`
- * SSE `timings.cache_n` / `timings.prompt_n` when Pi's parser omitted cache
+ * `cache_creation_input_tokens`, and `prompt_cache_hit_tokens`), Kit-mapped
+ * stream counters (`cached` / `uncached`), and `llama.cpp` SSE
+ * `timings.cache_n` / `timings.prompt_n` when Pi's parser omitted cache
  * counters. Also preserves native engine timing metrics (`promptMs`,
  * `decodeMs`, `tokensPerSecond`) from `llama.cpp` SSE `timings`. Returns
  * `undefined` when `promptTokens <= 0` so pre-response errors and aborted
@@ -2421,10 +2870,14 @@ export function summarizeTurnKvUsage(usage, streamTimings, rawStreamUsage) {
     (hasNormalizedUsage ? extractRawKvUsage(usage) : undefined);
   const timingsSummary = extractStreamTimingsSummary(streamTimings);
   const timingsCacheN = isPlainRecord(streamTimings)
-    ? Math.trunc(finiteNonNegative(streamTimings.cache_n))
+    ? Math.trunc(
+        finiteNonNegative(streamTimings.cached ?? streamTimings.cache_n),
+      )
     : 0;
   const timingsPromptN = isPlainRecord(streamTimings)
-    ? Math.trunc(finiteNonNegative(streamTimings.prompt_n))
+    ? Math.trunc(
+        finiteNonNegative(streamTimings.uncached ?? streamTimings.prompt_n),
+      )
     : 0;
   const hasTimings =
     timingsSummary !== undefined || timingsCacheN > 0 || timingsPromptN > 0;
@@ -2536,11 +2989,10 @@ function splitQualifiedModel(rawProvider, rawModel) {
  * Emits fire-and-forget per-turn KV prefix telemetry via ctx.ui.setStatus
  * without mutating prompts, tools, payloads, or messages.
  */
-export function registerKvCacheTelemetry(pi, options = {}) {
+export function registerKvCacheTelemetry(pi, fields = streamFields?.usage) {
   if (typeof pi?.on !== "function") {
     return false;
   }
-  const configuredStrataPin = Boolean(options?.strataPinActive);
   let turnIndex = 0;
   let sawTurnStart = false;
   let assistantStreaming = false;
@@ -2619,8 +3071,6 @@ export function registerKvCacheTelemetry(pi, options = {}) {
     pendingStreamUsage = undefined;
     pendingRequest = {
       deferredToolsLoaded: hasLoadedDeferredMcpTools(pi),
-      strataPinActive:
-        configuredStrataPin || isPlainRecord(event?.payload?.strata_pin),
       provider:
         typeof ctx?.model?.provider === "string"
           ? ctx.model.provider
@@ -2671,11 +3121,19 @@ export function registerKvCacheTelemetry(pi, options = {}) {
     ) {
       return undefined;
     }
-    const timings = isPlainRecord(event?.data?.timings)
+    const mappedTimings = fields && event?.data?.[fields.event];
+    const llamaTimings = isPlainRecord(event?.data?.timings)
       ? event.data.timings
       : undefined;
-    if (timings) {
+    const timings = isPlainRecord(mappedTimings) ? mappedTimings : llamaTimings;
+    if (isPlainRecord(timings)) {
       pendingStreamTimings = {
+        ...(fields && isPlainRecord(mappedTimings)
+          ? {
+              cached: mappedTimings[fields.cached],
+              uncached: mappedTimings[fields.uncached],
+            }
+          : {}),
         cache_n: timings.cache_n,
         prompt_n: timings.prompt_n,
         prompt_ms: timings.prompt_ms,
@@ -2737,15 +3195,12 @@ export function registerKvCacheTelemetry(pi, options = {}) {
       message.provider ?? requestSnapshot?.provider ?? ctx?.model?.provider,
       message.model ?? requestSnapshot?.model ?? ctx?.model?.id,
     );
-    const strataPinActive =
-      configuredStrataPin || Boolean(requestSnapshot?.strataPinActive);
     ctx?.ui?.setStatus?.(
       KV_CACHE_STATUS_KEY,
       JSON.stringify({
         turnIndex: currentTurnIndex,
         provider,
         model,
-        strataPinActive,
         inputTokens: summary.inputTokens,
         cacheReadTokens: summary.cacheReadTokens,
         cacheWriteTokens: summary.cacheWriteTokens,
@@ -4197,9 +4652,10 @@ export function registerCompactionGuard(
       const rawFetch = options?.fetch ?? globalThis.fetch;
       const canWrapFetch =
         !NO_CUSTOM_FETCH_APIS.has(model?.api) && typeof rawFetch === "function";
-      const omlxNoStoreHeaders = isOMLXModel(model)
-        ? { [OMLX_CACHE_STORE_HEADER]: OMLX_CACHE_STORE_OFF }
-        : undefined;
+      const omlxNoStoreHeaders =
+        isOMLXModel(model) && hasStrictLoopbackTargetUrl(undefined, { model })
+          ? { [OMLX_CACHE_STORE_HEADER]: OMLX_CACHE_STORE_OFF }
+          : undefined;
       const mergedOptionHeaders = omlxNoStoreHeaders
         ? {
             ...(isPlainRecord(options?.headers) ? options.headers : {}),
@@ -4720,6 +5176,8 @@ export function registerUiObservationMasking(pi, opts = {}) {
 
 export function registerThinkingBudgetGears(pi, opts = {}) {
   return registerThinkingBudgetGearsImpl(pi, opts, {
+    budget: uiBudget,
+    bindManagedOption,
     activeUiFeatures,
     extractRequestMaxTokens,
     extractStructuredFieldsFromText,
@@ -4798,24 +5256,38 @@ export default async function managedExtension(
 ) {
   registerWindowsPowerShellTool(pi, { platform });
   registerWindowsBashTool(pi, { platform });
-  const strataPinConfig = parseStrataPinConfig(strataPinEnvRaw);
-  const isPrefixWarmup = Boolean(strataPinConfig) || omlxWarmupEnabled;
+  const warmupRequest = parseWarmupRequest(warmupEnvRaw);
+  const isPrefixWarmup = Boolean(warmupRequest) || omlxWarmupEnabled;
   registerProviderRequestTelemetry(pi);
   registerNetworkObservation(pi);
-  registerKvCacheTelemetry(pi, { strataPinActive: Boolean(strataPinConfig) });
+  registerKvCacheTelemetry(pi);
   registerCompactionGuard(pi);
-  // Always register so before_provider_headers strips any stray progress
-  // headers on pin, disabled, or ineligible runs; opt-in header injection and
-  // SSE progress forwarding activate only when explicitly enabled by the Daemon.
-  registerPrefillProgressTelemetry(pi, {
-    enabled: !strataPinConfig && prefillProgressEnvRaw === "1",
-  });
+  let descriptor;
+  if (!isPrefixWarmup && prefillProgressEnvRaw) {
+    try {
+      descriptor = JSON.parse(prefillProgressEnvRaw);
+    } catch {
+      // Progress is optional and cannot prevent a foreground turn.
+    }
+  }
+  if (!registerPrefillProgressTelemetry(pi, { enabled: true, descriptor })) {
+    // Disabled runs and isolated warm-ups never inherit opt-ins from managed model defaults.
+    getForegroundRequestGuard(pi).onHeaders((event, ctx) => {
+      if (isManagedRequestModel(ctx?.model)) {
+        stripProgressHeader(event?.headers, ctx.model.headers);
+      }
+    });
+  }
   const uiMaskHooks = {};
-  if (strataPinConfig) {
-    registerStrataPinHooks(pi, strataPinConfig);
+  if (warmupRequest) {
+    registerWarmupHooks(pi, warmupRequest);
   } else if (omlxWarmupEnabled) {
     registerOMLXPrefixWarmupHooks(pi);
   } else {
+    registerOMLXRequestTracking(pi);
+    if (omlxCacheOffEnabled) {
+      registerOMLXCacheOffHooks(pi);
+    }
     registerIncompleteResponseGuard(pi);
     registerUiObservationMasking(pi, { hookOut: uiMaskHooks });
     registerThinkingBudgetGears(pi);

@@ -1202,6 +1202,9 @@ const (
 	CliToolsGetJob              LocalAiControlRequestAction = "cli_tools_get_job"
 	CliToolsStartJob            LocalAiControlRequestAction = "cli_tools_start_job"
 	CliToolsStatus              LocalAiControlRequestAction = "cli_tools_status"
+	CuaBlockedAppsGet           LocalAiControlRequestAction = "cua_blocked_apps_get"
+	CuaBlockedAppsListRunning   LocalAiControlRequestAction = "cua_blocked_apps_list_running"
+	CuaBlockedAppsSet           LocalAiControlRequestAction = "cua_blocked_apps_set"
 	DshExtensionsInstall        LocalAiControlRequestAction = "dsh_extensions_install"
 	DshExtensionsList           LocalAiControlRequestAction = "dsh_extensions_list"
 	DshExtensionsProbe          LocalAiControlRequestAction = "dsh_extensions_probe"
@@ -1284,6 +1287,12 @@ func (e LocalAiControlRequestAction) Valid() bool {
 	case CliToolsStartJob:
 		return true
 	case CliToolsStatus:
+		return true
+	case CuaBlockedAppsGet:
+		return true
+	case CuaBlockedAppsListRunning:
+		return true
+	case CuaBlockedAppsSet:
 		return true
 	case DshExtensionsInstall:
 		return true
@@ -2496,6 +2505,7 @@ const (
 	ModelCallKindInsight          ModelCallKind = "insight"
 	ModelCallKindMeetingNotes     ModelCallKind = "meeting_notes"
 	ModelCallKindMemory           ModelCallKind = "memory"
+	ModelCallKindPersonalPulse    ModelCallKind = "personal_pulse"
 	ModelCallKindProfile          ModelCallKind = "profile"
 	ModelCallKindTriage           ModelCallKind = "triage"
 	ModelCallKindVoiceAsk         ModelCallKind = "voice_ask"
@@ -2516,6 +2526,8 @@ func (e ModelCallKind) Valid() bool {
 	case ModelCallKindMeetingNotes:
 		return true
 	case ModelCallKindMemory:
+		return true
+	case ModelCallKindPersonalPulse:
 		return true
 	case ModelCallKindProfile:
 		return true
@@ -4437,8 +4449,9 @@ type LocalAsrTranscribeRequest struct {
 	AudioWavBase64 string `json:"audio_wav_base64"`
 
 	// ComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
-	ComputerId        Id   `json:"computer_id"`
-	KeepLoadedSeconds *int `json:"keep_loaded_seconds,omitempty"`
+	ComputerId        Id        `json:"computer_id"`
+	CustomVocabulary  *[]string `json:"custom_vocabulary,omitempty"`
+	KeepLoadedSeconds *int      `json:"keep_loaded_seconds,omitempty"`
 
 	// Language Speech recognition language: auto (default) or an ISO-639-1 / BCP-47 language tag such as zh, en, ja, ko, or yue.
 	Language *LocalSpeechLanguage `json:"language,omitempty"`
@@ -4447,7 +4460,8 @@ type LocalAsrTranscribeRequest struct {
 	ModelId *LocalSpeechModelId `json:"model_id,omitempty"`
 
 	// OwnerActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
-	OwnerActorId Id `json:"owner_actor_id"`
+	OwnerActorId    Id                     `json:"owner_actor_id"`
+	SpokenLanguages *[]LocalSpokenLanguage `json:"spoken_languages,omitempty"`
 
 	// TenantId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	TenantId Id    `json:"tenant_id"`
@@ -4937,6 +4951,9 @@ type LocalSpeechModelId = string
 
 // LocalSpeechRequestedDevice defines model for LocalSpeechRequestedDevice.
 type LocalSpeechRequestedDevice string
+
+// LocalSpokenLanguage Strict ordered spoken-language hint for multi-language ASR (lowercase ISO-639-1/3 primary tag with optional BCP-47 subtags; never "auto").
+type LocalSpokenLanguage = string
 
 // LocalTtsActionAck defines model for LocalTtsActionAck.
 type LocalTtsActionAck struct {

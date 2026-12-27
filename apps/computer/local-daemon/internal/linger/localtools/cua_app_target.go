@@ -387,6 +387,80 @@ var isManagedBrowserProfilePID = func(ctx context.Context, op *operation, pid in
 	return strings.Contains(args, profileRoot)
 }
 
+type darwinAppBundleCacheKey struct{}
+
+type darwinAppBundleLookupResult struct {
+	bundleID string
+	appName  string
+	ok       bool
+}
+
+type darwinAppBundleLookupCache struct {
+	mu      sync.Mutex
+	entries map[string]darwinAppBundleLookupResult
+}
+
+func withDarwinAppBundleLookupCache(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, ok := ctx.Value(darwinAppBundleCacheKey{}).(*darwinAppBundleLookupCache); ok {
+		return ctx
+	}
+	return context.WithValue(ctx, darwinAppBundleCacheKey{}, &darwinAppBundleLookupCache{
+		entries: make(map[string]darwinAppBundleLookupResult, 4),
+	})
+}
+
+func canonicalDarwinAppLookupName(raw string) string {
+	trimmed := strings.TrimSpace(strings.Trim(strings.TrimSpace(raw), `"'`))
+	if trimmed == "" {
+		return ""
+	}
+	candidate := trimmed
+	if strings.ContainsAny(candidate, `/\`) {
+		normalized := strings.TrimRight(strings.ReplaceAll(candidate, `\`, "/"), "/")
+		if idx := strings.LastIndex(normalized, "/"); idx >= 0 {
+			candidate = normalized[idx+1:]
+		} else {
+			candidate = normalized
+		}
+		candidate = strings.TrimSpace(strings.Trim(strings.TrimSpace(candidate), `"'`))
+	}
+	return stripMacAppSuffix(candidate)
+}
+
+func lookupAppBundleByNameCached(ctx context.Context, name string) (bundleID, appName string, ok bool) {
+	query := canonicalDarwinAppLookupName(name)
+	if query == "" {
+		return "", "", false
+	}
+	key := strings.ToLower(query)
+	var cache *darwinAppBundleLookupCache
+	if ctx != nil {
+		cache, _ = ctx.Value(darwinAppBundleCacheKey{}).(*darwinAppBundleLookupCache)
+	}
+	if cache != nil {
+		cache.mu.Lock()
+		cached, hit := cache.entries[key]
+		cache.mu.Unlock()
+		if hit {
+			return cached.bundleID, cached.appName, cached.ok
+		}
+	}
+	bundleID, appName, ok = lookupAppBundleByName(ctx, query)
+	if cache != nil {
+		cache.mu.Lock()
+		cache.entries[key] = darwinAppBundleLookupResult{
+			bundleID: bundleID,
+			appName:  appName,
+			ok:       ok,
+		}
+		cache.mu.Unlock()
+	}
+	return bundleID, appName, ok
+}
+
 // resolveAppTarget identifies the macOS application (BundleID, App) targeted by
 // a computer tool call. It covers launch_app, pid, element_token, run_actions,
 // and run_script, failing closed on mixed-app batches or unresolved steps.
@@ -394,6 +468,7 @@ func (op *operation) resolveAppTarget(ctx context.Context, tool string, args jso
 	if op == nil {
 		return nil
 	}
+	ctx = withDarwinAppBundleLookupCache(ctx)
 	var payload map[string]any
 	if json.Unmarshal(args, &payload) != nil || payload == nil {
 		return nil
@@ -423,7 +498,7 @@ func (op *operation) resolveAppTarget(ctx context.Context, tool string, args jso
 			return &permission.Desktop{BundleID: bundle, App: name}
 		}
 		if name != "" {
-			if resolvedBundle, resolvedName, ok := lookupAppBundleByName(ctx, name); ok {
+			if resolvedBundle, resolvedName, ok := lookupAppBundleByNameCached(ctx, name); ok {
 				if resolvedName == "" {
 					resolvedName = name
 				}
@@ -471,7 +546,7 @@ func (op *operation) resolveRunActionsTarget(ctx context.Context, payload map[st
 			return nil
 		}
 		resolvedCount++
-		if permission.IsProtectedMacApp(target.BundleID) {
+		if permission.IsProtectedMacApp(target.BundleID) || op.isBlockedDesktopTarget(target) {
 			return target
 		}
 		lower := strings.ToLower(strings.TrimSpace(target.BundleID))
@@ -546,9 +621,12 @@ func (op *operation) resolveRunScriptTarget(ctx context.Context, payload map[str
 			return target
 		}
 		if strings.TrimSpace(target.BundleID) == "" {
+			if op.isBlockedDesktopTarget(target) {
+				return target
+			}
 			return nil
 		}
-		if permission.IsProtectedMacApp(target.BundleID) {
+		if permission.IsProtectedMacApp(target.BundleID) || op.isBlockedDesktopTarget(target) {
 			return target
 		}
 		lower := strings.ToLower(strings.TrimSpace(target.BundleID))
@@ -582,7 +660,7 @@ func (op *operation) resolveRunScriptTarget(ctx context.Context, payload map[str
 			}
 		}
 		if appName, _ := scriptArgs["app"].(string); strings.TrimSpace(appName) != "" {
-			if bundle, resolvedName, ok := lookupAppBundleByName(ctx, strings.TrimSpace(appName)); ok {
+			if bundle, resolvedName, ok := lookupAppBundleByNameCached(ctx, strings.TrimSpace(appName)); ok {
 				if protected := record(&permission.Desktop{BundleID: bundle, App: resolvedName}); protected != nil {
 					return protected
 				}
@@ -606,7 +684,7 @@ func (op *operation) resolveRunScriptTarget(ctx context.Context, payload map[str
 			var target *permission.Desktop
 			if strings.Contains(appRef, ".") {
 				target = &permission.Desktop{BundleID: appRef}
-			} else if bundle, resolvedName, ok := lookupAppBundleByName(ctx, appRef); ok {
+			} else if bundle, resolvedName, ok := lookupAppBundleByNameCached(ctx, appRef); ok {
 				target = &permission.Desktop{BundleID: bundle, App: resolvedName}
 			}
 			if protected := record(target); protected != nil {
@@ -786,7 +864,7 @@ func (op *operation) resolveStepAppTargetWithOptions(ctx context.Context, step m
 			}
 		}
 	}
-	return &permission.Desktop{BundleID: bundleID, App: appName}
+	return &permission.Desktop{BundleID: bundleID, App: appName, ProcessName: appName}
 }
 
 func (op *operation) approvedComputerAppSet() map[string]bool {
@@ -825,7 +903,11 @@ func (op *operation) buildScriptAppAllowlist(ctx context.Context, args json.RawM
 
 	addBundle := func(bundle, displayName string) {
 		b := strings.TrimSpace(bundle)
-		if b == "" || permission.IsProtectedMacApp(b) {
+		if b == "" || permission.IsProtectedMacApp(b) || op.isBlockedAppIdentity(permission.CuaAppIdentity{
+			BundleID:    b,
+			AppName:     displayName,
+			ProcessName: displayName,
+		}) {
 			return
 		}
 		lower := strings.ToLower(b)

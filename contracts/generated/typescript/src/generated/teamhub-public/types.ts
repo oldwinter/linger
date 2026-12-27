@@ -1655,6 +1655,47 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/cua-blocked-apps": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Read immutable system-protected apps and user-blocked Computer Use apps on an owned Local Computer. */
+    get: operations["getLocalComputerCuaBlockedApps"];
+    /** Replace the user-blocked Computer Use apps list on an owned Local Computer. */
+    put: operations["setLocalComputerCuaBlockedApps"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/cua-blocked-apps/running": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** List visible running applications (without window titles) on an owned Local Computer for the blocked-apps picker. */
+    get: operations["listLocalComputerCuaRunningApps"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/local-computers/{computerId}/dsh-extensions": {
     parameters: {
       query?: never;
@@ -4142,6 +4183,29 @@ export interface paths {
     get: operations["getVoiceSettings"];
     /** Update the caller's voice transcription settings in one Tenant. */
     put: operations["updateVoiceSettings"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    /** Partially update the caller's voice transcription, vocabulary, and language settings in one Tenant. */
+    patch: operations["patchVoiceSettings"];
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/voice-settings/vocabulary/wiki-suggestions": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    /**
+     * Read-only personal vocabulary term suggestions extracted from the caller's Personal Wiki entities.
+     * @description Strictly read-only; scans the caller's own Personal Wiki entities (contacts, clients, projects, glossary/topics) within the tenant and never mutates voice_settings or Personal Wiki.
+     */
+    get: operations["listVoiceVocabularyWikiSuggestions"];
+    put?: never;
     post?: never;
     delete?: never;
     options?: never;
@@ -11037,6 +11101,117 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/ops-canvas/handoff-wires/{wireId}/send-back": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        wireId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Send a deliverable paused at a you_review gate back to the upstream step with structured feedback.
+     * @description Human-owner-only review decision. Atomically increments durable sendBackCount under per-tenant locking, dispatches revision feedback to the upstream step, supports idempotent replay via sendBackOperationId or Idempotency-Key (including while a zone is paused), and trips the hard circuit breaker into needs_you_escalated (409 OPS_CANVAS_SEND_BACK_LIMIT_REACHED) once sendBackLimit (default 3, hard ceiling 5) is reached.
+     */
+    post: operations["sendBackOpsCanvasHandoffWire"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/ops-canvas/workflow/export": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /**
+     * Export the signed-in owner's Ops Canvas workflow as a deterministic .linger-workflow.yaml document.
+     * @description Exports an everyday-collaboration .linger-workflow.yaml document (<= 256 KiB) capturing the caller's active workflow steps, you_review gates, send_back_limit settings, and live handoff wires with deterministic round-trip safe formatting and strict secret/path redaction.
+     */
+    get: operations["exportOpsCanvasWorkflow"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/ops-canvas/workflow/validate": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Strictly validate a .linger-workflow.yaml template without mutating Ops Canvas state.
+     * @description Validates YAML size (<= 256 KiB), rejects anchors/aliases/merge keys/bombs, rejects unknown or non-everyday fields, enforces tool/permission allowlists, checks send_back_limit (1..5), checks DAG acyclicity and chain depth (<= 5 hops), and returns structured validation errors.
+     */
+    post: operations["validateOpsCanvasWorkflow"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/ops-canvas/workflow/import": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Validate and atomically instantiate a .linger-workflow.yaml template onto Ops Canvas wires.
+     * @description Parses and validates the declarative workflow template fail-closed, authorizes all bound room/agent/task endpoints against caller visibility, checks tenant-wide DAG acyclicity atomically before mutating any wire, instantiates live handoff wires with you_review and send_back_limit metadata, and supports idempotency via operationId or Idempotency-Key.
+     */
+    post: operations["importOpsCanvasWorkflow"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/ops-canvas/workflow/diff": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Compute a risk-tiered diff between two .linger-workflow.yaml templates (or current canvas vs proposed update).
+     * @description Compares previousYaml (or the signed-in owner's exported Ops Canvas workflow when previousYaml is omitted) against nextYaml. Forces riskLevel elevated whenever any you_review gate is removed, any tool or permission is added, privilege scope increases, send_back_limit or max_hops rises, an unreviewed handoff is added, or an external URI is added to a prompt; harmless wording/description/prompt-only edits yield riskLevel low.
+     */
+    post: operations["diffOpsCanvasWorkflow"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/ops-canvas/zones": {
     parameters: {
       query?: never;
@@ -11443,6 +11618,45 @@ export interface paths {
     put?: never;
     /** Atomically create a linked Work Item for a Goal (and optional checkpoint) with Another Me assignment and boundary context. */
     post: operations["spawnPersonalGoalWorkItem"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/personal-pulse/curation": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Read the signed-in Human's Personal Pulse curation focus, muted topics, and nightly synthesis schedule. */
+    get: operations["getPersonalPulseCuration"];
+    /** Update the signed-in Human's Personal Pulse curation focus, muted topics, or morning synthesis schedule. */
+    put: operations["updatePersonalPulseCuration"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/personal-pulse/dream-curation-status": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Read lightweight nightly Dreaming rule counts, queued clues, and Pulse synthesis schedule status without loading full Moments. */
+    get: operations["getPersonalPulseDreamCurationStatus"];
+    put?: never;
+    post?: never;
     delete?: never;
     options?: never;
     head?: never;
@@ -14275,6 +14489,11 @@ export interface components {
       | "RUNTIME_AUTHENTICATION_REQUIRED"
       | "RUNTIME_INCOMPATIBLE"
       | "RUNTIME_DIAGNOSTIC_FAILED"
+      | "RUNTIME_PROXY_UNREACHABLE"
+      | "RUNTIME_CATALOG_UPSTREAM_FAILED"
+      | "RUNTIME_CATALOG_TIMEOUT"
+      | "RUNTIME_CATALOG_EMPTY"
+      | "RUNTIME_CATALOG_STALE"
       | "LOCAL_COMPUTER_OFFLINE"
       | "LOCAL_COMPUTER_UPGRADE_REQUIRED";
     LocalAgentRuntimeStatus: {
@@ -16526,6 +16745,58 @@ export interface components {
       error_code?: string;
       error_message?: string;
     };
+    /** @enum {string} */
+    CuaBlockedAppMatchKind: "bundle_id" | "process_name" | "aumid" | "wm_class";
+    /** @enum {string} */
+    CuaBlockedAppSource:
+      | "preset"
+      | "picker"
+      | "custom"
+      | "imported_privacy_shield"
+      | "system";
+    CuaBlockedAppEntry: {
+      id: string;
+      label: string;
+      match_kind: components["schemas"]["CuaBlockedAppMatchKind"];
+      pattern: string;
+      source: components["schemas"]["CuaBlockedAppSource"];
+    };
+    LocalCuaBlockedAppsView: {
+      computer_id: string;
+      online: boolean;
+      unsupported?: boolean;
+      updated_at?: string;
+      fail_closed: boolean;
+      fail_closed_reason?: string;
+      system_entries: components["schemas"]["CuaBlockedAppEntry"][];
+      entries: components["schemas"]["CuaBlockedAppEntry"][];
+    };
+    /** @enum {string} */
+    CuaBlockedAppUserSource:
+      | "preset"
+      | "picker"
+      | "custom"
+      | "imported_privacy_shield";
+    CuaBlockedAppInput: {
+      id?: string;
+      label?: string;
+      match_kind: components["schemas"]["CuaBlockedAppMatchKind"];
+      pattern: string;
+      source?: components["schemas"]["CuaBlockedAppUserSource"];
+    };
+    LocalCuaBlockedAppsUpdateRequest: {
+      entries: components["schemas"]["CuaBlockedAppInput"][];
+    };
+    RunningCuaApp: {
+      label: string;
+      match_kind: components["schemas"]["CuaBlockedAppMatchKind"];
+      pattern: string;
+    };
+    LocalCuaRunningAppsView: {
+      computer_id: string;
+      platform: string;
+      apps: components["schemas"]["RunningCuaApp"][];
+    };
     /** @description One managed or catalog DeepSeek Harness extension entry. */
     LocalDshExtensionEntry: {
       package_name: string;
@@ -16825,7 +17096,11 @@ export interface components {
        * @description NOT_REPORTED: the Computer never sent a snapshot. Otherwise the reason from its last snapshot.
        * @enum {string}
        */
-      code: "TOOL_NOT_INSTALLED" | "TOOL_FAILED" | "NOT_REPORTED";
+      code:
+        | "TOOL_NOT_INSTALLED"
+        | "TOOL_INACTIVE"
+        | "TOOL_FAILED"
+        | "NOT_REPORTED";
       /** @description Diagnostic text for display; never matched on. */
       detail?: string;
     };
@@ -17535,6 +17810,8 @@ export interface components {
     LocalSpeechView: {
       computer: components["schemas"]["LocalModelsComputer"];
       viewer_is_owner: boolean;
+      /** @description True when a remote Kit handles inference and only its host can manage models. Omitted for on-device deployments. */
+      remote?: boolean;
       available: boolean;
       reason?: components["schemas"]["LocalSpeechViewUnavailableReason"];
       observed_at?: components["schemas"]["Timestamp"];
@@ -17700,6 +17977,8 @@ export interface components {
     LocalTtsView: {
       computer: components["schemas"]["LocalModelsComputer"];
       viewer_is_owner: boolean;
+      /** @description True when a remote Kit handles inference and only its host can manage models. Omitted for on-device deployments. */
+      remote?: boolean;
       available: boolean;
       reason?: components["schemas"]["LocalTtsViewUnavailableReason"];
       observed_at?: components["schemas"]["Timestamp"];
@@ -22837,6 +23116,12 @@ export interface components {
     VoiceTtsEngine: "local" | "system" | "cloud";
     /** @enum {string} */
     VoiceTtsCoexistPolicy: "yield_to_llm" | "keep_both" | "unload_chat";
+    /** @description Personal ASR and summary proper-noun/jargon vocabulary hints (1..64 Unicode runes each, no control characters, deduplicated preserving first-seen casing/order). */
+    VoiceCustomVocabulary: string[];
+    /** @description Ordered BCP-47 / ISO-639 spoken language hints for ASR (e.g. ["zh", "en"]). Empty falls back to legacy language or auto-detect. */
+    VoiceSpokenLanguages: string[];
+    /** @description Summary and quick-notes output language ("auto_dominant" matches the meeting's dominant language without forced translation, or an explicit BCP-47 / ISO-639 language code). */
+    VoiceSummaryOutputLanguage: string;
     VoiceSettings: {
       speech_provider: components["schemas"]["VoiceSpeechProvider"];
       local_computer_id?: components["schemas"]["Id"];
@@ -22857,6 +23142,9 @@ export interface components {
       tts_speed?: number;
       tts_volume?: number;
       tts_coexist_policy?: components["schemas"]["VoiceTtsCoexistPolicy"];
+      custom_vocabulary?: components["schemas"]["VoiceCustomVocabulary"];
+      spoken_languages?: components["schemas"]["VoiceSpokenLanguages"];
+      summary_output_language?: components["schemas"]["VoiceSummaryOutputLanguage"];
       updated_at?: components["schemas"]["Timestamp"];
     };
     UpdateVoiceSettingsRequest: {
@@ -22876,6 +23164,29 @@ export interface components {
       tts_speed?: number;
       tts_volume?: number;
       tts_coexist_policy?: components["schemas"]["VoiceTtsCoexistPolicy"];
+      /** @description Personal ASR and summary proper-noun/jargon vocabulary hints (1..64 Unicode runes each, no control characters, deduplicated preserving first-seen casing/order). Omitted preserves existing; [] or null clears. */
+      custom_vocabulary?: string[] | null;
+      /** @description Ordered BCP-47 / ISO-639 spoken language hints for ASR (e.g. ["zh", "en"]). Omitted preserves existing; [] or null clears and falls back to legacy language or auto-detect. */
+      spoken_languages?: string[] | null;
+      summary_output_language?: components["schemas"]["VoiceSummaryOutputLanguage"];
+    };
+    /** @enum {string} */
+    VoiceVocabularyWikiSuggestionSourceKind:
+      | "contact"
+      | "project"
+      | "client"
+      | "glossary"
+      | "topic"
+      | "entity";
+    VoiceVocabularyWikiSuggestion: {
+      term: string;
+      source_kind: components["schemas"]["VoiceVocabularyWikiSuggestionSourceKind"];
+      page_id: components["schemas"]["Id"];
+      page_title: string;
+      already_in_vocabulary: boolean;
+    };
+    VoiceVocabularyWikiSuggestionsResponse: {
+      suggestions: components["schemas"]["VoiceVocabularyWikiSuggestion"][];
     };
     /** @enum {string} */
     VoiceProvider: "soniox" | "xai" | "openai";
@@ -29870,11 +30181,21 @@ export interface components {
     OpsCanvasHandoffRunStatus:
       | "queued"
       | "awaiting_approval"
+      | "awaiting_review"
+      | "needs_you_escalated"
       | "dispatched"
       | "cancelled"
       | "blocked_max_hops"
       | "blocked_cycle"
       | "failed";
+    OpsCanvasHandoffSendBackRecord: {
+      sendBackOperationId?: string;
+      attempt: number;
+      feedback: string;
+      reason?: string;
+      /** Format: date-time */
+      sentAt: string;
+    };
     OpsCanvasHandoffRunReceipt: {
       operationId: string;
       status: components["schemas"]["OpsCanvasHandoffRunStatus"];
@@ -29885,6 +30206,12 @@ export interface components {
       /** Format: date-time */
       updatedAt: string;
       approvalRequestId?: string;
+      sendBackCount?: number;
+      sendBackLimit?: number;
+      circuitBreakerTripped?: boolean;
+      lastSendBackFeedback?: string;
+      lastSendBackReason?: string;
+      sendBackHistory?: components["schemas"]["OpsCanvasHandoffSendBackRecord"][];
     };
     OpsCanvasNullableHandoffRunReceipt:
       | components["schemas"]["OpsCanvasHandoffRunReceipt"]
@@ -29897,6 +30224,12 @@ export interface components {
       trigger: components["schemas"]["OpsCanvasHandoffTrigger"];
       handoffPromptTemplate: string;
       requireOwnerApproval: boolean;
+      youReview?: boolean;
+      sendBackLimit?: number;
+      workflowTemplateId?: string;
+      sourceStepId?: string;
+      targetStepId?: string;
+      handIn?: string;
       enabled: boolean;
       maxHops: number;
       lastRunReceipt: components["schemas"]["OpsCanvasNullableHandoffRunReceipt"];
@@ -30068,6 +30401,10 @@ export interface components {
       handoffPromptTemplate: string;
       /** @default true */
       requireOwnerApproval: boolean;
+      /** @description Optional node-level owner review pause gate (defaults to false on server when omitted). */
+      youReview?: boolean;
+      /** @description Optional durable send-back circuit-breaker limit in 1..5 (defaults to 3 on server when omitted). */
+      sendBackLimit?: number;
       /** @default true */
       enabled: boolean;
       /** @default 5 */
@@ -30090,6 +30427,8 @@ export interface components {
       trigger?: components["schemas"]["OpsCanvasHandoffTrigger"];
       handoffPromptTemplate?: string;
       requireOwnerApproval?: boolean;
+      youReview?: boolean;
+      sendBackLimit?: number;
       enabled?: boolean;
       maxHops?: number;
     };
@@ -30106,6 +30445,151 @@ export interface components {
       wire: components["schemas"]["OpsCanvasHandoffWire"];
       receipt: components["schemas"]["OpsCanvasHandoffRunReceipt"];
       idempotentReplay: boolean;
+    };
+    OpsCanvasHandoffWireSendBackRequest: {
+      operationId: string;
+      sendBackOperationId?: string;
+      /** @description Structured revision feedback sent back to the upstream step/agent. */
+      feedback: string;
+      /** @description Optional short category or reason for sending back. */
+      reason?: string;
+    };
+    OpsCanvasHandoffWireSendBackResponse: {
+      wire: components["schemas"]["OpsCanvasHandoffWire"];
+      receipt: components["schemas"]["OpsCanvasHandoffRunReceipt"];
+      sendBackCount: number;
+      sendBackLimit: number;
+      remainingSendBacks: number;
+      circuitBreakerTripped: boolean;
+      idempotentReplay: boolean;
+    };
+    /**
+     * @description Everyday collaboration deliverable kind produced by a workflow step.
+     * @enum {string}
+     */
+    OpsCanvasWorkflowHandInKind: "document" | "note" | "outcome";
+    OpsCanvasWorkflowStep: {
+      id: string;
+      name: string;
+      description?: string;
+      agentRole?: string;
+      assigneeHint?: string;
+      handIn: components["schemas"]["OpsCanvasWorkflowHandInKind"];
+      youReview: boolean;
+      sendBackLimit: number;
+      outcomes?: string[];
+      prompt: string;
+      tools?: string[];
+      permissions?: string[];
+    };
+    OpsCanvasWorkflowHandoff: {
+      from: string;
+      to: string;
+      trigger: components["schemas"]["OpsCanvasHandoffTrigger"];
+      prompt?: string;
+      youReview?: boolean;
+      sendBackLimit?: number;
+      maxHops: number;
+      whenOutcome?: string;
+    };
+    OpsCanvasWorkflowTemplate: {
+      schemaVersion: string;
+      id: string;
+      name: string;
+      description?: string;
+      steps: components["schemas"]["OpsCanvasWorkflowStep"][];
+      handoffs: components["schemas"]["OpsCanvasWorkflowHandoff"][];
+    };
+    OpsCanvasWorkflowExportResponse: {
+      filename: string;
+      sha256: string;
+      sizeBytes: number;
+      yaml: string;
+      template: components["schemas"]["OpsCanvasWorkflowTemplate"];
+    };
+    OpsCanvasWorkflowValidateRequest: {
+      yaml: string;
+    };
+    OpsCanvasWorkflowValidationIssue: {
+      field: string;
+      code: string;
+      message: string;
+    };
+    OpsCanvasWorkflowValidateResponse: {
+      valid: boolean;
+      sizeBytes: number;
+      sha256?: string;
+      normalizedYaml?: string;
+      template?: components["schemas"]["OpsCanvasWorkflowTemplate"];
+      errors: components["schemas"]["OpsCanvasWorkflowValidationIssue"][];
+    };
+    OpsCanvasWorkflowImportRequest: {
+      operationId?: string;
+      yaml: string;
+      /** @description Optional explicit mapping from workflow step IDs to visible Ops Canvas room, agent, or task endpoints. */
+      stepBindings?: {
+        [key: string]: components["schemas"]["OpsCanvasHandoffSource"];
+      };
+      /** @default false */
+      replaceExisting: boolean;
+      /** @default false */
+      dryRun: boolean;
+    };
+    OpsCanvasWorkflowImportResponse: {
+      template: components["schemas"]["OpsCanvasWorkflowTemplate"];
+      normalizedYaml: string;
+      sha256: string;
+      wires: components["schemas"]["OpsCanvasHandoffWire"][];
+      createdWireCount: number;
+      updatedWireCount: number;
+      removedWireCount: number;
+      dryRun: boolean;
+      idempotentReplay: boolean;
+    };
+    OpsCanvasWorkflowDiffRequest: {
+      /** @description Optional baseline .linger-workflow.yaml; when omitted, compares against the caller's current exported Ops Canvas workflow. */
+      previousYaml?: string;
+      nextYaml: string;
+    };
+    /**
+     * @description Risk tier computed when comparing two declarative workflow templates.
+     * @enum {string}
+     */
+    OpsCanvasWorkflowDiffRiskLevel: "low" | "elevated";
+    OpsCanvasWorkflowDiffReason: {
+      code: string;
+      severity: components["schemas"]["OpsCanvasWorkflowDiffRiskLevel"];
+      stepId?: string;
+      handoffKey?: string;
+      field?: string;
+      message: string;
+    };
+    OpsCanvasWorkflowDiffChange: {
+      kind: string;
+      stepId?: string;
+      handoffKey?: string;
+      field?: string;
+      beforeValue?: string;
+      afterValue?: string;
+      riskImpact: components["schemas"]["OpsCanvasWorkflowDiffRiskLevel"];
+      message: string;
+    };
+    OpsCanvasWorkflowDiffSummary: {
+      stepsAdded: number;
+      stepsRemoved: number;
+      stepsModified: number;
+      handoffsAdded: number;
+      handoffsRemoved: number;
+      handoffsModified: number;
+      elevatedReasonCount: number;
+    };
+    OpsCanvasWorkflowDiffResponse: {
+      riskLevel: components["schemas"]["OpsCanvasWorkflowDiffRiskLevel"];
+      previousSha256: string;
+      nextSha256: string;
+      reasons: components["schemas"]["OpsCanvasWorkflowDiffReason"][];
+      changes: components["schemas"]["OpsCanvasWorkflowDiffChange"][];
+      summary: components["schemas"]["OpsCanvasWorkflowDiffSummary"];
     };
     OpsCanvasProjectZoneListResponse: {
       zones: components["schemas"]["OpsCanvasProjectZone"][];
@@ -30322,6 +30806,19 @@ export interface components {
       | "stay_silent"
       | "keep_note"
       | "acknowledge";
+    PersonalIdeaEvidenceItem: {
+      label: string;
+      kind: string;
+      ref?: string;
+      date?: string;
+    };
+    PersonalMomentRecommendedAction: {
+      label: string;
+      /** @enum {string} */
+      action_kind: "chat" | "open" | "delegate" | "verify" | "review";
+      route_path?: string;
+      run_prompt?: string;
+    };
     PersonalMomentItem: {
       key: string;
       category: components["schemas"]["PersonalMomentCategory"];
@@ -30341,6 +30838,9 @@ export interface components {
       muted?: boolean;
       priority_score?: number;
       goal_id?: components["schemas"]["Id"];
+      evidence_refs?: components["schemas"]["PersonalIdeaEvidenceItem"][];
+      recommended_action?: components["schemas"]["PersonalMomentRecommendedAction"];
+      topic_signature?: string;
     };
     PersonalMomentsDreamingRule: {
       id: string;
@@ -30354,6 +30854,11 @@ export interface components {
      * @enum {string}
      */
     PersonalPulseSynthesisMode: "llm" | "deterministic";
+    /**
+     * @description Whether a persisted Pulse edition was synthesized by an LLM or built from offline human-voice fallback templates.
+     * @enum {string}
+     */
+    PersonalPulseGenerationSource: "llm" | "fallback";
     PersonalMomentsEditionResponse: {
       edition_slot: components["schemas"]["PersonalMomentsEditionSlot"];
       reference_day: string;
@@ -30375,6 +30880,14 @@ export interface components {
       synthesis_mode?: components["schemas"]["PersonalPulseSynthesisMode"];
       /** @description Actionable localized editorial takeaways, blockers, and next-step cues. */
       highlights?: string[];
+      generation_source?: components["schemas"]["PersonalPulseGenerationSource"];
+      /** @description True while an asynchronous synthesis job is currently refreshing this edition in the background. */
+      generating?: boolean;
+      model_name?: string;
+      /** @description Number of top curated cards placed in the primary Moments stream (capped at 5). */
+      curated_count?: number;
+      /** @description Additional lower-priority Moments placed outside the curated top-5 primary stream. */
+      overflow_moments?: components["schemas"]["PersonalMomentItem"][];
     };
     PersonalMomentFeedbackRequest: {
       moment_key: string;
@@ -30392,6 +30905,10 @@ export interface components {
       /** @description Optional snooze duration in hours for follow_up_later (defaults to 8 hours). */
       snooze_hours?: number;
       locale?: string;
+      /** @description Optional semantic topic signature for 30-day negative-feedback suppression. */
+      topic_signature?: string;
+      /** @description Optional entity anchors associated with the suppressed topic. */
+      entity_anchors?: string[];
     };
     PersonalMomentFeedbackResponse: {
       moment_key: string;
@@ -30424,12 +30941,16 @@ export interface components {
      * @enum {string}
      */
     PersonalIdeaStatus: "fresh" | "incubating" | "promoted" | "dismissed";
-    PersonalIdeaEvidenceItem: {
-      label: string;
-      kind: string;
-      ref?: string;
-      date?: string;
-    };
+    /**
+     * @description Actionable human-first category of a suggested or captured Idea.
+     * @enum {string}
+     */
+    PersonalIdeaSuggestionCategory:
+      | "errand"
+      | "connection"
+      | "unblock"
+      | "wiki_gap"
+      | "manual";
     PersonalIdea: {
       id: components["schemas"]["Id"];
       tenant_id: components["schemas"]["Id"];
@@ -30448,6 +30969,11 @@ export interface components {
       last_run_room_id?: string;
       /** @description Normalized language tag used when auto-distilling this Idea (e.g. zh-CN or en). */
       locale?: string;
+      suggestion_category?: components["schemas"]["PersonalIdeaSuggestionCategory"];
+      /** @description Ready-to-run natural language prompt for handing this Idea directly to Another Me. */
+      run_prompt?: string;
+      /** @description Semantic topic signature used for cross-source deduplication and negative-feedback cooldown. */
+      topic_signature?: string;
       created_at: components["schemas"]["Timestamp"];
       updated_at: components["schemas"]["Timestamp"];
     };
@@ -30470,6 +30996,8 @@ export interface components {
       origin_kind?: components["schemas"]["PersonalIdeaOriginKind"];
       tags?: string[];
       evidence?: components["schemas"]["PersonalIdeaEvidenceItem"][];
+      suggestion_category?: components["schemas"]["PersonalIdeaSuggestionCategory"];
+      run_prompt?: string;
     };
     DistillPersonalIdeasRequest: {
       /** @description Preferred output language tag (e.g. zh-CN or en). */
@@ -30499,6 +31027,8 @@ export interface components {
       suggested_first_step?: string;
       tags?: string[];
       last_run_room_id?: string;
+      suggestion_category?: components["schemas"]["PersonalIdeaSuggestionCategory"];
+      run_prompt?: string;
     };
     /** @enum {string} */
     PersonalGoalCadence: "daily" | "weekly" | "on_change" | "manual";
@@ -30599,6 +31129,8 @@ export interface components {
       recommended_next_action?: components["schemas"]["PersonalGoalNextAction"];
       /** @description Localized concrete next-step recommendation derived from live Goal checkpoints, linked tasks, and cadence. */
       recommended_next_step?: string;
+      /** @description Optional coach-style LLM next-step nudge synthesized for this active Goal. */
+      next_step_nudge?: string;
       last_checkin_at?: components["schemas"]["Timestamp"];
       created_at: components["schemas"]["Timestamp"];
       updated_at: components["schemas"]["Timestamp"];
@@ -30678,6 +31210,33 @@ export interface components {
     SpawnPersonalGoalWorkItemResponse: {
       goal: components["schemas"]["PersonalGoal"];
       work_item: components["schemas"]["WorkItem"];
+    };
+    PersonalPulseCuration: {
+      /** @description Owner's explicit natural-language curation directive for upcoming Pulse editions. */
+      focus_prompt: string;
+      muted_topics: string[];
+      auto_nightly_enabled: boolean;
+      local_morning_hour: number;
+      timezone: string;
+      updated_at?: components["schemas"]["Timestamp"];
+    };
+    UpdatePersonalPulseCurationRequest: {
+      focus_prompt?: string;
+      muted_topics?: string[];
+      auto_nightly_enabled?: boolean;
+      local_morning_hour?: number;
+      timezone?: string;
+    };
+    PersonalPulseDreamCurationStatusResponse: {
+      active_proactive_rules: number;
+      shadow_proactive_rules: number;
+      clues_count: number;
+      dreaming_rules: components["schemas"]["PersonalMomentsDreamingRule"][];
+      auto_nightly_enabled: boolean;
+      local_morning_hour: number;
+      timezone: string;
+      last_synthesized_at?: components["schemas"]["Timestamp"];
+      generating?: boolean;
     };
     /** @enum {string} */
     CrewAvailabilityStatus: "ready" | "offline" | "unconfigured";
@@ -36054,6 +36613,124 @@ export interface operations {
       };
     };
   };
+  getLocalComputerCuaBlockedApps: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Current Computer Use blocked-apps snapshot. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalCuaBlockedAppsView"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+      /** @description Local Computer request timed out. */
+      504: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+    };
+  };
+  setLocalComputerCuaBlockedApps: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["LocalCuaBlockedAppsUpdateRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated Computer Use blocked-apps snapshot. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalCuaBlockedAppsView"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+      /** @description Local Computer request timed out. */
+      504: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+    };
+  };
+  listLocalComputerCuaRunningApps: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Visible running applications without sensitive window titles. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalCuaRunningAppsView"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+      /** @description Local Computer request timed out. */
+      504: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+    };
+  };
   getLocalComputerDshExtensions: {
     parameters: {
       query?: never;
@@ -40244,6 +40921,59 @@ export interface operations {
         };
       };
       400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  patchVoiceSettings: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["UpdateVoiceSettingsRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated voice transcription settings. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["VoiceSettings"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  listVoiceVocabularyWikiSuggestions: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Bounded, deterministic, deduplicated vocabulary suggestions. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["VoiceVocabularyWikiSuggestionsResponse"];
+        };
+      };
       401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
     };
@@ -52858,6 +53588,173 @@ export interface operations {
       503: components["responses"]["ServiceUnavailable"];
     };
   };
+  sendBackOpsCanvasHandoffWire: {
+    parameters: {
+      query?: never;
+      header?: {
+        /** @description Optional client-generated idempotency key equivalent to request body sendBackOperationId. */
+        "Idempotency-Key"?: string;
+      };
+      path: {
+        tenantId: components["schemas"]["Id"];
+        wireId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["OpsCanvasHandoffWireSendBackRequest"];
+      };
+    };
+    responses: {
+      /** @description Revision feedback dispatched upstream or idempotently replayed. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["OpsCanvasHandoffWireSendBackResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  exportOpsCanvasWorkflow: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Deterministic exported .linger-workflow.yaml payload and parsed template. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["OpsCanvasWorkflowExportResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  validateOpsCanvasWorkflow: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["OpsCanvasWorkflowValidateRequest"];
+      };
+    };
+    responses: {
+      /** @description Validation result containing normalized template or structured validation errors. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["OpsCanvasWorkflowValidateResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      413: components["responses"]["PayloadTooLarge"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  importOpsCanvasWorkflow: {
+    parameters: {
+      query?: never;
+      header?: {
+        /** @description Optional client-generated idempotency key equivalent to request body operationId. */
+        "Idempotency-Key"?: string;
+      };
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["OpsCanvasWorkflowImportRequest"];
+      };
+    };
+    responses: {
+      /** @description Dry-run preview or idempotent replay of an imported workflow template. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["OpsCanvasWorkflowImportResponse"];
+        };
+      };
+      /** @description Newly instantiated Ops Canvas workflow template and wires. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["OpsCanvasWorkflowImportResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      413: components["responses"]["PayloadTooLarge"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  diffOpsCanvasWorkflow: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["OpsCanvasWorkflowDiffRequest"];
+      };
+    };
+    responses: {
+      /** @description Risk-tiered workflow diff result with structured reasons and changes. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["OpsCanvasWorkflowDiffResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      413: components["responses"]["PayloadTooLarge"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
   listOpsCanvasZones: {
     parameters: {
       query?: {
@@ -53601,6 +54498,84 @@ export interface operations {
       404: components["responses"]["NotFound"];
       409: components["responses"]["Conflict"];
       413: components["responses"]["PayloadTooLarge"];
+    };
+  };
+  getPersonalPulseCuration: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Current Personal Pulse curation preferences. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["PersonalPulseCuration"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  updatePersonalPulseCuration: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["UpdatePersonalPulseCurationRequest"];
+      };
+    };
+    responses: {
+      /** @description Saved Personal Pulse curation preferences. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["PersonalPulseCuration"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      413: components["responses"]["PayloadTooLarge"];
+    };
+  };
+  getPersonalPulseDreamCurationStatus: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Lightweight nightly Dreaming and curation status summary. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["PersonalPulseDreamCurationStatusResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
     };
   };
   getCrewOverview: {

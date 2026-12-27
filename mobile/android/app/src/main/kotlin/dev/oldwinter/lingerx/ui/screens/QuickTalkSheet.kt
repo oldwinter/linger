@@ -239,10 +239,13 @@ fun QuickTalkSheet(
                         val committed = captureGuard.completeStop(autoToken)
                         stoppingCapture = captureGuard.isStopping()
                         if (!committed) return@launch
+                        val wasActiveCapture = pttMachine.state != QuickTalkPttState.IDLE
                         pttMachine.reset()
                         pttState = QuickTalkPttState.IDLE
                         pttLockProgress = 0f
-                        latestHaptics?.pttRelease()
+                        if (wasActiveCapture) {
+                            latestHaptics?.pttRelease()
+                        }
                         if (clip != null) {
                             controller.transcribeAndSubmitQuickTalk(
                                 wavFilePath = clip.file.absolutePath,

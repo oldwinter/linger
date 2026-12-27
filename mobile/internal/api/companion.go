@@ -127,7 +127,10 @@ func (c *Client) Pair(ctx context.Context, req PairRequest) (PairResponse, error
 	err := c.DoJSON(ctx, http.MethodPost, "/companion/v1/pair", req, &out)
 	if err == nil && out.Token != "" {
 		c.mu.Lock()
-		c.mode = AuthModeCompanion
+		if c.mode != AuthModeCompanion {
+			c.mode = AuthModeCompanion
+			c.routeSeq = c.routeSeqClock.Add(1)
+		}
 		c.mu.Unlock()
 		c.SetToken(out.Token)
 	}

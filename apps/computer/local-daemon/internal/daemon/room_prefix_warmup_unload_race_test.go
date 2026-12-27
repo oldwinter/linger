@@ -554,6 +554,13 @@ func (l *checkedLeaseHookLibrary) AcquireUseChecked(piModel string) (string, fun
 func (l *checkedLeaseHookLibrary) PiModelContextWindow(string) int          { return 65536 }
 func (l *checkedLeaseHookLibrary) PiModelEffectiveContextWindow(string) int { return 65536 }
 func (l *checkedLeaseHookLibrary) EngineForModel(string) string             { return l.engine }
+func (l *checkedLeaseHookLibrary) ResolvePiModel(string) localmodels.PiModelBinding {
+	b := localmodels.PiModelBinding{LoadedWindow: 65536}
+	b.Engine = l.engine
+	b.RoomWarmup = l.engine == "polystrata"
+	b.DirectOMLXWarmup = l.engine == localmodels.EngineOMLX || l.engine == localmodels.EngineMLX
+	return b
+}
 
 type checkedLeaseSpyLibrary struct {
 	*localmodels.Library
@@ -884,13 +891,8 @@ func TestRoomPrefixWarmupDeniedDuringForcedIdleUpgradeAndDeferredFailedSwap(t *t
 		})
 		daemonRef.Store(f.daemon)
 		f.daemon.roomWarmupDebounce = 5 * time.Millisecond
-		allCachedFalse := false
-		f.daemon.probeRoomWarmupCaps = func(context.Context, string) localmodels.PolyStrataWarmupCapabilities {
-			return localmodels.PolyStrataWarmupCapabilities{
-				Probed:                 true,
-				EphemeralTransactional: true,
-				AllCached:              &allCachedFalse,
-			}
+		f.daemon.probeRoomWarmupCaps = func(context.Context, string) localmodels.RoomWarmupPlan {
+			return roomAllowedFixture()
 		}
 
 		refusal, answered := lib.Act(t.Context(), localmodels.Action{
@@ -1005,13 +1007,8 @@ func TestRoomPrefixWarmupDeniedDuringForcedIdleUpgradeAndDeferredFailedSwap(t *t
 		})
 		daemonRef.Store(f.daemon)
 		f.daemon.roomWarmupDebounce = 5 * time.Millisecond
-		allCachedFalse := false
-		f.daemon.probeRoomWarmupCaps = func(context.Context, string) localmodels.PolyStrataWarmupCapabilities {
-			return localmodels.PolyStrataWarmupCapabilities{
-				Probed:                 true,
-				EphemeralTransactional: true,
-				AllCached:              &allCachedFalse,
-			}
+		f.daemon.probeRoomWarmupCaps = func(context.Context, string) localmodels.RoomWarmupPlan {
+			return roomAllowedFixture()
 		}
 
 		// Hold an active lease so ActionUpgradeEngine with DeferUntilIdle queues.
