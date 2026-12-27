@@ -661,7 +661,7 @@ export function UnifiedGatewayPage() {
     {
       id: "images",
       label: t(m.endpointImagesLabel),
-      url: status.endpoints.imagesGenerations ?? `${baseV1}/images/generations`,
+      url: endpoints.imagesGenerations,
     },
   ];
 

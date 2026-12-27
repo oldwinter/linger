@@ -80,6 +80,10 @@ func (a *App) authorizeLocalMediaAgent(c *gin.Context) (agentauth.Authorization,
 	if a.writeAgentAuthError(c, "generate local media", err) {
 		return agentauth.Authorization{}, localmedia.OwnerScope{}, false
 	}
+	if auth.IsReadOnlySweep() {
+		a.writeReadOnlySweepForbidden(c)
+		return agentauth.Authorization{}, localmedia.OwnerScope{}, false
+	}
 	if auth.Principal == nil {
 		a.writeAgentAPIError(c, http.StatusForbidden, agentapi.AgentApiErrorCodeForbidden, "Local media generation requires an Agent identity")
 		return agentauth.Authorization{}, localmedia.OwnerScope{}, false
