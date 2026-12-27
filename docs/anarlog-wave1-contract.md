@@ -469,9 +469,9 @@ Resolution precedence: explicit request field > recurring `calendar_series_id` d
 
 ## PR-W1-B2 Frozen Contract: Vocabulary, Wiki Suggestions & Language Decoupling
 
-**Status**: Frozen for Wave 1 Track A (Settings > Voice UI)  
-**Scope**: Clean-room LingerX implementation extending TeamHub (`apps/teamhub`), Local Computer Daemon (`apps/computer/local-daemon`), Voice Runtime (`apps/voice-runtime`), Node Services (`apps/node-services`), OpenAPI (`contracts/openapi`), Runner Gateway wire schema (`contracts/runner-gateway`), and generated clients (`@linger/wire-contracts`).  
-**Database Migration**: `apps/teamhub/migrations/01048_voice_vocabulary_and_languages_lingerx.sql` (additive only; backward-compatible defaults on `public.voice_settings` and additive columns on `memory_source.meeting_summary_inputs`).
+- **Status**: Frozen for Wave 1 Track A (Settings > Voice UI)
+- **Scope**: Clean-room LingerX implementation extending TeamHub (`apps/teamhub`), Local Computer Daemon (`apps/computer/local-daemon`), Voice Runtime (`apps/voice-runtime`), Node Services (`apps/node-services`), OpenAPI (`contracts/openapi`), Runner Gateway wire schema (`contracts/runner-gateway`), and generated clients (`@linger/wire-contracts`).
+- **Database Migration**: `apps/teamhub/migrations/01049_voice_vocabulary_and_languages_lingerx.sql` (additive only; backward-compatible defaults on `public.voice_settings` and additive columns on `memory_source.meeting_summary_inputs`).
 
 ### Source-of-Truth Contracts (PR-W1-B2)
 
@@ -490,8 +490,8 @@ Resolution precedence: explicit request field > recurring `calendar_series_id` d
 
 ### B2.1 `GET /v0/tenants/{tenantId}/voice-settings` & `PATCH` / `PUT /v0/tenants/{tenantId}/voice-settings`
 
-Operation IDs: `getVoiceSettings`, `patchVoiceSettings` (`PATCH`), `updateVoiceSettings` (`PUT`, backward-compatible alias with identical partial-update semantics).  
-Auth: Authenticated Human tenant member (`spaceHuman`). Response header: `Cache-Control: no-store`.
+- **Operation IDs**: `getVoiceSettings`, `patchVoiceSettings` (`PATCH`), `updateVoiceSettings` (`PUT`, backward-compatible alias with identical partial-update semantics).
+- **Auth**: Authenticated Human tenant member (`spaceHuman`). Response header: `Cache-Control: no-store`.
 
 #### Added Fields on `VoiceSettings` & `UpdateVoiceSettingsRequest`
 
@@ -554,10 +554,10 @@ Auth: Authenticated Human tenant member (`spaceHuman`). Response header: `Cache-
 
 ### B2.2 `GET /v0/tenants/{tenantId}/voice-settings/vocabulary/wiki-suggestions`
 
-Operation ID: `listVoiceVocabularyWikiSuggestions`  
-Auth: Authenticated Human tenant member (`spaceHuman`). Strictly scoped to the caller's own Personal Wiki in `{tenantId}` (cross-account and cross-tenant pages are never visible).  
-Headers: `Cache-Control: no-store`.  
-**Strictly Read-Only**: Executes in a PostgreSQL `READ ONLY` transaction; NEVER mutates `voice_settings` or Personal Wiki. Clients let users select suggestions and submit via `PATCH /v0/tenants/{tenantId}/voice-settings`.
+- **Operation ID**: `listVoiceVocabularyWikiSuggestions`
+- **Auth**: Authenticated Human tenant member (`spaceHuman`). Strictly scoped to the caller's own Personal Wiki in `{tenantId}` (cross-account and cross-tenant pages are never visible).
+- **Headers**: `Cache-Control: no-store`.
+- **Strictly Read-Only**: Executes in a PostgreSQL `READ ONLY` transaction; NEVER mutates `voice_settings` or Personal Wiki. Clients let users select suggestions and submit via `PATCH /v0/tenants/{tenantId}/voice-settings`.
 
 Scans the caller's Personal Wiki entity pages (`contacts/`, `clients/`, `projects/`, `glossary/`, `terms/`, `topics/`, `adrs/`, `runbooks/`, `ideas/`) — filtering entity prefixes in SQL before `LIMIT 500` so high-volume `sessions/` logs cannot starve entity pages, reading only a bounded `8 KiB` markdown prefix per page, capping per-page extracted terms at 20 — and returns a deterministic, deduplicated list capped at 200 items.
 

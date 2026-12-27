@@ -985,10 +985,20 @@ describe("Soniox streaming", () => {
     const cfg = sonioxRealtimeSessionConfig({
       model: "stt-rt-v6",
       languageHints: emptyHints,
-      customVocabulary: ["oMLX"],
+      customVocabulary: [
+        "oMLX",
+        "c1\u0085term",
+        "bidi\u202eterm",
+        "isolate\u2066term",
+        "lrm\u200eterm",
+        "alm\u061cterm",
+        "line\u2028sep",
+        "para\u2029sep",
+        "LingerX",
+      ],
     });
     expect(cfg).not.toHaveProperty("language_hints");
-    expect(cfg).toHaveProperty("context", { terms: ["oMLX"] });
+    expect(cfg).toHaveProperty("context", { terms: ["oMLX", "LingerX"] });
 
     // Explicit spoken_languages propagate cleanly.
     expect(

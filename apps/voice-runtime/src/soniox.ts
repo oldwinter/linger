@@ -80,14 +80,15 @@ export class SonioxASRProvider implements ASRProvider {
   }
 }
 
+// Matches ASCII/C1 controls (\p{Cc}), Unicode format/bidi controls (\p{Cf},
+// including U+202A-U+202E, U+2066-U+2069, U+200E, U+200F, U+061C), and
+// Unicode line/paragraph separators (U+2028, U+2029).
+const SONIOX_VOCAB_CONTROL_PATTERN = /[\p{Cc}\p{Cf}\u2028\u2029]/u;
+
 // The key is not in this start request: it goes with the connection, the
 // only way Soniox accepts from 2027-01-15.
 function containsControlCharacter(text: string): boolean {
-  for (let i = 0; i < text.length; i += 1) {
-    const code = text.charCodeAt(i);
-    if (code < 0x20 || code === 0x7f) return true;
-  }
-  return false;
+  return SONIOX_VOCAB_CONTROL_PATTERN.test(text);
 }
 
 export function sonioxRealtimeSessionConfig(config: {
