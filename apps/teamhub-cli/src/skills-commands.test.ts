@@ -1824,4 +1824,365 @@ describe("teamhub skills preflight governance command", () => {
       ],
     });
   });
+
+  it("permits alchemy status and bound-general personal artifact reads for owner-bound General Agents while blocking unbound_human_owner, legacy-only, empty tiers, and external_taint (Round 3 P2)", async () => {
+    const def = findCommand(["skills", "preflight"])!;
+    const schemaDoc = await commandSchema(def);
+    const ajv = new Ajv({ strict: false, allErrors: true });
+    addFormats.default(ajv);
+    const validate = ajv.compile(schemaDoc.output_schema as object);
+
+    const boundGeneralReads = [
+      "alchemy status",
+      "wiki status",
+      "wiki related",
+      "studio snapshot",
+      "studio timelapse",
+      "widgets list",
+    ];
+
+    // 1. Owner-bound General Agent under allowed_tiers: ["tier_a", "legacy"] in both
+    //    default mode and read_only_sweep: true -> ready for alchemy status and siblings.
+    for (const [label, policyOverride] of [
+      [
+        "bound_general_default",
+        {
+          mode: "default",
+          read_only_sweep: false,
+          external_taint: false,
+          allowed_tiers: ["tier_a", "legacy"],
+          allowed_action_count: 70,
+          restricted_reasons: ["general_agent"],
+        },
+      ],
+      [
+        "bound_general_read_only_sweep",
+        {
+          mode: "read_only_sweep",
+          read_only_sweep: true,
+          external_taint: false,
+          allowed_tiers: ["tier_a", "legacy"],
+          allowed_action_count: 45,
+          restricted_reasons: ["read_only_sweep", "general_agent"],
+        },
+      ],
+      [
+        "bound_general_tier_a_only_default",
+        {
+          mode: "default",
+          read_only_sweep: false,
+          external_taint: false,
+          allowed_tiers: ["tier_a"],
+          allowed_action_count: 35,
+          restricted_reasons: ["general_agent"],
+        },
+      ],
+      [
+        "bound_general_tier_a_only_sweep",
+        {
+          mode: "read_only_sweep",
+          read_only_sweep: true,
+          external_taint: false,
+          allowed_tiers: ["tier_a"],
+          allowed_action_count: 30,
+          restricted_reasons: ["read_only_sweep", "general_agent"],
+        },
+      ],
+    ] as const) {
+      const fixture = createOnlineFixture({
+        actor: {
+          kind: "general",
+          agent_id: `agent_${label}`,
+          tenant_id: "tenant_1",
+          task_context: false,
+          sponsor_bound: true,
+        },
+        policy: policyOverride,
+        sandbox_passport: null,
+        output_controls: {
+          supported_flags: ["fields", "compact", "max_tokens"],
+        },
+      });
+      const res = await fixture.run([
+        "skills",
+        "preflight",
+        "--commands",
+        boundGeneralReads.join(","),
+        "--json",
+      ]);
+      expect(res.code, label).toBe(0);
+      const body = JSON.parse(res.stdout) as {
+        preflight_status: string;
+        required_max_tier: string | null;
+        missing_capabilities: string[];
+      };
+      expect(
+        validate(body),
+        `${label}: ${ajv.errorsText(validate.errors)}`,
+      ).toBe(true);
+      expect(body.preflight_status, label).toBe("ready");
+      expect(body.required_max_tier, label).toBe("A");
+      expect(body.missing_capabilities, label).toEqual([]);
+    }
+
+    // 2. Owner-bound General Agent is STILL blocked on AnotherMe-only Alchemy writes,
+    //    on alchemy status when "tier_a" is absent (["legacy"] or []), and under external_taint.
+    const boundGeneralBlockedCases: ReadonlyArray<
+      readonly [string, string, Record<string, unknown>, readonly string[]]
+    > = [
+      [
+        "bound_general_alchemy_writes",
+        "alchemy tickets generate,alchemy flashback act",
+        {
+          mode: "default",
+          read_only_sweep: false,
+          external_taint: false,
+          allowed_tiers: ["tier_a", "tier_b", "legacy"],
+          allowed_action_count: 70,
+          restricted_reasons: ["general_agent"],
+        },
+        ["policy:alchemy tickets generate", "policy:alchemy flashback act"],
+      ],
+      [
+        "bound_general_legacy_only_blocks_tier_a_alchemy_status",
+        "alchemy status",
+        {
+          mode: "default",
+          read_only_sweep: false,
+          external_taint: false,
+          allowed_tiers: ["legacy"],
+          allowed_action_count: 40,
+          restricted_reasons: ["general_agent"],
+        },
+        ["policy:alchemy status"],
+      ],
+      [
+        "bound_general_empty_allowed_tiers",
+        "alchemy status",
+        {
+          mode: "default",
+          read_only_sweep: false,
+          external_taint: false,
+          allowed_tiers: [],
+          allowed_action_count: 0,
+          restricted_reasons: ["general_agent"],
+        },
+        ["policy:alchemy status"],
+      ],
+      [
+        "bound_general_external_taint",
+        "alchemy status",
+        {
+          mode: "default",
+          read_only_sweep: false,
+          external_taint: true,
+          allowed_tiers: ["tier_a", "legacy"],
+          allowed_action_count: 20,
+          restricted_reasons: ["external_taint", "general_agent"],
+        },
+        ["policy:alchemy status"],
+      ],
+    ];
+    for (const [
+      label,
+      commandsCsv,
+      policyOverride,
+      expectedMissing,
+    ] of boundGeneralBlockedCases) {
+      const fixture = createOnlineFixture({
+        actor: {
+          kind: "general",
+          agent_id: `agent_${label}`,
+          tenant_id: "tenant_1",
+          task_context: false,
+          sponsor_bound: true,
+        },
+        policy: policyOverride,
+        sandbox_passport: null,
+        output_controls: {
+          supported_flags: ["fields", "compact", "max_tokens"],
+        },
+      });
+      const res = await fixture.run([
+        "skills",
+        "preflight",
+        "--commands",
+        commandsCsv,
+        "--json",
+      ]);
+      expect(res.code, label).toBe(0);
+      const body = JSON.parse(res.stdout) as {
+        preflight_status: string;
+        missing_capabilities: string[];
+      };
+      expect(
+        validate(body),
+        `${label}: ${ajv.errorsText(validate.errors)}`,
+      ).toBe(true);
+      expect(body.preflight_status, label).toBe("blocked");
+      expect(body.missing_capabilities, label).toEqual([...expectedMissing]);
+    }
+
+    // 3. Unbound General Agent (restricted_reasons includes "unbound_human_owner") MUST
+    //    be blocked on alchemy status and personal-artifact siblings in both default and
+    //    read_only_sweep modes, while non-owner Tier A commands remain ready.
+    for (const [label, policyOverride] of [
+      [
+        "unbound_general_default",
+        {
+          mode: "default",
+          read_only_sweep: false,
+          external_taint: false,
+          allowed_tiers: ["tier_a", "legacy"],
+          allowed_action_count: 50,
+          restricted_reasons: ["general_agent", "unbound_human_owner"],
+        },
+      ],
+      [
+        "unbound_general_read_only_sweep",
+        {
+          mode: "read_only_sweep",
+          read_only_sweep: true,
+          external_taint: false,
+          allowed_tiers: ["tier_a", "legacy"],
+          allowed_action_count: 35,
+          restricted_reasons: [
+            "read_only_sweep",
+            "general_agent",
+            "unbound_human_owner",
+          ],
+        },
+      ],
+    ] as const) {
+      const fixture = createOnlineFixture({
+        actor: {
+          kind: "general",
+          agent_id: `agent_${label}`,
+          tenant_id: "tenant_1",
+          task_context: false,
+          sponsor_bound: false,
+        },
+        policy: policyOverride,
+        sandbox_passport: null,
+        output_controls: {
+          supported_flags: ["fields", "compact", "max_tokens"],
+        },
+      });
+      const blockedRes = await fixture.run([
+        "skills",
+        "preflight",
+        "--commands",
+        boundGeneralReads.join(","),
+        "--json",
+      ]);
+      expect(blockedRes.code, label).toBe(0);
+      const blockedBody = JSON.parse(blockedRes.stdout) as {
+        preflight_status: string;
+        missing_capabilities: string[];
+        checks: Array<{
+          category: string;
+          target: string;
+          status: string;
+          reason?: string;
+          next_action?: string;
+        }>;
+      };
+      expect(
+        validate(blockedBody),
+        `${label}: ${ajv.errorsText(validate.errors)}`,
+      ).toBe(true);
+      expect(blockedBody.preflight_status, label).toBe("blocked");
+      expect(blockedBody.missing_capabilities, label).toEqual(
+        boundGeneralReads.map((cmd) => `policy:${cmd}`),
+      );
+      const alchemyCheck = blockedBody.checks.find(
+        (c) =>
+          c.category === "live_policy" &&
+          c.target === "alchemy status" &&
+          c.status === "fail",
+      );
+      expect(alchemyCheck?.reason, label).toContain("unbound_human_owner");
+      expect(alchemyCheck?.next_action, label).toBe("check_capabilities");
+
+      const nonOwnerRes = await fixture.run([
+        "skills",
+        "preflight",
+        "--commands",
+        "brief today,room catchup",
+        "--json",
+      ]);
+      expect(nonOwnerRes.code, `${label}_non_owner`).toBe(0);
+      expect(JSON.parse(nonOwnerRes.stdout)).toMatchObject({
+        preflight_status: "ready",
+        missing_capabilities: [],
+      });
+    }
+
+    // 4. AnotherMe stays ready for alchemy status under default, read_only_sweep, and
+    //    tier_a-only policies, and fails closed if unbound_human_owner is reported.
+    const anotherMeFixture = createOnlineFixture({
+      actor: {
+        kind: "anotherme",
+        agent_id: "agent_am_alchemy",
+        tenant_id: "tenant_1",
+        task_context: false,
+        sponsor_bound: true,
+      },
+      policy: {
+        mode: "default",
+        read_only_sweep: false,
+        external_taint: false,
+        allowed_tiers: ["tier_a", "legacy"],
+        allowed_action_count: 150,
+        restricted_reasons: [],
+      },
+      sandbox_passport: null,
+      output_controls: { supported_flags: ["fields", "compact", "max_tokens"] },
+    });
+    const amReady = await anotherMeFixture.run([
+      "skills",
+      "preflight",
+      "--commands",
+      boundGeneralReads.join(","),
+      "--json",
+    ]);
+    expect(amReady.code).toBe(0);
+    expect(JSON.parse(amReady.stdout)).toMatchObject({
+      preflight_status: "ready",
+      required_max_tier: "A",
+      missing_capabilities: [],
+    });
+
+    const unboundAnotherMeFixture = createOnlineFixture({
+      actor: {
+        kind: "anotherme",
+        agent_id: "agent_am_unbound",
+        tenant_id: "tenant_1",
+        task_context: false,
+        sponsor_bound: false,
+      },
+      policy: {
+        mode: "default",
+        read_only_sweep: false,
+        external_taint: false,
+        allowed_tiers: ["tier_a", "legacy"],
+        allowed_action_count: 80,
+        restricted_reasons: ["unbound_human_owner"],
+      },
+      sandbox_passport: null,
+      output_controls: { supported_flags: ["fields", "compact", "max_tokens"] },
+    });
+    const amUnbound = await unboundAnotherMeFixture.run([
+      "skills",
+      "preflight",
+      "--commands",
+      "alchemy status",
+      "--json",
+    ]);
+    expect(amUnbound.code).toBe(0);
+    expect(JSON.parse(amUnbound.stdout)).toMatchObject({
+      preflight_status: "blocked",
+      missing_capabilities: ["policy:alchemy status"],
+    });
+  });
 });

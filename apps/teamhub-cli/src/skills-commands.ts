@@ -349,15 +349,15 @@ const TIER_A_NON_SWEEP_COMMANDS = new Set([
 
 /**
  * Online CLI commands restricted to AnotherMe identities
- * (`GeneralAgentAllowed: false` in `action_policy.go`, plus `alchemy status`
- * which requires a bound human artifact owner via `authorizeUserArtifactOwnerAction`).
+ * (`GeneralAgentAllowed: false` or `ActionTierB` in `action_policy.go`, or
+ * `AgentType == "anotherme"` in Legacy `businessCapabilityForPolicy` in
+ * `apps/teamhub/internal/agentauth/agentauth.go`).
  */
 const ANOTHERME_ONLY_COMMANDS = new Set([
   "account-profile show",
   "account-profile update",
   "agent package import",
   "alchemy flashback act",
-  "alchemy status",
   "alchemy tickets generate",
   "alchemy tickets update",
   "alchemy undercurrents act",
@@ -450,6 +450,76 @@ const ANOTHERME_ONLY_COMMANDS = new Set([
   "wiki refresh",
 ]);
 
+/**
+ * Online CLI commands whose TeamHub server authorization requires a bound
+ * Human artifact owner (`UserArtifactOwnerActorID != ""`, via
+ * `userArtifactOwnerAction` or Legacy `businessCapabilityForPolicy` in
+ * `apps/teamhub/internal/agentauth/agentauth.go`). Blocked whenever
+ * `whoami.policy.restricted_reasons` includes `"unbound_human_owner"`.
+ */
+const HUMAN_OWNER_REQUIRED_COMMANDS = new Set([
+  "account-profile show",
+  "account-profile update",
+  "alchemy flashback act",
+  "alchemy status",
+  "alchemy tickets generate",
+  "alchemy tickets update",
+  "alchemy undercurrents act",
+  "briefing audio",
+  "briefing barge-in",
+  "briefing context",
+  "briefing generate",
+  "briefing latest",
+  "computer hc ask",
+  "computer herdr ask",
+  "inbox list",
+  "inbox snooze",
+  "inbox unsnooze",
+  "knowledge read",
+  "knowledge search",
+  "meetings list",
+  "meetings regenerate",
+  "personal-profile show",
+  "personal-profile start",
+  "personal-profile write",
+  "proactive act",
+  "proactive shadow-divergence",
+  "proactive subscriptions",
+  "proactive unsubscribe",
+  "pulse goals",
+  "studio snapshot",
+  "studio timelapse",
+  "tracking-items add",
+  "tracking-items done",
+  "tracking-items list",
+  "tracking-items update",
+  "webhook create",
+  "webhook delete",
+  "webhook deliveries",
+  "webhook get",
+  "webhook list",
+  "webhook rotate-secret",
+  "webhook update",
+  "widgets create",
+  "widgets delete",
+  "widgets list",
+  "widgets update",
+  "wiki annotations add",
+  "wiki annotations delete",
+  "wiki annotations list",
+  "wiki annotations update",
+  "wiki export-garden",
+  "wiki graph",
+  "wiki memory get",
+  "wiki memory list",
+  "wiki preview",
+  "wiki propose",
+  "wiki refresh",
+  "wiki related",
+  "wiki status",
+  "wiki sync",
+]);
+
 const TIER_RANK: Readonly<Record<CommandTier, number>> = {
   A: 1,
   B: 2,
@@ -476,6 +546,7 @@ interface ServerCommandPolicy {
   readonly readOnlySweepAllowed: boolean;
   readonly externalTaintAllowed: boolean;
   readonly anotherMeOnly: boolean;
+  readonly requiresBoundHumanOwner: boolean;
   readonly taskContextBlocked: boolean;
 }
 
@@ -490,6 +561,7 @@ function resolveServerCommandPolicy(
       readOnlySweepAllowed: tier === "A",
       externalTaintAllowed: tier === "A",
       anotherMeOnly: false,
+      requiresBoundHumanOwner: false,
       taskContextBlocked: Boolean(def.unavailableInTask),
     };
   }
@@ -499,6 +571,7 @@ function resolveServerCommandPolicy(
       readOnlySweepAllowed: false,
       externalTaintAllowed: false,
       anotherMeOnly: false,
+      requiresBoundHumanOwner: false,
       taskContextBlocked: Boolean(def.unavailableInTask),
     };
   }
@@ -524,6 +597,7 @@ function resolveServerCommandPolicy(
     readOnlySweepAllowed,
     externalTaintAllowed: EXTERNAL_TAINT_ALLOWED_COMMANDS.has(command),
     anotherMeOnly: ANOTHERME_ONLY_COMMANDS.has(command),
+    requiresBoundHumanOwner: HUMAN_OWNER_REQUIRED_COMMANDS.has(command),
     taskContextBlocked:
       Boolean(def.unavailableInTask) ||
       TASK_CONTEXT_BLOCKED_COMMANDS.has(command),
@@ -1535,6 +1609,7 @@ export const skillsCommandDefinitions: readonly CommandDefinition[] = [
                   readonly allowed_tiers?: unknown;
                   readonly read_only_sweep?: unknown;
                   readonly external_taint?: unknown;
+                  readonly restricted_reasons?: unknown;
                 }
               | undefined;
             const rawPolicyMode =
@@ -1554,10 +1629,23 @@ export const skillsCommandDefinitions: readonly CommandDefinition[] = [
                 }
               }
             }
+            const restrictedReasons = new Set<string>();
+            if (Array.isArray(livePolicy?.restricted_reasons)) {
+              for (const reasonEntry of livePolicy.restricted_reasons) {
+                if (typeof reasonEntry !== "string") continue;
+                const normalizedReason = reasonEntry.trim().toLowerCase();
+                if (normalizedReason) {
+                  restrictedReasons.add(normalizedReason);
+                }
+              }
+            }
             const readOnlySweep =
               livePolicy?.read_only_sweep === true ||
               rawPolicyMode === "read_only_sweep";
             const externalTaint = livePolicy?.external_taint === true;
+            const unboundHumanOwner = restrictedReasons.has(
+              "unbound_human_owner",
+            );
             const actorKind = whoami.actor?.kind ?? "general";
             const taskContext = whoami.actor?.task_context === true;
             const emptyOrLockedPolicy =
@@ -1574,6 +1662,7 @@ export const skillsCommandDefinitions: readonly CommandDefinition[] = [
                 readOnlySweepAllowed,
                 externalTaintAllowed,
                 anotherMeOnly,
+                requiresBoundHumanOwner,
                 taskContextBlocked,
               } = entry.serverPolicy;
               const blockedByLockedMode = isLockedMode;
@@ -1642,6 +1731,23 @@ export const skillsCommandDefinitions: readonly CommandDefinition[] = [
                   status: "fail",
                   reason: sanitizeSingleLine(
                     `${label} requires an AnotherMe identity (current actor is ${actorKind}).`,
+                    MAX_CHECK_REASON_LEN,
+                  ),
+                  next_action: "check_capabilities",
+                });
+                missingCapabilities.push(
+                  formatMissingCapability("policy", entry.target),
+                );
+                continue;
+              }
+              if (requiresBoundHumanOwner && unboundHumanOwner) {
+                policyBlockedCount += 1;
+                checks.push({
+                  category: "live_policy",
+                  target: entry.target,
+                  status: "fail",
+                  reason: sanitizeSingleLine(
+                    `${label} requires a bound Human owner (blocked by unbound_human_owner).`,
                     MAX_CHECK_REASON_LEN,
                   ),
                   next_action: "check_capabilities",
