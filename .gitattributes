@@ -1,10 +1,8 @@
 patches/*.patch -whitespace
 
-# The test runner must be able to strip the hashbang when importing this script.
-scripts/local-computer-node-distributions.mjs text eol=lf
-# dev-windows.ts imports localEnvironment from this script in tests, so the
-# hashbang strip needs LF here too.
-scripts/with-local-env.mjs text eol=lf
+# Node ESM scripts may carry #!/usr/bin/env node hashbangs and are imported by
+# Vitest/Rolldown, which fails to strip a CRLF hashbang on Windows checkouts.
+*.mjs text eol=lf
 
 # The PowerShell installer templates are matched line by line when they are rendered.
 scripts/install-linger-computer.ps1 text eol=lf
@@ -26,6 +24,7 @@ apps/teamhub-cli/bin/teamhub text eol=lf
 # Windows checkouts with autocrlf.
 *.go text eol=lf
 *.golden text eol=lf
+contracts/mobile-session/vectors.json text eol=lf
 scripts/installs/stack.ps1 text eol=lf
 apps/teamhub/internal/personalprofile/skill/** text eol=lf
 skills/** text eol=lf

@@ -276,6 +276,10 @@ func mustFrame(t *testing.T, kind frameType, stream uint32, payload []byte) []by
 	return encoded
 }
 
+func normalizeJSONLineEndings(raw []byte) []byte {
+	return bytes.ReplaceAll(raw, []byte("\r\n"), []byte("\n"))
+}
+
 func TestSessionVectorsAreCurrent(t *testing.T) {
 	got := buildVectors(t)
 	encoded, err := json.MarshalIndent(got, "", "  ")
@@ -293,8 +297,26 @@ func TestSessionVectorsAreCurrent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read %s: %v (regenerate with LINGER_UPDATE_MOBILE_VECTORS=1)", vectorsPath, err)
 	}
-	if !bytes.Equal(want, encoded) {
+	// Normalize Windows CRLF checkouts without weakening byte-exact JSON vector comparison.
+	if !bytes.Equal(normalizeJSONLineEndings(want), encoded) {
 		t.Fatalf("%s is stale; the protocol changed. Regenerate it with LINGER_UPDATE_MOBILE_VECTORS=1 on purpose", vectorsPath)
+	}
+}
+
+func TestNormalizeJSONLineEndingsPreservesVectorParity(t *testing.T) {
+	got := buildVectors(t)
+	encoded, err := json.MarshalIndent(got, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded = append(encoded, '\n')
+	crlf := bytes.ReplaceAll(encoded, []byte("\n"), []byte("\r\n"))
+	if !bytes.Equal(normalizeJSONLineEndings(crlf), encoded) {
+		t.Fatal("CRLF-encoded vectors did not normalize back to canonical LF bytes")
+	}
+	mutated := bytes.Replace(crlf, []byte(`"host_id": "`), []byte(`"host_id": "0`), 1)
+	if bytes.Equal(normalizeJSONLineEndings(mutated), encoded) {
+		t.Fatal("mutated CRLF vectors unexpectedly matched canonical bytes")
 	}
 }
 
