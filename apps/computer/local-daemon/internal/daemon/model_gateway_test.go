@@ -33,6 +33,7 @@ func (g *gatewayModelSource) EnsureGateway(_ context.Context, runtimeType string
 // A Run on a BYOK gateway that cannot be mounted again fails before its
 // Runtime starts, with the public code of the tool's structured cause.
 func TestDaemonEnsuresTheModelGatewayBeforeARun(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name              string
 		serviceFeatures   []string
@@ -173,6 +174,7 @@ func TestDaemonEnsuresTheModelGatewayBeforeARun(t *testing.T) {
 // tool could not reach makes the call unavailable, so the caller waits for
 // the Computer instead of spending attempts.
 func TestModelInvokeReportsAModelGatewayThatCannotStart(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		code, outcome string
 	}{

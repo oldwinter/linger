@@ -215,6 +215,8 @@ func startFakeManagedOMLXBackendEnv(t *testing.T, extraEnv map[string]string) *O
 	if err != nil {
 		t.Fatalf("NewOMLXBackend: %v", err)
 	}
+	backend.readyPollInterval = 10 * time.Millisecond
+	backend.loadPollInterval = 20 * time.Millisecond
 	env := map[string]string{"LINGER_FAKE_OMLX_SERVER": "1", "PATH": os.Getenv("PATH")}
 	for k, v := range extraEnv {
 		env[k] = v
@@ -249,6 +251,8 @@ func startFakeManagedOMLXBackend(t *testing.T) *OMLXBackend {
 	if err != nil {
 		t.Fatalf("NewOMLXBackend: %v", err)
 	}
+	backend.readyPollInterval = 10 * time.Millisecond
+	backend.loadPollInterval = 20 * time.Millisecond
 	env := map[string]string{"LINGER_FAKE_OMLX_SERVER": "1", "PATH": os.Getenv("PATH")}
 	if err := backend.Start(context.Background(), env); err != nil {
 		t.Fatalf("backend.Start: %v", err)
@@ -264,6 +268,7 @@ func startFakeManagedOMLXBackend(t *testing.T) *OMLXBackend {
 
 // P2-2: duration + jitter saturates instead of wrapping negative.
 func TestCrashAutoRestartBackoffSaturatesAtMaxInt64(t *testing.T) {
+	t.Parallel()
 	mgr := newCrashAutoRestartManager()
 	mgr.policy.BaseBackoff = time.Duration(math.MaxInt64)
 	mgr.policy.MaxBackoff = time.Duration(math.MaxInt64)
@@ -281,6 +286,7 @@ func TestCrashAutoRestartBackoffSaturatesAtMaxInt64(t *testing.T) {
 // P1-3: fatal/ambiguous triggers never schedule; a positively transient
 // crash still does.
 func TestCrashAutoRestartFatalAndAmbiguousTriggersNeverSchedule(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name   string
 		detail string
@@ -324,6 +330,7 @@ func TestCrashAutoRestartFatalAndAmbiguousTriggersNeverSchedule(t *testing.T) {
 
 // P1-3 through the legacy status parser boundary.
 func TestCrashAutoRestartFatalDetailViaLegacyStatusNeverSchedules(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	fake.write("status.json", status(model(testModel, "loaded")))
 	clock := newTestClock(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC))
@@ -340,6 +347,7 @@ func TestCrashAutoRestartFatalDetailViaLegacyStatusNeverSchedules(t *testing.T) 
 // P1-2: UnloadAllLoaded and UnloadIdleModels disarm a crashed model's
 // pending restart before loaded-only filtering.
 func TestCrashAutoRestartBulkAndIdleUnloadDisarmCrashedPending(t *testing.T) {
+	t.Parallel()
 	setup := func(t *testing.T) (*Library, *fakeCrashBackend, *fakeCrashTimerFactory) {
 		t.Helper()
 		clock := newTestClock(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC))
@@ -389,6 +397,7 @@ func TestCrashAutoRestartBulkAndIdleUnloadDisarmCrashedPending(t *testing.T) {
 
 // P1-2: backend-only Cancel/Remove disarm even with no legacy tool.
 func TestCrashAutoRestartBackendOnlyCancelRemoveDisarm(t *testing.T) {
+	t.Parallel()
 	for _, actionName := range []string{ActionCancel, ActionRemove} {
 		t.Run(actionName, func(t *testing.T) {
 			clock := newTestClock(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC))
@@ -426,6 +435,7 @@ func TestCrashAutoRestartBackendOnlyCancelRemoveDisarm(t *testing.T) {
 // P1-2 read epoch: a Refresh paused mid-read across a suppression cannot
 // rearm recovery from its stale loaded snapshot.
 func TestCrashAutoRestartStaleLoadedRefreshCannotRearmAfterSuppress(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	fake.write("status.json", status(model(testModel, "loaded")))
 	gate := filepath.Join(fake.state, "status-wait")

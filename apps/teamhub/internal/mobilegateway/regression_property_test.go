@@ -575,7 +575,7 @@ func TestPropertySessionEnqueueAsyncResetAndGoroutineDrain(t *testing.T) {
 			defer activeHandlers.Add(-1)
 			select {
 			case <-r.Context().Done():
-			case <-time.After(2 * time.Millisecond):
+			case <-time.After(500 * time.Microsecond):
 			}
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte("ok"))
@@ -608,7 +608,7 @@ func TestPropertySessionEnqueueAsyncResetAndGoroutineDrain(t *testing.T) {
 		opsWG.Add(1)
 		go func() {
 			defer opsWG.Done()
-			time.Sleep(time.Millisecond)
+			time.Sleep(200 * time.Microsecond)
 			s2.shutdown(io.EOF)
 			wireClient.Close(closeNormal, "")
 		}()
@@ -628,165 +628,201 @@ func TestPropertySessionEnqueueAsyncResetAndGoroutineDrain(t *testing.T) {
 // Regression commits: e3368f5df
 func TestPropertyWSWireReadWithIdleTimeout(t *testing.T) {
 	t.Parallel()
-	serverWireCh := make(chan *wsWire, 1)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		conn, err := upgrader.Upgrade(w, r, nil)
-		if err != nil {
-			return
-		}
-		serverWireCh <- newWSWire(conn)
-	}))
-	t.Cleanup(srv.Close)
-	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
-
-	dialPair := func(rt *rapid.T) (*wsWire, *websocket.Conn, func()) {
-		clientConn, resp, err := websocket.DefaultDialer.Dial(wsURL, nil)
-		if resp != nil && resp.Body != nil {
-			_ = resp.Body.Close()
-		}
-		if err != nil {
-			rt.Fatalf("dial ws: %v", err)
-		}
-		var sw *wsWire
-		select {
-		case sw = <-serverWireCh:
-		case <-time.After(2 * time.Second):
-			_ = clientConn.Close()
-			rt.Fatal("timed out waiting for server wsWire")
-		}
-		cleanup := func() {
-			sw.Close(closeNormal, "")
-			_ = clientConn.Close()
-		}
-		return sw, clientConn, cleanup
+	newWSPairServer := func(t *testing.T) (string, chan *wsWire) {
+		t.Helper()
+		ch := make(chan *wsWire, 1)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			conn, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			ch <- newWSWire(conn)
+		}))
+		t.Cleanup(srv.Close)
+		return "ws" + strings.TrimPrefix(srv.URL, "http"), ch
 	}
 
-	rapid.Check(t, func(rt *rapid.T) {
-		mode := rapid.IntRange(0, 3).Draw(rt, "mode")
-		sw, clientConn, cleanup := dialPair(rt)
-		defer cleanup()
+	// Run the real-time WebSocket ping deadline renewal property in a dedicated
+	// parallel subtest with bounded real-time cases so 100 rapid draws of the
+	// fast timeout/frame/cancel modes do not pay ~30x 275ms of real sleep waits.
+	t.Run("ping_renews_idle_deadline", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			idle    time.Duration
+			pings   int
+			payload []byte
+		}{
+			{idle: 160 * time.Millisecond, pings: 4, payload: []byte("ping-renew-1")},
+			{idle: 180 * time.Millisecond, pings: 4, payload: []byte{0x01, 0x02, 0xff}},
+			{idle: 200 * time.Millisecond, pings: 5, payload: bytes.Repeat([]byte("z"), 48)},
+		} {
+			t.Run(fmt.Sprintf("idle_%dms_pings_%d", tc.idle.Milliseconds(), tc.pings), func(t *testing.T) {
+				t.Parallel()
+				subWSURL, subWireCh := newWSPairServer(t)
+				clientConn, resp, err := websocket.DefaultDialer.Dial(subWSURL, nil)
+				if resp != nil && resp.Body != nil {
+					_ = resp.Body.Close()
+				}
+				if err != nil {
+					t.Fatalf("dial ws: %v", err)
+				}
+				var sw *wsWire
+				select {
+				case sw = <-subWireCh:
+				case <-time.After(2 * time.Second):
+					_ = clientConn.Close()
+					t.Fatal("timed out waiting for server wsWire")
+				}
+				defer func() {
+					sw.Close(closeNormal, "")
+					_ = clientConn.Close()
+				}()
 
-		switch mode {
-		case 0:
-			// Silent peer past positive idle duration -> context.DeadlineExceeded.
-			idle := time.Duration(rapid.IntRange(8, 16).Draw(rt, "idle_ms")) * time.Millisecond
-			_, err := sw.readWithIdleTimeout(context.Background(), idle)
-			if !errors.Is(err, context.DeadlineExceeded) {
-				rt.Fatalf("silent readWithIdleTimeout(%v) err=%v want DeadlineExceeded", idle, err)
-			}
+				pongs := make(chan string, tc.pings+1)
+				clientConn.SetPongHandler(func(appData string) error {
+					pongs <- appData
+					return nil
+				})
+				clientReadDone := make(chan struct{})
+				go func() {
+					defer close(clientReadDone)
+					for {
+						if _, _, err := clientConn.ReadMessage(); err != nil {
+							return
+						}
+					}
+				}()
 
-		case 1:
-			// Peer sends WebSocket pings renewing deadline past initial idle, then binary payload.
-			// Use generous idle headroom (>=160ms) vs per-ping gap (55ms) so loaded CI runners do not
-			// trip the idle timer before a ping arrives, while total duration (4*55ms = 220ms) still
-			// exceeds the initial idle window to prove deadline renewal.
-			idle := time.Duration(rapid.IntRange(160, 200).Draw(rt, "ping_idle_ms")) * time.Millisecond
-			pings := rapid.IntRange(4, 5).Draw(rt, "pings")
-			wantPayload := rapid.SliceOfN(rapid.Byte(), 1, 64).Draw(rt, "ping_bin_payload")
-
-			pongs := make(chan string, pings+1)
-			clientConn.SetPongHandler(func(appData string) error {
-				pongs <- appData
-				return nil
-			})
-			clientReadDone := make(chan struct{})
-			go func() {
-				defer close(clientReadDone)
-				for {
-					if _, _, err := clientConn.ReadMessage(); err != nil {
+				errCh := make(chan error, 1)
+				gotCh := make(chan []byte, 1)
+				go func() {
+					msg, err := sw.readWithIdleTimeout(context.Background(), tc.idle)
+					if err != nil {
+						errCh <- err
 						return
 					}
-				}
-			}()
+					gotCh <- msg
+				}()
 
-			errCh := make(chan error, 1)
-			gotCh := make(chan []byte, 1)
-			go func() {
-				msg, err := sw.readWithIdleTimeout(context.Background(), idle)
-				if err != nil {
-					errCh <- err
-					return
+				const gap = 55 * time.Millisecond
+				for p := range tc.pings {
+					time.Sleep(gap)
+					tag := fmt.Sprintf("p-%d", p)
+					if err := clientConn.WriteControl(websocket.PingMessage, []byte(tag), time.Now().Add(time.Second)); err != nil {
+						t.Fatalf("write ping %d: %v", p, err)
+					}
+					select {
+					case gotTag := <-pongs:
+						if gotTag != tag {
+							t.Fatalf("pong payload=%q want %q", gotTag, tag)
+						}
+					case <-time.After(time.Second):
+						t.Fatalf("missing pong for ping %d", p)
+					}
 				}
-				gotCh <- msg
-			}()
-
-			const gap = 55 * time.Millisecond
-			for p := range pings {
-				time.Sleep(gap)
-				tag := fmt.Sprintf("p-%d", p)
-				if err := clientConn.WriteControl(websocket.PingMessage, []byte(tag), time.Now().Add(time.Second)); err != nil {
-					rt.Fatalf("write ping %d: %v", p, err)
+				if err := clientConn.WriteMessage(websocket.BinaryMessage, tc.payload); err != nil {
+					t.Fatalf("write binary after pings: %v", err)
 				}
 				select {
-				case gotTag := <-pongs:
-					if gotTag != tag {
-						rt.Fatalf("pong payload=%q want %q", gotTag, tag)
+				case err := <-errCh:
+					t.Fatalf("readWithIdleTimeout failed despite pings: %v", err)
+				case got := <-gotCh:
+					if !bytes.Equal(got, tc.payload) {
+						t.Fatalf("binary payload mismatch after pings")
 					}
 				case <-time.After(time.Second):
-					rt.Fatalf("missing pong for ping %d", p)
+					t.Fatal("readWithIdleTimeout did not return binary frame after pings")
 				}
-			}
-			if err := clientConn.WriteMessage(websocket.BinaryMessage, wantPayload); err != nil {
-				rt.Fatalf("write binary after pings: %v", err)
-			}
-			select {
-			case err := <-errCh:
-				rt.Fatalf("readWithIdleTimeout failed despite pings: %v", err)
-			case got := <-gotCh:
-				if !bytes.Equal(got, wantPayload) {
-					rt.Fatalf("binary payload mismatch after pings")
-				}
-			case <-time.After(time.Second):
-				rt.Fatal("readWithIdleTimeout did not return binary frame after pings")
-			}
-			_ = clientConn.Close()
-			<-clientReadDone
-
-		case 2:
-			// Optional ignored text frames followed by a binary frame return immediately.
-			textCount := rapid.IntRange(0, 3).Draw(rt, "text_frames")
-			wantPayload := rapid.SliceOfN(rapid.Byte(), 0, 128).Draw(rt, "bin_payload")
-			for i := range textCount {
-				if err := clientConn.WriteMessage(websocket.TextMessage, []byte(fmt.Sprintf("skip-%d", i))); err != nil {
-					rt.Fatalf("write text: %v", err)
-				}
-			}
-			if err := clientConn.WriteMessage(websocket.BinaryMessage, wantPayload); err != nil {
-				rt.Fatalf("write binary: %v", err)
-			}
-			start := time.Now()
-			got, err := sw.readWithIdleTimeout(context.Background(), 300*time.Millisecond)
-			if err != nil {
-				rt.Fatalf("readWithIdleTimeout binary err=%v", err)
-			}
-			if !bytes.Equal(got, wantPayload) {
-				rt.Fatalf("binary payload mismatch: got %x want %x", got, wantPayload)
-			}
-			if time.Since(start) > 250*time.Millisecond {
-				rt.Fatalf("binary frame did not return promptly: %v", time.Since(start))
-			}
-
-		case 3:
-			// Context cancellation (pre-canceled or delayed) unblocks promptly with exact cause.
-			cancelCause := fmt.Errorf("ws_cancel_%d", rapid.IntRange(1, 999).Draw(rt, "cancel_id"))
-			preCancel := rapid.Bool().Draw(rt, "pre_cancel")
-			ctx, cancel := context.WithCancelCause(context.Background())
-			defer cancel(nil)
-			if preCancel {
-				cancel(cancelCause)
-			} else {
-				delay := time.Duration(rapid.IntRange(1, 5).Draw(rt, "cancel_delay_ms")) * time.Millisecond
-				time.AfterFunc(delay, func() { cancel(cancelCause) })
-			}
-			start := time.Now()
-			_, err := sw.readWithIdleTimeout(ctx, 500*time.Millisecond)
-			if !errors.Is(err, cancelCause) {
-				rt.Fatalf("canceled readWithIdleTimeout err=%v want %v", err, cancelCause)
-			}
-			if time.Since(start) > 350*time.Millisecond {
-				rt.Fatalf("canceled readWithIdleTimeout took too long: %v", time.Since(start))
-			}
+				_ = clientConn.Close()
+				<-clientReadDone
+			})
 		}
+	})
+
+	t.Run("timeout_frames_and_cancel", func(t *testing.T) {
+		t.Parallel()
+		wsURL, serverWireCh := newWSPairServer(t)
+		dialPair := func(rt *rapid.T) (*wsWire, *websocket.Conn, func()) {
+			clientConn, resp, err := websocket.DefaultDialer.Dial(wsURL, nil)
+			if resp != nil && resp.Body != nil {
+				_ = resp.Body.Close()
+			}
+			if err != nil {
+				rt.Fatalf("dial ws: %v", err)
+			}
+			var sw *wsWire
+			select {
+			case sw = <-serverWireCh:
+			case <-time.After(2 * time.Second):
+				_ = clientConn.Close()
+				rt.Fatal("timed out waiting for server wsWire")
+			}
+			cleanup := func() {
+				sw.Close(closeNormal, "")
+				_ = clientConn.Close()
+			}
+			return sw, clientConn, cleanup
+		}
+		rapid.Check(t, func(rt *rapid.T) {
+			mode := rapid.SampledFrom([]int{0, 2, 3}).Draw(rt, "mode")
+			sw, clientConn, cleanup := dialPair(rt)
+			defer cleanup()
+
+			switch mode {
+			case 0:
+				// Silent peer past positive idle duration -> context.DeadlineExceeded.
+				idle := time.Duration(rapid.IntRange(8, 16).Draw(rt, "idle_ms")) * time.Millisecond
+				_, err := sw.readWithIdleTimeout(context.Background(), idle)
+				if !errors.Is(err, context.DeadlineExceeded) {
+					rt.Fatalf("silent readWithIdleTimeout(%v) err=%v want DeadlineExceeded", idle, err)
+				}
+
+			case 2:
+				// Optional ignored text frames followed by a binary frame return immediately.
+				textCount := rapid.IntRange(0, 3).Draw(rt, "text_frames")
+				wantPayload := rapid.SliceOfN(rapid.Byte(), 0, 128).Draw(rt, "bin_payload")
+				for i := range textCount {
+					if err := clientConn.WriteMessage(websocket.TextMessage, []byte(fmt.Sprintf("skip-%d", i))); err != nil {
+						rt.Fatalf("write text: %v", err)
+					}
+				}
+				if err := clientConn.WriteMessage(websocket.BinaryMessage, wantPayload); err != nil {
+					rt.Fatalf("write binary: %v", err)
+				}
+				start := time.Now()
+				got, err := sw.readWithIdleTimeout(context.Background(), 300*time.Millisecond)
+				if err != nil {
+					rt.Fatalf("readWithIdleTimeout binary err=%v", err)
+				}
+				if !bytes.Equal(got, wantPayload) {
+					rt.Fatalf("binary payload mismatch: got %x want %x", got, wantPayload)
+				}
+				if time.Since(start) > 250*time.Millisecond {
+					rt.Fatalf("binary frame did not return promptly: %v", time.Since(start))
+				}
+
+			case 3:
+				// Context cancellation (pre-canceled or delayed) unblocks promptly with exact cause.
+				cancelCause := fmt.Errorf("ws_cancel_%d", rapid.IntRange(1, 999).Draw(rt, "cancel_id"))
+				preCancel := rapid.Bool().Draw(rt, "pre_cancel")
+				ctx, cancel := context.WithCancelCause(context.Background())
+				defer cancel(nil)
+				if preCancel {
+					cancel(cancelCause)
+				} else {
+					delay := time.Duration(rapid.IntRange(1, 5).Draw(rt, "cancel_delay_ms")) * time.Millisecond
+					time.AfterFunc(delay, func() { cancel(cancelCause) })
+				}
+				start := time.Now()
+				_, err := sw.readWithIdleTimeout(ctx, 500*time.Millisecond)
+				if !errors.Is(err, cancelCause) {
+					rt.Fatalf("canceled readWithIdleTimeout err=%v want %v", err, cancelCause)
+				}
+				if time.Since(start) > 350*time.Millisecond {
+					rt.Fatalf("canceled readWithIdleTimeout took too long: %v", time.Since(start))
+				}
+			}
+		})
 	})
 }
 

@@ -833,3 +833,285 @@ describe("RunLoop waiting_background idle watchdog integration", () => {
     }
   });
 });
+
+describe("WaitingBackgroundWatchdog human-approval pause-aware timeouts", () => {
+  it("pauses a 15m window at 5m for 25m without timing out and resumes with the remaining 10m", () => {
+    vi.useFakeTimers();
+    try {
+      let nowMs = 1_000_000;
+      const timeouts: WaitingBackgroundTimeoutSnapshot[] = [];
+      const watchdog = new WaitingBackgroundWatchdog({
+        idleTimeoutMs: 15 * 60_000,
+        onTimeout: (snapshot) => timeouts.push(snapshot),
+        now: () => nowMs,
+      });
+
+      const advance = (ms: number) => {
+        nowMs += ms;
+        vi.advanceTimersByTime(ms);
+      };
+
+      watchdog.observe({
+        type: "status.changed",
+        status: "waiting_background",
+      });
+      advance(5 * 60_000);
+      expect(timeouts).toHaveLength(0);
+
+      // Human approval starts at 5m; 25m elapse while waiting on human.
+      watchdog.pauseForHumanApproval("approval-1");
+      expect(watchdog.pausedForHumanApproval).toBe(true);
+      advance(25 * 60_000);
+      expect(timeouts).toHaveLength(0);
+
+      // Human responds at 30m wall-clock; 10m active budget must remain.
+      watchdog.resumeFromHumanApproval("approval-1");
+      expect(watchdog.pausedForHumanApproval).toBe(false);
+      advance(9 * 60_000 + 59_000);
+      expect(timeouts).toHaveLength(0);
+
+      advance(1_000);
+      expect(timeouts).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("reference-counts concurrent approval tokens before resuming countdown", () => {
+    vi.useFakeTimers();
+    try {
+      let nowMs = 5_000_000;
+      const timeouts: WaitingBackgroundTimeoutSnapshot[] = [];
+      const watchdog = new WaitingBackgroundWatchdog({
+        idleTimeoutMs: 10 * 60_000,
+        onTimeout: (snapshot) => timeouts.push(snapshot),
+        now: () => nowMs,
+      });
+
+      const advance = (ms: number) => {
+        nowMs += ms;
+        vi.advanceTimersByTime(ms);
+      };
+
+      watchdog.observe({
+        type: "status.changed",
+        status: "waiting_background",
+      });
+      advance(4 * 60_000);
+
+      watchdog.pauseForHumanApproval("tok-a");
+      watchdog.pauseForHumanApproval("tok-b");
+      advance(15 * 60_000);
+      expect(timeouts).toHaveLength(0);
+
+      // Resolving only tok-a must keep the watchdog paused.
+      watchdog.resumeFromHumanApproval("tok-a");
+      expect(watchdog.pausedForHumanApproval).toBe(true);
+      advance(15 * 60_000);
+      expect(timeouts).toHaveLength(0);
+
+      // Resolving tok-b resumes the remaining 6m active budget.
+      watchdog.resumeFromHumanApproval("tok-b");
+      expect(watchdog.pausedForHumanApproval).toBe(false);
+      advance(5 * 60_000 + 59_000);
+      expect(timeouts).toHaveLength(0);
+
+      advance(1_000);
+      expect(timeouts).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("enforces the 24h safety wall-clock cap on orphaned human approval waits", () => {
+    vi.useFakeTimers();
+    try {
+      let nowMs = 10_000_000;
+      const timeouts: WaitingBackgroundTimeoutSnapshot[] = [];
+      const watchdog = new WaitingBackgroundWatchdog({
+        idleTimeoutMs: 15 * 60_000,
+        onTimeout: (snapshot) => timeouts.push(snapshot),
+        now: () => nowMs,
+      });
+
+      const advance = (ms: number) => {
+        nowMs += ms;
+        vi.advanceTimersByTime(ms);
+      };
+
+      watchdog.observe({
+        type: "status.changed",
+        status: "waiting_background",
+      });
+      advance(2 * 60_000);
+      watchdog.pauseForHumanApproval("orphaned-approval");
+
+      advance(23 * 60 * 60_000 + 59 * 60_000);
+      expect(timeouts).toHaveLength(0);
+
+      advance(60_000);
+      expect(timeouts).toHaveLength(1);
+      expect(timeouts[0]!.idleTimeoutMs).toBe(24 * 60 * 60_000);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("pauses on interaction and human-blocking review activities, but not automated stop_review", () => {
+    vi.useFakeTimers();
+    try {
+      let nowMs = 20_000_000;
+      const timeouts: WaitingBackgroundTimeoutSnapshot[] = [];
+      const watchdog = new WaitingBackgroundWatchdog({
+        idleTimeoutMs: 10 * 60_000,
+        onTimeout: (snapshot) => timeouts.push(snapshot),
+        now: () => nowMs,
+      });
+
+      const advance = (ms: number) => {
+        nowMs += ms;
+        vi.advanceTimersByTime(ms);
+      };
+
+      watchdog.observe({
+        type: "status.changed",
+        status: "waiting_background",
+      });
+      advance(4 * 60_000);
+
+      // Interaction activity pauses countdown.
+      watchdog.observe({
+        type: "activity.started",
+        activityId: "act-interaction-1",
+        kind: "interaction",
+        title: "Confirm deployment",
+      });
+      advance(20 * 60_000);
+      expect(timeouts).toHaveLength(0);
+
+      watchdog.observe({
+        type: "activity.finished",
+        activityId: "act-interaction-1",
+        outcome: "succeeded",
+      });
+      advance(2 * 60_000);
+      expect(timeouts).toHaveLength(0);
+
+      // Human-blocking review pauses countdown.
+      watchdog.observe({
+        type: "activity.started",
+        activityId: "act-review-1",
+        kind: "review",
+        title: "permission_review",
+      });
+      advance(20 * 60_000);
+      expect(timeouts).toHaveLength(0);
+
+      watchdog.observe({
+        type: "activity.finished",
+        activityId: "act-review-1",
+        outcome: "succeeded",
+      });
+
+      // Automated stop_review must NOT pause countdown.
+      watchdog.observe({
+        type: "activity.started",
+        activityId: "act-stop-review",
+        kind: "review",
+        title: "stop_review",
+      });
+      expect(watchdog.pausedForHumanApproval).toBe(false);
+      // stop_review reset active timer to 10m; advancing 10m fires timeout.
+      advance(10 * 60_000);
+      expect(timeouts).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("wires ExecutionSpec.onHumanApprovalWaitChange in RunLoop and cleans up on abort/completion", async () => {
+    const state = Object.assign(
+      new TestContextRuntimeState({
+        databasePath: ":memory:",
+        ref: ROOM_REF,
+      }),
+      { executionEpoch: () => "epoch-wd-approval" },
+    );
+    let capturedOnWaitChange: ExecutionSpec["onHumanApprovalWaitChange"];
+    const run = new ScriptedStreamRun();
+    const provider: AgentProvider = {
+      async createSession() {
+        return { threadId: "thread-approval" };
+      },
+      async resumeSession(session: RuntimeSession) {
+        return session;
+      },
+      async startRun(
+        _session: RuntimeSession,
+        _input,
+        spec: ExecutionSpec,
+      ): Promise<AgentRun> {
+        capturedOnWaitChange = spec.onHumanApprovalWaitChange;
+        return run;
+      },
+      async steer() {
+        return { turnId: "turn-1" };
+      },
+      async close() {
+        return;
+      },
+    };
+
+    const logger: AgentLogger = { log: () => undefined, child: () => logger };
+    const loop = new RunLoop({
+      logger,
+      executionContextRef: ROOM_REF,
+      provider,
+      runtimeName: "codex",
+      runtimeSession: { threadId: "thread-approval" },
+      state,
+      waitingBackgroundIdleTimeoutMs: 60,
+      prepareInput: (message) => message,
+      onRunEvent: (event) => {
+        const update = projectRunEventToRuntimeStatus(event);
+        return update ? [update] : [];
+      },
+    });
+
+    try {
+      const runId = state.enqueueTrustedTurn([makeMessage("Wait for human")]);
+      loop.start();
+      await vi.waitFor(() => {
+        expect(capturedOnWaitChange).toBeDefined();
+      });
+
+      run.push({ type: "run.started" });
+      run.push({ type: "status.changed", status: "waiting_background" });
+      capturedOnWaitChange?.({ token: "remote:human:op1:req1", waiting: true });
+
+      // Exceed idle timeout (60ms) while paused for human approval.
+      await new Promise((resolve) => setTimeout(resolve, 140));
+      expect(run.cancelReasons).toEqual([]);
+
+      // Resume approval and finish cleanly without spurious timeout.
+      capturedOnWaitChange?.({
+        token: "remote:human:op1:req1",
+        waiting: false,
+      });
+      run.push({
+        type: "message.delta",
+        messageId: "reply-approved",
+        delta: "Approved and completed.",
+      });
+      run.complete("Approved and completed.");
+
+      await vi.waitFor(() => {
+        expect(state.getLocalRun(runId)?.status).toBe("succeeded");
+      });
+      expect(run.cancelReasons).toEqual([]);
+    } finally {
+      await loop.drain({ cancelActive: true });
+      state.close();
+    }
+  });
+});

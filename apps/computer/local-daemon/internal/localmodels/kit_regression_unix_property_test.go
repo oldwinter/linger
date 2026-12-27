@@ -7,12 +7,14 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strconv"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
 	"pgregory.net/rapid"
 )
 
@@ -20,6 +22,7 @@ type propFakeUnixFileInfo struct {
 	name  string
 	mode  fs.FileMode
 	uid   uint32
+	gid   uint32
 	nlink uint64
 }
 
@@ -29,7 +32,7 @@ func (f propFakeUnixFileInfo) Mode() fs.FileMode  { return f.mode }
 func (f propFakeUnixFileInfo) ModTime() time.Time { return time.Unix(0, 0) }
 func (f propFakeUnixFileInfo) IsDir() bool        { return f.mode.IsDir() }
 func (f propFakeUnixFileInfo) Sys() any {
-	st := &syscall.Stat_t{Uid: f.uid}
+	st := &syscall.Stat_t{Uid: f.uid, Gid: f.gid}
 	reflect.ValueOf(&st.Nlink).Elem().SetUint(f.nlink)
 	return st
 }
@@ -69,17 +72,25 @@ func TestPropertyKitActiveUnix6ea5049d3NoFollowFIFOAndPermissions(t *testing.T) 
 
 	t.Run("CheckKitEntryPermissionsAndVerifyHardlinkWritable", func(t *testing.T) {
 		myUID := uint32(os.Getuid())
+		myGID := uint32(os.Getgid())
+		hostStrictUPG := runtime.GOOS == "linux" && privatefs.IsUserPrivateGroup(myUID, myGID)
 		rapid.Check(t, func(t *rapid.T) {
 			expectDir := rapid.Bool().Draw(t, "expectDir")
 			perm := fs.FileMode(rapid.Uint32Range(0, 0o777).Draw(t, "perm"))
+			special := rapid.SampledFrom([]fs.FileMode{0, os.ModeSetuid, os.ModeSetgid, os.ModeSticky}).Draw(t, "special")
 			foreignOwner := rapid.Bool().Draw(t, "foreignOwner")
+			otherGroup := rapid.Bool().Draw(t, "otherGroup")
 			nlink := rapid.Uint64Range(1, 4).Draw(t, "nlink")
 
 			uid := myUID
 			if foreignOwner {
 				uid = myUID + 1
 			}
-			mode := perm
+			gid := myGID
+			if otherGroup {
+				gid = myGID + 1
+			}
+			mode := perm | special
 			if expectDir {
 				mode |= fs.ModeDir
 			}
@@ -87,15 +98,17 @@ func TestPropertyKitActiveUnix6ea5049d3NoFollowFIFOAndPermissions(t *testing.T) 
 				name:  "entry",
 				mode:  mode,
 				uid:   uid,
+				gid:   gid,
 				nlink: nlink,
 			}
 			err := checkKitEntryPermissions(info, expectDir)
-			wantOK := !foreignOwner && (perm&0o022 == 0) && (expectDir || nlink == 1)
+			permAllowed := perm&0o002 == 0 && (perm&0o020 == 0 || (hostStrictUPG && !otherGroup && special == 0))
+			wantOK := !foreignOwner && permAllowed && (expectDir || nlink == 1)
 			if wantOK && err != nil {
-				t.Fatalf("expected checkKitEntryPermissions ok for dir=%v perm=%#o nlink=%d, got %v", expectDir, perm, nlink, err)
+				t.Fatalf("expected checkKitEntryPermissions ok for dir=%v perm=%#o special=%v otherGroup=%v nlink=%d, got %v", expectDir, perm, special, otherGroup, nlink, err)
 			}
 			if !wantOK && err == nil {
-				t.Fatalf("expected checkKitEntryPermissions error for dir=%v perm=%#o foreign=%v nlink=%d", expectDir, perm, foreignOwner, nlink)
+				t.Fatalf("expected checkKitEntryPermissions error for dir=%v perm=%#o special=%v foreign=%v otherGroup=%v nlink=%d", expectDir, perm, special, foreignOwner, otherGroup, nlink)
 			}
 		})
 
@@ -132,8 +145,8 @@ func TestPropertyKitActiveUnix6ea5049d3NoFollowFIFOAndPermissions(t *testing.T) 
 				t.Fatalf("chmodNoFollowOwned unexpectedly modified multi-hardlink file permissions")
 			}
 
-			// Single-link group/world-writable file must be rejected by verifyRelativeKitEntry,
-			// then accepted after chmodNoFollowOwned tightens it to 0o600.
+			// Single-link world-writable (or non-UPG group-writable) file must be rejected by
+			// verifyRelativeKitEntry, then accepted after chmodNoFollowOwned tightens it to 0o600.
 			writable := filepath.Join(kitDir, "w_"+id)
 			if err := os.WriteFile(writable, []byte("y"), 0o600); err != nil {
 				t.Fatalf("write writable: %v", err)
@@ -143,8 +156,20 @@ func TestPropertyKitActiveUnix6ea5049d3NoFollowFIFOAndPermissions(t *testing.T) 
 			if err := os.Chmod(writable, 0o600|badBit); err != nil {
 				t.Fatalf("chmod writable: %v", err)
 			}
-			if _, err := verifyRelativeKitEntry(kitDir, resolvedKit, "w_"+id, false); err == nil {
-				t.Fatalf("expected writable (%#o) kit entry to be rejected", 0o600|badBit)
+			wInfo, statErr := os.Lstat(writable)
+			if statErr != nil {
+				t.Fatalf("lstat writable: %v", statErr)
+			}
+			wantAllowed := privatefs.HasTrustedUnixWritePermissions(writable, wInfo)
+			if badBit&0o002 != 0 && wantAllowed {
+				t.Fatalf("world-writable mode %#o must never be trusted", 0o600|badBit)
+			}
+			_, verifyErr := verifyRelativeKitEntry(kitDir, resolvedKit, "w_"+id, false)
+			if wantAllowed && verifyErr != nil {
+				t.Fatalf("expected Linux UPG writable (%#o) kit entry to pass, got %v", 0o600|badBit, verifyErr)
+			}
+			if !wantAllowed && verifyErr == nil {
+				t.Fatalf("expected unsafe writable (%#o) kit entry to be rejected", 0o600|badBit)
 			}
 			if err := chmodNoFollowOwned(writable, 0o700, 0o600); err != nil {
 				t.Fatalf("chmodNoFollowOwned regular file failed: %v", err)

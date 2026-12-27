@@ -39,9 +39,12 @@ import {
 import { MdnsResponder } from "./companion/mdns.js";
 import {
   discoverAddresses,
+  isHostCompatibleWithListenerFamily,
   mergeManualVirtualNetHosts,
   normalizeCustomHost,
+  resolveListenerAddressFamily,
   type DiscoveredAddresses,
+  type ListenerAddressFamily,
 } from "./companion/network.js";
 import {
   PairingManager,
@@ -99,6 +102,7 @@ export interface MobileCompanionOptions {
   readonly mdnsFactory?: (log?: Logger) => MdnsResponder;
   readonly onBeforeShow?: () => void;
   readonly discoverAddresses?: () => DiscoveredAddresses;
+  readonly bindHost?: string;
   readonly stopTimeoutMs?: number;
 }
 
@@ -851,6 +855,7 @@ export class MobileCompanionModule implements Module {
     }
 
     const gatewayOptions: CompanionGatewayOptions = {
+      ...(this.#options.bindHost ? { bindHost: this.#options.bindHost } : {}),
       port: cfg.port,
       tls: cfg.tls,
       ...(this.#tlsMaterial && cfg.tls
@@ -1020,15 +1025,28 @@ export class MobileCompanionModule implements Module {
     };
   }
 
+  #listenerFamily(): ListenerAddressFamily {
+    return (
+      this.#gateway?.listenFamily?.() ??
+      resolveListenerAddressFamily(this.#options.bindHost)
+    );
+  }
+
   #reachableHost(
     cfg: MobileCompanionConfigState,
     addresses: DiscoveredAddresses,
   ): string | undefined {
-    return (
-      cfg.customHost ??
-      addresses.lan[0] ??
-      addresses.tailscale[0] ??
-      addresses.vpn?.[0]
+    const listenerFamily = this.#listenerFamily();
+    const candidates = [
+      ...(cfg.customHost ? [cfg.customHost] : []),
+      ...addresses.lan,
+      ...addresses.tailscale,
+      ...(addresses.vpn ?? []),
+    ];
+    return candidates.find(
+      (host) =>
+        Boolean(host) &&
+        isHostCompatibleWithListenerFamily(host, listenerFamily),
     );
   }
 
@@ -1039,6 +1057,7 @@ export class MobileCompanionModule implements Module {
   ): readonly string[] {
     const port = listenPort ?? cfg.port;
     const scheme = cfg.tls ? "https" : "http";
+    const listenerFamily = this.#listenerFamily();
     const hosts = [
       ...(cfg.customHost ? [cfg.customHost] : []),
       ...addresses.lan,
@@ -1048,7 +1067,13 @@ export class MobileCompanionModule implements Module {
     const seen = new Set<string>();
     const urls: string[] = [];
     for (const host of hosts) {
-      if (!host || seen.has(host)) continue;
+      if (
+        !host ||
+        seen.has(host) ||
+        !isHostCompatibleWithListenerFamily(host, listenerFamily)
+      ) {
+        continue;
+      }
       seen.add(host);
       urls.push(`${scheme}://${formatHostForUrl(host)}:${port}`);
     }
@@ -1085,10 +1110,12 @@ export class MobileCompanionModule implements Module {
     addresses: DiscoveredAddresses,
     host: string,
   ): string {
-    const tailscale =
-      addresses.tailscale[0] && addresses.tailscale[0] !== host
-        ? addresses.tailscale[0]
-        : undefined;
+    const listenerFamily = this.#listenerFamily();
+    const tailscale = addresses.tailscale.find(
+      (candidate) =>
+        candidate !== host &&
+        isHostCompatibleWithListenerFamily(candidate, listenerFamily),
+    );
     return buildPairingUri({
       host,
       port,

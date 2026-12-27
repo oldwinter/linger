@@ -725,6 +725,9 @@ func TestBraveQuotaAcrossFieldLines(t *testing.T) {
 }
 
 func TestListReportsTiersStatesAndLiveQuota(t *testing.T) {
+	t.Parallel()
+	const testQuotaTimeout = 60 * time.Millisecond
+	done := make(chan struct{})
 	fake := newFakeProviders(t, func(w http.ResponseWriter, r seen) {
 		switch r.path {
 		case "/firecrawl/v2/team/credit-usage":
@@ -733,14 +736,18 @@ func TestListReportsTiersStatesAndLiveQuota(t *testing.T) {
 			select {
 			case <-r.ctx.Done():
 				return
-			case <-time.After(quotaTimeout + 5*time.Second):
+			case <-done:
+				return
+			case <-time.After(testQuotaTimeout + 5*time.Second):
 			}
 			writeJSON(w, 200, `{}`)
 		default:
 			t.Errorf("unexpected %s", r.path)
 		}
 	})
+	t.Cleanup(func() { close(done) })
 	s, keys := newTestService(t, fake)
+	s.quotaTimeout = testQuotaTimeout
 	saveRaw(t, s, keys, Firecrawl, "provider-secret", "verified")
 	saveRaw(t, s, keys, Tavily, "provider-secret", "rejected")
 	saveRaw(t, s, keys, Brave, "provider-secret", "unverified")
@@ -765,7 +772,7 @@ func TestListReportsTiersStatesAndLiveQuota(t *testing.T) {
 	saveRaw(t, s, keys, Tavily, "provider-secret", "verified")
 	start := time.Now()
 	list, err = s.List(t.Context(), true)
-	if err != nil || time.Since(start) > quotaTimeout+2*time.Second {
+	if err != nil || time.Since(start) > testQuotaTimeout+2*time.Second {
 		t.Fatalf("List took %s, %v", time.Since(start), err)
 	}
 	for _, view := range list.Backends {

@@ -6,6 +6,7 @@ import (
 )
 
 func TestLiveBrowserResultIsDeliveredAsOk(t *testing.T) {
+	t.Parallel()
 	for _, data := range []string{
 		`{"content":[{"type":"text","text":"Opened https://www.google.com"}]}`,
 		`{"content":[{"type":"text","text":"BROWSER_BUSY: another task is using the user's Chrome"}],"isError":true}`,

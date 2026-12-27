@@ -14,6 +14,7 @@ import {
   Suspense,
   useContext,
   useEffect,
+  useRef,
   useState,
   type ReactNode,
 } from "react";
@@ -55,6 +56,19 @@ const LazyLocalModelCheckupModal = lazy(async () => ({
 }));
 
 const SIMPLE_IDLE_DEBOUNCE_MS = 2_500;
+let simpleIdleDebounceMsForTest: number | null = null;
+
+export function setSimpleIdleDebounceMsForTest(ms: number | null): void {
+  simpleIdleDebounceMsForTest = ms;
+}
+
+if (import.meta.env.MODE === "test") {
+  (globalThis as { [key: symbol]: Set<() => void> | undefined })[
+    Symbol.for("linger.test.resetRegistry")
+  ]?.add(() => {
+    simpleIdleDebounceMsForTest = null;
+  });
+}
 const BLOCKING_OVERLAY_SELECTOR =
   'dialog[open], [role="dialog"][aria-modal="true"], [role="menu"], [aria-busy="true"], [data-approval-pending]';
 
@@ -122,6 +136,7 @@ function SimpleModeCheckupNoticeConnected({
   const [openModalComputerId, setOpenModalComputerId] = useState<string | null>(
     null,
   );
+  const dismissInFlightRef = useRef(false);
 
   const summaryQuery = useQuery({
     ...tenantLocalHealthSummaryQueryOptions(client, tenantId),
@@ -149,7 +164,11 @@ function SimpleModeCheckupNoticeConnected({
       return;
     }
     let revealed = false;
-    let timer = window.setTimeout(checkIdle, SIMPLE_IDLE_DEBOUNCE_MS);
+    const delayMs =
+      import.meta.env.MODE === "test" && simpleIdleDebounceMsForTest !== null
+        ? simpleIdleDebounceMsForTest
+        : SIMPLE_IDLE_DEBOUNCE_MS;
+    let timer = window.setTimeout(checkIdle, delayMs);
     function checkIdle() {
       if (hasBlockingOverlayOrHiddenPage()) return;
       revealed = true;
@@ -158,7 +177,7 @@ function SimpleModeCheckupNoticeConnected({
     function postpone() {
       if (revealed) return;
       window.clearTimeout(timer);
-      timer = window.setTimeout(checkIdle, SIMPLE_IDLE_DEBOUNCE_MS);
+      timer = window.setTimeout(checkIdle, delayMs);
     }
     window.addEventListener("focus", postpone, true);
     window.addEventListener("keydown", postpone, true);
@@ -196,6 +215,9 @@ function SimpleModeCheckupNoticeConnected({
         },
       );
     },
+    onSettled: () => {
+      dismissInFlightRef.current = false;
+    },
     onSuccess: (_res, input) => {
       showToast({
         message:
@@ -213,10 +235,18 @@ function SimpleModeCheckupNoticeConnected({
   });
 
   function hideAndPersist(action: "dismiss" | "snooze") {
-    if (!target) return;
+    if (!target || dismissInFlightRef.current || dismissMutation.isPending) {
+      return;
+    }
+    dismissInFlightRef.current = true;
     setHiddenFingerprints((prev) => new Set(prev).add(targetKey));
     setIdleReady(false);
-    dismissMutation.mutate({ action, target });
+    try {
+      dismissMutation.mutate({ action, target });
+    } catch (error) {
+      dismissInFlightRef.current = false;
+      throw error;
+    }
   }
 
   const showStrip = eligible && idleReady && target !== null;

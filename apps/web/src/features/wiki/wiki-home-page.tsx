@@ -34,6 +34,7 @@ import { DesktopBarTitle } from "@/app/desktop-frame";
 import { Icon, type IconSvgElement } from "@/components/ui/icon";
 import { useTabIndicator } from "@/components/ui/tab-indicator";
 import { useExperimentalFeature } from "@/features/labs/use-labs";
+import { useInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
 import type {
   TeamHubDocument,
@@ -258,7 +259,16 @@ export function WikiHomePage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const refresh = usePersonalWikiRefresh(tenantId);
   const collections = useWikiCollectionPages(tenantId);
+  const isSimpleMode = useInterfaceMode()?.simple ?? false;
   const pendingProposalsCount = usePendingWikiProposalsCount(tenantId);
+  const headerPreviews = useMemo(
+    () => wikiPreviewPages(refresh.preview),
+    [refresh.preview],
+  );
+  const showEngineeringWikiTools =
+    !isSimpleMode ||
+    collections.entries("adrs", headerPreviews).length > 0 ||
+    collections.entries("runbooks", headerPreviews).length > 0;
   const explicitTab = searchParams.get("tab");
   const hasWikiContent =
     refresh.refreshing ||
@@ -358,7 +368,9 @@ export function WikiHomePage() {
                 tenantId={tenantId}
               />
               <WikiGraphQuickLink tenantId={tenantId} />
-              <WikiDevSourcesButton tenantId={tenantId} />
+              {showEngineeringWikiTools ? (
+                <WikiDevSourcesButton tenantId={tenantId} />
+              ) : null}
               <WikiPublicGardenButton tenantId={tenantId} />
               <WikiSurpriseButton tenantId={tenantId} />
             </div>
@@ -529,6 +541,7 @@ function WikiOverview({
   tenantId: string;
 }) {
   const { preview, refreshing } = refresh;
+  const isSimpleMode = useInterfaceMode()?.simple ?? false;
   const navigate = useNavigate();
   const collections = useWikiCollectionPages(tenantId);
   const display = useWikiDisplayState(tenantId);
@@ -1007,26 +1020,30 @@ function WikiOverview({
               title={t(m.companies)}
               to={`${base}/clients`}
             />
-            <EntryCard
-              {...card}
-              empty={status(m.noAdrs)}
-              entries={adrs}
-              kind="adrs"
-              onRefreshPage={requestPageRefresh}
-              refreshDisabled={refreshing || pageRefresh.isPending}
-              title={t(m.adrs)}
-              to={`${base}/adrs`}
-            />
-            <EntryCard
-              {...card}
-              empty={status(m.noRunbooks)}
-              entries={runbooks}
-              kind="runbooks"
-              onRefreshPage={requestPageRefresh}
-              refreshDisabled={refreshing || pageRefresh.isPending}
-              title={t(m.runbooks)}
-              to={`${base}/runbooks`}
-            />
+            {!isSimpleMode || adrs.length > 0 ? (
+              <EntryCard
+                {...card}
+                empty={status(m.noAdrs)}
+                entries={adrs}
+                kind="adrs"
+                onRefreshPage={requestPageRefresh}
+                refreshDisabled={refreshing || pageRefresh.isPending}
+                title={t(m.adrs)}
+                to={`${base}/adrs`}
+              />
+            ) : null}
+            {!isSimpleMode || runbooks.length > 0 ? (
+              <EntryCard
+                {...card}
+                empty={status(m.noRunbooks)}
+                entries={runbooks}
+                kind="runbooks"
+                onRefreshPage={requestPageRefresh}
+                refreshDisabled={refreshing || pageRefresh.isPending}
+                title={t(m.runbooks)}
+                to={`${base}/runbooks`}
+              />
+            ) : null}
             <EntryCard
               {...card}
               empty={status(m.noIdeas)}

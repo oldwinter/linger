@@ -39,12 +39,13 @@ type omlxStaticPrefixVariants struct {
 }
 
 type omlxStaticPrefixBundle struct {
-	Version                 int    `json:"version"`
-	Marker                  string `json:"marker"`
-	DefaultTier             string `json:"default_tier,omitempty"`
-	MinimalMaxContextTokens int    `json:"minimal_max_context_tokens,omitempty"`
-	CompactMaxContextTokens int    `json:"compact_max_context_tokens"`
-	Prefixes                struct {
+	Version                      int    `json:"version"`
+	Marker                       string `json:"marker"`
+	DefaultTier                  string `json:"default_tier,omitempty"`
+	MinimalMaxContextTokens      int    `json:"minimal_max_context_tokens,omitempty"`
+	LocalMinimalMaxContextTokens int    `json:"local_minimal_max_context_tokens,omitempty"`
+	CompactMaxContextTokens      int    `json:"compact_max_context_tokens"`
+	Prefixes                     struct {
 		Meta     omlxStaticPrefixVariants `json:"meta"`
 		AlterEgo omlxStaticPrefixVariants `json:"alter_ego"`
 	} `json:"prefixes"`
@@ -63,16 +64,44 @@ type omlxPrefixWarmupRunner struct {
 	ToolGuide            string
 	HostEnvironmentGuide string
 	TeamHubCLI           bool
+	WindowsGitBashPath   string
+	WindowsGitBashReport func() *bool
+	ContextViewsDir      string
+	DisableMicroPrefix   bool
+	PinnedSkills         *native.PinnedMinimalSkillsCache
 	TempBase             string
 	HTTPClient           *http.Client
 	Timeout              time.Duration
 	HostTotalMemoryBytes uint64
 	WarmupMCPServers     func(ctx context.Context) (json.RawMessage, func(), error)
 	RunWarmup            func(ctx context.Context, profile native.Profile, dir, instructionsFile, model string, mcpConfig json.RawMessage, opts ...native.PiOMLXWarmupOptions) error
+	goos                 string
+}
+
+func resolveOMLXWarmupEffort(target localmodels.PrefixWarmupTarget) string {
+	if len(target.Efforts) > 0 {
+		if resolved := localmodels.ResolveLocalDefaultEffort(target.Efforts, target.DefaultEffort); resolved != "" {
+			return resolved
+		}
+	}
+	effort := localmodels.CanonicalReasoningEffort(target.DefaultEffort)
+	switch effort {
+	case "none", "minimal", "low", "medium", "high", "xhigh", "max":
+		return effort
+	default:
+		return ""
+	}
 }
 
 func (r *omlxPrefixWarmupRunner) Warmup(ctx context.Context, target localmodels.PrefixWarmupTarget) (bool, error) {
-	if strings.TrimSpace(r.ManagedMCPExtension) == "" || strings.TrimSpace(target.PiModel) == "" {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if strings.TrimSpace(target.PiModel) == "" {
+		return true, nil
+	}
+	if strings.TrimSpace(r.ManagedMCPExtension) == "" {
+		r.PinnedSkills.Invalidate(target.PiModel)
 		return true, nil
 	}
 	if r.ContentURL == nil || r.PiInstallation == nil {
@@ -86,18 +115,57 @@ func (r *omlxPrefixWarmupRunner) Warmup(ctx context.Context, target localmodels.
 	if !ok || strings.TrimSpace(install.ExecutablePath) == "" {
 		return false, nil
 	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	// Reserve a generation without clearing any already-persisted pin so
+	// transient fetch failures before oMLX warm-up do not wipe a valid pin.
+	gen := r.PinnedSkills.Reserve(target.PiModel)
 
-	bundle, supported, err := r.staticPrefixes(ctx, contentURL)
+	activeGitBashPath := strings.TrimSpace(r.WindowsGitBashPath)
+	var queryGitBash *bool
+	if r.WindowsGitBashReport != nil {
+		report := r.WindowsGitBashReport()
+		if report == nil || !*report {
+			activeGitBashPath = ""
+		}
+		if report != nil {
+			enabled := *report && activeGitBashPath != ""
+			queryGitBash = &enabled
+		}
+	} else if activeGitBashPath != "" {
+		enabled := true
+		queryGitBash = &enabled
+	}
+	bundle, supported, err := r.staticPrefixes(ctx, contentURL, queryGitBash)
 	if err != nil {
 		return false, err
 	}
 	if !supported {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		r.PinnedSkills.ClearIfGen(target.PiModel, gen)
 		return true, nil
 	}
 
-	useMinimal := bundle.MinimalMaxContextTokens > 0 && target.ContextTokens > 0 &&
-		target.ContextTokens <= uint64(bundle.MinimalMaxContextTokens) &&
-		strings.TrimSpace(bundle.Prefixes.Meta.Minimal) != ""
+	poolBytes := target.PoolTotalBytes
+	if poolBytes == 0 {
+		poolBytes = r.HostTotalMemoryBytes
+	}
+	// On 24 GB Apple Silicon unified memory hosts, warm only linger-meta to
+	// seed the primary dialog SSD KV blocks without doubling warm-up memory or
+	// prefill latency.
+	constrained24GB := target.Pool == "unified" && (poolBytes == 0 || poolBytes <= localmodels.UnifiedMemory24GiBThresholdBytes)
+
+	minimalLimit := bundle.MinimalMaxContextTokens
+	if native.IsManagedLocalPiModel(target.PiModel) && bundle.LocalMinimalMaxContextTokens > 0 {
+		minimalLimit = bundle.LocalMinimalMaxContextTokens
+	}
+	useMinimal := minimalLimit > 0 && target.ContextTokens > 0 &&
+		target.ContextTokens <= uint64(minimalLimit) &&
+		strings.TrimSpace(bundle.Prefixes.Meta.Minimal) != "" &&
+		(constrained24GB || strings.TrimSpace(bundle.Prefixes.AlterEgo.Minimal) != "")
 	useCompact := strings.EqualFold(strings.TrimSpace(bundle.DefaultTier), "compact") ||
 		(target.ContextTokens > 0 && target.ContextTokens <= uint64(bundle.CompactMaxContextTokens))
 	metaPrefix := bundle.Prefixes.Meta.Full
@@ -114,7 +182,24 @@ func (r *omlxPrefixWarmupRunner) Warmup(ctx context.Context, target localmodels.
 		}
 	}
 
-	guides := lingercontext.PiDaemonStaticGuides(r.ServiceCommand, r.ToolGuide, r.HostEnvironmentGuide, true, true, r.TeamHubCLI, false)
+	var guides []string
+	if r.goos != "" {
+		guides = lingercontext.PiDaemonStaticGuidesForGOOS(r.goos, r.ServiceCommand, r.ToolGuide, r.HostEnvironmentGuide, true, true, r.TeamHubCLI, activeGitBashPath != "")
+	} else {
+		guides = lingercontext.PiDaemonStaticGuides(r.ServiceCommand, r.ToolGuide, r.HostEnvironmentGuide, true, true, r.TeamHubCLI, activeGitBashPath != "")
+	}
+	contextWindow := 0
+	if target.ContextTokens <= uint64(math.MaxInt) {
+		contextWindow = int(target.ContextTokens)
+	}
+	useMinimalSkills := useMinimal && native.UsesMinimalSkillIndexForModel(target.PiModel, "", contextWindow, r.DisableMicroPrefix)
+	var pinnedSkills []native.PiSkillEntry
+	if useMinimalSkills && strings.TrimSpace(r.ContextViewsDir) != "" {
+		pinnedSkills = native.DiscoverCommonMinimalSkills(r.ContextViewsDir)
+	}
+	if skillBlock := native.FormatPiMinimalSkillIndex(pinnedSkills); skillBlock != "" {
+		guides = append(guides, skillBlock)
+	}
 	if r.TempBase != "" {
 		if err := os.MkdirAll(r.TempBase, 0o700); err != nil {
 			return false, fmt.Errorf("create oMLX prefix warm-up temp root: %w", err)
@@ -125,6 +210,46 @@ func (r *omlxPrefixWarmupRunner) Warmup(ctx context.Context, target localmodels.
 		return false, fmt.Errorf("create oMLX prefix warm-up directory: %w", err)
 	}
 	defer os.RemoveAll(workDir)
+
+	entries := []struct {
+		name   string
+		prefix string
+	}{
+		{name: "linger-meta", prefix: metaPrefix},
+	}
+	if !constrained24GB {
+		entries = append(entries, struct {
+			name   string
+			prefix string
+		}{name: "linger-alter-ego", prefix: alterEgoPrefix})
+	}
+
+	type preparedEntry struct {
+		name             string
+		instructionsPath string
+	}
+	prepared := make([]preparedEntry, 0, len(entries))
+	for _, entry := range entries {
+		assembled := lingercontext.AssembleOMLXWarmupSystemPrompt(entry.prefix, guides)
+		if assembled == "" {
+			continue
+		}
+		instructionsPath := filepath.Join(workDir, entry.name+".md")
+		if err := os.WriteFile(instructionsPath, []byte(assembled), 0o600); err != nil {
+			return false, fmt.Errorf("write oMLX prefix warm-up instructions: %w", err)
+		}
+		prepared = append(prepared, preparedEntry{
+			name:             entry.name,
+			instructionsPath: instructionsPath,
+		})
+	}
+	if len(prepared) == 0 {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		r.PinnedSkills.ClearIfGen(target.PiModel, gen)
+		return true, nil
+	}
 
 	timeout := r.Timeout
 	if timeout <= 0 {
@@ -154,6 +279,7 @@ func (r *omlxPrefixWarmupRunner) Warmup(ctx context.Context, target localmodels.
 		Env:                 install.Environment,
 		Logger:              slog.Default(),
 		ManagedMCPExtension: r.ManagedMCPExtension,
+		WindowsGitBashPath:  activeGitBashPath,
 		LocalEngine:         localEngine,
 	}
 	run := r.RunWarmup
@@ -161,29 +287,17 @@ func (r *omlxPrefixWarmupRunner) Warmup(ctx context.Context, target localmodels.
 		run = native.WarmupPiOMLXPrefix
 	}
 
-	poolBytes := target.PoolTotalBytes
-	if poolBytes == 0 {
-		poolBytes = r.HostTotalMemoryBytes
+	if err := ctx.Err(); err != nil {
+		return false, err
 	}
-	// On 24 GB Apple Silicon unified memory hosts, warm only linger-meta to
-	// seed the primary dialog SSD KV blocks without doubling warm-up memory or
-	// prefill latency.
-	constrained24GB := target.Pool == "unified" && (poolBytes == 0 || poolBytes <= localmodels.UnifiedMemory24GiBThresholdBytes)
-	entries := []struct {
-		name   string
-		prefix string
-	}{
-		{name: "linger-meta", prefix: metaPrefix},
-	}
-	if !constrained24GB {
-		entries = append(entries, struct {
-			name   string
-			prefix string
-		}{name: "linger-alter-ego", prefix: alterEgoPrefix})
-	}
+	// Clear any prior cached pin right before warming oMLX prefixes so
+	// concurrent Runs cannot mix old pinned skills with new prefix state.
+	r.PinnedSkills.ClearIfGen(target.PiModel, gen)
 
 	baseOpts := native.PiOMLXWarmupOptions{
-		ContextWindow: int(min(target.ContextTokens, uint64(math.MaxInt))),
+		ContextWindow:      contextWindow,
+		DisableMicroPrefix: r.DisableMicroPrefix,
+		Effort:             resolveOMLXWarmupEffort(target),
 	}
 	// CD-10: Hybrid GDN models (Qwen3.5/Qwen3.6) have non-sliceable recurrent
 	// state. Two minimal divergent max_tokens=1 turns ("a" and "b", without
@@ -195,15 +309,7 @@ func (r *omlxPrefixWarmupRunner) Warmup(ctx context.Context, target localmodels.
 	if forkedGDN {
 		prompts = []string{"a", "b"}
 	}
-	for _, entry := range entries {
-		assembled := lingercontext.AssembleWarmupSystemPrompt(entry.prefix, guides)
-		if assembled == "" {
-			continue
-		}
-		instructionsPath := filepath.Join(workDir, entry.name+".md")
-		if err := os.WriteFile(instructionsPath, []byte(assembled), 0o600); err != nil {
-			return false, fmt.Errorf("write oMLX prefix warm-up instructions: %w", err)
-		}
+	for _, entry := range prepared {
 		for _, userPrompt := range prompts {
 			entryProfile := profile
 			entryProfile.TaskID = "prefix-warmup:" + entry.name
@@ -212,11 +318,18 @@ func (r *omlxPrefixWarmupRunner) Warmup(ctx context.Context, target localmodels.
 				entryProfile.TaskID += ":" + userPrompt
 				opts.Prompt = userPrompt
 			}
-			if err := run(warmupCtx, entryProfile, workDir, instructionsPath, target.PiModel, mcpConfig, opts); err != nil {
+			if err := run(warmupCtx, entryProfile, workDir, entry.instructionsPath, target.PiModel, mcpConfig, opts); err != nil {
 				return false, err
 			}
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if err := warmupCtx.Err(); err != nil {
+		return false, err
+	}
+	r.PinnedSkills.Commit(target.PiModel, gen, pinnedSkills)
 	return true, nil
 }
 
@@ -227,10 +340,18 @@ func (r *omlxPrefixWarmupRunner) httpClient() *http.Client {
 	return defaultOMLXPrefixFetchClient
 }
 
-func (r *omlxPrefixWarmupRunner) staticPrefixes(ctx context.Context, contentURL string) (omlxStaticPrefixBundle, bool, error) {
+func (r *omlxPrefixWarmupRunner) staticPrefixes(ctx context.Context, contentURL string, windowsGitBash *bool) (omlxStaticPrefixBundle, bool, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, defaultOMLXPrefixFetchTimeout)
 	defer cancel()
-	request, err := http.NewRequestWithContext(reqCtx, http.MethodGet, contentURL+"/static-prefixes/v1", nil)
+	endpoint := contentURL + "/static-prefixes/v1"
+	if windowsGitBash != nil {
+		if *windowsGitBash {
+			endpoint += "?windows_git_bash=1"
+		} else {
+			endpoint += "?windows_git_bash=0"
+		}
+	}
+	request, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return omlxStaticPrefixBundle{}, false, err
 	}

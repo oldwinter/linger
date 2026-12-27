@@ -16,6 +16,7 @@ import (
 )
 
 func TestIssue996HelpersUpdatePreservesCustomInstructionsAndDistinguishesOmitVsExplicitClear(t *testing.T) {
+	t.Parallel()
 	f, err := testutil.NewFakeServer(false)
 	if err != nil {
 		t.Fatal(err)
@@ -222,6 +223,7 @@ func TestIssue996HelpersUpdatePreservesCustomInstructionsAndDistinguishesOmitVsE
 }
 
 func TestIssue996ReuseCreateRunsConfirmedReminderAndSourceNoteIdempotentlyWithReceiptAndHostIsolation(t *testing.T) {
+	t.Parallel()
 	newReuseEnv := func(t *testing.T, idPrefix string) (
 		*testutil.FakeServer,
 		*httptest.Server,
@@ -553,6 +555,7 @@ func TestIssue996ReuseCreateRunsConfirmedReminderAndSourceNoteIdempotentlyWithRe
 }
 
 func TestIssue996RoutineCadenceContractValidationAndPayloads(t *testing.T) {
+	t.Parallel()
 	f, err := testutil.NewFakeServer(false)
 	if err != nil {
 		t.Fatal(err)

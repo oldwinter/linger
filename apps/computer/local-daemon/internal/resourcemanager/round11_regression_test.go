@@ -20,6 +20,7 @@ import (
 // IsPIDAlive(900)==true. BOTH terminate_tree and reap_orphans MUST hard-veto
 // 610 BEFORE regMatched can authorize signaling.
 func TestRound11LiveForeignDaemonPIDWithoutManagedVetoesRegMatched(t *testing.T) {
+	t.Parallel()
 	const (
 		daemonPID  = 500
 		foreignPID = 900
@@ -201,6 +202,7 @@ func TestRound11LiveForeignDaemonPIDWithoutManagedVetoesRegMatched(t *testing.T)
 //     unconditionally hard-veto both terminate_tree and reap_orphans even with
 //     stale registry A and empty activeOps.
 func TestRound11WhitespaceKeySpoofAndDuplicateTagConflictVetoResourceManager(t *testing.T) {
+	t.Parallel()
 	const (
 		daemonPID = 500
 		rootPID   = 601

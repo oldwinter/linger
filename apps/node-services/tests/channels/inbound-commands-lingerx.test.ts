@@ -414,6 +414,76 @@ describe("inbound command delivery", () => {
     await deliver("/stop", { externalId: "second" });
     expect(sendNotice).not.toHaveBeenCalled();
   });
+  it("falls back to Date.now() for out-of-range timestamps without silently dropping /stop or /status", async () => {
+    vi.useFakeTimers({ now });
+    const events: string[] = [];
+    const outOfRangeCases = [
+      { label: "nanosecond timestamp", ts: 1_735_200_000_000_000_000 },
+      { label: "microsecond timestamp", ts: 1_735_200_000_000_000 },
+      { label: "above ECMAScript Date max", ts: 8.64e15 + 1 },
+      { label: "below ECMAScript Date min", ts: -8.64e15 - 1 },
+    ];
+    for (const { label, ts } of outOfRangeCases) {
+      const harness = setup();
+      const logger = createJsonLogger({
+        service: "test",
+        write: (line) => {
+          const parsed = JSON.parse(line) as { event?: string };
+          if (parsed.event) events.push(parsed.event);
+        },
+      });
+      harness.runCommand.mockResolvedValue({
+        ok: true,
+        value: { runs: [{ ...active, stop_status: "cancel_requested" }] },
+      });
+
+      const saved = await handleInboundChannelMessage(
+        harness.runner,
+        harness.message("/stop", {
+          externalId: `stop-${label}`,
+          providerTimestampMs: ts,
+        }),
+        { ...harness.ctx, logger },
+      );
+      expect(saved, label).toBe(true);
+      expect(harness.runCommand, label).toHaveBeenCalledOnce();
+      const sentAt = harness.runCommand.mock.calls[0]![1].sent_at;
+      expect(sentAt, label).toBe(new Date(now).toISOString());
+      expect(sentAt, label).toMatch(
+        /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/,
+      );
+      expect(harness.sendNotice, label).toHaveBeenCalledWith(
+        expect.stringContaining("Stop requested for Linger"),
+      );
+    }
+
+    // Also verify /status when receivedAtMs itself is out of range (no providerTimestampMs)
+    // and that command arguments are constructed before persisting the dedupe cursor.
+    const statusHarness = setup();
+    const beforePersistIso = new Date(now).toISOString();
+    statusHarness.reportStatus.mockImplementationOnce(async () => {
+      vi.advanceTimersByTime(5_000);
+      return true;
+    });
+    statusHarness.runCommand.mockResolvedValue({
+      ok: true,
+      value: { runs: [active] },
+    });
+    expect(
+      await statusHarness.deliver("/status", {
+        externalId: "status-oob-received",
+        receivedAtMs: 1_735_200_000_000_000_000,
+      }),
+    ).toBe(true);
+    expect(statusHarness.runCommand).toHaveBeenCalledOnce();
+    expect(statusHarness.runCommand.mock.calls[0]![1].sent_at).toBe(
+      beforePersistIso,
+    );
+    expect(statusHarness.sendNotice).toHaveBeenCalledWith(
+      expect.stringContaining("Linger · running"),
+    );
+    expect(events).not.toContain("channels.run_command_failed");
+  });
   it("contains transport errors and continues processing later inbound messages", async () => {
     const { deliver, runCommand, sendNotice, ingestInbound } = setup();
     runCommand.mockRejectedValueOnce(new Error("private detail"));

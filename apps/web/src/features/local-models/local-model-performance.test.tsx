@@ -157,6 +157,19 @@ describe("matchStaticMetricsForModel", () => {
     expect(match(legacy, byPi, byCatalog)).toBe(byCatalog);
     expect(match(legacy, byPi, SAMPLE_METRICS)).toBe(SAMPLE_METRICS);
   });
+
+  it("returns undefined without throwing when static-metrics returns Go nil-slice models: null", () => {
+    expect(
+      matchStaticMetricsForModel(SAMPLE_MODEL, {
+        available: true,
+        captured_at: "2026-12-22T09:00:00Z",
+        computer_id: "computer_1",
+        models: null as unknown as LocalModelStaticMetrics[],
+        online: true,
+        viewer_is_owner: true,
+      }),
+    ).toBeUndefined();
+  });
 });
 
 describe("LocalModelPerformanceSection", () => {
@@ -373,6 +386,32 @@ describe("LocalModelPerformanceSection", () => {
       screen.getByText("No recent local requests yet"),
     ).toBeInTheDocument();
     expect(container.querySelector("[data-performance-grid='2x2']")).toBeNull();
+  });
+
+  it("renders gracefully when sparkline point arrays are Go nil-slices or agents have null actor", () => {
+    const nullActorAgent = {
+      ...SAMPLE_AGENT,
+      actor: null,
+    } as unknown as TeamHubTenantAgent;
+    const { container } = render(
+      <LocalModelPerformanceSection
+        agents={[nullActorAgent]}
+        metrics={
+          {
+            ...SAMPLE_METRICS,
+            decode_points: null,
+            prefill_points: null,
+            ttft_points: null,
+          } as unknown as LocalModelStaticMetrics
+        }
+      />,
+    );
+    expect(
+      container.querySelector("[data-performance-grid='2x2']"),
+    ).not.toBeNull();
+    expect(
+      container.querySelectorAll("[data-sparkline-empty-axis]"),
+    ).toHaveLength(3);
   });
 
   it("supports zh-CN translations", async () => {

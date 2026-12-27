@@ -95,6 +95,7 @@ func (b *propFullPluggableBackend) IsModelPinned(modelID string) bool {
 
 // Regression property test for commit 499eec1fe (bug class: library-pluggable-load-and-pinned-exemption).
 func TestPropertyLibrary499eec1fePluggableLoadAndPinnedExemption(t *testing.T) {
+	t.Parallel()
 	jobDir := t.TempDir()
 	rapid.Check(t, func(t *rapid.T) {
 		nModels := rapid.IntRange(1, 6).Draw(t, "nModels")
@@ -425,6 +426,7 @@ func (m *propPublishMachine) Check(t *rapid.T) {
 
 // Regression property test for commit c6e754f81 (bug class: localmodels-publish-lock-ordering-and-throttle).
 func TestPropertyLibraryC6e754f81PublishLockOrderingAndThrottle(t *testing.T) {
+	t.Parallel()
 	jobDir := t.TempDir()
 
 	t.Run("StateMachinePublishLockOrderingAndThrottle", func(t *testing.T) {
@@ -519,6 +521,7 @@ func TestPropertyLibraryC6e754f81PublishLockOrderingAndThrottle(t *testing.T) {
 
 // Regression property test for commit 1b268196a (bug class: localmodels-source-overlay-byor-runtime-support).
 func TestPropertySource1b268196aOverlayBYORRuntimeSupport(t *testing.T) {
+	t.Parallel()
 	supportedRuntimes := []string{"claude", "codex", "pi", "antigravity", "gemini", "cursor", "opencode", "hermes", "dsh"}
 	supportedModes := []string{"local", "subscription", "byok"}
 
@@ -685,6 +688,7 @@ func TestPropertySource1b268196aOverlayBYORRuntimeSupport(t *testing.T) {
 
 // Regression property test for commit 6ea5049d3 (bug class: go-loopback-http-url-validation).
 func TestPropertyLibraryHealth6ea5049d3LoopbackHTTPURLValidation(t *testing.T) {
+	t.Parallel()
 	rapid.Check(t, func(t *rapid.T) {
 		requirePort := rapid.Bool().Draw(t, "requirePort")
 
@@ -739,6 +743,7 @@ func TestPropertyLibraryHealth6ea5049d3LoopbackHTTPURLValidation(t *testing.T) {
 
 // Regression property test for commit 6ea5049d3 (bug class: go-installer-lock-path-hardening).
 func TestPropertyInstallerLock6ea5049d3PathHardening(t *testing.T) {
+	t.Parallel()
 	baseDir := t.TempDir()
 	nonDirFile := filepath.Join(baseDir, "regular-parent")
 	if err := os.WriteFile(nonDirFile, []byte("x"), 0o600); err != nil {
@@ -794,6 +799,7 @@ func TestPropertyInstallerLock6ea5049d3PathHardening(t *testing.T) {
 
 // Regression property test for commit 87bc233a7 (bug class: installer-lock-path-normalization).
 func TestPropertyInstallerLock87bc233a7PathNormalization(t *testing.T) {
+	t.Parallel()
 	rapid.Check(t, func(t *rapid.T) {
 		if got := installerLockPath(nil); got != "" {
 			t.Fatalf("installerLockPath(nil)=%q want empty", got)
@@ -834,6 +840,7 @@ func TestPropertyInstallerLock87bc233a7PathNormalization(t *testing.T) {
 
 // Regression property test for commit 87bc233a7 (bug class: installer-lock-untrusted-file-and-cancel).
 func TestPropertyInstallerLock87bc233a7UntrustedFileAndCancel(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	safeParent := filepath.Join(root, "safe")
 	if err := os.MkdirAll(safeParent, 0o700); err != nil {
@@ -955,6 +962,7 @@ func TestPropertyInstallerLock87bc233a7UntrustedFileAndCancel(t *testing.T) {
 
 // Regression property test for commit 6ea5049d3 (bug class: go-tool-handle-atomic-origin-preservation).
 func TestPropertyToolHandle6ea5049d3AtomicOriginPreservation(t *testing.T) {
+	t.Parallel()
 	origins := []KitOrigin{"", KitOriginBundled, KitOriginActive, KitOriginDev}
 
 	t.Run("SequentialOriginAndGenerationInvariants", func(t *testing.T) {
@@ -1068,6 +1076,7 @@ func (f propRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { 
 
 // Regression property test for commit 6ea5049d3 (bug class: go-speech-runtime-and-response-bounds).
 func TestPropertySpeech6ea5049d3RuntimeAndResponseBounds(t *testing.T) {
+	t.Parallel()
 	tmpDir := t.TempDir()
 	keyPath := filepath.Join(tmpDir, "speech.key")
 	if err := os.WriteFile(keyPath, []byte("speech-secret-token\n"), 0o600); err != nil {
@@ -1183,6 +1192,7 @@ func TestPropertySpeech6ea5049d3RuntimeAndResponseBounds(t *testing.T) {
 
 // Regression property test for commit 6ea5049d3 (bug class: go-tts-runtime-redirect-and-duration-header-hardening).
 func TestPropertyTts6ea5049d3RuntimeRedirectAndDurationHeader(t *testing.T) {
+	t.Parallel()
 	tmpDir := t.TempDir()
 	keyPath := filepath.Join(tmpDir, "tts.key")
 	if err := os.WriteFile(keyPath, []byte("tts-secret-token\n"), 0o600); err != nil {

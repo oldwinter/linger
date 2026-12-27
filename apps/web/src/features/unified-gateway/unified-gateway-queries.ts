@@ -39,7 +39,8 @@ export function unifiedGatewayModelsQueryOptions() {
     queryFn: async () => {
       const api = desktopUnifiedGateway();
       if (!api) return [];
-      return api.listModels();
+      const models = await api.listModels();
+      return Array.isArray(models) ? models : [];
     },
     refetchInterval: () => {
       if (typeof document !== "undefined" && document.hidden) return false;

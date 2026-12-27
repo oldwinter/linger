@@ -37,7 +37,10 @@ func TestDSHForwardCompatGatesHelloDiagnosticsRegistrationsAndUsage(t *testing.T
 		t.Fatalf("filterGatewayRuntimes(allowDSH=true) = %v, want [codex dsh]", got)
 	}
 
-	filteredDiags, changed := filterGatewayDiagnosticsJSON(rawDiags, true, true, true, true, true, false)
+	legacy := diagnosticGates{dynamicEfforts: true, availableVersion: true, byokConcurrency: true, runtimeIdentity: true, runtimeHealth: true}
+	current := legacy
+	current.dshRuntime = true
+	filteredDiags, changed := filterGatewayDiagnosticsJSON(rawDiags, legacy)
 	if !changed {
 		t.Fatal("expected filterGatewayDiagnosticsJSON(allowDSH=false) to report changed=true")
 	}
@@ -49,7 +52,7 @@ func TestDSHForwardCompatGatesHelloDiagnosticsRegistrationsAndUsage(t *testing.T
 		t.Fatalf("expected only codex diagnostic before dsh_runtime welcome, got %+v", decoded)
 	}
 
-	allowedDiags, changedAllowed := filterGatewayDiagnosticsJSON(rawDiags, true, true, true, true, true, true)
+	allowedDiags, changedAllowed := filterGatewayDiagnosticsJSON(rawDiags, current)
 	if changedAllowed {
 		t.Fatal("expected filterGatewayDiagnosticsJSON(allowDSH=true) to leave diagnostics unchanged")
 	}
@@ -64,11 +67,11 @@ func TestDSHForwardCompatGatesHelloDiagnosticsRegistrationsAndUsage(t *testing.T
 		{TenantID: "t-1", ProviderType: "codex"},
 		{TenantID: "t-1", ProviderType: "dsh"},
 	}
-	filteredObs := filterGatewayRegistrationObservations(obs, true, true, true, true, true, false)
+	filteredObs := filterGatewayRegistrationObservations(obs, legacy)
 	if len(filteredObs) != 1 || filteredObs[0].ProviderType != "codex" {
 		t.Fatalf("expected dsh registration observation stripped when allowDSH=false, got %+v", filteredObs)
 	}
-	allowedObs := filterGatewayRegistrationObservations(obs, true, true, true, true, true, true)
+	allowedObs := filterGatewayRegistrationObservations(obs, current)
 	if len(allowedObs) != 2 {
 		t.Fatalf("expected dsh registration observation kept when allowDSH=true, got %+v", allowedObs)
 	}
@@ -148,7 +151,7 @@ func TestDSHForwardCompatOnlyDSHActiveOpsReplayAndModelSource(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	filteredOnlyDSH, changed := filterGatewayDiagnosticsJSON(onlyDSH, true, true, true, true, true, false)
+	filteredOnlyDSH, changed := filterGatewayDiagnosticsJSON(onlyDSH, diagnosticGates{dynamicEfforts: true, availableVersion: true, byokConcurrency: true, runtimeIdentity: true, runtimeHealth: true})
 	if !changed || len(filteredOnlyDSH) != 0 {
 		t.Fatalf("expected DSH-only diagnostics stripped to nil when allowDSH=false, got changed=%v raw=%s", changed, string(filteredOnlyDSH))
 	}

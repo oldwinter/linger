@@ -252,7 +252,9 @@ export function rankFindings(
   if (!Array.isArray(findings) || findings.length === 0) return [];
   const safeFindings: readonly LocalHealthFinding[] = findings;
   return [...safeFindings]
-    .filter((item) => !item.dismissed)
+    .filter(
+      (item): item is LocalHealthFinding => Boolean(item) && !item.dismissed,
+    )
     .sort((a, b) => {
       if (a.applied !== b.applied) return a.applied ? 1 : -1;
       if (a.severity !== b.severity) return a.severity === "critical" ? -1 : 1;
@@ -433,11 +435,16 @@ export function findRollbackableSnapshot(
   const safeSnapshots: readonly LocalHealthTuningSnapshot[] = snapshots;
   if (preferredSnapshotId) {
     const exact = safeSnapshots.find(
-      (item) => item.snapshot_id === preferredSnapshotId && item.can_rollback,
+      (item) =>
+        Boolean(item) &&
+        item.snapshot_id === preferredSnapshotId &&
+        item.can_rollback,
     );
     if (exact) return exact;
   }
-  return safeSnapshots.find((item) => item.can_rollback) ?? null;
+  return (
+    safeSnapshots.find((item) => Boolean(item) && item.can_rollback) ?? null
+  );
 }
 
 export function projectSimpleCheckup(
@@ -1259,7 +1266,12 @@ export function remainingVerificationHours(
   verification: LocalHealthVerification,
   nowMs: number = Date.now(),
 ): number {
-  const remainingMs = Math.max(0, verification.eval_target_end_ms - nowMs);
+  const targetEndMs =
+    typeof verification.eval_target_end_ms === "number" &&
+    Number.isFinite(verification.eval_target_end_ms)
+      ? verification.eval_target_end_ms
+      : nowMs;
+  const remainingMs = Math.max(0, targetEndMs - nowMs);
   return Math.max(1, Math.ceil(remainingMs / 3_600_000));
 }
 

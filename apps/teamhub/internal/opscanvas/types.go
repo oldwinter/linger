@@ -305,6 +305,7 @@ type Snapshot struct {
 	Conflicts    []Conflict    `json:"conflicts"`
 	QueueRules   []QueueRule   `json:"queueRules"`
 	HandoffWires []HandoffWire `json:"handoffWires"`
+	Zones        []ProjectZone `json:"zones"`
 	Layout       Layout        `json:"layout"`
 }
 
@@ -443,6 +444,7 @@ type AutomationRecord struct {
 	ID               string
 	Name             string
 	RoomID           string
+	OwnerAccountID   string
 	Enabled          bool
 	CadenceKind      string
 	WaitEventSource  string

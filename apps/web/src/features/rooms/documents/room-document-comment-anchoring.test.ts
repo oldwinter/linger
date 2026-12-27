@@ -2,6 +2,8 @@
 import { act, renderHook } from "@testing-library/react";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 
+import { createMediaQueryList } from "@/test/global-properties";
+
 import {
   focusedCardScrollDelta,
   stackAnchoredComments,
@@ -174,10 +176,9 @@ describe("draft to posted comment positioning", () => {
 
 describe("resizing anchored comments", () => {
   function mountThread() {
-    const media = vi.spyOn(window, "matchMedia").mockReturnValue({
-      ...window.matchMedia("(min-width: 1024px)"),
-      matches: true,
-    });
+    const media = vi
+      .spyOn(window, "matchMedia")
+      .mockReturnValue(createMediaQueryList("(min-width: 1024px)", true));
     const documentPane = scrollingPane(2400);
     documentPane.dataset.documentScrollLayout = "true";
     documentPane.scrollTop = 1750;

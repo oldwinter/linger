@@ -42,6 +42,7 @@ import {
   agentRuntimeUpdate,
   type LocalComputer,
 } from "../../members/agent-move-target";
+import { rememberConfirmedAgentRuntimeTransition } from "../../members/model-reasoning-effort-memory";
 import { isCoarseOrNoHoverDevice } from "../../members/model-picker-ux-lingerx/model-detail-positioning";
 import {
   reasoningEffortLabel,
@@ -985,6 +986,12 @@ export function ThinkingEffortPopover({
       });
 
       if (lockScopeKey) bumpModelSwitchEpoch(lockScopeKey);
+      rememberConfirmedAgentRuntimeTransition({
+        computers: computers.data?.items,
+        previousRegistration: registration,
+        tenantId,
+        updated,
+      });
       onUpdated?.(updated);
 
       if (
@@ -1057,7 +1064,7 @@ export function ThinkingEffortPopover({
         className={
           isCapsuleSegment
             ? cn(
-                "inline-flex h-full shrink-0 cursor-pointer items-center gap-1 rounded-r-full py-0 pr-2 pl-1 text-[12px] font-medium leading-none text-app-muted transition-[background-color,color] duration-150 hover:bg-[var(--composer-action-hover)] hover:text-app-ink focus-visible:outline-2 focus-visible:outline-app-ink motion-reduce:transition-none",
+                "inline-flex h-full shrink-0 cursor-pointer items-center gap-1 rounded-r-full py-0 pr-2 pl-1 text-[12px] font-medium leading-none text-app-muted transition-colors duration-150 hover:bg-[var(--composer-action-hover)] hover:text-app-ink focus-visible:outline-2 focus-visible:outline-app-ink motion-reduce:transition-none",
                 isOpen && "bg-[var(--composer-action-hover)] text-app-ink",
                 (errorMessage || workspaceGrantInvalid) && "text-app-danger",
               )

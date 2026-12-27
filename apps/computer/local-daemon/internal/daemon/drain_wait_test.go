@@ -76,6 +76,7 @@ func (b cancellableDrainBackend) Start(ctx context.Context, _ string, _ native.R
 }
 
 func TestDrainAndWaitDeliversStructuredStopReasonAndWaitsForAck(t *testing.T) {
+	t.Parallel()
 	device, err := transport.GenerateIdentity()
 	if err != nil {
 		t.Fatal(err)
@@ -147,6 +148,7 @@ func TestDrainAndWaitDeliversStructuredStopReasonAndWaitsForAck(t *testing.T) {
 }
 
 func TestDrainWithUpdateInstallRejectsNewStartsAsRetryableNotAdmitted(t *testing.T) {
+	t.Parallel()
 	device, err := transport.GenerateIdentity()
 	if err != nil {
 		t.Fatal(err)
@@ -244,6 +246,7 @@ func TestDrainWithUpdateInstallRejectsNewStartsAsRetryableNotAdmitted(t *testing
 }
 
 func TestBeginEndUpdateDrainPublishesImmediateHeartbeatAndPreservesActiveOps(t *testing.T) {
+	t.Parallel()
 	device, err := transport.GenerateIdentity()
 	if err != nil {
 		t.Fatal(err)
@@ -366,6 +369,7 @@ func TestBeginEndUpdateDrainPublishesImmediateHeartbeatAndPreservesActiveOps(t *
 }
 
 func TestBeginUpdateDrainWithSnapshotReturnsAtomicLiveCountsUnderAdmissionLock(t *testing.T) {
+	t.Parallel()
 	device, err := transport.GenerateIdentity()
 	if err != nil {
 		t.Fatal(err)

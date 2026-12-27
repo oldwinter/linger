@@ -40,6 +40,7 @@ func signLinear(secret string, body []byte) http.Header {
 }
 
 func TestVerifySignatureSlack(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1_750_000_000, 0).UTC()
 	secret := "slack_test_" + "signing_key_123456"
 	body := []byte(`{"type":"event_callback","event_id":"Ev01","event":{"type":"app_mention"}}`)
@@ -78,6 +79,7 @@ func TestVerifySignatureSlack(t *testing.T) {
 }
 
 func TestVerifySignatureGitHub(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1_750_000_000, 0).UTC()
 	secret := "github_test_" + "webhook_key_123456"
 	body := []byte(`{"action":"created","issue":{"number":42}}`)
@@ -100,6 +102,7 @@ func TestVerifySignatureGitHub(t *testing.T) {
 }
 
 func TestVerifySignatureLinear(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1_750_000_000, 0).UTC()
 	secret := "linear_test_" + "webhook_key_123456"
 	freshBody := []byte(fmt.Sprintf(`{"type":"Comment","action":"create","webhookTimestamp":%d}`, now.UnixMilli()))
@@ -163,6 +166,7 @@ func TestVerifySignatureLinear(t *testing.T) {
 }
 
 func TestHostTokenDerivationAndIsolation(t *testing.T) {
+	t.Parallel()
 	key := []byte("0123456789abcdef0123456789abcdef")
 	tokA := DeriveHostToken(key, "host_alpha")
 	tokB := DeriveHostToken(key, "host_beta")

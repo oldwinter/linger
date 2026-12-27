@@ -2,18 +2,26 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
-import { expect, it, vi } from "vitest";
+import { afterAll, beforeAll, expect, it, vi } from "vitest";
 
-import {
-  getMemoryEntry,
-  listMemoryEntries,
-} from "../../src/memory/memory-browser.js";
+let getMemoryEntry: typeof import("../../src/memory/memory-browser.js").getMemoryEntry;
+let listMemoryEntries: typeof import("../../src/memory/memory-browser.js").listMemoryEntries;
 
-vi.mock("../../src/memory/collector.js", () => ({
-  loadWikiGraphSubjectsForActor: async () => [
-    { tenantId: "tenant_1", agentManagementId: "agent_alice" },
-  ],
-}));
+beforeAll(async () => {
+  vi.resetModules();
+  vi.doMock("../../src/memory/collector.js", () => ({
+    loadWikiGraphSubjectsForActor: async () => [
+      { tenantId: "tenant_1", agentManagementId: "agent_alice" },
+    ],
+  }));
+  ({ getMemoryEntry, listMemoryEntries } =
+    await import("../../src/memory/memory-browser.js"));
+});
+
+afterAll(() => {
+  vi.doUnmock("../../src/memory/collector.js");
+  vi.resetModules();
+});
 
 it("lists and reads reports beside a file with malformed metadata", async () => {
   const dataRoot = await fs.mkdtemp(path.join(os.tmpdir(), "memory-browser-"));

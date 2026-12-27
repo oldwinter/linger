@@ -209,4 +209,31 @@ describe("computeCompanionReachableUrls property invariants [57ad26e46]", () => 
       { numRuns: 50 },
     );
   });
+
+  it("handles null or partial addresses/devices/config gracefully without throwing (#2525)", () => {
+    const nullAddresses = {
+      ...makeCompanionState(),
+      addresses: null,
+      devices: null,
+      reachableUrls: null,
+    } as unknown as DesktopMobileCompanionState;
+    expect(computeCompanionReachableUrls(nullAddresses)).toEqual([]);
+
+    const partialNested = {
+      ...makeCompanionState({
+        config: { customHost: "mac.tailnet.ts.net", port: 48210, tls: true },
+      }),
+      addresses: {
+        lan: null,
+        tailscale: undefined,
+        vpn: null,
+        dns: ["win.tailnet.ts.net"],
+      },
+      reachableUrls: undefined,
+    } as unknown as DesktopMobileCompanionState;
+    expect(computeCompanionReachableUrls(partialNested)).toEqual([
+      "https://mac.tailnet.ts.net:48210",
+      "https://win.tailnet.ts.net:48210",
+    ]);
+  });
 });

@@ -519,6 +519,13 @@ export class RunnerGateway
     return this.#connections.awaitLocalComputerReconnect(computerId, signal);
   }
 
+  async awaitInitialRuntimeDiagnostics(
+    computerId: string,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    return this.#connections.awaitInitialRuntimeDiagnostics(computerId, signal);
+  }
+
   isLocalComputerExecutionReady(computerId: string): boolean {
     return this.#connections.isLocalComputerExecutionReady(computerId);
   }

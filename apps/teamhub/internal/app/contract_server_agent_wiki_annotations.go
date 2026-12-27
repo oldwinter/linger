@@ -2,14 +2,11 @@ package app
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"strings"
-	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/document"
@@ -117,13 +114,18 @@ func (a *App) updateAgentWikiAnnotation(c *gin.Context) {
 		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "annotation_id is required")
 		return
 	}
+	expectedVersion, ok := a.parseOptionalExpectedStateVersion(c, req.ExpectedStateVersion)
+	if !ok {
+		return
+	}
 	if req.Kind == nil && req.TargetSection == nil && req.Content == nil {
 		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Specify at least one field to update (kind, target_section, or content)")
 		return
 	}
 	input := document.UpdateWikiPageAnnotationInput{
-		TargetSection: req.TargetSection,
-		Content:       req.Content,
+		TargetSection:        req.TargetSection,
+		Content:              req.Content,
+		ExpectedStateVersion: expectedVersion,
 	}
 	if req.Kind != nil {
 		kind := document.WikiPageAnnotationKind(*req.Kind)
@@ -133,8 +135,64 @@ func (a *App) updateAgentWikiAnnotation(c *gin.Context) {
 		}
 		input.Kind = &kind
 	}
+	normalizedInput, err := document.NormalizeUpdateWikiPageAnnotationInput(input)
+	if a.writeAgentWikiPersonalError(c, "validate agent Personal Wiki annotation update", err) {
+		return
+	}
 	svc, ok := a.requireWikiPersonalService(c)
 	if !ok {
+		return
+	}
+	if derefBool(req.DryRun) {
+		existing, err := svc.GetWikiPageAnnotation(c.Request.Context(), ownerAccountID, auth.TenantID, annotationID)
+		if a.writeAgentWikiPersonalError(c, "inspect agent Personal Wiki annotation", err) {
+			return
+		}
+		currentVersion := wikiAnnotationStateVersion(existing)
+		if !a.verifyAgentExpectedStateVersion(c, expectedVersion, currentVersion, "Personal Wiki annotation") {
+			return
+		}
+		changes := make([]teamhubagentapi.AgentDryRunDiffChange, 0, 3)
+		changed := false
+		nextKind := existing.Kind
+		if normalizedInput.Kind != nil {
+			nextKind = *normalizedInput.Kind
+			if nextKind != existing.Kind {
+				changed = true
+			}
+			changes = append(changes, dryRunDiffChange("kind", string(existing.Kind), string(nextKind)))
+		}
+		if normalizedInput.TargetSection != nil {
+			if *normalizedInput.TargetSection != existing.TargetSection {
+				changed = true
+			}
+			changes = append(changes, dryRunDiffChange("target_section", existing.TargetSection, *normalizedInput.TargetSection))
+		}
+		if normalizedInput.Content != nil {
+			if *normalizedInput.Content != existing.Content {
+				changed = true
+			}
+			changes = append(changes, dryRunDiffChange("content", truncateRunesStr(SanitizeAgentSensitiveText(existing.Content), 160), truncateRunesStr(SanitizeAgentSensitiveText(*normalizedInput.Content), 160)))
+		}
+		affectedCount := 0
+		riskFlags := []teamhubagentapi.AgentDryRunRiskFlag{}
+		if changed {
+			affectedCount = 1
+			riskFlags = append(riskFlags, teamhubagentapi.AgentDryRunRiskFlagMetadataChange)
+		}
+		a.writeAgentDryRunPlan(c, auth, agentDryRunPlanSpec{
+			Action:               "wiki_annotations_update",
+			AffectedCount:        affectedCount,
+			ExpectedStateVersion: currentVersion,
+			RiskFlags:            riskFlags,
+			ResourceType:         "wiki_annotation",
+			TargetID:             existing.ID,
+			TargetName:           existing.PageKey,
+			StateBefore:          string(existing.Kind),
+			StateAfter:           string(nextKind),
+			Summary:              fmt.Sprintf("Update %s annotation %s on Wiki page %q", existing.Kind, existing.ID, existing.PageKey),
+			Changes:              changes,
+		})
 		return
 	}
 	updated, err := svc.UpdateWikiPageAnnotation(
@@ -142,7 +200,7 @@ func (a *App) updateAgentWikiAnnotation(c *gin.Context) {
 		ownerAccountID,
 		auth.TenantID,
 		annotationID,
-		input,
+		normalizedInput,
 	)
 	if a.writeAgentWikiPersonalError(c, "update agent Personal Wiki annotation", err) {
 		return
@@ -165,12 +223,47 @@ func (a *App) deleteAgentWikiAnnotation(c *gin.Context) {
 		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Explicit annotation_id is required to delete an annotation")
 		return
 	}
+	expectedVersion, ok := a.parseOptionalExpectedStateVersion(c, req.ExpectedStateVersion)
+	if !ok {
+		return
+	}
 	svc, ok := a.requireWikiPersonalService(c)
 	if !ok {
 		return
 	}
 	existing, err := svc.GetWikiPageAnnotation(c.Request.Context(), ownerAccountID, auth.TenantID, annotationID)
 	if a.writeAgentWikiPersonalError(c, "preflight delete agent Personal Wiki annotation", err) {
+		return
+	}
+	currentVersion := wikiAnnotationStateVersion(existing)
+	if !a.verifyAgentExpectedStateVersion(c, expectedVersion, currentVersion, "Personal Wiki annotation") {
+		return
+	}
+	summary := fmt.Sprintf("Delete %s annotation %s on Wiki page %q", existing.Kind, existing.ID, existing.PageKey)
+	if derefBool(req.DryRun) {
+		a.writeAgentDryRunPlan(c, auth, agentDryRunPlanSpec{
+			Action:               "wiki_annotations_delete",
+			RequiresConfirmation: true,
+			AffectedCount:        1,
+			ExpectedStateVersion: currentVersion,
+			RiskFlags: []teamhubagentapi.AgentDryRunRiskFlag{
+				teamhubagentapi.AgentDryRunRiskFlagDestructive,
+				teamhubagentapi.AgentDryRunRiskFlagIrreversible,
+				teamhubagentapi.AgentDryRunRiskFlagConfirmationRequired,
+			},
+			ResourceType: "wiki_annotation",
+			TargetID:     existing.ID,
+			TargetName:   existing.PageKey,
+			StateBefore:  string(existing.Kind),
+			StateAfter:   "deleted",
+			Summary:      summary,
+			Changes: []teamhubagentapi.AgentDryRunDiffChange{
+				dryRunDiffChange("annotation_id", existing.ID, "deleted"),
+				dryRunDiffChange("page_key", existing.PageKey, existing.PageKey),
+				dryRunDiffChange("kind", string(existing.Kind), "deleted"),
+				dryRunDiffChange("content", truncateRunesStr(SanitizeAgentSensitiveText(existing.Content), 160), ""),
+			},
+		})
 		return
 	}
 	paramsBytes, err := json.Marshal(wikiAnnotationDeleteConfirmParams{
@@ -182,12 +275,11 @@ func (a *App) deleteAgentWikiAnnotation(c *gin.Context) {
 		a.writeAgentAPIError(c, http.StatusInternalServerError, teamhubagentapi.AgentApiErrorCodeInternalError, "Could not prepare Wiki annotation deletion confirmation")
 		return
 	}
-	summary := fmt.Sprintf("Delete %s annotation %s on Wiki page %q", existing.Kind, existing.ID, existing.PageKey)
 	a.createAndWriteCliConfirmation(c, auth, CliConfirmationSpec{
 		ActionCode:           cliActionCodeWikiAnnotationDelete,
 		Domain:               "wiki",
 		RiskLevel:            "high",
-		ExpectedStateVersion: wikiAnnotationStateVersion(existing),
+		ExpectedStateVersion: currentVersion,
 		Params:               paramsBytes,
 		FrozenDiff: []typedcard.CliActionDiffItem{
 			{Field: "annotation_id", Before: existing.ID, After: "deleted"},
@@ -274,18 +366,7 @@ func (a *App) executeWikiAnnotationDelete(
 }
 
 func wikiAnnotationStateVersion(item document.WikiPageAnnotation) string {
-	payload := strings.Join([]string{
-		item.ID,
-		item.TenantID,
-		item.OwnerActorID,
-		item.PageKey,
-		string(item.Kind),
-		item.TargetSection,
-		item.Content,
-		item.UpdatedAt.UTC().Format(time.RFC3339Nano),
-	}, "|")
-	sum := sha256.Sum256([]byte(payload))
-	return "wannov1:" + hex.EncodeToString(sum[:16])
+	return document.WikiAnnotationStateVersion(item)
 }
 
 func projectAgentWikiAnnotation(item document.WikiPageAnnotation, redact bool) teamhubagentapi.AgentWikiAnnotation {

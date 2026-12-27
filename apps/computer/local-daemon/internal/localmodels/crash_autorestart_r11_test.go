@@ -17,6 +17,7 @@ import (
 // copy — the immutable tuple is copied per caller under b.mu (no shared
 // mutable op.slot). Run under -race (count=20 in verification).
 func TestR11JoinSlotRace(t *testing.T) {
+	t.Parallel()
 	backend := startFakeManagedOMLXBackendEnv(t, map[string]string{"LINGER_FAKE_OMLX_HOLD_LOAD": "2"})
 	snap, _, err := backend.Snapshot(context.Background(), time.Now())
 	if err != nil || len(snap.Models) != 1 {
@@ -57,6 +58,7 @@ func TestR11JoinSlotRace(t *testing.T) {
 // is unsupported while ownership stays retained (Round-12 semantics:
 // never hangs, never falsely succeeds, never releases a queued load).
 func TestR11DualUnsupportedSettles(t *testing.T) {
+	t.Parallel()
 	newBackend := func(t *testing.T, primaryStatus int, legacyPresent bool) *OMLXBackend {
 		t.Helper()
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -128,8 +130,10 @@ func TestR11DualUnsupportedSettles(t *testing.T) {
 // P1-1 (status reads): truncated 200 / 503 primary + 404 fallback is
 // NEVER unsupported and never a false success on a held 202.
 func TestR11StatusReadFailureNeverFalseSuccess(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"truncated", "503"} {
 		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
 			var faultyGETs atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch {
@@ -158,7 +162,8 @@ func TestR11StatusReadFailureNeverFalseSuccess(t *testing.T) {
 			if err != nil {
 				t.Fatalf("NewOMLXBackend: %v", err)
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
+			backend.loadPollInterval = 20 * time.Millisecond
+			ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 			defer cancel()
 			err = backend.LoadModel(ctx, "fake/Model-Q4")
 			if err == nil {
@@ -187,6 +192,7 @@ func (g *gatedStatusTransport) RoundTrip(r *http.Request) (*http.Response, error
 // P1-3: tracker and joiner revalidate (gen, deliberate, exited) after
 // polling and before success when the child dies mid-poll.
 func TestR11JoinerDoesNotTrustStaleLoaded(t *testing.T) {
+	t.Parallel()
 	backend := startFakeManagedOMLXBackendEnv(t, map[string]string{"LINGER_FAKE_OMLX_HOLD_LOAD": "2"})
 	snap, _, err := backend.Snapshot(context.Background(), time.Now())
 	if err != nil || len(snap.Models) != 1 {

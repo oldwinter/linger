@@ -7,7 +7,7 @@ import {
 } from "@hugeicons/core-free-icons";
 import { errorMessage } from "@linger/service-kit";
 import { useQuery } from "@tanstack/react-query";
-import { lazy, Suspense, useMemo, useRef, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router";
 
 import { Button, buttonClassName } from "@/components/ui/button";
@@ -24,8 +24,10 @@ import { enterpriseMessages } from "@/features/enterprise/enterprise.messages";
 import { EnterprisePolicyLockCard } from "@/features/enterprise/enterprise-policy-lock-card";
 import { LocalCredentialVaultSection } from "@/features/credential-vault/local-credential-vault-section";
 import { ComputerPicker } from "@/features/local-models/computer-picker";
+import { useInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
 import { useActiveComputer } from "@/features/settings/use-active-computer";
 import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
+import { settingsDeclutterMessages as dm } from "@/i18n/settings-declutter-lingerx.messages";
 import { useT } from "@/i18n/use-translation";
 
 import { AirlockDryRunTester } from "./airlock-dry-run-tester";
@@ -53,12 +55,6 @@ import {
 } from "./queries";
 import { SavingsCockpitCard } from "./savings-cockpit-card";
 
-const LazyRearviewLedgerCard = lazy(() =>
-  import("@/features/rearview-lingerx/rearview-card").then((module) => ({
-    default: module.RearviewLedgerCard,
-  })),
-);
-
 export interface PrivacyRouterPageProps {
   readonly tenantId?: string;
   readonly computerId?: string;
@@ -79,6 +75,8 @@ export function PrivacyRouterPage({
   tenantId: tenantIdProp,
 }: PrivacyRouterPageProps = {}) {
   const t = useT();
+  const interfaceMode = useInterfaceMode();
+  const isEveryday = Boolean(interfaceMode?.simple);
   const [searchParams, setSearchParams] = useSearchParams();
   const [mutationError, setMutationError] = useState<string | null>(null);
   const [decisionNotice, setDecisionNotice] = useState<string | null>(null);
@@ -331,7 +329,7 @@ export function PrivacyRouterPage({
 
   return (
     <div
-      className="mx-auto flex min-h-0 w-full max-w-5xl flex-col gap-6 pb-6"
+      className="mx-auto flex min-h-0 w-full max-w-5xl flex-col gap-4 pb-6 sm:gap-6"
       data-privacy-router-page="true"
     >
       <header className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-start sm:justify-between sm:gap-4">
@@ -500,27 +498,53 @@ export function PrivacyRouterPage({
           </div>
         </div>
       ) : (
-        <div className="flex flex-col gap-5">
-          <section
-            aria-label={t(m.coverageHeading)}
-            className="flex items-start gap-3 rounded-2xl border border-border/80 bg-muted/30 px-4 py-3.5 text-xs text-app-muted"
-            data-privacy-coverage-notice="true"
-          >
-            <Icon
-              className="mt-0.5 shrink-0 text-app-ink"
-              icon={InformationCircleIcon}
-              size={15}
-            />
-            <div className="flex min-w-0 flex-col gap-1">
-              <p className="font-medium text-app-ink">{t(m.coverageHeading)}</p>
-              <p className="leading-relaxed">
-                {t(m.coverageProtectedRuntimes)}
-              </p>
-              <p className="leading-relaxed text-muted-foreground">
-                {t(m.coverageDirectNote)}
-              </p>
-            </div>
-          </section>
+        <div className="flex flex-col gap-4 sm:gap-5">
+          {isEveryday ? (
+            <details
+              className="rounded-2xl border border-border/80 bg-muted/30 px-4 py-3 text-xs text-app-muted"
+              data-privacy-coverage-notice="true"
+            >
+              <summary className="flex cursor-pointer select-none items-center gap-2 font-medium text-app-ink">
+                <Icon
+                  className="shrink-0 text-app-ink"
+                  icon={InformationCircleIcon}
+                  size={15}
+                />
+                <span>{t(dm.privacyCoverageSummary)}</span>
+              </summary>
+              <div className="mt-2.5 flex min-w-0 flex-col gap-1 pl-6">
+                <p className="leading-relaxed">
+                  {t(m.coverageProtectedRuntimes)}
+                </p>
+                <p className="leading-relaxed text-muted-foreground">
+                  {t(m.coverageDirectNote)}
+                </p>
+              </div>
+            </details>
+          ) : (
+            <section
+              aria-label={t(m.coverageHeading)}
+              className="flex items-start gap-3 rounded-2xl border border-border/80 bg-muted/30 px-4 py-3.5 text-xs text-app-muted"
+              data-privacy-coverage-notice="true"
+            >
+              <Icon
+                className="mt-0.5 shrink-0 text-app-ink"
+                icon={InformationCircleIcon}
+                size={15}
+              />
+              <div className="flex min-w-0 flex-col gap-1">
+                <p className="font-medium text-app-ink">
+                  {t(m.coverageHeading)}
+                </p>
+                <p className="leading-relaxed">
+                  {t(m.coverageProtectedRuntimes)}
+                </p>
+                <p className="leading-relaxed text-muted-foreground">
+                  {t(m.coverageDirectNote)}
+                </p>
+              </div>
+            </section>
+          )}
 
           {enterpriseLock?.active ? (
             <EnterprisePolicyLockCard
@@ -530,7 +554,9 @@ export function PrivacyRouterPage({
           ) : null}
 
           <PrivacyAirlockSettingsPanel
-            classifierStatus={overview.classifier_status}
+            classifierStatus={
+              isEveryday ? undefined : overview.classifier_status
+            }
             decisionNotice={decisionNotice}
             enterpriseLock={enterpriseLock}
             glossary={glossaryEntries}
@@ -542,7 +568,9 @@ export function PrivacyRouterPage({
               Boolean(enterpriseLock?.privacyAirlockLocked)
             }
             key={`airlock-panel:${tenantId}:${computerId ?? ""}`}
-            onLocalClassifierChange={handleLocalClassifierChange}
+            onLocalClassifierChange={
+              isEveryday ? undefined : handleLocalClassifierChange
+            }
             onPolicyModeChange={handlePolicyModeChange}
             onPurgeSession={handlePurgeSession}
             onSubmitDecision={handleSubmitDecision}
@@ -552,59 +580,71 @@ export function PrivacyRouterPage({
             sessionAudit={overview.session_audit}
           />
 
-          <AirlockDryRunTester
-            classifierStatus={overview.classifier_status}
-            compareError={
-              compareClassifiers.isError
-                ? errorMessage(compareClassifiers.error)
-                : null
-            }
-            compareResult={compareClassifiers.data ?? null}
-            isComparing={compareClassifiers.isPending}
-            key={`dry-run:${tenantId}:${computerId ?? ""}`}
-            onRunTest={handleRunDryRun}
-            policy={overview.policy}
-          />
+          {!isEveryday ? (
+            <>
+              <details
+                className="rounded-2xl border border-border/75 bg-card/60 px-4 py-3 shadow-outline"
+                data-testid="privacy-advanced-tools"
+              >
+                <summary className="cursor-pointer select-none text-xs font-medium text-muted-foreground transition-colors hover:text-foreground">
+                  {t(dm.privacyAdvancedToolsSummary)}
+                </summary>
+                <div className="mt-4 flex flex-col gap-4">
+                  <AirlockDryRunTester
+                    classifierStatus={overview.classifier_status}
+                    compareError={
+                      compareClassifiers.isError
+                        ? errorMessage(compareClassifiers.error)
+                        : null
+                    }
+                    compareResult={compareClassifiers.data ?? null}
+                    isComparing={compareClassifiers.isPending}
+                    key={`dry-run:${tenantId}:${computerId ?? ""}`}
+                    onRunTest={handleRunDryRun}
+                    policy={overview.policy}
+                  />
 
-          {teamHubRuntime && resolvedTenantId && computerId ? (
-            <AutoreviewConsoleSection
-              computerId={computerId}
-              key={`autoreview:${resolvedTenantId}:${computerId}`}
-              tenantId={resolvedTenantId}
-            />
-          ) : null}
+                  {teamHubRuntime && resolvedTenantId && computerId ? (
+                    <AutoreviewConsoleSection
+                      computerId={computerId}
+                      key={`autoreview:${resolvedTenantId}:${computerId}`}
+                      tenantId={resolvedTenantId}
+                    />
+                  ) : null}
+                </div>
+              </details>
 
-          <div className="flex flex-col gap-2">
-            {presetHref ? (
-              <div className="flex justify-end px-1">
-                <Link
-                  className="inline-flex items-center gap-1 text-xs font-medium text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
-                  to={presetHref}
-                >
-                  <span>{t(m.savingsPresetLink)}</span>
-                  <Icon icon={ArrowUpRight01Icon} size={12} />
-                </Link>
+              <div className="flex flex-col gap-2">
+                {presetHref ? (
+                  <div className="flex justify-end px-1">
+                    <Link
+                      className="inline-flex items-center gap-1 text-xs font-medium text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
+                      to={presetHref}
+                    >
+                      <span>{t(m.savingsPresetLink)}</span>
+                      <Icon icon={ArrowUpRight01Icon} size={12} />
+                    </Link>
+                  </div>
+                ) : null}
+                <SavingsCockpitCard
+                  isUpdatingReferenceModel={setReferenceModel.isPending}
+                  key={`savings:${tenantId}:${computerId ?? ""}`}
+                  onSelectReferenceModel={handleSelectReferenceModel}
+                  pricingModels={pricingModels}
+                  snapshot={overview.savings}
+                />
               </div>
-            ) : null}
-            <SavingsCockpitCard
-              isUpdatingReferenceModel={setReferenceModel.isPending}
-              key={`savings:${tenantId}:${computerId ?? ""}`}
-              onSelectReferenceModel={handleSelectReferenceModel}
-              pricingModels={pricingModels}
-              snapshot={overview.savings}
-            />
-          </div>
+            </>
+          ) : null}
         </div>
       )}
 
-      <Suspense fallback={<Skeleton className="h-44 w-full rounded-2xl" />}>
-        <LazyRearviewLedgerCard tenantId={resolvedTenantId} />
-      </Suspense>
-
-      <LocalCredentialVaultSection
-        highlight={highlightVault}
-        key={`vault:${tenantId}`}
-      />
+      {!isEveryday ? (
+        <LocalCredentialVaultSection
+          highlight={highlightVault}
+          key={`vault:${tenantId}`}
+        />
+      ) : null}
     </div>
   );
 }

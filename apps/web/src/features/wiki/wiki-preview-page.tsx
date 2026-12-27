@@ -68,16 +68,18 @@ export function WikiPreviewPage() {
   const published = useMemo(
     () =>
       documents.data?.pages
-        .flatMap((item) => item.items)
+        .flatMap((item) => (Array.isArray(item?.items) ? item.items : []))
         .find((document) => wikiPageKey(wikiPagePath(document)) === key),
     [documents.data, key],
   );
   const documentsByKey = useMemo(
     () =>
       new Map(
-        (documents.data?.pages.flatMap((item) => item.items) ?? []).map(
-          (document) => [wikiPageKey(wikiPagePath(document)), document.id],
-        ),
+        (
+          documents.data?.pages.flatMap((item) =>
+            Array.isArray(item?.items) ? item.items : [],
+          ) ?? []
+        ).map((document) => [wikiPageKey(wikiPagePath(document)), document.id]),
       ),
     [documents.data],
   );

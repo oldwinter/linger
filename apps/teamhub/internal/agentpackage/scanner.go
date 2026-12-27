@@ -15,131 +15,235 @@ import (
 )
 
 type secretRule struct {
-	name     string
-	severity string
-	pattern  *regexp.Regexp
+	name            string
+	severity        string
+	pattern         *regexp.Regexp
+	literalHints    []string
+	lowerHints      []string
+	requireAssignOp bool
+}
+
+func (r secretRule) mightMatch(line, lowerLine string, hasAssignOp bool) bool {
+	if r.requireAssignOp && !hasAssignOp {
+		return false
+	}
+	if len(r.literalHints) > 0 {
+		matched := false
+		for _, h := range r.literalHints {
+			if strings.Contains(line, h) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	if len(r.lowerHints) > 0 {
+		matched := false
+		for _, h := range r.lowerHints {
+			if strings.Contains(lowerLine, h) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	return true
+}
+
+func isTokenBodyByte(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') ||
+		b == '+' || b == '/' || b == '_' || b == '-'
+}
+
+func findTokenSpans(s string, minBody, maxEq int) [][2]int {
+	var out [][2]int
+	n := len(s)
+	for i := 0; i < n; {
+		if !isTokenBodyByte(s[i]) {
+			i++
+			continue
+		}
+		start := i
+		for i < n && isTokenBodyByte(s[i]) {
+			i++
+		}
+		if i-start < minBody {
+			continue
+		}
+		eq := 0
+		for i < n && s[i] == '=' && (maxEq < 0 || eq < maxEq) {
+			i++
+			eq++
+		}
+		out = append(out, [2]int{start, i})
+	}
+	return out
+}
+
+func asciiLowerString(s string) string {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 'A' && s[i] <= 'Z' {
+			b := []byte(s)
+			for j := i; j < len(b); j++ {
+				if b[j] >= 'A' && b[j] <= 'Z' {
+					b[j] += 'a' - 'A'
+				}
+			}
+			return string(b)
+		}
+	}
+	return s
 }
 
 var secretRules = []secretRule{
 	{
-		name:     "pem_private_key",
-		severity: "critical",
-		pattern:  regexp.MustCompile(`(?i)-----(?:BEGIN|END) [A-Z0-9 _-]*(?:PRIVATE KEY|OPENSSH PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----|PuTTY-User-Key-File-[23]:`),
+		name:       "pem_private_key",
+		severity:   "critical",
+		pattern:    regexp.MustCompile(`(?i)-----(?:BEGIN|END) [A-Z0-9 _-]*(?:PRIVATE KEY|OPENSSH PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----|PuTTY-User-Key-File-[23]:`),
+		lowerHints: []string{"-----", "putty-user-key-file-"},
 	},
 	{
-		name:     "url_credentials",
-		severity: "critical",
-		pattern:  regexp.MustCompile(`(?i)\b(?:https?|wss?|postgres(?:ql)?|mysql|mariadb|redis|rediss|mongodb(?:\+srv)?|amqps?|ftps?|sftp|ssh|smtps?|imaps?|ldaps?)://[^/\s:@"'` + "`" + `]+:[^/\s@"'` + "`" + `]+@`),
+		name:         "url_credentials",
+		severity:     "critical",
+		pattern:      regexp.MustCompile(`(?i)\b(?:https?|wss?|postgres(?:ql)?|mysql|mariadb|redis|rediss|mongodb(?:\+srv)?|amqps?|ftps?|sftp|ssh|smtps?|imaps?|ldaps?)://[^/\s:@"'` + "`" + `]+:[^/\s@"'` + "`" + `]+@`),
+		literalHints: []string{"://"},
 	},
 	{
-		name:     "anthropic_api_key",
-		severity: "critical",
-		pattern:  regexp.MustCompile(`\bsk-ant-[A-Za-z0-9_-]{12,}`),
+		name:         "anthropic_api_key",
+		severity:     "critical",
+		pattern:      regexp.MustCompile(`\bsk-ant-[A-Za-z0-9_-]{12,}`),
+		literalHints: []string{"sk-ant-"},
 	},
 	{
-		name:     "openai_api_key",
-		severity: "critical",
-		pattern:  regexp.MustCompile(`\bsk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{16,}`),
+		name:         "openai_api_key",
+		severity:     "critical",
+		pattern:      regexp.MustCompile(`\bsk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{16,}`),
+		literalHints: []string{"sk-"},
 	},
 	{
-		name:     "stripe_secret_key",
-		severity: "critical",
-		pattern:  regexp.MustCompile(`\b(?:sk_live_|rk_live_|whsec_)[A-Za-z0-9_]{12,}`),
+		name:         "stripe_secret_key",
+		severity:     "critical",
+		pattern:      regexp.MustCompile(`\b(?:sk_live_|rk_live_|whsec_)[A-Za-z0-9_]{12,}`),
+		literalHints: []string{"sk_live_", "rk_live_", "whsec_"},
 	},
 	{
-		name:     "github_token",
-		severity: "critical",
-		pattern:  regexp.MustCompile(`\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}`),
+		name:         "github_token",
+		severity:     "critical",
+		pattern:      regexp.MustCompile(`\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}`),
+		literalHints: []string{"ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"},
 	},
 	{
-		name:     "gitlab_token",
-		severity: "critical",
-		pattern:  regexp.MustCompile(`\bglpat-[A-Za-z0-9_-]{16,}`),
+		name:         "gitlab_token",
+		severity:     "critical",
+		pattern:      regexp.MustCompile(`\bglpat-[A-Za-z0-9_-]{16,}`),
+		literalHints: []string{"glpat-"},
 	},
 	{
-		name:     "slack_token",
-		severity: "critical",
-		pattern:  regexp.MustCompile(`\b(?:xox[bpeaors]|xapp)-[A-Za-z0-9-]{10,}`),
+		name:         "slack_token",
+		severity:     "critical",
+		pattern:      regexp.MustCompile(`\b(?:xox[bpeaors]|xapp)-[A-Za-z0-9-]{10,}`),
+		literalHints: []string{"xox", "xapp-"},
 	},
 	{
-		name:     "slack_webhook_url",
-		severity: "critical",
-		pattern:  regexp.MustCompile(`(?i)https?://hooks\.slack\.com/services/[A-Za-z0-9/_-]{12,}`),
+		name:       "slack_webhook_url",
+		severity:   "critical",
+		pattern:    regexp.MustCompile(`(?i)https?://hooks\.slack\.com/services/[A-Za-z0-9/_-]{12,}`),
+		lowerHints: []string{"hooks.slack.com/services/"},
 	},
 	{
-		name:     "discord_webhook_url",
-		severity: "critical",
-		pattern:  regexp.MustCompile(`(?i)https?://(?:canary\.|ptb\.)?discord(?:app)?\.com/api/webhooks/\d{16,}/[A-Za-z0-9_-]{20,}`),
+		name:       "discord_webhook_url",
+		severity:   "critical",
+		pattern:    regexp.MustCompile(`(?i)https?://(?:canary\.|ptb\.)?discord(?:app)?\.com/api/webhooks/\d{16,}/[A-Za-z0-9_-]{20,}`),
+		lowerHints: []string{"/api/webhooks/"},
 	},
 	{
-		name:     "aws_access_key",
-		severity: "critical",
-		pattern:  regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`),
+		name:         "aws_access_key",
+		severity:     "critical",
+		pattern:      regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`),
+		literalHints: []string{"AKIA", "ASIA"},
 	},
 	{
-		name:     "google_api_key",
-		severity: "critical",
-		pattern:  regexp.MustCompile(`\bAIza[0-9A-Za-z_-]{35}`),
+		name:         "google_api_key",
+		severity:     "critical",
+		pattern:      regexp.MustCompile(`\bAIza[0-9A-Za-z_-]{35}`),
+		literalHints: []string{"AIza"},
 	},
 	{
-		name:     "google_oauth_credential",
-		severity: "critical",
-		pattern:  regexp.MustCompile(`\b(?:ya29\.[0-9A-Za-z._-]{20,}|1//[0-9A-Za-z_-]{20,}|GOCSPX-[0-9A-Za-z_-]{20,})`),
+		name:         "google_oauth_credential",
+		severity:     "critical",
+		pattern:      regexp.MustCompile(`\b(?:ya29\.[0-9A-Za-z._-]{20,}|1//[0-9A-Za-z_-]{20,}|GOCSPX-[0-9A-Za-z_-]{20,})`),
+		literalHints: []string{"ya29.", "1//", "GOCSPX-"},
 	},
 	{
-		name:     "telegram_bot_token",
-		severity: "critical",
-		pattern:  regexp.MustCompile(`\b\d{8,10}:[A-Za-z0-9_-]{35}\b`),
+		name:         "telegram_bot_token",
+		severity:     "critical",
+		pattern:      regexp.MustCompile(`\b\d{8,10}:[A-Za-z0-9_-]{35}\b`),
+		literalHints: []string{":"},
 	},
 	{
-		name:     "sendgrid_api_key",
-		severity: "critical",
-		pattern:  regexp.MustCompile(`\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\b`),
+		name:         "sendgrid_api_key",
+		severity:     "critical",
+		pattern:      regexp.MustCompile(`\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\b`),
+		literalHints: []string{"SG."},
 	},
 	{
-		name:     "huggingface_token",
-		severity: "critical",
-		pattern:  regexp.MustCompile(`\bhf_[A-Za-z0-9]{20,}\b`),
+		name:         "huggingface_token",
+		severity:     "critical",
+		pattern:      regexp.MustCompile(`\bhf_[A-Za-z0-9]{20,}\b`),
+		literalHints: []string{"hf_"},
 	},
 	{
-		name:     "npm_token",
-		severity: "critical",
-		pattern:  regexp.MustCompile(`\bnpm_[A-Za-z0-9]{20,}\b`),
+		name:         "npm_token",
+		severity:     "critical",
+		pattern:      regexp.MustCompile(`\bnpm_[A-Za-z0-9]{20,}\b`),
+		literalHints: []string{"npm_"},
 	},
 	{
-		name:     "pypi_token",
-		severity: "critical",
-		pattern:  regexp.MustCompile(`\bpypi-[A-Za-z0-9_-]{20,}\b`),
+		name:         "pypi_token",
+		severity:     "critical",
+		pattern:      regexp.MustCompile(`\bpypi-[A-Za-z0-9_-]{20,}\b`),
+		literalHints: []string{"pypi-"},
 	},
 	{
-		name:     "linear_api_key",
-		severity: "critical",
-		pattern:  regexp.MustCompile(`\blin_api_[A-Za-z0-9]{20,}\b`),
+		name:         "linear_api_key",
+		severity:     "critical",
+		pattern:      regexp.MustCompile(`\blin_api_[A-Za-z0-9]{20,}\b`),
+		literalHints: []string{"lin_api_"},
 	},
 	{
-		name:     "linger_credential",
-		severity: "critical",
-		pattern:  regexp.MustCompile(`\b(?:th_agent_|th_run_|th_sess_|th_svc_)[A-Za-z0-9._-]{16,}\b`),
+		name:         "linger_credential",
+		severity:     "critical",
+		pattern:      regexp.MustCompile(`\b(?:th_agent_|th_run_|th_sess_|th_svc_)[A-Za-z0-9._-]{16,}\b`),
+		literalHints: []string{"th_agent_", "th_run_", "th_sess_", "th_svc_"},
 	},
 	{
-		name:     "jwt_token",
-		severity: "critical",
-		pattern:  regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}`),
+		name:         "jwt_token",
+		severity:     "critical",
+		pattern:      regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}`),
+		literalHints: []string{"eyJ"},
 	},
 	{
-		name:     "bearer_token",
-		severity: "high",
-		pattern:  regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/-]{12,}=*`),
+		name:       "bearer_token",
+		severity:   "high",
+		pattern:    regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/-]{12,}=*`),
+		lowerHints: []string{"bearer"},
 	},
 	{
-		name:     "basic_auth_header",
-		severity: "high",
-		pattern:  regexp.MustCompile(`(?i)\bBasic\s+[A-Za-z0-9+/]{12,}={0,2}`),
+		name:       "basic_auth_header",
+		severity:   "high",
+		pattern:    regexp.MustCompile(`(?i)\bBasic\s+[A-Za-z0-9+/]{12,}={0,2}`),
+		lowerHints: []string{"basic"},
 	},
 	{
-		name:     "env_secret_assignment",
-		severity: "high",
-		pattern:  regexp.MustCompile(`(?i)(?:^|[\s,{(\[;\x60|])["']?(?:[A-Z0-9_-]*?(?:api[_-]?key|api[_-]?token|api[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|oauth[_-]?(?:token|secret)|bot[_-]?token|session[_-]?token|client[_-]?secret|app[_-]?secret|webhook[_-]?secret|signing[_-]?secret|signing[_-]?key|encryption[_-]?key|master[_-]?key|private[_-]?key|secret[_-]?key|secret[_-]?access[_-]?key|password|passwd|pgpassword|passphrase|mnemonic|(?:seed|recovery|secret)[_\s-]?phrase|bearer[_-]?token))["']?\s*[:=]\s*(?:"([^"\r\n]{8,})"|'([^'\r\n]{8,})'|(\$\{[A-Za-z_][A-Za-z0-9_]*\}|[^\s"'\x60,;)}\]]{8,}))`),
+		name:            "env_secret_assignment",
+		severity:        "high",
+		pattern:         regexp.MustCompile(`(?i)(?:^|[\s,{(\[;\x60|])["']?(?:[A-Z0-9_-]*?(?:api[_-]?key|api[_-]?token|api[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|oauth[_-]?(?:token|secret)|bot[_-]?token|session[_-]?token|client[_-]?secret|app[_-]?secret|webhook[_-]?secret|signing[_-]?secret|signing[_-]?key|encryption[_-]?key|master[_-]?key|private[_-]?key|secret[_-]?key|secret[_-]?access[_-]?key|password|passwd|pgpassword|passphrase|mnemonic|(?:seed|recovery|secret)[_\s-]?phrase|bearer[_-]?token))["']?\s*[:=]\s*(?:"([^"\r\n]{8,})"|'([^'\r\n]{8,})'|(\$\{[A-Za-z_][A-Za-z0-9_]*\}|[^\s"'\x60,;)}\]]{8,}))`),
+		lowerHints:      []string{"key", "token", "secret", "pass", "mnemonic", "phrase"},
+		requireAssignOp: true,
 	},
 }
 
@@ -165,8 +269,6 @@ var (
 
 var (
 	urlExtractorPattern    = regexp.MustCompile(`(?i)(?:https?|wss?|postgres(?:ql)?|mysql|mariadb|redis|rediss|mongodb(?:\+srv)?|amqps?|ftps?|sftp)://[^\s"'` + "`" + `<>)\]]+`)
-	candidateTokenPattern  = regexp.MustCompile(`[A-Za-z0-9+/_-]{24,}=*`)
-	base64CandidatePattern = regexp.MustCompile(`[A-Za-z0-9+/_-]{20,}={0,2}`)
 	percentEncodedPattern  = regexp.MustCompile(`[^\s"'` + "`" + `<>)\]]*%[0-9A-Fa-f]{2}[^\s"'` + "`" + `<>)\]]*`)
 	inlineEscapePattern    = regexp.MustCompile(`\\(?:u[0-9A-Fa-f]{4}|x[0-9A-Fa-f]{2}|/)`)
 	envVarTemplatePattern  = regexp.MustCompile(`^\$(?:[A-Z_][A-Z0-9_]{0,63}|\{(?:[A-Z_][A-Z0-9_]{0,63}|[a-z_][a-z0-9_]{0,63})\})$`)
@@ -523,9 +625,14 @@ func scanLineMatches(lineText string, allowEncoded, allowHighEntropy, inCodeFenc
 	}
 	matches := make([]lineSecretMatch, 0)
 	lineHasRuleMatch := false
+	lowerLine := asciiLowerString(lineText)
+	hasAssignOp := strings.ContainsAny(lineText, ":=")
 
 	// 1. Multi-pattern rules.
 	for _, rule := range secretRules {
+		if !rule.mightMatch(lineText, lowerLine, hasAssignOp) {
+			continue
+		}
 		if rule.name == "env_secret_assignment" {
 			found := rule.pattern.FindAllStringSubmatchIndex(lineText, -1)
 			for _, loc := range found {
@@ -635,82 +742,84 @@ func scanLineMatches(lineText string, allowEncoded, allowHighEntropy, inCodeFenc
 	}
 
 	// 2. Credential-bearing URL userinfo, query parameters, and #fragment parameters.
-	for _, loc := range urlExtractorPattern.FindAllStringIndex(lineText, -1) {
-		rawURL := strings.TrimRight(lineText[loc[0]:loc[1]], ".,;:")
-		urlEnd := loc[0] + len(rawURL)
-		parsed, err := url.Parse(rawURL)
-		if err != nil {
-			continue
-		}
-		if parsed.User != nil {
-			if _, hasPass := parsed.User.Password(); hasPass {
-				rStart, rEnd := loc[0], urlEnd
-				skipRedacted := false
-				if sep := strings.Index(rawURL, "://"); sep >= 0 {
-					if at := strings.Index(rawURL[sep+3:], "@"); at >= 0 {
-						userinfo := rawURL[sep+3 : sep+3+at]
-						if isRedactedMarker(userinfo) {
-							skipRedacted = true
-						}
-						rStart = loc[0] + sep + 3
-						rEnd = rStart + at
-					}
-				}
-				if !skipRedacted {
-					matches = append(matches, lineSecretMatch{
-						start:       loc[0],
-						end:         urlEnd,
-						redactStart: rStart,
-						redactEnd:   rEnd,
-						rule:        "url_credentials",
-						severity:    "critical",
-						matchLen:    loc[1] - loc[0],
-					})
-					lineHasRuleMatch = true
-				}
-			}
-		}
-		for key, vals := range parsed.Query() {
-			if !isSecretQueryKey(key) {
+	if strings.Contains(lineText, "://") {
+		for _, loc := range urlExtractorPattern.FindAllStringIndex(lineText, -1) {
+			rawURL := strings.TrimRight(lineText[loc[0]:loc[1]], ".,;:")
+			urlEnd := loc[0] + len(rawURL)
+			parsed, err := url.Parse(rawURL)
+			if err != nil {
 				continue
 			}
-			for _, val := range vals {
-				trimmed := strings.TrimSpace(val)
-				if len(trimmed) >= 8 && !isBenignPlaceholder(trimmed) && !(inCodeFence && isFencedCodePlaceholder(trimmed)) {
-					rStart, rEnd := locateParamValueSpan(lineText, loc[0], urlEnd, key, trimmed)
-					matches = append(matches, lineSecretMatch{
-						start:       loc[0],
-						end:         urlEnd,
-						redactStart: rStart,
-						redactEnd:   rEnd,
-						rule:        "url_secret_query_param",
-						severity:    "high",
-						matchLen:    len(trimmed),
-					})
-					lineHasRuleMatch = true
+			if parsed.User != nil {
+				if _, hasPass := parsed.User.Password(); hasPass {
+					rStart, rEnd := loc[0], urlEnd
+					skipRedacted := false
+					if sep := strings.Index(rawURL, "://"); sep >= 0 {
+						if at := strings.Index(rawURL[sep+3:], "@"); at >= 0 {
+							userinfo := rawURL[sep+3 : sep+3+at]
+							if isRedactedMarker(userinfo) {
+								skipRedacted = true
+							}
+							rStart = loc[0] + sep + 3
+							rEnd = rStart + at
+						}
+					}
+					if !skipRedacted {
+						matches = append(matches, lineSecretMatch{
+							start:       loc[0],
+							end:         urlEnd,
+							redactStart: rStart,
+							redactEnd:   rEnd,
+							rule:        "url_credentials",
+							severity:    "critical",
+							matchLen:    loc[1] - loc[0],
+						})
+						lineHasRuleMatch = true
+					}
 				}
 			}
-		}
-		if strings.Contains(parsed.Fragment, "=") {
-			if fragVals, fragErr := url.ParseQuery(parsed.Fragment); fragErr == nil {
-				for key, vals := range fragVals {
-					if !isSecretQueryKey(key) {
-						continue
+			for key, vals := range parsed.Query() {
+				if !isSecretQueryKey(key) {
+					continue
+				}
+				for _, val := range vals {
+					trimmed := strings.TrimSpace(val)
+					if len(trimmed) >= 8 && !isBenignPlaceholder(trimmed) && !(inCodeFence && isFencedCodePlaceholder(trimmed)) {
+						rStart, rEnd := locateParamValueSpan(lineText, loc[0], urlEnd, key, trimmed)
+						matches = append(matches, lineSecretMatch{
+							start:       loc[0],
+							end:         urlEnd,
+							redactStart: rStart,
+							redactEnd:   rEnd,
+							rule:        "url_secret_query_param",
+							severity:    "high",
+							matchLen:    len(trimmed),
+						})
+						lineHasRuleMatch = true
 					}
-					for _, val := range vals {
-						trimmed := strings.TrimSpace(val)
-						if len(trimmed) >= 8 && !isBenignPlaceholder(trimmed) && !(inCodeFence && isFencedCodePlaceholder(trimmed)) {
-							rStart, rEnd := locateParamValueSpan(lineText, loc[0], urlEnd, key, trimmed)
-							matches = append(matches, lineSecretMatch{
-								start:       loc[0],
-								end:         urlEnd,
-								redactStart: rStart,
-								redactEnd:   rEnd,
-								rule:        "url_secret_query_param",
-								severity:    "high",
-								matchLen:    len(trimmed),
-							})
-							lineHasRuleMatch = true
+				}
+			}
+			if strings.Contains(parsed.Fragment, "=") {
+				if fragVals, fragErr := url.ParseQuery(parsed.Fragment); fragErr == nil {
+					for key, vals := range fragVals {
+						if !isSecretQueryKey(key) {
+							continue
+						}
+						for _, val := range vals {
+							trimmed := strings.TrimSpace(val)
+							if len(trimmed) >= 8 && !isBenignPlaceholder(trimmed) && !(inCodeFence && isFencedCodePlaceholder(trimmed)) {
+								rStart, rEnd := locateParamValueSpan(lineText, loc[0], urlEnd, key, trimmed)
+								matches = append(matches, lineSecretMatch{
+									start:       loc[0],
+									end:         urlEnd,
+									redactStart: rStart,
+									redactEnd:   rEnd,
+									rule:        "url_secret_query_param",
+									severity:    "high",
+									matchLen:    len(trimmed),
+								})
+								lineHasRuleMatch = true
+							}
 						}
 					}
 				}
@@ -720,22 +829,24 @@ func scanLineMatches(lineText string, allowEncoded, allowHighEntropy, inCodeFenc
 
 	// 3. Percent-encoded, Base64-encoded, and inline Unicode/hex-escaped credentials.
 	if allowEncoded {
-		for _, loc := range percentEncodedPattern.FindAllStringIndex(lineText, -1) {
-			tok := lineText[loc[0]:loc[1]]
-			if matchesPercentEncodedSecret(tok) {
-				matches = append(matches, lineSecretMatch{
-					start:       loc[0],
-					end:         loc[1],
-					redactStart: loc[0],
-					redactEnd:   loc[1],
-					rule:        "encoded_secret",
-					severity:    "critical",
-					matchLen:    loc[1] - loc[0],
-				})
-				lineHasRuleMatch = true
+		if strings.ContainsRune(lineText, '%') {
+			for _, loc := range percentEncodedPattern.FindAllStringIndex(lineText, -1) {
+				tok := lineText[loc[0]:loc[1]]
+				if matchesPercentEncodedSecret(tok) {
+					matches = append(matches, lineSecretMatch{
+						start:       loc[0],
+						end:         loc[1],
+						redactStart: loc[0],
+						redactEnd:   loc[1],
+						rule:        "encoded_secret",
+						severity:    "critical",
+						matchLen:    loc[1] - loc[0],
+					})
+					lineHasRuleMatch = true
+				}
 			}
 		}
-		for _, loc := range base64CandidatePattern.FindAllStringIndex(lineText, -1) {
+		for _, loc := range findTokenSpans(lineText, 20, 2) {
 			tok := lineText[loc[0]:loc[1]]
 			if decoded, ok := decodePrintableBase64(tok); ok && matchesConcreteSecret(decoded) {
 				matches = append(matches, lineSecretMatch{
@@ -750,7 +861,7 @@ func scanLineMatches(lineText string, allowEncoded, allowHighEntropy, inCodeFenc
 				lineHasRuleMatch = true
 			}
 		}
-		if inlineEscapePattern.MatchString(lineText) {
+		if strings.ContainsRune(lineText, '\\') && inlineEscapePattern.MatchString(lineText) {
 			if unescaped, changed := decodeInlineEscapes(lineText); changed && matchesConcreteSecret(unescaped) {
 				matches = append(matches, lineSecretMatch{
 					start:       0,
@@ -768,7 +879,7 @@ func scanLineMatches(lineText string, allowEncoded, allowHighEntropy, inCodeFenc
 
 	// 4. High-entropy secret detection for opaque unlabeled credentials.
 	if allowHighEntropy && !lineHasRuleMatch {
-		for _, loc := range candidateTokenPattern.FindAllStringIndex(lineText, -1) {
+		for _, loc := range findTokenSpans(lineText, 24, -1) {
 			token := lineText[loc[0]:loc[1]]
 			if isHighEntropySecretCandidate(lineText, loc[0], loc[1], token) {
 				matches = append(matches, lineSecretMatch{
@@ -861,7 +972,12 @@ func matchesConcreteSecret(text string) bool {
 		if strings.TrimSpace(line) == "" {
 			continue
 		}
+		lowerLine := asciiLowerString(line)
+		hasAssignOp := strings.ContainsAny(line, ":=")
 		for _, rule := range secretRules {
+			if !rule.mightMatch(line, lowerLine, hasAssignOp) {
+				continue
+			}
 			if rule.name == "env_secret_assignment" {
 				for _, match := range rule.pattern.FindAllStringSubmatchIndex(line, -1) {
 					val, valStart, _ := extractSubmatchWithSpan(line, match, 1, 2, 3)
@@ -899,44 +1015,46 @@ func matchesConcreteSecret(text string) bool {
 				return true
 			}
 		}
-		for _, loc := range urlExtractorPattern.FindAllStringIndex(line, -1) {
-			rawURL := strings.TrimRight(line[loc[0]:loc[1]], ".,;:")
-			parsed, err := url.Parse(rawURL)
-			if err != nil {
-				continue
-			}
-			if parsed.User != nil {
-				if _, hasPass := parsed.User.Password(); hasPass {
-					skipRedacted := false
-					if sep := strings.Index(rawURL, "://"); sep >= 0 {
-						if at := strings.Index(rawURL[sep+3:], "@"); at >= 0 && isRedactedMarker(rawURL[sep+3:sep+3+at]) {
-							skipRedacted = true
-						}
-					}
-					if !skipRedacted {
-						return true
-					}
-				}
-			}
-			for key, vals := range parsed.Query() {
-				if !isSecretQueryKey(key) {
+		if strings.Contains(line, "://") {
+			for _, loc := range urlExtractorPattern.FindAllStringIndex(line, -1) {
+				rawURL := strings.TrimRight(line[loc[0]:loc[1]], ".,;:")
+				parsed, err := url.Parse(rawURL)
+				if err != nil {
 					continue
 				}
-				for _, val := range vals {
-					if trimmed := strings.TrimSpace(val); len(trimmed) >= 8 && !isBenignPlaceholder(trimmed) {
-						return true
+				if parsed.User != nil {
+					if _, hasPass := parsed.User.Password(); hasPass {
+						skipRedacted := false
+						if sep := strings.Index(rawURL, "://"); sep >= 0 {
+							if at := strings.Index(rawURL[sep+3:], "@"); at >= 0 && isRedactedMarker(rawURL[sep+3:sep+3+at]) {
+								skipRedacted = true
+							}
+						}
+						if !skipRedacted {
+							return true
+						}
 					}
 				}
-			}
-			if strings.Contains(parsed.Fragment, "=") {
-				if fragVals, fragErr := url.ParseQuery(parsed.Fragment); fragErr == nil {
-					for key, vals := range fragVals {
-						if !isSecretQueryKey(key) {
-							continue
+				for key, vals := range parsed.Query() {
+					if !isSecretQueryKey(key) {
+						continue
+					}
+					for _, val := range vals {
+						if trimmed := strings.TrimSpace(val); len(trimmed) >= 8 && !isBenignPlaceholder(trimmed) {
+							return true
 						}
-						for _, val := range vals {
-							if trimmed := strings.TrimSpace(val); len(trimmed) >= 8 && !isBenignPlaceholder(trimmed) {
-								return true
+					}
+				}
+				if strings.Contains(parsed.Fragment, "=") {
+					if fragVals, fragErr := url.ParseQuery(parsed.Fragment); fragErr == nil {
+						for key, vals := range fragVals {
+							if !isSecretQueryKey(key) {
+								continue
+							}
+							for _, val := range vals {
+								if trimmed := strings.TrimSpace(val); len(trimmed) >= 8 && !isBenignPlaceholder(trimmed) {
+									return true
+								}
 							}
 						}
 					}
@@ -1017,6 +1135,22 @@ func decodePrintableBase64(token string) (string, bool) {
 		base64.RawURLEncoding,
 	}
 	for _, enc := range encodings {
+		// Quick prefix printability check avoids decoding large non-printable
+		// payloads (e.g. 256 KiB repeated ASCII blocks).
+		if len(token) > 64 {
+			if head, err := enc.DecodeString(token[:64]); err == nil && len(head) >= 12 {
+				prefixOK := true
+				for _, b := range head[:len(head)-3] {
+					if (b < 0x20 && b != '\n' && b != '\r' && b != '\t') || b == 0x7f {
+						prefixOK = false
+						break
+					}
+				}
+				if !prefixOK {
+					continue
+				}
+			}
+		}
 		decoded, err := enc.DecodeString(token)
 		if err != nil || len(decoded) < 12 || !utf8.Valid(decoded) {
 			continue

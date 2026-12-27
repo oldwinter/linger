@@ -12,6 +12,7 @@ import (
 // Write the newline and next frame together so the discard cannot rely on
 // the pipe's read boundaries lining up with JSONL frames.
 func TestPiFrameScannerDiscardsOversizedSummary(t *testing.T) {
+	t.Parallel()
 	const compact = `{"type":"agent_end"}`
 	const settled = `{"type":"agent_settled"}`
 	for _, tc := range []struct {
@@ -52,6 +53,7 @@ func TestPiFrameScannerDiscardsOversizedSummary(t *testing.T) {
 }
 
 func TestPiFrameScannerRejectsOversizedRequiredFrames(t *testing.T) {
+	t.Parallel()
 	for _, prefix := range []string{
 		`{"type":"response","data":"`,
 		`{"type":"agent_settled","data":"`,
@@ -84,6 +86,7 @@ func writeOversizedPiFrame(w io.Writer, prefix, suffix string) error {
 }
 
 func TestPiProcessReadsPastOversizedSummaryOnly(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, prefix string
 		settles      bool

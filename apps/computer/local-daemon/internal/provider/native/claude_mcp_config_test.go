@@ -6,6 +6,7 @@ import (
 )
 
 func TestClaudeToolTimeoutsCarryTheCodexLimit(t *testing.T) {
+	t.Parallel()
 	config := json.RawMessage(`{"mcpServers":{"computer":{"type":"http","url":"http://127.0.0.1:1/","tool_timeout_sec":180},"relay":{"type":"http","url":"http://127.0.0.1:2/"},"set":{"type":"http","url":"http://127.0.0.1:3/","tool_timeout_sec":180,"timeout":5000}}}`)
 	var got struct {
 		Servers map[string]map[string]any `json:"mcpServers"`

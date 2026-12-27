@@ -145,6 +145,12 @@ interface OnDeviceInferenceEngine : Closeable {
      * events) so the UI HUD reflects memory-protection state immediately.
      */
     fun setHudTelemetryListener(listener: ((LiveInferenceHudSample) -> Unit)?) = Unit
+
+    /**
+     * Clears a tripped Qualcomm Hexagon HTP FastRPC safe-mode circuit-breaker sentinel so the next
+     * probe or model load can re-attempt HTP acceleration. Safe no-op (`false`) on non-HTP engines.
+     */
+    fun resetHtpSafeMode(): Boolean = false
 }
 
 /**

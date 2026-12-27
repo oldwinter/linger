@@ -33,9 +33,13 @@ func AcquireLock(path string) (*os.File, bool, error) {
 	return file, true, nil
 }
 
-// ReleaseLock closes a lock file, which releases its lock. A nil file is ignored.
+// ReleaseLock unlocks and closes a lock file. Unlocking explicitly before
+// closing ensures the OS lock is released immediately even if a concurrent
+// child fork in the same process still holds a transient O_CLOEXEC descriptor.
+// A nil file is ignored.
 func ReleaseLock(file *os.File) {
 	if file != nil {
+		_ = Unlock(file)
 		_ = file.Close()
 	}
 }

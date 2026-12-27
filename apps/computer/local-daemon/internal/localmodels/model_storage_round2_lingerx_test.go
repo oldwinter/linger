@@ -264,7 +264,7 @@ func TestTrashDeleteSurfacesPendingWhenPerModelRecordRemovalFails(t *testing.T) 
 
 func TestPermanentDeleteTimeoutReturnsUnconfirmed(t *testing.T) {
 	old := trashDeleteActTimeout
-	trashDeleteActTimeout = 150 * time.Millisecond
+	trashDeleteActTimeout = 60 * time.Millisecond
 	t.Cleanup(func() { trashDeleteActTimeout = old })
 
 	t.Run("library sentinel", func(t *testing.T) {
@@ -273,7 +273,7 @@ func TestPermanentDeleteTimeoutReturnsUnconfirmed(t *testing.T) {
 		library := newLibrary(t, fake, &recorder{}, time.Second)
 		library.Refresh(context.Background())
 		fake.script("remove", fakeScript{
-			Lines:       []fakeLine{{Line: resultLine(storageTestModel), DelayMS: 3000}},
+			Lines:       []fakeLine{{Line: resultLine(storageTestModel), DelayMS: 600}},
 			StatusAfter: statusAfterAbsent(),
 		})
 		if _, err := library.TrashDeleteModel(context.Background(), storageTestModel, true); !errors.Is(err, ErrDeleteOutcomeUnconfirmed) {
@@ -287,7 +287,7 @@ func TestPermanentDeleteTimeoutReturnsUnconfirmed(t *testing.T) {
 		library := newLibrary(t, fake, &recorder{}, time.Second)
 		library.Refresh(context.Background())
 		fake.script("remove", fakeScript{
-			Lines:       []fakeLine{{Line: resultLine(storageTestModel), DelayMS: 3000}},
+			Lines:       []fakeLine{{Line: resultLine(storageTestModel), DelayMS: 600}},
 			StatusAfter: statusAfterAbsent(),
 		})
 		// Block every subsequent status refresh behind a gate file: a

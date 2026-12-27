@@ -4,6 +4,7 @@ import { Suspense } from "react";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { InterfaceContext } from "@/features/rooms/interface-mode/workspace-context";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubWorkItem } from "@/features/teamhub/teamhub-types";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
@@ -467,5 +468,110 @@ describe("Dashboard left view and filter sidebar", () => {
     expect(screen.getByText("Mobile waiting item")).toBeVisible();
     expect(screen.queryByText("Mobile open item")).toBeNull();
     expect(screen.getByTestId("mobile-views-active-dot")).toBeVisible();
+  });
+
+  it("hides engineering-only controls (TaskTerminalButton, export menu, execution filter, agent focus rows, and redundant Row 3 strip) in Everyday Mode", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const human = runtime.seed.identity.actors[0]!;
+    const item = makeItem(human, {
+      id: "wi-everyday-1",
+      kind: "task",
+      state: "in_progress",
+      task_execution: {
+        control_revision: 1,
+        control_settled_revision: 1,
+        desired_control: "run",
+        execution_revision: 1,
+        execution_updated_at: "2026-08-01T00:00:00Z",
+        generation: 1,
+        pending_control: false,
+        status: "running",
+      },
+      title: "Everyday clean task",
+    });
+    runtime.seed.workItems = [item];
+
+    const modeValue = {
+      ComposerTools: () => null,
+      Invitation: () => null,
+      busy: false,
+      choose: vi.fn(),
+      completed: vi.fn(),
+      createRoom: vi.fn(),
+      direct: true,
+      explore: vi.fn(),
+      inChat: false,
+      invitation: undefined,
+      invite: vi.fn(),
+      markExplored: vi.fn(),
+      openActions: vi.fn(),
+      openSearch: vi.fn(),
+      openSettings: vi.fn(),
+      pending: 0,
+      preview: false,
+      reason: undefined,
+      request: undefined,
+      returnToChat: vi.fn(),
+      rooms: [],
+      setRequest: vi.fn(),
+      showExplore: false,
+      simple: true,
+    };
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <InterfaceContext value={modeValue}>
+            <MemoryRouter
+              initialEntries={["/t/tenant-northstar/dashboard/wi-everyday-1"]}
+            >
+              <Suspense fallback={null}>
+                <Routes>
+                  <Route
+                    element={<WorkItemsPage />}
+                    path="/t/:tenantId/dashboard/:workItemId"
+                  />
+                </Routes>
+              </Suspense>
+            </MemoryRouter>
+          </InterfaceContext>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const detail = await screen.findByRole("complementary", {
+      name: "Work Item details",
+    });
+    expect(
+      within(detail).getByRole("heading", { name: "Everyday clean task" }),
+    ).toBeVisible();
+    // Herdr task terminal button is hidden in Everyday Mode.
+    expect(
+      within(detail).queryByRole("button", { name: /Open task terminal/i }),
+    ).toBeNull();
+    // Redundant Row 3 status overview strip is omitted when the left sidebar is open.
+    expect(screen.queryByTestId("dashboard-status-overview")).toBeNull();
+    // Execution filter and export menu are hidden in Everyday Mode.
+    expect(screen.queryByRole("combobox", { name: "Execution" })).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: /Export & share/i }),
+    ).toBeNull();
+    // Engineering sidebar execution focus rows are hidden in Everyday Mode.
+    const sidebar = screen.getByRole("complementary", {
+      name: "Tasks sidebar",
+    });
+    expect(
+      within(sidebar).queryByRole("button", { name: /Agent running/i }),
+    ).toBeNull();
+    expect(
+      within(sidebar).queryByRole("button", { name: /Agent failed/i }),
+    ).toBeNull();
+    expect(
+      within(sidebar).getByRole("button", { name: /Mine/i }),
+    ).toBeVisible();
   });
 });

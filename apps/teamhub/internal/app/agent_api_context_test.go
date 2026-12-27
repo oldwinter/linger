@@ -59,6 +59,7 @@ func (c *countingReadCloser) Read(p []byte) (int, error) {
 func (c *countingReadCloser) Close() error { return nil }
 
 func TestAgentAPIDoesNotAcceptCallerExecutionAuthority(t *testing.T) {
+	t.Parallel()
 	for _, body := range []string{`{"execution_run_ref":"someone-elses-run"}`, `{"context_session_id":"session"}`, `{"expected_manifest_digest":"digest"}`, `{"source_inbox_ids":["room:unrelated"]}`} {
 		app := &App{}
 		router := newAgentAPITargetRouter()
@@ -89,6 +90,7 @@ func TestAgentAPIDoesNotAcceptCallerExecutionAuthority(t *testing.T) {
 }
 
 func TestAgentAPITargetDefersBodyReadUntilAfterAuthAndAllowsLargePackageImport(t *testing.T) {
+	t.Parallel()
 	validToken := "th_agent_" + strings.Repeat("a", 43)
 	validAuth := agentauth.Authorization{
 		Principal: &agentcredential.Principal{
@@ -221,6 +223,7 @@ func TestAgentAPITargetDefersBodyReadUntilAfterAuthAndAllowsLargePackageImport(t
 }
 
 func TestAgentAPIBodylessPostRejectsExecutionClaimsAfterAuth(t *testing.T) {
+	t.Parallel()
 	app := &App{}
 	router := newAgentAPITargetRouter()
 	router.POST("/api/agent/v1/computer/browser-connection", app.agentAPITarget, func(c *gin.Context) {
@@ -254,6 +257,7 @@ func TestAgentAPIBodylessPostRejectsExecutionClaimsAfterAuth(t *testing.T) {
 // The CLI names the Run it serves in a header. The message core checks the
 // claim before keeping it; a malformed or repeated header is rejected.
 func TestAgentAPIRunHeader(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		runIDs     []string
 		wantStatus int
@@ -292,6 +296,7 @@ func TestAgentAPIRunHeader(t *testing.T) {
 }
 
 func TestAgentAPIPreservesBusinessInput(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct{ route, token, body string }{
 		{"/api/agent/v1/messages", "th_agent_" + strings.Repeat("a", 43), `{"text":"hello","invocation_id":"operation"}`},
 		{"/api/agent/v1/files/file/body", "th_agent_" + strings.Repeat("a", 43), `[{"type":"paragraph","content":"execution_run_ref"}]`},
@@ -316,6 +321,7 @@ func TestAgentAPIPreservesBusinessInput(t *testing.T) {
 }
 
 func TestAgentAPIRejectsRuntimeAndServiceCredentials(t *testing.T) {
+	t.Parallel()
 	for _, token := range []string{"mcp_ctx_" + strings.Repeat("a", 43), "agent-service-token", ""} {
 		router := newAgentAPITargetRouter()
 		router.POST("/api/agent/v1/messages", (&App{}).agentAPITarget, func(c *gin.Context) {
@@ -338,6 +344,7 @@ func TestAgentAPIRejectsRuntimeAndServiceCredentials(t *testing.T) {
 // The CLI sends its configured Context. There is no Agent-wide Context: a
 // request either names a business resource or sends no Context at all.
 func TestAgentAPIContextKinds(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		kind, id   string
 		wantStatus int
@@ -379,6 +386,7 @@ func TestAgentAPIContextKinds(t *testing.T) {
 }
 
 func TestAgentAPISignedRunTokenIgnoresSpoofedOrOmittedHeaders(t *testing.T) {
+	t.Parallel()
 	signingKey := []byte("0123456789abcdef0123456789abcdef")
 	now := time.Now().UTC()
 	taskToken, err := agentcredential.SignRunToken(signingKey, agentcredential.RunTokenClaims{
@@ -442,6 +450,7 @@ func TestAgentAPISignedRunTokenIgnoresSpoofedOrOmittedHeaders(t *testing.T) {
 }
 
 func TestAgentAPISignedRunTokenRejectsTamperedAndExpired(t *testing.T) {
+	t.Parallel()
 	signingKey := []byte("0123456789abcdef0123456789abcdef")
 	now := time.Now().UTC()
 	expiredToken, err := agentcredential.SignRunToken(signingKey, agentcredential.RunTokenClaims{
@@ -501,6 +510,7 @@ func TestAgentAPISignedRunTokenRejectsTamperedAndExpired(t *testing.T) {
 }
 
 func TestAgentAPIReadOnlySweepRouteHardLock(t *testing.T) {
+	t.Parallel()
 	signingKey := []byte("0123456789abcdef0123456789abcdef")
 	now := time.Now().UTC()
 	sweepToken, err := agentcredential.SignRunToken(signingKey, agentcredential.RunTokenClaims{

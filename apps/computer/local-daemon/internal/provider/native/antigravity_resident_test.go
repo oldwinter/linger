@@ -96,7 +96,9 @@ func TestAntigravityResidentReusesAcrossTurnsWithMCPFront(t *testing.T) {
 }
 
 func TestAntigravityResidentRecyclesOnMCPAddAndRemove(t *testing.T) {
+	withResidentCap(t, antigravityResidents, 16)
 	t.Run("add", func(t *testing.T) {
+		t.Parallel()
 		u1, calls1 := agyMCPServer(t)
 		u2, calls2 := agyMCPServer(t)
 		h := newAgyResidentHarness(t, "turn", map[string]string{agyFakeMCPCallEnv: "1"})
@@ -141,6 +143,7 @@ func TestAntigravityResidentRecyclesOnMCPAddAndRemove(t *testing.T) {
 	})
 
 	t.Run("remove", func(t *testing.T) {
+		t.Parallel()
 		u1, calls1 := agyMCPServer(t)
 		u2, calls2 := agyMCPServer(t)
 		h := newAgyResidentHarness(t, "turn", map[string]string{agyFakeMCPCallEnv: "1"})
@@ -254,7 +257,9 @@ func TestAntigravityResidentHotUpdatesSystemPrompt(t *testing.T) {
 }
 
 func TestAntigravityResidentHotUpdatesModelAndEffortAndRevertsToDefault(t *testing.T) {
+	withResidentCap(t, antigravityResidents, 16)
 	t.Run("hot_update_and_revert", func(t *testing.T) {
+		t.Parallel()
 		h := newAgyResidentHarness(t, "turn", nil)
 		r1, err := h.runtime().Start(t.Context(), "t1", RunSpec{Dir: h.dir})
 		if err != nil {
@@ -312,6 +317,7 @@ func TestAntigravityResidentHotUpdatesModelAndEffortAndRevertsToDefault(t *testi
 	})
 
 	t.Run("recycles_when_server_omits_defaults", func(t *testing.T) {
+		t.Parallel()
 		h := newAgyResidentHarness(t, "turn", map[string]string{agyFakeNoDefaultsEnv: "1"})
 		r1, err := h.runtime().Start(t.Context(), "t1", RunSpec{
 			Dir: h.dir, Model: "gemini-flash", Effort: "medium",
@@ -340,7 +346,9 @@ func TestAntigravityResidentHotUpdatesModelAndEffortAndRevertsToDefault(t *testi
 }
 
 func TestAntigravityResidentCrossModelEffortAndEffortlessModelSwitch(t *testing.T) {
+	withResidentCap(t, antigravityResidents, 16)
 	t.Run("cross_model_clear_effort_recycles", func(t *testing.T) {
+		t.Parallel()
 		h := newAgyResidentHarness(t, "turn", nil)
 		r1, err := h.runtime().Start(t.Context(), "t1", RunSpec{
 			Dir: h.dir, Model: "gemini-pro", Effort: "high",
@@ -375,6 +383,7 @@ func TestAntigravityResidentCrossModelEffortAndEffortlessModelSwitch(t *testing.
 	})
 
 	t.Run("non_default_model_clear_effort_recycles", func(t *testing.T) {
+		t.Parallel()
 		h := newAgyResidentHarness(t, "turn", nil)
 		r1, err := h.runtime().Start(t.Context(), "t1", RunSpec{
 			Dir: h.dir, Model: "gemini-flash", Effort: "medium",
@@ -403,6 +412,7 @@ func TestAntigravityResidentCrossModelEffortAndEffortlessModelSwitch(t *testing.
 	})
 
 	t.Run("effortless_model_switch_does_not_skip_next_effort", func(t *testing.T) {
+		t.Parallel()
 		h := newAgyResidentHarness(t, "turn", nil)
 		// Turn 1 selects gemini-flash without an effort override; fake returns
 		// empty configOptions on set_config_option("model", "gemini-flash").
@@ -442,7 +452,9 @@ func TestAntigravityResidentCrossModelEffortAndEffortlessModelSwitch(t *testing.
 }
 
 func TestAntigravityResidentHotUpdateSystemPromptEdgeCases(t *testing.T) {
+	withResidentCap(t, antigravityResidents, 16)
 	t.Run("reapplies_model_and_effort_after_resume_reset", func(t *testing.T) {
+		t.Parallel()
 		h := newAgyResidentHarness(t, "turn", nil)
 		r1, err := h.runtime().Start(t.Context(), "t1", RunSpec{
 			Dir: h.dir, Model: "gemini-flash", Effort: "medium", SystemPrompt: "v1",
@@ -480,6 +492,7 @@ func TestAntigravityResidentHotUpdateSystemPromptEdgeCases(t *testing.T) {
 	})
 
 	t.Run("resume_error_self_heals_with_fresh_session", func(t *testing.T) {
+		t.Parallel()
 		h := newAgyResidentHarness(t, "resume-error", nil)
 		r1, err := h.runtime().Start(t.Context(), "t1", RunSpec{
 			Dir: h.dir, SystemPrompt: "v1",
@@ -517,6 +530,7 @@ func TestAntigravityResidentHotUpdateSystemPromptEdgeCases(t *testing.T) {
 	})
 
 	t.Run("resume_fallback_to_load_preserves_session_id", func(t *testing.T) {
+		t.Parallel()
 		h := newAgyResidentHarness(t, "resume-fallback-load", nil)
 		run, err := h.runtime().Start(t.Context(), "after restart", RunSpec{
 			Dir: h.dir, ResumeID: "persisted-session", ResumeRequired: true,
@@ -535,6 +549,7 @@ func TestAntigravityResidentHotUpdateSystemPromptEdgeCases(t *testing.T) {
 	})
 
 	t.Run("resume_and_load_missing_creates_new_session_and_continues", func(t *testing.T) {
+		t.Parallel()
 		h := newAgyResidentHarness(t, "resume-and-load-missing", nil)
 		r1, err := h.runtime().Start(t.Context(), "turn1", RunSpec{
 			Dir: h.dir, ResumeID: "dead-session-after-restart", ResumeRequired: true,
@@ -566,6 +581,7 @@ func TestAntigravityResidentHotUpdateSystemPromptEdgeCases(t *testing.T) {
 	})
 
 	t.Run("resume_auth_and_permission_errors_never_swallowed_or_parked", func(t *testing.T) {
+		t.Parallel()
 		for _, tc := range []struct {
 			mode     string
 			wantCode string
@@ -599,7 +615,9 @@ func TestAntigravityResidentHotUpdateSystemPromptEdgeCases(t *testing.T) {
 }
 
 func TestAntigravityResidentRecyclesOnMCPHeadersAndStdioTransition(t *testing.T) {
+	withResidentCap(t, antigravityResidents, 16)
 	t.Run("headers_changed", func(t *testing.T) {
+		t.Parallel()
 		u1, _ := agyMCPServer(t)
 		h := newAgyResidentHarness(t, "turn", map[string]string{agyFakeMCPCallEnv: "1"})
 		r1, err := h.runtime().Start(t.Context(), "t1", RunSpec{
@@ -633,6 +651,7 @@ func TestAntigravityResidentRecyclesOnMCPHeadersAndStdioTransition(t *testing.T)
 	})
 
 	t.Run("http_to_stdio", func(t *testing.T) {
+		t.Parallel()
 		u1, _ := agyMCPServer(t)
 		h := newAgyResidentHarness(t, "turn", nil)
 		r1, err := h.runtime().Start(t.Context(), "t1", RunSpec{
@@ -700,7 +719,9 @@ func TestAntigravityResidentBlankPrestartRecyclesPostTurnResident(t *testing.T) 
 }
 
 func TestAntigravityResidentSafetyBoundariesNeverPark(t *testing.T) {
+	withResidentCap(t, antigravityResidents, 16)
 	t.Run("cancel", func(t *testing.T) {
+		t.Parallel()
 		h := newAgyResidentHarness(t, "hang", nil)
 		ctx, cancel := context.WithCancel(t.Context())
 		run, err := h.runtime().Start(ctx, "hang", RunSpec{Dir: h.dir, ExposeTurnStarted: true})
@@ -719,8 +740,9 @@ func TestAntigravityResidentSafetyBoundariesNeverPark(t *testing.T) {
 	})
 
 	t.Run("timeout", func(t *testing.T) {
+		t.Parallel()
 		h := newAgyResidentHarness(t, "hang", nil)
-		run, err := h.runtime().Start(t.Context(), "hang", RunSpec{Dir: h.dir, Budget: 300 * time.Millisecond})
+		run, err := h.runtime().Start(t.Context(), "hang", RunSpec{Dir: h.dir, Budget: 120 * time.Millisecond})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -734,6 +756,7 @@ func TestAntigravityResidentSafetyBoundariesNeverPark(t *testing.T) {
 	})
 
 	t.Run("prompt_error", func(t *testing.T) {
+		t.Parallel()
 		h := newAgyResidentHarness(t, "prompt-error", nil)
 		run, err := h.runtime().Start(t.Context(), "fail", RunSpec{Dir: h.dir})
 		if err != nil {
@@ -749,6 +772,7 @@ func TestAntigravityResidentSafetyBoundariesNeverPark(t *testing.T) {
 	})
 
 	t.Run("model_not_offered", func(t *testing.T) {
+		t.Parallel()
 		h := newAgyResidentHarness(t, "turn", nil)
 		run, err := h.runtime().Start(t.Context(), "hi", RunSpec{Dir: h.dir, Model: "unknown-model"})
 		if err != nil {
@@ -764,6 +788,7 @@ func TestAntigravityResidentSafetyBoundariesNeverPark(t *testing.T) {
 	})
 
 	t.Run("session_not_found_fallback_failure_does_not_park", func(t *testing.T) {
+		t.Parallel()
 		h := newAgyResidentHarness(t, "load-and-new-error", nil)
 		run, err := h.runtime().Start(t.Context(), "hi", RunSpec{Dir: h.dir, ResumeID: "missing-session"})
 		if err != nil {
@@ -782,7 +807,7 @@ func TestAntigravityResidentSafetyBoundariesNeverPark(t *testing.T) {
 	})
 
 	t.Run("background", func(t *testing.T) {
-		shortenForTest(t, &antigravityQuietWindow, 200*time.Millisecond)
+		shortenForTest(t, &antigravityQuietWindow, 80*time.Millisecond)
 		h := newAgyResidentHarness(t, "background", nil)
 		run, err := h.runtime().Start(t.Context(), "bg", RunSpec{Dir: h.dir})
 		if err != nil {

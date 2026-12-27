@@ -94,6 +94,7 @@ import {
   computeRoutineStats,
   filterRoutines,
   groupRoutinesByRoom,
+  ineligibleCreationRooms,
   isRoutineTargetArchived,
   quotaWaitTasks,
   resolveRoutineRoomContext,
@@ -344,9 +345,17 @@ export function RoutinesPage() {
   }, [agents]);
 
   const creationRooms = useMemo(() => selectableCreationRooms(rooms), [rooms]);
+  const ineligibleRooms = useMemo(
+    () => ineligibleCreationRooms(rooms),
+    [rooms],
+  );
+  const allTargetPickerRooms = useMemo(
+    () => [...creationRooms, ...ineligibleRooms.map((item) => item.room)],
+    [creationRooms, ineligibleRooms],
+  );
   const roomLabelsById = useMemo(
-    () => buildRoutineRoomLabels(routines, roomsById, t, creationRooms),
-    [creationRooms, roomsById, routines, t],
+    () => buildRoutineRoomLabels(routines, roomsById, t, allTargetPickerRooms),
+    [allTargetPickerRooms, roomsById, routines, t],
   );
   const targets = useMemo(
     () =>
@@ -847,7 +856,11 @@ export function RoutinesPage() {
               ) : null}
               <Button
                 data-testid="global-new-routine-button"
-                disabled={creationRooms.length === 0 && !roomsQuery.isPending}
+                disabled={
+                  creationRooms.length === 0 &&
+                  ineligibleRooms.length === 0 &&
+                  !roomsQuery.isPending
+                }
                 onClick={() => setDialogState({ kind: "pick-target" })}
                 size="default"
                 tone="primary"
@@ -1076,7 +1089,7 @@ export function RoutinesPage() {
                     {t(m.emptyBody)}
                   </p>
                 </div>
-                {creationRooms.length > 0 ? (
+                {creationRooms.length > 0 || ineligibleRooms.length > 0 ? (
                   <Button
                     className="mt-1"
                     onClick={() => setDialogState({ kind: "pick-target" })}
@@ -1211,6 +1224,7 @@ export function RoutinesPage() {
 
       {dialogState?.kind === "pick-target" ? (
         <CreateRoutineTargetDialog
+          ineligibleRooms={ineligibleRooms}
           labelsById={roomLabelsById}
           onClose={() => setDialogState(null)}
           onSelect={(room) => setDialogState({ kind: "create", room })}

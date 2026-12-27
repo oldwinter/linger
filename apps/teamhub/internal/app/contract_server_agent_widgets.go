@@ -464,6 +464,10 @@ func (a *App) deleteAgentPinnedWidget(c *gin.Context) {
 		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Explicit widget_id is required to delete a pinned widget")
 		return
 	}
+	expectedVersion, ok := a.parseOptionalExpectedStateVersion(c, req.ExpectedStateVersion)
+	if !ok {
+		return
+	}
 	if hasControlOrInvalidUTF8(derefString(req.Rationale), true) || hasControlOrInvalidUTF8(derefString(req.OperationId), false) {
 		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Pinned widget deletion request contains invalid characters")
 		return
@@ -476,6 +480,40 @@ func (a *App) deleteAgentPinnedWidget(c *gin.Context) {
 	if a.writeAgentPinnedWidgetError(c, "preflight delete agent pinned widget", err) {
 		return
 	}
+	currentVersion := widgetStateVersion(existing)
+	if !a.verifyAgentExpectedStateVersion(c, expectedVersion, currentVersion, "Pinned widget") {
+		return
+	}
+	summaryLine := fmt.Sprintf("Delete pinned live card %q (%s)", truncateRunesStr(StripHostPaths(existing.Title), 80), existing.ID)
+	if derefBool(req.DryRun) {
+		stateBefore := "pinned"
+		if existing.DesktopPinned {
+			stateBefore = "desktop_pinned"
+		}
+		a.writeAgentDryRunPlan(c, auth, agentDryRunPlanSpec{
+			Action:               "widgets_delete",
+			RequiresConfirmation: true,
+			AffectedCount:        1,
+			ExpectedStateVersion: currentVersion,
+			RiskFlags: []teamhubagentapi.AgentDryRunRiskFlag{
+				teamhubagentapi.AgentDryRunRiskFlagDestructive,
+				teamhubagentapi.AgentDryRunRiskFlagIrreversible,
+				teamhubagentapi.AgentDryRunRiskFlagConfirmationRequired,
+			},
+			ResourceType: "pinned_widget",
+			TargetID:     existing.ID,
+			TargetName:   existing.Title,
+			StateBefore:  stateBefore,
+			StateAfter:   "deleted",
+			Summary:      summaryLine,
+			Changes: []teamhubagentapi.AgentDryRunDiffChange{
+				dryRunDiffChange("widget_id", existing.ID, "deleted"),
+				dryRunDiffChange("title", truncateRunesStr(SanitizeAgentSensitiveText(existing.Title), 120), ""),
+				dryRunDiffChange("desktop_pinned", strconv.FormatBool(existing.DesktopPinned), "false"),
+			},
+		})
+		return
+	}
 	paramsBytes, err := json.Marshal(widgetDeleteConfirmParams{
 		TenantID: auth.TenantID,
 		WidgetID: existing.ID,
@@ -484,12 +522,11 @@ func (a *App) deleteAgentPinnedWidget(c *gin.Context) {
 		a.writeAgentAPIError(c, http.StatusInternalServerError, teamhubagentapi.AgentApiErrorCodeInternalError, "Could not prepare pinned widget deletion confirmation")
 		return
 	}
-	summaryLine := fmt.Sprintf("Delete pinned live card %q (%s)", truncateRunesStr(StripHostPaths(existing.Title), 80), existing.ID)
 	a.createAndWriteCliConfirmation(c, auth, CliConfirmationSpec{
 		ActionCode:           cliActionCodeWidgetsDelete,
 		Domain:               "widgets",
 		RiskLevel:            "high",
-		ExpectedStateVersion: widgetStateVersion(existing),
+		ExpectedStateVersion: currentVersion,
 		Params:               paramsBytes,
 		FrozenDiff: []typedcard.CliActionDiffItem{
 			{Field: "widget_id", Before: existing.ID, After: "deleted"},

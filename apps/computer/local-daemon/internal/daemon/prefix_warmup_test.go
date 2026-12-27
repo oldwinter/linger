@@ -30,6 +30,7 @@ func seedPinnedSkills(cache *native.PinnedMinimalSkillsCache, model string, entr
 }
 
 func TestPrefixWarmupRunnerPrerequisitesAndUnsupported(t *testing.T) {
+	t.Parallel()
 	var fetches atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/token-a/static-prefixes/v1" {
@@ -53,7 +54,7 @@ func TestPrefixWarmupRunnerPrerequisitesAndUnsupported(t *testing.T) {
 		},
 		ManagedMCPExtension: "/opt/tools/pi-mcp.mjs",
 		HTTPClient:          server.Client(),
-		RunWarmup: func(context.Context, native.Profile, string, string, string, string, native.StrataPinSpec, json.RawMessage) error {
+		RunWarmup: func(context.Context, native.Profile, string, string, string, string, native.StrataPinSpec, json.RawMessage, ...native.PiPrefixWarmupOptions) error {
 			invoked.Add(1)
 			return nil
 		},
@@ -96,6 +97,7 @@ func TestPrefixWarmupRunnerPrerequisitesAndUnsupported(t *testing.T) {
 }
 
 func TestPrefixWarmupRunnerRejectsInvalidV1Bundle(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name    string
 		payload map[string]any
@@ -144,7 +146,7 @@ func TestPrefixWarmupRunnerRejectsInvalidV1Bundle(t *testing.T) {
 				},
 				ManagedMCPExtension: "/opt/tools/pi-mcp.mjs",
 				HTTPClient:          server.Client(),
-				RunWarmup: func(context.Context, native.Profile, string, string, string, string, native.StrataPinSpec, json.RawMessage) error {
+				RunWarmup: func(context.Context, native.Profile, string, string, string, string, native.StrataPinSpec, json.RawMessage, ...native.PiPrefixWarmupOptions) error {
 					invoked.Add(1)
 					return nil
 				},
@@ -167,6 +169,7 @@ func TestPrefixWarmupRunnerRejectsInvalidV1Bundle(t *testing.T) {
 }
 
 func TestPrefixWarmupRunnerSelectsVariantAndCleansTempDir(t *testing.T) {
+	t.Parallel()
 	var fetchesA atomic.Int32
 	var fetchesB atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -230,7 +233,7 @@ func TestPrefixWarmupRunnerSelectsVariantAndCleansTempDir(t *testing.T) {
 		TeamHubCLI:           true,
 		TempBase:             tempBase,
 		HTTPClient:           server.Client(),
-		RunWarmup: func(_ context.Context, profile native.Profile, dir, instructionsFile, model, _ string, pin native.StrataPinSpec, mcpConfig json.RawMessage) error {
+		RunWarmup: func(_ context.Context, profile native.Profile, dir, instructionsFile, model, _ string, pin native.StrataPinSpec, mcpConfig json.RawMessage, _ ...native.PiPrefixWarmupOptions) error {
 			content, err := os.ReadFile(instructionsFile)
 			if err != nil {
 				t.Fatal(err)
@@ -319,6 +322,7 @@ func TestPrefixWarmupRunnerSelectsVariantAndCleansTempDir(t *testing.T) {
 }
 
 func TestPrefixWarmupRunnerHonorsDefaultTierCompactAbove128K(t *testing.T) {
+	t.Parallel()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/conn/static-prefixes/v1" {
 			http.NotFound(w, r)
@@ -347,7 +351,7 @@ func TestPrefixWarmupRunnerHonorsDefaultTierCompactAbove128K(t *testing.T) {
 		},
 		ManagedMCPExtension: "/opt/tools/pi-mcp.mjs",
 		HTTPClient:          server.Client(),
-		RunWarmup: func(_ context.Context, _ native.Profile, _, instructionsFile, _, _ string, _ native.StrataPinSpec, _ json.RawMessage) error {
+		RunWarmup: func(_ context.Context, _ native.Profile, _, instructionsFile, _, _ string, _ native.StrataPinSpec, _ json.RawMessage, _ ...native.PiPrefixWarmupOptions) error {
 			raw, err := os.ReadFile(instructionsFile)
 			if err != nil {
 				return err
@@ -388,6 +392,7 @@ func TestPrefixWarmupRunnerHonorsDefaultTierCompactAbove128K(t *testing.T) {
 }
 
 func TestPrefixWarmupRunnerSelectsMinimalVariantWithCompactFallback(t *testing.T) {
+	t.Parallel()
 	includeMinimal := true
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/conn/static-prefixes/v1" {
@@ -425,7 +430,7 @@ func TestPrefixWarmupRunnerSelectsMinimalVariantWithCompactFallback(t *testing.T
 		ToolGuide:           "ToolGuide",
 		TeamHubCLI:          true,
 		HTTPClient:          server.Client(),
-		RunWarmup: func(_ context.Context, _ native.Profile, _ string, instructionsFile, _, _ string, _ native.StrataPinSpec, _ json.RawMessage) error {
+		RunWarmup: func(_ context.Context, _ native.Profile, _ string, instructionsFile, _, _ string, _ native.StrataPinSpec, _ json.RawMessage, _ ...native.PiPrefixWarmupOptions) error {
 			data, err := os.ReadFile(instructionsFile)
 			if err != nil {
 				return err
@@ -469,6 +474,7 @@ func TestPrefixWarmupRunnerSelectsMinimalVariantWithCompactFallback(t *testing.T
 }
 
 func TestPrefixWarmupRunnerSelectsLocalMinimalThresholdWithFallback(t *testing.T) {
+	t.Parallel()
 	includeLocalThreshold := true
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/conn/static-prefixes/v1" {
@@ -503,7 +509,7 @@ func TestPrefixWarmupRunnerSelectsLocalMinimalThresholdWithFallback(t *testing.T
 		ToolGuide:           "ToolGuide",
 		TeamHubCLI:          true,
 		HTTPClient:          server.Client(),
-		RunWarmup: func(_ context.Context, _ native.Profile, _ string, instructionsFile, _, _ string, _ native.StrataPinSpec, _ json.RawMessage) error {
+		RunWarmup: func(_ context.Context, _ native.Profile, _ string, instructionsFile, _, _ string, _ native.StrataPinSpec, _ json.RawMessage, _ ...native.PiPrefixWarmupOptions) error {
 			data, err := os.ReadFile(instructionsFile)
 			if err != nil {
 				return err
@@ -584,6 +590,7 @@ func TestPrefixWarmupRunnerSelectsLocalMinimalThresholdWithFallback(t *testing.T
 }
 
 func TestPrefixWarmupRunnerOpensAndClosesMCPServersOnce(t *testing.T) {
+	t.Parallel()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/conn/static-prefixes/v1" {
 			http.NotFound(w, r)
@@ -619,7 +626,7 @@ func TestPrefixWarmupRunnerOpensAndClosesMCPServersOnce(t *testing.T) {
 			opens.Add(1)
 			return wantMCP, func() { closes.Add(1) }, nil
 		},
-		RunWarmup: func(_ context.Context, _ native.Profile, _ string, _ string, _, _ string, pin native.StrataPinSpec, mcpConfig json.RawMessage) error {
+		RunWarmup: func(_ context.Context, _ native.Profile, _ string, _ string, _, _ string, pin native.StrataPinSpec, mcpConfig json.RawMessage, _ ...native.PiPrefixWarmupOptions) error {
 			if closes.Load() != 0 {
 				t.Fatalf("MCP server closed before warm-up pin %s completed", pin.Name)
 			}
@@ -649,6 +656,7 @@ func TestPrefixWarmupRunnerOpensAndClosesMCPServersOnce(t *testing.T) {
 }
 
 func TestPrefixWarmupRunnerPassesWindowsGitBashQueryParamWhenNegotiated(t *testing.T) {
+	t.Parallel()
 	var seenQueries []string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/conn/static-prefixes/v1" {
@@ -680,7 +688,7 @@ func TestPrefixWarmupRunnerPassesWindowsGitBashQueryParamWhenNegotiated(t *testi
 		WindowsGitBashPath:   `C:\Linger\resources\runtime\git-bash\bin\bash.exe`,
 		WindowsGitBashReport: func() *bool { return report },
 		HTTPClient:           server.Client(),
-		RunWarmup: func(_ context.Context, profile native.Profile, _ string, _ string, _, _ string, _ native.StrataPinSpec, _ json.RawMessage) error {
+		RunWarmup: func(_ context.Context, profile native.Profile, _ string, _ string, _, _ string, _ native.StrataPinSpec, _ json.RawMessage, _ ...native.PiPrefixWarmupOptions) error {
 			seenBashPaths = append(seenBashPaths, profile.WindowsGitBashPath)
 			return nil
 		},
@@ -709,6 +717,7 @@ func TestPrefixWarmupRunnerPassesWindowsGitBashQueryParamWhenNegotiated(t *testi
 }
 
 func TestPrefixWarmupRunnerMultiEffortStartPositionDiskPinsAndPreemption(t *testing.T) {
+	t.Parallel()
 	contentServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/conn/static-prefixes/v1" {
 			http.NotFound(w, r)
@@ -791,7 +800,7 @@ func TestPrefixWarmupRunnerMultiEffortStartPositionDiskPinsAndPreemption(t *test
 			ManagedMCPExtension: "/opt/tools/pi-mcp.mjs",
 			HTTPClient:          contentServer.Client(),
 			EndpointHTTPClient:  polyServer.Client(),
-			RunWarmup: func(_ context.Context, _ native.Profile, _ string, _ string, _ string, effort string, pin native.StrataPinSpec, _ json.RawMessage) error {
+			RunWarmup: func(_ context.Context, _ native.Profile, _ string, _ string, _ string, effort string, pin native.StrataPinSpec, _ json.RawMessage, _ ...native.PiPrefixWarmupOptions) error {
 				*calls = append(*calls, warmupCall{effort: effort, pin: pin})
 				if failPin != "" && pin.Name == failPin {
 					return os.ErrDeadlineExceeded
@@ -937,7 +946,7 @@ func TestPrefixWarmupRunnerMultiEffortStartPositionDiskPinsAndPreemption(t *test
 	runner7.WarmupMCPServers = func(context.Context) (json.RawMessage, func(), error) {
 		return json.RawMessage(`{"mcpServers":{}}`), func() { mcpClosed.Store(true) }, nil
 	}
-	runner7.RunWarmup = func(stepCtx context.Context, _ native.Profile, _ string, _ string, _ string, effort string, pin native.StrataPinSpec, mcpCfg json.RawMessage) error {
+	runner7.RunWarmup = func(stepCtx context.Context, _ native.Profile, _ string, _ string, _ string, effort string, pin native.StrataPinSpec, mcpCfg json.RawMessage, _ ...native.PiPrefixWarmupOptions) error {
 		if mcpClosed.Load() || len(mcpCfg) == 0 {
 			t.Errorf("MCP was closed or empty during %s", pin.Name)
 		}
@@ -982,6 +991,7 @@ func TestPrefixWarmupRunnerMultiEffortStartPositionDiskPinsAndPreemption(t *test
 }
 
 func TestResolvePrefixWarmupEffortsEdgeCases(t *testing.T) {
+	t.Parallel()
 	// Disjoint model and server capabilities: avoid unsupported explicit efforts.
 	ram, disk := resolvePrefixWarmupEfforts(
 		localmodels.PrefixWarmupTarget{Efforts: []string{"low", "xhigh"}, DefaultEffort: "low"},
@@ -1020,6 +1030,7 @@ func TestResolvePrefixWarmupEffortsEdgeCases(t *testing.T) {
 }
 
 func TestPrefixWarmupRunnerRequireTransactionalLayerSeparation(t *testing.T) {
+	t.Parallel()
 	contentServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/conn/static-prefixes/v1" {
 			http.NotFound(w, r)
@@ -1059,7 +1070,7 @@ func TestPrefixWarmupRunnerRequireTransactionalLayerSeparation(t *testing.T) {
 		TempBase:           t.TempDir(),
 		HTTPClient:         contentServer.Client(),
 		EndpointHTTPClient: polyServer.Client(),
-		RunWarmup: func(_ context.Context, _ native.Profile, _ string, _ string, _ string, _ string, pin native.StrataPinSpec, _ json.RawMessage) error {
+		RunWarmup: func(_ context.Context, _ native.Profile, _ string, _ string, _ string, _ string, pin native.StrataPinSpec, _ json.RawMessage, _ ...native.PiPrefixWarmupOptions) error {
 			layer1Pins = append(layer1Pins, pin)
 			return nil
 		},
@@ -1137,6 +1148,7 @@ func writeWarmupSkillFixture(t *testing.T, workspaceDir, name, description strin
 }
 
 func TestPrefixWarmupRunnerPinsCommonMinimalSkills(t *testing.T) {
+	t.Parallel()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/conn/static-prefixes/v1" {
 			http.NotFound(w, r)
@@ -1189,7 +1201,7 @@ func TestPrefixWarmupRunnerPinsCommonMinimalSkills(t *testing.T) {
 		ContextViewsDir:     contextViewsDir,
 		PinnedSkills:        cache,
 		HTTPClient:          server.Client(),
-		RunWarmup: func(_ context.Context, _ native.Profile, _ string, instructionsFile, model, _ string, _ native.StrataPinSpec, _ json.RawMessage) error {
+		RunWarmup: func(_ context.Context, _ native.Profile, _ string, instructionsFile, model, _ string, _ native.StrataPinSpec, _ json.RawMessage, _ ...native.PiPrefixWarmupOptions) error {
 			// Pin must be cleared before warmup completes so no Run observes an unconfirmed pin.
 			if got := cache.Get(model); got != nil {
 				t.Fatalf("cache should be cleared during warmup, got %#v", got)
@@ -1330,6 +1342,7 @@ func TestPrefixWarmupRunnerPinsCommonMinimalSkills(t *testing.T) {
 }
 
 func TestPrefixWarmupRunnerFencesSupersededAndCanceledWarmups(t *testing.T) {
+	t.Parallel()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/conn/static-prefixes/v1" {
 			http.NotFound(w, r)
@@ -1369,7 +1382,7 @@ func TestPrefixWarmupRunnerFencesSupersededAndCanceledWarmups(t *testing.T) {
 		ContextViewsDir:     oldViews,
 		PinnedSkills:        cache,
 		HTTPClient:          server.Client(),
-		RunWarmup: func(context.Context, native.Profile, string, string, string, string, native.StrataPinSpec, json.RawMessage) error {
+		RunWarmup: func(context.Context, native.Profile, string, string, string, string, native.StrataPinSpec, json.RawMessage, ...native.PiPrefixWarmupOptions) error {
 			select {
 			case <-inFirstRun:
 			default:
@@ -1402,7 +1415,7 @@ func TestPrefixWarmupRunnerFencesSupersededAndCanceledWarmups(t *testing.T) {
 		ContextViewsDir:     newViews,
 		PinnedSkills:        cache,
 		HTTPClient:          server.Client(),
-		RunWarmup: func(context.Context, native.Profile, string, string, string, string, native.StrataPinSpec, json.RawMessage) error {
+		RunWarmup: func(context.Context, native.Profile, string, string, string, string, native.StrataPinSpec, json.RawMessage, ...native.PiPrefixWarmupOptions) error {
 			return nil
 		},
 	}
@@ -1436,7 +1449,7 @@ func TestPrefixWarmupRunnerFencesSupersededAndCanceledWarmups(t *testing.T) {
 		ContextViewsDir:     oldViews,
 		PinnedSkills:        cache,
 		HTTPClient:          server.Client(),
-		RunWarmup: func(context.Context, native.Profile, string, string, string, string, native.StrataPinSpec, json.RawMessage) error {
+		RunWarmup: func(context.Context, native.Profile, string, string, string, string, native.StrataPinSpec, json.RawMessage, ...native.PiPrefixWarmupOptions) error {
 			cancel()
 			return nil
 		},
@@ -1488,6 +1501,7 @@ func (m *pinnedSkillsLocalModels) ManagedPiDirFor(piModel string) string {
 }
 
 func TestDaemonApplyPinnedMinimalSkills(t *testing.T) {
+	t.Parallel()
 	serviceCommand := []string{"/opt/linger/bin/linger-computer", "--config", "/etc/linger/config.json"}
 	const (
 		toolGuide   = "StaticToolGuide"
@@ -1806,6 +1820,7 @@ func TestDaemonApplyPinnedMinimalSkills(t *testing.T) {
 }
 
 func TestPrefixWarmupPreservesPersistedPinOnFetchErrorAndCommitsBeforeDiskEfforts(t *testing.T) {
+	t.Parallel()
 	const model = "localmodels-lib-qwen4/Qwen4-24K"
 
 	t.Run("transient HTTP 500 preserves persisted pin while 404 invalidates it", func(t *testing.T) {
@@ -1915,7 +1930,7 @@ func TestPrefixWarmupPreservesPersistedPinOnFetchErrorAndCommitsBeforeDiskEffort
 					SupportedEfforts: []string{"low", "high"},
 				}
 			},
-			RunWarmup: func(ctx context.Context, _ native.Profile, _, _, _, _ string, pin native.StrataPinSpec, _ json.RawMessage) error {
+			RunWarmup: func(ctx context.Context, _ native.Profile, _, _, _, _ string, pin native.StrataPinSpec, _ json.RawMessage, _ ...native.PiPrefixWarmupOptions) error {
 				if pin.Resident == "disk" {
 					seenDuringDisk = cache.Get(model)
 					cancelWarmup()
@@ -1950,6 +1965,7 @@ func TestPrefixWarmupPreservesPersistedPinOnFetchErrorAndCommitsBeforeDiskEffort
 }
 
 func TestPinnedMinimalSkillsSurvivesCleanCloseAndEvictsWhenUnavailable(t *testing.T) {
+	t.Parallel()
 	persistPath := filepath.Join(t.TempDir(), "state", "pinned-minimal-skills.json")
 
 	const localPiModel = "localmodels-lib-qwen4/Qwen4-24K"
@@ -1999,6 +2015,7 @@ func TestPinnedMinimalSkillsSurvivesCleanCloseAndEvictsWhenUnavailable(t *testin
 }
 
 func TestPrepareRoomPrefixWarmupTargetAlignsPinnedMinimalSkills(t *testing.T) {
+	t.Parallel()
 	serviceCommand := []string{"/opt/linger/bin/linger-computer", "--config", "/etc/linger/config.json"}
 	const (
 		toolGuide  = "StaticToolGuide"
@@ -2157,6 +2174,7 @@ func TestPrepareRoomPrefixWarmupTargetAlignsPinnedMinimalSkills(t *testing.T) {
 }
 
 func TestPrefixWarmupCancelBeforeClearIfGenAndSuperseded404(t *testing.T) {
+	t.Parallel()
 	const model = "localmodels-lib-qwen4/Qwen4-24K"
 
 	t.Run("canceling ctx before ClearIfGen preserves persisted pin without calling RunWarmup", func(t *testing.T) {
@@ -2197,7 +2215,7 @@ func TestPrefixWarmupCancelBeforeClearIfGenAndSuperseded404(t *testing.T) {
 				cancelWarmup()
 				return nil, nil, nil
 			},
-			RunWarmup: func(context.Context, native.Profile, string, string, string, string, native.StrataPinSpec, json.RawMessage) error {
+			RunWarmup: func(context.Context, native.Profile, string, string, string, string, native.StrataPinSpec, json.RawMessage, ...native.PiPrefixWarmupOptions) error {
 				runCalls.Add(1)
 				return nil
 			},
@@ -2314,4 +2332,282 @@ func TestPrefixWarmupCancelBeforeClearIfGenAndSuperseded404(t *testing.T) {
 			t.Fatalf("cache.Get = %#v, want %#v", got, want)
 		}
 	})
+}
+
+func TestApplyPinnedMinimalSkillsAndRoomWarmupSeparateContextWorkspace(t *testing.T) {
+	serviceCommand := []string{"/opt/linger/bin/linger-computer", "--config", "/etc/linger/config.json"}
+	const (
+		toolGuide  = "StaticToolGuide"
+		teamHubBin = "/opt/linger/cli"
+		staticPart = "StaticCoreMinimal"
+		model64K   = "localmodels-lib-omlx-qwen/Qwen3.5-9B-oQ4e"
+	)
+
+	pinned := []native.PiSkillEntry{
+		{Name: "alpha", Hint: "Alpha workflow"},
+		{Name: "beta", Hint: "Beta workflow"},
+	}
+	extraEntries := []native.PiSkillEntry{
+		{Name: "extra-1", Hint: "Extra skill one"},
+	}
+	skillBlock := native.FormatPiMinimalSkillIndex(pinned)
+	wantExtraBlock := native.FormatPiAdditionalSkillIndex(extraEntries)
+
+	// Visible workspace has NO .agents/skills; Context View workspace holds .agents/skills.
+	visibleWS := t.TempDir()
+	contextWS := t.TempDir()
+	for _, entry := range pinned {
+		writeWarmupSkillFixture(t, contextWS, entry.Name, entry.Hint+".")
+	}
+	for _, entry := range extraEntries {
+		writeWarmupSkillFixture(t, contextWS, entry.Name, entry.Hint+".")
+	}
+
+	guides := append(lingercontext.PiDaemonStaticGuides(serviceCommand, toolGuide, "", true, true, true, false), skillBlock)
+	omlxLayer1Prefix := lingercontext.AssembleOMLXWarmupSystemPrompt(staticPart, guides)
+	polyLayer1Prefix := strings.TrimSuffix(lingercontext.AssembleWarmupSystemPrompt(staticPart, guides), "\n\n"+lingercontext.StaticPrefixEndMarker)
+	if omlxLayer1Prefix != polyLayer1Prefix {
+		t.Fatalf("Layer-1 static prefixes diverged:\nomlx=%q\npoly=%q", omlxLayer1Prefix, polyLayer1Prefix)
+	}
+
+	cmd := protocol.Command{
+		TenantID:            "tenant-acme",
+		AgentID:             "agent-1",
+		RegistrationID:      "reg-pi",
+		AssignmentRevision:  1,
+		WorkspaceGrantID:    "grant-local",
+		RuntimeType:         "pi",
+		HostAccess:          "trusted",
+		ExecutionContextKey: `["meta","agent-1","room","room-separate-ws"]`,
+		ContextViewRef:      json.RawMessage(`{"receipt_ref":"receipt-1"}`),
+	}
+
+	resolveSeparateSpec := func(t *testing.T, contextWindow int, engine string) provider.OperationSpec {
+		t.Helper()
+		resolver := lingercontext.ExecutionResolver{
+			ServiceCommand: serviceCommand,
+			TeamHubCLIBin:  teamHubBin,
+			ToolGuide:      toolGuide,
+			CLICredentials: pinnedSkillsFakeCLI{},
+			Providers: map[string]lingercontext.ProviderInstallation{
+				"pi": {
+					Type: "pi", ExecutablePath: "/local/bin/pi", ModelGateway: true, APILink: true,
+					DefaultModel:   model64K,
+					ContextWindows: map[string]int{model64K: contextWindow},
+				},
+			},
+			WorkspaceGrants: map[string]lingercontext.WorkspaceGrant{
+				"grant-local": {GrantID: "grant-local", TenantID: "tenant-acme", Path: visibleWS},
+			},
+			Views: pinnedSkillsTestViews{root: contextWS},
+			Registrations: map[string]lingercontext.RegistrationBinding{
+				"reg-pi": {RegistrationID: "reg-pi", TenantID: "tenant-acme", OwnerActorID: "actor-alice", ProviderType: "pi", Status: registration.StatusOnline},
+			},
+		}
+		reqPayload := json.RawMessage(`{
+			"kind":"run.start",
+			"runtime":{"type":"pi","model":"` + model64K + `"},
+			"session_options":{"thread_name":"Meta","base_instructions":"Agent Persona","developer_instructions":"` + staticPart + `\n\n` + lingercontext.StaticPrefixEndMarker + `\n\nDynamicMeta"},
+			"session":{},
+			"input":{"type":"text","text":"Hi"}
+		}`)
+		spec, err := resolver.Resolve(t.Context(), cmd, reqPayload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		spec = bindOperationSpec(cmd, spec)
+		spec.WorkingDirectory = visibleWS
+		spec.CLIWorkspaceDirectory = contextWS
+		spec.LocalEngine = engine
+		spec.CreateProviderSessionID = "sess-cold-separate"
+		if spec.ContextWorkspaceDir() != contextWS {
+			t.Fatalf("ContextWorkspaceDir() = %q, want %q", spec.ContextWorkspaceDir(), contextWS)
+		}
+		return spec
+	}
+
+	t.Run("pinned_minimal_skills_align_layer1_layer2_and_live_pi", func(t *testing.T) {
+		cache := native.NewPinnedMinimalSkillsCache()
+		seedPinnedSkills(cache, model64K, pinned)
+		d := &Daemon{
+			executor:            provider.Executor{RuntimeHomeRoot: t.TempDir()},
+			pinnedMinimalSkills: cache,
+		}
+
+		for _, engine := range []string{localmodels.EngineOMLX, "polystrata"} {
+			t.Run(engine, func(t *testing.T) {
+				rawSpec := resolveSeparateSpec(t, 64*1024, engine)
+
+				// Live Pi path: applyPinnedMinimalSkills + EffectivePiSystemPrompt(executor RunSpec).
+				liveSpec := rawSpec
+				d.applyPinnedMinimalSkills(&liveSpec)
+				if !liveSpec.SkillsIndexed {
+					t.Fatal("applyPinnedMinimalSkills failed when skills live in CLIWorkspaceDirectory")
+				}
+				if gotStatic := liveSpec.SystemPrompt[:liveSpec.StaticPrefixBytes]; gotStatic != omlxLayer1Prefix {
+					t.Fatalf("live static prefix mismatch:\ngot =%q\nwant=%q", gotStatic, omlxLayer1Prefix)
+				}
+				if !strings.HasSuffix(liveSpec.SystemPrompt, "\n\nDynamicMeta\n\n"+wantExtraBlock) {
+					t.Fatalf("live prompt missing trailing <additional-skills>: %q", liveSpec.SystemPrompt)
+				}
+				liveEffective := native.EffectivePiSystemPrompt(native.RunSpec{
+					Dir:                liveSpec.WorkingDirectory,
+					SkillsDir:          liveSpec.ContextWorkspaceDir(),
+					Model:              liveSpec.Model,
+					DefaultModel:       liveSpec.DefaultModel,
+					ContextWindow:      liveSpec.ContextWindow,
+					DisableMicroPrefix: d.executor.DisableMicroPrefix,
+					SystemPrompt:       liveSpec.SystemPrompt,
+					SkillsIndexed:      liveSpec.SkillsIndexed,
+				})
+				if liveEffective != liveSpec.SystemPrompt {
+					t.Fatalf("live EffectivePiSystemPrompt mutated indexed prompt:\ngot =%q\nwant=%q", liveEffective, liveSpec.SystemPrompt)
+				}
+
+				// Layer-2 Room warmup path must match live Pi byte-for-byte.
+				target, ok := d.prepareRoomPrefixWarmupTarget(cmd, rawSpec)
+				if !ok {
+					t.Fatal("prepareRoomPrefixWarmupTarget returned ok=false, want true")
+				}
+				if !target.spec.SkillsIndexed {
+					t.Fatal("prepareRoomPrefixWarmupTarget did not mark SkillsIndexed=true")
+				}
+				if target.req.WorkingDir != visibleWS || target.req.SkillsDir != "" {
+					t.Fatalf("unexpected Layer-2 dirs: WorkingDir=%q SkillsDir=%q", target.req.WorkingDir, target.req.SkillsDir)
+				}
+				if target.req.SystemPrompt != liveEffective {
+					t.Fatalf("Layer-2 SystemPrompt mismatch with live Pi:\ngot =%q\nwant=%q", target.req.SystemPrompt, liveEffective)
+				}
+				if target.req.SystemPrompt[:target.spec.StaticPrefixBytes] != omlxLayer1Prefix {
+					t.Fatalf("Layer-2 static prefix mismatch with Layer-1:\ngot =%q\nwant=%q",
+						target.req.SystemPrompt[:target.spec.StaticPrefixBytes], omlxLayer1Prefix)
+				}
+			})
+		}
+
+		// reuseOrApplyPinnedMinimalSkills must not reuse stale pins when CLIWorkspaceDirectory changes.
+		prepared := resolveSeparateSpec(t, 64*1024, localmodels.EngineOMLX)
+		prePrompt := prepared.SystemPrompt
+		preStatic := prepared.StaticPrefixBytes
+		d.applyPinnedMinimalSkills(&prepared)
+		if !prepared.SkillsIndexed {
+			t.Fatal("prepared spec was not indexed")
+		}
+		switched := resolveSeparateSpec(t, 64*1024, localmodels.EngineOMLX)
+		switched.CLIWorkspaceDirectory = t.TempDir() // empty Context View with no skills
+		d.reuseOrApplyPinnedMinimalSkills(&switched, prepared, prePrompt, preStatic)
+		if switched.SkillsIndexed || strings.Contains(switched.SystemPrompt, "<skills>") {
+			t.Fatalf("reuseOrApplyPinnedMinimalSkills reused stale pin after CLIWorkspaceDirectory changed: indexed=%t prompt=%q",
+				switched.SkillsIndexed, switched.SystemPrompt)
+		}
+	})
+
+	t.Run("unpinned_compact_skills_index_uses_context_workspace_dir_for_layer2_parity", func(t *testing.T) {
+		// 128K model with empty pinned cache: applyPinnedMinimalSkills skips,
+		// and live Pi EffectivePiSystemPrompt reads compact skills from SkillsDir=ContextWorkspaceDir().
+		d := &Daemon{
+			executor:            provider.Executor{RuntimeHomeRoot: t.TempDir()},
+			pinnedMinimalSkills: native.NewPinnedMinimalSkillsCache(),
+		}
+		rawSpec := resolveSeparateSpec(t, 128*1024, localmodels.EngineOMLX)
+
+		liveSpec := rawSpec
+		d.applyPinnedMinimalSkills(&liveSpec)
+		if liveSpec.SkillsIndexed {
+			t.Fatal("expected SkillsIndexed=false on 128K unpinned spec")
+		}
+		liveEffective := native.EffectivePiSystemPrompt(native.RunSpec{
+			Dir:                liveSpec.WorkingDirectory,
+			SkillsDir:          liveSpec.ContextWorkspaceDir(),
+			Model:              liveSpec.Model,
+			DefaultModel:       liveSpec.DefaultModel,
+			ContextWindow:      liveSpec.ContextWindow,
+			DisableMicroPrefix: d.executor.DisableMicroPrefix,
+			SystemPrompt:       liveSpec.SystemPrompt,
+			SkillsIndexed:      liveSpec.SkillsIndexed,
+		})
+		wantSkillPath := filepath.ToSlash(filepath.Join(contextWS, ".agents", "skills")) + "/<name>/SKILL.md"
+		if !strings.Contains(liveEffective, wantSkillPath) {
+			t.Fatalf("live EffectivePiSystemPrompt missing context workspace skills path %q:\n%s", wantSkillPath, liveEffective)
+		}
+
+		target, ok := d.prepareRoomPrefixWarmupTarget(cmd, rawSpec)
+		if !ok {
+			t.Fatal("prepareRoomPrefixWarmupTarget returned ok=false, want true")
+		}
+		if target.req.SystemPrompt != liveEffective {
+			t.Fatalf("unpinned Layer-2 SystemPrompt mismatch with live Pi:\ngot =%q\nwant=%q",
+				target.req.SystemPrompt, liveEffective)
+		}
+	})
+}
+
+func TestPrefixWarmupRunnerForwardsWarmupOptions(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/conn/static-prefixes/v1" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"version":                    1,
+			"marker":                     lingercontext.StaticPrefixEndMarker,
+			"compact_max_context_tokens": 128 * 1024,
+			"prefixes": map[string]any{
+				"meta":      map[string]any{"full": "META", "compact": "META"},
+				"alter_ego": map[string]any{"full": "ALTER", "compact": "ALTER"},
+			},
+		})
+	}))
+	defer server.Close()
+
+	type captured struct {
+		pin  native.StrataPinSpec
+		dir  string
+		opts native.PiPrefixWarmupOptions
+	}
+	var calls []captured
+	runner := &PrefixWarmupRunner{
+		ContentURL: func() string { return server.URL + "/conn" },
+		PiInstallation: func() (lingercontext.ProviderInstallation, bool) {
+			return lingercontext.ProviderInstallation{ExecutablePath: "/usr/local/bin/pi"}, true
+		},
+		ManagedMCPExtension: "/opt/tools/pi-mcp.mjs",
+		DisableMicroPrefix:  true,
+		HTTPClient:          server.Client(),
+		ProbeEffortMeta: func(context.Context, localmodels.PrefixWarmupTarget) localmodels.PolyStrataReasoningEffortMeta {
+			return localmodels.PolyStrataReasoningEffortMeta{
+				EffortPosition:   "start",
+				DefaultEffort:    "low",
+				SupportedEfforts: []string{"low", "high"},
+			}
+		},
+		RunWarmup: func(_ context.Context, _ native.Profile, dir, _, _, _ string, pin native.StrataPinSpec, _ json.RawMessage, opts ...native.PiPrefixWarmupOptions) error {
+			if len(opts) != 1 {
+				t.Fatalf("expected 1 PiPrefixWarmupOptions for pin %s, got %d", pin.Name, len(opts))
+			}
+			calls = append(calls, captured{pin: pin, dir: dir, opts: opts[0]})
+			return nil
+		},
+	}
+
+	done, err := runner.Warmup(t.Context(), localmodels.PrefixWarmupTarget{
+		ModelID:       "qwen4",
+		PiModel:       "localmodels-lib-qwen4/Qwen4-64K",
+		Engine:        "polystrata",
+		ContextTokens: 64 * 1024,
+		Efforts:       []string{"low", "high"},
+		DefaultEffort: "low",
+	})
+	if err != nil || !done {
+		t.Fatalf("Warmup = (%t, %v), want (true, nil)", done, err)
+	}
+	if len(calls) != 4 {
+		t.Fatalf("calls = %d, want 4 (2 RAM + 2 disk)", len(calls))
+	}
+	for i, c := range calls {
+		if c.opts.ContextWindow != 64*1024 || !c.opts.DisableMicroPrefix || c.opts.ScratchDir != c.dir || c.opts.WorkDir != c.dir {
+			t.Fatalf("call[%d] (%s) forwarded unexpected opts: %+v (dir=%q)", i, c.pin.Name, c.opts, c.dir)
+		}
+	}
 }
