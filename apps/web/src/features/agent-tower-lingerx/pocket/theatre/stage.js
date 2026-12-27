@@ -83,11 +83,16 @@ export function frameCamera(
 /** @param {ReturnType<import('./studio.js').studio>} room
  * @param {T.Group[]} models
  * @param {number} guest
- * @returns {import('./transport').Stage}
+ * @param {() => Promise<void>} checkpoint
+ * @returns {Promise<import('./transport').Stage>}
  */
-export function performanceStage(room, models, guest) {
+export async function performanceStage(room, models, guest, checkpoint) {
   const { cam, scene, render } = room;
-  const parts = cabinet(scene);
+  // Give the room ownership before the first yield. cast() reparents each
+  // figure to its stand, so a close at any point disposes the same tree.
+  scene.add(...models);
+  await checkpoint();
+  const parts = await cabinet(scene, checkpoint);
   const { group, shaft, knob, axle, cams, mount } = parts;
   let festival;
   const tracks = [],
@@ -331,6 +336,8 @@ export function performanceStage(room, models, guest) {
   cast(0, -39.4, -3, 45.6, 16.5, 3, 0.48);
   cast(1, 0.4, 6, 33.6, 16.7, 1, 0.21);
   cast(2, 39, -4, 42.3, 18, 2, 0.06);
+  room.prepare();
+  await checkpoint();
   const ray = new T.Raycaster();
   function project(point) {
     ray.setFromCamera(point, cam);

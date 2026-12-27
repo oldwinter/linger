@@ -32,24 +32,42 @@ export function studio(canvas, gl) {
       panel(-0.14, 1.3, 0.91, 0.08, 0.05, [1.8, 1.73, 1.5]),
       panel(0.82, -0.38, 0.48, 0.105, 0.11, [0.89, 0.5, 0.15]),
     );
-    for (let j = 0; j < H; j++)
-      for (let i = 0; i < W; i++) {
-        let az = (i / W - 0.5) * tau,
-          el = (j / H - 0.5) * PI,
-          base = 0.049 + 0.08 * Math.max(0, Math.sin(el));
-        let rgb =
-          el < -0.23 ? [0.082, 0.102, 0.102] : [base * 1.07, base, base * 0.96];
-        for (let [a, b, w, h, e, l] of lights) {
-          let dx = Math.abs(((az - a + PI * 3) % tau) - PI),
-            dy = Math.abs(el - b);
-          let f = clamp(0.5 - (dx - w) / e) * clamp(0.5 - (dy - h) / e);
-          if (f > 0) for (let k = 0; k < 3; k++) rgb[k] += l[k] * f;
+    // The rectangular softboxes are separable. Compute azimuth weights
+    // once, keeping full precision and panel order until the half-float upload.
+    const panels = lights.map(([a, b, w, h, e, l]) => {
+      const columns = Float64Array.from({ length: W }, (_, i) => {
+        const az = (i / W - 0.5) * tau;
+        const dx = Math.abs(((az - a + PI * 3) % tau) - PI);
+        return clamp(0.5 - (dx - w) / e);
+      });
+      return { b, h, e, l, columns };
+    });
+    const row = new Float64Array(W * 3);
+    for (let j = 0; j < H; j++) {
+      const el = (j / H - 0.5) * PI;
+      const base = 0.049 + 0.08 * Math.max(0, Math.sin(el));
+      const rgb =
+        el < -0.23 ? [0.082, 0.102, 0.102] : [base * 1.07, base, base * 0.96];
+      for (let i = 0; i < row.length; i += 3) {
+        row[i] = rgb[0];
+        row[i + 1] = rgb[1];
+        row[i + 2] = rgb[2];
+      }
+      for (const { b, h, e, l, columns } of panels) {
+        const vertical = clamp(0.5 - (Math.abs(el - b) - h) / e);
+        if (!vertical) continue;
+        for (let i = 0; i < W; i++) {
+          const f = columns[i] * vertical;
+          if (f > 0) for (let k = 0; k < 3; k++) row[i * 3 + k] += l[k] * f;
         }
-        let p = (j * W + i) * 4;
+      }
+      for (let i = 0; i < W; i++) {
+        const p = (j * W + i) * 4;
         for (let k = 0; k < 3; k++)
-          data[p + k] = T.DataUtils.toHalfFloat(rgb[k]);
+          data[p + k] = T.DataUtils.toHalfFloat(row[i * 3 + k]);
         data[p + 3] = 15360;
       }
+    }
     const tx = new T.DataTexture(data, W, H, T.RGBAFormat, T.HalfFloatType);
     tx.mapping = T.EquirectangularReflectionMapping;
     tx.needsUpdate = true;
@@ -220,6 +238,13 @@ export function studio(canvas, gl) {
     r.setRenderTarget(null);
     r.render(pass, flat);
   }
+  function prepare() {
+    // Compile for the same linear target used in render(), so the GPU can
+    // link the programs before the first upload and shadow pass.
+    r.setRenderTarget(rt);
+    r.compile(scene, cam);
+    r.setRenderTarget(null);
+  }
   function dispose() {
     disposeTree(scene);
     disposeTree(pass);
@@ -232,6 +257,7 @@ export function studio(canvas, gl) {
     scene,
     cam,
     viewport,
+    prepare,
     render,
     resize,
     dispose,

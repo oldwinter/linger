@@ -16,8 +16,10 @@ function mesh(p, g, m, ...xyz) {
 }
 const satin = (c, r = 0.43, b = 0) =>
   new T.MeshStandardMaterial({ color: c, roughness: r, metalness: b });
-/** @param {T.Scene} scene */
-export function cabinet(scene) {
+/** @param {T.Scene} scene
+ * @param {() => Promise<void>} checkpoint
+ */
+export async function cabinet(scene, checkpoint) {
   const gold = satin(0xd9ad69, 0.32, 0.91),
     trim = satin(0xb7884a, 0.355, 0.92),
     dark = satin(0x36261c, 0.32, 0.64),
@@ -93,8 +95,15 @@ export function cabinet(scene) {
     end = wood(0x9e562e, "zyx"),
     ruby = wood(0x78151b, "yxz", 0.285),
     maple = wood(0xd69a58, "xyz");
-  const box = (p, w, h, d, b, m, ...pos) =>
-    mesh(p, new RoundedBoxGeometry(w, h, d, 3, b), m, ...pos);
+  // Share only immutable geometry within one cabinet. Materials, contact
+  // uniforms and transforms belong to each moving part.
+  const boxes = new Map(),
+    discs = new Map();
+  function box(p, w, h, d, b, m, ...pos) {
+    const key = [w, h, d, b].join("/");
+    if (!boxes.has(key)) boxes.set(key, new RoundedBoxGeometry(w, h, d, 3, b));
+    return mesh(p, boxes.get(key), m, ...pos);
+  }
   function outline(w, h, r, sh = new T.Shape()) {
     let a = w / 2 - r,
       b = h / 2 - r;
@@ -106,7 +115,7 @@ export function cabinet(scene) {
     sh.closePath();
     return sh;
   }
-  function cut(p, s, d, b, m, ...pos) {
+  function extrude(s, d, b) {
     const g = new T.ExtrudeGeometry(s, {
       depth: d - 2 * b,
       bevelSegments: 6,
@@ -117,28 +126,47 @@ export function cabinet(scene) {
     });
     g.translate(0, 0, b - d / 2);
     smoothBevel(g);
-    return mesh(p, g, m, ...pos);
+    return g;
   }
+  const cut = (p, s, d, b, m, ...pos) => mesh(p, extrude(s, d, b), m, ...pos);
   function smoothBevel(g) {
-    // Average adjoining bevel facets by position, preserving hard changes of plane.
-    const position = g.attributes.position,
-      norm = g.attributes.normal,
-      sums = new Map();
-    for (let i = 0; i < position.count; i++) {
-      const key = [position.getX(i), position.getY(i), position.getZ(i)]
-        .map((x) => Math.round(x * 10000))
-        .join("/");
-      const same = sums.get(key) || [];
-      same.push(i);
-      sums.set(key, same);
+    // Keep the original 1/10000-unit weld tolerance and summation order.
+    // Within each depth plane the Y span gives an exact numeric XY key.
+    const { position, normal } = g.attributes;
+    g.computeBoundingBox();
+    const { min, max } = g.boundingBox;
+    const stride = Math.round(max.y * 10000) - Math.round(min.y * 10000) + 1;
+    const planes = new Map(),
+      next = new Int32Array(position.count);
+    for (let i = position.count - 1; i >= 0; i--) {
+      const z = Math.round(position.getZ(i) * 10000);
+      let plane = planes.get(z);
+      if (!plane) {
+        plane = new Map();
+        planes.set(z, plane);
+      }
+      const key =
+        Math.round(position.getX(i) * 10000) * stride +
+        Math.round(position.getY(i) * 10000);
+      next[i] = plane.get(key) ?? -1;
+      plane.set(key, i);
     }
-    for (let indices of sums.values()) {
-      let vectors = indices.map((i) => new V().fromBufferAttribute(norm, i));
-      for (let k = 0; k < indices.length; k++) {
-        const avg = new V();
-        for (let n of vectors) if (n.dot(vectors[k]) > 0.82) avg.add(n);
-        avg.normalize();
-        norm.setXYZ(indices[k], avg.x, avg.y, avg.z);
+    const source = normal.array.slice();
+    const face = new V(),
+      adjacent = new V(),
+      avg = new V();
+    for (const plane of planes.values()) {
+      for (const first of plane.values()) {
+        for (let i = first; i >= 0; i = next[i]) {
+          face.fromArray(source, 3 * i);
+          avg.set(0, 0, 0);
+          for (let j = first; j >= 0; j = next[j]) {
+            adjacent.fromArray(source, 3 * j);
+            if (adjacent.dot(face) > 0.82) avg.add(adjacent);
+          }
+          avg.normalize();
+          normal.setXYZ(i, avg.x, avg.y, avg.z);
+        }
       }
     }
   }
@@ -157,17 +185,13 @@ export function cabinet(scene) {
     o.rotation.x = -PI / 2;
     return o;
   }
-  function turned(p, pts, m, x, y, z, axis = "y") {
-    let geo = new T.LatheGeometry(
+  function lathe(pts) {
+    return new T.LatheGeometry(
       pts.map(([a, b]) => new T.Vector2(a, b)),
       64,
     );
-    let o = mesh(p, geo, m, x, y, z);
-    if (axis === "x") o.rotation.z = -PI / 2;
-    if (axis === "z") o.rotation.x = PI / 2;
-    return o;
   }
-  function disc(p, r, h, b, m, x, y, z, axis = "y", hole = 0.001) {
+  function discGeometry(r, h, b, hole) {
     let pts = [[hole, -h / 2]];
     for (let i = 0; i <= 5; i++) {
       let a = ((PI / 2) * i) / 5;
@@ -180,7 +204,15 @@ export function cabinet(scene) {
         .map(([x, y]) => [x, -y]),
     );
     pts.push([hole, -h / 2]);
-    return turned(p, pts, m, x, y, z, axis);
+    return lathe(pts);
+  }
+  function disc(p, r, h, b, m, x, y, z, axis = "y", hole = 0.001) {
+    const key = [r, h, b, hole].join("/");
+    if (!discs.has(key)) discs.set(key, discGeometry(r, h, b, hole));
+    const o = mesh(p, discs.get(key), m, x, y, z);
+    if (axis === "x") o.rotation.z = -PI / 2;
+    if (axis === "z") o.rotation.x = PI / 2;
+    return o;
   }
   function screw(p, x, y, z, rad, rot = 0, axis = "z") {
     let h = group(p, x, y, z);
@@ -294,6 +326,7 @@ export function cabinet(scene) {
       );
     }
   }
+  await checkpoint();
   let frame = outline(113.3, 21.85, 2.5);
   frame.holes.push(outline(101.8, 19.2, 6.8, new T.Path()));
   cut(base, frame, 5, 0.54, walnut, 0, 18.5, 26);
@@ -314,6 +347,7 @@ export function cabinet(scene) {
   slab(base, 125.7, 58.9, 3.46, 7, 0.98, green, 33.03);
   slab(base, 121, 54, 0.25, 5.6, 0.08, trim, 34.76, 0.63);
 
+  await checkpoint();
   // Three friction collars engage each cam at bottom dead centre. A parked
   // wheel is independent of the shaft. It stays tangential to its roller.
   const axleY = 16.18,
@@ -342,11 +376,25 @@ export function cabinet(scene) {
     for (let j = -2; j <= 2; j++)
       rotor(pack, j * 1.29, 4.3 - 0.12 * Math.abs(j), 0.72, 0.11, trim, 1.82);
   }
+  const ecc = 1.7,
+    R = 5.9,
+    r = R / 3;
+  function camGeometry() {
+    const s = new T.Shape();
+    s.absarc(0, 0, R - 0.23, 0, tau);
+    const bore = new T.Path();
+    bore.absarc(0, -ecc, 1.89, 0, tau);
+    s.holes.push(bore);
+    for (const a of [-1.23, 0, 1.23]) {
+      const h = new T.Path();
+      h.absarc(Math.sin(a) * 3.66, Math.cos(a) * 3.66, 1.21, 0, tau);
+      s.holes.push(h);
+    }
+    return extrude(s, 5.4, 0.23);
+  }
+  const wheelGeometry = camGeometry();
   const cams = [-37, 0, 37].map((x, i) => {
-    const c = group(base, x, axleY, axleZ),
-      ecc = 1.7,
-      R = 5.9,
-      r = R / 3;
+    const c = group(base, x, axleY, axleZ);
     // The continuous shaft runs through the bore even at rest.
     const runs = [
       [[5.16, 11.16]],
@@ -366,16 +414,6 @@ export function cabinet(scene) {
     rotor(c, 4.005, 2.52, 0.15, 0.06, dark, 1.83);
     const ease = (u) => u * u * (3 - 2 * u);
     const wheel = group(c, 0, ecc, 0);
-    const s = new T.Shape();
-    s.absarc(0, 0, R - 0.23, 0, tau);
-    let bore = new T.Path();
-    bore.absarc(0, -ecc, 1.89, 0, tau);
-    s.holes.push(bore);
-    for (let a of [-1.23, 0, 1.23]) {
-      let h = new T.Path();
-      h.absarc(Math.sin(a) * 3.66, Math.cos(a) * 3.66, 1.21, 0, tau);
-      s.holes.push(h);
-    }
     const seamCentre = { value: new V() };
     const nearRoller = shade(
       maple,
@@ -387,7 +425,7 @@ export function cabinet(scene) {
       `float ds=length(worldLoc-seamCentre);outgoingLight*=1.-.71*exp(-ds*ds*.44);`,
       { seamCentre },
     );
-    cut(wheel, s, 5.4, 0.23, nearRoller, 0, 0, 0).rotation.y = PI / 2;
+    mesh(wheel, wheelGeometry, nearRoller, 0, 0, 0).rotation.y = PI / 2;
     for (let sign of [-1, 1]) {
       rotor(c, 3.12 * sign, 2.96, 0.77, 0.23, trim, 1.81);
       rotor(c, 3.73 * sign, 2.4, 0.4, 0.12, gold, 1.81);
@@ -462,9 +500,9 @@ export function cabinet(scene) {
   const grip = group(arm, 0, crankR, 0);
   rotor(grip, 2.6, 1.88, 3, 0.25, steel);
   rotor(grip, 4.12, 2.63, 1.23, 0.23, gold);
-  turned(
+  mesh(
     grip,
-    [
+    lathe([
       [0.001, 4.62],
       [2.32, 4.62],
       [2.76, 4.72],
@@ -481,13 +519,12 @@ export function cabinet(scene) {
       [3.1, 14.7],
       [2.05, 15.01],
       [0.001, 15.12],
-    ],
+    ]),
     ruby,
     0,
     0,
     0,
-    "x",
-  );
+  ).rotation.z = -PI / 2;
   rotor(grip, 6.43, 3.62, 0.45, 0.11, trim);
   rotor(grip, 15.13, 1.84, 0.57, 0.17, gold);
   screw(grip, 15.46, 0, 0, 1.12, 0.86, "x");
