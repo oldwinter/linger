@@ -77,9 +77,9 @@ type ModelLifecycleEngine interface {
 	UnloadModel(ctx context.Context, id ModelID) error
 }
 
-type inFlightReservation struct {
-	bytes int64
-	count int
+type inFlightLease struct {
+	modelID string
+	bytes   int64
 }
 
 // mbToBytesSaturating converts megabytes to bytes without signed int64 overflow.
@@ -156,7 +156,8 @@ type EdgeModel struct {
 	bridgeModels       []string
 	bridgeModelDetails []BridgeModelInfo
 	bridgeResident     map[string]int64
-	inFlightBridge     map[string]inFlightReservation
+	nextLeaseID        uint64
+	inFlightLeases     map[uint64]inFlightLease
 	bridgeHealth       *BridgeHealth
 	bridgeHealthSynced time.Time
 	lastProbeAt        time.Time
@@ -180,7 +181,7 @@ func New(prefs config.EdgeAIPreferences) *EdgeModel {
 		telemetry:       defaultTelemetryProvider{},
 		models:          catalog,
 		catalogDefaults: defaults,
-		inFlightBridge:  make(map[string]inFlightReservation),
+		inFlightLeases:  make(map[uint64]inFlightLease),
 		loadPaused:      make(map[ModelID]bool),
 		unloadGen:       make(map[ModelID]uint64),
 	}
@@ -254,31 +255,34 @@ func closeBridgeIfLocal(eng Engine) {
 }
 
 // SetBridgeEngine injects a custom Engine implementation as the local bridge
-// (used by tests or native platform IPC plugins).
+// (used by tests or native platform IPC plugins). Re-passing the currently
+// attached non-nil Engine preserves bridge generation and active in-flight
+// memory reservations.
 func (m *EdgeModel) SetBridgeEngine(eng Engine) {
 	m.mu.Lock()
 	prev := m.bridge
+	if eng != nil && prev == eng {
+		m.bridgeBackend = eng.Name()
+		m.mu.Unlock()
+		return
+	}
 	m.bridgeGen++
 	m.bridge = eng
-	if eng == nil || prev != eng {
-		m.bridgeReachable = false
-		m.bridgeModels = nil
-		m.bridgeModelDetails = nil
-		m.bridgeResident = nil
-		m.inFlightBridge = make(map[string]inFlightReservation)
-		m.bridgeHealth = nil
-		m.bridgeHealthSynced = time.Time{}
-		m.resetBridgeCatalogMetadataLocked()
-	}
+	m.bridgeReachable = false
+	m.bridgeModels = nil
+	m.bridgeModelDetails = nil
+	m.bridgeResident = nil
+	m.inFlightLeases = make(map[uint64]inFlightLease)
+	m.bridgeHealth = nil
+	m.bridgeHealthSynced = time.Time{}
+	m.resetBridgeCatalogMetadataLocked()
 	if eng == nil {
 		m.bridgeBackend = ""
 	} else {
 		m.bridgeBackend = eng.Name()
 	}
 	m.mu.Unlock()
-	if prev != eng {
-		closeBridgeIfLocal(prev)
-	}
+	closeBridgeIfLocal(prev)
 }
 
 // Configure applies updated EdgeAIPreferences and reconfigures the loopback bridge
@@ -298,7 +302,7 @@ func (m *EdgeModel) Configure(prefs config.EdgeAIPreferences) {
 		m.bridgeModels = nil
 		m.bridgeModelDetails = nil
 		m.bridgeResident = nil
-		m.inFlightBridge = make(map[string]inFlightReservation)
+		m.inFlightLeases = make(map[uint64]inFlightLease)
 		m.bridgeHealth = nil
 		m.bridgeHealthSynced = time.Time{}
 		m.lastProbeErr = ""
@@ -360,7 +364,7 @@ func (m *EdgeModel) ProbeBridge(ctx context.Context) EngineStatus {
 				m.bridgeModels = nil
 				m.bridgeModelDetails = nil
 				m.bridgeResident = nil
-				m.inFlightBridge = make(map[string]inFlightReservation)
+				m.inFlightLeases = make(map[uint64]inFlightLease)
 				m.bridgeHealth = nil
 				m.bridgeHealthSynced = time.Time{}
 				m.resetBridgeCatalogMetadataLocked()
@@ -379,7 +383,7 @@ func (m *EdgeModel) ProbeBridge(ctx context.Context) EngineStatus {
 			m.bridgeModels = nil
 			m.bridgeModelDetails = nil
 			m.bridgeResident = nil
-			m.inFlightBridge = make(map[string]inFlightReservation)
+			m.inFlightLeases = make(map[uint64]inFlightLease)
 			m.bridgeHealth = nil
 			m.bridgeHealthSynced = time.Time{}
 			m.resetBridgeCatalogMetadataLocked()
@@ -434,7 +438,6 @@ func (m *EdgeModel) DiscoverBridge(ctx context.Context, candidates ...BridgeCand
 		m.bridgeModels = nil
 		m.bridgeModelDetails = nil
 		m.bridgeResident = nil
-		m.inFlightBridge = make(map[string]inFlightReservation)
 		m.bridgeHealth = nil
 		m.bridgeHealthSynced = time.Time{}
 		m.resetBridgeCatalogMetadataLocked()
@@ -448,10 +451,12 @@ func (m *EdgeModel) DiscoverBridge(ctx context.Context, candidates ...BridgeCand
 		return m.Status(), err
 	}
 	prev := m.bridge
-	m.bridgeGen++
-	m.bridge = disc.Engine
+	if prev != disc.Engine {
+		m.bridgeGen++
+		m.bridge = disc.Engine
+		m.inFlightLeases = make(map[uint64]inFlightLease)
+	}
 	m.bridgeURL = disc.Candidate.URL
-	m.inFlightBridge = make(map[string]inFlightReservation)
 	m.applyProbeResultLocked(disc.Probe, nil)
 	m.mu.Unlock()
 	if prev != disc.Engine {
@@ -468,7 +473,6 @@ func (m *EdgeModel) applyProbeResultLocked(res ProbeResult, err error) {
 		m.bridgeModels = nil
 		m.bridgeModelDetails = nil
 		m.bridgeResident = nil
-		m.inFlightBridge = make(map[string]inFlightReservation)
 		m.resetBridgeCatalogMetadataLocked()
 		m.bridgeHealth = cloneBridgeHealth(res.Health)
 		if res.Health != nil {
@@ -925,24 +929,21 @@ func (m *EdgeModel) residentBridgeBytesLocked(excludeID ModelID) int64 {
 	if !m.bridgeReachable {
 		return 0
 	}
-	byID := make(map[string]int64, len(m.bridgeResident)+len(m.inFlightBridge)+len(m.models))
+	byID := make(map[string]int64, len(m.bridgeResident)+len(m.inFlightLeases)+len(m.models))
 	for id, bytes := range m.bridgeResident {
 		if excludeID != "" && id == string(excludeID) {
 			continue
 		}
 		byID[id] = bytes
 	}
-	for id, res := range m.inFlightBridge {
-		if res.count <= 0 {
+	for _, lease := range m.inFlightLeases {
+		if excludeID != "" && lease.modelID == string(excludeID) {
 			continue
 		}
-		if excludeID != "" && id == string(excludeID) {
-			continue
-		}
-		if prev, exists := byID[id]; exists {
-			byID[id] = maxFootprintBytes(prev, res.bytes)
+		if prev, exists := byID[lease.modelID]; exists {
+			byID[lease.modelID] = maxFootprintBytes(prev, lease.bytes)
 		} else {
-			byID[id] = res.bytes
+			byID[lease.modelID] = lease.bytes
 		}
 	}
 	for _, prof := range m.models {
@@ -967,12 +968,20 @@ func (m *EdgeModel) residentBridgeBytesLocked(excludeID ModelID) int64 {
 }
 
 func (m *EdgeModel) reservedBridgeBytesLocked() int64 {
-	var total int64
-	for _, res := range m.inFlightBridge {
-		if res.count <= 0 {
-			continue
+	if len(m.inFlightLeases) == 0 {
+		return 0
+	}
+	byID := make(map[string]int64, len(m.inFlightLeases))
+	for _, lease := range m.inFlightLeases {
+		if prev, exists := byID[lease.modelID]; exists {
+			byID[lease.modelID] = maxFootprintBytes(prev, lease.bytes)
+		} else {
+			byID[lease.modelID] = lease.bytes
 		}
-		total = addInt64BytesSaturating(total, res.bytes)
+	}
+	var total int64
+	for _, bytes := range byID {
+		total = addInt64BytesSaturating(total, bytes)
 	}
 	return total
 }
@@ -994,34 +1003,20 @@ func (m *EdgeModel) ReservedMemoryBytes() int64 {
 }
 
 func (m *EdgeModel) reserveInFlightLocked(id string, bytes int64) uint64 {
-	if m.inFlightBridge == nil {
-		m.inFlightBridge = make(map[string]inFlightReservation)
+	if m.inFlightLeases == nil {
+		m.inFlightLeases = make(map[uint64]inFlightLease)
 	}
-	cur := m.inFlightBridge[id]
-	if cur.count <= 0 {
-		cur = inFlightReservation{bytes: bytes, count: 1}
-	} else {
-		cur.bytes = maxFootprintBytes(cur.bytes, bytes)
-		cur.count++
+	m.nextLeaseID++
+	leaseID := m.nextLeaseID
+	m.inFlightLeases[leaseID] = inFlightLease{
+		modelID: id,
+		bytes:   bytes,
 	}
-	m.inFlightBridge[id] = cur
-	return m.bridgeGen
+	return leaseID
 }
 
-func (m *EdgeModel) releaseInFlightLocked(id string, gen uint64) {
-	if m.bridgeGen != gen {
-		return
-	}
-	cur, ok := m.inFlightBridge[id]
-	if !ok {
-		return
-	}
-	cur.count--
-	if cur.count <= 0 {
-		delete(m.inFlightBridge, id)
-		return
-	}
-	m.inFlightBridge[id] = cur
+func (m *EdgeModel) releaseInFlightLocked(leaseID uint64) {
+	delete(m.inFlightLeases, leaseID)
 }
 
 // cumulativeBridgeRequestBytesLocked returns the total bridge memory footprint
@@ -1131,7 +1126,8 @@ func (m *EdgeModel) LoadModelContext(ctx context.Context, id ModelID) error {
 	if willBridge {
 		if loader, ok := m.bridge.(ModelLifecycleEngine); ok {
 			reserveBytes := m.modelMemoryBytesLocked(id)
-			gen := m.reserveInFlightLocked(string(id), reserveBytes)
+			gen := m.bridgeGen
+			leaseID := m.reserveInFlightLocked(string(id), reserveBytes)
 			uGen := m.unloadGen[id]
 			m.mu.Unlock()
 
@@ -1139,7 +1135,7 @@ func (m *EdgeModel) LoadModelContext(ctx context.Context, id ModelID) error {
 			release := func() {
 				releaseOnce.Do(func() {
 					m.mu.Lock()
-					m.releaseInFlightLocked(string(id), gen)
+					m.releaseInFlightLocked(leaseID)
 					m.mu.Unlock()
 				})
 			}
@@ -1152,7 +1148,7 @@ func (m *EdgeModel) LoadModelContext(ctx context.Context, id ModelID) error {
 			telAfter := m.readTelemetry()
 			m.mu.Lock()
 			releaseOnce.Do(func() {
-				m.releaseInFlightLocked(string(id), gen)
+				m.releaseInFlightLocked(leaseID)
 			})
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				m.mu.Unlock()
@@ -1324,7 +1320,7 @@ func (m *EdgeModel) Close() error {
 	m.bridgeModels = nil
 	m.bridgeModelDetails = nil
 	m.bridgeResident = nil
-	m.inFlightBridge = make(map[string]inFlightReservation)
+	m.inFlightLeases = make(map[uint64]inFlightLease)
 	m.bridgeHealth = nil
 	m.bridgeHealthSynced = time.Time{}
 	m.loadPaused = make(map[ModelID]bool)
@@ -1455,7 +1451,7 @@ func (m *EdgeModel) acquireBridgeForModel(modelID ModelID) (Engine, BackendKind,
 		return nil, BackendBuiltin, nil
 	}
 	reserveBytes := m.modelMemoryBytesLocked(modelID)
-	gen := m.reserveInFlightLocked(string(modelID), reserveBytes)
+	leaseID := m.reserveInFlightLocked(string(modelID), reserveBytes)
 	m.mu.Unlock()
 
 	if backend == "" {
@@ -1465,7 +1461,7 @@ func (m *EdgeModel) acquireBridgeForModel(modelID ModelID) (Engine, BackendKind,
 	release := func() {
 		once.Do(func() {
 			m.mu.Lock()
-			m.releaseInFlightLocked(string(modelID), gen)
+			m.releaseInFlightLocked(leaseID)
 			m.mu.Unlock()
 		})
 	}

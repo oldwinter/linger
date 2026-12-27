@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 )
 
 // ErrBridgeNotLoopback rejects non-local inference URLs so on-device private
@@ -25,7 +26,7 @@ var ErrBridgeNotLoopback = errors.New("edgemodel: local bridge URL must target l
 var ErrNoLocalBridgeFound = errors.New("edgemodel: no reachable local loopback bridge found")
 
 // ErrInvalidBridgeToken indicates a malformed local bridge Bearer token (such as
-// containing ASCII control characters).
+// containing whitespace, control characters, or non-printable/non-ASCII characters).
 var ErrInvalidBridgeToken = errors.New("edgemodel: invalid bridge bearer token")
 
 // ErrBridgeUnauthorized indicates the local bridge rejected authentication (HTTP 401 or 403).
@@ -88,12 +89,15 @@ func (e *redactedBridgeError) Error() string { return e.redacted }
 func (e *redactedBridgeError) Unwrap() error { return e.err }
 
 func validateBearerToken(raw string) (string, error) {
-	for i := 0; i < len(raw); i++ {
-		if raw[i] < 0x20 || raw[i] == 0x7f {
+	if raw == "" {
+		return "", nil
+	}
+	for _, r := range raw {
+		if unicode.IsSpace(r) || r < 0x21 || r > 0x7e {
 			return "", ErrInvalidBridgeToken
 		}
 	}
-	return strings.TrimSpace(raw), nil
+	return raw, nil
 }
 
 func redactTokenString(s, token string) string {
@@ -296,11 +300,16 @@ func ValidateLoopbackBridgeURL(rawURL string) (string, error) {
 	if u.Opaque != "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.ContainsAny(uStr, "?#") {
 		return "", ErrBridgeNotLoopback
 	}
-	if portStr := u.Port(); portStr != "" {
+	if _, portStr, splitErr := net.SplitHostPort(u.Host); splitErr == nil {
+		if portStr == "" {
+			return "", ErrBridgeNotLoopback
+		}
 		port, pErr := strconv.Atoi(portStr)
 		if pErr != nil || port < 1 || port > 65535 {
 			return "", ErrBridgeNotLoopback
 		}
+	} else if strings.HasSuffix(u.Host, ":") || u.Port() != "" {
+		return "", ErrBridgeNotLoopback
 	}
 	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
 	if host == "localhost" {
@@ -420,7 +429,8 @@ func (e *LocalBridgeEngine) Close() {
 }
 
 // SetBearerToken configures or clears the optional per-process Bearer token.
-// Tokens containing ASCII control characters fail closed by clearing the token.
+// Invalid tokens containing whitespace, control characters, or non-printable
+// ASCII fail closed by clearing the token.
 func (e *LocalBridgeEngine) SetBearerToken(token string) {
 	if e == nil {
 		return

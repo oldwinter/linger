@@ -1248,3 +1248,404 @@ func TestBridgeAuthForwardingTokenRedactionAndHTTP401_503Handling(t *testing.T) 
 		}
 	})
 }
+
+func TestSetBridgeEngineSamePointerAndDiscoverBridgeNeverLeakReservations(t *testing.T) {
+	t.Parallel()
+	const capMB = int64(1000)
+
+	t.Run("SetBridgeEngineSamePointerDuringLoadAndInference", func(t *testing.T) {
+		t.Parallel()
+		loadEntered := make(chan struct{})
+		releaseLoad := make(chan struct{})
+		genEntered := make(chan struct{})
+		releaseGen := make(chan struct{})
+
+		bridge := newLifecycleTestBridge(capMB, []edgemodel.BridgeModelInfo{
+			{ID: string(edgemodel.ModelTinyText05B), MemoryMB: 600, Status: edgemodel.ModelStateReady},
+			{ID: string(edgemodel.ModelEdgeChat15B), MemoryMB: 600, Status: edgemodel.ModelStateReady},
+		})
+		bridge.loadFn = func(ctx context.Context, id edgemodel.ModelID) error {
+			if id == edgemodel.ModelTinyText05B {
+				close(loadEntered)
+				select {
+				case <-releaseLoad:
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			return nil
+		}
+		bridge.generateFn = func(ctx context.Context, _ edgemodel.TextRequest) (edgemodel.TextResponse, error) {
+			close(genEntered)
+			select {
+			case <-releaseGen:
+				return edgemodel.TextResponse{
+					Text:    `{"title":"Same Pointer","cleaned_text":"No leak.","tags":["edge"],"todos":[]}`,
+					Backend: edgemodel.BackendLlamaCpp,
+				}, nil
+			case <-ctx.Done():
+				return edgemodel.TextResponse{}, ctx.Err()
+			}
+		}
+
+		em := edgemodel.New(config.EdgeAIPreferences{
+			Enabled:           true,
+			Backend:           "auto",
+			MaxMemoryMB:       int(capMB),
+			MinBatteryPercent: 20,
+			ThermalGuard:      "balanced",
+		})
+		em.SetTelemetryProvider(&dynamicTelemetry{tel: edgemodel.DeviceTelemetry{
+			BatteryPercent:    95,
+			AvailableMemoryMB: 4096,
+			Thermal:           edgemodel.ThermalNominal,
+		}})
+		em.SetBridgeEngine(bridge)
+		_ = em.ProbeBridge(context.Background())
+
+		// 1. Concurrent SetBridgeEngine(same) while LoadModelContext holds a 600 MB reservation.
+		loadErrCh := make(chan error, 1)
+		go func() {
+			loadErrCh <- em.LoadModelContext(context.Background(), edgemodel.ModelTinyText05B)
+		}()
+		<-loadEntered
+
+		if got := em.ReservedMemoryBytes(); got != 600*mb {
+			t.Fatalf("expected 600 MB reserved before SetBridgeEngine(same), got %d", got)
+		}
+
+		var sameWG sync.WaitGroup
+		for i := 0; i < 4; i++ {
+			sameWG.Add(1)
+			go func() {
+				defer sameWG.Done()
+				for j := 0; j < 10; j++ {
+					em.SetBridgeEngine(bridge)
+				}
+			}()
+		}
+		sameWG.Wait()
+
+		// Reservation must remain active and block a second 600 MB model under the 1000 MB cap.
+		if got := em.ReservedMemoryBytes(); got != 600*mb {
+			t.Fatalf("expected 600 MB still reserved after SetBridgeEngine(same), got %d", got)
+		}
+		if err := em.LoadModel(edgemodel.ModelEdgeChat15B); !errors.Is(err, edgemodel.ErrMemoryBudgetExceeded) {
+			t.Fatalf("expected 1.5B load blocked by active 600 MB reservation, got %v", err)
+		}
+
+		close(releaseLoad)
+		if err := <-loadErrCh; err != nil {
+			t.Fatalf("LoadModelContext failed after SetBridgeEngine(same): %v", err)
+		}
+		if got := em.ReservedMemoryBytes(); got != 0 {
+			t.Fatalf("leaked %d reserved bytes after LoadModelContext + SetBridgeEngine(same)", got)
+		}
+		if got := em.ResidentMemoryBytes(); got != 600*mb {
+			t.Fatalf("ResidentMemoryBytes() = %d, want %d", got, 600*mb)
+		}
+
+		// 2. Unload, then repeat with an in-flight inference call + concurrent SetBridgeEngine(same).
+		if err := em.UnloadModel(edgemodel.ModelTinyText05B); err != nil {
+			t.Fatalf("UnloadModel(tiny): %v", err)
+		}
+		noteCh := make(chan edgemodel.StructuredPocketNote, 1)
+		go func() {
+			note, _ := em.StructurePocketNote(context.Background(), "um verify same pointer release")
+			noteCh <- note
+		}()
+		<-genEntered
+
+		em.SetBridgeEngine(bridge)
+		if got := em.ReservedMemoryBytes(); got != 600*mb {
+			t.Fatalf("expected 600 MB reserved during inference after SetBridgeEngine(same), got %d", got)
+		}
+
+		close(releaseGen)
+		note := <-noteCh
+		if note.Backend != edgemodel.BackendLlamaCpp {
+			t.Fatalf("expected bridge inference to succeed, got backend=%s", note.Backend)
+		}
+		if got := em.ReservedMemoryBytes(); got != 0 {
+			t.Fatalf("leaked %d reserved bytes after inference + SetBridgeEngine(same)", got)
+		}
+
+		// Subsequent load of a 600 MB model must succeed with zero stale reservation overhead.
+		if err := em.LoadModel(edgemodel.ModelEdgeChat15B); err != nil {
+			t.Fatalf("expected LoadModel(1.5B) to succeed with 0 leaked reservation, got %v", err)
+		}
+	})
+
+	t.Run("DiscoverBridgeReplacementClearsOldReservationsWithoutCorruptingNewLeases", func(t *testing.T) {
+		t.Parallel()
+		oldEntered := make(chan struct{})
+		releaseOld := make(chan struct{})
+
+		oldBridge := newLifecycleTestBridge(capMB, []edgemodel.BridgeModelInfo{
+			{ID: string(edgemodel.ModelTinyText05B), MemoryMB: 600, Status: edgemodel.ModelStateReady},
+		})
+		oldBridge.loadFn = func(ctx context.Context, _ edgemodel.ModelID) error {
+			close(oldEntered)
+			select {
+			case <-releaseOld:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+
+		newGenEntered := make(chan struct{})
+		releaseNewGen := make(chan struct{})
+		newSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v1/health":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"status":        "ok",
+					"backend":       "litert",
+					"thermal_state": "nominal",
+					"battery_safe":  true,
+				})
+			case "/v1/models":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"backend": "litert",
+					"data": []map[string]any{
+						{"id": string(edgemodel.ModelTinyText05B), "memory_mb": 600, "status": "ready"},
+					},
+				})
+			case "/v1/chat/completions":
+				close(newGenEntered)
+				select {
+				case <-releaseNewGen:
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"model": string(edgemodel.ModelTinyText05B),
+						"choices": []map[string]any{
+							{"message": map[string]string{"content": `{"title":"New Bridge","cleaned_text":"OK","tags":["edge"],"todos":[]}`}},
+						},
+					})
+				case <-r.Context().Done():
+				}
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer newSrv.Close()
+
+		em := edgemodel.New(config.EdgeAIPreferences{
+			Enabled:           true,
+			Backend:           "auto",
+			MaxMemoryMB:       int(capMB),
+			MinBatteryPercent: 20,
+			ThermalGuard:      "balanced",
+		})
+		em.SetTelemetryProvider(&dynamicTelemetry{tel: edgemodel.DeviceTelemetry{
+			BatteryPercent:    95,
+			AvailableMemoryMB: 4096,
+			Thermal:           edgemodel.ThermalNominal,
+		}})
+		em.SetBridgeEngine(oldBridge)
+		_ = em.ProbeBridge(context.Background())
+
+		oldErrCh := make(chan error, 1)
+		go func() {
+			oldErrCh <- em.LoadModelContext(context.Background(), edgemodel.ModelTinyText05B)
+		}()
+		<-oldEntered
+
+		// DiscoverBridge replaces oldBridge with a newly constructed LocalBridgeEngine.
+		st, err := em.DiscoverBridge(context.Background(), edgemodel.BridgeCandidate{
+			Name:    "new-litert",
+			Backend: edgemodel.BackendLiteRT,
+			URL:     newSrv.URL,
+		})
+		if err != nil || !st.BridgeReachable || st.ActiveBackend != edgemodel.BackendLiteRT {
+			t.Fatalf("DiscoverBridge failed: st=%+v err=%v", st, err)
+		}
+		if got := em.ReservedMemoryBytes(); got != 0 {
+			t.Fatalf("expected 0 reserved bytes on newly discovered bridge, got %d", got)
+		}
+
+		// Start a new inference lease on the discovered bridge BEFORE releasing the old bridge's load.
+		newNoteCh := make(chan edgemodel.StructuredPocketNote, 1)
+		go func() {
+			note, _ := em.StructurePocketNote(context.Background(), "um run on discovered bridge")
+			newNoteCh <- note
+		}()
+		<-newGenEntered
+
+		// Completing the old bridge load must NOT cancel or decrement the new bridge's active lease.
+		close(releaseOld)
+		if err := <-oldErrCh; !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected old bridge load superseded with context.Canceled, got %v", err)
+		}
+		if got := em.ReservedMemoryBytes(); got != 600*mb {
+			t.Fatalf("old bridge cleanup corrupted new bridge lease: ReservedMemoryBytes() = %d, want %d", got, 600*mb)
+		}
+
+		close(releaseNewGen)
+		note := <-newNoteCh
+		if note.Backend != edgemodel.BackendLiteRT {
+			t.Fatalf("expected new litert bridge inference, got %s", note.Backend)
+		}
+		if got := em.ReservedMemoryBytes(); got != 0 {
+			t.Fatalf("expected 0 reserved bytes after new bridge inference completes, got %d", got)
+		}
+	})
+}
+
+func TestBearerTokenValidationRejectsWhitespaceAndNonPrintableASCII(t *testing.T) {
+	t.Parallel()
+	const validToken = "secret-proc-token-42"
+
+	var lastAuthHeader atomic.Value
+	lastAuthHeader.Store("")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lastAuthHeader.Store(r.Header.Get("Authorization"))
+		if r.Header.Get("Authorization") != "Bearer "+validToken {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		switch r.URL.Path {
+		case "/v1/health":
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok", "backend": "llama_cpp"})
+		case "/v1/models":
+			_ = json.NewEncoder(w).Encode(map[string]any{"backend": "llama_cpp", "data": []map[string]any{{"id": string(edgemodel.ModelTinyText05B)}}})
+		}
+	}))
+	defer srv.Close()
+
+	invalidTokens := []struct {
+		name  string
+		token string
+	}{
+		{name: "InteriorASCIISpace", token: "abc def"},
+		{name: "InteriorNBSP", token: "abc\u00a0def"},
+		{name: "InteriorEmSpace", token: "abc\u2003def"},
+		{name: "InteriorTab", token: "abc\tdef"},
+		{name: "InteriorNewline", token: "abc\ndef"},
+		{name: "InteriorCRLF", token: "abc\r\ndef"},
+		{name: "WhitespaceOnlySpaces", token: "   "},
+		{name: "LeadingSpace", token: " " + validToken},
+		{name: "TrailingSpace", token: validToken + " "},
+		{name: "NULByte", token: "abc\x00def"},
+		{name: "DELByte", token: "abc\x7fdef"},
+		{name: "NonASCIIUnicode", token: "tok-\u00e9-\u4e2d"},
+	}
+
+	em := edgemodel.New(config.EdgeAIPreferences{Enabled: true, Backend: "auto", BridgeURL: srv.URL})
+	if err := em.SetBridgeBearerToken(validToken); err != nil {
+		t.Fatalf("SetBridgeBearerToken(valid): %v", err)
+	}
+
+	for _, tc := range invalidTokens {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := edgemodel.NewLocalBridgeEngineWithToken(edgemodel.BackendLlamaCpp, srv.URL, tc.token); !errors.Is(err, edgemodel.ErrInvalidBridgeToken) {
+				t.Fatalf("NewLocalBridgeEngineWithToken(%q): got %v, want ErrInvalidBridgeToken", tc.token, err)
+			}
+			if err := em.SetBridgeBearerToken(tc.token); !errors.Is(err, edgemodel.ErrInvalidBridgeToken) {
+				t.Fatalf("SetBridgeBearerToken(%q): got %v, want ErrInvalidBridgeToken", tc.token, err)
+			}
+			if _, err := edgemodel.AutoDiscoverLocalBridge(context.Background(), edgemodel.BridgeCandidate{
+				Name:        tc.name,
+				Backend:     edgemodel.BackendLlamaCpp,
+				URL:         srv.URL,
+				BearerToken: tc.token,
+			}); !errors.Is(err, edgemodel.ErrInvalidBridgeToken) {
+				t.Fatalf("AutoDiscoverLocalBridge(%q): got %v, want ErrInvalidBridgeToken", tc.token, err)
+			}
+		})
+	}
+
+	// Rejected SetBridgeBearerToken calls must preserve the previously valid token.
+	st := em.ProbeBridge(context.Background())
+	if !st.BridgeReachable {
+		t.Fatalf("expected previously configured valid token preserved after rejected updates, got %+v", st)
+	}
+
+	// Valid printable ASCII tokens (RFC 6750 b64token, JWT, etc.) and empty clear token succeed.
+	validTokens := []string{
+		"",
+		validToken,
+		"AbC09_-.~+/==",
+		"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NSJ9.signature_val",
+	}
+	for _, tok := range validTokens {
+		eng, err := edgemodel.NewLocalBridgeEngineWithToken(edgemodel.BackendLlamaCpp, srv.URL, tok)
+		if err != nil {
+			t.Fatalf("NewLocalBridgeEngineWithToken(%q) failed unexpectedly: %v", tok, err)
+		}
+		eng.Close()
+	}
+
+	// Empty token clears authentication cleanly.
+	if err := em.SetBridgeBearerToken(""); err != nil {
+		t.Fatalf("SetBridgeBearerToken(empty clear): %v", err)
+	}
+	st = em.ProbeBridge(context.Background())
+	if st.BridgeReachable || lastAuthHeader.Load().(string) != "" {
+		t.Fatalf("expected empty token to clear Authorization header, got reachable=%v auth=%q", st.BridgeReachable, lastAuthHeader.Load())
+	}
+
+	// LocalBridgeEngine.SetBearerToken fails closed on malformed interior whitespace.
+	eng, err := edgemodel.NewLocalBridgeEngineWithToken(edgemodel.BackendLlamaCpp, srv.URL, validToken)
+	if err != nil {
+		t.Fatalf("NewLocalBridgeEngineWithToken: %v", err)
+	}
+	defer eng.Close()
+	eng.SetBearerToken("abc def")
+	if _, err := eng.Probe(context.Background()); !errors.Is(err, edgemodel.ErrBridgeUnauthorized) {
+		t.Fatalf("expected malformed SetBearerToken to fail closed (clear token -> 401), got %v", err)
+	}
+	if got := lastAuthHeader.Load().(string); got != "" {
+		t.Fatalf("malformed token must not be sent on wire, got Authorization=%q", got)
+	}
+}
+
+func TestValidateLoopbackBridgeURLRejectsExplicitEmptyPorts(t *testing.T) {
+	t.Parallel()
+	rejected := []string{
+		"http://127.0.0.1:",
+		"https://127.0.0.1:",
+		"http://127.0.0.1:/",
+		"http://127.0.0.1:/v1",
+		"http://[::1]:",
+		"https://[::1]:",
+		"http://[::1]:/",
+		"http://[::1]:/v1",
+		"http://localhost:",
+		"http://localhost:/",
+		"http://localhost:/v1",
+		"http://127.0.0.1:0",
+		"http://[::1]:0",
+		"http://localhost:0",
+		"http://127.0.0.1:65536",
+		"http://[::1]:70000",
+	}
+	for _, raw := range rejected {
+		if got, err := edgemodel.ValidateLoopbackBridgeURL(raw); !errors.Is(err, edgemodel.ErrBridgeNotLoopback) {
+			t.Fatalf("ValidateLoopbackBridgeURL(%q) = (%q, %v), want ErrBridgeNotLoopback", raw, got, err)
+		}
+	}
+
+	accepted := []struct {
+		raw  string
+		want string
+	}{
+		{raw: "", want: ""},
+		{raw: "http://127.0.0.1", want: "http://127.0.0.1"},
+		{raw: "http://127.0.0.1/", want: "http://127.0.0.1"},
+		{raw: "https://127.0.0.1:11435", want: "https://127.0.0.1:11435"},
+		{raw: "http://[::1]", want: "http://[::1]"},
+		{raw: "http://[::1]/", want: "http://[::1]"},
+		{raw: "http://[::1]:11435", want: "http://[::1]:11435"},
+		{raw: "http://localhost", want: "http://localhost"},
+		{raw: "http://localhost/", want: "http://localhost"},
+		{raw: "http://localhost:11435", want: "http://localhost:11435"},
+	}
+	for _, tc := range accepted {
+		got, err := edgemodel.ValidateLoopbackBridgeURL(tc.raw)
+		if err != nil || got != tc.want {
+			t.Fatalf("ValidateLoopbackBridgeURL(%q) = (%q, %v), want (%q, nil)", tc.raw, got, err, tc.want)
+		}
+	}
+}
