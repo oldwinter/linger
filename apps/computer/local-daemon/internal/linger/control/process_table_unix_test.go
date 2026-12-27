@@ -28,47 +28,55 @@ func validLinuxProcStat(pid int, comm, state string, ppid, pgid int, startTime s
 	))
 }
 
-func TestReadLinuxProcessWithSkipsExitedAndUnreadableErrors(t *testing.T) {
+func TestReadLinuxProcessWithClassifiesVanishedAndDeniedErrors(t *testing.T) {
 	t.Parallel()
 
 	cases := []struct {
-		name string
-		err  error
+		name       string
+		err        error
+		wantStatus linuxProcReadStatus
 	}{
 		{
-			name: "os.ErrNotExist",
-			err:  os.ErrNotExist,
+			name:       "os.ErrNotExist",
+			err:        os.ErrNotExist,
+			wantStatus: linuxProcReadSkipped,
 		},
 		{
-			name: "wrapped ENOENT",
-			err:  &os.PathError{Op: "open", Path: "/proc/42/stat", Err: syscall.ENOENT},
+			name:       "wrapped ENOENT",
+			err:        &os.PathError{Op: "open", Path: "/proc/42/stat", Err: syscall.ENOENT},
+			wantStatus: linuxProcReadSkipped,
 		},
 		{
-			name: "bare ESRCH",
-			err:  syscall.ESRCH,
+			name:       "bare ESRCH",
+			err:        syscall.ESRCH,
+			wantStatus: linuxProcReadSkipped,
 		},
 		{
-			name: "wrapped ESRCH on read",
-			err:  &os.PathError{Op: "read", Path: "/proc/42/stat", Err: syscall.ESRCH},
+			name:       "wrapped ESRCH on read",
+			err:        &os.PathError{Op: "read", Path: "/proc/42/stat", Err: syscall.ESRCH},
+			wantStatus: linuxProcReadSkipped,
 		},
 		{
-			name: "os.ErrPermission",
-			err:  os.ErrPermission,
+			name:       "os.ErrPermission",
+			err:        os.ErrPermission,
+			wantStatus: linuxProcReadDenied,
 		},
 		{
-			name: "wrapped EACCES",
-			err:  &os.PathError{Op: "open", Path: "/proc/42/stat", Err: syscall.EACCES},
+			name:       "wrapped EACCES",
+			err:        &os.PathError{Op: "open", Path: "/proc/42/stat", Err: syscall.EACCES},
+			wantStatus: linuxProcReadDenied,
 		},
 		{
-			name: "wrapped EPERM",
-			err:  &os.PathError{Op: "open", Path: "/proc/42/stat", Err: syscall.EPERM},
+			name:       "wrapped EPERM",
+			err:        &os.PathError{Op: "open", Path: "/proc/42/stat", Err: syscall.EPERM},
+			wantStatus: linuxProcReadDenied,
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			record, ok, err := readLinuxProcessWith(42, func(path string) ([]byte, error) {
+			record, status, err := readLinuxProcessWith(42, func(path string) ([]byte, error) {
 				if path != "/proc/42/stat" {
 					t.Fatalf("unexpected path %q", path)
 				}
@@ -77,8 +85,8 @@ func TestReadLinuxProcessWithSkipsExitedAndUnreadableErrors(t *testing.T) {
 			if err != nil {
 				t.Fatalf("readLinuxProcessWith(42) err=%v, want nil", err)
 			}
-			if ok {
-				t.Fatalf("readLinuxProcessWith(42) ok=true record=%+v, want ok=false", record)
+			if status != tc.wantStatus {
+				t.Fatalf("readLinuxProcessWith(42) status=%v, want %v", status, tc.wantStatus)
 			}
 			if record != (processRecord{}) {
 				t.Fatalf("readLinuxProcessWith(42) record=%+v, want zero value", record)
@@ -92,38 +100,38 @@ func TestReadLinuxProcessWithPropagatesUnexpectedAndMalformedErrors(t *testing.T
 
 	t.Run("EIO is propagated", func(t *testing.T) {
 		t.Parallel()
-		record, ok, err := readLinuxProcessWith(42, func(string) ([]byte, error) {
+		record, status, err := readLinuxProcessWith(42, func(string) ([]byte, error) {
 			return nil, &os.PathError{Op: "read", Path: "/proc/42/stat", Err: syscall.EIO}
 		})
 		if err == nil {
-			t.Fatalf("expected error on EIO, got ok=%v record=%+v", ok, record)
+			t.Fatalf("expected error on EIO, got status=%v record=%+v", status, record)
 		}
-		if ok {
-			t.Fatalf("expected ok=false on EIO, got record=%+v", record)
+		if status != linuxProcReadSkipped {
+			t.Fatalf("expected skipped status on EIO error, got status=%v record=%+v", status, record)
 		}
 	})
 
 	t.Run("malformed readable stat is propagated", func(t *testing.T) {
 		t.Parallel()
 		malformed := []byte("42 (daemon) S notanint 42 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0 12345 0 0\n")
-		record, ok, err := readLinuxProcessWith(42, func(string) ([]byte, error) {
+		record, status, err := readLinuxProcessWith(42, func(string) ([]byte, error) {
 			return malformed, nil
 		})
 		if err == nil {
-			t.Fatalf("expected malformed stat error, got ok=%v record=%+v", ok, record)
+			t.Fatalf("expected malformed stat error, got status=%v record=%+v", status, record)
 		}
-		if ok {
-			t.Fatalf("expected ok=false on malformed stat, got record=%+v", record)
+		if status != linuxProcReadSkipped {
+			t.Fatalf("expected skipped status on malformed stat, got status=%v record=%+v", status, record)
 		}
 	})
 
 	t.Run("multi-char state is rejected as malformed", func(t *testing.T) {
 		t.Parallel()
 		malformed := validLinuxProcStat(42, "daemon", "SS", 1, 42, "12345")
-		if _, ok, err := readLinuxProcessWith(42, func(string) ([]byte, error) {
+		if _, status, err := readLinuxProcessWith(42, func(string) ([]byte, error) {
 			return malformed, nil
-		}); err == nil || ok {
-			t.Fatalf("expected malformed stat error for state SS, got ok=%v err=%v", ok, err)
+		}); err == nil || status != linuxProcReadSkipped {
+			t.Fatalf("expected malformed stat error for state SS, got status=%v err=%v", status, err)
 		}
 	})
 }
@@ -134,11 +142,11 @@ func TestReadLinuxProcessWithParsesValidAndSkipsTruncatedOrKernel(t *testing.T) 
 	t.Run("valid stat with spaces and parentheses in comm", func(t *testing.T) {
 		t.Parallel()
 		stat := validLinuxProcStat(123, "my (daemon) 1", "S", 1, 123, "987654")
-		record, ok, err := readLinuxProcessWith(123, func(string) ([]byte, error) {
+		record, status, err := readLinuxProcessWith(123, func(string) ([]byte, error) {
 			return stat, nil
 		})
-		if err != nil || !ok {
-			t.Fatalf("readLinuxProcessWith(123) = (%+v, %v, %v), want ok=true err=nil", record, ok, err)
+		if err != nil || status != linuxProcReadFound {
+			t.Fatalf("readLinuxProcessWith(123) = (%+v, %v, %v), want found err=nil", record, status, err)
 		}
 		want := processRecord{
 			PID:            123,
@@ -154,27 +162,27 @@ func TestReadLinuxProcessWithParsesValidAndSkipsTruncatedOrKernel(t *testing.T) 
 
 	t.Run("truncated stat without closing paren is skipped", func(t *testing.T) {
 		t.Parallel()
-		record, ok, err := readLinuxProcessWith(123, func(string) ([]byte, error) {
+		record, status, err := readLinuxProcessWith(123, func(string) ([]byte, error) {
 			return []byte("123 (exiting"), nil
 		})
-		if err != nil || ok || record != (processRecord{}) {
-			t.Fatalf("got (%+v, %v, %v), want zero skipped record", record, ok, err)
+		if err != nil || status != linuxProcReadSkipped || record != (processRecord{}) {
+			t.Fatalf("got (%+v, %v, %v), want zero skipped record", record, status, err)
 		}
 	})
 
 	t.Run("kernel thread with pgid 0 is skipped", func(t *testing.T) {
 		t.Parallel()
 		stat := validLinuxProcStat(2, "kthreadd", "S", 0, 0, "1")
-		record, ok, err := readLinuxProcessWith(2, func(string) ([]byte, error) {
+		record, status, err := readLinuxProcessWith(2, func(string) ([]byte, error) {
 			return stat, nil
 		})
-		if err != nil || ok || record != (processRecord{}) {
-			t.Fatalf("got (%+v, %v, %v), want zero skipped record", record, ok, err)
+		if err != nil || status != linuxProcReadSkipped || record != (processRecord{}) {
+			t.Fatalf("got (%+v, %v, %v), want zero skipped record", record, status, err)
 		}
 	})
 }
 
-func TestReadLinuxProcessTableWithSkipsESRCHAndPermissionWhileKeepingSiblings(t *testing.T) {
+func TestReadLinuxProcessTableWithTracksDeniedSeparatelyFromVanishedAndSiblings(t *testing.T) {
 	t.Parallel()
 
 	entries := []os.DirEntry{
@@ -207,7 +215,7 @@ func TestReadLinuxProcessTableWithSkipsESRCHAndPermissionWhileKeepingSiblings(t 
 		}
 	}
 
-	records, err := readLinuxProcessTableWith(
+	table, err := readLinuxProcessTableWith(
 		context.Background(),
 		func() ([]os.DirEntry, error) { return entries, nil },
 		readFile,
@@ -215,13 +223,21 @@ func TestReadLinuxProcessTableWithSkipsESRCHAndPermissionWhileKeepingSiblings(t 
 	if err != nil {
 		t.Fatalf("readLinuxProcessTableWith err=%v, want nil", err)
 	}
-	if len(records) != 2 {
-		t.Fatalf("len(records) = %d (%+v), want 2", len(records), records)
+	if len(table.processes) != 2 {
+		t.Fatalf("len(table.processes) = %d (%+v), want 2", len(table.processes), table.processes)
 	}
 	want0 := processRecord{PID: 100, ParentPID: 1, ProcessGroupID: 100, State: "S", StartTime: "1111"}
 	want1 := processRecord{PID: 200, ParentPID: 100, ProcessGroupID: 100, State: "R", StartTime: "2222"}
-	if records[0] != want0 || records[1] != want1 {
-		t.Fatalf("records = %+v, want [%+v %+v]", records, want0, want1)
+	if table.processes[0] != want0 || table.processes[1] != want1 {
+		t.Fatalf("table.processes = %+v, want [%+v %+v]", table.processes, want0, want1)
+	}
+	if !table.denied(102) || !table.denied(103) {
+		t.Fatalf("expected denied PIDs 102 and 103 to be recorded, got %+v", table.deniedPIDs)
+	}
+	for _, notDenied := range []int{100, 101, 104, 200} {
+		if table.denied(notDenied) {
+			t.Fatalf("PID %d should not be marked denied, got %+v", notDenied, table.deniedPIDs)
+		}
 	}
 }
 
