@@ -442,7 +442,9 @@ const appsConnect: CommandDefinition = {
   operationId: false,
   description:
     "Request access to one Connected App: returns the delegated account, or posts an authorization card in this chat when none is authorized.",
-  readOnly: true,
+  // TeamHub reuses a pending authorization card so no operation ID is needed,
+  // but posting a card mutates the Room and is not read-only.
+  readOnly: false,
   usage: ["teamhub apps connect <app-key> [--account <connection-id|label>]"],
   arguments: ["<app-key>"],
   options: {
@@ -503,9 +505,9 @@ const browserConnect: CommandDefinition = {
   operationId: false,
   description:
     "Ask the owner of this Computer to connect their everyday Chrome: posts a browser connection card in this chat unless Chrome is already connected.",
-  // Like apps connect it only requests a card; TeamHub reuses a pending one,
-  // so a repeated call needs no receipt.
-  readOnly: true,
+  // TeamHub reuses a pending browser connection card so no operation ID is
+  // needed, but posting a card mutates the Room and is not read-only.
+  readOnly: false,
   usage: ["teamhub browser connect"],
   options: {},
   notes: [
@@ -551,7 +553,7 @@ const browserSecureForm: CommandDefinition = {
   operationId: false,
   description:
     "Post a zero-plaintext inline Secure Form card in chat so the Computer owner can fill missing credentials or one-time sensitive fields directly into a verified site without exposing values to the assistant.",
-  readOnly: true,
+  readOnly: false,
   usage: [
     "teamhub browser secure-form --domain <host> --field <id:type:label[:ref[:vault_field]]> [--prompt <text>] [--vault-kind login|totp|contact] [--title <text>] [--no-save]",
   ],
