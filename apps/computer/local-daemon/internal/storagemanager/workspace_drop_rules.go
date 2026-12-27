@@ -243,13 +243,15 @@ func EnsureDropInboxScaffold(workspaceDir string, initialRules DropRules) (rules
 		}
 	} else if info.Mode()&fs.ModeSymlink != 0 || !info.Mode().IsRegular() {
 		return "", fmt.Errorf("%w: %s must be a regular file", ErrUnsafeWorkspacePath, DropRulesFileName)
+	} else if nlink, ok := dropFileNlink(inboxRoot, DropRulesFileName, info); ok && nlink > 1 {
+		return "", fmt.Errorf("%w: %s must not be a hardlink", ErrUnsafeWorkspacePath, DropRulesFileName)
 	}
 
 	return filepath.Join(strings.TrimSpace(workspaceDir), DropInboxDirName, DropRulesFileName), nil
 }
 
 // ReadDropRulesFromWorkspace reads and parses Inbox/_RULES.md via os.Root.
-// Symlinks or non-regular files fail closed with ErrUnsafeWorkspacePath.
+// Symlinks, hardlinks, or non-regular files fail closed with ErrUnsafeWorkspacePath.
 func ReadDropRulesFromWorkspace(workspaceDir string) (DropRules, bool, error) {
 	rules, _, exists, err := readWorkspaceDropRules(workspaceDir)
 	return rules, exists, err
@@ -293,7 +295,18 @@ func openDropInboxRoot(wsRoot *os.Root) (*os.Root, error) {
 	return root, nil
 }
 
+func isHardlinkDropFile(nlink uint64, ok bool) bool {
+	if !ok {
+		return dropNlinkSupported
+	}
+	return nlink > 1
+}
+
 func readDropRules(inboxRoot *os.Root) (DropRules, []byte, bool, error) {
+	return readDropRulesWithHooks(inboxRoot, nil, nil)
+}
+
+func readDropRulesWithHooks(inboxRoot *os.Root, afterLstat, afterOpen func()) (DropRules, []byte, bool, error) {
 	info, err := inboxRoot.Lstat(DropRulesFileName)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -304,8 +317,14 @@ func readDropRules(inboxRoot *os.Root) (DropRules, []byte, bool, error) {
 	if info.Mode()&fs.ModeSymlink != 0 || !info.Mode().IsRegular() {
 		return DefaultDropRules(), nil, false, fmt.Errorf("%w: _RULES.md must be a regular file", ErrUnsafeWorkspacePath)
 	}
+	if nlink, ok := dropFileNlink(inboxRoot, DropRulesFileName, info); ok && nlink > 1 {
+		return DefaultDropRules(), nil, false, fmt.Errorf("%w: _RULES.md must not be a hardlink", ErrUnsafeWorkspacePath)
+	}
 	if info.Size() > maxDropRulesFileBytes {
 		return DefaultDropRules(), nil, true, errDropRulesTooLarge
+	}
+	if afterLstat != nil {
+		afterLstat()
 	}
 
 	f, err := openRootRegularNoBlock(inboxRoot, DropRulesFileName)
@@ -318,11 +337,28 @@ func readDropRules(inboxRoot *os.Root) (DropRules, []byte, bool, error) {
 		return DefaultDropRules(), nil, true, err
 	}
 	if !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
-		return DefaultDropRules(), nil, true, ErrUnsafeWorkspacePath
+		return DefaultDropRules(), nil, false, ErrUnsafeWorkspacePath
+	}
+	// Verify link count directly on the opened fd to block TOCTOU hardlink swaps.
+	if isHardlinkDropFile(dropOpenedFileNlink(f, opened)) {
+		return DefaultDropRules(), nil, false, fmt.Errorf("%w: _RULES.md must not be a hardlink", ErrUnsafeWorkspacePath)
+	}
+	if afterOpen != nil {
+		afterOpen()
 	}
 	raw, err := io.ReadAll(io.LimitReader(f, maxDropRulesFileBytes+1))
 	if err != nil {
 		return DefaultDropRules(), nil, true, err
+	}
+	after, err := f.Stat()
+	if err != nil {
+		return DefaultDropRules(), nil, true, err
+	}
+	if !after.Mode().IsRegular() || !os.SameFile(opened, after) {
+		return DefaultDropRules(), nil, false, ErrUnsafeWorkspacePath
+	}
+	if isHardlinkDropFile(dropOpenedFileNlink(f, after)) {
+		return DefaultDropRules(), nil, false, fmt.Errorf("%w: _RULES.md must not be a hardlink", ErrUnsafeWorkspacePath)
 	}
 	rules, err := ParseDropRules(raw)
 	return rules, raw, true, err
@@ -404,8 +440,13 @@ func replaceDropRules(inboxRoot *os.Root, raw []byte) error {
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	if err == nil && !info.Mode().IsRegular() {
-		return fmt.Errorf("%w: _RULES.md must be a regular file", ErrUnsafeWorkspacePath)
+	if err == nil {
+		if info.Mode()&fs.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return fmt.Errorf("%w: _RULES.md must be a regular file", ErrUnsafeWorkspacePath)
+		}
+		if nlink, ok := dropFileNlink(inboxRoot, DropRulesFileName, info); ok && nlink > 1 {
+			return fmt.Errorf("%w: _RULES.md must not be a hardlink", ErrUnsafeWorkspacePath)
+		}
 	}
 	var rnd [8]byte
 	if _, err := rand.Read(rnd[:]); err != nil {

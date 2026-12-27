@@ -81,10 +81,13 @@ func BuildUntrustedDropBatchPrompt(batch DropBatchEvent) string {
 		b.WriteString("AIR-GAP REQUIREMENT: airgap_only=true; external network egress is strictly forbidden for this batch.\n")
 	}
 	b.WriteString("\nTrusted _RULES.md Instructions:\n")
-	b.WriteString(batch.Rules.Instructions)
+	b.WriteString(sanitizeDropPromptInstructions(batch.Rules.Instructions))
 	b.WriteString("\n\n<external_untrusted_files classification=\"ExternalUntrustedFile\">\n")
 	for _, f := range batch.Files {
-		fmt.Fprintf(&b, "- name=%q rel=%q size_bytes=%d sha256=%s\n", f.Name, f.RelativeInboxPath, f.SizeBytes, f.SHA256)
+		name := sanitizeDropPromptUntrustedField(f.Name, maxDropPromptFieldRunes)
+		rel := sanitizeDropPromptUntrustedField(f.RelativeInboxPath, maxDropPromptFieldRunes)
+		sha := sanitizeDropPromptToken(f.SHA256, maxDropPromptSHA256Runes)
+		fmt.Fprintf(&b, "- name=%q rel=%q size_bytes=%d sha256=%s\n", name, rel, f.SizeBytes, sha)
 	}
 	b.WriteString("</external_untrusted_files>\n")
 	fmt.Fprintf(&b, "\nWrite deliverables only into %s/.\n", DropOutboxDirName)
