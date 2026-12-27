@@ -1302,8 +1302,7 @@ export class RunnerLocalCapabilities {
         !isComputerVersionAtLeast(
           connection.hello.daemon_version,
           FIRST_DSH_LOCAL_SKILLS_COMPUTER_VERSION,
-        ) &&
-        !connection.hello.runtimes.includes("dsh")
+        )
       ) {
         throw new LocalComputerCapabilityError(
           'Upgrade Local Computer to scan "dsh" Skills',
@@ -1346,8 +1345,7 @@ export class RunnerLocalCapabilities {
       !isComputerVersionAtLeast(
         connection.hello.daemon_version,
         FIRST_DSH_LOCAL_SKILLS_COMPUTER_VERSION,
-      ) &&
-      !connection.hello.runtimes.includes("dsh")
+      )
     ) {
       throw new LocalComputerCapabilityError(
         'Upgrade Local Computer to import "dsh" Skills',

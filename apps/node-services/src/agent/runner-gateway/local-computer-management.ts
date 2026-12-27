@@ -296,8 +296,9 @@ export function supportsProviderPrepareWarmPrefix(
 // are refused before sending to them.
 export const FIRST_EXTENDED_LOCAL_SKILLS_SCAN_COMPUTER_VERSION = "0.79.0";
 
-// The first release that accepts `"dsh"` in `execute:skills_scan` and
-// `execute:skills_package` without requiring `"dsh"` to appear in `hello.runtimes`.
+// The first release that decodes `"dsh"` in `execute:skills_scan` and
+// `execute:skills_package`. Older Computers reject `"dsh"` on local Skill
+// commands, so `"dsh"` scans and imports are gated strictly on this floor.
 export const FIRST_DSH_LOCAL_SKILLS_COMPUTER_VERSION = "0.86.0";
 
 // The first release that understands the `routine_precheck` welcome feature and
