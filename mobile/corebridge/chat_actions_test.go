@@ -420,3 +420,61 @@ func TestRoomHistoryErrorCode(t *testing.T) {
 		}
 	}
 }
+
+func TestRoomsSendMessagePreserveDraftAndClientMessageID(t *testing.T) {
+	rt, _, _, _ := startAuthenticatedChatActionsRuntime(t)
+
+	// Set a persisted room draft in Go state.
+	env, raw, err := dispatchChatJSON(t, rt, "rooms.setDraft", map[string]any{
+		"room_id": "room_1",
+		"text":    "composer draft in progress",
+	})
+	if err != nil || !env.OK {
+		t.Fatalf("rooms.setDraft failed: %v (%s)", err, string(raw))
+	}
+
+	// Send notification inline reply with preserveDraft=true and stable clientMessageId.
+	env, raw, err = dispatchChatJSON(t, rt, "rooms.sendMessage", map[string]any{
+		"room_id":         "room_1",
+		"text":            "inline notification reply",
+		"preserveDraft":   true,
+		"clientMessageId": "notif_stable_key_42",
+	})
+	if err != nil || !env.OK {
+		t.Fatalf("rooms.sendMessage preserveDraft failed: %v (%s)", err, string(raw))
+	}
+	if got := rt.store.GetDraft("room_1"); got != "composer draft in progress" {
+		t.Fatalf("expected Go room draft preserved, got %q", got)
+	}
+
+	// Conflicting or invalid clientMessageId is rejected with INVALID_PAYLOAD.
+	env, raw, err = dispatchChatJSON(t, rt, "rooms.sendMessage", map[string]any{
+		"room_id":           "room_1",
+		"text":              "bad key",
+		"clientMessageId":   "notif_a",
+		"client_message_id": "notif_b",
+	})
+	if err == nil || env.Code != "INVALID_PAYLOAD" {
+		t.Fatalf("expected INVALID_PAYLOAD for conflicting clientMessageId, got code=%q raw=%s err=%v", env.Code, string(raw), err)
+	}
+	env, raw, err = dispatchChatJSON(t, rt, "rooms.sendMessage", map[string]any{
+		"room_id":         "room_1",
+		"text":            "bad header",
+		"clientMessageId": "notif\r\ninject",
+	})
+	if err == nil || env.Code != "INVALID_PAYLOAD" {
+		t.Fatalf("expected INVALID_PAYLOAD for CRLF clientMessageId, got code=%q raw=%s err=%v", env.Code, string(raw), err)
+	}
+
+	// Normal composer send (preserveDraft omitted/false) clears Go room draft.
+	env, raw, err = dispatchChatJSON(t, rt, "rooms.sendMessage", map[string]any{
+		"room_id": "room_1",
+		"text":    "composer final message",
+	})
+	if err != nil || !env.OK {
+		t.Fatalf("standard rooms.sendMessage failed: %v (%s)", err, string(raw))
+	}
+	if got := rt.store.GetDraft("room_1"); got != "" {
+		t.Fatalf("expected standard send to clear Go room draft, got %q", got)
+	}
+}

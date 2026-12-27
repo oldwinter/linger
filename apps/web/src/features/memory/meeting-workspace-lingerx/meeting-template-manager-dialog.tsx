@@ -4,7 +4,7 @@ import {
   StarIcon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
@@ -21,13 +21,17 @@ import { useTranslation } from "@/i18n/use-translation";
 import { formatMeetingWorkspaceError } from "./meeting-workspace-api";
 import {
   ALLOWED_TEMPLATE_VARIABLES,
+  coerceWorkspaceString,
+  filterWorkspaceObjects,
   isValidTemplateSlug,
   MAX_AUTO_FORMAT_INSTRUCTIONS_LENGTH,
   MAX_TEMPLATE_PROMPT_LENGTH,
   MAX_TEMPLATE_SECTIONS,
   MAX_TEMPLATE_SLUG_LENGTH,
+  resolveLocalizedWorkspaceText,
   validateTemplateVariables,
   type AllowedTemplateVariable,
+  type MeetingSeriesTemplateDefault,
   type MeetingSummaryLengthMode,
   type MeetingSummaryTemplate,
   type MeetingSummaryTemplateSection,
@@ -117,27 +121,68 @@ export function MeetingTemplateManagerDialog({
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const [templatesError, setTemplatesError] = useState<string | null>(null);
 
+  const mountedRef = useRef(true);
+  const saveTemplateInFlightRef = useRef(false);
+  const favoriteInFlightRef = useRef<Set<string>>(new Set());
+  const saveAutoFormatInFlightRef = useRef(false);
+  const savePreferencesInFlightRef = useRef(false);
+  const deleteTemplateInFlightRef = useRef(false);
+
+  useEffect(() => {
+    const favoriteLocks = favoriteInFlightRef.current;
+    mountedRef.current = true;
+    saveTemplateInFlightRef.current = false;
+    favoriteLocks.clear();
+    saveAutoFormatInFlightRef.current = false;
+    savePreferencesInFlightRef.current = false;
+    deleteTemplateInFlightRef.current = false;
+    return () => {
+      mountedRef.current = false;
+      saveTemplateInFlightRef.current = false;
+      favoriteLocks.clear();
+      saveAutoFormatInFlightRef.current = false;
+      savePreferencesInFlightRef.current = false;
+      deleteTemplateInFlightRef.current = false;
+    };
+  }, [tenantId]);
+
   const prefs = preferencesQuery.data;
   const templates = useMemo(
-    () => templatesQuery.data?.items ?? [],
+    () =>
+      filterWorkspaceObjects<MeetingSummaryTemplate>(
+        templatesQuery.data?.items,
+      ),
     [templatesQuery.data?.items],
   );
   const seriesDefaults = useMemo(
-    () => templatesQuery.data?.series_defaults ?? [],
+    () =>
+      filterWorkspaceObjects<MeetingSeriesTemplateDefault>(
+        templatesQuery.data?.series_defaults,
+      ),
     [templatesQuery.data?.series_defaults],
   );
-  const allowedVariables = useMemo(
-    () =>
-      templatesQuery.data?.allowed_template_variables ??
-      prefs?.allowed_template_variables ?? [...ALLOWED_TEMPLATE_VARIABLES],
-    [
-      prefs?.allowed_template_variables,
+  const allowedVariables = useMemo(() => {
+    const fromTemplates = Array.isArray(
       templatesQuery.data?.allowed_template_variables,
-    ],
-  );
+    )
+      ? templatesQuery.data.allowed_template_variables.filter(
+          (item): item is string => typeof item === "string",
+        )
+      : [];
+    if (fromTemplates.length > 0) return fromTemplates;
+    const fromPrefs = Array.isArray(prefs?.allowed_template_variables)
+      ? prefs.allowed_template_variables.filter(
+          (item): item is string => typeof item === "string",
+        )
+      : [];
+    return fromPrefs.length > 0 ? fromPrefs : [...ALLOWED_TEMPLATE_VARIABLES];
+  }, [
+    prefs?.allowed_template_variables,
+    templatesQuery.data?.allowed_template_variables,
+  ]);
 
   const [autoInstructions, setAutoInstructions] = useState(
-    prefs?.auto_format_preference.instructions ?? "",
+    coerceWorkspaceString(prefs?.auto_format_preference?.instructions),
   );
   const [autoHydratedTenantId, setAutoHydratedTenantId] = useState<
     string | null
@@ -149,7 +194,7 @@ export function MeetingTemplateManagerDialog({
     prefs?.auto_summarize_meetings ?? true,
   );
   const [defaultTemplateId, setDefaultTemplateId] = useState(
-    prefs?.default_template_id ?? "auto",
+    coerceWorkspaceString(prefs?.default_template_id, "auto") || "auto",
   );
   const [defaultLengthMode, setDefaultLengthMode] =
     useState<MeetingSummaryLengthMode>(
@@ -163,7 +208,9 @@ export function MeetingTemplateManagerDialog({
 
   if (prefs && autoHydratedTenantId !== tenantId) {
     setAutoHydratedTenantId(tenantId);
-    setAutoInstructions(prefs.auto_format_preference.instructions);
+    setAutoInstructions(
+      coerceWorkspaceString(prefs.auto_format_preference?.instructions),
+    );
     setAutoError(null);
     setAutoSaved(false);
   } else if (
@@ -178,9 +225,11 @@ export function MeetingTemplateManagerDialog({
   }
   if (prefs && prefsHydratedTenantId !== tenantId) {
     setPrefsHydratedTenantId(tenantId);
-    setAutoSummarize(prefs.auto_summarize_meetings);
-    setDefaultTemplateId(prefs.default_template_id);
-    setDefaultLengthMode(prefs.default_length_mode);
+    setAutoSummarize(prefs.auto_summarize_meetings ?? true);
+    setDefaultTemplateId(
+      coerceWorkspaceString(prefs.default_template_id, "auto") || "auto",
+    );
+    setDefaultLengthMode(prefs.default_length_mode ?? "standard");
     setPrefsError(null);
     setPrefsSaved(false);
   } else if (
@@ -197,19 +246,17 @@ export function MeetingTemplateManagerDialog({
   }
 
   function templateDisplayName(template: MeetingSummaryTemplate): string {
-    if (language.startsWith("zh") && template.name.zh_cn.trim()) {
-      return template.name.zh_cn;
-    }
-    return template.name.en;
+    return resolveLocalizedWorkspaceText(
+      template?.name,
+      language,
+      typeof template?.id === "string" ? template.id : "",
+    );
   }
 
   function templateDisplayDescription(
     template: MeetingSummaryTemplate,
   ): string {
-    if (language.startsWith("zh") && template.description.zh_cn.trim()) {
-      return template.description.zh_cn;
-    }
-    return template.description.en;
+    return resolveLocalizedWorkspaceText(template?.description, language, "");
   }
 
   function openNewTemplateForm() {
@@ -219,66 +266,80 @@ export function MeetingTemplateManagerDialog({
   }
 
   function openEditTemplateForm(template: MeetingSummaryTemplate) {
+    const safeSections = filterWorkspaceObjects<MeetingSummaryTemplateSection>(
+      template?.sections,
+    ).map((section) => ({
+      key: coerceWorkspaceString(section.key),
+      heading_en: coerceWorkspaceString(section.heading_en),
+      ...(typeof section.heading_zh_cn === "string"
+        ? { heading_zh_cn: section.heading_zh_cn }
+        : {}),
+      ...(typeof section.guidance === "string"
+        ? { guidance: section.guidance }
+        : {}),
+    }));
     setForm({
       editingId: template.id,
-      slug: template.slug,
-      nameEn: template.name.en,
-      nameZhCn: template.name.zh_cn,
-      descriptionEn: template.description.en,
-      defaultLengthMode: template.default_length_mode,
-      promptInstructions: template.prompt_instructions,
-      sections: template.sections.map((section) => ({ ...section })),
+      slug: coerceWorkspaceString(template.slug),
+      nameEn: coerceWorkspaceString(template.name?.en),
+      nameZhCn: coerceWorkspaceString(template.name?.zh_cn),
+      descriptionEn: coerceWorkspaceString(template.description?.en),
+      defaultLengthMode: template.default_length_mode ?? "standard",
+      promptInstructions: coerceWorkspaceString(template.prompt_instructions),
+      sections: safeSections,
     });
     setFormError(null);
     setFormOpen(true);
   }
 
   async function handleSaveTemplate() {
-    setFormError(null);
-    if (!form.editingId && !isValidTemplateSlug(form.slug)) {
-      setFormError(t(m.templateSlugError));
-      return;
-    }
-    const trimmedName = form.nameEn.trim();
-    if (trimmedName.length === 0 || trimmedName.length > 120) {
-      setFormError(t(m.templateNameError));
-      return;
-    }
-    if (form.sections.length > MAX_TEMPLATE_SECTIONS) {
-      setFormError(t(m.templateSectionsLimitError));
-      return;
-    }
-    if (form.promptInstructions.length > MAX_TEMPLATE_PROMPT_LENGTH) {
-      setFormError(t(m.templatePromptLimitError));
-      return;
-    }
-    const validation = validateTemplateVariables(
-      form.promptInstructions,
-      allowedVariables,
-    );
-    if (!validation.valid) {
-      setFormError(
-        validation.unbalanced
-          ? t(m.autoFormatUnbalancedBraces)
-          : t(m.autoFormatUnknownVariable, {
-              name: validation.unknownVariable ?? "",
-            }),
-      );
-      return;
-    }
-
-    const cleanedSections = form.sections
-      .filter((sec) => sec.key.trim() && sec.heading_en.trim())
-      .map((sec) => ({
-        key: sec.key.trim(),
-        heading_en: sec.heading_en.trim(),
-        ...(sec.heading_zh_cn?.trim()
-          ? { heading_zh_cn: sec.heading_zh_cn.trim() }
-          : {}),
-        ...(sec.guidance?.trim() ? { guidance: sec.guidance.trim() } : {}),
-      }));
-
+    if (saveTemplateInFlightRef.current) return;
+    saveTemplateInFlightRef.current = true;
     try {
+      setFormError(null);
+      if (!form.editingId && !isValidTemplateSlug(form.slug)) {
+        setFormError(t(m.templateSlugError));
+        return;
+      }
+      const trimmedName = form.nameEn.trim();
+      if (trimmedName.length === 0 || trimmedName.length > 120) {
+        setFormError(t(m.templateNameError));
+        return;
+      }
+      if (form.sections.length > MAX_TEMPLATE_SECTIONS) {
+        setFormError(t(m.templateSectionsLimitError));
+        return;
+      }
+      if (form.promptInstructions.length > MAX_TEMPLATE_PROMPT_LENGTH) {
+        setFormError(t(m.templatePromptLimitError));
+        return;
+      }
+      const validation = validateTemplateVariables(
+        form.promptInstructions,
+        allowedVariables,
+      );
+      if (!validation.valid) {
+        setFormError(
+          validation.unbalanced
+            ? t(m.autoFormatUnbalancedBraces)
+            : t(m.autoFormatUnknownVariable, {
+                name: validation.unknownVariable ?? "",
+              }),
+        );
+        return;
+      }
+
+      const cleanedSections = form.sections
+        .filter((sec) => sec.key.trim() && sec.heading_en.trim())
+        .map((sec) => ({
+          key: sec.key.trim(),
+          heading_en: sec.heading_en.trim(),
+          ...(sec.heading_zh_cn?.trim()
+            ? { heading_zh_cn: sec.heading_zh_cn.trim() }
+            : {}),
+          ...(sec.guidance?.trim() ? { guidance: sec.guidance.trim() } : {}),
+        }));
+
       if (form.editingId) {
         await updateTemplate.mutateAsync({
           templateId: form.editingId,
@@ -306,64 +367,99 @@ export function MeetingTemplateManagerDialog({
           allowed_variables: validation.variables,
         });
       }
+      if (!mountedRef.current) return;
       setFormOpen(false);
     } catch (error) {
+      if (!mountedRef.current) return;
       setFormError(formatMeetingWorkspaceError(error, t));
+    } finally {
+      saveTemplateInFlightRef.current = false;
+    }
+  }
+
+  async function handleToggleFavorite(template: MeetingSummaryTemplate) {
+    if (favoriteInFlightRef.current.has(template.id)) return;
+    favoriteInFlightRef.current.add(template.id);
+    setTemplatesError(null);
+    try {
+      await toggleFavorite.mutateAsync({
+        templateId: template.id,
+        body: { is_favorite: !template.is_favorite },
+      });
+    } catch (error) {
+      if (!mountedRef.current) return;
+      setTemplatesError(formatMeetingWorkspaceError(error, t));
+    } finally {
+      favoriteInFlightRef.current.delete(template.id);
     }
   }
 
   async function handleSaveAutoFormat() {
-    setAutoError(null);
-    setAutoSaved(false);
-    if (autoInstructions.length > MAX_AUTO_FORMAT_INSTRUCTIONS_LENGTH) {
-      setAutoError(t(m.autoFormatLimitError));
-      return;
-    }
-    const validation = validateTemplateVariables(
-      autoInstructions,
-      allowedVariables,
-    );
-    if (!validation.valid) {
-      setAutoError(
-        validation.unbalanced
-          ? t(m.autoFormatUnbalancedBraces)
-          : t(m.autoFormatUnknownVariable, {
-              name: validation.unknownVariable ?? "",
-            }),
-      );
-      return;
-    }
+    if (saveAutoFormatInFlightRef.current) return;
+    saveAutoFormatInFlightRef.current = true;
     try {
+      setAutoError(null);
+      setAutoSaved(false);
+      if (autoInstructions.length > MAX_AUTO_FORMAT_INSTRUCTIONS_LENGTH) {
+        setAutoError(t(m.autoFormatLimitError));
+        return;
+      }
+      const validation = validateTemplateVariables(
+        autoInstructions,
+        allowedVariables,
+      );
+      if (!validation.valid) {
+        setAutoError(
+          validation.unbalanced
+            ? t(m.autoFormatUnbalancedBraces)
+            : t(m.autoFormatUnknownVariable, {
+                name: validation.unknownVariable ?? "",
+              }),
+        );
+        return;
+      }
       await updatePreferences.mutateAsync({
         auto_format_preference: {
           instructions: autoInstructions,
           variables: validation.variables,
         },
       });
+      if (!mountedRef.current) return;
       setAutoSaved(true);
     } catch (error) {
+      if (!mountedRef.current) return;
       setAutoError(formatMeetingWorkspaceError(error, t));
+    } finally {
+      saveAutoFormatInFlightRef.current = false;
     }
   }
 
   async function handleSavePreferences() {
-    setPrefsError(null);
-    setPrefsSaved(false);
+    if (savePreferencesInFlightRef.current) return;
+    savePreferencesInFlightRef.current = true;
     try {
+      setPrefsError(null);
+      setPrefsSaved(false);
       await updatePreferences.mutateAsync({
         auto_summarize_meetings: autoSummarize,
         default_template_id: defaultTemplateId,
         default_length_mode: defaultLengthMode,
       });
+      if (!mountedRef.current) return;
       setPrefsSaved(true);
     } catch (error) {
+      if (!mountedRef.current) return;
       setPrefsError(formatMeetingWorkspaceError(error, t));
+    } finally {
+      savePreferencesInFlightRef.current = false;
     }
   }
 
   async function handleClearSelfProfile() {
-    setPrefsError(null);
+    if (savePreferencesInFlightRef.current) return;
+    savePreferencesInFlightRef.current = true;
     try {
+      setPrefsError(null);
       await updatePreferences.mutateAsync({
         self_speaker_profile: {
           display_name: "",
@@ -372,7 +468,26 @@ export function MeetingTemplateManagerDialog({
         },
       });
     } catch (error) {
+      if (!mountedRef.current) return;
       setPrefsError(formatMeetingWorkspaceError(error, t));
+    } finally {
+      savePreferencesInFlightRef.current = false;
+    }
+  }
+
+  async function handleConfirmDeleteTemplate(targetId: string) {
+    if (deleteTemplateInFlightRef.current) return;
+    deleteTemplateInFlightRef.current = true;
+    setDeleteError(null);
+    try {
+      await deleteTemplate.mutateAsync(targetId);
+      if (!mountedRef.current) return;
+      setDeletingTemplate(null);
+    } catch (error) {
+      if (!mountedRef.current) return;
+      setDeleteError(formatMeetingWorkspaceError(error, t));
+    } finally {
+      deleteTemplateInFlightRef.current = false;
     }
   }
 
@@ -759,17 +874,7 @@ export function MeetingTemplateManagerDialog({
                           : "text-app-muted"
                       }`}
                       onClick={() => {
-                        setTemplatesError(null);
-                        void toggleFavorite
-                          .mutateAsync({
-                            templateId: template.id,
-                            body: { is_favorite: !template.is_favorite },
-                          })
-                          .catch((error: unknown) => {
-                            setTemplatesError(
-                              formatMeetingWorkspaceError(error, t),
-                            );
-                          });
+                        void handleToggleFavorite(template);
                       }}
                       type="button"
                     >
@@ -1124,16 +1229,7 @@ export function MeetingTemplateManagerDialog({
             setDeletingTemplate(null);
           }}
           onConfirm={() => {
-            const targetId = deletingTemplate.id;
-            setDeleteError(null);
-            void deleteTemplate
-              .mutateAsync(targetId)
-              .then(() => {
-                setDeletingTemplate(null);
-              })
-              .catch((error: unknown) => {
-                setDeleteError(formatMeetingWorkspaceError(error, t));
-              });
+            void handleConfirmDeleteTemplate(deletingTemplate.id);
           }}
           pending={deleteTemplate.isPending}
           title={t(m.templateDeleteConfirmTitle)}

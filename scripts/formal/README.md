@@ -3,6 +3,8 @@
 Run the repository-owned gate with `pnpm formal:check`.
 Run the full non-vacuity mutation suite across all TLC models with
 `node scripts/formal/formal-gate.mjs --mutate`.
+Run real-code TypeScript trace-replay conformance (`crosscheck`) across all
+TLC models with `node scripts/formal/formal-gate.mjs --crosscheck`.
 
 ## Architecture
 
@@ -40,6 +42,19 @@ The gate runs two layers with bounded parallelism (`Math.min(3, os.availablePara
      mutations in isolated temp copies and requires each to produce
      `COUNTEREXAMPLE` on its exact expected violation). Default
      `pnpm formal:check` also runs the fast `document-durability` mutation suite.
+   - **Real-code trace-replay `crosscheck`** ([crosscheck-runner.mjs](./crosscheck-runner.mjs)):
+     invoked via `node scripts/formal/formal-gate.mjs --crosscheck` (or per-skill
+     `.agents/skills/<model>/crosscheck/replay.mjs`). Drives dedicated Vitest
+     recorders with `LINGER_FORMAL_CROSSCHECK_DIR=<tmp>` (standard `vitest`
+     runs remain fast and Java-free), generates temporary `TraceData.tla` and
+     `MCTrace.cfg` in isolated `mkdtemp` workspaces without mutating tracked
+     `.tla` files, and replays every JSONL trace through TLC v1.7.4 using
+     fail-closed verdict inversion (`COUNTEREXAMPLE` strictly on
+     `TraceUnfinished` -> `AGREES`; exhaustive `PASS` with `leftOnQueue === 0`
+     -> `DISAGREES`, exit `1`; `UNCHECKED`/`ERROR`/wrong-check violation ->
+     `ERROR`, exit `2`). Each model manifest enforces `minTraces >= 30` and
+     includes built-in anti-vacuity negative probes that must return
+     `DISAGREES`.
 2. **TLA-ts models**: Five repo-owned TLA-ts models cover host pressure
    cooldown and progress, T029 cooldown recovery, tenant library drops, and
    retry dismissal using `-noTE`, `-frame`, seed `20261219`, and fingerprint

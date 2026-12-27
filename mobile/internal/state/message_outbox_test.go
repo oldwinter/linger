@@ -99,3 +99,86 @@ func TestMessageOutboxStopsStaleDrain(t *testing.T) {
 		t.Fatalf("resumed batch: sent=%d posts=%d queue=%+v err=%v", sent, posts.Load(), queue(), err)
 	}
 }
+
+func TestSendMessageWithOptionsPreserveDraftAndStableClientMessageID(t *testing.T) {
+	ctx := t.Context()
+	store, _ := newTestStore(nil)
+	defer store.Close()
+
+	var capturedIdempotencyKeys []string
+	var keyMu = make(chan struct{}, 1)
+	keyMu <- struct{}{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-keyMu
+		capturedIdempotencyKeys = append(capturedIdempotencyKeys, r.Header.Get("Idempotency-Key"))
+		keyMu <- struct{}{}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"msg_1","room_id":"room_a"}`))
+	}))
+	defer srv.Close()
+
+	var err error
+	store.client, err = api.NewClient(api.ClientConfig{BaseURL: srv.URL, AllowPlainHTTP: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.cacheStore, err = cache.Open(ctx, filepath.Join(t.TempDir(), "cache.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Online inline reply with PreserveDraft=true + stable ClientMessageID keeps Go room draft intact.
+	store.SetDraftFor(ctx, "room_a", "unsent composer text")
+	if _, err := store.SendMessageWithOptions(ctx, "room_a", "quick reply", nil, nil, SendMessageOptions{
+		PreserveDraft:   true,
+		ClientMessageID: "notif_deadbeef01",
+	}); err != nil {
+		t.Fatalf("online SendMessageWithOptions failed: %v", err)
+	}
+	if got := store.GetDraft("room_a"); got != "unsent composer text" {
+		t.Fatalf("expected room draft preserved on online PreserveDraft=true, got %q", got)
+	}
+	<-keyMu
+	gotOnlineKeys := slices.Clone(capturedIdempotencyKeys)
+	keyMu <- struct{}{}
+	if len(gotOnlineKeys) != 1 || gotOnlineKeys[0] != "notif_deadbeef01" {
+		t.Fatalf("expected Idempotency-Key notif_deadbeef01, got %v", gotOnlineKeys)
+	}
+
+	// 2. Offline inline reply with PreserveDraft=true + stable ClientMessageID preserves draft and enqueues exact key.
+	store.SetOnline(false)
+	if _, err := store.SendMessageWithOptions(ctx, "room_a", "offline reply", nil, nil, SendMessageOptions{
+		PreserveDraft:   true,
+		ClientMessageID: "notif_offline_key_2",
+	}); err != nil {
+		t.Fatalf("offline SendMessageWithOptions failed: %v", err)
+	}
+	if got := store.GetDraft("room_a"); got != "unsent composer text" {
+		t.Fatalf("expected room draft preserved on offline PreserveDraft=true, got %q", got)
+	}
+	rows, err := store.Cache().ListOutboxByKind(ctx, "message.create")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || rows[0].IdempotencyKey != "notif_offline_key_2" {
+		t.Fatalf("expected outbox IdempotencyKey notif_offline_key_2, got %+v", rows)
+	}
+
+	// 3. Standard SendMessage (PreserveDraft=false) still clears the Go room draft as before.
+	store.mu.Lock()
+	store.online = true
+	store.mu.Unlock()
+	if _, err := store.SendMessage(ctx, "room_a", "composer send", nil, nil); err != nil {
+		t.Fatalf("standard SendMessage failed: %v", err)
+	}
+	if got := store.GetDraft("room_a"); got != "" {
+		t.Fatalf("expected standard SendMessage to clear room draft, got %q", got)
+	}
+
+	// 4. Invalid clientMessageId with control characters is rejected.
+	if _, err := store.SendMessageWithOptions(ctx, "room_a", "bad key", nil, nil, SendMessageOptions{
+		ClientMessageID: "bad\r\nkey",
+	}); err == nil {
+		t.Fatalf("expected error for invalid client_message_id with CRLF")
+	}
+}

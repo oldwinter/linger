@@ -6,7 +6,7 @@ import {
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
 import { useQuery } from "@tanstack/react-query";
-import { useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -66,6 +66,17 @@ export function MeetingPrivacyShareDialog({
   const [memoStrippedNotice, setMemoStrippedNotice] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const includeMemoId = useId();
+  const mountedRef = useRef(true);
+  const shareInFlightRef = useRef(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    shareInFlightRef.current = false;
+    return () => {
+      mountedRef.current = false;
+      shareInFlightRef.current = false;
+    };
+  }, [tenantId, captureId]);
 
   const sendableRooms = (roomsQuery.data?.items ?? []).filter(
     (room) => room.kind !== "thread",
@@ -90,6 +101,8 @@ export function MeetingPrivacyShareDialog({
   }
 
   async function requestSharePayload(roomId?: string): Promise<string | null> {
+    if (shareInFlightRef.current) return null;
+    shareInFlightRef.current = true;
     setErrorMessage(null);
     setStatusMessage(null);
     setMemoStrippedNotice(false);
@@ -100,11 +113,13 @@ export function MeetingPrivacyShareDialog({
         ...(roomId ? { target_room_id: roomId } : {}),
         title,
       });
+      if (!mountedRef.current) return null;
       if (result.memo_excluded_from_summary === true) {
         setMemoStrippedNotice(true);
       }
       return serializeShareResult(result);
     } catch (error) {
+      if (!mountedRef.current) return null;
       if (!roomId && isWorkspaceUnsupportedError(error)) {
         if (includeMemo) {
           setErrorMessage(t(m.shareWithMemoUnsupportedError));
@@ -114,6 +129,8 @@ export function MeetingPrivacyShareDialog({
       }
       setErrorMessage(formatMeetingWorkspaceError(error, t));
       return null;
+    } finally {
+      shareInFlightRef.current = false;
     }
   }
 
