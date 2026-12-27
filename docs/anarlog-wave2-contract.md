@@ -1,13 +1,101 @@
 # Anarlog Wave 2 Backend & Desktop Contract
 
-- **Status**: Sections B2 and B3 frozen for Wave 2 Track A (`PR-W2-A2` Global Dictation UI, `PR-W2-A3` OS Call Auto-Detection & Countdown Banner); Section B1 reserved for parallel Wave 2 PR (`PR-W2-B1`).
+- **Status**: Sections B1, B2, and B3 frozen for Wave 2 Track A (`PR-W2-A1` Meeting Full-Lifecycle UI, `PR-W2-A2` Global Dictation UI, `PR-W2-A3` OS Call Auto-Detection & Countdown Banner).
 - **Scope**: 100% clean-room LingerX implementation on Electron (`apps/desktop`), TeamHub (`apps/teamhub`), Node Services (`apps/node-services`), and Voice Runtime (`apps/voice-runtime`). Zero code, assets, or patterns from non-MIT proprietary trees.
 
 ---
 
-## Section B1: Meeting Full-Lifecycle Closure (`PR-W2-B1` — Reserved)
+## Section B1: Meeting Full-Lifecycle Closure (`PR-W2-B1` — Frozen)
 
-> Placeholder reserved for `PR-W2-B1` (AN6: recurring series linkage via `calendar_series_id`, pre-meeting automatic briefs, in-session resume listening, 6-tier audio retention policy preserving memos/summaries/transcripts, and explicit confirmed re-transcription).
+- **Status**: Frozen for `PR-W2-A1` (AN6: recurring series linkage & history, pre-meeting brief preparation, Resume Listening multi-segment continuation, 6-tier local raw-audio retention with `forever` default and honest failure diagnostics, and confirmed idempotent re-transcription).
+- **Source-of-Truth Files**:
+  - Database migration: [01052_anarlog_meeting_lifecycle_lingerx.sql](../apps/teamhub/migrations/01052_anarlog_meeting_lifecycle_lingerx.sql)
+  - SQLC queries: [meeting_lifecycle_lingerx.sql](../apps/teamhub/internal/store/queries/meeting_lifecycle_lingerx.sql), [meeting_workspace_lingerx.sql](../apps/teamhub/internal/store/queries/meeting_workspace_lingerx.sql), [voice_settings.sql](../apps/teamhub/internal/store/queries/voice_settings.sql)
+  - Domain implementation: [pre_brief.go](../apps/teamhub/internal/meetingworkspace/pre_brief.go), [resume_capture.go](../apps/teamhub/internal/meetingworkspace/resume_capture.go), [audio_retention.go](../apps/teamhub/internal/meetingworkspace/audio_retention.go), [retranscribe.go](../apps/teamhub/internal/meetingworkspace/retranscribe.go), [prompt.go](../apps/teamhub/internal/meetingworkspace/prompt.go), [transcript.go](../apps/teamhub/internal/meetingworkspace/transcript.go), [service.go](../apps/teamhub/internal/meetingworkspace/service.go)
+  - Voice settings 6-tier enum & validation: [voice_settings.go](../apps/teamhub/internal/voice/voice_settings.go)
+  - HTTP handlers, routing, and River maintenance sweep: [handlers_meeting_workspace_lingerx.go](../apps/teamhub/internal/app/handlers_meeting_workspace_lingerx.go), [handlers_voice_settings.go](../apps/teamhub/internal/app/handlers_voice_settings.go), [feature_meeting_workspace_lingerx.go](../apps/teamhub/internal/app/feature_meeting_workspace_lingerx.go), [routes_public.go](../apps/teamhub/internal/app/routes_public.go), [maintenance_jobs.go](../apps/teamhub/internal/app/maintenance_jobs.go)
+  - OpenAPI schemas & paths: [meeting-workspace-lingerx.yaml](../contracts/openapi/components/meeting-workspace-lingerx.yaml), [voice-media.yaml](../contracts/openapi/components/voice-media.yaml), [teamhub-public-meeting-workspace-lingerx.yaml](../contracts/openapi/paths/teamhub-public-meeting-workspace-lingerx.yaml), [teamhub-api.openapi.yaml](../contracts/openapi/teamhub-public/teamhub-api.openapi.yaml)
+
+### B1.1 Migration `01052_anarlog_meeting_lifecycle_lingerx.sql` Schema Summary
+
+Reversible Goose migration (`-- +goose Up` / `-- +goose Down`, sequential after `01051_personal_pulse_v2_engine.sql`):
+
+| Table                                     | Columns / Objects Added                                                                                                                                                                                     | Defaults & Key Constraints                                                                                                                                                                                                      |
+| ----------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `public.voice_settings`                   | `audio_retention_policy text NOT NULL`                                                                                                                                                                      | `DEFAULT 'forever'`; `CHECK (audio_retention_policy IN ('dont_save', '1d', '3d', '7d', '30d', 'forever'))` (zero silent deletion on upgrade)                                                                                    |
+| `public.meeting_workspace_preferences`    | `auto_prepare_meeting_briefs boolean NOT NULL`                                                                                                                                                              | `DEFAULT true` (user-toggleable)                                                                                                                                                                                                |
+| `public.meeting_series_template_defaults` | `default_folder_id text NULL`                                                                                                                                                                               | Optional owner Library folder ID (`<= 64` chars), validated against active `public.document_placements` folders owned by `(tenant_id, owner_actor_id)`                                                                          |
+| `public.capture_sessions`                 | `calendar_series_id`, `audio_deleted_at`, `audio_deletion_last_error`, `audio_deletion_failed_at`, `audio_deletion_attempts`, `retranscribe_count`, `last_retranscribed_at`                                 | `CHECK (audio_deleted_at IS NULL OR (audio_deletion_last_error IS NULL AND audio_deletion_failed_at IS NULL))`; partial indexes `capture_sessions_tenant_series_created_idx` and `capture_sessions_audio_retention_pending_idx` |
+| `public.meeting_pre_briefs`               | Persisted pre-meeting briefs (`headline`, `brief_markdown`, `sections`, `suggested_agenda`, `open_action_items`, `attendee_context`, `source_capture_ids`, `generation_mode`, `model_name`, `trigger_kind`) | Scoped to `(tenant_id, owner_actor_id, calendar_series_id)`; `generation_mode IN ('local_llm', 'runtime_llm', 'deterministic')`; `trigger_kind IN ('on_demand', 'scheduled')`                                                   |
+| `public.meeting_capture_segments`         | Monotonic Resume Listening continuation segments (`segment_index >= 1`, `status`, `timeline_offset_ms`, `duration_ms`, immutable `audio_*` metadata, `audio_deleted_at`, `transcript_segments`)             | `UNIQUE (meeting_capture_session_id, segment_index)`; partial unique index `meeting_capture_segments_one_active_idx` enforcing at most one active `recording`/`finalizing` continuation per meeting                             |
+| `memory_source.meeting_summary_inputs`    | Updated view join (`COALESCE(cfg.calendar_series_id, capture.calendar_series_id)`)                                                                                                                          | Exact Wave 1 column list and order preserved 100%                                                                                                                                                                               |
+
+### B1.2 Public HTTP Endpoints (Tenant-Scoped & Authz-Enforced)
+
+All write routes apply `rejectJSONNUL(...)` middleware and enforce tenant membership + capture/owner authorization (`404` on cross-tenant or unauthorized access).
+
+| Method & Path                                                                          | OperationId                      | Idempotency                                                     | Purpose                                                                                                                                                                                                     |
+| -------------------------------------------------------------------------------------- | -------------------------------- | --------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /v0/tenants/{tenantId}/meetings/series/{seriesId}`                                | `getMeetingSeriesHistory`        | Safe read                                                       | Reverse-chronological paginated meeting history (`cursor`, `limit` 1..100 default 20) + inherited `series_defaults` (`template_id`, `length_mode`, `default_folder_id`)                                     |
+| `PUT /v0/tenants/{tenantId}/meetings/{meetingId}/series`                               | `setMeetingSeries`               | Idempotent PUT                                                  | Associate or clear `calendar_series_id` on a meeting; returns inherited `series_default_template_id`, `series_default_length_mode`, `series_default_folder_id`                                              |
+| `POST /v0/tenants/{tenantId}/meetings/pre-brief`                                       | `generateMeetingPreBrief`        | Optional `Idempotency-Key` header or `idempotency_key` body     | On-demand or scheduled pre-meeting brief synthesized from latest 3–5 published series summaries, open action items, and read-only Personal Wiki attendee context                                            |
+| `POST /v0/tenants/{tenantId}/meetings/{meetingId}/resume-capture`                      | `resumeMeetingCapture`           | **Required** `Idempotency-Key` header or `idempotency_key` body | Starts (or atomically completes with `complete: true`) continuation segment `N >= 1` on a finalized, non-archived meeting                                                                                   |
+| `POST /v0/tenants/{tenantId}/meetings/{meetingId}/resume-capture/{segmentId}/complete` | `completeResumedMeetingCapture`  | **Required** `Idempotency-Key` header or `idempotency_key` body | Seals an active continuation segment, persists immutable segment audio metadata, merges transcript chronologically into the same meeting, and respects `auto_summarize_meetings`                            |
+| `GET /v0/tenants/{tenantId}/meetings/{meetingId}/audio-retention`                      | `getMeetingAudioRetentionStatus` | Safe read                                                       | Returns active `policy`, `audio_retained`, `audio_deleted_at`, honest failure fields (`audio_deletion_last_error`, `audio_deletion_failed_at`, `audio_deletion_attempts`), and per-segment retention counts |
+| `POST /v0/tenants/{tenantId}/meetings/{meetingId}/retranscribe`                        | `retranscribeMeeting`            | **Required** `Idempotency-Key` header or `idempotency_key` body | Re-transcribes retained raw audio with current STT model + PR #2756 `custom_vocabulary` & `spoken_languages`; requires `confirm_replace_transcript: true`                                                   |
+
+Backward-compatible optional fields extended on existing Wave 1 / Voice endpoints (omitted from legacy `required` lists so existing `@linger/web` callers compile with 0 edits):
+
+- `GET/PUT/PATCH /v0/tenants/{tenantId}/voice-settings`: `audio_retention_policy` (`"dont_save" | "1d" | "3d" | "7d" | "30d" | "forever"`, default `"forever"`).
+- `GET/PUT /v0/tenants/{tenantId}/me/meetings/preferences`: `auto_prepare_meeting_briefs` (`boolean`, default `true`).
+- `GET /v0/tenants/{tenantId}/me/meetings/templates` & `PUT /v0/tenants/{tenantId}/me/meetings/series-defaults/{calendarSeriesId}`: `default_folder_id` (`Id | null`).
+- `GET /v0/tenants/{tenantId}/me/meetings/{captureSessionId}/transcript`: `capture_segment_index` on each `MeetingTranscriptSegment` and `capture_segments[]` on `MeetingTranscriptWorkspace`.
+
+### B1.3 Idempotency, Status Codes & Error Envelopes
+
+- **Idempotency Key Format**: `^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$`, accepted via `Idempotency-Key` HTTP header or JSON body `idempotency_key` (if both are supplied they must match, else `400 INVALID_IDEMPOTENCY_KEY`). Replaying the same key with the same payload returns the cached response; reusing the same key with different parameters returns `409 IDEMPOTENCY_KEY_REUSED`.
+- **Canonical Error Status Codes**:
+  - `400 CONFIRMATION_REQUIRED`: `POST .../retranscribe` called without `confirm_replace_transcript: true`.
+  - `400 INVALID_IDEMPOTENCY_KEY`: missing, malformed, or mismatched idempotency key on `resume-capture`, `resume-capture/{segmentId}/complete`, or `retranscribe`.
+  - `403 AIRGAP_BLOCKED`: cloud STT required while Air-Gap / offline mode or enterprise cloud block is active.
+  - `404 MEETING_NOT_FOUND`: missing or unauthorized meeting/tenant/folder resource.
+  - `409 AUDIO_NOT_RETAINED`: `POST .../retranscribe` invoked after `audio_deleted_at IS NOT NULL` or when retained raw audio objects are absent.
+  - `409 MEETING_ARCHIVED`: `resume-capture`, `setMeetingSeries`, or `retranscribe` invoked on a hidden/archived meeting.
+  - `409 MEETING_CAPTURE_IN_PROGRESS`: `resume-capture` or `retranscribe` invoked while recording, finalizing, recovering, or while an active continuation segment (`recording`/`finalizing`) is open.
+  - `409 IDEMPOTENCY_KEY_REUSED`: idempotency key reused with a differing request hash.
+  - `503 STT_PROVIDER_UNAVAILABLE`: no configured local or cloud STT backend is ready.
+
+### B1.4 Security, Air-Gap, Audio Retention & Compatibility Invariants
+
+1. **Zero Private Memo Leakage & Cross-Tenant Isolation**:
+   - `POST /v0/tenants/{tenantId}/meetings/pre-brief` **NEVER** queries `public.meeting_memos`, **NEVER** reads another tenant's data, **NEVER** reads memo-fused summaries, and scopes Personal Wiki attendee lookups strictly to `(tenant_id, owner_actor_id)`.
+   - All prior summaries, open action items, meeting titles, and Personal Wiki excerpts are wrapped inside `<untrusted_meeting_evidence kind="..."><![CDATA[...]]></untrusted_meeting_evidence>` with tag-breakout, CDATA terminator, and bidi/control character neutralization.
+   - Pre-brief structured output JSON schema complies strictly with Guard 64 (`#1747`): every object with `additionalProperties: false` lists 100% of its `properties` in `required`.
+2. **Air-Gap / Offline Mode Enforcement**:
+   - When `airgap.Enabled()`, enterprise cloud blocking, or `local_only: true` is active, pre-brief generation skips cloud/runtime LLMs and external web search completely, executing strictly via local loopback LLM -> deterministic local synthesis (`offline_enforced: true`), and `retranscribe` fails closed with `403 AIRGAP_BLOCKED` rather than contacting cloud STT.
+   - Scheduled pre-briefs (`trigger_kind: "scheduled"`) check `auto_prepare_meeting_briefs` (default `true`); when `false`, they return `200` with `skipped: true, skip_reason: "auto_prepare_disabled"` without calling any model.
+3. **Resume Listening Multi-Segment & `#1937` Compatibility Invariant**:
+   - Original recording (`segment_index = 0`) and every prior continuation segment (`segment_index = 1..N`) keep their audio objects and `capture_media_outputs` 100% immutable.
+   - Finalized continuation utterances merge chronologically into `voice_transcript_segments` (`media_epoch = segment_index`) and append to any existing `meeting_transcript_revisions` (preserving prior non-destructive user edits), rendering `#1937`-compatible `[HH:MM:SS - HH:MM:SS]` cues with `--- Resumed Capture Segment N ---` dividers.
+   - `ResolveMultiSegmentAudioTrimRanges` maps any transcript trim window `[trimStartMS, trimEndMS]` across segment boundaries onto immutable per-segment slices so `#1937` WAV+VTT export continues to work cleanly across resumed meetings.
+4. **Independent 6-Tier Audio Retention Sweeper & Honest Failure Reporting**:
+   - Runs as an independent River maintenance job (`maintenance.meeting_audio_retention_sweep`, every 15 minutes) in `apps/teamhub/internal/meetingworkspace/audio_retention.go`; `apps/teamhub/internal/retention/retention.go` is completely untouched.
+   - `forever` (default) never deletes audio. `1d | 3d | 7d | 30d` delete raw audio objects only after the retention window has elapsed since audio completion. `dont_save` deletes raw audio only after recording stops AND transcription/recovery settles (`status = 'finalized'`, `transcript_recovery_status NOT IN ('pending', 'running')`, no active continuation segment, and transcript/notes settled).
+   - Deletes **ONLY** raw audio object keys (explicitly excluding `transcript_document_version_id`), keeping `memo_markdown`, AI summary (`quick_notes` + Memory), and transcripts 100% intact.
+   - **Honest Failure Rule**: On any storage/I/O/permission deletion error, `audio_deleted_at` stays `NULL`; `audio_deletion_last_error`, `audio_deletion_failed_at`, and `audio_deletion_attempts` are persisted so Track A UI can display an honest retry banner and subsequent sweeps retry cleanly.
+5. **Confirmed Re-Transcription**:
+   - Requires `confirm_replace_transcript: true` and an idempotency key, forwards current STT settings + PR #2756 `custom_vocabulary` & `spoken_languages`, **never mutates `public.meeting_memos`** (`memo_preserved: true`), and consults `auto_summarize_meetings` to decide whether to trigger a fresh AI summary (`summary_triggered`).
+
+### B1.5 Track A1 (`PR-W2-A1`) Integration Checklist
+
+- **Settings > Voice**: Bind 6-tier `audio_retention_policy` selector (`dont_save | 1d | 3d | 7d | 30d | forever`, default `forever`) to `GET/PATCH /v0/tenants/{tenantId}/voice-settings` and surface an explicit confirmation warning when leaving `forever`.
+- **Settings > Meetings**: Bind `auto_prepare_meeting_briefs` toggle (default `true`) to `GET/PUT /v0/tenants/{tenantId}/me/meetings/preferences` and optional `default_folder_id` on `PUT /v0/tenants/{tenantId}/me/meetings/series-defaults/{calendarSeriesId}`.
+- **Meeting Detail & Series Drawer**:
+  - Render recurring series history via `GET /v0/tenants/{tenantId}/meetings/series/{seriesId}` and bind series association via `PUT /v0/tenants/{tenantId}/meetings/{meetingId}/series`.
+  - Render Pre-Meeting Brief card via `POST /v0/tenants/{tenantId}/meetings/pre-brief` (showing `offline_enforced` badge when local/offline).
+  - Render "Resume Listening" action calling `POST .../resume-capture` and `POST .../resume-capture/{segmentId}/complete` with a stable UUID `Idempotency-Key`, rendering visual segment dividers from `capture_segments[]` and `capture_segment_index`.
+  - Inspect `GET .../audio-retention` to render raw-audio status, honest deletion-failure retry banners (`audio_deletion_last_error`), and disable/explain re-transcription when `audio_retained === false` (`409 AUDIO_NOT_RETAINED`).
+  - Gate "Re-transcribe" behind an explicit confirmation dialog sending `confirm_replace_transcript: true` + `Idempotency-Key` and reassuring the user that private Memo notes are preserved untouched.
 
 ---
 

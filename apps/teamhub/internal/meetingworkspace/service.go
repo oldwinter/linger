@@ -68,6 +68,20 @@ var (
 	ErrTemplateSlugConflict = errors.New("summary template slug already exists")
 	// ErrMeetingNotEligible reports a capture that is not finalized or not eligible for regeneration.
 	ErrMeetingNotEligible = errors.New("meeting summary cannot be regenerated for this recording")
+	// ErrMeetingArchived reports an operation rejected because the meeting is hidden or archived.
+	ErrMeetingArchived = errors.New("meeting is archived or hidden")
+	// ErrMeetingCaptureInProgress reports an operation rejected because recording or continuation is active.
+	ErrMeetingCaptureInProgress = errors.New("meeting capture is currently in progress")
+	// ErrAudioNotRetained reports that raw audio has already been deleted or is unavailable.
+	ErrAudioNotRetained = errors.New("meeting audio is no longer retained")
+	// ErrConfirmationRequired reports that a destructive or transcript-replacing call lacked explicit confirmation.
+	ErrConfirmationRequired = errors.New("explicit confirmation is required")
+	// ErrAirgapBlocked reports an operation blocked because Air-Gap / offline mode prohibits cloud calls.
+	ErrAirgapBlocked = errors.New("operation blocked in Air-Gap offline mode")
+	// ErrSTTUnavailable reports that no configured speech-to-text backend is currently ready.
+	ErrSTTUnavailable = errors.New("speech-to-text provider is unavailable")
+	// ErrIdempotencyConflict reports an idempotency key reused with a different request payload.
+	ErrIdempotencyConflict = errors.New("idempotency key was reused with different input")
 )
 
 // RoomMessagePublisher publishes a formatted meeting summary into an authorized Room.
@@ -76,21 +90,64 @@ type RoomMessagePublisher func(ctx context.Context, accountID, roomID, markdown 
 // SummaryLoader loads the AI-generated summary markdown for one capture when available.
 type SummaryLoader func(ctx context.Context, tenantID, ownerActorID, captureSessionID string) (title string, summaryMarkdown string, err error)
 
-// Service implements all Anarlog Wave 1 meeting workspace operations.
+// AudioObjectDeleter removes one raw audio object from backing storage.
+type AudioObjectDeleter func(ctx context.Context, objectKey string) error
+
+// AudioObjectChecker reports whether one raw audio object currently exists in storage.
+type AudioObjectChecker func(ctx context.Context, objectKey string) (bool, error)
+
+// SummaryRefreshTrigger queues a fresh post-meeting summary when auto-summarize is enabled.
+type SummaryRefreshTrigger func(ctx context.Context, tenantID, ownerActorID, captureSessionID string) (string, error)
+
+// VoiceSettingsSnapshot carries the caller's effective STT settings needed for
+// one-click re-transcription without importing internal/voice directly.
+type VoiceSettingsSnapshot struct {
+	SpeechProvider        string
+	LocalComputerID       string
+	LocalModelID          string
+	Language              string
+	SpokenLanguages       []string
+	CustomVocabulary      []string
+	SummaryOutputLanguage string
+	AudioRetentionPolicy  string
+}
+
+// VoiceSettingsLoader loads the caller's current voice settings inside one tenant.
+type VoiceSettingsLoader func(ctx context.Context, accountID, tenantID string) (VoiceSettingsSnapshot, error)
+
+// Service implements Anarlog Wave 1 & Wave 2 meeting workspace and lifecycle operations.
 type Service struct {
-	pool              *pgxpool.Pool
-	queries           *store.Queries
-	logger            *slog.Logger
-	publishToRoom     RoomMessagePublisher
-	loadMemorySummary SummaryLoader
+	pool                       *pgxpool.Pool
+	queries                    *store.Queries
+	logger                     *slog.Logger
+	publishToRoom              RoomMessagePublisher
+	loadMemorySummary          SummaryLoader
+	isAirgapped                func() bool
+	isCloudBlocked             func(ctx context.Context, tenantID string) bool
+	preBriefLocalSynthesizer   PreBriefSynthesizer
+	preBriefRuntimeSynthesizer PreBriefSynthesizer
+	deleteAudioObject          AudioObjectDeleter
+	audioObjectExists          AudioObjectChecker
+	retranscribeAudio          AudioRetranscriber
+	triggerSummaryRefresh      SummaryRefreshTrigger
+	loadVoiceSettings          VoiceSettingsLoader
 }
 
 // Config configures a meetingworkspace Service.
 type Config struct {
-	Pool              *pgxpool.Pool
-	Logger            *slog.Logger
-	PublishToRoom     RoomMessagePublisher
-	LoadMemorySummary SummaryLoader
+	Pool                       *pgxpool.Pool
+	Logger                     *slog.Logger
+	PublishToRoom              RoomMessagePublisher
+	LoadMemorySummary          SummaryLoader
+	IsAirgapped                func() bool
+	IsCloudBlocked             func(ctx context.Context, tenantID string) bool
+	PreBriefLocalSynthesizer   PreBriefSynthesizer
+	PreBriefRuntimeSynthesizer PreBriefSynthesizer
+	DeleteAudioObject          AudioObjectDeleter
+	AudioObjectExists          AudioObjectChecker
+	RetranscribeAudio          AudioRetranscriber
+	TriggerSummaryRefresh      SummaryRefreshTrigger
+	LoadVoiceSettings          VoiceSettingsLoader
 }
 
 // New constructs a meetingworkspace Service backed by PostgreSQL.
@@ -104,11 +161,20 @@ func New(cfg Config) *Service {
 		logger = slog.Default()
 	}
 	return &Service{
-		pool:              cfg.Pool,
-		queries:           q,
-		logger:            logger,
-		publishToRoom:     cfg.PublishToRoom,
-		loadMemorySummary: cfg.LoadMemorySummary,
+		pool:                       cfg.Pool,
+		queries:                    q,
+		logger:                     logger,
+		publishToRoom:              cfg.PublishToRoom,
+		loadMemorySummary:          cfg.LoadMemorySummary,
+		isAirgapped:                cfg.IsAirgapped,
+		isCloudBlocked:             cfg.IsCloudBlocked,
+		preBriefLocalSynthesizer:   cfg.PreBriefLocalSynthesizer,
+		preBriefRuntimeSynthesizer: cfg.PreBriefRuntimeSynthesizer,
+		deleteAudioObject:          cfg.DeleteAudioObject,
+		audioObjectExists:          cfg.AudioObjectExists,
+		retranscribeAudio:          cfg.RetranscribeAudio,
+		triggerSummaryRefresh:      cfg.TriggerSummaryRefresh,
+		loadVoiceSettings:          cfg.LoadVoiceSettings,
 	}
 }
 
@@ -148,6 +214,7 @@ type TranscriptWorkspace struct {
 	HasEdits           bool
 	Segments           []ResolvedSegment
 	OriginalSegments   []StoredSegment
+	CaptureSegments    []CaptureSegmentSummary
 	Speakers           []SpeakerBinding
 	SelfSpeakerProfile *SelfSpeakerProfile
 	RenderedMarkdown   string
@@ -156,21 +223,23 @@ type TranscriptWorkspace struct {
 
 // WorkspacePreferences holds per-owner meeting workspace settings.
 type WorkspacePreferences struct {
-	AutoSummarizeMeetings  bool
-	DefaultTemplateID      string
-	DefaultLengthMode      LengthMode
-	AutoFormatInstructions string
-	AutoFormatVariables    []string
-	FavoriteTemplateIDs    []string
-	SelfSpeakerProfile     *SelfSpeakerProfile
-	UpdatedAt              *time.Time
+	AutoSummarizeMeetings    bool
+	AutoPrepareMeetingBriefs bool
+	DefaultTemplateID        string
+	DefaultLengthMode        LengthMode
+	AutoFormatInstructions   string
+	AutoFormatVariables      []string
+	FavoriteTemplateIDs      []string
+	SelfSpeakerProfile       *SelfSpeakerProfile
+	UpdatedAt                *time.Time
 }
 
-// SeriesTemplateDefault maps a recurring calendar series to a default template.
+// SeriesTemplateDefault maps a recurring calendar series to a default template and optional folder.
 type SeriesTemplateDefault struct {
 	CalendarSeriesID string
 	TemplateID       string
 	LengthMode       LengthMode
+	DefaultFolderID  string
 	UpdatedAt        time.Time
 }
 
@@ -782,14 +851,15 @@ func (s *Service) GetPreferences(ctx context.Context, tenantID, ownerActorID str
 
 // UpdatePreferencesInput carries partial updates for WorkspacePreferences.
 type UpdatePreferencesInput struct {
-	AutoSummarizeMeetings *bool
-	DefaultTemplateID     *string
-	DefaultLengthMode     *string
-	AutoFormatSet         bool
-	AutoFormatInstruction string
-	AutoFormatVariables   []string
-	SelfSpeakerProfileSet bool
-	SelfSpeakerProfile    *SelfSpeakerProfile
+	AutoSummarizeMeetings    *bool
+	AutoPrepareMeetingBriefs *bool
+	DefaultTemplateID        *string
+	DefaultLengthMode        *string
+	AutoFormatSet            bool
+	AutoFormatInstruction    string
+	AutoFormatVariables      []string
+	SelfSpeakerProfileSet    bool
+	SelfSpeakerProfile       *SelfSpeakerProfile
 }
 
 // UpdatePreferences validates and persists owner meeting workspace preferences.
@@ -800,6 +870,9 @@ func (s *Service) UpdatePreferences(ctx context.Context, tenantID, ownerActorID 
 	}
 	if input.AutoSummarizeMeetings != nil {
 		current.AutoSummarizeMeetings = *input.AutoSummarizeMeetings
+	}
+	if input.AutoPrepareMeetingBriefs != nil {
+		current.AutoPrepareMeetingBriefs = *input.AutoPrepareMeetingBriefs
 	}
 	if input.DefaultTemplateID != nil {
 		tplID := strings.TrimSpace(*input.DefaultTemplateID)
@@ -897,6 +970,7 @@ func (s *Service) ListTemplates(ctx context.Context, tenantID, ownerActorID stri
 			CalendarSeriesID: row.CalendarSeriesID,
 			TemplateID:       row.TemplateID,
 			LengthMode:       LengthMode(row.LengthMode),
+			DefaultFolderID:  row.DefaultFolderID.String,
 			UpdatedAt:        row.UpdatedAt.Time.UTC(),
 		})
 	}
@@ -1196,12 +1270,31 @@ func (s *Service) SetTemplateFavorite(ctx context.Context, tenantID, ownerActorI
 	})
 }
 
-// PutSeriesDefault persists the default template and length mode for a recurring calendar series.
-func (s *Service) PutSeriesDefault(ctx context.Context, tenantID, ownerActorID, seriesID, templateID, lengthMode string) (SeriesTemplateDefault, error) {
+// PutSeriesDefault persists the default template, length mode, and optional
+// default folder for a recurring calendar series.
+func (s *Service) PutSeriesDefault(ctx context.Context, tenantID, ownerActorID, seriesID, templateID, lengthMode string, defaultFolderID ...string) (SeriesTemplateDefault, error) {
 	seriesID = strings.TrimSpace(seriesID)
 	templateID = strings.TrimSpace(templateID)
+	folderID := ""
+	if len(defaultFolderID) > 0 {
+		folderID = strings.TrimSpace(defaultFolderID[0])
+	}
 	if seriesID == "" || utf8.RuneCountInString(seriesID) > MaxCalendarSeriesIDRunes || templateID == "" || utf8.RuneCountInString(templateID) > 128 {
 		return SeriesTemplateDefault{}, fmt.Errorf("%w: invalid calendar_series_id or template_id", ErrInvalidInput)
+	}
+	if folderID != "" {
+		if !openAPIIDPattern.MatchString(folderID) {
+			return SeriesTemplateDefault{}, fmt.Errorf("%w: invalid default_folder_id", ErrInvalidInput)
+		}
+		if _, err := s.queries.VerifyOwnerDocumentFolder(ctx, store.VerifyOwnerDocumentFolderParams{
+			FolderID:     folderID,
+			TenantID:     tenantID,
+			OwnerActorID: ownerActorID,
+		}); errors.Is(err, pgx.ErrNoRows) {
+			return SeriesTemplateDefault{}, ErrNotFound
+		} else if err != nil {
+			return SeriesTemplateDefault{}, fmt.Errorf("verify series default folder: %w", err)
+		}
 	}
 	prefs, err := s.readPreferencesTx(ctx, s.queries, tenantID, ownerActorID)
 	if err != nil {
@@ -1224,6 +1317,7 @@ func (s *Service) PutSeriesDefault(ctx context.Context, tenantID, ownerActorID, 
 		CalendarSeriesID: seriesID,
 		TemplateID:       tpl.ID,
 		LengthMode:       mode,
+		DefaultFolderID:  optionalText(folderID),
 	})
 	if err != nil {
 		return SeriesTemplateDefault{}, fmt.Errorf("upsert series default: %w", err)
@@ -1232,6 +1326,7 @@ func (s *Service) PutSeriesDefault(ctx context.Context, tenantID, ownerActorID, 
 		CalendarSeriesID: row.CalendarSeriesID,
 		TemplateID:       row.TemplateID,
 		LengthMode:       LengthMode(row.LengthMode),
+		DefaultFolderID:  row.DefaultFolderID.String,
 		UpdatedAt:        row.UpdatedAt.Time.UTC(),
 	}, nil
 }
@@ -1415,10 +1510,18 @@ func (s *Service) CommitManualSummaryConfig(
 	if err != nil {
 		return fmt.Errorf("persist meeting summary config: %w", err)
 	}
+	if prepared.CalendarSeriesID != "" {
+		if _, err := s.queries.SetCaptureCalendarSeriesID(ctx, store.SetCaptureCalendarSeriesIDParams{
+			CalendarSeriesID: optionalText(prepared.CalendarSeriesID),
+			CaptureSessionID: captureID,
+			TenantID:         tenantID,
+		}); err != nil {
+			return fmt.Errorf("sync capture calendar_series_id: %w", err)
+		}
+	}
 	return nil
 }
 
-// RestoreSummaryConfig rolls back a pre-enqueue CommitManualSummaryConfig write
 // without ever clearing a concurrent memo-fusion taint flag.
 func (s *Service) RestoreSummaryConfig(
 	ctx context.Context,
@@ -1560,7 +1663,7 @@ func (s *Service) ResolveQuickNotesContext(ctx context.Context, tenantID, ownerA
 			durationLabel = formatDurationLabel(capture.TranscriptEndOffsetMs.Int64 - capture.TranscriptStartOffsetMs.Int64)
 		}
 		if ws, wsErr := s.buildTranscriptWorkspace(ctx, s.queries, capture, tenantID, ownerActorID); wsErr == nil {
-			if ws.HasEdits || len(ws.Speakers) > 0 {
+			if ws.HasEdits || ws.RevisionVersion > 0 || len(ws.Speakers) > 0 || len(ws.CaptureSegments) > 1 {
 				effectiveTranscript = ws.RenderedMarkdown
 			}
 			for _, spk := range ws.Speakers {
@@ -1776,6 +1879,10 @@ func (s *Service) buildTranscriptWorkspace(
 		baseOffsetMS = capture.TranscriptStartOffsetMs.Int64
 	}
 	generatedAt := capture.UpdatedAt.Time.UTC()
+	captureSegments, segErr := s.listCaptureSegmentsSummaryTx(ctx, q, capture)
+	if segErr != nil {
+		return TranscriptWorkspace{}, segErr
+	}
 
 	return TranscriptWorkspace{
 		CaptureSessionID:   capture.ID,
@@ -1785,6 +1892,7 @@ func (s *Service) buildTranscriptWorkspace(
 		HasEdits:           hasEdits,
 		Segments:           resolved,
 		OriginalSegments:   original,
+		CaptureSegments:    captureSegments,
 		Speakers:           speakers,
 		SelfSpeakerProfile: selfProfile,
 		RenderedMarkdown:   RenderResolvedTranscriptMarkdown(resolved, baseOffsetMS, generatedAt),
@@ -1833,11 +1941,12 @@ func (s *Service) readPreferencesTx(ctx context.Context, q *store.Queries, tenan
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return WorkspacePreferences{
-			AutoSummarizeMeetings: true,
-			DefaultTemplateID:     "auto",
-			DefaultLengthMode:     LengthModeStandard,
-			AutoFormatVariables:   []string{},
-			FavoriteTemplateIDs:   []string{},
+			AutoSummarizeMeetings:    true,
+			AutoPrepareMeetingBriefs: true,
+			DefaultTemplateID:        "auto",
+			DefaultLengthMode:        LengthModeStandard,
+			AutoFormatVariables:      []string{},
+			FavoriteTemplateIDs:      []string{},
 		}, nil
 	}
 	if err != nil {
@@ -1865,6 +1974,7 @@ func (s *Service) savePreferencesTx(ctx context.Context, q *store.Queries, tenan
 		TenantID:                    tenantID,
 		OwnerActorID:                ownerActorID,
 		AutoSummarizeMeetings:       prefs.AutoSummarizeMeetings,
+		AutoPrepareMeetingBriefs:    prefs.AutoPrepareMeetingBriefs,
 		DefaultTemplateID:           prefs.DefaultTemplateID,
 		DefaultLengthMode:           string(prefs.DefaultLengthMode),
 		AutoFormatInstructions:      prefs.AutoFormatInstructions,
@@ -1923,12 +2033,13 @@ func preferencesFromRow(row store.MeetingWorkspacePreference) WorkspacePreferenc
 	var favs []string
 	_ = json.Unmarshal(row.FavoriteTemplateIds, &favs)
 	prefs := WorkspacePreferences{
-		AutoSummarizeMeetings:  row.AutoSummarizeMeetings,
-		DefaultTemplateID:      row.DefaultTemplateID,
-		DefaultLengthMode:      LengthMode(row.DefaultLengthMode),
-		AutoFormatInstructions: row.AutoFormatInstructions,
-		AutoFormatVariables:    normalizeStringSlice(vars),
-		FavoriteTemplateIDs:    normalizeStringSlice(favs),
+		AutoSummarizeMeetings:    row.AutoSummarizeMeetings,
+		AutoPrepareMeetingBriefs: row.AutoPrepareMeetingBriefs,
+		DefaultTemplateID:        row.DefaultTemplateID,
+		DefaultLengthMode:        LengthMode(row.DefaultLengthMode),
+		AutoFormatInstructions:   row.AutoFormatInstructions,
+		AutoFormatVariables:      normalizeStringSlice(vars),
+		FavoriteTemplateIDs:      normalizeStringSlice(favs),
 	}
 	if row.SelfSpeakerDisplayName.Valid || row.SelfSpeakerDefaultSpeakerID.Valid || row.SelfSpeakerWikiContactID.Valid {
 		prefs.SelfSpeakerProfile = &SelfSpeakerProfile{

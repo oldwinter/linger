@@ -59,6 +59,22 @@ const (
 	MaxSpokenLanguages = 8
 	// DefaultSummaryOutputLanguage lets summaries match the meeting's dominant language.
 	DefaultSummaryOutputLanguage = "auto_dominant"
+
+	// AudioRetentionDontSave deletes raw meeting audio immediately after
+	// recording and transcription/recovery complete, keeping transcript/notes.
+	AudioRetentionDontSave = "dont_save"
+	// AudioRetention1D deletes raw meeting audio 1 day after completion.
+	AudioRetention1D = "1d"
+	// AudioRetention3D deletes raw meeting audio 3 days after completion.
+	AudioRetention3D = "3d"
+	// AudioRetention7D deletes raw meeting audio 7 days after completion.
+	AudioRetention7D = "7d"
+	// AudioRetention30D deletes raw meeting audio 30 days after completion.
+	AudioRetention30D = "30d"
+	// AudioRetentionForever retains raw meeting audio indefinitely (default).
+	AudioRetentionForever = "forever"
+	// DefaultAudioRetentionPolicy guarantees zero silent deletion on upgrade.
+	DefaultAudioRetentionPolicy = AudioRetentionForever
 )
 
 var (
@@ -199,6 +215,45 @@ func ResolveEffectiveSummaryOutputLanguage(summaryOutputLanguage string) string 
 	return trimmed
 }
 
+// ValidAudioRetentionPolicy reports whether policy is one of the 6 supported
+// local audio retention tiers.
+func ValidAudioRetentionPolicy(policy string) bool {
+	switch policy {
+	case AudioRetentionDontSave, AudioRetention1D, AudioRetention3D, AudioRetention7D, AudioRetention30D, AudioRetentionForever:
+		return true
+	default:
+		return false
+	}
+}
+
+// NormalizeAudioRetentionPolicy validates and normalizes an audio_retention_policy value.
+func NormalizeAudioRetentionPolicy(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if !ValidAudioRetentionPolicy(trimmed) {
+		return "", ErrInvalidVoiceSettings
+	}
+	return trimmed, nil
+}
+
+// AudioRetentionWindow returns the post-completion duration before raw audio is
+// eligible for deletion, and whether deletion is enabled (false for "forever").
+func AudioRetentionWindow(policy string) (time.Duration, bool) {
+	switch policy {
+	case AudioRetentionDontSave:
+		return 0, true
+	case AudioRetention1D:
+		return 24 * time.Hour, true
+	case AudioRetention3D:
+		return 3 * 24 * time.Hour, true
+	case AudioRetention7D:
+		return 7 * 24 * time.Hour, true
+	case AudioRetention30D:
+		return 30 * 24 * time.Hour, true
+	default:
+		return 0, false
+	}
+}
+
 // Settings holds per-account, per-tenant voice transcription and read-aloud
 // preferences.
 type Settings struct {
@@ -224,6 +279,7 @@ type Settings struct {
 	SpokenLanguages               []string
 	SummaryOutputLanguage         string
 	SummaryOutputLanguageExplicit bool
+	AudioRetentionPolicy          string
 	UpdatedAt                     *time.Time
 }
 
@@ -254,6 +310,7 @@ type SettingsUpdate struct {
 	SetSpokenLanguages    bool
 	SpokenLanguages       []string
 	SummaryOutputLanguage *string
+	AudioRetentionPolicy  *string
 }
 
 // SpeechResolution is the effective transcription backend for one Human Actor
@@ -298,6 +355,7 @@ func defaultVoiceSettings() Settings {
 		CustomVocabulary:      []string{},
 		SpokenLanguages:       []string{},
 		SummaryOutputLanguage: DefaultSummaryOutputLanguage,
+		AudioRetentionPolicy:  DefaultAudioRetentionPolicy,
 	}
 }
 
@@ -380,6 +438,10 @@ func settingsFromRow(row store.VoiceSetting) Settings {
 	}
 	customVocabulary := decodeJSONStringArray(row.CustomVocabulary)
 	spokenLanguages := decodeJSONStringArray(row.SpokenLanguages)
+	audioRetentionPolicy := row.AudioRetentionPolicy
+	if !ValidAudioRetentionPolicy(audioRetentionPolicy) {
+		audioRetentionPolicy = DefaultAudioRetentionPolicy
+	}
 	settings := Settings{
 		SpeechProvider:                row.SpeechProvider,
 		Language:                      row.Language,
@@ -396,6 +458,7 @@ func settingsFromRow(row store.VoiceSetting) Settings {
 		SpokenLanguages:               spokenLanguages,
 		SummaryOutputLanguage:         summaryOutputLanguage,
 		SummaryOutputLanguageExplicit: summaryOutputLanguageExplicit,
+		AudioRetentionPolicy:          audioRetentionPolicy,
 	}
 	if row.LocalComputerID.Valid && row.LocalComputerID.String != "" {
 		v := row.LocalComputerID.String
@@ -584,6 +647,13 @@ func (s *Service) UpdateVoiceSettings(ctx context.Context, accountID, tenantID s
 		current.SummaryOutputLanguage = outLang
 		current.SummaryOutputLanguageExplicit = true
 	}
+	if update.AudioRetentionPolicy != nil {
+		retentionPolicy, retErr := NormalizeAudioRetentionPolicy(*update.AudioRetentionPolicy)
+		if retErr != nil {
+			return Settings{}, retErr
+		}
+		current.AudioRetentionPolicy = retentionPolicy
+	}
 	if current.CustomVocabulary == nil {
 		current.CustomVocabulary = []string{}
 	}
@@ -592,6 +662,9 @@ func (s *Service) UpdateVoiceSettings(ctx context.Context, accountID, tenantID s
 	}
 	if current.SummaryOutputLanguage == "" {
 		current.SummaryOutputLanguage = DefaultSummaryOutputLanguage
+	}
+	if !ValidAudioRetentionPolicy(current.AudioRetentionPolicy) {
+		current.AudioRetentionPolicy = DefaultAudioRetentionPolicy
 	}
 
 	var localComputerID pgtype.Text
@@ -643,6 +716,7 @@ func (s *Service) UpdateVoiceSettings(ctx context.Context, accountID, tenantID s
 		CustomVocabulary:      vocabJSON,
 		SpokenLanguages:       spokenJSON,
 		SummaryOutputLanguage: summaryOutputLanguage,
+		AudioRetentionPolicy:  current.AudioRetentionPolicy,
 	})
 	if err != nil {
 		return Settings{}, err

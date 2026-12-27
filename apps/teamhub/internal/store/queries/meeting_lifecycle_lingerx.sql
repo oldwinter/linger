@@ -1,0 +1,614 @@
+-- name: VerifyOwnerDocumentFolder :one
+-- Confirms that folder_id is an active folder in document_placements owned by
+-- the calling Human actor in tenant_id.
+SELECT id
+FROM public.document_placements
+WHERE id = sqlc.arg(folder_id)::text
+  AND tenant_id = sqlc.arg(tenant_id)::text
+  AND owner_human_actor_id = sqlc.arg(owner_actor_id)::text
+  AND node_kind = 'folder'
+  AND deleted_at IS NULL;
+
+-- name: SetCaptureCalendarSeriesID :one
+UPDATE public.capture_sessions
+SET calendar_series_id = sqlc.narg(calendar_series_id)::text,
+    updated_at = clock_timestamp()
+WHERE id = sqlc.arg(capture_session_id)::text
+  AND tenant_id = sqlc.arg(tenant_id)::text
+RETURNING id, calendar_series_id, updated_at;
+
+-- name: ListMeetingSeriesHistory :many
+-- Lists non-hidden meetings in one recurring calendar_series_id ordered
+-- reverse-chronologically (created_at DESC, id DESC) with cursor pagination.
+-- Strictly scoped to tenant_id and captures the caller owns or actively belongs to.
+-- NEVER reads public.meeting_memos.
+SELECT
+    capture.id,
+    capture.tenant_id,
+    capture.room_id,
+    room.name AS room_name,
+    capture.created_by_actor_id,
+    capture.status,
+    capture.calendar_series_id,
+    capture.transcript_start_offset_ms,
+    capture.transcript_end_offset_ms,
+    capture.quick_notes_state,
+    capture.quick_notes,
+    capture.quick_notes_memo_fused,
+    capture.document_id,
+    capture.source_audio_document_id,
+    capture.audio_deleted_at,
+    capture.audio_deletion_last_error,
+    capture.audio_deletion_failed_at,
+    capture.audio_deletion_attempts,
+    capture.retranscribe_count,
+    capture.last_retranscribed_at,
+    capture.created_at,
+    capture.updated_at,
+    COALESCE(
+        (
+            SELECT COUNT(*)::integer
+            FROM public.meeting_capture_segments seg
+            WHERE seg.meeting_capture_session_id = capture.id
+              AND seg.status = 'finalized'
+        ),
+        0
+    )::integer AS continuation_segment_count,
+    COALESCE(
+        (
+            SELECT MAX(out_row.duration_ms)::bigint
+            FROM public.capture_media_outputs out_row
+            WHERE out_row.capture_session_id = capture.id
+        ),
+        0
+    )::bigint AS base_audio_duration_ms,
+    COALESCE(
+        (
+            SELECT SUM(seg.duration_ms)::bigint
+            FROM public.meeting_capture_segments seg
+            WHERE seg.meeting_capture_session_id = capture.id
+              AND seg.status = 'finalized'
+        ),
+        0
+    )::bigint AS continuation_duration_ms
+FROM public.capture_sessions capture
+JOIN public.rooms room
+  ON room.id = capture.room_id
+ AND room.tenant_id = capture.tenant_id
+ AND room.deleted_at IS NULL
+WHERE capture.tenant_id = sqlc.arg(tenant_id)::text
+  AND capture.calendar_series_id = sqlc.arg(calendar_series_id)::text
+  AND capture.hidden_at IS NULL
+  AND NOT EXISTS (
+      SELECT 1
+      FROM public.hidden_meetings hidden
+      WHERE hidden.tenant_id = capture.tenant_id
+        AND hidden.owner_actor_id = sqlc.arg(owner_actor_id)::text
+        AND hidden.capture_session_id = capture.id
+  )
+  AND (
+      capture.created_by_actor_id = sqlc.arg(owner_actor_id)::text
+      OR EXISTS (
+          SELECT 1
+          FROM public.room_members membership
+          WHERE membership.tenant_id = capture.tenant_id
+            AND membership.room_id = public.collaboration_membership_room_id(capture.room_id)
+            AND membership.actor_id = sqlc.arg(owner_actor_id)::text
+            AND NOT EXISTS (
+                SELECT 1
+                FROM public.room_member_states departed
+                WHERE departed.room_id = capture.room_id
+                  AND departed.actor_id = membership.actor_id
+                  AND departed.participation_epoch_id = membership.membership_epoch_id
+                  AND departed.left_at IS NOT NULL
+            )
+      )
+  )
+  AND (
+      sqlc.narg(cursor_created_at)::timestamptz IS NULL
+      OR (capture.created_at, capture.id) < (sqlc.narg(cursor_created_at)::timestamptz, sqlc.arg(cursor_id)::text)
+  )
+ORDER BY capture.created_at DESC, capture.id DESC
+LIMIT sqlc.arg(limit_rows)::integer;
+
+-- name: ListRecentPublishedSeriesCaptures :many
+-- Lists the latest finalized, non-hidden meetings in calendar_series_id for
+-- pre-meeting brief synthesis. Strictly isolated to tenant_id and caller
+-- authorization; NEVER queries public.meeting_memos.
+SELECT
+    capture.id,
+    capture.tenant_id,
+    capture.room_id,
+    room.name AS room_name,
+    capture.created_by_actor_id,
+    capture.calendar_series_id,
+    capture.quick_notes_state,
+    capture.quick_notes,
+    capture.quick_notes_memo_fused,
+    capture.created_at,
+    capture.updated_at,
+    COALESCE(cfg.last_summary_memo_fused, false)::boolean AS last_summary_memo_fused
+FROM public.capture_sessions capture
+JOIN public.rooms room
+  ON room.id = capture.room_id
+ AND room.tenant_id = capture.tenant_id
+ AND room.deleted_at IS NULL
+LEFT JOIN public.meeting_summary_configs cfg
+  ON cfg.tenant_id = capture.tenant_id
+ AND cfg.owner_actor_id = sqlc.arg(owner_actor_id)::text
+ AND cfg.capture_session_id = capture.id
+WHERE capture.tenant_id = sqlc.arg(tenant_id)::text
+  AND capture.calendar_series_id = sqlc.arg(calendar_series_id)::text
+  AND capture.status = 'finalized'
+  AND capture.hidden_at IS NULL
+  AND (sqlc.narg(exclude_meeting_id)::text IS NULL OR capture.id <> sqlc.narg(exclude_meeting_id)::text)
+  AND NOT EXISTS (
+      SELECT 1
+      FROM public.hidden_meetings hidden
+      WHERE hidden.tenant_id = capture.tenant_id
+        AND hidden.owner_actor_id = sqlc.arg(owner_actor_id)::text
+        AND hidden.capture_session_id = capture.id
+  )
+  AND (
+      capture.created_by_actor_id = sqlc.arg(owner_actor_id)::text
+      OR EXISTS (
+          SELECT 1
+          FROM public.room_members membership
+          WHERE membership.tenant_id = capture.tenant_id
+            AND membership.room_id = public.collaboration_membership_room_id(capture.room_id)
+            AND membership.actor_id = sqlc.arg(owner_actor_id)::text
+            AND NOT EXISTS (
+                SELECT 1
+                FROM public.room_member_states departed
+                WHERE departed.room_id = capture.room_id
+                  AND departed.actor_id = membership.actor_id
+                  AND departed.participation_epoch_id = membership.membership_epoch_id
+                  AND departed.left_at IS NOT NULL
+            )
+      )
+  )
+ORDER BY capture.created_at DESC, capture.id DESC
+LIMIT sqlc.arg(limit_rows)::integer;
+
+-- name: ListOwnerOpenTrackingItemsForMeetings :many
+-- Reads open personal action items (todos/questions) strictly scoped to the
+-- requesting Human owner inside tenant_id.
+SELECT id, kind, content, due_at, due_text, source_ref, created_at
+FROM memory_index.tracking_items
+WHERE tenant_id = sqlc.arg(tenant_id)::text
+  AND owner_actor_id = sqlc.arg(owner_actor_id)::text
+  AND status = 'open'
+  AND kind IN ('todo', 'question')
+ORDER BY created_at DESC, id DESC
+LIMIT sqlc.arg(limit_rows)::integer;
+
+-- name: ListSeriesSpeakerBindingsForOwner :many
+-- Reads the calling owner's own speaker bindings across prior captures in a series.
+SELECT DISTINCT speaker_id, display_name, wiki_contact_id, contact_document_id, is_self
+FROM public.meeting_speaker_bindings
+WHERE tenant_id = sqlc.arg(tenant_id)::text
+  AND owner_actor_id = sqlc.arg(owner_actor_id)::text
+  AND capture_session_id = ANY(sqlc.arg(capture_session_ids)::text[])
+ORDER BY is_self DESC, display_name ASC, speaker_id ASC;
+
+-- name: ListOwnerPersonalWikiAttendeePages :many
+-- Strictly read-only lookup of the authenticated Human's own Personal Wiki
+-- contact/client entity pages inside tenant_id for pre-meeting attendee context.
+SELECT
+    page.page_key,
+    page.document_id,
+    COALESCE(doc.title, '')::text AS title,
+    left(COALESCE(dt.markdown, ''), 4000)::text AS markdown
+FROM public.personal_wikis wiki
+JOIN public.document_wiki_pages page
+  ON page.wiki_id = wiki.id
+ AND page.tenant_id = wiki.tenant_id
+JOIN public.documents doc
+  ON doc.id = page.document_id
+ AND doc.tenant_id = page.tenant_id
+ AND doc.status = 'active'
+LEFT JOIN public.document_texts dt
+  ON dt.document_id = doc.id
+ AND dt.tenant_id = doc.tenant_id
+WHERE wiki.tenant_id = sqlc.arg(tenant_id)::text
+  AND wiki.owner_actor_id = sqlc.arg(owner_actor_id)::text
+  AND wiki.deleted_at IS NULL
+  AND page.page_key ~* '^/?(contacts|clients)/'
+ORDER BY page.page_key COLLATE "C"
+LIMIT sqlc.arg(limit_rows)::integer;
+
+-- name: InsertMeetingPreBrief :one
+INSERT INTO public.meeting_pre_briefs (
+    id,
+    tenant_id,
+    owner_actor_id,
+    calendar_series_id,
+    target_meeting_id,
+    scheduled_for,
+    headline,
+    brief_markdown,
+    sections,
+    suggested_agenda,
+    open_action_items,
+    attendee_context,
+    source_capture_ids,
+    generation_mode,
+    model_name,
+    trigger_kind
+) VALUES (
+    sqlc.arg(id)::text,
+    sqlc.arg(tenant_id)::text,
+    sqlc.arg(owner_actor_id)::text,
+    sqlc.arg(calendar_series_id)::text,
+    sqlc.narg(target_meeting_id)::text,
+    sqlc.narg(scheduled_for)::timestamptz,
+    sqlc.arg(headline)::text,
+    sqlc.arg(brief_markdown)::text,
+    sqlc.arg(sections)::jsonb,
+    sqlc.arg(suggested_agenda)::jsonb,
+    sqlc.arg(open_action_items)::jsonb,
+    sqlc.arg(attendee_context)::jsonb,
+    sqlc.arg(source_capture_ids)::jsonb,
+    sqlc.arg(generation_mode)::text,
+    sqlc.arg(model_name)::text,
+    sqlc.arg(trigger_kind)::text
+)
+RETURNING *;
+
+-- name: GetLatestMeetingPreBriefForSeries :one
+SELECT *
+FROM public.meeting_pre_briefs
+WHERE tenant_id = sqlc.arg(tenant_id)::text
+  AND owner_actor_id = sqlc.arg(owner_actor_id)::text
+  AND calendar_series_id = sqlc.arg(calendar_series_id)::text
+ORDER BY created_at DESC, id DESC
+LIMIT 1;
+
+-- name: ListMeetingCaptureSegments :many
+SELECT *
+FROM public.meeting_capture_segments
+WHERE tenant_id = sqlc.arg(tenant_id)::text
+  AND meeting_capture_session_id = sqlc.arg(meeting_capture_session_id)::text
+ORDER BY segment_index ASC;
+
+-- name: GetMeetingCaptureSegment :one
+SELECT *
+FROM public.meeting_capture_segments
+WHERE id = sqlc.arg(id)::text
+  AND tenant_id = sqlc.arg(tenant_id)::text
+  AND meeting_capture_session_id = sqlc.arg(meeting_capture_session_id)::text;
+
+-- name: GetMeetingCaptureSegmentMaxIndex :one
+SELECT COALESCE(MAX(segment_index), 0)::integer
+FROM public.meeting_capture_segments
+WHERE meeting_capture_session_id = sqlc.arg(meeting_capture_session_id)::text;
+
+-- name: HasActiveMeetingCaptureSegment :one
+SELECT EXISTS (
+    SELECT 1
+    FROM public.meeting_capture_segments
+    WHERE meeting_capture_session_id = sqlc.arg(meeting_capture_session_id)::text
+      AND status IN ('recording', 'finalizing')
+)::boolean;
+
+-- name: InsertMeetingCaptureSegment :one
+INSERT INTO public.meeting_capture_segments (
+    id,
+    tenant_id,
+    owner_actor_id,
+    meeting_capture_session_id,
+    continuation_capture_session_id,
+    segment_index,
+    status,
+    timeline_offset_ms,
+    duration_ms,
+    audio_object_key,
+    audio_document_id,
+    audio_document_version_id,
+    audio_filename,
+    audio_media_type,
+    audio_size_bytes,
+    audio_sha256,
+    transcript_segments,
+    started_at,
+    ended_at
+) VALUES (
+    sqlc.arg(id)::text,
+    sqlc.arg(tenant_id)::text,
+    sqlc.arg(owner_actor_id)::text,
+    sqlc.arg(meeting_capture_session_id)::text,
+    sqlc.narg(continuation_capture_session_id)::text,
+    sqlc.arg(segment_index)::integer,
+    sqlc.arg(status)::text,
+    sqlc.arg(timeline_offset_ms)::bigint,
+    sqlc.arg(duration_ms)::bigint,
+    sqlc.narg(audio_object_key)::text,
+    sqlc.narg(audio_document_id)::text,
+    sqlc.narg(audio_document_version_id)::text,
+    sqlc.narg(audio_filename)::text,
+    sqlc.narg(audio_media_type)::text,
+    sqlc.narg(audio_size_bytes)::bigint,
+    sqlc.narg(audio_sha256)::text,
+    sqlc.arg(transcript_segments)::jsonb,
+    clock_timestamp(),
+    sqlc.narg(ended_at)::timestamptz
+)
+RETURNING *;
+
+-- name: CompleteMeetingCaptureSegment :one
+UPDATE public.meeting_capture_segments
+SET status = 'finalized',
+    continuation_capture_session_id = COALESCE(sqlc.narg(continuation_capture_session_id)::text, continuation_capture_session_id),
+    duration_ms = sqlc.arg(duration_ms)::bigint,
+    audio_object_key = COALESCE(sqlc.narg(audio_object_key)::text, audio_object_key),
+    audio_document_id = COALESCE(sqlc.narg(audio_document_id)::text, audio_document_id),
+    audio_document_version_id = COALESCE(sqlc.narg(audio_document_version_id)::text, audio_document_version_id),
+    audio_filename = COALESCE(sqlc.narg(audio_filename)::text, audio_filename),
+    audio_media_type = COALESCE(sqlc.narg(audio_media_type)::text, audio_media_type),
+    audio_size_bytes = COALESCE(sqlc.narg(audio_size_bytes)::bigint, audio_size_bytes),
+    audio_sha256 = COALESCE(sqlc.narg(audio_sha256)::text, audio_sha256),
+    transcript_segments = sqlc.arg(transcript_segments)::jsonb,
+    ended_at = clock_timestamp(),
+    updated_at = clock_timestamp()
+WHERE id = sqlc.arg(id)::text
+  AND tenant_id = sqlc.arg(tenant_id)::text
+  AND meeting_capture_session_id = sqlc.arg(meeting_capture_session_id)::text
+  AND status IN ('recording', 'finalizing')
+RETURNING *;
+
+-- name: AdvanceCaptureTranscriptEndOffset :exec
+UPDATE public.capture_sessions
+SET transcript_start_offset_ms = COALESCE(transcript_start_offset_ms, requested_transcript_start_offset_ms, 0),
+    transcript_end_offset_ms = GREATEST(
+        COALESCE(transcript_end_offset_ms, COALESCE(transcript_start_offset_ms, requested_transcript_start_offset_ms, 0)),
+        sqlc.arg(min_end_offset_ms)::bigint
+    ),
+    updated_at = clock_timestamp()
+WHERE id = sqlc.arg(capture_session_id)::text
+  AND tenant_id = sqlc.arg(tenant_id)::text;
+
+-- name: InsertMergedVoiceTranscriptSegment :one
+INSERT INTO public.voice_transcript_segments (
+    id,
+    event_id,
+    voice_session_id,
+    capture_session_id,
+    media_epoch,
+    lane,
+    start_offset_ms,
+    end_offset_ms,
+    text,
+    normalized_text,
+    kind,
+    speaker_id,
+    seq
+) VALUES (
+    sqlc.arg(id)::text,
+    sqlc.arg(event_id)::text,
+    sqlc.arg(voice_session_id)::text,
+    sqlc.arg(capture_session_id)::text,
+    sqlc.arg(media_epoch)::integer,
+    'live',
+    sqlc.arg(start_offset_ms)::bigint,
+    sqlc.arg(end_offset_ms)::bigint,
+    sqlc.arg(text)::text,
+    sqlc.arg(normalized_text)::text,
+    'speech',
+    sqlc.narg(speaker_id)::text,
+    nextval('public.voice_transcript_segment_seq')
+)
+ON CONFLICT (voice_session_id, media_epoch, start_offset_ms, end_offset_ms)
+WHERE (lane = 'live' AND kind <> 'dictation_turn')
+DO NOTHING
+RETURNING *;
+
+-- name: ListCaptureMediaOutputsForMeeting :many
+SELECT *
+FROM public.capture_media_outputs
+WHERE capture_session_id = sqlc.arg(capture_session_id)::text
+ORDER BY CASE WHEN purpose = 'final' THEN 0 ELSE 1 END, created_at DESC;
+
+-- name: ListAudioRetentionCandidates :many
+-- Selects finalized captures whose owner configured a non-'forever' audio
+-- retention policy and whose raw audio has not yet been deleted, excluding any
+-- capture still recording, finalizing, recovering transcript, or hosting an
+-- active continuation segment.
+SELECT
+    capture.id,
+    capture.tenant_id,
+    capture.created_by_actor_id,
+    capture.status,
+    capture.document_id,
+    capture.document_version_id,
+    capture.source_audio_document_id,
+    capture.source_audio_document_version_id,
+    capture.transcript_document_id,
+    capture.transcript_document_version_id,
+    capture.transcript_recovery_status,
+    capture.transcript_recovered_at,
+    capture.quick_notes_state,
+    capture.audio_deletion_attempts,
+    capture.created_at,
+    capture.updated_at,
+    vs.audio_retention_policy,
+    GREATEST(
+        capture.created_at,
+        COALESCE(capture.transcript_recovered_at, capture.created_at),
+        COALESCE(
+            (
+                SELECT MAX(mo.created_at)
+                FROM public.capture_media_outputs mo
+                WHERE mo.capture_session_id = capture.id
+            ),
+            capture.created_at
+        ),
+        COALESCE(
+            (
+                SELECT MAX(COALESCE(seg.ended_at, seg.updated_at))
+                FROM public.meeting_capture_segments seg
+                WHERE seg.meeting_capture_session_id = capture.id
+                  AND seg.status = 'finalized'
+            ),
+            capture.created_at
+        )
+    )::timestamptz AS audio_completed_at
+FROM public.capture_sessions capture
+JOIN public.actors creator
+  ON creator.id = capture.created_by_actor_id
+ AND creator.tenant_id = capture.tenant_id
+JOIN public.voice_settings vs
+  ON vs.account_id = creator.account_id
+ AND vs.tenant_id = capture.tenant_id
+WHERE capture.status = 'finalized'
+  AND capture.audio_deleted_at IS NULL
+  AND vs.audio_retention_policy <> 'forever'
+  AND (
+      capture.transcript_recovery_status IS NULL
+      OR capture.transcript_recovery_status IN ('succeeded', 'failed')
+  )
+  AND NOT EXISTS (
+      SELECT 1
+      FROM public.meeting_capture_segments active_seg
+      WHERE active_seg.meeting_capture_session_id = capture.id
+        AND active_seg.status IN ('recording', 'finalizing')
+  )
+  AND (
+      capture.document_version_id IS NOT NULL
+      OR capture.source_audio_document_version_id IS NOT NULL
+      OR EXISTS (
+          SELECT 1
+          FROM public.capture_media_outputs mo
+          WHERE mo.capture_session_id = capture.id
+      )
+      OR EXISTS (
+          SELECT 1
+          FROM public.meeting_capture_segments seg
+          WHERE seg.meeting_capture_session_id = capture.id
+            AND seg.audio_deleted_at IS NULL
+            AND (seg.audio_object_key IS NOT NULL OR seg.audio_document_version_id IS NOT NULL)
+      )
+  )
+ORDER BY capture.created_at ASC, capture.id ASC
+LIMIT sqlc.arg(limit_rows)::integer;
+
+-- name: ListCaptureRetainedAudioObjectKeys :many
+-- Returns every unique raw audio object key owned by capture_session_id
+-- (capture_media_outputs, final/source audio document versions, and resumed
+-- capture segments), explicitly excluding transcript_document_version_id.
+WITH raw_keys AS (
+    SELECT mo.object_key
+    FROM public.capture_media_outputs mo
+    WHERE mo.capture_session_id = sqlc.arg(capture_session_id)::text
+      AND mo.object_key IS NOT NULL
+      AND length(btrim(mo.object_key)) > 0
+    UNION
+    SELECT dv.content_object_id AS object_key
+    FROM public.capture_sessions c
+    JOIN public.document_versions dv
+      ON dv.tenant_id = c.tenant_id
+     AND dv.id IN (c.document_version_id, c.source_audio_document_version_id)
+    WHERE c.id = sqlc.arg(capture_session_id)::text
+      AND (c.transcript_document_version_id IS NULL OR dv.id <> c.transcript_document_version_id)
+      AND length(btrim(dv.content_object_id)) > 0
+    UNION
+    SELECT seg.audio_object_key AS object_key
+    FROM public.meeting_capture_segments seg
+    WHERE seg.meeting_capture_session_id = sqlc.arg(capture_session_id)::text
+      AND seg.audio_deleted_at IS NULL
+      AND seg.audio_object_key IS NOT NULL
+      AND length(btrim(seg.audio_object_key)) > 0
+    UNION
+    SELECT dv.content_object_id AS object_key
+    FROM public.meeting_capture_segments seg
+    JOIN public.document_versions dv
+      ON dv.tenant_id = seg.tenant_id
+     AND dv.id = seg.audio_document_version_id
+    WHERE seg.meeting_capture_session_id = sqlc.arg(capture_session_id)::text
+      AND seg.audio_deleted_at IS NULL
+      AND length(btrim(dv.content_object_id)) > 0
+),
+transcript_key AS (
+    SELECT dv.content_object_id AS object_key
+    FROM public.capture_sessions c
+    JOIN public.document_versions dv
+      ON dv.tenant_id = c.tenant_id
+     AND dv.id = c.transcript_document_version_id
+    WHERE c.id = sqlc.arg(capture_session_id)::text
+)
+SELECT rk.object_key::text
+FROM raw_keys rk
+WHERE rk.object_key NOT IN (SELECT tk.object_key FROM transcript_key tk)
+ORDER BY rk.object_key ASC;
+
+-- name: MarkCaptureAudioDeleted :exec
+-- Marks raw audio deleted ONLY after every backing audio object has been
+-- removed. Preserves memo_markdown, quick_notes, transcript documents, and
+-- transcript segments untouched.
+UPDATE public.capture_sessions
+SET audio_deleted_at = sqlc.arg(deleted_at)::timestamptz,
+    audio_deletion_last_error = NULL,
+    audio_deletion_failed_at = NULL
+WHERE id = sqlc.arg(capture_session_id)::text
+  AND audio_deleted_at IS NULL;
+
+-- name: MarkMeetingCaptureSegmentsAudioDeleted :exec
+UPDATE public.meeting_capture_segments
+SET audio_deleted_at = sqlc.arg(deleted_at)::timestamptz,
+    updated_at = clock_timestamp()
+WHERE meeting_capture_session_id = sqlc.arg(capture_session_id)::text
+  AND audio_deleted_at IS NULL;
+
+-- name: RecordCaptureAudioDeletionFailure :exec
+-- Persists an honest failure state without setting audio_deleted_at and
+-- without resetting updated_at, so the next sweep retries cleanly and UI can
+-- surface a retry notice.
+UPDATE public.capture_sessions
+SET audio_deletion_last_error = sqlc.arg(last_error)::text,
+    audio_deletion_failed_at = sqlc.arg(failed_at)::timestamptz,
+    audio_deletion_attempts = audio_deletion_attempts + 1
+WHERE id = sqlc.arg(capture_session_id)::text
+  AND audio_deleted_at IS NULL;
+
+-- name: GetActorAudioRetentionPolicy :one
+SELECT COALESCE(vs.audio_retention_policy, 'forever')::text AS audio_retention_policy
+FROM public.actors a
+LEFT JOIN public.voice_settings vs
+  ON vs.account_id = a.account_id
+ AND vs.tenant_id = a.tenant_id
+WHERE a.tenant_id = sqlc.arg(tenant_id)::text
+  AND a.id = sqlc.arg(owner_actor_id)::text;
+
+-- name: UpsertMeetingTranscriptRevisionRetranscribed :one
+-- Atomically replaces or inserts the owner's transcript revision after a
+-- confirmed re-transcription without touching public.meeting_memos.
+INSERT INTO public.meeting_transcript_revisions (
+    tenant_id,
+    owner_actor_id,
+    capture_session_id,
+    segments,
+    has_edits,
+    version
+) VALUES (
+    sqlc.arg(tenant_id)::text,
+    sqlc.arg(owner_actor_id)::text,
+    sqlc.arg(capture_session_id)::text,
+    sqlc.arg(segments)::jsonb,
+    false,
+    1
+)
+ON CONFLICT (tenant_id, owner_actor_id, capture_session_id) DO UPDATE
+SET segments = EXCLUDED.segments,
+    has_edits = false,
+    version = public.meeting_transcript_revisions.version + 1,
+    updated_at = clock_timestamp()
+RETURNING *;
+
+-- name: RecordCaptureRetranscribed :one
+UPDATE public.capture_sessions
+SET retranscribe_count = retranscribe_count + 1,
+    last_retranscribed_at = clock_timestamp(),
+    updated_at = clock_timestamp()
+WHERE id = sqlc.arg(capture_session_id)::text
+  AND tenant_id = sqlc.arg(tenant_id)::text
+  AND audio_deleted_at IS NULL
+RETURNING retranscribe_count, last_retranscribed_at;

@@ -3868,6 +3868,55 @@ operations:
     exemption_reason: ui_workflow_only
     notes: Human library folder organization, history UI, or document editor workflow plumbing.
   - method: GET
+    path: /v0/tenants/{tenantId}/meetings/series/{seriesId}
+    operation_id: getMeetingSeriesHistory
+    domain: personal-wiki
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Meeting Workspace recurring series history and inherited series defaults UI endpoint.
+  - method: POST
+    path: /v0/tenants/{tenantId}/meetings/pre-brief
+    operation_id: generateMeetingPreBrief
+    domain: personal-wiki
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Meeting Workspace on-demand and scheduled pre-meeting brief synthesis UI endpoint.
+  - method: PUT
+    path: /v0/tenants/{tenantId}/meetings/{meetingId}/series
+    operation_id: setMeetingSeries
+    domain: personal-wiki
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Meeting Workspace recurring calendar series linkage UI endpoint.
+  - method: POST
+    path: /v0/tenants/{tenantId}/meetings/{meetingId}/resume-capture
+    operation_id: resumeMeetingCapture
+    domain: personal-wiki
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Meeting Workspace Resume Listening same-meeting capture continuation UI endpoint.
+  - method: POST
+    path: /v0/tenants/{tenantId}/meetings/{meetingId}/resume-capture/{segmentId}/complete
+    operation_id: completeResumedMeetingCapture
+    domain: personal-wiki
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Meeting Workspace Resume Listening continuation segment completion UI endpoint.
+  - method: GET
+    path: /v0/tenants/{tenantId}/meetings/{meetingId}/audio-retention
+    operation_id: getMeetingAudioRetentionStatus
+    domain: personal-wiki
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Meeting Workspace local audio retention status and honest deletion failure notice UI endpoint.
+  - method: POST
+    path: /v0/tenants/{tenantId}/meetings/{meetingId}/retranscribe
+    operation_id: retranscribeMeeting
+    domain: personal-wiki
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Meeting Workspace confirmed one-click audio re-transcription UI endpoint.
+  - method: GET
     path: /v0/tenants/{tenantId}/memory
     operation_id: listPersonalMemoryEntries
     domain: wiki

@@ -7906,6 +7906,155 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/meetings/series/{seriesId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        seriesId: string;
+      };
+      cookie?: never;
+    };
+    /** List past meetings in a recurring calendar series ordered reverse-chronologically with inherited defaults. */
+    get: operations["getMeetingSeriesHistory"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/meetings/pre-brief": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Synthesize an on-demand or scheduled pre-meeting brief from prior published series summaries, open action items, and read-only Personal Wiki attendee context.
+     * @description Strictly enforces tenant/user isolation, zero private memo leakage, untrusted prompt boundaries, and Air-Gap offline safety (never invokes cloud LLMs or external web search when offline).
+     */
+    post: operations["generateMeetingPreBrief"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/meetings/{meetingId}/series": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        meetingId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    /** Associate or clear calendar_series_id on a meeting and return inherited series defaults. */
+    put: operations["setMeetingSeries"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/meetings/{meetingId}/resume-capture": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        meetingId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Append a monotonic continuation capture segment to a completed, non-archived meeting (Resume Listening).
+     * @description Requires Idempotency-Key header or idempotency_key body field. Rejects archived, hidden, or in-progress meetings with HTTP 409. Preserves every prior audio segment immutably for
+     */
+    post: operations["resumeMeetingCapture"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/meetings/{meetingId}/resume-capture/{segmentId}/complete": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        meetingId: components["schemas"]["Id"];
+        segmentId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Finalize an active resumed capture segment and merge its immutable audio metadata and transcript chronologically into the same meeting. */
+    post: operations["completeResumedMeetingCapture"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/meetings/{meetingId}/audio-retention": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        meetingId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Read a meeting's raw audio retention status, policy, and honest deletion failure diagnostics. */
+    get: operations["getMeetingAudioRetentionStatus"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/meetings/{meetingId}/retranscribe": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        meetingId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Re-transcribe a meeting's retained raw audio using current STT settings, custom_vocabulary, and spoken_languages while preserving private memo_markdown untouched.
+     * @description Requires confirm_replace_transcript=true and Idempotency-Key (header or body). Returns 409 AUDIO_NOT_RETAINED when raw audio has been deleted or is missing. Respects auto_summarize_meetings to decide whether to trigger a fresh AI summary.
+     */
+    post: operations["retranscribeMeeting"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/me/meetings/{captureSessionId}": {
     parameters: {
       query?: never;
@@ -23011,6 +23160,17 @@ export interface components {
     VoiceSpokenLanguages: string[];
     /** @description Summary and quick-notes output language ("auto_dominant" matches the meeting's dominant language without forced translation, or an explicit BCP-47 / ISO-639 language code). */
     VoiceSummaryOutputLanguage: string;
+    /**
+     * @description Local raw audio retention tier (defaults to forever; deleting raw audio always preserves memo_markdown, AI summary, and transcripts).
+     * @enum {string}
+     */
+    VoiceAudioRetentionPolicy:
+      | "dont_save"
+      | "1d"
+      | "3d"
+      | "7d"
+      | "30d"
+      | "forever";
     VoiceSettings: {
       speech_provider: components["schemas"]["VoiceSpeechProvider"];
       local_computer_id?: components["schemas"]["Id"];
@@ -23034,6 +23194,7 @@ export interface components {
       custom_vocabulary?: components["schemas"]["VoiceCustomVocabulary"];
       spoken_languages?: components["schemas"]["VoiceSpokenLanguages"];
       summary_output_language?: components["schemas"]["VoiceSummaryOutputLanguage"];
+      audio_retention_policy?: components["schemas"]["VoiceAudioRetentionPolicy"];
       updated_at?: components["schemas"]["Timestamp"];
     };
     UpdateVoiceSettingsRequest: {
@@ -23058,6 +23219,7 @@ export interface components {
       /** @description Ordered BCP-47 / ISO-639 spoken language hints for ASR (e.g. ["zh", "en"]). Omitted preserves existing; [] or null clears and falls back to legacy language or auto-detect. */
       spoken_languages?: string[] | null;
       summary_output_language?: components["schemas"]["VoiceSummaryOutputLanguage"];
+      audio_retention_policy?: components["schemas"]["VoiceAudioRetentionPolicy"];
     };
     /** @enum {string} */
     VoiceVocabularyWikiSuggestionSourceKind:
@@ -26227,6 +26389,8 @@ export interface components {
     };
     MeetingWorkspacePreferences: {
       auto_summarize_meetings: boolean;
+      /** @description Whether scheduled pre-meeting brief preparation is enabled (defaults to true). */
+      auto_prepare_meeting_briefs?: boolean;
       default_template_id: string;
       default_length_mode: components["schemas"]["MeetingSummaryLengthMode"];
       auto_format_preference: components["schemas"]["MeetingAutoFormatPreference"];
@@ -26236,6 +26400,8 @@ export interface components {
     };
     UpdateMeetingWorkspacePreferencesRequest: {
       auto_summarize_meetings?: boolean;
+      /** @description Toggle scheduled automatic pre-meeting brief generation (defaults to true). */
+      auto_prepare_meeting_briefs?: boolean;
       default_template_id?: string;
       default_length_mode?: components["schemas"]["MeetingSummaryLengthMode"];
       auto_format_preference?: components["schemas"]["MeetingAutoFormatPreference"];
@@ -26269,6 +26435,7 @@ export interface components {
       calendar_series_id: string;
       template_id: string;
       length_mode: components["schemas"]["MeetingSummaryLengthMode"];
+      default_folder_id?: components["schemas"]["Id"];
       updated_at: components["schemas"]["Timestamp"];
     };
     MeetingSummaryTemplateListResponse: {
@@ -26305,6 +26472,220 @@ export interface components {
     PutMeetingSeriesTemplateDefaultRequest: {
       template_id: string;
       length_mode?: components["schemas"]["MeetingSummaryLengthMode"];
+      /** @description Optional owner Library folder ID inherited by meetings in this recurring series. */
+      default_folder_id?: string | null;
+    };
+    MeetingSeriesHistoryItem: {
+      meeting_id: components["schemas"]["Id"];
+      room_id: components["schemas"]["Id"];
+      room_name: string;
+      status: string;
+      calendar_series_id: string;
+      title: string;
+      summary_available: boolean;
+      summary_excerpt?: string;
+      /** Format: int64 */
+      duration_ms: number;
+      has_audio_retained: boolean;
+      audio_deleted_at?: components["schemas"]["Timestamp"];
+      audio_deletion_last_error?: string;
+      audio_deletion_failed_at?: components["schemas"]["Timestamp"];
+      audio_deletion_attempts: number;
+      capture_segment_count: number;
+      retranscribe_count: number;
+      last_retranscribed_at?: components["schemas"]["Timestamp"];
+      created_at: components["schemas"]["Timestamp"];
+      updated_at: components["schemas"]["Timestamp"];
+    };
+    MeetingSeriesHistoryResponse: {
+      calendar_series_id: string;
+      items: components["schemas"]["MeetingSeriesHistoryItem"][];
+      next_cursor?: string;
+      series_defaults?: components["schemas"]["MeetingSeriesTemplateDefault"];
+    };
+    /** @enum {string} */
+    MeetingPreBriefTriggerKind: "on_demand" | "scheduled";
+    GenerateMeetingPreBriefRequest: {
+      calendar_series_id: string;
+      meeting_title?: string;
+      target_meeting_id?: components["schemas"]["Id"];
+      attendees?: string[];
+      scheduled_for?: components["schemas"]["Timestamp"];
+      /** @default 5 */
+      max_prior_meetings: number;
+      trigger_kind?: components["schemas"]["MeetingPreBriefTriggerKind"];
+      /** @default false */
+      force_regenerate: boolean;
+      /** @default false */
+      local_only: boolean;
+      output_language?: string;
+      idempotency_key?: string;
+    };
+    MeetingPreBriefSection: {
+      heading: string;
+      bullets: string[];
+    };
+    MeetingPreBriefActionItem: {
+      id?: string;
+      source: string;
+      source_meeting_id?: components["schemas"]["Id"];
+      content: string;
+      due_text?: string;
+    };
+    MeetingPreBriefAttendeeContext: {
+      display_name: string;
+      page_key: string;
+      document_id: components["schemas"]["Id"];
+      excerpt: string;
+    };
+    /** @enum {string} */
+    MeetingPreBriefGenerationMode:
+      | "local_llm"
+      | "runtime_llm"
+      | "deterministic";
+    MeetingPreBriefResult: {
+      id: string;
+      calendar_series_id: string;
+      target_meeting_id?: components["schemas"]["Id"];
+      scheduled_for?: components["schemas"]["Timestamp"];
+      headline: string;
+      brief_markdown: string;
+      sections: components["schemas"]["MeetingPreBriefSection"][];
+      suggested_agenda: string[];
+      open_action_items: components["schemas"]["MeetingPreBriefActionItem"][];
+      attendee_context: components["schemas"]["MeetingPreBriefAttendeeContext"][];
+      source_meeting_ids: components["schemas"]["Id"][];
+      generation_mode: components["schemas"]["MeetingPreBriefGenerationMode"];
+      model_name?: string;
+      trigger_kind: components["schemas"]["MeetingPreBriefTriggerKind"];
+      offline_enforced: boolean;
+      skipped: boolean;
+      skip_reason?: string;
+      created_at: components["schemas"]["Timestamp"];
+    };
+    SetMeetingSeriesRequest: {
+      /** @description Recurring calendar series identifier to associate with this meeting; null or empty string clears the association. */
+      calendar_series_id?: string | null;
+    };
+    MeetingSeriesLinkResult: {
+      meeting_id: components["schemas"]["Id"];
+      calendar_series_id: string;
+      series_default_template_id?: string;
+      series_default_length_mode?: components["schemas"]["MeetingSummaryLengthMode"];
+      series_default_folder_id?: components["schemas"]["Id"];
+      updated_at: components["schemas"]["Timestamp"];
+    };
+    MeetingContinuationUtterance: {
+      /** Format: int64 */
+      start_offset_ms: number;
+      /** Format: int64 */
+      end_offset_ms: number;
+      speaker_id?: string;
+      text: string;
+    };
+    ResumeMeetingCaptureRequest: {
+      /** @description Optional body fallback when Idempotency-Key HTTP header is omitted. */
+      idempotency_key?: string;
+      continuation_capture_session_id?: components["schemas"]["Id"];
+      /**
+       * @description When true, immediately seals and merges the supplied audio metadata and transcript_segments atomically.
+       * @default false
+       */
+      complete: boolean;
+      /** Format: int64 */
+      duration_ms?: number;
+      audio_object_key?: string;
+      audio_document_id?: components["schemas"]["Id"];
+      audio_document_version_id?: components["schemas"]["Id"];
+      audio_filename?: string;
+      audio_media_type?: string;
+      /** Format: int64 */
+      audio_size_bytes?: number;
+      audio_sha256?: string;
+      transcript_segments?: components["schemas"]["MeetingContinuationUtterance"][];
+    };
+    /** @enum {string} */
+    MeetingCaptureSegmentStatus:
+      | "recording"
+      | "finalizing"
+      | "finalized"
+      | "failed";
+    MeetingCaptureSegment: {
+      segment_id: string;
+      segment_index: number;
+      status: components["schemas"]["MeetingCaptureSegmentStatus"];
+      /** Format: int64 */
+      timeline_offset_ms: number;
+      /** Format: int64 */
+      duration_ms: number;
+      audio_retained: boolean;
+      audio_object_key?: string;
+      audio_document_id?: components["schemas"]["Id"];
+      audio_document_version_id?: components["schemas"]["Id"];
+      audio_filename?: string;
+      audio_deleted_at?: components["schemas"]["Timestamp"];
+      started_at: components["schemas"]["Timestamp"];
+      ended_at?: components["schemas"]["Timestamp"];
+      transcript_entries: number;
+    };
+    ResumeMeetingCaptureResult: {
+      meeting_id: components["schemas"]["Id"];
+      segment: components["schemas"]["MeetingCaptureSegment"];
+      total_segment_count: number;
+      merged_transcript_segments: number;
+      /** Format: int64 */
+      meeting_timeline_duration_ms: number;
+      summary_refresh_triggered: boolean;
+      capture_segments: components["schemas"]["MeetingCaptureSegment"][];
+    };
+    CompleteResumedMeetingCaptureRequest: {
+      /** @description Optional body fallback when Idempotency-Key HTTP header is omitted. */
+      idempotency_key?: string;
+      continuation_capture_session_id?: components["schemas"]["Id"];
+      /** Format: int64 */
+      duration_ms?: number;
+      audio_object_key?: string;
+      audio_document_id?: components["schemas"]["Id"];
+      audio_document_version_id?: components["schemas"]["Id"];
+      audio_filename?: string;
+      audio_media_type?: string;
+      /** Format: int64 */
+      audio_size_bytes?: number;
+      audio_sha256?: string;
+      transcript_segments?: components["schemas"]["MeetingContinuationUtterance"][];
+    };
+    MeetingAudioRetentionStatus: {
+      meeting_id: components["schemas"]["Id"];
+      policy: components["schemas"]["VoiceAudioRetentionPolicy"];
+      audio_retained: boolean;
+      audio_deleted_at?: components["schemas"]["Timestamp"];
+      audio_deletion_last_error?: string;
+      audio_deletion_failed_at?: components["schemas"]["Timestamp"];
+      audio_deletion_attempts: number;
+      segment_count: number;
+      retained_segment_count: number;
+    };
+    RetranscribeMeetingRequest: {
+      /** @description Must be explicitly true to replace the meeting transcript; private memo_markdown is always preserved untouched. */
+      confirm_replace_transcript: boolean;
+      /** @description Optional body fallback when Idempotency-Key HTTP header is omitted. */
+      idempotency_key?: string;
+    };
+    RetranscribeMeetingResult: {
+      meeting_id: components["schemas"]["Id"];
+      retranscribe_count: number;
+      retranscribed_at: components["schemas"]["Timestamp"];
+      stt_provider: string;
+      stt_model_id?: string;
+      spoken_languages: string[];
+      custom_vocabulary_count: number;
+      segment_count: number;
+      revision_version: number;
+      /** @description Always true; re-transcription never overwrites or mutates private memo_markdown. */
+      memo_preserved: boolean;
+      /** @description True when auto_summarize_meetings is enabled and a fresh AI summary run was triggered. */
+      summary_triggered: boolean;
+      summary_status?: string;
     };
     MeetingMemo: {
       capture_session_id: components["schemas"]["Id"];
@@ -26367,6 +26748,8 @@ export interface components {
       edited: boolean;
       split_from_id?: string;
       merged_from_ids?: string[];
+      /** @description Zero-based monotonic capture segment index (0 for initial recording, 1..N for Resume Listening continuations). */
+      capture_segment_index?: number;
     };
     MeetingOriginalTranscriptSegment: {
       id: string;
@@ -26396,6 +26779,8 @@ export interface components {
       has_edits: boolean;
       segments: components["schemas"]["MeetingTranscriptSegment"][];
       original_segments: components["schemas"]["MeetingOriginalTranscriptSegment"][];
+      /** @description Immutable capture segments composing this meeting timeline (segment 0 plus any Resume Listening continuations). */
+      capture_segments?: components["schemas"]["MeetingCaptureSegment"][];
       speakers: components["schemas"]["MeetingSpeakerBinding"][];
       self_speaker_profile?: components["schemas"]["MeetingSelfSpeakerProfile"];
       rendered_markdown: string;
@@ -47348,6 +47733,226 @@ export interface operations {
       400: components["responses"]["BadRequest"];
       401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
+    };
+  };
+  getMeetingSeriesHistory: {
+    parameters: {
+      query?: {
+        cursor?: string;
+        limit?: number;
+      };
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        seriesId: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Reverse-chronological series meeting history and inherited series defaults. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["MeetingSeriesHistoryResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  generateMeetingPreBrief: {
+    parameters: {
+      query?: never;
+      header?: {
+        "Idempotency-Key"?: string;
+      };
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["GenerateMeetingPreBriefRequest"];
+      };
+    };
+    responses: {
+      /** @description Generated or idempotently replayed pre-meeting brief (or skipped status when scheduled with auto_prepare_meeting_briefs=false). */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["MeetingPreBriefResult"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
+  setMeetingSeries: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        meetingId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["SetMeetingSeriesRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated series linkage and inherited defaults. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["MeetingSeriesLinkResult"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
+  resumeMeetingCapture: {
+    parameters: {
+      query?: never;
+      header?: {
+        "Idempotency-Key"?: string;
+      };
+      path: {
+        tenantId: components["schemas"]["Id"];
+        meetingId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: {
+      content: {
+        "application/json": components["schemas"]["ResumeMeetingCaptureRequest"];
+      };
+    };
+    responses: {
+      /** @description Created or finalized continuation capture segment and updated multi-segment timeline. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ResumeMeetingCaptureResult"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
+  completeResumedMeetingCapture: {
+    parameters: {
+      query?: never;
+      header?: {
+        "Idempotency-Key"?: string;
+      };
+      path: {
+        tenantId: components["schemas"]["Id"];
+        meetingId: components["schemas"]["Id"];
+        segmentId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: {
+      content: {
+        "application/json": components["schemas"]["CompleteResumedMeetingCaptureRequest"];
+      };
+    };
+    responses: {
+      /** @description Finalized continuation segment and merged chronological transcript state. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ResumeMeetingCaptureResult"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
+  getMeetingAudioRetentionStatus: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        meetingId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Current meeting audio retention state and failure diagnostics. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["MeetingAudioRetentionStatus"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  retranscribeMeeting: {
+    parameters: {
+      query?: never;
+      header?: {
+        "Idempotency-Key"?: string;
+      };
+      path: {
+        tenantId: components["schemas"]["Id"];
+        meetingId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["RetranscribeMeetingRequest"];
+      };
+    };
+    responses: {
+      /** @description Re-transcription completed cleanly with memo_markdown preserved untouched. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["RetranscribeMeetingResult"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
     };
   };
   hideMeeting: {

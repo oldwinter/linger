@@ -141,6 +141,8 @@ components:
           $ref: "#/components/schemas/VoiceSpokenLanguages"
         summary_output_language:
           $ref: "#/components/schemas/VoiceSummaryOutputLanguage"
+        audio_retention_policy:
+          $ref: "#/components/schemas/VoiceAudioRetentionPolicy"
         updated_at:
           $ref: "./common.yaml#/components/schemas/Timestamp"
     UpdateVoiceSettingsRequest:
@@ -212,6 +214,19 @@ components:
             pattern: "^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*$"
         summary_output_language:
           $ref: "#/components/schemas/VoiceSummaryOutputLanguage"
+        audio_retention_policy:
+          $ref: "#/components/schemas/VoiceAudioRetentionPolicy"
+    VoiceAudioRetentionPolicy:
+      type: string
+      enum: [dont_save, 1d, 3d, 7d, 30d, forever]
+      x-enum-varnames:
+        - VoiceAudioRetentionPolicyDontSave
+        - VoiceAudioRetentionPolicy1d
+        - VoiceAudioRetentionPolicy3d
+        - VoiceAudioRetentionPolicy7d
+        - VoiceAudioRetentionPolicy30d
+        - VoiceAudioRetentionPolicyForever
+      description: Local raw audio retention tier (defaults to forever; deleting raw audio always preserves memo_markdown, AI summary, and transcripts).
     VoiceCustomVocabulary:
       type: array
       maxItems: 200

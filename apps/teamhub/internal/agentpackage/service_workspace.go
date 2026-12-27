@@ -1088,6 +1088,7 @@ func (s *Service) importVoiceSettings(
 	customVocabulary := []byte("[]")
 	spokenLanguages := []byte("[]")
 	var summaryOutputLanguage pgtype.Text
+	audioRetentionPolicy := "forever"
 	if hasExisting {
 		if len(existing.CustomVocabulary) > 0 {
 			customVocabulary = existing.CustomVocabulary
@@ -1096,6 +1097,9 @@ func (s *Service) importVoiceSettings(
 			spokenLanguages = existing.SpokenLanguages
 		}
 		summaryOutputLanguage = existing.SummaryOutputLanguage
+		if strings.TrimSpace(existing.AudioRetentionPolicy) != "" {
+			audioRetentionPolicy = existing.AudioRetentionPolicy
+		}
 	}
 
 	if _, err := queries.UpsertVoiceSettings(ctx, store.UpsertVoiceSettingsParams{
@@ -1119,6 +1123,7 @@ func (s *Service) importVoiceSettings(
 		CustomVocabulary:      customVocabulary,
 		SpokenLanguages:       spokenLanguages,
 		SummaryOutputLanguage: summaryOutputLanguage,
+		AudioRetentionPolicy:  audioRetentionPolicy,
 	}); err != nil {
 		return "", "", err
 	}

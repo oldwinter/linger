@@ -401,6 +401,17 @@ type Deps struct {
 	TrustNetwork *trustnet.Service
 	// TeamBots optionally supplies a pre-built Enterprise Team Bots Service.
 	TeamBots *teambot.Service
+	// MeetingAudioRetranscriber overrides the STT engine used by one-click
+	// meeting re-transcription; nil uses the caller's configured local/cloud ASR.
+	MeetingAudioRetranscriber meetingworkspace.AudioRetranscriber
+	// MeetingPreBriefLocalSynthesizer overrides local loopback pre-brief synthesis.
+	MeetingPreBriefLocalSynthesizer meetingworkspace.PreBriefSynthesizer
+	// MeetingPreBriefRuntimeSynthesizer overrides runtime LLM pre-brief synthesis.
+	MeetingPreBriefRuntimeSynthesizer meetingworkspace.PreBriefSynthesizer
+	// MeetingAudioDeleter overrides raw audio deletion in the independent audio retention sweeper.
+	MeetingAudioDeleter meetingworkspace.AudioObjectDeleter
+	// MeetingAirgapChecker overrides the Air-Gap / offline mode check for meeting lifecycle operations.
+	MeetingAirgapChecker func() bool
 }
 
 // Worker names one part of the background work StartWorkers starts.
@@ -827,7 +838,7 @@ func (a *App) registerFeatures(ctx context.Context, cfg config.Config, deps Deps
 		return err
 	}
 	a.registerMobile(cfg.Mobile)
-	a.registerMeetingWorkspace()
+	a.registerMeetingWorkspace(core.models, deps)
 	a.registerVoiceService()
 	if err := a.registerIMChannels(cfg); err != nil {
 		return err

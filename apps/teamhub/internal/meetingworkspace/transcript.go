@@ -26,15 +26,16 @@ var ErrInvalidTranscriptEdit = errors.New("transcript edit request is invalid")
 // transcript utterance. Original ASR rows in voice_transcript_segments remain
 // immutable and are linked via SourceSegmentIDs.
 type StoredSegment struct {
-	ID               string   `json:"id"`
-	SourceSegmentIDs []string `json:"source_segment_ids"`
-	StartOffsetMS    int64    `json:"start_offset_ms"`
-	EndOffsetMS      int64    `json:"end_offset_ms"`
-	SpeakerID        string   `json:"speaker_id,omitempty"`
-	Text             string   `json:"text"`
-	Edited           bool     `json:"edited"`
-	SplitFromID      string   `json:"split_from_id,omitempty"`
-	MergedFromIDs    []string `json:"merged_from_ids,omitempty"`
+	ID                  string   `json:"id"`
+	SourceSegmentIDs    []string `json:"source_segment_ids"`
+	StartOffsetMS       int64    `json:"start_offset_ms"`
+	EndOffsetMS         int64    `json:"end_offset_ms"`
+	SpeakerID           string   `json:"speaker_id,omitempty"`
+	Text                string   `json:"text"`
+	Edited              bool     `json:"edited"`
+	SplitFromID         string   `json:"split_from_id,omitempty"`
+	MergedFromIDs       []string `json:"merged_from_ids,omitempty"`
+	CaptureSegmentIndex int      `json:"capture_segment_index,omitempty"`
 }
 
 // ResolvedSegment enriches a StoredSegment with resolved speaker display name,
@@ -83,13 +84,14 @@ func SegmentsFromOriginal(rows []store.VoiceTranscriptSegment, clipEndMS *int64)
 			speakerID = strings.TrimSpace(row.SpeakerID.String)
 		}
 		out = append(out, StoredSegment{
-			ID:               row.ID,
-			SourceSegmentIDs: []string{row.ID},
-			StartOffsetMS:    row.StartOffsetMs,
-			EndOffsetMS:      endMS,
-			SpeakerID:        speakerID,
-			Text:             text,
-			Edited:           false,
+			ID:                  row.ID,
+			SourceSegmentIDs:    []string{row.ID},
+			StartOffsetMS:       row.StartOffsetMs,
+			EndOffsetMS:         endMS,
+			SpeakerID:           speakerID,
+			Text:                text,
+			Edited:              false,
+			CaptureSegmentIndex: int(row.MediaEpoch),
 		})
 	}
 	return out
@@ -176,24 +178,26 @@ func ApplyTranscriptEdit(
 			secondSpeaker = spk
 		}
 		first := StoredSegment{
-			ID:               idgen.New("tseg"),
-			SourceSegmentIDs: append([]string(nil), target.SourceSegmentIDs...),
-			StartOffsetMS:    target.StartOffsetMS,
-			EndOffsetMS:      splitMS,
-			SpeakerID:        firstSpeaker,
-			Text:             firstText,
-			Edited:           true,
-			SplitFromID:      target.ID,
+			ID:                  idgen.New("tseg"),
+			SourceSegmentIDs:    append([]string(nil), target.SourceSegmentIDs...),
+			StartOffsetMS:       target.StartOffsetMS,
+			EndOffsetMS:         splitMS,
+			SpeakerID:           firstSpeaker,
+			Text:                firstText,
+			Edited:              true,
+			SplitFromID:         target.ID,
+			CaptureSegmentIndex: target.CaptureSegmentIndex,
 		}
 		second := StoredSegment{
-			ID:               idgen.New("tseg"),
-			SourceSegmentIDs: append([]string(nil), target.SourceSegmentIDs...),
-			StartOffsetMS:    splitMS,
-			EndOffsetMS:      target.EndOffsetMS,
-			SpeakerID:        secondSpeaker,
-			Text:             secondText,
-			Edited:           true,
-			SplitFromID:      target.ID,
+			ID:                  idgen.New("tseg"),
+			SourceSegmentIDs:    append([]string(nil), target.SourceSegmentIDs...),
+			StartOffsetMS:       splitMS,
+			EndOffsetMS:         target.EndOffsetMS,
+			SpeakerID:           secondSpeaker,
+			Text:                secondText,
+			Edited:              true,
+			SplitFromID:         target.ID,
+			CaptureSegmentIndex: target.CaptureSegmentIndex,
 		}
 		next := make([]StoredSegment, 0, len(working)+1)
 		next = append(next, working[:idx]...)
@@ -243,14 +247,15 @@ func ApplyTranscriptEdit(
 			return nil, false, fmt.Errorf("%w: merged segment exceeds max text length", ErrInvalidTranscriptEdit)
 		}
 		merged := StoredSegment{
-			ID:               idgen.New("tseg"),
-			SourceSegmentIDs: sourceIDs,
-			StartOffsetMS:    working[firstIdx].StartOffsetMS,
-			EndOffsetMS:      working[lastIdx].EndOffsetMS,
-			SpeakerID:        speakerID,
-			Text:             mergedText,
-			Edited:           true,
-			MergedFromIDs:    mergedIDs,
+			ID:                  idgen.New("tseg"),
+			SourceSegmentIDs:    sourceIDs,
+			StartOffsetMS:       working[firstIdx].StartOffsetMS,
+			EndOffsetMS:         working[lastIdx].EndOffsetMS,
+			SpeakerID:           speakerID,
+			Text:                mergedText,
+			Edited:              true,
+			MergedFromIDs:       mergedIDs,
+			CaptureSegmentIndex: working[firstIdx].CaptureSegmentIndex,
 		}
 		next := make([]StoredSegment, 0, len(working)-(lastIdx-firstIdx))
 		next = append(next, working[:firstIdx]...)
@@ -295,16 +300,22 @@ func findSegmentIndex(segments []StoredSegment, id string) int {
 }
 
 // RenderResolvedTranscriptMarkdown renders the revised transcript with
-// [HH:MM:SS - HH:MM:SS] time cues compatible with #1937 WAV + VTT clip export.
+// [HH:MM:SS - HH:MM:SS] time cues compatible with #1937 WAV + VTT clip export,
+// emitting a clean divider whenever CaptureSegmentIndex advances after Resume Listening.
 func RenderResolvedTranscriptMarkdown(segments []ResolvedSegment, baseOffsetMS int64, generatedAt time.Time) string {
 	var out strings.Builder
 	out.WriteString(transcriptHeading(generatedAt))
 	headerLen := out.Len()
+	prevCaptureSeg := -1
 	for _, seg := range segments {
 		text := strings.TrimSpace(seg.Text)
 		if text == "" {
 			continue
 		}
+		if prevCaptureSeg >= 0 && seg.CaptureSegmentIndex > prevCaptureSeg {
+			fmt.Fprintf(&out, "--- Resumed Capture Segment %d ---\n\n", seg.CaptureSegmentIndex)
+		}
+		prevCaptureSeg = seg.CaptureSegmentIndex
 		startMS := max(int64(0), seg.StartOffsetMS-baseOffsetMS)
 		endMS := max(startMS, seg.EndOffsetMS-baseOffsetMS)
 		out.WriteString(formatTranscriptRange(startMS, endMS))
@@ -323,16 +334,21 @@ func RenderResolvedTranscriptMarkdown(segments []ResolvedSegment, baseOffsetMS i
 }
 
 // RenderOriginalTranscriptMarkdown renders the immutable raw ASR archive in the
-// canonical capture completion format.
+// canonical capture completion format, preserving capture segment dividers.
 func RenderOriginalTranscriptMarkdown(segments []StoredSegment, baseOffsetMS int64, generatedAt time.Time) string {
 	var out strings.Builder
 	out.WriteString(transcriptHeading(generatedAt))
 	headerLen := out.Len()
+	prevCaptureSeg := -1
 	for _, seg := range segments {
 		text := strings.TrimSpace(seg.Text)
 		if text == "" {
 			continue
 		}
+		if prevCaptureSeg >= 0 && seg.CaptureSegmentIndex > prevCaptureSeg {
+			fmt.Fprintf(&out, "--- Resumed Capture Segment %d ---\n\n", seg.CaptureSegmentIndex)
+		}
+		prevCaptureSeg = seg.CaptureSegmentIndex
 		startMS := max(int64(0), seg.StartOffsetMS-baseOffsetMS)
 		endMS := max(startMS, seg.EndOffsetMS-baseOffsetMS)
 		out.WriteString(formatTranscriptRange(startMS, endMS))

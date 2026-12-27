@@ -262,8 +262,9 @@ func (a *App) updateMeetingWorkspacePreferences(c *gin.Context) {
 		return
 	}
 	input := meetingworkspace.UpdatePreferencesInput{
-		AutoSummarizeMeetings: req.AutoSummarizeMeetings,
-		DefaultTemplateID:     req.DefaultTemplateId,
+		AutoSummarizeMeetings:    req.AutoSummarizeMeetings,
+		AutoPrepareMeetingBriefs: req.AutoPrepareMeetingBriefs,
+		DefaultTemplateID:        req.DefaultTemplateId,
 	}
 	if req.DefaultLengthMode != nil {
 		v := string(*req.DefaultLengthMode)
@@ -311,12 +312,7 @@ func (a *App) listMeetingSummaryTemplates(c *gin.Context) {
 	}
 	defaults := make([]httpapi.MeetingSeriesTemplateDefault, 0, len(seriesDefaults))
 	for _, d := range seriesDefaults {
-		defaults = append(defaults, httpapi.MeetingSeriesTemplateDefault{
-			CalendarSeriesId: d.CalendarSeriesID,
-			TemplateId:       d.TemplateID,
-			LengthMode:       httpapi.MeetingSummaryLengthMode(d.LengthMode),
-			UpdatedAt:        d.UpdatedAt,
-		})
+		defaults = append(defaults, meetingSeriesTemplateDefaultModel(d))
 	}
 	c.Header("Cache-Control", "private, no-store")
 	c.JSON(http.StatusOK, httpapi.MeetingSummaryTemplateListResponse{
@@ -448,16 +444,367 @@ func (a *App) putMeetingSeriesTemplateDefault(c *gin.Context) {
 	if req.LengthMode != nil {
 		lengthMode = string(*req.LengthMode)
 	}
-	saved, err := a.meetingWorkspace.PutSeriesDefault(c.Request.Context(), tenantID, ownerActorID, c.Param("calendarSeriesId"), req.TemplateId, lengthMode)
+	defaultFolderID := ""
+	if req.DefaultFolderId != nil {
+		defaultFolderID = strings.TrimSpace(*req.DefaultFolderId)
+	}
+	saved, err := a.meetingWorkspace.PutSeriesDefault(c.Request.Context(), tenantID, ownerActorID, c.Param("calendarSeriesId"), req.TemplateId, lengthMode, defaultFolderID)
 	if a.writeMeetingWorkspaceError(c, "set series default template", err) {
 		return
 	}
-	c.JSON(http.StatusOK, httpapi.MeetingSeriesTemplateDefault{
-		CalendarSeriesId: saved.CalendarSeriesID,
-		TemplateId:       saved.TemplateID,
-		LengthMode:       httpapi.MeetingSummaryLengthMode(saved.LengthMode),
-		UpdatedAt:        saved.UpdatedAt,
+	c.JSON(http.StatusOK, meetingSeriesTemplateDefaultModel(saved))
+}
+
+func (a *App) getMeetingSeriesHistory(c *gin.Context) {
+	tenantID, ownerActorID, ok := a.meetingWorkspaceOwner(c)
+	if !ok {
+		return
+	}
+	params := contractParams[httpapi.GetMeetingSeriesHistoryParams](c)
+	cursor := ""
+	if params.Cursor != nil {
+		cursor = *params.Cursor
+	}
+	limit := meetingworkspace.DefaultSeriesHistoryLimit
+	if params.Limit != nil {
+		limit = *params.Limit
+	}
+	page, err := a.meetingWorkspace.GetSeriesHistory(c.Request.Context(), tenantID, ownerActorID, c.Param("seriesId"), cursor, limit)
+	if a.writeMeetingWorkspaceError(c, "list meeting series history", err) {
+		return
+	}
+	items := make([]httpapi.MeetingSeriesHistoryItem, 0, len(page.Items))
+	for _, item := range page.Items {
+		out := httpapi.MeetingSeriesHistoryItem{
+			MeetingId:             item.MeetingID,
+			RoomId:                item.RoomID,
+			RoomName:              item.RoomName,
+			Status:                item.Status,
+			CalendarSeriesId:      item.CalendarSeriesID,
+			Title:                 item.Title,
+			SummaryAvailable:      item.SummaryAvailable,
+			DurationMs:            item.DurationMS,
+			HasAudioRetained:      item.HasAudioRetained,
+			AudioDeletedAt:        item.AudioDeletedAt,
+			AudioDeletionFailedAt: item.AudioDeletionFailedAt,
+			AudioDeletionAttempts: item.AudioDeletionAttempts,
+			CaptureSegmentCount:   item.CaptureSegmentCount,
+			RetranscribeCount:     item.RetranscribeCount,
+			LastRetranscribedAt:   item.LastRetranscribedAt,
+			CreatedAt:             item.CreatedAt,
+			UpdatedAt:             item.UpdatedAt,
+		}
+		if item.SummaryExcerpt != "" {
+			v := item.SummaryExcerpt
+			out.SummaryExcerpt = &v
+		}
+		if item.AudioDeletionLastError != "" {
+			v := item.AudioDeletionLastError
+			out.AudioDeletionLastError = &v
+		}
+		items = append(items, out)
+	}
+	resp := httpapi.MeetingSeriesHistoryResponse{
+		CalendarSeriesId: page.CalendarSeriesID,
+		Items:            items,
+	}
+	if page.NextCursor != "" {
+		v := page.NextCursor
+		resp.NextCursor = &v
+	}
+	if page.SeriesDefaults != nil {
+		d := meetingSeriesTemplateDefaultModel(*page.SeriesDefaults)
+		resp.SeriesDefaults = &d
+	}
+	c.Header("Cache-Control", "private, no-store")
+	c.JSON(http.StatusOK, resp)
+}
+
+func (a *App) setMeetingSeries(c *gin.Context) {
+	tenantID, ownerActorID, ok := a.meetingWorkspaceOwner(c)
+	if !ok {
+		return
+	}
+	var req httpapi.SetMeetingSeriesRequest
+	if err := decodeStrictJSON(http.MaxBytesReader(c.Writer, c.Request.Body, 16<<10), &req, "invalid meeting series request"); err != nil {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Meeting series request is invalid")
+		return
+	}
+	seriesID := ""
+	if req.CalendarSeriesId != nil {
+		seriesID = strings.TrimSpace(*req.CalendarSeriesId)
+	}
+	linked, err := a.meetingWorkspace.SetMeetingSeries(c.Request.Context(), tenantID, ownerActorID, c.Param("meetingId"), seriesID)
+	if a.writeMeetingWorkspaceError(c, "set meeting series", err) {
+		return
+	}
+	resp := httpapi.MeetingSeriesLinkResult{
+		MeetingId:        linked.MeetingID,
+		CalendarSeriesId: linked.CalendarSeriesID,
+		UpdatedAt:        linked.UpdatedAt,
+	}
+	if linked.SeriesDefaultTemplateID != "" {
+		v := linked.SeriesDefaultTemplateID
+		resp.SeriesDefaultTemplateId = &v
+	}
+	if linked.SeriesDefaultLengthMode != "" {
+		v := httpapi.MeetingSummaryLengthMode(linked.SeriesDefaultLengthMode)
+		resp.SeriesDefaultLengthMode = &v
+	}
+	if linked.SeriesDefaultFolderID != "" {
+		v := linked.SeriesDefaultFolderID
+		resp.SeriesDefaultFolderId = &v
+	}
+	c.Header("Cache-Control", "private, no-store")
+	c.JSON(http.StatusOK, resp)
+}
+
+func (a *App) generateMeetingPreBrief(c *gin.Context) {
+	tenantID, ownerActorID, ok := a.meetingWorkspaceOwner(c)
+	if !ok {
+		return
+	}
+	params := contractParams[httpapi.GenerateMeetingPreBriefParams](c)
+	var req httpapi.GenerateMeetingPreBriefRequest
+	if err := decodeStrictJSON(http.MaxBytesReader(c.Writer, c.Request.Body, 64<<10), &req, "invalid pre-brief request"); err != nil {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Pre-meeting brief request is invalid")
+		return
+	}
+	idemKey, keyOK := a.resolveOptionalIdempotencyKey(c, params.IdempotencyKey, req.IdempotencyKey, false)
+	if !keyOK {
+		return
+	}
+	input := meetingworkspace.GeneratePreBriefInput{
+		AccountID:        currentPrincipal(c).Session.AccountID,
+		TenantID:         tenantID,
+		OwnerActorID:     ownerActorID,
+		CalendarSeriesID: req.CalendarSeriesId,
+		ScheduledFor:     req.ScheduledFor,
+		IdempotencyKey:   idemKey,
+	}
+	if req.MeetingTitle != nil {
+		input.MeetingTitle = *req.MeetingTitle
+	}
+	if req.TargetMeetingId != nil {
+		input.TargetMeetingID = *req.TargetMeetingId
+	}
+	if req.Attendees != nil {
+		input.Attendees = *req.Attendees
+	}
+	if req.MaxPriorMeetings != nil {
+		input.MaxPriorMeetings = *req.MaxPriorMeetings
+	}
+	if req.TriggerKind != nil {
+		input.TriggerKind = string(*req.TriggerKind)
+	}
+	if req.ForceRegenerate != nil {
+		input.ForceRegenerate = *req.ForceRegenerate
+	}
+	if req.LocalOnly != nil {
+		input.LocalOnly = *req.LocalOnly
+	}
+	if req.OutputLanguage != nil {
+		input.OutputLanguage = *req.OutputLanguage
+	}
+	brief, err := a.meetingWorkspace.GeneratePreMeetingBrief(c.Request.Context(), input)
+	if a.writeMeetingWorkspaceError(c, "generate pre-meeting brief", err) {
+		return
+	}
+	c.Header("Cache-Control", "private, no-store")
+	c.JSON(http.StatusOK, meetingPreBriefResultModel(brief))
+}
+
+func (a *App) resumeMeetingCapture(c *gin.Context) {
+	tenantID, ownerActorID, ok := a.meetingWorkspaceOwner(c)
+	if !ok {
+		return
+	}
+	params := contractParams[httpapi.ResumeMeetingCaptureParams](c)
+	var req httpapi.ResumeMeetingCaptureRequest
+	if c.Request.Body != nil {
+		if err := decodeStrictJSON(http.MaxBytesReader(c.Writer, c.Request.Body, 4<<20), &req, "invalid resume-capture request"); err != nil && !errors.Is(err, io.EOF) {
+			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Resume capture request is invalid")
+			return
+		}
+	}
+	idemKey, keyOK := a.resolveOptionalIdempotencyKey(c, params.IdempotencyKey, req.IdempotencyKey, true)
+	if !keyOK {
+		return
+	}
+	input := meetingworkspace.ResumeCaptureInput{
+		AccountID:      currentPrincipal(c).Session.AccountID,
+		TenantID:       tenantID,
+		OwnerActorID:   ownerActorID,
+		MeetingID:      c.Param("meetingId"),
+		IdempotencyKey: idemKey,
+		Audio:          continuationAudioFromResumeReq(req),
+	}
+	if req.ContinuationCaptureSessionId != nil {
+		input.ContinuationCaptureSessionID = *req.ContinuationCaptureSessionId
+	}
+	if req.Complete != nil {
+		input.Complete = *req.Complete
+	}
+	if req.TranscriptSegments != nil {
+		input.TranscriptSegments = toDomainContinuationUtterances(*req.TranscriptSegments)
+	}
+	res, err := a.meetingWorkspace.ResumeMeetingCapture(c.Request.Context(), input)
+	if a.writeMeetingWorkspaceError(c, "resume meeting capture", err) {
+		return
+	}
+	c.Header("Cache-Control", "private, no-store")
+	c.JSON(http.StatusOK, resumeMeetingCaptureResultModel(res))
+}
+
+func (a *App) completeResumedMeetingCapture(c *gin.Context) {
+	tenantID, ownerActorID, ok := a.meetingWorkspaceOwner(c)
+	if !ok {
+		return
+	}
+	params := contractParams[httpapi.CompleteResumedMeetingCaptureParams](c)
+	var req httpapi.CompleteResumedMeetingCaptureRequest
+	if c.Request.Body != nil {
+		if err := decodeStrictJSON(http.MaxBytesReader(c.Writer, c.Request.Body, 4<<20), &req, "invalid complete-resumed-capture request"); err != nil && !errors.Is(err, io.EOF) {
+			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Complete resumed capture request is invalid")
+			return
+		}
+	}
+	idemKey, keyOK := a.resolveOptionalIdempotencyKey(c, params.IdempotencyKey, req.IdempotencyKey, true)
+	if !keyOK {
+		return
+	}
+	input := meetingworkspace.CompleteResumedSegmentInput{
+		AccountID:      currentPrincipal(c).Session.AccountID,
+		TenantID:       tenantID,
+		OwnerActorID:   ownerActorID,
+		MeetingID:      c.Param("meetingId"),
+		SegmentID:      c.Param("segmentId"),
+		IdempotencyKey: idemKey,
+		Audio:          continuationAudioFromCompleteReq(req),
+	}
+	if req.ContinuationCaptureSessionId != nil {
+		input.ContinuationCaptureSessionID = *req.ContinuationCaptureSessionId
+	}
+	if req.TranscriptSegments != nil {
+		input.TranscriptSegments = toDomainContinuationUtterances(*req.TranscriptSegments)
+	}
+	res, err := a.meetingWorkspace.CompleteResumedCaptureSegment(c.Request.Context(), input)
+	if a.writeMeetingWorkspaceError(c, "complete resumed meeting capture", err) {
+		return
+	}
+	c.Header("Cache-Control", "private, no-store")
+	c.JSON(http.StatusOK, resumeMeetingCaptureResultModel(res))
+}
+
+func (a *App) getMeetingAudioRetentionStatus(c *gin.Context) {
+	tenantID, ownerActorID, ok := a.meetingWorkspaceOwner(c)
+	if !ok {
+		return
+	}
+	status, err := a.meetingWorkspace.GetAudioRetentionStatus(c.Request.Context(), tenantID, ownerActorID, c.Param("meetingId"))
+	if a.writeMeetingWorkspaceError(c, "read meeting audio retention status", err) {
+		return
+	}
+	resp := httpapi.MeetingAudioRetentionStatus{
+		MeetingId:             status.MeetingID,
+		Policy:                httpapi.VoiceAudioRetentionPolicy(status.Policy),
+		AudioRetained:         status.AudioRetained,
+		AudioDeletedAt:        status.AudioDeletedAt,
+		AudioDeletionFailedAt: status.AudioDeletionFailedAt,
+		AudioDeletionAttempts: status.AudioDeletionAttempts,
+		SegmentCount:          status.SegmentCount,
+		RetainedSegmentCount:  status.RetainedSegmentCount,
+	}
+	if status.AudioDeletionLastError != "" {
+		v := status.AudioDeletionLastError
+		resp.AudioDeletionLastError = &v
+	}
+	c.Header("Cache-Control", "private, no-store")
+	c.JSON(http.StatusOK, resp)
+}
+
+func (a *App) retranscribeMeeting(c *gin.Context) {
+	tenantID, ownerActorID, ok := a.meetingWorkspaceOwner(c)
+	if !ok {
+		return
+	}
+	params := contractParams[httpapi.RetranscribeMeetingParams](c)
+	var req httpapi.RetranscribeMeetingRequest
+	if err := decodeStrictJSON(http.MaxBytesReader(c.Writer, c.Request.Body, 16<<10), &req, "invalid retranscribe request"); err != nil {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Meeting retranscribe request is invalid")
+		return
+	}
+	idemKey, keyOK := a.resolveOptionalIdempotencyKey(c, params.IdempotencyKey, req.IdempotencyKey, true)
+	if !keyOK {
+		return
+	}
+	res, err := a.meetingWorkspace.RetranscribeMeeting(c.Request.Context(), meetingworkspace.RetranscribeMeetingInput{
+		AccountID:                currentPrincipal(c).Session.AccountID,
+		TenantID:                 tenantID,
+		OwnerActorID:             ownerActorID,
+		MeetingID:                c.Param("meetingId"),
+		ConfirmReplaceTranscript: req.ConfirmReplaceTranscript,
+		IdempotencyKey:           idemKey,
 	})
+	if a.writeMeetingWorkspaceError(c, "retranscribe meeting", err) {
+		return
+	}
+	resp := httpapi.RetranscribeMeetingResult{
+		MeetingId:             res.MeetingID,
+		RetranscribeCount:     res.RetranscribeCount,
+		RetranscribedAt:       res.RetranscribedAt,
+		SttProvider:           res.STTProvider,
+		SpokenLanguages:       res.SpokenLanguages,
+		CustomVocabularyCount: res.CustomVocabularyCount,
+		SegmentCount:          res.SegmentCount,
+		RevisionVersion:       res.RevisionVersion,
+		MemoPreserved:         res.MemoPreserved,
+		SummaryTriggered:      res.SummaryTriggered,
+	}
+	if res.STTModelID != "" {
+		v := res.STTModelID
+		resp.SttModelId = &v
+	}
+	if res.SummaryStatus != "" {
+		v := res.SummaryStatus
+		resp.SummaryStatus = &v
+	}
+	c.Header("Cache-Control", "private, no-store")
+	c.JSON(http.StatusOK, resp)
+}
+
+func (a *App) resolveOptionalIdempotencyKey(c *gin.Context, headerKey, bodyKey *string, required bool) (string, bool) {
+	headerVal := ""
+	if headerKey != nil {
+		headerVal = strings.TrimSpace(*headerKey)
+	}
+	if headerVal == "" {
+		headerVal = strings.TrimSpace(c.GetHeader("Idempotency-Key"))
+	}
+	bodyVal := ""
+	if bodyKey != nil {
+		bodyVal = strings.TrimSpace(*bodyKey)
+	}
+	if headerVal != "" && bodyVal != "" && headerVal != bodyVal {
+		a.writeError(c, http.StatusBadRequest, "INVALID_IDEMPOTENCY_KEY", "Idempotency-Key header and body idempotency_key must match")
+		return "", false
+	}
+	resolved := headerVal
+	if resolved == "" {
+		resolved = bodyVal
+	}
+	if resolved == "" {
+		if required {
+			a.writeError(c, http.StatusBadRequest, "INVALID_IDEMPOTENCY_KEY", "a valid Idempotency-Key is required")
+			return "", false
+		}
+		return "", true
+	}
+	if !idempotencyKeyPattern.MatchString(resolved) {
+		a.writeError(c, http.StatusBadRequest, "INVALID_IDEMPOTENCY_KEY", "a valid Idempotency-Key is required")
+		return "", false
+	}
+	return resolved, true
 }
 
 func (a *App) deleteMeetingSeriesTemplateDefault(c *gin.Context) {
@@ -500,6 +847,20 @@ func (a *App) writeMeetingWorkspaceError(c *gin.Context, action string, err erro
 		a.writeError(c, http.StatusConflict, "TEMPLATE_SLUG_CONFLICT", "A summary template with this slug already exists")
 	case errors.Is(err, meetingworkspace.ErrMeetingNotEligible):
 		a.writeError(c, http.StatusConflict, "MEETING_SUMMARY_REGENERATION_UNAVAILABLE", "Meeting summary cannot be regenerated for this recording")
+	case errors.Is(err, meetingworkspace.ErrMeetingArchived):
+		a.writeError(c, http.StatusConflict, "MEETING_ARCHIVED", "Meeting is archived or hidden and cannot be modified")
+	case errors.Is(err, meetingworkspace.ErrMeetingCaptureInProgress):
+		a.writeError(c, http.StatusConflict, "MEETING_CAPTURE_IN_PROGRESS", "Meeting capture is currently in progress")
+	case errors.Is(err, meetingworkspace.ErrAudioNotRetained):
+		a.writeError(c, http.StatusConflict, "AUDIO_NOT_RETAINED", "Meeting raw audio is no longer retained")
+	case errors.Is(err, meetingworkspace.ErrIdempotencyConflict):
+		a.writeError(c, http.StatusConflict, "IDEMPOTENCY_KEY_REUSED", "Idempotency key was reused with different input")
+	case errors.Is(err, meetingworkspace.ErrConfirmationRequired):
+		a.writeError(c, http.StatusBadRequest, "CONFIRMATION_REQUIRED", "Explicit confirm_replace_transcript confirmation is required")
+	case errors.Is(err, meetingworkspace.ErrAirgapBlocked):
+		a.writeError(c, http.StatusForbidden, "AIRGAP_BLOCKED", "Cloud model or cloud speech is blocked in Air-Gap offline mode")
+	case errors.Is(err, meetingworkspace.ErrSTTUnavailable):
+		a.writeError(c, http.StatusServiceUnavailable, "STT_PROVIDER_UNAVAILABLE", "Speech-to-text provider is currently unavailable")
 	case errors.Is(err, meetingworkspace.ErrBuiltinTemplateImmutable):
 		a.writeError(c, http.StatusForbidden, "BUILTIN_TEMPLATE_IMMUTABLE", "Built-in summary templates cannot be modified or deleted")
 	case errors.Is(err, meetingworkspace.ErrInvalidTemplateVariable):
@@ -601,6 +962,8 @@ func meetingTranscriptWorkspaceModel(ws meetingworkspace.TranscriptWorkspace) ht
 			cp := append([]string(nil), seg.MergedFromIDs...)
 			item.MergedFromIds = &cp
 		}
+		capSegIdx := seg.CaptureSegmentIndex
+		item.CaptureSegmentIndex = &capSegIdx
 		segments = append(segments, item)
 	}
 	originals := make([]httpapi.MeetingOriginalTranscriptSegment, 0, len(ws.OriginalSegments))
@@ -621,6 +984,14 @@ func meetingTranscriptWorkspaceModel(ws meetingworkspace.TranscriptWorkspace) ht
 	for _, spk := range ws.Speakers {
 		speakers = append(speakers, meetingSpeakerBindingModel(spk))
 	}
+	var captureSegmentsPtr *[]httpapi.MeetingCaptureSegment
+	if len(ws.CaptureSegments) > 0 {
+		capSegs := make([]httpapi.MeetingCaptureSegment, 0, len(ws.CaptureSegments))
+		for _, cs := range ws.CaptureSegments {
+			capSegs = append(capSegs, meetingCaptureSegmentModel(cs))
+		}
+		captureSegmentsPtr = &capSegs
+	}
 	return httpapi.MeetingTranscriptWorkspace{
 		CaptureSessionId:   ws.CaptureSessionID,
 		RevisionVersion:    ws.RevisionVersion,
@@ -629,6 +1000,7 @@ func meetingTranscriptWorkspaceModel(ws meetingworkspace.TranscriptWorkspace) ht
 		HasEdits:           ws.HasEdits,
 		Segments:           segments,
 		OriginalSegments:   originals,
+		CaptureSegments:    captureSegmentsPtr,
 		Speakers:           speakers,
 		SelfSpeakerProfile: meetingSelfSpeakerProfileModel(ws.SelfSpeakerProfile),
 		RenderedMarkdown:   ws.RenderedMarkdown,
@@ -641,10 +1013,12 @@ func meetingWorkspacePreferencesModel(prefs meetingworkspace.WorkspacePreference
 	if vars == nil {
 		vars = []string{}
 	}
+	autoPrepare := prefs.AutoPrepareMeetingBriefs
 	return httpapi.MeetingWorkspacePreferences{
-		AutoSummarizeMeetings: prefs.AutoSummarizeMeetings,
-		DefaultTemplateId:     prefs.DefaultTemplateID,
-		DefaultLengthMode:     httpapi.MeetingSummaryLengthMode(prefs.DefaultLengthMode),
+		AutoSummarizeMeetings:    prefs.AutoSummarizeMeetings,
+		AutoPrepareMeetingBriefs: &autoPrepare,
+		DefaultTemplateId:        prefs.DefaultTemplateID,
+		DefaultLengthMode:        httpapi.MeetingSummaryLengthMode(prefs.DefaultLengthMode),
 		AutoFormatPreference: httpapi.MeetingAutoFormatPreference{
 			Instructions: prefs.AutoFormatInstructions,
 			Variables:    vars,
@@ -653,6 +1027,211 @@ func meetingWorkspacePreferencesModel(prefs meetingworkspace.WorkspacePreference
 		AllowedTemplateVariables: append([]string(nil), meetingworkspace.AllowedTemplateVariables...),
 		UpdatedAt:                prefs.UpdatedAt,
 	}
+}
+
+func meetingSeriesTemplateDefaultModel(d meetingworkspace.SeriesTemplateDefault) httpapi.MeetingSeriesTemplateDefault {
+	out := httpapi.MeetingSeriesTemplateDefault{
+		CalendarSeriesId: d.CalendarSeriesID,
+		TemplateId:       d.TemplateID,
+		LengthMode:       httpapi.MeetingSummaryLengthMode(d.LengthMode),
+		UpdatedAt:        d.UpdatedAt,
+	}
+	if d.DefaultFolderID != "" {
+		v := d.DefaultFolderID
+		out.DefaultFolderId = &v
+	}
+	return out
+}
+
+func meetingCaptureSegmentModel(cs meetingworkspace.CaptureSegmentSummary) httpapi.MeetingCaptureSegment {
+	out := httpapi.MeetingCaptureSegment{
+		SegmentId:         cs.SegmentID,
+		SegmentIndex:      cs.SegmentIndex,
+		Status:            httpapi.MeetingCaptureSegmentStatus(cs.Status),
+		TimelineOffsetMs:  cs.TimelineOffsetMS,
+		DurationMs:        cs.DurationMS,
+		AudioRetained:     cs.AudioRetained,
+		AudioDeletedAt:    cs.AudioDeletedAt,
+		StartedAt:         cs.StartedAt,
+		EndedAt:           cs.EndedAt,
+		TranscriptEntries: cs.TranscriptEntries,
+	}
+	if cs.AudioObjectKey != "" {
+		v := cs.AudioObjectKey
+		out.AudioObjectKey = &v
+	}
+	if cs.AudioDocumentID != "" {
+		v := cs.AudioDocumentID
+		out.AudioDocumentId = &v
+	}
+	if cs.AudioVersionID != "" {
+		v := cs.AudioVersionID
+		out.AudioDocumentVersionId = &v
+	}
+	if cs.AudioFilename != "" {
+		v := cs.AudioFilename
+		out.AudioFilename = &v
+	}
+	return out
+}
+
+func resumeMeetingCaptureResultModel(res meetingworkspace.ResumeCaptureResult) httpapi.ResumeMeetingCaptureResult {
+	capSegs := make([]httpapi.MeetingCaptureSegment, 0, len(res.CaptureSegments))
+	for _, cs := range res.CaptureSegments {
+		capSegs = append(capSegs, meetingCaptureSegmentModel(cs))
+	}
+	return httpapi.ResumeMeetingCaptureResult{
+		MeetingId:                 res.MeetingID,
+		Segment:                   meetingCaptureSegmentModel(res.Segment),
+		TotalSegmentCount:         res.TotalSegmentCount,
+		MergedTranscriptSegments:  res.MergedTranscriptSegments,
+		MeetingTimelineDurationMs: res.MeetingTimelineDurationMS,
+		SummaryRefreshTriggered:   res.SummaryRefreshTriggered,
+		CaptureSegments:           capSegs,
+	}
+}
+
+func meetingPreBriefResultModel(brief meetingworkspace.PreMeetingBriefResult) httpapi.MeetingPreBriefResult {
+	sections := make([]httpapi.MeetingPreBriefSection, 0, len(brief.Sections))
+	for _, sec := range brief.Sections {
+		sections = append(sections, httpapi.MeetingPreBriefSection{
+			Heading: sec.Heading,
+			Bullets: append([]string(nil), sec.Bullets...),
+		})
+	}
+	actions := make([]httpapi.MeetingPreBriefActionItem, 0, len(brief.OpenActionItems))
+	for _, act := range brief.OpenActionItems {
+		item := httpapi.MeetingPreBriefActionItem{
+			Source:  act.Source,
+			Content: act.Content,
+		}
+		if act.ID != "" {
+			v := act.ID
+			item.Id = &v
+		}
+		if act.SourceMeetingID != "" {
+			v := act.SourceMeetingID
+			item.SourceMeetingId = &v
+		}
+		if act.DueText != "" {
+			v := act.DueText
+			item.DueText = &v
+		}
+		actions = append(actions, item)
+	}
+	attendees := make([]httpapi.MeetingPreBriefAttendeeContext, 0, len(brief.AttendeeContext))
+	for _, att := range brief.AttendeeContext {
+		attendees = append(attendees, httpapi.MeetingPreBriefAttendeeContext{
+			DisplayName: att.DisplayName,
+			PageKey:     att.PageKey,
+			DocumentId:  att.DocumentID,
+			Excerpt:     att.Excerpt,
+		})
+	}
+	resp := httpapi.MeetingPreBriefResult{
+		Id:               brief.ID,
+		CalendarSeriesId: brief.CalendarSeriesID,
+		ScheduledFor:     brief.ScheduledFor,
+		Headline:         brief.Headline,
+		BriefMarkdown:    brief.BriefMarkdown,
+		Sections:         sections,
+		SuggestedAgenda:  append([]string(nil), brief.SuggestedAgenda...),
+		OpenActionItems:  actions,
+		AttendeeContext:  attendees,
+		SourceMeetingIds: append([]string(nil), brief.SourceMeetingIDs...),
+		GenerationMode:   httpapi.MeetingPreBriefGenerationMode(brief.GenerationMode),
+		TriggerKind:      httpapi.MeetingPreBriefTriggerKind(brief.TriggerKind),
+		OfflineEnforced:  brief.OfflineEnforced,
+		Skipped:          brief.Skipped,
+		CreatedAt:        brief.CreatedAt,
+	}
+	if brief.TargetMeetingID != "" {
+		v := brief.TargetMeetingID
+		resp.TargetMeetingId = &v
+	}
+	if brief.ModelName != "" {
+		v := brief.ModelName
+		resp.ModelName = &v
+	}
+	if brief.SkipReason != "" {
+		v := brief.SkipReason
+		resp.SkipReason = &v
+	}
+	return resp
+}
+
+func continuationAudioFromResumeReq(req httpapi.ResumeMeetingCaptureRequest) meetingworkspace.ContinuationAudioMetadata {
+	var out meetingworkspace.ContinuationAudioMetadata
+	if req.AudioObjectKey != nil {
+		out.ObjectKey = *req.AudioObjectKey
+	}
+	if req.AudioDocumentId != nil {
+		out.DocumentID = *req.AudioDocumentId
+	}
+	if req.AudioDocumentVersionId != nil {
+		out.DocumentVersionID = *req.AudioDocumentVersionId
+	}
+	if req.AudioFilename != nil {
+		out.Filename = *req.AudioFilename
+	}
+	if req.AudioMediaType != nil {
+		out.MediaType = *req.AudioMediaType
+	}
+	if req.AudioSizeBytes != nil {
+		out.SizeBytes = *req.AudioSizeBytes
+	}
+	if req.AudioSha256 != nil {
+		out.SHA256 = *req.AudioSha256
+	}
+	if req.DurationMs != nil {
+		out.DurationMS = *req.DurationMs
+	}
+	return out
+}
+
+func continuationAudioFromCompleteReq(req httpapi.CompleteResumedMeetingCaptureRequest) meetingworkspace.ContinuationAudioMetadata {
+	var out meetingworkspace.ContinuationAudioMetadata
+	if req.AudioObjectKey != nil {
+		out.ObjectKey = *req.AudioObjectKey
+	}
+	if req.AudioDocumentId != nil {
+		out.DocumentID = *req.AudioDocumentId
+	}
+	if req.AudioDocumentVersionId != nil {
+		out.DocumentVersionID = *req.AudioDocumentVersionId
+	}
+	if req.AudioFilename != nil {
+		out.Filename = *req.AudioFilename
+	}
+	if req.AudioMediaType != nil {
+		out.MediaType = *req.AudioMediaType
+	}
+	if req.AudioSizeBytes != nil {
+		out.SizeBytes = *req.AudioSizeBytes
+	}
+	if req.AudioSha256 != nil {
+		out.SHA256 = *req.AudioSha256
+	}
+	if req.DurationMs != nil {
+		out.DurationMS = *req.DurationMs
+	}
+	return out
+}
+
+func toDomainContinuationUtterances(items []httpapi.MeetingContinuationUtterance) []meetingworkspace.ContinuationTranscriptUtterance {
+	out := make([]meetingworkspace.ContinuationTranscriptUtterance, 0, len(items))
+	for _, item := range items {
+		u := meetingworkspace.ContinuationTranscriptUtterance{
+			StartOffsetMS: item.StartOffsetMs,
+			EndOffsetMS:   item.EndOffsetMs,
+			Text:          item.Text,
+		}
+		if item.SpeakerId != nil {
+			u.SpeakerID = *item.SpeakerId
+		}
+		out = append(out, u)
+	}
+	return out
 }
 
 func meetingSummaryTemplateModel(tpl meetingworkspace.Template) httpapi.MeetingSummaryTemplate {
