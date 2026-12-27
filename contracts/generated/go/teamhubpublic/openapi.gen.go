@@ -22520,18 +22520,22 @@ type CreateMobileRelayNodeRequest struct {
 
 // CreateOpsCanvasHandoffWireRequest defines model for CreateOpsCanvasHandoffWireRequest.
 type CreateOpsCanvasHandoffWireRequest struct {
-	Enabled               *bool                  `json:"enabled,omitempty"`
-	HandoffPromptTemplate string                 `json:"handoffPromptTemplate"`
-	MaxHops               *int                   `json:"maxHops,omitempty"`
-	OperationId           *string                `json:"operationId,omitempty"`
-	RequireOwnerApproval  *bool                  `json:"requireOwnerApproval,omitempty"`
-	SendBackLimit         *int                   `json:"sendBackLimit,omitempty"`
-	Source                OpsCanvasHandoffSource `json:"source"`
-	Target                OpsCanvasHandoffTarget `json:"target"`
+	Enabled               *bool   `json:"enabled,omitempty"`
+	HandoffPromptTemplate string  `json:"handoffPromptTemplate"`
+	MaxHops               *int    `json:"maxHops,omitempty"`
+	OperationId           *string `json:"operationId,omitempty"`
+	RequireOwnerApproval  *bool   `json:"requireOwnerApproval,omitempty"`
+
+	// SendBackLimit Optional durable send-back circuit-breaker limit in 1..5 (defaults to 3 on server when omitted).
+	SendBackLimit *int                   `json:"sendBackLimit,omitempty"`
+	Source        OpsCanvasHandoffSource `json:"source"`
+	Target        OpsCanvasHandoffTarget `json:"target"`
 
 	// Trigger Lifecycle event that triggers evaluation of a live handoff wire.
-	Trigger   OpsCanvasHandoffTrigger `json:"trigger"`
-	YouReview *bool                   `json:"youReview,omitempty"`
+	Trigger OpsCanvasHandoffTrigger `json:"trigger"`
+
+	// YouReview Optional node-level owner review pause gate (defaults to false on server when omitted).
+	YouReview *bool `json:"youReview,omitempty"`
 }
 
 // CreateOpsCanvasProjectZoneRequest defines model for CreateOpsCanvasProjectZoneRequest.
