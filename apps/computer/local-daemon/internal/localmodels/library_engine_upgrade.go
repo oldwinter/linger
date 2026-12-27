@@ -43,11 +43,15 @@ type deferredEngineUpgradeLaunch struct {
 	action      Action
 	overlayID   uint64
 	invalidated []string
+	launchCtx   context.Context
+	launchGen   uint64
+	preLaunched bool
 }
 
 type engineUpgradeLaunchOpts struct {
 	fromDeferred        bool
 	preclaimedOverlayID uint64
+	holdsLaunchSlot     bool
 }
 
 // advanceObservedAtLocked stamps l.current.ObservedAt with a strictly newer
@@ -251,27 +255,31 @@ func (l *Library) applyEngineUpgradeOverlaysLocked(snapshot *wire.LocalModelsSna
 func (l *Library) publishEngineUpgradeSnapshot(immediate bool) {
 	l.publishMu.Lock()
 	defer l.publishMu.Unlock()
-	l.mu.Lock()
-	if l.closed || l.current == nil || !l.current.Available {
-		l.mu.Unlock()
-		return
-	}
-	l.advanceObservedAtLocked()
-	l.applyEngineUpgradeOverlaysLocked(l.current)
-	l.signalLocked()
-	if immediate {
-		if l.progressTimer != nil {
-			l.progressTimer.Stop()
-			l.progressTimer = nil
+	var published *wire.LocalModelsSnapshot
+	func() {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		if l.closed || l.current == nil || !l.current.Available {
+			return
 		}
-		l.lastProgress = l.now()
-		published := cloneSnapshot(*l.current)
-		l.mu.Unlock()
-		l.publish(published)
-		return
+		l.advanceObservedAtLocked()
+		l.applyEngineUpgradeOverlaysLocked(l.current)
+		l.signalLocked()
+		if immediate {
+			if l.progressTimer != nil {
+				l.progressTimer.Stop()
+				l.progressTimer = nil
+			}
+			l.lastProgress = l.now()
+			copied := cloneSnapshot(*l.current)
+			published = &copied
+			return
+		}
+		l.publishThrottledLocked()
+	}()
+	if published != nil {
+		l.publish(*published)
 	}
-	l.publishThrottledLocked()
-	l.mu.Unlock()
 }
 
 func blockedReasonRefusal(reason string) *wire.LocalModelActionRefusal {
@@ -401,10 +409,14 @@ func (l *Library) startEngineUpgrade(ctx context.Context, action Action, deadlin
 			action.StageOnly = true
 		}
 	}
+	launchCtx, gen, refusal := l.enterPreLaunchLocked()
 	l.mu.Unlock()
 	l.publishMu.Unlock()
+	if refusal != nil {
+		return refusal, true
+	}
 
-	return l.startEngineUpgradeJob(ctx, action, deadline)
+	return l.startPreLaunchedEngineUpgradeJob(ctx, launchCtx, gen, action, deadline)
 }
 
 func (l *Library) cancelDeferredEngineUpgrade(modelID string) bool {
@@ -450,8 +462,10 @@ func (l *Library) cancelDeferredEngineUpgrade(modelID string) bool {
 }
 
 // prepareDeferredEngineUpgradeLocked converts a pending deferred upgrade into
-// a launch descriptor when activeLeases reaches zero. When binaries were
-// already staged, it atomically pre-claims the restarting overlay and job slot
+// a launch descriptor when activeLeases reaches zero. It atomically enters
+// pre-launch under l.mu (cancelling any in-flight background engine prefetch
+// and preserving continuous occupancy across the handoff), and when binaries
+// were already staged it also pre-claims the restarting overlay and job slot
 // under l.mu so no new EnsureLoaded fast path can race ahead of the swap.
 // Caller holds l.mu.
 func (l *Library) prepareDeferredEngineUpgradeLocked(id string, pending pendingEngineUpgrade) *deferredEngineUpgradeLaunch {
@@ -460,6 +474,10 @@ func (l *Library) prepareDeferredEngineUpgradeLocked(id string, pending pendingE
 	}
 	row := l.rowLocked(func(model wire.LocalModel) bool { return model.ID == id })
 	if row != nil && row.State != "loaded" && row.State != "idle" {
+		return nil
+	}
+	launchCtx, launchGen, refusal := l.enterPreLaunchLocked()
+	if refusal != nil {
 		return nil
 	}
 	action := pending.action
@@ -477,10 +495,22 @@ func (l *Library) prepareDeferredEngineUpgradeLocked(id string, pending pendingE
 		invalidated := l.cancelPrefixWarmupLocked(id)
 		delete(l.engineUpgradeNotices, id)
 		delete(l.causes, id)
-		return &deferredEngineUpgradeLaunch{action: action, overlayID: overlayID, invalidated: invalidated}
+		return &deferredEngineUpgradeLaunch{
+			action:      action,
+			overlayID:   overlayID,
+			invalidated: invalidated,
+			launchCtx:   launchCtx,
+			launchGen:   launchGen,
+			preLaunched: true,
+		}
 	}
 	action.StageOnly = row == nil || row.State == "loaded"
-	return &deferredEngineUpgradeLaunch{action: action}
+	return &deferredEngineUpgradeLaunch{
+		action:      action,
+		launchCtx:   launchCtx,
+		launchGen:   launchGen,
+		preLaunched: true,
+	}
 }
 
 func (l *Library) releasePreclaimedEngineUpgrade(modelID string, overlayID uint64) {
@@ -492,6 +522,23 @@ func (l *Library) releasePreclaimedEngineUpgrade(modelID string, overlayID uint6
 	delete(l.jobs, modelID)
 	l.jobEnded[modelID] = l.commits
 	l.mu.Unlock()
+}
+
+func (l *Library) launchPreparedDeferredEngineUpgrade(item deferredEngineUpgradeLaunch) {
+	if !item.preLaunched {
+		l.launchDeferredEngineUpgrade(item.action, item.overlayID)
+		return
+	}
+	answer := newPendingAnswer()
+	go func() {
+		defer l.wg.Done()
+		defer l.leavePreLaunch()
+		slog.Info("local_models.engine_upgrade_deferred_starting", "model", item.action.Model, "stage_only", item.action.StageOnly)
+		l.launchEngineUpgradeJob(item.launchCtx, item.action, answer, item.launchGen, engineUpgradeLaunchOpts{
+			fromDeferred:        true,
+			preclaimedOverlayID: item.overlayID,
+		})
+	}()
 }
 
 func (l *Library) launchDeferredEngineUpgrade(action Action, preclaimedOverlayID uint64) {
@@ -515,11 +562,13 @@ func (l *Library) launchDeferredEngineUpgrade(action Action, preclaimedOverlayID
 	}()
 }
 
-func (l *Library) startEngineUpgradeJob(ctx context.Context, action Action, deadline time.Time) (*wire.LocalModelActionRefusal, bool) {
-	launchCtx, gen, refusal := l.enterPreLaunch()
-	if refusal != nil {
-		return refusal, true
-	}
+func (l *Library) startPreLaunchedEngineUpgradeJob(
+	ctx context.Context,
+	launchCtx context.Context,
+	gen uint64,
+	action Action,
+	deadline time.Time,
+) (*wire.LocalModelActionRefusal, bool) {
 	answer := newPendingAnswer()
 	go func() {
 		defer l.wg.Done()
@@ -591,6 +640,10 @@ func (l *Library) launchEngineUpgradeJob(launchCtx context.Context, action Actio
 
 	l.mu.Lock()
 	fencedByStop := l.stoppingCount > 0 || l.stopGen != gen
+	if !fencedByStop && opts.preclaimedOverlayID == 0 {
+		l.activeUpgradeLaunches++
+		opts.holdsLaunchSlot = true
+	}
 	l.mu.Unlock()
 	if fencedByStop {
 		_ = cmd.Process.Kill()
@@ -672,6 +725,22 @@ func (l *Library) superviseEngineUpgrade(action Action, events <-chan upgradeEve
 	answered := opts.preclaimedOverlayID != 0
 	accepted := opts.preclaimedOverlayID != 0
 	overlayID := opts.preclaimedOverlayID
+	launchSlotHeld := opts.holdsLaunchSlot
+	releaseLaunchSlotLocked := func() {
+		if launchSlotHeld {
+			launchSlotHeld = false
+			if l.activeUpgradeLaunches > 0 {
+				l.activeUpgradeLaunches--
+			}
+		}
+	}
+	defer func() {
+		if launchSlotHeld {
+			l.mu.Lock()
+			releaseLaunchSlotLocked()
+			l.mu.Unlock()
+		}
+	}()
 
 	reply := func(refusal *wire.LocalModelActionRefusal) {
 		if answered {
@@ -688,6 +757,11 @@ func (l *Library) superviseEngineUpgrade(action Action, events <-chan upgradeEve
 			}
 			delete(l.engineUpgradeNotices, action.Model)
 			delete(l.causes, action.Model)
+			releaseLaunchSlotLocked()
+			l.mu.Unlock()
+		} else if launchSlotHeld {
+			l.mu.Lock()
+			releaseLaunchSlotLocked()
 			l.mu.Unlock()
 		}
 		answer.give(refusal)

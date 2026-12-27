@@ -475,7 +475,56 @@ func resolveWarmupEndpointAPIKey(toolStateDir, modelID, baseURL, specBaseURL, sp
 // loaded PolyStrata and oMLX models without delaying availability or changing
 // model.State.
 func (l *Library) reconcilePrefixWarmups(snapshot *wire.LocalModelsSnapshot, expectedStopGen uint64) {
-	if (l.warmupPrefix == nil && l.warmupOMLXPrefix == nil && l.onPrefixWarmupInvalidated == nil) || !snapshot.Available {
+	l.reconcilePrefixWarmupsWithOpts(snapshot, expectedStopGen, false, nil)
+}
+
+func (l *Library) canLaunchPrefixWarmupLocked(id string, fp prefixWarmupFingerprint, verifyLive bool) bool {
+	if l.closed || l.ctx.Err() != nil || l.stoppingCount > 0 {
+		return false
+	}
+	if l.isUnloadingLocked(id) || l.isEngineRestartingLocked(id) {
+		return false
+	}
+	if _, runningJob := l.jobs[id]; runningJob {
+		return false
+	}
+	if _, pendingUpgrade := l.pendingEngineUpgrades[id]; pendingUpgrade {
+		return false
+	}
+	if verifyLive {
+		if l.current == nil || !l.current.Available {
+			return false
+		}
+		if l.current.ToolVersion != fp.ToolVersion {
+			return false
+		}
+		row := l.rowByIDLocked(id)
+		if row == nil || row.State != "loaded" {
+			return false
+		}
+		endpointURL := ""
+		if row.Endpoint != nil {
+			endpointURL = row.Endpoint.BaseURL
+		}
+		if row.PiModel != fp.PiModel ||
+			row.Engine != fp.Engine ||
+			row.EngineLabel != fp.EngineLabel ||
+			row.Pool != fp.Pool ||
+			effectiveContextTokens(*row) != fp.ContextTokens ||
+			endpointURL != fp.EndpointBaseURL {
+			return false
+		}
+	}
+	return true
+}
+
+func (l *Library) reconcilePrefixWarmupsWithOpts(
+	snapshot *wire.LocalModelsSnapshot,
+	expectedStopGen uint64,
+	verifyLive bool,
+	retryTargets map[string]prefixWarmupFingerprint,
+) {
+	if (l.warmupPrefix == nil && l.warmupOMLXPrefix == nil && l.onPrefixWarmupInvalidated == nil) || snapshot == nil || !snapshot.Available {
 		return
 	}
 	l.mu.Lock()
@@ -501,6 +550,11 @@ func (l *Library) reconcilePrefixWarmups(snapshot *wire.LocalModelsSnapshot, exp
 		model := &snapshot.Models[i]
 		if model.State != "loaded" || model.PiModel == "" {
 			continue
+		}
+		if retryTargets != nil {
+			if _, wanted := retryTargets[model.ID]; !wanted {
+				continue
+			}
 		}
 		mode := PrefixWarmupModeForEngine(model.Engine)
 		var runner func(ctx context.Context, target PrefixWarmupTarget) (bool, error)
@@ -573,37 +627,43 @@ func (l *Library) reconcilePrefixWarmups(snapshot *wire.LocalModelsSnapshot, exp
 		l.mu.Unlock()
 		return
 	}
+	if verifyLive && (l.current == nil || !l.current.Available) {
+		l.mu.Unlock()
+		return
+	}
 	var invalidated []string
 	recordInvalidated := func(piModel string) {
 		if piModel != "" && !slices.Contains(invalidated, piModel) {
 			invalidated = append(invalidated, piModel)
 		}
 	}
-	for id, fp := range l.prefixWarmed {
-		if want, ok := desired[id]; !ok || want.fp != fp {
-			delete(l.prefixWarmed, id)
-			recordInvalidated(fp.PiModel)
+	if retryTargets == nil {
+		for id, fp := range l.prefixWarmed {
+			if want, ok := desired[id]; !ok || want.fp != fp {
+				delete(l.prefixWarmed, id)
+				recordInvalidated(fp.PiModel)
+			}
 		}
-	}
-	for id, retry := range l.prefixWarmupRetries {
-		if want, ok := desired[id]; !ok || retry.fp != want.fp {
-			l.clearPrefixWarmupRetryLocked(id)
+		for id, retry := range l.prefixWarmupRetries {
+			if want, ok := desired[id]; !ok || retry.fp != want.fp {
+				l.clearPrefixWarmupRetryLocked(id)
+			}
 		}
-	}
-	for id, active := range l.prefixWarmups {
-		if want, ok := desired[id]; !ok || active.fp != want.fp {
-			active.cancel()
-			delete(l.prefixWarmups, id)
-			recordInvalidated(active.fp.PiModel)
+		for id, active := range l.prefixWarmups {
+			if want, ok := desired[id]; !ok || active.fp != want.fp {
+				active.cancel()
+				delete(l.prefixWarmups, id)
+				recordInvalidated(active.fp.PiModel)
+			}
 		}
-	}
-	// Evict any disk-persisted pins left behind by offline unloads, engine
-	// switches, or machine reboots when a catalog row is not an active desired
-	// PolyStrata warm-up target.
-	for i := range snapshot.Models {
-		model := &snapshot.Models[i]
-		if _, wanted := desired[model.ID]; !wanted && strings.TrimSpace(model.PiModel) != "" {
-			recordInvalidated(model.PiModel)
+		// Evict any disk-persisted pins left behind by offline unloads, engine
+		// switches, or machine reboots when a catalog row is not an active desired
+		// PolyStrata warm-up target.
+		for i := range snapshot.Models {
+			model := &snapshot.Models[i]
+			if _, wanted := desired[model.ID]; !wanted && strings.TrimSpace(model.PiModel) != "" {
+				recordInvalidated(model.PiModel)
+			}
 		}
 	}
 	type warmupLaunch struct {
@@ -621,6 +681,19 @@ func (l *Library) reconcilePrefixWarmups(snapshot *wire.LocalModelsSnapshot, exp
 	if l.warmupPrefix != nil || l.warmupOMLXPrefix != nil {
 		for _, pending := range desired {
 			id := pending.target.ModelID
+			if retryTargets != nil {
+				wantFP, ok := retryTargets[id]
+				if !ok || wantFP != pending.fp {
+					continue
+				}
+				retry, ok := l.prefixWarmupRetries[id]
+				if !ok || retry.fp != wantFP || retry.stopGen != expectedStopGen || retry.attempts > maxRetries {
+					continue
+				}
+			}
+			if !l.canLaunchPrefixWarmupLocked(id, pending.fp, verifyLive) {
+				continue
+			}
 			if warmedFP, ok := l.prefixWarmed[id]; ok && warmedFP == pending.fp {
 				continue
 			}
@@ -860,30 +933,67 @@ func (l *Library) triggerPrefixWarmupRetry(modelID string, fp prefixWarmupFinger
 		l.mu.Unlock()
 		return
 	}
+	if !l.canLaunchPrefixWarmupLocked(modelID, fp, true) {
+		l.mu.Unlock()
+		return
+	}
 	snap := cloneSnapshot(*l.current)
 	l.wg.Add(1)
 	l.mu.Unlock()
 	defer l.wg.Done()
-	l.reconcilePrefixWarmups(&snap, expectedStopGen)
+	l.reconcilePrefixWarmupsWithOpts(&snap, expectedStopGen, true, map[string]prefixWarmupFingerprint{modelID: fp})
 }
 
-func (l *Library) takeIdleDeferredPrefixWarmupRetryLocked(modelID string) bool {
-	if l.closed || l.ctx.Err() != nil || l.stoppingCount > 0 || l.current == nil || !l.current.Available {
-		return false
+func (l *Library) reconcileIdleDeferredPrefixWarmupRetries(
+	targets map[string]prefixWarmupFingerprint,
+	expectedStopGen uint64,
+) {
+	if len(targets) == 0 {
+		return
 	}
-	if l.isUnloadingLocked(modelID) || l.isEngineRestartingLocked(modelID) {
-		return false
+	l.mu.Lock()
+	if l.closed || l.ctx.Err() != nil || l.stoppingCount > 0 || l.stopGen != expectedStopGen || l.current == nil || !l.current.Available {
+		l.mu.Unlock()
+		return
+	}
+	liveTargets := make(map[string]prefixWarmupFingerprint, len(targets))
+	maxRetries := l.prefixWarmupRetryLimit()
+	for id, wantFP := range targets {
+		retry, ok := l.prefixWarmupRetries[id]
+		if !ok || retry.fp != wantFP || retry.stopGen != expectedStopGen || retry.attempts > maxRetries {
+			continue
+		}
+		if !l.canLaunchPrefixWarmupLocked(id, wantFP, true) {
+			continue
+		}
+		liveTargets[id] = wantFP
+	}
+	if len(liveTargets) == 0 {
+		l.mu.Unlock()
+		return
+	}
+	snap := cloneSnapshot(*l.current)
+	l.mu.Unlock()
+	l.reconcilePrefixWarmupsWithOpts(&snap, expectedStopGen, true, liveTargets)
+}
+
+func (l *Library) takeIdleDeferredPrefixWarmupRetryLocked(modelID string, now time.Time) (prefixWarmupFingerprint, bool) {
+	if l.closed || l.ctx.Err() != nil || l.stoppingCount > 0 || l.current == nil || !l.current.Available {
+		return prefixWarmupFingerprint{}, false
+	}
+	if l.isUnloadingLocked(modelID) || l.isEngineRestartingLocked(modelID) || l.jobs[modelID] != nil {
+		return prefixWarmupFingerprint{}, false
 	}
 	retry, ok := l.prefixWarmupRetries[modelID]
 	if !ok || !retry.awaitingIdle || retry.stopGen != l.stopGen || retry.attempts > l.prefixWarmupRetryLimit() {
-		return false
+		return prefixWarmupFingerprint{}, false
 	}
-	if l.now().Before(retry.nextRetryAt) {
-		return false
+	if now.Before(retry.nextRetryAt) {
+		return prefixWarmupFingerprint{}, false
 	}
 	retry.awaitingIdle = false
 	l.prefixWarmupRetries[modelID] = retry
-	return true
+	return retry.fp, true
 }
 
 func (l *Library) notifyPrefixWarmupInvalidated(piModel string) {

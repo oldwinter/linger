@@ -397,12 +397,13 @@ func (l *Library) AcquireUseChecked(piModel string) (string, func(), bool) {
 	}
 	trimmed := strings.TrimSpace(piModel)
 	l.mu.Lock()
-	if l.closed {
+	if l.closed || l.stoppingCount > 0 {
 		l.mu.Unlock()
 		return "", func() {}, false
 	}
+	startStopGen := l.stopGen
 	l.acquirePrefetchPreemptionLocked()
-	transferred := false
+	committed := false
 	muLocked := true
 	unlock := func() {
 		if muLocked {
@@ -416,9 +417,22 @@ func (l *Library) AcquireUseChecked(piModel string) (string, func(), bool) {
 			muLocked = true
 		}
 	}
+	var leased []string
 	defer func() {
-		if !transferred {
+		if !committed {
 			lock()
+			becameIdle := false
+			for _, id := range leased {
+				if act := l.activity[id]; act != nil && act.activeLeases > 0 {
+					act.activeLeases--
+					if act.activeLeases == 0 {
+						becameIdle = true
+					}
+				}
+			}
+			if becameIdle {
+				l.broadcastLeaseIdleLocked()
+			}
 			l.releasePrefetchPreemptionLocked()
 		}
 		unlock()
@@ -463,10 +477,14 @@ func (l *Library) AcquireUseChecked(piModel string) (string, func(), bool) {
 			// Release mu around disk I/O; on-disk lookup is fast, and we re-lock
 			// below. Only loaded disk records are eligible for an active lease.
 			stateDir := tool.StateDirectory
+			afterDiskLookup := l.testAfterDiskLookup
 			unlock()
 			_, rec, found := findDiskModelByPiModel(stateDir, trimmed)
+			if afterDiskLookup != nil {
+				afterDiskLookup()
+			}
 			lock()
-			if l.closed {
+			if l.closed || l.stoppingCount > 0 || l.stopGen != startStopGen {
 				return "", func() {}, false
 			}
 			if found && rec.State == "loaded" {
@@ -490,8 +508,11 @@ func (l *Library) AcquireUseChecked(piModel string) (string, func(), bool) {
 			}
 		}
 	}
+	if l.closed || l.stoppingCount > 0 || l.stopGen != startStopGen {
+		return "", func() {}, false
+	}
 	var preemptCancels []context.CancelFunc
-	leased := make([]string, 0, len(ids))
+	leased = make([]string, 0, len(ids))
 	for _, id := range ids {
 		// Never grant a use lease to a model that is not loaded or is reserved
 		// for unloading/restarting under the same l.mu mutex.
@@ -519,7 +540,9 @@ func (l *Library) AcquireUseChecked(piModel string) (string, func(), bool) {
 		// Preempt any in-flight oMLX background prefill so a live user Run or
 		// model_invoke never queues behind speculative warmup on a 24 GB Mac.
 		if active, ok := l.prefixWarmups[id]; ok && active.fp.WarmupMode == PrefixWarmupModeOMLXPrefill {
-			active.cancel()
+			if active.cancel != nil {
+				preemptCancels = append(preemptCancels, active.cancel)
+			}
 			delete(l.prefixWarmups, id)
 			if retry, hasRetry := l.prefixWarmupRetries[id]; hasRetry && retry.fp == active.fp && retry.attempts <= l.prefixWarmupRetryLimit() {
 				if retry.timer != nil {
@@ -536,28 +559,46 @@ func (l *Library) AcquireUseChecked(piModel string) (string, func(), bool) {
 	if len(leased) == 0 {
 		return "", func() {}, false
 	}
-	// Transfer ownership of the prefetch-preemption hold to the returned
-	// idempotent release closure before unlocking l.mu.
-	transferred = true
 	unlock()
 	for _, cancel := range preemptCancels {
 		cancel()
 	}
 
 	var once sync.Once
-	return leasedPiModel, func() {
+	release := func() {
 		once.Do(func() {
 			var deferred []deferredEngineUpgradeLaunch
-			var retrySnap *wire.LocalModelsSnapshot
+			var retryTargets map[string]prefixWarmupFingerprint
 			var retryStopGen uint64
+			retryWGAdded := false
+			retryStarted := false
+			var deferredStarted []bool
+
+			defer func() {
+				if retryWGAdded && !retryStarted {
+					l.wg.Done()
+				}
+				for i, item := range deferred {
+					if i < len(deferredStarted) && deferredStarted[i] {
+						continue
+					}
+					if item.overlayID != 0 {
+						l.releasePreclaimedEngineUpgrade(item.action.Model, item.overlayID)
+					}
+					if item.preLaunched {
+						l.leavePreLaunch()
+						l.wg.Done()
+					}
+				}
+			}()
+
 			func() {
 				l.mu.Lock()
 				defer l.mu.Unlock()
-				defer l.releasePrefetchPreemptionLocked()
-				now := time.Now
-				if l.now != nil {
-					now = l.now
-				}
+				// Release every active lease and the prefetch-preemption hold
+				// before invoking l.now() or post-idle follow-ups so a panic
+				// cannot leave remaining models' leases or counters leaked.
+				becameIdle := make([]string, 0, len(leased))
 				for _, id := range leased {
 					current := l.activity[id]
 					if current == nil {
@@ -567,36 +608,62 @@ func (l *Library) AcquireUseChecked(piModel string) (string, func(), bool) {
 						current.activeLeases--
 					}
 					if current.activeLeases == 0 {
-						current.lastUsedAt = now()
-						l.broadcastLeaseIdleLocked()
-						if pending, ok := l.pendingEngineUpgrades[id]; ok && !l.closed && l.stoppingCount == 0 {
-							delete(l.pendingEngineUpgrades, id)
-							if launch := l.prepareDeferredEngineUpgradeLocked(id, pending); launch != nil {
-								deferred = append(deferred, *launch)
-							}
-						} else if retrySnap == nil && l.takeIdleDeferredPrefixWarmupRetryLocked(id) {
-							copied := cloneSnapshot(*l.current)
-							retrySnap = &copied
-							retryStopGen = l.stopGen
-							l.wg.Add(1)
-						}
+						becameIdle = append(becameIdle, id)
 					}
 				}
+				l.releasePrefetchPreemptionLocked()
+				if len(becameIdle) == 0 {
+					return
+				}
+				l.broadcastLeaseIdleLocked()
+
+				nowFn := time.Now
+				if l.now != nil {
+					nowFn = l.now
+				}
+				releasedAt := nowFn()
+				for _, id := range becameIdle {
+					if current := l.activity[id]; current != nil {
+						current.lastUsedAt = releasedAt
+					}
+					if pending, ok := l.pendingEngineUpgrades[id]; ok && !l.closed && l.stoppingCount == 0 {
+						delete(l.pendingEngineUpgrades, id)
+						if launch := l.prepareDeferredEngineUpgradeLocked(id, pending); launch != nil {
+							deferred = append(deferred, *launch)
+						}
+					} else if fp, ok := l.takeIdleDeferredPrefixWarmupRetryLocked(id, releasedAt); ok {
+						if retryTargets == nil {
+							retryTargets = make(map[string]prefixWarmupFingerprint, len(becameIdle))
+							retryStopGen = l.stopGen
+						}
+						retryTargets[id] = fp
+					}
+				}
+				if len(retryTargets) > 0 {
+					l.wg.Add(1)
+					retryWGAdded = true
+				}
 			}()
-			if retrySnap != nil {
-				go func(snap wire.LocalModelsSnapshot, stopGen uint64) {
+
+			if len(retryTargets) > 0 {
+				retryStarted = true
+				go func(targets map[string]prefixWarmupFingerprint, stopGen uint64) {
 					defer l.wg.Done()
-					l.reconcilePrefixWarmups(&snap, stopGen)
-				}(*retrySnap, retryStopGen)
+					l.reconcileIdleDeferredPrefixWarmupRetries(targets, stopGen)
+				}(retryTargets, retryStopGen)
 			}
-			for _, item := range deferred {
+			deferredStarted = make([]bool, len(deferred))
+			for i, item := range deferred {
 				if item.overlayID != 0 {
 					l.publishEngineUpgradeSnapshot(true)
 				}
-				l.launchDeferredEngineUpgrade(item.action, item.overlayID)
+				deferredStarted[i] = true
+				l.launchPreparedDeferredEngineUpgrade(item)
 			}
 		})
-	}, true
+	}
+	committed = true
+	return leasedPiModel, release, true
 }
 
 // IsStandbyModel reports whether piModel names a catalog-eligible local

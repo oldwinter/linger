@@ -14,6 +14,7 @@ import (
 const (
 	defaultEnginePrefetchPerModelTimeout = 10 * time.Minute
 	enginePrefetchYieldPollInterval      = 250 * time.Millisecond
+	enginePrefetchYieldJoinTimeout       = 50 * time.Millisecond
 	maxEnginePrefetchOutputBytes         = 1 << 20
 )
 
@@ -35,7 +36,7 @@ func (l *Library) hasActiveInferenceLeasesLocked() bool {
 }
 
 func (l *Library) hasActiveJobsLocked() bool {
-	if len(l.jobs) > 0 || l.activePreLaunch > 0 || len(l.unloading) > 0 || len(l.engineUpgrades) > 0 {
+	if len(l.jobs) > 0 || l.activePreLaunch > 0 || l.activeUpgradeLaunches > 0 || len(l.unloading) > 0 || len(l.engineUpgrades) > 0 {
 		return true
 	}
 	if l.current != nil {
@@ -46,6 +47,38 @@ func (l *Library) hasActiveJobsLocked() bool {
 		}
 	}
 	return false
+}
+
+func safeShouldYield(shouldYield func() bool) (yield bool) {
+	if shouldYield == nil {
+		return false
+	}
+	defer func() {
+		if recover() != nil {
+			slog.Warn("local_models.engine_prefetch.should_yield_panicked", "recovered", true)
+			yield = true
+		}
+	}()
+	return shouldYield()
+}
+
+func evalShouldYield(ctx context.Context, shouldYield func() bool) bool {
+	if shouldYield == nil {
+		return false
+	}
+	if ctx.Err() != nil {
+		return true
+	}
+	resCh := make(chan bool, 1)
+	go func() {
+		resCh <- safeShouldYield(shouldYield)
+	}()
+	select {
+	case yield := <-resCh:
+		return yield
+	case <-ctx.Done():
+		return true
+	}
 }
 
 func (l *Library) isBackgroundPrefetchBlockedLocked() bool {
@@ -93,13 +126,13 @@ func (l *Library) StageDriftedEnginesBackground(
 		return report
 	}
 
-	if ctx.Err() != nil || (shouldYield != nil && shouldYield()) {
+	if ctx.Err() != nil {
 		report.Preempted = true
 		return report
 	}
 
 	l.mu.Lock()
-	if l.prefetchActive || l.isBackgroundPrefetchBlockedLocked() {
+	if l.prefetchActive || l.isBackgroundPrefetchBlockedLocked() || (l.ctx != nil && l.ctx.Err() != nil) {
 		l.mu.Unlock()
 		report.Preempted = true
 		return report
@@ -129,13 +162,13 @@ func (l *Library) StageDriftedEnginesBackground(
 		if runCtx.Err() != nil {
 			return true
 		}
-		if shouldYield != nil && shouldYield() {
-			return true
-		}
 		l.mu.Lock()
 		blocked := l.isBackgroundPrefetchBlockedLocked()
 		l.mu.Unlock()
-		return blocked
+		if blocked {
+			return true
+		}
+		return evalShouldYield(runCtx, shouldYield)
 	}
 
 	if isBusy() {
@@ -214,7 +247,7 @@ func (l *Library) StageDriftedEnginesBackground(
 			StageOnly: true,
 		}
 		stageCtx, stageCancel := context.WithTimeout(runCtx, defaultEnginePrefetchPerModelTimeout)
-		var stopYieldWatcher func()
+		var stopYieldWatcher func() bool
 		var yieldedByWatcher atomic.Bool
 		if shouldYield != nil {
 			watchDone := make(chan struct{})
@@ -230,7 +263,7 @@ func (l *Library) StageDriftedEnginesBackground(
 					case <-stageCtx.Done():
 						return
 					case <-ticker.C:
-						if shouldYield() {
+						if safeShouldYield(shouldYield) {
 							yieldedByWatcher.Store(true)
 							stageCancel()
 							return
@@ -238,10 +271,17 @@ func (l *Library) StageDriftedEnginesBackground(
 					}
 				}
 			}()
-			stopYieldWatcher = func() {
+			stopYieldWatcher = func() bool {
 				close(watchDone)
 				stageCancel()
-				<-watcherExited
+				timer := time.NewTimer(enginePrefetchYieldJoinTimeout)
+				defer timer.Stop()
+				select {
+				case <-watcherExited:
+					return false
+				case <-timer.C:
+					return true
+				}
 			}
 		}
 		_, stderr, exitCode, err := currentTool.runBuffered(
@@ -253,12 +293,13 @@ func (l *Library) StageDriftedEnginesBackground(
 			currentTool.arguments(stageAction),
 			nil,
 		)
+		watcherDetached := false
 		if stopYieldWatcher != nil {
-			stopYieldWatcher()
+			watcherDetached = stopYieldWatcher()
 		}
 		stageCancel()
 
-		if runCtx.Err() != nil || yieldedByWatcher.Load() || isBusy() {
+		if runCtx.Err() != nil || yieldedByWatcher.Load() || watcherDetached || isBusy() {
 			report.Preempted = true
 			return report
 		}
