@@ -1722,7 +1722,7 @@ export function registerOMLXRequestTracking(pi) {
   const fallbackStates = new Set();
   const seenRequestIds = new Set();
   const pendingConfigsByOrigin = new Map();
-  let pendingFallbackConfig;
+  let pendingFallbackConfig = null;
   const listeners = [];
 
   const unsubscribeAll = () => {
@@ -1792,6 +1792,9 @@ export function registerOMLXRequestTracking(pi) {
         /* Best effort. */
       }
     }
+    if (pendingConfigsByOrigin.size === 0) {
+      pendingFallbackConfig = null;
+    }
     maybeUnsubscribe();
   };
 
@@ -1838,6 +1841,9 @@ export function registerOMLXRequestTracking(pi) {
       if (queue.length === 0) {
         pendingConfigsByOrigin.delete(origin);
       }
+      if (pendingFallbackConfig === cfg || pendingConfigsByOrigin.size === 0) {
+        pendingFallbackConfig = null;
+      }
       const streamState = {
         origin: cfg.origin,
         baseUrl: cfg.baseUrl,
@@ -1879,7 +1885,7 @@ export function registerOMLXRequestTracking(pi) {
 
   const resetWindow = () => {
     pendingConfigsByOrigin.clear();
-    pendingFallbackConfig = undefined;
+    pendingFallbackConfig = null;
     seenRequestIds.clear();
     clearFallbackStates();
     maybeUnsubscribe();
@@ -1887,7 +1893,7 @@ export function registerOMLXRequestTracking(pi) {
 
   const shutdownAll = () => {
     pendingConfigsByOrigin.clear();
-    pendingFallbackConfig = undefined;
+    pendingFallbackConfig = null;
     seenRequestIds.clear();
     clearFallbackStates();
     for (const streamState of [...inFlightStreams]) {
@@ -1956,6 +1962,7 @@ export function registerOMLXRequestTracking(pi) {
     if (inFlightStreams.size === 1) {
       const [singleStream] = inFlightStreams;
       if (singleStream && !singleStream.ended && !singleStream.requestId) {
+        pendingFallbackConfig = null;
         emitStarted(singleStream, requestId);
         return undefined;
       }
@@ -1964,7 +1971,7 @@ export function registerOMLXRequestTracking(pi) {
     if (!cfg) {
       return undefined;
     }
-    pendingFallbackConfig = undefined;
+    pendingFallbackConfig = null;
     const pendingQueue = pendingConfigsByOrigin.get(cfg.origin);
     if (pendingQueue && pendingQueue.length > 0) {
       pendingQueue.shift();

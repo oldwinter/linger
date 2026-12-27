@@ -1041,4 +1041,78 @@ it("unsubscribes undici listeners immediately after request:error, prevents unsc
     expect(anySubscribed()).toBe(false);
     emit("session_shutdown", {}, ctx);
   }
+
+  // 5. Codex R3 regression: request:create + single-stream after_provider_response
+  //    + request:error MUST clear pendingFallbackConfig so a stray subsequent
+  //    after_provider_response("orphan-2") never synthesizes an orphan started frame.
+  {
+    const { pi, emit } = makePi();
+    expect(registerOMLXRequestTracking(pi)).toBe(true);
+    const frames: Array<{
+      state: string;
+      requestId?: string;
+      model?: string;
+      baseUrl?: string;
+    }> = [];
+    const ctx = {
+      model: {
+        provider: "localmodels-lib-omlx-qwen35",
+        id: "Qwen3.5-9B-MLX-4bit",
+        api: "openai-completions",
+        baseUrl: "http://127.0.0.1:8000/v1",
+      },
+      ui: {
+        setStatus(key: string, text: string) {
+          if (key === OMLX_REQUEST_STATUS_KEY) {
+            frames.push(JSON.parse(text));
+          }
+        },
+      },
+    };
+    const syntheticReq = {
+      origin: "http://127.0.0.1:8000",
+      method: "POST",
+      path: "/v1/chat/completions",
+    };
+
+    emit("before_provider_request", { payload: { stream: true } }, ctx);
+    expect(anySubscribed()).toBe(true);
+    diagnosticsChannel("undici:request:create").publish({
+      request: syntheticReq,
+    });
+    emit(
+      "after_provider_response",
+      { headers: { "X-oMLX-Request-ID": "normal-1" } },
+      ctx,
+    );
+    diagnosticsChannel("undici:request:error").publish({
+      request: syntheticReq,
+      error: new Error("simulated drop"),
+    });
+
+    expect(anySubscribed()).toBe(false);
+    expect(frames).toEqual([
+      {
+        state: "started",
+        requestId: "normal-1",
+        model: "Qwen3.5-9B-MLX-4bit",
+        baseUrl: "http://127.0.0.1:8000",
+      },
+      {
+        state: "ended",
+        requestId: "normal-1",
+      },
+    ]);
+
+    // Stray after_provider_response without a new before_provider_request MUST be ignored.
+    emit(
+      "after_provider_response",
+      { headers: { "X-oMLX-Request-ID": "orphan-2" } },
+      ctx,
+    );
+    expect(frames).toHaveLength(2);
+    expect(frames.some((f) => f.requestId === "orphan-2")).toBe(false);
+    expect(anySubscribed()).toBe(false);
+    emit("session_shutdown", {}, ctx);
+  }
 });
