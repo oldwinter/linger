@@ -99,6 +99,8 @@ internal object LockedVoiceContinuationPolicy {
         continuation: LockedVoiceCallContinuation,
         next: LingerUiState,
         liveVoice: VoiceLiveState,
+        metadataOnlySnapshot: Boolean = false,
+        roomsHydrated: Boolean = !metadataOnlySnapshot,
     ): LockedVoiceContinuationDecision {
         if (next.workspaceBlocked || next.core.demoMode) {
             return LockedVoiceContinuationDecision.TEARDOWN
@@ -111,6 +113,11 @@ internal object LockedVoiceContinuationPolicy {
         if (next.core.biometricLocked) {
             return LockedVoiceContinuationDecision.KEEP_WAITING
         }
+        // Revoked/expired or disconnected host with no active verification tears down immediately,
+        // even on metadata-only snapshots.
+        if (next.core.pairingEnded && next.verifyingHost == null) {
+            return LockedVoiceContinuationDecision.TEARDOWN
+        }
         if (!next.core.hasWorkspaceOwner()) {
             // WorkspaceSnapshot.merge clears core.activeHost and populates verifyingHost while
             // Go resumeWorkspace is still re-verifying the owner after biometric unlock.
@@ -119,6 +126,24 @@ internal object LockedVoiceContinuationPolicy {
             } else {
                 LockedVoiceContinuationDecision.TEARDOWN
             }
+        }
+        // Owner exists in cache-only state while Go resumeWorkspace is still re-validating `/api/me`
+        // after biometric unlock: keep waiting while online, tear down if offline/cache-only.
+        if (next.core.identity == null) {
+            val awaitingIdentityRecheck = next.core.online &&
+                !next.core.offlineViewingCache &&
+                !next.core.pairingEnded
+            return if (awaitingIdentityRecheck) {
+                LockedVoiceContinuationDecision.KEEP_WAITING
+            } else {
+                LockedVoiceContinuationDecision.TEARDOWN
+            }
+        }
+        // Verified owner arrived on a metadata-only read (or before `rooms` scope hydrated):
+        // keep waiting for the follow-up full `workspaceScopes` reload instead of falsely
+        // treating an empty unhydrated `roomsScope` as revoked room access.
+        if (metadataOnlySnapshot || !roomsHydrated) {
+            return LockedVoiceContinuationDecision.KEEP_WAITING
         }
         return if (next.canWriteRoom(continuation.roomId)) {
             LockedVoiceContinuationDecision.RESTORE
@@ -166,23 +191,42 @@ data class VoiceCallNotificationState(
 )
 
 /**
- * Stateful notification dispatch coordinator that commits [lastCommittedState] ONLY when
- * [VoiceCallForegroundService.startOrUpdate] succeeds, and resets on foreground failure so
- * subsequent foreground/permission retries issue [VoiceCallServiceTransition.START] instead
- * of [VoiceCallServiceTransition.UPDATE].
+ * Stateful notification dispatch coordinator that:
+ * - commits [lastCommittedState] ONLY when [VoiceCallForegroundService.startOrUpdate] succeeds;
+ * - tracks [serviceRunning] separately from [lastCommittedState] so a failed `UPDATE` still
+ *   dispatches `STOP` when the call ends (preventing leaked ongoing notifications);
+ * - tags every accepted `START` with a monotonic [activeServiceToken] so delayed `onDestroy`
+ *   callbacks from superseded service instances cannot clobber a newer active call.
  */
 class VoiceCallNotificationCoordinator {
     var lastCommittedState: VoiceCallNotificationState? = null
         private set
 
+    var serviceRunning: Boolean = false
+        private set
+
+    var activeServiceToken: Long = 0L
+        private set
+
     fun reconcile(
         next: VoiceCallNotificationState,
         fallbackCallerName: String = VoiceCallServicePolicy.DEFAULT_CALLER_FALLBACK,
-        onStart: (VoiceCallNotificationState) -> Boolean,
-        onUpdate: (VoiceCallNotificationState) -> Boolean,
+        onStart: (VoiceCallNotificationState, Long) -> Boolean,
+        onUpdate: (VoiceCallNotificationState, Long) -> Boolean,
         onStop: () -> Unit,
     ): VoiceCallServiceTransition {
         val normalized = VoiceCallServicePolicy.normalize(next, fallbackCallerName)
+        if (!normalized.active) {
+            return if (lastCommittedState != null || serviceRunning) {
+                lastCommittedState = null
+                serviceRunning = false
+                activeServiceToken += 1L
+                onStop()
+                VoiceCallServiceTransition.STOP
+            } else {
+                VoiceCallServiceTransition.NO_OP
+            }
+        }
         val transition = VoiceCallServicePolicy.resolveTransition(
             previous = lastCommittedState,
             next = normalized,
@@ -190,19 +234,26 @@ class VoiceCallNotificationCoordinator {
         )
         when (transition) {
             VoiceCallServiceTransition.START -> {
-                if (onStart(normalized)) {
+                val candidateToken = activeServiceToken + 1L
+                if (onStart(normalized, candidateToken)) {
+                    activeServiceToken = candidateToken
+                    serviceRunning = true
                     lastCommittedState = normalized
                 }
             }
             VoiceCallServiceTransition.UPDATE -> {
-                if (onUpdate(normalized)) {
+                if (onUpdate(normalized, activeServiceToken)) {
                     lastCommittedState = normalized
                 } else {
+                    // Keep serviceRunning = true so ending the call still invokes STOP,
+                    // while clearing lastCommittedState so subsequent retries emit START.
                     lastCommittedState = null
                 }
             }
             VoiceCallServiceTransition.STOP -> {
                 lastCommittedState = null
+                serviceRunning = false
+                activeServiceToken += 1L
                 onStop()
             }
             VoiceCallServiceTransition.NO_OP -> Unit
@@ -210,12 +261,16 @@ class VoiceCallNotificationCoordinator {
         return transition
     }
 
-    fun onServiceForegroundFailed() {
+    fun onServiceForegroundFailed(token: Long) {
+        if (token != activeServiceToken) return
         lastCommittedState = null
+        serviceRunning = false
     }
 
     fun reset() {
         lastCommittedState = null
+        serviceRunning = false
+        activeServiceToken += 1L
     }
 }
 
@@ -256,10 +311,10 @@ object VoiceCallServicePolicy {
         voiceState: VoiceLiveState,
         lockedSession: VoicePreparedSessionDto? = null,
     ): Boolean {
-        if (uiState.restricted) return false
+        if (uiState.workspaceBlocked) return false
         val activeUiSession = uiState.activeVoiceSession
         if (activeUiSession != null) {
-            if (!activeUiSession.allowed || uiState.core.biometricLocked) return false
+            if (uiState.restricted || !activeUiSession.allowed || uiState.core.biometricLocked) return false
             if (voiceState.sessionId != activeUiSession.sessionId) return false
             if (voiceState.phase !in ACTIVE_VOICE_PHASES) return false
             return (uiState.route as? AppRoute.Voice)?.roomId == activeUiSession.roomId ||

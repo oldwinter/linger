@@ -38,7 +38,7 @@ interface VoiceCallControlCallbacks {
     fun onToggleMuteFromService()
     fun onToggleSpeakerFromService()
     fun onEndCallFromService()
-    fun onServiceForegroundFailed() {}
+    fun onServiceForegroundFailed(token: Long) {}
 }
 
 /**
@@ -76,8 +76,11 @@ object VoiceCallControlBridge {
         invokeOnMain(dispatcher) { it.onEndCallFromService() }
     }
 
-    internal fun dispatchForegroundFailed(dispatcher: ((() -> Unit) -> Unit)? = null) {
-        invokeOnMain(dispatcher) { it.onServiceForegroundFailed() }
+    internal fun dispatchForegroundFailed(
+        token: Long,
+        dispatcher: ((() -> Unit) -> Unit)? = null,
+    ) {
+        invokeOnMain(dispatcher) { it.onServiceForegroundFailed(token) }
     }
 
     private fun invokeOnMain(
@@ -117,6 +120,8 @@ class VoiceCallForegroundService : Service() {
 
     private var mediaSession: MediaSession? = null
     private var inForeground: Boolean = false
+    private var stopRequested: Boolean = false
+    private var currentServiceToken: Long = 0L
     private var lastState: VoiceCallNotificationState = VoiceCallNotificationState(active = false)
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -132,6 +137,11 @@ class VoiceCallForegroundService : Service() {
 
         when (action) {
             ACTION_START_OR_UPDATE -> {
+                stopRequested = false
+                val incomingToken = intent.getLongExtra(EXTRA_SERVICE_TOKEN, 0L)
+                if (incomingToken != 0L) {
+                    currentServiceToken = incomingToken
+                }
                 val fallbackCaller = getString(R.string.voice_call_notif_fallback_caller)
                 val incoming = VoiceCallServicePolicy.normalize(
                     state = VoiceCallNotificationState(
@@ -148,7 +158,8 @@ class VoiceCallForegroundService : Service() {
                 ensureNotificationChannel(this)
                 val notification = buildCallNotification(incoming)
                 if (!enterOrUpdateForeground(notification)) {
-                    VoiceCallControlBridge.dispatchForegroundFailed()
+                    val failedToken = currentServiceToken
+                    VoiceCallControlBridge.dispatchForegroundFailed(failedToken)
                     stopCallService(startId)
                     return START_NOT_STICKY
                 }
@@ -185,11 +196,15 @@ class VoiceCallForegroundService : Service() {
 
     override fun onDestroy() {
         val wasForeground = inForeground
+        val destroyedToken = currentServiceToken
+        val unexpectedTeardown = wasForeground && !stopRequested
         releaseMediaSession()
         inForeground = false
+        stopRequested = false
+        currentServiceToken = 0L
         lastState = VoiceCallNotificationState(active = false)
-        if (wasForeground) {
-            VoiceCallControlBridge.dispatchForegroundFailed()
+        if (unexpectedTeardown) {
+            VoiceCallControlBridge.dispatchForegroundFailed(destroyedToken)
         }
         super.onDestroy()
     }
@@ -216,6 +231,7 @@ class VoiceCallForegroundService : Service() {
     }
 
     private fun stopCallService(startId: Int? = null) {
+        stopRequested = true
         releaseMediaSession()
         if (inForeground) {
             inForeground = false
@@ -358,6 +374,7 @@ class VoiceCallForegroundService : Service() {
         const val EXTRA_SPEAKER_ON: String = "dev.oldwinter.lingerx.voice.EXTRA_SPEAKER_ON"
         const val EXTRA_CONNECTED: String = "dev.oldwinter.lingerx.voice.EXTRA_CONNECTED"
         const val EXTRA_RECONNECTING: String = "dev.oldwinter.lingerx.voice.EXTRA_RECONNECTING"
+        const val EXTRA_SERVICE_TOKEN: String = "dev.oldwinter.lingerx.voice.EXTRA_SERVICE_TOKEN"
         const val EXTRA_OPEN_VOICE: String = "dev.oldwinter.lingerx.voice.EXTRA_OPEN_VOICE"
         private const val EXTRA_OPEN_VOICE_NONCE: String = "dev.oldwinter.lingerx.voice.EXTRA_OPEN_VOICE_NONCE"
 
@@ -414,6 +431,7 @@ class VoiceCallForegroundService : Service() {
             context: Context,
             state: VoiceCallNotificationState,
             isInitialStart: Boolean,
+            serviceToken: Long = 0L,
         ): Boolean {
             val app = context.applicationContext
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -431,6 +449,7 @@ class VoiceCallForegroundService : Service() {
                 putExtra(EXTRA_SPEAKER_ON, state.speakerOn)
                 putExtra(EXTRA_CONNECTED, state.connected)
                 putExtra(EXTRA_RECONNECTING, state.reconnecting)
+                putExtra(EXTRA_SERVICE_TOKEN, serviceToken)
             }
             return runCatching {
                 if (isInitialStart) {

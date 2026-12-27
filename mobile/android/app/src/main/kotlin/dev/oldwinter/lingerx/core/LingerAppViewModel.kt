@@ -219,8 +219,8 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             }
         }
 
-        override fun onServiceForegroundFailed() {
-            voiceNotifCoordinator.onServiceForegroundFailed()
+        override fun onServiceForegroundFailed(token: Long) {
+            voiceNotifCoordinator.onServiceForegroundFailed(token)
         }
     }
 
@@ -912,17 +912,28 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 val locking = !prev.core.biometricLocked && next.core.biometricLocked
                 val isolating = !prev.workspaceBlocked && next.workspaceBlocked
                 val activeLockedCont = _lockedVoiceContinuation.value
+                val roomsHydrated = !read.metadataOnly && "rooms" in resp.data
                 val lockedContSettled = activeLockedCont != null &&
                     !next.core.biometricLocked &&
-                    (next.core.hasWorkspaceOwner() || next.core.demoMode || next.workspaceBlocked ||
-                        (next.core.activeHost == null && next.verifyingHost == null))
+                    (next.core.demoMode || next.workspaceBlocked ||
+                        (next.core.pairingEnded && next.verifyingHost == null) ||
+                        (next.core.activeHost == null && next.verifyingHost == null) ||
+                        (next.core.hasWorkspaceOwner() &&
+                            ((roomsHydrated && next.core.identity != null) ||
+                                (next.core.identity == null && (!next.core.online || next.core.offlineViewingCache)))))
                 if (changed || lostVoice || locking || isolating || lockedContSettled) {
                     // Publish ownership changes on the same dispatcher as media.
                     // Main never enters snapshotLock or waits on native calls.
                     val committed = runBlocking(Dispatchers.Main.immediate) {
                         val liveVoice = voiceController.state.value
                         val lockedDecision = activeLockedCont?.let { cont ->
-                            LockedVoiceContinuationPolicy.evaluateSnapshot(cont, next, liveVoice)
+                            LockedVoiceContinuationPolicy.evaluateSnapshot(
+                                continuation = cont,
+                                next = next,
+                                liveVoice = liveVoice,
+                                metadataOnlySnapshot = read.metadataOnly,
+                                roomsHydrated = roomsHydrated,
+                            )
                         }
                         val restoreCont = activeLockedCont?.takeIf {
                             lockedDecision == LockedVoiceContinuationDecision.RESTORE
@@ -975,7 +986,14 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                     next.core.pairingEnded && next.route is AppRoute.Connect && !next.restricted) {
                     ended = resp.coreScope()?.activeHost
                 }
-                reload = read.reloadAfterChange(next, changed)
+                val needsLockedVoiceRoomsReload = activeLockedCont != null &&
+                    _lockedVoiceContinuation.value != null &&
+                    !roomsHydrated &&
+                    read.response.code != "STALE_SCOPE" &&
+                    ("rooms" !in scopes || read.metadataOnly) &&
+                    !next.restricted && !next.busy && !next.core.biometricLocked &&
+                    !next.core.suspended && next.core.hasWorkspaceOwner() && next.core.identity != null
+                reload = read.reloadAfterChange(next, changed) || needsLockedVoiceRoomsReload
                 recheck = prev.revalidationTarget(next)
                 val cache = cacheFor(next)
                 cache.putAll(snapshot.details(next))
@@ -3089,18 +3107,20 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         voiceNotifCoordinator.reconcile(
             next = nextNotif,
             fallbackCallerName = fallbackCaller,
-            onStart = { state ->
+            onStart = { state, token ->
                 VoiceCallForegroundService.startOrUpdate(
                     context = getApplication(),
                     state = state,
                     isInitialStart = true,
+                    serviceToken = token,
                 )
             },
-            onUpdate = { state ->
+            onUpdate = { state, token ->
                 VoiceCallForegroundService.startOrUpdate(
                     context = getApplication(),
                     state = state,
                     isInitialStart = false,
+                    serviceToken = token,
                 )
             },
             onStop = {

@@ -285,17 +285,17 @@ class VoiceCallServiceAndLockScreenPolicyTest {
         VoiceCallControlBridge.dispatchEndCall(immediate)
         assertEquals(4, events.size)
 
-        // Foreground-failed callback dispatches cleanly
-        var fgFailedCount = 0
+        // Foreground-failed callback dispatches token cleanly
+        val failedTokens = mutableListOf<Long>()
         val cbFail = object : VoiceCallControlCallbacks {
             override fun onToggleMuteFromService() = Unit
             override fun onToggleSpeakerFromService() = Unit
             override fun onEndCallFromService() = Unit
-            override fun onServiceForegroundFailed() { fgFailedCount += 1 }
+            override fun onServiceForegroundFailed(token: Long) { failedTokens += token }
         }
         VoiceCallControlBridge.register(cbFail)
-        VoiceCallControlBridge.dispatchForegroundFailed(immediate)
-        assertEquals(1, fgFailedCount)
+        VoiceCallControlBridge.dispatchForegroundFailed(token = 42L, dispatcher = immediate)
+        assertEquals(listOf(42L), failedTokens)
         VoiceCallControlBridge.clearForTests()
     }
 
@@ -470,81 +470,330 @@ class VoiceCallServiceAndLockScreenPolicyTest {
         // 1. Initial START fails (e.g. RECORD_AUDIO not yet granted or background FGS blocked)
         val first = coordinator.reconcile(
             next = activeState,
-            onStart = { calls += "start:fail"; false },
-            onUpdate = { calls += "update"; true },
+            onStart = { _, tok -> calls += "start:fail:$tok"; false },
+            onUpdate = { _, tok -> calls += "update:$tok"; true },
             onStop = { calls += "stop" },
         )
         assertEquals(VoiceCallServiceTransition.START, first)
         assertNull(coordinator.lastCommittedState)
+        assertFalse(coordinator.serviceRunning)
 
         // 2. Subsequent retry on foreground return / permission grant MUST emit START (not UPDATE)
         val second = coordinator.reconcile(
             next = activeState.copy(muted = true),
-            onStart = { calls += "start:ok"; true },
-            onUpdate = { calls += "update"; true },
+            onStart = { _, tok -> calls += "start:ok:$tok"; true },
+            onUpdate = { _, tok -> calls += "update:$tok"; true },
             onStop = { calls += "stop" },
         )
         assertEquals(VoiceCallServiceTransition.START, second)
         assertEquals(activeState.copy(muted = true), coordinator.lastCommittedState)
+        assertTrue(coordinator.serviceRunning)
+        val startedToken = coordinator.activeServiceToken
 
         // 3. Same state -> NO_OP
         val third = coordinator.reconcile(
             next = activeState.copy(muted = true),
-            onStart = { calls += "start:dup"; true },
-            onUpdate = { calls += "update:dup"; true },
+            onStart = { _, _ -> calls += "start:dup"; true },
+            onUpdate = { _, _ -> calls += "update:dup"; true },
             onStop = { calls += "stop" },
         )
         assertEquals(VoiceCallServiceTransition.NO_OP, third)
 
-        // 4. Async foreground failure from service resets committed state so next reconcile retries START
-        coordinator.onServiceForegroundFailed()
+        // 4. Async foreground failure matching activeServiceToken resets committed state & serviceRunning
+        coordinator.onServiceForegroundFailed(startedToken)
         assertNull(coordinator.lastCommittedState)
+        assertFalse(coordinator.serviceRunning)
         val fourth = coordinator.reconcile(
             next = activeState.copy(muted = true),
-            onStart = { calls += "start:retry_after_async_fail"; true },
-            onUpdate = { calls += "update"; true },
+            onStart = { _, tok -> calls += "start:retry_after_async_fail:$tok"; true },
+            onUpdate = { _, tok -> calls += "update:$tok"; true },
             onStop = { calls += "stop" },
         )
         assertEquals(VoiceCallServiceTransition.START, fourth)
+        assertTrue(coordinator.serviceRunning)
 
-        // 5. Failed UPDATE resets committed state so subsequent reconcile retries START
+        // 5. Failed UPDATE resets committed state (keeping serviceRunning=true) so retry emits START
         val fifth = coordinator.reconcile(
             next = activeState.copy(muted = false),
-            onStart = { calls += "start"; true },
-            onUpdate = { calls += "update:fail"; false },
+            onStart = { _, tok -> calls += "start:$tok"; true },
+            onUpdate = { _, tok -> calls += "update:fail:$tok"; false },
             onStop = { calls += "stop" },
         )
         assertEquals(VoiceCallServiceTransition.UPDATE, fifth)
         assertNull(coordinator.lastCommittedState)
+        assertTrue(coordinator.serviceRunning)
 
         val sixth = coordinator.reconcile(
             next = activeState.copy(muted = false),
-            onStart = { calls += "start:after_update_fail"; true },
-            onUpdate = { calls += "update"; true },
+            onStart = { _, tok -> calls += "start:after_update_fail:$tok"; true },
+            onUpdate = { _, tok -> calls += "update:$tok"; true },
             onStop = { calls += "stop" },
         )
         assertEquals(VoiceCallServiceTransition.START, sixth)
 
-        // 6. Ending call emits STOP and clears state
+        // 6. Ending call emits STOP and clears both lastCommittedState and serviceRunning
         val seventh = coordinator.reconcile(
             next = VoiceCallNotificationState(active = false),
-            onStart = { true },
-            onUpdate = { true },
+            onStart = { _, _ -> true },
+            onUpdate = { _, _ -> true },
             onStop = { calls += "stop" },
         )
         assertEquals(VoiceCallServiceTransition.STOP, seventh)
         assertNull(coordinator.lastCommittedState)
+        assertFalse(coordinator.serviceRunning)
 
         assertEquals(
             listOf(
-                "start:fail",
-                "start:ok",
-                "start:retry_after_async_fail",
-                "update:fail",
-                "start:after_update_fail",
+                "start:fail:1",
+                "start:ok:1",
+                "start:retry_after_async_fail:2",
+                "update:fail:2",
+                "start:after_update_fail:3",
                 "stop",
             ),
             calls,
+        )
+    }
+
+    @Test
+    fun `notification coordinator stops running FGS after failed UPDATE and ignores stale onDestroy token`() {
+        val coordinator = VoiceCallNotificationCoordinator()
+        val calls = mutableListOf<String>()
+        val activeState = VoiceCallNotificationState(
+            active = true,
+            callerName = "Ops Bridge",
+            muted = false,
+            speakerOn = true,
+            connected = true,
+        )
+
+        // 1. START succeeds (token 1), UPDATE fails -> lastCommittedState cleared, serviceRunning stays true
+        assertEquals(
+            VoiceCallServiceTransition.START,
+            coordinator.reconcile(
+                next = activeState,
+                onStart = { _, tok -> calls += "start:$tok"; true },
+                onUpdate = { _, _ -> true },
+                onStop = { calls += "stop" },
+            ),
+        )
+        val firstCallToken = coordinator.activeServiceToken
+        assertTrue(coordinator.serviceRunning)
+
+        assertEquals(
+            VoiceCallServiceTransition.UPDATE,
+            coordinator.reconcile(
+                next = activeState.copy(muted = true),
+                onStart = { _, _ -> true },
+                onUpdate = { _, tok -> calls += "update:fail:$tok"; false },
+                onStop = { calls += "stop" },
+            ),
+        )
+        assertNull(coordinator.lastCommittedState)
+        assertTrue(coordinator.serviceRunning)
+
+        // 2. Call ends while lastCommittedState is null -> MUST STILL emit STOP so FGS never leaks!
+        assertEquals(
+            VoiceCallServiceTransition.STOP,
+            coordinator.reconcile(
+                next = VoiceCallNotificationState(active = false),
+                onStart = { _, _ -> true },
+                onUpdate = { _, _ -> true },
+                onStop = { calls += "stop:after_failed_update" },
+            ),
+        )
+        assertNull(coordinator.lastCommittedState)
+        assertFalse(coordinator.serviceRunning)
+
+        // 3. New call starts (token 3), then stale onDestroy from Call 1 (token 1) arrives late
+        val newCallState = activeState.copy(callerName = "Second Call", muted = false)
+        assertEquals(
+            VoiceCallServiceTransition.START,
+            coordinator.reconcile(
+                next = newCallState,
+                onStart = { _, tok -> calls += "start:new:$tok"; true },
+                onUpdate = { _, _ -> true },
+                onStop = { calls += "stop" },
+            ),
+        )
+        val secondCallToken = coordinator.activeServiceToken
+        assertTrue(secondCallToken > firstCallToken)
+
+        // Stale onDestroy(firstCallToken) MUST NOT clobber Call 2's committed state or serviceRunning
+        coordinator.onServiceForegroundFailed(firstCallToken)
+        assertEquals(newCallState, coordinator.lastCommittedState)
+        assertTrue(coordinator.serviceRunning)
+
+        // Identical state reconcile remains NO_OP (proving state was not clobbered)
+        assertEquals(
+            VoiceCallServiceTransition.NO_OP,
+            coordinator.reconcile(
+                next = newCallState,
+                onStart = { _, _ -> calls += "unexpected:start"; true },
+                onUpdate = { _, _ -> calls += "unexpected:update"; true },
+                onStop = { calls += "unexpected:stop" },
+            ),
+        )
+
+        assertEquals(
+            listOf("start:1", "update:fail:1", "stop:after_failed_update", "start:new:3"),
+            calls,
+        )
+    }
+
+    @Test
+    fun `locked voice continuation handles two-step biometric unlock metadata-only then full rooms reload`() {
+        val session = VoicePreparedSessionDto(
+            allowed = true,
+            sessionId = "sess-locked-2step",
+            roomId = "room-1",
+            endpoint = "wss://livekit.example",
+            token = "tok",
+        )
+        val continuation = LockedVoiceCallContinuation(
+            session = session,
+            roomId = "room-1",
+            callerName = "Design Standup",
+            agentId = "agent-1",
+            returnChat = AppRoute.RoomChat("room-1"),
+        )
+        val liveConnected = VoiceLiveState(
+            sessionId = "sess-locked-2step",
+            phase = VoiceSessionPhase.CONNECTED,
+        )
+        val host = HostProfileDto(
+            id = "host-1",
+            name = "Home",
+            tenantId = "tenant-1",
+            accountId = "acct-1",
+        )
+        val identity = CurrentIdentityDto(
+            actors = listOf(ActorDto(id = "actor-1", tenantId = "tenant-1", kind = "human", displayName = "Alice")),
+            account = AccountRefDto(id = "acct-1"),
+        )
+
+        // Step 1: Metadata-only post-unlock snapshot arrives with verified owner but empty unhydrated roomsScope
+        val verifiedMetadataOnly = LingerUiState(
+            nativeCoreActive = true,
+            core = CoreScopeDto(
+                biometricLocked = false,
+                workspaceVerified = true,
+                workspaceScope = "alpha",
+                workspaceGeneration = 7uL,
+                activeHost = host,
+                identity = identity,
+                tenantId = "tenant-1",
+                phase = "connected",
+                online = true,
+            ),
+            roomsScope = RoomsScopeDto(rooms = emptyList()),
+        )
+        assertEquals(
+            LockedVoiceContinuationDecision.KEEP_WAITING,
+            LockedVoiceContinuationPolicy.evaluateSnapshot(
+                continuation = continuation,
+                next = verifiedMetadataOnly,
+                liveVoice = liveConnected,
+                metadataOnlySnapshot = true,
+                roomsHydrated = false,
+            ),
+        )
+
+        // Step 1b: Cache-only unverified metadata snapshot while Go resumeWorkspace re-validates /api/me online
+        val cacheOnlyMetadataOnline = LingerUiState(
+            nativeCoreActive = true,
+            core = CoreScopeDto(
+                biometricLocked = false,
+                workspaceVerified = false,
+                workspaceScope = "alpha",
+                workspaceGeneration = 7uL,
+                activeHost = host,
+                identity = null,
+                tenantId = "tenant-1",
+                phase = "connected",
+                online = true,
+                offlineViewingCache = false,
+            ),
+            roomsScope = RoomsScopeDto(rooms = emptyList()),
+        )
+        assertEquals(
+            LockedVoiceContinuationDecision.KEEP_WAITING,
+            LockedVoiceContinuationPolicy.evaluateSnapshot(
+                continuation = continuation,
+                next = cacheOnlyMetadataOnline,
+                liveVoice = liveConnected,
+                metadataOnlySnapshot = true,
+                roomsHydrated = false,
+            ),
+        )
+
+        // Step 1c: Metadata-only snapshot with expired/revoked or blocked host MUST TEARDOWN immediately
+        val expiredMetadataOnly = verifiedMetadataOnly.copy(
+            core = verifiedMetadataOnly.core.copy(phase = "expired", workspaceVerified = false, identity = null),
+        )
+        assertEquals(
+            LockedVoiceContinuationDecision.TEARDOWN,
+            LockedVoiceContinuationPolicy.evaluateSnapshot(
+                continuation = continuation,
+                next = expiredMetadataOnly,
+                liveVoice = liveConnected,
+                metadataOnlySnapshot = true,
+                roomsHydrated = false,
+            ),
+        )
+        assertEquals(
+            LockedVoiceContinuationDecision.TEARDOWN,
+            LockedVoiceContinuationPolicy.evaluateSnapshot(
+                continuation = continuation,
+                next = verifiedMetadataOnly.copy(workspaceBlocked = true),
+                liveVoice = liveConnected,
+                metadataOnlySnapshot = true,
+                roomsHydrated = false,
+            ),
+        )
+
+        // Offline cache-only snapshot (no online re-verification in flight) tears down cleanly
+        val offlineCacheOnly = cacheOnlyMetadataOnline.copy(
+            core = cacheOnlyMetadataOnline.core.copy(online = false, offlineViewingCache = true),
+        )
+        assertEquals(
+            LockedVoiceContinuationDecision.TEARDOWN,
+            LockedVoiceContinuationPolicy.evaluateSnapshot(
+                continuation = continuation,
+                next = offlineCacheOnly,
+                liveVoice = liveConnected,
+                metadataOnlySnapshot = false,
+                roomsHydrated = true,
+            ),
+        )
+
+        // Step 2: Follow-up full workspaceScopes snapshot arrives with rooms hydrated & writable target room
+        val fullHydratedWritable = verifiedMetadataOnly.copy(
+            roomsScope = RoomsScopeDto(
+                rooms = listOf(RoomListItemDto(id = "room-1", tenantId = "tenant-1", name = "Design Standup")),
+            ),
+        )
+        assertEquals(
+            LockedVoiceContinuationDecision.RESTORE,
+            LockedVoiceContinuationPolicy.evaluateSnapshot(
+                continuation = continuation,
+                next = fullHydratedWritable,
+                liveVoice = liveConnected,
+                metadataOnlySnapshot = false,
+                roomsHydrated = true,
+            ),
+        )
+
+        // Step 2b: Full snapshot arrives with rooms hydrated, but target room is missing / revoked -> TEARDOWN
+        assertEquals(
+            LockedVoiceContinuationDecision.TEARDOWN,
+            LockedVoiceContinuationPolicy.evaluateSnapshot(
+                continuation = continuation,
+                next = verifiedMetadataOnly,
+                liveVoice = liveConnected,
+                metadataOnlySnapshot = false,
+                roomsHydrated = true,
+            ),
         )
     }
 
@@ -606,6 +855,21 @@ class VoiceCallServiceAndLockScreenPolicyTest {
         assertEquals(
             LockedVoiceContinuationDecision.KEEP_WAITING,
             LockedVoiceContinuationPolicy.evaluateSnapshot(continuation, verifyingAfterUnlock, liveConnected),
+        )
+        // Continuity stays alive while verifyingHost != null (without workspaceBlocked), but stops on workspaceBlocked
+        assertTrue(
+            VoiceCallServicePolicy.isCallActive(
+                uiState = verifyingAfterUnlock,
+                voiceState = liveConnected,
+                lockedSession = session,
+            ),
+        )
+        assertFalse(
+            VoiceCallServicePolicy.isCallActive(
+                uiState = verifyingAfterUnlock.copy(workspaceBlocked = true),
+                voiceState = liveConnected,
+                lockedSession = session,
+            ),
         )
 
         // 3. Post-unlock verified snapshot with room write access restores Voice UI cleanly
