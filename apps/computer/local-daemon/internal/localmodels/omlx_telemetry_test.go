@@ -3370,8 +3370,11 @@ func TestOMLXStallDetectorRotatingSingleSightingPrefillCannotEvictAdvancingID(t 
 				t.Fatalf("step %d (+%v): dummy generating rotation cleared stall after %v", step, elapsed, firstStall)
 			}
 		}
-		if firstStall != 35*time.Second {
-			t.Fatalf("flapping g-flap under 4x64 dummy rotation first stalled at %v, want 35s", firstStall)
+		// Step 2 (t=10s) is a legitimate one-time generating turnover from g-flap (200)
+		// to 64 brand-new positive IDs (3200 > 200), after which all subsequent dummy
+		// rotations stay at 3200 and g-flap stays protected and regressed, stalling at 40s.
+		if firstStall != 40*time.Second {
+			t.Fatalf("flapping g-flap under 4x64 dummy rotation first stalled at %v, want 40s", firstStall)
 		}
 	})
 }
@@ -3523,23 +3526,27 @@ func TestOMLXStallDetectorOffPagePrefillProgressAt65And257(t *testing.T) {
 	t.Run("clone_activity_snapshot_deep_copies_internal_tracking_fields", func(t *testing.T) {
 		t.Parallel()
 		src := &OMLXActivitySnapshot{
-			ActiveRequests:         66,
-			PrefillingRequests:     65,
-			GeneratingRequests:     1,
-			TotalGeneratedTokens:   42,
-			PrefillEntries:         []OMLXPrefillEntry{{RequestID: "p0", Processed: 100, Total: 1000}},
-			generatingEntries:      []omlxGeneratingEntry{{requestID: "g1", generated: 42}},
-			generatingIDsComplete:  true,
-			prefillExtraEntries:    []OMLXPrefillEntry{{RequestID: "p64", Processed: 200, Total: 1000}},
-			prefillAllCount:        65,
-			prefillAllSetDigest:    0xdeadbeef,
-			prefillAllProcessedSum: 9999,
+			ActiveRequests:              66,
+			PrefillingRequests:          65,
+			GeneratingRequests:          1,
+			TotalGeneratedTokens:        42,
+			PrefillEntries:              []OMLXPrefillEntry{{RequestID: "p0", Processed: 100, Total: 1000}},
+			generatingEntries:           []omlxGeneratingEntry{{requestID: "g1", generated: 42}},
+			generatingIDsComplete:       true,
+			prefillExtraEntries:         []OMLXPrefillEntry{{RequestID: "p64", Processed: 200, Total: 1000}},
+			prefillAllCount:             65,
+			prefillAllSetDigest:         0xdeadbeef,
+			prefillAllProcessedSum:      9999,
+			prefillOverflowCount:        1,
+			prefillOverflowSetDigest:    0xcafebabe,
+			prefillOverflowProcessedSum: 4321,
 		}
 		cloned := cloneOMLXActivitySnapshot(src)
 		if cloned == nil {
 			t.Fatal("clone returned nil")
 		}
-		if !cloned.generatingIDsComplete || cloned.prefillAllCount != 65 || cloned.prefillAllSetDigest != 0xdeadbeef || cloned.prefillAllProcessedSum != 9999 {
+		if !cloned.generatingIDsComplete || cloned.prefillAllCount != 65 || cloned.prefillAllSetDigest != 0xdeadbeef || cloned.prefillAllProcessedSum != 9999 ||
+			cloned.prefillOverflowCount != 1 || cloned.prefillOverflowSetDigest != 0xcafebabe || cloned.prefillOverflowProcessedSum != 4321 {
 			t.Fatalf("clone did not copy internal scalar fields: %+v", cloned)
 		}
 		if len(cloned.generatingEntries) != 1 || len(cloned.prefillExtraEntries) != 1 {
@@ -3551,4 +3558,532 @@ func TestOMLXStallDetectorOffPagePrefillProgressAt65And257(t *testing.T) {
 			t.Fatalf("mutating cloned internal slices mutated source: gen=%+v extra=%+v", src.generatingEntries, src.prefillExtraEntries)
 		}
 	})
+}
+
+func TestOMLXStallDetectorGeneratingTurnoverFreshPositiveIDAndRisingTotal(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 27, 11, 15, 0, 0, time.UTC)
+
+	for _, timeout := range []time.Duration{30 * time.Second, defaultOMLXStallTimeout} {
+		t.Run(fmt.Sprintf("rapid_turnover_rising_total_stays_healthy_%s", timeout), func(t *testing.T) {
+			t.Parallel()
+			for _, ageMode := range []string{"elapsed_3", "no_age", "idle_age_3"} {
+				t.Run(ageMode, func(t *testing.T) {
+					t.Parallel()
+					detector := NewOMLXStallDetector(timeout)
+					for step := 0; step <= 12; step++ {
+						elapsed := time.Duration(step*10) * time.Second
+						ts := now.Add(elapsed)
+						tokens := (step + 1) * 5
+						var item string
+						switch ageMode {
+						case "elapsed_3":
+							item = fmt.Sprintf(`{"request_id":"req-%d","generated_tokens":%d,"elapsed_seconds":3}`, step, tokens)
+						case "idle_age_3":
+							item = fmt.Sprintf(`{"request_id":"req-%d","generated_tokens":%d,"last_activity_age_seconds":3}`, step, tokens)
+						default:
+							item = fmt.Sprintf(`{"request_id":"req-%d","generated_tokens":%d}`, step, tokens)
+						}
+						body := fmt.Sprintf(`{"active_models":{"models":[{"id":"m","generating":[%s]}]}}`, item)
+						act, err := decodeOMLXActivity([]byte(body), ts)
+						if err != nil {
+							t.Fatalf("step %d decode: %v", step, err)
+						}
+						if !act.generatingIDsComplete {
+							t.Fatalf("step %d expected generatingIDsComplete=true", step)
+						}
+						stalled, dur := detector.Observe(act, ts)
+						if stalled {
+							t.Fatalf("step %d (+%v, mode=%s, tokens=%d) false-stalled (dur=%v)", step, elapsed, ageMode, tokens, dur)
+						}
+						if ageMode != "idle_age_3" && dur != 0 {
+							t.Fatalf("step %d (+%v, mode=%s, tokens=%d) dur = %v, want 0", step, elapsed, ageMode, tokens, dur)
+						}
+					}
+				})
+			}
+		})
+
+		t.Run(fmt.Sprintf("rapid_turnover_beyond_256_ids_stays_bounded_and_healthy_%s", timeout), func(t *testing.T) {
+			t.Parallel()
+			detector := NewOMLXStallDetector(timeout)
+			for step := range maxOMLXTrackedGeneratingIDs + 16 {
+				elapsed := time.Duration(step*10) * time.Second
+				ts := now.Add(elapsed)
+				body := fmt.Sprintf(`{"active_models":{"models":[{"id":"m","generating":[{"request_id":"turn-%d","generated_tokens":%d,"elapsed_seconds":3}]}]}}`,
+					step, (step+1)*5)
+				act, err := decodeOMLXActivity([]byte(body), ts)
+				if err != nil {
+					t.Fatalf("step %d decode: %v", step, err)
+				}
+				if stalled, dur := detector.Observe(act, ts); stalled || dur != 0 {
+					t.Fatalf("step %d (+%v) false-stalled: (%v, %v)", step, elapsed, stalled, dur)
+				}
+				if len(detector.trackedGenerating) > maxOMLXTrackedGeneratingIDs {
+					t.Fatalf("step %d trackedGenerating len = %d, want <= %d", step, len(detector.trackedGenerating), maxOMLXTrackedGeneratingIDs)
+				}
+				if len(detector.prevGeneratingIDs) != 1 {
+					t.Fatalf("step %d prevGeneratingIDs len = %d, want 1", step, len(detector.prevGeneratingIDs))
+				}
+			}
+		})
+
+		t.Run(fmt.Sprintf("negative_control_fresh_ids_non_rising_total_stalls_%s", timeout), func(t *testing.T) {
+			t.Parallel()
+			detector := NewOMLXStallDetector(timeout)
+			firstStall := time.Duration(-1)
+			for step := 0; step <= 12; step++ {
+				elapsed := time.Duration(step*10) * time.Second
+				ts := now.Add(elapsed)
+				body := fmt.Sprintf(`{"active_models":{"models":[{"id":"m","generating":[{"request_id":"flat-%d","generated_tokens":5,"elapsed_seconds":3}]}]}}`, step)
+				act, err := decodeOMLXActivity([]byte(body), ts)
+				if err != nil {
+					t.Fatalf("step %d decode: %v", step, err)
+				}
+				stalled, _ := detector.Observe(act, ts)
+				if stalled && firstStall < 0 {
+					firstStall = elapsed
+				}
+				if firstStall >= 0 && !stalled {
+					t.Fatalf("step %d (+%v): non-rising fresh IDs cleared stall after %v", step, elapsed, firstStall)
+				}
+			}
+			if firstStall != timeout {
+				t.Fatalf("fresh IDs with constant total first stalled at %v, want %v", firstStall, timeout)
+			}
+		})
+
+		t.Run(fmt.Sprintf("negative_control_same_id_bounce_and_replay_seen_ids_stall_%s", timeout), func(t *testing.T) {
+			t.Parallel()
+			// Same ID bouncing 400 -> 100 -> 200 -> 400 stalls at timeout.
+			sameDet := NewOMLXStallDetector(timeout)
+			bounce := []uint64{400, 100, 200}
+			sameFirstStall := time.Duration(-1)
+			for step := 0; step <= 12; step++ {
+				elapsed := time.Duration(step*10) * time.Second
+				ts := now.Add(elapsed)
+				body := fmt.Sprintf(`{"active_models":{"models":[{"id":"m","generating":[{"request_id":"same-g","generated_tokens":%d,"elapsed_seconds":3}]}]}}`,
+					bounce[step%len(bounce)])
+				act, err := decodeOMLXActivity([]byte(body), ts)
+				if err != nil {
+					t.Fatalf("same-ID step %d decode: %v", step, err)
+				}
+				stalled, _ := sameDet.Observe(act, ts)
+				if stalled && sameFirstStall < 0 {
+					sameFirstStall = elapsed
+				}
+				if sameFirstStall >= 0 && !stalled {
+					t.Fatalf("same-ID step %d (+%v) cleared stall after %v", step, elapsed, sameFirstStall)
+				}
+			}
+			if sameFirstStall != timeout {
+				t.Fatalf("same-ID bounce first stalled at %v, want %v", sameFirstStall, timeout)
+			}
+
+			// Replaying previously-seen IDs at <= peak (id1:5 -> id2:10 -> id3:15 -> id1:5 -> id2:10 -> id3:15...)
+			// only accepts the single bounded rollover at step 3 (15->5), then blocks replays and stalls cleanly.
+			replayDet := NewOMLXStallDetector(timeout)
+			cycle := []struct {
+				id  string
+				tok uint64
+			}{
+				{"id1", 5},
+				{"id2", 10},
+				{"id3", 15},
+			}
+			replayFirstStall := time.Duration(-1)
+			for step := 0; step <= 18; step++ {
+				elapsed := time.Duration(step*10) * time.Second
+				ts := now.Add(elapsed)
+				c := cycle[step%len(cycle)]
+				body := fmt.Sprintf(`{"active_models":{"models":[{"id":"m","generating":[{"request_id":%q,"generated_tokens":%d,"elapsed_seconds":3}]}]}}`, c.id, c.tok)
+				act, err := decodeOMLXActivity([]byte(body), ts)
+				if err != nil {
+					t.Fatalf("replay step %d decode: %v", step, err)
+				}
+				stalled, _ := replayDet.Observe(act, ts)
+				if stalled && replayFirstStall < 0 {
+					replayFirstStall = elapsed
+				}
+				if replayFirstStall >= 0 && !stalled {
+					t.Fatalf("replay step %d (+%v) cleared stall after %v", step, elapsed, replayFirstStall)
+				}
+			}
+			wantReplayStall := 30*time.Second + timeout
+			if replayFirstStall != wantReplayStall {
+				t.Fatalf("replaying seen IDs first stalled at %v, want %v", replayFirstStall, wantReplayStall)
+			}
+
+			// Without any prior generating ID exiting (stuck ID remains while a fresh ID joins),
+			// total rise alone does not count as turnover.
+			noExitDet := NewOMLXStallDetector(timeout)
+			noExitFirstStall := time.Duration(-1)
+			for step := 0; step <= 12; step++ {
+				elapsed := time.Duration(step*10) * time.Second
+				ts := now.Add(elapsed)
+				var body string
+				if step == 0 {
+					body = `{"active_models":{"models":[{"id":"m","generating":[{"request_id":"stuck","generated_tokens":5,"elapsed_seconds":3}]}]}}`
+				} else {
+					body = `{"active_models":{"models":[{"id":"m","generating":[{"request_id":"stuck","generated_tokens":5,"elapsed_seconds":3},{"request_id":"joined","generated_tokens":5,"elapsed_seconds":3}]}]}}`
+				}
+				act, err := decodeOMLXActivity([]byte(body), ts)
+				if err != nil {
+					t.Fatalf("no-exit step %d decode: %v", step, err)
+				}
+				stalled, _ := noExitDet.Observe(act, ts)
+				if stalled && noExitFirstStall < 0 {
+					noExitFirstStall = elapsed
+				}
+				if noExitFirstStall >= 0 && !stalled {
+					t.Fatalf("no-exit step %d (+%v) cleared stall after %v", step, elapsed, noExitFirstStall)
+				}
+			}
+			if noExitFirstStall != timeout {
+				t.Fatalf("no-exit join first stalled at %v, want %v", noExitFirstStall, timeout)
+			}
+		})
+	}
+}
+
+func TestOMLXStallDetectorHandoffDoesNotRearmOnIDLessReplay(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 27, 11, 30, 0, 0, time.UTC)
+
+	setupHandoff := func(t *testing.T, detector *OMLXStallDetector, mode string) (nextStep int, peakToBeat uint64) {
+		t.Helper()
+		var seq []OMLXActivitySnapshot
+		switch mode {
+		case "plateauAtExit":
+			peakToBeat = 1000
+			seq = []OMLXActivitySnapshot{
+				{ActiveRequests: 3, PrefillingRequests: 1, GeneratingRequests: 2, TotalGeneratedTokens: 1000, PrefillEntries: []OMLXPrefillEntry{{RequestID: "req-c", Processed: 1000, Total: 16384}}},
+				{ActiveRequests: 2, PrefillingRequests: 1, GeneratingRequests: 1, TotalGeneratedTokens: 100, PrefillEntries: []OMLXPrefillEntry{{RequestID: "req-c", Processed: 1000, Total: 16384}}},
+				{ActiveRequests: 2, PrefillingRequests: 1, GeneratingRequests: 1, TotalGeneratedTokens: 110, PrefillEntries: []OMLXPrefillEntry{{RequestID: "req-c", Processed: 1000, Total: 16384}}},
+				{ActiveRequests: 1, PrefillingRequests: 1, GeneratingRequests: 0, TotalGeneratedTokens: 0, PrefillEntries: []OMLXPrefillEntry{{RequestID: "req-c", Processed: 1000, Total: 16384}}},
+			}
+		case "unsampledExit":
+			peakToBeat = 1000
+			seq = []OMLXActivitySnapshot{
+				{ActiveRequests: 3, PrefillingRequests: 1, GeneratingRequests: 2, TotalGeneratedTokens: 1000, PrefillEntries: []OMLXPrefillEntry{{RequestID: "req-c", Processed: 1000, Total: 16384}}},
+				{ActiveRequests: 2, PrefillingRequests: 1, GeneratingRequests: 1, TotalGeneratedTokens: 100, PrefillEntries: []OMLXPrefillEntry{{RequestID: "req-c", Processed: 1000, Total: 16384}}},
+				{ActiveRequests: 2, PrefillingRequests: 1, GeneratingRequests: 1, TotalGeneratedTokens: 110, PrefillEntries: []OMLXPrefillEntry{{RequestID: "req-c", Processed: 1000, Total: 16384}}},
+			}
+		case "prefillAdvanceRebase":
+			peakToBeat = 1000
+			seq = []OMLXActivitySnapshot{
+				{ActiveRequests: 3, PrefillingRequests: 1, GeneratingRequests: 2, TotalGeneratedTokens: 1000, PrefillEntries: []OMLXPrefillEntry{{RequestID: "req-c", Processed: 1000, Total: 16384}}},
+				{ActiveRequests: 2, PrefillingRequests: 1, GeneratingRequests: 1, TotalGeneratedTokens: 100, PrefillEntries: []OMLXPrefillEntry{{RequestID: "req-c", Processed: 1000, Total: 16384}}},
+				{ActiveRequests: 2, PrefillingRequests: 1, GeneratingRequests: 1, TotalGeneratedTokens: 110, PrefillEntries: []OMLXPrefillEntry{{RequestID: "req-c", Processed: 1000, Total: 16384}}},
+				{ActiveRequests: 1, PrefillingRequests: 1, GeneratingRequests: 0, TotalGeneratedTokens: 0, PrefillEntries: []OMLXPrefillEntry{{RequestID: "req-c", Processed: 2000, Total: 16384}}},
+			}
+		case "oldestDropPeak110":
+			peakToBeat = 110
+			seq = []OMLXActivitySnapshot{
+				{ActiveRequests: 2, PrefillingRequests: 1, GeneratingRequests: 1, TotalGeneratedTokens: 110, OldestActiveSeconds: 50, PrefillEntries: []OMLXPrefillEntry{{RequestID: "req-c", Processed: 1000, Total: 16384}}},
+				{ActiveRequests: 2, PrefillingRequests: 1, GeneratingRequests: 1, TotalGeneratedTokens: 110, OldestActiveSeconds: 10, PrefillEntries: []OMLXPrefillEntry{{RequestID: "req-c", Processed: 1000, Total: 16384}}},
+			}
+		default:
+			t.Fatalf("unknown mode %q", mode)
+		}
+		for i, snap := range seq {
+			if stalled, dur := detector.Observe(snap, now.Add(time.Duration(i*10)*time.Second)); stalled {
+				t.Fatalf("mode %s setup step %d false-stalled (dur=%v)", mode, i, dur)
+			}
+		}
+		return len(seq), peakToBeat
+	}
+
+	modes := []string{"plateauAtExit", "unsampledExit", "prefillAdvanceRebase", "oldestDropPeak110"}
+	for _, timeout := range []time.Duration{30 * time.Second, defaultOMLXStallTimeout} {
+		for _, mode := range modes {
+			t.Run(fmt.Sprintf("healthy_c_stays_disarmed_until_peak_or_idle_%s_%s", mode, timeout), func(t *testing.T) {
+				t.Parallel()
+				detector := NewOMLXStallDetector(timeout)
+				startStep, peakToBeat := setupHandoff(t, detector, mode)
+
+				// Healthy C generates 1 -> 11 -> 21 -> 31 -> ... -> 101: must never false-stall
+				// and must keep rolloverArmed == false at 21 and 31 (and all values <= peakToBeat).
+				for i := range 11 {
+					elapsed := time.Duration((startStep+i)*10) * time.Second
+					tokens := uint64(1 + i*10)
+					stalled, dur := detector.Observe(OMLXActivitySnapshot{
+						ActiveRequests:       1,
+						GeneratingRequests:   1,
+						TotalGeneratedTokens: tokens,
+					}, now.Add(elapsed))
+					if stalled {
+						t.Fatalf("mode %s step %d (+%v, tokens=%d) false-stalled (dur=%v)", mode, i, elapsed, tokens, dur)
+					}
+					if i >= 1 && dur != 0 {
+						t.Fatalf("mode %s step %d (+%v, tokens=%d) dur = %v, want 0", mode, i, elapsed, tokens, dur)
+					}
+					if tokens <= peakToBeat && detector.rolloverArmed {
+						t.Fatalf("mode %s tokens=%d <= peak %d: rolloverArmed = true, want false", mode, tokens, peakToBeat)
+					}
+					if tokens <= peakToBeat && !detector.handoffRearmBlocked {
+						t.Fatalf("mode %s tokens=%d <= peak %d: handoffRearmBlocked = false, want true", mode, tokens, peakToBeat)
+					}
+				}
+
+				// Exceeding preRolloverTokens strictly clears handoffRearmBlocked and re-arms rollover.
+				exceedElapsed := time.Duration((startStep+11)*10) * time.Second
+				if stalled, dur := detector.Observe(OMLXActivitySnapshot{
+					ActiveRequests:       1,
+					GeneratingRequests:   1,
+					TotalGeneratedTokens: peakToBeat + 1,
+				}, now.Add(exceedElapsed)); stalled || dur != 0 {
+					t.Fatalf("mode %s exceeding peak (%d) = (%v, %v), want (false, 0)", mode, peakToBeat+1, stalled, dur)
+				}
+				if !detector.rolloverArmed || detector.handoffRearmBlocked {
+					t.Fatalf("mode %s after exceeding peak %d: rolloverArmed=%v handoffRearmBlocked=%v, want (true, false)",
+						mode, peakToBeat, detector.rolloverArmed, detector.handoffRearmBlocked)
+				}
+
+				// Full idle also clears handoffRearmBlocked cleanly.
+				idleDet := NewOMLXStallDetector(timeout)
+				idleStart, _ := setupHandoff(t, idleDet, mode)
+				for i, tok := range []uint64{1, 11, 21, 31} {
+					_, _ = idleDet.Observe(OMLXActivitySnapshot{
+						ActiveRequests: 1, GeneratingRequests: 1, TotalGeneratedTokens: tok,
+					}, now.Add(time.Duration((idleStart+i)*10)*time.Second))
+				}
+				if idleDet.rolloverArmed || !idleDet.handoffRearmBlocked {
+					t.Fatalf("mode %s before idle: rolloverArmed=%v handoffRearmBlocked=%v, want (false, true)",
+						mode, idleDet.rolloverArmed, idleDet.handoffRearmBlocked)
+				}
+				_, _ = idleDet.Observe(OMLXActivitySnapshot{ActiveRequests: 0}, now.Add(time.Duration((idleStart+4)*10)*time.Second))
+				if !idleDet.rolloverArmed || idleDet.handoffRearmBlocked {
+					t.Fatalf("mode %s after idle: rolloverArmed=%v handoffRearmBlocked=%v, want (true, false)",
+						mode, idleDet.rolloverArmed, idleDet.handoffRearmBlocked)
+				}
+			})
+
+			t.Run(fmt.Sprintf("id_less_1_11_21_31_replay_stalls_zero_rearms_4000s_%s_%s", mode, timeout), func(t *testing.T) {
+				t.Parallel()
+				detector := NewOMLXStallDetector(timeout)
+				startStep, _ := setupHandoff(t, detector, mode)
+
+				replayCycle := []uint64{1, 11, 21, 31}
+				rearms := 0
+				firstStall := time.Duration(-1)
+				for step := 0; step <= 400; step++ {
+					elapsed := time.Duration((startStep+step)*10) * time.Second
+					tokens := replayCycle[step%len(replayCycle)]
+					stalled, _ := detector.Observe(OMLXActivitySnapshot{
+						ActiveRequests:       1,
+						GeneratingRequests:   1,
+						TotalGeneratedTokens: tokens,
+					}, now.Add(elapsed))
+					if detector.rolloverArmed {
+						rearms++
+					}
+					if stalled && firstStall < 0 {
+						firstStall = elapsed
+					}
+					if firstStall >= 0 && !stalled {
+						t.Fatalf("mode %s replay step %d (+%v, tokens=%d) cleared stall after %v", mode, step, elapsed, tokens, firstStall)
+					}
+				}
+				if rearms != 0 {
+					t.Fatalf("mode %s ID-less 1,11,21,31 replay had %d rearms through 4000s, want 0", mode, rearms)
+				}
+				// Last genuine advance is at step 3 (tokens=31); stall must trigger exactly timeout later.
+				wantFirstStall := time.Duration((startStep+3)*10)*time.Second + timeout
+				if firstStall != wantFirstStall {
+					t.Fatalf("mode %s ID-less replay first stalled at %v, want %v", mode, firstStall, wantFirstStall)
+				}
+			})
+		}
+	}
+}
+
+func TestOMLXStallDetectorRotatingHeadIDDoesNotHideOffPageTailProgress(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 27, 11, 45, 0, 0, time.UTC)
+
+	buildRotatingHeadJSON := func(total, step int, headProcessed, tailProcessed int64) []byte {
+		items := make([]map[string]any, total)
+		items[0] = map[string]any{
+			"request_id": fmt.Sprintf("rot-%d", step),
+			"processed":  headProcessed,
+			"total":      8192,
+			"phase":      "prefill",
+		}
+		for i := 1; i < total; i++ {
+			proc := int64(100)
+			if i == total-1 {
+				proc = tailProcessed
+			}
+			items[i] = map[string]any{
+				"request_id": fmt.Sprintf("pf-%03d", i),
+				"processed":  proc,
+				"total":      8192,
+				"phase":      "prefill",
+			}
+		}
+		raw, err := json.Marshal(map[string]any{
+			"active_models": map[string]any{
+				"models": []map[string]any{{
+					"id":         "Qwen3.5-9B-MLX-4bit",
+					"prefilling": items,
+				}},
+			},
+		})
+		if err != nil {
+			t.Fatalf("marshal rotating-head JSON (n=%d): %v", total, err)
+		}
+		return raw
+	}
+
+	buildRotatingHeadDirect := func(total, step int, headProcessed, tailProcessed int64) OMLXActivitySnapshot {
+		entries := make([]OMLXPrefillEntry, total)
+		entries[0] = OMLXPrefillEntry{
+			RequestID: fmt.Sprintf("rot-%d", step),
+			Processed: headProcessed,
+			Total:     8192,
+			Phase:     "prefill",
+		}
+		for i := 1; i < total; i++ {
+			proc := int64(100)
+			if i == total-1 {
+				proc = tailProcessed
+			}
+			entries[i] = OMLXPrefillEntry{
+				RequestID: fmt.Sprintf("pf-%03d", i),
+				Processed: proc,
+				Total:     8192,
+				Phase:     "prefill",
+			}
+		}
+		return OMLXActivitySnapshot{
+			ActiveRequests:     total,
+			PrefillingRequests: total,
+			PrefillEntries:     entries,
+		}
+	}
+
+	for _, timeout := range []time.Duration{30 * time.Second, defaultOMLXStallTimeout} {
+		for _, count := range []int{65, 257} {
+			t.Run(fmt.Sprintf("json_rotating_head_advancing_tail_%d_%s", count, timeout), func(t *testing.T) {
+				t.Parallel()
+				detector := NewOMLXStallDetector(timeout)
+				var wantTailDigest uint64
+				var prevAllDigest uint64
+				for step := 0; step <= 12; step++ {
+					elapsed := time.Duration(step*10) * time.Second
+					ts := now.Add(elapsed)
+					act, err := decodeOMLXActivity(buildRotatingHeadJSON(count, step, 100, int64(100+step*256)), ts)
+					if err != nil {
+						t.Fatalf("step %d decode: %v", step, err)
+					}
+					if count > maxOMLXTrackedPrefillEntries {
+						if act.prefillOverflowCount != count-maxOMLXTrackedPrefillEntries {
+							t.Fatalf("step %d prefillOverflowCount = %d, want %d", step, act.prefillOverflowCount, count-maxOMLXTrackedPrefillEntries)
+						}
+						if step == 0 {
+							wantTailDigest = act.prefillOverflowSetDigest
+						} else {
+							if act.prefillOverflowSetDigest != wantTailDigest {
+								t.Fatalf("step %d overflow tail digest drifted on rotating head: got %x want %x",
+									step, act.prefillOverflowSetDigest, wantTailDigest)
+							}
+							if act.prefillAllSetDigest == prevAllDigest {
+								t.Fatalf("step %d expected prefillAllSetDigest to change on rotating head", step)
+							}
+						}
+						prevAllDigest = act.prefillAllSetDigest
+					}
+					cloned := cloneOMLXActivitySnapshot(&act)
+					stalled, dur := detector.Observe(*cloned, ts)
+					if stalled || dur != 0 {
+						t.Fatalf("step %d (+%v, n=%d) false-stalled: (%v, %v)", step, elapsed, count, stalled, dur)
+					}
+				}
+			})
+
+			t.Run(fmt.Sprintf("direct_rotating_head_advancing_tail_%d_%s", count, timeout), func(t *testing.T) {
+				t.Parallel()
+				detector := NewOMLXStallDetector(timeout)
+				for step := 0; step <= 12; step++ {
+					elapsed := time.Duration(step*10) * time.Second
+					snap := buildRotatingHeadDirect(count, step, 100, int64(100+step*256))
+					stalled, dur := detector.Observe(snap, now.Add(elapsed))
+					if stalled || dur != 0 {
+						t.Fatalf("direct step %d (+%v, n=%d) false-stalled: (%v, %v)", step, elapsed, count, stalled, dur)
+					}
+				}
+			})
+
+			t.Run(fmt.Sprintf("json_rotating_head_oscillating_tail_stalls_%d_%s", count, timeout), func(t *testing.T) {
+				t.Parallel()
+				detector := NewOMLXStallDetector(timeout)
+				osc := []int64{1000, 500}
+				firstStall := time.Duration(-1)
+				for step := 0; step <= 40; step++ {
+					elapsed := time.Duration(step*10) * time.Second
+					ts := now.Add(elapsed)
+					act, err := decodeOMLXActivity(buildRotatingHeadJSON(count, step, 100, osc[step%len(osc)]), ts)
+					if err != nil {
+						t.Fatalf("step %d decode: %v", step, err)
+					}
+					stalled, _ := detector.Observe(act, ts)
+					if stalled && firstStall < 0 {
+						firstStall = elapsed
+					}
+					if firstStall >= 0 && !stalled {
+						t.Fatalf("step %d (+%v, n=%d): oscillating tail with rotating head cleared stall after %v", step, elapsed, count, firstStall)
+					}
+				}
+				if firstStall != timeout {
+					t.Fatalf("oscillating tail n=%d with rotating head first stalled at %v, want %v", count, firstStall, timeout)
+				}
+			})
+
+			t.Run(fmt.Sprintf("direct_rotating_head_oscillating_tail_stalls_%d_%s", count, timeout), func(t *testing.T) {
+				t.Parallel()
+				detector := NewOMLXStallDetector(timeout)
+				osc := []int64{1000, 500}
+				firstStall := time.Duration(-1)
+				for step := 0; step <= 40; step++ {
+					elapsed := time.Duration(step*10) * time.Second
+					snap := buildRotatingHeadDirect(count, step, 100, osc[step%len(osc)])
+					stalled, _ := detector.Observe(snap, now.Add(elapsed))
+					if stalled && firstStall < 0 {
+						firstStall = elapsed
+					}
+					if firstStall >= 0 && !stalled {
+						t.Fatalf("direct step %d (+%v, n=%d): oscillating tail cleared stall after %v", step, elapsed, count, firstStall)
+					}
+				}
+				if firstStall != timeout {
+					t.Fatalf("direct oscillating tail n=%d first stalled at %v, want %v", count, firstStall, timeout)
+				}
+			})
+
+			t.Run(fmt.Sprintf("rotating_head_rising_fake_count_stuck_tail_stalls_%d_%s", count, timeout), func(t *testing.T) {
+				t.Parallel()
+				detector := NewOMLXStallDetector(timeout)
+				firstStall := time.Duration(-1)
+				for step := 0; step <= 12; step++ {
+					elapsed := time.Duration(step*10) * time.Second
+					ts := now.Add(elapsed)
+					act, err := decodeOMLXActivity(buildRotatingHeadJSON(count, step, int64((step+1)*500), 100), ts)
+					if err != nil {
+						t.Fatalf("step %d decode: %v", step, err)
+					}
+					stalled, _ := detector.Observe(act, ts)
+					if stalled && firstStall < 0 {
+						firstStall = elapsed
+					}
+					if firstStall >= 0 && !stalled {
+						t.Fatalf("step %d (+%v, n=%d): rotating fake head count cleared stall after %v", step, elapsed, count, firstStall)
+					}
+				}
+				if firstStall != timeout {
+					t.Fatalf("rotating fake head n=%d first stalled at %v, want %v", count, firstStall, timeout)
+				}
+			})
+		}
+	}
 }
