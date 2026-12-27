@@ -138,7 +138,7 @@ func applyPlatform(_ *exec.Cmd, policy Policy, opts ApplyOptions) (Applied, erro
 			if errors.Is(inspectErr, os.ErrNotExist) {
 				return nil
 			}
-			if (errors.Is(inspectErr, windows.ERROR_ACCESS_DENIED) || errors.Is(inspectErr, windows.ERROR_PRIVILEGE_NOT_HELD)) &&
+			if isTargetAccessDenied(inspectErr) &&
 				isAlreadyNonWritable(win32SealPath(clean), info.IsDir()) {
 				return nil
 			}
@@ -206,7 +206,7 @@ func applyPlatform(_ *exec.Cmd, policy Policy, opts ApplyOptions) (Applied, erro
 	for _, candidate := range candidates {
 		lease, skipped, err := sealReadOnlyPathLeaseFn(candidate.path)
 		if err != nil {
-			if (errors.Is(err, windows.ERROR_ACCESS_DENIED) || errors.Is(err, windows.ERROR_PRIVILEGE_NOT_HELD)) &&
+			if isTargetAccessDenied(err) &&
 				isAlreadyNonWritable(win32SealPath(candidate.path), candidate.isDir) {
 				continue
 			}
@@ -230,27 +230,24 @@ func applyPlatform(_ *exec.Cmd, policy Policy, opts ApplyOptions) (Applied, erro
 	pending := append([]windowsSealLease(nil), leases...)
 	cleanup := func() {
 		cleanupMu.Lock()
-		defer cleanupMu.Unlock()
-		if len(pending) == 0 {
+		toRelease := pending
+		pending = nil
+		cleanupMu.Unlock()
+		if len(toRelease) == 0 {
+			_ = RetryPendingUnlocks()
 			return
 		}
 		// Unlock every acquired lease shallowest-first; never let one failure
-		// skip remaining leases. Retain transiently failed leases for retry.
-		remaining := make([]windowsSealLease, 0, len(pending))
+		// skip remaining leases. Each lease is consumed at most once so a
+		// second Cleanup call can never decrement a concurrent operation's seal;
+		// transient restore failures are tracked in pendingRestore for retry.
 		var cleanupErrs []error
-		for i := len(pending) - 1; i >= 0; i-- {
-			lease := pending[i]
+		for i := len(toRelease) - 1; i >= 0; i-- {
+			lease := toRelease[i]
 			if err := releaseWindowsSealLeaseFn(lease); err != nil {
 				cleanupErrs = append(cleanupErrs, fmt.Errorf("unlock %s: %w", lease.path, err))
-				if !errors.Is(err, errSealIdentityMismatch) {
-					remaining = append(remaining, lease)
-				}
 			}
 		}
-		for l, r := 0, len(remaining)-1; l < r; l, r = l+1, r-1 {
-			remaining[l], remaining[r] = remaining[r], remaining[l]
-		}
-		pending = remaining
 		if len(cleanupErrs) > 0 && opts.Logger != nil {
 			opts.Logger.Warn("process.sandbox.windows_unlock_failed", "error", errors.Join(cleanupErrs...))
 		}

@@ -74,11 +74,50 @@ func captureExactDACL(t *testing.T, path string) testDACLSnapshot {
 	}
 }
 
+func extractDACLSection(sddl string) string {
+	depth := 0
+	start := -1
+	for i := 0; i < len(sddl); i++ {
+		switch sddl[i] {
+		case '(':
+			depth++
+		case ')':
+			if depth > 0 {
+				depth--
+			}
+		default:
+			if depth != 0 || i+1 >= len(sddl) || sddl[i+1] != ':' {
+				continue
+			}
+			if start < 0 && sddl[i] == 'D' {
+				start = i
+			} else if start >= 0 && sddl[i] == 'S' {
+				return sddl[start:i]
+			}
+		}
+	}
+	if start >= 0 {
+		return sddl[start:]
+	}
+	return sddl
+}
+
 func canonicalSDDLForCompare(sddl string, isDir bool) string {
-	// SetSecurityInfo always sets SE_DACL_AUTO_INHERITED ("AI") on written DACLs
-	// and strips container-only OI/CI flags from non-directory files.
-	sddl = strings.Replace(sddl, "D:PAI", "D:P", 1)
-	sddl = strings.Replace(sddl, "D:AI", "D:", 1)
+	// Strip optional O:/G:/S: sections because GetNamedSecurityInfo(...,
+	// DACL_SECURITY_INFORMATION) on Windows Server 2025 may include O:/G:
+	// prefixes before the first SetSecurityInfo write. Also strip the
+	// SE_DACL_AUTO_INHERITED ("AI") header flag while strictly preserving "P"
+	// (SE_DACL_PROTECTED) and every ACE entry.
+	sddl = extractDACLSection(sddl)
+	if strings.HasPrefix(sddl, "D:") {
+		rest := sddl[2:]
+		flagsEnd := strings.IndexByte(rest, '(')
+		if flagsEnd < 0 {
+			flagsEnd = len(rest)
+		}
+		flags := strings.ReplaceAll(rest[:flagsEnd], "AI", "")
+		sddl = "D:" + flags + rest[flagsEnd:]
+	}
 	if !isDir {
 		sddl = strings.ReplaceAll(sddl, ";OICI;", ";;")
 	}
@@ -152,6 +191,61 @@ func formatHexMask(mask uint32) string {
 		mask >>= 4
 	}
 	return string(out[:])
+}
+
+func applyWindowsSDDL(apiPath, sddl string, protectFlag windows.SECURITY_INFORMATION) error {
+	sd, err := windows.SecurityDescriptorFromString(sddl)
+	if err != nil {
+		return err
+	}
+	dacl, _, err := sd.DACL()
+	if err != nil {
+		return err
+	}
+	if dacl == nil {
+		return errors.New("security descriptor has no DACL")
+	}
+	return windows.SetNamedSecurityInfo(
+		apiPath,
+		windows.SE_FILE_OBJECT,
+		windows.DACL_SECURITY_INFORMATION|protectFlag,
+		nil,
+		nil,
+		dacl,
+		nil,
+	)
+}
+
+func lookupWindowsFileIdentity(rawPath string) (windowsFileIdentity, bool) {
+	apiPath := win32SealPath(rawPath)
+	name, err := windows.UTF16PtrFromString(apiPath)
+	if err != nil {
+		return windowsFileIdentity{}, false
+	}
+	handle, err := windows.CreateFile(
+		name,
+		0,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil,
+		windows.OPEN_EXISTING,
+		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT,
+		0,
+	)
+	if err != nil {
+		return windowsFileIdentity{}, false
+	}
+	defer func() { _ = windows.CloseHandle(handle) }()
+
+	id, valid, _, err := fileIdentityFromHandle(handle)
+	if err != nil || !valid {
+		return windowsFileIdentity{}, false
+	}
+	return id, true
+}
+
+func resolveWindowsSealKey(clean, apiPath string) windowsSealKey {
+	fileID, hasFileID := lookupWindowsFileIdentity(apiPath)
+	return makeWindowsSealKey(clean, fileID, hasFileID)
 }
 
 func restoreTestFullControl(path, sidStr string, isDir bool) error {
@@ -461,8 +555,14 @@ func TestWindowsSandboxPathNormalizationUNCAndDepthOrdering(t *testing.T) {
 	if got := normalizeWindowsSealPath(`\\?\UNC\Server01\ShareA\Dir\File.txt`); got != `\\server01\sharea\dir\file.txt` {
 		t.Fatalf("normalizeWindowsSealPath(UNC) = %q, want %q", got, `\\server01\sharea\dir\file.txt`)
 	}
+	if got := normalizeWindowsSealPath(`//?/UNC/Server01/ShareA/Dir/File.txt`); got != `\\server01\sharea\dir\file.txt` {
+		t.Fatalf("normalizeWindowsSealPath(slash UNC) = %q, want %q", got, `\\server01\sharea\dir\file.txt`)
+	}
 	if got := normalizeWindowsSealPath(`\\?\C:\A\B`); got != `c:\a\b` {
 		t.Fatalf("normalizeWindowsSealPath(drive extended) = %q, want %q", got, `c:\a\b`)
+	}
+	if got := normalizeWindowsSealPath(`//?/C:/A/B`); got != `c:\a\b` {
+		t.Fatalf("normalizeWindowsSealPath(slash drive extended) = %q, want %q", got, `c:\a\b`)
 	}
 	longUNC := `\\server01\share\` + strings.Repeat("segment\\", 35) + "leaf.txt"
 	if got := win32SealPath(longUNC); !strings.HasPrefix(got, `\\?\UNC\server01\share\`) {
@@ -510,4 +610,111 @@ func TestWindowsSandboxPathNormalizationUNCAndDepthOrdering(t *testing.T) {
 	applied.Cleanup()
 	assertExactDACLEqual(t, "parentDir after extended-prefix Apply", origParent, captureExactDACL(t, parentDir))
 	assertExactDACLEqual(t, "childFile after extended-prefix Apply", origChild, captureExactDACL(t, childFile))
+}
+
+func TestWindowsCanonicalSDDLComparisonServer2025Normalization(t *testing.T) {
+	before := "O:LAG:S-1-5-21-1-2-3-513D:(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)(A;OICIID;FA;;;LA)"
+	after := "D:AI(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)(A;OICIID;FA;;;LA)"
+	if canonicalSDDLForCompare(before, true) != canonicalSDDLForCompare(after, true) {
+		t.Fatalf("expected Server 2025 O:/G: + D:AI normalization to match:\n  before=%s\n  after=%s",
+			canonicalSDDLForCompare(before, true), canonicalSDDLForCompare(after, true))
+	}
+	protected := "D:P(A;OICI;FA;;;SY)"
+	unprotected := "D:AI(A;OICI;FA;;;SY)"
+	if canonicalSDDLForCompare(protected, true) == canonicalSDDLForCompare(unprotected, true) {
+		t.Fatal("canonicalSDDLForCompare must never equate protected D:P with unprotected D:AI")
+	}
+	if canonicalSDDLForCompare("O:LAD:P(A;;FA;;;SY)S:(AU;SAFA;FA;;;WD)", false) != "D:P(A;;FA;;;SY)" {
+		t.Fatalf("unexpected DACL extraction with SACL: %s", canonicalSDDLForCompare("O:LAD:P(A;;FA;;;SY)S:(AU;SAFA;FA;;;WD)", false))
+	}
+}
+
+func TestWindowsBuildReadOnlySealedSDDLPreservesExplicitAllowBeforeInheritedDenyOrder(t *testing.T) {
+	sid, err := privatefs.CurrentSID()
+	if err != nil {
+		t.Fatalf("CurrentSID: %v", err)
+	}
+	sidStr := sid.String()
+	// Windows canonical order places explicit ALLOW ACEs before inherited DENY
+	// ACEs. buildReadOnlySealedSDDL must preserve that exact relative order so
+	// an inherited deny is never promoted ahead of an explicit allow.
+	inSDDL := "D:(A;;FA;;;" + sidStr + ")(D;ID;FRFX;;;" + sidStr + ")(A;ID;FA;;;SY)"
+	sd, err := windows.SecurityDescriptorFromString(inSDDL)
+	if err != nil {
+		t.Fatalf("SecurityDescriptorFromString: %v", err)
+	}
+	dacl, _, err := sd.DACL()
+	if err != nil || dacl == nil {
+		t.Fatalf("sd.DACL: dacl=%v err=%v", dacl, err)
+	}
+	sealedSDDL, err := buildReadOnlySealedSDDL(dacl, false)
+	if err != nil {
+		t.Fatalf("buildReadOnlySealedSDDL: %v", err)
+	}
+	allowIdx := strings.Index(sealedSDDL, "(A;;0x"+formatHexMask(windowsReadExecuteMask)+";;;"+sidStr+")")
+	denyIdx := strings.Index(sealedSDDL, "(D;;0x")
+	if allowIdx < 0 || denyIdx < 0 || allowIdx > denyIdx {
+		t.Fatalf("expected explicit allow before inherited deny in sealed SDDL, got %s", sealedSDDL)
+	}
+}
+
+func TestWindowsSandboxSecondCleanupDoesNotUnlockConcurrentSeal(t *testing.T) {
+	origBackoffs := restoreRetryBackoffs
+	origSchedule := windowsPendingRetrySchedule
+	restoreRetryBackoffs = nil
+	windowsPendingRetrySchedule = nil
+	t.Cleanup(func() {
+		restoreRetryBackoffs = origBackoffs
+		windowsPendingRetrySchedule = origSchedule
+	})
+
+	root := t.TempDir()
+	target := filepath.Join(root, "shared.txt")
+	if err := os.WriteFile(target, []byte("initial"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	origDACL := captureExactDACL(t, target)
+
+	appliedA, err := Apply(exec.Command("cmd.exe", "/c", "exit", "0"), Policy{
+		ReadOnlyPaths: []string{target},
+	}, ApplyOptions{RequireEnforcement: true})
+	if err != nil {
+		t.Fatalf("Apply A: %v", err)
+	}
+
+	failRestore := true
+	origRestoreFn := restoreWindowsDACLHandleFn
+	restoreWindowsDACLHandleFn = func(handle windows.Handle, cleanPath, origSDDL string, wasProtected bool) error {
+		if failRestore && strings.EqualFold(cleanPath, filepath.Clean(target)) {
+			return errors.New("transient restore failure")
+		}
+		return origRestoreFn(handle, cleanPath, origSDDL, wasProtected)
+	}
+	t.Cleanup(func() { restoreWindowsDACLHandleFn = origRestoreFn })
+
+	// Operation A fails to restore transiently -> refCount=0, pendingRestore=true.
+	appliedA.Cleanup()
+
+	// Concurrent Operation B seals the same target -> refCount=1, pendingRestore=false.
+	failRestore = false
+	appliedB, err := Apply(exec.Command("cmd.exe", "/c", "exit", "0"), Policy{
+		ReadOnlyPaths: []string{target},
+	}, ApplyOptions{RequireEnforcement: true})
+	if err != nil {
+		t.Fatalf("Apply B: %v", err)
+	}
+
+	// Second Cleanup call on Operation A must NOT consume Operation B's live lease!
+	appliedA.Cleanup()
+	if writeErr := os.WriteFile(target, []byte("tampered"), 0o600); writeErr == nil {
+		appliedB.Cleanup()
+		t.Fatal("second Cleanup on Operation A unlocked Operation B's active seal")
+	}
+
+	// Operation B's Cleanup restores the exact original DACL.
+	appliedB.Cleanup()
+	assertExactDACLEqual(t, "target restored after Operation B cleanup", origDACL, captureExactDACL(t, target))
+	if err := os.WriteFile(target, []byte("writable"), 0o600); err != nil {
+		t.Fatalf("expected target writable after Operation B cleanup: %v", err)
+	}
 }

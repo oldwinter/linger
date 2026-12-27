@@ -89,6 +89,7 @@ type windowsTestACE struct {
 }
 
 type windowsTestDACL struct {
+	IsDir     bool
 	Protected bool
 	SDDL      string
 	ACEs      []windowsTestACE
@@ -96,6 +97,10 @@ type windowsTestDACL struct {
 
 func captureWindowsDACL(t *testing.T, path string) windowsTestDACL {
 	t.Helper()
+	info, err := os.Lstat(path)
+	if err != nil {
+		t.Fatalf("Lstat(%s): %v", path, err)
+	}
 	sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
 	if err != nil {
 		t.Fatalf("GetNamedSecurityInfo(%s): %v", path, err)
@@ -126,21 +131,76 @@ func captureWindowsDACL(t *testing.T, path string) windowsTestDACL {
 		}
 	}
 	return windowsTestDACL{
+		IsDir:     info.IsDir(),
 		Protected: control&windows.SE_DACL_PROTECTED != 0,
 		SDDL:      sd.String(),
 		ACEs:      aces,
 	}
 }
 
-func canonicalWindowsSDDL(sddl string) string {
-	sddl = strings.Replace(sddl, "D:PAI", "D:P", 1)
-	sddl = strings.Replace(sddl, "D:AI", "D:", 1)
+func extractWindowsDACLSection(sddl string) string {
+	depth := 0
+	start := -1
+	for i := 0; i < len(sddl); i++ {
+		switch sddl[i] {
+		case '(':
+			depth++
+		case ')':
+			if depth > 0 {
+				depth--
+			}
+		default:
+			if depth != 0 || i+1 >= len(sddl) || sddl[i+1] != ':' {
+				continue
+			}
+			if start < 0 && sddl[i] == 'D' {
+				start = i
+			} else if start >= 0 && sddl[i] == 'S' {
+				return sddl[start:i]
+			}
+		}
+	}
+	if start >= 0 {
+		return sddl[start:]
+	}
 	return sddl
+}
+
+func canonicalWindowsSDDL(sddl string, isDir bool) string {
+	sddl = extractWindowsDACLSection(sddl)
+	if strings.HasPrefix(sddl, "D:") {
+		rest := sddl[2:]
+		flagsEnd := strings.IndexByte(rest, '(')
+		if flagsEnd < 0 {
+			flagsEnd = len(rest)
+		}
+		flags := strings.ReplaceAll(rest[:flagsEnd], "AI", "")
+		sddl = "D:" + flags + rest[flagsEnd:]
+	}
+	if !isDir {
+		sddl = strings.ReplaceAll(sddl, ";OICI;", ";;")
+	}
+	return sddl
+}
+
+func normalizeWindowsTestACEs(aces []windowsTestACE, isDir bool) []windowsTestACE {
+	out := make([]windowsTestACE, len(aces))
+	copy(out, aces)
+	if !isDir {
+		for i := range out {
+			out[i].AceFlags &^= windows.OBJECT_INHERIT_ACE | windows.CONTAINER_INHERIT_ACE
+		}
+	}
+	return out
 }
 
 func assertWindowsDACLEqual(t *testing.T, label string, want, got windowsTestDACL) {
 	t.Helper()
-	if got.Protected != want.Protected || canonicalWindowsSDDL(got.SDDL) != canonicalWindowsSDDL(want.SDDL) || !slices.Equal(got.ACEs, want.ACEs) {
+	wantACEs := normalizeWindowsTestACEs(want.ACEs, want.IsDir)
+	gotACEs := normalizeWindowsTestACEs(got.ACEs, got.IsDir)
+	if got.Protected != want.Protected ||
+		canonicalWindowsSDDL(got.SDDL, got.IsDir) != canonicalWindowsSDDL(want.SDDL, want.IsDir) ||
+		!slices.Equal(gotACEs, wantACEs) {
 		t.Fatalf("%s DACL mismatch:\n  want: protected=%v sddl=%s aces=%+v\n  got:  protected=%v sddl=%s aces=%+v",
 			label, want.Protected, want.SDDL, want.ACEs, got.Protected, got.SDDL, got.ACEs)
 	}

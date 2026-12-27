@@ -40,6 +40,7 @@ var (
 	errNoAllowACEs                = errors.New("windows DACL has no allow ACEs; refusing to grant access")
 	errSealIdentityMismatch       = errors.New("windows file identity changed since seal; refusing to overwrite ACL")
 	errUnsafeAncestorReparsePoint = errors.New("ancestor directory is a reparse point; refusing to follow redirection")
+	errUnsafeTargetReparsePoint   = errors.New("target is a name-surrogate reparse point; refusing to follow redirection")
 )
 
 type fileAttributeTagInfo struct {
@@ -63,14 +64,15 @@ type windowsSealKey struct {
 }
 
 type pinnedWindowsTarget struct {
-	handle    windows.Handle
-	cleanPath string
-	apiPath   string
-	isDir     bool
-	fileID    windowsFileIdentity
-	hasFileID bool
-	skip      bool
-	release   func()
+	handle          windows.Handle
+	cleanPath       string
+	apiPath         string
+	isDir           bool
+	fileID          windowsFileIdentity
+	hasFileID       bool
+	isNameSurrogate bool
+	isAppExecLink   bool
+	release         func()
 }
 
 func (p *pinnedWindowsTarget) Close() {
@@ -91,17 +93,28 @@ func isValidWindowsFileIdentity(id windowsFileIdentity) bool {
 	return id.volumeSerial != 0 || id.fileIndexHigh != 0 || id.fileIndexLow != 0
 }
 
-func isSkipWindowsReparseTag(reparseTag uint32) bool {
-	return reparseTag&reparseTagNameSurrogateBit != 0 || reparseTag == ioReparseTagAppExecLink
+func isNameSurrogateReparseTag(reparseTag uint32) bool {
+	return reparseTag&reparseTagNameSurrogateBit != 0
 }
 
-func isInheritableOICI(aceFlags uint8) bool {
-	return aceFlags&windows.OBJECT_INHERIT_ACE != 0 &&
-		aceFlags&windows.CONTAINER_INHERIT_ACE != 0 &&
-		aceFlags&windows.NO_PROPAGATE_INHERIT_ACE == 0
+func isAppExecLinkReparseTag(reparseTag uint32) bool {
+	return reparseTag == ioReparseTagAppExecLink
+}
+
+func isTargetAccessDenied(err error) bool {
+	if errors.Is(err, errUnsafeAncestorReparsePoint) || errors.Is(err, errUnsafeTargetReparsePoint) {
+		return false
+	}
+	var pathErr *os.PathError
+	if !errors.As(err, &pathErr) || pathErr.Op != "open target" {
+		return false
+	}
+	return errors.Is(pathErr.Err, windows.ERROR_ACCESS_DENIED) ||
+		errors.Is(pathErr.Err, windows.ERROR_PRIVILEGE_NOT_HELD)
 }
 
 func stripWin32DevicePrefix(path string) string {
+	path = strings.ReplaceAll(path, "/", `\`)
 	if len(path) >= 8 && strings.EqualFold(path[:8], `\\?\UNC\`) {
 		return `\\` + path[8:]
 	}
@@ -168,11 +181,11 @@ func makeWindowsSealKey(clean string, fileID windowsFileIdentity, hasFileID bool
 }
 
 // pinWindowsParents opens every ancestor directory of cleanPath from root down
-// without FILE_SHARE_DELETE and rejects any ancestor carrying a name-surrogate
+// without FILE_SHARE_DELETE, rejects any ancestor carrying a name-surrogate
 // or AppExecLink reparse point (including mklink /J junctions and directory
-// symlinks) so an untrusted process cannot redirect DACL mutations outside the
-// intended directory tree.
-func pinWindowsParents(cleanPath string) (func(), error) {
+// symlinks), and returns the immediate parent handle alongside the release
+// callback so callers can re-verify the immediate parent after opening target.
+func pinWindowsParents(cleanPath string) (windows.Handle, func(), error) {
 	parent := filepath.Dir(cleanPath)
 	var ancestors []string
 	for {
@@ -189,12 +202,13 @@ func pinWindowsParents(cleanPath string) (func(), error) {
 			_ = windows.CloseHandle(handles[i])
 		}
 	}
+	var immediateParent windows.Handle
 	for i := len(ancestors) - 1; i >= 0; i-- {
 		ancestor := ancestors[i]
 		name, err := windows.UTF16PtrFromString(win32SealPath(ancestor))
 		if err != nil {
 			release()
-			return nil, err
+			return 0, nil, err
 		}
 		handle, err := windows.CreateFile(
 			name,
@@ -207,28 +221,36 @@ func pinWindowsParents(cleanPath string) (func(), error) {
 		)
 		if err != nil {
 			release()
-			return nil, &os.PathError{Op: "open ancestor", Path: ancestor, Err: err}
+			return 0, nil, &os.PathError{Op: "open ancestor", Path: ancestor, Err: err}
 		}
 		handles = append(handles, handle)
 
-		var info windows.ByHandleFileInformation
-		if err := windows.GetFileInformationByHandle(handle, &info); err != nil {
+		if err := verifyPinnedAncestorHandle(handle, ancestor); err != nil {
 			release()
-			return nil, err
+			return 0, nil, err
 		}
-		if info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
-			release()
-			return nil, fmt.Errorf("%w (%s)", errUnsafeAncestorReparsePoint, ancestor)
-		}
-		if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-			tag, tagErr := queryHandleReparseTag(handle)
-			if tagErr != nil || isSkipWindowsReparseTag(tag) {
-				release()
-				return nil, fmt.Errorf("%w (%s)", errUnsafeAncestorReparsePoint, ancestor)
-			}
+		if i == 0 {
+			immediateParent = handle
 		}
 	}
-	return release, nil
+	return immediateParent, release, nil
+}
+
+func verifyPinnedAncestorHandle(handle windows.Handle, ancestor string) error {
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(handle, &info); err != nil {
+		return err
+	}
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
+		return fmt.Errorf("%w (%s)", errUnsafeAncestorReparsePoint, ancestor)
+	}
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		tag, tagErr := queryHandleReparseTag(handle)
+		if tagErr != nil || isNameSurrogateReparseTag(tag) || isAppExecLinkReparseTag(tag) {
+			return fmt.Errorf("%w (%s)", errUnsafeAncestorReparsePoint, ancestor)
+		}
+	}
+	return nil
 }
 
 func queryHandleReparseTag(handle windows.Handle) (uint32, error) {
@@ -269,7 +291,7 @@ func openPinnedWindowsTarget(rawPath string, access uint32) (*pinnedWindowsTarge
 	if err != nil {
 		return nil, err
 	}
-	releaseParents, err := pinWindowsParents(clean)
+	immediateParent, releaseParents, err := pinWindowsParents(clean)
 	if err != nil {
 		return nil, err
 	}
@@ -300,6 +322,15 @@ func openPinnedWindowsTarget(rawPath string, access uint32) (*pinnedWindowsTarge
 		release:   releaseParents,
 	}
 
+	// Re-verify the pinned immediate parent after opening target to rule out
+	// any reparse-point conversion raced during CreateFile.
+	if immediateParent != 0 {
+		if err := verifyPinnedAncestorHandle(immediateParent, filepath.Dir(clean)); err != nil {
+			target.Close()
+			return nil, err
+		}
+	}
+
 	var tagInfo fileAttributeTagInfo
 	if err := windows.GetFileInformationByHandleEx(
 		handle,
@@ -310,9 +341,15 @@ func openPinnedWindowsTarget(rawPath string, access uint32) (*pinnedWindowsTarge
 		target.Close()
 		return nil, err
 	}
-	if tagInfo.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 && isSkipWindowsReparseTag(tagInfo.ReparseTag) {
-		target.skip = true
-		return target, nil
+	if tagInfo.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		if isNameSurrogateReparseTag(tagInfo.ReparseTag) {
+			target.isNameSurrogate = true
+			return target, nil
+		}
+		if isAppExecLinkReparseTag(tagInfo.ReparseTag) {
+			target.isAppExecLink = true
+			return target, nil
+		}
 	}
 
 	fileID, validID, isDir, err := fileIdentityFromHandle(handle)
@@ -332,42 +369,13 @@ func inspectPinnedCandidate(cleanPath string) (windowsSealKey, bool, error) {
 		return windowsSealKey{}, false, err
 	}
 	defer target.Close()
-	if target.skip {
+	if target.isNameSurrogate {
+		return windowsSealKey{}, false, fmt.Errorf("%w (%s)", errUnsafeTargetReparsePoint, target.cleanPath)
+	}
+	if target.isAppExecLink {
 		return windowsSealKey{}, true, nil
 	}
 	return makeWindowsSealKey(target.cleanPath, target.fileID, target.hasFileID), false, nil
-}
-
-func lookupWindowsFileIdentity(rawPath string) (windowsFileIdentity, bool) {
-	apiPath := win32SealPath(rawPath)
-	name, err := windows.UTF16PtrFromString(apiPath)
-	if err != nil {
-		return windowsFileIdentity{}, false
-	}
-	handle, err := windows.CreateFile(
-		name,
-		0,
-		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
-		nil,
-		windows.OPEN_EXISTING,
-		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT,
-		0,
-	)
-	if err != nil {
-		return windowsFileIdentity{}, false
-	}
-	defer func() { _ = windows.CloseHandle(handle) }()
-
-	id, valid, _, err := fileIdentityFromHandle(handle)
-	if err != nil || !valid {
-		return windowsFileIdentity{}, false
-	}
-	return id, true
-}
-
-func resolveWindowsSealKey(clean, apiPath string) windowsSealKey {
-	fileID, hasFileID := lookupWindowsFileIdentity(apiPath)
-	return makeWindowsSealKey(clean, fileID, hasFileID)
 }
 
 type protectedDescendant struct {
@@ -377,72 +385,152 @@ type protectedDescendant struct {
 	isDir    bool
 }
 
-// collectProtectedDescendants walks dirPath without following name-surrogate
-// reparse points (symlinks or junctions) and collects any descendant file or
-// directory whose DACL is protected (SE_DACL_PROTECTED, such as privatefs
-// files) or carries an explicit non-SYSTEM write ACE, or sits beneath a
-// directory ACE with NO_PROPAGATE_INHERIT_ACE. Those descendants would
-// otherwise bypass NTFS inheritance from a sealed parent directory.
+// collectProtectedDescendants walks dirPath with O(N) handle opens: it pins
+// dirPath's ancestors once at entry and holds only the active directory handle
+// per recursion level (without FILE_SHARE_DELETE), skipping name-surrogate
+// reparse points and AppExecLink entries. It collects any descendant whose
+// DACL is protected (SE_DACL_PROTECTED, such as privatefs files), carries an
+// explicit non-SYSTEM write or non-standard ACE, or sits beneath a directory
+// lacking propagating OI|CI ACEs (e.g. NO_PROPAGATE_INHERIT_ACE).
 func collectProtectedDescendants(dirPath string) ([]protectedDescendant, error) {
+	cleanRoot, err := canonicalCleanWindowsPath(dirPath)
+	if err != nil {
+		return nil, err
+	}
+	rootParent, releaseRootParents, err := pinWindowsParents(cleanRoot)
+	if err != nil {
+		return nil, err
+	}
+	defer releaseRootParents()
+
+	rootHandle, rootInfo, rootSkip, err := openChildHandleUnderPinnedParent(cleanRoot, rootParent, filepath.Dir(cleanRoot), windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES)
+	if err != nil {
+		if isWindowsNotFoundError(err) {
+			return nil, nil
+		}
+		if isTargetAccessDenied(err) && isAlreadyNonWritable(win32SealPath(cleanRoot), true) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	defer func() { _ = windows.CloseHandle(rootHandle) }()
+	if rootSkip || !rootInfo.isDir {
+		return nil, nil
+	}
+	_, rootHasNP, err := inspectHandleNeedsExplicitSeal(rootHandle, true)
+	if err != nil {
+		return nil, err
+	}
+
 	var out []protectedDescendant
-	var walk func(currentDir string, forceSealChildren bool) error
-	walk = func(currentDir string, forceSealChildren bool) error {
+	var walk func(currentDir string, parentHandle windows.Handle, forceSealChildren bool) error
+	walk = func(currentDir string, parentHandle windows.Handle, forceSealChildren bool) error {
 		entries, err := os.ReadDir(currentDir)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
-				return nil
-			}
-			if (errors.Is(err, windows.ERROR_ACCESS_DENIED) || errors.Is(err, windows.ERROR_PRIVILEGE_NOT_HELD)) &&
-				isAlreadyNonWritable(win32SealPath(currentDir), true) {
 				return nil
 			}
 			return err
 		}
 		for _, entry := range entries {
 			childPath := filepath.Join(currentDir, entry.Name())
-			target, err := openPinnedWindowsTarget(childPath, windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES)
-			if err != nil {
-				if errors.Is(err, os.ErrNotExist) {
+			childHandle, childInfo, skip, openErr := openChildHandleUnderPinnedParent(childPath, parentHandle, currentDir, windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES)
+			if openErr != nil {
+				if isWindowsNotFoundError(openErr) {
 					continue
 				}
-				if (errors.Is(err, windows.ERROR_ACCESS_DENIED) || errors.Is(err, windows.ERROR_PRIVILEGE_NOT_HELD)) &&
-					isAlreadyNonWritable(win32SealPath(childPath), entry.IsDir()) {
+				if isTargetAccessDenied(openErr) && isAlreadyNonWritable(win32SealPath(childPath), entry.IsDir()) {
 					continue
 				}
-				return err
+				return openErr
 			}
-			if target.skip {
-				target.Close()
+			if skip {
+				_ = windows.CloseHandle(childHandle)
 				continue
 			}
-			needsSeal, hasNoPropagateDirACE, inspectErr := inspectHandleNeedsExplicitSeal(target.handle, target.isDir)
-			key := makeWindowsSealKey(target.cleanPath, target.fileID, target.hasFileID)
-			isDir := target.isDir
-			cleanChild := target.cleanPath
-			target.Close()
+			needsSeal, hasNoPropagateDirACE, inspectErr := inspectHandleNeedsExplicitSeal(childHandle, childInfo.isDir)
 			if inspectErr != nil {
+				_ = windows.CloseHandle(childHandle)
 				return inspectErr
 			}
 			if forceSealChildren || needsSeal {
 				out = append(out, protectedDescendant{
-					key:      key,
-					path:     cleanChild,
-					normPath: normalizeWindowsSealPath(cleanChild),
-					isDir:    isDir,
+					key:      makeWindowsSealKey(childPath, childInfo.fileID, childInfo.hasFileID),
+					path:     childPath,
+					normPath: normalizeWindowsSealPath(childPath),
+					isDir:    childInfo.isDir,
 				})
 			}
-			if isDir {
-				if err := walk(cleanChild, forceSealChildren || hasNoPropagateDirACE); err != nil {
-					return err
+			if childInfo.isDir {
+				walkErr := walk(childPath, childHandle, forceSealChildren || hasNoPropagateDirACE)
+				_ = windows.CloseHandle(childHandle)
+				if walkErr != nil {
+					return walkErr
 				}
+			} else {
+				_ = windows.CloseHandle(childHandle)
 			}
 		}
 		return nil
 	}
-	if err := walk(dirPath, false); err != nil {
+	if err := walk(cleanRoot, rootHandle, rootHasNP); err != nil {
 		return nil, err
 	}
 	return out, nil
+}
+
+type childHandleInfo struct {
+	fileID    windowsFileIdentity
+	hasFileID bool
+	isDir     bool
+}
+
+func openChildHandleUnderPinnedParent(childPath string, parentHandle windows.Handle, parentPath string, access uint32) (windows.Handle, childHandleInfo, bool, error) {
+	name, err := windows.UTF16PtrFromString(win32SealPath(childPath))
+	if err != nil {
+		return 0, childHandleInfo{}, false, err
+	}
+	// Omit FILE_SHARE_DELETE so any opened directory handle pins the directory
+	// in place while its children are walked.
+	handle, err := windows.CreateFile(
+		name,
+		access,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE,
+		nil,
+		windows.OPEN_EXISTING,
+		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT,
+		0,
+	)
+	if err != nil {
+		return 0, childHandleInfo{}, false, &os.PathError{Op: "open target", Path: childPath, Err: err}
+	}
+	if parentHandle != 0 {
+		if err := verifyPinnedAncestorHandle(parentHandle, parentPath); err != nil {
+			_ = windows.CloseHandle(handle)
+			return 0, childHandleInfo{}, false, err
+		}
+	}
+	var tagInfo fileAttributeTagInfo
+	if err := windows.GetFileInformationByHandleEx(
+		handle,
+		windows.FileAttributeTagInfo,
+		(*byte)(unsafe.Pointer(&tagInfo)), //nolint:gosec // Win32 GetFileInformationByHandleEx writes fixed-size FILE_ATTRIBUTE_TAG_INFO
+		uint32(unsafe.Sizeof(tagInfo)),
+	); err != nil {
+		_ = windows.CloseHandle(handle)
+		return 0, childHandleInfo{}, false, err
+	}
+	if tagInfo.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		if isNameSurrogateReparseTag(tagInfo.ReparseTag) || isAppExecLinkReparseTag(tagInfo.ReparseTag) {
+			return handle, childHandleInfo{}, true, nil
+		}
+	}
+	fileID, validID, isDir, err := fileIdentityFromHandle(handle)
+	if err != nil {
+		_ = windows.CloseHandle(handle)
+		return 0, childHandleInfo{}, false, err
+	}
+	return handle, childHandleInfo{fileID: fileID, hasFileID: validID, isDir: isDir}, false, nil
 }
 
 func inspectHandleNeedsExplicitSeal(handle windows.Handle, isDir bool) (needsSeal bool, hasNoPropagateDirACE bool, err error) {
@@ -467,16 +555,32 @@ func inspectHandleNeedsExplicitSeal(handle windows.Handle, isDir bool) (needsSea
 	if dacl == nil {
 		return true, false, nil
 	}
+	sawPropagatingOICI := false
 	for i := uint32(0); i < uint32(dacl.AceCount); i++ {
 		var ace *windows.ACCESS_ALLOWED_ACE
 		if err := windows.GetAce(dacl, i, &ace); err != nil {
 			return false, false, err
 		}
-		if ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE {
+		if ace.Header.AceType == windows.ACCESS_DENIED_ACE_TYPE {
 			continue
 		}
-		if isDir && ace.Header.AceFlags&windows.NO_PROPAGATE_INHERIT_ACE != 0 {
-			hasNoPropagateDirACE = true
+		if ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE {
+			// Explicit non-standard ACEs (e.g. callback/object ACEs) must not
+			// be silently bypassed; mark needsSeal so buildReadOnlySealedSDDL
+			// enforces fail-closed rejection.
+			if ace.Header.AceFlags&windows.INHERITED_ACE == 0 {
+				needsSeal = true
+			}
+			continue
+		}
+		if isDir {
+			if ace.Header.AceFlags&windows.NO_PROPAGATE_INHERIT_ACE != 0 {
+				hasNoPropagateDirACE = true
+			}
+			if ace.Header.AceFlags&(windows.OBJECT_INHERIT_ACE|windows.CONTAINER_INHERIT_ACE) == (windows.OBJECT_INHERIT_ACE|windows.CONTAINER_INHERIT_ACE) &&
+				ace.Header.AceFlags&windows.NO_PROPAGATE_INHERIT_ACE == 0 {
+				sawPropagatingOICI = true
+			}
 		}
 		if ace.Header.AceFlags&windows.INHERITED_ACE != 0 {
 			continue
@@ -489,6 +593,9 @@ func inspectHandleNeedsExplicitSeal(handle windows.Handle, isDir bool) (needsSea
 		if expanded&^windowsReadExecuteMask != 0 {
 			needsSeal = true
 		}
+	}
+	if isDir && !sawPropagatingOICI {
+		hasNoPropagateDirACE = true
 	}
 	return needsSeal, hasNoPropagateDirACE, nil
 }
@@ -562,10 +669,13 @@ func buildUnprotectedRestoreSDDL(dacl *windows.ACL, isDir bool) (string, error) 
 	return b.String(), nil
 }
 
-// buildReadOnlySealedSDDL monotonically attenuates origDACL by whitelisting
-// only read/execute rights on every non-SYSTEM allow ACE while preserving
-// existing deny ACEs and inheritance flags. It never synthesizes new ALLOW
-// ACEs or escalates existing rights (FR stays FR; 0-ACE deny-all DACLs fail closed).
+// buildReadOnlySealedSDDL monotonically attenuates origDACL in its exact
+// original ACE order by whitelisting only read/execute rights on every
+// non-SYSTEM allow ACE while preserving existing deny ACEs and inheritance
+// flags. Preserving relative order prevents an inherited deny ACE that
+// followed an explicit allow ACE from being promoted ahead of it. It never
+// synthesizes new ALLOW ACEs or escalates existing rights (FR stays FR; 0-ACE
+// deny-all DACLs fail closed).
 func buildReadOnlySealedSDDL(origDACL *windows.ACL, isDir bool) (string, error) {
 	if origDACL == nil {
 		return "", errNilWindowsDACL
@@ -574,8 +684,7 @@ func buildReadOnlySealedSDDL(origDACL *windows.ACL, isDir bool) (string, error) 
 		return "", errEmptyDenyAllDACL
 	}
 
-	var denyACEs []string
-	var allowACEs []string
+	aces := make([]string, 0, origDACL.AceCount)
 	origAllowCount := 0
 
 	for i := uint32(0); i < uint32(origDACL.AceCount); i++ {
@@ -594,7 +703,7 @@ func buildReadOnlySealedSDDL(origDACL *windows.ACL, isDir bool) (string, error) 
 		flags := formatSDDLAceFlags(ace.Header.AceFlags, isDir, true)
 
 		if ace.Header.AceType == windows.ACCESS_DENIED_ACE_TYPE {
-			denyACEs = append(denyACEs, fmt.Sprintf("(%s;%s;0x%08x;;;%s)", aceType, flags, uint32(ace.Mask), aceSID.String()))
+			aces = append(aces, fmt.Sprintf("(%s;%s;0x%08x;;;%s)", aceType, flags, uint32(ace.Mask), aceSID.String()))
 			continue
 		}
 
@@ -605,7 +714,7 @@ func buildReadOnlySealedSDDL(origDACL *windows.ACL, isDir bool) (string, error) 
 			if mask == 0 {
 				continue
 			}
-			allowACEs = append(allowACEs, fmt.Sprintf("(A;%s;0x%08x;;;%s)", flags, mask, aceSID.String()))
+			aces = append(aces, fmt.Sprintf("(A;%s;0x%08x;;;%s)", flags, mask, aceSID.String()))
 			continue
 		}
 
@@ -613,7 +722,7 @@ func buildReadOnlySealedSDDL(origDACL *windows.ACL, isDir bool) (string, error) 
 		if mask == 0 {
 			continue
 		}
-		allowACEs = append(allowACEs, fmt.Sprintf("(A;%s;0x%08x;;;%s)", flags, mask, aceSID.String()))
+		aces = append(aces, fmt.Sprintf("(A;%s;0x%08x;;;%s)", flags, mask, aceSID.String()))
 	}
 
 	if origAllowCount == 0 {
@@ -622,10 +731,7 @@ func buildReadOnlySealedSDDL(origDACL *windows.ACL, isDir bool) (string, error) 
 
 	var b strings.Builder
 	b.WriteString("D:P")
-	for _, entry := range denyACEs {
-		b.WriteString(entry)
-	}
-	for _, entry := range allowACEs {
+	for _, entry := range aces {
 		b.WriteString(entry)
 	}
 	return b.String(), nil
@@ -703,29 +809,6 @@ func applyWindowsSDDLToHandle(handle windows.Handle, sddl string, protectFlag wi
 	}
 	return windows.SetSecurityInfo(
 		handle,
-		windows.SE_FILE_OBJECT,
-		windows.DACL_SECURITY_INFORMATION|protectFlag,
-		nil,
-		nil,
-		dacl,
-		nil,
-	)
-}
-
-func applyWindowsSDDL(apiPath, sddl string, protectFlag windows.SECURITY_INFORMATION) error {
-	sd, err := windows.SecurityDescriptorFromString(sddl)
-	if err != nil {
-		return err
-	}
-	dacl, _, err := sd.DACL()
-	if err != nil {
-		return err
-	}
-	if dacl == nil {
-		return errors.New("security descriptor has no DACL")
-	}
-	return windows.SetNamedSecurityInfo(
-		apiPath,
 		windows.SE_FILE_OBJECT,
 		windows.DACL_SECURITY_INFORMATION|protectFlag,
 		nil,

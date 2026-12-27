@@ -54,53 +54,162 @@ func TestWindowsSandboxRejectsAncestorJunctionFailClosed(t *testing.T) {
 		t.Fatalf("Apply(RequireEnforcement=true) via ancestor junction = %v, want ErrSandboxUnavailable", reqErr)
 	}
 	assertExactDACLEqual(t, "outsideFile untouched after Apply", origOutsideDACL, captureExactDACL(t, outsideFile))
+
+	// Sealing the real outsideFile and attempting UnlockPath through the ancestor
+	// junction must fail closed without decrementing refCount or modifying ACL.
+	if err := SealReadOnlyPath(outsideFile); err != nil {
+		t.Fatalf("SealReadOnlyPath(outsideFile): %v", err)
+	}
+	defer func() { _ = UnlockPath(outsideFile) }()
+	key := resolveWindowsSealKey(filepath.Clean(outsideFile), win32SealPath(outsideFile))
+	if err := UnlockPath(targetViaJunction); !errors.Is(err, errUnsafeAncestorReparsePoint) {
+		t.Fatalf("UnlockPath via ancestor junction = %v, want errUnsafeAncestorReparsePoint", err)
+	}
+	windowsSealMu.Lock()
+	stillSealedRefs := windowsSealState[key].refCount
+	windowsSealMu.Unlock()
+	if stillSealedRefs != 1 {
+		t.Fatalf("UnlockPath via ancestor junction altered refCount to %d, want 1", stillSealedRefs)
+	}
+	if writeErr := os.WriteFile(outsideFile, []byte("bypass"), 0o600); writeErr == nil {
+		t.Fatal("outsideFile became writable after rejected UnlockPath via ancestor junction")
+	}
+	if err := UnlockPath(outsideFile); err != nil {
+		t.Fatalf("UnlockPath(outsideFile): %v", err)
+	}
+	assertExactDACLEqual(t, "outsideFile restored after real UnlockPath", origOutsideDACL, captureExactDACL(t, outsideFile))
+}
+
+func TestWindowsSandboxRejectsDirectTargetJunctionFailClosed(t *testing.T) {
+	root := t.TempDir()
+	goodFile := filepath.Join(root, "a", "good.txt")
+	if err := os.MkdirAll(filepath.Dir(goodFile), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(goodFile, []byte("good"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	outsideDir := filepath.Join(root, "outside-target")
+	if err := os.MkdirAll(outsideDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	outsideFile := filepath.Join(outsideDir, "secret.txt")
+	if err := os.WriteFile(outsideFile, []byte("outside"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	junctionDir := filepath.Join(root, "direct-junction")
+	if out, err := exec.Command("cmd.exe", "/c", "mklink", "/J", junctionDir, outsideDir).CombinedOutput(); err != nil {
+		t.Fatalf("mklink /J failed: %v (output=%q)", err, out)
+	}
+
+	origGood := captureExactDACL(t, goodFile)
+	origOutsideDir := captureExactDACL(t, outsideDir)
+	origOutsideFile := captureExactDACL(t, outsideFile)
+
+	if err := SealReadOnlyPath(junctionDir); !errors.Is(err, errUnsafeTargetReparsePoint) {
+		_ = UnlockPath(junctionDir)
+		t.Fatalf("SealReadOnlyPath(junctionDir) = %v, want errUnsafeTargetReparsePoint", err)
+	}
+
+	applied, err := Apply(exec.Command("cmd.exe", "/c", "exit", "0"), Policy{
+		ReadOnlyPaths: []string{goodFile, junctionDir},
+	}, ApplyOptions{RequireEnforcement: false})
+	if err != nil {
+		t.Fatalf("Apply(RequireEnforcement=false) unexpected err: %v", err)
+	}
+	if applied.Enforced || applied.Backend != BackendNone || !strings.Contains(applied.FallbackReason, errUnsafeTargetReparsePoint.Error()) {
+		t.Fatalf("expected fail-closed non-Enforced result on direct target junction, got %+v", applied)
+	}
+	assertExactDACLEqual(t, "goodFile untouched after direct junction Apply", origGood, captureExactDACL(t, goodFile))
+	assertExactDACLEqual(t, "outsideDir untouched after direct junction Apply", origOutsideDir, captureExactDACL(t, outsideDir))
+	assertExactDACLEqual(t, "outsideFile untouched after direct junction Apply", origOutsideFile, captureExactDACL(t, outsideFile))
+
+	if _, reqErr := Apply(exec.Command("cmd.exe", "/c", "exit", "0"), Policy{
+		ReadOnlyPaths: []string{goodFile, junctionDir},
+	}, ApplyOptions{RequireEnforcement: true}); !errors.Is(reqErr, ErrSandboxUnavailable) {
+		t.Fatalf("Apply(RequireEnforcement=true) on direct target junction = %v, want ErrSandboxUnavailable", reqErr)
+	}
+	assertExactDACLEqual(t, "goodFile untouched after required direct junction Apply", origGood, captureExactDACL(t, goodFile))
+	assertExactDACLEqual(t, "outsideDir untouched after required direct junction Apply", origOutsideDir, captureExactDACL(t, outsideDir))
 }
 
 func TestWindowsSandboxReparseTagClassification(t *testing.T) {
-	// Name-surrogate tags and MSIX AppExecLink MUST be skipped.
+	// Name-surrogate tags are rejected on direct targets and skipped during
+	// descendant traversal; MSIX AppExecLink is skipped; cloud/WOF tags are sealed.
 	for _, tc := range []struct {
-		name string
-		tag  uint32
-		skip bool
+		name        string
+		tag         uint32
+		surrogate   bool
+		appExecLink bool
 	}{
-		{"symlink", 0xA000000C, true},
-		{"mount_point_junction", 0xA0000003, true},
-		{"msix_appexeclink", 0x8000001B, true},
-		{"onedrive_cloud_file", 0x9000001A, false},
-		{"onedrive_cloud_partial", 0x9000101A, false},
-		{"wof_compressed_file", 0x80000017, false},
-		{"dedup_file", 0x80000013, false},
+		{"symlink", 0xA000000C, true, false},
+		{"mount_point_junction", 0xA0000003, true, false},
+		{"msix_appexeclink", 0x8000001B, false, true},
+		{"onedrive_cloud_file", 0x9000001A, false, false},
+		{"onedrive_cloud_partial", 0x9000101A, false, false},
+		{"wof_compressed_file", 0x80000017, false, false},
+		{"dedup_file", 0x80000013, false, false},
 	} {
-		if got := isSkipWindowsReparseTag(tc.tag); got != tc.skip {
-			t.Fatalf("isSkipWindowsReparseTag(%s 0x%08x) = %v, want %v", tc.name, tc.tag, got, tc.skip)
+		if got := isNameSurrogateReparseTag(tc.tag); got != tc.surrogate {
+			t.Fatalf("isNameSurrogateReparseTag(%s 0x%08x) = %v, want %v", tc.name, tc.tag, got, tc.surrogate)
+		}
+		if got := isAppExecLinkReparseTag(tc.tag); got != tc.appExecLink {
+			t.Fatalf("isAppExecLinkReparseTag(%s 0x%08x) = %v, want %v", tc.name, tc.tag, got, tc.appExecLink)
 		}
 	}
 
-	// Verify NO_PROPAGATE_INHERIT_ACE is excluded from isInheritableOICI.
-	if !isInheritableOICI(windows.OBJECT_INHERIT_ACE | windows.CONTAINER_INHERIT_ACE) {
-		t.Fatal("expected OI|CI without NP to satisfy isInheritableOICI")
+	// Verify NO_PROPAGATE_INHERIT_ACE on a directory triggers hasNoPropagateDirACE
+	// in inspectHandleNeedsExplicitSeal so descendants are explicitly sealed.
+	sid, err := privatefs.CurrentSID()
+	if err != nil {
+		t.Fatalf("CurrentSID: %v", err)
 	}
-	if isInheritableOICI(windows.OBJECT_INHERIT_ACE | windows.CONTAINER_INHERIT_ACE | windows.NO_PROPAGATE_INHERIT_ACE) {
-		t.Fatal("expected OI|CI|NP to fail isInheritableOICI")
+	npDir := filepath.Join(t.TempDir(), "np-dir")
+	if err := os.MkdirAll(npDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = restoreTestFullControl(npDir, sid.String(), true) })
+	npSDDL := "O:" + sid.String() + "D:P(A;OICINP;FA;;;" + sid.String() + ")(A;OICI;FA;;;SY)"
+	if err := applyWindowsSDDL(win32SealPath(npDir), npSDDL, windows.PROTECTED_DACL_SECURITY_INFORMATION); err != nil {
+		t.Fatalf("seed OICINP dir: %v", err)
+	}
+	target, err := openPinnedWindowsTarget(npDir, windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES)
+	if err != nil {
+		t.Fatalf("openPinnedWindowsTarget(npDir): %v", err)
+	}
+	_, hasNP, inspectErr := inspectHandleNeedsExplicitSeal(target.handle, true)
+	target.Close()
+	if inspectErr != nil || !hasNP {
+		t.Fatalf("inspectHandleNeedsExplicitSeal(OICINP dir) = hasNP=%v err=%v, want true nil", hasNP, inspectErr)
 	}
 }
 
 func TestWindowsSandboxSealsProtectedChildAndDefersChildUnlockUntilAncestorUnlocks(t *testing.T) {
 	root := t.TempDir()
 
-	// 1. Directory containing a privatefs-written SE_DACL_PROTECTED settings.json
-	// (mirrors read_only_sweep sealing runtimeHomePath): sealing only the parent
-	// directory must also seal the protected descendant and restore its exact DACL.
+	// 1. Directory containing BOTH an ordinary unprotected inherited file and a
+	// privatefs-written SE_DACL_PROTECTED settings.json (mirrors read_only_sweep
+	// sealing runtimeHomePath): sealing only the parent directory must block
+	// writes to the inherited child via NTFS propagation AND explicitly seal the
+	// protected child, then restore exact DACLs on both after Cleanup.
 	runtimeHome := filepath.Join(root, "runtime-home")
 	if err := privatefs.EnsureDir(runtimeHome); err != nil {
 		t.Fatalf("privatefs.EnsureDir: %v", err)
+	}
+	inheritedPath := filepath.Join(runtimeHome, "inherited.txt")
+	if err := os.WriteFile(inheritedPath, []byte("inherited-data"), 0o600); err != nil {
+		t.Fatalf("os.WriteFile(inherited.txt): %v", err)
 	}
 	settingsPath := filepath.Join(runtimeHome, "settings.json")
 	if err := privatefs.WriteFile(settingsPath, []byte(`{"locked":true}`), true); err != nil {
 		t.Fatalf("privatefs.WriteFile: %v", err)
 	}
 	origHomeDACL := captureExactDACL(t, runtimeHome)
+	origInheritedDACL := captureExactDACL(t, inheritedPath)
 	origSettingsDACL := captureExactDACL(t, settingsPath)
+	if origInheritedDACL.Protected {
+		t.Fatalf("expected ordinary inherited.txt to start unprotected, got %s", origInheritedDACL.SDDL)
+	}
 	if !origSettingsDACL.Protected {
 		t.Fatalf("expected privatefs settings.json to start SE_DACL_PROTECTED, got %s", origSettingsDACL.SDDL)
 	}
@@ -112,13 +221,21 @@ func TestWindowsSandboxSealsProtectedChildAndDefersChildUnlockUntilAncestorUnloc
 	if err != nil {
 		t.Fatalf("Apply(runtimeHome): %v", err)
 	}
+	if writeErr := os.WriteFile(inheritedPath, []byte("tampered-inherited"), 0o600); writeErr == nil {
+		applied.Cleanup()
+		t.Fatalf("expected ordinary inherited child %q to reject writes while parent dir is sealed", inheritedPath)
+	}
 	if writeErr := os.WriteFile(settingsPath, []byte(`{"tampered":true}`), 0o600); writeErr == nil {
 		applied.Cleanup()
 		t.Fatalf("expected SE_DACL_PROTECTED child %q to reject writes while parent dir is sealed", settingsPath)
 	}
 	applied.Cleanup()
 	assertExactDACLEqual(t, "runtimeHome after sweep cleanup", origHomeDACL, captureExactDACL(t, runtimeHome))
+	assertExactDACLEqual(t, "inherited.txt after sweep cleanup", origInheritedDACL, captureExactDACL(t, inheritedPath))
 	assertExactDACLEqual(t, "protected settings.json after sweep cleanup", origSettingsDACL, captureExactDACL(t, settingsPath))
+	if err := os.WriteFile(inheritedPath, []byte("restored-inherited"), 0o600); err != nil {
+		t.Fatalf("expected inherited.txt writable after sweep cleanup: %v", err)
+	}
 	if err := os.WriteFile(settingsPath, []byte(`{"restored":true}`), 0o600); err != nil {
 		t.Fatalf("expected settings.json writable after sweep cleanup: %v", err)
 	}
@@ -260,6 +377,42 @@ func TestWindowsSandboxWhitelistAttenuationAndZeroACEDenyAllFailClosed(t *testin
 		t.Fatal("SealReadOnlyPath succeeded on unsupported callback ACE, want error")
 	}
 	assertExactDACLEqual(t, "callback ACE file untouched", beforeCallback, captureExactDACL(t, callbackTarget))
+
+	// 5b. Unprotected descendant with explicit callback ACE (XA) inside a sealed
+	// parent directory must be detected by inspectHandleNeedsExplicitSeal and fail
+	// closed without mutating the descendant's ACL.
+	unprotectedDir := filepath.Join(root, "dir-with-unprotected-xa")
+	if err := os.MkdirAll(unprotectedDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	unprotectedXA := filepath.Join(unprotectedDir, "explicit-xa.txt")
+	if err := os.WriteFile(unprotectedXA, []byte("keep-xa"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = restoreTestFullControl(unprotectedXA, sidStr, false) })
+	unprotectedXASDDL := "D:(XA;;FA;;;" + sidStr + ";(Exists WIN://SYSAPPID))"
+	if err := applyWindowsSDDL(win32SealPath(unprotectedXA), unprotectedXASDDL, windows.UNPROTECTED_DACL_SECURITY_INFORMATION); err != nil {
+		t.Fatalf("seed unprotected callback ACE: %v", err)
+	}
+	origDirBeforeXA := captureExactDACL(t, unprotectedDir)
+	origXABefore := captureExactDACL(t, unprotectedXA)
+	if origXABefore.Protected {
+		t.Fatalf("expected explicit-xa.txt to be unprotected, got %s", origXABefore.SDDL)
+	}
+	appliedXA, errXA := Apply(exec.Command("cmd.exe", "/c", "exit", "0"), Policy{
+		ReadOnlyPaths: []string{unprotectedDir},
+	}, ApplyOptions{RequireEnforcement: false})
+	if errXA != nil {
+		t.Fatalf("Apply(dir with unprotected XA): %v", errXA)
+	}
+	if appliedXA.Enforced || appliedXA.Backend != BackendNone {
+		if appliedXA.Cleanup != nil {
+			appliedXA.Cleanup()
+		}
+		t.Fatalf("expected fail-closed non-Enforced result on unprotected descendant with XA ACE, got %+v", appliedXA)
+	}
+	assertExactDACLEqual(t, "unprotected dir untouched after XA fail-closed", origDirBeforeXA, captureExactDACL(t, unprotectedDir))
+	assertExactDACLEqual(t, "unprotected XA descendant untouched", origXABefore, captureExactDACL(t, unprotectedXA))
 
 	// 6. FR-only file (no FX) must NOT be escalated to FRFX when sealed.
 	frOnlyFile := filepath.Join(root, "data-fr-only.txt")
@@ -594,5 +747,156 @@ func TestWindowsSandboxIdentityMismatchDeletedAliasAndNonReparseAliases(t *testi
 	windowsSealMu.Unlock()
 	if stale {
 		t.Fatal("expected stale seal key removed after identity mismatch")
+	}
+}
+
+func TestWindowsSandboxDeletedOrReplacedAncestorReleasesDeferredChildAndMatchesAliases(t *testing.T) {
+	sid, err := privatefs.CurrentSID()
+	if err != nil {
+		t.Fatalf("CurrentSID: %v", err)
+	}
+	sidStr := sid.String()
+	root := t.TempDir()
+
+	// 1. Deleted sealed ancestor directory must release deferred children instead
+	// of leaving them permanently orphaned. Use a real NTFS hard link so the
+	// child object survives outside the deleted ancestor directory.
+	outsideDir := filepath.Join(root, "outside")
+	if err := os.MkdirAll(outsideDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	survivor := filepath.Join(outsideDir, "survivor.txt")
+	if err := os.WriteFile(survivor, []byte("alive"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	origSurvivorDACL := captureExactDACL(t, survivor)
+
+	ancDeleted := filepath.Join(root, "ancestor-to-delete")
+	if err := os.MkdirAll(ancDeleted, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	linkInsideDeleted := filepath.Join(ancDeleted, "survivor-link.txt")
+	if err := os.Link(survivor, linkInsideDeleted); err != nil {
+		t.Fatalf("os.Link: %v", err)
+	}
+	if err := SealReadOnlyPath(survivor); err != nil {
+		t.Fatalf("SealReadOnlyPath(survivor): %v", err)
+	}
+	if err := SealReadOnlyPath(linkInsideDeleted); err != nil {
+		_ = UnlockPath(survivor)
+		t.Fatalf("SealReadOnlyPath(linkInsideDeleted): %v", err)
+	}
+	if err := SealReadOnlyPath(ancDeleted); err != nil {
+		_ = UnlockPath(linkInsideDeleted)
+		_ = UnlockPath(survivor)
+		t.Fatalf("SealReadOnlyPath(ancDeleted): %v", err)
+	}
+	if err := UnlockPath(linkInsideDeleted); err != nil {
+		t.Fatalf("UnlockPath(linkInsideDeleted): %v", err)
+	}
+	if err := UnlockPath(survivor); err != nil {
+		t.Fatalf("UnlockPath(survivor while ancDeleted sealed): %v", err)
+	}
+	if writeErr := os.WriteFile(survivor, []byte("still-deferred"), 0o600); writeErr == nil {
+		t.Fatal("expected survivor to stay sealed while ancDeleted is active")
+	}
+
+	// Remove link (ancDeleted Full Control grants FILE_DELETE_CHILD so survivor
+	// stays sealed the entire time) and delete ancDeleted -> unlock must restore survivor.
+	if err := restoreTestFullControl(ancDeleted, sidStr, true); err != nil {
+		t.Fatalf("restoreTestFullControl(ancDeleted): %v", err)
+	}
+	if err := os.Remove(linkInsideDeleted); err != nil {
+		t.Fatalf("os.Remove(linkInsideDeleted): %v", err)
+	}
+	if err := os.Remove(ancDeleted); err != nil {
+		t.Fatalf("os.Remove(ancDeleted): %v", err)
+	}
+	if writeErr := os.WriteFile(survivor, []byte("still-sealed-before-unlock"), 0o600); writeErr == nil {
+		t.Fatal("expected survivor to remain sealed before unlocking deleted ancestor")
+	}
+	if err := UnlockPath(ancDeleted); err != nil {
+		t.Fatalf("UnlockPath(deleted ancDeleted): %v", err)
+	}
+	assertExactDACLEqual(t, "survivor restored after deleted ancestor unlock", origSurvivorDACL, captureExactDACL(t, survivor))
+	if err := os.WriteFile(survivor, []byte("restored-after-delete"), 0o600); err != nil {
+		t.Fatalf("expected survivor writable after deleted ancestor unlock: %v", err)
+	}
+
+	// 2. Replaced sealed ancestor directory (different File-ID) must also release
+	// deferred children on both UnlockPath and releaseWindowsSealLease paths.
+	origSurvivor2 := captureExactDACL(t, survivor)
+	ancReplaced := filepath.Join(root, "ancestor-to-replace")
+	if err := os.MkdirAll(ancReplaced, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	linkInsideReplaced := filepath.Join(ancReplaced, "survivor-link2.txt")
+	if err := os.Link(survivor, linkInsideReplaced); err != nil {
+		t.Fatalf("os.Link 2: %v", err)
+	}
+	if err := SealReadOnlyPath(survivor); err != nil {
+		t.Fatalf("SealReadOnlyPath(survivor 2): %v", err)
+	}
+	if err := SealReadOnlyPath(linkInsideReplaced); err != nil {
+		t.Fatalf("SealReadOnlyPath(linkInsideReplaced): %v", err)
+	}
+	ancLease, skipped, err := sealReadOnlyPathLease(ancReplaced)
+	if err != nil || skipped {
+		t.Fatalf("sealReadOnlyPathLease(ancReplaced): skipped=%v err=%v", skipped, err)
+	}
+	if err := UnlockPath(linkInsideReplaced); err != nil {
+		t.Fatalf("UnlockPath(linkInsideReplaced): %v", err)
+	}
+	if err := UnlockPath(survivor); err != nil {
+		t.Fatalf("UnlockPath(survivor 2): %v", err)
+	}
+	if err := restoreTestFullControl(ancReplaced, sidStr, true); err != nil {
+		t.Fatalf("restoreTestFullControl(ancReplaced): %v", err)
+	}
+	if err := os.Remove(linkInsideReplaced); err != nil {
+		t.Fatalf("os.Remove(linkInsideReplaced): %v", err)
+	}
+	if err := os.Rename(ancReplaced, filepath.Join(root, "ancestor-moved-aside")); err != nil {
+		t.Fatalf("os.Rename(ancReplaced): %v", err)
+	}
+	if err := os.MkdirAll(ancReplaced, 0o700); err != nil {
+		t.Fatalf("recreate ancReplaced: %v", err)
+	}
+	if writeErr := os.WriteFile(survivor, []byte("still-sealed-before-replace-release"), 0o600); writeErr == nil {
+		t.Fatal("expected survivor to remain sealed before releasing replaced ancestor")
+	}
+	if err := releaseWindowsSealLease(ancLease); !errors.Is(err, errSealIdentityMismatch) {
+		t.Fatalf("releaseWindowsSealLease(replaced ancReplaced) = %v, want errSealIdentityMismatch", err)
+	}
+	assertExactDACLEqual(t, "survivor restored after replaced ancestor lease release", origSurvivor2, captureExactDACL(t, survivor))
+	if err := os.WriteFile(survivor, []byte("restored-after-replace"), 0o600); err != nil {
+		t.Fatalf("expected survivor writable after replaced ancestor release: %v", err)
+	}
+
+	// 3. hasActiveSealedAncestorLocked must check cand.aliases (e.g. 8.3 short
+	// path vs long path alias of the same directory) in addition to cand.normPath.
+	windowsSealMu.Lock()
+	shortKey := windowsSealKey{fallbackPath: `c:\progra~1\linger-alias-test`}
+	childKey := windowsSealKey{fallbackPath: `c:\program files\linger-alias-test\config.json`}
+	windowsSealState[shortKey] = &windowsSealedState{
+		refCount: 1,
+		isDir:    true,
+		normPath: `c:\progra~1\linger-alias-test`,
+		aliases: map[string]struct{}{
+			`c:\progra~1\linger-alias-test`:      {},
+			`c:\program files\linger-alias-test`: {},
+		},
+	}
+	childState := &windowsSealedState{
+		refCount: 0,
+		isDir:    false,
+		normPath: `c:\program files\linger-alias-test\config.json`,
+		aliases:  map[string]struct{}{`c:\program files\linger-alias-test\config.json`: {}},
+	}
+	matched := hasActiveSealedAncestorLocked(childKey, childState)
+	delete(windowsSealState, shortKey)
+	windowsSealMu.Unlock()
+	if !matched {
+		t.Fatal("hasActiveSealedAncestorLocked failed to match ancestor via cand.aliases")
 	}
 }
