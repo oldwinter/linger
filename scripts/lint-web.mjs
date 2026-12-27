@@ -9,6 +9,7 @@
 // after validating that no cache flag targets an existing file, symlink, or
 // non-empty directory.
 import { spawn } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
@@ -425,14 +426,197 @@ export function parseLintArgs(argv, { cwd } = {}) {
   };
 }
 
+function isPathWithinPrefix(targetPath, prefix) {
+  const rel = path.relative(prefix, targetPath);
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+function normalizeRealPathForCompare(p) {
+  const normalized = path.resolve(p);
+  return process.platform === "win32" ? normalized.toLowerCase() : normalized;
+}
+
+function collectTrustedCacheAnchors(resolvedTarget, cwd) {
+  const rawCandidates = [
+    path.parse(resolvedTarget).root,
+    os.tmpdir(),
+    cwd ? path.resolve(cwd) : undefined,
+  ].filter(Boolean);
+
+  // Allow macOS-style system root symlinks (`/var -> /private/var`,
+  // `/tmp -> /private/tmp`, `/etc -> /private/etc`) without weakening
+  // user-level symlink checks below those prefixes.
+  if (path.parse(resolvedTarget).root === "/") {
+    for (const sysPrefix of ["/var", "/tmp", "/etc"]) {
+      try {
+        const st = fs.lstatSync(sysPrefix);
+        if (st.isSymbolicLink()) {
+          const real = fs.realpathSync(sysPrefix);
+          if (real === `/private${sysPrefix}`) {
+            rawCandidates.push(sysPrefix, real);
+          }
+        }
+      } catch {
+        // Ignore missing system prefix.
+      }
+    }
+  }
+
+  const anchors = new Map();
+  for (const candidate of rawCandidates) {
+    const resolved = path.resolve(candidate);
+    try {
+      const real = fs.realpathSync(resolved);
+      if (!anchors.has(resolved)) anchors.set(resolved, real);
+      if (!anchors.has(real)) anchors.set(real, real);
+    } catch {
+      // Ignore non-existent anchor candidate.
+    }
+  }
+
+  let bestAnchor = path.parse(resolvedTarget).root;
+  let bestReal = bestAnchor;
+  try {
+    bestReal = fs.realpathSync(bestAnchor);
+  } catch {
+    // Fallback to raw root if realpath fails.
+  }
+
+  for (const [anchor, real] of anchors.entries()) {
+    if (
+      isPathWithinPrefix(resolvedTarget, anchor) &&
+      anchor.length > bestAnchor.length
+    ) {
+      bestAnchor = anchor;
+      bestReal = real;
+    }
+  }
+
+  return { anchor: bestAnchor, anchorReal: bestReal };
+}
+
+/**
+ * Verifies that `resolvedTarget` and every existing ancestor below its trusted
+ * root anchor (`cwd`, `os.tmpdir()`, macOS `/var`/`/tmp`/`/etc`, or FS root)
+ * contain zero symbolic links and zero non-directory ancestors, and confirms
+ * the deepest existing ancestor's `realpathSync` matches the anchor-normalized
+ * path. Returns the `fs.Stats` of `resolvedTarget` if it exists, or `null` if
+ * `resolvedTarget` does not exist yet.
+ */
+export function inspectSafeCachePath(
+  resolvedTarget,
+  { cwd, flag = "--cache-location" } = {},
+) {
+  const { anchor, anchorReal } = collectTrustedCacheAnchors(
+    resolvedTarget,
+    cwd,
+  );
+  const relFromAnchor = path.relative(anchor, resolvedTarget);
+  const segments =
+    relFromAnchor === ""
+      ? []
+      : relFromAnchor.split(path.sep).filter((segment) => segment.length > 0);
+
+  let current = anchor;
+  let deepestExisting = anchor;
+  let targetStat = null;
+
+  if (segments.length === 0) {
+    let stat;
+    try {
+      stat = fs.lstatSync(resolvedTarget);
+    } catch (error) {
+      if (error && error.code === "ENOENT") return null;
+      throw new WebLintError(
+        `Cannot inspect ${flag} "${resolvedTarget}": ${error instanceof Error ? error.message : String(error)}`,
+        2,
+      );
+    }
+    if (stat.isSymbolicLink() || !stat.isDirectory()) {
+      throw new WebLintError(
+        `Refusing to use existing non-directory path "${resolvedTarget}" via ${flag} (must be a directory).`,
+        2,
+      );
+    }
+    targetStat = stat;
+  } else {
+    for (let i = 0; i < segments.length; i += 1) {
+      current = path.join(current, segments[i]);
+      const isFinal = i === segments.length - 1;
+      let stat;
+      try {
+        stat = fs.lstatSync(current);
+      } catch (error) {
+        if (error && error.code === "ENOENT") {
+          break;
+        }
+        throw new WebLintError(
+          `Cannot inspect ${flag} path segment "${current}": ${error instanceof Error ? error.message : String(error)}`,
+          2,
+        );
+      }
+
+      if (stat.isSymbolicLink()) {
+        throw new WebLintError(
+          isFinal
+            ? `Refusing to use symbolic link "${current}" via ${flag} (must be a directory).`
+            : `Refusing to traverse symbolic link ancestor "${current}" for ${flag} "${resolvedTarget}".`,
+          2,
+        );
+      }
+
+      if (!stat.isDirectory()) {
+        throw new WebLintError(
+          isFinal
+            ? `Refusing to use existing non-directory path "${current}" via ${flag} (must be a directory).`
+            : `Refusing to traverse non-directory ancestor "${current}" for ${flag} "${resolvedTarget}".`,
+          2,
+        );
+      }
+
+      deepestExisting = current;
+      if (isFinal) {
+        targetStat = stat;
+      }
+    }
+  }
+
+  // Defense-in-depth: confirm the deepest existing ancestor resolves cleanly
+  // under the anchor's real path (catches directory junctions / symlink escapes).
+  let actualReal;
+  try {
+    actualReal = fs.realpathSync(deepestExisting);
+  } catch (error) {
+    throw new WebLintError(
+      `Cannot resolve real path for ${flag} ancestor "${deepestExisting}": ${error instanceof Error ? error.message : String(error)}`,
+      2,
+    );
+  }
+  const relDeepest = path.relative(anchor, deepestExisting);
+  const expectedReal =
+    relDeepest === "" ? anchorReal : path.join(anchorReal, relDeepest);
+  if (
+    normalizeRealPathForCompare(actualReal) !==
+    normalizeRealPathForCompare(expectedReal)
+  ) {
+    throw new WebLintError(
+      `Refusing to traverse redirected ancestor "${deepestExisting}" (resolves to "${actualReal}") for ${flag} "${resolvedTarget}".`,
+      2,
+    );
+  }
+
+  return targetStat;
+}
+
 /**
  * Validates every explicit `--cache-location` / `--cache-file` argument
  * discovered by `inspectEslintArgs` (both real `eslint/lib/options.js` parsing
  * and raw argv scanning, including dash-prefixed values such as `-`,
  * `-.eslintcache`, and inline `--cache-location=--no-cache`) before
  * single-process delegation so native ESLint can never overwrite or delete an
- * existing file, symlink, or non-empty directory, and empty/whitespace paths
- * fail closed with exit code 2 without creating directories.
+ * existing file, symlink, symlink ancestor, or non-empty directory, and
+ * empty/whitespace paths fail closed with exit code 2 without creating
+ * directories.
  */
 export function validateDirectCacheArgs(cwd, argv, precomputedCacheArgs) {
   const cacheArgs =
@@ -447,23 +631,8 @@ export function validateDirectCacheArgs(cwd, argv, precomputedCacheArgs) {
     }
 
     const resolved = path.resolve(cwd, value);
-    let stat;
-    try {
-      stat = fs.lstatSync(resolved);
-    } catch (error) {
-      if (error && error.code === "ENOENT") continue;
-      throw new WebLintError(
-        `Cannot inspect ${flag} "${resolved}": ${error instanceof Error ? error.message : String(error)}`,
-        2,
-      );
-    }
-
-    if (stat.isSymbolicLink() || !stat.isDirectory()) {
-      throw new WebLintError(
-        `Refusing to pass existing non-directory path "${resolved}" via ${flag} to ESLint.`,
-        2,
-      );
-    }
+    const stat = inspectSafeCachePath(resolved, { cwd, flag });
+    if (!stat) continue;
 
     const entries = fs.readdirSync(resolved);
     if (entries.length > 0) {
@@ -855,21 +1024,49 @@ function readVerifiedShardMarker(resolvedDir) {
   return parsed;
 }
 
-function writeShardMarker(resolvedDir, shardNames) {
+/**
+ * Atomically writes `.lint-web-shards.json` via a same-directory unique temp
+ * file + `renameSync` so a signal or crash mid-write never corrupts the marker,
+ * and cleans up the temp file on any write/rename failure.
+ */
+export function writeShardMarker(
+  resolvedDir,
+  shardNames,
+  {
+    writeFileSync = fs.writeFileSync,
+    renameSync = fs.renameSync,
+    rmSync = fs.rmSync,
+  } = {},
+) {
   const markerPath = path.join(resolvedDir, SHARD_CACHE_MARKER);
+  const tmpPath = path.join(
+    resolvedDir,
+    `${SHARD_CACHE_MARKER}.tmp.${process.pid}.${crypto.randomBytes(6).toString("hex")}`,
+  );
   const payload = {
     schema: SHARD_CACHE_SCHEMA,
     managedBy: SHARD_CACHE_MANAGED_BY,
     shards: shardNames,
   };
-  fs.writeFileSync(markerPath, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
+  const serialized = `${JSON.stringify(payload, null, 2)}\n`;
+  try {
+    writeFileSync(tmpPath, serialized, "utf8");
+    renameSync(tmpPath, markerPath);
+  } catch (error) {
+    try {
+      rmSync(tmpPath, { force: true });
+    } catch {
+      // Best-effort cleanup of temp marker on failure.
+    }
+    throw error;
+  }
 }
 
 /**
  * Ensures the shard cache location is an owned directory.
  * - Rejects empty or whitespace-only `--cache-location` values with exitCode 2.
- * - NEVER deletes or overwrites ANY existing regular file or symlink (fails
- *   closed immediately).
+ * - Rejects ANY symbolic link or non-directory at the target OR any existing
+ *   ancestor segment (fails closed immediately with zero writes/mkdirs).
  * - Non-empty existing directories MUST carry a valid `.lint-web-shards.json`
  *   marker with unique canonical shard names AND contain ONLY
  *   `.lint-web-shards.json` plus regular files listed in `marker.shards`
@@ -883,29 +1080,15 @@ export function prepareShardCacheDir(cwd, cacheLocation, shardCount) {
   );
   const nextShardSet = new Set(nextShards);
 
-  let stat;
-  try {
-    stat = fs.lstatSync(resolvedDir);
-  } catch (error) {
-    if (error && error.code !== "ENOENT") {
-      throw new WebLintError(
-        `Cannot inspect --cache-location "${resolvedDir}": ${error.message}`,
-        2,
-      );
-    }
-  }
+  const stat = inspectSafeCachePath(resolvedDir, {
+    cwd,
+    flag: "--cache-location",
+  });
 
   if (!stat) {
     fs.mkdirSync(resolvedDir, { recursive: true });
     writeShardMarker(resolvedDir, nextShards);
     return resolvedDir;
-  }
-
-  if (stat.isSymbolicLink() || !stat.isDirectory()) {
-    throw new WebLintError(
-      `--cache-location "${resolvedDir}" must be a directory for sharded lint (refusing to overwrite existing non-directory path).`,
-      2,
-    );
   }
 
   const entries = fs.readdirSync(resolvedDir, { withFileTypes: true });

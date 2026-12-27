@@ -20,6 +20,7 @@ import {
   estimateBaseCommandLineChars,
   estimateCommandLineChars,
   inspectEslintArgs,
+  inspectSafeCachePath,
   isLintableFilePath,
   parseLintArgs,
   planShards,
@@ -28,6 +29,7 @@ import {
   resolveEslintBin,
   runWebLint,
   shardCacheFileName,
+  writeShardMarker,
 } from "./lint-web.mjs";
 
 const repoRoot = path.resolve(import.meta.dirname, "..");
@@ -501,7 +503,7 @@ describe("prepareShardCacheDir (fail-closed directory & strict marker safety)", 
     const personalPayload = JSON.stringify([{ name: "personal record" }]);
     fs.writeFileSync(personalJson, personalPayload, "utf8");
     expect(() => prepareShardCacheDir(root, "records.json", 2)).toThrow(
-      /must be a directory for sharded lint/,
+      /must be a directory/,
     );
     expect(fs.statSync(personalJson).isFile()).toBe(true);
     expect(fs.readFileSync(personalJson, "utf8")).toBe(personalPayload);
@@ -509,7 +511,7 @@ describe("prepareShardCacheDir (fail-closed directory & strict marker safety)", 
     const emptyFile = path.join(root, "empty-file");
     fs.writeFileSync(emptyFile, "", "utf8");
     expect(() => prepareShardCacheDir(root, "empty-file", 2)).toThrow(
-      /must be a directory for sharded lint/,
+      /must be a directory/,
     );
     expect(fs.statSync(emptyFile).isFile()).toBe(true);
 
@@ -518,9 +520,162 @@ describe("prepareShardCacheDir (fail-closed directory & strict marker safety)", 
     const symlinkDir = path.join(root, "symlink-dir");
     fs.symlinkSync(realDir, symlinkDir);
     expect(() => prepareShardCacheDir(root, "symlink-dir", 2)).toThrow(
-      /must be a directory for sharded lint/,
+      /must be a directory/,
     );
     expect(fs.lstatSync(symlinkDir).isSymbolicLink()).toBe(true);
+  });
+
+  it("refuses symlink ancestors across both sharded and direct delegation paths while allowing legitimate os.tmpdir() paths", async () => {
+    const root = makeTempDir("lint-web-symlink-ancestor-");
+    const outsideDir = makeTempDir("lint-web-symlink-outside-");
+    const otherCwd = makeTempDir("lint-web-symlink-other-cwd-");
+    writeFiles(root, ["src/main.tsx"]);
+    fs.writeFileSync(
+      path.join(root, "eslint.config.mjs"),
+      "export default [];\n",
+      "utf8",
+    );
+
+    const existingEmptyDir = path.join(outsideDir, "existing-empty-dir");
+    fs.mkdirSync(existingEmptyDir, { recursive: true });
+
+    const symlinkDir = path.join(root, "symlink-dir");
+    fs.symlinkSync(outsideDir, symlinkDir);
+
+    const regularFile = path.join(root, "regular-file.txt");
+    fs.writeFileSync(regularFile, "keep-me\n", "utf8");
+
+    const blockedRelativeAndAbsPaths = [
+      "./symlink-dir/new-cache",
+      "./symlink-dir/nested/new-cache",
+      "./symlink-dir/existing-empty-dir",
+      path.join(root, "symlink-dir/new-cache"),
+      "./regular-file.txt/new-cache",
+    ];
+
+    for (const cachePath of blockedRelativeAndAbsPaths) {
+      expect(
+        () => prepareShardCacheDir(root, cachePath, 2),
+        `prepareShardCacheDir(${cachePath})`,
+      ).toThrow(/Refusing to traverse/);
+
+      // Sharded mode must fail closed with exit 2 without touching outsideDir.
+      const shardedErr = collectBufferWriter();
+      const shardedCode = await runWebLint({
+        argv: ["--max-warnings=0", "--cache", "--cache-location", cachePath],
+        cwd: root,
+        targets: ["src"],
+        stderr: shardedErr.writer,
+      });
+      expect(shardedCode, `sharded ${cachePath}`).toBe(2);
+
+      // Direct delegation modes (--cache, --no-cache, --cache-file) must fail closed with exit 2.
+      for (const directArgv of [
+        [
+          "--max-warnings=0",
+          "--format",
+          "json",
+          "--cache",
+          "--cache-location",
+          cachePath,
+        ],
+        [
+          "--max-warnings=0",
+          "--no-cache",
+          "--cache-location",
+          cachePath,
+          "src/main.tsx",
+        ],
+        [
+          "--max-warnings=0",
+          "--format",
+          "json",
+          "--cache-file",
+          cachePath,
+          "src/main.tsx",
+        ],
+      ]) {
+        const directErr = collectBufferWriter();
+        const directCode = await runWebLint({
+          argv: directArgv,
+          cwd: root,
+          targets: ["src"],
+          stderr: directErr.writer,
+        });
+        expect(directCode, `direct ${directArgv.join(" ")}`).toBe(2);
+      }
+    }
+
+    // Even when invoked from an unrelated cwd, absolute path under os.tmpdir()
+    // through a user symlink ancestor must still be rejected.
+    expect(() =>
+      inspectSafeCachePath(path.join(root, "symlink-dir/new-cache"), {
+        cwd: otherCwd,
+        flag: "--cache-location",
+      }),
+    ).toThrow(/Refusing to traverse symbolic link ancestor/);
+
+    // Verify ZERO files/directories were created inside outsideDir or regularFile touched.
+    expect(fs.readdirSync(outsideDir)).toEqual(["existing-empty-dir"]);
+    expect(fs.readdirSync(existingEmptyDir)).toEqual([]);
+    expect(fs.readFileSync(regularFile, "utf8")).toBe("keep-me\n");
+
+    // Legitimate deep path under os.tmpdir() (no user symlinks) must be allowed.
+    const tmpBase = makeTempDir("lint-web-tmpdir-ok-");
+    const deepTmpCache = path.join(tmpBase, "level1", "level2", "new-cache");
+    expect(
+      inspectSafeCachePath(deepTmpCache, {
+        cwd: otherCwd,
+        flag: "--cache-location",
+      }),
+    ).toBeNull();
+    const preparedTmp = prepareShardCacheDir(otherCwd, deepTmpCache, 2);
+    expect(preparedTmp).toBe(path.resolve(deepTmpCache));
+    expect(fs.readdirSync(preparedTmp)).toEqual([SHARD_CACHE_MARKER]);
+  });
+
+  it("writes shard markers atomically via temp file + rename and cleans up temp files on failure without corrupting existing marker", () => {
+    const dir = makeTempDir("lint-web-atomic-marker-");
+
+    // 1. Successful atomic write produces valid JSON and leaves zero .tmp files.
+    writeShardMarker(dir, ["shard-00.eslintcache", "shard-01.eslintcache"]);
+    expect(fs.readdirSync(dir)).toEqual([SHARD_CACHE_MARKER]);
+    const originalRaw = fs.readFileSync(
+      path.join(dir, SHARD_CACHE_MARKER),
+      "utf8",
+    );
+    expect(JSON.parse(originalRaw)).toEqual({
+      schema: SHARD_CACHE_SCHEMA,
+      managedBy: SHARD_CACHE_MANAGED_BY,
+      shards: ["shard-00.eslintcache", "shard-01.eslintcache"],
+    });
+
+    // 2. Write failure midway leaves existing marker untouched and cleans up temp file.
+    expect(() =>
+      writeShardMarker(dir, ["shard-00.eslintcache"], {
+        writeFileSync(targetPath) {
+          fs.writeFileSync(targetPath, '{"schema":"partial', "utf8");
+          throw new Error("simulated ENOSPC during marker write");
+        },
+      }),
+    ).toThrow(/simulated ENOSPC/);
+    expect(fs.readdirSync(dir)).toEqual([SHARD_CACHE_MARKER]);
+    expect(fs.readFileSync(path.join(dir, SHARD_CACHE_MARKER), "utf8")).toBe(
+      originalRaw,
+    );
+
+    // 3. Rename failure leaves existing marker untouched and cleans up temp file.
+    expect(() =>
+      writeShardMarker(dir, ["shard-00.eslintcache"], {
+        renameSync() {
+          throw new Error("simulated EACCES during marker rename");
+        },
+      }),
+    ).toThrow(/simulated EACCES/);
+    expect(fs.readdirSync(dir)).toEqual([SHARD_CACHE_MARKER]);
+    expect(fs.readFileSync(path.join(dir, SHARD_CACHE_MARKER), "utf8")).toBe(
+      originalRaw,
+    );
   });
 
   it("refuses unmanaged dirs, forged markers, duplicate/non-canonical/path-traversal shards, and unowned files without mutating disk", () => {
