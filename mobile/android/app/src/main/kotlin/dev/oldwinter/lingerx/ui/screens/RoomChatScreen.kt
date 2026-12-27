@@ -82,6 +82,7 @@ import dev.oldwinter.lingerx.core.DecisionCardDto
 import dev.oldwinter.lingerx.core.DecisionKind
 import dev.oldwinter.lingerx.core.DecisionSubmission
 import dev.oldwinter.lingerx.core.DecisionVerb
+import dev.oldwinter.lingerx.core.DirectReplyRecoveryStatus
 import dev.oldwinter.lingerx.core.ExperimentalFeatureId
 import dev.oldwinter.lingerx.core.JuryRunnerController
 import dev.oldwinter.lingerx.core.LingerAppViewModel
@@ -92,6 +93,7 @@ import dev.oldwinter.lingerx.core.ActionResponseDto
 import dev.oldwinter.lingerx.core.CoreScopeDto
 import dev.oldwinter.lingerx.core.MessageDto
 import dev.oldwinter.lingerx.core.MessageReactionDto
+import dev.oldwinter.lingerx.core.PendingDirectReplyConfirmation
 import dev.oldwinter.lingerx.core.ResolvedAvatarDto
 import dev.oldwinter.lingerx.core.RoomDetailScopeDto
 import dev.oldwinter.lingerx.core.RoomListItemDto
@@ -253,6 +255,9 @@ fun RoomChatScreen(
     header: (@Composable (options: () -> Unit) -> Unit)? = null,
     onStopRun: (() -> Unit)? = null,
     stopControl: dev.oldwinter.lingerx.ui.components.RoomStopControlState? = null,
+    pendingDirectReply: PendingDirectReplyConfirmation? = null,
+    onConfirmDirectReply: (String) -> Unit = {},
+    onDiscardDirectReply: (String) -> Unit = {},
 ) {
     val modes = LocalModes.current
     val layoutPolicy = modes?.session?.policy ?: dev.oldwinter.lingerx.core.InterfaceLayoutPolicy.ENGINEERING
@@ -556,6 +561,14 @@ fun RoomChatScreen(
             if (layoutPolicy.showChatStatusTelemetry) ChatStatus(contextTelemetryItems) { showContextSheet = true }
             BotRunSummary(detail.runStatuses, onOpenRunWatch)
             if (!readOnly) topBanner?.invoke()
+            val roomScopedPendingReply = pendingDirectReply?.takeIf { !readOnly && it.roomId == detail.roomId }
+            if (roomScopedPendingReply != null) {
+                DirectReplyRecoveryBanner(
+                    pending = roomScopedPendingReply,
+                    onConfirmSend = { onConfirmDirectReply(roomScopedPendingReply.replyId) },
+                    onDiscard = { onDiscardDirectReply(roomScopedPendingReply.replyId) },
+                )
+            }
             if (isThreadView && !effectiveParentId.isNullOrBlank() && !resolvedParentName.isNullOrBlank()) {
                 ThreadParentBanner(
                     parentRoomName = resolvedParentName,
@@ -2041,6 +2054,145 @@ private fun parseClockMinutesOrNull(stamp: String): Int? {
     val minute = parts[1].toIntOrNull() ?: return null
     if (hour !in 0..23 || minute !in 0..59) return null
     return hour * 60 + minute
+}
+
+@Composable
+private fun DirectReplyRecoveryBanner(
+    pending: PendingDirectReplyConfirmation,
+    onConfirmSend: () -> Unit,
+    onDiscard: () -> Unit,
+) {
+    val colors = TownTheme.colors
+    @Suppress("DEPRECATION")
+    val clipboard = LocalClipboardManager.current
+    val shape = RoundedCornerShape(12.dp)
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 8.dp)
+            .clip(shape)
+            .background(colors.attentionSurface)
+            .border(1.dp, colors.borderHairline, shape)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Text(
+            text = stringResource(R.string.notif_reply_banner_title, pending.roomTitle),
+            style = TownTheme.typography.meta.copy(fontWeight = FontWeight.SemiBold),
+            color = colors.ink,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Text(
+            text = pending.replyText,
+            style = TownTheme.typography.body,
+            color = colors.inkSecondary,
+            maxLines = 3,
+            overflow = TextOverflow.Ellipsis,
+        )
+        when (pending.status) {
+            DirectReplyRecoveryStatus.SENDING,
+            DirectReplyRecoveryStatus.DELIVERY_UNCERTAIN,
+            -> {
+                val isSending = pending.status == DirectReplyRecoveryStatus.SENDING
+                Text(
+                    text = stringResource(
+                        if (isSending) R.string.notif_reply_sending_status else R.string.notif_reply_uncertain_banner,
+                    ),
+                    style = TownTheme.typography.meta,
+                    color = if (isSending) colors.info else colors.danger,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .heightIn(min = 36.dp)
+                            .clip(TownTheme.shapes.control)
+                            .border(1.dp, colors.borderHairline, TownTheme.shapes.control)
+                            .clickable(role = Role.Button) {
+                                clipboard.setText(AnnotatedString(pending.replyText))
+                            }
+                            .padding(horizontal = 14.dp, vertical = 8.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = stringResource(R.string.notif_reply_copy_action),
+                            style = TownTheme.typography.meta.copy(fontWeight = FontWeight.Medium),
+                            color = colors.inkSecondary,
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .heightIn(min = 36.dp)
+                            .clip(TownTheme.shapes.control)
+                            .border(1.dp, colors.borderHairline, TownTheme.shapes.control)
+                            .clickable(role = Role.Button, onClick = onDiscard)
+                            .padding(horizontal = 14.dp, vertical = 8.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = stringResource(R.string.notif_reply_dismiss_action),
+                            style = TownTheme.typography.meta.copy(fontWeight = FontWeight.SemiBold),
+                            color = colors.ink,
+                        )
+                    }
+                }
+            }
+
+            DirectReplyRecoveryStatus.READY_TO_SEND -> {
+                pending.errorMessage?.takeIf { it.isNotBlank() }?.let { err ->
+                    Text(
+                        text = err,
+                        style = TownTheme.typography.meta,
+                        color = colors.danger,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .heightIn(min = 36.dp)
+                            .clip(TownTheme.shapes.control)
+                            .border(1.dp, colors.borderHairline, TownTheme.shapes.control)
+                            .clickable(role = Role.Button, onClick = onDiscard)
+                            .padding(horizontal = 14.dp, vertical = 8.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = stringResource(R.string.notif_reply_discard_action),
+                            style = TownTheme.typography.meta.copy(fontWeight = FontWeight.Medium),
+                            color = colors.inkSecondary,
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .heightIn(min = 36.dp)
+                            .clip(TownTheme.shapes.control)
+                            .background(colors.bubbleOwn)
+                            .clickable(role = Role.Button, onClick = onConfirmSend)
+                            .padding(horizontal = 14.dp, vertical = 8.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = stringResource(R.string.notif_reply_send_action),
+                            style = TownTheme.typography.meta.copy(fontWeight = FontWeight.SemiBold),
+                            color = colors.bubbleOwnInk,
+                        )
+                    }
+                }
+            }
+        }
+    }
 }
 
 @Preview(showBackground = true, widthDp = 390, heightDp = 844)

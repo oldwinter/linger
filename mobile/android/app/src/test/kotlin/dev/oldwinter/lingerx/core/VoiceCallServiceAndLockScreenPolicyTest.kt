@@ -2981,4 +2981,115 @@ class VoiceCallServiceAndLockScreenPolicyTest {
             controller.onTick(tokLive, canLaunchNow = true, tracker = liveTracker, fragmentPresent = false),
         )
     }
+
+    // --- P2-1: Forced private reconcile on cleanup & fail-closed stop on rejected privacy downgrade ---
+
+    @Test
+    fun `P2-1 coordinator forces reconcile after inactive-host cleanup and fails closed to STOP on rejected privacy downgrade`() {
+        val coordinator = VoiceCallNotificationCoordinator()
+        var starts = 0
+        var updates = 0
+        var stops = 0
+
+        val publicCall = VoiceCallNotificationState(
+            active = true,
+            callerName = "Design Room",
+            connected = true,
+            lockScreenPrivate = false,
+        )
+        assertEquals(
+            VoiceCallServiceTransition.START,
+            coordinator.reconcile(
+                next = publicCall,
+                onStart = { _, _ -> starts += 1; true },
+                onUpdate = { _, _ -> updates += 1; true },
+                onStop = { stops += 1 },
+            ),
+        )
+        assertTrue(coordinator.serviceRunning)
+        assertEquals(1, starts)
+
+        // Same state without forceReconcile dedups to NO_OP; with forceReconcile (e.g. inactive host B unpaired)
+        // it bypasses dedup and dispatches UPDATE!
+        assertEquals(
+            VoiceCallServiceTransition.NO_OP,
+            coordinator.reconcile(
+                next = publicCall,
+                forceReconcile = false,
+                onStart = { _, _ -> starts += 1; true },
+                onUpdate = { _, _ -> updates += 1; true },
+                onStop = { stops += 1 },
+            ),
+        )
+        assertEquals(0, updates)
+
+        assertEquals(
+            VoiceCallServiceTransition.UPDATE,
+            coordinator.reconcile(
+                next = publicCall,
+                forceReconcile = true,
+                onStart = { _, _ -> starts += 1; true },
+                onUpdate = { _, _ -> updates += 1; true },
+                onStop = { stops += 1 },
+            ),
+        )
+        assertEquals(1, updates)
+        assertEquals(0, stops)
+
+        // Now privacy tightens (public -> private) and OS/service rejects UPDATE -> MUST fail closed to STOP
+        // immediately (NEVER leaving stale public card running with running=true, stops=0)!
+        val privateCall = publicCall.copy(lockScreenPrivate = true)
+        assertEquals(
+            VoiceCallServiceTransition.STOP,
+            coordinator.reconcile(
+                next = privateCall,
+                onStart = { _, _ -> starts += 1; true },
+                onUpdate = { _, _ -> updates += 1; false },
+                onStop = { stops += 1 },
+            ),
+        )
+        assertEquals(2, updates)
+        assertEquals(1, stops)
+        assertFalse("rejected privacy-downgrade UPDATE must stop serviceRunning fail-closed", coordinator.serviceRunning)
+        assertNull(coordinator.lastCommittedState)
+
+        // P2-4: Also verify rejected private START while a PUBLIC FGS is still running fails closed to STOP!
+        // Natural sequence: public START succeeds -> public mute-toggle UPDATE fails (lastCommittedState=null,
+        // serviceRunning=true, OS card still PUBLIC) -> privacy tightens (resolves START) and OS rejects START!
+        val coordPrivateStartReject = VoiceCallNotificationCoordinator()
+        assertEquals(
+            VoiceCallServiceTransition.START,
+            coordPrivateStartReject.reconcile(
+                next = publicCall,
+                onStart = { _, _ -> true },
+                onUpdate = { _, _ -> true },
+                onStop = {},
+            ),
+        )
+        assertEquals(
+            VoiceCallServiceTransition.UPDATE,
+            coordPrivateStartReject.reconcile(
+                next = publicCall.copy(muted = true),
+                onStart = { _, _ -> true },
+                onUpdate = { _, _ -> false },
+                onStop = {},
+            ),
+        )
+        assertNull(coordPrivateStartReject.lastCommittedState)
+        assertTrue(coordPrivateStartReject.serviceRunning)
+
+        var startRejectStops = 0
+        assertEquals(
+            VoiceCallServiceTransition.STOP,
+            coordPrivateStartReject.reconcile(
+                next = privateCall,
+                onStart = { _, _ -> false },
+                onUpdate = { _, _ -> false },
+                onStop = { startRejectStops += 1 },
+            ),
+        )
+        assertEquals(1, startRejectStops)
+        assertFalse("rejected private START while public FGS is running MUST stop fail-closed", coordPrivateStartReject.serviceRunning)
+        assertNull(coordPrivateStartReject.lastCommittedState)
+    }
 }

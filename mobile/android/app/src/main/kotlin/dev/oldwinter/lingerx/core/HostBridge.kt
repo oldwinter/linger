@@ -211,6 +211,7 @@ class HostBridge(
             }
 
             "notify.androidProgress" -> {
+                // P1-2: Never re-stamp on receiver side — validate Go's source-captured session stamp verbatim.
                 val handled = PushBridgeHost.handleAndroidProgressOp(appContext, req.args)
                 HostCallResponseDto(
                     ok = handled,
