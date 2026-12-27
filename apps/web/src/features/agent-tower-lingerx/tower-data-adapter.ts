@@ -54,8 +54,16 @@ export function adapt(src: Source): Input {
   );
   const management = new Map<string, string>();
   const snapshotKeys = new Map<string, string>();
+  const quotaWork = new Map<string, string>();
   for (const a of src.snapshot?.agents ?? []) {
     if (a?.actor_id && a.avatar_key) snapshotKeys.set(a.actor_id, a.avatar_key);
+    if (
+      a?.actor_id &&
+      a.state === "waiting_quota" &&
+      a.work_item_id &&
+      !archived.has(a.room_id ?? "")
+    )
+      quotaWork.set(a.actor_id, a.work_item_id);
   }
   function person(
     id: string,
@@ -147,18 +155,35 @@ export function adapt(src: Source): Input {
       notePending(item.id, id);
       workByDecision.set(id, item.id);
     }
+    // Keep identity evidence for a manual review, but do not raise a snoozed wait.
+    if (entry.snoozed) continue;
     const job = tasks.get(item.id);
+    const approval =
+      entry.needs_approval ||
+      entry.pending_decision_ids?.length ||
+      item.task_execution?.status === "waiting_for_approval";
+    const wake =
+      typeof item.wake_source === "string"
+        ? item.wake_source.trim().toLowerCase()
+        : undefined;
+    const reason = item.task_execution?.reason_code;
     for (const assignment of item.assignees ?? []) {
       const a = assignment?.actor;
       if (a?.kind !== "agent") continue;
       person(a.id, a.display_name);
+      // Older waits may have only a free-form reason. Trust Studio's exact
+      // actor/work projection in that case, never infer quota from its prose.
+      const quota =
+        wake === "quota_reset" ||
+        reason === "quota_rate_limited" ||
+        (!wake && !reason && quotaWork.get(a.id) === item.id);
       signals.push({
         actor: a.id,
         room:
           job?.actor === a.id
             ? job.room
             : item.origin_room_id || item.work_room_id,
-        state: "needs_you",
+        state: quota && !approval ? "waiting_quota" : "needs_you",
         work: item.id,
       });
     }
