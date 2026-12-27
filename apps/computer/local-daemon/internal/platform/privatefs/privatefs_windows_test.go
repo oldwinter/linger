@@ -524,6 +524,74 @@ func TestReplaceFileRetriesTransientSharingErrors(t *testing.T) {
 	}
 }
 
+func TestOpenReadAndCheckPathRetryTransientSharingErrors(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "blocked-apps.json")
+	if err := WriteFile(path, []byte(`{"version":1}`), true); err != nil {
+		t.Fatalf("seed WriteFile: %v", err)
+	}
+
+	origOpen := openReadHandle
+	origDelays := openReadRetryDelay
+	t.Cleanup(func() {
+		openReadHandle = origOpen
+		openReadRetryDelay = origDelays
+	})
+	openReadRetryDelay = []time.Duration{time.Millisecond, time.Millisecond, time.Millisecond}
+
+	attempts := 0
+	openReadHandle = func(p string, access, disposition uint32, sa *windows.SecurityAttributes) (*os.File, error) {
+		attempts++
+		switch attempts {
+		case 1:
+			return nil, &os.PathError{Op: "open private path", Path: p, Err: windows.ERROR_SHARING_VIOLATION}
+		case 2:
+			return nil, &os.PathError{Op: "open private path", Path: p, Err: windows.ERROR_ACCESS_DENIED}
+		default:
+			return origOpen(p, access, disposition, sa)
+		}
+	}
+	got, err := ReadFile(path, 1024)
+	if err != nil || string(got) != `{"version":1}` {
+		t.Fatalf("ReadFile after transient sharing errors = (%q, %v), want payload with nil err", got, err)
+	}
+	if attempts != 3 {
+		t.Fatalf("ReadFile attempts = %d, want 3", attempts)
+	}
+
+	attempts = 0
+	openReadHandle = func(p string, access, disposition uint32, sa *windows.SecurityAttributes) (*os.File, error) {
+		attempts++
+		if attempts == 1 {
+			return nil, &os.PathError{Op: "open private path", Path: p, Err: windows.ERROR_SHARING_VIOLATION}
+		}
+		return origOpen(p, access, disposition, sa)
+	}
+	if err := CheckPath(path, "file", true); err != nil {
+		t.Fatalf("CheckPath after transient sharing error: %v", err)
+	}
+	if attempts != 2 {
+		t.Fatalf("CheckPath attempts = %d, want 2", attempts)
+	}
+
+	attempts = 0
+	openReadHandle = func(p string, _, _ uint32, _ *windows.SecurityAttributes) (*os.File, error) {
+		attempts++
+		return nil, &os.PathError{Op: "open private path", Path: p, Err: windows.ERROR_FILE_NOT_FOUND}
+	}
+	if _, err := OpenRead(path, true); !errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || attempts != 1 {
+		t.Fatalf("non-retryable error: err=%v attempts=%d, want ERROR_FILE_NOT_FOUND in 1 attempt", err, attempts)
+	}
+
+	attempts = 0
+	openReadHandle = func(p string, _, _ uint32, _ *windows.SecurityAttributes) (*os.File, error) {
+		attempts++
+		return nil, &os.PathError{Op: "open private path", Path: p, Err: windows.ERROR_ACCESS_DENIED}
+	}
+	if _, err := OpenRead(path, true); !errors.Is(err, windows.ERROR_ACCESS_DENIED) || attempts != len(openReadRetryDelay)+1 {
+		t.Fatalf("exhausted retry error: err=%v attempts=%d, want ERROR_ACCESS_DENIED in %d attempts", err, attempts, len(openReadRetryDelay)+1)
+	}
+}
+
 func TestWin32ExtendedPath(t *testing.T) {
 	short := `C:\Users\tester\linger`
 	if got := win32ExtendedPath(short); got != short {
