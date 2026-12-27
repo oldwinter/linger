@@ -947,7 +947,7 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 	}
 	if e.RuntimeHomeRoot != "" && spec.Provider == "antigravity" {
 		pinned.projectedAdoption = resolveAntigravityAdoptedAccountHash(e.QuotaCooldown, spec, pinned)
-		antigravityHome, antigravityErr := prepareAntigravityOperationHome(ctx, e.RuntimeHomeRoot, environment, spec, pinned, pinned.projectedAdoption, native.StopParkedAntigravityResidentForHome)
+		antigravityHome, antigravityErr := prepareAntigravityOperationHome(ctx, e.RuntimeHomeRoot, environment, spec, pinned, pinned.projectedAdoption, readOnlySweep, native.StopParkedAntigravityResidentForHome)
 		if antigravityErr != nil {
 			if operationTemp != nil {
 				_ = operationTemp.Close()
@@ -1167,7 +1167,12 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 	if runtimeHome != nil {
 		runtimeHomePathForProfile = runtimeHome.Path
 	}
-	pinOperationRuntimeHomeIdentity(&pinned, spec, runtimeHomePathForProfile, environment)
+	pinned.skipRuntimeHomeIdentity = pinned.skipsRuntimeHomeIdentity(spec, readOnlySweep)
+	identityRuntimeHomePath := runtimeHomePathForProfile
+	if pinned.skipRuntimeHomeIdentity {
+		identityRuntimeHomePath = ""
+	}
+	pinOperationRuntimeHomeIdentity(&pinned, spec, identityRuntimeHomePath, environment)
 	if pinned.checkProjectedLogin {
 		// Retaining a file through a lookup failure does not authorize
 		// sending a turn on an unrecognized account.
@@ -1495,7 +1500,7 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 				publicDetail = err.Error()
 			}
 			if failureCode == "authentication_required" {
-				accountEmail, accountIdentityKnown, overridePath, overrideSource := resolveCompletedOperationFailureIdentity(spec, runtimeHomePath, pinned)
+				accountEmail, accountIdentityKnown, overridePath, overrideSource := resolveCompletedOperationFailureIdentity(spec, identityRuntimeHomePath, pinned)
 				finish(Result{
 					Status: "failed", FailureCode: failureCode, Error: err.Error(), PublicDetail: publicDetail,
 					AccountEmail: accountEmail, AccountIdentityKnown: accountIdentityKnown,
@@ -1813,7 +1818,7 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			return
 		}
 		resultSpec := pinned.connectionLogin(spec, providerResult.AntigravityAPIKey)
-		applyCompletedOperationIdentityAndCooldown(e, resultSpec, runtimeHomePath, pinned, &result)
+		applyCompletedOperationIdentityAndCooldown(e, resultSpec, identityRuntimeHomePath, pinned, &result)
 		appendV8HeapOOMDiagnosticHint(logger, environment, spec, &result)
 		finish(result)
 	}()
