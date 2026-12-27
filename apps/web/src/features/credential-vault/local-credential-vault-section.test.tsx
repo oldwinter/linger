@@ -4,8 +4,14 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import uxA11yW1ZhCN from "@/i18n/locales/lingerx/ux-a11y-w1.zh-CN.json";
+import uxA11yW2ZhCN from "@/i18n/locales/lingerx/ux-a11y-w2.zh-CN.json";
+import zhCN from "@/i18n/locales/zh-CN.json";
 
 import type {
   CredentialVaultEntrySummary,
@@ -16,6 +22,7 @@ import { LocalCredentialVaultSection } from "./local-credential-vault-section";
 
 afterEach(() => {
   cleanup();
+  resetLanguageForTest();
 });
 
 function makeEntries(): CredentialVaultEntrySummary[] {
@@ -368,4 +375,131 @@ describe("LocalCredentialVaultSection", () => {
     await waitFor(() => expect(bridge.clearAll).toHaveBeenCalledTimes(1));
     clearResolve({ ok: true, removedCount: 2 });
   });
+
+  it.each(["en", "zh-CN"] as const)(
+    "scopes Reveal/Edit/Delete/Confirm/Cancel buttons per entry with safe empty-title fallbacks (%s)",
+    async (language) => {
+      await setLanguage(language);
+      const zh = language === "zh-CN";
+      const bridge = makeBridge([
+        ...makeEntries().slice(0, 2),
+        {
+          vault_ref: "vault_blank_title",
+          kind: "login",
+          title: "   ",
+          domains: ["blank.example.com"],
+          tags: [],
+          allow_agent_read: false,
+          available_fields: ["username", "password"],
+          created_at: "2026-12-14T00:00:00Z",
+          updated_at: "2026-12-14T00:00:00Z",
+        },
+      ]);
+
+      render(<LocalCredentialVaultSection bridgeOverride={bridge} />);
+      await screen.findByText("ERP Production");
+
+      const erpRow = document.querySelector<HTMLElement>(
+        '[data-vault-ref="vault_erp_prod"]',
+      )!;
+      const ghRow = document.querySelector<HTMLElement>(
+        '[data-vault-ref="vault_github_2fa"]',
+      )!;
+      const blankRow = document.querySelector<HTMLElement>(
+        '[data-vault-ref="vault_blank_title"]',
+      )!;
+
+      const visibleReveal = zh ? zhCN.credentialVault.revealAction : "Reveal";
+      const visibleEdit = zh ? zhCN.credentialVault.editAction : "Edit";
+      const visibleDelete = zh ? zhCN.credentialVault.deleteAction : "Delete";
+      const visibleConfirmDelete = zh
+        ? zhCN.credentialVault.deleteConfirmAction
+        : "Confirm delete";
+      const visibleCancel = zh ? zhCN.credentialVault.cancelAction : "Cancel";
+
+      const expectedReveal = (title: string) =>
+        zh
+          ? uxA11yW1ZhCN.uxA11yW1.revealCredentialTarget.replace(
+              "{title}",
+              title,
+            )
+          : `Reveal ${title}`;
+      const expectedEdit = (title: string) =>
+        zh
+          ? uxA11yW1ZhCN.uxA11yW1.editCredentialTarget.replace("{title}", title)
+          : `Edit ${title}`;
+      const expectedDelete = (title: string) =>
+        zh
+          ? uxA11yW1ZhCN.uxA11yW1.deleteCredentialTarget.replace(
+              "{title}",
+              title,
+            )
+          : `Delete ${title}`;
+      const expectedConfirmDelete = (title: string) =>
+        zh
+          ? uxA11yW1ZhCN.uxA11yW1.confirmDeleteCredentialTarget.replace(
+              "{title}",
+              title,
+            )
+          : `Confirm delete ${title}`;
+      const expectedCancel = (title: string) =>
+        zh
+          ? uxA11yW2ZhCN.uxA11yW2.actionOnTarget
+              .replace("{action}", visibleCancel)
+              .replace("{target}", title)
+          : `${visibleCancel}: ${title}`;
+
+      for (const [row, title] of [
+        [erpRow, "ERP Production"],
+        [ghRow, "GitHub Authenticator"],
+      ] as const) {
+        const revealBtn = within(row).getByRole("button", {
+          name: expectedReveal(title),
+        });
+        const editBtn = within(row).getByRole("button", {
+          name: expectedEdit(title),
+        });
+        const deleteBtn = within(row).getByRole("button", {
+          name: expectedDelete(title),
+        });
+        expect(revealBtn.textContent?.trim()).toBe(visibleReveal);
+        expect(editBtn.textContent?.trim()).toBe(visibleEdit);
+        expect(deleteBtn.textContent?.trim()).toBe(visibleDelete);
+
+        fireEvent.click(deleteBtn);
+        const confirmBtn = within(row).getByRole("button", {
+          name: expectedConfirmDelete(title),
+        });
+        const cancelBtn = within(row).getByRole("button", {
+          name: expectedCancel(title),
+        });
+        expect(confirmBtn.textContent?.trim()).toBe(visibleConfirmDelete);
+        expect(cancelBtn.textContent?.trim()).toBe(visibleCancel);
+        fireEvent.click(cancelBtn);
+      }
+
+      // Blank title safely falls back to base labels without dangling spaces or undefined.
+      const blankReveal = within(blankRow).getByRole("button", {
+        name: visibleReveal,
+      });
+      const blankEdit = within(blankRow).getByRole("button", {
+        name: visibleEdit,
+      });
+      const blankDelete = within(blankRow).getByRole("button", {
+        name: visibleDelete,
+      });
+      expect(blankReveal).toHaveAttribute("aria-label", visibleReveal);
+      expect(blankEdit).toHaveAttribute("aria-label", visibleEdit);
+      expect(blankDelete).toHaveAttribute("aria-label", visibleDelete);
+      fireEvent.click(blankDelete);
+      const blankConfirm = within(blankRow).getByRole("button", {
+        name: visibleConfirmDelete,
+      });
+      const blankCancel = within(blankRow).getByRole("button", {
+        name: visibleCancel,
+      });
+      expect(blankConfirm).toHaveAttribute("aria-label", visibleConfirmDelete);
+      expect(blankCancel.getAttribute("aria-label")).toBeNull();
+    },
+  );
 });

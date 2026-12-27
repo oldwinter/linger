@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 )
@@ -165,8 +166,21 @@ func TestTransportWelcomeClearsVPNOnExplicitEmptySliceAndPreservesOnOmitted(t *t
 	}
 	defer func() { _ = tr.Close() }()
 
-	closedCh := make(chan struct{})
-	close(closedCh)
+	newOpenSession := func(w WelcomePayload) *Session {
+		closedCh := make(chan struct{})
+		var closeOnce sync.Once
+		sCtx, sCancel := context.WithCancelCause(context.Background())
+		return &Session{
+			wire:   noopTestWire{},
+			ctx:    sCtx,
+			closed: closedCh,
+			cancel: func(cause error) {
+				sCancel(cause)
+				closeOnce.Do(func() { close(closedCh) })
+			},
+			welcome: w,
+		}
+	}
 
 	// Legacy server omits "vpn" -> JSON unmarshals VPN as nil -> existing VPNEndpoints preserved.
 	var legacyWelcome WelcomePayload
@@ -176,13 +190,7 @@ func TestTransportWelcomeClearsVPNOnExplicitEmptySliceAndPreservesOnOmitted(t *t
 	if legacyWelcome.VPN != nil {
 		t.Fatalf("legacy welcome without vpn key unmarshaled VPN = %#v, want nil", legacyWelcome.VPN)
 	}
-	legacySess := &Session{
-		wire:    noopTestWire{},
-		closing: true,
-		closed:  closedCh,
-		cancel:  func(error) {},
-		welcome: legacyWelcome,
-	}
+	legacySess := newOpenSession(legacyWelcome)
 	if !tr.installSessionWithReason(legacySess, RouteLAN, "ws://192.168.1.42:39081", "resume", false) {
 		t.Fatal("installSession legacy failed")
 	}
@@ -199,13 +207,7 @@ func TestTransportWelcomeClearsVPNOnExplicitEmptySliceAndPreservesOnOmitted(t *t
 	if clearedWelcome.VPN == nil || len(clearedWelcome.VPN) != 0 {
 		t.Fatalf("cleared welcome unmarshaled VPN = %#v, want non-nil empty slice", clearedWelcome.VPN)
 	}
-	clearedSess := &Session{
-		wire:    noopTestWire{},
-		closing: true,
-		closed:  closedCh,
-		cancel:  func(error) {},
-		welcome: clearedWelcome,
-	}
+	clearedSess := newOpenSession(clearedWelcome)
 	if !tr.installSessionWithReason(clearedSess, RouteLAN, "ws://192.168.1.42:39081", "resume", false) {
 		t.Fatal("installSession cleared failed")
 	}

@@ -8,6 +8,8 @@ export const handoffBriefMessages = defineMessages("handoffBriefLingerx", {
   readOnly: "Read-only draft",
   chooseStart: "Choose a start time",
   startHint: "Unresolved items stay included when they started earlier.",
+  emptyPrompt:
+    "Pick a start time and click Build brief for a read-only recap of completed work, pending decisions, and failed runs.",
   generate: "Build brief",
   building: "Building…",
   generatedFrom: "Activity since {time}",

@@ -64,6 +64,102 @@ func daemonDropInboxQueueDir(stateDir, instanceID string) (string, error) {
 	return filepath.Join(cleanState, "assistant-workspaces-instances", inst, dropInboxQueueDirName), nil
 }
 
+// openValidatedDropInboxQueueRoot ensures queueDir exists with owner-only
+// privatefs permissions, pins it with os.OpenRoot, verifies identity against
+// the non-symlink Lstat result, and validates permissions directly on the
+// opened directory handle used for subsequent I/O.
+func openValidatedDropInboxQueueRoot(queueDir string) (*os.Root, error) {
+	if err := privatefs.EnsureDir(queueDir); err != nil {
+		return nil, fmt.Errorf("ensure drop inbox queue dir: %w", err)
+	}
+	lstatInfo, err := os.Lstat(queueDir)
+	if err != nil {
+		return nil, fmt.Errorf("stat drop inbox queue dir: %w", err)
+	}
+	if !lstatInfo.IsDir() || lstatInfo.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("drop inbox queue dir %q is not a regular directory", queueDir)
+	}
+	queueRoot, err := os.OpenRoot(queueDir)
+	if err != nil {
+		return nil, fmt.Errorf("open drop inbox queue root: %w", err)
+	}
+	rootInfo, err := queueRoot.Stat(".")
+	if err != nil {
+		_ = queueRoot.Close()
+		return nil, fmt.Errorf("stat drop inbox queue root: %w", err)
+	}
+	if !os.SameFile(lstatInfo, rootInfo) {
+		_ = queueRoot.Close()
+		return nil, errors.New("drop inbox queue directory changed while opening root")
+	}
+	dirFile, err := queueRoot.Open(".")
+	if err != nil {
+		_ = queueRoot.Close()
+		return nil, fmt.Errorf("verify drop inbox queue root: %w", err)
+	}
+	checkErr := privatefs.CheckFile(dirFile, "directory", true)
+	closeErr := dirFile.Close()
+	if checkErr != nil || closeErr != nil {
+		_ = queueRoot.Close()
+		return nil, fmt.Errorf("verify drop inbox queue dir permissions: %w", errors.Join(checkErr, closeErr))
+	}
+	return queueRoot, nil
+}
+
+// writeDropInboxTriggerAtomically stages payload to an exclusive 0600 temp file
+// inside the single pinned queueRoot, fsyncs and closes it once, rechecks ctx,
+// and atomically publishes targetName via queueRoot.Rename so neither staging
+// nor publication re-resolves directory names. Secondary close or cleanup
+// failures (other than absence) are joined while preserving primary error
+// identity for errors.Is.
+func writeDropInboxTriggerAtomically(
+	ctx context.Context,
+	queueRoot *os.Root,
+	targetName string,
+	payload []byte,
+	afterStage func(tmpName string),
+) (retErr error) {
+	var nonce [8]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return err
+	}
+	tmpName := ".drop-batch." + hex.EncodeToString(nonce[:]) + ".tmp"
+	tmpFile, err := queueRoot.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			if removeErr := queueRoot.Remove(tmpName); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+				retErr = errors.Join(retErr, fmt.Errorf("remove staged drop batch temp file %q: %w", tmpName, removeErr))
+			}
+		}
+	}()
+
+	var writeErr error
+	if _, err := tmpFile.Write(payload); err != nil {
+		writeErr = err
+	} else if err := tmpFile.Sync(); err != nil {
+		writeErr = err
+	}
+	closeErr := tmpFile.Close()
+	if writeErr != nil || closeErr != nil {
+		return errors.Join(writeErr, closeErr)
+	}
+	if afterStage != nil {
+		afterStage(tmpName)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := queueRoot.Rename(tmpName, targetName); err != nil {
+		return err
+	}
+	committed = true
+	return nil
+}
+
 func isValidHexSHA256(s string) bool {
 	if len(s) != 64 {
 		return false
@@ -113,6 +209,15 @@ func newDaemonDropBatchDispatcher(
 	getDaemon func() *daemon.Daemon,
 	logger *slog.Logger,
 ) storagemanager.DropBatchDispatcher {
+	return newDaemonDropBatchDispatcherWithHook(computer, getDaemon, logger, nil)
+}
+
+func newDaemonDropBatchDispatcherWithHook(
+	computer computerconfig.Config,
+	getDaemon func() *daemon.Daemon,
+	logger *slog.Logger,
+	afterStage func(tmpName string),
+) storagemanager.DropBatchDispatcher {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -140,12 +245,9 @@ func newDaemonDropBatchDispatcher(
 		if err != nil {
 			return err
 		}
-		if err := privatefs.EnsureDir(queueDir); err != nil {
-			return fmt.Errorf("ensure drop inbox queue dir: %w", err)
-		}
-		queueRoot, err := os.OpenRoot(queueDir)
+		queueRoot, err := openValidatedDropInboxQueueRoot(queueDir)
 		if err != nil {
-			return fmt.Errorf("open drop inbox queue root: %w", err)
+			return err
 		}
 		defer queueRoot.Close()
 
@@ -182,39 +284,9 @@ func newDaemonDropBatchDispatcher(
 		}
 		payload = append(payload, '\n')
 
-		var nonce [8]byte
-		if _, err := rand.Read(nonce[:]); err != nil {
+		if err := writeDropInboxTriggerAtomically(ctx, queueRoot, targetName, payload, afterStage); err != nil {
 			return err
 		}
-		tmpName := ".drop-batch." + hex.EncodeToString(nonce[:]) + ".tmp"
-		tmpFile, err := queueRoot.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-		if err != nil {
-			return err
-		}
-		committed := false
-		defer func() {
-			if !committed {
-				_ = queueRoot.Remove(tmpName)
-			}
-		}()
-		if _, err := tmpFile.Write(payload); err != nil {
-			_ = tmpFile.Close()
-			return err
-		}
-		if err := tmpFile.Sync(); err != nil {
-			_ = tmpFile.Close()
-			return err
-		}
-		if err := tmpFile.Close(); err != nil {
-			return err
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if err := queueRoot.Rename(tmpName, targetName); err != nil {
-			return err
-		}
-		committed = true
 		logger.Info(
 			"drop_watcher.batch_queued",
 			"agent_id", batch.AgentID,

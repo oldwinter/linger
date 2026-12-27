@@ -36,15 +36,30 @@ func TestSQLiteOpenAndMigrateIdempotent(t *testing.T) {
 	if err := db.Migrate(ctx); err != nil {
 		t.Fatalf("second migrate should be idempotent: %v", err)
 	}
+	var wg sync.WaitGroup
+	errs := make([]error, 4)
+	for i := range errs {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			errs[idx] = db.Migrate(ctx)
+		}(i)
+	}
+	wg.Wait()
+	for i, mErr := range errs {
+		if mErr != nil {
+			t.Fatalf("concurrent migrate[%d] should be idempotent: %v", i, mErr)
+		}
+	}
 
 	var count int
 	if err := db.QueryRow(ctx, `SELECT COUNT(*) FROM schema_migrations`).Scan(&count); err != nil {
 		t.Fatalf("query schema_migrations: %v", err)
 	}
-	if count != 4 {
-		t.Fatalf("applied migrations = %d, want 4", count)
+	if count != 5 {
+		t.Fatalf("applied migrations = %d, want 5", count)
 	}
-	for _, table := range []string{"peer_hosts", "peer_invites", "peer_envelopes", "peer_trust_blocks"} {
+	for _, table := range []string{"peer_hosts", "peer_invites", "peer_envelopes", "peer_trust_blocks", "billing_revocation_tombstones"} {
 		var name string
 		if err := db.QueryRow(ctx, `SELECT name FROM sqlite_master WHERE type='table' AND name=?`, table).Scan(&name); err != nil {
 			t.Fatalf("expected table %s after migrate: %v", table, err)

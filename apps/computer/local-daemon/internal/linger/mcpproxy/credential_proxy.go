@@ -276,6 +276,26 @@ func (p *CredentialProxy) Revoke(serverID string) bool {
 	return true
 }
 
+// revokeRouteIfCurrent removes expected from p.routes only if it is still the
+// exact route instance registered under serverID, preventing an expired stale
+// request from revoking a newer replacement route registered concurrently.
+func (p *CredentialProxy) revokeRouteIfCurrent(serverID string, expected *credentialRoute) bool {
+	if p == nil || expected == nil {
+		return false
+	}
+	p.mu.Lock()
+	matched := p.routes[serverID] == expected
+	if matched {
+		delete(p.routes, serverID)
+	}
+	p.mu.Unlock()
+	if !matched {
+		return false
+	}
+	expected.cancel()
+	return true
+}
+
 // Close terminates all active routes, cancels every in-flight upstream stream,
 // and shuts down the loopback listener.
 func (p *CredentialProxy) Close() error {
@@ -332,7 +352,7 @@ func (p *CredentialProxy) serveHTTP(writer http.ResponseWriter, request *http.Re
 		return
 	}
 	if !route.expiresAt.After(p.cfg.now()) {
-		p.Revoke(serverID)
+		p.revokeRouteIfCurrent(serverID, route)
 		writer.WriteHeader(http.StatusUnauthorized)
 		return
 	}
@@ -382,7 +402,7 @@ func (p *CredentialProxy) serveHTTP(writer http.ResponseWriter, request *http.Re
 	}
 	remaining := route.expiresAt.Sub(p.cfg.now())
 	if remaining <= 0 {
-		p.Revoke(serverID)
+		p.revokeRouteIfCurrent(serverID, route)
 		writer.WriteHeader(http.StatusUnauthorized)
 		return
 	}

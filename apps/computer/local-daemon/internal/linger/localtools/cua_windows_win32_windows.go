@@ -333,3 +333,37 @@ func windowsIsLingerHostPIDOS(pid int) bool {
 	exe := strings.ToLower(strings.TrimSpace(windowsProcessExeBaseOS(int64(pid))))
 	return strings.HasPrefix(exe, "linger") && strings.HasSuffix(exe, ".exe")
 }
+
+var visibleWindowsEnumState struct {
+	sync.Mutex
+	windows []windowsWindowIdentity
+}
+
+var visibleWindowsEnumCallback = sync.OnceValue(func() uintptr {
+	return windows.NewCallback(func(hwnd, _ uintptr) uintptr {
+		id := windowsInspectWindowOS(0, int64(hwnd))
+		if !id.Exists || !id.Visible || id.Minimized || id.PID <= 0 {
+			return 1
+		}
+		if isWindowsShellBackgroundClass(id.ClassName) || isTransientWindowsPopupClass(id.ClassName) || windowsIsLingerHostPIDOS(int(id.PID)) {
+			return 1
+		}
+		visibleWindowsEnumState.windows = append(visibleWindowsEnumState.windows, id)
+		return 1
+	})
+})
+
+func windowsEnumerateVisibleWindowsOS() ([]windowsWindowIdentity, error) {
+	visibleWindowsEnumState.Lock()
+	defer visibleWindowsEnumState.Unlock()
+	visibleWindowsEnumState.windows = nil
+	ok, _, callErr := procEnumWindows.Call(visibleWindowsEnumCallback(), 0)
+	if ok == 0 {
+		visibleWindowsEnumState.windows = nil
+		return nil, callErr
+	}
+	out := make([]windowsWindowIdentity, len(visibleWindowsEnumState.windows))
+	copy(out, visibleWindowsEnumState.windows)
+	visibleWindowsEnumState.windows = nil
+	return out, nil
+}

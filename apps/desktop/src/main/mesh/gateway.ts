@@ -134,16 +134,49 @@ export function isAllowedMeshPeerIp(
   return false;
 }
 
+const FORBIDDEN_RAW_PATH_ESCAPES_RE = /%(?:23|3f|2f|5c|00)/iu;
+const FORBIDDEN_DECODED_PATH_ESCAPES_RE = /%(?:23|3f|2f|5c|00|2e)/iu;
+
+function hasDotSegment(pathValue: string): boolean {
+  return pathValue
+    .split("/")
+    .some((segment) => segment === "." || segment === "..");
+}
+
 function isLocalOnlyPath(rawUrl = "/"): boolean {
   if (!rawUrl.startsWith("/") || rawUrl.startsWith("//")) {
     return true;
   }
+  // Go treats a literal hash as request-target data, not a fragment delimiter.
+  if (rawUrl.includes("#")) return true;
+  const rawPath = rawUrl.split("?", 1)[0] ?? "/";
+  if (
+    !rawPath.startsWith("/") ||
+    rawPath.startsWith("//") ||
+    rawPath.includes("\\") ||
+    FORBIDDEN_RAW_PATH_ESCAPES_RE.test(rawPath) ||
+    hasDotSegment(rawPath) ||
+    /^\/v0\/local(?:\/|$)/iu.test(posix.normalize(rawPath))
+  ) {
+    return true;
+  }
   try {
-    const decoded = decodeURIComponent(rawUrl.split("?", 1)[0] ?? "/");
-    if (!decoded.startsWith("/") || decoded.startsWith("//")) {
-      return true;
+    let decoded = rawPath;
+    for (let round = 0; round < 4 && decoded.includes("%"); round++) {
+      decoded = decodeURIComponent(decoded);
+      if (
+        !decoded.startsWith("/") ||
+        decoded.startsWith("//") ||
+        decoded.includes("\\") ||
+        FORBIDDEN_DECODED_PATH_ESCAPES_RE.test(decoded) ||
+        hasDotSegment(decoded) ||
+        /^\/v0\/local(?:\/|$)/iu.test(posix.normalize(decoded))
+      ) {
+        return true;
+      }
     }
-    const path = decoded.split(/[?#]/u, 1)[0] ?? "/";
+    if (decoded.includes("%")) return true;
+    const path = decoded.toLowerCase();
     return /^\/v0\/local(?:\/|$)/u.test(posix.normalize(path));
   } catch {
     return true;
@@ -740,7 +773,7 @@ export class TailscaleMeshGateway {
     const pathname = rawUrl.split("?", 1)[0] ?? "/";
 
     // Mesh is a remote display even via loopback Tailscale Serve.
-    if (isLocalOnlyPath(rawUrl)) {
+    if (/[\r\n\0\\#]/u.test(rawUrl) || isLocalOnlyPath(rawUrl)) {
       sendJson(res, 403, { ok: false, error: "MESH_PATH_FORBIDDEN" });
       return;
     }
@@ -1002,7 +1035,7 @@ export class TailscaleMeshGateway {
       typeof rawUrl !== "string" ||
       !rawUrl.startsWith("/") ||
       rawUrl.startsWith("//") ||
-      /[\r\n\0\\]/u.test(rawUrl)
+      /[\r\n\0\\#]/u.test(rawUrl)
     ) {
       socket.end("HTTP/1.1 400 Bad Request\r\nconnection: close\r\n\r\n");
       return;

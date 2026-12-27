@@ -1,7 +1,6 @@
 package unifiedgateway
 
 import (
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
@@ -168,15 +167,21 @@ func (s *Service) handleListModels(w http.ResponseWriter, r *http.Request, bound
 		data = append(data, openAIModelObject(m, created))
 	}
 	cw := newCountingResponseWriter(w, s.clientWriteTimeout, nil)
-	cw.Header().Set("Content-Type", "application/json")
-	cw.WriteHeader(http.StatusOK)
-	encErr := json.NewEncoder(cw).Encode(map[string]any{
+	encoded, encErr := marshalJSONResponse(map[string]any{
 		"object": "list",
 		"data":   data,
 	})
+	if encErr != nil {
+		writeProtocolError(cw, protoOpenAIChat, http.StatusInternalServerError, "api_error", "encode_failed", "Failed to encode model list response.")
+		s.recordRequestMetric(started, "models", "models", boundary, http.StatusInternalServerError, s.now().Sub(started).Milliseconds(), 0, 0, 0, cw.written, "failed")
+		return
+	}
+	cw.Header().Set("Content-Type", "application/json")
+	cw.WriteHeader(http.StatusOK)
+	_, writeErr := cw.Write(encoded)
 	status := http.StatusOK
 	state := "complete"
-	if encErr != nil || cw.writeErr != nil {
+	if writeErr != nil || cw.writeErr != nil {
 		if r.Context().Err() != nil {
 			status = 499
 			state = "cancelled"
@@ -219,12 +224,18 @@ func (s *Service) handleGetModel(w http.ResponseWriter, r *http.Request, request
 		s.recordRequestMetric(started, "models", "unexposed", boundary, http.StatusNotFound, 0, 0, 0, 0, cw.written, "failed")
 		return
 	}
+	encoded, encErr := marshalJSONResponse(openAIModelObject(model, s.now().Unix()))
+	if encErr != nil {
+		writeProtocolError(cw, protoOpenAIChat, http.StatusInternalServerError, "api_error", "encode_failed", "Failed to encode model response.")
+		s.recordRequestMetric(started, "models", model.ID, boundary, http.StatusInternalServerError, s.now().Sub(started).Milliseconds(), 0, 0, 0, cw.written, "failed")
+		return
+	}
 	cw.Header().Set("Content-Type", "application/json")
 	cw.WriteHeader(http.StatusOK)
-	encErr := json.NewEncoder(cw).Encode(openAIModelObject(model, s.now().Unix()))
+	_, writeErr := cw.Write(encoded)
 	status := http.StatusOK
 	state := "complete"
-	if encErr != nil || cw.writeErr != nil {
+	if writeErr != nil || cw.writeErr != nil {
 		if r.Context().Err() != nil {
 			status = 499
 			state = "cancelled"

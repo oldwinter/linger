@@ -287,6 +287,8 @@ func (p *piRuntime) reuse(ctx context.Context, proc *piProcess, plan piLaunchPla
 	turn.activity = networkactivity.RoomScope(p.profile.ContextKey, p.profile.AgentID, p.profile.ExecutionRunRef)
 	turn.strataPinActive = proc.strataPinActive
 	turn.localEngine = normalizePiLocalEngine(p.profile.LocalEngine)
+	turn.omlxController = p.profile.OMLXController
+	turn.omlxPrefillEnabled = p.profile.OMLXPrefillProgress
 	turn.contextWindow = liveWindow
 	if turn.contextWindow <= 0 {
 		turn.contextWindow = plan.spec.ContextWindow
@@ -433,6 +435,8 @@ func (p *piRuntime) spawn(ctx context.Context, plan piLaunchPlan, lock *os.File)
 	turn.activity = networkactivity.RoomScope(p.profile.ContextKey, p.profile.AgentID, p.profile.ExecutionRunRef)
 	turn.strataPinActive = proc.strataPinActive
 	turn.localEngine = normalizePiLocalEngine(p.profile.LocalEngine)
+	turn.omlxController = p.profile.OMLXController
+	turn.omlxPrefillEnabled = p.profile.OMLXPrefillProgress
 	turn.contextWindow = spec.ContextWindow
 	turn.requestedModel = strings.TrimSpace(plan.spec.Model)
 	turn.requestedThinking = plan.thinking

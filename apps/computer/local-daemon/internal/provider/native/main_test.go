@@ -13,7 +13,21 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/testgorace"
 )
+
+func withFakeGoRace(env map[string]string) map[string]string {
+	return testgorace.WithMap(env)
+}
+
+func withFakeGoRaceSlice(env []string) []string {
+	return testgorace.WithSlice(env)
+}
+
+func fakeGoRaceValue() string {
+	return testgorace.Inherited()
+}
 
 // The test binary doubles as a fake CLI: a child started with
 // fixtureEnvKey runs the named fixture instead of the tests.
@@ -37,7 +51,7 @@ func fixtureInvocation(t *testing.T, name string, env map[string]string) Invocat
 	for key, value := range env {
 		full[key] = value
 	}
-	return NewInvocation(program, nil).WithEnvironment(full)
+	return NewInvocation(program, nil).WithEnvironment(withFakeGoRace(full))
 }
 
 func runFixture(name string, args []string) int {
@@ -83,10 +97,11 @@ func codexModelSessionFixture() int {
 			return 1
 		}
 		child = exec.Command(exe)
-		child.Env = append(os.Environ(), fixtureEnvKey+"=block")
+		childEnv := append(os.Environ(), fixtureEnvKey+"=block")
 		if pidFile := os.Getenv("FIXTURE_CHILD_PID_FILE"); pidFile != "" {
-			child.Env = append(child.Env, "FIXTURE_PID_FILE="+pidFile)
+			childEnv = append(childEnv, "FIXTURE_PID_FILE="+pidFile)
 		}
+		child.Env = withFakeGoRaceSlice(childEnv)
 		// Deliberately inherit stdout so the descendant keeps the pipe open
 		// after the leader exits.
 		child.Stdout = os.Stdout

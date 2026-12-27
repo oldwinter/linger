@@ -510,21 +510,24 @@ function isSemanticChange(value: Record<string, unknown>): boolean {
 
 const internalIDPattern = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 
+const nativeEditCommandFields = new Map<string, readonly string[]>([
+  ["append", ["content"]],
+  ["str_replace", ["content", "pattern", "block_id"]],
+  ["block_insert_before", ["content", "block_id"]],
+  ["block_insert_after", ["content", "block_id"]],
+  ["block_replace", ["content", "block_id", "start_block_id", "end_block_id"]],
+  ["block_delete", ["block_id", "start_block_id", "end_block_id"]],
+  ["set_title", ["title"]],
+  ["image_insert_after", ["block_id", "asset_id", "caption"]],
+  ["image_replace", ["block_id", "asset_id", "caption"]],
+  ["file_insert_after", ["block_id", "asset_id", "name"]],
+]);
+
 function isNativeEditOperation(value: Record<string, unknown>): boolean {
-  const fields: Record<string, string[]> = {
-    append: ["content"],
-    str_replace: ["content", "pattern", "block_id"],
-    block_insert_before: ["content", "block_id"],
-    block_insert_after: ["content", "block_id"],
-    block_replace: ["content", "block_id", "start_block_id", "end_block_id"],
-    block_delete: ["block_id", "start_block_id", "end_block_id"],
-    set_title: ["title"],
-    image_insert_after: ["block_id", "asset_id", "caption"],
-    image_replace: ["block_id", "asset_id", "caption"],
-    file_insert_after: ["block_id", "asset_id", "name"],
-  };
   const allowed =
-    typeof value.command === "string" ? fields[value.command] : undefined;
+    typeof value.command === "string"
+      ? nativeEditCommandFields.get(value.command)
+      : undefined;
   return (
     allowed !== undefined &&
     value.parser_version === "markdown-v1" &&

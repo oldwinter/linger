@@ -817,8 +817,36 @@ func TestExportImportCrossTenantCleanEnvironmentPostgresE2E(t *testing.T) {
 		t.Fatalf("client_preferences did not round-trip: %+v", outcome.WorkspaceImport.ClientPreferences)
 	}
 	var dstVoiceLang string
-	if err := pool.QueryRow(ctx, `SELECT language FROM voice_settings WHERE account_id = $1 AND tenant_id = $2`, dstAccount, dstTenant).Scan(&dstVoiceLang); err != nil || dstVoiceLang != "zh" {
+	var dstCustomVocab, dstSpokenLangs []byte
+	var dstSummaryOutLang *string
+	if err := pool.QueryRow(ctx, `SELECT language, custom_vocabulary, spoken_languages, summary_output_language FROM voice_settings WHERE account_id = $1 AND tenant_id = $2`, dstAccount, dstTenant).Scan(&dstVoiceLang, &dstCustomVocab, &dstSpokenLangs, &dstSummaryOutLang); err != nil || dstVoiceLang != "zh" {
 		t.Fatalf("target voice_settings not restored: err=%v lang=%q", err, dstVoiceLang)
+	}
+	if string(dstCustomVocab) != "[]" || string(dstSpokenLangs) != "[]" || dstSummaryOutLang != nil {
+		t.Fatalf("expected clean defaults for imported voice_settings, got vocab=%s spoken=%s summary_out=%v", string(dstCustomVocab), string(dstSpokenLangs), dstSummaryOutLang)
+	}
+	for _, w := range outcome.WorkspaceImport.Warnings {
+		if strings.Contains(strings.ToLower(w), "voice") {
+			t.Fatalf("unexpected voice settings import warning: %q", w)
+		}
+	}
+	// Seed personal vocabulary/languages on target account and verify replace
+	// import preserves them without clobbering or crashing.
+	mustExec(`UPDATE voice_settings SET custom_vocabulary = '["oMLX","LingerX"]'::jsonb, spoken_languages = '["zh","en"]'::jsonb, summary_output_language = 'ja' WHERE account_id = $1 AND tenant_id = $2`, dstAccount, dstTenant)
+	replaceAction, replaceWarn, replaceErr := pkgSvc.importVoiceSettings(ctx, store.New(pool), dstAccount, dstTenant, WorkspaceVoiceSettings{
+		SpeechProvider:   "cloud",
+		Language:         "en",
+		TTSEngine:        "local",
+		TTSCoexistPolicy: "yield_to_llm",
+	}, dstComputer, WorkspaceMergeReplace)
+	if replaceErr != nil || replaceAction != "replaced" || replaceWarn != "" {
+		t.Fatalf("replace importVoiceSettings = (%q, %q, %v)", replaceAction, replaceWarn, replaceErr)
+	}
+	if err := pool.QueryRow(ctx, `SELECT language, custom_vocabulary, spoken_languages, summary_output_language FROM voice_settings WHERE account_id = $1 AND tenant_id = $2`, dstAccount, dstTenant).Scan(&dstVoiceLang, &dstCustomVocab, &dstSpokenLangs, &dstSummaryOutLang); err != nil {
+		t.Fatalf("read replaced voice_settings: %v", err)
+	}
+	if dstVoiceLang != "en" || string(dstCustomVocab) != `["oMLX", "LingerX"]` && string(dstCustomVocab) != `["oMLX","LingerX"]` || string(dstSpokenLangs) != `["zh", "en"]` && string(dstSpokenLangs) != `["zh","en"]` || dstSummaryOutLang == nil || *dstSummaryOutLang != "ja" {
+		t.Fatalf("replace importVoiceSettings failed to preserve personal vocab/languages: lang=%q vocab=%s spoken=%s out=%v", dstVoiceLang, string(dstCustomVocab), string(dstSpokenLangs), dstSummaryOutLang)
 	}
 	var dstProfileOrg string
 	if err := pool.QueryRow(ctx, `SELECT profile_organization FROM accounts WHERE id = $1`, dstAccount).Scan(&dstProfileOrg); err != nil || dstProfileOrg != "SimplexAI Labs" {

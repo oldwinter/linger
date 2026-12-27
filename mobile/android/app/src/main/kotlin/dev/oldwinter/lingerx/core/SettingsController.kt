@@ -15,6 +15,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.put
+import kotlin.coroutines.ContinuationInterceptor
 
 /** Long-running More/Settings operation that disables its own control while in flight. */
 enum class SettingsBusy {
@@ -55,10 +56,25 @@ class SettingsController(
         CoreBridge.dispatch(type, payload)
     },
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val mainDispatcher: CoroutineDispatcher =
+        (scope.coroutineContext[ContinuationInterceptor] as? CoroutineDispatcher) ?: Dispatchers.Main.immediate,
     private val permitsHost: (HostProfileDto) -> Boolean = { true },
     private val useClient: suspend (() -> Unit) -> Unit = { it() },
     private val hostGeneration: () -> Long = { 0L },
+    private val biometricPromptGeneration: () -> Long = hostGeneration,
     private val serializeSnapshotChange: (() -> Unit) -> Unit = { it() },
+    private val isAppInBackground: () -> Boolean = { false },
+    private val reserveNativeUnlockSeq: () -> Long = { 1L },
+    private val commitNativeUnlockedIfReserved: (reservedSeq: Long) -> Boolean = { true },
+    private val cancelNativeUnlockReservation: (reservedSeq: Long) -> Unit = {},
+    private val requestCompensatingNativeLockSeq: (rejectedUnlockSeq: Long) -> Long = { rejectedSeq ->
+        cancelNativeUnlockReservation(rejectedSeq)
+        1L
+    },
+    private val shouldDispatchCompensatingNativeLock: (lockSeq: Long, currentUiLocked: Boolean) -> Boolean = { _, uiLocked ->
+        uiLocked
+    },
+    private val markCompensatingNativeLockDispatched: (lockSeq: Long, ok: Boolean) -> Unit = { _, _ -> },
 ) {
     private val _ui = MutableStateFlow(SettingsUiState())
     val ui: StateFlow<SettingsUiState> = _ui.asStateFlow()
@@ -188,28 +204,105 @@ class SettingsController(
     }
 
     fun reportBiometricLocked(locked: Boolean) {
-        if (locked) {
-            onBiometricLocked()
-            updateState { it.withBiometricWorkspaceLock() }
+        if (!locked) {
+            reportBiometricUnlocked(promptGeneration = biometricPromptGeneration())
+            return
         }
+        onBiometricLocked()
+        updateState { it.withBiometricWorkspaceLock() }
         val generation = hostGeneration()
+        scope.launch(ioDispatcher) {
+            serializeSnapshotChange {
+                if (generation != hostGeneration()) return@serializeSnapshotChange
+                if (nativeActive) {
+                    dispatch("lifecycle.setBiometricLocked", buildJsonObject { put("locked", true) })
+                }
+            }
+        }
+    }
+
+    /**
+     * Completes a biometric unlock bound strictly to the [promptGeneration] captured when
+     * `BiometricPrompt.authenticate` was launched. Reserves an exclusive native unlock
+     * sequence under [serializeSnapshotChange] BEFORE dispatching `setBiometricLocked(false)`
+     * so no older pending `setBiometricLocked(true)` can run after unlock and cause native/UI
+     * split-brain, and performs the final validation + UI commit atomically on [mainDispatcher].
+     */
+    fun reportBiometricUnlocked(promptGeneration: Long) {
+        if (promptGeneration != biometricPromptGeneration() || isAppInBackground() || currentState().core.suspended) {
+            return
+        }
         scope.launch(ioDispatcher) {
             // Close immediately, but only reopen once native lock state and
             // the next snapshot agree. Never wait on JNI from the main thread.
-            var unlocked = false
+            var reservedUnlockSeq = 0L
+            var nativeUnlocked = false
             serializeSnapshotChange {
-                if (generation != hostGeneration()) return@serializeSnapshotChange
-                if (nativeActive && !dispatch("lifecycle.setBiometricLocked",
-                        buildJsonObject { put("locked", locked) }).ok) return@serializeSnapshotChange
-                if (!locked) {
-                    updateState { st ->
-                        if (generation != hostGeneration() || st.core.suspended) st
-                        else st.copy(core = st.core.copy(biometricLocked = false))
+                if (promptGeneration != biometricPromptGeneration() || isAppInBackground() || currentState().core.suspended) {
+                    return@serializeSnapshotChange
+                }
+                reservedUnlockSeq = reserveNativeUnlockSeq()
+                if (nativeActive && !dispatch(
+                        "lifecycle.setBiometricLocked",
+                        buildJsonObject { put("locked", false) },
+                    ).ok
+                ) {
+                    cancelNativeUnlockReservation(reservedUnlockSeq)
+                    return@serializeSnapshotChange
+                }
+                val invalidatedMidFlight = promptGeneration != biometricPromptGeneration() ||
+                    isAppInBackground() || currentState().core.suspended
+                if (invalidatedMidFlight) {
+                    // Backgrounding arrived while native unlock was in flight: keep UI locked
+                    // and re-assert the native lock under a sequenced token while still holding
+                    // snapshotLock so returning never bypasses auth.
+                    val relockSeq = requestCompensatingNativeLockSeq(reservedUnlockSeq)
+                    if (nativeActive && relockSeq > 0L && shouldDispatchCompensatingNativeLock(relockSeq, true)) {
+                        val relockResp = dispatch(
+                            "lifecycle.setBiometricLocked",
+                            buildJsonObject { put("locked", true) },
+                        )
+                        markCompensatingNativeLockDispatched(relockSeq, relockResp.ok)
                     }
-                    unlocked = generation == hostGeneration() && !currentState().core.biometricLocked
+                    return@serializeSnapshotChange
+                }
+                nativeUnlocked = true
+            }
+            if (!nativeUnlocked) return@launch
+
+            var compensatingLockSeq = 0L
+            val committedOnMain = withContext(mainDispatcher) {
+                val stillValid = promptGeneration == biometricPromptGeneration() &&
+                    !isAppInBackground() &&
+                    !currentState().core.suspended &&
+                    commitNativeUnlockedIfReserved(reservedUnlockSeq)
+                if (!stillValid) {
+                    compensatingLockSeq = requestCompensatingNativeLockSeq(reservedUnlockSeq)
+                    if (compensatingLockSeq > 0L && !currentState().core.biometricLocked) {
+                        updateState { it.withBiometricWorkspaceLock() }
+                    }
+                    false
+                } else {
+                    updateState { st -> st.copy(core = st.core.copy(biometricLocked = false)) }
+                    onBiometricUnlocked()
+                    true
                 }
             }
-            if (unlocked && generation == hostGeneration()) onBiometricUnlocked()
+            if (!committedOnMain && compensatingLockSeq > 0L) {
+                serializeSnapshotChange {
+                    if (nativeActive && shouldDispatchCompensatingNativeLock(
+                            compensatingLockSeq,
+                            currentState().core.biometricLocked,
+                        )
+                    ) {
+                        val relockResp = dispatch(
+                            "lifecycle.setBiometricLocked",
+                            buildJsonObject { put("locked", true) },
+                        )
+                        markCompensatingNativeLockDispatched(compensatingLockSeq, relockResp.ok)
+                    }
+                }
+            }
         }
     }
 

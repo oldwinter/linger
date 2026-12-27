@@ -1,9 +1,17 @@
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { appKeys, connectorVersions } from "../connector-runtime.js";
+import connectorSchemas from "../test-support/connector-tool-inputs.json" with { type: "json" };
 import { writeCliConfig } from "../test-support/cli-config.js";
-import { requestUrlText } from "../test-support/fetch-text.js";
+import { requestBodyText, requestUrlText } from "../test-support/fetch-text.js";
 import { JSONRPC_ERROR, type JsonRpcResponse } from "./protocol.js";
 import { createMcpServer } from "./server.js";
 
@@ -674,6 +682,628 @@ describe("MCP progressive discovery and governed invocation", () => {
       const serialized = JSON.stringify(res.parsed);
       expect(serialized).not.toContain("th_agent_mcp_secret_token_987654321");
       expect(serialized).not.toContain("stack trace");
+    }
+  });
+
+  it("blocks skills preflight --manifest under --read-only with zero FS reads while allowing inline --commands/--mcp-tools", async () => {
+    const { cwd, callTool, fetcher } = createConfiguredServer(
+      async () => {
+        throw new Error(
+          "Offline/blocked skills preflight must never call fetch",
+        );
+      },
+      { readOnly: true },
+    );
+
+    const secretManifest = path.join(cwd, "secret-skill.json");
+    writeFileSync(
+      secretManifest,
+      JSON.stringify({
+        ai_native_requirements: { cli_commands: ["brief today"] },
+      }),
+    );
+
+    // Both argv and object forms of --manifest MUST be blocked fail-closed under --read-only.
+    for (const blockedArgs of [
+      ["--manifest", secretManifest, "--offline"],
+      [`--manifest=${secretManifest}`, "--offline"],
+      { manifest: secretManifest, offline: true },
+    ]) {
+      const blocked = await callTool("invoke_capability", {
+        command: "skills preflight",
+        args: blockedArgs,
+      });
+      expect(blocked.isError, JSON.stringify(blockedArgs)).toBe(true);
+      expect(blocked.parsed.code).toBe("operation_forbidden");
+      const receipt = (
+        blocked.raw as {
+          result: { action_receipt?: Record<string, unknown> };
+        }
+      ).result.action_receipt;
+      expect(receipt).toMatchObject({
+        receipt_version: "v1",
+        command: "skills preflight",
+        tier: "A",
+        read_only_enforced: true,
+        outcome: "denied",
+        exit_code: 4,
+      });
+      expect(JSON.stringify(receipt)).not.toContain(secretManifest);
+    }
+
+    // Pure inline preflight works cleanly under --read-only MCP.
+    const allowed = await callTool("invoke_capability", {
+      command: "skills preflight",
+      args: [
+        "--commands",
+        "pulse goals,brief today",
+        "--mcp-tools",
+        "invoke_capability,linger://brief/today",
+        "--offline",
+      ],
+    });
+    expect(allowed.isError).toBe(false);
+    expect(allowed.parsed.preflight_status).toBe("ready");
+    expect(allowed.parsed.required_max_tier).toBe("A");
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it("attaches standardized sanitized action_receipt across succeeded, approval_required, denied, and failed outcomes on stdio and http without secret/arg leakage", async () => {
+    const runReceiptCheck = async (transport: "mcp_stdio" | "mcp_http") => {
+      const cwd = mkdtempSync(path.join(tmpdir(), "teamhub-mcp-receipt-cwd-"));
+      const cfgDir = mkdtempSync(
+        path.join(tmpdir(), "teamhub-mcp-receipt-cfg-"),
+      );
+      roots.push(cwd, cfgDir);
+      const secretToken = "th_agent_receipt_secret_token_987654";
+      const env = writeCliConfig(cfgDir, {
+        url: "https://teamhub.test",
+        token: secretToken,
+        scope: { kind: "room", id: "room_one" },
+      });
+
+      const server = createMcpServer({
+        cwd,
+        env,
+        fetch: async (url) => {
+          const urlText = requestUrlText(url);
+          if (urlText.includes("/api/agent/v1/brief/today")) {
+            return Response.json({
+              generated_at: "2026-12-27T08:00:00Z",
+              window_hours: 24,
+              pending_confirmations: [],
+              active_work_items: [],
+              recent_failed_runs: [],
+              active_goals: [],
+              summary_counts: {
+                pending_confirmations: 0,
+                active_work_items: 0,
+                recent_failed_runs: 0,
+                active_goals: 0,
+                truncated: false,
+              },
+            });
+          }
+          if (urlText.includes("/api/agent/v1/rooms/delete")) {
+            return Response.json({
+              status: "pending_confirmation",
+              approval_request_id: "dec_receipt_0123",
+              room_id: "room_one",
+              message_id: "msg_receipt_1",
+              expires_at: "2026-12-27T08:10:00Z",
+              action_code: "room.delete",
+              action_summary: "Delete room_one",
+            });
+          }
+          if (urlText.includes("/api/agent/v1/rooms/update")) {
+            return Response.json(
+              {
+                error: {
+                  code: "invalid_input",
+                  message: "Invalid room update request",
+                },
+              },
+              { status: 400 },
+            );
+          }
+          throw new Error(`Unexpected URL: ${urlText}`);
+        },
+        readOnly: false,
+        transport,
+      });
+
+      const invoke = async (toolArgs: Record<string, unknown>) => {
+        const res = (await server.handleRawJson(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: { name: "invoke_capability", arguments: toolArgs },
+          }),
+        )) as {
+          result: {
+            content: Array<{ text: string }>;
+            isError?: boolean;
+            action_receipt?: Record<string, unknown>;
+            _meta?: { action_receipt?: Record<string, unknown> };
+          };
+        };
+        expect(res.result.action_receipt).toBeDefined();
+        expect(res.result._meta?.action_receipt).toEqual(
+          res.result.action_receipt,
+        );
+        const receipt = res.result.action_receipt!;
+        expect(receipt.receipt_version).toBe("v1");
+        expect(receipt.transport).toBe(transport);
+        expect(typeof receipt.duration_ms).toBe("number");
+        expect((receipt.duration_ms as number) >= 0).toBe(true);
+        expect(Number.isNaN(Date.parse(String(receipt.recorded_at)))).toBe(
+          false,
+        );
+        // Zero secret / raw arg / local path leakage inside action_receipt!
+        const serializedReceipt = JSON.stringify(receipt);
+        expect(serializedReceipt).not.toContain(secretToken);
+        expect(serializedReceipt).not.toContain("super-secret-rationale");
+        expect(serializedReceipt).not.toContain("/Users/");
+        expect(serializedReceipt).not.toContain("cookie");
+        return { isError: res.result.isError === true, receipt };
+      };
+
+      // 1. Succeeded
+      const ok = await invoke({
+        command: "brief today",
+        args: { window_hours: 24 },
+      });
+      expect(ok.isError).toBe(false);
+      expect(ok.receipt).toMatchObject({
+        command: "brief today",
+        tier: "A",
+        read_only_enforced: false,
+        dry_run: false,
+        outcome: "succeeded",
+        exit_code: 0,
+      });
+
+      // 2. Approval required (Tier C exit 6)
+      const approval = await invoke({
+        command: "room delete",
+        args: {
+          room_id: "room_one",
+          rationale: "super-secret-rationale Bearer cookie=123",
+        },
+      });
+      expect(approval.isError).toBe(false);
+      expect(approval.receipt).toMatchObject({
+        command: "room delete",
+        tier: "C",
+        read_only_enforced: false,
+        dry_run: false,
+        outcome: "approval_required",
+        exit_code: 6,
+      });
+
+      // 3. Denied (recursive mcp command)
+      const denied = await invoke({ command: "mcp serve" });
+      expect(denied.isError).toBe(true);
+      expect(denied.receipt).toMatchObject({
+        command: "mcp serve",
+        tier: "B",
+        outcome: "denied",
+        exit_code: 4,
+      });
+
+      // 4. Failed (unregistered command -> command: "unknown", tier: "unknown")
+      const unknown = await invoke({
+        command: "secret_super-secret-rationale_cmd",
+      });
+      expect(unknown.isError).toBe(true);
+      expect(unknown.receipt).toMatchObject({
+        command: "unknown",
+        tier: "unknown",
+        outcome: "failed",
+        exit_code: 2,
+      });
+
+      // 5. Failed upstream 400 with dry_run: true
+      const failedUpstream = await invoke({
+        command: "room update",
+        args: { room_id: "room_one", name: "super-secret-rationale" },
+        dry_run: true,
+      });
+      expect(failedUpstream.isError).toBe(true);
+      expect(failedUpstream.receipt).toMatchObject({
+        command: "room update",
+        tier: "B",
+        dry_run: true,
+        outcome: "failed",
+        exit_code: 2,
+      });
+    };
+
+    await runReceiptCheck("mcp_stdio");
+    await runReceiptCheck("mcp_http");
+  });
+
+  it("classifies exit-0 confirmation_pending and pending_approval responses as approval_required even when --fields/--compact strip status (P1)", async () => {
+    const { callTool } = createConfiguredServer(async (url) => {
+      const urlText = requestUrlText(url);
+      if (urlText.includes("/api/agent/v1/agents/updates")) {
+        return Response.json({
+          status: "confirmation_pending",
+          room_id: "room_one",
+          message_id: "msg_confirm_1",
+          interaction_id: "inter_confirm_1",
+        });
+      }
+      if (urlText.includes("/api/agent/v1/creation-approval-requests")) {
+        return Response.json({
+          accepted: true,
+          status: "pending_approval",
+          creation_approval_request_id: "req_room_create_1",
+          message_id: "msg_room_create_1",
+        });
+      }
+      throw new Error(`Unexpected URL: ${urlText}`);
+    });
+
+    // 1. agent update -> status: "confirmation_pending" (exit 0)
+    const agentPending = await callTool("invoke_capability", {
+      command: "agent update",
+      args: { prompt: "Updated instructions" },
+    });
+    expect(agentPending.isError).toBe(false);
+    expect(agentPending.parsed).toEqual({
+      status: "confirmation_pending",
+      room_id: "room_one",
+      message_id: "msg_confirm_1",
+      interaction_id: "inter_confirm_1",
+    });
+    const agentReceipt = (
+      agentPending.raw as {
+        result: { action_receipt?: Record<string, unknown> };
+      }
+    ).result.action_receipt;
+    expect(agentReceipt).toMatchObject({
+      receipt_version: "v1",
+      command: "agent update",
+      outcome: "approval_required",
+      exit_code: 0,
+    });
+
+    // 2. agent update with --fields + --compact stripping `status` from trimmed output
+    const agentPendingTrimmed = await callTool("invoke_capability", {
+      command: "agent update",
+      args: { prompt: "Updated instructions" },
+      fields: "message_id,interaction_id",
+      compact: true,
+    });
+    expect(agentPendingTrimmed.isError).toBe(false);
+    expect(agentPendingTrimmed.parsed).toEqual({
+      message_id: "msg_confirm_1",
+      interaction_id: "inter_confirm_1",
+    });
+    const agentTrimmedReceipt = (
+      agentPendingTrimmed.raw as {
+        result: { action_receipt?: Record<string, unknown> };
+      }
+    ).result.action_receipt;
+    expect(agentTrimmedReceipt).toMatchObject({
+      receipt_version: "v1",
+      command: "agent update",
+      outcome: "approval_required",
+      exit_code: 0,
+    });
+
+    // 3. room create -> status: "pending_approval" (exit 0), untrimmed and with --fields stripping `status`
+    const roomPending = await callTool("invoke_capability", {
+      command: "room create",
+      args: {
+        name: "Ops Room",
+        member_id: ["actor_two"],
+        content: "Coordinate rollout",
+      },
+    });
+    expect(roomPending.isError).toBe(false);
+    expect(roomPending.parsed).toEqual({
+      accepted: true,
+      status: "pending_approval",
+      creation_approval_request_id: "req_room_create_1",
+      message_id: "msg_room_create_1",
+    });
+    const roomUntrimmedReceipt = (
+      roomPending.raw as {
+        result: { action_receipt?: Record<string, unknown> };
+      }
+    ).result.action_receipt;
+    expect(roomUntrimmedReceipt).toMatchObject({
+      receipt_version: "v1",
+      command: "room create",
+      outcome: "approval_required",
+      exit_code: 0,
+    });
+
+    const roomPendingTrimmed = await callTool("invoke_capability", {
+      command: "room create",
+      args: {
+        name: "Ops Room",
+        member_id: ["actor_two"],
+        content: "Coordinate rollout",
+      },
+      fields: "creation_approval_request_id,message_id",
+      compact: true,
+    });
+    expect(roomPendingTrimmed.isError).toBe(false);
+    expect(roomPendingTrimmed.parsed).toEqual({
+      creation_approval_request_id: "req_room_create_1",
+      message_id: "msg_room_create_1",
+    });
+    const roomReceipt = (
+      roomPendingTrimmed.raw as {
+        result: { action_receipt?: Record<string, unknown> };
+      }
+    ).result.action_receipt;
+    expect(roomReceipt).toMatchObject({
+      receipt_version: "v1",
+      command: "room create",
+      outcome: "approval_required",
+      exit_code: 0,
+    });
+  });
+
+  it("supports describe_capability array args on skills preflight and since_ms on room catchup via invoke_capability (P2-1)", async () => {
+    const fakeBinDir = mkdtempSync(path.join(tmpdir(), "teamhub-mcp-p21-bin-"));
+    roots.push(fakeBinDir);
+    const toolPath = path.join(fakeBinDir, "my-mcp-bin");
+    writeFileSync(toolPath, "#!/bin/sh\n");
+    chmodSync(toolPath, 0o755);
+
+    const seenCatchupUrls: string[] = [];
+    const cwd = mkdtempSync(path.join(tmpdir(), "teamhub-mcp-p21-cwd-"));
+    const cfgDir = mkdtempSync(path.join(tmpdir(), "teamhub-mcp-p21-cfg-"));
+    roots.push(cwd, cfgDir);
+    const env = {
+      ...writeCliConfig(cfgDir, {
+        url: "https://teamhub.test",
+        token: "th_agent_p21_secret",
+        scope: { kind: "room", id: "room_one" },
+      }),
+      PATH: fakeBinDir,
+    };
+    const server = createMcpServer({
+      cwd,
+      env,
+      fetch: async (url) => {
+        const urlText = requestUrlText(url);
+        if (urlText.includes("/api/agent/v1/rooms/room_one/catchup")) {
+          seenCatchupUrls.push(urlText);
+          return Response.json({
+            room: { id: "room_one", name: "Ops Room", kind: "room" },
+            window: {
+              since: "2026-12-27T07:30:00Z",
+              until: "2026-12-27T08:00:00Z",
+              message_count: 0,
+              truncated: false,
+            },
+            highlights: [],
+            open_work_items: [],
+            pending_confirmations: [],
+            recent_runs: [],
+          });
+        }
+        throw new Error(`Unexpected URL: ${urlText}`);
+      },
+      readOnly: true,
+    });
+
+    const invoke = async (toolArgs: Record<string, unknown>) =>
+      (await server.handleRawJson(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "invoke_capability", arguments: toolArgs },
+        }),
+      )) as {
+        result?: {
+          content: Array<{ text: string }>;
+          isError?: boolean;
+          action_receipt?: Record<string, unknown>;
+        };
+        error?: { code: number; message: string };
+      };
+
+    // 1. skills preflight with schema-advertised array args
+    const preflightRes = await invoke({
+      command: "skills preflight",
+      args: {
+        commands: ["pulse goals", "brief today"],
+        mcp_tools: ["invoke_capability", "linger://brief/today"],
+        shared_cli: ["my-mcp-bin"],
+        offline: true,
+      },
+    });
+    expect(preflightRes.error).toBeUndefined();
+    expect(preflightRes.result?.isError).not.toBe(true);
+    const preflightParsed = JSON.parse(
+      preflightRes.result!.content[0]!.text,
+    ) as {
+      preflight_status: string;
+      required_max_tier: string;
+      missing_capabilities: string[];
+    };
+    expect(preflightParsed.preflight_status).toBe("ready");
+    expect(preflightParsed.required_max_tier).toBe("A");
+    expect(preflightParsed.missing_capabilities).toEqual([]);
+
+    // 2. room catchup with schema-advertised since_ms (30m = 1800000ms -> since=<RFC3339>)
+    const catchupSubHour = await invoke({
+      command: "room catchup",
+      args: { room_id: "room_one", since_ms: 1_800_000, limit: 15 },
+    });
+    expect(catchupSubHour.error).toBeUndefined();
+    expect(catchupSubHour.result?.isError).not.toBe(true);
+    expect(seenCatchupUrls[0]).toContain("since=");
+    expect(seenCatchupUrls[0]).toContain("limit=15");
+
+    // 3. room catchup with whole-hour since_ms (2h = 7200000ms -> since_hours=2)
+    const catchupWholeHour = await invoke({
+      command: "room catchup",
+      args: { room_id: "room_one", since_ms: 7_200_000 },
+    });
+    expect(catchupWholeHour.error).toBeUndefined();
+    expect(catchupWholeHour.result?.isError).not.toBe(true);
+    expect(seenCatchupUrls[1]).toContain("since_hours=2");
+
+    // 4. Invalid since_ms (0, negative, non-integer, or conflicting with since) -> -32602
+    for (const badArgs of [
+      { room_id: "room_one", since_ms: 0 },
+      { room_id: "room_one", since_ms: -60_000 },
+      { room_id: "room_one", since_ms: 1.5 },
+      { room_id: "room_one", since: "2h", since_ms: 7_200_000 },
+    ]) {
+      const badRes = await invoke({
+        command: "room catchup",
+        args: badArgs,
+      });
+      expect(badRes.error?.code, JSON.stringify(badArgs)).toBe(-32602);
+    }
+  });
+
+  it("classifies nested connector confirmation envelopes (gmail send) as approval_required across raw, --fields + --compact, and --max-tokens 64 on mcp_stdio and mcp_http (Round 2 P1)", async () => {
+    for (const transport of ["mcp_stdio", "mcp_http"] as const) {
+      const cwd = mkdtempSync(
+        path.join(tmpdir(), `teamhub-mcp-gmail-${transport}-cwd-`),
+      );
+      const cfgDir = mkdtempSync(
+        path.join(tmpdir(), `teamhub-mcp-gmail-${transport}-cfg-`),
+      );
+      roots.push(cwd, cfgDir);
+      const env = writeCliConfig(cfgDir, {
+        url: "https://teamhub.test",
+        token: "th_agent_gmail_confirm_secret_123456",
+        scope: { kind: "room", id: "room_one" },
+      });
+
+      const server = createMcpServer({
+        cwd,
+        env,
+        readOnly: false,
+        transport,
+        fetch: async (url, init) => {
+          const endpoint = requestUrlText(url);
+          const body = JSON.parse(
+            init?.body == null ? "{}" : requestBodyText(init.body),
+          ) as Record<string, unknown>;
+          if (endpoint.endsWith("/api/agent/v1/apps/account")) {
+            return Response.json({
+              status: "ready",
+              account: {
+                connection_id: "connection_gmail",
+                app_key: appKeys.gmail,
+                display_name: "Work Gmail",
+                identity_label: "owner@example.com",
+              },
+            });
+          }
+          if (endpoint.endsWith("/api/agent/v1/apps/tools/bind")) {
+            const slugs = Array.isArray(body.tool_slugs)
+              ? (body.tool_slugs as string[])
+              : [];
+            return Response.json({
+              tools: slugs.map((slug) => ({
+                tool_slug: slug,
+                tool_version: connectorVersions.gmail,
+                app_key: appKeys.gmail,
+                input_schema: (connectorSchemas as Record<string, unknown>)[
+                  slug
+                ] ?? { type: "object" },
+              })),
+            });
+          }
+          if (endpoint.endsWith("/api/agent/v1/apps/tools/execute")) {
+            return Response.json({
+              status: "confirmation_pending",
+              room_id: "room_one",
+              message_id: "msg_gmail_confirm_1",
+              interaction_id: "inter_gmail_confirm_1",
+            });
+          }
+          throw new Error(`Unexpected URL: ${endpoint}`);
+        },
+      });
+
+      const invokeGmailSend = async (extra: Record<string, unknown> = {}) => {
+        const res = (await server.handleRawJson(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: {
+              name: "invoke_capability",
+              arguments: {
+                command: "gmail send",
+                args: {
+                  to: "bob@example.com",
+                  subject: "Release Plan",
+                  content: "Please review the launch checklist.",
+                },
+                ...extra,
+              },
+            },
+          }),
+        )) as {
+          result: {
+            content: Array<{ text: string }>;
+            isError?: boolean;
+            action_receipt?: Record<string, unknown>;
+            _meta?: { action_receipt?: Record<string, unknown> };
+          };
+        };
+        expect(res.result.isError, transport).not.toBe(true);
+        expect(res.result.action_receipt, transport).toMatchObject({
+          receipt_version: "v1",
+          transport,
+          command: "gmail send",
+          read_only_enforced: false,
+          dry_run: false,
+          outcome: "approval_required",
+          exit_code: 0,
+        });
+        expect(res.result._meta?.action_receipt, transport).toEqual(
+          res.result.action_receipt,
+        );
+        // Zero secret / raw arg leakage in action_receipt.
+        const receiptText = JSON.stringify(res.result.action_receipt);
+        expect(receiptText).not.toContain("bob@example.com");
+        expect(receiptText).not.toContain("th_agent_gmail_confirm_secret");
+        return JSON.parse(res.result.content[0]!.text) as Record<
+          string,
+          unknown
+        >;
+      };
+
+      // 1. Raw response keeps full nested connector confirmation envelope intact.
+      const rawBody = await invokeGmailSend();
+      expect(rawBody.result).toEqual({
+        action: "confirmation_requested",
+        confirmation: {
+          status: "pending",
+          interactionId: "inter_gmail_confirm_1",
+          messageId: "msg_gmail_confirm_1",
+          roomId: "room_one",
+        },
+      });
+
+      // 2. --fields + --compact stripping `result` completely still yields approval_required.
+      const trimmedBody = await invokeGmailSend({
+        fields: "account.name",
+        compact: true,
+      });
+      expect(trimmedBody).toEqual({ account: { name: "gmail" } });
+
+      // 3. --max-tokens 64 output budget still yields approval_required.
+      const budgetedBody = await invokeGmailSend({ max_tokens: 64 });
+      expect(budgetedBody).toBeTruthy();
     }
   });
 });

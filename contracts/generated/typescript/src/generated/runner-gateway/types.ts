@@ -122,6 +122,7 @@ export type ServiceFeature =
   | "dsh_extensions"
   | "model_response_truncation"
   | "system_telemetry_pinned_source"
+  | "runtime_catalog_diagnostic_codes"
   | "runtime_diagnostics_pending";
 export type JsonValue =
   | null
@@ -307,6 +308,58 @@ export type CapabilityLocalAsrTranscribeExecute = LocalSkillCommandIdentity & {
   kind: "local_asr_transcribe";
   model_id?: LocalSpeechModelId;
   language?: LocalSpeechLanguage;
+  /**
+   * @maxItems 8
+   */
+  spoken_languages?:
+    | []
+    | [LocalSpokenLanguage]
+    | [LocalSpokenLanguage, LocalSpokenLanguage]
+    | [LocalSpokenLanguage, LocalSpokenLanguage, LocalSpokenLanguage]
+    | [
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+      ]
+    | [
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+      ]
+    | [
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+      ]
+    | [
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+      ]
+    | [
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+      ];
+  /**
+   * @maxItems 200
+   */
+  custom_vocabulary?: string[];
   use_gpu?: boolean;
   keep_loaded_seconds?: number;
   /**
@@ -315,6 +368,7 @@ export type CapabilityLocalAsrTranscribeExecute = LocalSkillCommandIdentity & {
   is_final?: boolean;
   audio_wav_base64: string;
 };
+export type LocalSpokenLanguage = string;
 /**
  * Ask the Computer to act on its localmodels tts library or runtime configuration.
  */
@@ -456,6 +510,9 @@ export type LocalAiControlAction =
   | "dsh_extensions_uninstall"
   | "dsh_extensions_probe"
   | "dsh_extensions_refresh_market"
+  | "cua_blocked_apps_get"
+  | "cua_blocked_apps_set"
+  | "cua_blocked_apps_list_running"
   | "local_benchmark_start"
   | "local_benchmark_status"
   | "local_benchmark_cancel"
@@ -2900,7 +2957,12 @@ export interface RuntimeDiagnostic {
       | "RUNTIME_NOT_INSTALLED"
       | "RUNTIME_AUTHENTICATION_REQUIRED"
       | "RUNTIME_INCOMPATIBLE"
-      | "RUNTIME_DIAGNOSTIC_FAILED";
+      | "RUNTIME_DIAGNOSTIC_FAILED"
+      | "RUNTIME_PROXY_UNREACHABLE"
+      | "RUNTIME_CATALOG_UPSTREAM_FAILED"
+      | "RUNTIME_CATALOG_TIMEOUT"
+      | "RUNTIME_CATALOG_EMPTY"
+      | "RUNTIME_CATALOG_STALE";
     message: string;
   };
   managed_services?: ManagedServices;

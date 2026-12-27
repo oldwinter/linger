@@ -53,6 +53,7 @@ fun BiometricLockScreen(
     onDismissError: (() -> Unit)? = null,
     onOpenSecuritySettings: (() -> Unit)? = null,
     onDisableLockAndUnlock: (() -> Unit)? = null,
+    onUseDevicePasscode: (() -> Unit)? = null,
 ) {
     val colors = TownTheme.colors
     val adaptive = TownTheme.adaptive
@@ -118,6 +119,13 @@ fun BiometricLockScreen(
                     onClick = onUnlock,
                     modifier = Modifier.widthIn(min = 200.dp),
                 )
+                if (onUseDevicePasscode != null) {
+                    TownSecondaryButton(
+                        label = stringResource(R.string.settings_lock_use_passcode),
+                        onClick = onUseDevicePasscode,
+                        modifier = Modifier.widthIn(min = 200.dp),
+                    )
+                }
                 if (!errorMessage.isNullOrBlank() && onOpenSecuritySettings != null) {
                     TownSecondaryButton(
                         label = stringResource(R.string.settings_lock_open_security_settings),

@@ -1,6 +1,7 @@
 package workspace
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -349,7 +350,20 @@ func acquireExistingTaskTempLock(dirRoot *os.Root, lockName string) (*os.File, b
 // are never falsely credited as freed bytes, and surfaces real deletion errors
 // instead of swallowing them.
 func PruneTaskTempDirsDetailed(base string, logger *slog.Logger) (TaskTempPruneReport, error) {
+	return PruneTaskTempDirsDetailedContext(context.Background(), base, logger)
+}
+
+// PruneTaskTempDirsDetailedContext behaves like PruneTaskTempDirsDetailed while
+// honoring ctx cancellation between directory entries so daemon shutdown never
+// blocks on large prune passes.
+func PruneTaskTempDirsDetailedContext(ctx context.Context, base string, logger *slog.Logger) (TaskTempPruneReport, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var report TaskTempPruneReport
+	if err := ctx.Err(); err != nil {
+		return report, err
+	}
 	baseInfo, err := os.Lstat(base)
 	if errors.Is(err, fs.ErrNotExist) {
 		return report, nil
@@ -372,6 +386,9 @@ func PruneTaskTempDirsDetailed(base string, logger *slog.Logger) (TaskTempPruneR
 		return report, err
 	}
 	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return report, err
+		}
 		name := entry.Name()
 		if !strings.HasPrefix(name, TaskTempDirPrefix) {
 			continue

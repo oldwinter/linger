@@ -114,6 +114,9 @@ function extractDeclaredTenantRoutes(): ReadonlySet<string> {
   if (declaredPaths.has("gallery")) {
     normalized.add("/library/gallery");
   }
+  if (declaredPaths.has("meetings")) {
+    normalized.add("/library/meetings");
+  }
   if (declaredPaths.has("tools")) {
     normalized.add("/settings/tools");
     for (const toolId of SETTINGS_TOOL_IDS) {
@@ -124,25 +127,26 @@ function extractDeclaredTenantRoutes(): ReadonlySet<string> {
 }
 
 describe("evolution-atlas manifest invariants", () => {
-  it("keeps schema version, v0.14.0 telemetry, epochs, lineages, and node IDs well-formed and unique", () => {
+  it("keeps schema version, v0.15.0 telemetry, epochs, lineages, and node IDs well-formed and unique", () => {
     expect(EVOLUTION_ATLAS_SCHEMA_VERSION).toBe(1);
-    expect(GENESIS_TELEMETRY.latestReleaseTag).toBe("v0.14.0");
-    expect(GENESIS_TELEMETRY.latestReleaseDate).toBe("2026-12-26");
+    expect(GENESIS_TELEMETRY.latestReleaseTag).toBe("v0.15.0");
+    expect(GENESIS_TELEMETRY.latestReleaseDate).toBe("2026-12-27");
     expect(EVOLUTION_ATLAS_EDITION).toBe(
       `${GENESIS_TELEMETRY.latestReleaseTag.slice(1)}.${GENESIS_TELEMETRY.latestReleaseDate.replaceAll("-", "")}`,
     );
-    expect(GENESIS_TELEMETRY.formalReleases).toBe(34);
-    expect(GENESIS_TELEMETRY.evolutionDays).toBe(44);
-    expect(GENESIS_TELEMETRY.forkExclusiveCommits).toBe(2916);
-    expect(GENESIS_TELEMETRY.mergedPrs).toBe(1406);
-    expect(GENESIS_TELEMETRY.upstreamSyncs).toBe(149);
-    expect(resolveCurrentVersionTag(undefined)).toBe("v0.14.0");
-    expect(resolveCurrentVersionTag("0.0.0")).toBe("v0.14.0");
+    expect(GENESIS_TELEMETRY.formalReleases).toBe(35);
+    expect(GENESIS_TELEMETRY.evolutionDays).toBe(45);
+    expect(GENESIS_TELEMETRY.forkExclusiveCommits).toBe(3185);
+    expect(GENESIS_TELEMETRY.mergedPrs).toBe(1678);
+    expect(GENESIS_TELEMETRY.upstreamSyncs).toBe(150);
+    expect(resolveCurrentVersionTag(undefined)).toBe("v0.15.0");
+    expect(resolveCurrentVersionTag("0.0.0")).toBe("v0.15.0");
+    expect(resolveCurrentVersionTag("0.15.0")).toBe("v0.15.0");
     expect(resolveCurrentVersionTag("0.14.0")).toBe("v0.14.0");
     expect(resolveCurrentVersionTag("0.13.0")).toBe("v0.13.0");
     expect(resolveCurrentVersionTag("0.12.0")).toBe("v0.12.0");
     expect(resolveCurrentVersionTag("0.11.0")).toBe("v0.11.0");
-    expect(resolveCurrentVersionTag("v0.14.0-beta.1")).toBe("v0.14.0-beta.1");
+    expect(resolveCurrentVersionTag("v0.15.0-beta.1")).toBe("v0.15.0-beta.1");
 
     // Promoted v0.7.x / v0.8.0 / v0.9.0 / v0.10.0 milestones
     expect(NODE_BY_ID["horizon-restart-resume-l2"]?.status).toBe("released");
@@ -413,12 +417,106 @@ describe("evolution-atlas manifest invariants", () => {
     });
     for (const node of current) {
       expect(node.status).toBe("released");
+      expect(node.date).toBe("2026-12-26");
+    }
+
+    const v015 = EVOLUTION_NODES.filter((node) => node.version === "v0.15.0");
+    expect(v015.map((node) => node.id)).toEqual([
+      "agent-ops-canvas-v015",
+      "active-goal-steering-v015",
+      "channel-reliability-run-bridge-v015",
+      "android-multi-engine-ai-v015",
+      "mobile-dual-mode-tactile-v015",
+      "desktop-cua-pip-containers-v015",
+      "agent-cli-diagnostics-dryrun-v015",
+      "cli-approval-stream-mcp-v015",
+      "terminal-schedules-keepawake-v015",
+      "meeting-workspace-3view-v015",
+      "chat-infographics-media-annotation-v015",
+      "wiki-rollback-drop-inbox-v015",
+      "standalone-unified-gateway-v015",
+      "privacy-shield-sandbox-passport-v015",
+      "daemon-adaptive-memory-v015",
+      "everyday-mode-declutter-v015",
+      "temporary-chat-composer-polish-v015",
+      "horizon-story-atlas-film-v015",
+    ]);
+    expect(NODE_BY_ID["agent-ops-canvas-v015"]).toMatchObject({
+      lineageId: "orchestration",
+      prominence: "anchor",
+      prs: [2534, 2336, 2504, 2629, 2594, 2414],
+      commits: [
+        "194a005a",
+        "dbf2aa99",
+        "2fe30496",
+        "e16a5ae8",
+        "82e70171",
+        "75418504",
+      ],
+      labFeatureId: "live-studio",
+      action: {
+        kind: "lab-route",
+        featureId: "live-studio",
+        pathSuffix: "/studio",
+      },
+    });
+    expect(NODE_BY_ID["android-multi-engine-ai-v015"]).toMatchObject({
+      lineageId: "horizon",
+      platforms: ["android"],
+      prs: [2337, 2503, 2574, 2653, 2680, 2500],
+      commits: [
+        "9dc9ec95",
+        "ba7ed4f8",
+        "bcbe82ac",
+        "0123da96",
+        "1da41a6d",
+        "2e7f5f9c",
+      ],
+      action: { kind: "route", pathSuffix: "/settings/phones" },
+    });
+    expect(NODE_BY_ID["agent-cli-diagnostics-dryrun-v015"]).toMatchObject({
+      lineageId: "workbench",
+      prs: [2672, 2712, 2584],
+      commits: ["91a7221f", "4118328a", "791a74ff"],
+      action: { kind: "route", pathSuffix: "/settings/tools/cli-tools" },
+    });
+    expect(NODE_BY_ID["meeting-workspace-3view-v015"]).toMatchObject({
+      lineageId: "knowledge",
+      prs: [2583, 2567],
+      commits: ["995063f3", "03610ae6"],
+      action: { kind: "route", pathSuffix: "/library/meetings" },
+    });
+    expect(NODE_BY_ID["standalone-unified-gateway-v015"]).toMatchObject({
+      lineageId: "sovereignty",
+      prs: [2555, 2261, 2659],
+      commits: ["542ea0b2", "493fecf3", "489325f4"],
+      action: { kind: "route", pathSuffix: "/settings/gateway" },
+    });
+    expect(NODE_BY_ID["everyday-mode-declutter-v015"]).toMatchObject({
+      lineageId: "craft",
+      prs: [2634, 2635, 2641, 2645, 2533, 2590],
+      commits: [
+        "35e643bc",
+        "19ac2e35",
+        "7bd1f3f0",
+        "17a9a721",
+        "eafb3cdf",
+        "ac0f8dda",
+      ],
+      action: {
+        kind: "route",
+        pathSuffix: "/settings/general",
+        labelKey: "actionOpenGeneralSettings",
+      },
+    });
+    for (const node of v015) {
+      expect(node.status).toBe("released");
       expect(node.date).toBe(GENESIS_TELEMETRY.latestReleaseDate);
     }
     const recent = EVOLUTION_NODES.filter((node) => node.recentDelta);
-    expect(recent).toHaveLength(50);
+    expect(recent).toHaveLength(63);
     expect(recent).toEqual(
-      EVOLUTION_NODES.filter((node) => /^v0\.(?:13|14)\./u.test(node.version)),
+      EVOLUTION_NODES.filter((node) => /^v0\.(?:14|15)\./u.test(node.version)),
     );
 
     expect(EVOLUTION_EPOCHS.map((epoch) => epoch.id)).toEqual([
@@ -448,8 +546,8 @@ describe("evolution-atlas manifest invariants", () => {
     }
   });
 
-  it("never skips v0.6.0 through v0.14.0 on the Genesis spine ruler and auto-derives future minors", () => {
-    const labels = buildSpineTicks("v0.14.0").map((tick) => tick.label);
+  it("never skips v0.6.0 through v0.15.0 on the Genesis spine ruler and auto-derives future minors", () => {
+    const labels = buildSpineTicks("v0.15.0").map((tick) => tick.label);
     expect(labels).toEqual([
       "PR #4",
       "v0.1.0",
@@ -466,8 +564,13 @@ describe("evolution-atlas manifest invariants", () => {
       "v0.12.0",
       "v0.13.0",
       "v0.14.0",
+      "v0.15.0",
     ]);
     expect(buildSpineTicks().find((t) => t.isNow)).toMatchObject({
+      label: "v0.15.0",
+      focusNodeId: "agent-ops-canvas-v015",
+    });
+    expect(buildSpineTicks("v0.14.0").find((t) => t.isNow)).toMatchObject({
       label: "v0.14.0",
       focusNodeId: "model-storage-v014",
     });
@@ -476,16 +579,16 @@ describe("evolution-atlas manifest invariants", () => {
     );
 
     // Running on a newer future version preserves every prior minor tick
-    const futureLabels = buildSpineTicks("0.15.0").map((tick) => tick.label);
-    expect(futureLabels).toEqual([...labels, "v0.15.0"]);
+    const futureLabels = buildSpineTicks("0.16.0").map((tick) => tick.label);
+    expect(futureLabels).toEqual([...labels, "v0.16.0"]);
 
     // Auto-derivation picks up new minor versions added to nodes without duplicating existing ones
     const synthetic = deriveFormalSpineReleases([
       ...EVOLUTION_NODES,
       {
         ...EVOLUTION_NODES[0]!,
-        id: "synthetic-v0150",
-        version: "v0.15.0",
+        id: "synthetic-v0160",
+        version: "v0.16.0",
         epochId: "craft",
         status: "released",
       },
@@ -570,6 +673,7 @@ describe("evolution-atlas manifest invariants", () => {
       ["v0.12.0", "v0.12.0"],
       ["v0.13.0", "v0.13.0"],
       ["v0.14.0", "v0.14.0"],
+      ["v0.15.0", "v0.15.0"],
       ["v0.100.0", "v0.100.0"],
       ["v1.1.0", "v1.1.0"],
       ["v1.10.0", "v1.10.0"],

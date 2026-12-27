@@ -216,6 +216,27 @@ describe("Document Runtime apply contract", () => {
     expect((await post(valid)).status).toBe(404);
     expect(bodies.saves).toHaveLength(0);
   });
+
+  it.each(["constructor", "toString", "valueOf", "__proto__"])(
+    "returns 422 validation_failed for edit_document prototype key command=%s",
+    async (command) => {
+      const { post } = await applyFixture("Body");
+      const response = await post(
+        semantic([
+          {
+            kind: "edit_document",
+            parser_version: "markdown-v1",
+            command,
+          },
+        ]),
+      );
+      expect(response.status).toBe(422);
+      await expect(response.json()).resolves.toMatchObject({
+        code: "validation_failed",
+        retryable: false,
+      });
+    },
+  );
 });
 
 function request() {

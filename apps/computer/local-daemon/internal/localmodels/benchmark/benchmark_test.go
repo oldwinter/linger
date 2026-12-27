@@ -17,6 +17,7 @@ import (
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels/multimodal"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/testgorace"
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
 
@@ -314,7 +315,7 @@ func Test24GBMultimodalArbitration10RoundStress(t *testing.T) {
 	}
 	mfluxAdapter, err := multimodal.NewMFluxAdapter(multimodal.MFluxConfig{
 		BinaryPath:     testBin,
-		Env:            []string{"LINGER_BENCH_MFLUX_HELPER=1"},
+		Env:            testgorace.WithSlice([]string{"LINGER_BENCH_MFLUX_HELPER=1"}),
 		IdleTTL:        45 * time.Millisecond,
 		StartupTimeout: 5 * time.Second,
 		RequestTimeout: 5 * time.Second,

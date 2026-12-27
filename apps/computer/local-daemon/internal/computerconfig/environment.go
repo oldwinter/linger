@@ -1,10 +1,20 @@
 package computerconfig
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"log/slog"
+	"net"
+	"net/url"
 	"os"
 	"runtime"
+	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
 )
 
 // baseRuntimeAllowlist enumerates the minimal non-secret OS, locale, proxy,
@@ -249,15 +259,303 @@ func RuntimeEnvironmentForRuntime(
 	return result
 }
 
+// RuntimeProxyOverride holds runtime proxy settings pushed dynamically by the
+// Desktop shell over Desktop Bridge. When set, it supersedes startup
+// LINGER_RUNTIME_*_PROXY environment variables so detached daemons that survive
+// Desktop restarts or connect-timeout retries never stay pinned to a closed
+// loopback relay port.
+type RuntimeProxyOverride struct {
+	HTTPSProxy string
+	HTTPProxy  string
+	NoProxy    string
+}
+
+const (
+	defaultLoopbackProxyDialTimeout = 150 * time.Millisecond
+	defaultLoopbackProxyCacheTTL    = 5 * time.Second
+)
+
+type loopbackProxyCacheEntry struct {
+	alive     bool
+	checkedAt time.Time
+}
+
+var (
+	runtimeProxyOverride atomic.Pointer[RuntimeProxyOverride]
+
+	loopbackProxyMu          sync.Mutex
+	loopbackProxyCache       = map[string]loopbackProxyCacheEntry{}
+	loopbackProxyDialTimeout = defaultLoopbackProxyDialTimeout
+	loopbackProxyCacheTTL    = defaultLoopbackProxyCacheTTL
+	loopbackProxyNow         = time.Now
+	loopbackProxyDialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		dialer := net.Dialer{Timeout: loopbackProxyDialTimeout}
+		return dialer.DialContext(ctx, network, address)
+	}
+)
+
+// SetRuntimeProxyOverride atomically updates the Desktop-supplied runtime proxy
+// override and immediately invalidates any cached loopback liveness probes.
+func SetRuntimeProxyOverride(override RuntimeProxyOverride) {
+	cleaned := RuntimeProxyOverride{
+		HTTPSProxy: strings.TrimSpace(override.HTTPSProxy),
+		HTTPProxy:  strings.TrimSpace(override.HTTPProxy),
+		NoProxy:    strings.TrimSpace(override.NoProxy),
+	}
+	runtimeProxyOverride.Store(&cleaned)
+	InvalidateLoopbackProxyCache()
+}
+
+// ClearRuntimeProxyOverride clears the Desktop-supplied runtime proxy override
+// and invalidates cached loopback liveness probes.
+func ClearRuntimeProxyOverride() {
+	runtimeProxyOverride.Store(nil)
+	InvalidateLoopbackProxyCache()
+}
+
+// InvalidateLoopbackProxyCache clears cached loopback proxy TCP liveness entries.
+func InvalidateLoopbackProxyCache() {
+	loopbackProxyMu.Lock()
+	clear(loopbackProxyCache)
+	loopbackProxyMu.Unlock()
+}
+
+// SanitizeProxyURLForLog removes embedded credentials from a proxy URL before
+// logging.
+func SanitizeProxyURLForLog(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed.Host == "" {
+		return ""
+	}
+	parsed.User = nil
+	parsed.RawQuery = ""
+	parsed.Fragment = ""
+	return parsed.String()
+}
+
+// IsLoopbackProxyURL reports whether raw is a proxy URL targeting a loopback
+// host (127.0.0.1, localhost, ::1, or any loopback IP) and returns its
+// normalized host:port dial target.
+func IsLoopbackProxyURL(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", false
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed.Host == "" {
+		return "", false
+	}
+	host := strings.TrimSpace(parsed.Hostname())
+	if host == "" {
+		return "", false
+	}
+	isLoopback := strings.EqualFold(host, "localhost")
+	if !isLoopback {
+		if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+			isLoopback = true
+		}
+	}
+	if !isLoopback {
+		return "", false
+	}
+	port := parsed.Port()
+	if port == "" {
+		switch strings.ToLower(parsed.Scheme) {
+		case "https":
+			port = "443"
+		case "socks5", "socks5h", "socks4", "socks":
+			port = "1080"
+		default:
+			port = "80"
+		}
+	}
+	return net.JoinHostPort(host, port), true
+}
+
+func isLoopbackConnRefused(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, syscall.ECONNREFUSED) {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "connection refused") ||
+		strings.Contains(lower, "actively refused")
+}
+
+func isLoopbackProxyAlive(ctx context.Context, hostPort string) bool {
+	if hostPort == "" {
+		return true
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	now := loopbackProxyNow()
+	loopbackProxyMu.Lock()
+	if entry, ok := loopbackProxyCache[hostPort]; ok && now.Sub(entry.checkedAt) < loopbackProxyCacheTTL {
+		loopbackProxyMu.Unlock()
+		return entry.alive
+	}
+	dialFn := loopbackProxyDialContext
+	timeout := loopbackProxyDialTimeout
+	loopbackProxyMu.Unlock()
+
+	if ctx.Err() != nil {
+		return true
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	conn, err := dialFn(probeCtx, "tcp", hostPort)
+	if err == nil {
+		_ = conn.Close()
+		loopbackProxyMu.Lock()
+		loopbackProxyCache[hostPort] = loopbackProxyCacheEntry{alive: true, checkedAt: loopbackProxyNow()}
+		loopbackProxyMu.Unlock()
+		return true
+	}
+	if ctx.Err() != nil {
+		return true
+	}
+	alive := !isLoopbackConnRefused(err)
+	loopbackProxyMu.Lock()
+	loopbackProxyCache[hostPort] = loopbackProxyCacheEntry{alive: alive, checkedAt: loopbackProxyNow()}
+	loopbackProxyMu.Unlock()
+	return alive
+}
+
+func lookupEnvFold(source map[string]string, name string) string {
+	if value, ok := source[name]; ok && value != "" {
+		return value
+	}
+	for key, value := range source {
+		if strings.EqualFold(key, name) && value != "" {
+			return value
+		}
+	}
+	return ""
+}
+
 // RuntimeProxyEnvironment returns Desktop's short-lived proxy overrides for
-// runtime children. Detached jobs and daemon HTTP clients must not inherit them.
+// runtime children. Dynamic Desktop Bridge overrides take precedence over
+// startup LINGER_RUNTIME_*_PROXY environment variables. Detached jobs and
+// daemon HTTP clients must not inherit them.
 func RuntimeProxyEnvironment() map[string]string {
+	return RuntimeProxyEnvironmentFromEnv(nil)
+}
+
+// RuntimeProxyEnvironmentFromEnv returns Desktop's short-lived proxy overrides
+// for runtime children. Dynamic Desktop Bridge overrides take precedence over
+// LINGER_RUNTIME_*_PROXY values read from source (or os.Getenv when source is
+// nil).
+func RuntimeProxyEnvironmentFromEnv(source map[string]string) map[string]string {
 	overrides := make(map[string]string)
-	if proxy := os.Getenv("LINGER_RUNTIME_HTTPS_PROXY"); proxy != "" {
+	if active := runtimeProxyOverride.Load(); active != nil {
+		if active.HTTPSProxy != "" {
+			overrides["HTTPS_PROXY"] = active.HTTPSProxy
+		}
+		if active.HTTPProxy != "" {
+			overrides["HTTP_PROXY"] = active.HTTPProxy
+		}
+		if active.NoProxy != "" {
+			overrides["NO_PROXY"] = active.NoProxy
+		}
+		return overrides
+	}
+	lookupEnv := os.Getenv
+	if source != nil {
+		lookupEnv = func(key string) string {
+			return lookupEnvFold(source, key)
+		}
+	}
+	if proxy := lookupEnv("LINGER_RUNTIME_HTTPS_PROXY"); proxy != "" {
 		overrides["HTTPS_PROXY"] = proxy
 	}
-	if proxy := os.Getenv("LINGER_RUNTIME_HTTP_PROXY"); proxy != "" {
+	if proxy := lookupEnv("LINGER_RUNTIME_HTTP_PROXY"); proxy != "" {
 		overrides["HTTP_PROXY"] = proxy
 	}
+	if noProxy := lookupEnv("LINGER_RUNTIME_NO_PROXY"); noProxy != "" {
+		overrides["NO_PROXY"] = noProxy
+	}
 	return overrides
+}
+
+// ResolveHealthyRuntimeProxyEnvironment returns RuntimeProxyEnvironment with
+// any dead loopback proxy (ECONNREFUSED) stripped so a closed Desktop relay
+// listener is never injected into runtime subprocesses.
+func ResolveHealthyRuntimeProxyEnvironment(ctx context.Context) map[string]string {
+	overrides, _ := ResolveHealthyRuntimeProxyEnvironmentWithReport(ctx, nil)
+	return overrides
+}
+
+// ResolveHealthyRuntimeProxyEnvironmentWithReport resolves runtime proxy
+// overrides from Desktop Bridge or source (falling back to process env when
+// source is nil), strips any dead loopback proxy (ECONNREFUSED), and returns
+// both the surviving proxy map and the deduplicated sorted list of stripped
+// loopback host:port targets.
+func ResolveHealthyRuntimeProxyEnvironmentWithReport(ctx context.Context, source map[string]string) (map[string]string, []string) {
+	overrides := RuntimeProxyEnvironmentFromEnv(source)
+	var stripped []string
+	for _, key := range []string{"HTTPS_PROXY", "HTTP_PROXY"} {
+		proxy := overrides[key]
+		hostPort, isLoopback := IsLoopbackProxyURL(proxy)
+		if !isLoopback {
+			continue
+		}
+		if !isLoopbackProxyAlive(ctx, hostPort) {
+			slog.Warn("runner.runtime_proxy.loopback_dead",
+				"env_key", key,
+				"proxy_host", hostPort,
+			)
+			delete(overrides, key)
+			if !slices.Contains(stripped, hostPort) {
+				stripped = append(stripped, hostPort)
+			}
+		}
+	}
+	slices.Sort(stripped)
+	return overrides, stripped
+}
+
+// StripDeadLoopbackProxyFromEnv removes any dead loopback proxy entries
+// (HTTPS_PROXY, HTTP_PROXY, ALL_PROXY, case-insensitive) from env and reports
+// whether any entry was removed.
+func StripDeadLoopbackProxyFromEnv(ctx context.Context, env map[string]string) bool {
+	return len(StripDeadLoopbackProxyFromEnvWithReport(ctx, env)) > 0
+}
+
+// StripDeadLoopbackProxyFromEnvWithReport removes any dead loopback proxy
+// entries (HTTPS_PROXY, HTTP_PROXY, ALL_PROXY, case-insensitive) from env and
+// returns the deduplicated sorted list of stripped loopback host:port targets.
+func StripDeadLoopbackProxyFromEnvWithReport(ctx context.Context, env map[string]string) []string {
+	if len(env) == 0 {
+		return nil
+	}
+	var stripped []string
+	for key, val := range env {
+		upper := strings.ToUpper(key)
+		if upper != "HTTPS_PROXY" && upper != "HTTP_PROXY" && upper != "ALL_PROXY" {
+			continue
+		}
+		hostPort, isLoopback := IsLoopbackProxyURL(val)
+		if !isLoopback {
+			continue
+		}
+		if !isLoopbackProxyAlive(ctx, hostPort) {
+			slog.Warn("runner.runtime_proxy.loopback_dead",
+				"env_key", upper,
+				"proxy_host", hostPort,
+			)
+			delete(env, key)
+			if !slices.Contains(stripped, hostPort) {
+				stripped = append(stripped, hostPort)
+			}
+		}
+	}
+	slices.Sort(stripped)
+	return stripped
 }

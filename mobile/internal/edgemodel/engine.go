@@ -282,6 +282,7 @@ type EdgeModel struct {
 	bridgeBackend      BackendKind
 	bridgeModels       []string
 	bridgeModelDetails []BridgeModelInfo
+	bridgeModelBytes   map[string]int64
 	bridgeResident     map[string]int64
 	nextLeaseID        uint64
 	inFlightLeases     map[uint64]inFlightLease
@@ -421,6 +422,7 @@ func (m *EdgeModel) SetBridgeEngine(eng Engine) {
 	m.bridgeReachable = false
 	m.bridgeModels = nil
 	m.bridgeModelDetails = nil
+	m.bridgeModelBytes = nil
 	m.bridgeResident = nil
 	m.bridgeHealth = nil
 	m.bridgeHealthSynced = time.Time{}
@@ -450,6 +452,7 @@ func (m *EdgeModel) Configure(prefs config.EdgeAIPreferences) {
 		m.bridgeReachable = false
 		m.bridgeModels = nil
 		m.bridgeModelDetails = nil
+		m.bridgeModelBytes = nil
 		m.bridgeResident = nil
 		m.bridgeHealth = nil
 		m.bridgeHealthSynced = time.Time{}
@@ -523,6 +526,7 @@ func (m *EdgeModel) ProbeBridge(ctx context.Context) EngineStatus {
 				m.bridgeReachable = false
 				m.bridgeModels = nil
 				m.bridgeModelDetails = nil
+				m.bridgeModelBytes = nil
 				m.bridgeResident = nil
 				m.bridgeHealth = nil
 				m.bridgeHealthSynced = time.Time{}
@@ -541,6 +545,7 @@ func (m *EdgeModel) ProbeBridge(ctx context.Context) EngineStatus {
 			m.bridgeReachable = false
 			m.bridgeModels = nil
 			m.bridgeModelDetails = nil
+			m.bridgeModelBytes = nil
 			m.bridgeResident = nil
 			m.bridgeHealth = nil
 			m.bridgeHealthSynced = time.Time{}
@@ -595,6 +600,7 @@ func (m *EdgeModel) DiscoverBridge(ctx context.Context, candidates ...BridgeCand
 		m.bridgeReachable = false
 		m.bridgeModels = nil
 		m.bridgeModelDetails = nil
+		m.bridgeModelBytes = nil
 		m.pruneBridgeResidentForUnreachableLocked()
 		m.bridgeHealth = nil
 		m.bridgeHealthSynced = time.Time{}
@@ -616,6 +622,7 @@ func (m *EdgeModel) DiscoverBridge(ctx context.Context, candidates ...BridgeCand
 	if replaced {
 		m.bridgeGen++
 		m.attachBridgeLocked(disc.Engine)
+		m.bridgeModelBytes = nil
 		m.bridgeResident = nil
 	}
 	m.bridgeURL = disc.Candidate.URL
@@ -669,6 +676,7 @@ func (m *EdgeModel) applyProbeResultLocked(res ProbeResult, err error, lifecycle
 		m.bridgeReachable = false
 		m.bridgeModels = nil
 		m.bridgeModelDetails = nil
+		m.bridgeModelBytes = nil
 		m.pruneBridgeResidentForUnreachableLocked()
 		m.resetBridgeCatalogMetadataLocked()
 		m.bridgeHealth = cloneBridgeHealth(res.Health)
@@ -747,6 +755,17 @@ func (m *EdgeModel) applyProbeResultLocked(res ProbeResult, err error, lifecycle
 	}
 	m.lastProbeErr = ""
 
+	bridgeModelBytes := make(map[string]int64, len(detailByID))
+	for id, detail := range detailByID {
+		if detail.MemoryMB < 0 {
+			// Fail closed on negative bridge-reported footprints without mutating catalog baselines.
+			bridgeModelBytes[id] = math.MaxInt64
+		} else if detail.MemoryMB > 0 {
+			bridgeModelBytes[id] = mbToBytesSaturating(detail.MemoryMB)
+		}
+	}
+	m.bridgeModelBytes = bridgeModelBytes
+
 	catalogBytesByID := make(map[string]int64, len(m.models))
 	prevBackendByID := make(map[string]BackendKind, len(m.models))
 	for i := range m.models {
@@ -754,16 +773,8 @@ func (m *EdgeModel) applyProbeResultLocked(res ProbeResult, err error, lifecycle
 		prevBackendByID[idStr] = m.models[i].ActiveBackend
 		if _, advertised := modelSet[idStr]; advertised {
 			m.models[i].ActiveBackend = res.Backend
-			if detail, ok := detailByID[idStr]; ok {
-				if detail.Quantization != "" {
-					m.models[i].Quant = detail.Quantization
-				}
-				if detail.MemoryMB < 0 {
-					// Fail closed on negative bridge-reported footprints so malformed metadata cannot bypass guardrails.
-					m.models[i].MemoryBytes = math.MaxInt64
-				} else if detail.MemoryMB > 0 {
-					m.models[i].MemoryBytes = mbToBytesSaturating(detail.MemoryMB)
-				}
+			if detail, ok := detailByID[idStr]; ok && detail.Quantization != "" {
+				m.models[i].Quant = detail.Quantization
 			}
 		} else if m.models[i].ActiveBackend != "" && m.models[i].ActiveBackend != BackendBuiltin {
 			m.restoreModelDefaultsLocked(i)
@@ -981,7 +992,9 @@ func (m *EdgeModel) resolveGuardrailInputsLocked(tel DeviceTelemetry) (DeviceTel
 			batterySafe = false
 		}
 		if m.bridgeHealth.MemoryLimitMB < 0 {
-			effectivePolicy.MaxMemoryMB = -1
+			// Fail closed on negative bridge-reported memory limits so malformed
+			// telemetry cannot fall back to an unrestricted budget.
+			effectivePolicy.MaxMemoryMB = m.bridgeHealth.MemoryLimitMB
 		} else if m.bridgeHealth.MemoryLimitMB > 0 {
 			if effectivePolicy.MaxMemoryMB <= 0 || m.bridgeHealth.MemoryLimitMB < effectivePolicy.MaxMemoryMB {
 				effectivePolicy.MaxMemoryMB = m.bridgeHealth.MemoryLimitMB
@@ -994,11 +1007,15 @@ func (m *EdgeModel) resolveGuardrailInputsLocked(tel DeviceTelemetry) (DeviceTel
 func (m *EdgeModel) evaluateGuardrailsLocked(enabled bool, tel DeviceTelemetry, requestedModelBytes int64) (DeviceTelemetry, BudgetDecision, GuardrailStatus) {
 	effectiveTel, effectivePolicy, batterySafe, source, syncedAt := m.resolveGuardrailInputsLocked(tel)
 	budget := evaluateBudgetPolicyWithBattery(enabled, effectivePolicy, effectiveTel, batterySafe, requestedModelBytes)
+	guardrailMemoryLimitMB := effectivePolicy.MaxMemoryMB
+	if guardrailMemoryLimitMB < 0 {
+		guardrailMemoryLimitMB = 0
+	}
 	guardrails := GuardrailStatus{
 		ThermalState:     effectiveTel.Thermal,
 		ThermalThrottled: isThermalThrottled(effectivePolicy.ThermalGuard, effectiveTel.Thermal),
 		BatterySafe:      batterySafe,
-		MemoryLimitMB:    effectivePolicy.MaxMemoryMB,
+		MemoryLimitMB:    guardrailMemoryLimitMB,
 		Degraded:         budget.Degraded,
 		ReasonCode:       budget.ReasonCode,
 		Source:           source,
@@ -1128,6 +1145,10 @@ func (m *EdgeModel) modelMemoryBytesLocked(modelID ModelID) int64 {
 		}
 	}
 	if m.bridgeReachable {
+		if bridgeBytes, ok := m.bridgeModelBytes[string(modelID)]; ok {
+			bytes = bridgeBytes
+			found = true
+		}
 		if resBytes, ok := m.bridgeResident[string(modelID)]; ok {
 			if !found {
 				return resBytes
@@ -1156,10 +1177,14 @@ func (m *EdgeModel) residentBridgeOnlyBytesLocked(excludeID ModelID) int64 {
 				continue
 			}
 			id := string(prof.ID)
+			memBytes := prof.MemoryBytes
+			if bridgeBytes, ok := m.bridgeModelBytes[id]; ok {
+				memBytes = bridgeBytes
+			}
 			if prev, exists := currentByID[id]; exists {
-				currentByID[id] = maxFootprintBytes(prev, prof.MemoryBytes)
+				currentByID[id] = maxFootprintBytes(prev, memBytes)
 			} else {
-				currentByID[id] = prof.MemoryBytes
+				currentByID[id] = memBytes
 			}
 		}
 	}
@@ -1256,10 +1281,14 @@ func (m *EdgeModel) residentBridgeBytesLocked(excludeID ModelID) int64 {
 				continue
 			}
 			id := string(prof.ID)
+			memBytes := prof.MemoryBytes
+			if bridgeBytes, ok := m.bridgeModelBytes[id]; ok {
+				memBytes = bridgeBytes
+			}
 			if prev, exists := currentByID[id]; exists {
-				currentByID[id] = maxFootprintBytes(prev, prof.MemoryBytes)
+				currentByID[id] = maxFootprintBytes(prev, memBytes)
 			} else {
-				currentByID[id] = prof.MemoryBytes
+				currentByID[id] = memBytes
 			}
 		}
 	}
@@ -1414,10 +1443,14 @@ func (m *EdgeModel) confirmedBridgeResidentBytesLocked(id ModelID) int64 {
 	for _, prof := range m.models {
 		if prof.ID == id {
 			if prof.State == ModelStateLoaded && m.isBridgeBackedModelLocked(prof) {
+				memBytes := prof.MemoryBytes
+				if bridgeBytes, ok := m.bridgeModelBytes[string(id)]; ok {
+					memBytes = bridgeBytes
+				}
 				if bytes == 0 {
-					bytes = prof.MemoryBytes
+					bytes = memBytes
 				} else {
-					bytes = maxFootprintBytes(bytes, prof.MemoryBytes)
+					bytes = maxFootprintBytes(bytes, memBytes)
 				}
 			}
 			break
@@ -1746,6 +1779,11 @@ func (m *EdgeModel) LoadModelContext(ctx context.Context, id ModelID) error {
 					return nil
 				}
 
+				retainBytes := reserveBytes
+				if m.bridgeGen == gen && m.bridgeKey.matches(engKey) && m.bridgeReachable {
+					retainBytes = maxFootprintBytes(retainBytes, m.modelMemoryBytesLocked(id))
+				}
+
 				var unloadH *unloadHandle
 				shouldUnload := m.canRollbackUnloadLocked(engKey, gen, id, leaseID)
 				if shouldUnload {
@@ -1753,25 +1791,25 @@ func (m *EdgeModel) LoadModelContext(ctx context.Context, id ModelID) error {
 					// unload completion, so barrier residentBytes stays 0 while
 					// in-flight to avoid double-counting ReservedMemoryBytes +
 					// ResidentMemoryBytes, while retainOnFailureBytes transfers
-					// reserveBytes into m.retainedEvictions if rollback fails.
-					unloadH = m.beginUnloadLocked(engKey, id, gen, 0, reserveBytes)
+					// retainBytes into m.retainedEvictions if rollback fails.
+					unloadH = m.beginUnloadLocked(engKey, id, gen, 0, retainBytes)
 				} else {
 					// When handing off eviction to an already-active same-gen
-					// unload barrier, transfer reserveBytes onto the barrier
+					// unload barrier, transfer retainBytes onto the barrier
 					// (and current-gen bridgeResident) atomically as leaseID is
 					// released so the model's footprint stays charged until the
 					// active UnloadModel actually completes.
-					if b := m.activeUnloadBarrierLocked(engKey, id); b != nil && b.gen == gen && reserveBytes != 0 {
-						b.residentBytes = maxFootprintBytes(b.residentBytes, reserveBytes)
-						b.retainOnFailureBytes = maxFootprintBytes(b.retainOnFailureBytes, reserveBytes)
+					if b := m.activeUnloadBarrierLocked(engKey, id); b != nil && b.gen == gen && retainBytes != 0 {
+						b.residentBytes = maxFootprintBytes(b.residentBytes, retainBytes)
+						b.retainOnFailureBytes = maxFootprintBytes(b.retainOnFailureBytes, retainBytes)
 						if m.bridgeGen == gen && m.bridgeKey.matches(engKey) {
 							if m.bridgeResident == nil {
 								m.bridgeResident = make(map[string]int64)
 							}
 							if prev, exists := m.bridgeResident[string(id)]; exists {
-								m.bridgeResident[string(id)] = maxFootprintBytes(prev, reserveBytes)
+								m.bridgeResident[string(id)] = maxFootprintBytes(prev, retainBytes)
 							} else {
-								m.bridgeResident[string(id)] = reserveBytes
+								m.bridgeResident[string(id)] = retainBytes
 							}
 						}
 					}
@@ -2138,6 +2176,7 @@ func (m *EdgeModel) Close() error {
 	m.bridgeBackend = ""
 	m.bridgeModels = nil
 	m.bridgeModelDetails = nil
+	m.bridgeModelBytes = nil
 	m.bridgeResident = nil
 	m.bridgeHealth = nil
 	m.bridgeHealthSynced = time.Time{}
@@ -2166,11 +2205,15 @@ func (m *EdgeModel) Status() EngineStatus {
 	effectiveTel, policy, batterySafe, source, syncedAt := m.resolveGuardrailInputsLocked(tel)
 	globalBudget := evaluateBudgetPolicyWithBattery(m.prefs.Enabled, policy, effectiveTel, batterySafe, 0)
 	budget := evaluateBudgetPolicyWithBattery(m.prefs.Enabled, policy, effectiveTel, batterySafe, m.residentBridgeBytesLocked(""))
+	guardrailMemoryLimitMB := policy.MaxMemoryMB
+	if guardrailMemoryLimitMB < 0 {
+		guardrailMemoryLimitMB = 0
+	}
 	guardrails := GuardrailStatus{
 		ThermalState:     effectiveTel.Thermal,
 		ThermalThrottled: isThermalThrottled(policy.ThermalGuard, effectiveTel.Thermal),
 		BatterySafe:      batterySafe,
-		MemoryLimitMB:    policy.MaxMemoryMB,
+		MemoryLimitMB:    guardrailMemoryLimitMB,
 		Degraded:         budget.Degraded,
 		ReasonCode:       budget.ReasonCode,
 		Source:           source,
@@ -2188,6 +2231,11 @@ func (m *EdgeModel) Status() EngineStatus {
 
 	modelsCopy := make([]ModelProfile, len(m.models))
 	for i, prof := range m.models {
+		if m.bridgeReachable {
+			if bridgeBytes, ok := m.bridgeModelBytes[string(prof.ID)]; ok {
+				prof.MemoryBytes = bridgeBytes
+			}
+		}
 		switch {
 		case prof.State == ModelStateLoaded:
 			if m.prefs.Enabled && budget.Degraded {

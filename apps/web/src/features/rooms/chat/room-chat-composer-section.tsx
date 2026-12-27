@@ -110,10 +110,6 @@ import { useRoomRuntimeSlashCommands } from "./runtime-slash-lingerx/use-room-ru
 import { RoomChatComposerNotices } from "./room-chat-composer-notices";
 import { RoomExecutionDock } from "./message-timeline";
 
-const StreamingScrollToggle = lazy(async () => ({
-  default: (await import("./chat-ux-lingerx/streaming-scroll-toggle"))
-    .StreamingScrollToggle,
-}));
 const LazyRoomArchivedBanner = lazy(async () => ({
   default: (await import("../room-archived-banner")).RoomArchivedBanner,
 }));
@@ -1536,7 +1532,9 @@ export function RoomChatComposerSection({
         </div>
       ) : null}
       <RoomComposerDock
-        onRetry={() => void agentDirectory.refetch()}
+        onRetry={() =>
+          Promise.all([agentDirectory.refetch(), agentAvailability.refetch()])
+        }
         outboxError={delivery.outboxError}
         state={directPeerState}
       >
@@ -1865,28 +1863,21 @@ export function RoomChatComposerSection({
           slashCommands={slashCommands}
           slashSectionLabel={t(localJuryEntryMessages.slashSectionRoomActions)}
           toolbarAddon={
-            <div className="flex shrink-0 flex-wrap items-center gap-1">
-              <Suspense fallback={null}>
-                <ComposerPrivacyShield
-                  agentWorking={agentWorking}
-                  directAgentRuntime={directAgentRegistration?.runtime}
-                  draftBody={deferredDraftBody}
-                  onChannelSync={handleChannelSync}
-                  onDraftCheckerSync={handleDraftCheckerSync}
-                  onOpenJury={localJuryEnabled ? openJuryDialog : undefined}
-                  onOverviewSync={handleOverviewSync}
-                  onReplaceDraftBody={handleReplaceDraftBody}
-                  roomId={roomId}
-                  teamHubClient={client}
-                  tenantId={tenantId}
-                />
-              </Suspense>
-              {!initialChat && !room.channel ? (
-                <Suspense fallback={null}>
-                  <StreamingScrollToggle />
-                </Suspense>
-              ) : null}
-            </div>
+            <Suspense fallback={null}>
+              <ComposerPrivacyShield
+                agentWorking={agentWorking}
+                directAgentRuntime={directAgentRegistration?.runtime}
+                draftBody={deferredDraftBody}
+                onChannelSync={handleChannelSync}
+                onDraftCheckerSync={handleDraftCheckerSync}
+                onOpenJury={localJuryEnabled ? openJuryDialog : undefined}
+                onOverviewSync={handleOverviewSync}
+                onReplaceDraftBody={handleReplaceDraftBody}
+                roomId={roomId}
+                teamHubClient={client}
+                tenantId={tenantId}
+              />
+            </Suspense>
           }
           onVoiceModePresentation={updateVoiceLiveDraft}
           onCancelAttachment={delivery.cancelAttachment}

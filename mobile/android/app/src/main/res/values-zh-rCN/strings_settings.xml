@@ -89,6 +89,7 @@
     <string name="settings_lock_title">LingerX 已锁定</string>
     <string name="settings_lock_subtitle">解锁以继续</string>
     <string name="settings_lock_unlock">解锁</string>
+    <string name="settings_lock_use_passcode">使用设备密码</string>
     <string name="settings_lock_unavailable_subtitle">此设备未再配置屏幕锁。</string>
     <string name="settings_lock_unavailable_body">请先在安全设置中配置 PIN、图案或生物识别锁屏，或在下方停用应用锁并解锁。</string>
     <string name="settings_lock_open_security_settings">打开安全设置</string>

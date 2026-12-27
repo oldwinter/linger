@@ -19,8 +19,14 @@ import { SettingsGroup, SettingsRow } from "@/components/ui/settings-group";
 import { Skeleton } from "@/components/ui/skeleton";
 import { StatusPill } from "@/components/ui/status-pill";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
-import { useT } from "@/i18n/use-translation";
+import { formatLocale } from "@/i18n/language";
+import { useTranslation } from "@/i18n/use-translation";
 import { writeClipboardText } from "@/lib/clipboard";
+import {
+  formatAdaptiveTimestamp,
+  formatDateTime,
+  parseValidTimestamp,
+} from "@/lib/date-format";
 import { formatBytes } from "@/lib/format-bytes";
 
 import {
@@ -173,7 +179,8 @@ export function EnterpriseAuditTab({
   status,
   tenantId,
 }: EnterpriseAuditTabProps) {
-  const t = useT();
+  const { language, t } = useTranslation();
+  const locale = formatLocale(language);
   const [categoryFilter, setCategoryFilter] = useState("all");
   const [outcomeFilter, setOutcomeFilter] = useState("all");
   const [boundaryFilter, setBoundaryFilter] = useState("all");
@@ -674,15 +681,30 @@ export function EnterpriseAuditTab({
                       const domainClassDisplay = domainClassMsg
                         ? t(domainClassMsg)
                         : rawDomainClass || "—";
+                      const occurredDate = parseValidTimestamp(ev.occurred_at);
                       return (
                         <tr key={ev.id}>
                           <td className="whitespace-nowrap px-3 py-2 font-mono tabular-nums text-foreground">
                             #{ev.chain_seq}
                           </td>
                           <td className="whitespace-nowrap px-3 py-2 font-mono tabular-nums text-muted-foreground">
-                            {(ev.occurred_at ?? "")
-                              .replace("T", " ")
-                              .slice(0, 19)}
+                            {occurredDate ? (
+                              <time
+                                dateTime={occurredDate.toISOString()}
+                                title={formatDateTime(
+                                  occurredDate,
+                                  undefined,
+                                  locale,
+                                )}
+                              >
+                                {formatAdaptiveTimestamp(occurredDate, {
+                                  locale,
+                                  seconds: true,
+                                })}
+                              </time>
+                            ) : (
+                              "—"
+                            )}
                           </td>
                           <td className="whitespace-nowrap px-3 py-2">
                             <StatusPill tone="neutral">

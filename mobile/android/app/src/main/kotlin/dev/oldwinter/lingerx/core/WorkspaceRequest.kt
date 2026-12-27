@@ -47,6 +47,8 @@ internal fun workspaceAction(type: String): Boolean {
 // suspended or scrubbed the visible workspace owner.
 internal fun isNativeTeardownAction(type: String): Boolean = type == "voice.endSession"
 
+internal fun isLockedVoiceRefreshAction(type: String): Boolean = type == "voice.refreshToken"
+
 internal fun LingerUiState.canAccessContent(type: String): Boolean {
     if (!nativeCoreActive || restricted || busy || core.biometricLocked || core.suspended) return false
     if (core.demoMode) return true
@@ -87,7 +89,11 @@ internal fun LingerUiState.withBiometricWorkspaceLock(): LingerUiState {
 
 internal fun LingerUiState.suspendForBackground(suspended: Boolean): LingerUiState {
     val next = copy(core = core.copy(suspended = suspended))
-    return if (suspended && next.core.prefs.biometricLock) next.withBiometricWorkspaceLock() else next
+    return if (suspended && next.core.prefs.biometricLock && (!core.biometricLocked || core.hasWorkspaceOwner())) {
+        next.withBiometricWorkspaceLock()
+    } else {
+        next
+    }
 }
 
 internal fun LingerUiState.canTeardownVisit(visit: WorkspaceVisit, activeRuntime: Long): Boolean {
@@ -157,6 +163,74 @@ internal inline fun dispatchContent(
     if (!current(visit, type)) return staleAction(id)
     val result = send(visit.request(type, payload, id))
     return if (current(visit, type) && result.code != "WORKSPACE_CHANGED") result else staleAction(id)
+}
+
+/**
+ * Dispatches `voice.prepareSession` with post-IO orphan cleanup: if the local Kotlin visit
+ * becomes stale, suspended, or biometric-locked while Go creates a server voice session,
+ * withholds the LiveKit grant from the caller AND immediately invokes [onOrphanPreparedSession]
+ * with the exact created `session_id` so Go closes the server session and clears its lease.
+ */
+internal inline fun dispatchVoicePrepare(
+    visit: WorkspaceVisit?,
+    payload: JsonElement?,
+    id: String?,
+    canCommit: (WorkspaceVisit, String) -> Boolean,
+    send: (ActionRequestDto) -> ActionResponseDto,
+    onOrphanPreparedSession: (WorkspaceVisit, String) -> Unit,
+): ActionResponseDto {
+    if (visit == null || !canCommit(visit, "voice.prepareSession")) return staleAction(id)
+    val result = send(visit.request("voice.prepareSession", payload, id))
+    if (canCommit(visit, "voice.prepareSession") && result.code != "WORKSPACE_CHANGED") {
+        return result
+    }
+    val prepared = result.data?.takeIf { result.ok }?.let { data ->
+        runCatching { CoreBridgeJson.decodeFromJsonElement<VoicePreparedSessionDto>(data) }.getOrNull()
+    }
+    val orphanSessionId = prepared?.takeIf { !it.demo }?.sessionId?.takeIf { it.isNotBlank() }
+    if (orphanSessionId != null) {
+        onOrphanPreparedSession(visit, orphanSessionId)
+    }
+    return staleAction(id)
+}
+
+internal fun LingerUiState.canRefreshVoiceVisit(visit: WorkspaceVisit, activeRuntime: Long): Boolean {
+    if (!nativeCoreActive || restricted || workspaceBlocked || core.pairingEnded || activeRuntime != visit.runtime) {
+        return false
+    }
+    val current = identityKey()
+    val origin = visit.owner
+    if (origin.demoMode || current.demoMode) return false
+    if (origin.usesWorkspaceContract() || current.usesWorkspaceContract()) {
+        if (!origin.hasWorkspaceStamp() || origin.hostId == null || current.hostId != origin.hostId) return false
+        if (current.tenantId != null && origin.tenantId != null && current.tenantId != origin.tenantId) return false
+        if (current.accountId != null && origin.accountId != null && current.accountId != origin.accountId) return false
+        if (current.actorId != null && origin.actorId != null && current.actorId != origin.actorId) return false
+        if (!core.biometricLocked &&
+            current.workspaceScope == origin.workspaceScope &&
+            current.workspaceGeneration == origin.workspaceGeneration
+        ) {
+            return true
+        }
+        return core.biometricLocked &&
+            current.workspaceScope == null && current.workspaceGeneration == null
+    }
+    return origin.hostId != null && current.hostId == origin.hostId &&
+        (origin.accountId == null || current.accountId == null || current.accountId == origin.accountId) &&
+        (origin.actorId == null || current.actorId == null || current.actorId == origin.actorId)
+}
+
+internal inline fun dispatchVoiceRefresh(
+    visit: WorkspaceVisit?,
+    type: String,
+    payload: JsonElement?,
+    id: String?,
+    canRefresh: (WorkspaceVisit) -> Boolean,
+    send: (ActionRequestDto) -> ActionResponseDto,
+): ActionResponseDto {
+    if (visit == null || !isLockedVoiceRefreshAction(type) || !canRefresh(visit)) return staleAction(id)
+    val result = send(visit.request(type, payload, id))
+    return if (canRefresh(visit) && result.code != "WORKSPACE_CHANGED") result else staleAction(id)
 }
 
 internal inline fun dispatchTeardown(

@@ -2338,6 +2338,8 @@ type MemorySourceMeetingSummaryInput struct {
 	SummaryTemplatePromptInstructions string             `json:"summary_template_prompt_instructions"`
 	SummaryTemplateAllowedVariables   []byte             `json:"summary_template_allowed_variables"`
 	SummaryAttendees                  interface{}        `json:"summary_attendees"`
+	CustomVocabulary                  []byte             `json:"custom_vocabulary"`
+	SummaryOutputLanguage             pgtype.Text        `json:"summary_output_language"`
 }
 
 type MemorySourceMessageAttachment struct {
@@ -3076,6 +3078,12 @@ type RoomMemberState struct {
 	LeftRoomSeq          int64              `json:"left_room_seq"`
 	PinnedAt             pgtype.Timestamptz `json:"pinned_at"`
 	ThreadOpenedAt       pgtype.Timestamptz `json:"thread_opened_at"`
+}
+
+type RoomMembershipEventFloor struct {
+	MembershipEpochID string `json:"membership_epoch_id"`
+	RoomID            string `json:"room_id"`
+	FloorRoomSeq      int64  `json:"floor_room_seq"`
 }
 
 type RoomReminder struct {
@@ -3884,6 +3892,9 @@ type VoiceSetting struct {
 	TtsSpeed              float64            `json:"tts_speed"`
 	TtsVolume             int32              `json:"tts_volume"`
 	TtsCoexistPolicy      string             `json:"tts_coexist_policy"`
+	CustomVocabulary      []byte             `json:"custom_vocabulary"`
+	SpokenLanguages       []byte             `json:"spoken_languages"`
+	SummaryOutputLanguage pgtype.Text        `json:"summary_output_language"`
 }
 
 type VoiceTranscriptSegment struct {
