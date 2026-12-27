@@ -175,6 +175,7 @@ export function McpMissingDiagnosisBar({
               <Button
                 aria-expanded={expanded}
                 className="h-7 gap-1 px-2 text-xs text-app-muted hover:text-app-ink"
+                data-voice-close={expanded ? "" : undefined}
                 onClick={() => setExpanded((value) => !value)}
                 size="compact"
                 tone="ghost"
@@ -224,6 +225,7 @@ export function McpMissingDiagnosisBar({
               aria-label={t(m.dismiss)}
               className="size-7 shrink-0 text-app-subtle hover:text-app-ink"
               data-testid="mcp-diagnosis-dismiss"
+              data-voice-close=""
               onClick={() => setDismissedSignature(diagnosis.signature)}
               size="compactIcon"
               title={t(m.dismiss)}
