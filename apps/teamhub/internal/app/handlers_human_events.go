@@ -505,7 +505,7 @@ func (s *humanEventStream) filterBurst(burst humanWakeBurst) (filteredHumanWakeB
 		if hint.TenantID == "" || hint.TenantID != s.tenantID {
 			continue
 		}
-		if (hint.Resource == realtime.InvalidateRoom || hint.Resource == realtime.InvalidateRoomRunStatus) && hint.ID != "" {
+		if (hint.Resource == realtime.InvalidateRoom || hint.Resource == realtime.InvalidateRoomRunStatus || hint.Resource == realtime.InvalidateRoomActivitySummaries) && hint.ID != "" {
 			roomIDSet[hint.ID] = struct{}{}
 		}
 	}
@@ -546,7 +546,7 @@ func (s *humanEventStream) filterBurst(burst humanWakeBurst) (filteredHumanWakeB
 		if hint.TenantID == "" || hint.TenantID != s.tenantID {
 			continue
 		}
-		if (hint.Resource == realtime.InvalidateRoom || hint.Resource == realtime.InvalidateRoomRunStatus) && hint.ID != "" {
+		if (hint.Resource == realtime.InvalidateRoom || hint.Resource == realtime.InvalidateRoomRunStatus || hint.Resource == realtime.InvalidateRoomActivitySummaries) && hint.ID != "" {
 			if vis, found := visibilities[hint.ID]; found && vis.IsBtw && vis.BtwOwnerAccountID != s.accountID {
 				continue
 			}

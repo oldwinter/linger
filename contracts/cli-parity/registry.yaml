@@ -6381,6 +6381,13 @@ operations:
     exemption_reason: ui_workflow_only
     notes: Lightweight read-only priority-ordered Ops Canvas grouped outline for mobile client cards.
   - method: POST
+    path: /v0/rooms/{roomId}/activity-group-summaries/batch
+    operation_id: batchActivityGroupSummaries
+    domain: message
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Non-blocking browser UI lookup and background summary queue for collapsed Room activity groups.
+  - method: POST
     path: /v0/tenants/{tenantId}/ops-canvas/handoff-wires/{wireId}/send-back
     operation_id: sendBackOpsCanvasHandoffWire
     domain: ops-canvas

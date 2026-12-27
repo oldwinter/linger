@@ -19,6 +19,7 @@ import (
 )
 
 func TestTenantFailedRoomModelsFiltersRunningAndRedactsPrivateErrors(t *testing.T) {
+	t.Parallel()
 	failedAt := time.Date(2026, 12, 9, 11, 5, 0, 0, time.UTC)
 	resetsAt := "2026-12-09T11:43:00Z"
 	ids, rooms := tenantFailedRoomModels([]store.ListFailedRoomRunsForTenantAccountRow{
@@ -141,6 +142,7 @@ func (db *activityFakeDB) Query(_ context.Context, sql string, _ ...any) (pgx.Ro
 }
 
 func TestTenantRoomActivityIncludesRunningTasksAndFiltersQuiet(t *testing.T) {
+	t.Parallel()
 	startedA := time.Date(2026, 7, 24, 10, 0, 0, 0, time.UTC)
 	startedB := time.Date(2026, 7, 24, 10, 5, 0, 0, time.UTC)
 	failedAt := time.Date(2026, 7, 24, 10, 8, 0, 0, time.UTC)
@@ -270,6 +272,7 @@ func TestTenantRoomActivityIncludesRunningTasksAndFiltersQuiet(t *testing.T) {
 }
 
 func TestTenantRoomActivityEmptyAndConcurrentRace(t *testing.T) {
+	t.Parallel()
 	db := &activityFakeDB{}
 	svc := &Service{queries: store.New(db)}
 
@@ -300,6 +303,7 @@ func TestTenantRoomActivityEmptyAndConcurrentRace(t *testing.T) {
 }
 
 func TestTenantRoomActivityPropagatesTaskQueryError(t *testing.T) {
+	t.Parallel()
 	db := &activityFakeDB{tasksErr: errors.New("boom")}
 	svc := &Service{queries: store.New(db)}
 	if _, err := svc.TenantRoomActivity(t.Context(), "acc_1", "tenant_1"); err == nil {
@@ -308,6 +312,7 @@ func TestTenantRoomActivityPropagatesTaskQueryError(t *testing.T) {
 }
 
 func TestNormalizeDismissFailedRunIDsValidationAndDeduplication(t *testing.T) {
+	t.Parallel()
 	tooMany := make([]string, MaxDismissFailedRunIDs+1)
 	for i := range tooMany {
 		tooMany[i] = fmt.Sprintf("run-%d", i)

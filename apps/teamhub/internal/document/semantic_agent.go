@@ -132,7 +132,7 @@ func principalSemanticScopeAllowed(p *agentcredential.Principal, documentID stri
 		if p.RunToken.ContextKind == agentcredential.ContextKindLookAround {
 			return false
 		}
-		if p.RunToken.ContextKind == agentcredential.ContextKindDocument && p.RunToken.ContextID != documentID {
+		if !p.AllowsDocumentTarget(documentID) {
 			return false
 		}
 	}

@@ -16,6 +16,7 @@ import (
 // sandbox policy, whatever the shared config holds, so repeated preparation
 // cannot produce duplicate keys.
 func TestPrepareCodexHomeReturnsSandboxArgsAndLeavesConfigAlone(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name    string
 		config  string // empty means no shared config.toml
@@ -95,6 +96,7 @@ func TestPrepareCodexHomeReturnsSandboxArgsAndLeavesConfigAlone(t *testing.T) {
 }
 
 func TestPrepareCodexHomeUsesReadOnlySandboxModeForReadOnlySweep(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	shared, home := filepath.Join(root, ".codex"), filepath.Join(root, "runtime")
 	if err := os.MkdirAll(shared, 0o700); err != nil {

@@ -9,6 +9,7 @@ import (
 )
 
 func TestAgentPersonalProfileWriteEnvelopeRequiresAllModuleKeys(t *testing.T) {
+	t.Parallel()
 	t.Run("accepts explicit empty modules when at least one module has content", func(t *testing.T) {
 		raw := `{
 			"invocation_id": "inv_1",

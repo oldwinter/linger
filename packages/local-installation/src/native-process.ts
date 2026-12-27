@@ -328,6 +328,17 @@ async function stillLive(pid: number): Promise<boolean> {
     throw error;
   }
 }
+async function ownedGroupLive(group: number): Promise<boolean> {
+  if (process.platform === "linux") {
+    try {
+      process.kill(-group, 0);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ESRCH") return false;
+    }
+  }
+  return groupLive(group);
+}
+
 async function groupLive(group: number): Promise<boolean> {
   // Windows has no process groups; the leader is the whole group.
   if (process.platform === "win32") return stillLive(group);
@@ -937,7 +948,11 @@ async function endUnreapedGroup(child: ChildProcess): Promise<void> {
     }
   }
   // The leader's exit does not wait for the rest of its group.
-  for (let count = 0; count < 50 && (await groupLive(child.pid)); count++) {
+  for (
+    let count = 0;
+    count < 50 && (await ownedGroupLive(child.pid));
+    count++
+  ) {
     try {
       process.kill(-child.pid, "SIGKILL");
     } catch (error) {
@@ -1208,7 +1223,7 @@ async function stopLease(
     let liveInGroup: boolean;
     [owned, liveInGroup] = await Promise.all([
       nativeLeaseProcesses(record.lease),
-      groupLive(record.pid),
+      ownedGroupLive(record.pid),
     ]);
     if (!owned.length && !liveInGroup) {
       settled = true;
@@ -1219,7 +1234,7 @@ async function stopLease(
   }
   if (!settled) {
     const [liveInGroup, remainingOwned] = await Promise.all([
-      groupLive(record.pid),
+      ownedGroupLive(record.pid),
       nativeLeaseProcesses(record.lease),
     ]);
     if (liveInGroup || remainingOwned.length)

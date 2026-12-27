@@ -17,6 +17,8 @@ export const GOAL_WAITING_BACKGROUND_IDLE_TIMEOUT_MS = 30 * 60 * 1_000;
 export const MIN_WAITING_BACKGROUND_IDLE_TIMEOUT_MS = 30_000;
 /** Maximum allowed value for `AGENT_WAITING_BACKGROUND_IDLE_TIMEOUT_MS` (24h). */
 export const MAX_WAITING_BACKGROUND_IDLE_TIMEOUT_MS = 24 * 60 * 60 * 1_000;
+/** Safety wall-clock ceiling (24h) while paused for human approval so orphaned waits cannot leak forever. */
+export const DEFAULT_HUMAN_APPROVAL_WALL_CLOCK_CAP_MS = 24 * 60 * 60 * 1_000;
 
 /**
  * Resolves the effective `waiting_background` idle timeout for a Run.
@@ -68,6 +70,7 @@ export interface WaitingBackgroundTimeoutSnapshot {
 
 export interface WaitingBackgroundWatchdogOptions {
   readonly idleTimeoutMs: number;
+  readonly humanApprovalWallClockCapMs?: number;
   readonly onTimeout: (snapshot: WaitingBackgroundTimeoutSnapshot) => void;
   readonly now?: () => number;
   readonly setTimer?: (
@@ -127,6 +130,7 @@ interface TrackedOpenActivity {
  */
 export class WaitingBackgroundWatchdog {
   readonly #idleTimeoutMs: number;
+  readonly #humanApprovalWallClockCapMs: number;
   readonly #onTimeout: (snapshot: WaitingBackgroundTimeoutSnapshot) => void;
   readonly #now: () => number;
   readonly #setTimer: (
@@ -136,11 +140,17 @@ export class WaitingBackgroundWatchdog {
   readonly #clearTimer: (timer: ReturnType<typeof setTimeout>) => void;
 
   readonly #openActivities = new Map<string, TrackedOpenActivity>();
+  readonly #humanApprovalTokens = new Set<string>();
   #waiting = false;
   #waitingSinceMs = 0;
   #lastProgressMs = 0;
+  #activeStartedAtMs = 0;
+  #remainingActiveMs: number | null = null;
+  #pausedSinceMs: number | null = null;
   #timer: ReturnType<typeof setTimeout> | null = null;
   #timerGeneration = 0;
+  #wallCapTimer: ReturnType<typeof setTimeout> | null = null;
+  #wallCapTimerGeneration = 0;
   #disposed = false;
   #triggered: WaitingBackgroundTimeoutSnapshot | null = null;
 
@@ -150,7 +160,16 @@ export class WaitingBackgroundWatchdog {
         "WaitingBackgroundWatchdog idleTimeoutMs must be a positive finite number",
       );
     }
+    const wallClockCapMs =
+      options.humanApprovalWallClockCapMs ??
+      DEFAULT_HUMAN_APPROVAL_WALL_CLOCK_CAP_MS;
+    if (!Number.isFinite(wallClockCapMs) || wallClockCapMs <= 0) {
+      throw new TypeError(
+        "WaitingBackgroundWatchdog humanApprovalWallClockCapMs must be a positive finite number",
+      );
+    }
     this.#idleTimeoutMs = Math.floor(options.idleTimeoutMs);
+    this.#humanApprovalWallClockCapMs = Math.floor(wallClockCapMs);
     this.#onTimeout = options.onTimeout;
     this.#now = options.now ?? (() => Date.now());
     this.#setTimer =
@@ -163,8 +182,56 @@ export class WaitingBackgroundWatchdog {
     return this.#waiting;
   }
 
+  get pausedForHumanApproval(): boolean {
+    return this.#humanApprovalTokens.size > 0;
+  }
+
   triggeredSnapshot(): WaitingBackgroundTimeoutSnapshot | null {
     return this.#triggered;
+  }
+
+  pauseForHumanApproval(token: string): void {
+    if (this.#disposed || this.#triggered !== null) {
+      return;
+    }
+    const normalized = token.trim();
+    if (!normalized || this.#humanApprovalTokens.has(normalized)) {
+      return;
+    }
+    const wasPaused = this.#humanApprovalTokens.size > 0;
+    this.#humanApprovalTokens.add(normalized);
+    if (wasPaused) {
+      return;
+    }
+    const nowMs = this.#now();
+    this.#pausedSinceMs = nowMs;
+    if (this.#waiting) {
+      const baseRemaining = this.#remainingActiveMs ?? this.#idleTimeoutMs;
+      const elapsedActive = Math.max(0, nowMs - this.#activeStartedAtMs);
+      this.#remainingActiveMs = Math.max(0, baseRemaining - elapsedActive);
+      this.#clearActiveTimer();
+      this.#armWallCapTimer(nowMs);
+    }
+  }
+
+  resumeFromHumanApproval(token: string): void {
+    const normalized = token.trim();
+    if (!normalized || !this.#humanApprovalTokens.delete(normalized)) {
+      return;
+    }
+    if (this.#humanApprovalTokens.size > 0) {
+      return;
+    }
+    this.#pausedSinceMs = null;
+    this.#clearWallCapTimer();
+    if (this.#disposed || this.#triggered !== null || !this.#waiting) {
+      return;
+    }
+    const nowMs = this.#now();
+    const remainingMs = this.#remainingActiveMs ?? this.#idleTimeoutMs;
+    this.#remainingActiveMs = remainingMs;
+    this.#activeStartedAtMs = nowMs;
+    this.#armTimer(remainingMs);
   }
 
   observe(event: RunEvent): void {
@@ -174,6 +241,12 @@ export class WaitingBackgroundWatchdog {
 
     if (event.type === "activity.started") {
       this.#trackActivityStarted(event);
+      if (isHumanBlockingActivity(event)) {
+        this.pauseForHumanApproval(
+          humanActivityApprovalToken(event.activityId),
+        );
+        return;
+      }
       if (this.#waiting) {
         this.#resetIdleDeadline();
       }
@@ -196,6 +269,11 @@ export class WaitingBackgroundWatchdog {
 
     if (event.type === "activity.finished") {
       this.#openActivities.delete(event.activityId);
+      const approvalToken = humanActivityApprovalToken(event.activityId);
+      if (this.#humanApprovalTokens.has(approvalToken)) {
+        this.resumeFromHumanApproval(approvalToken);
+        return;
+      }
       if (this.#waiting) {
         this.#resetIdleDeadline();
       }
@@ -210,7 +288,14 @@ export class WaitingBackgroundWatchdog {
           this.#waiting = true;
           this.#waitingSinceMs = nowMs;
           this.#lastProgressMs = nowMs;
-          this.#armTimer();
+          this.#activeStartedAtMs = nowMs;
+          this.#remainingActiveMs = this.#idleTimeoutMs;
+          if (this.#humanApprovalTokens.size > 0) {
+            this.#pausedSinceMs ??= nowMs;
+            this.#armWallCapTimer(nowMs);
+          } else {
+            this.#armTimer(this.#idleTimeoutMs);
+          }
         }
         return;
       }
@@ -236,7 +321,11 @@ export class WaitingBackgroundWatchdog {
   dispose(): void {
     this.#disposed = true;
     this.#waiting = false;
+    this.#remainingActiveMs = null;
+    this.#pausedSinceMs = null;
+    this.#humanApprovalTokens.clear();
     this.#clearActiveTimer();
+    this.#clearWallCapTimer();
   }
 
   #trackActivityStarted(
@@ -262,16 +351,25 @@ export class WaitingBackgroundWatchdog {
 
   #exitWaiting(): void {
     this.#waiting = false;
+    this.#remainingActiveMs = null;
     this.#clearActiveTimer();
+    this.#clearWallCapTimer();
   }
 
   #resetIdleDeadline(): void {
-    this.#lastProgressMs = this.#now();
-    this.#armTimer();
+    const nowMs = this.#now();
+    this.#lastProgressMs = nowMs;
+    this.#activeStartedAtMs = nowMs;
+    this.#remainingActiveMs = this.#idleTimeoutMs;
+    if (this.#humanApprovalTokens.size > 0) {
+      return;
+    }
+    this.#armTimer(this.#idleTimeoutMs);
   }
 
-  #armTimer(): void {
+  #armTimer(delayMs: number): void {
     this.#clearActiveTimer();
+    const effectiveDelayMs = Math.max(0, Math.floor(delayMs));
     const generation = ++this.#timerGeneration;
     let settled = false;
     const timer = this.#setTimer(() => {
@@ -279,7 +377,8 @@ export class WaitingBackgroundWatchdog {
         this.#disposed ||
         this.#triggered !== null ||
         generation !== this.#timerGeneration ||
-        !this.#waiting
+        !this.#waiting ||
+        this.#humanApprovalTokens.size > 0
       ) {
         return;
       }
@@ -287,10 +386,41 @@ export class WaitingBackgroundWatchdog {
       if (this.#timer === timer) {
         this.#timer = null;
       }
-      this.#fire(generation);
-    }, this.#idleTimeoutMs);
+      this.#fire(generation, false);
+    }, effectiveDelayMs);
     if (!settled && generation === this.#timerGeneration) {
       this.#timer = timer;
+    }
+  }
+
+  #armWallCapTimer(nowMs: number): void {
+    this.#clearWallCapTimer();
+    const pausedSince = this.#pausedSinceMs ?? nowMs;
+    const elapsedPausedMs = Math.max(0, nowMs - pausedSince);
+    const remainingWallMs = Math.max(
+      0,
+      this.#humanApprovalWallClockCapMs - elapsedPausedMs,
+    );
+    const generation = ++this.#wallCapTimerGeneration;
+    let settled = false;
+    const timer = this.#setTimer(() => {
+      if (
+        this.#disposed ||
+        this.#triggered !== null ||
+        generation !== this.#wallCapTimerGeneration ||
+        !this.#waiting ||
+        this.#humanApprovalTokens.size === 0
+      ) {
+        return;
+      }
+      settled = true;
+      if (this.#wallCapTimer === timer) {
+        this.#wallCapTimer = null;
+      }
+      this.#fire(generation, true);
+    }, remainingWallMs);
+    if (!settled && generation === this.#wallCapTimerGeneration) {
+      this.#wallCapTimer = timer;
     }
   }
 
@@ -302,22 +432,36 @@ export class WaitingBackgroundWatchdog {
     }
   }
 
-  #fire(generation: number): void {
+  #clearWallCapTimer(): void {
+    this.#wallCapTimerGeneration += 1;
+    if (this.#wallCapTimer !== null) {
+      this.#clearTimer(this.#wallCapTimer);
+      this.#wallCapTimer = null;
+    }
+  }
+
+  #fire(generation: number, wallClockCapHit: boolean): void {
     if (
       this.#disposed ||
       this.#triggered !== null ||
-      generation !== this.#timerGeneration ||
-      !this.#waiting
+      !this.#waiting ||
+      (wallClockCapHit
+        ? generation !== this.#wallCapTimerGeneration
+        : generation !== this.#timerGeneration)
     ) {
       return;
     }
-    this.#timerGeneration += 1;
     this.#waiting = false;
+    this.#remainingActiveMs = null;
+    this.#clearActiveTimer();
+    this.#clearWallCapTimer();
     const nowMs = this.#now();
-    const idleDurationMs = Math.max(
-      this.#idleTimeoutMs,
-      nowMs - this.#lastProgressMs,
-    );
+    const idleDurationMs = wallClockCapHit
+      ? Math.max(
+          this.#humanApprovalWallClockCapMs,
+          nowMs - (this.#pausedSinceMs ?? this.#lastProgressMs),
+        )
+      : Math.max(this.#idleTimeoutMs, nowMs - this.#lastProgressMs);
     const orderedActivities = [...this.#openActivities.values()].sort(
       (left, right) => Number(right.isCommand) - Number(left.isCommand),
     );
@@ -330,7 +474,9 @@ export class WaitingBackgroundWatchdog {
         ...(activity.summary ? { summary: activity.summary } : {}),
       }));
     const snapshot = buildTimeoutSnapshot({
-      idleTimeoutMs: this.#idleTimeoutMs,
+      idleTimeoutMs: wallClockCapHit
+        ? this.#humanApprovalWallClockCapMs
+        : this.#idleTimeoutMs,
       idleDurationMs,
       waitingSinceUnixMs: this.#waitingSinceMs,
       openActivities,
@@ -338,6 +484,22 @@ export class WaitingBackgroundWatchdog {
     this.#triggered = snapshot;
     this.#onTimeout(snapshot);
   }
+}
+
+function humanActivityApprovalToken(activityId: string): string {
+  return `activity:${activityId}`;
+}
+
+function isHumanBlockingActivity(
+  event: Extract<RunEvent, { readonly type: "activity.started" }>,
+): boolean {
+  if (event.kind === "interaction") {
+    return true;
+  }
+  if (event.kind === "review") {
+    return event.title !== "stop_review";
+  }
+  return false;
 }
 
 function isSubstantiveProgressEvent(event: RunEvent): boolean {

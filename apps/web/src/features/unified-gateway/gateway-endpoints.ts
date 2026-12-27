@@ -21,6 +21,7 @@ export interface ResolvedGatewayEndpoints {
   readonly openaiEmbeddings: string;
   readonly audioTranscriptions: string;
   readonly audioSpeech: string;
+  readonly imagesGenerations: string;
 }
 
 function nonEmptyString(value: unknown): string | null {
@@ -76,5 +77,8 @@ export function resolveGatewayEndpoints(
       `${base}/audio/transcriptions`,
     audioSpeech:
       nonEmptyString(endpoints?.audioSpeech) ?? `${base}/audio/speech`,
+    imagesGenerations:
+      nonEmptyString(endpoints?.imagesGenerations) ??
+      `${base}/images/generations`,
   };
 }
