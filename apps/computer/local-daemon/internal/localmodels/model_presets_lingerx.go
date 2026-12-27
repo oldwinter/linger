@@ -599,14 +599,14 @@ func ClampAndValidateModelPreset(
 		if kvErr != nil {
 			return ModelPreset{}, nil, kvErr
 		}
-		if !caps.SupportsKVCacheCompression {
+		if caps.Engine != EngineOMLX || !caps.Managed || !caps.SupportsKVCacheCompression {
 			return ModelPreset{}, nil, fmt.Errorf("%w: kv_cache_compression", ErrUnsupportedOMLXPresetField)
 		}
 		out.KVCacheCompression = normKV
 	}
 
 	if in.SkipVisionEncoder != nil {
-		if !caps.SupportsSkipVisionEncoder {
+		if caps.Engine != EngineOMLX || !caps.Managed || !caps.SupportsSkipVisionEncoder {
 			if caps.Engine == EngineOMLX && caps.Managed && !caps.IsVLM {
 				return ModelPreset{}, nil, ErrNonVLMSkipVisionEncoder
 			}
@@ -617,7 +617,7 @@ func ClampAndValidateModelPreset(
 	}
 
 	if in.GPUPowerLimitW != nil {
-		if !caps.SupportsGPUPowerLimit {
+		if caps.Engine != EngineOMLX || !caps.Managed || !caps.SupportsGPUPowerLimit {
 			return ModelPreset{}, nil, fmt.Errorf("%w: gpu_power_limit_w", ErrUnsupportedOMLXPresetField)
 		}
 		minW := bounds.GPUPowerLimitWMin
@@ -636,7 +636,7 @@ func ClampAndValidateModelPreset(
 	}
 
 	if in.ThinkingBudgetTokens != nil {
-		if !caps.SupportsThinkingBudget {
+		if caps.Engine != EngineOMLX || !caps.Managed || !caps.SupportsThinkingBudget {
 			return ModelPreset{}, nil, fmt.Errorf("%w: thinking_budget_tokens", ErrUnsupportedOMLXPresetField)
 		}
 		minTok := bounds.ThinkingBudgetTokensMin

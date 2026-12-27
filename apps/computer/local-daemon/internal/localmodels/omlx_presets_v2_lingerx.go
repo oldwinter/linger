@@ -91,9 +91,11 @@ type OMLXSettingsFieldGroup struct {
 }
 
 // OMLXSettingsApplyReport summarizes the outcome of pushing managed oMLX v0.8.9
-// preset settings, including any older-oMLX HTTP 422 extra_forbidden degradation.
+// preset settings, including any older-oMLX HTTP 422 extra_forbidden degradation
+// and any groups already applied before a later group returned an error.
 type OMLXSettingsApplyReport struct {
 	AppliedFields        []string `json:"applied_fields,omitempty"`
+	AppliedGroups        []string `json:"applied_groups,omitempty"`
 	UnsupportedFields    []string `json:"unsupported_fields,omitempty"`
 	DegradedCapabilities []string `json:"degraded_capabilities,omitempty"`
 	Degraded             bool     `json:"degraded"`
@@ -125,12 +127,13 @@ type OMLXUpdateCheckSnapshot struct {
 }
 
 type omlxV2BackendState struct {
-	appliedByModel   map[string]ModelPreset
-	degradedFields   map[string]bool
-	probe            *OMLXRuntimeProbeSnapshot
-	probeGeneration  uint64
-	probeRecordedRun bool
-	updatedAt        time.Time
+	appliedByModel     map[string]ModelPreset
+	degradedFields     map[string]bool
+	degradedGeneration uint64
+	probe              *OMLXRuntimeProbeSnapshot
+	probeGeneration    uint64
+	probeRecordedRun   bool
+	updatedAt          time.Time
 }
 
 type omlxLifecycleSnapshot struct {
@@ -303,6 +306,47 @@ func (p ModelPreset) HasOMLXV2Settings() bool {
 		p.SkipVisionEncoder != nil ||
 		p.GPUPowerLimitW != nil ||
 		p.ThinkingBudgetTokens != nil
+}
+
+// validateOMLXV2FieldPresence enforces strict managed-oMLX gating on ALL
+// presence bits for the four oMLX v0.8.9 preset fields (including explicit
+// clear values "" and null) before any preset merge or persistence occurs.
+func validateOMLXV2FieldPresence(presence ModelPresetFieldPresence, caps ModelPresetCapabilities) error {
+	var presentV2 []string
+	if presence.KVCacheCompression {
+		presentV2 = append(presentV2, "kv_cache_compression")
+	}
+	if presence.SkipVisionEncoder {
+		presentV2 = append(presentV2, "skip_vision_encoder")
+	}
+	if presence.GPUPowerLimitW {
+		presentV2 = append(presentV2, "gpu_power_limit_w")
+	}
+	if presence.ThinkingBudgetTokens {
+		presentV2 = append(presentV2, "thinking_budget_tokens")
+	}
+	if len(presentV2) == 0 {
+		return nil
+	}
+	if caps.Engine != EngineOMLX || !caps.Managed || caps.ReadOnly {
+		return fmt.Errorf("%w: %s", ErrUnsupportedOMLXPresetField, strings.Join(presentV2, ", "))
+	}
+	if presence.KVCacheCompression && !caps.SupportsKVCacheCompression {
+		return fmt.Errorf("%w: kv_cache_compression", ErrUnsupportedOMLXPresetField)
+	}
+	if presence.SkipVisionEncoder && !caps.SupportsSkipVisionEncoder {
+		if !caps.IsVLM {
+			return ErrNonVLMSkipVisionEncoder
+		}
+		return fmt.Errorf("%w: skip_vision_encoder", ErrUnsupportedOMLXPresetField)
+	}
+	if presence.GPUPowerLimitW && !caps.SupportsGPUPowerLimit {
+		return fmt.Errorf("%w: gpu_power_limit_w", ErrUnsupportedOMLXPresetField)
+	}
+	if presence.ThinkingBudgetTokens && !caps.SupportsThinkingBudget {
+		return fmt.Errorf("%w: thinking_budget_tokens", ErrUnsupportedOMLXPresetField)
+	}
+	return nil
 }
 
 func mergeModelPresetPatch(existing ModelPreset, incoming ModelPreset, presence ModelPresetFieldPresence) ModelPreset {
@@ -729,6 +773,7 @@ func (b *OMLXBackend) ConfigureModelSettingsWithDegradation(
 		if statusCode >= 200 && statusCode < 300 {
 			for _, g := range remaining {
 				report.AppliedFields = appendUniqueSorted(report.AppliedFields, g.PresetField)
+				report.AppliedGroups = appendUniqueSorted(report.AppliedGroups, g.PresetField)
 			}
 			report.Degraded = len(report.UnsupportedFields) > 0
 			return report, nil
@@ -791,6 +836,7 @@ func (b *OMLXBackend) ConfigureModelSettingsWithDegradation(
 			switch {
 			case subCode >= 200 && subCode < 300:
 				report.AppliedFields = appendUniqueSorted(report.AppliedFields, g.PresetField)
+				report.AppliedGroups = appendUniqueSorted(report.AppliedGroups, g.PresetField)
 			case subCode == http.StatusUnprocessableEntity || subCode == http.StatusNotFound || subCode == http.StatusNotImplemented:
 				report.UnsupportedFields = appendUniqueSorted(report.UnsupportedFields, g.PresetField)
 				report.DegradedCapabilities = appendUniqueSorted(report.DegradedCapabilities, g.Capability)
@@ -806,9 +852,115 @@ func (b *OMLXBackend) ConfigureModelSettingsWithDegradation(
 	return report, nil
 }
 
+// BuildOMLXCompensationGroups constructs exact restoration groups for ONLY the
+// V2 preset groups listed in appliedGroups, restoring each group to its prior
+// value on prev (or explicitly clearing it when prev did not set that field).
+func BuildOMLXCompensationGroups(prev *ModelPreset, appliedGroups []string) []OMLXSettingsFieldGroup {
+	if len(appliedGroups) == 0 {
+		return nil
+	}
+	var (
+		filteredPrev ModelPreset
+		clears       OMLXV2ExplicitClears
+	)
+	for _, field := range appliedGroups {
+		switch strings.TrimSpace(field) {
+		case "kv_cache_compression":
+			if prev != nil && prev.KVCacheCompression != "" {
+				filteredPrev.KVCacheCompression = prev.KVCacheCompression
+			} else {
+				clears.ClearKVCacheCompression = true
+			}
+		case "skip_vision_encoder":
+			if prev != nil && prev.SkipVisionEncoder != nil {
+				v := *prev.SkipVisionEncoder
+				filteredPrev.SkipVisionEncoder = &v
+			} else {
+				clears.ClearSkipVisionEncoder = true
+			}
+		case "gpu_power_limit_w":
+			if prev != nil && prev.GPUPowerLimitW != nil {
+				v := *prev.GPUPowerLimitW
+				filteredPrev.GPUPowerLimitW = &v
+			} else {
+				clears.ClearGPUPowerLimitW = true
+			}
+		case "thinking_budget_tokens":
+			if prev != nil && prev.ThinkingBudgetTokens != nil {
+				v := *prev.ThinkingBudgetTokens
+				filteredPrev.ThinkingBudgetTokens = &v
+			} else {
+				clears.ClearThinkingBudgetTokens = true
+			}
+		}
+	}
+	return BuildOMLXModelSettingsGroups(&filteredPrev, nil, clears)
+}
+
+// CompensateModelPresetV2Groups restores every previously applied V2 group back
+// to its value in prev (or explicit clear) and fails closed if upstream returns
+// an error OR degrades/rejects any restoration group (422/404/501).
+func (b *OMLXBackend) CompensateModelPresetV2Groups(
+	ctx context.Context,
+	modelID string,
+	prev *ModelPreset,
+	appliedGroups []string,
+) (OMLXSettingsApplyReport, error) {
+	if b == nil || !b.IsManaged() || len(appliedGroups) == 0 {
+		return OMLXSettingsApplyReport{}, nil
+	}
+	groups := BuildOMLXCompensationGroups(prev, appliedGroups)
+	if len(groups) == 0 {
+		return OMLXSettingsApplyReport{}, nil
+	}
+	report, err := b.ConfigureModelSettingsWithDegradation(ctx, modelID, groups)
+	if err != nil {
+		return report, err
+	}
+	if report.Degraded || len(report.UnsupportedFields) > 0 {
+		return report, fmt.Errorf("omlx v2 settings rollback degraded/unconfirmed for %v (reconciliation required)", report.UnsupportedFields)
+	}
+	tracked, _ := b.trackedAppliedV2Preset(modelID)
+	for _, field := range appliedGroups {
+		switch strings.TrimSpace(field) {
+		case "kv_cache_compression":
+			if prev != nil {
+				tracked.KVCacheCompression = prev.KVCacheCompression
+			} else {
+				tracked.KVCacheCompression = ""
+			}
+		case "skip_vision_encoder":
+			if prev != nil && prev.SkipVisionEncoder != nil {
+				v := *prev.SkipVisionEncoder
+				tracked.SkipVisionEncoder = &v
+			} else {
+				tracked.SkipVisionEncoder = nil
+			}
+		case "gpu_power_limit_w":
+			if prev != nil && prev.GPUPowerLimitW != nil {
+				v := *prev.GPUPowerLimitW
+				tracked.GPUPowerLimitW = &v
+			} else {
+				tracked.GPUPowerLimitW = nil
+			}
+		case "thinking_budget_tokens":
+			if prev != nil && prev.ThinkingBudgetTokens != nil {
+				v := *prev.ThinkingBudgetTokens
+				tracked.ThinkingBudgetTokens = &v
+			} else {
+				tracked.ThinkingBudgetTokens = nil
+			}
+		}
+	}
+	b.recordAppliedV2State(modelID, tracked, report.AppliedFields, nil)
+	return report, nil
+}
+
 // ApplyModelPresetV2SettingsWithDegradation applies managed oMLX v0.8.9 preset
 // settings for modelID, retrying supported subsets on HTTP 422 extra_forbidden
 // and recording tracked state and degraded capabilities for this backend.
+// Unsupported fields are cleared (never fallback-restored) in tracked state so
+// subsequent loads never re-send rejected keys.
 func (b *OMLXBackend) ApplyModelPresetV2SettingsWithDegradation(
 	ctx context.Context,
 	modelID string,
@@ -836,9 +988,9 @@ func (b *OMLXBackend) ApplyModelPresetV2SettingsWithDegradation(
 	}
 	var applied ModelPreset
 	if target != nil {
-		applied = StripUnsupportedPresetFields(*target, effectivePrev, report.UnsupportedFields)
+		applied = StripUnsupportedPresetFields(*target, nil, report.UnsupportedFields)
 	}
-	b.recordAppliedV2State(modelID, applied, report.UnsupportedFields)
+	b.recordAppliedV2State(modelID, applied, report.AppliedFields, report.UnsupportedFields)
 	return report, nil
 }
 
@@ -866,10 +1018,12 @@ func (b *OMLXBackend) ApplyModelKVCacheCompressionWithDegradation(
 		return report, err
 	}
 	applied, _ := b.trackedAppliedV2Preset(modelID)
-	if !slices.Contains(report.UnsupportedFields, "kv_cache_compression") {
+	if slices.Contains(report.UnsupportedFields, "kv_cache_compression") {
+		applied.KVCacheCompression = ""
+	} else {
 		applied.KVCacheCompression = targetKV
 	}
-	b.recordAppliedV2State(modelID, applied, report.UnsupportedFields)
+	b.recordAppliedV2State(modelID, applied, report.AppliedFields, report.UnsupportedFields)
 	return report, nil
 }
 
@@ -895,7 +1049,7 @@ func (b *OMLXBackend) trackedAppliedV2Preset(modelID string) (ModelPreset, bool)
 	return cloneModelPreset(preset), true
 }
 
-func (b *OMLXBackend) recordAppliedV2State(modelID string, applied ModelPreset, unsupportedFields []string) {
+func (b *OMLXBackend) recordAppliedV2State(modelID string, applied ModelPreset, appliedFields []string, unsupportedFields []string) {
 	if b == nil {
 		return
 	}
@@ -904,32 +1058,54 @@ func (b *OMLXBackend) recordAppliedV2State(modelID string, applied ModelPreset, 
 	if key == "" {
 		return
 	}
+	gen := b.lifecycleSnapshot().processGeneration
 	now := time.Now().UTC()
 	if b.now != nil {
 		now = b.now().UTC()
 	}
+	cleanedApplied := StripUnsupportedPresetFields(applied, nil, unsupportedFields)
+
 	omlxV2StateMu.Lock()
 	defer omlxV2StateMu.Unlock()
 	st := getOrCreateOMLXV2StateLocked(key, now)
+	if len(st.degradedFields) > 0 && st.degradedGeneration != gen {
+		clear(st.degradedFields)
+		st.degradedGeneration = 0
+	}
 	if id != "" {
-		if applied.HasOMLXV2Settings() {
+		if cleanedApplied.HasOMLXV2Settings() {
 			if len(st.appliedByModel) >= maxOMLXV2TrackedModelsPerBackend {
 				clear(st.appliedByModel)
 			}
-			st.appliedByModel[id] = cloneModelPreset(applied)
+			st.appliedByModel[id] = cloneModelPreset(cleanedApplied)
 		} else {
 			delete(st.appliedByModel, id)
 		}
 	}
+	for _, field := range appliedFields {
+		if field != "" {
+			delete(st.degradedFields, field)
+		}
+	}
 	for _, field := range unsupportedFields {
 		if field != "" {
+			if st.degradedFields == nil {
+				st.degradedFields = make(map[string]bool)
+			}
 			st.degradedFields[field] = true
+			st.degradedGeneration = gen
 		}
+	}
+	if len(st.degradedFields) == 0 {
+		st.degradedFields = nil
+		st.degradedGeneration = 0
 	}
 }
 
 // DegradedPresetCapabilities returns any v0.8.9 preset fields previously
-// rejected with HTTP 422 extra_forbidden by this oMLX server.
+// rejected with HTTP 422 extra_forbidden by the current oMLX backend process
+// generation. Tokens are cleared automatically after a later successful apply
+// or when the backend restarts/upgrades (process generation change).
 func (b *OMLXBackend) DegradedPresetCapabilities() []string {
 	if b == nil {
 		return nil
@@ -938,10 +1114,16 @@ func (b *OMLXBackend) DegradedPresetCapabilities() []string {
 	if key == "" {
 		return nil
 	}
+	gen := b.lifecycleSnapshot().processGeneration
 	omlxV2StateMu.Lock()
 	defer omlxV2StateMu.Unlock()
 	st, ok := omlxV2States[key]
 	if !ok || len(st.degradedFields) == 0 {
+		return nil
+	}
+	if st.degradedGeneration != gen {
+		st.degradedFields = nil
+		st.degradedGeneration = 0
 		return nil
 	}
 	out := make([]string, 0, len(st.degradedFields))
@@ -1239,6 +1421,12 @@ func parseOMLXCustomKernelMapValue(raw []byte) (active bool, valid bool) {
 	if json.Unmarshal(trimmed, &nested) != nil || nested == nil {
 		return false, false
 	}
+	// Strictly reject any unknown keys outside {"available", "enabled"}.
+	for key := range nested {
+		if key != "available" && key != "enabled" {
+			return false, false
+		}
+	}
 	avRaw, hasAv := nested["available"]
 	enRaw, hasEn := nested["enabled"]
 	if !hasAv && !hasEn {
@@ -1254,6 +1442,9 @@ func parseOMLXCustomKernelMapValue(raw []byte) (active bool, valid bool) {
 		if json.Unmarshal(enRaw, &enBool) != nil {
 			return false, false
 		}
+	}
+	if hasAv && hasEn && avBool != enBool {
+		return false, false
 	}
 	if hasAv {
 		return avBool, true

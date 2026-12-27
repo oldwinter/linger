@@ -583,13 +583,14 @@ func applyPresetAndReloadLoadedModel(
 	targetPreset *ModelPreset,
 	prevEffective *ModelPreset,
 	explicitClears OMLXV2ExplicitClears,
+	updateDisk func(ModelPreset) (ModelPreset, error),
 	rollbackDisk func() (superseded bool, err error),
-) (restartedOMLX bool, v2Report OMLXSettingsApplyReport, err error) {
+) (restartedOMLX bool, savedAfterDegrade *ModelPreset, v2Report OMLXSettingsApplyReport, err error) {
 	if opts.Library == nil {
 		if rollbackDisk != nil {
 			_, _ = rollbackDisk()
 		}
-		return false, OMLXSettingsApplyReport{}, errors.New("local model library is unavailable to reload model")
+		return false, nil, OMLXSettingsApplyReport{}, errors.New("local model library is unavailable to reload model")
 	}
 	var (
 		omlx               *OMLXBackend
@@ -598,7 +599,7 @@ func applyPresetAndReloadLoadedModel(
 		activeCtxGen       uint64
 		omlxTx             *OMLXTuningTx
 		omlxCfgChangedHere bool
-		v2SettingsPushed   bool
+		appliedV2Groups    []string
 		reloadStarted      bool
 		reloadRes          PresetReloadResult
 		reloadSucceeded    bool
@@ -659,8 +660,13 @@ func applyPresetAndReloadLoadedModel(
 				}
 				omlxRolledBack = rolledBack
 			}
-			if v2SettingsPushed {
-				_, _ = omlx.ApplyModelPresetV2SettingsWithDegradation(rbCtx, modelID, prevEffective, targetPreset, OMLXV2ExplicitClears{})
+			if len(appliedV2Groups) > 0 {
+				restoreReport, v2RbErr := omlx.CompensateModelPresetV2Groups(rbCtx, modelID, prevEffective, appliedV2Groups)
+				if v2RbErr != nil {
+					rbErrs = append(rbErrs, fmt.Errorf("omlx v2 settings rollback (reconciliation required): %w", v2RbErr))
+				} else if restoreReport.Degraded || len(restoreReport.UnsupportedFields) > 0 {
+					rbErrs = append(rbErrs, fmt.Errorf("omlx v2 settings rollback degraded/unconfirmed for %v (reconciliation required)", restoreReport.UnsupportedFields))
+				}
 			}
 		}
 		// Refresh snapshot when reload/restart mutated cached specs so Pi sync
@@ -699,7 +705,7 @@ func applyPresetAndReloadLoadedModel(
 	if isManagedOMLXRow {
 		applyRes, applyErr := omlx.ApplyEffectivePresetBeforeLoadWithToken(ctx, opts.BaseEnv, modelID, effectiveTarget, true, opts.OMLXRestartOptions)
 		if applyErr != nil {
-			return false, OMLXSettingsApplyReport{}, rollbackAll(applyErr)
+			return false, nil, OMLXSettingsApplyReport{}, rollbackAll(applyErr)
 		}
 		prevModelCtx = applyRes.PrevModelCtx
 		activeCtxGen = applyRes.CtxGen
@@ -712,15 +718,33 @@ func applyPresetAndReloadLoadedModel(
 		preAppliedOMLXEpoch = applyRes.Epoch
 
 		settingsReport, settingsErr := omlx.ApplyModelPresetV2SettingsWithDegradation(ctx, modelID, effectiveTarget, prevEffective, explicitClears)
+		if len(settingsReport.AppliedGroups) > 0 {
+			appliedV2Groups = appendUniqueSorted(appliedV2Groups, settingsReport.AppliedGroups...)
+		} else if len(settingsReport.AppliedFields) > 0 {
+			appliedV2Groups = appendUniqueSorted(appliedV2Groups, settingsReport.AppliedFields...)
+		}
 		if settingsErr != nil {
-			return false, settingsReport, rollbackAll(settingsErr)
+			return false, nil, settingsReport, rollbackAll(settingsErr)
 		}
 		v2Report = settingsReport
-		if len(settingsReport.AppliedFields) > 0 {
-			v2SettingsPushed = true
-		}
-		if settingsReport.Degraded && effectiveTarget != nil {
-			stripped := StripUnsupportedPresetFields(*effectiveTarget, prevEffective, settingsReport.UnsupportedFields)
+		if settingsReport.Degraded {
+			// Clear (never fallback-restore) unsupported fields on older-oMLX
+			// degradation and durably persist the stripped subset under the
+			// active transaction BEFORE reloading so disk and runtime cannot diverge.
+			var base ModelPreset
+			if effectiveTarget != nil {
+				base = *effectiveTarget
+			}
+			stripped := StripUnsupportedPresetFields(base, nil, settingsReport.UnsupportedFields)
+			if updateDisk != nil {
+				updated, persistErr := updateDisk(stripped)
+				if persistErr != nil {
+					return false, nil, settingsReport, rollbackAll(fmt.Errorf("persist degraded preset: %w", persistErr))
+				}
+				copied := cloneModelPreset(updated)
+				savedAfterDegrade = &copied
+				stripped = updated
+			}
 			if stripped.IsEmpty() {
 				effectiveTarget = nil
 			} else {
@@ -751,7 +775,7 @@ func applyPresetAndReloadLoadedModel(
 		}
 	}
 	if err != nil {
-		return false, v2Report, rollbackAll(err)
+		return false, nil, v2Report, rollbackAll(err)
 	}
 	reloadSucceeded = true
 
@@ -759,13 +783,13 @@ func applyPresetAndReloadLoadedModel(
 	// max_tokens tracker synced cleanly; propagate any error with full rollback.
 	if stateDir := opts.Library.effectiveStateDir(); stateDir != "" {
 		if piErr := opts.Library.syncLocalPiProfileStrict(stateDir, opts.Library.Specs(), opts.Library.activeLoadedPresetsSnapshot()); piErr != nil {
-			return false, v2Report, rollbackAll(fmt.Errorf("sync Pi profile after reload: %w", piErr))
+			return false, nil, v2Report, rollbackAll(fmt.Errorf("sync Pi profile after reload: %w", piErr))
 		}
 	}
 	if isManagedOMLXRow && activeCtxGen != 0 {
 		omlx.ReleaseZeroContextPresetToken(modelID, activeCtxGen)
 	}
-	return omlxCfgChangedHere, v2Report, nil
+	return omlxCfgChangedHere, savedAfterDegrade, v2Report, nil
 }
 
 func handlePutModelPreset(w http.ResponseWriter, r *http.Request, opts ModelPresetsHTTPOptions, store *ModelPresetStore) {
@@ -800,7 +824,21 @@ func handlePutModelPreset(w http.ResponseWriter, r *http.Request, opts ModelPres
 		writeLocalModelsControlError(w, http.StatusBadRequest, "ambiguous_model_id", "Model identifier is served by multiple backends; resolve the duplicate model ID before modifying presets.")
 		return
 	}
+	incoming, presence, explicitClears, patchErr := parsePutModelPresetPatch(raw, req)
+	if patchErr != nil {
+		writeLocalModelsControlError(w, http.StatusBadRequest, "invalid_preset", redact.Text(patchErr.Error()))
+		return
+	}
 	row, _, caps, defaults := resolveModelPresetContext(opts, modelID, req.Engine)
+	if presenceErr := validateOMLXV2FieldPresence(presence, caps); presenceErr != nil {
+		switch {
+		case errors.Is(presenceErr, ErrNonVLMSkipVisionEncoder):
+			writeLocalModelsControlError(w, http.StatusBadRequest, "non_vlm_skip_vision_encoder", presenceErr.Error())
+		default:
+			writeLocalModelsControlError(w, http.StatusBadRequest, "unsupported_preset_field", presenceErr.Error())
+		}
+		return
+	}
 	if caps.ReadOnly {
 		writeLocalModelsControlError(w, http.StatusBadRequest, "read_only_engine", "This engine is externally managed and read-only; copy the reference configuration instead.")
 		return
@@ -822,6 +860,15 @@ func handlePutModelPreset(w http.ResponseWriter, r *http.Request, opts ModelPres
 			return
 		}
 		row, _, caps, defaults = resolveModelPresetContext(opts, modelID, req.Engine)
+		if presenceErr := validateOMLXV2FieldPresence(presence, caps); presenceErr != nil {
+			switch {
+			case errors.Is(presenceErr, ErrNonVLMSkipVisionEncoder):
+				writeLocalModelsControlError(w, http.StatusBadRequest, "non_vlm_skip_vision_encoder", presenceErr.Error())
+			default:
+				writeLocalModelsControlError(w, http.StatusBadRequest, "unsupported_preset_field", presenceErr.Error())
+			}
+			return
+		}
 		if caps.ReadOnly {
 			writeLocalModelsControlError(w, http.StatusBadRequest, "read_only_engine", "This engine is externally managed and read-only; copy the reference configuration instead.")
 			return
@@ -866,13 +913,7 @@ func handlePutModelPreset(w http.ResponseWriter, r *http.Request, opts ModelPres
 		opts.Library.EnsureLoadedPresetFrozen(modelID, prevEffective)
 	}
 
-	incoming, presence, explicitClears, patchErr := parsePutModelPresetPatch(raw, req)
-	if patchErr != nil {
-		writeLocalModelsControlError(w, http.StatusBadRequest, "invalid_preset", redact.Text(patchErr.Error()))
-		return
-	}
-
-	saved, prevSavedPtr, clamped, rollbackPreset, finishTx, err := store.PatchWithTx(modelID, incoming, presence, caps)
+	patchTx, err := store.PatchWithTx(modelID, incoming, presence, caps)
 	if err != nil {
 		switch {
 		case errors.Is(err, ErrReadOnlyEngine):
@@ -888,7 +929,11 @@ func handlePutModelPreset(w http.ResponseWriter, r *http.Request, opts ModelPres
 		}
 		return
 	}
-	defer finishTx()
+	defer patchTx.Finish()
+
+	saved := patchTx.Saved
+	prevSavedPtr := patchTx.PrevSaved
+	clamped := patchTx.Clamped
 
 	appliedMode := "next_load"
 	restartedOMLX := false
@@ -901,7 +946,7 @@ func handlePutModelPreset(w http.ResponseWriter, r *http.Request, opts ModelPres
 			copied := cloneModelPreset(saved)
 			targetPtr = &copied
 		}
-		restarted, settingsReport, applyErr := applyPresetAndReloadLoadedModel(
+		restarted, degradedSaved, settingsReport, applyErr := applyPresetAndReloadLoadedModel(
 			r.Context(),
 			opts,
 			modelID,
@@ -910,20 +955,16 @@ func handlePutModelPreset(w http.ResponseWriter, r *http.Request, opts ModelPres
 			targetPtr,
 			prevEffective,
 			explicitClears,
-			rollbackPreset,
+			patchTx.Update,
+			patchTx.Rollback,
 		)
 		if applyErr != nil {
 			writeLocalModelsControlError(w, http.StatusInternalServerError, "apply_preset_failed", redact.Text(applyErr.Error()))
 			return
 		}
 		v2Report = settingsReport
-		if settingsReport.Degraded {
-			stripped := StripUnsupportedPresetFields(saved, prevEffective, settingsReport.UnsupportedFields)
-			if updated, _, storeErr := store.Set(modelID, stripped, caps); storeErr == nil {
-				saved = updated
-			} else {
-				saved = stripped
-			}
+		if degradedSaved != nil {
+			saved = *degradedSaved
 		}
 		restartedOMLX = restarted
 		appliedMode = "reloaded"
@@ -937,7 +978,7 @@ func handlePutModelPreset(w http.ResponseWriter, r *http.Request, opts ModelPres
 		if len(BuildOMLXModelSettingsGroups(targetPtr, prevSavedPtr, explicitClears)) > 0 {
 			omlx := opts.Library.omlxBackendForModel(modelID, row)
 			if omlx == nil || !omlx.IsManaged() || omlx.BaseURL() == "" {
-				if _, rbErr := rollbackPreset(); rbErr != nil {
+				if _, rbErr := patchTx.Rollback(); rbErr != nil {
 					writeLocalModelsControlError(w, http.StatusInternalServerError, "apply_preset_failed", redact.Text(fmt.Sprintf("managed oMLX backend unavailable for immediate apply (preset rollback failed: %v)", rbErr)))
 					return
 				}
@@ -946,8 +987,20 @@ func handlePutModelPreset(w http.ResponseWriter, r *http.Request, opts ModelPres
 			}
 			settingsReport, settingsErr := omlx.ApplyModelPresetV2SettingsWithDegradation(r.Context(), modelID, targetPtr, prevSavedPtr, explicitClears)
 			if settingsErr != nil {
-				if _, rbErr := rollbackPreset(); rbErr != nil {
-					writeLocalModelsControlError(w, http.StatusInternalServerError, "apply_preset_failed", redact.Text(fmt.Sprintf("%v (preset rollback failed: %v)", settingsErr, rbErr)))
+				var rbErrs []error
+				if _, rbErr := patchTx.Rollback(); rbErr != nil {
+					rbErrs = append(rbErrs, fmt.Errorf("preset rollback: %w", rbErr))
+				}
+				if len(settingsReport.AppliedGroups) > 0 {
+					rbCtx, rbCancel := context.WithTimeout(context.WithoutCancel(r.Context()), 10*time.Second)
+					_, v2RbErr := omlx.CompensateModelPresetV2Groups(rbCtx, modelID, prevSavedPtr, settingsReport.AppliedGroups)
+					rbCancel()
+					if v2RbErr != nil {
+						rbErrs = append(rbErrs, fmt.Errorf("omlx v2 settings rollback (reconciliation required): %w", v2RbErr))
+					}
+				}
+				if len(rbErrs) > 0 {
+					writeLocalModelsControlError(w, http.StatusInternalServerError, "apply_preset_failed", redact.Text(fmt.Sprintf("%v (rollback failed: %v)", settingsErr, errors.Join(rbErrs...))))
 					return
 				}
 				writeLocalModelsControlError(w, http.StatusInternalServerError, "apply_preset_failed", redact.Text(settingsErr.Error()))
@@ -955,14 +1008,26 @@ func handlePutModelPreset(w http.ResponseWriter, r *http.Request, opts ModelPres
 			}
 			v2Report = settingsReport
 			if settingsReport.Degraded {
-				stripped := StripUnsupportedPresetFields(saved, prevSavedPtr, settingsReport.UnsupportedFields)
-				updated, _, storeErr := store.Set(modelID, stripped, caps)
+				stripped := StripUnsupportedPresetFields(saved, nil, settingsReport.UnsupportedFields)
+				updated, storeErr := patchTx.Update(stripped)
 				if storeErr != nil {
-					if _, rbErr := rollbackPreset(); rbErr != nil {
-						writeLocalModelsControlError(w, http.StatusInternalServerError, "apply_preset_failed", redact.Text(fmt.Sprintf("persist degraded preset: %v (preset rollback failed: %v)", storeErr, rbErr)))
+					var rbErrs []error
+					if _, rbErr := patchTx.Rollback(); rbErr != nil {
+						rbErrs = append(rbErrs, fmt.Errorf("preset rollback: %w", rbErr))
+					}
+					if len(settingsReport.AppliedGroups) > 0 {
+						rbCtx, rbCancel := context.WithTimeout(context.WithoutCancel(r.Context()), 10*time.Second)
+						_, v2RbErr := omlx.CompensateModelPresetV2Groups(rbCtx, modelID, prevSavedPtr, settingsReport.AppliedGroups)
+						rbCancel()
+						if v2RbErr != nil {
+							rbErrs = append(rbErrs, fmt.Errorf("omlx v2 settings rollback (reconciliation required): %w", v2RbErr))
+						}
+					}
+					if len(rbErrs) > 0 {
+						writeLocalModelsControlError(w, http.StatusInternalServerError, "apply_preset_failed", redact.Text(fmt.Sprintf("persist degraded preset: %v (rollback failed: %v)", storeErr, errors.Join(rbErrs...))))
 						return
 					}
-					writeLocalModelsControlError(w, http.StatusInternalServerError, "apply_preset_failed", redact.Text(storeErr.Error()))
+					writeLocalModelsControlError(w, http.StatusInternalServerError, "apply_preset_failed", redact.Text(fmt.Sprintf("persist degraded preset: %v", storeErr)))
 					return
 				}
 				saved = updated
@@ -1194,7 +1259,7 @@ func handleDeleteModelPreset(w http.ResponseWriter, r *http.Request, opts ModelP
 		// Single-model preset reset restores ONLY this model's runtime limits
 		// and reloads it, rolling back the deleted preset in strict order on
 		// failure without resetting unrelated global daemon policies.
-		restarted, _, applyErr := applyPresetAndReloadLoadedModel(
+		restarted, _, _, applyErr := applyPresetAndReloadLoadedModel(
 			r.Context(),
 			opts,
 			modelID,
@@ -1203,6 +1268,7 @@ func handleDeleteModelPreset(w http.ResponseWriter, r *http.Request, opts ModelP
 			nil,
 			prevEffective,
 			OMLXV2ExplicitClears{},
+			nil,
 			rollbackDelete,
 		)
 		if applyErr != nil {

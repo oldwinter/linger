@@ -585,6 +585,10 @@ func TestParseOMLXStatusProbeCustomKernelsMatrix(t *testing.T) {
 		{"negative_int_malformed", `{"version":"0.8.9","custom_kernels":-1}`, false, 0},
 		{"float_malformed", `{"version":"0.8.9","custom_kernels":1.5}`, false, 0},
 		{"nested_unknown_object_malformed", `{"version":"0.8.9","custom_kernels":{"k":{"nested":true}}}`, false, 0},
+		{"map_extra_unknown_key_malformed", `{"version":"0.8.9","custom_kernels":{"k":{"available":false,"bogus":true}}}`, false, 0},
+		{"map_conflicting_available_enabled_malformed", `{"version":"0.8.9","custom_kernels":{"k":{"available":true,"enabled":false}}}`, false, 0},
+		{"map_conflicting_false_true_malformed", `{"version":"0.8.9","custom_kernels":{"k":{"available":false,"enabled":true}}}`, false, 0},
+		{"map_matching_available_enabled_valid", `{"version":"0.8.9","custom_kernels":{"k":{"available":true,"enabled":true}}}`, true, 1},
 		{"map_string_value_malformed", `{"version":"0.8.9","custom_kernels":{"k":"garbage"}}`, false, 0},
 		{"map_nonbool_available_malformed", `{"version":"0.8.9","custom_kernels":{"k":{"available":"yes"}}}`, false, 0},
 		{"string_garbage_malformed", `{"version":"0.8.9","custom_kernels":"garbage"}`, false, 0},
@@ -1076,5 +1080,577 @@ func TestOMLXUpdateCheckCanonicalReleaseURLSanitizer(t *testing.T) {
 		if snap.ReleaseURL != "" {
 			t.Fatalf("untrusted/smuggled release_url %q was NOT rejected (got %q)", badURL, snap.ReleaseURL)
 		}
+	}
+}
+
+func TestOMLXPresetV2ClearPresenceRejectedOnNonOMLXAndUnmanagedOMLX(t *testing.T) {
+	// P1-A: Explicit clear values (kv_cache_compression:"", gpu_power_limit_w:null,
+	// thinking_budget_tokens:null) MUST fail closed with 400 unsupported_preset_field
+	// on BOTH managed non-oMLX models AND unmanaged oMLX models, with 0 persistence changes.
+	for _, target := range []struct {
+		name           string
+		engine         string
+		managedOMLX    bool
+		modelID        string
+		seedBasePreset bool
+	}{
+		{"managed_llamacpp", "llama.cpp", false, "qwen3-8b:Q4_K_M", true},
+		{"managed_mlx", EngineMLX, false, "qwen3-8b:mlx", true},
+		{"unmanaged_omlx", EngineOMLX, false, "qwen3-8b:4bit", false},
+	} {
+		t.Run(target.name, func(t *testing.T) {
+			stateDir := t.TempDir()
+			store := NewModelPresetStore(stateDir, nil)
+			if target.seedBasePreset {
+				baseCaps := ResolveModelPresetCapabilities(target.engine, true, 24<<30, 32768, target.modelID)
+				if _, _, err := store.Set(target.modelID, ModelPreset{ContextLength: presetUint64Ptr(16384)}, baseCaps); err != nil {
+					t.Fatalf("seed base preset: %v", err)
+				}
+			}
+			handler := NewModelPresetsHTTPHandler(ModelPresetsHTTPOptions{
+				StateDir:              stateDir,
+				StandaloneManagedOMLX: target.managedOMLX,
+			})
+			for _, tc := range []struct {
+				name string
+				body string
+			}{
+				{"clear_kv_empty", `{"model_id":"` + target.modelID + `","engine":"` + target.engine + `","preset":{"kv_cache_compression":""}}`},
+				{"clear_gpu_power_null", `{"model_id":"` + target.modelID + `","engine":"` + target.engine + `","preset":{"gpu_power_limit_w":null}}`},
+				{"clear_thinking_null", `{"model_id":"` + target.modelID + `","engine":"` + target.engine + `","preset":{"thinking_budget_tokens":null}}`},
+				{"set_skip_vision_false", `{"model_id":"` + target.modelID + `","engine":"` + target.engine + `","preset":{"skip_vision_encoder":false}}`},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					rec := httptest.NewRecorder()
+					handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/v1/local-models/presets", strings.NewReader(tc.body)))
+					if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "unsupported_preset_field") {
+						t.Fatalf("%s/%s: expected 400 unsupported_preset_field, got %d: %s", target.name, tc.name, rec.Code, rec.Body.String())
+					}
+				})
+			}
+
+			// Verify 0 persistence changes occurred.
+			got, found, err := store.Get(target.modelID)
+			if err != nil {
+				t.Fatalf("store.Get: %v", err)
+			}
+			if target.seedBasePreset {
+				if !found || got.ContextLength == nil || *got.ContextLength != 16384 {
+					t.Fatalf("base preset altered after rejected v2 clear: found=%v got=%+v", found, got)
+				}
+			} else if found {
+				t.Fatalf("unmanaged engine unexpectedly persisted preset: %+v", got)
+			}
+		})
+	}
+}
+
+func TestOMLXPresetV2DegradationClearsPreviouslySavedRejectedFieldAndPurgesTrackedState(t *testing.T) {
+	// P1-B: If a previously saved preset already contained a field that older oMLX
+	// now rejects with 422 extra_forbidden, degradation MUST clear it (NOT restore
+	// the old rejected value!) on disk, in reload target, and in tracked applied state,
+	// so load #2 sends 0 unsupported keys.
+	stateDir := t.TempDir()
+	var (
+		mu             sync.Mutex
+		rejectPower422 bool
+		settingsBodies []map[string]any
+		rejected422s   int
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/health":
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/admin/api/models":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"models": []map[string]any{{"id": "qwen3-8b:4bit", "loaded": true, "context_length": 32768}},
+			})
+		case r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/settings"):
+			raw, _ := io.ReadAll(r.Body)
+			var body map[string]any
+			_ = json.Unmarshal(raw, &body)
+			mu.Lock()
+			settingsBodies = append(settingsBodies, body)
+			shouldReject := rejectPower422
+			mu.Unlock()
+			if shouldReject {
+				if _, hasPower := body["gpu_power_limit_w"]; hasPower {
+					mu.Lock()
+					rejected422s++
+					mu.Unlock()
+					w.WriteHeader(http.StatusUnprocessableEntity)
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"detail": []map[string]any{{
+							"type": "extra_forbidden",
+							"loc":  []string{"body", "gpu_power_limit_w"},
+						}},
+					})
+					return
+				}
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/load"):
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status":"loaded"}`))
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer srv.Close()
+
+	backend, err := NewOMLXBackend(OMLXConfig{
+		BinaryPath:       "/usr/local/bin/omlx",
+		BaseURL:          srv.URL,
+		TotalMemoryBytes: 24 << 30,
+	})
+	if err != nil {
+		t.Fatalf("NewOMLXBackend: %v", err)
+	}
+	lib := New(Options{
+		StateDirectory:    stateDir,
+		Backends:          []LocalModelBackend{backend},
+		JobDirectory:      filepath.Join(t.TempDir(), "jobs"),
+		ProgressInterval:  20 * time.Millisecond,
+		IdleSweepInterval: time.Hour,
+	})
+	t.Cleanup(lib.Close)
+	lib.Refresh(context.Background())
+
+	modelID := "qwen3-8b:4bit"
+	handler := NewModelPresetsHTTPHandler(ModelPresetsHTTPOptions{StateDir: stateDir, Library: lib})
+
+	// Step 1: Previously saved preset has gpu_power_limit_w=45 and kv_cache_compression=off (accepted).
+	recSeed := httptest.NewRecorder()
+	handler.ServeHTTP(recSeed, httptest.NewRequest(http.MethodPut, "/v1/local-models/presets", strings.NewReader(`{
+		"model_id":"qwen3-8b:4bit",
+		"apply_now":true,
+		"preset":{"kv_cache_compression":"off","gpu_power_limit_w":45}
+	}`)))
+	if recSeed.Code != http.StatusOK {
+		t.Fatalf("seed PUT failed: %d %s", recSeed.Code, recSeed.Body.String())
+	}
+
+	// Step 2: Older oMLX now rejects gpu_power_limit_w with 422 extra_forbidden.
+	mu.Lock()
+	rejectPower422 = true
+	mu.Unlock()
+	recDeg := httptest.NewRecorder()
+	handler.ServeHTTP(recDeg, httptest.NewRequest(http.MethodPut, "/v1/local-models/presets", strings.NewReader(`{
+		"model_id":"qwen3-8b:4bit",
+		"apply_now":true,
+		"preset":{"kv_cache_compression":"affine8","gpu_power_limit_w":60}
+	}`)))
+	if recDeg.Code != http.StatusOK {
+		t.Fatalf("degraded PUT failed: %d %s", recDeg.Code, recDeg.Body.String())
+	}
+
+	// Disk preset MUST have gpu_power_limit_w cleared (nil, NOT restored to 45!).
+	diskPreset, found, err := lib.PresetStore().Get(modelID)
+	if err != nil || !found {
+		t.Fatalf("disk preset missing: found=%v err=%v", found, err)
+	}
+	if diskPreset.KVCacheCompression != "affine8" || diskPreset.GPUPowerLimitW != nil {
+		t.Fatalf("expected gpu_power_limit_w cleared (nil, not 45) on disk, got %+v", diskPreset)
+	}
+	// Active loaded reload target MUST also have gpu_power_limit_w cleared.
+	if active, ok := lib.PresetForRuntimeModel(modelID); !ok || active.KVCacheCompression != "affine8" || active.GPUPowerLimitW != nil {
+		t.Fatalf("expected active reload target gpu_power_limit_w cleared, got ok=%v active=%+v", ok, active)
+	}
+	// Tracked applied state MUST have purged gpu_power_limit_w.
+	if tracked, ok := backend.trackedAppliedV2Preset(modelID); !ok || tracked.KVCacheCompression != "affine8" || tracked.GPUPowerLimitW != nil {
+		t.Fatalf("expected tracked applied state to purge gpu_power_limit_w, got ok=%v tracked=%+v", ok, tracked)
+	}
+
+	// Step 3: Subsequent preload sends 0 unsupported gpu_power_limit_w keys and triggers 0 extra 422s.
+	mu.Lock()
+	callsBeforeLoad2 := len(settingsBodies)
+	rejectsBeforeLoad2 := rejected422s
+	mu.Unlock()
+	if _, err := lib.applyModelPresetBeforeOMLXLoad(context.Background(), modelID, backend, true); err != nil {
+		t.Fatalf("load #2 applyModelPresetBeforeOMLXLoad: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if rejected422s != rejectsBeforeLoad2 {
+		t.Fatalf("load #2 triggered %d extra 422s, want 0", rejected422s-rejectsBeforeLoad2)
+	}
+	for _, body := range settingsBodies[callsBeforeLoad2:] {
+		if _, hasPower := body["gpu_power_limit_w"]; hasPower {
+			t.Fatalf("load #2 re-sent rejected gpu_power_limit_w: %+v", body)
+		}
+	}
+}
+
+func TestOMLXPresetV2StripWriteFailureFailsClosedOnPreloadAndLoadedHTTP(t *testing.T) {
+	// P1-C: Fault-injected store write errors during degraded strip persistence
+	// MUST fail closed on BOTH preload and loaded-model HTTP degraded paths.
+	setupServer := func() *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/health":
+				_, _ = w.Write([]byte(`{"status":"ok"}`))
+			case r.Method == http.MethodGet && r.URL.Path == "/admin/api/models":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"models": []map[string]any{{"id": "qwen3-8b:4bit", "loaded": true, "context_length": 32768}},
+				})
+			case r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/settings"):
+				raw, _ := io.ReadAll(r.Body)
+				var body map[string]any
+				_ = json.Unmarshal(raw, &body)
+				if _, hasPower := body["gpu_power_limit_w"]; hasPower {
+					w.WriteHeader(http.StatusUnprocessableEntity)
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"detail": []map[string]any{{
+							"type": "extra_forbidden",
+							"loc":  []string{"body", "gpu_power_limit_w"},
+						}},
+					})
+					return
+				}
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"status":"ok"}`))
+			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/load"):
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"status":"loaded"}`))
+			default:
+				_, _ = w.Write([]byte(`{}`))
+			}
+		}))
+	}
+
+	t.Run("preload_strip_write_failure_fails_closed", func(t *testing.T) {
+		stateDir := t.TempDir()
+		srv := setupServer()
+		defer srv.Close()
+		backend, err := NewOMLXBackend(OMLXConfig{
+			BinaryPath:       "/usr/local/bin/omlx",
+			BaseURL:          srv.URL,
+			TotalMemoryBytes: 24 << 30,
+		})
+		if err != nil {
+			t.Fatalf("NewOMLXBackend: %v", err)
+		}
+		lib := New(Options{
+			StateDirectory:    stateDir,
+			Backends:          []LocalModelBackend{backend},
+			JobDirectory:      filepath.Join(t.TempDir(), "jobs"),
+			ProgressInterval:  20 * time.Millisecond,
+			IdleSweepInterval: time.Hour,
+		})
+		t.Cleanup(lib.Close)
+		lib.Refresh(context.Background())
+
+		modelID := "qwen3-8b:4bit"
+		caps := ResolveModelPresetCapabilities(EngineOMLX, true, 24<<30, 32768, modelID)
+		store := lib.PresetStore()
+		if _, _, err := store.Set(modelID, ModelPreset{
+			KVCacheCompression: "affine8",
+			GPUPowerLimitW:     presetIntPtr(45),
+		}, caps); err != nil {
+			t.Fatalf("seed Set: %v", err)
+		}
+
+		// Fault-inject disk write failure on StripUnsupportedFieldsForModel.
+		store.mu.Lock()
+		store.beforeWriteHook = func(ModelPresetFile) error {
+			return errors.New("injected disk full during strip persist")
+		}
+		store.mu.Unlock()
+
+		if _, err := lib.applyModelPresetBeforeOMLXLoad(context.Background(), modelID, backend, true); err == nil || !strings.Contains(err.Error(), "persist degraded preset") {
+			t.Fatalf("applyModelPresetBeforeOMLXLoad expected fail-closed strip persist error, got %v", err)
+		}
+		candidate := &ModelPreset{KVCacheCompression: "affine8", GPUPowerLimitW: presetIntPtr(45)}
+		if _, _, _, err := lib.applyExplicitPresetBeforeBackendLoad(context.Background(), modelID, backend, candidate, true, false, 0); err == nil || !strings.Contains(err.Error(), "persist degraded preset") {
+			t.Fatalf("applyExplicitPresetBeforeBackendLoad expected fail-closed strip persist error, got %v", err)
+		}
+	})
+
+	t.Run("loaded_http_strip_write_failure_returns_500_and_rolls_back", func(t *testing.T) {
+		stateDir := t.TempDir()
+		srv := setupServer()
+		defer srv.Close()
+		backend, err := NewOMLXBackend(OMLXConfig{
+			BinaryPath:       "/usr/local/bin/omlx",
+			BaseURL:          srv.URL,
+			TotalMemoryBytes: 24 << 30,
+		})
+		if err != nil {
+			t.Fatalf("NewOMLXBackend: %v", err)
+		}
+		lib := New(Options{
+			StateDirectory:    stateDir,
+			Backends:          []LocalModelBackend{backend},
+			JobDirectory:      filepath.Join(t.TempDir(), "jobs"),
+			ProgressInterval:  20 * time.Millisecond,
+			IdleSweepInterval: time.Hour,
+		})
+		t.Cleanup(lib.Close)
+		lib.Refresh(context.Background())
+
+		modelID := "qwen3-8b:4bit"
+		store := lib.PresetStore()
+		caps := ResolveModelPresetCapabilities(EngineOMLX, true, 24<<30, 32768, modelID)
+		if _, _, err := store.Set(modelID, ModelPreset{KVCacheCompression: "off"}, caps); err != nil {
+			t.Fatalf("seed Set: %v", err)
+		}
+
+		// Fail ONLY the 2nd write (degraded strip persistence inside patchTx.Update);
+		// allow write #1 (PatchWithTx) and write #3 (rollbackDisk).
+		writeCount := 0
+		store.mu.Lock()
+		store.beforeWriteHook = func(ModelPresetFile) error {
+			writeCount++
+			if writeCount == 2 {
+				return errors.New("injected disk failure on degraded strip write")
+			}
+			return nil
+		}
+		store.mu.Unlock()
+
+		handler := NewModelPresetsHTTPHandler(ModelPresetsHTTPOptions{StateDir: stateDir, Library: lib})
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/v1/local-models/presets", strings.NewReader(`{
+			"model_id":"qwen3-8b:4bit",
+			"apply_now":true,
+			"preset":{"kv_cache_compression":"affine8","gpu_power_limit_w":45}
+		}`)))
+		if rec.Code != http.StatusInternalServerError || !strings.Contains(rec.Body.String(), "persist degraded preset") {
+			t.Fatalf("expected 500 persist degraded preset error, got %d: %s", rec.Code, rec.Body.String())
+		}
+		// Disk MUST be rolled back cleanly to prior "off".
+		diskAfter, found, err := store.Get(modelID)
+		if err != nil || !found || diskAfter.KVCacheCompression != "off" || diskAfter.GPUPowerLimitW != nil {
+			t.Fatalf("expected disk preset rolled back to prior off, got found=%v disk=%+v err=%v", found, diskAfter, err)
+		}
+	})
+}
+
+func TestOMLXPresetV2PartialGroupCompensationAndRollbackFailurePropagation(t *testing.T) {
+	// P1-D:
+	// (a) Partial multi-group apply where group 1 succeeds and group 2 returns 500
+	//     must compensate group 1 in rollbackAll and roll back disk.
+	// (b) Rollback itself returning 422 or 500 must return a compound rollback /
+	//     reconciliation-required error (never silently swallowed).
+	for _, tc := range []struct {
+		name           string
+		rollbackStatus int
+		wantRollback   bool
+	}{
+		{"partial_apply_compensates_group1_cleanly", http.StatusOK, false},
+		{"rollback_returns_500_propagates_compound_error", http.StatusInternalServerError, true},
+		{"rollback_returns_422_propagates_reconciliation_error", http.StatusUnprocessableEntity, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stateDir := t.TempDir()
+			var (
+				mu             sync.Mutex
+				settingsBodies []map[string]any
+				sawKVRestore   bool
+			)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/health":
+					_, _ = w.Write([]byte(`{"status":"ok"}`))
+				case r.Method == http.MethodGet && r.URL.Path == "/admin/api/models":
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"models": []map[string]any{{"id": "qwen3-8b:4bit", "loaded": true, "context_length": 32768}},
+					})
+				case r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/settings"):
+					raw, _ := io.ReadAll(r.Body)
+					var body map[string]any
+					_ = json.Unmarshal(raw, &body)
+					mu.Lock()
+					settingsBodies = append(settingsBodies, body)
+					mu.Unlock()
+
+					// Combined patch with both kv + gpu_power -> generic 422 without Pydantic loc
+					// so per-group probing runs: group 1 (kv) succeeds, group 2 (gpu_power) fails 500!
+					_, hasKV := body["turboquant_kv_enabled"]
+					_, hasPower := body["gpu_power_limit_w"]
+					if hasKV && hasPower {
+						w.WriteHeader(http.StatusUnprocessableEntity)
+						_, _ = w.Write([]byte(`{"detail":"combined schema rejected"}`))
+						return
+					}
+					if hasPower {
+						w.WriteHeader(http.StatusInternalServerError)
+						_, _ = w.Write([]byte(`{"error":"gpu_power_limit_w apply crashed"}`))
+						return
+					}
+					if hasKV {
+						// Forward apply sends turboquant_kv_enabled=true; compensation sends false!
+						if enabled, _ := body["turboquant_kv_enabled"].(bool); !enabled {
+							mu.Lock()
+							sawKVRestore = true
+							mu.Unlock()
+							if tc.rollbackStatus == http.StatusUnprocessableEntity {
+								w.WriteHeader(http.StatusUnprocessableEntity)
+								_ = json.NewEncoder(w).Encode(map[string]any{
+									"detail": []map[string]any{{
+										"type": "extra_forbidden",
+										"loc":  []string{"body", "turboquant_kv_enabled"},
+									}},
+								})
+								return
+							}
+							w.WriteHeader(tc.rollbackStatus)
+							_, _ = w.Write([]byte(`{"status":"rollback"}`))
+							return
+						}
+						w.WriteHeader(http.StatusOK)
+						_, _ = w.Write([]byte(`{"status":"ok"}`))
+						return
+					}
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(`{"status":"ok"}`))
+				default:
+					_, _ = w.Write([]byte(`{}`))
+				}
+			}))
+			defer srv.Close()
+
+			backend, err := NewOMLXBackend(OMLXConfig{
+				BinaryPath:       "/usr/local/bin/omlx",
+				BaseURL:          srv.URL,
+				TotalMemoryBytes: 24 << 30,
+			})
+			if err != nil {
+				t.Fatalf("NewOMLXBackend: %v", err)
+			}
+			lib := New(Options{
+				StateDirectory:    stateDir,
+				Backends:          []LocalModelBackend{backend},
+				JobDirectory:      filepath.Join(t.TempDir(), "jobs"),
+				ProgressInterval:  20 * time.Millisecond,
+				IdleSweepInterval: time.Hour,
+			})
+			t.Cleanup(lib.Close)
+			lib.Refresh(context.Background())
+
+			handler := NewModelPresetsHTTPHandler(ModelPresetsHTTPOptions{StateDir: stateDir, Library: lib})
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/v1/local-models/presets", strings.NewReader(`{
+				"model_id":"qwen3-8b:4bit",
+				"apply_now":true,
+				"preset":{"kv_cache_compression":"affine8","gpu_power_limit_w":55}
+			}`)))
+			if rec.Code != http.StatusInternalServerError {
+				t.Fatalf("expected 500 on partial group failure, got %d: %s", rec.Code, rec.Body.String())
+			}
+
+			mu.Lock()
+			compensated := sawKVRestore
+			mu.Unlock()
+			if !compensated {
+				t.Fatalf("expected rollbackAll to compensate partially applied kv_cache_compression group, calls=%+v", settingsBodies)
+			}
+			if tc.wantRollback {
+				if !strings.Contains(rec.Body.String(), "rollback failed") || !strings.Contains(rec.Body.String(), "reconciliation required") {
+					t.Fatalf("expected compound rollback/reconciliation error, got: %s", rec.Body.String())
+				}
+			}
+
+			// Disk must always be rolled back cleanly to empty/prior state.
+			if _, found, err := lib.PresetStore().Get("qwen3-8b:4bit"); err != nil || found {
+				t.Fatalf("expected disk preset rolled back cleanly, found=%v err=%v", found, err)
+			}
+		})
+	}
+}
+
+func TestOMLXPresetV2DegradedCapabilitiesClearedOnSuccessAndGenerationBump(t *testing.T) {
+	// P2-B:
+	// (a) After a field fails with 422, a later successful apply clears it from DegradedPresetCapabilities.
+	// (b) A backend process generation bump clears stale degradedFields immediately.
+	var (
+		mu          sync.Mutex
+		rejectPower bool
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/settings") {
+			raw, _ := io.ReadAll(r.Body)
+			var body map[string]any
+			_ = json.Unmarshal(raw, &body)
+			mu.Lock()
+			reject := rejectPower
+			mu.Unlock()
+			if reject {
+				if _, has := body["gpu_power_limit_w"]; has {
+					w.WriteHeader(http.StatusUnprocessableEntity)
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"detail": []map[string]any{{
+							"type": "extra_forbidden",
+							"loc":  []string{"body", "gpu_power_limit_w"},
+						}},
+					})
+					return
+				}
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+
+	backend, err := NewOMLXBackend(OMLXConfig{
+		BinaryPath:       "/usr/local/bin/omlx",
+		BaseURL:          srv.URL,
+		TotalMemoryBytes: 24 << 30,
+	})
+	if err != nil {
+		t.Fatalf("NewOMLXBackend: %v", err)
+	}
+
+	// (a) 422 records gpu_power_limit_w as degraded, then later 200 clears it.
+	mu.Lock()
+	rejectPower = true
+	mu.Unlock()
+	rep1, err := backend.ApplyModelPresetV2SettingsWithDegradation(context.Background(), "qwen3-8b:4bit", &ModelPreset{
+		KVCacheCompression: "affine8",
+		GPUPowerLimitW:     presetIntPtr(45),
+	}, nil, OMLXV2ExplicitClears{})
+	if err != nil || !rep1.Degraded {
+		t.Fatalf("expected degraded report on 422, got rep=%+v err=%v", rep1, err)
+	}
+	if got := backend.DegradedPresetCapabilities(); !slices.Equal(got, []string{"gpu_power_limit_w"}) {
+		t.Fatalf("DegradedPresetCapabilities after 422 = %v, want [gpu_power_limit_w]", got)
+	}
+
+	mu.Lock()
+	rejectPower = false
+	mu.Unlock()
+	rep2, err := backend.ApplyModelPresetV2SettingsWithDegradation(context.Background(), "qwen3-8b:4bit", &ModelPreset{
+		KVCacheCompression: "affine8",
+		GPUPowerLimitW:     presetIntPtr(45),
+	}, nil, OMLXV2ExplicitClears{})
+	if err != nil || rep2.Degraded {
+		t.Fatalf("expected clean 200 apply after upgrade, got rep=%+v err=%v", rep2, err)
+	}
+	if got := backend.DegradedPresetCapabilities(); len(got) != 0 {
+		t.Fatalf("expected DegradedPresetCapabilities cleared after successful apply, got %v", got)
+	}
+
+	// (b) Trigger 422 again, then bump backend generation -> stale degradedFields cleared immediately.
+	mu.Lock()
+	rejectPower = true
+	mu.Unlock()
+	if _, err := backend.ApplyModelPresetV2SettingsWithDegradation(context.Background(), "qwen3-8b:4bit", &ModelPreset{
+		GPUPowerLimitW: presetIntPtr(50),
+	}, nil, OMLXV2ExplicitClears{}); err != nil {
+		t.Fatalf("re-trigger 422: %v", err)
+	}
+	if got := backend.DegradedPresetCapabilities(); !slices.Equal(got, []string{"gpu_power_limit_w"}) {
+		t.Fatalf("expected degraded token present before generation bump, got %v", got)
+	}
+	backend.mu.Lock()
+	backend.processGeneration++
+	backend.mu.Unlock()
+	if got := backend.DegradedPresetCapabilities(); len(got) != 0 {
+		t.Fatalf("expected stale degradedFields cleared after backend generation bump, got %v", got)
 	}
 }

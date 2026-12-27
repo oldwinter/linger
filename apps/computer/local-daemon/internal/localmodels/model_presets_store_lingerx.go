@@ -194,6 +194,9 @@ type ModelPresetStore struct {
 	maxKeySeqEntries int
 	activeTxs        []*activePresetRollbackTx
 	tx               modelPresetTxCoordinator
+	// beforeWriteHook is an optional package-private test hook invoked under
+	// s.mu immediately before writeLocked stages a new presets file.
+	beforeWriteHook func(ModelPresetFile) error
 }
 
 func followStorePeerLocked(s *ModelPresetStore) *ModelPresetStore {
@@ -532,8 +535,12 @@ func (s *ModelPresetStore) nowUTC() time.Time {
 }
 
 func (s *ModelPresetStore) notifyKeyMutatedLocked(key string) {
+	s.notifyKeyMutatedExceptLocked(key, nil)
+}
+
+func (s *ModelPresetStore) notifyKeyMutatedExceptLocked(key string, except *activePresetRollbackTx) {
 	for _, tx := range s.activeTxs {
-		if tx == nil || tx.closed {
+		if tx == nil || tx.closed || tx == except {
 			continue
 		}
 		if tx.isGlobal {
@@ -586,13 +593,17 @@ func (s *ModelPresetStore) closeRollbackTxLocked(tx *activePresetRollbackTx) {
 }
 
 func (s *ModelPresetStore) bumpKeySeqLocked(key string) uint64 {
+	return s.bumpKeySeqExceptLocked(key, nil)
+}
+
+func (s *ModelPresetStore) bumpKeySeqExceptLocked(key string, except *activePresetRollbackTx) uint64 {
 	if s.keySeq == nil {
 		s.keySeq = make(map[string]uint64)
 	}
 	s.seqCounter++
 	seq := s.seqCounter
 	s.keySeq[key] = seq
-	s.notifyKeyMutatedLocked(key)
+	s.notifyKeyMutatedExceptLocked(key, except)
 	s.pruneKeySeqLocked()
 	return seq
 }
@@ -699,6 +710,11 @@ func (s *ModelPresetStore) writeLocked(doc ModelPresetFile) error {
 	encoded = append(encoded, '\n')
 	if len(encoded) > maxModelPresetsFileBytes {
 		return ErrModelPresetsTooLarge
+	}
+	if s.beforeWriteHook != nil {
+		if hookErr := s.beforeWriteHook(doc); hookErr != nil {
+			return hookErr
+		}
 	}
 
 	tmp, err := os.CreateTemp(dir, ".model-presets-lingerx-*.tmp")
@@ -810,36 +826,55 @@ func (s *ModelPresetStore) SetWithTx(
 	return s.setInternal(modelID, preset, caps, true)
 }
 
+// ModelPresetPatchTx holds the committed preset, prior saved snapshot, clamped
+// fields, and active transaction controls returned by PatchWithTx.
+type ModelPresetPatchTx struct {
+	Saved     ModelPreset
+	PrevSaved *ModelPreset
+	Clamped   []string
+	// Update atomically rewrites the committed entry under the same active
+	// transaction (for example to persist a degraded stripped preset) without
+	// invalidating Rollback if a subsequent reload or sync step fails.
+	Update   func(next ModelPreset) (ModelPreset, error)
+	Rollback func() (superseded bool, err error)
+	Finish   func()
+}
+
 // PatchWithTx atomically loads the existing persisted preset for modelID under
-// the shared store lock, merges only fields explicitly marked in presence
-// (preserving omitted fields while allowing explicit null/empty clears),
-// validates/clamps the merged preset, persists it, and returns the saved
-// preset, the prior saved preset snapshot (nil when previously absent),
-// clamped fields, a superseded-aware rollback closure, and a finish callback.
+// the shared store lock, validates managed-oMLX gating on ALL presence bits
+// (including explicit clear values ""/null) before touching persistence, merges
+// only fields explicitly marked in presence, validates/clamps the merged
+// preset, persists it, and returns an active ModelPresetPatchTx.
 func (s *ModelPresetStore) PatchWithTx(
 	modelID string,
 	incoming ModelPreset,
 	presence ModelPresetFieldPresence,
 	caps ModelPresetCapabilities,
-) (ModelPreset, *ModelPreset, []string, func() (superseded bool, err error), func(), error) {
-	noopRollback := func() (bool, error) { return false, nil }
-	noopFinish := func() {}
+) (ModelPresetPatchTx, error) {
+	noopTx := ModelPresetPatchTx{
+		Update:   func(ModelPreset) (ModelPreset, error) { return ModelPreset{}, ErrModelPresetRollbackExpired },
+		Rollback: func() (bool, error) { return false, nil },
+		Finish:   func() {},
+	}
 	id := strings.TrimSpace(modelID)
 	if !ValidModelID(id) {
-		return ModelPreset{}, nil, nil, noopRollback, noopFinish, errors.New("invalid local model identifier")
+		return noopTx, errors.New("invalid local model identifier")
+	}
+	if err := validateOMLXV2FieldPresence(presence, caps); err != nil {
+		return noopTx, err
 	}
 	if caps.ReadOnly {
-		return ModelPreset{}, nil, nil, noopRollback, noopFinish, ErrReadOnlyEngine
+		return noopTx, ErrReadOnlyEngine
 	}
 	if s == nil {
-		return ModelPreset{}, nil, nil, noopRollback, noopFinish, errors.New("model preset store is nil")
+		return noopTx, errors.New("model preset store is nil")
 	}
 	s = s.reconcileDirIdentity(true)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	doc, err := s.readLocked()
 	if err != nil {
-		return ModelPreset{}, nil, nil, noopRollback, noopFinish, err
+		return noopTx, err
 	}
 	prevVal, hadPrev := doc.Presets[id]
 	var prevPtr *ModelPreset
@@ -853,7 +888,7 @@ func (s *ModelPresetStore) PatchWithTx(
 	merged := mergeModelPresetPatch(prevVal, incoming, presence)
 	normalized, clamped, err := ClampAndValidateModelPreset(merged, caps)
 	if err != nil {
-		return ModelPreset{}, prevPtr, nil, noopRollback, noopFinish, err
+		return noopTx, err
 	}
 	if normalized.IsEmpty() {
 		delete(doc.Presets, id)
@@ -862,11 +897,18 @@ func (s *ModelPresetStore) PatchWithTx(
 		doc.Presets[id] = normalized
 	}
 	if err := s.writeLocked(doc); err != nil {
-		return ModelPreset{}, prevPtr, nil, noopRollback, noopFinish, err
+		return noopTx, err
 	}
 	s.bumpKeySeqLocked(id)
-	rollback, finish := s.makePerKeyRollbackLocked(id, prevVal, hadPrev)
-	return cloneModelPreset(normalized), prevPtr, clamped, rollback, finish, nil
+	update, rollback, finish := s.makePerKeyTxLocked(id, prevVal, hadPrev, caps)
+	return ModelPresetPatchTx{
+		Saved:     cloneModelPreset(normalized),
+		PrevSaved: prevPtr,
+		Clamped:   clamped,
+		Update:    update,
+		Rollback:  rollback,
+		Finish:    finish,
+	}, nil
 }
 
 // StripUnsupportedFieldsForModel atomically removes unsupportedFields from the
@@ -918,11 +960,50 @@ func (s *ModelPresetStore) makePerKeyRollbackLocked(
 	prevVal ModelPreset,
 	hadPrev bool,
 ) (func() (bool, error), func()) {
+	_, rollback, finish := s.makePerKeyTxLocked(id, prevVal, hadPrev, ModelPresetCapabilities{})
+	return rollback, finish
+}
+
+func (s *ModelPresetStore) makePerKeyTxLocked(
+	id string,
+	prevVal ModelPreset,
+	hadPrev bool,
+	caps ModelPresetCapabilities,
+) (func(ModelPreset) (ModelPreset, error), func() (bool, error), func()) {
 	tx := &activePresetRollbackTx{
 		key: id,
 	}
 	s.registerRollbackTxLocked(tx)
 	rolledBack := false
+	update := func(next ModelPreset) (ModelPreset, error) {
+		normalizedNext, _, valErr := ClampAndValidateModelPreset(next, caps)
+		if valErr != nil {
+			return ModelPreset{}, valErr
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if rolledBack || tx.closed || tx.evicted {
+			return ModelPreset{}, ErrModelPresetRollbackExpired
+		}
+		if tx.globalBroken || tx.keyMutated {
+			return ModelPreset{}, errors.New("model preset transaction was superseded before degraded preset persistence")
+		}
+		cur, readErr := s.readLocked()
+		if readErr != nil {
+			return ModelPreset{}, readErr
+		}
+		if normalizedNext.IsEmpty() {
+			delete(cur.Presets, id)
+		} else {
+			normalizedNext.UpdatedAt = s.nowUTC().Format(time.RFC3339Nano)
+			cur.Presets[id] = normalizedNext
+		}
+		if writeErr := s.writeLocked(cur); writeErr != nil {
+			return ModelPreset{}, writeErr
+		}
+		s.bumpKeySeqExceptLocked(id, tx)
+		return cloneModelPreset(normalizedNext), nil
+	}
 	rollback := func() (bool, error) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -957,7 +1038,7 @@ func (s *ModelPresetStore) makePerKeyRollbackLocked(
 		s.closeRollbackTxLocked(tx)
 		s.mu.Unlock()
 	}
-	return rollback, finish
+	return update, rollback, finish
 }
 
 func (s *ModelPresetStore) setInternal(

@@ -644,6 +644,11 @@ func (l *Library) applyExplicitPresetBeforeBackendLoad(
 		if err != nil {
 			return nil, omlx, OMLXTuningApplyResult{}, err
 		}
+		var prevTrackedPtr *ModelPreset
+		if tracked, ok := omlx.trackedAppliedV2Preset(modelID); ok {
+			copied := cloneModelPreset(tracked)
+			prevTrackedPtr = &copied
+		}
 		if v2Report, v2Err := omlx.ApplyModelPresetV2SettingsWithDegradation(ctx, modelID, clamped, nil, OMLXV2ExplicitClears{}); v2Err != nil {
 			if omlx.Running() {
 				slog.Warn("local_models.omlx_preset_v2_preload_failed", "model", modelID, "error", redact.Text(v2Err.Error()))
@@ -667,7 +672,12 @@ func (l *Library) applyExplicitPresetBeforeBackendLoad(
 					modelID,
 				), l.isModelVLM(modelID))
 				if _, _, stripErr := store.StripUnsupportedFieldsForModel(modelID, v2Report.UnsupportedFields, persistCaps); stripErr != nil {
-					slog.Warn("local_models.omlx_preset_v2_degraded_persist_failed", "model", modelID, "error", redact.Text(stripErr.Error()))
+					if len(v2Report.AppliedGroups) > 0 {
+						if _, compErr := omlx.CompensateModelPresetV2Groups(ctx, modelID, prevTrackedPtr, v2Report.AppliedGroups); compErr != nil {
+							return nil, omlx, applyRes, fmt.Errorf("persist degraded preset for %s: %w (v2 rollback failed: %w)", modelID, stripErr, compErr)
+						}
+					}
+					return nil, omlx, applyRes, fmt.Errorf("persist degraded preset for %s: %w", modelID, stripErr)
 				}
 			}
 		}
@@ -721,6 +731,11 @@ func (l *Library) applyModelPresetBeforeOMLXLoad(
 	if err := omlx.ApplyEffectivePresetBeforeLoad(ctx, l.environment, modelID, clamped, allowRestart, OMLXRestartTuningOptions{}); err != nil {
 		return nil, err
 	}
+	var prevTrackedPtr *ModelPreset
+	if tracked, ok := omlx.trackedAppliedV2Preset(modelID); ok {
+		copied := cloneModelPreset(tracked)
+		prevTrackedPtr = &copied
+	}
 	if v2Report, v2Err := omlx.ApplyModelPresetV2SettingsWithDegradation(ctx, modelID, clamped, nil, OMLXV2ExplicitClears{}); v2Err != nil {
 		if omlx.Running() {
 			slog.Warn("local_models.omlx_preset_v2_preload_failed", "model", modelID, "error", redact.Text(v2Err.Error()))
@@ -744,7 +759,12 @@ func (l *Library) applyModelPresetBeforeOMLXLoad(
 				modelID,
 			), l.isModelVLM(modelID))
 			if _, _, stripErr := store.StripUnsupportedFieldsForModel(modelID, v2Report.UnsupportedFields, persistCaps); stripErr != nil {
-				slog.Warn("local_models.omlx_preset_v2_degraded_persist_failed", "model", modelID, "error", redact.Text(stripErr.Error()))
+				if len(v2Report.AppliedGroups) > 0 {
+					if _, compErr := omlx.CompensateModelPresetV2Groups(ctx, modelID, prevTrackedPtr, v2Report.AppliedGroups); compErr != nil {
+						return nil, fmt.Errorf("persist degraded preset for %s: %w (v2 rollback failed: %w)", modelID, stripErr, compErr)
+					}
+				}
+				return nil, fmt.Errorf("persist degraded preset for %s: %w", modelID, stripErr)
 			}
 		}
 	}
