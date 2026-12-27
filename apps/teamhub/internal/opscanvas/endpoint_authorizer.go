@@ -27,6 +27,9 @@ func (r *postgresReader) AuthorizeHandoffEndpoints(
 		return authorized, nil
 	}
 
+	lookupCtx, cancel := withBoundedInLockLookupTimeout(ctx)
+	defer cancel()
+
 	var roomIDs, agentIDs, taskIDs []string
 	for _, ep := range unique {
 		switch ep.Kind {
@@ -46,17 +49,17 @@ func (r *postgresReader) AuthorizeHandoffEndpoints(
 	}
 
 	if len(roomIDs) > 0 {
-		if err := r.authorizeRoomsByID(ctx, scope, roomIDs, authorized); err != nil {
+		if err := r.authorizeRoomsByID(lookupCtx, scope, roomIDs, authorized); err != nil {
 			return nil, fmt.Errorf("authorize ops canvas rooms by id: %w", err)
 		}
 	}
 	if len(agentIDs) > 0 {
-		if err := r.authorizeAgentsByID(ctx, scope, agentIDs, authorized); err != nil {
+		if err := r.authorizeAgentsByID(lookupCtx, scope, agentIDs, authorized); err != nil {
 			return nil, fmt.Errorf("authorize ops canvas agents by id: %w", err)
 		}
 	}
 	if len(taskIDs) > 0 {
-		if err := r.authorizeTasksByID(ctx, scope, taskIDs, authorized); err != nil {
+		if err := r.authorizeTasksByID(lookupCtx, scope, taskIDs, authorized); err != nil {
 			return nil, fmt.Errorf("authorize ops canvas tasks by id: %w", err)
 		}
 	}
@@ -93,7 +96,10 @@ WHERE rm.tenant_id = $1
       OR rm.owner_human_actor_id = caller.id
   )`
 
-	rows, err := r.pool.Query(ctx, query, scope.TenantID, scope.AccountID, scope.HumanActorID, nonNilSlice(roomIDs))
+	lookupCtx, cancel := withBoundedInLockLookupTimeout(ctx)
+	defer cancel()
+
+	rows, err := r.pool.Query(lookupCtx, query, scope.TenantID, scope.AccountID, scope.HumanActorID, nonNilSlice(roomIDs))
 	if err != nil {
 		return err
 	}
@@ -143,7 +149,10 @@ WHERE reg.tenant_id = $1
       )
   )`
 
-	rows, err := r.pool.Query(ctx, query, scope.TenantID, scope.AccountID, scope.HumanActorID, nonNilSlice(agentIDs))
+	lookupCtx, cancel := withBoundedInLockLookupTimeout(ctx)
+	defer cancel()
+
+	rows, err := r.pool.Query(lookupCtx, query, scope.TenantID, scope.AccountID, scope.HumanActorID, nonNilSlice(agentIDs))
 	if err != nil {
 		return err
 	}
@@ -204,7 +213,10 @@ WHERE wi.tenant_id = $1
   AND wi.archived_at IS NULL
   AND ` + taskVisibilitySQL("wi", "caller.id", "auth_agent_ids.ids")
 
-	rows, err := r.pool.Query(ctx, query, scope.TenantID, scope.AccountID, scope.HumanActorID, nonNilSlice(taskIDs))
+	lookupCtx, cancel := withBoundedInLockLookupTimeout(ctx)
+	defer cancel()
+
+	rows, err := r.pool.Query(lookupCtx, query, scope.TenantID, scope.AccountID, scope.HumanActorID, nonNilSlice(taskIDs))
 	if err != nil {
 		return err
 	}

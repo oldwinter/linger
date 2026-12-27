@@ -1,6 +1,7 @@
 package opscanvas
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -103,19 +104,55 @@ func (s *sidecarStore) handoffWiresPath(tenantID string) string {
 	return filepath.Join(s.root, "handoff-wires", hex.EncodeToString(sum[:])+".json")
 }
 
-// withWireLock serializes both concurrent goroutines in this process and
-// concurrent TeamHub processes accessing tenantID's handoff-wire sidecar file.
-func (s *sidecarStore) withWireLock(tenantID string, fn func() error) error {
+func (s *sidecarStore) wireLockChan(tenantID string) chan struct{} {
+	key := "handoff-wires:" + tenantID
+	s.wireLocksMu.Lock()
+	defer s.wireLocksMu.Unlock()
+	if s.wireLocks == nil {
+		s.wireLocks = make(map[string]chan struct{})
+	}
+	ch, ok := s.wireLocks[key]
+	if !ok {
+		ch = make(chan struct{}, 1)
+		s.wireLocks[key] = ch
+	}
+	return ch
+}
+
+// withWireLockCtx serializes both concurrent goroutines in this process and
+// concurrent TeamHub processes accessing tenantID's handoff-wire sidecar file
+// while honoring ctx cancellation and deadlines before and during in-process
+// lock acquisition.
+func (s *sidecarStore) withWireLockCtx(ctx context.Context, tenantID string, fn func() error) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if s == nil {
 		return fn()
 	}
-	mu := s.pathMutex("handoff-wires:" + tenantID)
-	mu.Lock()
-	defer mu.Unlock()
+	lockCh := s.wireLockChan(tenantID)
+	select {
+	case lockCh <- struct{}{}:
+		defer func() { <-lockCh }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if s.root == "" {
 		return fn()
 	}
 	return withExclusiveFileLock(s.handoffWiresPath(tenantID), fn)
+}
+
+// withWireLock serializes both concurrent goroutines in this process and
+// concurrent TeamHub processes accessing tenantID's handoff-wire sidecar file.
+func (s *sidecarStore) withWireLock(tenantID string, fn func() error) error {
+	return s.withWireLockCtx(context.Background(), tenantID, fn)
 }
 
 func (s *sidecarStore) readHandoffStateUnlocked(tenantID string) (persistedHandoffWiresState, error) {

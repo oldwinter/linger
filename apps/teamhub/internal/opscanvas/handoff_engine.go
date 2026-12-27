@@ -234,7 +234,7 @@ func (e *handoffWireEngine) ListWiresForAccountContext(ctx context.Context, scop
 		return nil, fmt.Errorf("%w: endpoint visibility verifier is not configured", ErrUnavailable)
 	}
 	var out []HandoffWire
-	err := e.store.withWireLock(scope.TenantID, func() error {
+	err := e.store.withWireLockCtx(ctx, scope.TenantID, func() error {
 		state, err := e.store.readHandoffStateUnlocked(scope.TenantID)
 		if err != nil {
 			return err
@@ -269,9 +269,9 @@ func (e *handoffWireEngine) ListWiresForAccountContext(ctx context.Context, scop
 	return out, err
 }
 
-func (e *handoffWireEngine) listWiresForAccountWithVisible(scope Scope, visibleNodes map[string]Node) ([]HandoffWire, error) {
+func (e *handoffWireEngine) listWiresForAccountWithVisible(ctx context.Context, scope Scope, visibleNodes map[string]Node) ([]HandoffWire, error) {
 	var out []HandoffWire
-	err := e.store.withWireLock(scope.TenantID, func() error {
+	err := e.store.withWireLockCtx(ctx, scope.TenantID, func() error {
 		state, err := e.store.readHandoffStateUnlocked(scope.TenantID)
 		if err != nil {
 			return err
@@ -348,7 +348,7 @@ func (e *handoffWireEngine) Create(
 	dstCanonical := target.CanonicalNodeID()
 
 	var result HandoffWireCreateResult
-	err = e.store.withWireLock(scope.TenantID, func() error {
+	err = e.store.withWireLockCtx(ctx, scope.TenantID, func() error {
 		// 1. Enforce live caller authorization on BOTH endpoints inside the wire
 		// lock FIRST so unprivileged callers cannot probe invisible nodes via
 		// cycle or idempotency errors and revocations cannot race past Create.
@@ -371,9 +371,13 @@ func (e *handoffWireEngine) Create(
 			}
 		}
 		if containsString(aliases[dstCanonical], srcCanonical) {
+			sanitizedPath, sanitizeErr := e.sanitizeCyclePath(ctx, scope, []string{srcCanonical, dstCanonical, srcCanonical}, visibleNodes)
+			if sanitizeErr != nil {
+				return sanitizeErr
+			}
 			return &WireCycleError{
 				SelfLoop: true,
-				Path:     e.sanitizeCyclePath(ctx, scope, []string{srcCanonical, dstCanonical, srcCanonical}, visibleNodes),
+				Path:     sanitizedPath,
 			}
 		}
 
@@ -420,9 +424,13 @@ func (e *handoffWireEngine) Create(
 		// 5. Tenant-wide alias-aware DAG cycle detection under atomic lock for enabled wires.
 		if enabled {
 			if cycle, selfLoop := findWireCyclePath(state.Wires, "", srcCanonical, dstCanonical, aliases); len(cycle) > 0 {
+				sanitizedPath, sanitizeErr := e.sanitizeCyclePath(ctx, scope, cycle, visibleNodes)
+				if sanitizeErr != nil {
+					return sanitizeErr
+				}
 				return &WireCycleError{
 					SelfLoop: selfLoop,
-					Path:     e.sanitizeCyclePath(ctx, scope, cycle, visibleNodes),
+					Path:     sanitizedPath,
 				}
 			}
 		}
@@ -543,7 +551,7 @@ func (e *handoffWireEngine) Update(
 
 	aliases := buildTargetCompletionAliases(raw)
 	var result HandoffWireUpdateResult
-	err := e.store.withWireLock(scope.TenantID, func() error {
+	err := e.store.withWireLockCtx(ctx, scope.TenantID, func() error {
 		state, err := e.store.readHandoffStateUnlocked(scope.TenantID)
 		if err != nil {
 			return err
@@ -605,9 +613,13 @@ func (e *handoffWireEngine) Update(
 			return &WireCycleError{SelfLoop: true, Path: []string{candSrc, candDst}}
 		}
 		if containsString(aliases[candDst], candSrc) {
+			sanitizedPath, sanitizeErr := e.sanitizeCyclePath(ctx, scope, []string{candSrc, candDst, candSrc}, visibleNodes)
+			if sanitizeErr != nil {
+				return sanitizeErr
+			}
 			return &WireCycleError{
 				SelfLoop: true,
-				Path:     e.sanitizeCyclePath(ctx, scope, []string{candSrc, candDst, candSrc}, visibleNodes),
+				Path:     sanitizedPath,
 			}
 		}
 
@@ -626,9 +638,13 @@ func (e *handoffWireEngine) Update(
 		// Re-run tenant-wide alias-aware DAG cycle detection whenever resulting wire is enabled.
 		if candidate.Enabled {
 			if cycle, selfLoop := findWireCyclePath(state.Wires, wireID, candSrc, candDst, aliases); len(cycle) > 0 {
+				sanitizedPath, sanitizeErr := e.sanitizeCyclePath(ctx, scope, cycle, visibleNodes)
+				if sanitizeErr != nil {
+					return sanitizeErr
+				}
 				return &WireCycleError{
 					SelfLoop: selfLoop,
-					Path:     e.sanitizeCyclePath(ctx, scope, cycle, visibleNodes),
+					Path:     sanitizedPath,
 				}
 			}
 		}
@@ -648,7 +664,10 @@ func (e *handoffWireEngine) Update(
 		if prevEnabled && !candidate.Enabled {
 			liveRunning := countLiveRunningOnEndpoint(raw, visibleNodes, candidate.Target)
 			if refreshLiveRunning != nil {
-				if freshCount, freshErr := refreshLiveRunning(ctx, candidate.Target); freshErr == nil {
+				refreshCtx, cancelRefresh := withBoundedInLockLookupTimeout(ctx)
+				freshCount, freshErr := refreshLiveRunning(refreshCtx, candidate.Target)
+				cancelRefresh()
+				if freshErr == nil {
 					liveRunning = freshCount
 				}
 			}
@@ -698,7 +717,7 @@ func (e *handoffWireEngine) Delete(
 	}
 
 	var result DeleteHandoffWireResult
-	err := e.store.withWireLock(scope.TenantID, func() error {
+	err := e.store.withWireLockCtx(ctx, scope.TenantID, func() error {
 		state, err := e.store.readHandoffStateUnlocked(scope.TenantID)
 		if err != nil {
 			return err
@@ -731,7 +750,10 @@ func (e *handoffWireEngine) Delete(
 		if bothVisible {
 			liveRunning := 0
 			if refreshLiveRunning != nil {
-				if freshCount, freshErr := refreshLiveRunning(ctx, target.Target); freshErr == nil {
+				refreshCtx, cancelRefresh := withBoundedInLockLookupTimeout(ctx)
+				freshCount, freshErr := refreshLiveRunning(refreshCtx, target.Target)
+				cancelRefresh()
+				if freshErr == nil {
 					liveRunning = freshCount
 				}
 			}
@@ -971,7 +993,7 @@ func (e *handoffWireEngine) TriggerHandoffEvents(ctx context.Context, events []H
 	// inspect matching enabled wires, enforce idempotency and runtime cycle +
 	// hop<=5 circuit breakers, and persist UNCLAIMED queued runs (immediately
 	// cancellable by Cut-to-Cancel during Phase 2).
-	err := e.store.withWireLock(tenantID, func() error {
+	err := e.store.withWireLockCtx(ctx, tenantID, func() error {
 		state, err := e.store.readHandoffStateUnlocked(tenantID)
 		if err != nil {
 			return err
@@ -1373,7 +1395,7 @@ func (e *handoffWireEngine) TriggerHandoffEvents(ctx context.Context, events []H
 	publishedAny := mutatedInPhase1
 
 	for _, cand := range candidates {
-		commitErr := e.store.withWireLock(tenantID, func() error {
+		commitErr := e.store.withWireLockCtx(ctx, tenantID, func() error {
 			state, err := e.store.readHandoffStateUnlocked(tenantID)
 			if err != nil {
 				return err
@@ -1684,7 +1706,7 @@ func (e *handoffWireEngine) ApproveRun(
 		shouldPublish bool
 	)
 
-	lockErr := e.store.withWireLock(scope.TenantID, func() error {
+	lockErr := e.store.withWireLockCtx(ctx, scope.TenantID, func() error {
 		state, err := e.store.readHandoffStateUnlocked(scope.TenantID)
 		if err != nil {
 			return err
@@ -1858,6 +1880,11 @@ func (e *handoffWireEngine) ApproveRun(
 		effectiveMax := clampHandoffHops(w.MaxHops)
 		targetKey := approvedTarget.CanonicalNodeID()
 		if containsString(r.VisitedNodeIDs, targetKey) {
+			cyclePath := append(append([]string(nil), r.VisitedNodeIDs...), targetKey)
+			sanitizedPath, sanitizeErr := e.sanitizeCyclePath(ctx, scope, cyclePath, nil)
+			if sanitizeErr != nil {
+				return sanitizeErr
+			}
 			r.Status = HandoffRunStatusBlockedCycle
 			r.ReasonCode = "runtime_cycle_detected"
 			r.Message = SanitizeSingleLine(fmt.Sprintf("Approval blocked: target %s already visited in chain %s", targetKey, r.ChainID), MaxSummaryRunes)
@@ -1868,8 +1895,7 @@ func (e *handoffWireEngine) ApproveRun(
 			if writeErr := e.store.writeHandoffStateUnlocked(scope.TenantID, state); writeErr != nil {
 				return writeErr
 			}
-			cyclePath := append(append([]string(nil), r.VisitedNodeIDs...), targetKey)
-			returnedErr = &WireCycleError{Path: e.sanitizeCyclePath(ctx, scope, cyclePath, nil)}
+			returnedErr = &WireCycleError{Path: sanitizedPath}
 			shouldPublish = true
 			return nil
 		}
@@ -2003,7 +2029,7 @@ func (e *handoffWireEngine) RejectRun(
 	}
 
 	var result HandoffWireDecisionResult
-	err := e.store.withWireLock(scope.TenantID, func() error {
+	err := e.store.withWireLockCtx(ctx, scope.TenantID, func() error {
 		state, err := e.store.readHandoffStateUnlocked(scope.TenantID)
 		if err != nil {
 			return err
@@ -2285,6 +2311,7 @@ func targetLineageKeys(target HandoffEndpoint, receipt HandoffDispatchReceipt) [
 // entries associated with a failed, cancelled, or superseded run so stale handoff
 // lineage never poisons a subsequent unrelated human conversation run.
 func (e *handoffWireEngine) ClearSettledNonSucceededLineage(
+	ctx context.Context,
 	tenantID string,
 	sourceMessageIDs []string,
 	targetKeys []string,
@@ -2293,7 +2320,7 @@ func (e *handoffWireEngine) ClearSettledNonSucceededLineage(
 	if tenantID == "" || (len(sourceMessageIDs) == 0 && len(targetKeys) == 0) {
 		return nil
 	}
-	return e.store.withWireLock(tenantID, func() error {
+	return e.store.withWireLockCtx(ctx, tenantID, func() error {
 		state, err := e.store.readHandoffStateUnlocked(tenantID)
 		if err != nil {
 			return err
@@ -2586,12 +2613,12 @@ func wireTouchesZone(w persistedHandoffWire, roomIDs, agentIDs []string) bool {
 
 // CountWiresForZone counts enabled handoff wires owned by scope.AccountID that
 // originate from or target any member of the specified zone.
-func (e *handoffWireEngine) CountWiresForZone(scope Scope, roomIDs, agentIDs []string) (int, error) {
+func (e *handoffWireEngine) CountWiresForZone(ctx context.Context, scope Scope, roomIDs, agentIDs []string) (int, error) {
 	if e == nil || e.store == nil {
 		return 0, nil
 	}
 	count := 0
-	err := e.store.withWireLock(scope.TenantID, func() error {
+	err := e.store.withWireLockCtx(ctx, scope.TenantID, func() error {
 		state, err := e.store.readHandoffStateUnlocked(scope.TenantID)
 		if err != nil {
 			return err
@@ -2621,7 +2648,7 @@ func (e *handoffWireEngine) CancelPendingForZone(
 		return 0, 0, 0, nil
 	}
 	mutated := false
-	err = e.store.withWireLock(scope.TenantID, func() error {
+	err = e.store.withWireLockCtx(ctx, scope.TenantID, func() error {
 		state, readErr := e.store.readHandoffStateUnlocked(scope.TenantID)
 		if readErr != nil {
 			return readErr
@@ -2674,7 +2701,10 @@ func (e *handoffWireEngine) CancelPendingForZone(
 				targetKey := w.Target.CanonicalNodeID()
 				if _, seen := countedTargets[targetKey]; !seen {
 					countedTargets[targetKey] = struct{}{}
-					if liveCount, countErr := refreshLiveRunning(ctx, w.Target); countErr == nil && liveCount > 0 {
+					refreshCtx, cancelRefresh := withBoundedInLockLookupTimeout(ctx)
+					liveCount, countErr := refreshLiveRunning(refreshCtx, w.Target)
+					cancelRefresh()
+					if countErr == nil && liveCount > 0 {
 						untouchedRunning += liveCount
 					}
 				}

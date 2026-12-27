@@ -5,7 +5,24 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 )
+
+const inLockEndpointLookupTimeout = 5 * time.Second
+
+// withBoundedInLockLookupTimeout ensures endpoint authorization lookups run
+// under a bounded deadline ceiling (<= inLockEndpointLookupTimeout) when
+// invoked inside per-tenant wire locks, while preserving any tighter caller
+// deadline.
+func withBoundedInLockLookupTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= inLockEndpointLookupTimeout {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, inLockEndpointLookupTimeout)
+}
 
 type endpointAuthorizerFn func(ctx context.Context, scope Scope, endpoints []HandoffEndpoint) (map[string]bool, error)
 
@@ -80,8 +97,10 @@ func (e *handoffWireEngine) authorizeEndpoints(
 	if len(unique) == 0 {
 		return map[string]bool{}, nil
 	}
+	lookupCtx, cancel := withBoundedInLockLookupTimeout(ctx)
+	defer cancel()
 	if authorizer != nil {
-		authMap, err := authorizer(ctx, scope, unique)
+		authMap, err := authorizer(lookupCtx, scope, unique)
 		if err != nil {
 			return nil, err
 		}
@@ -90,7 +109,7 @@ func (e *handoffWireEngine) authorizeEndpoints(
 		}
 		return authMap, nil
 	}
-	visible, err := loader(ctx, scope)
+	visible, err := loader(lookupCtx, scope)
 	if err != nil {
 		return nil, err
 	}
@@ -129,12 +148,12 @@ func (e *handoffWireEngine) sanitizeCyclePath(
 	scope Scope,
 	path []string,
 	fallbackVisible map[string]Node,
-) []string {
+) ([]string, error) {
 	if len(path) == 0 {
-		return nil
+		return nil, nil
 	}
 	if !e.hasEndpointVerifier() {
-		return sanitizeCyclePathForCaller(path, fallbackVisible)
+		return sanitizeCyclePathForCaller(path, fallbackVisible), nil
 	}
 	endpoints := make([]HandoffEndpoint, 0, len(path))
 	for _, node := range path {
@@ -144,11 +163,7 @@ func (e *handoffWireEngine) sanitizeCyclePath(
 	}
 	authMap, err := e.authorizeEndpoints(ctx, scope, endpoints...)
 	if err != nil {
-		out := make([]string, len(path))
-		for i := range out {
-			out[i] = "[restricted-node]"
-		}
-		return out
+		return nil, fmt.Errorf("verify cycle path visibility: %w", err)
 	}
 	out := make([]string, len(path))
 	for i, node := range path {
@@ -158,7 +173,7 @@ func (e *handoffWireEngine) sanitizeCyclePath(
 			out[i] = "[restricted-node]"
 		}
 	}
-	return out
+	return out, nil
 }
 
 func resolveIncomingLineage(

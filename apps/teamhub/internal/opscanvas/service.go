@@ -149,7 +149,7 @@ func (s *Service) GetSnapshot(ctx context.Context, scope Scope) (Snapshot, error
 	}
 	// BuildSnapshotWithWires filters wires against the already-loaded visible
 	// node map, so read account wires once without a second LoadRawState call.
-	wires, err := s.handoff.listWiresForAccountWithVisible(scope, nil)
+	wires, err := s.handoff.listWiresForAccountWithVisible(ctx, scope, nil)
 	if err != nil {
 		return Snapshot{}, err
 	}
@@ -425,7 +425,7 @@ func (s *Service) ResumeZone(ctx context.Context, scope Scope, zoneID string) (P
 	if err != nil {
 		return ProjectZoneResumeResult{}, err
 	}
-	resumedWires, err := s.handoff.CountWiresForZone(scope, zone.MemberRoomIDs, zone.MemberAgentIDs)
+	resumedWires, err := s.handoff.CountWiresForZone(ctx, scope, zone.MemberRoomIDs, zone.MemberAgentIDs)
 	if err != nil {
 		return ProjectZoneResumeResult{}, err
 	}
@@ -693,7 +693,7 @@ func (s *Service) OnAgentWorkSettled(ctx context.Context, tenantID, agentActorID
 					if settled.RoomID != "" {
 						targetKeys = append(targetKeys, RoomNodeID(settled.RoomID))
 					}
-					if clearErr := s.handoff.ClearSettledNonSucceededLineage(tenantID, settled.SourceMessageIDs, targetKeys); clearErr != nil {
+					if clearErr := s.handoff.ClearSettledNonSucceededLineage(ctx, tenantID, settled.SourceMessageIDs, targetKeys); clearErr != nil {
 						s.logger.WarnContext(ctx, "ops_canvas.handoff_clear_stale_lineage_failed",
 							"tenant_id", tenantID,
 							"agent_actor_id", agentActorID,
