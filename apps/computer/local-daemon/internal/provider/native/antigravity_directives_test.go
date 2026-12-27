@@ -346,6 +346,7 @@ func TestAntigravityGoalDirectiveEndToEndHoistingAndStopHook(t *testing.T) {
 }
 
 func TestAntigravityZeroTokenGuardAndAvailableCommandsUpdate(t *testing.T) {
+	t.Parallel()
 	t.Run("available_commands_update_updates_turn_without_setting_saw_activity", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
@@ -384,6 +385,7 @@ func TestAntigravityZeroTokenGuardAndAvailableCommandsUpdate(t *testing.T) {
 	})
 
 	t.Run("directive_zero_token_clean_end_turn_completes", func(t *testing.T) {
+		t.Parallel()
 		h := newAgyHarness(t, "directive-zero-token", nil)
 		run, err := h.runtime.Start(t.Context(), "compact now", RunSpec{
 			Dir: h.dir,
@@ -402,6 +404,7 @@ func TestAntigravityZeroTokenGuardAndAvailableCommandsUpdate(t *testing.T) {
 	})
 
 	t.Run("non_directive_zero_token_still_fails_even_after_available_commands_update", func(t *testing.T) {
+		t.Parallel()
 		h := newAgyHarness(t, "directive-zero-token", nil)
 		run, err := h.runtime.Start(t.Context(), "ordinary prompt", RunSpec{Dir: h.dir})
 		if err != nil {
@@ -414,6 +417,7 @@ func TestAntigravityZeroTokenGuardAndAvailableCommandsUpdate(t *testing.T) {
 	})
 
 	t.Run("directive_inline_error_still_fails", func(t *testing.T) {
+		t.Parallel()
 		h := newAgyHarness(t, "inline-error", nil)
 		run, err := h.runtime.Start(t.Context(), "compact now", RunSpec{
 			Dir: h.dir,
@@ -433,6 +437,7 @@ func TestAntigravityZeroTokenGuardAndAvailableCommandsUpdate(t *testing.T) {
 	})
 
 	t.Run("directive_empty_end_turn_still_fails", func(t *testing.T) {
+		t.Parallel()
 		h := newAgyHarness(t, "empty-end-turn", nil)
 		run, err := h.runtime.Start(t.Context(), "compact now", RunSpec{
 			Dir: h.dir,

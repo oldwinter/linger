@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -85,11 +86,50 @@ func (r *fakeAgentEventRows) Scan(dest ...any) error {
 	return nil
 }
 
+type fakeAgentBaselineRow struct {
+	roomID             string
+	watermark          int64
+	membershipFloorSeq int64
+	membershipEpochID  string
+}
+
+type fakeAgentBaselineRows struct {
+	pgx.Rows
+	rows  []fakeAgentBaselineRow
+	index int
+	err   error
+}
+
+func (r *fakeAgentBaselineRows) Close()                                       {}
+func (r *fakeAgentBaselineRows) Err() error                                   { return r.err }
+func (r *fakeAgentBaselineRows) CommandTag() pgconn.CommandTag                { return pgconn.CommandTag{} }
+func (r *fakeAgentBaselineRows) FieldDescriptions() []pgconn.FieldDescription { return nil }
+func (r *fakeAgentBaselineRows) RawValues() [][]byte                          { return nil }
+func (r *fakeAgentBaselineRows) Conn() *pgx.Conn                              { return nil }
+func (r *fakeAgentBaselineRows) Values() ([]any, error)                       { return nil, nil }
+func (r *fakeAgentBaselineRows) Next() bool {
+	if r.index >= len(r.rows) {
+		return false
+	}
+	r.index++
+	return true
+}
+
+func (r *fakeAgentBaselineRows) Scan(dest ...any) error {
+	row := r.rows[r.index-1]
+	*(dest[0].(*string)) = row.roomID
+	*(dest[1].(*int64)) = row.watermark
+	*(dest[2].(*int64)) = row.membershipFloorSeq
+	*(dest[3].(*string)) = row.membershipEpochID
+	return nil
+}
+
 type fakeAgentEventQuerier struct {
-	lastSQL   string
-	lastArgs  []any
-	rowResult fakeAgentEventRow
-	rows      []AgentStreamRoomEvent
+	lastSQL      string
+	lastArgs     []any
+	rowResult    fakeAgentEventRow
+	rows         []AgentStreamRoomEvent
+	baselineRows []fakeAgentBaselineRow
 }
 
 func (q *fakeAgentEventQuerier) QueryRow(_ context.Context, sql string, args ...any) pgx.Row {
@@ -101,6 +141,9 @@ func (q *fakeAgentEventQuerier) QueryRow(_ context.Context, sql string, args ...
 func (q *fakeAgentEventQuerier) Query(_ context.Context, sql string, args ...any) (pgx.Rows, error) {
 	q.lastSQL = sql
 	q.lastArgs = args
+	if strings.Contains(sql, "AS membership_floor_seq") {
+		return &fakeAgentBaselineRows{rows: q.baselineRows}, nil
+	}
 	return &fakeAgentEventRows{rows: q.rows}, nil
 }
 
@@ -131,10 +174,43 @@ func TestAgentEventRoomAuthorizationAndReadGuards(t *testing.T) {
 		}
 	}
 
-	q.rowResult = fakeAgentEventRow{values: []any{int64(42)}}
-	wm, err := agentRoomEventWatermark(context.Background(), q, "tenant_1", "actor_1", "room_1")
-	if err != nil || wm != 42 {
-		t.Fatalf("watermark = %d err = %v, want 42", wm, err)
+	// Scoped/batch room baselines fail closed on empty inputs and normalize roomIDs.
+	qEmpty := &fakeAgentEventQuerier{}
+	emptyRoomBaselines, err := agentRoomEventBaselines(context.Background(), qEmpty, "tenant_1", "actor_1", []string{"", "  "})
+	if err != nil || len(emptyRoomBaselines) != 0 || qEmpty.lastSQL != "" {
+		t.Fatalf("empty roomIDs baselines should fail closed: baselines=%v err=%v sql=%q", emptyRoomBaselines, err, qEmpty.lastSQL)
+	}
+
+	q.baselineRows = []fakeAgentBaselineRow{
+		{roomID: "room_1", watermark: 42, membershipFloorSeq: 13, membershipEpochID: "epoch_2"},
+	}
+	roomBaselines, err := agentRoomEventBaselines(context.Background(), q, "tenant_1", "actor_1", []string{" room_2 ", "room_1", "room_1"})
+	if err != nil {
+		t.Fatalf("agentRoomEventBaselines error = %v", err)
+	}
+	if len(roomBaselines) != 1 || roomBaselines["room_1"] != (AgentRoomEventBaseline{
+		Watermark:          42,
+		MembershipFloorSeq: 13,
+		MembershipEpochID:  "epoch_2",
+	}) {
+		t.Fatalf("unexpected room baselines: %+v", roomBaselines)
+	}
+	if ids, ok := q.lastArgs[2].([]string); !ok || !slices.Equal(ids, []string{"room_1", "room_2"}) {
+		t.Fatalf("expected deduplicated sorted roomIDs [room_1 room_2], got %#v", q.lastArgs[2])
+	}
+	for _, requiredClause := range []string{
+		"r.id = ANY($3::text[])",
+		"active_room_members membership",
+		"membership.membership_epoch_id",
+		"room_membership_event_floors f",
+		"AS membership_floor_seq",
+	} {
+		if !strings.Contains(q.lastSQL, requiredClause) {
+			t.Fatalf("room baselines SQL missing %q:\n%s", requiredClause, q.lastSQL)
+		}
+	}
+	if strings.Contains(q.lastSQL, "joined_at") {
+		t.Fatalf("room baselines SQL must not depend on TX-start joined_at clock:\n%s", q.lastSQL)
 	}
 
 	now := time.Date(2026, 12, 27, 6, 10, 0, 0, time.UTC)
@@ -207,14 +283,59 @@ func TestAgentEventRoomAuthorizationAndReadGuards(t *testing.T) {
 		"LEFT JOIN work_items wi",
 		"wi.id = e.resource_id",
 		"wi.tenant_id = e.tenant_id",
+		"room_membership_event_floors f",
+		"f.membership_epoch_id = membership.membership_epoch_id",
 	} {
 		if !strings.Contains(q.lastSQL, requiredClause) {
 			t.Fatalf("read SQL missing %q:\n%s", requiredClause, q.lastSQL)
 		}
 	}
+	if strings.Contains(q.lastSQL, "joined_at") {
+		t.Fatalf("read SQL must not depend on TX-start joined_at clock:\n%s", q.lastSQL)
+	}
 	for _, forbiddenFragment := range []string{"request->'params'", "request->>'params'", "d.answer", "d.screenshot"} {
 		if strings.Contains(q.lastSQL, forbiddenFragment) {
 			t.Fatalf("read SQL must never select sensitive field %q:\n%s", forbiddenFragment, q.lastSQL)
 		}
+	}
+
+	// Authorized batch watermarks fail closed on empty inputs and scope by tenant,
+	// active membership, live rooms, and /btw exclusion.
+	qEmpty2 := &fakeAgentEventQuerier{}
+	emptyBaselines, err := agentAuthorizedRoomEventWatermarks(context.Background(), qEmpty2, "", "actor_1")
+	if err != nil || len(emptyBaselines) != 0 || qEmpty2.lastSQL != "" {
+		t.Fatalf("empty tenant watermarks should fail closed: baselines=%v err=%v sql=%q", emptyBaselines, err, qEmpty2.lastSQL)
+	}
+
+	q.baselineRows = []fakeAgentBaselineRow{
+		{roomID: "room_1", watermark: 10, membershipFloorSeq: 1, membershipEpochID: "epoch_1"},
+		{roomID: "thread_1", watermark: 4, membershipFloorSeq: 0, membershipEpochID: "epoch_1"},
+	}
+	baselines, err := agentAuthorizedRoomEventWatermarks(context.Background(), q, "tenant_1", "actor_1")
+	if err != nil {
+		t.Fatalf("agentAuthorizedRoomEventWatermarks error = %v", err)
+	}
+	if len(baselines) != 2 ||
+		baselines["room_1"] != (AgentRoomEventBaseline{Watermark: 10, MembershipFloorSeq: 1, MembershipEpochID: "epoch_1"}) ||
+		baselines["thread_1"] != (AgentRoomEventBaseline{Watermark: 4, MembershipFloorSeq: 0, MembershipEpochID: "epoch_1"}) {
+		t.Fatalf("unexpected baselines: %+v", baselines)
+	}
+	for _, requiredClause := range []string{
+		"active_room_members membership",
+		"membership.tenant_id = $1",
+		"membership.actor_id = $2",
+		"r.deleted_at IS NULL",
+		"r.deletion_started_at IS NULL",
+		"child.side_chat_kind <> 'btw'",
+		"room_membership_event_floors f",
+		"f.membership_epoch_id = r.membership_epoch_id",
+		"r.membership_epoch_id",
+	} {
+		if !strings.Contains(q.lastSQL, requiredClause) {
+			t.Fatalf("batch watermarks SQL missing %q:\n%s", requiredClause, q.lastSQL)
+		}
+	}
+	if strings.Contains(q.lastSQL, "joined_at") {
+		t.Fatalf("batch watermarks SQL must not depend on TX-start joined_at clock:\n%s", q.lastSQL)
 	}
 }

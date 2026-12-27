@@ -273,3 +273,133 @@ describe("StudioApprovalDrawer", () => {
     expect(updated?.agents[0]?.state).toBe("working");
   });
 });
+
+describe("StudioApprovalDrawer delayed decisions", () => {
+  const key = liveStudioSnapshotQueryKey(TENANT_ID);
+  const agent = { ...createNeedsYouAgent(), work_item_id: "work-1" };
+
+  async function submit(action: "approve" | "deny") {
+    const runtime = createTestTeamHubRuntime();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const resolved = vi.fn();
+    let release!: () => void;
+    const post = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          release = () => resolve({ ok: true });
+        }),
+    );
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/inbox/needs-you", () => ({
+        decisions: [
+          {
+            decision_id: agent.decision_id,
+            room_id: agent.room_id,
+            message_id: "msg-1",
+            card: {
+              id: agent.decision_id,
+              title: "Read project notes",
+              kind: "runtime_permission",
+              runtime_permission: {
+                kind: "code",
+                tool: "read",
+                input: "notes.md",
+              },
+              status: "pending",
+              version: 3,
+            },
+          },
+        ],
+        waiting_work_items: [],
+      }))
+      .on("POST", "/v0/decisions/{decisionId}", post);
+    queryClient.setQueryData(key, {
+      agents: [agent],
+      generated_at: "2026-12-14T07:00:00Z",
+      handoff_edges: [],
+      studio_lighting: "day",
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <StudioApprovalDrawer
+              agent={agent}
+              tenantId={TENANT_ID}
+              onClose={vi.fn()}
+              onDecisionResolved={resolved}
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+    const name = action === "approve" ? "Approve" : "Decline";
+    fireEvent.click(await screen.findByRole("button", { name }));
+    await waitFor(() =>
+      expect(post).toHaveBeenCalledWith(
+        expect.objectContaining({
+          params: { decisionId: agent.decision_id },
+          body: { decision: action, expected_version: 3 },
+        }),
+      ),
+    );
+    return {
+      queryClient,
+      async finish() {
+        await act(async () => release());
+        await waitFor(() => expect(resolved).toHaveBeenCalledOnce());
+        expect(queryClient.getQueryState(key)?.isInvalidated).toBe(true);
+      },
+    };
+  }
+
+  it.each([
+    ["a replacement decision", { decision_id: "dec-2" }],
+    ["a new room", { room_id: "room-2" }],
+    ["a different work item", { work_item_id: "work-2" }],
+    ["an unrelated wait", { decision_id: undefined }],
+    ["a completed job", { state: "done", decision_id: undefined }],
+    ["a terminal state still carrying the old ID", { state: "done" }],
+    ["a different agent on the same decision", { actor_id: "actor-2" }],
+  ] as const)(
+    "preserves %s when a poll overtakes the approval",
+    async (_, change) => {
+      const { queryClient, finish } = await submit("approve");
+      const time = "2026-12-14T07:00:15Z";
+      const latest = {
+        agents: [{ ...agent, ...change, updated_at: time }],
+        generated_at: time,
+        handoff_edges: [],
+        studio_lighting: "day",
+      };
+      queryClient.setQueryData(key, latest);
+      const count = queryClient.getQueryState(key)?.dataUpdateCount;
+      await finish();
+      expect(queryClient.getQueryData(key)).toEqual(latest);
+      expect(queryClient.getQueryState(key)?.dataUpdateCount).toBe(count);
+    },
+  );
+
+  it.each([
+    ["approve", "working"],
+    ["deny", "idle"],
+  ] as const)(
+    "applies %s to the same pending decision before the next poll",
+    async (action, state) => {
+      const { queryClient, finish } = await submit(action);
+      await finish();
+      expect(queryClient.getQueryData(key)).toMatchObject({
+        agents: [
+          {
+            ...agent,
+            state,
+            decision_id: undefined,
+            updated_at: expect.any(String),
+          },
+        ],
+      });
+    },
+  );
+});
