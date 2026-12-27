@@ -12,6 +12,7 @@ import {
   type DragEvent,
   useEffect,
   useId,
+  useMemo,
   useRef,
   useState,
 } from "react";
@@ -23,11 +24,12 @@ import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
-import type {
-  LocalMultimodalActionRequest,
-  LocalMultimodalEngineView,
-  LocalMultimodalModelView,
-  LocalMultimodalStatusView,
+import {
+  normalizeMultimodalStatus,
+  type LocalMultimodalActionRequest,
+  type LocalMultimodalEngineView,
+  type LocalMultimodalModelView,
+  type LocalMultimodalStatusView,
 } from "../local-models-queries";
 import type { LocalHardwareAccelView } from "./hardware-accel-queries";
 import { localModelsMultiAngleMessages as m } from "./multi-angle.messages";
@@ -198,19 +200,20 @@ export function OcrTesterCard({
     };
   }, []);
 
-  const onnxEngine: LocalMultimodalEngineView | undefined = (
-    Array.isArray(liveStatus?.engines) ? liveStatus.engines : []
-  ).find((eng) => isNonNullObject(eng) && eng.id === ONNX_ENGINE_ID);
-  const ocrModel: LocalMultimodalModelView | undefined = (
-    Array.isArray(liveStatus?.models) ? liveStatus.models : []
-  ).find(
-    (mdl) =>
-      isNonNullObject(mdl) &&
-      typeof mdl.id === "string" &&
-      mdl.id.trim().length > 0 &&
-      (mdl.id === PP_OCRV6_MODEL_ID || mdl.modality === "ocr"),
+  const normalizedLiveStatus = useMemo(
+    () =>
+      isNonNullObject(liveStatus)
+        ? normalizeMultimodalStatus(liveStatus)
+        : undefined,
+    [liveStatus],
   );
-  const liveOcr = isNonNullObject(liveStatus?.ocr) ? liveStatus.ocr : undefined;
+  const onnxEngine: LocalMultimodalEngineView | undefined = (
+    normalizedLiveStatus?.engines ?? []
+  ).find((eng) => eng.id === ONNX_ENGINE_ID);
+  const ocrModel: LocalMultimodalModelView | undefined = (
+    normalizedLiveStatus?.models ?? []
+  ).find((mdl) => mdl.id === PP_OCRV6_MODEL_ID || mdl.modality === "ocr");
+  const liveOcr = normalizedLiveStatus?.ocr;
 
   const engineInstalled =
     liveOcr?.engine_ready !== undefined
@@ -232,8 +235,8 @@ export function OcrTesterCard({
     pendingTargetKey === `model:${ocrModel?.id ?? PP_OCRV6_MODEL_ID}`;
 
   const canManage = Boolean(
-    liveStatus?.available === true &&
-    liveStatus?.management_available === true &&
+    normalizedLiveStatus?.available === true &&
+    normalizedLiveStatus?.management_available === true &&
     !offline &&
     !readOnly &&
     onManageAction,

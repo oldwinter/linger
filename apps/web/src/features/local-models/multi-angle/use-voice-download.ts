@@ -4,6 +4,7 @@ import {
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
+import { useMemo } from "react";
 
 import { useAirgap } from "@/features/airgap/airgap-context";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
@@ -26,8 +27,6 @@ import {
   localMultimodalStatusQueryOptions,
   normalizeMultimodalStatus,
   refreshLocalComputerModels,
-  type LocalMultimodalEngineView,
-  type LocalMultimodalModelView,
 } from "../local-models-queries";
 import { localModelsVoiceEnginesMessages as m } from "./voice-engines.messages";
 import {
@@ -48,22 +47,6 @@ export interface VoiceDownloadHint {
   onRecheck?: () => void;
 }
 
-const VALID_ENGINE_STATES = new Set<LocalMultimodalEngineView["state"]>([
-  "absent",
-  "installing",
-  "installed",
-  "uninstalling",
-  "failed",
-]);
-
-const VALID_MODEL_STATES = new Set<LocalMultimodalModelView["state"]>([
-  "absent",
-  "downloading",
-  "installed",
-  "removing",
-  "failed",
-]);
-
 function isNonNullObject<T extends object>(
   value: T | null | undefined,
 ): value is T {
@@ -72,48 +55,6 @@ function isNonNullObject<T extends object>(
     value !== undefined &&
     typeof value === "object" &&
     !Array.isArray(value)
-  );
-}
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-
-function isValidVoiceEngineEntry(
-  value: unknown,
-): value is LocalMultimodalEngineView {
-  if (!isPlainRecord(value)) return false;
-  return (
-    typeof value.id === "string" &&
-    value.id.trim().length > 0 &&
-    typeof value.state === "string" &&
-    VALID_ENGINE_STATES.has(
-      value.state as LocalMultimodalEngineView["state"],
-    ) &&
-    typeof value.installed === "boolean" &&
-    typeof value.can_install === "boolean" &&
-    (value.supported === undefined ||
-      value.supported === null ||
-      typeof value.supported === "boolean")
-  );
-}
-
-function isValidVoiceCatalogModelEntry(
-  value: unknown,
-): value is LocalMultimodalModelView {
-  if (!isPlainRecord(value)) return false;
-  return (
-    typeof value.id === "string" &&
-    value.id.trim().length > 0 &&
-    typeof value.engine === "string" &&
-    value.engine.trim().length > 0 &&
-    typeof value.state === "string" &&
-    VALID_MODEL_STATES.has(value.state as LocalMultimodalModelView["state"]) &&
-    typeof value.installed === "boolean" &&
-    typeof value.can_download === "boolean" &&
-    (value.supported === undefined ||
-      value.supported === null ||
-      typeof value.supported === "boolean")
   );
 }
 
@@ -171,6 +112,13 @@ export function useVoiceDownload(
           getPhase3VoiceModelMeta(model.id)?.appleSiliconOnly === true,
       ),
   });
+  const normalizedCapabilities = useMemo(
+    () =>
+      isNonNullObject(capabilities.data)
+        ? normalizeMultimodalStatus(capabilities.data)
+        : undefined,
+    [capabilities.data],
+  );
   const mutationKey = localMultimodalActionMutationKey(tenantId, target);
   const pending = useIsMutating({ mutationKey }) > 0;
   const repair = useMutation({
@@ -252,24 +200,16 @@ export function useVoiceDownload(
       };
     };
     if (capabilities.isLoading || pending) return block(t(m.downloadChecking));
-    const status = capabilities.data;
-    if (
-      capabilities.isError ||
-      !isNonNullObject(status) ||
-      status.computer_id !== computerId
-    ) {
+    const status = normalizedCapabilities;
+    if (capabilities.isError || !status || status.computer_id !== computerId) {
       return recheck(t(m.downloadUnknown));
     }
     if (status.online !== true) return recheck(t(m.downloadOffline));
     if (status.available !== true) return recheck(t(m.downloadUnknown));
-    const engines = (
-      Array.isArray(status.engines) ? status.engines : []
-    ).filter(isValidVoiceEngineEntry);
-    const models = (Array.isArray(status.models) ? status.models : []).filter(
-      isValidVoiceCatalogModelEntry,
+    const engine = (status.engines ?? []).find(
+      (item) => item.id === meta.engineKind,
     );
-    const engine = engines.find((item) => item.id === meta.engineKind);
-    const catalogModel = models.find(
+    const catalogModel = (status.models ?? []).find(
       (item) => item.id === model.id && item.engine === meta.engineKind,
     );
     if (
@@ -296,6 +236,8 @@ export function useVoiceDownload(
       return recheck(t(m.downloadUnavailable));
     const installed =
       catalogModel.installed === true && catalogModel.state === "installed";
+    const engineInstalled =
+      engine.installed === true && engine.state === "installed";
     const engineJobRunning =
       isNonNullObject(engine.job) && engine.job.status === "running";
     if (
@@ -304,7 +246,7 @@ export function useVoiceDownload(
       engineJobRunning
     )
       return recheck(t(m.engineBusy), installed);
-    if (engine.installed !== true && engine.can_install !== true)
+    if (!engineInstalled && engine.can_install !== true)
       return recheck(t(m.engineUnavailable));
     // Installed weights intentionally have can_download=false. Do not submit a
     // second model transfer when only the shared engine needs to be installed.
@@ -366,6 +308,6 @@ export function useVoiceDownload(
       );
     }
     // AudioProvider starts an installable engine with the single download action.
-    if (engine.installed !== true) return hint(t(m.engineIncluded));
+    if (!engineInstalled) return hint(t(m.engineIncluded));
   };
 }

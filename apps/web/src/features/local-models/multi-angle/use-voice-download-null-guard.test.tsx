@@ -29,7 +29,18 @@ import {
   type LocalModelHost,
   type LocalMultimodalStatusView,
 } from "../local-models-queries";
-import { macView } from "../local-models-test-support";
+import {
+  gb,
+  localModel,
+  macView,
+  memoryPool,
+  modelView,
+} from "../local-models-test-support";
+import {
+  computeUnifiedMultimodalBudget,
+  DEFAULT_24GB_SAFE_CEILING_BYTES,
+  GIB,
+} from "../multimodal-budget";
 import {
   MultiAngleMultimodalPanel,
   useVoiceModelCounts,
@@ -834,11 +845,17 @@ describe("useVoiceDownload null and malformed array element guards (#2697)", () 
 
     expect(normalizedMixed.management_available).toBe(false);
     expect(normalizedMixed.platform_supported).toBe(false);
-    expect(normalizedMixed.engines).toHaveLength(1);
-    expect(normalizedMixed.engines?.[0]?.id).toBe("mlx-video");
-    expect(normalizedMixed.engines?.[0]?.name).toBe("");
-    expect(normalizedMixed.engines?.[0]?.version).toBeUndefined();
-    expect(normalizedMixed.engines?.[0]?.supported_platforms).toEqual([
+    expect(normalizedMixed.engines).toHaveLength(2);
+    expect(normalizedMixed.engines?.[0]).toMatchObject({
+      id: "mlx-audio",
+      state: "absent",
+      installed: false,
+      can_install: false,
+    });
+    expect(normalizedMixed.engines?.[1]?.id).toBe("mlx-video");
+    expect(normalizedMixed.engines?.[1]?.name).toBe("");
+    expect(normalizedMixed.engines?.[1]?.version).toBeUndefined();
+    expect(normalizedMixed.engines?.[1]?.supported_platforms).toEqual([
       "darwin/arm64",
     ]);
     expect(normalizedMixed.models).toHaveLength(1);
@@ -1117,8 +1134,45 @@ describe("useVoiceDownload null and malformed array element guards (#2697)", () 
       expect(cached?.custom_models).toEqual([]);
     });
 
+    const customAngleTab = () =>
+      document.querySelector<HTMLElement>("[data-angle-tab='custom']");
+
+    await waitFor(() => {
+      expect(customAngleTab()).toHaveTextContent(/0/);
+    });
+
     // Inject unnormalized malformed cache data directly to verify defensive
-    // normalization inside local-models-page.tsx itself.
+    // normalization inside local-models-page.tsx itself, awaiting observable
+    // UI transitions (0 -> 1 -> 0) after each cache injection.
+    act(() => {
+      queryClient.setQueryData(
+        localMultimodalStatusQueryKey(tenantId, computerId),
+        parseMalformedStatus(
+          JSON.stringify({
+            computer_id: computerId,
+            online: true,
+            available: true,
+            management_available: true,
+            engines: [null],
+            models: [null],
+            custom_models: [
+              null,
+              {
+                id: "custom-injected-1",
+                name: "Injected Custom",
+                state: "installed",
+                installed: true,
+              },
+            ],
+          }),
+        ),
+      );
+    });
+
+    await waitFor(() => {
+      expect(customAngleTab()).toHaveTextContent(/1/);
+    });
+
     act(() => {
       queryClient.setQueryData(
         localMultimodalStatusQueryKey(tenantId, computerId),
@@ -1136,7 +1190,12 @@ describe("useVoiceDownload null and malformed array element guards (#2697)", () 
       );
     });
 
-    expect(screen.getByRole("heading", { name: "Models" })).toBeVisible();
+    await waitFor(() => {
+      expect(customAngleTab()).toHaveTextContent(/0/);
+    });
+    expect(
+      await screen.findByRole("heading", { name: "Models" }),
+    ).toBeVisible();
   });
 
   it("handles non-string computer.host.arch (64) and null without throwing across voice-models-enhanced and Voice settings", async () => {
@@ -1502,7 +1561,33 @@ describe("useVoiceDownload null and malformed array element guards (#2697)", () 
     await waitFor(() => expect(asrButton).toBeEnabled());
     await waitFor(() => expect(ttsButton).toBeEnabled());
 
-    // Also verify unnormalized direct cache injection cannot shadow valid entries.
+    // First transition to disabled using only partial entries, then inject
+    // unnormalized cache data where partial entries precede valid same-ID rows
+    // and await the observable disabled -> enabled UI transition.
+    act(() => {
+      queryClient.setQueryData(
+        localMultimodalStatusQueryKey(tenantId, computerId),
+        parseMalformedStatus(
+          JSON.stringify({
+            computer_id: computerId,
+            online: true,
+            available: true,
+            management_available: true,
+            engines: [{ id: "mlx-audio" }],
+            models: [
+              { id: asrId, engine: "mlx-audio" },
+              { id: ttsId, engine: "mlx-audio" },
+            ],
+          }),
+        ),
+      );
+    });
+
+    await waitFor(() => {
+      expect(asrButton).toBeDisabled();
+      expect(ttsButton).toBeDisabled();
+    });
+
     act(() => {
       queryClient.setQueryData(
         localMultimodalStatusQueryKey(tenantId, computerId),
@@ -1524,8 +1609,10 @@ describe("useVoiceDownload null and malformed array element guards (#2697)", () 
       );
     });
 
-    expect(asrButton).toBeEnabled();
-    expect(ttsButton).toBeEnabled();
+    await waitFor(() => {
+      expect(asrButton).toBeEnabled();
+      expect(ttsButton).toBeEnabled();
+    });
   });
 
   it.each([
@@ -1637,17 +1724,588 @@ describe("useVoiceDownload null and malformed array element guards (#2697)", () 
         await screen.findByRole("button", { name: /Check again.*Qwen3-ASR/ }),
       ).toBeVisible();
 
-      // Even if injected unnormalized straight into cache, string "false" must stay disabled.
+      // Transition to enabled first, then inject the unnormalized string-"false"
+      // payload straight into cache and await the observable enabled -> disabled transition.
+      act(() => {
+        queryClient.setQueryData(
+          localMultimodalStatusQueryKey(tenantId, computerId),
+          {
+            computer_id: computerId,
+            online: true,
+            available: true,
+            management_available: true,
+            engines: [validMlxEngine],
+            models: [validAsrCatalogModel, validTtsCatalogModel],
+          },
+        );
+      });
+
+      await waitFor(() => {
+        expect(asrButton).toBeEnabled();
+        expect(ttsButton).toBeEnabled();
+      });
+
       act(() => {
         queryClient.setQueryData(
           localMultimodalStatusQueryKey(tenantId, computerId),
           parseMalformedStatus(JSON.stringify(payload)),
         );
       });
-      expect(asrButton).toBeDisabled();
-      expect(ttsButton).toBeDisabled();
+
+      await waitFor(() => {
+        expect(asrButton).toBeDisabled();
+        expect(ttsButton).toBeDisabled();
+      });
+      expect(
+        await screen.findByRole("button", { name: /Check again.*Qwen3-ASR/ }),
+      ).toBeVisible();
     },
   );
+
+  it("preserves denial rows with non-boolean can_install/can_download instead of dropping them (P2-1)", () => {
+    const normalized = normalizeMultimodalStatus({
+      computer_id: computerId,
+      online: true,
+      available: true,
+      management_available: true,
+      engines: [
+        { id: "paddleocr", supported: false, can_install: "false" },
+        { id: "onnx-runtime", supported: false, can_install: "false" },
+      ],
+      models: [
+        { id: "ocr-model", supported: false, can_download: "false" },
+        {
+          id: "pp-ocrv6-medium",
+          modality: "ocr",
+          supported: false,
+          can_download: "false",
+        },
+      ],
+    });
+
+    expect(normalized.engines).toHaveLength(2);
+    expect(normalized.engines?.[0]).toMatchObject({
+      id: "paddleocr",
+      supported: false,
+      can_install: false,
+      installed: false,
+    });
+    expect(normalized.engines?.[1]).toMatchObject({
+      id: "onnx-runtime",
+      supported: false,
+      can_install: false,
+      installed: false,
+    });
+    expect(normalized.models).toHaveLength(2);
+    expect(normalized.models?.[0]).toMatchObject({
+      id: "ocr-model",
+      supported: false,
+      can_download: false,
+      installed: false,
+    });
+    expect(normalized.models?.[1]).toMatchObject({
+      id: "pp-ocrv6-medium",
+      modality: "ocr",
+      supported: false,
+      can_download: false,
+      installed: false,
+    });
+
+    const runtime = createTestTeamHubRuntime();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    // Engine denial row preserved so OcrTesterCard does NOT default-allow install.
+    const deniedEngineStatus = normalizeMultimodalStatus({
+      computer_id: computerId,
+      online: true,
+      available: true,
+      management_available: true,
+      engines: [{ id: "onnx-runtime", supported: false, can_install: "false" }],
+      models: [],
+    });
+
+    const { rerender } = render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <OcrTesterCard
+              computerId={computerId}
+              liveStatus={deniedEngineStatus}
+              offline={false}
+              onManageAction={() => undefined}
+              onOpenVisionModels={() => undefined}
+              readOnly={false}
+              tenantId={tenantId}
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(document.querySelector("[data-ocr-tester-setup]")).not.toBeNull();
+    expect(
+      document.querySelector("[data-ocr-setup-disabled-reason]"),
+    ).not.toBeNull();
+    const installButton = screen.getByRole("button", {
+      name: /Install ONNX Runtime/i,
+    });
+    expect(installButton).toBeDisabled();
+
+    // Model denial row preserved so OcrTesterCard does NOT default-allow download.
+    const deniedModelStatus = normalizeMultimodalStatus({
+      computer_id: computerId,
+      online: true,
+      available: true,
+      management_available: true,
+      engines: [
+        {
+          id: "onnx-runtime",
+          name: "ONNX Runtime",
+          modality: "ocr",
+          state: "installed",
+          installed: true,
+          can_install: false,
+          supported: true,
+        },
+      ],
+      models: [
+        {
+          id: "ocr-model",
+          modality: "ocr",
+          supported: false,
+          can_download: "false",
+        },
+      ],
+    });
+
+    rerender(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <OcrTesterCard
+              computerId={computerId}
+              liveStatus={deniedModelStatus}
+              offline={false}
+              onManageAction={() => undefined}
+              onOpenVisionModels={() => undefined}
+              readOnly={false}
+              tenantId={tenantId}
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(document.querySelector("[data-ocr-tester-setup]")).not.toBeNull();
+    expect(
+      document.querySelector("[data-ocr-setup-disabled-reason]"),
+    ).not.toBeNull();
+    const downloadButton = screen.getByRole("button", {
+      name: /Download PP-OCRv6/i,
+    });
+    expect(downloadButton).toBeDisabled();
+  });
+
+  it("preserves undefined for missing or non-boolean OCR readiness fields so OcrTesterCard fallback keeps installed OCR usable (P2-2)", () => {
+    const partialOcrStatus = normalizeMultimodalStatus({
+      computer_id: computerId,
+      online: true,
+      available: true,
+      management_available: true,
+      ocr: {
+        active_provider: "CoreMLExecutionProvider",
+        model: "pp-ocrv6-medium",
+      },
+      engines: [
+        {
+          id: "onnx-runtime",
+          name: "ONNX Runtime",
+          modality: "ocr",
+          state: "installed",
+          installed: true,
+          can_install: false,
+          supported: true,
+        },
+      ],
+      models: [
+        {
+          id: "pp-ocrv6-medium",
+          name: "PP-OCRv6 Medium",
+          engine: "onnx-runtime",
+          modality: "ocr",
+          state: "installed",
+          installed: true,
+          can_download: false,
+          supported: true,
+        },
+      ],
+    });
+
+    expect(partialOcrStatus.ocr?.installed).toBeUndefined();
+    expect(partialOcrStatus.ocr?.engine_ready).toBeUndefined();
+    expect(partialOcrStatus.ocr?.model_installed).toBeUndefined();
+    expect(partialOcrStatus.ocr?.running).toBeUndefined();
+    expect(partialOcrStatus.ocr?.active_provider).toBe(
+      "CoreMLExecutionProvider",
+    );
+
+    const invalidBooleanOcr = normalizeMultimodalStatus({
+      computer_id: computerId,
+      online: true,
+      available: true,
+      ocr: {
+        installed: "true",
+        engine_ready: 1,
+        model_installed: null,
+        running: "false",
+      },
+    });
+    expect(invalidBooleanOcr.ocr?.installed).toBeUndefined();
+    expect(invalidBooleanOcr.ocr?.engine_ready).toBeUndefined();
+    expect(invalidBooleanOcr.ocr?.model_installed).toBeUndefined();
+    expect(invalidBooleanOcr.ocr?.running).toBeUndefined();
+
+    const runtime = createTestTeamHubRuntime();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <OcrTesterCard
+              computerId={computerId}
+              liveStatus={partialOcrStatus}
+              offline={false}
+              onManageAction={() => undefined}
+              onOpenVisionModels={() => undefined}
+              readOnly={false}
+              tenantId={tenantId}
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(document.querySelector("[data-ocr-tester]")).not.toBeNull();
+    expect(document.querySelector("[data-ocr-tester-setup]")).toBeNull();
+  });
+
+  it("unifies supported: null handling and same-ID precedence across normalizer and useVoiceDownload (P3-1)", async () => {
+    const normalizedSameId = normalizeMultimodalStatus({
+      computer_id: computerId,
+      online: true,
+      available: true,
+      management_available: true,
+      engines: [
+        { id: "x", supported: null },
+        {
+          id: "x",
+          supported: true,
+          can_install: true,
+          installed: false,
+          state: "absent",
+        },
+        {
+          id: "mlx-audio",
+          supported: null,
+          state: "installed",
+          installed: true,
+          can_install: false,
+        },
+        {
+          id: "mlx-audio",
+          supported: true,
+          can_install: true,
+          installed: false,
+          state: "absent",
+        },
+      ],
+      models: [
+        {
+          id: asrId,
+          engine: "mlx-audio",
+          supported: null,
+          state: "absent",
+          installed: false,
+          can_download: true,
+        },
+        validAsrCatalogModel,
+      ],
+    });
+
+    expect(normalizedSameId.engines).toHaveLength(2);
+    expect(normalizedSameId.engines?.[0]).toMatchObject({
+      id: "x",
+      supported: true,
+      can_install: true,
+      installed: false,
+      state: "absent",
+    });
+    expect(normalizedSameId.engines?.[1]).toMatchObject({
+      id: "mlx-audio",
+      supported: true,
+      can_install: true,
+      installed: false,
+      state: "absent",
+    });
+    expect(normalizedSameId.models).toHaveLength(1);
+    expect(normalizedSameId.models?.[0]).toMatchObject({
+      id: asrId,
+      supported: true,
+      can_download: true,
+      installed: false,
+      state: "absent",
+    });
+
+    // A sole supported: null row fails closed consistently (supported: false, can_install: false).
+    const normalizedSoleNullSupported = normalizeMultimodalStatus({
+      computer_id: computerId,
+      online: true,
+      available: true,
+      management_available: true,
+      engines: [
+        {
+          id: "mlx-audio",
+          supported: null,
+          state: "absent",
+          installed: false,
+          can_install: true,
+        },
+      ],
+      models: [validAsrCatalogModel],
+    });
+    expect(normalizedSoleNullSupported.engines?.[0]).toMatchObject({
+      id: "mlx-audio",
+      supported: false,
+      can_install: false,
+    });
+
+    // Verify end-to-end consistency in useVoiceDownload across HTTP and direct cache injection.
+    const { queryClient } = setupVoiceSettings({
+      getMultimodalPayload: () => ({
+        computer_id: computerId,
+        online: true,
+        available: true,
+        management_available: true,
+        engines: [
+          { id: "mlx-audio", supported: null },
+          {
+            id: "mlx-audio",
+            supported: true,
+            can_install: true,
+            installed: false,
+            state: "absent",
+          },
+        ],
+        models: [
+          { id: asrId, engine: "mlx-audio", supported: null },
+          validAsrCatalogModel,
+          { id: ttsId, engine: "mlx-audio", supported: null },
+          validTtsCatalogModel,
+        ],
+      }),
+    });
+
+    const asrButton = await screen.findByRole("button", {
+      name: /Download Qwen3-ASR/,
+    });
+    const ttsButton = await screen.findByRole("button", {
+      name: /Download Qwen3-TTS/,
+    });
+
+    await waitFor(() => {
+      expect(asrButton).toBeEnabled();
+      expect(ttsButton).toBeEnabled();
+    });
+    expect(asrButton).toHaveAccessibleDescription(/installed with the model/);
+
+    // Direct cache injection of sole supported: null row disables consistently with normalizer.
+    act(() => {
+      queryClient.setQueryData(
+        localMultimodalStatusQueryKey(tenantId, computerId),
+        parseMalformedStatus(
+          JSON.stringify({
+            computer_id: computerId,
+            online: true,
+            available: true,
+            management_available: true,
+            engines: [
+              {
+                id: "mlx-audio",
+                supported: null,
+                state: "installed",
+                installed: true,
+                can_install: false,
+              },
+            ],
+            models: [validAsrCatalogModel, validTtsCatalogModel],
+          }),
+        ),
+      );
+    });
+
+    await waitFor(() => {
+      expect(asrButton).toBeDisabled();
+      expect(ttsButton).toBeDisabled();
+    });
+
+    // Direct cache injection with earlier supported: null row + later valid row recovers cleanly.
+    act(() => {
+      queryClient.setQueryData(
+        localMultimodalStatusQueryKey(tenantId, computerId),
+        parseMalformedStatus(
+          JSON.stringify({
+            computer_id: computerId,
+            online: true,
+            available: true,
+            management_available: true,
+            engines: [
+              {
+                id: "mlx-audio",
+                supported: null,
+                state: "installed",
+                installed: true,
+                can_install: false,
+              },
+              {
+                id: "mlx-audio",
+                supported: true,
+                can_install: true,
+                installed: false,
+                state: "absent",
+              },
+            ],
+            models: [
+              {
+                id: asrId,
+                engine: "mlx-audio",
+                supported: null,
+                state: "absent",
+                installed: false,
+                can_download: true,
+              },
+              validAsrCatalogModel,
+              validTtsCatalogModel,
+            ],
+          }),
+        ),
+      );
+    });
+
+    await waitFor(() => {
+      expect(asrButton).toBeEnabled();
+      expect(ttsButton).toBeEnabled();
+    });
+  });
+
+  it("preserves undefined for missing pinned_bytes instead of coercing to 0 so FLUX stays soft_yield under 15.5 GiB + 5 GiB LLM (P3-2)", () => {
+    const llm = localModel({
+      fit: "unified",
+      id: "qwen3.5-7b",
+      memory_bytes: gb(5),
+      name: "Qwen3.5-7B",
+      pool: "unified",
+      state: "loaded",
+    });
+    const view = macView({
+      computer: {
+        computer_id: computerId,
+        display_name: "Mac Studio",
+        host: {
+          ...appleHost,
+          ram_total_bytes: gb(24),
+        },
+        status: "online",
+      },
+      models: [modelView(llm)],
+      pools: [
+        memoryPool("unified", 15.5, [{ gb: 5, id: llm.id, name: llm.name }]),
+      ],
+    });
+
+    const missingPinnedStatus = normalizeMultimodalStatus({
+      computer_id: computerId,
+      online: true,
+      available: true,
+      management_available: true,
+      platform_supported: true,
+      arbiter: {
+        safe_budget_bytes: DEFAULT_24GB_SAFE_CEILING_BYTES,
+        host_total_memory_bytes: 24 * GIB,
+        loaded_llm_bytes: 5 * GIB,
+        active_multimodal_bytes: 0,
+        active_leases: 0,
+        exclusive_active: false,
+        queued_waiters: 0,
+      },
+    });
+
+    expect(missingPinnedStatus.arbiter?.pinned_bytes).toBeUndefined();
+    expect(missingPinnedStatus.arbiter?.pinned_resident_bytes).toBeUndefined();
+    expect(missingPinnedStatus.arbiter?.onnx_resident_bytes).toBeUndefined();
+    expect(missingPinnedStatus.arbiter?.audio_resident_bytes).toBeUndefined();
+
+    const missingPinnedBudget = computeUnifiedMultimodalBudget(
+      view,
+      missingPinnedStatus,
+    );
+    expect(missingPinnedBudget?.imagePresets[0].id).toBe("flux2-klein-4b");
+    expect(missingPinnedBudget?.imagePresets[0].strategy).toBe("soft_yield");
+
+    // Non-finite or negative pinned_bytes also remain undefined (not coerced to 0).
+    for (const invalidPinned of [
+      null,
+      "0",
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      -1,
+    ]) {
+      const normalized = normalizeMultimodalStatus({
+        computer_id: computerId,
+        online: true,
+        available: true,
+        arbiter: {
+          safe_budget_bytes: DEFAULT_24GB_SAFE_CEILING_BYTES,
+          host_total_memory_bytes: 24 * GIB,
+          pinned_bytes: invalidPinned,
+          loaded_llm_bytes: 5 * GIB,
+        },
+      });
+      expect(normalized.arbiter?.pinned_bytes).toBeUndefined();
+      expect(
+        computeUnifiedMultimodalBudget(view, normalized)?.imagePresets[0]
+          .strategy,
+      ).toBe("soft_yield");
+    }
+
+    // Explicit pinned_bytes: 0 is preserved and evaluates FLUX (0 + 5 + 10.5 <= 15.5) as coexist.
+    const explicitZeroStatus = normalizeMultimodalStatus({
+      computer_id: computerId,
+      online: true,
+      available: true,
+      management_available: true,
+      platform_supported: true,
+      arbiter: {
+        safe_budget_bytes: DEFAULT_24GB_SAFE_CEILING_BYTES,
+        host_total_memory_bytes: 24 * GIB,
+        pinned_bytes: 0,
+        loaded_llm_bytes: 5 * GIB,
+        active_multimodal_bytes: 0,
+        active_leases: 0,
+        exclusive_active: false,
+        queued_waiters: 0,
+      },
+    });
+    expect(explicitZeroStatus.arbiter?.pinned_bytes).toBe(0);
+    expect(
+      computeUnifiedMultimodalBudget(view, explicitZeroStatus)?.imagePresets[0]
+        .strategy,
+    ).toBe("coexist");
+  });
 
   it("keeps rapid Check again clicks single-flight while a recheck probe is in flight", async () => {
     let payload: unknown = {

@@ -189,6 +189,10 @@ function asFiniteNumber(value: unknown): number | undefined {
     : undefined;
 }
 
+function asBoolean(value: unknown): boolean | undefined {
+  return typeof value === "boolean" ? value : undefined;
+}
+
 function asStringArray(value: unknown): string[] {
   return Array.isArray(value)
     ? value.filter((item): item is string => typeof item === "string")
@@ -416,24 +420,36 @@ function normalizeMultimodalOcrStatus(
   raw: unknown,
 ): LocalMultimodalOcrStatus | undefined {
   if (!isPlainObject(raw)) return undefined;
+  const installed = asBoolean(raw.installed);
+  const engineReady = asBoolean(raw.engine_ready);
+  const modelInstalled = asBoolean(raw.model_installed);
+  const running = asBoolean(raw.running);
   const activeProvider = asString(raw.active_provider);
   const model = asString(raw.model);
-  return {
-    installed: raw.installed === true,
-    engine_ready: raw.engine_ready === true,
-    model_installed: raw.model_installed === true,
-    running: raw.running === true,
+  const normalized: Partial<LocalMultimodalOcrStatus> = {
+    ...(installed !== undefined ? { installed } : {}),
+    ...(engineReady !== undefined ? { engine_ready: engineReady } : {}),
+    ...(modelInstalled !== undefined
+      ? { model_installed: modelInstalled }
+      : {}),
+    ...(running !== undefined ? { running } : {}),
     ...(activeProvider !== undefined
       ? { active_provider: activeProvider }
       : {}),
     ...(model !== undefined ? { model } : {}),
   };
+  return normalized as LocalMultimodalOcrStatus;
 }
 
 function normalizeMultimodalArbiterStatus(
   raw: unknown,
 ): LocalMultimodalArbiterStatus | undefined {
   if (!isPlainObject(raw)) return undefined;
+  const parsedPinnedBytes = asFiniteNumber(raw.pinned_bytes);
+  const validPinnedBytes =
+    parsedPinnedBytes !== undefined && parsedPinnedBytes >= 0
+      ? parsedPinnedBytes
+      : undefined;
   const hasExplicitPinnedResident =
     Object.prototype.hasOwnProperty.call(raw, "pinned_resident_bytes") &&
     raw.pinned_resident_bytes !== undefined;
@@ -464,10 +480,13 @@ function normalizeMultimodalArbiterStatus(
   );
   const audioResidentBytes = asFiniteNumber(raw.audio_resident_bytes);
 
-  return {
+  const normalized: Partial<LocalMultimodalArbiterStatus> &
+    Omit<LocalMultimodalArbiterStatus, "pinned_bytes"> = {
     safe_budget_bytes: asFiniteNumber(raw.safe_budget_bytes) ?? 0,
     host_total_memory_bytes: asFiniteNumber(raw.host_total_memory_bytes) ?? 0,
-    pinned_bytes: asFiniteNumber(raw.pinned_bytes) ?? 0,
+    ...(validPinnedBytes !== undefined
+      ? { pinned_bytes: validPinnedBytes }
+      : {}),
     ...(validPinnedResident !== undefined
       ? { pinned_resident_bytes: validPinnedResident }
       : {}),
@@ -510,30 +529,70 @@ function normalizeMultimodalArbiterStatus(
     exclusive_active: raw.exclusive_active === true,
     queued_waiters: asFiniteNumber(raw.queued_waiters) ?? 0,
   };
+  return normalized as LocalMultimodalArbiterStatus;
 }
 
-function normalizeMultimodalEngine(
+interface RankedMultimodalEntry<T> {
+  readonly id: string;
+  readonly rank: number;
+  readonly value: T;
+}
+
+const COMPLETE_MULTIMODAL_ROW_RANK = 100;
+
+function normalizeRankedEntries<T>(
+  rawList: unknown,
+  normalize: (item: unknown) => RankedMultimodalEntry<T> | undefined,
+): T[] {
+  if (!Array.isArray(rawList)) return [];
+  const entries: T[] = [];
+  const bestById = new Map<string, { index: number; rank: number }>();
+  for (const rawItem of rawList) {
+    const candidate = normalize(rawItem);
+    if (!candidate) continue;
+    const existing = bestById.get(candidate.id);
+    if (!existing) {
+      bestById.set(candidate.id, {
+        index: entries.length,
+        rank: candidate.rank,
+      });
+      entries.push(candidate.value);
+    } else if (candidate.rank > existing.rank) {
+      entries[existing.index] = candidate.value;
+      existing.rank = candidate.rank;
+    }
+  }
+  return entries;
+}
+
+function normalizeMultimodalEngineEntry(
   raw: unknown,
-): LocalMultimodalEngineView | undefined {
+): RankedMultimodalEntry<LocalMultimodalEngineView> | undefined {
   if (!isPlainObject(raw)) return undefined;
   const id = asNonEmptyString(raw.id);
-  if (!id || !isEngineState(raw.state)) return undefined;
-  if (
-    typeof raw.installed !== "boolean" ||
-    typeof raw.can_install !== "boolean"
-  ) {
-    return undefined;
-  }
-  if (
-    raw.supported !== undefined &&
-    raw.supported !== null &&
-    typeof raw.supported !== "boolean"
-  ) {
-    return undefined;
-  }
+  if (!id) return undefined;
+
+  const state = isEngineState(raw.state) ? raw.state : undefined;
+  const hasValidState = state !== undefined;
+  const hasValidInstalled = typeof raw.installed === "boolean";
+  const hasValidCanInstall = typeof raw.can_install === "boolean";
+  const hasExplicitBooleanSupported = typeof raw.supported === "boolean";
+  const hasValidSupported =
+    raw.supported === undefined || hasExplicitBooleanSupported;
+  const isComplete =
+    hasValidState &&
+    hasValidInstalled &&
+    hasValidCanInstall &&
+    hasValidSupported;
+  const rank = isComplete
+    ? COMPLETE_MULTIMODAL_ROW_RANK
+    : (hasValidState ? 1 : 0) +
+      (hasValidInstalled ? 1 : 0) +
+      (hasValidCanInstall ? 1 : 0) +
+      (hasExplicitBooleanSupported ? 1 : 0);
 
   const supported =
-    typeof raw.supported === "boolean" ? raw.supported : undefined;
+    raw.supported === undefined ? undefined : raw.supported === true;
   const unsupportedReason = asString(raw.unsupported_reason);
   const supportedPlatforms =
     raw.supported_platforms !== undefined
@@ -546,57 +605,70 @@ function normalizeMultimodalEngine(
   const error = normalizeMultimodalError(raw.error);
 
   return {
-    id: id as LocalMultimodalEngineView["id"],
-    name: asString(raw.name) ?? "",
-    modality: isEngineModality(raw.modality) ? raw.modality : "audio",
-    state: raw.state,
-    origin: isMultimodalOrigin(raw.origin) ? raw.origin : "none",
-    installed: raw.installed,
-    running: raw.running === true,
-    ...(supported !== undefined ? { supported } : {}),
-    ...(unsupportedReason !== undefined
-      ? { unsupported_reason: unsupportedReason }
-      : {}),
-    ...(supportedPlatforms !== undefined
-      ? { supported_platforms: supportedPlatforms }
-      : {}),
-    can_install: raw.can_install,
-    can_uninstall: raw.can_uninstall === true,
-    supports_service_control: raw.supports_service_control === true,
-    ...(version !== undefined ? { version } : {}),
-    ...(installHint !== undefined ? { install_hint: installHint } : {}),
-    ...(description !== undefined ? { description } : {}),
-    ...(job !== undefined ? { job } : {}),
-    ...(error !== undefined ? { error } : {}),
+    id,
+    rank,
+    value: {
+      id: id as LocalMultimodalEngineView["id"],
+      name: asString(raw.name) ?? "",
+      modality: isEngineModality(raw.modality) ? raw.modality : "audio",
+      state: state ?? "absent",
+      origin: isMultimodalOrigin(raw.origin) ? raw.origin : "none",
+      installed: raw.installed === true,
+      running: raw.running === true,
+      ...(supported !== undefined ? { supported } : {}),
+      ...(unsupportedReason !== undefined
+        ? { unsupported_reason: unsupportedReason }
+        : {}),
+      ...(supportedPlatforms !== undefined
+        ? { supported_platforms: supportedPlatforms }
+        : {}),
+      can_install: isComplete && raw.can_install === true,
+      can_uninstall: raw.can_uninstall === true,
+      supports_service_control: raw.supports_service_control === true,
+      ...(version !== undefined ? { version } : {}),
+      ...(installHint !== undefined ? { install_hint: installHint } : {}),
+      ...(description !== undefined ? { description } : {}),
+      ...(job !== undefined ? { job } : {}),
+      ...(error !== undefined ? { error } : {}),
+    },
   };
 }
 
-function normalizeMultimodalModel(
+function normalizeMultimodalModelEntry(
   raw: unknown,
-): LocalMultimodalModelView | undefined {
+): RankedMultimodalEntry<LocalMultimodalModelView> | undefined {
   if (!isPlainObject(raw)) return undefined;
   const id = asNonEmptyString(raw.id);
+  if (!id) return undefined;
+
   const engine = asNonEmptyString(raw.engine);
-  if (!id || !engine || !isModelState(raw.state)) return undefined;
-  if (
-    typeof raw.installed !== "boolean" ||
-    typeof raw.can_download !== "boolean"
-  ) {
-    return undefined;
-  }
-  if (
-    raw.supported !== undefined &&
-    raw.supported !== null &&
-    typeof raw.supported !== "boolean"
-  ) {
-    return undefined;
-  }
+  const hasValidEngine = engine !== undefined;
+  const state = isModelState(raw.state) ? raw.state : undefined;
+  const hasValidState = state !== undefined;
+  const hasValidInstalled = typeof raw.installed === "boolean";
+  const hasValidCanDownload = typeof raw.can_download === "boolean";
+  const hasExplicitBooleanSupported = typeof raw.supported === "boolean";
+  const hasValidSupported =
+    raw.supported === undefined || hasExplicitBooleanSupported;
+  const isComplete =
+    hasValidEngine &&
+    hasValidState &&
+    hasValidInstalled &&
+    hasValidCanDownload &&
+    hasValidSupported;
+  const rank = isComplete
+    ? COMPLETE_MULTIMODAL_ROW_RANK
+    : (hasValidEngine ? 1 : 0) +
+      (hasValidState ? 1 : 0) +
+      (hasValidInstalled ? 1 : 0) +
+      (hasValidCanDownload ? 1 : 0) +
+      (hasExplicitBooleanSupported ? 1 : 0);
 
   const upstreamRepoId = asString(raw.upstream_repo_id);
   const artifactRepoId = asString(raw.artifact_repo_id);
   const artifactsCount = asFiniteNumber(raw.artifacts_count);
   const supported =
-    typeof raw.supported === "boolean" ? raw.supported : undefined;
+    raw.supported === undefined ? undefined : raw.supported === true;
   const unsupportedReason = asString(raw.unsupported_reason);
   const supportedPlatforms =
     raw.supported_platforms !== undefined
@@ -608,43 +680,47 @@ function normalizeMultimodalModel(
 
   return {
     id,
-    name: asString(raw.name) ?? "",
-    engine: engine as LocalMultimodalModelView["engine"],
-    modality: isModelModality(raw.modality) ? raw.modality : "audio",
-    role: asString(raw.role) ?? "",
-    license: asString(raw.license) ?? "",
-    quantization: asString(raw.quantization) ?? "",
-    repo_id: asString(raw.repo_id) ?? "",
-    ...(upstreamRepoId !== undefined
-      ? { upstream_repo_id: upstreamRepoId }
-      : {}),
-    ...(artifactRepoId !== undefined
-      ? { artifact_repo_id: artifactRepoId }
-      : {}),
-    ...(artifactsCount !== undefined
-      ? { artifacts_count: artifactsCount }
-      : {}),
-    ...(supported !== undefined ? { supported } : {}),
-    ...(unsupportedReason !== undefined
-      ? { unsupported_reason: unsupportedReason }
-      : {}),
-    ...(supportedPlatforms !== undefined
-      ? { supported_platforms: supportedPlatforms }
-      : {}),
-    estimated_disk_bytes: asFiniteNumber(raw.estimated_disk_bytes) ?? 0,
-    estimated_peak_bytes: asFiniteNumber(raw.estimated_peak_bytes) ?? 0,
-    disk_bytes: asFiniteNumber(raw.disk_bytes) ?? 0,
-    state: raw.state,
-    origin: isMultimodalOrigin(raw.origin) ? raw.origin : "none",
-    installed: raw.installed,
-    can_download: raw.can_download,
-    can_remove: raw.can_remove === true,
-    resident: raw.resident === true,
-    supports_edit: raw.supports_edit === true,
-    requires_exclusive_lease: raw.requires_exclusive_lease === true,
-    ...(description !== undefined ? { description } : {}),
-    ...(job !== undefined ? { job } : {}),
-    ...(error !== undefined ? { error } : {}),
+    rank,
+    value: {
+      id,
+      name: asString(raw.name) ?? "",
+      engine: (engine ?? "") as LocalMultimodalModelView["engine"],
+      modality: isModelModality(raw.modality) ? raw.modality : "audio",
+      role: asString(raw.role) ?? "",
+      license: asString(raw.license) ?? "",
+      quantization: asString(raw.quantization) ?? "",
+      repo_id: asString(raw.repo_id) ?? "",
+      ...(upstreamRepoId !== undefined
+        ? { upstream_repo_id: upstreamRepoId }
+        : {}),
+      ...(artifactRepoId !== undefined
+        ? { artifact_repo_id: artifactRepoId }
+        : {}),
+      ...(artifactsCount !== undefined
+        ? { artifacts_count: artifactsCount }
+        : {}),
+      ...(supported !== undefined ? { supported } : {}),
+      ...(unsupportedReason !== undefined
+        ? { unsupported_reason: unsupportedReason }
+        : {}),
+      ...(supportedPlatforms !== undefined
+        ? { supported_platforms: supportedPlatforms }
+        : {}),
+      estimated_disk_bytes: asFiniteNumber(raw.estimated_disk_bytes) ?? 0,
+      estimated_peak_bytes: asFiniteNumber(raw.estimated_peak_bytes) ?? 0,
+      disk_bytes: asFiniteNumber(raw.disk_bytes) ?? 0,
+      state: state ?? "absent",
+      origin: isMultimodalOrigin(raw.origin) ? raw.origin : "none",
+      installed: raw.installed === true,
+      can_download: isComplete && raw.can_download === true,
+      can_remove: raw.can_remove === true,
+      resident: raw.resident === true,
+      supports_edit: raw.supports_edit === true,
+      requires_exclusive_lease: raw.requires_exclusive_lease === true,
+      ...(description !== undefined ? { description } : {}),
+      ...(job !== undefined ? { job } : {}),
+      ...(error !== undefined ? { error } : {}),
+    },
   };
 }
 
@@ -712,16 +788,14 @@ export function normalizeMultimodalStatus(
   const video = normalizeMultimodalVideoStatus(raw.video);
   const ocr = normalizeMultimodalOcrStatus(raw.ocr);
   const arbiter = normalizeMultimodalArbiterStatus(raw.arbiter);
-  const engines = Array.isArray(raw.engines)
-    ? raw.engines
-        .map(normalizeMultimodalEngine)
-        .filter((item): item is LocalMultimodalEngineView => item !== undefined)
-    : [];
-  const models = Array.isArray(raw.models)
-    ? raw.models
-        .map(normalizeMultimodalModel)
-        .filter((item): item is LocalMultimodalModelView => item !== undefined)
-    : [];
+  const engines = normalizeRankedEntries(
+    raw.engines,
+    normalizeMultimodalEngineEntry,
+  );
+  const models = normalizeRankedEntries(
+    raw.models,
+    normalizeMultimodalModelEntry,
+  );
   const customModels = Array.isArray(raw.custom_models)
     ? raw.custom_models
         .map(normalizeCustomModel)
