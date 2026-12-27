@@ -18,7 +18,10 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import type { LocalReleaseDescriptor } from "@linger/local-installation/release-descriptor";
 import { packDeterministicTarZst } from "../../scripts/build-app-bundles.mjs";
-import { BundleStoreModule } from "./bundle-store.js";
+import {
+  BundleStoreModule,
+  ReleaseDescriptorInUseError,
+} from "./bundle-store.js";
 import { ConfigStore } from "./config.js";
 import { EventBus, ModuleHost } from "./modules.js";
 
@@ -668,6 +671,88 @@ describe("BundleStoreModule", () => {
     try {
       expect(existsSync(corruptSeedPath)).toBe(false);
       expect(await store.readDeferredSeed()).toBeUndefined();
+    } finally {
+      await host.stop("quit");
+    }
+  });
+
+  it("refuses overwriting active, pending, or applying release descriptors and signed snapshots in place", async () => {
+    const home = await makeTempDir("linger-in-use-release-");
+    let applyingVersion: string | undefined;
+    const store = new BundleStoreModule({
+      home,
+      target: "darwin-arm64",
+      getApplyingVersion: () => applyingVersion,
+    });
+    const host = new ModuleHost(
+      [
+        {
+          name: "Config",
+          dependsOn: [],
+          start: async () => {},
+          stop: async () => {},
+        },
+        store,
+      ],
+      {
+        config: new ConfigStore(path.join(home, "config.json")),
+        log: noopLog,
+        bus: new EventBus(),
+      },
+    );
+    await host.start();
+    try {
+      const descA = makeDescriptor("2.0.0", "aaaaaaaaaaaa");
+      const descB = makeDescriptor("2.0.0", "bbbbbbbbbbbb");
+      await store.writeReleaseDescriptor(descA);
+      const releasePath = path.join(home, "releases", "2.0.0", "release.json");
+      const rawA = await readFile(releasePath, "utf8");
+
+      // 1. Protected while applying in memory via beginApplyingVersion().
+      const releaseApplying = store.beginApplyingVersion("2.0.0");
+      expect(await store.isVersionInUse("2.0.0")).toBe(true);
+      await expect(store.writeReleaseDescriptor(descB)).rejects.toBeInstanceOf(
+        ReleaseDescriptorInUseError,
+      );
+      await expect(
+        store.writeSignedManifestSnapshot("2.0.0", Buffer.from("{}"), "sig-b"),
+      ).rejects.toBeInstanceOf(ReleaseDescriptorInUseError);
+      expect(await readFile(releasePath, "utf8")).toBe(rawA);
+      releaseApplying();
+
+      // 2. Protected while applying via getApplyingVersion() hook.
+      applyingVersion = "2.0.0";
+      expect(await store.isVersionInUse("2.0.0")).toBe(true);
+      await expect(store.writeReleaseDescriptor(descB)).rejects.toBeInstanceOf(
+        ReleaseDescriptorInUseError,
+      );
+      expect(await readFile(releasePath, "utf8")).toBe(rawA);
+      applyingVersion = undefined;
+
+      // 3. Protected while pending.json references 2.0.0.
+      await store.beginPending({
+        appVersion: "2.0.0",
+        releaseFile: "releases/2.0.0/release.json",
+        updatedAt: new Date().toISOString(),
+      });
+      expect(await store.isVersionInUse("2.0.0")).toBe(true);
+      await expect(store.writeReleaseDescriptor(descB)).rejects.toBeInstanceOf(
+        ReleaseDescriptorInUseError,
+      );
+      expect(await readFile(releasePath, "utf8")).toBe(rawA);
+
+      // 4. Protected once active (current.json), while explicit allowOverwriteActive still works.
+      await store.commitPending();
+      expect(await store.isVersionInUse("2.0.0")).toBe(true);
+      await expect(store.writeReleaseDescriptor(descB)).rejects.toBeInstanceOf(
+        ReleaseDescriptorInUseError,
+      );
+      expect(await readFile(releasePath, "utf8")).toBe(rawA);
+
+      await store.writeReleaseDescriptor(descB, { allowOverwriteActive: true });
+      expect((await store.readRelease("2.0.0"))?.modules.backend.sha256).toBe(
+        descB.modules.backend.sha256,
+      );
     } finally {
       await host.stop("quit");
     }

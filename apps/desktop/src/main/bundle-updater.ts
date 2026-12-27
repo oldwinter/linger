@@ -14,7 +14,11 @@ import type {
   DesktopUpdateErrorKind,
   DesktopUpdateFailurePhase,
 } from "../shared/api.js";
-import type { BundleStoreModule } from "./bundle-store.js";
+import {
+  ReleaseDescriptorInUseError,
+  evaluateReleaseCandidateEligibility,
+  type BundleStoreModule,
+} from "./bundle-store.js";
 import {
   allowLoopbackUpdateFeed,
   configuredUpdateChannel,
@@ -212,6 +216,12 @@ export interface BundleUpdaterOptions {
    * check so any active delegated Shell check is promoted out of silent mode.
    */
   readonly onPromoteManualCheck?: () => void;
+  /**
+   * Optional predicate returning the release version currently applying in
+   * `ReleaseOrchestrator` so staging refuses to overwrite that version's
+   * descriptor or re-emit `bundle.staged` while it is in use.
+   */
+  readonly getApplyingVersion?: () => string | undefined;
 }
 
 const CHECK_DELAY_MS = 60_000;
@@ -306,6 +316,26 @@ export class BundleUpdaterModule implements Module {
   }
 
   /**
+   * Synchronously clears `staged` state when `ReleaseOrchestrator` discards a
+   * candidate so unified update state never remains stranded on `checking`.
+   */
+  clearStagedState(appVersion?: string): void {
+    if (
+      this.#staged &&
+      (appVersion === undefined || this.#staged.version === appVersion)
+    ) {
+      this.#staged = undefined;
+    }
+    if (
+      this.#state.kind === "staged" &&
+      (appVersion === undefined || this.#state.version === appVersion)
+    ) {
+      this.#lifecycleEpoch += 1;
+      this.#setState({ kind: "idle" });
+    }
+  }
+
+  /**
    * Returns true when this module is enabled and active in local server mode,
    * meaning signed Schema 3 `app-manifest.json` is the single decision source
    * for both 2+1 incremental bundles and full Shell upgrades.
@@ -364,6 +394,9 @@ export class BundleUpdaterModule implements Module {
         ) {
           this.#setState({ kind: "idle" });
         }
+      }),
+      ctx.bus.on("release.staged_discarded", (appVersion) => {
+        this.clearStagedState(appVersion);
       }),
       ctx.bus.on("server.changed", () => {
         if (!this.#options.isLocalMode) return;
@@ -773,35 +806,39 @@ export class BundleUpdaterModule implements Module {
       const resolved = resolvedSigned.manifest;
       this.#options.onCompatibleManifest?.();
 
-      const currentPtr = await store.readCurrent();
       const currentDesc = await store.currentRelease();
+      const shellVersion = isValidVersion(this.#options.shellVersion)
+        ? this.#options.shellVersion
+        : undefined;
+      const eligibility = await evaluateReleaseCandidateEligibility(
+        store,
+        resolved.appVersion,
+        { ...(shellVersion ? { shellVersion } : {}) },
+      );
       if (stopSignal.aborted || this.#generation !== generation) {
         if (this.#generation === generation) this.#setState({ kind: "idle" });
         return;
       }
-      const shellVersion = isValidVersion(this.#options.shellVersion)
-        ? this.#options.shellVersion
-        : undefined;
-      const alreadyAtOrPast = currentPtr
-        ? compareVersions(resolved.appVersion, currentPtr.appVersion) <= 0 ||
-          (shellVersion !== undefined &&
-            compareVersions(resolved.appVersion, shellVersion) <= 0)
-        : shellVersion !== undefined &&
-          compareVersions(resolved.appVersion, shellVersion) < 0;
-      if (alreadyAtOrPast) {
+      if (!eligibility.eligible) {
+        if (eligibility.reason === "denylisted") {
+          ctx.log.warn("bundle_updater.version_denylisted", {
+            appVersion: resolved.appVersion,
+          });
+        }
         this.#recordCheckSuccess(ctx, channel);
         this.#staged = undefined;
         this.#setState({ kind: "idle" });
         return;
       }
-
-      const denylisted = await store.isDenylisted(resolved.appVersion);
+      const inUseBeforeStage =
+        this.#options.getApplyingVersion?.() === resolved.appVersion ||
+        (await store.isVersionInUse(resolved.appVersion));
       if (stopSignal.aborted || this.#generation !== generation) {
         if (this.#generation === generation) this.#setState({ kind: "idle" });
         return;
       }
-      if (denylisted) {
-        ctx.log.warn("bundle_updater.version_denylisted", {
+      if (inUseBeforeStage) {
+        ctx.log.info("bundle_updater.version_in_use_skipped", {
           appVersion: resolved.appVersion,
         });
         this.#recordCheckSuccess(ctx, channel);
@@ -832,8 +869,24 @@ export class BundleUpdaterModule implements Module {
         reusableStaged?.version === resolved.appVersion &&
         (await store.readRelease(resolved.appVersion)) !== undefined
       ) {
+        const [reusableEligibility, reusableInUse] = await Promise.all([
+          evaluateReleaseCandidateEligibility(store, resolved.appVersion, {
+            ...(shellVersion ? { shellVersion } : {}),
+          }),
+          store.isVersionInUse(resolved.appVersion),
+        ]);
         if (stopSignal.aborted || this.#generation !== generation) {
           if (this.#generation === generation) this.#setState({ kind: "idle" });
+          return;
+        }
+        if (
+          !reusableEligibility.eligible ||
+          reusableInUse ||
+          this.#options.getApplyingVersion?.() === resolved.appVersion
+        ) {
+          this.#recordCheckSuccess(ctx, channel);
+          this.#staged = undefined;
+          this.#setState({ kind: "idle" });
           return;
         }
         this.#recordCheckSuccess(ctx, channel);
@@ -881,6 +934,32 @@ export class BundleUpdaterModule implements Module {
         return;
       }
       if (stageResult.skipped) {
+        this.#recordCheckSuccess(ctx, channel);
+        this.#staged = undefined;
+        this.#setState({ kind: "idle" });
+        return;
+      }
+      const [postEligibility, postInUse] = await Promise.all([
+        evaluateReleaseCandidateEligibility(store, resolved.appVersion, {
+          ...(shellVersion ? { shellVersion } : {}),
+        }),
+        store.isVersionInUse(resolved.appVersion),
+      ]);
+      if (stopSignal.aborted || this.#generation !== generation) {
+        if (this.#generation === generation) this.#setState({ kind: "idle" });
+        return;
+      }
+      if (
+        !postEligibility.eligible ||
+        postInUse ||
+        this.#options.getApplyingVersion?.() === resolved.appVersion
+      ) {
+        ctx.log.info("bundle_updater.post_stage_candidate_rejected", {
+          appVersion: resolved.appVersion,
+          reason: postInUse
+            ? "in_use"
+            : (postEligibility.reason ?? "ineligible"),
+        });
         this.#recordCheckSuccess(ctx, channel);
         this.#staged = undefined;
         this.#setState({ kind: "idle" });
@@ -1586,7 +1665,10 @@ export class BundleUpdaterModule implements Module {
       );
       return { staged: true, ids: stagedLocalmodelsIds };
     } catch (lmError) {
-      if (stopSignal.aborted) {
+      if (
+        stopSignal.aborted ||
+        lmError instanceof ReleaseDescriptorInUseError
+      ) {
         throw lmError;
       }
       const reason = sanitizeUpdateErrorText(
@@ -1672,22 +1754,42 @@ export class BundleUpdaterModule implements Module {
       onFailureDetails,
     );
 
-    const lmResult = lmPlan.readyToStage
-      ? await this.#stageLocalmodelsTasks(
-          signed,
-          feed,
-          store,
-          currentDesc,
-          modules,
-          lmPlan,
-          stopSignal,
-        )
-      : { staged: false, ids: [] as AllBundleId[] };
+    let lmResult: { readonly staged: boolean; readonly ids: AllBundleId[] };
+    try {
+      lmResult = lmPlan.readyToStage
+        ? await this.#stageLocalmodelsTasks(
+            signed,
+            feed,
+            store,
+            currentDesc,
+            modules,
+            lmPlan,
+            stopSignal,
+          )
+        : { staged: false, ids: [] as AllBundleId[] };
+    } catch (error) {
+      if (error instanceof ReleaseDescriptorInUseError) {
+        this.#ctx?.log.info("bundle_updater.version_in_use_aborted", {
+          appVersion: manifest.appVersion,
+        });
+        return { changedModules: [], skipped: true };
+      }
+      throw error;
+    }
 
     if (stopSignal.aborted) {
       throw stopSignal.reason ?? new Error("Aborted");
     }
     if (!appModulesChanged && !lmResult.staged && lmPlan.lmTargetChanged) {
+      return { changedModules: [], skipped: true };
+    }
+    if (
+      this.#options.getApplyingVersion?.() === manifest.appVersion ||
+      (await store.isVersionInUse(manifest.appVersion))
+    ) {
+      this.#ctx?.log.info("bundle_updater.version_in_use_aborted", {
+        appVersion: manifest.appVersion,
+      });
       return { changedModules: [], skipped: true };
     }
 
@@ -1712,7 +1814,17 @@ export class BundleUpdaterModule implements Module {
       },
       modules,
     };
-    await store.writeReleaseDescriptor(descriptor);
+    try {
+      await store.writeReleaseDescriptor(descriptor);
+    } catch (error) {
+      if (error instanceof ReleaseDescriptorInUseError) {
+        this.#ctx?.log.info("bundle_updater.version_in_use_aborted", {
+          appVersion: manifest.appVersion,
+        });
+        return { changedModules: [], skipped: true };
+      }
+      throw error;
+    }
     return {
       changedModules: [...appChangedIds, ...lmResult.ids],
     };

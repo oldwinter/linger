@@ -6910,7 +6910,7 @@ describe("UpdaterModule legacy cleanup and staged bundle reuse", () => {
       },
     });
     const seedVerified = async (desc: LocalReleaseDescriptor) => {
-      await store.writeReleaseDescriptor(desc);
+      await store.writeReleaseDescriptor(desc, { allowOverwriteActive: true });
       for (const mod of ["web", "backend"] as const) {
         const dir = store.moduleDir(mod, desc.modules[mod].artifactId);
         mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -7114,7 +7114,7 @@ describe("UpdaterModule legacy cleanup and staged bundle reuse", () => {
       },
     });
     const seedVerified = async (desc: LocalReleaseDescriptor) => {
-      await store.writeReleaseDescriptor(desc);
+      await store.writeReleaseDescriptor(desc, { allowOverwriteActive: true });
       for (const mod of ["web", "backend"] as const) {
         if (desc.modules[mod].source === "shell") continue;
         const dir = store.moduleDir(mod, desc.modules[mod].artifactId);

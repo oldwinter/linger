@@ -57,6 +57,83 @@ export type {
   SignedManifestSnapshot,
 };
 
+export type CandidateRejectionReason =
+  | "denylisted"
+  | "not_newer_than_current"
+  | "not_newer_than_shell";
+
+export interface CandidateEligibilityResult {
+  readonly eligible: boolean;
+  readonly reason?: CandidateRejectionReason;
+  readonly currentVersion?: string;
+}
+
+/**
+ * Thrown when a caller attempts to overwrite the release descriptor or signed
+ * manifest snapshot of a version that is currently active or being applied.
+ */
+export class ReleaseDescriptorInUseError extends Error {
+  readonly appVersion: string;
+
+  constructor(appVersion: string) {
+    super(
+      `Refusing to overwrite release descriptor for in-use version ${appVersion}`,
+    );
+    this.name = "ReleaseDescriptorInUseError";
+    this.appVersion = appVersion;
+  }
+}
+
+/**
+ * Evaluates whether a candidate release version is eligible to be staged or
+ * applied against the local store's denylist and currently active version.
+ */
+export async function evaluateReleaseCandidateEligibility(
+  store: Pick<BundleStoreModule, "isDenylisted" | "readCurrent">,
+  candidateVersion: string,
+  options?: { readonly shellVersion?: string },
+): Promise<CandidateEligibilityResult> {
+  const [denylisted, currentPtr] = await Promise.all([
+    store.isDenylisted(candidateVersion),
+    store.readCurrent(),
+  ]);
+  if (denylisted) {
+    return {
+      eligible: false,
+      reason: "denylisted",
+      ...(currentPtr ? { currentVersion: currentPtr.appVersion } : {}),
+    };
+  }
+  if (
+    currentPtr &&
+    compareVersions(candidateVersion, currentPtr.appVersion) <= 0
+  ) {
+    return {
+      eligible: false,
+      reason: "not_newer_than_current",
+      currentVersion: currentPtr.appVersion,
+    };
+  }
+  const shellVersion =
+    options?.shellVersion && isValidVersion(options.shellVersion)
+      ? options.shellVersion
+      : undefined;
+  if (shellVersion !== undefined) {
+    const cmp = compareVersions(candidateVersion, shellVersion);
+    if (currentPtr ? cmp <= 0 : cmp < 0) {
+      return {
+        eligible: false,
+        reason: "not_newer_than_shell",
+        ...(currentPtr ? { currentVersion: currentPtr.appVersion } : {}),
+      };
+    }
+  }
+  return {
+    eligible: true,
+    ...(currentPtr ? { currentVersion: currentPtr.appVersion } : {}),
+  };
+}
+
 export interface BundleStoreOptions {
   readonly home: string | (() => string);
   readonly seedDirectory?: string;
@@ -82,6 +159,12 @@ export interface BundleStoreOptions {
    * still depend on them.
    */
   readonly getProtectedStoreKeys?: () => readonly string[];
+  /**
+   * Optional predicate returning the release version currently being applied
+   * in memory so staging cannot overwrite its `release.json` in place while
+   * pre-switch steps or health probes are running.
+   */
+  readonly getApplyingVersion?: () => string | undefined;
 }
 
 export interface GcOptions {
@@ -259,6 +342,7 @@ export class BundleStoreModule implements Module {
   readonly #options: BundleStoreOptions;
   #ctx: ModuleContext | undefined;
   #deferredSeedVersion: string | undefined;
+  readonly #applyingVersions = new Map<string, number>();
 
   constructor(options: BundleStoreOptions) {
     this.#options = options;
@@ -862,21 +946,66 @@ export class BundleStoreModule implements Module {
     return descriptor;
   }
 
+  /**
+   * Marks a release version as actively applying in memory until the returned
+   * release callback runs, protecting its `release.json` from in-place writes.
+   */
+  beginApplyingVersion(appVersion: string): () => void {
+    const count = this.#applyingVersions.get(appVersion) ?? 0;
+    this.#applyingVersions.set(appVersion, count + 1);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const remaining = (this.#applyingVersions.get(appVersion) ?? 0) - 1;
+      if (remaining > 0) {
+        this.#applyingVersions.set(appVersion, remaining);
+      } else {
+        this.#applyingVersions.delete(appVersion);
+      }
+    };
+  }
+
+  /**
+   * Returns true when `appVersion` is currently active (`current.json`),
+   * pending commit (`pending.json`), or actively applying in memory.
+   */
+  async isVersionInUse(appVersion: string): Promise<boolean> {
+    if ((this.#applyingVersions.get(appVersion) ?? 0) > 0) return true;
+    if (this.#options.getApplyingVersion?.() === appVersion) return true;
+    const [current, pending] = await Promise.all([
+      this.readCurrent(),
+      this.readPending(),
+    ]);
+    return (
+      current?.appVersion === appVersion || pending?.appVersion === appVersion
+    );
+  }
+
   async writeReleaseDescriptor(
     descriptor: LocalReleaseDescriptor,
+    options?: { readonly allowOverwriteActive?: boolean },
   ): Promise<string> {
     const validated = parseLocalReleaseDescriptor(descriptor);
     const relFile = `releases/${validated.appVersion}/release.json`;
     const absFile = resolveSafeHomePath(this.home, relFile);
+    if (!options?.allowOverwriteActive) {
+      if (await this.isVersionInUse(validated.appVersion)) {
+        throw new ReleaseDescriptorInUseError(validated.appVersion);
+      }
+    }
     await writeJsonAtomic(absFile, validated);
     return relFile;
   }
 
-  writeSignedManifestSnapshot(
+  async writeSignedManifestSnapshot(
     appVersion: string,
     rawBytes: Buffer,
     signature: string,
   ): Promise<void> {
+    if (await this.isVersionInUse(appVersion)) {
+      throw new ReleaseDescriptorInUseError(appVersion);
+    }
     return writeSignedManifestSnapshotFile(
       this.home,
       appVersion,

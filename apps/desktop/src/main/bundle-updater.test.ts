@@ -5517,4 +5517,490 @@ describe("BundleUpdaterModule", () => {
       await host.stop("quit");
     }
   });
+
+  it("rejects post-download staging when candidate is denylisted or superseded by a newer committed version mid-download", async () => {
+    const home = await makeTempDir("linger-bundle-post-stage-guard-");
+    const work = await makeTempDir("linger-bundle-post-stage-work-");
+    const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+    const publicPem = publicKey
+      .export({ type: "spki", format: "pem" })
+      .toString();
+
+    const webDir = path.join(work, "web");
+    const backendDir = path.join(work, "backend");
+    const ndDir = path.join(work, "nd");
+    await mkdir(webDir, { recursive: true });
+    await mkdir(backendDir, { recursive: true });
+    await mkdir(ndDir, { recursive: true });
+    await writeFile(path.join(webDir, "index.html"), "<h1>2.0.0</h1>");
+    await writeFile(path.join(backendDir, "server.js"), "console.log('2.0.0')");
+    await writeFile(path.join(ndDir, "native.node"), "nd-bin");
+
+    const webPack = await packDeterministicTarZst(webDir, work, "web");
+    const backendPack = await packDeterministicTarZst(
+      backendDir,
+      work,
+      "backend",
+    );
+    const ndPack = await packDeterministicTarZst(
+      ndDir,
+      work,
+      "node-native-deps",
+    );
+    const webBytes = await readFile(webPack.filePath);
+    const backendBytes = await readFile(backendPack.filePath);
+    const ndBytes = await readFile(ndPack.filePath);
+
+    const nativeDepsHash = `sha256:${"d".repeat(64)}`;
+    const manifest: AppManifestV3 = {
+      schema: 3,
+      channel: "stable",
+      releaseId: "r-2.0.0",
+      appVersion: "2.0.0",
+      publishedAt: "2026-12-20T00:00:00Z",
+      rollout: { percent: 100 },
+      compat: {
+        minShellVersion: "0.3.0",
+        minNativeDepsHash: nativeDepsHash,
+        runnerGatewayProtocol: 1,
+        dbSchemaEpoch: 892,
+        rollbackSafe: true,
+      },
+      bundles: {
+        web: {
+          arch: "noarch",
+          originAppVersion: "2.0.0",
+          inputHash: webPack.sha256,
+          artifact: {
+            artifactId: `web-${webPack.sha256.slice(0, 12)}`,
+            format: "tar.zst",
+            url: "https://cdn.example.com/linger/bundles/web-2.tar.zst",
+            sha256: webPack.sha256,
+            size: webBytes.length,
+          },
+        },
+        backend: {
+          arch: "per-target",
+          originAppVersion: "2.0.0",
+          inputHash: backendPack.sha256,
+          nativeDepsHash,
+          targets: {
+            "darwin-arm64": {
+              artifactId: `backend-${backendPack.sha256.slice(0, 12)}`,
+              format: "tar.zst",
+              url: "https://cdn.example.com/linger/bundles/backend-2.tar.zst",
+              sha256: backendPack.sha256,
+              size: backendBytes.length,
+            },
+          },
+        },
+        "node-native-deps": {
+          arch: "per-target",
+          originAppVersion: "2.0.0",
+          inputHash: ndPack.sha256,
+          targets: {
+            "darwin-arm64": {
+              artifactId: `nd-${"d".repeat(16)}`,
+              format: "tar.zst",
+              url: "https://cdn.example.com/linger/bundles/nd.tar.zst",
+              sha256: ndPack.sha256,
+              size: ndBytes.length,
+            },
+          },
+        },
+      },
+    };
+    const signed = makeSignedPayload(manifest, privateKey);
+
+    let onDownloadStart: (() => Promise<void>) | undefined;
+    const store = new BundleStoreModule({ home, target: "darwin-arm64" });
+    const config = new ConfigStore(path.join(home, "config.json"), {
+      updateFeedUrl: "https://cdn.example.com/linger",
+      updateChannel: "stable",
+      autoCheckUpdates: false,
+      installId: "post-stage-guard-test",
+    });
+    const bus = new EventBus();
+    const stagedEvents: string[] = [];
+    bus.on("bundle.staged", (version) => stagedEvents.push(version));
+
+    const updater = new BundleUpdaterModule({
+      shellVersion: "0.3.0",
+      target: "darwin-arm64",
+      publicKey: publicPem,
+      fetch: async (input) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        if (url.endsWith("app-manifest.json")) {
+          return new Response(new Uint8Array(signed.bytes), { status: 200 });
+        }
+        if (url.endsWith("app-manifest.json.sig")) {
+          return new Response(signed.sig, { status: 200 });
+        }
+        if (url.endsWith("web-2.tar.zst")) {
+          await onDownloadStart?.();
+          return new Response(new Uint8Array(webBytes), { status: 200 });
+        }
+        if (url.endsWith("backend-2.tar.zst")) {
+          return new Response(new Uint8Array(backendBytes), { status: 200 });
+        }
+        return new Response(new Uint8Array(ndBytes), { status: 200 });
+      },
+    });
+
+    const host = new ModuleHost(
+      [
+        {
+          name: "Config",
+          dependsOn: [],
+          start: async () => {},
+          stop: async () => {},
+        },
+        store,
+        updater,
+      ],
+      { config, log: noopLog, bus },
+    );
+    await host.start();
+    try {
+      const makeDesc = (appVersion: string, char: string) => ({
+        schema: 1 as const,
+        appVersion,
+        channel: "stable" as const,
+        installedAt: "2026-12-19T00:00:00Z",
+        source: "shell-seed" as const,
+        compat: manifest.compat,
+        modules: {
+          web: {
+            artifactId: `web-${char.repeat(12)}`,
+            originAppVersion: appVersion,
+            sha256: char.repeat(64),
+            path: `store/web/web-${char.repeat(12)}`,
+          },
+          backend: {
+            artifactId: `backend-${char.repeat(12)}`,
+            originAppVersion: appVersion,
+            sha256: char.repeat(64),
+            path: `store/backend/backend-${char.repeat(12)}`,
+          },
+        },
+        infra: {
+          node: "infra/node",
+          postgres: "infra/postgres",
+          voiceTools: "infra/voice-tools",
+          nodeDeps: `infra/node-deps/nd-${"d".repeat(16)}`,
+        },
+      });
+
+      await store.writeReleaseDescriptor(makeDesc("1.0.0", "1"));
+      await store.beginPending({
+        appVersion: "1.0.0",
+        releaseFile: "releases/1.0.0/release.json",
+        updatedAt: new Date().toISOString(),
+      });
+      await store.commitPending();
+
+      // Scenario A: 3.0.0 commits while 2.0.0 is mid-download -> 2.0.0 <= 3.0.0 MUST NOT stage or emit bundle.staged.
+      onDownloadStart = async () => {
+        await store.writeReleaseDescriptor(makeDesc("3.0.0", "3"));
+        await store.beginPending({
+          appVersion: "3.0.0",
+          releaseFile: "releases/3.0.0/release.json",
+          updatedAt: new Date().toISOString(),
+        });
+        await store.commitPending();
+      };
+      await updater.check();
+      expect(updater.state()).toEqual({ kind: "idle" });
+      expect(stagedEvents).toEqual([]);
+
+      // Scenario B: reset current to 1.0.0 and clear cached web module so Scenario B runs a fresh download;
+      // 2.0.0 gets denylisted mid-download -> MUST NOT stage or emit bundle.staged.
+      await rm(store.moduleDir("web", `web-${webPack.sha256.slice(0, 12)}`), {
+        recursive: true,
+        force: true,
+      });
+      await store.beginPending({
+        appVersion: "1.0.0",
+        releaseFile: "releases/1.0.0/release.json",
+        updatedAt: new Date().toISOString(),
+      });
+      await store.commitPending();
+      let denylistHookRan = false;
+      onDownloadStart = async () => {
+        denylistHookRan = true;
+        await store.addDenylist({
+          appVersion: "2.0.0",
+          failedAt: new Date().toISOString(),
+          stage: "healthcheck",
+          reason: "rolled back while new source downloaded",
+        });
+      };
+      await updater.check();
+      expect(denylistHookRan).toBe(true);
+      expect(updater.state()).toEqual({ kind: "idle" });
+      expect(stagedEvents).toEqual([]);
+    } finally {
+      await host.stop("quit");
+    }
+  });
+
+  it("refuses overwriting an applying version's release.json in place and clears staged state on discard", async () => {
+    const home = await makeTempDir("linger-bundle-applying-overwrite-");
+    const work = await makeTempDir("linger-bundle-applying-overwrite-work-");
+    const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+    const publicPem = publicKey
+      .export({ type: "spki", format: "pem" })
+      .toString();
+
+    const webDir = path.join(work, "web-b");
+    const backendDir = path.join(work, "backend-b");
+    const ndDir = path.join(work, "nd-b");
+    await mkdir(webDir, { recursive: true });
+    await mkdir(backendDir, { recursive: true });
+    await mkdir(ndDir, { recursive: true });
+    await writeFile(path.join(webDir, "index.html"), "<h1>content-B</h1>");
+    await writeFile(path.join(backendDir, "server.js"), "console.log('B')");
+    await writeFile(path.join(ndDir, "native.node"), "nd-b");
+
+    const webPack = await packDeterministicTarZst(webDir, work, "web");
+    const backendPack = await packDeterministicTarZst(
+      backendDir,
+      work,
+      "backend",
+    );
+    const ndPack = await packDeterministicTarZst(
+      ndDir,
+      work,
+      "node-native-deps",
+    );
+    const webBytes = await readFile(webPack.filePath);
+    const backendBytes = await readFile(backendPack.filePath);
+    const ndBytes = await readFile(ndPack.filePath);
+
+    const nativeDepsHash = `sha256:${"e".repeat(64)}`;
+    const manifestB: AppManifestV3 = {
+      schema: 3,
+      channel: "stable",
+      releaseId: "r-2.0.0-b",
+      appVersion: "2.0.0",
+      publishedAt: "2026-12-20T00:00:00Z",
+      rollout: { percent: 100 },
+      compat: {
+        minShellVersion: "0.3.0",
+        minNativeDepsHash: nativeDepsHash,
+        runnerGatewayProtocol: 1,
+        dbSchemaEpoch: 892,
+        rollbackSafe: true,
+      },
+      bundles: {
+        web: {
+          arch: "noarch",
+          originAppVersion: "2.0.0",
+          inputHash: webPack.sha256,
+          artifact: {
+            artifactId: `web-${webPack.sha256.slice(0, 12)}`,
+            format: "tar.zst",
+            url: "https://cdn.example.com/linger/bundles/web-b.tar.zst",
+            sha256: webPack.sha256,
+            size: webBytes.length,
+          },
+        },
+        backend: {
+          arch: "per-target",
+          originAppVersion: "2.0.0",
+          inputHash: backendPack.sha256,
+          nativeDepsHash,
+          targets: {
+            "darwin-arm64": {
+              artifactId: `backend-${backendPack.sha256.slice(0, 12)}`,
+              format: "tar.zst",
+              url: "https://cdn.example.com/linger/bundles/backend-b.tar.zst",
+              sha256: backendPack.sha256,
+              size: backendBytes.length,
+            },
+          },
+        },
+        "node-native-deps": {
+          arch: "per-target",
+          originAppVersion: "2.0.0",
+          inputHash: ndPack.sha256,
+          targets: {
+            "darwin-arm64": {
+              artifactId: `nd-${"e".repeat(16)}`,
+              format: "tar.zst",
+              url: "https://cdn.example.com/linger/bundles/nd-b.tar.zst",
+              sha256: ndPack.sha256,
+              size: ndBytes.length,
+            },
+          },
+        },
+      },
+    };
+    const signedB = makeSignedPayload(manifestB, privateKey);
+
+    let applyingVersion: string | undefined;
+    let onWebDownload: (() => void) | undefined;
+    const store = new BundleStoreModule({
+      home,
+      target: "darwin-arm64",
+      getApplyingVersion: () => applyingVersion,
+    });
+    const config = new ConfigStore(path.join(home, "config.json"), {
+      updateFeedUrl: "https://cdn.example.com/linger",
+      updateChannel: "stable",
+      autoCheckUpdates: false,
+      installId: "applying-overwrite-test",
+    });
+    const bus = new EventBus();
+    const stagedEvents: string[] = [];
+    bus.on("bundle.staged", (version) => stagedEvents.push(version));
+
+    const updater = new BundleUpdaterModule({
+      shellVersion: "0.3.0",
+      target: "darwin-arm64",
+      publicKey: publicPem,
+      getApplyingVersion: () => applyingVersion,
+      fetch: async (input) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        if (url.endsWith("app-manifest.json")) {
+          return new Response(new Uint8Array(signedB.bytes), {
+            status: 200,
+          });
+        }
+        if (url.endsWith("app-manifest.json.sig")) {
+          return new Response(signedB.sig, { status: 200 });
+        }
+        if (url.endsWith("web-b.tar.zst")) {
+          onWebDownload?.();
+          return new Response(new Uint8Array(webBytes), { status: 200 });
+        }
+        if (url.endsWith("backend-b.tar.zst")) {
+          return new Response(new Uint8Array(backendBytes), { status: 200 });
+        }
+        return new Response(new Uint8Array(ndBytes), { status: 200 });
+      },
+    });
+
+    const host = new ModuleHost(
+      [
+        {
+          name: "Config",
+          dependsOn: [],
+          start: async () => {},
+          stop: async () => {},
+        },
+        store,
+        updater,
+      ],
+      { config, log: noopLog, bus },
+    );
+    await host.start();
+    try {
+      await store.writeReleaseDescriptor({
+        schema: 1,
+        appVersion: "1.0.0",
+        channel: "stable",
+        installedAt: "2026-12-19T00:00:00Z",
+        source: "shell-seed",
+        compat: manifestB.compat,
+        modules: {
+          web: {
+            artifactId: "web-111111111111",
+            originAppVersion: "1.0.0",
+            sha256: "1".repeat(64),
+            path: "store/web/web-111111111111",
+          },
+          backend: {
+            artifactId: "backend-111111111111",
+            originAppVersion: "1.0.0",
+            sha256: "1".repeat(64),
+            path: "store/backend/backend-111111111111",
+          },
+        },
+        infra: {
+          node: "infra/node",
+          postgres: "infra/postgres",
+          voiceTools: "infra/voice-tools",
+          nodeDeps: `infra/node-deps/nd-${"e".repeat(16)}`,
+        },
+      });
+      await store.beginPending({
+        appVersion: "1.0.0",
+        releaseFile: "releases/1.0.0/release.json",
+        updatedAt: new Date().toISOString(),
+      });
+      await store.commitPending();
+
+      // Seed 2.0.0 content A on disk.
+      await store.writeReleaseDescriptor({
+        schema: 1,
+        appVersion: "2.0.0",
+        channel: "stable",
+        installedAt: "2026-12-19T00:00:00Z",
+        source: "incremental-update",
+        compat: manifestB.compat,
+        modules: {
+          web: {
+            artifactId: "web-aaaaaaaaaaaa",
+            originAppVersion: "2.0.0",
+            sha256: "a".repeat(64),
+            path: "store/web/web-aaaaaaaaaaaa",
+          },
+          backend: {
+            artifactId: "backend-aaaaaaaaaaaa",
+            originAppVersion: "2.0.0",
+            sha256: "a".repeat(64),
+            path: "store/backend/backend-aaaaaaaaaaaa",
+          },
+        },
+        infra: {
+          node: "infra/node",
+          postgres: "infra/postgres",
+          voiceTools: "infra/voice-tools",
+          nodeDeps: `infra/node-deps/nd-${"e".repeat(16)}`,
+        },
+      });
+      const release2Path = path.join(home, "releases", "2.0.0", "release.json");
+      const rawA = await readFile(release2Path, "utf8");
+
+      // 1. 2.0.0 enters applying MID-DOWNLOAD of content B -> release.json stays byte-identical to A and updater aborts cleanly to idle.
+      onWebDownload = () => {
+        applyingVersion = "2.0.0";
+      };
+      await updater.check();
+      expect(await readFile(release2Path, "utf8")).toBe(rawA);
+      expect(updater.state()).toEqual({ kind: "idle" });
+      expect(stagedEvents).toEqual([]);
+
+      // 2. Once 2.0.0 is no longer applying, staging succeeds -> release.staged_discarded clears staged state cleanly.
+      applyingVersion = undefined;
+      onWebDownload = undefined;
+      await updater.check();
+      expect(updater.state()).toMatchObject({
+        kind: "staged",
+        version: "2.0.0",
+      });
+      // Non-matching version leaves staged intact.
+      updater.clearStagedState("1.9.0");
+      expect(updater.state()).toMatchObject({
+        kind: "staged",
+        version: "2.0.0",
+      });
+      // Matching version via bus event clears staged cleanly to idle.
+      bus.emit("release.staged_discarded", "2.0.0", "denylisted");
+      expect(updater.state()).toEqual({ kind: "idle" });
+    } finally {
+      await host.stop("quit");
+    }
+  });
 });

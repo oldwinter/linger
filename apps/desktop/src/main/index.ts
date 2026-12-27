@@ -876,6 +876,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       daemon,
       getDeferredUpgrade: () => deferredUpgradeRef.current,
     }),
+    getApplyingVersion: () => releaseOrchestratorRef.current?.applyingVersion(),
   });
   bundleStoreRef.current = bundleStore;
   const deferredUpgrade = createDesktopDeferredUpgradeCoordinator({
@@ -933,6 +934,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     onPromoteManualCheck: () => {
       updater.promoteActiveCheck();
     },
+    getApplyingVersion: () => releaseOrchestratorRef.current?.applyingVersion(),
     ...(bundlePublicKey ? { publicKey: bundlePublicKey } : {}),
     ...(bundleCheckDelayMs !== undefined
       ? { checkDelayMs: bundleCheckDelayMs }
@@ -1075,6 +1077,9 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     },
     onAbort: () => {
       windows.loadServer("retry");
+    },
+    onStagedCandidateDiscarded: (appVersion) => {
+      bundleUpdater.clearStagedState(appVersion);
     },
     restartServices: switchReleaseServices,
     restoreBaselineServices: async (changed) => {

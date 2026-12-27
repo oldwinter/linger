@@ -2689,17 +2689,24 @@ describe("AboutSettingsPage", () => {
     };
 
     renderAboutPage();
-    await screen.findByText("v0.3.12");
+    await screen.findByRole("switch", {
+      name: "Download updates automatically",
+    });
     fireEvent.click(screen.getByText("Technical & update diagnostics"));
 
     const mirrorInput = screen.getByLabelText("GitHub download mirror");
     const mirrorForm = mirrorInput.closest("form")!;
 
-    // (a) Mirror URL differing only by trailing slash or query string -> MUST fail validation.
+    // (a) Mirror URL differing by trailing slash, query string, or empty `?`/`#` delimiters -> MUST fail validation.
     for (const [submitted, returned] of [
       ["https://mirror.example/a", "https://mirror.example/a/"],
       ["https://mirror.example", "https://mirror.example/"],
       ["https://mirror.example/a?a=1", "https://mirror.example/a?a=2"],
+      ["https://mirror.example/a?", "https://mirror.example/a"],
+      ["https://mirror.example/a#", "https://mirror.example/a"],
+      ["https://mirror.example/a?#", "https://mirror.example/a?"],
+      ["https://mirror.example/a?#", "https://mirror.example/a#"],
+      ["https://mirror.example/a?x=1#", "https://mirror.example/a?x=1"],
     ] as const) {
       nextResponse = sampleAboutInfo({ updateMirrorUrl: returned });
       fireEvent.change(mirrorInput, { target: { value: submitted } });
@@ -2709,6 +2716,18 @@ describe("AboutSettingsPage", () => {
       );
       expect(screen.queryByText("Update preferences saved.")).toBeNull();
     }
+
+    // Matching empty `?`/`#` delimiters with origin case normalization -> MUST pass validation.
+    nextResponse = sampleAboutInfo({
+      updateMirrorUrl: "https://mirror.example/a?",
+    });
+    fireEvent.change(mirrorInput, {
+      target: { value: "https://MIRROR.EXAMPLE/a?" },
+    });
+    fireEvent.submit(mirrorForm);
+    expect(
+      await screen.findByText("Update preferences saved."),
+    ).toBeInTheDocument();
 
     const feedInput = screen.getByLabelText("Custom update feed URL");
     const feedForm = feedInput.closest("form")!;

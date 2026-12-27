@@ -1,12 +1,15 @@
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { LocalReleaseDescriptor } from "@linger/local-installation/release-descriptor";
-import { BundleStoreModule } from "./bundle-store.js";
+import {
+  BundleStoreModule,
+  ReleaseDescriptorInUseError,
+} from "./bundle-store.js";
 import { ConfigStore } from "./config.js";
 import { HealthWatchdogModule } from "./health-watchdog.js";
 import { EventBus, ModuleHost } from "./modules.js";
@@ -4156,8 +4159,7 @@ describe("ReleaseOrchestratorModule & HealthWatchdogModule", () => {
       expect(await store.isDenylisted("2.0.0")).toBe(true);
       expect((await store.readCurrent())?.appVersion).toBe("1.0.0");
 
-      // Allow any async deferred promotion microtasks/IO to settle.
-      await new Promise((resolve) => setTimeout(resolve, 40));
+      // Deterministically await deferred promotion settlement without fixed sleeps.
       await orch.waitForStaging();
 
       // Denylisted 2.0.0 MUST NOT re-enter ready/waiting.
@@ -4245,7 +4247,6 @@ describe("ReleaseOrchestratorModule & HealthWatchdogModule", () => {
       expect(await applying).toBe(true);
       expect((await store.readCurrent())?.appVersion).toBe("2.0.0");
 
-      await new Promise((resolve) => setTimeout(resolve, 40));
       await orch.waitForStaging();
 
       // Already-active 2.0.0 MUST NOT be redundantly re-staged into ready/waiting.
@@ -4347,6 +4348,350 @@ describe("ReleaseOrchestratorModule & HealthWatchdogModule", () => {
         expect(orch.state()).toMatchObject({ kind: "ready", version: "2.1.0" });
       });
       expect(restartServices).not.toHaveBeenCalled();
+    } finally {
+      await host.stop("quit");
+    }
+  });
+
+  it("rejects and discards denylisted or already-committed bundles hitting onBundleStaged directly after apply settles", async () => {
+    const home = await makeTempDir("linger-orch-direct-entry-guard-");
+    const store = new BundleStoreModule({ home, target: "darwin-arm64" });
+    const watchdog = new HealthWatchdogModule();
+    const bus = new EventBus();
+
+    let pauseLocalModeForDirect = false;
+    let enteredDirectLocalMode!: () => void;
+    const waitDirectLocalMode = new Promise<void>((resolve) => {
+      enteredDirectLocalMode = resolve;
+    });
+    let releaseDirectLocalMode!: (local: boolean) => void;
+    const directLocalModeGate = new Promise<boolean>((resolve) => {
+      releaseDirectLocalMode = resolve;
+    });
+    let healthPasses = false;
+    const discarded: Array<{ version: string; reason: string }> = [];
+    const restartServices = vi.fn(async () => {});
+
+    const orch = new ReleaseOrchestratorModule({
+      activeOperations: () => 0,
+      idleDebounceMs: 0,
+      healthGateTimeoutMs: 50,
+      healthGateIntervalMs: 10,
+      isLocalMode: async () => {
+        if (pauseLocalModeForDirect) {
+          pauseLocalModeForDirect = false;
+          enteredDirectLocalMode();
+          return await directLocalModeGate;
+        }
+        return true;
+      },
+      completePauseMs: 0,
+      rollbackPauseMs: 0,
+      restartServices,
+      buildHealthProbes: () => [
+        { name: "backend", check: async () => healthPasses },
+      ],
+      onStagedCandidateDiscarded: (version, reason) => {
+        discarded.push({ version, reason });
+      },
+    });
+    const host = new ModuleHost(
+      [
+        {
+          name: "Config",
+          dependsOn: [],
+          start: async () => {},
+          stop: async () => {},
+        },
+        store,
+        watchdog,
+        orch,
+      ],
+      {
+        config: new ConfigStore(path.join(home, "config.json"), {
+          autoInstallUpdatesWhenIdle: true,
+        }),
+        log: noopLog,
+        bus,
+      },
+    );
+    await host.start();
+    try {
+      await store.writeReleaseDescriptor(
+        makeRelease("1.0.0", { backend: "1" }),
+      );
+      await store.beginPending({
+        appVersion: "1.0.0",
+        releaseFile: "releases/1.0.0/release.json",
+        updatedAt: new Date().toISOString(),
+      });
+      await store.commitPending();
+
+      // 1. 2.0.0 fails healthcheck, rolls back to 1.0.0, and is denylisted.
+      await store.writeReleaseDescriptor(
+        makeRelease("2.0.0", { backend: "2" }),
+      );
+      await orch.onBundleStaged("2.0.0");
+      expect(await orch.applyStaged({ userInitiated: true })).toBe(false);
+      expect(await store.isDenylisted("2.0.0")).toBe(true);
+      expect(orch.state().kind).toBe("rolled_back");
+      const restartsAfterRollback = restartServices.mock.calls.length;
+
+      // A new-source bundle paused inside isLocalMode() resumes AFTER rollback/denylist and hits onBundleStaged() directly.
+      pauseLocalModeForDirect = true;
+      const directDenylisted = orch.onBundleStaged("2.0.0");
+      await waitDirectLocalMode;
+      releaseDirectLocalMode(true);
+      await directDenylisted;
+      await orch.waitForStaging();
+
+      // MUST stay rolled_back (NEVER rolled_back -> waiting -> applying) and emit discard hook.
+      expect(orch.state().kind).toBe("rolled_back");
+      expect(restartServices).toHaveBeenCalledTimes(restartsAfterRollback);
+      expect(discarded).toContainEqual({
+        version: "2.0.0",
+        reason: "denylisted",
+      });
+
+      // 2. Commit 3.0.0 cleanly, then hit onBundleStaged("3.0.0") directly -> MUST stay idle and discard.
+      orch.dismissRollbackNotice();
+      healthPasses = true;
+      await store.writeReleaseDescriptor(
+        makeRelease("3.0.0", { backend: "3" }),
+      );
+      await orch.onBundleStaged("3.0.0");
+      expect(await orch.applyStaged({ userInitiated: true })).toBe(true);
+      expect((await store.readCurrent())?.appVersion).toBe("3.0.0");
+      expect(orch.state()).toEqual({ kind: "idle" });
+
+      await orch.onBundleStaged("3.0.0");
+      await orch.waitForStaging();
+      expect(orch.state()).toEqual({ kind: "idle" });
+      expect(discarded).toContainEqual({
+        version: "3.0.0",
+        reason: "not_newer_than_current",
+      });
+
+      // 3. Direct applyStaged() guard: stage 4.0.0 into ready, then denylist 4.0.0 before applyStaged().
+      await store.writeReleaseDescriptor(
+        makeRelease("4.0.0", { backend: "4" }),
+      );
+      await orch.onBundleStaged("4.0.0");
+      await store.addDenylist({
+        appVersion: "4.0.0",
+        failedAt: new Date().toISOString(),
+        stage: "healthcheck",
+        reason: "externally denylisted",
+      });
+      const restartsBeforeBlockedApply = restartServices.mock.calls.length;
+      expect(await orch.applyStaged({ userInitiated: true })).toBe(false);
+      expect(restartServices).toHaveBeenCalledTimes(restartsBeforeBlockedApply);
+      expect(orch.state()).toEqual({ kind: "idle" });
+      expect(discarded).toContainEqual({
+        version: "4.0.0",
+        reason: "denylisted",
+      });
+    } finally {
+      await host.stop("quit");
+    }
+  });
+
+  it("rejects downgrade candidate 2.0.0 queued while 1.0.0 is applying 3.0.0 via both deferred and direct onBundleStaged", async () => {
+    const home = await makeTempDir("linger-orch-no-downgrade-");
+    const store = new BundleStoreModule({ home, target: "darwin-arm64" });
+    const watchdog = new HealthWatchdogModule();
+    const bus = new EventBus();
+
+    let enteredRestart!: () => void;
+    const waitRestart = new Promise<void>((resolve) => {
+      enteredRestart = resolve;
+    });
+    let releaseRestart!: () => void;
+    const restartGate = new Promise<void>((resolve) => {
+      releaseRestart = resolve;
+    });
+
+    const restartedVersions: string[] = [];
+    const discarded: Array<{ version: string; reason: string }> = [];
+    const orch = new ReleaseOrchestratorModule({
+      activeOperations: () => 0,
+      completePauseMs: 0,
+      rollbackPauseMs: 0,
+      restartServices: async (release) => {
+        restartedVersions.push(release.appVersion);
+        if (release.appVersion === "3.0.0") {
+          enteredRestart();
+          await restartGate;
+        }
+      },
+      buildHealthProbes: () => [{ name: "backend", check: async () => true }],
+      onStagedCandidateDiscarded: (version, reason) => {
+        discarded.push({ version, reason });
+      },
+    });
+    const host = new ModuleHost(
+      [
+        {
+          name: "Config",
+          dependsOn: [],
+          start: async () => {},
+          stop: async () => {},
+        },
+        store,
+        watchdog,
+        orch,
+      ],
+      {
+        config: new ConfigStore(path.join(home, "config.json"), {
+          autoInstallUpdatesWhenIdle: false,
+        }),
+        log: noopLog,
+        bus,
+      },
+    );
+    await host.start();
+    try {
+      await store.writeReleaseDescriptor(
+        makeRelease("1.0.0", { backend: "1" }),
+      );
+      await store.beginPending({
+        appVersion: "1.0.0",
+        releaseFile: "releases/1.0.0/release.json",
+        updatedAt: new Date().toISOString(),
+      });
+      await store.commitPending();
+
+      await store.writeReleaseDescriptor(
+        makeRelease("3.0.0", { backend: "3" }),
+      );
+      await orch.onBundleStaged("3.0.0");
+      const applying3 = orch.applyStaged({ userInitiated: true });
+      await waitRestart;
+      expect(orch.applyingVersion()).toBe("3.0.0");
+
+      // Source switch while 3.0.0 is applying queues lower version 2.0.0 into deferred slot.
+      orch.resetPendingUpdates();
+      await store.writeReleaseDescriptor(
+        makeRelease("2.0.0", { backend: "2" }),
+      );
+      await orch.onBundleStaged("2.0.0");
+
+      // 3.0.0 finishes and commits -> deferred 2.0.0 MUST be rejected & discarded (0 downgrade).
+      releaseRestart();
+      expect(await applying3).toBe(true);
+      await orch.waitForStaging();
+
+      expect((await store.readCurrent())?.appVersion).toBe("3.0.0");
+      expect(orch.state()).toEqual({ kind: "idle" });
+      expect(restartedVersions).toEqual(["3.0.0"]);
+      expect(discarded).toContainEqual({
+        version: "2.0.0",
+        reason: "not_newer_than_current",
+      });
+
+      // Direct onBundleStaged("2.0.0") after 3.0.0 committed MUST also reject & discard.
+      discarded.length = 0;
+      await orch.onBundleStaged("2.0.0");
+      await orch.waitForStaging();
+      expect(orch.state()).toEqual({ kind: "idle" });
+      expect(restartedVersions).toEqual(["3.0.0"]);
+      expect(discarded).toEqual([
+        { version: "2.0.0", reason: "not_newer_than_current" },
+      ]);
+    } finally {
+      await host.stop("quit");
+    }
+  });
+
+  it("protects an applying release descriptor from in-place overwrite during healthcheck and after commit", async () => {
+    const home = await makeTempDir("linger-orch-protect-applying-desc-");
+    const store = new BundleStoreModule({ home, target: "darwin-arm64" });
+    const watchdog = new HealthWatchdogModule();
+    const bus = new EventBus();
+
+    let enterHealthProbe!: () => void;
+    const waitHealthProbe = new Promise<void>((resolve) => {
+      enterHealthProbe = resolve;
+    });
+    let releaseHealthProbe!: (healthy: boolean) => void;
+    const healthProbeGate = new Promise<boolean>((resolve) => {
+      releaseHealthProbe = resolve;
+    });
+
+    const orch = new ReleaseOrchestratorModule({
+      activeOperations: () => 0,
+      completePauseMs: 0,
+      rollbackPauseMs: 0,
+      restartServices: async () => {},
+      buildHealthProbes: () => [
+        {
+          name: "backend",
+          check: async () => {
+            enterHealthProbe();
+            return await healthProbeGate;
+          },
+        },
+      ],
+    });
+    const host = new ModuleHost(
+      [
+        {
+          name: "Config",
+          dependsOn: [],
+          start: async () => {},
+          stop: async () => {},
+        },
+        store,
+        watchdog,
+        orch,
+      ],
+      {
+        config: new ConfigStore(path.join(home, "config.json"), {
+          autoInstallUpdatesWhenIdle: false,
+        }),
+        log: noopLog,
+        bus,
+      },
+    );
+    await host.start();
+    try {
+      await store.writeReleaseDescriptor(
+        makeRelease("1.0.0", { backend: "1" }),
+      );
+      await store.beginPending({
+        appVersion: "1.0.0",
+        releaseFile: "releases/1.0.0/release.json",
+        updatedAt: new Date().toISOString(),
+      });
+      await store.commitPending();
+
+      const contentA = makeRelease("2.0.0", { backend: "a" });
+      const contentB = makeRelease("2.0.0", { backend: "b" });
+      await store.writeReleaseDescriptor(contentA);
+      const releasePath = path.join(home, "releases", "2.0.0", "release.json");
+      const rawA = await readFile(releasePath, "utf8");
+
+      await orch.onBundleStaged("2.0.0");
+      const applying = orch.applyStaged({ userInitiated: true });
+      await waitHealthProbe;
+
+      // While 2.0.0 (content A) is healthchecking, overwriting 2.0.0 with content B MUST fail and preserve A byte-for-byte.
+      expect(orch.applyingVersion()).toBe("2.0.0");
+      await expect(
+        store.writeReleaseDescriptor(contentB),
+      ).rejects.toBeInstanceOf(ReleaseDescriptorInUseError);
+      expect(await readFile(releasePath, "utf8")).toBe(rawA);
+
+      releaseHealthProbe(true);
+      expect(await applying).toBe(true);
+      expect(orch.applyingVersion()).toBeUndefined();
+      expect((await store.readCurrent())?.appVersion).toBe("2.0.0");
+
+      // After commit, 2.0.0 is active -> overwriting 2.0.0 with content B STILL fails and preserves A byte-for-byte.
+      await expect(
+        store.writeReleaseDescriptor(contentB),
+      ).rejects.toBeInstanceOf(ReleaseDescriptorInUseError);
+      expect(await readFile(releasePath, "utf8")).toBe(rawA);
     } finally {
       await host.stop("quit");
     }

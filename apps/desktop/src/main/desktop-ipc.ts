@@ -1013,6 +1013,7 @@ export class DesktopIpcModule implements Module {
     let stopped = false;
     let pushUpdateSeq = 0;
     let sourceChangeSeq = 0;
+    let updateCheckSeq = 0;
     let sourceRecheckFailure:
       | Extract<DesktopUpdateState, { kind: "failed" }>
       | undefined;
@@ -1043,9 +1044,11 @@ export class DesktopIpcModule implements Module {
 
     const triggerSourceChangeRecheck = (
       seq: number,
+      checkSeq: number,
       localMode: boolean,
     ): void => {
-      const isCurrent = (): boolean => !stopped && seq === sourceChangeSeq;
+      const isCurrent = (): boolean =>
+        !stopped && seq === sourceChangeSeq && checkSeq === updateCheckSeq;
       if (!isCurrent()) return;
       void checkDesktopUpdates({
         updater,
@@ -1058,7 +1061,7 @@ export class DesktopIpcModule implements Module {
           error: sanitized,
         });
         const current = computeMergedUpdateState(localMode);
-        if (current.kind === "failed") return;
+        if (current.kind !== "idle" && current.kind !== "checking") return;
         const failure: Extract<DesktopUpdateState, { kind: "failed" }> = {
           kind: "failed",
           phase: "check",
@@ -1282,6 +1285,7 @@ export class DesktopIpcModule implements Module {
 
     handle(IPC.updateState, () => mergedUpdateState());
     handle(IPC.updateInstall, async () => {
+      updateCheckSeq += 1;
       sourceRecheckFailure = undefined;
       const localMode = Boolean(await resolveLocalMode());
       await installDesktopUpdate({
@@ -1291,6 +1295,7 @@ export class DesktopIpcModule implements Module {
       });
     });
     handle(IPC.updateInstallNow, async () => {
+      updateCheckSeq += 1;
       sourceRecheckFailure = undefined;
       const localMode = Boolean(await resolveLocalMode());
       await installDesktopUpdate({
@@ -1304,6 +1309,7 @@ export class DesktopIpcModule implements Module {
       cancelWaitingDesktopUpdate({ updater, orchestrator });
     });
     handle(IPC.updateCancelDownload, async () => {
+      updateCheckSeq += 1;
       sourceRecheckFailure = undefined;
       await cancelDownloadingDesktopUpdate({ updater });
     });
@@ -1315,6 +1321,7 @@ export class DesktopIpcModule implements Module {
       });
     });
     handle(IPC.updateDownload, async () => {
+      updateCheckSeq += 1;
       sourceRecheckFailure = undefined;
       const shellState = updater.state();
       const shellWantsDownload =
@@ -1347,6 +1354,7 @@ export class DesktopIpcModule implements Module {
       });
     });
     handle(IPC.updateCheck, async () => {
+      updateCheckSeq += 1;
       sourceRecheckFailure = undefined;
       const localMode = Boolean(await resolveLocalMode());
       await checkDesktopUpdates({
@@ -1366,6 +1374,7 @@ export class DesktopIpcModule implements Module {
         ctx.bus.emit("update.channel_changed", parsed);
       }
       const seq = ++sourceChangeSeq;
+      const checkSeq = ++updateCheckSeq;
       sourceRecheckFailure = undefined;
       resetPendingDesktopUpdates({
         updater,
@@ -1376,7 +1385,7 @@ export class DesktopIpcModule implements Module {
       });
       this.#optionalPacks?.invalidateManifest();
       const localMode = Boolean(await resolveLocalMode());
-      triggerSourceChangeRecheck(seq, localMode);
+      triggerSourceChangeRecheck(seq, checkSeq, localMode);
       return versionInfo();
     });
     handle(IPC.updateSetPreferences, async (patch) => {
@@ -1406,8 +1415,10 @@ export class DesktopIpcModule implements Module {
         before.updateFeedUrl !== updated.updateFeedUrl ||
         before.updateMirrorUrl !== updated.updateMirrorUrl;
       let changeSeq: number | undefined;
+      let changeCheckSeq: number | undefined;
       if (sourceChanged) {
         changeSeq = ++sourceChangeSeq;
+        changeCheckSeq = ++updateCheckSeq;
         sourceRecheckFailure = undefined;
         resetPendingDesktopUpdates({
           updater,
@@ -1433,9 +1444,13 @@ export class DesktopIpcModule implements Module {
         );
         sendToWindow(IPC.settingsEvent, settings());
       }
-      if (sourceChanged && changeSeq !== undefined) {
+      if (
+        sourceChanged &&
+        changeSeq !== undefined &&
+        changeCheckSeq !== undefined
+      ) {
         const localMode = Boolean(await resolveLocalMode());
-        triggerSourceChangeRecheck(changeSeq, localMode);
+        triggerSourceChangeRecheck(changeSeq, changeCheckSeq, localMode);
       }
       return aboutInfo();
     });

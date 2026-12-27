@@ -2978,6 +2978,70 @@ describe("DesktopIpcModule language.get, theme, and mobileCompanion", () => {
 
     await f.host.stop("quit");
   });
+
+  it("ignores a late-failing background source recheck after a newer manual check on the same source reaches ready", async () => {
+    const f = await fixture(
+      {},
+      { withV2Updaters: true, shellVersion: "0.4.0" },
+    );
+    f.setBundleManagesUpdates(true);
+
+    let rejectBackgroundRecheck!: (error: Error) => void;
+    let checkCalls = 0;
+    f.bundleUpdater.check.mockImplementation(async () => {
+      checkCalls += 1;
+      if (checkCalls === 1) {
+        await new Promise<void>((_resolve, reject) => {
+          rejectBackgroundRecheck = reject;
+        });
+        return;
+      }
+      f.setOrchestrator({
+        kind: "ready",
+        version: "0.5.0",
+        diff: {
+          changedModules: ["web"],
+          nodeDepsChanged: false,
+          scope: "web",
+          action: "reload-page",
+          requiresDrain: false,
+        },
+      });
+    });
+
+    // 1. Source change kicks off a background recheck on daily that hangs.
+    await f.invoke(IPC.updateSetPreferences, SERVER, { channel: "daily" });
+    await vi.waitFor(() => expect(checkCalls).toBe(1));
+
+    // 2. Manual check on the SAME source succeeds and transitions update state to ready.
+    await f.invoke(IPC.updateCheck, SERVER);
+    expect(checkCalls).toBe(2);
+    expect(await f.invoke(IPC.updateState, SERVER)).toEqual({
+      kind: "ready",
+      version: "0.5.0",
+      scope: "web",
+      action: "reload-page",
+    });
+
+    // 3. Earlier background recheck now rejects raw -> MUST NOT emit a contradicting `failed` push or overwrite `ready`.
+    f.send.mockClear();
+    rejectBackgroundRecheck(new Error("Late background recheck failure"));
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(f.send).not.toHaveBeenCalledWith(
+      IPC.updateStateEvent,
+      expect.objectContaining({ kind: "failed" }),
+    );
+    expect(await f.invoke(IPC.updateState, SERVER)).toEqual({
+      kind: "ready",
+      version: "0.5.0",
+      scope: "web",
+      action: "reload-page",
+    });
+
+    await f.host.stop("quit");
+  });
 });
 
 describe("DesktopIpcModule iMessage", () => {

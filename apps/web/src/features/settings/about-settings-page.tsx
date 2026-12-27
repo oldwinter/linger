@@ -213,19 +213,28 @@ function canonicalizeHttpUrlForComparison(raw: string): string | null {
   const trimmed = raw.trim();
   const parsed = parseHttpUrl(trimmed);
   if (!parsed) return null;
-  // Preserve exact pathname (including trailing slash), search query, and hash;
-  // only normalize scheme + host case via URL.origin while keeping explicit
-  // root trailing-slash differences distinct.
+  // Preserve exact pathname (including trailing slash), search query (including
+  // a bare `?`), and hash (including a bare `#`); only normalize scheme + host
+  // case via URL.origin while keeping explicit root trailing-slash differences
+  // distinct.
   const withoutOrigin = trimmed.replace(/^[a-z]+:\/\/[^/?#]+/i, "");
   const pathPart =
     parsed.pathname === "/" && !withoutOrigin.startsWith("/")
       ? ""
       : parsed.pathname;
+  const hashIndex = withoutOrigin.indexOf("#");
+  const hasHash = hashIndex >= 0;
+  const beforeHash = hasHash
+    ? withoutOrigin.slice(0, hashIndex)
+    : withoutOrigin;
+  const hasQuery = beforeHash.includes("?");
+  const searchPart = parsed.search || (hasQuery ? "?" : "");
+  const hashPart = parsed.hash || (hasHash ? "#" : "");
   const authPrefix =
     parsed.username || parsed.password
       ? `${parsed.username}:${parsed.password}@`
       : "";
-  return `${authPrefix}${parsed.origin}${pathPart}${parsed.search}${parsed.hash}`;
+  return `${authPrefix}${parsed.origin}${pathPart}${searchPart}${hashPart}`;
 }
 
 function httpUrlsMatch(actual: string, expected: string): boolean {

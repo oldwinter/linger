@@ -154,6 +154,7 @@ export interface BusEvents {
     reason: string,
   ];
   "release.localmodels_failed": [appVersion: string, reason: string];
+  "release.staged_discarded": [appVersion: string, reason: string];
   "web.reload_ready": [appVersion: string];
   "world-radio.state-changed": [state: WorldRadioDesktopState];
   "world-radio.command": [command: WorldRadioCommand];

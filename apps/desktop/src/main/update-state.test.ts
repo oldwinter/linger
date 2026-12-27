@@ -1277,4 +1277,243 @@ describe("update-state merging", () => {
       await host.stop("quit");
     }
   });
+
+  it("clears BundleUpdater staged state and leaves unified update state out of checking when ReleaseOrchestrator discards a candidate", async () => {
+    const home = await mkdtemp(path.join(tmpdir(), "linger-discard-staged-"));
+    const work = await mkdtemp(
+      path.join(tmpdir(), "linger-discard-staged-work-"),
+    );
+    const noopLog = { info: () => {}, warn: () => {}, error: () => {} };
+    const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+    const publicPem = publicKey
+      .export({ type: "spki", format: "pem" })
+      .toString();
+
+    const webDir = path.join(work, "web");
+    const backendDir = path.join(work, "backend");
+    const ndDir = path.join(work, "nd");
+    await mkdir(webDir, { recursive: true });
+    await mkdir(backendDir, { recursive: true });
+    await mkdir(ndDir, { recursive: true });
+    await writeFile(path.join(webDir, "index.html"), "<h1>2.0.0</h1>");
+    await writeFile(path.join(backendDir, "server.js"), "console.log('2.0.0')");
+    await writeFile(path.join(ndDir, "native.node"), "nd");
+
+    const webPack = await packDeterministicTarZst(webDir, work, "web");
+    const backendPack = await packDeterministicTarZst(
+      backendDir,
+      work,
+      "backend",
+    );
+    const ndPack = await packDeterministicTarZst(
+      ndDir,
+      work,
+      "node-native-deps",
+    );
+    const webBytes = await readFile(webPack.filePath);
+    const backendBytes = await readFile(backendPack.filePath);
+    const ndBytes = await readFile(ndPack.filePath);
+
+    const nativeDepsHash = `sha256:${"a".repeat(64)}`;
+    const manifest: AppManifestV3 = {
+      schema: 3,
+      channel: "stable",
+      releaseId: "r-2.0.0",
+      appVersion: "2.0.0",
+      publishedAt: "2026-12-20T00:00:00Z",
+      rollout: { percent: 100 },
+      compat: {
+        minShellVersion: "0.3.0",
+        minNativeDepsHash: nativeDepsHash,
+        runnerGatewayProtocol: 1,
+        dbSchemaEpoch: 892,
+        rollbackSafe: true,
+      },
+      bundles: {
+        web: {
+          arch: "noarch",
+          originAppVersion: "2.0.0",
+          inputHash: webPack.sha256,
+          artifact: {
+            artifactId: `web-${webPack.sha256.slice(0, 12)}`,
+            format: "tar.zst",
+            url: "https://cdn.example.com/linger/bundles/web-2.tar.zst",
+            sha256: webPack.sha256,
+            size: webBytes.length,
+          },
+        },
+        backend: {
+          arch: "per-target",
+          originAppVersion: "2.0.0",
+          inputHash: backendPack.sha256,
+          nativeDepsHash,
+          targets: {
+            "darwin-arm64": {
+              artifactId: `backend-${backendPack.sha256.slice(0, 12)}`,
+              format: "tar.zst",
+              url: "https://cdn.example.com/linger/bundles/backend-2.tar.zst",
+              sha256: backendPack.sha256,
+              size: backendBytes.length,
+            },
+          },
+        },
+        "node-native-deps": {
+          arch: "per-target",
+          originAppVersion: "2.0.0",
+          inputHash: ndPack.sha256,
+          targets: {
+            "darwin-arm64": {
+              artifactId: `nd-${"a".repeat(16)}`,
+              format: "tar.zst",
+              url: "https://cdn.example.com/linger/bundles/nd.tar.zst",
+              sha256: ndPack.sha256,
+              size: ndBytes.length,
+            },
+          },
+        },
+      },
+    };
+    const rawManifest = Buffer.from(JSON.stringify(manifest));
+    const manifestSig = sign(null, rawManifest, privateKey).toString("base64");
+
+    const store = new BundleStoreModule({ home, target: "darwin-arm64" });
+    const watchdog = new HealthWatchdogModule();
+    const bus = new EventBus();
+    const config = new ConfigStore(path.join(home, "config.json"), {
+      updateFeedUrl: "https://cdn.example.com/linger",
+      updateChannel: "stable",
+      autoCheckUpdates: false,
+      autoInstallUpdatesWhenIdle: false,
+      installId: "discard-clears-staged-test",
+    });
+
+    const bundleUpdater = new BundleUpdaterModule({
+      shellVersion: "0.3.0",
+      target: "darwin-arm64",
+      publicKey: publicPem,
+      fetch: async (input) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        if (url.endsWith("app-manifest.json")) {
+          return new Response(new Uint8Array(rawManifest), { status: 200 });
+        }
+        if (url.endsWith("app-manifest.json.sig")) {
+          return new Response(manifestSig, { status: 200 });
+        }
+        if (url.endsWith("web-2.tar.zst")) {
+          return new Response(new Uint8Array(webBytes), { status: 200 });
+        }
+        if (url.endsWith("backend-2.tar.zst")) {
+          return new Response(new Uint8Array(backendBytes), { status: 200 });
+        }
+        return new Response(new Uint8Array(ndBytes), { status: 200 });
+      },
+    });
+    const orchestrator = new ReleaseOrchestratorModule({
+      activeOperations: () => 0,
+      completePauseMs: 0,
+      rollbackPauseMs: 0,
+      restartServices: async () => {},
+      buildHealthProbes: () => [{ name: "backend", check: async () => true }],
+      onStagedCandidateDiscarded: (version) => {
+        bundleUpdater.clearStagedState(version);
+      },
+    });
+    const host = new ModuleHost(
+      [
+        {
+          name: "Config",
+          dependsOn: [],
+          start: async () => {},
+          stop: async () => {},
+        },
+        store,
+        watchdog,
+        bundleUpdater,
+        orchestrator,
+      ],
+      { config, log: noopLog, bus },
+    );
+    await host.start();
+    try {
+      const makeDesc = (appVersion: string, char: string) => ({
+        schema: 1 as const,
+        appVersion,
+        channel: "stable" as const,
+        installedAt: "2026-12-19T00:00:00Z",
+        source: "shell-seed" as const,
+        compat: manifest.compat,
+        modules: {
+          web: {
+            artifactId: `web-${char.repeat(12)}`,
+            originAppVersion: appVersion,
+            sha256: char.repeat(64),
+            path: `store/web/web-${char.repeat(12)}`,
+          },
+          backend: {
+            artifactId: `backend-${char.repeat(12)}`,
+            originAppVersion: appVersion,
+            sha256: char.repeat(64),
+            path: `store/backend/backend-${char.repeat(12)}`,
+          },
+        },
+        infra: {
+          node: "infra/node",
+          postgres: "infra/postgres",
+          voiceTools: "infra/voice-tools",
+          nodeDeps: `infra/node-deps/nd-${"a".repeat(16)}`,
+        },
+      });
+
+      await store.writeReleaseDescriptor(makeDesc("1.0.0", "1"));
+      await store.beginPending({
+        appVersion: "1.0.0",
+        releaseFile: "releases/1.0.0/release.json",
+        updatedAt: new Date().toISOString(),
+      });
+      await store.commitPending();
+
+      // Stage 2.0.0 normally so BundleUpdater is in `staged` and ReleaseOrchestrator is in `ready`.
+      await bundleUpdater.check();
+      await orchestrator.waitForStaging();
+      expect(bundleUpdater.state()).toMatchObject({
+        kind: "staged",
+        version: "2.0.0",
+      });
+      expect(orchestrator.state()).toMatchObject({
+        kind: "ready",
+        version: "2.0.0",
+      });
+
+      // Now denylist 2.0.0 and invoke applyStaged() -> ReleaseOrchestrator discards 2.0.0,
+      // BundleUpdater MUST leave `staged` -> `idle`, and merged update-state MUST be `idle` (NOT stuck on `checking`).
+      await store.addDenylist({
+        appVersion: "2.0.0",
+        failedAt: new Date().toISOString(),
+        stage: "healthcheck",
+        reason: "denylisted candidate",
+      });
+      expect(await orchestrator.applyStaged({ userInitiated: true })).toBe(
+        false,
+      );
+      expect(orchestrator.state()).toEqual({ kind: "idle" });
+      expect(bundleUpdater.state()).toEqual({ kind: "idle" });
+      expect(
+        mergeDesktopUpdateState({
+          shellState: shellUpdateView({ kind: "idle" }),
+          orchestratorState: orchestrator.state(),
+          bundleState: bundleUpdater.state(),
+          hasCustomV2Feed: false,
+        }),
+      ).toEqual({ kind: "idle" });
+    } finally {
+      await host.stop("quit");
+      await rm(home, { recursive: true, force: true });
+      await rm(work, { recursive: true, force: true });
+    }
+  });
 });
