@@ -1,0 +1,1250 @@
+package edgemodel_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/oldwinter/linger/mobile/internal/config"
+	"github.com/oldwinter/linger/mobile/internal/edgemodel"
+)
+
+const mb = int64(1024 * 1024)
+
+type dynamicTelemetry struct {
+	mu  sync.RWMutex
+	tel edgemodel.DeviceTelemetry
+	cb  func()
+}
+
+func (d *dynamicTelemetry) Set(tel edgemodel.DeviceTelemetry) {
+	d.mu.Lock()
+	d.tel = tel
+	d.mu.Unlock()
+}
+
+func (d *dynamicTelemetry) ReadTelemetry() edgemodel.DeviceTelemetry {
+	d.mu.RLock()
+	tel := d.tel
+	cb := d.cb
+	d.mu.RUnlock()
+	if cb != nil {
+		cb()
+	}
+	return tel
+}
+
+type lifecycleTestBridge struct {
+	kind       edgemodel.BackendKind
+	details    []edgemodel.BridgeModelInfo
+	loadFn     func(ctx context.Context, id edgemodel.ModelID) error
+	unloadFn   func(ctx context.Context, id edgemodel.ModelID) error
+	generateFn func(ctx context.Context, req edgemodel.TextRequest) (edgemodel.TextResponse, error)
+	embedFn    func(ctx context.Context, texts []string) ([][]float32, error)
+
+	mu            sync.Mutex
+	activeLoads   map[edgemodel.ModelID]int
+	loadedModels  map[edgemodel.ModelID]bool
+	unloadCalls   int
+	peakActiveMB  int64
+	budgetBreach  int64
+	memoryMBByID  map[edgemodel.ModelID]int64
+	capMB         int64
+	loadCallCount atomic.Int64
+}
+
+func newLifecycleTestBridge(capMB int64, details []edgemodel.BridgeModelInfo) *lifecycleTestBridge {
+	mem := make(map[edgemodel.ModelID]int64, len(details))
+	for _, d := range details {
+		mem[edgemodel.ModelID(d.ID)] = int64(d.MemoryMB)
+	}
+	return &lifecycleTestBridge{
+		kind:         edgemodel.BackendLlamaCpp,
+		details:      details,
+		activeLoads:  make(map[edgemodel.ModelID]int),
+		loadedModels: make(map[edgemodel.ModelID]bool),
+		memoryMBByID: mem,
+		capMB:        capMB,
+	}
+}
+
+func (b *lifecycleTestBridge) Name() edgemodel.BackendKind { return b.kind }
+
+func (b *lifecycleTestBridge) Probe(_ context.Context) (edgemodel.ProbeResult, error) {
+	ids := make([]string, 0, len(b.details))
+	for _, d := range b.details {
+		ids = append(ids, d.ID)
+	}
+	return edgemodel.ProbeResult{
+		Reachable:    true,
+		Backend:      b.kind,
+		Models:       ids,
+		ModelDetails: append([]edgemodel.BridgeModelInfo(nil), b.details...),
+	}, nil
+}
+
+func (b *lifecycleTestBridge) recordOccupancyLocked() {
+	seen := make(map[edgemodel.ModelID]bool)
+	var totalMB int64
+	for id, loaded := range b.loadedModels {
+		if loaded {
+			seen[id] = true
+			totalMB += b.memoryMBByID[id]
+		}
+	}
+	for id, n := range b.activeLoads {
+		if n > 0 && !seen[id] {
+			seen[id] = true
+			totalMB += b.memoryMBByID[id]
+		}
+	}
+	if totalMB > b.peakActiveMB {
+		b.peakActiveMB = totalMB
+	}
+	if b.capMB > 0 && totalMB > b.capMB {
+		b.budgetBreach++
+	}
+}
+
+func (b *lifecycleTestBridge) LoadModel(ctx context.Context, id edgemodel.ModelID) error {
+	b.loadCallCount.Add(1)
+	b.mu.Lock()
+	b.activeLoads[id]++
+	b.recordOccupancyLocked()
+	b.mu.Unlock()
+
+	var err error
+	defer func() {
+		b.mu.Lock()
+		b.activeLoads[id]--
+		if b.activeLoads[id] <= 0 {
+			delete(b.activeLoads, id)
+		}
+		if err == nil {
+			b.loadedModels[id] = true
+			b.recordOccupancyLocked()
+		}
+		b.mu.Unlock()
+	}()
+
+	if b.loadFn != nil {
+		err = b.loadFn(ctx, id)
+	}
+	return err
+}
+
+func (b *lifecycleTestBridge) UnloadModel(ctx context.Context, id edgemodel.ModelID) error {
+	b.mu.Lock()
+	b.unloadCalls++
+	delete(b.loadedModels, id)
+	b.mu.Unlock()
+	if b.unloadFn != nil {
+		return b.unloadFn(ctx, id)
+	}
+	return nil
+}
+
+func (b *lifecycleTestBridge) GenerateText(ctx context.Context, req edgemodel.TextRequest) (edgemodel.TextResponse, error) {
+	if b.generateFn != nil {
+		return b.generateFn(ctx, req)
+	}
+	return edgemodel.TextResponse{Text: `{"title":"OK","cleaned_text":"ok"}`, Backend: b.kind}, nil
+}
+
+func (b *lifecycleTestBridge) Embed(ctx context.Context, texts []string) ([][]float32, error) {
+	if b.embedFn != nil {
+		return b.embedFn(ctx, texts)
+	}
+	out := make([][]float32, len(texts))
+	for i := range out {
+		out[i] = []float32{1, 0, 0, 0}
+	}
+	return out, nil
+}
+
+func findProfile(t *testing.T, models []edgemodel.ModelProfile, id edgemodel.ModelID) edgemodel.ModelProfile {
+	t.Helper()
+	for _, m := range models {
+		if m.ID == id {
+			return m
+		}
+	}
+	t.Fatalf("model %q missing from status", id)
+	return edgemodel.ModelProfile{}
+}
+
+func TestTypedGuardrailErrorsIdempotentReloadAndUnloadRecovery(t *testing.T) {
+	t.Parallel()
+	bridge := newLifecycleTestBridge(1000, []edgemodel.BridgeModelInfo{
+		{ID: string(edgemodel.ModelTinyText05B), MemoryMB: 600, Status: edgemodel.ModelStateReady},
+		{ID: string(edgemodel.ModelEdgeChat15B), MemoryMB: 600, Status: edgemodel.ModelStateReady},
+	})
+
+	tel := &dynamicTelemetry{tel: edgemodel.DeviceTelemetry{
+		BatteryPercent:    90,
+		AvailableMemoryMB: 4096,
+		Thermal:           edgemodel.ThermalNominal,
+	}}
+	em := edgemodel.New(config.EdgeAIPreferences{
+		Enabled:           true,
+		Backend:           "auto",
+		MaxMemoryMB:       1000,
+		MinBatteryPercent: 20,
+		ThermalGuard:      "balanced",
+	})
+	em.SetTelemetryProvider(tel)
+	em.SetBridgeEngine(bridge)
+	_ = em.ProbeBridge(context.Background())
+
+	// Unknown model returns typed ErrUnknownModel.
+	if err := em.LoadModel("non-existent-model"); !errors.Is(err, edgemodel.ErrUnknownModel) {
+		t.Fatalf("expected ErrUnknownModel, got %v", err)
+	}
+	if err := em.UnloadModel("non-existent-model"); !errors.Is(err, edgemodel.ErrUnknownModel) {
+		t.Fatalf("expected ErrUnknownModel on unload, got %v", err)
+	}
+
+	// Single model within 1000 MB cap succeeds.
+	if err := em.LoadModel(edgemodel.ModelTinyText05B); err != nil {
+		t.Fatalf("LoadModel(tiny): %v", err)
+	}
+	if got := em.ResidentMemoryBytes(); got != 600*mb {
+		t.Fatalf("ResidentMemoryBytes() = %d, want %d", got, 600*mb)
+	}
+	if got := em.ReservedMemoryBytes(); got != 0 {
+		t.Fatalf("ReservedMemoryBytes() = %d, want 0", got)
+	}
+
+	// Idempotent reload does not double-count memory or re-invoke bridge loader.
+	beforeCalls := bridge.loadCallCount.Load()
+	if err := em.LoadModel(edgemodel.ModelTinyText05B); err != nil {
+		t.Fatalf("idempotent reload failed: %v", err)
+	}
+	if bridge.loadCallCount.Load() != beforeCalls {
+		t.Fatalf("idempotent reload triggered extra bridge load call")
+	}
+
+	// Second 600 MB model exceeds cumulative 1000 MB cap with typed GuardrailError.
+	err := em.LoadModel(edgemodel.ModelEdgeChat15B)
+	if !errors.Is(err, edgemodel.ErrGuardrailBlocked) || !errors.Is(err, edgemodel.ErrMemoryBudgetExceeded) {
+		t.Fatalf("expected ErrGuardrailBlocked + ErrMemoryBudgetExceeded, got %v", err)
+	}
+	var gErr *edgemodel.GuardrailError
+	if !errors.As(err, &gErr) || gErr.ModelID != edgemodel.ModelEdgeChat15B || gErr.ReasonCode != "memory_budget_exceeded" || gErr.RequestedBytes != 1200*mb || gErr.MaxAllowedBytes != 1000*mb {
+		t.Fatalf("unexpected GuardrailError details: %+v", gErr)
+	}
+
+	// Rejected model reports ModelStatePaused while budget is tight, then recovers to Ready
+	// automatically once UnloadModel frees the first model's budget.
+	if p := findProfile(t, em.Status().Models, edgemodel.ModelEdgeChat15B); p.State != edgemodel.ModelStatePaused {
+		t.Fatalf("expected rejected 1.5B model paused while blocked, got %s", p.State)
+	}
+	if err := em.UnloadModel(edgemodel.ModelTinyText05B); err != nil {
+		t.Fatalf("UnloadModel(tiny): %v", err)
+	}
+	if got := em.ResidentMemoryBytes(); got != 0 {
+		t.Fatalf("ResidentMemoryBytes() after unload = %d, want 0", got)
+	}
+	if p := findProfile(t, em.Status().Models, edgemodel.ModelEdgeChat15B); p.State != edgemodel.ModelStateReady {
+		t.Fatalf("expected 1.5B model to recover from paused to ready after unload freed budget, got %s", p.State)
+	}
+
+	// Loading second model now succeeds.
+	if err := em.LoadModel(edgemodel.ModelEdgeChat15B); err != nil {
+		t.Fatalf("LoadModel(1.5B) after unload: %v", err)
+	}
+	if got := em.ResidentMemoryBytes(); got != 600*mb {
+		t.Fatalf("ResidentMemoryBytes() = %d, want %d", got, 600*mb)
+	}
+
+	// UnloadAll and Close leave zero resident and zero reserved bytes.
+	if err := em.UnloadAll(); err != nil {
+		t.Fatalf("UnloadAll: %v", err)
+	}
+	if em.ResidentMemoryBytes() != 0 || em.ReservedMemoryBytes() != 0 {
+		t.Fatalf("expected 0 resident & reserved after UnloadAll, got res=%d rsv=%d", em.ResidentMemoryBytes(), em.ReservedMemoryBytes())
+	}
+	if err := em.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := em.Close(); err != nil {
+		t.Fatalf("idempotent second Close: %v", err)
+	}
+}
+
+func TestConcurrentAsyncLoadModelAtomicReservationNeverExceedsCapOrLeaks(t *testing.T) {
+	t.Parallel()
+	const capMB = int64(1000)
+
+	t.Run("ParallelLoadsUnderTightCapHaveZeroBudgetBreaches", func(t *testing.T) {
+		t.Parallel()
+		for iter := 0; iter < 5; iter++ {
+			bridge := newLifecycleTestBridge(capMB, []edgemodel.BridgeModelInfo{
+				{ID: string(edgemodel.ModelTinyText05B), MemoryMB: 600, Status: edgemodel.ModelStateReady},
+				{ID: string(edgemodel.ModelEdgeChat15B), MemoryMB: 600, Status: edgemodel.ModelStateReady},
+				{ID: string(edgemodel.ModelEmbedMultilingual), MemoryMB: 500, Status: edgemodel.ModelStateReady},
+				{ID: string(edgemodel.ModelASRWhisperTiny), MemoryMB: 500, Status: edgemodel.ModelStateReady},
+			})
+			bridge.loadFn = func(ctx context.Context, _ edgemodel.ModelID) error {
+				select {
+				case <-time.After(15 * time.Millisecond):
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+
+			em := edgemodel.New(config.EdgeAIPreferences{
+				Enabled:           true,
+				Backend:           "auto",
+				MaxMemoryMB:       int(capMB),
+				MinBatteryPercent: 20,
+				ThermalGuard:      "balanced",
+			})
+			em.SetTelemetryProvider(&dynamicTelemetry{tel: edgemodel.DeviceTelemetry{
+				BatteryPercent:    95,
+				AvailableMemoryMB: 4096,
+				Thermal:           edgemodel.ThermalNominal,
+			}})
+			em.SetBridgeEngine(bridge)
+			_ = em.ProbeBridge(context.Background())
+
+			models := []edgemodel.ModelID{
+				edgemodel.ModelTinyText05B,
+				edgemodel.ModelEdgeChat15B,
+				edgemodel.ModelEmbedMultilingual,
+				edgemodel.ModelASRWhisperTiny,
+			}
+
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			var budgetBreaches atomic.Int64
+			for _, id := range models {
+				for rep := 0; rep < 2; rep++ {
+					wg.Add(1)
+					go func(mid edgemodel.ModelID) {
+						defer wg.Done()
+						<-start
+						_ = em.LoadModelContext(context.Background(), mid)
+						total := em.ResidentMemoryBytes() + em.ReservedMemoryBytes()
+						// Deduplicated resident+reserved is checked separately below; also check status budget.
+						_ = total
+						if em.ResidentMemoryBytes() > capMB*mb {
+							budgetBreaches.Add(1)
+						}
+					}(id)
+				}
+			}
+			close(start)
+			wg.Wait()
+
+			bridge.mu.Lock()
+			breaches := bridge.budgetBreach
+			peak := bridge.peakActiveMB
+			bridge.mu.Unlock()
+			if breaches != 0 || budgetBreaches.Load() != 0 {
+				t.Fatalf("iter %d: cumulative budget breached (bridgeBreaches=%d residentBreaches=%d peakMB=%d capMB=%d)",
+					iter, breaches, budgetBreaches.Load(), peak, capMB)
+			}
+			if peak > capMB {
+				t.Fatalf("iter %d: peak active memory %d MB exceeded cap %d MB", iter, peak, capMB)
+			}
+			if got := em.ReservedMemoryBytes(); got != 0 {
+				t.Fatalf("iter %d: leaked %d reserved bytes after concurrent loads", iter, got)
+			}
+			if got := em.ResidentMemoryBytes(); got > capMB*mb {
+				t.Fatalf("iter %d: final resident bytes %d exceeded cap %d", iter, got, capMB*mb)
+			}
+		}
+	})
+
+	t.Run("FailedCancelledAndPanickingLoadsReleaseReservationWithZeroLeak", func(t *testing.T) {
+		t.Parallel()
+		started := make(chan struct{})
+		release := make(chan struct{})
+		var mode atomic.Int32 // 1=error, 2=cancel, 3=panic
+
+		bridge := newLifecycleTestBridge(capMB, []edgemodel.BridgeModelInfo{
+			{ID: string(edgemodel.ModelTinyText05B), MemoryMB: 600, Status: edgemodel.ModelStateReady},
+			{ID: string(edgemodel.ModelEdgeChat15B), MemoryMB: 600, Status: edgemodel.ModelStateReady},
+		})
+		bridge.loadFn = func(ctx context.Context, id edgemodel.ModelID) error {
+			if id != edgemodel.ModelTinyText05B {
+				return nil
+			}
+			switch mode.Load() {
+			case 1:
+				close(started)
+				<-release
+				return errors.New("simulated weight load failure")
+			case 2:
+				<-ctx.Done()
+				return ctx.Err()
+			case 3:
+				panic("simulated native loader panic")
+			default:
+				return nil
+			}
+		}
+
+		em := edgemodel.New(config.EdgeAIPreferences{
+			Enabled:           true,
+			Backend:           "auto",
+			MaxMemoryMB:       int(capMB),
+			MinBatteryPercent: 20,
+			ThermalGuard:      "balanced",
+		})
+		em.SetTelemetryProvider(&dynamicTelemetry{tel: edgemodel.DeviceTelemetry{
+			BatteryPercent:    95,
+			AvailableMemoryMB: 4096,
+			Thermal:           edgemodel.ThermalNominal,
+		}})
+		em.SetBridgeEngine(bridge)
+		_ = em.ProbeBridge(context.Background())
+
+		// 1. In-flight reservation blocks a second 600 MB model while active, then releases on failure.
+		mode.Store(1)
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- em.LoadModelContext(context.Background(), edgemodel.ModelTinyText05B)
+		}()
+		<-started
+
+		if got := em.ReservedMemoryBytes(); got != 600*mb {
+			t.Fatalf("expected 600 MB reserved while load is in flight, got %d", got)
+		}
+		if err := em.LoadModel(edgemodel.ModelEdgeChat15B); !errors.Is(err, edgemodel.ErrMemoryBudgetExceeded) {
+			t.Fatalf("expected second 600 MB load blocked by in-flight reservation, got %v", err)
+		}
+
+		close(release)
+		if err := <-errCh; err == nil {
+			t.Fatal("expected simulated load failure")
+		}
+		if got := em.ReservedMemoryBytes(); got != 0 {
+			t.Fatalf("expected 0 reserved bytes after failed load, got %d", got)
+		}
+
+		// 2. Cancelled context releases reservation with 0 leak.
+		mode.Store(2)
+		cancelCtx, cancel := context.WithCancel(context.Background())
+		go func() {
+			time.Sleep(15 * time.Millisecond)
+			cancel()
+		}()
+		if err := em.LoadModelContext(cancelCtx, edgemodel.ModelTinyText05B); !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		if got := em.ReservedMemoryBytes(); got != 0 {
+			t.Fatalf("expected 0 reserved bytes after cancelled load, got %d", got)
+		}
+
+		// 3. Panicking loader still releases reservation via defer.
+		mode.Store(3)
+		panicked := false
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					panicked = true
+				}
+			}()
+			_ = em.LoadModelContext(context.Background(), edgemodel.ModelTinyText05B)
+		}()
+		if !panicked {
+			t.Fatal("expected simulated panic to propagate")
+		}
+		if got := em.ReservedMemoryBytes(); got != 0 {
+			t.Fatalf("expected 0 reserved bytes after panicking load, got %d", got)
+		}
+
+		// After all failed/cancelled/panicking loads, 1.5B fits cleanly and succeeds.
+		mode.Store(0)
+		if err := em.LoadModel(edgemodel.ModelEdgeChat15B); err != nil {
+			t.Fatalf("expected LoadModel(1.5B) to succeed with 0 leaked budget, got %v", err)
+		}
+	})
+
+	t.Run("ConcurrentUnloadCancelsStaleInFlightLoadCommit", func(t *testing.T) {
+		t.Parallel()
+		started := make(chan struct{})
+		release := make(chan struct{})
+		bridge := newLifecycleTestBridge(capMB, []edgemodel.BridgeModelInfo{
+			{ID: string(edgemodel.ModelTinyText05B), MemoryMB: 600, Status: edgemodel.ModelStateReady},
+		})
+		bridge.loadFn = func(_ context.Context, _ edgemodel.ModelID) error {
+			close(started)
+			<-release
+			return nil
+		}
+
+		em := edgemodel.New(config.EdgeAIPreferences{
+			Enabled:           true,
+			Backend:           "auto",
+			MaxMemoryMB:       int(capMB),
+			MinBatteryPercent: 20,
+			ThermalGuard:      "balanced",
+		})
+		em.SetTelemetryProvider(&dynamicTelemetry{tel: edgemodel.DeviceTelemetry{
+			BatteryPercent:    95,
+			AvailableMemoryMB: 4096,
+			Thermal:           edgemodel.ThermalNominal,
+		}})
+		em.SetBridgeEngine(bridge)
+		_ = em.ProbeBridge(context.Background())
+
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- em.LoadModelContext(context.Background(), edgemodel.ModelTinyText05B)
+		}()
+		<-started
+
+		// UnloadModel races while LoadModelContext is still warming weights.
+		if err := em.UnloadModel(edgemodel.ModelTinyText05B); err != nil {
+			t.Fatalf("UnloadModel: %v", err)
+		}
+		close(release)
+
+		if err := <-errCh; !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected superseded load to fail with context.Canceled, got %v", err)
+		}
+		if p := findProfile(t, em.Status().Models, edgemodel.ModelTinyText05B); p.State != edgemodel.ModelStateReady {
+			t.Fatalf("expected unloaded model to stay ready, got %s", p.State)
+		}
+		if em.ResidentMemoryBytes() != 0 || em.ReservedMemoryBytes() != 0 {
+			t.Fatalf("expected 0 resident and reserved bytes, got res=%d rsv=%d", em.ResidentMemoryBytes(), em.ReservedMemoryBytes())
+		}
+	})
+
+	t.Run("ConcurrentBridgeInferenceCallsRespectInFlightReservationCap", func(t *testing.T) {
+		t.Parallel()
+		firstEntered := make(chan struct{})
+		releaseFirst := make(chan struct{})
+		var activeModels atomic.Int32
+		var maxConcurrentDistinct atomic.Int32
+
+		bridge := newLifecycleTestBridge(capMB, []edgemodel.BridgeModelInfo{
+			{ID: string(edgemodel.ModelTinyText05B), MemoryMB: 600, Status: edgemodel.ModelStateReady},
+			{ID: string(edgemodel.ModelEdgeChat15B), MemoryMB: 600, Status: edgemodel.ModelStateReady},
+		})
+		bridge.generateFn = func(ctx context.Context, req edgemodel.TextRequest) (edgemodel.TextResponse, error) {
+			cur := activeModels.Add(1)
+			for {
+				prev := maxConcurrentDistinct.Load()
+				if cur <= prev || maxConcurrentDistinct.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			defer activeModels.Add(-1)
+
+			if req.Model == edgemodel.ModelTinyText05B {
+				close(firstEntered)
+				select {
+				case <-releaseFirst:
+				case <-ctx.Done():
+					return edgemodel.TextResponse{}, ctx.Err()
+				}
+				return edgemodel.TextResponse{
+					Text:    `{"title":"Bridge Note","cleaned_text":"Done.","tags":["work"],"todos":["Ship"]}`,
+					Backend: edgemodel.BackendLlamaCpp,
+				}, nil
+			}
+			return edgemodel.TextResponse{
+				Text:    "Bridge emergency answer [1].",
+				Backend: edgemodel.BackendLlamaCpp,
+			}, nil
+		}
+
+		em := edgemodel.New(config.EdgeAIPreferences{
+			Enabled:           true,
+			Backend:           "auto",
+			MaxMemoryMB:       int(capMB),
+			MinBatteryPercent: 20,
+			ThermalGuard:      "balanced",
+		})
+		em.SetTelemetryProvider(&dynamicTelemetry{tel: edgemodel.DeviceTelemetry{
+			BatteryPercent:    95,
+			AvailableMemoryMB: 4096,
+			Thermal:           edgemodel.ThermalNominal,
+		}})
+		em.SetBridgeEngine(bridge)
+		_ = em.ProbeBridge(context.Background())
+
+		noteCh := make(chan edgemodel.StructuredPocketNote, 1)
+		go func() {
+			note, _ := em.StructurePocketNote(context.Background(), "um ship release checklist")
+			noteCh <- note
+		}()
+		<-firstEntered
+
+		// While TinyText05B (600 MB) is executing on the bridge, AnswerOfflineEmergency
+		// (EdgeChat15B, 600 MB) would push cumulative to 1200 MB > 1000 MB, so it must
+		// degrade cleanly to BackendBuiltin instead of concurrently invoking the bridge.
+		ans, err := em.AnswerOfflineEmergency(context.Background(), "When is release?", []edgemodel.GroundingItem{
+			{SourceType: "memory", SourceID: "m1", Title: "Release", Snippet: "Ship Friday"},
+		})
+		if err != nil {
+			t.Fatalf("AnswerOfflineEmergency: %v", err)
+		}
+		if ans.Backend != edgemodel.BackendBuiltin {
+			t.Fatalf("expected concurrent 1.5B inference to fall back to builtin under 1000 MB cap, got %s", ans.Backend)
+		}
+		if maxConcurrentDistinct.Load() > 1 {
+			t.Fatalf("expected at most 1 600 MB model active on bridge at once, got %d", maxConcurrentDistinct.Load())
+		}
+
+		close(releaseFirst)
+		note := <-noteCh
+		if note.Backend != edgemodel.BackendLlamaCpp {
+			t.Fatalf("expected first inference to complete on bridge, got %s", note.Backend)
+		}
+		if got := em.ReservedMemoryBytes(); got != 0 {
+			t.Fatalf("expected 0 reserved bytes after inference completes, got %d", got)
+		}
+	})
+}
+
+func TestModelStatePausedReachabilityGuardrailsAndCleanRecovery(t *testing.T) {
+	t.Parallel()
+
+	t.Run("BuiltinModeThermalAndBatteryPauseAndRecover", func(t *testing.T) {
+		t.Parallel()
+		tel := &dynamicTelemetry{tel: edgemodel.DeviceTelemetry{
+			BatteryPercent:    85,
+			Charging:          false,
+			AvailableMemoryMB: 2048,
+			Thermal:           edgemodel.ThermalNominal,
+		}}
+		em := edgemodel.New(config.EdgeAIPreferences{
+			Enabled:           true,
+			Backend:           "builtin",
+			MaxMemoryMB:       1024,
+			MinBatteryPercent: 20,
+			ThermalGuard:      "balanced",
+		})
+		em.SetTelemetryProvider(tel)
+
+		if err := em.LoadModel(edgemodel.ModelTinyText05B); err != nil {
+			t.Fatalf("LoadModel(tiny): %v", err)
+		}
+		if p := findProfile(t, em.Status().Models, edgemodel.ModelTinyText05B); p.State != edgemodel.ModelStateLoaded {
+			t.Fatalf("expected loaded before thermal spike, got %s", p.State)
+		}
+
+		// Thermal spike pauses all loaded models in Status() even in builtin-only mode.
+		tel.Set(edgemodel.DeviceTelemetry{
+			BatteryPercent:    85,
+			AvailableMemoryMB: 2048,
+			Thermal:           edgemodel.ThermalSerious,
+		})
+		st := em.Status()
+		if !st.Budget.Degraded || st.Budget.ReasonCode != "thermal_throttle" {
+			t.Fatalf("expected thermal_throttle budget, got %+v", st.Budget)
+		}
+		if p := findProfile(t, st.Models, edgemodel.ModelTinyText05B); p.State != edgemodel.ModelStatePaused {
+			t.Fatalf("expected ModelTinyText05B paused under thermal throttle, got %s", p.State)
+		}
+		if p := findProfile(t, st.Models, edgemodel.ModelEmbedMultilingual); p.State != edgemodel.ModelStatePaused {
+			t.Fatalf("expected default-loaded ModelEmbedMultilingual paused under thermal throttle, got %s", p.State)
+		}
+
+		// Attempting to load another model while paused fails with typed ErrThermalThrottled.
+		if err := em.LoadModel(edgemodel.ModelASRWhisperTiny); !errors.Is(err, edgemodel.ErrThermalThrottled) {
+			t.Fatalf("expected ErrThermalThrottled, got %v", err)
+		}
+		if p := findProfile(t, em.Status().Models, edgemodel.ModelASRWhisperTiny); p.State != edgemodel.ModelStatePaused {
+			t.Fatalf("expected blocked load target paused while thermal throttled, got %s", p.State)
+		}
+
+		// Thermal clears -> previously loaded models recover to Loaded; blocked target recovers to Ready.
+		tel.Set(edgemodel.DeviceTelemetry{
+			BatteryPercent:    85,
+			AvailableMemoryMB: 2048,
+			Thermal:           edgemodel.ThermalNominal,
+		})
+		st = em.Status()
+		if st.Budget.Degraded || !st.Budget.Allowed {
+			t.Fatalf("expected healthy budget after thermal recovery, got %+v", st.Budget)
+		}
+		if p := findProfile(t, st.Models, edgemodel.ModelTinyText05B); p.State != edgemodel.ModelStateLoaded {
+			t.Fatalf("expected ModelTinyText05B recovered to loaded, got %s", p.State)
+		}
+		if p := findProfile(t, st.Models, edgemodel.ModelASRWhisperTiny); p.State != edgemodel.ModelStateReady {
+			t.Fatalf("expected ModelASRWhisperTiny recovered to ready, got %s", p.State)
+		}
+
+		// Low battery unplugged pauses loaded models; plugging in recovers immediately.
+		tel.Set(edgemodel.DeviceTelemetry{
+			BatteryPercent:    10,
+			Charging:          false,
+			AvailableMemoryMB: 2048,
+			Thermal:           edgemodel.ThermalNominal,
+		})
+		if p := findProfile(t, em.Status().Models, edgemodel.ModelTinyText05B); p.State != edgemodel.ModelStatePaused {
+			t.Fatalf("expected paused under low battery, got %s", p.State)
+		}
+		if err := em.LoadModel(edgemodel.ModelASRWhisperTiny); !errors.Is(err, edgemodel.ErrLowBattery) {
+			t.Fatalf("expected ErrLowBattery, got %v", err)
+		}
+		tel.Set(edgemodel.DeviceTelemetry{
+			BatteryPercent:    10,
+			Charging:          true,
+			AvailableMemoryMB: 2048,
+			Thermal:           edgemodel.ThermalNominal,
+		})
+		if p := findProfile(t, em.Status().Models, edgemodel.ModelTinyText05B); p.State != edgemodel.ModelStateLoaded {
+			t.Fatalf("expected recovered to loaded when charging, got %s", p.State)
+		}
+	})
+
+	t.Run("BlockedReloadOfAlreadyLoadedModelPreservesResidentAccounting", func(t *testing.T) {
+		t.Parallel()
+		bridge := newLifecycleTestBridge(1000, []edgemodel.BridgeModelInfo{
+			{ID: string(edgemodel.ModelTinyText05B), MemoryMB: 600, Status: edgemodel.ModelStateReady},
+			{ID: string(edgemodel.ModelEdgeChat15B), MemoryMB: 600, Status: edgemodel.ModelStateReady},
+		})
+		tel := &dynamicTelemetry{tel: edgemodel.DeviceTelemetry{
+			BatteryPercent:    90,
+			AvailableMemoryMB: 4096,
+			Thermal:           edgemodel.ThermalNominal,
+		}}
+		em := edgemodel.New(config.EdgeAIPreferences{
+			Enabled:           true,
+			Backend:           "auto",
+			MaxMemoryMB:       1000,
+			MinBatteryPercent: 20,
+			ThermalGuard:      "balanced",
+		})
+		em.SetTelemetryProvider(tel)
+		em.SetBridgeEngine(bridge)
+		_ = em.ProbeBridge(context.Background())
+
+		if err := em.LoadModel(edgemodel.ModelTinyText05B); err != nil {
+			t.Fatalf("LoadModel(tiny): %v", err)
+		}
+
+		// Thermal spike + retry LoadModel(tiny) must NOT drop tiny's 600 MB residency.
+		tel.Set(edgemodel.DeviceTelemetry{
+			BatteryPercent:    90,
+			AvailableMemoryMB: 4096,
+			Thermal:           edgemodel.ThermalSerious,
+		})
+		if err := em.LoadModel(edgemodel.ModelTinyText05B); !errors.Is(err, edgemodel.ErrThermalThrottled) {
+			t.Fatalf("expected ErrThermalThrottled on reload while throttled, got %v", err)
+		}
+		if got := em.ResidentMemoryBytes(); got != 600*mb {
+			t.Fatalf("blocked reload leaked resident memory: got %d, want %d", got, 600*mb)
+		}
+		if p := findProfile(t, em.Status().Models, edgemodel.ModelTinyText05B); p.State != edgemodel.ModelStatePaused {
+			t.Fatalf("expected ModelTinyText05B paused while throttled, got %s", p.State)
+		}
+
+		// Thermal recovers: tiny returns to Loaded, and 1.5B is still rejected because tiny's 600 MB is intact.
+		tel.Set(edgemodel.DeviceTelemetry{
+			BatteryPercent:    90,
+			AvailableMemoryMB: 4096,
+			Thermal:           edgemodel.ThermalNominal,
+		})
+		if p := findProfile(t, em.Status().Models, edgemodel.ModelTinyText05B); p.State != edgemodel.ModelStateLoaded {
+			t.Fatalf("expected ModelTinyText05B recovered to loaded, got %s", p.State)
+		}
+		if err := em.LoadModel(edgemodel.ModelEdgeChat15B); !errors.Is(err, edgemodel.ErrMemoryBudgetExceeded) {
+			t.Fatalf("expected 1.5B rejected because tiny 600 MB remained resident, got %v", err)
+		}
+	})
+
+	t.Run("ReentrantTelemetryProviderNeverDeadlocksOrRaces", func(t *testing.T) {
+		t.Parallel()
+		em := edgemodel.New(config.EdgeAIPreferences{
+			Enabled:           true,
+			Backend:           "builtin",
+			MaxMemoryMB:       1024,
+			MinBatteryPercent: 20,
+			ThermalGuard:      "balanced",
+		})
+		tel := &dynamicTelemetry{
+			tel: edgemodel.DeviceTelemetry{
+				BatteryPercent:    80,
+				AvailableMemoryMB: 2048,
+				Thermal:           edgemodel.ThermalNominal,
+			},
+			cb: func() {
+				// Re-entering EdgeModel read methods from TelemetryProvider must not deadlock.
+				_ = em.Preferences()
+				_ = em.ResidentMemoryBytes()
+				_ = em.ReservedMemoryBytes()
+			},
+		}
+		em.SetTelemetryProvider(tel)
+
+		var wg sync.WaitGroup
+		for i := 0; i < 4; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				for j := 0; j < 20; j++ {
+					if idx%2 == 0 {
+						em.SetTelemetryProvider(tel)
+						_ = em.Status()
+						_ = em.GuardrailStatus()
+					} else {
+						_ = em.EvaluateBudget(edgemodel.ModelTinyText05B)
+						_ = em.LoadModel(edgemodel.ModelTinyText05B)
+						_ = em.UnloadModel(edgemodel.ModelTinyText05B)
+					}
+				}
+			}(i)
+		}
+		wg.Wait()
+	})
+}
+
+func TestBridgeAuthForwardingTokenRedactionAndHTTP401_503Handling(t *testing.T) {
+	t.Parallel()
+
+	t.Run("BearerTokenForwardedAcrossConfigureProbeDiscoverAndRedactedInErrors", func(t *testing.T) {
+		t.Parallel()
+		const secretToken = "edge-ipc-secret-token-98765"
+		var sawAuthHeader atomic.Int64
+		var forceUnauthorized atomic.Bool
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			auth := r.Header.Get("Authorization")
+			if forceUnauthorized.Load() || auth != "Bearer "+secretToken {
+				w.WriteHeader(http.StatusUnauthorized)
+				// Intentionally echo the token inside the error payload to prove client-side redaction.
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"error": map[string]string{
+						"code":    "unauthorized_" + secretToken,
+						"message": "rejected token " + secretToken,
+					},
+				})
+				return
+			}
+			sawAuthHeader.Add(1)
+			switch r.URL.Path {
+			case "/v1/health":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"status":        "ok",
+					"backend":       "litert",
+					"thermal_state": "nominal",
+					"battery_safe":  true,
+				})
+			case "/v1/models":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"backend": "litert",
+					"data": []map[string]any{
+						{"id": string(edgemodel.ModelTinyText05B), "memory_mb": 400, "status": "ready"},
+					},
+				})
+			case "/v1/chat/completions":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"model": string(edgemodel.ModelTinyText05B),
+					"choices": []map[string]any{
+						{"message": map[string]string{"content": `{"title":"Auth Note","cleaned_text":"Verified.","tags":["auth"],"todos":[]}`}},
+					},
+				})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		// Control characters in bearer token are rejected cleanly without echoing the token.
+		if _, err := edgemodel.NewLocalBridgeEngineWithToken(edgemodel.BackendLiteRT, srv.URL, "bad\r\ntoken"); !errors.Is(err, edgemodel.ErrInvalidBridgeToken) {
+			t.Fatalf("expected ErrInvalidBridgeToken, got %v", err)
+		}
+
+		em := edgemodel.New(config.EdgeAIPreferences{
+			Enabled:   true,
+			Backend:   "auto",
+			BridgeURL: srv.URL,
+		})
+		if err := em.SetBridgeBearerToken("bad\ntoken"); !errors.Is(err, edgemodel.ErrInvalidBridgeToken) {
+			t.Fatalf("expected SetBridgeBearerToken to reject control chars, got %v", err)
+		}
+
+		// Without token, probe fails unauthorized (401).
+		st := em.ProbeBridge(context.Background())
+		if st.BridgeReachable {
+			t.Fatalf("expected unreachable without bearer token, got %+v", st)
+		}
+
+		// Install token via SetBridgeBearerToken; Configure preserves it across backend rebuilds.
+		if err := em.SetBridgeBearerToken(secretToken); err != nil {
+			t.Fatalf("SetBridgeBearerToken: %v", err)
+		}
+		em.Configure(config.EdgeAIPreferences{
+			Enabled:   true,
+			Backend:   "litert",
+			BridgeURL: srv.URL,
+		})
+		st = em.ProbeBridge(context.Background())
+		if !st.BridgeReachable || st.ActiveBackend != edgemodel.BackendLiteRT || sawAuthHeader.Load() == 0 {
+			t.Fatalf("expected authenticated litert bridge after Configure, got %+v (authCalls=%d)", st, sawAuthHeader.Load())
+		}
+
+		// DiscoverBridge inherits EdgeModel's configured bearer token for zero-token candidates.
+		emDisc := edgemodel.New(config.EdgeAIPreferences{Enabled: true, Backend: "auto"})
+		if err := emDisc.SetBridgeBearerToken(secretToken); err != nil {
+			t.Fatalf("SetBridgeBearerToken(emDisc): %v", err)
+		}
+		stDisc, err := emDisc.DiscoverBridge(context.Background(), edgemodel.BridgeCandidate{
+			Name:    "local-litert",
+			Backend: edgemodel.BackendLiteRT,
+			URL:     srv.URL,
+		})
+		if err != nil || !stDisc.BridgeReachable {
+			t.Fatalf("expected DiscoverBridge with inherited token to succeed, got st=%+v err=%v", stDisc, err)
+		}
+
+		// Force 401 with echoed token: error must wrap ErrBridgeUnauthorized and NEVER leak secretToken.
+		forceUnauthorized.Store(true)
+		eng, err := edgemodel.NewLocalBridgeEngineWithToken(edgemodel.BackendLiteRT, srv.URL, secretToken)
+		if err != nil {
+			t.Fatalf("NewLocalBridgeEngineWithToken: %v", err)
+		}
+		defer eng.Close()
+
+		_, probeErr := eng.Probe(context.Background())
+		if !errors.Is(probeErr, edgemodel.ErrBridgeUnauthorized) {
+			t.Fatalf("expected ErrBridgeUnauthorized from Probe, got %v", probeErr)
+		}
+		if strings.Contains(probeErr.Error(), secretToken) {
+			t.Fatalf("token leaked in Probe error: %q", probeErr.Error())
+		}
+		var httpErr *edgemodel.BridgeHTTPError
+		if !errors.As(probeErr, &httpErr) || httpErr.StatusCode != http.StatusUnauthorized || strings.Contains(httpErr.Message, secretToken) || strings.Contains(httpErr.Code, secretToken) {
+			t.Fatalf("unexpected or unredacted BridgeHTTPError: %+v", httpErr)
+		}
+
+		st = em.ProbeBridge(context.Background())
+		if st.BridgeReachable || strings.Contains(st.LastProbeErr, secretToken) {
+			t.Fatalf("token leaked in EngineStatus.LastProbeErr: %+v", st)
+		}
+	})
+
+	t.Run("HTTP503HealthAndRunnerlessBackendHandlingAndBuiltinFallback", func(t *testing.T) {
+		t.Parallel()
+		var healthStatus atomic.Int32
+		healthStatus.Store(http.StatusServiceUnavailable)
+		var runnerReady atomic.Bool
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v1/health":
+				if healthStatus.Load() == http.StatusServiceUnavailable {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"status":        "unavailable",
+						"backend":       "litert",
+						"thermal_state": "critical",
+						"error": map[string]string{
+							"code":    "backend_unavailable",
+							"message": "LiteRT runner not initialized",
+						},
+					})
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"status":        "ok",
+					"backend":       "litert",
+					"thermal_state": "nominal",
+					"battery_safe":  true,
+				})
+			case "/v1/models":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"backend": "litert",
+					"data": []map[string]any{
+						{"id": string(edgemodel.ModelTinyText05B), "memory_mb": 400, "status": "ready"},
+						{"id": string(edgemodel.ModelEmbedMultilingual), "memory_mb": 192, "status": "ready"},
+					},
+				})
+			case "/v1/chat/completions":
+				if !runnerReady.Load() {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"error": map[string]string{
+							"code":    "backend_unavailable",
+							"message": "LiteRT runner unavailable",
+						},
+					})
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"model": string(edgemodel.ModelTinyText05B),
+					"choices": []map[string]any{
+						{"message": map[string]string{"content": `{"title":"LiteRT Ready","cleaned_text":"Runner active.","tags":["litert"],"todos":[]}`}},
+					},
+				})
+			case "/v1/embeddings":
+				if !runnerReady.Load() {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"error": map[string]string{
+							"code":    "backend_unavailable",
+							"message": "LiteRT embed runner unavailable",
+						},
+					})
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": []map[string]any{{"index": 0, "embedding": []float32{0.6, 0.8, 0.0, 0.0}}},
+				})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		eng, err := edgemodel.NewLocalBridgeEngine(edgemodel.BackendLiteRT, srv.URL)
+		if err != nil {
+			t.Fatalf("NewLocalBridgeEngine: %v", err)
+		}
+		defer eng.Close()
+
+		// 1. /v1/health returning 503 must report Reachable=false with ErrBridgeUnavailable
+		// even though /v1/models would return 200.
+		res, err := eng.Probe(context.Background())
+		if res.Reachable || !errors.Is(err, edgemodel.ErrBridgeUnavailable) {
+			t.Fatalf("expected unreachable + ErrBridgeUnavailable on /v1/health 503, got res=%+v err=%v", res, err)
+		}
+		var httpErr *edgemodel.BridgeHTTPError
+		if !errors.As(err, &httpErr) || httpErr.StatusCode != http.StatusServiceUnavailable || httpErr.Code != "backend_unavailable" {
+			t.Fatalf("unexpected BridgeHTTPError on /v1/health 503: %+v", httpErr)
+		}
+
+		// 2. /v1/health recovers to 200, but runner-less backend returns 503 on generate & embed:
+		// direct calls return ErrBridgeUnavailable, while EdgeModel gracefully falls back to Builtin.
+		healthStatus.Store(http.StatusOK)
+		res, err = eng.Probe(context.Background())
+		if err != nil || !res.Reachable {
+			t.Fatalf("expected reachable once /v1/health returns 200, got res=%+v err=%v", res, err)
+		}
+		if _, err := eng.GenerateText(context.Background(), edgemodel.TextRequest{Model: edgemodel.ModelTinyText05B, Prompt: "hi"}); !errors.Is(err, edgemodel.ErrBridgeUnavailable) {
+			t.Fatalf("expected ErrBridgeUnavailable on runner-less 503 GenerateText, got %v", err)
+		}
+		if _, err := eng.Embed(context.Background(), []string{"hi"}); !errors.Is(err, edgemodel.ErrBridgeUnavailable) {
+			t.Fatalf("expected ErrBridgeUnavailable on runner-less 503 Embed, got %v", err)
+		}
+
+		em := edgemodel.New(config.EdgeAIPreferences{Enabled: true, Backend: "auto", BridgeURL: srv.URL, MaxMemoryMB: 1024})
+		_ = em.ProbeBridge(context.Background())
+		note, err := em.StructurePocketNote(context.Background(), "um ship android release")
+		if err != nil || note.Backend != edgemodel.BackendBuiltin {
+			t.Fatalf("expected builtin fallback on runner-less 503, got note=%+v err=%v", note, err)
+		}
+		vecs, err := em.EmbedTexts(context.Background(), []string{"release"})
+		if err != nil || len(vecs) != 1 || len(vecs[0]) != edgemodel.DefaultEmbeddingDim {
+			t.Fatalf("expected builtin embedding fallback on runner-less 503, got len=%d err=%v", len(vecs), err)
+		}
+
+		// 3. Once runner becomes ready, bridge serves generation and embeddings cleanly.
+		runnerReady.Store(true)
+		note, err = em.StructurePocketNote(context.Background(), "ship android release")
+		if err != nil || note.Backend != edgemodel.BackendLiteRT || note.Title != "LiteRT Ready" {
+			t.Fatalf("expected litert after runner ready, got note=%+v err=%v", note, err)
+		}
+		vecs, err = em.EmbedTexts(context.Background(), []string{"release"})
+		if err != nil || len(vecs) != 1 || len(vecs[0]) != 4 {
+			t.Fatalf("expected bridge embedding dim 4 after runner ready, got vecs=%v err=%v", vecs, err)
+		}
+	})
+
+	t.Run("URLValidationHardeningContextCancellationAndOversizedErrorBody", func(t *testing.T) {
+		t.Parallel()
+		for _, bad := range []string{
+			"http://127.0.0.1:11435?",
+			"http://127.0.0.1:11435#",
+			"http://127.0.0.1:0",
+			"http://127.0.0.1:70000",
+			"http:127.0.0.1:11435",
+		} {
+			if _, err := edgemodel.ValidateLoopbackBridgeURL(bad); !errors.Is(err, edgemodel.ErrBridgeNotLoopback) {
+				t.Fatalf("ValidateLoopbackBridgeURL(%q) = %v, want ErrBridgeNotLoopback", bad, err)
+			}
+		}
+
+		// Oversized 503 response body is bounded cleanly by io.LimitReader without hanging or OOM.
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v1/health" {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"error":{"code":"busy","message":"` + strings.Repeat("x", 64*1024) + `"}}`))
+				return
+			}
+			select {
+			case <-time.After(2 * time.Second):
+				w.WriteHeader(http.StatusOK)
+			case <-r.Context().Done():
+			}
+		}))
+		defer srv.Close()
+
+		eng, err := edgemodel.NewLocalBridgeEngine(edgemodel.BackendLlamaCpp, srv.URL)
+		if err != nil {
+			t.Fatalf("NewLocalBridgeEngine: %v", err)
+		}
+		defer eng.Close()
+
+		if _, err := eng.Probe(context.Background()); !errors.Is(err, edgemodel.ErrBridgeUnavailable) {
+			t.Fatalf("expected ErrBridgeUnavailable for oversized 503 body, got %v", err)
+		}
+
+		// Pre-cancelled context propagates context.Canceled across Probe, GenerateText, Embed, and AutoDiscoverLocalBridge.
+		cancelledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		if _, err := eng.Probe(cancelledCtx); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Probe cancelled ctx: got %v, want context.Canceled", err)
+		}
+		if _, err := eng.GenerateText(cancelledCtx, edgemodel.TextRequest{Model: edgemodel.ModelTinyText05B, Prompt: "hi"}); !errors.Is(err, context.Canceled) {
+			t.Fatalf("GenerateText cancelled ctx: got %v, want context.Canceled", err)
+		}
+		if _, err := eng.Embed(cancelledCtx, []string{"hi"}); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Embed cancelled ctx: got %v, want context.Canceled", err)
+		}
+		if _, err := edgemodel.AutoDiscoverLocalBridge(cancelledCtx, edgemodel.BridgeCandidate{
+			Name:    "slow",
+			Backend: edgemodel.BackendLlamaCpp,
+			URL:     srv.URL,
+		}); !errors.Is(err, context.Canceled) {
+			t.Fatalf("AutoDiscoverLocalBridge cancelled ctx: got %v, want context.Canceled", err)
+		}
+
+		// Mid-flight cancellation during GenerateText aborts promptly.
+		slowDone := make(chan struct{})
+		slowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-time.After(3 * time.Second):
+				w.WriteHeader(http.StatusOK)
+			case <-slowDone:
+			case <-r.Context().Done():
+			}
+		}))
+		defer slowSrv.Close()
+		defer close(slowDone)
+
+		slowEng, err := edgemodel.NewLocalBridgeEngine(edgemodel.BackendLlamaCpp, slowSrv.URL)
+		if err != nil {
+			t.Fatalf("NewLocalBridgeEngine(slow): %v", err)
+		}
+		defer slowEng.Close()
+
+		tCtx, tCancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+		defer tCancel()
+		start := time.Now()
+		_, err = slowEng.GenerateText(tCtx, edgemodel.TextRequest{Model: edgemodel.ModelTinyText05B, Prompt: "hi"})
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected DeadlineExceeded on slow GenerateText, got %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("context cancellation took too long: %v", elapsed)
+		}
+
+		// Dual-stack localhost URL resolves and connects to an IPv4 127.0.0.1 test server.
+		portIdx := strings.LastIndex(srv.URL, ":")
+		localhostURL := fmt.Sprintf("http://localhost:%s", srv.URL[portIdx+1:])
+		lhEng, err := edgemodel.NewLocalBridgeEngine(edgemodel.BackendLlamaCpp, localhostURL)
+		if err != nil {
+			t.Fatalf("NewLocalBridgeEngine(localhost): %v", err)
+		}
+		defer lhEng.Close()
+		if _, err := lhEng.Probe(context.Background()); !errors.Is(err, edgemodel.ErrBridgeUnavailable) {
+			t.Fatalf("expected localhost dial to reach 127.0.0.1 server and return ErrBridgeUnavailable, got %v", err)
+		}
+	})
+
+	t.Run("ModelsEndpoint401_503NegativeHealthLimitAndCatalogResetOnDisconnect", func(t *testing.T) {
+		t.Parallel()
+		var modelsCode atomic.Int32
+		modelsCode.Store(http.StatusUnauthorized)
+
+		llamaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v1/health":
+				http.NotFound(w, r) // standard llama.cpp without /v1/health
+			case "/v1/models":
+				w.WriteHeader(int(modelsCode.Load()))
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"code": "auth_or_busy"}})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer llamaSrv.Close()
+
+		eng, err := edgemodel.NewLocalBridgeEngine(edgemodel.BackendLlamaCpp, llamaSrv.URL)
+		if err != nil {
+			t.Fatalf("NewLocalBridgeEngine: %v", err)
+		}
+		defer eng.Close()
+
+		if _, err := eng.Probe(context.Background()); !errors.Is(err, edgemodel.ErrBridgeUnauthorized) {
+			t.Fatalf("expected ErrBridgeUnauthorized on /v1/models 401, got %v", err)
+		}
+		modelsCode.Store(http.StatusServiceUnavailable)
+		if _, err := eng.Probe(context.Background()); !errors.Is(err, edgemodel.ErrBridgeUnavailable) {
+			t.Fatalf("expected ErrBridgeUnavailable on /v1/models 503, got %v", err)
+		}
+
+		// Invalid token in discovery returns ErrInvalidBridgeToken and never serializes tokens to JSON.
+		disc, err := edgemodel.AutoDiscoverLocalBridge(context.Background(), edgemodel.BridgeCandidate{
+			Name:        "bad-token",
+			Backend:     edgemodel.BackendLlamaCpp,
+			URL:         llamaSrv.URL,
+			BearerToken: "secret\r\ninjected",
+		})
+		if !errors.Is(err, edgemodel.ErrInvalidBridgeToken) {
+			t.Fatalf("expected ErrInvalidBridgeToken from AutoDiscoverLocalBridge, got %v", err)
+		}
+		rawJSON, mErr := json.Marshal(disc)
+		if mErr != nil || strings.Contains(string(rawJSON), "injected") {
+			t.Fatalf("DiscoveryResult JSON marshal leaked bearer token or failed: err=%v json=%s", mErr, rawJSON)
+		}
+
+		// Negative /v1/health memory_limit_mb fails closed, and disconnecting a corrupted
+		// bridge restores default catalog MemoryBytes cleanly.
+		badBridgeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v1/health":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"status":          "ok",
+					"backend":         "llama_cpp",
+					"thermal_state":   "nominal",
+					"battery_safe":    true,
+					"memory_limit_mb": -128,
+				})
+			case "/v1/models":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"backend": "llama_cpp",
+					"data": []map[string]any{
+						{"id": string(edgemodel.ModelTinyText05B), "memory_mb": -50, "status": "ready"},
+					},
+				})
+			}
+		}))
+		defer badBridgeSrv.Close()
+
+		em := edgemodel.New(config.EdgeAIPreferences{
+			Enabled:     true,
+			Backend:     "auto",
+			BridgeURL:   badBridgeSrv.URL,
+			MaxMemoryMB: 1024,
+		})
+		st := em.ProbeBridge(context.Background())
+		if st.Budget.Allowed || st.Budget.ReasonCode != "memory_budget_exceeded" {
+			t.Fatalf("expected negative health memory_limit_mb to fail closed, got %+v", st.Budget)
+		}
+		em.SetBridgeEngine(nil)
+		restored := findProfile(t, em.Status().Models, edgemodel.ModelTinyText05B)
+		if restored.MemoryBytes != 480*mb || restored.ActiveBackend != edgemodel.BackendBuiltin {
+			t.Fatalf("expected catalog defaults restored after disconnect, got %+v", restored)
+		}
+	})
+}

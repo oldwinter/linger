@@ -40,7 +40,8 @@ func (m *EdgeModel) StructurePocketNote(ctx context.Context, rawText string) (St
 	res := structurePocketNoteDeterministic(trimmed)
 
 	// Optional local bridge enrichment when available and within guardrails.
-	if bridge, kind := m.activeBridgeIfAllowed(ModelTinyText05B); bridge != nil {
+	if bridge, kind, release := m.acquireBridgeForModel(ModelTinyText05B); bridge != nil {
+		defer release()
 		bCtx, cancel := context.WithTimeout(ctx, 1800*time.Millisecond)
 		resp, err := bridge.GenerateText(bCtx, TextRequest{
 			Model:        ModelTinyText05B,
@@ -407,32 +408,35 @@ func (m *EdgeModel) TriageDecisionCard(ctx context.Context, in DecisionTriageInp
 	// a context deadline (synchronous callers), cap the bridge at 350ms so total
 	// latency stays <500ms; callers that pass an explicit deadline (such as
 	// non-blocking async enrichment) govern their own timeout budget.
-	if bridge, kind := m.activeBridgeIfAllowed(ModelTinyText05B); bridge != nil && (in.Patch != "" || in.Command != "" || in.Prompt != "") {
-		bCtx := ctx
-		cancel := func() {}
-		if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-			bCtx, cancel = context.WithTimeout(ctx, 350*time.Millisecond)
-		}
-		resp, err := bridge.GenerateText(bCtx, TextRequest{
-			Model:        ModelTinyText05B,
-			SystemPrompt: "Summarize the safety risk in 1 short sentence (<=90 chars) for a mobile approval card.",
-			Prompt:       strings.TrimSpace(in.Title + "\n" + in.Command + "\n" + in.Input + "\n" + in.Prompt),
-			MaxTokens:    48,
-			Temperature:  0.0,
-		})
-		cancel()
-		if err == nil && strings.TrimSpace(resp.Text) != "" {
-			summary := strings.TrimSpace(strings.Split(resp.Text, "\n")[0])
-			if runes := []rune(summary); len(runes) > 110 {
-				summary = strings.TrimSpace(string(runes[:107])) + "..."
+	if in.Patch != "" || in.Command != "" || in.Prompt != "" {
+		if bridge, kind, release := m.acquireBridgeForModel(ModelTinyText05B); bridge != nil {
+			defer release()
+			bCtx := ctx
+			cancel := func() {}
+			if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+				bCtx, cancel = context.WithTimeout(ctx, 350*time.Millisecond)
 			}
-			// Prepend bridge summary while keeping deterministic risk floor intact (never downgrade HIGH RISK).
-			bullets := append([]string{summary}, res.Bullets...)
-			if len(bullets) > 3 {
-				bullets = bullets[:3]
+			resp, err := bridge.GenerateText(bCtx, TextRequest{
+				Model:        ModelTinyText05B,
+				SystemPrompt: "Summarize the safety risk in 1 short sentence (<=90 chars) for a mobile approval card.",
+				Prompt:       strings.TrimSpace(in.Title + "\n" + in.Command + "\n" + in.Input + "\n" + in.Prompt),
+				MaxTokens:    48,
+				Temperature:  0.0,
+			})
+			cancel()
+			if err == nil && strings.TrimSpace(resp.Text) != "" {
+				summary := strings.TrimSpace(strings.Split(resp.Text, "\n")[0])
+				if runes := []rune(summary); len(runes) > 110 {
+					summary = strings.TrimSpace(string(runes[:107])) + "..."
+				}
+				// Prepend bridge summary while keeping deterministic risk floor intact (never downgrade HIGH RISK).
+				bullets := append([]string{summary}, res.Bullets...)
+				if len(bullets) > 3 {
+					bullets = bullets[:3]
+				}
+				res.Bullets = bullets
+				res.Backend = kind
 			}
-			res.Bullets = bullets
-			res.Backend = kind
 		}
 	}
 
@@ -943,7 +947,8 @@ func (m *EdgeModel) GuardAndPolishDraft(ctx context.Context, draft string) (Draf
 	backend := BackendBuiltin
 	// Never send a draft containing detected secrets even to a local bridge unless redacted.
 	if len(findings) == 0 && strings.TrimSpace(draft) != "" {
-		if bridge, kind := m.activeBridgeIfAllowed(ModelTinyText05B); bridge != nil {
+		if bridge, kind, release := m.acquireBridgeForModel(ModelTinyText05B); bridge != nil {
+			defer release()
 			bCtx, cancel := context.WithTimeout(ctx, 1600*time.Millisecond)
 			resp, err := bridge.GenerateText(bCtx, TextRequest{
 				Model:        ModelTinyText05B,
@@ -1195,7 +1200,8 @@ func (m *EdgeModel) AnswerOfflineEmergency(ctx context.Context, question string,
 	answer := synthesizeGroundedAnswer(q, cited)
 	backend := BackendBuiltin
 
-	if bridge, kind := m.activeBridgeIfAllowed(ModelEdgeChat15B); bridge != nil {
+	if bridge, kind, release := m.acquireBridgeForModel(ModelEdgeChat15B); bridge != nil {
+		defer release()
 		var ctxBuf strings.Builder
 		for i, c := range cited {
 			ctxBuf.WriteString(fmt.Sprintf("[%d] (%s) %s: %s\n", i+1, c.SourceType, c.Title, compactSnippet(c.Snippet, 220)))
