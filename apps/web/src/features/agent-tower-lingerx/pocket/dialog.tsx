@@ -1,7 +1,5 @@
 import {
   Component,
-  lazy,
-  Suspense,
   useLayoutEffect,
   useRef,
   useState,
@@ -57,6 +55,19 @@ function FocusScene({ children }: { children: ReactNode }) {
   );
 }
 
+async function loadScene(view: Props["view"]) {
+  if (view === "album") {
+    const { default: Album } = await withLocalPreloadRetry(
+      () => import("./album/album"),
+    );
+    return { Album };
+  }
+  const { default: Theatre } = await withLocalPreloadRetry(
+    () => import("./theatre/theatre"),
+  );
+  return { Theatre };
+}
+
 function Scene({
   view,
   guest,
@@ -65,34 +76,51 @@ function Scene({
   reduce,
   onClose,
   onPlay,
-}: Props) {
-  // A retry needs a fresh lazy wrapper because React caches rejected imports.
-  const [Album] = useState(() =>
-    lazy(() => withLocalPreloadRetry(() => import("./album/album"))),
-  );
-  const [Theatre] = useState(() =>
-    lazy(() => withLocalPreloadRetry(() => import("./theatre/theatre"))),
-  );
+  fallback,
+}: Props & { fallback: ReactNode }) {
+  // A state update can reveal a ready scene without Suspense's retry delay.
+  // The keyed boundary scopes one request to a view and retry, including
+  // Strict Mode's effect replay. Each subscription expires on cleanup.
+  const request = useRef<ReturnType<typeof loadScene> | null>(null);
+  const [scene, setScene] = useState<
+    Awaited<ReturnType<typeof loadScene>> | "failed"
+  >();
+  useLayoutEffect(() => {
+    let current = true;
+    request.current ??= loadScene(view);
+    void request.current.then(
+      (loaded) => {
+        if (current) setScene(loaded);
+      },
+      () => {
+        if (current) setScene("failed");
+      },
+    );
+    return () => {
+      current = false;
+    };
+  }, [view]);
+
+  if (scene === "failed") return fallback;
+  if (!scene) return <Notice view={view} onClose={onClose} />;
   return (
-    <Suspense fallback={<Notice view={view} onClose={onClose} />}>
-      <FocusScene>
-        {view === "album" ? (
-          <Album
-            figure={figure}
-            guest={guest}
-            onPlay={onPlay}
-            onClose={onClose}
-          />
-        ) : (
-          <Theatre
-            guest={guest}
-            season={season}
-            reduce={reduce}
-            onClose={onClose}
-          />
-        )}
-      </FocusScene>
-    </Suspense>
+    <FocusScene>
+      {scene.Album ? (
+        <scene.Album
+          figure={figure}
+          guest={guest}
+          onPlay={onPlay}
+          onClose={onClose}
+        />
+      ) : (
+        <scene.Theatre
+          guest={guest}
+          season={season}
+          reduce={reduce}
+          onClose={onClose}
+        />
+      )}
+    </FocusScene>
   );
 }
 
@@ -137,6 +165,13 @@ export default function PocketDialog(props: Props) {
   const { view, notify, hasDesk, onClose } = props;
   const t = useT();
   const [attempt, setAttempt] = useState(0);
+  const fallback = (
+    <Notice
+      view={view}
+      onClose={onClose}
+      retry={() => setAttempt(attempt + 1)}
+    />
+  );
   return (
     <ModalDialog
       ariaLabel={t(view === "album" ? m.album : m.musicBox)}
@@ -166,17 +201,8 @@ export default function PocketDialog(props: Props) {
           </div>
         )}
         <div className="relative min-h-0 flex-1">
-          <SceneBoundary
-            key={view + attempt}
-            fallback={
-              <Notice
-                view={view}
-                onClose={onClose}
-                retry={() => setAttempt(attempt + 1)}
-              />
-            }
-          >
-            <Scene {...props} />
+          <SceneBoundary key={view + attempt} fallback={fallback}>
+            <Scene {...props} fallback={fallback} />
           </SceneBoundary>
         </div>
       </div>
