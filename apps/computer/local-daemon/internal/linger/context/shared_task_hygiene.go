@@ -427,23 +427,14 @@ func acquireGenerationLease(stagingDir string) (*os.File, error) {
 	return file, nil
 }
 
-// sweepContextViewsStartup runs once during OpenViewStore before any Ensure
-// executes. It removes strictly disposable crash artifacts:
+// sweepContextViewsStartupWithRefs removes strictly disposable crash artifacts
+// during startup maintenance:
 //  1. Verified non-symlink context-views/<hash>/.generation-* staging dirs
 //     that are NOT locked by an active OS lease and (when unlocked with no
 //     .generation.lock file) are older than the startup grace window.
 //  2. Orphan context-views/<hash> directories that have NO row in
 //     context_views_v3 AND contain ZERO regular files and ZERO symlinks
 //     anywhere beneath (strictly empty directory trees only).
-func sweepContextViewsStartup(db *sql.DB, root string, logger *slog.Logger) (ContextViewsSweepReport, error) {
-	return sweepContextViewsStartupWithOptions(db, root, logger, contextViewsSweepOptions{})
-}
-
-func sweepContextViewsStartupWithOptions(db *sql.DB, root string, logger *slog.Logger, opts contextViewsSweepOptions) (ContextViewsSweepReport, error) {
-	referencedHashes, refErr := loadReferencedContextViewHashes(db, filepath.Clean(root))
-	return sweepContextViewsStartupWithRefs(root, logger, opts, referencedHashes, refErr)
-}
-
 func sweepContextViewsStartupWithRefs(root string, logger *slog.Logger, opts contextViewsSweepOptions, referencedHashes map[string]struct{}, refErr error) (ContextViewsSweepReport, error) {
 	var report ContextViewsSweepReport
 	nowFn := opts.now

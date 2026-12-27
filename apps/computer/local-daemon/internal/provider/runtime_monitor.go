@@ -1246,18 +1246,6 @@ func antigravityWrapperChanged(diagnostic RuntimeDiagnostic) bool {
 	return diagnostic.Status == "error" && runtimeExecutableChanged(diagnostic) && isAntigravityCustomWrapperDiagnostic(diagnostic)
 }
 
-func updateBackoffForDiagnostics(
-	backoff *runtimeProbeBackoff,
-	current, published DiscoveryResult,
-	observed []RuntimeDiagnostic,
-	onlyTypes []string,
-	envChanged bool,
-	startedAt, finishedAt time.Time,
-	refreshInterval, stabilityWindow time.Duration,
-) {
-	updateBackoffForDiagnosticsWithLKG(backoff, current, published, observed, onlyTypes, envChanged, startedAt, finishedAt, refreshInterval, stabilityWindow, false)
-}
-
 func updateBackoffForDiagnosticsWithLKG(
 	backoff *runtimeProbeBackoff,
 	current, published DiscoveryResult,
