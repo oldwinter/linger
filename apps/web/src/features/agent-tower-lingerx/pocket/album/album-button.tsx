@@ -1,0 +1,26 @@
+import { Icon, type IconSvgElement } from "@/components/ui/icon";
+
+export function AlbumButton({
+  icon,
+  label,
+  onClick,
+  disabled,
+}: {
+  icon: IconSvgElement;
+  label: string;
+  onClick: () => void;
+  disabled?: boolean;
+}) {
+  return (
+    <button
+      type="button"
+      title={label}
+      aria-label={label}
+      disabled={disabled}
+      onClick={onClick}
+      className="grid size-10 shrink-0 place-items-center rounded-full hover:bg-current/10 disabled:opacity-35"
+    >
+      <Icon icon={icon} size={19} />
+    </button>
+  );
+}
