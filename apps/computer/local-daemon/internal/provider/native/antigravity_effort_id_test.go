@@ -10,6 +10,7 @@ import (
 )
 
 func TestAntigravityUsesAdvertisedEffortIDAcrossTurns(t *testing.T) {
+	t.Parallel()
 	reader, writer := io.Pipe()
 	defer writer.Close()
 	defer reader.Close()

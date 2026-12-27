@@ -869,7 +869,8 @@ func makeDSHTestWrapper(t *testing.T) string {
 		t.Fatal(err)
 	}
 	wrapper := filepath.Join(t.TempDir(), "fake-dsh")
-	script := fmt.Sprintf("#!/bin/sh\nexec %q -test.run=^TestDSHACPHelperProcess$ -- \"$@\"\n", exe)
+	goraceFallback := "'" + strings.ReplaceAll(fakeGoRaceValue(), "'", `'\''`) + "'"
+	script := fmt.Sprintf("#!/bin/sh\nif [ -z \"${GORACE:-}\" ]; then\n  GORACE=%s\nfi\nexport GORACE\nexec %q -test.run=^TestDSHACPHelperProcess$ -- \"$@\"\n", goraceFallback, exe)
 	if err := os.WriteFile(wrapper, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
