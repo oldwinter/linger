@@ -843,6 +843,310 @@ describe("Issue #2699 Video ASR null and NaN timestamp hardening", () => {
     expect(Number.isFinite(windows[0]!.endSec)).toBe(true);
     expect(resampleMonoPcmTo16k(pcm, Number.NaN)).toBe(pcm);
   });
+
+  it("never overshoots exact sample duration (63936 samples at 16 kHz = 3.996s) for parsed, streamed, deduplicated, or text-only fallback segments", async () => {
+    const rate = 16_000;
+    const sampleCount = 63_936;
+    const exactDurationSec = sampleCount / rate; // 3.996s
+    expect(exactDurationSec).toBe(3.996);
+
+    const samples = new Float32Array(sampleCount);
+    for (let i = rate * 2; i < sampleCount; i += 1) {
+      samples[i] = 0.25 * Math.sin((2 * Math.PI * 440 * i) / rate);
+    }
+
+    const extractedWindows = extractSpeechWindows(samples, rate);
+    expect(extractedWindows).toHaveLength(1);
+    expect(extractedWindows[0]!.startSec).toBe(2);
+    expect(extractedWindows[0]!.endSec).toBe(exactDurationSec);
+
+    // 1. Out-of-range/inverted segment { start: 5, end: 1 } and rounding-up duplicate stay <= 3.996s.
+    const streamedSegments: VideoTranscriptSegment[] = [];
+    const parsedResult = await transcribeVideoUrlLocally({
+      audioContextFactory: () =>
+        ({
+          close: vi.fn().mockResolvedValue(undefined),
+          decodeAudioData: vi.fn().mockResolvedValue({
+            getChannelData: () => samples,
+            length: samples.length,
+            numberOfChannels: 1,
+            sampleRate: rate,
+          }),
+        }) as unknown as AudioContext,
+      fetchImpl: vi.fn().mockResolvedValue({
+        arrayBuffer: async () => new ArrayBuffer(16),
+        ok: true,
+      }) as typeof fetch,
+      onSegment: (segment) => streamedSegments.push(segment),
+      transcribeClip: vi.fn().mockResolvedValue({
+        segments: [
+          { end: 1, start: 5, text: "Inverted beyond duration" },
+          { end: 1.996, start: 1.995, text: "Inverted beyond duration" },
+          { end: 1.995, start: 0.1, text: "End rounds up" },
+        ],
+      }),
+      videoUrl: "blob:local-asr-fractional-3996",
+    });
+
+    expect(parsedResult.ok).toBe(true);
+    if (parsedResult.ok) {
+      expect(parsedResult.segments).toEqual([
+        {
+          endSec: exactDurationSec,
+          id: "asr-1",
+          startSec: exactDurationSec,
+          text: "Inverted beyond duration",
+        },
+        {
+          endSec: exactDurationSec,
+          id: "asr-2",
+          startSec: 2.1,
+          text: "End rounds up",
+        },
+      ]);
+      expect(streamedSegments).toEqual(parsedResult.segments);
+      for (const seg of [...parsedResult.segments, ...streamedSegments]) {
+        expect(seg.startSec).toBeGreaterThanOrEqual(2);
+        expect(seg.startSec).toBeLessThanOrEqual(exactDurationSec);
+        expect(seg.endSec).toBeLessThanOrEqual(exactDurationSec);
+        expect(seg.startSec).toBeLessThanOrEqual(seg.endSec);
+      }
+    }
+
+    // 2. Text-only fallback with empty segments and [null] segments stays <= 3.996s (never [2, 4]).
+    for (const segmentsPayload of [[], [null]] as const) {
+      const streamedFallback: VideoTranscriptSegment[] = [];
+      const fallbackResult = await transcribeVideoUrlLocally({
+        audioContextFactory: () =>
+          ({
+            close: vi.fn().mockResolvedValue(undefined),
+            decodeAudioData: vi.fn().mockResolvedValue({
+              getChannelData: () => samples,
+              length: samples.length,
+              numberOfChannels: 1,
+              sampleRate: rate,
+            }),
+          }) as unknown as AudioContext,
+        fetchImpl: vi.fn().mockResolvedValue({
+          arrayBuffer: async () => new ArrayBuffer(16),
+          ok: true,
+        }) as typeof fetch,
+        onSegment: (segment) => streamedFallback.push(segment),
+        transcribeClip: vi.fn().mockResolvedValue({
+          segments: segmentsPayload,
+          transcript: "Fallback transcript",
+        }),
+        videoUrl: "blob:local-asr-fractional-3996-fallback",
+      });
+
+      expect(fallbackResult.ok).toBe(true);
+      if (fallbackResult.ok) {
+        expect(fallbackResult.segments).toEqual([
+          {
+            endSec: exactDurationSec,
+            id: "asr-1",
+            startSec: 2,
+            text: "Fallback transcript",
+          },
+        ]);
+        expect(streamedFallback).toEqual(fallbackResult.segments);
+        expect(fallbackResult.segments[0]!.endSec).toBeLessThanOrEqual(
+          exactDurationSec,
+        );
+      }
+    }
+  });
+
+  it("drops disjoint windows strictly past exact media duration cleanly without emitting out-of-bounds segments", async () => {
+    const nextId = vi.fn(() => "should-not-assign");
+
+    // Window [4.5, 6.0] and boundary-adjacent [4.0, 6.0] on a 3.996s clip emit 0 segments.
+    expect(
+      normalizeAsrWindowSegments(
+        {
+          segments: [{ end: 0.5, start: 0.1, text: "Past duration" }],
+          transcript: "Past duration fallback",
+        },
+        { durationSec: 3.996, endSec: 6.0, startSec: 4.5 },
+        nextId,
+      ),
+    ).toEqual([]);
+    expect(
+      normalizeAsrWindowSegments(
+        { segments: [], transcript: "Past duration fallback" },
+        { durationSec: 3.996, endSec: 6.0, startSec: 4.5 },
+        nextId,
+      ),
+    ).toEqual([]);
+    expect(
+      normalizeAsrWindowSegments(
+        { segments: [{ end: 0.5, start: 0.1, text: "Just past 3.996" }] },
+        { durationSec: 3.996, endSec: 6.0, startSec: 4.0 },
+        nextId,
+      ),
+    ).toEqual([]);
+    expect(nextId).not.toHaveBeenCalled();
+
+    // End-to-end: speech only in [4.5, 6.0] with durationSec 3.996 skips transcription and emits 0 segments.
+    const rate = 16_000;
+    const disjointSamples = new Float32Array(rate * 6);
+    for (let i = Math.round(rate * 4.5); i < rate * 6; i += 1) {
+      disjointSamples[i] = 0.25 * Math.sin((2 * Math.PI * 440 * i) / rate);
+    }
+    const streamedDisjoint: VideoTranscriptSegment[] = [];
+    const transcribeDisjoint = vi.fn().mockResolvedValue({
+      segments: [{ end: 0.5, start: 0.1, text: "Should never emit" }],
+    });
+    const disjointResult = await transcribeVideoUrlLocally({
+      audioContextFactory: () =>
+        ({
+          close: vi.fn().mockResolvedValue(undefined),
+          decodeAudioData: vi.fn().mockResolvedValue({
+            getChannelData: () => disjointSamples,
+            length: disjointSamples.length,
+            numberOfChannels: 1,
+            sampleRate: rate,
+          }),
+        }) as unknown as AudioContext,
+      durationSec: 3.996,
+      fetchImpl: vi.fn().mockResolvedValue({
+        arrayBuffer: async () => new ArrayBuffer(16),
+        ok: true,
+      }) as typeof fetch,
+      onSegment: (segment) => streamedDisjoint.push(segment),
+      transcribeClip: transcribeDisjoint,
+      videoUrl: "blob:local-asr-disjoint-only",
+    });
+    expect(disjointResult).toEqual({ ok: false, reason: "no_speech" });
+    expect(streamedDisjoint).toEqual([]);
+    expect(transcribeDisjoint).not.toHaveBeenCalled();
+
+    // Mixed: speech in [1.0, 2.5] and [8.5, 10.0] produces two windows; durationSec 3.996 drops the disjoint second window.
+    const mixedSamples = new Float32Array(rate * 10);
+    for (let i = rate * 1; i < Math.round(rate * 2.5); i += 1) {
+      mixedSamples[i] = 0.25 * Math.sin((2 * Math.PI * 440 * i) / rate);
+    }
+    for (let i = Math.round(rate * 8.5); i < rate * 10; i += 1) {
+      mixedSamples[i] = 0.25 * Math.sin((2 * Math.PI * 440 * i) / rate);
+    }
+    const mixedWindows = extractSpeechWindows(mixedSamples, rate);
+    expect(mixedWindows).toHaveLength(2);
+    expect(mixedWindows[1]!.startSec).toBeGreaterThan(3.996);
+
+    const streamedMixed: VideoTranscriptSegment[] = [];
+    const transcribeMixed = vi.fn().mockResolvedValue({
+      segments: [{ end: 1.0, start: 0.2, text: "In-bounds speech" }],
+    });
+    const mixedResult = await transcribeVideoUrlLocally({
+      audioContextFactory: () =>
+        ({
+          close: vi.fn().mockResolvedValue(undefined),
+          decodeAudioData: vi.fn().mockResolvedValue({
+            getChannelData: () => mixedSamples,
+            length: mixedSamples.length,
+            numberOfChannels: 1,
+            sampleRate: rate,
+          }),
+        }) as unknown as AudioContext,
+      durationSec: 3.996,
+      fetchImpl: vi.fn().mockResolvedValue({
+        arrayBuffer: async () => new ArrayBuffer(16),
+        ok: true,
+      }) as typeof fetch,
+      onSegment: (segment) => streamedMixed.push(segment),
+      transcribeClip: transcribeMixed,
+      videoUrl: "blob:local-asr-disjoint-mixed",
+    });
+    expect(mixedResult.ok).toBe(true);
+    expect(transcribeMixed).toHaveBeenCalledTimes(1);
+    if (mixedResult.ok) {
+      expect(mixedResult.segments).toEqual([
+        {
+          endSec: 2,
+          id: "asr-1",
+          startSec: 1.2,
+          text: "In-bounds speech",
+        },
+      ]);
+      expect(streamedMixed).toEqual(mixedResult.segments);
+    }
+  });
+
+  it("produces 0 / 2001 overshoots across every millisecond duration cap in [2.000, 4.000]", () => {
+    let overshootCount = 0;
+
+    for (let ms = 2000; ms <= 4000; ms += 1) {
+      const cap = ms / 1000;
+      let seq = 0;
+      const nextId = () => `sweep-${ms}-${++seq}`;
+
+      const parsed = normalizeAsrWindowSegments(
+        {
+          segments: [
+            { end: 1, start: 5, text: "Inverted beyond cap" },
+            { end: 1.995, start: 0.005, text: "Rounding up near boundary" },
+            { end: 2, start: 0, text: "Full window span" },
+          ],
+        },
+        { durationSec: cap, endSec: 4, startSec: 2 },
+        nextId,
+      );
+      const fallback = normalizeAsrWindowSegments(
+        { segments: [], transcript: "Fallback sweep" },
+        { durationSec: cap, endSec: 4, startSec: 2 },
+        nextId,
+      );
+
+      expect(parsed.length).toBeGreaterThan(0);
+      expect(fallback).toHaveLength(1);
+
+      for (const seg of [...parsed, ...fallback]) {
+        const valid =
+          Number.isFinite(seg.startSec) &&
+          Number.isFinite(seg.endSec) &&
+          seg.startSec >= 2 &&
+          seg.startSec <= cap &&
+          seg.endSec <= cap &&
+          seg.startSec <= seg.endSec;
+        if (!valid) {
+          overshootCount += 1;
+        }
+      }
+    }
+
+    expect(overshootCount).toBe(0);
+
+    // Fractional window start bounds never undershoot winStart or overshoot exactMaxBound.
+    for (const [winStart, winEnd] of [
+      [2.004, 3.996],
+      [2.006, 2.008],
+      [2.001, 2.004],
+    ] as const) {
+      let seq = 0;
+      const nextId = () => `frac-${++seq}`;
+      const segs = [
+        ...normalizeAsrWindowSegments(
+          { segments: [{ end: 0.002, start: 0, text: "Fractional parsed" }] },
+          { durationSec: winEnd, endSec: winEnd, startSec: winStart },
+          nextId,
+        ),
+        ...normalizeAsrWindowSegments(
+          { segments: [], transcript: "Fractional fallback" },
+          { durationSec: winEnd, endSec: winEnd, startSec: winStart },
+          nextId,
+        ),
+      ];
+      expect(segs).toHaveLength(2);
+      for (const seg of segs) {
+        expect(Number.isFinite(seg.startSec)).toBe(true);
+        expect(Number.isFinite(seg.endSec)).toBe(true);
+        expect(seg.startSec).toBeGreaterThanOrEqual(winStart);
+        expect(seg.startSec).toBeLessThanOrEqual(winEnd);
+        expect(seg.endSec).toBeGreaterThanOrEqual(seg.startSec);
+        expect(seg.endSec).toBeLessThanOrEqual(winEnd);
+      }
+    }
+  });
 });
 
 describe("Issue #2699 MediaAnnotationStudio UI rendering tests", () => {

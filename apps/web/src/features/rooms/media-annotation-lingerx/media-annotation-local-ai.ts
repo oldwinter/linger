@@ -63,9 +63,16 @@ function clampFiniteSeconds(
   maxSec: number,
   fallback: number,
 ): number {
-  if (!Number.isFinite(value)) return fallback;
-  const clamped = Math.min(maxSec, Math.max(minSec, value));
-  return roundFiniteSeconds(clamped, fallback);
+  const safeFallback = Number.isFinite(fallback)
+    ? Math.min(maxSec, Math.max(minSec, fallback))
+    : minSec;
+  if (!Number.isFinite(value)) {
+    return safeFallback === 0 ? 0 : safeFallback;
+  }
+  const preClamped = Math.min(maxSec, Math.max(minSec, value));
+  const rounded = roundFiniteSeconds(preClamped, safeFallback);
+  const clamped = Math.min(maxSec, Math.max(minSec, rounded));
+  return clamped === 0 ? 0 : clamped;
 }
 
 function parseValidRedactionRect(value: unknown): NormalizedBoxRect | null {
@@ -716,9 +723,9 @@ export function extractSpeechWindows(
 
     if (computeRms(samples, cursor, trimmedEnd) >= SILENCE_RMS_THRESHOLD) {
       windows.push({
-        endSec: Number((trimmedEnd / sampleRateHz).toFixed(2)),
+        endSec: trimmedEnd / sampleRateHz,
         pcm: samples.subarray(cursor, trimmedEnd),
-        startSec: Number((cursor / sampleRateHz).toFixed(2)),
+        startSec: cursor / sampleRateHz,
       });
     }
     cursor = cutEnd;
@@ -922,10 +929,10 @@ async function extractBoundedSpeechWindows(input: {
       decoded.length > 0
         ? decoded.length / decoded.sampleRate
         : 0;
-    const decodedDurationSec = Math.max(reportedDuration, computedDuration);
+    const maxDecodedDurationSec = Math.max(reportedDuration, computedDuration);
 
     if (
-      decodedDurationSec > MAX_ASR_DURATION_SECONDS ||
+      maxDecodedDurationSec > MAX_ASR_DURATION_SECONDS ||
       decoded.length > MAX_DECODED_PCM_SAMPLES
     ) {
       return {
@@ -936,6 +943,15 @@ async function extractBoundedSpeechWindows(input: {
     }
 
     const pcm16k = mixAndResampleAudioBufferTo16k(decoded);
+    const resampledDuration =
+      pcm16k.length > 0 ? pcm16k.length / TARGET_ASR_SAMPLE_RATE_HZ : 0;
+    const positiveDurations = [
+      reportedDuration,
+      computedDuration,
+      resampledDuration,
+    ].filter((duration) => duration > 0);
+    const decodedDurationSec =
+      positiveDurations.length > 0 ? Math.min(...positiveDurations) : 0;
     const windows = extractSpeechWindows(pcm16k, TARGET_ASR_SAMPLE_RATE_HZ);
     return { decodedDurationSec, ok: true, windows };
   } catch (error) {
@@ -967,19 +983,17 @@ export function normalizeAsrWindowSegments(
   const rawWinEnd = asSafeMediaSeconds(windowBounds.endSec);
   const rawDuration = asSafeMediaSeconds(windowBounds.durationSec);
 
-  const normalizedWinStart =
-    rawWinStart !== undefined ? roundFiniteSeconds(rawWinStart, 0) : 0;
-  const normalizedWinEnd =
-    rawWinEnd !== undefined && rawWinEnd >= normalizedWinStart
-      ? roundFiniteSeconds(rawWinEnd, normalizedWinStart)
-      : normalizedWinStart;
-  const finiteDuration =
-    rawDuration !== undefined ? roundFiniteSeconds(rawDuration, 0) : undefined;
-  const maxBound =
-    finiteDuration !== undefined
-      ? Math.min(normalizedWinEnd, finiteDuration)
-      : normalizedWinEnd;
-  const winStartSec = Math.min(normalizedWinStart, maxBound);
+  const winStart =
+    rawWinStart === undefined || rawWinStart === 0 ? 0 : rawWinStart;
+  const winEnd =
+    rawWinEnd === undefined ? winStart : rawWinEnd === 0 ? 0 : rawWinEnd;
+  const exactMaxBound =
+    rawDuration !== undefined
+      ? Math.min(winEnd, rawDuration === 0 ? 0 : rawDuration)
+      : winEnd;
+  if (exactMaxBound < winStart) {
+    return [];
+  }
 
   const seen = seenKeys ?? new Set<string>();
   const normalized: VideoTranscriptSegment[] = [];
@@ -995,22 +1009,23 @@ export function normalizeAsrWindowSegments(
       const rawStart = asSafeMediaSeconds(sub.start);
       const offsetStart = rawStart ?? 0;
       const startSec = clampFiniteSeconds(
-        winStartSec + offsetStart,
-        winStartSec,
-        maxBound,
-        winStartSec,
+        winStart + offsetStart,
+        winStart,
+        exactMaxBound,
+        winStart,
       );
 
       const rawEnd = asSafeMediaSeconds(sub.end);
-      const endSec =
+      const endCandidate =
         rawEnd !== undefined && rawEnd >= offsetStart
-          ? clampFiniteSeconds(
-              winStartSec + rawEnd,
-              startSec,
-              maxBound,
-              maxBound,
-            )
-          : maxBound;
+          ? winStart + rawEnd
+          : exactMaxBound;
+      const endSec = clampFiniteSeconds(
+        endCandidate,
+        startSec,
+        exactMaxBound,
+        exactMaxBound,
+      );
 
       const key = transcriptSegmentKey(startSec, endSec, text);
       if (seen.has(key)) continue;
@@ -1029,13 +1044,25 @@ export function normalizeAsrWindowSegments(
     const fallbackText =
       asTrimmedString(response.transcript) || asTrimmedString(response.text);
     if (fallbackText) {
-      const key = transcriptSegmentKey(winStartSec, maxBound, fallbackText);
+      const startSec = clampFiniteSeconds(
+        winStart,
+        winStart,
+        exactMaxBound,
+        winStart,
+      );
+      const endSec = clampFiniteSeconds(
+        exactMaxBound,
+        startSec,
+        exactMaxBound,
+        exactMaxBound,
+      );
+      const key = transcriptSegmentKey(startSec, endSec, fallbackText);
       if (!seen.has(key)) {
         seen.add(key);
         normalized.push({
-          endSec: maxBound,
+          endSec,
           id: nextId(),
-          startSec: winStartSec,
+          startSec,
           text: fallbackText,
         });
       }
@@ -1124,12 +1151,6 @@ export async function transcribeVideoUrlLocally(
   if (!extraction.ok) {
     return extraction;
   }
-  const windows = extraction.windows;
-
-  if (windows.length === 0) {
-    return { ok: false, reason: "no_speech" };
-  }
-
   const inputDurationSec = asSafeMediaSeconds(input.durationSec);
   const decodedDurationSec =
     extraction.decodedDurationSec > 0
@@ -1139,6 +1160,20 @@ export async function transcribeVideoUrlLocally(
     inputDurationSec !== undefined && decodedDurationSec !== undefined
       ? Math.min(inputDurationSec, decodedDurationSec)
       : (inputDurationSec ?? decodedDurationSec);
+
+  const windows =
+    knownDurationSec !== undefined
+      ? extraction.windows.filter(
+          (win) =>
+            isSafeMediaSeconds(win.startSec) &&
+            isSafeMediaSeconds(win.endSec) &&
+            Math.min(win.endSec, knownDurationSec) >= win.startSec,
+        )
+      : extraction.windows;
+
+  if (windows.length === 0) {
+    return { ok: false, reason: "no_speech" };
+  }
 
   const transcribeClip: (clipInput: {
     readonly audio_wav_base64: string;
