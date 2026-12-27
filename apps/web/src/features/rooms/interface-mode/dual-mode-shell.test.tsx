@@ -157,7 +157,7 @@ describe("Everyday / Engineering Dual-Mode Shell (Phase 1A)", () => {
 
   it("shows restrained EngineeringRouteBanner on direct engineering routes in Everyday Mode and hot-switches in place", () => {
     renderWithMode(<EngineeringRouteBanner tenantId="tenant-1" />, {
-      initialEntries: ["/t/tenant-1/apps"],
+      initialEntries: ["/t/tenant-1/apps/webhooks"],
     });
 
     const banner = screen.getByTestId("engineering-route-banner");
@@ -168,9 +168,18 @@ describe("Everyday / Engineering Dual-Mode Shell (Phase 1A)", () => {
     expect(screen.queryByTestId("engineering-route-banner")).toBeNull();
   });
 
-  it("does not render EngineeringRouteBanner on Everyday routes", () => {
+  it("does not render EngineeringRouteBanner on Everyday routes including /apps", () => {
+    const libraryView = renderWithMode(
+      <EngineeringRouteBanner tenantId="tenant-1" />,
+      {
+        initialEntries: ["/t/tenant-1/library"],
+      },
+    );
+    expect(screen.queryByTestId("engineering-route-banner")).toBeNull();
+    libraryView.unmount();
+
     renderWithMode(<EngineeringRouteBanner tenantId="tenant-1" />, {
-      initialEntries: ["/t/tenant-1/library"],
+      initialEntries: ["/t/tenant-1/apps"],
     });
     expect(screen.queryByTestId("engineering-route-banner")).toBeNull();
   });

@@ -61,7 +61,7 @@ describe("interface layout policy", () => {
     expect(policy.showTurnCodeDiffDrawer).toBe(false);
     expect(policy.showLiveRunCliDetails).toBe(false);
     expect(policy.simplifyApprovalCards).toBe(true);
-    expect(policy.allowEverydayLabsEntries).toBe(true);
+    expect(policy.allowEverydayLabsEntries).toBe(false);
     expect(policy.allowedRightPanelTabs).toEqual(
       EVERYDAY_ALLOWED_RIGHT_PANEL_TABS,
     );
@@ -242,17 +242,28 @@ describe("interface layout policy", () => {
     expect(restored.fellBackFromTabId).toBeNull();
   });
 
-  it("identifies Engineering-only routes for the direct-link banner", () => {
+  it("identifies Engineering-only routes for the direct-link banner without duplicating Labs route gates", () => {
     expect(isEngineeringOnlyRoute("/t/tenant-1/studio", "tenant-1")).toBe(
       false,
     );
     expect(
       isEngineeringOnlyRoute("/t/tenant-1/studio/session-2", "tenant-1"),
     ).toBe(false);
-    expect(isEngineeringOnlyRoute("/t/tenant-1/apps", "tenant-1")).toBe(true);
+    expect(isEngineeringOnlyRoute("/t/tenant-1/briefing", "tenant-1")).toBe(
+      false,
+    );
+    expect(isEngineeringOnlyRoute("/t/tenant-1/radio", "tenant-1")).toBe(false);
+    expect(isEngineeringOnlyRoute("/t/tenant-1/apps", "tenant-1")).toBe(false);
+    expect(isEngineeringOnlyRoute("/t/tenant-1/apps/", "tenant-1")).toBe(false);
     expect(
       isEngineeringOnlyRoute("/t/tenant-1/apps/webhooks", "tenant-1"),
     ).toBe(true);
+    expect(
+      isEngineeringOnlyRoute("/t/tenant-1/apps/webhooks/logs", "tenant-1"),
+    ).toBe(true);
+    expect(isEngineeringOnlyRoute("/t/tenant-1/computers", "tenant-1")).toBe(
+      true,
+    );
     expect(
       isEngineeringOnlyRoute("/t/tenant-1/rooms/room-1/chat", "tenant-1"),
     ).toBe(false);

@@ -50,7 +50,7 @@ const EMPTY_ROOMS: readonly TeamHubRoomListItem[] = [];
  */
 export function BotFmMiniBar(props: BotFmMiniBarProps) {
   const labs = useExperimentalFeaturesControl();
-  const enabled = labs.isRawEnabled("voice-companion-bot-fm");
+  const enabled = labs.isEffectiveEnabled("voice-companion-bot-fm");
   useEffect(() => {
     if (!enabled) {
       resetBotFmSession();

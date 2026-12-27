@@ -171,7 +171,7 @@ const EVERYDAY_POLICY: InterfaceLayoutPolicy = {
   showTurnCodeDiffDrawer: false,
   showLiveRunCliDetails: false,
   simplifyApprovalCards: true,
-  allowEverydayLabsEntries: true,
+  allowEverydayLabsEntries: false,
 };
 
 const ENGINEERING_POLICY: InterfaceLayoutPolicy = {
@@ -331,17 +331,27 @@ export function resolvePrimaryNavForPolicy(
   };
 }
 
+const ENGINEERING_ONLY_ROUTE_PREFIXES = [
+  "/apps/webhooks/",
+  "/computers/",
+] as const;
+
 /**
- * Returns true when an Everyday user has landed directly on an Engineering-only
- * route (for example developer connectors) via deep link
- * or bookmark.
+ * Returns true when an Everyday user has landed directly on a non-Labs
+ * Engineering-only route (such as developer webhooks or computers) via deep
+ * link or bookmark. `/apps` is Everyday-accessible, and Labs routes
+ * (`/studio`, `/briefing`, `/radio`, `/library/life-alchemy`) are already
+ * handled by `ExperimentalRouteGate` so they stay excluded here to avoid
+ * stacking duplicate top banners.
  */
 export function isEngineeringOnlyRoute(
   pathname: string,
   tenantId: string,
 ): boolean {
-  // Match the full connectors segment, including direct links to its children.
+  const normalized = pathname.endsWith("/") ? pathname : `${pathname}/`;
   return [tenantId, encodeURIComponent(tenantId)].some((id) =>
-    (pathname + "/").startsWith("/t/" + id + "/apps/"),
+    ENGINEERING_ONLY_ROUTE_PREFIXES.some((prefix) =>
+      normalized.startsWith(`/t/${id}${prefix}`),
+    ),
   );
 }
