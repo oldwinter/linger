@@ -55,6 +55,7 @@ func TestR12LegacyJoinConsistent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer b.Close(context.Background())
 	next := b.client.Transport
 	if next == nil {
 		next = http.DefaultTransport

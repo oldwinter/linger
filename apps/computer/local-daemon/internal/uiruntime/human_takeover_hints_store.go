@@ -229,9 +229,22 @@ func clearCUAHintsMemoryTouches(workspaceDir string) {
 // and window-scoped recall of .linger-cua-hints.json inside one workspace
 // directory. It never writes silently on reads or empty lookups.
 type CUAHintsStore struct {
-	workspaceDir string
-	filePath     string
-	now          func() time.Time
+	workspaceDir   string
+	filePath       string
+	now            func() time.Time
+	renameInRoot   func(root *os.Root, oldName, newName string) error
+	isRetryableErr func(error) bool
+	retryBackoffs  []time.Duration
+	sleepFn        func(time.Duration)
+}
+
+var defaultCUAHintsRenameBackoffs = []time.Duration{
+	15 * time.Millisecond,
+	30 * time.Millisecond,
+	60 * time.Millisecond,
+	120 * time.Millisecond,
+	200 * time.Millisecond,
+	300 * time.Millisecond,
 }
 
 // NewCUAHintsStore constructs a hints store rooted at workspaceDir.
@@ -454,7 +467,7 @@ func (s *CUAHintsStore) ClearAll() error {
 		}
 		return statErr
 	}
-	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+	if fi.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 || !fi.Mode().IsRegular() {
 		return ErrCUAHintUnsafePath
 	}
 	if err := s.saveLocked(nil); err != nil {
@@ -637,7 +650,7 @@ func (s *CUAHintsStore) ensureNonSymlinkWorkspaceDirLocked(createIfMissing bool)
 			return err
 		}
 	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+	if info.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 || !info.IsDir() {
 		return ErrCUAHintUnsafePath
 	}
 	return nil
@@ -666,7 +679,7 @@ func (s *CUAHintsStore) loadLocked() ([]CUAHintEntry, error) {
 		}
 		return nil, err
 	}
-	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() || fi.Size() > MaxCUAHintsFileBytes {
+	if fi.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 || !fi.Mode().IsRegular() || fi.Size() > MaxCUAHintsFileBytes {
 		return nil, ErrCUAHintUnsafePath
 	}
 	f, err := root.Open(CUAHintsFileName)
@@ -747,7 +760,7 @@ func (s *CUAHintsStore) saveLocked(entries []CUAHintEntry) error {
 	payload = append(payload, '\n')
 
 	tmpName := ".linger-cua-hints-" + rand.Text() + ".tmp"
-	tmp, err := root.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	tmp, err := createPrivateHintsTempFile(root, s.workspaceDir, tmpName)
 	if err != nil {
 		return err
 	}
@@ -757,10 +770,6 @@ func (s *CUAHintsStore) saveLocked(entries []CUAHintEntry) error {
 			_ = root.Remove(tmpName)
 		}
 	}()
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return err
-	}
 	if _, err := tmp.Write(payload); err != nil {
 		_ = tmp.Close()
 		return err
@@ -772,11 +781,52 @@ func (s *CUAHintsStore) saveLocked(entries []CUAHintEntry) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := root.Rename(tmpName, CUAHintsFileName); err != nil {
+	if err := s.renameHintsFileLocked(root, tmpName, CUAHintsFileName); err != nil {
 		return err
 	}
 	cleanup = false
 	return nil
+}
+
+func (s *CUAHintsStore) renameHintsFileLocked(root *os.Root, tmpName, targetName string) error {
+	renameFn := s.renameInRoot
+	if renameFn == nil {
+		renameFn = func(r *os.Root, oldName, newName string) error {
+			return r.Rename(oldName, newName)
+		}
+	}
+	retryableFn := s.isRetryableErr
+	if retryableFn == nil {
+		retryableFn = isTransientHintsRenameError
+	}
+	backoffs := s.retryBackoffs
+	if backoffs == nil {
+		backoffs = defaultCUAHintsRenameBackoffs
+	}
+	sleepFn := s.sleepFn
+	if sleepFn == nil {
+		sleepFn = time.Sleep
+	}
+
+	for attempt := 0; ; attempt++ {
+		if attempt > 0 {
+			if fi, statErr := root.Lstat(targetName); statErr == nil {
+				if fi.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 || !fi.Mode().IsRegular() {
+					return ErrCUAHintUnsafePath
+				}
+			} else if !errors.Is(statErr, os.ErrNotExist) {
+				return statErr
+			}
+		}
+		err := renameFn(root, tmpName, targetName)
+		if err == nil {
+			return nil
+		}
+		if !retryableFn(err) || attempt >= len(backoffs) {
+			return err
+		}
+		sleepFn(backoffs[attempt])
+	}
 }
 
 func evictCUAHintsLRU(entries []CUAHintEntry, maxEntries int) []CUAHintEntry {

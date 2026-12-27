@@ -42,6 +42,8 @@ import { subscribeCommandPalettePins } from "@/features/search/command-palette-l
 import { sidebarStreamMessages } from "@/features/rooms/sidebar-stream-lingerx/sidebar-stream.messages";
 import { subscribeSidebarStreamPreferences } from "@/features/rooms/sidebar-stream-lingerx/sidebar-stream-storage";
 import { subscribeRememberedAgentModelReasoningEfforts } from "@/features/rooms/members/model-reasoning-effort-memory";
+import { htmlArtifactWorkbenchMessages } from "@/features/rooms/files/html-artifact-workbench-lingerx/html-artifact-workbench.messages";
+import { subscribeHtmlViewportPreferences } from "@/features/rooms/files/html-artifact-workbench-lingerx/html-viewport-preference";
 import { b14aModelCalmExportMessages } from "@/i18n/b14a-model-calm-export.messages";
 import { commonMessages } from "@/i18n/common.messages";
 import type { Message } from "@/i18n/messages";
@@ -99,6 +101,8 @@ const browserPreferenceLabels: Readonly<Record<string, Message<string>>> = {
     b14aModelCalmExportMessages.browserPreferenceLabel,
   "features/artifacts/artifact-last-viewed.ts":
     artifactDiffExportMessages.browserPreferenceLabel,
+  "features/rooms/files/html-artifact-workbench-lingerx/html-viewport-preference.ts":
+    htmlArtifactWorkbenchMessages.browserPreferenceLabel,
 };
 
 /**
@@ -156,6 +160,7 @@ export function BrowserPreferencesSettings({
       subscribeSidebarStreamPreferences(refresh),
       subscribeRememberedAgentModelReasoningEfforts(refresh),
       subscribeArtifactLastViewed(refresh),
+      subscribeHtmlViewportPreferences(refresh),
     ];
     refresh();
     return () => {

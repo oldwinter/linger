@@ -181,6 +181,14 @@ func windowsProcessExeBaseOS(pid int64) string {
 	return exeBase
 }
 
+func windowsProcessAUMIDOS(pid int64) string {
+	if pid <= 0 {
+		return ""
+	}
+	_, aumid := windowsProcessIdentity(uint32(pid))
+	return aumid
+}
+
 func windowsInspectWindowOS(pid, windowID int64) windowsWindowIdentity {
 	if windowID <= 0 {
 		return windowsWindowIdentity{}

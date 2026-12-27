@@ -1258,6 +1258,7 @@ export function ArtifactPreviewSurface({
             ) : (
               <ArtifactContentRendererLoader
                 blob={preview.blob}
+                documentId={documentId}
                 filename={preview.version.filename}
                 kind={preview.decision.kind}
                 mediaType={resolveArtifactPreviewMediaType(
@@ -1271,6 +1272,7 @@ export function ArtifactPreviewSurface({
                 sourceSizeBytes={preview.sourceSizeBytes}
                 readingPosition={preview.readingPosition}
                 textContent={preview.textContent}
+                versionId={preview.version.id ?? versionId}
               />
             )}
           </ArtifactReadingViewport>

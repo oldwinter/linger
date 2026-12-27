@@ -1,6 +1,6 @@
 import Layers01Icon from "@hugeicons/core-free-icons/Layers01Icon";
 import { lazy, Suspense, type ComponentType, type ReactNode } from "react";
-import { useNavigate, useParams } from "react-router";
+import { Navigate, useLocation, useNavigate, useParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -38,12 +38,37 @@ export function CoreModuleRouteGate({
   readonly moduleId: CoreModuleId;
 }) {
   const t = useT();
+  const location = useLocation();
   const navigate = useNavigate();
   const { tenantId } = useParams();
   const modules = useCoreModules();
 
   if (modules.isEnabled(moduleId)) {
     return <>{children}</>;
+  }
+
+  // Web Search stays independently accessible when External Connectors is off:
+  // redirect `/apps?tab=web-search` (or `?category=web-search`) back to the
+  // fallback Tools panel instead of stranding the user behind the disabled gate.
+  if (moduleId === "external-connectors" && tenantId) {
+    const searchParams = new URLSearchParams(location.search);
+    const requestedTab =
+      searchParams.get("tab") ?? searchParams.get("category");
+    if (requestedTab === "web-search") {
+      searchParams.delete("tab");
+      searchParams.delete("category");
+      const nextSearch = searchParams.toString();
+      return (
+        <Navigate
+          replace
+          to={{
+            pathname: `/t/${encodeURIComponent(tenantId)}/settings/tools/web-search`,
+            search: nextSearch ? `?${nextSearch}` : "",
+            hash: location.hash,
+          }}
+        />
+      );
+    }
   }
 
   const moduleName = t(MODULE_TITLE_BY_ID[moduleId]);

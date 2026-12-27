@@ -769,4 +769,58 @@ describe("command errors name what to fix", () => {
       dispatched: true,
     });
   });
+
+  it("isolates throwing onExecute and onResult observers so pre-request writes never become outcome_unknown", async () => {
+    const workDir = await mkdtemp(
+      path.join(tmpdir(), "teamhub-observer-guard-"),
+    );
+    roots.push(workDir);
+    const env = writeCliConfig(path.join(workDir, "cfg"), {
+      url: "https://teamhub.test",
+      token: "th_agent_observer_test_token",
+      scope: { kind: "room", id: "room_one" },
+    });
+    const stdout: string[] = [];
+    const stderr: string[] = [];
+    const fetcher = vi.fn<typeof fetch>(async () =>
+      Response.json({
+        id: "room_one",
+        tenant_id: "tenant_1",
+        name: "Safe Name",
+        kind: "room",
+        archived: false,
+        created_at: "2026-10-01T00:00:00Z",
+        updated_at: "2026-12-27T00:00:00Z",
+      }),
+    );
+
+    const code = await runCli(
+      ["room", "update", "room_one", "--name", "Safe Name", "--json"],
+      {
+        cwd: workDir,
+        env,
+        fetch: fetcher,
+        stdout: (chunk) => {
+          stdout.push(chunk);
+        },
+        stderr: (chunk) => {
+          stderr.push(chunk);
+        },
+        onExecute: () => {
+          throw new Error("observer onExecute boom");
+        },
+        onResult: () => {
+          throw new Error("observer onResult boom");
+        },
+      },
+    );
+
+    expect(code).toBe(0);
+    expect(stderr.join("")).toBe("");
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(stdout.join(""))).toMatchObject({
+      id: "room_one",
+      name: "Safe Name",
+    });
+  });
 });

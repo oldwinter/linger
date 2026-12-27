@@ -14,6 +14,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
 )
 
 // windowsAgentBrowser describes one installed Windows browser usable for
@@ -248,6 +250,17 @@ func (c *cuaSession) launchWindowsAgentBrowserWithOptions(ctx context.Context, s
 	b, err := pickWindowsAgentBrowser(selector, c.op.manager.env, windowsDefaultBrowserProgID())
 	if err != nil {
 		return nil, err
+	}
+	if c.op != nil {
+		exeBase := permission.NormalizeWindowsAppPathBase(b.Executable)
+		if blockErr := c.op.blockedTargetError(&permission.Desktop{
+			App:            b.Name,
+			ProcessName:    firstNonEmptyCuaToken(exeBase, b.Name),
+			ExeBase:        exeBase,
+			SkipPerAppGate: true,
+		}); blockErr != nil {
+			return nil, blockErr
+		}
 	}
 	if err := c.op.manager.coolingSite([]string{site}); err != nil {
 		return nil, err
