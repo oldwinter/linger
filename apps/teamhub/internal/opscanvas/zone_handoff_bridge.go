@@ -238,6 +238,10 @@ func (e *projectZoneEngine) ActiveZoneBindingsForHandoff(
 // ValidateHandoffZoneAttribution re-verifies before handoff dispatch or
 // approval that every recorded zone binding is still active, unpaused, at the
 // same PauseEpoch, owned by accountID, and still contains every bound member.
+// Precedence across multi-zone bindings is deterministic and independent of
+// ZoneID sort order: permanent structural invalidation (deleted/archived)
+// takes precedence over active pause, which takes precedence over stale pause
+// epoch or member removal.
 func (e *projectZoneEngine) ValidateHandoffZoneAttribution(
 	tenantID, accountID string,
 	bindings []persistedHandoffZoneBinding,
@@ -246,16 +250,16 @@ func (e *projectZoneEngine) ValidateHandoffZoneAttribution(
 	if len(bindings) == 0 {
 		return "", "", false, nil
 	}
-	tenantID = strings.TrimSpace(tenantID)
-	accountID = strings.TrimSpace(accountID)
-	if e == nil || e.store == nil || tenantID == "" || accountID == "" {
-		return strings.TrimSpace(bindings[0].ZoneID), "zone_deleted", false, nil
-	}
-
 	sorted := append([]persistedHandoffZoneBinding(nil), bindings...)
 	sort.Slice(sorted, func(i, j int) bool {
 		return sorted[i].ZoneID < sorted[j].ZoneID
 	})
+	tenantID = strings.TrimSpace(tenantID)
+	accountID = strings.TrimSpace(accountID)
+	if e == nil || e.store == nil || tenantID == "" || accountID == "" {
+		return strings.TrimSpace(sorted[0].ZoneID), "zone_deleted", false, nil
+	}
+
 	srcNorm := source.Normalize()
 	tgtNorm := target.Normalize()
 
@@ -270,6 +274,7 @@ func (e *projectZoneEngine) ValidateHandoffZoneAttribution(
 				byID[z.ZoneID] = z
 			}
 		}
+		// Priority 1: permanent structural invalidation (deleted or archived).
 		for _, b := range sorted {
 			z, exists := byID[b.ZoneID]
 			if !exists {
@@ -282,16 +287,22 @@ func (e *projectZoneEngine) ValidateHandoffZoneAttribution(
 				reasonCode = "zone_archived"
 				return nil
 			}
-			if z.Paused {
+		}
+		// Priority 2: active pause on any bound zone.
+		for _, b := range sorted {
+			if byID[b.ZoneID].Paused {
 				invalidZoneID = b.ZoneID
 				reasonCode = "zone_paused"
 				currentlyPaused = true
 				return nil
 			}
+		}
+		// Priority 3: stale PauseEpoch or removed bound member.
+		for _, b := range sorted {
+			z := byID[b.ZoneID]
 			if z.PauseEpoch != b.PauseEpoch {
 				invalidZoneID = b.ZoneID
 				reasonCode = "zone_paused"
-				currentlyPaused = false
 				return nil
 			}
 			if len(b.RoomIDs) > 0 || len(b.AgentIDs) > 0 {
