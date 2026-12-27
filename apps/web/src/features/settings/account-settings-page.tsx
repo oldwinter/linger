@@ -50,6 +50,7 @@ import { teamHubData, teamHubDone } from "@/features/teamhub/teamhub-api";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubAccountProfile } from "@/features/teamhub/teamhub-types";
+import { commonMessages } from "@/i18n/common.messages";
 import { isLanguage, LANGUAGES, setLanguage } from "@/i18n/language";
 import { InterfaceLayoutSwitcher } from "@/features/rooms/interface-mode/interface-layout-switcher";
 import { resolveLayoutPolicyFromContext } from "@/features/rooms/interface-mode/layout-policy";
@@ -73,6 +74,7 @@ import { ChangePasswordDialog } from "./change-password-dialog";
 import { DesktopDockVisibilitySettingsLingerx } from "./desktop-dock-visibility-settings-lingerx";
 import { DesktopHapticsSettingsLingerx } from "./desktop-haptics-settings-lingerx";
 import { DesktopNotificationsSettings } from "./desktop-notifications-settings";
+import { PowerSavingSettingRow } from "./power-saving-setting-row";
 import { RestartRecoverySettings } from "./restart-recovery-settings";
 import { settingsMessages } from "./settings.messages";
 import {
@@ -216,6 +218,7 @@ function GeneralPreferencesSection({ accountId }: { accountId?: string }) {
         ) : null}
         <AppearanceSettingRow />
         <LiveAtmosphereSettingRow />
+        <PowerSavingSettingRow />
         {layoutPolicy.showSettingsEngineeringTelemetry ? (
           <ReplyTelemetrySettingsRow />
         ) : null}
@@ -293,12 +296,20 @@ export function AccountSettingsPage() {
           <Skeleton className="mt-5 h-40 w-full" />
         </div>
       ) : accountQuery.error ? (
-        <p
-          className="rounded-xl border border-(--app-status-danger-border) bg-(--app-status-danger-surface) p-4 text-sm text-(--app-status-danger-text) [overflow-wrap:anywhere]"
-          role="alert"
-        >
-          {accountQuery.error.message}
-        </p>
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-(--app-status-danger-border) bg-(--app-status-danger-surface) p-4 text-sm text-(--app-status-danger-text)">
+          <p className="min-w-0 flex-1 [overflow-wrap:anywhere]" role="alert">
+            {accountQuery.error.message}
+          </p>
+          <Button
+            loading={accountQuery.isFetching}
+            onClick={() => void accountQuery.refetch()}
+            size="compact"
+            tone="secondary"
+            type="button"
+          >
+            {t(commonMessages.tryAgain)}
+          </Button>
+        </div>
       ) : (
         <AccountProfileHero
           account={accountQuery.data}
@@ -559,7 +570,7 @@ function LiveAtmosphereSettingRow() {
         <div
           aria-label={t(liveAtmosphereMessages.previewLabel)}
           className={cn(
-            "relative mt-3 overflow-hidden rounded-xl border transition-[border-color,background-color] duration-300 motion-reduce:transition-none",
+            "relative mt-3 overflow-hidden rounded-xl border transition-colors duration-300 motion-reduce:transition-none",
             previewState === "active"
               ? "border-border/85 bg-card"
               : "border-border/65 bg-muted/45",

@@ -498,4 +498,114 @@ describe("LocalModelCheckupModal", () => {
     fireEvent.click(screen.getByRole("button", { name: "Close" }));
     expect(onClose).toHaveBeenCalledTimes(1);
   });
+
+  it("renders Expert View and verification ledger cleanly when policy, sampling_progress, and Go slices are null", async () => {
+    const overview = {
+      ...makeOverview({
+        active_verification: {
+          ...makeVerification({ verdict: "collecting" }),
+          deltas: null,
+        } as unknown as ReturnType<typeof makeVerification>,
+        latest_report: makeReport({
+          findings: [
+            {
+              ...makeFinding({ finding_id: "f-null-slices" }),
+              evidence_metrics: null,
+              external_holders: null,
+              manual_commands: null,
+              param_diffs: null,
+              sparkline_points: null,
+            } as unknown as ReturnType<typeof makeFinding>,
+          ],
+          low_sample_warning: true,
+        }),
+        snapshots: [
+          {
+            ...makeSnapshot(),
+            param_diffs: null,
+          } as unknown as ReturnType<typeof makeSnapshot>,
+        ],
+        status: "advisory",
+      }),
+      policy: null,
+      sampling_progress: null,
+    } as unknown as ReturnType<typeof makeOverview>;
+
+    const client = createMockCheckupClient({
+      onGetOverview: () => overview,
+    });
+
+    renderModal(
+      <LocalModelCheckupModal
+        client={client}
+        computerId="cmp-mac-1"
+        initialOverview={overview}
+        onClose={vi.fn()}
+        open
+        tenantId="tenant-1"
+      />,
+    );
+
+    expect(
+      await screen.findByTestId("checkup-expert-view"),
+    ).toBeInTheDocument();
+    expect(screen.getByTestId("checkup-policy-notice")).toHaveAttribute(
+      "data-policy-mode",
+      "recommend_only",
+    );
+    expect(
+      screen.getByTestId("checkup-verification-ledger"),
+    ).toBeInTheDocument();
+  });
+
+  it("deduplicates synchronous double-clicks on modal Run checkup and Apply actions and releases locks after settlement", async () => {
+    let resolveRun: (() => void) | null = null;
+    const onRun = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          resolveRun = () =>
+            resolve({
+              overview: makeOverview({ status: "advisory" }),
+              report: makeReport(),
+            });
+        }),
+    );
+    const overview = makeOverview({ status: "advisory" });
+    const client = createMockCheckupClient({
+      onGetOverview: () => overview,
+      onRun,
+    });
+
+    renderModal(
+      <LocalModelCheckupModal
+        client={client}
+        computerId="cmp-mac-1"
+        initialOverview={overview}
+        onClose={vi.fn()}
+        open
+        tenantId="tenant-1"
+      />,
+    );
+
+    const runBtn = await screen.findByTestId("expert-run-checkup-button");
+    fireEvent.click(runBtn);
+    fireEvent.click(runBtn);
+    await waitFor(() => {
+      expect(onRun).toHaveBeenCalledTimes(1);
+      expect(resolveRun).not.toBeNull();
+    });
+
+    resolveRun!();
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("expert-run-checkup-button"),
+      ).not.toBeDisabled();
+    });
+
+    fireEvent.click(screen.getByTestId("expert-run-checkup-button"));
+    await waitFor(() => {
+      expect(onRun).toHaveBeenCalledTimes(2);
+    });
+    resolveRun!();
+  });
 });

@@ -1834,7 +1834,7 @@ export function HerdrCoreWorkbench({
           className={cn(
             "text-foreground",
             effectiveInternalFullscreen
-              ? "fixed inset-2 z-[61] flex flex-col overflow-hidden rounded-xl border border-border bg-card shadow-[var(--town-shadow-lg)] sm:inset-3 [[data-desktop-chrome='inset']_&]:top-[calc(var(--desktop-inset-top,38px)+6px)] [[data-desktop-chrome='overlay']_&]:top-[calc(max(env(titlebar-area-height,44px),44px)_+_6px)]"
+              ? "fixed inset-2 z-[61] flex flex-col overflow-hidden rounded-xl border border-border bg-card shadow-lg sm:inset-3 [[data-desktop-chrome='inset']_&]:top-[calc(var(--desktop-inset-top,38px)+6px)] [[data-desktop-chrome='overlay']_&]:top-[calc(max(env(titlebar-area-height,44px),44px)_+_6px)]"
               : "h-full min-h-0 w-full",
           )}
           data-fullscreen={effectiveInternalFullscreen ? "true" : undefined}

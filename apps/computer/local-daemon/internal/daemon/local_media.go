@@ -1206,6 +1206,29 @@ func (s *LocalMediaService) Close(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
+// ImageStatus reports mflux availability and per-preset readiness for
+// local image generation consumers such as Unified Gateway.
+func (s *LocalMediaService) ImageStatus() multimodal.MFluxStatus {
+	if s == nil || s.mflux == nil {
+		return multimodal.MFluxStatus{
+			Installed:      false,
+			InstallHint:    multimodal.MFluxInstallHint,
+			IdleTTLSeconds: int(multimodal.DefaultMFluxIdleTTL.Seconds()),
+			Presets:        multimodal.BuiltinImagePresets(),
+		}
+	}
+	return s.mflux.Status()
+}
+
+// GenerateImage runs a local mflux image generation request under MemoryArbiter
+// coordination without going through the loopback HTTP descriptor.
+func (s *LocalMediaService) GenerateImage(ctx context.Context, req multimodal.ImageGenerateRequest) (multimodal.ImageGenerateResult, error) {
+	if s == nil || s.mflux == nil {
+		return multimodal.ImageGenerateResult{}, &multimodal.MFluxNotInstalledError{Hint: multimodal.MFluxInstallHint}
+	}
+	return s.mflux.Generate(ctx, req)
+}
+
 // Handler returns the authenticated HTTP handler serving the local media API.
 func (s *LocalMediaService) Handler() http.Handler {
 	mux := http.NewServeMux()

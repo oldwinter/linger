@@ -33,6 +33,7 @@ import type {
 import { useT } from "@/i18n/use-translation";
 import { agentRuntimeMessages } from "../members/agent-runtime.messages";
 import type { AgentRuntimeUpdateInput } from "../members/edit-agent-runtime-dialog";
+import { rememberConfirmedAgentRuntimeTransition } from "../members/model-reasoning-effort-memory";
 import {
   reasoningEffortLabel,
   reasoningEffortShortLabel,
@@ -325,9 +326,13 @@ function RuntimeSettingsEntry({
     getScopeSwitchInFlight,
   );
   const lastHandledOpenNonceRef = useRef(externalOpenNonce);
+  const pendingPreviousRegistrationRef = useRef<TeamHubTenantAgent | undefined>(
+    undefined,
+  );
   const update = useMutation({
-    mutationFn: (input: AgentRuntimeUpdateInput) =>
-      teamHubData(
+    mutationFn: (input: AgentRuntimeUpdateInput) => {
+      pendingPreviousRegistrationRef.current = effectiveRegistration;
+      return teamHubData(
         client.api.PATCH("/v0/tenants/{tenantId}/agents/{agentId}", {
           params: {
             path: { tenantId, agentId: effectiveRegistration.actor.id },
@@ -345,8 +350,16 @@ function RuntimeSettingsEntry({
             ...(roomId ? { source_room_id: roomId } : {}),
           },
         }),
-      ),
+      );
+    },
     onSuccess: (updated) => {
+      rememberConfirmedAgentRuntimeTransition({
+        computers: computers.data?.items,
+        previousRegistration: pendingPreviousRegistrationRef.current,
+        tenantId,
+        updated,
+      });
+      pendingPreviousRegistrationRef.current = undefined;
       recordConfirmedAgent(updated);
       queryClient.setQueryData(
         tenantAgentsQueryKey(tenantId),

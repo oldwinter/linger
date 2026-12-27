@@ -34,10 +34,14 @@ Another Me 不是只会死板提醒的脚本——它会通过 **Dreaming（夜�
    - **Create and delegate**：自动创建工作项并委派给对应助手推进。
    - 规则详情页会完整记录每条规则下已执行过的授权动作，方便随时回溯或撤销授权。
 
-### 夜间策展透明度与每日自动记忆裁剪
+### 夜间策展透明度、受保护永久规则与相处默契（自动成长）
 
 - **Wiki 首页夜间策展状态卡**：前往 **Wiki** 首页即可查看 **Nightly memory curation** 状态卡——极简模式用直观语句展示最近备份时间，专家模式展示生效规则数、观察中影子规则数、待消化线索数以及最近一次夜间快照的文件数，并支持一键跳转至 **Recovery 快照** 或 **My Rules** 管理。
-- **每日 Dream 裁剪与渐进容量上限**：后台 Dreaming 会按日执行自动记忆整理与渐进式容量上限裁剪，淘汰冗余过时条目并同步修正上下文占用面板中的提示词记忆体积遥测，避免工作记忆无限膨胀。
+- **每日 Dream 裁剪与受保护永久规则**：后台 Dreaming 会按日执行自动记忆整理与渐进式容量上限裁剪，淘汰冗余过时条目并同步修正上下文占用面板中的提示词记忆体积遥测，避免工作记忆无限膨胀。对于 `MEMORY.md` 中带有显式保护标记（`[permanent]` / `[pinned]` / `[protected]` / `[keep]` / `[locked]` / `[immutable]` 或对应 HTML 注释）、工具链版本底线、环境变量锁定或常驻红线/偏好规则的条目，系统会自动标注 `[PROTECTED]`，严禁夜间 Dreaming 将其淘汰、降级或改写；若出现违规整理操作会被安全跳过而不影响其余有效整理提交。
+- **相处默契（自动成长 / Working chemistry，仅桌面端，非 Labs）**：在 **Settings › My Rules**（Another Me 专属，顶部横幅明确声明软性格默契优先级**永远低于**上方硬规则与永久红线）以及每个助手右侧栏的 **Agent Info** 中，提供轻量级 sidecar 特质反思卡（纯网页访问时温和提示在桌面端查看管理）：
+  - **自动成长与手动自省**：租户默认开启 **自动成长（Auto-grow）**（默认每 **3 天**复盘一次，可选 `每 3 / 7 / 14 / 30 天`），仅在同时满足冷却到期、累计至少 **12 条**直接人类消息且距上次发言已满 **30 分钟静默窗口**（保护提示词缓存）后自动运行；也可点击 **现在自省一次（Reflect now）** 跳过天数冷却与静默期立即自省（仍需 ≥ 12 条消息并受三层护栏约束）。
+  - **容量与用户掌控**：每个助手最多沉淀 **15 条**简洁纯文本习惯（每条 ≤ 200 字），支持逐条 **锁定 / 解锁**（锁定条目不会被自动替换）、**删除**，以及针对被替换旧条目的 **恢复旧条（Restore previous）**。
+  - **提示词缓存友好与本地隐私边界**：反思**绝不修改** `SOUL.md`、`## Never`、`## Permanent Rules` 或 `MEMORY.md`，仅在全新会话首轮或上下文压缩后以最低优先级 `<evolved-traits priority="lowest">` 注入一次（后续轮次零额外字节）；三层护栏自动拦截 PII/密钥、文件路径/命令、越权指令及与硬规则的冲突；数据仅存于本机 `0700`/`0600` 隔离目录，飞行模式下仅复用已加载本地模型（绝不联网、绝不冷唤醒待机模型）。
 
 ## 多助手管理
 
@@ -95,7 +99,7 @@ Another Me 不是只会死板提醒的脚本——它会通过 **Dreaming（夜�
 
 前往 **Settings › 扩展 › Skills**（`/t/:tenantId/settings/skills`）或在任意助手右侧栏打开 **Skills** 子标签页，可集中管理平台内置 Skill（Platform library）、工作区 Skill 与本机导入的自定义 Skill：
 
-- **一键导入、附加素材与历史版本无损恢复**：支持直接编写新的 `SKILL.md`、上传 Skill 包或从本机目录一键导入独立 Skill 清单（支持 Preview 渲染视图与 Source 源码视图切换）；编辑共享 Skill 时会为你创建并绑定私有版本，不改动原共享版本。对于自己拥有且仍可编辑的技能，可以在详情页管理 **`assets/` 附加素材**（在线新建/编辑 ≤ 256 KiB 的 UTF-8 文本，或上传图片与 PDF 等本地文件，单文件 ≤ 8 MiB、打包总大小 ≤ 16 MiB，请勿包含密钥）。在 **历史版本** 中恢复仍可用的旧版时，系统会用当时的说明与素材**新建一个版本**，保留原有版本。若恢复操作指定了已绑定的助手，只有该助手会切换到新版本。未指定助手时，所有绑定保持不变。对于自己拥有且不超过 2 MiB 的技能版本，本次会话可缓存发布前的快照（每个技能最多 3 份）。历史记录或绑定加载失败时，仍可下载已缓存的快照。
+- **一键导入、附加素材与历史版本无损恢复**：支持直接编写新的 `SKILL.md`、上传 Skill 包或从本机目录一键导入独立 Skill 清单（支持 Preview 渲染视图与 Source 源码视图切换；本地 Skill 来源标签已完整中文化为 `用户目录 / 仓库 / 投影目录`，描述 1,024 字符上限按完整字素簇截断绝不拆碎 Emoji）；编辑共享 Skill 时会为你创建并绑定私有版本，不改动原共享版本，且切换不同助手时行内编辑与版本恢复状态严格隔离。对于自己拥有且仍可编辑的技能，可以在详情页管理 **`assets/` 附加素材**（在线新建/编辑 ≤ 256 KiB 的 UTF-8 文本，或上传图片与 PDF 等本地文件，单文件 ≤ 8 MiB、打包总大小 ≤ 16 MiB，请勿包含密钥）。在 **历史版本** 中恢复仍可用的旧版时，系统会用当时的说明与素材**新建一个版本**，保留原有版本。若恢复操作指定了已绑定的助手，只有该助手会切换到新版本。未指定助手时，所有绑定保持不变。对于自己拥有且不超过 2 MiB 的技能版本，本次会话可缓存发布前的快照（每个技能最多 3 份）。历史记录或绑定加载失败时，仍可下载已缓存的快照。
 - **按助手绑定与聊天内 `/skill` 预览**：在助手 **Skills** 面板或 Skills Hub 中可逐个开关、绑定或移除（变更于下一次运行生效；筛选框已支持匹配带前导 `/` 的展示名称）；在聊天流中点击 `/skill` 芯片可打开只读详情弹窗预览版本与指令说明（本机继承的 Skill 可一键跳转至对应助手的 Skills 抽屉查看）。
 
 ### 工作区共享MCP与工具扩展中心
@@ -105,7 +109,9 @@ Another Me 不是只会死板提醒的脚本——它会通过 **Dreaming（夜�
 - **工作区共享 MCP Hub（`/t/:tenantId/settings/mcp`）**：提供 **工作区共享（Workspace shared）** 与 **按 Agent 配置（By Agent）** 两个视图。你可以在工作区层添加 `Streamable HTTP`、`SSE` 或受控本地 `Stdio` MCP 服务器，开启共享继承的助手会自动获得这些能力，无需逐个重复配置；删除共享服务器会立即撤销所有继承助手的代理路由。外部 MCP 强制要求 `https://`，API Key 与令牌必须填入加密请求头或 **Bearer 令牌** 字段（拒绝写入 URL 查询参数或启动参数）；若本机启用了带 MCP 或 Skill 的 DeepSeek 扩展，**MCP** 与 **Skills** 页面也会以只读分区展示来源并标注重名防重复；企业模式下遵循组织安全策略（全局禁用或白名单限制）。
 - **「工具」二级子菜单栏（`/t/:tenantId/settings/tools/*`）**：以二级侧栏集中承载 **9 项真实工具能力**——**电脑操作**（`computer-use`：macOS 权限体检、已授权桌面应用、屏幕指聊、CUA 人类介入自动暂停与实时操作接管）、**浏览器**（`browser`：Chrome 扩展连接与助手标签分组、隔离浏览器与已授权登录网站撤销）、**网络搜索**（`web-search`：密钥引擎、本地免费多引擎兜底与公网网页读取兜底）、**本地知识库**（`knowledge-vaults`）、**界面组件**（`ui-widgets`：活面板/置顶卡片与核心模块/Labs 双向同步开关）、**连接器与 Webhook**（`connectors`：OAuth 应用集成、Google 直连 OAuth、服务商密钥与入站 Webhook；在聊天输入框输入 `@` 也可通过「应用」标签直接发现并跳转连接未接入的外部应用）、**通用命令行工具（Shared CLI Tools，`cli-tools`）**、**凭据金库**（`credential-vault`：仅桌面端，通过操作系统钥匙串加密保存工具登录凭据）以及 **DeepSeek 扩展（`deepseek-extensions`）**。
   - **通用命令行工具（`/t/:tenantId/settings/tools/cli-tools`）**：由本机所有者**一次安装、所有助手共用**，免去逐个助手配置。内置 4 大分类 **19 款精选 CLI 工具**——协作与代码（`gh`、`linear`、`glab`）、知识与效率（`obsidian`、`opencli`、`rg`、`fd`、`yq`、`uv`、`just`、`rclone`、`all-cli`）、云与部署（`vercel`、`wrangler`、`railway`、`netlify`、`aws`）、容器与运维（`docker`、`kubectl`）。支持自动检测 Homebrew / npm 前置环境、`all-cli` 多账号/多集群上下文增强、按状态与精选筛选（日常模式默认聚焦精选工具）；清晰区分 **`已就绪` / `仅系统钥匙串`（解释沙箱无法读取系统钥匙串并提供文件凭证登录命令） / `仅宿主机与终端` / `需登录` / `离线检查`** 状态，支持一键在 LingerX Terminal 打开登录，以及带命令预览、实时输出与取消控制的安装/升级/卸载日志抽屉（飞行模式下仅做本地检测并暂停安装升级）。
-  - **DeepSeek 扩展（`/t/:tenantId/settings/tools/deepseek-extensions`）**：在隔离环境中统一管理 DeepSeek Harness（`dsh`）的**官方内置扩展**（可离线开关）、**官方连接器**（自动检测并提醒与现有 LingerX 飞书/钉钉/企微/Notion/Linear 渠道或连接器的重复冲突）以及**高级/在线目录扩展**（须锁定精确版本或校验源、强制拦截安装期构建脚本并确认非工作区沙箱运行风险）。每次开关或安装都会自动执行**启动安全自检**（校验握手、只读保护与通道输出洁净度），异常时自动回退关闭以保障正常对话；并内置 Cordis 桥接补齐逐字流式回复与严格只读 Look Around 巡检。
+  - **DeepSeek 扩展（`/t/:tenantId/settings/tools/deepseek-extensions`）**：在隔离环境中统一管理 DeepSeek Harness（`dsh`）的**官方内置扩展**（可离线开关）、**官方连接器**（自动检测并提醒与现有 LingerX 飞书/钉钉/企微/Notion/Linear 渠道或连接器的重复冲突）以及**高级/在线目录扩展**（执行**默认拒绝的环境变量白名单**自动剥离云 IAM、无关 LLM 密钥、VCS/注册表令牌及注入变量；Git 源强制要求公网 HTTPS 并锁定 **40 位完整 Commit SHA 或精确 SemVer 标签 `vX.Y.Z`**，拒绝 `main`/`HEAD`/`latest` 等浮动分支及 `file:`/`git+ssh:` 协议，并强制拦截安装期构建脚本与确认非工作区沙箱风险）。每次开关或安装都会自动执行**启动安全自检**（校验握手、只读保护与通道输出洁净度），异常时自动回退关闭以保障正常对话；并内置 Cordis 桥接补齐逐字流式回复与严格只读 Look Around 巡检。
+- **活体收件箱与规则编辑器（Living Drop-Folder Autopilot，`Inbox/_RULES.md`，仅桌面端）**：在 **Settings › 系统 › 存储与文件 › 助手文件夹** 中，每个助手提供 **收件箱规则（Inbox rules）** 弹窗，复用 Markdown 所见即所得预览编辑器配置助手工作目录下的 `Inbox/_RULES.md`（YAML frontmatter + Markdown 指令，上限 128 KiB，默认 `enabled: false` 关闭）。启用后，Local Daemon 的 `os.Root` 沙箱隔离监听服务会自动监测该助手的 `Inbox/` 目录，经符号链接/大小安全过滤、SHA-256 去重与防抖合并为批次，以不可信数据信封（`ExternalUntrustedFile`）连同强制策略守卫（禁止改写系统配置、禁止绕过 Tier C 写入审批、遵循 `airgap_only` 断网要求）派发给助手处理，并将最终成果严格写入 `Outbox/`。
+- **ACP 动态指令发现、Antigravity `/goal` 透传、Active Goal Bar 与目标模式守护**：当助手运行在 Antigravity 等 ACP 兼容运行时上时，本机守护进程会在探测与运行期间自动发现运行时通告的 `available_commands_update` 并经 TeamHub 同步至主聊天与线程面板的 `/` 双栏命令面板（详见 [02 · 房间顶栏、对话流与平静化信息呈现](./02-interface-and-modes.md#房间顶栏对话流与平静化信息呈现)）。Layer 1 引擎指令以结构化 `runtime_directives` 透传并由守护进程提升至 ACP 提示词首位（第 0 字节），绝不依赖自然语言正则匹配，同时对 `/usage` 实施统一拦截保护以防协议卡死。发送 Antigravity **`/goal` 目标模式** 指令时，输入框上方呈现带两级 **停止目标（温和收尾）/ 强制终止** 的 **Active Goal Bar**，Node Services 将后台等待空闲超时看门狗由默认 **15 分钟自动提升至 30 分钟**，持续追踪 `goal_state`（`active / completed / cancelled`）并与 LingerX 回复守卫协调确保多轮推进不误中断；遇到短暂入队失败时斜杠纠偏会自动重试而非丢弃。
 
 ## 本地知识库与ObsidianVault零拷贝挂载
 
@@ -134,7 +140,7 @@ Another Me 不是只会死板提醒的脚本——它会通过 **Dreaming（夜�
 
 ### 管理操作
 
-- 支持按状态筛选（`All` / `Active` / `Paused` / `Event wait` / `Listeners` / `Done`）、按助手/房间筛选以及关键词搜索。
+- 支持按状态筛选（`All` / `Active` / `Paused` / `Event wait` / `Listeners` / `Done`）、按助手/房间筛选以及关键词搜索；创建目标选择器与「定时升级为事件监听」推荐卡片会自动消歧同名房间与助手，错过运行宽限预设（`无 / 15 分钟 / 1 小时 / 6 小时`）已完整本地化。
 - 支持 **By Agent / Room（按归属分组）** 与 **Next run（按最近触发时间排序）** 两种视图。
 - 对任意激活中的自动化可一键 **Run now（立即执行一次）**、暂停/恢复、编辑指令或删除；处于归档房间中的自动化会标注 `Archived · Read-only`，需先恢复房间再编辑或运行。
 
@@ -166,6 +172,9 @@ Another Me 不是只会死板提醒的脚本——它会通过 **Dreaming（夜�
 - 点击创建群聊即可邀请多位专职助手（以及团队成员）进入同一个 **Group Room**，通过 `@` 提及唤醒特定助手发言或接力处理；支持在群聊中使用 **`@everyone`** 路由提及，并可在群聊内开启独立的 **Side Chat 线程** 推进支线讨论。
 - 房间内的 **Collaboration（协同）** 面板除 `team.md` 协议文件外，新增 **工作流（Workflow）** 标签页：可为当前房间在本地保存**可复用的多助手工作流模板**——逐步骤指定负责助手、输入与输出约定、前置依赖（自动校验并拒绝循环依赖）、仅传递选定产物以及是否要求人工确认后才派发；发起前必须先 **预览数据流（Preview data flow）**，运行中支持暂停、继续、取消、步骤确认与失败步重试（原有审批卡片仍保留在 Tasks 中，预览界面不会代为批准）。
 - 重要结论可右键 **Pin（置顶消息）**，集中沉淀在房间顶部的置顶栏中，方便随时查阅；支持表情回应（Reactions）、消息转发以及只读分享历史链接（`/shared-room-history`）。
+- **Agent Ops Canvas 多助手态势画布与安全交接引擎**：
+  - **2D 态势画布、冲突雷达、顺序排队与 `.canvas` 导出（Track B1，已接入 Web UI，位于 Labs `live-studio` 下的 `/t/:tenantId/studio#canvas`）**：聚合展示 `room / side_chat / agent / task / automation / approval` 6 类节点与 9 类关系连线，通过 **冲突雷达（Conflict Radar）** 自动识别并发活跃节点间的 4 类真实资源重叠——**`resource_lock`（资源锁，严重）**、**`worktree_overlap`（同 Git Worktree，严重）**、**`branch_overlap`（同可变分支，严重）** 与 **`workspace_overlap`（工作区路径重叠，警告）**；支持拖拽连线或一键按冲突建议创建 **顺序排队（Queue-After）** 依赖规则（自动拒绝自环与多跳环路、幂等防重复并在唤醒前二次校验房间权限），并支持导出严格白名单脱敏的 **JSON Canvas 1.0（`lingerx-ops-canvas.canvas`）**（多阶段擦除 API 密钥、令牌及本机路径）。
+  - **实时交接连线与安全执行引擎（Track B2，当前仅 TeamHub 后端 API + OpenAPI 落地，Web 画布交互控件待后续接入）**：后端已实现 `handoff-wires` 安全交接派发引擎——默认强制 `requireOwnerApproval: true`（涉及企业策略锁、外链/Webhook、外部 IM 通道或跨私聊/多人共享房/跨主人信任域时无条件升档人工审批）、自动拒环与最大跳数封顶（默认 `5` 跳，24 小时血缘防循环），并在停用或删除连线时执行原子 **Cut-to-Cancel** 仅取消尚未启动的排队/待审任务而不强杀已运行下游任务。
 
 ### 后台任务委派、审批卡片与连接器权限边界
 
@@ -183,7 +192,7 @@ Another Me 不是只会死板提醒的脚本——它会通过 **Dreaming（夜�
 ### 协作文档、个人 Wiki、Personal Pulse 与记忆
 
 - **协作文档（Room Documents）**：房间内内置基于 BlockNote + Yjs 的实时富文本文档，支持你与多个助手协同编辑、查看版本历史与行内评论；全部文档统一归集在 **Library**（`/t/:tenantId/library`）。
-- **Living Wiki 与置顶卡片（`/t/:tenantId/library/wiki`）**：夜间自动将绑定的文档、对话与会议编译为实体化知识图谱（Wiki 与 Pinned Live Cards 采用更清爽的扁平视觉层级），支持 **Wiki nightly lint** 矛盾检测、**Evolution timeline** 版本差异对比（Inline / Side by side），以及在任意 Wiki 页面上直接点击 **Ask about this page**（向 Another Me 追问）或 **Dispatch to Agent**（附带页面上下文直接派发给专职助手）；在 **Public Garden** 导出弹窗中，除免费导出本地离线静态包或共享链接（`/s/garden/:token`）外，还可在通过本地密钥扫描后一键发布至 **LingerX Companion Hosted Public Garden**（详见 [05 · LingerXCompanion零知识同步与远程接入](./05-terminal-and-power-features.md#lingerxcompanion零知识同步与远程接入)）。
+- **Living Wiki、无损版本回滚与置顶卡片（`/t/:tenantId/library/wiki`）**：夜间自动将绑定的文档、对话与会议编译为实体化知识图谱（Wiki 与 Pinned Live Cards 采用更清爽的扁平视觉层级；编译器现支持按页面规模动态缩放输出预算并在触发 `output_limited` 时自动进入紧凑恢复模式续写，编辑或合并实体追踪条目时强制保留最后一条行内 `[[source:...]]` 溯源引用），支持 **Wiki nightly lint** 矛盾检测、**Evolution timeline** 版本差异对比（Inline / Side by side）与 **无损版本回滚（恢复此版本）**——在确认弹窗中预览当前与目标版本 Diff 并通过乐观锁防并发覆盖，确认后以**追加新版本**的方式恢复内容（标注 `恢复自 v{version}` 溯源徽章，全部历史快照完整保留，底部浮现一键 **撤销** 条；若查看期间页面已更新或正在刷新则提示 **刷新并重新对比**）；同时支持在任意 Wiki 页面上直接点击 **Ask about this page**（向 Another Me 追问）或 **Dispatch to Agent**（附带页面上下文直接派发给专职助手）；在 **Public Garden** 导出弹窗中，除免费导出本地离线静态包或共享链接（`/s/garden/:token`）外，还可在通过本地密钥扫描后一键发布至 **LingerX Companion Hosted Public Garden**（详见 [05 · LingerXCompanion零知识同步与远程接入](./05-terminal-and-power-features.md#lingerxcompanion零知识同步与远程接入)）。
 - **Personal Pulse（`/t/:tenantId/moments`、`ideas`、`goals`）**：基于本机多源信号（Personal Wiki、对话、文档、会议、Pocket Notes 与自动化）提供 **Moments（晨间/午间/晚间私密简报与关键要点）**、**Ideas（一键蒸馏本地信号火花）** 与 **Goals（目标契约版本、进度与信号匹配度推荐）**，现已完成中文停用词识别与全套简体中文本地化。
 - **语音会议、按转写编辑音频与 Pocket Note**：支持实时录制会议并生成转录与摘要，可针对会议内容提问并转成后续待办；在会议记录阅读页还支持**按转写文本直接编辑会议音频**——勾选、调序或移除带时间戳的发言片段，在线 **试听选区（Preview selection）** 后 **导出本地剪辑（Export local cut）**，原始录音与转写记录保持完整不变。零散想法可随时记入当日 **Pocket Note**，再一键发给 Another Me 整理。
 - **本地个人资料复习卡（Profile review cards）**：在 Wiki 或 Library 文档页面选中任意段落即可创建私密复习卡（集中管理页 `/t/:tenantId/library/review-cards`），支持 **问答（Question and answer）** 与 **挖空（Cloze）** 两种卡片、`Again / Hard / Good / Easy` 间隔复习评分（支持撤销评分）、暂停/隐藏以及 **Check sources** 原文变更提醒；所有卡片仅存本机浏览器，不发送至任何外部服务。

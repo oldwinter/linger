@@ -131,4 +131,143 @@ export const opsCanvasMessages = defineMessages("agentOpsCanvas", {
   keyboardHint: "Drag to pan · Scroll to zoom · N jumps to next approval",
   runBadge: "Run {id}",
   approvalFallbackRole: "Pending decision",
+  // Wave A2a Live Handoff Wire UI
+  dragWirePortUnifiedHint: "Drag to connect a live handoff or queue rule",
+  dragWirePortUnifiedAria: "Start wire connection from {title}",
+  handoffUnsupportedPair:
+    "These two items cannot be connected with a handoff or queue wire.",
+  handoffStateActive: "Auto-handoff",
+  handoffStateDispatched: "Sent",
+  handoffStateAwaitingApproval: "Needs you",
+  handoffStateBlocked: "Blocked",
+  handoffStateFailed: "Failed",
+  handoffStatePaused: "Paused",
+  handoffReviewApproval: "Review",
+  handoffInspectWireAria: "Inspect handoff wire from {source} to {target}",
+  handoffQuickCutAria: "Cut handoff wire from {source} to {target}",
+  handoffConfigTitle: "Create auto-handoff",
+  handoffConfigModeGroupAria: "Wire behavior",
+  handoffConfigModePersistent: "Persistent Auto-Handoff",
+  handoffConfigModeOneTimeQueue: "One-Time Queue After",
+  handoffTriggerLabel: "Trigger",
+  handoffTriggerOnComplete: "When completed",
+  handoffTriggerOnApproval: "After approved",
+  handoffPromptLabel: "Handoff instructions",
+  handoffPromptPlaceholder: "Describe what should be passed to the next step…",
+  handoffPromptCounter: "{count} / {max}",
+  handoffPromptEmptyError: "Enter instructions for this handoff.",
+  handoffPromptTooLongError:
+    "Handoff instructions must be {max} characters or fewer.",
+  handoffRequireApprovalEveryday: "Ask me before sending",
+  handoffRequireApprovalEngineering: "Require owner approval before dispatch",
+  handoffRequireApprovalHint:
+    "High-risk or cross-domain handoffs always require your approval.",
+  handoffMaxHopsLabel: "Max chain hops",
+  handoffMaxHopsEverydayBadge: "Safety cap: up to {max} steps",
+  handoffMaxHopsHint: "Prevents runaway multi-step loops (1–5).",
+  handoffCreateSubmit: "Create handoff",
+  handoffCreateSubmitting: "Creating…",
+  handoffCancel: "Cancel",
+  handoffInspectorTitle: "Handoff wire",
+  handoffInspectorCloseAria: "Close handoff inspector",
+  handoffEnableLabel: "Enable wire",
+  handoffDisableLabel: "Pause wire",
+  handoffStatusEnabled: "Enabled",
+  handoffStatusPaused: "Paused",
+  handoffLatestReceiptTitle: "Latest delivery",
+  handoffNoReceiptYet: "No handoff runs yet.",
+  handoffHopBadge: "Hop {hop}/{max}",
+  handoffMaxHopsRecoveryHint:
+    "This chain reached its hop limit. Raise max chain hops (up to 5) below to allow deeper chains.",
+  handoffPendingRunsTitle: "Pending runs ({count})",
+  handoffPendingQueued: "Queued for delivery",
+  handoffPendingAwaitingApproval: "Waiting for your approval",
+  handoffOpenApprovalCard: "Review approval",
+  handoffSaveChanges: "Save changes",
+  handoffSavingChanges: "Saving…",
+  handoffDangerZoneTitle: "Cut-to-cancel",
+  handoffCutAndDelete: "Cut & delete wire",
+  handoffCutConfirmTitle: "Cut this handoff wire?",
+  handoffCutConfirmDescription:
+    "Pending and awaiting-approval handoffs on this wire will be cancelled immediately. Any downstream tasks already running will continue untouched.",
+  handoffCutConfirmAction: "Cut & delete",
+  handoffApprovalTitle: "Handoff approval",
+  handoffApprovalCloseAria: "Close handoff approval",
+  handoffApprovalTabHandoff: "Handoff approval",
+  handoffApprovalTabDecision: "Task decision",
+  handoffApprovalRiskLabel: "Why approval is needed",
+  handoffApprovalPromptLabel: "Instructions to send",
+  handoffApprovalReasonLabel: "Optional note",
+  handoffApprovalReasonPlaceholder: "Add a short reason (optional)…",
+  handoffApproveAction: "Approve & send handoff",
+  handoffApprovingAction: "Sending…",
+  handoffRejectAction: "Reject handoff",
+  handoffRejectingAction: "Rejecting…",
+  handoffNoticeCreated: "Live handoff wire created.",
+  handoffNoticeUpdated: "Handoff wire updated.",
+  handoffNoticePausedHonest:
+    "Wire paused: {cancelled} pending handoff cancelled; {running} running downstream untouched.",
+  handoffNoticeCutHonest:
+    "Wire cut: {cancelled} pending handoff cancelled; {running} running downstream untouched.",
+  handoffNoticeApproved: "Handoff approved and dispatched.",
+  handoffNoticeRejected: "Handoff rejected and cancelled.",
+  handoffMobileSectionTitle: "Auto-handoffs",
+  handoffMobileEmpty: "No auto-handoff wires configured.",
+  handoffMobileCutAction: "Cut",
+  handoffReasonOwnerApprovalRequired:
+    "This wire requires your approval before sending.",
+  handoffReasonExternalChannelTarget:
+    "Target is connected to an external messaging channel.",
+  handoffReasonCrossTrustDomain:
+    "Crosses a privacy or trust boundary between workspaces, computers, or rooms.",
+  handoffReasonExternalEgressRisk:
+    "Instructions reference an external URL or webhook.",
+  handoffReasonPolicyApprovalRequired:
+    "Organization safety policy requires manual approval before dispatch.",
+  handoffReasonPolicyEvaluationFailed:
+    "Safety policy check could not complete; held for your manual approval.",
+  handoffReasonRiskEvaluationFailed:
+    "Risk check could not complete; held for your manual approval.",
+  handoffReasonOwnerApproved: "Approved by owner and sent.",
+  handoffReasonOwnerRejected: "Rejected by owner.",
+  handoffReasonWireCut: "Cancelled because the handoff wire was cut or paused.",
+  handoffReasonMaxHopsExceeded:
+    "Stopped by the chain hop circuit breaker before exceeding max hops.",
+  handoffReasonRuntimeCycleDetected:
+    "Stopped by the runtime loop guard because the target was already visited.",
+  handoffReasonTargetUnauthorized:
+    "Target is no longer authorized for this account.",
+  handoffReasonTargetUnavailable:
+    "Target has no active participant available to receive this handoff.",
+  handoffReasonDispatcherUnavailable:
+    "Handoff delivery service is temporarily unavailable.",
+  handoffReasonDispatchFailed: "Handoff delivery failed.",
+  handoffReasonFallbackAwaitingApproval:
+    "Waiting for your approval before sending.",
+  handoffReasonFallbackQueued: "Queued for handoff delivery.",
+  handoffReasonFallbackDispatched: "Handoff dispatched.",
+  handoffReasonFallbackCancelled: "Handoff cancelled.",
+  handoffReasonFallbackDefault: "Handoff status updated.",
+  errWireCycleDetected: "This handoff wire would create a cycle.",
+  errWireCycleDetectedWithDetail:
+    "This handoff wire would create a cycle: {detail}",
+  errWireNotFound: "This handoff wire no longer exists.",
+  errDuplicateHandoffWire:
+    "A handoff wire with the same source, target, and trigger already exists.",
+  errWireLimitExceeded: "Active handoff wire limit reached for this workspace.",
+  errWireDisabled:
+    "This wire is paused. Resume it before approving pending handoffs.",
+  errWireCut: "This handoff wire was cut and can no longer be approved.",
+  errHandoffRunNotFound: "This pending handoff run no longer exists.",
+  errHandoffRunNotAwaitingApproval:
+    "This handoff run is no longer waiting for approval.",
+  errHandoffRunAlreadyDispatched:
+    "This handoff has already been dispatched and cannot be rejected.",
+  errHandoffRunInFlight:
+    "This handoff is currently being delivered. Try again in a moment.",
+  errMaxHopsExceeded: "This handoff exceeds the wire's max chain hops limit.",
+  errTargetUnauthorized:
+    "You no longer have permission to deliver handoffs to this target.",
+  errTargetUnavailable:
+    "The target is archived or has no active participant right now.",
 });

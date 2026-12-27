@@ -50,7 +50,13 @@ func (s *Service) fireOccurrence(ctx context.Context, reminderID string, dueAt t
 	if err != nil {
 		return ScheduleResult{}, false, err
 	}
-	if !isMissedRunGraceExceeded(peek, dueAt, s.currentTime()) {
+	peekZoneAgentID := strings.TrimSpace(peek.TemplateAgentActorID.String)
+	if peekZoneAgentID == "" {
+		peekZoneAgentID = strings.TrimSpace(peek.MentionActorID.String)
+	}
+	peekOwnerAccountID := resolveRoutineOwnerAccountID(ctx, store.New(s.pool), peek)
+	peekZonePaused, _ := s.isRoutinePausedByZone(ctx, peek.TenantID, peekOwnerAccountID, peek.RoomID, peekZoneAgentID)
+	if !peekZonePaused && !isMissedRunGraceExceeded(peek, dueAt, s.currentTime()) {
 		if !(peek.CadenceKind.String == "once_wait" && peek.WaitEventSource.String == QuotaWaitEventSource) {
 			if quotaGuard := s.getQuotaGuard(); quotaGuard != nil {
 				guardCtx, cancel := context.WithTimeout(ctx, DefaultQuotaGuardTimeout)
@@ -127,6 +133,43 @@ func (s *Service) fireOccurrence(ctx context.Context, reminderID string, dueAt t
 			return fireStatus, detail
 		}
 		return adv, recordOutcome, nil
+	}
+	// Skip firing when an enclosing Ops Canvas Project Context Zone owned by
+	// this routine's human owner is paused.
+	zoneAgentID := strings.TrimSpace(record.TemplateAgentActorID.String)
+	if zoneAgentID == "" {
+		zoneAgentID = strings.TrimSpace(record.MentionActorID.String)
+	}
+	ownerAccountID := resolveRoutineOwnerAccountID(ctx, queries, record)
+	if zonePaused, pauseReason := s.isRoutinePausedByZone(ctx, record.TenantID, ownerAccountID, record.RoomID, zoneAgentID); zonePaused {
+		advance, recordOutcome, err := advanceSchedule(nil)
+		if err != nil {
+			return ScheduleResult{}, false, err
+		}
+		detail := formatFireDetail(pauseReason)
+		if detail == "" {
+			detail = "paused by project context zone"
+		}
+		outStatus, outDetail := recordOutcome(RunStatusSkippedInactive, detail)
+		if err := queries.RecordRoomReminderFireOutcome(ctx, store.RecordRoomReminderFireOutcomeParams{
+			ID: record.ID, LastFireStatus: outStatus, LastFireAt: requiredTimestamptz(now), LastFireDetail: outDetail,
+		}); err != nil {
+			return ScheduleResult{}, false, err
+		}
+		if _, err := recordRoutineRunTx(ctx, queries, routineRunInsert{
+			Record:      record,
+			TriggerKind: triggerKind,
+			Status:      RunStatusSkippedInactive,
+			StartedAt:   now,
+			FinishedAt:  &now,
+			Summary:     detail,
+		}); err != nil {
+			return ScheduleResult{}, false, err
+		}
+		return ScheduleResult{
+			ReminderID: record.ID, ScheduledFor: dueAt, NextRunAt: advance.NextRunAt,
+			RoomID: record.RoomID, FireStatus: outStatus,
+		}, false, tx.Commit(ctx)
 	}
 	// No active Agent speaks for this copy: skip the occurrence, keep the schedule.
 	if status != "active" {

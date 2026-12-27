@@ -1,5 +1,6 @@
 /** Canonical localStorage key prefixes for account-scoped browser preferences. */
 export const ACCOUNT_PREFERENCE_KEY_PREFIXES = {
+  agentModelReasoningEffort: "lingerx.agent-model-effort.v1:",
   batchRows: "linger:agent-batch-rows:v1:",
   commandPalettePins: "lingerx.command-palette-pins.v1:",
   commitments: "linger.commitments.v1:",

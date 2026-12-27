@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Package the signed Android Inference Base Pack Split APK (split="infer_pack_base_arm64")
-# containing the pinned `oldwinter/linger-infer-android` v0.1.0 native runtime libraries:
+# containing the pinned `oldwinter/linger-infer-android` v0.2.0 native runtime libraries:
 #   - liblinger_infer.so
 #   - liblinger_infer_jni.so
 #
@@ -21,10 +21,10 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MOBILE_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 ANDROID_DIR="${MOBILE_DIR}/android"
 
-LINGER_INFER_ENGINE_VERSION="0.1.0"
-LINGER_INFER_ARCHIVE_NAME="linger-infer-android-0.1.0-arm64-v8a.tar.gz"
-LINGER_INFER_ARCHIVE_URL="https://github.com/oldwinter/linger-infer-android/releases/download/v0.1.0/${LINGER_INFER_ARCHIVE_NAME}"
-LINGER_INFER_ARCHIVE_SHA256="0c0ba94ec9b2b3bdd3ee74eadc608bcaf49583253c55c10db08e738b7a087a02"
+LINGER_INFER_ENGINE_VERSION="0.2.0"
+LINGER_INFER_ARCHIVE_NAME="linger-infer-android-0.2.0-arm64-v8a.tar.gz"
+LINGER_INFER_ARCHIVE_URL="https://github.com/oldwinter/linger-infer-android/releases/download/v0.2.0/${LINGER_INFER_ARCHIVE_NAME}"
+LINGER_INFER_ARCHIVE_SHA256="b024bd7b28e134c764518b9eaac5b632c1cba1657cef8c140280f62bee53576e"
 SPLIT_NAME="infer_pack_base_arm64"
 MIN_ANDROID_API="29"
 
