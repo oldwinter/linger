@@ -49,6 +49,7 @@ import {
   DeskButtons,
   EnsembleButton,
   Portrait,
+  SeatName,
   type Destination,
   type Stop,
 } from "./pocket/controls";
@@ -62,6 +63,8 @@ const glass =
 const pillBase =
   "inline-flex shrink-0 items-center justify-center gap-1 rounded-full px-3 py-2 text-xs font-medium transition-colors focus-visible:ring-2 focus-visible:ring-ring";
 const pill = pillBase + " hover:bg-app-hover";
+const compact =
+  "inline-flex min-h-9 items-center justify-center gap-1 rounded-full px-2 text-xs font-medium hover:bg-app-hover focus-visible:ring-2 focus-visible:ring-ring";
 const choice = (active: boolean) =>
   active ? pillBase + " bg-app-ink text-app-surface" : pill;
 type Panel =
@@ -326,6 +329,9 @@ function Headquarters({
       quota,
       perspective,
       focus: { floor: current.floor, room: current.room },
+      controls: Array.from(
+        surface.current?.querySelectorAll("[data-tower-overlay]") ?? [],
+      ),
       reduce,
       selected,
       pocket: { figure, closeup, suspended: modal || fallback || checking },
@@ -342,6 +348,8 @@ function Headquarters({
     perspective,
     current.floor,
     current.room,
+    panel,
+    zen,
     reduce,
     selected,
     figure,
@@ -520,7 +528,7 @@ function Headquarters({
           <button
             key={s.key}
             type="button"
-            className="absolute left-0 top-0 flex max-w-32 items-center gap-1 truncate rounded-full border border-white/20 bg-black/70 py-0.5 pr-2 pl-0.5 text-xs font-medium text-white shadow-sm hover:bg-black/85"
+            className="absolute left-0 top-0 flex min-h-6 max-w-28 items-center gap-1 rounded-full border border-white/20 bg-black/70 px-2 text-xs font-medium text-white shadow-sm hover:bg-black/85 focus-visible:ring-2 focus-visible:ring-ring"
             hidden
             ref={(el) => {
               if (el) pins.current.set(s.key, el);
@@ -529,20 +537,25 @@ function Headquarters({
             }}
             onPointerEnter={() => stage.current?.highlight(s.key)}
             onPointerLeave={() => stage.current?.highlight(null)}
+            onFocus={() => stage.current?.interact()}
+            onBlur={() => stage.current?.interact()}
             onClick={() => select(s.key)}
+            aria-label={s.label}
             aria-pressed={selected === s.key}
-            title={t(m[s.state])}
+            title={s.label + " · " + t(m[s.state])}
           >
-            <Portrait actor={s} small />
             <span
               className="size-1.5 shrink-0 rounded-full"
               style={{ backgroundColor: statusColor(s.state) }}
             />
-            <span className="truncate">{s.label}</span>
+            <SeatName actor={s} />
           </button>
         ))}
       {!closeup && !approveOpen && !checking && (
-        <div className="pointer-events-none absolute inset-x-0 top-0 flex flex-wrap items-start justify-between gap-2 p-2 sm:p-4">
+        <div
+          data-tower-overlay=""
+          className="pointer-events-none absolute inset-x-0 top-0 flex flex-wrap items-start justify-between gap-2 p-2 sm:p-4"
+        >
           <div
             className={
               glass + " pointer-events-auto flex items-center gap-1 p-1"
@@ -634,6 +647,7 @@ function Headquarters({
       )}
       {!approveOpen && !popover && !closeup && !checking && (
         <nav
+          data-tower-overlay=""
           aria-label={t(m.directory)}
           className={
             glass +
@@ -663,7 +677,7 @@ function Headquarters({
             return (
               <div
                 key={floor}
-                className="flex shrink-0 flex-col items-stretch border-t border-border pt-1"
+                className="flex shrink-0 flex-col items-stretch gap-1 border-t border-border pt-1"
               >
                 <button
                   type="button"
@@ -686,15 +700,18 @@ function Headquarters({
                       aria-pressed={current.room === r.id}
                       title={r.title}
                       className={
-                        choice(current.room === r.id) + " min-h-9 max-w-28"
+                        choice(current.room === r.id) +
+                        " min-h-10 max-w-28 sm:min-h-9"
                       }
                       onClick={() => open({ floor, room: r.id })}
                     >
                       <span
-                        className="size-1.5 shrink-0 rounded-full"
+                        className="size-3 shrink-0 rounded-full ring-1 ring-border sm:size-2"
                         style={{ backgroundColor: statusColor(r.state) }}
                       />
-                      <span className="w-6 truncate sm:w-auto">{r.title}</span>
+                      <span className="hidden truncate sm:block">
+                        {r.title}
+                      </span>
                     </button>
                   ))}
               </div>
@@ -704,6 +721,7 @@ function Headquarters({
       )}
       {popover && (
         <aside
+          data-tower-overlay=""
           className={
             glass +
             " absolute inset-x-2 top-28 z-10 flex max-h-[70%] flex-col gap-3 overflow-y-auto p-3 sm:left-auto sm:right-4 sm:top-16 sm:w-80"
@@ -765,6 +783,7 @@ function Headquarters({
       )}
       {panel === "energy" && (
         <aside
+          data-tower-overlay=""
           className={
             glass +
             " absolute bottom-4 left-4 flex w-60 flex-col gap-2 p-4 text-sm"
@@ -811,15 +830,22 @@ function Headquarters({
       {activeCard && (
         <aside
           data-testid="tower-card"
+          data-tower-overlay=""
           className={
             glass +
-            " absolute bottom-3 left-3 z-10 flex max-h-[46%] w-72 max-w-[75%] flex-col gap-2 overflow-y-auto overscroll-contain p-3 sm:max-h-[75%]"
+            " absolute bottom-3 left-3 z-10 flex max-h-[46%] w-72 max-w-[calc(100%-100px)] flex-col gap-1.5 overflow-y-auto overscroll-contain p-3 sm:max-h-[75%]"
           }
         >
           <header className="flex items-center gap-2">
             <Portrait actor={actor} />
             <div className="min-w-0 flex-1">
-              <h2 className="truncate font-semibold">{actor.label}</h2>
+              <h2
+                className="flex font-semibold"
+                title={actor.label}
+                aria-label={actor.label}
+              >
+                <SeatName actor={actor} />
+              </h2>
               <p className="text-xs text-app-muted">{t(m[actor.state])}</p>
             </div>
             {close}
@@ -857,7 +883,33 @@ function Headquarters({
             </>
           ) : (
             <>
-              {deskButtons}
+              {(decision || actor.target) && (
+                <div className="flex flex-wrap gap-1">
+                  {decision && (
+                    <button
+                      type="button"
+                      data-voice-risk="confirm"
+                      className={choice(true) + " min-h-10 flex-1"}
+                      onClick={() =>
+                        setPanel({
+                          decisionId: decision.decision_id,
+                          roomId: decision.room_id,
+                        })
+                      }
+                    >
+                      {t(m.handle)}
+                    </button>
+                  )}
+                  {actor.target && (
+                    <Link
+                      className={choice(!decision) + " min-h-10 flex-1"}
+                      to={roomPath(tenant, actor.target)}
+                    >
+                      {t(m.enter)}
+                    </Link>
+                  )}
+                </div>
+              )}
               <canvas
                 aria-label={t(m.peek)}
                 ref={(el) => stage.current?.preview(el)}
@@ -866,69 +918,59 @@ function Headquarters({
                 className="hidden w-full rounded-xl sm:block"
               />
               {actor.siblings.length > 1 && (
-                <div className="flex flex-col gap-1" aria-label={t(m.siblings)}>
+                <div
+                  className="grid shrink-0 grid-cols-2 gap-1"
+                  aria-label={t(m.siblings)}
+                >
                   {actor.siblings.map((key) => {
                     const sibling = building.slots.find((s) => s.key === key)!;
+                    const room = building.suites.find(
+                      (r) => r.id === sibling.room,
+                    )?.title;
+                    const label = sibling.label + " · " + room;
                     return (
                       <button
                         type="button"
                         key={key}
+                        title={label}
+                        aria-label={label}
                         aria-pressed={actor === sibling}
                         className={
-                          actor === sibling
-                            ? pillBase +
-                              " bg-app-hover ring-1 ring-inset ring-border"
-                            : pill
+                          "flex min-w-0 flex-col items-center rounded-xl px-2 py-1 text-xs hover:bg-app-hover focus-visible:ring-2 focus-visible:ring-ring" +
+                          (actor === sibling
+                            ? " bg-app-hover ring-1 ring-inset ring-border"
+                            : "")
                         }
                         onClick={() => hop(sibling)}
                       >
-                        <span className="truncate">
-                          {sibling.label} ·{" "}
-                          {
-                            building.suites.find((r) => r.id === sibling.room)
-                              ?.title
-                          }
+                        <SeatName actor={sibling} />
+                        <span className="max-w-full truncate text-app-muted">
+                          {room}
                         </span>
                       </button>
                     );
                   })}
                 </div>
               )}
-              {decision && (
+              {deskButtons}
+              <div
+                className="flex flex-wrap justify-center"
+                aria-label={t(m.personal)}
+              >
                 <button
                   type="button"
-                  data-voice-risk="confirm"
-                  className={choice(true)}
-                  onClick={() =>
-                    setPanel({
-                      decisionId: decision.decision_id,
-                      roomId: decision.room_id,
-                    })
-                  }
+                  className={compact}
+                  onClick={() => setPanel("outfit")}
                 >
-                  {t(m.handle)}
+                  <Icon icon={Shirt01Icon} size={16} />
+                  {t(m.outfit)}
                 </button>
-              )}
-              {actor.target && (
-                <Link className={pill} to={roomPath(tenant, actor.target)}>
-                  {t(m.enter)}
-                </Link>
-              )}
-              <button
-                type="button"
-                className={pill}
-                onClick={() => setPanel("outfit")}
-              >
-                <Icon icon={Shirt01Icon} size={16} />
-                {t(m.outfit)}
-              </button>
-              <div className="flex justify-center" aria-label={t(m.personal)}>
                 {(["coffee", "whip"] as const).map((k) => (
                   <button
                     key={k}
                     type="button"
                     data-voice-risk="confirm"
-                    className={pill}
+                    className={compact}
                     onClick={() => stage.current?.treat(k, actor.key)}
                   >
                     <img src={perks[k]} alt="" className="size-5" />
@@ -964,14 +1006,17 @@ function Headquarters({
         </div>
       )}
       {closeDesk && actor && (
-        <div className="pointer-events-none absolute inset-x-0 top-3 flex justify-center">
+        <div className="pointer-events-none absolute inset-x-0 top-3 flex justify-center px-4 sm:justify-start">
           <div
             className={
-              glass + " flex max-w-[85%] items-center gap-2 px-3 py-1.5 text-xs"
+              glass +
+              " flex max-w-[85%] items-center gap-2 px-3 py-1.5 text-xs sm:max-w-[30%]"
             }
           >
             <Portrait actor={actor} small />
-            <strong className="truncate">{actor.label}</strong>
+            <strong className="flex min-w-0">
+              <SeatName actor={actor} />
+            </strong>
             <span className="shrink-0">{t(m[actor.state])}</span>
           </div>
         </div>
@@ -1002,7 +1047,10 @@ function Headquarters({
         </div>
       )}
       {!selected && !panel && !visit && (
-        <div className="pointer-events-none absolute inset-x-2 bottom-3 flex flex-wrap items-center justify-center gap-2">
+        <div
+          data-tower-overlay=""
+          className="pointer-events-none absolute inset-x-2 bottom-3 flex flex-wrap items-center justify-center gap-2"
+        >
           {suite && suite.id !== homeId ? (
             <Link
               className={glass + " " + pill + " pointer-events-auto"}

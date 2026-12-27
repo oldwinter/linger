@@ -12,6 +12,7 @@ import {
 import { Effects, type Perk } from "./fx";
 import { disposeTree } from "./geometry";
 import { Models } from "./models";
+import { placeNameplates, type Bounds, type ProjectedSeat } from "./nameplates";
 import type { Plan } from "./plan";
 import { hasOpenModalDialog } from "@/lib/modal-presence";
 import { Resonance } from "./resonance";
@@ -35,6 +36,7 @@ export interface SceneInput {
   perspective: boolean;
   selected: string | null;
   focus: Focus;
+  controls?: Element[];
   pocket?: {
     figure?: string;
     closeup?: "desk" | "cabinet";
@@ -135,6 +137,8 @@ export class AgentTowerStageController {
     }
   });
   private pins = new Map<string, HTMLElement>();
+  private pinSizes = new WeakMap<Element, ResizeObserverSize>();
+  private controlBounds: Bounds[] = [];
   private peek?: HTMLCanvasElement | null;
   constructor(
     private host: HTMLDivElement,
@@ -307,7 +311,18 @@ export class AgentTowerStageController {
       window.addEventListener("blur", () => this.power.blur(true), options);
       window.addEventListener("focus", () => this.power.blur(false), options);
       document.addEventListener("visibilitychange", this.measure, options);
-      this.resize = new ResizeObserver(this.measure);
+      this.resize = new ResizeObserver((entries = []) => {
+        if (!entries.length || entries.some((entry) => entry.target === host))
+          this.measure();
+        if (!this.pins.size) return;
+        // Cache HTML measurements on resize, never force layout in the render loop.
+        this.measureControls();
+        for (const entry of entries) {
+          const size = entry.borderBoxSize[0];
+          if (size?.inlineSize) this.pinSizes.set(entry.target, size);
+        }
+        this.power.invalidate();
+      });
       this.resize.observe(host);
       if (typeof IntersectionObserver !== "undefined") {
         this.observer = new IntersectionObserver((entries) => {
@@ -366,9 +381,37 @@ export class AgentTowerStageController {
     this.renderer!.setSize(w, h, false);
     this.power.invalidate();
   };
+  private measureControls() {
+    if (!this.state?.controls?.length) {
+      this.controlBounds = [];
+      return;
+    }
+    const origin = this.host.getBoundingClientRect();
+    this.controlBounds = this.state.controls.map((el) => {
+      const rect = el.getBoundingClientRect();
+      return {
+        left: rect.left - origin.left,
+        top: rect.top - origin.top,
+        width: rect.width,
+        height: rect.height,
+      };
+    });
+  }
   updateScene(input: SceneInput) {
     const old = this.state;
     this.state = input;
+    if (
+      old?.controls?.length !== input.controls?.length ||
+      input.controls?.some(
+        (control, index) => control !== old?.controls?.[index],
+      )
+    ) {
+      for (const el of old?.controls ?? []) this.resize?.unobserve(el);
+      for (const el of input.controls ?? []) this.resize?.observe(el);
+    }
+    // A panel can move or disappear without resizing any surviving element.
+    if (old?.controls !== input.controls && !input.pocket?.suspended)
+      this.measureControls();
     if (!!input.pocket?.suspended !== !!old?.pocket?.suspended) this.measure();
     this.cues.observe(
       this.power.state() === "hidden" ? undefined : old,
@@ -746,27 +789,7 @@ export class AgentTowerStageController {
     this.tether(detail ? null : (this.hover ?? selected));
     if (this.peek && selected)
       screens.peek(this.peek, crew.people.get(selected)?.channel ?? 0);
-    for (const [key, pin] of this.pins) {
-      const person = crew.people.get(key);
-      if (!person) continue;
-      const pos = person.group.position.clone();
-      pos.y += 0.76;
-      pos.z += 1.43;
-      pos.project(c);
-      pin.hidden =
-        !!detail ||
-        !person.group.visible ||
-        (this.width < 650 && !focus.room && person.slot.siblings.length < 2) ||
-        Math.abs(pos.x) > 1 ||
-        Math.abs(pos.y) > 1 ||
-        (!!focus.room && person.slot.room !== focus.room);
-      pin.style.transform =
-        "translate(" +
-        Math.round(((pos.x + 1) * this.width) / 2) +
-        "px," +
-        Math.round(((1 - pos.y) * this.height) / 2) +
-        "px) translate(-50%,-100%)";
-    }
+    if (!detail && this.pins.size) this.positionPins(c, crew, focus, selected);
     if (this.camera.focused) {
       this.backdrop.render(
         this.renderer!,
@@ -780,9 +803,68 @@ export class AgentTowerStageController {
       this.renderer!.render(this.scene, c);
     }
   }
+  private positionPins(
+    camera: T.Camera,
+    crew: Crew,
+    focus: Focus,
+    selected: string | null,
+  ) {
+    const seats: ProjectedSeat[] = [];
+    // Moving a pointer target between pointerdown and click cancels the click.
+    const active = this.host.ownerDocument.activeElement;
+    const focused = active?.matches(":focus-visible") ? active : null;
+    for (const [key, pin] of this.pins) {
+      const person = crew.people.get(key);
+      if (
+        !person?.group.visible ||
+        (focus.room && person.slot.room !== focus.room)
+      ) {
+        pin.hidden = true;
+        continue;
+      }
+      const base = person.group.position;
+      const head = new T.Vector3(base.x, base.y + 1.55, base.z).project(camera);
+      pin.hidden = Math.abs(head.x) > 1 || Math.abs(head.y) > 1;
+      if (pin.hidden) continue;
+      const feet = base.clone().project(camera);
+      const size = this.pinSizes.get(pin);
+      const quiet =
+        this.width < 650 && !focus.room && person.slot.siblings.length < 2;
+      seats.push({
+        key,
+        x: ((head.x + 1) * this.width) / 2,
+        head: ((1 - head.y) * this.height) / 2,
+        feet: ((1 - feet.y) * this.height) / 2 + 3,
+        width: Math.ceil(size?.inlineSize ?? 96),
+        height: Math.ceil(size?.blockSize ?? 24),
+        priority: key === selected ? 2 : quiet ? -1 : 0,
+        focused: pin === focused,
+      });
+    }
+    const positions = placeNameplates(
+      seats,
+      this.controlBounds,
+      this.width,
+      this.height,
+    );
+    for (const { key } of seats) {
+      const pin = this.pins.get(key)!;
+      const box = positions.get(key);
+      // Dense views still expose each visible desk to keyboard and screen readers.
+      pin.style.opacity = box || pin === focused ? "" : "0";
+      pin.style.pointerEvents = box ? "" : "none";
+      pin.style.transform = box
+        ? `translate(${box.left}px,${box.top}px)`
+        : `translate(12px,${Math.round(this.height * 0.22)}px)`;
+    }
+  }
   bind(key: string, pin: HTMLElement | null) {
-    if (pin) this.pins.set(key, pin);
-    else this.pins.delete(key);
+    const old = this.pins.get(key);
+    if (old) this.resize?.unobserve(old);
+    if (pin) {
+      this.pins.set(key, pin);
+      this.resize?.observe(pin);
+    } else this.pins.delete(key);
   }
   preview(canvas: HTMLCanvasElement | null) {
     this.peek = canvas;

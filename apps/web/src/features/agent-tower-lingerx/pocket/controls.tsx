@@ -25,6 +25,16 @@ const button =
 const quiet = button + " hover:bg-app-hover";
 const primary = button + " bg-app-ink text-app-surface hover:opacity-90";
 
+export function SeatName({ actor }: { actor: Slot }) {
+  // Keep the current seat number readable even when a long nickname elides.
+  return (
+    <span className="inline-flex min-w-0 max-w-full items-center">
+      <span className="truncate">{actor.name}</span>
+      <span className="shrink-0">{actor.label.slice(actor.name.length)}</span>
+    </span>
+  );
+}
+
 export function Portrait({ actor, small }: { actor: Slot; small?: boolean }) {
   if (actor.figure && actor.avatarKey) {
     return (
@@ -54,7 +64,10 @@ export function EnsembleButton({ onClick }: { onClick: () => void }) {
   return (
     <button
       type="button"
-      className={primary}
+      className={
+        quiet +
+        " border border-border bg-app-surface/75 text-app-ink shadow-sm backdrop-blur-md"
+      }
       onClick={onClick}
       data-pocket-entry=""
     >
@@ -83,7 +96,7 @@ export function DeskButtons({
       className={
         closeup
           ? dock
-          : "flex flex-wrap items-center justify-center gap-1 rounded-2xl bg-app-hover p-1"
+          : "flex flex-wrap items-center justify-center gap-1 border-t border-border pt-1"
       }
     >
       <button
@@ -108,7 +121,7 @@ export function DeskButtons({
       )}
       <button
         type="button"
-        className={primary}
+        className={closeup ? primary : quiet}
         onClick={visit}
         data-pocket-entry=""
       >
@@ -169,9 +182,7 @@ export function CabinetButtons({
             <Icon icon={MusicNote03Icon} size={17} />
             <span className="flex flex-col items-start leading-tight">
               {t(m.musicBox)}
-              <span className="text-[10px] font-normal opacity-80">
-                {t(m.seasonal)}
-              </span>
+              <span className="text-xs font-normal">{t(m.seasonal)}</span>
             </span>
           </button>
         </>
