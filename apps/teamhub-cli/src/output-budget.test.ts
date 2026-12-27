@@ -1061,5 +1061,123 @@ describe("output budget flags (--fields, --compact, --max-tokens)", () => {
         self: "[Circular]",
       });
     });
+
+    it("retains full 37-char room_id and microsecond occurred_at at 64 tokens via compact narrowing_hint (Round 2 P2-1)", () => {
+      const fullRoomId = `room_${"a".repeat(32)}`;
+      for (const seq of [1, 500]) {
+        const out = applyMaxTokens(
+          {
+            seq,
+            type: "confirmation.updated",
+            occurred_at: "2026-12-27T06:00:03.123456Z",
+            room_id: fullRoomId,
+            resource_id: "dec_1234567890",
+            status: "approved",
+            excerpt: "\u4e2d".repeat(100),
+          },
+          64,
+        );
+        const parsed = JSON.parse(out.serialized) as Record<string, unknown> & {
+          _budget: {
+            truncated: boolean;
+            estimated_tokens: number;
+            omitted_items: number;
+            narrowing_hint: string;
+          };
+        };
+        expect(parsed.seq, `seq=${seq}`).toBe(seq);
+        expect(parsed.type, `seq=${seq}`).toBe("confirmation.updated");
+        expect(parsed.occurred_at, `seq=${seq}`).toBe(
+          "2026-12-27T06:00:03.123456Z",
+        );
+        expect(parsed.room_id, `seq=${seq}`).toBe(fullRoomId);
+        expect(parsed._budget.truncated).toBe(true);
+        expect(parsed._budget.narrowing_hint).toBe(
+          COMPACT_BUDGET_NARROWING_HINT,
+        );
+        expect(parsed._budget.estimated_tokens).toBe(
+          estimateTokens(out.serialized),
+        );
+        expect(parsed._budget.estimated_tokens).toBeLessThanOrEqual(64);
+      }
+    });
+
+    it("handles deep numeric-key objects (4000 and 6500 levels) without V8 JSON.stringify RangeError (Round 2 P2-2)", () => {
+      for (const depth of [4_000, 6_500]) {
+        let deepZero: unknown = { leaf: "hello" };
+        let deepOne: unknown = { leaf: "hello" };
+        let deepMixed: unknown = { leaf: "hello" };
+        for (let i = 0; i < depth; i += 1) {
+          deepZero = { 0: deepZero };
+          deepOne = { 1: deepOne };
+          deepMixed = { 0: i, child: deepMixed };
+        }
+
+        for (const [label, candidate] of [
+          [`{0:v}x${depth}`, deepZero],
+          [`{1:v}x${depth}`, deepOne],
+          [`{0:i,child:v}x${depth}`, deepMixed],
+        ] as const) {
+          const out = applyMaxTokens(candidate, 64);
+          const parsed = JSON.parse(out.serialized) as Record<
+            string,
+            unknown
+          > & {
+            _budget: {
+              truncated: boolean;
+              estimated_tokens: number;
+              omitted_items: number;
+            };
+          };
+          expect(parsed._budget.truncated, label).toBe(true);
+          expect(parsed._budget.omitted_items, label).toBeGreaterThanOrEqual(1);
+          expect(parsed._budget.estimated_tokens, label).toBe(
+            estimateTokens(out.serialized),
+          );
+          expect(parsed._budget.estimated_tokens, label).toBeLessThanOrEqual(
+            64,
+          );
+        }
+      }
+    });
+
+    it("scans long backslash runs before literal \\ud800 linearly without regex backtracking (Round 2 P2-3)", () => {
+      const payload = { text: `${"\\".repeat(8_000)}x\\ud800` };
+      const startedAt = performance.now();
+      const serialized = formatJsonWithBudget(payload);
+      const elapsedMs = performance.now() - startedAt;
+      expect(JSON.parse(serialized)).toEqual(payload);
+      expect(elapsedMs).toBeLessThan(100);
+    });
+
+    it("preserves distinct lone-surrogate and replacement-char object keys without duplicate JSON keys (Round 2 P3)", () => {
+      const payload: Record<string, unknown> = {
+        "\ud800": 2,
+        "\ufffd": 1,
+      };
+      const out = applyMaxTokens(payload, 64);
+      expect(out.serialized).toBe('{"\\ud800":2,"\ufffd":1}');
+      const parsed = JSON.parse(out.serialized) as Record<string, number>;
+      expect(Object.keys(parsed)).toHaveLength(2);
+      expect(parsed["\ud800"]).toBe(2);
+      expect(parsed["\ufffd"]).toBe(1);
+
+      // Iterative fallback path (BigInt) and mixed lone-surrogate value + key also avoid duplicate keys.
+      const mixed = applyMaxTokens(
+        {
+          "\ud800": "a\ud800b",
+          "\ufffd": 1n,
+        },
+        64,
+      );
+      expect(mixed.serialized).toBe('{"\\ud800":"a\ufffdb","\ufffd":"1"}');
+      const mixedParsed = JSON.parse(mixed.serialized) as Record<
+        string,
+        string
+      >;
+      expect(Object.keys(mixedParsed)).toHaveLength(2);
+      expect(mixedParsed["\ud800"]).toBe("a\ufffdb");
+      expect(mixedParsed["\ufffd"]).toBe("1");
+    });
   });
 });
