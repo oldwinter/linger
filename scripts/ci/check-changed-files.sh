@@ -30,24 +30,113 @@ if (($# == 3)); then
     if [[ -n "$prefix" ]]; then app_linted+=("$prefix"); fi
   done <"$3"
 fi
+# When GitHub Actions runs or reruns a pull_request job after the target branch
+# advances, refs/pull/<n>/merge is regenerated as a synthetic 2-parent merge
+# commit (parent1 = live target branch, parent2 = PR head), while the webhook's
+# pull_request.base.sha can stay frozen at an older commit. Advance a stale
+# base to parent1 ONLY when head is provably a synthetic PR merge commit so a
+# contributor's own `git merge main` commit (where parent1 is the PR branch)
+# or a multi-PR push/merge-group commit can never silently drop earlier commits.
+resolve_effective_base() {
+  local raw_base=$1
+  local target_head=$2
+
+  local base_commit head_commit parent1 parent2
+  base_commit="$(git rev-parse --verify --quiet "${raw_base}^{commit}" 2>/dev/null || true)"
+  head_commit="$(git rev-parse --verify --quiet "${target_head}^{commit}" 2>/dev/null || true)"
+  if [[ -z "$base_commit" || -z "$head_commit" ]]; then
+    printf '%s\n' "$raw_base"
+    return 0
+  fi
+
+  # Must be an exact 2-parent merge commit (never single-parent or octopus).
+  parent1="$(git rev-parse --verify --quiet "${head_commit}^1^{commit}" 2>/dev/null || true)"
+  parent2="$(git rev-parse --verify --quiet "${head_commit}^2^{commit}" 2>/dev/null || true)"
+  if [[ -z "$parent1" || -z "$parent2" ]] || git rev-parse --verify --quiet "${head_commit}^3^{commit}" >/dev/null 2>&1; then
+    printf '%s\n' "$raw_base"
+    return 0
+  fi
+
+  # Only advance when raw_base is a strict ancestor of parent1.
+  if [[ "$base_commit" == "$parent1" ]] || ! git merge-base --is-ancestor "$base_commit" "$parent1" 2>/dev/null; then
+    printf '%s\n' "$raw_base"
+    return 0
+  fi
+
+  # Never rewrite base on non-pull_request CI events (e.g. push or merge_group).
+  if [[ -n "${GITHUB_EVENT_NAME:-}" && "${GITHUB_EVENT_NAME}" != "pull_request" ]]; then
+    printf '%s\n' "$raw_base"
+    return 0
+  fi
+
+  local proven_synthetic_merge=false
+
+  # Proof 1: caller provided PR_HEAD_SHA and it matches parent2 (and differs
+  # from parent1). By git DAG acyclicity, a contributor's merge commit at
+  # PR_HEAD_SHA can never have PR_HEAD_SHA as its own second parent.
+  if [[ -n "${PR_HEAD_SHA:-}" ]]; then
+    local pr_head_commit
+    pr_head_commit="$(git rev-parse --verify --quiet "${PR_HEAD_SHA}^{commit}" 2>/dev/null || true)"
+    if [[ -n "$pr_head_commit" && "$parent2" == "$pr_head_commit" && "$parent1" != "$pr_head_commit" ]]; then
+      proven_synthetic_merge=true
+    fi
+  fi
+
+  # Proof 2: GitHub Actions synthetic PR merge ref (`refs/pull/<n>/merge`),
+  # bound to the checked-out merge ref or GITHUB_SHA so inherited CI env vars
+  # cannot leak into nested test fixtures or non-HEAD commit arguments.
+  if [[ "$proven_synthetic_merge" == false && -z "${PR_HEAD_SHA:-}" ]] && [[ "${GITHUB_REF:-}" =~ ^refs/pull/[0-9]+/merge$ ]]; then
+    local ref_ok=true
+    local remote_merge_ref="refs/remotes/${GITHUB_REF#refs/}"
+    local local_merge_sha=""
+    local_merge_sha="$(git rev-parse --verify --quiet "${remote_merge_ref}^{commit}" 2>/dev/null || git rev-parse --verify --quiet "${GITHUB_REF}^{commit}" 2>/dev/null || true)"
+    if [[ -n "$local_merge_sha" ]]; then
+      if [[ "$head_commit" != "$local_merge_sha" ]]; then
+        ref_ok=false
+      fi
+    elif [[ -n "${GITHUB_SHA:-}" ]]; then
+      local gh_sha_commit
+      gh_sha_commit="$(git rev-parse --verify --quiet "${GITHUB_SHA}^{commit}" 2>/dev/null || true)"
+      if [[ -z "$gh_sha_commit" || "$head_commit" != "$gh_sha_commit" ]]; then
+        ref_ok=false
+      fi
+    fi
+    if [[ "$ref_ok" == true ]]; then
+      proven_synthetic_merge=true
+    fi
+  fi
+
+  if [[ "$proven_synthetic_merge" == true ]]; then
+    printf '%s\n' "$parent1"
+  else
+    printf '%s\n' "$raw_base"
+  fi
+}
+
 if [[ "$2" == --worktree ]]; then
+  head_commit="$(git rev-parse --verify --quiet "HEAD^{commit}" 2>/dev/null || true)"
+  effective_base="$(resolve_effective_base "$base" "HEAD")"
   list_changed() {
-    git -c core.quotePath=false diff -z --name-only --no-renames --diff-filter=ACMRT "$base"
+    git -c core.quotePath=false diff -z --name-only --no-renames --diff-filter=ACMRT "$effective_base"
     git -c core.quotePath=false ls-files -z --others --exclude-standard
   }
 else
   head=$2
+  head_commit="$(git rev-parse --verify --quiet "${head}^{commit}" 2>/dev/null || true)"
+  effective_base="$(resolve_effective_base "$base" "$head")"
   list_changed() {
-    git -c core.quotePath=false diff -z --name-only --no-renames --diff-filter=ACMRT "$base" "$head"
+    git -c core.quotePath=false diff -z --name-only --no-renames --diff-filter=ACMRT "$effective_base" "$head"
   }
 fi
 
+changed_file_count=0
 prettier_files=()
 eslint_files=()
 english_only_files=()
 while IFS= read -r -d '' file; do
   [[ "$file" =~ ^skills/builtin/[^/]+/[^/]+/ ]] && continue
   [[ -f "$file" ]] || continue
+  changed_file_count=$((changed_file_count + 1))
   case "$file" in
     *.cjs | *.css | *.html | *.js | *.json | *.jsonc | *.jsx | *.md | *.mdx | *.mjs | *.mts | *.scss | *.ts | *.tsx | *.yaml | *.yml)
       prettier_files+=("$file")
@@ -71,6 +160,22 @@ while IFS= read -r -d '' file; do
     *) english_only_files+=("$file") ;;
   esac
 done < <(list_changed)
+
+if [[ "$2" == --worktree ]]; then
+  head_label="${head_commit:-worktree}"
+  if [[ "$effective_base" != "$base" ]]; then
+    echo "check-changed-files: BASE=$base EFFECTIVE_BASE=$effective_base HEAD=$head_label mode=worktree changed_file_count=$changed_file_count"
+  else
+    echo "check-changed-files: BASE=$base HEAD=$head_label mode=worktree changed_file_count=$changed_file_count"
+  fi
+else
+  head_label="${head_commit:-$head}"
+  if [[ "$effective_base" != "$base" ]]; then
+    echo "check-changed-files: BASE=$base EFFECTIVE_BASE=$effective_base HEAD=$head_label changed_file_count=$changed_file_count"
+  else
+    echo "check-changed-files: BASE=$base HEAD=$head_label changed_file_count=$changed_file_count"
+  fi
+fi
 
 # Keep large merge ranges within the Node heap budget by checking files in
 # bounded batches while preserving the same formatter and linter arguments.

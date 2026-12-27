@@ -244,14 +244,208 @@ export function classifyVerificationRun({
   };
 }
 
+const SYNTHETIC_PR_MERGE_REF_PATTERN = /^refs\/pull\/\d+\/merge$/;
+
+function tryGit(git, args, cwd) {
+  try {
+    return String(git(args, cwd) ?? "").trim();
+  } catch {
+    return null;
+  }
+}
+
+// Resolves the effective diff base for git diff on a pull_request run.
+// When GitHub regenerates refs/pull/<n>/merge against a newer base tip while
+// pull_request.base.sha remains frozen at an older commit, advances a stale
+// base to HEAD^1 ONLY when head is provably a synthetic 2-parent PR merge
+// commit (parent1 = live base, parent2 = PR head). Contributor merge commits
+// (`git merge main` where parent1 is the PR branch) fail closed to raw base.
+export function resolveEffectiveBaseForGit({
+  base,
+  head = "HEAD",
+  cwd = repositoryRoot,
+  git = defaultGit,
+  env = process.env,
+  prHeadSha,
+}) {
+  const rawBase = String(base ?? "").trim();
+  const rawHead = String(head ?? "HEAD").trim();
+  if (!rawBase) {
+    throw new Error("missing BASE ref for pull_request diff");
+  }
+
+  const baseCommit = tryGit(
+    git,
+    ["rev-parse", "--verify", "--quiet", `${rawBase}^{commit}`],
+    cwd,
+  );
+  const headCommit = tryGit(
+    git,
+    ["rev-parse", "--verify", "--quiet", `${rawHead}^{commit}`],
+    cwd,
+  );
+  if (!baseCommit || !headCommit) {
+    return {
+      base: rawBase,
+      effectiveBase: rawBase,
+      head: rawHead,
+      adjusted: false,
+    };
+  }
+
+  // Must be an exact 2-parent merge commit (never single-parent or octopus).
+  const parent1 = tryGit(
+    git,
+    ["rev-parse", "--verify", "--quiet", `${headCommit}^1^{commit}`],
+    cwd,
+  );
+  const parent2 = tryGit(
+    git,
+    ["rev-parse", "--verify", "--quiet", `${headCommit}^2^{commit}`],
+    cwd,
+  );
+  const parent3 = tryGit(
+    git,
+    ["rev-parse", "--verify", "--quiet", `${headCommit}^3^{commit}`],
+    cwd,
+  );
+  if (!parent1 || !parent2 || parent3) {
+    return {
+      base: rawBase,
+      effectiveBase: rawBase,
+      head: headCommit,
+      adjusted: false,
+    };
+  }
+
+  // Check whether the current merge-base is strictly behind parent1.
+  const currentMergeBase = tryGit(
+    git,
+    ["merge-base", baseCommit, headCommit],
+    cwd,
+  );
+  if (
+    !currentMergeBase ||
+    currentMergeBase === parent1 ||
+    tryGit(
+      git,
+      ["merge-base", "--is-ancestor", currentMergeBase, parent1],
+      cwd,
+    ) === null
+  ) {
+    return {
+      base: rawBase,
+      effectiveBase: rawBase,
+      head: headCommit,
+      adjusted: false,
+    };
+  }
+
+  // Never rewrite base on non-pull_request CI events (e.g. push or merge_group).
+  const githubEventName = String(env?.GITHUB_EVENT_NAME ?? "").trim();
+  if (githubEventName && githubEventName !== "pull_request") {
+    return {
+      base: rawBase,
+      effectiveBase: rawBase,
+      head: headCommit,
+      adjusted: false,
+    };
+  }
+
+  let provenSyntheticMerge = false;
+  const effectivePrHead = String(prHeadSha ?? env?.PR_HEAD_SHA ?? "").trim();
+
+  // Proof 1: caller provided PR_HEAD_SHA and it matches parent2 (and differs
+  // from parent1). By DAG acyclicity, a contributor's merge commit at
+  // PR_HEAD_SHA can never have PR_HEAD_SHA as its own second parent.
+  if (effectivePrHead) {
+    const prHeadCommit = tryGit(
+      git,
+      ["rev-parse", "--verify", "--quiet", `${effectivePrHead}^{commit}`],
+      cwd,
+    );
+    if (prHeadCommit && parent2 === prHeadCommit && parent1 !== prHeadCommit) {
+      provenSyntheticMerge = true;
+    }
+  } else {
+    // Proof 2: GitHub Actions synthetic PR merge ref (`refs/pull/<n>/merge`),
+    // bound to the checked-out merge ref or GITHUB_SHA.
+    const githubRef = String(env?.GITHUB_REF ?? "").trim();
+    if (SYNTHETIC_PR_MERGE_REF_PATTERN.test(githubRef)) {
+      let refOk = true;
+      const remoteMergeRef = `refs/remotes/${githubRef.slice("refs/".length)}`;
+      const localMergeSha =
+        tryGit(
+          git,
+          ["rev-parse", "--verify", "--quiet", `${remoteMergeRef}^{commit}`],
+          cwd,
+        ) ||
+        tryGit(
+          git,
+          ["rev-parse", "--verify", "--quiet", `${githubRef}^{commit}`],
+          cwd,
+        );
+      const githubSha = String(env?.GITHUB_SHA ?? "").trim();
+      if (localMergeSha) {
+        if (headCommit !== localMergeSha) {
+          refOk = false;
+        }
+      } else if (githubSha) {
+        const ghShaCommit = tryGit(
+          git,
+          ["rev-parse", "--verify", "--quiet", `${githubSha}^{commit}`],
+          cwd,
+        );
+        if (!ghShaCommit || headCommit !== ghShaCommit) {
+          refOk = false;
+        }
+      }
+      if (refOk) {
+        provenSyntheticMerge = true;
+      }
+    }
+  }
+
+  if (provenSyntheticMerge) {
+    return {
+      base: rawBase,
+      effectiveBase: parent1,
+      head: headCommit,
+      adjusted: true,
+    };
+  }
+
+  return {
+    base: rawBase,
+    effectiveBase: rawBase,
+    head: headCommit,
+    adjusted: false,
+  };
+}
+
 export function listChangedFilesFromGit({
   base,
   head = "HEAD",
   cwd = repositoryRoot,
   git = defaultGit,
+  env = process.env,
+  prHeadSha,
 }) {
   if (!base || !String(base).trim()) {
     throw new Error("missing BASE ref for pull_request diff");
+  }
+  const resolved = resolveEffectiveBaseForGit({
+    base,
+    head,
+    cwd,
+    git,
+    env,
+    prHeadSha,
+  });
+  if (resolved.adjusted) {
+    process.stderr.write(
+      `classify-agent-verification: BASE=${resolved.base} EFFECTIVE_BASE=${resolved.effectiveBase} HEAD=${resolved.head}\n`,
+    );
   }
   const output = git(
     [
@@ -261,7 +455,7 @@ export function listChangedFilesFromGit({
       "-z",
       "--name-only",
       "--no-renames",
-      `${String(base).trim()}...${String(head).trim()}`,
+      `${resolved.effectiveBase}...${String(head).trim()}`,
     ],
     cwd,
   );
@@ -336,6 +530,7 @@ export function parseCliArgs(argv) {
     eventName: process.env.GITHUB_EVENT_NAME ?? "",
     base: process.env.BASE ?? "",
     head: "HEAD",
+    prHeadSha: process.env.PR_HEAD_SHA ?? "",
     format: "json",
     nullDelimited: false,
     filesFrom: undefined,
@@ -362,6 +557,9 @@ export function parseCliArgs(argv) {
         break;
       case "--head":
         options.head = nextValue();
+        break;
+      case "--pr-head":
+        options.prHeadSha = nextValue();
         break;
       case "--files-from":
         options.filesFrom = nextValue();
@@ -419,6 +617,7 @@ function main() {
           : listChangedFilesFromGit({
               base: options.base,
               head: options.head,
+              prHeadSha: options.prHeadSha,
               cwd: options.repoRoot,
             });
       result = classifyVerificationRun({
