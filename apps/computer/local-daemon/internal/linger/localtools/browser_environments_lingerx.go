@@ -47,6 +47,9 @@ const (
 	maxManualCookiesPerImport    = 200
 	maxRejectedDomainsCount      = 10
 	maxRejectedDomainsTotalChars = 256
+	// expiredCookieUnixTimestamp marks explicit immediate-expiry cookies
+	// (RFC 6265 Max-Age<=0 or past Expires) distinctly from session cookies (0).
+	expiredCookieUnixTimestamp = 1.0
 )
 
 const browserEnvToolNote = " Isolated browser environments: pass optional browser_env (environment ID or name, e.g. 'default' or 'work') to run in that container; omitting it keeps the current environment, and unknown or deleted values fail with BROWSER_ENV_NOT_FOUND."
@@ -337,6 +340,52 @@ func (m *Manager) browserEnvLifecycleLock(rawEnvID string) *sync.RWMutex {
 		m.browserEnvLocks[envID] = lock
 	}
 	return lock
+}
+
+// browserEnvCookieImportLock returns the per-environment mutex that serializes
+// cookie import transactions within one environment. Must always be acquired
+// AFTER browserEnvLifecycleLock(envID).RLock().
+func (m *Manager) browserEnvCookieImportLock(rawEnvID string) *sync.Mutex {
+	envID := strings.ToLower(strings.TrimSpace(rawEnvID))
+	if envID == "" {
+		envID = DefaultBrowserEnvironmentID
+	}
+	m.browserEnvLockMu.Lock()
+	defer m.browserEnvLockMu.Unlock()
+	if m.browserEnvCookieImportLocks == nil {
+		m.browserEnvCookieImportLocks = map[string]*sync.Mutex{}
+	}
+	lock := m.browserEnvCookieImportLocks[envID]
+	if lock == nil {
+		lock = &sync.Mutex{}
+		m.browserEnvCookieImportLocks[envID] = lock
+	}
+	return lock
+}
+
+func browserEnvJarGenKey(envID, domain string) string {
+	return envID + "\x00" + strings.ToLower(strings.TrimSpace(domain))
+}
+
+func (m *Manager) bumpBrowserEnvJarGenLocked(envID, domain string) uint64 {
+	if m.browserEnvJarGen == nil {
+		m.browserEnvJarGen = map[string]uint64{}
+	}
+	key := browserEnvJarGenKey(envID, domain)
+	m.browserEnvJarGen[key]++
+	return m.browserEnvJarGen[key]
+}
+
+func (m *Manager) invalidateBrowserEnvJarGensLocked(envID string) {
+	if len(m.browserEnvJarGen) == 0 {
+		return
+	}
+	prefix := envID + "\x00"
+	for key := range m.browserEnvJarGen {
+		if strings.HasPrefix(key, prefix) {
+			m.browserEnvJarGen[key]++
+		}
+	}
 }
 
 func (m *Manager) registerLaunchingBrowser(b *nativeBrowser, envID string) {
@@ -760,6 +809,7 @@ func (m *Manager) deleteImportedCookiesDomain(envID, domain string) error {
 	for key := range jar.Domains {
 		if hostMatchesManagedDomain(key, domain) {
 			delete(jar.Domains, key)
+			m.bumpBrowserEnvJarGenLocked(envID, key)
 			changed = true
 		}
 	}
@@ -775,6 +825,7 @@ func (m *Manager) deleteImportedCookieJar(envID string) error {
 	}
 	m.browserEnvMu.Lock()
 	defer m.browserEnvMu.Unlock()
+	m.invalidateBrowserEnvJarGensLocked(envID)
 	path := m.browserEnvCookieJarPath(envID)
 	if path == "" {
 		return nil
@@ -959,6 +1010,7 @@ type rawCookieEditorEntry struct {
 	Expires             float64  `json:"expires"`
 	ExtraDomains        []string `json:"-"`
 	DomainExplicitEmpty bool     `json:"-"`
+	DuplicateDomainAttr bool     `json:"-"`
 	FromSetCookie       bool     `json:"-"`
 	HasPathAttr         bool     `json:"-"`
 }
@@ -1007,7 +1059,7 @@ func parseSetCookieDate(raw string) (float64, bool) {
 		if unix := t.Unix(); unix > 0 {
 			return float64(unix), true
 		}
-		return 0, true
+		return expiredCookieUnixTimestamp, true
 	}
 	for _, layout := range []string{
 		"Mon, 02-Jan-2006 15:04:05 MST",
@@ -1024,7 +1076,7 @@ func parseSetCookieDate(raw string) (float64, bool) {
 			if unix := t.Unix(); unix > 0 {
 				return float64(unix), true
 			}
-			return 0, true
+			return expiredCookieUnixTimestamp, true
 		}
 	}
 	return 0, false
@@ -1057,7 +1109,7 @@ func parseSetCookieLine(line, targetDomain string, nowUnix int64) (rawCookieEdit
 	}
 
 	var (
-		hasDomainAttr       bool
+		domainAttrCount     int
 		domainExplicitEmpty bool
 		cookieDomain        string
 		extraDomains        []string
@@ -1087,14 +1139,14 @@ func parseSetCookieLine(line, targetDomain string, nowUnix int64) (rawCookieEdit
 		}
 		switch attrName {
 		case "domain":
-			if hasDomainAttr {
+			if domainAttrCount > 0 {
 				if cookieDomain == "" {
 					domainExplicitEmpty = true
 				} else {
 					extraDomains = append(extraDomains, cookieDomain)
 				}
 			}
-			hasDomainAttr = true
+			domainAttrCount++
 			if !hasEq || strings.TrimSpace(attrVal) == "" {
 				domainExplicitEmpty = true
 				cookieDomain = ""
@@ -1123,7 +1175,7 @@ func parseSetCookieLine(line, targetDomain string, nowUnix int64) (rawCookieEdit
 					if secs > 0 {
 						maxAgeExpires = float64(nowUnix) + float64(secs)
 					} else {
-						maxAgeExpires = 0
+						maxAgeExpires = expiredCookieUnixTimestamp
 					}
 				}
 			}
@@ -1136,6 +1188,7 @@ func parseSetCookieLine(line, targetDomain string, nowUnix int64) (rawCookieEdit
 		}
 	}
 
+	hasDomainAttr := domainAttrCount > 0
 	if name == "" && !hasDomainAttr {
 		return rawCookieEditorEntry{}, false
 	}
@@ -1159,6 +1212,7 @@ func parseSetCookieLine(line, targetDomain string, nowUnix int64) (rawCookieEdit
 		ExpirationDate:      finalExpires,
 		ExtraDomains:        extraDomains,
 		DomainExplicitEmpty: domainExplicitEmpty,
+		DuplicateDomainAttr: domainAttrCount > 1,
 		FromSetCookie:       true,
 		HasPathAttr:         hasPathAttr,
 	}, true
@@ -1393,6 +1447,12 @@ func ParseManualCookiesForDomain(rawTargetDomain, rawText string) (BrowserEnvCoo
 				rejectedDomainsSet[sanitizeRejectedCookieDomainLabel(extraDom)] = true
 			}
 		}
+		if item.DuplicateDomainAttr {
+			if domainValid {
+				rejectedDomainsSet["(invalid)"] = true
+			}
+			domainValid = false
+		}
 		if !domainValid {
 			rejectedCount++
 			continue
@@ -1552,8 +1612,15 @@ func (m *Manager) ImportBrowserEnvCookies(ctx context.Context, rawEnvID, targetD
 
 	envLock := m.browserEnvLifecycleLock(env.ID)
 	envLock.RLock()
-	if !m.isBrowserEnvActive(env.ID) {
+	importLock := m.browserEnvCookieImportLock(env.ID)
+	importLock.Lock()
+	unlockImport := func() {
+		importLock.Unlock()
 		envLock.RUnlock()
+	}
+
+	if !m.isBrowserEnvActive(env.ID) {
+		unlockImport()
 		return BrowserEnvCookieImportResult{}, codedErrorf(
 			"BROWSER_ENV_NOT_FOUND",
 			"browser environment %q not found",
@@ -1578,33 +1645,71 @@ func (m *Manager) ImportBrowserEnvCookies(ctx context.Context, rawEnvID, targetD
 				}
 			}
 		}
+		slices.SortFunc(running, func(a, b *nativeBrowser) int {
+			if c := strings.Compare(a.agentID, b.agentID); c != 0 {
+				return c
+			}
+			return strings.Compare(a.endpoint, b.endpoint)
+		})
 		return running
 	}
 
-	// Inject into all currently running managed browsers BEFORE persisting to
-	// the on-disk jar so a CDP failure never leaves ghost cookies on disk or
-	// visible to concurrent readers.
+	type appliedCDPTarget struct {
+		browser  *nativeBrowser
+		snapshot *cdpCookieRollbackSnapshot
+	}
+	compensateAppliedTargets := func(applied []appliedCDPTarget) error {
+		var rbErrs []error
+		for i := len(applied) - 1; i >= 0; i-- {
+			target := applied[i]
+			if rbErr := rollbackOpenKitchenCookiesViaCDP(ctx, target.browser.endpoint, target.snapshot); rbErr != nil {
+				rbErrs = append(rbErrs, fmt.Errorf("cdp rollback (%s): %w", target.browser.endpoint, rbErr))
+			}
+		}
+		return errors.Join(rbErrs...)
+	}
+
+	// Phase 1: Snapshot all currently running managed browsers BEFORE mutating
+	// any target so a snapshot error fails closed with zero side effects.
 	running := snapshotRunning()
+	runningSnapshots := make([]*cdpCookieRollbackSnapshot, len(running))
+	for i, b := range running {
+		snap, snapErr := snapshotOpenKitchenCookiesViaCDP(ctx, b.endpoint, cookies)
+		if snapErr != nil {
+			unlockImport()
+			return BrowserEnvCookieImportResult{}, snapErr
+		}
+		runningSnapshots[i] = snap
+	}
+
+	// Phase 2: Inject into all running managed browsers BEFORE persisting to
+	// the on-disk jar; compensate acknowledged targets if a later target fails.
 	injected := make(map[*nativeBrowser]bool, len(running))
+	appliedTargets := make([]appliedCDPTarget, 0, len(running))
 	appliedLive := false
-	for _, b := range running {
+	for i, b := range running {
 		if cErr := setOpenKitchenCookiesViaCDP(ctx, b.endpoint, cookies); cErr != nil {
-			envLock.RUnlock()
-			return BrowserEnvCookieImportResult{}, cErr
+			rbErr := compensateAppliedTargets(appliedTargets)
+			unlockImport()
+			return BrowserEnvCookieImportResult{}, errors.Join(cErr, rbErr)
 		}
 		injected[b] = true
+		appliedTargets = append(appliedTargets, appliedCDPTarget{browser: b, snapshot: runningSnapshots[i]})
 		appliedLive = true
 	}
 
+	// Phase 3: Persist to disk jar with a monotonic commit generation token so
+	// a rollback can never ABA-clobber a newer generation.
 	m.browserEnvMu.Lock()
 	if env.ID != DefaultBrowserEnvironmentID && m.isBrowserEnvDeletingLocked(env.ID) {
 		m.browserEnvMu.Unlock()
-		envLock.RUnlock()
-		return BrowserEnvCookieImportResult{}, codedErrorf(
+		rbErr := compensateAppliedTargets(appliedTargets)
+		unlockImport()
+		return BrowserEnvCookieImportResult{}, errors.Join(codedErrorf(
 			"BROWSER_ENV_NOT_FOUND",
 			"browser environment %q not found",
 			env.ID,
-		)
+		), rbErr)
 	}
 	jar := m.loadBrowserEnvCookieJarLocked(env.ID)
 	if jar.Domains == nil {
@@ -1613,50 +1718,79 @@ func (m *Manager) ImportBrowserEnvCookies(ctx context.Context, rawEnvID, targetD
 	priorCookies, hadPrior := jar.Domains[preview.Domain]
 	priorCopy := append([]parsedBrowserCookie(nil), priorCookies...)
 	jar.Domains[preview.Domain] = cookies
+	genKey := browserEnvJarGenKey(env.ID, preview.Domain)
+	myGen := m.bumpBrowserEnvJarGenLocked(env.ID, preview.Domain)
 	saveErr := m.saveBrowserEnvCookieJarLocked(jar)
 	m.browserEnvMu.Unlock()
 	if saveErr != nil {
-		envLock.RUnlock()
-		return BrowserEnvCookieImportResult{}, saveErr
+		rbErr := compensateAppliedTargets(appliedTargets)
+		unlockImport()
+		return BrowserEnvCookieImportResult{}, errors.Join(saveErr, rbErr)
+	}
+	if m.afterBrowserEnvJarSavedHook != nil {
+		m.afterBrowserEnvJarSavedHook(env.ID, preview.Domain)
 	}
 
-	// Inject into any managed browser that finished launching between the
-	// initial snapshot and disk persistence; roll back the domain entry if
-	// live CDP injection fails so no uncommitted ghost cookies survive on disk.
-	rollbackJar := func() {
+	// Phase 4: Inject into any managed browser published between Phase 1 and
+	// Phase 3; snapshot before mutating and roll back both disk jar (gated on
+	// monotonic generation token) and all acknowledged CDP targets on failure.
+	rollbackJar := func() error {
 		m.browserEnvMu.Lock()
 		defer m.browserEnvMu.Unlock()
 		if env.ID != DefaultBrowserEnvironmentID && m.isBrowserEnvDeletingLocked(env.ID) {
-			return
+			return nil
+		}
+		if m.browserEnvJarGen[genKey] != myGen {
+			return nil
 		}
 		current := m.loadBrowserEnvCookieJarLocked(env.ID)
 		if current.Domains == nil {
 			current.Domains = map[string][]parsedBrowserCookie{}
-		}
-		if !slices.Equal(current.Domains[preview.Domain], cookies) {
-			return
 		}
 		if hadPrior {
 			current.Domains[preview.Domain] = priorCopy
 		} else {
 			delete(current.Domains, preview.Domain)
 		}
-		_ = m.saveBrowserEnvCookieJarLocked(current)
+		if rbSaveErr := m.saveBrowserEnvCookieJarLocked(current); rbSaveErr != nil {
+			return fmt.Errorf("cookie jar rollback: %w", rbSaveErr)
+		}
+		m.bumpBrowserEnvJarGenLocked(env.ID, preview.Domain)
+		return nil
 	}
+	lateRunning := make([]*nativeBrowser, 0)
 	for _, b := range snapshotRunning() {
-		if injected[b] {
-			continue
+		if !injected[b] {
+			lateRunning = append(lateRunning, b)
 		}
-		if cErr := setOpenKitchenCookiesViaCDP(ctx, b.endpoint, cookies); cErr != nil {
-			rollbackJar()
-			envLock.RUnlock()
-			return BrowserEnvCookieImportResult{}, cErr
+	}
+	if len(lateRunning) > 0 {
+		lateSnapshots := make([]*cdpCookieRollbackSnapshot, len(lateRunning))
+		for i, b := range lateRunning {
+			snap, snapErr := snapshotOpenKitchenCookiesViaCDP(ctx, b.endpoint, cookies)
+			if snapErr != nil {
+				rbJarErr := rollbackJar()
+				rbCDPErr := compensateAppliedTargets(appliedTargets)
+				unlockImport()
+				return BrowserEnvCookieImportResult{}, errors.Join(snapErr, rbJarErr, rbCDPErr)
+			}
+			lateSnapshots[i] = snap
 		}
-		appliedLive = true
+		for i, b := range lateRunning {
+			if cErr := setOpenKitchenCookiesViaCDP(ctx, b.endpoint, cookies); cErr != nil {
+				rbJarErr := rollbackJar()
+				rbCDPErr := compensateAppliedTargets(appliedTargets)
+				unlockImport()
+				return BrowserEnvCookieImportResult{}, errors.Join(cErr, rbJarErr, rbCDPErr)
+			}
+			injected[b] = true
+			appliedTargets = append(appliedTargets, appliedCDPTarget{browser: b, snapshot: lateSnapshots[i]})
+			appliedLive = true
+		}
 	}
 
 	m.recordOpenKitchenVisitedSiteForEnvHeld(env.ID, "https://"+preview.Domain)
-	envLock.RUnlock()
+	unlockImport()
 
 	sites, _ := m.ListOpenKitchenProfileSitesForEnv(ctx, env.ID)
 	return BrowserEnvCookieImportResult{
