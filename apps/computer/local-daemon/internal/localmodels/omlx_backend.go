@@ -5543,14 +5543,108 @@ func (b *OMLXBackend) fetchModelSettingsAt(ctx context.Context, baseURL, modelID
 		return nil, &omlxHTTPStatusError{op: "settings", statusCode: resp.StatusCode}
 	}
 	trimmed := bytes.TrimSpace(body)
-	if len(trimmed) == 0 || trimmed[0] != '{' {
+	if len(trimmed) == 0 || trimmed[0] != '{' || !json.Valid(trimmed) {
 		return nil, errors.New("invalid omlx settings payload")
+	}
+	if err := validateOMLXSettingsJSONNoDuplicateKeys(trimmed); err != nil {
+		return nil, err
 	}
 	var decoded map[string]any
 	if err := json.Unmarshal(trimmed, &decoded); err != nil {
 		return nil, errors.New("invalid omlx settings payload")
 	}
 	return decoded, nil
+}
+
+const maxOMLXSettingsJSONDepth = 64
+
+var errOMLXDuplicateSettingsKey = errors.New("duplicate key in omlx settings payload")
+
+func validateOMLXSettingsJSONNoDuplicateKeys(raw []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	tok, err := dec.Token()
+	if err != nil {
+		return errors.New("invalid omlx settings payload")
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '{' {
+		return errors.New("invalid omlx settings payload")
+	}
+	if err := validateOMLXSettingsJSONObject(dec, 1); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return errors.New("invalid omlx settings payload")
+	}
+	return nil
+}
+
+func validateOMLXSettingsJSONObject(dec *json.Decoder, depth int) error {
+	if depth > maxOMLXSettingsJSONDepth {
+		return errors.New("invalid omlx settings payload")
+	}
+	seenNormalized := make(map[string]struct{})
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return errors.New("invalid omlx settings payload")
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return errors.New("invalid omlx settings payload")
+		}
+		norm := strings.ToLower(strings.TrimSpace(key))
+		if _, dup := seenNormalized[norm]; dup {
+			return errOMLXDuplicateSettingsKey
+		}
+		seenNormalized[norm] = struct{}{}
+		if err := validateOMLXSettingsJSONValue(dec, depth+1); err != nil {
+			return err
+		}
+	}
+	endTok, err := dec.Token()
+	if err != nil {
+		return errors.New("invalid omlx settings payload")
+	}
+	if endDelim, ok := endTok.(json.Delim); !ok || endDelim != '}' {
+		return errors.New("invalid omlx settings payload")
+	}
+	return nil
+}
+
+func validateOMLXSettingsJSONValue(dec *json.Decoder, depth int) error {
+	if depth > maxOMLXSettingsJSONDepth {
+		return errors.New("invalid omlx settings payload")
+	}
+	tok, err := dec.Token()
+	if err != nil {
+		return errors.New("invalid omlx settings payload")
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok {
+		return nil
+	}
+	switch delim {
+	case '{':
+		return validateOMLXSettingsJSONObject(dec, depth)
+	case '[':
+		for dec.More() {
+			if err := validateOMLXSettingsJSONValue(dec, depth+1); err != nil {
+				return err
+			}
+		}
+		endTok, err := dec.Token()
+		if err != nil {
+			return errors.New("invalid omlx settings payload")
+		}
+		if endDelim, ok := endTok.(json.Delim); !ok || endDelim != ']' {
+			return errors.New("invalid omlx settings payload")
+		}
+		return nil
+	default:
+		return errors.New("invalid omlx settings payload")
+	}
 }
 
 // ConfigureModelIdleTTL pushes an engine-level ttl_seconds setting to oMLX's
@@ -5693,6 +5787,9 @@ func (b *OMLXBackend) ensureA8PrefillForBoundGen(
 		if cause := b.terminationCauseForBaseURL(expectGen, exited, baseURL); cause != nil {
 			return cause
 		}
+		if errors.Is(settingsErr, errOMLXDuplicateSettingsKey) {
+			return nil
+		}
 		if isOMLXIgnorableSettingsStatus(settingsErr) {
 			if recordAttempt && reqCtx.Err() == nil {
 				b.markAttemptedA8IfCurrent(served, expectGen, exited, baseURL)
@@ -5797,8 +5894,14 @@ func inspectOMLXANEScope(scope map[string]any, sawPrimaryFalse, sawAnyFalse, saw
 	if scope == nil {
 		return
 	}
+	seenNormalized := make(map[string]struct{}, len(scope))
 	for key, raw := range scope {
 		lower := strings.ToLower(strings.TrimSpace(key))
+		if _, dup := seenNormalized[lower]; dup {
+			*sawInvalid = true
+			continue
+		}
+		seenNormalized[lower] = struct{}{}
 		switch lower {
 		case "qwen35_ane_prefill_enabled":
 			v, ok := raw.(bool)
@@ -5832,8 +5935,15 @@ func inspectOMLXANEScope(scope map[string]any, sawPrimaryFalse, sawAnyFalse, saw
 					*sawAnyFalse = true
 				}
 			case map[string]any:
+				seenSubNormalized := make(map[string]struct{}, len(typed))
 				for subKey, subRaw := range typed {
-					switch strings.ToLower(strings.TrimSpace(subKey)) {
+					subLower := strings.ToLower(strings.TrimSpace(subKey))
+					if _, dup := seenSubNormalized[subLower]; dup {
+						*sawInvalid = true
+						continue
+					}
+					seenSubNormalized[subLower] = struct{}{}
+					switch subLower {
 					case "enabled", "active", "qwen35_ane_prefill_enabled", "ane_prefill_enabled", "ane_enabled", "use_ane":
 						v, ok := subRaw.(bool)
 						if !ok {
@@ -5860,9 +5970,14 @@ func parseOMLXANEPrefillState(settings map[string]any) omlxANEPrefillState {
 	}
 	var sawPrimaryFalse, sawAnyFalse, sawTrue, sawInvalid bool
 	inspectOMLXANEScope(settings, &sawPrimaryFalse, &sawAnyFalse, &sawTrue, &sawInvalid)
+	settingsScopes := 0
 	for key, rawNested := range settings {
 		if strings.ToLower(strings.TrimSpace(key)) != "settings" {
 			continue
+		}
+		settingsScopes++
+		if settingsScopes > 1 {
+			return omlxANEPrefillUnknown
 		}
 		nested, ok := rawNested.(map[string]any)
 		if !ok {

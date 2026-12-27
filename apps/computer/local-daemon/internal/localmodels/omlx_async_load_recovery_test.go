@@ -3746,8 +3746,7 @@ func TestOMLXDelayedCancelUnloadFencesMarkerAndRetry(t *testing.T) {
 					// POST only after releaseTransport fires.
 					markBlocked()
 					<-unloadRelease
-					fwdReq := r.Clone(context.Background())
-					return baseTransport.RoundTrip(fwdReq)
+					return roundTripDetachedHTTPRequest(baseTransport, r, 5*time.Second)
 				}
 				return baseTransport.RoundTrip(r)
 			}),
@@ -4315,8 +4314,7 @@ func TestOMLXManagedSamePortRestartFencesInFlightCancelUnloadUntilReturn(t *test
 					// forward it to the same port once released.
 					markCancelEntered()
 					<-cancelUnloadRelease
-					fwdReq := r.Clone(context.Background())
-					return baseTransport.RoundTrip(fwdReq)
+					return roundTripDetachedHTTPRequest(baseTransport, r, 5*time.Second)
 				}
 				return baseTransport.RoundTrip(r)
 			}),
@@ -4972,6 +4970,103 @@ func TestOMLXReconciliationSharesSingleFlightPollCapOnUncooperativeTransport(t *
 	})
 }
 
+type detachedHTTPRequestSpec struct {
+	method string
+	rawURL string
+	header http.Header
+	body   []byte
+}
+
+func snapshotHTTPRequestForForwarding(r *http.Request) (detachedHTTPRequestSpec, error) {
+	var bodyBytes []byte
+	if r.Body != nil && r.Body != http.NoBody {
+		var err error
+		bodyBytes, err = io.ReadAll(r.Body)
+		if err != nil {
+			return detachedHTTPRequestSpec{}, fmt.Errorf("read request body: %w", err)
+		}
+		_ = r.Body.Close()
+		r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+	}
+	return detachedHTTPRequestSpec{
+		method: r.Method,
+		rawURL: r.URL.String(),
+		header: r.Header.Clone(),
+		body:   bodyBytes,
+	}, nil
+}
+
+func roundTripDetachedHTTPRequest(
+	transport http.RoundTripper,
+	r *http.Request,
+	timeout time.Duration,
+) (*http.Response, error) {
+	spec, err := snapshotHTTPRequestForForwarding(r)
+	if err != nil {
+		return nil, err
+	}
+	fwdCtx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	var bodyReader io.Reader
+	if len(spec.body) > 0 {
+		bodyReader = bytes.NewReader(spec.body)
+	}
+	fwdReq, err := http.NewRequestWithContext(fwdCtx, spec.method, spec.rawURL, bodyReader)
+	if err != nil {
+		return nil, fmt.Errorf("build forwarded request: %w", err)
+	}
+	fwdReq.Header = spec.header.Clone()
+	resp, err := transport.RoundTrip(fwdReq)
+	if err != nil {
+		return nil, err
+	}
+	if resp == nil || resp.Body == nil {
+		return resp, nil
+	}
+	respBytes, readErr := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if readErr != nil {
+		return nil, fmt.Errorf("read forwarded response body: %w", readErr)
+	}
+	resp.Body = io.NopCloser(bytes.NewReader(respBytes))
+	return resp, nil
+}
+
+func executeDetachedHTTPRequest2xx(
+	transport http.RoundTripper,
+	spec detachedHTTPRequestSpec,
+	timeout time.Duration,
+) error {
+	fwdCtx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	var bodyReader io.Reader
+	if len(spec.body) > 0 {
+		bodyReader = bytes.NewReader(spec.body)
+	}
+	fwdReq, err := http.NewRequestWithContext(fwdCtx, spec.method, spec.rawURL, bodyReader)
+	if err != nil {
+		return fmt.Errorf("build forwarded request: %w", err)
+	}
+	fwdReq.Header = spec.header.Clone()
+	resp, err := transport.RoundTrip(fwdReq)
+	if err != nil {
+		return fmt.Errorf("forward %s %s: %w", spec.method, spec.rawURL, err)
+	}
+	if resp == nil {
+		return fmt.Errorf("forward %s %s: nil response", spec.method, spec.rawURL)
+	}
+	defer func() {
+		if resp.Body != nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+		}
+	}()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("forward %s %s: unexpected HTTP status %d", spec.method, spec.rawURL, resp.StatusCode)
+	}
+	return nil
+}
+
 func TestOMLXManagedSamePortRestartCarriesUnsettledCancelUnloadFence(t *testing.T) {
 	t.Run("http_202_unsettled_cancel_unload_fences_replacement_until_restart", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
@@ -5013,14 +5108,26 @@ func TestOMLXManagedSamePortRestartCarriesUnsettledCancelUnloadFence(t *testing.
 		cancelUnloadEntered := make(chan struct{})
 		cancelUnloadRelease := make(chan struct{})
 		commitQueuedUnload := make(chan struct{})
+		abortQueuedUnload := make(chan struct{})
 		queuedUnloadCommitted := make(chan struct{})
+		queuedUnloadErrCh := make(chan error, 1)
 		markCancelEntered := sync.OnceFunc(func() { close(cancelUnloadEntered) })
 		releaseCancelUnload := sync.OnceFunc(func() { close(cancelUnloadRelease) })
 		commitQueuedUnloadOnce := sync.OnceFunc(func() { close(commitQueuedUnload) })
+		abortQueuedUnloadOnce := sync.OnceFunc(func() { close(abortQueuedUnload) })
 		markQueuedUnloadCommitted := sync.OnceFunc(func() { close(queuedUnloadCommitted) })
+		var (
+			fwdMu      sync.Mutex
+			fwdAborted bool
+			fwdWG      sync.WaitGroup
+		)
 		defer func() {
+			fwdMu.Lock()
+			fwdAborted = true
+			fwdMu.Unlock()
 			releaseCancelUnload()
-			commitQueuedUnloadOnce()
+			abortQueuedUnloadOnce()
+			fwdWG.Wait()
 		}()
 
 		baseTransport := b.client.Transport
@@ -5051,16 +5158,29 @@ func TestOMLXManagedSamePortRestartCarriesUnsettledCancelUnloadFence(t *testing.
 					<-cancelUnloadRelease
 					// Emulate the same-port replacement server queueing the delayed
 					// gen-1 cancel-unload asynchronously and replying HTTP 202.
-					fwdReq := r.Clone(context.Background())
-					go func() {
-						defer markQueuedUnloadCommitted()
-						<-commitQueuedUnload
-						resp, rtErr := baseTransport.RoundTrip(fwdReq)
-						if rtErr == nil && resp != nil && resp.Body != nil {
-							_, _ = io.Copy(io.Discard, resp.Body)
-							_ = resp.Body.Close()
-						}
-					}()
+					spec, snapErr := snapshotHTTPRequestForForwarding(r)
+					fwdMu.Lock()
+					if !fwdAborted {
+						fwdWG.Add(1)
+						go func() {
+							defer fwdWG.Done()
+							select {
+							case <-commitQueuedUnload:
+							case <-abortQueuedUnload:
+								return
+							}
+							if snapErr != nil {
+								queuedUnloadErrCh <- snapErr
+								return
+							}
+							if err := executeDetachedHTTPRequest2xx(baseTransport, spec, 5*time.Second); err != nil {
+								queuedUnloadErrCh <- err
+								return
+							}
+							markQueuedUnloadCommitted()
+						}()
+					}
+					fwdMu.Unlock()
 					return &http.Response{
 						Request:    r,
 						StatusCode: http.StatusAccepted,
@@ -5189,6 +5309,8 @@ func TestOMLXManagedSamePortRestartCarriesUnsettledCancelUnloadFence(t *testing.
 		// remaining fenced for gen 3's lifetime (zero extra load POSTs).
 		commitQueuedUnloadOnce()
 		select {
+		case fwdErr := <-queuedUnloadErrCh:
+			t.Fatalf("queued HTTP 202 unload forward failed on gen 3: %v", fwdErr)
 		case <-queuedUnloadCommitted:
 		case <-time.After(5 * time.Second):
 			t.Fatal("queued HTTP 202 unload never committed on gen 3")
@@ -5289,14 +5411,26 @@ func TestOMLXManagedSamePortRestartCarriesUnsettledCancelUnloadFence(t *testing.
 		cancelUnloadEntered := make(chan struct{})
 		cancelUnloadRelease := make(chan struct{})
 		commitQueuedUnload := make(chan struct{})
+		abortQueuedUnload := make(chan struct{})
 		queuedUnloadCommitted := make(chan struct{})
+		queuedUnloadErrCh := make(chan error, 1)
 		markCancelEntered := sync.OnceFunc(func() { close(cancelUnloadEntered) })
 		releaseCancelUnload := sync.OnceFunc(func() { close(cancelUnloadRelease) })
 		commitQueuedUnloadOnce := sync.OnceFunc(func() { close(commitQueuedUnload) })
+		abortQueuedUnloadOnce := sync.OnceFunc(func() { close(abortQueuedUnload) })
 		markQueuedUnloadCommitted := sync.OnceFunc(func() { close(queuedUnloadCommitted) })
+		var (
+			fwdMu      sync.Mutex
+			fwdAborted bool
+			fwdWG      sync.WaitGroup
+		)
 		defer func() {
+			fwdMu.Lock()
+			fwdAborted = true
+			fwdMu.Unlock()
 			releaseCancelUnload()
-			commitQueuedUnloadOnce()
+			abortQueuedUnloadOnce()
+			fwdWG.Wait()
 		}()
 
 		baseTransport := b.client.Transport
@@ -5327,16 +5461,29 @@ func TestOMLXManagedSamePortRestartCarriesUnsettledCancelUnloadFence(t *testing.
 					<-cancelUnloadRelease
 					// Emulate the same-port replacement server queueing the delayed
 					// gen-1 cancel-unload and dropping the connection (EOF / lost response).
-					fwdReq := r.Clone(context.Background())
-					go func() {
-						defer markQueuedUnloadCommitted()
-						<-commitQueuedUnload
-						resp, rtErr := baseTransport.RoundTrip(fwdReq)
-						if rtErr == nil && resp != nil && resp.Body != nil {
-							_, _ = io.Copy(io.Discard, resp.Body)
-							_ = resp.Body.Close()
-						}
-					}()
+					spec, snapErr := snapshotHTTPRequestForForwarding(r)
+					fwdMu.Lock()
+					if !fwdAborted {
+						fwdWG.Add(1)
+						go func() {
+							defer fwdWG.Done()
+							select {
+							case <-commitQueuedUnload:
+							case <-abortQueuedUnload:
+								return
+							}
+							if snapErr != nil {
+								queuedUnloadErrCh <- snapErr
+								return
+							}
+							if err := executeDetachedHTTPRequest2xx(baseTransport, spec, 5*time.Second); err != nil {
+								queuedUnloadErrCh <- err
+								return
+							}
+							markQueuedUnloadCommitted()
+						}()
+					}
+					fwdMu.Unlock()
 					return nil, io.EOF
 				}
 				return baseTransport.RoundTrip(r)
@@ -5461,6 +5608,8 @@ func TestOMLXManagedSamePortRestartCarriesUnsettledCancelUnloadFence(t *testing.
 		// staying fenced for gen 3's lifetime.
 		commitQueuedUnloadOnce()
 		select {
+		case fwdErr := <-queuedUnloadErrCh:
+			t.Fatalf("queued EOF unload forward failed on gen 3: %v", fwdErr)
 		case <-queuedUnloadCommitted:
 		case <-time.After(5 * time.Second):
 			t.Fatal("queued EOF unload never committed on gen 3")
@@ -6246,6 +6395,24 @@ func TestOMLXA8PrefillFailClosedOnMissingOrContradictoryANE(t *testing.T) {
 		{name: "missing_primary_only_use_ane_false", payload: `{"use_ane":false}`, wantPuts: 0},
 		{name: "only_patch_available_no_explicit_false", payload: `{"ane_prefill":{"patch_available":true}}`, wantPuts: 0},
 		{name: "explicit_true", payload: `{"qwen35_ane_prefill_enabled":true}`, wantPuts: 0},
+		{name: "duplicate_top_level_qwen35_ane_true_then_false", payload: `{"qwen35_ane_prefill_enabled":true,"qwen35_ane_prefill_enabled":false}`, wantPuts: 0},
+		{name: "duplicate_top_level_qwen35_ane_false_then_false", payload: `{"qwen35_ane_prefill_enabled":false,"qwen35_ane_prefill_enabled":false}`, wantPuts: 0},
+		{name: "duplicate_top_level_qwen35_ane_case_variant", payload: `{"qwen35_ane_prefill_enabled":true,"QWEN35_ANE_PREFILL_ENABLED":false}`, wantPuts: 0},
+		{name: "duplicate_top_level_qwen35_ane_case_variant_both_false", payload: `{"qwen35_ane_prefill_enabled":false,"QWEN35_ANE_PREFILL_ENABLED":false}`, wantPuts: 0},
+		{name: "duplicate_top_level_qwen35_ane_unicode_escape", payload: `{"qwen35_ane_prefill_enabled":true,"\u0071wen35_ane_prefill_enabled":false}`, wantPuts: 0},
+		{name: "duplicate_nested_settings_qwen35_ane_true_then_false", payload: `{"settings":{"qwen35_ane_prefill_enabled":true,"qwen35_ane_prefill_enabled":false}}`, wantPuts: 0},
+		{name: "duplicate_nested_settings_qwen35_ane_case_variant", payload: `{"settings":{"qwen35_ane_prefill_enabled":true,"QWEN35_ANE_PREFILL_ENABLED":false}}`, wantPuts: 0},
+		{name: "duplicate_settings_container_true_then_false", payload: `{"settings":{"qwen35_ane_prefill_enabled":true},"settings":{"qwen35_ane_prefill_enabled":false}}`, wantPuts: 0},
+		{name: "duplicate_settings_container_case_variant", payload: `{"settings":{"qwen35_ane_prefill_enabled":true},"Settings":{"qwen35_ane_prefill_enabled":false}}`, wantPuts: 0},
+		{name: "duplicate_use_ane_true_then_false", payload: `{"qwen35_ane_prefill_enabled":false,"use_ane":true,"use_ane":false}`, wantPuts: 0},
+		{name: "duplicate_use_ane_case_variant", payload: `{"qwen35_ane_prefill_enabled":false,"use_ane":true,"USE_ANE":false}`, wantPuts: 0},
+		{name: "duplicate_ane_prefill_enabled_true_then_false", payload: `{"qwen35_ane_prefill_enabled":false,"ane_prefill_enabled":true,"ane_prefill_enabled":false}`, wantPuts: 0},
+		{name: "duplicate_ane_enabled_true_then_false", payload: `{"qwen35_ane_prefill_enabled":false,"ane_enabled":true,"ane_enabled":false}`, wantPuts: 0},
+		{name: "duplicate_ane_bool_true_then_false", payload: `{"qwen35_ane_prefill_enabled":false,"ane":true,"ane":false}`, wantPuts: 0},
+		{name: "duplicate_ane_prefill_object_true_then_false", payload: `{"qwen35_ane_prefill_enabled":false,"ane_prefill":{"enabled":true},"ane_prefill":{"enabled":false}}`, wantPuts: 0},
+		{name: "duplicate_ane_prefill_nested_enabled_true_then_false", payload: `{"qwen35_ane_prefill_enabled":false,"ane_prefill":{"enabled":true,"enabled":false}}`, wantPuts: 0},
+		{name: "duplicate_ane_prefill_nested_enabled_case_variant", payload: `{"qwen35_ane_prefill_enabled":false,"ane_prefill":{"enabled":true,"Enabled":false}}`, wantPuts: 0},
+		{name: "duplicate_key_inside_nested_array_object", payload: `{"qwen35_ane_prefill_enabled":false,"entries":[{"flag":true,"flag":false}]}`, wantPuts: 0},
 		{name: "explicit_top_level_false", payload: `{"qwen35_ane_prefill_enabled":false}`, wantPuts: 1},
 		{name: "explicit_nested_false", payload: `{"settings":{"qwen35_ane_prefill_enabled":false}}`, wantPuts: 1},
 		{name: "explicit_consistent_top_and_nested_false", payload: `{"qwen35_ane_prefill_enabled":false,"settings":{"qwen35_ane_prefill_enabled":false}}`, wantPuts: 1},
@@ -6289,6 +6456,60 @@ func TestOMLXA8PrefillFailClosedOnMissingOrContradictoryANE(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("fetch_model_settings_rejects_duplicate_json_keys", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprint(w, `{"qwen35_ane_prefill_enabled":true,"qwen35_ane_prefill_enabled":false}`)
+		}))
+		defer srv.Close()
+
+		b, err := NewOMLXBackend(OMLXConfig{BaseURL: srv.URL, APIKey: "k"})
+		if err != nil {
+			t.Fatalf("NewOMLXBackend: %v", err)
+		}
+		defer b.Close(context.Background())
+
+		if _, err := b.FetchModelSettings(context.Background(), "Qwen3.5-9B-MLX-4bit"); !errors.Is(err, errOMLXDuplicateSettingsKey) {
+			t.Fatalf("FetchModelSettings duplicate key err = %v, want errOMLXDuplicateSettingsKey", err)
+		}
+	})
+
+	t.Run("parse_state_rejects_case_duplicate_keys_in_map", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			settings map[string]any
+		}{
+			{
+				name: "case_duplicate_primary",
+				settings: map[string]any{
+					"qwen35_ane_prefill_enabled": false,
+					"QWEN35_ANE_PREFILL_ENABLED": false,
+				},
+			},
+			{
+				name: "case_duplicate_settings_container",
+				settings: map[string]any{
+					"settings": map[string]any{"qwen35_ane_prefill_enabled": false},
+					"Settings": map[string]any{"qwen35_ane_prefill_enabled": false},
+				},
+			},
+			{
+				name: "case_duplicate_nested_ane_prefill_enabled",
+				settings: map[string]any{
+					"qwen35_ane_prefill_enabled": false,
+					"ane_prefill": map[string]any{
+						"enabled": false,
+						"Enabled": false,
+					},
+				},
+			},
+		} {
+			if got := parseOMLXANEPrefillState(tc.settings); got != omlxANEPrefillUnknown {
+				t.Fatalf("%s: parseOMLXANEPrefillState = %v, want omlxANEPrefillUnknown", tc.name, got)
+			}
+		}
+	})
 }
 
 func TestOMLXLoadModelPanicInHTTPTransportDoesNotLeakManagedRequestOrSlot(t *testing.T) {
