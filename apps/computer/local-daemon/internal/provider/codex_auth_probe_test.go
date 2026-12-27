@@ -201,6 +201,7 @@ func TestCodexAuthenticationFailureDiagnostics(t *testing.T) {
 }
 
 func TestCodexAuthenticationStartFailureAndCancellation(t *testing.T) {
+	t.Parallel()
 	for _, canceled := range []bool{false, true} {
 		ctx, cancel := context.WithCancel(t.Context())
 		if canceled {
@@ -330,6 +331,7 @@ printf '{"id":2,"result":%s}\n' "$ACCOUNT_RESULT"
 }
 
 func TestNativeCodexAuthenticationWithoutAuthFile(t *testing.T) {
+	t.Parallel()
 	executable := os.Getenv("LINGER_CODEX_COMPAT_EXECUTABLE")
 	if executable == "" {
 		t.Skip("requires an explicitly selected native Codex executable")
@@ -359,6 +361,7 @@ func TestNativeCodexAuthenticationWithoutAuthFile(t *testing.T) {
 }
 
 func TestNativeClaudeAuthenticationDoesNotCallModel(t *testing.T) {
+	t.Parallel()
 	executable := os.Getenv("LINGER_CLAUDE_COMPAT_EXECUTABLE")
 	if executable == "" {
 		t.Skip("requires an explicitly selected native Claude executable")

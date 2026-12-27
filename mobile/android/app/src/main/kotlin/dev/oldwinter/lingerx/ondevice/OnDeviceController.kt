@@ -64,10 +64,16 @@ class OnDeviceController internal constructor(
             val bridge = AndroidLingerInferNativeBridge(
                 nativeLibDirProvider = { nativePackManager.resolveInstalledNativeLibDir(NativePackSpec.INFER_PACK_BASE_ARM64) },
             )
+            val htpRuntimeDir = HexagonHtpRuntimeExtractor.prepareForDevice(
+                context = appContext,
+                nativePackManager = nativePackManager,
+                isQualcommDevice = DeviceHardwareInspector.isCurrentDeviceQualcomm(),
+            )
             DeviceHardwareInspector.inspect(
                 context = appContext,
                 nativeBridge = bridge,
                 blacklistSentinelPath = sentinel.absolutePath,
+                htpRuntimeDir = htpRuntimeDir,
             )
         },
         desktopNotesProvider: () -> List<LocalSearchSnippet> = { emptyList() },
@@ -123,6 +129,13 @@ class OnDeviceController internal constructor(
                     nativePackManager?.resolveInstalledNativeLibDir(NativePackSpec.INFER_PACK_BASE_ARM64)
                 },
             ),
+            htpRuntimeDirProvider = {
+                HexagonHtpRuntimeExtractor.prepareForDevice(
+                    context = ctx,
+                    nativePackManager = nativePackManager,
+                    isQualcommDevice = DeviceHardwareInspector.isCurrentDeviceQualcomm(),
+                )
+            },
         )
         OnDeviceEngineRouter(liteRtEngine = liteRt, fastGgmlEngine = fastGgml)
     }
@@ -213,8 +226,13 @@ class OnDeviceController internal constructor(
             }
         }
         scope.launch {
+            var prevHexReady = _state.value.hexagonPack.isReady
             packMgr.stateFlow(NativePackId.INFER_PACK_HEXAGON_ARM64).collect { packState ->
                 _state.update { it.copy(hexagonPack = packState) }
+                if (packState.isReady && !prevHexReady) {
+                    refreshHardwareAndDisk()
+                }
+                prevHexReady = packState.isReady
             }
         }
     }
@@ -287,6 +305,50 @@ class OnDeviceController internal constructor(
 
     fun removeInferPackBase() {
         nativePackManager?.removePack(NativePackId.INFER_PACK_BASE_ARM64)
+    }
+
+    /**
+     * Triggers on-demand download + SHA-256 & signing-certificate verified installation of the
+     * Snapdragon-only `infer_pack_hexagon_arm64` Split APK (`libggml-hexagon.so` + signed
+     * `assets/htp/libggml-htp-v{73,75,79,81,85}.so` skels).
+     * Skips cleanly on non-Qualcomm devices (e.g. MediaTek Dimensity).
+     */
+    fun installHexagonPack() {
+        val hw = _state.value.hardware
+        if (!hw.isQualcomm) {
+            onShowToast("Hexagon HTP pack is only applicable to Qualcomm Snapdragon devices.", false)
+            return
+        }
+        nativePackManager?.startDownloadAndInstall(NativePackId.INFER_PACK_HEXAGON_ARM64)
+    }
+
+    fun installStagedHexagonPack() {
+        nativePackManager?.installStagedPack(NativePackId.INFER_PACK_HEXAGON_ARM64)
+    }
+
+    fun cancelHexagonPackDownload() {
+        nativePackManager?.cancelDownload(NativePackId.INFER_PACK_HEXAGON_ARM64)
+    }
+
+    fun removeHexagonPack() {
+        nativePackManager?.removePack(NativePackId.INFER_PACK_HEXAGON_ARM64)
+    }
+
+    /**
+     * Invokes native `resetHtpSafeMode(htpRuntimeDir)` to clear a tripped FastRPC circuit-breaker
+     * sentinel and immediately re-probes device hardware off the main thread.
+     */
+    fun resetHtpSafeMode() {
+        scope.launch(ioDispatcher) {
+            resetHtpSafeModeSync()
+        }
+    }
+
+    internal suspend fun resetHtpSafeModeSync(): Boolean = withContext(ioDispatcher) {
+        val resetOk = runCatching { engine.resetHtpSafeMode() }.getOrDefault(false)
+        val hw = runCatching { hardwareProvider() }.getOrDefault(_state.value.hardware)
+        _state.update { it.copy(hardware = hw) }
+        resetOk
     }
 
     // --- Execution Source & Settings ---
@@ -781,6 +843,13 @@ class OnDeviceController internal constructor(
         }
         return try {
             val cfg = _state.value.config
+            val htpRuntimeDir = appContext?.let { ctx ->
+                HexagonHtpRuntimeExtractor.prepareForDevice(
+                    context = ctx,
+                    nativePackManager = nativePackManager,
+                    isQualcommDevice = hw.isQualcomm,
+                )
+            }
             val options = EngineLoadOptions(
                 accelerator = cfg.accelerator,
                 maxContextTokens = cfg.maxContextTokens,
@@ -788,6 +857,7 @@ class OnDeviceController internal constructor(
                 kvCacheQuant = cfg.kvCacheQuant,
                 visionResolution = cfg.visionResolution,
                 speculativeMode = cfg.speculativeMode,
+                htpRuntimeDir = htpRuntimeDir,
             )
             val result = engine.loadBundle(bundle, options)
             updateConfig { it.copy(selectedModelId = bundle.spec.id) }

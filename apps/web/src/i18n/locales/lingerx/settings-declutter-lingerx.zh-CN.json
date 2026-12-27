@@ -1,0 +1,19 @@
+{
+  "settingsDeclutterLingerx": {
+    "airgapTechDetailsSummary": "查看技术细节",
+    "airgapDegradedProcessesBadge": {
+      "other": "{count} 个进程未锁定"
+    },
+    "privacyCoverageSummary": "了解生效范围与技术说明",
+    "privacyAdvancedToolsSummary": "高级测试与自动复审",
+    "savingsSelectFallback": "选择对标模型",
+    "aboutExploreHeading": "探索",
+    "aboutDiagnosticsDisclosure": "技术诊断与排障",
+    "aboutDirectoriesDisclosure": "本地目录与数据",
+    "aboutLinksAndLicenseDisclosure": "项目链接与开源声明",
+    "channelsMoreSummary": "更多渠道 ({count})",
+    "shortcutsPointChatLinkTitle": "指哪问哪",
+    "shortcutsPointChatLinkDescription": "在独立设置页管理屏幕框选与全局快捷键。",
+    "shortcutsPointChatOpen": "前往设置"
+  }
+}

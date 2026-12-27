@@ -106,10 +106,22 @@ function stdinTwice(name: string): CliError {
     inputIssue(name, "conflict", "give - to only one file flag."),
   ]);
 }
+function lookupOptionDefinition(
+  name: string,
+  definitions: Readonly<Record<string, CommandOption>>,
+  globalDefinitions?: Readonly<Record<string, CommandOption>>,
+): CommandOption | undefined {
+  if (Object.hasOwn(definitions, name)) return definitions[name];
+  if (globalDefinitions && Object.hasOwn(globalDefinitions, name)) {
+    return globalDefinitions[name];
+  }
+  return undefined;
+}
 function hasRemainingPositional(
   args: readonly string[],
   startIndex: number,
   definitions: Readonly<Record<string, CommandOption>>,
+  globalDefinitions?: Readonly<Record<string, CommandOption>>,
 ): boolean {
   for (let index = startIndex; index < args.length; index++) {
     const token = args[index]!;
@@ -117,9 +129,11 @@ function hasRemainingPositional(
     if (!token.startsWith("-")) return true;
     const separator = token.indexOf("=");
     if (separator >= 0) continue;
-    const definition = Object.hasOwn(definitions, token)
-      ? definitions[token]
-      : undefined;
+    const definition = lookupOptionDefinition(
+      token,
+      definitions,
+      globalDefinitions,
+    );
     if (!definition || definition.boolean) continue;
     const next = args[index + 1];
     if (next === undefined) continue;
@@ -140,6 +154,7 @@ function hasRemainingPositional(
 export function parseArguments(
   args: readonly string[],
   definitions: Readonly<Record<string, CommandOption>>,
+  globalDefinitions?: Readonly<Record<string, CommandOption>>,
 ): CommandArguments {
   const options: Record<string, string[]> = Object.create(null);
   const bareFlags = new Set<string>();
@@ -159,9 +174,11 @@ export function parseArguments(
     }
     const separator = token.indexOf("=");
     const name = separator < 0 ? token : token.slice(0, separator);
-    const definition = Object.hasOwn(definitions, name)
-      ? definitions[name]
-      : undefined;
+    const definition = lookupOptionDefinition(
+      name,
+      definitions,
+      globalDefinitions,
+    );
     if (!definition)
       throw usageError(`Unknown flag ${name}.`, [
         inputIssue(
@@ -192,13 +209,40 @@ export function parseArguments(
         (definition.optionalValueMatches !== undefined &&
           !definition.optionalValueMatches(next) &&
           positionals.length === 0 &&
-          !hasRemainingPositional(args, index + 2, definitions));
+          !hasRemainingPositional(
+            args,
+            index + 2,
+            definitions,
+            globalDefinitions,
+          ));
       if (treatAsBare) {
         if (bareFlags.has(name)) throw repeatedFlag(name);
         bareFlags.add(name);
         ordered.push({ name, value: "", bare: true });
         continue;
       }
+    }
+    const rejectsLeadingHyphen =
+      definition.rejectLeadingHyphen === true ||
+      name === "--fields" ||
+      name === "--expected-version";
+    if (
+      rejectsLeadingHyphen &&
+      !definition.boolean &&
+      separator < 0 &&
+      (args[index + 1] === undefined || args[index + 1]!.startsWith("-"))
+    ) {
+      throw usageError(`${name} needs a value.`, [
+        inputIssue(
+          name,
+          "missing",
+          name === "--fields"
+            ? "required; give a comma-separated list of field paths after --fields."
+            : name === "--expected-version"
+              ? "required; give a state version token from --dry-run after --expected-version (values starting with '-' are rejected)."
+              : `required; give a value after ${name} (values starting with '-' are rejected).`,
+        ),
+      ]);
     }
     const value = definition.boolean
       ? "true"
@@ -209,6 +253,15 @@ export function parseArguments(
       throw usageError(`${name} needs a value.`, [
         inputIssue(name, "missing", "required; give a value after the flag."),
       ]);
+    if (rejectsLeadingHyphen && !definition.boolean && value.startsWith("-")) {
+      throw usageError(`${name} must not start with '-'.`, [
+        inputIssue(
+          name,
+          "invalid_value",
+          `values starting with '-' are rejected after ${name}.`,
+        ),
+      ]);
+    }
     if (value.includes("\0"))
       throw invalidFlag(
         name,

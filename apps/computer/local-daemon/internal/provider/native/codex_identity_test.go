@@ -10,6 +10,7 @@ import (
 )
 
 func TestCodexAuthFingerprintIgnoresTokenRefresh(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	write := func(text string) string {
 		if err := os.WriteFile(filepath.Join(home, "auth.json"), []byte(text), 0o600); err != nil {
@@ -78,6 +79,7 @@ func codexTwoTurnsLogged(t *testing.T, fake *codexFake, log *codexTestLog, chang
 }
 
 func TestCodexCredentialsChangeRecycles(t *testing.T) {
+	t.Parallel()
 	const accountA = `{"auth_mode":"chatgpt","tokens":{"account_id":"acct-a","access_token":"a1","refresh_token":"r1"}}`
 	cases := []struct {
 		name     string
@@ -120,6 +122,7 @@ func TestCodexCredentialsChangeRecycles(t *testing.T) {
 // changed Skill digest replaces the process, a changed configuration digest
 // rebinds the thread on the same process.
 func TestCodexDeliveredInputsDecideReuse(t *testing.T) {
+	t.Parallel()
 	t.Run("skills", func(t *testing.T) {
 		fake := newCodexFake(t, nil, nil)
 		fake.skillDigest = "skills-a"
@@ -143,6 +146,7 @@ func TestCodexDeliveredInputsDecideReuse(t *testing.T) {
 // Reuse depends only on what the Daemon delivered. Files a Runtime or an
 // Agent writes into its own home or workspace never recycle the process.
 func TestCodexRuntimeWritesKeepProcess(t *testing.T) {
+	t.Parallel()
 	cases := map[string]struct {
 		env    map[string]string
 		change func(f *codexFake)

@@ -11,7 +11,11 @@ import type {
   SoulGrowthRunNowResponse,
   SoulGrowthStatusResponse,
 } from "./soul-growth-client";
-import { soulGrowthQueryKey } from "./soul-growth-client";
+import {
+  hasRecentSoulGrowthTrait,
+  normalizeSoulGrowthStatus,
+  soulGrowthQueryKey,
+} from "./soul-growth-client";
 import { soulGrowthMessages } from "./soul-growth.messages";
 
 const DEFAULT_TENANT_ID = "tenant-1";
@@ -654,4 +658,197 @@ it("keeps late reflection replies and retry feedback on the initiating assistant
       "Everything feels steady",
     ),
   );
+});
+
+describe("SoulGrowthCard payload resilience", () => {
+  it("normalizes null or missing state, config, and traits safely", () => {
+    expect(normalizeSoulGrowthStatus(null)).toBeNull();
+    expect(normalizeSoulGrowthStatus("invalid")).toBeNull();
+
+    const normalized = normalizeSoulGrowthStatus(
+      {
+        tenantId: "tenant-1",
+        agentId: "anotherme",
+        config: null,
+        state: null,
+        traits: [
+          null,
+          { id: "", text: "missing id" },
+          { id: "tr_ok", text: "Keeps plans concise", locked: true },
+        ],
+        pendingDirectMessages: Number.NaN,
+      },
+      { tenantId: "tenant-fallback", agentId: "fallback" },
+    );
+
+    expect(normalized).toEqual({
+      tenantId: "tenant-1",
+      agentId: "anotherme",
+      config: { enabled: true, everyDays: 3 },
+      traits: [
+        { id: "tr_ok", date: "", text: "Keeps plans concise", locked: true },
+      ],
+      state: {},
+      pendingDirectMessages: 0,
+    });
+
+    expect(
+      hasRecentSoulGrowthTrait({
+        ...makeStatus(),
+        state: null as unknown as SoulGrowthStatusResponse["state"],
+      }),
+    ).toBe(false);
+    expect(
+      hasRecentSoulGrowthTrait(
+        makeStatus({
+          state: {
+            outcome:
+              "deferred_budget" as unknown as SoulGrowthStatusResponse["state"]["outcome"],
+            traitAt: new Date().toISOString(),
+          },
+        }),
+      ),
+    ).toBe(false);
+  });
+
+  it.each([
+    "deferred_budget",
+    "insufficient_messages",
+    "toString",
+    "__proto__",
+  ])(
+    "renders gracefully without crashing on unknown forward outcome %s",
+    async (unknownOutcome) => {
+      const statusWithUnknownOutcome = makeStatus({
+        traits: [
+          {
+            id: "tr_1",
+            date: "2026-12-26",
+            text: "Prefers concise summaries",
+            locked: false,
+          },
+        ],
+        state: {
+          lastRunAt: "2026-12-26T10:00:00.000Z",
+          outcome:
+            unknownOutcome as unknown as SoulGrowthStatusResponse["state"]["outcome"],
+        },
+      });
+
+      setDesktopBridge({
+        getStatus: vi.fn(async () => statusWithUnknownOutcome),
+        updateConfig: vi.fn(async () => ({ enabled: true, everyDays: 3 })),
+        runNow: vi.fn(async () => ({
+          outcome: "unchanged" as const,
+          status: statusWithUnknownOutcome,
+        })),
+        deleteTrait: vi.fn(async () => ({
+          removed: false,
+          status: statusWithUnknownOutcome,
+        })),
+        toggleLockTrait: vi.fn(async () => ({
+          status: statusWithUnknownOutcome,
+        })),
+        restoreReplacedTrait: vi.fn(async () => ({
+          restored: false,
+          status: statusWithUnknownOutcome,
+        })),
+      });
+
+      renderCard({ agentId: "anotherme", context: "anotherme" });
+      expect(
+        await screen.findByText("Prefers concise summaries"),
+      ).toBeVisible();
+      expect(screen.getByTestId("soul-growth-footer")).toBeVisible();
+      expect(screen.queryByTestId("soul-growth-outcome")).toBeNull();
+    },
+  );
+
+  it("renders and toggles cleanly when bridge returns null state and null config", async () => {
+    const updateConfig = vi.fn<DesktopSoulGrowthBridge["updateConfig"]>(
+      async (patch) => ({
+        enabled: patch.enabled ?? false,
+        everyDays: patch.everyDays ?? 3,
+      }),
+    );
+
+    setDesktopBridge({
+      getStatus: vi.fn(
+        async () =>
+          ({
+            tenantId: DEFAULT_TENANT_ID,
+            agentId: "anotherme",
+            config: null,
+            traits: null,
+            state: null,
+            pendingDirectMessages: 0,
+          }) as unknown as SoulGrowthStatusResponse,
+      ),
+      updateConfig,
+      runNow: vi.fn(
+        async () =>
+          ({
+            outcome: "deferred_budget",
+            status: {
+              tenantId: DEFAULT_TENANT_ID,
+              agentId: "anotherme",
+              config: null,
+              traits: [],
+              state: { outcome: "deferred_budget" },
+              pendingDirectMessages: 0,
+            },
+          }) as unknown as SoulGrowthRunNowResponse,
+      ),
+      deleteTrait: vi.fn(async () => ({
+        removed: false,
+        status: makeStatus(),
+      })),
+      toggleLockTrait: vi.fn(async () => ({ status: makeStatus() })),
+      restoreReplacedTrait: vi.fn(async () => ({
+        restored: false,
+        status: makeStatus(),
+      })),
+    });
+
+    renderCard({ agentId: "anotherme", context: "anotherme" });
+    expect(await screen.findByTestId("soul-growth-empty")).toBeVisible();
+
+    const toggle = screen.getByTestId("soul-growth-enabled-switch");
+    expect(toggle).toHaveAttribute("aria-checked", "true");
+    fireEvent.click(toggle);
+    await waitFor(() => {
+      expect(updateConfig).toHaveBeenCalledWith({
+        tenantId: DEFAULT_TENANT_ID,
+        enabled: false,
+      });
+      expect(toggle).toHaveAttribute("aria-checked", "false");
+    });
+
+    fireEvent.click(screen.getByTestId("soul-growth-reflect-now"));
+    expect(await screen.findByTestId("soul-growth-feedback")).toBeVisible();
+    expect(screen.queryByTestId("soul-growth-outcome")).toBeNull();
+  });
+
+  it("shows the load-error fallback when bridge returns a non-object status", async () => {
+    setDesktopBridge({
+      getStatus: vi.fn(async () => null as unknown as SoulGrowthStatusResponse),
+      updateConfig: vi.fn(async () => ({ enabled: true, everyDays: 3 })),
+      runNow: vi.fn(async () => ({
+        outcome: "unchanged" as const,
+        status: makeStatus(),
+      })),
+      deleteTrait: vi.fn(async () => ({
+        removed: false,
+        status: makeStatus(),
+      })),
+      toggleLockTrait: vi.fn(async () => ({ status: makeStatus() })),
+      restoreReplacedTrait: vi.fn(async () => ({
+        restored: false,
+        status: makeStatus(),
+      })),
+    });
+
+    renderCard({ agentId: "anotherme", context: "anotherme" });
+    expect(await screen.findByTestId("soul-growth-load-error")).toBeVisible();
+  });
 });

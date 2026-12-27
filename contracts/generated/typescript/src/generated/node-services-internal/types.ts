@@ -41,6 +41,23 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/internal/v1/activity-group-summary": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Generate a concise bilingual human summary for one collapsed Room activity group */
+    post: operations["generateActivityGroupSummary"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/internal/v1/ephemeral-chat": {
     parameters: {
       query?: never;
@@ -1638,10 +1655,16 @@ export interface components {
     MeetingSummaryRegenerateRequest: {
       tenant_id: components["schemas"]["AgentId"];
       owner_actor_id: components["schemas"]["AgentId"];
+      template_id?: string;
+      length_mode?: components["schemas"]["MeetingSummaryLengthMode"];
+      force?: boolean;
     };
     MeetingSummaryRegenerateResult: {
       capture_id: string;
       summary_status: components["schemas"]["MeetingSummaryStatus"];
+      template_id?: string;
+      length_mode?: components["schemas"]["MeetingSummaryLengthMode"];
+      memo_fused?: boolean;
     };
     MemoryEntry: {
       id: string;
@@ -2410,6 +2433,24 @@ export interface components {
       id: components["schemas"]["ProactiveRuleId"];
       text: string;
       mandate: components["schemas"]["ProactiveMandateStrength"];
+    };
+    ActivityGroupSummaryGenerateRequest: {
+      tenant_id: components["schemas"]["Id"];
+      owner_actor_id: components["schemas"]["Id"];
+      room_id: components["schemas"]["Id"];
+      computer_id?: components["schemas"]["Id"];
+      agent_id?: components["schemas"]["Id"];
+      segment_key: string;
+      prompt: string;
+      instructions?: string;
+      /** @description When true, only a currently loaded trusted local model may answer; if none is available, fail closed with AIRGAP_BLOCKED. */
+      local_only?: boolean;
+      timeout_ms?: number;
+    };
+    ActivityGroupSummaryGenerateResponse: {
+      zh: string;
+      en: string;
+      model?: string;
     };
     EphemeralChatRequest: {
       model: string;
@@ -3845,6 +3886,11 @@ export interface components {
     /** @enum {string} */
     MeetingSummaryStatus: "ready" | "pending" | "unavailable";
     /**
+     * @description Output detail density for generated meeting summaries and quick notes.
+     * @enum {string}
+     */
+    MeetingSummaryLengthMode: "concise" | "standard" | "detailed";
+    /**
      * @description hybrid when local semantic vector retrieval or reranking contributed to the ranking; lexical when search fell back to PostgreSQL keyword matching.
      * @enum {string}
      */
@@ -4668,6 +4714,52 @@ export interface operations {
       400: components["responses"]["BadRequest"];
       401: components["responses"]["Unauthenticated"];
       503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  generateActivityGroupSummary: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["ActivityGroupSummaryGenerateRequest"];
+      };
+    };
+    responses: {
+      /** @description Generated bilingual one-line summary and serving model label. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ActivityGroupSummaryGenerateResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      /** @description Model returned invalid or empty output. */
+      502: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+      503: components["responses"]["ServiceUnavailable"];
+      /** @description Model generation timed out. */
+      504: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
     };
   };
   invokeEphemeralChat: {

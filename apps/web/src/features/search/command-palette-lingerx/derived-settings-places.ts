@@ -4,7 +4,7 @@ import { isDesktopShell } from "@/app/desktop-shell";
 import type { IconSvgElement } from "@/components/ui/icon";
 import type { CoreModuleId } from "@/features/core-modules/core-modules";
 import type { JumpPlace } from "@/features/jump/jump-places";
-import { EVERYDAY_SETTINGS_ALLOWED_SEGMENTS } from "@/features/rooms/interface-mode/layout-policy";
+import { EVERYDAY_SETTINGS_PRIMARY_SEGMENTS } from "@/features/rooms/interface-mode/layout-policy";
 import { interfaceLayoutMessages as lm } from "@/features/rooms/interface-mode/interface-layout.messages";
 import { actionReceiptMessages } from "@/features/rooms/chat/action-receipt/action-receipt.messages";
 import { pointChatSettingsMessages } from "@/features/settings/point-chat-settings.messages";
@@ -57,12 +57,16 @@ export function derivedSettingsIcon(id: string): IconSvgElement | undefined {
   return ICON_BY_DERIVED_ID.get(id);
 }
 
+const EVERYDAY_SETTINGS_PRIMARY_SET: ReadonlySet<string> = new Set(
+  EVERYDAY_SETTINGS_PRIMARY_SEGMENTS,
+);
+
 function settingsSegmentAllowed(
   segment: string,
   isSimpleMode: boolean,
   isJumpPlaceVisible?: (placeId: string) => boolean,
 ): boolean {
-  if (isSimpleMode && !EVERYDAY_SETTINGS_ALLOWED_SEGMENTS.has(segment)) {
+  if (isSimpleMode && !EVERYDAY_SETTINGS_PRIMARY_SET.has(segment)) {
     return false;
   }
   if (isJumpPlaceVisible && !isJumpPlaceVisible(segment)) {

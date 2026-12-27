@@ -20,6 +20,7 @@ import type {
   TeamHubTenantAgent,
 } from "@/features/teamhub/teamhub-types";
 import { resetLanguageForTest, setLanguage, translate } from "@/i18n/language";
+import { setRoomDiagnosticsEnabledForTest } from "@/lib/room-diagnostics";
 import zhCN from "@/i18n/locales/zh-CN.json";
 
 import { agentOpeningMessages as opening } from "../cards/agent-opening.messages";
@@ -476,6 +477,7 @@ describe("Room Message timeline cards", () => {
   });
 
   it("records the complete Agent message only after its text DOM is committed", () => {
+    setRoomDiagnosticsEnabledForTest(true);
     const message = ordinaryAgentMessage();
     const log = vi
       .spyOn(console, "debug")
@@ -501,6 +503,7 @@ describe("Room Message timeline cards", () => {
       expect(JSON.stringify(renders)).not.toContain(message.raw_message);
     } finally {
       log.mockRestore();
+      setRoomDiagnosticsEnabledForTest(undefined);
     }
   });
 
@@ -1989,62 +1992,70 @@ describe("Room Message timeline cards", () => {
   });
 
   it("auto-collapses a pending card into a 40px receipt when its local deadline expires", async () => {
-    const message = roomCreationCardMessage();
-    message.card = {
-      card_type: "personal_notice",
-      decision_id: "q-local-expiry",
-      decision_owner: { display_name: "Alice", id: "human-1", kind: "human" },
-      expires_at: new Date(Date.now() + 900).toISOString(),
-      intent: "decision_requested",
-      kind: "question",
-      question: {
-        questions: [
-          {
-            id: "q1",
-            input: "radio",
-            options: [
-              { id: "a", label: "Option A" },
-              { id: "b", label: "Option B" },
-            ],
-            prompt: "Should we proceed?",
-          },
-        ],
-      },
-      requester: { display_name: "Codex", id: "agent-1", kind: "agent" },
-      status: "pending",
-      title: "",
-      version: 1,
-    };
+    await import("../cards/decision-question-view");
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-08-14T10:00:00Z"));
+      const message = roomCreationCardMessage();
+      message.card = {
+        card_type: "personal_notice",
+        decision_id: "q-local-expiry",
+        decision_owner: { display_name: "Alice", id: "human-1", kind: "human" },
+        expires_at: "2026-08-14T10:00:01Z",
+        intent: "decision_requested",
+        kind: "question",
+        question: {
+          questions: [
+            {
+              id: "q1",
+              input: "radio",
+              options: [
+                { id: "a", label: "Option A" },
+                { id: "b", label: "Option B" },
+              ],
+              prompt: "Should we proceed?",
+            },
+          ],
+        },
+        requester: { display_name: "Codex", id: "agent-1", kind: "agent" },
+        status: "pending",
+        title: "",
+        version: 1,
+      };
 
-    renderTimeline(message);
-    expect(
-      await screen.findByRole("button", { name: "Option A" }),
-    ).toBeVisible();
-    expect(
-      screen.queryByRole("button", { name: /Expired Should we proceed\?/ }),
-    ).toBeNull();
+      renderTimeline(message);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(50);
+      });
+      expect(screen.getByRole("button", { name: "Option A" })).toBeVisible();
+      expect(
+        screen.queryByRole("button", { name: /Expired Should we proceed\?/ }),
+      ).toBeNull();
 
-    const receipt = await screen.findByRole(
-      "button",
-      {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1_000);
+      });
+
+      const receipt = screen.getByRole("button", {
         name: /Expired Should we proceed\?/,
-      },
-      { timeout: 3_000 },
-    );
-    expect(receipt).toHaveClass("card-receipt");
-    expect(receipt).toHaveAttribute("data-card-receipt", "collapsed");
+      });
+      expect(receipt).toHaveClass("card-receipt");
+      expect(receipt).toHaveAttribute("data-card-receipt", "collapsed");
 
-    fireEvent.click(receipt);
-    await waitFor(() => expect(screen.getByText("Expired")).toBeVisible());
-    const collapse = screen.getByRole("button", { name: "Collapse" });
-    expect(collapse).toBeVisible();
+      fireEvent.click(receipt);
+      expect(screen.getByText("Expired")).toBeVisible();
+      const collapse = screen.getByRole("button", { name: "Collapse" });
+      expect(collapse).toBeVisible();
 
-    fireEvent.click(collapse);
-    expect(
-      await screen.findByRole("button", {
-        name: /Expired Should we proceed\?/,
-      }),
-    ).toHaveAttribute("data-card-receipt", "collapsed");
+      fireEvent.click(collapse);
+      expect(
+        screen.getByRole("button", {
+          name: /Expired Should we proceed\?/,
+        }),
+      ).toHaveAttribute("data-card-receipt", "collapsed");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("routes View activity from the compact status to the Room sidebar", () => {
@@ -2406,6 +2417,7 @@ describe("Room Message timeline cards", () => {
     }
 
     it("observes Dock disappearance with the prior run identity after the DOM changes", () => {
+      setRoomDiagnosticsEnabledForTest(true);
       const log = vi
         .spyOn(console, "debug")
         .mockImplementation((_event, fields) => {
@@ -2427,6 +2439,7 @@ describe("Room Message timeline cards", () => {
         );
       } finally {
         log.mockRestore();
+        setRoomDiagnosticsEnabledForTest(undefined);
       }
     });
 

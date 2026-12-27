@@ -225,12 +225,14 @@ func validateProxyRelayTarget(endpoint string) (*url.URL, error) {
 		return nil, errRelayProxyTarget
 	}
 	if p := parsed.Port(); p != "" {
-		portNum, convErr := strconv.Atoi(p)
-		if convErr != nil || portNum < 1 || portNum > 65535 {
+		if _, ok := normalizeProxyPort(p); !ok {
 			return nil, errRelayProxyTarget
 		}
 	}
 	rawHost := parsed.Hostname()
+	if strings.Contains(rawHost, "..") {
+		return nil, errRelayProxyTarget
+	}
 	if err := netaddr.ValidatePublicHostSyntax(rawHost); err != nil {
 		return nil, errRelayProxyTarget
 	}
@@ -257,14 +259,63 @@ func isNoProxyMatch(targetURL *url.URL, noProxy string) bool {
 	if strings.TrimSpace(noProxy) == "" || targetURL == nil {
 		return false
 	}
+	targetHost, targetPort, ok := normalizeProxyAuthority(targetURL.Host)
+	if !ok {
+		return false
+	}
+	normalizedNoProxy := normalizeNoProxyList(noProxy)
+	if normalizedNoProxy == "" {
+		return false
+	}
 	probeURL := *targetURL
 	probeURL.Scheme = "https"
+	probeURL.Host = net.JoinHostPort(targetHost, targetPort)
 	cfg := httpproxy.Config{
 		HTTPSProxy: "http://127.0.0.1:1",
-		NoProxy:    noProxy,
+		NoProxy:    normalizedNoProxy,
 	}
 	u, err := cfg.ProxyFunc()(&probeURL)
 	return err == nil && u == nil
+}
+
+func normalizeNoProxyList(noProxy string) string {
+	var normalized []string
+	for _, raw := range strings.Split(noProxy, ",") {
+		entry := strings.ToLower(strings.TrimSpace(raw))
+		if entry == "" {
+			continue
+		}
+		if entry == "*" {
+			normalized = append(normalized, "*")
+			continue
+		}
+		if _, err := netip.ParsePrefix(entry); err == nil {
+			normalized = append(normalized, entry)
+			continue
+		}
+		rawHost, rawPort, hasPort, splitOK := splitProxyHostPort(entry, false)
+		if !splitOK {
+			continue
+		}
+		var normPort string
+		if hasPort && rawPort != "*" {
+			var portOK bool
+			normPort, portOK = normalizeProxyPort(rawPort)
+			if !portOK {
+				continue
+			}
+		}
+		normHost, hostOK := trimSingleTrailingRootDot(rawHost)
+		if !hostOK || normHost == "" {
+			continue
+		}
+		if normPort != "" {
+			normalized = append(normalized, net.JoinHostPort(normHost, normPort))
+		} else {
+			normalized = append(normalized, normHost)
+		}
+	}
+	return strings.Join(normalized, ",")
 }
 
 func parseExplicitProxyURL(raw string) (*url.URL, error) {
@@ -491,54 +542,233 @@ func parseWindowsInternetSettingsProxy(enabled bool, proxyServer, proxyOverride 
 	}
 }
 
-func matchesProxyException(authority string, exceptions []string) bool {
-	// validateProxyRelayTarget only admits WSS DNS names, never IP literals.
-	host, port, _ := strings.Cut(authority, ":")
-	if port == "" {
-		port = "443"
+func normalizeProxyPort(raw string) (string, bool) {
+	if raw == "" {
+		return "", false
 	}
-	normalizedHost := netaddr.NormalizeHost(host)
-	if normalizedHost == "" || len(exceptions) == 0 {
+	val := 0
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if c < '0' || c > '9' {
+			return "", false
+		}
+		val = val*10 + int(c-'0')
+		if val > 65535 {
+			return "", false
+		}
+	}
+	if val < 1 {
+		return "", false
+	}
+	return strconv.Itoa(val), true
+}
+
+func hasDisallowedProxyTokenChar(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c <= 0x20 || c == 0x7f || c == '@' || c == '?' || c == '#' || c == '\\' {
+			return true
+		}
+	}
+	return false
+}
+
+// splitProxyHostPort splits an already trimmed and lowercased host[:port] token
+// supporting bracketed IPv6 literals ([::1]:0443, [::1]:*), bare IPv6 literals
+// (::1), optional CIDR prefixes (when allowCIDR is true), and domain/wildcard
+// host patterns.
+func splitProxyHostPort(raw string, allowCIDR bool) (host, port string, hasPort, ok bool) {
+	if raw == "" || hasDisallowedProxyTokenChar(raw) {
+		return "", "", false, false
+	}
+	if strings.HasPrefix(raw, "[") {
+		closeIdx := strings.IndexByte(raw, ']')
+		if closeIdx <= 1 {
+			return "", "", false, false
+		}
+		inner := raw[1:closeIdx]
+		addr, err := netip.ParseAddr(inner)
+		if err != nil || !addr.Is6() || addr.Zone() != "" {
+			return "", "", false, false
+		}
+		rest := raw[closeIdx+1:]
+		if rest == "" {
+			return addr.String(), "", false, true
+		}
+		if rest[0] != ':' {
+			return "", "", false, false
+		}
+		p := rest[1:]
+		if strings.Contains(p, ":") {
+			return "", "", false, false
+		}
+		return addr.String(), p, true, true
+	}
+	if strings.ContainsAny(raw, "[]") {
+		return "", "", false, false
+	}
+	if strings.Contains(raw, "/") {
+		if allowCIDR {
+			if _, err := netip.ParsePrefix(raw); err == nil {
+				return raw, "", false, true
+			}
+		}
+		return "", "", false, false
+	}
+	switch strings.Count(raw, ":") {
+	case 0:
+		return raw, "", false, true
+	case 1:
+		h, p, _ := strings.Cut(raw, ":")
+		if h == "" {
+			return "", "", false, false
+		}
+		return h, p, true, true
+	default:
+		addr, err := netip.ParseAddr(raw)
+		if err != nil || addr.Zone() != "" {
+			return "", "", false, false
+		}
+		return addr.String(), "", false, true
+	}
+}
+
+// trimSingleTrailingRootDot strips at most one trailing DNS root dot from a
+// host or wildcard pattern while rejecting bare ".", "*.", consecutive "..",
+// CIDR suffixes with trailing dots, and IP literals with trailing dots.
+func trimSingleTrailingRootDot(host string) (string, bool) {
+	if host == "" || host == "." || strings.Contains(host, "..") {
+		return "", false
+	}
+	if !strings.HasSuffix(host, ".") {
+		if addr, err := netip.ParseAddr(host); err == nil {
+			if addr.Zone() != "" {
+				return "", false
+			}
+			return addr.String(), true
+		}
+		return host, true
+	}
+	trimmed := host[:len(host)-1]
+	if trimmed == "" || trimmed == "*" || strings.Contains(trimmed, "/") {
+		return "", false
+	}
+	if _, err := netip.ParseAddr(trimmed); err == nil {
+		return "", false
+	}
+	return trimmed, true
+}
+
+func normalizeProxyAuthority(authority string) (host, port string, ok bool) {
+	trimmed := strings.ToLower(strings.TrimSpace(authority))
+	rawHost, rawPort, hasPort, splitOK := splitProxyHostPort(trimmed, false)
+	if !splitOK || strings.Contains(rawHost, "*") {
+		return "", "", false
+	}
+	if !hasPort || rawPort == "" {
+		port = "443"
+	} else {
+		var portOK bool
+		port, portOK = normalizeProxyPort(rawPort)
+		if !portOK {
+			return "", "", false
+		}
+	}
+	normHost, hostOK := trimSingleTrailingRootDot(rawHost)
+	if !hostOK || normHost == "" || strings.HasPrefix(normHost, ".") {
+		return "", "", false
+	}
+	return normHost, port, true
+}
+
+// stripWinINETProxyScheme strips an optional WinINET ProxyOverride scheme
+// prefix (<scheme>://). Relay proxy routing only handles wss:// targets
+// (tunneled via HTTPS CONNECT), so unqualified rules as well as https:// and
+// wss:// rules apply while rules scoped to other schemes (http://, ws://,
+// ftp://, etc.) do not bypass the Relay proxy.
+func stripWinINETProxyScheme(pattern string) (rest string, hasScheme, ok bool) {
+	scheme, after, found := strings.Cut(pattern, "://")
+	if !found {
+		return pattern, false, true
+	}
+	switch scheme {
+	case "https", "wss":
+		if after == "" {
+			return "", true, false
+		}
+		return after, true, true
+	default:
+		return "", true, false
+	}
+}
+
+func matchesProxyException(authority string, exceptions []string) bool {
+	targetHost, targetPort, ok := normalizeProxyAuthority(authority)
+	if !ok || len(exceptions) == 0 {
 		return false
 	}
+	targetAddr, addrErr := netip.ParseAddr(targetHost)
+	isTargetIP := addrErr == nil
+	if isTargetIP && targetAddr.Zone() != "" {
+		return false
+	}
+
 	for _, raw := range exceptions {
 		pattern := strings.ToLower(strings.TrimSpace(raw))
 		if pattern == "" || pattern == "<local>" {
 			continue
 		}
-		if name, requiredPort, scoped := strings.Cut(pattern, ":"); scoped {
-			if requiredPort != port {
+		pattern, hasScheme, schemeOK := stripWinINETProxyScheme(pattern)
+		if !schemeOK {
+			continue
+		}
+		rawHost, rawPort, hasPort, splitOK := splitProxyHostPort(pattern, !hasScheme)
+		if !splitOK {
+			continue
+		}
+		if hasPort && rawPort != "*" {
+			normPort, portOK := normalizeProxyPort(rawPort)
+			if !portOK || normPort != targetPort {
 				continue
 			}
-			pattern = name
 		}
-		if pattern == "*" {
+		if rawHost == "*" {
 			return true
 		}
-		pattern = strings.TrimRight(pattern, ".")
-		if pattern == "" {
+		if !hasScheme && !hasPort && strings.Contains(rawHost, "/") {
+			if isTargetIP {
+				if prefix, err := netip.ParsePrefix(rawHost); err == nil && prefix.Contains(targetAddr) {
+					return true
+				}
+			}
+			continue
+		}
+		normPattern, hostOK := trimSingleTrailingRootDot(rawHost)
+		if !hostOK || normPattern == "" {
 			continue
 		}
 		switch {
-		case pattern == normalizedHost:
+		case normPattern == targetHost:
 			return true
-		case strings.HasPrefix(pattern, "*."):
-			suffix := pattern[1:] // ".example.com"
-			if normalizedHost == suffix[1:] || strings.HasSuffix(normalizedHost, suffix) {
+		case isTargetIP:
+			continue
+		case strings.HasPrefix(normPattern, "*."):
+			suffix := normPattern[1:] // ".example.com"
+			if targetHost == suffix[1:] || strings.HasSuffix(targetHost, suffix) {
 				return true
 			}
-		case strings.HasPrefix(pattern, "."):
-			if normalizedHost == pattern[1:] || strings.HasSuffix(normalizedHost, pattern) {
+		case strings.HasPrefix(normPattern, "."):
+			if targetHost == normPattern[1:] || strings.HasSuffix(targetHost, normPattern) {
 				return true
 			}
-		case strings.HasPrefix(pattern, "*"):
-			suffix := pattern[1:]
-			if suffix != "" && strings.HasSuffix(normalizedHost, suffix) {
+		case strings.HasPrefix(normPattern, "*"):
+			suffix := normPattern[1:]
+			if suffix != "" && strings.HasSuffix(targetHost, suffix) {
 				return true
 			}
-		case strings.HasSuffix(pattern, "*"):
-			prefix := pattern[:len(pattern)-1]
-			if prefix != "" && strings.HasPrefix(normalizedHost, prefix) {
+		case strings.HasSuffix(normPattern, "*"):
+			prefix := normPattern[:len(normPattern)-1]
+			if prefix != "" && strings.HasPrefix(targetHost, prefix) {
 				return true
 			}
 		}

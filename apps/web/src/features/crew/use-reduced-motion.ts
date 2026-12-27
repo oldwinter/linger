@@ -1,5 +1,7 @@
 import { useEffect, useState } from "react";
 
+import { usePowerSavingMode } from "@/app/power-saving";
+
 const REDUCED_MOTION_QUERY = "(prefers-reduced-motion: reduce)";
 
 function readReducedMotion(): boolean {
@@ -12,9 +14,10 @@ function readReducedMotion(): boolean {
   return window.matchMedia(REDUCED_MOTION_QUERY).matches;
 }
 
-/** Reactive wrapper around `prefers-reduced-motion: reduce`. */
+/** Reactive wrapper around `prefers-reduced-motion: reduce` and Power Saving mode. */
 export function usePrefersReducedMotion(): boolean {
   const [reduced, setReduced] = useState<boolean>(readReducedMotion);
+  const powerSaving = usePowerSavingMode();
 
   useEffect(() => {
     if (
@@ -33,5 +36,5 @@ export function usePrefersReducedMotion(): boolean {
     return undefined;
   }, []);
 
-  return reduced;
+  return reduced || powerSaving;
 }

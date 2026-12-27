@@ -348,7 +348,7 @@ describe("Experimental features (Labs)", () => {
     expect(screen.getByTestId("labs-simple-mode-notice")).toBeTruthy();
   });
 
-  it.each(["life-alchemy", "live-studio"] as const)(
+  it.each(["life-alchemy", "live-studio", "voice-companion-bot-fm"] as const)(
     "keeps the opt-in gate and shows Everyday restrictions only where applicable for %s",
     async (featureId) => {
       const load = vi.fn(async () => ({

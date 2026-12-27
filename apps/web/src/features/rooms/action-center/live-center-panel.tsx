@@ -34,6 +34,7 @@ import { createPath, useLocation, useNavigate } from "react-router";
 import type { ActionHomeItem } from "@/features/action-home/types";
 import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
 import { Icon } from "@/components/ui/icon";
+import { useExperimentalFeature } from "@/features/labs/use-labs";
 import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
   TeamHubNeedsYouHerdrTerminalItem,
@@ -51,6 +52,7 @@ import { cn } from "@/lib/cn";
 import { isImeComposition } from "@/lib/ime";
 
 import { tenantRoutinesQueryOptions } from "../../routines/routines-queries";
+import { useInterfaceMode } from "../interface-mode/workspace-context";
 import {
   tenantAgentsQueryOptions,
   tenantRoutinesQueryKey,
@@ -283,8 +285,14 @@ export function LiveCenterPanel({
   const requestedSeq = tabRequest?.seq ?? 0;
   const requestedTab = tabRequest?.tab ?? initialTab;
   const initialTarget = resolveLiveCenterTargetForTab(requestedTab);
+  const isEveryday = Boolean(useInterfaceMode()?.simple);
+  const pinnedCardsEnabled = useExperimentalFeature("tear-off-pinned-cards");
 
-  const [view, setView] = useState<LiveCenterView>(initialTarget.view);
+  const [rawView, setView] = useState<LiveCenterView>(initialTarget.view);
+  const view: LiveCenterView =
+    isEveryday && (rawView === "unreads" || rawView === "schedule")
+      ? "all"
+      : rawView;
   const [filter, setFilter] = useState<LiveCenterFilterState>(
     initialTarget.filter,
   );
@@ -1255,30 +1263,57 @@ export function LiveCenterPanel({
     [nowMs, rooms, routinesQuery.data?.items],
   );
 
-  const tabs: readonly LiveCenterTabItem[] = [
-    {
-      count: resolveAllTabCount({
-        live: model.counts.live,
-        needsYou: model.counts.needsYou,
-        totalOpen: model.counts.totalOpen,
-      }),
-      id: "all",
-      label: t(m.viewAll),
-    },
-    { count: model.counts.needsYou, id: "needs-you", label: t(m.viewNeedsYou) },
-    {
-      count: unreadsModel.badgeCount,
-      id: "unreads",
-      label: t(um.viewUnreads),
-    },
-    {
-      count: model.counts.live,
-      id: "live",
-      label: t(m.viewLive),
-      liveDot: model.counts.executing > 0 || model.summary.runningCount > 0,
-    },
-    { count: automationsCount, id: "schedule", label: t(m.viewSchedule) },
-  ];
+  const tabs: readonly LiveCenterTabItem[] = isEveryday
+    ? [
+        {
+          count: resolveAllTabCount({
+            live: model.counts.live,
+            needsYou: model.counts.needsYou,
+            totalOpen: model.counts.totalOpen,
+          }),
+          id: "all",
+          label: t(m.viewAll),
+        },
+        {
+          count: model.counts.needsYou,
+          id: "needs-you",
+          label: t(m.viewNeedsYou),
+        },
+        {
+          count: model.counts.live,
+          id: "live",
+          label: t(m.viewLive),
+          liveDot: model.counts.executing > 0 || model.summary.runningCount > 0,
+        },
+      ]
+    : [
+        {
+          count: resolveAllTabCount({
+            live: model.counts.live,
+            needsYou: model.counts.needsYou,
+            totalOpen: model.counts.totalOpen,
+          }),
+          id: "all",
+          label: t(m.viewAll),
+        },
+        {
+          count: model.counts.needsYou,
+          id: "needs-you",
+          label: t(m.viewNeedsYou),
+        },
+        {
+          count: unreadsModel.badgeCount,
+          id: "unreads",
+          label: t(um.viewUnreads),
+        },
+        {
+          count: model.counts.live,
+          id: "live",
+          label: t(m.viewLive),
+          liveDot: model.counts.executing > 0 || model.summary.runningCount > 0,
+        },
+        { count: automationsCount, id: "schedule", label: t(m.viewSchedule) },
+      ];
 
   const activeAgentCount = model.agentOptions.filter(
     (agent) => agent.count > 0,
@@ -2006,13 +2041,15 @@ export function LiveCenterPanel({
                 tenantId={tenantId}
               />
 
-              <Suspense fallback={null}>
-                <LazyLiveCenterLivePanelsDock
-                  onNavigate={handleExplicitJump}
-                  rooms={rooms}
-                  tenantId={tenantId}
-                />
-              </Suspense>
+              {!isEveryday && pinnedCardsEnabled ? (
+                <Suspense fallback={null}>
+                  <LazyLiveCenterLivePanelsDock
+                    onNavigate={handleExplicitJump}
+                    rooms={rooms}
+                    tenantId={tenantId}
+                  />
+                </Suspense>
+              ) : null}
 
               {renderWorkGroupBlock("closed")}
 

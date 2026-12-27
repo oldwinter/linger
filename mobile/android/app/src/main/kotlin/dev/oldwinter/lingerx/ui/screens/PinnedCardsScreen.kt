@@ -32,6 +32,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -49,6 +50,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import dev.oldwinter.lingerx.R
 import dev.oldwinter.lingerx.core.CompanionSurfacesController
 import dev.oldwinter.lingerx.core.PinnedCardsFilter
@@ -58,6 +62,7 @@ import dev.oldwinter.lingerx.core.PinnedWidgetMetricDto
 import dev.oldwinter.lingerx.core.PinnedWidgetMetricTone
 import dev.oldwinter.lingerx.core.PinnedWidgetSizePreset
 import dev.oldwinter.lingerx.core.RoomListItemDto
+import dev.oldwinter.lingerx.ui.components.PullToRefreshThresholdHaptic
 import dev.oldwinter.lingerx.ui.components.TownBadge
 import dev.oldwinter.lingerx.ui.components.TownCompactButton
 import dev.oldwinter.lingerx.ui.components.TownCompactIconButton
@@ -109,9 +114,12 @@ fun PinnedCardsScreen(
 ) {
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
+    val lifecycleOwner = LocalLifecycleOwner.current
     val state by controller.pinnedCards.collectAsState()
     var activeSheet by remember { mutableStateOf<PinnedCardSheet?>(null) }
     val justNowLabel = stringResource(R.string.common_just_now)
+    val pullState = rememberPullToRefreshState()
+    PullToRefreshThresholdHaptic(pullState)
 
     val roomNamesById = remember(availableRooms) {
         availableRooms.associate { it.id to it.name }
@@ -120,11 +128,13 @@ fun PinnedCardsScreen(
         availableRooms.filter { !it.kind.equals("thread", ignoreCase = true) }
     }
 
-    LaunchedEffect(Unit) {
-        controller.loadPinnedCards(refresh = true)
-        while (true) {
-            kotlinx.coroutines.delay(5000)
-            controller.loadPinnedCards(refresh = true, quiet = true)
+    LaunchedEffect(lifecycleOwner, controller) {
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            controller.loadPinnedCards(refresh = true)
+            while (true) {
+                kotlinx.coroutines.delay(5_000L)
+                controller.loadPinnedCards(refresh = true, quiet = true)
+            }
         }
     }
 
@@ -231,6 +241,7 @@ fun PinnedCardsScreen(
         PullToRefreshBox(
             isRefreshing = state.loading && state.loaded,
             onRefresh = { controller.loadPinnedCards(refresh = true) },
+            state = pullState,
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth(),

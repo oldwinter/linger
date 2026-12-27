@@ -241,7 +241,7 @@ export function ResultRow({
         <button
           aria-keyshortcuts="Delete"
           aria-label={t(m.removeRecentSearch, { query: result.text })}
-          className="relative z-[1] mr-2 grid size-8 shrink-0 place-items-center rounded-md text-app-subtle opacity-60 transition-[opacity,color,background-color] duration-150 hover:bg-app-hover hover:text-app-ink hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
+          className="relative z-[1] mr-2 grid size-8 shrink-0 place-items-center rounded-md text-app-subtle opacity-60 transition-[opacity,background-color,color] duration-150 hover:bg-app-hover hover:text-app-ink hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
           data-voice-risk="never"
           onClick={() => onRemoveRecent(result.text)}
           type="button"
@@ -330,7 +330,7 @@ export function ResultRow({
         <button
           aria-label={pinLabel}
           aria-pressed={pinned}
-          className={`global-search-enter relative z-[1] mr-2 grid size-8 shrink-0 place-items-center rounded-md transition-[opacity,color,background-color] duration-150 hover:bg-app-hover hover:text-app-ink focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus ${
+          className={`global-search-enter relative z-[1] mr-2 grid size-8 shrink-0 place-items-center rounded-md transition-[opacity,background-color,color] duration-150 hover:bg-app-hover hover:text-app-ink focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus ${
             pinned
               ? "text-app-ink opacity-100"
               : highlighted

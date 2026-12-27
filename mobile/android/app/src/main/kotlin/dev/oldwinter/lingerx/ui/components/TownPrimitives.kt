@@ -800,16 +800,21 @@ fun MinimizedVoiceBar(
     val safeSeconds = elapsedSeconds.coerceAtLeast(0)
     val timerText = String.format(Locale.US, "%02d:%02d", safeSeconds / 60, safeSeconds % 60)
 
-    val pulseTransition = rememberInfiniteTransition(label = "minimized_voice_pulse")
-    val pulse by pulseTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1100, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse,
-        ),
-        label = "minimized_voice_dot",
-    )
+    val reduceMotion = TownTheme.powerState.reduceMotion
+    val pulse = if (!muted && !reduceMotion) {
+        val pulseTransition = rememberInfiniteTransition(label = "minimized_voice_pulse")
+        pulseTransition.animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 1100, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse,
+            ),
+            label = "minimized_voice_dot",
+        ).value
+    } else {
+        1f
+    }
 
     Row(
         modifier = modifier
@@ -1362,16 +1367,20 @@ fun TownSkeletonBlock(
     shape: Shape = TownTheme.shapes.control,
 ) {
     val colors = TownTheme.colors
-    val transition = rememberInfiniteTransition(label = "town_skeleton")
-    val alpha by transition.animateFloat(
-        initialValue = 0.45f,
-        targetValue = 0.90f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1200, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse,
-        ),
-        label = "town_skeleton_alpha",
-    )
+    val alpha = if (!TownTheme.powerState.reduceMotion) {
+        val transition = rememberInfiniteTransition(label = "town_skeleton")
+        transition.animateFloat(
+            initialValue = 0.45f,
+            targetValue = 0.90f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 1200, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse,
+            ),
+            label = "town_skeleton_alpha",
+        ).value
+    } else {
+        0.72f
+    }
     Box(
         modifier = modifier
             .clip(shape)

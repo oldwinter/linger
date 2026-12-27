@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentregistry"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/opscanvas"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/realtime"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/reminder"
@@ -23,6 +24,19 @@ type opsCanvasService interface {
 	DeleteHandoffWire(ctx context.Context, scope opscanvas.Scope, wireID string) (opscanvas.DeleteHandoffWireResult, error)
 	ApproveHandoffWireRun(ctx context.Context, scope opscanvas.Scope, wireID, operationID string) (opscanvas.HandoffWireDecisionResult, error)
 	RejectHandoffWireRun(ctx context.Context, scope opscanvas.Scope, wireID, operationID, reason string) (opscanvas.HandoffWireDecisionResult, error)
+	ListZones(ctx context.Context, scope opscanvas.Scope, includeArchived bool) ([]opscanvas.ProjectZone, error)
+	CreateZone(ctx context.Context, scope opscanvas.Scope, input opscanvas.CreateProjectZoneInput) (opscanvas.ProjectZoneCreateResult, error)
+	UpdateZone(ctx context.Context, scope opscanvas.Scope, zoneID string, input opscanvas.UpdateProjectZoneInput) (opscanvas.ProjectZone, error)
+	DeleteZone(ctx context.Context, scope opscanvas.Scope, zoneID string) (opscanvas.DeleteProjectZoneResult, error)
+	AddZoneMember(ctx context.Context, scope opscanvas.Scope, zoneID string, input opscanvas.ZoneMemberMutationInput) (opscanvas.ZoneMemberMutationResult, error)
+	RemoveZoneMember(ctx context.Context, scope opscanvas.Scope, zoneID string, input opscanvas.ZoneMemberMutationInput) (opscanvas.ZoneMemberMutationResult, error)
+	PauseZone(ctx context.Context, scope opscanvas.Scope, zoneID string) (opscanvas.ProjectZonePauseResult, error)
+	ResumeZone(ctx context.Context, scope opscanvas.Scope, zoneID string) (opscanvas.ProjectZoneResumeResult, error)
+	ArchiveZone(ctx context.Context, scope opscanvas.Scope, zoneID string) (opscanvas.ProjectZoneArchiveResult, error)
+	GetMountedContext(ctx context.Context, scope opscanvas.Scope, kind opscanvas.ZoneMemberKind, targetID string) (opscanvas.MountedContextResult, error)
+	GetMobileOutline(ctx context.Context, scope opscanvas.Scope) (opscanvas.MobileOutline, error)
+	ResolveMountedZoneContextForAgent(ctx context.Context, tenantID, agentActorID string) ([]opscanvas.MountedContextSlot, error)
+	IsRoutinePausedByZone(ctx context.Context, tenantID, ownerAccountID, roomID, agentActorID string) (bool, string)
 	SaveLayout(ctx context.Context, scope opscanvas.Scope, input opscanvas.Layout) (opscanvas.Layout, error)
 	ExportCanvas(ctx context.Context, scope opscanvas.Scope) (opscanvas.ObsidianCanvasDocument, error)
 	OnAgentWorkSettled(ctx context.Context, tenantID, agentActorID string) error
@@ -68,10 +82,37 @@ func (a *App) registerOpsCanvas() {
 	}
 	if a.reminders != nil {
 		a.reminders.OnRoutineRunSettled(a.onOpsCanvasRoutineRunSettled)
+		a.reminders.SetRoutinePauseChecker(a.opsCanvas.IsRoutinePausedByZone)
+	}
+	if a.agents != nil {
+		a.agents.SetZoneContextProvider(a.resolveOpsCanvasAgentZoneContext)
 	}
 	if a.typedCards != nil {
 		a.typedCards.OnDecisionSettled(a.onOpsCanvasDecisionSettled)
 	}
+}
+
+func (a *App) resolveOpsCanvasAgentZoneContext(ctx context.Context, tenantID, agentActorID string) ([]agentregistry.ZoneKnowledgeSource, error) {
+	if a == nil || a.opsCanvas == nil {
+		return nil, nil
+	}
+	slots, err := a.opsCanvas.ResolveMountedZoneContextForAgent(ctx, tenantID, agentActorID)
+	if err != nil || len(slots) == 0 {
+		return nil, err
+	}
+	out := make([]agentregistry.ZoneKnowledgeSource, 0, len(slots))
+	for _, slot := range slots {
+		out = append(out, agentregistry.ZoneKnowledgeSource{
+			ID:              slot.SlotID,
+			SourceKind:      string(slot.Kind),
+			Title:           slot.Title,
+			DocumentID:      slot.DocumentID,
+			WikiPageKey:     slot.WikiPageKey,
+			ProvenanceLabel: slot.ProvenanceLabel,
+			Excerpt:         slot.Excerpt,
+		})
+	}
+	return out, nil
 }
 
 func (a *App) runOpsCanvasRoutineNow(

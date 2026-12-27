@@ -1,3 +1,5 @@
+import "@/app/library-surface.css";
+
 import { useEffect, useRef, type KeyboardEvent } from "react";
 
 import { useTabIndicator } from "@/components/ui/tab-indicator";

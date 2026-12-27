@@ -15,6 +15,7 @@ import (
 )
 
 func TestBuildRoomSectionsDefaultRunningFirstManualAndCollapsedSummaries(t *testing.T) {
+	t.Parallel()
 	base := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
 	pinOlder := base.Add(-2 * time.Hour)
 	pinNewer := base.Add(-1 * time.Hour)
@@ -149,6 +150,7 @@ func TestBuildRoomSectionsDefaultRunningFirstManualAndCollapsedSummaries(t *test
 }
 
 func TestRoomOrganizationMutationsAndStorePersistence(t *testing.T) {
+	t.Parallel()
 	org := config.DefaultRoomSidebarOrganization()
 
 	// Empty name rejected.
@@ -242,7 +244,7 @@ func TestRoomOrganizationMutationsAndStorePersistence(t *testing.T) {
 		DataDir:     t.TempDir(),
 		OnNotify:    func() { notifyCount.Add(1) },
 	})
-	defer store.Disconnect()
+	defer store.Close()
 
 	if err := store.ConfigurePreviewHost(context.Background(), srv.URL, srv.ValidToken, srv.Fingerprint, false); err != nil {
 		t.Fatalf("ConfigurePreviewHost: %v", err)
@@ -284,7 +286,7 @@ func TestRoomOrganizationMutationsAndStorePersistence(t *testing.T) {
 		ConfigStore: cfgReload,
 		DataDir:     t.TempDir(),
 	})
-	defer storeReload.Disconnect()
+	defer storeReload.Close()
 
 	if coldOrg := storeReload.RoomOrganization(); !config.IsDefaultRoomSidebarOrganization(coldOrg) {
 		t.Fatalf("cold-start before ConnectHost exposed host room organization: %+v", coldOrg)

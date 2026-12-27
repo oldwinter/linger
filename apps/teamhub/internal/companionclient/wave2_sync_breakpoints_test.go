@@ -181,6 +181,7 @@ func TestCompanionSyncWave2Breakpoints(t *testing.T) {
 		svc := NewService(repo, box, Options{
 			ExtraEntitlementPubKey:       map[string][]byte{cloud.entitlementKid: cloud.entitlementPub},
 			AllowPrivateEndpointsForTest: true,
+			DeriveWrappingKeyForTest:     fastTestDeriveWrappingKey,
 			Adapters: []SyncSourceAdapter{
 				NewAgentPackageSyncAdapter(bridge),
 				NewWikiSyncAdapter(wiki),

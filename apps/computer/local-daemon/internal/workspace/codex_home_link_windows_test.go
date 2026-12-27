@@ -9,6 +9,7 @@ import (
 )
 
 func TestWindowsRuntimeDirectoryLinkPreservesUnicodeAndMetacharacters(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	source := filepath.Join(root, "Café & %PATH% source")
 	target := filepath.Join(root, "linked directory")

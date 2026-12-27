@@ -7,6 +7,7 @@ import (
 )
 
 func TestDiscoverHarnessSkillsReadsAntigravityAndSharedTrees(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	writeSkill(t, filepath.Join(home, ".gemini", "config", "skills", "architect"), "architect", "Sketch types before code")
 	writeSkill(t, filepath.Join(home, ".gemini", "antigravity", "skills", "custom-agy"), "custom-agy", "Antigravity custom workflow")
@@ -36,6 +37,7 @@ func TestDiscoverHarnessSkillsReadsAntigravityAndSharedTrees(t *testing.T) {
 }
 
 func TestDiscoverHarnessSkillsReadsPiAndOtherHarnesses(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	customPiDir := filepath.Join(home, "managed-pi")
 	writeSkill(t, filepath.Join(customPiDir, "skills", "pi-helper"), "pi-helper", "Pi native helper")

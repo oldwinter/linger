@@ -275,6 +275,7 @@ func signV2KitManifestForArchive(
 }
 
 func TestUnpackAndVerifyV2SharedRuntimeAndThinKit(t *testing.T) {
+	t.Parallel()
 	toolsRoot := filepath.Join(t.TempDir(), "tools", "localmodels")
 	target := CurrentKitTarget()
 	rt := buildRunnableV2RuntimeArchive(t, "3.12.16-r20260325.1a2b3c4d", fakeKitPythonConfig{})
@@ -375,6 +376,7 @@ func TestUnpackAndVerifyV2SharedRuntimeAndThinKit(t *testing.T) {
 }
 
 func TestKitUpdaterV1ToV2UpgradeSharedRuntimeCacheReuseAndChannelsV4(t *testing.T) {
+	t.Parallel()
 	env := setupKitUpdaterTestEnv(t, "0.1.0.dev114")
 	target := CurrentKitTarget()
 
@@ -499,6 +501,7 @@ func TestKitUpdaterV1ToV2UpgradeSharedRuntimeCacheReuseAndChannelsV4(t *testing.
 }
 
 func TestKitUpdaterV2LiveFailureRollsBackToV1(t *testing.T) {
+	t.Parallel()
 	env := setupKitUpdaterTestEnv(t, "0.1.0.dev114")
 	target := CurrentKitTarget()
 
@@ -564,6 +567,7 @@ func TestKitUpdaterV2LiveFailureRollsBackToV1(t *testing.T) {
 }
 
 func TestNormalizeToolVersionPrereleases(t *testing.T) {
+	t.Parallel()
 	cases := map[string]string{
 		"0.1.0-dev.114": "0.1.0.dev114",
 		"0.2.0-rc.1":    "0.2.0rc1",
@@ -956,6 +960,7 @@ func TestKitManifestV1ForbidsPythonRuntimeAndRejectsSchemaMismatch(t *testing.T)
 }
 
 func TestKitUpdaterApplyReusesDirectFeedCandidateAndRefreshesVoicePublishers(t *testing.T) {
+	t.Parallel()
 	env := setupKitUpdaterTestEnv(t, "0.1.0.dev114")
 	target := CurrentKitTarget()
 	rt := buildRunnableV2RuntimeArchive(t, "3.12.16-r20260325.1a2b3c4d", fakeKitPythonConfig{})

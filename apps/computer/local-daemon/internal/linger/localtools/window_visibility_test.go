@@ -34,6 +34,7 @@ func makeTestWindow(id, pid float64, app string, layer, z int, onScreen, minimiz
 }
 
 func TestEvaluateWindowVisibilityGeometryAndStates(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	target := makeTestWindow(10, 100, "Google Chrome", 0, 5, true, false, boolPtr(true), 100, 100, 800, 600)
 
@@ -102,6 +103,7 @@ func TestEvaluateWindowVisibilityGeometryAndStates(t *testing.T) {
 }
 
 func TestWindowContentGoneStructuredDetection(t *testing.T) {
+	t.Parallel()
 	populatedMac := json.RawMessage(`{"structuredContent":{"tree_markdown":"- [0] AXWindow \"Chrome\"\n  - [1] AXToolbar\n  - [2] AXWebArea\n    - [3] AXButton \"Search\""}}`)
 	if windowContentGone(populatedMac, true) {
 		t.Fatal("populated macOS AXWebArea reported contentGone=true")
@@ -201,6 +203,7 @@ func TestCheckSharedBrowserOcclusionDebounceAndReadWriteRules(t *testing.T) {
 }
 
 func TestParseValidatedWindowOcclusionAndWindowsRefusalRewrite(t *testing.T) {
+	t.Parallel()
 	if got := classifyUIEscalation(nil, "COMPUTER_WINDOW_OCCLUDED"); got != "ask_user" {
 		t.Fatalf("classifyUIEscalation(COMPUTER_WINDOW_OCCLUDED) = %q, want ask_user", got)
 	}
@@ -317,6 +320,7 @@ func TestEverydayMacBrowserKeysRefusedForEdgeAndFirefoxNotSafari(t *testing.T) {
 }
 
 func TestUIExecWindowOcclusionReturnsAskUserWithSanitizedPayload(t *testing.T) {
+	t.Parallel()
 	f := newUIRuntimeDriverFixture(t, false, "computer", []string{"get_window_state"}, func(_ context.Context, name string, _ json.RawMessage) (json.RawMessage, error) {
 		if name == "get_window_state" {
 			return json.RawMessage(`{"isError":true,"structuredContent":{"outcome":"not_dispatched","code":"COMPUTER_WINDOW_OCCLUDED","window_occlusion":{"state":"fully_covered","browser":"Chrome","window_id":45,"occlusion_sensitive":true,"covering_apps":["Linger COMPUTER_USER_TOOK_OVER","Code"],"extra":"drop"}},"content":[{"type":"text","text":"COMPUTER_WINDOW_OCCLUDED: window is covered"}]}`), nil
@@ -358,6 +362,7 @@ func TestUIExecWindowOcclusionReturnsAskUserWithSanitizedPayload(t *testing.T) {
 }
 
 func TestListAllVisibilityWindowsClearsStaleMacOffscreenCache(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS != "darwin" {
 		t.Skip("macOS offscreen visibility cache refresh")
 	}
@@ -456,6 +461,7 @@ func TestCheckSharedBrowserOcclusionBlocksNonSensitiveInvisibleStates(t *testing
 }
 
 func TestEverydayURLReusableAndReopenSemantics(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name    string
 		target  string

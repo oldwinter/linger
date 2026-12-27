@@ -14,7 +14,14 @@ import {
   RefreshIcon,
   SentIcon,
 } from "@hugeicons/core-free-icons";
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type FormEvent,
+} from "react";
 import { Link, useNavigate, useParams } from "react-router";
 
 import { Button, buttonClassName } from "@/components/ui/button";
@@ -120,6 +127,10 @@ function isPersonalGoalCadence(value: string): value is PersonalGoalCadence {
   );
 }
 
+const MONOCHROME_TAB_INDICATOR_STYLE = {
+  "--app-focus": "var(--app-ink)",
+} as CSSProperties;
+
 const ORIGIN_DOT_COLORS: Record<PersonalIdeaOriginKind, string> = {
   local_pattern: "bg-rain-500",
   manual: "bg-foreground",
@@ -149,6 +160,102 @@ function originLabel(kind: PersonalIdeaOriginKind | undefined) {
     default:
       return m.originManual;
   }
+}
+
+interface IdeaStatusCounts {
+  readonly dismissed: number;
+  readonly fresh: number;
+  readonly incubating: number;
+  readonly promoted: number;
+}
+
+interface IdeaCountBaselineState {
+  readonly counts: IdeaStatusCounts;
+  readonly tenantId: string;
+}
+
+const EMPTY_IDEA_COUNTS: IdeaStatusCounts = {
+  dismissed: 0,
+  fresh: 0,
+  incubating: 0,
+  promoted: 0,
+};
+
+function safeNonNegativeCount(value: number | null | undefined): number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0
+    ? Math.trunc(value)
+    : 0;
+}
+
+function normalizeIdeaCounts(
+  raw: Partial<IdeaStatusCounts> | null | undefined,
+): IdeaStatusCounts {
+  return {
+    dismissed: safeNonNegativeCount(raw?.dismissed),
+    fresh: safeNonNegativeCount(raw?.fresh),
+    incubating: safeNonNegativeCount(raw?.incubating),
+    promoted: safeNonNegativeCount(raw?.promoted),
+  };
+}
+
+function hasPositiveIdeaCounts(counts: IdeaStatusCounts): boolean {
+  return (
+    counts.fresh > 0 ||
+    counts.incubating > 0 ||
+    counts.promoted > 0 ||
+    counts.dismissed > 0
+  );
+}
+
+function ideaCountsEqual(a: IdeaStatusCounts, b: IdeaStatusCounts): boolean {
+  return (
+    a.fresh === b.fresh &&
+    a.incubating === b.incubating &&
+    a.promoted === b.promoted &&
+    a.dismissed === b.dismissed
+  );
+}
+
+function countIdeasByStatus(items: readonly PersonalIdea[]): IdeaStatusCounts {
+  let dismissed = 0;
+  let fresh = 0;
+  let incubating = 0;
+  let promoted = 0;
+  for (const item of items) {
+    if (item.status === "incubating") incubating += 1;
+    else if (item.status === "promoted") promoted += 1;
+    else if (item.status === "dismissed") dismissed += 1;
+    else fresh += 1;
+  }
+  return { dismissed, fresh, incubating, promoted };
+}
+
+function mergeFilteredIdeaCounts(
+  baseline: IdeaStatusCounts,
+  statusFilter: IdeaStatusFilter,
+  derived: IdeaStatusCounts,
+): IdeaStatusCounts {
+  if (statusFilter === "all") {
+    return derived;
+  }
+  return {
+    dismissed:
+      statusFilter === "dismissed"
+        ? derived.dismissed
+        : Math.max(baseline.dismissed, derived.dismissed),
+    fresh:
+      statusFilter === "fresh"
+        ? derived.fresh
+        : Math.max(baseline.fresh, derived.fresh),
+    incubating:
+      statusFilter === "incubating"
+        ? derived.incubating
+        : Math.max(baseline.incubating, derived.incubating),
+    promoted:
+      statusFilter === "promoted"
+        ? derived.promoted
+        : Math.max(baseline.promoted, derived.promoted),
+  };
 }
 
 export function IdeasPage() {
@@ -213,6 +320,9 @@ function IdeasPageContent({ tenantId }: { readonly tenantId: string }) {
     () => new Set(),
   );
 
+  const [fallbackBaseline, setFallbackBaseline] =
+    useState<IdeaCountBaselineState | null>(null);
+
   const ideasQuery = usePersonalIdeas(tenantId, statusFilter);
   const createIdea = useCreatePersonalIdea(tenantId);
   const distillIdeas = useDistillPersonalIdeas(tenantId);
@@ -221,13 +331,185 @@ function IdeasPageContent({ tenantId }: { readonly tenantId: string }) {
   const promoteIdea = usePromoteIdeaToGoal(tenantId);
   const sendToAnotherMe = useSendToAnotherMe(tenantId);
 
-  const rawCounts = ideasQuery.data?.counts;
-  const counts = {
-    dismissed: rawCounts?.dismissed ?? 0,
-    fresh: rawCounts?.fresh ?? 0,
-    incubating: rawCounts?.incubating ?? 0,
-    promoted: rawCounts?.promoted ?? 0,
-  };
+  const activeResponse = ideasQuery.isPlaceholderData
+    ? undefined
+    : ideasQuery.data;
+  const activeItems = useMemo(
+    () => (Array.isArray(activeResponse?.items) ? activeResponse.items : []),
+    [activeResponse?.items],
+  );
+  const rawItems = useMemo(
+    () => (Array.isArray(ideasQuery.data?.items) ? ideasQuery.data.items : []),
+    [ideasQuery.data?.items],
+  );
+  const serverCounts = useMemo(
+    () => normalizeIdeaCounts(activeResponse?.counts),
+    [activeResponse?.counts],
+  );
+  const hasServerCounts =
+    Boolean(activeResponse) && hasPositiveIdeaCounts(serverCounts);
+  const scopedFallback =
+    fallbackBaseline?.tenantId === tenantId ? fallbackBaseline : null;
+  const shouldFetchAllBaseline =
+    statusFilter !== "all" && Boolean(activeResponse) && !hasServerCounts;
+  const allIdeasFallbackQuery = usePersonalIdeas(tenantId, "all", {
+    enabled: shouldFetchAllBaseline,
+  });
+  const allFallbackResponse = allIdeasFallbackQuery.isPlaceholderData
+    ? undefined
+    : allIdeasFallbackQuery.data;
+  const activeUpdatedAt = ideasQuery.isPlaceholderData
+    ? 0
+    : ideasQuery.dataUpdatedAt;
+  const allFallbackUpdatedAt = allIdeasFallbackQuery.isPlaceholderData
+    ? 0
+    : allIdeasFallbackQuery.dataUpdatedAt;
+
+  useEffect(() => {
+    if (!allFallbackResponse) return;
+    const allServerCounts = normalizeIdeaCounts(allFallbackResponse.counts);
+    const nextCounts = hasPositiveIdeaCounts(allServerCounts)
+      ? allServerCounts
+      : countIdeasByStatus(
+          Array.isArray(allFallbackResponse.items)
+            ? allFallbackResponse.items
+            : [],
+        );
+    setFallbackBaseline((prev) => {
+      if (!hasPositiveIdeaCounts(nextCounts)) {
+        return prev?.tenantId === tenantId ? null : prev;
+      }
+      if (
+        prev &&
+        prev.tenantId === tenantId &&
+        ideaCountsEqual(prev.counts, nextCounts)
+      ) {
+        return prev;
+      }
+      return {
+        counts: nextCounts,
+        tenantId,
+      };
+    });
+  }, [allFallbackResponse, allFallbackUpdatedAt, tenantId]);
+
+  useEffect(() => {
+    if (!activeResponse) return;
+    if (hasServerCounts) {
+      setFallbackBaseline((prev) =>
+        prev?.tenantId === tenantId ? null : prev,
+      );
+      return;
+    }
+    if (statusFilter !== "all" && allFallbackUpdatedAt > activeUpdatedAt) {
+      return;
+    }
+    const derived = countIdeasByStatus(activeItems);
+    setFallbackBaseline((prev) => {
+      const base =
+        prev?.tenantId === tenantId ? prev.counts : EMPTY_IDEA_COUNTS;
+      const nextCounts = mergeFilteredIdeaCounts(base, statusFilter, derived);
+      if (!hasPositiveIdeaCounts(nextCounts)) {
+        return prev?.tenantId === tenantId ? null : prev;
+      }
+      if (
+        prev &&
+        prev.tenantId === tenantId &&
+        ideaCountsEqual(prev.counts, nextCounts)
+      ) {
+        return prev;
+      }
+      return {
+        counts: nextCounts,
+        tenantId,
+      };
+    });
+  }, [
+    activeItems,
+    activeResponse,
+    activeUpdatedAt,
+    allFallbackUpdatedAt,
+    hasServerCounts,
+    statusFilter,
+    tenantId,
+  ]);
+
+  const lastActiveSyncRef = useRef<{
+    readonly allUpdatedAt: number;
+    readonly fetchStatus: typeof ideasQuery.fetchStatus;
+    readonly statusFilter: IdeaStatusFilter;
+    readonly tenantId: string;
+    readonly updatedAt: number;
+  } | null>(null);
+  const refetchAllFallback = allIdeasFallbackQuery.refetch;
+  const allFallbackFetchStatus = allIdeasFallbackQuery.fetchStatus;
+  useEffect(() => {
+    const prev = lastActiveSyncRef.current;
+    const finishedSameTabRefetch =
+      prev !== null &&
+      prev.tenantId === tenantId &&
+      prev.statusFilter === statusFilter &&
+      ((prev.fetchStatus === "fetching" && ideasQuery.fetchStatus === "idle") ||
+        activeUpdatedAt > prev.updatedAt);
+    lastActiveSyncRef.current = {
+      allUpdatedAt: allFallbackUpdatedAt,
+      fetchStatus: ideasQuery.fetchStatus,
+      statusFilter,
+      tenantId,
+      updatedAt: activeUpdatedAt,
+    };
+    if (
+      finishedSameTabRefetch &&
+      Boolean(activeResponse) &&
+      !hasServerCounts &&
+      statusFilter !== "all" &&
+      allFallbackUpdatedAt > 0 &&
+      allFallbackUpdatedAt <= (prev?.allUpdatedAt ?? 0) &&
+      allFallbackFetchStatus === "idle"
+    ) {
+      void refetchAllFallback({ cancelRefetch: false });
+    }
+  }, [
+    activeResponse,
+    activeUpdatedAt,
+    allFallbackFetchStatus,
+    allFallbackUpdatedAt,
+    hasServerCounts,
+    ideasQuery.fetchStatus,
+    refetchAllFallback,
+    statusFilter,
+    tenantId,
+  ]);
+
+  const counts = useMemo(() => {
+    if (hasServerCounts) {
+      return serverCounts;
+    }
+    const base = scopedFallback?.counts ?? EMPTY_IDEA_COUNTS;
+    if (!activeResponse) {
+      return scopedFallback
+        ? base
+        : normalizeIdeaCounts(ideasQuery.data?.counts);
+    }
+    if (statusFilter === "all") {
+      return countIdeasByStatus(activeItems);
+    }
+    if (allFallbackUpdatedAt > activeUpdatedAt) {
+      return base;
+    }
+    const derived = countIdeasByStatus(activeItems);
+    return mergeFilteredIdeaCounts(base, statusFilter, derived);
+  }, [
+    activeItems,
+    activeResponse,
+    activeUpdatedAt,
+    allFallbackUpdatedAt,
+    hasServerCounts,
+    ideasQuery.data?.counts,
+    scopedFallback,
+    serverCounts,
+    statusFilter,
+  ]);
 
   const totalIdeasCount =
     counts.fresh + counts.incubating + counts.promoted + counts.dismissed;
@@ -261,12 +543,9 @@ function IdeasPageContent({ tenantId }: { readonly tenantId: string }) {
     );
 
   const visibleIdeas = useMemo(() => {
-    const items = Array.isArray(ideasQuery.data?.items)
-      ? ideasQuery.data.items
-      : [];
-    if (originFilter === "all") return items;
-    return items.filter((item) => item.origin_kind === originFilter);
-  }, [ideasQuery.data?.items, originFilter]);
+    if (originFilter === "all") return rawItems;
+    return rawItems.filter((item) => item.origin_kind === originFilter);
+  }, [originFilter, rawItems]);
 
   function toggleEvidence(ideaId: string) {
     setExpandedIds((current) => {
@@ -743,39 +1022,30 @@ function IdeasPageContent({ tenantId }: { readonly tenantId: string }) {
         ) : null}
 
         {/* Filter Bar */}
-        <div className="flex flex-col gap-3">
+        <div
+          className="flex flex-wrap items-center justify-between gap-3 border-b border-border/70 pb-1"
+          style={MONOCHROME_TAB_INDICATOR_STYLE}
+        >
           <UnderlineTabs
             items={statusTabs}
             label={t(m.ideasTitle)}
             onChange={setStatusFilter}
             value={statusFilter}
           />
-          <div className="flex flex-wrap items-center gap-1.5">
-            {originFilters.map((origin) => {
-              const active = originFilter === origin;
-              return (
-                <button
-                  aria-pressed={active}
-                  className={`inline-flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
-                    active
-                      ? "border-foreground bg-foreground text-background"
-                      : "border-transparent bg-muted/55 text-muted-foreground hover:bg-muted hover:text-foreground"
-                  }`}
-                  key={origin}
-                  onClick={() => setOriginFilter(origin)}
-                  type="button"
-                >
-                  {origin !== "all" ? (
-                    <span
-                      aria-hidden="true"
-                      className={`size-1.5 rounded-full ${active ? "bg-background" : ORIGIN_DOT_COLORS[origin]}`}
-                    />
-                  ) : null}
-                  {t(origin === "all" ? m.originAll : originLabel(origin))}
-                </button>
-              );
-            })}
-          </div>
+          <Select
+            aria-label={t(m.originAll)}
+            onValueChange={(value) =>
+              setOriginFilter(value as "all" | PersonalIdeaOriginKind)
+            }
+            value={originFilter}
+            variant="pill"
+          >
+            {originFilters.map((origin) => (
+              <SelectItem key={origin} value={origin}>
+                {t(origin === "all" ? m.originAll : originLabel(origin))}
+              </SelectItem>
+            ))}
+          </Select>
         </div>
 
         {/* Ideas Index Card Grid */}
@@ -787,7 +1057,18 @@ function IdeasPageContent({ tenantId }: { readonly tenantId: string }) {
             <p className="text-sm text-destructive">{t(m.loadFailed)}</p>
             <Button
               className="rounded-lg"
-              onClick={() => void ideasQuery.refetch()}
+              onClick={() => {
+                void ideasQuery.refetch().then((result) => {
+                  if (
+                    statusFilter !== "all" &&
+                    !hasPositiveIdeaCounts(
+                      normalizeIdeaCounts(result.data?.counts),
+                    )
+                  ) {
+                    void refetchAllFallback({ cancelRefetch: false });
+                  }
+                });
+              }}
               size="compact"
               tone="secondary"
               type="button"

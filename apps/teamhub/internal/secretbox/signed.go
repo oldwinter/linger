@@ -41,11 +41,11 @@ func Verify(key []byte, domain, value string, payload any) bool {
 	if !found {
 		return false
 	}
-	got, err := base64.RawURLEncoding.DecodeString(mac)
+	got, err := base64.RawURLEncoding.Strict().DecodeString(mac)
 	if err != nil || !hmac.Equal(got, signature(key, domain, encoded)) {
 		return false
 	}
-	raw, err := base64.RawURLEncoding.DecodeString(encoded)
+	raw, err := base64.RawURLEncoding.Strict().DecodeString(encoded)
 	return err == nil && json.Unmarshal(raw, payload) == nil
 }
 

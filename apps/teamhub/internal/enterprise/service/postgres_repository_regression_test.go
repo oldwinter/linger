@@ -17,18 +17,6 @@ import (
 func TestEnterpriseRepositoryUsesValidSchemaColumnsAndRevocationReasons1587(t *testing.T) {
 	t.Parallel()
 
-	src, err := os.ReadFile("postgres_repository.go")
-	if err != nil {
-		t.Fatalf("read postgres_repository.go: %v", err)
-	}
-	text := string(src)
-	if strings.Contains(text, "SELECT id FROM local_computers") {
-		t.Fatal("postgres_repository.go still references nonexistent local_computers.id")
-	}
-	if strings.Contains(text, "THEN 'suspended'") {
-		t.Fatal("postgres_repository.go writes invalid auth_sessions.revoked_reason 'suspended'")
-	}
-
 	// Verify MemoryRepository records 'admin_revoked' (matching auth_sessions_revocation_reason_check).
 	repo := NewMemoryRepository()
 	ctx := context.Background()

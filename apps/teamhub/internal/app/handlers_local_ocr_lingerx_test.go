@@ -245,6 +245,7 @@ func TestRunLocalComputerOcrAndMultimodalONNXProjection(t *testing.T) {
 }
 
 func TestRunAgentLocalOcrMultipartAndAuth(t *testing.T) {
+	t.Parallel()
 	daemon := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost || r.URL.Path != "/v1/local-media/ocr" {
 			http.NotFound(w, r)
@@ -355,6 +356,7 @@ func TestRunAgentLocalOcrMultipartAndAuth(t *testing.T) {
 }
 
 func TestRunAgentLocalOcrStrictMultiComputerRoutingAndErrorCodes(t *testing.T) {
+	t.Parallel()
 	var (
 		stateMu              sync.Mutex
 		localACalls          int

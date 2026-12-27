@@ -1,5 +1,6 @@
 package dev.oldwinter.lingerx.ondevice
 
+import dev.oldwinter.lingerx.ondevice.nativebridge.LingerInferNative
 import java.io.BufferedInputStream
 import java.io.DataInputStream
 import java.io.EOFException
@@ -10,7 +11,7 @@ import java.nio.ByteOrder
 
 /**
  * Result of inspecting a candidate Engram (`--ple`) file against pinned
- * `oldwinter/linger-infer-android` v0.2.0 `EngramOffloadStore::open` requirements.
+ * `oldwinter/linger-infer-android` `EngramOffloadStore::open` requirements.
  */
 data class EngramHeaderInspection(
     val supported: Boolean,
@@ -21,20 +22,15 @@ data class EngramHeaderInspection(
 )
 
 /**
- * Pure-JVM local header guard mirroring `oldwinter/linger-infer-android` v0.2.0
- * `src/engram/engram_store.cpp:is_supported_engram_ggml_type`.
+ * Pure-JVM local header guard mirroring `oldwinter/linger-infer-android`
+ * `src/engram/engram_store.cpp:is_supported_engram_ggml_type`:
  *
- * Pinned v0.2.0 `EngramOffloadStore` supports ONLY:
- * - `0` (`F32`), `1` (`F16`), `2` (`Q4_0`), `8` (`Q8_0`), `30` (`BF16`)
- * inside either:
- * - A `GGUF` file containing a `per_layer_token_embd` / `per_layer_tok_embd` / `engram`
- *   (or fallback `token_embd`) tensor, OR
- * - A standalone `LENGRAM1` v1 binary table.
- *
- * Unsupported tensor types (such as Unsloth's `ggml_type=20` `IQ4_NL` split-2 shard or
- * `ggml_type=7` `Q5_1`) MUST NOT be passed to `engram_ple_path`, because `v0.2.0` fails
- * `loadModelV2` before loading weights; instead, `llama.cpp` natively auto-loads sibling
- * `-00002-of-00002.gguf` split files placed alongside `-00001-of-00002.gguf`.
+ * - ABI v3 (`v0.3.0+`): supports `0` (`F32`), `1` (`F16`), `2` (`Q4_0`), `8` (`Q8_0`),
+ *   `20` (`IQ4_NL`, enabling native Qwen4-35B-A3B split-2 UFS Engram offload), and `30` (`BF16`).
+ * - ABI v2 (`v0.2.0` legacy fallback): supports ONLY `0` (`F32`), `1` (`F16`), `2` (`Q4_0`),
+ *   `8` (`Q8_0`), and `30` (`BF16`); `ggml_type=20` (`IQ4_NL`) is rejected so callers fall back
+ *   cleanly to normal sibling `SHARD` loading without failing `loadModelV2`.
+ * - All other tensor types (e.g. `ggml_type=7` `Q5_1`) are rejected on all ABI versions.
  */
 object GgufEngramHeaderGuard {
     const val GGML_TYPE_F32: Int = 0
@@ -44,13 +40,18 @@ object GgufEngramHeaderGuard {
     const val GGML_TYPE_BF16: Int = 30
     const val GGML_TYPE_IQ4_NL: Int = 20
 
-    val SUPPORTED_ENGRAM_GGML_TYPES: Set<Int> = setOf(
+    val SUPPORTED_ENGRAM_GGML_TYPES_V2: Set<Int> = setOf(
         GGML_TYPE_F32,
         GGML_TYPE_F16,
         GGML_TYPE_Q4_0,
         GGML_TYPE_Q8_0,
         GGML_TYPE_BF16,
     )
+
+    val SUPPORTED_ENGRAM_GGML_TYPES_V3: Set<Int> = SUPPORTED_ENGRAM_GGML_TYPES_V2 + GGML_TYPE_IQ4_NL
+
+    /** Default allowlist targeting current pinned ABI v3 (`v0.3.0+`). */
+    val SUPPORTED_ENGRAM_GGML_TYPES: Set<Int> = SUPPORTED_ENGRAM_GGML_TYPES_V3
 
     private const val MAX_KV_PAIRS: Long = 16_384L
     private const val MAX_TENSORS: Long = 32_768L
@@ -59,9 +60,20 @@ object GgufEngramHeaderGuard {
     private const val MAX_ARRAY_COUNT: Long = 4_000_000L
     private const val LENGRAM1_MIN_HEADER_BYTES: Long = 64L
 
-    fun isSupportedEngramGgmlType(ggmlType: Int): Boolean = ggmlType in SUPPORTED_ENGRAM_GGML_TYPES
+    fun isSupportedEngramGgmlType(
+        ggmlType: Int,
+        engineAbiVersion: Int = LingerInferNative.ABI_VERSION_V3,
+    ): Boolean = if (engineAbiVersion >= LingerInferNative.ABI_VERSION_V3) {
+        ggmlType in SUPPORTED_ENGRAM_GGML_TYPES_V3
+    } else {
+        ggmlType in SUPPORTED_ENGRAM_GGML_TYPES_V2
+    }
 
-    fun inspect(file: File): EngramHeaderInspection {
+    fun inspect(
+        file: File,
+        engineAbiVersion: Int = LingerInferNative.ABI_VERSION_V3,
+        requireExplicitPleTensor: Boolean = false,
+    ): EngramHeaderInspection {
         if (!file.isFile || file.length() < 16L) {
             return EngramHeaderInspection(
                 supported = false,
@@ -77,8 +89,17 @@ object GgufEngramHeaderGuard {
                     magic[0] == 'G'.code.toByte() &&
                         magic[1] == 'G'.code.toByte() &&
                         magic[2] == 'U'.code.toByte() &&
-                        magic[3] == 'F'.code.toByte() -> inspectGgufStream(magic, input)
-                    String(magic, Charsets.US_ASCII) == "LENGRAM1" -> inspectLengram1Stream(file.length(), input)
+                        magic[3] == 'F'.code.toByte() -> inspectGgufStream(
+                        first8Bytes = magic,
+                        input = input,
+                        engineAbiVersion = engineAbiVersion,
+                        requireExplicitPleTensor = requireExplicitPleTensor,
+                    )
+                    String(magic, Charsets.US_ASCII) == "LENGRAM1" -> inspectLengram1Stream(
+                        fileSize = file.length(),
+                        input = input,
+                        engineAbiVersion = engineAbiVersion,
+                    )
                     else -> EngramHeaderInspection(
                         supported = false,
                         format = "unknown",
@@ -95,7 +116,11 @@ object GgufEngramHeaderGuard {
         }
     }
 
-    private fun inspectLengram1Stream(fileSize: Long, input: DataInputStream): EngramHeaderInspection {
+    private fun inspectLengram1Stream(
+        fileSize: Long,
+        input: DataInputStream,
+        engineAbiVersion: Int,
+    ): EngramHeaderInspection {
         if (fileSize < LENGRAM1_MIN_HEADER_BYTES) {
             return EngramHeaderInspection(
                 supported = false,
@@ -113,16 +138,21 @@ object GgufEngramHeaderGuard {
                 reason = "Unsupported LENGRAM1 version=$version",
             )
         }
-        val ok = isSupportedEngramGgmlType(ggmlType)
+        val ok = isSupportedEngramGgmlType(ggmlType, engineAbiVersion)
         return EngramHeaderInspection(
             supported = ok,
             format = "LENGRAM1",
             ggmlType = ggmlType,
-            reason = if (ok) null else "Unsupported LENGRAM1 ggml_type=$ggmlType",
+            reason = if (ok) null else "Unsupported LENGRAM1 ggml_type=$ggmlType for ABI v$engineAbiVersion",
         )
     }
 
-    private fun inspectGgufStream(first8Bytes: ByteArray, input: DataInputStream): EngramHeaderInspection {
+    private fun inspectGgufStream(
+        first8Bytes: ByteArray,
+        input: DataInputStream,
+        engineAbiVersion: Int,
+        requireExplicitPleTensor: Boolean,
+    ): EngramHeaderInspection {
         val version = ByteBuffer.wrap(first8Bytes, 4, 4).order(ByteOrder.LITTLE_ENDIAN).int
         if (version !in 2..3) {
             return EngramHeaderInspection(
@@ -195,13 +225,21 @@ object GgufEngramHeaderGuard {
             }
         }
 
-        val chosen = primaryCandidate ?: fallbackCandidate
-            ?: return EngramHeaderInspection(
-                supported = false,
-                format = "GGUF",
-                reason = "GGUF contains no PLE/Engram embedding tensor",
-            )
-        val ok = isSupportedEngramGgmlType(chosen.second)
+        val chosen = if (requireExplicitPleTensor) {
+            primaryCandidate
+        } else {
+            primaryCandidate ?: fallbackCandidate
+        } ?: return EngramHeaderInspection(
+            supported = false,
+            format = "GGUF",
+            reason = "GGUF contains no PLE/Engram embedding tensor",
+        )
+        val ok = isSupportedEngramGgmlType(chosen.second, engineAbiVersion)
+        val supportedSummary = if (engineAbiVersion >= LingerInferNative.ABI_VERSION_V3) {
+            "F32/F16/Q4_0/Q8_0/IQ4_NL/BF16"
+        } else {
+            "F32/F16/Q4_0/Q8_0/BF16"
+        }
         return EngramHeaderInspection(
             supported = ok,
             format = "GGUF",
@@ -210,7 +248,7 @@ object GgufEngramHeaderGuard {
             reason = if (ok) {
                 null
             } else {
-                "Unsupported Engram ggml_type=${chosen.second} for tensor ${chosen.first} (v0.2.0 supports only F32/F16/Q4_0/Q8_0/BF16)"
+                "Unsupported Engram ggml_type=${chosen.second} for tensor ${chosen.first} (ABI v$engineAbiVersion supports only $supportedSummary)"
             },
         )
     }

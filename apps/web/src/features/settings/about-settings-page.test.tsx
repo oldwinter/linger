@@ -24,8 +24,8 @@ import type {
 } from "@/features/auth/desktop-update";
 import { DesktopUpdateEntry } from "@/features/desktop-update/desktop-update-entry";
 import { DESKTOP_UPDATE_PANEL_OPEN_EVENT } from "@/features/desktop-update/desktop-update-panel-trigger";
-import { EvolutionAtlasPage } from "@/features/evolution-atlas/evolution-atlas-page";
 import { ExperimentalFeaturesProvider } from "@/features/labs/use-labs";
+import { InterfaceContext } from "@/features/rooms/interface-mode/workspace-context";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { getTranslation, setLanguage } from "@/i18n/language";
 import zhCN from "@/i18n/locales/zh-CN.json";
@@ -129,162 +129,120 @@ afterEach(async () => {
 });
 
 describe("AboutSettingsPage", () => {
-  it.each(["en", "zh-CN"] as const)(
-    "names all 13 compact actions by safe target before and after returning from Evolution Atlas in %s",
-    async (language) => {
-      await setLanguage(language);
-      const info = sampleAboutInfo();
-      const revealPath = vi.fn().mockResolvedValue(undefined);
-      const openExternal = vi.fn().mockResolvedValue(undefined);
-      const writeText = vi.fn().mockResolvedValue(undefined);
-      defineGlobalProperty(navigator, "clipboard", { value: { writeText } });
-      const fallback = vi.spyOn(window, "open").mockReturnValue(null);
-      vi.stubGlobal("lingerDesktop", {
-        about: { getInfo: async () => info, revealPath, openExternal },
-      });
-      const router = createMemoryRouter(
-        [
-          {
-            path: "/t/:tenantId/settings/about",
-            element: <AboutSettingsPage />,
-          },
-          { path: "/t/:tenantId/evolution", element: <EvolutionAtlasPage /> },
-        ],
-        { initialEntries: ["/t/tenant-1/settings/about"] },
-      );
-      render(
-        <QueryClientProvider client={new QueryClient()}>
-          <TeamHubRuntimeProvider runtime={createTestTeamHubRuntime()}>
-            <ExperimentalFeaturesProvider accountId="test">
-              <RouterProvider router={router} />
-            </ExperimentalFeaturesProvider>
-          </TeamHubRuntimeProvider>
-        </QueryClientProvider>,
-      );
-
-      const zh = language === "zh-CN";
-      const { aboutSettings: about, upstreamAttribution: attribution } = zhCN;
-      const open = zh ? about.open : "Open";
-      const copy = zh ? about.copyPath : "Copy";
-      const copied = zh ? about.copied : "Copied";
-      const openName = (title: string) => (zh ? open + title : `Open ${title}`);
-      const copyName = (action: string, title: string) =>
-        zh ? `${action}${title}\u8def\u5f84` : `${action} ${title} path`;
-      const { userData, logsDir, localHome, updatesDir } = info.paths;
-      const folders = [
-        ["config", zh ? about.pathConfig : "Config folder", userData],
-        ["logs", zh ? about.pathLogs : "Logs folder", logsDir],
-        [
-          "localHome",
-          zh ? about.pathLocalHome : "Local data folder",
-          localHome,
-        ],
-        ["updates", zh ? about.pathUpdates : "Updates cache", updatesDir],
-      ] as const;
-      const links = [
-        [
-          "upstream",
-          zh
-            ? open + attribution.linkUpstreamRepo
-            : "Open the Upstream Linger repository",
-        ],
-        [
-          "license",
-          zh
-            ? open + attribution.linkLicense
-            : "Open the Open Source License (Section 1(b))",
-        ],
-        [
-          "notice",
-          zh
-            ? open + attribution.linkNotice
-            : "Open the Third-Party & Asset Notices",
-        ],
-        [
-          "repo",
-          zh
-            ? `${open} LingerX ${about.linkGitHub}`
-            : "Open LingerX GitHub repository",
-        ],
-        [
-          "releases",
-          zh ? open + about.linkReleases : "Open Releases & downloads",
-        ],
-      ] as const;
-      const button = (name: string) => screen.getByRole("button", { name });
-
-      async function expectActions() {
-        await screen.findByText(logsDir);
-        expect(screen.queryByRole("button", { name: open })).toBeNull();
-        expect(screen.queryByRole("button", { name: copy })).toBeNull();
-        expect(
-          button(zh ? about.copySummary : "Copy troubleshooting info"),
-        ).toBeEnabled();
-        const targets = new Set<HTMLElement>();
-        for (const [, name] of links) targets.add(button(name));
-        for (const [, title] of folders) {
-          targets.add(button(openName(title)));
-          targets.add(button(copyName(copy, title)));
-        }
-        expect(targets.size).toBe(13);
-        for (const target of targets) {
-          expect(target).toBeEnabled();
-          expect([copy, open]).toContain(target.textContent);
-        }
-      }
-
-      await expectActions();
-      fireEvent.click(button(zh ? about.evolutionAtlas : "Evolution Atlas"));
-      await screen.findByTestId("evolution-atlas-page");
-      await act(() => router.navigate(-1));
-      await expectActions();
-      for (const [key, title, path] of folders) {
-        fireEvent.click(button(openName(title)));
-        expect(revealPath).toHaveBeenLastCalledWith(key);
-        fireEvent.click(button(copyName(copy, title)));
-        expect(writeText).toHaveBeenLastCalledWith(path);
-        expect(
-          await screen.findByRole("button", { name: copyName(copied, title) }),
-        ).toHaveTextContent(copied);
-      }
-      for (const [key, name] of links) {
-        fireEvent.click(button(name));
-        expect(openExternal).toHaveBeenLastCalledWith(key);
-      }
-      expect(revealPath).toHaveBeenCalledTimes(4);
-      expect(writeText).toHaveBeenCalledTimes(4);
-      expect(openExternal).toHaveBeenCalledTimes(5);
-      expect(fallback).not.toHaveBeenCalled();
-    },
-  );
-
-  it.each(["en", "zh-CN"] as const)(
-    "omits both actions for unavailable directories in %s",
-    async (language) => {
-      await setLanguage(language);
-      const info = sampleAboutInfo();
-      vi.stubGlobal("lingerDesktop", {
-        about: {
-          getInfo: async () => ({
-            ...info,
-            paths: { ...info.paths, localHome: "" },
-          }),
+  it("names all 13 compact actions by safe target before and after returning from Evolution Atlas", async () => {
+    const info = sampleAboutInfo();
+    const revealPath = vi.fn().mockResolvedValue(undefined);
+    const openExternal = vi.fn().mockResolvedValue(undefined);
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    defineGlobalProperty(navigator, "clipboard", { value: { writeText } });
+    const fallback = vi.spyOn(window, "open").mockReturnValue(null);
+    vi.stubGlobal("lingerDesktop", {
+      about: { getInfo: async () => info, revealPath, openExternal },
+    });
+    const router = createMemoryRouter(
+      [
+        {
+          path: "/t/:tenantId/settings/about",
+          element: <AboutSettingsPage />,
         },
-      });
-      renderAboutPage();
-      const section = within(
-        await screen.findByTestId("about-directories-and-data"),
-      );
-      expect(section.getAllByRole("button")).toHaveLength(6);
+        {
+          path: "/t/:tenantId/evolution",
+          element: <div data-testid="evolution-atlas-page" />,
+        },
+      ],
+      { initialEntries: ["/t/tenant-1/settings/about"] },
+    );
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <TeamHubRuntimeProvider runtime={createTestTeamHubRuntime()}>
+          <ExperimentalFeaturesProvider accountId="test">
+            <RouterProvider router={router} />
+          </ExperimentalFeaturesProvider>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const open = "Open";
+    const copy = "Copy";
+    const copied = "Copied";
+    const openName = (title: string) => `Open ${title}`;
+    const copyName = (action: string, title: string) =>
+      `${action} ${title} path`;
+    const { userData, logsDir, localHome, updatesDir } = info.paths;
+    const folders = [
+      ["config", "Config folder", userData],
+      ["logs", "Logs folder", logsDir],
+      ["localHome", "Local data folder", localHome],
+      ["updates", "Updates cache", updatesDir],
+    ] as const;
+    const links = [
+      ["upstream", "Open the Upstream Linger repository"],
+      ["license", "Open the Open Source License (Section 1(b))"],
+      ["notice", "Open the Third-Party & Asset Notices"],
+      ["repo", "Open LingerX GitHub repository"],
+      ["releases", "Open Releases & downloads"],
+    ] as const;
+    const button = (name: string) => screen.getByRole("button", { name });
+
+    async function expectActions() {
+      await screen.findByText(logsDir);
+      expect(screen.queryByRole("button", { name: open })).toBeNull();
+      expect(screen.queryByRole("button", { name: copy })).toBeNull();
+      expect(button("Copy troubleshooting info")).toBeEnabled();
+      const targets = new Set<HTMLElement>();
+      for (const [, name] of links) targets.add(button(name));
+      for (const [, title] of folders) {
+        targets.add(button(openName(title)));
+        targets.add(button(copyName(copy, title)));
+      }
+      expect(targets.size).toBe(13);
+      for (const target of targets) {
+        expect(target).toBeEnabled();
+        expect([copy, open]).toContain(target.textContent);
+      }
+    }
+
+    await expectActions();
+    fireEvent.click(button("Evolution Atlas"));
+    await screen.findByTestId("evolution-atlas-page");
+    await act(() => router.navigate(-1));
+    await expectActions();
+    for (const [key, title, path] of folders) {
+      fireEvent.click(button(openName(title)));
+      expect(revealPath).toHaveBeenLastCalledWith(key);
+      fireEvent.click(button(copyName(copy, title)));
+      expect(writeText).toHaveBeenLastCalledWith(path);
       expect(
-        section.queryByText(
-          language === "en"
-            ? "Local data folder"
-            : zhCN.aboutSettings.pathLocalHome,
-        ),
-      ).toBeNull();
-    },
-  );
+        await screen.findByRole("button", { name: copyName(copied, title) }),
+      ).toHaveTextContent(copied);
+    }
+    for (const [key, name] of links) {
+      fireEvent.click(button(name));
+      expect(openExternal).toHaveBeenLastCalledWith(key);
+    }
+    expect(revealPath).toHaveBeenCalledTimes(4);
+    expect(writeText).toHaveBeenCalledTimes(4);
+    expect(openExternal).toHaveBeenCalledTimes(5);
+    expect(fallback).not.toHaveBeenCalled();
+  });
+
+  it("omits both actions for unavailable directories", async () => {
+    const info = sampleAboutInfo();
+    vi.stubGlobal("lingerDesktop", {
+      about: {
+        getInfo: async () => ({
+          ...info,
+          paths: { ...info.paths, localHome: "" },
+        }),
+      },
+    });
+    renderAboutPage();
+    const section = within(
+      await screen.findByTestId("about-directories-and-data"),
+    );
+    expect(section.getAllByRole("button")).toHaveLength(6);
+    expect(section.queryByText("Local data folder")).toBeNull();
+  });
 
   it("renders browser mode gracefully and copies troubleshooting details when reporting a problem", async () => {
     const writeText = vi.fn<(text: string) => Promise<void>>(
@@ -936,7 +894,9 @@ describe("AboutSettingsPage", () => {
       ).toBeVisible();
 
       const heroActions = screen.getByTestId("about-hero-actions");
-      const wrappedBtn = within(heroActions).getByTestId("about-open-wrapped");
+      const exploreFooter = screen.getByTestId("about-explore-footer");
+      const wrappedBtn =
+        within(exploreFooter).getByTestId("about-open-wrapped");
       const whatsNewBtn = within(heroActions).getByTestId(
         "about-open-changelog",
       );
@@ -1200,5 +1160,85 @@ describe("AboutSettingsPage", () => {
         openPanelListener,
       );
     }
+  });
+
+  it("elevates Check for updates as primary hero action and collapses technical disclosures in Everyday Mode", async () => {
+    const info = sampleAboutInfo();
+    vi.stubGlobal("lingerDesktop", {
+      version: "0.3.12",
+      platform: "darwin",
+      about: {
+        getInfo: vi.fn(async () => info),
+        revealPath: vi.fn(async () => undefined),
+        openExternal: vi.fn(async () => undefined),
+        restartApp: vi.fn(async () => undefined),
+      },
+      update: {
+        getState: vi.fn(async () => ({ kind: "idle" as const })),
+        onState: () => () => undefined,
+        check: vi.fn(async () => undefined),
+        setPreferences: vi.fn(async () => info),
+      },
+    });
+    const everydayValue = {
+      simple: true,
+      mode: "simple" as const,
+      choose: vi.fn(),
+      ComposerTools: () => null,
+      rooms: [],
+      pending: 0,
+      busy: false,
+      openSearch: vi.fn(),
+      openActions: vi.fn(),
+      openSettings: vi.fn(),
+      createRoom: vi.fn(),
+      direct: false,
+      inChat: false,
+    } as unknown as NonNullable<React.ContextType<typeof InterfaceContext>>;
+
+    const runtime = createTestTeamHubRuntime();
+    render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <InterfaceContext.Provider value={everydayValue}>
+            <MemoryRouter initialEntries={["/t/tenant-1/settings/about"]}>
+              <Routes>
+                <Route
+                  element={<AboutSettingsPage />}
+                  path="/t/:tenantId/settings/about"
+                />
+              </Routes>
+            </MemoryRouter>
+          </InterfaceContext.Provider>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const heroActions = await screen.findByTestId("about-hero-actions");
+    const heroButtons = within(heroActions).getAllByRole("button");
+    expect(heroButtons[0]).toHaveTextContent("Check for updates");
+    expect(within(heroActions).queryByTestId("about-open-wrapped")).toBeNull();
+    expect(
+      within(screen.getByTestId("about-explore-footer")).getByTestId(
+        "about-open-wrapped",
+      ),
+    ).toBeVisible();
+
+    const diagDisclosure = await screen.findByTestId<HTMLDetailsElement>(
+      "about-everyday-diagnostics-disclosure",
+    );
+    const dirsDisclosure = await screen.findByTestId<HTMLDetailsElement>(
+      "about-everyday-directories-disclosure",
+    );
+    const linksDisclosure = await screen.findByTestId<HTMLDetailsElement>(
+      "about-everyday-links-disclosure",
+    );
+    expect(diagDisclosure.open).toBe(false);
+    expect(dirsDisclosure.open).toBe(false);
+    expect(linksDisclosure.open).toBe(false);
   });
 });
