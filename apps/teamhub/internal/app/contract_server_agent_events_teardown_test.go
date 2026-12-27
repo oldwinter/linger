@@ -105,13 +105,16 @@ func TestSSEWriterCloseAfterCommittedWritePreservesCleanChunkedEOF(t *testing.T)
 			c.Header("Content-Type", "application/x-ndjson")
 			c.Status(http.StatusOK)
 
-			if !w.writeLineUntil([]byte("{\"seq\":0,\"type\":\"heartbeat\"}\n"), time.Now().Add(20*time.Millisecond)) {
-				t.Errorf("expected initial writeLineUntil before 20ms deadline to succeed")
+			deadline := time.Now().Add(150 * time.Millisecond)
+			if !w.writeLineUntil([]byte("{\"seq\":0,\"type\":\"heartbeat\"}\n"), deadline) {
+				t.Errorf("expected initial writeLineUntil before 150ms deadline to succeed")
 				return
 			}
 			// Let the real TCP socket's write deadline timer fire in netpoll
 			// before exiting through Close().
-			time.Sleep(35 * time.Millisecond)
+			if rem := time.Until(deadline) + 25*time.Millisecond; rem > 0 {
+				time.Sleep(rem)
+			}
 		})
 
 		srv := httptest.NewServer(router)

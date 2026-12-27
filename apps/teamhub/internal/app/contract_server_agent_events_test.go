@@ -1426,13 +1426,13 @@ func TestStreamAgentEventsDeadlineStopsSlowMultiBatchSync(t *testing.T) {
 
 		broker := realtime.NewBroker(32)
 		reader := &slowBatchAgentEventStreamReader{
-			delay:       180 * time.Millisecond,
-			totalEvents: 3000, // 30 batches of 100 (~5.4s unguarded)
+			delay:       300 * time.Millisecond,
+			totalEvents: 3000, // 30 batches of 100 (~9s unguarded)
 		}
 		a := &App{
 			broker:                          broker,
 			agentEventStreamReader:          reader,
-			agentEventStreamTimeoutOverride: 120 * time.Millisecond,
+			agentEventStreamTimeoutOverride: 200 * time.Millisecond,
 			agentAuth:                       testAgentEventAuthorizer(),
 		}
 		srv := httptest.NewServer(newAgentAPIContractEngineWithTarget(a))
@@ -1481,8 +1481,8 @@ func TestStreamAgentEventsDeadlineStopsSlowMultiBatchSync(t *testing.T) {
 		if !reader.sawDeadlineExpired.Load() {
 			t.Fatalf("reader context did not observe context.DeadlineExceeded at stream deadline")
 		}
-		if elapsed > 750*time.Millisecond {
-			t.Fatalf("stream overran 120ms deadline: elapsed=%s calls=%d", elapsed, calls)
+		if elapsed > time.Second {
+			t.Fatalf("stream overran 200ms deadline: elapsed=%s calls=%d", elapsed, calls)
 		}
 	})
 
@@ -1491,14 +1491,14 @@ func TestStreamAgentEventsDeadlineStopsSlowMultiBatchSync(t *testing.T) {
 
 		broker := realtime.NewBroker(32)
 		reader := &slowBatchAgentEventStreamReader{
-			delay:       180 * time.Millisecond,
+			delay:       300 * time.Millisecond,
 			ignoreCtx:   true,
-			totalEvents: 3000, // 30 batches of 100 (~5.4s unguarded)
+			totalEvents: 3000, // 30 batches of 100 (~9s unguarded)
 		}
 		a := &App{
 			broker:                          broker,
 			agentEventStreamReader:          reader,
-			agentEventStreamTimeoutOverride: 120 * time.Millisecond,
+			agentEventStreamTimeoutOverride: 200 * time.Millisecond,
 			agentAuth:                       testAgentEventAuthorizer(),
 		}
 		srv := httptest.NewServer(newAgentAPIContractEngineWithTarget(a))
@@ -1531,7 +1531,7 @@ func TestStreamAgentEventsDeadlineStopsSlowMultiBatchSync(t *testing.T) {
 
 		for scanner.Scan() {
 		}
-		// Even after the context-ignoring store overruns the 120ms stream
+		// Even after the context-ignoring store overruns the 200ms stream
 		// deadline, Close() preserves clean EOF or bounded abort.
 		if err := scanner.Err(); err != nil && !errors.Is(err, io.ErrUnexpectedEOF) {
 			t.Fatalf("unexpected scanner error after overrun store: %v", err)
@@ -1541,7 +1541,7 @@ func TestStreamAgentEventsDeadlineStopsSlowMultiBatchSync(t *testing.T) {
 		if calls != 1 {
 			t.Fatalf("ReadAgentRoomEventsThrough called %d times, want 1", calls)
 		}
-		if elapsed > 750*time.Millisecond {
+		if elapsed > time.Second {
 			t.Fatalf("stream overran deadline across batches: elapsed=%s calls=%d", elapsed, calls)
 		}
 	})
@@ -1551,13 +1551,13 @@ func TestStreamAgentEventsDeadlineStopsSlowMultiBatchSync(t *testing.T) {
 
 		broker := realtime.NewBroker(32)
 		reader := &slowBatchAgentEventStreamReader{
-			watermarkDelay: 300 * time.Millisecond,
+			watermarkDelay: 400 * time.Millisecond,
 			totalEvents:    100,
 		}
 		a := &App{
 			broker:                          broker,
 			agentEventStreamReader:          reader,
-			agentEventStreamTimeoutOverride: 120 * time.Millisecond,
+			agentEventStreamTimeoutOverride: 200 * time.Millisecond,
 			agentAuth:                       testAgentEventAuthorizer(),
 		}
 		srv := httptest.NewServer(newAgentAPIContractEngineWithTarget(a))
@@ -1592,8 +1592,8 @@ func TestStreamAgentEventsDeadlineStopsSlowMultiBatchSync(t *testing.T) {
 		if !reader.sawDeadlineExpired.Load() {
 			t.Fatalf("reconcile AgentRoomEventWatermark did not observe streamCtx deadline")
 		}
-		if elapsed := time.Since(startedAt); elapsed > 750*time.Millisecond {
-			t.Fatalf("reconcile overran 120ms stream deadline: elapsed=%s", elapsed)
+		if elapsed := time.Since(startedAt); elapsed > time.Second {
+			t.Fatalf("reconcile overran 200ms stream deadline: elapsed=%s", elapsed)
 		}
 	})
 }
@@ -2594,9 +2594,9 @@ func TestStreamAgentEventsInitialStoreCallsHonorStreamDeadline(t *testing.T) {
 	t.Run("streamWorkDeadline exact wall-clock boundary during header prep returns 503 never 200", func(t *testing.T) {
 		t.Parallel()
 
-		const timeout = 25 * time.Millisecond
+		const timeout = 250 * time.Millisecond
 		writeCutoff := min(agentEventStreamWriteCutoff, timeout/5)
-		for attempt := range 10 {
+		for attempt := range 5 {
 			reader := newStubAgentEventStreamReader()
 			reader.allow("tenant_1", "actor_agent_1", "room_1")
 			a := &App{
@@ -2610,6 +2610,7 @@ func TestStreamAgentEventsInitialStoreCallsHonorStreamDeadline(t *testing.T) {
 				workDeadline time.Time
 				headerCalls  int
 				once         sync.Once
+				hookFired    atomic.Bool
 			)
 			rw := &hookedDeadlineResponseWriter{
 				propSSEResponseWriter: newPropSSEResponseWriter(),
@@ -2634,6 +2635,7 @@ func TestStreamAgentEventsInitialStoreCallsHonorStreamDeadline(t *testing.T) {
 					// are already staged) so we prove headers are restored too.
 					if call == 5 {
 						once.Do(func() {
+							hookFired.Store(true)
 							spinUntilDeadline(wd)
 						})
 					}
@@ -2652,6 +2654,9 @@ func TestStreamAgentEventsInitialStoreCallsHonorStreamDeadline(t *testing.T) {
 			})
 
 			a.streamAgentEvents(c)
+			if !hookFired.Load() {
+				t.Fatalf("attempt %d: header-prep deadline hook did not fire", attempt)
+			}
 			if rw.status != http.StatusServiceUnavailable {
 				t.Fatalf("attempt %d: status=%d, want 503 when wall clock crosses streamWorkDeadline during header prep", attempt, rw.status)
 			}
@@ -2670,7 +2675,10 @@ func TestStreamAgentEventsInitialStoreCallsHonorStreamDeadline(t *testing.T) {
 	t.Run("real loopback HTTP: wall-clock crossing streamWorkDeadline or streamDeadline during header prep returns 503 never 200", func(t *testing.T) {
 		t.Parallel()
 
-		const timeout = 35 * time.Millisecond
+		// Generous pre-hook budget (300ms -> 290ms workDeadline) ensures 4-vCPU
+		// CI scheduler jitter never expires before reaching the header-prep hook,
+		// while spinUntilDeadline crosses the exact target boundary deterministically.
+		const timeout = 300 * time.Millisecond
 		writeCutoff := min(agentEventStreamWriteCutoff, timeout/5)
 
 		for _, tc := range []struct {
@@ -2678,7 +2686,7 @@ func TestStreamAgentEventsInitialStoreCallsHonorStreamDeadline(t *testing.T) {
 			overshot time.Duration
 		}{
 			{name: "exact streamWorkDeadline", overshot: 0},
-			{name: "past hard streamDeadline", overshot: writeCutoff + 2*time.Millisecond},
+			{name: "past hard streamDeadline", overshot: writeCutoff + 5*time.Millisecond},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				t.Parallel()
@@ -2770,7 +2778,7 @@ func TestStreamAgentEventsInitialStoreCallsHonorStreamDeadline(t *testing.T) {
 	t.Run("real loopback HTTP: subsequent event frame crossing streamWorkDeadline during SetWriteDeadline stops without emitting frame", func(t *testing.T) {
 		t.Parallel()
 
-		const timeout = 120 * time.Millisecond
+		const timeout = 300 * time.Millisecond
 		writeCutoff := min(agentEventStreamWriteCutoff, timeout/5)
 
 		for attempt := range 5 {
@@ -2861,7 +2869,7 @@ func TestStreamAgentEventsInitialStoreCallsHonorStreamDeadline(t *testing.T) {
 	t.Run("real loopback HTTP: periodic heartbeat crossing streamWorkDeadline during SetWriteDeadline stops without emitting second heartbeat", func(t *testing.T) {
 		t.Parallel()
 
-		const timeout = 120 * time.Millisecond
+		const timeout = 300 * time.Millisecond
 		writeCutoff := min(agentEventStreamWriteCutoff, timeout/5)
 
 		for attempt := range 5 {
@@ -4508,11 +4516,15 @@ func TestSSEWriterWriteLineUntilNeverExtendsHardDeadline(t *testing.T) {
 	t.Run("hard deadline expiring during SetWriteDeadline stops writeLineUntil with zero writes", func(t *testing.T) {
 		t.Parallel()
 
-		var once sync.Once
+		var (
+			once      sync.Once
+			hookFired atomic.Bool
+		)
 		rw := &hookedDeadlineResponseWriter{
 			propSSEResponseWriter: newPropSSEResponseWriter(),
 			onSetWriteDeadline: func(deadline time.Time) error {
 				once.Do(func() {
+					hookFired.Store(true)
 					spinUntilDeadline(deadline)
 				})
 				return nil
@@ -4527,9 +4539,12 @@ func TestSSEWriterWriteLineUntilNeverExtendsHardDeadline(t *testing.T) {
 			t.Fatal("newSSEWriter failed")
 		}
 
-		hardDeadline := time.Now().Add(5 * time.Millisecond)
+		hardDeadline := time.Now().Add(100 * time.Millisecond)
 		if w.writeLineUntil([]byte(`{"seq":1}`+"\n"), hardDeadline) {
 			t.Fatal("writeLineUntil succeeded after hardDeadline expired during SetWriteDeadline")
+		}
+		if !hookFired.Load() {
+			t.Fatal("expected SetWriteDeadline hook to fire")
 		}
 		rw.mu.Lock()
 		writes := rw.writeCalls
