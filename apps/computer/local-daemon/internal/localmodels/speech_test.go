@@ -1665,4 +1665,51 @@ func TestSpeechPostTranscriptionVocabularyPromptAndSpokenLanguages(t *testing.T)
 		t.Fatalf("sensevoice should omit prompt gracefully, got lang=%q prompt=%q", gotLang, gotPrompt)
 	}
 	mu.Unlock()
+
+	// 4. Empty/"default" request resolves active model before deciding prompt support:
+	// SenseVoice loaded -> omits prompt; Whisper loaded -> sends prompt; unknown -> omits prompt.
+	lib.mu.Lock()
+	lib.lastLoadedModel = "sensevoice-small"
+	lib.mu.Unlock()
+	if _, err := lib.postTranscription(context.Background(), server.URL, keyFile, wav, SpeechTranscribeRequest{
+		ModelID:          "",
+		CustomVocabulary: []string{"oMLX"},
+	}); err != nil {
+		t.Fatalf("default->sensevoice postTranscription: %v", err)
+	}
+	mu.Lock()
+	if gotPrompt != "" {
+		t.Fatalf("default resolving to sensevoice must omit prompt, got %q", gotPrompt)
+	}
+	mu.Unlock()
+
+	lib.mu.Lock()
+	lib.lastLoadedModel = "whisper-large-v3-turbo"
+	lib.mu.Unlock()
+	if _, err := lib.postTranscription(context.Background(), server.URL, keyFile, wav, SpeechTranscribeRequest{
+		ModelID:          "default",
+		CustomVocabulary: []string{"oMLX", "bad\u202eterm"},
+	}); err != nil {
+		t.Fatalf("default->whisper postTranscription: %v", err)
+	}
+	mu.Lock()
+	if gotPrompt != "oMLX" {
+		t.Fatalf("default resolving to whisper should send sanitized prompt 'oMLX', got %q", gotPrompt)
+	}
+	mu.Unlock()
+
+	lib.mu.Lock()
+	lib.lastLoadedModel = ""
+	lib.mu.Unlock()
+	if _, err := lib.postTranscription(context.Background(), server.URL, keyFile, wav, SpeechTranscribeRequest{
+		ModelID:          "",
+		CustomVocabulary: []string{"oMLX"},
+	}); err != nil {
+		t.Fatalf("unresolved default postTranscription: %v", err)
+	}
+	mu.Lock()
+	if gotPrompt != "" {
+		t.Fatalf("unresolved default model must fail-safe omit prompt, got %q", gotPrompt)
+	}
+	mu.Unlock()
 }

@@ -2165,13 +2165,7 @@ function windowLevelDb(window: Int16Array): number {
   return 10 * Math.log10(Math.max(sum / window.length, 1) / 32_768 ** 2);
 }
 
-function hasControlCharacter(text: string): boolean {
-  for (let i = 0; i < text.length; i += 1) {
-    const code = text.charCodeAt(i);
-    if (code < 0x20 || code === 0x7f) return true;
-  }
-  return false;
-}
+const DIRECT_VOCAB_CONTROL_PATTERN = /[\p{Cc}\p{Cf}\u2028\u2029]/u;
 
 function formatDirectVocabularyPrompt(
   modelId: string | undefined,
@@ -2179,13 +2173,21 @@ function formatDirectVocabularyPrompt(
 ): string {
   if (!terms || terms.length === 0) return "";
   const lower = (modelId ?? "").trim().toLowerCase();
-  if (lower.startsWith("sensevoice") || lower.startsWith("parakeet")) {
+  if (
+    !lower ||
+    lower === "default" ||
+    lower.startsWith("sensevoice") ||
+    lower.startsWith("parakeet") ||
+    lower.startsWith("lx-qwen3-asr") ||
+    lower.startsWith("lx-funasr")
+  ) {
     return "";
   }
   const parts: string[] = [];
   let totalRunes = 0;
   for (const raw of terms) {
-    if (typeof raw !== "string" || hasControlCharacter(raw)) continue;
+    if (typeof raw !== "string" || DIRECT_VOCAB_CONTROL_PATTERN.test(raw))
+      continue;
     const clean = raw.trim();
     if (!clean) continue;
     const runeLen = [...clean].length;

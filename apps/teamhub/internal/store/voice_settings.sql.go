@@ -206,7 +206,7 @@ type UpsertVoiceSettingsParams struct {
 	TtsCoexistPolicy      string      `json:"tts_coexist_policy"`
 	CustomVocabulary      []byte      `json:"custom_vocabulary"`
 	SpokenLanguages       []byte      `json:"spoken_languages"`
-	SummaryOutputLanguage string      `json:"summary_output_language"`
+	SummaryOutputLanguage pgtype.Text `json:"summary_output_language"`
 }
 
 func (q *Queries) UpsertVoiceSettings(ctx context.Context, arg UpsertVoiceSettingsParams) (VoiceSetting, error) {

@@ -24,6 +24,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
@@ -2074,7 +2075,8 @@ func (s *SpeechLibrary) postTranscription(
 		_ = writer.WriteField("language", "auto")
 		_ = writer.WriteField("language_hints", strings.Join(spokenLangs, ","))
 	}
-	if prompt := formatLocalSpeechVocabularyPrompt(model, req.CustomVocabulary); prompt != "" {
+	promptModel := s.resolvedModelForPrompt(model)
+	if prompt := formatLocalSpeechVocabularyPrompt(promptModel, req.CustomVocabulary); prompt != "" {
 		_ = writer.WriteField("prompt", prompt)
 	}
 	if req.UseGPU != nil {
@@ -2849,16 +2851,46 @@ func sanitizeLocalSpeechLanguages(raw []string) []string {
 	return out
 }
 
+// resolvedModelForPrompt resolves an empty or "default" model request to the
+// sidecar's actual active or configured model ID so capability checks (such as
+// skipping prompt hints on SenseVoice or Parakeet) act on the real backend.
+func (s *SpeechLibrary) resolvedModelForPrompt(requestedModel string) string {
+	trimmed := strings.TrimSpace(requestedModel)
+	if trimmed != "" && trimmed != "default" {
+		return trimmed
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if active := strings.TrimSpace(s.lastLoadedModel); active != "" {
+		return active
+	}
+	if s.current != nil {
+		if active := strings.TrimSpace(s.current.Runtime.ActiveModel); active != "" {
+			return active
+		}
+		if configured := strings.TrimSpace(s.current.Config.ModelID); configured != "" {
+			return configured
+		}
+	}
+	return ""
+}
+
 // formatLocalSpeechVocabularyPrompt formats bounded personal vocabulary terms
-// into an OpenAI-compatible transcription prompt string for engines that
-// support prompt/hotword hints (such as Whisper, Qwen3-ASR, FunASR, or custom
-// default sidecars), and returns "" (graceful no-op) for engines that do not.
+// into an OpenAI-compatible transcription prompt string for sidecar engines
+// that support prompt/hotword hints (such as Whisper or Qwen3-ASR sidecar
+// models), and returns "" (graceful no-op) for engines that do not (SenseVoice,
+// Parakeet, AudioProvider workers, or unresolved default models).
 func formatLocalSpeechVocabularyPrompt(modelID string, raw []string) string {
 	if len(raw) == 0 {
 		return ""
 	}
 	lowerModel := strings.ToLower(strings.TrimSpace(modelID))
-	if strings.HasPrefix(lowerModel, "sensevoice") || strings.HasPrefix(lowerModel, "parakeet") {
+	if lowerModel == "" ||
+		lowerModel == "default" ||
+		strings.HasPrefix(lowerModel, "sensevoice") ||
+		strings.HasPrefix(lowerModel, "parakeet") ||
+		strings.HasPrefix(lowerModel, "lx-qwen3-asr") ||
+		strings.HasPrefix(lowerModel, "lx-funasr") {
 		return ""
 	}
 	const maxPromptRunes = 1600
@@ -2866,7 +2898,14 @@ func formatLocalSpeechVocabularyPrompt(modelID string, raw []string) string {
 	parts := make([]string, 0, min(len(raw), maxPromptTerms))
 	totalRunes := 0
 	for _, entry := range raw {
-		if strings.ContainsAny(entry, "\r\n\t\x00") {
+		hasControl := false
+		for _, r := range entry {
+			if r < 0x20 || r == 0x7f || unicode.IsControl(r) || unicode.In(r, unicode.Cf) || r == '\u2028' || r == '\u2029' {
+				hasControl = true
+				break
+			}
+		}
+		if hasControl {
 			continue
 		}
 		clean := strings.TrimSpace(entry)

@@ -192,10 +192,10 @@ func (a *App) updateVoiceSettings(c *gin.Context) {
 		return
 	}
 	sttChanged := body.SpeechProvider != nil || update.SetLocalComputerID || update.SetLocalModelID ||
-		body.Language != nil || body.UseGPU != nil || body.SilenceTimeoutSeconds != nil || body.KeepLoadedSeconds != nil ||
-		update.SetCustomVocabulary || update.SetSpokenLanguages
-	// Only local speech changes start ASR workers; TTS-only and summary-output-language
-	// updates never wait on LiveKit ASR workers.
+		body.Language != nil || body.UseGPU != nil || body.SilenceTimeoutSeconds != nil || body.KeepLoadedSeconds != nil
+	// Only local speech transport/model changes start ASR workers; TTS-only,
+	// custom vocabulary, spoken language hint, and summary-output-language
+	// updates never block waiting on LiveKit ASR workers.
 	if sttChanged && a.voiceLocalSpeech && (before.SpeechProvider != updated.SpeechProvider ||
 		updated.SpeechProvider == voice.SpeechProviderLocal ||
 		updated.SpeechProvider == voice.SpeechProviderAuto) {

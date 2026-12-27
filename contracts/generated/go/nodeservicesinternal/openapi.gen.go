@@ -4417,7 +4417,7 @@ type LocalAsrTranscribeRequest struct {
 
 	// OwnerActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	OwnerActorId    Id                     `json:"owner_actor_id"`
-	SpokenLanguages *[]LocalSpeechLanguage `json:"spoken_languages,omitempty"`
+	SpokenLanguages *[]LocalSpokenLanguage `json:"spoken_languages,omitempty"`
 
 	// TenantId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	TenantId Id    `json:"tenant_id"`
@@ -4907,6 +4907,9 @@ type LocalSpeechModelId = string
 
 // LocalSpeechRequestedDevice defines model for LocalSpeechRequestedDevice.
 type LocalSpeechRequestedDevice string
+
+// LocalSpokenLanguage Strict ordered spoken-language hint for multi-language ASR (lowercase ISO-639-1/3 primary tag with optional BCP-47 subtags; never "auto").
+type LocalSpokenLanguage = string
 
 // LocalTtsActionAck defines model for LocalTtsActionAck.
 type LocalTtsActionAck struct {

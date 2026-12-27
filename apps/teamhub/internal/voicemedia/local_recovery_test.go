@@ -3,7 +3,10 @@ package voicemedia
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"sync/atomic"
 	"testing"
 
@@ -285,5 +288,53 @@ func TestRecoversTranscriptsWithLocalOnlyResolver(t *testing.T) {
 	})
 	if !service.recoversTranscripts() {
 		t.Fatalf("expected recoversTranscripts=true when only local archive transcriber is registered")
+	}
+}
+
+func TestCloudArchiveRecoveryClearsBaseLanguageHintsWhenAuto(t *testing.T) {
+	var submitted map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/files":
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "file-auto"})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/transcriptions":
+			if err := json.NewDecoder(r.Body).Decode(&submitted); err != nil {
+				t.Fatal(err)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "tx-auto", "status": "completed"})
+		case r.URL.Path == "/v1/transcriptions/tx-auto/transcript":
+			_ = json.NewEncoder(w).Encode(map[string]any{"text": "hello", "tokens": []any{}})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "tx-auto", "status": "completed"})
+		}
+	}))
+	defer server.Close()
+
+	service := New(nil, nil, nil)
+	baseSoniox := voicetranscription.NewKeyedSonioxTranscriber(func(context.Context) (string, error) {
+		return "soniox-key", nil
+	}, voicetranscription.SonioxConfig{
+		BaseURL:       server.URL,
+		HTTPClient:    server.Client(),
+		LanguageHints: []string{"zh", "en"},
+	})
+	service.SetArchiveTranscriber(baseSoniox, func(text string) string { return text })
+
+	asr, _, _, ready, err := service.resolveArchiveRecoveryForSpeech(t.Context(), SpeechDispatchConfig{
+		Provider:         "cloud",
+		Language:         "auto",
+		CustomVocabulary: []string{"oMLX"},
+	})
+	if err != nil || !ready || asr == nil {
+		t.Fatalf("resolveArchiveRecoveryForSpeech = (ready=%v, err=%v)", ready, err)
+	}
+	if _, err := asr.TranscribeArchivePCM(t.Context(), make([]byte, 16000*2)); err != nil {
+		t.Fatal(err)
+	}
+	if _, hasHints := submitted["language_hints"]; hasHints {
+		t.Fatalf("auto cloud session must omit language_hints instead of keeping base defaults, got %#v", submitted["language_hints"])
+	}
+	if _, hasContext := submitted["context"]; !hasContext {
+		t.Fatalf("expected custom vocabulary context in Soniox submit, got %#v", submitted)
 	}
 }

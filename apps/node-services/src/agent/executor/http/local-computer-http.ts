@@ -2849,13 +2849,18 @@ const LOCAL_SPEECH_VAD_DETECTORS: ReadonlySet<unknown> = new Set([
   "unknown",
 ]);
 
+const LOCAL_SPOKEN_LANGUAGE_PATTERN = /^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*$/u;
+const LOCAL_VOCAB_CONTROL_PATTERN = /[\p{Cc}\p{Cf}\u2028\u2029]/u;
+
 const isLocalSpeechSpokenLanguages = (value: unknown): value is string[] => {
   if (!Array.isArray(value) || value.length > 8) return false;
   return value.every(
     (item) =>
       typeof item === "string" &&
+      item.length >= 2 &&
+      item.length <= 32 &&
       item !== "auto" &&
-      isLocalSpeechLanguage(item),
+      LOCAL_SPOKEN_LANGUAGE_PATTERN.test(item),
   );
 };
 
@@ -2863,10 +2868,7 @@ const isLocalSpeechCustomVocabulary = (value: unknown): value is string[] => {
   if (!Array.isArray(value) || value.length > 200) return false;
   for (const item of value) {
     if (typeof item !== "string") return false;
-    for (let i = 0; i < item.length; i += 1) {
-      const code = item.charCodeAt(i);
-      if (code < 0x20 || code === 0x7f) return false;
-    }
+    if (LOCAL_VOCAB_CONTROL_PATTERN.test(item)) return false;
     const trimmed = item.trim();
     if (!trimmed || [...trimmed].length > 64) return false;
   }

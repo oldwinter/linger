@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/voice"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
 
@@ -340,5 +341,190 @@ func TestVoiceVocabularyWikiSuggestionsReadOnlyAndIsolated(t *testing.T) {
 		  AND column_name IN ('custom_vocabulary', 'summary_output_language')
 	`).Scan(&viewCols); err != nil || viewCols != 2 {
 		t.Fatalf("memory_source.meeting_summary_inputs missing B2 columns: count=%d err=%v", viewCols, err)
+	}
+}
+
+// TestVoiceVocabularyWikiSuggestionsNotStarvedBySessions proves against real
+// PostgreSQL that inserting >500 sessions/ pages does NOT starve terms/ and
+// topics/ entity suggestions (SQL entity-prefix predicate runs before LIMIT).
+func TestVoiceVocabularyWikiSuggestionsNotStarvedBySessions(t *testing.T) {
+	allowParallelIntegrationTest(t)
+	env := newRoomMembershipEnv(t)
+	alice := env.login("alice", alicePassword)
+
+	var aliceActorID string
+	if err := env.pool.QueryRow(t.Context(), `SELECT id FROM actors WHERE tenant_id=$1 AND account_id='account_alice' AND kind='human'`, acmeTenant).Scan(&aliceActorID); err != nil {
+		t.Fatal(err)
+	}
+	const wikiID = "wiki_alice_starve"
+	if _, err := env.pool.Exec(t.Context(), `
+		INSERT INTO personal_wikis(id,tenant_id,owner_actor_id,current_revision_id,published_at)
+		VALUES($1,$2,$3,'rev_1',now())
+		ON CONFLICT (id) DO NOTHING
+	`, wikiID, acmeTenant, aliceActorID); err != nil {
+		t.Fatal(err)
+	}
+	// Bulk-insert 520 sessions/ pages that sort lexicographically before terms/ and topics/.
+	if _, err := env.pool.Exec(t.Context(), `
+		INSERT INTO documents(id,tenant_id,title,format,owner_actor_id,owner_actor_kind,creator_actor_id,creator_actor_kind,status)
+		SELECT 'doc_sess_' || lpad(n::text, 4, '0'), $1, 'Session ' || n, 'markdown', $2, 'human', $2, 'human', 'active'
+		FROM generate_series(1, 520) AS n
+	`, acmeTenant, aliceActorID); err != nil {
+		t.Fatalf("bulk insert sessions documents: %v", err)
+	}
+	if _, err := env.pool.Exec(t.Context(), `
+		INSERT INTO document_context_bindings(id,tenant_id,document_id,binding_kind,wiki_id,role,status)
+		SELECT 'bind_doc_sess_' || lpad(n::text, 4, '0'), $1, 'doc_sess_' || lpad(n::text, 4, '0'), 'wiki_page', $2, 'viewer', 'active'
+		FROM generate_series(1, 520) AS n
+	`, acmeTenant, wikiID); err != nil {
+		t.Fatalf("bulk insert sessions bindings: %v", err)
+	}
+	if _, err := env.pool.Exec(t.Context(), `
+		INSERT INTO document_wiki_pages(wiki_id,tenant_id,page_key,document_id)
+		SELECT $2, $1, 'sessions/2026-12-' || lpad(n::text, 4, '0') || '.md', 'doc_sess_' || lpad(n::text, 4, '0')
+		FROM generate_series(1, 520) AS n
+	`, acmeTenant, wikiID); err != nil {
+		t.Fatalf("bulk insert sessions pages: %v", err)
+	}
+	seedEntity := func(docID, pageKey, title, md string) {
+		t.Helper()
+		sum := sha256.Sum256([]byte(md))
+		if _, err := env.pool.Exec(t.Context(), `
+			INSERT INTO documents(id,tenant_id,title,format,owner_actor_id,owner_actor_kind,creator_actor_id,creator_actor_kind,status)
+			VALUES($1,$2,$3,'markdown',$4,'human',$4,'human','active')
+		`, docID, acmeTenant, title, aliceActorID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := env.pool.Exec(t.Context(), `
+			INSERT INTO document_texts(document_id,tenant_id,source_kind,source_id,status,search_text,markdown,markdown_sha256)
+			VALUES($1,$2,'native_body','seq:1','ready',$3,$4,$5)
+		`, docID, acmeTenant, title, md, hex.EncodeToString(sum[:])); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := env.pool.Exec(t.Context(), `
+			INSERT INTO document_context_bindings(id,tenant_id,document_id,binding_kind,wiki_id,role,status)
+			VALUES($1,$2,$3,'wiki_page',$4,'viewer','active')
+		`, "bind_"+docID, acmeTenant, docID, wikiID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := env.pool.Exec(t.Context(), `
+			INSERT INTO document_wiki_pages(wiki_id,tenant_id,page_key,document_id)
+			VALUES($1,$2,$3,$4)
+		`, wikiID, acmeTenant, pageKey, docID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seedEntity("doc_terms_1", "terms/mlx-quantization.md", "MLX Quantization", "---\nterm: MLXQuant\n---\n# MLXQuant\n")
+	seedEntity("doc_topics_1", "topics/noise-xk-handshake.md", "NoiseXK Handshake", "---\ntopic_name: NoiseXKHandshake\n---\n# NoiseXKHandshake\n")
+
+	status, _, body := env.request(alice, http.MethodGet, "/v0/tenants/"+acmeTenant+"/voice-settings/vocabulary/wiki-suggestions", nil, "")
+	if status != http.StatusOK {
+		t.Fatalf("GET wiki-suggestions status=%d body=%s", status, body)
+	}
+	bodyStr := string(body)
+	if !strings.Contains(bodyStr, "MLXQuant") || !strings.Contains(bodyStr, "NoiseXKHandshake") {
+		t.Fatalf("terms/ or topics/ entities starved by >500 sessions/ pages: %s", bodyStr)
+	}
+	if strings.Contains(bodyStr, "Session 1") {
+		t.Fatalf("sessions/ page leaked into suggestions: %s", bodyStr)
+	}
+}
+
+// TestVoiceSummaryOutputLanguageInheritanceConsistency proves all 4 cases of
+// summary_output_language vs legacy accounts.generation_language against real PostgreSQL:
+// (1) no voice_settings row + generation_language='zh-CN' -> inherits 'zh-CN',
+// (2) unrelated TTS/vocab PATCH + generation_language='zh-CN' -> DB NULL, STILL inherits 'zh-CN',
+// (3) explicit PATCH {"summary_output_language":"auto_dominant"} -> DB 'auto_dominant', suppresses 'zh-CN',
+// (4) explicit PATCH {"summary_output_language":"en"} -> forces 'en' and survives unrelated PATCH.
+func TestVoiceSummaryOutputLanguageInheritanceConsistency(t *testing.T) {
+	allowParallelIntegrationTest(t)
+	env := newRoomMembershipEnv(t)
+	alice := env.login("alice", alicePassword)
+	settingsPath := "/v0/tenants/" + acmeTenant + "/voice-settings"
+
+	if _, err := env.pool.Exec(t.Context(), `UPDATE accounts SET generation_language = 'zh-CN' WHERE id = 'account_alice'`); err != nil {
+		t.Fatal(err)
+	}
+
+	resolveEffectiveForAlice := func() (dbSummaryOut *string, effective string) {
+		t.Helper()
+		var genLang string
+		if err := env.pool.QueryRow(t.Context(), `
+			SELECT a.generation_language, vs.summary_output_language
+			FROM accounts a
+			LEFT JOIN voice_settings vs
+			  ON vs.account_id = a.id AND vs.tenant_id = $1
+			WHERE a.id = 'account_alice'
+		`, acmeTenant).Scan(&genLang, &dbSummaryOut); err != nil {
+			t.Fatal(err)
+		}
+		effective = voice.ResolveEffectiveSummaryOutputLanguage(genLang)
+		if dbSummaryOut != nil {
+			effective = voice.ResolveEffectiveSummaryOutputLanguage(*dbSummaryOut)
+		}
+		return dbSummaryOut, effective
+	}
+
+	// Case 1: no voice_settings row + generation_language='zh-CN' -> inherits 'zh-CN'.
+	dbVal, eff := resolveEffectiveForAlice()
+	if dbVal != nil || eff != "zh-CN" {
+		t.Fatalf("case 1 (no row): db=%v eff=%q want (nil, zh-CN)", dbVal, eff)
+	}
+
+	// Case 2: unrelated TTS/vocab PATCH keeps DB NULL and STILL inherits 'zh-CN',
+	// while API cleanly reports "auto_dominant".
+	status, _, body := env.request(alice, http.MethodPatch, settingsPath, map[string]any{
+		"tts_volume":        80,
+		"custom_vocabulary": []string{"oMLX"},
+	}, "")
+	if status != http.StatusOK {
+		t.Fatalf("case 2 PATCH status=%d body=%s", status, body)
+	}
+	var resp2 httpapi.VoiceSettings
+	if err := json.Unmarshal(body, &resp2); err != nil {
+		t.Fatal(err)
+	}
+	if resp2.SummaryOutputLanguage == nil || *resp2.SummaryOutputLanguage != "auto_dominant" {
+		t.Fatalf("case 2 API summary_output_language=%v want auto_dominant", resp2.SummaryOutputLanguage)
+	}
+	dbVal, eff = resolveEffectiveForAlice()
+	if dbVal != nil || eff != "zh-CN" {
+		t.Fatalf("case 2 (unrelated PATCH): db=%v eff=%q want (nil, zh-CN)", dbVal, eff)
+	}
+
+	// Case 3: explicit PATCH {"summary_output_language":"auto_dominant"} stores
+	// non-NULL 'auto_dominant' and suppresses legacy generation_language='zh-CN'.
+	status, _, body = env.request(alice, http.MethodPatch, settingsPath, map[string]any{
+		"summary_output_language": "auto_dominant",
+	}, "")
+	if status != http.StatusOK {
+		t.Fatalf("case 3 PATCH status=%d body=%s", status, body)
+	}
+	dbVal, eff = resolveEffectiveForAlice()
+	if dbVal == nil || *dbVal != "auto_dominant" || eff != "" {
+		t.Fatalf("case 3 (explicit auto_dominant): db=%v eff=%q want ('auto_dominant', '')", dbVal, eff)
+	}
+
+	// Case 4: explicit PATCH {"summary_output_language":"en"} forces 'en' and
+	// stays 'en' after a later unrelated PATCH.
+	status, _, body = env.request(alice, http.MethodPatch, settingsPath, map[string]any{
+		"summary_output_language": "en",
+	}, "")
+	if status != http.StatusOK {
+		t.Fatalf("case 4 PATCH status=%d body=%s", status, body)
+	}
+	dbVal, eff = resolveEffectiveForAlice()
+	if dbVal == nil || *dbVal != "en" || eff != "en" {
+		t.Fatalf("case 4 (explicit en): db=%v eff=%q want ('en', 'en')", dbVal, eff)
+	}
+	status, _, body = env.request(alice, http.MethodPatch, settingsPath, map[string]any{
+		"tts_volume": 75,
+	}, "")
+	if status != http.StatusOK {
+		t.Fatalf("case 4b unrelated PATCH status=%d body=%s", status, body)
+	}
+	dbVal, eff = resolveEffectiveForAlice()
+	if dbVal == nil || *dbVal != "en" || eff != "en" {
+		t.Fatalf("case 4b (preserved explicit en): db=%v eff=%q want ('en', 'en')", dbVal, eff)
 	}
 }

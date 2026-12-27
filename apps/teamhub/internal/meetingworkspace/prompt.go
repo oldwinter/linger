@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"unicode"
 )
 
 var (
@@ -11,12 +12,28 @@ var (
 	untrustedTagOpenPattern       = regexp.MustCompile(`(?i)<\s*untrusted_evidence\b`)
 	preferredVocabTagClosePattern = regexp.MustCompile(`(?i)<\s*/\s*preferred_vocabulary\b`)
 	preferredVocabTagOpenPattern  = regexp.MustCompile(`(?i)<\s*preferred_vocabulary\b`)
+	strictOutputLanguagePattern   = regexp.MustCompile(`^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*$`)
 )
+
+// SanitizeSummaryOutputLanguage validates an explicit summary output language
+// code before interpolating it into model instructions. Unset, auto_dominant,
+// auto, or any invalid/adversarial string fails closed to "".
+func SanitizeSummaryOutputLanguage(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "auto_dominant" || trimmed == "auto" || len(trimmed) > 32 {
+		return ""
+	}
+	if !strictOutputLanguagePattern.MatchString(trimmed) {
+		return ""
+	}
+	return trimmed
+}
 
 // SanitizePreferredVocabularyBlock wraps untrusted personal vocabulary entries
 // inside a dedicated <preferred_vocabulary> spelling-reference block with all
-// control characters, XML tag delimiters, and CDATA terminators neutralized so
-// adversarial entries cannot break out of the block or act as instructions.
+// control/format characters (ASCII, C1, Unicode Cf/bidi, U+2028/U+2029), XML
+// tag delimiters, and CDATA terminators neutralized so adversarial entries
+// cannot break out of the block or act as instructions.
 func SanitizePreferredVocabularyBlock(terms []string) string {
 	if len(terms) == 0 {
 		return ""
@@ -24,7 +41,7 @@ func SanitizePreferredVocabularyBlock(terms []string) string {
 	lines := make([]string, 0, len(terms))
 	for _, raw := range terms {
 		clean := strings.Map(func(r rune) rune {
-			if r < 0x20 || r == 0x7f {
+			if r < 0x20 || r == 0x7f || unicode.IsControl(r) || unicode.In(r, unicode.Cf) || r == '\u2028' || r == '\u2029' {
 				return ' '
 			}
 			return r
@@ -149,7 +166,7 @@ func BuildFusedSummaryPrompt(input FusedPromptInput) (instructions string, paylo
 		sys.WriteString("\n")
 	}
 
-	if lang := strings.TrimSpace(input.OutputLanguage); lang != "" {
+	if lang := SanitizeSummaryOutputLanguage(input.OutputLanguage); lang != "" {
 		sys.WriteString("OUTPUT LANGUAGE: Write all headings, titles, and bullets in ")
 		sys.WriteString(lang)
 		sys.WriteString(", preserving brand spellings and identifiers.\n")
@@ -204,7 +221,7 @@ func renderAllowedVariables(raw string, input FusedPromptInput) string {
 		"attendees":       strings.Join(input.Attendees, ", "),
 		"duration":        strings.TrimSpace(input.DurationLabel),
 		"length_mode":     string(input.LengthMode),
-		"output_language": strings.TrimSpace(input.OutputLanguage),
+		"output_language": SanitizeSummaryOutputLanguage(input.OutputLanguage),
 		"memo_outline":    summarizeMemoHeadings(input.MemoMarkdown),
 	}
 	return templatePlaceholderPattern.ReplaceAllStringFunc(raw, func(token string) string {

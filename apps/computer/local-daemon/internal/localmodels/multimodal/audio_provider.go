@@ -2902,6 +2902,10 @@ func (p *AudioProvider) Transcribe(ctx context.Context, req localmodels.SpeechTr
 		p.beginWorkerUse(worker, entry.ID)
 		defer p.endWorkerUse(worker, entry.ID, &opOK, freshlySpawned)
 
+		// AudioProvider HTTP workers (/v1/asr/transcribe for lx-qwen3-asr-1.7b-8bit
+		// and lx-funasr-nano-int8) currently accept only model and language;
+		// req.CustomVocabulary is intentionally ignored as a graceful no-op and
+		// never logged or forwarded as an unsupported parameter.
 		q := url.Values{}
 		q.Set("model", entry.ID)
 		if lang != "" {

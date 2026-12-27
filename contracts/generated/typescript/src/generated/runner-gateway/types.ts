@@ -311,48 +311,48 @@ export type CapabilityLocalAsrTranscribeExecute = LocalSkillCommandIdentity & {
    */
   spoken_languages?:
     | []
-    | [LocalSpeechLanguage]
-    | [LocalSpeechLanguage, LocalSpeechLanguage]
-    | [LocalSpeechLanguage, LocalSpeechLanguage, LocalSpeechLanguage]
+    | [LocalSpokenLanguage]
+    | [LocalSpokenLanguage, LocalSpokenLanguage]
+    | [LocalSpokenLanguage, LocalSpokenLanguage, LocalSpokenLanguage]
     | [
-        LocalSpeechLanguage,
-        LocalSpeechLanguage,
-        LocalSpeechLanguage,
-        LocalSpeechLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
       ]
     | [
-        LocalSpeechLanguage,
-        LocalSpeechLanguage,
-        LocalSpeechLanguage,
-        LocalSpeechLanguage,
-        LocalSpeechLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
       ]
     | [
-        LocalSpeechLanguage,
-        LocalSpeechLanguage,
-        LocalSpeechLanguage,
-        LocalSpeechLanguage,
-        LocalSpeechLanguage,
-        LocalSpeechLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
       ]
     | [
-        LocalSpeechLanguage,
-        LocalSpeechLanguage,
-        LocalSpeechLanguage,
-        LocalSpeechLanguage,
-        LocalSpeechLanguage,
-        LocalSpeechLanguage,
-        LocalSpeechLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
       ]
     | [
-        LocalSpeechLanguage,
-        LocalSpeechLanguage,
-        LocalSpeechLanguage,
-        LocalSpeechLanguage,
-        LocalSpeechLanguage,
-        LocalSpeechLanguage,
-        LocalSpeechLanguage,
-        LocalSpeechLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
       ];
   /**
    * @maxItems 200
@@ -366,6 +366,7 @@ export type CapabilityLocalAsrTranscribeExecute = LocalSkillCommandIdentity & {
   is_final?: boolean;
   audio_wav_base64: string;
 };
+export type LocalSpokenLanguage = string;
 /**
  * Ask the Computer to act on its localmodels tts library or runtime configuration.
  */

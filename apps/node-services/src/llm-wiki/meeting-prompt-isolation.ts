@@ -19,6 +19,9 @@ const PREFERRED_VOCAB_OPEN_PATTERN = /<\s*preferred_vocabulary\b/giu;
 
 export const DEFAULT_SUMMARY_OUTPUT_LANGUAGE = "auto_dominant";
 
+const STRICT_OUTPUT_LANGUAGE_PATTERN = /^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*$/u;
+const DISALLOWED_VOCAB_CONTROL_PATTERN = /[\p{Cc}\p{Cf}\u2028\u2029]/gu;
+
 export class InvalidMeetingTemplateVariableError extends Error {
   constructor(message: string) {
     super(message);
@@ -213,10 +216,27 @@ export interface MeetingSummaryPromptOptions {
   readonly outputLanguage?: string;
 }
 
+function sanitizeOutputLanguageCode(raw?: string): string | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (
+    !trimmed ||
+    trimmed.length > 32 ||
+    trimmed === DEFAULT_SUMMARY_OUTPUT_LANGUAGE ||
+    trimmed === "auto" ||
+    !STRICT_OUTPUT_LANGUAGE_PATTERN.test(trimmed)
+  ) {
+    return undefined;
+  }
+  return trimmed;
+}
+
 /**
  * Resolves the effective summary output language: an explicit non-auto_dominant
  * summaryOutputLanguage takes precedence; explicit "auto_dominant" disables any
- * forced translation override; undefined falls back to legacy outputLanguage.
+ * forced translation override; undefined (DB NULL) falls back to legacy
+ * outputLanguage. Invalid or adversarial values fail closed to undefined so
+ * they are never interpolated into system prompts.
  */
 export function resolveMeetingSummaryOutputLanguage(
   summaryOutputLanguage?: string,
@@ -227,19 +247,16 @@ export function resolveMeetingSummaryOutputLanguage(
     if (!trimmed || trimmed === DEFAULT_SUMMARY_OUTPUT_LANGUAGE) {
       return undefined;
     }
-    return trimmed;
+    return sanitizeOutputLanguageCode(trimmed);
   }
-  const fallback = fallbackOutputLanguage?.trim();
-  if (!fallback || fallback === DEFAULT_SUMMARY_OUTPUT_LANGUAGE) {
-    return undefined;
-  }
-  return fallback;
+  return sanitizeOutputLanguageCode(fallbackOutputLanguage);
 }
 
 /**
  * Wraps untrusted personal vocabulary spelling hints in a dedicated
- * `<preferred_vocabulary>` block with control characters, CDATA terminators,
- * and XML tag delimiters neutralized so entries cannot act as instructions.
+ * `<preferred_vocabulary>` block with ASCII/C1/Unicode Cf/bidi/line-sep
+ * control characters, CDATA terminators, and XML tag delimiters neutralized so
+ * entries cannot act as instructions.
  */
 export function sanitizePreferredVocabularyBlock(
   terms?: readonly string[],
@@ -248,12 +265,7 @@ export function sanitizePreferredVocabularyBlock(
   const lines: string[] = [];
   for (const raw of terms) {
     if (typeof raw !== "string") continue;
-    let clean = "";
-    for (const ch of raw) {
-      const code = ch.codePointAt(0) ?? 0;
-      clean += code < 0x20 || code === 0x7f ? " " : ch;
-    }
-    clean = clean.trim();
+    let clean = raw.replace(DISALLOWED_VOCAB_CONTROL_PATTERN, " ").trim();
     if (!clean) continue;
     clean = clean
       .replaceAll("]]>", "]]]]><![CDATA[>")

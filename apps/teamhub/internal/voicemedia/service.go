@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -120,11 +121,11 @@ func (s *Service) resolveArchiveRecoveryForSpeech(ctx context.Context, speechCfg
 	}
 	asr := s.archiveASR
 	if keyed, ok := asr.(*voicetranscription.KeyedSonioxTranscriber); ok {
-		hints := speechCfg.SpokenLanguages
-		if len(hints) == 0 && speechCfg.Language != "" && speechCfg.Language != "auto" {
-			hints = []string{speechCfg.Language}
-		}
-		if len(hints) > 0 || len(speechCfg.CustomVocabulary) > 0 {
+		if speechCfg.Provider != "" || len(speechCfg.SpokenLanguages) > 0 || len(speechCfg.CustomVocabulary) > 0 || strings.TrimSpace(speechCfg.Language) != "" {
+			hints := speechCfg.SpokenLanguages
+			if len(hints) == 0 && speechCfg.Language != "" && speechCfg.Language != "auto" {
+				hints = []string{speechCfg.Language}
+			}
 			asr = keyed.WithSpeechOptions(hints, speechCfg.CustomVocabulary)
 		}
 	}

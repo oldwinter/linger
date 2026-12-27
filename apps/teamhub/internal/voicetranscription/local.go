@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	agentapi "github.com/simplexai-labs/linger/contracts-go/nodeservicesinternal"
 	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
@@ -473,14 +474,29 @@ func formatLocalDirectVocabularyPrompt(modelID string, terms []string) string {
 		return ""
 	}
 	lowerModel := strings.ToLower(strings.TrimSpace(modelID))
-	if strings.HasPrefix(lowerModel, "sensevoice") || strings.HasPrefix(lowerModel, "parakeet") {
+	if lowerModel == "" ||
+		lowerModel == "default" ||
+		strings.HasPrefix(lowerModel, "sensevoice") ||
+		strings.HasPrefix(lowerModel, "parakeet") ||
+		strings.HasPrefix(lowerModel, "lx-qwen3-asr") ||
+		strings.HasPrefix(lowerModel, "lx-funasr") {
 		return ""
 	}
 	var parts []string
 	totalRunes := 0
 	for _, term := range terms {
+		hasControl := false
+		for _, r := range term {
+			if r < 0x20 || r == 0x7f || unicode.IsControl(r) || unicode.In(r, unicode.Cf) || r == '\u2028' || r == '\u2029' {
+				hasControl = true
+				break
+			}
+		}
+		if hasControl {
+			continue
+		}
 		clean := strings.TrimSpace(term)
-		if clean == "" || strings.ContainsAny(clean, "\r\n\t\x00") {
+		if clean == "" {
 			continue
 		}
 		termRunes := len([]rune(clean))

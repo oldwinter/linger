@@ -12,8 +12,10 @@ import (
 )
 
 const (
-	maxWikiVocabularyScanPages  = 500
-	maxWikiFrontmatterReadBytes = 8 << 10
+	maxWikiVocabularyScanPages    = 500
+	maxWikiFrontmatterReadBytes   = 8 << 10
+	maxWikiVocabularyTermsPerPage = 20
+	maxWikiVocabularyObjectReads  = 100
 )
 
 // WikiVocabularyCandidate is one read-only entity term extracted from a
@@ -83,7 +85,7 @@ func (s *Service) ListPersonalWikiVocabularyCandidates(
 		       page.document_id,
 		       coalesce(document.title, ''),
 		       coalesce(version.content_object_id, ''),
-		       coalesce(dt.markdown, '')
+		       left(coalesce(dt.markdown, ''), $4)
 		FROM personal_wikis wiki
 		JOIN document_wiki_pages page
 		  ON page.wiki_id = wiki.id
@@ -108,9 +110,10 @@ func (s *Service) ListPersonalWikiVocabularyCandidates(
 		WHERE wiki.tenant_id = $1
 		  AND wiki.owner_actor_id = $2
 		  AND wiki.deleted_at IS NULL
+		  AND page.page_key ~* '^/?(adrs|clients|contacts|glossary|ideas|projects|runbooks|terms|topics)/'
 		ORDER BY page.page_key COLLATE "C"
 		LIMIT $3
-	`, tenantID, ownerActorID, maxWikiVocabularyScanPages)
+	`, tenantID, ownerActorID, maxWikiVocabularyScanPages, maxWikiFrontmatterReadBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -145,9 +148,11 @@ func (s *Service) ListPersonalWikiVocabularyCandidates(
 	})
 
 	candidates := make([]WikiVocabularyCandidate, 0, len(pages)*2)
+	objectReads := 0
 	for _, page := range pages {
 		markdown := page.markdown
-		if markdown == "" && page.contentObjectID != "" && s.objects != nil {
+		if markdown == "" && page.contentObjectID != "" && s.objects != nil && objectReads < maxWikiVocabularyObjectReads {
+			objectReads++
 			if reader, openErr := s.objects.Open(ctx, page.contentObjectID); openErr == nil {
 				data, _ := io.ReadAll(io.LimitReader(reader, maxWikiFrontmatterReadBytes))
 				_ = reader.Close()
@@ -189,6 +194,9 @@ func extractWikiPageVocabularyTerms(docTitle, pageKey, markdown string) (string,
 
 	var terms []string
 	appendTerm := func(v string) {
+		if len(terms) >= maxWikiVocabularyTermsPerPage {
+			return
+		}
 		trimmed := strings.TrimSpace(v)
 		if trimmed != "" {
 			terms = append(terms, trimmed)

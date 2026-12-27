@@ -36,7 +36,7 @@ INSERT INTO voice_settings(
   sqlc.arg(tts_coexist_policy)::text,
   sqlc.arg(custom_vocabulary)::jsonb,
   sqlc.arg(spoken_languages)::jsonb,
-  sqlc.arg(summary_output_language)::text
+  sqlc.narg(summary_output_language)::text
 )
 ON CONFLICT (account_id, tenant_id) DO UPDATE
 SET speech_provider = EXCLUDED.speech_provider,

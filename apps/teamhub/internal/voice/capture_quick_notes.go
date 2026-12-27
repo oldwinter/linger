@@ -142,7 +142,7 @@ func (s *Service) writeCaptureQuickNotes(ctx context.Context, captureID string, 
 	}
 	started := time.Now()
 	session := pending.CaptureSession
-	effectiveOutputLanguage := pending.OutputLanguage
+	effectiveOutputLanguage := ResolveEffectiveSummaryOutputLanguage(pending.OutputLanguage)
 	if pending.SummaryOutputLanguage.Valid {
 		effectiveOutputLanguage = ResolveEffectiveSummaryOutputLanguage(pending.SummaryOutputLanguage.String)
 	}

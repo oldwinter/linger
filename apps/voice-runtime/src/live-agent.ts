@@ -26,6 +26,7 @@ import {
 import { SonioxASRProvider } from "./soniox.js";
 import { LocalInferenceEotDetector } from "./turn-controller.js";
 import { SileroSpeechActivityDetector } from "./voice-activity.js";
+import { resolveSonioxLanguageHints } from "./voice-dispatch-metadata.js";
 import { XaiLiveSession } from "./xai-live.js";
 import { OpenAILiveSession } from "./openai-live.js";
 
@@ -225,11 +226,10 @@ export default defineAgent({
         if (!config.sonioxApiKey) {
           throw new Error("Cloud Cascaded Live ASR requires SONIOX_API_KEY");
         }
-        const languageHints = speech.spokenLanguages?.length
-          ? [...speech.spokenLanguages]
-          : speech.language && speech.language !== "auto"
-            ? [speech.language]
-            : sonioxLanguageHints;
+        const languageHints = resolveSonioxLanguageHints(
+          speech,
+          sonioxLanguageHints,
+        );
         asr = new SonioxASRProvider({
           apiKey: config.sonioxApiKey,
           model: sonioxRealtimeModel,

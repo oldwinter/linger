@@ -123,6 +123,8 @@ func TestAudioProviderAirgapBlocksDownloadAndInferenceUsesLoopbackAuthAndArbiter
 	stateDir := t.TempDir()
 	const expectedToken = "secret-audio-worker-token-1234567890"
 	var gotAuth atomic.Value
+	var gotASRLang atomic.Value
+	var gotASRQuery atomic.Value
 	var workerStarts atomic.Int32
 	var workerStops atomic.Int32
 
@@ -135,6 +137,8 @@ func TestAudioProviderAirgapBlocksDownloadAndInferenceUsesLoopbackAuthAndArbiter
 		}
 		switch r.URL.Path {
 		case "/v1/asr/transcribe":
+			gotASRLang.Store(r.URL.Query().Get("language"))
+			gotASRQuery.Store(r.URL.RawQuery)
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"text":             "Hello LingerX",
@@ -245,6 +249,32 @@ func TestAudioProviderAirgapBlocksDownloadAndInferenceUsesLoopbackAuthAndArbiter
 	}
 	if gotAuth.Load() != "Bearer "+expectedToken {
 		t.Fatalf("expected Bearer auth header, got %v", gotAuth.Load())
+	}
+	// 2b. Single/multi SpokenLanguages and CustomVocabulary (graceful no-op on AudioProvider).
+	if _, err := prov.Transcribe(context.Background(), localmodels.SpeechTranscribeRequest{
+		ModelID:          ModelIDQwen3ASR8Bit,
+		SpokenLanguages:  []string{"ja"},
+		CustomVocabulary: []string{"SECRET_VOCAB_NOOP"},
+		AudioWavBase64:   base64.StdEncoding.EncodeToString([]byte("RIFF\x24\x00\x00\x00WAVEfmt ")),
+	}); err != nil {
+		t.Fatalf("Transcribe single spoken language + vocab no-op failed: %v", err)
+	}
+	if gotASRLang.Load() != "ja" {
+		t.Fatalf("expected language=ja for single spoken language, got %v", gotASRLang.Load())
+	}
+	if gotQuery, _ := gotASRQuery.Load().(string); strings.Contains(gotQuery, "SECRET_VOCAB_NOOP") {
+		t.Fatalf("AudioProvider must not leak unsupported custom_vocabulary into query: %q", gotQuery)
+	}
+	if _, err := prov.Transcribe(context.Background(), localmodels.SpeechTranscribeRequest{
+		ModelID:          ModelIDQwen3ASR8Bit,
+		SpokenLanguages:  []string{"zh", "en"},
+		CustomVocabulary: []string{"oMLX", "LingerX"},
+		AudioWavBase64:   base64.StdEncoding.EncodeToString([]byte("RIFF\x24\x00\x00\x00WAVEfmt ")),
+	}); err != nil {
+		t.Fatalf("Transcribe multi spoken languages + vocab no-op failed: %v", err)
+	}
+	if gotASRLang.Load() != "auto" {
+		t.Fatalf("expected language=auto for multi spoken languages on AudioProvider, got %v", gotASRLang.Load())
 	}
 	llm.mu.Lock()
 	unloadedCount := len(llm.unloaded)

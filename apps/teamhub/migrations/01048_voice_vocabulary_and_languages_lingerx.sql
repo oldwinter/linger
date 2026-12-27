@@ -8,8 +8,15 @@ ALTER TABLE public.voice_settings
         CHECK (jsonb_typeof(custom_vocabulary) = 'array' AND jsonb_array_length(custom_vocabulary) <= 200),
     ADD COLUMN spoken_languages jsonb NOT NULL DEFAULT '[]'::jsonb
         CHECK (jsonb_typeof(spoken_languages) = 'array' AND jsonb_array_length(spoken_languages) <= 8),
-    ADD COLUMN summary_output_language text NOT NULL DEFAULT 'auto_dominant'
-        CHECK (char_length(summary_output_language) BETWEEN 1 AND 32);
+    ADD COLUMN summary_output_language text NULL
+        CHECK (
+            summary_output_language IS NULL
+            OR summary_output_language = 'auto_dominant'
+            OR (
+                char_length(summary_output_language) BETWEEN 2 AND 32
+                AND summary_output_language ~ '^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*$'
+            )
+        );
 
 -- Extend memory_source.meeting_summary_inputs while preserving all existing
 -- columns in order, exposing personal vocabulary and summary output language

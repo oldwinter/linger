@@ -62,6 +62,7 @@ export interface VoiceSpeechDispatchMetadata {
 }
 
 const STRICT_SPOKEN_LANGUAGE_PATTERN = /^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*$/u;
+const DISALLOWED_VOCAB_CONTROL_PATTERN = /[\p{Cc}\p{Cf}\u2028\u2029]/u;
 
 function optionalSpokenLanguages(value: unknown): string[] | undefined {
   if (!Array.isArray(value)) return undefined;
@@ -93,15 +94,7 @@ function optionalCustomVocabulary(value: unknown): string[] | undefined {
   const seen = new Set<string>();
   for (const item of value) {
     if (typeof item !== "string") continue;
-    let hasControl = false;
-    for (let i = 0; i < item.length; i += 1) {
-      const code = item.charCodeAt(i);
-      if (code < 0x20 || code === 0x7f) {
-        hasControl = true;
-        break;
-      }
-    }
-    if (hasControl) continue;
+    if (DISALLOWED_VOCAB_CONTROL_PATTERN.test(item)) continue;
     const trimmed = item.trim();
     if (!trimmed || [...trimmed].length > 64) continue;
     const key = trimmed.toLowerCase();
@@ -111,6 +104,31 @@ function optionalCustomVocabulary(value: unknown): string[] | undefined {
     if (out.length >= 200) break;
   }
   return out.length > 0 ? out : undefined;
+}
+
+/**
+ * Resolves Soniox language_hints from dispatch speech metadata.
+ * When speech metadata is present and effective spoken languages are empty
+ * (spoken_languages=[] and language="auto"/unset), returns undefined so Soniox
+ * omits language_hints for true auto-detection instead of falling back to
+ * legacy default hints.
+ */
+export function resolveSonioxLanguageHints(
+  speech: VoiceSpeechDispatchMetadata | undefined,
+  legacyDefaultHints?: readonly string[],
+): string[] | undefined {
+  if (!speech) {
+    return legacyDefaultHints && legacyDefaultHints.length > 0
+      ? [...legacyDefaultHints]
+      : undefined;
+  }
+  if (speech.spokenLanguages && speech.spokenLanguages.length > 0) {
+    return [...speech.spokenLanguages];
+  }
+  if (speech.language && speech.language !== "auto") {
+    return [speech.language];
+  }
+  return undefined;
 }
 
 export function voiceSpeechFromMetadata(

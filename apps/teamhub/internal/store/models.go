@@ -3876,7 +3876,7 @@ type VoiceSetting struct {
 	TtsCoexistPolicy      string             `json:"tts_coexist_policy"`
 	CustomVocabulary      []byte             `json:"custom_vocabulary"`
 	SpokenLanguages       []byte             `json:"spoken_languages"`
-	SummaryOutputLanguage string             `json:"summary_output_language"`
+	SummaryOutputLanguage pgtype.Text        `json:"summary_output_language"`
 }
 
 type VoiceTranscriptSegment struct {

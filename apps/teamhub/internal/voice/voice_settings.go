@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
@@ -77,11 +78,19 @@ func NormalizeVocabularyKey(term string) string {
 	return strings.ToLower(strings.TrimSpace(term))
 }
 
+// isDisallowedVocabularyRune reports control and formatting characters that
+// cannot appear in personal vocabulary terms (ASCII controls, C1 controls
+// U+0080-U+009F, Unicode Cf format/bidi controls, and U+2028/U+2029 line/para
+// separators).
+func isDisallowedVocabularyRune(r rune) bool {
+	return r < 0x20 || r == 0x7f || unicode.IsControl(r) || unicode.In(r, unicode.Cf) || r == '\u2028' || r == '\u2029'
+}
+
 // ValidateCustomVocabularyTerm validates and trims one personal vocabulary
 // entry without ever echoing the raw term in errors.
 func ValidateCustomVocabularyTerm(raw string) (string, error) {
 	for _, r := range raw {
-		if r < 0x20 || r == 0x7f {
+		if isDisallowedVocabularyRune(r) {
 			return "", ErrInvalidVoiceSettings
 		}
 	}
@@ -177,10 +186,14 @@ func ResolveEffectiveSpokenLanguages(spokenLanguages []string, legacyLanguage st
 
 // ResolveEffectiveSummaryOutputLanguage returns the explicit output language
 // directive for summaries and quick notes, or "" when auto_dominant preserves
-// the meeting's dominant language without forcing translation.
+// the meeting's dominant language without forcing translation. Any invalid or
+// adversarial value fails closed to "".
 func ResolveEffectiveSummaryOutputLanguage(summaryOutputLanguage string) string {
 	trimmed := strings.TrimSpace(summaryOutputLanguage)
-	if trimmed == "" || trimmed == DefaultSummaryOutputLanguage {
+	if trimmed == "" || trimmed == DefaultSummaryOutputLanguage || trimmed == DefaultVoiceLanguage || len(trimmed) > 32 {
+		return ""
+	}
+	if !strictLanguageCodePattern.MatchString(trimmed) {
 		return ""
 	}
 	return trimmed
@@ -196,21 +209,22 @@ type Settings struct {
 	// SilenceTimeoutSeconds and KeepLoadedSeconds are kept in the wire schema
 	// for backward compatibility and normalized to canonical defaults (0 and
 	// DefaultVoiceKeepLoadedSeconds) so legacy rows cannot trap users.
-	SilenceTimeoutSeconds int
-	UseGPU                bool
-	KeepLoadedSeconds     int
-	TtsShowReadButton     bool
-	TtsAutoReadReply      bool
-	TtsEngine             string
-	TtsModelID            *string
-	TtsVoice              *string
-	TtsSpeed              float64
-	TtsVolume             int
-	TtsCoexistPolicy      string
-	CustomVocabulary      []string
-	SpokenLanguages       []string
-	SummaryOutputLanguage string
-	UpdatedAt             *time.Time
+	SilenceTimeoutSeconds         int
+	UseGPU                        bool
+	KeepLoadedSeconds             int
+	TtsShowReadButton             bool
+	TtsAutoReadReply              bool
+	TtsEngine                     string
+	TtsModelID                    *string
+	TtsVoice                      *string
+	TtsSpeed                      float64
+	TtsVolume                     int
+	TtsCoexistPolicy              string
+	CustomVocabulary              []string
+	SpokenLanguages               []string
+	SummaryOutputLanguage         string
+	SummaryOutputLanguageExplicit bool
+	UpdatedAt                     *time.Time
 }
 
 // SettingsUpdate describes fields to change on Settings. Set* booleans allow
@@ -356,27 +370,32 @@ func settingsFromRow(row store.VoiceSetting) Settings {
 	if !validTtsCoexistPolicy(ttsCoexist) {
 		ttsCoexist = TtsCoexistYieldToLlm
 	}
-	summaryOutputLanguage, err := NormalizeSummaryOutputLanguage(row.SummaryOutputLanguage)
-	if err != nil {
-		summaryOutputLanguage = DefaultSummaryOutputLanguage
+	summaryOutputLanguage := DefaultSummaryOutputLanguage
+	summaryOutputLanguageExplicit := false
+	if row.SummaryOutputLanguage.Valid {
+		if normalized, err := NormalizeSummaryOutputLanguage(row.SummaryOutputLanguage.String); err == nil {
+			summaryOutputLanguage = normalized
+			summaryOutputLanguageExplicit = true
+		}
 	}
 	customVocabulary := decodeJSONStringArray(row.CustomVocabulary)
 	spokenLanguages := decodeJSONStringArray(row.SpokenLanguages)
 	settings := Settings{
-		SpeechProvider:        row.SpeechProvider,
-		Language:              row.Language,
-		SilenceTimeoutSeconds: 0,
-		UseGPU:                row.UseGpu,
-		KeepLoadedSeconds:     DefaultVoiceKeepLoadedSeconds,
-		TtsShowReadButton:     row.TtsShowReadButton,
-		TtsAutoReadReply:      row.TtsAutoReadReply,
-		TtsEngine:             ttsEngine,
-		TtsSpeed:              ttsSpeed,
-		TtsVolume:             ttsVolume,
-		TtsCoexistPolicy:      ttsCoexist,
-		CustomVocabulary:      customVocabulary,
-		SpokenLanguages:       spokenLanguages,
-		SummaryOutputLanguage: summaryOutputLanguage,
+		SpeechProvider:                row.SpeechProvider,
+		Language:                      row.Language,
+		SilenceTimeoutSeconds:         0,
+		UseGPU:                        row.UseGpu,
+		KeepLoadedSeconds:             DefaultVoiceKeepLoadedSeconds,
+		TtsShowReadButton:             row.TtsShowReadButton,
+		TtsAutoReadReply:              row.TtsAutoReadReply,
+		TtsEngine:                     ttsEngine,
+		TtsSpeed:                      ttsSpeed,
+		TtsVolume:                     ttsVolume,
+		TtsCoexistPolicy:              ttsCoexist,
+		CustomVocabulary:              customVocabulary,
+		SpokenLanguages:               spokenLanguages,
+		SummaryOutputLanguage:         summaryOutputLanguage,
+		SummaryOutputLanguageExplicit: summaryOutputLanguageExplicit,
 	}
 	if row.LocalComputerID.Valid && row.LocalComputerID.String != "" {
 		v := row.LocalComputerID.String
@@ -563,6 +582,7 @@ func (s *Service) UpdateVoiceSettings(ctx context.Context, accountID, tenantID s
 			return Settings{}, outErr
 		}
 		current.SummaryOutputLanguage = outLang
+		current.SummaryOutputLanguageExplicit = true
 	}
 	if current.CustomVocabulary == nil {
 		current.CustomVocabulary = []string{}
@@ -589,6 +609,10 @@ func (s *Service) UpdateVoiceSettings(ctx context.Context, accountID, tenantID s
 	var ttsVoice pgtype.Text
 	if current.TtsVoice != nil {
 		ttsVoice = pgtype.Text{String: *current.TtsVoice, Valid: true}
+	}
+	var summaryOutputLanguage pgtype.Text
+	if current.SummaryOutputLanguageExplicit {
+		summaryOutputLanguage = pgtype.Text{String: current.SummaryOutputLanguage, Valid: true}
 	}
 	vocabJSON, err := json.Marshal(current.CustomVocabulary)
 	if err != nil {
@@ -618,7 +642,7 @@ func (s *Service) UpdateVoiceSettings(ctx context.Context, accountID, tenantID s
 		TtsCoexistPolicy:      current.TtsCoexistPolicy,
 		CustomVocabulary:      vocabJSON,
 		SpokenLanguages:       spokenJSON,
-		SummaryOutputLanguage: current.SummaryOutputLanguage,
+		SummaryOutputLanguage: summaryOutputLanguage,
 	})
 	if err != nil {
 		return Settings{}, err

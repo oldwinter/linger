@@ -88,7 +88,24 @@ func TestSonioxTranscriberSendsCustomVocabularyContextTerms(t *testing.T) {
 		t.Fatalf("unexpected Soniox language_hints: %#v", submitted["language_hints"])
 	}
 
-	// Empty vocabulary and hints omit both fields cleanly.
+	// Empty vocabulary and hints explicitly clear base LanguageHints so Soniox
+	// omits language_hints for genuine auto-detect (P2-5).
+	baseWithDefaults := NewKeyedSonioxTranscriber(func(context.Context) (string, error) {
+		return "voice-secret", nil
+	}, SonioxConfig{BaseURL: server.URL, HTTPClient: server.Client(), LanguageHints: []string{"zh", "en"}})
+	submitted = nil
+	autoCleared := baseWithDefaults.WithSpeechOptions(nil, []string{"oMLX"})
+	if _, err := autoCleared.TranscribeArchivePCM(context.Background(), make([]byte, 16000*2)); err != nil {
+		t.Fatal(err)
+	}
+	if _, hasHints := submitted["language_hints"]; hasHints {
+		t.Fatalf("empty per-session hints must override base defaults and omit language_hints, got %#v", submitted["language_hints"])
+	}
+	if _, hasContext := submitted["context"]; !hasContext {
+		t.Fatalf("expected custom vocabulary context even when language_hints omitted")
+	}
+
+	// Empty vocabulary and hints on clean base omit both fields cleanly.
 	submitted = nil
 	if _, err := base.TranscribeArchivePCM(context.Background(), make([]byte, 16000*2)); err != nil {
 		t.Fatal(err)
