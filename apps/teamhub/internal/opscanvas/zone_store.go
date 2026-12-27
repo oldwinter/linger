@@ -94,28 +94,15 @@ func (s *sidecarStore) writeZonesStateUnlocked(tenantID string, state persistedP
 		state.Zones = []persistedProjectZone{}
 	}
 
-	// Retain all active zones plus bounded archived zones with per-account caps
-	// so one account archiving zones cannot evict another account's archive history.
-	active := make([]persistedProjectZone, 0, len(state.Zones))
-	archivedByAccount := make(map[string][]persistedProjectZone)
-	for _, z := range state.Zones {
-		if z.ArchivedAt == nil {
-			active = append(active, z)
-		} else {
-			archivedByAccount[z.AccountID] = append(archivedByAccount[z.AccountID], z)
+	sorted := make([]persistedProjectZone, len(state.Zones))
+	copy(sorted, state.Zones)
+	sort.Slice(sorted, func(i, j int) bool {
+		if !sorted[i].CreatedAt.Equal(sorted[j].CreatedAt) {
+			return sorted[i].CreatedAt.Before(sorted[j].CreatedAt)
 		}
-	}
-	archived := retainArchivedZonesFairly(archivedByAccount, MaxArchivedZonesRetainedPerAccount, MaxArchivedZonesRetained)
-	combined := make([]persistedProjectZone, 0, len(active)+len(archived))
-	combined = append(combined, active...)
-	combined = append(combined, archived...)
-	sort.Slice(combined, func(i, j int) bool {
-		if !combined[i].CreatedAt.Equal(combined[j].CreatedAt) {
-			return combined[i].CreatedAt.Before(combined[j].CreatedAt)
-		}
-		return combined[i].ZoneID < combined[j].ZoneID
+		return sorted[i].ZoneID < sorted[j].ZoneID
 	})
-	state.Zones = combined
+	state.Zones = sorted
 
 	encoded, err := json.MarshalIndent(state, "", "  ")
 	if err != nil {
@@ -125,66 +112,34 @@ func (s *sidecarStore) writeZonesStateUnlocked(tenantID string, state persistedP
 	return writeFileAtomic0600(s.projectZonesPath(tenantID), encoded)
 }
 
-func retainArchivedZonesFairly(
-	byAccount map[string][]persistedProjectZone,
-	perAccountCap int,
-	tenantCap int,
-) []persistedProjectZone {
-	if len(byAccount) == 0 || perAccountCap <= 0 || tenantCap <= 0 {
-		return nil
+// pruneArchivedZonesForAccount bounds archived zone retention strictly for
+// accountID without mutating or evicting any other account's archived zones.
+func pruneArchivedZonesForAccount(zones []persistedProjectZone, accountID string, capPerAccount int) []persistedProjectZone {
+	if capPerAccount <= 0 || accountID == "" {
+		return zones
 	}
-	accountIDs := make([]string, 0, len(byAccount))
-	total := 0
-	for accID, list := range byAccount {
-		sort.Slice(list, func(i, j int) bool {
-			if !list[i].UpdatedAt.Equal(list[j].UpdatedAt) {
-				return list[i].UpdatedAt.After(list[j].UpdatedAt)
-			}
-			return list[i].ZoneID > list[j].ZoneID
-		})
-		if len(list) > perAccountCap {
-			list = list[:perAccountCap]
+	other := make([]persistedProjectZone, 0, len(zones))
+	ownArchived := make([]persistedProjectZone, 0)
+	for _, z := range zones {
+		if z.ArchivedAt != nil && z.AccountID == accountID {
+			ownArchived = append(ownArchived, z)
+		} else {
+			other = append(other, z)
 		}
-		byAccount[accID] = list
-		accountIDs = append(accountIDs, accID)
-		total += len(list)
 	}
-	sort.Strings(accountIDs)
-
-	if total <= tenantCap {
-		out := make([]persistedProjectZone, 0, total)
-		for _, accID := range accountIDs {
-			out = append(out, byAccount[accID]...)
-		}
-		return out
+	if len(ownArchived) <= capPerAccount {
+		return zones
 	}
-
-	// Select round-robin by recency tier across accounts so every account keeps
-	// its newest archived zones before any single account takes extra capacity.
-	out := make([]persistedProjectZone, 0, tenantCap)
-	for tier := 0; len(out) < tenantCap; tier++ {
-		tierCandidates := make([]persistedProjectZone, 0, len(accountIDs))
-		for _, accID := range accountIDs {
-			list := byAccount[accID]
-			if tier < len(list) {
-				tierCandidates = append(tierCandidates, list[tier])
-			}
+	sort.Slice(ownArchived, func(i, j int) bool {
+		if !ownArchived[i].UpdatedAt.Equal(ownArchived[j].UpdatedAt) {
+			return ownArchived[i].UpdatedAt.After(ownArchived[j].UpdatedAt)
 		}
-		if len(tierCandidates) == 0 {
-			break
-		}
-		sort.Slice(tierCandidates, func(i, j int) bool {
-			if !tierCandidates[i].UpdatedAt.Equal(tierCandidates[j].UpdatedAt) {
-				return tierCandidates[i].UpdatedAt.After(tierCandidates[j].UpdatedAt)
-			}
-			return tierCandidates[i].ZoneID > tierCandidates[j].ZoneID
-		})
-		remaining := tenantCap - len(out)
-		if len(tierCandidates) > remaining {
-			tierCandidates = tierCandidates[:remaining]
-		}
-		out = append(out, tierCandidates...)
-	}
+		return ownArchived[i].ZoneID > ownArchived[j].ZoneID
+	})
+	ownArchived = ownArchived[:capPerAccount]
+	out := make([]persistedProjectZone, 0, len(other)+len(ownArchived))
+	out = append(out, other...)
+	out = append(out, ownArchived...)
 	return out
 }
 

@@ -16,18 +16,22 @@ import (
 )
 
 type handoffZonePauseChecker func(tenantID, accountID string, source, target HandoffEndpoint) (bool, string)
+type handoffActiveZonesResolver func(tenantID, accountID string, source, target HandoffEndpoint) ([]string, map[string][]string, error)
+type handoffZoneAttributionValidator func(tenantID, accountID string, zoneIDs []string, membersByZone map[string][]string, source, target HandoffEndpoint) (string, string, error)
 
 type handoffWireEngine struct {
-	store            *sidecarStore
-	lineageTTL       time.Duration
-	cbMu             sync.RWMutex
-	dispatchCB       HandoffDispatchCallback
-	riskAssess       HandoffRiskAssessor
-	lockChecker      EnterpriseAutoReviewLockChecker
-	zonePauseChecker handoffZonePauseChecker
-	publisher        EventPublisher
-	logger           *slog.Logger
-	now              func() time.Time
+	store                   *sidecarStore
+	lineageTTL              time.Duration
+	cbMu                    sync.RWMutex
+	dispatchCB              HandoffDispatchCallback
+	riskAssess              HandoffRiskAssessor
+	lockChecker             EnterpriseAutoReviewLockChecker
+	zonePauseChecker        handoffZonePauseChecker
+	activeZonesResolver     handoffActiveZonesResolver
+	zoneAttributionValidate handoffZoneAttributionValidator
+	publisher               EventPublisher
+	logger                  *slog.Logger
+	now                     func() time.Time
 }
 
 func newHandoffWireEngine(
@@ -91,6 +95,30 @@ func (e *handoffWireEngine) getZonePauseChecker() handoffZonePauseChecker {
 	e.cbMu.RLock()
 	defer e.cbMu.RUnlock()
 	return e.zonePauseChecker
+}
+
+func (e *handoffWireEngine) SetActiveZonesResolver(fn handoffActiveZonesResolver) {
+	e.cbMu.Lock()
+	e.activeZonesResolver = fn
+	e.cbMu.Unlock()
+}
+
+func (e *handoffWireEngine) getActiveZonesResolver() handoffActiveZonesResolver {
+	e.cbMu.RLock()
+	defer e.cbMu.RUnlock()
+	return e.activeZonesResolver
+}
+
+func (e *handoffWireEngine) SetZoneAttributionValidator(fn handoffZoneAttributionValidator) {
+	e.cbMu.Lock()
+	e.zoneAttributionValidate = fn
+	e.cbMu.Unlock()
+}
+
+func (e *handoffWireEngine) getZoneAttributionValidator() handoffZoneAttributionValidator {
+	e.cbMu.RLock()
+	defer e.cbMu.RUnlock()
+	return e.zoneAttributionValidate
 }
 
 func validateHandoffPrompt(raw string) (string, error) {
@@ -964,19 +992,37 @@ func (e *handoffWireEngine) TriggerHandoffEvents(ctx context.Context, events []H
 					continue
 				}
 
+				// Attribute this run deterministically to the active Project Context Zones
+				// currently owned by w.AccountID covering source/target endpoints so later
+				// mutations to unrelated or overlapping zones cannot cancel this run.
+				var (
+					mountedZoneIDs     []string
+					mountedZoneMembers map[string][]string
+				)
+				if resolver := e.getActiveZonesResolver(); resolver != nil {
+					zIDs, zMembers, zErr := resolver(tenantID, w.AccountID, w.Source, w.Target)
+					if zErr != nil {
+						return zErr
+					}
+					mountedZoneIDs = zIDs
+					mountedZoneMembers = zMembers
+				}
+
 				// Persist unclaimed queued run so a concurrent Cut-to-Cancel during
 				// unlocked risk evaluation cancels it deterministically with 0 dispatches.
 				run := persistedHandoffRun{
-					OperationID:    opID,
-					SourceEventID:  event.SourceEventID,
-					Status:         HandoffRunStatusQueued,
-					ChainID:        lineage.ChainID,
-					HopCount:       nextHop,
-					VisitedNodeIDs: visited,
-					PromptRendered: SanitizeMultiline(w.HandoffPromptTemplate, MaxHandoffPromptRunes),
-					Message:        "Queued for risk evaluation and handoff dispatch",
-					CreatedAt:      now,
-					UpdatedAt:      now,
+					OperationID:        opID,
+					SourceEventID:      event.SourceEventID,
+					Status:             HandoffRunStatusQueued,
+					ChainID:            lineage.ChainID,
+					HopCount:           nextHop,
+					VisitedNodeIDs:     visited,
+					MountedZoneIDs:     mountedZoneIDs,
+					MountedZoneMembers: mountedZoneMembers,
+					PromptRendered:     SanitizeMultiline(w.HandoffPromptTemplate, MaxHandoffPromptRunes),
+					Message:            "Queued for risk evaluation and handoff dispatch",
+					CreatedAt:          now,
+					UpdatedAt:          now,
 				}
 				rec := run.toReceipt()
 				w.Runs = trimPersistedHandoffRuns(append(w.Runs, run), MaxTerminalHandoffRunsRetained)
@@ -1108,6 +1154,35 @@ func (e *handoffWireEngine) TriggerHandoffEvents(ctx context.Context, events []H
 					finalReceipts = append(finalReceipts, rec)
 					publishedAny = true
 					return nil
+				}
+			}
+			if len(r.MountedZoneIDs) > 0 {
+				if validator := e.getZoneAttributionValidator(); validator != nil {
+					invalidZoneID, reasonCode, valErr := validator(tenantID, w.AccountID, r.MountedZoneIDs, r.MountedZoneMembers, w.Source, w.Target)
+					if valErr != nil {
+						return valErr
+					}
+					if invalidZoneID != "" {
+						runMsg, _ := zoneCancelMessages(invalidZoneID, reasonCode, 0)
+						r.Status = HandoffRunStatusCancelled
+						r.ReasonCode = reasonCode
+						r.Message = SanitizeSingleLine(runMsg, MaxSummaryRunes)
+						r.CancelledAt = &now
+						r.UpdatedAt = now
+						r.ClaimToken = ""
+						r.ClaimOwner = ""
+						r.ClaimExpiresAt = nil
+						rec := r.toReceipt()
+						w.LastRunReceipt = &rec
+						w.UpdatedAt = now
+						w.Runs = trimPersistedHandoffRuns(w.Runs, MaxTerminalHandoffRunsRetained)
+						if writeErr := e.store.writeHandoffStateUnlocked(tenantID, state); writeErr != nil {
+							return writeErr
+						}
+						finalReceipts = append(finalReceipts, rec)
+						publishedAny = true
+						return nil
+					}
 				}
 			}
 
@@ -1341,6 +1416,40 @@ func (e *handoffWireEngine) ApproveRun(
 			// proceed
 		default:
 			return ErrHandoffRunNotAwaitingReview
+		}
+
+		// Fail-closed revalidation of mounted zone attribution before approval dispatch.
+		if len(r.MountedZoneIDs) > 0 {
+			if validator := e.getZoneAttributionValidator(); validator != nil {
+				invalidZoneID, reasonCode, valErr := validator(scope.TenantID, scope.AccountID, r.MountedZoneIDs, r.MountedZoneMembers, w.Source, w.Target)
+				if valErr != nil {
+					return valErr
+				}
+				if invalidZoneID != "" {
+					if reasonCode == "zone_paused" {
+						return fmt.Errorf("%w: project zone %s is paused", ErrZonePaused, invalidZoneID)
+					}
+					runMsg, _ := zoneCancelMessages(invalidZoneID, reasonCode, 0)
+					r.Status = HandoffRunStatusCancelled
+					r.ReasonCode = reasonCode
+					r.Message = SanitizeSingleLine(runMsg, MaxSummaryRunes)
+					r.CancelledAt = &now
+					r.UpdatedAt = now
+					r.ClaimToken = ""
+					r.ClaimOwner = ""
+					r.ClaimExpiresAt = nil
+					rec := r.toReceipt()
+					w.LastRunReceipt = &rec
+					w.UpdatedAt = now
+					w.Runs = trimPersistedHandoffRuns(w.Runs, MaxTerminalHandoffRunsRetained)
+					if writeErr := e.store.writeHandoffStateUnlocked(scope.TenantID, state); writeErr != nil {
+						return writeErr
+					}
+					returnedErr = ErrWireCut
+					shouldPublish = true
+					return nil
+				}
+			}
 		}
 
 		// Re-check runtime cycle & hop cap in case maxHops was tightened while pending.
@@ -2147,10 +2256,11 @@ func (e *handoffWireEngine) CancelPendingForZone(
 	return e.CancelPendingForZoneWithReason(ctx, scope, zoneID, "zone_paused", roomIDs, agentIDs, refreshLiveRunning)
 }
 
-// CancelPendingForZoneWithReason transitions all pending queued and
-// awaiting_approval handoff runs on wires owned by scope.AccountID touching
-// the zone members to cancelled with the given reasonCode while leaving
-// currently running executions untouched and truthfully counted.
+// CancelPendingForZoneWithReason transitions pending queued and
+// awaiting_approval handoff runs attributed to zoneID (via MountedZoneIDs) on
+// wires owned by scope.AccountID to cancelled with the given reasonCode while
+// leaving unrelated zones' runs and currently running executions untouched.
+// A blank zoneID fails closed as a no-op.
 func (e *handoffWireEngine) CancelPendingForZoneWithReason(
 	ctx context.Context,
 	scope Scope,
@@ -2159,12 +2269,17 @@ func (e *handoffWireEngine) CancelPendingForZoneWithReason(
 	roomIDs, agentIDs []string,
 	refreshLiveRunning func(ctx context.Context, target HandoffEndpoint) (int, error),
 ) (matchedWires int, cancelledPending int, untouchedRunning int, err error) {
-	if e == nil || e.store == nil || (len(roomIDs) == 0 && len(agentIDs) == 0) {
+	zoneID = strings.TrimSpace(zoneID)
+	if e == nil || e.store == nil || zoneID == "" {
 		return 0, 0, 0, nil
 	}
 	reasonCode = strings.TrimSpace(reasonCode)
 	if reasonCode == "" {
 		reasonCode = "zone_paused"
+	}
+	memberScoped := reasonCode == "zone_member_removed"
+	if memberScoped && len(roomIDs) == 0 && len(agentIDs) == 0 {
+		return 0, 0, 0, nil
 	}
 	mutated := false
 	err = e.store.withWireLock(scope.TenantID, func() error {
@@ -2174,19 +2289,26 @@ func (e *handoffWireEngine) CancelPendingForZoneWithReason(
 		}
 		now := e.now().UTC()
 		countedTargets := make(map[string]struct{})
+		runMsg, _ := zoneCancelMessages(zoneID, reasonCode, 0)
 		for i := range state.Wires {
 			w := &state.Wires[i]
-			if w.AccountID != scope.AccountID || !w.Enabled || !wireTouchesZone(*w, roomIDs, agentIDs) {
+			if w.AccountID != scope.AccountID || !w.Enabled {
 				continue
 			}
-			matchedWires++
+			touches := wireTouchesZone(*w, roomIDs, agentIDs)
+			if touches {
+				matchedWires++
+			}
+			if memberScoped && !touches {
+				continue
+			}
 			wireCancelled := 0
 			var lastOpID, lastChainID string
 			var lastHop int
-			runMsg, _ := zoneCancelMessages(zoneID, reasonCode, 0)
 			for j := range w.Runs {
 				r := &w.Runs[j]
-				if r.Status == HandoffRunStatusQueued || r.Status == HandoffRunStatusAwaitingApproval {
+				if (r.Status == HandoffRunStatusQueued || r.Status == HandoffRunStatusAwaitingApproval) &&
+					containsString(r.MountedZoneIDs, zoneID) {
 					r.Status = HandoffRunStatusCancelled
 					r.ReasonCode = reasonCode
 					r.Message = SanitizeSingleLine(runMsg, MaxSummaryRunes)
@@ -2218,7 +2340,7 @@ func (e *handoffWireEngine) CancelPendingForZoneWithReason(
 				w.Runs = trimPersistedHandoffRuns(w.Runs, MaxTerminalHandoffRunsRetained)
 				mutated = true
 			}
-			if refreshLiveRunning != nil {
+			if touches && refreshLiveRunning != nil {
 				targetKey := w.Target.CanonicalNodeID()
 				if _, seen := countedTargets[targetKey]; !seen {
 					countedTargets[targetKey] = struct{}{}
