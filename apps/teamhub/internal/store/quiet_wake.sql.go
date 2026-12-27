@@ -335,36 +335,69 @@ func (q *Queries) GetPendingWakeRoom(ctx context.Context, id string) (GetPending
 }
 
 const getRoomLastConversationAt = `-- name: GetRoomLastConversationAt :one
-SELECT coalesce(max(m.created_at), '-infinity'::timestamptz)::timestamptz
-FROM messages m
-JOIN actors author ON author.id=m.author_actor_id
-WHERE m.room_id=$1::text AND m.message_kind='conversation'
-  AND (author.kind='human' OR NOT EXISTS (
-    SELECT 1 FROM agent_local_run_inputs relation
-    JOIN agent_runtime_inputs input
-      ON input.context_key=relation.context_key AND input.input_id=relation.input_id
-    JOIN proactive_pending_wakes wake
-      ON wake.room_id=m.room_id AND wake.agent_actor_id=m.author_actor_id
-     AND wake.delivered_at IS NOT NULL AND wake.message_id IS NOT NULL
-     AND (input.source_message_id=wake.message_id
-          OR jsonb_typeof(input.payload->'invocationMessageIds')='array'
-             AND input.payload->'invocationMessageIds' @> to_jsonb(wake.message_id))
-    WHERE relation.run_id=m.local_run_id AND relation.relation='initial'
-      AND NOT EXISTS (
-        SELECT 1 FROM agent_local_run_inputs human_relation
-        JOIN agent_runtime_inputs human_input
-          ON human_input.context_key=human_relation.context_key
-         AND human_input.input_id=human_relation.input_id
-        JOIN messages human_message ON human_message.room_id=m.room_id
-         AND (human_input.source_message_id=human_message.id
-              OR jsonb_typeof(human_input.payload->'invocationMessageIds')='array'
-                 AND human_input.payload->'invocationMessageIds' @> to_jsonb(human_message.id))
-        JOIN actors human_author ON human_author.id=human_message.author_actor_id
-        WHERE human_relation.run_id=m.local_run_id
-          AND human_relation.created_at <= m.created_at
-          AND human_message.message_kind='conversation' AND human_author.kind='human'
-      )
-  ))
+WITH delivered_wakes AS MATERIALIZED (
+  SELECT wake.agent_actor_id,
+         jsonb_object_agg(wake.message_id, true) AS wake_message_map
+  FROM proactive_pending_wakes wake
+  WHERE wake.room_id=$1::text
+    AND wake.delivered_at IS NOT NULL
+    AND wake.message_id IS NOT NULL
+  GROUP BY wake.agent_actor_id
+)
+SELECT coalesce((
+  SELECT m.created_at
+  FROM messages m
+  JOIN actors author ON author.id=m.author_actor_id
+  WHERE m.room_id=$1::text AND m.message_kind='conversation'
+    AND (author.kind='human' OR m.local_run_id IS NULL OR NOT EXISTS (
+      SELECT 1 FROM delivered_wakes wake
+      JOIN agent_local_run_inputs relation
+        ON relation.run_id=m.local_run_id AND relation.relation='initial'
+      JOIN agent_runtime_inputs input
+        ON input.context_key=relation.context_key AND input.input_id=relation.input_id
+      CROSS JOIN LATERAL (
+        SELECT input.source_message_id AS message_id
+        WHERE input.source_message_id IS NOT NULL
+        UNION ALL
+        SELECT elem #>> '{}' AS message_id
+        FROM jsonb_array_elements(
+          CASE WHEN jsonb_typeof(input.payload->'invocationMessageIds')='array'
+               THEN input.payload->'invocationMessageIds'
+               ELSE '[]'::jsonb END
+        ) AS elem
+        WHERE jsonb_typeof(elem)='string'
+      ) AS input_msg_ref
+      WHERE wake.agent_actor_id=m.author_actor_id
+        AND jsonb_exists(wake.wake_message_map, input_msg_ref.message_id)
+        AND NOT EXISTS (
+          SELECT 1 FROM agent_local_run_inputs human_relation
+          JOIN agent_runtime_inputs human_input
+            ON human_input.context_key=human_relation.context_key
+           AND human_input.input_id=human_relation.input_id
+          CROSS JOIN LATERAL (
+            SELECT human_input.source_message_id AS message_id
+            WHERE human_input.source_message_id IS NOT NULL
+            UNION ALL
+            SELECT elem #>> '{}' AS message_id
+            FROM jsonb_array_elements(
+              CASE WHEN jsonb_typeof(human_input.payload->'invocationMessageIds')='array'
+                   THEN human_input.payload->'invocationMessageIds'
+                   ELSE '[]'::jsonb END
+            ) AS elem
+            WHERE jsonb_typeof(elem)='string'
+          ) AS human_msg_ref
+          JOIN messages human_message
+            ON human_message.id=human_msg_ref.message_id
+           AND human_message.room_id=m.room_id
+          JOIN actors human_author ON human_author.id=human_message.author_actor_id
+          WHERE human_relation.run_id=m.local_run_id
+            AND human_relation.created_at <= m.created_at
+            AND human_message.message_kind='conversation' AND human_author.kind='human'
+        )
+    ))
+  ORDER BY m.created_at DESC, m.id DESC
+  LIMIT 1
+), '-infinity'::timestamptz)::timestamptz
 `
 
 // Only answers from a Run started by a delivered wake are excluded. Ordinary
