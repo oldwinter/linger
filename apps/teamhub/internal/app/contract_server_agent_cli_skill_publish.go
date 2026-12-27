@@ -55,8 +55,17 @@ func skillPublishConfirmationResponse(
 // when no confirmation room is available and never writes to skills or bindings
 // until the Sponsor approves the card.
 func (a *App) publishAgentSkillPackage(c *gin.Context) {
-	auth, ok := a.authorizeAgentActionDetails(c, "publish_agent_skill_package")
+	p, ok := a.authorizeAgentAction(c, "publish_agent_skill_package")
 	if !ok {
+		return
+	}
+	auth := agentActionAuthorization(c, p)
+	if auth.ExternalAttribution.ExternalNonOwner {
+		a.writeError(c, http.StatusForbidden, "FORBIDDEN", "Skill publish or install is forbidden in an external non-Owner context")
+		return
+	}
+	if p.AgentType != "general" && p.AgentType != "anotherme" {
+		a.writeError(c, http.StatusForbidden, "FORBIDDEN", "Agent type cannot publish Skill packages")
 		return
 	}
 	ctx := c.Request.Context()
