@@ -1,0 +1,16 @@
+Chaos QA Round 7 - Track 1 (home-m3 macOS ARM64) Sanitized Evidence
+Tested commit: c1e54ffaa3d51101ffaaf0b8ce69c7ff6c976808
+Date: 2026-12-27
+
+a48f4c87ed1e0a6157a2e2da41090f98464778daecf2054ffbe9d9568312ee75  bug-activity-summary-nonstring-crash.png
+f17376fd6443dbdd43b9c5182b8271bc106f33e1af8fc2a130cb492b5f122a79  bug-app-grants-null-crash.png
+bfdb6f6ba7668e5ccb7b50fc2e3bb22e21b0e12a143424ca7d7acbc6f222cf27  bug-artifact-diff-390-toolbar-overlap.png
+d10656ec60c78fc6df67be9ab98f1c03ca3e016a9dfc7c5bf3473244fefcf439  bug-artifact-diff-mixed-null-error.png
+cb7ab48eb8be0909453397733bbf16e91c4dcb7c432f3a2bdca250492869f9f7  bug-artifact-diff-sidebar-toolbar-overlap.png
+2a88f324005d807fe91be090d6b3f4eca1938402a3977f887a88483c0892079d  bug-artifact-diff-versions-null-crash.png
+ac61672386ab7e2aca9dea63c69d99235a513f6c32d49f5375757179d3eb3f75  bug-cua-blocked-apps-null-crash.png
+2a075db4af9a6de734ff7e83e125f24fac1530613ab0168d6b72558f6f30dffc  bug-ops-canvas-mounted-slots-null-crash.png
+bbbe9d82fe2f5821de6c27c15a32b1ade4a5d3d76e435361cd73a4eb1d2c3e71  healthy-ops-canvas-1280-light-en.png
+54314babdd1a6ecdf48e77ac8eb40a95ae91a3a6f9a051cb73f536f4cb55a645  healthy-ops-canvas-390-dark-zh.png
+dac65c85b80830336a8f127b1852787e01f6e3ef8c45b3331317933d10031e31  healthy-room-chat-390-dark-zh.png
+74b08ebd64c75136d0a2e7b92157ab1c85c6b9450426b55bae38d835a436f405  healthy-routines-1440-light-zh.png
