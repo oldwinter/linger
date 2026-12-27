@@ -8075,6 +8075,22 @@ export const runnerGatewayEnvelopeSchema = {
             language: {
               $ref: "#/$defs/LocalSpeechLanguage",
             },
+            spoken_languages: {
+              type: "array",
+              maxItems: 8,
+              items: {
+                $ref: "#/$defs/LocalSpeechLanguage",
+              },
+            },
+            custom_vocabulary: {
+              type: "array",
+              maxItems: 200,
+              items: {
+                type: "string",
+                minLength: 1,
+                maxLength: 64,
+              },
+            },
             use_gpu: {
               type: "boolean",
             },

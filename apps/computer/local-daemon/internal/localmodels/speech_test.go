@@ -1588,3 +1588,81 @@ func TestSpeechLibraryPrunesAndClearsDownloadTrackerAcrossRedownload(t *testing.
 		t.Fatal("expected SpeechActionLoad to clear downloadTracker entry")
 	}
 }
+
+func TestSpeechPostTranscriptionVocabularyPromptAndSpokenLanguages(t *testing.T) {
+	t.Parallel()
+
+	keyFile := filepath.Join(t.TempDir(), "sidecar.key")
+	if err := os.WriteFile(keyFile, []byte("secret-loopback-token\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var gotModel, gotLang, gotHints, gotPrompt string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/audio/transcriptions" {
+			http.NotFound(w, r)
+			return
+		}
+		if err := r.ParseMultipartForm(1 << 20); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		gotModel = r.FormValue("model")
+		gotLang = r.FormValue("language")
+		gotHints = r.FormValue("language_hints")
+		gotPrompt = r.FormValue("prompt")
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"text":"oMLX and LingerX","language":"zh","model":"whisper-large-v3-turbo","requested_device":"gpu","effective_device":"metal"}`))
+	}))
+	defer server.Close()
+
+	lib := NewSpeech(SpeechOptions{HTTPClient: server.Client()})
+	defer lib.Close()
+
+	wav := []byte("RIFF\x24\x00\x00\x00WAVEfmt ")
+
+	// 1. Whisper receives bounded prompt and multi-language hints with language=auto.
+	if _, err := lib.postTranscription(context.Background(), server.URL, keyFile, wav, SpeechTranscribeRequest{
+		ModelID:          "whisper-large-v3-turbo",
+		SpokenLanguages:  []string{"zh", "en"},
+		CustomVocabulary: []string{"oMLX", "LingerX", "Noise_XK"},
+	}); err != nil {
+		t.Fatalf("whisper postTranscription: %v", err)
+	}
+	mu.Lock()
+	if gotModel != "whisper-large-v3-turbo" || gotLang != "auto" || gotHints != "zh,en" || gotPrompt != "oMLX, LingerX, Noise_XK" {
+		t.Fatalf("unexpected whisper multipart fields: model=%q lang=%q hints=%q prompt=%q", gotModel, gotLang, gotHints, gotPrompt)
+	}
+	mu.Unlock()
+
+	// 2. Single spoken language passes exact language directly.
+	if _, err := lib.postTranscription(context.Background(), server.URL, keyFile, wav, SpeechTranscribeRequest{
+		ModelID:          "qwen3-asr-0.6b",
+		SpokenLanguages:  []string{"ja"},
+		CustomVocabulary: []string{"oMLX"},
+	}); err != nil {
+		t.Fatalf("qwen3 postTranscription: %v", err)
+	}
+	mu.Lock()
+	if gotLang != "ja" || gotHints != "" || gotPrompt != "oMLX" {
+		t.Fatalf("unexpected qwen3 multipart fields: lang=%q hints=%q prompt=%q", gotLang, gotHints, gotPrompt)
+	}
+	mu.Unlock()
+
+	// 3. SenseVoice gracefully omits prompt as a no-op without error.
+	if _, err := lib.postTranscription(context.Background(), server.URL, keyFile, wav, SpeechTranscribeRequest{
+		ModelID:          "sensevoice-small",
+		SpokenLanguages:  []string{"zh", "en"},
+		CustomVocabulary: []string{"oMLX", "LingerX"},
+	}); err != nil {
+		t.Fatalf("sensevoice postTranscription: %v", err)
+	}
+	mu.Lock()
+	if gotPrompt != "" || gotLang != "auto" {
+		t.Fatalf("sensevoice should omit prompt gracefully, got lang=%q prompt=%q", gotLang, gotPrompt)
+	}
+	mu.Unlock()
+}

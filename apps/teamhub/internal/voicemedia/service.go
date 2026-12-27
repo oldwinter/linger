@@ -118,7 +118,17 @@ func (s *Service) resolveArchiveRecoveryForSpeech(ctx context.Context, speechCfg
 	if err != nil || !ready {
 		return nil, defaultRecoveryBlockOptions, s.archiveRecoveryConcurrency, false, err
 	}
-	return s.archiveASR, defaultRecoveryBlockOptions, s.archiveRecoveryConcurrency, true, nil
+	asr := s.archiveASR
+	if keyed, ok := asr.(*voicetranscription.KeyedSonioxTranscriber); ok {
+		hints := speechCfg.SpokenLanguages
+		if len(hints) == 0 && speechCfg.Language != "" && speechCfg.Language != "auto" {
+			hints = []string{speechCfg.Language}
+		}
+		if len(hints) > 0 || len(speechCfg.CustomVocabulary) > 0 {
+			asr = keyed.WithSpeechOptions(hints, speechCfg.CustomVocabulary)
+		}
+	}
+	return asr, defaultRecoveryBlockOptions, s.archiveRecoveryConcurrency, true, nil
 }
 
 func (s *Service) SetArchiveRecoveryConcurrency(limit int) {

@@ -4221,6 +4221,8 @@ export interface components {
       computer_id: components["schemas"]["Id"];
       model_id?: components["schemas"]["LocalSpeechModelId"];
       language?: components["schemas"]["LocalSpeechLanguage"];
+      spoken_languages?: components["schemas"]["LocalSpeechLanguage"][];
+      custom_vocabulary?: string[];
       use_gpu?: boolean;
       keep_loaded_seconds?: number;
       audio_wav_base64: string;

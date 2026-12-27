@@ -76,6 +76,8 @@ export default defineAgent({
         mode: dictation ? "chat_dictation" : "hardware_control",
         modelId: speech.modelId,
         language: speech.language,
+        spokenLanguages: speech.spokenLanguages,
+        customVocabulary: speech.customVocabulary,
         useGpu: speech.useGpu,
         keepLoadedSeconds: speech.keepLoadedSeconds,
         turnEndMs: config.localAsrTurnEndMs,
@@ -89,14 +91,16 @@ export default defineAgent({
     } else {
       if (!config.sonioxApiKey)
         throw new Error("Voice transcription requires SONIOX_API_KEY");
-      const languageHints =
-        speech?.language && speech.language !== "auto"
+      const languageHints = speech?.spokenLanguages?.length
+        ? [...speech.spokenLanguages]
+        : speech?.language && speech.language !== "auto"
           ? [speech.language]
           : sonioxLanguageHints;
       asr = new SonioxASRProvider({
         apiKey: config.sonioxApiKey,
         model: sonioxRealtimeModel,
         languageHints,
+        customVocabulary: speech?.customVocabulary,
         diarization,
         dictation,
         proxy: config.providerProxy,

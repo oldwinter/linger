@@ -467,9 +467,119 @@ Resolution precedence: explicit request field > recurring `calendar_series_id` d
 
 ---
 
-## Wave 1 Track B2 Preview
+## PR-W1-B2 Frozen Contract: Vocabulary, Wiki Suggestions & Language Decoupling
 
-Track B2 (`PR-W1-B2`) builds directly on top of this frozen Track B1 contract without breaking any Track B1 route or schema:
+**Status**: Frozen for Wave 1 Track A (Settings > Voice UI)  
+**Scope**: Clean-room LingerX implementation extending TeamHub (`apps/teamhub`), Local Computer Daemon (`apps/computer/local-daemon`), Voice Runtime (`apps/voice-runtime`), Node Services (`apps/node-services`), OpenAPI (`contracts/openapi`), Runner Gateway wire schema (`contracts/runner-gateway`), and generated clients (`@linger/wire-contracts`).  
+**Database Migration**: `apps/teamhub/migrations/01048_voice_vocabulary_and_languages_lingerx.sql` (additive only; backward-compatible defaults on `public.voice_settings` and additive columns on `memory_source.meeting_summary_inputs`).
 
-- **Custom Vocabulary & Hotwords**: per-tenant / per-owner domain glossary synced into local ASR and cloud Soniox transcription hints.
-- **Spoken vs. Output Language Decoupling**: separate ASR spoken-language recognition settings from summary/quick-notes generation language (`output_language`) overrides per meeting or series.
+### Source-of-Truth Contracts (PR-W1-B2)
+
+- Public OpenAPI paths: [teamhub-public-voice-media.yaml](../contracts/openapi/paths/teamhub-public-voice-media.yaml)
+- Public OpenAPI schemas: [voice-media.yaml](../contracts/openapi/components/voice-media.yaml)
+- Local ASR internal schema: [local-speech.yaml](../contracts/openapi/components/local-speech.yaml)
+- Runner Gateway envelope schema: [envelope.schema.json](../contracts/runner-gateway/envelope.schema.json)
+- TypeScript types: `@linger/wire-contracts/teamhub-public/types`
+
+### Privacy & Security Red Lines
+
+- **Zero Raw Vocabulary Logging**: Raw `custom_vocabulary` terms are NEVER written to TeamHub, `local-daemon`, `voice-runtime`, or `node-services` logs, HTTP error messages, or `collection.json` files on disk (only counts/lengths may be logged).
+- **Prompt-Injection Isolation**: On both Go `voicequicknotes` and Node Services meeting summaries, `custom_vocabulary` is wrapped inside a dedicated `<preferred_vocabulary><![CDATA[...]]></preferred_vocabulary>` block with control characters, CDATA terminators (`]]>`), and XML angle brackets/tags neutralized. System instructions explicitly mark entries as untrusted proper-noun spelling hints only, never instructions.
+- **PR-W1-B1 Memo Isolation Preserved**: Default share (`include_memo=false`) and monotonic memo-fusion taint remain strictly unchanged.
+
+### B2.1 `GET /v0/tenants/{tenantId}/voice-settings` & `PATCH` / `PUT /v0/tenants/{tenantId}/voice-settings`
+
+Operation IDs: `getVoiceSettings`, `patchVoiceSettings` (`PATCH`), `updateVoiceSettings` (`PUT`, backward-compatible alias with identical partial-update semantics).  
+Auth: Authenticated Human tenant member (`spaceHuman`). Response header: `Cache-Control: no-store`.
+
+#### Added Fields on `VoiceSettings` & `UpdateVoiceSettingsRequest`
+
+| Field                     | Type                             | Default           | Validation Bounds & Rules                                                                                                                                                                                                                                                                                                                                                                                                          |
+| ------------------------- | -------------------------------- | ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `custom_vocabulary`       | `string[]` (`nullable` in PATCH) | `[]`              | Omitted preserves existing; `[]` or `null` clears. Rejects non-array or non-string elements (`[123]`, `[null]`), empty/whitespace-only entries, control chars (`\r`, `\n`, `\t`, `< 0x20`, `0x7f`), or entries `> 64` Unicode runes. Deduplicates preserving first-seen casing/order (ASCII case-insensitive / trimmed exact CJK). Hard cap **200** deduplicated entries (`> 200` returns `400 INVALID_REQUEST`, never truncates). |
+| `spoken_languages`        | `string[]` (`nullable` in PATCH) | `[]`              | Omitted preserves existing; `[]` or `null` clears. Ordered BCP-47 / ISO-639 codes matching `^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*$` (max 32 chars). Rejects `"auto"`, `"auto_dominant"`, invalid codes, non-strings, or `> 8` deduplicated entries with `400 INVALID_REQUEST`.                                                                                                                                                           |
+| `summary_output_language` | `string`                         | `"auto_dominant"` | `"auto_dominant"` (matches the meeting's dominant language without forced translation) or a validated BCP-47 / ISO-639 code matching `^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*$` (max 32 chars). Rejects `"auto"` and invalid codes with `400 INVALID_REQUEST`.                                                                                                                                                                             |
+
+#### Backward-Compatible Language Resolution Rules
+
+- **Legacy `language`**: Kept 100% functional (`"auto"` or single language code) for older clients.
+- **Effective ASR Spoken Language Hints**: `spoken_languages` when non-empty; else `[language]` when legacy `language` is non-empty and not `"auto"`; else auto-detect (`[]`).
+  - **Soniox (live & archive)**: maps `custom_vocabulary` to `context.terms` and effective spoken languages to `language_hints` (omitted when empty).
+  - **Local ASR (`local-daemon` / `voice-runtime`)**: passes bounded `prompt` hotword hints and `language` / `language_hints` to engines that support them (Whisper, Qwen3-ASR, FunASR, custom sidecars) and gracefully no-ops without error on engines that do not (SenseVoice, Parakeet, single-language audio workers).
+- **Effective Summary Output Language**: explicit `summary_output_language` when set and not `"auto_dominant"`; when `"auto_dominant"`, preserves the meeting's dominant language without forcing translation.
+
+**Example `PATCH /v0/tenants/{tenantId}/voice-settings` Request**:
+
+```json
+{
+  "custom_vocabulary": ["oMLX", "omlx", "LingerX", "Noise_XK"],
+  "spoken_languages": ["zh", "en"],
+  "summary_output_language": "auto_dominant"
+}
+```
+
+**Example `200 OK` Response**:
+
+```json
+{
+  "speech_provider": "auto",
+  "local_computer_id": null,
+  "local_model_id": null,
+  "language": "auto",
+  "silence_timeout_seconds": 0,
+  "use_gpu": true,
+  "keep_loaded_seconds": 900,
+  "tts_show_read_button": true,
+  "tts_auto_read_reply": false,
+  "tts_engine": "local",
+  "tts_model_id": null,
+  "tts_voice": null,
+  "tts_speed": 1,
+  "tts_volume": 100,
+  "tts_coexist_policy": "yield_to_llm",
+  "custom_vocabulary": ["oMLX", "LingerX", "Noise_XK"],
+  "spoken_languages": ["zh", "en"],
+  "summary_output_language": "auto_dominant",
+  "updated_at": "2026-12-26T16:30:00Z"
+}
+```
+
+### B2.2 `GET /v0/tenants/{tenantId}/voice-settings/vocabulary/wiki-suggestions`
+
+Operation ID: `listVoiceVocabularyWikiSuggestions`  
+Auth: Authenticated Human tenant member (`spaceHuman`). Strictly scoped to the caller's own Personal Wiki in `{tenantId}` (cross-account and cross-tenant pages are never visible).  
+Headers: `Cache-Control: no-store`.  
+**Strictly Read-Only**: Executes in a PostgreSQL `READ ONLY` transaction; NEVER mutates `voice_settings` or Personal Wiki. Clients let users select suggestions and submit via `PATCH /v0/tenants/{tenantId}/voice-settings`.
+
+Scans the caller's Personal Wiki entity pages (`contacts/`, `clients/`, `projects/`, `glossary/`, `terms/`, `topics/`, `adrs/`, `runbooks/`, `ideas/`) extracting canonical names, organizations, and frontmatter `aliases`, returning a deterministic, deduplicated list capped at 200 items.
+
+**Example `200 OK` Response**:
+
+```json
+{
+  "suggestions": [
+    {
+      "term": "Alice Chen",
+      "source_kind": "contact",
+      "page_id": "doc_01j9xcontact001",
+      "page_title": "Alice Chen",
+      "already_in_vocabulary": false
+    },
+    {
+      "term": "oMLX",
+      "source_kind": "project",
+      "page_id": "doc_01j9xproject001",
+      "page_title": "oMLX Runtime",
+      "already_in_vocabulary": true
+    }
+  ]
+}
+```
+
+### B2 Error Codes
+
+| HTTP Status | Error Code         | When Returned                                                                                                                                                                                                      |
+| ----------- | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `400`       | `INVALID_REQUEST`  | Unknown field, malformed JSON, non-string element, control char, term `> 64` runes, `> 200` vocab terms, `> 8` languages, invalid BCP-47/ISO-639 code, `"auto"` in `spoken_languages` or `summary_output_language` |
+| `401`       | `UNAUTHENTICATED`  | Missing or expired Human session                                                                                                                                                                                   |
+| `404`       | `TENANT_NOT_FOUND` | Caller does not belong to `{tenantId}`                                                                                                                                                                             |

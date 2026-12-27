@@ -150,6 +150,22 @@ describe("Soniox streaming", () => {
         languageHints: ["zh", "en"],
       }).language_hints,
     ).toEqual(["zh", "en"]);
+    expect(
+      sonioxRealtimeSessionConfig({
+        model: "stt-rt-v6",
+        languageHints: ["zh", "en"],
+        customVocabulary: ["oMLX", "LingerX", "Noise_XK"],
+      }),
+    ).toMatchObject({
+      language_hints: ["zh", "en"],
+      context: { terms: ["oMLX", "LingerX", "Noise_XK"] },
+    });
+    expect(
+      sonioxRealtimeSessionConfig({
+        model: "stt-rt-v6",
+        customVocabulary: [],
+      }),
+    ).not.toHaveProperty("context");
   });
 
   it("sends session config then PCM and finalizes on endpoint", async () => {

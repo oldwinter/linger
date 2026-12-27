@@ -49,6 +49,8 @@ export interface VoiceSpeechDispatchMetadata {
   readonly computerId?: string;
   readonly modelId?: string;
   readonly language?: string;
+  readonly spokenLanguages?: readonly string[];
+  readonly customVocabulary?: readonly string[];
   readonly useGpu?: boolean;
   readonly keepLoadedSeconds?: number;
   readonly tenantId?: string;
@@ -57,6 +59,58 @@ export interface VoiceSpeechDispatchMetadata {
   readonly meetingCoachScopeKey?: string;
   readonly meetingCoachOwnerAccountId?: string;
   readonly tts?: VoiceTtsDispatchMetadata;
+}
+
+const STRICT_SPOKEN_LANGUAGE_PATTERN = /^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*$/u;
+
+function optionalSpokenLanguages(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of value) {
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim();
+    if (
+      !trimmed ||
+      trimmed.length > 32 ||
+      trimmed === "auto" ||
+      !STRICT_SPOKEN_LANGUAGE_PATTERN.test(trimmed)
+    ) {
+      continue;
+    }
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(trimmed);
+    if (out.length >= 8) break;
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function optionalCustomVocabulary(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of value) {
+    if (typeof item !== "string") continue;
+    let hasControl = false;
+    for (let i = 0; i < item.length; i += 1) {
+      const code = item.charCodeAt(i);
+      if (code < 0x20 || code === 0x7f) {
+        hasControl = true;
+        break;
+      }
+    }
+    if (hasControl) continue;
+    const trimmed = item.trim();
+    if (!trimmed || [...trimmed].length > 64) continue;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(trimmed);
+    if (out.length >= 200) break;
+  }
+  return out.length > 0 ? out : undefined;
 }
 
 export function voiceSpeechFromMetadata(
@@ -142,12 +196,16 @@ export function voiceSpeechFromMetadata(
   const meetingCoachOwnerAccountId = optionalString(
     record.meeting_coach_owner_account_id,
   );
+  const spokenLanguages = optionalSpokenLanguages(record.spoken_languages);
+  const customVocabulary = optionalCustomVocabulary(record.custom_vocabulary);
   return {
     provider: record.provider,
     ...(liveEngine ? { liveEngine } : {}),
     computerId: optionalString(record.computer_id),
     modelId: optionalString(record.model_id),
     language: optionalString(record.language),
+    ...(spokenLanguages ? { spokenLanguages } : {}),
+    ...(customVocabulary ? { customVocabulary } : {}),
     useGpu: typeof record.use_gpu === "boolean" ? record.use_gpu : undefined,
     keepLoadedSeconds,
     tenantId: optionalString(record.tenant_id),

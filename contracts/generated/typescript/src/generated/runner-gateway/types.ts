@@ -306,6 +306,58 @@ export type CapabilityLocalAsrTranscribeExecute = LocalSkillCommandIdentity & {
   kind: "local_asr_transcribe";
   model_id?: LocalSpeechModelId;
   language?: LocalSpeechLanguage;
+  /**
+   * @maxItems 8
+   */
+  spoken_languages?:
+    | []
+    | [LocalSpeechLanguage]
+    | [LocalSpeechLanguage, LocalSpeechLanguage]
+    | [LocalSpeechLanguage, LocalSpeechLanguage, LocalSpeechLanguage]
+    | [
+        LocalSpeechLanguage,
+        LocalSpeechLanguage,
+        LocalSpeechLanguage,
+        LocalSpeechLanguage,
+      ]
+    | [
+        LocalSpeechLanguage,
+        LocalSpeechLanguage,
+        LocalSpeechLanguage,
+        LocalSpeechLanguage,
+        LocalSpeechLanguage,
+      ]
+    | [
+        LocalSpeechLanguage,
+        LocalSpeechLanguage,
+        LocalSpeechLanguage,
+        LocalSpeechLanguage,
+        LocalSpeechLanguage,
+        LocalSpeechLanguage,
+      ]
+    | [
+        LocalSpeechLanguage,
+        LocalSpeechLanguage,
+        LocalSpeechLanguage,
+        LocalSpeechLanguage,
+        LocalSpeechLanguage,
+        LocalSpeechLanguage,
+        LocalSpeechLanguage,
+      ]
+    | [
+        LocalSpeechLanguage,
+        LocalSpeechLanguage,
+        LocalSpeechLanguage,
+        LocalSpeechLanguage,
+        LocalSpeechLanguage,
+        LocalSpeechLanguage,
+        LocalSpeechLanguage,
+        LocalSpeechLanguage,
+      ];
+  /**
+   * @maxItems 200
+   */
+  custom_vocabulary?: string[];
   use_gpu?: boolean;
   keep_loaded_seconds?: number;
   /**

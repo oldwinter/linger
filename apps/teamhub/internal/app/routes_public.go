@@ -502,6 +502,8 @@ func (a *App) publicRoutes() []contractRoute {
 		route(http.MethodGet, "/v0/tenants/:tenantId/voice-media-policy", nil, session, a.getVoiceMediaPolicy),
 		route(http.MethodGet, "/v0/tenants/:tenantId/voice-settings", nil, session, a.getVoiceSettings),
 		route(http.MethodPut, "/v0/tenants/:tenantId/voice-settings", nil, a.rejectJSONNUL(1<<20), session, a.updateVoiceSettings),
+		route(http.MethodPatch, "/v0/tenants/:tenantId/voice-settings", nil, a.rejectJSONNUL(1<<20), session, a.updateVoiceSettings),
+		route(http.MethodGet, "/v0/tenants/:tenantId/voice-settings/vocabulary/wiki-suggestions", nil, session, a.listVoiceVocabularyWikiSuggestions),
 		route(http.MethodGet, "/v0/tenants/:tenantId/voice-companion/briefing-context", nil, session, a.getVoiceCompanionBriefingContext),
 		route(http.MethodPost, "/v0/tenants/:tenantId/voice-companion/barge-in", nil, session, a.submitVoiceCompanionBargeIn),
 		route(http.MethodGet, "/v0/tenants/:tenantId/studio/snapshot", nil, session, a.getLiveStudioSnapshot),

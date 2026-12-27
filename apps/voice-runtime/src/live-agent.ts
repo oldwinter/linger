@@ -94,6 +94,8 @@ function isCohereAsrModel(modelId: string | undefined): boolean {
 export function buildCascadedLocalAsrOptions(input: {
   readonly modelId?: string;
   readonly language?: string;
+  readonly spokenLanguages?: readonly string[];
+  readonly customVocabulary?: readonly string[];
   readonly useGpu?: boolean;
   readonly keepLoadedSeconds?: number;
   readonly relay?: LocalASRRelayTarget;
@@ -103,6 +105,8 @@ export function buildCascadedLocalAsrOptions(input: {
     mode: "chat_dictation",
     modelId: input.modelId,
     language: input.language,
+    spokenLanguages: input.spokenLanguages,
+    customVocabulary: input.customVocabulary,
     useGpu: input.useGpu,
     keepLoadedSeconds: input.keepLoadedSeconds,
     segmentCloseMs: CASCADED_LOCAL_ASR_SEGMENT_CLOSE_MS,
@@ -209,6 +213,8 @@ export default defineAgent({
           buildCascadedLocalAsrOptions({
             modelId: speech.modelId,
             language: speech.language,
+            spokenLanguages: speech.spokenLanguages,
+            customVocabulary: speech.customVocabulary,
             useGpu: speech.useGpu,
             keepLoadedSeconds: speech.keepLoadedSeconds,
             relay: asrRelay,
@@ -219,14 +225,16 @@ export default defineAgent({
         if (!config.sonioxApiKey) {
           throw new Error("Cloud Cascaded Live ASR requires SONIOX_API_KEY");
         }
-        const languageHints =
-          speech.language && speech.language !== "auto"
+        const languageHints = speech.spokenLanguages?.length
+          ? [...speech.spokenLanguages]
+          : speech.language && speech.language !== "auto"
             ? [speech.language]
             : sonioxLanguageHints;
         asr = new SonioxASRProvider({
           apiKey: config.sonioxApiKey,
           model: sonioxRealtimeModel,
           languageHints,
+          customVocabulary: speech.customVocabulary,
           identifyLanguage: true,
           diarization: false,
           dictation: true,

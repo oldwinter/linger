@@ -2877,6 +2877,15 @@ func (p *AudioProvider) Transcribe(ctx context.Context, req localmodels.SpeechTr
 	}
 
 	lang := strings.TrimSpace(req.Language)
+	if len(req.SpokenLanguages) == 1 {
+		if single := strings.TrimSpace(req.SpokenLanguages[0]); single != "" && single != "auto" {
+			lang = single
+		}
+	} else if len(req.SpokenLanguages) > 1 {
+		// Multi-language spoken hints fall back to auto-detect on single-language
+		// local audio workers without failing the transcription request.
+		lang = "auto"
+	}
 	if lang == "" {
 		p.mu.Lock()
 		lang = p.cfg.SpeechLanguage

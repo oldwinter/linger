@@ -31,6 +31,7 @@ import { truncateUtf16 } from "../text-truncate.js";
 import {
   buildMeetingSummaryInstructionAddendum,
   renderFusedMeetingEvidencePayload,
+  resolveMeetingSummaryOutputLanguage,
   type MeetingSummaryPromptOptions,
 } from "./meeting-prompt-isolation.js";
 import type {
@@ -560,10 +561,23 @@ class Generation {
     });
   }
 
+  #effectiveOutputLanguage(): string | undefined {
+    if (
+      this.request.summaryOnly &&
+      this.request.meetingOptions?.summaryOutputLanguage !== undefined
+    ) {
+      return resolveMeetingSummaryOutputLanguage(
+        this.request.meetingOptions.summaryOutputLanguage,
+        this.request.outputLanguage,
+      );
+    }
+    return this.request.outputLanguage;
+  }
+
   // Include the same language instruction in token estimates and every
   // model step, including retries and corrections within this refresh.
   #withLanguage(task: AgentTask): AgentTask {
-    const language = this.request.outputLanguage;
+    const language = this.#effectiveOutputLanguage();
     const choice = language
       ? `The owner selected ${language} (BCP 47). Use it for new pages and routing notes regardless of source language.`
       : "Use the main language of the source evidence as the output language for new pages and routing notes. For new meetings use the meeting's primary language.";
@@ -1566,7 +1580,7 @@ ${evidenceText}${this.#batchIssuesSuffix(batch.pages, issues)}`;
         this.references,
         previous,
         new Date(),
-        this.request.outputLanguage,
+        this.#effectiveOutputLanguage(),
         compilerModel,
         deletedRefs,
       );

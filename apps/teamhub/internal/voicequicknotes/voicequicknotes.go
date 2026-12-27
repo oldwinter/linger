@@ -78,6 +78,7 @@ type WriteOptions struct {
 	MeetingDate            string
 	DurationLabel          string
 	Attendees              []string
+	CustomVocabulary       []string
 }
 
 // Writer writes quick notes from a recording's transcript.
@@ -125,11 +126,12 @@ func (w modelWriter) WriteFused(ctx context.Context, owner roomagent.ModelCallOw
 	if tpl.ID == "" {
 		tpl, _ = meetingworkspace.LookupBuiltinTemplate("auto")
 	}
-	// When no custom workspace context is set and mode is standard, preserve the
-	// exact legacy prompt format for existing callers and tests.
+	// When no custom workspace context or vocabulary is set and mode is standard,
+	// preserve the exact legacy prompt format for existing callers and tests.
 	if strings.TrimSpace(opts.MemoMarkdown) == "" &&
 		tpl.ID == "auto" &&
 		strings.TrimSpace(opts.AutoFormatInstructions) == "" &&
+		len(opts.CustomVocabulary) == 0 &&
 		mode == meetingworkspace.LengthModeStandard {
 		return w.Write(ctx, owner, captureID, opts.Transcript, opts.OutputLanguage)
 	}
@@ -145,6 +147,7 @@ func (w modelWriter) WriteFused(ctx context.Context, owner roomagent.ModelCallOw
 		MeetingDate:            opts.MeetingDate,
 		DurationLabel:          opts.DurationLabel,
 		Attendees:              opts.Attendees,
+		CustomVocabulary:       opts.CustomVocabulary,
 		MemoMarkdown:           opts.MemoMarkdown,
 		Transcript:             truncateTranscript(opts.Transcript),
 	})

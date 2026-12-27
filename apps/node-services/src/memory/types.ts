@@ -96,6 +96,8 @@ export interface RecordingSessionSource {
   endedAt: string;
   readyAt: string;
   outputLanguage?: "en" | "zh-CN";
+  /** Decoupled summary output language from voice_settings ("auto_dominant" or BCP-47 code). */
+  summaryOutputLanguage?: string;
   /** Generated quick-notes title when available. */
   title?: string;
   /** Transcript version and the recorder's private context only. */

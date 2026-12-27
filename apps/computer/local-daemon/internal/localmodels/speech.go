@@ -111,6 +111,8 @@ type SpeechTranscribeRequest struct {
 	IsFinal           *bool
 	ModelID           string
 	Language          string
+	SpokenLanguages   []string
+	CustomVocabulary  []string
 	UseGPU            *bool
 	KeepLoadedSeconds *int64
 	AudioWavBase64    string
@@ -2060,8 +2062,20 @@ func (s *SpeechLibrary) postTranscription(
 	}
 	_ = writer.WriteField("model", model)
 	_ = writer.WriteField("response_format", "verbose_json")
-	if lang := strings.TrimSpace(req.Language); lang != "" {
-		_ = writer.WriteField("language", lang)
+	spokenLangs := sanitizeLocalSpeechLanguages(req.SpokenLanguages)
+	switch len(spokenLangs) {
+	case 1:
+		_ = writer.WriteField("language", spokenLangs[0])
+	case 0:
+		if lang := strings.TrimSpace(req.Language); lang != "" {
+			_ = writer.WriteField("language", lang)
+		}
+	default:
+		_ = writer.WriteField("language", "auto")
+		_ = writer.WriteField("language_hints", strings.Join(spokenLangs, ","))
+	}
+	if prompt := formatLocalSpeechVocabularyPrompt(model, req.CustomVocabulary); prompt != "" {
+		_ = writer.WriteField("prompt", prompt)
 	}
 	if req.UseGPU != nil {
 		_ = writer.WriteField("use_gpu", strconv.FormatBool(*req.UseGPU))
@@ -2809,4 +2823,68 @@ func isRetryableSidecarDialError(err error) bool {
 	}
 	var opErr *net.OpError
 	return errors.As(err, &opErr)
+}
+
+func sanitizeLocalSpeechLanguages(raw []string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, min(len(raw), 8))
+	out := make([]string, 0, min(len(raw), 8))
+	for _, entry := range raw {
+		code := strings.TrimSpace(entry)
+		if code == "" || code == "auto" || !ValidSpeechLanguage(code) {
+			continue
+		}
+		key := strings.ToLower(code)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, code)
+		if len(out) >= 8 {
+			break
+		}
+	}
+	return out
+}
+
+// formatLocalSpeechVocabularyPrompt formats bounded personal vocabulary terms
+// into an OpenAI-compatible transcription prompt string for engines that
+// support prompt/hotword hints (such as Whisper, Qwen3-ASR, FunASR, or custom
+// default sidecars), and returns "" (graceful no-op) for engines that do not.
+func formatLocalSpeechVocabularyPrompt(modelID string, raw []string) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	lowerModel := strings.ToLower(strings.TrimSpace(modelID))
+	if strings.HasPrefix(lowerModel, "sensevoice") || strings.HasPrefix(lowerModel, "parakeet") {
+		return ""
+	}
+	const maxPromptRunes = 1600
+	const maxPromptTerms = 200
+	parts := make([]string, 0, min(len(raw), maxPromptTerms))
+	totalRunes := 0
+	for _, entry := range raw {
+		if strings.ContainsAny(entry, "\r\n\t\x00") {
+			continue
+		}
+		clean := strings.TrimSpace(entry)
+		if clean == "" {
+			continue
+		}
+		runes := len([]rune(clean))
+		if runes > 64 {
+			continue
+		}
+		if totalRunes > 0 && totalRunes+2+runes > maxPromptRunes {
+			break
+		}
+		parts = append(parts, clean)
+		totalRunes += runes + 2
+		if len(parts) >= maxPromptTerms {
+			break
+		}
+	}
+	return strings.Join(parts, ", ")
 }

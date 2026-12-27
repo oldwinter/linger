@@ -15,7 +15,8 @@ const getVoiceSettings = `-- name: GetVoiceSettings :one
 SELECT account_id, tenant_id, speech_provider, local_computer_id, local_model_id,
        language, silence_timeout_seconds, use_gpu, keep_loaded_seconds, updated_at,
        tts_show_read_button, tts_auto_read_reply, tts_engine, tts_model_id,
-       tts_voice, tts_speed, tts_volume, tts_coexist_policy
+       tts_voice, tts_speed, tts_volume, tts_coexist_policy,
+       custom_vocabulary, spoken_languages, summary_output_language
 FROM voice_settings
 WHERE account_id = $1::text
   AND tenant_id = $2::text
@@ -48,6 +49,9 @@ func (q *Queries) GetVoiceSettings(ctx context.Context, arg GetVoiceSettingsPara
 		&i.TtsSpeed,
 		&i.TtsVolume,
 		&i.TtsCoexistPolicy,
+		&i.CustomVocabulary,
+		&i.SpokenLanguages,
+		&i.SummaryOutputLanguage,
 	)
 	return i, err
 }
@@ -130,7 +134,8 @@ INSERT INTO voice_settings(
   account_id, tenant_id, speech_provider, local_computer_id, local_model_id,
   language, silence_timeout_seconds, use_gpu, keep_loaded_seconds, updated_at,
   tts_show_read_button, tts_auto_read_reply, tts_engine, tts_model_id,
-  tts_voice, tts_speed, tts_volume, tts_coexist_policy
+  tts_voice, tts_speed, tts_volume, tts_coexist_policy,
+  custom_vocabulary, spoken_languages, summary_output_language
 ) VALUES (
   $1::text,
   $2::text,
@@ -149,7 +154,10 @@ INSERT INTO voice_settings(
   $14::text,
   $15::double precision,
   $16::integer,
-  $17::text
+  $17::text,
+  $18::jsonb,
+  $19::jsonb,
+  $20::text
 )
 ON CONFLICT (account_id, tenant_id) DO UPDATE
 SET speech_provider = EXCLUDED.speech_provider,
@@ -167,11 +175,15 @@ SET speech_provider = EXCLUDED.speech_provider,
     tts_voice = EXCLUDED.tts_voice,
     tts_speed = EXCLUDED.tts_speed,
     tts_volume = EXCLUDED.tts_volume,
-    tts_coexist_policy = EXCLUDED.tts_coexist_policy
+    tts_coexist_policy = EXCLUDED.tts_coexist_policy,
+    custom_vocabulary = EXCLUDED.custom_vocabulary,
+    spoken_languages = EXCLUDED.spoken_languages,
+    summary_output_language = EXCLUDED.summary_output_language
 RETURNING account_id, tenant_id, speech_provider, local_computer_id, local_model_id,
           language, silence_timeout_seconds, use_gpu, keep_loaded_seconds, updated_at,
           tts_show_read_button, tts_auto_read_reply, tts_engine, tts_model_id,
-          tts_voice, tts_speed, tts_volume, tts_coexist_policy
+          tts_voice, tts_speed, tts_volume, tts_coexist_policy,
+          custom_vocabulary, spoken_languages, summary_output_language
 `
 
 type UpsertVoiceSettingsParams struct {
@@ -192,6 +204,9 @@ type UpsertVoiceSettingsParams struct {
 	TtsSpeed              float64     `json:"tts_speed"`
 	TtsVolume             int32       `json:"tts_volume"`
 	TtsCoexistPolicy      string      `json:"tts_coexist_policy"`
+	CustomVocabulary      []byte      `json:"custom_vocabulary"`
+	SpokenLanguages       []byte      `json:"spoken_languages"`
+	SummaryOutputLanguage string      `json:"summary_output_language"`
 }
 
 func (q *Queries) UpsertVoiceSettings(ctx context.Context, arg UpsertVoiceSettingsParams) (VoiceSetting, error) {
@@ -213,6 +228,9 @@ func (q *Queries) UpsertVoiceSettings(ctx context.Context, arg UpsertVoiceSettin
 		arg.TtsSpeed,
 		arg.TtsVolume,
 		arg.TtsCoexistPolicy,
+		arg.CustomVocabulary,
+		arg.SpokenLanguages,
+		arg.SummaryOutputLanguage,
 	)
 	var i VoiceSetting
 	err := row.Scan(
@@ -234,6 +252,9 @@ func (q *Queries) UpsertVoiceSettings(ctx context.Context, arg UpsertVoiceSettin
 		&i.TtsSpeed,
 		&i.TtsVolume,
 		&i.TtsCoexistPolicy,
+		&i.CustomVocabulary,
+		&i.SpokenLanguages,
+		&i.SummaryOutputLanguage,
 	)
 	return i, err
 }

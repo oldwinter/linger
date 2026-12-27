@@ -142,7 +142,12 @@ func (s *Service) writeCaptureQuickNotes(ctx context.Context, captureID string, 
 	}
 	started := time.Now()
 	session := pending.CaptureSession
-	notes, memoFused, err := s.composeCaptureQuickNotes(ctx, session, pending.OutputLanguage)
+	effectiveOutputLanguage := pending.OutputLanguage
+	if pending.SummaryOutputLanguage.Valid {
+		effectiveOutputLanguage = ResolveEffectiveSummaryOutputLanguage(pending.SummaryOutputLanguage.String)
+	}
+	customVocabulary := decodeJSONStringArray(pending.CustomVocabulary)
+	notes, memoFused, err := s.composeCaptureQuickNotes(ctx, session, effectiveOutputLanguage, customVocabulary)
 	if err != nil {
 		if !lastAttempt {
 			return err
@@ -166,7 +171,7 @@ func (s *Service) writeCaptureQuickNotes(ctx context.Context, captureID string, 
 	return nil
 }
 
-func (s *Service) composeCaptureQuickNotes(ctx context.Context, session store.CaptureSession, outputLanguage string) (voicequicknotes.Notes, bool, error) {
+func (s *Service) composeCaptureQuickNotes(ctx context.Context, session store.CaptureSession, outputLanguage string, customVocabulary []string) (voicequicknotes.Notes, bool, error) {
 	if s.quickNotes == nil {
 		return voicequicknotes.Notes{}, false, errors.New("no model writes recording quick notes")
 	}
@@ -175,28 +180,39 @@ func (s *Service) composeCaptureQuickNotes(ctx context.Context, session store.Ca
 		return voicequicknotes.Notes{}, false, err
 	}
 	owner := roomagent.ModelCallOwner{TenantID: session.TenantID, OwnerActorID: session.CreatedByActorID}
-	if fused, ok := s.quickNotes.(voicequicknotes.FusedWriter); ok && s.meetingWorkspace != nil {
-		wsCtx, ctxErr := s.meetingWorkspace.ResolveQuickNotesContext(ctx, session.TenantID, session.CreatedByActorID, session.ID)
-		if ctxErr == nil {
-			effectiveTranscript := transcript
-			if strings.TrimSpace(wsCtx.EffectiveTranscript) != "" {
-				effectiveTranscript = wsCtx.EffectiveTranscript
+	if fused, ok := s.quickNotes.(voicequicknotes.FusedWriter); ok {
+		if s.meetingWorkspace != nil {
+			wsCtx, ctxErr := s.meetingWorkspace.ResolveQuickNotesContext(ctx, session.TenantID, session.CreatedByActorID, session.ID)
+			if ctxErr == nil {
+				effectiveTranscript := transcript
+				if strings.TrimSpace(wsCtx.EffectiveTranscript) != "" {
+					effectiveTranscript = wsCtx.EffectiveTranscript
+				}
+				memoFused := strings.TrimSpace(wsCtx.MemoMarkdown) != ""
+				notes, writeErr := fused.WriteFused(ctx, owner, session.ID, voicequicknotes.WriteOptions{
+					Transcript:             effectiveTranscript,
+					OutputLanguage:         outputLanguage,
+					MemoMarkdown:           wsCtx.MemoMarkdown,
+					Template:               wsCtx.Template,
+					AutoFormatInstructions: wsCtx.AutoFormatInstructions,
+					AutoFormatVariables:    wsCtx.AutoFormatVariables,
+					LengthMode:             wsCtx.LengthMode,
+					MeetingTitle:           wsCtx.MeetingTitle,
+					MeetingDate:            session.CreatedAt.Time.UTC().Format(time.DateOnly),
+					DurationLabel:          wsCtx.DurationLabel,
+					Attendees:              wsCtx.Attendees,
+					CustomVocabulary:       customVocabulary,
+				})
+				return notes, memoFused, writeErr
 			}
-			memoFused := strings.TrimSpace(wsCtx.MemoMarkdown) != ""
+		}
+		if len(customVocabulary) > 0 {
 			notes, writeErr := fused.WriteFused(ctx, owner, session.ID, voicequicknotes.WriteOptions{
-				Transcript:             effectiveTranscript,
-				OutputLanguage:         outputLanguage,
-				MemoMarkdown:           wsCtx.MemoMarkdown,
-				Template:               wsCtx.Template,
-				AutoFormatInstructions: wsCtx.AutoFormatInstructions,
-				AutoFormatVariables:    wsCtx.AutoFormatVariables,
-				LengthMode:             wsCtx.LengthMode,
-				MeetingTitle:           wsCtx.MeetingTitle,
-				MeetingDate:            session.CreatedAt.Time.UTC().Format(time.DateOnly),
-				DurationLabel:          wsCtx.DurationLabel,
-				Attendees:              wsCtx.Attendees,
+				Transcript:       transcript,
+				OutputLanguage:   outputLanguage,
+				CustomVocabulary: customVocabulary,
 			})
-			return notes, memoFused, writeErr
+			return notes, false, writeErr
 		}
 	}
 	notes, err := s.quickNotes.Write(ctx, owner, session.ID, transcript, outputLanguage)
