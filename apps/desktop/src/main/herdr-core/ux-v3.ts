@@ -2860,7 +2860,7 @@ function gitDevNullPath(): string {
   return process.platform === "win32" ? "NUL" : "/dev/null";
 }
 
-function safeGitConfigArgs(): readonly string[] {
+export function safeGitConfigArgs(): readonly string[] {
   return [
     "--no-pager",
     "--literal-pathspecs",
@@ -2876,6 +2876,8 @@ function safeGitConfigArgs(): readonly string[] {
     "protocol.allow=never",
     "-c",
     "protocol.file.allow=never",
+    "-c",
+    "protocol.git.allow=never",
     "-c",
     "protocol.ssh.allow=never",
     "-c",
@@ -2902,9 +2904,10 @@ function scrubAmbientGitEnv(): Record<string, string | undefined> {
   return childEnv;
 }
 
-function buildReadOnlyGitEnv(): NodeJS.ProcessEnv {
+export function buildReadOnlyGitEnv(): NodeJS.ProcessEnv {
   return {
     ...scrubAmbientGitEnv(),
+    GIT_ALLOW_PROTOCOL: "",
     GIT_LITERAL_PATHSPECS: "1",
     GIT_NO_LAZY_FETCH: "1",
     GIT_OPTIONAL_LOCKS: "0",
@@ -2913,7 +2916,7 @@ function buildReadOnlyGitEnv(): NodeJS.ProcessEnv {
   };
 }
 
-function buildShadowGitEnv(
+export function buildShadowGitEnv(
   shadowDir: string,
   absRepo: string,
 ): NodeJS.ProcessEnv {
@@ -2922,6 +2925,7 @@ function buildShadowGitEnv(
     GIT_DIR: shadowDir,
     GIT_WORK_TREE: absRepo,
     GIT_INDEX_FILE: path.join(shadowDir, "shadow.index"),
+    GIT_ALLOW_PROTOCOL: "",
     GIT_LITERAL_PATHSPECS: "1",
     GIT_NO_LAZY_FETCH: "1",
     GIT_AUTHOR_NAME: "Linger Shadow Checkpoint",

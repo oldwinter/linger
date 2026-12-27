@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   existsSync,
@@ -9,20 +9,26 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { HerdrCoreLocalBridge } from "./local-bridge.js";
 import {
+  buildReadOnlyGitEnv,
   buildResumeArgv,
+  buildShadowGitEnv,
   formatSafeResumeCommand,
   HerdrCoreUxV3Service,
   isValidSafeSessionId,
   resolveReopenArgv,
   SAFE_SESSION_ID_RE,
+  safeGitConfigArgs,
 } from "./ux-v3.js";
 
+const execFileAsync = promisify(execFile);
 const tempDirs: string[] = [];
 const bridges: HerdrCoreLocalBridge[] = [];
 
@@ -961,5 +967,122 @@ describe("HerdrCoreUxV3Service security hardening", () => {
     await expect(ux.checkLanded(repoDir, "main", "main")).rejects.toThrow(
       /not a valid git directory/iu,
     );
+  });
+
+  it("blocks git:// promisor lazy fetches with GIT_ALLOW_PROTOCOL='' and protocol.git.allow=never", async () => {
+    const rootDir = createTempDir("linger-git-protocol-promisor-");
+    const stateDir = path.join(rootDir, "state");
+    const repoDir = path.join(rootDir, "repo");
+    const shadowDir = path.join(rootDir, "shadow.git");
+    mkdirSync(stateDir, { recursive: true });
+    mkdirSync(repoDir, { recursive: true });
+    initGitRepo(repoDir);
+
+    let connectionCount = 0;
+    const server = createServer((socket) => {
+      connectionCount += 1;
+      socket.destroy();
+    });
+    const port = await new Promise<number>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", () => {
+        const addr = server.address();
+        if (!addr || typeof addr === "string") {
+          reject(new Error("Expected TCP server address"));
+          return;
+        }
+        resolve(addr.port);
+      });
+    });
+
+    try {
+      const promisorUrl = `git://127.0.0.1:${port}/repo`;
+      execFileSync("git", ["config", "core.repositoryformatversion", "1"], {
+        cwd: repoDir,
+      });
+      execFileSync("git", ["config", "extensions.partialClone", "origin"], {
+        cwd: repoDir,
+      });
+      execFileSync("git", ["config", "remote.origin.promisor", "true"], {
+        cwd: repoDir,
+      });
+      execFileSync("git", ["config", "remote.origin.url", promisorUrl], {
+        cwd: repoDir,
+      });
+      execFileSync("git", ["config", "protocol.git.allow", "always"], {
+        cwd: repoDir,
+      });
+
+      const missingHeadOid = "3".repeat(40);
+      writeFileSync(path.join(repoDir, ".git", "HEAD"), `${missingHeadOid}\n`);
+
+      // End-to-end checkLanded (detached missing HEAD + explicit missing OID) makes 0 connections.
+      const ux = new HerdrCoreUxV3Service({ stateDir, homeDir: stateDir });
+      const detachedRes = await ux.checkLanded(repoDir, undefined, "main");
+      expect(detachedRes.landed).toBe(false);
+      expect(detachedRes.status).toBe("unknown");
+
+      const explicitRes = await ux.checkLanded(repoDir, "4".repeat(40), "main");
+      expect(explicitRes.landed).toBe(false);
+      expect(explicitRes.status).toBe("unknown");
+      expect(connectionCount).toBe(0);
+
+      // End-to-end createCheckpoint exercises both read-only and shadow git envs with 0 connections.
+      const checkpoint = await ux.createCheckpoint(
+        repoDir,
+        "t1",
+        "msg-git-promisor",
+      );
+      expect(checkpoint.captured_file_count).toBeGreaterThanOrEqual(1);
+      expect(connectionCount).toBe(0);
+
+      // Defense-in-depth check simulating older Git predating GIT_NO_LAZY_FETCH:
+      // GIT_ALLOW_PROTOCOL="" in both read-only and shadow envs, and -c protocol.git.allow=never
+      // in safeGitConfigArgs(), each independently refuse git:// with 0 TCP connections.
+      const readOnlyEnv = buildReadOnlyGitEnv();
+      const shadowEnv = buildShadowGitEnv(shadowDir, repoDir);
+      expect(readOnlyEnv.GIT_ALLOW_PROTOCOL).toBe("");
+      expect(shadowEnv.GIT_ALLOW_PROTOCOL).toBe("");
+      expect(safeGitConfigArgs()).toContain("protocol.git.allow=never");
+
+      const readOnlyEnvWithoutNoLazy: NodeJS.ProcessEnv = { ...readOnlyEnv };
+      delete readOnlyEnvWithoutNoLazy.GIT_NO_LAZY_FETCH;
+      await expect(
+        execFileAsync("git", ["cat-file", "-e", missingHeadOid], {
+          cwd: repoDir,
+          env: readOnlyEnvWithoutNoLazy,
+        }),
+      ).rejects.toThrow();
+      expect(connectionCount).toBe(0);
+
+      const shadowEnvWithoutNoLazy: NodeJS.ProcessEnv = { ...shadowEnv };
+      delete shadowEnvWithoutNoLazy.GIT_NO_LAZY_FETCH;
+      await expect(
+        execFileAsync("git", ["ls-remote", promisorUrl], {
+          cwd: repoDir,
+          env: shadowEnvWithoutNoLazy,
+        }),
+      ).rejects.toThrow();
+      expect(connectionCount).toBe(0);
+
+      const envWithoutProtocolGuards: NodeJS.ProcessEnv = { ...readOnlyEnv };
+      delete envWithoutProtocolGuards.GIT_NO_LAZY_FETCH;
+      delete envWithoutProtocolGuards.GIT_ALLOW_PROTOCOL;
+      await expect(
+        execFileAsync(
+          "git",
+          [...safeGitConfigArgs(), "cat-file", "-e", missingHeadOid],
+          {
+            cwd: repoDir,
+            env: envWithoutProtocolGuards,
+          },
+        ),
+      ).rejects.toThrow();
+      expect(connectionCount).toBe(0);
+    } finally {
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+      });
+    }
   });
 });
