@@ -16,6 +16,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/webhook"
 	teamhubapi "github.com/simplexai-labs/linger/contracts-go/teamhubagentapi"
+	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
 
 func TestAgentWebhookHandleBijectionAndIsolation(t *testing.T) {
@@ -579,5 +580,189 @@ func TestCheckAgentWebhookHTTPDetectsNonSensitiveKeyAWSGitHubBasicAndRawHookID(t
 	}
 	if !strings.Contains(raw, "basic plan ok") {
 		t.Fatalf("expected benign text preserved, got: %s", raw)
+	}
+}
+
+func TestWebhookHandlersPreserve64BitWhereNumbersEndToEnd(t *testing.T) {
+	t.Parallel()
+
+	const (
+		exactID = "9007199254740993"
+		wrongID = "9007199254740992"
+	)
+
+	assertRulesPreserveExactID := func(t *testing.T, label string, rules []webhook.WhereRule) {
+		t.Helper()
+		normalized, err := webhook.NormalizeFilterConfig(webhook.FilterConfig{Where: rules})
+		if err != nil {
+			t.Fatalf("%s: NormalizeFilterConfig: %v", label, err)
+		}
+		if len(normalized.Where) != 2 {
+			t.Fatalf("%s: where len=%d want 2", label, len(normalized.Where))
+		}
+		if got, ok := normalized.Where[0].Value.(json.Number); !ok || got.String() != exactID {
+			t.Fatalf("%s: where[0].value = %T(%v), want json.Number(%s)", label, normalized.Where[0].Value, normalized.Where[0].Value, exactID)
+		}
+		if len(normalized.Where[1].Values) != 1 {
+			t.Fatalf("%s: where[1].values len=%d want 1", label, len(normalized.Where[1].Values))
+		}
+		if got, ok := normalized.Where[1].Values[0].(json.Number); !ok || got.String() != exactID {
+			t.Fatalf("%s: where[1].values[0] = %T(%v), want json.Number(%s)", label, normalized.Where[1].Values[0], normalized.Where[1].Values[0], exactID)
+		}
+		encoded, err := json.Marshal(normalized)
+		if err != nil {
+			t.Fatalf("%s: marshal filters: %v", label, err)
+		}
+		if strings.Contains(string(encoded), wrongID) || !strings.Contains(string(encoded), exactID) {
+			t.Fatalf("%s: marshaled FiltersJson rounded 64-bit integer: %s", label, string(encoded))
+		}
+		if !webhook.MatchWhere(map[string]any{"id": json.Number(exactID)}, normalized.Where) {
+			t.Fatalf("%s: failed to match exact 64-bit ID %s", label, exactID)
+		}
+		if webhook.MatchWhere(map[string]any{"id": json.Number(wrongID)}, normalized.Where) {
+			t.Fatalf("%s: falsely matched rounded 64-bit ID %s", label, wrongID)
+		}
+	}
+
+	// 1. Public create request via decodeJSONWithNumbers.
+	createBody := `{"name":"Exact64","adapter":"standard","filters":{"where":[{"path":"id","op":"eq","value":9007199254740993},{"path":"id","op":"in","values":[9007199254740993]}]}}`
+	{
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v0/tenants/t1/webhooks", bytes.NewBufferString(createBody))
+		var req httpapi.WebhookCreateRequest
+		if err := decodeJSONWithNumbers(c, &req); err != nil {
+			t.Fatalf("public create decodeJSONWithNumbers: %v", err)
+		}
+		assertRulesPreserveExactID(t, "public create", publicWebhookCreateInput(req).Filters.Where)
+	}
+
+	// 2. Public update request (both filters and filter_patch).
+	updateFiltersBody := `{"filters":{"where":[{"path":"id","op":"eq","value":9007199254740993},{"path":"id","op":"in","values":[9007199254740993]}]}}`
+	{
+		var req httpapi.WebhookUpdateRequest
+		if err := decodeStrictJSONWithNumbers(bytes.NewReader([]byte(updateFiltersBody)), &req, "one object"); err != nil {
+			t.Fatalf("public update filters decode: %v", err)
+		}
+		input, err := publicWebhookUpdateInput(req, []byte(updateFiltersBody))
+		if err != nil {
+			t.Fatalf("publicWebhookUpdateInput(filters): %v", err)
+		}
+		assertRulesPreserveExactID(t, "public update filters", input.Filters.Where)
+	}
+	updatePatchBody := `{"filter_patch":{"where":[{"path":"id","op":"eq","value":9007199254740993},{"path":"id","op":"in","values":[9007199254740993]}]}}`
+	{
+		var req httpapi.WebhookUpdateRequest
+		if err := decodeStrictJSONWithNumbers(bytes.NewReader([]byte(updatePatchBody)), &req, "one object"); err != nil {
+			t.Fatalf("public update filter_patch decode: %v", err)
+		}
+		input, err := publicWebhookUpdateInput(req, []byte(updatePatchBody))
+		if err != nil || input.FilterPatch == nil || input.FilterPatch.Where == nil {
+			t.Fatalf("publicWebhookUpdateInput(filter_patch): input=%+v err=%v", input, err)
+		}
+		assertRulesPreserveExactID(t, "public update filter_patch", *input.FilterPatch.Where)
+	}
+
+	// 3. Agent create & update requests (filters and filter_patch).
+	{
+		var req teamhubapi.WebhookCreateRequest
+		if err := decodeStrictJSONWithNumbers(bytes.NewReader([]byte(createBody)), &req, "one object"); err != nil {
+			t.Fatalf("agent create decode: %v", err)
+		}
+		assertRulesPreserveExactID(t, "agent create", agentWebhookCreateInput(req).Filters.Where)
+	}
+	agentPatchBody := `{"webhook_id":"wh_0123456789abcdef0123456789abcdef","filter_patch":{"where":[{"path":"id","op":"eq","value":9007199254740993},{"path":"id","op":"in","values":[9007199254740993]}]}}`
+	{
+		var req teamhubapi.AgentWebhookUpdateRequest
+		if err := decodeStrictJSONWithNumbers(bytes.NewReader([]byte(agentPatchBody)), &req, "one object"); err != nil {
+			t.Fatalf("agent update filter_patch decode: %v", err)
+		}
+		input, err := agentWebhookUpdateInput(req, []byte(agentPatchBody))
+		if err != nil || input.FilterPatch == nil || input.FilterPatch.Where == nil {
+			t.Fatalf("agentWebhookUpdateInput(filter_patch): input=%+v err=%v", input, err)
+		}
+		assertRulesPreserveExactID(t, "agent update filter_patch", *input.FilterPatch.Where)
+	}
+
+	// 4. End-to-end HTTP POST /api/agent/v1/webhooks/check preserves 64-bit where.value
+	// and rejects out-of-range JSON exponents with HTTP 400.
+	a := &App{
+		cfg: config.Config{
+			SigningKey: "test-signing-key-seed-for-webhook-64bit-check",
+		},
+	}
+	auth := webhook.Authority{TenantID: "tenant_1", OwnerActorID: "actor_human", CreatedByActorID: "actor_agent"}
+	realID := "wh_0123456789abcdef0123456789abcdef"
+	handle, err := a.encodeAgentWebhookID(auth, realID)
+	if err != nil {
+		t.Fatalf("encodeAgentWebhookID: %v", err)
+	}
+	runner := func(_ context.Context, _ webhook.Authority, hookID string, input webhook.CheckInput) (webhook.CheckResult, error) {
+		doc, decErr := webhook.DecodeCheckPayload(input.RawPayload)
+		if decErr != nil {
+			return webhook.CheckResult{}, decErr
+		}
+		filters, normErr := webhook.NormalizeFilterConfig(*input.Filters)
+		if normErr != nil {
+			return webhook.CheckResult{}, normErr
+		}
+		matched, failures, subject, preview := webhook.EvaluateFilterCheck(doc, filters)
+		matchedCount := 0
+		if matched {
+			matchedCount = 1
+		}
+		return webhook.CheckResult{
+			Endpoint:       webhook.Endpoint{ID: hookID, Name: "Exact64", Adapter: webhook.AdapterStandard, Enabled: true},
+			Mode:           "sample",
+			TotalCount:     1,
+			MatchedCount:   matchedCount,
+			UnmatchedCount: 1 - matchedCount,
+			Items: []webhook.CheckItem{{
+				Matched:       matched,
+				FailedRules:   failures,
+				SubjectKey:    subject,
+				PickedPreview: preview,
+			}},
+		}, nil
+	}
+
+	runCheck := func(body string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/api/agent/v1/webhooks/check", bytes.NewBufferString(body))
+		c.Request.Header.Set("Content-Type", "application/json")
+		a.checkAgentWebhookWithRunner(c, auth, runner)
+		return rec
+	}
+
+	matchBody := `{"webhook_id":"` + handle + `","payload":{"id":9007199254740993},"filters":{"where":[{"path":"id","op":"eq","value":9007199254740993}]}}`
+	if rec := runCheck(matchBody); rec.Code != http.StatusOK {
+		t.Fatalf("matching 64-bit check status=%d want 200 body=%s", rec.Code, rec.Body.String())
+	} else {
+		var resp teamhubapi.AgentWebhookCheckResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		if resp.MatchedCount != 1 {
+			t.Fatalf("expected 9007199254740993 == 9007199254740993 to match, got %+v", resp)
+		}
+	}
+
+	mismatchBody := `{"webhook_id":"` + handle + `","payload":{"id":9007199254740992},"filters":{"where":[{"path":"id","op":"eq","value":9007199254740993}]}}`
+	if rec := runCheck(mismatchBody); rec.Code != http.StatusOK {
+		t.Fatalf("mismatching 64-bit check status=%d want 200 body=%s", rec.Code, rec.Body.String())
+	} else {
+		var resp teamhubapi.AgentWebhookCheckResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		if resp.MatchedCount != 0 || resp.UnmatchedCount != 1 {
+			t.Fatalf("expected 9007199254740992 != 9007199254740993, got %+v", resp)
+		}
+	}
+
+	hugeExpBody := `{"webhook_id":"` + handle + `","payload":{"x":1e200000},"filters":{"where":[{"path":"x","op":"exists"}]}}`
+	if rec := runCheck(hugeExpBody); rec.Code != http.StatusBadRequest {
+		t.Fatalf("out-of-range exponent check status=%d want 400 body=%s", rec.Code, rec.Body.String())
 	}
 }

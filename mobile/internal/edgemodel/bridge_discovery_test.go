@@ -20,6 +20,7 @@ import (
 func boolPtr(v bool) *bool { return &v }
 
 func TestNativeBridgeBackendsHealthAndModels(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name        string
 		backendRaw  string
@@ -131,6 +132,7 @@ func TestNativeBridgeBackendsHealthAndModels(t *testing.T) {
 }
 
 func TestBridgeHealthSyncsThermalBatteryAndMemoryIntoGuardrailStatus(t *testing.T) {
+	t.Parallel()
 	var (
 		thermalState atomic.Value
 		batterySafe  atomic.Bool
@@ -239,6 +241,7 @@ func TestBridgeHealthSyncsThermalBatteryAndMemoryIntoGuardrailStatus(t *testing.
 }
 
 func TestAutoDiscoverLocalBridgePriorityAndFallback(t *testing.T) {
+	t.Parallel()
 	// Primary bridge (Apple FM) sleeps 40ms to prove priority is preserved even when
 	// a lower-priority candidate responds faster.
 	appleFMSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -317,6 +320,7 @@ func TestAutoDiscoverLocalBridgePriorityAndFallback(t *testing.T) {
 }
 
 func TestAutoDiscoverRejectsNonLoopbackAndBlocksRedirects(t *testing.T) {
+	t.Parallel()
 	badURLs := []string{
 		"https://evil.example.com:11435",
 		"http://192.168.1.99:11435",
@@ -386,6 +390,7 @@ func TestAutoDiscoverRejectsNonLoopbackAndBlocksRedirects(t *testing.T) {
 }
 
 func TestUnixAppGroupSocketAndBearerTokenAuth(t *testing.T) {
+	t.Parallel()
 	// Use a short /tmp directory so Unix socket sun_path stays well under macOS's 104-byte limit
 	// even when the caller's TMPDIR is deeply nested.
 	sockDir, err := os.MkdirTemp("/tmp", "le-*")
@@ -475,6 +480,7 @@ func TestUnixAppGroupSocketAndBearerTokenAuth(t *testing.T) {
 }
 
 func TestPlatformNativeBridgeCandidatesAndAppGroupConfig(t *testing.T) {
+	t.Parallel()
 	t.Cleanup(func() {
 		_ = edgemodel.ConfigureAppGroupSocket("")
 	})

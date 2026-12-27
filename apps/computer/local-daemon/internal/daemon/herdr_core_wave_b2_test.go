@@ -15,6 +15,7 @@ import (
 )
 
 func TestHerdrCoreWaveB2StatusAdvertisesConversationV2AndOwnerTools(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	stateDir := t.TempDir()
 	cwd := filepath.Join(home, "repo-b2")
@@ -148,6 +149,7 @@ func TestHerdrCoreWaveB2StatusAdvertisesConversationV2AndOwnerTools(t *testing.T
 }
 
 func TestHerdrCoreWaveB2ConversationAndStreamRedactToolInputs(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	stateDir := t.TempDir()
 	cwd := filepath.Join(home, "repo-b2-redact")

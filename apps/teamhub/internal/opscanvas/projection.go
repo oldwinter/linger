@@ -21,6 +21,13 @@ func BuildSnapshot(now time.Time, raw RawState, rules []QueueRule, layout Layout
 // persisted queue-after rules, live handoff wires, and persisted layout into a
 // redacted OpsCanvas Snapshot with zero nil slices or maps.
 func BuildSnapshotWithWires(now time.Time, raw RawState, rules []QueueRule, wires []HandoffWire, layout Layout) Snapshot {
+	return BuildSnapshotWithWiresAndZones(now, raw, rules, wires, nil, layout)
+}
+
+// BuildSnapshotWithWiresAndZones deterministically projects authorized raw tenant
+// state, persisted queue-after rules, live handoff wires, active Project Context
+// Zones, and persisted layout into a redacted OpsCanvas Snapshot.
+func BuildSnapshotWithWiresAndZones(now time.Time, raw RawState, rules []QueueRule, wires []HandoffWire, zones []ProjectZone, layout Layout) Snapshot {
 	nowUTC := now.UTC()
 	normalizedLayout := normalizeStoredLayout(layout, nowUTC)
 
@@ -688,7 +695,28 @@ func BuildSnapshotWithWires(now time.Time, raw RawState, rules []QueueRule, wire
 		return edges[i].ID < edges[j].ID
 	})
 
-	revision := computeSnapshotRevision(nodes, edges, conflicts, cleanRules, cleanWires, normalizedLayout)
+	cleanZones := make([]ProjectZone, 0, len(zones))
+	for _, z := range zones {
+		if z.IsArchived() {
+			continue
+		}
+		copied := z
+		copied.Title = SanitizeSingleLine(z.Title, MaxZoneTitleRunes)
+		if copied.SharedWikiRefs == nil {
+			copied.SharedWikiRefs = []ZoneWikiRef{}
+		}
+		if copied.MemberRoomIDs == nil {
+			copied.MemberRoomIDs = []string{}
+		}
+		if copied.MemberAgentIDs == nil {
+			copied.MemberAgentIDs = []string{}
+		}
+		copied.MountedSlotCount = computeZoneMountedSlotCount(copied)
+		cleanZones = append(cleanZones, copied)
+	}
+	sortProjectZones(cleanZones)
+
+	revision := computeSnapshotRevision(nodes, edges, conflicts, cleanRules, cleanWires, cleanZones, normalizedLayout)
 
 	return Snapshot{
 		GeneratedAt:  nowUTC,
@@ -698,6 +726,7 @@ func BuildSnapshotWithWires(now time.Time, raw RawState, rules []QueueRule, wire
 		Conflicts:    conflicts,
 		QueueRules:   cleanRules,
 		HandoffWires: cleanWires,
+		Zones:        cleanZones,
 		Layout:       normalizedLayout,
 	}
 }
@@ -823,13 +852,14 @@ func deriveAutomationDeliveryTarget(auto AutomationRecord) string {
 	}
 }
 
-func computeSnapshotRevision(nodes []Node, edges []Edge, conflicts []Conflict, rules []QueueRule, wires []HandoffWire, layout Layout) string {
+func computeSnapshotRevision(nodes []Node, edges []Edge, conflicts []Conflict, rules []QueueRule, wires []HandoffWire, zones []ProjectZone, layout Layout) string {
 	payload := struct {
 		Nodes        []Node        `json:"nodes"`
 		Edges        []Edge        `json:"edges"`
 		Conflicts    []Conflict    `json:"conflicts"`
 		QueueRules   []QueueRule   `json:"queueRules"`
 		HandoffWires []HandoffWire `json:"handoffWires"`
+		Zones        []ProjectZone `json:"zones,omitempty"`
 		Layout       Layout        `json:"layout"`
 	}{
 		Nodes:        nodes,
@@ -837,6 +867,7 @@ func computeSnapshotRevision(nodes []Node, edges []Edge, conflicts []Conflict, r
 		Conflicts:    conflicts,
 		QueueRules:   rules,
 		HandoffWires: wires,
+		Zones:        zones,
 		Layout:       layout,
 	}
 	encoded, _ := json.Marshal(payload)

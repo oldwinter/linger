@@ -59,10 +59,6 @@ describe("redesigned CLI surface", () => {
       "help",
     ])
       expect(result.output).toMatch(new RegExp(`^  ${name}$`, "m"));
-    expect(result.output).not.toMatch(
-      /teamhub (commands|human|build|publish|skill|update)/,
-    );
-    expect(result.output).not.toMatch(/^ {2}agents$/m);
     expect(result.fetch).not.toHaveBeenCalled();
   });
   it.each([

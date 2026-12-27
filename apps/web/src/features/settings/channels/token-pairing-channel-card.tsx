@@ -217,6 +217,10 @@ export function TokenPairingChannelCard({
 
   const copyTimer = useRef<number | undefined>(undefined);
   const mountedRef = useRef(true);
+  const testInFlightRef = useRef(false);
+  const configureInFlightRef = useRef(false);
+  const refreshCodeInFlightRef = useRef(false);
+  const toggleInFlightRef = useRef(false);
   const disconnectInFlightRef = useRef(false);
   // Keep plaintext Bot Token strictly in a short-lived ref instead of TanStack
   // Query mutation variables so credentials never persist in MutationCache/Devtools.
@@ -231,6 +235,11 @@ export function TokenPairingChannelCard({
     return () => {
       mountedRef.current = false;
       pendingTokenRef.current = null;
+      testInFlightRef.current = false;
+      configureInFlightRef.current = false;
+      refreshCodeInFlightRef.current = false;
+      toggleInFlightRef.current = false;
+      disconnectInFlightRef.current = false;
       if (copyTimer.current !== undefined) {
         window.clearTimeout(copyTimer.current);
       }
@@ -309,6 +318,7 @@ export function TokenPairingChannelCard({
         );
       } finally {
         pendingTokenRef.current = null;
+        testInFlightRef.current = false;
       }
     },
     onMutate: () => {
@@ -317,6 +327,9 @@ export function TokenPairingChannelCard({
     },
     onSuccess: (res) => setTestResult(res),
     onError: (err) => setActionError(mapMutationError(err)),
+    onSettled: () => {
+      testInFlightRef.current = false;
+    },
   });
 
   const configureMutation = useMutation<
@@ -339,6 +352,7 @@ export function TokenPairingChannelCard({
         );
       } finally {
         pendingTokenRef.current = null;
+        configureInFlightRef.current = false;
       }
     },
     onMutate: () => setActionError(null),
@@ -360,6 +374,9 @@ export function TokenPairingChannelCard({
       void queryClient.invalidateQueries({ queryKey: CHANNELS_QUERY_KEY });
     },
     onError: (err) => setActionError(mapMutationError(err)),
+    onSettled: () => {
+      configureInFlightRef.current = false;
+    },
   });
 
   const refreshCodeMutation = useMutation<
@@ -367,12 +384,17 @@ export function TokenPairingChannelCard({
     unknown,
     void
   >({
-    mutationFn: () =>
-      teamHubData(
-        client.api.POST("/v0/channels/{provider}/pairing-code", {
-          params: { path: { provider } },
-        }),
-      ),
+    mutationFn: async () => {
+      try {
+        return await teamHubData(
+          client.api.POST("/v0/channels/{provider}/pairing-code", {
+            params: { path: { provider } },
+          }),
+        );
+      } finally {
+        refreshCodeInFlightRef.current = false;
+      }
+    },
     onMutate: () => setActionError(null),
     onSuccess: (res) => {
       setEditingToken(false);
@@ -386,31 +408,47 @@ export function TokenPairingChannelCard({
       void queryClient.invalidateQueries({ queryKey: CHANNELS_QUERY_KEY });
     },
     onError: (err) => setActionError(mapMutationError(err)),
+    onSettled: () => {
+      refreshCodeInFlightRef.current = false;
+    },
   });
 
   const toggleMutation = useMutation({
-    mutationFn: (enabled: boolean) =>
-      teamHubData(
-        client.api.PATCH("/v0/channels/{provider}", {
-          params: { path: { provider } },
-          body: { enabled },
-        }),
-      ),
+    mutationFn: async (enabled: boolean) => {
+      try {
+        return await teamHubData(
+          client.api.PATCH("/v0/channels/{provider}", {
+            params: { path: { provider } },
+            body: { enabled },
+          }),
+        );
+      } finally {
+        toggleInFlightRef.current = false;
+      }
+    },
     onMutate: () => setActionError(null),
     onSuccess: () => {
       setActiveCode(null);
       void queryClient.invalidateQueries({ queryKey: CHANNELS_QUERY_KEY });
     },
     onError: (err) => setActionError(mapMutationError(err)),
+    onSettled: () => {
+      toggleInFlightRef.current = false;
+    },
   });
 
   const disconnectMutation = useMutation({
-    mutationFn: () =>
-      teamHubDone(
-        client.api.DELETE("/v0/channels/{provider}", {
-          params: { path: { provider } },
-        }),
-      ),
+    mutationFn: async () => {
+      try {
+        return await teamHubDone(
+          client.api.DELETE("/v0/channels/{provider}", {
+            params: { path: { provider } },
+          }),
+        );
+      } finally {
+        disconnectInFlightRef.current = false;
+      }
+    },
     onMutate: () => setActionError(null),
     onSuccess: () => {
       pendingTokenRef.current = null;
@@ -476,11 +514,48 @@ export function TokenPairingChannelCard({
       </div>
     ) : undefined;
 
+  function isAnyMutationInFlight(): boolean {
+    return (
+      busy ||
+      testInFlightRef.current ||
+      configureInFlightRef.current ||
+      refreshCodeInFlightRef.current ||
+      toggleInFlightRef.current ||
+      disconnectInFlightRef.current
+    );
+  }
+
+  function handleTestConnection() {
+    if (!available || !trimmedToken || isAnyMutationInFlight()) return;
+    testInFlightRef.current = true;
+    pendingTokenRef.current = trimmedToken;
+    testMutation.mutate();
+  }
+
   function handleConfigureSubmit(event: FormEvent) {
     event.preventDefault();
-    if (!canSubmitCredentials || busy) return;
+    if (!available || !canSubmitCredentials || isAnyMutationInFlight()) return;
+    configureInFlightRef.current = true;
     pendingTokenRef.current = trimmedToken;
     configureMutation.mutate();
+  }
+
+  function handleRefreshCode() {
+    if (!available || isAnyMutationInFlight()) return;
+    refreshCodeInFlightRef.current = true;
+    refreshCodeMutation.mutate();
+  }
+
+  function handleToggleChannel() {
+    if (!binding) {
+      setOpen(true);
+      return;
+    }
+    if ((!binding.enabled && !available) || isAnyMutationInFlight()) return;
+    const nextEnabled = !binding.enabled;
+    toggleInFlightRef.current = true;
+    setOpen(nextEnabled);
+    toggleMutation.mutate(nextEnabled);
   }
 
   const showTokenForm = !binding || editingToken;
@@ -494,15 +569,7 @@ export function TokenPairingChannelCard({
       headerAction={headerAction}
       icon={<ChannelBrandIcon channel={provider} size={32} />}
       notice={notice}
-      onToggle={() => {
-        if (!binding) {
-          setOpen(true);
-          return;
-        }
-        const nextEnabled = !binding.enabled;
-        setOpen(nextEnabled);
-        toggleMutation.mutate(nextEnabled);
-      }}
+      onToggle={handleToggleChannel}
       onToggleExpanded={() => setOpen((current) => !current)}
       statusLabel={status.label}
       statusPending={status.pending}
@@ -589,10 +656,7 @@ export function TokenPairingChannelCard({
                 className="px-3"
                 disabled={!available || !trimmedToken || busy}
                 loading={testMutation.isPending}
-                onClick={() => {
-                  pendingTokenRef.current = trimmedToken;
-                  testMutation.mutate();
-                }}
+                onClick={handleTestConnection}
                 size="compact"
                 tone="subtle"
                 type="button"
@@ -618,6 +682,7 @@ export function TokenPairingChannelCard({
                   className="px-3"
                   disabled={busy}
                   onClick={() => {
+                    if (isAnyMutationInFlight()) return;
                     pendingTokenRef.current = null;
                     setEditingToken(false);
                     setBotToken("");
@@ -717,7 +782,7 @@ export function TokenPairingChannelCard({
               className="px-3"
               disabled={!available || busy}
               loading={refreshCodeMutation.isPending}
-              onClick={() => refreshCodeMutation.mutate()}
+              onClick={handleRefreshCode}
               size="compact"
               tone={
                 binding.pairing_locked || isCodeExpired || !visibleActiveCode
@@ -796,7 +861,7 @@ export function TokenPairingChannelCard({
               className="shrink-0 px-3"
               disabled={!available || busy}
               loading={refreshCodeMutation.isPending}
-              onClick={() => refreshCodeMutation.mutate()}
+              onClick={handleRefreshCode}
               size="compact"
               tone="subtle"
               type="button"
@@ -868,10 +933,7 @@ export function TokenPairingChannelCard({
               error={actionError}
               onCancel={() => setConfirmDisconnectOpen(false)}
               onConfirm={() => {
-                if (
-                  disconnectInFlightRef.current ||
-                  disconnectMutation.isPending
-                ) {
+                if (isAnyMutationInFlight()) {
                   return;
                 }
                 disconnectInFlightRef.current = true;

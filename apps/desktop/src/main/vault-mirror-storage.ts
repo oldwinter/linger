@@ -67,6 +67,10 @@ export function storageHosts(
   runtime?: {
     readonly platform?: NodeJS.Platform;
     readonly env?: Readonly<Record<string, string | undefined>>;
+    readonly openObsidianWithXdg?: (
+      url: string,
+      options?: { readonly allowedRoots?: readonly string[] },
+    ) => Promise<void>;
   },
 ) {
   const openPath = (d: string) => shell.openPath(d);
@@ -89,6 +93,9 @@ export function storageHosts(
       },
       openPath,
       openWithXdg,
+      ...(runtime?.openObsidianWithXdg
+        ? { openObsidianWithXdg: runtime.openObsidianWithXdg }
+        : {}),
       showItemInFolder,
       openExternal,
     }),
@@ -106,6 +113,10 @@ export interface VaultMirrorStorageOptions {
   readonly fs?: VaultMirrorStorageFs;
   readonly openPath: (directoryPath: string) => Promise<string>;
   readonly openWithXdg?: (directoryPath: string) => Promise<void>;
+  readonly openObsidianWithXdg?: (
+    url: string,
+    options?: { readonly allowedRoots?: readonly string[] },
+  ) => Promise<void>;
   readonly showItemInFolder: (filePath: string) => void;
   readonly openExternal: (url: string) => Promise<void>;
 }
@@ -154,6 +165,12 @@ export class VaultMirrorStorage implements VaultMirrorStorageHost {
   readonly #fs: VaultMirrorStorageFs;
   readonly #openPath: (directoryPath: string) => Promise<string>;
   readonly #openWithXdg: ((directoryPath: string) => Promise<void>) | undefined;
+  readonly #openObsidianWithXdg:
+    | ((
+        url: string,
+        options?: { readonly allowedRoots?: readonly string[] },
+      ) => Promise<void>)
+    | undefined;
   readonly #showItemInFolder: (filePath: string) => void;
   readonly #openExternal: (url: string) => Promise<void>;
 
@@ -164,6 +181,7 @@ export class VaultMirrorStorage implements VaultMirrorStorageHost {
     this.#fs = options.fs ?? fs;
     this.#openPath = options.openPath;
     this.#openWithXdg = options.openWithXdg;
+    this.#openObsidianWithXdg = options.openObsidianWithXdg;
     this.#showItemInFolder = options.showItemInFolder;
     this.#openExternal = options.openExternal;
   }
@@ -254,7 +272,13 @@ export class VaultMirrorStorage implements VaultMirrorStorageHost {
 
     const obsidianUrl = `obsidian://open?path=${encodeURIComponent(verified.cleanTarget)}`;
     try {
-      await this.#openExternal(obsidianUrl);
+      if (this.#platform === "linux" && this.#openObsidianWithXdg) {
+        await this.#openObsidianWithXdg(obsidianUrl, {
+          allowedRoots: [resolvedRoot.rootReal],
+        });
+      } else {
+        await this.#openExternal(obsidianUrl);
+      }
       return { ok: true };
     } catch (error) {
       return { ok: false, code: "OPEN_FAILED", message: errorMessage(error) };

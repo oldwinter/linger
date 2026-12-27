@@ -89,6 +89,18 @@ type ActiveRoomMember struct {
 	MembershipEpochID string             `json:"membership_epoch_id"`
 }
 
+type ActivityGroupSummary struct {
+	TenantID       string             `json:"tenant_id"`
+	RoomID         string             `json:"room_id"`
+	SegmentKey     string             `json:"segment_key"`
+	EntrySignature string             `json:"entry_signature"`
+	SummaryZh      string             `json:"summary_zh"`
+	SummaryEn      string             `json:"summary_en"`
+	Model          string             `json:"model"`
+	CreatedAt      pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
+}
+
 type Actor struct {
 	ID          string             `json:"id"`
 	TenantID    string             `json:"tenant_id"`

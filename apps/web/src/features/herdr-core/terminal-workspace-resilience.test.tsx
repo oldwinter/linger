@@ -9,7 +9,7 @@ import {
   within,
 } from "@testing-library/react";
 import type { ReactElement } from "react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { isGlobalSearchShortcut } from "@/features/search/search-shortcut";
@@ -33,64 +33,64 @@ import {
   sampleTerminal,
 } from "./terminal-test-fixtures";
 import { TerminalWorkspace } from "./terminal-workspace";
+import { setXtermModulesForTest } from "./xterm-attach-session";
 import { detectDocumentTheme } from "./xterm-theme";
 
 let mockXtermMountCount = 0;
 
-vi.mock("@xterm/xterm", () => {
-  class MockTerminal {
-    cols: number;
-    rows: number;
-    textarea: HTMLTextAreaElement | undefined;
-    readonly options: { theme?: unknown };
-    private customKeyHandler: ((event: KeyboardEvent) => boolean) | null = null;
-    constructor(opts: { cols?: number; rows?: number; theme?: unknown } = {}) {
-      mockXtermMountCount += 1;
-      this.cols = opts.cols ?? 80;
-      this.rows = opts.rows ?? 24;
-      this.options = { theme: opts.theme };
-    }
-    attachCustomKeyEventHandler(handler: (event: KeyboardEvent) => boolean) {
-      this.customKeyHandler = handler;
-    }
-    clear() {}
-    open(container: HTMLElement) {
-      const xtermRoot = document.createElement("div");
-      xtermRoot.className = "xterm";
-      const ta = document.createElement("textarea");
-      ta.className = "xterm-helper-textarea";
-      ta.addEventListener("keydown", (event) => {
-        this.customKeyHandler?.(event);
-      });
-      xtermRoot.appendChild(ta);
-      container.appendChild(xtermRoot);
-      this.textarea = ta;
-    }
-    write() {}
-    resize() {}
-    focus() {
-      this.textarea?.focus();
-    }
-    loadAddon() {}
-    onData() {
-      return { dispose: () => {} };
-    }
-    dispose() {}
+class MockTerminal {
+  cols: number;
+  rows: number;
+  textarea: HTMLTextAreaElement | undefined;
+  readonly options: { theme?: unknown };
+  private customKeyHandler: ((event: KeyboardEvent) => boolean) | null = null;
+  constructor(opts: { cols?: number; rows?: number; theme?: unknown } = {}) {
+    mockXtermMountCount += 1;
+    this.cols = opts.cols ?? 80;
+    this.rows = opts.rows ?? 24;
+    this.options = { theme: opts.theme };
   }
-  return { Terminal: MockTerminal };
+  attachCustomKeyEventHandler(handler: (event: KeyboardEvent) => boolean) {
+    this.customKeyHandler = handler;
+  }
+  clear() {}
+  open(container: HTMLElement) {
+    const xtermRoot = document.createElement("div");
+    xtermRoot.className = "xterm";
+    const ta = document.createElement("textarea");
+    ta.className = "xterm-helper-textarea";
+    ta.addEventListener("keydown", (event) => {
+      this.customKeyHandler?.(event);
+    });
+    xtermRoot.appendChild(ta);
+    container.appendChild(xtermRoot);
+    this.textarea = ta;
+  }
+  write() {}
+  resize() {}
+  focus() {
+    this.textarea?.focus();
+  }
+  loadAddon() {}
+  onData() {
+    return { dispose: () => {} };
+  }
+  dispose() {}
+}
+
+class MockFitAddon {
+  fit() {}
+}
+
+class MockWebLinksAddon {}
+
+beforeEach(() => {
+  setXtermModulesForTest({
+    Terminal: MockTerminal,
+    FitAddon: MockFitAddon,
+    WebLinksAddon: MockWebLinksAddon,
+  });
 });
-
-vi.mock("@xterm/addon-fit", () => ({
-  FitAddon: class MockFitAddon {
-    fit() {}
-  },
-}));
-
-vi.mock("@xterm/addon-web-links", () => ({
-  WebLinksAddon: class MockWebLinksAddon {},
-}));
-
-vi.mock("@xterm/xterm/css/xterm.css", () => ({}));
 
 afterEach(() => {
   cleanup();

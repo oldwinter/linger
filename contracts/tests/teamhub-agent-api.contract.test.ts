@@ -367,4 +367,133 @@ describe("TeamHub Agent API contract", () => {
       routes.filter((route) => !route.startsWith("/api/agent/v1/")),
     ).toEqual([]);
   });
+
+  it("locks canonical AgentDryRunPlan and Wave 3 dry_run/expected_state_version contracts", async () => {
+    const dryRun = await readYaml<ComponentDocument>(
+      "components/agent-dry-run.yaml",
+    );
+    const dryRunSchemas = dryRun.components?.schemas ?? {};
+    expect(dryRunSchemas.AgentDryRunPlan).toMatchObject({
+      additionalProperties: false,
+      required: [
+        "dry_run",
+        "action",
+        "tier",
+        "requires_confirmation",
+        "affected_count",
+        "expected_state_version",
+        "risk_flags",
+        "frozen_diff",
+      ],
+      properties: {
+        dry_run: { type: "boolean", const: true },
+        tier: { $ref: "#/components/schemas/AgentDryRunTier" },
+        requires_confirmation: { type: "boolean" },
+        affected_count: { type: "integer", minimum: 0 },
+      },
+    });
+    expect(dryRunSchemas.AgentDryRunTier?.enum).toEqual(["B", "C"]);
+    expect(dryRunSchemas.AgentDryRunFrozenDiff).toMatchObject({
+      additionalProperties: false,
+      required: ["resource_type", "target_id", "summary", "changes"],
+    });
+
+    const targets: readonly [string, string, string][] = [
+      [
+        "components/agent-room-lifecycle.yaml",
+        "AgentRoomUpdateRequest",
+        "AgentRoomUpdateResponse",
+      ],
+      [
+        "components/agent-room-lifecycle.yaml",
+        "AgentRoomArchiveRequest",
+        "AgentRoomArchiveResponse",
+      ],
+      [
+        "components/agent-room-lifecycle.yaml",
+        "AgentRoomDeleteRequest",
+        "AgentRoomDeleteResponse",
+      ],
+      [
+        "components/agent-wiki-personal.yaml",
+        "AgentWikiAnnotationUpdateRequest",
+        "AgentWikiAnnotationUpdateResponse",
+      ],
+      [
+        "components/agent-wiki-personal.yaml",
+        "AgentWikiAnnotationDeleteRequest",
+        "AgentWikiAnnotationDeleteResponse",
+      ],
+      [
+        "components/agent-studio-alchemy-widgets.yaml",
+        "AgentWidgetDeleteRequest",
+        "AgentWidgetDeleteResponse",
+      ],
+    ];
+    for (const [file, reqName, respName] of targets) {
+      const doc = await readYaml<ComponentDocument>(file);
+      const schemas = doc.components?.schemas ?? {};
+      expect(schemas[reqName]?.properties, reqName).toMatchObject({
+        dry_run: { type: "boolean" },
+        expected_state_version: {
+          type: "string",
+          minLength: 1,
+          maxLength: 256,
+        },
+      });
+      expect(schemas[respName]?.oneOf, respName).toContainEqual({
+        $ref: "./agent-dry-run.yaml#/components/schemas/AgentDryRunPlan",
+      });
+    }
+  });
+
+  it("locks Wave 4 confirmation status and NDJSON event stream contracts", async () => {
+    const confDoc = await readYaml<ComponentDocument>(
+      "components/agent-confirmations.yaml",
+    );
+    const confSchemas = confDoc.components?.schemas ?? {};
+    expect(confSchemas.AgentConfirmationStatus?.enum).toEqual([
+      "pending",
+      "approved",
+      "rejected",
+      "expired",
+      "cancelled",
+    ]);
+    expect(confSchemas.AgentConfirmationExecutionStatus?.enum).toEqual([
+      "pending",
+      "executing",
+      "succeeded",
+      "failed",
+      "unknown",
+    ]);
+    expect(confSchemas.AgentConfirmationStatusResponse).toMatchObject({
+      additionalProperties: false,
+      required: ["request_id", "action", "status", "created_at"],
+    });
+
+    const eventsDoc = await readYaml<ComponentDocument>(
+      "components/agent-events.yaml",
+    );
+    const eventSchemas = eventsDoc.components?.schemas ?? {};
+    expect(eventSchemas.AgentEventStreamType?.enum).toEqual([
+      "message.created",
+      "run.updated",
+      "confirmation.updated",
+      "work_item.updated",
+      "room.updated",
+      "heartbeat",
+    ]);
+    expect(eventSchemas.AgentEventStreamItem).toMatchObject({
+      additionalProperties: false,
+      required: ["seq", "type", "occurred_at"],
+    });
+
+    const spec = await readYaml<OpenApiDocument>(
+      "teamhub-agent-api/openapi.yaml",
+    );
+    expect(spec.paths).toHaveProperty(
+      "/api/agent/v1/confirmations/{requestId}",
+    );
+    expect(spec.paths).toHaveProperty("/api/agent/v1/events/stream");
+  });
 });

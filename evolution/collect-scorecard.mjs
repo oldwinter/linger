@@ -13,6 +13,7 @@ import process from "node:process";
 import { pathToFileURL } from "node:url";
 import { brotliCompressSync, constants as zlibConstants } from "node:zlib";
 
+import { parseFormalReport } from "./formal-report-parser.mjs";
 import {
   DEFAULT_POLICY_PATH,
   computeScorecard,
@@ -487,29 +488,60 @@ function extractVerifyMetrics(data) {
   return out;
 }
 
-function extractFormalMetrics(data) {
-  const out = {};
-  const directViolations = finiteNumber(data.tla_violations ?? data.violations);
-  if (directViolations !== null) {
-    out.tla_violations = directViolations;
-    return out;
+export function extractFormalMetrics(data, options = {}) {
+  const parsed = parseFormalReport(data, options);
+  if (parsed.totalViolationCount > 0) {
+    return { tla_violations: parsed.totalViolationCount };
   }
-  const entries = Array.isArray(data.results)
-    ? data.results
-    : Array.isArray(data.suites)
-      ? data.suites
-      : null;
-  if (entries) {
-    const count = entries.filter(
-      (entry) =>
-        entry &&
-        (entry.status === "violated" ||
-          entry.status === "updated_bug" ||
-          entry.passed === false),
-    ).length;
-    out.tla_violations = count;
+  if (parsed.errors.length > 0 || parsed.passedCount === 0) {
+    return {};
   }
-  return out;
+  return { tla_violations: 0 };
+}
+
+export function aggregateFormalReports(reports, options = {}) {
+  let totalViolations = 0;
+  let validCount = 0;
+  let unknownCount = 0;
+
+  for (const report of reports) {
+    const metrics = extractFormalMetrics(report, options);
+    const count = finiteNumber(metrics.tla_violations);
+    if (count === null) {
+      unknownCount += 1;
+    } else {
+      validCount += 1;
+      totalViolations += count;
+    }
+  }
+
+  if (totalViolations > 0) {
+    return { tla_violations: totalViolations };
+  }
+  if (unknownCount > 0 || validCount === 0) {
+    return {};
+  }
+  return { tla_violations: 0 };
+}
+
+function normalizeFormalPaths(formalOption) {
+  if (formalOption === undefined || formalOption === null) {
+    return [];
+  }
+  if (typeof formalOption === "string") {
+    return formalOption.trim().length > 0 ? [formalOption] : [];
+  }
+  if (Array.isArray(formalOption)) {
+    const paths = [];
+    for (const item of formalOption) {
+      if (typeof item !== "string" || item.trim().length === 0) {
+        throw new Error("formal option entries must be non-empty file paths");
+      }
+      paths.push(item);
+    }
+    return paths;
+  }
+  throw new Error("formal option must be a file path string or array of paths");
 }
 
 function queryGithubSignals(ghRepo, nowMs, warnings) {
@@ -696,9 +728,18 @@ export function collectScorecard(options = {}) {
     collectorsUsed.push("verify");
   }
 
-  if (options.formal) {
-    const formalData = readJsonFile(path.resolve(options.formal));
-    Object.assign(rawMetrics.capabilities, extractFormalMetrics(formalData));
+  const formalPaths = normalizeFormalPaths(options.formal);
+  if (formalPaths.length > 0) {
+    const formalReports = formalPaths.map((formalPath) =>
+      readJsonFile(path.resolve(formalPath)),
+    );
+    const formalMetrics = aggregateFormalReports(formalReports, { repoRoot });
+    if (finiteNumber(formalMetrics.tla_violations) === null) {
+      warnings.push(
+        "Formal verification: one or more reports contained no measurable model results (tla_violations left unknown).",
+      );
+    }
+    Object.assign(rawMetrics.capabilities, formalMetrics);
     collectorsUsed.push("formal");
   }
 
@@ -795,9 +836,18 @@ export function parseCollectArgs(argv) {
       case "--verify":
         options.verify = nextValue();
         break;
-      case "--formal":
-        options.formal = nextValue();
+      case "--formal": {
+        const formalPath = nextValue();
+        if (!formalPath || formalPath.startsWith("-")) {
+          throw new Error(`${arg} requires a value`);
+        }
+        if (options.formal === undefined) {
+          options.formal = [formalPath];
+        } else {
+          options.formal.push(formalPath);
+        }
         break;
+      }
       case "--web-manifest":
         options.webManifest = nextValue();
         break;
@@ -852,7 +902,7 @@ function usageText() {
     "  --memory <path>          Memory benchmark JSON path",
     "  --benchmark <path>       Local model benchmark JSON path",
     "  --verify <path>          Verify / E2E summary JSON path",
-    "  --formal <path>          Formal TLA+ summary JSON path",
+    "  --formal <path>          Formal TLA+/Tear report JSON path (repeatable)",
     "  --web-manifest <path>    Web Vite .vite/manifest.json path",
     "  --gh-repo <owner/repo>   GitHub repository for CI & P0 issue queries",
     "  --repo-root <path>       Repository root directory (default: cwd)",

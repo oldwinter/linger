@@ -6,7 +6,8 @@ import {
   FileImportIcon,
   Loading03Icon,
 } from "@hugeicons/core-free-icons";
-import { type ReactNode, useEffect, useRef, useState } from "react";
+import { QueryClientContext } from "@tanstack/react-query";
+import { type ReactNode, useContext, useEffect, useRef, useState } from "react";
 import { Link } from "react-router";
 
 import { Button, buttonClassName } from "@/components/ui/button";
@@ -16,6 +17,7 @@ import {
   DocumentActionsMenu,
   type RoomDocumentMenuActions,
 } from "@/features/rooms/documents/room-document-actions-menu";
+import { TeamHubError } from "@/features/teamhub/teamhub-client";
 import type {
   TeamHubDocument,
   TeamHubDocumentTreeSummary,
@@ -48,6 +50,23 @@ import {
 import { libraryMessages as m } from "./library.messages";
 import { WorkspaceFileIcon } from "./workspace-file-icon";
 
+const RAW_RUNTIME_ERROR_RE =
+  /^(?:TypeError|ReferenceError|SyntaxError|RangeError|URIError|EvalError|AggregateError|DOMException|AbortError)\b|cannot read propert|undefined is not an object|is not a function|failed to fetch|load failed|networkerror/i;
+
+/**
+ * Surfaces structured TeamHub errors while shielding users from raw JavaScript
+ * runtime exception text such as `TypeError: Cannot read properties...`.
+ */
+export function formatLibraryLoadError(error: Error, fallback: string): string {
+  if (error instanceof TeamHubError) {
+    const message = error.message.trim();
+    if (message && !RAW_RUNTIME_ERROR_RE.test(message)) {
+      return message;
+    }
+  }
+  return fallback;
+}
+
 /** Library rows come from the smart view (with access sources) or a folder's tree items. */
 export type LibraryRowDocument = TeamHubDocumentTreeSummary &
   Partial<Pick<TeamHubDocument, "from">>;
@@ -59,12 +78,14 @@ export type LibraryRowDocument = TeamHubDocumentTreeSummary &
 export function RecentDocumentCards({
   documents,
   error,
+  onRetry,
   pending,
   tenantId,
   trailing,
 }: {
   documents: TeamHubDocument[];
   error: Error | null;
+  onRetry?: () => void;
   pending: boolean;
   tenantId: string;
   /** Cards after the opened Documents: the guides. */
@@ -72,6 +93,7 @@ export function RecentDocumentCards({
 }) {
   const translation = useTranslation();
   const { t } = translation;
+  const queryClient = useContext(QueryClientContext);
   // The row is only mounted with its cards, so it is measured again whenever
   // it comes back after loading or an error.
   const shown = !pending && !error;
@@ -107,9 +129,24 @@ export function RecentDocumentCards({
       {pending ? (
         <RecentCardsSkeleton label={t(m.loadingDocuments)} />
       ) : error ? (
-        <p className="py-6 text-sm text-app-danger" role="alert">
-          {error.message || t(m.recentUnavailable)}
-        </p>
+        <div
+          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card px-4 py-4 text-sm text-app-danger"
+          role="alert"
+        >
+          <p>{formatLibraryLoadError(error, t(m.recentUnavailable))}</p>
+          {onRetry || queryClient ? (
+            <Button
+              onClick={() => {
+                if (onRetry) onRetry();
+                else void queryClient?.invalidateQueries();
+              }}
+              size="compact"
+              tone="secondary"
+            >
+              {t(m.retryUpload)}
+            </Button>
+          ) : null}
+        </div>
       ) : (
         <div
           className="workspace-recent-cards"
@@ -268,6 +305,7 @@ export function LibraryDocumentResults({
   onQuickDelete,
   trailing,
   onOpenFolder,
+  onRetry,
   onToggleFolderSelected,
   onToggleSelected,
   documentActions,
@@ -291,6 +329,7 @@ export function LibraryDocumentResults({
   onClearFilters?: () => void;
   onCopy: (document: LibraryRowDocument) => void;
   onOpenFolder: (folderId: string) => void;
+  onRetry?: () => void;
   onQuickDelete?: (document: TeamHubDocumentTreeSummary) => void;
   onToggleFolderSelected?: (folderId: string, shiftKey: boolean) => void;
   onToggleSelected?: (documentId: string, shiftKey: boolean) => void;
@@ -308,14 +347,30 @@ export function LibraryDocumentResults({
 }) {
   const translation = useTranslation();
   const { t } = translation;
+  const queryClient = useContext(QueryClientContext);
   if (pending) {
     return <DocumentRowsSkeleton label={t(m.loadingDocuments)} />;
   }
   if (error) {
     return (
-      <p className="py-16 text-center text-sm text-app-danger" role="alert">
-        {error.message || t(m.listUnavailable)}
-      </p>
+      <div
+        className="flex flex-col items-center justify-center gap-3 py-16 text-center text-sm text-app-danger"
+        role="alert"
+      >
+        <p>{formatLibraryLoadError(error, t(m.listUnavailable))}</p>
+        {onRetry || queryClient ? (
+          <Button
+            onClick={() => {
+              if (onRetry) onRetry();
+              else void queryClient?.invalidateQueries();
+            }}
+            size="compact"
+            tone="secondary"
+          >
+            {t(m.retryUpload)}
+          </Button>
+        ) : null}
+      </div>
     );
   }
   const showUnlinked = anyLinked(documents);

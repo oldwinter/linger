@@ -12,7 +12,10 @@ import {
   checkCrossPlatformIpv6SsrfParity,
   checkPermissionOutputGuardParity,
 } from "./cross-layer-security-ratchet.mjs";
-import { checkTearKnownBugCeiling } from "./run-tear-suite.mjs";
+import {
+  checkTearKnownBugCeiling,
+  checkTearModelInventory,
+} from "./run-tear-suite.mjs";
 import {
   checkTaskWikiContextAuthIsolation,
   checkVoiceMediaLiveKitHardening,
@@ -984,6 +987,7 @@ export function runAllAntiRegressionRatchets(
     checkAvatarValidationParity(repoRoot),
     checkRuntimeStatusEventDbParity(repoRoot, baseline),
     checkDaemonDarwinMallocGuard(repoRoot),
+    checkTearModelInventory(repoRoot, baseline),
     checkSlimPackRuntimeParity(repoRoot, baseline),
     checkTearKnownBugCeiling(repoRoot, baseline),
     checkTaskWikiContextAuthIsolation(repoRoot),
@@ -1061,22 +1065,31 @@ export function runAllAntiRegressionRatchets(
     checkRound48OfflineExcerptRedactionRatchet(repoRoot, baseline),
     checkRound49ModelQueueConcurrencyRatchet(repoRoot, baseline),
   ];
-  const violations = checks.flatMap((check) => check.violations);
+  const violations = checks.flatMap((check) => check.violations ?? []);
   const ratchetDownCandidates = checks.flatMap(
-    (check) => check.ratchetDownCandidates,
+    (check) => check.ratchetDownCandidates ?? [],
+  );
+  const ratchetUpCandidates = checks.flatMap(
+    (check) => check.ratchetUpCandidates ?? [],
   );
   return {
     ok: violations.length === 0,
     checks,
     violations,
     ratchetDownCandidates,
+    ratchetUpCandidates,
   };
 }
 
 function main() {
   const args = process.argv.slice(2);
   const asJson = args.includes("--json");
-  const result = runAllAntiRegressionRatchets();
+  const repoFlagIdx = args.indexOf("--repo");
+  const repoRoot =
+    repoFlagIdx >= 0 && args[repoFlagIdx + 1]
+      ? path.resolve(args[repoFlagIdx + 1])
+      : DEFAULT_REPO_ROOT;
+  const result = runAllAntiRegressionRatchets(repoRoot);
 
   if (asJson) {
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
@@ -1092,6 +1105,16 @@ function main() {
       for (const candidate of result.ratchetDownCandidates) {
         process.stdout.write(
           `  - [${candidate.guard}] ${candidate.file}: baseline=${JSON.stringify(candidate.baseline)} actual=${JSON.stringify(candidate.actual)}\n`,
+        );
+      }
+    }
+    if (result.ratchetUpCandidates.length > 0) {
+      process.stdout.write(
+        `\nRatchet-up candidates (${result.ratchetUpCandidates.length}) — consider raising monotonic floors in evolution/guards/ratchet-baselines.json:\n`,
+      );
+      for (const candidate of result.ratchetUpCandidates) {
+        process.stdout.write(
+          `  - [${candidate.guard}] baseline=${JSON.stringify(candidate.baseline)} actual=${JSON.stringify(candidate.actual)}\n`,
         );
       }
     }

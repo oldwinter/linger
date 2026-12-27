@@ -58,6 +58,7 @@ func (f *fakePresetResetLibrary) ReloadAndWaitLoaded(_ context.Context, _ string
 }
 
 func TestDaemonResetLocalModelDefaultsClearsPresetsAndRollsBackOnReloadError(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	store := localmodels.NewModelPresetStore(stateDir, nil)
 	ctxLen := uint64(16384)
@@ -116,6 +117,7 @@ func (c *captureModelInvoker) Invoke(_ context.Context, req provider.ModelInvoke
 func (c *captureModelInvoker) Close() {}
 
 func TestDaemonModelInvokeAppliesSavedLocalPresetDefaults(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	store := localmodels.NewModelPresetStore(stateDir, nil)
 	modelID := "qwen3-4b:Q4_K_M"
@@ -183,6 +185,7 @@ func TestDaemonModelInvokeAppliesSavedLocalPresetDefaults(t *testing.T) {
 }
 
 func TestGlobalImmediateDeletePresetsClearsFrozenSessionAndRevertsInferenceToDefaults(t *testing.T) {
+	t.Parallel()
 	// Regression for P1-7: DELETE /v1/local-models/presets?apply_now=true
 	// (global immediate delete) must have a single transaction owner so frozen
 	// active presets (0.85 / 2000) are cleared, the loaded model reloads, and
@@ -347,6 +350,7 @@ func TestGlobalImmediateDeletePresetsClearsFrozenSessionAndRevertsInferenceToDef
 }
 
 func TestR3P2_1_GlobalImmediateDeleteFailureCompensatesGlobalOMLXMaxContextAndKnobs(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	var failModelB atomic.Bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -488,6 +492,7 @@ func TestR3P2_1_GlobalImmediateDeleteFailureCompensatesGlobalOMLXMaxContextAndKn
 }
 
 func TestR3P2_5_MaxTokensOnlyClampedConsistentlyAcrossGetEffectivePiAndDaemonInvoke(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
@@ -628,6 +633,7 @@ func TestR3P2_5_MaxTokensOnlyClampedConsistentlyAcrossGetEffectivePiAndDaemonInv
 }
 
 func TestR4P1_4_TargetedResetBFailureNeverOverwritesModelA(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	loadBEntered := make(chan struct{}, 2)
 	releaseLoadB := make(chan struct{})
@@ -781,6 +787,7 @@ func TestR4P1_4_TargetedResetBFailureNeverOverwritesModelA(t *testing.T) {
 }
 
 func TestR4P1_5_StrictPiSyncRunsBeforeLocalHealthSQLiteCommitAndRollsBackOnCommitErr(t *testing.T) {
+	t.Parallel()
 	readPiMaxTokens := func(t *testing.T, stateDir string) []uint64 {
 		t.Helper()
 		raw, err := os.ReadFile(filepath.Join(localmodels.ManagedPiDir(stateDir), "models.json"))
@@ -1131,6 +1138,7 @@ func TestR4P1_5_StrictPiSyncRunsBeforeLocalHealthSQLiteCommitAndRollsBackOnCommi
 }
 
 func TestR4P1_8_GlobalResetSuccessPreservesPostReloadDeferredFreezeOnModelA(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	var loadsA atomic.Int32
 	var blockB atomic.Bool
@@ -1297,6 +1305,7 @@ func TestR4P1_8_GlobalResetSuccessPreservesPostReloadDeferredFreezeOnModelA(t *t
 }
 
 func TestR4P2_2_PartialIdleTTLFanoutFailureRollsBackUpdatedModel(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	var mu sync.Mutex
 	remoteTTL := map[string]int{
@@ -1406,6 +1415,7 @@ func TestR4P2_2_PartialIdleTTLFanoutFailureRollsBackUpdatedModel(t *testing.T) {
 }
 
 func TestR4P2_3_FailedGlobalResetCompensatesPerModelMaxConcurrencyOverride(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	var failModelA atomic.Bool
 
@@ -1512,6 +1522,7 @@ func TestR4P2_3_FailedGlobalResetCompensatesPerModelMaxConcurrencyOverride(t *te
 }
 
 func TestR4P2_7_DaemonResetLocalModelDefaultsRespectsCallerContextCancellationWhileQueued(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	loadBEntered := make(chan struct{}, 2)
 	releaseLoadB := make(chan struct{})
@@ -1625,6 +1636,7 @@ func TestR4P2_7_DaemonResetLocalModelDefaultsRespectsCallerContextCancellationWh
 }
 
 func TestR5P1_1_GlobalResetFailurePreservesUntouchedModelADeferredFreeze(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	var loadsA atomic.Int32
 	var failModelB atomic.Bool
@@ -1804,6 +1816,7 @@ func TestR5P1_1_GlobalResetFailurePreservesUntouchedModelADeferredFreeze(t *test
 }
 
 func TestR5P1_3_GlobalContextOnlyOverrideWithNoPresetsRunsStrictPiSyncBeforeSQLiteCommit(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -1930,6 +1943,7 @@ func TestR5P1_3_GlobalContextOnlyOverrideWithNoPresetsRunsStrictPiSyncBeforeSQLi
 }
 
 func TestR5P2_1_ModelSourceApplyLockDefersStrictPiSyncAndFailsClosedWithoutDroppingSQLite(t *testing.T) {
+	t.Parallel()
 	runSub := func(t *testing.T, corruptTracker bool) {
 		stateDir := t.TempDir()
 		var bLoaded atomic.Bool
@@ -2102,6 +2116,7 @@ func TestR5P2_1_ModelSourceApplyLockDefersStrictPiSyncAndFailsClosedWithoutDropp
 }
 
 func TestR5P2_2_TargetedResetBSucceedsDespiteConcurrentDeferredEditOnSameModelB(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	var pauseB atomic.Bool
 	loadBEntered := make(chan struct{}, 2)
@@ -2255,6 +2270,7 @@ func TestR5P2_2_TargetedResetBSucceedsDespiteConcurrentDeferredEditOnSameModelB(
 }
 
 func TestR5P2_3_FailedResetAndRealSQLiteCommitFailureRestorePiCompactionOverrideAndSettings(t *testing.T) {
+	t.Parallel()
 	readCompactionSettings := func(t *testing.T, stateDir, piKey string) (reserve, keep int, found bool) {
 		t.Helper()
 		settingsPath := filepath.Join(localmodels.ManagedPiDir(stateDir), "settings.json")
@@ -2593,6 +2609,7 @@ func (w *r6SyncPiHookLibrary) SyncPiProfileStrict() error {
 }
 
 func TestR6P1_1_DaemonGlobalResetRollbackDoesNotOverwriteUnloadedAndReloadedModelA(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	dbPath := filepath.Join(t.TempDir(), "health.sqlite")
 
@@ -2830,6 +2847,7 @@ func TestR6P1_1_DaemonGlobalResetRollbackDoesNotOverwriteUnloadedAndReloadedMode
 }
 
 func TestR6P1_3_DaemonGlobalResetFailurePreservesNewerOwnerBProcessLimitsAcrossCancelAndCommitErr(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX shell placeholder binary test")
 	}
@@ -3147,12 +3165,15 @@ func TestR6P1_3_DaemonGlobalResetFailurePreservesNewerOwnerBProcessLimitsAcrossC
 	}
 
 	t.Run("caller_cancel_after_b_loads_9gb_3gb", func(t *testing.T) {
+		t.Parallel()
 		runCase(t, 18, "2GB", 9, "3GB", 0, "cancel")
 	})
 	t.Run("real_sqlite_tx_commit_failure_after_b_loads_11gb_3gb", func(t *testing.T) {
+		t.Parallel()
 		runCase(t, 9, "2GB", 11, "3GB", 0, "commit_err")
 	})
 	t.Run("custom_global_concurrency_resynthesized_with_b_override_preserved", func(t *testing.T) {
+		t.Parallel()
 		runCase(t, 18, "2GB", 9, "3GB", 4, "commit_err")
 	})
 }

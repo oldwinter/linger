@@ -64,11 +64,12 @@ var (
 // path under the owner's mailbox and its JSON. A started login's device code
 // stays in this process, so it never crosses the wire.
 type FeishuMail struct {
-	resolve func() (string, error)
-	env     []string
-	now     func() time.Time
-	mu      sync.Mutex
-	logins  map[string]feishuLogin
+	resolve    func() (string, error)
+	env        []string
+	now        func() time.Time
+	waitMargin time.Duration
+	mu         sync.Mutex
+	logins     map[string]feishuLogin
 }
 
 type feishuLogin struct {
@@ -276,8 +277,12 @@ func (m *FeishuMail) loginWait(ctx context.Context, binary string, arguments jso
 	}
 	waitCtx := ctx
 	if deadline, has := ctx.Deadline(); has {
+		margin := m.waitMargin
+		if margin <= 0 {
+			margin = loginWaitMargin
+		}
 		var cancel context.CancelFunc
-		waitCtx, cancel = context.WithDeadline(ctx, deadline.Add(-loginWaitMargin))
+		waitCtx, cancel = context.WithDeadline(ctx, deadline.Add(-margin))
 		defer cancel()
 	}
 	_, failure := m.run(waitCtx, binary, []string{"auth", "login", "--device-code", login.deviceCode, "--json"}, nil)

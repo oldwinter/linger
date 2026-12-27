@@ -20,6 +20,7 @@ import (
 )
 
 func TestHerdrCoreWaveB3FeaturesAuthZEnrichmentAndTools(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	stateDir := t.TempDir()
 	repoDir := filepath.Join(home, "repo-b3")
@@ -188,6 +189,7 @@ func mustJSONStr(s string) string {
 }
 
 func TestHerdrCoreArchiveReopenUsesArgvAndRejectsInjection(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	stateDir := t.TempDir()
 	workDir := t.TempDir()
@@ -251,6 +253,7 @@ func TestHerdrCoreArchiveReopenUsesArgvAndRejectsInjection(t *testing.T) {
 }
 
 func TestHerdrCoreUXBackgroundLoopDrivesScheduledSendAndAutoResume(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	srv := newFakeHerdrCoreServer(t)
 	srv.terminals["t1"] = herdrcore.Terminal{
@@ -365,6 +368,7 @@ func TestHerdrCoreUXBackgroundLoopDrivesScheduledSendAndAutoResume(t *testing.T)
 }
 
 func TestHerdrCoreUXBackgroundLoopOptInSleepHMACAndParkedHolds(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	srv := newFakeHerdrCoreServer(t)
 

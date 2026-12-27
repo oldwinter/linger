@@ -76,6 +76,10 @@ var (
 	// ErrImportConfirmationRequired blocks import without explicit user approval
 	// and an idempotency operation_id.
 	ErrImportConfirmationRequired = errors.New("lingerpack import requires explicit confirmation and operation_id")
+	// ErrImportApplyAborted reports that an in-flight import leader terminated
+	// unexpectedly (for example due to a panic or runtime.Goexit) before
+	// completing.
+	ErrImportApplyAborted = errors.New("lingerpack import aborted unexpectedly")
 )
 
 var (

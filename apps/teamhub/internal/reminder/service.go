@@ -29,19 +29,26 @@ import (
 // status transition.
 type RoutineRunSettledHook func(ctx context.Context, tenantID, routineID, status string) error
 
+// RoutinePauseChecker reports whether a Room Routine owned by ownerAccountID
+// in (tenantID, roomID, agentActorID) is halted by a paused enclosing Project
+// Context Zone owned by the same account.
+type RoutinePauseChecker func(ctx context.Context, tenantID, ownerAccountID, roomID, agentActorID string) (paused bool, reason string)
+
 type Service struct {
-	pool              *pgxpool.Pool
-	instanceID        string
-	mu                sync.RWMutex
-	now               func() time.Time
-	feishuMail        FeishuMailFeed
-	precheck          PrecheckRunner
-	quotaTaskResumer  QuotaTaskResumer
-	runCanceler       RunCanceler
-	externalDeliverer ExternalDeliveryDispatcher
-	activityLedger    *networkactivity.Ledger
-	paused            func() bool
-	runSettledHooks   []RoutineRunSettledHook
+	pool                *pgxpool.Pool
+	instanceID          string
+	mu                  sync.RWMutex
+	now                 func() time.Time
+	feishuMail          FeishuMailFeed
+	precheck            PrecheckRunner
+	quotaGuard          QuotaGuardEvaluator
+	quotaTaskResumer    QuotaTaskResumer
+	runCanceler         RunCanceler
+	externalDeliverer   ExternalDeliveryDispatcher
+	activityLedger      *networkactivity.Ledger
+	paused              func() bool
+	routinePauseChecker RoutinePauseChecker
+	runSettledHooks     []RoutineRunSettledHook
 
 	cancelMu                 sync.Mutex
 	inFlightCancelTokens     map[string]struct{}
@@ -112,6 +119,63 @@ func (s *Service) isPaused() bool {
 	return fn != nil && fn()
 }
 
+// SetRoutinePauseChecker configures an optional room/agent-scoped pause
+// predicate (used by Ops Canvas Project Context Zones) so scheduled and
+// event-driven routines inside a paused zone cleanly skip without waking agents.
+func (s *Service) SetRoutinePauseChecker(fn RoutinePauseChecker) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.routinePauseChecker = fn
+	s.mu.Unlock()
+}
+
+func (s *Service) isRoutinePausedByZone(ctx context.Context, tenantID, ownerAccountID, roomID, agentActorID string) (bool, string) {
+	if s == nil {
+		return false, ""
+	}
+	s.mu.RLock()
+	fn := s.routinePauseChecker
+	s.mu.RUnlock()
+	if fn == nil {
+		return false, ""
+	}
+	return fn(ctx, tenantID, ownerAccountID, roomID, agentActorID)
+}
+
+// HasRoutinePauseChecker reports whether a RoutinePauseChecker is configured.
+func (s *Service) HasRoutinePauseChecker() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.routinePauseChecker != nil
+}
+
+// resolveRoutineOwnerAccountID resolves the authoritative Human owner account ID
+// for a Room Routine (via EventOwnerActorID, CreatedByActorID human/sponsor, or
+// template agent sponsor). Returns "" when no human owner account exists so
+// human-owned Project Context Zones never match unowned routines.
+func resolveRoutineOwnerAccountID(ctx context.Context, queries *store.Queries, record store.RoomReminder) string {
+	if queries == nil || strings.TrimSpace(record.TenantID) == "" {
+		return ""
+	}
+	ownerActorID, err := resolveExistingEventOwnedRoutineOwnerTx(ctx, queries, record.TenantID, record)
+	if err != nil || strings.TrimSpace(ownerActorID) == "" {
+		return ""
+	}
+	owner, err := queries.GetActor(ctx, store.GetActorParams{
+		ID:       ownerActorID,
+		TenantID: record.TenantID,
+	})
+	if err != nil || owner.Kind != "human" || !owner.AccountID.Valid {
+		return ""
+	}
+	return strings.TrimSpace(owner.AccountID.String)
+}
+
 // SetPrecheckRunner configures the controlled precheck hook invoked before a
 // scheduled Routine with precheck_command wakes an Agent.
 func (s *Service) SetPrecheckRunner(runner PrecheckRunner) {
@@ -131,6 +195,27 @@ func (s *Service) getPrecheck() PrecheckRunner {
 	runner := s.precheck
 	s.mu.RUnlock()
 	return runner
+}
+
+// SetQuotaGuard configures the lock-free high-quota guard evaluated before a
+// scheduled Routine wakes an Agent.
+func (s *Service) SetQuotaGuard(guard QuotaGuardEvaluator) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.quotaGuard = guard
+	s.mu.Unlock()
+}
+
+func (s *Service) getQuotaGuard() QuotaGuardEvaluator {
+	if s == nil {
+		return nil
+	}
+	s.mu.RLock()
+	guard := s.quotaGuard
+	s.mu.RUnlock()
+	return guard
 }
 
 func (s *Service) getFeishuMail() FeishuMailFeed {

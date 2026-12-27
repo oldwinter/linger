@@ -12,6 +12,7 @@ import (
 )
 
 func TestPublicChannelGuardPostgres1491(t *testing.T) {
+	t.Parallel()
 	dbURL := os.Getenv("TEST_DATABASE_URL")
 	if dbURL == "" {
 		t.Skip("TEST_DATABASE_URL is not set")

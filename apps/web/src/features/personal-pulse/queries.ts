@@ -288,10 +288,11 @@ export function useRecordMomentFeedback(tenantId: string) {
 export function usePersonalIdeas(
   tenantId: string,
   status: IdeaStatusFilter = "all",
+  options?: { readonly enabled?: boolean },
 ) {
   const runtime = useOptionalTeamHubRuntime();
   return useQuery({
-    enabled: Boolean(runtime && tenantId),
+    enabled: Boolean(runtime && tenantId) && (options?.enabled ?? true),
     placeholderData: keepPreviousData,
     queryFn: async () => {
       if (!runtime) {
@@ -475,11 +476,12 @@ export function usePromoteIdeaToGoal(tenantId: string) {
 export function usePersonalGoals(
   tenantId: string,
   status: GoalStatusFilter = "all",
+  options?: { readonly enabled?: boolean },
 ) {
   const runtime = useOptionalTeamHubRuntime();
   const { language } = useTranslation();
   return useQuery({
-    enabled: Boolean(runtime && tenantId),
+    enabled: Boolean(runtime && tenantId) && (options?.enabled ?? true),
     placeholderData: keepPreviousData,
     queryFn: async () => {
       if (!runtime) {

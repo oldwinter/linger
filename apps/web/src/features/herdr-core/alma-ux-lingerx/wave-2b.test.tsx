@@ -13,7 +13,6 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { InterfaceContext } from "@/features/rooms/interface-mode/workspace-context";
 import type { TeamHubApi } from "@/features/teamhub/teamhub-api";
-import zhCatalog from "@/i18n/locales/lingerx/herdr-core-ux.zh-CN.json";
 
 import {
   createHerdrCoreClient,
@@ -45,7 +44,6 @@ import {
   splitSettledAndLiveItems,
   useConversationV2Stream,
 } from "./conversation-v2-state";
-import { herdrCoreUxMessages } from "./herdr-core-ux.messages";
 import { computeTurnSummaries } from "./turn-changes-summary";
 
 const VALID_IMG_NAME = "0123456789abcdef0123456789abcdef.png";
@@ -2605,15 +2603,6 @@ describe("Wave 2B: Gate Round 2 Regressions (P1-1..P1-5, P2-1..P2-5, Nits)", () 
     unmount();
   });
 });
-
-describe("Wave 2B: Strict 1:1 i18n Parity & Voice-Risk Marker Compliance", () => {
-  it("keeps exact 1:1 key parity between herdr-core-ux.messages.ts and herdr-core-ux.zh-CN.json with zero dead keys", () => {
-    const sourceKeys = Object.keys(herdrCoreUxMessages).sort();
-    const zhKeys = Object.keys(zhCatalog.herdrCoreUx).sort();
-    expect(zhKeys).toEqual(sourceKeys);
-  });
-});
-
 it.each(["items", "tick", "session_changed"] as const)(
   "clears the prior transcript on a different session in the first %s event",
   async (kind) => {

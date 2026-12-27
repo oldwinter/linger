@@ -206,6 +206,42 @@ func (e ActionHomeVerbKind) Valid() bool {
 	}
 }
 
+// Defines values for ActivityGroupSummaryEntryKind.
+const (
+	ActivityGroupSummaryEntryKindAgentComm      ActivityGroupSummaryEntryKind = "agent_comm"
+	ActivityGroupSummaryEntryKindAgentDispatch  ActivityGroupSummaryEntryKind = "agent_dispatch"
+	ActivityGroupSummaryEntryKindAgentProgress  ActivityGroupSummaryEntryKind = "agent_progress"
+	ActivityGroupSummaryEntryKindBackgroundTask ActivityGroupSummaryEntryKind = "background_task"
+	ActivityGroupSummaryEntryKindMemoryUpdate   ActivityGroupSummaryEntryKind = "memory_update"
+	ActivityGroupSummaryEntryKindRoomNotice     ActivityGroupSummaryEntryKind = "room_notice"
+	ActivityGroupSummaryEntryKindSettledCard    ActivityGroupSummaryEntryKind = "settled_card"
+	ActivityGroupSummaryEntryKindWorkItem       ActivityGroupSummaryEntryKind = "work_item"
+)
+
+// Valid indicates whether the value is a known member of the ActivityGroupSummaryEntryKind enum.
+func (e ActivityGroupSummaryEntryKind) Valid() bool {
+	switch e {
+	case ActivityGroupSummaryEntryKindAgentComm:
+		return true
+	case ActivityGroupSummaryEntryKindAgentDispatch:
+		return true
+	case ActivityGroupSummaryEntryKindAgentProgress:
+		return true
+	case ActivityGroupSummaryEntryKindBackgroundTask:
+		return true
+	case ActivityGroupSummaryEntryKindMemoryUpdate:
+		return true
+	case ActivityGroupSummaryEntryKindRoomNotice:
+		return true
+	case ActivityGroupSummaryEntryKindSettledCard:
+		return true
+	case ActivityGroupSummaryEntryKindWorkItem:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for ActorKind.
 const (
 	ActorKindAgent ActorKind = "agent"
@@ -11840,6 +11876,48 @@ func (e OpsCanvasHandoffTrigger) Valid() bool {
 	}
 }
 
+// Defines values for OpsCanvasMobileOutlineApprovalKind.
+const (
+	OpsCanvasMobileOutlineApprovalKindApproval        OpsCanvasMobileOutlineApprovalKind = "approval"
+	OpsCanvasMobileOutlineApprovalKindHandoffApproval OpsCanvasMobileOutlineApprovalKind = "handoff_approval"
+	OpsCanvasMobileOutlineApprovalKindTerminalAlert   OpsCanvasMobileOutlineApprovalKind = "terminal_alert"
+)
+
+// Valid indicates whether the value is a known member of the OpsCanvasMobileOutlineApprovalKind enum.
+func (e OpsCanvasMobileOutlineApprovalKind) Valid() bool {
+	switch e {
+	case OpsCanvasMobileOutlineApprovalKindApproval:
+		return true
+	case OpsCanvasMobileOutlineApprovalKindHandoffApproval:
+		return true
+	case OpsCanvasMobileOutlineApprovalKindTerminalAlert:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for OpsCanvasMobileOutlineSectionKey.
+const (
+	OpsCanvasMobileOutlineSectionActiveItems       OpsCanvasMobileOutlineSectionKey = "active_items"
+	OpsCanvasMobileOutlineSectionNeedsYouApprovals OpsCanvasMobileOutlineSectionKey = "needs_you_approvals"
+	OpsCanvasMobileOutlineSectionZones             OpsCanvasMobileOutlineSectionKey = "zones"
+)
+
+// Valid indicates whether the value is a known member of the OpsCanvasMobileOutlineSectionKey enum.
+func (e OpsCanvasMobileOutlineSectionKey) Valid() bool {
+	switch e {
+	case OpsCanvasMobileOutlineSectionActiveItems:
+		return true
+	case OpsCanvasMobileOutlineSectionNeedsYouApprovals:
+		return true
+	case OpsCanvasMobileOutlineSectionZones:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for OpsCanvasNodeKind.
 const (
 	OpsCanvasNodeKindAgent      OpsCanvasNodeKind = "agent"
@@ -11939,6 +12017,42 @@ func (e OpsCanvasViewMode) Valid() bool {
 	case OpsCanvasViewModeLanes:
 		return true
 	case OpsCanvasViewModeTopology:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for OpsCanvasZoneMemberKind.
+const (
+	OpsCanvasZoneMemberKindAgent OpsCanvasZoneMemberKind = "agent"
+	OpsCanvasZoneMemberKindRoom  OpsCanvasZoneMemberKind = "room"
+)
+
+// Valid indicates whether the value is a known member of the OpsCanvasZoneMemberKind enum.
+func (e OpsCanvasZoneMemberKind) Valid() bool {
+	switch e {
+	case OpsCanvasZoneMemberKindAgent:
+		return true
+	case OpsCanvasZoneMemberKindRoom:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for OpsCanvasZoneWikiRefKind.
+const (
+	OpsCanvasZoneWikiRefKindDocument OpsCanvasZoneWikiRefKind = "document"
+	OpsCanvasZoneWikiRefKindWikiPage OpsCanvasZoneWikiRefKind = "wiki_page"
+)
+
+// Valid indicates whether the value is a known member of the OpsCanvasZoneWikiRefKind enum.
+func (e OpsCanvasZoneWikiRefKind) Valid() bool {
+	switch e {
+	case OpsCanvasZoneWikiRefKindDocument:
+		return true
+	case OpsCanvasZoneWikiRefKindWikiPage:
 		return true
 	default:
 		return false
@@ -19038,6 +19152,48 @@ type ActionHomeWorkItemTarget struct {
 	WorkItemId Id `json:"work_item_id"`
 }
 
+// ActivityGroupSummaryBatchRequest defines model for ActivityGroupSummaryBatchRequest.
+type ActivityGroupSummaryBatchRequest struct {
+	Items []ActivityGroupSummaryItem `json:"items"`
+
+	// ReadOnly When true, return cached summaries only without enqueueing background generation.
+	ReadOnly *bool `json:"read_only,omitempty"`
+}
+
+// ActivityGroupSummaryBatchResponse defines model for ActivityGroupSummaryBatchResponse.
+type ActivityGroupSummaryBatchResponse struct {
+	Pending   []string                             `json:"pending"`
+	Summaries map[string]ActivityGroupSummaryValue `json:"summaries"`
+}
+
+// ActivityGroupSummaryEntry Minimal-disclosure metadata for one collapsed activity entry. Never carries full tool stdout, file bodies, or stack traces.
+type ActivityGroupSummaryEntry struct {
+	Action  *string                       `json:"action,omitempty"`
+	Actor   *string                       `json:"actor,omitempty"`
+	Id      string                        `json:"id"`
+	Kind    ActivityGroupSummaryEntryKind `json:"kind"`
+	Status  *string                       `json:"status,omitempty"`
+	Subject *string                       `json:"subject,omitempty"`
+	Target  *string                       `json:"target,omitempty"`
+}
+
+// ActivityGroupSummaryEntryKind defines model for ActivityGroupSummaryEntryKind.
+type ActivityGroupSummaryEntryKind string
+
+// ActivityGroupSummaryItem defines model for ActivityGroupSummaryItem.
+type ActivityGroupSummaryItem struct {
+	Entries        []ActivityGroupSummaryEntry `json:"entries"`
+	EntrySignature *string                     `json:"entry_signature,omitempty"`
+	SegmentKey     string                      `json:"segment_key"`
+}
+
+// ActivityGroupSummaryValue defines model for ActivityGroupSummaryValue.
+type ActivityGroupSummaryValue struct {
+	En    string  `json:"en"`
+	Model *string `json:"model,omitempty"`
+	Zh    string  `json:"zh"`
+}
+
 // Actor defines model for Actor.
 type Actor struct {
 	// AccountId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
@@ -22361,6 +22517,16 @@ type CreateOpsCanvasHandoffWireRequest struct {
 	Trigger OpsCanvasHandoffTrigger `json:"trigger"`
 }
 
+// CreateOpsCanvasProjectZoneRequest defines model for CreateOpsCanvasProjectZoneRequest.
+type CreateOpsCanvasProjectZoneRequest struct {
+	Color          *string                      `json:"color,omitempty"`
+	MemberAgentIds *[]string                    `json:"memberAgentIds,omitempty"`
+	MemberRoomIds  *[]string                    `json:"memberRoomIds,omitempty"`
+	OperationId    *string                      `json:"operationId,omitempty"`
+	SharedWikiRefs *[]OpsCanvasZoneWikiRefInput `json:"sharedWikiRefs,omitempty"`
+	Title          string                       `json:"title"`
+}
+
 // CreateOpsCanvasQueueAfterRequest defines model for CreateOpsCanvasQueueAfterRequest.
 type CreateOpsCanvasQueueAfterRequest struct {
 	Note          *string `json:"note,omitempty"`
@@ -23402,6 +23568,14 @@ type DeleteOpsCanvasHandoffWireResponse struct {
 	LastRunReceipt                  *OpsCanvasNullableHandoffRunReceipt `json:"lastRunReceipt,omitempty"`
 	UntouchedRunningDownstreamCount int                                 `json:"untouchedRunningDownstreamCount"`
 	WireId                          string                              `json:"wireId"`
+}
+
+// DeleteOpsCanvasProjectZoneResponse defines model for DeleteOpsCanvasProjectZoneResponse.
+type DeleteOpsCanvasProjectZoneResponse struct {
+	Deleted            bool   `json:"deleted"`
+	RevokedMemberCount int    `json:"revokedMemberCount"`
+	RevokedSlotCount   int    `json:"revokedSlotCount"`
+	ZoneId             string `json:"zoneId"`
 }
 
 // DesktopHandoffAction defines model for DesktopHandoffAction.
@@ -32841,6 +33015,110 @@ type OpsCanvasLayoutUpdateRequest struct {
 	Viewport *OpsCanvasViewport `json:"viewport,omitempty"`
 }
 
+// OpsCanvasMobileOutlineApprovalItem defines model for OpsCanvasMobileOutlineApprovalItem.
+type OpsCanvasMobileOutlineApprovalItem struct {
+	AgentId    *string `json:"agentId,omitempty"`
+	ApprovalId *string `json:"approvalId,omitempty"`
+
+	// Kind Category of red-light Needs-You item prioritized at the top of the mobile outline.
+	Kind        OpsCanvasMobileOutlineApprovalKind `json:"kind"`
+	NodeId      string                             `json:"nodeId"`
+	OperationId *string                            `json:"operationId,omitempty"`
+	RoomId      *string                            `json:"roomId,omitempty"`
+	Summary     string                             `json:"summary"`
+	TaskId      *string                            `json:"taskId,omitempty"`
+	Title       string                             `json:"title"`
+	UpdatedAt   time.Time                          `json:"updatedAt"`
+	WireId      *string                            `json:"wireId,omitempty"`
+	ZoneId      *string                            `json:"zoneId,omitempty"`
+}
+
+// OpsCanvasMobileOutlineApprovalKind Category of red-light Needs-You item prioritized at the top of the mobile outline.
+type OpsCanvasMobileOutlineApprovalKind string
+
+// OpsCanvasMobileOutlineCounts defines model for OpsCanvasMobileOutlineCounts.
+type OpsCanvasMobileOutlineCounts struct {
+	ActiveItemCount int  `json:"activeItemCount"`
+	NeedsYouCount   int  `json:"needsYouCount"`
+	PausedZoneCount int  `json:"pausedZoneCount"`
+	Truncated       bool `json:"truncated"`
+	ZoneCount       int  `json:"zoneCount"`
+}
+
+// OpsCanvasMobileOutlineItem defines model for OpsCanvasMobileOutlineItem.
+type OpsCanvasMobileOutlineItem struct {
+	AgentId *string `json:"agentId,omitempty"`
+
+	// Kind Topology node category represented on the Agent Operations Canvas.
+	Kind   OpsCanvasNodeKind `json:"kind"`
+	NodeId string            `json:"nodeId"`
+	RoomId *string           `json:"roomId,omitempty"`
+
+	// Status Real observable lifecycle status of a topology node.
+	Status    OpsCanvasNodeStatus `json:"status"`
+	Summary   string              `json:"summary"`
+	TaskId    *string             `json:"taskId,omitempty"`
+	Title     string              `json:"title"`
+	UpdatedAt time.Time           `json:"updatedAt"`
+}
+
+// OpsCanvasMobileOutlineResponse defines model for OpsCanvasMobileOutlineResponse.
+type OpsCanvasMobileOutlineResponse struct {
+	ActiveItems       []OpsCanvasMobileOutlineItem         `json:"activeItems"`
+	Counts            OpsCanvasMobileOutlineCounts         `json:"counts"`
+	GeneratedAt       time.Time                            `json:"generatedAt"`
+	NeedsYouApprovals []OpsCanvasMobileOutlineApprovalItem `json:"needsYouApprovals"`
+	Revision          string                               `json:"revision"`
+	SectionOrder      []OpsCanvasMobileOutlineSectionKey   `json:"sectionOrder"`
+	Zones             []OpsCanvasMobileOutlineZoneGroup    `json:"zones"`
+}
+
+// OpsCanvasMobileOutlineSectionKey Fixed priority section order for mobile outline rendering.
+type OpsCanvasMobileOutlineSectionKey string
+
+// OpsCanvasMobileOutlineZoneGroup defines model for OpsCanvasMobileOutlineZoneGroup.
+type OpsCanvasMobileOutlineZoneGroup struct {
+	ActiveMemberCount  int                          `json:"activeMemberCount"`
+	Color              *string                      `json:"color,omitempty"`
+	Items              []OpsCanvasMobileOutlineItem `json:"items"`
+	MemberAgentCount   int                          `json:"memberAgentCount"`
+	MemberRoomCount    int                          `json:"memberRoomCount"`
+	Paused             bool                         `json:"paused"`
+	RedLightCount      int                          `json:"redLightCount"`
+	SharedWikiRefCount int                          `json:"sharedWikiRefCount"`
+	Title              string                       `json:"title"`
+	ZoneId             string                       `json:"zoneId"`
+}
+
+// OpsCanvasMountedContextResponse defines model for OpsCanvasMountedContextResponse.
+type OpsCanvasMountedContextResponse struct {
+	ActiveZoneIds        []string                      `json:"activeZoneIds"`
+	MountedSlots         []OpsCanvasMountedContextSlot `json:"mountedSlots"`
+	RenderedByteCount    int                           `json:"renderedByteCount"`
+	RenderedContextBlock string                        `json:"renderedContextBlock"`
+	TargetId             string                        `json:"targetId"`
+
+	// TargetKind Entity kind eligible for dynamic membership in a Project Context Zone.
+	TargetKind OpsCanvasZoneMemberKind `json:"targetKind"`
+}
+
+// OpsCanvasMountedContextSlot defines model for OpsCanvasMountedContextSlot.
+type OpsCanvasMountedContextSlot struct {
+	DocumentId *string `json:"documentId,omitempty"`
+	Excerpt    *string `json:"excerpt,omitempty"`
+
+	// Kind Kind of authorized read-only knowledge reference shared inside a Project Context Zone.
+	Kind            OpsCanvasZoneWikiRefKind `json:"kind"`
+	ProvenanceLabel string                   `json:"provenanceLabel"`
+	ReadOnly        bool                     `json:"readOnly"`
+	RefId           string                   `json:"refId"`
+	SlotId          string                   `json:"slotId"`
+	Title           string                   `json:"title"`
+	WikiPageKey     *string                  `json:"wikiPageKey,omitempty"`
+	ZoneId          string                   `json:"zoneId"`
+	ZoneTitle       string                   `json:"zoneTitle"`
+}
+
 // OpsCanvasNode defines model for OpsCanvasNode.
 type OpsCanvasNode struct {
 	AgentId      *string  `json:"agentId,omitempty"`
@@ -32887,6 +33165,65 @@ type OpsCanvasNodeStatus string
 // OpsCanvasNullableHandoffRunReceipt defines model for OpsCanvasNullableHandoffRunReceipt.
 type OpsCanvasNullableHandoffRunReceipt = *OpsCanvasHandoffRunReceipt
 
+// OpsCanvasProjectZone defines model for OpsCanvasProjectZone.
+type OpsCanvasProjectZone struct {
+	ArchivedAt       *time.Time             `json:"archivedAt,omitempty"`
+	Color            *string                `json:"color,omitempty"`
+	CreatedAt        time.Time              `json:"createdAt"`
+	MemberAgentIds   []string               `json:"memberAgentIds"`
+	MemberRoomIds    []string               `json:"memberRoomIds"`
+	MountedSlotCount int                    `json:"mountedSlotCount"`
+	OperationId      *string                `json:"operationId,omitempty"`
+	Paused           bool                   `json:"paused"`
+	PausedAt         *time.Time             `json:"pausedAt,omitempty"`
+	SharedWikiRefs   []OpsCanvasZoneWikiRef `json:"sharedWikiRefs"`
+	Title            string                 `json:"title"`
+	UpdatedAt        time.Time              `json:"updatedAt"`
+	ZoneId           string                 `json:"zoneId"`
+}
+
+// OpsCanvasProjectZoneArchiveResponse defines model for OpsCanvasProjectZoneArchiveResponse.
+type OpsCanvasProjectZoneArchiveResponse struct {
+	Archived            bool                 `json:"archived"`
+	PreservedAgentCount int                  `json:"preservedAgentCount"`
+	PreservedRoomCount  int                  `json:"preservedRoomCount"`
+	RevokedMemberCount  int                  `json:"revokedMemberCount"`
+	RevokedSlotCount    int                  `json:"revokedSlotCount"`
+	Zone                OpsCanvasProjectZone `json:"zone"`
+}
+
+// OpsCanvasProjectZoneListResponse defines model for OpsCanvasProjectZoneListResponse.
+type OpsCanvasProjectZoneListResponse struct {
+	Zones []OpsCanvasProjectZone `json:"zones"`
+}
+
+// OpsCanvasProjectZoneMutationResponse defines model for OpsCanvasProjectZoneMutationResponse.
+type OpsCanvasProjectZoneMutationResponse struct {
+	IdempotentReplay bool                 `json:"idempotentReplay"`
+	Zone             OpsCanvasProjectZone `json:"zone"`
+}
+
+// OpsCanvasProjectZonePauseResponse defines model for OpsCanvasProjectZonePauseResponse.
+type OpsCanvasProjectZonePauseResponse struct {
+	CancelledPendingHandoffCount int                  `json:"cancelledPendingHandoffCount"`
+	PausedHandoffWireCount       int                  `json:"pausedHandoffWireCount"`
+	PausedRoutineCount           int                  `json:"pausedRoutineCount"`
+	UntouchedRunningCount        int                  `json:"untouchedRunningCount"`
+	Zone                         OpsCanvasProjectZone `json:"zone"`
+}
+
+// OpsCanvasProjectZoneResponse defines model for OpsCanvasProjectZoneResponse.
+type OpsCanvasProjectZoneResponse struct {
+	Zone OpsCanvasProjectZone `json:"zone"`
+}
+
+// OpsCanvasProjectZoneResumeResponse defines model for OpsCanvasProjectZoneResumeResponse.
+type OpsCanvasProjectZoneResumeResponse struct {
+	ResumedHandoffWireCount int                  `json:"resumedHandoffWireCount"`
+	ResumedRoutineCount     int                  `json:"resumedRoutineCount"`
+	Zone                    OpsCanvasProjectZone `json:"zone"`
+}
+
 // OpsCanvasQueueAfterCancelResponse defines model for OpsCanvasQueueAfterCancelResponse.
 type OpsCanvasQueueAfterCancelResponse struct {
 	CancelledAt time.Time          `json:"cancelledAt"`
@@ -32932,6 +33269,7 @@ type OpsCanvasSnapshotResponse struct {
 	Nodes        []OpsCanvasNode         `json:"nodes"`
 	QueueRules   []OpsCanvasQueueRule    `json:"queueRules"`
 	Revision     string                  `json:"revision"`
+	Zones        *[]OpsCanvasProjectZone `json:"zones,omitempty"`
 }
 
 // OpsCanvasTrigger defines model for OpsCanvasTrigger.
@@ -32953,6 +33291,49 @@ type OpsCanvasViewport struct {
 	Y    float64 `json:"y"`
 	Zoom float64 `json:"zoom"`
 }
+
+// OpsCanvasZoneMemberKind Entity kind eligible for dynamic membership in a Project Context Zone.
+type OpsCanvasZoneMemberKind string
+
+// OpsCanvasZoneMemberMutationRequest defines model for OpsCanvasZoneMemberMutationRequest.
+type OpsCanvasZoneMemberMutationRequest struct {
+	Id string `json:"id"`
+
+	// Kind Entity kind eligible for dynamic membership in a Project Context Zone.
+	Kind OpsCanvasZoneMemberKind `json:"kind"`
+}
+
+// OpsCanvasZoneMemberMutationResponse defines model for OpsCanvasZoneMemberMutationResponse.
+type OpsCanvasZoneMemberMutationResponse struct {
+	Changed         bool                 `json:"changed"`
+	MountedRefCount int                  `json:"mountedRefCount"`
+	RevokedRefCount int                  `json:"revokedRefCount"`
+	Zone            OpsCanvasProjectZone `json:"zone"`
+}
+
+// OpsCanvasZoneWikiRef defines model for OpsCanvasZoneWikiRef.
+type OpsCanvasZoneWikiRef struct {
+	DocumentId *string `json:"documentId,omitempty"`
+
+	// Kind Kind of authorized read-only knowledge reference shared inside a Project Context Zone.
+	Kind        OpsCanvasZoneWikiRefKind `json:"kind"`
+	ReadOnly    bool                     `json:"readOnly"`
+	RefId       string                   `json:"refId"`
+	Title       string                   `json:"title"`
+	WikiPageKey *string                  `json:"wikiPageKey,omitempty"`
+}
+
+// OpsCanvasZoneWikiRefInput defines model for OpsCanvasZoneWikiRefInput.
+type OpsCanvasZoneWikiRefInput struct {
+	DocumentId *string `json:"documentId,omitempty"`
+
+	// Kind Kind of authorized read-only knowledge reference shared inside a Project Context Zone.
+	Kind        OpsCanvasZoneWikiRefKind `json:"kind"`
+	WikiPageKey *string                  `json:"wikiPageKey,omitempty"`
+}
+
+// OpsCanvasZoneWikiRefKind Kind of authorized read-only knowledge reference shared inside a Project Context Zone.
+type OpsCanvasZoneWikiRefKind string
 
 // PageMeta defines model for PageMeta.
 type PageMeta struct {
@@ -38961,6 +39342,15 @@ type UpdateOpsCanvasHandoffWireRequest struct {
 	Trigger *OpsCanvasHandoffTrigger `json:"trigger,omitempty"`
 }
 
+// UpdateOpsCanvasProjectZoneRequest defines model for UpdateOpsCanvasProjectZoneRequest.
+type UpdateOpsCanvasProjectZoneRequest struct {
+	Color          *string                      `json:"color,omitempty"`
+	MemberAgentIds *[]string                    `json:"memberAgentIds,omitempty"`
+	MemberRoomIds  *[]string                    `json:"memberRoomIds,omitempty"`
+	SharedWikiRefs *[]OpsCanvasZoneWikiRefInput `json:"sharedWikiRefs,omitempty"`
+	Title          *string                      `json:"title,omitempty"`
+}
+
 // UpdatePersonalGoalRequest defines model for UpdatePersonalGoalRequest.
 type UpdatePersonalGoalRequest struct {
 	Boundaries               *PersonalGoalBoundaries                  `json:"boundaries,omitempty"`
@@ -42373,8 +42763,25 @@ type SearchTenantMessagesParams struct {
 	RoomId *string `form:"room_id,omitempty" json:"room_id,omitempty"`
 }
 
+// GetOpsCanvasMountedContextParams defines parameters for GetOpsCanvasMountedContext.
+type GetOpsCanvasMountedContextParams struct {
+	Kind OpsCanvasZoneMemberKind `form:"kind" json:"kind"`
+	Id   Id                      `form:"id" json:"id"`
+}
+
 // CreateOpsCanvasHandoffWireParams defines parameters for CreateOpsCanvasHandoffWire.
 type CreateOpsCanvasHandoffWireParams struct {
+	// IdempotencyKey Optional client-generated idempotency key equivalent to request body operationId.
+	IdempotencyKey *string `json:"Idempotency-Key,omitempty"`
+}
+
+// ListOpsCanvasZonesParams defines parameters for ListOpsCanvasZones.
+type ListOpsCanvasZonesParams struct {
+	IncludeArchived *bool `form:"includeArchived,omitempty" json:"includeArchived,omitempty"`
+}
+
+// CreateOpsCanvasZoneParams defines parameters for CreateOpsCanvasZone.
+type CreateOpsCanvasZoneParams struct {
 	// IdempotencyKey Optional client-generated idempotency key equivalent to request body operationId.
 	IdempotencyKey *string `json:"Idempotency-Key,omitempty"`
 }
@@ -43037,6 +43444,9 @@ type UpdateMobileRelayNodeJSONRequestBody = UpdateMobileRelayNodeRequest
 // UpdateRoomJSONRequestBody defines body for UpdateRoom for application/json ContentType.
 type UpdateRoomJSONRequestBody = RoomUpdateRequest
 
+// BatchActivityGroupSummariesJSONRequestBody defines body for BatchActivityGroupSummaries for application/json ContentType.
+type BatchActivityGroupSummariesJSONRequestBody = ActivityGroupSummaryBatchRequest
+
 // UpdateRoomArchiveJSONRequestBody defines body for UpdateRoomArchive for application/json ContentType.
 type UpdateRoomArchiveJSONRequestBody = RoomArchiveUpdateRequest
 
@@ -43609,6 +44019,15 @@ type PutOpsCanvasLayoutJSONRequestBody = OpsCanvasLayoutUpdateRequest
 
 // CreateOpsCanvasQueueAfterJSONRequestBody defines body for CreateOpsCanvasQueueAfter for application/json ContentType.
 type CreateOpsCanvasQueueAfterJSONRequestBody = CreateOpsCanvasQueueAfterRequest
+
+// CreateOpsCanvasZoneJSONRequestBody defines body for CreateOpsCanvasZone for application/json ContentType.
+type CreateOpsCanvasZoneJSONRequestBody = CreateOpsCanvasProjectZoneRequest
+
+// UpdateOpsCanvasZoneJSONRequestBody defines body for UpdateOpsCanvasZone for application/json ContentType.
+type UpdateOpsCanvasZoneJSONRequestBody = UpdateOpsCanvasProjectZoneRequest
+
+// AddOpsCanvasZoneMemberJSONRequestBody defines body for AddOpsCanvasZoneMember for application/json ContentType.
+type AddOpsCanvasZoneMemberJSONRequestBody = OpsCanvasZoneMemberMutationRequest
 
 // CreatePersonalProfileGenerationJSONRequestBody defines body for CreatePersonalProfileGeneration for application/json ContentType.
 type CreatePersonalProfileGenerationJSONRequestBody = PersonalProfileGenerationCreateRequest

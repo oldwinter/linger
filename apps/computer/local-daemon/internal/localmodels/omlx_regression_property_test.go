@@ -53,6 +53,7 @@ func propRandASCIIWhitespace(t *rapid.T, label string) string {
 
 // Regression property test for commit 499eec1fe (bug class: omlx-24gb-context-clamp).
 func TestPropertyOMLX499eec1feContextClamp24GiB(t *testing.T) {
+	t.Parallel()
 	rapid.Check(t, func(t *rapid.T) {
 		nativeTokens := rapid.OneOf(
 			rapid.Just(uint64(0)),
@@ -138,6 +139,7 @@ func TestPropertyOMLX499eec1feContextClamp24GiB(t *testing.T) {
 
 // Regression property test for commit 499eec1fe (bug class: omlx-model-role-classification).
 func TestPropertyOMLX499eec1feModelRoleClassification(t *testing.T) {
+	t.Parallel()
 	allowedRoles := map[string]bool{
 		"llm":        true,
 		"vlm":        true,
@@ -226,6 +228,7 @@ func TestPropertyOMLX499eec1feModelRoleClassification(t *testing.T) {
 
 // Regression property test for commit 499eec1fe (bug class: omlx-catalog-status-decoding).
 func TestPropertyOMLX499eec1feCatalogStatusDecoding(t *testing.T) {
+	t.Parallel()
 	t.Run("ArbitraryBytesNeverPanicAndNoEmptyID", func(t *testing.T) {
 		rapid.Check(t, func(t *rapid.T) {
 			raw := rapid.SliceOfN(rapid.Byte(), 0, 512).Draw(t, "raw")
@@ -417,6 +420,7 @@ func TestPropertyOMLX499eec1feCatalogStatusDecoding(t *testing.T) {
 
 // Regression property test for commit 499eec1fe (bug class: omlx-serve-args-and-config-validation).
 func TestPropertyOMLX499eec1feServeArgsAndConfigValidation(t *testing.T) {
+	t.Parallel()
 	controlledLongFlags := []string{
 		"--mcp-config", "--host", "--bind", "--listen", "--port",
 		"--base-path", "--api-key", "--no-hf-cache", "--model-dir",
@@ -507,6 +511,7 @@ func TestPropertyOMLX499eec1feServeArgsAndConfigValidation(t *testing.T) {
 
 // Regression property test for commit 3f68fbe16 (bug class: omlx-config-validation).
 func TestPropertyOMLX3f68fbe16ConfigValidation(t *testing.T) {
+	t.Parallel()
 	shellChars := []string{"\x00", "\r", "\n", ";", "|", "&", "$", "`", "<", ">"}
 	blockedLong := []string{
 		"--mcp-config", "--host", "--bind", "--listen", "--port",
@@ -575,6 +580,7 @@ func TestPropertyOMLX3f68fbe16ConfigValidation(t *testing.T) {
 
 // Regression property test for commit 499eec1fe (bug class: omlx-unload-idempotency-and-settings-contracts).
 func TestPropertyOMLX499eec1feUnloadIdempotencyAndSettingsContracts(t *testing.T) {
+	t.Parallel()
 	t.Run("AlreadyUnloadedBody", func(t *testing.T) {
 		phrases := []string{"not loaded", "not currently loaded", "already unloaded", "no loaded model"}
 		rapid.Check(t, func(t *rapid.T) {
@@ -747,6 +753,7 @@ func TestPropertyOMLX499eec1feUnloadIdempotencyAndSettingsContracts(t *testing.T
 
 // Regression property test for commit 499eec1fe (bug class: omlx-telemetry-stats-and-activity-decoding).
 func TestPropertyOMLX499eec1feTelemetryStatsAndActivityDecoding(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
 
 	t.Run("ArbitraryBytesNeverPanicAndFloatSanitizers", func(t *testing.T) {
@@ -1017,6 +1024,7 @@ func TestPropertyOMLX499eec1feTelemetryStatsAndActivityDecoding(t *testing.T) {
 
 // Regression property test for commit 3f68fbe16 (bug class: omlx-telemetry-loopback-http-hardening).
 func TestPropertyOMLX3f68fbe16TelemetryLoopbackHTTPHardening(t *testing.T) {
+	t.Parallel()
 	t.Run("DialDirectLoopbackRejectsNonLoopbackAndMalformed", func(t *testing.T) {
 		rapid.Check(t, func(t *rapid.T) {
 			timeout := time.Duration(rapid.IntRange(-5, 500).Draw(t, "timeoutMs")) * time.Millisecond
@@ -1117,6 +1125,7 @@ func (f propFailOnRoundTrip) RoundTrip(*http.Request) (*http.Response, error) {
 
 // Regression property test for commit 499eec1fe (bug class: omlx-discovery-loopback-and-binary-sanitization).
 func TestPropertyOMLX499eec1feDiscoveryLoopbackAndBinarySanitization(t *testing.T) {
+	t.Parallel()
 	t.Run("DiscoverRejectsNonLoopbackOrPortlessExplicitURLWithoutNetworkIO", func(t *testing.T) {
 		rapid.Check(t, func(t *rapid.T) {
 			envKey := rapid.SampledFrom([]string{OMLXBaseURLEnvKey, OMLXLegacyBaseURLEnvKey}).Draw(t, "envKey")
@@ -1225,6 +1234,7 @@ func TestPropertyOMLX499eec1feDiscoveryLoopbackAndBinarySanitization(t *testing.
 
 // Regression property test for commit 499eec1fe (bug class: omlx-hybrid-gdn-detection-and-profile-payloads).
 func TestPropertyOMLX499eec1feHybridGDNAndProfilePayloads(t *testing.T) {
+	t.Parallel()
 	t.Run("HybridGDNAndQwen35Detection", func(t *testing.T) {
 		rapid.Check(t, func(t *rapid.T) {
 			modelID := rapid.OneOf(
@@ -1302,6 +1312,7 @@ func TestPropertyOMLX499eec1feHybridGDNAndProfilePayloads(t *testing.T) {
 
 // Regression property test for commit 499eec1fe (bug class: pi-direct-spec-apikey-resolution-and-redaction).
 func TestPropertyPiDirectSpec499eec1feAPIKeyResolutionAndRedaction(t *testing.T) {
+	t.Parallel()
 	tmpDir := t.TempDir()
 	rapid.Check(t, func(t *rapid.T) {
 		secretToken := "omlx-secret-" + rapid.StringMatching(`[A-Za-z0-9]{12,24}`).Draw(t, "secret")
@@ -1359,6 +1370,7 @@ func TestPropertyPiDirectSpec499eec1feAPIKeyResolutionAndRedaction(t *testing.T)
 
 // Regression property test for commit df3ad8e63 (bug class: localmodels-omlx-unified-pool-total-bytes).
 func TestPropertyConcurrencyProbeDf3ad8e63UnifiedPoolTotalBytes(t *testing.T) {
+	t.Parallel()
 	rapid.Check(t, func(t *rapid.T) {
 		isNilModel := rapid.Bool().Draw(t, "isNilModel")
 		hostTotal := rapid.OneOf(

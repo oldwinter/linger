@@ -33,10 +33,10 @@ function LayoutWireframe({ kind }: { readonly kind: InterfaceMode }) {
   return (
     <div
       aria-hidden="true"
-      className="relative mb-3 overflow-hidden rounded-lg border border-border/75 bg-app-canvas/85 p-2"
+      className="relative w-20 shrink-0 overflow-hidden rounded-md border border-border/75 bg-app-canvas/85 p-1"
     >
       <svg
-        className="block h-[76px] w-full"
+        className="block h-10 w-full"
         fill="none"
         viewBox="0 0 232 76"
         xmlns="http://www.w3.org/2000/svg"
@@ -378,23 +378,21 @@ export function InterfaceLayoutSwitcher() {
   return (
     <section
       aria-labelledby="interface-layout-switcher-heading"
-      className="space-y-3"
+      className="space-y-2"
       data-testid="interface-layout-switcher"
     >
-      <div className="space-y-0.5 px-1">
+      <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5 px-1">
         <h2
-          className="text-sm font-semibold tracking-tight text-foreground"
+          className="text-xs font-medium text-muted-foreground"
           id="interface-layout-switcher-heading"
         >
           {t(m.sectionTitle)}
         </h2>
-        <p className="text-xs leading-relaxed text-app-muted">
-          {t(m.sectionDescription)}
-        </p>
+        <p className="text-[11px] text-app-muted">{t(m.sectionDescription)}</p>
       </div>
       <div
         aria-labelledby="interface-layout-switcher-heading"
-        className="grid grid-cols-1 gap-3 sm:grid-cols-2"
+        className="grid grid-cols-1 gap-2.5 sm:grid-cols-2"
         role="radiogroup"
       >
         {LAYOUT_OPTIONS.map((option, index) => {
@@ -403,7 +401,7 @@ export function InterfaceLayoutSwitcher() {
             <button
               aria-checked={selected}
               className={cn(
-                "group flex min-w-0 flex-col rounded-xl border p-3.5 text-left transition-colors motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                "group flex min-w-0 items-center gap-3 rounded-xl border px-3 py-2.5 text-left transition-colors motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
                 selected
                   ? "border-foreground/35 bg-app-surface shadow-sm"
                   : "border-border/80 bg-app-surface-soft/55 hover:border-foreground/20 hover:bg-app-surface",
@@ -422,28 +420,30 @@ export function InterfaceLayoutSwitcher() {
               type="button"
             >
               <LayoutWireframe kind={option.mode} />
-              <div className="flex min-w-0 items-center justify-between gap-2">
-                <span className="truncate text-sm font-medium text-foreground">
-                  {t(option.title)}
-                </span>
-                {selected ? (
-                  <span
-                    className="inline-flex shrink-0 items-center gap-1 rounded-full bg-foreground px-2 py-0.5 text-[11px] font-medium leading-none text-background"
-                    data-testid={`interface-layout-active-${option.mode}`}
-                  >
-                    <Icon icon={Tick02Icon} size={11} />
-                    <span>{t(m.activeBadge)}</span>
+              <div className="min-w-0 flex-1">
+                <div className="flex min-w-0 items-center justify-between gap-2">
+                  <span className="truncate text-sm font-medium text-foreground">
+                    {t(option.title)}
                   </span>
-                ) : (
-                  <span
-                    aria-hidden="true"
-                    className="size-4 shrink-0 rounded-full border border-foreground/30 transition-colors motion-reduce:transition-none group-hover:border-foreground/55"
-                  />
-                )}
+                  {selected ? (
+                    <span
+                      className="inline-flex shrink-0 items-center gap-1 rounded-full bg-foreground px-2 py-0.5 text-[11px] font-medium leading-none text-background"
+                      data-testid={`interface-layout-active-${option.mode}`}
+                    >
+                      <Icon icon={Tick02Icon} size={11} />
+                      <span>{t(m.activeBadge)}</span>
+                    </span>
+                  ) : (
+                    <span
+                      aria-hidden="true"
+                      className="size-4 shrink-0 rounded-full border border-foreground/30 transition-colors motion-reduce:transition-none group-hover:border-foreground/55"
+                    />
+                  )}
+                </div>
+                <p className="mt-0.5 line-clamp-2 text-[11px] leading-snug text-app-muted">
+                  {t(option.summary)}
+                </p>
               </div>
-              <p className="mt-1.5 text-xs leading-relaxed text-app-muted">
-                {t(option.summary)}
-              </p>
             </button>
           );
         })}

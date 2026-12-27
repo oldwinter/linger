@@ -37,16 +37,28 @@ export interface VoiceTurnPrefix {
  * Room composer's link authorization, so they wait for a turn sent there.
  * The turn's key keeps a retried turn idempotent.
  */
-export async function sendVoiceTurnToRoom({
-  composition,
-  eventId,
-  onCommitted,
-  prefix,
-  queryClient,
-  target,
-  text,
-  voiceLiveTurn,
-}: {
+interface VoiceRoomSenderForTest {
+  readonly keepUnsentVoiceText?: typeof keepUnsentVoiceText;
+  readonly sendVoiceTurnToRoom?: typeof sendVoiceTurnToRoom;
+}
+
+let voiceRoomSenderForTest: VoiceRoomSenderForTest | null = null;
+
+export function setVoiceRoomSenderForTest(
+  override: VoiceRoomSenderForTest | null,
+): void {
+  voiceRoomSenderForTest = override;
+}
+
+if (import.meta.env.MODE === "test") {
+  const key = Symbol.for("linger.test.resetRegistry");
+  const g = globalThis as Record<symbol, Set<() => void> | undefined>;
+  (g[key] ??= new Set()).add(() => {
+    voiceRoomSenderForTest = null;
+  });
+}
+
+export async function sendVoiceTurnToRoom(input: {
   composition: RoomMessageSender;
   eventId: string;
   onCommitted?: (messageId: string) => void;
@@ -55,7 +67,23 @@ export async function sendVoiceTurnToRoom({
   target: VoiceModeSessionTarget;
   text: string;
   voiceLiveTurn?: TeamHubVoiceLiveTurnMarker;
-}) {
+}): Promise<void> {
+  if (
+    import.meta.env.MODE === "test" &&
+    voiceRoomSenderForTest?.sendVoiceTurnToRoom
+  ) {
+    return voiceRoomSenderForTest.sendVoiceTurnToRoom(input);
+  }
+  const {
+    composition,
+    eventId,
+    onCommitted,
+    prefix,
+    queryClient,
+    target,
+    text,
+    voiceLiveTurn,
+  } = input;
   const scope = {
     accountId: target.accountId,
     roomId: target.roomId,
@@ -131,6 +159,13 @@ export function keepUnsentVoiceText(
   prefix: VoiceTurnPrefix,
   text: string,
 ) {
+  if (
+    import.meta.env.MODE === "test" &&
+    voiceRoomSenderForTest?.keepUnsentVoiceText
+  ) {
+    voiceRoomSenderForTest.keepUnsentVoiceText(target, prefix, text);
+    return;
+  }
   const scope = {
     accountId: target.accountId,
     roomId: target.roomId,

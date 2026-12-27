@@ -19,6 +19,7 @@ import (
 )
 
 func TestValidModelSourceSwitchMatchesRuntimeAndInputsToMode(t *testing.T) {
+	t.Parallel()
 	claude, pi, antigravity := httpapi.ModelSourceRuntimeClaude, httpapi.ModelSourceRuntimePi, httpapi.ModelSourceRuntimeAntigravity
 	unknown := httpapi.ModelSourceRuntime("unknown-runtime")
 	model := "qwen3-4b:Q4_K_M"
@@ -69,6 +70,7 @@ func TestValidModelSourceSwitchMatchesRuntimeAndInputsToMode(t *testing.T) {
 }
 
 func TestModelSourceRefusalCodesMapRoomErrors(t *testing.T) {
+	t.Parallel()
 	for _, computerCode := range []string{"LOAD_NO_ROOM", "MEMORY_INSUFFICIENT"} {
 		got, ok := modelSourceRefusalCodes[computerCode]
 		if !ok || got != httpapi.ModelSourceErrorCodeLocalModelNoRoom {
@@ -84,6 +86,7 @@ func TestModelSourceRefusalCodesMapRoomErrors(t *testing.T) {
 }
 
 func TestModelSourceSwitchOnlyRuntimeScopesByokAndLocalToPi(t *testing.T) {
+	t.Parallel()
 	if got := modelSourceSwitchOnlyRuntime(httpapi.ModelSourceModeByok, true); got != "pi" {
 		t.Fatalf("direct-Pi byok scope = %q, want pi", got)
 	}
@@ -123,6 +126,7 @@ func TestModelSourceSwitchOnlyRuntimeScopesByokAndLocalToPi(t *testing.T) {
 }
 
 func TestWriteModelSourceFailureMapsByokGatewayFailedWithComputerDetail(t *testing.T) {
+	t.Parallel()
 	application := &App{logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
 	run := func(err error) (int, httpapi.ErrorResponse) {
 		t.Helper()
@@ -187,6 +191,7 @@ func TestWriteModelSourceFailureMapsByokGatewayFailedWithComputerDetail(t *testi
 }
 
 func TestWriteModelSourceFailureClassifiesTimeoutsCancelsAndRedactsAllowedMessages(t *testing.T) {
+	t.Parallel()
 	a := &App{logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
 
 	run := func(cancelReq bool, err error) (int, httpapi.ErrorResponse) {
@@ -242,6 +247,7 @@ func TestWriteModelSourceFailureClassifiesTimeoutsCancelsAndRedactsAllowedMessag
 }
 
 func TestResolveDefaultSubscriptionRuntimeUsesReadyHostRuntime(t *testing.T) {
+	t.Parallel()
 	defaultClaude := httpapi.ModelSourceStatus{
 		Mode:         httpapi.ModelSourceModeSubscription,
 		Runtime:      httpapi.ModelSourceRuntimeClaude,
@@ -322,6 +328,7 @@ func TestResolveDefaultSubscriptionRuntimeUsesReadyHostRuntime(t *testing.T) {
 }
 
 func TestModelSourceAppliedMatchesRequestVerifiesSubscriptionRuntime(t *testing.T) {
+	t.Parallel()
 	claude := httpapi.ModelSourceRuntimeClaude
 	codex := httpapi.ModelSourceRuntimeCodex
 	antigravity := httpapi.ModelSourceRuntimeAntigravity
@@ -372,6 +379,7 @@ func TestModelSourceAppliedMatchesRequestVerifiesSubscriptionRuntime(t *testing.
 }
 
 func TestAcquireModelSourceSwitchLockSerializesSameComputerAndCleansUp(t *testing.T) {
+	t.Parallel()
 	a := &App{}
 
 	release1, err := a.acquireModelSourceSwitchLock(t.Context(), "comp-1")
@@ -435,6 +443,7 @@ func TestAcquireModelSourceSwitchLockSerializesSameComputerAndCleansUp(t *testin
 }
 
 func TestValidModelSourceSwitchBulkModelEffortScopeAndBusyPolicy(t *testing.T) {
+	t.Parallel()
 	antigravity := httpapi.ModelSourceRuntimeAntigravity
 	pi := httpapi.ModelSourceRuntimePi
 	model := "gemini-4-neon"
@@ -554,6 +563,7 @@ func TestValidModelSourceSwitchBulkModelEffortScopeAndBusyPolicy(t *testing.T) {
 }
 
 func TestHydrateSubscriptionStatusFromAgentsPreservesNonDefaultModelAndEffort(t *testing.T) {
+	t.Parallel()
 	highEffort := "high"
 	status := httpapi.ModelSourceStatus{
 		Mode:         httpapi.ModelSourceModeSubscription,
@@ -600,6 +610,7 @@ func TestHydrateSubscriptionStatusFromAgentsPreservesNonDefaultModelAndEffort(t 
 }
 
 func TestValidModelSourceSwitchEnforcesReasoningEffortCharsetAcrossAllModes(t *testing.T) {
+	t.Parallel()
 	claude := httpapi.ModelSourceRuntimeClaude
 	pi := httpapi.ModelSourceRuntimePi
 	localModel := "qwen3-4b:Q4_K_M"
@@ -640,6 +651,7 @@ func TestValidModelSourceSwitchEnforcesReasoningEffortCharsetAcrossAllModes(t *t
 }
 
 func TestResolvePostApplySubscriptionTargetPreservesPreValidatedModel(t *testing.T) {
+	t.Parallel()
 	diagnostics := json.RawMessage(`[
 		{
 			"type":"antigravity","status":"ready","protocol":"acp","checked_at":"2026-12-08T00:00:00Z",
@@ -672,6 +684,7 @@ func TestResolvePostApplySubscriptionTargetPreservesPreValidatedModel(t *testing
 }
 
 func TestSubscriptionRuntimeReadyOnComputer(t *testing.T) {
+	t.Parallel()
 	diag := json.RawMessage(`[
 		{"type":"codex","status":"ready"},
 		{"type":"claude","status":"not_installed"}

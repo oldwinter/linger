@@ -21,6 +21,7 @@ import (
 // failed Apply cannot start the fixture executable.
 
 func TestLaunchTelemetryLogsNoArgvToken(t *testing.T) {
+	t.Parallel()
 	invocation := NewInvocation("/opt/fixture/codex", []string{"wrapper-private"})
 	cmd := ownedCommand(context.Background(), invocation, "app-server", "--secret-name=private-value", "--unknown-secret-flag", "private prompt text")
 	for _, format := range []string{"text", "json"} {
@@ -51,6 +52,7 @@ func TestLaunchTelemetryLogsNoArgvToken(t *testing.T) {
 
 // Every OS child goes through ownedCommand in launch.go.
 func TestOnlyLaunchBoundaryConstructsCommands(t *testing.T) {
+	t.Parallel()
 	files, err := filepath.Glob("*.go")
 	if err != nil {
 		t.Fatal(err)
@@ -86,6 +88,7 @@ func TestOnlyLaunchBoundaryConstructsCommands(t *testing.T) {
 }
 
 func TestHelperRunWithCancelledContextFails(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	missing := filepath.Join(t.TempDir(), "missing-cli")
@@ -95,6 +98,7 @@ func TestHelperRunWithCancelledContextFails(t *testing.T) {
 }
 
 func TestHelperOutputRejectsAssignedStreams(t *testing.T) {
+	t.Parallel()
 	cmd := ownedCommand(context.Background(), NewInvocation(os.Args[0], nil))
 	cmd.Stdout = &bytes.Buffer{}
 	if _, err := runOutput(context.Background(), cmd); err == nil || cmd.Process != nil {
@@ -108,6 +112,7 @@ func TestHelperOutputRejectsAssignedStreams(t *testing.T) {
 }
 
 func TestSandboxApplyFailurePreventsOriginalCommandStart(t *testing.T) {
+	t.Parallel()
 	invocation := fixtureInvocation(t, "print", map[string]string{"FIXTURE_STDOUT": "started"})
 	invocation.SandboxPolicy = &sandbox.Policy{ReadOnlyPaths: []string{"relative/path"}}
 
