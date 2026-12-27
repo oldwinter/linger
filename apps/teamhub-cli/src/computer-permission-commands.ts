@@ -249,9 +249,9 @@ const computerPermissionsRequest: CommandDefinition = {
   operationId: false,
   description:
     "Ask the owner of this Computer to grant macOS permissions: posts a permission card in this chat unless they are already granted.",
-  // Like browser connect it only requests a card; TeamHub reuses a pending
-  // one, so a repeated call needs no receipt.
-  readOnly: true,
+  // TeamHub reuses a pending permission card so no operation ID is needed,
+  // but posting a card mutates the Room and is not read-only.
+  readOnly: false,
   usage: [
     "teamhub computer permissions request --permissions screen_recording[,accessibility] [--for shell|computer-use] [--reason TEXT] [--wait SECONDS]",
   ],

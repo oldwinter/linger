@@ -69,7 +69,7 @@ func TestR3DeliberateDuringBarrier(t *testing.T) {
 	}
 
 	fakeOMLXControl(t, backend, "/__control__/health?state=503")
-	for i := 0; i < 3; i++ {
+	for i := 0; i < 2; i++ {
 		_, _, _ = backend.Snapshot(context.Background(), time.Now())
 	}
 

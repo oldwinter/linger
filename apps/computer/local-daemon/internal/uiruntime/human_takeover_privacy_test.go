@@ -240,3 +240,101 @@ func TestTakeoverPrivacyPrefilterParity(t *testing.T) {
 		})
 	}
 }
+
+func TestHumanTakeoverPrivacy_SensitiveAppIdentityWindowsPathsTrailingDotsAndADS(t *testing.T) {
+	t.Parallel()
+
+	sensitiveIdentities := []struct {
+		name  string
+		value string
+	}{
+		{name: "win_full_path_authenticator", value: `C:\Program Files\Authenticator\Authenticator.exe`},
+		{name: "win_full_path_passwords", value: `C:\Program Files\Passwords\Passwords.exe`},
+		{name: "trailing_dot_authenticator", value: "Authenticator.exe."},
+		{name: "trailing_dot_wallet", value: "Wallet.exe."},
+		{name: "quoted_win_full_path_authenticator", value: `"C:\Program Files\Authenticator\Authenticator.exe."`},
+		{name: "single_quoted_wallet_spaces_dots", value: `'Wallet.exe. .'`},
+		{name: "ntfs_ads_default_data_wallet", value: `C:\Program Files\Wallet\Wallet.exe::$DATA`},
+		{name: "ntfs_ads_zone_identifier_passwords", value: `C:\Program Files\Passwords\Passwords.exe:Zone.Identifier`},
+		{name: "drive_relative_authenticator", value: "C:Authenticator.exe."},
+		{name: "extended_win32_path_keeper", value: `\\?\C:\Tools\Keeper\Keeper.exe. `},
+		{name: "forward_slash_win_path_keychain", value: "C:/Program Files/Keychain/Keychain.exe."},
+		{name: "macos_app_bundle_trailing_slash", value: "/Applications/Passwords.app/"},
+		{name: "macos_app_bundle_trailing_dot", value: "/Applications/Keychain.app."},
+		{name: "unix_full_path_authenticator", value: "/usr/bin/authenticator"},
+		{name: "uppercase_exe_trailing_dot", value: "AUTHENTICATOR.EXE."},
+		{name: "control_char_obfuscated_wallet", value: "Wallet\x00.exe."},
+		{name: "localized_cn_passwords_win_path", value: `C:\Program Files\Tool\` + "\u5bc6\u7801" + `.exe.`},
+	}
+
+	for _, tc := range sensitiveIdentities {
+		t.Run("sensitive/app_name/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			snap := TakeoverBoundarySnapshot{
+				AppBundleID: "com.example.host",
+				AppName:     tc.value,
+				WindowTitle: "Main Window",
+			}
+			got := EvaluateTakeoverSnapshotPrivacy(&snap, nil)
+			if !got.Sensitive || got.Reason != "sensitive_app" {
+				t.Fatalf("EvaluateTakeoverSnapshotPrivacy(AppName=%q) = %+v, want sensitive_app", tc.value, got)
+			}
+			_, singlePass := SanitizeAndEvaluateTakeoverSnapshot(snap, nil)
+			if !singlePass.Sensitive || singlePass.Reason != "sensitive_app" {
+				t.Fatalf("SanitizeAndEvaluateTakeoverSnapshot(AppName=%q) = %+v, want sensitive_app", tc.value, singlePass)
+			}
+		})
+
+		t.Run("sensitive/bundle_id/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			snap := TakeoverBoundarySnapshot{
+				AppBundleID: tc.value,
+				AppName:     "Desktop Utility",
+				WindowTitle: "Main Window",
+			}
+			got := EvaluateTakeoverSnapshotPrivacy(&snap, nil)
+			if !got.Sensitive || got.Reason != "sensitive_app" {
+				t.Fatalf("EvaluateTakeoverSnapshotPrivacy(AppBundleID=%q) = %+v, want sensitive_app", tc.value, got)
+			}
+
+			wsDir := t.TempDir()
+			store := NewCUAHintsStore(wsDir)
+			if _, err := store.Remember(CUAHintEntry{
+				AppBundleID:        tc.value,
+				AppName:            "Desktop Utility",
+				WindowTitlePattern: "Main Window",
+				ConciseHint:        "Click Save",
+			}, nil); err == nil {
+				t.Fatalf("CUAHintsStore.Remember unexpectedly persisted hint for sensitive app %q", tc.value)
+			}
+		})
+	}
+
+	benignIdentities := []struct {
+		name     string
+		bundleID string
+		appName  string
+	}{
+		{name: "win_chrome_full_path", bundleID: `C:\Program Files\Google\Chrome\Application\chrome.exe`, appName: "Google Chrome"},
+		{name: "win_vscode_full_path", bundleID: `C:\Program Files\Microsoft VS Code\Code.exe`, appName: "Visual Studio Code"},
+		{name: "win_notepad_trailing_dot", bundleID: `C:\Windows\System32\notepad.exe.`, appName: "Notepad.exe."},
+		{name: "benign_app_inside_passwords_folder", bundleID: `C:\Users\alice\Documents\Passwords\Notes.exe`, appName: "Notes"},
+		{name: "benign_wallet_helper", bundleID: "com.acme.wallethelper", appName: "WalletHelper.exe"},
+		{name: "benign_password_guide", bundleID: "com.acme.docs", appName: "Password Guide.app"},
+		{name: "benign_bi_studio", bundleID: "com.acme.bi", appName: "BI Studio"},
+	}
+
+	for _, tc := range benignIdentities {
+		t.Run("benign/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			snap := TakeoverBoundarySnapshot{
+				AppBundleID: tc.bundleID,
+				AppName:     tc.appName,
+				WindowTitle: "Quarterly Dashboard",
+			}
+			if got := EvaluateTakeoverSnapshotPrivacy(&snap, nil); got.Sensitive {
+				t.Fatalf("EvaluateTakeoverSnapshotPrivacy(%q, %q) = %+v, want Sensitive=false", tc.bundleID, tc.appName, got)
+			}
+		})
+	}
+}

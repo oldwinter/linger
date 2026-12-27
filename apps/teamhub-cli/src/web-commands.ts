@@ -1287,9 +1287,9 @@ const webConnect: CommandDefinition = {
   operationId: false,
   description:
     "Ask the user for a web search backend's API key: posts a key card in this chat unless the backend is already ready.",
-  // Like apps connect it only requests a card; TeamHub reuses a pending one,
-  // so a repeated call needs no receipt.
-  readOnly: true,
+  // TeamHub reuses a pending key card so no operation ID is needed,
+  // but posting a card mutates the Room and is not read-only.
+  readOnly: false,
   usage: ["teamhub web connect <tavily|brave|firecrawl|exa>"],
   arguments: ["<backend>  tavily, brave, firecrawl or exa."],
   options: {},

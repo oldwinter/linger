@@ -1,6 +1,5 @@
 // Package benchmark implements the Local Computer Daemon's 4-axis local LLM
-// benchmark runner, opt-in anonymized submission builder, and local hardware
-// peer configuration recommender.
+// benchmark runner and opt-in anonymized submission builder.
 package benchmark
 
 import (

@@ -50,7 +50,8 @@ const (
 	onnxModelRerankerDirName  = "Qwen3-Reranker-0.6B-ONNX"
 	onnxModelOCRDirName       = "PP-OCRv6-medium-ONNX"
 
-	onnxAuthTokenEnvKey = "LINGER_ONNX_AUTH_TOKEN" //nolint:gosec // G101: environment variable name, not a credential
+	onnxAuthTokenEnvKey           = "LINGER_ONNX_AUTH_TOKEN" //nolint:gosec // G101: environment variable name, not a credential
+	onnxEmbedMicroBatchSizeEnvKey = "LINGER_ONNX_EMBED_MICRO_BATCH_SIZE"
 
 	// MaxOCRImageBytes caps raw input image bytes accepted by the local OCR service (12 MiB).
 	MaxOCRImageBytes = 12 << 20
@@ -1553,13 +1554,17 @@ func (a *ONNXAdapter) startServerLocked(ctx context.Context, hardwareAccelEnable
 
 	cmd := exec.Command(py, args...)
 	cmd.Dir = modDir
+	hostEnv := os.Environ()
 	extraEnv := []string{
 		"PYTHONNOUSERSITE=1",
 		"PYTHONDONTWRITEBYTECODE=1",
 		"PYTHONUTF8=1",
 		"PYTHONIOENCODING=utf-8",
 	}
-	env := buildIsolatedCLIEnv(os.Environ(), extraEnv, py, a.extraPathDirs)
+	if val := onnxForwardedSetting(hostEnv, onnxEmbedMicroBatchSizeEnvKey); val != "" {
+		extraEnv = append(extraEnv, onnxEmbedMicroBatchSizeEnvKey+"="+val)
+	}
+	env := buildIsolatedCLIEnv(hostEnv, extraEnv, py, a.extraPathDirs)
 	env = appendOfflineInferenceEnv(env)
 	env = append(
 		env,
@@ -1895,4 +1900,20 @@ func writeONNXProxyError(w http.ResponseWriter, status int, code, message string
 			"message": message,
 		},
 	})
+}
+
+// onnxForwardedSetting returns a trimmed allowlisted host setting for the ONNX
+// worker subprocess while rejecting control characters.
+func onnxForwardedSetting(hostEnv []string, key string) string {
+	for _, entry := range hostEnv {
+		k, v, ok := strings.Cut(entry, "=")
+		if !ok || !strings.EqualFold(strings.TrimSpace(k), key) {
+			continue
+		}
+		if strings.ContainsAny(v, "\x00\r\n") {
+			return ""
+		}
+		return strings.TrimSpace(v)
+	}
+	return ""
 }

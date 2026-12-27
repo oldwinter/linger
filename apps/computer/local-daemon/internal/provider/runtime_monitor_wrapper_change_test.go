@@ -25,18 +25,36 @@ func TestRuntimeMonitorAntigravityWrapperChange(t *testing.T) {
 		t.Skip("POSIX shell wrapper")
 	}
 	fake := buildAntigravityFakeBinary(t)
+	mins := func(values ...int) []time.Duration {
+		out := make([]time.Duration, len(values))
+		for i, m := range values {
+			out[i] = time.Duration(m) * time.Minute
+		}
+		return out
+	}
 	for _, scenario := range []wrapperScenario{
-		{name: "idle", revision: "v2", probes: []int{1}},
-		{name: "busy", revision: "v2", probes: []int{3}},
-		{name: "unchanged", probes: []int{15}},
-		{name: "peer", revision: "v2", probes: []int{1}},
-		{name: "account", revision: "account", probes: []int{1}},
-		{name: "broken", revision: "broken", replaceAt: 16, probes: []int{1, 2, 3, 4, 5, 6, 7, 9, 13, 16}},
-		{name: "version", revision: "version", replaceAt: 16, probes: []int{1, 2, 3, 4, 5, 6, 7, 9, 13, 16}},
+		{name: "idle", revision: "v2", probes: mins(1)},
+		{name: "busy", revision: "v2", probes: mins(3)},
+		{name: "unchanged", probes: mins(15)},
+		{name: "peer", revision: "v2", probes: mins(1)},
+		{name: "account", revision: "account", probes: mins(1)},
+		{name: "broken", revision: "broken", replaceAt: 16, probes: mins(1, 2, 3, 4, 5, 6, 7, 9, 13, 16)},
+		{name: "version", revision: "version", replaceAt: 16, probes: mins(1, 2, 3, 4, 5, 6, 7, 9, 13, 16)},
 		// A success on the same file at minute 13 carries forward a four-minute delay.
-		{name: "recovered", revision: "broken", recoverAt: 13, replaceAt: 14, probes: []int{1, 2, 3, 4, 5, 6, 7, 9, 13, 14}},
-		// Stay exhausted beyond the point where an uncapped retry would run (129m).
-		{name: "timeout", revision: "timeout", replaceAt: 131, probes: []int{1, 2, 3, 5, 9, 17, 33, 65, 131}},
+		{name: "recovered", revision: "broken", recoverAt: 13, replaceAt: 14, probes: mins(1, 2, 3, 4, 5, 6, 7, 9, 13, 14)},
+		// Retry timed-out protocol handshakes as soon as backoff expires (+30s, +1m, +2m, +4m, +8m, +16m, +32m),
+		// then stay exhausted beyond the point where an uncapped retry would run (128m30s).
+		{name: "timeout", revision: "timeout", replaceAt: 131, probes: []time.Duration{
+			time.Minute,
+			90 * time.Second,
+			2*time.Minute + 30*time.Second,
+			4*time.Minute + 30*time.Second,
+			8*time.Minute + 30*time.Second,
+			16*time.Minute + 30*time.Second,
+			32*time.Minute + 30*time.Second,
+			64*time.Minute + 30*time.Second,
+			131 * time.Minute,
+		}},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			if scenario.revision != "timeout" {
@@ -50,7 +68,7 @@ func TestRuntimeMonitorAntigravityWrapperChange(t *testing.T) {
 type wrapperScenario struct {
 	name, revision       string
 	recoverAt, replaceAt int
-	probes               []int
+	probes               []time.Duration
 }
 
 // Keep the CLI version, path, model catalog and host login identical. The
@@ -353,10 +371,8 @@ func testWrapperChange(t *testing.T, fake string, scenario wrapperScenario) {
 	if launches(t)-before != probeLaunches+turnLaunches || probeLaunches < len(probes) {
 		t.Fatal("unexpected launches outside full discovery")
 	}
-	if !slices.EqualFunc(probes, scenario.probes, func(got time.Duration, minute int) bool {
-		return got == time.Duration(minute)*time.Minute
-	}) {
-		t.Errorf("want full discovery at minutes %v", scenario.probes)
+	if !slices.Equal(probes, scenario.probes) {
+		t.Errorf("want full discovery at %v, got %v", scenario.probes, probes)
 	}
 	if scenario.replaceAt == 0 && probeLaunches != len(probes)*initialLaunches {
 		t.Error("unexpected number of launches per healthy discovery")
@@ -370,7 +386,7 @@ func testWrapperChange(t *testing.T, fake string, scenario wrapperScenario) {
 	}
 	wantTurns := 0
 	if scenario.revision != "" {
-		wantReady = append(wantReady, time.Duration(scenario.probes[len(scenario.probes)-1])*time.Minute)
+		wantReady = append(wantReady, scenario.probes[len(scenario.probes)-1])
 		wantTurns = 2
 	}
 	if !slices.Equal(revokedAt, wantRevoked) || !slices.Equal(readyAt, wantReady) || turnLaunches != wantTurns || d.Status != "ready" {

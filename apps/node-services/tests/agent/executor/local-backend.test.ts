@@ -26,6 +26,7 @@ import {
   LocalModelUnavailableError,
   LocalRuntimeAdmissionUnavailableError,
   type LocalRuntimeModelDefinition,
+  type LocalRuntimeType,
 } from "../../../src/agent/runner-gateway/local-computer-management.js";
 import type {
   AntigravityModelRecoveryBudget,
@@ -134,7 +135,8 @@ function backendFixture(
   windowsGitBash?: boolean,
   awaitInitialRuntimeDiagnostics?: (
     computerId: string,
-    signal: AbortSignal,
+    signal?: AbortSignal,
+    runtimeType?: LocalRuntimeType,
   ) => Promise<void>,
 ) {
   const targets: RunnerOperationTarget[] = [];
@@ -220,7 +222,11 @@ describe("Local Context Runtime backend", () => {
       releaseDiagnostics = resolve;
     });
     const awaitInitialRuntimeDiagnostics = vi.fn(
-      async (_computerId: string, _signal: AbortSignal) => diagnosticsReady,
+      async (
+        _computerId: string,
+        _signal?: AbortSignal,
+        _runtimeType?: LocalRuntimeType,
+      ) => diagnosticsReady,
     );
     const { backend, placement } = backendFixture(
       viewContent(FIRST).content,
@@ -240,6 +246,7 @@ describe("Local Context Runtime backend", () => {
       expect(awaitInitialRuntimeDiagnostics).toHaveBeenCalledWith(
         "computer-1",
         request.signal,
+        "codex",
       ),
     );
     expect(placement).not.toHaveBeenCalled();
@@ -247,6 +254,123 @@ describe("Local Context Runtime backend", () => {
 
     await expect(preflight).resolves.toEqual({ instructionTier: "minimal" });
     expect(placement).toHaveBeenCalledOnce();
+  });
+
+  it("scopes initial runtime diagnostics waits by placement runtimeType across preflight, instruction tier, and alter_ego activation", async () => {
+    let releaseAntigravity!: () => void;
+    const antigravityPending = new Promise<void>((resolve) => {
+      releaseAntigravity = resolve;
+    });
+    const awaitInitialRuntimeDiagnostics = vi.fn(
+      async (
+        _computerId: string,
+        signal?: AbortSignal,
+        runtimeType?: LocalRuntimeType,
+      ) => {
+        if (runtimeType !== "antigravity") return;
+        signal?.throwIfAborted();
+        await new Promise<void>((resolve, reject) => {
+          const onAbort = () => reject(signal?.reason);
+          signal?.addEventListener("abort", onAbort, { once: true });
+          void antigravityPending.then(() => {
+            signal?.removeEventListener("abort", onAbort);
+            resolve();
+          });
+        });
+      },
+    );
+    const { backend } = backendFixture(
+      viewContent(FIRST, SECOND).content,
+      undefined,
+      {
+        id: "runtime-model",
+        label: "Runtime model",
+        contextWindow: 65_536,
+        allowedReasoningEffort: ["low", "high"],
+        defaultReasoningEffort: "low",
+      },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      awaitInitialRuntimeDiagnostics,
+    );
+
+    // Ready Codex preflight and alter_ego activation complete immediately while
+    // Antigravity is still backfilling.
+    const codexRequest = requestFixture();
+    await expect(backend.preflight?.(codexRequest)).resolves.toEqual({
+      instructionTier: "minimal",
+    });
+    expect(awaitInitialRuntimeDiagnostics).toHaveBeenCalledWith(
+      "computer-1",
+      codexRequest.signal,
+      "codex",
+    );
+
+    const agyController = new AbortController();
+    const agyRequest: ContextRuntimeBackendRequest<LocalRuntimeSettings> = {
+      ...requestFixture(),
+      signal: agyController.signal,
+      runtime: {
+        ...requestFixture().runtime,
+        model: "agy-default",
+        placement: {
+          ...requestFixture().runtime.placement,
+          runtimeType: "antigravity",
+        },
+      },
+    };
+    let agyPreflightSettled = false;
+    const agyPreflight = Promise.resolve(
+      backend.preflight?.(agyRequest),
+    ).finally(() => {
+      agyPreflightSettled = true;
+    });
+    await vi.waitFor(() =>
+      expect(awaitInitialRuntimeDiagnostics).toHaveBeenCalledWith(
+        "computer-1",
+        agyRequest.signal,
+        "antigravity",
+      ),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    expect(agyPreflightSettled).toBe(false);
+
+    // Ready Codex alter_ego activation with taskThinkingEffort passes "codex"
+    // and completes immediately while Antigravity preflight is still waiting.
+    const taskRef = {
+      kind: "alter_ego",
+      agentId: "agent-1",
+      taskId: "task-runtime-scope",
+    } as const;
+    const taskContextKey = encodeExecutionContextRef(taskRef);
+    const codexActivation = await backend.activate({
+      ...codexRequest,
+      ref: taskRef,
+      taskThinkingEffort: "high",
+      runtimeInstanceKey: taskContextKey,
+      viewPlan: { ref: taskRef, contextKey: taskContextKey, mappings: [] },
+    });
+    try {
+      const nextSignal = new AbortController().signal;
+      await expect(
+        codexActivation.resolveInstructionTier?.(nextSignal),
+      ).resolves.toBe("minimal");
+      expect(awaitInitialRuntimeDiagnostics).toHaveBeenCalledWith(
+        "computer-1",
+        nextSignal,
+        "codex",
+      );
+      expect(agyPreflightSettled).toBe(false);
+    } finally {
+      await codexActivation.deactivate();
+    }
+
+    // Releasing Antigravity unblocks the waiting Antigravity preflight.
+    releaseAntigravity();
+    await expect(agyPreflight).resolves.toEqual({ instructionTier: "minimal" });
   });
 
   it.each([

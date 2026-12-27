@@ -333,19 +333,21 @@ describe("teamhub wait approval", () => {
     expect(f.fetcher).not.toHaveBeenCalled();
   });
 
-  it("populates suggested_command on exit-code-6 errors only for regex-safe request_ids", () => {
-    const safe = formatCommandError(
-      new CliError("authorization_required", "Confirmation required", {
-        exit_code: 6,
-        reason: "cli_action_confirmation",
-        request_id: "dec_0123456789_abc-DEF",
-      }),
-      { command: "room delete" },
-    );
-    expect(safe.next_action).toBe("wait_for_approval");
-    expect(safe.suggested_command).toBe(
-      "teamhub wait approval dec_0123456789_abc-DEF --json",
-    );
+  it("populates suggested_command on exit-code-6 errors only for wait-approval-valid request_ids", () => {
+    for (const validId of ["dec_0123456789_abc-DEF", "dec.v1:42"]) {
+      const safe = formatCommandError(
+        new CliError("authorization_required", "Confirmation required", {
+          exit_code: 6,
+          reason: "cli_action_confirmation",
+          request_id: validId,
+        }),
+        { command: "room delete" },
+      );
+      expect(safe.next_action, validId).toBe("wait_for_approval");
+      expect(safe.suggested_command, validId).toBe(
+        `teamhub wait approval ${validId} --json`,
+      );
+    }
 
     for (const maliciousId of [
       "dec;rm -rf /",
@@ -354,7 +356,11 @@ describe("teamhub wait approval", () => {
       "dec_1 | cat /etc/passwd",
       "dec\ninjected",
       "../etc/passwd",
-      "abc",
+      "",
+      "_test",
+      "-leading-dash",
+      ".dotstart",
+      ":colonstart",
       "a".repeat(129),
     ]) {
       const unsafe = formatCommandError(
