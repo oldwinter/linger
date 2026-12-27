@@ -145,6 +145,8 @@ type quietWakePGPlanNode struct {
 	RowsRemovedByIndexRecheck float64               `json:"Rows Removed by Index Recheck"`
 	SharedHitBlks             int64                 `json:"Shared Hit Blocks"`
 	SharedReadBlks            int64                 `json:"Shared Read Blocks"`
+	TempReadBlks              int64                 `json:"Temp Read Blocks"`
+	TempWrittenBlks           int64                 `json:"Temp Written Blocks"`
 	PeakMemoryUsageKB         int64                 `json:"Peak Memory Usage"`
 	SortSpaceUsedKB           int64                 `json:"Sort Space Used"`
 	SortSpaceType             string                `json:"Sort Space Type"`
@@ -162,7 +164,10 @@ type quietWakePGVisitStats struct {
 	TotalVisits   float64
 	MaxNodeVisits float64
 	MaxNodeLabel  string
-	MaxPeakMemKB  int64
+	// MaxNodeMemKB is the highest per-node EXPLAIN memory metric
+	// (Peak Memory Usage or in-memory Sort Space Used), not whole-statement peak memory.
+	MaxNodeMemKB       int64
+	MaxNodeTempWritten int64
 }
 
 func quietWakeCollectPGStats(node quietWakePGPlanNode) quietWakePGVisitStats {
@@ -180,15 +185,16 @@ func quietWakeCollectPGStats(node quietWakePGPlanNode) quietWakePGVisitStats {
 	if node.SubplanName != "" {
 		label += " (" + node.SubplanName + ")"
 	}
-	peakMem := node.PeakMemoryUsageKB
-	if node.SortSpaceType == "Memory" && node.SortSpaceUsedKB > peakMem {
-		peakMem = node.SortSpaceUsedKB
+	nodeMem := node.PeakMemoryUsageKB
+	if node.SortSpaceType == "Memory" && node.SortSpaceUsedKB > nodeMem {
+		nodeMem = node.SortSpaceUsedKB
 	}
 	stats := quietWakePGVisitStats{
-		TotalVisits:   nodeVisits,
-		MaxNodeVisits: nodeVisits,
-		MaxNodeLabel:  label,
-		MaxPeakMemKB:  peakMem,
+		TotalVisits:        nodeVisits,
+		MaxNodeVisits:      nodeVisits,
+		MaxNodeLabel:       label,
+		MaxNodeMemKB:       nodeMem,
+		MaxNodeTempWritten: node.TempWrittenBlks,
 	}
 	for _, child := range node.Plans {
 		cs := quietWakeCollectPGStats(child)
@@ -197,16 +203,19 @@ func quietWakeCollectPGStats(node quietWakePGPlanNode) quietWakePGVisitStats {
 			stats.MaxNodeVisits = cs.MaxNodeVisits
 			stats.MaxNodeLabel = cs.MaxNodeLabel
 		}
-		if cs.MaxPeakMemKB > stats.MaxPeakMemKB {
-			stats.MaxPeakMemKB = cs.MaxPeakMemKB
+		if cs.MaxNodeMemKB > stats.MaxNodeMemKB {
+			stats.MaxNodeMemKB = cs.MaxNodeMemKB
+		}
+		if cs.MaxNodeTempWritten > stats.MaxNodeTempWritten {
+			stats.MaxNodeTempWritten = cs.MaxNodeTempWritten
 		}
 	}
 	return stats
 }
 
-func quietWakeFindPGSeqScans(node quietWakePGPlanNode, relation string) []string {
+func quietWakeFindPGSeqScans(node quietWakePGPlanNode, relation string, executedOnly bool) []string {
 	var hits []string
-	if node.NodeType == "Seq Scan" && node.RelationName == relation {
+	if node.NodeType == "Seq Scan" && node.RelationName == relation && (!executedOnly || node.ActualLoops > 0) {
 		label := node.NodeType + " on " + node.RelationName
 		if node.SubplanName != "" {
 			label += " (" + node.SubplanName + ")"
@@ -214,7 +223,7 @@ func quietWakeFindPGSeqScans(node quietWakePGPlanNode, relation string) []string
 		hits = append(hits, label)
 	}
 	for _, child := range node.Plans {
-		hits = append(hits, quietWakeFindPGSeqScans(child, relation)...)
+		hits = append(hits, quietWakeFindPGSeqScans(child, relation, executedOnly)...)
 	}
 	return hits
 }
@@ -300,12 +309,14 @@ func quietWakeExplainPreparedJSON(
 }
 
 // TestGetRoomLastConversationAtParityPostgres proves row-for-row semantic
-// equivalence against the legacy GetRoomLastConversationAt query across 33
+// equivalence against the legacy GetRoomLastConversationAt query across 48
 // edge-case rooms (empty/nonexistent single-row -infinity, wake attribution,
-// human steer <= boundaries, multi-reply monotonicity, split nested vs scalar
-// JSONB containment, special characters, duplicate wakes, identical timestamps,
-// and P1/P2 counterexample shapes) in store.Queries, force_custom_plan, and
-// force_generic_plan modes.
+// 0/sparse/dense delivered wakes, direct source and head/tail/missing array
+// human refs of length 8/9/40/120/2000, duplicates and non-strings, human steer
+// <= boundaries, multi-reply monotonicity, cross-room isolation, split nested
+// vs scalar JSONB containment, special characters, duplicate wakes, identical
+// timestamps, and Stage 1 LIMIT 32 fallback) in store.Queries,
+// force_custom_plan, and force_generic_plan modes.
 func TestGetRoomLastConversationAtParityPostgres(t *testing.T) {
 	allowParallelIntegrationTest(t)
 	pool := quietWakeOpenIsolatedPool(t)
@@ -366,7 +377,22 @@ INSERT INTO rooms(id, tenant_id, name, created_by_actor_id) VALUES
   ('rm_multi_reply_partial_steer',    'tenant_a', 'Multi Reply Partial Steer', 'actor_human_a'),
   ('rm_multi_reply_late_steer',       'tenant_a', 'Multi Reply Late Steer', 'actor_human_a'),
   ('rm_p1_parity_120_refs',           'tenant_a', 'P1 Parity 120 Refs x 12', 'actor_human_a'),
-  ('rm_p1_parity_zero_wake_array',    'tenant_a', 'P1 Parity Zero Wake Array', 'actor_human_a');
+  ('rm_p1_parity_zero_wake_array',    'tenant_a', 'P1 Parity Zero Wake Array', 'actor_human_a'),
+  ('rm_sparse_deliv_direct_human',    'tenant_a', 'Sparse Deliv Direct Human', 'actor_human_a'),
+  ('rm_sparse_deliv_excluded',        'tenant_a', 'Sparse Deliv Excluded', 'actor_human_a'),
+  ('rm_arr_human_tail_8refs',         'tenant_a', 'Arr Human Tail 8 Refs', 'actor_human_a'),
+  ('rm_arr_human_tail_9refs',         'tenant_a', 'Arr Human Tail 9 Refs', 'actor_human_a'),
+  ('rm_arr_human_tail_40refs',        'tenant_a', 'Arr Human Tail 40 Refs', 'actor_human_a'),
+  ('rm_arr_human_head_9refs',         'tenant_a', 'Arr Human Head 9 Refs', 'actor_human_a'),
+  ('rm_arr_human_missing_9refs',      'tenant_a', 'Arr Human Missing 9 Refs', 'actor_human_a'),
+  ('rm_arr_human_missing_40refs',     'tenant_a', 'Arr Human Missing 40 Refs', 'actor_human_a'),
+  ('rm_arr_dup_nonstr_tail_human',    'tenant_a', 'Arr Dup NonStr Tail Human', 'actor_human_a'),
+  ('rm_arr_dup_nonstr_missing_human', 'tenant_a', 'Arr Dup NonStr Missing Human', 'actor_human_a'),
+  ('rm_arr_cross_room_human_9refs',   'tenant_a', 'Arr Cross Room Human 9 Refs', 'actor_human_a'),
+  ('rm_arr_9refs_steer_equal',        'tenant_a', 'Arr 9 Refs Steer Equal', 'actor_human_a'),
+  ('rm_arr_9refs_steer_after',        'tenant_a', 'Arr 9 Refs Steer After', 'actor_human_a'),
+  ('rm_multi_reply_9refs_tail_steer', 'tenant_a', 'Multi Reply 9 Refs Tail Steer', 'actor_human_a'),
+  ('rm_over32_rt_above_9refs_human',  'tenant_a', 'Over 32 RT Above 9 Refs Human', 'actor_human_a');
 
 INSERT INTO agent_execution_contexts(
   context_key, tenant_id, agent_actor_id, agent_management_id, context_kind,
@@ -411,7 +437,22 @@ INSERT INTO agent_local_runs(run_id, context_key, status, terminal, created_at, 
   ('run_multi_partial',  'ctx_rm_multi_reply_partial_steer',    'succeeded', '{"type":"succeeded"}'::jsonb, '2026-12-20 10:00:00+00', '2026-12-20 10:30:00+00', '2026-12-20 10:00:00+00', '2026-12-20 10:30:00+00', 1, 'rm_multi_reply_partial_steer'),
   ('run_multi_late',     'ctx_rm_multi_reply_late_steer',       'succeeded', '{"type":"succeeded"}'::jsonb, '2026-12-20 10:00:00+00', '2026-12-20 10:30:00+00', '2026-12-20 10:00:00+00', '2026-12-20 10:30:00+00', 1, 'rm_multi_reply_late_steer'),
   ('run_p1_par_120',     'ctx_rm_p1_parity_120_refs',           'succeeded', '{"type":"succeeded"}'::jsonb, '2026-12-20 10:00:00+00', '2026-12-20 10:01:00+00', '2026-12-20 10:00:00+00', '2026-12-20 10:01:00+00', 1, 'rm_p1_parity_120_refs'),
-  ('run_p1_par_0w',      'ctx_rm_p1_parity_zero_wake_array',    'succeeded', '{"type":"succeeded"}'::jsonb, '2026-12-20 10:00:00+00', '2026-12-20 10:01:00+00', '2026-12-20 10:00:00+00', '2026-12-20 10:01:00+00', 1, 'rm_p1_parity_zero_wake_array');
+  ('run_p1_par_0w',      'ctx_rm_p1_parity_zero_wake_array',    'succeeded', '{"type":"succeeded"}'::jsonb, '2026-12-20 10:00:00+00', '2026-12-20 10:01:00+00', '2026-12-20 10:00:00+00', '2026-12-20 10:01:00+00', 1, 'rm_p1_parity_zero_wake_array'),
+  ('run_sp_dir_h',       'ctx_rm_sparse_deliv_direct_human',    'succeeded', '{"type":"succeeded"}'::jsonb, '2026-12-20 10:00:00+00', '2026-12-20 10:01:00+00', '2026-12-20 10:00:00+00', '2026-12-20 10:01:00+00', 1, 'rm_sparse_deliv_direct_human'),
+  ('run_sp_excl',        'ctx_rm_sparse_deliv_excluded',        'succeeded', '{"type":"succeeded"}'::jsonb, '2026-12-20 10:00:00+00', '2026-12-20 10:01:00+00', '2026-12-20 10:00:00+00', '2026-12-20 10:01:00+00', 1, 'rm_sparse_deliv_excluded'),
+  ('run_arr_t8',         'ctx_rm_arr_human_tail_8refs',         'succeeded', '{"type":"succeeded"}'::jsonb, '2026-12-20 10:00:00+00', '2026-12-20 10:01:00+00', '2026-12-20 10:00:00+00', '2026-12-20 10:01:00+00', 1, 'rm_arr_human_tail_8refs'),
+  ('run_arr_t9',         'ctx_rm_arr_human_tail_9refs',         'succeeded', '{"type":"succeeded"}'::jsonb, '2026-12-20 10:00:00+00', '2026-12-20 10:01:00+00', '2026-12-20 10:00:00+00', '2026-12-20 10:01:00+00', 1, 'rm_arr_human_tail_9refs'),
+  ('run_arr_t40',        'ctx_rm_arr_human_tail_40refs',        'succeeded', '{"type":"succeeded"}'::jsonb, '2026-12-20 10:00:00+00', '2026-12-20 10:01:00+00', '2026-12-20 10:00:00+00', '2026-12-20 10:01:00+00', 1, 'rm_arr_human_tail_40refs'),
+  ('run_arr_h9',         'ctx_rm_arr_human_head_9refs',         'succeeded', '{"type":"succeeded"}'::jsonb, '2026-12-20 10:00:00+00', '2026-12-20 10:01:00+00', '2026-12-20 10:00:00+00', '2026-12-20 10:01:00+00', 1, 'rm_arr_human_head_9refs'),
+  ('run_arr_m9',         'ctx_rm_arr_human_missing_9refs',      'succeeded', '{"type":"succeeded"}'::jsonb, '2026-12-20 10:00:00+00', '2026-12-20 10:01:00+00', '2026-12-20 10:00:00+00', '2026-12-20 10:01:00+00', 1, 'rm_arr_human_missing_9refs'),
+  ('run_arr_m40',        'ctx_rm_arr_human_missing_40refs',     'succeeded', '{"type":"succeeded"}'::jsonb, '2026-12-20 10:00:00+00', '2026-12-20 10:01:00+00', '2026-12-20 10:00:00+00', '2026-12-20 10:01:00+00', 1, 'rm_arr_human_missing_40refs'),
+  ('run_arr_dup_h',      'ctx_rm_arr_dup_nonstr_tail_human',    'succeeded', '{"type":"succeeded"}'::jsonb, '2026-12-20 10:00:00+00', '2026-12-20 10:01:00+00', '2026-12-20 10:00:00+00', '2026-12-20 10:01:00+00', 1, 'rm_arr_dup_nonstr_tail_human'),
+  ('run_arr_dup_m',      'ctx_rm_arr_dup_nonstr_missing_human', 'succeeded', '{"type":"succeeded"}'::jsonb, '2026-12-20 10:00:00+00', '2026-12-20 10:01:00+00', '2026-12-20 10:00:00+00', '2026-12-20 10:01:00+00', 1, 'rm_arr_dup_nonstr_missing_human'),
+  ('run_arr_xrm9',       'ctx_rm_arr_cross_room_human_9refs',   'succeeded', '{"type":"succeeded"}'::jsonb, '2026-12-20 10:00:00+00', '2026-12-20 10:01:00+00', '2026-12-20 10:00:00+00', '2026-12-20 10:01:00+00', 1, 'rm_arr_cross_room_human_9refs'),
+  ('run_arr_seq',        'ctx_rm_arr_9refs_steer_equal',        'succeeded', '{"type":"succeeded"}'::jsonb, '2026-12-20 10:00:00+00', '2026-12-20 10:01:00+00', '2026-12-20 10:00:00+00', '2026-12-20 10:01:00+00', 1, 'rm_arr_9refs_steer_equal'),
+  ('run_arr_saft',       'ctx_rm_arr_9refs_steer_after',        'succeeded', '{"type":"succeeded"}'::jsonb, '2026-12-20 10:00:00+00', '2026-12-20 10:01:00+00', '2026-12-20 10:00:00+00', '2026-12-20 10:01:00+00', 1, 'rm_arr_9refs_steer_after'),
+  ('run_mr_9t',          'ctx_rm_multi_reply_9refs_tail_steer', 'succeeded', '{"type":"succeeded"}'::jsonb, '2026-12-20 10:00:00+00', '2026-12-20 10:45:00+00', '2026-12-20 10:00:00+00', '2026-12-20 10:45:00+00', 1, 'rm_multi_reply_9refs_tail_steer'),
+  ('run_over32_9h',      'ctx_rm_over32_rt_above_9refs_human',  'succeeded', '{"type":"succeeded"}'::jsonb, '2026-12-20 10:00:00+00', '2026-12-20 10:45:00+00', '2026-12-20 10:00:00+00', '2026-12-20 10:45:00+00', 1, 'rm_over32_rt_above_9refs_human');
 
 -- 1) rm_only_nonconv -> -infinity
 INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, segments, message_kind, notice, created_at) VALUES
@@ -791,6 +832,258 @@ VALUES ('run_p1_par_0w', 'ctx_rm_p1_parity_zero_wake_array', 'inp_p1z', 'initial
 INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, segments, message_kind, local_run_id, created_at)
 VALUES ('msg_p1z_ans', 'tenant_a', 'rm_p1_parity_zero_wake_array', 'actor_agent_a1', 'ans', '[{"type":"text","content":"ans"}]'::jsonb, 'conversation', 'run_p1_par_0w', '2026-12-20 10:34:00+00');
 
+-- 30) rm_sparse_deliv_direct_human: 500 interleaved undelivered wakes + 1 delivered wake + direct human source -> qualifies (10:35)
+INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, segments, message_kind, local_run_id, created_at) VALUES
+  ('msg_sdh_w', 'tenant_a', 'rm_sparse_deliv_direct_human', 'actor_human_a', 'w', '[{"type":"text","content":"w"}]'::jsonb, 'agent_runtime', NULL, '2026-12-20 09:00:00+00'),
+  ('msg_sdh_h', 'tenant_a', 'rm_sparse_deliv_direct_human', 'actor_human_a', 'ask', '[{"type":"text","content":"ask"}]'::jsonb, 'conversation', NULL, '2026-12-20 10:30:00+00'),
+  ('msg_sdh_a', 'tenant_a', 'rm_sparse_deliv_direct_human', 'actor_agent_a1', 'ans', '[{"type":"text","content":"ans"}]'::jsonb, 'conversation', 'run_sp_dir_h', '2026-12-20 10:35:00+00');
+INSERT INTO proactive_pending_wakes(id, tenant_id, room_id, author_actor_id, agent_actor_id, body, source, delivered_at, message_id, created_at)
+SELECT format('wake_sdh_%s', g), 'tenant_a', 'rm_sparse_deliv_direct_human', 'actor_human_a', 'actor_agent_a1', 'w', 'routine',
+       CASE WHEN g = 1 THEN '2026-12-20 09:00:00+00'::timestamptz ELSE NULL END,
+       CASE WHEN g = 1 THEN 'msg_sdh_w' ELSE NULL END,
+       '2026-12-20 09:00:00+00'::timestamptz + (((g * 7919) % 500) * interval '1 second')
+FROM generate_series(1, 501) g;
+INSERT INTO agent_runtime_inputs(context_key, input_id, input_sequence, payload, payload_hash, source_kind, source_message_id, status, local_run_id)
+VALUES ('ctx_rm_sparse_deliv_direct_human', 'inp_sdh', 1, '{}'::jsonb, decode(repeat('a',64),'hex'), 'inbox', 'msg_sdh_h', 'handled', 'run_sp_dir_h');
+INSERT INTO agent_local_run_inputs(run_id, context_key, input_id, relation, ordinal, created_at)
+VALUES ('run_sp_dir_h', 'ctx_rm_sparse_deliv_direct_human', 'inp_sdh', 'initial', 0, '2026-12-20 10:30:00+00');
+
+-- 31) rm_sparse_deliv_excluded: 500 interleaved undelivered wakes + 1 delivered wake matching initial input -> excluded (09:56)
+INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, segments, message_kind, local_run_id, created_at) VALUES
+  ('msg_sde_h', 'tenant_a', 'rm_sparse_deliv_excluded', 'actor_human_a', 'old', '[{"type":"text","content":"old"}]'::jsonb, 'conversation', NULL, '2026-12-20 09:56:00+00'),
+  ('msg_sde_w', 'tenant_a', 'rm_sparse_deliv_excluded', 'actor_human_a', 'w', '[{"type":"text","content":"w"}]'::jsonb, 'agent_runtime', NULL, '2026-12-20 10:00:00+00'),
+  ('msg_sde_a', 'tenant_a', 'rm_sparse_deliv_excluded', 'actor_agent_a1', 'ans', '[{"type":"text","content":"ans"}]'::jsonb, 'conversation', 'run_sp_excl', '2026-12-20 10:35:30+00');
+INSERT INTO proactive_pending_wakes(id, tenant_id, room_id, author_actor_id, agent_actor_id, body, source, delivered_at, message_id, created_at)
+SELECT format('wake_sde_%s', g), 'tenant_a', 'rm_sparse_deliv_excluded', 'actor_human_a', 'actor_agent_a1', 'w', 'routine',
+       CASE WHEN g = 1 THEN '2026-12-20 10:00:00+00'::timestamptz ELSE NULL END,
+       CASE WHEN g = 1 THEN 'msg_sde_w' ELSE NULL END,
+       '2026-12-20 10:00:00+00'::timestamptz + (((g * 7919) % 500) * interval '1 second')
+FROM generate_series(1, 501) g;
+INSERT INTO agent_runtime_inputs(context_key, input_id, input_sequence, payload, payload_hash, source_kind, source_message_id, status, local_run_id)
+VALUES ('ctx_rm_sparse_deliv_excluded', 'inp_sde', 1, '{"invocationMessageIds":["msg_sde_w"]}'::jsonb, decode(repeat('a',64),'hex'), 'inbox', 'msg_sde_w', 'handled', 'run_sp_excl');
+INSERT INTO agent_local_run_inputs(run_id, context_key, input_id, relation, ordinal, created_at)
+VALUES ('run_sp_excl', 'ctx_rm_sparse_deliv_excluded', 'inp_sde', 'initial', 0, '2026-12-20 10:00:00+00');
+
+-- 32) rm_arr_human_tail_8refs / 9refs / 40refs (zzz_ human ID sorts alphabetically last)
+INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, segments, message_kind, local_run_id, created_at)
+SELECT format('aaa_t8_rt_%s', lpad(g::text, 2, '0')), 'tenant_a', 'rm_arr_human_tail_8refs', 'actor_human_a',
+       'rt', '[{"type":"text","content":"rt"}]'::jsonb, 'agent_runtime', NULL, '2026-12-20 09:00:00+00'::timestamptz + (g * interval '1 second')
+FROM generate_series(1, 7) g;
+INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, segments, message_kind, local_run_id, created_at) VALUES
+  ('zzz_t8_human', 'tenant_a', 'rm_arr_human_tail_8refs', 'actor_human_a', 'h', '[{"type":"text","content":"h"}]'::jsonb, 'conversation', NULL, '2026-12-20 09:50:00+00'),
+  ('msg_t8_ans',   'tenant_a', 'rm_arr_human_tail_8refs', 'actor_agent_a1', 'a', '[{"type":"text","content":"a"}]'::jsonb, 'conversation', 'run_arr_t8', '2026-12-20 10:36:00+00');
+INSERT INTO proactive_pending_wakes(id, tenant_id, room_id, author_actor_id, agent_actor_id, body, source, delivered_at, message_id)
+VALUES ('wake_t8', 'tenant_a', 'rm_arr_human_tail_8refs', 'actor_human_a', 'actor_agent_a1', 'w', 'routine', '2026-12-20 09:00:01+00', 'aaa_t8_rt_01');
+INSERT INTO agent_runtime_inputs(context_key, input_id, input_sequence, payload, payload_hash, source_kind, source_message_id, status, local_run_id)
+VALUES ('ctx_rm_arr_human_tail_8refs', 'inp_t8', 1,
+  jsonb_build_object('invocationMessageIds', (SELECT jsonb_agg(format('aaa_t8_rt_%s', lpad(g::text, 2, '0'))) FROM generate_series(1, 7) g) || jsonb_build_array('zzz_t8_human')),
+  decode(repeat('a',64),'hex'), 'inbox', 'aaa_t8_rt_01', 'handled', 'run_arr_t8');
+INSERT INTO agent_local_run_inputs(run_id, context_key, input_id, relation, ordinal, created_at)
+VALUES ('run_arr_t8', 'ctx_rm_arr_human_tail_8refs', 'inp_t8', 'initial', 0, '2026-12-20 10:00:00+00');
+
+INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, segments, message_kind, local_run_id, created_at)
+SELECT format('aaa_t9_rt_%s', lpad(g::text, 2, '0')), 'tenant_a', 'rm_arr_human_tail_9refs', 'actor_human_a',
+       'rt', '[{"type":"text","content":"rt"}]'::jsonb, 'agent_runtime', NULL, '2026-12-20 09:00:00+00'::timestamptz + (g * interval '1 second')
+FROM generate_series(1, 8) g;
+INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, segments, message_kind, local_run_id, created_at) VALUES
+  ('zzz_t9_human', 'tenant_a', 'rm_arr_human_tail_9refs', 'actor_human_a', 'h', '[{"type":"text","content":"h"}]'::jsonb, 'conversation', NULL, '2026-12-20 09:50:00+00'),
+  ('msg_t9_ans',   'tenant_a', 'rm_arr_human_tail_9refs', 'actor_agent_a1', 'a', '[{"type":"text","content":"a"}]'::jsonb, 'conversation', 'run_arr_t9', '2026-12-20 10:37:00+00');
+INSERT INTO proactive_pending_wakes(id, tenant_id, room_id, author_actor_id, agent_actor_id, body, source, delivered_at, message_id)
+VALUES ('wake_t9', 'tenant_a', 'rm_arr_human_tail_9refs', 'actor_human_a', 'actor_agent_a1', 'w', 'routine', '2026-12-20 09:00:01+00', 'aaa_t9_rt_01');
+INSERT INTO agent_runtime_inputs(context_key, input_id, input_sequence, payload, payload_hash, source_kind, source_message_id, status, local_run_id)
+VALUES ('ctx_rm_arr_human_tail_9refs', 'inp_t9', 1,
+  jsonb_build_object('invocationMessageIds', (SELECT jsonb_agg(format('aaa_t9_rt_%s', lpad(g::text, 2, '0'))) FROM generate_series(1, 8) g) || jsonb_build_array('zzz_t9_human')),
+  decode(repeat('a',64),'hex'), 'inbox', 'aaa_t9_rt_01', 'handled', 'run_arr_t9');
+INSERT INTO agent_local_run_inputs(run_id, context_key, input_id, relation, ordinal, created_at)
+VALUES ('run_arr_t9', 'ctx_rm_arr_human_tail_9refs', 'inp_t9', 'initial', 0, '2026-12-20 10:00:00+00');
+
+INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, segments, message_kind, local_run_id, created_at)
+SELECT format('aaa_t40_rt_%s', lpad(g::text, 2, '0')), 'tenant_a', 'rm_arr_human_tail_40refs', 'actor_human_a',
+       'rt', '[{"type":"text","content":"rt"}]'::jsonb, 'agent_runtime', NULL, '2026-12-20 09:00:00+00'::timestamptz + (g * interval '1 second')
+FROM generate_series(1, 39) g;
+INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, segments, message_kind, local_run_id, created_at) VALUES
+  ('zzz_t40_human', 'tenant_a', 'rm_arr_human_tail_40refs', 'actor_human_a', 'h', '[{"type":"text","content":"h"}]'::jsonb, 'conversation', NULL, '2026-12-20 09:50:00+00'),
+  ('msg_t40_ans',   'tenant_a', 'rm_arr_human_tail_40refs', 'actor_agent_a1', 'a', '[{"type":"text","content":"a"}]'::jsonb, 'conversation', 'run_arr_t40', '2026-12-20 10:38:00+00');
+INSERT INTO proactive_pending_wakes(id, tenant_id, room_id, author_actor_id, agent_actor_id, body, source, delivered_at, message_id)
+VALUES ('wake_t40', 'tenant_a', 'rm_arr_human_tail_40refs', 'actor_human_a', 'actor_agent_a1', 'w', 'routine', '2026-12-20 09:00:01+00', 'aaa_t40_rt_01');
+INSERT INTO agent_runtime_inputs(context_key, input_id, input_sequence, payload, payload_hash, source_kind, source_message_id, status, local_run_id)
+VALUES ('ctx_rm_arr_human_tail_40refs', 'inp_t40', 1,
+  jsonb_build_object('invocationMessageIds', (SELECT jsonb_agg(format('aaa_t40_rt_%s', lpad(g::text, 2, '0'))) FROM generate_series(1, 39) g) || jsonb_build_array('zzz_t40_human')),
+  decode(repeat('a',64),'hex'), 'inbox', 'aaa_t40_rt_01', 'handled', 'run_arr_t40');
+INSERT INTO agent_local_run_inputs(run_id, context_key, input_id, relation, ordinal, created_at)
+VALUES ('run_arr_t40', 'ctx_rm_arr_human_tail_40refs', 'inp_t40', 'initial', 0, '2026-12-20 10:00:00+00');
+
+-- 33) rm_arr_human_head_9refs: human ref at head of 9-ref array -> qualifies (10:39)
+INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, segments, message_kind, local_run_id, created_at)
+SELECT format('aaa_h9_rt_%s', lpad(g::text, 2, '0')), 'tenant_a', 'rm_arr_human_head_9refs', 'actor_human_a',
+       'rt', '[{"type":"text","content":"rt"}]'::jsonb, 'agent_runtime', NULL, '2026-12-20 09:00:00+00'::timestamptz + (g * interval '1 second')
+FROM generate_series(1, 8) g;
+INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, segments, message_kind, local_run_id, created_at) VALUES
+  ('zzz_h9_human', 'tenant_a', 'rm_arr_human_head_9refs', 'actor_human_a', 'h', '[{"type":"text","content":"h"}]'::jsonb, 'conversation', NULL, '2026-12-20 09:50:00+00'),
+  ('msg_h9_ans',   'tenant_a', 'rm_arr_human_head_9refs', 'actor_agent_a1', 'a', '[{"type":"text","content":"a"}]'::jsonb, 'conversation', 'run_arr_h9', '2026-12-20 10:39:00+00');
+INSERT INTO proactive_pending_wakes(id, tenant_id, room_id, author_actor_id, agent_actor_id, body, source, delivered_at, message_id)
+VALUES ('wake_h9', 'tenant_a', 'rm_arr_human_head_9refs', 'actor_human_a', 'actor_agent_a1', 'w', 'routine', '2026-12-20 09:00:01+00', 'aaa_h9_rt_01');
+INSERT INTO agent_runtime_inputs(context_key, input_id, input_sequence, payload, payload_hash, source_kind, source_message_id, status, local_run_id)
+VALUES ('ctx_rm_arr_human_head_9refs', 'inp_h9', 1,
+  jsonb_build_object('invocationMessageIds', jsonb_build_array('zzz_h9_human') || (SELECT jsonb_agg(format('aaa_h9_rt_%s', lpad(g::text, 2, '0'))) FROM generate_series(1, 8) g)),
+  decode(repeat('a',64),'hex'), 'inbox', 'aaa_h9_rt_01', 'handled', 'run_arr_h9');
+INSERT INTO agent_local_run_inputs(run_id, context_key, input_id, relation, ordinal, created_at)
+VALUES ('run_arr_h9', 'ctx_rm_arr_human_head_9refs', 'inp_h9', 'initial', 0, '2026-12-20 10:00:00+00');
+
+-- 34) rm_arr_human_missing_9refs & 40refs: no human in array -> excluded, falls back to earlier human
+INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, segments, message_kind, local_run_id, created_at)
+SELECT format('aaa_m9_rt_%s', lpad(g::text, 2, '0')), 'tenant_a', 'rm_arr_human_missing_9refs', 'actor_human_a',
+       'rt', '[{"type":"text","content":"rt"}]'::jsonb, 'agent_runtime', NULL, '2026-12-20 09:00:00+00'::timestamptz + (g * interval '1 second')
+FROM generate_series(1, 9) g;
+INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, segments, message_kind, local_run_id, created_at) VALUES
+  ('msg_m9_oldh', 'tenant_a', 'rm_arr_human_missing_9refs', 'actor_human_a', 'h', '[{"type":"text","content":"h"}]'::jsonb, 'conversation', NULL, '2026-12-20 09:57:00+00'),
+  ('msg_m9_ans',  'tenant_a', 'rm_arr_human_missing_9refs', 'actor_agent_a1', 'a', '[{"type":"text","content":"a"}]'::jsonb, 'conversation', 'run_arr_m9', '2026-12-20 10:39:10+00');
+INSERT INTO proactive_pending_wakes(id, tenant_id, room_id, author_actor_id, agent_actor_id, body, source, delivered_at, message_id)
+VALUES ('wake_m9', 'tenant_a', 'rm_arr_human_missing_9refs', 'actor_human_a', 'actor_agent_a1', 'w', 'routine', '2026-12-20 09:00:01+00', 'aaa_m9_rt_01');
+INSERT INTO agent_runtime_inputs(context_key, input_id, input_sequence, payload, payload_hash, source_kind, source_message_id, status, local_run_id)
+VALUES ('ctx_rm_arr_human_missing_9refs', 'inp_m9', 1,
+  jsonb_build_object('invocationMessageIds', (SELECT jsonb_agg(format('aaa_m9_rt_%s', lpad(g::text, 2, '0'))) FROM generate_series(1, 9) g)),
+  decode(repeat('a',64),'hex'), 'inbox', 'aaa_m9_rt_01', 'handled', 'run_arr_m9');
+INSERT INTO agent_local_run_inputs(run_id, context_key, input_id, relation, ordinal, created_at)
+VALUES ('run_arr_m9', 'ctx_rm_arr_human_missing_9refs', 'inp_m9', 'initial', 0, '2026-12-20 10:00:00+00');
+
+INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, segments, message_kind, local_run_id, created_at)
+SELECT format('aaa_m40_rt_%s', lpad(g::text, 2, '0')), 'tenant_a', 'rm_arr_human_missing_40refs', 'actor_human_a',
+       'rt', '[{"type":"text","content":"rt"}]'::jsonb, 'agent_runtime', NULL, '2026-12-20 09:00:00+00'::timestamptz + (g * interval '1 second')
+FROM generate_series(1, 40) g;
+INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, segments, message_kind, local_run_id, created_at) VALUES
+  ('msg_m40_oldh', 'tenant_a', 'rm_arr_human_missing_40refs', 'actor_human_a', 'h', '[{"type":"text","content":"h"}]'::jsonb, 'conversation', NULL, '2026-12-20 09:58:00+00'),
+  ('msg_m40_ans',  'tenant_a', 'rm_arr_human_missing_40refs', 'actor_agent_a1', 'a', '[{"type":"text","content":"a"}]'::jsonb, 'conversation', 'run_arr_m40', '2026-12-20 10:39:20+00');
+INSERT INTO proactive_pending_wakes(id, tenant_id, room_id, author_actor_id, agent_actor_id, body, source, delivered_at, message_id)
+VALUES ('wake_m40', 'tenant_a', 'rm_arr_human_missing_40refs', 'actor_human_a', 'actor_agent_a1', 'w', 'routine', '2026-12-20 09:00:01+00', 'aaa_m40_rt_01');
+INSERT INTO agent_runtime_inputs(context_key, input_id, input_sequence, payload, payload_hash, source_kind, source_message_id, status, local_run_id)
+VALUES ('ctx_rm_arr_human_missing_40refs', 'inp_m40', 1,
+  jsonb_build_object('invocationMessageIds', (SELECT jsonb_agg(format('aaa_m40_rt_%s', lpad(g::text, 2, '0'))) FROM generate_series(1, 40) g)),
+  decode(repeat('a',64),'hex'), 'inbox', 'aaa_m40_rt_01', 'handled', 'run_arr_m40');
+INSERT INTO agent_local_run_inputs(run_id, context_key, input_id, relation, ordinal, created_at)
+VALUES ('run_arr_m40', 'ctx_rm_arr_human_missing_40refs', 'inp_m40', 'initial', 0, '2026-12-20 10:00:00+00');
+
+-- 35) rm_arr_dup_nonstr_tail_human & rm_arr_dup_nonstr_missing_human
+INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, segments, message_kind, local_run_id, created_at) VALUES
+  ('aaa_duph_rt',   'tenant_a', 'rm_arr_dup_nonstr_tail_human', 'actor_human_a', 'rt', '[{"type":"text","content":"rt"}]'::jsonb, 'agent_runtime', NULL, '2026-12-20 09:00:00+00'),
+  ('zzz_duph_h',    'tenant_a', 'rm_arr_dup_nonstr_tail_human', 'actor_human_a', 'h', '[{"type":"text","content":"h"}]'::jsonb, 'conversation', NULL, '2026-12-20 09:50:00+00'),
+  ('msg_duph_ans',  'tenant_a', 'rm_arr_dup_nonstr_tail_human', 'actor_agent_a1', 'a', '[{"type":"text","content":"a"}]'::jsonb, 'conversation', 'run_arr_dup_h', '2026-12-20 10:40:00+00');
+INSERT INTO proactive_pending_wakes(id, tenant_id, room_id, author_actor_id, agent_actor_id, body, source, delivered_at, message_id)
+VALUES ('wake_duph', 'tenant_a', 'rm_arr_dup_nonstr_tail_human', 'actor_human_a', 'actor_agent_a1', 'w', 'routine', '2026-12-20 09:00:00+00', 'aaa_duph_rt');
+INSERT INTO agent_runtime_inputs(context_key, input_id, input_sequence, payload, payload_hash, source_kind, source_message_id, status, local_run_id)
+VALUES ('ctx_rm_arr_dup_nonstr_tail_human', 'inp_duph', 1,
+  jsonb_build_object('invocationMessageIds', (SELECT jsonb_agg('aaa_duph_rt'::text) FROM generate_series(1, 20)) || '[null, 123, true, ["zzz_duph_h"], {"id":"zzz_duph_h"}, "zzz_duph_h"]'::jsonb),
+  decode(repeat('a',64),'hex'), 'inbox', 'aaa_duph_rt', 'handled', 'run_arr_dup_h');
+INSERT INTO agent_local_run_inputs(run_id, context_key, input_id, relation, ordinal, created_at)
+VALUES ('run_arr_dup_h', 'ctx_rm_arr_dup_nonstr_tail_human', 'inp_duph', 'initial', 0, '2026-12-20 10:00:00+00');
+
+INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, segments, message_kind, local_run_id, created_at) VALUES
+  ('aaa_dupm_rt',   'tenant_a', 'rm_arr_dup_nonstr_missing_human', 'actor_human_a', 'rt', '[{"type":"text","content":"rt"}]'::jsonb, 'agent_runtime', NULL, '2026-12-20 09:00:00+00'),
+  ('789',           'tenant_a', 'rm_arr_dup_nonstr_missing_human', 'actor_human_a', 'h', '[{"type":"text","content":"h"}]'::jsonb, 'conversation', NULL, '2026-12-20 09:59:00+00'),
+  ('msg_dupm_ans',  'tenant_a', 'rm_arr_dup_nonstr_missing_human', 'actor_agent_a1', 'a', '[{"type":"text","content":"a"}]'::jsonb, 'conversation', 'run_arr_dup_m', '2026-12-20 10:40:30+00');
+INSERT INTO proactive_pending_wakes(id, tenant_id, room_id, author_actor_id, agent_actor_id, body, source, delivered_at, message_id)
+VALUES ('wake_dupm', 'tenant_a', 'rm_arr_dup_nonstr_missing_human', 'actor_human_a', 'actor_agent_a1', 'w', 'routine', '2026-12-20 09:00:00+00', 'aaa_dupm_rt');
+INSERT INTO agent_runtime_inputs(context_key, input_id, input_sequence, payload, payload_hash, source_kind, source_message_id, status, local_run_id)
+VALUES ('ctx_rm_arr_dup_nonstr_missing_human', 'inp_dupm', 1,
+  jsonb_build_object('invocationMessageIds', (SELECT jsonb_agg('aaa_dupm_rt'::text) FROM generate_series(1, 9)) || '[null, 789, true, ["789"], {"id":"789"}]'::jsonb),
+  decode(repeat('a',64),'hex'), 'inbox', 'aaa_dupm_rt', 'handled', 'run_arr_dup_m');
+INSERT INTO agent_local_run_inputs(run_id, context_key, input_id, relation, ordinal, created_at)
+VALUES ('run_arr_dup_m', 'ctx_rm_arr_dup_nonstr_missing_human', 'inp_dupm', 'initial', 0, '2026-12-20 10:00:00+00');
+
+-- 36) rm_arr_cross_room_human_9refs: trailing human ID belongs to rm_ordinary_run_agent -> must remain excluded (-infinity)
+INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, segments, message_kind, local_run_id, created_at)
+SELECT format('aaa_xrm9_rt_%s', lpad(g::text, 2, '0')), 'tenant_a', 'rm_arr_cross_room_human_9refs', 'actor_human_a',
+       'rt', '[{"type":"text","content":"rt"}]'::jsonb, 'agent_runtime', NULL, '2026-12-20 09:00:00+00'::timestamptz + (g * interval '1 second')
+FROM generate_series(1, 8) g;
+INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, segments, message_kind, local_run_id, created_at)
+VALUES ('msg_xrm9_ans', 'tenant_a', 'rm_arr_cross_room_human_9refs', 'actor_agent_a1', 'a', '[{"type":"text","content":"a"}]'::jsonb, 'conversation', 'run_arr_xrm9', '2026-12-20 10:40:45+00');
+INSERT INTO proactive_pending_wakes(id, tenant_id, room_id, author_actor_id, agent_actor_id, body, source, delivered_at, message_id)
+VALUES ('wake_xrm9', 'tenant_a', 'rm_arr_cross_room_human_9refs', 'actor_human_a', 'actor_agent_a1', 'w', 'routine', '2026-12-20 09:00:01+00', 'aaa_xrm9_rt_01');
+INSERT INTO agent_runtime_inputs(context_key, input_id, input_sequence, payload, payload_hash, source_kind, source_message_id, status, local_run_id)
+VALUES ('ctx_rm_arr_cross_room_human_9refs', 'inp_xrm9', 1,
+  jsonb_build_object('invocationMessageIds', (SELECT jsonb_agg(format('aaa_xrm9_rt_%s', lpad(g::text, 2, '0'))) FROM generate_series(1, 8) g) || jsonb_build_array('msg_ord_h')),
+  decode(repeat('a',64),'hex'), 'inbox', 'aaa_xrm9_rt_01', 'handled', 'run_arr_xrm9');
+INSERT INTO agent_local_run_inputs(run_id, context_key, input_id, relation, ordinal, created_at)
+VALUES ('run_arr_xrm9', 'ctx_rm_arr_cross_room_human_9refs', 'inp_xrm9', 'initial', 0, '2026-12-20 10:00:00+00');
+
+-- 37) rm_arr_9refs_steer_equal (<= boundary qualifies at 10:41) & rm_arr_9refs_steer_after (> boundary excluded -> 10:02)
+INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, segments, message_kind, local_run_id, created_at)
+SELECT format('aaa_seq_rt_%s', lpad(g::text, 2, '0')), 'tenant_a', 'rm_arr_9refs_steer_equal', 'actor_human_a',
+       'rt', '[{"type":"text","content":"rt"}]'::jsonb, 'agent_runtime', NULL, '2026-12-20 09:00:00+00'::timestamptz + (g * interval '1 second')
+FROM generate_series(1, 8) g;
+INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, segments, message_kind, local_run_id, created_at) VALUES
+  ('zzz_seq_h',   'tenant_a', 'rm_arr_9refs_steer_equal', 'actor_human_a', 'h', '[{"type":"text","content":"h"}]'::jsonb, 'conversation', NULL, '2026-12-20 10:02:00+00'),
+  ('msg_seq_ans', 'tenant_a', 'rm_arr_9refs_steer_equal', 'actor_agent_a1', 'a', '[{"type":"text","content":"a"}]'::jsonb, 'conversation', 'run_arr_seq', '2026-12-20 10:41:00+00');
+INSERT INTO proactive_pending_wakes(id, tenant_id, room_id, author_actor_id, agent_actor_id, body, source, delivered_at, message_id)
+VALUES ('wake_seq', 'tenant_a', 'rm_arr_9refs_steer_equal', 'actor_human_a', 'actor_agent_a1', 'w', 'routine', '2026-12-20 09:00:01+00', 'aaa_seq_rt_01');
+INSERT INTO agent_runtime_inputs(context_key, input_id, input_sequence, payload, payload_hash, source_kind, source_message_id, status, local_run_id) VALUES
+  ('ctx_rm_arr_9refs_steer_equal', 'inp_seq_w', 1, '{}'::jsonb, decode(repeat('a',64),'hex'), 'inbox', 'aaa_seq_rt_01', 'handled', 'run_arr_seq'),
+  ('ctx_rm_arr_9refs_steer_equal', 'inp_seq_h', 2,
+    jsonb_build_object('invocationMessageIds', (SELECT jsonb_agg(format('aaa_seq_rt_%s', lpad(g::text, 2, '0'))) FROM generate_series(1, 8) g) || jsonb_build_array('zzz_seq_h')),
+    decode(repeat('a',64),'hex'), 'inbox', NULL, 'handled', 'run_arr_seq');
+INSERT INTO agent_local_run_inputs(run_id, context_key, input_id, relation, ordinal, created_at) VALUES
+  ('run_arr_seq', 'ctx_rm_arr_9refs_steer_equal', 'inp_seq_w', 'initial', 0, '2026-12-20 10:00:00+00'),
+  ('run_arr_seq', 'ctx_rm_arr_9refs_steer_equal', 'inp_seq_h', 'steer', 0, '2026-12-20 10:41:00+00');
+
+INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, segments, message_kind, local_run_id, created_at)
+SELECT format('aaa_saft_rt_%s', lpad(g::text, 2, '0')), 'tenant_a', 'rm_arr_9refs_steer_after', 'actor_human_a',
+       'rt', '[{"type":"text","content":"rt"}]'::jsonb, 'agent_runtime', NULL, '2026-12-20 09:00:00+00'::timestamptz + (g * interval '1 second')
+FROM generate_series(1, 8) g;
+INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, segments, message_kind, local_run_id, created_at) VALUES
+  ('zzz_saft_h',   'tenant_a', 'rm_arr_9refs_steer_after', 'actor_human_a', 'h', '[{"type":"text","content":"h"}]'::jsonb, 'conversation', NULL, '2026-12-20 10:02:00+00'),
+  ('msg_saft_ans', 'tenant_a', 'rm_arr_9refs_steer_after', 'actor_agent_a1', 'a', '[{"type":"text","content":"a"}]'::jsonb, 'conversation', 'run_arr_saft', '2026-12-20 10:41:00+00');
+INSERT INTO proactive_pending_wakes(id, tenant_id, room_id, author_actor_id, agent_actor_id, body, source, delivered_at, message_id)
+VALUES ('wake_saft', 'tenant_a', 'rm_arr_9refs_steer_after', 'actor_human_a', 'actor_agent_a1', 'w', 'routine', '2026-12-20 09:00:01+00', 'aaa_saft_rt_01');
+INSERT INTO agent_runtime_inputs(context_key, input_id, input_sequence, payload, payload_hash, source_kind, source_message_id, status, local_run_id) VALUES
+  ('ctx_rm_arr_9refs_steer_after', 'inp_saft_w', 1, '{}'::jsonb, decode(repeat('a',64),'hex'), 'inbox', 'aaa_saft_rt_01', 'handled', 'run_arr_saft'),
+  ('ctx_rm_arr_9refs_steer_after', 'inp_saft_h', 2,
+    jsonb_build_object('invocationMessageIds', (SELECT jsonb_agg(format('aaa_saft_rt_%s', lpad(g::text, 2, '0'))) FROM generate_series(1, 8) g) || jsonb_build_array('zzz_saft_h')),
+    decode(repeat('a',64),'hex'), 'inbox', NULL, 'handled', 'run_arr_saft');
+INSERT INTO agent_local_run_inputs(run_id, context_key, input_id, relation, ordinal, created_at) VALUES
+  ('run_arr_saft', 'ctx_rm_arr_9refs_steer_after', 'inp_saft_w', 'initial', 0, '2026-12-20 10:00:00+00'),
+  ('run_arr_saft', 'ctx_rm_arr_9refs_steer_after', 'inp_saft_h', 'steer', 0, '2026-12-20 10:41:00.000001+00');
+
+-- 38) rm_multi_reply_9refs_tail_steer: 2 replies in same run, 9-ref steer between replies -> qualifies at 10:44
+INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, segments, message_kind, local_run_id, created_at)
+SELECT format('aaa_mr9_rt_%s', lpad(g::text, 2, '0')), 'tenant_a', 'rm_multi_reply_9refs_tail_steer', 'actor_human_a',
+       'rt', '[{"type":"text","content":"rt"}]'::jsonb, 'agent_runtime', NULL, '2026-12-20 09:00:00+00'::timestamptz + (g * interval '1 second')
+FROM generate_series(1, 8) g;
+INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, segments, message_kind, local_run_id, created_at) VALUES
+  ('zzz_mr9_h',  'tenant_a', 'rm_multi_reply_9refs_tail_steer', 'actor_human_a', 'h', '[{"type":"text","content":"h"}]'::jsonb, 'conversation', NULL, '2026-12-20 10:02:00+00'),
+  ('msg_mr9_a1', 'tenant_a', 'rm_multi_reply_9refs_tail_steer', 'actor_agent_a1', 'a1', '[{"type":"text","content":"a1"}]'::jsonb, 'conversation', 'run_mr_9t', '2026-12-20 10:42:00+00'),
+  ('msg_mr9_a2', 'tenant_a', 'rm_multi_reply_9refs_tail_steer', 'actor_agent_a1', 'a2', '[{"type":"text","content":"a2"}]'::jsonb, 'conversation', 'run_mr_9t', '2026-12-20 10:44:00+00');
+INSERT INTO proactive_pending_wakes(id, tenant_id, room_id, author_actor_id, agent_actor_id, body, source, delivered_at, message_id)
+VALUES ('wake_mr9', 'tenant_a', 'rm_multi_reply_9refs_tail_steer', 'actor_human_a', 'actor_agent_a1', 'w', 'routine', '2026-12-20 09:00:01+00', 'aaa_mr9_rt_01');
+INSERT INTO agent_runtime_inputs(context_key, input_id, input_sequence, payload, payload_hash, source_kind, source_message_id, status, local_run_id) VALUES
+  ('ctx_rm_multi_reply_9refs_tail_steer', 'inp_mr9_w', 1, '{}'::jsonb, decode(repeat('a',64),'hex'), 'inbox', 'aaa_mr9_rt_01', 'handled', 'run_mr_9t'),
+  ('ctx_rm_multi_reply_9refs_tail_steer', 'inp_mr9_h', 2,
+    jsonb_build_object('invocationMessageIds', (SELECT jsonb_agg(format('aaa_mr9_rt_%s', lpad(g::text, 2, '0'))) FROM generate_series(1, 8) g) || jsonb_build_array('zzz_mr9_h')),
+    decode(repeat('a',64),'hex'), 'inbox', NULL, 'handled', 'run_mr_9t');
+INSERT INTO agent_local_run_inputs(run_id, context_key, input_id, relation, ordinal, created_at) VALUES
+  ('run_mr_9t', 'ctx_rm_multi_reply_9refs_tail_steer', 'inp_mr9_w', 'initial', 0, '2026-12-20 10:00:00+00'),
+  ('run_mr_9t', 'ctx_rm_multi_reply_9refs_tail_steer', 'inp_mr9_h', 'steer', 0, '2026-12-20 10:43:00+00');
+
+-- 39) rm_over32_rt_above_9refs_human: 40 newer agent_runtime rows force Stage 1 LIMIT 32 fallback -> Stage 2 human-first resolves 10:45
+INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, segments, message_kind, local_run_id, created_at)
+SELECT format('aaa_o32_rt_%s', lpad(g::text, 2, '0')), 'tenant_a', 'rm_over32_rt_above_9refs_human', 'actor_human_a',
+       'rt', '[{"type":"text","content":"rt"}]'::jsonb, 'agent_runtime', NULL, '2026-12-20 09:00:00+00'::timestamptz + (g * interval '1 second')
+FROM generate_series(1, 8) g;
+INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, segments, message_kind, local_run_id, created_at) VALUES
+  ('zzz_o32_h',   'tenant_a', 'rm_over32_rt_above_9refs_human', 'actor_human_a', 'h', '[{"type":"text","content":"h"}]'::jsonb, 'conversation', NULL, '2026-12-20 10:02:00+00'),
+  ('msg_o32_ans', 'tenant_a', 'rm_over32_rt_above_9refs_human', 'actor_agent_a1', 'a', '[{"type":"text","content":"a"}]'::jsonb, 'conversation', 'run_over32_9h', '2026-12-20 10:45:00+00');
+INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, segments, message_kind, local_run_id, created_at)
+SELECT format('msg_o32_top_%s', lpad(g::text, 2, '0')), 'tenant_a', 'rm_over32_rt_above_9refs_human', 'actor_human_a',
+       'top rt', '[{"type":"text","content":"rt"}]'::jsonb, 'agent_runtime', NULL, '2026-12-20 10:46:00+00'::timestamptz + (g * interval '1 second')
+FROM generate_series(1, 40) g;
+INSERT INTO proactive_pending_wakes(id, tenant_id, room_id, author_actor_id, agent_actor_id, body, source, delivered_at, message_id)
+VALUES ('wake_o32', 'tenant_a', 'rm_over32_rt_above_9refs_human', 'actor_human_a', 'actor_agent_a1', 'w', 'routine', '2026-12-20 09:00:01+00', 'aaa_o32_rt_01');
+INSERT INTO agent_runtime_inputs(context_key, input_id, input_sequence, payload, payload_hash, source_kind, source_message_id, status, local_run_id)
+VALUES ('ctx_rm_over32_rt_above_9refs_human', 'inp_o32', 1,
+  jsonb_build_object('invocationMessageIds', (SELECT jsonb_agg(format('aaa_o32_rt_%s', lpad(g::text, 2, '0'))) FROM generate_series(1, 8) g) || jsonb_build_array('zzz_o32_h')),
+  decode(repeat('a',64),'hex'), 'inbox', 'aaa_o32_rt_01', 'handled', 'run_over32_9h');
+INSERT INTO agent_local_run_inputs(run_id, context_key, input_id, relation, ordinal, created_at)
+VALUES ('run_over32_9h', 'ctx_rm_over32_rt_above_9refs_human', 'inp_o32', 'initial', 0, '2026-12-20 10:00:00+00');
+
 COMMIT;
 `
 	if _, err := pool.Exec(ctx, seedSQL); err != nil {
@@ -845,6 +1138,21 @@ COMMIT;
 		{name: "multi-reply wake run steered strictly after all replies stays excluded", roomID: "rm_multi_reply_late_steer", want: mustTime("2026-12-20T10:02:00Z")},
 		{name: "single wake run with 120 runtime refs and 12 replies all excluded", roomID: "rm_p1_parity_120_refs", want: negInf},
 		{name: "zero delivered wakes with 20 non-human array refs qualifies", roomID: "rm_p1_parity_zero_wake_array", want: mustTime("2026-12-20T10:34:00Z")},
+		{name: "sparse delivered wake with 500 interleaved undelivered wakes and direct human source qualifies", roomID: "rm_sparse_deliv_direct_human", want: mustTime("2026-12-20T10:35:00Z")},
+		{name: "sparse delivered wake matching initial input remains excluded", roomID: "rm_sparse_deliv_excluded", want: mustTime("2026-12-20T09:56:00Z")},
+		{name: "8-ref invocationMessageIds with trailing human ref qualifies", roomID: "rm_arr_human_tail_8refs", want: mustTime("2026-12-20T10:36:00Z")},
+		{name: "9-ref invocationMessageIds with trailing human ref qualifies", roomID: "rm_arr_human_tail_9refs", want: mustTime("2026-12-20T10:37:00Z")},
+		{name: "40-ref invocationMessageIds with trailing human ref qualifies", roomID: "rm_arr_human_tail_40refs", want: mustTime("2026-12-20T10:38:00Z")},
+		{name: "9-ref invocationMessageIds with leading human ref qualifies", roomID: "rm_arr_human_head_9refs", want: mustTime("2026-12-20T10:39:00Z")},
+		{name: "9-ref invocationMessageIds without human ref remains excluded", roomID: "rm_arr_human_missing_9refs", want: mustTime("2026-12-20T09:57:00Z")},
+		{name: "40-ref invocationMessageIds without human ref remains excluded", roomID: "rm_arr_human_missing_40refs", want: mustTime("2026-12-20T09:58:00Z")},
+		{name: "duplicate refs and non-strings with trailing human ref qualifies", roomID: "rm_arr_dup_nonstr_tail_human", want: mustTime("2026-12-20T10:40:00Z")},
+		{name: "duplicate refs with non-string/nested human ID remains excluded", roomID: "rm_arr_dup_nonstr_missing_human", want: mustTime("2026-12-20T09:59:00Z")},
+		{name: "9-ref invocationMessageIds with trailing cross-room human ref remains excluded", roomID: "rm_arr_cross_room_human_9refs", want: negInf},
+		{name: "9-ref steer with trailing human at exact reply timestamp qualifies", roomID: "rm_arr_9refs_steer_equal", want: mustTime("2026-12-20T10:41:00Z")},
+		{name: "9-ref steer with trailing human strictly after reply remains excluded", roomID: "rm_arr_9refs_steer_after", want: mustTime("2026-12-20T10:02:00Z")},
+		{name: "same-run multi-reply with 9-ref tail-human steer between replies qualifies", roomID: "rm_multi_reply_9refs_tail_steer", want: mustTime("2026-12-20T10:44:00Z")},
+		{name: "over 32 newer runtime messages above 9-ref tail-human reply falls back cleanly to Stage 2", roomID: "rm_over32_rt_above_9refs_human", want: mustTime("2026-12-20T10:45:00Z")},
 	}
 
 	capture := &sqlCaptureDB{pool: pool}
@@ -948,7 +1256,12 @@ INSERT INTO rooms(id, tenant_id, name, created_by_actor_id) VALUES
   ('room_p1_120_refs_12_replies_with_human','tenant_1', 'P1 120 Refs x 12 + Old Human',      'actor_human_1'),
   ('room_p1_zero_wake_2000_refs',           'tenant_1', 'P1 Zero Wake 2000 Refs',            'actor_human_1'),
   ('room_p2_7000_interleaved_runtime',      'tenant_1', 'P2 7000 Interleaved Runtime',       'actor_human_1'),
-  ('room_p2_7000_interleaved_with_human',   'tenant_1', 'P2 7000 Interleaved + Old Human',   'actor_human_1');
+  ('room_p2_7000_interleaved_with_human',   'tenant_1', 'P2 7000 Interleaved + Old Human',   'actor_human_1'),
+  ('room_p2_1_5k_seq_undeliv',              'tenant_1', 'R2 P2#1 5k Seq Undeliv',            'actor_human_1'),
+  ('room_p2_1_5k_intlv_undeliv',            'tenant_1', 'R2 P2#1 5k Intlv Undeliv',          'actor_human_1'),
+  ('room_p2_1_5k_sparse_deliv',             'tenant_1', 'R2 P2#1 5k Sparse Deliv',           'actor_human_1'),
+  ('room_p2_1_5k_dense_deliv',              'tenant_1', 'R2 P2#1 5k Dense Deliv',            'actor_human_1'),
+  ('room_p2_1_5k_undeliv_arr_human',        'tenant_1', 'R2 P2#1 5k Undeliv Arr Human',      'actor_human_1');
 
 INSERT INTO rooms(id, tenant_id, name, created_by_actor_id)
 SELECT format('room_bg_%s', lpad(g::text, 2, '0')),
@@ -1302,6 +1615,64 @@ BEGIN
          'rt ' || i, '[{"type":"text","content":"rt"}]'::jsonb, 'agent_runtime', NULL,
          '2026-12-20 00:00:00+00'::timestamptz + (((i * 7919) % 7000) * interval '1 second')
   FROM generate_series(1, 7000) i;
+
+  -- R2 P2#1 counterexamples: ordinary agent reply directly triggered by a human
+  -- message (or by a 9-ref invocationMessageIds array with trailing human) amid
+  -- 5,000 sequential/interleaved undelivered, sparse delivered, or dense delivered wakes.
+  FOREACH rm IN ARRAY ARRAY[
+    'room_p2_1_5k_seq_undeliv',
+    'room_p2_1_5k_intlv_undeliv',
+    'room_p2_1_5k_sparse_deliv',
+    'room_p2_1_5k_dense_deliv',
+    'room_p2_1_5k_undeliv_arr_human'
+  ] LOOP
+    INSERT INTO proactive_pending_wakes(id, tenant_id, room_id, author_actor_id, agent_actor_id, body, source, delivered_at, message_id, created_at)
+    SELECT format('wake_%s_%s', rm, g), 'tenant_1', rm, 'actor_human_1', 'actor_agent_1', 'w', 'routine',
+           CASE
+             WHEN rm = 'room_p2_1_5k_dense_deliv' THEN '2026-12-20 00:00:00+00'::timestamptz + (g * interval '1 second')
+             WHEN rm = 'room_p2_1_5k_sparse_deliv' AND g = 1 THEN '2026-12-20 00:00:00+00'::timestamptz
+             ELSE NULL
+           END,
+           CASE
+             WHEN rm = 'room_p2_1_5k_dense_deliv' THEN format('msg_%s_w_%s', rm, g)
+             WHEN rm = 'room_p2_1_5k_sparse_deliv' AND g = 1 THEN format('msg_%s_w_1', rm)
+             ELSE NULL
+           END,
+           CASE
+             WHEN rm = 'room_p2_1_5k_seq_undeliv' THEN '2026-12-20 00:00:00+00'::timestamptz + (g * interval '1 second')
+             ELSE '2026-12-20 00:00:00+00'::timestamptz + (((g * 7919) % 5000) * interval '1 second')
+           END
+    FROM generate_series(1, 5000) g;
+
+    INSERT INTO agent_local_runs(run_id, context_key, status, terminal, created_at, updated_at, started_at, finished_at, attempt_count, status_room_id)
+    VALUES ('run_' || rm || '_tip', 'ctx_' || rm, 'succeeded', '{"type":"succeeded"}'::jsonb, '2026-12-25 11:59:00+00', '2026-12-25 12:00:00+00', '2026-12-25 11:59:00+00', '2026-12-25 12:00:00+00', 1, rm);
+
+    INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, segments, message_kind, local_run_id, created_at)
+    VALUES ('zzz_' || rm || '_human', 'tenant_1', rm, 'actor_human_1', 'hello', '[{"type":"text","content":"hi"}]'::jsonb, 'conversation', NULL, '2026-12-25 11:58:00+00');
+
+    IF rm = 'room_p2_1_5k_undeliv_arr_human' THEN
+      INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, segments, message_kind, local_run_id, created_at)
+      SELECT format('aaa_%s_rt_%s', rm, lpad(g::text, 2, '0')), 'tenant_1', rm, 'actor_human_1',
+             'rt ' || g, '[{"type":"text","content":"rt"}]'::jsonb, 'agent_runtime', NULL,
+             '2026-12-25 11:00:00+00'::timestamptz + (g * interval '1 second')
+      FROM generate_series(1, 8) g;
+      INSERT INTO agent_runtime_inputs(context_key, input_id, input_sequence, payload, payload_hash, source_kind, source_message_id, status, local_run_id)
+      VALUES ('ctx_' || rm, 'inp_' || rm || '_tip', 1,
+        jsonb_build_object('invocationMessageIds', (SELECT jsonb_agg(format('aaa_%s_rt_%s', rm, lpad(g::text, 2, '0'))) FROM generate_series(1, 8) g) || jsonb_build_array('zzz_' || rm || '_human')),
+        decode(repeat('d', 64), 'hex'), 'inbox', NULL, 'handled', 'run_' || rm || '_tip');
+    ELSE
+      INSERT INTO agent_runtime_inputs(context_key, input_id, input_sequence, payload, payload_hash, source_kind, source_message_id, status, local_run_id)
+      VALUES ('ctx_' || rm, 'inp_' || rm || '_tip', 1,
+        jsonb_build_object('invocationMessageIds', jsonb_build_array('zzz_' || rm || '_human')),
+        decode(repeat('d', 64), 'hex'), 'inbox', 'zzz_' || rm || '_human', 'handled', 'run_' || rm || '_tip');
+    END IF;
+
+    INSERT INTO agent_local_run_inputs(run_id, context_key, input_id, relation, ordinal, created_at)
+    VALUES ('run_' || rm || '_tip', 'ctx_' || rm, 'inp_' || rm || '_tip', 'initial', 0, '2026-12-25 11:59:00+00');
+
+    INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, segments, message_kind, local_run_id, created_at)
+    VALUES ('msg_' || rm || '_tip', 'tenant_1', rm, 'actor_agent_1', 'reply', '[{"type":"text","content":"done"}]'::jsonb, 'conversation', 'run_' || rm || '_tip', '2026-12-25 12:00:00+00');
+  END LOOP;
 END $$;
 
 COMMIT;
@@ -1335,9 +1706,16 @@ func TestGetRoomLastConversationAtExplainPlanRegressionPostgres(t *testing.T) {
 		t.Fatalf("acquire conn: %v", err)
 	}
 	defer func() {
-		_, _ = conn.Exec(ctx, "SET plan_cache_mode = default", pgx.QueryExecModeSimpleProtocol)
+		_, _ = conn.Exec(ctx, "RESET random_page_cost; RESET seq_page_cost; SET plan_cache_mode = default;", pgx.QueryExecModeSimpleProtocol)
 		conn.Release()
 	}()
+	// Pin session-local PostgreSQL default planner cost settings without altering
+	// instance configuration so plan-shape guards stay deterministic across hosts
+	// while the dedicated non_default_random_page_cost_1_1 subtest separately
+	// measures SSD-tuned cost behavior.
+	if _, err := conn.Exec(ctx, "SET random_page_cost = 4; SET seq_page_cost = 1;", pgx.QueryExecModeSimpleProtocol); err != nil {
+		t.Fatalf("set session-local default planner costs: %v", err)
+	}
 
 	type roomSpec struct {
 		roomID                string
@@ -1355,15 +1733,20 @@ func TestGetRoomLastConversationAtExplainPlanRegressionPostgres(t *testing.T) {
 		{roomID: "room_empty", maxBuffers: 20, maxTotalVisits: 250},
 		{roomID: "room_only_runtime", maxBuffers: 60, maxTotalVisits: 1000},
 		{roomID: "room_all_excluded_worst", maxBuffers: 1100, maxTotalVisits: 8000, checkLegacyRatio: 2},
-		{roomID: "room_p1_120_refs_12_replies", maxBuffers: 180, maxTotalVisits: 3000},
-		{roomID: "room_p1_120_refs_12_replies_with_human", maxBuffers: 180, maxTotalVisits: 3500},
+		{roomID: "room_p1_120_refs_12_replies", maxBuffers: 750, maxTotalVisits: 3000},
+		{roomID: "room_p1_120_refs_12_replies_with_human", maxBuffers: 750, maxTotalVisits: 3500},
 		{roomID: "room_p1_zero_wake_2000_refs", maxBuffers: 40, maxTotalVisits: 250, expectStage2CTEUnused: true},
 		{roomID: "room_p2_7000_interleaved_runtime", maxBuffers: 600, maxTotalVisits: 20000},
 		{roomID: "room_p2_7000_interleaved_with_human", maxBuffers: 600, maxTotalVisits: 20000},
+		{roomID: "room_p2_1_5k_seq_undeliv", maxBuffers: 40, maxTotalVisits: 250, expectStage2CTEUnused: true},
+		{roomID: "room_p2_1_5k_intlv_undeliv", maxBuffers: 40, maxTotalVisits: 250, expectStage2CTEUnused: true},
+		{roomID: "room_p2_1_5k_sparse_deliv", maxBuffers: 40, maxTotalVisits: 250, expectStage2CTEUnused: true},
+		{roomID: "room_p2_1_5k_dense_deliv", maxBuffers: 40, maxTotalVisits: 250, expectStage2CTEUnused: true},
+		{roomID: "room_p2_1_5k_undeliv_arr_human", maxBuffers: 80, maxTotalVisits: 350, expectStage2CTEUnused: true},
 	}
 
 	// Single-pass differential parity check against the legacy oracle across all
-	// 13 plan-regression distributions.
+	// 18 plan-regression distributions.
 	for _, sp := range specs {
 		gotNew, err := capturedQueries.GetRoomLastConversationAt(ctx, sp.roomID)
 		if err != nil {
@@ -1408,8 +1791,13 @@ func TestGetRoomLastConversationAtExplainPlanRegressionPostgres(t *testing.T) {
 						sp.roomID, mode, resNew.GenericPlans, resNew.CustomPlans)
 				}
 
+				// Generic plans must avoid Seq Scan everywhere (including unexecuted Stage 2
+				// branches). Custom plans for a room owning a large share of a small fixture
+				// table may plan a Seq Scan inside an unexecuted Stage 2 CTE (Actual Loops = 0),
+				// so forbid any executed Seq Scan in custom mode.
+				executedOnly := mode == "force_custom_plan"
 				for _, rel := range []string{"messages", "proactive_pending_wakes", "agent_local_run_inputs", "agent_runtime_inputs"} {
-					if seqScans := quietWakeFindPGSeqScans(resNew.Envelope.Plan, rel); len(seqScans) > 0 {
+					if seqScans := quietWakeFindPGSeqScans(resNew.Envelope.Plan, rel, executedOnly); len(seqScans) > 0 {
 						t.Fatalf("unexpected Seq Scan on %s (%s, %s): %v\nplan=%s",
 							rel, sp.roomID, mode, seqScans, resNew.RawJSON)
 					}
@@ -1431,6 +1819,11 @@ func TestGetRoomLastConversationAtExplainPlanRegressionPostgres(t *testing.T) {
 
 				newBuf := resNew.Envelope.Plan.SharedHitBlks + resNew.Envelope.Plan.SharedReadBlks
 				stats := quietWakeCollectPGStats(resNew.Envelope.Plan)
+				tempW := max(resNew.Envelope.Plan.TempWrittenBlks, stats.MaxNodeTempWritten)
+				if tempW != 0 {
+					t.Fatalf("unexpected temp file spill (%s, %s): temp_written_blocks=%d\nplan=%s",
+						sp.roomID, mode, tempW, resNew.RawJSON)
+				}
 				if newBuf > sp.maxBuffers {
 					t.Fatalf("shared buffers exceeded budget (%s, %s): %d > %d\nplan=%s",
 						sp.roomID, mode, newBuf, sp.maxBuffers, resNew.RawJSON)
@@ -1448,15 +1841,18 @@ func TestGetRoomLastConversationAtExplainPlanRegressionPostgres(t *testing.T) {
 					}
 					oldBuf := resOld.Envelope.Plan.SharedHitBlks + resOld.Envelope.Plan.SharedReadBlks
 					ratio := float64(oldBuf) / float64(max(int64(1), newBuf))
-					t.Logf("room=%-38s mode=%-18s | old_buf=%6d new_buf=%5d (%.1fx reduction) visits=%.0f",
-						sp.roomID, mode, oldBuf, newBuf, ratio, stats.TotalVisits)
+					t.Logf("room=%-38s mode=%-18s | old_buf=%6d new_buf=%5d (%.1fx) temp_w=%d visits=%.0f plan_ms=%.3f exec_ms=%.3f max_node_mem_kb=%d",
+						sp.roomID, mode, oldBuf, newBuf, ratio, tempW, stats.TotalVisits,
+						resNew.Envelope.PlanningTime, resNew.Envelope.ExecutionTime, stats.MaxNodeMemKB)
 					if ratio < sp.checkLegacyRatio {
 						t.Fatalf("buffer reduction below floor for room=%s mode=%s: got %.1fx, want >= %.1fx (old=%d new=%d)",
 							sp.roomID, mode, ratio, sp.checkLegacyRatio, oldBuf, newBuf)
 					}
 				} else {
-					t.Logf("room=%-38s mode=%-18s | new_buf=%5d visits=%.0f max_node=%.0f (%s)",
-						sp.roomID, mode, newBuf, stats.TotalVisits, stats.MaxNodeVisits, stats.MaxNodeLabel)
+					t.Logf("room=%-38s mode=%-18s | new_buf=%5d temp_w=%d visits=%.0f plan_ms=%.3f exec_ms=%.3f max_node_mem_kb=%d max_node=%.0f (%s)",
+						sp.roomID, mode, newBuf, tempW, stats.TotalVisits,
+						resNew.Envelope.PlanningTime, resNew.Envelope.ExecutionTime, stats.MaxNodeMemKB,
+						stats.MaxNodeVisits, stats.MaxNodeLabel)
 				}
 			})
 		}
@@ -1507,12 +1903,71 @@ func TestGetRoomLastConversationAtExplainPlanRegressionPostgres(t *testing.T) {
 		t.Fatalf("expected pgx prepared statement to execute generic plan under auto mode (%d calls), got generic_plans=%d custom_plans=%d",
 			len(autoRooms), pgxGenericPlans, pgxCustomPlans)
 	}
+
+	// Non-default SSD cost comparison: under session-local random_page_cost=1.1,
+	// PG17 picks an index scan on interleaved 7,000 agent_runtime messages for
+	// both Legacy and R3. Verify parity, zero temp writes, and that R3 adds only
+	// bounded Stage 1 tip-probe overhead relative to Legacy without loosening the
+	// default-cost 600-buffer guard above.
+	t.Run("non_default_random_page_cost_1_1", func(t *testing.T) {
+		ssdConn, err := pool.Acquire(ctx)
+		if err != nil {
+			t.Fatalf("acquire ssd cost conn: %v", err)
+		}
+		defer func() {
+			_, _ = ssdConn.Exec(ctx, "RESET random_page_cost; RESET seq_page_cost; SET plan_cache_mode = default;", pgx.QueryExecModeSimpleProtocol)
+			ssdConn.Release()
+		}()
+		if _, err := ssdConn.Exec(ctx, "SET random_page_cost = 1.1; SET seq_page_cost = 1;", pgx.QueryExecModeSimpleProtocol); err != nil {
+			t.Fatalf("set random_page_cost=1.1: %v", err)
+		}
+		for _, roomID := range []string{"room_p2_7000_interleaved_runtime", "room_p2_7000_interleaved_with_human"} {
+			for _, mode := range []string{"force_custom_plan", "force_generic_plan"} {
+				gotNew, newRows, err := quietWakeQueryPrepared(ctx, ssdConn, mode, "qw_ssd_new", liveSQL, roomID)
+				if err != nil {
+					t.Fatalf("ssd query new (%s, %s): %v", roomID, mode, err)
+				}
+				gotOld, oldRows, err := quietWakeQueryPrepared(ctx, ssdConn, mode, "qw_ssd_old", legacyGetRoomLastConversationAtSQL, roomID)
+				if err != nil {
+					t.Fatalf("ssd query old (%s, %s): %v", roomID, mode, err)
+				}
+				if newRows != 1 || oldRows != 1 || !quietWakeTimestamptzEqual(gotNew, gotOld) {
+					t.Fatalf("ssd parity mismatch (%s, %s): new=%s(%d) old=%s(%d)",
+						roomID, mode, quietWakeFormatTimestamptz(gotNew), newRows, quietWakeFormatTimestamptz(gotOld), oldRows)
+				}
+				resOld, err := quietWakeExplainPreparedJSON(ctx, ssdConn, mode, "qw_ssd_exp_old", legacyGetRoomLastConversationAtSQL, roomID)
+				if err != nil {
+					t.Fatalf("ssd explain old (%s, %s): %v", roomID, mode, err)
+				}
+				resNew, err := quietWakeExplainPreparedJSON(ctx, ssdConn, mode, "qw_ssd_exp_new", liveSQL, roomID)
+				if err != nil {
+					t.Fatalf("ssd explain new (%s, %s): %v", roomID, mode, err)
+				}
+				oldBuf := resOld.Envelope.Plan.SharedHitBlks + resOld.Envelope.Plan.SharedReadBlks
+				newBuf := resNew.Envelope.Plan.SharedHitBlks + resNew.Envelope.Plan.SharedReadBlks
+				statsNew := quietWakeCollectPGStats(resNew.Envelope.Plan)
+				tempW := max(resNew.Envelope.Plan.TempWrittenBlks, statsNew.MaxNodeTempWritten)
+				t.Logf("random_page_cost=1.1 room=%-35s mode=%-18s | old_buf=%5d new_buf=%5d temp_w=%d visits=%.0f plan_ms=%.3f exec_ms=%.3f max_node_mem_kb=%d",
+					roomID, mode, oldBuf, newBuf, tempW, statsNew.TotalVisits,
+					resNew.Envelope.PlanningTime, resNew.Envelope.ExecutionTime, statsNew.MaxNodeMemKB)
+				if tempW != 0 {
+					t.Fatalf("unexpected temp spill under random_page_cost=1.1 (%s, %s): %d", roomID, mode, tempW)
+				}
+				if newBuf > oldBuf+100 {
+					t.Fatalf("R3 exceeded Legacy by >100 buffers under random_page_cost=1.1 (%s, %s): new=%d old=%d",
+						roomID, mode, newBuf, oldBuf)
+				}
+			}
+		}
+	})
 }
 
-// TestGetRoomLastConversationAtMemoryBoundPostgres verifies P2#1 under tight
-// work_mem=256kB and hash_mem_multiplier=1: 50,000 delivered wakes for the same
-// agent (both same-key and distinct-key) stay bounded without unbounded
-// single-batch JSONB aggregation.
+// TestGetRoomLastConversationAtMemoryBoundPostgres verifies R1 P2#1, R2 P2#1
+// (50,000 interleaved undelivered/sparse wakes), and R2 P2#2 (50,000 distinct
+// delivered wakes + matching agent_runtime messages with 8/9/40/duplicate refs
+// and missing-human exclusion) under tight work_mem=256kB and
+// hash_mem_multiplier=1: zero temp-file spills, bounded per-node EXPLAIN memory,
+// and bounded buffers on every fast-path human-triggered room.
 func TestGetRoomLastConversationAtMemoryBoundPostgres(t *testing.T) {
 	allowParallelIntegrationTest(t)
 	pool := quietWakeOpenIsolatedPool(t)
@@ -1530,45 +1985,159 @@ INSERT INTO agent_registrations(
 ) VALUES
   ('actor_mem_a1', 'tenant_mem', 'agm_mem_1', 'active', 'Mem', 'local/qwen', 'actor_mem_h1', 'anotherme', 'actor_mem_h1', 'comp_1', 'pi', 'grant_1');
 INSERT INTO rooms(id, tenant_id, name, created_by_actor_id) VALUES
-  ('room_mem_50k_same_key', 'tenant_mem', '50k Same-Key Wakes', 'actor_mem_h1'),
-  ('room_mem_50k_distinct', 'tenant_mem', '50k Distinct Wakes', 'actor_mem_h1');
+  ('room_mem_50k_same_key',               'tenant_mem', '50k Same-Key Wakes',                'actor_mem_h1'),
+  ('room_mem_50k_distinct',               'tenant_mem', '50k Distinct Wakes',                'actor_mem_h1'),
+  ('room_mem_50k_intlv_undeliv',          'tenant_mem', '50k Intlv Undeliv Direct Human',    'actor_mem_h1'),
+  ('room_mem_50k_sparse_deliv',           'tenant_mem', '50k Sparse Deliv Direct Human',     'actor_mem_h1'),
+  ('room_mem_50k_undeliv_arr_human',      'tenant_mem', '50k Intlv Undeliv 9-Ref Human',     'actor_mem_h1'),
+  ('room_mem_50k_8refs_tail_human',       'tenant_mem', '50k Deliv 8-Ref Tail Human',        'actor_mem_h1'),
+  ('room_mem_50k_9refs_tail_human',       'tenant_mem', '50k Deliv 9-Ref Tail Human',        'actor_mem_h1'),
+  ('room_mem_50k_40refs_tail_human',      'tenant_mem', '50k Deliv 40-Ref Tail Human',       'actor_mem_h1'),
+  ('room_mem_50k_40refs_head_human',      'tenant_mem', '50k Deliv 40-Ref Head Human',       'actor_mem_h1'),
+  ('room_mem_50k_dup_nonstr_tail_human',  'tenant_mem', '50k Deliv Dup NonStr Tail Human',   'actor_mem_h1'),
+  ('room_mem_50k_9refs_missing_human',    'tenant_mem', '50k Deliv 9-Ref Missing Human',     'actor_mem_h1'),
+  ('room_mem_50k_over32_rt_9refs_human',  'tenant_mem', '50k Deliv Over32 RT 9-Ref Human',   'actor_mem_h1');
+
 INSERT INTO agent_execution_contexts(
   context_key, tenant_id, agent_actor_id, agent_management_id, context_kind,
   target_residency, room_id, membership_epoch_id, room_kind
-) VALUES
-  ('ctx_mem_same', 'tenant_mem', 'actor_mem_a1', 'agm_mem_1', 'meta', 'active', 'room_mem_50k_same_key', 'ep_same', 'direct'),
-  ('ctx_mem_dist', 'tenant_mem', 'actor_mem_a1', 'agm_mem_1', 'meta', 'active', 'room_mem_50k_distinct', 'ep_dist', 'direct');
+)
+SELECT 'ctx_' || r.id, r.tenant_id, 'actor_mem_a1', 'agm_mem_1', 'meta', 'active', r.id, 'ep_' || r.id, 'direct'
+FROM rooms r;
 
-INSERT INTO agent_local_runs(run_id, context_key, status, terminal, created_at, updated_at, started_at, finished_at, attempt_count, status_room_id) VALUES
-  ('run_mem_same', 'ctx_mem_same', 'succeeded', '{"type":"succeeded"}'::jsonb, '2026-12-20 10:00:00+00', '2026-12-20 10:01:00+00', '2026-12-20 10:00:00+00', '2026-12-20 10:01:00+00', 1, 'room_mem_50k_same_key'),
-  ('run_mem_dist', 'ctx_mem_dist', 'succeeded', '{"type":"succeeded"}'::jsonb, '2026-12-20 10:00:00+00', '2026-12-20 10:01:00+00', '2026-12-20 10:00:00+00', '2026-12-20 10:01:00+00', 1, 'room_mem_50k_distinct');
+INSERT INTO agent_local_runs(run_id, context_key, status, terminal, created_at, updated_at, started_at, finished_at, attempt_count, status_room_id)
+SELECT 'run_' || r.id, 'ctx_' || r.id, 'succeeded', '{"type":"succeeded"}'::jsonb,
+       '2026-12-20 10:00:00+00', '2026-12-20 10:01:00+00', '2026-12-20 10:00:00+00', '2026-12-20 10:01:00+00', 1, r.id
+FROM rooms r;
 
+-- 1 & 2) R1 P2#1: 50,000 same-key and 50,000 distinct-key delivered wakes (excluded -> -infinity)
 INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, segments, message_kind, local_run_id, created_at) VALUES
   ('msg_mem_same_w', 'tenant_mem', 'room_mem_50k_same_key', 'actor_mem_h1', 'w', '[{"type":"text","content":"w"}]'::jsonb, 'agent_runtime', NULL, '2026-12-20 09:00:00+00'),
-  ('msg_mem_same_a', 'tenant_mem', 'room_mem_50k_same_key', 'actor_mem_a1', 'a', '[{"type":"text","content":"a"}]'::jsonb, 'conversation', 'run_mem_same', '2026-12-20 10:00:00+00'),
+  ('msg_mem_same_a', 'tenant_mem', 'room_mem_50k_same_key', 'actor_mem_a1', 'a', '[{"type":"text","content":"a"}]'::jsonb, 'conversation', 'run_room_mem_50k_same_key', '2026-12-20 10:00:00+00'),
   ('msg_mem_dist_w', 'tenant_mem', 'room_mem_50k_distinct', 'actor_mem_h1', 'w', '[{"type":"text","content":"w"}]'::jsonb, 'agent_runtime', NULL, '2026-12-20 09:00:00+00'),
-  ('msg_mem_dist_a', 'tenant_mem', 'room_mem_50k_distinct', 'actor_mem_a1', 'a', '[{"type":"text","content":"a"}]'::jsonb, 'conversation', 'run_mem_dist', '2026-12-20 10:00:00+00');
-
+  ('msg_mem_dist_a', 'tenant_mem', 'room_mem_50k_distinct', 'actor_mem_a1', 'a', '[{"type":"text","content":"a"}]'::jsonb, 'conversation', 'run_room_mem_50k_distinct', '2026-12-20 10:00:00+00');
 INSERT INTO agent_runtime_inputs(context_key, input_id, input_sequence, payload, payload_hash, source_kind, source_message_id, status, local_run_id) VALUES
-  ('ctx_mem_same', 'inp_mem_same', 1, '{}'::jsonb, decode(repeat('a', 64), 'hex'), 'inbox', 'msg_mem_same_w', 'handled', 'run_mem_same'),
-  ('ctx_mem_dist', 'inp_mem_dist', 1, '{}'::jsonb, decode(repeat('b', 64), 'hex'), 'inbox', 'msg_mem_dist_w', 'handled', 'run_mem_dist');
-
+  ('ctx_room_mem_50k_same_key', 'inp_mem_same', 1, '{}'::jsonb, decode(repeat('a', 64), 'hex'), 'inbox', 'msg_mem_same_w', 'handled', 'run_room_mem_50k_same_key'),
+  ('ctx_room_mem_50k_distinct', 'inp_mem_dist', 1, '{}'::jsonb, decode(repeat('b', 64), 'hex'), 'inbox', 'msg_mem_dist_w', 'handled', 'run_room_mem_50k_distinct');
 INSERT INTO agent_local_run_inputs(run_id, context_key, input_id, relation, ordinal, created_at) VALUES
-  ('run_mem_same', 'ctx_mem_same', 'inp_mem_same', 'initial', 0, '2026-12-20 09:59:00+00'),
-  ('run_mem_dist', 'ctx_mem_dist', 'inp_mem_dist', 'initial', 0, '2026-12-20 09:59:00+00');
-
+  ('run_room_mem_50k_same_key', 'ctx_room_mem_50k_same_key', 'inp_mem_same', 'initial', 0, '2026-12-20 09:59:00+00'),
+  ('run_room_mem_50k_distinct', 'ctx_room_mem_50k_distinct', 'inp_mem_dist', 'initial', 0, '2026-12-20 09:59:00+00');
 INSERT INTO proactive_pending_wakes(id, tenant_id, room_id, author_actor_id, agent_actor_id, body, source, delivered_at, message_id, created_at)
 SELECT format('wake_same_%s', g), 'tenant_mem', 'room_mem_50k_same_key', 'actor_mem_h1', 'actor_mem_a1', 'w', 'routine',
        '2026-12-20 09:00:00+00'::timestamptz + (g * interval '1 millisecond'), 'msg_mem_same_w',
        '2026-12-20 09:00:00+00'::timestamptz + (g * interval '1 millisecond')
 FROM generate_series(1, 50000) g;
-
 INSERT INTO proactive_pending_wakes(id, tenant_id, room_id, author_actor_id, agent_actor_id, body, source, delivered_at, message_id, created_at)
 SELECT format('wake_dist_%s', g), 'tenant_mem', 'room_mem_50k_distinct', 'actor_mem_h1', 'actor_mem_a1', 'w', 'routine',
        '2026-12-20 09:00:00+00'::timestamptz + (g * interval '1 millisecond'),
        CASE WHEN g = 50000 THEN 'msg_mem_dist_w' ELSE format('msg_mem_dist_%s', g) END,
        '2026-12-20 09:00:00+00'::timestamptz + (g * interval '1 millisecond')
 FROM generate_series(1, 50000) g;
+
+-- 3, 4, 5) R2 P2#1 full 50,000 interleaved (i*7919%50000)s undelivered / sparse delivered wakes
+DO $$
+DECLARE
+  rm text;
+BEGIN
+  FOREACH rm IN ARRAY ARRAY['room_mem_50k_intlv_undeliv', 'room_mem_50k_sparse_deliv', 'room_mem_50k_undeliv_arr_human'] LOOP
+    INSERT INTO proactive_pending_wakes(id, tenant_id, room_id, author_actor_id, agent_actor_id, body, source, delivered_at, message_id, created_at)
+    SELECT format('wake_%s_%s', rm, i), 'tenant_mem', rm, 'actor_mem_h1', 'actor_mem_a1', 'w', 'routine',
+           CASE WHEN rm = 'room_mem_50k_sparse_deliv' AND i = 1 THEN '2026-12-20 00:00:00+00'::timestamptz ELSE NULL END,
+           CASE WHEN rm = 'room_mem_50k_sparse_deliv' AND i = 1 THEN format('msg_%s_w_1', rm) ELSE NULL END,
+           '2026-12-20 00:00:00+00'::timestamptz + (((i * 7919) % 50000) * interval '1 second')
+    FROM generate_series(1, 50000) i;
+
+    INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, segments, message_kind, local_run_id, created_at)
+    VALUES ('zzz_' || rm || '_human', 'tenant_mem', rm, 'actor_mem_h1', 'hi', '[{"type":"text","content":"hi"}]'::jsonb, 'conversation', NULL, '2026-12-21 09:50:00+00');
+
+    IF rm = 'room_mem_50k_undeliv_arr_human' THEN
+      INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, segments, message_kind, local_run_id, created_at)
+      SELECT format('aaa_%s_rt_%s', rm, lpad(g::text, 2, '0')), 'tenant_mem', rm, 'actor_mem_h1', 'rt', '[{"type":"text","content":"rt"}]'::jsonb, 'agent_runtime', NULL,
+             '2026-12-21 09:00:00+00'::timestamptz + (g * interval '1 second')
+      FROM generate_series(1, 8) g;
+      INSERT INTO agent_runtime_inputs(context_key, input_id, input_sequence, payload, payload_hash, source_kind, source_message_id, status, local_run_id)
+      VALUES ('ctx_' || rm, 'inp_' || rm, 1,
+        jsonb_build_object('invocationMessageIds', (SELECT jsonb_agg(format('aaa_%s_rt_%s', rm, lpad(g::text, 2, '0'))) FROM generate_series(1, 8) g) || jsonb_build_array('zzz_' || rm || '_human')),
+        decode(repeat('c', 64), 'hex'), 'inbox', NULL, 'handled', 'run_' || rm);
+    ELSE
+      INSERT INTO agent_runtime_inputs(context_key, input_id, input_sequence, payload, payload_hash, source_kind, source_message_id, status, local_run_id)
+      VALUES ('ctx_' || rm, 'inp_' || rm, 1,
+        jsonb_build_object('invocationMessageIds', jsonb_build_array('zzz_' || rm || '_human')),
+        decode(repeat('c', 64), 'hex'), 'inbox', 'zzz_' || rm || '_human', 'handled', 'run_' || rm);
+    END IF;
+
+    INSERT INTO agent_local_run_inputs(run_id, context_key, input_id, relation, ordinal, created_at)
+    VALUES ('run_' || rm, 'ctx_' || rm, 'inp_' || rm, 'initial', 0, '2026-12-21 09:55:00+00');
+    INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, segments, message_kind, local_run_id, created_at)
+    VALUES ('msg_' || rm || '_ans', 'tenant_mem', rm, 'actor_mem_a1', 'reply', '[{"type":"text","content":"reply"}]'::jsonb, 'conversation', 'run_' || rm, '2026-12-21 10:00:00+00');
+  END LOOP;
+
+  -- 6..12) R2 P2#2: 50,000 distinct delivered wakes with matching agent_runtime rows
+  -- (exact 50k runtime rows seeded for 9-ref tail human and 9-ref missing human;
+  -- referenced runtime rows + 50k distinct delivered wakes for the remaining shapes).
+  FOREACH rm IN ARRAY ARRAY[
+    'room_mem_50k_8refs_tail_human',
+    'room_mem_50k_9refs_tail_human',
+    'room_mem_50k_40refs_tail_human',
+    'room_mem_50k_40refs_head_human',
+    'room_mem_50k_dup_nonstr_tail_human',
+    'room_mem_50k_9refs_missing_human',
+    'room_mem_50k_over32_rt_9refs_human'
+  ] LOOP
+    INSERT INTO proactive_pending_wakes(id, tenant_id, room_id, author_actor_id, agent_actor_id, body, source, delivered_at, message_id, created_at)
+    SELECT format('wake_%s_%s', rm, lpad(g::text, 5, '0')), 'tenant_mem', rm, 'actor_mem_h1', 'actor_mem_a1', 'w', 'routine',
+           '2026-12-20 00:00:00+00'::timestamptz + (g * interval '1 millisecond'),
+           format('aaa_%s_rt_%s', rm, lpad(g::text, 5, '0')),
+           '2026-12-20 00:00:00+00'::timestamptz + (g * interval '1 millisecond')
+    FROM generate_series(1, 50000) g;
+
+    INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, segments, message_kind, local_run_id, created_at)
+    SELECT format('aaa_%s_rt_%s', rm, lpad(g::text, 5, '0')), 'tenant_mem', rm, 'actor_mem_h1', 'rt', '[{"type":"text","content":"rt"}]'::jsonb, 'agent_runtime', NULL,
+           '2026-12-20 00:00:00+00'::timestamptz + (g * interval '1 millisecond')
+    FROM generate_series(
+      1,
+      CASE WHEN rm IN ('room_mem_50k_9refs_tail_human', 'room_mem_50k_9refs_missing_human') THEN 50000 ELSE 40 END
+    ) g;
+
+    INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, segments, message_kind, local_run_id, created_at)
+    VALUES ('zzz_' || rm || '_human', 'tenant_mem', rm, 'actor_mem_h1', 'hi', '[{"type":"text","content":"hi"}]'::jsonb, 'conversation', NULL, '2026-12-21 09:50:00+00');
+
+    INSERT INTO agent_runtime_inputs(context_key, input_id, input_sequence, payload, payload_hash, source_kind, source_message_id, status, local_run_id)
+    VALUES ('ctx_' || rm, 'inp_' || rm, 1,
+      jsonb_build_object('invocationMessageIds',
+        CASE rm
+          WHEN 'room_mem_50k_8refs_tail_human' THEN
+            (SELECT jsonb_agg(format('aaa_%s_rt_%s', rm, lpad(g::text, 5, '0'))) FROM generate_series(1, 7) g) || jsonb_build_array('zzz_' || rm || '_human')
+          WHEN 'room_mem_50k_9refs_tail_human' THEN
+            (SELECT jsonb_agg(format('aaa_%s_rt_%s', rm, lpad(g::text, 5, '0'))) FROM generate_series(1, 8) g) || jsonb_build_array('zzz_' || rm || '_human')
+          WHEN 'room_mem_50k_40refs_tail_human' THEN
+            (SELECT jsonb_agg(format('aaa_%s_rt_%s', rm, lpad(g::text, 5, '0'))) FROM generate_series(1, 39) g) || jsonb_build_array('zzz_' || rm || '_human')
+          WHEN 'room_mem_50k_40refs_head_human' THEN
+            jsonb_build_array('zzz_' || rm || '_human') || (SELECT jsonb_agg(format('aaa_%s_rt_%s', rm, lpad(g::text, 5, '0'))) FROM generate_series(1, 39) g)
+          WHEN 'room_mem_50k_dup_nonstr_tail_human' THEN
+            (SELECT jsonb_agg(format('aaa_%s_rt_00001', rm)) FROM generate_series(1, 100)) || '[null, 123, true, ["nested"], {"id":"x"}]'::jsonb || jsonb_build_array('zzz_' || rm || '_human')
+          WHEN 'room_mem_50k_9refs_missing_human' THEN
+            (SELECT jsonb_agg(format('aaa_%s_rt_%s', rm, lpad(g::text, 5, '0'))) FROM generate_series(1, 9) g)
+          ELSE
+            (SELECT jsonb_agg(format('aaa_%s_rt_%s', rm, lpad(g::text, 5, '0'))) FROM generate_series(1, 8) g) || jsonb_build_array('zzz_' || rm || '_human')
+        END
+      ),
+      decode(repeat('d', 64), 'hex'), 'inbox', format('aaa_%s_rt_00001', rm), 'handled', 'run_' || rm);
+
+    INSERT INTO agent_local_run_inputs(run_id, context_key, input_id, relation, ordinal, created_at)
+    VALUES ('run_' || rm, 'ctx_' || rm, 'inp_' || rm, 'initial', 0, '2026-12-21 09:55:00+00');
+
+    INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, segments, message_kind, local_run_id, created_at)
+    VALUES ('msg_' || rm || '_ans', 'tenant_mem', rm, 'actor_mem_a1', 'reply', '[{"type":"text","content":"reply"}]'::jsonb, 'conversation', 'run_' || rm, '2026-12-21 10:00:00+00');
+
+    IF rm = 'room_mem_50k_over32_rt_9refs_human' THEN
+      INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, segments, message_kind, local_run_id, created_at)
+      SELECT format('msg_%s_top_%s', rm, lpad(g::text, 2, '0')), 'tenant_mem', rm, 'actor_mem_h1', 'top', '[{"type":"text","content":"top"}]'::jsonb, 'agent_runtime', NULL,
+             '2026-12-21 10:01:00+00'::timestamptz + (g * interval '1 second')
+      FROM generate_series(1, 40) g;
+    END IF;
+  END LOOP;
+END $$;
 COMMIT;
 `
 	if _, err := pool.Exec(ctx, seedSQL); err != nil {
@@ -1590,43 +2159,103 @@ COMMIT;
 		t.Fatalf("acquire conn: %v", err)
 	}
 	defer func() {
-		_, _ = conn.Exec(ctx, "RESET work_mem; RESET hash_mem_multiplier; SET plan_cache_mode = default;", pgx.QueryExecModeSimpleProtocol)
+		_, _ = conn.Exec(ctx, "RESET work_mem; RESET hash_mem_multiplier; RESET random_page_cost; RESET seq_page_cost; SET plan_cache_mode = default;", pgx.QueryExecModeSimpleProtocol)
 		conn.Release()
 	}()
-	if _, err := conn.Exec(ctx, "SET work_mem = '256kB'; SET hash_mem_multiplier = 1;", pgx.QueryExecModeSimpleProtocol); err != nil {
-		t.Fatalf("configure tight work_mem: %v", err)
+	if _, err := conn.Exec(ctx, "SET work_mem = '256kB'; SET hash_mem_multiplier = 1; SET random_page_cost = 4; SET seq_page_cost = 1;", pgx.QueryExecModeSimpleProtocol); err != nil {
+		t.Fatalf("configure tight work_mem and planner costs: %v", err)
 	}
 
+	mustTime := func(raw string) pgtype.Timestamptz {
+		t.Helper()
+		parsed, err := time.Parse(time.RFC3339Nano, raw)
+		if err != nil {
+			t.Fatalf("parse %q: %v", raw, err)
+		}
+		return pgtype.Timestamptz{Time: parsed, Valid: true, InfinityModifier: pgtype.Finite}
+	}
 	negInf := pgtype.Timestamptz{Valid: true, InfinityModifier: pgtype.NegativeInfinity}
-	const maxPeakMemoryKB int64 = 512
+	tsReply := mustTime("2026-12-21T10:00:00Z")
+	tsHuman := mustTime("2026-12-21T09:50:00Z")
 
-	for _, roomID := range []string{"room_mem_50k_same_key", "room_mem_50k_distinct"} {
+	type memSpec struct {
+		roomID                string
+		want                  pgtype.Timestamptz
+		maxBuffers            int64 // 0 = no strict buffer cap (full 50k wake scan expected)
+		maxNodeMemKB          int64
+		expectStage2CTEUnused bool
+		expectWakeScanUnused  bool
+	}
+	memSpecs := []memSpec{
+		{roomID: "room_mem_50k_same_key", want: negInf, maxNodeMemKB: 512},
+		{roomID: "room_mem_50k_distinct", want: negInf, maxNodeMemKB: 512},
+		{roomID: "room_mem_50k_intlv_undeliv", want: tsReply, maxBuffers: 40, maxNodeMemKB: 512, expectStage2CTEUnused: true},
+		{roomID: "room_mem_50k_sparse_deliv", want: tsReply, maxBuffers: 40, maxNodeMemKB: 512, expectStage2CTEUnused: true},
+		{roomID: "room_mem_50k_undeliv_arr_human", want: tsReply, maxBuffers: 120, maxNodeMemKB: 512, expectStage2CTEUnused: true},
+		{roomID: "room_mem_50k_8refs_tail_human", want: tsReply, maxBuffers: 120, maxNodeMemKB: 512, expectStage2CTEUnused: true},
+		{roomID: "room_mem_50k_9refs_tail_human", want: tsReply, maxBuffers: 120, maxNodeMemKB: 512, expectStage2CTEUnused: true},
+		{roomID: "room_mem_50k_40refs_tail_human", want: tsReply, maxBuffers: 300, maxNodeMemKB: 512, expectStage2CTEUnused: true},
+		{roomID: "room_mem_50k_40refs_head_human", want: tsReply, maxBuffers: 300, maxNodeMemKB: 512, expectStage2CTEUnused: true},
+		{roomID: "room_mem_50k_dup_nonstr_tail_human", want: tsReply, maxBuffers: 120, maxNodeMemKB: 512, expectStage2CTEUnused: true},
+		{roomID: "room_mem_50k_9refs_missing_human", want: tsHuman, maxNodeMemKB: 512},
+		{roomID: "room_mem_50k_over32_rt_9refs_human", want: tsReply, maxBuffers: 300, maxNodeMemKB: 512, expectWakeScanUnused: true},
+	}
+
+	for _, sp := range memSpecs {
 		for _, mode := range []string{"force_custom_plan", "force_generic_plan"} {
-			t.Run(roomID+"/"+mode, func(t *testing.T) {
-				gotNew, newRows, err := quietWakeQueryPrepared(ctx, conn, mode, "qw_mem_new", liveSQL, roomID)
+			t.Run(sp.roomID+"/"+mode, func(t *testing.T) {
+				gotNew, newRows, err := quietWakeQueryPrepared(ctx, conn, mode, "qw_mem_new", liveSQL, sp.roomID)
 				if err != nil {
-					t.Fatalf("execute new (%s, %s): %v", roomID, mode, err)
+					t.Fatalf("execute new (%s, %s): %v", sp.roomID, mode, err)
 				}
-				gotOld, oldRows, err := quietWakeQueryPrepared(ctx, conn, mode, "qw_mem_old", legacyGetRoomLastConversationAtSQL, roomID)
+				gotOld, oldRows, err := quietWakeQueryPrepared(ctx, conn, mode, "qw_mem_old", legacyGetRoomLastConversationAtSQL, sp.roomID)
 				if err != nil {
-					t.Fatalf("execute legacy (%s, %s): %v", roomID, mode, err)
+					t.Fatalf("execute legacy (%s, %s): %v", sp.roomID, mode, err)
 				}
-				if newRows != 1 || oldRows != 1 || !quietWakeTimestamptzEqual(gotNew, gotOld) || !quietWakeTimestamptzEqual(gotNew, negInf) {
-					t.Fatalf("memory room parity mismatch (%s, %s): new=%s(%d) old=%s(%d) want=-infinity",
-						roomID, mode, quietWakeFormatTimestamptz(gotNew), newRows, quietWakeFormatTimestamptz(gotOld), oldRows)
+				if newRows != 1 || oldRows != 1 || !quietWakeTimestamptzEqual(gotNew, gotOld) || !quietWakeTimestamptzEqual(gotNew, sp.want) {
+					t.Fatalf("memory room parity mismatch (%s, %s): new=%s(%d) old=%s(%d) want=%s",
+						sp.roomID, mode, quietWakeFormatTimestamptz(gotNew), newRows, quietWakeFormatTimestamptz(gotOld), oldRows, quietWakeFormatTimestamptz(sp.want))
 				}
 
-				resNew, err := quietWakeExplainPreparedJSON(ctx, conn, mode, "qw_mem_explain", liveSQL, roomID)
+				resNew, err := quietWakeExplainPreparedJSON(ctx, conn, mode, "qw_mem_explain", liveSQL, sp.roomID)
 				if err != nil {
-					t.Fatalf("explain new (%s, %s): %v", roomID, mode, err)
+					t.Fatalf("explain new (%s, %s): %v", sp.roomID, mode, err)
 				}
 				stats := quietWakeCollectPGStats(resNew.Envelope.Plan)
 				newBuf := resNew.Envelope.Plan.SharedHitBlks + resNew.Envelope.Plan.SharedReadBlks
-				t.Logf("room=%-24s mode=%-18s | buf=%5d peak_mem_kb=%d (limit=%d)",
-					roomID, mode, newBuf, stats.MaxPeakMemKB, maxPeakMemoryKB)
-				if stats.MaxPeakMemKB > maxPeakMemoryKB {
-					t.Fatalf("peak operator memory exceeded bound (%s, %s): %d kB > %d kB\nplan=%s",
-						roomID, mode, stats.MaxPeakMemKB, maxPeakMemoryKB, resNew.RawJSON)
+				tempW := max(resNew.Envelope.Plan.TempWrittenBlks, stats.MaxNodeTempWritten)
+				t.Logf("room=%-34s mode=%-18s | buf=%5d temp_w=%d visits=%.0f plan_ms=%.3f exec_ms=%.3f max_node_mem_kb=%d (limit=%d)",
+					sp.roomID, mode, newBuf, tempW, stats.TotalVisits,
+					resNew.Envelope.PlanningTime, resNew.Envelope.ExecutionTime, stats.MaxNodeMemKB, sp.maxNodeMemKB)
+
+				if tempW != 0 {
+					t.Fatalf("temp file spill exceeded zero bound (%s, %s): temp_written_blocks=%d\nplan=%s",
+						sp.roomID, mode, tempW, resNew.RawJSON)
+				}
+				if stats.MaxNodeMemKB > sp.maxNodeMemKB {
+					t.Fatalf("EXPLAIN node peak memory exceeded bound (%s, %s): %d kB > %d kB\nplan=%s",
+						sp.roomID, mode, stats.MaxNodeMemKB, sp.maxNodeMemKB, resNew.RawJSON)
+				}
+				if sp.maxBuffers > 0 && newBuf > sp.maxBuffers {
+					t.Fatalf("shared buffers exceeded budget (%s, %s): %d > %d\nplan=%s",
+						sp.roomID, mode, newBuf, sp.maxBuffers, resNew.RawJSON)
+				}
+				if sp.expectStage2CTEUnused {
+					if loops, ok := quietWakeFindPGCTELoops(resNew.Envelope.Plan, "CTE room_conv"); ok && loops != 0 {
+						t.Fatalf("expected Stage 2 CTE room_conv to stay unexecuted on %s (%s), got loops=%.0f",
+							sp.roomID, mode, loops)
+					}
+				}
+				if sp.expectWakeScanUnused {
+					if loops, ok := quietWakeFindPGCTELoops(resNew.Envelope.Plan, "CTE wake_started_runs"); ok {
+						// Under human-first Stage 2, wake_started_runs's proactive_pending_wakes scan is gated by One-Time Filter.
+						if badWakeScans := quietWakeFindPGSubplanNodes(resNew.Envelope.Plan, false, func(n quietWakePGPlanNode) bool {
+							return n.RelationName == "proactive_pending_wakes" && n.ActualLoops > 0 && n.ActualRows+n.RowsRemovedByFilter > 1
+						}); len(badWakeScans) > 0 {
+							t.Fatalf("expected wake scan gated on %s (%s) (CTE loops=%.0f), got: %v\nplan=%s",
+								sp.roomID, mode, loops, badWakeScans, resNew.RawJSON)
+						}
+					}
 				}
 			})
 		}

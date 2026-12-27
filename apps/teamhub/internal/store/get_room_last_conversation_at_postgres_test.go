@@ -95,6 +95,7 @@ type quietWakePlanNode struct {
 	RowsRemovedByIndexRecheck float64             `json:"Rows Removed by Index Recheck"`
 	SharedHitBlks             int64               `json:"Shared Hit Blocks"`
 	SharedReadBlks            int64               `json:"Shared Read Blocks"`
+	TempWrittenBlks           int64               `json:"Temp Written Blocks"`
 	PeakMemoryUsageKB         int64               `json:"Peak Memory Usage"`
 	Plans                     []quietWakePlanNode `json:"Plans"`
 }
@@ -104,7 +105,9 @@ type quietWakePlanBudget struct {
 	RoomID            string
 	MaxBuffers        int64
 	MaxTotalVisits    float64
-	MaxPeakMemKB      int64
+	MaxNodeMemKB      int64
+	MaxTempWritten    int64
+	CheckTempWritten  bool
 	ExpectCTEUnused   string
 	ForbidSeqScanRels []string
 	GenericPlans      int64
@@ -203,12 +206,15 @@ func evaluateQuietWakePlan(root quietWakePlanNode, rawJSON string, budget quietW
 	if budget.MaxBuffers > 0 && totalBuf > budget.MaxBuffers {
 		return fmt.Errorf("shared buffers %d exceeded budget %d", totalBuf, budget.MaxBuffers)
 	}
-	totalVisits, maxPeakMemKB := quietWakeCollectVisits(root)
+	totalVisits, maxNodeMemKB := quietWakeCollectVisits(root)
 	if budget.MaxTotalVisits > 0 && totalVisits > budget.MaxTotalVisits {
 		return fmt.Errorf("total row visits %.0f exceeded budget %.0f", totalVisits, budget.MaxTotalVisits)
 	}
-	if budget.MaxPeakMemKB > 0 && maxPeakMemKB > budget.MaxPeakMemKB {
-		return fmt.Errorf("peak operator memory %d kB exceeded budget %d kB", maxPeakMemKB, budget.MaxPeakMemKB)
+	if budget.MaxNodeMemKB > 0 && maxNodeMemKB > budget.MaxNodeMemKB {
+		return fmt.Errorf("EXPLAIN node peak memory %d kB exceeded budget %d kB", maxNodeMemKB, budget.MaxNodeMemKB)
+	}
+	if budget.CheckTempWritten && root.TempWrittenBlks > budget.MaxTempWritten {
+		return fmt.Errorf("temp written blocks %d exceeded budget %d", root.TempWrittenBlks, budget.MaxTempWritten)
 	}
 	return nil
 }
@@ -246,8 +252,21 @@ func TestGetRoomLastConversationAtQueryContractGuard(t *testing.T) {
 	if strings.Contains(lowerSQL, "jsonb_object_agg") {
 		t.Fatalf("query must not materialize unbounded room-wide jsonb_object_agg:\n%s", spy.sql)
 	}
+	if strings.Contains(lowerSQL, "jsonb_array_length") {
+		t.Fatalf("query must not gate tip human checks behind an arbitrary invocationMessageIds length threshold:\n%s", spy.sql)
+	}
+	if strings.Contains(lowerSQL, "delivered_wakes as") {
+		t.Fatalf("query must not eagerly materialize all room delivered wakes into a CTE:\n%s", spy.sql)
+	}
 	if !strings.Contains(lowerSQL, "order by m.created_at desc, m.id desc") || !strings.Contains(lowerSQL, "limit 32") {
 		t.Fatalf("query missing bounded tip probe on messages_room_created_idx:\n%s", spy.sql)
+	}
+	tipIdx := strings.Index(lowerSQL, "tip_result as")
+	srcIdx := strings.Index(lowerSQL, "human_input.source_message_id")
+	wakeIdx := strings.Index(lowerSQL, "from proactive_pending_wakes")
+	if tipIdx < 0 || srcIdx < tipIdx || wakeIdx < 0 || srcIdx > wakeIdx {
+		t.Fatalf("tip_result must check direct human source_message_id before probing proactive_pending_wakes (tip=%d src=%d wake=%d):\n%s",
+			tipIdx, srcIdx, wakeIdx, spy.sql)
 	}
 }
 
@@ -361,10 +380,49 @@ func TestQuietWakeExplainInvariantsCatchRegressions(t *testing.T) {
 			}`,
 			budget: quietWakePlanBudget{
 				Mode: "force_generic_plan", RoomID: "rm_p2_50k_same_key",
-				MaxPeakMemKB: 512, GenericPlans: 1,
+				MaxNodeMemKB: 512, GenericPlans: 1,
 			},
 			wantErr:   true,
-			errSubstr: "peak operator memory 5809 kB exceeded budget 512 kB",
+			errSubstr: "EXPLAIN node peak memory 5809 kB exceeded budget 512 kB",
+		},
+		{
+			name: "rejects R2 P2#1 interleaved 50000 undelivered wakes backward scan (51035 buffers)",
+			planJSON: `{
+				"Node Type": "Result",
+				"Index Cond": "(room_id = $1)",
+				"Actual Rows": 1, "Actual Loops": 1,
+				"Shared Hit Blocks": 51035,
+				"Plans": [{
+					"Node Type": "Index Scan",
+					"Scan Direction": "Backward",
+					"Relation Name": "proactive_pending_wakes",
+					"Index Name": "proactive_pending_wakes_room_idx",
+					"Actual Rows": 0, "Actual Loops": 1,
+					"Rows Removed by Filter": 50000
+				}]
+			}`,
+			budget: quietWakePlanBudget{
+				Mode: "force_generic_plan", RoomID: "room_p2_1_50k_intlv_undeliv",
+				MaxBuffers: 40, GenericPlans: 1,
+			},
+			wantErr:   true,
+			errSubstr: "shared buffers 51035 exceeded budget 40",
+		},
+		{
+			name: "rejects R2 P2#2 9-ref human input triggering temp spill (1127 temp written blocks)",
+			planJSON: `{
+				"Node Type": "Result",
+				"Index Cond": "(room_id = $1)",
+				"Actual Rows": 1, "Actual Loops": 1,
+				"Shared Hit Blocks": 6519,
+				"Temp Written Blocks": 1127
+			}`,
+			budget: quietWakePlanBudget{
+				Mode: "force_generic_plan", RoomID: "room_mem_50k_9refs_tail_human",
+				MaxTempWritten: 0, CheckTempWritten: true, GenericPlans: 1,
+			},
+			wantErr:   true,
+			errSubstr: "temp written blocks 1127 exceeded budget 0",
 		},
 		{
 			name: "rejects R1 P2#2 interleaved 7000 agent_runtime backward scan (7152 buffers)",
@@ -433,12 +491,13 @@ func TestQuietWakeExplainInvariantsCatchRegressions(t *testing.T) {
 			errSubstr: "expected CTE room_conv to stay unexecuted",
 		},
 		{
-			name: "accepts R2 bounded generic plan with lazy Stage 2 CTE and bounded memory",
+			name: "accepts R3 bounded generic plan with lazy Stage 2 CTE, bounded node memory, and zero temp writes",
 			planJSON: `{
 				"Node Type": "Result",
 				"Index Cond": "(room_id = $1)",
 				"Actual Rows": 1, "Actual Loops": 1,
-				"Shared Hit Blocks": 5,
+				"Shared Hit Blocks": 17,
+				"Temp Written Blocks": 0,
 				"Plans": [
 					{
 						"Node Type": "Hash Join",
@@ -457,7 +516,8 @@ func TestQuietWakeExplainInvariantsCatchRegressions(t *testing.T) {
 			}`,
 			budget: quietWakePlanBudget{
 				Mode: "force_generic_plan", RoomID: "room_long_human_tip",
-				MaxBuffers: 40, MaxTotalVisits: 250, MaxPeakMemKB: 512,
+				MaxBuffers: 40, MaxTotalVisits: 250, MaxNodeMemKB: 512,
+				MaxTempWritten: 0, CheckTempWritten: true,
 				ExpectCTEUnused:   "CTE room_conv",
 				ForbidSeqScanRels: []string{"messages", "proactive_pending_wakes", "agent_local_run_inputs", "agent_runtime_inputs"},
 				GenericPlans:      1,
@@ -643,9 +703,11 @@ INSERT INTO rooms(id, tenant_id, name, created_by_actor_id) VALUES
   ('room_filtered_tail_50',       'tenant_1', 'Filtered Tail 50',          'actor_human_1'),
   ('room_filtered_tail_worst',    'tenant_1', 'Filtered Tail Worst',       'actor_human_1'),
   ('room_empty',                  'tenant_1', 'Empty Room',                'actor_human_1'),
-  ('room_p1_120_refs_12_replies', 'tenant_1', 'P1 120 Refs x 12 Replies',  'actor_human_1'),
-  ('room_p1_zero_wake_2000_refs', 'tenant_1', 'P1 Zero Wake 2000 Refs',    'actor_human_1'),
-  ('room_p2_7000_interleaved_rt', 'tenant_1', 'P2 7000 Interleaved RT',    'actor_human_1');
+  ('room_p1_120_refs_12_replies',  'tenant_1', 'P1 120 Refs x 12 Replies',      'actor_human_1'),
+  ('room_p1_zero_wake_2000_refs',  'tenant_1', 'P1 Zero Wake 2000 Refs',        'actor_human_1'),
+  ('room_p2_7000_interleaved_rt',  'tenant_1', 'P2 7000 Interleaved RT',        'actor_human_1'),
+  ('room_p2_1_50k_intlv_undeliv',  'tenant_1', 'R2 P2#1 50k Intlv Undeliv',     'actor_human_1'),
+  ('room_p2_2_50k_deliv_9refs',    'tenant_1', 'R2 P2#2 50k Deliv 9 Refs',      'actor_human_1');
 
 INSERT INTO rooms(id, tenant_id, name, created_by_actor_id)
 SELECT format('room_bg_%s', lpad(g::text, 2, '0')),
@@ -901,6 +963,49 @@ SELECT format('msg_p22_%s', lpad(i::text, 4, '0')), 'tenant_1', 'room_p2_7000_in
        '2026-12-20 00:00:00+00'::timestamptz + (((i * 7919) % 7000) * interval '1 second')
 FROM generate_series(1, 7000) i;
 
+-- R2 P2#1: 50,000 interleaved undelivered wakes + ordinary agent reply directly triggered by human source_message_id
+INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, segments, message_kind, local_run_id, created_at)
+VALUES ('msg_p21_h', 'tenant_1', 'room_p2_1_50k_intlv_undeliv', 'actor_human_1', 'hi', '[{"type":"text","content":"hi"}]'::jsonb, 'conversation', NULL, '2026-12-20 10:00:00+00');
+INSERT INTO agent_local_runs(run_id, context_key, status, terminal, created_at, updated_at, started_at, finished_at, attempt_count, status_room_id)
+VALUES ('run_p21', 'ctx_room_p2_1_50k_intlv_undeliv', 'succeeded', '{"type":"succeeded"}'::jsonb, '2026-12-20 10:00:01+00', '2026-12-20 10:00:02+00', '2026-12-20 10:00:01+00', '2026-12-20 10:00:02+00', 1, 'room_p2_1_50k_intlv_undeliv');
+INSERT INTO agent_runtime_inputs(context_key, input_id, input_sequence, payload, payload_hash, source_kind, source_message_id, status, local_run_id)
+VALUES ('ctx_room_p2_1_50k_intlv_undeliv', 'inp_p21', 1, '{}'::jsonb, decode(repeat('a', 64), 'hex'), 'inbox', 'msg_p21_h', 'handled', 'run_p21');
+INSERT INTO agent_local_run_inputs(run_id, context_key, input_id, relation, ordinal, created_at)
+VALUES ('run_p21', 'ctx_room_p2_1_50k_intlv_undeliv', 'inp_p21', 'initial', 0, '2026-12-20 10:00:01+00');
+INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, segments, message_kind, local_run_id, created_at)
+VALUES ('msg_p21_a', 'tenant_1', 'room_p2_1_50k_intlv_undeliv', 'actor_agent_1', 'reply', '[{"type":"text","content":"reply"}]'::jsonb, 'conversation', 'run_p21', '2026-12-20 10:00:05+00');
+INSERT INTO proactive_pending_wakes(id, tenant_id, room_id, author_actor_id, agent_actor_id, body, source, delivered_at, message_id, created_at)
+SELECT format('wake_p21_%s', i), 'tenant_1', 'room_p2_1_50k_intlv_undeliv', 'actor_human_1', 'actor_agent_1', 'u', 'routine', NULL, NULL,
+       '2026-12-19 00:00:00+00'::timestamptz + (((i * 7919) % 50000) * interval '1 second')
+FROM generate_series(1, 50000) i;
+
+-- R2 P2#2: 50,000 distinct delivered wakes + matching runtime rows + 8 runtime refs and 1 trailing human ref (9 total)
+INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, segments, message_kind, local_run_id, created_at)
+SELECT format('aaa_p22b_rt_%s', lpad(g::text, 5, '0')), 'tenant_1', 'room_p2_2_50k_deliv_9refs', 'actor_human_1',
+       'rt', '[{"type":"text","content":"rt"}]'::jsonb, 'agent_runtime', NULL,
+       '2026-12-18 00:00:00+00'::timestamptz + (g * interval '1 second')
+FROM generate_series(1, 50000) g;
+INSERT INTO proactive_pending_wakes(id, tenant_id, room_id, author_actor_id, agent_actor_id, body, source, delivered_at, message_id, created_at)
+SELECT format('wake_p22b_%s', g), 'tenant_1', 'room_p2_2_50k_deliv_9refs', 'actor_human_1', 'actor_agent_1', 'w', 'routine',
+       '2026-12-18 00:00:00+00'::timestamptz + (g * interval '1 second'),
+       format('aaa_p22b_rt_%s', lpad(g::text, 5, '0')),
+       '2026-12-18 00:00:00+00'::timestamptz + (g * interval '1 second')
+FROM generate_series(1, 50000) g;
+INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, segments, message_kind, local_run_id, created_at)
+VALUES ('zzz_p22b_human', 'tenant_1', 'room_p2_2_50k_deliv_9refs', 'actor_human_1', 'hi', '[{"type":"text","content":"hi"}]'::jsonb, 'conversation', NULL, '2026-12-20 09:00:00+00');
+INSERT INTO agent_local_runs(run_id, context_key, status, terminal, created_at, updated_at, started_at, finished_at, attempt_count, status_room_id)
+VALUES ('run_p22b', 'ctx_room_p2_2_50k_deliv_9refs', 'succeeded', '{"type":"succeeded"}'::jsonb, '2026-12-20 10:00:00+00', '2026-12-20 10:01:00+00', '2026-12-20 10:00:00+00', '2026-12-20 10:01:00+00', 1, 'room_p2_2_50k_deliv_9refs');
+INSERT INTO agent_runtime_inputs(context_key, input_id, input_sequence, payload, payload_hash, source_kind, source_message_id, status, local_run_id)
+VALUES ('ctx_room_p2_2_50k_deliv_9refs', 'inp_p22b', 1,
+  jsonb_build_object('invocationMessageIds',
+    (SELECT jsonb_agg(format('aaa_p22b_rt_%s', lpad(g::text, 5, '0')) ORDER BY g) FROM generate_series(1, 8) g)
+    || jsonb_build_array('zzz_p22b_human')),
+  decode(repeat('c', 64), 'hex'), 'inbox', NULL, 'handled', 'run_p22b');
+INSERT INTO agent_local_run_inputs(run_id, context_key, input_id, relation, ordinal, created_at)
+VALUES ('run_p22b', 'ctx_room_p2_2_50k_deliv_9refs', 'inp_p22b', 'initial', 0, '2026-12-20 10:00:00+00');
+INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, segments, message_kind, local_run_id, created_at)
+VALUES ('msg_p22b_ans', 'tenant_1', 'room_p2_2_50k_deliv_9refs', 'actor_agent_1', 'ans', '[{"type":"text","content":"ans"}]'::jsonb, 'conversation', 'run_p22b', '2026-12-20 10:01:00+00');
+
 COMMIT;
 `
 
@@ -936,6 +1041,8 @@ func BenchmarkGetRoomLastConversationAtPostgres(b *testing.B) {
 		"room_p1_120_refs_12_replies",
 		"room_p1_zero_wake_2000_refs",
 		"room_p2_7000_interleaved_rt",
+		"room_p2_1_50k_intlv_undeliv",
+		"room_p2_2_50k_deliv_9refs",
 	}
 	modes := []string{"force_custom_plan", "force_generic_plan"}
 	variants := []struct {
@@ -955,10 +1062,15 @@ func BenchmarkGetRoomLastConversationAtPostgres(b *testing.B) {
 						b.Fatalf("acquire conn: %v", err)
 					}
 					defer func() {
-						_, _ = conn.Exec(ctx, "SET plan_cache_mode = default", pgx.QueryExecModeSimpleProtocol)
+						_, _ = conn.Exec(ctx, "RESET work_mem; RESET hash_mem_multiplier; SET plan_cache_mode = default", pgx.QueryExecModeSimpleProtocol)
 						conn.Release()
 					}()
 
+					if roomID == "room_p2_2_50k_deliv_9refs" {
+						if _, err := conn.Exec(ctx, "SET work_mem = '256kB'; SET hash_mem_multiplier = 1", pgx.QueryExecModeSimpleProtocol); err != nil {
+							b.Fatalf("set low work_mem: %v", err)
+						}
+					}
 					if _, err := conn.Exec(ctx, "SET plan_cache_mode = "+mode, pgx.QueryExecModeSimpleProtocol); err != nil {
 						b.Fatalf("set plan_cache_mode=%s: %v", mode, err)
 					}
