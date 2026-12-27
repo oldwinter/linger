@@ -525,9 +525,139 @@ func TestSidecarRetrySkipsCancelledContext(t *testing.T) {
 	if isRetryableSidecarDialError(activeCtx, fmt.Errorf("wrapped: %w", context.Canceled)) {
 		t.Fatal("wrapped context.Canceled must not be retryable")
 	}
+	if isRetryableSidecarDialError(activeCtx, &net.OpError{Op: "dial", Net: "tcp", Err: context.Canceled}) {
+		t.Fatal("dial error wrapping context.Canceled must not be retryable")
+	}
+	if isRetryableSidecarDialError(activeCtx, &net.OpError{Op: "read", Net: "tcp", Err: errors.New("connection reset")}) {
+		t.Fatal("non-dial net.OpError must not be retryable")
+	}
 	if isRetryableSidecarDialError(activeCtx, errors.New("non-network error")) {
 		t.Fatal("non-network error must not be retryable")
 	}
+}
+
+type stubAudioSidecar struct {
+	baseURL  string
+	keyFile  string
+	restarts atomic.Int32
+	calls    atomic.Int32
+}
+
+func (s *stubAudioSidecar) waitForActiveLoad(ctx context.Context) error {
+	return ctx.Err()
+}
+
+func (s *stubAudioSidecar) ensureSidecar(_ context.Context, forceRestart bool) (string, string, error) {
+	s.calls.Add(1)
+	if forceRestart {
+		s.restarts.Add(1)
+	}
+	return s.baseURL, s.keyFile, nil
+}
+
+func TestRunAudioRetryHonorsCancelAndDialTimeouts(t *testing.T) {
+	keyFile, err := os.CreateTemp(t.TempDir(), "sidecar-*.key")
+	if err != nil {
+		t.Fatalf("create temp key: %v", err)
+	}
+	if _, err := keyFile.WriteString("test-sidecar-token"); err != nil {
+		_ = keyFile.Close()
+		t.Fatalf("write temp key: %v", err)
+	}
+	if err := keyFile.Close(); err != nil {
+		t.Fatalf("close temp key: %v", err)
+	}
+
+	t.Run("canceled_ctx_skips_restart_even_on_dial_error", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		sidecar := &stubAudioSidecar{baseURL: "http://127.0.0.1:1", keyFile: keyFile.Name()}
+		client := &http.Client{
+			Transport: abortRoundTripFunc(func(_ *http.Request) (*http.Response, error) {
+				cancel()
+				return nil, &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}
+			}),
+		}
+		tr := newAudioTransport(nil, nil, nil, client, transcriptionFailure)
+		_, runErr := runAudio(ctx, tr, nil, sidecar, func(c *KitClient) (string, error) {
+			resp, postErr := c.postAudio(ctx, kitASR, "application/octet-stream", []byte("RIFF"), false, nil)
+			if postErr != nil {
+				return "", postErr
+			}
+			_ = resp.Body.Close()
+			return "ok", nil
+		})
+		if runErr == nil {
+			t.Fatal("expected error on canceled dial")
+		}
+		if got := sidecar.restarts.Load(); got != 0 {
+			t.Fatalf("restarts=%d, want 0 when caller ctx is canceled", got)
+		}
+	})
+
+	t.Run("active_ctx_retries_once_on_per_attempt_timeout", func(t *testing.T) {
+		sidecar := &stubAudioSidecar{baseURL: "http://127.0.0.1:1", keyFile: keyFile.Name()}
+		var attempts atomic.Int32
+		client := &http.Client{
+			Transport: abortRoundTripFunc(func(_ *http.Request) (*http.Response, error) {
+				if attempts.Add(1) == 1 {
+					return nil, &url.Error{Op: "Post", URL: "http://127.0.0.1:1/v1/audio/transcriptions", Err: context.DeadlineExceeded}
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader("ok")),
+				}, nil
+			}),
+		}
+		tr := newAudioTransport(nil, nil, nil, client, transcriptionFailure)
+		got, runErr := runAudio(t.Context(), tr, nil, sidecar, func(c *KitClient) (string, error) {
+			resp, postErr := c.postAudio(t.Context(), kitASR, "application/octet-stream", []byte("RIFF"), false, nil)
+			if postErr != nil {
+				return "", postErr
+			}
+			defer func() { _ = resp.Body.Close() }()
+			raw, _ := io.ReadAll(resp.Body)
+			return string(raw), nil
+		})
+		if runErr != nil {
+			t.Fatalf("runAudio returned unexpected error: %v", runErr)
+		}
+		if got != "ok" {
+			t.Fatalf("got=%q, want %q", got, "ok")
+		}
+		if restarts := sidecar.restarts.Load(); restarts != 1 {
+			t.Fatalf("restarts=%d, want 1", restarts)
+		}
+	})
+
+	t.Run("downstream_callback_network_error_never_restarts", func(t *testing.T) {
+		sidecar := &stubAudioSidecar{baseURL: "http://127.0.0.1:1", keyFile: keyFile.Name()}
+		client := &http.Client{
+			Transport: abortRoundTripFunc(func(_ *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader("pcm")),
+				}, nil
+			}),
+		}
+		tr := newAudioTransport(nil, nil, nil, client, synthesisFailure)
+		cbErr := &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("downstream sink failed")}
+		_, runErr := runAudio(t.Context(), tr, nil, sidecar, func(c *KitClient) (string, error) {
+			resp, postErr := c.postAudio(t.Context(), kitTTS, "application/json", []byte(`{}`), true, nil)
+			if postErr != nil {
+				return "", postErr
+			}
+			_ = resp.Body.Close()
+			return "", cbErr
+		})
+		if !errors.Is(runErr, cbErr) {
+			t.Fatalf("err=%v, want downstream callback error %v", runErr, cbErr)
+		}
+		if restarts := sidecar.restarts.Load(); restarts != 0 {
+			t.Fatalf("restarts=%d, want 0 for post-response downstream callback error", restarts)
+		}
+	})
 }
 
 func TestByokPathProxyLiveClientUpstreamCancelAndTimeoutReturn502And504(t *testing.T) {

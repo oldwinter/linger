@@ -1151,9 +1151,10 @@ type byorToolCallKey struct {
 }
 
 type byorPermissionSnapshot struct {
-	toolCall   acpUpdate
-	options    []acpPermissionOption
-	transcript []permission.TranscriptEntry
+	toolCall                     acpUpdate
+	options                      []acpPermissionOption
+	transcript                   []permission.TranscriptEntry
+	runCommAutoAllowDisqualified bool
 }
 
 func cloneACPUpdate(in acpUpdate) acpUpdate {
@@ -1295,50 +1296,42 @@ func (t *byorACPTurn) resolveToolCallKeyLocked(sessionID, toolCallID string) byo
 	return byorToolCallKey{sessionID: sid, toolCallID: toolCallID}
 }
 
-func (t *byorACPTurn) lookupToolCallLocked(sessionID, toolCallID string) (acpUpdate, bool, BackgroundTool, bool) {
+func (t *byorACPTurn) lookupToolCallLocked(sessionID, toolCallID string) (acpUpdate, bool) {
 	key := t.resolveToolCallKeyLocked(sessionID, toolCallID)
 	prior, hasPrior := t.toolCalls[key]
-	bg, hasBg := t.tools[key]
-	if !hasPrior && !hasBg && key.sessionID != "" {
+	if !hasPrior && key.sessionID != "" {
 		anonKey := byorToolCallKey{sessionID: "", toolCallID: toolCallID}
 		prior, hasPrior = t.toolCalls[anonKey]
-		bg, hasBg = t.tools[anonKey]
 	}
-	return prior, hasPrior, bg, hasBg
+	return prior, hasPrior
 }
 
-func (t *byorACPTurn) enrichPermissionToolCallLocked(sessionID string, call acpUpdate) acpUpdate {
+func (t *byorACPTurn) enrichPermissionToolCallLocked(sessionID string, call acpUpdate) (acpUpdate, bool) {
 	enriched := cloneACPUpdate(call)
 	if enriched.ToolCallID == "" {
-		return enriched
+		return enriched, false
 	}
-	hasRawInput := isNonNullJSON(enriched.RawInput)
-	hasIdentity := enriched.Name != "" || (t.spec.Kind == "dsh" && strings.TrimSpace(enriched.Title) != "")
-	if hasRawInput && hasIdentity {
-		return enriched
+	prior, hasPrior := t.lookupToolCallLocked(sessionID, enriched.ToolCallID)
+	if !hasPrior {
+		return enriched, false
 	}
-	prior, hasPrior, bg, hasBg := t.lookupToolCallLocked(sessionID, enriched.ToolCallID)
-	if hasPrior {
-		if enriched.Name == "" {
-			enriched.Name = prior.Name
-		}
-		if enriched.Title == "" {
-			enriched.Title = prior.Title
-		}
-		if enriched.Kind == "" {
-			enriched.Kind = prior.Kind
-		}
-		if !hasRawInput && isNonNullJSON(prior.RawInput) {
-			enriched.RawInput = append(json.RawMessage(nil), prior.RawInput...)
-		}
-		if len(enriched.Locations) == 0 && len(prior.Locations) > 0 {
-			enriched.Locations = slices.Clone(prior.Locations)
-		}
+	if enriched.Name == "" {
+		enriched.Name = prior.Name
 	}
-	if enriched.Name == "" && hasBg && bg.ToolName != "" && bg.ToolName != "tool" && bg.ToolName != "other" {
-		enriched.Name = bg.ToolName
+	if enriched.Title == "" {
+		enriched.Title = prior.Title
 	}
-	return enriched
+	if enriched.Kind == "" {
+		enriched.Kind = prior.Kind
+	}
+	if !isNonNullJSON(enriched.RawInput) && isNonNullJSON(prior.RawInput) {
+		enriched.RawInput = append(json.RawMessage(nil), prior.RawInput...)
+	}
+	if len(enriched.Locations) == 0 && len(prior.Locations) > 0 {
+		enriched.Locations = slices.Clone(prior.Locations)
+	}
+	disqualified := acpPriorDisqualifiesRunCommAutoAllow(prior, call, enriched.Name)
+	return enriched, disqualified
 }
 
 func (t *byorACPTurn) capturePermissionSnapshot(params json.RawMessage) (byorPermissionSnapshot, bool) {
@@ -1351,26 +1344,28 @@ func (t *byorACPTurn) capturePermissionSnapshot(params json.RawMessage) (byorPer
 		return byorPermissionSnapshot{}, false
 	}
 	t.mu.Lock()
-	enriched := t.enrichPermissionToolCallLocked(req.SessionID, req.ToolCall)
+	enriched, disqualified := t.enrichPermissionToolCallLocked(req.SessionID, req.ToolCall)
 	transcript := t.transcript.snapshot()
 	t.mu.Unlock()
 	return byorPermissionSnapshot{
-		toolCall:   enriched,
-		options:    append([]acpPermissionOption(nil), req.Options...),
-		transcript: transcript,
+		toolCall:                     enriched,
+		options:                      append([]acpPermissionOption(nil), req.Options...),
+		transcript:                   transcript,
+		runCommAutoAllowDisqualified: disqualified,
 	}, true
 }
 
 func (t *byorACPTurn) reviewPermissionSnapshot(conn *acpConn, id json.RawMessage, snapshot byorPermissionSnapshot) {
 	allow := false
-	toolName := byorToolName(t.spec.Kind, snapshot.toolCall)
-	if isActiveRunCommunicationTool(t.runSpec, toolName) {
+	if !t.dshReadOnlySweep && !snapshot.runCommAutoAllowDisqualified &&
+		shouldAutoAllowActiveRunCommunicationACPCall(t.runSpec, snapshot.toolCall) {
 		if conn != nil {
 			_ = conn.respond(id, acpPermissionOutcome(snapshot.options, true))
 		}
 		return
 	}
 	if reviewer := t.runSpec.PermissionReviewer; reviewer != nil {
+		toolName := byorToolName(t.spec.Kind, snapshot.toolCall)
 		input := normalizeToolInput(antigravityInput(snapshot.toolCall.RawInput))
 		isCmd := isACPCommandCall(snapshot.toolCall, toolName, input)
 		prepared := prepareToolReview(

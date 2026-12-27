@@ -1,3 +1,4 @@
+import { StrictMode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   act,
@@ -559,5 +560,89 @@ describe("Shortcuts settings page", () => {
       Array.from(winSearchRow.querySelectorAll("kbd"), (el) => el.textContent),
     ).toEqual(["Ctrl K"]);
     expect(screen.getByText("Toggle Agent Tower")).toBeVisible();
+  });
+
+  it("renders ShortcutsSettingsPage safely in StrictMode when Desktop bridge returns null or non-string accelerators (#2754)", async () => {
+    expect(formatAcceleratorKeys(null)).toEqual({ mac: "", other: "" });
+    expect(formatAcceleratorKeys(undefined)).toEqual({ mac: "", other: "" });
+    expect(formatAcceleratorKeys(123)).toEqual({ mac: "", other: "" });
+    expect(formatAcceleratorKeys("   ")).toEqual({ mac: "", other: "" });
+
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      platform: "darwin",
+      shortcuts: {
+        get: vi.fn(async () => ({
+          accelerator: null,
+          quickPanel: { accelerator: null },
+        })),
+        onChange: () => () => undefined,
+        set: vi.fn(),
+      },
+    };
+
+    const firstView = render(
+      <StrictMode>
+        <ShortcutsSettingsPage />
+      </StrictMode>,
+    );
+
+    expect(
+      await screen.findByRole("heading", {
+        level: 2,
+        name: "Desktop global shortcuts",
+      }),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("switch", {
+        name: "Enable Quick Ask Another Me global shortcut",
+      }),
+    ).toHaveAttribute("aria-checked", "false");
+    expect(
+      screen.getByRole("switch", {
+        name: "Enable Quick Note global shortcut",
+      }),
+    ).toHaveAttribute("aria-checked", "false");
+    expect(screen.getAllByText("Disabled").length).toBeGreaterThanOrEqual(2);
+    // Catalog rows still render fallback default keycaps cleanly.
+    const quickNoteRow = screen
+      .getByText("Open Quick Note from any app")
+      .closest("div");
+    expect(quickNoteRow?.querySelector("kbd")?.textContent).toBeTruthy();
+    firstView.unmount();
+
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      platform: "darwin",
+      shortcuts: {
+        get: vi.fn(async () => ({
+          accelerator: 123,
+          quickPanel: null,
+        })),
+        onChange: () => () => undefined,
+        set: vi.fn(),
+      },
+    };
+
+    render(
+      <StrictMode>
+        <ShortcutsSettingsPage />
+      </StrictMode>,
+    );
+
+    expect(
+      await screen.findByRole("heading", {
+        level: 2,
+        name: "Desktop global shortcuts",
+      }),
+    ).toBeVisible();
+    expect(
+      screen.queryByRole("switch", {
+        name: "Enable Quick Ask Another Me global shortcut",
+      }),
+    ).toBeNull();
+    expect(
+      screen.getByRole("switch", {
+        name: "Enable Quick Note global shortcut",
+      }),
+    ).toHaveAttribute("aria-checked", "false");
   });
 });

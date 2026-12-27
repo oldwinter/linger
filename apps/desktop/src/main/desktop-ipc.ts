@@ -68,6 +68,8 @@ import { registerWrappedIpc } from "./desktop-ipc-wrapped.js";
 import { registerRearviewIpcHandlers } from "./desktop-ipc-rearview-lingerx.js";
 import { registerPointChatDesktopIpc } from "./point-chat/ipc.js";
 import { registerTeachTaskIpc } from "./teach-task/ipc.js";
+import { registerGlobalDictationIpc } from "./global-dictation-lingerx/ipc.js";
+import { registerMeetingCallDetectorIpc } from "./meeting-call-detector-lingerx/ipc.js";
 import type { BundledPiPrewarmHost } from "./bundled-pi-prewarm.js";
 import type { ChangelogReader } from "./changelog.js";
 import {
@@ -2166,6 +2168,17 @@ export class DesktopIpcModule implements Module {
           : undefined,
       ),
       registerTeachTaskIpc(handleMainFrame, sendToWindow, ctx),
+      registerGlobalDictationIpc({
+        handle: handleMainFrame,
+        sendToWindow,
+        ctx,
+        ...(this.#permissions ? { permissions: this.#permissions } : {}),
+      }),
+      registerMeetingCallDetectorIpc({
+        handle: handleMainFrame,
+        sendToWindow,
+        ctx,
+      }),
       registerWorldRadioIpc({ handle: handleMainFrame, sendToWindow, ctx }),
       registerAtlasVideosIpc({ handle: handleMainFrame, ctx }),
       registerDeveloperModeIpc(

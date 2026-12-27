@@ -8,8 +8,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.RippleConfiguration
 import androidx.compose.material3.Shapes
 import androidx.compose.material3.Typography
-import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
@@ -585,6 +583,11 @@ object TownTheme {
         @ReadOnlyComposable
         get() = LocalTownAdaptive.current
 
+    val posture: DisplayPostureState
+        @Composable
+        @ReadOnlyComposable
+        get() = LocalDisplayPosture.current
+
     val powerState: DevicePowerState
         @Composable
         @ReadOnlyComposable
@@ -606,8 +609,12 @@ fun TownTheme(
     uxPrefsStore: UxPreferencesStore? = null,
     content: @Composable () -> Unit,
 ) {
-    val colors = if (darkTheme) TownDarkColors else TownLightColors
+    val colors = OledThemePolicy.resolveTownColors(
+        darkTheme = darkTheme,
+        oledTrueBlackEnabled = uxPrefs.oledTrueBlackEnabled,
+    )
     val telemetry = remember(colors) { townTelemetryColors(colors) }
+    val posture = remember(adaptive) { FoldablePosturePolicy.fromAdaptiveLayout(adaptive) }
     val shapes = TownShapes()
     val typography = TownTypography()
     val spacing = TownSpacing()
@@ -637,58 +644,13 @@ fun TownTheme(
         )
     }
 
-    // Override Material 3 defaults strictly to neutral Town ink-on-paper;
+    // Override Material 3 defaults strictly to neutral Town ink-on-paper (or pure #000000 OLED);
     // surfaceTint = Color.Transparent kills purple/blue tonal elevation wash.
-    val m3Colors = if (darkTheme) {
-        darkColorScheme(
-            surfaceDim = colors.canvas,
-            surfaceBright = colors.mutedHover,
-            surfaceContainerLowest = colors.canvas,
-            surfaceContainerLow = colors.surface,
-            surfaceContainer = colors.surfaceElevated,
-            surfaceContainerHigh = colors.muted,
-            surfaceContainerHighest = colors.mutedHover,
-            primaryContainer = colors.muted,
-            onPrimaryContainer = colors.ink,
-            secondaryContainer = colors.muted,
-            onSecondaryContainer = colors.ink,
-            primary = colors.ink,
-            onPrimary = colors.onPrimary,
-            secondary = colors.muted,
-            onSecondary = colors.ink,
-            tertiary = colors.ok,
-            background = colors.canvas,
-            onBackground = colors.ink,
-            surface = colors.surface,
-            onSurface = colors.ink,
-            surfaceVariant = colors.muted,
-            onSurfaceVariant = colors.inkMuted,
-            surfaceTint = Color.Transparent,
-            outline = colors.borderHairline,
-            outlineVariant = colors.dividerInset,
-            error = colors.danger,
-            onError = colors.onPrimary,
-        )
-    } else {
-        lightColorScheme(
-            primary = colors.ink,
-            onPrimary = colors.onPrimary,
-            secondary = colors.muted,
-            onSecondary = colors.ink,
-            tertiary = colors.ok,
-            background = colors.canvas,
-            onBackground = colors.ink,
-            surface = colors.surface,
-            onSurface = colors.ink,
-            surfaceVariant = colors.muted,
-            onSurfaceVariant = colors.inkMuted,
-            surfaceTint = Color.Transparent,
-            outline = colors.borderHairline,
-            outlineVariant = colors.dividerInset,
-            error = colors.danger,
-            onError = colors.onPrimary,
-        )
-    }
+    val m3Colors = OledThemePolicy.resolveMaterialColorScheme(
+        darkTheme = darkTheme,
+        oledTrueBlackEnabled = uxPrefs.oledTrueBlackEnabled,
+        colors = colors,
+    )
 
     val m3Shapes = Shapes(
         extraSmall = shapes.badge,
@@ -728,6 +690,7 @@ fun TownTheme(
         LocalTownSpacing provides spacing,
         LocalTownHaptics provides haptics,
         LocalTownAdaptive provides adaptive,
+        LocalDisplayPosture provides posture,
         LocalTownPowerState provides effectivePowerState,
         LocalTownUxPrefs provides uxPrefs,
         LocalTownUxPrefsStore provides uxPrefsStore,

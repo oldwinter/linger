@@ -258,17 +258,25 @@ export function isAgentLocalModelRuntime(
   const placement = runtime?.placement;
   if (placement?.type !== "local") return false;
 
-  const rawModel = runtime?.model?.trim() ?? "";
+  const rawModel =
+    typeof runtime?.model === "string" ? runtime.model.trim() : "";
   if (!rawModel) return false;
   if (managedPiModelSource(rawModel) === "byok") return false;
 
-  const runtimeType = placement.runtime_type?.trim().toLowerCase() ?? "";
-  const runtimeModels =
-    placement.computer_id && runtimeType
-      ? computers
-          ?.find((item) => item.computer_id === placement.computer_id)
-          ?.runtimes.find((item) => item.type === runtimeType)?.models
+  const runtimeType =
+    typeof placement.runtime_type === "string"
+      ? placement.runtime_type.trim().toLowerCase()
+      : "";
+  const matchedComputer =
+    placement.computer_id && runtimeType && Array.isArray(computers)
+      ? computers.find((item) => item?.computer_id === placement.computer_id)
       : undefined;
+  const runtimeModels = Array.isArray(matchedComputer?.runtimes)
+    ? matchedComputer.runtimes.find(
+        (item: LocalPrefillComputerLike["runtimes"][number]) =>
+          item?.type === runtimeType,
+      )?.models
+    : undefined;
   const matched =
     runtimeType && runtimeModels
       ? findRuntimeModelMatch(runtimeModels, runtimeType, rawModel)

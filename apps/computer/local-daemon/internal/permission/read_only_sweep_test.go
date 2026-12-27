@@ -67,6 +67,17 @@ func TestPolicyModeFromEnv(t *testing.T) {
 }
 
 func TestReviewerReadOnlySweepAllowsOnlyReadToolsAndAllowlistedShell(t *testing.T) {
+	workspace := filepath.Join(t.TempDir(), "workspace")
+	repoDir := filepath.Join(workspace, "repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatalf("mkdir repo: %v", err)
+	}
+	repoSlash := filepath.ToSlash(repoDir)
+	gitCRepoCmd := "git -C " + repoSlash + " log -n 10 --oneline"
+	if strings.ContainsAny(repoSlash, " \t") {
+		gitCRepoCmd = "git -C '" + repoSlash + "' log -n 10 --oneline"
+	}
+
 	reviewer := &Reviewer{
 		Requester: panicRequester{t: t},
 		Mode:      PolicyModeReadOnlySweep,
@@ -76,7 +87,7 @@ func TestReviewerReadOnlySweepAllowsOnlyReadToolsAndAllowlistedShell(t *testing.
 			return true
 		},
 		Environment: Environment{
-			Workspace: "/tmp/workspace",
+			Workspace: workspace,
 		},
 	}
 
@@ -88,7 +99,7 @@ func TestReviewerReadOnlySweepAllowsOnlyReadToolsAndAllowlistedShell(t *testing.
 		{Action: Action{Tool: "read_file", Input: `{"path":"go.mod"}`}},
 		{Action: Action{Tool: "grep_search", Input: `{"query":"func main"}`}},
 		{Action: Action{Tool: "Bash", Command: "git status --short"}},
-		{Action: Action{Tool: "Bash", Command: "git -C /tmp/workspace/repo log -n 10 --oneline"}},
+		{Action: Action{Tool: "Bash", Command: gitCRepoCmd}},
 		{Action: Action{Tool: "Bash", Command: "git -C repo log -n 10 --oneline"}},
 		{Action: Action{Tool: "Bash", Command: `git log -S"foo"`}},
 		{Action: Action{Tool: "Bash", Command: "git log -S'foo'"}},
@@ -156,9 +167,10 @@ func TestReviewerReadOnlySweepAllowsOnlyReadToolsAndAllowlistedShell(t *testing.
 }
 
 func TestReviewerReadOnlySweepBlocksAdversarialToolsAndShellBypasses(t *testing.T) {
+	workspace := filepath.Join(t.TempDir(), "workspace")
 	reviewer := &Reviewer{
 		Requester:   panicRequester{t: t},
-		Environment: Environment{PolicyMode: PolicyModeReadOnlySweep, Workspace: "/tmp/workspace"},
+		Environment: Environment{PolicyMode: PolicyModeReadOnlySweep, Workspace: workspace},
 	}
 
 	deniedRequests := []struct {
@@ -190,7 +202,7 @@ func TestReviewerReadOnlySweepBlocksAdversarialToolsAndShellBypasses(t *testing.
 		{"read protected .MCP.json", Request{Action: Action{Tool: "Read", Input: `{"file_path":".MCP.json"}`}}},
 		{"read protected .Agents hooks", Request{Action: Action{Tool: "Read", Input: `{"file_path":".Agents/hooks.json"}`}}},
 		{"read protected agent package.json", Request{Action: Action{Tool: "Read", Input: `{"file_path":"agent/package.json"}`}}},
-		{"read protected absolute workspace agent package.json", Request{Action: Action{Tool: "Read", Input: `{"file_path":"/tmp/workspace/agent/package.json"}`}}},
+		{"read protected absolute workspace agent package.json", Request{Action: Action{Tool: "Read", Input: `{"file_path":` + jsonString(t, filepath.Join(workspace, "agent", "package.json")) + `}`}}},
 		{"read protected ssh key", Request{Action: Action{Tool: "read_file", Input: `{"path":"/Users/alice/.ssh/id_rsa"}`}}},
 		{"grep protected .env.local", Request{Action: Action{Tool: "Grep", Input: `{"pattern":"TOKEN","path":".env.local"}`}}},
 		{"glob protected .git dir", Request{Action: Action{Tool: "Glob", Input: `{"pattern":".git/**"}`}}},
@@ -779,6 +791,44 @@ func TestEvaluateReadOnlySweepBlocksPascalCaseAndDualKeyPathBypasses1431(t *test
 		verdict := EvaluateReadOnlySweep(req, ws)
 		if verdict.Decision != Allow {
 			t.Fatalf("allowed PascalCase req %+v denied unexpectedly: %+v", req, verdict)
+		}
+	}
+}
+
+func TestGitSpecColonRemainderAndWindowsDrivePaths(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{in: `C:/ws/repo`, want: `/ws/repo`},
+		{in: `c:\ws\repo`, want: `\ws\repo`},
+		{in: `C:/ws/file.txt:.env`, want: `/ws/file.txt:.env`},
+		{in: `HEAD:C:/outside/secret.txt`, want: `HEAD:C:/outside/secret.txt`},
+		{in: `C:../outside`, want: `C:../outside`},
+		{in: `/tmp/ws/repo`, want: `/tmp/ws/repo`},
+	}
+	for _, tc := range cases {
+		if got := gitSpecColonRemainder(tc.in); got != tc.want {
+			t.Fatalf("gitSpecColonRemainder(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	workspace := filepath.Join(t.TempDir(), "workspace")
+	for _, cmd := range []string{
+		"git -C C:/outside/repo log -n 1",
+		"git diff C:/outside/secret.txt README.md",
+		"git diff HEAD:C:/outside/secret.txt README.md",
+		"git show HEAD:C:/outside/.env",
+		"git diff C:/ws/file.txt:.env",
+		"git -C C:../outside status",
+	} {
+		verdict := EvaluateReadOnlySweep(Request{
+			Action: Action{Tool: "Bash", Command: cmd},
+		}, workspace)
+		if verdict.Decision != Deny {
+			t.Fatalf("EvaluateReadOnlySweep(%q) = %+v, want Deny", cmd, verdict)
 		}
 	}
 }

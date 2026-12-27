@@ -22,18 +22,6 @@ import (
 	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
-// piAPIForByokProtocol maps a BYOK wire protocol to Pi's native provider API.
-func piAPIForByokProtocol(protocol string) string {
-	switch protocol {
-	case "openai-responses":
-		return "openai-responses"
-	case "anthropic":
-		return "anthropic-messages"
-	default:
-		return "openai-completions"
-	}
-}
-
 func wireProtocolForByok(protocol string) privacy.WireProtocol {
 	switch protocol {
 	case "openai-responses":
@@ -50,7 +38,7 @@ func wireProtocolForByok(protocol string) privacy.WireProtocol {
 // directly; non-standard custom endpoints (for example a custom chat path or
 // an Anthropic endpoint without /v1 before /messages) return direct=false.
 func DirectPiByokTarget(creds ByokCredentials) (baseURL, api string, direct bool) {
-	api = piAPIForByokProtocol(creds.Protocol)
+	api = piAPIForProtocol(creds.Protocol)
 	switch creds.Protocol {
 	case "openai-chat":
 		if creds.Endpoint == "/chat/completions" {
@@ -111,8 +99,7 @@ func startByokPathProxyWithAirlock(
 	if err != nil || modelsURL.Scheme == "" || modelsURL.Host == "" {
 		return nil, &ModelSourceError{Code: "BYOK_INVALID_CONFIG", Message: "Endpoint URL format is invalid."}
 	}
-	_, _, err = ValidateByokURL(creds.BaseURL)
-	if err != nil {
+	if _, err := ValidateByokURL(creds.BaseURL); err != nil {
 		return nil, err
 	}
 	capabilityToken, err := generateRandomHexToken(32)
@@ -126,13 +113,8 @@ func startByokPathProxyWithAirlock(
 
 	var ownedTransport *http.Transport
 	if transport == nil {
-		t := http.DefaultTransport.(*http.Transport).Clone()
-		// Always disable ambient proxy inheritance so HTTP(S)_PROXY cannot
-		// bypass DialContext SSRF checks.
-		t.Proxy = nil
-		t.DialContext = byokDialContext(strings.EqualFold(reqURL.Scheme, "http"))
-		ownedTransport = t
-		transport = t
+		ownedTransport = byokTransport(reqURL)
+		transport = ownedTransport
 	}
 	transport = cancelClosingRoundTripper{base: transport}
 	transport = networkactivity.DeviceTransport(transport, "model", "unknown", true)

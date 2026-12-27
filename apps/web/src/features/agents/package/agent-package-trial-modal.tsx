@@ -27,6 +27,7 @@ import {
   type AgentPackageSandboxGuarantee,
 } from "./agent-package-api";
 import { AgentPackageBlockedAlert } from "./agent-package-blocked-alert";
+import { isPlainRecord, trimmedString } from "./agent-package-guards";
 import { agentPackageMessages as m } from "./agent-package.messages";
 
 const DEFAULT_GUARANTEES: readonly AgentPackageSandboxGuarantee[] = [
@@ -73,7 +74,7 @@ export function AgentPackageTrialModal({
   const { client } = useTeamHubRuntime();
 
   const [manifest, setManifest] = useState<AgentPackageManifestSummary | null>(
-    initialManifest,
+    isPlainRecord(initialManifest) ? initialManifest : null,
   );
   const [messages, setMessages] = useState<AgentPackagePreviewMessage[]>([]);
   const [draft, setDraft] = useState("");
@@ -106,6 +107,8 @@ export function AgentPackageTrialModal({
       sendInFlightRef.current = false;
       abortRef.current?.abort();
       abortRef.current = null;
+      setPendingUserPrompt(null);
+      setBusy(false);
     };
   }, []);
 
@@ -120,9 +123,15 @@ export function AgentPackageTrialModal({
     }
   }, [messages.length, busy]);
 
+  const validDemoPrompts = Array.isArray(manifest?.demo_prompts)
+    ? manifest.demo_prompts.filter(
+        (prompt): prompt is string =>
+          typeof prompt === "string" && prompt.trim().length > 0,
+      )
+    : [];
   const starterPrompts =
-    Array.isArray(manifest?.demo_prompts) && manifest.demo_prompts.length > 0
-      ? manifest.demo_prompts.slice(0, 3)
+    validDemoPrompts.length > 0
+      ? validDemoPrompts.slice(0, 3)
       : [
           t(m.trialDefaultPrompt1),
           t(m.trialDefaultPrompt2),
@@ -131,7 +140,11 @@ export function AgentPackageTrialModal({
 
   const remainingTurns = Math.max(0, maxTurns - turnsUsed);
   const trialComplete = turnsUsed >= maxTurns;
-  const displayName = manifest?.name?.trim() || file.name;
+  const manifestName = trimmedString(manifest?.name);
+  const manifestSubtitle =
+    trimmedString(manifest?.tagline) || trimmedString(manifest?.description);
+  const manifestSchemaVersion = trimmedString(manifest?.schema_version);
+  const displayName = manifestName || file.name;
 
   function resolvePreviewError(error: unknown): {
     text: string;
@@ -167,7 +180,7 @@ export function AgentPackageTrialModal({
 
   async function sendTurn(rawText: string) {
     const trimmed = rawText.trim();
-    if (!trimmed || sendInFlightRef.current || busy || trialComplete) return;
+    if (!trimmed || sendInFlightRef.current || trialComplete) return;
     if (trimmed.length > MAX_AGENT_PACKAGE_PREVIEW_MESSAGE_CHARS) return;
 
     sendInFlightRef.current = true;
@@ -193,7 +206,7 @@ export function AgentPackageTrialModal({
         (MAX_AGENT_PACKAGE_ARCHIVE_BASE64_CHARS * 3) / 4,
       );
       if (file.size > maxDecodedBytes) {
-        if (mountedRef.current) {
+        if (mountedRef.current && sendEpochRef.current === epoch) {
           setDraft(trimmed);
           setErrorMessage(t(m.trialErrorTooLarge));
         }
@@ -203,14 +216,27 @@ export function AgentPackageTrialModal({
       let encoded = archiveBase64Ref.current;
       if (!encoded) {
         encoded = await encodeArchiveFileToBase64(file);
+        if (
+          !mountedRef.current ||
+          controller.signal.aborted ||
+          sendEpochRef.current !== epoch
+        ) {
+          return;
+        }
         if (encoded.length > MAX_AGENT_PACKAGE_ARCHIVE_BASE64_CHARS) {
-          if (mountedRef.current) {
-            setDraft(trimmed);
-            setErrorMessage(t(m.trialErrorTooLarge));
-          }
+          setDraft(trimmed);
+          setErrorMessage(t(m.trialErrorTooLarge));
           return;
         }
         archiveBase64Ref.current = encoded;
+      }
+
+      if (
+        !mountedRef.current ||
+        controller.signal.aborted ||
+        sendEpochRef.current !== epoch
+      ) {
+        return;
       }
 
       const outcome = await previewChatAgentPackage(
@@ -238,9 +264,32 @@ export function AgentPackageTrialModal({
       }
 
       const { response } = outcome;
-      setManifest(response.manifest_summary);
-      setMaxTurns(response.max_turns || MAX_AGENT_PACKAGE_PREVIEW_TURNS);
-      setTurnsUsed(response.turn_index);
+      const replyText = isPlainRecord(response)
+        ? trimmedString(response.reply)
+        : "";
+      if (!replyText) {
+        setDraft(trimmed);
+        setErrorMessage(t(m.trialErrorGeneric));
+        return;
+      }
+
+      if (isPlainRecord(response.manifest_summary)) {
+        setManifest(response.manifest_summary);
+      }
+      setMaxTurns(
+        typeof response.max_turns === "number" &&
+          Number.isInteger(response.max_turns) &&
+          response.max_turns > 0
+          ? response.max_turns
+          : MAX_AGENT_PACKAGE_PREVIEW_TURNS,
+      );
+      setTurnsUsed(
+        typeof response.turn_index === "number" &&
+          Number.isInteger(response.turn_index) &&
+          response.turn_index >= 0
+          ? response.turn_index
+          : turnsUsed + 1,
+      );
       if (
         Array.isArray(response.sandbox_guarantees) &&
         response.sandbox_guarantees.length > 0
@@ -249,7 +298,11 @@ export function AgentPackageTrialModal({
       }
       setMessages([
         ...nextPayload,
-        { role: "assistant", content: response.reply },
+        {
+          role: "assistant",
+          content:
+            typeof response.reply === "string" ? response.reply : replyText,
+        },
       ]);
     } catch (error) {
       if (
@@ -281,7 +334,24 @@ export function AgentPackageTrialModal({
     const prompt = initialPrompt?.trim();
     if (!prompt || autoSentInitialRef.current) return;
     autoSentInitialRef.current = true;
-    void sendTurn(prompt);
+    let settled = false;
+    const runEpoch = sendEpochRef.current + 1;
+    void sendTurn(prompt).finally(() => {
+      settled = true;
+    });
+    return () => {
+      if (!settled) {
+        autoSentInitialRef.current = false;
+        if (sendEpochRef.current === runEpoch) {
+          sendEpochRef.current += 1;
+          sendInFlightRef.current = false;
+          abortRef.current?.abort();
+          abortRef.current = null;
+          setPendingUserPrompt(null);
+          setBusy(false);
+        }
+      }
+    };
     // Intentionally fires once when launched from a starter prompt chip.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialPrompt]);
@@ -364,8 +434,8 @@ export function AgentPackageTrialModal({
       onClose={onClose}
       size="lg"
       title={
-        manifest?.name
-          ? t(m.trialDialogTitle, { name: manifest.name })
+        manifestName
+          ? t(m.trialDialogTitle, { name: manifestName })
           : t(m.trialDialogTitleFallback)
       }
     >
@@ -384,16 +454,16 @@ export function AgentPackageTrialModal({
                 <p className="truncate font-semibold text-foreground">
                   {displayName}
                 </p>
-                {manifest?.tagline || manifest?.description ? (
+                {manifestSubtitle ? (
                   <p className="text-[11px] text-muted-foreground [overflow-wrap:anywhere]">
-                    {manifest.tagline || manifest.description}
+                    {manifestSubtitle}
                   </p>
                 ) : null}
               </div>
             </div>
-            {manifest?.schema_version ? (
+            {manifestSchemaVersion ? (
               <span className="shrink-0 rounded-md border border-border bg-app-surface px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
-                v{manifest.schema_version}
+                v{manifestSchemaVersion}
               </span>
             ) : null}
           </div>

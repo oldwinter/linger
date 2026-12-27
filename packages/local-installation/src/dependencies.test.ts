@@ -38,7 +38,7 @@ it("cancellation cannot become a successful preparation result", async () => {
   await expect(
     prepareDependencies(
       { ...options, signal: controller.signal },
-      { run: vi.fn() },
+      { probeRuntimes: vi.fn() },
     ),
   ).rejects.toThrow();
 });
@@ -55,7 +55,12 @@ it.each(["codex", "claude", "pi"] as const)(
     const run = vi.fn();
     try {
       expect(
-        (await prepareDependencies({ ...options, dependency }, { run })).state,
+        (
+          await prepareDependencies(
+            { ...options, dependency },
+            { probeRuntimes: run },
+          )
+        ).state,
       ).toBe("busy");
       expect(run).not.toHaveBeenCalled();
     } finally {
@@ -64,64 +69,24 @@ it.each(["codex", "claude", "pi"] as const)(
   },
 );
 it("returns Runtime timeout category and stage through dependency preparation", async () => {
-  const options = { ...(await fixture()), dependency: "pi" as const };
-  const localmodels = vi.fn(async () => {
+  const options = {
+    ...(await fixture()),
+    source: "local" as const,
+    dependency: "pi" as const,
+  };
+  const probeRuntimes = vi.fn(async () => {
     throw Object.assign(new Error("Command timed out"), {
       code: "COMMAND_TIMEOUT",
     });
   });
   const result = await prepareDependencies(options, {
-    localmodels,
-    probeRuntimes: noDaemon,
+    probeRuntimes,
   });
   expect(result).toMatchObject({
     state: "failed",
     details: { code: "COMMAND_TIMEOUT", stage: "runtime" },
   });
 });
-it.each([
-  ["plan", "RUNTIME_ACTION_FAILED", "RUNTIME_PLAN_REFUSED"],
-  ["apply", "RUNTIME_ACTION_FAILED", "RUNTIME_ACTION_FAILED"],
-  ["apply", "RUNTIME_EXTENSIONS_FAILED", "RUNTIME_EXTENSIONS_FAILED"],
-])(
-  "returns the harness %s failure %s as %s through dependency preparation",
-  async (step, upstream, code) => {
-    const options = { ...(await fixture()), dependency: "pi" as const };
-    const localmodels = vi.fn(async (_home: string, args: string[]) => {
-      if (args[1] === "plan" && step !== "plan")
-        await writeFile(
-          args[args.indexOf("--out") + 1]!,
-          JSON.stringify({
-            schema: "localmodels.harness-plan/v1",
-            id: "a".repeat(64),
-            runtime: "pi",
-          }),
-        );
-      const failed = args[1] === step;
-      return {
-        code: failed ? 1 : 0,
-        stdout: failed
-          ? JSON.stringify({
-              schema: "localmodels.harness-error/v1",
-              code: upstream,
-              message: "Runtime action failed: upstream cause.",
-            })
-          : "",
-        stderr: "",
-      };
-    });
-    expect(
-      await prepareDependencies(options, {
-        localmodels,
-        probeRuntimes: noDaemon,
-      }),
-    ).toMatchObject({
-      state: "failed",
-      details: { code, stage: "runtime" },
-    });
-  },
-);
-
 (process.platform === "win32" ? it.skip : it)(
   "rejects symlinked or corrupt dependency lock files instead of reporting busy, and creates the lock with 0600 permissions",
   async () => {
@@ -133,7 +98,6 @@ it.each([
     await symlink(target, path.join(setupDir, "dependencies.sqlite"));
     await expect(
       prepareDependencies(symlinkOptions, {
-        localmodels: vi.fn(),
         probeRuntimes: noDaemon,
       }),
     ).rejects.toThrow("Unsafe dependency lock file");
@@ -148,14 +112,12 @@ it.each([
     );
     await expect(
       prepareDependencies(corruptOptions, {
-        localmodels: vi.fn(),
         probeRuntimes: noDaemon,
       }),
     ).rejects.toThrow();
 
     const freshOptions = { ...(await fixture()), dependency: "pi" as const };
     await prepareDependencies(freshOptions, {
-      localmodels: vi.fn(async () => ({ code: 1, stdout: "", stderr: "" })),
       probeRuntimes: noDaemon,
     });
     const info = await stat(
@@ -181,7 +143,7 @@ it.each([
           onEvent: vi.fn(),
           platform: "linux",
         },
-        { localmodels: vi.fn(), probeRuntimes: noDaemon },
+        { probeRuntimes: noDaemon },
       ),
     ).rejects.toThrow("Instance directory must be an owned directory");
     expect((await stat(realHome)).mode & 0o777).toBe(0o755);

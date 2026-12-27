@@ -822,6 +822,16 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		r.coalescer.MarkDirty("core")
 		return map[string]any{"locked": p.Locked}, "", nil
 
+	case "lifecycle.setNotificationPrivacyEpoch":
+		var p struct {
+			PrivacyEpoch uint64 `json:"privacy_epoch"`
+		}
+		if err := decodePayload(payload, &p); err != nil {
+			return nil, "INVALID_PAYLOAD", err
+		}
+		r.store.SetNotificationPrivacyEpoch(p.PrivacyEpoch)
+		return map[string]any{"privacy_epoch": p.PrivacyEpoch}, "", nil
+
 	case "lifecycle.setActiveTab":
 		var p struct {
 			Tab int `json:"tab"`
@@ -1219,6 +1229,10 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		if err := decodePayload(payload, &p); err != nil {
 			return nil, "INVALID_PAYLOAD", err
 		}
+		clientMsgID, idErr := p.effectiveClientMessageID()
+		if idErr != nil {
+			return nil, "INVALID_PAYLOAD", idErr
+		}
 		if msg, ok, err := r.demoSendMessageWithUploads(p.RoomID, p.Text, p.UploadIDs); ok {
 			if err != nil {
 				return nil, "INVALID_PAYLOAD", err
@@ -1226,7 +1240,17 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 			r.coalescer.MarkDirty("rooms", "room:"+p.RoomID)
 			return map[string]any{"message": msg}, "", nil
 		}
-		msg, err := r.store.SendMessage(ctx, p.RoomID, p.Text, p.ReplyToID, p.UploadIDs)
+		msg, err := r.store.SendMessageWithOptions(
+			ctx,
+			p.RoomID,
+			p.Text,
+			p.ReplyToID,
+			p.UploadIDs,
+			state.SendMessageOptions{
+				PreserveDraft:   p.effectivePreserveDraft(),
+				ClientMessageID: clientMsgID,
+			},
+		)
 		if err != nil {
 			return nil, observedSendCode(p.ObserveDelivery, err), err
 		}

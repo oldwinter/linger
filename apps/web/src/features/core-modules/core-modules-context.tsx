@@ -36,6 +36,8 @@ export interface CoreModulesControl {
   readonly disabledSet: ReadonlySet<CoreModuleId>;
   readonly enabledCount: number;
   readonly disabledCount: number;
+  /** False only during cold Desktop startup before the desktop bridge responds. */
+  readonly hydrated: boolean;
   readonly statuses: Readonly<Record<CoreModuleId, CoreModuleRuntimeStatus>>;
   readonly availability: Readonly<Record<CoreModuleId, CoreModuleAvailability>>;
   readonly isEnabled: (id: CoreModuleId) => boolean;
@@ -44,6 +46,17 @@ export interface CoreModulesControl {
   readonly setEnabled: (id: CoreModuleId, enabled: boolean) => Promise<void>;
   readonly resetDefaults: () => Promise<readonly CoreModuleId[]>;
   readonly restoreDisabled: (ids: readonly CoreModuleId[]) => Promise<void>;
+}
+
+function hasDesktopCoreModulesBridge(): boolean {
+  if (typeof window === "undefined") return false;
+  return Boolean(
+    (
+      window as Window & {
+        lingerDesktop?: { coreModules?: unknown };
+      }
+    ).lingerDesktop?.coreModules,
+  );
 }
 
 const DEFAULT_AVAILABILITY = Object.fromEntries(
@@ -59,6 +72,7 @@ const NOOP_CONTROL: CoreModulesControl = {
   disabledSet: new Set<CoreModuleId>(),
   enabledCount: CORE_MODULE_IDS.length,
   disabledCount: 0,
+  hydrated: true,
   statuses: DEFAULT_STATUSES,
   availability: DEFAULT_AVAILABILITY,
   isEnabled: () => true,
@@ -86,7 +100,27 @@ export function CoreModulesProvider({
   const storedDisabled = useStoredDisabledCoreModules(accountId);
   const [desktopState, setDesktopState] =
     useState<DesktopCoreModulesStatePayload | null>(null);
+  const [desktopHydrated, setDesktopHydrated] = useState(
+    () => !hasDesktopCoreModulesBridge(),
+  );
   const [actions, setActions] = useState<CoreModulesSyncActions | null>(null);
+
+  const handleDesktopState = useCallback(
+    (next: DesktopCoreModulesStatePayload) => {
+      setDesktopState(next);
+      setDesktopHydrated(true);
+    },
+    [],
+  );
+
+  const handleDesktopHydrated = useCallback(() => {
+    setDesktopHydrated(true);
+  }, []);
+
+  const hasDesktopBridge = hasDesktopCoreModulesBridge();
+  const hydrated =
+    initialOverride?.hydrated ??
+    (initialOverride ? true : !hasDesktopBridge || desktopHydrated);
 
   const disabledIds =
     initialOverride?.disabledIds ?? desktopState?.disabledIds ?? storedDisabled;
@@ -164,6 +198,7 @@ export function CoreModulesProvider({
       disabledSet,
       enabledCount: CORE_MODULE_IDS.length - disabledIds.length,
       disabledCount: disabledIds.length,
+      hydrated,
       statuses,
       availability,
       isEnabled,
@@ -190,6 +225,7 @@ export function CoreModulesProvider({
       fallbackResetDefaults,
       fallbackRestoreDisabled,
       fallbackSetEnabled,
+      hydrated,
       initialOverride,
       isEnabled,
       isJumpPlaceVisible,
@@ -207,7 +243,8 @@ export function CoreModulesProvider({
             disabledIds={disabledIds}
             disabledSet={disabledSet}
             onActions={setActions}
-            onDesktopState={setDesktopState}
+            onDesktopHydrated={handleDesktopHydrated}
+            onDesktopState={handleDesktopState}
           />
         </Suspense>
       ) : null}

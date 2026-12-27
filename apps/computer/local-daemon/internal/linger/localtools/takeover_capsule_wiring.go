@@ -4,17 +4,13 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
-	"errors"
 	"io"
 	"maps"
-	"net/http"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 	"sync"
-	"unicode"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/uiruntime"
 )
@@ -27,19 +23,6 @@ const (
 )
 
 var cuaHintsWorkspaceIndexMu sync.Mutex
-
-var (
-	// Matches concise AX summary lines produced by CUA observations, e.g.
-	// `[12] AXButton "Apply Filter" [enabled]` or `[4] AXSecureTextField "Password"`.
-	observedAXRowPattern = regexp.MustCompile(`^\s*(?:-\s+)?(?:\[\d+\]\s*)?([A-Za-z][A-Za-z0-9_.:-]{1,48})\s+"([^"]{1,160})"`)
-	// Matches optional bracketed state tags like `[selected]` / `[checked]` / `[expanded]`.
-	observedAXStatePattern = regexp.MustCompile(`\[(selected|checked|unchecked|expanded|collapsed|active|disabled|enabled|focused|secure)\]`)
-	// Matches leading window header like `Window "BI Report"`, `- Window "Save As"`, or `window="BI Report"`.
-	observedWindowHeaderPattern = regexp.MustCompile(`(?i)(?:^|\n)\s*(?:-\s+)?(?:\[\d+\]\s*)?(?:window(?:\s+title)?|AXWindow)\s*(?:=|:|\s)\s*"([^"\n]{1,160})"`)
-	// Detects secure/password AX roles even when the element has an empty or
-	// omitted title (e.g. `[4] AXSecureTextField ""` or `[4] AXSecureTextField [focused]`).
-	observedSecureLinePattern = regexp.MustCompile(`(?i)\b(axsecuretextfield|securetextfield|secure_text_field|axpasswordfield|passwordfield)\b|input\[type=["']?password["']?\]|\[secure\]`)
-)
 
 func sanitizeHintAgentSegment(agentID string) string {
 	trimmed := strings.TrimSpace(agentID)
@@ -463,7 +446,26 @@ func (m *Manager) recordObservedTakeoverBoundary(opID string, snap uiruntime.Tak
 		// strictly scoped to their owning operation.
 		return
 	}
-	sanitized := uiruntime.SanitizeTakeoverBoundarySnapshot(snap)
+	var exclusions []uiruntime.PrivacyExclusionRule
+	if m.humanTakeover != nil {
+		exclusions = m.humanTakeover.EffectivePrivacyExclusions()
+	}
+	sanitized, decision := uiruntime.SanitizeAndEvaluateTakeoverSnapshot(snap, exclusions)
+	if decision.Sensitive {
+		sanitized.IsSecureFocused = true
+		sanitized.Elements = nil
+	}
+	m.storeObservedTakeoverBoundary(key, sanitized)
+}
+
+func (m *Manager) storeObservedTakeoverBoundary(opID string, sanitized uiruntime.TakeoverBoundarySnapshot) {
+	if m == nil {
+		return
+	}
+	key := strings.TrimSpace(opID)
+	if key == "" {
+		return
+	}
 	if sanitized.AppBundleID == "" && sanitized.WindowTitle == "" && !sanitized.IsSecureFocused && !sanitized.HasSecureElement && !sanitized.IsPrivateWindow {
 		return
 	}
@@ -505,25 +507,38 @@ func (m *Manager) captureTakeoverBoundarySnapshot(
 
 	live, hasLive := probeLiveForegroundBoundary(ctx)
 	if hasLive {
-		live = uiruntime.SanitizeTakeoverBoundarySnapshot(live)
+		liveBundle := strings.TrimSpace(live.AppBundleID)
+		liveName := strings.TrimSpace(live.AppName)
+		liveTitle := strings.TrimSpace(live.WindowTitle)
 		if !hasCached {
-			if strings.TrimSpace(live.WindowTitle) == "" {
+			if liveTitle == "" {
 				live.IsSecureFocused = true
 			}
 			return live, nil
 		}
-		sameApp := strings.EqualFold(strings.TrimSpace(live.AppBundleID), strings.TrimSpace(cached.AppBundleID))
-		if !sameApp && strings.TrimSpace(live.AppBundleID) != "" {
+		cachedBundle := strings.TrimSpace(cached.AppBundleID)
+		// When live AppBundleID is missing, never overwrite live AppName or
+		// WindowTitle with stale cached app metadata; treat missing bundle ID
+		// conservatively so cached browser identity can never mask a sensitive
+		// foreground app (e.g., 1Password).
+		if liveBundle == "" {
+			if liveTitle == "" || liveName == "" {
+				live.IsSecureFocused = true
+			}
+			return live, nil
+		}
+		sameApp := cachedBundle != "" && strings.EqualFold(liveBundle, cachedBundle)
+		if !sameApp {
 			// User switched foreground apps during takeover (e.g. to a
 			// password manager, banking app, or Privacy Shield excluded app).
 			// Return live boundary directly so the privacy fuse evaluates the
 			// actual active app instead of stale pre-takeover CUA context.
-			if strings.TrimSpace(live.WindowTitle) == "" {
+			if liveTitle == "" {
 				live.IsSecureFocused = true
 			}
 			return live, nil
 		}
-		if strings.TrimSpace(live.WindowTitle) == "" {
+		if liveTitle == "" {
 			// Fail closed: an unreadable/empty foreground window title on the
 			// same app cannot prove the user did not switch to an Incognito,
 			// InPrivate, vault, or banking tab/window. Drop stale cached title
@@ -535,10 +550,8 @@ func (m *Manager) captureTakeoverBoundarySnapshot(
 			}, nil
 		}
 		merged := cached
-		if live.AppBundleID != "" && merged.AppBundleID == "" {
-			merged.AppBundleID = live.AppBundleID
-		}
-		if live.AppName != "" && merged.AppName == "" {
+		merged.AppBundleID = live.AppBundleID
+		if liveName != "" {
 			merged.AppName = live.AppName
 		}
 		if live.IsSecureFocused {
@@ -550,7 +563,10 @@ func (m *Manager) captureTakeoverBoundarySnapshot(
 		if live.IsPrivateWindow {
 			merged.IsPrivateWindow = true
 		}
-		if !strings.EqualFold(strings.TrimSpace(live.WindowTitle), strings.TrimSpace(cached.WindowTitle)) {
+		if strings.TrimSpace(live.BrowserURL) != "" {
+			merged.BrowserURL = live.BrowserURL
+		}
+		if !strings.EqualFold(liveTitle, strings.TrimSpace(cached.WindowTitle)) {
 			// Window/tab changed (e.g. Incognito/Private window or navigated
 			// view): drop stale AX elements from the previous window.
 			merged.Elements = nil
@@ -562,357 +578,4 @@ func (m *Manager) captureTakeoverBoundarySnapshot(
 		return cached, nil
 	}
 	return uiruntime.TakeoverBoundarySnapshot{}, nil
-}
-
-func safeTakeoverHTTPErrorMessage(err error, fallback string) string {
-	switch {
-	case errors.Is(err, uiruntime.ErrCapsuleNotFound),
-		errors.Is(err, uiruntime.ErrCapsuleSensitiveSkipped),
-		errors.Is(err, uiruntime.ErrCapsuleWorkspaceUnavailable),
-		errors.Is(err, uiruntime.ErrCUAHintSensitive),
-		errors.Is(err, uiruntime.ErrCUAHintInvalid),
-		errors.Is(err, uiruntime.ErrCUAHintUnsafePath):
-		return err.Error()
-	default:
-		return fallback
-	}
-}
-
-func (m *Manager) handleHumanTakeoverHintsRequest(w http.ResponseWriter, r *http.Request, subpath string) {
-	if m == nil || m.humanTakeover == nil {
-		writeOpenKitchenError(w, http.StatusServiceUnavailable, "HUMAN_TAKEOVER_UNAVAILABLE", "Human takeover controller is unavailable")
-		return
-	}
-	switch subpath {
-	case "/human-takeover/hints":
-		if r.Method != http.MethodGet {
-			writeOpenKitchenError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Method not allowed")
-			return
-		}
-		if strings.TrimSpace(r.URL.Query().Get("workspace_dir")) != "" {
-			writeOpenKitchenError(w, http.StatusBadRequest, "UNSAFE_HINT_PATH", "Custom workspace_dir overrides are not permitted")
-			return
-		}
-		agentID := strings.TrimSpace(r.URL.Query().Get("agent_id"))
-		roomID := strings.TrimSpace(r.URL.Query().Get("room_id"))
-		var (
-			hints []uiruntime.CUAHintEntry
-			err   error
-		)
-		if agentID == "" && roomID == "" {
-			hints, err = m.listAggregatedTakeoverHints()
-		} else {
-			resolved := m.resolveTakeoverHintsWorkspaceDir(uiruntime.HumanTakeoverOperation{
-				AgentID: agentID,
-				RoomID:  roomID,
-			})
-			hints, err = uiruntime.NewCUAHintsStore(resolved).List()
-		}
-		if err != nil {
-			code := uiruntime.ErrorCode(err)
-			if code == "" {
-				code = "HINTS_LIST_FAILED"
-			}
-			writeOpenKitchenError(w, http.StatusBadRequest, code, safeTakeoverHTTPErrorMessage(err, "Failed to read CUA hints"))
-			return
-		}
-		if hints == nil {
-			hints = []uiruntime.CUAHintEntry{}
-		}
-		writeOpenKitchenOK(w, map[string]any{
-			"hints":     hints,
-			"max_hints": uiruntime.MaxCUAHintsPerWorkspace,
-		})
-		return
-
-	case "/human-takeover/hints/remember":
-		if r.Method != http.MethodPost {
-			writeOpenKitchenError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Method not allowed")
-			return
-		}
-		var req struct {
-			CapsuleID    string `json:"capsule_id"`
-			RoomID       string `json:"room_id,omitempty"`
-			WorkspaceDir string `json:"workspace_dir,omitempty"`
-		}
-		if !decodeOpenKitchenRequiredObjectBody(w, r, &req) {
-			return
-		}
-		if strings.TrimSpace(req.WorkspaceDir) != "" {
-			writeOpenKitchenError(w, http.StatusBadRequest, "UNSAFE_HINT_PATH", "Custom workspace_dir overrides are not permitted")
-			return
-		}
-		saved, _, err := m.humanTakeover.RememberTakeoverCapsule(req.CapsuleID, req.RoomID, "")
-		if err != nil {
-			code := uiruntime.ErrorCode(err)
-			if code == "" {
-				code = "HINT_REMEMBER_FAILED"
-			}
-			status := http.StatusBadRequest
-			switch {
-			case errors.Is(err, uiruntime.ErrCapsuleNotFound):
-				status = http.StatusNotFound
-			case errors.Is(err, uiruntime.ErrCapsuleSensitiveSkipped), errors.Is(err, uiruntime.ErrCUAHintSensitive):
-				status = http.StatusForbidden
-			}
-			writeOpenKitchenErrorWithData(w, status, code, safeTakeoverHTTPErrorMessage(err, "Failed to save takeover hint"), m.openKitchen.Snapshot(false, 0))
-			return
-		}
-		writeOpenKitchenOK(w, map[string]any{
-			"hint":     saved,
-			"snapshot": m.openKitchen.Snapshot(false, 0),
-		})
-		return
-
-	case "/human-takeover/hints/dismiss":
-		if r.Method != http.MethodPost {
-			writeOpenKitchenError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Method not allowed")
-			return
-		}
-		var req struct {
-			CapsuleID string `json:"capsule_id,omitempty"`
-			RoomID    string `json:"room_id,omitempty"`
-		}
-		if !decodeOpenKitchenBody(w, r, &req) {
-			return
-		}
-		cleared, _ := m.humanTakeover.DismissTakeoverCapsule(req.CapsuleID, req.RoomID)
-		writeOpenKitchenOK(w, map[string]any{
-			"dismissed": cleared,
-			"snapshot":  m.openKitchen.Snapshot(false, 0),
-		})
-		return
-
-	case "/human-takeover/hints/delete":
-		if r.Method != http.MethodPost && r.Method != http.MethodDelete {
-			writeOpenKitchenError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Method not allowed")
-			return
-		}
-		var req struct {
-			HintID       string `json:"hint_id,omitempty"`
-			ClearAll     bool   `json:"clear_all,omitempty"`
-			AgentID      string `json:"agent_id,omitempty"`
-			RoomID       string `json:"room_id,omitempty"`
-			WorkspaceDir string `json:"workspace_dir,omitempty"`
-		}
-		if !decodeOpenKitchenRequiredObjectBody(w, r, &req) {
-			return
-		}
-		if strings.TrimSpace(req.WorkspaceDir) != "" {
-			writeOpenKitchenError(w, http.StatusBadRequest, "UNSAFE_HINT_PATH", "Custom workspace_dir overrides are not permitted")
-			return
-		}
-		agentID := strings.TrimSpace(req.AgentID)
-		roomID := strings.TrimSpace(req.RoomID)
-		var (
-			removed bool
-			hints   []uiruntime.CUAHintEntry
-		)
-		if agentID == "" && roomID == "" {
-			if !req.ClearAll && strings.TrimSpace(req.HintID) == "" {
-				writeOpenKitchenError(w, http.StatusBadRequest, "bad_request", "hint_id or clear_all is required")
-				return
-			}
-			var failed bool
-			for _, dir := range m.collectAllTakeoverHintsWorkspaceDirs() {
-				store := uiruntime.NewCUAHintsStore(dir)
-				var ok bool
-				var err error
-				if req.ClearAll {
-					err = store.ClearAll()
-					ok = err == nil
-				} else {
-					ok, err = store.Delete(req.HintID)
-				}
-				removed = removed || ok
-				failed = failed || err != nil
-			}
-			if failed && (req.ClearAll || !removed) {
-				writeOpenKitchenError(w, http.StatusInternalServerError, "HINTS_DELETE_FAILED", "Failed to update all CUA hints")
-				return
-			}
-			hints, _ = m.listAggregatedTakeoverHints()
-		} else {
-			resolved := m.resolveTakeoverHintsWorkspaceDir(uiruntime.HumanTakeoverOperation{
-				AgentID: agentID,
-				RoomID:  roomID,
-			})
-			store := uiruntime.NewCUAHintsStore(resolved)
-			if req.ClearAll {
-				if err := store.ClearAll(); err != nil {
-					writeOpenKitchenError(w, http.StatusBadRequest, "HINTS_CLEAR_FAILED", safeTakeoverHTTPErrorMessage(err, "Failed to clear CUA hints"))
-					return
-				}
-				removed = true
-			} else {
-				if strings.TrimSpace(req.HintID) == "" {
-					writeOpenKitchenError(w, http.StatusBadRequest, "bad_request", "hint_id or clear_all is required")
-					return
-				}
-				var err error
-				removed, err = store.Delete(req.HintID)
-				if err != nil {
-					writeOpenKitchenError(w, http.StatusBadRequest, "HINTS_DELETE_FAILED", safeTakeoverHTTPErrorMessage(err, "Failed to delete CUA hint"))
-					return
-				}
-			}
-			hints, _ = store.List()
-		}
-		if hints == nil {
-			hints = []uiruntime.CUAHintEntry{}
-		}
-		writeOpenKitchenOK(w, map[string]any{
-			"removed": removed,
-			"hints":   hints,
-		})
-		return
-
-	case "/human-takeover/privacy-exclusions":
-		if r.Method != http.MethodPut && r.Method != http.MethodPost {
-			writeOpenKitchenError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Method not allowed")
-			return
-		}
-		var req struct {
-			Exclusions []uiruntime.PrivacyExclusionRule `json:"exclusions"`
-			FailClosed bool                             `json:"fail_closed,omitempty"`
-		}
-		if !decodeOpenKitchenRequiredObjectBody(w, r, &req) {
-			return
-		}
-		m.humanTakeover.SetPrivacyExclusionsWithFailClosed(req.Exclusions, req.FailClosed)
-		writeOpenKitchenOK(w, map[string]any{
-			"count":       len(m.humanTakeover.EffectivePrivacyExclusions()),
-			"fail_closed": req.FailClosed,
-		})
-		return
-	}
-
-	writeOpenKitchenError(w, http.StatusNotFound, "not_found", "Unknown human takeover hints route")
-}
-
-func extractWindowTitleFromToolCall(callArgs, result json.RawMessage) (title string, appName string, browserURL string, isPrivate bool) {
-	var args struct {
-		WindowTitle string `json:"window_title"`
-		Title       string `json:"title"`
-		AppName     string `json:"app_name"`
-		App         string `json:"app"`
-		URL         string `json:"url"`
-		Incognito   bool   `json:"incognito"`
-	}
-	_ = json.Unmarshal(callArgs, &args)
-
-	var resp struct {
-		WindowTitle string          `json:"window_title"`
-		Title       string          `json:"title"`
-		AppName     string          `json:"app_name"`
-		URL         string          `json:"url"`
-		Text        string          `json:"text"`
-		Content     json.RawMessage `json:"content"`
-		Structured  struct {
-			Tree        string `json:"tree_markdown"`
-			Text        string `json:"text"`
-			WindowTitle string `json:"window_title"`
-			Title       string `json:"title"`
-			AppName     string `json:"app_name"`
-			URL         string `json:"url"`
-			Incognito   bool   `json:"incognito"`
-			Private     bool   `json:"private"`
-		} `json:"structuredContent"`
-	}
-	_ = json.Unmarshal(result, &resp)
-
-	title = firstNonEmptyString(resp.Structured.WindowTitle, resp.Structured.Title, resp.WindowTitle, resp.Title, args.WindowTitle, args.Title)
-	if title == "" {
-		body := firstNonEmptyString(resp.Structured.Tree, resp.Text, resp.Structured.Text, extractCompactContentText(resp.Content, len(result)))
-		if m := observedWindowHeaderPattern.FindStringSubmatch(body); len(m) > 1 {
-			title = strings.TrimSpace(m[1])
-		}
-	}
-	appName = firstNonEmptyString(resp.Structured.AppName, resp.AppName, args.AppName, args.App)
-	browserURL = firstNonEmptyString(resp.Structured.URL, resp.URL, args.URL)
-	isPrivate = args.Incognito || resp.Structured.Incognito || resp.Structured.Private
-	return title, appName, browserURL, isPrivate
-}
-
-func parseObservedAXElementsFromResult(result json.RawMessage) ([]uiruntime.TakeoverAXElementSummary, bool) {
-	var resp struct {
-		Text       string          `json:"text"`
-		Content    json.RawMessage `json:"content"`
-		Structured struct {
-			Tree     string `json:"tree_markdown"`
-			Text     string `json:"text"`
-			IsSecure bool   `json:"is_secure"`
-		} `json:"structuredContent"`
-	}
-	if json.Unmarshal(result, &resp) != nil {
-		return nil, false
-	}
-	isSecureFocused := resp.Structured.IsSecure
-	body := firstNonEmptyString(resp.Structured.Tree, resp.Text, resp.Structured.Text, extractCompactContentText(resp.Content, len(result)))
-	if body == "" {
-		return nil, isSecureFocused
-	}
-	lines := strings.Split(body, "\n")
-	elements := make([]uiruntime.TakeoverAXElementSummary, 0, min(len(lines), uiruntime.MaxTakeoverBoundaryElements))
-	for _, rawLine := range lines {
-		line := strings.TrimSpace(rawLine)
-		if line == "" {
-			continue
-		}
-		// Inspect secure/password indicators BEFORE the titled-element regex
-		// so untitled fields like `[4] AXSecureTextField ""` or
-		// `[4] AXSecureTextField [focused]` ALWAYS trip the privacy fuse.
-		if observedSecureLinePattern.MatchString(line) {
-			isSecureFocused = true
-			if len(elements) < uiruntime.MaxTakeoverBoundaryElements {
-				elements = append(elements, uiruntime.TakeoverAXElementSummary{
-					Role:     "AXSecureTextField",
-					IsSecure: true,
-				})
-			}
-			continue
-		}
-		m := observedAXRowPattern.FindStringSubmatch(line)
-		if len(m) < 3 {
-			continue
-		}
-		role := strings.TrimSpace(m[1])
-		if strings.EqualFold(role, "window") || strings.EqualFold(role, "AXWindow") {
-			continue // The title is already compared separately from controls.
-		}
-		title := strings.TrimSpace(m[2])
-		state := ""
-		if sm := observedAXStatePattern.FindStringSubmatch(line); len(sm) > 1 {
-			state = strings.ToLower(sm[1])
-		}
-		secure := state == "secure" || strings.Contains(strings.ToLower(role), "secure") || strings.Contains(strings.ToLower(role), "password")
-		if secure {
-			isSecureFocused = true
-			if len(elements) < uiruntime.MaxTakeoverBoundaryElements {
-				elements = append(elements, uiruntime.TakeoverAXElementSummary{
-					Role:     role,
-					IsSecure: true,
-				})
-			}
-			continue
-		}
-		if len(elements) >= uiruntime.MaxTakeoverBoundaryElements {
-			continue
-		}
-		elements = append(elements, uiruntime.TakeoverAXElementSummary{
-			Role:  role,
-			Title: stripNonPrintables(title),
-			State: state,
-		})
-	}
-	return elements, isSecureFocused
-}
-
-func stripNonPrintables(s string) string {
-	return strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) {
-			return -1
-		}
-		return r
-	}, s)
 }

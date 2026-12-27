@@ -85,6 +85,23 @@ func TestParseSupportedDeepLinks(t *testing.T) {
 			},
 		},
 		{
+			name: "rooms_home",
+			raw:  "lingerx://rooms",
+			want: deeplink.Link{
+				Kind:   deeplink.KindRooms,
+				RawURI: "lingerx://rooms",
+			},
+		},
+		{
+			name: "rooms_home_with_host",
+			raw:  "linger://rooms?host_id=host_mac_1",
+			want: deeplink.Link{
+				Kind:   deeplink.KindRooms,
+				RawURI: "linger://rooms?host_id=host_mac_1",
+				HostID: "host_mac_1",
+			},
+		},
+		{
 			name: "room_with_event",
 			raw:  "lingerx://room/room_prod?host_id=host_mac_1&event_id=evt_100",
 			want: deeplink.Link{
@@ -184,6 +201,8 @@ func TestParseRejectsUnsafeAndMalformedURIs(t *testing.T) {
 		{"extra_segments", "lingerx://approval/dec_1/extra"},
 		{"mismatched_decision_ids", "lingerx://approval/dec_1?decision_id=dec_2"},
 		{"room_missing_id", "lingerx://room"},
+		{"rooms_unexpected_segment", "lingerx://rooms/room_1"},
+		{"rooms_unknown_param", "lingerx://rooms?room_id=room_1"},
 		{"bad_id_chars", "lingerx://room/room$bad"},
 		{"control_char", "lingerx://talk?utterance=hello\nworld"},
 		{"bidi_override", "lingerx://talk?utterance=safe\u202eevil"},
@@ -230,6 +249,15 @@ func TestBuildersRoundTrip(t *testing.T) {
 	}
 	if !deeplink.IsValidID("room_123-abc") || deeplink.IsValidID("../escape") || deeplink.IsValidID("room/bad") || deeplink.IsValidID("") {
 		t.Fatal("IsValidID failed boundary check")
+	}
+
+	roomsURI := deeplink.BuildRoomsURI("host_1")
+	gotRooms, err := deeplink.Parse(roomsURI)
+	if err != nil {
+		t.Fatalf("Parse(BuildRoomsURI): %v", err)
+	}
+	if gotRooms.Kind != deeplink.KindRooms || gotRooms.HostID != "host_1" {
+		t.Fatalf("unexpected rooms round-trip: %+v", gotRooms)
 	}
 
 	roomURI := deeplink.BuildRoomURI("room_ops", "host_1", "evt_3")

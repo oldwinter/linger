@@ -71,18 +71,20 @@ var exportLaneTitles = map[NodeKind]string{
 // permitted for approval nodes in .canvas exports so private question prompts
 // or permission command paths can never leak into exported files.
 var allowedApprovalExportTitles = map[string]struct{}{
-	"Question awaiting reply":      {},
-	"Runtime permission approval":  {},
-	"Computer permission approval": {},
-	"CLI action confirmation":      {},
-	"Connector write approval":     {},
-	"Agent change approval":        {},
-	"Room creation approval":       {},
-	"External access approval":     {},
-	"Secure form awaiting input":   {},
-	"Connection setup approval":    {},
-	"Handoff approval required":    {},
-	"Pending approval":             {},
+	"Question awaiting reply":        {},
+	"Runtime permission approval":    {},
+	"Computer permission approval":   {},
+	"CLI action confirmation":        {},
+	"Connector write approval":       {},
+	"Agent change approval":          {},
+	"Room creation approval":         {},
+	"External access approval":       {},
+	"Secure form awaiting input":     {},
+	"Connection setup approval":      {},
+	"Handoff approval required":      {},
+	"Review required before handoff": {},
+	"Review send-back limit reached": {},
+	"Pending approval":               {},
 }
 
 // ExportJSONCanvas converts a topology Snapshot into a strictly valid,

@@ -85,6 +85,8 @@ type OperationSpec struct {
 	DefaultModel                            string
 	OfferedModels                           []string
 	LocalEngine                             string
+	PrefillProgress                         string
+	PiUIBudget                              string
 	IsLocalPiProxy                          func(string) bool
 	Prompt                                  string
 	RuntimeDirectives                       *RuntimeDirectives
@@ -943,12 +945,19 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			environment["LINGER_PI_SESSION_ROOT"] = filepath.Join(runtimeHome.Path, "sessions")
 		}
 		for k := range environment {
-			if strings.EqualFold(k, native.PiPrefillProgressEnvKey) || strings.EqualFold(k, native.PiOMLXCacheOffEnvKey) {
+			if strings.EqualFold(k, native.PiPrefillProgressEnvKey) ||
+				strings.EqualFold(k, native.PiUIBudgetEnvKey) ||
+				strings.EqualFold(k, native.PiOMLXCacheOffEnvKey) {
 				delete(environment, k)
 			}
 		}
-		if (spec.OperationKind == "run.start" || spec.OperationKind == operationProviderPrepareKind) && spec.SupportsActivityProgress && native.IsPolyStrataLocalEngine(spec.LocalEngine) {
-			environment[native.PiPrefillProgressEnvKey] = "1"
+		if spec.OperationKind == "run.start" || spec.OperationKind == operationProviderPrepareKind {
+			if spec.SupportsActivityProgress && spec.PrefillProgress != "" {
+				environment[native.PiPrefillProgressEnvKey] = spec.PrefillProgress
+			}
+			if spec.PiUIBudget != "" {
+				environment[native.PiUIBudgetEnvKey] = spec.PiUIBudget
+			}
 		}
 		if spec.Ephemeral && (native.IsOMLXLocalEngine(spec.LocalEngine) || native.IsOMLXPiModel(spec.Model)) {
 			environment[native.PiOMLXCacheOffEnvKey] = "1"

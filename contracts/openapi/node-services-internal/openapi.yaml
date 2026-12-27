@@ -2778,6 +2778,7 @@ components:
         - wiki
         - profile
         - insight
+        - personal_pulse
       x-enum-varnames:
         - ModelCallKindApproval
         - ModelCallKindVoiceLive
@@ -2790,6 +2791,7 @@ components:
         - ModelCallKindWiki
         - ModelCallKindProfile
         - ModelCallKindInsight
+        - ModelCallKindPersonalPulse
       description: >-
         An approval borrows its Run's place on the same endpoint or queues first.
         Recording questions and notes go before chat, can use the reserved

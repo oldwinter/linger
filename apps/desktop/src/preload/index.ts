@@ -21,9 +21,12 @@ import {
   type DesktopUpdateOpenPanelPayload,
   type DesktopUpdateState,
   type DockVisibilityStateSnapshot,
+  type GlobalDictationStateSnapshot,
   type HapticsStateSnapshot,
   type IMessageStatus,
   type LingerDesktopApi,
+  type MeetingCallDetectorEvent,
+  type MeetingCallDetectorStateSnapshot,
   type OpenKitchenSnapshot,
   type PowerAwakeStateSnapshot,
   type PreviewViewState,
@@ -855,6 +858,69 @@ const api: LingerDesktopApi = {
     },
   },
   soulGrowth: createSoulGrowthPreloadApi(ipcRenderer),
+  globalDictation: {
+    getSettings: () => ipcRenderer.invoke(IPC.globalDictationGetSettings),
+    updateSettings: (patch) =>
+      ipcRenderer.invoke(IPC.globalDictationUpdateSettings, patch),
+    getState: () => ipcRenderer.invoke(IPC.globalDictationGetState),
+    subscribeState: (listener) => {
+      const handler = (
+        _event: unknown,
+        state: GlobalDictationStateSnapshot,
+      ): void => listener(state);
+      ipcRenderer.on(IPC.globalDictationStateEvent, handler);
+      return () => {
+        ipcRenderer.off(IPC.globalDictationStateEvent, handler);
+      };
+    },
+    startTestSession: () =>
+      ipcRenderer.invoke(IPC.globalDictationStartTestSession),
+    stopTestSession: () =>
+      ipcRenderer.invoke(IPC.globalDictationStopTestSession),
+    cancelSession: () => ipcRenderer.invoke(IPC.globalDictationCancelSession),
+    copyLastDictation: () =>
+      ipcRenderer.invoke(IPC.globalDictationCopyLastDictation),
+    clearLastDictation: () =>
+      ipcRenderer.invoke(IPC.globalDictationClearLastDictation),
+    openAccessibilitySettings: () =>
+      ipcRenderer.invoke(IPC.globalDictationOpenAccessibilitySettings),
+    setPreviewExpanded: (expanded) =>
+      ipcRenderer.invoke(IPC.globalDictationSetPreviewExpanded, expanded),
+  },
+  meetingCallDetector: {
+    getSettings: () => ipcRenderer.invoke(IPC.meetingCallDetectorGetSettings),
+    updateSettings: (patch) =>
+      ipcRenderer.invoke(IPC.meetingCallDetectorUpdateSettings, patch),
+    getState: () => ipcRenderer.invoke(IPC.meetingCallDetectorGetState),
+    getCapability: () =>
+      ipcRenderer.invoke(IPC.meetingCallDetectorGetCapability),
+    reportMeetingNoteContext: (context) =>
+      ipcRenderer.invoke(IPC.meetingCallDetectorReportContext, context),
+    startNow: (countdownId) =>
+      ipcRenderer.invoke(IPC.meetingCallDetectorStartNow, countdownId),
+    skipCurrentCall: (countdownId) =>
+      ipcRenderer.invoke(IPC.meetingCallDetectorSkipCurrentCall, countdownId),
+    subscribeState: (listener) => {
+      const handler = (
+        _event: unknown,
+        state: MeetingCallDetectorStateSnapshot,
+      ): void => listener(state);
+      ipcRenderer.on(IPC.meetingCallDetectorStateEvent, handler);
+      return () => {
+        ipcRenderer.off(IPC.meetingCallDetectorStateEvent, handler);
+      };
+    },
+    subscribeEvents: (listener) => {
+      const handler = (
+        _event: unknown,
+        event: MeetingCallDetectorEvent,
+      ): void => listener(event);
+      ipcRenderer.on(IPC.meetingCallDetectorEvent, handler);
+      return () => {
+        ipcRenderer.off(IPC.meetingCallDetectorEvent, handler);
+      };
+    },
+  },
 };
 
 contextBridge.exposeInMainWorld("lingerDesktop", api);

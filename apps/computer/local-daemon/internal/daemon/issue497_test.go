@@ -19,11 +19,11 @@ type issue497PiProfileLibrary struct {
 	model string
 }
 
-func (l *issue497PiProfileLibrary) ManagedPiDirFor(model string) string {
+func (l *issue497PiProfileLibrary) ResolvePiModel(model string) localmodels.PiModelBinding {
 	if model == l.model {
-		return l.piDir
+		return localmodels.PiModelBinding{Directory: l.piDir}
 	}
-	return ""
+	return localmodels.PiModelBinding{}
 }
 
 func TestApplyLocalModelPiProfileFourStepLoadSwitchUnloadRegression(t *testing.T) {

@@ -32,6 +32,7 @@ import {
   RemoteCodexProvider,
   type RemoteRuntimeDispatcher,
 } from "../../../src/agent/runner-gateway/remote-codex-provider.js";
+import { WaitingBackgroundWatchdog } from "../../../src/agent/executor/waiting-background-watchdog.js";
 import { RunnerOperationError } from "../../../src/agent/runner-gateway/runner-gateway.js";
 import { LocalComputerOfflineError } from "../../../src/agent/runner-gateway/local-computer-management.js";
 import type {
@@ -555,6 +556,521 @@ describe("RemoteCodexProvider", () => {
     );
     await expect(run.wait()).rejects.toThrow("Agent run failed");
     expect(base.runInputs).toHaveLength(0);
+    await provider.close();
+  });
+
+  it.each(["permission_review", "question"] as const)(
+    "aborts synchronously without submitting %s when acquiring the pause token exhausts the watchdog wall-clock cap",
+    async (requestKind) => {
+      let nowMs = 10_000;
+      const base = new ScriptedDispatcher();
+      const cancelledReasons: string[] = [];
+      const originalStart = base.startOperation.bind(base);
+      const dispatcher: RunnerOperationDispatcher = {
+        startOperation: async (target: RunnerOperationTarget) => {
+          const operation = await originalStart(target);
+          if (target.request.kind !== "run.start") return operation;
+          let rejectResult!: (error: unknown) => void;
+          const pendingResult = new Promise<OperationResult>((_res, rej) => {
+            rejectResult = rej;
+          });
+          pendingResult.catch(() => undefined);
+          return {
+            ...operation,
+            cancel: async (reason: string) => {
+              cancelledReasons.push(reason);
+              await operation.cancel(reason);
+              rejectResult(new ProviderRunInterruptedError(reason));
+            },
+            result: pendingResult,
+            events: (async function* () {
+              yield {
+                type: "run.started" as const,
+                turn_id: "turn-1",
+                session: { threadId: "thread-1" },
+              };
+              yield {
+                type: "run.background_waiting" as const,
+                observed_at_unix_ms: nowMs,
+                tools: [],
+              };
+              const interactionRequest: Record<string, string> =
+                requestKind === "permission_review"
+                  ? {
+                      request_id: "review-exhausted",
+                      kind: "permission_review",
+                      runtime: "codex",
+                      surface: "shell",
+                      tool: "Bash",
+                    }
+                  : {
+                      request_id: "question-exhausted",
+                      kind: "question",
+                      prompt: "Proceed?",
+                    };
+              yield {
+                type: "human_interaction.requested" as const,
+                request: interactionRequest,
+              };
+            })(),
+          };
+        },
+      };
+
+      const onPermissionReview = vi.fn();
+      const onHumanInteraction = vi.fn();
+      const waitChanges: Array<{ token: string; waiting: boolean }> = [];
+      let activeRun: Awaited<
+        ReturnType<RemoteCodexProvider["startRun"]>
+      > | null = null;
+      const watchdog = new WaitingBackgroundWatchdog({
+        idleTimeoutMs: 60_000,
+        humanApprovalWallClockCapMs: 1_000,
+        now: () => nowMs,
+        onTimeout: () => {
+          activeRun?.cancel("waiting_background_timeout");
+        },
+      });
+      // Exhaust the entire 1s cumulative pause cap before entering waiting_background.
+      watchdog.pauseForHumanApproval("prior-non-waiting-pause");
+      nowMs += 1_000;
+      watchdog.resumeFromHumanApproval("prior-non-waiting-pause");
+
+      const provider = new RemoteCodexProvider({
+        dispatcher,
+        runtime: { type: "codex" },
+        target: {
+          tenantId: "tenant-acme",
+          runnerId: "runner-local",
+          ...contextScope,
+          agentId: "agent-reviewer",
+          workspaceGrantId: "grant-repo",
+        },
+        onPermissionReview,
+        onHumanInteraction,
+        contextRunResources: contextRunResources(),
+      });
+
+      const session = await provider.createSession(sessionOptions());
+      const run = await provider.startRun(
+        session,
+        { type: "text", text: "work" },
+        {
+          runContext: {
+            executionRunRef: "run-exhausted",
+            sourceInboxIds: ["room:room-main"],
+          },
+          onHumanApprovalWaitChange: (change) => {
+            waitChanges.push(change);
+            if (change.waiting) {
+              watchdog.pauseForHumanApproval(change.token);
+            } else {
+              watchdog.resumeFromHumanApproval(change.token);
+            }
+          },
+        },
+      );
+      activeRun = run;
+
+      for await (const event of run.events) {
+        watchdog.observe(event);
+      }
+      await expect(run.wait()).rejects.toThrow();
+
+      expect(onPermissionReview).not.toHaveBeenCalled();
+      expect(onHumanInteraction).not.toHaveBeenCalled();
+      expect(base.runInputs).toHaveLength(0);
+      expect(cancelledReasons).toContain("waiting_background_timeout");
+      expect(watchdog.pausedForHumanApproval).toBe(false);
+      expect(waitChanges.filter((c) => c.waiting)).toHaveLength(1);
+      expect(waitChanges.filter((c) => !c.waiting)).toHaveLength(1);
+
+      watchdog.dispose();
+      await provider.close();
+    },
+  );
+
+  it("aborts in-flight permission review signal and suppresses run.respond when run cancels asynchronously", async () => {
+    const base = new ScriptedDispatcher();
+    const originalStart = base.startOperation.bind(base);
+    let releaseStream!: () => void;
+    const streamHold = new Promise<void>((resolve) => {
+      releaseStream = resolve;
+    });
+    const dispatcher: RunnerOperationDispatcher = {
+      startOperation: async (target: RunnerOperationTarget) => {
+        const operation = await originalStart(target);
+        if (target.request.kind !== "run.start") return operation;
+        let rejectResult!: (error: unknown) => void;
+        const pendingResult = new Promise<OperationResult>((_res, rej) => {
+          rejectResult = rej;
+        });
+        pendingResult.catch(() => undefined);
+        return {
+          ...operation,
+          cancel: async (reason: string) => {
+            await operation.cancel(reason);
+            releaseStream();
+            rejectResult(new ProviderRunInterruptedError(reason));
+          },
+          result: pendingResult,
+          events: (async function* () {
+            yield {
+              type: "run.started" as const,
+              turn_id: "turn-1",
+              session: { threadId: "thread-1" },
+            };
+            yield {
+              type: "human_interaction.requested" as const,
+              request: {
+                request_id: "review-async-cancel",
+                kind: "permission_review",
+                runtime: "codex",
+                surface: "shell",
+                tool: "Bash",
+              },
+            };
+            await streamHold;
+          })(),
+        };
+      },
+    };
+
+    let capturedSignal: AbortSignal | undefined;
+    let resolveReview!: () => void;
+    const reviewPending = new Promise<void>((resolve) => {
+      resolveReview = resolve;
+    });
+    const onPermissionReview = vi.fn(
+      async (_input: unknown, reviewSignal: AbortSignal) => {
+        capturedSignal = reviewSignal;
+        await reviewPending;
+        return {
+          decision: "needs_approval",
+          message: "late",
+          policy_version: "v",
+        };
+      },
+    );
+    const provider = new RemoteCodexProvider({
+      dispatcher,
+      runtime: { type: "codex" },
+      target: {
+        tenantId: "tenant-acme",
+        runnerId: "runner-local",
+        ...contextScope,
+        agentId: "agent-reviewer",
+        workspaceGrantId: "grant-repo",
+      },
+      onPermissionReview,
+      contextRunResources: contextRunResources(),
+    });
+    const session = await provider.createSession(sessionOptions());
+    const run = await provider.startRun(
+      session,
+      { type: "text", text: "work" },
+      {
+        runContext: {
+          executionRunRef: "run-async-cancel",
+          sourceInboxIds: ["room:room-main"],
+        },
+      },
+    );
+    const consuming = (async () => {
+      for await (const _event of run.events) void _event;
+    })();
+    await vi.waitFor(() => expect(onPermissionReview).toHaveBeenCalledTimes(1));
+    expect(capturedSignal?.aborted).toBe(false);
+
+    run.cancel("waiting_background_timeout");
+    expect(capturedSignal?.aborted).toBe(true);
+
+    resolveReview();
+    await consuming;
+    await expect(run.wait()).rejects.toThrow();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(base.runInputs).toHaveLength(0);
+    await provider.close();
+  });
+
+  it("propagates abort signal into respond and skips operation.input when run cancels while queued behind withContextView", async () => {
+    const base = new ScriptedDispatcher();
+    const originalStart = base.startOperation.bind(base);
+    let releaseStream!: () => void;
+    const streamHold = new Promise<void>((resolve) => {
+      releaseStream = resolve;
+    });
+    const dispatcher: RunnerOperationDispatcher = {
+      startOperation: async (target: RunnerOperationTarget) => {
+        const operation = await originalStart(target);
+        if (target.request.kind !== "run.start") return operation;
+        let rejectResult!: (error: unknown) => void;
+        const pendingResult = new Promise<OperationResult>((_res, rej) => {
+          rejectResult = rej;
+        });
+        pendingResult.catch(() => undefined);
+        return {
+          ...operation,
+          cancel: async (reason: string) => {
+            await operation.cancel(reason);
+            releaseStream();
+            rejectResult(new ProviderRunInterruptedError(reason));
+          },
+          result: pendingResult,
+          events: (async function* () {
+            yield {
+              type: "run.started" as const,
+              turn_id: "turn-1",
+              session: { threadId: "thread-1" },
+            };
+            yield {
+              type: "human_interaction.requested" as const,
+              request: {
+                request_id: "review-queued-cancel",
+                kind: "permission_review",
+                runtime: "codex",
+                surface: "shell",
+                tool: "Bash",
+              },
+            };
+            await streamHold;
+          })(),
+        };
+      },
+    };
+
+    const logger = {
+      log: vi.fn(),
+      child() {
+        return this;
+      },
+    };
+    const onPermissionReview = vi.fn(async () => ({
+      decision: "needs_approval",
+      message: "resolved before cancel",
+      policy_version: "v",
+    }));
+
+    // Simulate local-backend.ts withContextView queueing respond() behind an in-flight view refresh.
+    let blockNextWithContextView = false;
+    let enteredQueuedRespond!: () => void;
+    const respondQueued = new Promise<void>((resolve) => {
+      enteredQueuedRespond = resolve;
+    });
+    let releaseContextView!: () => void;
+    const contextViewBarrier = new Promise<void>((resolve) => {
+      releaseContextView = resolve;
+    });
+    let respondWithContextViewSignal: AbortSignal | undefined;
+
+    const provider = new RemoteCodexProvider({
+      dispatcher,
+      runtime: { type: "codex" },
+      target: {
+        tenantId: "tenant-acme",
+        runnerId: "runner-local",
+        ...contextScope,
+        agentId: "agent-reviewer",
+        workspaceGrantId: "grant-repo",
+      },
+      onPermissionReview,
+      logger,
+      contextRunResources: {
+        async resolve() {
+          return { mcp_servers: [] };
+        },
+        currentContextViewRef() {
+          return contextScope.contextViewRef;
+        },
+        withContextView: async <T>(
+          operation: () => Promise<T>,
+          viewSignal?: AbortSignal,
+        ): Promise<T> => {
+          if (!blockNextWithContextView) {
+            return await operation();
+          }
+          respondWithContextViewSignal = viewSignal;
+          enteredQueuedRespond();
+          await contextViewBarrier;
+          // Mirror local-backend.ts:557 (and verify #input guards even if operation ran).
+          viewSignal?.throwIfAborted();
+          return await operation();
+        },
+      },
+    });
+
+    const session = await provider.createSession(sessionOptions());
+    const run = await provider.startRun(
+      session,
+      { type: "text", text: "work" },
+      {
+        runContext: {
+          executionRunRef: "run-queued-cancel",
+          sourceInboxIds: ["room:room-main"],
+        },
+      },
+    );
+    // Start queueing subsequent withContextView calls (i.e. run.respond -> run.input).
+    blockNextWithContextView = true;
+
+    const consuming = (async () => {
+      for await (const _event of run.events) void _event;
+    })();
+    await respondQueued;
+    expect(onPermissionReview).toHaveBeenCalledTimes(1);
+    expect(respondWithContextViewSignal).toBeDefined();
+    expect(respondWithContextViewSignal?.aborted).toBe(false);
+
+    // Cancel while the resolved permission review's respond() is queued behind withContextView.
+    run.cancel("waiting_background_timeout");
+    expect(respondWithContextViewSignal?.aborted).toBe(true);
+
+    releaseContextView();
+    await consuming;
+    await expect(run.wait()).rejects.toThrow();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    expect(base.runInputs).toHaveLength(0);
+    expect(logger.log).not.toHaveBeenCalledWith(
+      "warn",
+      "permission_review.response_failed",
+      expect.anything(),
+    );
+    await provider.close();
+  });
+
+  it("rejects queued user steer with RunnerOperationInputError(definitely_not_applied, no_active_turn) when run cancels behind withContextView", async () => {
+    const base = new ScriptedDispatcher();
+    const originalStart = base.startOperation.bind(base);
+    let releaseStream!: () => void;
+    const streamHold = new Promise<void>((resolve) => {
+      releaseStream = resolve;
+    });
+    const dispatcher: RunnerOperationDispatcher = {
+      startOperation: async (target: RunnerOperationTarget) => {
+        const operation = await originalStart(target);
+        if (target.request.kind !== "run.start") return operation;
+        let rejectResult!: (error: unknown) => void;
+        const pendingResult = new Promise<OperationResult>((_res, rej) => {
+          rejectResult = rej;
+        });
+        pendingResult.catch(() => undefined);
+        return {
+          ...operation,
+          cancel: async (reason: string) => {
+            await operation.cancel(reason);
+            releaseStream();
+            rejectResult(new ProviderRunInterruptedError(reason));
+          },
+          result: pendingResult,
+          events: (async function* () {
+            yield {
+              type: "run.started" as const,
+              turn_id: "turn-1",
+              session: { threadId: "thread-1" },
+            };
+            await streamHold;
+          })(),
+        };
+      },
+    };
+
+    let blockNextWithContextView = false;
+    let enteredQueuedSteer!: () => void;
+    const steerQueued = new Promise<void>((resolve) => {
+      enteredQueuedSteer = resolve;
+    });
+    let releaseContextView!: () => void;
+    const contextViewBarrier = new Promise<void>((resolve) => {
+      releaseContextView = resolve;
+    });
+    let steerWithContextViewSignal: AbortSignal | undefined;
+
+    const provider = new RemoteCodexProvider({
+      dispatcher,
+      runtime: { type: "codex" },
+      target: {
+        tenantId: "tenant-acme",
+        runnerId: "runner-local",
+        ...contextScope,
+        agentId: "agent-reviewer",
+        workspaceGrantId: "grant-repo",
+      },
+      contextRunResources: {
+        async resolve() {
+          return { mcp_servers: [] };
+        },
+        currentContextViewRef() {
+          return contextScope.contextViewRef;
+        },
+        withContextView: async <T>(
+          operation: () => Promise<T>,
+          viewSignal?: AbortSignal,
+        ): Promise<T> => {
+          if (!blockNextWithContextView) {
+            return await operation();
+          }
+          steerWithContextViewSignal = viewSignal;
+          enteredQueuedSteer();
+          await contextViewBarrier;
+          // Mirror local-backend.ts:557 throwing the raw abort reason before operation runs.
+          viewSignal?.throwIfAborted();
+          return await operation();
+        },
+      },
+    });
+
+    const session = await provider.createSession(sessionOptions());
+    const run = await provider.startRun(
+      session,
+      { type: "text", text: "work" },
+      {
+        runContext: {
+          executionRunRef: "run-queued-steer-cancel",
+          sourceInboxIds: ["room:room-main"],
+        },
+      },
+    );
+    blockNextWithContextView = true;
+
+    const loopSignal = new AbortController().signal;
+    const steering = provider.steer(run, {
+      input: { type: "text", text: "queued user follow-up" },
+      signal: loopSignal,
+    });
+    await steerQueued;
+    expect(steerWithContextViewSignal?.aborted).toBe(false);
+
+    // Watchdog cancels the run while steer() waits behind a context-view refresh.
+    run.cancel("waiting_background_timeout");
+    expect(steerWithContextViewSignal?.aborted).toBe(true);
+    releaseContextView();
+
+    const steerError = await steering.catch((error: unknown) => error);
+    expect(steerError).toBeInstanceOf(RunnerOperationInputError);
+    expect(steerError).toMatchObject({
+      effect: "definitely_not_applied",
+      reason: "no_active_turn",
+    });
+    expect(base.runInputs).toHaveLength(0);
+
+    // Direct steer after cancellation (even when withContextView runs deliver() without throwing)
+    // must also reject with definitely_not_applied / no_active_turn and zero operation.input calls.
+    blockNextWithContextView = false;
+    const directError = await provider
+      .steer(run, {
+        input: { type: "text", text: "post-cancel user follow-up" },
+        signal: loopSignal,
+      })
+      .catch((error: unknown) => error);
+    expect(directError).toBeInstanceOf(RunnerOperationInputError);
+    expect(directError).toMatchObject({
+      effect: "definitely_not_applied",
+      reason: "no_active_turn",
+    });
+    expect(base.runInputs).toHaveLength(0);
+
+    await expect(run.wait()).rejects.toThrow();
     await provider.close();
   });
 

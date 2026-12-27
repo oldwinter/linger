@@ -412,8 +412,7 @@ test("choosing local models makes them the model source", async () => {
     "pi",
     expect.objectContaining({
       home: f.home,
-      skipHarnessWhenBundledPiMatches: true,
-      managedHarness: true,
+      source: "local",
     }),
     expect.anything(),
   );
@@ -461,7 +460,12 @@ test("a restart of local models keeps the model source the person switched to", 
   expect(applyNativeSource).not.toHaveBeenCalled();
 });
 
-async function saveModelSource(home: string, mode: string, runtime: string) {
+async function saveModelSource(
+  home: string,
+  mode: string,
+  runtime: string,
+  remoteKit = false,
+) {
   const state = path.join(home, "runtime", "localmodels", "state");
   await privateDirectory(state);
   await atomicPrivate(
@@ -471,6 +475,7 @@ async function saveModelSource(home: string, mode: string, runtime: string) {
       mode,
       runtime,
       runtime_model: "model",
+      remote_kit: remoteKit,
       model_label: null,
       gateway_url: "http://127.0.0.1:18480",
       environment: {},
@@ -557,7 +562,7 @@ test.each(["codex", "local-models"] as const)(
   },
 );
 
-test.each(["byok", "subscription"] as const)(
+test.each(["byok", "subscription", "remote Kit"] as const)(
   "upgrading an instance whose model source was switched to %s leaves local models stopped",
   async (mode) => {
     const f = await fixture();
@@ -574,7 +579,9 @@ test.each(["byok", "subscription"] as const)(
       signal: new AbortController().signal,
       onEvent: () => {},
     });
-    await saveModelSource(f.home, mode, "claude");
+    if (mode === "remote Kit")
+      await saveModelSource(f.home, "local", "pi", true);
+    else await saveModelSource(f.home, mode, "claude");
     vi.mocked(prepareFoundationServices).mockClear();
     vi.mocked(prepareModelGateway).mockClear();
     vi.mocked(prepareLocalModels).mockClear();
@@ -607,7 +614,7 @@ test.each(["byok", "subscription"] as const)(
       expect(restoreByokSource).not.toHaveBeenCalled();
       expect(prepareModelGateway).toHaveBeenCalledWith(
         expect.anything(),
-        "claude",
+        mode === "remote Kit" ? "local-models" : "claude",
         expect.anything(),
       );
     }
@@ -6907,7 +6914,7 @@ test("restoredLocal with legacy non-Pi runtime always prepares pi", async () => 
   expect(result.code).toBe(0);
   expect(prepareRuntime).toHaveBeenCalledWith(
     "pi",
-    expect.objectContaining({ managedHarness: true }),
+    expect.objectContaining({ source: "local" }),
     expect.anything(),
   );
 });
