@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { runCli } from "./cli.js";
+import { estimateTokens } from "./output-budget.js";
 import { writeCliConfig } from "./test-support/cli-config.js";
 import { requestUrlText } from "./test-support/fetch-text.js";
 
@@ -219,6 +220,74 @@ describe("teamhub events tail", () => {
     expect(textRes.lines[0]).toContain("message.created");
     expect(textRes.lines[0]).toContain("room=room_one");
     expect(textRes.lines[0]).toContain('"Hello world"');
+  });
+
+  it("bounds events tail NDJSON lines with --max-tokens without corrupting IDs or dropping required schema fields (#2741)", async () => {
+    const cjkExcerpt =
+      "\u8fd9\u662f\u4e00\u6761\u5f88\u957f\u7684\u4e2d\u6587\u6d88\u606f\u6458\u8981\uff0c\u7528\u4e8e\u9a8c\u8bc1\u4e8b\u4ef6\u6d41\u9884\u7b97\u622a\u65ad\u3002".repeat(
+        4,
+      );
+    const sample = [
+      JSON.stringify({
+        seq: 1,
+        type: "message.created",
+        occurred_at: "2026-12-27T06:00:01Z",
+        room_id: "room_abc123456789",
+        actor_id: "actor_1234567890abcdef",
+        resource_id: "msg_1234567890abcdef",
+        excerpt: cjkExcerpt,
+      }),
+    ];
+    const f = createEventsFixture(async () => ndjsonResponse(sample));
+
+    const res64 = await f.run(["events", "tail", "--max-tokens", "64"]);
+    expect(res64.code).toBe(0);
+    expect(res64.stderr).toBe("");
+    expect(res64.lines).toHaveLength(1);
+    expect(estimateTokens(res64.lines[0]!)).toBeLessThanOrEqual(64);
+    const parsed64 = JSON.parse(res64.lines[0]!) as Record<string, unknown> & {
+      _budget: {
+        truncated: boolean;
+        max_tokens: number;
+        estimated_tokens: number;
+        omitted_items: number;
+      };
+    };
+    expect(parsed64.seq).toBe(1);
+    expect(parsed64.type).toBe("message.created");
+    expect(parsed64.occurred_at).toBe("2026-12-27T06:00:01Z");
+    expect(parsed64.actor_id).toBeUndefined();
+    expect(parsed64.resource_id).toBeUndefined();
+    expect(parsed64._budget.truncated).toBe(true);
+    expect(parsed64._budget.max_tokens).toBe(64);
+    expect(parsed64._budget.omitted_items).toBeGreaterThan(0);
+    expect(parsed64._budget.estimated_tokens).toBe(
+      estimateTokens(res64.lines[0]!),
+    );
+    expect(parsed64._budget.estimated_tokens).toBeLessThanOrEqual(64);
+
+    const res96 = await f.run(["events", "tail", "--max-tokens", "96"]);
+    expect(res96.code).toBe(0);
+    expect(res96.stderr).toBe("");
+    expect(res96.lines).toHaveLength(1);
+    expect(estimateTokens(res96.lines[0]!)).toBeLessThanOrEqual(96);
+    const parsed96 = JSON.parse(res96.lines[0]!) as Record<string, unknown> & {
+      _budget: {
+        truncated: boolean;
+        max_tokens: number;
+        estimated_tokens: number;
+      };
+    };
+    expect(parsed96.seq).toBe(1);
+    expect(parsed96.type).toBe("message.created");
+    expect(parsed96.occurred_at).toBe("2026-12-27T06:00:01Z");
+    expect(parsed96.room_id).toBe("room_abc123456789");
+    expect(parsed96.actor_id).toBe("actor_1234567890abcdef");
+    expect(parsed96.resource_id).toBe("msg_1234567890abcdef");
+    expect(typeof parsed96.excerpt).toBe("string");
+    expect((parsed96.excerpt as string).endsWith("...")).toBe(true);
+    expect(parsed96._budget.truncated).toBe(true);
+    expect(parsed96._budget.estimated_tokens).toBeLessThanOrEqual(96);
   });
 
   it("exits cleanly with code 0 when --until-idle elapses even while heartbeats arrive", async () => {

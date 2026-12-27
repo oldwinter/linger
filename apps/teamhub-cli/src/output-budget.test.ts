@@ -7,6 +7,7 @@ import {
   applyMaxTokens,
   BUDGET_NARROWING_HINT,
   compactJsonValue,
+  estimateJsonTokens,
   estimateTokens,
   formatJsonWithBudget,
   parseFieldsFlag,
@@ -444,6 +445,316 @@ describe("output budget flags (--fields, --compact, --max-tokens)", () => {
       expect(res.code).toBe(0);
       expect(res.stdout).toContain('for "--compact"');
       expect(() => JSON.parse(res.stdout)).toThrow();
+    });
+
+    it("protects identifiers and core event schema fields while prioritizing free-text truncation (#2741)", () => {
+      const cjkExcerpt =
+        "\u8fd9\u662f\u4e00\u6761\u5f88\u957f\u7684\u4e2d\u6587\u6d88\u606f\u6458\u8981\uff0c\u7528\u4e8e\u6d4b\u8bd5\u8f93\u51fa\u9884\u7b97\u622a\u65ad\u884c\u4e3a\u3002".repeat(
+          6,
+        );
+      const eventPayload = {
+        seq: 1,
+        type: "message.created",
+        occurred_at: "2026-12-27T06:00:01Z",
+        room_id: "room_abc123456789",
+        actor_id: "actor_1234567890abcdef",
+        resource_id: "msg_1234567890abcdef",
+        excerpt: cjkExcerpt,
+      };
+
+      // Realistic budgets preserve every identifier and core field intact while truncating only excerpt.
+      for (const budget of [96, 128]) {
+        const out = applyMaxTokens(eventPayload, budget);
+        const parsed = JSON.parse(out.serialized) as Record<string, unknown> & {
+          _budget: {
+            truncated: boolean;
+            max_tokens: number;
+            estimated_tokens: number;
+            omitted_items: number;
+          };
+        };
+        expect(parsed.seq, `budget=${budget}`).toBe(1);
+        expect(parsed.type, `budget=${budget}`).toBe("message.created");
+        expect(parsed.occurred_at, `budget=${budget}`).toBe(
+          "2026-12-27T06:00:01Z",
+        );
+        expect(parsed.room_id, `budget=${budget}`).toBe("room_abc123456789");
+        expect(parsed.actor_id, `budget=${budget}`).toBe(
+          "actor_1234567890abcdef",
+        );
+        expect(parsed.resource_id, `budget=${budget}`).toBe(
+          "msg_1234567890abcdef",
+        );
+        expect(typeof parsed.excerpt, `budget=${budget}`).toBe("string");
+        expect(
+          (parsed.excerpt as string).endsWith("..."),
+          `budget=${budget}`,
+        ).toBe(true);
+        expect(parsed._budget.truncated).toBe(true);
+        expect(parsed._budget.estimated_tokens).toBe(
+          estimateTokens(out.serialized),
+        );
+        expect(parsed._budget.estimated_tokens).toBeLessThanOrEqual(budget);
+      }
+
+      // Tight 64-token floor preserves required envelope fields, never corrupts IDs, and reports dropped fields.
+      const tightOut = applyMaxTokens(eventPayload, 64);
+      const tightParsed = JSON.parse(tightOut.serialized) as Record<
+        string,
+        unknown
+      > & {
+        _budget: {
+          truncated: boolean;
+          max_tokens: number;
+          estimated_tokens: number;
+          omitted_items: number;
+        };
+      };
+      expect(tightParsed.seq).toBe(1);
+      expect(tightParsed.type).toBe("message.created");
+      expect(tightParsed.occurred_at).toBe("2026-12-27T06:00:01Z");
+      expect(tightParsed.actor_id).toBeUndefined();
+      expect(tightParsed.resource_id).toBeUndefined();
+      expect(tightParsed.room_id).toBeUndefined();
+      expect(tightParsed.excerpt).toBeUndefined();
+      expect(tightParsed._budget.truncated).toBe(true);
+      expect(tightParsed._budget.omitted_items).toBe(4);
+      expect(tightParsed._budget.estimated_tokens).toBe(
+        estimateTokens(tightOut.serialized),
+      );
+      expect(tightParsed._budget.estimated_tokens).toBeLessThanOrEqual(64);
+
+      // Intermediate budgets shed fields in strict priority order without corrupting any ID.
+      const midOut = applyMaxTokens(eventPayload, 72);
+      const midParsed = JSON.parse(midOut.serialized) as Record<
+        string,
+        unknown
+      > & {
+        _budget: { estimated_tokens: number; omitted_items: number };
+      };
+      expect(midParsed.seq).toBe(1);
+      expect(midParsed.type).toBe("message.created");
+      expect(midParsed.occurred_at).toBe("2026-12-27T06:00:01Z");
+      expect(midParsed.room_id).toBe("room_abc123456789");
+      expect(midParsed.actor_id).toBeUndefined();
+      expect(midParsed.resource_id).toBeUndefined();
+      expect(midParsed._budget.omitted_items).toBe(3);
+      expect(midParsed._budget.estimated_tokens).toBeLessThanOrEqual(72);
+
+      // An oversized ID is dropped in Pass 4 rather than emitted as a corrupted prefix.
+      const giantIdOut = applyMaxTokens(
+        {
+          seq: 7,
+          type: "message.created",
+          actor_id: `actor_${"x".repeat(400)}`,
+        },
+        64,
+      );
+      const giantIdParsed = JSON.parse(giantIdOut.serialized) as Record<
+        string,
+        unknown
+      > & {
+        _budget: { estimated_tokens: number; omitted_items: number };
+      };
+      expect(giantIdParsed.seq).toBe(7);
+      expect(giantIdParsed.type).toBe("message.created");
+      expect(giantIdParsed.actor_id).toBeUndefined();
+      expect(giantIdParsed._budget.omitted_items).toBe(1);
+      expect(giantIdParsed._budget.estimated_tokens).toBeLessThanOrEqual(64);
+
+      // Free-text fields truncate before non-protected metadata like title or protected *_ids arrays.
+      const prioritizedOut = applyMaxTokens(
+        {
+          id: "doc_1",
+          title: "Quarterly Architecture Review",
+          room_ids: ["room_1234567890abcdef"],
+          excerpt: "Long body content ".repeat(40),
+        },
+        96,
+      );
+      const prioritizedParsed = JSON.parse(prioritizedOut.serialized) as {
+        id: string;
+        title: string;
+        room_ids: string[];
+        excerpt: string;
+        _budget: { estimated_tokens: number };
+      };
+      expect(prioritizedParsed.id).toBe("doc_1");
+      expect(prioritizedParsed.title).toBe("Quarterly Architecture Review");
+      expect(prioritizedParsed.room_ids).toEqual(["room_1234567890abcdef"]);
+      expect(prioritizedParsed.excerpt.length).toBeLessThan(
+        "Long body content ".repeat(40).length,
+      );
+      expect(prioritizedParsed._budget.estimated_tokens).toBeLessThanOrEqual(
+        96,
+      );
+
+      // Protected *_ids arrays trim whole elements in Pass 1/3 and never corrupt individual IDs.
+      const protectedArrayOut = applyMaxTokens(
+        {
+          id: "doc_2",
+          room_ids: [
+            "room_1234567890abcdef1234567890",
+            "room_fedcba09876543210987654321",
+          ],
+          excerpt: "Long body content ".repeat(40),
+        },
+        64,
+      );
+      const protectedArrayParsed = JSON.parse(protectedArrayOut.serialized) as {
+        room_ids?: string[];
+        _budget: { estimated_tokens: number };
+      };
+      for (const roomId of protectedArrayParsed.room_ids ?? []) {
+        expect(roomId).toBe("room_1234567890abcdef1234567890");
+      }
+      expect(protectedArrayParsed._budget.estimated_tokens).toBeLessThanOrEqual(
+        64,
+      );
+    });
+
+    it("never mutates or counts detached nested arrays in _budget.omitted_items (#2741)", () => {
+      const compactNested = {
+        items: Array.from({ length: 10 }, () => ({
+          id: "x",
+          tags: ["a", "b", "c", "d", "e"],
+        })),
+      };
+      const compactOut = applyMaxTokens(compactNested, 64);
+      const compactParsed = JSON.parse(compactOut.serialized) as {
+        items: Array<{ id: string; tags: string[] }>;
+        _budget: {
+          truncated: boolean;
+          estimated_tokens: number;
+          omitted_items: number;
+        };
+      };
+      expect(compactParsed.items).toHaveLength(1);
+      expect(compactParsed._budget.omitted_items).toBe(9);
+      expect(compactParsed._budget.estimated_tokens).toBeLessThanOrEqual(64);
+      expect(compactNested.items).toHaveLength(10);
+      expect(compactNested.items.every((item) => item.tags.length === 5)).toBe(
+        true,
+      );
+
+      // When 1 surviving item still exceeds 64 tokens, only the surviving item's tags are trimmed (9 + 4 = 13, never 49).
+      const bulkyNested = {
+        items: Array.from({ length: 10 }, (_, idx) => ({
+          id: `item_${idx}`,
+          description: "D".repeat(120),
+          tags: ["a", "b", "c", "d", "e"],
+        })),
+      };
+      const bulkyOut = applyMaxTokens(bulkyNested, 64);
+      const bulkyParsed = JSON.parse(bulkyOut.serialized) as {
+        items: Array<{ id: string; tags: string[] }>;
+        _budget: {
+          truncated: boolean;
+          estimated_tokens: number;
+          omitted_items: number;
+        };
+      };
+      expect(bulkyParsed.items).toHaveLength(1);
+      expect(bulkyParsed.items[0]?.id).toBe("item_0");
+      expect(bulkyParsed.items[0]?.tags).toEqual(["a"]);
+      expect(bulkyParsed._budget.omitted_items).toBe(13);
+      expect(bulkyParsed._budget.estimated_tokens).toBeLessThanOrEqual(64);
+      expect(bulkyNested.items).toHaveLength(10);
+      expect(bulkyNested.items.every((item) => item.tags.length === 5)).toBe(
+        true,
+      );
+
+      // Sibling oversized text also triggers tags trimming on surviving item only (9 + 4 = 13, never 49).
+      const siblingNested = {
+        items: Array.from({ length: 10 }, () => ({
+          id: "x",
+          tags: ["a", "b", "c", "d", "e"],
+        })),
+        extra: "Z".repeat(200),
+      };
+      const siblingOut = applyMaxTokens(siblingNested, 64);
+      const siblingParsed = JSON.parse(siblingOut.serialized) as {
+        _budget: { estimated_tokens: number; omitted_items: number };
+      };
+      expect(siblingParsed._budget.omitted_items).toBe(13);
+      expect(siblingParsed._budget.estimated_tokens).toBeLessThanOrEqual(64);
+
+      // Multi-level nesting (groups -> items -> tags) counts only reachable pops (4 + 4 + 4 = 12).
+      const deepNested = {
+        groups: Array.from({ length: 5 }, (_, g) => ({
+          id: `g_${g}`,
+          items: Array.from({ length: 5 }, (_, i) => ({
+            id: `i_${i}`,
+            tags: ["a", "b", "c", "d", "e"],
+          })),
+        })),
+        extra: "Y".repeat(200),
+      };
+      const deepOut = applyMaxTokens(deepNested, 64);
+      const deepParsed = JSON.parse(deepOut.serialized) as {
+        _budget: { estimated_tokens: number; omitted_items: number };
+      };
+      expect(deepParsed._budget.omitted_items).toBe(12);
+      expect(deepParsed._budget.estimated_tokens).toBeLessThanOrEqual(64);
+
+      // Pass 3 emptying an outer 1-element array detaches its child 1-element array without double-counting it.
+      const pass3Nested = {
+        items: Array.from({ length: 10 }, () => ({
+          id: "x",
+          tags: ["a", "b", "c", "d", "e"],
+        })),
+        room_id: "room_1234567890abcdef1234567890",
+        actor_id: "actor_1234567890abcdef1234567890",
+        resource_id: "res_1234567890abcdef1234567890",
+      };
+      const pass3Out = applyMaxTokens(pass3Nested, 64);
+      const pass3Parsed = JSON.parse(pass3Out.serialized) as {
+        _budget: { estimated_tokens: number; omitted_items: number };
+      };
+      // 9 (items 10->1) + 4 (items[0].tags 5->1) + 1 (Pass 3 items 1->0) + dropped IDs (at most 3) <= 17; never inflated by detached children.
+      expect(pass3Parsed._budget.omitted_items).toBeLessThanOrEqual(17);
+      expect(pass3Parsed._budget.estimated_tokens).toBeLessThanOrEqual(64);
+    });
+
+    it("handles undefined and non-JSON-serializable values safely without throwing TypeError (#2741)", () => {
+      const direct = applyMaxTokens(undefined, 64);
+      expect(direct).toEqual({ value: null, serialized: "null" });
+      expect(JSON.parse(direct.serialized)).toBeNull();
+      expect(estimateTokens(direct.serialized)).toBeLessThanOrEqual(64);
+
+      expect(formatJsonWithBudget(undefined, { maxTokens: 64 })).toBe("null");
+      expect(formatJsonWithBudget(undefined, { compact: true })).toBe("null");
+      expect(
+        formatJsonWithBudget(undefined, {
+          fields: parseFieldsFlag("id"),
+          compact: true,
+          maxTokens: 64,
+        }),
+      ).toBe("null");
+      expect(formatJsonWithBudget(undefined)).toBe("null");
+      expect(estimateJsonTokens(undefined)).toBe(1);
+      expect(projectFields(undefined, parseFieldsFlag("id"))).toBeUndefined();
+      expect(compactJsonValue(undefined)).toBeUndefined();
+
+      // Objects containing undefined properties must not crash Pass 4 byte-length sorting.
+      const withUndefProp = applyMaxTokens(
+        {
+          id: "doc_undef",
+          missing: undefined,
+          extra_a: "A".repeat(200),
+          extra_b: "B".repeat(200),
+          room_id: "room_1234567890abcdef",
+          actor_id: "actor_1234567890abcdef",
+        },
+        64,
+      );
+      const parsedUndef = JSON.parse(withUndefProp.serialized) as {
+        id: string;
+        _budget: { truncated: boolean; estimated_tokens: number };
+      };
+      expect(parsedUndef.id).toBe("doc_undef");
+      expect(parsedUndef._budget.truncated).toBe(true);
+      expect(parsedUndef._budget.estimated_tokens).toBeLessThanOrEqual(64);
     });
   });
 });
