@@ -2468,4 +2468,293 @@ describe("AboutSettingsPage", () => {
       resolveCheck2();
     });
   });
+
+  it("prevents a late rejection from a superseded download cancel from clearing a newer cross-component cancel marker", async () => {
+    const info = sampleAboutInfo();
+    const listeners = new Set<(next: DesktopUpdateState) => void>();
+    const pushState = (next: DesktopUpdateState) => {
+      for (const cb of [...listeners]) cb(next);
+    };
+
+    let downloadCalls = 0;
+    let resolveDownload1!: () => void;
+    let resolveDownload2!: () => void;
+    const download = vi.fn(() => {
+      downloadCalls += 1;
+      if (downloadCalls === 1) {
+        return new Promise<void>((resolve) => {
+          resolveDownload1 = resolve;
+        });
+      }
+      return new Promise<void>((resolve) => {
+        resolveDownload2 = resolve;
+      });
+    });
+
+    let cancelCalls = 0;
+    let rejectCancelA!: (error: Error) => void;
+    let resolveCancelB!: () => void;
+    const cancelDownload = vi.fn(() => {
+      cancelCalls += 1;
+      if (cancelCalls === 1) {
+        return new Promise<void>((_resolve, reject) => {
+          rejectCancelA = reject;
+        });
+      }
+      return new Promise<void>((resolve) => {
+        resolveCancelB = resolve;
+      });
+    });
+
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      version: "0.3.12",
+      platform: "darwin",
+      about: {
+        getInfo: vi.fn(async () => info),
+        revealPath: vi.fn(async () => undefined),
+        openExternal: vi.fn(async () => undefined),
+        restartApp: vi.fn(async () => undefined),
+      },
+      update: {
+        getState: vi.fn(async () => ({
+          kind: "failed" as const,
+          phase: "download" as const,
+          errorKind: "network" as const,
+          version: "0.4.0",
+          error: "Connection reset",
+        })),
+        getInfo: vi.fn(async () => ({
+          shellVersion: "0.3.12",
+          appVersion: "0.3.12",
+          channel: "stable",
+        })),
+        onState: (cb: (next: DesktopUpdateState) => void) => {
+          listeners.add(cb);
+          return () => {
+            listeners.delete(cb);
+          };
+        },
+        check: vi.fn(async () => undefined),
+        download,
+        cancelDownload,
+        install: vi.fn(async () => undefined),
+        setPreferences: vi.fn(async () => info),
+      },
+    };
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const runtime = createTestTeamHubRuntime();
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <ExperimentalFeaturesProvider accountId="test">
+            <MemoryRouter>
+              <DesktopUpdateEntry />
+              <AboutSettingsPage />
+            </MemoryRouter>
+          </ExperimentalFeaturesProvider>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    await screen.findByTestId("about-hero-actions");
+
+    // 1. Open sheet and start Download A (download 1 hangs -> holds sheetActionInFlightRef).
+    act(() => {
+      window.dispatchEvent(
+        new CustomEvent(DESKTOP_UPDATE_PANEL_OPEN_EVENT, {
+          cancelable: true,
+          detail: { mode: "sheet" },
+        }),
+      );
+    });
+    const dialog1 = await screen.findByRole("dialog", {
+      name: "LingerX 0.4.0",
+    });
+    fireEvent.click(
+      within(dialog1).getByRole("button", { name: "Retry Download" }),
+    );
+    expect(download).toHaveBeenCalledTimes(1);
+
+    // State enters downloading for v0.4.0; user clicks Cancel Download in AboutSettingsPage (Cancel A, gen 1, hangs).
+    act(() => {
+      pushState({ kind: "downloading", version: "0.4.0", scope: "shell" });
+    });
+    const aboutCancelA = within(
+      screen.getByTestId("about-hero-actions"),
+    ).getByRole("button", { name: "Cancel download" });
+    fireEvent.click(aboutCancelA);
+    expect(cancelDownload).toHaveBeenCalledTimes(1);
+
+    // 2. Download A returns to idle, then a new Download B starts via the sheet and enters downloading.
+    act(() => {
+      pushState({ kind: "idle" });
+      pushState({
+        kind: "failed",
+        phase: "download",
+        errorKind: "network",
+        version: "0.4.1",
+        error: "Connection reset again",
+      });
+    });
+    const dialog2 = await screen.findByRole("dialog", {
+      name: "LingerX 0.4.1",
+    });
+    fireEvent.click(
+      within(dialog2).getByRole("button", { name: "Retry Download" }),
+    );
+    expect(download).toHaveBeenCalledTimes(2);
+
+    act(() => {
+      pushState({ kind: "downloading", version: "0.4.1", scope: "shell" });
+    });
+
+    // User clicks Cancel Download in AboutSettingsPage for Download B (Cancel B, gen 2, hangs).
+    const aboutCancelB = within(
+      screen.getByTestId("about-hero-actions"),
+    ).getByRole("button", { name: "Cancel download" });
+    fireEvent.click(aboutCancelB);
+    expect(cancelDownload).toHaveBeenCalledTimes(2);
+
+    // 3. Stale Cancel A rejects late -> MUST NOT clear Cancel B's cross-component marker!
+    await act(async () => {
+      rejectCancelA(new Error("Stale cancel A failed"));
+    });
+
+    // 4. Download B transitions to idle while download 2 still hangs -> BOTH Sheet and About MUST unlock cleanly!
+    act(() => {
+      pushState({ kind: "idle" });
+    });
+
+    // About page Check button is enabled cleanly.
+    const aboutCheckBtn = within(
+      screen.getByTestId("about-hero-actions"),
+    ).getByRole("button", { name: "Check for updates" });
+    expect(aboutCheckBtn).toBeEnabled();
+
+    // Sheet action lock is also released cleanly: if another failed download arrives, Retry Download is enabled & fires!
+    act(() => {
+      pushState({
+        kind: "failed",
+        phase: "download",
+        errorKind: "network",
+        version: "0.4.2",
+        error: "Connection reset third time",
+      });
+    });
+    const dialog3 = await screen.findByRole("dialog", {
+      name: "LingerX 0.4.2",
+    });
+    const retryBtn3 = within(dialog3).getByRole("button", {
+      name: "Retry Download",
+    });
+    expect(retryBtn3).toBeEnabled();
+    fireEvent.click(retryBtn3);
+    expect(download).toHaveBeenCalledTimes(3);
+
+    await act(async () => {
+      resolveCancelB();
+      resolveDownload1();
+      resolveDownload2();
+    });
+  });
+
+  it("rejects trailing-slash or query-string URL mismatches and mismatched effective updateFeedUrl when no env override is active", async () => {
+    const info = sampleAboutInfo({
+      updateFeedUrl: "https://github.com/oldwinter/linger/releases",
+      defaultUpdateFeedUrl: "https://github.com/oldwinter/linger/releases",
+      updateFeedFromEnv: false,
+    });
+    let nextResponse: DesktopAboutInfo = info;
+    const setPreferences = vi.fn(async () => nextResponse);
+
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      version: "0.3.12",
+      platform: "darwin",
+      about: {
+        getInfo: vi.fn(async () => info),
+        revealPath: vi.fn(async () => undefined),
+        openExternal: vi.fn(async () => undefined),
+        restartApp: vi.fn(async () => undefined),
+      },
+      update: {
+        getState: vi.fn(async () => ({ kind: "idle" as const })),
+        onState: () => () => undefined,
+        check: vi.fn(async () => undefined),
+        install: vi.fn(async () => undefined),
+        setPreferences,
+      },
+    };
+
+    renderAboutPage();
+    await screen.findByText("v0.3.12");
+    fireEvent.click(screen.getByText("Technical & update diagnostics"));
+
+    const mirrorInput = screen.getByLabelText("GitHub download mirror");
+    const mirrorForm = mirrorInput.closest("form")!;
+
+    // (a) Mirror URL differing only by trailing slash or query string -> MUST fail validation.
+    for (const [submitted, returned] of [
+      ["https://mirror.example/a", "https://mirror.example/a/"],
+      ["https://mirror.example", "https://mirror.example/"],
+      ["https://mirror.example/a?a=1", "https://mirror.example/a?a=2"],
+    ] as const) {
+      nextResponse = sampleAboutInfo({ updateMirrorUrl: returned });
+      fireEvent.change(mirrorInput, { target: { value: submitted } });
+      fireEvent.submit(mirrorForm);
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        "Could not save update preferences. Check the input and try again.",
+      );
+      expect(screen.queryByText("Update preferences saved.")).toBeNull();
+    }
+
+    const feedInput = screen.getByLabelText("Custom update feed URL");
+    const feedForm = feedInput.closest("form")!;
+
+    // (b) Custom feed URL differing only by query or trailing slash -> MUST fail validation.
+    nextResponse = sampleAboutInfo({
+      customUpdateFeedUrl: "https://custom.example/releases/",
+      updateFeedUrl: "https://custom.example/releases/",
+      updateFeedFromEnv: false,
+    });
+    fireEvent.change(feedInput, {
+      target: { value: "https://custom.example/releases" },
+    });
+    fireEvent.submit(feedForm);
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Could not save update preferences. Check the input and try again.",
+    );
+    expect(screen.queryByText("Update preferences saved.")).toBeNull();
+
+    // (c) Non-env-overridden response where customUpdateFeedUrl matches patch but effective updateFeedUrl stayed on default -> MUST fail validation.
+    nextResponse = sampleAboutInfo({
+      customUpdateFeedUrl: "https://custom.example/releases",
+      updateFeedUrl: "https://github.com/oldwinter/linger/releases",
+      defaultUpdateFeedUrl: "https://github.com/oldwinter/linger/releases",
+      updateFeedFromEnv: false,
+    });
+    fireEvent.change(feedInput, {
+      target: { value: "https://custom.example/releases" },
+    });
+    fireEvent.submit(feedForm);
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Could not save update preferences. Check the input and try again.",
+    );
+    expect(screen.queryByText("Update preferences saved.")).toBeNull();
+
+    // (d) Env-overridden response allows effective updateFeedUrl to keep the env URL while customUpdateFeedUrl matches patch.
+    nextResponse = sampleAboutInfo({
+      customUpdateFeedUrl: "https://custom.example/releases",
+      updateFeedUrl: "https://env-override.example/releases",
+      defaultUpdateFeedUrl: "https://github.com/oldwinter/linger/releases",
+      updateFeedFromEnv: true,
+    });
+    fireEvent.change(feedInput, {
+      target: { value: "https://custom.example/releases" },
+    });
+    fireEvent.submit(feedForm);
+    expect(await screen.findByText("Update preferences saved.")).toBeVisible();
+  });
 });

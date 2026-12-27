@@ -280,6 +280,7 @@ export function mergeDesktopUpdateState({
 export async function checkDesktopUpdates({
   updater,
   bundleUpdater,
+  shouldContinue,
 }: {
   readonly updater: {
     check(): Promise<void>;
@@ -288,16 +289,20 @@ export async function checkDesktopUpdates({
     shouldManageUpdates?(): Promise<boolean> | boolean;
     check(): Promise<void>;
   };
+  readonly shouldContinue?: () => boolean;
 }): Promise<void> {
+  if (shouldContinue && !shouldContinue()) return;
   if (bundleUpdater) {
     const managed = bundleUpdater.shouldManageUpdates
       ? await bundleUpdater.shouldManageUpdates()
       : false;
+    if (shouldContinue && !shouldContinue()) return;
     if (managed) {
       await bundleUpdater.check();
       return;
     }
   }
+  if (shouldContinue && !shouldContinue()) return;
   await updater.check();
 }
 

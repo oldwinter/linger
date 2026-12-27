@@ -927,15 +927,32 @@ async function verifyMacAppStructure(
   }
 }
 
+async function cancelStreamBounded(
+  target: { cancel(reason?: unknown): Promise<unknown> } | null | undefined,
+  timeoutMs: number,
+  reason?: unknown,
+): Promise<void> {
+  if (!target) return;
+  let cancelPromise: Promise<unknown> | undefined;
+  try {
+    cancelPromise =
+      reason !== undefined ? target.cancel(reason) : target.cancel();
+  } catch {
+    return;
+  }
+  await settleWithinTimeout(cancelPromise, timeoutMs);
+}
+
 async function readBoundedResponseBytes(
   response: Response,
   maxBytes: number,
   label: string,
   signal?: AbortSignal,
+  streamCancelTimeoutMs = DEFAULT_STREAM_CANCEL_TIMEOUT_MS,
 ): Promise<Buffer> {
   const declared = Number(response.headers.get("content-length") ?? "");
   if (Number.isFinite(declared) && declared > maxBytes) {
-    await response.body?.cancel().catch(() => undefined);
+    await cancelStreamBounded(response.body, streamCancelTimeoutMs);
     throw new UpdateError(`${label} exceeds maximum allowed size`);
   }
   if (!response.body) {
@@ -946,23 +963,57 @@ async function readBoundedResponseBytes(
     return buffer;
   }
   const reader = response.body.getReader();
+  let cancelPromise: Promise<unknown> | undefined;
+  let completed = false;
+  let cancelInitiated = false;
+  const onAbort = (): void => {
+    cancelInitiated = true;
+    try {
+      cancelPromise = reader.cancel(signal?.reason).catch(() => undefined);
+    } catch {
+      cancelPromise = undefined;
+    }
+  };
+  signal?.addEventListener("abort", onAbort, { once: true });
   const chunks: Uint8Array[] = [];
   let total = 0;
   try {
     for (;;) {
       signal?.throwIfAborted();
       const { done, value } = await reader.read();
-      if (done) break;
+      if (done) {
+        if (!signal?.aborted) {
+          completed = true;
+        }
+        break;
+      }
       if (!value) continue;
       total += value.byteLength;
       if (total > maxBytes) {
-        await reader.cancel().catch(() => undefined);
+        cancelInitiated = true;
+        await cancelStreamBounded(reader, streamCancelTimeoutMs);
         throw new UpdateError(`${label} exceeds maximum allowed size`);
       }
       chunks.push(value);
     }
   } finally {
-    reader.releaseLock();
+    signal?.removeEventListener("abort", onAbort);
+    if (!completed) {
+      if (cancelPromise) {
+        await settleWithinTimeout(cancelPromise, streamCancelTimeoutMs);
+      } else if (!cancelInitiated) {
+        await cancelStreamBounded(
+          reader,
+          streamCancelTimeoutMs,
+          signal?.reason,
+        );
+      }
+    }
+    try {
+      reader.releaseLock();
+    } catch {
+      // Ignore lock release errors if a wedged stream failed to settle cancel.
+    }
   }
   return Buffer.concat(chunks, total);
 }
@@ -3790,6 +3841,8 @@ export class UpdaterModule implements Module {
     };
     if (signal?.aborted) throw abortReasonToError(signal);
     signal?.addEventListener("abort", forwardAbort, { once: true });
+    const streamCancelTimeoutMs =
+      this.#options.streamCancelTimeoutMs ?? DEFAULT_STREAM_CANCEL_TIMEOUT_MS;
     try {
       const response = await this.#fetchResponse(url, {
         signal: reqAbort.signal,
@@ -3797,11 +3850,11 @@ export class UpdaterModule implements Module {
           reqAbort.abort(new DownloadTimeoutError(`${url.pathname} timed out`)),
       });
       if (response.status === 404) {
-        await response.body?.cancel().catch(() => undefined);
+        await cancelStreamBounded(response.body, streamCancelTimeoutMs);
         return undefined;
       }
       if (!response.ok) {
-        await response.body?.cancel().catch(() => undefined);
+        await cancelStreamBounded(response.body, streamCancelTimeoutMs);
         throw new UpdateFetchError(
           `${url.pathname} returned ${response.status}`,
           {
@@ -3816,6 +3869,7 @@ export class UpdaterModule implements Module {
         maxBytes,
         url.pathname,
         reqAbort.signal,
+        streamCancelTimeoutMs,
       );
     } finally {
       signal?.removeEventListener("abort", forwardAbort);

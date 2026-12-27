@@ -989,16 +989,10 @@ export class ReleaseOrchestratorModule implements Module {
     const force = options?.force === true;
     const userInitiated = options?.userInitiated === true;
     let appliedVersion: string | undefined;
-    let appliedSourceEpoch: number | undefined;
     let applySucceeded = false;
-    const run = this.#applyStagedInternal(
-      force,
-      userInitiated,
-      (version, sourceEpoch) => {
-        appliedVersion = version;
-        appliedSourceEpoch = sourceEpoch;
-      },
-    )
+    const run = this.#applyStagedInternal(force, userInitiated, (version) => {
+      appliedVersion = version;
+    })
       .then((succeeded) => {
         applySucceeded = succeeded;
         return succeeded;
@@ -1010,8 +1004,7 @@ export class ReleaseOrchestratorModule implements Module {
         const suppressedSameApply =
           applySucceeded &&
           deferred !== undefined &&
-          deferred.version === appliedVersion &&
-          deferred.sourceEpoch === appliedSourceEpoch;
+          deferred.version === appliedVersion;
         if (
           deferred &&
           !this.#shuttingDown &&
@@ -1019,7 +1012,7 @@ export class ReleaseOrchestratorModule implements Module {
           !suppressedSameApply &&
           !this.#rollbackNotice?.manualRecoveryRequired
         ) {
-          void this.onBundleStaged(deferred.version).catch((err) => {
+          void this.#promoteDeferredStagedVersion(deferred).catch((err) => {
             this.#ctx?.log.warn("release_orchestrator.deferred_stage_failed", {
               appVersion: deferred.version,
               error: err instanceof Error ? err.message : String(err),
@@ -1031,28 +1024,63 @@ export class ReleaseOrchestratorModule implements Module {
     return run;
   }
 
+  async #promoteDeferredStagedVersion(deferred: {
+    readonly version: string;
+    readonly sourceEpoch: number;
+  }): Promise<void> {
+    const ctx = this.#ctx;
+    if (
+      !ctx ||
+      this.#shuttingDown ||
+      deferred.sourceEpoch !== this.#sourceEpoch ||
+      this.#rollbackNotice?.manualRecoveryRequired
+    ) {
+      return;
+    }
+    const store = ctx.get<BundleStoreModule>("BundleStore");
+    const [denylisted, current] = await Promise.all([
+      store.isDenylisted(deferred.version),
+      store.readCurrent(),
+    ]);
+    if (
+      this.#shuttingDown ||
+      deferred.sourceEpoch !== this.#sourceEpoch ||
+      this.#rollbackNotice?.manualRecoveryRequired ||
+      denylisted ||
+      current?.appVersion === deferred.version
+    ) {
+      return;
+    }
+    await this.onBundleStaged(deferred.version);
+  }
+
   async #applyStagedInternal(
     force: boolean,
     userInitiated: boolean,
-    onVersionResolved?: (version: string, sourceEpoch: number) => void,
+    onVersionResolved?: (version: string) => void,
   ): Promise<boolean> {
     const sourceEpoch = this.#sourceEpoch;
     if (this.#recoveryPromise) await this.#recoveryPromise;
     if (this.#activeRollback) await this.#activeRollback;
     if (this.#stagingPromise) await this.#stagingPromise;
     if (this.#shuttingDown || sourceEpoch !== this.#sourceEpoch) return false;
-    if (this.#hooks.isLocalMode && !(await this.#hooks.isLocalMode())) {
-      this.#stagedVersion = undefined;
-      this.#deferredStagedVersion = undefined;
-      if (this.#state.kind === "ready" || this.#state.kind === "waiting") {
-        this.#setState({ kind: "idle" });
+    if (this.#hooks.isLocalMode) {
+      const localMode = await this.#hooks.isLocalMode();
+      if (this.#shuttingDown || sourceEpoch !== this.#sourceEpoch) {
+        return false;
       }
-      return false;
+      if (!localMode) {
+        this.#stagedVersion = undefined;
+        this.#deferredStagedVersion = undefined;
+        if (this.#state.kind === "ready" || this.#state.kind === "waiting") {
+          this.#setState({ kind: "idle" });
+        }
+        return false;
+      }
     }
-    if (this.#shuttingDown || sourceEpoch !== this.#sourceEpoch) return false;
     const version = this.#stagedVersion;
     if (!version) return false;
-    onVersionResolved?.(version, sourceEpoch);
+    onVersionResolved?.(version);
     return this.#applyVersion(version, force, userInitiated, sourceEpoch);
   }
 

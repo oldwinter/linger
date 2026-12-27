@@ -581,6 +581,32 @@ describe("update-state merging", () => {
     expect(shellCheck).toHaveBeenCalledOnce();
   });
 
+  it("aborts checkDesktopUpdates across async shouldManageUpdates when shouldContinue turns false", async () => {
+    const shellCheck = vi.fn(async () => {});
+    const bundleCheck = vi.fn(async () => {});
+    let releaseManage!: (managed: boolean) => void;
+    let current = true;
+
+    const pending = checkDesktopUpdates({
+      updater: { check: shellCheck },
+      bundleUpdater: {
+        shouldManageUpdates: () =>
+          new Promise<boolean>((resolve) => {
+            releaseManage = resolve;
+          }),
+        check: bundleCheck,
+      },
+      shouldContinue: () => current,
+    });
+
+    current = false;
+    releaseManage(true);
+    await pending;
+
+    expect(bundleCheck).not.toHaveBeenCalled();
+    expect(shellCheck).not.toHaveBeenCalled();
+  });
+
   it("bridges bundle staged state without flashing transient idle while orchestrator reads the release descriptor", () => {
     // Orchestrator is wired but still reading the staged descriptor from disk:
     // keep `checking` so manual checks never flash "up to date" and Install

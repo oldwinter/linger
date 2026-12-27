@@ -1010,8 +1010,17 @@ export class DesktopIpcModule implements Module {
       return true;
     };
 
-    const computeMergedUpdateState = (localMode: boolean): DesktopUpdateState =>
-      mergeDesktopUpdateState({
+    let stopped = false;
+    let pushUpdateSeq = 0;
+    let sourceChangeSeq = 0;
+    let sourceRecheckFailure:
+      | Extract<DesktopUpdateState, { kind: "failed" }>
+      | undefined;
+
+    const computeMergedUpdateState = (
+      localMode: boolean,
+    ): DesktopUpdateState => {
+      const merged = mergeDesktopUpdateState({
         shellState: shellUpdateView(
           updater.state(),
           updater.downloadProgress?.(),
@@ -1023,6 +1032,43 @@ export class DesktopIpcModule implements Module {
           : undefined,
         hasCustomV2Feed: Boolean(configuredUpdateFeedUrl(ctx.config.get())),
       });
+      if (
+        sourceRecheckFailure &&
+        (merged.kind === "idle" || merged.kind === "checking")
+      ) {
+        return sourceRecheckFailure;
+      }
+      return merged;
+    };
+
+    const triggerSourceChangeRecheck = (
+      seq: number,
+      localMode: boolean,
+    ): void => {
+      const isCurrent = (): boolean => !stopped && seq === sourceChangeSeq;
+      if (!isCurrent()) return;
+      void checkDesktopUpdates({
+        updater,
+        ...(localMode ? { bundleUpdater } : {}),
+        shouldContinue: isCurrent,
+      }).catch((error) => {
+        if (!isCurrent()) return;
+        const sanitized = sanitizeErrorForRenderer(error);
+        ctx.log.warn("ipc.update_source_recheck_failed", {
+          error: sanitized,
+        });
+        const current = computeMergedUpdateState(localMode);
+        if (current.kind === "failed") return;
+        const failure: Extract<DesktopUpdateState, { kind: "failed" }> = {
+          kind: "failed",
+          phase: "check",
+          error: sanitized,
+        };
+        sourceRecheckFailure = failure;
+        pushUpdateSeq += 1;
+        sendToWindow(IPC.updateStateEvent, failure);
+      });
+    };
 
     const mergedUpdateState = async (): Promise<DesktopUpdateState> => {
       if (!orchestrator && !bundleUpdater) {
@@ -1236,6 +1282,7 @@ export class DesktopIpcModule implements Module {
 
     handle(IPC.updateState, () => mergedUpdateState());
     handle(IPC.updateInstall, async () => {
+      sourceRecheckFailure = undefined;
       const localMode = Boolean(await resolveLocalMode());
       await installDesktopUpdate({
         updater,
@@ -1244,6 +1291,7 @@ export class DesktopIpcModule implements Module {
       });
     });
     handle(IPC.updateInstallNow, async () => {
+      sourceRecheckFailure = undefined;
       const localMode = Boolean(await resolveLocalMode());
       await installDesktopUpdate({
         updater,
@@ -1256,6 +1304,7 @@ export class DesktopIpcModule implements Module {
       cancelWaitingDesktopUpdate({ updater, orchestrator });
     });
     handle(IPC.updateCancelDownload, async () => {
+      sourceRecheckFailure = undefined;
       await cancelDownloadingDesktopUpdate({ updater });
     });
     handle(IPC.updateOpenDownloadPage, async () => {
@@ -1266,6 +1315,7 @@ export class DesktopIpcModule implements Module {
       });
     });
     handle(IPC.updateDownload, async () => {
+      sourceRecheckFailure = undefined;
       const shellState = updater.state();
       const shellWantsDownload =
         (shellState.kind === "available" && shellState.downloadPending) ||
@@ -1297,6 +1347,7 @@ export class DesktopIpcModule implements Module {
       });
     });
     handle(IPC.updateCheck, async () => {
+      sourceRecheckFailure = undefined;
       const localMode = Boolean(await resolveLocalMode());
       await checkDesktopUpdates({
         updater,
@@ -1307,7 +1358,6 @@ export class DesktopIpcModule implements Module {
       }
     });
     handle(IPC.updateInfo, () => versionInfo());
-    let sourceChangeSeq = 0;
     handle(IPC.updateSetChannel, async (channel) => {
       const parsed = channelInput.parse(channel);
       const previous = ctx.config.get().updateChannel ?? "stable";
@@ -1316,6 +1366,7 @@ export class DesktopIpcModule implements Module {
         ctx.bus.emit("update.channel_changed", parsed);
       }
       const seq = ++sourceChangeSeq;
+      sourceRecheckFailure = undefined;
       resetPendingDesktopUpdates({
         updater,
         bundleUpdater,
@@ -1325,12 +1376,7 @@ export class DesktopIpcModule implements Module {
       });
       this.#optionalPacks?.invalidateManifest();
       const localMode = Boolean(await resolveLocalMode());
-      if (seq === sourceChangeSeq) {
-        void checkDesktopUpdates({
-          updater,
-          ...(localMode ? { bundleUpdater } : {}),
-        }).catch(() => undefined);
-      }
+      triggerSourceChangeRecheck(seq, localMode);
       return versionInfo();
     });
     handle(IPC.updateSetPreferences, async (patch) => {
@@ -1362,6 +1408,7 @@ export class DesktopIpcModule implements Module {
       let changeSeq: number | undefined;
       if (sourceChanged) {
         changeSeq = ++sourceChangeSeq;
+        sourceRecheckFailure = undefined;
         resetPendingDesktopUpdates({
           updater,
           bundleUpdater,
@@ -1386,14 +1433,9 @@ export class DesktopIpcModule implements Module {
         );
         sendToWindow(IPC.settingsEvent, settings());
       }
-      if (sourceChanged) {
+      if (sourceChanged && changeSeq !== undefined) {
         const localMode = Boolean(await resolveLocalMode());
-        if (changeSeq === sourceChangeSeq) {
-          void checkDesktopUpdates({
-            updater,
-            ...(localMode ? { bundleUpdater } : {}),
-          }).catch(() => undefined);
-        }
+        triggerSourceChangeRecheck(changeSeq, localMode);
       }
       return aboutInfo();
     });
@@ -2004,8 +2046,6 @@ export class DesktopIpcModule implements Module {
         }),
       );
     }
-    let stopped = false;
-    let pushUpdateSeq = 0;
     const push = (): void => {
       sendToWindow(IPC.computerStatusEvent, status());
     };
@@ -2037,6 +2077,10 @@ export class DesktopIpcModule implements Module {
           });
         });
     };
+    const pushUpdateClearingSourceFailure = (): void => {
+      sourceRecheckFailure = undefined;
+      pushUpdate();
+    };
     const pushSettings = (): void => {
       sendToWindow(IPC.settingsEvent, settings());
     };
@@ -2056,7 +2100,7 @@ export class DesktopIpcModule implements Module {
       }),
       ctx.bus.on("computer.renamed", pushSettings),
       ctx.bus.on("computer.changed", push),
-      ctx.bus.on("update.changed", pushUpdate),
+      ctx.bus.on("update.changed", pushUpdateClearingSourceFailure),
       ctx.bus.on("update.progress", pushUpdate),
       ctx.bus.on("update.open_panel", (payload) => {
         const contents = windows.webContents();
@@ -2076,8 +2120,8 @@ export class DesktopIpcModule implements Module {
         readyUpdatePanelContents = null;
         pendingUpdateOpenPanel = null;
       },
-      ctx.bus.on("bundle.update_changed", pushUpdate),
-      ctx.bus.on("server.changed", pushUpdate),
+      ctx.bus.on("bundle.update_changed", pushUpdateClearingSourceFailure),
+      ctx.bus.on("server.changed", pushUpdateClearingSourceFailure),
       offDeferredUpgrade,
       ctx.bus.on("pocket-note.updated", (payload) =>
         sendToWindow(IPC.pocketNoteUpdated, payload),

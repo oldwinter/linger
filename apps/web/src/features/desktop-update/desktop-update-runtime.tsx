@@ -37,9 +37,10 @@ import { useTranslation } from "@/i18n/use-translation";
 
 import type { DesktopUpdateOrbKind } from "./desktop-update-orb";
 import {
-  notifyDesktopUpdateDownloadCanceled,
+  beginDesktopUpdateDownloadCancel,
   registerDesktopUpdatePanelOpener,
   registerDesktopWhatsNewOpener,
+  settleDesktopUpdateDownloadCancel,
   subscribeDesktopUpdateDownloadCanceled,
 } from "./desktop-update-panel-trigger";
 import { desktopUpdateMessages as m } from "./desktop-update.messages";
@@ -375,6 +376,7 @@ export function DesktopUpdateRuntime() {
   const consumePendingSeqRef = useRef(0);
   const cancelDownloadSeqRef = useRef(0);
   const canceledSheetActionSeqRef = useRef<number | null>(null);
+  const canceledSheetActionGenRef = useRef<number | null>(null);
   const openPanelRequestHandlerRef = useRef<
     (payload?: DesktopUpdateOpenPanelPayload | null) => void
   >(() => undefined);
@@ -654,6 +656,7 @@ export function DesktopUpdateRuntime() {
         sheetActionInFlightRef.current = false;
         downloadCanceledDuringActionRef.current = false;
         canceledSheetActionSeqRef.current = null;
+        canceledSheetActionGenRef.current = null;
         setSheetActionBusy(false);
       }
       stateRef.current = next;
@@ -759,12 +762,17 @@ export function DesktopUpdateRuntime() {
       if (event.phase === "started") {
         if (sheetActionInFlightRef.current) {
           canceledSheetActionSeqRef.current = sheetActionSeqRef.current;
+          canceledSheetActionGenRef.current = event.gen;
         }
+        return;
+      }
+      if (canceledSheetActionGenRef.current !== event.gen) {
         return;
       }
       if (event.phase === "failed") {
         if (!downloadCanceledDuringActionRef.current) {
           canceledSheetActionSeqRef.current = null;
+          canceledSheetActionGenRef.current = null;
         }
         return;
       }
@@ -780,6 +788,7 @@ export function DesktopUpdateRuntime() {
           sheetActionInFlightRef.current = false;
           downloadCanceledDuringActionRef.current = false;
           canceledSheetActionSeqRef.current = null;
+          canceledSheetActionGenRef.current = null;
           if (runtimeMountedRef.current) {
             setSheetActionBusy(false);
           }
@@ -1111,6 +1120,7 @@ export function DesktopUpdateRuntime() {
       const actionSeq = ++sheetActionSeqRef.current;
       downloadCanceledDuringActionRef.current = false;
       canceledSheetActionSeqRef.current = null;
+      canceledSheetActionGenRef.current = null;
       sheetActionInFlightRef.current = true;
       setSheetActionBusy(true);
       setSheetActionError(null);
@@ -1139,6 +1149,7 @@ export function DesktopUpdateRuntime() {
           downloadCanceledDuringActionRef.current = false;
           if (canceledSheetActionSeqRef.current === actionSeq) {
             canceledSheetActionSeqRef.current = null;
+            canceledSheetActionGenRef.current = null;
           }
           if (runtimeMountedRef.current) {
             setSheetActionBusy(false);
@@ -1223,21 +1234,21 @@ export function DesktopUpdateRuntime() {
             const activeActionSeq = sheetActionInFlightRef.current
               ? sheetActionSeqRef.current
               : null;
+            const cancelGen = beginDesktopUpdateDownloadCancel("sheet");
             canceledSheetActionSeqRef.current = activeActionSeq;
+            canceledSheetActionGenRef.current =
+              activeActionSeq !== null ? cancelGen : null;
             cancelDownloadInFlightRef.current = true;
             setCancelDownloadBusy(true);
             setSheetActionError(null);
-            notifyDesktopUpdateDownloadCanceled({
-              phase: "started",
-              source: "sheet",
-            });
             void api.cancelDownload!()
               .then(() => {
-                notifyDesktopUpdateDownloadCanceled({
-                  phase: "succeeded",
-                  source: "sheet",
-                });
                 if (cancelDownloadSeqRef.current !== cancelSeq) return;
+                settleDesktopUpdateDownloadCancel(
+                  cancelGen,
+                  "succeeded",
+                  "sheet",
+                );
                 if (
                   downloadEpochRef.current === currentDownloadEpoch &&
                   stateRef.current?.kind === "downloading"
@@ -1260,6 +1271,7 @@ export function DesktopUpdateRuntime() {
                     sheetActionInFlightRef.current = false;
                     downloadCanceledDuringActionRef.current = false;
                     canceledSheetActionSeqRef.current = null;
+                    canceledSheetActionGenRef.current = null;
                     if (runtimeMountedRef.current) {
                       setSheetActionBusy(false);
                     }
@@ -1269,11 +1281,15 @@ export function DesktopUpdateRuntime() {
                 }
               })
               .catch(() => {
-                notifyDesktopUpdateDownloadCanceled({
-                  phase: "failed",
-                  source: "sheet",
-                });
                 if (cancelDownloadSeqRef.current !== cancelSeq) return;
+                settleDesktopUpdateDownloadCancel(cancelGen, "failed", "sheet");
+                if (
+                  canceledSheetActionGenRef.current === cancelGen &&
+                  !downloadCanceledDuringActionRef.current
+                ) {
+                  canceledSheetActionSeqRef.current = null;
+                  canceledSheetActionGenRef.current = null;
+                }
                 if (
                   runtimeMountedRef.current &&
                   sheetGenerationRef.current === actionGen &&

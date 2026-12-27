@@ -4066,4 +4066,289 @@ describe("ReleaseOrchestratorModule & HealthWatchdogModule", () => {
       await host.stop("quit");
     }
   });
+
+  it("does not re-stage a deferred same-version release that failed healthcheck and was denylisted", async () => {
+    const home = await makeTempDir("linger-orch-deferred-denylist-");
+    const store = new BundleStoreModule({ home, target: "darwin-arm64" });
+    const watchdog = new HealthWatchdogModule();
+    const bus = new EventBus();
+
+    let enterHealthProbe!: () => void;
+    const waitHealthProbe = new Promise<void>((resolve) => {
+      enterHealthProbe = resolve;
+    });
+    let releaseHealthProbe!: (healthy: boolean) => void;
+    const healthProbeGate = new Promise<boolean>((resolve) => {
+      releaseHealthProbe = resolve;
+    });
+
+    const restartServices = vi.fn(async () => {});
+    const orch = new ReleaseOrchestratorModule({
+      activeOperations: () => 0,
+      completePauseMs: 0,
+      rollbackPauseMs: 0,
+      healthGateTimeoutMs: 50,
+      healthGateIntervalMs: 10,
+      restartServices,
+      buildHealthProbes: (release) => [
+        {
+          name: "backend",
+          check: async () => {
+            if (release?.appVersion === "2.0.0") {
+              enterHealthProbe();
+              return await healthProbeGate;
+            }
+            return true;
+          },
+        },
+      ],
+    });
+    const host = new ModuleHost(
+      [
+        {
+          name: "Config",
+          dependsOn: [],
+          start: async () => {},
+          stop: async () => {},
+        },
+        store,
+        watchdog,
+        orch,
+      ],
+      {
+        config: new ConfigStore(path.join(home, "config.json"), {
+          autoInstallUpdatesWhenIdle: false,
+        }),
+        log: noopLog,
+        bus,
+      },
+    );
+    await host.start();
+    try {
+      await store.writeReleaseDescriptor(
+        makeRelease("1.0.0", { backend: "1" }),
+      );
+      await store.beginPending({
+        appVersion: "1.0.0",
+        releaseFile: "releases/1.0.0/release.json",
+        updatedAt: new Date().toISOString(),
+      });
+      await store.commitPending();
+
+      await store.writeReleaseDescriptor(
+        makeRelease("2.0.0", { backend: "2" }),
+      );
+      await orch.onBundleStaged("2.0.0");
+      const applying = orch.applyStaged({ userInitiated: true });
+      await waitHealthProbe;
+      expect(orch.state()).toMatchObject({
+        kind: "applying",
+        version: "2.0.0",
+      });
+
+      // Source switch + same-version staging from Source B while 2.0.0 is applying.
+      orch.resetPendingUpdates();
+      await orch.onBundleStaged("2.0.0");
+
+      // Applying 2.0.0 fails healthcheck -> rolls back to 1.0.0 and denylists 2.0.0.
+      releaseHealthProbe(false);
+      expect(await applying).toBe(false);
+      expect(await store.isDenylisted("2.0.0")).toBe(true);
+      expect((await store.readCurrent())?.appVersion).toBe("1.0.0");
+
+      // Allow any async deferred promotion microtasks/IO to settle.
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      await orch.waitForStaging();
+
+      // Denylisted 2.0.0 MUST NOT re-enter ready/waiting.
+      expect(orch.state().kind).toBe("rolled_back");
+    } finally {
+      await host.stop("quit");
+    }
+  });
+
+  it("does not redundantly re-stage a deferred same-version release that just applied successfully", async () => {
+    const home = await makeTempDir("linger-orch-deferred-already-active-");
+    const store = new BundleStoreModule({ home, target: "darwin-arm64" });
+    const watchdog = new HealthWatchdogModule();
+    const bus = new EventBus();
+
+    let enterRestart!: () => void;
+    const waitRestart = new Promise<void>((resolve) => {
+      enterRestart = resolve;
+    });
+    let releaseRestart!: () => void;
+    const restartGate = new Promise<void>((resolve) => {
+      releaseRestart = resolve;
+    });
+
+    const restartServices = vi.fn(async () => {
+      enterRestart();
+      await restartGate;
+    });
+    const orch = new ReleaseOrchestratorModule({
+      activeOperations: () => 0,
+      completePauseMs: 0,
+      rollbackPauseMs: 0,
+      restartServices,
+      buildHealthProbes: () => [{ name: "backend", check: async () => true }],
+    });
+    const host = new ModuleHost(
+      [
+        {
+          name: "Config",
+          dependsOn: [],
+          start: async () => {},
+          stop: async () => {},
+        },
+        store,
+        watchdog,
+        orch,
+      ],
+      {
+        config: new ConfigStore(path.join(home, "config.json"), {
+          autoInstallUpdatesWhenIdle: false,
+        }),
+        log: noopLog,
+        bus,
+      },
+    );
+    await host.start();
+    try {
+      await store.writeReleaseDescriptor(
+        makeRelease("1.0.0", { backend: "1" }),
+      );
+      await store.beginPending({
+        appVersion: "1.0.0",
+        releaseFile: "releases/1.0.0/release.json",
+        updatedAt: new Date().toISOString(),
+      });
+      await store.commitPending();
+
+      await store.writeReleaseDescriptor(
+        makeRelease("2.0.0", { backend: "2" }),
+      );
+      await orch.onBundleStaged("2.0.0");
+      const applying = orch.applyStaged({ userInitiated: true });
+      await waitRestart;
+      expect(orch.state()).toMatchObject({
+        kind: "applying",
+        version: "2.0.0",
+      });
+
+      // Source switch + same-version staging from Source B while 2.0.0 is applying.
+      orch.resetPendingUpdates();
+      await orch.onBundleStaged("2.0.0");
+
+      // Applying 2.0.0 succeeds and becomes the active release.
+      releaseRestart();
+      expect(await applying).toBe(true);
+      expect((await store.readCurrent())?.appVersion).toBe("2.0.0");
+
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      await orch.waitForStaging();
+
+      // Already-active 2.0.0 MUST NOT be redundantly re-staged into ready/waiting.
+      expect(orch.state()).toEqual({ kind: "idle" });
+    } finally {
+      await host.stop("quit");
+    }
+  });
+
+  it("preserves deferred new-source staged version when stale isLocalMode resolves false after sourceEpoch increments", async () => {
+    const home = await makeTempDir("linger-orch-stale-localmode-");
+    const store = new BundleStoreModule({ home, target: "darwin-arm64" });
+    const watchdog = new HealthWatchdogModule();
+    const bus = new EventBus();
+
+    let pauseApplyLocalMode = false;
+    let enteredApplyLocalMode!: () => void;
+    const waitApplyLocalMode = new Promise<void>((resolve) => {
+      enteredApplyLocalMode = resolve;
+    });
+    let resolveStaleLocalMode!: (local: boolean) => void;
+    const staleLocalModeGate = new Promise<boolean>((resolve) => {
+      resolveStaleLocalMode = resolve;
+    });
+    const isLocalMode = vi.fn(async () => {
+      if (pauseApplyLocalMode) {
+        pauseApplyLocalMode = false;
+        enteredApplyLocalMode();
+        return await staleLocalModeGate;
+      }
+      return true;
+    });
+
+    const restartServices = vi.fn(async () => {});
+    const orch = new ReleaseOrchestratorModule({
+      activeOperations: () => 0,
+      isLocalMode,
+      completePauseMs: 0,
+      rollbackPauseMs: 0,
+      restartServices,
+      buildHealthProbes: () => [{ name: "backend", check: async () => true }],
+    });
+    const host = new ModuleHost(
+      [
+        {
+          name: "Config",
+          dependsOn: [],
+          start: async () => {},
+          stop: async () => {},
+        },
+        store,
+        watchdog,
+        orch,
+      ],
+      {
+        config: new ConfigStore(path.join(home, "config.json"), {
+          autoInstallUpdatesWhenIdle: false,
+        }),
+        log: noopLog,
+        bus,
+      },
+    );
+    await host.start();
+    try {
+      await store.writeReleaseDescriptor(
+        makeRelease("1.0.0", { backend: "1" }),
+      );
+      await store.beginPending({
+        appVersion: "1.0.0",
+        releaseFile: "releases/1.0.0/release.json",
+        updatedAt: new Date().toISOString(),
+      });
+      await store.commitPending();
+
+      // 1. Source A stages 2.0.0 and starts applyStaged(), pausing inside isLocalMode().
+      await store.writeReleaseDescriptor(
+        makeRelease("2.0.0", { backend: "2" }),
+      );
+      await orch.onBundleStaged("2.0.0");
+      expect(orch.state()).toMatchObject({ kind: "ready", version: "2.0.0" });
+
+      pauseApplyLocalMode = true;
+      const staleApply = orch.applyStaged({ userInitiated: true });
+      await waitApplyLocalMode;
+
+      // 2. Source switches (sourceEpoch increments) and new source stages 2.1.0 into #deferredStagedVersion.
+      orch.resetPendingUpdates();
+      expect(orch.state()).toEqual({ kind: "idle" });
+      await store.writeReleaseDescriptor(
+        makeRelease("2.1.0", { backend: "3" }),
+      );
+      await orch.onBundleStaged("2.1.0");
+
+      // 3. Stale isLocalMode() from old apply resolves false -> MUST NOT wipe deferred 2.1.0!
+      resolveStaleLocalMode(false);
+      expect(await staleApply).toBe(false);
+
+      await vi.waitFor(() => {
+        expect(orch.state()).toMatchObject({ kind: "ready", version: "2.1.0" });
+      });
+      expect(restartServices).not.toHaveBeenCalled();
+    } finally {
+      await host.stop("quit");
+    }
+  });
 });

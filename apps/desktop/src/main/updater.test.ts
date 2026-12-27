@@ -4,6 +4,7 @@ import { EventEmitter } from "node:events";
 import {
   chmodSync,
   closeSync,
+  constants as fsConstants,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -8838,12 +8839,23 @@ describe("UpdaterModule persisted staged recovery & quit-time apply (WHI-1900)",
       firstChunkWritten = resolve;
     });
     let observedPartPath = "";
+    let observedFirstWriteFlags: number | string | undefined;
+    let observedSecondPartPath = "";
+    let observedSecondWriteFlags: number | string | undefined;
+    let removedPartPath = "";
     let partWriteOpens = 0;
+    const expectedWriteOpenFlags =
+      fsConstants.O_WRONLY |
+      fsConstants.O_CREAT |
+      fsConstants.O_EXCL |
+      (process.platform === "win32" ? 0 : (fsConstants.O_NOFOLLOW ?? 0));
     const rmSpy = vi
       .spyOn(fsPromises, "rm")
       .mockImplementation(async (target, opts) => {
         const result = await realRm(target, opts);
-        if (String(target).endsWith(".part")) {
+        const targetStr = String(target);
+        if (targetStr.endsWith(".part")) {
+          removedPartPath = targetStr;
           timeline.push("attempt1:part-removed");
         }
         return result;
@@ -8858,12 +8870,13 @@ describe("UpdaterModule persisted staged recovery & quit-time apply (WHI-1900)",
         const targetStr = String(target);
         const isWriteOpen =
           typeof flags === "number"
-            ? flags !== 0
-            : typeof flags === "string" && flags !== "r";
+            ? (flags & (fsConstants.O_WRONLY | fsConstants.O_RDWR)) !== 0
+            : typeof flags === "string" && /[wa+]/.test(flags);
         if (targetStr.endsWith(".part") && isWriteOpen) {
           partWriteOpens += 1;
           if (partWriteOpens === 1) {
             observedPartPath = targetStr;
+            observedFirstWriteFlags = flags;
             timeline.push("attempt1:part-open");
             const origWrite = handle.write.bind(handle);
             const origClose = handle.close.bind(handle);
@@ -8881,6 +8894,8 @@ describe("UpdaterModule persisted staged recovery & quit-time apply (WHI-1900)",
               return res;
             };
           } else if (partWriteOpens === 2) {
+            observedSecondPartPath = targetStr;
+            observedSecondWriteFlags = flags;
             timeline.push("attempt2:part-open");
           }
         }
@@ -8915,8 +8930,13 @@ describe("UpdaterModule persisted staged recovery & quit-time apply (WHI-1900)",
       await Promise.all([checkA, checkB, gotSecondAttempt]);
 
       // Exact chronological ordering: attempt 1 writes, aborts, closes, and removes its .part file
-      // strictly BEFORE attempt 2 fetches or opens the same .part path.
+      // strictly BEFORE attempt 2 fetches or opens the exact same .part path with fresh write flags.
       expect(packageAttempt).toBe(2);
+      expect(partWriteOpens).toBe(2);
+      expect(removedPartPath).toBe(observedPartPath);
+      expect(observedSecondPartPath).toBe(observedPartPath);
+      expect(observedFirstWriteFlags).toBe(expectedWriteOpenFlags);
+      expect(observedSecondWriteFlags).toBe(expectedWriteOpenFlags);
       const open1Idx = timeline.indexOf("attempt1:part-open");
       const write1Idx = timeline.indexOf("attempt1:part-written");
       const abortIdx = timeline.indexOf("attempt1:abort-stream-error");
@@ -9141,6 +9161,123 @@ describe("UpdaterModule persisted staged recovery & quit-time apply (WHI-1900)",
       expect(cancelCalled).toBe(true);
       expect(packageAttempt).toBe(2);
       expect(run.updater.state()).toEqual({ kind: "ready", version: "0.18.0" });
+    } finally {
+      await run.host.stop("quit");
+    }
+  });
+
+  it("bounds never-settling body/reader cancel on oversized manifest and 404/error responses so subsequent checks proceed", async () => {
+    const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+    const validManifest = Buffer.from(
+      JSON.stringify({
+        schema: 2,
+        version: "0.1.0",
+        packages: {},
+      }),
+    );
+    const validSig = sign(null, validManifest, privateKey).toString("base64");
+
+    type Mode =
+      | "oversized-header"
+      | "oversized-stream"
+      | "404"
+      | "500"
+      | "valid";
+    let mode: Mode = "oversized-header";
+    let wedgedCancels = 0;
+
+    const makeWedgedStream = (chunks: Uint8Array[] = []) => {
+      let index = 0;
+      return new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (index < chunks.length) {
+            controller.enqueue(chunks[index++]!);
+          }
+          // Leave stream open so body.cancel() / reader.cancel() always invokes cancel().
+        },
+        cancel() {
+          wedgedCancels += 1;
+          return new Promise<void>(() => {});
+        },
+      });
+    };
+
+    const wedgedMetaFetch = async (url: URL): Promise<Response> => {
+      if (url.pathname.endsWith("/manifest.json")) {
+        if (mode === "oversized-header") {
+          return new Response(makeWedgedStream(), {
+            status: 200,
+            headers: { "content-length": String(5 * 1024 * 1024) },
+          });
+        }
+        if (mode === "oversized-stream") {
+          return new Response(
+            makeWedgedStream([
+              new Uint8Array(600 * 1024),
+              new Uint8Array(600 * 1024),
+            ]),
+            { status: 200 },
+          );
+        }
+        if (mode === "404") {
+          return new Response(makeWedgedStream(), { status: 404 });
+        }
+        if (mode === "500") {
+          return new Response(makeWedgedStream(), { status: 500 });
+        }
+        return new Response(new Uint8Array(validManifest), { status: 200 });
+      }
+      if (url.pathname.endsWith("/manifest.json.sig")) {
+        return new Response(validSig, { status: 200 });
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    const run = await setup(
+      {
+        fetch: wedgedMetaFetch as unknown as typeof globalThis.fetch,
+        files: {},
+        requested: [],
+        publicKey: publicKey.export({ type: "spki", format: "pem" }).toString(),
+      },
+      { streamCancelTimeoutMs: 40 },
+    );
+
+    try {
+      // 1. Oversized declared content-length with wedged body.cancel()
+      const t1 = Date.now();
+      await run.updater.check();
+      expect(Date.now() - t1).toBeLessThan(2_000);
+      expect(run.updater.state().kind).toBe("failed");
+
+      // 2. Oversized streamed chunks with wedged reader.cancel()
+      mode = "oversized-stream";
+      const t2 = Date.now();
+      await run.updater.check();
+      expect(Date.now() - t2).toBeLessThan(2_000);
+      expect(run.updater.state().kind).toBe("failed");
+
+      // 3. 404 manifest response with wedged body.cancel()
+      mode = "404";
+      const t3 = Date.now();
+      await run.updater.check();
+      expect(Date.now() - t3).toBeLessThan(2_000);
+      expect(run.updater.state()).toEqual({ kind: "idle" });
+
+      // 4. Non-OK 500 manifest response with wedged body.cancel()
+      mode = "500";
+      const t4 = Date.now();
+      await run.updater.check();
+      expect(Date.now() - t4).toBeLessThan(2_000);
+      expect(run.updater.state().kind).toBe("failed");
+
+      // 5. Subsequent normal check runs cleanly after all wedged cancels
+      mode = "valid";
+      const t5 = Date.now();
+      await run.updater.check();
+      expect(Date.now() - t5).toBeLessThan(2_000);
+      expect(run.updater.state()).toEqual({ kind: "idle" });
+      expect(wedgedCancels).toBe(4);
     } finally {
       await run.host.stop("quit");
     }

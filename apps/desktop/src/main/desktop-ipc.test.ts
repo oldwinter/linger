@@ -176,7 +176,9 @@ const fixture = async (
     ...stubModule("BundleUpdater"),
     state: () => bundleState,
     lastCheckSucceeded: () => bundleLastCheckSucceeded,
-    shouldManageUpdates: () => bundleManagesUpdates,
+    shouldManageUpdates: vi.fn<() => Promise<boolean> | boolean>(
+      () => bundleManagesUpdates,
+    ),
     check: vi.fn(async () => {}),
     onPreferencesChanged: vi.fn(),
   };
@@ -2866,6 +2868,113 @@ describe("DesktopIpcModule language.get, theme, and mobileCompanion", () => {
       expect(f.bundleUpdater.check).toHaveBeenCalledTimes(3),
     );
     expect(f.updater.check).not.toHaveBeenCalled();
+
+    await f.host.stop("quit");
+  });
+
+  it("aborts superseded rapid source switches paused on shouldManageUpdates so strictly 1 check runs for the final channel", async () => {
+    const f = await fixture(
+      {},
+      { withV2Updaters: true, shellVersion: "0.4.0" },
+    );
+    const manageGates: Array<(managed: boolean) => void> = [];
+    const checkedChannels: string[] = [];
+
+    f.bundleUpdater.shouldManageUpdates.mockImplementation(
+      () =>
+        new Promise<boolean>((resolve) => {
+          manageGates.push(resolve);
+        }),
+    );
+    f.bundleUpdater.check.mockImplementation(async () => {
+      checkedChannels.push(f.host.ctx.config.get().updateChannel ?? "stable");
+    });
+
+    // Two rapid back-to-back source switches that both pause on shouldManageUpdates().
+    await f.invoke(IPC.updateSetPreferences, SERVER, { channel: "daily" });
+    await vi.waitFor(() => expect(manageGates.length).toBe(1));
+
+    await f.invoke(IPC.updateSetPreferences, SERVER, { channel: "latest" });
+    await vi.waitFor(() => expect(manageGates.length).toBe(2));
+
+    // Resolve the superseded first switch BEFORE the second switch, then resolve the second.
+    manageGates[0]!(true);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(f.bundleUpdater.check).not.toHaveBeenCalled();
+
+    manageGates[1]!(true);
+    await vi.waitFor(() =>
+      expect(f.bundleUpdater.check).toHaveBeenCalledTimes(1),
+    );
+    expect(checkedChannels).toEqual(["latest"]);
+    expect(f.updater.check).not.toHaveBeenCalled();
+
+    await f.host.stop("quit");
+  });
+
+  it("emits a structured failure state when post-switch background recheck rejects raw, while ignoring stale superseded rejections", async () => {
+    const f = await fixture(
+      {},
+      { withV2Updaters: true, shellVersion: "0.4.0" },
+    );
+    f.setBundleManagesUpdates(true);
+
+    let rejectStaleCheck!: (error: Error) => void;
+    let checkCall = 0;
+    f.bundleUpdater.check.mockImplementation(async () => {
+      checkCall += 1;
+      if (checkCall === 1) {
+        await new Promise<void>((_resolve, reject) => {
+          rejectStaleCheck = reject;
+        });
+        return;
+      }
+      if (checkCall === 2) {
+        return;
+      }
+      throw new Error("Raw network stack failure");
+    });
+
+    // 1. Switch 1 starts a check that will later reject raw, superseded immediately by Switch 2.
+    await f.invoke(IPC.updateSetPreferences, SERVER, { channel: "daily" });
+    await vi.waitFor(() => expect(checkCall).toBe(1));
+    await f.invoke(IPC.updateSetPreferences, SERVER, { channel: "latest" });
+    await vi.waitFor(() => expect(checkCall).toBe(2));
+
+    f.send.mockClear();
+    rejectStaleCheck(new Error("Stale switch 1 raw rejection"));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    // Superseded rejection MUST be ignored (no failure emitted or stored).
+    expect(f.send).not.toHaveBeenCalledWith(
+      IPC.updateStateEvent,
+      expect.objectContaining({ kind: "failed" }),
+    );
+    expect(await f.invoke(IPC.updateState, SERVER)).toEqual({ kind: "idle" });
+
+    // 2. Current Switch 3 rejects raw without updater setting a failed state -> structured failure MUST be emitted.
+    f.send.mockClear();
+    await f.invoke(IPC.updateSetPreferences, SERVER, { channel: "stable" });
+    await vi.waitFor(() =>
+      expect(f.send).toHaveBeenCalledWith(
+        IPC.updateStateEvent,
+        expect.objectContaining({
+          kind: "failed",
+          phase: "check",
+          error: "Raw network stack failure",
+        }),
+      ),
+    );
+    expect(await f.invoke(IPC.updateState, SERVER)).toMatchObject({
+      kind: "failed",
+      phase: "check",
+      error: "Raw network stack failure",
+    });
+
+    // A subsequent manual check clears the synthesized source-recheck failure.
+    f.bundleUpdater.check.mockResolvedValueOnce(undefined);
+    await f.invoke(IPC.updateCheck, SERVER);
+    expect(await f.invoke(IPC.updateState, SERVER)).toEqual({ kind: "idle" });
 
     await f.host.stop("quit");
   });
