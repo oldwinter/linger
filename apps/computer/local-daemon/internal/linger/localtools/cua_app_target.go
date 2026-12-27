@@ -387,6 +387,83 @@ var isManagedBrowserProfilePID = func(ctx context.Context, op *operation, pid in
 	return strings.Contains(args, profileRoot)
 }
 
+type darwinAppBundleCacheKey struct{}
+
+type darwinAppBundleLookupResult struct {
+	bundleID string
+	appName  string
+	ok       bool
+}
+
+type darwinAppBundleLookupCache struct {
+	mu      sync.Mutex
+	entries map[string]darwinAppBundleLookupResult
+}
+
+func withDarwinAppBundleLookupCache(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, ok := ctx.Value(darwinAppBundleCacheKey{}).(*darwinAppBundleLookupCache); ok {
+		return ctx
+	}
+	return context.WithValue(ctx, darwinAppBundleCacheKey{}, &darwinAppBundleLookupCache{
+		entries: make(map[string]darwinAppBundleLookupResult, 4),
+	})
+}
+
+func seedDarwinAppBundleLookupCache(ctx context.Context, name, bundleID, appName string, ok bool) {
+	if ctx == nil {
+		return
+	}
+	key := strings.ToLower(strings.TrimSpace(name))
+	if key == "" {
+		return
+	}
+	cache, _ := ctx.Value(darwinAppBundleCacheKey{}).(*darwinAppBundleLookupCache)
+	if cache == nil {
+		return
+	}
+	cache.mu.Lock()
+	cache.entries[key] = darwinAppBundleLookupResult{
+		bundleID: bundleID,
+		appName:  appName,
+		ok:       ok,
+	}
+	cache.mu.Unlock()
+}
+
+func lookupAppBundleByNameCached(ctx context.Context, name string) (bundleID, appName string, ok bool) {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
+		return "", "", false
+	}
+	key := strings.ToLower(trimmed)
+	var cache *darwinAppBundleLookupCache
+	if ctx != nil {
+		cache, _ = ctx.Value(darwinAppBundleCacheKey{}).(*darwinAppBundleLookupCache)
+	}
+	if cache != nil {
+		cache.mu.Lock()
+		cached, hit := cache.entries[key]
+		cache.mu.Unlock()
+		if hit {
+			return cached.bundleID, cached.appName, cached.ok
+		}
+	}
+	bundleID, appName, ok = lookupAppBundleByName(ctx, trimmed)
+	if cache != nil {
+		cache.mu.Lock()
+		cache.entries[key] = darwinAppBundleLookupResult{
+			bundleID: bundleID,
+			appName:  appName,
+			ok:       ok,
+		}
+		cache.mu.Unlock()
+	}
+	return bundleID, appName, ok
+}
+
 // resolveAppTarget identifies the macOS application (BundleID, App) targeted by
 // a computer tool call. It covers launch_app, pid, element_token, run_actions,
 // and run_script, failing closed on mixed-app batches or unresolved steps.
@@ -394,6 +471,7 @@ func (op *operation) resolveAppTarget(ctx context.Context, tool string, args jso
 	if op == nil {
 		return nil
 	}
+	ctx = withDarwinAppBundleLookupCache(ctx)
 	var payload map[string]any
 	if json.Unmarshal(args, &payload) != nil || payload == nil {
 		return nil
@@ -423,7 +501,7 @@ func (op *operation) resolveAppTarget(ctx context.Context, tool string, args jso
 			return &permission.Desktop{BundleID: bundle, App: name}
 		}
 		if name != "" {
-			if resolvedBundle, resolvedName, ok := lookupAppBundleByName(ctx, name); ok {
+			if resolvedBundle, resolvedName, ok := lookupAppBundleByNameCached(ctx, name); ok {
 				if resolvedName == "" {
 					resolvedName = name
 				}
@@ -585,7 +663,7 @@ func (op *operation) resolveRunScriptTarget(ctx context.Context, payload map[str
 			}
 		}
 		if appName, _ := scriptArgs["app"].(string); strings.TrimSpace(appName) != "" {
-			if bundle, resolvedName, ok := lookupAppBundleByName(ctx, strings.TrimSpace(appName)); ok {
+			if bundle, resolvedName, ok := lookupAppBundleByNameCached(ctx, strings.TrimSpace(appName)); ok {
 				if protected := record(&permission.Desktop{BundleID: bundle, App: resolvedName}); protected != nil {
 					return protected
 				}
@@ -609,7 +687,7 @@ func (op *operation) resolveRunScriptTarget(ctx context.Context, payload map[str
 			var target *permission.Desktop
 			if strings.Contains(appRef, ".") {
 				target = &permission.Desktop{BundleID: appRef}
-			} else if bundle, resolvedName, ok := lookupAppBundleByName(ctx, appRef); ok {
+			} else if bundle, resolvedName, ok := lookupAppBundleByNameCached(ctx, appRef); ok {
 				target = &permission.Desktop{BundleID: bundle, App: resolvedName}
 			}
 			if protected := record(target); protected != nil {

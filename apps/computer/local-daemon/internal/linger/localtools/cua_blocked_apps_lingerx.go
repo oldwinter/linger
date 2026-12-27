@@ -504,6 +504,7 @@ func (op *operation) resolveCrossOSAppTarget(ctx context.Context, tool string, a
 }
 
 func (op *operation) resolveDarwinAppTargetForBlock(ctx context.Context, tool string, args json.RawMessage) *permission.Desktop {
+	ctx = withDarwinAppBundleLookupCache(ctx)
 	if tool == "get_desktop_state" || tool == "screenshot" {
 		if frontPID, err := frontmostPID(ctx); err == nil && frontPID > 0 {
 			if bundleID, appName, ok := pidAppIdentity(ctx, frontPID); ok {
@@ -581,6 +582,37 @@ func (op *operation) findBlockedDarwinTarget(ctx context.Context, tool string, p
 	return nil
 }
 
+func stripMacAppSuffix(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if len(trimmed) >= 4 && strings.EqualFold(trimmed[len(trimmed)-4:], ".app") {
+		return strings.TrimSpace(trimmed[:len(trimmed)-4])
+	}
+	return trimmed
+}
+
+func darwinAppLookupNames(appName, base, trimmed string) []string {
+	var out []string
+	seen := make(map[string]struct{}, 3)
+	add := func(cand string) {
+		cand = strings.TrimSpace(cand)
+		if cand == "" {
+			return
+		}
+		key := strings.ToLower(cand)
+		if _, dup := seen[key]; dup {
+			return
+		}
+		seen[key] = struct{}{}
+		out = append(out, cand)
+	}
+	add(appName)
+	add(base)
+	if !strings.ContainsAny(trimmed, `/\`) {
+		add(trimmed)
+	}
+	return out
+}
+
 func (op *operation) checkDarwinAppRefBlocked(ctx context.Context, raw string, resolveByName bool) *permission.Desktop {
 	trimmed := strings.Trim(strings.TrimSpace(raw), `"'`)
 	if trimmed == "" {
@@ -590,7 +622,7 @@ func (op *operation) checkDarwinAppRefBlocked(ctx context.Context, raw string, r
 		return &permission.Desktop{BundleID: bundleID, App: label, ProcessName: label}
 	}
 	base := windowsPathBase(trimmed)
-	appName := strings.TrimSuffix(base, ".app")
+	appName := stripMacAppSuffix(base)
 	if appName == "" {
 		appName = trimmed
 	}
@@ -603,12 +635,11 @@ func (op *operation) checkDarwinAppRefBlocked(ctx context.Context, raw string, r
 		return direct
 	}
 	if resolveByName {
-		for _, lookupName := range []string{appName, base, trimmed} {
-			lookupName = strings.TrimSpace(lookupName)
-			if lookupName == "" {
-				continue
-			}
-			if resolvedBundle, resolvedName, ok := lookupAppBundleByName(ctx, lookupName); ok && strings.TrimSpace(resolvedBundle) != "" {
+		for _, lookupName := range darwinAppLookupNames(appName, base, trimmed) {
+			if resolvedBundle, resolvedName, ok := lookupAppBundleByNameCached(ctx, lookupName); ok && strings.TrimSpace(resolvedBundle) != "" {
+				if !strings.EqualFold(trimmed, lookupName) && !strings.ContainsAny(trimmed, `/\`) {
+					seedDarwinAppBundleLookupCache(ctx, trimmed, resolvedBundle, resolvedName, true)
+				}
 				cand := &permission.Desktop{
 					BundleID:    strings.TrimSpace(resolvedBundle),
 					App:         firstNonEmptyCuaToken(resolvedName, appName),
@@ -634,7 +665,6 @@ func (op *operation) findBlockedDarwinStepTarget(ctx context.Context, actionTool
 		bundleRefs []string
 		appRefs    []string
 		nameRefs   []string
-		hasRole    bool
 	)
 	for _, k := range slices.Sorted(maps.Keys(step)) {
 		v := step[k]
@@ -652,10 +682,6 @@ func (op *operation) findBlockedDarwinStepTarget(ctx context.Context, actionTool
 					pids = appendUniquePositiveInt(pids, int(key.pid))
 					wids = appendUniquePositiveInt(wids, int(key.window))
 				}
-			}
-		case "role":
-			if s, ok := v.(string); !ok || strings.TrimSpace(s) != "" {
-				hasRole = true
 			}
 		case "bundle_id", "bundleid", "app_id", "appid":
 			if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
@@ -719,7 +745,7 @@ func (op *operation) findBlockedDarwinStepTarget(ctx context.Context, actionTool
 			return blocked
 		}
 	}
-	includeName := !isCuaElementInteractionTool(actionTool) || (len(pids) == 0 && len(wids) == 0 && !hasRole)
+	includeName := !isCuaElementInteractionTool(actionTool)
 	if includeName {
 		for _, ref := range nameRefs {
 			if blocked := op.checkDarwinAppRefBlocked(ctx, ref, true); blocked != nil {
