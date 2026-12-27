@@ -232,6 +232,11 @@ export class WaitingBackgroundWatchdog {
     if (this.#disposed || this.#triggered !== null || !this.#waiting) {
       return;
     }
+    if (this.#accumulatedPausedMs >= this.#humanApprovalWallClockCapMs) {
+      const generation = ++this.#wallCapTimerGeneration;
+      this.#fire(generation, true);
+      return;
+    }
     const remainingMs = this.#remainingActiveMs ?? this.#idleTimeoutMs;
     this.#remainingActiveMs = remainingMs;
     this.#activeStartedAtMs = nowMs;

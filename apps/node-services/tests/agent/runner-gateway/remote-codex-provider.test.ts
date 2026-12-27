@@ -32,6 +32,7 @@ import {
   RemoteCodexProvider,
   type RemoteRuntimeDispatcher,
 } from "../../../src/agent/runner-gateway/remote-codex-provider.js";
+import { WaitingBackgroundWatchdog } from "../../../src/agent/executor/waiting-background-watchdog.js";
 import { RunnerOperationError } from "../../../src/agent/runner-gateway/runner-gateway.js";
 import { LocalComputerOfflineError } from "../../../src/agent/runner-gateway/local-computer-management.js";
 import type {
@@ -554,6 +555,240 @@ describe("RemoteCodexProvider", () => {
       },
     );
     await expect(run.wait()).rejects.toThrow("Agent run failed");
+    expect(base.runInputs).toHaveLength(0);
+    await provider.close();
+  });
+
+  it.each(["permission_review", "question"] as const)(
+    "aborts synchronously without submitting %s when acquiring the pause token exhausts the watchdog wall-clock cap",
+    async (requestKind) => {
+      let nowMs = 10_000;
+      const base = new ScriptedDispatcher();
+      const cancelledReasons: string[] = [];
+      const originalStart = base.startOperation.bind(base);
+      const dispatcher: RunnerOperationDispatcher = {
+        startOperation: async (target: RunnerOperationTarget) => {
+          const operation = await originalStart(target);
+          if (target.request.kind !== "run.start") return operation;
+          let rejectResult!: (error: unknown) => void;
+          const pendingResult = new Promise<OperationResult>((_res, rej) => {
+            rejectResult = rej;
+          });
+          pendingResult.catch(() => undefined);
+          return {
+            ...operation,
+            cancel: async (reason: string) => {
+              cancelledReasons.push(reason);
+              await operation.cancel(reason);
+              rejectResult(new ProviderRunInterruptedError(reason));
+            },
+            result: pendingResult,
+            events: (async function* () {
+              yield {
+                type: "run.started" as const,
+                turn_id: "turn-1",
+                session: { threadId: "thread-1" },
+              };
+              yield {
+                type: "run.background_waiting" as const,
+                observed_at_unix_ms: nowMs,
+                tools: [],
+              };
+              const interactionRequest: Record<string, string> =
+                requestKind === "permission_review"
+                  ? {
+                      request_id: "review-exhausted",
+                      kind: "permission_review",
+                      runtime: "codex",
+                      surface: "shell",
+                      tool: "Bash",
+                    }
+                  : {
+                      request_id: "question-exhausted",
+                      kind: "question",
+                      prompt: "Proceed?",
+                    };
+              yield {
+                type: "human_interaction.requested" as const,
+                request: interactionRequest,
+              };
+            })(),
+          };
+        },
+      };
+
+      const onPermissionReview = vi.fn();
+      const onHumanInteraction = vi.fn();
+      const waitChanges: Array<{ token: string; waiting: boolean }> = [];
+      let activeRun: Awaited<
+        ReturnType<RemoteCodexProvider["startRun"]>
+      > | null = null;
+      const watchdog = new WaitingBackgroundWatchdog({
+        idleTimeoutMs: 60_000,
+        humanApprovalWallClockCapMs: 1_000,
+        now: () => nowMs,
+        onTimeout: () => {
+          activeRun?.cancel("waiting_background_timeout");
+        },
+      });
+      // Exhaust the entire 1s cumulative pause cap before entering waiting_background.
+      watchdog.pauseForHumanApproval("prior-non-waiting-pause");
+      nowMs += 1_000;
+      watchdog.resumeFromHumanApproval("prior-non-waiting-pause");
+
+      const provider = new RemoteCodexProvider({
+        dispatcher,
+        runtime: { type: "codex" },
+        target: {
+          tenantId: "tenant-acme",
+          runnerId: "runner-local",
+          ...contextScope,
+          agentId: "agent-reviewer",
+          workspaceGrantId: "grant-repo",
+        },
+        onPermissionReview,
+        onHumanInteraction,
+        contextRunResources: contextRunResources(),
+      });
+
+      const session = await provider.createSession(sessionOptions());
+      const run = await provider.startRun(
+        session,
+        { type: "text", text: "work" },
+        {
+          runContext: {
+            executionRunRef: "run-exhausted",
+            sourceInboxIds: ["room:room-main"],
+          },
+          onHumanApprovalWaitChange: (change) => {
+            waitChanges.push(change);
+            if (change.waiting) {
+              watchdog.pauseForHumanApproval(change.token);
+            } else {
+              watchdog.resumeFromHumanApproval(change.token);
+            }
+          },
+        },
+      );
+      activeRun = run;
+
+      for await (const event of run.events) {
+        watchdog.observe(event);
+      }
+      await expect(run.wait()).rejects.toThrow();
+
+      expect(onPermissionReview).not.toHaveBeenCalled();
+      expect(onHumanInteraction).not.toHaveBeenCalled();
+      expect(base.runInputs).toHaveLength(0);
+      expect(cancelledReasons).toContain("waiting_background_timeout");
+      expect(watchdog.pausedForHumanApproval).toBe(false);
+      expect(waitChanges.filter((c) => c.waiting)).toHaveLength(1);
+      expect(waitChanges.filter((c) => !c.waiting)).toHaveLength(1);
+
+      watchdog.dispose();
+      await provider.close();
+    },
+  );
+
+  it("aborts in-flight permission review signal and suppresses run.respond when run cancels asynchronously", async () => {
+    const base = new ScriptedDispatcher();
+    const originalStart = base.startOperation.bind(base);
+    let releaseStream!: () => void;
+    const streamHold = new Promise<void>((resolve) => {
+      releaseStream = resolve;
+    });
+    const dispatcher: RunnerOperationDispatcher = {
+      startOperation: async (target: RunnerOperationTarget) => {
+        const operation = await originalStart(target);
+        if (target.request.kind !== "run.start") return operation;
+        let rejectResult!: (error: unknown) => void;
+        const pendingResult = new Promise<OperationResult>((_res, rej) => {
+          rejectResult = rej;
+        });
+        pendingResult.catch(() => undefined);
+        return {
+          ...operation,
+          cancel: async (reason: string) => {
+            await operation.cancel(reason);
+            releaseStream();
+            rejectResult(new ProviderRunInterruptedError(reason));
+          },
+          result: pendingResult,
+          events: (async function* () {
+            yield {
+              type: "run.started" as const,
+              turn_id: "turn-1",
+              session: { threadId: "thread-1" },
+            };
+            yield {
+              type: "human_interaction.requested" as const,
+              request: {
+                request_id: "review-async-cancel",
+                kind: "permission_review",
+                runtime: "codex",
+                surface: "shell",
+                tool: "Bash",
+              },
+            };
+            await streamHold;
+          })(),
+        };
+      },
+    };
+
+    let capturedSignal: AbortSignal | undefined;
+    let resolveReview!: () => void;
+    const reviewPending = new Promise<void>((resolve) => {
+      resolveReview = resolve;
+    });
+    const onPermissionReview = vi.fn(
+      async (_input: unknown, reviewSignal: AbortSignal) => {
+        capturedSignal = reviewSignal;
+        await reviewPending;
+        return {
+          decision: "needs_approval",
+          message: "late",
+          policy_version: "v",
+        };
+      },
+    );
+    const provider = new RemoteCodexProvider({
+      dispatcher,
+      runtime: { type: "codex" },
+      target: {
+        tenantId: "tenant-acme",
+        runnerId: "runner-local",
+        ...contextScope,
+        agentId: "agent-reviewer",
+        workspaceGrantId: "grant-repo",
+      },
+      onPermissionReview,
+      contextRunResources: contextRunResources(),
+    });
+    const session = await provider.createSession(sessionOptions());
+    const run = await provider.startRun(
+      session,
+      { type: "text", text: "work" },
+      {
+        runContext: {
+          executionRunRef: "run-async-cancel",
+          sourceInboxIds: ["room:room-main"],
+        },
+      },
+    );
+    const consuming = (async () => {
+      for await (const _event of run.events) void _event;
+    })();
+    await vi.waitFor(() => expect(onPermissionReview).toHaveBeenCalledTimes(1));
+    expect(capturedSignal?.aborted).toBe(false);
+
+    run.cancel("waiting_background_timeout");
+    expect(capturedSignal?.aborted).toBe(true);
+
+    resolveReview();
+    await consuming;
+    await expect(run.wait()).rejects.toThrow();
+    await new Promise((resolve) => setTimeout(resolve, 10));
     expect(base.runInputs).toHaveLength(0);
     await provider.close();
   });

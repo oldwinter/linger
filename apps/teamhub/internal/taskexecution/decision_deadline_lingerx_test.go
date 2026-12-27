@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -465,6 +466,180 @@ func TestHumanApprovalDecisionDeadlineExtension(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("pre-inflated zero-budget deadline clamps overshoot while pending and after settlement", func(t *testing.T) {
+		attemptStart := base
+		inflatedDeadline := attemptStart.Add(30*time.Hour + 5*time.Minute)
+		wantCeiling := attemptStart.Add(MaxHumanApprovalDeadlineExtension)
+
+		// Still pending at +24h despite stored +30h05m deadline: must time out immediately.
+		pendingWindows := []HumanApprovalDecisionWindow{
+			{
+				ID:        "dec-inflated-pending",
+				Status:    "pending",
+				CreatedAt: attemptStart.Add(5 * time.Minute),
+			},
+		}
+		evalPending := EvaluateHumanApprovalAttemptDeadline(attemptStart, inflatedDeadline, 0, pendingWindows, wantCeiling)
+		if !evalPending.TimedOut {
+			t.Fatalf("expected timeout at +24h ceiling for pre-inflated pending attempt: %+v", evalPending)
+		}
+		if evalPending.ShouldExtendDeadlineTo != nil {
+			t.Fatalf("expected nil extension at timeout, got %s", evalPending.ShouldExtendDeadlineTo)
+		}
+		if !evalPending.EffectiveDeadline.Equal(wantCeiling) {
+			t.Fatalf("EffectiveDeadline = %s, want %s", evalPending.EffectiveDeadline, wantCeiling)
+		}
+
+		// After the decision settles at +18h05m, the inflated +30h05m stored deadline
+		// must still be clamped to +24h and time out at +24h.
+		settledWindows := []HumanApprovalDecisionWindow{
+			{
+				ID:        "dec-inflated-settled",
+				Status:    "approved",
+				CreatedAt: attemptStart.Add(5 * time.Minute),
+				SettledAt: tsPtr(attemptStart.Add(18*time.Hour + 5*time.Minute)),
+			},
+		}
+		evalBefore := EvaluateHumanApprovalAttemptDeadline(attemptStart, inflatedDeadline, 0, settledWindows, wantCeiling.Add(-time.Second))
+		if evalBefore.TimedOut {
+			t.Fatalf("unexpected timeout at ceiling-1s after settlement: %+v", evalBefore)
+		}
+		if !evalBefore.EffectiveDeadline.Equal(wantCeiling) {
+			t.Fatalf("EffectiveDeadline before ceiling = %s, want clamped %s", evalBefore.EffectiveDeadline, wantCeiling)
+		}
+		evalAt := EvaluateHumanApprovalAttemptDeadline(attemptStart, inflatedDeadline, 0, settledWindows, wantCeiling)
+		if !evalAt.TimedOut {
+			t.Fatalf("expected timeout at +24h ceiling after settlement of pre-inflated attempt: %+v", evalAt)
+		}
+		if evalAt.ShouldExtendDeadlineTo != nil {
+			t.Fatalf("expected nil extension at post-settlement timeout, got %s", evalAt.ShouldExtendDeadlineTo)
+		}
+	})
+
+	t.Run("positive-budget post-settlement overshoot is clamped to authoritative base plus settled wait", func(t *testing.T) {
+		attemptStart := base
+		baseBudget := 1 * time.Hour
+		inflatedDeadline := attemptStart.Add(30 * time.Hour)
+		settledWindows := []HumanApprovalDecisionWindow{
+			{
+				ID:        "dec-pos-settled",
+				Status:    "approved",
+				CreatedAt: attemptStart.Add(5 * time.Minute),
+				SettledAt: tsPtr(attemptStart.Add(1*time.Hour + 5*time.Minute)), // 1h wait -> authoritative +2h
+			},
+		}
+		wantDeadline := attemptStart.Add(2 * time.Hour)
+		evalBefore := EvaluateHumanApprovalAttemptDeadline(attemptStart, inflatedDeadline, baseBudget, settledWindows, wantDeadline.Add(-time.Minute))
+		if evalBefore.TimedOut {
+			t.Fatalf("unexpected timeout before authoritative +2h deadline: %+v", evalBefore)
+		}
+		if !evalBefore.EffectiveDeadline.Equal(wantDeadline) {
+			t.Fatalf("EffectiveDeadline = %s, want clamped %s", evalBefore.EffectiveDeadline, wantDeadline)
+		}
+		evalAt := EvaluateHumanApprovalAttemptDeadline(attemptStart, inflatedDeadline, baseBudget, settledWindows, wantDeadline)
+		if !evalAt.TimedOut || evalAt.ShouldExtendDeadlineTo != nil {
+			t.Fatalf("expected clamped timeout at +2h with nil extension, got %+v", evalAt)
+		}
+	})
+
+	t.Run("positive-budget attempt preserves independent budget-parked credit separately from approval pause", func(t *testing.T) {
+		attemptStart := base
+		baseBudget := 24 * time.Hour
+		parkedCredit := 2 * time.Hour
+		// ClearTaskBudgetPause extended deadline_at from +24h to +26h.
+		curDeadline := attemptStart.Add(26 * time.Hour)
+		// Pending approval opened at +25h55m, leaving 5m of active budget.
+		pendingWindows := []HumanApprovalDecisionWindow{
+			{
+				ID:        "dec-after-budget-park",
+				Status:    "pending",
+				CreatedAt: attemptStart.Add(25*time.Hour + 55*time.Minute),
+			},
+		}
+		evalAt26h := EvaluateHumanApprovalAttemptDeadlineWithBudgetPause(
+			attemptStart, curDeadline, baseBudget, parkedCredit, pendingWindows, attemptStart.Add(26*time.Hour),
+		)
+		if evalAt26h.TimedOut {
+			t.Fatalf("parked 24h attempt must stay alive at +26h with 5m active budget left: %+v", evalAt26h)
+		}
+		wantPendingDeadline := attemptStart.Add(26*time.Hour + 5*time.Minute)
+		if !evalAt26h.EffectiveDeadline.Equal(wantPendingDeadline) {
+			t.Fatalf("EffectiveDeadline at +26h = %s, want %s", evalAt26h.EffectiveDeadline, wantPendingDeadline)
+		}
+		if evalAt26h.ShouldExtendDeadlineTo == nil || !evalAt26h.ShouldExtendDeadlineTo.Equal(wantPendingDeadline) {
+			t.Fatalf("ShouldExtendDeadlineTo at +26h = %v, want %s", evalAt26h.ShouldExtendDeadlineTo, wantPendingDeadline)
+		}
+
+		// Once settled after 20m wait ([+25h55m, +26h15m]), active deadline is +26h20m.
+		settledWindows := []HumanApprovalDecisionWindow{
+			{
+				ID:        "dec-after-budget-park",
+				Status:    "approved",
+				CreatedAt: attemptStart.Add(25*time.Hour + 55*time.Minute),
+				SettledAt: tsPtr(attemptStart.Add(26*time.Hour + 15*time.Minute)),
+			},
+		}
+		evalAlive := EvaluateHumanApprovalAttemptDeadlineWithBudgetPause(
+			attemptStart, curDeadline, baseBudget, parkedCredit, settledWindows, attemptStart.Add(26*time.Hour+19*time.Minute),
+		)
+		if evalAlive.TimedOut {
+			t.Fatalf("expected 1m active budget left at +26h19m: %+v", evalAlive)
+		}
+		evalExpired := EvaluateHumanApprovalAttemptDeadlineWithBudgetPause(
+			attemptStart, curDeadline, baseBudget, parkedCredit, settledWindows, attemptStart.Add(26*time.Hour+20*time.Minute),
+		)
+		if !evalExpired.TimedOut {
+			t.Fatalf("expected timeout at +26h20m once remaining 5m active budget exhausted: %+v", evalExpired)
+		}
+
+		// Orphaned approval on the parked attempt still hits the immutable ceiling
+		// (attemptStart + 24h base + 2h parked + 24h approval cap = +50h).
+		wantCeiling := attemptStart.Add(baseBudget + parkedCredit + MaxHumanApprovalDeadlineExtension)
+		evalBeforeCap := EvaluateHumanApprovalAttemptDeadlineWithBudgetPause(
+			attemptStart, curDeadline, baseBudget, parkedCredit, pendingWindows, wantCeiling.Add(-time.Nanosecond),
+		)
+		if evalBeforeCap.TimedOut {
+			t.Fatalf("unexpected timeout at ceiling-1ns: %+v", evalBeforeCap)
+		}
+		evalAtCap := EvaluateHumanApprovalAttemptDeadlineWithBudgetPause(
+			attemptStart, wantCeiling, baseBudget, parkedCredit, pendingWindows, wantCeiling,
+		)
+		if !evalAtCap.TimedOut || evalAtCap.ShouldExtendDeadlineTo != nil {
+			t.Fatalf("expected timeout at immutable +50h ceiling, got %+v", evalAtCap)
+		}
+	})
+}
+
+type fakeBudgetFact struct {
+	reason    string
+	createdAt time.Time
+}
+
+type fakeBudgetFactRows struct {
+	pgx.Rows
+	facts  []fakeBudgetFact
+	idx    int
+	closed bool
+}
+
+func (r *fakeBudgetFactRows) Close()     { r.closed = true }
+func (r *fakeBudgetFactRows) Err() error { return nil }
+func (r *fakeBudgetFactRows) Next() bool {
+	if r.closed || r.idx >= len(r.facts) {
+		return false
+	}
+	r.idx++
+	return true
+}
+func (r *fakeBudgetFactRows) Scan(dest ...any) error {
+	if r.idx == 0 || r.idx > len(r.facts) {
+		return errors.New("scan out of bounds")
+	}
+	f := r.facts[r.idx-1]
+	*(dest[0].(*pgtype.Text)) = pgtype.Text{String: f.reason, Valid: f.reason != ""}
+	*(dest[1].(*pgtype.Timestamptz)) = pgtype.Timestamptz{Time: f.createdAt, Valid: !f.createdAt.IsZero()}
+	return nil
 }
 
 type fakeDecisionRows struct {
@@ -506,14 +681,25 @@ func (r *fakeDecisionRows) Scan(dest ...any) error {
 
 type fakeAttemptDeadlineTx struct {
 	windows       []HumanApprovalDecisionWindow
+	budgetFacts   []fakeBudgetFact
 	deadlineAt    time.Time
 	queryCount    int
 	updateCount   int
 	lastWrittenAt time.Time
 }
 
-func (f *fakeAttemptDeadlineTx) Query(_ context.Context, _ string, args ...any) (pgx.Rows, error) {
+func (f *fakeAttemptDeadlineTx) Query(_ context.Context, sql string, args ...any) (pgx.Rows, error) {
 	f.queryCount++
+	if strings.Contains(sql, "task_execution_facts") {
+		since := args[3].(time.Time)
+		filtered := make([]fakeBudgetFact, 0, len(f.budgetFacts))
+		for _, fact := range f.budgetFacts {
+			if !fact.createdAt.Before(since) {
+				filtered = append(filtered, fact)
+			}
+		}
+		return &fakeBudgetFactRows{facts: filtered}, nil
+	}
 	since := args[2].(time.Time)
 	filtered := make([]HumanApprovalDecisionWindow, 0, len(f.windows))
 	for _, w := range f.windows {
@@ -524,11 +710,15 @@ func (f *fakeAttemptDeadlineTx) Query(_ context.Context, _ string, args ...any) 
 	return &fakeDecisionRows{windows: filtered}, nil
 }
 
-func (f *fakeAttemptDeadlineTx) Exec(_ context.Context, _ string, args ...any) (pgconn.CommandTag, error) {
+func (f *fakeAttemptDeadlineTx) Exec(_ context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
 	f.updateCount++
 	next := args[0].(time.Time)
 	f.lastWrittenAt = next
-	if next.After(f.deadlineAt) {
+	if strings.Contains(sql, "LEAST(deadline_at") {
+		if next.Before(f.deadlineAt) {
+			f.deadlineAt = next
+		}
+	} else if next.After(f.deadlineAt) {
 		f.deadlineAt = next
 	}
 	return pgconn.NewCommandTag("UPDATE 1"), nil
@@ -536,6 +726,7 @@ func (f *fakeAttemptDeadlineTx) Exec(_ context.Context, _ string, args ...any) (
 
 func TestReconcileAttemptHumanApprovalDeadlineTxFeedbackLoop(t *testing.T) {
 	base := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	tsPtr := func(at time.Time) *time.Time { return &at }
 
 	t.Run("legacy empty spec persists deadline bumps without sliding past 24h ceiling", func(t *testing.T) {
 		tx := &fakeAttemptDeadlineTx{
@@ -582,6 +773,183 @@ func TestReconcileAttemptHumanApprovalDeadlineTxFeedbackLoop(t *testing.T) {
 		}
 		if tx.updateCount != 1 {
 			t.Fatalf("updateCount = %d, want 1 (no UPDATE once timed out at ceiling)", tx.updateCount)
+		}
+	})
+
+	t.Run("pre-inflated legacy deadline past 24h is not skipped by early return and expires at +24h", func(t *testing.T) {
+		tx := &fakeAttemptDeadlineTx{
+			deadlineAt: base.Add(30*time.Hour + 5*time.Minute),
+			windows: []HumanApprovalDecisionWindow{
+				{
+					ID:        "dec-pre-inflated",
+					Status:    "pending",
+					CreatedAt: base.Add(5 * time.Minute),
+				},
+			},
+		}
+		snapshot := store.LockTaskExecutionSnapshotRow{
+			TenantID: "tenant-1",
+			TaskID:   "task-1",
+			Spec:     []byte(`{}`),
+		}
+		attempt := store.TaskAttempt{
+			ID:         "att-inflated",
+			TaskID:     "task-1",
+			TenantID:   "tenant-1",
+			Generation: 1,
+			Status:     "running",
+			CreatedAt:  pgtype.Timestamptz{Time: base, Valid: true},
+			DeadlineAt: pgtype.Timestamptz{Time: tx.deadlineAt, Valid: true},
+		}
+
+		// At +24h (< stored +30h05m), reconciler MUST NOT early-return and MUST expire immediately.
+		timedOut, err := reconcileAttemptHumanApprovalDeadlineTx(context.Background(), tx, snapshot, attempt, base.Add(24*time.Hour))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !timedOut {
+			t.Fatal("expected pre-inflated legacy deadline (+30h05m) to time out at +24h ceiling")
+		}
+		if tx.updateCount != 0 {
+			t.Fatalf("updateCount = %d, want 0 when expiring immediately", tx.updateCount)
+		}
+
+		// If reconciled at +20h before +24h, reconciler clamps stored deadline down to +24h.
+		txClamp := &fakeAttemptDeadlineTx{
+			deadlineAt: base.Add(30*time.Hour + 5*time.Minute),
+			windows:    tx.windows,
+		}
+		attemptClamp := attempt
+		attemptClamp.DeadlineAt = pgtype.Timestamptz{Time: txClamp.deadlineAt, Valid: true}
+		timedOutBefore, err := reconcileAttemptHumanApprovalDeadlineTx(context.Background(), txClamp, snapshot, attemptClamp, base.Add(20*time.Hour))
+		if err != nil {
+			t.Fatalf("unexpected error at +20h: %v", err)
+		}
+		if timedOutBefore {
+			t.Fatal("unexpected timeout at +20h before +24h ceiling")
+		}
+		wantCeiling := base.Add(24 * time.Hour)
+		if !txClamp.deadlineAt.Equal(wantCeiling) {
+			t.Fatalf("clamped deadline_at = %s, want %s", txClamp.deadlineAt, wantCeiling)
+		}
+
+		// After the pending decision settles, a pre-inflated +30h05m stored deadline still expires at +24h.
+		txSettled := &fakeAttemptDeadlineTx{
+			deadlineAt: base.Add(30*time.Hour + 5*time.Minute),
+			windows: []HumanApprovalDecisionWindow{
+				{
+					ID:        "dec-pre-inflated-settled",
+					Status:    "approved",
+					CreatedAt: base.Add(5 * time.Minute),
+					SettledAt: tsPtr(base.Add(18*time.Hour + 5*time.Minute)),
+				},
+			},
+		}
+		attemptSettled := attempt
+		attemptSettled.DeadlineAt = pgtype.Timestamptz{Time: txSettled.deadlineAt, Valid: true}
+		timedOutSettled, err := reconcileAttemptHumanApprovalDeadlineTx(context.Background(), txSettled, snapshot, attemptSettled, base.Add(24*time.Hour))
+		if err != nil {
+			t.Fatalf("unexpected error after settlement: %v", err)
+		}
+		if !timedOutSettled {
+			t.Fatal("expected post-settlement pre-inflated legacy attempt to time out at +24h")
+		}
+	})
+
+	t.Run("positive-budget reconciler preserves independent budget-parked credit and enforces hard ceiling", func(t *testing.T) {
+		spec24h, err := json.Marshal(RunSpecV1{
+			SchemaVersion:      1,
+			ResultAgentActorID: "actor-1",
+			AttemptPolicy:      AttemptPolicyV1{PolicyVersion: 1, TimeoutSeconds: 24 * 60 * 60},
+		})
+		if err != nil {
+			t.Fatalf("marshal 24h spec: %v", err)
+		}
+		tx := &fakeAttemptDeadlineTx{
+			deadlineAt: base.Add(26 * time.Hour),
+			budgetFacts: []fakeBudgetFact{
+				{reason: "budget_exhausted", createdAt: base.Add(1 * time.Hour)},
+				{reason: "budget_resumed", createdAt: base.Add(3 * time.Hour)},
+				// An unclosed later budget_exhausted must not be pre-counted.
+				{reason: "budget_exhausted", createdAt: base.Add(26 * time.Hour)},
+			},
+			windows: []HumanApprovalDecisionWindow{
+				{
+					ID:        "dec-parked-pending",
+					Status:    "pending",
+					CreatedAt: base.Add(25*time.Hour + 55*time.Minute),
+				},
+			},
+		}
+		snapshot := store.LockTaskExecutionSnapshotRow{
+			TenantID: "tenant-1",
+			TaskID:   "task-1",
+			Spec:     spec24h,
+		}
+		attempt := store.TaskAttempt{
+			ID:         "att-parked",
+			TaskID:     "task-1",
+			TenantID:   "tenant-1",
+			Generation: 1,
+			Status:     "running",
+			CreatedAt:  pgtype.Timestamptz{Time: base, Valid: true},
+			DeadlineAt: pgtype.Timestamptz{Time: tx.deadlineAt, Valid: true},
+		}
+
+		// At +26h, 5m of active budget remains because the 2h budget park is preserved separately.
+		timedOut, err := reconcileAttemptHumanApprovalDeadlineTx(context.Background(), tx, snapshot, attempt, base.Add(26*time.Hour))
+		if err != nil {
+			t.Fatalf("unexpected error at +26h: %v", err)
+		}
+		if timedOut {
+			t.Fatal("parked 24h attempt must not time out at +26h while pending approval leaves 5m active budget")
+		}
+		wantExtended := base.Add(26*time.Hour + 5*time.Minute)
+		if !tx.deadlineAt.Equal(wantExtended) {
+			t.Fatalf("extended deadline_at = %s, want %s", tx.deadlineAt, wantExtended)
+		}
+
+		// At immutable ceiling (+24h base + 2h parked + 24h approval cap = +50h), must time out.
+		attempt.DeadlineAt = pgtype.Timestamptz{Time: tx.deadlineAt, Valid: true}
+		timedOutCap, err := reconcileAttemptHumanApprovalDeadlineTx(context.Background(), tx, snapshot, attempt, base.Add(50*time.Hour))
+		if err != nil {
+			t.Fatalf("unexpected error at +50h: %v", err)
+		}
+		if !timedOutCap {
+			t.Fatal("expected parked attempt to time out at immutable +50h hard ceiling")
+		}
+	})
+
+	t.Run("unextended positive-budget fast path returns early without querying", func(t *testing.T) {
+		spec1h, err := json.Marshal(RunSpecV1{
+			SchemaVersion:      1,
+			ResultAgentActorID: "actor-1",
+			AttemptPolicy:      AttemptPolicyV1{PolicyVersion: 1, TimeoutSeconds: 3600},
+		})
+		if err != nil {
+			t.Fatalf("marshal 1h spec: %v", err)
+		}
+		tx := &fakeAttemptDeadlineTx{deadlineAt: base.Add(1 * time.Hour)}
+		snapshot := store.LockTaskExecutionSnapshotRow{
+			TenantID: "tenant-1",
+			TaskID:   "task-1",
+			Spec:     spec1h,
+		}
+		attempt := store.TaskAttempt{
+			ID:         "att-fast-path",
+			TaskID:     "task-1",
+			TenantID:   "tenant-1",
+			Generation: 1,
+			Status:     "running",
+			CreatedAt:  pgtype.Timestamptz{Time: base, Valid: true},
+			DeadlineAt: pgtype.Timestamptz{Time: tx.deadlineAt, Valid: true},
+		}
+		timedOut, err := reconcileAttemptHumanApprovalDeadlineTx(context.Background(), tx, snapshot, attempt, base.Add(30*time.Minute))
+		if err != nil || timedOut {
+			t.Fatalf("got (%v, %v), want (false, nil)", timedOut, err)
+		}
+		if tx.queryCount != 0 || tx.updateCount != 0 {
+			t.Fatalf("expected fast path with 0 queries and 0 updates, got queries=%d updates=%d", tx.queryCount, tx.updateCount)
 		}
 	})
 
