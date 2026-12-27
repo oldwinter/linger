@@ -64,6 +64,7 @@ object PairUriPreviewParser {
     private const val MAX_QUERY_VALUE_LENGTH = 2048
     private const val DEFAULT_COMPANION_PORT = 48210
     private val HEX_64_RE = Regex("^[0-9a-fA-F]{64}$")
+    private val ID_SEGMENT_RE = Regex("^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
     private val SUPPORTED_NON_PAIR_HOSTS = setOf(
         "room",
         "rooms",
@@ -136,11 +137,28 @@ object PairUriPreviewParser {
         ) {
             return false
         }
+        if (authority == "rooms") {
+            if (path.isNotEmpty()) return false
+            val rawQuery = afterScheme.substringAfter('?', "")
+            return rawQuery.isEmpty() || isValidRoomsQuery(rawQuery)
+        }
         if (authority == "room" || authority == "helper") {
             val segments = path.split('/').filter { it.isNotBlank() }
             if (segments.size != 1) return false
         }
         return true
+    }
+
+    private fun isValidRoomsQuery(rawQuery: String): Boolean {
+        if (rawQuery.contains('&') || rawQuery.contains(';')) return false
+        val eqIdx = rawQuery.indexOf('=')
+        if (eqIdx <= 0) return false
+        val key = decodeQueryComponent(rawQuery.substring(0, eqIdx)) ?: return false
+        val value = decodeQueryComponent(rawQuery.substring(eqIdx + 1)) ?: return false
+        if (key != "host_id" || value.length > MAX_QUERY_VALUE_LENGTH || containsUnsafeChars(value)) {
+            return false
+        }
+        return ID_SEGMENT_RE.matches(value.trim())
     }
 
     internal fun targetsCurrentHost(link: String, host: HostProfileDto?): Boolean {
