@@ -1,4 +1,4 @@
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -12,12 +12,13 @@ import {
   DEFAULT_SHARD_CACHE_DIR_NAME,
   DEFAULT_TARGETS,
   MIN_PARALLEL_RAM_BYTES,
+  SHARD_CACHE_MANAGED_BY,
   SHARD_CACHE_MARKER,
+  SHARD_CACHE_SCHEMA,
   assertTargetsExist,
   collectLintableFiles,
   estimateBaseCommandLineChars,
   estimateCommandLineChars,
-  isLegacyEslintCacheFile,
   parseLintArgs,
   planShards,
   prepareShardCacheDir,
@@ -82,13 +83,13 @@ describe("parseLintArgs (strict safe-flag allowlist)", () => {
       "--max-warnings=0",
       "--cache",
       "--cache-location",
-      "../../.cache/web-eslintcache",
+      "../../.cache/web-eslintcache-v2",
       "--cache-strategy",
       "content",
     ]);
     expect(ci.delegateDirect).toBe(false);
     expect(ci.cacheEnabled).toBe(true);
-    expect(ci.cacheLocation).toBe("../../.cache/web-eslintcache");
+    expect(ci.cacheLocation).toBe("../../.cache/web-eslintcache-v2");
     expect(ci.forwardedFlags).toEqual([
       "--max-warnings=0",
       "--cache",
@@ -111,17 +112,23 @@ describe("parseLintArgs (strict safe-flag allowlist)", () => {
     expect(inlineForm.cacheLocation).toBe("../../.cache/custom");
   });
 
-  it("delegates to single-process ESLint for --cache=false, --no-cache, --cache-file, and --cache-location without --cache", () => {
+  it("delegates with prepended default targets for disabled cache flags, missing flag values, and dash-prefixed values", () => {
     for (const argv of [
       ["--max-warnings=0", "--cache=false", "--cache-location", "foo"],
       ["--max-warnings=0", "--no-cache", "--cache-location", "foo"],
       ["--max-warnings=0", "--cache", "--cache-file", "foo"],
       ["--max-warnings=0", "--cache-location", "foo"],
       ["--max-warnings=0", "--cache", "--no-cache"],
+      ["--max-warnings=0", "--cache-location"],
+      ["--max-warnings=0", "--ignore-pattern"],
+      ["--max-warnings=0", "--cache", "--cache-location", "--no-cache"],
+      ["--max-warnings=0", "--cache", "--cache-location=--no-cache"],
+      ["--max-warnings=0", "--cache", "--cache-strategy"],
+      ["--max-warnings=0", "--max-warnings"],
     ]) {
       const parsed = parseLintArgs(argv);
       expect(parsed.delegateDirect, argv.join(" ")).toBe(true);
-      expect(parsed.appendDefaultTargets, argv.join(" ")).toBe(true);
+      expect(parsed.prependDefaultTargets, argv.join(" ")).toBe(true);
       expect(parsed.cacheEnabled, argv.join(" ")).toBe(false);
     }
   });
@@ -143,14 +150,15 @@ describe("parseLintArgs (strict safe-flag allowlist)", () => {
     ]) {
       const parsed = parseLintArgs(argv);
       expect(parsed.delegateDirect, argv.join(" ")).toBe(true);
-      expect(parsed.appendDefaultTargets, argv.join(" ")).toBe(true);
+      expect(parsed.prependDefaultTargets, argv.join(" ")).toBe(true);
     }
   });
 
-  it("delegates verbatim without appending default targets for explicit targets, --, and meta flags", () => {
+  it("delegates verbatim without prepending default targets for explicit targets, --, and meta flags", () => {
     for (const argv of [
       ["--max-warnings=0", "src/main.tsx"],
       ["--max-warnings=0", "--format", "json", "src/main.tsx"],
+      ["--max-warnings=0", "--cache-location", "--no-cache", "src/main.tsx"],
       ["--max-warnings=0", "--", "--weird-file.ts"],
       ["--stdin", "--stdin-filename", "a.ts"],
       ["--print-config", "src/main.tsx"],
@@ -159,27 +167,52 @@ describe("parseLintArgs (strict safe-flag allowlist)", () => {
     ]) {
       const parsed = parseLintArgs(argv);
       expect(parsed.delegateDirect, argv.join(" ")).toBe(true);
-      expect(parsed.appendDefaultTargets, argv.join(" ")).toBe(false);
+      expect(parsed.prependDefaultTargets, argv.join(" ")).toBe(false);
     }
   });
 });
 
-describe("planShards & target parity", () => {
-  it("fails closed when any default target is missing", () => {
+describe("planShards & target discovery parity", () => {
+  it("fails closed with exitCode 2 when any default target is missing or has zero lintable files", async () => {
     const root = makeTempDir("lint-web-missing-");
     writeFiles(root, ["src/main.tsx"]);
+    fs.mkdirSync(path.join(root, "e2e"), { recursive: true });
+    fs.writeFileSync(path.join(root, "e2e/README.md"), "# docs only\n", "utf8");
 
     expect(() => assertTargetsExist(root, ["src", "vite.config.ts"])).toThrow(
       /Missing default @linger\/web lint target.*vite\.config\.ts/,
     );
-    expect(() =>
-      planShards(root, { targets: ["src", "vite.config.ts"] }),
-    ).toThrow(/vite\.config\.ts/);
+
+    expect(() => planShards(root, { targets: ["src", "e2e"] })).toThrow(
+      /No lintable files matching target "e2e"/,
+    );
+
+    const errCap = collectBufferWriter();
+    const missingCode = await runWebLint({
+      argv: ["--max-warnings=0"],
+      cwd: root,
+      targets: ["src", "vite.config.ts"],
+      stderr: errCap.writer,
+    });
+    expect(missingCode).toBe(2);
+    expect(errCap.toBuffer().toString("utf8")).toContain("vite.config.ts");
+
+    const emptyErrCap = collectBufferWriter();
+    const emptyCode = await runWebLint({
+      argv: ["--max-warnings=0"],
+      cwd: root,
+      targets: ["src", "e2e"],
+      stderr: emptyErrCap.writer,
+    });
+    expect(emptyCode).toBe(2);
+    expect(emptyErrCap.toBuffer().toString("utf8")).toContain('"e2e"');
   });
 
-  it("includes nested coverage/ directories while skipping recursive dist/ and node_modules/", () => {
-    const root = makeTempDir("lint-web-coverage-");
+  it("includes .js literals, nested coverage/, and nested .git/foo.js while skipping recursive dist/ and node_modules/", () => {
+    const root = makeTempDir("lint-web-discovery-");
     const expected = [
+      "helper.js",
+      "src/.git/foo.js",
       "src/features/demo/coverage/sample.ts",
       "src/features/demo/coverage/nested/helper.tsx",
       "src/main.tsx",
@@ -191,10 +224,11 @@ describe("planShards & target parity", () => {
       "src/node_modules/pkg/index.js",
     ]);
 
-    const discovered = collectLintableFiles(root, ["src"]).sort();
+    const targets = ["src", "helper.js"];
+    const discovered = collectLintableFiles(root, targets).sort();
     expect(discovered).toEqual([...expected].sort());
 
-    const shards = planShards(root, { targets: ["src"], maxShardFiles: 2 });
+    const shards = planShards(root, { targets, maxShardFiles: 2 });
     const covered = shards.flatMap((shard) =>
       collectLintableFiles(root, shard.paths),
     );
@@ -216,7 +250,7 @@ describe("planShards & target parity", () => {
     const winEslintBin =
       "C:\\Users\\runneradmin\\actions-runner\\_work\\linger\\linger\\node_modules\\.pnpm\\eslint@10.5.0_jiti@2.7.0\\node_modules\\eslint\\bin\\eslint.js";
     const winCacheDir =
-      "C:\\Users\\runneradmin\\actions-runner\\_work\\linger\\linger\\.cache\\web-eslintcache";
+      "C:\\Users\\runneradmin\\actions-runner\\_work\\linger\\linger\\.cache\\web-eslintcache-v2";
     const forwardedFlags = [
       "--max-warnings=0",
       "--cache",
@@ -271,7 +305,7 @@ describe("planShards & target parity", () => {
       "--cache-strategy",
       "content",
     ];
-    const cacheDir = path.resolve(webRoot, "../../.cache/web-eslintcache");
+    const cacheDir = path.resolve(webRoot, "../../.cache/web-eslintcache-v2");
     const baseCommandLineChars = estimateBaseCommandLineChars({
       execPath: process.execPath,
       eslintBin,
@@ -313,73 +347,139 @@ describe("planShards & target parity", () => {
   });
 });
 
-describe("prepareShardCacheDir & legacy cache validation", () => {
-  it("migrates verified legacy ESLint cache files and refuses unrelated files", () => {
-    const root = makeTempDir("lint-web-cache-");
+describe("prepareShardCacheDir (fail-closed directory & strict marker safety)", () => {
+  it("refuses any existing regular file (including personal JSON arrays) or symlink without deleting it", () => {
+    const root = makeTempDir("lint-web-cache-refuse-file-");
 
-    // Valid flatted ESLint cache array migrates cleanly to a managed directory.
-    const legacyPath = path.join(root, ".cache/web-eslintcache");
-    fs.mkdirSync(path.dirname(legacyPath), { recursive: true });
+    const personalJson = path.join(root, "records.json");
+    const personalPayload = JSON.stringify([{ name: "personal record" }]);
+    fs.writeFileSync(personalJson, personalPayload, "utf8");
+    expect(() => prepareShardCacheDir(root, "records.json", 2)).toThrow(
+      /must be a directory for sharded lint/,
+    );
+    expect(fs.statSync(personalJson).isFile()).toBe(true);
+    expect(fs.readFileSync(personalJson, "utf8")).toBe(personalPayload);
+
+    const emptyFile = path.join(root, "empty-file");
+    fs.writeFileSync(emptyFile, "", "utf8");
+    expect(() => prepareShardCacheDir(root, "empty-file", 2)).toThrow(
+      /must be a directory for sharded lint/,
+    );
+    expect(fs.statSync(emptyFile).isFile()).toBe(true);
+
+    const realDir = path.join(root, "real-dir");
+    fs.mkdirSync(realDir, { recursive: true });
+    const symlinkDir = path.join(root, "symlink-dir");
+    fs.symlinkSync(realDir, symlinkDir);
+    expect(() => prepareShardCacheDir(root, "symlink-dir", 2)).toThrow(
+      /must be a directory for sharded lint/,
+    );
+    expect(fs.lstatSync(symlinkDir).isSymbolicLink()).toBe(true);
+  });
+
+  it("refuses unmanaged non-empty directories, forged markers, and directories containing unowned files without mutating them", () => {
+    const root = makeTempDir("lint-web-cache-unmanaged-");
+
+    // Non-empty directory without marker -> fail closed, keep shard-00 untouched.
+    const unmanagedDir = path.join(root, "unmanaged");
+    fs.mkdirSync(unmanagedDir, { recursive: true });
     fs.writeFileSync(
-      legacyPath,
-      JSON.stringify([{ "/repo/apps/web/src/main.tsx": "1" }, { hash: "abc" }]),
+      path.join(unmanagedDir, "shard-00.eslintcache"),
+      "user-owned",
       "utf8",
     );
-    expect(isLegacyEslintCacheFile(legacyPath)).toBe(true);
+    expect(() => prepareShardCacheDir(root, "unmanaged", 2)).toThrow(
+      /non-empty unmanaged directory/,
+    );
+    expect(
+      fs.readFileSync(path.join(unmanagedDir, "shard-00.eslintcache"), "utf8"),
+    ).toBe("user-owned");
+    expect(fs.existsSync(path.join(unmanagedDir, SHARD_CACHE_MARKER))).toBe(
+      false,
+    );
 
-    const cacheDir = prepareShardCacheDir(root, ".cache/web-eslintcache", 2);
+    // Partial/forged marker -> fail closed, keep shard-123.eslintcache untouched.
+    const forgedDir = path.join(root, "forged");
+    fs.mkdirSync(forgedDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(forgedDir, SHARD_CACHE_MARKER),
+      JSON.stringify({ version: 1 }),
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(forgedDir, "shard-123.eslintcache"),
+      "keep-me",
+      "utf8",
+    );
+    expect(() => prepareShardCacheDir(root, "forged", 2)).toThrow(
+      /failed schema validation/,
+    );
+    expect(
+      fs.readFileSync(path.join(forgedDir, "shard-123.eslintcache"), "utf8"),
+    ).toBe("keep-me");
+
+    // Valid marker PLUS an unowned extra file -> fail closed, nothing deleted.
+    const mixedDir = path.join(root, "mixed");
+    fs.mkdirSync(mixedDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(mixedDir, SHARD_CACHE_MARKER),
+      JSON.stringify({
+        schema: SHARD_CACHE_SCHEMA,
+        managedBy: SHARD_CACHE_MANAGED_BY,
+        shards: ["shard-00.eslintcache", "shard-01.eslintcache"],
+      }),
+      "utf8",
+    );
+    fs.writeFileSync(path.join(mixedDir, "shard-00.eslintcache"), "ok", "utf8");
+    fs.writeFileSync(
+      path.join(mixedDir, "shard-123.eslintcache"),
+      "unowned",
+      "utf8",
+    );
+    expect(() => prepareShardCacheDir(root, "mixed", 1)).toThrow(
+      /unexpected unowned entry "shard-123\.eslintcache"/,
+    );
+    expect(fs.readdirSync(mixedDir).sort()).toEqual([
+      SHARD_CACHE_MARKER,
+      "shard-00.eslintcache",
+      "shard-123.eslintcache",
+    ]);
+  });
+
+  it("creates managed directory with strict marker and prunes only previously owned shards on shrink", () => {
+    const root = makeTempDir("lint-web-cache-managed-");
+    const cacheDir = prepareShardCacheDir(root, ".cache/web-eslintcache-v2", 3);
     expect(fs.statSync(cacheDir).isDirectory()).toBe(true);
-    expect(fs.existsSync(path.join(cacheDir, SHARD_CACHE_MARKER))).toBe(true);
 
-    // Managed directory prunes stale shard-*.eslintcache files only.
-    fs.writeFileSync(path.join(cacheDir, shardCacheFileName(0)), "ok", "utf8");
-    fs.writeFileSync(path.join(cacheDir, shardCacheFileName(1)), "ok", "utf8");
-    fs.writeFileSync(
-      path.join(cacheDir, shardCacheFileName(4)),
-      "stale",
-      "utf8",
-    );
-    fs.writeFileSync(path.join(cacheDir, "shard-123"), "keep", "utf8");
-    prepareShardCacheDir(root, ".cache/web-eslintcache", 2);
+    const marker = JSON.parse(
+      fs.readFileSync(path.join(cacheDir, SHARD_CACHE_MARKER), "utf8"),
+    ) as { schema: string; managedBy: string; shards: string[] };
+    expect(marker).toEqual({
+      schema: SHARD_CACHE_SCHEMA,
+      managedBy: SHARD_CACHE_MANAGED_BY,
+      shards: [
+        "shard-00.eslintcache",
+        "shard-01.eslintcache",
+        "shard-02.eslintcache",
+      ],
+    });
+
+    for (const name of marker.shards) {
+      fs.writeFileSync(path.join(cacheDir, name), "cached", "utf8");
+    }
+
+    // Shrink from 3 shards to 2 -> prunes shard-02.eslintcache only.
+    prepareShardCacheDir(root, ".cache/web-eslintcache-v2", 2);
     expect(fs.readdirSync(cacheDir).sort()).toEqual([
       SHARD_CACHE_MARKER,
       "shard-00.eslintcache",
       "shard-01.eslintcache",
-      "shard-123",
     ]);
 
-    // Unrelated file is NEVER deleted or replaced.
-    const unrelatedFile = path.join(root, "important.txt");
-    fs.writeFileSync(unrelatedFile, "do not delete me\n", "utf8");
-    expect(isLegacyEslintCacheFile(unrelatedFile)).toBe(false);
-    expect(() => prepareShardCacheDir(root, "important.txt", 2)).toThrow(
-      /Refusing to replace non-ESLint file/,
-    );
-    expect(fs.readFileSync(unrelatedFile, "utf8")).toBe("do not delete me\n");
-
-    // Unmanaged non-empty directory without marker NEVER gets pruned.
-    const userDir = path.join(root, "user-dir");
-    fs.mkdirSync(userDir, { recursive: true });
-    fs.writeFileSync(
-      path.join(userDir, "shard-99.eslintcache"),
-      "user",
-      "utf8",
-    );
-    fs.writeFileSync(path.join(userDir, "shard-123"), "user", "utf8");
-    prepareShardCacheDir(root, "user-dir", 1);
-    expect(fs.readdirSync(userDir).sort()).toEqual([
-      "shard-123",
-      "shard-99.eslintcache",
-    ]);
-    expect(fs.existsSync(path.join(userDir, SHARD_CACHE_MARKER))).toBe(false);
-  });
-
-  it("defaults to an isolated shard cache directory when --cache-location is omitted", () => {
-    const root = makeTempDir("lint-web-cache-default-");
-    const cacheDir = prepareShardCacheDir(root, undefined, 2);
-    expect(cacheDir).toBe(path.join(root, DEFAULT_SHARD_CACHE_DIR_NAME));
-    expect(fs.statSync(cacheDir).isDirectory()).toBe(true);
-    expect(fs.existsSync(path.join(cacheDir, SHARD_CACHE_MARKER))).toBe(true);
+    // Default location when --cache-location is omitted.
+    const defaultDir = prepareShardCacheDir(root, undefined, 2);
+    expect(defaultDir).toBe(path.join(root, DEFAULT_SHARD_CACHE_DIR_NAME));
+    expect(fs.existsSync(path.join(defaultDir, SHARD_CACHE_MARKER))).toBe(true);
   });
 });
 
@@ -414,7 +514,23 @@ describe("resolveConcurrency & resolveEslintBin", () => {
 });
 
 describe("runWebLint end-to-end hardening", () => {
-  it("never modifies or deletes unrelated cache files when delegated (--cache=false / --no-cache / --cache-file)", async () => {
+  it("prepends default targets before raw flags on missing-value flags and matches real ESLint exit 2 without creating directories", () => {
+    const lintScript = path.join(repoRoot, "scripts/lint-web.mjs");
+    for (const extraArgs of [
+      ["--max-warnings=0", "--cache-location"],
+      ["--max-warnings=0", "--ignore-pattern"],
+      ["--max-warnings=0", "--cache", "--cache-location", "--no-cache"],
+    ]) {
+      const result = spawnSync(process.execPath, [lintScript, ...extraArgs], {
+        cwd: webRoot,
+        encoding: "utf8",
+      });
+      expect(result.status, extraArgs.join(" ")).toBe(2);
+      expect(fs.existsSync(path.join(webRoot, "--no-cache"))).toBe(false);
+    }
+  });
+
+  it("performs zero filesystem mutations in lint-web.mjs when delegating --cache=false / --no-cache / --cache-file", async () => {
     const root = makeTempDir("lint-web-no-touch-");
     writeFiles(root, ["src/main.tsx"]);
 
@@ -431,11 +547,14 @@ describe("runWebLint end-to-end hardening", () => {
       `
 import fs from "node:fs";
 fs.appendFileSync(${JSON.stringify(callsLog)}, JSON.stringify(process.argv.slice(2)) + "\\n");
-process.exit(0);
+process.exitCode = 0;
 `,
       "utf8",
     );
 
+    // Note: real ESLint itself deletes --cache-location when --cache=false is
+    // passed; this test verifies lint-web.mjs itself delegates verbatim with
+    // default targets prepended and performs zero cache directory mutations.
     for (const argv of [
       ["--max-warnings=0", "--cache=false", "--cache-location", "keep-me.txt"],
       ["--max-warnings=0", "--no-cache", "--cache-location", "existing-dir"],
@@ -459,10 +578,23 @@ process.exit(0);
       .trim()
       .split("\n")
       .map((line) => JSON.parse(line) as string[]);
-    expect(calls.length).toBe(3);
-    for (const call of calls) {
-      expect(call.at(-1)).toBe("src");
-    }
+    expect(calls).toEqual([
+      [
+        "src",
+        "--max-warnings=0",
+        "--cache=false",
+        "--cache-location",
+        "keep-me.txt",
+      ],
+      [
+        "src",
+        "--max-warnings=0",
+        "--no-cache",
+        "--cache-location",
+        "existing-dir",
+      ],
+      ["src", "--max-warnings=0", "--cache", "--cache-file", "keep-me.txt"],
+    ]);
   });
 
   it("isolates per-shard cache paths, propagates non-zero exit, and preserves 1MB+ multibyte UTF-8 output verbatim", async () => {
@@ -476,8 +608,6 @@ process.exit(0);
       "src/c/six.ts",
     ]);
 
-    // Build a >1 MiB multibyte UTF-8 payload (4-byte emoji + 3-byte symbols)
-    // written in deliberately misaligned odd-byte chunks across pipe boundaries.
     const unitText = "\u{1F680}\u2603\u2713-shard-payload-";
     const bigStdout = unitText.repeat(60_000);
     const bigStderr = "\u{1F525}\u26A0-err-payload-".repeat(60_000);
@@ -502,7 +632,6 @@ fs.appendFileSync(${JSON.stringify(invocationsLog)}, JSON.stringify(args) + "\\n
 const { bigStdout, bigStderr } = JSON.parse(fs.readFileSync(${JSON.stringify(payloadPath)}, "utf8"));
 if (args.some((a) => a.includes("src/a"))) {
   const buf = Buffer.from(bigStdout, "utf8");
-  // Split mid-UTF-8-sequence (odd chunk size) to catch per-chunk string decoding bugs.
   for (let off = 0; off < buf.length; off += 65537) {
     process.stdout.write(buf.subarray(off, off + 65537));
   }
@@ -528,7 +657,7 @@ if (args.some((a) => a.includes("src/b"))) {
         "--max-warnings=0",
         "--cache",
         "--cache-location",
-        ".cache/web-eslintcache",
+        ".cache/web-eslintcache-v2",
         "--cache-strategy",
         "content",
       ],
@@ -555,7 +684,7 @@ if (args.some((a) => a.includes("src/b"))) {
       .map((line) => JSON.parse(line) as string[]);
     expect(calls.length).toBe(3);
 
-    const cacheLoc = path.join(root, ".cache/web-eslintcache");
+    const cacheLoc = path.join(root, ".cache/web-eslintcache-v2");
     const cachePaths = calls.map((call) => {
       const idx = call.indexOf("--cache-location");
       expect(idx).toBeGreaterThan(-1);
@@ -567,23 +696,32 @@ if (args.some((a) => a.includes("src/b"))) {
     }
   });
 
-  it("terminates and awaits sibling child processes when another shard hits spawn ENOENT", async () => {
+  it("flushes prior completed shard diagnostics and terminates siblings when a later shard hits spawn ENOENT", async () => {
     const root = makeTempDir("lint-web-enoent-");
     writeFiles(root, [
       "src/a/one.ts",
       "src/a/two.ts",
       "src/b/three.ts",
       "src/b/four.ts",
+      "src/c/five.ts",
+      "src/c/six.ts",
     ]);
 
     const pidFile = path.join(root, "sibling.pid");
-    const sleeper = path.join(root, "sleeper.mjs");
+    const helperBin = path.join(root, "helper.mjs");
     fs.writeFileSync(
-      sleeper,
+      helperBin,
       `
 import fs from "node:fs";
-fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid), "utf8");
-setTimeout(() => {}, 30_000);
+const args = process.argv.slice(2);
+if (args.some((a) => a.includes("src/a"))) {
+  process.stdout.write("PRIOR_SHARD_DIAGNOSTIC_OK\\n");
+  process.stderr.write("PRIOR_SHARD_WARNING_ERR\\n");
+  process.exitCode = 1;
+} else {
+  fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid), "utf8");
+  setTimeout(() => {}, 30_000);
+}
 `,
       "utf8",
     );
@@ -592,16 +730,15 @@ setTimeout(() => {}, 30_000);
     const waitBuf = new Int32Array(new SharedArrayBuffer(4));
     const controlledSpawn: typeof spawn = (command, args, options) => {
       spawnCount += 1;
-      if (spawnCount === 1) {
+      if (spawnCount <= 2) {
         return spawn(command, args, options);
       }
-      // Wait until the real sibling OS child has booted and written its PID so
-      // we deterministically prove live sibling termination on ENOENT.
+      // Shard 0 completed quickly and worker 0 now spawns shard 2; wait until
+      // sibling shard 1 has booted and written its PID, then fail with ENOENT.
       const deadline = Date.now() + 5_000;
       while (!fs.existsSync(pidFile) && Date.now() < deadline) {
         Atomics.wait(waitBuf, 0, 0, 20);
       }
-      // Trigger a genuine OS ENOENT spawn error on the second concurrent shard.
       return spawn(
         path.join(root, "definitely-nonexistent-binary-for-enoent-test"),
         args,
@@ -618,7 +755,7 @@ setTimeout(() => {}, 30_000);
         cwd: root,
         env: { ...process.env, WEB_LINT_CONCURRENCY: "2" },
         totalMemBytes: 32 * 1024 ** 3,
-        eslintBin: sleeper,
+        eslintBin: helperBin,
         targets: ["src"],
         maxShardFiles: 2,
         stdout: outCap.writer,
@@ -627,7 +764,15 @@ setTimeout(() => {}, 30_000);
       }),
     ).rejects.toMatchObject({ code: "ENOENT" });
 
-    // The sibling OS child must have booted and already be terminated & reaped.
+    // Earlier completed shard diagnostics must have been flushed before exit.
+    expect(outCap.toBuffer().toString("utf8")).toContain(
+      "PRIOR_SHARD_DIAGNOSTIC_OK",
+    );
+    expect(errCap.toBuffer().toString("utf8")).toContain(
+      "PRIOR_SHARD_WARNING_ERR",
+    );
+
+    // Live sibling child must already be terminated and reaped.
     expect(fs.existsSync(pidFile)).toBe(true);
     const siblingPid = Number.parseInt(
       fs.readFileSync(pidFile, "utf8").trim(),
@@ -642,6 +787,86 @@ setTimeout(() => {}, 30_000);
     expect(alive).toBe(false);
   });
 
+  it("escalates promptly to SIGKILL on external SIGTERM when a child ignores SIGTERM", async () => {
+    const root = makeTempDir("lint-web-sigkill-");
+    writeFiles(root, ["src/a/one.ts", "src/a/two.ts"]);
+
+    const grandchildPidFile = path.join(root, "grandchild.pid");
+    const stubbornChild = path.join(root, "stubborn.mjs");
+    fs.writeFileSync(
+      stubbornChild,
+      `
+import fs from "node:fs";
+process.on("SIGTERM", () => {
+  // Deliberately ignore SIGTERM to verify bounded SIGKILL escalation.
+});
+fs.writeFileSync(${JSON.stringify(grandchildPidFile)}, String(process.pid), "utf8");
+setTimeout(() => {}, 15_000);
+`,
+      "utf8",
+    );
+
+    const lintWebUrl = pathToFileURL(
+      path.join(repoRoot, "scripts/lint-web.mjs"),
+    ).href;
+    const parentRunner = path.join(root, "parent.mjs");
+    fs.writeFileSync(
+      parentRunner,
+      `
+import { runWebLint } from ${JSON.stringify(lintWebUrl)};
+const code = await runWebLint({
+  argv: ["--max-warnings=0"],
+  cwd: ${JSON.stringify(root)},
+  eslintBin: ${JSON.stringify(stubbornChild)},
+  targets: ["src"],
+  maxShardFiles: 2,
+  killGraceMs: 400,
+});
+process.exitCode = code;
+`,
+      "utf8",
+    );
+
+    const parent = spawn(process.execPath, [parentRunner], {
+      cwd: root,
+      stdio: "ignore",
+    });
+
+    const waitDeadline = Date.now() + 5_000;
+    while (!fs.existsSync(grandchildPidFile) && Date.now() < waitDeadline) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    expect(fs.existsSync(grandchildPidFile)).toBe(true);
+    const grandchildPid = Number.parseInt(
+      fs.readFileSync(grandchildPidFile, "utf8").trim(),
+      10,
+    );
+
+    const t0 = Date.now();
+    parent.kill("SIGTERM");
+    const exitResult = await new Promise<{
+      code: number | null;
+      signal: NodeJS.Signals | null;
+    }>((resolve) => {
+      parent.on("close", (code, signal) => resolve({ code, signal }));
+    });
+    const elapsedMs = Date.now() - t0;
+
+    // Must escalate to SIGKILL promptly (~400ms grace), nowhere near 15s timeout.
+    expect(elapsedMs).toBeLessThan(3_000);
+    expect(exitResult.code === 143 || exitResult.signal === "SIGTERM").toBe(
+      true,
+    );
+
+    let grandchildAlive = true;
+    try {
+      process.kill(grandchildPid, 0);
+    } catch {
+      grandchildAlive = false;
+    }
+    expect(grandchildAlive).toBe(false);
+  });
+
   it("delegates verbatim via pathToFileURL ESM import when given an explicit file path", () => {
     const root = makeTempDir("lint-web-direct-");
     writeFiles(root, ["src/main.tsx"]);
@@ -652,7 +877,7 @@ setTimeout(() => {}, 30_000);
       `
 import fs from "node:fs";
 fs.appendFileSync(${JSON.stringify(invocationsLog)}, JSON.stringify(process.argv.slice(2)) + "\\n");
-process.exit(0);
+process.exitCode = 0;
 `,
       "utf8",
     );
