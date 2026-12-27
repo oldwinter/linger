@@ -23,6 +23,8 @@ export function workloadKindForModelCall(
     case "profile":
     case "insight":
       return "profile_insight";
+    case "personal_pulse":
+      return "personal_pulse";
     case "meeting_notes":
     case "voice_ask":
       return "voice";
@@ -33,6 +35,20 @@ export function workloadKindForModelCall(
     case "triage":
       return "triage";
   }
+}
+
+function resolveWorkloadOverrideForKind(
+  placement: ModelPlacement,
+  workload: SystemWorkloadKind,
+) {
+  const direct = placement.workloadOverrides?.[workload];
+  if (direct) return direct;
+  // Personal Pulse smoothly falls back to profile_insight when no dedicated
+  // personal_pulse route is configured, before inheriting the base placement.
+  if (workload === "personal_pulse") {
+    return placement.workloadOverrides?.profile_insight;
+  }
+  return undefined;
 }
 
 export function applyWorkloadOverride(
@@ -47,7 +63,7 @@ export function applyWorkloadOverride(
   const workload =
     target.workloadKind ?? (kind ? workloadKindForModelCall(kind) : undefined);
   if (!workload) return { placement, overridden: false };
-  const override = placement.workloadOverrides?.[workload];
+  const override = resolveWorkloadOverrideForKind(placement, workload);
   if (!override) return { placement, overridden: false };
   const {
     model: _baseModel,

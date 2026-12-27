@@ -2505,6 +2505,7 @@ const (
 	ModelCallKindInsight          ModelCallKind = "insight"
 	ModelCallKindMeetingNotes     ModelCallKind = "meeting_notes"
 	ModelCallKindMemory           ModelCallKind = "memory"
+	ModelCallKindPersonalPulse    ModelCallKind = "personal_pulse"
 	ModelCallKindProfile          ModelCallKind = "profile"
 	ModelCallKindTriage           ModelCallKind = "triage"
 	ModelCallKindVoiceAsk         ModelCallKind = "voice_ask"
@@ -2525,6 +2526,8 @@ func (e ModelCallKind) Valid() bool {
 	case ModelCallKindMeetingNotes:
 		return true
 	case ModelCallKindMemory:
+		return true
+	case ModelCallKindPersonalPulse:
 		return true
 	case ModelCallKindProfile:
 		return true

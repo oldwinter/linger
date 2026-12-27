@@ -11513,6 +11513,45 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/personal-pulse/curation": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Read the signed-in Human's Personal Pulse curation focus, muted topics, and nightly synthesis schedule. */
+    get: operations["getPersonalPulseCuration"];
+    /** Update the signed-in Human's Personal Pulse curation focus, muted topics, or morning synthesis schedule. */
+    put: operations["updatePersonalPulseCuration"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/personal-pulse/dream-curation-status": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Read lightweight nightly Dreaming rule counts, queued clues, and Pulse synthesis schedule status without loading full Moments. */
+    get: operations["getPersonalPulseDreamCurationStatus"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/crew/overview": {
     parameters: {
       query?: never;
@@ -30483,6 +30522,19 @@ export interface components {
       | "stay_silent"
       | "keep_note"
       | "acknowledge";
+    PersonalIdeaEvidenceItem: {
+      label: string;
+      kind: string;
+      ref?: string;
+      date?: string;
+    };
+    PersonalMomentRecommendedAction: {
+      label: string;
+      /** @enum {string} */
+      action_kind: "chat" | "open" | "delegate" | "verify" | "review";
+      route_path?: string;
+      run_prompt?: string;
+    };
     PersonalMomentItem: {
       key: string;
       category: components["schemas"]["PersonalMomentCategory"];
@@ -30502,6 +30554,9 @@ export interface components {
       muted?: boolean;
       priority_score?: number;
       goal_id?: components["schemas"]["Id"];
+      evidence_refs?: components["schemas"]["PersonalIdeaEvidenceItem"][];
+      recommended_action?: components["schemas"]["PersonalMomentRecommendedAction"];
+      topic_signature?: string;
     };
     PersonalMomentsDreamingRule: {
       id: string;
@@ -30515,6 +30570,11 @@ export interface components {
      * @enum {string}
      */
     PersonalPulseSynthesisMode: "llm" | "deterministic";
+    /**
+     * @description Whether a persisted Pulse edition was synthesized by an LLM or built from offline human-voice fallback templates.
+     * @enum {string}
+     */
+    PersonalPulseGenerationSource: "llm" | "fallback";
     PersonalMomentsEditionResponse: {
       edition_slot: components["schemas"]["PersonalMomentsEditionSlot"];
       reference_day: string;
@@ -30536,6 +30596,14 @@ export interface components {
       synthesis_mode?: components["schemas"]["PersonalPulseSynthesisMode"];
       /** @description Actionable localized editorial takeaways, blockers, and next-step cues. */
       highlights?: string[];
+      generation_source?: components["schemas"]["PersonalPulseGenerationSource"];
+      /** @description True while an asynchronous synthesis job is currently refreshing this edition in the background. */
+      generating?: boolean;
+      model_name?: string;
+      /** @description Number of top curated cards placed in the primary Moments stream (capped at 5). */
+      curated_count?: number;
+      /** @description Additional lower-priority Moments placed outside the curated top-5 primary stream. */
+      overflow_moments?: components["schemas"]["PersonalMomentItem"][];
     };
     PersonalMomentFeedbackRequest: {
       moment_key: string;
@@ -30553,6 +30621,10 @@ export interface components {
       /** @description Optional snooze duration in hours for follow_up_later (defaults to 8 hours). */
       snooze_hours?: number;
       locale?: string;
+      /** @description Optional semantic topic signature for 30-day negative-feedback suppression. */
+      topic_signature?: string;
+      /** @description Optional entity anchors associated with the suppressed topic. */
+      entity_anchors?: string[];
     };
     PersonalMomentFeedbackResponse: {
       moment_key: string;
@@ -30585,12 +30657,16 @@ export interface components {
      * @enum {string}
      */
     PersonalIdeaStatus: "fresh" | "incubating" | "promoted" | "dismissed";
-    PersonalIdeaEvidenceItem: {
-      label: string;
-      kind: string;
-      ref?: string;
-      date?: string;
-    };
+    /**
+     * @description Actionable human-first category of a suggested or captured Idea.
+     * @enum {string}
+     */
+    PersonalIdeaSuggestionCategory:
+      | "errand"
+      | "connection"
+      | "unblock"
+      | "wiki_gap"
+      | "manual";
     PersonalIdea: {
       id: components["schemas"]["Id"];
       tenant_id: components["schemas"]["Id"];
@@ -30609,6 +30685,11 @@ export interface components {
       last_run_room_id?: string;
       /** @description Normalized language tag used when auto-distilling this Idea (e.g. zh-CN or en). */
       locale?: string;
+      suggestion_category?: components["schemas"]["PersonalIdeaSuggestionCategory"];
+      /** @description Ready-to-run natural language prompt for handing this Idea directly to Another Me. */
+      run_prompt?: string;
+      /** @description Semantic topic signature used for cross-source deduplication and negative-feedback cooldown. */
+      topic_signature?: string;
       created_at: components["schemas"]["Timestamp"];
       updated_at: components["schemas"]["Timestamp"];
     };
@@ -30631,6 +30712,8 @@ export interface components {
       origin_kind?: components["schemas"]["PersonalIdeaOriginKind"];
       tags?: string[];
       evidence?: components["schemas"]["PersonalIdeaEvidenceItem"][];
+      suggestion_category?: components["schemas"]["PersonalIdeaSuggestionCategory"];
+      run_prompt?: string;
     };
     DistillPersonalIdeasRequest: {
       /** @description Preferred output language tag (e.g. zh-CN or en). */
@@ -30660,6 +30743,8 @@ export interface components {
       suggested_first_step?: string;
       tags?: string[];
       last_run_room_id?: string;
+      suggestion_category?: components["schemas"]["PersonalIdeaSuggestionCategory"];
+      run_prompt?: string;
     };
     /** @enum {string} */
     PersonalGoalCadence: "daily" | "weekly" | "on_change" | "manual";
@@ -30760,6 +30845,8 @@ export interface components {
       recommended_next_action?: components["schemas"]["PersonalGoalNextAction"];
       /** @description Localized concrete next-step recommendation derived from live Goal checkpoints, linked tasks, and cadence. */
       recommended_next_step?: string;
+      /** @description Optional coach-style LLM next-step nudge synthesized for this active Goal. */
+      next_step_nudge?: string;
       last_checkin_at?: components["schemas"]["Timestamp"];
       created_at: components["schemas"]["Timestamp"];
       updated_at: components["schemas"]["Timestamp"];
@@ -30839,6 +30926,33 @@ export interface components {
     SpawnPersonalGoalWorkItemResponse: {
       goal: components["schemas"]["PersonalGoal"];
       work_item: components["schemas"]["WorkItem"];
+    };
+    PersonalPulseCuration: {
+      /** @description Owner's explicit natural-language curation directive for upcoming Pulse editions. */
+      focus_prompt: string;
+      muted_topics: string[];
+      auto_nightly_enabled: boolean;
+      local_morning_hour: number;
+      timezone: string;
+      updated_at?: components["schemas"]["Timestamp"];
+    };
+    UpdatePersonalPulseCurationRequest: {
+      focus_prompt?: string;
+      muted_topics?: string[];
+      auto_nightly_enabled?: boolean;
+      local_morning_hour?: number;
+      timezone?: string;
+    };
+    PersonalPulseDreamCurationStatusResponse: {
+      active_proactive_rules: number;
+      shadow_proactive_rules: number;
+      clues_count: number;
+      dreaming_rules: components["schemas"]["PersonalMomentsDreamingRule"][];
+      auto_nightly_enabled: boolean;
+      local_morning_hour: number;
+      timezone: string;
+      last_synthesized_at?: components["schemas"]["Timestamp"];
+      generating?: boolean;
     };
     /** @enum {string} */
     CrewAvailabilityStatus: "ready" | "offline" | "unconfigured";
@@ -53933,6 +54047,84 @@ export interface operations {
       404: components["responses"]["NotFound"];
       409: components["responses"]["Conflict"];
       413: components["responses"]["PayloadTooLarge"];
+    };
+  };
+  getPersonalPulseCuration: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Current Personal Pulse curation preferences. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["PersonalPulseCuration"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  updatePersonalPulseCuration: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["UpdatePersonalPulseCurationRequest"];
+      };
+    };
+    responses: {
+      /** @description Saved Personal Pulse curation preferences. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["PersonalPulseCuration"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      413: components["responses"]["PayloadTooLarge"];
+    };
+  };
+  getPersonalPulseDreamCurationStatus: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Lightweight nightly Dreaming and curation status summary. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["PersonalPulseDreamCurationStatusResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
     };
   };
   getCrewOverview: {

@@ -9521,6 +9521,10 @@ paths:
     $ref: '../paths/teamhub-public-personal-pulse.yaml#/tenantPersonalGoal'
   /v0/tenants/{tenantId}/personal-pulse/goals/{goalId}/spawn-work-item:
     $ref: '../paths/teamhub-public-personal-pulse.yaml#/tenantPersonalGoalSpawnWorkItem'
+  /v0/tenants/{tenantId}/personal-pulse/curation:
+    $ref: '../paths/teamhub-public-personal-pulse.yaml#/tenantPersonalPulseCuration'
+  /v0/tenants/{tenantId}/personal-pulse/dream-curation-status:
+    $ref: '../paths/teamhub-public-personal-pulse.yaml#/tenantPersonalPulseDreamCurationStatus'
   /v0/tenants/{tenantId}/crew/overview:
     $ref: '../paths/teamhub-public-crew.yaml#/crewOverview'
   /v0/tenants/{tenantId}/crew/diagnose:
