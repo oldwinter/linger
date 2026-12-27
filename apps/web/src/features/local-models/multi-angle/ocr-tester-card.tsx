@@ -44,6 +44,148 @@ import {
 const ONNX_ENGINE_ID = "onnx-runtime";
 const PP_OCRV6_MODEL_ID = "pp-ocrv6-medium";
 
+const BUSY_MULTIMODAL_STATES = new Set<string>([
+  "downloading",
+  "installing",
+  "removing",
+  "uninstalling",
+  "loading",
+  "starting",
+]);
+
+const VALID_MODEL_STATES = new Set<string>([
+  "absent",
+  "downloading",
+  "installed",
+  "removing",
+  "failed",
+]);
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function normalizeActionTargetKey(
+  targetKey: string | null | undefined,
+): string | null {
+  if (typeof targetKey !== "string") return null;
+  const colonIndex = targetKey.indexOf(":");
+  if (colonIndex < 0) return targetKey.trim();
+  return `${targetKey.slice(0, colonIndex).trim()}:${targetKey.slice(colonIndex + 1).trim()}`;
+}
+
+function isBusyMultimodalRow(row: {
+  readonly job?: unknown;
+  readonly state?: unknown;
+}): boolean {
+  const job = row.job;
+  if (isPlainObject(job) && job.status === "running") {
+    return true;
+  }
+  if (typeof row.state !== "string") return false;
+  return BUSY_MULTIMODAL_STATES.has(row.state.trim().toLowerCase());
+}
+
+function isDownloadingModelRow(row: {
+  readonly job?: unknown;
+  readonly state?: unknown;
+}): boolean {
+  if (
+    typeof row.state === "string" &&
+    row.state.trim().toLowerCase() === "downloading"
+  ) {
+    return true;
+  }
+  const job = row.job;
+  return (
+    isPlainObject(job) &&
+    job.status === "running" &&
+    typeof job.action === "string" &&
+    job.action.trim().toLowerCase() === "download"
+  );
+}
+
+function hasUnknownOrMissingModelState(row: {
+  readonly state?: unknown;
+}): boolean {
+  return typeof row.state !== "string" || !VALID_MODEL_STATES.has(row.state);
+}
+
+interface DownloadTargetRestriction {
+  readonly busy: boolean;
+  readonly denied: boolean;
+  readonly downloading: boolean;
+  readonly unknownState: boolean;
+  readonly unsupportedReason: string;
+}
+
+function inspectDownloadTargetRestriction(
+  rawModels: readonly unknown[],
+  normalizedModels: readonly LocalMultimodalModelView[],
+  targetId: string,
+): DownloadTargetRestriction {
+  const normalizedTargetId = targetId.trim();
+  let busy = false;
+  let denied = false;
+  let downloading = false;
+  let unknownState = false;
+  let unsupportedReason = "";
+
+  const inspectRow = (row: {
+    readonly can_download?: unknown;
+    readonly job?: unknown;
+    readonly state?: unknown;
+    readonly supported?: unknown;
+    readonly unsupported_reason?: unknown;
+  }) => {
+    if (isBusyMultimodalRow(row)) {
+      busy = true;
+    }
+    if (isDownloadingModelRow(row)) {
+      downloading = true;
+    }
+    if (hasUnknownOrMissingModelState(row)) {
+      unknownState = true;
+    }
+    if (row.supported === false || row.can_download === false) {
+      denied = true;
+    }
+    if (
+      !unsupportedReason &&
+      typeof row.unsupported_reason === "string" &&
+      row.unsupported_reason.trim().length > 0
+    ) {
+      unsupportedReason = row.unsupported_reason.trim();
+    }
+  };
+
+  for (const rawModel of rawModels) {
+    if (
+      !isPlainObject(rawModel) ||
+      typeof rawModel.id !== "string" ||
+      rawModel.id.trim() !== normalizedTargetId
+    ) {
+      continue;
+    }
+    inspectRow(rawModel);
+  }
+
+  for (const model of normalizedModels) {
+    if (model.id.trim() !== normalizedTargetId) {
+      continue;
+    }
+    inspectRow(model);
+  }
+
+  return {
+    busy,
+    denied,
+    downloading,
+    unknownState,
+    unsupportedReason,
+  };
+}
+
 function selectOcrModel(
   models: readonly LocalMultimodalModelView[],
   designatedModelId: string | undefined,
@@ -60,10 +202,11 @@ function selectOcrModel(
       continue;
     }
 
+    const normalizedModelId = model.id.trim();
     const isDesignated =
       normalizedDesignatedId !== undefined &&
-      model.id === normalizedDesignatedId;
-    const isCanonical = model.id === PP_OCRV6_MODEL_ID;
+      normalizedModelId === normalizedDesignatedId;
+    const isCanonical = normalizedModelId === PP_OCRV6_MODEL_ID;
     const isOnnxEngine = model.engine === ONNX_ENGINE_ID;
     const hasEngine =
       typeof model.engine === "string" && model.engine.trim().length > 0;
@@ -272,13 +415,29 @@ export function OcrTesterCard({
     [liveStatus],
   );
   const liveOcr = normalizedLiveStatus?.ocr;
-  const onnxEngine: LocalMultimodalEngineView | undefined = (
+  const matchingOnnxEngines: readonly LocalMultimodalEngineView[] = (
     normalizedLiveStatus?.engines ?? []
-  ).find((eng) => eng.id === ONNX_ENGINE_ID);
+  ).filter((eng) => eng.id.trim() === ONNX_ENGINE_ID);
+  const onnxEngine: LocalMultimodalEngineView | undefined =
+    matchingOnnxEngines[0];
   const ocrModel: LocalMultimodalModelView | undefined = selectOcrModel(
     normalizedLiveStatus?.models ?? [],
     liveOcr?.model,
   );
+  const downloadTargetId =
+    typeof ocrModel?.id === "string" && ocrModel.id.trim().length > 0
+      ? ocrModel.id.trim()
+      : PP_OCRV6_MODEL_ID;
+  const rawModels =
+    isPlainObject(liveStatus) && Array.isArray(liveStatus.models)
+      ? liveStatus.models
+      : [];
+  const downloadTargetRestriction = inspectDownloadTargetRestriction(
+    rawModels,
+    normalizedLiveStatus?.models ?? [],
+    downloadTargetId,
+  );
+  const normalizedPendingTargetKey = normalizeActionTargetKey(pendingTargetKey);
 
   const engineInstalled =
     liveOcr?.engine_ready !== undefined
@@ -293,11 +452,12 @@ export function OcrTesterCard({
       ? liveOcr.installed === true
       : engineInstalled && modelInstalled;
   const engineInstalling =
-    onnxEngine?.state === "installing" ||
-    pendingTargetKey === `engine:${ONNX_ENGINE_ID}`;
+    matchingOnnxEngines.some((eng) => eng.state === "installing") ||
+    normalizedPendingTargetKey === `engine:${ONNX_ENGINE_ID}`;
   const modelDownloading =
     ocrModel?.state === "downloading" ||
-    pendingTargetKey === `model:${ocrModel?.id ?? PP_OCRV6_MODEL_ID}`;
+    downloadTargetRestriction.downloading ||
+    normalizedPendingTargetKey === `model:${downloadTargetId}`;
 
   const canManage = Boolean(
     normalizedLiveStatus?.available === true &&
@@ -342,7 +502,7 @@ export function OcrTesterCard({
         {
           image_base64: selectedFile.base64,
           mime_type: selectedFile.mimeType,
-          model: ocrModel?.id ?? PP_OCRV6_MODEL_ID,
+          model: downloadTargetId,
         },
         controller.signal,
       );
@@ -484,36 +644,46 @@ export function OcrTesterCard({
   if (!ocrReady) {
     const needsEngine = !engineInstalled;
     const actionPending = needsEngine ? engineInstalling : modelDownloading;
-    const engineSupported =
-      onnxEngine?.supported === undefined
-        ? true
-        : onnxEngine.supported === true;
-    const engineCanInstall =
-      onnxEngine?.can_install === undefined
-        ? true
-        : onnxEngine.can_install === true;
+    const engineSupported = !matchingOnnxEngines.some(
+      (eng) => eng.supported === false,
+    );
+    const engineCanInstall = !matchingOnnxEngines.some(
+      (eng) => eng.can_install === false,
+    );
+    const engineBusy = matchingOnnxEngines.some((eng) =>
+      isBusyMultimodalRow(eng),
+    );
     const modelSupported =
       ocrModel?.supported === undefined ? true : ocrModel.supported === true;
     const modelCanDownload =
       ocrModel?.can_download === undefined
         ? true
         : ocrModel.can_download === true;
+    const modelTargetAllowed =
+      !downloadTargetRestriction.busy &&
+      !downloadTargetRestriction.unknownState &&
+      !downloadTargetRestriction.denied;
     const actionAllowed = needsEngine
-      ? engineSupported && engineCanInstall
-      : modelSupported && modelCanDownload;
+      ? engineSupported && engineCanInstall && !engineBusy
+      : modelSupported && modelCanDownload && modelTargetAllowed;
     const engineUnsupportedReason =
-      typeof onnxEngine?.unsupported_reason === "string"
-        ? onnxEngine.unsupported_reason.trim()
-        : "";
+      matchingOnnxEngines
+        .map((eng) =>
+          typeof eng.unsupported_reason === "string"
+            ? eng.unsupported_reason.trim()
+            : "",
+        )
+        .find((reason) => reason.length > 0) ?? "";
     const modelUnsupportedReason =
-      typeof ocrModel?.unsupported_reason === "string"
+      (typeof ocrModel?.unsupported_reason === "string"
         ? ocrModel.unsupported_reason.trim()
-        : "";
-    const disabledReason = !actionAllowed
-      ? needsEngine
-        ? engineUnsupportedReason || t(m.ocrTesterActionUnavailableHint)
-        : modelUnsupportedReason || t(m.ocrTesterActionUnavailableHint)
-      : null;
+        : "") || downloadTargetRestriction.unsupportedReason;
+    const disabledReason =
+      !actionPending && !actionAllowed
+        ? needsEngine
+          ? engineUnsupportedReason || t(m.ocrTesterActionUnavailableHint)
+          : modelUnsupportedReason || t(m.ocrTesterActionUnavailableHint)
+        : null;
 
     return (
       <section
@@ -555,13 +725,14 @@ export function OcrTesterCard({
               <Button
                 disabled={actionPending || !actionAllowed}
                 loading={actionPending}
-                onClick={() =>
+                onClick={() => {
+                  if (actionPending || !actionAllowed) return;
                   onManageAction?.({
                     action: "install",
                     target_id: ONNX_ENGINE_ID,
                     target_type: "engine",
-                  })
-                }
+                  });
+                }}
                 size="compact"
                 tone="primary"
               >
@@ -571,13 +742,14 @@ export function OcrTesterCard({
               <Button
                 disabled={actionPending || !actionAllowed}
                 loading={actionPending}
-                onClick={() =>
+                onClick={() => {
+                  if (actionPending || !actionAllowed) return;
                   onManageAction?.({
                     action: "download",
-                    target_id: ocrModel?.id ?? PP_OCRV6_MODEL_ID,
+                    target_id: downloadTargetId,
                     target_type: "model",
-                  })
-                }
+                  });
+                }}
                 size="compact"
                 tone="primary"
               >

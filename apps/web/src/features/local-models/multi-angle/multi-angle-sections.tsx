@@ -103,6 +103,15 @@ function isDestructiveTargetBlocked(
   return !validStates.has(row.state);
 }
 
+function normalizeActionTargetKey(
+  targetKey: string | null | undefined,
+): string | null {
+  if (typeof targetKey !== "string") return null;
+  const colonIndex = targetKey.indexOf(":");
+  if (colonIndex < 0) return targetKey.trim();
+  return `${targetKey.slice(0, colonIndex).trim()}:${targetKey.slice(colonIndex + 1).trim()}`;
+}
+
 function isNonNullObject<T extends object>(
   value: T | null | undefined,
 ): value is T {
@@ -581,6 +590,7 @@ function CrossPlatformEngineRow({
   const canUninstall = engine.can_uninstall === true;
   const supportsServiceControl = engine.supports_service_control === true;
   const engineId = typeof engine.id === "string" ? engine.id : "";
+  const engineTargetId = engineId.trim();
   const engineName =
     typeof engine.name === "string" && engine.name.trim()
       ? engine.name
@@ -589,9 +599,9 @@ function CrossPlatformEngineRow({
     typeof engine.version === "string" && engine.version.trim()
       ? engine.version
       : null;
-  const isOnnx = engineId === "onnx-runtime";
-  const key = `engine:${engineId}`;
-  const pending = pendingTargetKey === key;
+  const isOnnx = engineTargetId === "onnx-runtime";
+  const key = `engine:${engineTargetId}`;
+  const pending = normalizeActionTargetKey(pendingTargetKey) === key;
   const engineState: string | undefined =
     typeof engine.state === "string" ? engine.state : undefined;
   const engineStateBusy = targetBusy || isBusyMultimodalRow(engine);
@@ -787,13 +797,14 @@ function CrossPlatformModelRow({
   const canDownload = model.can_download === true;
   const canRemove = model.can_remove === true;
   const modelId = typeof model.id === "string" ? model.id : "";
+  const modelTargetId = modelId.trim();
   const modelName =
     typeof model.name === "string" && model.name.trim() ? model.name : modelId;
   const quantization =
     typeof model.quantization === "string" ? model.quantization : "";
   const isOnnx = model.engine === "onnx-runtime";
-  const key = `model:${modelId}`;
-  const pending = pendingTargetKey === key;
+  const key = `model:${modelTargetId}`;
+  const pending = normalizeActionTargetKey(pendingTargetKey) === key;
   const modelState: string | undefined =
     typeof model.state === "string" ? model.state : undefined;
   const modelStateBusy = targetBusy || isBusyMultimodalRow(model);
@@ -1058,30 +1069,33 @@ export function MultiAngleMultimodalPanel({
   const busyEngineIds = new Set<string>();
   const blockedEngineUninstallIds = new Set<string>();
   for (const eng of allEngines) {
+    const engineTargetId = eng.id.trim();
     if (isBusyMultimodalRow(eng)) {
-      busyEngineIds.add(eng.id);
+      busyEngineIds.add(engineTargetId);
     }
     if (isDestructiveTargetBlocked(eng, VALID_ENGINE_STATES)) {
-      blockedEngineUninstallIds.add(eng.id);
+      blockedEngineUninstallIds.add(engineTargetId);
     }
   }
   const busyModelIds = new Set<string>();
   const blockedModelRemoveIds = new Set<string>();
   for (const mdl of allModels) {
+    const modelTargetId = mdl.id.trim();
     if (isBusyMultimodalRow(mdl)) {
-      busyModelIds.add(mdl.id);
+      busyModelIds.add(modelTargetId);
     }
     if (isDestructiveTargetBlocked(mdl, VALID_MODEL_STATES)) {
-      blockedModelRemoveIds.add(mdl.id);
+      blockedModelRemoveIds.add(modelTargetId);
     }
   }
   const engines = allEngines.filter((eng) => {
     if (focus === "all") return true;
+    const engineTargetId = eng.id.trim();
     if (focus === "retrieval") {
-      return eng.modality === "retrieval" || eng.id === "onnx-runtime";
+      return eng.modality === "retrieval" || engineTargetId === "onnx-runtime";
     }
     if (focus === "ocr") {
-      return eng.modality === "ocr" || eng.id === "onnx-runtime";
+      return eng.modality === "ocr" || engineTargetId === "onnx-runtime";
     }
     return eng.modality === "image" || eng.modality === "video";
   });
@@ -1163,35 +1177,43 @@ export function MultiAngleMultimodalPanel({
                 engines.length > 1 && "sm:grid-cols-2",
               )}
             >
-              {engines.map((engine) => (
-                <CrossPlatformEngineRow
-                  canMutate={canMutate}
-                  engine={engine}
-                  key={engine.id}
-                  onnxAccelBadgeText={onnxAccelBadgeText}
-                  onManageAction={onManageAction}
-                  pendingTargetKey={pendingTargetKey}
-                  targetBusy={busyEngineIds.has(engine.id)}
-                  targetUninstallBlocked={blockedEngineUninstallIds.has(
-                    engine.id,
-                  )}
-                />
-              ))}
+              {engines.map((engine) => {
+                const engineTargetId = engine.id.trim();
+                return (
+                  <CrossPlatformEngineRow
+                    canMutate={canMutate}
+                    engine={engine}
+                    key={engine.id}
+                    onnxAccelBadgeText={onnxAccelBadgeText}
+                    onManageAction={onManageAction}
+                    pendingTargetKey={pendingTargetKey}
+                    targetBusy={busyEngineIds.has(engineTargetId)}
+                    targetUninstallBlocked={blockedEngineUninstallIds.has(
+                      engineTargetId,
+                    )}
+                  />
+                );
+              })}
             </div>
           ) : null}
           {models.length > 0 ? (
             <ul className="space-y-2">
-              {models.map((model) => (
-                <CrossPlatformModelRow
-                  canMutate={canMutate}
-                  key={`${typeof model.engine === "string" ? model.engine : ""}:${model.id}`}
-                  model={model}
-                  onManageAction={onManageAction}
-                  pendingTargetKey={pendingTargetKey}
-                  targetBusy={busyModelIds.has(model.id)}
-                  targetRemoveBlocked={blockedModelRemoveIds.has(model.id)}
-                />
-              ))}
+              {models.map((model) => {
+                const modelTargetId = model.id.trim();
+                return (
+                  <CrossPlatformModelRow
+                    canMutate={canMutate}
+                    key={`${typeof model.engine === "string" ? model.engine : ""}:${model.id}`}
+                    model={model}
+                    onManageAction={onManageAction}
+                    pendingTargetKey={pendingTargetKey}
+                    targetBusy={busyModelIds.has(modelTargetId)}
+                    targetRemoveBlocked={blockedModelRemoveIds.has(
+                      modelTargetId,
+                    )}
+                  />
+                );
+              })}
             </ul>
           ) : null}
         </div>

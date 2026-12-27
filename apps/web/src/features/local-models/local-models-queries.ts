@@ -712,7 +712,7 @@ function normalizeMultimodalEngineEntry(
     key: id,
     rank,
     statePriority: multimodalStatePriority(raw.state, normalizedState, job),
-    targetId: id,
+    targetId: id.trim(),
     value: {
       id: id as LocalMultimodalEngineView["id"],
       name: asString(raw.name) ?? "",
@@ -804,7 +804,7 @@ function normalizeMultimodalModelEntry(
     key: `${engine ?? ""}\0${id}`,
     rank,
     statePriority: multimodalStatePriority(raw.state, normalizedState, job),
-    targetId: id,
+    targetId: id.trim(),
     value: {
       id,
       name: asString(raw.name) ?? "",
@@ -927,7 +927,7 @@ export function normalizeMultimodalStatus(
   const engines =
     blockedEngineIds.size > 0
       ? normalizedEngines.map((engine) =>
-          blockedEngineIds.has(engine.id) && engine.can_uninstall
+          blockedEngineIds.has(engine.id.trim()) && engine.can_uninstall
             ? { ...engine, can_uninstall: false }
             : engine,
         )
@@ -935,7 +935,7 @@ export function normalizeMultimodalStatus(
   const models =
     blockedModelIds.size > 0
       ? normalizedModels.map((model) =>
-          blockedModelIds.has(model.id) && model.can_remove
+          blockedModelIds.has(model.id.trim()) && model.can_remove
             ? { ...model, can_remove: false }
             : model,
         )

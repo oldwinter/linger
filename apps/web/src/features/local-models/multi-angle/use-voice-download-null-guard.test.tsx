@@ -3861,4 +3861,634 @@ describe("useVoiceDownload null and malformed array element guards (#2697)", () 
       expect(resolvePollingMs(normalized)).toBe(1_500);
     }
   });
+
+  it("blocks OcrTesterCard fallback download when any matching target row omits modality and is busy, unknown/missing state, or denied (R5 P2)", () => {
+    const installedOnnxEngine = {
+      id: "onnx-runtime",
+      name: "ONNX Runtime",
+      modality: "ocr",
+      state: "installed",
+      installed: true,
+      can_install: false,
+      supported: true,
+    };
+    const runtime = createTestTeamHubRuntime();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    const restrictedCases: Array<{
+      readonly expectBusyLoading?: boolean;
+      readonly expectReason?: boolean;
+      readonly label: string;
+      readonly models: readonly Record<string, unknown>[];
+    }> = [
+      {
+        label: "downloading without modality",
+        expectBusyLoading: true,
+        models: [
+          {
+            id: "pp-ocrv6-medium",
+            engine: "onnx-runtime",
+            state: "downloading",
+          },
+        ],
+      },
+      {
+        label: "removing without modality",
+        expectReason: true,
+        models: [
+          {
+            id: "pp-ocrv6-medium",
+            engine: "onnx-runtime",
+            state: "removing",
+          },
+        ],
+      },
+      {
+        label: "removing without modality even if can_download is true",
+        expectReason: true,
+        models: [
+          {
+            id: "pp-ocrv6-medium",
+            engine: "onnx-runtime",
+            state: "removing",
+            installed: false,
+            can_download: true,
+            supported: true,
+          },
+        ],
+      },
+      {
+        label: "denied supported=false and can_download=false without modality",
+        expectReason: true,
+        models: [
+          {
+            id: "pp-ocrv6-medium",
+            engine: "onnx-runtime",
+            supported: false,
+            can_download: false,
+            unsupported_reason: "CPU lacks AVX2 instructions.",
+          },
+        ],
+      },
+      {
+        label: "denied supported=false with absent state without modality",
+        expectReason: true,
+        models: [
+          {
+            id: "pp-ocrv6-medium",
+            engine: "onnx-runtime",
+            state: "absent",
+            installed: false,
+            supported: false,
+            can_download: true,
+          },
+        ],
+      },
+      {
+        label: "denied can_download=false with absent state without modality",
+        expectReason: true,
+        models: [
+          {
+            id: "pp-ocrv6-medium",
+            engine: "onnx-runtime",
+            state: "absent",
+            installed: false,
+            supported: true,
+            can_download: false,
+          },
+        ],
+      },
+      {
+        label: "installing state without modality",
+        models: [
+          {
+            id: "pp-ocrv6-medium",
+            engine: "onnx-runtime",
+            state: "installing",
+          },
+        ],
+      },
+      {
+        label: "uninstalling state without modality",
+        models: [
+          {
+            id: "pp-ocrv6-medium",
+            engine: "onnx-runtime",
+            state: "uninstalling",
+          },
+        ],
+      },
+      {
+        label: "loading state without modality",
+        models: [
+          {
+            id: "pp-ocrv6-medium",
+            engine: "onnx-runtime",
+            state: "loading",
+          },
+        ],
+      },
+      {
+        label: "starting state without modality",
+        models: [
+          {
+            id: "pp-ocrv6-medium",
+            engine: "onnx-runtime",
+            state: "starting",
+          },
+        ],
+      },
+      {
+        label: "unknown state without modality",
+        models: [
+          {
+            id: "pp-ocrv6-medium",
+            engine: "onnx-runtime",
+            state: "migrating",
+          },
+        ],
+      },
+      {
+        label: "missing state without modality",
+        models: [
+          {
+            id: "pp-ocrv6-medium",
+            engine: "onnx-runtime",
+          },
+        ],
+      },
+      {
+        label: "running job without modality",
+        expectBusyLoading: true,
+        models: [
+          {
+            id: "pp-ocrv6-medium",
+            engine: "onnx-runtime",
+            state: "absent",
+            installed: false,
+            supported: true,
+            can_download: true,
+            job: {
+              id: "job-ocr-dl",
+              action: "download",
+              status: "running",
+              phase: "downloading",
+            },
+          },
+        ],
+      },
+      {
+        label: "padded target ID downloading without modality",
+        expectBusyLoading: true,
+        models: [
+          {
+            id: " pp-ocrv6-medium ",
+            engine: "onnx-runtime",
+            state: "downloading",
+          },
+        ],
+      },
+      {
+        label: "padded target ID denied without modality",
+        expectReason: true,
+        models: [
+          {
+            id: " pp-ocrv6-medium ",
+            engine: "onnx-runtime",
+            supported: false,
+            can_download: false,
+          },
+        ],
+      },
+      {
+        label:
+          "valid downloadable OCR row paired with padded-ID removing sibling",
+        expectReason: true,
+        models: [
+          {
+            id: "pp-ocrv6-medium",
+            engine: "onnx-runtime",
+            modality: "ocr",
+            state: "absent",
+            installed: false,
+            supported: true,
+            can_download: true,
+          },
+          {
+            id: " pp-ocrv6-medium ",
+            engine: "onnx-runtime",
+            state: "removing",
+          },
+        ],
+      },
+    ];
+
+    for (const testCase of restrictedCases) {
+      const rawPayload = {
+        computer_id: computerId,
+        online: true,
+        available: true,
+        management_available: true,
+        engines: [installedOnnxEngine],
+        models: testCase.models,
+      };
+      const statuses = [
+        normalizeMultimodalStatus(rawPayload),
+        parseMalformedStatus(JSON.stringify(rawPayload)),
+      ];
+
+      for (const status of statuses) {
+        const manageActions: unknown[] = [];
+        const { unmount } = render(
+          <QueryClientProvider client={queryClient}>
+            <TeamHubRuntimeProvider runtime={runtime}>
+              <MemoryRouter>
+                <OcrTesterCard
+                  computerId={computerId}
+                  liveStatus={status}
+                  offline={false}
+                  onManageAction={(req) => {
+                    manageActions.push(req);
+                  }}
+                  onOpenVisionModels={() => undefined}
+                  readOnly={false}
+                  tenantId={tenantId}
+                />
+              </MemoryRouter>
+            </TeamHubRuntimeProvider>
+          </QueryClientProvider>,
+        );
+
+        expect(
+          document.querySelector("[data-ocr-tester-setup]"),
+          testCase.label,
+        ).not.toBeNull();
+        expect(
+          document.querySelector("[data-ocr-tester]"),
+          testCase.label,
+        ).toBeNull();
+
+        const downloadButton = screen.getByRole("button", {
+          name: /Download PP-OCRv6/i,
+        });
+        expect(downloadButton, testCase.label).toBeDisabled();
+        if (testCase.expectBusyLoading) {
+          expect(downloadButton, testCase.label).toHaveAttribute(
+            "aria-busy",
+            "true",
+          );
+        }
+        if (testCase.expectReason) {
+          expect(
+            document.querySelector("[data-ocr-setup-disabled-reason]"),
+            testCase.label,
+          ).not.toBeNull();
+        }
+        fireEvent.click(downloadButton);
+        expect(manageActions, testCase.label).toEqual([]);
+        unmount();
+      }
+    }
+
+    // Positive control: downloadable OCR row without conflicting siblings still dispatches download.
+    const validActions: unknown[] = [];
+    const validDownloadStatus = normalizeMultimodalStatus({
+      computer_id: computerId,
+      online: true,
+      available: true,
+      management_available: true,
+      engines: [installedOnnxEngine],
+      models: [
+        {
+          id: "pp-ocrv6-medium",
+          name: "PP-OCRv6 Medium",
+          engine: "onnx-runtime",
+          modality: "ocr",
+          state: "absent",
+          installed: false,
+          can_download: true,
+          supported: true,
+        },
+      ],
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <OcrTesterCard
+              computerId={computerId}
+              liveStatus={validDownloadStatus}
+              offline={false}
+              onManageAction={(req) => {
+                validActions.push(req);
+              }}
+              onOpenVisionModels={() => undefined}
+              readOnly={false}
+              tenantId={tenantId}
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+    const enabledDownloadButton = screen.getByRole("button", {
+      name: /Download PP-OCRv6/i,
+    });
+    expect(enabledDownloadButton).toBeEnabled();
+    fireEvent.click(enabledDownloadButton);
+    expect(validActions).toEqual([
+      {
+        action: "download",
+        target_id: "pp-ocrv6-medium",
+        target_type: "model",
+      },
+    ]);
+  });
+
+  it("trims padded target IDs when matching conflicting remove/uninstall and pending target keys (R5 P3)", () => {
+    const runtime = createTestTeamHubRuntime();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    const unrelatedInstalledModel = {
+      id: "m2",
+      name: "Model Two",
+      engine: "onnx-runtime",
+      modality: "ocr",
+      state: "installed",
+      installed: true,
+      can_download: false,
+      can_remove: true,
+      supported: true,
+    };
+
+    const paddedModelPairs: Array<{
+      readonly conflictId: string;
+      readonly installedId: string;
+      readonly label: string;
+    }> = [
+      {
+        label: "installed m1 vs padded removing ' m1 '",
+        installedId: "m1",
+        conflictId: " m1 ",
+      },
+      {
+        label: "padded installed ' m1 ' vs removing m1",
+        installedId: " m1 ",
+        conflictId: "m1",
+      },
+      {
+        label: "installed pp-ocrv6-medium vs padded ' pp-ocrv6-medium '",
+        installedId: "pp-ocrv6-medium",
+        conflictId: " pp-ocrv6-medium ",
+      },
+    ];
+
+    const conflictShapes: Array<{
+      readonly label: string;
+      readonly patch: Record<string, unknown>;
+    }> = [
+      {
+        label: "removing",
+        patch: { state: "removing", installed: true, can_remove: false },
+      },
+      {
+        label: "downloading",
+        patch: { state: "downloading", installed: false, can_remove: false },
+      },
+      {
+        label: "loading",
+        patch: { state: "loading", installed: true, can_remove: false },
+      },
+      {
+        label: "missing state",
+        patch: { installed: true },
+      },
+      {
+        label: "unknown state",
+        patch: { state: "migrating", installed: true },
+      },
+      {
+        label: "running job",
+        patch: {
+          state: "installed",
+          installed: true,
+          can_remove: true,
+          job: {
+            id: "j-pad",
+            action: "remove",
+            status: "running",
+            phase: "rm",
+          },
+        },
+      },
+    ];
+
+    for (const pair of paddedModelPairs) {
+      for (const shape of conflictShapes) {
+        const installedRow = {
+          id: pair.installedId,
+          name: "Target Model",
+          engine: "onnx-runtime",
+          modality: "ocr",
+          state: "installed",
+          installed: true,
+          can_download: false,
+          can_remove: true,
+          supported: true,
+        };
+        const conflictRow = {
+          id: pair.conflictId,
+          name: "Target Model",
+          engine: "wrong-engine",
+          modality: "ocr",
+          ...shape.patch,
+        };
+
+        for (const models of [
+          [installedRow, conflictRow, unrelatedInstalledModel],
+          [conflictRow, installedRow, unrelatedInstalledModel],
+        ]) {
+          const rawPayload = {
+            computer_id: computerId,
+            online: true,
+            available: true,
+            management_available: true,
+            engines: [],
+            models,
+          };
+          const normalized = normalizeMultimodalStatus(rawPayload);
+          const matchingRows = (normalized.models ?? []).filter(
+            (mdl) => mdl.id.trim() === pair.installedId.trim(),
+          );
+          expect(
+            matchingRows.length,
+            `${pair.label} (${shape.label})`,
+          ).toBeGreaterThanOrEqual(2);
+          for (const row of matchingRows) {
+            expect(row.can_remove, `${pair.label} (${shape.label})`).toBe(
+              false,
+            );
+          }
+          expect(
+            normalized.models?.find((mdl) => mdl.id === "m2")?.can_remove,
+            `${pair.label} (${shape.label})`,
+          ).toBe(true);
+
+          for (const status of [
+            normalized,
+            parseMalformedStatus(JSON.stringify(rawPayload)),
+          ]) {
+            const manageActions: unknown[] = [];
+            const { unmount } = render(
+              <QueryClientProvider client={queryClient}>
+                <TeamHubRuntimeProvider runtime={runtime}>
+                  <MemoryRouter>
+                    <MultiAngleMultimodalPanel
+                      focus="ocr"
+                      liveStatus={status}
+                      offline={false}
+                      onManageAction={(req) => {
+                        manageActions.push(req);
+                      }}
+                      readOnly={false}
+                    />
+                  </MemoryRouter>
+                </TeamHubRuntimeProvider>
+              </QueryClientProvider>,
+            );
+
+            expect(
+              screen.queryByRole("button", { name: /Remove Target Model/i }),
+              `${pair.label} (${shape.label})`,
+            ).toBeNull();
+            fireEvent.click(
+              screen.getByRole("button", { name: /Remove Model Two/i }),
+            );
+            expect(manageActions, `${pair.label} (${shape.label})`).toEqual([
+              {
+                action: "remove",
+                target_id: "m2",
+                target_type: "model",
+              },
+            ]);
+            unmount();
+          }
+        }
+      }
+    }
+
+    // Padded engine IDs also block uninstall across normalized and unnormalized payloads.
+    const paddedEnginePairs = [
+      { installedId: "onnx-runtime", conflictId: " onnx-runtime " },
+      { installedId: " onnx-runtime ", conflictId: "onnx-runtime" },
+    ];
+    for (const pair of paddedEnginePairs) {
+      const installedEngine = {
+        id: pair.installedId,
+        name: "ONNX Runtime",
+        modality: "ocr",
+        state: "installed",
+        installed: true,
+        can_install: false,
+        can_uninstall: true,
+        supported: true,
+      };
+      const conflictingEngine = {
+        id: pair.conflictId,
+        name: "ONNX Runtime",
+        modality: "ocr",
+        state: "uninstalling",
+      };
+      for (const engines of [
+        [installedEngine, conflictingEngine],
+        [conflictingEngine, installedEngine],
+      ]) {
+        const rawPayload = {
+          computer_id: computerId,
+          online: true,
+          available: true,
+          management_available: true,
+          engines,
+          models: [],
+        };
+        const normalized = normalizeMultimodalStatus(rawPayload);
+        for (const row of normalized.engines ?? []) {
+          expect(row.can_uninstall).toBe(false);
+        }
+
+        for (const status of [
+          normalized,
+          parseMalformedStatus(JSON.stringify(rawPayload)),
+        ]) {
+          const { unmount } = render(
+            <QueryClientProvider client={queryClient}>
+              <TeamHubRuntimeProvider runtime={runtime}>
+                <MemoryRouter>
+                  <MultiAngleMultimodalPanel
+                    focus="ocr"
+                    liveStatus={status}
+                    offline={false}
+                    onManageAction={() => undefined}
+                    readOnly={false}
+                  />
+                </MemoryRouter>
+              </TeamHubRuntimeProvider>
+            </QueryClientProvider>,
+          );
+          expect(
+            screen.queryByRole("button", { name: /Uninstall ONNX Runtime/i }),
+          ).toBeNull();
+          unmount();
+        }
+      }
+    }
+
+    // Padded pendingTargetKey disables matching model remove button identically.
+    const pendingRawStatus = parseMalformedStatus(
+      JSON.stringify({
+        computer_id: computerId,
+        online: true,
+        available: true,
+        management_available: true,
+        engines: [],
+        models: [
+          {
+            id: " m1 ",
+            name: "Pending Model",
+            engine: "onnx-runtime",
+            modality: "ocr",
+            state: "installed",
+            installed: true,
+            can_download: false,
+            can_remove: true,
+            supported: true,
+          },
+        ],
+      }),
+    );
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <MultiAngleMultimodalPanel
+              focus="ocr"
+              liveStatus={pendingRawStatus}
+              offline={false}
+              onManageAction={() => undefined}
+              pendingTargetKey="model:m1"
+              readOnly={false}
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+    const pendingRemoveButton = screen.getByRole("button", {
+      name: /Remove Pending Model/i,
+    });
+    expect(pendingRemoveButton).toBeDisabled();
+    expect(pendingRemoveButton).toHaveAttribute("aria-busy", "true");
+  });
 });
