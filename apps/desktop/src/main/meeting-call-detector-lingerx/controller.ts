@@ -153,6 +153,22 @@ interface TrackedAttributionTask {
   readonly settledPromise: Promise<void>;
 }
 
+interface StartCallerWaiter {
+  readonly signal?: AbortSignal;
+  readonly onAbort?: () => void;
+  readonly resolve: () => void;
+  readonly reject: (error: unknown) => void;
+}
+
+interface ActiveStartSession {
+  readonly epoch: number;
+  readonly abortController: AbortController;
+  readonly waiters: Set<StartCallerWaiter>;
+  readonly drainingWaiters: Set<StartCallerWaiter>;
+  registered: boolean;
+  finalizing: boolean;
+}
+
 /**
  * Coordinates metadata-only OS meeting call detection, debounce, 5-second
  * countdown disclosure, and opt-in call-end auto-stop.
@@ -237,10 +253,9 @@ export class MeetingCallDetectorController implements Module {
   #lifecycleBusy = false;
   #lifecycleCurrent: Promise<void> | null = null;
   #lifecycleTail: Promise<void> = Promise.resolve();
-  #activeStartAbort: AbortController | null = null;
-  #activeStartEpoch: number | null = null;
-  #activeStartSignal: AbortSignal | undefined;
-  #activeStartPromise: Promise<void> | null = null;
+  #subscriptionsEpoch: number | null = null;
+  #activeStartSession: ActiveStartSession | null = null;
+  #probeDisposePromise: Promise<void> | null = null;
   #disposePromise: Promise<void> | null = null;
   #disposed = false;
 
@@ -264,8 +279,9 @@ export class MeetingCallDetectorController implements Module {
 
   /**
    * Starts the detector and registers runtime subscriptions. Idempotent when
-   * already starting or started; rolls back all subscriptions if aborted
-   * mid-flight; rejects once `dispose()` has permanently torn down the probe.
+   * already starting or started; rolls back all subscriptions if all active
+   * callers abort mid-flight; rejects once `dispose()` has permanently torn
+   * down the probe.
    */
   start(ctx: ModuleContext): Promise<void> {
     if (this.#disposed) {
@@ -276,98 +292,179 @@ export class MeetingCallDetectorController implements Module {
       );
     }
     if (ctx.signal?.aborted) return Promise.resolve();
+
+    const activeSession = this.#activeStartSession;
     if (
-      this.#activeStartPromise &&
-      this.#activeStartEpoch === this.#lifecycleEpoch &&
-      this.#activeStartSignal === ctx.signal &&
-      !this.#activeStartAbort?.signal.aborted
+      activeSession &&
+      activeSession.epoch === this.#lifecycleEpoch &&
+      !activeSession.abortController.signal.aborted
     ) {
-      return this.#activeStartPromise;
+      return this.#attachStartWaiter(activeSession, ctx.signal);
     }
     if (this.#started && !this.#lifecycleBusy) return Promise.resolve();
 
     const myEpoch = ++this.#lifecycleEpoch;
-    const run = this.#enqueueLifecycle(() => this.#runStart(ctx, myEpoch));
-    if (this.#lifecycleEpoch === myEpoch && !this.#disposed) {
-      this.#activeStartEpoch = myEpoch;
-      this.#activeStartSignal = ctx.signal;
-      this.#activeStartPromise = run;
-    }
-    void run
-      .then(
-        () => undefined,
-        () => undefined,
-      )
-      .finally(() => {
-        if (this.#activeStartPromise === run) {
-          this.#activeStartPromise = null;
-          this.#activeStartEpoch = null;
-          this.#activeStartSignal = undefined;
+    const session: ActiveStartSession = {
+      epoch: myEpoch,
+      abortController: new AbortController(),
+      waiters: new Set(),
+      drainingWaiters: new Set(),
+      registered: false,
+      finalizing: true,
+    };
+    this.#activeStartSession = session;
+    const callerPromise = this.#attachStartWaiter(session, ctx.signal);
+
+    const run = this.#enqueueLifecycle(() => this.#runStart(ctx, session));
+    void run.then(
+      () => {
+        if (this.#activeStartSession === session) {
+          this.#activeStartSession = null;
         }
-      });
-    return run;
+        this.#settleAllStartWaiters(session);
+      },
+      (error: unknown) => {
+        if (this.#activeStartSession === session) {
+          this.#activeStartSession = null;
+        }
+        this.#settleAllStartWaiters(session, error);
+      },
+    );
+    return callerPromise;
+  }
+
+  #attachStartWaiter(
+    session: ActiveStartSession,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    if (signal?.aborted) return Promise.resolve();
+    return new Promise<void>((resolve, reject) => {
+      const onAbort = signal
+        ? (): void => {
+            if (!session.waiters.delete(waiter)) return;
+            // Only abort and roll back the shared startup when ZERO non-aborted
+            // callers remain; aborting one caller's signal never breaks another
+            // concurrent caller awaiting the same startup.
+            if (session.waiters.size === 0) {
+              // Keep the last aborting caller waiting until #runStart finishes
+              // its rollback/finally so `await startPromise` guarantees the
+              // lifecycle queue has drained.
+              session.drainingWaiters.add(waiter);
+              session.abortController.abort();
+              if (session.registered && session.finalizing) {
+                this.#rollbackFailedStart(session.epoch);
+              }
+              return;
+            }
+            resolve();
+          }
+        : undefined;
+      const waiter: StartCallerWaiter = {
+        ...(signal ? { signal } : {}),
+        ...(onAbort ? { onAbort } : {}),
+        resolve,
+        reject,
+      };
+      session.waiters.add(waiter);
+      if (signal && onAbort) {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+    });
+  }
+
+  #detachStartWaiterListeners(session: ActiveStartSession): void {
+    for (const waiter of session.waiters) {
+      if (waiter.signal && waiter.onAbort) {
+        waiter.signal.removeEventListener("abort", waiter.onAbort);
+      }
+    }
+  }
+
+  #settleAllStartWaiters(session: ActiveStartSession, error?: unknown): void {
+    const waiters = [...session.waiters, ...session.drainingWaiters];
+    session.waiters.clear();
+    session.drainingWaiters.clear();
+    for (const waiter of waiters) {
+      if (waiter.signal && waiter.onAbort) {
+        waiter.signal.removeEventListener("abort", waiter.onAbort);
+      }
+      if (error !== undefined) {
+        waiter.reject(error);
+      } else {
+        waiter.resolve();
+      }
+    }
   }
 
   #enqueueLifecycle(task: () => Promise<void>): Promise<void> {
-    let run!: Promise<void>;
-    if (!this.#lifecycleBusy) {
-      this.#lifecycleBusy = true;
-      const runTask = async (): Promise<void> => {
-        try {
-          await task();
-        } finally {
-          if (this.#lifecycleCurrent === run) {
-            this.#lifecycleBusy = false;
-          }
-        }
-      };
-      run = runTask();
-    } else {
-      const prev = this.#lifecycleTail;
-      const runTask = async (): Promise<void> => {
-        await prev;
-        try {
-          await task();
-        } finally {
-          if (this.#lifecycleCurrent === run) {
-            this.#lifecycleBusy = false;
-          }
-        }
-      };
-      run = runTask();
-    }
-    this.#lifecycleCurrent = run;
-    this.#lifecycleTail = run.then(
+    let resolveRun!: () => void;
+    let rejectRun!: (error: unknown) => void;
+    const run = new Promise<void>((resolve, reject) => {
+      resolveRun = resolve;
+      rejectRun = reject;
+    });
+    const tail = run.then(
       () => undefined,
       () => undefined,
     );
+    const prevTail = this.#lifecycleBusy ? this.#lifecycleTail : null;
+    // Publish queue tail and busy state synchronously BEFORE executing `task`,
+    // so any synchronous re-entrant start()/stop()/dispose() inside `task()`
+    // strictly chains AFTER `run` in FIFO order.
+    this.#lifecycleBusy = true;
+    this.#lifecycleCurrent = run;
+    this.#lifecycleTail = tail;
+
+    const invoke = (): void => {
+      let inner: Promise<void>;
+      try {
+        inner = task();
+      } catch (error) {
+        inner = Promise.reject(
+          error instanceof Error ? error : new Error(String(error)),
+        );
+      }
+      inner.then(
+        () => {
+          if (this.#lifecycleCurrent === run) {
+            this.#lifecycleBusy = false;
+          }
+          resolveRun();
+        },
+        (error: unknown) => {
+          if (this.#lifecycleCurrent === run) {
+            this.#lifecycleBusy = false;
+          }
+          rejectRun(error);
+        },
+      );
+    };
+
+    if (prevTail === null) {
+      invoke();
+    } else {
+      void prevTail.then(invoke);
+    }
     return run;
   }
 
-  async #runStart(ctx: ModuleContext, myEpoch: number): Promise<void> {
+  async #runStart(
+    ctx: ModuleContext,
+    session: ActiveStartSession,
+  ): Promise<void> {
+    const myEpoch = session.epoch;
+    const startAbort = session.abortController;
     if (
       this.#disposed ||
       myEpoch !== this.#lifecycleEpoch ||
-      ctx.signal?.aborted
+      startAbort.signal.aborted ||
+      session.waiters.size === 0
     ) {
       return;
     }
     if (this.#started) {
       return;
     }
-
-    const startAbort = new AbortController();
-    this.#activeStartAbort = startAbort;
-
-    let registeredForThisStart = false;
-    let finalizingStart = true;
-    const onContextAbort = (): void => {
-      startAbort.abort();
-      if (registeredForThisStart && finalizingStart) {
-        this.#rollbackFailedStart();
-      }
-    };
-    ctx.signal?.addEventListener("abort", onContextAbort, { once: true });
 
     try {
       this.#ctx = ctx;
@@ -379,19 +476,38 @@ export class MeetingCallDetectorController implements Module {
       this.#dictationActive =
         this.#dictationMonitor?.isGlobalDictationActive() ?? false;
 
-      registeredForThisStart = true;
-      this.#registerSubscriptions(ctx);
+      session.registered = true;
+      this.#registerSubscriptions(ctx, myEpoch);
+
+      let rawCapability: Promise<MeetingCallDetectorPlatformCapability>;
+      try {
+        rawCapability = Promise.resolve(
+          this.#probe.getCapability(startAbort.signal),
+        );
+      } catch (error) {
+        rawCapability = Promise.reject(
+          error instanceof Error ? error : new Error(String(error)),
+        );
+      }
 
       try {
-        this.#capability = await this.#probe.getCapability(startAbort.signal);
+        const capOutcome = await raceWithAbort(
+          rawCapability,
+          startAbort.signal,
+        );
+        if (capOutcome.aborted) {
+          this.#rollbackFailedStart(myEpoch);
+          return;
+        }
+        this.#capability = capOutcome.value;
       } catch {
         if (
           this.#disposed ||
           myEpoch !== this.#lifecycleEpoch ||
           startAbort.signal.aborted ||
-          ctx.signal?.aborted
+          session.waiters.size === 0
         ) {
-          this.#rollbackFailedStart();
+          this.#rollbackFailedStart(myEpoch);
           return;
         }
         this.#capability = {
@@ -406,9 +522,9 @@ export class MeetingCallDetectorController implements Module {
         this.#disposed ||
         myEpoch !== this.#lifecycleEpoch ||
         startAbort.signal.aborted ||
-        ctx.signal?.aborted
+        session.waiters.size === 0
       ) {
-        this.#rollbackFailedStart();
+        this.#rollbackFailedStart(myEpoch);
         return;
       }
 
@@ -421,13 +537,14 @@ export class MeetingCallDetectorController implements Module {
         !this.#started ||
         myEpoch !== this.#lifecycleEpoch ||
         startAbort.signal.aborted ||
-        ctx.signal?.aborted
+        session.waiters.size === 0
       ) {
-        this.#rollbackFailedStart();
+        this.#rollbackFailedStart(myEpoch);
         return;
       }
 
-      finalizingStart = false;
+      session.finalizing = false;
+      this.#detachStartWaiterListeners(session);
 
       if (
         this.#settings.enabled &&
@@ -438,21 +555,22 @@ export class MeetingCallDetectorController implements Module {
         void this.pollNow();
       }
     } catch (error) {
-      if (registeredForThisStart) {
-        this.#rollbackFailedStart();
+      if (session.registered) {
+        this.#rollbackFailedStart(myEpoch);
       }
       throw error;
     } finally {
-      finalizingStart = false;
-      ctx.signal?.removeEventListener("abort", onContextAbort);
-      if (this.#activeStartAbort === startAbort) {
-        this.#activeStartAbort = null;
+      session.finalizing = false;
+      this.#detachStartWaiterListeners(session);
+      if (this.#activeStartSession === session) {
+        this.#activeStartSession = null;
       }
     }
   }
 
-  #registerSubscriptions(ctx: ModuleContext): void {
+  #registerSubscriptions(ctx: ModuleContext, epoch: number): void {
     this.#clearSubscriptions();
+    this.#subscriptionsEpoch = epoch;
 
     if (this.#recordingMonitor?.subscribe) {
       this.#unsubscribe.push(
@@ -488,7 +606,14 @@ export class MeetingCallDetectorController implements Module {
     );
   }
 
-  #clearSubscriptions(): void {
+  #clearSubscriptions(expectedEpoch?: number): void {
+    if (
+      expectedEpoch !== undefined &&
+      this.#subscriptionsEpoch !== expectedEpoch
+    ) {
+      return;
+    }
+    this.#subscriptionsEpoch = null;
     for (const off of this.#unsubscribe.splice(0)) {
       try {
         off();
@@ -498,14 +623,19 @@ export class MeetingCallDetectorController implements Module {
     }
   }
 
-  #rollbackFailedStart(): void {
+  #rollbackFailedStart(myEpoch: number): void {
+    if (this.#subscriptionsEpoch === myEpoch) {
+      this.#clearSubscriptions(myEpoch);
+    }
+    if (this.#lifecycleEpoch !== myEpoch) {
+      return;
+    }
     this.#started = false;
     this.#activeCall = null;
     this.#excludedDetectedApp = null;
     this.#dndActive = false;
     this.#ctx = undefined;
     this.#stopPolling();
-    this.#clearSubscriptions();
     this.#abortActiveProbe();
     this.#abortActiveAttribution();
     this.#abortAllTrackedAttributions();
@@ -515,12 +645,40 @@ export class MeetingCallDetectorController implements Module {
     }
   }
 
-  #abortInFlightForTeardown(reason: "disabled" | "disposed"): void {
+  #disposeProbeOnce(): Promise<void> {
+    if (this.#probeDisposePromise) return this.#probeDisposePromise;
+    let resolveDispose!: () => void;
+    const deferred = new Promise<void>((resolve) => {
+      resolveDispose = resolve;
+    });
+    // Store the deferred handle synchronously BEFORE invoking probe.dispose()
+    // so concurrent or re-entrant dispose() calls invoke probe.dispose() at most once.
+    this.#probeDisposePromise = deferred;
+    let raw: Promise<void>;
+    try {
+      raw = Promise.resolve(this.#probe.dispose());
+    } catch (error) {
+      raw = Promise.reject(
+        error instanceof Error ? error : new Error(String(error)),
+      );
+    }
+    void raw.then(
+      () => resolveDispose(),
+      () => resolveDispose(),
+    );
+    return deferred;
+  }
+
+  #abortInFlightForTeardown(
+    reason: "disabled" | "disposed",
+    maxStartEpoch: number,
+  ): void {
     this.#started = false;
     this.#countdownAttemptSeq += 1;
-    if (this.#activeStartAbort) {
-      this.#activeStartAbort.abort();
-      this.#activeStartAbort = null;
+    const activeStart = this.#activeStartSession;
+    if (activeStart && activeStart.epoch <= maxStartEpoch) {
+      this.#activeStartSession = null;
+      activeStart.abortController.abort();
     }
     this.#stopPolling();
     this.#clearSubscriptions();
@@ -543,14 +701,11 @@ export class MeetingCallDetectorController implements Module {
     if (this.#disposed) {
       return this.#disposePromise ?? Promise.resolve();
     }
-    this.#lifecycleEpoch += 1;
-    this.#activeStartPromise = null;
-    this.#activeStartEpoch = null;
-    this.#activeStartSignal = undefined;
-    this.#abortInFlightForTeardown("disabled");
+    const stopEpoch = ++this.#lifecycleEpoch;
+    this.#abortInFlightForTeardown("disabled", stopEpoch);
 
     return this.#enqueueLifecycle(() =>
-      this.#teardownRuntime("disabled", false),
+      this.#teardownRuntime("disabled", false, stopEpoch),
     );
   }
 
@@ -561,23 +716,36 @@ export class MeetingCallDetectorController implements Module {
   dispose(): Promise<void> {
     if (this.#disposePromise) return this.#disposePromise;
     this.#disposed = true;
-    this.#lifecycleEpoch += 1;
-    this.#activeStartPromise = null;
-    this.#activeStartEpoch = null;
-    this.#activeStartSignal = undefined;
-    this.#abortInFlightForTeardown("disposed");
+    const disposeEpoch = ++this.#lifecycleEpoch;
 
-    this.#disposePromise = this.#enqueueLifecycle(() =>
-      this.#teardownRuntime("disposed", true),
+    // Publish #disposePromise synchronously BEFORE firing abort listeners or
+    // invoking probe.dispose() so re-entrant dispose() returns this promise.
+    let resolveDispose!: () => void;
+    const publicDisposePromise = new Promise<void>((resolve) => {
+      resolveDispose = resolve;
+    });
+    this.#disposePromise = publicDisposePromise;
+
+    // Abort in-flight work AND start probe.dispose() immediately so a blocked
+    // probe.getCapability() waiting on probe.dispose() unblocks immediately.
+    this.#abortInFlightForTeardown("disposed", disposeEpoch);
+    const probeDispose = this.#disposeProbeOnce();
+
+    const queued = this.#enqueueLifecycle(() =>
+      this.#teardownRuntime("disposed", true, disposeEpoch),
     );
-    return this.#disposePromise;
+    void Promise.allSettled([queued, probeDispose]).then(() => {
+      resolveDispose();
+    });
+    return publicDisposePromise;
   }
 
   async #teardownRuntime(
     reason: "disabled" | "disposed",
     disposeProbe: boolean,
+    teardownEpoch: number,
   ): Promise<void> {
-    this.#abortInFlightForTeardown(reason);
+    this.#abortInFlightForTeardown(reason, teardownEpoch);
 
     const activeProbe = this.#activeProbePromise;
     const attributionTasks = [...this.#trackedAttributionTasks];
@@ -586,7 +754,7 @@ export class MeetingCallDetectorController implements Module {
       ...(attributionTasks.length > 0
         ? [this.#drainAttributionCleanup(attributionTasks)]
         : []),
-      ...(disposeProbe ? [this.#probe.dispose()] : []),
+      ...(disposeProbe ? [this.#disposeProbeOnce()] : []),
     ]);
 
     this.#stopPolling();
@@ -776,6 +944,9 @@ export class MeetingCallDetectorController implements Module {
       this.#countdownAttemptSeq += 1;
       this.#abortActiveAttribution();
       this.#cancelCountdownInternal("dnd_active", true);
+      if (!this.#started || this.#disposed || !this.#settings.enabled) {
+        return this.getSettings();
+      }
       this.#state = "suppressed";
       this.#reason = "dnd_active";
     }
@@ -792,6 +963,9 @@ export class MeetingCallDetectorController implements Module {
       if (this.#activeCountdown) {
         this.#cancelCountdownInternal("app_excluded", true);
       }
+      if (!this.#started || this.#disposed || !this.#settings.enabled) {
+        return this.getSettings();
+      }
       this.#state = "suppressed";
       this.#reason = "app_excluded";
     }
@@ -804,12 +978,20 @@ export class MeetingCallDetectorController implements Module {
           this.#cancelCountdownInternal("active_call_detected", true);
         }
       }
+      // Re-check all mutable state after synchronous countdown_cancelled /
+      // abort listeners ran (a listener may have disabled the detector or
+      // excluded the active app, clearing #activeCall).
       if (
+        !this.#disposed &&
+        this.#started &&
+        this.#settings.enabled &&
+        this.#activeCall &&
         !this.#activeCountdown &&
         !this.#isSystemPaused() &&
         !this.#isAnyRecordingActive() &&
-        !(next.respectDoNotDisturb && this.#dndActive) &&
+        !(this.#settings.respectDoNotDisturb && this.#dndActive) &&
         !this.#isDictationBusy() &&
+        !this.#hasMetDetectDelay(this.#activeCall) &&
         this.#skippedSessionId !== this.#activeCall.sessionId &&
         this.#triggeredSessionId !== this.#activeCall.sessionId
       ) {
@@ -818,7 +1000,11 @@ export class MeetingCallDetectorController implements Module {
       }
     }
 
-    if (!prev.enabled && next.enabled) {
+    if (!this.#started || this.#disposed || !this.#settings.enabled) {
+      return this.getSettings();
+    }
+
+    if (!prev.enabled && this.#settings.enabled) {
       if (this.#isSystemPaused()) {
         this.#state = "suppressed";
         this.#reason = "screen_locked";

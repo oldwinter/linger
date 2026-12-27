@@ -3085,4 +3085,452 @@ describe("MeetingCallDetectorController state machine", () => {
 
     await h.controller.dispose();
   });
+
+  it("invokes probe.dispose() immediately once and settles in <50ms when getCapability() blocks on probe.dispose()", async () => {
+    for (let i = 0; i < 10; i += 1) {
+      let activeSubscriptions = 0;
+      const trackMonitor = () => {
+        activeSubscriptions += 1;
+        let removed = false;
+        return () => {
+          if (removed) return;
+          removed = true;
+          activeSubscriptions -= 1;
+        };
+      };
+
+      let unblockCapability!: () => void;
+      let probeDisposeCalls = 0;
+      const controller = new MeetingCallDetectorController({
+        probe: {
+          platform: "linux",
+          // Intentionally ignores AbortSignal and blocks until probe.dispose() is called.
+          getCapability: () =>
+            new Promise((_resolve, reject) => {
+              unblockCapability = () => reject(new CallProbeAbortedError());
+            }),
+          probe: async () => ({
+            micActive: false,
+            activeApps: [],
+            dndActive: false,
+            rawClientCount: 0,
+          }),
+          dispose: async () => {
+            probeDisposeCalls += 1;
+            unblockCapability();
+          },
+        },
+        screenMonitor: { subscribe: trackMonitor },
+        recordingMonitor: {
+          isMeetingRecordingActive: () => false,
+          subscribe: trackMonitor,
+        },
+        dictationMonitor: {
+          isGlobalDictationActive: () => false,
+          subscribe: trackMonitor,
+        },
+      });
+
+      const config = new ConfigStore(path.join(tempDirectory(), "config.json"));
+      const bus = new EventBus();
+      const log: Logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+      const ctx: ModuleContext = {
+        config,
+        log,
+        bus,
+        get: () => {
+          throw new Error("Unused");
+        },
+      };
+
+      const startPromise = controller.start(ctx);
+      expect(activeSubscriptions).toBe(3);
+
+      const t0 = performance.now();
+      await controller.dispose();
+      const disposeMs = performance.now() - t0;
+      await startPromise;
+
+      expect(probeDisposeCalls).toBe(1);
+      expect(disposeMs).toBeLessThan(50);
+      expect(activeSubscriptions).toBe(0);
+    }
+  });
+
+  it("keeps concurrent start(s1) alive with 5 subscriptions and polling when only start(s2) aborts", async () => {
+    for (let i = 0; i < 10; i += 1) {
+      let activeSubscriptions = 0;
+      const bus = new EventBus();
+      const origOn = bus.on.bind(bus);
+      bus.on = <K extends keyof BusEvents>(
+        event: K,
+        listener: (...args: BusEvents[K]) => void,
+      ) => {
+        const off = origOn(event, listener);
+        if (
+          event === "meeting-recording.changed" ||
+          event === "global-dictation.changed"
+        ) {
+          activeSubscriptions += 1;
+        }
+        let removed = false;
+        return () => {
+          if (removed) return;
+          removed = true;
+          if (
+            event === "meeting-recording.changed" ||
+            event === "global-dictation.changed"
+          ) {
+            activeSubscriptions -= 1;
+          }
+          off();
+        };
+      };
+      const trackMonitor = () => {
+        activeSubscriptions += 1;
+        let removed = false;
+        return () => {
+          if (removed) return;
+          removed = true;
+          activeSubscriptions -= 1;
+        };
+      };
+
+      let capSignal: AbortSignal | undefined;
+      let releaseCapability!: () => void;
+      const getCapability = vi.fn(
+        (signal?: AbortSignal) =>
+          new Promise<MeetingCallDetectorPlatformCapability>(
+            (resolve, reject) => {
+              capSignal = signal;
+              signal?.addEventListener(
+                "abort",
+                () => reject(new CallProbeAbortedError()),
+                { once: true },
+              );
+              releaseCapability = () =>
+                resolve({
+                  supported: true,
+                  platform: "linux",
+                  mode: "linux_pipewire_pulse_probe",
+                });
+            },
+          ),
+      );
+      const probeFn = vi.fn(async () => ({
+        micActive: true,
+        activeApps: [ZOOM],
+        dndActive: false,
+        rawClientCount: 1,
+      }));
+
+      const config = new ConfigStore(
+        path.join(tempDirectory(), "config.json"),
+        {
+          meetingCallDetector: {
+            enabled: true,
+            detectDelaySeconds: 15,
+            excludedApps: [],
+            autoStopOnCallEnd: false,
+            autoStopGraceSeconds: 10,
+            respectDoNotDisturb: true,
+          },
+        },
+      );
+      const log: Logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+      const makeCtx = (signal?: AbortSignal): ModuleContext => ({
+        config,
+        log,
+        bus,
+        ...(signal ? { signal } : {}),
+        get: () => {
+          throw new Error("Unused");
+        },
+      });
+
+      const controller = new MeetingCallDetectorController({
+        probe: {
+          platform: "linux",
+          getCapability,
+          probe: probeFn,
+          dispose: async () => undefined,
+        },
+        screenMonitor: { subscribe: trackMonitor },
+        recordingMonitor: {
+          isMeetingRecordingActive: () => false,
+          subscribe: trackMonitor,
+        },
+        dictationMonitor: {
+          isGlobalDictationActive: () => false,
+          subscribe: trackMonitor,
+        },
+        pollIntervalMs: 60_000,
+      });
+
+      const ac1 = new AbortController();
+      const ac2 = new AbortController();
+      const p1 = controller.start(makeCtx(ac1.signal));
+      const p2 = controller.start(makeCtx(ac2.signal));
+      expect(getCapability).toHaveBeenCalledTimes(1);
+      expect(activeSubscriptions).toBe(5);
+
+      // Abort ONLY caller 2 -> must unwind p2 without breaking p1!
+      ac2.abort();
+      await p2;
+      expect(capSignal?.aborted).toBe(false);
+      expect(activeSubscriptions).toBe(5);
+
+      releaseCapability();
+      await p1;
+      expect(activeSubscriptions).toBe(5);
+      const snapshot = await controller.pollNow();
+      expect(snapshot.state).toBe("debouncing");
+      expect(snapshot.detected_app?.id).toBe("zoom");
+
+      await controller.dispose();
+      expect(activeSubscriptions).toBe(0);
+    }
+  });
+
+  it("handles countdown_cancelled listeners disabling detector or excluding active app during updateSettings(detectDelaySeconds) without TypeError", async () => {
+    vi.useFakeTimers();
+
+    for (let i = 0; i < 10; i += 1) {
+      for (const listenerAction of ["disable", "exclude_app"] as const) {
+        const h = createHarness({
+          initialProbe: {
+            micActive: true,
+            activeApps: [ZOOM],
+            dndActive: false,
+            rawClientCount: 1,
+          },
+          resolveTranscriptionRoute: async () => ({
+            destination: "local",
+            providerLabel: "Local ASR",
+          }),
+        });
+        await h.host.start();
+        await h.controller.reportMeetingNoteContext({
+          meetingId: `note-reentrant-${listenerAction}-${i}`,
+          isRecording: false,
+          isUnrecordedNote: true,
+        });
+        h.controller.updateSettings({ enabled: true, detectDelaySeconds: 5 });
+
+        await h.controller.pollNow();
+        await vi.advanceTimersByTimeAsync(5_000);
+        await h.controller.pollNow();
+        expect(h.controller.getState().state).toBe("countdown");
+
+        let listenerRan = false;
+        h.controller.subscribeEvents((event) => {
+          if (event.kind !== "countdown_cancelled" || listenerRan) return;
+          listenerRan = true;
+          if (listenerAction === "disable") {
+            h.controller.updateSettings({ enabled: false });
+          } else {
+            h.controller.updateSettings({ excludedApps: ["Zoom"] });
+          }
+        });
+
+        expect(() =>
+          h.controller.updateSettings({ detectDelaySeconds: 60 }),
+        ).not.toThrow();
+        expect(listenerRan).toBe(true);
+        if (listenerAction === "disable") {
+          expect(h.controller.getState().state).toBe("disabled");
+          expect(h.controller.getState().reason).toBe("disabled");
+        } else {
+          expect(h.controller.getState().state).toBe("suppressed");
+          expect(h.controller.getState().reason).toBe("app_excluded");
+        }
+
+        await h.controller.dispose();
+      }
+    }
+  });
+
+  it("preserves subscriptions on synchronous stop()+start() inside getCapability() and invokes probe.dispose() once on re-entrant dispose() inside abort listener", async () => {
+    // 1. Synchronous re-entrant stop() + start() inside probe.getCapability().
+    {
+      let activeSubscriptions = 0;
+      const bus = new EventBus();
+      const origOn = bus.on.bind(bus);
+      bus.on = <K extends keyof BusEvents>(
+        event: K,
+        listener: (...args: BusEvents[K]) => void,
+      ) => {
+        const off = origOn(event, listener);
+        if (
+          event === "meeting-recording.changed" ||
+          event === "global-dictation.changed"
+        ) {
+          activeSubscriptions += 1;
+        }
+        let removed = false;
+        return () => {
+          if (removed) return;
+          removed = true;
+          if (
+            event === "meeting-recording.changed" ||
+            event === "global-dictation.changed"
+          ) {
+            activeSubscriptions -= 1;
+          }
+          off();
+        };
+      };
+      const trackMonitor = () => {
+        activeSubscriptions += 1;
+        let removed = false;
+        return () => {
+          if (removed) return;
+          removed = true;
+          activeSubscriptions -= 1;
+        };
+      };
+
+      const config = new ConfigStore(
+        path.join(tempDirectory(), "config.json"),
+        {
+          meetingCallDetector: {
+            enabled: true,
+            detectDelaySeconds: 15,
+            excludedApps: [],
+            autoStopOnCallEnd: false,
+            autoStopGraceSeconds: 10,
+            respectDoNotDisturb: true,
+          },
+        },
+      );
+      const log: Logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+      const ctx: ModuleContext = {
+        config,
+        log,
+        bus,
+        get: () => {
+          throw new Error("Unused");
+        },
+      };
+
+      let capCalls = 0;
+      let nestedStopPromise: Promise<void> | undefined;
+      let nestedStartPromise: Promise<void> | undefined;
+      const probeFn = vi.fn(async () => ({
+        micActive: true,
+        activeApps: [ZOOM],
+        dndActive: false,
+        rawClientCount: 1,
+      }));
+      const controller = new MeetingCallDetectorController({
+        probe: {
+          platform: "linux",
+          getCapability: () => {
+            capCalls += 1;
+            if (capCalls === 1) {
+              nestedStopPromise = controller.stop();
+              nestedStartPromise = controller.start(ctx);
+            }
+            return Promise.resolve({
+              supported: true,
+              platform: "linux",
+              mode: "linux_pipewire_pulse_probe",
+            });
+          },
+          probe: probeFn,
+          dispose: async () => undefined,
+        },
+        screenMonitor: { subscribe: trackMonitor },
+        recordingMonitor: {
+          isMeetingRecordingActive: () => false,
+          subscribe: trackMonitor,
+        },
+        dictationMonitor: {
+          isGlobalDictationActive: () => false,
+          subscribe: trackMonitor,
+        },
+        pollIntervalMs: 60_000,
+      });
+
+      const firstStart = controller.start(ctx);
+      expect(nestedStopPromise).toBeDefined();
+      expect(nestedStartPromise).toBeDefined();
+      await Promise.all([firstStart, nestedStopPromise, nestedStartPromise]);
+
+      expect(capCalls).toBe(2);
+      expect(activeSubscriptions).toBe(5);
+      const snapshot = await controller.pollNow();
+      expect(snapshot.state).toBe("debouncing");
+      expect(snapshot.detected_app?.id).toBe("zoom");
+
+      await controller.dispose();
+      expect(activeSubscriptions).toBe(0);
+    }
+
+    // 2. Synchronous re-entrant dispose() inside an abort listener calls probe.dispose() strictly once.
+    {
+      let probeDisposeCalls = 0;
+      let reentrantDisposePromise: Promise<void> | undefined;
+      let lookupReady!: () => void;
+      const lookupStarted = new Promise<void>((r) => {
+        lookupReady = r;
+      });
+      let nowMs = 5_000_000;
+
+      const config = new ConfigStore(path.join(tempDirectory(), "config.json"));
+      const bus = new EventBus();
+      const log: Logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+      const controller = new MeetingCallDetectorController({
+        probe: {
+          platform: "linux",
+          getCapability: async () => ({
+            supported: true,
+            platform: "linux",
+            mode: "linux_pipewire_pulse_probe",
+          }),
+          probe: async () => ({
+            micActive: true,
+            activeApps: [ZOOM],
+            dndActive: false,
+            rawClientCount: 1,
+          }),
+          dispose: async () => {
+            probeDisposeCalls += 1;
+          },
+        },
+        resolveTranscriptionRoute: (signal) => {
+          lookupReady();
+          return new Promise((_resolve, reject) => {
+            signal?.addEventListener(
+              "abort",
+              () => {
+                reentrantDisposePromise = controller.dispose();
+                reject(new DOMException("Aborted", "AbortError"));
+              },
+              { once: true },
+            );
+          });
+        },
+        pollIntervalMs: 60_000,
+        now: () => nowMs,
+      });
+      const host = new ModuleHost([controller], { config, log, bus });
+      await host.start();
+      await controller.reportMeetingNoteContext({
+        meetingId: "note-reentrant-dispose",
+        isRecording: false,
+        isUnrecordedNote: true,
+      });
+      controller.updateSettings({ enabled: true, detectDelaySeconds: 5 });
+      await controller.pollNow();
+      nowMs += 5_000;
+      const pollPromise = controller.pollNow();
+      await lookupStarted;
+
+      const outerDispose = controller.dispose();
+      expect(reentrantDisposePromise).toBe(outerDispose);
+      await Promise.all([outerDispose, reentrantDisposePromise, pollPromise]);
+      expect(probeDisposeCalls).toBe(1);
+    }
+  });
 });
