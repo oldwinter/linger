@@ -420,7 +420,11 @@ func (c *KitClient) postAudio(ctx context.Context, path, media string, data []by
 		WroteHeaders: func() {
 			dispatch.markAttemptWrite()
 		},
-		WroteRequest: func(httptrace.WroteRequestInfo) {
+		WroteRequest: func(info httptrace.WroteRequestInfo) {
+			if info.Err == nil {
+				dispatch.markConfirmed()
+				return
+			}
 			dispatch.markAttemptWrite()
 		},
 		GotFirstResponseByte: func() {

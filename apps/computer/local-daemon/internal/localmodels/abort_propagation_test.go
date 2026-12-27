@@ -2152,3 +2152,356 @@ func TestKitAudioDispatchTrackerPerAttemptSemantics(t *testing.T) {
 		}
 	})
 }
+
+func TestKitAudioReusedConnWroteRequestConfirmedNeverReplaysASRAndTTS(t *testing.T) {
+	keyFile := writeTestSidecarKeyFile(t)
+	validWAV := []byte("RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x80>\x00\x00\x00}\x00\x00\x02\x00\x10\x00data\x00\x00\x00\x00")
+
+	audioModes := []struct {
+		name    string
+		path    string
+		failure func(string, string) error
+		send    func(ctx context.Context, c *KitClient) (string, error)
+		want    string
+	}{
+		{
+			name:    "asr",
+			path:    kitASR,
+			failure: transcriptionFailure,
+			send: func(ctx context.Context, c *KitClient) (string, error) {
+				s := &SpeechLibrary{}
+				res, err := s.postKitTranscription(ctx, c, []byte("RIFF-asr-audio"), SpeechTranscribeRequest{ModelID: "whisper"})
+				if err != nil {
+					return "", err
+				}
+				return res.Text, nil
+			},
+			want: "recovered-after-epipe",
+		},
+		{
+			name:    "tts",
+			path:    kitTTS,
+			failure: synthesisFailure,
+			send: func(ctx context.Context, c *KitClient) (string, error) {
+				res, err := c.postSynthesis(ctx, TtsSynthesizeRequest{Input: "hello reused wrote request"})
+				if err != nil {
+					return "", err
+				}
+				if res.AudioWavBase64 == "" {
+					return "", errors.New("empty audio wav")
+				}
+				return "wav-ok", nil
+			},
+			want: "wav-ok",
+		},
+	}
+
+	for _, mode := range audioModes {
+		t.Run(mode.name+"_reused_wrote_request_ok_retrying_transport_client_timeout_no_replay_3x", func(t *testing.T) {
+			for round := range 3 {
+				var primaryPosts atomic.Int32
+				var replayPosts atomic.Int32
+
+				primarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					_, _ = io.ReadAll(r.Body)
+					if r.URL.Path != mode.path {
+						http.NotFound(w, r)
+						return
+					}
+					if primaryPosts.Add(1) == 1 {
+						if mode.path == kitASR {
+							w.Header().Set("Content-Type", "application/json")
+							_, _ = io.WriteString(w, `{"text":"warmup","model":"whisper","requested_device":"cpu"}`)
+							return
+						}
+						w.Header().Set("Content-Type", "audio/wav")
+						_, _ = w.Write(validWAV)
+						return
+					}
+					// Request #2 arrived on the reused connection and finished writing
+					// its full body. Drop the socket before any response byte so
+					// WroteRequest(Err == nil) fired while GotFirstResponseByte never does.
+					if hj, ok := w.(http.Hijacker); ok {
+						if conn, _, err := hj.Hijack(); err == nil {
+							_ = conn.Close()
+							return
+						}
+					}
+					w.WriteHeader(http.StatusInternalServerError)
+				}))
+
+				replaySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					_, _ = io.ReadAll(r.Body)
+					if r.URL.Path != mode.path {
+						http.NotFound(w, r)
+						return
+					}
+					replayPosts.Add(1)
+					if mode.path == kitASR {
+						w.Header().Set("Content-Type", "application/json")
+						_, _ = io.WriteString(w, `{"text":"duplicate-replay","model":"whisper","requested_device":"cpu"}`)
+						return
+					}
+					w.Header().Set("Content-Type", "audio/wav")
+					_, _ = w.Write(validWAV)
+				}))
+
+				primaryAddr := primarySrv.Listener.Addr().String()
+				var primaryDialCount atomic.Int32
+				var retryDials atomic.Int32
+				baseDialer := &net.Dialer{Timeout: time.Second}
+
+				baseTransport := &http.Transport{
+					Proxy:             nil,
+					DisableKeepAlives: false,
+					DialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
+						if addr == primaryAddr {
+							if primaryDialCount.Add(1) == 1 {
+								return baseDialer.DialContext(dctx, network, addr)
+							}
+							retryDials.Add(1)
+							<-dctx.Done()
+							return nil, dctx.Err()
+						}
+						return baseDialer.DialContext(dctx, network, addr)
+					},
+				}
+
+				// Warm up an idle keep-alive connection to primarySrv.
+				idleReady := make(chan struct{}, 1)
+				warmupCtx := httptrace.WithClientTrace(t.Context(), &httptrace.ClientTrace{
+					PutIdleConn: func(err error) {
+						if err == nil {
+							select {
+							case idleReady <- struct{}{}:
+							default:
+							}
+						}
+					},
+				})
+				warmupClient := &http.Client{Timeout: 2 * time.Second, Transport: baseTransport}
+				warmupSidecar := &switchableAudioSidecar{initialURL: primarySrv.URL, restartURL: replaySrv.URL, keyFile: keyFile}
+				warmupTr := newAudioTransport(nil, nil, nil, warmupClient, mode.failure)
+				if _, err := runAudio(warmupCtx, warmupTr, nil, warmupSidecar, func(c *KitClient) (string, error) {
+					return mode.send(warmupCtx, c)
+				}); err != nil {
+					baseTransport.CloseIdleConnections()
+					primarySrv.Close()
+					replaySrv.Close()
+					t.Fatalf("round %d warmup failed: %v", round, err)
+				}
+				select {
+				case <-idleReady:
+				case <-time.After(2 * time.Second):
+					baseTransport.CloseIdleConnections()
+					primarySrv.Close()
+					replaySrv.Close()
+					t.Fatalf("round %d timed out waiting for idle keep-alive connection", round)
+				}
+
+				var retryTriggered atomic.Bool
+				retryingTransport := abortRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+					resp, err := baseTransport.RoundTrip(req)
+					if err == nil || !retryTriggered.CompareAndSwap(false, true) {
+						return resp, err
+					}
+					if req.GetBody != nil {
+						rewound, getErr := req.GetBody()
+						if getErr != nil {
+							return nil, getErr
+						}
+						req = req.Clone(req.Context())
+						req.Body = rewound
+					}
+					return baseTransport.RoundTrip(req)
+				})
+
+				var getConnCalls atomic.Int32
+				var reusedGotConn atomic.Int32
+				var wroteReqOK atomic.Int32
+				var gotFirstRespByte atomic.Int32
+				reqCtx := httptrace.WithClientTrace(t.Context(), &httptrace.ClientTrace{
+					GetConn: func(string) {
+						getConnCalls.Add(1)
+					},
+					GotConn: func(info httptrace.GotConnInfo) {
+						if info.Reused {
+							reusedGotConn.Add(1)
+						}
+					},
+					WroteRequest: func(info httptrace.WroteRequestInfo) {
+						if info.Err == nil {
+							wroteReqOK.Add(1)
+						}
+					},
+					GotFirstResponseByte: func() {
+						gotFirstRespByte.Add(1)
+					},
+				})
+
+				client := &http.Client{Timeout: 120 * time.Millisecond, Transport: retryingTransport}
+				sidecar := &switchableAudioSidecar{initialURL: primarySrv.URL, restartURL: replaySrv.URL, keyFile: keyFile}
+				tr := newAudioTransport(nil, nil, nil, client, mode.failure)
+				_, err := runAudio(reqCtx, tr, nil, sidecar, func(c *KitClient) (string, error) {
+					return mode.send(reqCtx, c)
+				})
+
+				baseTransport.CloseIdleConnections()
+				primarySrv.Close()
+				replaySrv.Close()
+
+				if err == nil {
+					t.Fatalf("round %d expected Client.Timeout error without sidecar restart/replay, got nil (restarts=%d primaryPosts=%d replayPosts=%d)",
+						round, sidecar.restarts.Load(), primaryPosts.Load(), replayPosts.Load())
+				}
+				if reusedGotConn.Load() == 0 || wroteReqOK.Load() == 0 {
+					t.Fatalf("round %d did not exercise reused WroteRequest(Err==nil) path: reusedGotConn=%d wroteReqOK=%d",
+						round, reusedGotConn.Load(), wroteReqOK.Load())
+				}
+				if gotFirstRespByte.Load() != 0 {
+					t.Fatalf("round %d expected 0 GotFirstResponseByte callbacks, got %d", round, gotFirstRespByte.Load())
+				}
+				if getConnCalls.Load() < 2 || retryDials.Load() != 1 {
+					t.Fatalf("round %d expected injected retrying RoundTripper to invoke GetConn again before timeout: getConnCalls=%d retryDials=%d",
+						round, getConnCalls.Load(), retryDials.Load())
+				}
+				if primaryPosts.Load() != 2 {
+					t.Fatalf("round %d primaryPosts=%d, want 2 (1 warmup + 1 real POST)", round, primaryPosts.Load())
+				}
+				if replayPosts.Load() != 0 || sidecar.restarts.Load() != 0 {
+					t.Fatalf("round %d duplicate replay detected after WroteRequest.Err==nil: restarts=%d replayPosts=%d, want 0 and 0",
+						round, sidecar.restarts.Load(), replayPosts.Load())
+				}
+			}
+		})
+
+		t.Run(mode.name+"_synthetic_retrying_roundtripper_wrote_request_err_nil_vs_epipe", func(t *testing.T) {
+			t.Run("wrote_request_nil_err_then_getconn_timeout_never_replays", func(t *testing.T) {
+				pipeClient, pipeServer := net.Pipe()
+				defer func() {
+					_ = pipeClient.Close()
+					_ = pipeServer.Close()
+				}()
+				var roundTrips atomic.Int32
+				rt := abortRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+					roundTrips.Add(1)
+					trace := httptrace.ContextClientTrace(req.Context())
+					if trace != nil {
+						if trace.GetConn != nil {
+							trace.GetConn(req.URL.Host)
+						}
+						if trace.GotConn != nil {
+							trace.GotConn(httptrace.GotConnInfo{Conn: pipeClient, Reused: true, WasIdle: true})
+						}
+						if trace.WroteHeaderField != nil {
+							trace.WroteHeaderField("Content-Type", []string{req.Header.Get("Content-Type")})
+						}
+						if trace.WroteHeaders != nil {
+							trace.WroteHeaders()
+						}
+					}
+					if req.Body != nil {
+						_, _ = io.ReadAll(req.Body)
+						_ = req.Body.Close()
+					}
+					if trace != nil {
+						if trace.WroteRequest != nil {
+							trace.WroteRequest(httptrace.WroteRequestInfo{Err: nil})
+						}
+						// Custom retrying RoundTripper invokes GetConn again before Client.Timeout fires.
+						if trace.GetConn != nil {
+							trace.GetConn(req.URL.Host)
+						}
+					}
+					<-req.Context().Done()
+					return nil, req.Context().Err()
+				})
+
+				client := &http.Client{Timeout: 40 * time.Millisecond, Transport: rt}
+				sidecar := &switchableAudioSidecar{initialURL: "http://127.0.0.1:18090", restartURL: "http://127.0.0.1:18091", keyFile: keyFile}
+				tr := newAudioTransport(nil, nil, nil, client, mode.failure)
+				_, err := runAudio(t.Context(), tr, nil, sidecar, func(c *KitClient) (string, error) {
+					return mode.send(t.Context(), c)
+				})
+				if err == nil {
+					t.Fatal("expected Client.Timeout error without sidecar restart")
+				}
+				if roundTrips.Load() != 1 || sidecar.restarts.Load() != 0 {
+					t.Fatalf("roundTrips=%d restarts=%d, want 1 and 0 after WroteRequest.Err==nil", roundTrips.Load(), sidecar.restarts.Load())
+				}
+			})
+
+			t.Run("wrote_request_epipe_err_then_getconn_timeout_recovers", func(t *testing.T) {
+				pipeClient, pipeServer := net.Pipe()
+				defer func() {
+					_ = pipeClient.Close()
+					_ = pipeServer.Close()
+				}()
+				var roundTrips atomic.Int32
+				rt := abortRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+					attempt := roundTrips.Add(1)
+					if attempt == 1 {
+						trace := httptrace.ContextClientTrace(req.Context())
+						if trace != nil {
+							if trace.GetConn != nil {
+								trace.GetConn(req.URL.Host)
+							}
+							if trace.GotConn != nil {
+								trace.GotConn(httptrace.GotConnInfo{Conn: pipeClient, Reused: true, WasIdle: true})
+							}
+							if trace.WroteHeaderField != nil {
+								trace.WroteHeaderField("Content-Type", []string{req.Header.Get("Content-Type")})
+							}
+							if trace.WroteHeaders != nil {
+								trace.WroteHeaders()
+							}
+						}
+						if req.Body != nil {
+							_, _ = io.ReadAll(req.Body)
+							_ = req.Body.Close()
+						}
+						if trace != nil {
+							if trace.WroteRequest != nil {
+								trace.WroteRequest(httptrace.WroteRequestInfo{Err: syscall.EPIPE})
+							}
+							if trace.GetConn != nil {
+								trace.GetConn(req.URL.Host)
+							}
+						}
+						<-req.Context().Done()
+						return nil, req.Context().Err()
+					}
+					if req.Body != nil {
+						_, _ = io.ReadAll(req.Body)
+						_ = req.Body.Close()
+					}
+					if mode.path == kitASR {
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Header:     http.Header{"Content-Type": []string{"application/json"}},
+							Body:       io.NopCloser(strings.NewReader(`{"text":"recovered-after-epipe","model":"whisper","requested_device":"cpu"}`)),
+						}, nil
+					}
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"audio/wav"}},
+						Body:       io.NopCloser(bytes.NewReader(validWAV)),
+					}, nil
+				})
+
+				client := &http.Client{Timeout: 40 * time.Millisecond, Transport: rt}
+				sidecar := &switchableAudioSidecar{initialURL: "http://127.0.0.1:18090", restartURL: "http://127.0.0.1:18091", keyFile: keyFile}
+				tr := newAudioTransport(nil, nil, nil, client, mode.failure)
+				got, err := runAudio(t.Context(), tr, nil, sidecar, func(c *KitClient) (string, error) {
+					return mode.send(t.Context(), c)
+				})
+				if err != nil {
+					t.Fatalf("expected safe recovery after WroteRequest.Err!=nil + GetConn timeout, got err=%v", err)
+				}
+				if got != mode.want || roundTrips.Load() != 2 || sidecar.restarts.Load() != 1 {
+					t.Fatalf("got=%q roundTrips=%d restarts=%d, want %q / 2 / 1", got, roundTrips.Load(), sidecar.restarts.Load(), mode.want)
+				}
+			})
+		})
+	}
+}
