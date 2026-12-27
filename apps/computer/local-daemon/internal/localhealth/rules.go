@@ -30,6 +30,8 @@ type ModelContext struct {
 
 // HostContext describes point-in-time hardware and runtime tuning knobs on the Computer.
 type HostContext struct {
+	HostPlatform                string
+	HostArch                    string
 	TotalMemoryGB               float64
 	FreeMemoryGB                float64
 	MemoryPressure              string
@@ -42,6 +44,14 @@ type HostContext struct {
 	OMLXMaxConcurrentReqs       int
 	OMLXMemoryGuardGB           int
 	OMLXA8PrefillEnabled        bool
+	OMLXRuntimeActive           bool
+	OMLXVersion                 string
+	OMLXLatestVersion           string
+	OMLXUpdateAvailable         bool
+	OMLXReleaseURL              string
+	OMLXCustomKernelsReported   bool
+	OMLXCustomKernelsAvailable  int
+	OMLXKVCacheCompression      string
 	PiCompactionReserve         int
 	PiCompactionKeepRecent      int
 	BenchmarkEnduranceThrottled bool
@@ -110,6 +120,14 @@ func EvaluateCheckup(in EvalInput) EvalResult {
 	}
 
 	var candidates []plannedFinding
+	if f, ok := evalOMLXSecurityVersion(in); ok {
+		candidates = append(candidates, f)
+	}
+	if in.Force || (in.TriggerMode != TriggerCriticalEvent && !in.ActiveVerificationCollecting) {
+		if f, ok := evalOMLXMissingNativeKernels(in); ok {
+			candidates = append(candidates, f)
+		}
+	}
 	if f, ok := evalR01OOMStepdown(in); ok {
 		candidates = append(candidates, f)
 	}
@@ -125,6 +143,9 @@ func EvaluateCheckup(in EvalInput) EvalResult {
 	}
 	if allowAdvisory {
 		if f, ok := evalR04KVCacheThrash(in); ok {
+			candidates = append(candidates, f)
+		}
+		if f, ok := evalOMLXRecommendKVAffine8(in); ok {
 			candidates = append(candidates, f)
 		}
 	}

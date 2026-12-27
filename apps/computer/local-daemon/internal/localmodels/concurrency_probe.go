@@ -1260,6 +1260,7 @@ func (p *concurrencyProber) runChatCompletion(ctx context.Context, modelID, base
 		req.Header.Set("Authorization", "Bearer "+apiKey)
 	}
 	if cacheStoreOff {
+		ApplyOMLXCacheOffHeader(req.Header)
 		ApplyOMLXCacheStoreOffHeader(req.Header)
 	}
 	started := p.currentTime()

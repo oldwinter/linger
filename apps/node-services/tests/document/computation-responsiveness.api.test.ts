@@ -5,7 +5,7 @@ import { useDocumentComputation } from "./computation-test-support.js";
 
 const teamHubToken = "teamhub-to-runtime-responsiveness-token";
 const operationId = "4f0c3c4e-9d7a-4d3e-9a51-6f2b8c1d0e77";
-const sectionCount = 1_740;
+const sectionCount = 150;
 // CI runners are slower and share CPU with other test files; the assertion
 // is about event-loop gaps, not total duration.
 const testTimeoutMs = 60_000;

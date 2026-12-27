@@ -79,6 +79,7 @@ internal fun RenderVoiceDestination(
         ?: room?.directPeer?.displayName
         ?: stringResource(R.string.common_default_agent)
     val voicePackState by viewModel.voicePack.state.collectAsState()
+    val flipMutedHint by viewModel.flipMutedHintActive.collectAsState()
     VoiceScreen(
         roomName = roomName,
         agentId = agentId,
@@ -98,6 +99,7 @@ internal fun RenderVoiceDestination(
             pendingRoomId = roomId,
             onReady = { viewModel.handleVoicePackResume(roomId) },
         ),
+        flipMutedHint = flipMutedHint,
     )
 }
 

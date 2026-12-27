@@ -37,7 +37,14 @@ import type { Message } from "@/i18n/messages";
 import { useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
-import { formatTabularDateTime, routineDisplayName } from "./routines-model";
+import { routinesGuardrailsMessages as gm } from "./routines-guardrails.messages";
+import {
+  formatTabularDateTime,
+  isPendingApprovalOverlapReceipt,
+  isQuotaGuardReceipt,
+  parseQuotaGuardDetail,
+  routineDisplayName,
+} from "./routines-model";
 import { routinesHubMessages as hm } from "./routines-page.messages";
 import { routineRunsMessages as m } from "./routine-runs.messages";
 
@@ -122,6 +129,21 @@ function runStatusPresentation(run: TeamHubRoutineRun): {
   if (run.status === "running" && run.cancellation_requested_at) {
     return { label: m.statusCanceling, tone: "warning" };
   }
+  if (run.status === "skipped_precheck" && isQuotaGuardReceipt(run.summary)) {
+    const parsed = parseQuotaGuardDetail(run.summary);
+    return {
+      label: parsed?.unrescheduled
+        ? gm.quotaGuardSkippedBadge
+        : gm.quotaGuardBadge,
+      tone: "warning",
+    };
+  }
+  if (
+    run.status === "skipped_overlap" &&
+    isPendingApprovalOverlapReceipt(run.summary)
+  ) {
+    return { label: gm.skippedPendingApprovalBadge, tone: "warning" };
+  }
   switch (run.status) {
     case "running":
       return { label: m.statusRunning, tone: "info" };
@@ -202,6 +224,53 @@ function formatDuration(
   const hours = Math.floor(totalMin / 60);
   const remMin = totalMin % 60;
   return t(m.durationHours, { hours, minutes: remMin });
+}
+
+function formatGuardrailSummary(
+  run: TeamHubRoutineRun,
+  locale: string,
+  t: ReturnType<typeof useTranslation>["t"],
+): string | null {
+  if (run.status === "skipped_precheck" && isQuotaGuardReceipt(run.summary)) {
+    const parsed = parseQuotaGuardDetail(run.summary);
+    if (parsed?.usedPercent !== undefined) {
+      const threshold = parsed.thresholdPercent ?? 90;
+      if (parsed.unrescheduled) {
+        return t(gm.quotaGuardDetailUnrescheduled, {
+          used: parsed.usedPercent,
+          threshold,
+        });
+      }
+      if (parsed.resetsAt) {
+        return t(
+          parsed.isRetry
+            ? gm.quotaGuardDetailRetry
+            : gm.quotaGuardDetailWithReset,
+          {
+            used: parsed.usedPercent,
+            threshold,
+            reset: formatTabularDateTime(parsed.resetsAt, locale),
+          },
+        );
+      }
+      return t(gm.quotaGuardDetailNoReset, {
+        used: parsed.usedPercent,
+        threshold,
+      });
+    }
+    return t(
+      parsed?.unrescheduled
+        ? gm.quotaGuardDetailUnrescheduledFallback
+        : gm.quotaGuardDetailFallback,
+    );
+  }
+  if (
+    run.status === "skipped_overlap" &&
+    isPendingApprovalOverlapReceipt(run.summary)
+  ) {
+    return t(gm.skippedPendingApprovalSummary);
+  }
+  return null;
 }
 
 export default function RoutineRunsDrawerContent({
@@ -532,6 +601,8 @@ export default function RoutineRunsDrawerContent({
                 const isRunning = run.status === "running";
                 const cancelRequested = Boolean(run.cancellation_requested_at);
                 const cancelingThis = cancelingIds.has(run.id);
+                const guardrailSummary = formatGuardrailSummary(run, locale, t);
+                const displaySummary = guardrailSummary ?? run.summary;
 
                 return (
                   <li
@@ -632,15 +703,24 @@ export default function RoutineRunsDrawerContent({
                       </div>
                     ) : null}
 
-                    {run.summary ? (
+                    {displaySummary ? (
                       <div className="mt-2 flex flex-col gap-0.5">
                         <span className="text-[11px] font-medium text-muted-foreground">
                           {t(m.summaryLabel)}
                         </span>
                         <p className="whitespace-pre-wrap leading-5 text-foreground [overflow-wrap:anywhere]">
-                          {run.summary}
+                          {displaySummary}
                         </p>
                       </div>
+                    ) : null}
+
+                    {isRunning ? (
+                      <p
+                        className="mt-2 rounded-md border border-border/70 bg-app-surface-soft/70 px-2.5 py-1.5 text-[11px] leading-4 text-muted-foreground"
+                        data-testid={`routine-run-approval-pause-note-${run.id}`}
+                      >
+                        {t(gm.waitingApprovalNoTimeout)}
+                      </p>
                     ) : null}
 
                     {run.external_delivery_detail ? (

@@ -50,6 +50,7 @@ import {
   type AttachDesktopSocketOptions,
   type DaemonChild,
   type DaemonRestartResult,
+  type DesktopBridgeRuntimeProxy,
   type DesktopBridgeSocketPathOptions,
   type ParsedDaemonStatus,
   type PrivateSocketValidation,
@@ -82,6 +83,7 @@ export {
   type AttachDesktopSocket,
   type AttachDesktopSocketOptions,
   type DaemonChild,
+  type DesktopBridgeRuntimeProxy,
   type DesktopBridgeSocketPathOptions,
   type PrivateSocketValidation,
 };
@@ -880,6 +882,47 @@ export const daemonConfig = (
   };
 };
 
+function lookupCaseInsensitiveEnv(
+  env: Readonly<Record<string, string | undefined>> | undefined,
+  upperKey: string,
+): string | undefined {
+  if (!env) return undefined;
+  const direct = env[upperKey]?.trim();
+  if (direct) return direct;
+  for (const [key, value] of Object.entries(env)) {
+    if (key.toUpperCase() === upperKey && value?.trim()) {
+      return value.trim();
+    }
+  }
+  return undefined;
+}
+
+function extractDesktopRuntimeProxy(
+  proxyEnv: Readonly<Record<string, string | undefined>>,
+  fallbackEnv?: Readonly<Record<string, string | undefined>>,
+): DesktopBridgeRuntimeProxy {
+  const httpsProxy =
+    lookupCaseInsensitiveEnv(proxyEnv, "LINGER_RUNTIME_HTTPS_PROXY") ??
+    lookupCaseInsensitiveEnv(proxyEnv, "HTTPS_PROXY") ??
+    lookupCaseInsensitiveEnv(fallbackEnv, "HTTPS_PROXY");
+  const httpProxy =
+    lookupCaseInsensitiveEnv(proxyEnv, "LINGER_RUNTIME_HTTP_PROXY") ??
+    lookupCaseInsensitiveEnv(proxyEnv, "HTTP_PROXY") ??
+    lookupCaseInsensitiveEnv(fallbackEnv, "HTTP_PROXY");
+  const noProxy =
+    lookupCaseInsensitiveEnv(proxyEnv, "LINGER_RUNTIME_NO_PROXY") ??
+    lookupCaseInsensitiveEnv(proxyEnv, "NO_PROXY") ??
+    lookupCaseInsensitiveEnv(fallbackEnv, "NO_PROXY");
+  return {
+    ...(httpsProxy ? { https_proxy: httpsProxy } : {}),
+    ...(httpProxy ? { http_proxy: httpProxy } : {}),
+    ...(noProxy ? { no_proxy: noProxy } : {}),
+  };
+}
+
+const DESKTOP_BRIDGE_CONNECT_TIMEOUT_REASON =
+  "desktop bridge socket connect timeout";
+
 // Runs the Go daemon as a child while this computer is enrolled, restarts it
 // with exponential backoff after a crash, and restarts it when the Computer,
 // its name or its workspace grants change. It exits with the app.
@@ -958,6 +1001,15 @@ export class ComputerDaemonModule implements Module {
   #attachedAppVersion: string | undefined;
   #attachedExecutablePath: string | undefined;
   #attachedBridgeProtocolVersion: number | undefined;
+  #attachedPid: number | undefined;
+  #activeProxy:
+    | {
+        readonly close: () => void;
+        readonly payload: DesktopBridgeRuntimeProxy;
+        readonly pid?: number;
+      }
+    | undefined;
+  #proxySyncGeneration = 0;
   #observedExecutablePath: string | undefined;
   #observedBridgeProtocolVersion: number | undefined;
   #observedAppVersion: string | undefined;
@@ -1594,6 +1646,15 @@ export class ComputerDaemonModule implements Module {
           }
           if (
             outcome === "attached" &&
+            this.#child &&
+            !this.#stopping &&
+            this.#options.resolveProxy &&
+            !this.#activeProxy
+          ) {
+            void this.#syncRuntimeProxyForChild(this.#child, this.#attachedPid);
+          }
+          if (
+            outcome === "attached" &&
             this.#pendingBinaryRotation &&
             !this.#options.deferBinaryRotationToCoordinator &&
             !this.#restartPending &&
@@ -1795,6 +1856,7 @@ export class ComputerDaemonModule implements Module {
       this.#restartPending = false;
     }
     const child = this.#child;
+    this.#closeActiveProxy();
     if (!child) {
       await this.#waitDriver(this.#closeDriver());
       this.#setState("stopped");
@@ -1865,7 +1927,13 @@ export class ComputerDaemonModule implements Module {
       return { acked: false, blockedCount: 0 };
     }
     const id = randomBytes(8).toString("hex");
-    return new Promise((resolve) => {
+    if (enabled) {
+      this.#closeActiveProxy();
+    }
+    const result = await new Promise<{
+      readonly acked: boolean;
+      readonly blockedCount: number;
+    }>((resolve) => {
       const timer = setTimeout(() => {
         this.#pendingAirgapAcks.delete(id);
         resolve({ acked: false, blockedCount: 0 });
@@ -1891,6 +1959,10 @@ export class ComputerDaemonModule implements Module {
         resolve({ acked: false, blockedCount: 0 });
       }
     });
+    if (!enabled && result.acked && this.#child && !this.#stopping) {
+      void this.syncRuntimeProxy();
+    }
+    return result;
   }
 
   async setRuntimeModule(
@@ -2187,6 +2259,109 @@ export class ComputerDaemonModule implements Module {
     return false;
   }
 
+  #closeActiveProxy(): void {
+    const active = this.#activeProxy;
+    this.#activeProxy = undefined;
+    this.#proxySyncGeneration += 1;
+    active?.close();
+  }
+
+  /**
+   * Opens or refreshes Desktop's loopback runtime proxy relay and pushes the
+   * active proxy settings to the connected Daemon over Desktop Bridge.
+   */
+  async syncRuntimeProxy(): Promise<void> {
+    const child = this.#child;
+    if (!child || this.#stopping) return;
+    await this.#syncRuntimeProxyForChild(
+      child,
+      this.#attachedPid ?? positiveChildPid(child.pid),
+    );
+  }
+
+  async #syncRuntimeProxyForChild(
+    child: DaemonChild,
+    observedPid?: number,
+  ): Promise<void> {
+    if (
+      this.#stopping ||
+      this.#child !== child ||
+      !this.#options.resolveProxy ||
+      isDesktopAirgapEnabled()
+    ) {
+      return;
+    }
+    const ctx = this.#ctx;
+    if (!ctx) return;
+    const config = ctx.config.get();
+    const credential = this.#options.credentials.read();
+    if (!config.computerId || !credential) return;
+
+    // If Desktop kept the spawn proxy alive across a bridge connect timeout
+    // and then attached to that exact live child PID, preserve that listener
+    // without interruption and push its live coordinates over Desktop Bridge.
+    if (
+      this.#activeProxy &&
+      observedPid !== undefined &&
+      this.#activeProxy.pid === observedPid
+    ) {
+      this.#send(child, {
+        type: "update_runtime_proxy",
+        ...this.#activeProxy.payload,
+      });
+      return;
+    }
+
+    const syncGeneration = ++this.#proxySyncGeneration;
+    const baseEnv = this.#launchEnvironment(this.#env ?? {}, config);
+    const directUrls = [
+      credential.gatewayUrl,
+      ...(config.serverUrl ? [config.serverUrl] : []),
+    ];
+    let proxy: Awaited<ReturnType<typeof openDaemonProxy>>;
+    try {
+      proxy = await openDaemonProxy(
+        baseEnv,
+        this.#options.resolveProxy,
+        directUrls,
+      );
+    } catch (error) {
+      ctx.log.warn("computer_daemon.runtime_proxy_sync_failed", {
+        error: String(error),
+      });
+      return;
+    }
+    if (
+      this.#stopping ||
+      this.#child !== child ||
+      syncGeneration !== this.#proxySyncGeneration ||
+      isDesktopAirgapEnabled()
+    ) {
+      proxy.close?.();
+      return;
+    }
+    const payload = extractDesktopRuntimeProxy(proxy.env, baseEnv);
+    const previousProxy = this.#activeProxy;
+    this.#activeProxy = proxy.close
+      ? {
+          close: proxy.close,
+          payload,
+          ...(observedPid !== undefined ? { pid: observedPid } : {}),
+        }
+      : undefined;
+    this.#send(child, {
+      type: "update_runtime_proxy",
+      ...payload,
+    });
+    if (previousProxy && previousProxy.close !== proxy.close) {
+      previousProxy.close();
+    }
+    ctx.log.info("computer_daemon.runtime_proxy_synced", {
+      source: proxy.source,
+      has_https_proxy: Boolean(payload.https_proxy),
+    });
+  }
+
   async #tryAttachExistingDaemon(
     socketPath: string,
     computerId: string,
@@ -2205,6 +2380,9 @@ export class ComputerDaemonModule implements Module {
         features: this.#options.permissions ? DAEMON_FEATURES : [],
         ...(tokenPath ? { tokenPath } : {}),
         platform: this.#platform(),
+        ...(this.#activeProxy
+          ? { runtimeProxy: this.#activeProxy.payload }
+          : {}),
       });
     } catch (error) {
       this.#ctx?.log.warn("computer_daemon.attach_failed", {
@@ -2327,6 +2505,7 @@ export class ComputerDaemonModule implements Module {
       ? firstStatus.executable_path
       : undefined;
     this.#attachedBridgeProtocolVersion = reportedProtocol;
+    this.#attachedPid = firstStatus.pid;
     this.#wireChildExit(attached);
     this.#ctx?.bus.emit("computer.bridge_connected");
     liveForward = true;
@@ -2364,6 +2543,24 @@ export class ComputerDaemonModule implements Module {
     // Notify startup callers (LocalServer / BundleStore) immediately once
     // live active work counts are known, before hashing the ~80MB binary.
     onStatusAttached?.();
+
+    // Push a live runtime proxy relay over Desktop Bridge immediately so an
+    // attached daemon surviving a Desktop restart or connect-timeout never
+    // remains pinned to a closed loopback proxy port.
+    if (
+      this.#env !== undefined &&
+      this.#options.resolveProxy &&
+      !isDesktopAirgapEnabled()
+    ) {
+      await this.#syncRuntimeProxyForChild(attached, firstStatus.pid);
+      if (
+        this.#child !== attached ||
+        this.#stopping ||
+        generation !== this.#launchGeneration
+      ) {
+        return { outcome: "aborted" };
+      }
+    }
 
     const outdated = await this.#isAttachedBinaryOutdated(firstStatus);
     if (
@@ -2421,6 +2618,7 @@ export class ComputerDaemonModule implements Module {
     let child: DaemonChild;
     let startingDriver: HostDriver | undefined;
     let closeProxy: (() => void) | undefined;
+    let proxyPayload: DesktopBridgeRuntimeProxy | undefined;
     try {
       let config = ctx.config.get();
       const standalone = this.#isStandaloneGatewayMode(config);
@@ -2500,6 +2698,7 @@ export class ComputerDaemonModule implements Module {
           directUrls,
         );
         closeProxy = proxy.close;
+        proxyPayload = extractDesktopRuntimeProxy(proxy.env, env);
         if (
           this.#stopping ||
           this.#child ||
@@ -2590,6 +2789,7 @@ export class ComputerDaemonModule implements Module {
       this.#attachedAppVersion = undefined;
       this.#attachedExecutablePath = undefined;
       this.#attachedBridgeProtocolVersion = undefined;
+      this.#attachedPid = undefined;
       this.#observedExecutablePath = undefined;
       this.#observedBridgeProtocolVersion = undefined;
       this.#observedAppVersion = undefined;
@@ -2627,7 +2827,36 @@ export class ComputerDaemonModule implements Module {
                 }
               : undefined,
           );
-      if (closeProxy) child.onExit(closeProxy);
+      const childPid = positiveChildPid(child.pid);
+      if (closeProxy) {
+        if (child.onProcessExit) {
+          const ownedClose = closeProxy;
+          const previousProxy = this.#activeProxy;
+          this.#activeProxy = {
+            close: ownedClose,
+            payload: proxyPayload ?? {},
+            ...(childPid !== undefined ? { pid: childPid } : {}),
+          };
+          previousProxy?.close();
+          child.onProcessExit(() => {
+            if (
+              this.#activeProxy &&
+              (this.#activeProxy.close === ownedClose ||
+                (childPid !== undefined && this.#activeProxy.pid === childPid))
+            ) {
+              this.#closeActiveProxy();
+            }
+          });
+        } else {
+          child.onExit(closeProxy);
+        }
+      } else if (child.onProcessExit && childPid !== undefined) {
+        child.onProcessExit(() => {
+          if (this.#activeProxy?.pid === childPid) {
+            this.#closeActiveProxy();
+          }
+        });
+      }
       closeProxy = undefined;
     } catch (error) {
       if (startingDriver && this.#driver !== startingDriver) return;
@@ -2887,6 +3116,10 @@ export class ComputerDaemonModule implements Module {
       this.#attachedAppVersion = undefined;
       this.#attachedExecutablePath = undefined;
       this.#attachedBridgeProtocolVersion = undefined;
+      this.#attachedPid = undefined;
+      if (reason !== DESKTOP_BRIDGE_CONNECT_TIMEOUT_REASON) {
+        this.#closeActiveProxy();
+      }
       this.#observedExecutablePath = undefined;
       this.#observedBridgeProtocolVersion = undefined;
       this.#observedAppVersion = undefined;
@@ -3082,13 +3315,18 @@ export class ComputerDaemonModule implements Module {
     );
     const closingDriver = this.#closeDriver();
     const child = this.#child;
-    if (!child) return this.#waitDriver(closingDriver);
+    if (!child) {
+      this.#closeActiveProxy();
+      return this.#waitDriver(closingDriver);
+    }
     this.#child = undefined;
+    this.#attachedPid = undefined;
     this.#resolvePendingDrainAcksUnconfirmed();
     this.#resetAllActivity();
     this.#setComputerUseApps([]);
     this.#setConnection("disconnected");
     await this.#terminateHandle(child, options);
+    this.#closeActiveProxy();
     await this.#waitDriver(closingDriver);
   }
 
@@ -3444,6 +3682,7 @@ function spawnDetachedSocketDaemon(
   const lines: ((line: string) => void)[] = [];
   const queuedLines: string[] = [];
   const exits: ((code: number | null, reason?: string) => void)[] = [];
+  const processExits: ((code: number | null) => void)[] = [];
   const pendingWrites: string[] = [];
   let helloFeatures: string[] = [];
   let socket: Socket | undefined;
@@ -3456,6 +3695,7 @@ function spawnDetachedSocketDaemon(
   let hasConnected = false;
   let reconnectAttempts = 0;
   let exited: { code: number | null; reason?: string } | undefined;
+  let processExited: { code: number | null } | undefined;
   let spawnError: string | undefined;
 
   const clearTimers = (): void => {
@@ -3469,6 +3709,12 @@ function spawnDetachedSocketDaemon(
     }
   };
 
+  const notifyProcessExit = (code: number | null): void => {
+    if (processExited) return;
+    processExited = { code };
+    for (const listener of processExits.splice(0)) listener(code);
+  };
+
   const notifyExit = (code: number | null, reason?: string): void => {
     if (exited || detached) return;
     clearTimers();
@@ -3476,6 +3722,16 @@ function spawnDetachedSocketDaemon(
     rl = undefined;
     if (socket && !socket.destroyed) socket.destroy();
     socket = undefined;
+    if (
+      reason === DESKTOP_BRIDGE_CONNECT_TIMEOUT_REASON &&
+      child.exitCode === null &&
+      child.signalCode === null
+    ) {
+      // Child is still starting up: do not kill its process or fire
+      // processExits; unref so Desktop can still exit cleanly while keeping
+      // the OS exit listener attached for proxy lifecycle tracking.
+      child.unref?.();
+    }
     const effectiveReason = reason ?? readDetachedLogReason(logFile, logOffset);
     exited = { code, ...(effectiveReason ? { reason: effectiveReason } : {}) };
     for (const listener of exits.splice(0))
@@ -3483,11 +3739,13 @@ function spawnDetachedSocketDaemon(
   };
 
   const onChildError = (error: Error): void => {
+    notifyProcessExit(null);
     if (detached) return;
     spawnError = `spawn failed: ${String(error)}`;
     notifyExit(null, spawnError);
   };
   const onChildExit = (code: number | null): void => {
+    notifyProcessExit(code);
     if (detached) return;
     notifyExit(code, spawnError);
   };
@@ -3619,6 +3877,10 @@ function spawnDetachedSocketDaemon(
       if (exited) listener(exited.code, exited.reason);
       else exits.push(listener);
     },
+    onProcessExit: (listener) => {
+      if (processExited) listener(processExited.code);
+      else processExits.push(listener);
+    },
     onLine: (listener) => {
       lines.push(listener);
       if (lines.length === 1 && queuedLines.length > 0) {
@@ -3719,6 +3981,7 @@ function spawnDetachedSocketDaemon(
       detached = true;
       clearTimers();
       exits.length = 0;
+      processExits.length = 0;
       pendingWrites.length = 0;
       rl?.close();
       rl = undefined;

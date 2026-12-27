@@ -8,6 +8,7 @@ import (
 )
 
 func TestInvokePiModelPassesPinnedLocalModelFlag(t *testing.T) {
+	t.Parallel()
 	program, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -46,6 +47,7 @@ func TestInvokePiModelPassesPinnedLocalModelFlag(t *testing.T) {
 }
 
 func TestInvokePiModelAndSessionRejectMismatchedResolvedModelWithoutPrompt(t *testing.T) {
+	t.Parallel()
 	program, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -142,6 +144,7 @@ func TestInvokePiModelAndSessionRejectMismatchedResolvedModelWithoutPrompt(t *te
 }
 
 func TestInvokePiModelLocalConstraintRejectsEmptyDefaultAndByokModels(t *testing.T) {
+	t.Parallel()
 	program, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -192,6 +195,7 @@ func TestInvokePiModelLocalConstraintRejectsEmptyDefaultAndByokModels(t *testing
 }
 
 func TestInvokePiModelDecouplesLocalEngineFromLocalOnlyForPolyStrataBYOK(t *testing.T) {
+	t.Parallel()
 	program, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)

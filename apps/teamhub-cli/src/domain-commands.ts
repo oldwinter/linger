@@ -56,6 +56,10 @@ import { widgetsCommandDefinitions } from "./widgets-commands.js";
 import { briefingCommandDefinitions } from "./briefing-commands.js";
 import { pulseCommandDefinitions } from "./pulse-commands.js";
 import { whoamiCommandDefinitions } from "./whoami-commands.js";
+import { waitCommandDefinitions } from "./wait-commands.js";
+import { eventsCommandDefinitions } from "./events-commands.js";
+import { compositeViewCommandDefinitions } from "./composite-view-commands.js";
+import { skillsCommandDefinitions } from "./skills-commands.js";
 import { publicBusinessSchemas } from "./business-schemas.js";
 import { CliError } from "./errors.js";
 import {
@@ -113,6 +117,10 @@ export const commandDefinitions: readonly CommandDefinition[] = [
   ...briefingCommandDefinitions,
   ...pulseCommandDefinitions,
   ...whoamiCommandDefinitions,
+  ...waitCommandDefinitions,
+  ...eventsCommandDefinitions,
+  ...compositeViewCommandDefinitions,
+  ...skillsCommandDefinitions,
 ];
 export interface DomainCommand {
   readonly route: "commands" | "schema" | "help";
@@ -540,7 +548,7 @@ export async function commandSchema(
     cli: {
       usage: item.usage,
       arguments: item.arguments ?? [],
-      // `json` and `optionalValueMatches` are parser/help metadata only.
+      // `json`, `optionalValueMatches`, and `rejectLeadingHyphen` are parser/help metadata only.
       options: Object.fromEntries(
         Object.entries(
           commandOptions(item) as Record<string, CommandOption>,
@@ -550,6 +558,7 @@ export async function commandSchema(
             {
               json: _json,
               optionalValueMatches: _optionalValueMatches,
+              rejectLeadingHyphen: _rejectLeadingHyphen,
               ...option
             },
           ]) => [name, option],

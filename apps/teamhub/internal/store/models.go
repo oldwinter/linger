@@ -89,6 +89,18 @@ type ActiveRoomMember struct {
 	MembershipEpochID string             `json:"membership_epoch_id"`
 }
 
+type ActivityGroupSummary struct {
+	TenantID       string             `json:"tenant_id"`
+	RoomID         string             `json:"room_id"`
+	SegmentKey     string             `json:"segment_key"`
+	EntrySignature string             `json:"entry_signature"`
+	SummaryZh      string             `json:"summary_zh"`
+	SummaryEn      string             `json:"summary_en"`
+	Model          string             `json:"model"`
+	CreatedAt      pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
+}
+
 type Actor struct {
 	ID          string             `json:"id"`
 	TenantID    string             `json:"tenant_id"`
@@ -2326,6 +2338,8 @@ type MemorySourceMeetingSummaryInput struct {
 	SummaryTemplatePromptInstructions string             `json:"summary_template_prompt_instructions"`
 	SummaryTemplateAllowedVariables   []byte             `json:"summary_template_allowed_variables"`
 	SummaryAttendees                  interface{}        `json:"summary_attendees"`
+	CustomVocabulary                  []byte             `json:"custom_vocabulary"`
+	SummaryOutputLanguage             pgtype.Text        `json:"summary_output_language"`
 }
 
 type MemorySourceMessageAttachment struct {
@@ -3872,6 +3886,9 @@ type VoiceSetting struct {
 	TtsSpeed              float64            `json:"tts_speed"`
 	TtsVolume             int32              `json:"tts_volume"`
 	TtsCoexistPolicy      string             `json:"tts_coexist_policy"`
+	CustomVocabulary      []byte             `json:"custom_vocabulary"`
+	SpokenLanguages       []byte             `json:"spoken_languages"`
+	SummaryOutputLanguage pgtype.Text        `json:"summary_output_language"`
 }
 
 type VoiceTranscriptSegment struct {

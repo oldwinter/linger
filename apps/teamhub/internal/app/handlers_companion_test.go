@@ -62,6 +62,11 @@ func newTestCompanionApp(t *testing.T, opts companionclient.Options) (*App, *com
 
 	a := &App{}
 	opts.ActivityLedger = &a.activity.ledger
+	if opts.DeriveWrappingKeyForTest == nil {
+		opts.DeriveWrappingKeyForTest = func(mnemonic string, salt []byte) ([]byte, error) {
+			return companioncrypto.DeriveWrappingKeyWithParams(mnemonic, salt, 1, 1024, 1)
+		}
+	}
 	a.companion = companionclient.NewService(repo, box, opts)
 	a.mobileGateway = mobilegateway.New(mobilegateway.Config{
 		Key:            gwKey,

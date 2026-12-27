@@ -2,6 +2,7 @@ import {
   CrosshairIcon,
   Download04Icon,
   FolderAddIcon,
+  Layers01Icon,
   LayoutGridIcon,
   MinusSignIcon,
   PlusSignIcon,
@@ -36,6 +37,7 @@ export interface OpsCanvasHudProps {
   readonly onLensChange: (lens: OpsCanvasLens) => void;
   readonly onAutoArrange: () => void;
   readonly onCreateGroup: () => void;
+  readonly onCreateZone: () => void;
   readonly onExportCanvas: () => void;
   readonly onRefresh: () => void;
   readonly onRedLightFlight: () => void;
@@ -58,6 +60,7 @@ export function OpsCanvasHud({
   onAutoArrange,
   onCenterZoom,
   onCreateGroup,
+  onCreateZone,
   onExportCanvas,
   onFitAll,
   onLensChange,
@@ -179,6 +182,20 @@ export function OpsCanvasHud({
             >
               <Icon icon={FolderAddIcon} size={14} />
               <span className="hidden lg:inline">{t(m.newGroup)}</span>
+            </button>
+          ) : null}
+
+          {!readOnly ? (
+            <button
+              aria-label={t(m.newZone)}
+              className={PILL_IDLE}
+              data-testid="ops-canvas-new-zone"
+              data-voice-risk="confirm"
+              onClick={onCreateZone}
+              type="button"
+            >
+              <Icon icon={Layers01Icon} size={14} />
+              <span className="hidden lg:inline">{t(m.newZone)}</span>
             </button>
           ) : null}
 

@@ -30,8 +30,8 @@ describe("architecture boundaries", () => {
     );
     // The process test is excluded from the agent project and runs alone in
     // the last sequence group, one file at a time.
-    expect(vitestConfig).toContain(
-      "exclude: [...configDefaults.exclude, AGENT_PROCESS_TEST]",
+    expect(vitestConfig).toMatch(
+      /exclude:\s*\[\s*\.\.\.configDefaults\.exclude,\s*AGENT_PROCESS_TEST\b/,
     );
     expect(vitestConfig).toMatch(
       /name: "agent-process",\s+include: \[AGENT_PROCESS_TEST\],\s+fileParallelism: false,\s+sequence: \{ groupOrder: 3 \}/,

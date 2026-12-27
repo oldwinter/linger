@@ -541,6 +541,9 @@ export async function extractWindowsBundle(
   await platform.ensure(destination);
   for (const archivePath of archivePaths)
     await extractWindowsArchive(archivePath, destination, found);
+  // The daemon consumes the template directly from the verified archive.
+  // It is never installed or included in the installed bundle checksum.
+  found.delete(WINDOWS_INSTALLER_TEMPLATE);
   const expected = await windowsBundleEntries(destination, platform, true);
   if (expected.some((entry) => !found.has(entry)))
     throw new Error("Release archive is incomplete.");
@@ -553,6 +556,8 @@ export async function extractWindowsBundle(
     digest.update(entry).update("\0").update(found.get(entry));
   return digest.digest("hex");
 }
+
+const WINDOWS_INSTALLER_TEMPLATE = "installer/linger-computer.ps1";
 
 async function extractWindowsArchive(archivePath, destination, found) {
   const archive = gunzipSync(await readFile(archivePath), {
@@ -584,7 +589,7 @@ async function extractWindowsArchive(archivePath, destination, found) {
       !/^[0-7]+$/u.test(sizeText) ||
       !/^[0-7]+$/u.test(checksumText) ||
       expectedHeaderChecksum !== actualHeaderChecksum ||
-      !permittedBundleEntry(name) ||
+      (!permittedBundleEntry(name) && name !== WINDOWS_INSTALLER_TEMPLATE) ||
       found.has(name) ||
       ![0, 48].includes(header[156]) ||
       (prefix !== "" && !computerToolEntry(name))
@@ -600,14 +605,15 @@ async function extractWindowsArchive(archivePath, destination, found) {
       offset + size > archive.length
     )
       throw new Error("Release archive is truncated.");
-    const destinationFile = path.join(destination, name);
     const content = archive.subarray(offset, offset + size);
+    found.set(name, content);
+    offset += Math.ceil(size / 512) * 512;
+    if (name === WINDOWS_INSTALLER_TEMPLATE) continue;
+    const destinationFile = path.join(destination, name);
     // The destination is private and every file is newly created, so each
     // directory inherits its ACL; links and pre-existing files are rejected.
     await mkdir(path.dirname(destinationFile), { recursive: true });
     await writeFile(destinationFile, content, { flag: "wx", mode: 0o700 });
-    found.set(name, content);
-    offset += Math.ceil(size / 512) * 512;
   }
   if (!terminated) throw new Error("Release archive is incomplete.");
 }

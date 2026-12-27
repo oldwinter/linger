@@ -1493,6 +1493,7 @@ func TestWindowsClickSettleAndFailClosedOnCancelOrListError(t *testing.T) {
 }
 
 func TestWindowsTopMenuTokensAppMenuBarVsSystemMenuBar(t *testing.T) {
+	t.Parallel()
 	tree := strings.Join([]string{
 		"window_id=5000 pid=900 elements=10 snapshot_id=s00000030",
 		`- Window "Editor"`,
@@ -1624,6 +1625,7 @@ func TestWindowsHybridXamlFirstHotkeyAndNoExtraListWindowsOnPidHotkey(t *testing
 }
 
 func TestRecordWindowsKnownPartialMergeOnlyOnWindows(t *testing.T) {
+	t.Parallel()
 	cMac := &cuaSession{
 		goos:      "darwin",
 		snapshots: newSnapshotRows(new(atomic.Uint64)),
@@ -1705,6 +1707,7 @@ func TestDetectNewOwnedWindowsNoInspectUnderLock(t *testing.T) {
 }
 
 func TestAnnotateDefaultQuotedIDAndQuotedAttrValues(t *testing.T) {
+	t.Parallel()
 	rawTree := strings.Join([]string{
 		"window_id=111477510 pid=15544 elements=5 snapshot_id=s00000040",
 		`- Window "Save As"`,

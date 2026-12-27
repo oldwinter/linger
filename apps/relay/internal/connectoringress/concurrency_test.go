@@ -19,6 +19,7 @@ import (
 )
 
 func TestShutdownUnblocksLongPollAndActiveWSAndIsIdempotent(t *testing.T) {
+	t.Parallel()
 	clock := &fakeClock{now: time.Unix(1_750_000_000, 0).UTC()}
 	svc, ts, key := newTestServer(t, Options{
 		Now:           clock.Now,
@@ -101,6 +102,7 @@ func TestShutdownUnblocksLongPollAndActiveWSAndIsIdempotent(t *testing.T) {
 }
 
 func TestBeginShutdownUnblocksLongPollBeforeHTTPServerShutdown(t *testing.T) {
+	t.Parallel()
 	clock := &fakeClock{now: time.Unix(1_750_000_000, 0).UTC()}
 	key := []byte("test_begin_shutdown_key_32_bytes")
 	svc, err := New(Options{
@@ -284,6 +286,7 @@ func expectReplacedClose(t *testing.T, conn *websocket.Conn) {
 }
 
 func TestHostWSReconnectDeliversWithoutStolenNotifyAndReleasesUnsentLeases(t *testing.T) {
+	t.Parallel()
 	clock := &fakeClock{now: time.Unix(1_750_000_000, 0).UTC()}
 	svc, ts, key := newTestServer(t, Options{
 		Now:              clock.Now,
@@ -376,6 +379,7 @@ func TestHostWSReconnectDeliversWithoutStolenNotifyAndReleasesUnsentLeases(t *te
 }
 
 func TestHostWSRapidReconnectOrdersByHandshakeAndReleasesInFlightLeases(t *testing.T) {
+	t.Parallel()
 	clock := &fakeClock{now: time.Unix(1_750_000_000, 0).UTC()}
 	svc, ts, key := newTestServer(t, Options{
 		Now:                  clock.Now,
@@ -530,6 +534,7 @@ func TestHostWSRapidReconnectOrdersByHandshakeAndReleasesInFlightLeases(t *testi
 }
 
 func TestHostQueueLeaseReleaseRespectsLeaseIDAndBoundsDedupe(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1_750_000_000, 0).UTC()
 	q := newHostQueue(8, 1<<20, 30*time.Second)
 	q.maxDedupe = 32
@@ -613,6 +618,7 @@ func TestHostQueueLeaseReleaseRespectsLeaseIDAndBoundsDedupe(t *testing.T) {
 }
 
 func TestHostEvictionPreservesActivePollersAndRouteDeleteRace(t *testing.T) {
+	t.Parallel()
 	clock := &fakeClock{now: time.Unix(1_750_000_000, 0).UTC()}
 	svc, ts, key := newTestServer(t, Options{
 		Now:                  clock.Now,
@@ -709,6 +715,7 @@ func TestHostEvictionPreservesActivePollersAndRouteDeleteRace(t *testing.T) {
 }
 
 func TestRateLimiterBoundedMemoryAndOutOfOrderTimestamps(t *testing.T) {
+	t.Parallel()
 	rl := newBoundedRateLimiter(4, 32)
 	baseTime := time.Unix(1_750_000_000, 0).UTC()
 
@@ -758,6 +765,7 @@ func TestRateLimiterBoundedMemoryAndOutOfOrderTimestamps(t *testing.T) {
 }
 
 func TestHostSocketCloseWithCodeDoesNotDeadlockDuringWrites(t *testing.T) {
+	t.Parallel()
 	clock := &fakeClock{now: time.Unix(1_750_000_000, 0).UTC()}
 	svc, ts, key := newTestServer(t, Options{
 		Now:           clock.Now,

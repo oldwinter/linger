@@ -174,6 +174,7 @@ func TestAntigravitySeedFilesRejectSymlinkEscapes(t *testing.T) {
 }
 
 func TestAntigravitySeedFilesRejectIntermediateDirectorySymlinks(t *testing.T) {
+	t.Parallel()
 	outsideTarget := t.TempDir()
 	if err := os.WriteFile(filepath.Join(outsideTarget, antigravityOAuthTokenFile), []byte("leaked-token"), 0o600); err != nil {
 		t.Fatal(err)
@@ -414,6 +415,7 @@ func TestAntigravityKeyringUnavailableWritesZeroByteMarkerAndCleansStaleTarget(t
 }
 
 func TestAntigravityKeyringUnavailableRejectsDirectoryMarker(t *testing.T) {
+	t.Parallel()
 	root := filepath.Join(t.TempDir(), "runtime-homes")
 	userHome := t.TempDir()
 	markerDir := filepath.Join(userHome, ".gemini", "antigravity-cli", antigravityCacheDirName, AntigravityKeyringUnavailableFile)
@@ -430,6 +432,7 @@ func TestAntigravityKeyringUnavailableRejectsDirectoryMarker(t *testing.T) {
 }
 
 func TestAntigravitySeedFilesRejectCustomAndAPFSCaseParentSymlinkBypasses(t *testing.T) {
+	t.Parallel()
 	outsideTarget := t.TempDir()
 	outsideNested := filepath.Join(outsideTarget, "antigravity-cli")
 	if err := os.MkdirAll(outsideNested, 0o700); err != nil {

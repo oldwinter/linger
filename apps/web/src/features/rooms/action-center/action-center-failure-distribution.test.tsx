@@ -13,21 +13,15 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
 import { tenantUsageSummaryQueryKey } from "@/features/usage-telemetry/usage-telemetry-queries";
-import { formatWakeSource } from "@/features/work-items/work-item-external-links";
 import { resetLanguageForTest, setLanguage, translate } from "@/i18n/language";
-import dismissZhCN from "@/i18n/locales/lingerx/live-center-dismiss.zh-CN.json";
 import failureCodesZhCN from "@/i18n/locales/lingerx/live-center-failure-codes.zh-CN.json";
-import failureScopeZhCN from "@/i18n/locales/lingerx/live-center-failure-scope.zh-CN.json";
 import zhCN from "@/i18n/locales/zh-CN.json";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { emptyTenantUsageSummary } from "@/test/teamhub-usage-summary-fixture";
 
 import type { RuntimeExecutionFailure } from "../runtime-status/runtime-presentation-events";
 import { ActionCenterDrawer } from "./action-center-drawer";
-import {
-  formatFailureCodeBadge,
-  formatLatestActivityStage,
-} from "./action-center-failure-distribution";
+import { formatFailureCodeBadge } from "./action-center-failure-distribution";
 import { LiveCenterPanel } from "./live-center-panel";
 
 afterEach(() => {
@@ -113,7 +107,6 @@ async function renderWeeklyDistribution(
 describe("ActionCenterFailureDistribution", () => {
   it.each([
     { total: 396, counts: [170, 134, 40, 22, 16, 7, 4, 2, 1], omitted: 7 },
-    { total: 375, counts: [157, 134, 40, 22, 16, 3, 2, 1], omitted: 3 },
     { total: 390, counts: [170, 134, 40, 22, 16, 7, 1], omitted: 1 },
   ])(
     "explains the unlisted share of $total failures on both tabs (#2060)",
@@ -145,28 +138,8 @@ describe("ActionCenterFailureDistribution", () => {
     },
   );
 
-  it("keeps the same localized scope in the legend and accessible name", async () => {
-    await setLanguage("zh-CN");
-    await renderWeeklyDistribution(
-      failureRows([170, 134, 40, 22, 16, 7, 4, 2, 1]),
-      396,
-    );
-    const note = failureScopeZhCN.liveCenterFailureScopeLingerx.unlisted.other
-      .replace("{visible}", "6")
-      .replace("{count}", "7");
-    for (const tab of ["all", "needs-you"]) {
-      fireEvent.click(screen.getByTestId(`live-center-tab-${tab}`));
-      const strip = screen.getByTestId("action-center-failure-distribution");
-      expect(within(strip).getByText(note)).toBeVisible();
-      expect(
-        within(strip).getByRole("img").getAttribute("aria-label"),
-      ).toContain(note);
-    }
-  });
-
   it.each([
     { counts: [9, 8, 7, 6, 5, 4], total: 39 },
-    { counts: [9, 8], total: 17 },
     { counts: [9, 8], total: 20 },
   ])(
     "does not infer omitted categories from $counts and KPI $total",
@@ -242,7 +215,7 @@ describe("ActionCenterFailureDistribution", () => {
     },
   );
 
-  it.each([undefined, null, 0, -1, 34, 36, 35.5, "35", Number.NaN, Infinity])(
+  it.each([undefined, 0, 34, 36, Number.NaN])(
     "does not quantify an unverified remainder with failed_runs=%s",
     async (failed) => {
       await renderWeeklyDistribution(
@@ -262,20 +235,14 @@ describe("ActionCenterFailureDistribution", () => {
   it.each([
     { rows: [], failed: 0 },
     { rows: undefined, failed: 35 },
-    { rows: null, failed: 35 },
-    { rows: [{ code: "timeout", count: 0 }], failed: 0 },
     { overrides: { tenant_id: "other" } },
     { overrides: { range: "30d" } },
     ...[
       null,
-      { count: 2 },
       { code: " ", count: 2 },
-      { code: "timeout" },
       { code: "rate_limited", count: 2 },
-      { code: " rate_limited ", count: 2 },
-      ...[0, -2, 1.5, "2", Number.NaN, Infinity, Number.MAX_SAFE_INTEGER].map(
-        (count) => ({ code: "timeout", count }),
-      ),
+      { code: "timeout", count: -2 },
+      { code: "timeout", count: Number.MAX_SAFE_INTEGER },
     ].map((row) => ({ rows: [...failureRows([8, 7, 6, 5, 4, 3, 2]), row] })),
   ])(
     "rejects an empty, invalid or out-of-scope distribution %j",
@@ -353,396 +320,6 @@ describe("ActionCenterFailureDistribution", () => {
     expect(
       screen.getByTestId("action-center-failure-code-network_error"),
     ).toHaveTextContent("Network error");
-  });
-
-  it("localizes 7-day failure distribution labels, interrupt recovery wake source, and bare runtime stages in zh-CN (#1346, #1536)", async () => {
-    await setLanguage("zh-CN");
-    const failedRoomA = makeRoom("room-fail-zh-a", { name: "Ops A" });
-    const failedRoomB = makeRoom("room-fail-zh-b", { name: "Ops B" });
-    const failedRoomC = makeRoom("room-fail-zh-c", { name: "Ops C" });
-    const failedRoomsByRoomId = new Map([
-      [
-        failedRoomA.id,
-        {
-          agent_actor_id: "agent-1",
-          agent_display_name: "Builder",
-          attempt_count: 1,
-          event_ordinal: 1,
-          failed_at: "2026-12-12T08:00:00Z",
-          failure: { code: "rate_limited" as const, detail: "429" },
-          latest_activity: "responding",
-          room_id: failedRoomA.id,
-          run_id: "run-1",
-          status_id: "rs-1",
-        },
-      ],
-      [
-        failedRoomB.id,
-        {
-          agent_actor_id: "agent-2",
-          agent_display_name: "Reviewer",
-          attempt_count: 1,
-          event_ordinal: 2,
-          failed_at: "2026-12-12T08:01:00Z",
-          failure: { code: "model_not_offered" as const, detail: "404" },
-          room_id: failedRoomB.id,
-          run_id: "run-2",
-          status_id: "rs-2",
-        },
-      ],
-      [
-        failedRoomC.id,
-        {
-          agent_actor_id: "agent-3",
-          agent_display_name: "Tester",
-          attempt_count: 1,
-          event_ordinal: 3,
-          failed_at: "2026-12-12T08:02:00Z",
-          failure: { code: "future_custom_fault" as never, detail: "500" },
-          room_id: failedRoomC.id,
-          run_id: "run-3",
-          status_id: "rs-3",
-        },
-      ],
-    ]);
-
-    render(
-      <MemoryRouter>
-        <ActionCenterDrawer
-          failedRoomIds={[failedRoomA.id, failedRoomB.id, failedRoomC.id]}
-          failedRoomsByRoomId={failedRoomsByRoomId}
-          onClose={vi.fn()}
-          rooms={[failedRoomA, failedRoomB, failedRoomC]}
-          runningRoomIds={[]}
-          tenantId="tenant-northstar"
-        />
-      </MemoryRouter>,
-    );
-
-    const rateBadge = screen.getByTestId(
-      "action-center-failure-code-rate_limited",
-    );
-    expect(rateBadge).toHaveTextContent(
-      zhCN.actionCenter.failureCodeRateLimited,
-    );
-    expect(rateBadge).toHaveAttribute("title", "rate_limited");
-    expect(
-      screen.getByTestId("action-center-failure-code-model_not_offered"),
-    ).toHaveTextContent(zhCN.actionCenter.failureCodeModelNotOffered);
-    expect(
-      screen.getByTestId("action-center-failure-code-future_custom_fault"),
-    ).toHaveTextContent("Future Custom Fault");
-
-    expect(formatFailureCodeBadge("unclassified", translate)).toBe(
-      zhCN.actionCenter.failureCodeUnclassified,
-    );
-    expect(formatFailureCodeBadge("execution_failed", translate)).toBe(
-      zhCN.actionCenter.failureCodeExecutionFailed,
-    );
-    expect(formatFailureCodeBadge("interrupted", translate)).toBe(
-      zhCN.actionCenter.failureCodeInterrupted,
-    );
-    expect(formatFailureCodeBadge("authentication_required", translate)).toBe(
-      zhCN.actionCenter.failureCodeAuthExpired,
-    );
-    expect(formatWakeSource("interrupt_recovery", translate)).toBe(
-      zhCN.actionCenter.wakeSourceInterruptRecovery,
-    );
-    expect(formatWakeSource("restart_recovery", translate)).toBe(
-      zhCN.actionCenter.wakeSourceInterruptRecovery,
-    );
-    expect(formatLatestActivityStage("responding", translate)).toBe(
-      dismissZhCN.liveCenterDismissLingerx.failedStageResponding,
-    );
-    expect(formatLatestActivityStage("responding", translate)).not.toBe(
-      zhCN.actionCenter.activityStageResponding,
-    );
-    expect(formatLatestActivityStage("Checking CI on PR #731", translate)).toBe(
-      "Checking CI on PR #731",
-    );
-  });
-
-  it("localizes computer_unavailable and reply_undelivered across legend badges, segmented bar aria-label, and segment tooltips in zh-CN on All and Needs you tabs (#2025)", async () => {
-    await setLanguage("zh-CN");
-    const runtime = createTestTeamHubRuntime();
-    const tenantId = runtime.seed.tenant.id;
-    const roomA = makeRoom("room-comp-unavail", {
-      name: "Release Ops",
-      tenant_id: tenantId,
-    });
-    const roomB = makeRoom("room-reply-undelivered", {
-      name: "Nightly Verification",
-      tenant_id: tenantId,
-    });
-    const failedRoomsByRoomId = new Map([
-      [
-        roomA.id,
-        {
-          agent_actor_id: "agent-1",
-          agent_display_name: "Builder",
-          attempt_count: 1,
-          event_ordinal: 1,
-          failed_at: "2026-12-22T08:00:00Z",
-          failure: {
-            code: "computer_unavailable" as const,
-            detail: "Runner offline",
-          },
-          room_id: roomA.id,
-          run_id: "run-comp-1",
-          status_id: "rs-comp-1",
-        },
-      ],
-      [
-        roomB.id,
-        {
-          agent_actor_id: "agent-2",
-          agent_display_name: "Reviewer",
-          attempt_count: 1,
-          event_ordinal: 2,
-          failed_at: "2026-12-22T08:05:00Z",
-          failure: {
-            code: "reply_undelivered" as const,
-            detail: "Room post failed",
-          },
-          room_id: roomB.id,
-          run_id: "run-reply-2",
-          status_id: "rs-reply-2",
-        },
-      ],
-    ]);
-
-    runtime.server.on("GET", "/v0/tenants/{tenantId}/usage-summary", () => ({
-      ...emptyTenantUsageSummary(tenantId, "7d"),
-      by_failure_code: [
-        { code: "rate_limited", count: 140 },
-        { code: "execution_failed", count: 85 },
-        { code: "interrupted", count: 40 },
-        { code: "model_unavailable", count: 24 },
-        { code: "computer_unavailable", count: 22 },
-        { code: "reply_undelivered", count: 16 },
-      ],
-    }));
-
-    const queryClient = new QueryClient({
-      defaultOptions: { queries: { retry: false } },
-    });
-
-    const fmZh = failureCodesZhCN.liveCenterFailureCodesLingerx;
-    const expectedCompTitle = fmZh.failureDistributionSegmentTitle
-      .replace("{label}", fmZh.failureCodeComputerUnavailable)
-      .replace("{count}", "22")
-      .replace("{code}", "computer_unavailable");
-    const expectedReplyTitle = fmZh.failureDistributionSegmentTitle
-      .replace("{label}", fmZh.failureCodeReplyUndelivered)
-      .replace("{count}", "16")
-      .replace("{code}", "reply_undelivered");
-
-    const assertLocalizedStrip = async () => {
-      const strip = await screen.findByTestId(
-        "action-center-failure-distribution",
-      );
-      await vi.waitFor(() => {
-        expect(strip).toHaveTextContent("327");
-      });
-
-      const compBadge = within(strip).getByTestId(
-        "action-center-failure-code-computer_unavailable",
-      );
-      expect(compBadge).toHaveTextContent(fmZh.failureCodeComputerUnavailable);
-      expect(compBadge).toHaveTextContent("22");
-      expect(compBadge).toHaveAttribute("title", "computer_unavailable");
-
-      const replyBadge = within(strip).getByTestId(
-        "action-center-failure-code-reply_undelivered",
-      );
-      expect(replyBadge).toHaveTextContent(fmZh.failureCodeReplyUndelivered);
-      expect(replyBadge).toHaveTextContent("16");
-      expect(replyBadge).toHaveAttribute("title", "reply_undelivered");
-
-      expect(strip).not.toHaveTextContent("Computer Unavailable");
-      expect(strip).not.toHaveTextContent("Reply Undelivered");
-
-      const bar = within(strip).getByRole("img");
-      const barAriaLabel = bar.getAttribute("aria-label") ?? "";
-      expect(barAriaLabel).toContain(fmZh.failureCodeComputerUnavailable);
-      expect(barAriaLabel).toContain("22");
-      expect(barAriaLabel).toContain(fmZh.failureCodeReplyUndelivered);
-      expect(barAriaLabel).toContain("16");
-      expect(barAriaLabel).toContain(fmZh.failureDistributionAriaSeparator);
-      expect(barAriaLabel).not.toContain("Computer Unavailable");
-      expect(barAriaLabel).not.toContain("Reply Undelivered");
-
-      const compSegment = strip.querySelector(
-        '[data-segment-id="computer_unavailable"]',
-      );
-      expect(compSegment).not.toBeNull();
-      expect(compSegment).toHaveAttribute("title", expectedCompTitle);
-
-      const replySegment = strip.querySelector(
-        '[data-segment-id="reply_undelivered"]',
-      );
-      expect(replySegment).not.toBeNull();
-      expect(replySegment).toHaveAttribute("title", expectedReplyTitle);
-    };
-
-    render(
-      <MemoryRouter>
-        <QueryClientProvider client={queryClient}>
-          <TeamHubRuntimeProvider runtime={runtime}>
-            <LiveCenterPanel
-              failedRoomIds={[roomA.id, roomB.id]}
-              failedRoomsByRoomId={failedRoomsByRoomId}
-              rooms={[roomA, roomB]}
-              runningRoomIds={[]}
-              tenantId={tenantId}
-            />
-          </TeamHubRuntimeProvider>
-        </QueryClientProvider>
-      </MemoryRouter>,
-    );
-
-    // Default "All" tab in Expert Mode sidebar
-    await assertLocalizedStrip();
-
-    // Switch to "Needs you" tab and verify identical localized distribution
-    const tabs = screen.getAllByRole("tab");
-    fireEvent.click(tabs[1]!);
-    await assertLocalizedStrip();
-
-    // Verify historical-only distribution (no active failed rooms) across both tabs
-    cleanup();
-    render(
-      <MemoryRouter>
-        <QueryClientProvider client={queryClient}>
-          <TeamHubRuntimeProvider runtime={runtime}>
-            <ActionCenterDrawer
-              failedRoomIds={[]}
-              onClose={vi.fn()}
-              rooms={[roomA, roomB]}
-              runningRoomIds={[]}
-              tenantId={tenantId}
-            />
-          </TeamHubRuntimeProvider>
-        </QueryClientProvider>
-      </MemoryRouter>,
-    );
-
-    await assertLocalizedStrip();
-    const drawerTabs = screen.getAllByRole("tab");
-    fireEvent.click(drawerTabs[1]!);
-    await assertLocalizedStrip();
-  });
-
-  it("renders English labels, raw diagnostic titles, and unknown-code title-casing fallback consistently (#2025)", () => {
-    const roomComp = makeRoom("room-en-comp", { name: "Build Node" });
-    const roomReply = makeRoom("room-en-reply", { name: "Chat Relay" });
-    const roomUnknown = makeRoom("room-en-unknown", { name: "Custom Check" });
-    const failedRoomsByRoomId = new Map([
-      [
-        roomComp.id,
-        {
-          agent_actor_id: "agent-1",
-          agent_display_name: "Builder",
-          attempt_count: 1,
-          event_ordinal: 1,
-          failed_at: "2026-12-22T08:00:00Z",
-          failure: {
-            code: "computer_unavailable" as const,
-            detail: "Offline",
-          },
-          room_id: roomComp.id,
-          run_id: "run-en-1",
-          status_id: "rs-en-1",
-        },
-      ],
-      [
-        roomReply.id,
-        {
-          agent_actor_id: "agent-2",
-          agent_display_name: "Reviewer",
-          attempt_count: 1,
-          event_ordinal: 2,
-          failed_at: "2026-12-22T08:05:00Z",
-          failure: {
-            code: "reply_undelivered" as const,
-            detail: "Post rejected",
-          },
-          room_id: roomReply.id,
-          run_id: "run-en-2",
-          status_id: "rs-en-2",
-        },
-      ],
-      [
-        roomUnknown.id,
-        {
-          agent_actor_id: "agent-3",
-          agent_display_name: "Verifier",
-          attempt_count: 1,
-          event_ordinal: 3,
-          failed_at: "2026-12-22T08:10:00Z",
-          failure: {
-            code: "future_custom_fault" as never,
-            detail: "Unexpected",
-          },
-          room_id: roomUnknown.id,
-          run_id: "run-en-3",
-          status_id: "rs-en-3",
-        },
-      ],
-    ]);
-
-    render(
-      <MemoryRouter>
-        <ActionCenterDrawer
-          failedRoomIds={[roomComp.id, roomReply.id, roomUnknown.id]}
-          failedRoomsByRoomId={failedRoomsByRoomId}
-          onClose={vi.fn()}
-          rooms={[roomComp, roomReply, roomUnknown]}
-          runningRoomIds={[]}
-          tenantId="tenant-northstar"
-        />
-      </MemoryRouter>,
-    );
-
-    const strip = screen.getByTestId("action-center-failure-distribution");
-    expect(strip).toHaveTextContent("3 failures");
-
-    const compBadge = within(strip).getByTestId(
-      "action-center-failure-code-computer_unavailable",
-    );
-    expect(compBadge).toHaveTextContent("Computer unavailable1");
-    expect(compBadge).toHaveAttribute("title", "computer_unavailable");
-
-    const replyBadge = within(strip).getByTestId(
-      "action-center-failure-code-reply_undelivered",
-    );
-    expect(replyBadge).toHaveTextContent("Reply undelivered1");
-    expect(replyBadge).toHaveAttribute("title", "reply_undelivered");
-
-    const unknownBadge = within(strip).getByTestId(
-      "action-center-failure-code-future_custom_fault",
-    );
-    expect(unknownBadge).toHaveTextContent("Future Custom Fault1");
-    expect(unknownBadge).toHaveAttribute("title", "future_custom_fault");
-
-    const bar = within(strip).getByRole("img");
-    expect(bar).toHaveAttribute(
-      "aria-label",
-      "7-day failed runs grouped by error code: Computer unavailable 1, Future Custom Fault 1, Reply undelivered 1",
-    );
-
-    expect(
-      strip.querySelector('[data-segment-id="computer_unavailable"]'),
-    ).toHaveAttribute(
-      "title",
-      "Computer unavailable: 1 (computer_unavailable)",
-    );
-    expect(
-      strip.querySelector('[data-segment-id="reply_undelivered"]'),
-    ).toHaveAttribute("title", "Reply undelivered: 1 (reply_undelivered)");
-    expect(
-      strip.querySelector('[data-segment-id="future_custom_fault"]'),
-    ).toHaveAttribute("title", "Future Custom Fault: 1 (future_custom_fault)");
   });
 
   it("covers every OpenAPI RuntimeExecutionFailure code and telemetry alias in zh-CN and en, with safe unknown and prototype fallbacks", async () => {

@@ -6,6 +6,7 @@ import (
 )
 
 func TestRetiredRelayAdvertisements(t *testing.T) {
+	t.Parallel()
 	const legacy = "ws://120.26.232.218:7787"
 	const own = "wss://companion.example"
 	for _, tc := range []struct {

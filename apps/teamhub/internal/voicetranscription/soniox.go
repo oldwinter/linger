@@ -32,18 +32,20 @@ const (
 var SonioxLanguageHints = []string{"zh", "en"}
 
 type SonioxConfig struct {
-	APIKey        string
-	BaseURL       string
-	HTTPClient    *http.Client
-	LanguageHints []string
+	APIKey           string
+	BaseURL          string
+	HTTPClient       *http.Client
+	LanguageHints    []string
+	CustomVocabulary []string
 }
 
 type SonioxTranscriber struct {
-	apiKey        string
-	baseURL       string
-	httpClient    *http.Client
-	model         string
-	languageHints []string
+	apiKey           string
+	baseURL          string
+	httpClient       *http.Client
+	model            string
+	languageHints    []string
+	customVocabulary []string
 }
 
 // NewSonioxTranscriber validates cfg and returns an ArchiveTranscriber backed
@@ -81,10 +83,30 @@ func NewSonioxTranscriber(cfg SonioxConfig) (*SonioxTranscriber, error) {
 		}
 		languageHints = append(languageHints, hint)
 	}
+	customVocabulary := sanitizeSonioxVocabulary(cfg.CustomVocabulary)
 	return &SonioxTranscriber{
 		apiKey: cfg.APIKey, baseURL: strings.TrimRight(baseURL, "/"), httpClient: client,
 		model: sonioxTranscriptionModel, languageHints: languageHints,
+		customVocabulary: customVocabulary,
 	}, nil
+}
+
+func sanitizeSonioxVocabulary(raw []string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	out := make([]string, 0, min(len(raw), 200))
+	for _, entry := range raw {
+		trimmed := strings.TrimSpace(entry)
+		if trimmed == "" || strings.ContainsAny(trimmed, "\r\n\t\x00") {
+			continue
+		}
+		out = append(out, trimmed)
+		if len(out) >= 200 {
+			break
+		}
+	}
+	return out
 }
 
 type sonioxToken struct {
@@ -172,6 +194,11 @@ func (t *SonioxTranscriber) submit(ctx context.Context, fileID string) (string, 
 	}
 	if len(t.languageHints) > 0 {
 		body["language_hints"] = t.languageHints
+	}
+	if len(t.customVocabulary) > 0 {
+		body["context"] = map[string]any{
+			"terms": t.customVocabulary,
+		}
 	}
 	encoded, err := json.Marshal(body)
 	if err != nil {

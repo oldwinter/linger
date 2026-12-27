@@ -12,7 +12,12 @@ import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { StatusPill } from "@/components/ui/status-pill";
 import { formatLocale } from "@/i18n/language";
-import { useT } from "@/i18n/use-translation";
+import { useTranslation } from "@/i18n/use-translation";
+import {
+  formatAdaptiveTimestamp,
+  formatDateTime,
+  parseValidTimestamp,
+} from "@/lib/date-format";
 
 import { containsSecretPattern } from "./privacy-mask";
 import { TeachTaskSurfaceCard } from "./teach-task-card";
@@ -35,7 +40,8 @@ export function TeachTaskDryRunPanel({
   readonly promoting: boolean;
   readonly runningDryRun: boolean;
 }) {
-  const t = useT();
+  const { language, t } = useTranslation();
+  const locale = formatLocale(language);
   const [sampleInput, setSampleInput] = useState("");
   const [confirmUnverified, setConfirmUnverified] = useState(false);
 
@@ -207,14 +213,28 @@ export function TeachTaskDryRunPanel({
                         : t(m.verifyModeLocal)}
                     </StatusPill>
                   </div>
-                  <span className="text-[11px] tabular-nums text-muted-foreground">
-                    {(() => {
-                      const runDate = new Date(run.runAtIso);
-                      return Number.isNaN(runDate.getTime())
-                        ? "—"
-                        : runDate.toLocaleTimeString(formatLocale());
-                    })()}
-                  </span>
+                  {(() => {
+                    const runDate = parseValidTimestamp(run.runAtIso);
+                    if (!runDate) {
+                      return (
+                        <span className="text-[11px] tabular-nums text-muted-foreground">
+                          —
+                        </span>
+                      );
+                    }
+                    return (
+                      <time
+                        className="text-[11px] tabular-nums text-muted-foreground"
+                        dateTime={runDate.toISOString()}
+                        title={formatDateTime(runDate, undefined, locale)}
+                      >
+                        {formatAdaptiveTimestamp(runDate, {
+                          locale,
+                          seconds: true,
+                        })}
+                      </time>
+                    );
+                  })()}
                 </div>
 
                 <p className="text-xs text-foreground">{run.summary}</p>

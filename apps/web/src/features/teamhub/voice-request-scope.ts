@@ -56,15 +56,38 @@ export class VoiceRequestScope {
   }
 }
 
+let voiceDelayOverrideForTest: ((milliseconds: number) => number) | null = null;
+
+export function setVoiceDelayOverrideForTest(
+  override: ((milliseconds: number) => number) | null,
+) {
+  voiceDelayOverrideForTest = override;
+}
+
+export function resolveVoiceDelayMs(milliseconds: number): number {
+  return import.meta.env.MODE === "test" && voiceDelayOverrideForTest !== null
+    ? voiceDelayOverrideForTest(milliseconds)
+    : milliseconds;
+}
+
+if (import.meta.env.MODE === "test") {
+  const key = Symbol.for("linger.test.resetRegistry");
+  const g = globalThis as Record<symbol, Set<() => void> | undefined>;
+  (g[key] ??= new Set()).add(() => {
+    voiceDelayOverrideForTest = null;
+  });
+}
+
 export function waitForVoiceDelay(milliseconds: number, signal?: AbortSignal) {
   if (signal?.aborted) return Promise.resolve();
+  const delayMs = resolveVoiceDelayMs(milliseconds);
   return new Promise<void>((resolve) => {
     const done = () => {
       clearTimeout(timer);
       signal?.removeEventListener("abort", done);
       resolve();
     };
-    const timer = setTimeout(done, milliseconds);
+    const timer = setTimeout(done, delayMs);
     signal?.addEventListener("abort", done, { once: true });
   });
 }

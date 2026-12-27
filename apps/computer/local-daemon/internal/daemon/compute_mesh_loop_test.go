@@ -51,6 +51,7 @@ func idleLocalModelsSnapshot() *wire.LocalModelsSnapshot {
 }
 
 func TestIdleAwareForegroundProbeSkipsWhenIdleAndActivatesOnWorkload(t *testing.T) {
+	t.Parallel()
 	ctrl := NewLocalAiController("comp-idle-fg")
 	tel := &countingTelemetryProvider{}
 	ctrl.SetSystemTelemetry(tel)
@@ -119,6 +120,7 @@ func TestIdleAwareForegroundProbeSkipsWhenIdleAndActivatesOnWorkload(t *testing.
 }
 
 func TestRunAdaptiveComputeMeshLoopThrottlesIdleAndWakesOnModelLoad(t *testing.T) {
+	t.Parallel()
 	ctrl := NewLocalAiController("comp-adaptive")
 	tel := &countingTelemetryProvider{}
 	ctrl.SetSystemTelemetry(tel)
@@ -220,6 +222,7 @@ func TestRunAdaptiveComputeMeshLoopThrottlesIdleAndWakesOnModelLoad(t *testing.T
 }
 
 func TestRunAdaptiveComputeMeshLoopTelemetryDemandAndCoalescing(t *testing.T) {
+	t.Parallel()
 	var clockMu sync.Mutex
 	fakeNow := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 	nowFn := func() time.Time {
@@ -292,6 +295,7 @@ func TestRunAdaptiveComputeMeshLoopTelemetryDemandAndCoalescing(t *testing.T) {
 }
 
 func TestRunAdaptiveComputeMeshLoopPreservesCustomForegroundProbe(t *testing.T) {
+	t.Parallel()
 	ctrl := NewLocalAiController("comp-custom-fg")
 	tel := &countingTelemetryProvider{}
 	ctrl.SetSystemTelemetry(tel)

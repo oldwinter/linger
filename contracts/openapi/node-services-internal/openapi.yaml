@@ -77,6 +77,45 @@ paths:
           $ref: ../components/common.yaml#/components/responses/ServiceUnavailable
       security:
         - agentManagementBearer: []
+  /internal/v1/activity-group-summary:
+    post:
+      summary: Generate a concise bilingual human summary for one collapsed Room activity group
+      operationId: generateActivityGroupSummary
+      security:
+        - agentManagementBearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "../components/activity-group-summary.yaml#/components/schemas/ActivityGroupSummaryGenerateRequest"
+      responses:
+        "200":
+          description: Generated bilingual one-line summary and serving model label.
+          content:
+            application/json:
+              schema:
+                $ref: "../components/activity-group-summary.yaml#/components/schemas/ActivityGroupSummaryGenerateResponse"
+        "400":
+          $ref: ../components/common.yaml#/components/responses/BadRequest
+        "401":
+          $ref: ../components/common.yaml#/components/responses/Unauthenticated
+        "403":
+          $ref: ../components/common.yaml#/components/responses/Forbidden
+        "502":
+          description: Model returned invalid or empty output.
+          content:
+            application/json:
+              schema:
+                $ref: ../components/common.yaml#/components/schemas/ErrorResponse
+        "503":
+          $ref: ../components/common.yaml#/components/responses/ServiceUnavailable
+        "504":
+          description: Model generation timed out.
+          content:
+            application/json:
+              schema:
+                $ref: ../components/common.yaml#/components/schemas/ErrorResponse
   /internal/v1/ephemeral-chat:
     post:
       summary: List explicit Pi targets or stream one tool-free, unlogged turn on the owner's Computer

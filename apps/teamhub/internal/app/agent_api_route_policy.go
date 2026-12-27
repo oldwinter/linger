@@ -352,6 +352,14 @@ var agentAPIRoutePolicyTable = map[string]agentAPIRoutePolicy{
 
 	// Agent self-introspection.
 	http.MethodGet + " /api/agent/v1/whoami/capabilities": actionRoutePolicy("whoami_capabilities"),
+
+	// Agent confirmation status & event stream (Wave 4).
+	http.MethodGet + " /api/agent/v1/confirmations/:requestId": actionRoutePolicy("confirmation_status_get"),
+	http.MethodGet + " /api/agent/v1/events/stream":            actionRoutePolicy("events_stream"),
+
+	// Agent composite views (Wave 6).
+	http.MethodGet + " /api/agent/v1/brief/today":           actionRoutePolicy("brief_today"),
+	http.MethodGet + " /api/agent/v1/rooms/:roomId/catchup": actionRoutePolicy("room_catchup"),
 }
 
 func (p agentAPIRoutePolicy) allowsReadOnlySweep() bool {

@@ -1766,6 +1766,16 @@ function ComposerSendControls({
   );
   const slimVoicePackInstallable =
     voiceOff && voicePackAvailability.installableOnSlim;
+  const hasDraftPayload = Boolean(
+    body.trim() ||
+    blockQuote.quote ||
+    selectedFiles.length > 0 ||
+    documentContexts.length > 0 ||
+    rearviewComposer.attachedEntries.length > 0,
+  );
+  const showDeliveryToggle = Boolean(
+    deliveryMode !== undefined && hasDraftPayload,
+  );
   const showExpandWritingButton = Boolean(
     focusSheetEnabled &&
     (focusSheetState !== null ||
@@ -1811,6 +1821,7 @@ function ComposerSendControls({
         ) : undefined
       }
       queueModifierHeld={queueModifierHeld}
+      showDeliveryToggle={showDeliveryToggle}
       submitLabel={submitLabel}
       voiceModeControls={
         voiceModeTarget &&
@@ -1842,11 +1853,7 @@ function ComposerSendControls({
         unresolvedDocuments.length > 0 ||
         body.trim().length > TEAMHUB_MESSAGE_MAX_LENGTH ||
         selectedFiles.some((attachment) => attachment.status !== "ready") ||
-        (!body.trim() &&
-          !blockQuote.quote &&
-          selectedFiles.length === 0 &&
-          documentContexts.length === 0 &&
-          rearviewComposer.attachedEntries.length === 0)
+        !hasDraftPayload
       }
     />
   );
@@ -2397,6 +2404,7 @@ function ComposerToolbar({
   promptOptimizeControls,
   queueModifierHeld,
   sendDisabled,
+  showDeliveryToggle,
   submitLabel,
   voiceModeControls,
   voiceModeEntered,
@@ -2417,6 +2425,7 @@ function ComposerToolbar({
   promptOptimizeControls?: ReactNode;
   queueModifierHeld?: boolean;
   sendDisabled: boolean;
+  showDeliveryToggle?: boolean;
   submitLabel?: string;
   voiceModeControls?: ReactNode;
   voiceModeEntered?: boolean;
@@ -2503,6 +2512,7 @@ function ComposerToolbar({
               onSend={onSend}
               queueModifierHeld={queueModifierHeld}
               sendDisabled={sendDisabled}
+              showDeliveryToggle={showDeliveryToggle}
               showSendButton={!voiceModeControls || Boolean(keepSendWithVoice)}
             />
           </>

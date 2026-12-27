@@ -2139,8 +2139,20 @@ paths:
     $ref: "../paths/agent-briefing.yaml#/djSpeak"
   /api/agent/v1/whoami/capabilities:
     $ref: "../paths/agent-whoami.yaml#/capabilities"
+  /api/agent/v1/confirmations/{requestId}:
+    $ref: "../paths/agent-confirmations.yaml#/confirmationStatus"
+  /api/agent/v1/events/stream:
+    $ref: "../paths/agent-events.yaml#/eventsStream"
+  /api/agent/v1/brief/today:
+    $ref: "../paths/agent-composite-views.yaml#/briefToday"
+  /api/agent/v1/rooms/{roomId}/catchup:
+    $ref: "../paths/agent-composite-views.yaml#/roomCatchup"
 components:
   schemas:
+    AgentEventStreamType:
+      $ref: "../components/agent-events.yaml#/components/schemas/AgentEventStreamType"
+    AgentEventStreamItem:
+      $ref: "../components/agent-events.yaml#/components/schemas/AgentEventStreamItem"
     AgentMessageCommitMetadata:
       $ref: "../components/agent-message-send.yaml#/schemas/AgentMessageCommitMetadata"
     AgentMessagePreparedSegment:

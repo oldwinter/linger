@@ -671,6 +671,27 @@ func (e AgentCLIFileRole) Valid() bool {
 	}
 }
 
+// Defines values for AgentCatchupRoomKind.
+const (
+	AgentCatchupRoomKindDirect AgentCatchupRoomKind = "direct"
+	AgentCatchupRoomKindRoom   AgentCatchupRoomKind = "room"
+	AgentCatchupRoomKindThread AgentCatchupRoomKind = "thread"
+)
+
+// Valid indicates whether the value is a known member of the AgentCatchupRoomKind enum.
+func (e AgentCatchupRoomKind) Valid() bool {
+	switch e {
+	case AgentCatchupRoomKindDirect:
+		return true
+	case AgentCatchupRoomKindRoom:
+		return true
+	case AgentCatchupRoomKindThread:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for AgentCliPendingConfirmationResponseStatus.
 const (
 	AgentCliPendingConfirmationStatusPendingConfirmation AgentCliPendingConfirmationResponseStatus = "pending_confirmation"
@@ -680,6 +701,60 @@ const (
 func (e AgentCliPendingConfirmationResponseStatus) Valid() bool {
 	switch e {
 	case AgentCliPendingConfirmationStatusPendingConfirmation:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentConfirmationExecutionStatus.
+const (
+	AgentConfirmationExecutionStatusExecuting AgentConfirmationExecutionStatus = "executing"
+	AgentConfirmationExecutionStatusFailed    AgentConfirmationExecutionStatus = "failed"
+	AgentConfirmationExecutionStatusPending   AgentConfirmationExecutionStatus = "pending"
+	AgentConfirmationExecutionStatusSucceeded AgentConfirmationExecutionStatus = "succeeded"
+	AgentConfirmationExecutionStatusUnknown   AgentConfirmationExecutionStatus = "unknown"
+)
+
+// Valid indicates whether the value is a known member of the AgentConfirmationExecutionStatus enum.
+func (e AgentConfirmationExecutionStatus) Valid() bool {
+	switch e {
+	case AgentConfirmationExecutionStatusExecuting:
+		return true
+	case AgentConfirmationExecutionStatusFailed:
+		return true
+	case AgentConfirmationExecutionStatusPending:
+		return true
+	case AgentConfirmationExecutionStatusSucceeded:
+		return true
+	case AgentConfirmationExecutionStatusUnknown:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentConfirmationStatus.
+const (
+	AgentConfirmationStatusApproved  AgentConfirmationStatus = "approved"
+	AgentConfirmationStatusCancelled AgentConfirmationStatus = "cancelled"
+	AgentConfirmationStatusExpired   AgentConfirmationStatus = "expired"
+	AgentConfirmationStatusPending   AgentConfirmationStatus = "pending"
+	AgentConfirmationStatusRejected  AgentConfirmationStatus = "rejected"
+)
+
+// Valid indicates whether the value is a known member of the AgentConfirmationStatus enum.
+func (e AgentConfirmationStatus) Valid() bool {
+	switch e {
+	case AgentConfirmationStatusApproved:
+		return true
+	case AgentConfirmationStatusCancelled:
+		return true
+	case AgentConfirmationStatusExpired:
+		return true
+	case AgentConfirmationStatusPending:
+		return true
+	case AgentConfirmationStatusRejected:
 		return true
 	default:
 		return false
@@ -7344,6 +7419,57 @@ type AgentAvatarSummaryAgentType string
 // AgentAvatarSummaryKind defines model for AgentAvatarSummary.Kind.
 type AgentAvatarSummaryKind string
 
+// AgentBriefConfirmationItem Sanitized pending Tier C confirmation card owned by the authenticated Agent and Sponsor scope. Never includes raw request arguments or host paths.
+type AgentBriefConfirmationItem struct {
+	Action    string     `json:"action"`
+	ExpiresAt *time.Time `json:"expires_at,omitempty"`
+	RequestId string     `json:"request_id"`
+	RoomId    string     `json:"room_id"`
+
+	// Status Normalized lifecycle state of a Sponsor confirmation request.
+	Status  AgentConfirmationStatus `json:"status"`
+	Summary *string                 `json:"summary,omitempty"`
+}
+
+// AgentBriefFailedRun Sanitized summary of a recently failed Agent Run within the requested window.
+type AgentBriefFailedRun struct {
+	ErrorSummary *string   `json:"error_summary,omitempty"`
+	RoomId       *string   `json:"room_id,omitempty"`
+	RunId        string    `json:"run_id"`
+	Status       string    `json:"status"`
+	UpdatedAt    time.Time `json:"updated_at"`
+}
+
+// AgentBriefGoal Sanitized active Personal Pulse Goal included only when the caller is authorized for get_personal_goals (AnotherMe outside Task Context).
+type AgentBriefGoal struct {
+	Health          string  `json:"health"`
+	Id              string  `json:"id"`
+	ProgressPercent int     `json:"progress_percent"`
+	Status          string  `json:"status"`
+	TargetDate      *string `json:"target_date,omitempty"`
+	Title           string  `json:"title"`
+}
+
+// AgentBriefSummaryCounts defines model for AgentBriefSummaryCounts.
+type AgentBriefSummaryCounts struct {
+	ActiveGoals          int `json:"active_goals"`
+	ActiveWorkItems      int `json:"active_work_items"`
+	PendingConfirmations int `json:"pending_confirmations"`
+	RecentFailedRuns     int `json:"recent_failed_runs"`
+
+	// Truncated True when one or more sections were capped by the per-section limit.
+	Truncated bool `json:"truncated"`
+}
+
+// AgentBriefWorkItem Sanitized summary of an active Work Item visible to the authenticated Agent.
+type AgentBriefWorkItem struct {
+	Id        string    `json:"id"`
+	RoomId    *string   `json:"room_id,omitempty"`
+	Status    string    `json:"status"`
+	Title     string    `json:"title"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
 // AgentBriefingAsrActionRequest defines model for AgentBriefingAsrActionRequest.
 type AgentBriefingAsrActionRequest struct {
 	Action            AgentBriefingLocalSpeechActionKind `json:"action"`
@@ -7667,6 +7793,44 @@ type AgentCancelRoutineRunResponse struct {
 // AgentCapabilityResult The domain receipt. Knowledge keeps the original evidence schema.
 type AgentCapabilityResult map[string]interface{}
 
+// AgentCatchupHighlight Sanitized, noise-filtered recent Room message highlight.
+type AgentCatchupHighlight struct {
+	AuthorActorId     string    `json:"author_actor_id"`
+	AuthorDisplayName string    `json:"author_display_name"`
+	AuthorKind        string    `json:"author_kind"`
+	CreatedAt         time.Time `json:"created_at"`
+	Excerpt           string    `json:"excerpt"`
+	MessageId         string    `json:"message_id"`
+	MessageKind       string    `json:"message_kind"`
+}
+
+// AgentCatchupRoom defines model for AgentCatchupRoom.
+type AgentCatchupRoom struct {
+	Id   string               `json:"id"`
+	Kind AgentCatchupRoomKind `json:"kind"`
+	Name string               `json:"name"`
+}
+
+// AgentCatchupRoomKind defines model for AgentCatchupRoomKind.
+type AgentCatchupRoomKind string
+
+// AgentCatchupRunSummary Sanitized summary of a recent Agent Run inside the Room.
+type AgentCatchupRunSummary struct {
+	AgentActorId *string   `json:"agent_actor_id,omitempty"`
+	RunId        string    `json:"run_id"`
+	Status       string    `json:"status"`
+	Summary      *string   `json:"summary,omitempty"`
+	UpdatedAt    time.Time `json:"updated_at"`
+}
+
+// AgentCatchupWindow defines model for AgentCatchupWindow.
+type AgentCatchupWindow struct {
+	MessageCount int       `json:"message_count"`
+	Since        time.Time `json:"since"`
+	Truncated    bool      `json:"truncated"`
+	Until        time.Time `json:"until"`
+}
+
 // AgentCheckTaskRequest One Task to show, or none to list the Tasks this Room delegated.
 type AgentCheckTaskRequest struct {
 	// TaskId A delegated Task created by this Room's Meta.
@@ -7782,6 +7946,39 @@ type AgentCliWorkItemUpdateRequest struct {
 
 	// WorkItemId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	WorkItemId Id `json:"work_item_id"`
+}
+
+// AgentConfirmationExecutionStatus Execution state of an approved confirmation card when an executor applies it.
+type AgentConfirmationExecutionStatus string
+
+// AgentConfirmationStatus Normalized lifecycle state of a Sponsor confirmation request.
+type AgentConfirmationStatus string
+
+// AgentConfirmationStatusResponse Sanitized confirmation status projection for a decision card owned by the authenticated Agent and Sponsor scope. Never includes raw secret arguments or host filesystem paths.
+type AgentConfirmationStatusResponse struct {
+	// Action Canonical action code or decision kind requested by the Agent.
+	Action string `json:"action"`
+
+	// CreatedAt RFC 3339 UTC timestamp when the confirmation card was created.
+	CreatedAt time.Time `json:"created_at"`
+
+	// DecidedAt RFC 3339 UTC timestamp when the Sponsor decided the confirmation card.
+	DecidedAt *time.Time `json:"decided_at,omitempty"`
+
+	// ExecutionStatus Execution state of an approved confirmation card when an executor applies it.
+	ExecutionStatus *AgentConfirmationExecutionStatus `json:"execution_status,omitempty"`
+
+	// ExpiresAt RFC 3339 UTC timestamp when the confirmation card expires.
+	ExpiresAt *time.Time `json:"expires_at,omitempty"`
+
+	// RequestId Confirmation decision identifier.
+	RequestId string `json:"request_id"`
+
+	// Status Normalized lifecycle state of a Sponsor confirmation request.
+	Status AgentConfirmationStatus `json:"status"`
+
+	// Summary Sanitized summary or outcome excerpt with secrets and host paths redacted.
+	Summary *string `json:"summary,omitempty"`
 }
 
 // AgentConnectedApp defines model for AgentConnectedApp.
@@ -10441,6 +10638,16 @@ type AgentRoomArchiveResponse struct {
 	union json.RawMessage
 }
 
+// AgentRoomCatchupResponse Sanitized, noise-filtered Room catchup projection scoped strictly to an authorized Room member in the authenticated Agent's Tenant.
+type AgentRoomCatchupResponse struct {
+	Highlights           []AgentCatchupHighlight      `json:"highlights"`
+	OpenWorkItems        []AgentBriefWorkItem         `json:"open_work_items"`
+	PendingConfirmations []AgentBriefConfirmationItem `json:"pending_confirmations"`
+	RecentRuns           []AgentCatchupRunSummary     `json:"recent_runs"`
+	Room                 AgentCatchupRoom             `json:"room"`
+	Window               AgentCatchupWindow           `json:"window"`
+}
+
 // AgentRoomCreationApprovalRequest Room caller input, separately frozen effective payload, Manifest attestation, and infrastructure-owned active Run provenance.
 type AgentRoomCreationApprovalRequest struct {
 	// CallerInput Exact model-visible input submitted to create_room before normalization.
@@ -11808,6 +12015,17 @@ type AgentTidyMemoryResponse struct {
 
 // AgentTidyMemoryStatus defines model for AgentTidyMemoryStatus.
 type AgentTidyMemoryStatus string
+
+// AgentTodayBriefResponse Composite daily brief aggregated server-side strictly within the authenticated Agent's Tenant, Actor, and Room authorization scope.
+type AgentTodayBriefResponse struct {
+	ActiveGoals          []AgentBriefGoal             `json:"active_goals"`
+	ActiveWorkItems      []AgentBriefWorkItem         `json:"active_work_items"`
+	GeneratedAt          time.Time                    `json:"generated_at"`
+	PendingConfirmations []AgentBriefConfirmationItem `json:"pending_confirmations"`
+	RecentFailedRuns     []AgentBriefFailedRun        `json:"recent_failed_runs"`
+	SummaryCounts        AgentBriefSummaryCounts      `json:"summary_counts"`
+	WindowHours          int                          `json:"window_hours"`
+}
 
 // AgentUpdateAgentAvatarRequest Replaces the avatar or primary brand color of the caller or any active Sponsor-owned Agent (Another Me or General). Server center-crops and optimizes uploaded PNG/JPEG images to fit the storage bound while keeping a deterministic mascot fallback.
 type AgentUpdateAgentAvatarRequest struct {
@@ -15305,6 +15523,15 @@ type BindConnectorToolsJSONBody struct {
 	ToolVersion  string   `json:"tool_version"`
 }
 
+// GetAgentTodayBriefParams defines parameters for GetAgentTodayBrief.
+type GetAgentTodayBriefParams struct {
+	// WindowHours Lookback window in hours for recent failed runs (default 24, range 1..168).
+	WindowHours *int `form:"window_hours,omitempty" json:"window_hours,omitempty"`
+
+	// Limit Maximum items returned per section (default 10, range 1..25).
+	Limit *int `form:"limit,omitempty" json:"limit,omitempty"`
+}
+
 // GetAgentBriefingChapterAudioParams defines parameters for GetAgentBriefingChapterAudio.
 type GetAgentBriefingChapterAudioParams struct {
 	BriefingId   string `form:"briefing_id" json:"briefing_id"`
@@ -15396,6 +15623,24 @@ type RequestAgentSecureFormJSONBody struct {
 // RequestAgentSecureForm200JSONResponseBodyStatus defines parameters for RequestAgentSecureForm.
 type RequestAgentSecureForm200JSONResponseBodyStatus string
 
+// StreamAgentEventsParams defines parameters for StreamAgentEvents.
+type StreamAgentEventsParams struct {
+	// RoomId Optional Room ID filter; caller membership is verified fail-closed before streaming.
+	RoomId *string `form:"room_id,omitempty" json:"room_id,omitempty"`
+
+	// Types Optional comma-separated allowlisted event types (message.created,run.updated,confirmation.updated,work_item.updated,room.updated).
+	Types *string `form:"types,omitempty" json:"types,omitempty"`
+
+	// TimeoutSeconds Maximum server stream duration in seconds (default 60, range 1..300).
+	TimeoutSeconds *int `form:"timeout_seconds,omitempty" json:"timeout_seconds,omitempty"`
+
+	// MaxEvents Maximum non-heartbeat events to emit before closing cleanly (default 100, range 1..500).
+	MaxEvents *int `form:"max_events,omitempty" json:"max_events,omitempty"`
+
+	// HeartbeatSeconds Heartbeat emission interval in seconds (default 15, range 1..60).
+	HeartbeatSeconds *int `form:"heartbeat_seconds,omitempty" json:"heartbeat_seconds,omitempty"`
+}
+
 // PublicListAgentCLIFilesParams defines parameters for PublicListAgentCLIFiles.
 type PublicListAgentCLIFilesParams struct {
 	AfterId *string `form:"after_id,omitempty" json:"after_id,omitempty"`
@@ -15483,6 +15728,18 @@ type ListAgentMagpieModelsParams struct {
 // GetAgentMagpieStatusParams defines parameters for GetAgentMagpieStatus.
 type GetAgentMagpieStatusParams struct {
 	Force *bool `form:"force,omitempty" json:"force,omitempty"`
+}
+
+// GetAgentRoomCatchupParams defines parameters for GetAgentRoomCatchup.
+type GetAgentRoomCatchupParams struct {
+	// SinceHours Lookback window in hours when since is not supplied (default 24, range 1..168).
+	SinceHours *int `form:"since_hours,omitempty" json:"since_hours,omitempty"`
+
+	// Since RFC 3339 UTC timestamp lower bound for Room highlights and recent runs (within the last 168 hours; mutually exclusive with since_hours).
+	Since *time.Time `form:"since,omitempty" json:"since,omitempty"`
+
+	// Limit Maximum message highlights returned (default 30, range 1..100).
+	Limit *int `form:"limit,omitempty" json:"limit,omitempty"`
 }
 
 // CommunicateAgentRunParams defines parameters for CommunicateAgentRun.

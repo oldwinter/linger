@@ -292,11 +292,19 @@ func NewSafeHTTPClient(policy SSRFPolicy) *http.Client {
 			base:   transport,
 		},
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if _, err := ValidateEndpointURL(req.URL.String(), policy); err != nil {
+				return err
+			}
 			if maxRedirects < 0 || len(via) > maxRedirects {
 				return fmt.Errorf("%w: redirect limit exceeded", ErrSSRFBlocked)
 			}
-			if _, err := ValidateEndpointURL(req.URL.String(), policy); err != nil {
-				return err
+			if len(via) > 0 {
+				if via[0].Method != http.MethodGet && via[0].Method != http.MethodHead {
+					return fmt.Errorf("%w: redirects are forbidden for %s requests", ErrSSRFBlocked, via[0].Method)
+				}
+				if strings.EqualFold(via[len(via)-1].URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+					return fmt.Errorf("%w: HTTPS to HTTP redirect downgrade is forbidden", ErrSSRFBlocked)
+				}
 			}
 			return nil
 		},

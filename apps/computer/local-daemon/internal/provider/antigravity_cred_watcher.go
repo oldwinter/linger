@@ -167,7 +167,7 @@ func shouldSkipAuthDiagnosticRefresh(diagnostic RuntimeDiagnostic, retryFailed, 
 		if diagnostic.Version == "" {
 			return true
 		}
-		if retryFailed && diagnostic.authProbeFailed && diagnostic.Error != nil && diagnostic.Error.Code == "RUNTIME_DIAGNOSTIC_FAILED" {
+		if retryFailed && diagnostic.authProbeFailed && diagnostic.Error != nil && isRuntimeDiagnosticErrorCode(diagnostic.Error.Code) {
 			return false
 		}
 		return !(urgentAntigravityCatalogRecovery && diagnostic.ModelCatalogError != "")

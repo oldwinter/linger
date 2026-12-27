@@ -154,7 +154,7 @@ func (d *Daemon) connectionHello(ctx context.Context, deviceIdentity transport.I
 	// from runner.hello and republished right after welcome when supported.
 	helloRuntimes := filterGatewayRuntimes(runtimes, false)
 	helloDiagnostics, _ := filterGatewayDiagnosticsJSON(runtimeDiagnostics, diagnosticGates{})
-	if len(helloDiagnostics) == 0 && len(runtimeDiagnostics) > 0 {
+	if diagnosticsPayloadEmpty(helloDiagnostics) && !diagnosticsPayloadEmpty(runtimeDiagnostics) {
 		// RuntimeDiagnostics has minItems: 1 on the wire; when a Computer only
 		// has dsh diagnostics, send a schema-valid legacy not_installed entry
 		// (matching helloRuntimes=[]) until runner.welcome negotiates dsh_runtime.
@@ -601,9 +601,11 @@ func (d *Daemon) acceptRunnerWelcome(ctx, connectionCtx context.Context, stream 
 	runtimeHealth := slices.Contains(command.ServiceFeatures, serviceFeatureRuntimeHealth)
 	d.runtimeHealth.Store(runtimeHealth)
 	d.runtimeCommands.Store(slices.Contains(command.ServiceFeatures, serviceFeatureRuntimeCommands))
+	d.runtimeCatalogDiagnosticCodes.Store(slices.Contains(command.ServiceFeatures, serviceFeatureRuntimeCatalogDiagnosticCodes))
 	d.sandboxPassport.Store(runtimeHealth && slices.Contains(command.ServiceFeatures, serviceFeatureSandboxPassport))
 	d.dshRuntime.Store(slices.Contains(command.ServiceFeatures, serviceFeatureDSHRuntime))
 	d.cliTools.Store(slices.Contains(command.ServiceFeatures, serviceFeatureCLITools))
+	d.reportRuntimeDiagnosticsPending.Store(slices.Contains(command.ServiceFeatures, serviceFeatureRuntimeDiagnosticsPending))
 	d.dshExtensions.Store(slices.Contains(command.ServiceFeatures, serviceFeatureDSHExtensions))
 	d.antigravityHistory.Store(slices.Contains(command.ServiceFeatures, serviceFeatureAntigravityHistory))
 	d.antigravityUsageProvider.Store(slices.Contains(command.ServiceFeatures, serviceFeatureAntigravityUsageProvider))
@@ -714,6 +716,15 @@ func (d *Daemon) UpdateRuntimeInventory(ctx context.Context, runtimes []string, 
 	return d.updateRuntimeInventory(ctx, runtimes, diagnostics, observations, "", false, true)
 }
 
+// CompleteStartupBackfill marks the startup discovery backfill complete and
+// republishes the current inventory so a negotiated diagnostics barrier is
+// released even when the visible catalog did not change.
+func (d *Daemon) CompleteStartupBackfill(ctx context.Context) error {
+	d.startupBackfillPending.Store(false)
+	runtimes, diagnostics, observations, _ := d.runtimeInventoryWithRevision()
+	return d.UpdateRuntimeInventory(ctx, runtimes, diagnostics, observations)
+}
+
 // UpdateRuntimeInventoryWithAntigravityIdentity updates the Daemon's runtime
 // inventory along with the strictly local-only effective Antigravity account
 // key hash (never serialized on the wire or logged) so ready-to-ready wrapper
@@ -779,6 +790,9 @@ func (d *Daemon) updateRuntimeInventory(
 	d.diagnosticsRevision = nextRevisionAbove(saturatingIncrement(d.diagnosticsRevision), d.runtimeObservations)
 	revision := d.diagnosticsRevision
 	payload := append(json.RawMessage(nil), d.runtimeDiagnostics...)
+	rawDiagnostics := append(json.RawMessage(nil), d.runtimeDiagnostics...)
+	pendingBackfill := d.startupBackfillPending.Load()
+	reportPending := d.reportRuntimeDiagnosticsPending.Load()
 	d.inventoryMu.Unlock()
 
 	if reconcileAction.reason != "" {
@@ -795,7 +809,10 @@ func (d *Daemon) updateRuntimeInventory(
 	if gates.runtimeHealth && gates.sandboxPassport {
 		payload = d.projectSandboxPassports(payload)
 	}
-	if len(payload) == 0 {
+	if diagnosticsPayloadEmpty(payload) && reportPending && !diagnosticsPayloadEmpty(rawDiagnostics) {
+		payload = dshOnlyLegacyHelloDiagnostic(firstRuntimeDiagnosticCheckedAt(rawDiagnostics))
+	}
+	if diagnosticsPayloadEmpty(payload) {
 		// RuntimeDiagnostics requires minItems: 1 on the wire; when only
 		// unsupported runtimes (such as dsh before dsh_runtime negotiation)
 		// exist, skip emitting an empty diagnostics frame.
@@ -809,6 +826,9 @@ func (d *Daemon) updateRuntimeInventory(
 	}
 	if d.cliTools.Load() {
 		ev.CLIToolsSupported = new(true)
+	}
+	if reportPending {
+		ev.RuntimeDiagnosticsPending = &pendingBackfill
 	}
 	if d.dshExtensions.Load() {
 		supported := true
@@ -969,6 +989,7 @@ func (d *Daemon) clearDiagnosticsStream(stream transport.Stream) {
 		d.runtimeIdentityDiagnostics.Store(false)
 		d.runtimeHealth.Store(false)
 		d.runtimeCommands.Store(false)
+		d.runtimeCatalogDiagnosticCodes.Store(false)
 		d.sandboxPassport.Store(false)
 		d.dshRuntime.Store(false)
 		d.dshExtensions.Store(false)
@@ -1340,8 +1361,9 @@ func (d *Daemon) activateStreamAndReplay(ctx context.Context, stream transport.S
 	// Lock order is strictly connectionMu -> inventoryMu; never invert.
 	d.inventoryMu.Lock()
 	latestRev := d.diagnosticsRevision
+	pendingBackfill := d.startupBackfillPending.Load()
 	helloFiltered, _ := filterGatewayDiagnosticsJSON(d.runtimeDiagnostics, diagnosticGates{})
-	if len(helloFiltered) == 0 && len(d.runtimeDiagnostics) > 0 {
+	if diagnosticsPayloadEmpty(helloFiltered) && !diagnosticsPayloadEmpty(d.runtimeDiagnostics) {
 		helloFiltered = dshOnlyLegacyHelloDiagnostic(firstRuntimeDiagnosticCheckedAt(d.runtimeDiagnostics))
 	}
 	postWelcomeDiag, _ := filterGatewayDiagnosticsJSON(d.runtimeDiagnostics, gates)
@@ -1351,14 +1373,26 @@ func (d *Daemon) activateStreamAndReplay(ctx context.Context, stream transport.S
 		postWelcomeDiag,
 	)
 	dshSyncNeeded := gates.dshRuntime && (dshDiagUnlocked || hasDSHActiveOps || hasDSHRunners)
-	needPublish := (len(postWelcomeDiag) > 0 &&
+	postWelcomeDiagEmpty := diagnosticsPayloadEmpty(postWelcomeDiag)
+	needPublish := (!postWelcomeDiagEmpty &&
 		((helloRev != 0 && latestRev > d.sentDiagnosticsRevision) ||
 			unlockedByWelcome ||
 			dshSyncNeeded ||
 			reportWindowsGitBash != nil)) ||
+		d.reportRuntimeDiagnosticsPending.Load() ||
 		d.cliTools.Load() ||
 		allowDSHExtensions ||
 		reportByokDisplayName != nil
+	if postWelcomeDiagEmpty && !diagnosticsPayloadEmpty(d.runtimeDiagnostics) {
+		postWelcomeDiag = dshOnlyLegacyHelloDiagnostic(firstRuntimeDiagnosticCheckedAt(d.runtimeDiagnostics))
+		postWelcomeDiagEmpty = diagnosticsPayloadEmpty(postWelcomeDiag)
+	}
+	// The wire contract requires at least one runtime diagnostic. A Computer
+	// with no diagnostics has nothing safe to publish during stream activation,
+	// even when a feature flag would otherwise force an update.
+	if postWelcomeDiagEmpty {
+		needPublish = false
+	}
 	if needPublish && latestRev <= d.sentDiagnosticsRevision {
 		d.diagnosticsRevision = nextRevisionAbove(saturatingIncrement(d.diagnosticsRevision), d.runtimeObservations)
 		latestRev = d.diagnosticsRevision
@@ -1380,6 +1414,9 @@ func (d *Daemon) activateStreamAndReplay(ctx context.Context, stream transport.S
 		WindowsGitBash:  reportWindowsGitBash,
 		ByokDisplayName: reportByokDisplayName,
 		Payload:         payloadDiag,
+	}
+	if d.reportRuntimeDiagnosticsPending.Load() {
+		ev.RuntimeDiagnosticsPending = &pendingBackfill
 	}
 	if gates.dshRuntime {
 		ev.ActiveOperations = postWelcomeActiveOps
@@ -1473,6 +1510,18 @@ func firstRuntimeDiagnosticCheckedAt(raw json.RawMessage) time.Time {
 	return time.Time{}
 }
 
+func diagnosticsPayloadEmpty(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return true
+	}
+	var diagnostics []json.RawMessage
+	if err := json.Unmarshal(trimmed, &diagnostics); err != nil {
+		return false
+	}
+	return len(diagnostics) == 0
+}
+
 func dshOnlyLegacyHelloDiagnostic(checkedAt time.Time) json.RawMessage {
 	if checkedAt.IsZero() {
 		checkedAt = time.Now().UTC()
@@ -1498,31 +1547,33 @@ func dshOnlyLegacyHelloDiagnostic(checkedAt time.Time) json.RawMessage {
 // diagnosticGates captures the negotiated fields for a single publication.
 // Its zero value is the legacy runner.hello projection.
 type diagnosticGates struct {
-	dynamicEfforts   bool
-	availableVersion bool
-	byokConcurrency  bool
-	runtimeIdentity  bool
-	runtimeHealth    bool
-	runtimeCommands  bool
-	sandboxPassport  bool
-	dshRuntime       bool
+	dynamicEfforts         bool
+	availableVersion       bool
+	byokConcurrency        bool
+	runtimeIdentity        bool
+	runtimeHealth          bool
+	runtimeCommands        bool
+	catalogDiagnosticCodes bool
+	sandboxPassport        bool
+	dshRuntime             bool
 }
 
 func (d *Daemon) diagnosticGates() diagnosticGates {
 	return diagnosticGates{
-		dynamicEfforts:   d.dynamicReasoningEfforts.Load(),
-		availableVersion: d.runtimeAvailableVersion.Load(),
-		byokConcurrency:  d.byokConcurrency.Load(),
-		runtimeIdentity:  d.runtimeIdentityDiagnostics.Load(),
-		runtimeHealth:    d.runtimeHealth.Load(),
-		runtimeCommands:  d.runtimeCommands.Load(),
-		sandboxPassport:  d.sandboxPassport.Load(),
-		dshRuntime:       d.dshRuntime.Load(),
+		dynamicEfforts:         d.dynamicReasoningEfforts.Load(),
+		availableVersion:       d.runtimeAvailableVersion.Load(),
+		byokConcurrency:        d.byokConcurrency.Load(),
+		runtimeIdentity:        d.runtimeIdentityDiagnostics.Load(),
+		runtimeHealth:          d.runtimeHealth.Load(),
+		runtimeCommands:        d.runtimeCommands.Load(),
+		catalogDiagnosticCodes: d.runtimeCatalogDiagnosticCodes.Load(),
+		sandboxPassport:        d.sandboxPassport.Load(),
+		dshRuntime:             d.dshRuntime.Load(),
 	}
 }
 
 func (g diagnosticGates) allFields() bool {
-	return g.dynamicEfforts && g.availableVersion && g.byokConcurrency && g.runtimeIdentity && g.runtimeHealth && g.sandboxPassport
+	return g.dynamicEfforts && g.availableVersion && g.byokConcurrency && g.runtimeIdentity && g.runtimeHealth && g.sandboxPassport && g.catalogDiagnosticCodes
 }
 
 func mustFilterDiagnosticsWithoutDSH(raw json.RawMessage, gates diagnosticGates) json.RawMessage {
@@ -1600,6 +1651,11 @@ func filterGatewayDiagnosticSlice(diagnostics []provider.RuntimeDiagnostic, gate
 		var passportChanged bool
 		diagnostics, passportChanged = provider.StripSandboxPassport(diagnostics)
 		changed = changed || passportChanged
+	}
+	if !gates.catalogDiagnosticCodes {
+		var codeChanged bool
+		diagnostics, codeChanged = provider.StripRuntimeCatalogDiagnosticCodes(diagnostics)
+		changed = changed || codeChanged
 	}
 	return diagnostics, changed
 }
@@ -1776,6 +1832,7 @@ const serviceFeatureHostMemoryPressurePolicy = "host_memory_pressure_policy"
 // serviceFeatureRuntimeHealth says the Agent Service accepts the optional health field on runtime diagnostics.
 const serviceFeatureRuntimeHealth = "runtime_health"
 const serviceFeatureRuntimeCommands = "runtime_commands"
+const serviceFeatureRuntimeCatalogDiagnosticCodes = "runtime_catalog_diagnostic_codes"
 
 // serviceFeatureSandboxPassport says the Agent Service accepts the optional
 // sanitized sandbox_passport field inside runtime health diagnostics.
@@ -1785,6 +1842,7 @@ const serviceFeatureSandboxPassport = "sandbox_passport"
 // type in diagnostics, registrations, and usage payloads.
 const serviceFeatureDSHRuntime = "dsh_runtime"
 const serviceFeatureCLITools = "cli_tools"
+const serviceFeatureRuntimeDiagnosticsPending = "runtime_diagnostics_pending"
 const serviceFeatureDSHExtensions = "dsh_extensions"
 
 // serviceFeatureSystemTelemetryPinnedSource in runner.welcome's service_features

@@ -9,6 +9,7 @@ import (
 )
 
 func TestInvocationCopiesLeadingArguments(t *testing.T) {
+	t.Parallel()
 	leading := []string{"launch", "fixture-profile"}
 	invocation := NewInvocation("/bin/fixture", leading)
 	leading[0] = "mutated"
@@ -23,6 +24,7 @@ func TestInvocationCopiesLeadingArguments(t *testing.T) {
 }
 
 func TestInvocationEnvironmentIsSortedAndLiteral(t *testing.T) {
+	t.Parallel()
 	env := map[string]string{"TOKEN": "literal-value", "EMPTY": ""}
 	invocation := NewInvocation("/bin/fixture", nil).WithEnvironment(env)
 	env["TOKEN"] = "mutated"
@@ -42,6 +44,7 @@ func TestInvocationEnvironmentIsSortedAndLiteral(t *testing.T) {
 }
 
 func TestOpenSupportsExactlyThreeKinds(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{"claude", "codex", "pi", "antigravity", "gemini", "cursor", "opencode", "hermes"} {
 		if !Supports(kind) {
 			t.Fatalf("Supports(%q) = false", kind)
@@ -79,6 +82,7 @@ func TestChildEnvironmentUsesOnlyProfileEnv(t *testing.T) {
 }
 
 func TestChildEnvironmentNonInteractiveGitDefaultsForManagedOperations(t *testing.T) {
+	t.Parallel()
 	managed := childEnvironment(map[string]string{
 		"PATH":            "/usr/bin",
 		"LINGERX_MANAGED": "1",
@@ -107,6 +111,7 @@ func TestChildEnvironmentNonInteractiveGitDefaultsForManagedOperations(t *testin
 
 // No MCP set is the empty Daemon-owned set, never the CLI's own servers.
 func TestMCPNamespace(t *testing.T) {
+	t.Parallel()
 	for _, raw := range []string{"", "  ", "null", " null\n"} {
 		if got := string(mcpNamespace([]byte(raw))); got != `{"mcpServers":{}}` {
 			t.Fatalf("%q = %s", raw, got)

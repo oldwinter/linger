@@ -949,7 +949,7 @@ describe("PR #1392 R4 closure invariants (strict job_id cancel, poll recovery, f
       queryKey: crewOverviewQueryKey("tenant-A", "acct-1"),
     });
 
-    await new Promise((resolve) => setTimeout(resolve, 40));
+    await new Promise((resolve) => setTimeout(resolve, 0));
     expect(scopeAMaxConcurrent).toBe(1);
     expect(scopeACount).toBe(2);
 
@@ -1154,7 +1154,7 @@ describe("PR #1392 R4 closure invariants (strict job_id cancel, poll recovery, f
 
     // Wait for remount reconcile GET to finish returning empty.
     await remountEmptyDone.promise;
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await new Promise((resolve) => setTimeout(resolve, 0));
     expect(getCountA).toBe(2);
 
     // Now J1's 202 arrives -> MUST NOT be dropped; adopts J1 and polls to ready!

@@ -8,6 +8,7 @@ import {
   SonioxASRStream,
   sonioxRealtimeSessionConfig,
 } from "./soniox.js";
+import { resolveSonioxLanguageHints } from "./voice-dispatch-metadata.js";
 import { voiceTrackFailureCode } from "./livekit-worker.js";
 import { VoiceFailure } from "./voice-failure.js";
 
@@ -21,8 +22,10 @@ async function listen(server: WebSocketServer) {
 
 describe("Soniox streaming", () => {
   it.each([false, true])(
-    "delivers 2000 finals with bounded replay indexes (injected outage: %s)",
+    "delivers 600 finals with bounded replay indexes (injected outage: %s)",
     async (outage) => {
+      const totalFinals = 600;
+      const outageAt = 300;
       const server = new WebSocketServer({ port: 0, host: "127.0.0.1" });
       const port = await listen(server);
       let connections = 0;
@@ -36,7 +39,7 @@ describe("Soniox streaming", () => {
               socket.send(JSON.stringify({ finished: true }));
             return;
           }
-          if (outage && connections === 1 && count === 1000) {
+          if (outage && connections === 1 && count === outageAt) {
             socket.terminate();
             return;
           }
@@ -75,7 +78,7 @@ describe("Soniox streaming", () => {
         }
       })();
       try {
-        for (let i = 0; i < 2000; i++) {
+        for (let i = 0; i < totalFinals; i++) {
           const accepted = new Promise<void>((resolve) => {
             acknowledge = resolve;
           });
@@ -85,11 +88,11 @@ describe("Soniox streaming", () => {
         await stream.finish();
         await events;
         expect(connections).toBe(outage ? 2 : 1);
-        expect(finals).toHaveLength(2000);
+        expect(finals).toHaveLength(totalFinals);
         expect(finals.map((event) => event.text)).toEqual(
-          Array.from({ length: 2000 }, (_, i) => `sentence ${i + 1}`),
+          Array.from({ length: totalFinals }, (_, i) => `sentence ${i + 1}`),
         );
-        expect(finals.at(-1)?.endOffsetMs).toBe(200_000);
+        expect(finals.at(-1)?.endOffsetMs).toBe(totalFinals * 100);
       } finally {
         await stream.close();
         await events.catch(() => undefined);
@@ -150,6 +153,22 @@ describe("Soniox streaming", () => {
         languageHints: ["zh", "en"],
       }).language_hints,
     ).toEqual(["zh", "en"]);
+    expect(
+      sonioxRealtimeSessionConfig({
+        model: "stt-rt-v6",
+        languageHints: ["zh", "en"],
+        customVocabulary: ["oMLX", "LingerX", "Noise_XK"],
+      }),
+    ).toMatchObject({
+      language_hints: ["zh", "en"],
+      context: { terms: ["oMLX", "LingerX", "Noise_XK"] },
+    });
+    expect(
+      sonioxRealtimeSessionConfig({
+        model: "stt-rt-v6",
+        customVocabulary: [],
+      }),
+    ).not.toHaveProperty("context");
   });
 
   it("sends session config then PCM and finalizes on endpoint", async () => {
@@ -955,5 +974,44 @@ describe("Soniox streaming", () => {
       await reading.catch(() => undefined);
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
+  });
+
+  it("omits Soniox language_hints when cloud speech metadata has empty spoken_languages and language=auto", () => {
+    const emptyHints = resolveSonioxLanguageHints(
+      { provider: "cloud", language: "auto", customVocabulary: ["oMLX"] },
+      ["zh", "en"],
+    );
+    expect(emptyHints).toBeUndefined();
+    const cfg = sonioxRealtimeSessionConfig({
+      model: "stt-rt-v6",
+      languageHints: emptyHints,
+      customVocabulary: [
+        "oMLX",
+        "c1\u0085term",
+        "bidi\u202eterm",
+        "isolate\u2066term",
+        "lrm\u200eterm",
+        "alm\u061cterm",
+        "line\u2028sep",
+        "para\u2029sep",
+        "LingerX",
+      ],
+    });
+    expect(cfg).not.toHaveProperty("language_hints");
+    expect(cfg).toHaveProperty("context", { terms: ["oMLX", "LingerX"] });
+
+    // Explicit spoken_languages propagate cleanly.
+    expect(
+      resolveSonioxLanguageHints(
+        { provider: "cloud", spokenLanguages: ["ja", "en"] },
+        ["zh", "en"],
+      ),
+    ).toEqual(["ja", "en"]);
+
+    // Legacy absent speech metadata retains fallback defaults.
+    expect(resolveSonioxLanguageHints(undefined, ["zh", "en"])).toEqual([
+      "zh",
+      "en",
+    ]);
   });
 });

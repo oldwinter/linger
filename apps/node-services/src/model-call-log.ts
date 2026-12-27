@@ -45,6 +45,28 @@ export interface ModelCallLog {
   finished(call: ModelCallFinished): void;
 }
 
+const PREFERRED_VOCABULARY_BLOCK_PATTERN =
+  /<\s*preferred_vocabulary\b[^>]*>[\s\S]*?<\s*\/\s*preferred_vocabulary\s*>/giu;
+const PREFERRED_VOCABULARY_UNCLOSED_PATTERN =
+  /<\s*preferred_vocabulary\b[\s\S]*/giu;
+const OWNER_MEMO_BLOCK_PATTERN =
+  /<\s*untrusted_evidence\b[^>]*\bkind\s*=\s*["']owner_memo["'][^>]*>[\s\S]*?<\s*\/\s*untrusted_evidence\s*>/giu;
+const OWNER_MEMO_UNCLOSED_PATTERN =
+  /<\s*untrusted_evidence\b[^>]*\bkind\s*=\s*["']owner_memo["'][\s\S]*/giu;
+
+/**
+ * Redacts private personal vocabulary and owner-memo prompt sections before
+ * writing model-call diagnostics to disk so raw terms and private notes are
+ * never persisted into `<home>/model-calls/*.jsonl`.
+ */
+export function redactSensitiveModelCallText(text: string): string {
+  return text
+    .replace(PREFERRED_VOCABULARY_BLOCK_PATTERN, "[REDACTED_VOCABULARY]")
+    .replace(PREFERRED_VOCABULARY_UNCLOSED_PATTERN, "[REDACTED_VOCABULARY]")
+    .replace(OWNER_MEMO_BLOCK_PATTERN, "[REDACTED_OWNER_MEMO]")
+    .replace(OWNER_MEMO_UNCLOSED_PATTERN, "[REDACTED_OWNER_MEMO]");
+}
+
 export function createModelCallLog(options: {
   readonly directory: string;
   readonly logger?: Pick<JsonLogger, "log">;
@@ -86,8 +108,10 @@ export function createModelCallLog(options: {
         key: call.key,
         attempt: call.attempt,
         mode: call.mode,
-        ...(call.instructions ? { instructions: call.instructions } : {}),
-        input: call.input,
+        ...(call.instructions
+          ? { instructions: redactSensitiveModelCallText(call.instructions) }
+          : {}),
+        input: redactSensitiveModelCallText(call.input),
       }),
     finished: (call) =>
       write(call.key, {
@@ -100,7 +124,9 @@ export function createModelCallLog(options: {
         ...(call.model ? { model: call.model } : {}),
         ...(call.usage === undefined ? {} : { usage: call.usage }),
         ...(call.text ? { text: call.text } : {}),
-        ...(call.error ? { error: call.error } : {}),
+        ...(call.error
+          ? { error: redactSensitiveModelCallText(call.error) }
+          : {}),
       }),
   };
 }

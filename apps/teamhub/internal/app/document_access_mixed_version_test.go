@@ -121,6 +121,7 @@ const documentWireV2 = `{
 }`
 
 func TestDocumentAccessV2MixedVersionGeneratedReaders(t *testing.T) {
+	t.Parallel()
 	t.Run("oldest live reader decodes V2 producer", func(t *testing.T) {
 		var document documentReaderF09e7dfc
 		if err := json.Unmarshal([]byte(documentWireV2), &document); err != nil {

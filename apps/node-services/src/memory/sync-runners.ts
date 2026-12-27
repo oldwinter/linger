@@ -25,6 +25,7 @@ import { logicalMemoryPath, memoryFilePath } from "./paths.js";
 import { weeklyLlmOutputPath, writeWeeklyPrompt } from "./prompt.js";
 import {
   collectRecordingSession,
+  getTransientCustomVocabulary,
   getTransientOwnerMemo,
   loadRecordingCandidates,
   recordingSourceVersion,
@@ -252,6 +253,8 @@ export async function stageSessionRawForWiki(
             ).pages[0]?.content
           : undefined);
       const transientOwnerMemo = getTransientOwnerMemo(collection);
+      const transientCustomVocabulary =
+        getTransientCustomVocabulary(collection);
       const markdown = await generateMeetingSummary({
         generator: { tenantId, agentActorId },
         representedHumanActorId,
@@ -265,6 +268,12 @@ export async function stageSessionRawForWiki(
         transcriptDocumentId: recording.documentId,
         transcriptDocumentVersionId: recording.documentVersionId,
         outputLanguage: recording.outputLanguage,
+        ...(recording.summaryOutputLanguage
+          ? { summaryOutputLanguage: recording.summaryOutputLanguage }
+          : {}),
+        ...(transientCustomVocabulary && transientCustomVocabulary.length > 0
+          ? { customVocabulary: transientCustomVocabulary }
+          : {}),
         ...(recording.durationLabel
           ? { durationLabel: recording.durationLabel }
           : {}),

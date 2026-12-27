@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -254,31 +255,47 @@ type ClientConfig struct {
 // Client is a thread-safe HTTP/SSE client for Companion Gateway, Direct TeamHub,
 // and Noise_XK E2EE Relay Mobile Gateway sessions.
 type Client struct {
-	mu             sync.RWMutex
-	baseURL        string
-	primaryURL     string
-	fallbackURL    string
-	vpnURLs        []string
-	relayURL       string
-	preferredRoute string
-	activeVia      string
-	activeEndpoint string
-	mode           AuthMode
-	token          string
-	tlsFingerprint string
-	allowPlainHTTP bool
-	onTokenChanged func(string)
-	onRouteChanged func(via, endpoint string)
-	onRouteEvent   func(relaytransport.RouteEvent)
-	onRTTUpdated   func(time.Duration)
-	lastRTT        time.Duration
-	lastRouteEvent *relaytransport.RouteEvent
-	upgradeCount   int
-	downgradeCount int
-	routeUpdatedAt time.Time
+	mu                       sync.RWMutex
+	baseURL                  string
+	primaryURL               string
+	fallbackURL              string
+	vpnURLs                  []string
+	relayURL                 string
+	preferredRoute           string
+	activeVia                string
+	activeEndpoint           string
+	committedTier            string
+	committedEndpoint        string
+	relayRoutesGen           uint64
+	routeInstallGen          uint64
+	directRouteGen           uint64
+	lastCommittedRelaySeq    uint64
+	lastEmittedRelayEventSeq uint64
+	relayTransitionPending   bool
+	pendingRelayEvent        *relaytransport.RouteEvent
+	pendingRelayRevGen       uint64
+	closed                   bool
+	routeSeqClock            *atomic.Uint64
+	routeSeq                 uint64
+	mode                     AuthMode
+	token                    string
+	tlsFingerprint           string
+	allowPlainHTTP           bool
+	onTokenChanged           func(string)
+	onRouteChanged           func(via, endpoint string)
+	onRouteEvent             func(relaytransport.RouteEvent)
+	onRTTUpdated             func(time.Duration)
+	onRelayWelcome           func(relaytransport.WelcomePayload)
+	lastRTT                  time.Duration
+	lastRouteEvent           *relaytransport.RouteEvent
+	upgradeCount             int
+	downgradeCount           int
+	routeUpdatedAt           time.Time
 
 	transport      *http.Transport
 	relayTransport *relaytransport.Transport
+	suspended      bool
+	suspendMu      sync.Mutex
 	http           *http.Client
 	sseHTTP        *http.Client
 }
@@ -375,6 +392,8 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		onRouteChanged: cfg.OnRouteChanged,
 		onRouteEvent:   cfg.OnRouteEvent,
 		onRTTUpdated:   cfg.OnRTTUpdated,
+		onRelayWelcome: cfg.OnRelayWelcome,
+		routeSeqClock:  &atomic.Uint64{},
 		transport:      transport,
 	}
 	relayTr, relayPrimaryURL, err := buildRelayTransport(cfg, c)
@@ -408,6 +427,11 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 	c.relayURL = relayPrimaryURL
 	c.activeVia = activeVia
 	c.activeEndpoint = activeEndpoint
+	if activeVia == "primary" && primary != "" {
+		c.committedTier = relaytransport.RouteLAN
+		c.committedEndpoint = primary
+	}
+	c.routeSeq = c.routeSeqClock.Add(1)
 	c.mode = mode
 	c.relayTransport = relayTr
 	rt := &clientRoundTripper{client: c}
@@ -534,16 +558,60 @@ func (c *Client) CloseIdleConnections() {
 	c.transport.CloseIdleConnections()
 }
 
+// SetSuspended propagates OS background/sleep transitions to the underlying
+// Noise_XK relay transport (pausing keepalive wakeups) and drops idle HTTP
+// connections while suspended.
+func (c *Client) SetSuspended(suspended bool) {
+	if c == nil {
+		return
+	}
+	c.suspendMu.Lock()
+	defer c.suspendMu.Unlock()
+	c.mu.Lock()
+	c.suspended = suspended
+	relayTr := c.relayTransport
+	httpTr := c.transport
+	c.mu.Unlock()
+	if relayTr != nil {
+		relayTr.SetSuspended(suspended)
+	}
+	if suspended && httpTr != nil {
+		httpTr.CloseIdleConnections()
+	}
+}
+
+// RelaySuspended reports whether the underlying Noise_XK relay transport is currently suspended.
+func (c *Client) RelaySuspended() bool {
+	if c == nil {
+		return false
+	}
+	c.mu.RLock()
+	relayTr := c.relayTransport
+	c.mu.RUnlock()
+	if relayTr == nil {
+		return false
+	}
+	return relayTr.Suspended()
+}
+
 // Close releases idle HTTP connections and terminates any live Noise_XK Relay session.
 func (c *Client) Close() error {
 	if c == nil {
 		return nil
 	}
-	if c.transport != nil {
-		c.transport.CloseIdleConnections()
+	c.mu.Lock()
+	c.closed = true
+	c.relayTransitionPending = false
+	c.pendingRelayEvent = nil
+	c.pendingRelayRevGen = 0
+	httpTr := c.transport
+	relayTr := c.relayTransport
+	c.mu.Unlock()
+	if httpTr != nil {
+		httpTr.CloseIdleConnections()
 	}
-	if c.relayTransport != nil {
-		return c.relayTransport.Close()
+	if relayTr != nil {
+		return relayTr.Close()
 	}
 	return nil
 }
@@ -677,6 +745,14 @@ func (c *Client) LastRTT() time.Duration {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.lastRTT
+}
+
+func (c *Client) recordRTTLocked(rtt time.Duration) {
+	prevMs := c.lastRTT.Milliseconds()
+	c.lastRTT = rtt
+	if rtt.Milliseconds() != prevMs {
+		c.routeSeq = c.routeSeqClock.Add(1)
+	}
 }
 
 // TLSFingerprint returns the pinned SPKI fingerprint if configured.
@@ -874,7 +950,7 @@ func (c *Client) doJSONWithStatus(ctx context.Context, client *http.Client, meth
 	defer resp.Body.Close()
 
 	c.mu.Lock()
-	c.lastRTT = rtt
+	c.recordRTTLocked(rtt)
 	mode := c.mode
 	c.mu.Unlock()
 
@@ -930,7 +1006,7 @@ func (c *Client) DoBytes(ctx context.Context, method, path string, body io.Reade
 	defer resp.Body.Close()
 
 	c.mu.Lock()
-	c.lastRTT = rtt
+	c.recordRTTLocked(rtt)
 	c.mu.Unlock()
 
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytesResponseBytes+1))

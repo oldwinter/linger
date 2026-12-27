@@ -1,4 +1,15 @@
 import { afterEach, expect, it, vi } from "vitest";
+
+vi.mock("node:timers/promises", () => ({
+  setTimeout: async (
+    _ms?: number,
+    value?: unknown,
+    options?: { signal?: AbortSignal },
+  ) => {
+    options?.signal?.throwIfAborted();
+    return value;
+  },
+}));
 import {
   access,
   chmod,

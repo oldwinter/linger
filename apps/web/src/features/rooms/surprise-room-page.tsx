@@ -49,13 +49,13 @@ import {
   type RoomDeckContextData,
 } from "./room-deck/room-deck-reasons";
 import {
+  getSurpriseRiffleDelaysMs,
   INDEX_DECK_SPRING,
   INSTANT_TRANSITION,
   isInteractiveControlElement,
   prefersReducedMotion,
   shouldIgnoreDeckShortcut,
   SPLIT_FLAP_TRANSITION,
-  SURPRISE_RIFFLE_DELAYS_MS,
 } from "./room-deck/room-deck-stage-motion";
 import {
   IndexDeckStack,
@@ -384,10 +384,11 @@ export function SurpriseRoomPage() {
     setSpinCycle((value) => value + 1);
     setPhase("spinning");
 
+    const riffleDelays = getSurpriseRiffleDelaysMs();
     const frames = buildRiffleFrames(
       modeCandidates,
       target,
-      SURPRISE_RIFFLE_DELAYS_MS.length,
+      riffleDelays.length,
       Math.random,
     );
 
@@ -405,7 +406,7 @@ export function SurpriseRoomPage() {
       const previewRoom = frames[index]!;
       setShownId(previewRoom.id);
       sound.playTick(index / Math.max(frames.length - 1, 1));
-      const delay = SURPRISE_RIFFLE_DELAYS_MS[index] ?? 180;
+      const delay = riffleDelays[index] ?? 180;
       spinTimerRef.current = window.setTimeout(() => step(index + 1), delay);
     };
 

@@ -102,6 +102,11 @@ var antigravityQuietWindow = 15 * time.Second
 // Tests lower it.
 var antigravityBackgroundLimit = 30 * time.Minute
 
+// antigravityBackgroundWallCap is the absolute wall-clock ceiling while
+// waiting on background tools (including paused human-approval waits) so an
+// orphaned interaction can never hold a turn indefinitely. Tests may lower it.
+var antigravityBackgroundWallCap = 24 * time.Hour
+
 // antigravityRuntime manages `agy acp` processes. Residency-capable servers
 // park in antigravityResidents for Room-presence pre-starts and cross-turn
 // reuse; legacy servers run one-shot per Operation.
@@ -122,6 +127,18 @@ func antigravityResolveProgram(program string) (string, error) {
 func antigravityPromptHash(prompt string) string {
 	sum := sha256.Sum256([]byte(prompt))
 	return hex.EncodeToString(sum[:])
+}
+
+func antigravityWaitingForHumanCheck(spec RunSpec) func() bool {
+	if spec.WaitingForHuman == nil && spec.HumanInteraction == nil {
+		return nil
+	}
+	return func() bool {
+		if spec.WaitingForHuman != nil && spec.WaitingForHuman() {
+			return true
+		}
+		return spec.HumanInteraction != nil && spec.HumanInteraction.WaitingForHuman()
+	}
 }
 
 func (r *antigravityRuntime) Start(ctx context.Context, prompt string, spec RunSpec) (*Run, error) {
@@ -260,8 +277,8 @@ func (r *antigravityRuntime) Start(ctx context.Context, prompt string, spec RunS
 		return nil, err
 	}
 	releaseAllTemp := chainAntigravityCleanup(launchEnv.cleanup, releaseTemp)
-	runCtx, cancel := budgetContext(ctx, spec.Budget)
-	proc, err := startACP(profileInvocation(program, nil, r.profile.Env).WithSandbox(launchEnv.sandboxPolicy, r.profile.SandboxApplyOptions, r.profile.OnSandboxCleanup), spec.Dir, r.profile.Logger, nil, launchEnv.launchArgs...)
+	runCtx, cancel := pauseAwareBudgetContext(ctx, spec.Budget, 0, antigravityWaitingForHumanCheck(spec))
+	proc, err := startACP(antigravityInvocation(program, r.profile, launchEnv), spec.Dir, r.profile.Logger, nil, launchEnv.launchArgs...)
 	if err != nil {
 		cancel()
 		front.Close()
@@ -360,7 +377,7 @@ func (r *antigravityRuntime) reuse(
 		}
 		servers = nil
 	}
-	runCtx, cancel := budgetContext(ctx, spec.Budget)
+	runCtx, cancel := pauseAwareBudgetContext(ctx, spec.Budget, 0, antigravityWaitingForHumanCheck(spec))
 	turn := newAntigravityTurn(runCtx, cancel, r.profile, spec, proc, true, adopted, fence, parkShape)
 	if err := proc.bind(turn); err != nil {
 		cancel()
@@ -1833,7 +1850,8 @@ func (t *antigravityTurn) sendWakePrompt(
 
 // awaitBackgroundOrWake holds a turn that ended while a tool call still runs,
 // waiting until all open tools finish and the session goes quiet, or until
-// new user input wakes the turn via wakeCh.
+// new user input wakes the turn via wakeCh. Active wait time pauses whenever
+// the turn is waiting for human input/approval, subject to a 24h wall-clock cap.
 func (t *antigravityTurn) awaitBackgroundOrWake() error {
 	t.mu.Lock()
 	open := len(t.tools) > 0
@@ -1844,10 +1862,31 @@ func (t *antigravityTurn) awaitBackgroundOrWake() error {
 	if t.profile.Logger != nil {
 		t.profile.Logger.Info("runtime.turn.background_wait", "provider", "antigravity")
 	}
-	limit := time.NewTimer(antigravityBackgroundLimit)
-	defer limit.Stop()
-	tick := time.NewTicker(antigravityQuietWindow / 30)
+	tickInterval := antigravityQuietWindow / 30
+	if tickInterval < time.Millisecond {
+		tickInterval = time.Millisecond
+	}
+	if tickInterval > 500*time.Millisecond {
+		tickInterval = 500 * time.Millisecond
+	}
+	tick := time.NewTicker(tickInterval)
 	defer tick.Stop()
+	wallCap := antigravityBackgroundWallCap
+	if wallCap <= 0 {
+		wallCap = 24 * time.Hour
+	}
+	if wallCap < antigravityBackgroundLimit {
+		wallCap = antigravityBackgroundLimit
+	}
+	wallStart := time.Now()
+	lastTick := wallStart
+	var activeElapsed time.Duration
+	waitingForHuman := func() bool {
+		if t.spec.WaitingForHuman != nil && t.spec.WaitingForHuman() {
+			return true
+		}
+		return t.spec.HumanInteraction != nil && t.spec.HumanInteraction.WaitingForHuman()
+	}
 	for {
 		select {
 		case <-t.wakeCh:
@@ -1856,18 +1895,31 @@ func (t *antigravityTurn) awaitBackgroundOrWake() error {
 			return t.runCtx.Err()
 		case <-t.proc.conn.closed:
 			return errACPClosed
-		case <-limit.C:
-			if t.profile.Logger != nil {
-				t.profile.Logger.Warn("runtime.turn.background_limit", "provider", "antigravity")
+		case now := <-tick.C:
+			delta := now.Sub(lastTick)
+			if delta < 0 {
+				delta = 0
 			}
-			return nil
-		case <-tick.C:
-		}
-		t.mu.Lock()
-		settled := len(t.tools) == 0 && time.Since(t.lastUpdate) >= antigravityQuietWindow
-		t.mu.Unlock()
-		if settled {
-			return nil
+			lastTick = now
+			waiting := waitingForHuman()
+			if !waiting {
+				activeElapsed += delta
+			}
+			if activeElapsed >= antigravityBackgroundLimit || now.Sub(wallStart) >= wallCap {
+				if t.profile.Logger != nil {
+					t.profile.Logger.Warn("runtime.turn.background_limit", "provider", "antigravity")
+				}
+				return nil
+			}
+			if waiting {
+				continue
+			}
+			t.mu.Lock()
+			settled := len(t.tools) == 0 && time.Since(t.lastUpdate) >= antigravityQuietWindow
+			t.mu.Unlock()
+			if settled {
+				return nil
+			}
 		}
 	}
 }

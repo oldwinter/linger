@@ -8,7 +8,7 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { createRef, useState, type ReactNode } from "react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { TeamHubApi } from "@/features/teamhub/teamhub-api";
 
@@ -38,30 +38,24 @@ import type {
   HerdrCoreTerminal,
   HerdrCoreTerminalsResponse,
 } from "./types";
+import { setLazyXtermViewRendererForTest } from "./lazy-xterm-view";
 import { useWorkbenchLayout } from "./workbench-layout";
 import { startXtermAttachSession } from "./xterm-attach-session";
 
-vi.mock("./lazy-xterm-view", () => ({
-  default: ({
-    toolbar,
-    toolbarTrailing,
-    compactHeader,
-  }: {
-    readonly toolbar?: () => ReactNode;
-    readonly toolbarTrailing?: (writable: boolean) => ReactNode;
-    readonly compactHeader?: boolean;
-  }) => (
-    <div
-      data-pane-density={compactHeader ? "compact" : "full"}
-      data-pane-toolbar
-      className="flex min-w-0 flex-wrap items-center justify-between overflow-hidden sm:flex-nowrap"
-    >
-      {toolbar?.()}
-      {toolbarTrailing?.(false)}
-    </div>
-  ),
-  LazyXtermView: () => <div data-testid="mock-xterm" />,
-}));
+beforeEach(() => {
+  setLazyXtermViewRendererForTest(
+    ({ toolbar, toolbarTrailing, compactHeader }) => (
+      <div
+        data-pane-density={compactHeader ? "compact" : "full"}
+        data-pane-toolbar
+        className="flex min-w-0 flex-wrap items-center justify-between overflow-hidden sm:flex-nowrap"
+      >
+        {toolbar?.(false, {} as never)}
+        {toolbarTrailing?.(false, {} as never)}
+      </div>
+    ),
+  );
+});
 
 function renderWithQuery(ui: ReactNode) {
   const queryClient = new QueryClient({
@@ -333,20 +327,20 @@ describe("#1608 herdr-core SSE null reconcile & workbench layout 500 recovery", 
       defaultOptions: { queries: { retry: false } },
     });
 
-    function Harness() {
+    function Harness({ qc }: { readonly qc: QueryClient }) {
       const state = useHerdrCoreEvents({
         client,
         computerId: "comp-1",
         enabled: true,
         includeFinished: true,
-        queryClient,
+        queryClient: qc,
       });
       return <div data-testid="sse-state">{state}</div>;
     }
 
     render(
       <QueryClientProvider client={queryClient}>
-        <Harness />
+        <Harness qc={queryClient} />
       </QueryClientProvider>,
     );
 
