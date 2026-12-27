@@ -930,4 +930,94 @@ describe("BundleStoreModule", () => {
       await host.stop("quit");
     }
   });
+
+  it("fails closed in hasUnresolvedPendingRecovery and beginPending on non-ENOENT pending.json read errors", async () => {
+    const home = await makeTempDir("linger-store-pending-fail-closed-");
+    const store = new BundleStoreModule({ home, target: "darwin-arm64" });
+    const host = new ModuleHost(
+      [
+        {
+          name: "Config",
+          dependsOn: [],
+          start: async () => {},
+          stop: async () => {},
+        },
+        store,
+      ],
+      {
+        config: new ConfigStore(path.join(home, "config.json")),
+        log: noopLog,
+        bus: new EventBus(),
+      },
+    );
+    await host.start();
+    try {
+      const pendingPath = path.join(home, "state", "pending.json");
+
+      // Absent pending.json (ENOENT) still means no pending recovery.
+      expect(await store.hasUnresolvedPendingRecovery()).toBe(false);
+
+      // Seed a protected pending.json with dbBackupFile.
+      await store.beginPending({
+        appVersion: "2.0.0",
+        releaseFile: "releases/2.0.0/release.json",
+        updatedAt: new Date().toISOString(),
+        dbBackupFile: "backups/pre-2.0.0.dump",
+      });
+      const rawProtected = await readFile(pendingPath, "utf8");
+
+      // Case 1: EACCES on readPending fails closed and refuses to overwrite pending.json.
+      const eacces = Object.assign(new Error("EACCES: permission denied"), {
+        code: "EACCES",
+      });
+      const eaccesSpy = vi
+        .spyOn(store, "readPending")
+        .mockRejectedValue(eacces);
+      await expect(store.hasUnresolvedPendingRecovery()).rejects.toMatchObject({
+        code: "EACCES",
+      });
+      await expect(
+        store.beginPending({
+          appVersion: "2.1.0",
+          releaseFile: "releases/2.1.0/release.json",
+          updatedAt: new Date().toISOString(),
+        }),
+      ).rejects.toMatchObject({ code: "EACCES" });
+      eaccesSpy.mockRestore();
+      expect(await readFile(pendingPath, "utf8")).toBe(rawProtected);
+
+      // Case 2: EBUSY on readPending fails closed and refuses to overwrite pending.json.
+      const ebusy = Object.assign(new Error("EBUSY: resource busy"), {
+        code: "EBUSY",
+      });
+      const ebusySpy = vi.spyOn(store, "readPending").mockRejectedValue(ebusy);
+      await expect(store.hasUnresolvedPendingRecovery()).rejects.toMatchObject({
+        code: "EBUSY",
+      });
+      await expect(
+        store.beginPending({
+          appVersion: "2.1.0",
+          releaseFile: "releases/2.1.0/release.json",
+          updatedAt: new Date().toISOString(),
+        }),
+      ).rejects.toMatchObject({ code: "EBUSY" });
+      ebusySpy.mockRestore();
+      expect(await readFile(pendingPath, "utf8")).toBe(rawProtected);
+
+      // Case 3: Corrupt JSON on disk fails closed and refuses to overwrite pending.json.
+      const corruptRaw = "{not-valid-json";
+      await writeFile(pendingPath, corruptRaw, "utf8");
+      await expect(store.hasUnresolvedPendingRecovery()).rejects.toThrow();
+      await expect(
+        store.beginPending({
+          appVersion: "2.1.0",
+          releaseFile: "releases/2.1.0/release.json",
+          updatedAt: new Date().toISOString(),
+        }),
+      ).rejects.toThrow();
+      expect(await readFile(pendingPath, "utf8")).toBe(corruptRaw);
+    } finally {
+      await host.stop("quit");
+    }
+  });
 });

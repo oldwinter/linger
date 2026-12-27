@@ -1059,9 +1059,10 @@ export class BundleStoreModule implements Module {
    * Returns true when `state/pending.json` remains on disk paired with either
    * `state/upgrade-write-fence` or a preserved `dbBackupFile` pointer,
    * indicating an unresolved recovery state that must not be overwritten.
+   * Only `ENOENT` means absent; read/parse errors propagate so callers fail closed.
    */
   async hasUnresolvedPendingRecovery(): Promise<boolean> {
-    const existing = await this.readPending().catch(() => undefined);
+    const existing = await this.readPending();
     if (!existing) return false;
     return (
       existsSync(this.upgradeWriteFencePath) || Boolean(existing.dbBackupFile)
@@ -1190,7 +1191,7 @@ export class BundleStoreModule implements Module {
 
   async beginPending(pointer: ReleasePointer): Promise<void> {
     const validated = parseReleasePointer(pointer);
-    const existing = await this.readPending().catch(() => undefined);
+    const existing = await this.readPending();
     if (
       existing &&
       (existsSync(this.upgradeWriteFencePath) || Boolean(existing.dbBackupFile))

@@ -5116,6 +5116,12 @@ describe("ReleaseOrchestratorModule & HealthWatchdogModule", () => {
       );
 
       // Case 1: cancelWait() fires while auto-triggered applyStaged is suspended on store.readRelease.
+      const origApplyStaged = orch.applyStaged.bind(orch);
+      let applyPromise1!: Promise<boolean>;
+      vi.spyOn(orch, "applyStaged").mockImplementationOnce((opts) => {
+        applyPromise1 = origApplyStaged(opts);
+        return applyPromise1;
+      });
       await orch.onBundleStaged("2.0.0");
       expect(orch.state()).toMatchObject({ kind: "waiting", version: "2.0.0" });
 
@@ -5140,8 +5146,7 @@ describe("ReleaseOrchestratorModule & HealthWatchdogModule", () => {
       expect(orch.state()).toMatchObject({ kind: "ready", version: "2.0.0" });
 
       releaseRead1();
-      await Promise.resolve();
-      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(await applyPromise1).toBe(false);
 
       expect(stateHistory).not.toContain("applying");
       expect(restartServices).not.toHaveBeenCalled();
@@ -5166,6 +5171,11 @@ describe("ReleaseOrchestratorModule & HealthWatchdogModule", () => {
         await readGate2;
         return origReadRelease(ver);
       });
+      let applyPromise2!: Promise<boolean>;
+      vi.spyOn(orch, "applyStaged").mockImplementationOnce((opts) => {
+        applyPromise2 = origApplyStaged(opts);
+        return applyPromise2;
+      });
 
       orch.onAutoInstallPreferenceChanged(true);
       expect(orch.state()).toMatchObject({ kind: "waiting", version: "2.0.0" });
@@ -5177,8 +5187,7 @@ describe("ReleaseOrchestratorModule & HealthWatchdogModule", () => {
       expect(orch.state()).toMatchObject({ kind: "ready", version: "2.0.0" });
 
       releaseRead2();
-      await Promise.resolve();
-      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(await applyPromise2).toBe(false);
 
       expect(stateHistory).not.toContain("applying");
       expect(restartServices).not.toHaveBeenCalled();
@@ -5274,8 +5283,8 @@ describe("ReleaseOrchestratorModule & HealthWatchdogModule", () => {
           version: "1.0.1",
           reason: "ENOSPC: no space left on device",
         });
+        expect(orch.isTransitioning()).toBe(false);
       });
-      expect(orch.isTransitioning()).toBe(false);
       expect(orch.state()).toEqual({ kind: "idle" });
 
       // Case 2: store.commitPending throws ENOSPC.
@@ -5292,8 +5301,8 @@ describe("ReleaseOrchestratorModule & HealthWatchdogModule", () => {
           version: "1.0.2",
           reason: "ENOSPC: commit failed",
         });
+        expect(orch.isTransitioning()).toBe(false);
       });
-      expect(orch.isTransitioning()).toBe(false);
       expect(orch.state()).toEqual({ kind: "idle" });
       expect(await store.readPending()).toBeUndefined();
 
@@ -5302,8 +5311,8 @@ describe("ReleaseOrchestratorModule & HealthWatchdogModule", () => {
       await orch.onBundleStaged("1.0.3");
       await vi.waitFor(async () => {
         expect((await store.readCurrent())?.appVersion).toBe("1.0.3");
+        expect(orch.isTransitioning()).toBe(false);
       });
-      expect(orch.isTransitioning()).toBe(false);
       expect(orch.state()).toEqual({ kind: "idle" });
     } finally {
       await host.stop("quit");
@@ -5490,6 +5499,769 @@ describe("ReleaseOrchestratorModule & HealthWatchdogModule", () => {
       expect((await store.currentRelease())?.modules.backend.sha256).toBe(
         variantA.modules.backend.sha256,
       );
+    } finally {
+      await host.stop("quit");
+    }
+  });
+
+  it("aborts deferred staged promotion when sourceEpoch changes while hasUnresolvedManualRecovery resolves false", async () => {
+    const home = await makeTempDir("linger-orch-deferred-epoch-false-");
+    const store = new BundleStoreModule({ home, target: "darwin-arm64" });
+    const watchdog = new HealthWatchdogModule();
+    const bus = new EventBus();
+
+    let enteredRestart!: () => void;
+    const waitRestart = new Promise<void>((resolve) => {
+      enteredRestart = resolve;
+    });
+    let releaseRestart!: () => void;
+    const restartGate = new Promise<void>((resolve) => {
+      releaseRestart = resolve;
+    });
+
+    const restartedVersions: string[] = [];
+    const orch = new ReleaseOrchestratorModule({
+      activeOperations: () => 0,
+      idleDebounceMs: 5,
+      completePauseMs: 0,
+      rollbackPauseMs: 0,
+      restartServices: async (rel) => {
+        restartedVersions.push(rel.appVersion);
+        if (rel.appVersion === "2.0.0") {
+          enteredRestart();
+          await restartGate;
+        }
+      },
+      buildHealthProbes: () => [{ name: "backend", check: async () => true }],
+    });
+    const host = new ModuleHost(
+      [
+        {
+          name: "Config",
+          dependsOn: [],
+          start: async () => {},
+          stop: async () => {},
+        },
+        store,
+        watchdog,
+        orch,
+      ],
+      {
+        config: new ConfigStore(path.join(home, "config.json"), {
+          autoInstallUpdatesWhenIdle: true,
+        }),
+        log: noopLog,
+        bus,
+      },
+    );
+    await host.start();
+    try {
+      await store.writeReleaseDescriptor(
+        makeRelease("1.0.0", { backend: "1" }),
+      );
+      await store.beginPending({
+        appVersion: "1.0.0",
+        releaseFile: "releases/1.0.0/release.json",
+        updatedAt: new Date().toISOString(),
+      });
+      await store.commitPending();
+
+      await store.writeReleaseDescriptor(
+        makeRelease("2.0.0", { backend: "2" }),
+      );
+      await store.writeReleaseDescriptor(
+        makeRelease("3.0.0", { backend: "3" }),
+      );
+
+      await orch.onBundleStaged("2.0.0");
+      const applying2 = orch.applyStaged({ userInitiated: true });
+      await waitRestart;
+
+      // Queue 3.0.0 in #deferredStagedVersion under the current sourceEpoch.
+      await orch.onBundleStaged("3.0.0");
+
+      // Suspend the second hasUnresolvedPendingRecovery call inside
+      // #promoteDeferredStagedVersion (after evaluateReleaseCandidateEligibility).
+      let enteredSecondRecoveryCheck!: () => void;
+      const waitSecondRecoveryCheck = new Promise<void>((resolve) => {
+        enteredSecondRecoveryCheck = resolve;
+      });
+      let releaseSecondRecoveryCheck!: (value: boolean) => void;
+      const secondRecoveryGate = new Promise<boolean>((resolve) => {
+        releaseSecondRecoveryCheck = resolve;
+      });
+      const origHasUnresolved = store.hasUnresolvedPendingRecovery.bind(store);
+      let recoveryChecksAfterRelease = 0;
+      vi.spyOn(store, "hasUnresolvedPendingRecovery").mockImplementation(
+        async () => {
+          recoveryChecksAfterRelease += 1;
+          if (recoveryChecksAfterRelease === 2) {
+            enteredSecondRecoveryCheck();
+            return secondRecoveryGate;
+          }
+          return origHasUnresolved();
+        },
+      );
+
+      releaseRestart();
+      expect(await applying2).toBe(true);
+      await waitSecondRecoveryCheck;
+
+      // Source switches while #promoteDeferredStagedVersion is awaiting
+      // hasUnresolvedManualRecovery, which then resolves false.
+      orch.resetPendingUpdates();
+      releaseSecondRecoveryCheck(false);
+      await orch.waitForStaging();
+
+      expect(orch.state()).toEqual({ kind: "idle" });
+      expect(restartedVersions).toEqual(["2.0.0"]);
+      expect((await store.readCurrent())?.appVersion).toBe("2.0.0");
+    } finally {
+      await host.stop("quit");
+    }
+  });
+
+  it("aborts #applyPureLocalmodelsRelease on sourceEpoch switch or same-version backend escalation under version lock", async () => {
+    const home = await makeTempDir("linger-orch-lm-epoch-rediff-");
+    const store = new BundleStoreModule({ home, target: "darwin-arm64" });
+    const watchdog = new HealthWatchdogModule();
+    const bus = new EventBus();
+
+    const applyLocalmodels = vi.fn(async (rel: LocalReleaseDescriptor) => ({
+      ok: true,
+      version: rel.modules.localmodels?.version ?? rel.appVersion,
+      noOp: true,
+    }));
+    const restartServices = vi.fn(async () => {});
+
+    const orch = new ReleaseOrchestratorModule({
+      activeOperations: () => 0,
+      completePauseMs: 0,
+      rollbackPauseMs: 0,
+      applyLocalmodels,
+      restartServices,
+      buildHealthProbes: () => [{ name: "backend", check: async () => true }],
+    });
+    const host = new ModuleHost(
+      [
+        {
+          name: "Config",
+          dependsOn: [],
+          start: async () => {},
+          stop: async () => {},
+        },
+        store,
+        watchdog,
+        orch,
+      ],
+      {
+        config: new ConfigStore(path.join(home, "config.json"), {
+          autoInstallUpdatesWhenIdle: false,
+        }),
+        log: noopLog,
+        bus,
+      },
+    );
+    await host.start();
+    try {
+      const makeLmRelease = (
+        version: string,
+        opts: {
+          readonly backend?: string;
+          readonly localmodels: string;
+          readonly rollbackSafe?: boolean;
+        },
+      ): LocalReleaseDescriptor => {
+        const base = makeRelease(
+          version,
+          { web: "1", backend: opts.backend ?? "1" },
+          opts.rollbackSafe ?? true,
+        );
+        return {
+          ...base,
+          modules: {
+            ...base.modules,
+            localmodels: {
+              artifactId: `localmodels-${opts.localmodels}`,
+              originAppVersion: version,
+              sha256: opts.localmodels.repeat(64),
+              path: `store/localmodels/localmodels-${opts.localmodels}`,
+              version: `0.1.${opts.localmodels}`,
+            },
+          },
+        };
+      };
+
+      await store.writeReleaseDescriptor(
+        makeLmRelease("1.0.0", { backend: "1", localmodels: "1" }),
+      );
+      await store.beginPending({
+        appVersion: "1.0.0",
+        releaseFile: "releases/1.0.0/release.json",
+        updatedAt: new Date().toISOString(),
+      });
+      await store.commitPending();
+
+      // Case 1: Source switches while #applyPureLocalmodelsRelease is suspended
+      // before acquireApplyingVersion, and new source writes same-version 2.0.0
+      // with backend changed (rollbackSafe: false) and unchanged localmodels.
+      await store.writeReleaseDescriptor(
+        makeLmRelease("2.0.0", { backend: "1", localmodels: "2" }),
+      );
+      const origApplyStaged = orch.applyStaged.bind(orch);
+      let applyPromise1!: Promise<boolean>;
+      vi.spyOn(orch, "applyStaged").mockImplementationOnce((opts) => {
+        applyPromise1 = origApplyStaged(opts);
+        return applyPromise1;
+      });
+
+      let enteredPreAcquire1!: () => void;
+      const waitPreAcquire1 = new Promise<void>((resolve) => {
+        enteredPreAcquire1 = resolve;
+      });
+      let releasePreAcquire1!: () => void;
+      const preAcquireGate1 = new Promise<void>((resolve) => {
+        releasePreAcquire1 = resolve;
+      });
+      const origAcquire = store.acquireApplyingVersion.bind(store);
+      vi.spyOn(store, "acquireApplyingVersion").mockImplementationOnce(
+        async (ver) => {
+          enteredPreAcquire1();
+          await preAcquireGate1;
+          return origAcquire(ver);
+        },
+      );
+
+      await orch.onBundleStaged("2.0.0");
+      await waitPreAcquire1;
+
+      orch.resetPendingUpdates();
+      await store.writeReleaseDescriptor(
+        makeLmRelease("2.0.0", {
+          backend: "2",
+          localmodels: "1",
+          rollbackSafe: false,
+        }),
+      );
+      releasePreAcquire1();
+
+      expect(await applyPromise1).toBe(false);
+      expect(applyLocalmodels).not.toHaveBeenCalled();
+      expect(restartServices).not.toHaveBeenCalled();
+      expect((await store.readCurrent())?.appVersion).toBe("1.0.0");
+      expect(await store.readPending()).toBeUndefined();
+      expect(orch.state()).toEqual({ kind: "idle" });
+
+      // Case 2: Same source epoch, same-version descriptor escalates from pure
+      // localmodels to backend (rollbackSafe: false) before acquireApplyingVersion.
+      await store.writeReleaseDescriptor(
+        makeLmRelease("2.0.1", { backend: "1", localmodels: "2" }),
+      );
+      let applyPromise2!: Promise<boolean>;
+      vi.spyOn(orch, "applyStaged").mockImplementationOnce((opts) => {
+        applyPromise2 = origApplyStaged(opts);
+        return applyPromise2;
+      });
+
+      let enteredPreAcquire2!: () => void;
+      const waitPreAcquire2 = new Promise<void>((resolve) => {
+        enteredPreAcquire2 = resolve;
+      });
+      let releasePreAcquire2!: () => void;
+      const preAcquireGate2 = new Promise<void>((resolve) => {
+        releasePreAcquire2 = resolve;
+      });
+      vi.spyOn(store, "acquireApplyingVersion").mockImplementationOnce(
+        async (ver) => {
+          enteredPreAcquire2();
+          await preAcquireGate2;
+          return origAcquire(ver);
+        },
+      );
+
+      await orch.onBundleStaged("2.0.1");
+      await waitPreAcquire2;
+
+      await store.writeReleaseDescriptor(
+        makeLmRelease("2.0.1", {
+          backend: "3",
+          localmodels: "1",
+          rollbackSafe: false,
+        }),
+      );
+      releasePreAcquire2();
+
+      expect(await applyPromise2).toBe(false);
+      expect(applyLocalmodels).not.toHaveBeenCalled();
+      expect(restartServices).not.toHaveBeenCalled();
+      expect((await store.readCurrent())?.appVersion).toBe("1.0.0");
+      expect(await store.readPending()).toBeUndefined();
+      expect(orch.state()).toMatchObject({
+        kind: "ready",
+        version: "2.0.1",
+        diff: { scope: "backend", action: "restart-services" },
+      });
+    } finally {
+      await host.stop("quit");
+    }
+  });
+
+  it("recovers cleanly from transient EBUSY on acquireApplyingVersion or hasUnresolvedManualRecovery in #applyPureLocalmodelsRelease", async () => {
+    const home = await makeTempDir("linger-orch-lm-preapply-ebusy-");
+    const store = new BundleStoreModule({ home, target: "darwin-arm64" });
+    const watchdog = new HealthWatchdogModule();
+    const bus = new EventBus();
+
+    const failedEvents: Array<{ version: string; reason: string }> = [];
+    bus.on("release.localmodels_failed", (version, reason) => {
+      failedEvents.push({ version, reason });
+    });
+    let activeDrainFences = 0;
+
+    const orch = new ReleaseOrchestratorModule({
+      activeOperations: () => 0,
+      enterUpdateDrain: () => {
+        activeDrainFences += 1;
+      },
+      exitUpdateDrain: () => {
+        activeDrainFences -= 1;
+      },
+      completePauseMs: 0,
+      rollbackPauseMs: 0,
+      applyLocalmodels: async (rel) => ({
+        ok: true,
+        version: rel.modules.localmodels?.version ?? rel.appVersion,
+      }),
+      restartServices: async () => {},
+      buildHealthProbes: () => [],
+    });
+    const host = new ModuleHost(
+      [
+        {
+          name: "Config",
+          dependsOn: [],
+          start: async () => {},
+          stop: async () => {},
+        },
+        store,
+        watchdog,
+        orch,
+      ],
+      {
+        config: new ConfigStore(path.join(home, "config.json"), {
+          autoInstallUpdatesWhenIdle: false,
+        }),
+        log: noopLog,
+        bus,
+      },
+    );
+    await host.start();
+    try {
+      const makeLmRelease = (
+        version: string,
+        lmShaChar: string,
+      ): LocalReleaseDescriptor => {
+        const base = makeRelease(version, { web: "1", backend: "1" });
+        return {
+          ...base,
+          modules: {
+            ...base.modules,
+            localmodels: {
+              artifactId: `localmodels-${lmShaChar}`,
+              originAppVersion: version,
+              sha256: lmShaChar.repeat(64),
+              path: `store/localmodels/localmodels-${lmShaChar}`,
+              version: `0.1.${lmShaChar}`,
+            },
+          },
+        };
+      };
+
+      await store.writeReleaseDescriptor(makeLmRelease("1.0.0", "1"));
+      await store.beginPending({
+        appVersion: "1.0.0",
+        releaseFile: "releases/1.0.0/release.json",
+        updatedAt: new Date().toISOString(),
+      });
+      await store.commitPending();
+
+      // Case 1: Transient EBUSY on store.acquireApplyingVersion inside #applyPureLocalmodelsRelease.
+      await store.writeReleaseDescriptor(makeLmRelease("1.0.1", "2"));
+      const origApplyStaged = orch.applyStaged.bind(orch);
+      let apply1!: Promise<boolean>;
+      vi.spyOn(orch, "applyStaged").mockImplementationOnce((opts) => {
+        apply1 = origApplyStaged(opts);
+        return apply1;
+      });
+      vi.spyOn(store, "acquireApplyingVersion").mockRejectedValueOnce(
+        Object.assign(new Error("EBUSY: version lock busy"), { code: "EBUSY" }),
+      );
+
+      await orch.onBundleStaged("1.0.1");
+      expect(await apply1).toBe(false);
+      expect(activeDrainFences).toBe(0);
+      expect(orch.isTransitioning()).toBe(false);
+      expect(orch.state()).toEqual({ kind: "idle" });
+      expect(failedEvents).toContainEqual({
+        version: "1.0.1",
+        reason: "EBUSY: version lock busy",
+      });
+
+      // Retry succeeds cleanly without permanent penalty.
+      let retry1!: Promise<boolean>;
+      vi.spyOn(orch, "applyStaged").mockImplementationOnce((opts) => {
+        retry1 = origApplyStaged(opts);
+        return retry1;
+      });
+      await orch.onBundleStaged("1.0.1");
+      expect(await retry1).toBe(true);
+      expect((await store.readCurrent())?.appVersion).toBe("1.0.1");
+
+      // Case 2: Transient EBUSY on hasUnresolvedPendingRecovery inside #applyPureLocalmodelsRelease.
+      failedEvents.length = 0;
+      await store.writeReleaseDescriptor(makeLmRelease("1.0.2", "3"));
+      let apply2!: Promise<boolean>;
+      vi.spyOn(orch, "applyStaged").mockImplementationOnce((opts) => {
+        apply2 = origApplyStaged(opts);
+        return apply2;
+      });
+
+      const origHasUnresolved = store.hasUnresolvedPendingRecovery.bind(store);
+      let pendingChecks = 0;
+      const unresolvedSpy = vi
+        .spyOn(store, "hasUnresolvedPendingRecovery")
+        .mockImplementation(async () => {
+          pendingChecks += 1;
+          // Checks 1-2: onBundleStaged; 3-4: #applyStagedInternal; 5: #applyVersion;
+          // 6: preRecovery inside #applyPureLocalmodelsRelease.
+          if (pendingChecks === 6) {
+            throw Object.assign(new Error("EBUSY: pending.json busy"), {
+              code: "EBUSY",
+            });
+          }
+          return origHasUnresolved();
+        });
+
+      await orch.onBundleStaged("1.0.2");
+      expect(await apply2).toBe(false);
+      unresolvedSpy.mockRestore();
+      expect(activeDrainFences).toBe(0);
+      expect(orch.isTransitioning()).toBe(false);
+      expect(orch.state()).toEqual({ kind: "idle" });
+      expect(failedEvents).toContainEqual({
+        version: "1.0.2",
+        reason: "EBUSY: pending.json busy",
+      });
+
+      // Retry succeeds cleanly.
+      let retry2!: Promise<boolean>;
+      vi.spyOn(orch, "applyStaged").mockImplementationOnce((opts) => {
+        retry2 = origApplyStaged(opts);
+        return retry2;
+      });
+      await orch.onBundleStaged("1.0.2");
+      expect(await retry2).toBe(true);
+      expect((await store.readCurrent())?.appVersion).toBe("1.0.2");
+    } finally {
+      await host.stop("quit");
+    }
+  });
+
+  it("releases drain fence immediately when #applyVersion backs off to waiting on busy ops or voice at both checkpoints", async () => {
+    const home = await makeTempDir("linger-orch-busy-backoff-drain-");
+    const store = new BundleStoreModule({ home, target: "darwin-arm64" });
+    const watchdog = new HealthWatchdogModule();
+    const bus = new EventBus();
+
+    let activeOps = 0;
+    let voiceIdle = true;
+    let activeDrainFences = 0;
+    let exitDrainCalls = 0;
+    const restartServices = vi.fn(async () => {});
+
+    const orch = new ReleaseOrchestratorModule({
+      activeOperations: () => activeOps,
+      isVoiceIdle: () => voiceIdle,
+      idleDebounceMs: 5,
+      naturalIdleMode: true,
+      enterUpdateDrainConfirmed: async () => {
+        activeDrainFences += 1;
+        return { activeOperations: 0, activeModelInvokes: 0 };
+      },
+      exitUpdateDrain: () => {
+        activeDrainFences -= 1;
+        exitDrainCalls += 1;
+      },
+      completePauseMs: 0,
+      rollbackPauseMs: 0,
+      restartServices,
+      buildHealthProbes: () => [{ name: "backend", check: async () => true }],
+    });
+    const host = new ModuleHost(
+      [
+        {
+          name: "Config",
+          dependsOn: [],
+          start: async () => {},
+          stop: async () => {},
+        },
+        store,
+        watchdog,
+        orch,
+      ],
+      {
+        config: new ConfigStore(path.join(home, "config.json"), {
+          autoInstallUpdatesWhenIdle: true,
+        }),
+        log: noopLog,
+        bus,
+      },
+    );
+    await host.start();
+    try {
+      await store.writeReleaseDescriptor(
+        makeRelease("1.0.0", { backend: "1" }),
+      );
+      await store.beginPending({
+        appVersion: "1.0.0",
+        releaseFile: "releases/1.0.0/release.json",
+        updatedAt: new Date().toISOString(),
+      });
+      await store.commitPending();
+      await store.writeReleaseDescriptor(
+        makeRelease("2.0.0", { backend: "2" }),
+      );
+
+      const origApplyStaged = orch.applyStaged.bind(orch);
+      const origReadRelease = store.readRelease.bind(store);
+      const origAcquire = store.acquireApplyingVersion.bind(store);
+
+      // Checkpoint 1a: activeOps becomes > 0 before initial busy check.
+      let apply1a!: Promise<boolean>;
+      const apply1aStarted = new Promise<void>((resolve) => {
+        vi.spyOn(orch, "applyStaged").mockImplementationOnce((opts) => {
+          apply1a = origApplyStaged(opts);
+          resolve();
+          return apply1a;
+        });
+      });
+      await orch.onBundleStaged("2.0.0");
+      vi.spyOn(store, "readRelease").mockImplementationOnce(async (ver) => {
+        activeOps = 1;
+        return origReadRelease(ver);
+      });
+      await apply1aStarted;
+      expect(await apply1a).toBe(false);
+      expect(orch.state()).toMatchObject({ kind: "waiting", version: "2.0.0" });
+      expect(activeDrainFences).toBe(0);
+      expect(exitDrainCalls).toBe(1);
+
+      // Checkpoint 1b: voiceIdle becomes false before initial busy check.
+      activeOps = 0;
+      voiceIdle = true;
+      let apply1b!: Promise<boolean>;
+      const apply1bStarted = new Promise<void>((resolve) => {
+        vi.spyOn(orch, "applyStaged").mockImplementationOnce((opts) => {
+          apply1b = origApplyStaged(opts);
+          resolve();
+          return apply1b;
+        });
+      });
+      vi.spyOn(store, "readRelease").mockImplementationOnce(async (ver) => {
+        voiceIdle = false;
+        return origReadRelease(ver);
+      });
+      bus.emit("runtime.activity", 0);
+      await apply1bStarted;
+      expect(await apply1b).toBe(false);
+      expect(orch.state()).toMatchObject({ kind: "waiting", version: "2.0.0" });
+      expect(activeDrainFences).toBe(0);
+      expect(exitDrainCalls).toBe(2);
+
+      // Checkpoint 2a: finalActiveOps becomes > 0 after acquireApplyingVersion.
+      activeOps = 0;
+      voiceIdle = true;
+      let apply2a!: Promise<boolean>;
+      const apply2aStarted = new Promise<void>((resolve) => {
+        vi.spyOn(orch, "applyStaged").mockImplementationOnce((opts) => {
+          apply2a = origApplyStaged(opts);
+          resolve();
+          return apply2a;
+        });
+      });
+      vi.spyOn(store, "acquireApplyingVersion").mockImplementationOnce(
+        async (ver) => {
+          const result = await origAcquire(ver);
+          activeOps = 1;
+          return result;
+        },
+      );
+      bus.emit("runtime.activity", 0);
+      await apply2aStarted;
+      expect(await apply2a).toBe(false);
+      expect(orch.state()).toMatchObject({ kind: "waiting", version: "2.0.0" });
+      expect(activeDrainFences).toBe(0);
+      expect(exitDrainCalls).toBe(3);
+
+      // Checkpoint 2b: finalVoiceIdle becomes false after acquireApplyingVersion.
+      activeOps = 0;
+      voiceIdle = true;
+      let apply2b!: Promise<boolean>;
+      const apply2bStarted = new Promise<void>((resolve) => {
+        vi.spyOn(orch, "applyStaged").mockImplementationOnce((opts) => {
+          apply2b = origApplyStaged(opts);
+          resolve();
+          return apply2b;
+        });
+      });
+      vi.spyOn(store, "acquireApplyingVersion").mockImplementationOnce(
+        async (ver) => {
+          const result = await origAcquire(ver);
+          voiceIdle = false;
+          return result;
+        },
+      );
+      bus.emit("runtime.activity", 0);
+      await apply2bStarted;
+      expect(await apply2b).toBe(false);
+      expect(orch.state()).toMatchObject({ kind: "waiting", version: "2.0.0" });
+      expect(activeDrainFences).toBe(0);
+      expect(exitDrainCalls).toBe(4);
+      expect(restartServices).not.toHaveBeenCalled();
+    } finally {
+      await host.stop("quit");
+    }
+  });
+
+  it("does not abort or wedge a manual waiting apply when onAutoInstallPreferenceChanged(false) fires", async () => {
+    const home = await makeTempDir("linger-orch-manual-wait-auto-off-");
+    const store = new BundleStoreModule({ home, target: "darwin-arm64" });
+    const watchdog = new HealthWatchdogModule();
+    const bus = new EventBus();
+    const config = new ConfigStore(path.join(home, "config.json"), {
+      autoInstallUpdatesWhenIdle: false,
+    });
+
+    let activeOps = 1;
+    const restartedVersions: string[] = [];
+    const orch = new ReleaseOrchestratorModule({
+      activeOperations: () => activeOps,
+      idleDebounceMs: 5,
+      completePauseMs: 0,
+      rollbackPauseMs: 0,
+      restartServices: async (rel) => {
+        restartedVersions.push(rel.appVersion);
+      },
+      buildHealthProbes: () => [{ name: "backend", check: async () => true }],
+    });
+    const host = new ModuleHost(
+      [
+        {
+          name: "Config",
+          dependsOn: [],
+          start: async () => {},
+          stop: async () => {},
+        },
+        store,
+        watchdog,
+        orch,
+      ],
+      { config, log: noopLog, bus },
+    );
+    await host.start();
+    try {
+      await store.writeReleaseDescriptor(
+        makeRelease("1.0.0", { backend: "1" }),
+      );
+      await store.beginPending({
+        appVersion: "1.0.0",
+        releaseFile: "releases/1.0.0/release.json",
+        updatedAt: new Date().toISOString(),
+      });
+      await store.commitPending();
+
+      // Case 1: User-initiated manual wait survives onAutoInstallPreferenceChanged(false).
+      await store.writeReleaseDescriptor(
+        makeRelease("2.0.0", { backend: "2" }),
+      );
+      await orch.onBundleStaged("2.0.0");
+      expect(orch.state()).toMatchObject({ kind: "ready", version: "2.0.0" });
+
+      expect(await orch.applyStaged({ userInitiated: true })).toBe(false);
+      expect(orch.state()).toMatchObject({ kind: "waiting", version: "2.0.0" });
+
+      let enteredRead1!: () => void;
+      const waitRead1 = new Promise<void>((resolve) => {
+        enteredRead1 = resolve;
+      });
+      let releaseRead1!: () => void;
+      const readGate1 = new Promise<void>((resolve) => {
+        releaseRead1 = resolve;
+      });
+      const origReadRelease = store.readRelease.bind(store);
+      vi.spyOn(store, "readRelease").mockImplementationOnce(async (ver) => {
+        enteredRead1();
+        await readGate1;
+        return origReadRelease(ver);
+      });
+
+      const origApplyStaged = orch.applyStaged.bind(orch);
+      let manualApplyPromise!: Promise<boolean>;
+      vi.spyOn(orch, "applyStaged").mockImplementationOnce((opts) => {
+        manualApplyPromise = origApplyStaged(opts);
+        return manualApplyPromise;
+      });
+
+      activeOps = 0;
+      bus.emit("runtime.activity", 0);
+      await waitRead1;
+
+      config.update({ autoInstallUpdatesWhenIdle: false });
+      orch.onAutoInstallPreferenceChanged(false);
+      expect(orch.state()).toMatchObject({ kind: "waiting", version: "2.0.0" });
+
+      releaseRead1();
+      expect(await manualApplyPromise).toBe(true);
+      expect(orch.state()).toEqual({ kind: "idle" });
+      expect(restartedVersions).toEqual(["2.0.0"]);
+      expect((await store.readCurrent())?.appVersion).toBe("2.0.0");
+
+      // Case 2: Auto-wait is still aborted by onAutoInstallPreferenceChanged(false).
+      await store.writeReleaseDescriptor(
+        makeRelease("2.1.0", { backend: "3" }),
+      );
+      config.update({ autoInstallUpdatesWhenIdle: true });
+      let autoApplyPromise!: Promise<boolean>;
+      vi.spyOn(orch, "applyStaged").mockImplementationOnce((opts) => {
+        autoApplyPromise = origApplyStaged(opts);
+        return autoApplyPromise;
+      });
+      await orch.onBundleStaged("2.1.0");
+      expect(orch.state()).toMatchObject({ kind: "waiting", version: "2.1.0" });
+
+      let enteredRead2!: () => void;
+      const waitRead2 = new Promise<void>((resolve) => {
+        enteredRead2 = resolve;
+      });
+      let releaseRead2!: () => void;
+      const readGate2 = new Promise<void>((resolve) => {
+        releaseRead2 = resolve;
+      });
+      vi.spyOn(store, "readRelease").mockImplementationOnce(async (ver) => {
+        enteredRead2();
+        await readGate2;
+        return origReadRelease(ver);
+      });
+
+      await waitRead2;
+      config.update({ autoInstallUpdatesWhenIdle: false });
+      orch.onAutoInstallPreferenceChanged(false);
+      expect(orch.state()).toMatchObject({ kind: "ready", version: "2.1.0" });
+
+      releaseRead2();
+      expect(await autoApplyPromise).toBe(false);
+      expect(orch.state()).toMatchObject({ kind: "ready", version: "2.1.0" });
+      expect(restartedVersions).toEqual(["2.0.0"]);
     } finally {
       await host.stop("quit");
     }
