@@ -425,6 +425,27 @@ func (m *propPublishMachine) Check(t *rapid.T) {
 	}
 }
 
+// tryLockNotHeldByCaller verifies that mu is not held by the current goroutine.
+// A single TryLock can spuriously return false when an unrelated background
+// goroutine (such as syncKitProcessLocked or pollAdopted) briefly acquires mu,
+// so spin briefly with Gosched before declaring a lock-ordering violation.
+func tryLockNotHeldByCaller(mu *sync.Mutex) bool {
+	if mu.TryLock() {
+		mu.Unlock()
+		return true
+	}
+	deadline := time.Now().Add(200 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		runtime.Gosched()
+		if mu.TryLock() {
+			mu.Unlock()
+			return true
+		}
+		time.Sleep(time.Millisecond)
+	}
+	return false
+}
+
 // Regression property test for commit c6e754f81 (bug class: localmodels-publish-lock-ordering-and-throttle).
 func TestPropertyLibraryC6e754f81PublishLockOrderingAndThrottle(t *testing.T) {
 	t.Parallel()
@@ -453,10 +474,8 @@ func TestPropertyLibraryC6e754f81PublishLockOrderingAndThrottle(t *testing.T) {
 					if m.closedFlag.Load() {
 						m.pubAfterClose.Store(true)
 					}
-					if !lib.mu.TryLock() {
+					if !tryLockNotHeldByCaller(&lib.mu) {
 						m.lockHeldInPub.Store(true)
-					} else {
-						lib.mu.Unlock()
 					}
 					m.pubCount.Add(1)
 				},
@@ -481,37 +500,47 @@ func TestPropertyLibraryC6e754f81PublishLockOrderingAndThrottle(t *testing.T) {
 					{ID: "m1", Name: "m1", State: "downloading", Engine: EngineOMLX},
 				},
 			}
-			flushedCh := make(chan struct{}, 4)
+			publishedCh := make(chan wire.LocalModelsSnapshot, 8)
 			var lockHeld atomic.Bool
 			var lib *Library
 			lib = New(Options{
 				Backends:         []LocalModelBackend{backend},
 				JobDirectory:     jobDir,
 				ProgressInterval: interval,
-				Publish: func(wire.LocalModelsSnapshot) {
-					if !lib.mu.TryLock() {
+				IdleUnloadTTL:    -1,
+				Publish: func(snap wire.LocalModelsSnapshot) {
+					if !tryLockNotHeldByCaller(&lib.mu) {
 						lockHeld.Store(true)
-					} else {
-						lib.mu.Unlock()
 					}
 					select {
-					case flushedCh <- struct{}{}:
+					case publishedCh <- snap:
 					default:
 					}
 				},
 			})
 			defer lib.Close()
 
+			// Mark m1 as a supervised download before Refresh so reconcile does not
+			// spawn a competing pollAdopted goroutine on the same 2-6ms interval.
+			lib.mu.Lock()
+			lib.jobs["m1"] = &job{action: Action{Name: ActionDownload, Model: "m1"}}
+			lib.mu.Unlock()
+
 			lib.Refresh(context.Background())
+			<-publishedCh // Drain initial Refresh publish.
+
 			lib.applyProgressEvent(libraryEvent{Model: json.RawMessage(`"m1"`), Phase: "download", Done: 10, Total: 100}, true)
-			<-flushedCh // Drain immediate publish.
+			<-publishedCh // Drain immediate Done=10 publish.
 
 			lib.applyProgressEvent(libraryEvent{Model: json.RawMessage(`"m1"`), Phase: "download", Done: 50, Total: 100}, false)
 
 			select {
-			case <-flushedCh:
-			case <-time.After(500 * time.Millisecond):
-				t.Fatalf("progress flush timer did not fire within 500ms")
+			case snap := <-publishedCh:
+				if len(snap.Models) != 1 || snap.Models[0].Download == nil || snap.Models[0].Download.DoneBytes != 50 {
+					t.Fatalf("unexpected flushed snapshot: %+v", snap.Models)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("progress flush timer did not fire within 2s")
 			}
 			if lockHeld.Load() {
 				t.Fatalf("l.mu was held during timer flushProgress publish")
