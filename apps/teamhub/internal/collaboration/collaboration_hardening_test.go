@@ -75,6 +75,7 @@ type hardeningFakeTx struct {
 	actors          map[string]store.Actor
 	anotherMeByUser map[string]string
 	boundDocs       []string
+	childThreads    []string
 	deletionMembers []store.ListRoomMembersForDeletionRow
 	pendingDecision map[string]bool
 	registrationErr error
@@ -98,6 +99,10 @@ func (tx *hardeningFakeTx) Exec(_ context.Context, sql string, args ...any) (pgc
 	case strings.Contains(sql, "-- name: LockMetaContextsForRoomMemberships "):
 		agents := args[0].([]string)
 		tx.record("lock_contexts:" + strings.Join(agents, ","))
+		return pgconn.NewCommandTag("SELECT 0"), nil
+	case strings.Contains(sql, "-- name: LockTenantDeliveryRooms "):
+		rooms := args[1].([]string)
+		tx.record("lock_rooms:" + strings.Join(rooms, ","))
 		return pgconn.NewCommandTag("SELECT 0"), nil
 	case strings.Contains(sql, "lock_document_event_scopes"):
 		docs := args[0].([]string)
@@ -265,6 +270,12 @@ func (tx *hardeningFakeTx) Query(_ context.Context, sql string, args ...any) (pg
 		return &fakeRows{}, nil
 	case strings.Contains(sql, "-- name: ListActiveStandardSideChatIDsByParentRoom "):
 		return &fakeRows{}, nil
+	case strings.Contains(sql, "-- name: ListActiveChildThreadIDsByParentRooms "):
+		rows := make([][]any, 0, len(tx.childThreads))
+		for _, id := range tx.childThreads {
+			rows = append(rows, []any{id})
+		}
+		return &fakeRows{values: rows}, nil
 	case strings.Contains(sql, "-- name: ListLiveChildSideChatIDsByParentRoom "):
 		return &fakeRows{}, nil
 	default:
@@ -273,6 +284,7 @@ func (tx *hardeningFakeTx) Query(_ context.Context, sql string, args ...any) (pg
 }
 
 func TestSortedUniqueUploadObjectKeysOrdersAndRejectsDuplicates(t *testing.T) {
+	t.Parallel()
 	keys, err := sortedUniqueUploadObjectKeys([]messageAttachmentCredential{
 		{ObjectKey: "obj_c"},
 		{ObjectKey: "obj_a"},
@@ -302,6 +314,7 @@ func TestSortedUniqueUploadObjectKeysOrdersAndRejectsDuplicates(t *testing.T) {
 }
 
 func TestLockRoomAdmissionsAuthorizesEmptyIDsAndLocksInCanonicalOrder(t *testing.T) {
+	t.Parallel()
 	t.Run("unauthorized caller with empty actor list is rejected", func(t *testing.T) {
 		tx := &hardeningFakeTx{
 			roomTenantID: "tenant_1",
@@ -334,7 +347,8 @@ func TestLockRoomAdmissionsAuthorizesEmptyIDsAndLocksInCanonicalOrder(t *testing
 			anotherMeByUser: map[string]string{
 				"human_b": "agent_a",
 			},
-			boundDocs: []string{"doc_1", "doc_2"},
+			childThreads: []string{"thread_1"},
+			boundDocs:    []string{"doc_1", "doc_2"},
 		}
 		if err := lockRoomAdmissions(t.Context(), tx, store.New(tx), "account_owner", "room_1", []string{"agent_c", "human_b"}); err != nil {
 			t.Fatalf("unexpected error: %v", err)
@@ -348,6 +362,7 @@ func TestLockRoomAdmissionsAuthorizesEmptyIDsAndLocksInCanonicalOrder(t *testing
 			"lock_member:room_1:agent_c",
 			"lock_member:room_1:human_b",
 			"lock_contexts:agent_a,agent_c,human_b",
+			"lock_rooms:room_1,thread_1",
 			"lock_docs:doc_1,doc_2",
 		}
 		if !slices.Equal(tx.events, want) {
@@ -357,6 +372,7 @@ func TestLockRoomAdmissionsAuthorizesEmptyIDsAndLocksInCanonicalOrder(t *testing
 }
 
 func TestDeleteRoomInTxLocksAllAgentsBeforeAnyMembershipRowLock(t *testing.T) {
+	t.Parallel()
 	tx := &hardeningFakeTx{
 		roomTenantID: "tenant_1",
 		deletionMembers: []store.ListRoomMembersForDeletionRow{
@@ -406,6 +422,7 @@ func (e *endlessHistoryInspector) ReadRuntimeHistory(_ context.Context, _ roomag
 }
 
 func TestMessageActivityPaginationBoundsInfiniteCursorsAndHonorsContext(t *testing.T) {
+	t.Parallel()
 	inspector := &endlessHistoryInspector{}
 	target := roomagent.RuntimeContextTarget{TenantID: "tenant_1", ContextKey: "ctx_1"}
 
@@ -441,6 +458,7 @@ func TestMessageActivityPaginationBoundsInfiniteCursorsAndHonorsContext(t *testi
 }
 
 func TestResolveAndAdmitMessageMentionsPropagatesDBErrors(t *testing.T) {
+	t.Parallel()
 	caller := store.Actor{ID: "actor_human", TenantID: "tenant_1", Kind: "human"}
 	agent := store.Actor{ID: "actor_agent", TenantID: "tenant_1", Kind: "agent"}
 
@@ -484,6 +502,7 @@ func TestResolveAndAdmitMessageMentionsPropagatesDBErrors(t *testing.T) {
 }
 
 func TestRoomListItemModelHandlesMismatchedPreviewSlices(t *testing.T) {
+	t.Parallel()
 	row := store.ListRoomsForTenantAccountRow{
 		ID:                 "room_1",
 		TenantID:           "tenant_1",
@@ -500,6 +519,7 @@ func TestRoomListItemModelHandlesMismatchedPreviewSlices(t *testing.T) {
 }
 
 func TestNewServiceClonesSigningKeyAndDefaultsLoggerUnderRace(t *testing.T) {
+	t.Parallel()
 	key := []byte("original-signing-key-32-bytes!!!")
 	svc := New(nil, nil, nil, nil, key, nil)
 	if svc.logger == nil {
@@ -539,6 +559,7 @@ func TestNewServiceClonesSigningKeyAndDefaultsLoggerUnderRace(t *testing.T) {
 }
 
 func TestCopyRoomHistoryFlattensChronologicallyAndBreaksStuckCursor(t *testing.T) {
+	t.Parallel()
 	makeRow := func(id, kind, body string) []any {
 		row := make([]any, 25)
 		row[0] = id

@@ -64,6 +64,7 @@ import dev.oldwinter.lingerx.core.SettingsController
 import dev.oldwinter.lingerx.core.SettingsDetailSection
 import dev.oldwinter.lingerx.core.SettingsScopeDto
 import dev.oldwinter.lingerx.core.SettingsUiState
+import dev.oldwinter.lingerx.core.TownHapticEvent
 import dev.oldwinter.lingerx.core.UpdatePhase
 import dev.oldwinter.lingerx.core.UpdaterSnapshotDto
 import dev.oldwinter.lingerx.core.VoicePackPhase
@@ -93,6 +94,7 @@ import dev.oldwinter.lingerx.ui.components.TownSecondaryButton
 import dev.oldwinter.lingerx.ui.components.TownSheetActionRow
 import dev.oldwinter.lingerx.ui.components.VoicePackActions
 import dev.oldwinter.lingerx.ui.components.VoicePackSettingsSection
+import dev.oldwinter.lingerx.ui.theme.LocalTownUxPrefsStore
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 import dev.oldwinter.lingerx.ui.theme.tabular
 
@@ -652,8 +654,89 @@ fun MoreScreen(
                                         )
                                         PreferenceItem.HAPTICS -> SettingsToggleRow(
                                             item.icon, label, !core.prefs.hapticsDisabled,
-                                            { enabled -> onToggleHaptics(enabled); if (enabled) haptics?.tick() },
+                                            { enabled ->
+                                                onToggleHaptics(enabled)
+                                                if (enabled) {
+                                                    haptics?.perform(TownHapticEvent.TICK, appEnabledOverride = true)
+                                                }
+                                            },
                                         )
+                                        PreferenceItem.RICH_HAPTICS -> {
+                                            val uxPrefs = TownTheme.uxPrefs
+                                            val uxStore = LocalTownUxPrefsStore.current
+                                            SettingsToggleRow(
+                                                item.icon,
+                                                label,
+                                                uxPrefs.richHapticsEnabled,
+                                                { enabled ->
+                                                    uxStore?.setRichHapticsEnabled(enabled)
+                                                    if (enabled) {
+                                                        haptics?.perform(
+                                                            TownHapticEvent.CONFIRM,
+                                                            richEnabledOverride = true,
+                                                        )
+                                                    }
+                                                },
+                                                stringResource(R.string.ux_pref_rich_haptics_subtitle),
+                                                enabled = !core.prefs.hapticsDisabled,
+                                            )
+                                        }
+                                        PreferenceItem.POWER_SAVE_MOTION_GUARD -> {
+                                            val uxPrefs = TownTheme.uxPrefs
+                                            val uxStore = LocalTownUxPrefsStore.current
+                                            SettingsToggleRow(
+                                                item.icon,
+                                                label,
+                                                uxPrefs.powerSaveMotionGuard,
+                                                { enabled ->
+                                                    uxStore?.setPowerSaveMotionGuard(enabled)
+                                                    haptics?.tick()
+                                                },
+                                                stringResource(R.string.ux_pref_power_save_motion_subtitle),
+                                            )
+                                        }
+                                        PreferenceItem.SWIPE_TO_REPLY -> {
+                                            val uxPrefs = TownTheme.uxPrefs
+                                            val uxStore = LocalTownUxPrefsStore.current
+                                            SettingsToggleRow(
+                                                item.icon,
+                                                label,
+                                                uxPrefs.swipeToReplyEnabled,
+                                                { enabled ->
+                                                    uxStore?.setSwipeToReplyEnabled(enabled)
+                                                    haptics?.tick()
+                                                },
+                                                stringResource(R.string.ux_pref_swipe_to_reply_subtitle),
+                                            )
+                                        }
+                                        PreferenceItem.PROXIMITY_EARPIECE -> {
+                                            val uxPrefs = TownTheme.uxPrefs
+                                            val uxStore = LocalTownUxPrefsStore.current
+                                            SettingsToggleRow(
+                                                item.icon,
+                                                label,
+                                                uxPrefs.proximityEarpieceEnabled,
+                                                { enabled ->
+                                                    uxStore?.setProximityEarpieceEnabled(enabled)
+                                                    haptics?.tick()
+                                                },
+                                                stringResource(R.string.ux_pref_proximity_earpiece_subtitle),
+                                            )
+                                        }
+                                        PreferenceItem.FLIP_TO_MUTE -> {
+                                            val uxPrefs = TownTheme.uxPrefs
+                                            val uxStore = LocalTownUxPrefsStore.current
+                                            SettingsToggleRow(
+                                                item.icon,
+                                                label,
+                                                uxPrefs.flipToMuteEnabled,
+                                                { enabled ->
+                                                    uxStore?.setFlipToMuteEnabled(enabled)
+                                                    haptics?.tick()
+                                                },
+                                                stringResource(R.string.ux_pref_flip_to_mute_subtitle),
+                                            )
+                                        }
                                         PreferenceItem.RETURN_SENDS -> SettingsToggleRow(
                                             item.icon, label, core.composerReturnSends || core.prefs.composerReturnSends,
                                             { controller.setComposerReturnSends(it) }, stringResource(R.string.settings_return_sends_hint),

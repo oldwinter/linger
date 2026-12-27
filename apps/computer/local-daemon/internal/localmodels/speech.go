@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"mime/multipart"
 	"net"
 	"net/http"
@@ -24,6 +25,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
@@ -111,6 +113,8 @@ type SpeechTranscribeRequest struct {
 	IsFinal           *bool
 	ModelID           string
 	Language          string
+	SpokenLanguages   []string
+	CustomVocabulary  []string
 	UseGPU            *bool
 	KeepLoadedSeconds *int64
 	AudioWavBase64    string
@@ -2060,8 +2064,21 @@ func (s *SpeechLibrary) postTranscription(
 	}
 	_ = writer.WriteField("model", model)
 	_ = writer.WriteField("response_format", "verbose_json")
-	if lang := strings.TrimSpace(req.Language); lang != "" {
-		_ = writer.WriteField("language", lang)
+	spokenLangs := sanitizeLocalSpeechLanguages(req.SpokenLanguages)
+	switch len(spokenLangs) {
+	case 1:
+		_ = writer.WriteField("language", spokenLangs[0])
+	case 0:
+		if lang := strings.TrimSpace(req.Language); lang != "" {
+			_ = writer.WriteField("language", lang)
+		}
+	default:
+		_ = writer.WriteField("language", "auto")
+		_ = writer.WriteField("language_hints", strings.Join(spokenLangs, ","))
+	}
+	promptModel := s.resolvedModelForPrompt(model)
+	if prompt := formatLocalSpeechVocabularyPrompt(promptModel, req.CustomVocabulary); prompt != "" {
+		_ = writer.WriteField("prompt", prompt)
 	}
 	if req.UseGPU != nil {
 		_ = writer.WriteField("use_gpu", strconv.FormatBool(*req.UseGPU))
@@ -2156,19 +2173,45 @@ func (s *SpeechLibrary) postTranscription(
 	if modelOut == "" {
 		modelOut = model
 	}
+	if parsed.Duration != nil {
+		d := *parsed.Duration
+		if math.IsNaN(d) || math.IsInf(d, 0) || d < 0 {
+			return SpeechTranscribeResult{}, &SpeechTranscribeError{
+				Code:      "INVALID_TRANSCRIPTION_RESPONSE",
+				Message:   "local speech sidecar returned an invalid audio duration",
+				Retryable: false,
+			}
+		}
+	}
 	segments := make([]wire.LocalAsrTranscribeSegment, 0, len(parsed.Segments))
-	for _, seg := range parsed.Segments {
-		start := seg.Start
-		if start < 0 {
-			start = 0
+	var prevStart, prevEnd float64
+	for i, seg := range parsed.Segments {
+		if math.IsNaN(seg.Start) || math.IsInf(seg.Start, 0) || seg.Start < 0 {
+			return SpeechTranscribeResult{}, &SpeechTranscribeError{
+				Code:      "INVALID_TRANSCRIPTION_RESPONSE",
+				Message:   "local speech sidecar returned an invalid segment start timestamp",
+				Retryable: false,
+			}
 		}
-		end := seg.End
-		if end < start {
-			end = start
+		if math.IsNaN(seg.End) || math.IsInf(seg.End, 0) || seg.End < seg.Start {
+			return SpeechTranscribeResult{}, &SpeechTranscribeError{
+				Code:      "INVALID_TRANSCRIPTION_RESPONSE",
+				Message:   "local speech sidecar returned an invalid segment end timestamp",
+				Retryable: false,
+			}
 		}
+		if i > 0 && (seg.Start < prevStart || seg.End < prevEnd) {
+			return SpeechTranscribeResult{}, &SpeechTranscribeError{
+				Code:      "INVALID_TRANSCRIPTION_RESPONSE",
+				Message:   "local speech sidecar returned non-monotonic segment timestamps",
+				Retryable: false,
+			}
+		}
+		prevStart = seg.Start
+		prevEnd = seg.End
 		segments = append(segments, wire.LocalAsrTranscribeSegment{
-			Start: start,
-			End:   end,
+			Start: seg.Start,
+			End:   seg.End,
 			Text:  seg.Text,
 		})
 	}
@@ -2823,4 +2866,105 @@ func isRetryableSidecarDialError(ctx context.Context, err error) bool {
 	}
 	var opErr *net.OpError
 	return errors.As(err, &opErr)
+}
+
+func sanitizeLocalSpeechLanguages(raw []string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, min(len(raw), 8))
+	out := make([]string, 0, min(len(raw), 8))
+	for _, entry := range raw {
+		code := strings.TrimSpace(entry)
+		if code == "" || code == "auto" || !ValidSpeechLanguage(code) {
+			continue
+		}
+		key := strings.ToLower(code)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, code)
+		if len(out) >= 8 {
+			break
+		}
+	}
+	return out
+}
+
+// resolvedModelForPrompt resolves an empty or "default" model request to the
+// sidecar's actual active or configured model ID so capability checks (such as
+// skipping prompt hints on SenseVoice or Parakeet) act on the real backend.
+func (s *SpeechLibrary) resolvedModelForPrompt(requestedModel string) string {
+	trimmed := strings.TrimSpace(requestedModel)
+	if trimmed != "" && trimmed != "default" {
+		return trimmed
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if active := strings.TrimSpace(s.lastLoadedModel); active != "" {
+		return active
+	}
+	if s.current != nil {
+		if active := strings.TrimSpace(s.current.Runtime.ActiveModel); active != "" {
+			return active
+		}
+		if configured := strings.TrimSpace(s.current.Config.ModelID); configured != "" {
+			return configured
+		}
+	}
+	return ""
+}
+
+// formatLocalSpeechVocabularyPrompt formats bounded personal vocabulary terms
+// into an OpenAI-compatible transcription prompt string for sidecar engines
+// that support prompt/hotword hints (such as Whisper or Qwen3-ASR sidecar
+// models), and returns "" (graceful no-op) for engines that do not (SenseVoice,
+// Parakeet, AudioProvider workers, or unresolved default models).
+func formatLocalSpeechVocabularyPrompt(modelID string, raw []string) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	lowerModel := strings.ToLower(strings.TrimSpace(modelID))
+	if lowerModel == "" ||
+		lowerModel == "default" ||
+		strings.HasPrefix(lowerModel, "sensevoice") ||
+		strings.HasPrefix(lowerModel, "parakeet") ||
+		strings.HasPrefix(lowerModel, "lx-qwen3-asr") ||
+		strings.HasPrefix(lowerModel, "lx-funasr") {
+		return ""
+	}
+	const maxPromptRunes = 1600
+	const maxPromptTerms = 200
+	parts := make([]string, 0, min(len(raw), maxPromptTerms))
+	totalRunes := 0
+	for _, entry := range raw {
+		hasControl := false
+		for _, r := range entry {
+			if r < 0x20 || r == 0x7f || unicode.IsControl(r) || unicode.In(r, unicode.Cf) || r == '\u2028' || r == '\u2029' {
+				hasControl = true
+				break
+			}
+		}
+		if hasControl {
+			continue
+		}
+		clean := strings.TrimSpace(entry)
+		if clean == "" {
+			continue
+		}
+		runes := len([]rune(clean))
+		if runes > 64 {
+			continue
+		}
+		if totalRunes > 0 && totalRunes+2+runes > maxPromptRunes {
+			break
+		}
+		parts = append(parts, clean)
+		totalRunes += runes + 2
+		if len(parts) >= maxPromptTerms {
+			break
+		}
+	}
+	return strings.Join(parts, ", ")
 }

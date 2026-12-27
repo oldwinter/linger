@@ -67,7 +67,7 @@ export function ExperimentalRouteGate({
   const labs = useExperimentalFeaturesControl();
   const definition = getExperimentalFeatureDefinition(featureId);
   const enabled = labs.isRawEnabled(featureId);
-  const showSimpleNotice = labs.isSimpleMode && featureId !== "live-studio";
+  const showSimpleNotice = labs.isSimpleMode && !definition.allowInSimpleMode;
   const featureName = t(FEATURE_TITLE_MESSAGES[featureId]);
 
   const LazyTarget = useMemo(

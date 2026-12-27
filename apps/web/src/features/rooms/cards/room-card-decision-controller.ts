@@ -6,6 +6,11 @@ import {
 import type { TeamHubMessage } from "@/features/teamhub/teamhub-types";
 import { translate } from "@/i18n/language";
 
+import {
+  makeApprovalUxScopeKey,
+  recordApprovalRejectionHint,
+  triggerRoomApprovalCooldown,
+} from "./approval-ux-lingerx/approval-ux-store";
 import { cardsMessages } from "./cards.messages";
 import type { RoomCardDecision } from "./room-message-card-contract";
 
@@ -93,14 +98,30 @@ export function createRoomCardDecisionController({
         if (!isTargetDecisionState(message, action)) {
           throw error;
         }
+        recordApprovalUxDecisionOutcome(tenantId, roomId, action);
         return message;
       }
 
       assertDecisionResult(message, tenantId, roomId, action);
       await onResolved(message);
+      recordApprovalUxDecisionOutcome(tenantId, roomId, action);
       return message;
     },
   };
+}
+
+function recordApprovalUxDecisionOutcome(
+  tenantId: string,
+  roomId: string,
+  action: RoomCardDecision,
+) {
+  const scopeKey = makeApprovalUxScopeKey(tenantId, roomId);
+  if (action.decision === "approve" || action.decision === "deny") {
+    triggerRoomApprovalCooldown(scopeKey);
+  }
+  if (action.decision === "deny") {
+    recordApprovalRejectionHint(scopeKey, action.requestId);
+  }
 }
 
 type DecisionIdentity = Pick<

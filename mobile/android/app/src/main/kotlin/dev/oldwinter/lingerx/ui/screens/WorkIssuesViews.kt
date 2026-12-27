@@ -33,6 +33,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -62,6 +63,7 @@ import dev.oldwinter.lingerx.core.WorkItemCommentDto
 import dev.oldwinter.lingerx.core.WorkItemDetailDto
 import dev.oldwinter.lingerx.core.WorkItemRecordDto
 import dev.oldwinter.lingerx.core.WorkUiState
+import dev.oldwinter.lingerx.ui.components.PullToRefreshThresholdHaptic
 import dev.oldwinter.lingerx.ui.components.TownActorAvatar
 import dev.oldwinter.lingerx.ui.components.TownBadge
 import dev.oldwinter.lingerx.ui.components.TownCompactButton
@@ -178,9 +180,12 @@ internal fun WorkIssuesSegment(
 
             TownHairline(color = colors.borderHairline)
 
+            val issuesPullState = rememberPullToRefreshState()
+            PullToRefreshThresholdHaptic(issuesPullState)
             PullToRefreshBox(
                 isRefreshing = ui.issuesLoading && ui.issuesLoaded,
                 onRefresh = { controller.refreshIssues() },
+                state = issuesPullState,
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth(),

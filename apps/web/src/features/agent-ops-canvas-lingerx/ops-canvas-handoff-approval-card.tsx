@@ -164,7 +164,9 @@ export function OpsCanvasHandoffApprovalCard({
           className="mt-1 max-h-36 overflow-y-auto whitespace-pre-wrap break-words rounded-xl border border-border bg-app-surface-soft px-3 py-2 text-xs leading-5 text-app-ink"
           data-testid="ops-canvas-handoff-approval-prompt"
         >
-          {wire.handoffPromptTemplate}
+          {typeof wire.handoffPromptTemplate === "string"
+            ? wire.handoffPromptTemplate
+            : ""}
         </div>
       </div>
 

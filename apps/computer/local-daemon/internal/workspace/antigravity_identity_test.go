@@ -36,6 +36,7 @@ func buildTestAntigravityTokenJSON(t *testing.T, email, accessToken, refreshToke
 }
 
 func TestReadAntigravityEffectivePublicIdentityPrefersRuntimeHomeOverHost(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	env := map[string]string{
 		"HOME":            home,
@@ -90,6 +91,7 @@ func TestReadAntigravityEffectivePublicIdentityPrefersRuntimeHomeOverHost(t *tes
 }
 
 func TestAntigravityProbeSeparatesLegacyCredentialRotationFromAccountChanges(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	env := map[string]string{"HOME": t.TempDir()}
 	signal := AntigravityProbeIdentitySignal{CustomWrapper: true}
@@ -123,6 +125,7 @@ func TestAntigravityProbeSeparatesLegacyCredentialRotationFromAccountChanges(t *
 }
 
 func TestReadAntigravityPublicIdentityInAppDataDirRejectsSymlink(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("symlink creation requires elevated privilege on Windows")
 	}
@@ -163,6 +166,7 @@ func buildTestAntigravityTokenWithoutEmailJSON(t *testing.T, subject, accessToke
 }
 
 func TestReadAntigravityEffectivePublicIdentityDoesNotBorrowHostEmailForDistinctWrapperSubject(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	env := map[string]string{
 		"HOME":            home,

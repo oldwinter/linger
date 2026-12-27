@@ -1356,7 +1356,7 @@ func clampListLimit(limit int) int {
 func endpointFromStore(row store.WebhookEndpoint) (Endpoint, error) {
 	var filters FilterConfig
 	if len(row.FiltersJson) > 0 {
-		if err := json.Unmarshal(row.FiltersJson, &filters); err != nil {
+		if err := decodeJSONWithUseNumber(row.FiltersJson, &filters); err != nil {
 			return Endpoint{}, err
 		}
 	}
@@ -1389,7 +1389,7 @@ func endpointFromStore(row store.WebhookEndpoint) (Endpoint, error) {
 func deliveryFromStore(row store.WebhookDelivery) Delivery {
 	summary := map[string]any{}
 	if len(row.PayloadSummary) > 0 {
-		_ = json.Unmarshal(row.PayloadSummary, &summary)
+		_ = decodeJSONWithUseNumber(row.PayloadSummary, &summary)
 	}
 	var rawHeaders map[string]string
 	if len(row.SanitizedHeaders) > 0 {

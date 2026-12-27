@@ -11,6 +11,7 @@ import (
 )
 
 func TestCodexInvokeHomeKeepsOnlyProviderSelectionAndLinksAuthentication(t *testing.T) {
+	t.Parallel()
 	home, opts := projectionFixture(t)
 	projectionWrite(t, filepath.Join(opts.SharedHome, "config.toml"), `model = "fixture-model"
 model_provider = "custom"
@@ -91,6 +92,7 @@ enabled = true
 }
 
 func TestCodexInvokeHomeReportsMissingAuthentication(t *testing.T) {
+	t.Parallel()
 	home, opts := projectionFixture(t)
 	result, err := PrepareCodexInvokeHome(home, opts.SharedHome, "", CodexModelsCachePeers{})
 	if err != nil {
@@ -114,6 +116,7 @@ requires_openai_auth = false
 }
 
 func TestCodexInvokeHomeRejectsTheSourceAsTarget(t *testing.T) {
+	t.Parallel()
 	_, opts := projectionFixture(t)
 	if _, err := PrepareCodexInvokeHome(opts.SharedHome, opts.SharedHome, "", CodexModelsCachePeers{}); err == nil {
 		t.Fatal("the source home was accepted as the target")

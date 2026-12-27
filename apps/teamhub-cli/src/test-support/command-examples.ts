@@ -164,6 +164,7 @@ export const commandExamples: Record<string, string[]> = {
   ],
   connect_web_backend: ["tavily"],
   list_mcp_servers: [],
+  mcp_serve: ["--transport", "stdio"],
   read_computer_permissions: [],
   request_computer_permission: ["--permissions", "screen_recording"],
   ask_herdr_pane: [
@@ -779,6 +780,20 @@ export const commandExamples: Record<string, string[]> = {
   ],
   widgets_delete: ["pwid_example_1", "--rationale", "Sprint finished"],
   get_personal_goals: ["--status", "active"],
+  whoami_capabilities: ["--capabilities"],
+  doctor_diagnostics: ["--offline"],
+  wait_approval: ["dec_example_1", "--timeout", "10s", "--interval", "500ms"],
+  events_tail: [
+    "--room-id",
+    "room_one",
+    "--max-events",
+    "1",
+    "--timeout",
+    "5s",
+  ],
+  brief_today: ["--window-hours", "24", "--limit", "5"],
+  room_catchup: ["--room-id", "room_one", "--since", "6h", "--limit", "10"],
+  skills_preflight: ["--commands", "pulse goals,brief today", "--offline"],
   ...briefingCommandExamples,
 };
 
@@ -933,6 +948,185 @@ export async function optionalAgentDomainMockResponse(
   endpoint: string,
   request: Request,
 ): Promise<Response | undefined> {
+  if (endpoint === "/api/agent/v1/brief/today") {
+    return Response.json(
+      {
+        generated_at: "2026-12-27T08:00:00Z",
+        window_hours: 24,
+        pending_confirmations: [
+          {
+            request_id: "dec_brief_1",
+            action: "room.delete",
+            room_id: "room_one",
+            status: "pending",
+            summary: "Confirm deletion of archived room",
+            expires_at: "2026-12-27T08:10:00Z",
+          },
+        ],
+        active_work_items: [
+          {
+            id: "wi_brief_1",
+            room_id: "room_one",
+            title: "Ship Wave 6 composite governance",
+            status: "in_progress",
+            updated_at: "2026-12-27T07:55:00Z",
+          },
+        ],
+        recent_failed_runs: [
+          {
+            run_id: "run_brief_fail_1",
+            room_id: "room_one",
+            status: "failed",
+            error_summary: "Provider timeout",
+            updated_at: "2026-12-27T07:50:00Z",
+          },
+        ],
+        active_goals: [
+          {
+            id: "goal_brief_1",
+            title: "Complete AI-Native CLI roadmap",
+            status: "active",
+            health: "on_track",
+            progress_percent: 95,
+            target_date: "2026-12-31",
+          },
+        ],
+        summary_counts: {
+          pending_confirmations: 1,
+          active_work_items: 1,
+          recent_failed_runs: 1,
+          active_goals: 1,
+          truncated: false,
+        },
+      },
+      { headers: { "cache-control": "no-store" } },
+    );
+  }
+  if (
+    endpoint.startsWith("/api/agent/v1/rooms/") &&
+    endpoint.endsWith("/catchup")
+  ) {
+    const roomId = decodeURIComponent(
+      endpoint.slice(
+        "/api/agent/v1/rooms/".length,
+        endpoint.length - "/catchup".length,
+      ),
+    );
+    return Response.json(
+      {
+        room: {
+          id: roomId,
+          name: "Engineering",
+          kind: "room",
+        },
+        window: {
+          since: "2026-12-27T02:00:00Z",
+          until: "2026-12-27T08:00:00Z",
+          message_count: 1,
+          truncated: false,
+        },
+        highlights: [
+          {
+            message_id: "msg_catchup_1",
+            author_actor_id: "actor_human_1",
+            author_display_name: "Alice",
+            author_kind: "human",
+            message_kind: "conversation",
+            excerpt: "Wave 6 composite API contract looks ready.",
+            created_at: "2026-12-27T07:45:00Z",
+          },
+        ],
+        open_work_items: [
+          {
+            id: "wi_catchup_1",
+            room_id: roomId,
+            title: "Verify Wave 6 gates",
+            status: "open",
+            updated_at: "2026-12-27T07:40:00Z",
+          },
+        ],
+        pending_confirmations: [],
+        recent_runs: [
+          {
+            run_id: "run_catchup_1",
+            agent_actor_id: "actor_agent_1",
+            status: "completed",
+            summary: "Reviewed diff",
+            updated_at: "2026-12-27T07:30:00Z",
+          },
+        ],
+      },
+      { headers: { "cache-control": "no-store" } },
+    );
+  }
+  if (endpoint.startsWith("/api/agent/v1/confirmations/")) {
+    const requestId = decodeURIComponent(
+      endpoint.slice("/api/agent/v1/confirmations/".length),
+    );
+    return Response.json(
+      {
+        request_id: requestId,
+        action: "room.delete",
+        status: "approved",
+        created_at: "2026-12-27T06:00:00Z",
+        decided_at: "2026-12-27T06:00:05Z",
+        expires_at: "2026-12-27T06:10:00Z",
+        execution_status: "succeeded",
+        summary: "Room deleted after Sponsor approval.",
+      },
+      { headers: { "cache-control": "no-store" } },
+    );
+  }
+  if (endpoint === "/api/agent/v1/events/stream") {
+    const line = JSON.stringify({
+      seq: 1,
+      type: "message.created",
+      occurred_at: "2026-12-27T06:00:00Z",
+      room_id: "room_one",
+      actor_id: "actor_human_1",
+      resource_id: "msg_example_1",
+      excerpt: "Contract example event",
+    });
+    return new Response(`${line}\n`, {
+      status: 200,
+      headers: {
+        "content-type": "application/x-ndjson",
+        "cache-control": "no-store",
+      },
+    });
+  }
+  if (endpoint === "/api/agent/v1/whoami/capabilities") {
+    return Response.json({
+      actor: {
+        kind: "anotherme",
+        agent_id: "agent_example_1",
+        tenant_id: "tenant_example_1",
+        room_id: "room_one",
+        task_context: false,
+        sponsor_bound: true,
+      },
+      policy: {
+        mode: "default",
+        read_only_sweep: false,
+        external_taint: false,
+        allowed_tiers: ["tier_a", "tier_b", "tier_c", "legacy"],
+        allowed_action_count: 180,
+        restricted_reasons: [],
+      },
+      sandbox_passport: {
+        backend: "seatbelt",
+        enforced: true,
+        read_only_sweep: false,
+        network_mode: "loopback_only",
+        writable_scope_labels: ["workspace"],
+        denied_categories: ["ssh_keys"],
+        git_gateway_repos: ["oldwinter/linger"],
+      },
+      output_controls: {
+        supported_flags: ["fields", "compact", "max_tokens"],
+      },
+    });
+  }
   if (endpoint === "/api/agent/v1/personal-pulse/goals/query") {
     return Response.json({
       goals: [

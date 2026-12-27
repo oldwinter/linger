@@ -204,11 +204,11 @@ func newR5TestFixture(t *testing.T, initialVersion, initialEmail, initialKeyHash
 	runDone := make(chan error, 1)
 	go func() { runDone <- localDaemon.Run(runCtx) }()
 	deadline := time.Now().Add(5 * time.Second)
-	for localDaemon.GatewayState() != "connected" {
+	for localDaemon.GatewayState() != "connected" || stream.eventCount(protocol.EventRuntimeDiagnostics) < 1 {
 		if time.Now().After(deadline) {
 			cancelRun()
 			closeOnce.Do(func() { close(release) })
-			t.Fatal("daemon did not reach connected state")
+			t.Fatal("daemon did not reach connected state and publish initial diagnostics")
 		}
 		time.Sleep(10 * time.Millisecond)
 	}

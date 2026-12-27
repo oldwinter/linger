@@ -2,15 +2,8 @@
 package htmltext
 
 import (
-	"regexp"
-	"strings"
-
 	"golang.org/x/net/html"
 )
-
-// A semicolon inside a CSS comment or quoted value is not a declaration boundary.
-// Only comments and escaped line breaks can continue across CSS lines.
-var styleLiteral = regexp.MustCompile(`(?s:/\*.*?(?:\*/|$))|"(?:\\(?s:\r\n|.)|[^"\\\r\n\f])*(?:"|[\r\n\f]|$)|'(?:\\(?s:\r\n|.)|[^'\\\r\n\f])*(?:'|[\r\n\f]|$)`)
 
 // VisibilityRule describes an element's declared CSS visibility state.
 type VisibilityRule uint8
@@ -100,11 +93,6 @@ func (d *inlineDecl[T]) set(value T, important bool) {
 	}
 }
 
-// CSS Syntax Level 3 whitespace consists solely of ASCII space, tab, LF, CR, and FF.
-func trimCSSSpace(s string) string {
-	return strings.Trim(s, " \t\n\r\f")
-}
-
 // CSS keywords are ASCII case-insensitive; non-ASCII runes must not fold to ASCII.
 func lowerASCII(s string) string {
 	for i := range len(s) {
@@ -122,27 +110,66 @@ func lowerASCII(s string) string {
 }
 
 func inspectStyle(style string) ElementVisibility {
-	style = styleLiteral.ReplaceAllStringFunc(style, func(token string) string {
-		if token[0] == '/' {
-			// Separate tokens so no/**/ne cannot become the keyword none.
-			return " "
-		}
-		return `""`
-	})
 	var display, msoHide inlineDecl[bool]
 	var visibility inlineDecl[VisibilityRule]
-	for declaration := range strings.SplitSeq(lowerASCII(style), ";") {
-		name, value, ok := strings.Cut(declaration, ":")
-		if !ok {
+	scanner := cssScanner{src: style}
+	for {
+		tok := scanner.next()
+		if tok.kind == cssTokenEOF {
+			break
+		}
+		if tok.kind == cssTokenSemicolon {
 			continue
 		}
-		value, priority, important := strings.Cut(value, "!")
-		if important && trimCSSSpace(priority) != "important" {
+		if tok.kind != cssTokenIdent {
+			scanner.skipToSemicolon()
 			continue
 		}
-		value = trimCSSSpace(value)
+		name := lowerASCII(tok.value)
+		if name != "display" && name != "visibility" && name != "mso-hide" {
+			scanner.skipToSemicolon()
+			continue
+		}
+		colon := scanner.next()
+		if colon.kind != cssTokenColon {
+			if colon.kind != cssTokenSemicolon && colon.kind != cssTokenEOF {
+				scanner.skipToSemicolon()
+			}
+			continue
+		}
+		first := scanner.next()
+		if first.kind == cssTokenEOF || first.kind == cssTokenSemicolon {
+			continue
+		}
+		if first.kind != cssTokenIdent {
+			scanner.skipToSemicolon()
+			continue
+		}
+		important := false
+		second := scanner.next()
+		switch second.kind {
+		case cssTokenEOF, cssTokenSemicolon:
+		case cssTokenBang:
+			third := scanner.next()
+			if third.kind != cssTokenIdent || lowerASCII(third.value) != "important" {
+				if third.kind != cssTokenEOF && third.kind != cssTokenSemicolon {
+					scanner.skipToSemicolon()
+				}
+				continue
+			}
+			fourth := scanner.next()
+			if fourth.kind != cssTokenEOF && fourth.kind != cssTokenSemicolon {
+				scanner.skipToSemicolon()
+				continue
+			}
+			important = true
+		default:
+			scanner.skipToSemicolon()
+			continue
+		}
+		value := lowerASCII(first.value)
 		// Ignore unsupported values rather than clearing an explicit hide.
-		switch trimCSSSpace(name) {
+		switch name {
 		case "display":
 			switch value {
 			case "none", "block", "inline", "inline-block", "contents", "flow", "flow-root", "list-item",

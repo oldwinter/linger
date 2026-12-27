@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -18,6 +19,7 @@ import (
 )
 
 func TestModelInvokerPi(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("fixture launches the POSIX pnpm Pi shim")
 	}
@@ -238,6 +240,7 @@ func piCapturedMessageText(t *testing.T, raw json.RawMessage) string {
 }
 
 func TestClassifyPiModelInvokeFailureSanitizesAndDistinguishesCauses(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name        string
 		err         error
@@ -380,6 +383,7 @@ func TestClassifyPiModelInvokeFailureSanitizesAndDistinguishesCauses(t *testing.
 }
 
 func TestModelInvokerPiLengthTruncationClassification(t *testing.T) {
+	t.Parallel()
 	fakeBin := buildAntigravityFakeBinary(t)
 	home := t.TempDir()
 	for _, tc := range []struct {
@@ -502,6 +506,7 @@ func TestModelInvokerPiLengthTruncationClassification(t *testing.T) {
 }
 
 func TestPiModelInvokeUsageSumsCacheAndReasoning(t *testing.T) {
+	t.Parallel()
 	got := modelInvokeUsageFromMap(map[string]native.TokenCount{
 		"local-fixture/model": {
 			Input:      200,
@@ -524,6 +529,7 @@ func TestPiModelInvokeUsageSumsCacheAndReasoning(t *testing.T) {
 }
 
 func TestIsOMLXPiModelAndCacheStoreOffExtension(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		model string
 		want  bool
@@ -573,7 +579,7 @@ func TestIsOMLXPiModelAndCacheStoreOffExtension(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read extension: %v", err)
 	}
-	if !strings.Contains(string(raw), "X-oMLX-Cache-Store") || !strings.Contains(string(raw), `"off"`) {
+	if !strings.Contains(string(raw), "X-oMLX-Cache-Store") || !strings.Contains(string(raw), "X-oMLX-Cache") || !strings.Contains(string(raw), "LINGER_PI_OMLX_CACHE_OFF") || !strings.Contains(string(raw), `"off"`) {
 		t.Fatalf("unexpected oMLX cache-off extension contents:\n%s", raw)
 	}
 
@@ -585,12 +591,130 @@ func TestIsOMLXPiModelAndCacheStoreOffExtension(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read structured extension: %v", err)
 	}
-	if !strings.Contains(string(rawStructured), "LINGER_PI_OMLX_CACHE_STORE_OFF") || !strings.Contains(string(rawStructured), "X-oMLX-Cache-Store") {
-		t.Fatalf("structured output extension missing oMLX cache-store-off hook:\n%s", rawStructured)
+	if !strings.Contains(string(rawStructured), "LINGER_PI_OMLX_CACHE_STORE_OFF") || !strings.Contains(string(rawStructured), "LINGER_PI_OMLX_CACHE_OFF") || !strings.Contains(string(rawStructured), "X-oMLX-Cache-Store") || !strings.Contains(string(rawStructured), "X-oMLX-Cache") {
+		t.Fatalf("structured output extension missing oMLX cache hooks:\n%s", rawStructured)
+	}
+}
+
+func TestPiOMLXEmbeddedExtensionsRequireLoopbackURL(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not available in PATH")
+	}
+
+	scratch := t.TempDir()
+	cacheOffExt, err := native.WritePiOMLXCacheStoreOffExtension(scratch)
+	if err != nil {
+		t.Fatalf("WritePiOMLXCacheStoreOffExtension: %v", err)
+	}
+	structuredExt, err := native.WritePiStructuredOutputExtension(scratch, json.RawMessage(`{"type":"object"}`), 0)
+	if err != nil {
+		t.Fatalf("WritePiStructuredOutputExtension: %v", err)
+	}
+
+	driver := filepath.Join(scratch, "verify.mjs")
+	script := `
+import assert from "node:assert/strict";
+import { pathToFileURL } from "node:url";
+
+const extPath = process.argv[2];
+const { default: registerExt } = await import(pathToFileURL(extPath).href);
+const handlers = new Map();
+registerExt({
+  on(name, fn) {
+    const list = handlers.get(name) ?? [];
+    list.push(fn);
+    handlers.set(name, list);
+  },
+});
+
+function runCase(ctx, eventExtra) {
+  const headers = {};
+  for (const fn of handlers.get("before_provider_headers") ?? []) {
+    fn({ headers, ...(eventExtra ?? {}) }, ctx);
+  }
+  return headers;
+}
+
+for (const loopbackUrl of [
+  "http://127.0.0.1:8000/v1",
+  "http://localhost:8000/v1",
+  "http://[::1]:8000/v1",
+  "https://127.0.0.1:8443/v1",
+]) {
+  const h = runCase({ model: { provider: "omlx", baseUrl: loopbackUrl } });
+  assert.equal(h["X-oMLX-Cache-Store"], "off", "expected Cache-Store off for " + loopbackUrl);
+  assert.equal(h["X-oMLX-Cache"], "off", "expected Cache off for " + loopbackUrl);
+}
+
+const sameOrigin = runCase(
+  { model: { provider: "omlx", baseUrl: "http://127.0.0.1:8000/v1" } },
+  { url: "http://127.0.0.1:8000/v1/chat/completions" },
+);
+assert.equal(sameOrigin["X-oMLX-Cache-Store"], "off", "expected Cache-Store off for matching loopback origin");
+assert.equal(sameOrigin["X-oMLX-Cache"], "off", "expected Cache off for matching loopback origin");
+
+for (const bad of [
+  { ctx: { model: { provider: "omlx", baseUrl: "https://api.example.com/v1" } } },
+  { ctx: { model: { provider: "omlx", baseUrl: "http://192.168.1.50:8000/v1" } } },
+  { ctx: { model: { provider: "omlx", baseUrl: "http://127.0.0.1.evil.com:8000/v1" } } },
+  { ctx: { model: { provider: "omlx", baseUrl: "http://127.0.0.1:8000/p/openai/v1" } } },
+  { ctx: { model: { provider: "omlx", baseUrl: "not-a-url" } } },
+  { ctx: { model: { provider: "omlx" } } },
+  { ctx: undefined },
+  {
+    ctx: { model: { provider: "omlx", baseUrl: "http://127.0.0.1:8000/v1" } },
+    eventExtra: { url: "https://api.example.com/v1/chat/completions" },
+  },
+  {
+    ctx: { model: { provider: "omlx", baseUrl: "http://127.0.0.1:8000/v1" } },
+    eventExtra: { url: "http://127.0.0.1:9000/v1/chat/completions" },
+  },
+  {
+    ctx: { model: { provider: "omlx", baseUrl: "http://127.0.0.1:8000/v1" } },
+    eventExtra: { url: "http://[::1]:8000/v1/chat/completions" },
+  },
+  {
+    ctx: { model: { provider: "omlx", baseUrl: "http://127.0.0.1:8000/v1" } },
+    eventExtra: { url: "http://localhost:8000/v1/chat/completions" },
+  },
+  {
+    ctx: { model: { provider: "omlx", baseUrl: "http://127.0.0.1:8000/v1" } },
+    eventExtra: { url: "https://127.0.0.1:8000/v1/chat/completions" },
+  },
+]) {
+  const h = runCase(bad.ctx, bad.eventExtra);
+  assert.equal(h["X-oMLX-Cache"], undefined, "unexpected X-oMLX-Cache leak for " + JSON.stringify(bad));
+  assert.equal(h["X-oMLX-Cache-Store"], undefined, "unexpected X-oMLX-Cache-Store leak for " + JSON.stringify(bad));
+}
+`
+	if err := os.WriteFile(driver, []byte(script), 0o600); err != nil {
+		t.Fatalf("write driver: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		ext  string
+	}{
+		{"pi_omlx_cache_off", cacheOffExt},
+		{"pi_structured_output", structuredExt},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := exec.CommandContext(t.Context(), nodeBin, driver, tc.ext)
+			cmd.Env = append(os.Environ(),
+				native.PiOMLXCacheStoreOffEnvKey+"=1",
+				native.PiOMLXCacheOffEnvKey+"=1",
+			)
+			out, runErr := cmd.CombinedOutput()
+			if runErr != nil {
+				t.Fatalf("%s failed: %v\n%s", tc.name, runErr, out)
+			}
+		})
 	}
 }
 
 func TestPiModelInvokeEnvironmentPreservesTrustedToolsNodePathOnly(t *testing.T) {
+	t.Parallel()
 	piDir := t.TempDir()
 	scratch := t.TempDir()
 	trustedNode := filepath.Join(t.TempDir(), "store", "runtime", "node", "abcdef0123456789", "node")
@@ -649,6 +773,7 @@ func TestPiModelInvokeEnvironmentPreservesTrustedToolsNodePathOnly(t *testing.T)
 }
 
 func TestPiUncodedBadRequest(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		raw  string
 		want bool
@@ -667,6 +792,7 @@ func TestPiUncodedBadRequest(t *testing.T) {
 }
 
 func TestClassifyPiModelInvokeFailureStructuredSentinels(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name           string
 		stopReason     string

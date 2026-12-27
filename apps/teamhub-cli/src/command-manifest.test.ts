@@ -523,4 +523,56 @@ describe("command manifest", () => {
       }
     }
   });
+
+  it("forces judge on webhook check when --sample-file or --filters-file is supplied", () => {
+    const entry = find("webhook", "check");
+    expect(entry?.approval).toBe("allow");
+    expect(entry?.judge_flags).toEqual(["--sample-file", "--filters-file"]);
+
+    const def = commandDefinitions.find(
+      (item) => item.command.join(" ") === "webhook check",
+    )!;
+    expect(
+      resolveCommandApprovalForArgs(def, ["wh_1", "--payload", '{"ok":true}']),
+    ).toBe("allow");
+    for (const fileArgs of [
+      ["wh_1", "--sample-file", "/etc/hosts"],
+      ["wh_1", "--sample-file=/etc/hosts"],
+      ["wh_1", "--SAMPLE-FILE", "secret.json"],
+      ["wh_1", "--filters-file", "filters.json"],
+      ["wh_1", "--filters-file=filters.json"],
+    ]) {
+      expect(
+        resolveCommandApprovalForArgs(def, fileArgs),
+        fileArgs.join(" "),
+      ).toBe("judge");
+    }
+  });
+
+  it("forces judge on skills preflight when --manifest is supplied while allowing inline flags", () => {
+    const entry = find("skills", "preflight");
+    expect(entry?.approval).toBe("allow");
+    expect(entry?.judge_flags).toEqual(["--manifest"]);
+
+    const def = commandDefinitions.find(
+      (item) => item.command.join(" ") === "skills preflight",
+    )!;
+    expect(
+      resolveCommandApprovalForArgs(def, [
+        "--commands",
+        "pulse goals,brief today",
+        "--offline",
+      ]),
+    ).toBe("allow");
+    for (const manifestArgs of [
+      ["--manifest", "./SKILL.md"],
+      ["--manifest=./SKILL.md"],
+      ["--MANIFEST", "/etc/passwd"],
+    ]) {
+      expect(
+        resolveCommandApprovalForArgs(def, manifestArgs),
+        manifestArgs.join(" "),
+      ).toBe("judge");
+    }
+  });
 });

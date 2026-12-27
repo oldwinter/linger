@@ -110,6 +110,7 @@ func putVoiceKey(a *App, provider, body string) *httptest.ResponseRecorder {
 // Stored voice provider keys are never disclosed back to browsers over the
 // public API; GET /v0/voice-provider-keys/:provider is not mounted.
 func TestGetVoiceProviderKeyRouteIsNotMounted(t *testing.T) {
+	t.Parallel()
 	a, _ := newVoiceKeyTestApp(t, voicekey.Config{Enabled: true, Box: testSecretBox(t)}, nil)
 	if err := a.voiceKeys.Save(t.Context(), voicekey.XAI, testVoiceKey); err != nil {
 		t.Fatal(err)
@@ -126,6 +127,7 @@ func TestGetVoiceProviderKeyRouteIsNotMounted(t *testing.T) {
 // A save answers only after Node Services reports its voice workers ready, so
 // a session started right after the save finds a registered worker.
 func TestSaveVoiceProviderKeyWaitsForVoiceWorkers(t *testing.T) {
+	t.Parallel()
 	a, logs := newVoiceKeyTestApp(t, voicekey.Config{Enabled: true, Box: testSecretBox(t)}, nil)
 	started := make(chan struct{})
 	release := make(chan struct{})
@@ -162,6 +164,7 @@ func TestSaveVoiceProviderKeyWaitsForVoiceWorkers(t *testing.T) {
 // Workers that are not ready, or a reconcile that fails, never fail the save;
 // they log the reason without the key.
 func TestSaveVoiceProviderKeyLogsVoiceWorkersNotReady(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name   string
 		result func(context.Context) (bool, error)
@@ -198,6 +201,7 @@ func TestSaveVoiceProviderKeyLogsVoiceWorkersNotReady(t *testing.T) {
 }
 
 func TestSaveVoiceProviderKeyErrors(t *testing.T) {
+	t.Parallel()
 	rejected := func(context.Context, voicekey.Provider, string) error { return voicekey.ErrRejected }
 	noBalance := func(context.Context, voicekey.Provider, string) error { return voicekey.ErrNoBalance }
 	rateLimited := func(context.Context, voicekey.Provider, string) error { return voicekey.ErrRateLimited }
@@ -253,6 +257,7 @@ func getRuntimeVoiceKeys(a *App, authorization string) *httptest.ResponseRecorde
 }
 
 func TestSaveOpenAILiveKeyAlongsideGrok(t *testing.T) {
+	t.Parallel()
 	a, logs := newVoiceKeyTestApp(t, voicekey.Config{
 		Enabled: true, Box: testSecretBox(t), Environment: map[voicekey.Provider]string{voicekey.XAI: "xai-env-key"},
 	}, nil)
@@ -272,6 +277,7 @@ func TestSaveOpenAILiveKeyAlongsideGrok(t *testing.T) {
 }
 
 func TestGetVoiceProviderKeysReturnsEffectiveKeysToTheVoiceRuntime(t *testing.T) {
+	t.Parallel()
 	a, _ := newVoiceKeyTestApp(t, voicekey.Config{
 		Enabled: true, Box: testSecretBox(t), Environment: map[voicekey.Provider]string{voicekey.XAI: "xai-env-key"},
 	}, nil)
@@ -296,6 +302,7 @@ func TestGetVoiceProviderKeysReturnsEffectiveKeysToTheVoiceRuntime(t *testing.T)
 // With voice media off the read still answers, without any key, so Node
 // Services stops its voice workers instead of retrying a missing route.
 func TestGetVoiceProviderKeysWithVoiceOff(t *testing.T) {
+	t.Parallel()
 	a, _ := newVoiceKeyTestApp(t, voicekey.Config{
 		Box: testSecretBox(t), Environment: map[voicekey.Provider]string{voicekey.Soniox: "soniox-env-key", voicekey.XAI: "xai-env-key"},
 	}, nil)

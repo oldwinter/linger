@@ -4,9 +4,11 @@ import {
   APP_LOCALE,
   dateTimeFormat,
   dayKey,
+  formatAdaptiveTimestamp,
   formatDateTime,
   formatShortTime,
   formatUpdatedAt,
+  parseValidTimestamp,
 } from "./date-format";
 
 describe("date-format", () => {
@@ -124,5 +126,143 @@ describe("date-format", () => {
       expect(enResult).not.toContain("1970");
       expect(zhResult).not.toContain("1970");
     }
+  });
+
+  it("formats same-day, prior-day, and prior-year timestamps adaptively in en-US and zh-CN (#2171)", () => {
+    const OriginalDateTimeFormat = Intl.DateTimeFormat;
+    const spy = vi
+      .spyOn(Intl, "DateTimeFormat")
+      .mockImplementation(function MockDateTimeFormat(locales, options) {
+        return new OriginalDateTimeFormat(locales, {
+          timeZone: "Asia/Shanghai",
+          ...options,
+        });
+      });
+
+    try {
+      const now = Date.parse("2026-12-26T08:30:00.000Z");
+      const sameDay = "2026-12-26T06:15:09.000Z"; // 14:15:09 CST
+      const priorDay = "2026-12-20T06:15:09.000Z"; // Dec 20 14:15:09 CST
+      const priorYear = "2025-11-15T06:15:09.000Z"; // Nov 15, 2025 14:15:09 CST
+      const midnightCrossDay = "2026-12-20T16:05:09.000Z"; // Dec 21 00:05:09 CST
+
+      // Minute precision (default)
+      expect(formatAdaptiveTimestamp(sameDay, { locale: "en-US", now })).toBe(
+        "2:15 PM",
+      );
+      expect(formatAdaptiveTimestamp(priorDay, { locale: "en-US", now })).toBe(
+        "Dec 20, 02:15 PM",
+      );
+      expect(formatAdaptiveTimestamp(priorYear, { locale: "en-US", now })).toBe(
+        "Nov 15, 2025, 02:15 PM",
+      );
+
+      expect(formatAdaptiveTimestamp(sameDay, { locale: "zh-CN", now })).toBe(
+        "14:15",
+      );
+      expect(formatAdaptiveTimestamp(priorDay, { locale: "zh-CN", now })).toBe(
+        "12\u670820\u65e5 14:15",
+      );
+      expect(formatAdaptiveTimestamp(priorYear, { locale: "zh-CN", now })).toBe(
+        "2025\u5e7411\u670815\u65e5 14:15",
+      );
+
+      // Second precision (24h clock, h23 midnight 00:xx:xx)
+      expect(
+        formatAdaptiveTimestamp(sameDay, {
+          locale: "en-US",
+          now,
+          seconds: true,
+        }),
+      ).toBe("14:15:09");
+      expect(
+        formatAdaptiveTimestamp(priorDay, {
+          locale: "en-US",
+          now,
+          seconds: true,
+        }),
+      ).toBe("Dec 20, 14:15:09");
+      expect(
+        formatAdaptiveTimestamp(priorYear, {
+          locale: "en-US",
+          now,
+          seconds: true,
+        }),
+      ).toBe("Nov 15, 2025, 14:15:09");
+      expect(
+        formatAdaptiveTimestamp(midnightCrossDay, {
+          locale: "en-US",
+          now,
+          seconds: true,
+        }),
+      ).toBe("Dec 21, 00:05:09");
+
+      expect(
+        formatAdaptiveTimestamp(sameDay, {
+          locale: "zh-CN",
+          now,
+          seconds: true,
+        }),
+      ).toBe("14:15:09");
+      expect(
+        formatAdaptiveTimestamp(priorDay, {
+          locale: "zh-CN",
+          now,
+          seconds: true,
+        }),
+      ).toBe("12\u670820\u65e5 14:15:09");
+      expect(
+        formatAdaptiveTimestamp(priorYear, {
+          locale: "zh-CN",
+          now,
+          seconds: true,
+        }),
+      ).toBe("2025\u5e7411\u670815\u65e5 14:15:09");
+      expect(
+        formatAdaptiveTimestamp(midnightCrossDay, {
+          locale: "zh-CN",
+          now,
+          seconds: true,
+        }),
+      ).toBe("12\u670821\u65e5 00:05:09");
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("fails closed on null, empty, non-positive numeric, bare numeric strings, and rolled-over ISO dates (#2171)", () => {
+    const now = Date.parse("2026-12-26T08:30:00.000Z");
+    const invalidInputs = [
+      null,
+      undefined,
+      "",
+      "   ",
+      "0",
+      "-1",
+      0,
+      -1000,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      "not-a-date",
+      "2026-02-30T01:02:03Z",
+      "2026-04-31T12:00:00Z",
+      new Date("invalid"),
+    ] as const;
+
+    for (const input of invalidInputs) {
+      expect(parseValidTimestamp(input)).toBeNull();
+      expect(formatAdaptiveTimestamp(input, { locale: "en-US", now })).toBe("");
+      expect(
+        formatAdaptiveTimestamp(input, {
+          locale: "zh-CN",
+          now,
+          seconds: true,
+        }),
+      ).toBe("");
+    }
+
+    // formatDateTime also rejects bare "0" and impossible ISO dates
+    expect(formatDateTime("0")).toBe("");
+    expect(formatDateTime("2026-02-30T01:02:03Z")).toBe("");
   });
 });

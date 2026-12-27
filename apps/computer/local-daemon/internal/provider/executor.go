@@ -37,8 +37,11 @@ const reasoningFlushDelay = 1500 * time.Millisecond
 
 // OperationSpec binds one admitted operation to its runtime and negotiated features.
 type OperationSpec struct {
-	Communication                 *runcommunication.Client `json:"-"`
-	OnAntigravityCredentialPinned func(string)             `json:"-"`
+	Communication *runcommunication.Client `json:"-"`
+	// PrepareRunCommunicationShape marks a Room provider prepare whose eventual
+	// run.start is eligible for the managed run-communication MCP shape.
+	PrepareRunCommunicationShape  bool         `json:"-"`
+	OnAntigravityCredentialPinned func(string) `json:"-"`
 
 	// A continuation prompt requires the exact native history of the interrupted Task.
 	ResumeAfterYield  bool
@@ -154,6 +157,12 @@ type OperationSpec struct {
 	// GitGateway optionally binds this Operation to a host-side loopback
 	// scoped Git & GitHub capability lease (never exposing host PAT/SSH/Keychain).
 	GitGateway *GitGatewayBinding
+	// Ephemeral marks an isolated incognito/ephemeral session so local oMLX
+	// requests send X-oMLX-Cache: off and neither read nor write prefix cache.
+	Ephemeral bool
+	// OMLXController bridges a managed loopback oMLX backend into Pi turns for
+	// per-request prefill progress polling and single-request abort.
+	OMLXController native.OMLXRequestController `json:"-"`
 }
 
 // ExternalGatewayBinding holds the capability-scoped loopback proxy endpoints
@@ -457,6 +466,13 @@ func (e Executor) PrepareProvider(ctx context.Context, spec OperationSpec) (Resu
 	spec.WaitingForHuman = nil
 	spec.ResolveComputerTarget = nil
 	spec.RegisterToolReviewer = nil
+	// The daemon marks only Room prepares that will carry run communication.
+	// Re-apply the runtime and policy gates here before passing the signal to
+	// the native adapter so ordinary provider prepares remain unmodified.
+	prepareRunCommunicationShape := spec.PrepareRunCommunicationShape &&
+		native.RuntimeSupportsRunCommunication(spec.Provider) &&
+		permission.PolicyModeFromEnv(spec.Environment) == permission.PolicyModeDefault
+	spec.PrepareRunCommunicationShape = prepareRunCommunicationShape
 	execution, err := e.Start(ctx, spec, func(context.Context, protocol.Event) error { return nil })
 	if err != nil {
 		return Result{}, err
@@ -927,17 +943,20 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			environment["LINGER_PI_SESSION_ROOT"] = filepath.Join(runtimeHome.Path, "sessions")
 		}
 		for k := range environment {
-			if strings.EqualFold(k, native.PiPrefillProgressEnvKey) {
+			if strings.EqualFold(k, native.PiPrefillProgressEnvKey) || strings.EqualFold(k, native.PiOMLXCacheOffEnvKey) {
 				delete(environment, k)
 			}
 		}
 		if (spec.OperationKind == "run.start" || spec.OperationKind == operationProviderPrepareKind) && spec.SupportsActivityProgress && native.IsPolyStrataLocalEngine(spec.LocalEngine) {
 			environment[native.PiPrefillProgressEnvKey] = "1"
 		}
+		if spec.Ephemeral && (native.IsOMLXLocalEngine(spec.LocalEngine) || native.IsOMLXPiModel(spec.Model)) {
+			environment[native.PiOMLXCacheOffEnvKey] = "1"
+		}
 	}
 	if e.RuntimeHomeRoot != "" && spec.Provider == "antigravity" {
 		pinned.projectedAdoption = resolveAntigravityAdoptedAccountHash(e.QuotaCooldown, spec, pinned)
-		antigravityHome, antigravityErr := prepareAntigravityOperationHome(ctx, e.RuntimeHomeRoot, environment, spec, pinned, pinned.projectedAdoption, native.StopParkedAntigravityResidentForHome)
+		antigravityHome, antigravityErr := prepareAntigravityOperationHome(ctx, e.RuntimeHomeRoot, environment, spec, pinned, pinned.projectedAdoption, readOnlySweep, native.StopParkedAntigravityResidentForHome)
 		if antigravityErr != nil {
 			if operationTemp != nil {
 				_ = operationTemp.Close()
@@ -1157,7 +1176,12 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 	if runtimeHome != nil {
 		runtimeHomePathForProfile = runtimeHome.Path
 	}
-	pinOperationRuntimeHomeIdentity(&pinned, spec, runtimeHomePathForProfile, environment)
+	pinned.skipRuntimeHomeIdentity = pinned.skipsRuntimeHomeIdentity(spec, readOnlySweep)
+	identityRuntimeHomePath := runtimeHomePathForProfile
+	if pinned.skipRuntimeHomeIdentity {
+		identityRuntimeHomePath = ""
+	}
+	pinOperationRuntimeHomeIdentity(&pinned, spec, identityRuntimeHomePath, environment)
 	if pinned.checkProjectedLogin {
 		// Retaining a file through a lookup failure does not authorize
 		// sending a turn on an unrecognized account.
@@ -1272,6 +1296,8 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		PiConfigDigest:             piConfigDigest,
 		ResidentSkillDigest:        residentSkillDigest,
 		LocalEngine:                spec.LocalEngine,
+		OMLXController:             spec.OMLXController,
+		OMLXPrefillProgress:        (spec.OperationKind == "run.start" || spec.OperationKind == operationProviderPrepareKind) && spec.SupportsActivityProgress && (native.IsOMLXLocalEngine(spec.LocalEngine) || native.IsOMLXPiModel(spec.Model)),
 		SandboxPolicy:              sandboxPolicy,
 		SandboxApplyOptions:        sandboxOpts,
 		OnSandboxCleanup:           registerSandboxCleanup,
@@ -1348,15 +1374,18 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		var reviewMu sync.Mutex
 		var reviews []native.Event
 		reviewWake := make(chan struct{}, 1)
+		queueEvents := func(events ...native.Event) {
+			reviewMu.Lock()
+			reviews = append(reviews, events...)
+			reviewMu.Unlock()
+			select {
+			case reviewWake <- struct{}{}:
+			default:
+			}
+		}
 		observeReview := func(title string) func(string, string) {
 			return func(id, outcome string) {
-				reviewMu.Lock()
-				reviews = append(reviews, native.Event{Kind: native.EventReview, ID: id, Title: title, Status: outcome})
-				reviewMu.Unlock()
-				select {
-				case reviewWake <- struct{}{}:
-				default:
-				}
+				queueEvents(native.Event{Kind: native.EventReview, ID: id, Title: title, Status: outcome})
 			}
 		}
 		var reviewer *permission.Reviewer
@@ -1385,8 +1414,16 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		if runtimeHome != nil {
 			runtimeHomePath = runtimeHome.Path
 		}
+		var communicationSeq atomic.Uint64
 		runSpec := native.RunSpec{
-			Communication:         spec.Communication,
+			Communication:                spec.Communication,
+			PrepareRunCommunicationShape: spec.PrepareRunCommunicationShape,
+			ObserveCommunication: func(a runcommunication.BridgeAuditEvent) {
+				// Runtime-specific MCP events lack the typed receipt marker that
+				// suppresses another send after an uncertain or refused write.
+				id := fmt.Sprintf("run-communication-%d", communicationSeq.Add(1))
+				queueEvents(native.CommunicationEvents(id, a)...)
+			},
 			CodexVersion:          spec.CodexVersion,
 			HumanInteraction:      questions,
 			WaitingForHuman:       spec.WaitingForHuman,
@@ -1474,7 +1511,7 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 				publicDetail = err.Error()
 			}
 			if failureCode == "authentication_required" {
-				accountEmail, accountIdentityKnown, overridePath, overrideSource := resolveCompletedOperationFailureIdentity(spec, runtimeHomePath, pinned)
+				accountEmail, accountIdentityKnown, overridePath, overrideSource := resolveCompletedOperationFailureIdentity(spec, identityRuntimeHomePath, pinned)
 				finish(Result{
 					Status: "failed", FailureCode: failureCode, Error: err.Error(), PublicDetail: publicDetail,
 					AccountEmail: accountEmail, AccountIdentityKnown: accountIdentityKnown,
@@ -1792,7 +1829,7 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			return
 		}
 		resultSpec := pinned.connectionLogin(spec, providerResult.AntigravityAPIKey)
-		applyCompletedOperationIdentityAndCooldown(e, resultSpec, runtimeHomePath, pinned, &result)
+		applyCompletedOperationIdentityAndCooldown(e, resultSpec, identityRuntimeHomePath, pinned, &result)
 		appendV8HeapOOMDiagnosticHint(logger, environment, spec, &result)
 		finish(result)
 	}()

@@ -66,6 +66,7 @@ type PiModelRuntime struct {
 	ManagedMCPExtension string
 	ConfigDigest        string
 	LocalEngine         string
+	OMLXController      OMLXRequestController
 	Logger              *slog.Logger
 }
 
@@ -129,6 +130,7 @@ type piModelSession struct {
 	requestedModel    string
 	model             string
 	localEngine       string
+	omlxController    OMLXRequestController
 	contextWindow     int
 	maxTokens         int
 	turns             int
@@ -374,6 +376,7 @@ func startPiModelSession(
 		requestedModel:    strings.TrimSpace(runtime.Model),
 		model:             strings.TrimSpace(runtime.Model),
 		localEngine:       normalizePiLocalEngine(runtime.LocalEngine),
+		omlxController:    runtime.OMLXController,
 		logger:            logger,
 		requestedThinking: thinking,
 	}
@@ -625,6 +628,7 @@ func (s *piModelSession) runTurn(ctx context.Context, requestedModel string, reu
 	turn := newPiTurn(runCtx, cancel, s.proc, s.turns > 0, releaseFence{}, s.logger)
 	turn.strataPinActive = s.proc.strataPinActive
 	turn.localEngine = s.localEngine
+	turn.omlxController = s.omlxController
 	turn.oneShot = true
 	turn.contextWindow = s.contextWindow
 	turn.maxTokens = s.maxTokens
@@ -649,6 +653,7 @@ func (s *piModelSession) runTurn(ctx context.Context, requestedModel string, reu
 				default:
 				}
 			case <-runCtx.Done():
+				turn.abortActiveOMLXRequest()
 			}
 			if outcome.settled {
 				turn.timing("pi.agent_settled")
@@ -657,6 +662,12 @@ func (s *piModelSession) runTurn(ctx context.Context, requestedModel string, reu
 		turn.mu.Lock()
 		turn.stopping = true
 		turn.mu.Unlock()
+		if runCtx.Err() != nil {
+			turn.abortActiveOMLXRequest()
+		} else {
+			turn.clearActiveOMLXRequest()
+		}
+		turn.stopAndWaitOMLXPrefillPoll()
 		s.proc.unbind(turn)
 		turn.emitMu.Lock()
 		turn.eventsClosed = true

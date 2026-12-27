@@ -440,6 +440,7 @@ func TestProbeCustomModelMidFlightAirgapRecordsReceivedBytes(t *testing.T) {
 }
 
 func TestResidentMemoryZeroWhenWorkersEmptyAndArbiterActiveModality(t *testing.T) {
+	t.Parallel()
 	// 1. Alive ONNXAdapter with zero loaded models MUST report 0 B (not 256 MiB).
 	onnx := &ONNXAdapter{
 		cmd:          &exec.Cmd{},
@@ -494,6 +495,7 @@ func TestResidentMemoryZeroWhenWorkersEmptyAndArbiterActiveModality(t *testing.T
 }
 
 func TestProbeCustomModelValidChunkedMetadataInvariance(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("python3"); err != nil {
 		t.Skip("python3 not installed")
 	}
@@ -622,6 +624,7 @@ func TestProbeCustomModelValidChunkedMetadataInvariance(t *testing.T) {
 }
 
 func TestAudioProviderMergeSpeechSnapshotSetsHonestVadDetector(t *testing.T) {
+	t.Parallel()
 	ap := &AudioProvider{
 		now: time.Now,
 		cfg: AudioVoiceConfig{

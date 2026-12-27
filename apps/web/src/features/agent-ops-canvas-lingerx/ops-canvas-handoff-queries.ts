@@ -4,7 +4,11 @@ import { needsYouInboxQueryKey } from "@/features/rooms/action-center/use-needs-
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 
-import { generateHandoffOperationId } from "./ops-canvas-handoff-model";
+import {
+  generateHandoffOperationId,
+  normalizeHandoffWire,
+  safeValidHandoffWires,
+} from "./ops-canvas-handoff-model";
 import { opsCanvasSnapshotQueryKey } from "./ops-canvas-queries";
 import type {
   CreateOpsCanvasHandoffWireRequest,
@@ -32,12 +36,7 @@ function safePendingRuns(
 function safeValidWires(
   wires: OpsCanvasSnapshotResponse["handoffWires"],
 ): OpsCanvasHandoffWire[] {
-  if (!Array.isArray(wires)) return [];
-  return wires.filter((item): item is OpsCanvasHandoffWire =>
-    Boolean(
-      item && typeof item === "object" && typeof item.wireId === "string",
-    ),
-  );
+  return safeValidHandoffWires(wires);
 }
 
 function safeValidEdges(
@@ -75,19 +74,13 @@ function upsertWireInSnapshot(
   snapshot: OpsCanvasSnapshotResponse,
   wire: OpsCanvasHandoffWire | null | undefined,
 ): OpsCanvasSnapshotResponse {
-  if (
-    !snapshot ||
-    typeof snapshot !== "object" ||
-    !wire ||
-    typeof wire !== "object" ||
-    typeof wire.wireId !== "string"
-  ) {
+  if (!snapshot || typeof snapshot !== "object") {
     return snapshot;
   }
-  const normalizedWire: OpsCanvasHandoffWire = {
-    ...wire,
-    pendingRuns: safePendingRuns(wire),
-  };
+  const normalizedWire = normalizeHandoffWire(wire);
+  if (!normalizedWire) {
+    return snapshot;
+  }
   const existing = safeValidWires(snapshot.handoffWires);
   const index = existing.findIndex(
     (item) => item.wireId === normalizedWire.wireId,

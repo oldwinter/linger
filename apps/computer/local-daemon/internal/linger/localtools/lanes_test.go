@@ -84,6 +84,7 @@ func browserClick(op *operation) func() error {
 
 // Browser calls of two Agents run together; tasks of one Agent take turns.
 func TestBrowserCallsOfTwoAgentsRunTogetherAndOneAgentsTasksTakeTurns(t *testing.T) {
+	t.Parallel()
 	m := laneManager(t, t.TempDir())
 	b, again := agentBrowserOp(t, m, "b"), agentBrowserOp(t, m, "a")
 	// Hold Agent a's lane as a call of its in flight does.
@@ -127,6 +128,7 @@ func focusBusy(t *testing.T, m *Manager, exclusive bool) bool {
 // A desktop input that needs the front window waits for browser calls in
 // flight and holds back new ones; the call sends nothing until then.
 func TestFocusedDesktopInputAndBrowserCallsTakeTurns(t *testing.T) {
+	t.Parallel()
 	m := laneManager(t, t.TempDir())
 	_, releaseBrowser, err := m.holdFocus(t.Context(), false)
 	if err != nil {
@@ -195,6 +197,7 @@ func TestFocusedDesktopInputAndBrowserCallsTakeTurns(t *testing.T) {
 }
 
 func TestCancelledFocusWaitIsNotSentAndFreesWaiters(t *testing.T) {
+	t.Parallel()
 	m := laneManager(t, t.TempDir())
 	_, release, err := m.holdFocus(t.Context(), false)
 	if err != nil {
@@ -217,6 +220,7 @@ func TestCancelledFocusWaitIsNotSentAndFreesWaiters(t *testing.T) {
 // An unknown browser action blocks its Agent's browser and desktop input that
 // needs the front window, also after a restart, and nothing else.
 func TestUnknownBrowserActionBlocksItsAgentAndFocusedInput(t *testing.T) {
+	t.Parallel()
 	directory := t.TempDir()
 	leaveUnknown(t, laneJournal(t, laneManager(t, directory), browserLane("a")))
 	m := laneManager(t, directory)
@@ -246,6 +250,7 @@ func TestUnknownBrowserActionBlocksItsAgentAndFocusedInput(t *testing.T) {
 // until it ends, even to a browser whose journal is another one: an unknown
 // action in the owner's Chrome stops its later Agent Chrome calls.
 func TestTaskWithUnknownBrowserActionSendsNoOther(t *testing.T) {
+	t.Parallel()
 	m := laneManager(t, t.TempDir())
 	op := agentBrowserOp(t, m, "a")
 	journal, err := m.namedJournal(chromeProfileJournal("Default"))
@@ -264,6 +269,7 @@ func TestTaskWithUnknownBrowserActionSendsNoOther(t *testing.T) {
 }
 
 func TestUnknownDesktopInputBlocksBrowsersOnlyWhenItNeededFocus(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name    string
 		record  string
@@ -292,6 +298,7 @@ func TestUnknownDesktopInputBlocksBrowsersOnlyWhenItNeededFocus(t *testing.T) {
 }
 
 func TestLaneRecordsSurviveRestartPerLane(t *testing.T) {
+	t.Parallel()
 	directory := t.TempDir()
 	m := laneManager(t, directory)
 	for _, lane := range []string{browserLane("a"), chromeProfileJournal("Default")} {
@@ -350,6 +357,7 @@ func TestLaneRecordsSurviveRestartPerLane(t *testing.T) {
 // A browser call of one Agent and Cua input, which holds only the desktop
 // lane and the focus gate, never wait on each other's locks in a cycle.
 func TestLanesAndFocusUnderLoad(t *testing.T) {
+	t.Parallel()
 	m := laneManager(t, t.TempDir())
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
@@ -542,6 +550,7 @@ func extensionVersions(t *testing.T, chromeEnv string, versions ...string) {
 // connections to one Chrome profile, and an unknown action blocks only the
 // seat it was sent to.
 func TestEverydayChromeSeatsKeepAgentsApart(t *testing.T) {
+	t.Parallel()
 	executable, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -599,6 +608,7 @@ func TestEverydayChromeSeatsKeepAgentsApart(t *testing.T) {
 // many clients accepts beside a running task, even one that took the whole
 // profile before the extension updated.
 func TestBrowserConfigureBesideATaskWhenTheExtensionKeepsManyClients(t *testing.T) {
+	t.Parallel()
 	m := newConnectionManager(t)
 	chromeEnv := fakeEverydayChrome(t)
 	extensionVersions(t, chromeEnv, "0.5.0_0")
@@ -668,6 +678,7 @@ func TestCuaCallTakesTheFocusGateItNeeds(t *testing.T) {
 // The screenshot that evidence takes drives the page as a browser call does,
 // so it waits its turn in the Agent's browser lane and at the focus gate.
 func TestBrowserScreenshotTakesTurnsLikeABrowserCall(t *testing.T) {
+	t.Parallel()
 	m := laneManager(t, t.TempDir())
 	op := agentBrowserOp(t, m, "a")
 	holds := []struct {

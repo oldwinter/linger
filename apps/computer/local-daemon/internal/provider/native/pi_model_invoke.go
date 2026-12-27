@@ -19,6 +19,11 @@ import (
 // X-oMLX-Cache-Store: off so auxiliary calls do not evict hot dialog KV blocks.
 const PiOMLXCacheStoreOffEnvKey = "LINGER_PI_OMLX_CACHE_STORE_OFF"
 
+// PiOMLXCacheOffEnvKey instructs Pi extensions to set X-oMLX-Cache: off so
+// incognito/ephemeral chats and pure probes neither read nor write oMLX >= v0.8.6
+// prefix cache blocks.
+const PiOMLXCacheOffEnvKey = "LINGER_PI_OMLX_CACHE_OFF"
+
 //go:embed pi_structured_output.mjs
 var piStructuredOutputExtensionSource []byte
 
@@ -300,6 +305,7 @@ func invokePiModelStreaming(ctx context.Context, profile Profile, dir, scratchDi
 	turn.operationID = profile.TaskID
 	turn.strataPinActive = proc.strataPinActive
 	turn.localEngine = normalizePiLocalEngine(profile.LocalEngine)
+	turn.omlxController = profile.OMLXController
 	turn.oneShot = true
 	turn.contextWindow = piModelPositiveInt(catalog.Model.ContextWindow)
 	turn.maxTokens = piModelPositiveInt(catalog.Model.MaxTokens)

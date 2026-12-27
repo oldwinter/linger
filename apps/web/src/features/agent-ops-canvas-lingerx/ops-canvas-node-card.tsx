@@ -1,6 +1,7 @@
 import {
   Alert02Icon,
   ArrowRight01Icon,
+  BookOpen01Icon,
   BotIcon,
   BubbleChatIcon,
   Cancel01Icon,
@@ -33,8 +34,10 @@ import type {
   OpsCanvasNodeGeometry,
   OpsCanvasNodeKind,
   OpsCanvasNodeStatus,
+  OpsCanvasProjectZone,
   OpsCanvasProjectedNode,
 } from "./ops-canvas-types";
+import { normalizeZoneColor } from "./ops-canvas-zone-model";
 import {
   OPS_CANVAS_COMPACT_HEIGHT,
   OPS_CANVAS_COMPACT_WIDTH,
@@ -200,6 +203,7 @@ export interface OpsCanvasNodeCardProps {
   readonly simple: boolean;
   readonly tenantId: string;
   readonly cancellingRuleId: string | null;
+  readonly memberZones?: readonly OpsCanvasProjectZone[];
   readonly onSelect: (nodeId: string) => void;
   readonly onDragPointerDown: (
     nodeId: string,
@@ -212,6 +216,7 @@ export interface OpsCanvasNodeCardProps {
   readonly onOpenApproval: (nodeId: string) => void;
   readonly onToggleRoomPreview: (nodeId: string) => void;
   readonly onCancelQueueRule: (ruleId: string) => void;
+  readonly onInspectZoneContext?: (nodeId: string) => void;
 }
 
 /**
@@ -226,8 +231,10 @@ export function OpsCanvasNodeCard({
   geometry,
   isExpandedRoom,
   isWireHoverTarget,
+  memberZones,
   onCancelQueueRule,
   onDragPointerDown,
+  onInspectZoneContext,
   onOpenApproval,
   onPortPointerDown,
   onSelect,
@@ -351,6 +358,44 @@ export function OpsCanvasNodeCard({
       <p className="mt-2 line-clamp-2 text-xs leading-4 text-app-muted">
         {projected.summary}
       </p>
+
+      {memberZones && memberZones.length > 0 ? (
+        <div className="mt-2 flex items-center">
+          <button
+            className="inline-flex max-w-full items-center gap-1.5 rounded-full border border-border bg-app-surface-soft px-2 py-0.5 text-2xs font-medium text-app-ink transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            data-testid={`ops-canvas-node-zone-badge-${node.id}`}
+            data-voice-readonly=""
+            onClick={(event) => {
+              event.stopPropagation();
+              onInspectZoneContext?.(node.id);
+            }}
+            type="button"
+          >
+            <span
+              aria-hidden="true"
+              className="size-2 shrink-0 rounded-full"
+              style={{
+                backgroundColor: normalizeZoneColor(memberZones[0]?.color),
+              }}
+            />
+            <Icon className="shrink-0" icon={BookOpen01Icon} size={10} />
+            <span className="truncate tabular-nums">
+              {memberZones.length === 1
+                ? t(m.zoneNodeBadgeSingle, {
+                    count: memberZones[0]?.sharedWikiRefs.length ?? 0,
+                    title: truncateCodePoints(memberZones[0]?.title ?? "", 18),
+                  })
+                : t(m.zoneNodeBadgeMulti, {
+                    count: memberZones.length,
+                    refs: memberZones.reduce(
+                      (sum, z) => sum + z.sharedWikiRefs.length,
+                      0,
+                    ),
+                  })}
+            </span>
+          </button>
+        </div>
+      ) : null}
 
       {!simple && (projected.runBadgeId || projected.blockedByCount > 0) ? (
         <div className="mt-2 flex flex-wrap items-center gap-1.5 text-2xs text-app-muted">

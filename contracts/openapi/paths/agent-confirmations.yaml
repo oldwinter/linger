@@ -1,0 +1,37 @@
+confirmationStatus:
+  get:
+    tags: [Agent Business API]
+    operationId: getAgentConfirmationStatus
+    summary: Read the sanitized status of one confirmation request initiated by the authenticated Agent.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 10000
+    parameters:
+      - name: requestId
+        in: path
+        required: true
+        description: Confirmation decision identifier returned by a Tier C confirmation receipt.
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 128
+          pattern: "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"
+    responses:
+      "200":
+        description: Sanitized confirmation status for the caller-owned decision card.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-confirmations.yaml#/components/schemas/AgentConfirmationStatusResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"

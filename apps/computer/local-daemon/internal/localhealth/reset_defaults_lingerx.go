@@ -69,7 +69,8 @@ func isLocalModelDaemonKnob(knobKey string) bool {
 		knobKey == KnobOMLXMemoryGuardGB,
 		strings.HasPrefix(knobKey, KnobMaxConcurrencyPrefix),
 		strings.HasPrefix(knobKey, KnobPiCompactionPrefix),
-		strings.HasPrefix(knobKey, KnobOMLXA8PrefillPrefix):
+		strings.HasPrefix(knobKey, KnobOMLXA8PrefillPrefix),
+		strings.HasPrefix(knobKey, KnobOMLXKVCacheCompressionPrefix):
 		return true
 	default:
 		return false
@@ -99,6 +100,8 @@ func defaultRestoreValueForKnob(knobKey string, defaultIdleUnloadTTLSec int) str
 		return "0"
 	case strings.HasPrefix(knobKey, KnobOMLXA8PrefillPrefix):
 		return "false"
+	case strings.HasPrefix(knobKey, KnobOMLXKVCacheCompressionPrefix):
+		return "default"
 	default:
 		return "default"
 	}

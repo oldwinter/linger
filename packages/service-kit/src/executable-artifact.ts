@@ -187,7 +187,10 @@ function extractNormalizedExtension(filename: string): string {
     .trim()
     .replace(/[. ]+$/, "");
   const dot = leaf.lastIndexOf(".");
-  if (dot <= 0 || dot >= leaf.length - 1) {
+  if (dot <= 0) {
+    return leaf.startsWith(".") && leaf.length > 1 ? leaf.toLowerCase() : "";
+  }
+  if (dot >= leaf.length - 1) {
     return "";
   }
   return leaf.slice(dot).toLowerCase();

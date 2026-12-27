@@ -15,6 +15,7 @@ import (
 )
 
 func TestP0CodexSweepStartFailure(t *testing.T) {
+	t.Parallel()
 	const private = "open:/Users/fixture-user/Library/Application Support/hidden-home/private.db " +
 		"stat:/Volumes/Secret Drive/hidden-volume/config secret=fixture-token"
 	for _, tc := range []struct {
@@ -27,6 +28,7 @@ func TestP0CodexSweepStartFailure(t *testing.T) {
 		{"init-exit", "exited while initializing", 1, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			fake := newCodexFake(t, nil, map[string]string{"FAKE_STALL": "initialize"})
 			root, err := filepath.EvalSymlinks(fake.root)
 			if err != nil {

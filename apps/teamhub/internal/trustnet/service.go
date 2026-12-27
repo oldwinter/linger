@@ -17,6 +17,7 @@ import (
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/secretbox"
 	"github.com/simplexai-labs/linger/secguard-go/airgap"
+	"github.com/simplexai-labs/linger/secguard-go/netaddr"
 	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
@@ -39,6 +40,11 @@ type Options struct {
 	Ledger        *networkactivity.Ledger
 	Logger        *slog.Logger
 	Clock         func() time.Time
+	// AllowPrivateEndpointsForTest relaxes peer relay dialing from
+	// netaddr.PolicyPublicOnly to netaddr.PolicyAllowPrivate for local test
+	// harnesses (such as httptest.NewServer on 127.0.0.1). Production callers
+	// must leave this false.
+	AllowPrivateEndpointsForTest bool
 }
 
 // Service implements LingerX's C-side E2EE Trusted Person A2A Network.
@@ -51,6 +57,30 @@ type Service struct {
 	ledger        *networkactivity.Ledger
 	logger        *slog.Logger
 	now           func() time.Time
+}
+
+type cloudCallScopeKey struct{}
+
+type cloudCallScope struct {
+	tenantID  string
+	accountID string
+}
+
+func withCloudCallScope(ctx context.Context, tenantID, accountID string) context.Context {
+	return context.WithValue(ctx, cloudCallScopeKey{}, cloudCallScope{
+		tenantID:  strings.TrimSpace(tenantID),
+		accountID: strings.TrimSpace(accountID),
+	})
+}
+
+func cloudCallScopeFromContext(ctx context.Context) (string, string) {
+	if ctx == nil {
+		return "", ""
+	}
+	if scope, ok := ctx.Value(cloudCallScopeKey{}).(cloudCallScope); ok {
+		return scope.tenantID, scope.accountID
+	}
+	return "", ""
 }
 
 // NewService creates a trustnet.Service with Air-Gap and Network Activity enforcement.
@@ -70,9 +100,14 @@ func NewService(repo Repository, box *secretbox.Box, opts Options) *Service {
 	if opts.CloudClient != nil {
 		svc.cloud = opts.CloudClient
 	} else {
-		svc.cloud = NewHTTPPeerRelayClient(http.DefaultTransport, opts.Ledger, func(ctx context.Context, _ networkactivity.Event) bool {
-			return !svc.isAirGapped(ctx, "", "")
-		})
+		dialPolicy := netaddr.PolicyPublicOnly
+		if opts.AllowPrivateEndpointsForTest {
+			dialPolicy = netaddr.PolicyAllowPrivate
+		}
+		svc.cloud = newHTTPPeerRelayClientWithPolicy(http.DefaultTransport, opts.Ledger, func(ctx context.Context, _ networkactivity.Event) bool {
+			tenantID, accountID := cloudCallScopeFromContext(ctx)
+			return !svc.isAirGapped(ctx, tenantID, accountID)
+		}, dialPolicy)
 	}
 	return svc
 }
@@ -290,7 +325,8 @@ func (s *Service) CreateInvite(ctx context.Context, tenantID, accountID string, 
 	}
 
 	if !link.AirGapped && strings.TrimSpace(link.EndpointURL) != "" && strings.TrimSpace(link.AuthToken) != "" && s.cloud != nil {
-		if regErr := s.cloud.RegisterHost(ctx, link.EndpointURL, link.AuthToken, id.HostID, id.PublicKeyB64, kp.Private); regErr != nil && !errors.Is(regErr, ErrAirGapped) {
+		cloudCtx := withCloudCallScope(ctx, tenantID, accountID)
+		if regErr := s.cloud.RegisterHost(cloudCtx, link.EndpointURL, link.AuthToken, id.HostID, id.PublicKeyB64, kp.Private); regErr != nil && !errors.Is(regErr, ErrAirGapped) {
 			return InviteRecord{}, regErr
 		}
 		metaB64, sealErr := SealInviteMetadata(code, InviteMetadata{
@@ -303,7 +339,7 @@ func (s *Service) CreateInvite(ctx context.Context, tenantID, accountID string, 
 		if sealErr != nil {
 			return InviteRecord{}, sealErr
 		}
-		_, cloudErr := s.cloud.CreateInvite(ctx, link.EndpointURL, link.AuthToken, CloudInviteRequest{
+		_, cloudErr := s.cloud.CreateInvite(cloudCtx, link.EndpointURL, link.AuthToken, CloudInviteRequest{
 			InviteCodeHash:    codeHash,
 			CreatorHostID:     id.HostID,
 			CreatorPublicKey:  id.PublicKeyB64,
@@ -355,7 +391,8 @@ func (s *Service) RevokeInvite(ctx context.Context, tenantID, accountID, inviteI
 	}
 	link := s.resolveCompanionLink(ctx, tenantID, accountID)
 	if !link.AirGapped && strings.TrimSpace(link.EndpointURL) != "" && strings.TrimSpace(link.AuthToken) != "" && s.cloud != nil {
-		_ = s.cloud.RevokeInvite(ctx, link.EndpointURL, link.AuthToken, inv.InviteCodeHash)
+		cloudCtx := withCloudCallScope(ctx, tenantID, accountID)
+		_ = s.cloud.RevokeInvite(cloudCtx, link.EndpointURL, link.AuthToken, inv.InviteCodeHash)
 	}
 	return nil
 }
@@ -463,7 +500,8 @@ func (s *Service) RedeemInvite(ctx context.Context, tenantID, accountID string, 
 				return PeerRecord{}, ErrAirGapped
 			}
 		} else {
-			if regErr := s.cloud.RegisterHost(ctx, link.EndpointURL, link.AuthToken, id.HostID, id.PublicKeyB64, kp.Private); regErr != nil {
+			cloudCtx := withCloudCallScope(ctx, tenantID, accountID)
+			if regErr := s.cloud.RegisterHost(cloudCtx, link.EndpointURL, link.AuthToken, id.HostID, id.PublicKeyB64, kp.Private); regErr != nil {
 				return PeerRecord{}, regErr
 			}
 			if claimEnvelopeB64 == "" {
@@ -479,7 +517,7 @@ func (s *Service) RedeemInvite(ctx context.Context, tenantID, accountID string, 
 				}
 				claimEnvelopeB64 = claimMetaB64
 			}
-			claimed, cloudErr := s.cloud.ClaimInvite(ctx, link.EndpointURL, link.AuthToken, CloudClaimInviteRequest{
+			claimed, cloudErr := s.cloud.ClaimInvite(cloudCtx, link.EndpointURL, link.AuthToken, CloudClaimInviteRequest{
 				InviteCodeHash:   parsed.CodeHash,
 				ClaimerHostID:    id.HostID,
 				ClaimerPublicKey: id.PublicKeyB64,
@@ -681,10 +719,11 @@ func (s *Service) deliverConsentReceiptToCloud(ctx context.Context, tenantID, ac
 	if err != nil {
 		return
 	}
-	if err := s.cloud.RegisterHost(ctx, link.EndpointURL, link.AuthToken, id.HostID, id.PublicKeyB64, kp.Private); err != nil {
+	cloudCtx := withCloudCallScope(ctx, tenantID, accountID)
+	if err := s.cloud.RegisterHost(cloudCtx, link.EndpointURL, link.AuthToken, id.HostID, id.PublicKeyB64, kp.Private); err != nil {
 		return
 	}
-	_, _ = s.cloud.DepositEnvelope(ctx, link.EndpointURL, link.AuthToken, CloudDepositEnvelopeRequest{
+	_, _ = s.cloud.DepositEnvelope(cloudCtx, link.EndpointURL, link.AuthToken, CloudDepositEnvelopeRequest{
 		SenderHostID:    id.HostID,
 		SenderPublicKey: id.PublicKeyB64,
 		RecipientHostID: peer.PeerHostID,
@@ -719,10 +758,11 @@ func (s *Service) RevokePeer(ctx context.Context, tenantID, accountID, peerID st
 
 	link := s.resolveCompanionLink(ctx, tenantID, accountID)
 	if !link.AirGapped && strings.TrimSpace(link.EndpointURL) != "" && strings.TrimSpace(link.AuthToken) != "" && s.cloud != nil {
+		cloudCtx := withCloudCallScope(ctx, tenantID, accountID)
 		if id, kp, idErr := s.EnsureIdentity(ctx, tenantID, accountID, ""); idErr == nil {
 			defer kp.Zeroize()
-			if regErr := s.cloud.RegisterHost(ctx, link.EndpointURL, link.AuthToken, id.HostID, id.PublicKeyB64, kp.Private); regErr == nil {
-				_ = s.cloud.RevokePeer(ctx, link.EndpointURL, link.AuthToken, CloudRevokePeerRequest{
+			if regErr := s.cloud.RegisterHost(cloudCtx, link.EndpointURL, link.AuthToken, id.HostID, id.PublicKeyB64, kp.Private); regErr == nil {
+				_ = s.cloud.RevokePeer(cloudCtx, link.EndpointURL, link.AuthToken, CloudRevokePeerRequest{
 					OwnerHostID:     id.HostID,
 					OwnerPublicKey:  id.PublicKeyB64,
 					RevokedPeerHost: peer.PeerHostID,
@@ -998,6 +1038,7 @@ func (s *Service) ApproveExchange(ctx context.Context, tenantID, accountID, exch
 	}
 
 	if strings.TrimSpace(link.EndpointURL) != "" && strings.TrimSpace(link.AuthToken) != "" && s.cloud != nil {
+		cloudCtx := withCloudCallScope(ctx, tenantID, accountID)
 		rollback := func(targetStatus string) {
 			claimed.Status = targetStatus
 			claimed.WireEnvelopeB64 = ""
@@ -1006,7 +1047,7 @@ func (s *Service) ApproveExchange(ctx context.Context, tenantID, accountID, exch
 			claimed.UpdatedAt = now
 			_ = s.repo.UpdateExchange(ctx, claimed)
 		}
-		if regErr := s.cloud.RegisterHost(ctx, link.EndpointURL, link.AuthToken, id.HostID, id.PublicKeyB64, kp.Private); regErr != nil {
+		if regErr := s.cloud.RegisterHost(cloudCtx, link.EndpointURL, link.AuthToken, id.HostID, id.PublicKeyB64, kp.Private); regErr != nil {
 			if errors.Is(regErr, ErrAirGapped) {
 				rollback(ExchangeStatusBlockedAirgap)
 			} else {
@@ -1018,7 +1059,7 @@ func (s *Service) ApproveExchange(ctx context.Context, tenantID, accountID, exch
 		if ex.Protocol == ProtocolFileTransfer {
 			cipherKind = "sealed_file_chunk"
 		}
-		deposited, cloudErr := s.cloud.DepositEnvelope(ctx, link.EndpointURL, link.AuthToken, CloudDepositEnvelopeRequest{
+		deposited, cloudErr := s.cloud.DepositEnvelope(cloudCtx, link.EndpointURL, link.AuthToken, CloudDepositEnvelopeRequest{
 			EnvelopeID:      ex.ID,
 			SenderHostID:    id.HostID,
 			SenderPublicKey: id.PublicKeyB64,
@@ -1283,7 +1324,8 @@ func (s *Service) SyncWithCloud(ctx context.Context, tenantID, accountID string)
 	}
 	defer kp.Zeroize()
 
-	if err := s.cloud.RegisterHost(ctx, link.EndpointURL, link.AuthToken, id.HostID, id.PublicKeyB64, kp.Private); err != nil {
+	cloudCtx := withCloudCallScope(ctx, tenantID, accountID)
+	if err := s.cloud.RegisterHost(cloudCtx, link.EndpointURL, link.AuthToken, id.HostID, id.PublicKeyB64, kp.Private); err != nil {
 		return SyncResult{}, err
 	}
 
@@ -1296,7 +1338,7 @@ func (s *Service) SyncWithCloud(ctx context.Context, tenantID, accountID string)
 		if inv.Status != InviteStatusPending || !inv.ExpiresAt.After(now) {
 			continue
 		}
-		remote, gErr := s.cloud.GetInvite(ctx, link.EndpointURL, link.AuthToken, inv.InviteCodeHash)
+		remote, gErr := s.cloud.GetInvite(cloudCtx, link.EndpointURL, link.AuthToken, inv.InviteCodeHash)
 		if gErr != nil {
 			continue
 		}
@@ -1350,7 +1392,7 @@ func (s *Service) SyncWithCloud(ctx context.Context, tenantID, accountID string)
 	const maxSyncPages = 10
 	receivedCount := 0
 	for page := 0; page < maxSyncPages; page++ {
-		envelopes, err := s.cloud.ListEnvelopes(ctx, link.EndpointURL, link.AuthToken, id.HostID, 50)
+		envelopes, err := s.cloud.ListEnvelopes(cloudCtx, link.EndpointURL, link.AuthToken, id.HostID, 50)
 		if err != nil {
 			return SyncResult{}, err
 		}
@@ -1362,7 +1404,7 @@ func (s *Service) SyncWithCloud(ctx context.Context, tenantID, accountID string)
 			if env.CipherKind == "trust_control" {
 				shouldAck, applied := s.processTrustControlEnvelope(ctx, tenantID, accountID, kp, env, now)
 				if shouldAck {
-					if ackErr := s.cloud.AckEnvelope(ctx, link.EndpointURL, link.AuthToken, env.EnvelopeID); ackErr == nil {
+					if ackErr := s.cloud.AckEnvelope(cloudCtx, link.EndpointURL, link.AuthToken, env.EnvelopeID); ackErr == nil {
 						ackedInPage++
 					}
 				}
@@ -1380,7 +1422,7 @@ func (s *Service) SyncWithCloud(ctx context.Context, tenantID, accountID string)
 			// Explicitly discard and acknowledge packets from unknown or revoked senders
 			// so unauthenticated/spam envelopes can never head-of-line starve valid peers.
 			if !found || peer.Status == PeerStatusRevoked {
-				if ackErr := s.cloud.AckEnvelope(ctx, link.EndpointURL, link.AuthToken, env.EnvelopeID); ackErr == nil {
+				if ackErr := s.cloud.AckEnvelope(cloudCtx, link.EndpointURL, link.AuthToken, env.EnvelopeID); ackErr == nil {
 					ackedInPage++
 				}
 				continue
@@ -1388,13 +1430,13 @@ func (s *Service) SyncWithCloud(ctx context.Context, tenantID, accountID string)
 			_, recvErr := s.ReceiveInboundEnvelope(ctx, tenantID, accountID, env.SenderHostID, env.CiphertextB64, env.EnvelopeID)
 			switch {
 			case recvErr == nil:
-				if ackErr := s.cloud.AckEnvelope(ctx, link.EndpointURL, link.AuthToken, env.EnvelopeID); ackErr == nil {
+				if ackErr := s.cloud.AckEnvelope(cloudCtx, link.EndpointURL, link.AuthToken, env.EnvelopeID); ackErr == nil {
 					ackedInPage++
 				}
 				receivedCount++
 			case errors.Is(recvErr, ErrDecryptFailed), errors.Is(recvErr, ErrInvalidInput), errors.Is(recvErr, ErrPeerRevoked),
 				errors.Is(recvErr, ErrConflict), errors.Is(recvErr, ErrSecretScanBlocked), errors.Is(recvErr, ErrCalendarTitleLeak):
-				if ackErr := s.cloud.AckEnvelope(ctx, link.EndpointURL, link.AuthToken, env.EnvelopeID); ackErr == nil {
+				if ackErr := s.cloud.AckEnvelope(cloudCtx, link.EndpointURL, link.AuthToken, env.EnvelopeID); ackErr == nil {
 					ackedInPage++
 				}
 			}

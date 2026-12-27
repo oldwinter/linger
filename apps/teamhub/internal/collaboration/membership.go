@@ -208,12 +208,17 @@ func lockRoomAdmissions(ctx context.Context, tx pgx.Tx, queries *store.Queries, 
 	if err := agentruntimestate.LockRoomMembershipContexts(ctx, queries, lockActorIDs, allRoomIDs); err != nil {
 		return err
 	}
-	if len(sideChatIDs) > 0 {
-		if err := queries.LockTenantDeliveryRooms(ctx, store.LockTenantDeliveryRoomsParams{
-			TenantID: tenantID, RoomIds: allRoomIDs,
-		}); err != nil {
-			return err
-		}
+	childThreadIDs, threadErr := queries.ListActiveChildThreadIDsByParentRooms(ctx, store.ListActiveChildThreadIDsByParentRoomsParams{
+		ParentRoomIds: allRoomIDs, TenantID: tenantID,
+	})
+	if threadErr != nil {
+		return threadErr
+	}
+	deliveryRoomIDs := append(append([]string(nil), allRoomIDs...), childThreadIDs...)
+	if lockErr := queries.LockTenantDeliveryRooms(ctx, store.LockTenantDeliveryRoomsParams{
+		TenantID: tenantID, RoomIds: deliveryRoomIDs,
+	}); lockErr != nil {
+		return lockErr
 	}
 	roomDocumentIDs, err := queries.ListRoomBoundDocumentIDsForLock(ctx, roomID)
 	if err != nil {
@@ -351,12 +356,17 @@ func (s *Service) putRoomMemberTx(ctx context.Context, tx pgx.Tx, accountID, roo
 		}
 	}
 
-	if len(sideChatIDs) > 0 {
-		if err := queries.LockTenantDeliveryRooms(ctx, store.LockTenantDeliveryRoomsParams{
-			TenantID: authority.TenantID, RoomIds: allRoomIDs,
-		}); err != nil {
-			return roomMemberWrite{}, err
-		}
+	childThreadIDs, threadErr := queries.ListActiveChildThreadIDsByParentRooms(ctx, store.ListActiveChildThreadIDsByParentRoomsParams{
+		ParentRoomIds: allRoomIDs, TenantID: authority.TenantID,
+	})
+	if threadErr != nil {
+		return roomMemberWrite{}, threadErr
+	}
+	deliveryRoomIDs := append(append([]string(nil), allRoomIDs...), childThreadIDs...)
+	if lockErr := queries.LockTenantDeliveryRooms(ctx, store.LockTenantDeliveryRoomsParams{
+		TenantID: authority.TenantID, RoomIds: deliveryRoomIDs,
+	}); lockErr != nil {
+		return roomMemberWrite{}, lockErr
 	}
 
 	// Documents lock before the delivery Accounts that the write below takes.
@@ -364,13 +374,13 @@ func (s *Service) putRoomMemberTx(ctx context.Context, tx pgx.Tx, accountID, roo
 	if lockListErr != nil {
 		return roomMemberWrite{}, lockListErr
 	}
-	if err := document.Lock(ctx, tx, roomDocumentIDs); err != nil {
-		return roomMemberWrite{}, err
+	if docLockErr := document.Lock(ctx, tx, roomDocumentIDs); docLockErr != nil {
+		return roomMemberWrite{}, docLockErr
 	}
 
 	eventType := "room.member.added"
 	var membership store.RoomMember
-	if errors.Is(err, pgx.ErrNoRows) {
+	if isNewMembership {
 		membership, err = queries.CreateRoomMember(ctx, store.CreateRoomMemberParams{
 			RoomID: roomID, TenantID: authority.TenantID, ActorID: target.ID,
 			Role: string(role), AddedByActorID: caller.ID,
@@ -656,33 +666,78 @@ func revokeRoomMembership(
 	)
 }
 
+// PreflightUpdateRoom verifies without mutating state that accountID owns
+// roomID inside tenantID and that roomID satisfies every Room metadata update
+// precondition (not deleting, not a Direct Room, Side Chat, Channel Room, or
+// Thread).
+func (s *Service) PreflightUpdateRoom(ctx context.Context, accountID, tenantID, roomID string) (httpapi.Room, error) {
+	return preflightUpdateRoomWithQueries(ctx, s.queries, accountID, tenantID, roomID)
+}
+
+func preflightUpdateRoomWithQueries(ctx context.Context, queries *store.Queries, accountID, tenantID, roomID string) (httpapi.Room, error) {
+	room, _, err := checkRoomUpdatePreconditions(ctx, queries, accountID, tenantID, roomID)
+	if err != nil {
+		return httpapi.Room{}, err
+	}
+	creator, err := queries.GetActor(ctx, store.GetActorParams{ID: room.CreatedByActorID, TenantID: room.TenantID})
+	if err != nil {
+		return httpapi.Room{}, err
+	}
+	return roomModel(room, creator), nil
+}
+
 // UpdateRoom changes a Room's name or description for its owner.
 func (s *Service) UpdateRoom(ctx context.Context, accountID, roomID string, request httpapi.RoomUpdateRequest) (httpapi.Room, error) {
+	return s.UpdateRoomWithExpectedVersion(ctx, accountID, "", roomID, request, "")
+}
+
+// UpdateRoomWithExpectedVersion changes a Room's name or description for its
+// owner, optionally scoping by tenantID and enforcing expectedStateVersion
+// atomically inside the locked write transaction.
+func (s *Service) UpdateRoomWithExpectedVersion(
+	ctx context.Context,
+	accountID, tenantID, roomID string,
+	request httpapi.RoomUpdateRequest,
+	expectedStateVersion string,
+) (httpapi.Room, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return httpapi.Room{}, err
 	}
 	defer tx.Rollback(ctx)
-	queries := s.queries.WithTx(tx)
+	model, err := s.updateRoomInTx(ctx, tx, accountID, tenantID, roomID, request, expectedStateVersion)
+	if err != nil {
+		return httpapi.Room{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return httpapi.Room{}, err
+	}
+	return model, nil
+}
+
+func (s *Service) updateRoomInTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	accountID, tenantID, roomID string,
+	request httpapi.RoomUpdateRequest,
+	expectedStateVersion string,
+) (httpapi.Room, error) {
+	queries := store.New(tx)
+	if s != nil && s.queries != nil {
+		queries = s.queries.WithTx(tx)
+	}
 	if err := roomcreation.LockMembership(ctx, queries, roomID); err != nil {
 		return httpapi.Room{}, err
 	}
-	if err := rejectImmutableRoomSubtype(ctx, queries, roomID); err != nil {
-		return httpapi.Room{}, err
-	}
-	authority, err := queries.GetRoomOwnerAuthority(ctx, store.GetRoomOwnerAuthorityParams{ID: roomID, AccountID: textValue(accountID)})
+	room, authority, err := checkRoomUpdatePreconditions(ctx, queries, accountID, tenantID, roomID)
 	if err != nil {
 		return httpapi.Room{}, err
 	}
-	if authority.Role != string(httpapi.Owner) {
-		return httpapi.Room{}, ErrRoomOwnerRequired
-	}
-	room, err := queries.GetRoomForAccount(ctx, store.GetRoomForAccountParams{ID: roomID, AccountID: textValue(accountID)})
-	if err != nil {
-		return httpapi.Room{}, err
-	}
-	if room.DeletionStartedAt.Valid {
-		return httpapi.Room{}, pgx.ErrNoRows
+	if expectedStateVersion != "" {
+		currentVersion := RoomUpdateStateVersion(roomModel(room, store.Actor{}))
+		if !matchesExpectedStateVersion(expectedStateVersion, currentVersion) {
+			return httpapi.Room{}, ErrRoomVersionConflict
+		}
 	}
 	name, description := room.Name, room.Description
 	if request.Name != nil {
@@ -707,10 +762,32 @@ func (s *Service) UpdateRoom(ctx context.Context, accountID, roomID string, requ
 	}); err != nil {
 		return httpapi.Room{}, err
 	}
-	if err := tx.Commit(ctx); err != nil {
-		return httpapi.Room{}, err
-	}
 	return model, nil
+}
+
+func checkRoomUpdatePreconditions(
+	ctx context.Context,
+	queries *store.Queries,
+	accountID, tenantID, roomID string,
+) (store.Room, store.GetRoomOwnerAuthorityRow, error) {
+	room, err := queries.GetRoomForAccount(ctx, store.GetRoomForAccountParams{ID: roomID, AccountID: textValue(accountID)})
+	if err != nil {
+		return store.Room{}, store.GetRoomOwnerAuthorityRow{}, err
+	}
+	if room.DeletionStartedAt.Valid || (tenantID != "" && room.TenantID != tenantID) {
+		return store.Room{}, store.GetRoomOwnerAuthorityRow{}, pgx.ErrNoRows
+	}
+	if err := rejectImmutableRoomSubtype(ctx, queries, roomID); err != nil {
+		return store.Room{}, store.GetRoomOwnerAuthorityRow{}, err
+	}
+	authority, err := queries.GetRoomOwnerAuthority(ctx, store.GetRoomOwnerAuthorityParams{ID: roomID, AccountID: textValue(accountID)})
+	if err != nil {
+		return store.Room{}, store.GetRoomOwnerAuthorityRow{}, err
+	}
+	if authority.Role != string(httpapi.Owner) {
+		return store.Room{}, store.GetRoomOwnerAuthorityRow{}, ErrRoomOwnerRequired
+	}
+	return room, authority, nil
 }
 
 func rejectImmutableRoomSubtype(ctx context.Context, queries *store.Queries, roomID string) error {

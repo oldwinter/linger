@@ -29,9 +29,13 @@ import { useVoiceControl } from "@/features/rooms/voice-control/voice-control-co
 import { VoiceFocusSurface } from "@/features/rooms/voice-control/voice-focus-surface";
 import type { VoiceEventSubscription } from "@/features/teamhub/voice-event-transport";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
+import {
+  setLivekitClientForTest,
+  type LiveKitClientModule,
+} from "./livekit-loader";
 
-const media = vi.hoisted(() => ({ publish: vi.fn(), stop: vi.fn() }));
-vi.mock("livekit-client", () => ({
+const media = { publish: vi.fn(), stop: vi.fn() };
+const mockLivekit = {
   RoomEvent: {
     Reconnecting: "reconnecting",
     Reconnected: "reconnected",
@@ -54,7 +58,7 @@ vi.mock("livekit-client", () => ({
     async connect() {}
     async disconnect() {}
   },
-}));
+} as unknown as Partial<LiveKitClientModule>;
 
 // Leaves a request pending until its caller aborts it.
 const hold = ({ request }: TestRouteRequest) =>
@@ -107,6 +111,7 @@ function Probe() {
 }
 
 beforeEach(() => {
+  setLivekitClientForTest(mockLivekit);
   vi.useFakeTimers();
   vi.clearAllMocks();
   const values = new Map<string, string>();

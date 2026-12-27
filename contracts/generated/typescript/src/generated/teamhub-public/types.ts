@@ -1655,6 +1655,47 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/cua-blocked-apps": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Read immutable system-protected apps and user-blocked Computer Use apps on an owned Local Computer. */
+    get: operations["getLocalComputerCuaBlockedApps"];
+    /** Replace the user-blocked Computer Use apps list on an owned Local Computer. */
+    put: operations["setLocalComputerCuaBlockedApps"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/cua-blocked-apps/running": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** List visible running applications (without window titles) on an owned Local Computer for the blocked-apps picker. */
+    get: operations["listLocalComputerCuaRunningApps"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/local-computers/{computerId}/dsh-extensions": {
     parameters: {
       query?: never;
@@ -3991,6 +4032,28 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/rooms/{roomId}/activity-group-summaries/batch": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        roomId: components["parameters"]["RoomId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Read cached one-line human summaries for collapsed Room activity groups and queue misses asynchronously.
+     * @description Non-blocking batch lookup scoped to the authenticated Room member. Returns persisted summaries immediately and queues up to 12 cache misses (newest first) for asynchronous background generation unless read_only is true or Air-Gapped mode has no loaded local model.
+     */
+    post: operations["batchActivityGroupSummaries"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/rooms/{roomId}/runtime-presentation-runs": {
     parameters: {
       query?: never;
@@ -4120,6 +4183,29 @@ export interface paths {
     get: operations["getVoiceSettings"];
     /** Update the caller's voice transcription settings in one Tenant. */
     put: operations["updateVoiceSettings"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    /** Partially update the caller's voice transcription, vocabulary, and language settings in one Tenant. */
+    patch: operations["patchVoiceSettings"];
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/voice-settings/vocabulary/wiki-suggestions": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    /**
+     * Read-only personal vocabulary term suggestions extracted from the caller's Personal Wiki entities.
+     * @description Strictly read-only; scans the caller's own Personal Wiki entities (contacts, clients, projects, glossary/topics) within the tenant and never mutates voice_settings or Personal Wiki.
+     */
+    get: operations["listVoiceVocabularyWikiSuggestions"];
+    put?: never;
     post?: never;
     delete?: never;
     options?: never;
@@ -14253,6 +14339,11 @@ export interface components {
       | "RUNTIME_AUTHENTICATION_REQUIRED"
       | "RUNTIME_INCOMPATIBLE"
       | "RUNTIME_DIAGNOSTIC_FAILED"
+      | "RUNTIME_PROXY_UNREACHABLE"
+      | "RUNTIME_CATALOG_UPSTREAM_FAILED"
+      | "RUNTIME_CATALOG_TIMEOUT"
+      | "RUNTIME_CATALOG_EMPTY"
+      | "RUNTIME_CATALOG_STALE"
       | "LOCAL_COMPUTER_OFFLINE"
       | "LOCAL_COMPUTER_UPGRADE_REQUIRED";
     LocalAgentRuntimeStatus: {
@@ -16503,6 +16594,58 @@ export interface components {
       truncated?: boolean;
       error_code?: string;
       error_message?: string;
+    };
+    /** @enum {string} */
+    CuaBlockedAppMatchKind: "bundle_id" | "process_name" | "aumid" | "wm_class";
+    /** @enum {string} */
+    CuaBlockedAppSource:
+      | "preset"
+      | "picker"
+      | "custom"
+      | "imported_privacy_shield"
+      | "system";
+    CuaBlockedAppEntry: {
+      id: string;
+      label: string;
+      match_kind: components["schemas"]["CuaBlockedAppMatchKind"];
+      pattern: string;
+      source: components["schemas"]["CuaBlockedAppSource"];
+    };
+    LocalCuaBlockedAppsView: {
+      computer_id: string;
+      online: boolean;
+      unsupported?: boolean;
+      updated_at?: string;
+      fail_closed: boolean;
+      fail_closed_reason?: string;
+      system_entries: components["schemas"]["CuaBlockedAppEntry"][];
+      entries: components["schemas"]["CuaBlockedAppEntry"][];
+    };
+    /** @enum {string} */
+    CuaBlockedAppUserSource:
+      | "preset"
+      | "picker"
+      | "custom"
+      | "imported_privacy_shield";
+    CuaBlockedAppInput: {
+      id?: string;
+      label?: string;
+      match_kind: components["schemas"]["CuaBlockedAppMatchKind"];
+      pattern: string;
+      source?: components["schemas"]["CuaBlockedAppUserSource"];
+    };
+    LocalCuaBlockedAppsUpdateRequest: {
+      entries: components["schemas"]["CuaBlockedAppInput"][];
+    };
+    RunningCuaApp: {
+      label: string;
+      match_kind: components["schemas"]["CuaBlockedAppMatchKind"];
+      pattern: string;
+    };
+    LocalCuaRunningAppsView: {
+      computer_id: string;
+      platform: string;
+      apps: components["schemas"]["RunningCuaApp"][];
     };
     /** @description One managed or catalog DeepSeek Harness extension entry. */
     LocalDshExtensionEntry: {
@@ -22417,6 +22560,47 @@ export interface components {
     RoomRunStatusList: {
       items: components["schemas"]["RoomRunStatus"][];
     };
+    /** @enum {string} */
+    ActivityGroupSummaryEntryKind:
+      | "agent_comm"
+      | "agent_dispatch"
+      | "agent_progress"
+      | "room_notice"
+      | "settled_card"
+      | "background_task"
+      | "work_item"
+      | "memory_update";
+    /** @description Minimal-disclosure metadata for one collapsed activity entry. Never carries full tool stdout, file bodies, or stack traces. */
+    ActivityGroupSummaryEntry: {
+      id: string;
+      kind: components["schemas"]["ActivityGroupSummaryEntryKind"];
+      actor?: string;
+      action?: string;
+      subject?: string;
+      status?: string;
+      target?: string;
+    };
+    ActivityGroupSummaryItem: {
+      segment_key: string;
+      entry_signature?: string;
+      entries: components["schemas"]["ActivityGroupSummaryEntry"][];
+    };
+    ActivityGroupSummaryBatchRequest: {
+      /** @description When true, return cached summaries only without enqueueing background generation. */
+      read_only?: boolean;
+      items: components["schemas"]["ActivityGroupSummaryItem"][];
+    };
+    ActivityGroupSummaryValue: {
+      zh: string;
+      en: string;
+      model?: string;
+    };
+    ActivityGroupSummaryBatchResponse: {
+      summaries: {
+        [key: string]: components["schemas"]["ActivityGroupSummaryValue"];
+      };
+      pending: string[];
+    };
     AgentRuntimePositiveInt64: string;
     AgentRuntimeWorkingStatusChangedEvent: {
       /** @constant */
@@ -22774,6 +22958,12 @@ export interface components {
     VoiceTtsEngine: "local" | "system" | "cloud";
     /** @enum {string} */
     VoiceTtsCoexistPolicy: "yield_to_llm" | "keep_both" | "unload_chat";
+    /** @description Personal ASR and summary proper-noun/jargon vocabulary hints (1..64 Unicode runes each, no control characters, deduplicated preserving first-seen casing/order). */
+    VoiceCustomVocabulary: string[];
+    /** @description Ordered BCP-47 / ISO-639 spoken language hints for ASR (e.g. ["zh", "en"]). Empty falls back to legacy language or auto-detect. */
+    VoiceSpokenLanguages: string[];
+    /** @description Summary and quick-notes output language ("auto_dominant" matches the meeting's dominant language without forced translation, or an explicit BCP-47 / ISO-639 language code). */
+    VoiceSummaryOutputLanguage: string;
     VoiceSettings: {
       speech_provider: components["schemas"]["VoiceSpeechProvider"];
       local_computer_id?: components["schemas"]["Id"];
@@ -22794,6 +22984,9 @@ export interface components {
       tts_speed?: number;
       tts_volume?: number;
       tts_coexist_policy?: components["schemas"]["VoiceTtsCoexistPolicy"];
+      custom_vocabulary?: components["schemas"]["VoiceCustomVocabulary"];
+      spoken_languages?: components["schemas"]["VoiceSpokenLanguages"];
+      summary_output_language?: components["schemas"]["VoiceSummaryOutputLanguage"];
       updated_at?: components["schemas"]["Timestamp"];
     };
     UpdateVoiceSettingsRequest: {
@@ -22813,6 +23006,29 @@ export interface components {
       tts_speed?: number;
       tts_volume?: number;
       tts_coexist_policy?: components["schemas"]["VoiceTtsCoexistPolicy"];
+      /** @description Personal ASR and summary proper-noun/jargon vocabulary hints (1..64 Unicode runes each, no control characters, deduplicated preserving first-seen casing/order). Omitted preserves existing; [] or null clears. */
+      custom_vocabulary?: string[] | null;
+      /** @description Ordered BCP-47 / ISO-639 spoken language hints for ASR (e.g. ["zh", "en"]). Omitted preserves existing; [] or null clears and falls back to legacy language or auto-detect. */
+      spoken_languages?: string[] | null;
+      summary_output_language?: components["schemas"]["VoiceSummaryOutputLanguage"];
+    };
+    /** @enum {string} */
+    VoiceVocabularyWikiSuggestionSourceKind:
+      | "contact"
+      | "project"
+      | "client"
+      | "glossary"
+      | "topic"
+      | "entity";
+    VoiceVocabularyWikiSuggestion: {
+      term: string;
+      source_kind: components["schemas"]["VoiceVocabularyWikiSuggestionSourceKind"];
+      page_id: components["schemas"]["Id"];
+      page_title: string;
+      already_in_vocabulary: boolean;
+    };
+    VoiceVocabularyWikiSuggestionsResponse: {
+      suggestions: components["schemas"]["VoiceVocabularyWikiSuggestion"][];
     };
     /** @enum {string} */
     VoiceProvider: "soniox" | "xai" | "openai";
@@ -35991,6 +36207,124 @@ export interface operations {
       };
     };
   };
+  getLocalComputerCuaBlockedApps: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Current Computer Use blocked-apps snapshot. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalCuaBlockedAppsView"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+      /** @description Local Computer request timed out. */
+      504: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+    };
+  };
+  setLocalComputerCuaBlockedApps: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["LocalCuaBlockedAppsUpdateRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated Computer Use blocked-apps snapshot. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalCuaBlockedAppsView"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+      /** @description Local Computer request timed out. */
+      504: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+    };
+  };
+  listLocalComputerCuaRunningApps: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Visible running applications without sensitive window titles. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalCuaRunningAppsView"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+      /** @description Local Computer request timed out. */
+      504: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+    };
+  };
   getLocalComputerDshExtensions: {
     parameters: {
       query?: never;
@@ -39934,6 +40268,36 @@ export interface operations {
       500: components["responses"]["InternalError"];
     };
   };
+  batchActivityGroupSummaries: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        roomId: components["parameters"]["RoomId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["ActivityGroupSummaryBatchRequest"];
+      };
+    };
+    responses: {
+      /** @description Cached summaries and pending segment keys. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ActivityGroupSummaryBatchResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      500: components["responses"]["InternalError"];
+    };
+  };
   listRoomRuntimePresentationRuns: {
     parameters: {
       query?: {
@@ -40151,6 +40515,59 @@ export interface operations {
         };
       };
       400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  patchVoiceSettings: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["UpdateVoiceSettingsRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated voice transcription settings. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["VoiceSettings"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  listVoiceVocabularyWikiSuggestions: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Bounded, deterministic, deduplicated vocabulary suggestions. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["VoiceVocabularyWikiSuggestionsResponse"];
+        };
+      };
       401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
     };

@@ -16,8 +16,21 @@ func TestActionPolicyTableInvariantsAndDefensiveCopy(t *testing.T) {
 	t.Parallel()
 
 	all := AllActionPolicies()
-	if len(all) != 230 {
-		t.Fatalf("expected 230 actions in policy table, got %d", len(all))
+	if len(all) != 235 {
+		t.Fatalf("expected 235 actions in policy table, got %d", len(all))
+	}
+	if policy, ok := LookupActionPolicy("whoami_capabilities"); !ok || policy.Tier != ActionTierA || !policy.ReadOnlySweepAllowed || !policy.TaskContextAllowed || policy.ExternalNonOwnerAllowed || !policy.GeneralAgentAllowed || policy.RequiresConfirmationCard || policy.Stage1SensitiveWrite {
+		t.Fatalf("unexpected whoami_capabilities policy: ok=%v policy=%+v", ok, policy)
+	}
+	for _, wave4Action := range []string{"confirmation_status_get", "events_stream"} {
+		if policy, ok := LookupActionPolicy(wave4Action); !ok || policy.Tier != ActionTierA || !policy.ReadOnlySweepAllowed || !policy.TaskContextAllowed || policy.ExternalNonOwnerAllowed || !policy.GeneralAgentAllowed || policy.RequiresConfirmationCard || policy.Stage1SensitiveWrite {
+			t.Fatalf("unexpected %s policy: ok=%v policy=%+v", wave4Action, ok, policy)
+		}
+	}
+	for _, wave6Action := range []string{"brief_today", "room_catchup"} {
+		if policy, ok := LookupActionPolicy(wave6Action); !ok || policy.Tier != ActionTierA || !policy.ReadOnlySweepAllowed || !policy.TaskContextAllowed || policy.ExternalNonOwnerAllowed || !policy.GeneralAgentAllowed || policy.RequiresConfirmationCard || policy.Stage1SensitiveWrite {
+			t.Fatalf("unexpected %s policy: ok=%v policy=%+v", wave6Action, ok, policy)
+		}
 	}
 	if policy, ok := LookupActionPolicy("run_local_ocr"); !ok || policy.Tier != ActionTierA || !policy.ReadOnlySweepAllowed || !policy.TaskContextAllowed || policy.ExternalNonOwnerAllowed || !policy.GeneralAgentAllowed || policy.Stage1SensitiveWrite {
 		t.Fatalf("unexpected run_local_ocr policy: ok=%v policy=%+v", ok, policy)

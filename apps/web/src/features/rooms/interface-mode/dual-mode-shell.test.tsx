@@ -368,9 +368,9 @@ describe("Everyday / Engineering Dual-Mode Shell (Phase 1A)", () => {
     expect(allItem).toHaveAttribute("aria-keyshortcuts", "1");
     expect(unreadItem).toHaveAttribute("aria-keyshortcuts", "2");
     expect(runningItem).toHaveAttribute("aria-keyshortcuts", "3");
-    expect(allItem).toHaveTextContent("1");
-    expect(unreadItem).toHaveTextContent("2");
-    expect(runningItem).toHaveTextContent("3");
+    expect(allItem.querySelector("kbd")).toBeNull();
+    expect(unreadItem.querySelector("kbd")).toBeNull();
+    expect(runningItem.querySelector("kbd")).toBeNull();
 
     fireEvent.keyDown(document, { key: "3" });
     expect(onChangeFilterMode).toHaveBeenCalledWith("running");

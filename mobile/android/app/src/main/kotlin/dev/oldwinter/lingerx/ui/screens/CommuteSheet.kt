@@ -27,6 +27,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -37,6 +38,7 @@ import dev.oldwinter.lingerx.core.CommuteSettings
 import dev.oldwinter.lingerx.core.CompanionSurfacesController
 import dev.oldwinter.lingerx.core.PinnedWidgetDto
 import dev.oldwinter.lingerx.core.RoomListItemDto
+import dev.oldwinter.lingerx.core.SpeechAudioFocusGuard
 import dev.oldwinter.lingerx.ui.components.TownCompactButton
 import dev.oldwinter.lingerx.ui.components.TownModalSheet
 import dev.oldwinter.lingerx.ui.components.TownTextField
@@ -210,13 +212,23 @@ private class SpeechSource(private val bytes: ByteArray) : MediaDataSource() {
 
 @Composable
 private fun CommutePlayback(controller: CompanionSurfacesController, card: PinnedWidgetDto, data: CommuteOutline) {
+    val context = LocalContext.current
+    val focusGuard = remember(context) { SpeechAudioFocusGuard(context) }
     val scope = rememberCoroutineScope()
     var player by remember { mutableStateOf<MediaPlayer?>(null) }
     var busy by remember { mutableStateOf(false) }
     var playing by remember { mutableStateOf(false) }
     var failed by remember { mutableStateOf(false) }
-    DisposableEffect(Unit) {
-        onDispose { player?.release(); player = null }
+    fun pauseForFocusOrNoisy() {
+        runCatching { player?.pause() }
+        playing = false
+    }
+    DisposableEffect(focusGuard) {
+        onDispose {
+            focusGuard.abandon()
+            player?.release()
+            player = null
+        }
     }
     fun request(index: Int, resume: Boolean = false) {
         if (busy) return
@@ -227,28 +239,43 @@ private fun CommutePlayback(controller: CompanionSurfacesController, card: Pinne
             try {
                 checkNotNull(response)
                 if (resume) {
-                    checkNotNull(player).start()
+                    if (focusGuard.request { pauseForFocusOrNoisy() }) {
+                        checkNotNull(player).start()
+                        playing = true
+                    }
                     busy = false
-                    playing = true
                 } else {
                     val source = SpeechSource(Base64.decode(checkNotNull(response.audio), Base64.DEFAULT))
                     val mp = MediaPlayer()
                     player = mp
+                    mp.setAudioAttributes(focusGuard.audioAttributes)
                     mp.setDataSource(source)
                     mp.setOnPreparedListener {
-                        if (player === it) { it.start(); playing = true; busy = false }
+                        if (player === it) {
+                            if (focusGuard.request { pauseForFocusOrNoisy() }) {
+                                it.start()
+                                playing = true
+                            }
+                            busy = false
+                        }
                     }
                     mp.setOnErrorListener { _, _, _ ->
+                        focusGuard.abandon()
                         mp.release(); player = null; busy = false; playing = false; failed = true
                         true
                     }
                     mp.setOnCompletionListener {
                         mp.release(); player = null; playing = false
-                        if (index + 1 < data.outline.size) request(index + 1)
+                        if (index + 1 < data.outline.size) {
+                            request(index + 1)
+                        } else {
+                            focusGuard.abandon()
+                        }
                     }
                     mp.prepareAsync()
                 }
             } catch (_: Exception) {
+                focusGuard.abandon()
                 player?.release(); player = null; busy = false; playing = false; failed = true
             }
         }
@@ -263,8 +290,13 @@ private fun CommutePlayback(controller: CompanionSurfacesController, card: Pinne
         }),
         primary = true, enabled = !busy, loading = busy,
         onClick = {
-            if (playing) { player?.pause(); playing = false }
-            else request(0, resume = player != null)
+            if (playing) {
+                player?.pause()
+                playing = false
+                focusGuard.abandon()
+            } else {
+                request(0, resume = player != null)
+            }
         },
     )
 }

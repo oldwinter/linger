@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"mime"
 	"net"
@@ -699,45 +700,37 @@ func (s *Service) handleAudioTranscriptions(w http.ResponseWriter, r *http.Reque
 			s.recordRequestMetric(started, "audio_transcription", model.ID, boundary, gErr.Status, ttftMs, 0, 0, reqBytes, cw.written, "failed")
 			return
 		}
-		writeProtocolError(cw, protoOpenAIChat, http.StatusBadGateway, "api_error", "transcription_failed", transErr.Error())
+		slog.Warn("unified_gateway.audio_transcription_failed", "model", model.ID, "error", transErr)
+		writeProtocolError(cw, protoOpenAIChat, http.StatusBadGateway, "api_error", "transcription_failed", "Local speech transcription failed.")
+		s.recordRequestMetric(started, "audio_transcription", model.ID, boundary, http.StatusBadGateway, ttftMs, 0, 0, reqBytes, cw.written, "failed")
+		return
+	}
+
+	if valErr := validateSpeechTranscribeOutput(out); valErr != nil {
+		writeProtocolError(cw, protoOpenAIChat, http.StatusBadGateway, "api_error", "invalid_transcription_response", valErr.Error())
 		s.recordRequestMetric(started, "audio_transcription", model.ID, boundary, http.StatusBadGateway, ttftMs, 0, 0, reqBytes, cw.written, "failed")
 		return
 	}
 
 	var writeErr error
-	switch responseFormat {
-	case "text":
+	if responseFormat == "text" {
 		cw.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		cw.WriteHeader(http.StatusOK)
 		_, writeErr = cw.WriteString(out.Text)
-	case "verbose_json":
+	} else {
+		var payload any = map[string]any{"text": out.Text}
+		if responseFormat == "verbose_json" {
+			payload = buildVerboseTranscriptionPayload(out)
+		}
+		encoded, encErr := marshalJSONResponse(payload)
+		if encErr != nil {
+			writeProtocolError(cw, protoOpenAIChat, http.StatusInternalServerError, "api_error", "encode_failed", "Failed to encode transcription response.")
+			s.recordRequestMetric(started, "audio_transcription", model.ID, boundary, http.StatusInternalServerError, ttftMs, 0, 0, reqBytes, cw.written, "failed")
+			return
+		}
 		cw.Header().Set("Content-Type", "application/json")
 		cw.WriteHeader(http.StatusOK)
-		segments := make([]map[string]any, 0, len(out.Segments))
-		for idx, seg := range out.Segments {
-			segments = append(segments, map[string]any{
-				"id":    idx,
-				"start": seg.Start,
-				"end":   seg.End,
-				"text":  seg.Text,
-			})
-		}
-		payload := map[string]any{
-			"task":     "transcribe",
-			"language": out.Language,
-			"text":     out.Text,
-			"segments": segments,
-		}
-		if out.Duration != nil {
-			payload["duration"] = *out.Duration
-		}
-		writeErr = json.NewEncoder(cw).Encode(payload)
-	default:
-		cw.Header().Set("Content-Type", "application/json")
-		cw.WriteHeader(http.StatusOK)
-		writeErr = json.NewEncoder(cw).Encode(map[string]any{
-			"text": out.Text,
-		})
+		_, writeErr = cw.Write(encoded)
 	}
 	status := http.StatusOK
 	state := "complete"

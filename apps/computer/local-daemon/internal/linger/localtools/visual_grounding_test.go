@@ -41,6 +41,7 @@ func solidBoardPNG(t *testing.T, w, h int, paint func(img *image.RGBA)) []byte {
 }
 
 func TestOptimalScreenshotScalingPreservesAspectAndKeepsFullResSource(t *testing.T) {
+	t.Parallel()
 	// 1. Standard <=1280px capture stays unscaled and preserves original PNG when smaller.
 	rawSmall := solidBoardPNG(t, 800, 600, nil)
 	partSmall, _ := json.Marshal(map[string]string{
@@ -185,6 +186,7 @@ func TestOptimalScreenshotScalingPreservesAspectAndKeepsFullResSource(t *testing
 }
 
 func TestVisualTransformZoomCropClampingRulersAndSOMAccuracy(t *testing.T) {
+	t.Parallel()
 	// Construct a 1280x720 viewport with a 360x360 6x6 canvas grid at (20, 120)
 	// and a bright red target square in cell (row=2, col=3) -> logical x=[200..260], y=[240..300], center (230, 270).
 	raw := solidBoardPNG(t, 1280, 720, func(img *image.RGBA) {
@@ -346,6 +348,7 @@ func syntheticOversizedPNGHeader(width, height uint32) []byte {
 }
 
 func TestVisualDecodePixelBudgetRejectsOversizedHeaders(t *testing.T) {
+	t.Parallel()
 	hugeHeader := syntheticOversizedPNGHeader(4096, 16384)
 	if _, _, err := decodeImageBounded(hugeHeader); err == nil || !strings.Contains(err.Error(), "decode pixel budget") {
 		t.Fatalf("decodeImageBounded did not reject 4096x16384 header: err=%v", err)
@@ -384,6 +387,7 @@ func noisyRGBAImage(w, h int) *image.RGBA {
 }
 
 func TestAnnotatedImageStrictlyEnforces200KiBCap(t *testing.T) {
+	t.Parallel()
 	for _, dims := range [][2]int{{900, 600}, {1280, 1280}} {
 		noisy := noisyRGBAImage(dims[0], dims[1])
 		mime, b64, outW, outH, err := encodeAnnotatedImage(noisy)
@@ -425,6 +429,7 @@ func TestAnnotatedImageStrictlyEnforces200KiBCap(t *testing.T) {
 }
 
 func TestVisualElementUpscaleTinyGridClearCenterAndSurfaceLegends(t *testing.T) {
+	t.Parallel()
 	// 1. Small 24x24 browser element zoom upscales 4x to 96x96.
 	tinyElem := solidBoardPNG(t, 24, 24, func(img *image.RGBA) {
 		for y := 8; y < 16; y++ {

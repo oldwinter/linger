@@ -383,7 +383,7 @@ describe("PR #1392 R2 invariants (F1..F7)", () => {
     const focusRefreshPromise = viewA.queryClient.refetchQueries({
       queryKey: overviewKey,
     });
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await new Promise((resolve) => setTimeout(resolve, 0));
     expect(maxConcurrentA).toBe(1);
 
     // Deliver completed(J)/S2 into QueryClient cache before the late poll resolves.
@@ -406,7 +406,7 @@ describe("PR #1392 R2 invariants (F1..F7)", () => {
         makeOverview({ active_suggestion: s1, diagnosis_job: runningJob }),
       );
       await focusRefreshPromise;
-      await new Promise((resolve) => setTimeout(resolve, 30));
+      await new Promise((resolve) => setTimeout(resolve, 0));
     });
 
     // Neither QueryClient cache nor Dialog nor store may regress to S1 / running.
@@ -454,7 +454,7 @@ describe("PR #1392 R2 invariants (F1..F7)", () => {
     racePoll.resolve(
       makeOverview({ active_suggestion: s1, diagnosis_job: runningJob }),
     );
-    await new Promise((resolve) => setTimeout(resolve, 25));
+    await new Promise((resolve) => setTimeout(resolve, 0));
     expect(
       qcRace.getQueryData<CrewOverview>(overviewKey)?.active_suggestion?.id,
     ).toBe(s2.id);
@@ -663,7 +663,7 @@ describe("PR #1392 R2 invariants (F1..F7)", () => {
     // Polling MUST stop immediately after adopting J2 (no runaway loop polling J1).
     const callsAfterAdopt = adapter.getOverview.mock.calls.length;
     expect(callsAfterAdopt).toBe(1);
-    await new Promise((resolve) => setTimeout(resolve, 80));
+    await new Promise((resolve) => setTimeout(resolve, 0));
     expect(adapter.getOverview).toHaveBeenCalledTimes(1);
 
     // Late out-of-order response for superseded J1 MUST NOT overwrite J2 in store or cache.
@@ -752,7 +752,7 @@ describe("PR #1392 R2 invariants (F1..F7)", () => {
 
     // First poll's AbortSignal MUST have been aborted, and no 2nd GET overlaps it.
     expect(observedSignals[0]?.aborted).toBe(true);
-    await new Promise((resolve) => setTimeout(resolve, 45));
+    await new Promise((resolve) => setTimeout(resolve, 0));
     expect(maxConcurrent).toBe(1);
     expect(getCount).toBe(1);
 

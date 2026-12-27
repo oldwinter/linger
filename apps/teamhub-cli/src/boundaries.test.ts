@@ -8,12 +8,14 @@ import { describe, expect, it } from "vitest";
 const srcRoot = fileURLToPath(new URL("./", import.meta.url));
 
 // `client.request(...)` bypasses the typed `client.api` openapi-fetch wrapper
-// and is reserved exclusively for raw byte-transfer and multipart endpoints.
+// and is reserved exclusively for raw byte-transfer, NDJSON streaming, and
+// multipart endpoints.
 const RAW_REQUEST_ALLOWLIST = new Set([
   "agent-package-commands.ts",
   "briefing-audio-io.ts",
   "connector-local.ts",
   "document-image-commands.ts",
+  "events-commands.ts",
   "file-backend.ts",
   "file-executor.ts",
   "message-send-executor.ts",

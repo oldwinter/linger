@@ -75,6 +75,7 @@ func (m ModelInvoker) piSessionInvoke(
 		ManagedMCPExtension: m.PiMCPExtension,
 		ConfigDigest:        configDigest,
 		LocalEngine:         request.LocalEngine,
+		OMLXController:      request.OMLXController,
 	}, native.PiModelCall{
 		Session:                   request.SessionKey,
 		ExpectedSessionInstanceID: request.ExpectedSessionInstanceID,

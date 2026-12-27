@@ -151,6 +151,11 @@ func (c *cuaSession) canUseMacAXFallback(ctx context.Context, pid int) bool {
 	if runtime.GOOS != "darwin" || pid <= 0 {
 		return false
 	}
+	if c.op != nil {
+		if store := c.op.blockedAppsStore(); store != nil && store.IsFailClosed() {
+			return false
+		}
+	}
 	if macAXFallbackAllowed(ctx, pid) {
 		return true
 	}
@@ -158,8 +163,15 @@ func (c *cuaSession) canUseMacAXFallback(ctx context.Context, pid int) bool {
 	if err != nil || strings.TrimSpace(lstart) == "" {
 		return false
 	}
-	bundleID, _, ok := pidAppIdentity(ctx, pid)
+	bundleID, appName, ok := pidAppIdentity(ctx, pid)
 	if !ok || strings.TrimSpace(bundleID) == "" || permission.IsProtectedMacApp(bundleID) {
+		return false
+	}
+	if c.op != nil && c.op.isBlockedAppIdentity(permission.CuaAppIdentity{
+		BundleID:    bundleID,
+		AppName:     appName,
+		ProcessName: appName,
+	}) {
 		return false
 	}
 	if c.op != nil && c.op.spec.ReviewsPermissions() {
@@ -861,6 +873,11 @@ func (c *cuaSession) call(ctx context.Context, name string, args json.RawMessage
 			}
 		}
 	}
+	if c.op != nil {
+		if blockErr := c.op.checkBlockedComputerCall(ctx, name, args); blockErr != nil {
+			return nil, blockErr
+		}
+	}
 	ctx, release, err := c.op.manager.holdLane(ctx, desktopLane)
 	if err != nil {
 		return nil, err
@@ -1434,6 +1451,11 @@ func (c *cuaSession) call(ctx context.Context, name string, args json.RawMessage
 		result, activatedForeground, extraFocusMs, err = c.sendInputDetailed(callCtx, name, arguments, appKeys, agentChrome)
 		if endSelfInject != nil {
 			endSelfInject()
+		}
+		if err == nil && c.op != nil && c.targetOS() == "windows" && (name == "get_desktop_state" || name == "screenshot" || resultContainsImage(result)) {
+			if blockErr := c.op.recheckWindowsPostCaptureBlocked(ctx, name, arguments); blockErr != nil {
+				return nil, blockErr
+			}
 		}
 	}
 	focusMs += extraFocusMs
@@ -3446,6 +3468,9 @@ func (c *cuaSession) finishInput(ctx context.Context, name string, arguments map
 				}
 			}
 		}
+		if c.op != nil {
+			result = c.op.redactBlockedListWindows(ctx, "darwin", result)
+		}
 		targetPID := singleListedPID(result, arguments)
 		if targetPID > 0 {
 			panelsAttemptedPID = targetPID
@@ -3459,6 +3484,9 @@ func (c *cuaSession) finishInput(ctx context.Context, name string, arguments map
 			if panels, panelErr := allFloatingPanels(ctx); panelErr == nil && len(panels) > 0 {
 				result = appendMacFloatingPanels(result, 0, panels)
 			}
+		}
+		if c.op != nil {
+			result = c.op.redactBlockedListWindows(ctx, "darwin", result)
 		}
 		// Record ordinary windows before filterMacListWindows omits minimized
 		// or hidden documents so restoring one later never false-positives
@@ -3829,6 +3857,9 @@ func (c *cuaSession) trackActiveWindow(ctx context.Context, arguments map[string
 	}
 	bundleID, appName, _ := pidAppIdentity(ctx, pid)
 	if c.op != nil && c.op.manager != nil {
+		if c.op.manager.isWindowIdentityBlocked(ctx, pid, bundleID, appName, windowID) {
+			return
+		}
 		c.op.manager.recordComputerUseWindow(c.op, pid, bundleID, appName, windowID)
 	}
 	if c.windowShare != nil {

@@ -11,9 +11,12 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/oldwinter/lingerx-companion-cloud/internal/auth"
 	"github.com/oldwinter/lingerx-companion-cloud/internal/config"
@@ -50,11 +53,13 @@ func setupGardenTestEnv(t *testing.T, mode string) (*Service, *auth.Service, *st
 	cfg := config.DefaultConfig()
 	cfg.Mode = mode
 	authSvc := auth.NewService(db, cfg)
+	authSvc.SetScryptCostForTest(128)
 	gardenSvc := NewService(db, blobs, cfg, fakeTXTResolver{records: map[string][]string{}})
 	return gardenSvc, authSvc, db
 }
 
 func TestGardenPublishPathTraversalCSPDNSTXTCustomDomainAndUnpublish(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	gardenSvc, authSvc, db := setupGardenTestEnv(t, config.ModeCloud)
 
@@ -223,6 +228,7 @@ func TestGardenPublishPathTraversalCSPDNSTXTCustomDomainAndUnpublish(t *testing.
 }
 
 func TestGardenZipBundlePublishOverHTTP(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	gardenSvc, authSvc, _ := setupGardenTestEnv(t, config.ModeSelfHosted)
 
@@ -274,22 +280,36 @@ func TestGardenZipBundlePublishOverHTTP(t *testing.T) {
 }
 
 func TestGardenUnverifiedDomainSquattingBlocked(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	gardenSvc, authSvc, db := setupGardenTestEnv(t, config.ModeCloud)
 
-	ownerA, err := authSvc.Register(ctx, auth.RegisterRequest{
-		Email:    "owner-a@example.com",
-		Password: "strong-password-123",
-	})
-	if err != nil {
-		t.Fatalf("register A: %v", err)
+	var (
+		ownerA, squatterB *auth.AuthResponse
+		errA, errB        error
+		regWG             sync.WaitGroup
+	)
+	regWG.Add(2)
+	go func() {
+		defer regWG.Done()
+		ownerA, errA = authSvc.Register(ctx, auth.RegisterRequest{
+			Email:    "owner-a@example.com",
+			Password: "strong-password-123",
+		})
+	}()
+	go func() {
+		defer regWG.Done()
+		squatterB, errB = authSvc.Register(ctx, auth.RegisterRequest{
+			Email:    "squatter-b@example.com",
+			Password: "strong-password-123",
+		})
+	}()
+	regWG.Wait()
+	if errA != nil {
+		t.Fatalf("register A: %v", errA)
 	}
-	squatterB, err := authSvc.Register(ctx, auth.RegisterRequest{
-		Email:    "squatter-b@example.com",
-		Password: "strong-password-123",
-	})
-	if err != nil {
-		t.Fatalf("register B: %v", err)
+	if errB != nil {
+		t.Fatalf("register B: %v", errB)
 	}
 	for _, uid := range []string{ownerA.User.ID, squatterB.User.ID} {
 		if _, err := db.Exec(ctx, `UPDATE users SET plan = ? WHERE id = ?`, config.PlanCompanionPro, uid); err != nil {
@@ -337,6 +357,7 @@ func TestGardenUnverifiedDomainSquattingBlocked(t *testing.T) {
 }
 
 func TestGardenHistoricalReleasesCountedAgainstStorageQuota(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	db, err := storage.Open(ctx, "sqlite://:memory:")
 	if err != nil {
@@ -396,6 +417,7 @@ func TestGardenHistoricalReleasesCountedAgainstStorageQuota(t *testing.T) {
 }
 
 func TestGardenContentTypeSpoofingBlockedAndAllowlisted(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	gardenSvc, authSvc, db := setupGardenTestEnv(t, config.ModeSelfHosted)
 
@@ -495,4 +517,241 @@ func TestGardenContentTypeSpoofingBlockedAndAllowlisted(t *testing.T) {
 	if got := respTampered.Header.Get("Content-Type"); got != "text/plain; charset=utf-8" {
 		t.Fatalf("serve-time defense-in-depth failed: got Content-Type=%q, want text/plain; charset=utf-8", got)
 	}
+}
+
+type hookedBlobStore struct {
+	storage.BlobStore
+	mu       sync.Mutex
+	onPut    func(key string)
+	onDelete func(context.Context)
+}
+
+func (h *hookedBlobStore) Put(ctx context.Context, key string, data []byte) error {
+	if err := h.BlobStore.Put(ctx, key, data); err != nil {
+		return err
+	}
+	h.mu.Lock()
+	cb := h.onPut
+	h.mu.Unlock()
+	if cb != nil {
+		cb(key)
+	}
+	return nil
+}
+
+func (h *hookedBlobStore) Delete(ctx context.Context, key string) error {
+	if h.onDelete != nil {
+		h.onDelete(ctx)
+	}
+	return h.BlobStore.Delete(ctx, key)
+}
+
+func TestGardenPublishCleanupSurvivesCancellation(t *testing.T) {
+	for _, phase := range []string{"rollback", "post-commit"} {
+		t.Run(phase, func(t *testing.T) {
+			svc, authSvc, _ := setupGardenTestEnv(t, config.ModeCloud)
+			reg, err := authSvc.Register(t.Context(), auth.RegisterRequest{
+				Email: "cleanup@example.com", Password: "strong-password-123",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			publish := func(ctx context.Context) error {
+				_, err := svc.Publish(ctx, reg.User.ID, config.PlanCompanionPro, "site-a", PublishRequest{
+					Version: "v1",
+					Files:   []PublishFile{{Path: "index.html", ContentBase64: base64.StdEncoding.EncodeToString([]byte("home"))}},
+				})
+				return err
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var firstKey string
+			svc.blobs = &hookedBlobStore{
+				BlobStore: svc.blobs,
+				onPut: func(key string) {
+					if firstKey == "" {
+						firstKey = key
+					}
+					if phase == "rollback" {
+						cancel()
+					}
+				},
+				onDelete: func(cleanup context.Context) {
+					// A disconnect during deletion must not interrupt a committed replacement.
+					cancel()
+					if deadline, ok := cleanup.Deadline(); !ok || time.Until(deadline) > 10*time.Second || cleanup.Err() != nil {
+						t.Errorf("expected active bounded cleanup, deadline %v, error %v", deadline, cleanup.Err())
+					}
+				},
+			}
+			if phase == "post-commit" {
+				if err := publish(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := publish(ctx); !errors.Is(err, context.Canceled) {
+				t.Fatalf("expected canceled publish request, got %v", err)
+			}
+			if exists, err := svc.blobs.Exists(t.Context(), firstKey); err != nil || exists {
+				t.Fatalf("obsolete blob after cancellation: exists=%t, err=%v", exists, err)
+			}
+		})
+	}
+}
+
+func TestGardenFailedRepublishPreservesLiveActiveRelease(t *testing.T) {
+	ctx := context.Background()
+	db, err := storage.Open(ctx, "sqlite://:memory:")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer db.Close()
+	if err := db.Migrate(ctx); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	innerBlobs, err := storage.NewLocalBlobStore(filepath.Join(t.TempDir(), "blobs"))
+	if err != nil {
+		t.Fatalf("blobs: %v", err)
+	}
+	hooked := &hookedBlobStore{BlobStore: innerBlobs}
+
+	cfg := config.DefaultConfig()
+	cfg.Mode = config.ModeCloud
+	q := cfg.Quotas[config.PlanCompanionPro]
+	q.StorageQuotaBytes = 120
+	cfg.Quotas[config.PlanCompanionPro] = q
+
+	authSvc := auth.NewService(db, cfg)
+	gardenSvc := NewService(db, hooked, cfg, nil)
+	reg, err := authSvc.Register(ctx, auth.RegisterRequest{
+		Email:    "republish-safe@example.com",
+		Password: "strong-password-123",
+	})
+	if err != nil {
+		t.Fatalf("register: %v", err)
+	}
+
+	liveHTML := "<h1>Live Production Site V1</h1>"
+	if _, err := gardenSvc.Publish(ctx, reg.User.ID, config.PlanCompanionPro, "site-a", PublishRequest{
+		Version: "v1",
+		Files: []PublishFile{
+			{Path: "index.html", ContentBase64: base64.StdEncoding.EncodeToString([]byte(liveHTML))},
+		},
+	}); err != nil {
+		t.Fatalf("initial publish site-a v1: %v", err)
+	}
+
+	// Simulate a concurrent publish to site-b consuming quota between site-a's blob Put and WithTx.
+	var siteBErr error
+	hooked.mu.Lock()
+	hooked.onPut = func(_ string) {
+		hooked.mu.Lock()
+		hooked.onPut = nil
+		hooked.mu.Unlock()
+		_, siteBErr = gardenSvc.Publish(ctx, reg.User.ID, config.PlanCompanionPro, "site-b", PublishRequest{
+			Version: "v1",
+			Files: []PublishFile{
+				{Path: "index.html", ContentBase64: base64.StdEncoding.EncodeToString(bytes.Repeat([]byte("B"), 80))},
+			},
+		})
+	}
+	hooked.mu.Unlock()
+
+	_, republishErr := gardenSvc.Publish(ctx, reg.User.ID, config.PlanCompanionPro, "site-a", PublishRequest{
+		Version: "v1",
+		Files: []PublishFile{
+			{Path: "index.html", ContentBase64: base64.StdEncoding.EncodeToString(bytes.Repeat([]byte("A"), 60))},
+		},
+	})
+	if siteBErr != nil {
+		t.Fatalf("concurrent publish site-b failed unexpectedly: %v", siteBErr)
+	}
+	if !errors.Is(republishErr, ErrStorageQuotaExceeded) {
+		t.Fatalf("expected ErrStorageQuotaExceeded on site-a republish, got %v", republishErr)
+	}
+
+	mux := http.NewServeMux()
+	gardenSvc.RegisterRoutes(mux, authSvc)
+	srv := httptest.NewServer(gardenSvc.WrapCustomDomain(mux))
+	defer srv.Close()
+
+	resp, err := http.Get(srv.URL + "/g/site-a/")
+	if err != nil {
+		t.Fatalf("GET /g/site-a/: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(body) != liveHTML {
+		t.Fatalf("failed republish destroyed live active release: status=%d body=%q, want 200 %q", resp.StatusCode, string(body), liveHTML)
+	}
+}
+
+func TestUnpackZipBundleRejectsSymlinksAndCapsFileCount(t *testing.T) {
+	t.Run("rejects symlink entry", func(t *testing.T) {
+		var buf bytes.Buffer
+		zw := zip.NewWriter(&buf)
+		fh := &zip.FileHeader{
+			Name:   "leak.txt",
+			Method: zip.Deflate,
+		}
+		fh.SetMode(os.ModeSymlink | 0o777)
+		w, err := zw.CreateHeader(fh)
+		if err != nil {
+			t.Fatalf("create symlink entry: %v", err)
+		}
+		_, _ = w.Write([]byte("/etc/passwd"))
+		if err := zw.Close(); err != nil {
+			t.Fatalf("close zip: %v", err)
+		}
+
+		files, err := unpackZipBundle(buf.Bytes(), 1024*1024)
+		if !errors.Is(err, ErrInvalidAssetPath) {
+			t.Fatalf("expected ErrInvalidAssetPath for symlink zip entry, got files=%d err=%v", len(files), err)
+		}
+	})
+
+	t.Run("caps zero-byte file count", func(t *testing.T) {
+		var buf bytes.Buffer
+		zw := zip.NewWriter(&buf)
+		for i := 0; i < 5000; i++ {
+			w, err := zw.Create(fmt.Sprintf("empty-%04d.txt", i))
+			if err != nil {
+				t.Fatalf("create entry %d: %v", i, err)
+			}
+			_ = w
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatalf("close zip: %v", err)
+		}
+
+		files, err := unpackZipBundle(buf.Bytes(), 64*1024*1024)
+		if !errors.Is(err, ErrTooManyFiles) {
+			t.Fatalf("expected ErrTooManyFiles for 5000 zero-byte files, got files=%d err=%v", len(files), err)
+		}
+	})
+
+	t.Run("rejects JSON Publish exceeding MaxGardenFiles", func(t *testing.T) {
+		ctx := context.Background()
+		gardenSvc, authSvc, _ := setupGardenTestEnv(t, config.ModeSelfHosted)
+		reg, err := authSvc.Register(ctx, auth.RegisterRequest{
+			Email:    "many-files@example.com",
+			Password: "strong-password-123",
+		})
+		if err != nil {
+			t.Fatalf("register: %v", err)
+		}
+		files := make([]PublishFile, MaxGardenFiles+1)
+		for i := range files {
+			files[i] = PublishFile{
+				Path:          fmt.Sprintf("f-%04d.txt", i),
+				ContentBase64: "",
+			}
+		}
+		if _, err := gardenSvc.Publish(ctx, reg.User.ID, config.PlanSelfHosted, "too-many", PublishRequest{
+			Version: "v1",
+			Files:   files,
+		}); !errors.Is(err, ErrTooManyFiles) {
+			t.Fatalf("expected ErrTooManyFiles from Publish, got %v", err)
+		}
+	})
 }

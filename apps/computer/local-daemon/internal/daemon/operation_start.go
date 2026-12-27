@@ -229,6 +229,10 @@ func (d *Daemon) handleOperationStart(ctx context.Context, stream transport.Stre
 		}
 	}
 	spec.Communication = preparedCLI.Communication
+	// Record the token-exchange result per Room. A grant-bearing run proves
+	// server support, while a grant-absent Room must not inherit another
+	// context's shaping decision.
+	d.observeRunCommunicationGrant(command.ExecutionContextKey, spec.Communication != nil)
 	acceptedAppendStartedAt := time.Now()
 	accepted, err := d.ledger.Append(ctx, identity, operationAcceptedEvent(command))
 	acceptedAppendMs := time.Since(acceptedAppendStartedAt).Milliseconds()

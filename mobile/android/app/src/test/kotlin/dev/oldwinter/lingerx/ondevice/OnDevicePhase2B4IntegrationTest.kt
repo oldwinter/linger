@@ -11,6 +11,7 @@ import dev.oldwinter.lingerx.ondevice.nativebridge.NativeLibraryLoadResult
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -30,6 +31,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 class OnDevicePhase2B4IntegrationTest {
 
@@ -77,7 +79,9 @@ class OnDevicePhase2B4IntegrationTest {
         return file
     }
 
-    private class FakeV2NativeBridge : LingerInferNativeBridge {
+    private open class FakeV2NativeBridge(
+        private val reportedAbiVersion: Int = LingerInferNative.EXPECTED_ABI_VERSION,
+    ) : LingerInferNativeBridge {
         var lastModel: String = ""
         var lastMmproj: String? = null
         var lastEngramPle: String? = null
@@ -114,7 +118,7 @@ class OnDevicePhase2B4IntegrationTest {
         override fun ensureAvailable(): NativeLibraryLoadResult =
             NativeLibraryLoadResult(loaded = true, apiSupported = true)
 
-        override fun abiVersion(): Int = LingerInferNative.EXPECTED_ABI_VERSION
+        override fun abiVersion(): Int = reportedAbiVersion
         override fun engineVersion(): String = INFER_PACK_BASE_PINNED_ENGINE_VERSION
         override fun probeHardware(blacklistPath: String?): String =
             """{"cpu_isa":"sme2 i8mm asimddp bf16","vulkan_device":"Immortalis-G925","vulkan_available":1,"vulkan_blacklisted":0,"recommended_cpu_threads":6}"""
@@ -214,77 +218,84 @@ class OnDevicePhase2B4IntegrationTest {
     }
 
     @Test
-    fun `v0_2_0 infer pack pin locks exact release URL, size, ABI v2, and SHA-256`() {
-        assertEquals("0.2.0", INFER_PACK_BASE_PINNED_ENGINE_VERSION)
+    fun `v0_3_0 infer pack pin locks exact release URL, size, ABI v3, and SHA-256`() {
+        assertEquals("0.3.0", INFER_PACK_BASE_PINNED_ENGINE_VERSION)
         assertEquals(
-            "https://github.com/oldwinter/linger-infer-android/releases/download/v0.2.0/linger-infer-android-0.2.0-arm64-v8a.tar.gz",
+            "https://github.com/oldwinter/linger-infer-android/releases/download/v0.3.0/linger-infer-android-0.3.0-arm64-v8a.tar.gz",
             INFER_PACK_BASE_PINNED_UPSTREAM_ARCHIVE_URL,
         )
         assertEquals(
-            "b024bd7b28e134c764518b9eaac5b632c1cba1657cef8c140280f62bee53576e",
+            "9c791807fa4018ce7237871467650d55e2bab86b27d9a7a6c4bf4bca830b0c5a",
             INFER_PACK_BASE_PINNED_UPSTREAM_ARCHIVE_SHA256,
         )
-        assertEquals(69_128_726L, NativePackSpec.INFER_PACK_BASE_ARM64.estimatedBytes)
-        assertEquals(2, LingerInferNative.EXPECTED_ABI_VERSION)
+        assertEquals(65_194_896L, NativePackSpec.INFER_PACK_BASE_ARM64.estimatedBytes)
+        assertEquals(3, LingerInferNative.EXPECTED_ABI_VERSION)
         assertEquals(1, LingerInferNative.MIN_SUPPORTED_ABI_VERSION)
     }
 
     @Test
-    fun `GgufEngramHeaderGuard mirrors v0_2_0 engram_store ggml_type allowlist and blocks IQ4_NL crash`() = runBlocking {
+    fun `GgufEngramHeaderGuard enforces ABI v2 rejection and ABI v3 activation for IQ4_NL`() = runBlocking {
         val dir = Files.createTempDirectory("linger-b4-engram-guard").toFile()
         try {
-            // Supported v0.2.0 Engram types: F32(0), F16(1), Q4_0(2), Q8_0(8), BF16(30).
+            // Supported Engram types on both ABI v2 and ABI v3: F32(0), F16(1), Q4_0(2), Q8_0(8), BF16(30).
             for (t in listOf(0, 1, 2, 8, 30)) {
                 val f = writeSyntheticGguf(File(dir, "engram_t$t.gguf"), "per_layer_token_embd.weight", t)
-                val res = GgufEngramHeaderGuard.inspect(f)
-                assertTrue("ggml_type=$t must be supported", res.supported)
-                assertEquals(t, res.ggmlType)
-                assertEquals("per_layer_token_embd.weight", res.tensorName)
+                val resV2 = GgufEngramHeaderGuard.inspect(f, engineAbiVersion = LingerInferNative.ABI_VERSION_V2)
+                assertTrue("ggml_type=$t must be supported on ABI v2", resV2.supported)
+                assertEquals(t, resV2.ggmlType)
+                assertEquals("per_layer_token_embd.weight", resV2.tensorName)
+                val resV3 = GgufEngramHeaderGuard.inspect(f, engineAbiVersion = LingerInferNative.ABI_VERSION_V3)
+                assertTrue("ggml_type=$t must be supported on ABI v3", resV3.supported)
             }
 
-            // Unsupported types: IQ4_NL(20) and Q5_1(7) MUST be rejected before touching native loadModelV2!
+            // IQ4_NL(20): rejected on ABI v2 (v0.2.0 fallback), allowed on ABI v3 (v0.3.0 native Engram).
             val iq4nl = writeSyntheticGguf(File(dir, "engram_iq4nl.gguf"), "per_layer_token_embd.weight", 20)
-            val iq4Res = GgufEngramHeaderGuard.inspect(iq4nl)
-            assertFalse("IQ4_NL (ggml_type=20) must be rejected for v0.2.0 engram_ple_path", iq4Res.supported)
-            assertEquals(20, iq4Res.ggmlType)
+            val iq4ResV2 = GgufEngramHeaderGuard.inspect(iq4nl, engineAbiVersion = LingerInferNative.ABI_VERSION_V2)
+            assertFalse("IQ4_NL (ggml_type=20) must be rejected for ABI v2 engram_ple_path", iq4ResV2.supported)
+            assertEquals(20, iq4ResV2.ggmlType)
+            val iq4ResV3 = GgufEngramHeaderGuard.inspect(iq4nl, engineAbiVersion = LingerInferNative.ABI_VERSION_V3)
+            assertTrue("IQ4_NL (ggml_type=20) must be allowed for ABI v3 engram_ple_path", iq4ResV3.supported)
+            assertEquals(20, iq4ResV3.ggmlType)
 
+            // Unknown / unsupported types (e.g. Q5_1=7) remain rejected on both ABI v2 and ABI v3.
             val q51 = writeSyntheticGguf(File(dir, "engram_q51.gguf"), "per_layer_token_embd.weight", 7)
-            assertFalse("Q5_1 (ggml_type=7) must be rejected", GgufEngramHeaderGuard.inspect(q51).supported)
+            assertFalse("Q5_1 (ggml_type=7) must be rejected on ABI v2", GgufEngramHeaderGuard.inspect(q51, LingerInferNative.ABI_VERSION_V2).supported)
+            assertFalse("Q5_1 (ggml_type=7) must be rejected on ABI v3", GgufEngramHeaderGuard.inspect(q51, LingerInferNative.ABI_VERSION_V3).supported)
 
-            // Standalone LENGRAM1 v1 with Q4_0 passes; unsupported type or version fails.
+            // Standalone LENGRAM1 v1 with Q4_0 passes; IQ4_NL passes on v3 and fails on v2.
             val lengramOk = writeSyntheticLengram1(File(dir, "engram.legm"), version = 1, ggmlType = 2)
-            assertTrue(GgufEngramHeaderGuard.inspect(lengramOk).supported)
-            val lengramBadType = writeSyntheticLengram1(File(dir, "engram_bad.legm"), version = 1, ggmlType = 20)
-            assertFalse(GgufEngramHeaderGuard.inspect(lengramBadType).supported)
+            assertTrue(GgufEngramHeaderGuard.inspect(lengramOk, LingerInferNative.ABI_VERSION_V2).supported)
+            val lengramIq4 = writeSyntheticLengram1(File(dir, "engram_iq4.legm"), version = 1, ggmlType = 20)
+            assertFalse(GgufEngramHeaderGuard.inspect(lengramIq4, LingerInferNative.ABI_VERSION_V2).supported)
+            assertTrue(GgufEngramHeaderGuard.inspect(lengramIq4, LingerInferNative.ABI_VERSION_V3).supported)
 
-            // Engine integration: passing an IQ4_NL file as engramPleFile is omitted safely (null),
-            // whereas a Q4_0 Engram GGUF is forwarded to loadModelV2 and activates elastic offload.
+            // Engine integration on ABI v2: IQ4_NL is omitted safely (null), while Q4_0 is forwarded.
             val primary = File(dir, "qwen4-1.gguf").apply { writeBytes(ByteArray(256) { 1 }) }
             val q40Engram = writeSyntheticGguf(File(dir, "engram_q40.gguf"), "per_layer_token_embd.weight", 2)
-            val bridge = FakeV2NativeBridge()
-            val mgr = LingerFastEngineManager(
+            val bridgeV2 = FakeV2NativeBridge(reportedAbiVersion = LingerInferNative.ABI_VERSION_V2)
+            val mgrV2 = LingerFastEngineManager(
                 kvCacheDir = File(dir, "kv"),
                 blacklistSentinelFile = File(dir, "blacklist.sentinel"),
                 hardwareProvider = { DeviceHardwareProfile(totalRamBytes = gib(12)) },
-                bridge = bridge,
+                bridge = bridgeV2,
                 sdkIntProvider = { 35 },
             )
             val qwen4 = OnDeviceModelCatalog.findById(OnDeviceModelCatalog.QWEN4_35B_Q4_ID)!!
 
-            mgr.loadBundle(
+            mgrV2.loadBundle(
                 bundle = EngineModelBundle(spec = qwen4, primaryFile = primary, engramPleFile = iq4nl),
                 options = EngineLoadOptions(maxContextTokens = 32768, cpuThreads = 6),
             )
-            assertNull("IQ4_NL file MUST NOT be passed to v0.2.0 engram_ple_path", bridge.lastEngramPle)
-            assertFalse("IQ4_NL split must not falsely enable elastic Engram flag", mgr.isElasticMoeLoaded())
+            assertNull("IQ4_NL file MUST NOT be passed to ABI v2 engram_ple_path", bridgeV2.lastEngramPle)
+            assertFalse("IQ4_NL split must not falsely enable elastic Engram flag on ABI v2", mgrV2.isElasticMoeLoaded())
 
-            mgr.loadBundle(
+            mgrV2.loadBundle(
                 bundle = EngineModelBundle(spec = qwen4, primaryFile = primary, engramPleFile = q40Engram),
                 options = EngineLoadOptions(maxContextTokens = 32768, cpuThreads = 6),
             )
-            assertEquals(q40Engram.absolutePath, bridge.lastEngramPle)
-            assertTrue("Verified Q4_0 Engram activates elastic offload", mgr.isElasticMoeLoaded())
-            mgr.close()
+            assertEquals(q40Engram.absolutePath, bridgeV2.lastEngramPle)
+            assertTrue("Verified Q4_0 Engram activates elastic offload", mgrV2.isElasticMoeLoaded())
+            mgrV2.close()
         } finally {
             dir.deleteRecursively()
         }
@@ -985,6 +996,324 @@ class OnDevicePhase2B4IntegrationTest {
         } finally {
             scope.cancel()
             root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `computeParkTargetFreeMb avoids Long to Int wrap and rounds positive sub-MiB budgets up to 1 MiB`() {
+        val mib = 1024L * 1024L
+        // Non-positive budgets request aggressive full release (0).
+        assertEquals(0, LingerFastEngineManager.computeParkTargetFreeMb(0L, 2048, 3072))
+        assertEquals(0, LingerFastEngineManager.computeParkTargetFreeMb(-1L, 2048, 3072))
+        assertEquals(0, LingerFastEngineManager.computeParkTargetFreeMb(Long.MIN_VALUE, 2048, 3072))
+
+        // Huge budgets (Long.MAX_VALUE and 32-bit wrap boundary) saturate to Int.MAX_VALUE and return -1 (no eviction).
+        assertEquals(-1, LingerFastEngineManager.computeParkTargetFreeMb(Long.MAX_VALUE, 2048, 3072))
+        assertEquals(-1, LingerFastEngineManager.computeParkTargetFreeMb(Long.MAX_VALUE, Int.MAX_VALUE, Int.MAX_VALUE))
+        assertEquals(
+            -1,
+            LingerFastEngineManager.computeParkTargetFreeMb((Int.MAX_VALUE.toLong() + 1L) * mib, 2048, 3072),
+        )
+
+        // Sub-MiB positive budgets (e.g. 512 KiB, 1 byte) round UP to 1 MiB instead of truncating to 0 (full eviction).
+        assertEquals(1, LingerFastEngineManager.computeParkTargetFreeMb(512L * 1024L, 0, 0))
+        assertEquals(1, LingerFastEngineManager.computeParkTargetFreeMb(1L, 0, 0))
+        assertEquals(-1, LingerFastEngineManager.computeParkTargetFreeMb(512L * 1024L, 1, 3072))
+        assertEquals(2047, LingerFastEngineManager.computeParkTargetFreeMb(512L * 1024L, 2048, 3072))
+        assertEquals(1, LingerFastEngineManager.computeParkTargetFreeMb(mib, 0, 0))
+        assertEquals(2, LingerFastEngineManager.computeParkTargetFreeMb(mib + 1L, 0, 0))
+        assertEquals(1024, LingerFastEngineManager.computeParkTargetFreeMb(1024L * mib, 2048, 3072))
+    }
+
+    @Test
+    fun `concurrent elastic trimMemory, parkExpertMemory, unload, and loadBundle never overlap on native handle`() = runBlocking {
+        val dir = Files.createTempDirectory("linger-b4-handle-race").toFile()
+        try {
+            val primaryA = File(dir, "qwen4-a.gguf").apply { writeBytes(ByteArray(256) { 1 }) }
+            val primaryB = File(dir, "qwen4-b.gguf").apply { writeBytes(ByteArray(256) { 2 }) }
+            val expertsDir = File(dir, "experts").apply {
+                mkdirs()
+                File(this, "experts_manifest.json").writeText("""{"version":1}""")
+            }
+
+            val inFlightLifecycle = AtomicInteger(0)
+            val concurrentOverlap = AtomicBoolean(false)
+            val trimEnteredLatch = AtomicReference<CountDownLatch?>(null)
+            val parkEnteredLatch = AtomicReference<CountDownLatch?>(null)
+
+            val raceBridge = object : FakeV2NativeBridge() {
+                private inline fun <T> guardOverlap(block: () -> T): T {
+                    if (inFlightLifecycle.incrementAndGet() > 1) {
+                        concurrentOverlap.set(true)
+                    }
+                    try {
+                        return block()
+                    } finally {
+                        inFlightLifecycle.decrementAndGet()
+                    }
+                }
+
+                override fun trimMemory(handle: Long, level: Int): Int = guardOverlap {
+                    trimEnteredLatch.getAndSet(null)?.countDown()
+                    Thread.sleep(25L)
+                    super.trimMemory(handle, level)
+                }
+
+                override fun parkExpertMemory(handle: Long, targetFreeMb: Int): String = guardOverlap {
+                    parkEnteredLatch.getAndSet(null)?.countDown()
+                    Thread.sleep(25L)
+                    super.parkExpertMemory(handle, targetFreeMb)
+                }
+
+                override fun unload(handle: Long) = guardOverlap {
+                    Thread.sleep(15L)
+                    super.unload(handle)
+                }
+
+                override fun loadModelV2(
+                    handle: Long,
+                    model: String,
+                    mmproj: String?,
+                    engramPle: String?,
+                    draftModel: String?,
+                    expertsDir: String?,
+                    context: Int,
+                    threads: Int,
+                    accelerator: Int,
+                    kvQuant: Int,
+                    flashMoeRamBudgetMb: Int,
+                    useMmap: Boolean,
+                    speculativeMode: Int,
+                    htpRuntimeDir: String?,
+                    visionResolution: Int,
+                ): Int = guardOverlap {
+                    Thread.sleep(10L)
+                    super.loadModelV2(
+                        handle, model, mmproj, engramPle, draftModel, expertsDir,
+                        context, threads, accelerator, kvQuant, flashMoeRamBudgetMb,
+                        useMmap, speculativeMode, htpRuntimeDir, visionResolution,
+                    )
+                }
+            }
+
+            val mgr = LingerFastEngineManager(
+                kvCacheDir = File(dir, "kv"),
+                blacklistSentinelFile = File(dir, "blacklist.sentinel"),
+                hardwareProvider = { DeviceHardwareProfile(totalRamBytes = gib(12), thermalStatus = "nominal") },
+                bridge = raceBridge,
+                sdkIntProvider = { 35 },
+            )
+            val qwen4 = OnDeviceModelCatalog.findById(OnDeviceModelCatalog.QWEN4_35B_Q4_ID)!!
+
+            // 1. Overlap detector: fire elastic handleTrimMemory and immediately race unload() while trimMemory holds native handle.
+            mgr.loadBundle(
+                bundle = EngineModelBundle(spec = qwen4, primaryFile = primaryA, expertsDir = expertsDir),
+                options = EngineLoadOptions(maxContextTokens = 8192, cpuThreads = 4),
+            )
+            val trimLatch1 = CountDownLatch(1)
+            trimEnteredLatch.set(trimLatch1)
+            mgr.handleTrimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW)
+            assertTrue("Expected trimMemory to enter native bridge", trimLatch1.await(2, TimeUnit.SECONDS))
+            mgr.unload()
+            mgr.awaitPendingTasksForTesting()
+            assertFalse("bridge.trimMemory and bridge.unload must NEVER overlap concurrently", concurrentOverlap.get())
+
+            // 2. Overlap detector: fire elastic handleTrimMemory and immediately race loadBundle() switching models.
+            mgr.loadBundle(
+                bundle = EngineModelBundle(spec = qwen4, primaryFile = primaryA, expertsDir = expertsDir),
+                options = EngineLoadOptions(maxContextTokens = 8192, cpuThreads = 4),
+            )
+            val trimLatch2 = CountDownLatch(1)
+            trimEnteredLatch.set(trimLatch2)
+            mgr.handleTrimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL)
+            assertTrue("Expected second trimMemory to enter native bridge", trimLatch2.await(2, TimeUnit.SECONDS))
+            mgr.loadBundle(
+                bundle = EngineModelBundle(spec = qwen4, primaryFile = primaryB, expertsDir = expertsDir),
+                options = EngineLoadOptions(maxContextTokens = 8192, cpuThreads = 4),
+            )
+            mgr.awaitPendingTasksForTesting()
+            assertFalse("bridge.trimMemory and loadBundle unload/reload must NEVER overlap concurrently", concurrentOverlap.get())
+
+            // 3. Overlap detector: race parkExpertMemory(0L) on a worker thread against unload().
+            val parkLatch = CountDownLatch(1)
+            parkEnteredLatch.set(parkLatch)
+            val parkThread = Thread {
+                mgr.parkExpertMemory(0L)
+            }.apply { start() }
+            assertTrue("Expected parkExpertMemory to enter native bridge", parkLatch.await(2, TimeUnit.SECONDS))
+            mgr.unload()
+            parkThread.join(3000)
+            mgr.awaitPendingTasksForTesting()
+            assertFalse("bridge.parkExpertMemory and bridge.unload must NEVER overlap concurrently", concurrentOverlap.get())
+
+            // 4. parkExpertMemory(Long.MAX_VALUE) on loaded elastic model is an idempotent no-op (zero native eviction).
+            mgr.loadBundle(
+                bundle = EngineModelBundle(spec = qwen4, primaryFile = primaryA, expertsDir = expertsDir),
+                options = EngineLoadOptions(maxContextTokens = 8192, cpuThreads = 4),
+            )
+            val parkCountBefore = raceBridge.parkTargetFreeMbs.size
+            val maxBudgetPark = mgr.parkExpertMemory(Long.MAX_VALUE)
+            assertTrue(maxBudgetPark.ok)
+            assertEquals(0, maxBudgetPark.freedMb)
+            assertEquals("Long.MAX_VALUE budget must not trigger native eviction", parkCountBefore, raceBridge.parkTargetFreeMbs.size)
+
+            mgr.close()
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `mid-load TRIM_MEMORY_RUNNING_CRITICAL does not unload newly loaded elastic model or overlap native handle`() = runBlocking {
+        val dir = Files.createTempDirectory("linger-b4-midload-trim").toFile()
+        try {
+            val qwenPrimary = File(dir, "qwen4-a.gguf").apply { writeBytes(ByteArray(256) { 1 }) }
+            val sparkPrimary = File(dir, "spark.gguf").apply { writeBytes(ByteArray(256) { 2 }) }
+            val expertsDir = File(dir, "experts").apply {
+                mkdirs()
+                File(this, "experts_manifest.json").writeText("""{"version":1}""")
+            }
+
+            val inFlightLifecycle = AtomicInteger(0)
+            val concurrentOverlap = AtomicBoolean(false)
+            val loadEnteredLatch = AtomicReference<CountDownLatch?>(null)
+            val releaseLoadLatch = AtomicReference<CountDownLatch?>(null)
+
+            val bridge = object : FakeV2NativeBridge() {
+                private inline fun <T> guardOverlap(block: () -> T): T {
+                    if (inFlightLifecycle.incrementAndGet() > 1) {
+                        concurrentOverlap.set(true)
+                    }
+                    try {
+                        return block()
+                    } finally {
+                        inFlightLifecycle.decrementAndGet()
+                    }
+                }
+
+                override fun loadModelV2(
+                    handle: Long,
+                    model: String,
+                    mmproj: String?,
+                    engramPle: String?,
+                    draftModel: String?,
+                    expertsDir: String?,
+                    context: Int,
+                    threads: Int,
+                    accelerator: Int,
+                    kvQuant: Int,
+                    flashMoeRamBudgetMb: Int,
+                    useMmap: Boolean,
+                    speculativeMode: Int,
+                    htpRuntimeDir: String?,
+                    visionResolution: Int,
+                ): Int = guardOverlap {
+                    loadEnteredLatch.getAndSet(null)?.countDown()
+                    releaseLoadLatch.getAndSet(null)?.await(3, TimeUnit.SECONDS)
+                    super.loadModelV2(
+                        handle, model, mmproj, engramPle, draftModel, expertsDir,
+                        context, threads, accelerator, kvQuant, flashMoeRamBudgetMb,
+                        useMmap, speculativeMode, htpRuntimeDir, visionResolution,
+                    )
+                }
+
+                override fun trimMemory(handle: Long, level: Int): Int = guardOverlap {
+                    super.trimMemory(handle, level)
+                }
+
+                override fun unload(handle: Long) = guardOverlap {
+                    super.unload(handle)
+                }
+            }
+
+            val mgr = LingerFastEngineManager(
+                kvCacheDir = File(dir, "kv"),
+                blacklistSentinelFile = File(dir, "blacklist.sentinel"),
+                hardwareProvider = { DeviceHardwareProfile(totalRamBytes = gib(12), thermalStatus = "nominal") },
+                bridge = bridge,
+                sdkIntProvider = { 35 },
+            )
+            val qwen4 = OnDeviceModelCatalog.findById(OnDeviceModelCatalog.QWEN4_35B_Q4_ID)!!
+            val spark = OnDeviceModelCatalog.findById(OnDeviceModelCatalog.SPARK_X2_6_4B_ID)!!
+
+            // 1. Fresh elastic load paused inside loadModelV2: mid-load TRIM_MEMORY_RUNNING_CRITICAL must NOT unload qwen4!
+            val entered1 = CountDownLatch(1)
+            val release1 = CountDownLatch(1)
+            loadEnteredLatch.set(entered1)
+            releaseLoadLatch.set(release1)
+            val loadJob1 = async(Dispatchers.Default) {
+                mgr.loadBundle(
+                    bundle = EngineModelBundle(spec = qwen4, primaryFile = qwenPrimary, expertsDir = expertsDir),
+                    options = EngineLoadOptions(maxContextTokens = 8192, cpuThreads = 4),
+                )
+            }
+            assertTrue("Expected loadModelV2 to enter native bridge", entered1.await(2, TimeUnit.SECONDS))
+            mgr.handleTrimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL)
+            release1.countDown()
+            loadJob1.await()
+            mgr.awaitPendingTasksForTesting()
+
+            assertEquals("Mid-load critical trim must keep newly loaded elastic model", qwen4.id, mgr.loadedModelId)
+            assertTrue("Elastic flag must remain active after mid-load trim", mgr.isElasticMoeLoaded())
+            assertEquals("Mid-load critical trim must not unload newly loaded elastic model", 0, bridge.unloadCalls.get())
+            assertFalse("No concurrent native handle overlap allowed", concurrentOverlap.get())
+
+            // 2. Dense -> elastic transition paused inside loadModelV2: mid-load TRIM_MEMORY_RUNNING_CRITICAL must NOT unload new elastic model!
+            mgr.loadBundle(
+                bundle = EngineModelBundle(spec = spark, primaryFile = sparkPrimary),
+                options = EngineLoadOptions(maxContextTokens = 8192, cpuThreads = 4),
+            )
+            val unloadsBeforeSwitch = bridge.unloadCalls.get()
+            val entered2 = CountDownLatch(1)
+            val release2 = CountDownLatch(1)
+            loadEnteredLatch.set(entered2)
+            releaseLoadLatch.set(release2)
+            val loadJob2 = async(Dispatchers.Default) {
+                mgr.loadBundle(
+                    bundle = EngineModelBundle(spec = qwen4, primaryFile = qwenPrimary, expertsDir = expertsDir),
+                    options = EngineLoadOptions(maxContextTokens = 8192, cpuThreads = 4),
+                )
+            }
+            assertTrue("Expected switch loadModelV2 to enter native bridge", entered2.await(2, TimeUnit.SECONDS))
+            mgr.handleTrimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL)
+            release2.countDown()
+            loadJob2.await()
+            mgr.awaitPendingTasksForTesting()
+
+            assertEquals("Switch to elastic model must survive mid-load critical trim", qwen4.id, mgr.loadedModelId)
+            assertEquals(
+                "Only the prior dense model unload before loadModelV2 is expected",
+                unloadsBeforeSwitch + 1,
+                bridge.unloadCalls.get(),
+            )
+            assertFalse("No concurrent native handle overlap allowed on switch", concurrentOverlap.get())
+
+            // 3. Fresh dense load paused inside loadModelV2: stale pre-load trim must NOT unload the newly loaded dense model!
+            mgr.unload()
+            val unloadsBeforeDense = bridge.unloadCalls.get()
+            val entered3 = CountDownLatch(1)
+            val release3 = CountDownLatch(1)
+            loadEnteredLatch.set(entered3)
+            releaseLoadLatch.set(release3)
+            val loadJob3 = async(Dispatchers.Default) {
+                mgr.loadBundle(
+                    bundle = EngineModelBundle(spec = spark, primaryFile = sparkPrimary),
+                    options = EngineLoadOptions(maxContextTokens = 8192, cpuThreads = 4),
+                )
+            }
+            assertTrue("Expected dense loadModelV2 to enter native bridge", entered3.await(2, TimeUnit.SECONDS))
+            mgr.handleTrimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL)
+            release3.countDown()
+            loadJob3.await()
+            mgr.awaitPendingTasksForTesting()
+
+            assertEquals("Stale pre-load trim must not unload newly loaded dense model", spark.id, mgr.loadedModelId)
+            assertEquals("No extra unload expected for newly loaded dense model", unloadsBeforeDense, bridge.unloadCalls.get())
+            assertFalse("No concurrent native handle overlap allowed on dense load", concurrentOverlap.get())
+
+            mgr.close()
+        } finally {
+            dir.deleteRecursively()
         }
     }
 }

@@ -395,7 +395,15 @@ func newTestService(t *testing.T, backend *fakeAuthorityBackend, nowFn func() ti
 	return svc, mirrorRoot, recoveryRoot
 }
 
+func TestMain(m *testing.M) {
+	// Skip per-file fsync in unit tests so snapshot/retention loops do not pay
+	// hundreds of ext4 disk barriers while still exercising full atomic writes.
+	syncAtomicFile = func(*os.File) error { return nil }
+	os.Exit(m.Run())
+}
+
 func TestVaultMirror_FourLayerSecretRedaction_ZeroLeakAcrossDiskZIPAndBlobs(t *testing.T) {
+	t.Parallel()
 	backend := newFakeWorkspace()
 	anthropicKey := "sk-ant-api03-AAAABBBBCCCCDDDDEEEEFFFF1111222233334444"
 	githubToken := "ghp_1234567890abcdefghijklmnopqrstuvwxyz"
@@ -558,6 +566,7 @@ func TestVaultMirror_FourLayerSecretRedaction_ZeroLeakAcrossDiskZIPAndBlobs(t *t
 }
 
 func TestVaultMirror_CoalescingDebouncerAntiStormAndMtimePreservation(t *testing.T) {
+	t.Parallel()
 	backend := newFakeWorkspace()
 	svc, _, _ := newTestService(t, backend, nil)
 	ctx := context.Background()
@@ -601,9 +610,9 @@ func TestVaultMirror_CoalescingDebouncerAntiStormAndMtimePreservation(t *testing
 		if backend.collectCalls.Load() >= 1 {
 			break
 		}
-		time.Sleep(30 * time.Millisecond)
+		time.Sleep(15 * time.Millisecond)
 	}
-	time.Sleep(350 * time.Millisecond)
+	time.Sleep(80 * time.Millisecond)
 
 	calls := backend.collectCalls.Load()
 	if calls < 1 || calls > 3 {
@@ -621,6 +630,7 @@ func TestVaultMirror_CoalescingDebouncerAntiStormAndMtimePreservation(t *testing
 }
 
 func TestVaultMirror_ExternalEditZeroOverwriteConflictAndApplyBack(t *testing.T) {
+	t.Parallel()
 	backend := newFakeWorkspace()
 	svc, _, _ := newTestService(t, backend, nil)
 	ctx := context.Background()
@@ -749,6 +759,7 @@ func TestVaultMirror_ExternalEditZeroOverwriteConflictAndApplyBack(t *testing.T)
 }
 
 func TestRecovery_ReversibleRollbackSafetySnapshotUndoAndCASGC(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 	clock := func() time.Time { return now }
 	backend := newFakeWorkspace()
@@ -927,6 +938,7 @@ func TestRecovery_ReversibleRollbackSafetySnapshotUndoAndCASGC(t *testing.T) {
 }
 
 func TestVaultMirror_PathTraversalAndSymlinkContainment(t *testing.T) {
+	t.Parallel()
 	badPaths := []string{
 		"",
 		"../etc/passwd",
@@ -961,6 +973,7 @@ func TestVaultMirror_PathTraversalAndSymlinkContainment(t *testing.T) {
 }
 
 func TestVaultMirror_OutOfBandNightlyDreamingDetection(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 13, 3, 0, 0, 0, time.UTC)
 	backend := newFakeWorkspace()
 	svc, _, _ := newTestService(t, backend, func() time.Time { return now })

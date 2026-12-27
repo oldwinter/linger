@@ -57,6 +57,13 @@ export type LocalModelResetDefaultsResult =
   | { readonly ok: true; readonly data: LocalModelResetDefaultsData }
   | { readonly ok: false; readonly code: string; readonly message: string };
 
+export type LocalModelKVCacheCompression = "" | "off" | "affine8" | "affine4";
+
+export const LOCAL_MODEL_PRESET_GPU_POWER_LIMIT_W_MIN = 10;
+export const LOCAL_MODEL_PRESET_GPU_POWER_LIMIT_W_MAX = 120;
+export const LOCAL_MODEL_PRESET_THINKING_BUDGET_TOKENS_MIN = 256;
+export const LOCAL_MODEL_PRESET_THINKING_BUDGET_TOKENS_MAX = 32_768;
+
 export interface LocalModelRuntimePreset {
   readonly contextLength?: number;
   readonly temperature?: number;
@@ -64,6 +71,10 @@ export interface LocalModelRuntimePreset {
   readonly memoryGuardGb?: number;
   readonly hotCacheMaxSize?: string;
   readonly pagedSsdCacheMaxSize?: string;
+  readonly kvCacheCompression?: LocalModelKVCacheCompression;
+  readonly skipVisionEncoder?: boolean;
+  readonly gpuPowerLimitW?: number | null;
+  readonly thinkingBudgetTokens?: number | null;
   readonly updatedAt?: string;
 }
 
@@ -80,12 +91,17 @@ export interface LocalModelPresetBounds {
   readonly hotCacheMaxMbMax?: number;
   readonly pagedSsdCacheMaxGbMin?: number;
   readonly pagedSsdCacheMaxGbMax?: number;
+  readonly gpuPowerLimitWMin?: number;
+  readonly gpuPowerLimitWMax?: number;
+  readonly thinkingBudgetTokensMin?: number;
+  readonly thinkingBudgetTokensMax?: number;
 }
 
 export interface LocalModelPresetCapabilities {
   readonly engine: string;
   readonly managed: boolean;
   readonly readOnly: boolean;
+  readonly isVlm: boolean;
   readonly supportsCommonParams: boolean;
   readonly supportsContext: boolean;
   readonly supportsTemperature: boolean;
@@ -93,7 +109,14 @@ export interface LocalModelPresetCapabilities {
   readonly supportsMemoryGuard: boolean;
   readonly supportsHotCache: boolean;
   readonly supportsSsdCache: boolean;
+  readonly supportsKvCacheCompression: boolean;
+  readonly supportsSkipVisionEncoder: boolean;
+  readonly supportsGpuPowerLimit: boolean;
+  readonly supportsThinkingBudget: boolean;
   readonly supportsReloadApply: boolean;
+  readonly kvCacheCompressionRequiresReload?: boolean;
+  readonly kvCacheCompressionInvalidatesLegacyPrefixCache?: boolean;
+  readonly kvCacheCompressionNote?: string;
   readonly bounds: LocalModelPresetBounds;
   readonly referenceConfig?: string;
   readonly referenceConfigHint?: string;
@@ -114,6 +137,11 @@ export interface LocalModelPresetView {
   readonly effective: LocalModelRuntimePreset;
   readonly capabilities: LocalModelPresetCapabilities;
   readonly clampedFields?: readonly string[];
+  readonly degradedCapabilities?: readonly string[];
+  readonly unsupportedFields?: readonly string[];
+  readonly kvCacheCompressionNotice?: string;
+  readonly kvCacheCompressionRequiresReload?: boolean;
+  readonly legacyPrefixCacheInvalidated?: boolean;
 }
 
 export interface LocalModelPresetSaveRequest {

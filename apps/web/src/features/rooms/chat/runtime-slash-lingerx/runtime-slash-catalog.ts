@@ -258,6 +258,7 @@ const STATIC_LAYER1_BY_NAME: ReadonlyMap<string, StaticLayer1CommandSpec> =
   new Map(STATIC_ANTIGRAVITY_LAYER1_CATALOG.map((spec) => [spec.name, spec]));
 
 export function normalizeRuntimeCommandSlug(raw: string): string | null {
+  if (typeof raw !== "string") return null;
   const trimmed = raw.trim().replace(/^\/+/, "").toLowerCase();
   if (
     trimmed.length === 0 ||
@@ -318,14 +319,24 @@ export function buildLayer1RuntimeCatalog(input: {
   const seen = new Set<string>();
   if (Array.isArray(availableCommands)) {
     for (const raw of availableCommands) {
-      if (!raw || typeof raw.name !== "string") continue;
+      if (!raw || typeof raw !== "object" || typeof raw.name !== "string") {
+        continue;
+      }
       const slug = normalizeRuntimeCommandSlug(raw.name);
       if (!slug || seen.has(slug) || isExcludedFromLayer1(slug)) continue;
       seen.add(slug);
+      const description =
+        typeof raw.description === "string"
+          ? raw.description.trim() || undefined
+          : undefined;
+      const rawHint =
+        raw.input && typeof raw.input === "object" ? raw.input.hint : undefined;
+      const hint =
+        typeof rawHint === "string" ? rawHint.trim() || undefined : undefined;
       advertised.push({
         name: slug,
-        description: raw.description?.trim() || undefined,
-        hint: raw.input?.hint?.trim() || undefined,
+        description,
+        hint,
       });
     }
   }

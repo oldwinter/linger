@@ -1,6 +1,9 @@
 package dev.oldwinter.lingerx.ui.components
 
+import dev.oldwinter.lingerx.core.INFER_PACK_BASE_PINNED_ENGINE_VERSION
+import dev.oldwinter.lingerx.core.INFER_PACK_HEXAGON_PINNED_ENGINE_VERSION
 import dev.oldwinter.lingerx.core.InterfaceMode
+import dev.oldwinter.lingerx.core.NativePackErrorCode
 import dev.oldwinter.lingerx.core.NativePackInstallSource
 import dev.oldwinter.lingerx.core.NativePackPhase
 import dev.oldwinter.lingerx.core.NativePackSpec
@@ -9,6 +12,7 @@ import dev.oldwinter.lingerx.ondevice.DeviceHardwareProfile
 import dev.oldwinter.lingerx.ondevice.DownloadPhase
 import dev.oldwinter.lingerx.ondevice.DownloadPreflightResult
 import dev.oldwinter.lingerx.ondevice.EngineRuntimePhase
+import dev.oldwinter.lingerx.ondevice.ExpertMemoryParkResult
 import dev.oldwinter.lingerx.ondevice.HudSamplePhase
 import dev.oldwinter.lingerx.ondevice.LiveInferenceHudSample
 import dev.oldwinter.lingerx.ondevice.LocalChatMessage
@@ -16,17 +20,26 @@ import dev.oldwinter.lingerx.ondevice.LocalChatSession
 import dev.oldwinter.lingerx.ondevice.LocalExecutionSource
 import dev.oldwinter.lingerx.ondevice.LocalImageAttachment
 import dev.oldwinter.lingerx.ondevice.LocalInferenceMetrics
+import dev.oldwinter.lingerx.ondevice.ModelArtifactFormat
+import dev.oldwinter.lingerx.ondevice.ModelArtifactRole
+import dev.oldwinter.lingerx.ondevice.ModelArtifactSpec
 import dev.oldwinter.lingerx.ondevice.ModelDownloadProgress
+import dev.oldwinter.lingerx.ondevice.ModelTierBadge
 import dev.oldwinter.lingerx.ondevice.OnDeviceEngineFamily
 import dev.oldwinter.lingerx.ondevice.OnDeviceModelCatalog
+import dev.oldwinter.lingerx.ondevice.OnDeviceModelSpec
 import dev.oldwinter.lingerx.ondevice.OnDeviceSettingsConfig
 import dev.oldwinter.lingerx.ondevice.OnDeviceUiState
 import dev.oldwinter.lingerx.ondevice.ThinkingEffort
+import dev.oldwinter.lingerx.ondevice.UfsReadSpeedTier
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 import java.io.ByteArrayInputStream
 import java.io.File
@@ -163,9 +176,117 @@ class OnDeviceUiProjectionsTest {
             "ondevice_status_notice_storage_simple",
             "ondevice_edge_card_sub",
             "ondevice_edge_boundary_badge",
+            // Phase 2 Track A Simple-mode keys (100% jargon-free)
+            "ondevice_catalog_sub_simple",
+            "ondevice_fidelity_daily_flagship_simple",
+            "ondevice_fidelity_flagship_moe_simple",
+            "ondevice_model_recommended_highlight_badge",
+            "ondevice_model_8gb_gate_title",
+            "ondevice_model_8gb_gate_simple_body",
+            "ondevice_model_8gb_jump_spark_simple",
+            "ondevice_model_12gb_q4_simple_note",
+            "ondevice_model_12gb_jump_minicpm5_simple",
+            "ondevice_model_q3k_drawer_show_simple",
+            "ondevice_model_q3k_drawer_hide",
+            "ondevice_model_q3k_title_simple",
+            "ondevice_model_q3k_tradeoff_simple",
+            "ondevice_model_q3k_confirm_checkbox_simple",
+            "ondevice_model_q3k_download_btn",
+            "ondevice_model_simple_parts_fmt",
+            "ondevice_model_simple_parts_with_opt_fmt",
+            "ondevice_preflight_40gb_simple_note",
+            "ondevice_preflight_test_speed_btn",
+            "ondevice_preflight_block_storage_simple",
+            "ondevice_preflight_block_ram_simple",
+            "ondevice_preflight_block_battery_simple",
+            "ondevice_preflight_block_thermal_simple",
+            "ondevice_preflight_block_optin_simple",
+            "ondevice_preflight_block_coming_soon_simple",
+            "ondevice_preflight_block_generic_simple",
+            "ondevice_launch_preflight_title",
+            "ondevice_launch_preflight_subtitle_simple",
+            "ondevice_launch_preflight_ram_title",
+            "ondevice_launch_preflight_ram_ok_simple",
+            "ondevice_launch_preflight_ram_tight_simple",
+            "ondevice_launch_preflight_ufs_slow_simple",
+            "ondevice_launch_preflight_ufs_untested_simple",
+            "ondevice_launch_preflight_continue_btn",
+            "ondevice_launch_preflight_free_cache_simple",
+            "ondevice_launch_preflight_lighter_simple",
+            "ondevice_pack_upgrade_simple_title",
+            "ondevice_pack_upgrade_simple_body",
+            "ondevice_pack_upgrade_simple_btn",
+            "ondevice_pack_upgrade_simple_busy",
+            "ondevice_pack_upgrade_bundled_simple_body",
+            "ondevice_pack_missing_moe_simple",
+            "ondevice_hud_simple_memory_protected",
+            // Phase 3 Track A Simple-mode keys (100% jargon-free)
+            "ondevice_hw_unload_simple_btn",
+            "ondevice_hw_dimensity_accel_simple",
+            "ondevice_hex_pack_simple_title",
+            "ondevice_hex_pack_simple_desc",
+            "ondevice_hex_pack_simple_install_btn",
+            "ondevice_hex_pack_simple_busy_fmt",
+            "ondevice_hex_pack_simple_busy",
+            "ondevice_hex_pack_simple_removing",
+            "ondevice_hex_pack_simple_installed",
+            "ondevice_hex_pack_simple_bundled",
+            "ondevice_hex_pack_simple_remove_btn",
+            "ondevice_hex_pack_simple_retry_btn",
+            "ondevice_hex_pack_simple_err_network",
+            "ondevice_hex_pack_simple_err_unsupported",
+            "ondevice_hex_pack_simple_err_generic",
+            "ondevice_htp_safe_simple_body",
+            "ondevice_htp_safe_simple_btn",
+            "ondevice_htp_safe_simple_busy",
+            "ondevice_htp_safe_simple_recovered",
+            "ondevice_htp_safe_simple_still_tripped",
+            "ondevice_htp_safe_simple_failed",
+            "ondevice_htp_safe_dismiss_a11y",
+            "ondevice_engram_preflight_title_simple",
+            "ondevice_engram_active_simple",
+            "ondevice_engram_upgrade_simple",
         )
 
-        for (key in simpleModeKeys) {
+        // Ensure all forbidden geek jargon tokens are caught by Simple-mode guard.
+        for (jargonSample in listOf(
+            "HTP active",
+            "FastRPC session",
+            "Hexagon accelerator",
+            "IQ4_NL weights",
+            "Engram offload",
+            "Split APK install",
+            "UFS 4 speed",
+            "Use Q4 edition",
+            "Use Q3 option",
+            "Never Q2 downgrade",
+            "12 GB RAM",
+            "Avoid OOM crash",
+            "MoE model",
+            "25 tok/s",
+            "SME2 enabled",
+            "Vulkan GPU",
+            "Android SDK",
+            "ABI v3",
+            "NPU backend",
+            "KleidiAI kernel",
+        )) {
+            assertTrue(
+                "Expected forbidden jargon to be caught in '$jargonSample'",
+                OnDeviceUiProjections.findForbiddenSimpleJargon(jargonSample).isNotEmpty(),
+            )
+        }
+
+        // Full 1:1 EN/zh-rCN key parity + 0 raw CJK in EN XML.
+        assertEquals("EN and zh-rCN strings_ondevice.xml keys must match 1:1", enStrings.keys, zhStrings.keys)
+        val cjkRegex = Regex("""[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]""")
+        for ((k, v) in enStrings) {
+            assertFalse("EN key '$k' must contain 0 raw CJK characters: $v", cjkRegex.containsMatchIn(v))
+        }
+
+        // Scan ALL keys with `_simple` in their name plus explicit simpleModeKeys for 0 forbidden jargon.
+        val allSimpleKeys = (simpleModeKeys + enStrings.keys.filter { it.contains("simple", ignoreCase = true) }).distinct()
+        for (key in allSimpleKeys) {
             val enVal = enStrings[key]
             val zhVal = zhStrings[key]
             assertNotNull("Missing EN key $key", enVal)
@@ -176,14 +297,14 @@ class OnDeviceUiProjectionsTest {
             assertTrue("ZH Simple key '$key' leaked jargon $zhHits in: $zhVal", zhHits.isEmpty())
         }
 
-        // Verify sanitized model names leak ZERO technical jargon in Simple mode.
+        // Verify sanitized model names leak ZERO technical jargon in Simple mode (including Q3_K).
         for (model in OnDeviceModelCatalog.curatedModels) {
             val simpleName = OnDeviceUiProjections.sanitizeSimpleModelName(model.displayName)
             val hits = OnDeviceUiProjections.findForbiddenSimpleJargon(simpleName)
             assertTrue("Sanitized name '$simpleName' leaked jargon $hits", hits.isEmpty())
         }
 
-        // Verify neither locale hardcodes legacy Chinese mode labels.
+        // Verify neither locale hardcodes legacy Chinese mode labels (must use Daily / Engineering labels).
         val legacyModeNames = listOf("\u6781\u7B80\u6A21\u5F0F", "\u4E13\u5BB6\u6A21\u5F0F")
         for ((k, v) in enStrings + zhStrings) {
             for (legacy in legacyModeNames) {
@@ -276,14 +397,19 @@ class OnDeviceUiProjectionsTest {
         assertTrue(card8Qwen35.blockOnLowRam8Gb)
         assertFalse(card8Qwen35.show12GbElasticStreamingNotice)
 
-        // 12 GB phone: 35B Q4 stays Q4 with honest ~33-36 GB / >=40 GB notice and 12 GB streaming window.
+        // 12 GB phone: 35B Q4 stays Q4 with honest ~35.2 GB / >=40 GB notice and 12 GB streaming window.
         val card12Mini15 = OnDeviceUiProjections.projectModelCard(minicpm5, phone12Gb)
         val card12Qwen35 = OnDeviceUiProjections.projectModelCard(qwen35b, phone12Gb)
         assertEquals(OnDeviceUiProjections.FluencyTier.USABLE, card12Mini15.fluency)
+        assertEquals(OnDeviceUiProjections.FidelityBadgeKind.DAILY_FLAGSHIP_PICK, card12Mini15.fidelityBadge)
+        assertEquals("~9.1 GB", card12Mini15.expectedStorageSummaryGb)
         assertEquals(OnDeviceUiProjections.FluencyTier.SLOW, card12Qwen35.fluency)
+        assertEquals(OnDeviceUiProjections.FidelityBadgeKind.FLAGSHIP_MOE_Q4, card12Qwen35.fidelityBadge)
         assertTrue(card12Qwen35.show12GbElasticStreamingNotice)
-        assertEquals("~33–36 GB", card12Qwen35.expectedStorageSummaryGb)
+        assertEquals("~35.2 GB", card12Qwen35.expectedStorageSummaryGb)
         assertEquals(40, card12Qwen35.recommendedFreeStorageGb)
+        assertEquals(OnDeviceModelCatalog.MINICPM5_15B_Q4_ID, card12Qwen35.recommendedAlternativeModelId)
+        assertEquals(OnDeviceModelCatalog.QWEN4_35B_Q3K_STORAGE_SAVER_ID, card12Qwen35.storageSaverVariant?.id)
 
         // 16 GB flagship + fast UFS: 35B Q4 is SMOOTH.
         val card16Qwen35 = OnDeviceUiProjections.projectModelCard(qwen35b, phone16Gb)
@@ -387,7 +513,7 @@ class OnDeviceUiProjectionsTest {
         )
         val liveState = OnDeviceUiState(
             hardware = hwWarm,
-            loadedModelId = "spark-x2.6-4b-q4km",
+            loadedModelId = OnDeviceModelCatalog.QWEN4_35B_Q4_ID,
             activeEngineFamily = OnDeviceEngineFamily.LINGER_FAST_GGML,
             activeBackendLabel = "Vulkan + SME2",
             liveHud = LiveInferenceHudSample(
@@ -403,6 +529,12 @@ class OnDeviceUiProjectionsTest {
                 activeBackendDetail = "Vulkan + SME2",
                 thermalStatus = "fair",
                 flashMoeCacheHitRate = 0.87,
+                ioStallMs = 2.4,
+                residentExpertsMb = 2100,
+                parkedExpertsMb = 520,
+                specAcceptRate = 0.76,
+                memoryTrimState = "normal",
+                lastParkElapsedMs = 8L,
             ),
         )
 
@@ -412,7 +544,7 @@ class OnDeviceUiProjectionsTest {
             OnDeviceUiProjections.projectLiveHudSimple(liveState),
         )
 
-        // Expert mode exposes exact tabular telemetry & MoE hit-rate %.
+        // Expert mode exposes exact tabular telemetry & MoE hit-rate % for elastic MoE.
         val expert = OnDeviceUiProjections.projectLiveHudExpert(liveState)
         assertEquals("0.42s", expert.ttftLabel)
         assertEquals("285.4", expert.prefillTokSecLabel)
@@ -422,7 +554,13 @@ class OnDeviceUiProjectionsTest {
         assertEquals(320, expert.kvCacheMb)
         assertEquals(640, expert.contextUsedTokens)
         assertEquals(8192, expert.contextCapacityTokens)
+        assertTrue(expert.isElasticMoeActive)
         assertEquals(87, expert.flashMoeHitRatePct)
+        assertEquals(2100, expert.residentExpertsMb)
+        assertEquals(520, expert.parkedExpertsMb)
+        assertEquals(76, expert.specAcceptRatePct)
+        assertEquals(8L, expert.lastParkElapsedMs)
+        assertTrue(expert.canManualParkExpertMemory)
         assertTrue(expert.hasTelemetrySample)
 
         // Idle fallback to last assistant message metrics when liveHud is null.
@@ -700,5 +838,1272 @@ class OnDeviceUiProjectionsTest {
         // P3-1 statusNotice jargon detection
         assertTrue(OnDeviceUiProjections.statusNoticeContainsTechnicalJargon("Storage speed 900 MB/s below 2500 MB/s for MoE"))
         assertFalse(OnDeviceUiProjections.statusNoticeContainsTechnicalJargon("Ready to chat offline"))
+    }
+
+    @Test
+    fun `Phase 2 8GB gate recommends Spark-X2_6-4B and 12GB folds Q3_K behind manual opt-in without silent Q2 downgrade`() {
+        val phone8Gb = DeviceHardwareProfile(totalRamBytes = gib(8), availableRamBytes = gib(3))
+        val phone12Gb = DeviceHardwareProfile(totalRamBytes = gib(12), availableRamBytes = gib(6))
+        val qwen4Q4 = OnDeviceModelCatalog.findById(OnDeviceModelCatalog.QWEN4_35B_Q4_ID)!!
+        val qwen4Q3k = OnDeviceModelCatalog.findById(OnDeviceModelCatalog.QWEN4_35B_Q3K_STORAGE_SAVER_ID)!!
+
+        // 8 GB device: Qwen4-35B blocked with Spark-X2.6-4B recommendation and NO Q3_K storage-saver drawer.
+        val card8 = OnDeviceUiProjections.projectModelCard(qwen4Q4, phone8Gb)
+        assertTrue(card8.blockOnLowRam8Gb)
+        assertEquals(OnDeviceModelCatalog.SPARK_X2_6_4B_ID, card8.recommendedAlternativeModelId)
+        assertNull("8 GB device must not expose Q3_K opt-in drawer for blocked 35B", card8.storageSaverVariant)
+
+        // Top-level catalog folds manualOptInOnly Q3_K under parent Qwen4-35B Q4 card (never top-level).
+        val topLevel12 = OnDeviceUiProjections.filterAndGroupModels(
+            models = OnDeviceModelCatalog.curatedModels,
+            hardware = phone12Gb,
+            filter = OnDeviceUiProjections.ModelCatalogFilter.ALL,
+            showSecondaryInSimple = true,
+            interfaceMode = InterfaceMode.EXPERT,
+        ).flatMap { it.second }
+        assertTrue("Q3_K must be folded inside parent card, not top-level", topLevel12.none { it.spec.id == qwen4Q3k.id })
+        val parentCard12 = topLevel12.first { it.spec.id == qwen4Q4.id }
+        assertEquals(qwen4Q3k.id, parentCard12.storageSaverVariant?.id)
+        assertEquals(2, parentCard12.requiredArtifactCount)
+        assertEquals(1, parentCard12.optionalArtifactCount)
+
+        // Manual opt-in checkbox is required before proceeding with Q3_K.
+        val unchecked = OnDeviceUiProjections.projectQ3kManualOptIn(qwen4Q3k, phone12Gb, confirmedByUser = false)
+        assertFalse("Unchecked Q3_K must not allow download/select", unchecked.canProceed)
+        val checked12 = OnDeviceUiProjections.projectQ3kManualOptIn(qwen4Q3k, phone12Gb, confirmedByUser = true)
+        assertTrue("Checked Q3_K on 12 GB device allows proceeding", checked12.canProceed)
+        assertEquals("~30.9 GB", checked12.storageSummaryGb)
+        val checked8 = OnDeviceUiProjections.projectQ3kManualOptIn(qwen4Q3k, phone8Gb, confirmedByUser = true)
+        assertFalse("Even checked Q3_K remains blocked on 8 GB device", checked8.canProceed)
+
+        // resolveDownloadRequestSpec enforces manual opt-in and blocks Q2/IQ2 fail-closed.
+        assertEquals(qwen4Q4.id, OnDeviceUiProjections.resolveDownloadRequestSpec(qwen4Q4.id, explicitOptInConfirmed = false)?.id)
+        assertNull("Direct Q3_K request without explicit confirmation must be rejected", OnDeviceUiProjections.resolveDownloadRequestSpec(qwen4Q3k.id, explicitOptInConfirmed = false))
+        assertEquals(qwen4Q3k.id, OnDeviceUiProjections.resolveDownloadRequestSpec(qwen4Q3k.id, explicitOptInConfirmed = true)?.id)
+        assertNull("Forbidden Q2 quant must be rejected fail-closed", OnDeviceUiProjections.resolveDownloadRequestSpec("qwen4-35b-UD-Q2_K_XL", explicitOptInConfirmed = true))
+        assertNull("Forbidden IQ2 quant must be rejected fail-closed", OnDeviceUiProjections.resolveDownloadRequestSpec("qwen4-35b-IQ2_XS", explicitOptInConfirmed = true))
+    }
+
+    @Test
+    fun `Launch preflight projection flags slow UFS, tight RAM, 8GB block, and outdated v0_1_0 infer pack`() {
+        val qwen4Q4 = OnDeviceModelCatalog.findById(OnDeviceModelCatalog.QWEN4_35B_Q4_ID)!!
+        val spark4b = OnDeviceModelCatalog.findById(OnDeviceModelCatalog.SPARK_X2_6_4B_ID)!!
+        val oldPackV010 = NativePackUiState.initial(NativePackSpec.INFER_PACK_BASE_ARM64).copy(
+            phase = NativePackPhase.READY,
+            installSource = NativePackInstallSource.SPLIT_INSTALLED,
+            engineVersion = "0.1.0",
+            installedSha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        )
+        val newPackV030 = oldPackV010.copy(engineVersion = INFER_PACK_BASE_PINNED_ENGINE_VERSION)
+
+        // 1. 12 GB with slow UFS2, tight available RAM, and v0.1.0 pack -> requires confirmation with recovery options.
+        val slowTight12Gb = DeviceHardwareProfile(
+            totalRamBytes = gib(12),
+            availableRamBytes = gib(3),
+            ufsSequentialReadMbPerSec = 900.0,
+            androidApiLevel = 35,
+            supportsFastGgmlEngine = true,
+        )
+        val launchSlow = OnDeviceUiProjections.projectLaunchPreflight(
+            spec = qwen4Q4,
+            hardware = slowTight12Gb,
+            inferPack = oldPackV010,
+            loadedModelSpec = spark4b,
+        )
+        assertTrue(launchSlow.allowed)
+        assertTrue(launchSlow.requiresConfirmation)
+        assertEquals(UfsReadSpeedTier.SLOW_UFS2, launchSlow.ufsTier)
+        assertTrue(launchSlow.ufsWarning)
+        assertTrue(launchSlow.tightMemoryWarning)
+        assertTrue(launchSlow.needsInferPackUpgrade)
+        assertTrue(launchSlow.canFreeMemoryAction)
+        assertEquals(OnDeviceModelCatalog.MINICPM5_15B_Q4_ID, launchSlow.recommendedAlternativeModelId)
+
+        // 2. 8 GB device -> hard blocked on launch, recommending Spark-X2.6-4B.
+        val phone8Gb = DeviceHardwareProfile(totalRamBytes = gib(8), availableRamBytes = gib(4), androidApiLevel = 35, supportsFastGgmlEngine = true)
+        val launch8 = OnDeviceUiProjections.projectLaunchPreflight(qwen4Q4, phone8Gb, newPackV030)
+        assertFalse(launch8.allowed)
+        assertTrue(launch8.blockedByLowRam8Gb)
+        assertTrue(launch8.requiresConfirmation)
+        assertEquals(OnDeviceModelCatalog.SPARK_X2_6_4B_ID, launch8.recommendedAlternativeModelId)
+
+        // 3. 16 GB UFS4 + ample free RAM + v0.3.0 pack -> no confirmation sheet needed!
+        val healthy16Gb = DeviceHardwareProfile(
+            totalRamBytes = gib(16),
+            availableRamBytes = gib(11),
+            ufsSequentialReadMbPerSec = 3600.0,
+            androidApiLevel = 35,
+            supportsFastGgmlEngine = true,
+        )
+        val launchHealthy = OnDeviceUiProjections.projectLaunchPreflight(qwen4Q4, healthy16Gb, newPackV030)
+        assertTrue(launchHealthy.allowed)
+        assertFalse(launchHealthy.requiresConfirmation)
+        assertFalse(launchHealthy.ufsWarning)
+        assertFalse(launchHealthy.tightMemoryWarning)
+        assertFalse(launchHealthy.needsInferPackUpgrade)
+    }
+
+    @Test
+    fun `HUD honesty never fabricates parked state or elastic release button for dense models or MiniCPM5`() {
+        val hw12 = DeviceHardwareProfile(totalRamBytes = gib(12), availableRamBytes = gib(6), thermalStatus = "nominal")
+        val bogusElasticSample = LiveInferenceHudSample(
+            phase = HudSamplePhase.COMPLETE,
+            ttftMs = 180L,
+            prefillTokPerSec = 310.0,
+            decodeTokPerSec = 24.5,
+            rssMb = 5400,
+            kvCacheMb = 256,
+            flashMoeCacheHitRate = 0.88,
+            ioStallMs = 3.2,
+            residentExpertsMb = 1800,
+            parkedExpertsMb = 600,
+            specAcceptRate = 0.0,
+            memoryTrimState = "budget_parked",
+            lastParkElapsedMs = 9L,
+        )
+
+        // 1. MiniCPM5-15B-A2.5B (GGUF_SINGLE) MUST NEVER show parked state, elastic expert metrics, or release button,
+        //    nor bleed an older assistant turn's specAcceptRate when liveHud reports 0.0.
+        val prevSpecSession = LocalChatSession(
+            id = "s_prev",
+            title = "Prev",
+            createdAtMs = 1L,
+            updatedAtMs = 2L,
+            messages = listOf(
+                LocalChatMessage(
+                    id = "a_prev",
+                    role = "assistant",
+                    content = "hi",
+                    metrics = LocalInferenceMetrics(specAcceptRate = 0.74),
+                ),
+            ),
+        )
+        val miniCpm5State = OnDeviceUiState(
+            hardware = hw12,
+            loadedModelId = OnDeviceModelCatalog.MINICPM5_15B_Q4_ID,
+            sessions = listOf(prevSpecSession),
+            activeSessionId = prevSpecSession.id,
+            liveHud = bogusElasticSample,
+        )
+        assertFalse(OnDeviceUiProjections.isElasticMoeActive(miniCpm5State))
+        val miniHud = OnDeviceUiProjections.projectLiveHudExpert(miniCpm5State)
+        assertFalse(miniHud.isElasticMoeActive)
+        assertFalse(miniHud.canManualParkExpertMemory)
+        assertNull(miniHud.flashMoeHitRatePct)
+        assertNull(miniHud.residentExpertsMb)
+        assertNull(miniHud.parkedExpertsMb)
+        assertNull(miniHud.ioStallMs)
+        assertNull(miniHud.specAcceptRatePct)
+        assertNull(miniHud.lastParkElapsedMs)
+        assertEquals("normal", miniHud.memoryTrimState)
+        assertEquals(
+            OnDeviceUiProjections.LiveHudSimpleStatus.OFFLINE_READY,
+            OnDeviceUiProjections.projectLiveHudSimple(miniCpm5State),
+        )
+
+        // 2. Single-file dense Spark-X2.6-4B MUST NEVER show parked state or release button.
+        val sparkState = miniCpm5State.copy(loadedModelId = OnDeviceModelCatalog.SPARK_X2_6_4B_ID)
+        assertFalse(OnDeviceUiProjections.isElasticMoeActive(sparkState))
+        val sparkHud = OnDeviceUiProjections.projectLiveHudExpert(sparkState)
+        assertFalse(sparkHud.canManualParkExpertMemory)
+        assertEquals("normal", sparkHud.memoryTrimState)
+
+        // 3. Dedicated Flash-MoE bundle (or sharded Qwen4 emitting real elastic telemetry) DOES enable elastic HUD & Simple memory self-protection!
+        val flashMoeSpec = OnDeviceModelSpec(
+            id = "imported-flash-moe",
+            displayName = "Imported Flash-MoE",
+            family = "Qwen4",
+            fileName = "qwen4.gguf",
+            expectedSizeBytes = gib(30),
+            estimatedRamMb = 8000,
+            defaultContextTokens = 16384,
+            quantization = "Q4_K_M",
+            tier = ModelTierBadge.IMPORTED,
+            isImported = true,
+            artifactFormat = ModelArtifactFormat.GGUF_FLASH_MOE_BUNDLE,
+            artifacts = listOf(
+                ModelArtifactSpec(role = ModelArtifactRole.WEIGHTS, fileName = "qwen4.gguf"),
+                ModelArtifactSpec(role = ModelArtifactRole.EXPERTS_INDEX, fileName = "experts_manifest.json"),
+            ),
+        )
+        val elasticState = OnDeviceUiState(
+            hardware = hw12,
+            importedModels = listOf(flashMoeSpec),
+            loadedModelId = flashMoeSpec.id,
+            liveHud = bogusElasticSample.copy(specAcceptRate = 0.72),
+        )
+        assertTrue(OnDeviceUiProjections.isElasticMoeActive(elasticState))
+        val elasticHud = OnDeviceUiProjections.projectLiveHudExpert(elasticState)
+        assertTrue(elasticHud.canManualParkExpertMemory)
+        assertEquals(88, elasticHud.flashMoeHitRatePct)
+        assertEquals(1800, elasticHud.residentExpertsMb)
+        assertEquals(600, elasticHud.parkedExpertsMb)
+        assertEquals(3.2, elasticHud.ioStallMs!!, 0.01)
+        assertEquals(72, elasticHud.specAcceptRatePct)
+        assertEquals("budget_parked", elasticHud.memoryTrimState)
+        assertEquals(9L, elasticHud.lastParkElapsedMs)
+        assertEquals(
+            OnDeviceUiProjections.LiveHudSimpleStatus.MEMORY_SELF_PROTECTED,
+            OnDeviceUiProjections.projectLiveHudSimple(elasticState),
+        )
+
+        // 4. Manual park feedback projection (parking / success / error).
+        assertEquals(
+            OnDeviceUiProjections.ManualParkFeedbackKind.PARKING,
+            OnDeviceUiProjections.projectManualParkFeedback(null, inProgress = true).kind,
+        )
+        val okPark = OnDeviceUiProjections.projectManualParkFeedback(
+            ExpertMemoryParkResult(ok = true, freedMb = 1200, remainingResidentMb = 400, elapsedMs = 7L, evictedSlabs = 48),
+            inProgress = false,
+        )
+        assertEquals(OnDeviceUiProjections.ManualParkFeedbackKind.SUCCESS, okPark.kind)
+        assertEquals(1200, okPark.freedMb)
+        assertEquals(400, okPark.remainingResidentMb)
+        assertEquals(7L, okPark.elapsedMs)
+        val errPark = OnDeviceUiProjections.projectManualParkFeedback(
+            ExpertMemoryParkResult(ok = false, error = "busy"),
+            inProgress = false,
+        )
+        assertEquals(OnDeviceUiProjections.ManualParkFeedbackKind.ERROR, errPark.kind)
+        assertEquals("busy", errPark.errorMessage)
+    }
+
+    @Test
+    fun `Infer pack v0_1_0 and v0_2_0 to v0_3_0 upgrade guidance detects outdated versions, 16KB alignment, and up-to-date state`() {
+        val hwApi35 = DeviceHardwareProfile(
+            totalRamBytes = gib(12),
+            androidApiLevel = 35,
+            supportsFastGgmlEngine = true,
+        )
+        val oldV010 = NativePackUiState(
+            packId = NativePackSpec.INFER_PACK_BASE_ARM64.id,
+            splitName = NativePackSpec.INFER_PACK_BASE_ARM64.splitName,
+            phase = NativePackPhase.READY,
+            installSource = NativePackInstallSource.SPLIT_INSTALLED,
+            engineVersion = "0.1.0",
+            installedSha256 = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+        )
+        val upgradeFromV010 = OnDeviceUiProjections.projectInferPackGuidance(hwApi35, oldV010)
+        assertEquals(OnDeviceUiProjections.InferPackUpgradeStatus.UPGRADE_AVAILABLE, upgradeFromV010.status)
+        assertTrue(upgradeFromV010.needsUpgrade)
+        assertTrue(upgradeFromV010.needsInstallOrUpgradeForPhase2Moe)
+        assertEquals("0.1.0", upgradeFromV010.installedEngineVersion)
+        assertEquals(INFER_PACK_BASE_PINNED_ENGINE_VERSION, upgradeFromV010.targetEngineVersion)
+        assertEquals("0.3.0", upgradeFromV010.targetEngineVersion)
+        assertEquals(16, upgradeFromV010.pageAlignKb)
+        assertTrue(upgradeFromV010.signatureVerified)
+        assertTrue(upgradeFromV010.canReplaceSplitInPlace)
+
+        // Legacy v0.2.0 seamlessly prompts upgrade to v0.3.0.
+        val oldV020 = oldV010.copy(engineVersion = "0.2.0")
+        val upgradeFromV020 = OnDeviceUiProjections.projectInferPackGuidance(hwApi35, oldV020)
+        assertEquals(OnDeviceUiProjections.InferPackUpgradeStatus.UPGRADE_AVAILABLE, upgradeFromV020.status)
+        assertTrue(upgradeFromV020.needsUpgrade)
+        assertTrue(upgradeFromV020.needsInstallOrUpgradeForPhase2Moe)
+        assertEquals("0.2.0", upgradeFromV020.installedEngineVersion)
+        assertEquals("0.3.0", upgradeFromV020.targetEngineVersion)
+
+        val hwProjOld = OnDeviceUiProjections.projectHardwareHealth(hwApi35, oldV020)
+        assertTrue(hwProjOld.showInferPackUpgradeInSimple)
+        assertFalse(hwProjOld.inferPackReady)
+
+        // Once upgraded to v0.3.0: up-to-date, no upgrade prompt.
+        val upToDateV030 = oldV010.copy(engineVersion = INFER_PACK_BASE_PINNED_ENGINE_VERSION)
+        val readyGuidance = OnDeviceUiProjections.projectInferPackGuidance(hwApi35, upToDateV030)
+        assertEquals(OnDeviceUiProjections.InferPackUpgradeStatus.UP_TO_DATE, readyGuidance.status)
+        assertFalse(readyGuidance.needsUpgrade)
+        assertFalse(readyGuidance.needsInstallOrUpgradeForPhase2Moe)
+        val hwProjNew = OnDeviceUiProjections.projectHardwareHealth(hwApi35, upToDateV030)
+        assertFalse(hwProjNew.showInferPackUpgradeInSimple)
+        assertTrue(hwProjNew.inferPackReady)
+
+        // Semver comparator checks.
+        assertTrue(OnDeviceUiProjections.compareSemver("0.1.0", "0.3.0") < 0)
+        assertTrue(OnDeviceUiProjections.compareSemver("0.2.0", "0.3.0") < 0)
+        assertEquals(0, OnDeviceUiProjections.compareSemver("v0.3.0", "0.3.0"))
+        assertTrue(OnDeviceUiProjections.compareSemver("0.3.1", "0.3.0") > 0)
+    }
+
+    @Test
+    fun `Infer pack upgrade state machine keeps IN_PROGRESS alive, resets pending flag on cancel or permission deny, and handles BUNDLED honestly`() {
+        val hwApi35 = DeviceHardwareProfile(
+            totalRamBytes = gib(12),
+            androidApiLevel = 35,
+            supportsFastGgmlEngine = true,
+        )
+        val splitV010 = NativePackUiState(
+            packId = NativePackSpec.INFER_PACK_BASE_ARM64.id,
+            splitName = NativePackSpec.INFER_PACK_BASE_ARM64.splitName,
+            phase = NativePackPhase.READY,
+            installSource = NativePackInstallSource.SPLIT_INSTALLED,
+            engineVersion = "0.1.0",
+            installedSha256 = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+        )
+        val splitGuidance = OnDeviceUiProjections.projectInferPackGuidance(hwApi35, splitV010)
+        assertTrue(splitGuidance.canReplaceSplitInPlace)
+        assertFalse(splitGuidance.requiresAppPackageUpdate)
+        assertTrue(OnDeviceUiProjections.shouldShowHardwareUpgradeBanner(splitGuidance))
+
+        // 1. IN_PROGRESS busy phases (REMOVING / DOWNLOADING / INSTALLING) MUST keep banner mounted.
+        for (busyPhase in listOf(
+            NativePackPhase.REMOVING,
+            NativePackPhase.RESOLVING,
+            NativePackPhase.DOWNLOADING,
+            NativePackPhase.VERIFYING,
+            NativePackPhase.INSTALLING,
+        )) {
+            val busyPack = splitV010.copy(phase = busyPhase)
+            val busyGuidance = OnDeviceUiProjections.projectInferPackGuidance(hwApi35, busyPack)
+            assertEquals(OnDeviceUiProjections.InferPackUpgradeStatus.IN_PROGRESS, busyGuidance.status)
+            assertTrue("Banner must stay mounted during $busyPhase", busyGuidance.needsInstallOrUpgradeForPhase2Moe)
+            assertTrue(
+                "Hardware upgrade banner must stay mounted during $busyPhase",
+                OnDeviceUiProjections.shouldShowHardwareUpgradeBanner(busyGuidance),
+            )
+            assertTrue(
+                "Simple mode hardware card must keep upgrade banner mounted during $busyPhase",
+                OnDeviceUiProjections.projectHardwareHealth(hwApi35, busyPack).showInferPackUpgradeInSimple,
+            )
+        }
+
+        // 2. Missing unknown-sources install permission opens settings and MUST NOT arm pendingAfterRemove.
+        val (permState, permAction) = OnDeviceUiProjections.beginInferPackUpgrade(
+            guidance = splitGuidance,
+            canRequestInstalls = false,
+        )
+        assertEquals(OnDeviceUiProjections.InferPackUpgradeTriggerAction.OPEN_INSTALL_PERMISSION, permAction)
+        assertFalse("Missing install permission must leave pendingAfterRemove=false", permState.pendingAfterRemove)
+
+        // 3. With permission granted: arm pendingAfterRemove -> REMOVING -> user cancels uninstall (READY) -> MUST reset!
+        val (armedState, armedAction) = OnDeviceUiProjections.beginInferPackUpgrade(
+            guidance = splitGuidance,
+            canRequestInstalls = true,
+        )
+        assertEquals(OnDeviceUiProjections.InferPackUpgradeTriggerAction.REMOVE_THEN_INSTALL, armedAction)
+        assertTrue(armedState.pendingAfterRemove)
+        assertFalse(armedState.observedRemoving)
+
+        val (removingState, removingAction) = OnDeviceUiProjections.advancePendingPackUpgradeState(
+            armedState,
+            NativePackPhase.REMOVING,
+        )
+        assertTrue(removingState.pendingAfterRemove)
+        assertTrue(removingState.observedRemoving)
+        assertEquals(OnDeviceUiProjections.PendingPackUpgradeAction.NONE, removingAction)
+
+        // User cancelled uninstall dialog -> phase returns to READY -> pending flag resets so later manual remove won't auto-reinstall!
+        val (cancelledState, cancelledAction) = OnDeviceUiProjections.advancePendingPackUpgradeState(
+            removingState,
+            NativePackPhase.READY,
+        )
+        assertFalse(cancelledState.pendingAfterRemove)
+        assertEquals(OnDeviceUiProjections.PendingPackUpgradeAction.CLEAR_ONLY, cancelledAction)
+
+        // Later manual remove reaching NOT_INSTALLED must NOT auto-reinstall!
+        val (laterManualState, laterManualAction) = OnDeviceUiProjections.advancePendingPackUpgradeState(
+            cancelledState,
+            NativePackPhase.NOT_INSTALLED,
+        )
+        assertFalse(laterManualState.pendingAfterRemove)
+        assertEquals(OnDeviceUiProjections.PendingPackUpgradeAction.NONE, laterManualAction)
+
+        // 4. Successful remove flow: REMOVING -> NOT_INSTALLED -> clears flag and triggers install.
+        val (doneState, doneAction) = OnDeviceUiProjections.advancePendingPackUpgradeState(
+            removingState,
+            NativePackPhase.NOT_INSTALLED,
+        )
+        assertFalse(doneState.pendingAfterRemove)
+        assertEquals(OnDeviceUiProjections.PendingPackUpgradeAction.START_INSTALL_AND_CLEAR, doneAction)
+
+        // 5. ERROR / PERMISSION_REQUIRED also clears pending flag.
+        val (errState, errAction) = OnDeviceUiProjections.advancePendingPackUpgradeState(
+            removingState,
+            NativePackPhase.ERROR,
+        )
+        assertFalse(errState.pendingAfterRemove)
+        assertEquals(OnDeviceUiProjections.PendingPackUpgradeAction.CLEAR_ONLY, errAction)
+
+        // 6. BUNDLED + outdated v0.1.0 -> canReplaceSplitInPlace=false, requiresAppPackageUpdate=true, NO_OP trigger.
+        val bundledV010 = splitV010.copy(installSource = NativePackInstallSource.BUNDLED)
+        val bundledGuidance = OnDeviceUiProjections.projectInferPackGuidance(hwApi35, bundledV010)
+        assertTrue(bundledGuidance.needsUpgrade)
+        assertFalse(bundledGuidance.canReplaceSplitInPlace)
+        assertTrue(bundledGuidance.requiresAppPackageUpdate)
+        val (bundledPending, bundledAction) = OnDeviceUiProjections.beginInferPackUpgrade(
+            guidance = bundledGuidance,
+            canRequestInstalls = true,
+        )
+        assertEquals(
+            OnDeviceUiProjections.InferPackUpgradeTriggerAction.NO_OP_BUNDLED_APP_UPDATE_REQUIRED,
+            bundledAction,
+        )
+        assertFalse(bundledPending.pendingAfterRemove)
+    }
+
+    @Test
+    fun `Preflight block kind maps storage, RAM, battery, thermal, opt-in accurately and quick-switch detects downloaded lighter model`() {
+        val qwen4Q4 = OnDeviceModelCatalog.findById(OnDeviceModelCatalog.QWEN4_35B_Q4_ID)!!
+        val qwen4Q3k = OnDeviceModelCatalog.findById(OnDeviceModelCatalog.QWEN4_35B_Q3K_STORAGE_SAVER_ID)!!
+        val hw12 = DeviceHardwareProfile(totalRamBytes = gib(12), availableRamBytes = gib(6), batteryPercent = 80)
+
+        // Storage block -> INSUFFICIENT_STORAGE (never misclassified as generic network failure).
+        val storageBlocked = OnDeviceUiProjections.projectPreflight(
+            result = DownloadPreflightResult(
+                allowed = false,
+                requiredFreeBytes = gib(40),
+                availableFreeBytes = gib(15),
+                blockReason = "Not enough free storage on device for Qwen4-35B-A3B Q4 (requires >= 40 GB free).",
+                storageOk = false,
+            ),
+            hardware = hw12,
+            isMeteredNetwork = false,
+            wifiOnlyEnabled = true,
+            spec = qwen4Q4,
+        )
+        assertEquals(OnDeviceUiProjections.PreflightBlockKind.INSUFFICIENT_STORAGE, storageBlocked.blockKind)
+
+        // RAM block -> INSUFFICIENT_RAM.
+        val ramBlocked = OnDeviceUiProjections.projectPreflight(
+            result = DownloadPreflightResult(
+                allowed = false,
+                requiredFreeBytes = gib(40),
+                availableFreeBytes = gib(80),
+                blockReason = "Requires at least 12 GB RAM",
+                storageOk = true,
+                ramOk = false,
+            ),
+            hardware = DeviceHardwareProfile(totalRamBytes = gib(8), availableRamBytes = gib(4)),
+            isMeteredNetwork = false,
+            wifiOnlyEnabled = true,
+            spec = qwen4Q4,
+        )
+        assertEquals(OnDeviceUiProjections.PreflightBlockKind.INSUFFICIENT_RAM, ramBlocked.blockKind)
+
+        // Manual opt-in unconfirmed -> MANUAL_OPT_IN_REQUIRED.
+        val optInBlocked = OnDeviceUiProjections.projectPreflight(
+            result = DownloadPreflightResult(
+                allowed = true,
+                requiredFreeBytes = gib(40),
+                availableFreeBytes = gib(80),
+                storageOk = true,
+            ),
+            hardware = hw12,
+            isMeteredNetwork = false,
+            wifiOnlyEnabled = true,
+            spec = qwen4Q3k,
+            manualOptInConfirmed = false,
+        )
+        assertFalse(optInBlocked.allowed)
+        assertEquals(OnDeviceUiProjections.PreflightBlockKind.MANUAL_OPT_IN_REQUIRED, optInBlocked.blockKind)
+
+        // Quick-switch helper detects downloaded lighter model (MiniCPM5-15B) vs non-downloaded model.
+        val stateWithMiniDownloaded = OnDeviceUiState(
+            downloads = mapOf(
+                OnDeviceModelCatalog.MINICPM5_15B_Q4_ID to ModelDownloadProgress(
+                    modelId = OnDeviceModelCatalog.MINICPM5_15B_Q4_ID,
+                    phase = DownloadPhase.DOWNLOADED,
+                ),
+            ),
+        )
+        assertTrue(
+            OnDeviceUiProjections.isModelDownloadedForQuickSwitch(
+                stateWithMiniDownloaded,
+                OnDeviceModelCatalog.MINICPM5_15B_Q4_ID,
+            ),
+        )
+        assertFalse(
+            OnDeviceUiProjections.isModelDownloadedForQuickSwitch(
+                stateWithMiniDownloaded,
+                OnDeviceModelCatalog.SPARK_X2_6_4B_ID,
+            ),
+        )
+    }
+
+    @Test
+    fun `Phase 3 Snapdragon vs Dimensity per-chip routing hides Hexagon on MediaTek and enforces honest HTP badge`() {
+        val baseV030 = NativePackUiState.initial(NativePackSpec.INFER_PACK_BASE_ARM64).copy(
+            phase = NativePackPhase.READY,
+            installSource = NativePackInstallSource.SPLIT_INSTALLED,
+            engineVersion = INFER_PACK_BASE_PINNED_ENGINE_VERSION,
+        )
+        val hexNotInstalled = NativePackUiState.initial(NativePackSpec.INFER_PACK_HEXAGON_ARM64)
+        val hexInstalledSplit = hexNotInstalled.copy(
+            phase = NativePackPhase.READY,
+            installSource = NativePackInstallSource.SPLIT_INSTALLED,
+            engineVersion = INFER_PACK_HEXAGON_PINNED_ENGINE_VERSION,
+        )
+        val hexInstalledBundled = hexNotInstalled.copy(
+            phase = NativePackPhase.READY,
+            installSource = NativePackInstallSource.BUNDLED,
+            engineVersion = INFER_PACK_HEXAGON_PINNED_ENGINE_VERSION,
+        )
+
+        // 1. MediaTek Dimensity 9500: strictly hides Hexagon pack, shows Vulkan + KleidiAI/SME2, zero HTP badges.
+        val dimensityHw = DeviceHardwareProfile(
+            totalRamBytes = gib(16),
+            availableRamBytes = gib(9),
+            socModel = "MT6993",
+            isMediaTek = true,
+            isDimensityFlagship = true,
+            dimensityTier = "9500",
+            isQualcomm = false,
+            hasSme2 = true,
+            hasI8mm = true,
+            hasDotProd = true,
+            vulkanSupported = true,
+            vulkanBlacklisted = false,
+            androidApiLevel = 35,
+            supportsFastGgmlEngine = true,
+            htpArchDetected = "none",
+            hexagonHtpGeneration = "none",
+        )
+        val dimensityProj = OnDeviceUiProjections.projectHardwareHealth(
+            hardware = dimensityHw,
+            inferPack = baseV030,
+            hexagonPack = hexNotInstalled,
+            activeBackend = "",
+            engineFamily = OnDeviceEngineFamily.LINGER_FAST_GGML,
+        )
+        assertFalse("MediaTek must never show Hexagon pack", dimensityProj.hexagonPackGuidance.visible)
+        assertEquals(
+            OnDeviceUiProjections.HexagonPackUiStatus.HIDDEN_NON_QUALCOMM,
+            dimensityProj.hexagonPackGuidance.status,
+        )
+        assertTrue(dimensityProj.isDimensityParallelAccelActive)
+        assertEquals("Vulkan + KleidiAI/SME2", dimensityProj.socAccelerationBadge)
+        assertTrue("Dimensity must never render HTP badge", dimensityProj.isaBadges.none { it.contains("HTP", ignoreCase = true) })
+        assertFalse(dimensityProj.socAccelerationBadge.contains("none", ignoreCase = true))
+
+        // 2. Snapdragon SM8850 without Hexagon pack installed: visible install entry, honest Vulkan backend (never fake HTP).
+        val snapdragonNoPackHw = DeviceHardwareProfile(
+            totalRamBytes = gib(16),
+            availableRamBytes = gib(10),
+            socModel = "SM8850",
+            isQualcomm = true,
+            isSnapdragonFlagship = true,
+            hexagonHtpGeneration = "v81",
+            htpArchDetected = "v81",
+            htpAvailable = false,
+            vulkanSupported = true,
+            vulkanDeviceName = "Adreno 830",
+            androidApiLevel = 35,
+            supportsFastGgmlEngine = true,
+        )
+        val snapNoPackProj = OnDeviceUiProjections.projectHardwareHealth(
+            hardware = snapdragonNoPackHw,
+            inferPack = baseV030,
+            hexagonPack = hexNotInstalled,
+            activeBackend = "Vulkan (Adreno 830)",
+            engineFamily = OnDeviceEngineFamily.LINGER_FAST_GGML,
+        )
+        assertTrue(snapNoPackProj.hexagonPackGuidance.visible)
+        assertEquals(OnDeviceUiProjections.HexagonPackUiStatus.NOT_INSTALLED, snapNoPackProj.hexagonPackGuidance.status)
+        assertEquals("v81", snapNoPackProj.hexagonPackGuidance.detectedArch)
+        assertFalse("Uninstalled Hexagon pack must never report HTP active", snapNoPackProj.hexagonPackGuidance.isHtpActive)
+        assertEquals("Vulkan (Adreno 830)", snapNoPackProj.socAccelerationBadge)
+
+        // 3. Snapdragon with Hexagon pack installed & activeBackend == "hexagon-htp" + v81: honest "Hexagon HTP (v81)".
+        val snapActiveHtpHw = snapdragonNoPackHw.copy(htpAvailable = true, htpSafeModeTripped = false)
+        val snapActiveProj = OnDeviceUiProjections.projectHardwareHealth(
+            hardware = snapActiveHtpHw,
+            inferPack = baseV030,
+            hexagonPack = hexInstalledSplit,
+            activeBackend = OnDeviceUiProjections.NATIVE_BACKEND_HEXAGON_HTP,
+            engineFamily = OnDeviceEngineFamily.LINGER_FAST_GGML,
+        )
+        assertTrue(snapActiveProj.hexagonPackGuidance.visible)
+        assertEquals(OnDeviceUiProjections.HexagonPackUiStatus.INSTALLED, snapActiveProj.hexagonPackGuidance.status)
+        assertTrue(snapActiveProj.hexagonPackGuidance.isHtpActive)
+        assertTrue(snapActiveProj.hexagonPackGuidance.canRemoveSplit)
+        assertFalse(snapActiveProj.hexagonPackGuidance.isBundled)
+        assertEquals("Hexagon HTP (v81)", snapActiveProj.socAccelerationBadge)
+
+        val hudActiveHtp = OnDeviceUiProjections.projectLiveHudExpert(
+            OnDeviceUiState(
+                hardware = snapActiveHtpHw,
+                inferPack = baseV030,
+                hexagonPack = hexInstalledSplit,
+                loadedModelId = OnDeviceModelCatalog.SPARK_X2_6_4B_ID,
+                activeEngineFamily = OnDeviceEngineFamily.LINGER_FAST_GGML,
+                activeBackendLabel = OnDeviceUiProjections.NATIVE_BACKEND_HEXAGON_HTP,
+            ),
+        )
+        assertEquals("Hexagon HTP (v81)", hudActiveHtp.backendPill)
+        assertEquals("Hexagon HTP (v81)", hudActiveHtp.htpActiveBadge)
+
+        // 4. Snapdragon with Hexagon pack installed, but activeBackend is Vulkan -> MUST stay honest Vulkan, not HTP!
+        val snapStandbyProj = OnDeviceUiProjections.projectHardwareHealth(
+            hardware = snapActiveHtpHw,
+            inferPack = baseV030,
+            hexagonPack = hexInstalledSplit,
+            activeBackend = "Vulkan (Adreno 830)",
+            engineFamily = OnDeviceEngineFamily.LINGER_FAST_GGML,
+        )
+        assertFalse(snapStandbyProj.hexagonPackGuidance.isHtpActive)
+        assertEquals("Vulkan (Adreno 830)", snapStandbyProj.socAccelerationBadge)
+
+        // 5. Snapdragon with htpArch == "none" -> NEVER renders "HTP none" or "Hexagon HTP (none)" anywhere!
+        val snapArchNoneHw = snapActiveHtpHw.copy(htpArchDetected = "none", hexagonHtpGeneration = "none")
+        val snapNoneProj = OnDeviceUiProjections.projectHardwareHealth(
+            hardware = snapArchNoneHw,
+            inferPack = baseV030,
+            hexagonPack = hexInstalledSplit,
+            activeBackend = "Hexagon HTP (none)",
+            engineFamily = OnDeviceEngineFamily.LINGER_FAST_GGML,
+        )
+        assertEquals("", snapNoneProj.hexagonPackGuidance.detectedArch)
+        assertFalse(snapNoneProj.hexagonPackGuidance.isHtpActive)
+        assertFalse(snapNoneProj.socAccelerationBadge.contains("none", ignoreCase = true))
+        assertFalse(snapNoneProj.socAccelerationBadge.contains("HTP", ignoreCase = true))
+        assertTrue(snapNoneProj.isaBadges.none { it.contains("none", ignoreCase = true) || it.contains("HTP", ignoreCase = true) })
+
+        val hudArchNone = OnDeviceUiProjections.projectLiveHudExpert(
+            OnDeviceUiState(
+                hardware = snapArchNoneHw,
+                inferPack = baseV030,
+                hexagonPack = hexInstalledSplit,
+                activeBackendLabel = OnDeviceUiProjections.NATIVE_BACKEND_HEXAGON_HTP,
+            ),
+        )
+        assertNull(hudArchNone.htpActiveBadge)
+        assertFalse(hudArchNone.backendPill.contains("none", ignoreCase = true))
+        assertFalse(hudArchNone.backendPill.contains("HTP", ignoreCase = true))
+
+        // 6. BUNDLED Hexagon pack shows honest bundled flag without remove button; IN_PROGRESS preserves progress %.
+        val bundledHex = OnDeviceUiProjections.projectHexagonPackGuidance(snapActiveHtpHw, hexInstalledBundled)
+        assertTrue(bundledHex.isBundled)
+        assertFalse(bundledHex.canRemoveSplit)
+
+        val downloadingHex = OnDeviceUiProjections.projectHexagonPackGuidance(
+            snapActiveHtpHw,
+            hexNotInstalled.copy(
+                phase = NativePackPhase.DOWNLOADING,
+                downloadedBytes = 3_500_000L,
+                totalBytes = 7_000_000L,
+            ),
+        )
+        assertEquals(OnDeviceUiProjections.HexagonPackUiStatus.IN_PROGRESS, downloadingHex.status)
+        assertEquals(50, downloadingHex.progressPercent)
+
+        // 7. Defensive UNSUPPORTED_SOC / UNSUPPORTED_API hide retry button; transient errors allow retry.
+        val errHex = OnDeviceUiProjections.projectHexagonPackGuidance(
+            snapActiveHtpHw,
+            hexNotInstalled.copy(
+                phase = NativePackPhase.ERROR,
+                errorCode = NativePackErrorCode.UNSUPPORTED_SOC,
+            ),
+        )
+        assertEquals(OnDeviceUiProjections.HexagonPackUiStatus.ERROR, errHex.status)
+        assertEquals(OnDeviceUiProjections.HexagonPackErrorKind.UNSUPPORTED_SOC, errHex.errorKind)
+        assertFalse("Terminal UNSUPPORTED_SOC error must hide Retry CTA", errHex.canRetry)
+
+        val errApiHex = OnDeviceUiProjections.projectHexagonPackGuidance(
+            snapActiveHtpHw,
+            hexNotInstalled.copy(
+                phase = NativePackPhase.ERROR,
+                errorCode = NativePackErrorCode.UNSUPPORTED_ANDROID_API,
+            ),
+        )
+        assertFalse("Terminal UNSUPPORTED_API error must hide Retry CTA", errApiHex.canRetry)
+
+        val errNetHex = OnDeviceUiProjections.projectHexagonPackGuidance(
+            snapActiveHtpHw,
+            hexNotInstalled.copy(
+                phase = NativePackPhase.ERROR,
+                errorCode = NativePackErrorCode.NETWORK,
+            ),
+        )
+        assertTrue("Transient NETWORK error must allow Retry CTA", errNetHex.canRetry)
+
+        // 8. Non-DOWNLOADING busy phases (REMOVING / RESOLVING / VERIFYING / INSTALLING) with stale
+        //    downloadedBytes == totalBytes MUST output progressPercent == null (never fake 100%) and
+        //    Simple mode REMOVING MUST map to dedicated REMOVING copy + synchronous double-tap guard.
+        for (nonDownloadBusyPhase in listOf(
+            NativePackPhase.REMOVING,
+            NativePackPhase.RESOLVING,
+            NativePackPhase.VERIFYING,
+            NativePackPhase.INSTALLING,
+        )) {
+            val staleBytesPack = hexNotInstalled.copy(
+                phase = nonDownloadBusyPhase,
+                downloadedBytes = 7_759_802L,
+                totalBytes = 7_759_802L,
+            )
+            val busyProj = OnDeviceUiProjections.projectHexagonPackGuidance(snapActiveHtpHw, staleBytesPack)
+            assertEquals(OnDeviceUiProjections.HexagonPackUiStatus.IN_PROGRESS, busyProj.status)
+            assertNull(
+                "Busy phase $nonDownloadBusyPhase must not emit stale 100% progressPercent",
+                busyProj.progressPercent,
+            )
+        }
+        assertEquals(
+            OnDeviceUiProjections.SimpleHexagonBusyCopyKind.REMOVING,
+            OnDeviceUiProjections.resolveSimpleHexagonBusyCopyKind(NativePackPhase.REMOVING, null),
+        )
+        assertEquals(
+            OnDeviceUiProjections.SimpleHexagonBusyCopyKind.DOWNLOADING_WITH_PERCENT,
+            OnDeviceUiProjections.resolveSimpleHexagonBusyCopyKind(NativePackPhase.DOWNLOADING, 50),
+        )
+        assertEquals(
+            OnDeviceUiProjections.SimpleHexagonBusyCopyKind.PREPARING_OR_INSTALLING,
+            OnDeviceUiProjections.resolveSimpleHexagonBusyCopyKind(NativePackPhase.INSTALLING, null),
+        )
+        assertTrue(OnDeviceUiProjections.canStartHexagonPackAction(localActionBusy = false, packIsBusy = false))
+        assertFalse(OnDeviceUiProjections.canStartHexagonPackAction(localActionBusy = true, packIsBusy = false))
+        assertFalse(OnDeviceUiProjections.canStartHexagonPackAction(localActionBusy = false, packIsBusy = true))
+    }
+
+    @Test
+    fun `Phase 3 HTP safe mode recovery banner and race-guarded reset executor handle recovery, reentrancy, and CancellationException`() {
+        val snapTrippedHw = DeviceHardwareProfile(
+            totalRamBytes = gib(16),
+            availableRamBytes = gib(9),
+            socModel = "SM8850",
+            isQualcomm = true,
+            isSnapdragonFlagship = true,
+            hexagonHtpGeneration = "v81",
+            htpArchDetected = "v81",
+            htpAvailable = false,
+            htpSafeModeTripped = true,
+            vulkanSupported = true,
+            vulkanDeviceName = "Adreno 830",
+            androidApiLevel = 35,
+            supportsFastGgmlEngine = true,
+        )
+        val hexInstalled = NativePackUiState.initial(NativePackSpec.INFER_PACK_HEXAGON_ARM64).copy(
+            phase = NativePackPhase.READY,
+            installSource = NativePackInstallSource.SPLIT_INSTALLED,
+            engineVersion = INFER_PACK_HEXAGON_PINNED_ENGINE_VERSION,
+        )
+        val trippedState = OnDeviceUiState(
+            hardware = snapTrippedHw,
+            hexagonPack = hexInstalled,
+            loadedModelId = OnDeviceModelCatalog.SPARK_X2_6_4B_ID,
+            activeEngineFamily = OnDeviceEngineFamily.LINGER_FAST_GGML,
+            activeBackendLabel = OnDeviceUiProjections.NATIVE_BACKEND_HEXAGON_HTP,
+        )
+
+        // Simple HUD surfaces HTP_SAFE_MODE_FALLBACK; Expert HUD falls back honestly and shows banner.
+        assertEquals(
+            OnDeviceUiProjections.LiveHudSimpleStatus.HTP_SAFE_MODE_FALLBACK,
+            OnDeviceUiProjections.projectLiveHudSimple(trippedState),
+        )
+        val expertHud = OnDeviceUiProjections.projectLiveHudExpert(trippedState)
+        assertTrue(expertHud.htpSafeModeTripped)
+        assertNull("Tripped safe mode must never claim Hexagon HTP active", expertHud.htpActiveBadge)
+        assertEquals("Vulkan (Adreno 830)", expertHud.backendPill)
+
+        val banner = OnDeviceUiProjections.projectHtpSafeModeBanner(trippedState)
+        assertTrue(banner.visible)
+        assertTrue(banner.canReset)
+        assertEquals("Vulkan (Adreno 830)", banner.fallbackBackendLabel)
+
+        // Re-tripped safe mode while local resetState is still RECOVERED MUST normalize back to IDLE
+        // so UI never displays green "Recovered" copy alongside an active "Reset" button.
+        val recoveredResetState = OnDeviceUiProjections.HtpSafeModeRecoveryState(
+            phase = OnDeviceUiProjections.HtpSafeModeResetPhase.RECOVERED,
+            inProgress = false,
+        )
+        val retrippedBanner = OnDeviceUiProjections.projectHtpSafeModeBanner(trippedState, recoveredResetState)
+        assertTrue(retrippedBanner.visible)
+        assertTrue(retrippedBanner.canReset)
+        assertEquals(OnDeviceUiProjections.HtpSafeModeResetPhase.IDLE, retrippedBanner.resetState.phase)
+
+        // Simple-mode HUD yields RECOVERED banner to active runtime statuses (GENERATING / THERMAL / MEMORY_SELF_PROTECTED).
+        val recoveredIdleState = trippedState.copy(
+            hardware = snapTrippedHw.copy(htpSafeModeTripped = false, htpAvailable = true, thermalStatus = "nominal"),
+            isGenerating = false,
+        )
+        val recoveredBanner = OnDeviceUiProjections.projectHtpSafeModeBanner(recoveredIdleState, recoveredResetState)
+        assertTrue(recoveredBanner.visible)
+        assertTrue(OnDeviceUiProjections.shouldShowSimpleHudHtpBanner(recoveredIdleState, recoveredBanner))
+
+        val generatingState = recoveredIdleState.copy(isGenerating = true, enginePhase = EngineRuntimePhase.GENERATING)
+        assertFalse(
+            "RECOVERED banner must yield when Simple HUD enters GENERATING",
+            OnDeviceUiProjections.shouldShowSimpleHudHtpBanner(generatingState, recoveredBanner),
+        )
+        val thermalState = recoveredIdleState.copy(
+            hardware = recoveredIdleState.hardware.copy(thermalStatus = "fair"),
+        )
+        assertFalse(
+            "RECOVERED banner must yield when Simple HUD enters THERMAL_PACING",
+            OnDeviceUiProjections.shouldShowSimpleHudHtpBanner(thermalState, recoveredBanner),
+        )
+        val memProtectedState = recoveredIdleState.copy(
+            loadedModelId = OnDeviceModelCatalog.QWEN4_35B_Q4_ID,
+            liveHud = LiveInferenceHudSample(memoryTrimState = "budget_parked", residentExpertsMb = 1200),
+        )
+        assertFalse(
+            "RECOVERED banner must yield when Simple HUD enters MEMORY_SELF_PROTECTED",
+            OnDeviceUiProjections.shouldShowSimpleHudHtpBanner(memProtectedState, recoveredBanner),
+        )
+
+        // Non-Qualcomm device hides safe-mode banner even if flag is erroneously true.
+        val dimensityBanner = OnDeviceUiProjections.projectHtpSafeModeBanner(
+            trippedState.copy(hardware = snapTrippedHw.copy(isQualcomm = false, isMediaTek = true)),
+        )
+        assertFalse(dimensityBanner.visible)
+
+        // Reset executor: successful recovery transitions IDLE -> RESETTING -> RECOVERED.
+        runBlocking {
+            val transitions = mutableListOf<OnDeviceUiProjections.HtpSafeModeResetPhase>()
+            val result = OnDeviceUiProjections.executeHtpSafeModeReset(
+                currentState = OnDeviceUiProjections.HtpSafeModeRecoveryState(),
+                onStateChange = { transitions += it.phase },
+                performReset = { true },
+                isStillTrippedAfterReset = { false },
+            )
+            assertEquals(OnDeviceUiProjections.HtpSafeModeResetPhase.RECOVERED, result.phase)
+            assertFalse(result.inProgress)
+            assertEquals(
+                listOf(
+                    OnDeviceUiProjections.HtpSafeModeResetPhase.RESETTING,
+                    OnDeviceUiProjections.HtpSafeModeResetPhase.RECOVERED,
+                ),
+                transitions,
+            )
+
+            // Re-entrancy guard ignores duplicate calls while inProgress == true.
+            var resetInvocations = 0
+            val busyState = OnDeviceUiProjections.HtpSafeModeRecoveryState(
+                phase = OnDeviceUiProjections.HtpSafeModeResetPhase.RESETTING,
+                inProgress = true,
+            )
+            val ignored = OnDeviceUiProjections.executeHtpSafeModeReset(
+                currentState = busyState,
+                onStateChange = { fail("Re-entrant call must not mutate state") },
+                performReset = {
+                    resetInvocations += 1
+                    true
+                },
+                isStillTrippedAfterReset = { false },
+            )
+            assertEquals(0, resetInvocations)
+            assertTrue(ignored.inProgress)
+
+            // Still tripped after reset -> STILL_TRIPPED.
+            val stillTripped = OnDeviceUiProjections.executeHtpSafeModeReset(
+                currentState = OnDeviceUiProjections.HtpSafeModeRecoveryState(),
+                onStateChange = {},
+                performReset = { true },
+                isStillTrippedAfterReset = { true },
+            )
+            assertEquals(OnDeviceUiProjections.HtpSafeModeResetPhase.STILL_TRIPPED, stillTripped.phase)
+
+            // Failed reset -> FAILED.
+            val failed = OnDeviceUiProjections.executeHtpSafeModeReset(
+                currentState = OnDeviceUiProjections.HtpSafeModeRecoveryState(),
+                onStateChange = {},
+                performReset = { false },
+                isStillTrippedAfterReset = { true },
+            )
+            assertEquals(OnDeviceUiProjections.HtpSafeModeResetPhase.FAILED, failed.phase)
+
+            // Explicit CancellationException rethrow (never swallowed).
+            var cancelledCaught = false
+            var stateAfterCancel: OnDeviceUiProjections.HtpSafeModeRecoveryState? = null
+            try {
+                OnDeviceUiProjections.executeHtpSafeModeReset(
+                    currentState = OnDeviceUiProjections.HtpSafeModeRecoveryState(),
+                    onStateChange = { stateAfterCancel = it },
+                    performReset = { throw CancellationException("cancelled") },
+                    isStillTrippedAfterReset = { true },
+                )
+            } catch (_: CancellationException) {
+                cancelledCaught = true
+            }
+            assertTrue("CancellationException must be rethrown", cancelledCaught)
+            assertEquals(OnDeviceUiProjections.HtpSafeModeResetPhase.IDLE, stateAfterCancel?.phase)
+            assertFalse(stateAfterCancel?.inProgress == true)
+
+            // Pack action re-entrancy guard & CancellationException rethrow.
+            var busyFlag = false
+            assertTrue(
+                OnDeviceUiProjections.executePackActionGuarded(
+                    isBusy = { busyFlag },
+                    setBusy = { busyFlag = it },
+                    action = {},
+                ),
+            )
+            assertFalse(busyFlag)
+            busyFlag = true
+            assertFalse(
+                OnDeviceUiProjections.executePackActionGuarded(
+                    isBusy = { busyFlag },
+                    setBusy = { busyFlag = it },
+                    action = { fail("Must skip while busy") },
+                ),
+            )
+            busyFlag = false
+            var packCancelCaught = false
+            try {
+                OnDeviceUiProjections.executePackActionGuarded(
+                    isBusy = { busyFlag },
+                    setBusy = { busyFlag = it },
+                    action = { throw CancellationException("pack-cancel") },
+                )
+            } catch (_: CancellationException) {
+                packCancelCaught = true
+            }
+            assertTrue("Pack action CancellationException must be rethrown", packCancelCaught)
+            assertFalse("Busy flag must reset after CancellationException", busyFlag)
+        }
+    }
+
+    @Test
+    fun `Phase 3 native IQ4_NL Engram UFS offload classifies ABI v3 active vs v2 upgrade and strictly hides on MiniCPM5 and dense models`() {
+        val qwen4Q4 = OnDeviceModelCatalog.findById(OnDeviceModelCatalog.QWEN4_35B_Q4_ID)!!
+        val qwen4Q3k = OnDeviceModelCatalog.findById(OnDeviceModelCatalog.QWEN4_35B_Q3K_STORAGE_SAVER_ID)!!
+        val miniCpm5 = OnDeviceModelCatalog.findById(OnDeviceModelCatalog.MINICPM5_15B_Q4_ID)!!
+        val spark4b = OnDeviceModelCatalog.findById(OnDeviceModelCatalog.SPARK_X2_6_4B_ID)!!
+        val miniCpmV = OnDeviceModelCatalog.findById("minicpm-v-4.7-1b-q4km")!!
+        val liteRtQwen = OnDeviceModelCatalog.findById("qwen3-4b-instruct-2507")!!
+
+        val packV030 = NativePackUiState.initial(NativePackSpec.INFER_PACK_BASE_ARM64).copy(
+            phase = NativePackPhase.READY,
+            installSource = NativePackInstallSource.SPLIT_INSTALLED,
+            engineVersion = "0.3.0",
+        )
+        val packV020 = packV030.copy(engineVersion = "0.2.0")
+        val packMissing = NativePackUiState.initial(NativePackSpec.INFER_PACK_BASE_ARM64)
+
+        // 1. Qwen4-35B-A3B Q4 & Q3_K with v0.3.0 (ABI v3) -> ACTIVE_ABI_V3.
+        for (qwenSpec in listOf(qwen4Q4, qwen4Q3k)) {
+            val active = OnDeviceUiProjections.projectEngramOffload(qwenSpec, packV030)
+            assertEquals(OnDeviceUiProjections.EngramOffloadUiStatus.ACTIVE_ABI_V3, active.status)
+            assertTrue(active.isApplicable)
+            assertTrue(active.isActive)
+            assertFalse(active.needsUpgradeToV3)
+            assertEquals("0.3.0", active.installedEngineVersion)
+
+            // Legacy v0.2.0 (ABI v2) -> UPGRADE_FOR_IQ4_NL.
+            val upgrade = OnDeviceUiProjections.projectEngramOffload(qwenSpec, packV020)
+            assertEquals(OnDeviceUiProjections.EngramOffloadUiStatus.UPGRADE_FOR_IQ4_NL, upgrade.status)
+            assertTrue(upgrade.isApplicable)
+            assertFalse(upgrade.isActive)
+            assertTrue(upgrade.needsUpgradeToV3)
+            assertEquals("0.2.0", upgrade.installedEngineVersion)
+            assertEquals("0.3.0", upgrade.targetEngineVersion)
+
+            // Missing base pack -> ENGINE_PACK_MISSING.
+            val missing = OnDeviceUiProjections.projectEngramOffload(qwenSpec, packMissing)
+            assertEquals(OnDeviceUiProjections.EngramOffloadUiStatus.ENGINE_PACK_MISSING, missing.status)
+            assertTrue(missing.isApplicable)
+            assertFalse(missing.isActive)
+        }
+
+        // 2. MiniCPM5-15B-A2.5B and all dense / LiteRT models -> STRICTLY NOT_APPLICABLE even with v0.3.0!
+        for (nonEngramSpec in listOf(miniCpm5, spark4b, miniCpmV, liteRtQwen)) {
+            assertFalse(
+                "${nonEngramSpec.id} must NOT report Engram offload support",
+                OnDeviceUiProjections.supportsNativeIq4NlEngramOffload(nonEngramSpec),
+            )
+            val proj = OnDeviceUiProjections.projectEngramOffload(nonEngramSpec, packV030)
+            assertEquals(OnDeviceUiProjections.EngramOffloadUiStatus.NOT_APPLICABLE, proj.status)
+            assertFalse(proj.isApplicable)
+            assertFalse(proj.isActive)
+            assertFalse(proj.needsUpgradeToV3)
+        }
+
+        // 3. Live HUD projection exposes ACTIVE_ABI_V3 for Qwen4-35B and strictly NOT_APPLICABLE for MiniCPM5.
+        val hw16 = DeviceHardwareProfile(totalRamBytes = gib(16), availableRamBytes = gib(10), androidApiLevel = 35, supportsFastGgmlEngine = true)
+        val qwenHud = OnDeviceUiProjections.projectLiveHudExpert(
+            OnDeviceUiState(
+                hardware = hw16,
+                inferPack = packV030,
+                loadedModelId = qwen4Q4.id,
+            ),
+        )
+        assertEquals(OnDeviceUiProjections.EngramOffloadUiStatus.ACTIVE_ABI_V3, qwenHud.engramOffload.status)
+
+        val miniHud = OnDeviceUiProjections.projectLiveHudExpert(
+            OnDeviceUiState(
+                hardware = hw16,
+                inferPack = packV030,
+                loadedModelId = miniCpm5.id,
+            ),
+        )
+        assertEquals(OnDeviceUiProjections.EngramOffloadUiStatus.NOT_APPLICABLE, miniHud.engramOffload.status)
+        assertFalse(miniHud.engramOffload.isApplicable)
+    }
+
+    @Test
+    fun `Non-zh Kotlin UI files and test files contain zero raw CJK characters`() {
+        val cjkRegex = Regex("""[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]""")
+        val relativePaths = listOf(
+            "src/main/kotlin/dev/oldwinter/lingerx/ui/components/OnDeviceUiProjections.kt",
+            "src/main/kotlin/dev/oldwinter/lingerx/ui/components/OnDeviceHardwareCard.kt",
+            "src/main/kotlin/dev/oldwinter/lingerx/ui/components/OnDeviceModelCenter.kt",
+            "src/main/kotlin/dev/oldwinter/lingerx/ui/components/OnDeviceLiveHud.kt",
+            "src/main/kotlin/dev/oldwinter/lingerx/ui/screens/OnDeviceSettingsScreen.kt",
+            "src/main/kotlin/dev/oldwinter/lingerx/ui/screens/LocalChatScreen.kt",
+            "src/test/kotlin/dev/oldwinter/lingerx/ui/components/OnDeviceUiProjectionsTest.kt",
+        )
+        for (rel in relativePaths) {
+            val candidates = listOf(
+                File(rel),
+                File("app/$rel"),
+                File("mobile/android/app/$rel"),
+            )
+            val file = candidates.firstOrNull { it.isFile }
+                ?: error("Could not locate $rel from cwd=${File(".").absolutePath}")
+            val content = file.readText(Charsets.UTF_8)
+            assertFalse(
+                "Non-zh source file $rel must contain 0 raw CJK characters",
+                cjkRegex.containsMatchIn(content),
+            )
+        }
+    }
+
+    @Test
+    fun `projectLiveHudExpert and projectHardwareHealth guard non-finite metrics and saturate token sums`() {
+        val badValues = listOf(
+            Double.POSITIVE_INFINITY,
+            Double.NEGATIVE_INFINITY,
+            Double.NaN,
+            -12.5,
+        )
+        val pack = NativePackUiState.initial(NativePackSpec.INFER_PACK_BASE_ARM64)
+
+        for (bad in badValues) {
+            // 1. HardwareHealthProjection degrades non-finite/negative UFS read speed to 0.0 and UNTESTED.
+            val hw = DeviceHardwareProfile(
+                totalRamBytes = gib(12),
+                availableRamBytes = gib(6),
+                ufsSequentialReadMbPerSec = bad,
+            )
+            val hwProj = OnDeviceUiProjections.projectHardwareHealth(hw, pack)
+            assertEquals("ufsReadMbPerSec=$bad must degrade to 0.0", 0.0, hwProj.ufsReadMbPerSec, 0.0)
+            assertTrue("ufsReadMbPerSec must always be finite", hwProj.ufsReadMbPerSec.isFinite())
+            assertEquals(OnDeviceUiProjections.UfsSpeedTier.UNTESTED, hwProj.ufsTier)
+
+            // 2. LiveHudExpertProjection degrades non-finite/negative liveHud metrics to "--" / null.
+            val liveState = OnDeviceUiState(
+                hardware = hw,
+                loadedModelId = OnDeviceModelCatalog.QWEN4_35B_Q4_ID,
+                liveHud = LiveInferenceHudSample(
+                    phase = HudSamplePhase.DECODE,
+                    ttftMs = 150L,
+                    prefillTokPerSec = bad,
+                    decodeTokPerSec = bad,
+                    promptTokens = Int.MAX_VALUE,
+                    generatedTokens = 100,
+                    contextCapacityTokens = 32768,
+                    rssMb = 4096,
+                    kvCacheMb = 256,
+                    flashMoeCacheHitRate = bad,
+                    ioStallMs = bad,
+                    residentExpertsMb = 1200,
+                    specAcceptRate = bad,
+                ),
+            )
+            val hud = OnDeviceUiProjections.projectLiveHudExpert(liveState)
+            assertEquals("prefill=$bad must format as --", "--", hud.prefillTokSecLabel)
+            assertEquals("decode=$bad must format as --", "--", hud.decodeTokSecLabel)
+            assertNull("flashMoeCacheHitRate=$bad must degrade to null", hud.flashMoeHitRatePct)
+            assertNull("ioStallMs=$bad must degrade to null", hud.ioStallMs)
+            assertNull("specAcceptRate=$bad must degrade to null", hud.specAcceptRatePct)
+            assertEquals(
+                "Int.MAX_VALUE + 100 must saturate to Int.MAX_VALUE instead of wrapping negative",
+                Int.MAX_VALUE,
+                hud.contextUsedTokens,
+            )
+
+            // 3. Fallback assistant metrics with Infinity / NaN / negative also degrade safely.
+            val fallbackSession = LocalChatSession(
+                id = "s_bad",
+                title = "Bad Metrics",
+                createdAtMs = 1L,
+                updatedAtMs = 2L,
+                messages = listOf(
+                    LocalChatMessage(
+                        id = "a_bad",
+                        role = "assistant",
+                        content = "ok",
+                        metrics = LocalInferenceMetrics(
+                            ttftMs = 100L,
+                            prefillTokensPerSecond = bad,
+                            tokensPerSecond = bad,
+                            promptTokens = -50,
+                            generatedTokens = -20,
+                            flashMoeCacheHitRate = bad,
+                            ioStallMs = bad,
+                            specAcceptRate = bad,
+                        ),
+                    ),
+                ),
+            )
+            val fallbackState = OnDeviceUiState(
+                hardware = hw,
+                loadedModelId = OnDeviceModelCatalog.QWEN4_35B_Q4_ID,
+                sessions = listOf(fallbackSession),
+                activeSessionId = fallbackSession.id,
+                liveHud = null,
+            )
+            val fbHud = OnDeviceUiProjections.projectLiveHudExpert(fallbackState)
+            assertEquals("--", fbHud.prefillTokSecLabel)
+            assertEquals("--", fbHud.decodeTokSecLabel)
+            assertEquals("Negative token counts must clamp to 0", 0, fbHud.contextUsedTokens)
+            assertNull(fbHud.flashMoeHitRatePct)
+            assertNull(fbHud.ioStallMs)
+            assertNull(fbHud.specAcceptRatePct)
+        }
+    }
+
+    @Test
+    fun `compareSemver implements SemVer 2_0_0 pre-release precedence and build metadata rules`() {
+        // Pre-release MUST be strictly less than matching release.
+        assertTrue(OnDeviceUiProjections.compareSemver("0.2.0-rc.1", "0.2.0") < 0)
+        assertTrue(OnDeviceUiProjections.compareSemver("0.2.0", "0.2.0-rc.1") > 0)
+        assertTrue(OnDeviceUiProjections.compareSemver("v0.2.0-rc.1+build.9", "0.2.0") < 0)
+
+        // Build metadata (+...) MUST be ignored even if it contains hyphens.
+        assertEquals(0, OnDeviceUiProjections.compareSemver("0.2.0+build.1", "0.2.0+build.2"))
+        assertEquals(0, OnDeviceUiProjections.compareSemver("0.2.0+build-rc.1", "0.2.0"))
+        assertEquals(0, OnDeviceUiProjections.compareSemver("0.2.0-rc.1+sha.aaa", "0.2.0-rc.1+sha.bbb"))
+
+        // SemVer 2.0.0 section 11 canonical precedence chain.
+        val chain = listOf(
+            "1.0.0-alpha",
+            "1.0.0-alpha.1",
+            "1.0.0-alpha.beta",
+            "1.0.0-beta",
+            "1.0.0-beta.2",
+            "1.0.0-beta.11",
+            "1.0.0-rc.1",
+            "1.0.0",
+        )
+        for (i in 0 until chain.size - 1) {
+            assertTrue(
+                "Expected ${chain[i]} < ${chain[i + 1]}",
+                OnDeviceUiProjections.compareSemver(chain[i], chain[i + 1]) < 0,
+            )
+            assertTrue(
+                "Expected ${chain[i + 1]} > ${chain[i]}",
+                OnDeviceUiProjections.compareSemver(chain[i + 1], chain[i]) > 0,
+            )
+        }
+
+        // Numeric vs numeric and numeric vs alphanumeric pre-release identifiers.
+        assertTrue(OnDeviceUiProjections.compareSemver("0.2.0-rc.2", "0.2.0-rc.10") < 0)
+        assertTrue(OnDeviceUiProjections.compareSemver("0.2.0-1", "0.2.0-alpha") < 0)
+
+        // projectInferPackGuidance MUST report UPGRADE_AVAILABLE when installed is 0.2.0-rc.1 and target is 0.2.0.
+        val hw = DeviceHardwareProfile(totalRamBytes = gib(12), androidApiLevel = 35, supportsFastGgmlEngine = true)
+        val rcPack = NativePackUiState(
+            packId = NativePackSpec.INFER_PACK_BASE_ARM64.id,
+            splitName = NativePackSpec.INFER_PACK_BASE_ARM64.splitName,
+            phase = NativePackPhase.READY,
+            installSource = NativePackInstallSource.SPLIT_INSTALLED,
+            engineVersion = "0.2.0-rc.1",
+            installedSha256 = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+        )
+        val guidance = OnDeviceUiProjections.projectInferPackGuidance(hw, rcPack, targetEngineVersion = "0.2.0")
+        assertEquals(OnDeviceUiProjections.InferPackUpgradeStatus.UPGRADE_AVAILABLE, guidance.status)
+        assertTrue(guidance.needsUpgrade)
+
+        // Strict SemVer 2.0.0 rejects malformed versions: they MUST compare < 0 against "0.3.0" and NEVER yield UP_TO_DATE.
+        val malformedVersions = listOf(
+            "0.3.x",
+            "0.3.0-",
+            "0.3",
+            "0.03.0",
+            "0.3.0+",
+            "0.3.0.1",
+            "",
+            "bad",
+            "0.3.0-01",
+            "0.3.0-rc..1",
+            "0.3.0+build..1",
+            "0.3.0+a+b",
+            "vv0.3.0",
+            "vV0.3.0",
+        )
+        for (badVer in malformedVersions) {
+            assertNull("parseStrictSemver('$badVer') must return null", OnDeviceUiProjections.parseStrictSemver(badVer))
+            assertTrue(
+                "compareSemver('$badVer', '0.3.0') must be < 0",
+                OnDeviceUiProjections.compareSemver(badVer, "0.3.0") < 0,
+            )
+            assertTrue(
+                "compareSemver('0.3.0', '$badVer') must be > 0",
+                OnDeviceUiProjections.compareSemver("0.3.0", badVer) > 0,
+            )
+            val badPack = rcPack.copy(engineVersion = badVer)
+            val badGuidance = OnDeviceUiProjections.projectInferPackGuidance(hw, badPack, targetEngineVersion = "0.3.0")
+            assertEquals(
+                "Malformed installed version '$badVer' must never yield UP_TO_DATE",
+                OnDeviceUiProjections.InferPackUpgradeStatus.UPGRADE_AVAILABLE,
+                badGuidance.status,
+            )
+            assertTrue(badGuidance.needsUpgrade)
+        }
+
+        // Valid SemVer 2.0.0 edge cases: zero pre-release, alphanumeric pre-release with leading zero, numeric build metadata with leading zero.
+        assertNotNull(OnDeviceUiProjections.parseStrictSemver("0.3.0-0"))
+        assertNotNull(OnDeviceUiProjections.parseStrictSemver("0.3.0-0a"))
+        assertNotNull(OnDeviceUiProjections.parseStrictSemver("0.3.0+001"))
+        assertTrue(OnDeviceUiProjections.compareSemver("0.3.0-0", "0.3.0") < 0)
+        assertTrue(OnDeviceUiProjections.compareSemver("0.3.0-0a", "0.3.0") < 0)
+        assertEquals(0, OnDeviceUiProjections.compareSemver("0.3.0+001", "0.3.0"))
+    }
+
+    @Test
+    fun `projectEngramOffload and projectInferPackGuidance agree on strict raw SemVer validation without double v-prefix stripping`() {
+        val hw = DeviceHardwareProfile(
+            totalRamBytes = gib(16),
+            availableRamBytes = gib(10),
+            androidApiLevel = 35,
+            supportsFastGgmlEngine = true,
+        )
+        val qwen4 = OnDeviceModelCatalog.findById(OnDeviceModelCatalog.QWEN4_35B_Q4_ID)!!
+        val basePack = NativePackUiState(
+            packId = NativePackSpec.INFER_PACK_BASE_ARM64.id,
+            splitName = NativePackSpec.INFER_PACK_BASE_ARM64.splitName,
+            phase = NativePackPhase.READY,
+            installSource = NativePackInstallSource.SPLIT_INSTALLED,
+            engineVersion = "0.3.0",
+            installedSha256 = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+        )
+
+        // Valid single-or-no v-prefix versions yield ACTIVE_ABI_V3 and UP_TO_DATE consistently.
+        for (validVer in listOf("0.3.0", "v0.3.0", "V0.3.0")) {
+            val pack = basePack.copy(engineVersion = validVer)
+            val engram = OnDeviceUiProjections.projectEngramOffload(qwen4, pack, targetEngineVersion = "0.3.0")
+            val guidance = OnDeviceUiProjections.projectInferPackGuidance(hw, pack, targetEngineVersion = "0.3.0")
+            assertEquals(
+                "Valid version '$validVer' must activate Engram ABI v3",
+                OnDeviceUiProjections.EngramOffloadUiStatus.ACTIVE_ABI_V3,
+                engram.status,
+            )
+            assertTrue(engram.isActive)
+            assertFalse(engram.needsUpgradeToV3)
+            assertEquals(
+                "Valid version '$validVer' must report UP_TO_DATE",
+                OnDeviceUiProjections.InferPackUpgradeStatus.UP_TO_DATE,
+                guidance.status,
+            )
+        }
+
+        // Double v-prefix, pre-release, and malformed versions MUST NEVER report ACTIVE_ABI_V3 or UP_TO_DATE.
+        for (badVer in listOf("vv0.3.0", "vV0.3.0", "Vv0.3.0", "0.3.0-rc.1", "0.3.x", "0.3", "")) {
+            val pack = basePack.copy(engineVersion = badVer)
+            val engram = OnDeviceUiProjections.projectEngramOffload(qwen4, pack, targetEngineVersion = "0.3.0")
+            val guidance = OnDeviceUiProjections.projectInferPackGuidance(hw, pack, targetEngineVersion = "0.3.0")
+            assertEquals(
+                "Malformed/pre-release version '$badVer' must NOT report ACTIVE_ABI_V3",
+                OnDeviceUiProjections.EngramOffloadUiStatus.UPGRADE_FOR_IQ4_NL,
+                engram.status,
+            )
+            assertFalse(engram.isActive)
+            assertTrue(engram.needsUpgradeToV3)
+            assertEquals(
+                "Malformed/pre-release version '$badVer' must report UPGRADE_AVAILABLE consistently",
+                OnDeviceUiProjections.InferPackUpgradeStatus.UPGRADE_AVAILABLE,
+                guidance.status,
+            )
+            assertTrue(guidance.needsUpgrade)
+        }
     }
 }

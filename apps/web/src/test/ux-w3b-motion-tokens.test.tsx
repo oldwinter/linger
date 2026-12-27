@@ -15,9 +15,8 @@ function readSource(relPath: string): string {
 }
 
 describe("UX Wave 3B motion, Town semantic tokens, emoji, and tabular-nums invariants", () => {
-  it("keeps all 6 swept status-dot files free of animate-pulse while preserving legitimate REC indicator", () => {
+  it("keeps all 5 swept status-dot files free of animate-pulse while preserving legitimate REC indicator", () => {
     const sweptFiles = [
-      "features/rooms/primary-navigation/ambient-status-bar.tsx",
       "features/rooms/action-center/live-center-ui.ts",
       "features/rooms/action-center/live-center-rows.tsx",
       "features/crew/crew-analysis-progress.tsx",

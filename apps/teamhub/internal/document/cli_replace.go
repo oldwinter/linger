@@ -26,6 +26,9 @@ type ReplaceAgentDocumentBodyResult struct {
 }
 
 func (s *Service) ReplaceAgentDocumentBody(ctx context.Context, input ReplaceAgentDocumentBodyInput) (ReplaceAgentDocumentBodyResult, error) {
+	if input.Principal != nil && !input.Principal.AllowsDocumentTarget(input.DocumentID) {
+		return ReplaceAgentDocumentBodyResult{}, ErrNotFound
+	}
 	if s == nil || s.pool == nil || input.Content == nil || input.Principal == nil || input.DocumentID == "" || input.BaseRevisionID == "" || len(input.OperationID) < 8 || len(input.OperationID) > 128 {
 		return ReplaceAgentDocumentBodyResult{}, ErrInvalidInput
 	}

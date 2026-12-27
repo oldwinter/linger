@@ -15,6 +15,7 @@ import (
 )
 
 func TestLoopbackAPIKeyCacheInvalidatesOnMtimeChange(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	modelsDir := filepath.Join(stateDir, "library", "models")
 	deployDir := filepath.Join(stateDir, "deploy", "m1")
@@ -77,6 +78,7 @@ func TestLoopbackAPIKeyCacheInvalidatesOnMtimeChange(t *testing.T) {
 }
 
 func TestLoopbackAPIKeyCacheReadsRuntimeIndexAndNormalizesV1Suffix(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	keyPathA := filepath.Join(stateDir, "deploy-key-a")
 	keyPathB := filepath.Join(stateDir, "deploy-key-b")
@@ -127,6 +129,7 @@ func TestLoopbackAPIKeyCacheReadsRuntimeIndexAndNormalizesV1Suffix(t *testing.T)
 }
 
 func TestCollectorLlamaScrapeRefreshesRotatedKeyAndBacksOffPersistent401(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	modelsDir := filepath.Join(stateDir, "library", "models")
 	deployDir := filepath.Join(stateDir, "deploy", "m1")
@@ -188,6 +191,7 @@ func TestCollectorLlamaScrapeRefreshesRotatedKeyAndBacksOffPersistent401(t *test
 		},
 	})
 	defer func() { _ = collector.Close() }()
+	collector.SetSyntheticUnifiedHost(24 << 30)
 
 	// First sample sees 401 with stale-key (2 calls: /metrics + /slots) and enters backoff.
 	_, _ = collector.Sample(context.Background())
@@ -225,6 +229,7 @@ func TestCollectorLlamaScrapeRefreshesRotatedKeyAndBacksOffPersistent401(t *test
 }
 
 func TestCollectorLlamaScrapeAborts401RetryOnKeyPathDrift(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	keyPathOld := filepath.Join(stateDir, "index-key-old")
 	keyPathNew := filepath.Join(stateDir, "index-key-new")
@@ -291,6 +296,7 @@ func TestCollectorLlamaScrapeAborts401RetryOnKeyPathDrift(t *testing.T) {
 		},
 	})
 	defer func() { _ = collector.Close() }()
+	collector.SetSyntheticUnifiedHost(24 << 30)
 
 	_, _ = collector.Sample(context.Background())
 	if sawShiftedSecret.Load() {
@@ -299,6 +305,7 @@ func TestCollectorLlamaScrapeAborts401RetryOnKeyPathDrift(t *testing.T) {
 }
 
 func TestCollectorLlamaDualSourceBackoffAndDeployOnlyRotation(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	modelsDir := filepath.Join(stateDir, "library", "models")
 	deployDir := filepath.Join(stateDir, "deploy", "spark")
@@ -369,6 +376,7 @@ func TestCollectorLlamaDualSourceBackoffAndDeployOnlyRotation(t *testing.T) {
 		},
 	})
 	defer func() { _ = collector.Close() }()
+	collector.SetSyntheticUnifiedHost(24 << 30)
 
 	// Round 1 fails 401 on stale-key-A, retries deploy stale-key-B (also 401),
 	// and records BOTH sources in backoff.
@@ -430,6 +438,7 @@ func TestCollectorLlamaDualSourceBackoffAndDeployOnlyRotation(t *testing.T) {
 }
 
 func TestCollectorLlamaScrapeAborts401RetryWhenEmptyKeyFilePathShifts(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	keyPathA := filepath.Join(stateDir, "index-key-empty-A")
 	keyPathB := filepath.Join(stateDir, "index-key-B")
@@ -508,6 +517,7 @@ func TestCollectorLlamaScrapeAborts401RetryWhenEmptyKeyFilePathShifts(t *testing
 		},
 	})
 	defer func() { _ = collector.Close() }()
+	collector.SetSyntheticUnifiedHost(24 << 30)
 
 	// Round 1 starts with configured path A (empty file). On 401, runtime-index
 	// shifts to path B — path-drift detection MUST still trigger and abort retry.
@@ -529,6 +539,7 @@ func TestCollectorLlamaScrapeAborts401RetryWhenEmptyKeyFilePathShifts(t *testing
 }
 
 func TestCollectorLlamaScrapeSupportsNestedPiSpecAPIKeyFileAndEmptyPathDrift(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	nestedKeyA := filepath.Join(stateDir, "pispec-key-A")
 	nestedKeyB := filepath.Join(stateDir, "pispec-key-B")
@@ -607,6 +618,7 @@ func TestCollectorLlamaScrapeSupportsNestedPiSpecAPIKeyFileAndEmptyPathDrift(t *
 		},
 	})
 	defer func() { _ = collector.Close() }()
+	collector.SetSyntheticUnifiedHost(24 << 30)
 
 	snap1, err := collector.Sample(context.Background())
 	if err != nil {
@@ -679,6 +691,7 @@ func TestCollectorLlamaScrapeSupportsNestedPiSpecAPIKeyFileAndEmptyPathDrift(t *
 }
 
 func TestLoopbackAPIKeyCachePreservesURLPathCase(t *testing.T) {
+	t.Parallel()
 	// Round 8 P2-3: Scheme and host are normalized case-insensitively while URL
 	// path case is preserved so /Alpha/v1 and /alpha/v1 are treated as distinct
 	// endpoints matching concurrency_probe.go.

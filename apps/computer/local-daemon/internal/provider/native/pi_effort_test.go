@@ -16,6 +16,7 @@ import (
 )
 
 func TestNormalizeReasoningEffort(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name          string
 		requested     string
@@ -219,6 +220,7 @@ func TestNormalizeReasoningEffort(t *testing.T) {
 }
 
 func TestPiCatalogByokDefaultsToLowestAllowedEffort(t *testing.T) {
+	t.Parallel()
 	state := piCatalogState{
 		Model:         piCatalogModel{Provider: "localmodels-lib-other", ID: "other"},
 		ThinkingLevel: "low",
@@ -243,6 +245,7 @@ func TestPiCatalogByokDefaultsToLowestAllowedEffort(t *testing.T) {
 }
 
 func TestPiCatalogBifrostRealisticThinkingLevelMaps(t *testing.T) {
+	t.Parallel()
 	// Realistic localmodels bifrost_models.py outputs omit "off" from
 	// thinkingLevelMap so Pi keeps "off" -> "none" alongside mapped levels.
 	state := piCatalogState{
@@ -372,6 +375,7 @@ func TestPiCatalogBifrostRealisticThinkingLevelMaps(t *testing.T) {
 }
 
 func TestPiRuntimeClampsRegularTurnViaGetState(t *testing.T) {
+	t.Parallel()
 	t.Run("clamps empty spec effort via set_thinking_level on fresh startup", func(t *testing.T) {
 		commandsFile := filepath.Join(t.TempDir(), "commands")
 		h := piNewHarness(t, "clamp-state", map[string]string{piFakeLogEnv: commandsFile})
@@ -413,6 +417,7 @@ func TestPiRuntimeClampsRegularTurnViaGetState(t *testing.T) {
 }
 
 func TestInvokePiModelClampsViaRPCState(t *testing.T) {
+	t.Parallel()
 	program, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -422,10 +427,10 @@ func TestInvokePiModelClampsViaRPCState(t *testing.T) {
 		commandsFile := filepath.Join(t.TempDir(), "commands")
 		outcome, model, err := InvokePiModel(t.Context(), Profile{
 			Program: program,
-			Env: map[string]string{
+			Env: withFakeGoRace(map[string]string{
 				piFakeEnv:    "invoke-clamp",
 				piFakeLogEnv: commandsFile,
-			},
+			}),
 		}, t.TempDir(), t.TempDir(), "", "", "hello", "medium")
 		if err != nil || outcome.Status != statusCompleted || model != "localmodels/Spark-X2.6-4B-Q8_0" {
 			t.Fatalf("InvokePiModel = %+v, %q, %v", outcome, model, err)
@@ -443,10 +448,10 @@ func TestInvokePiModelClampsViaRPCState(t *testing.T) {
 		commandsFile := filepath.Join(t.TempDir(), "commands")
 		outcome, model, err := InvokePiModel(t.Context(), Profile{
 			Program: program,
-			Env: map[string]string{
+			Env: withFakeGoRace(map[string]string{
 				piFakeEnv:    "invoke-clamp",
 				piFakeLogEnv: commandsFile,
-			},
+			}),
 		}, t.TempDir(), t.TempDir(), "", "", "hello", "low")
 		if err != nil || outcome.Status != statusCompleted || model != "localmodels/Spark-X2.6-4B-Q8_0" {
 			t.Fatalf("InvokePiModel = %+v, %q, %v", outcome, model, err)
@@ -465,11 +470,11 @@ func TestInvokePiModelClampsViaRPCState(t *testing.T) {
 		argvFile := filepath.Join(t.TempDir(), "argv")
 		outcome, model, err := InvokePiModel(t.Context(), Profile{
 			Program: program,
-			Env: map[string]string{
+			Env: withFakeGoRace(map[string]string{
 				piFakeEnv:     "invoke-clamp",
 				piFakeLogEnv:  commandsFile,
 				piFakeArgvEnv: argvFile,
-			},
+			}),
 		}, t.TempDir(), t.TempDir(), "", "", "hello", "none")
 		if err != nil || outcome.Status != statusCompleted || model != "localmodels/Spark-X2.6-4B-Q8_0" {
 			t.Fatalf("InvokePiModel = %+v, %q, %v", outcome, model, err)
@@ -491,11 +496,11 @@ func TestInvokePiModelClampsViaRPCState(t *testing.T) {
 		commandsFile := filepath.Join(t.TempDir(), "commands")
 		outcome, model, err := InvokePiModel(t.Context(), Profile{
 			Program: program,
-			Env: map[string]string{
+			Env: withFakeGoRace(map[string]string{
 				piFakeEnv:             "invoke-clamp",
 				piFakeLogEnv:          commandsFile,
 				"PI_FAKE_DISABLE_OFF": "1",
-			},
+			}),
 		}, t.TempDir(), t.TempDir(), "", "", "hello", "none")
 		if err != nil || outcome.Status != statusCompleted || model != "localmodels/Spark-X2.6-4B-Q8_0" {
 			t.Fatalf("InvokePiModel = %+v, %q, %v", outcome, model, err)
@@ -531,7 +536,7 @@ func TestInvokePiModelExitConfirmationAndTempLease(t *testing.T) {
 		scratchDir := t.TempDir()
 		outcome, _, err := InvokePiModel(t.Context(), Profile{
 			Program: program,
-			Env:     map[string]string{piFakeEnv: "invoke-clamp"},
+			Env:     withFakeGoRace(map[string]string{piFakeEnv: "invoke-clamp"}),
 			RetainProcessTemp: func() (func() error, error) {
 				return func() error {
 					released.Add(1)
@@ -578,7 +583,7 @@ func TestInvokePiModelExitConfirmationAndTempLease(t *testing.T) {
 			}
 			out, _, err := InvokePiModel(t.Context(), Profile{
 				Program:           program,
-				Env:               map[string]string{piFakeEnv: "invoke-clamp"},
+				Env:               withFakeGoRace(map[string]string{piFakeEnv: "invoke-clamp"}),
 				RetainProcessTemp: opTemp.Retain,
 			}, t.TempDir(), scratchDir, "", "", "hello", "low")
 			if err != nil {
@@ -609,6 +614,7 @@ func TestInvokePiModelExitConfirmationAndTempLease(t *testing.T) {
 }
 
 func TestInvokePiModelWithExtensionInjectsManagedNodePath(t *testing.T) {
+	t.Parallel()
 	program, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -625,10 +631,10 @@ func TestInvokePiModelWithExtensionInjectsManagedNodePath(t *testing.T) {
 	outcome, _, err := InvokePiModelWithExtension(t.Context(), Profile{
 		Program:             program,
 		ManagedMCPExtension: mcpExt,
-		Env: map[string]string{
+		Env: withFakeGoRace(map[string]string{
 			piFakeEnv:     "invoke-clamp",
 			piFakeArgvEnv: argvFile,
-		},
+		}),
 	}, t.TempDir(), scratch, "", extFile, "", "hello", "low")
 	if err != nil || outcome.Status != statusCompleted {
 		t.Fatalf("InvokePiModelWithExtension = %+v, err=%v", outcome, err)
