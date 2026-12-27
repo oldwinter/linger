@@ -1,6 +1,7 @@
 import "@/app/library-surface.css";
 import {
   Cancel01Icon,
+  LayoutTwoColumnIcon,
   Search01Icon,
   WebhookIcon,
 } from "@hugeicons/core-free-icons";
@@ -25,6 +26,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { cn } from "@/lib/cn";
 import { ApiKeysSettings } from "@/features/settings/api-keys-settings";
 import { useWorkspaceMode } from "@/features/onboarding-lx/context";
+import { interfaceLayoutMessages as lm } from "@/features/rooms/interface-mode/interface-layout.messages";
 import { resolveLayoutPolicyFromContext } from "@/features/rooms/interface-mode/layout-policy";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
@@ -41,6 +43,7 @@ import {
 import { webSearchBackendDescription } from "@/features/web-search/web-search-backend-text";
 import { commonMessages } from "@/i18n/common.messages";
 import type { Translate } from "@/i18n/language";
+import { settingsDeclutterMessages as dm } from "@/i18n/settings-declutter-lingerx.messages";
 import { useT } from "@/i18n/use-translation";
 
 import { AppLogo } from "./app-logo";
@@ -84,6 +87,14 @@ const LazyWebhooksManagementSection = lazy(() =>
   import("@/features/webhooks/webhooks-management-section").then((module) => ({
     default: module.WebhooksManagementSection,
   })),
+);
+
+// Lazy-loaded so Local Search and deployment-wide Public Webpage Reading
+// settings mount only when the Web search tab is active.
+const LazyWebSearchPreferencesSections = lazy(() =>
+  import("@/features/web-search/web-search-preferences-sections").then(
+    (module) => ({ default: module.WebSearchPreferencesSections }),
+  ),
 );
 
 function matchesWebhooksShortcutQuery(
@@ -285,12 +296,22 @@ export function ConnectedAppsPage() {
     matchesWebhooksShortcutQuery(normalizedQuery, t);
   const composioKeySource = apps.data?.provider_key?.source;
   const composioConfigured =
-    composioKeySource !== undefined && composioKeySource !== "none";
+    apps.data?.provider_configured === true ||
+    (composioKeySource !== undefined && composioKeySource !== "none");
+  const canSaveComposioKey = apps.data?.provider_key?.can_save === true;
+  const showEverydayUnconfiguredNotice =
+    isEverydayMode &&
+    !webhooksFilter &&
+    !searchFilter &&
+    !connectedOnly &&
+    Boolean(apps.data) &&
+    !composioConfigured;
   const showConnectorProvider =
     !isEverydayMode &&
     effectiveFilter === "all" &&
     (!connectedOnly || composioConfigured) &&
     (!hasSearch || matchesConnectorProviderQuery(normalizedQuery, t));
+  const showWebSearchPreferences = searchFilter && !connectedOnly && !hasSearch;
   const emptySearchTab =
     searchFilter &&
     hasSearch &&
@@ -545,6 +566,44 @@ export function ConnectedAppsPage() {
                 })}
               </div>
             </div>
+            {showEverydayUnconfiguredNotice ? (
+              <div
+                className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border/80 bg-app-surface-soft px-4 py-3 text-xs text-foreground"
+                data-testid="everyday-apps-setup-banner"
+                role="status"
+              >
+                <div className="flex min-w-0 flex-1 items-start gap-2.5 text-app-muted">
+                  <Icon
+                    className="mt-0.5 shrink-0"
+                    icon={LayoutTwoColumnIcon}
+                    size={14}
+                  />
+                  <div className="min-w-0">
+                    <p className="font-medium text-foreground">
+                      {t(dm.everydayConnectorsSetupTitle)}
+                    </p>
+                    <p className="mt-0.5 text-muted-foreground">
+                      {t(
+                        canSaveComposioKey
+                          ? dm.everydayConnectorsSetupDescriptionAdmin
+                          : dm.everydayConnectorsSetupDescriptionReadOnly,
+                      )}
+                    </p>
+                  </div>
+                </div>
+                {canSaveComposioKey && mode ? (
+                  <Button
+                    data-testid="everyday-apps-setup-switch-engineering"
+                    onClick={() => mode.choose("expert")}
+                    size="compact"
+                    tone="secondary"
+                    type="button"
+                  >
+                    {t(lm.engineeringRouteCta)}
+                  </Button>
+                ) : null}
+              </div>
+            ) : null}
             {!showApps ? null : filteredApps ? (
               filteredApps.length ? (
                 <section
@@ -615,12 +674,23 @@ export function ConnectedAppsPage() {
                 ) : null}
               </div>
             ) : showSearch ? (
-              <WebSearchSection
-                backends={searchBackends}
-                className={showApps ? "mt-7" : undefined}
-                heading={!searchFilter}
-                list={webSearch}
-              />
+              <>
+                <WebSearchSection
+                  backends={searchBackends}
+                  className={showApps ? "mt-7" : undefined}
+                  heading={!searchFilter}
+                  list={webSearch}
+                />
+                {showWebSearchPreferences ? (
+                  <Suspense fallback={null}>
+                    <LazyWebSearchPreferencesSections
+                      className="mt-7"
+                      tenantId={tenantId}
+                      webSearch={webSearch}
+                    />
+                  </Suspense>
+                ) : null}
+              </>
             ) : null}
             {showDirectGoogle ? (
               <GoogleDirectOAuthSection

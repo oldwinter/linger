@@ -38,6 +38,11 @@ const LazyDshExtensionsPanel = lazy(() =>
     default: mod.ToolDshExtensionsPanel,
   })),
 );
+const LazyWebSearchPanel = lazy(() =>
+  import("./panels/tool-web-search-panel").then((mod) => ({
+    default: mod.ToolWebSearchPanel,
+  })),
+);
 
 function ToolDetailFallback({ label }: { readonly label: string }) {
   return (
@@ -63,6 +68,68 @@ export function SettingsToolDetailPage() {
   const { tenantId, toolId } = useParams();
   const location = useLocation();
   const coreModules = useCoreModules();
+
+  const externalConnectorsEnabled = coreModules.isEnabled(
+    "external-connectors",
+  );
+
+  // When External Connectors is turned off, Web Search stays directly
+  // reachable inside Tools instead of redirecting to the gated `/apps` page.
+  if (toolId === "web-search" && !externalConnectorsEnabled) {
+    return (
+      <Suspense
+        fallback={<ToolDetailFallback label={t(commonMessages.loading)} />}
+      >
+        <LazyWebSearchPanel />
+      </Suspense>
+    );
+  }
+
+  // When External Connectors is turned off, legacy `/settings/tools/connectors`
+  // renders the inline disabled gate without firing connector queries.
+  if (toolId === "connectors" && !externalConnectorsEnabled) {
+    return (
+      <section
+        className="mx-auto flex max-w-md flex-col items-center justify-center px-4 py-16 text-center"
+        data-testid="tool-module-disabled-gate-external-connectors"
+      >
+        <span className="flex size-12 items-center justify-center rounded-2xl border border-border bg-muted/60 text-foreground/80">
+          <Icon icon={Layers01Icon} size={22} />
+        </span>
+        <h1 className="mt-4 text-lg font-semibold text-foreground">
+          {t(tm.connectorsModuleDisabledTitle)}
+        </h1>
+        <p className="mt-2 text-sm leading-6 text-muted-foreground">
+          {t(tm.connectorsModuleDisabledDescription)}
+        </p>
+        <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
+          <Button
+            data-testid="tool-module-enable-external-connectors"
+            onClick={() =>
+              void coreModules.setEnabled("external-connectors", true)
+            }
+            tone="primary"
+            type="button"
+          >
+            {t(tm.connectorsModuleEnableAction)}
+          </Button>
+          {tenantId ? (
+            <Button
+              onClick={() =>
+                void navigate(
+                  `/t/${encodeURIComponent(tenantId)}/settings/modules`,
+                )
+              }
+              tone="secondary"
+              type="button"
+            >
+              {t(tm.connectorsModuleManageAction)}
+            </Button>
+          ) : null}
+        </div>
+      </section>
+    );
+  }
 
   if (isRetiredSettingsToolId(toolId) && tenantId) {
     return (

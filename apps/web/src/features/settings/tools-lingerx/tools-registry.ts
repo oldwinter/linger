@@ -1,6 +1,7 @@
 import {
   BookOpen01Icon,
   ComputerTerminal01Icon,
+  Globe02Icon,
   LockKeyIcon,
   PuzzleIcon,
 } from "@hugeicons/core-free-icons";
@@ -43,12 +44,14 @@ export const RETIRED_TOOL_REDIRECTS: Readonly<
   connectors: (encodedTenant) => `/t/${encodedTenant}/apps`,
   "web-search": (encodedTenant) => `/t/${encodedTenant}/apps?tab=web-search`,
   "ui-widgets": (encodedTenant) => `/t/${encodedTenant}/settings/modules`,
-  browser: (encodedTenant) => `/t/${encodedTenant}/settings/computers`,
-  "computer-use": (encodedTenant) => `/t/${encodedTenant}/settings/computers`,
+  browser: (encodedTenant) =>
+    `/t/${encodedTenant}/settings/computers?tab=browser`,
+  "computer-use": (encodedTenant) =>
+    `/t/${encodedTenant}/settings/computers?tab=computer-use`,
 };
 
-export interface SettingsToolDefinition {
-  readonly id: SettingsToolId;
+export interface SettingsToolDefinition<TId extends string = SettingsToolId> {
+  readonly id: TId;
   readonly icon: IconSvgElement;
   readonly label: Message<string>;
   readonly description: Message<string>;
@@ -56,6 +59,64 @@ export interface SettingsToolDefinition {
   readonly requiredCoreModule?: CoreModuleId;
   /** Bilingual search keywords (ASCII + Pinyin + escaped Unicode for zh-CN). */
   readonly keywords: readonly string[];
+}
+
+export type VisibleSettingsToolId = SettingsToolId | "web-search";
+
+export const WEB_SEARCH_TOOL_KEYWORDS: readonly string[] = [
+  "web search",
+  "search",
+  "tavily",
+  "brave",
+  "exa",
+  "firecrawl",
+  "duckduckgo",
+  "you.com",
+  "local search",
+  "webpage reading",
+  "wangluosousuo",
+  "wangyesousuo",
+  "sousuo",
+  "wlss",
+  "wyss",
+  "ss",
+  "\u7f51\u7edc\u641c\u7d22",
+  "\u7f51\u9875\u641c\u7d22",
+  "\u641c\u7d22",
+  "\u641c\u7d22\u5f15\u64ce",
+  "\u7f51\u9875\u8bfb\u53d6",
+];
+
+/**
+ * Fallback Tools entry shown only when the `external-connectors` Core Module
+ * is disabled so Web Search remains independently configurable without `/apps`.
+ */
+export const FALLBACK_WEB_SEARCH_TOOL_DEFINITION: SettingsToolDefinition<"web-search"> =
+  {
+    id: "web-search",
+    icon: Globe02Icon,
+    label: tm.toolWebSearch,
+    description: tm.toolWebSearchDescription,
+    keywords: WEB_SEARCH_TOOL_KEYWORDS,
+  };
+
+export function getVisibleSettingsTools(
+  isCoreModuleEnabled?: (id: CoreModuleId) => boolean,
+): readonly SettingsToolDefinition<VisibleSettingsToolId>[] {
+  const externalConnectorsEnabled = isCoreModuleEnabled
+    ? isCoreModuleEnabled("external-connectors")
+    : true;
+  const activeTools: SettingsToolDefinition<VisibleSettingsToolId>[] =
+    SETTINGS_TOOLS_REGISTRY.filter(
+      (tool) =>
+        !tool.requiredCoreModule ||
+        (isCoreModuleEnabled
+          ? isCoreModuleEnabled(tool.requiredCoreModule)
+          : true),
+    );
+  return externalConnectorsEnabled
+    ? activeTools
+    : [...activeTools, FALLBACK_WEB_SEARCH_TOOL_DEFINITION];
 }
 
 export const SETTINGS_TOOLS_REGISTRY: readonly SettingsToolDefinition[] = [

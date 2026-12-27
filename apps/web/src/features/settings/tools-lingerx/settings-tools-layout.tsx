@@ -23,7 +23,7 @@ import { cn } from "@/lib/cn";
 import { settingsToolsMessages as tm } from "./settings-tools.messages";
 import {
   DEFAULT_SETTINGS_TOOL_ID,
-  SETTINGS_TOOLS_REGISTRY,
+  getVisibleSettingsTools,
 } from "./tools-registry";
 
 type SubnavScrollFade = "none" | "left" | "right" | "both";
@@ -57,11 +57,7 @@ export function SettingsToolsLayout() {
   const { pathname, search, hash } = useLocation();
   const { tenantId, toolId } = useParams();
   const coreModules = useCoreModules();
-  const visibleTools = SETTINGS_TOOLS_REGISTRY.filter(
-    (tool) =>
-      !tool.requiredCoreModule ||
-      coreModules.isEnabled(tool.requiredCoreModule),
-  );
+  const visibleTools = getVisibleSettingsTools(coreModules.isEnabled);
   const subnavRef = useRef<HTMLElement>(null);
   const viewportRef = useRef<HTMLElement>(null);
   const linkRefs = useRef<Array<HTMLAnchorElement | null>>([]);

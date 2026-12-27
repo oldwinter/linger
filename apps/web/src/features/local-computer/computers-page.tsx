@@ -4,12 +4,17 @@ import {
   useQueryClient,
   useSuspenseQuery,
 } from "@tanstack/react-query";
-import { useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router";
 
 import { Add01Icon } from "@hugeicons/core-free-icons";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import {
+  SegmentedTabs,
+  type SegmentedTab,
+} from "@/components/ui/segmented-tabs";
+import { Skeleton } from "@/components/ui/skeleton";
 import {
   modelSourceQueryKey,
   modelSourceQueryOptions,
@@ -18,9 +23,13 @@ import { tenantAgentsQueryOptions } from "@/features/rooms/room-queries";
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
 import { OpenKitchenSessionsSection } from "@/features/open-kitchen/open-kitchen-sessions-section";
 import { SettingsPage } from "@/features/settings/settings-ui";
+import { ToolPanelEmbeddedProvider } from "@/features/settings/tools-lingerx/panels/tool-panel-shell";
+import { settingsToolsMessages } from "@/features/settings/tools-lingerx/settings-tools.messages";
 import { teamHubDone } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubLocalComputerPage } from "@/features/teamhub/teamhub-types";
+import { commonMessages } from "@/i18n/common.messages";
+import { settingsDeclutterMessages as dm } from "@/i18n/settings-declutter-lingerx.messages";
 import { useT } from "@/i18n/use-translation";
 
 import { ComputerBrowserConnection } from "./browser-connection/computer-browser-connection";
@@ -50,14 +59,73 @@ import { RemoveComputerDialog } from "./remove-computer-dialog";
 
 type LocalComputer = TeamHubLocalComputerPage["items"][number];
 
+export type ComputersTab = "devices" | "browser" | "computer-use";
+
+export function parseComputersTab(raw: string | null): ComputersTab {
+  if (raw === "browser" || raw === "computer-use") {
+    return raw;
+  }
+  return "devices";
+}
+
+function isKnownComputersTabParam(raw: string | null): boolean {
+  return (
+    raw === null ||
+    raw === "devices" ||
+    raw === "browser" ||
+    raw === "computer-use"
+  );
+}
+
+const LazyToolBrowserPanel = lazy(() =>
+  import("@/features/settings/tools-lingerx/panels/tool-browser-panel").then(
+    (mod) => ({ default: mod.ToolBrowserPanel }),
+  ),
+);
+
+const LazyToolComputerUsePanel = lazy(() =>
+  import("@/features/settings/tools-lingerx/panels/tool-computer-use-panel").then(
+    (mod) => ({ default: mod.ToolComputerUsePanel }),
+  ),
+);
+
+function ComputersTabFallback({ label }: { readonly label: string }) {
+  return (
+    <div
+      aria-busy="true"
+      aria-label={label}
+      className="space-y-4"
+      role="status"
+    >
+      <span className="sr-only">{label}</span>
+      <Skeleton className="h-7 w-44" />
+      <Skeleton className="h-44 w-full rounded-2xl" />
+    </div>
+  );
+}
+
 export function ComputersPage() {
   const t = useT();
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
-  const [searchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useSearchParams();
   const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
   const requestedComputerId = searchParams.get("computer")?.trim() || null;
+  const rawTab = searchParams.get("tab");
+  const activeTab = parseComputersTab(rawTab);
+
+  useEffect(() => {
+    if (isKnownComputersTabParam(rawTab)) return;
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        next.delete("tab");
+        return next;
+      },
+      { replace: true },
+    );
+  }, [rawTab, setSearchParams]);
 
   const cliInstallAvailable = useCliInstallAvailable();
   const [setupOpen, setSetupOpen] = useState(false);
@@ -192,11 +260,33 @@ export function ComputersPage() {
       () => new Set(inventory.items.map(({ computer_id }) => computer_id)),
     );
   }
+
+  const sectionTabs: readonly SegmentedTab<ComputersTab>[] = [
+    { id: "devices", label: t(dm.computersTabDevices) },
+    { id: "browser", label: t(settingsToolsMessages.toolBrowser) },
+    { id: "computer-use", label: t(settingsToolsMessages.toolComputerUse) },
+  ];
+
+  function handleSelectTab(nextTab: ComputersTab) {
+    if (nextTab === activeTab) return;
+    setSearchParams((prev) => {
+      const next = new URLSearchParams(prev);
+      if (nextTab === "devices") {
+        next.delete("tab");
+      } else {
+        next.set("tab", nextTab);
+      }
+      return next;
+    });
+  }
+
   return (
     <>
       <SettingsPage
         actions={
-          canConnectComputer && inventory.items.length ? (
+          activeTab === "devices" &&
+          canConnectComputer &&
+          inventory.items.length ? (
             <Button
               aria-label={t(computerSetupMessages.label)}
               onClick={openSetup}
@@ -209,100 +299,132 @@ export function ComputersPage() {
           ) : null
         }
         aria-hidden={setupOpen ? true : undefined}
+        tabs={
+          <div data-testid="computers-section-tabs">
+            <SegmentedTabs
+              items={sectionTabs}
+              label={t(dm.computersTabsLabel)}
+              onChange={handleSelectTab}
+              value={activeTab}
+            />
+          </div>
+        }
         title={t(computersMessages.pageTitle)}
       >
-        <div className="min-w-0">
-          {inventory.items.length === 0 ? (
-            <NoComputers
-              onConnect={canConnectComputer ? openSetup : undefined}
-            />
-          ) : selectedComputer ? (
-            <ComputerDetail
-              activeRuntime={modelSource.data?.status?.runtime}
-              agents={selectedAgents}
-              teamHubApi={client.api}
-              appGrants={
-                <ComputerAppGrants
-                  computerId={selectedComputer.computer_id}
-                  tenantId={tenantId}
-                />
+        {activeTab === "browser" ? (
+          <ToolPanelEmbeddedProvider>
+            <Suspense
+              fallback={
+                <ComputersTabFallback label={t(commonMessages.loading)} />
               }
-              browserConnection={
-                <ComputerBrowserConnection
-                  computerId={selectedComputer.computer_id}
-                  online={selectedComputer.status === "online"}
-                  tenantId={tenantId}
-                />
+            >
+              <LazyToolBrowserPanel />
+            </Suspense>
+          </ToolPanelEmbeddedProvider>
+        ) : activeTab === "computer-use" ? (
+          <ToolPanelEmbeddedProvider>
+            <Suspense
+              fallback={
+                <ComputersTabFallback label={t(commonMessages.loading)} />
               }
-              canDoHref={
-                selectedComputer.platform === "darwin"
-                  ? computerCanDoPath(tenantId, selectedComputer.computer_id)
-                  : undefined
-              }
-              cliInstallAvailable={cliInstallAvailable}
-              computer={selectedComputer}
-              key={selectedComputer.computer_id}
-              localModelsHref={`/t/${tenantId}/settings/models?computer=${encodeURIComponent(selectedComputer.computer_id)}`}
-              onConnect={canConnectComputer ? openSetup : undefined}
-              onOpenCanDo={
-                selectedComputer.platform === "darwin"
-                  ? () =>
-                      void navigate(
-                        computerCanDoPath(
-                          tenantId,
-                          selectedComputer.computer_id,
-                        ),
-                      )
-                  : undefined
-              }
-              onRefreshStatus={async () => {
-                let daemonRechecked = false;
-                if (
-                  selectedComputer.status === "online" &&
-                  desktop?.status?.computerId === selectedComputer.computer_id
-                ) {
-                  // The desktop bridge owns the local daemon control socket.
-                  // Browsers and remote Computers fall back to invalidating the
-                  // TeamHub status queries below because they have no local
-                  // control-plane connection.
-                  daemonRechecked = await desktop.recheckRuntimeHealth();
+            >
+              <LazyToolComputerUsePanel />
+            </Suspense>
+          </ToolPanelEmbeddedProvider>
+        ) : (
+          <div className="min-w-0">
+            {inventory.items.length === 0 ? (
+              <NoComputers
+                onConnect={canConnectComputer ? openSetup : undefined}
+              />
+            ) : selectedComputer ? (
+              <ComputerDetail
+                activeRuntime={modelSource.data?.status?.runtime}
+                agents={selectedAgents}
+                teamHubApi={client.api}
+                appGrants={
+                  <ComputerAppGrants
+                    computerId={selectedComputer.computer_id}
+                    tenantId={tenantId}
+                  />
                 }
-                await Promise.all([
-                  queryClient.invalidateQueries({
-                    queryKey: localComputersQueryKey(tenantId),
-                  }),
-                  queryClient.invalidateQueries({
-                    queryKey: modelSourceQueryKey(
-                      tenantId,
-                      selectedComputer.computer_id,
-                    ),
-                  }),
-                  ...(selectedComputer.platform === "darwin"
-                    ? [
-                        queryClient.invalidateQueries({
-                          queryKey: computerPermissionsQueryKey(
+                browserConnection={
+                  <ComputerBrowserConnection
+                    computerId={selectedComputer.computer_id}
+                    online={selectedComputer.status === "online"}
+                    tenantId={tenantId}
+                  />
+                }
+                canDoHref={
+                  selectedComputer.platform === "darwin"
+                    ? computerCanDoPath(tenantId, selectedComputer.computer_id)
+                    : undefined
+                }
+                cliInstallAvailable={cliInstallAvailable}
+                computer={selectedComputer}
+                key={selectedComputer.computer_id}
+                localModelsHref={`/t/${tenantId}/settings/models?computer=${encodeURIComponent(selectedComputer.computer_id)}`}
+                onConnect={canConnectComputer ? openSetup : undefined}
+                onOpenCanDo={
+                  selectedComputer.platform === "darwin"
+                    ? () =>
+                        void navigate(
+                          computerCanDoPath(
                             tenantId,
                             selectedComputer.computer_id,
                           ),
-                        }),
-                      ]
-                    : []),
-                ]);
-                return daemonRechecked;
-              }}
-              onRemove={() => {
-                removeMutation.reset();
-                setRemoveComputerId(selectedComputer.computer_id);
-              }}
-              permissionSummary={permissionSummary}
-              tenantId={tenantId}
-            />
-          ) : null}
-          {tailscaleMeshBridge ? (
-            <DesktopTailscaleMeshSection bridge={tailscaleMeshBridge} />
-          ) : null}
-          <OpenKitchenSessionsSection />
-        </div>
+                        )
+                    : undefined
+                }
+                onRefreshStatus={async () => {
+                  let daemonRechecked = false;
+                  if (
+                    selectedComputer.status === "online" &&
+                    desktop?.status?.computerId === selectedComputer.computer_id
+                  ) {
+                    // The desktop bridge owns the local daemon control socket.
+                    // Browsers and remote Computers fall back to invalidating the
+                    // TeamHub status queries below because they have no local
+                    // control-plane connection.
+                    daemonRechecked = await desktop.recheckRuntimeHealth();
+                  }
+                  await Promise.all([
+                    queryClient.invalidateQueries({
+                      queryKey: localComputersQueryKey(tenantId),
+                    }),
+                    queryClient.invalidateQueries({
+                      queryKey: modelSourceQueryKey(
+                        tenantId,
+                        selectedComputer.computer_id,
+                      ),
+                    }),
+                    ...(selectedComputer.platform === "darwin"
+                      ? [
+                          queryClient.invalidateQueries({
+                            queryKey: computerPermissionsQueryKey(
+                              tenantId,
+                              selectedComputer.computer_id,
+                            ),
+                          }),
+                        ]
+                      : []),
+                  ]);
+                  return daemonRechecked;
+                }}
+                onRemove={() => {
+                  removeMutation.reset();
+                  setRemoveComputerId(selectedComputer.computer_id);
+                }}
+                permissionSummary={permissionSummary}
+                tenantId={tenantId}
+              />
+            ) : null}
+            {tailscaleMeshBridge ? (
+              <DesktopTailscaleMeshSection bridge={tailscaleMeshBridge} />
+            ) : null}
+            <OpenKitchenSessionsSection />
+          </div>
+        )}
       </SettingsPage>
 
       {setupOpen && tailscaleMeshBridge ? (

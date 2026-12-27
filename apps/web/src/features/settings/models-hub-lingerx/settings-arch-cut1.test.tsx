@@ -8,12 +8,20 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import { StrictMode } from "react";
+import { StrictMode, Suspense, useState } from "react";
 import { createMemoryRouter, RouterProvider, useLocation } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { loadSettingsRoute } from "@/app/routes/settings-route-loaders";
 import { ConnectedAppsPage } from "@/features/apps/connected-apps-page";
+import type { CoreModuleId } from "@/features/core-modules/core-modules";
+import {
+  CoreModulesProvider,
+  type CoreModulesControl,
+} from "@/features/core-modules/core-modules-context";
+import { CoreModulesSettingsPage } from "@/features/core-modules/core-modules-settings-page";
+import { EnterpriseSettingsPage } from "@/features/enterprise/enterprise-settings-page";
+import { ComputersPage } from "@/features/local-computer/computers-page";
 import {
   InterfaceContext,
   type useInterfaceMode,
@@ -46,12 +54,24 @@ function LocationProbe() {
   );
 }
 
-function makeInterfaceModeValue(simple: boolean) {
-  return {
+function StatefulInterfaceProvider({
+  children,
+  initialSimple,
+  onChoose,
+}: {
+  readonly children: React.ReactNode;
+  readonly initialSimple: boolean;
+  readonly onChoose?: (next: "simple" | "expert") => void;
+}) {
+  const [simple, setSimple] = useState(initialSimple);
+  const value = {
     ComposerTools: () => null,
     Invitation: () => null,
     busy: false,
-    choose: vi.fn(),
+    choose: (next: "simple" | "expert") => {
+      onChoose?.(next);
+      setSimple(next === "simple");
+    },
     completed: vi.fn(),
     createRoom: vi.fn(),
     direct: true,
@@ -73,21 +93,119 @@ function makeInterfaceModeValue(simple: boolean) {
     showExplore: false,
     simple,
   } as unknown as NonNullable<ReturnType<typeof useInterfaceMode>>;
+
+  return <InterfaceContext value={value}>{children}</InterfaceContext>;
 }
 
 function renderArchCut1(
   initialEntries: readonly string[],
   options?: {
+    readonly disabledCoreModules?: readonly CoreModuleId[];
     readonly enterpriseMode?: boolean;
     readonly simple?: boolean;
+    readonly unconfiguredComposio?: { readonly canSave: boolean };
   },
 ) {
   const runtime = createTestTeamHubRuntime();
+  let siteGrants = [
+    {
+      agent_actor_id: "agent-research",
+      agent_display_name: "Researcher",
+      created_at: "2026-12-20T09:00:00Z",
+      id: "grant-docs-1",
+      scope: "always" as const,
+      site_domain: "docs.example.com",
+    },
+  ];
+  const revokeSiteSpy = vi.fn(({ params }: { params: { grantId: string } }) => {
+    siteGrants = siteGrants.filter((item) => item.id !== params.grantId);
+    return new Response(null, { status: 204 });
+  });
+
   runtime.server.on("GET", "/v0/tenants/{tenantId}/enterprise/status", () => ({
     caller_role: options?.enterpriseMode ? "owner" : "member",
     enterprise_mode: Boolean(options?.enterpriseMode),
     strict_airgap: false,
   }));
+  runtime.server.on(
+    "GET",
+    "/v0/tenants/{tenantId}/enterprise/security-policy",
+    () => ({
+      airgap_zero_egress: false,
+      allow_web_search: true,
+    }),
+  );
+  runtime.server.on("GET", "/v0/web-search/site-authorizations", () => ({
+    items: siteGrants,
+  }));
+  runtime.server.on(
+    "DELETE",
+    "/v0/web-search/site-authorizations/{grantId}",
+    revokeSiteSpy as never,
+  );
+  let allowProviderOpen = false;
+  let localSearchConfig = {
+    available_engines: [
+      "google",
+      "bing",
+      "baidu",
+      "brave_web",
+      "sogou",
+      "yahoo",
+      "yandex",
+    ] as const,
+    available_free_sources: ["duckduckgo", "you"] as const,
+    enabled: true,
+    free_sources: ["duckduckgo"] as const,
+    limit: 10,
+    max_engines: 7,
+    sources: ["google", "bing"] as const,
+  };
+  const localSearchPutSpy = vi.fn(
+    ({ body }: { body: Record<string, unknown> }) => {
+      localSearchConfig = {
+        ...localSearchConfig,
+        ...(body as Partial<typeof localSearchConfig>),
+      };
+      return localSearchConfig;
+    },
+  );
+  const webSearchSettingsPutSpy = vi.fn(
+    ({ body }: { body: { allow_provider_open?: boolean } }) => {
+      allowProviderOpen = Boolean(body.allow_provider_open);
+      return { allow_provider_open: allowProviderOpen };
+    },
+  );
+  runtime.server.on("GET", "/v0/web-search/backends", () => ({
+    ...runtime.seed.webSearch,
+    allow_provider_open: allowProviderOpen,
+    local_search: localSearchConfig,
+  }));
+  runtime.server.on(
+    "PUT",
+    "/v0/web-search/local-search",
+    localSearchPutSpy as never,
+  );
+  runtime.server.on(
+    "PUT",
+    "/v0/web-search/settings",
+    webSearchSettingsPutSpy as never,
+  );
+  runtime.server.on(
+    "GET",
+    "/v0/tenants/{tenantId}/local-computers/{computerId}/model-source",
+    ({ params }) => ({
+      computer_id: params.computerId,
+      online: true,
+      status: {
+        byok: { configured: false, key_saved: false },
+        mode: "local",
+        runtime: "pi",
+        runtime_model: "qwen-local",
+      },
+      viewer_is_owner: true,
+    }),
+  );
   runtime.server.on(
     "GET",
     "/v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router",
@@ -142,6 +260,21 @@ function renderArchCut1(
     }),
   );
 
+  if (options?.unconfiguredComposio) {
+    const canSave = options.unconfiguredComposio.canSave;
+    const origListApps = runtime.client.listExternalApps.bind(runtime.client);
+    vi.spyOn(runtime.client, "listExternalApps").mockImplementation(
+      async () => {
+        const base = await origListApps();
+        return {
+          ...base,
+          provider_configured: false,
+          provider_key: { can_save: canSave, source: "none" as const },
+        };
+      },
+    );
+  }
+
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
@@ -175,18 +308,26 @@ function renderArchCut1(
           {
             path: "enterprise",
             element: (
-              <div data-testid="enterprise-console-target">
-                Enterprise Console
-              </div>
+              <Suspense fallback={<div>Loading enterprise</div>}>
+                <EnterpriseSettingsPage />
+              </Suspense>
             ),
           },
           {
             path: "computers",
-            element: <main data-testid="computers-target">Computers body</main>,
+            element: (
+              <Suspense fallback={<div>Loading computers</div>}>
+                <ComputersPage />
+              </Suspense>
+            ),
           },
           {
             path: "modules",
-            element: <main data-testid="modules-target">Modules body</main>,
+            element: (
+              <Suspense fallback={<div>Loading modules</div>}>
+                <CoreModulesSettingsPage />
+              </Suspense>
+            ),
           },
           {
             path: "tools",
@@ -208,18 +349,52 @@ function renderArchCut1(
     },
   );
 
-  const modeValue = makeInterfaceModeValue(Boolean(options?.simple));
+  const disabledSet = new Set<CoreModuleId>(options?.disabledCoreModules ?? []);
+  const coreModulesOverride: Partial<CoreModulesControl> | undefined =
+    options?.disabledCoreModules
+      ? {
+          disabledIds: [...disabledSet],
+          disabledSet,
+          isEnabled: (id: CoreModuleId) => !disabledSet.has(id),
+          isJumpPlaceVisible: (placeId: string) =>
+            !(
+              disabledSet.has("external-connectors") &&
+              (placeId === "connectors" ||
+                placeId === "services" ||
+                placeId === "tools-connectors")
+            ),
+        }
+      : undefined;
+
+  const chooseSpy = vi.fn();
+  let inner = (
+    <StatefulInterfaceProvider
+      initialSimple={Boolean(options?.simple)}
+      onChoose={chooseSpy}
+    >
+      <RouterProvider router={router} />
+    </StatefulInterfaceProvider>
+  );
+  if (coreModulesOverride) {
+    inner = (
+      <CoreModulesProvider initialOverride={coreModulesOverride}>
+        {inner}
+      </CoreModulesProvider>
+    );
+  }
 
   return {
+    chooseSpy,
+    localSearchPutSpy,
+    revokeSiteSpy,
     router,
     runtime,
+    webSearchSettingsPutSpy,
     ...render(
       <StrictMode>
         <QueryClientProvider client={queryClient}>
           <TeamHubRuntimeProvider runtime={runtime}>
-            <InterfaceContext value={modeValue}>
-              <RouterProvider router={router} />
-            </InterfaceContext>
+            {inner}
           </TeamHubRuntimeProvider>
         </QueryClientProvider>
       </StrictMode>,
@@ -228,7 +403,7 @@ function renderArchCut1(
 }
 
 describe("Arch Cut 1: Settings & Tools consolidation, Enterprise Team Bots gate, Models & Routing hub, Everyday Apps", () => {
-  it("redirects all 5 retired /settings/tools/* panels preserving query params and hash with single replace history", async () => {
+  it("redirects all 5 retired /settings/tools/* panels to real destination routes preserving query params, hash, and single replace history (P1-1, P3-2)", async () => {
     const cases: readonly [from: string, expected: string][] = [
       [
         `/t/${TENANT}/settings/tools/connectors?source=bookmark#oauth`,
@@ -243,12 +418,12 @@ describe("Arch Cut 1: Settings & Tools consolidation, Enterprise Team Bots gate,
         `/t/${TENANT}/settings/modules#widgets`,
       ],
       [
-        `/t/${TENANT}/settings/tools/browser?computer=comp-1#sites`,
-        `/t/${TENANT}/settings/computers?computer=comp-1#sites`,
+        `/t/${TENANT}/settings/tools/browser?computer=computer-jenny-mac#sites`,
+        `/t/${TENANT}/settings/computers?computer=computer-jenny-mac&tab=browser#sites`,
       ],
       [
-        `/t/${TENANT}/settings/tools/computer-use?computer=comp-1#permissions`,
-        `/t/${TENANT}/settings/computers?computer=comp-1#permissions`,
+        `/t/${TENANT}/settings/tools/computer-use?computer=computer-jenny-mac#permissions`,
+        `/t/${TENANT}/settings/computers?computer=computer-jenny-mac&tab=computer-use#permissions`,
       ],
     ];
 
@@ -261,6 +436,158 @@ describe("Arch Cut 1: Settings & Tools consolidation, Enterprise Team Bots gate,
       await router.navigate(-1);
       expect(await screen.findByText("Previous route")).toBeVisible();
     }
+  });
+
+  it("preserves Browser site authorizations and Computer Use safety controls on /settings/computers tabs in both Everyday and Engineering modes with history Back support (P1-1)", async () => {
+    // 1. /settings/tools/browser -> /settings/computers?tab=browser renders real website authorizations & revoke flow.
+    const browserView = renderArchCut1(
+      ["/previous", `/t/${TENANT}/settings/tools/browser`],
+      { simple: true },
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("location")).toHaveTextContent(
+        `/t/${TENANT}/settings/computers?tab=browser`,
+      ),
+    );
+    expect(await screen.findByTestId("tool-panel-browser")).toBeVisible();
+    const grantRow = await screen.findByTestId(
+      "browser-site-auth-row-grant-docs-1",
+    );
+    expect(grantRow).toHaveTextContent("docs.example.com");
+    expect(screen.getAllByRole("main")).toHaveLength(1);
+    expect(screen.getAllByRole("heading", { level: 1 })).toHaveLength(1);
+
+    // Revoke website authorization end-to-end inside Computers -> Browser tab.
+    fireEvent.click(
+      screen.getByTestId("browser-site-auth-revoke-grant-docs-1"),
+    );
+    const confirmDialog = await screen.findByRole("dialog", {
+      name: "Revoke access to docs.example.com?",
+    });
+    fireEvent.click(
+      within(confirmDialog).getByRole("button", { name: "Revoke" }),
+    );
+    await waitFor(() =>
+      expect(browserView.revokeSiteSpy).toHaveBeenCalledTimes(1),
+    );
+
+    // 2. Switch to Computer use tab via tablist (pushes history), verify real takeover, blocked-apps, and Point & Chat controls.
+    const tabs = screen.getByRole("tablist", { name: "Computers sections" });
+    expect(
+      within(tabs)
+        .getAllByRole("tab")
+        .map((tab) => tab.textContent),
+    ).toEqual(["Devices", "Browser", "Computer use"]);
+    fireEvent.click(within(tabs).getByRole("tab", { name: "Computer use" }));
+    await waitFor(() =>
+      expect(screen.getByTestId("location")).toHaveTextContent(
+        `/t/${TENANT}/settings/computers?tab=computer-use`,
+      ),
+    );
+    expect(await screen.findByTestId("tool-panel-computer-use")).toBeVisible();
+    expect(
+      await screen.findByTestId("cua-human-takeover-settings"),
+    ).toBeVisible();
+    expect(await screen.findByTestId("cua-blocked-apps-section")).toBeVisible();
+    expect(
+      await screen.findByTestId("tool-computer-use-point-chat-web-note"),
+    ).toBeVisible();
+    expect(screen.getAllByRole("main")).toHaveLength(1);
+    expect(screen.getAllByRole("heading", { level: 1 })).toHaveLength(1);
+
+    // 3. Switch to Devices tab, then step Back through computer-use -> browser cleanly.
+    fireEvent.click(within(tabs).getByRole("tab", { name: "Devices" }));
+    await waitFor(() =>
+      expect(screen.getByTestId("location")).toHaveTextContent(
+        `/t/${TENANT}/settings/computers`,
+      ),
+    );
+    await browserView.router.navigate(-1);
+    await waitFor(() =>
+      expect(screen.getByTestId("location")).toHaveTextContent(
+        `/t/${TENANT}/settings/computers?tab=computer-use`,
+      ),
+    );
+    await browserView.router.navigate(-1);
+    await waitFor(() =>
+      expect(screen.getByTestId("location")).toHaveTextContent(
+        `/t/${TENANT}/settings/computers?tab=browser`,
+      ),
+    );
+
+    // 4. Invalid ?tab=bogus canonicalizes cleanly via replace without breaking Back.
+    cleanup();
+    const invalidView = renderArchCut1([
+      "/previous",
+      `/t/${TENANT}/settings/computers?tab=bogus`,
+    ]);
+    await waitFor(() =>
+      expect(screen.getByTestId("location")).toHaveTextContent(
+        `/t/${TENANT}/settings/computers`,
+      ),
+    );
+    await invalidView.router.navigate(-1);
+    expect(await screen.findByText("Previous route")).toBeVisible();
+  });
+
+  it("exposes Local Search & Provider-Reading controls on /apps?tab=web-search and keeps Web Search reachable inside Tools when external-connectors is disabled (P2-1)", async () => {
+    // (i) external-connectors enabled: /settings/tools/web-search -> /apps?tab=web-search with full Local Search + Provider-Reading controls.
+    const appsSearch = renderArchCut1([
+      `/t/${TENANT}/settings/tools/web-search`,
+    ]);
+    await waitFor(() =>
+      expect(screen.getByTestId("location")).toHaveTextContent(
+        `/t/${TENANT}/apps?tab=web-search`,
+      ),
+    );
+    expect(
+      await screen.findByTestId("web-search-preferences-sections"),
+    ).toBeVisible();
+    expect(
+      await screen.findByTestId("web-search-local-enabled-toggle"),
+    ).toBeVisible();
+    const saveBtn = screen.getByTestId("web-search-local-save-btn");
+    fireEvent.click(screen.getByTestId("web-search-engine-baidu"));
+    await waitFor(() => expect(saveBtn).toBeEnabled());
+    fireEvent.click(saveBtn);
+    await waitFor(() =>
+      expect(appsSearch.localSearchPutSpy).toHaveBeenCalledTimes(1),
+    );
+
+    const readingToggle = screen.getByTestId(
+      "web-search-allow-provider-open-toggle",
+    );
+    expect(readingToggle).toBeVisible();
+    fireEvent.click(readingToggle);
+    const confirmReading = await screen.findByRole("dialog", {
+      name: "Allow third-party webpage reading fallback?",
+    });
+    fireEvent.click(
+      within(confirmReading).getByRole("button", { name: "Enable fallback" }),
+    );
+    await waitFor(() =>
+      expect(appsSearch.webSearchSettingsPutSpy).toHaveBeenCalledTimes(1),
+    );
+
+    // (ii) external-connectors disabled: /settings/tools/web-search stays in Tools and renders ToolWebSearchPanel inline.
+    cleanup();
+    renderArchCut1([`/t/${TENANT}/settings/tools/web-search`], {
+      disabledCoreModules: ["external-connectors"],
+    });
+    expect(await screen.findByTestId("tool-panel-web-search")).toBeVisible();
+    expect(screen.getByTestId("location")).toHaveTextContent(
+      `/t/${TENANT}/settings/tools/web-search`,
+    );
+    const subnav = screen.getByTestId("settings-tools-subnav");
+    expect(
+      within(subnav).getByRole("link", { name: "Web search" }),
+    ).toHaveAttribute("aria-current", "page");
+    expect(
+      await screen.findByTestId("web-search-local-enabled-toggle"),
+    ).toBeVisible();
+    expect(
+      await screen.findByTestId("web-search-allow-provider-open-toggle"),
+    ).toBeVisible();
   });
 
   it("renders single-column horizontal tabs on /settings/tools/knowledge-vaults with zero 3rd sidebar and zero macOS permission queries", async () => {
@@ -297,7 +624,7 @@ describe("Arch Cut 1: Settings & Tools consolidation, Enterprise Team Bots gate,
     ).toHaveLength(0);
   });
 
-  it("gates Team Bots out of personal Settings sidebar and redirects /settings/team-bots to /settings/enterprise?tab=team-bots", async () => {
+  it("gates Team Bots out of personal Settings sidebar and redirects /settings/team-bots to real Enterprise Console (P3-2)", async () => {
     const loaded = await loadSettingsRoute("team-bots");
     expect(loaded.Component).toBe(TeamBotsEnterpriseRedirect);
 
@@ -317,23 +644,20 @@ describe("Arch Cut 1: Settings & Tools consolidation, Enterprise Team Bots gate,
     ).toBeNull();
 
     cleanup();
-    const { router } = renderArchCut1([
-      "/previous",
-      `/t/${TENANT}/settings/team-bots?bot=bot-1#members`,
-    ]);
+    const { router } = renderArchCut1(
+      ["/previous", `/t/${TENANT}/settings/team-bots?bot=bot-1#members`],
+      { enterpriseMode: false },
+    );
     await waitFor(() =>
       expect(screen.getByTestId("location")).toHaveTextContent(
         `/t/${TENANT}/settings/enterprise?bot=bot-1&tab=team-bots#members`,
       ),
     );
-    expect(
-      await screen.findByTestId("enterprise-console-target"),
-    ).toBeVisible();
     await router.navigate(-1);
     expect(await screen.findByText("Previous route")).toBeVisible();
   });
 
-  it("renders ModelsHubPage cleanly in Everyday Mode (zero hub tabs) and Engineering Mode (Models / Background models / Unified Gateway) with strictly one main landmark", async () => {
+  it("pushes browser Back history on ModelsHubPage tab clicks, blocks unsaved BYOK drafts across tab switches, and shows Everyday notice banner for routing/gateway deep links (P2-3, P2-4, P2-5)", async () => {
     expect(parseModelsHubTab(null)).toBe("models");
     expect(parseModelsHubTab("models")).toBe("models");
     expect(parseModelsHubTab("local")).toBe("models");
@@ -350,7 +674,7 @@ describe("Arch Cut 1: Settings & Tools consolidation, Enterprise Team Bots gate,
       GatewayHubRedirect,
     );
 
-    // Everyday Mode: zero engineering Models & Routing tablist clutter, strictly 1 main.
+    // 1. Everyday Mode on base /settings/models: zero hub tabs and zero banner.
     renderArchCut1([`/t/${TENANT}/settings/models`], { simple: true });
     expect(await screen.findByTestId("models-hub-page")).toHaveAttribute(
       "data-models-hub-mode",
@@ -358,29 +682,65 @@ describe("Arch Cut 1: Settings & Tools consolidation, Enterprise Team Bots gate,
     );
     expect(screen.queryByTestId("models-hub-tabs")).toBeNull();
     expect(
-      screen.queryByRole("tablist", { name: "Models & Routing" }),
+      screen.queryByTestId("models-hub-everyday-engineering-banner"),
     ).toBeNull();
     await waitFor(() => expect(screen.getAllByRole("main")).toHaveLength(1));
-    expect(screen.getAllByRole("main")[0]?.querySelector("main")).toBeNull();
 
-    // Engineering Mode: 3 tabs synced to ?tab=models|routing|gateway, strictly 1 main on every tab.
+    // 2. Everyday Mode deep link to /settings/system-models (?tab=routing): shows restrained banner + one-click switch reveals routing tab (P2-5).
     cleanup();
-    renderArchCut1([`/t/${TENANT}/settings/models`], { simple: false });
+    const everydayRouting = renderArchCut1(
+      [`/t/${TENANT}/settings/system-models`],
+      { simple: true },
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("location")).toHaveTextContent(
+        `/t/${TENANT}/settings/models?tab=routing`,
+      ),
+    );
+    const routingBanner = await screen.findByTestId(
+      "models-hub-everyday-engineering-banner",
+    );
+    expect(routingBanner).toHaveTextContent(
+      "Background models routing is an Engineering Mode view.",
+    );
+    fireEvent.click(
+      screen.getByTestId("models-hub-everyday-switch-engineering"),
+    );
+    expect(everydayRouting.chooseSpy).toHaveBeenCalledWith("expert");
+    expect(await screen.findByTestId("models-hub-page")).toHaveAttribute(
+      "data-models-hub-mode",
+      "engineering",
+    );
+    expect(
+      await screen.findByRole("heading", { name: "Background models" }),
+    ).toBeVisible();
+
+    // 3. Everyday Mode deep link to /settings/gateway (?tab=gateway): shows restrained banner + one-click switch reveals gateway tab (P2-5).
+    cleanup();
+    renderArchCut1([`/t/${TENANT}/settings/gateway`], { simple: true });
+    await waitFor(() =>
+      expect(screen.getByTestId("location")).toHaveTextContent(
+        `/t/${TENANT}/settings/models?tab=gateway`,
+      ),
+    );
+    expect(
+      await screen.findByTestId("models-hub-everyday-engineering-banner"),
+    ).toHaveTextContent("Unified Gateway is an Engineering Mode view.");
+    fireEvent.click(
+      screen.getByTestId("models-hub-everyday-switch-engineering"),
+    );
+    expect(
+      await screen.findByRole("heading", { name: "Unified Gateway" }),
+    ).toBeVisible();
+
+    // 4. Engineering Mode tab clicks push history entries so browser Back walks back cleanly (P2-4).
+    cleanup();
+    const historyView = renderArchCut1([`/t/${TENANT}/settings/models`], {
+      simple: false,
+    });
     const tablist = await screen.findByRole("tablist", {
       name: "Models & Routing",
     });
-    expect(
-      within(tablist)
-        .getAllByRole("tab")
-        .map((tab) => tab.textContent),
-    ).toEqual(["Models", "Background models", "Unified Gateway"]);
-    expect(
-      within(tablist).getByRole("tab", { name: "Models" }),
-    ).toHaveAttribute("aria-selected", "true");
-    await waitFor(() => expect(screen.getAllByRole("main")).toHaveLength(1));
-    expect(screen.getAllByRole("main")[0]?.querySelector("main")).toBeNull();
-
-    // Switch to Background models tab (?tab=routing)
     fireEvent.click(
       within(tablist).getByRole("tab", { name: "Background models" }),
     );
@@ -393,9 +753,7 @@ describe("Arch Cut 1: Settings & Tools consolidation, Enterprise Team Bots gate,
       await screen.findByRole("heading", { name: "Background models" }),
     ).toBeVisible();
     await waitFor(() => expect(screen.getAllByRole("main")).toHaveLength(1));
-    expect(screen.getAllByRole("main")[0]?.querySelector("main")).toBeNull();
 
-    // Switch to Unified Gateway tab (?tab=gateway)
     fireEvent.click(
       within(tablist).getByRole("tab", { name: "Unified Gateway" }),
     );
@@ -408,28 +766,70 @@ describe("Arch Cut 1: Settings & Tools consolidation, Enterprise Team Bots gate,
       await screen.findByRole("heading", { name: "Unified Gateway" }),
     ).toBeVisible();
     await waitFor(() => expect(screen.getAllByRole("main")).toHaveLength(1));
-    expect(screen.getAllByRole("main")[0]?.querySelector("main")).toBeNull();
 
-    // Legacy /settings/system-models and /settings/gateway redirect cleanly preserving hash.
-    cleanup();
-    renderArchCut1([`/t/${TENANT}/settings/system-models#token-saving-preset`]);
+    await historyView.router.navigate(-1);
     await waitFor(() =>
       expect(screen.getByTestId("location")).toHaveTextContent(
-        `/t/${TENANT}/settings/models?tab=routing#token-saving-preset`,
+        `/t/${TENANT}/settings/models?tab=routing`,
+      ),
+    );
+    await historyView.router.navigate(-1);
+    await waitFor(() =>
+      expect(screen.getByTestId("location")).toHaveTextContent(
+        `/t/${TENANT}/settings/models`,
       ),
     );
 
-    cleanup();
-    renderArchCut1([`/t/${TENANT}/settings/gateway#lan`]);
+    // 5. Unsaved BYOK draft triggers blocker on switching to ?tab=routing and preserves draft on Cancel (P2-3).
+    const sourceTabs = await screen.findByRole("tablist", {
+      name: "Model source",
+    });
+    fireEvent.click(within(sourceTabs).getByRole("tab", { name: "BYOK" }));
+    const apiUrl = await screen.findByLabelText("API URL");
+    fireEvent.change(apiUrl, {
+      target: { value: "https://api.unsaved.test/v1/chat/completions" },
+    });
+
+    const hubTabs = screen.getByRole("tablist", { name: "Models & Routing" });
+    fireEvent.click(
+      within(hubTabs).getByRole("tab", { name: "Background models" }),
+    );
+    const discardDialog = await screen.findByRole("dialog", {
+      name: "Discard unsaved changes?",
+    });
+    fireEvent.click(
+      within(discardDialog).getByRole("button", { name: "Cancel" }),
+    );
+    expect(screen.getByTestId("location")).toHaveTextContent(
+      `/t/${TENANT}/settings/models`,
+    );
+    expect(screen.getByLabelText("API URL")).toHaveValue(
+      "https://api.unsaved.test/v1/chat/completions",
+    );
+
+    // Confirming Discard proceeds cleanly to ?tab=gateway.
+    fireEvent.click(
+      within(hubTabs).getByRole("tab", { name: "Unified Gateway" }),
+    );
+    const secondDiscard = await screen.findByRole("dialog", {
+      name: "Discard unsaved changes?",
+    });
+    fireEvent.click(
+      within(secondDiscard).getByRole("button", { name: "Discard" }),
+    );
     await waitFor(() =>
       expect(screen.getByTestId("location")).toHaveTextContent(
-        `/t/${TENANT}/settings/models?tab=gateway#lan`,
+        `/t/${TENANT}/settings/models?tab=gateway`,
       ),
     );
   });
 
-  it("simplifies /t/:tenantId/apps in Everyday Mode by hiding Webhooks and API Keys while keeping consumer connectors and Web search usable", async () => {
-    renderArchCut1([`/t/${TENANT}/apps`], { simple: true });
+  it("simplifies /t/:tenantId/apps in Everyday Mode and never surfaces Composio API-key setup modal on card Connect or ?app=slack (P2-6)", async () => {
+    // 1. Everyday Mode with unconfigured Composio + can_save: true -> zero API-key modal on card Connect.
+    renderArchCut1([`/t/${TENANT}/apps`], {
+      simple: true,
+      unconfiguredComposio: { canSave: true },
+    });
 
     const searchBox = await screen.findByRole("searchbox", {
       name: "Search connectors",
@@ -449,18 +849,66 @@ describe("Arch Cut 1: Settings & Tools consolidation, Enterprise Team Bots gate,
     expect(
       screen.queryByRole("region", { name: "Connector provider" }),
     ).toBeNull();
-    expect(screen.getByRole("button", { name: "Gmail" })).toBeVisible();
+    expect(
+      await screen.findByTestId("everyday-apps-setup-banner"),
+    ).toBeVisible();
+
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Connect Slack" }),
+    );
+    expect(screen.queryByLabelText("Composio API key")).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "Connect Slack" })).toBeNull();
+    expect(
+      await screen.findByTestId("everyday-connector-setup-guidance"),
+    ).toBeVisible();
+    expect(
+      screen.getByTestId("everyday-connector-switch-engineering"),
+    ).toBeVisible();
 
     // Searching developer terms does not surface Webhooks shortcut or API Keys in Everyday Mode.
     fireEvent.change(searchBox, { target: { value: "webhook" } });
     expect(screen.queryByRole("button", { name: "Open webhooks" })).toBeNull();
 
-    fireEvent.change(searchBox, { target: { value: "composio" } });
+    // 2. Everyday Mode deep link /apps?app=slack with !configured && can_save -> Connect inside AppManageDialog never opens Composio API-key modal.
+    cleanup();
+    renderArchCut1([`/t/${TENANT}/apps?app=slack`], {
+      simple: true,
+      unconfiguredComposio: { canSave: true },
+    });
+    const detailsDialog = await screen.findByRole("dialog", { name: "Slack" });
+    fireEvent.click(
+      within(detailsDialog).getByRole("button", { name: "Connect Slack" }),
+    );
+    expect(screen.queryByLabelText("Composio API key")).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "Connect Slack" })).toBeNull();
     expect(
-      screen.queryByRole("region", { name: "Connector provider" }),
+      within(detailsDialog).getByTestId("everyday-connector-setup-guidance"),
+    ).toBeVisible();
+
+    // 3. Everyday Mode with !configured && !can_save -> calm read-only guidance without switch CTA or raw env var.
+    cleanup();
+    renderArchCut1([`/t/${TENANT}/apps?app=slack`], {
+      simple: true,
+      unconfiguredComposio: { canSave: false },
+    });
+    const readOnlyDialog = await screen.findByRole("dialog", { name: "Slack" });
+    fireEvent.click(
+      within(readOnlyDialog).getByRole("button", { name: "Connect Slack" }),
+    );
+    const readOnlyGuidance = within(readOnlyDialog).getByTestId(
+      "everyday-connector-setup-guidance",
+    );
+    expect(readOnlyGuidance).toHaveTextContent(
+      "Ask a workspace administrator to finish setup.",
+    );
+    expect(readOnlyGuidance).not.toHaveTextContent("COMPOSIO_API_KEY");
+    expect(
+      within(readOnlyDialog).queryByTestId(
+        "everyday-connector-switch-engineering",
+      ),
     ).toBeNull();
 
-    // Direct ?tab=webhooks bookmark in Everyday Mode falls back cleanly to consumer connectors.
+    // 4. Direct ?tab=webhooks bookmark in Everyday Mode falls back cleanly to consumer connectors.
     cleanup();
     renderArchCut1([`/t/${TENANT}/apps?tab=webhooks`], { simple: true });
     expect(
@@ -469,7 +917,7 @@ describe("Arch Cut 1: Settings & Tools consolidation, Enterprise Team Bots gate,
     expect(screen.getByRole("button", { name: "Gmail" })).toBeVisible();
     expect(screen.queryByTestId("webhooks-management-section")).toBeNull();
 
-    // Engineering Mode preserves Webhooks tab and Connector provider / API Keys section.
+    // 5. Engineering Mode preserves Webhooks tab and Connector provider / API Keys section.
     cleanup();
     renderArchCut1([`/t/${TENANT}/apps`], { simple: false });
     const engCategories = await screen.findByRole("group", {

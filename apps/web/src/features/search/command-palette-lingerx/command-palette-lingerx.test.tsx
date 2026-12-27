@@ -545,4 +545,65 @@ describe("Command Palette F4 enhancements", () => {
       await within(screen.getByRole("listbox")).findByRole("status"),
     ).toHaveTextContent(/Server search is unavailable/);
   });
+
+  it("resolves Web Search aliases (tavily, Chinese, Pinyin) to /apps?tab=web-search or /settings/tools/web-search when external-connectors is disabled, and suppresses legacy retired tool pins without dead entries (P3-1)", async () => {
+    // 1. External Connectors enabled: Tavily / Chinese search query resolves to /apps?tab=web-search.
+    const enabledView = await renderPalette();
+    const input = screen.getByRole("combobox", { name: INPUT_NAME });
+    fireEvent.change(input, { target: { value: "tavily" } });
+    const webSearchOpt = await within(screen.getByRole("listbox")).findByRole(
+      "option",
+      { name: /Web search/i },
+    );
+    fireEvent.click(webSearchOpt);
+    await waitFor(() =>
+      expect(screen.getByTestId("location")).toHaveTextContent(
+        `/t/${TENANT_A}/apps?tab=web-search`,
+      ),
+    );
+    enabledView.unmount();
+
+    // 2. External Connectors disabled: Chinese query resolves to fallback /settings/tools/web-search.
+    const disabledView = await renderPalette({
+      disabledCoreModules: ["external-connectors"],
+    });
+    const disabledInput = screen.getByRole("combobox", { name: INPUT_NAME });
+    fireEvent.change(disabledInput, {
+      target: { value: "\u7f51\u9875\u641c\u7d22" },
+    });
+    const fallbackOpt = await within(screen.getByRole("listbox")).findByRole(
+      "option",
+      { name: /Tools \u203a Web search/i },
+    );
+    fireEvent.click(fallbackOpt);
+    await waitFor(() =>
+      expect(screen.getByTestId("location")).toHaveTextContent(
+        `/t/${TENANT_A}/settings/tools/web-search`,
+      ),
+    );
+    disabledView.unmount();
+
+    // 3. Legacy retired tool pin IDs deduplicate into live destinations in Expert Mode and drop cleanly in Simple Mode.
+    writeCommandPalettePins(TENANT_A, [
+      "settings-tool-browser",
+      "settings-tool-computer-use",
+      "settings-tool-web-search",
+      "settings-tool-unknown-retired",
+    ]);
+    const simplePins = await renderPalette({ simple: true });
+    expect(screen.queryByRole("region", { name: "Pinned" })).toBeNull();
+    simplePins.unmount();
+
+    await renderPalette({ simple: false });
+    const pinnedRegion = await screen.findByRole("region", { name: "Pinned" });
+    const pinnedOptions = within(pinnedRegion).getAllByRole("option");
+    // Both browser & computer-use collapse into one Computers pin, plus Web search; unknown retired pin is dropped.
+    expect(pinnedOptions).toHaveLength(2);
+    expect(
+      within(pinnedRegion).getByRole("option", { name: /Computers/ }),
+    ).toBeVisible();
+    expect(
+      within(pinnedRegion).getByRole("option", { name: /Web search/ }),
+    ).toBeVisible();
+  });
 });

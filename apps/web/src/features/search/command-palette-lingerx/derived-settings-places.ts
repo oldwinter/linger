@@ -2,6 +2,7 @@ import {
   Activity01Icon,
   ApiGatewayIcon,
   Building03Icon,
+  Globe02Icon,
 } from "@hugeicons/core-free-icons";
 
 import { isDesktopShell } from "@/app/desktop-shell";
@@ -19,7 +20,10 @@ import {
   type SettingsNavItemSchema,
 } from "@/features/settings/tools-lingerx/settings-nav-schema";
 import { settingsToolsMessages as tm } from "@/features/settings/tools-lingerx/settings-tools.messages";
-import { SETTINGS_TOOLS_REGISTRY } from "@/features/settings/tools-lingerx/tools-registry";
+import {
+  SETTINGS_TOOLS_REGISTRY,
+  WEB_SEARCH_TOOL_KEYWORDS,
+} from "@/features/settings/tools-lingerx/tools-registry";
 import { networkMessages } from "@/features/system-monitor/network-activity.messages";
 import { unifiedGatewayMessages } from "@/features/unified-gateway/unified-gateway.messages";
 import { type Translate, translate } from "@/i18n/language";
@@ -51,6 +55,8 @@ const ICON_BY_DERIVED_ID: ReadonlyMap<string, IconSvgElement> = (() => {
   );
   map.set("settings-gateway", ApiGatewayIcon);
   map.set("settings-team-bots", Building03Icon);
+  map.set("settings-web-search", Globe02Icon);
+  map.set("settings-tool-web-search", Globe02Icon);
   map.set("settings-system-network", Activity01Icon);
   map.set("settings-action-receipts", Activity01Icon);
   for (const tool of SETTINGS_TOOLS_REGISTRY) {
@@ -330,6 +336,41 @@ export function buildDerivedSettingsPlaces({
         ],
         path: `/t/${encodedTenant}/settings/tools/${tool.id}`,
         title: t(tm.toolsSearchBreadcrumb, { tool: toolLabel }),
+      });
+    }
+
+    // Keep Web Search discoverable via Tavily/Pinyin/Chinese search aliases:
+    // routes to `/apps?tab=web-search` when External Connectors is enabled,
+    // or falls back to `/settings/tools/web-search` when it is turned off.
+    const externalConnectorsEnabled = isCoreModuleEnabled
+      ? isCoreModuleEnabled("external-connectors")
+      : true;
+    const webSearchLabel = t(tm.toolWebSearch);
+    if (externalConnectorsEnabled) {
+      pushUnique({
+        detail: `${t(settingsMessages.title)} \u00b7 ${webSearchLabel}`,
+        id: "settings-web-search",
+        keywords: [
+          webSearchLabel,
+          ...WEB_SEARCH_TOOL_KEYWORDS,
+          "apps?tab=web-search",
+          ...aliasesForItemId("settings-web-search"),
+        ],
+        path: `/t/${encodedTenant}/apps?tab=web-search`,
+        title: webSearchLabel,
+      });
+    } else {
+      pushUnique({
+        detail: t(settingsMessages.title),
+        id: "settings-tool-web-search",
+        keywords: [
+          webSearchLabel,
+          ...WEB_SEARCH_TOOL_KEYWORDS,
+          ...aliasesForItemId("settings-tool-web-search"),
+          t(settingsMessages.title),
+        ],
+        path: `/t/${encodedTenant}/settings/tools/web-search`,
+        title: t(tm.toolsSearchBreadcrumb, { tool: webSearchLabel }),
       });
     }
   }

@@ -463,11 +463,11 @@ describe("Settings Extensions & Tools horizontal single-column navigation", () =
       ],
       [
         "/t/tenant-northstar/settings/tools/browser",
-        "/t/tenant-northstar/settings/computers",
+        "/t/tenant-northstar/settings/computers?tab=browser",
       ],
       [
         "/t/tenant-northstar/settings/tools/computer-use",
-        "/t/tenant-northstar/settings/computers",
+        "/t/tenant-northstar/settings/computers?tab=computer-use",
       ],
     ];
 
@@ -478,5 +478,50 @@ describe("Settings Extensions & Tools horizontal single-column navigation", () =
         expect(screen.getByTestId("location")).toHaveTextContent(expected),
       );
     }
+  });
+
+  it("blocks connector queries when external-connectors is disabled while keeping Web search reachable inside Tools (P2-1, P3-2)", async () => {
+    const { runtime } = renderToolsSettings(
+      "/t/tenant-northstar/settings/tools/connectors",
+      { disabledCoreModules: ["external-connectors"] },
+    );
+
+    const subnav = await screen.findByTestId("settings-tools-subnav");
+    expect(
+      within(subnav).queryByRole("link", { name: "Connectors & Webhooks" }),
+    ).toBeNull();
+    // Web search surfaces as a fallback Tools tab when external-connectors is disabled.
+    expect(
+      within(subnav).getByRole("link", { name: "Web search" }),
+    ).toBeVisible();
+
+    // Direct /settings/tools/connectors renders inline disabled gate with strictly 1 main and 0 connector queries.
+    expect(
+      await screen.findByTestId(
+        "tool-module-disabled-gate-external-connectors",
+      ),
+    ).toBeVisible();
+    expect(screen.getAllByRole("main")).toHaveLength(1);
+    expect(
+      runtime.server.requestsTo("GET", "/v0/external-connections"),
+    ).toHaveLength(0);
+
+    // Settings search hides Connectors & Webhooks when disabled.
+    const searchBox = screen.getByRole("searchbox", { name: "Find settings" });
+    fireEvent.change(searchBox, { target: { value: "lianjieqi" } });
+    const nav = screen.getByRole("navigation", { name: "Settings sections" });
+    expect(
+      within(nav).queryByRole("link", {
+        name: "Tools \u203a Connectors & Webhooks",
+      }),
+    ).toBeNull();
+
+    // Switching to Web search stays inside Tools instead of redirecting to /apps.
+    fireEvent.click(within(subnav).getByRole("link", { name: "Web search" }));
+    expect(await screen.findByTestId("tool-panel-web-search")).toBeVisible();
+    expect(screen.getByTestId("location")).toHaveTextContent(
+      "/t/tenant-northstar/settings/tools/web-search",
+    );
+    expect(screen.getAllByRole("main")).toHaveLength(1);
   });
 });

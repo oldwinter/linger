@@ -205,6 +205,24 @@ describe("command-palette-lingerx dynamic settings derivation", () => {
     expect(activeToolsOnly.map((p) => p.path)).toContain(
       `/t/${TENANT}/settings/tools/cli-tools`,
     );
+    expect(activeToolsOnly.map((p) => p.path)).toContain(
+      `/t/${TENANT}/apps?tab=web-search`,
+    );
+
+    // When external-connectors is disabled, Web Search falls back to /settings/tools/web-search.
+    const connectorsDisabled = buildDerivedSettingsPlaces({
+      existingPlaces: [],
+      isCoreModuleEnabled: (id) => id !== "external-connectors",
+      isDesktop: true,
+      isSimpleMode: false,
+      tenantId: TENANT,
+    });
+    expect(connectorsDisabled.map((p) => p.path)).toContain(
+      `/t/${TENANT}/settings/tools/web-search`,
+    );
+    expect(connectorsDisabled.map((p) => p.path)).not.toContain(
+      `/t/${TENANT}/apps?tab=web-search`,
+    );
 
     // Simple Mode retains Channels essential and suppresses expert settings.
     const simpleMode = buildDerivedSettingsPlaces({
