@@ -486,12 +486,8 @@ func piInterruption(ctx context.Context) (string, string) {
 	return piStatusCancelled, "operation cancelled"
 }
 
-// park keeps a cleanly settled process for the next turn on its session.
-// The Outcome then goes out while Pi still runs, with neither exit flag.
-func (t *piTurn) park(began time.Time, status, failure string) bool {
-	return t.parkWithTracker(began, status, failure, nil)
-}
-
+// parkWithTracker keeps a cleanly settled process for the next turn on its
+// session. The Outcome then goes out while Pi still runs, with neither exit flag.
 func (t *piTurn) parkWithTracker(began time.Time, status, failure string, tracker *piCancelTracker) bool {
 	p := t.proc
 	t.mu.Lock()
