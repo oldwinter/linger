@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"unsafe"
 
@@ -716,5 +717,91 @@ func TestWindowsSandboxSecondCleanupDoesNotUnlockConcurrentSeal(t *testing.T) {
 	assertExactDACLEqual(t, "target restored after Operation B cleanup", origDACL, captureExactDACL(t, target))
 	if err := os.WriteFile(target, []byte("writable"), 0o600); err != nil {
 		t.Fatalf("expected target writable after Operation B cleanup: %v", err)
+	}
+}
+
+func TestWindowsSandboxConcurrentIdentityMismatchUnlockDoesNotDrainLiveAlias(t *testing.T) {
+	root := t.TempDir()
+	f1 := filepath.Join(root, "alias-f1.txt")
+	if err := os.WriteFile(f1, []byte("live-original"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f2 := filepath.Join(root, "alias-f2.txt")
+	if err := os.Link(f1, f2); err != nil {
+		t.Fatalf("os.Link: %v", err)
+	}
+	origDACL := captureExactDACL(t, f1)
+
+	if err := SealReadOnlyPath(f1); err != nil {
+		t.Fatalf("SealReadOnlyPath(f1): %v", err)
+	}
+	if err := SealReadOnlyPath(f2); err != nil {
+		_ = UnlockPath(f1)
+		t.Fatalf("SealReadOnlyPath(f2): %v", err)
+	}
+	key := resolveWindowsSealKey(filepath.Clean(f1), win32SealPath(f1))
+
+	// Replace f2 with a distinct new file (different NTFS File-ID); root still
+	// grants FILE_DELETE_CHILD so removing hard link f2 leaves f1 sealed.
+	if err := os.Remove(f2); err != nil {
+		_ = UnlockPath(f1)
+		t.Fatalf("os.Remove(f2): %v", err)
+	}
+	if err := os.WriteFile(f2, []byte("replacement"), 0o600); err != nil {
+		_ = UnlockPath(f1)
+		t.Fatalf("os.WriteFile(replacement f2): %v", err)
+	}
+	replacementDACL := captureExactDACL(t, f2)
+
+	// Concurrently fire two UnlockPath(f2) calls while f1 holds the live ref.
+	// Only one call may consume f2's alias ref (2 -> 1); the second must see
+	// the removed mapping under the per-key slot and become a no-op.
+	start := make(chan struct{})
+	errs := make([]error, 2)
+	var wg sync.WaitGroup
+	for i := range 2 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			errs[idx] = UnlockPath(f2)
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	mismatchCount := 0
+	for _, err := range errs {
+		if errors.Is(err, errSealIdentityMismatch) {
+			mismatchCount++
+		} else if err != nil {
+			t.Fatalf("unexpected concurrent UnlockPath(f2) error: %v", err)
+		}
+	}
+	if mismatchCount != 1 {
+		t.Fatalf("expected exactly 1 errSealIdentityMismatch from concurrent UnlockPath(f2), got %d (errs=%v)", mismatchCount, errs)
+	}
+
+	windowsSealMu.Lock()
+	state := windowsSealState[key]
+	gotRefs := 0
+	if state != nil {
+		gotRefs = state.refCount
+	}
+	windowsSealMu.Unlock()
+	if gotRefs != 1 {
+		t.Fatalf("concurrent UnlockPath(f2) corrupted live alias refCount to %d, want 1", gotRefs)
+	}
+	if writeErr := os.WriteFile(f1, []byte("tampered"), 0o600); writeErr == nil {
+		t.Fatal("f1 became writable after concurrent identity-mismatch UnlockPath(f2)")
+	}
+	assertExactDACLEqual(t, "replacement f2 untouched", replacementDACL, captureExactDACL(t, f2))
+
+	if err := UnlockPath(f1); err != nil {
+		t.Fatalf("UnlockPath(f1): %v", err)
+	}
+	assertExactDACLEqual(t, "f1 restored to exact original DACL", origDACL, captureExactDACL(t, f1))
+	if err := os.WriteFile(f1, []byte("writable-again"), 0o600); err != nil {
+		t.Fatalf("expected f1 writable after final UnlockPath(f1): %v", err)
 	}
 }

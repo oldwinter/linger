@@ -66,11 +66,14 @@ func acquireWindowsSealKeySlot(key windowsSealKey) func() {
 			done := make(chan struct{})
 			windowsSealBusy[key] = done
 			windowsSealMu.Unlock()
+			var once sync.Once
 			return func() {
-				windowsSealMu.Lock()
-				delete(windowsSealBusy, key)
-				close(done)
-				windowsSealMu.Unlock()
+				once.Do(func() {
+					windowsSealMu.Lock()
+					delete(windowsSealBusy, key)
+					close(done)
+					windowsSealMu.Unlock()
+				})
 			}
 		}
 		windowsSealMu.Unlock()
@@ -263,14 +266,14 @@ func unlockByResolvedOrMapped(clean, normPath string, fileID windowsFileIdentity
 // unlocked. It executes Win32 I/O and retry backoffs outside windowsSealMu
 // (serialized per key) shallowest-first and returns any remaining errors.
 func RetryPendingUnlocks() error {
-	return drainReadyUnlocks(false)
+	return drainReadyUnlocks()
 }
 
 func releaseDeferredChildren() error {
-	return drainReadyUnlocks(true)
+	return drainReadyUnlocks()
 }
 
-func drainReadyUnlocks(includeDeferred bool) error {
+func drainReadyUnlocks() error {
 	type readyEntry struct {
 		key   windowsSealKey
 		path  string
@@ -282,7 +285,7 @@ func drainReadyUnlocks(includeDeferred bool) error {
 		if state.refCount != 0 {
 			continue
 		}
-		if !state.pendingRestore && !(includeDeferred && state.deferredByAncestor) {
+		if !state.pendingRestore && !state.deferredByAncestor {
 			continue
 		}
 		if hasActiveSealedAncestorLocked(key, state) {
@@ -309,7 +312,7 @@ func drainReadyUnlocks(includeDeferred bool) error {
 	})
 	var errs []error
 	for _, entry := range ready {
-		if err := releaseReadyKey(entry.key, entry.path, includeDeferred); err != nil {
+		if err := releaseReadyKey(entry.key, entry.path); err != nil {
 			errs = append(errs, fmt.Errorf("unlock %s: %w", entry.path, err))
 		}
 	}
@@ -322,18 +325,17 @@ func releaseWindowsSealLease(lease windowsSealLease) error {
 
 func releaseWindowsSealKey(key windowsSealKey, targetPath string) error {
 	releaseSlot := acquireWindowsSealKeySlot(key)
+	defer releaseSlot()
 
 	windowsSealMu.Lock()
 	state, ok := windowsSealState[key]
 	if !ok {
 		windowsSealMu.Unlock()
-		releaseSlot()
 		return nil
 	}
 	if state.refCount > 1 {
 		state.refCount--
 		windowsSealMu.Unlock()
-		releaseSlot()
 		return nil
 	}
 	if hasActiveSealedAncestorLocked(key, state) {
@@ -341,7 +343,6 @@ func releaseWindowsSealKey(key windowsSealKey, targetPath string) error {
 		state.deferredByAncestor = true
 		state.pendingRestore = false
 		windowsSealMu.Unlock()
-		releaseSlot()
 		return nil
 	}
 	restorePath := targetPath
@@ -358,15 +359,15 @@ func releaseWindowsSealKey(key windowsSealKey, targetPath string) error {
 	return finishRestoreWithSlot(key, releaseSlot, restorePath, wasDir, origSDDL, wasProtected, fileID, hasFileID)
 }
 
-func releaseReadyKey(key windowsSealKey, targetPath string, includeDeferred bool) error {
+func releaseReadyKey(key windowsSealKey, targetPath string) error {
 	releaseSlot := acquireWindowsSealKeySlot(key)
+	defer releaseSlot()
 
 	windowsSealMu.Lock()
 	state, ok := windowsSealState[key]
 	if !ok || state.refCount != 0 || hasActiveSealedAncestorLocked(key, state) ||
-		(!state.pendingRestore && !(includeDeferred && state.deferredByAncestor)) {
+		(!state.pendingRestore && !state.deferredByAncestor) {
 		windowsSealMu.Unlock()
-		releaseSlot()
 		return nil
 	}
 	restorePath := targetPath
@@ -393,6 +394,7 @@ func finishRestoreWithSlot(
 	fileID windowsFileIdentity,
 	hasFileID bool,
 ) error {
+	defer releaseSlot()
 	gone, err := verifyAndRestoreWindowsDACL(restorePath, origSDDL, wasProtected, fileID, hasFileID)
 
 	triggerDeferred := false
@@ -433,7 +435,7 @@ func finishRestoreWithSlot(
 
 func hasActiveSealedAncestorLocked(selfKey windowsSealKey, child *windowsSealedState) bool {
 	for candKey, cand := range windowsSealState {
-		if candKey == selfKey || !cand.isDir || cand.refCount <= 0 {
+		if candKey == selfKey || !cand.isDir || (cand.refCount <= 0 && !cand.pendingRestore) {
 			continue
 		}
 		if ancestorMatchesChildLocked(cand.normPath, child) {
@@ -469,18 +471,17 @@ func handleDeletedAlias(normPath string) error {
 	}
 
 	releaseSlot := acquireWindowsSealKeySlot(key)
+	defer releaseSlot()
 	windowsSealMu.Lock()
 	mappedKey, ok := windowsSealPathToKey[normPath]
 	if !ok || mappedKey != key {
 		windowsSealMu.Unlock()
-		releaseSlot()
 		return nil
 	}
 	state, exists := windowsSealState[key]
 	if !exists {
 		delete(windowsSealPathToKey, normPath)
 		windowsSealMu.Unlock()
-		releaseSlot()
 		return nil
 	}
 	if state.refCount > 1 {
@@ -490,7 +491,6 @@ func handleDeletedAlias(normPath string) error {
 		delete(state.aliases, normPath)
 		delete(windowsSealPathToKey, normPath)
 		windowsSealMu.Unlock()
-		releaseSlot()
 		return nil
 	}
 	wasDir := state.isDir
@@ -506,24 +506,24 @@ func handleDeletedAlias(normPath string) error {
 
 func handleIdentityMismatch(key windowsSealKey, normPath string) error {
 	releaseSlot := acquireWindowsSealKeySlot(key)
+	defer releaseSlot()
 	windowsSealMu.Lock()
+	mappedKey, ok := windowsSealPathToKey[normPath]
+	if !ok || mappedKey != key {
+		windowsSealMu.Unlock()
+		return nil
+	}
 	state, exists := windowsSealState[key]
 	if !exists {
-		if mapped, ok := windowsSealPathToKey[normPath]; ok && mapped == key {
-			delete(windowsSealPathToKey, normPath)
-		}
+		delete(windowsSealPathToKey, normPath)
 		windowsSealMu.Unlock()
-		releaseSlot()
 		return nil
 	}
 	if state.refCount > 1 {
 		state.refCount--
 		delete(state.aliases, normPath)
-		if mapped, ok := windowsSealPathToKey[normPath]; ok && mapped == key {
-			delete(windowsSealPathToKey, normPath)
-		}
+		delete(windowsSealPathToKey, normPath)
 		windowsSealMu.Unlock()
-		releaseSlot()
 		return errSealIdentityMismatch
 	}
 	wasDir := state.isDir
@@ -606,6 +606,14 @@ func schedulePendingRestoreRetryLocked() {
 	schedule := append([]time.Duration(nil), windowsPendingRetrySchedule...)
 	windowsPendingRetryActive = true
 	go func() {
+		cleared := false
+		defer func() {
+			if !cleared {
+				windowsSealMu.Lock()
+				windowsPendingRetryActive = false
+				windowsSealMu.Unlock()
+			}
+		}()
 		for _, delay := range schedule {
 			if delay > 0 {
 				time.Sleep(delay)
@@ -613,6 +621,7 @@ func schedulePendingRestoreRetryLocked() {
 			windowsSealMu.Lock()
 			if !hasPendingRestoresLocked() {
 				windowsPendingRetryActive = false
+				cleared = true
 				windowsSealMu.Unlock()
 				return
 			}
@@ -623,6 +632,7 @@ func schedulePendingRestoreRetryLocked() {
 			windowsSealMu.Lock()
 			if !hasPendingRestoresLocked() {
 				windowsPendingRetryActive = false
+				cleared = true
 				windowsSealMu.Unlock()
 				return
 			}
@@ -630,13 +640,14 @@ func schedulePendingRestoreRetryLocked() {
 		}
 		windowsSealMu.Lock()
 		windowsPendingRetryActive = false
+		cleared = true
 		windowsSealMu.Unlock()
 	}()
 }
 
 func hasPendingRestoresLocked() bool {
 	for key, state := range windowsSealState {
-		if state.refCount == 0 && state.pendingRestore && !hasActiveSealedAncestorLocked(key, state) {
+		if state.refCount == 0 && (state.pendingRestore || state.deferredByAncestor) && !hasActiveSealedAncestorLocked(key, state) {
 			return true
 		}
 	}

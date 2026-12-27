@@ -403,7 +403,7 @@ func collectProtectedDescendants(dirPath string) ([]protectedDescendant, error) 
 	}
 	defer releaseRootParents()
 
-	rootHandle, rootInfo, rootSkip, err := openChildHandleUnderPinnedParent(cleanRoot, rootParent, filepath.Dir(cleanRoot), windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES)
+	rootHandle, rootInfo, rootSkip, err := openChildHandleUnderPinnedParent(cleanRoot, true, rootParent, filepath.Dir(cleanRoot), windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES)
 	if err != nil {
 		if isWindowsNotFoundError(err) {
 			return nil, nil
@@ -434,7 +434,7 @@ func collectProtectedDescendants(dirPath string) ([]protectedDescendant, error) 
 		}
 		for _, entry := range entries {
 			childPath := filepath.Join(currentDir, entry.Name())
-			childHandle, childInfo, skip, openErr := openChildHandleUnderPinnedParent(childPath, parentHandle, currentDir, windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES)
+			childHandle, childInfo, skip, openErr := openChildHandleUnderPinnedParent(childPath, entry.IsDir(), parentHandle, currentDir, windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES)
 			if openErr != nil {
 				if isWindowsNotFoundError(openErr) {
 					continue
@@ -485,17 +485,22 @@ type childHandleInfo struct {
 	isDir     bool
 }
 
-func openChildHandleUnderPinnedParent(childPath string, parentHandle windows.Handle, parentPath string, access uint32) (windows.Handle, childHandleInfo, bool, error) {
+func openChildHandleUnderPinnedParent(childPath string, isDirHint bool, parentHandle windows.Handle, parentPath string, access uint32) (windows.Handle, childHandleInfo, bool, error) {
 	name, err := windows.UTF16PtrFromString(win32SealPath(childPath))
 	if err != nil {
 		return 0, childHandleInfo{}, false, err
 	}
-	// Omit FILE_SHARE_DELETE so any opened directory handle pins the directory
-	// in place while its children are walked.
+	// Omit FILE_SHARE_DELETE on directories so the opened handle pins the
+	// directory in place while its children are walked; keep FILE_SHARE_DELETE
+	// on regular files to avoid ERROR_SHARING_VIOLATION on concurrent temp files.
+	shareMode := uint32(windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE)
+	if !isDirHint {
+		shareMode |= windows.FILE_SHARE_DELETE
+	}
 	handle, err := windows.CreateFile(
 		name,
 		access,
-		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE,
+		shareMode,
 		nil,
 		windows.OPEN_EXISTING,
 		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT,
@@ -529,6 +534,10 @@ func openChildHandleUnderPinnedParent(childPath string, parentHandle windows.Han
 	if err != nil {
 		_ = windows.CloseHandle(handle)
 		return 0, childHandleInfo{}, false, err
+	}
+	if isDir && !isDirHint {
+		_ = windows.CloseHandle(handle)
+		return openChildHandleUnderPinnedParent(childPath, true, parentHandle, parentPath, access)
 	}
 	return handle, childHandleInfo{fileID: fileID, hasFileID: validID, isDir: isDir}, false, nil
 }
