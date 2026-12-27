@@ -22,7 +22,10 @@ import {
   it,
   vi,
 } from "vitest";
-import { defineGlobalProperty } from "@/test/global-properties";
+import {
+  createMediaQueryList,
+  defineGlobalProperty,
+} from "@/test/global-properties";
 
 import {
   createTestTeamHubRuntime,
@@ -223,11 +226,9 @@ describe("Settings surfaces", () => {
   ] as const)(
     "uses a compact settings search prompt without shortening its accessible name in %s",
     async (language, label, prompt) => {
-      const matchMedia = window.matchMedia.bind(window);
-      vi.stubGlobal("matchMedia", (query: string) => ({
-        ...matchMedia(query),
-        matches: query === "(width < 48rem)",
-      }));
+      vi.stubGlobal("matchMedia", (query: string) =>
+        createMediaQueryList(query, query === "(width < 48rem)"),
+      );
       await setLanguage(language);
       try {
         renderSettings(await testRuntime());
