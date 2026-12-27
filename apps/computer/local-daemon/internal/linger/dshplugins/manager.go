@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -16,7 +17,10 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/artifact"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
 	localworkspace "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 	"github.com/simplexai-labs/linger/secguard-go/airgap"
@@ -1549,6 +1553,61 @@ func (m *Manager) SetEnabled(ctx context.Context, req ToggleRequest) (*ToggleRes
 	}, nil
 }
 
+// installRegistry chooses the download endpoint without changing the validated
+// source used for confirmation, pinning and persisted catalog identity.
+func (m *Manager) installRegistry(spec validatedInstallSpec) string {
+	if spec.Registry != "" || spec.SourceType == "git" {
+		return spec.Registry
+	}
+	stateDir, _ := artifact.LookupEnv(m.hostEnv, "LINGER_LOCALMODELS_STATE")
+	home := localmodels.LingerHomeFromStateDir(stateDir)
+	if root, _ := artifact.LookupEnv(m.hostEnv, "LINGER_HOME"); stateDir == "" && filepath.IsAbs(root) {
+		home = root
+	}
+	current, legacy := artifact.RegionFiles(home)
+	if artifact.ReadDownloadSourceState(m.hostEnv, current, legacy, m.now()).EffectiveRegion == "cn" {
+		return artifact.NPMChinaMirror
+	}
+	return ""
+}
+
+// installCommandError keeps subprocess output private. pnpm can put machine
+// codes on either stream and wrap a specific timeout in a generic resolver error.
+func installCommandError(stdout, stderr string, err error) error {
+	const timeout = "Extension installation timed out. Please try again."
+	if errors.Is(err, context.Canceled) {
+		return context.Canceled
+	}
+	var networkErr net.Error
+	if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &networkErr) && networkErr.Timeout()) {
+		return newCodedError(ErrCodeInstallTimeout, timeout, err)
+	}
+	detail := stderr + " " + err.Error()
+	lower := strings.ToLower(detail)
+	if strings.Contains(lower, "allowbuilds") || strings.Contains(lower, "ignored build scripts") || strings.Contains(lower, "build-blocked") {
+		return newCodedError(ErrCodeBuildScriptsBlocked, "This extension wants to run custom setup scripts during installation, which are strictly blocked for your safety.", err)
+	}
+	var dnsErr *net.DNSError
+	var opErr *net.OpError
+	unreachable := errors.As(err, &dnsErr) || errors.As(err, &opErr)
+	for code := range strings.FieldsFuncSeq(detail+" "+stdout, func(r rune) bool {
+		return unicode.IsSpace(r) || strings.ContainsRune(`:,()[]{}"'=`, r)
+	}) {
+		switch code {
+		case "ETIMEDOUT", "ESOCKETTIMEDOUT", "ERR_SOCKET_TIMEOUT", "ERR_PNPM_FETCH_504":
+			return newCodedError(ErrCodeInstallTimeout, timeout, err)
+		case "ERR_PNPM_RESOLVING_NPM_RESOLVER_NETWORK_ERROR", "ECONNRESET", "ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "ENETUNREACH", "EHOSTUNREACH":
+			unreachable = true
+		case "ERR_PNPM_FETCH_404", "ERR_PNPM_NO_MATCHING_VERSION", "ERR_PNPM_NO_VERSIONS", "E404", "ETARGET":
+			return newCodedError(ErrCodeInvalidPackageSpec, "The requested extension package or version was not found.", err)
+		}
+	}
+	if unreachable {
+		return newCodedError(ErrCodeRegistryNetworkError, "Could not reach the extension registry. Check your connection and try again.", err)
+	}
+	return newCodedError(ErrCodeInstallFailed, "Could not install the extension.", err)
+}
+
 // Install installs an official connector, on-demand bundle, verified market
 // package, or custom pinned package inside an isolated staged candidate
 // directory, strictly validates the installed disk manifest/version/engines,
@@ -1599,6 +1658,7 @@ func (m *Manager) Install(ctx context.Context, req InstallRequest) (*InstallResu
 		)
 	}
 
+	registry := m.installRegistry(specInfo)
 	// Hard Air-Gapped Mode gate before any outbound package download.
 	if airgap.Enabled() {
 		recorder := m.recorder
@@ -1610,6 +1670,8 @@ func (m *Manager) Install(ctx context.Context, req InstallRequest) (*InstallResu
 			targetHost = specInfo.RegistryHost
 		} else if specInfo.GitHost != "" {
 			targetHost = specInfo.GitHost
+		} else if registry == artifact.NPMChinaMirror {
+			targetHost = strings.TrimPrefix(artifact.NPMChinaMirror, "https://")
 		}
 		airgap.RecordBlocked(recorder, networkactivity.Scope{}, marketNetworkSource, "extension_install", targetHost)
 		return nil, newCodedError(
@@ -1647,8 +1709,8 @@ func (m *Manager) Install(ctx context.Context, req InstallRequest) (*InstallResu
 	// Build strictly whitelisted command arguments for `dsh plugin --profile linger-acp add ...`
 	// executed against the STAGED candidate DSH_HOME (never mutating the live profile).
 	args := []string{"plugin", "--profile", ManagedProfileName, "add"}
-	if specInfo.Registry != "" {
-		args = append(args, "--registry="+specInfo.Registry)
+	if registry != "" {
+		args = append(args, "--registry="+registry)
 	}
 	args = append(args, specInfo.InstallSpec)
 
@@ -1665,24 +1727,12 @@ func (m *Manager) Install(ctx context.Context, req InstallRequest) (*InstallResu
 	cmdCtx, cancel := context.WithTimeout(ctx, pluginCommandTimeout)
 	defer cancel()
 
-	_, stderrOut, runErr := m.cmdRunner(cmdCtx, install.BinaryPath, args, cmdEnv, stageProfileDir)
-	if err := ctx.Err(); err != nil {
-		return nil, err
+	stdout, stderr, runErr := m.cmdRunner(cmdCtx, install.BinaryPath, args, cmdEnv, stageProfileDir)
+	if err := cmdCtx.Err(); err != nil {
+		runErr = err
 	}
 	if runErr != nil {
-		lowerErr := strings.ToLower(stderrOut + " " + runErr.Error())
-		if strings.Contains(lowerErr, "allowbuilds") || strings.Contains(lowerErr, "ignored build scripts") || strings.Contains(lowerErr, "build-blocked") {
-			return nil, newCodedError(
-				ErrCodeBuildScriptsBlocked,
-				"This extension wants to run custom setup scripts during installation, which are strictly blocked for your safety.",
-				runErr,
-			)
-		}
-		return nil, newCodedError(
-			ErrCodeInvalidPackageSpec,
-			fmt.Sprintf("Could not install extension (%s).", sanitizeProbeSample(stderrOut)),
-			runErr,
-		)
+		return nil, installCommandError(stdout, stderr, runErr)
 	}
 
 	manifest, _, err := readManagedProfileManifest(stageProfileDir)

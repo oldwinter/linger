@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -163,7 +164,7 @@ func (a *App) installLocalComputerDshExtension(c *gin.Context) {
 
 	raw, err := a.dispatchDaemonLocalAiControl(c.Request.Context(), computer, "dsh_extensions_install", payload)
 	if err != nil {
-		a.writeDshExtensionsUpstreamError(c, err, "Failed to install DeepSeek extension on this Computer")
+		a.writeDshExtensionInstallError(c, err)
 		return
 	}
 	resp, valid := projectDshExtensionInstallResponse(computer.ComputerID, raw)
@@ -173,6 +174,35 @@ func (a *App) installLocalComputerDshExtension(c *gin.Context) {
 	}
 	c.Header("Cache-Control", "no-store")
 	c.JSON(http.StatusOK, resp)
+}
+
+// writeDshExtensionInstallError maps daemon codes independently of the gateway's
+// default status. Older daemons may include command output in the diagnostic.
+func (a *App) writeDshExtensionInstallError(c *gin.Context, err error) {
+	const fallback = "Failed to install DeepSeek extension on this Computer"
+	var upstream *nodeServicesStatusError
+	if errors.As(err, &upstream) {
+		switch upstream.Code {
+		case "INSTALL_TIMEOUT":
+			a.writeError(c, http.StatusGatewayTimeout, upstream.Code, "Extension installation timed out. Please try again.")
+		case "REGISTRY_NETWORK_ERROR":
+			a.writeError(c, http.StatusBadGateway, upstream.Code, "Could not reach the extension registry. Check your connection and try again.")
+		case "EXTENSION_INSTALL_FAILED":
+			a.writeError(c, http.StatusBadGateway, upstream.Code, fallback)
+		case "INVALID_PACKAGE_SPEC":
+			a.writeError(c, http.StatusBadRequest, upstream.Code, "Check the extension package, version and source.")
+		case "BUILD_SCRIPTS_BLOCKED":
+			a.writeError(c, http.StatusConflict, upstream.Code, "Extension setup scripts are blocked for your safety.")
+		default:
+			a.writeDshExtensionsUpstreamError(c, err, fallback)
+		}
+		return
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		a.writeError(c, http.StatusGatewayTimeout, "DAEMON_REQUEST_TIMEOUT", "The Computer did not respond in time.")
+		return
+	}
+	a.writeError(c, http.StatusBadGateway, "DAEMON_REQUEST_FAILED", fallback)
 }
 
 func (a *App) uninstallLocalComputerDshExtension(c *gin.Context) {
