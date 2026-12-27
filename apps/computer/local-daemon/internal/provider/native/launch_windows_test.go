@@ -79,14 +79,37 @@ func copyTestExecutable(t *testing.T, dst string) {
 	}
 }
 
+func isWindowsDACLProtected(t *testing.T, path string) bool {
+	t.Helper()
+	sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		t.Fatalf("GetNamedSecurityInfo(%s): %v", path, err)
+	}
+	control, _, err := sd.Control()
+	if err != nil {
+		t.Fatalf("sd.Control(%s): %v", path, err)
+	}
+	return control&windows.SE_DACL_PROTECTED != 0
+}
+
+func runSandboxCleanups(cleanups *[]func()) {
+	list := *cleanups
+	*cleanups = nil
+	for i := len(list) - 1; i >= 0; i-- {
+		list[i]()
+	}
+}
+
 func TestOwnedCommandWithSandboxStartsExecutableInReadOnlyPaths(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "Linger Runtime Dir")
-	runtimeExe := filepath.Join(root, "bin", "fake-runtime.exe")
-	copyTestExecutable(t, runtimeExe)
 
 	// Case 1: Default inherited Windows ACL on a native .exe listed in ReadOnlyPaths
 	// (mirrors buildOperationSandboxPolicy + appendManagedRuntimeToolReadOnlyPaths).
 	t.Run("inherited_acl_exe", func(t *testing.T) {
+		runtimeExe := filepath.Join(root, "bin", "fake-runtime.exe")
+		copyTestExecutable(t, runtimeExe)
+		origProtected := isWindowsDACLProtected(t, runtimeExe)
+
 		var cleanups []func()
 		policy := &sandbox.Policy{
 			ReadOnlyPaths:        []string{runtimeExe},
@@ -98,17 +121,29 @@ func TestOwnedCommandWithSandboxStartsExecutableInReadOnlyPaths(t *testing.T) {
 			func(fn func()) { cleanups = append(cleanups, fn) },
 		)
 		cmd := ownedCommand(context.Background(), inv, "-test.run=^$")
-		defer func() {
-			for i := len(cleanups) - 1; i >= 0; i-- {
-				cleanups[i]()
-			}
-		}()
+		defer runSandboxCleanups(&cleanups)
+
+		if len(cleanups) == 0 {
+			t.Fatal("ownedCommand did not register sandbox cleanup hook")
+		}
+		if err := os.WriteFile(runtimeExe, []byte("tampered"), 0o600); err == nil {
+			t.Fatalf("expected sealed executable %q to reject writes before cleanup", runtimeExe)
+		}
 		if err := process.Start(cmd); err != nil {
 			t.Fatalf("process.Start failed with sealed executable in ReadOnlyPaths: %v", err)
 		}
-		defer process.Release(cmd)
 		if err := process.Wait(cmd); err != nil {
+			process.Release(cmd)
 			t.Fatalf("process.Wait: %v", err)
+		}
+		process.Release(cmd)
+
+		runSandboxCleanups(&cleanups)
+		if got := isWindowsDACLProtected(t, runtimeExe); got != origProtected {
+			t.Fatalf("runtimeExe protected=%v after cleanup, want %v", got, origProtected)
+		}
+		if err := os.WriteFile(runtimeExe, []byte("unlocked"), 0o600); err != nil {
+			t.Fatalf("expected executable %q to be writable after cleanup: %v", runtimeExe, err)
 		}
 	})
 
@@ -136,6 +171,7 @@ func TestOwnedCommandWithSandboxStartsExecutableInReadOnlyPaths(t *testing.T) {
 		); err != nil {
 			t.Fatalf("SetNamedSecurityInfo: %v", err)
 		}
+		origProtected := isWindowsDACLProtected(t, ownerOnlyExe)
 
 		var cleanups []func()
 		policy := &sandbox.Policy{
@@ -148,17 +184,29 @@ func TestOwnedCommandWithSandboxStartsExecutableInReadOnlyPaths(t *testing.T) {
 			func(fn func()) { cleanups = append(cleanups, fn) },
 		)
 		cmd := ownedCommand(context.Background(), inv, "-test.run=^$")
-		defer func() {
-			for i := len(cleanups) - 1; i >= 0; i-- {
-				cleanups[i]()
-			}
-		}()
+		defer runSandboxCleanups(&cleanups)
+
+		if len(cleanups) == 0 {
+			t.Fatal("ownedCommand did not register sandbox cleanup hook")
+		}
+		if err := os.WriteFile(ownerOnlyExe, []byte("tampered"), 0o600); err == nil {
+			t.Fatalf("expected sealed owner-only executable %q to reject writes before cleanup", ownerOnlyExe)
+		}
 		if err := process.Start(cmd); err != nil {
 			t.Fatalf("process.Start failed on owner-only ACL executable: %v", err)
 		}
-		defer process.Release(cmd)
 		if err := process.Wait(cmd); err != nil {
+			process.Release(cmd)
 			t.Fatalf("process.Wait: %v", err)
+		}
+		process.Release(cmd)
+
+		runSandboxCleanups(&cleanups)
+		if got := isWindowsDACLProtected(t, ownerOnlyExe); got != origProtected {
+			t.Fatalf("ownerOnlyExe protected=%v after cleanup, want %v", got, origProtected)
+		}
+		if err := os.WriteFile(ownerOnlyExe, []byte("unlocked"), 0o600); err != nil {
+			t.Fatalf("expected owner-only executable %q to be writable after cleanup: %v", ownerOnlyExe, err)
 		}
 	})
 
@@ -167,6 +215,7 @@ func TestOwnedCommandWithSandboxStartsExecutableInReadOnlyPaths(t *testing.T) {
 		cliDir := filepath.Join(root, "teamhub-cli")
 		cliExe := filepath.Join(cliDir, "teamhub.exe")
 		copyTestExecutable(t, cliExe)
+		origDirProtected := isWindowsDACLProtected(t, cliDir)
 
 		var cleanups []func()
 		policy := &sandbox.Policy{
@@ -179,17 +228,32 @@ func TestOwnedCommandWithSandboxStartsExecutableInReadOnlyPaths(t *testing.T) {
 			func(fn func()) { cleanups = append(cleanups, fn) },
 		)
 		cmd := ownedCommand(context.Background(), inv, "-test.run=^$")
-		defer func() {
-			for i := len(cleanups) - 1; i >= 0; i-- {
-				cleanups[i]()
-			}
-		}()
+		defer runSandboxCleanups(&cleanups)
+
+		if len(cleanups) == 0 {
+			t.Fatal("ownedCommand did not register sandbox cleanup hook")
+		}
+		if err := os.WriteFile(filepath.Join(cliDir, "tamper.txt"), []byte("nope"), 0o600); err == nil {
+			t.Fatalf("expected sealed directory %q to reject file creation before cleanup", cliDir)
+		}
+		if err := os.WriteFile(cliExe, []byte("tampered"), 0o600); err == nil {
+			t.Fatalf("expected executable %q inside sealed dir to reject writes before cleanup", cliExe)
+		}
 		if err := process.Start(cmd); err != nil {
 			t.Fatalf("process.Start failed for executable inside sealed ReadOnlyPaths dir: %v", err)
 		}
-		defer process.Release(cmd)
 		if err := process.Wait(cmd); err != nil {
+			process.Release(cmd)
 			t.Fatalf("process.Wait: %v", err)
+		}
+		process.Release(cmd)
+
+		runSandboxCleanups(&cleanups)
+		if got := isWindowsDACLProtected(t, cliDir); got != origDirProtected {
+			t.Fatalf("cliDir protected=%v after cleanup, want %v", got, origDirProtected)
+		}
+		if err := os.WriteFile(filepath.Join(cliDir, "ok.txt"), []byte("ok"), 0o600); err != nil {
+			t.Fatalf("expected directory %q to be writable after cleanup: %v", cliDir, err)
 		}
 	})
 
@@ -202,6 +266,7 @@ func TestOwnedCommandWithSandboxStartsExecutableInReadOnlyPaths(t *testing.T) {
 		if err := os.WriteFile(wrapperPath, []byte("@echo off\r\nexit /b 0\r\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
+		origProtected := isWindowsDACLProtected(t, wrapperPath)
 
 		var cleanups []func()
 		policy := &sandbox.Policy{
@@ -214,17 +279,29 @@ func TestOwnedCommandWithSandboxStartsExecutableInReadOnlyPaths(t *testing.T) {
 			func(fn func()) { cleanups = append(cleanups, fn) },
 		)
 		cmd := ownedCommand(context.Background(), inv, "--version")
-		defer func() {
-			for i := len(cleanups) - 1; i >= 0; i-- {
-				cleanups[i]()
-			}
-		}()
+		defer runSandboxCleanups(&cleanups)
+
+		if len(cleanups) == 0 {
+			t.Fatal("ownedCommand did not register sandbox cleanup hook")
+		}
+		if err := os.WriteFile(wrapperPath, []byte("tampered"), 0o600); err == nil {
+			t.Fatalf("expected sealed wrapper %q to reject writes before cleanup", wrapperPath)
+		}
 		if err := process.Start(cmd); err != nil {
 			t.Fatalf("process.Start failed for sealed .cmd wrapper: %v", err)
 		}
-		defer process.Release(cmd)
 		if err := process.Wait(cmd); err != nil {
+			process.Release(cmd)
 			t.Fatalf("process.Wait: %v", err)
+		}
+		process.Release(cmd)
+
+		runSandboxCleanups(&cleanups)
+		if got := isWindowsDACLProtected(t, wrapperPath); got != origProtected {
+			t.Fatalf("wrapperPath protected=%v after cleanup, want %v", got, origProtected)
+		}
+		if err := os.WriteFile(wrapperPath, []byte("@echo off\r\nexit /b 0\r\n"), 0o600); err != nil {
+			t.Fatalf("expected wrapper %q to be writable after cleanup: %v", wrapperPath, err)
 		}
 	})
 }

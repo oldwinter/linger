@@ -23,29 +23,38 @@ const (
 	disableMaxPrivilege = 0x1
 
 	// Win32 file/directory access mask bits not exported by x/sys/windows.
-	fileDeleteChild     = uint32(0x00000040)
-	fileAllAccess       = uint32(0x001F01FF)
-	fileAddFile         = uint32(windows.FILE_WRITE_DATA)
-	fileAddSubdirectory = uint32(windows.FILE_APPEND_DATA)
+	fileDeleteChild     uint32 = 0x00000040
+	fileAllAccess       uint32 = 0x001F01FF
+	fileAddFile         uint32 = windows.FILE_WRITE_DATA
+	fileAddSubdirectory uint32 = windows.FILE_APPEND_DATA
 
-	windowsReadExecuteMask = uint32(windows.FILE_GENERIC_READ | windows.FILE_GENERIC_EXECUTE)
+	windowsReadExecuteMask uint32 = windows.FILE_GENERIC_READ | windows.FILE_GENERIC_EXECUTE
 
-	windowsWriteAccessMask = uint32(
-		windows.FILE_WRITE_DATA |
-			windows.FILE_APPEND_DATA |
-			windows.FILE_WRITE_EA |
-			windows.FILE_WRITE_ATTRIBUTES |
-			fileDeleteChild |
-			windows.DELETE |
-			windows.WRITE_DAC |
-			windows.WRITE_OWNER,
-	)
+	windowsWriteAccessMask uint32 = windows.FILE_WRITE_DATA |
+		windows.FILE_APPEND_DATA |
+		windows.FILE_WRITE_EA |
+		windows.FILE_WRITE_ATTRIBUTES |
+		fileDeleteChild |
+		windows.DELETE |
+		windows.WRITE_DAC |
+		windows.WRITE_OWNER
 )
+
+// windowsSealKey identifies an NTFS file or directory across path aliases
+// (8.3 short names, \\?\ prefixes, case/separator variants, and parent
+// directory junctions) using its volume serial number and 64-bit file index.
+type windowsSealKey struct {
+	volumeSerial uint32
+	fileIndexHi  uint32
+	fileIndexLo  uint32
+	fallbackPath string
+}
 
 type windowsSealedState struct {
 	refCount     int
 	origSDDL     string
 	wasProtected bool
+	aliases      map[string]struct{}
 }
 
 var (
@@ -54,8 +63,14 @@ var (
 	windowsProbeOnce          sync.Once
 	windowsProbeCaps          Capabilities
 
-	windowsSealMu    sync.Mutex
-	windowsSealState = make(map[string]*windowsSealedState)
+	windowsSealMu        sync.Mutex
+	windowsSealState     = make(map[windowsSealKey]*windowsSealedState)
+	windowsSealPathToKey = make(map[string]windowsSealKey)
+
+	// Test seams for deterministic failure injection; never mutated in production.
+	sealReadOnlyPathFn   = SealReadOnlyPath
+	unlockPathFn         = UnlockPath
+	restoreWindowsDACLFn = restoreWindowsDACL
 )
 
 // Probe reports Windows sandbox capability (protected read-only DACL sealing,
@@ -118,7 +133,8 @@ func CreateRestrictedChildToken() (windows.Token, error) {
 // protected read-and-execute DACL while preserving non-write ACEs (such as
 // Users or sandbox group read/execute grants) and snapshotting the original
 // DACL and inheritance state so UnlockPath can restore it without permanent
-// ACL damage. Concurrent seals on the same path are reference-counted.
+// ACL damage. Concurrent seals on the same NTFS object (including path
+// aliases) share a single reference count and snapshot.
 func SealReadOnlyPath(path string) error {
 	clean, apiPath, info, skip, err := inspectWindowsSealTarget(path)
 	if err != nil || skip {
@@ -128,13 +144,19 @@ func SealReadOnlyPath(path string) error {
 	if err != nil {
 		return fmt.Errorf("resolve current SID: %w", err)
 	}
-	key := normalizeWindowsSealKey(clean)
+	normPath := normalizeWindowsSealPath(clean)
+	key := resolveWindowsSealKey(clean, apiPath)
 
 	windowsSealMu.Lock()
 	defer windowsSealMu.Unlock()
 
 	if state, ok := windowsSealState[key]; ok && state.refCount > 0 {
 		state.refCount++
+		if state.aliases == nil {
+			state.aliases = make(map[string]struct{})
+		}
+		state.aliases[normPath] = struct{}{}
+		windowsSealPathToKey[normPath] = key
 		return nil
 	}
 
@@ -149,23 +171,37 @@ func SealReadOnlyPath(path string) error {
 		refCount:     1,
 		origSDDL:     origSDDL,
 		wasProtected: wasProtected,
+		aliases:      map[string]struct{}{normPath: {}},
 	}
+	windowsSealPathToKey[normPath] = key
 	return nil
 }
 
 // UnlockPath releases one seal reference on a Windows file or directory
 // previously sealed with SealReadOnlyPath. When the final reference drops, it
-// restores the original DACL and inheritance protection state; if no snapshot
-// is held (for example after a prior process crash), it restores owner full
-// control so the Daemon can cleanly update or remove managed files.
+// restores the original DACL and inheritance protection state. If no active
+// snapshot is held for path, UnlockPath is a strict no-op and never mutates
+// the target ACL. If DACL restoration fails, the snapshot is retained so a
+// later retry can still restore the original ACL.
 func UnlockPath(path string) error {
 	clean := filepath.Clean(path)
+	normPath := normalizeWindowsSealPath(clean)
 	info, err := os.Lstat(clean)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			windowsSealMu.Lock()
-			delete(windowsSealState, normalizeWindowsSealKey(clean))
-			windowsSealMu.Unlock()
+			defer windowsSealMu.Unlock()
+			if key, ok := windowsSealPathToKey[normPath]; ok {
+				if state, exists := windowsSealState[key]; exists {
+					if state.refCount > 1 {
+						state.refCount--
+						return nil
+					}
+					deleteWindowsSealEntryLocked(key, state)
+				} else {
+					delete(windowsSealPathToKey, normPath)
+				}
+			}
 			return nil
 		}
 		return err
@@ -174,26 +210,33 @@ func UnlockPath(path string) error {
 		return nil
 	}
 	apiPath := win32SealPath(clean)
-	key := normalizeWindowsSealKey(clean)
+	key := resolveWindowsSealKey(clean, apiPath)
 
 	windowsSealMu.Lock()
 	defer windowsSealMu.Unlock()
 
-	if state, ok := windowsSealState[key]; ok {
-		if state.refCount > 1 {
-			state.refCount--
-			return nil
-		}
-		restoreErr := restoreWindowsDACL(apiPath, state.origSDDL, state.wasProtected)
-		delete(windowsSealState, key)
+	state, ok := windowsSealState[key]
+	if !ok {
+		return nil
+	}
+	if state.refCount > 1 {
+		state.refCount--
+		return nil
+	}
+	if restoreErr := restoreWindowsDACLFn(apiPath, state.origSDDL, state.wasProtected); restoreErr != nil {
 		return restoreErr
 	}
+	deleteWindowsSealEntryLocked(key, state)
+	return nil
+}
 
-	sid, err := privatefs.CurrentSID()
-	if err != nil {
-		return fmt.Errorf("resolve current SID: %w", err)
+func deleteWindowsSealEntryLocked(key windowsSealKey, state *windowsSealedState) {
+	delete(windowsSealState, key)
+	for alias := range state.aliases {
+		if mapped, ok := windowsSealPathToKey[alias]; ok && mapped == key {
+			delete(windowsSealPathToKey, alias)
+		}
 	}
-	return setWindowsFullControlFallback(apiPath, sid.String(), info.IsDir())
 }
 
 func inspectWindowsSealTarget(path string) (clean, apiPath string, info os.FileInfo, skip bool, err error) {
@@ -209,8 +252,46 @@ func inspectWindowsSealTarget(path string) (clean, apiPath string, info os.FileI
 	return clean, win32SealPath(clean), info, false, nil
 }
 
-func normalizeWindowsSealKey(clean string) string {
-	return strings.ToLower(filepath.Clean(clean))
+func normalizeWindowsSealPath(clean string) string {
+	trimmed := strings.TrimPrefix(filepath.Clean(clean), `\\?\`)
+	return strings.ToLower(trimmed)
+}
+
+func resolveWindowsSealKey(clean, apiPath string) windowsSealKey {
+	if key, ok := lookupWindowsFileIdentity(apiPath); ok {
+		return key
+	}
+	return windowsSealKey{fallbackPath: normalizeWindowsSealPath(clean)}
+}
+
+func lookupWindowsFileIdentity(apiPath string) (windowsSealKey, bool) {
+	name, err := windows.UTF16PtrFromString(apiPath)
+	if err != nil {
+		return windowsSealKey{}, false
+	}
+	handle, err := windows.CreateFile(
+		name,
+		0,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil,
+		windows.OPEN_EXISTING,
+		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT,
+		0,
+	)
+	if err != nil {
+		return windowsSealKey{}, false
+	}
+	defer func() { _ = windows.CloseHandle(handle) }()
+
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(handle, &info); err != nil {
+		return windowsSealKey{}, false
+	}
+	return windowsSealKey{
+		volumeSerial: info.VolumeSerialNumber,
+		fileIndexHi:  info.FileIndexHigh,
+		fileIndexLo:  info.FileIndexLow,
+	}, true
 }
 
 func win32SealPath(clean string) string {
@@ -238,50 +319,62 @@ func snapshotAndBuildReadOnlySDDL(apiPath string, currentSID *windows.SID, isDir
 	if err != nil {
 		return "", false, "", err
 	}
+	if origDACL == nil {
+		return "", false, "", errors.New("windows DACL is nil; refusing to overwrite security descriptor")
+	}
 	if wasProtected {
 		origSDDL = origSD.String()
-	} else if explicitSDDL, ok := buildUnprotectedRestoreSDDL(origDACL, isDir); ok {
-		origSDDL = explicitSDDL
+		if origSDDL == "" {
+			return "", false, "", errors.New("protected windows security descriptor serialized empty")
+		}
 	} else {
-		origSDDL = origSD.String()
+		origSDDL, err = buildUnprotectedRestoreSDDL(origDACL, isDir)
+		if err != nil {
+			return "", false, "", fmt.Errorf("snapshot unprotected DACL: %w", err)
+		}
 	}
-	sealedSDDL = buildReadOnlySealedSDDL(origDACL, currentSID, isDir)
+	sealedSDDL, err = buildReadOnlySealedSDDL(origDACL, currentSID, isDir)
+	if err != nil {
+		return "", false, "", fmt.Errorf("build read-only DACL: %w", err)
+	}
 	return origSDDL, wasProtected, sealedSDDL, nil
 }
 
-func buildUnprotectedRestoreSDDL(dacl *windows.ACL, isDir bool) (string, bool) {
+func buildUnprotectedRestoreSDDL(dacl *windows.ACL, isDir bool) (string, error) {
 	if dacl == nil {
-		return "D:", true
+		return "", errors.New("windows DACL is nil")
 	}
 	var b strings.Builder
 	b.WriteString("D:")
 	for i := uint32(0); i < uint32(dacl.AceCount); i++ {
 		var ace *windows.ACCESS_ALLOWED_ACE
 		if err := windows.GetAce(dacl, i, &ace); err != nil {
-			return "", false
+			return "", fmt.Errorf("read ACE %d: %w", i, err)
 		}
 		if ace.Header.AceFlags&windows.INHERITED_ACE != 0 {
 			continue
 		}
 		aceType, ok := sddlAceType(ace.Header.AceType)
 		if !ok {
-			return "", false
+			return "", fmt.Errorf("unsupported Windows ACE type %d in explicit DACL", ace.Header.AceType)
 		}
 		aceSID := (*windows.SID)(unsafe.Pointer(&ace.SidStart)) //nolint:gosec // Win32 ACE stores the SID inline starting at SidStart
 		flags := formatSDDLAceFlags(ace.Header.AceFlags, isDir, false)
 		fmt.Fprintf(&b, "(%s;%s;0x%08x;;;%s)", aceType, flags, uint32(ace.Mask), aceSID.String())
 	}
-	return b.String(), true
+	return b.String(), nil
 }
 
-func buildReadOnlySealedSDDL(origDACL *windows.ACL, currentSID *windows.SID, isDir bool) string {
+func buildReadOnlySealedSDDL(origDACL *windows.ACL, currentSID *windows.SID, isDir bool) (string, error) {
+	if origDACL == nil {
+		return "", errors.New("windows DACL is nil")
+	}
+	if currentSID == nil {
+		return "", errors.New("current user SID is nil")
+	}
 	dirFlags := ""
 	if isDir {
 		dirFlags = "OICI"
-	}
-	fallback := fmt.Sprintf("D:P(A;%s;0x%08x;;;%s)(A;%s;FA;;;SY)", dirFlags, windowsReadExecuteMask, currentSID.String(), dirFlags)
-	if origDACL == nil {
-		return fallback
 	}
 
 	var denyACEs []string
@@ -294,14 +387,14 @@ func buildReadOnlySealedSDDL(origDACL *windows.ACL, currentSID *windows.SID, isD
 	for i := uint32(0); i < uint32(origDACL.AceCount); i++ {
 		var ace *windows.ACCESS_ALLOWED_ACE
 		if err := windows.GetAce(origDACL, i, &ace); err != nil {
-			return fallback
-		}
-		if !isDir && ace.Header.AceFlags&windows.INHERIT_ONLY_ACE != 0 {
-			continue
+			return "", fmt.Errorf("read ACE %d: %w", i, err)
 		}
 		aceType, ok := sddlAceType(ace.Header.AceType)
 		if !ok {
-			return fallback
+			return "", fmt.Errorf("unsupported Windows ACE type %d", ace.Header.AceType)
+		}
+		if !isDir && ace.Header.AceFlags&windows.INHERIT_ONLY_ACE != 0 {
+			continue
 		}
 		aceSID := (*windows.SID)(unsafe.Pointer(&ace.SidStart)) //nolint:gosec // Win32 ACE stores the SID inline starting at SidStart
 		flags := formatSDDLAceFlags(ace.Header.AceFlags, isDir, true)
@@ -355,7 +448,7 @@ func buildReadOnlySealedSDDL(origDACL *windows.ACL, currentSID *windows.SID, isD
 	for _, entry := range allowACEs {
 		b.WriteString(entry)
 	}
-	return b.String()
+	return b.String(), nil
 }
 
 func sddlAceType(aceType uint8) (string, bool) {
@@ -422,15 +515,6 @@ func restoreWindowsDACL(apiPath, origSDDL string, wasProtected bool) error {
 	return applyWindowsSDDL(apiPath, origSDDL, flag)
 }
 
-func setWindowsFullControlFallback(apiPath, sid string, isDir bool) error {
-	flags := ""
-	if isDir {
-		flags = "OICI"
-	}
-	sddl := fmt.Sprintf("O:%sD:P(A;%s;FA;;;%s)(A;%s;FA;;;SY)", sid, flags, sid, flags)
-	return applyWindowsSDDL(apiPath, sddl, windows.PROTECTED_DACL_SECURITY_INFORMATION)
-}
-
 func applyWindowsSDDL(apiPath, sddl string, protectFlag windows.SECURITY_INFORMATION) error {
 	sd, err := windows.SecurityDescriptorFromString(sddl)
 	if err != nil {
@@ -459,7 +543,7 @@ func isAlreadyNonWritable(apiPath string, isDir bool) bool {
 	if err != nil {
 		return false
 	}
-	flags := uint32(windows.FILE_FLAG_OPEN_REPARSE_POINT)
+	var flags uint32 = windows.FILE_FLAG_OPEN_REPARSE_POINT
 	probes := []uint32{
 		windows.FILE_WRITE_DATA,
 		windows.FILE_APPEND_DATA,
@@ -528,12 +612,12 @@ func ExecSandboxed(policy Policy, _ string, _ []string, _ []string) error {
 	return fmt.Errorf("%w: use Apply on windows", ErrSandboxUnavailable)
 }
 
-func applyPlatform(_ *exec.Cmd, policy Policy, _ ApplyOptions) (Applied, error) {
-	// Deduplicate and order targets deepest-first so children snapshot their
-	// original DACLs before any parent directory is sealed, and Cleanup unlocks
-	// shallowest-first (parents before children) so unprotected children
-	// re-inherit from an already-restored parent.
-	seen := make(map[string]struct{}, len(policy.ReadOnlyPaths))
+func applyPlatform(_ *exec.Cmd, policy Policy, opts ApplyOptions) (Applied, error) {
+	// Deduplicate by NTFS object identity and order targets deepest-first so
+	// children snapshot their original DACLs before any parent directory is
+	// sealed, and Cleanup unlocks shallowest-first (parents before children)
+	// so unprotected children re-inherit from an already-restored parent.
+	seen := make(map[windowsSealKey]struct{}, len(policy.ReadOnlyPaths))
 	type sealCandidate struct {
 		path  string
 		isDir bool
@@ -545,15 +629,15 @@ func applyPlatform(_ *exec.Cmd, policy Policy, _ ApplyOptions) (Applied, error) 
 		if target == "" || !filepath.IsAbs(target) {
 			continue
 		}
-		key := normalizeWindowsSealKey(target)
-		if _, dup := seen[key]; dup {
-			continue
-		}
 		info, statErr := os.Lstat(target)
 		if statErr != nil {
 			continue
 		}
 		if info.Mode()&os.ModeSymlink != 0 || info.Mode()&os.ModeIrregular != 0 {
+			continue
+		}
+		key := resolveWindowsSealKey(target, win32SealPath(target))
+		if _, dup := seen[key]; dup {
 			continue
 		}
 		seen[key] = struct{}{}
@@ -574,34 +658,57 @@ func applyPlatform(_ *exec.Cmd, policy Policy, _ ApplyOptions) (Applied, error) 
 	})
 
 	sealed := make([]string, 0, len(candidates))
-	alreadyEnforced := 0
-	var sealErrs []error
 	for _, candidate := range candidates {
-		if err := SealReadOnlyPath(candidate.path); err != nil {
+		if err := sealReadOnlyPathFn(candidate.path); err != nil {
 			if (errors.Is(err, windows.ERROR_ACCESS_DENIED) || errors.Is(err, windows.ERROR_PRIVILEGE_NOT_HELD)) &&
 				isAlreadyNonWritable(win32SealPath(candidate.path), candidate.isDir) {
-				alreadyEnforced++
 				continue
 			}
-			sealErrs = append(sealErrs, err)
-			continue
+			// Fail closed: roll back every path sealed so far in shallowest-first order.
+			var rollbackErrs []error
+			for i := len(sealed) - 1; i >= 0; i-- {
+				if uerr := unlockPathFn(sealed[i]); uerr != nil {
+					rollbackErrs = append(rollbackErrs, fmt.Errorf("rollback %s: %w", sealed[i], uerr))
+				}
+			}
+			reasonErr := fmt.Errorf("seal %s: %w", candidate.path, err)
+			if len(rollbackErrs) > 0 {
+				reasonErr = errors.Join(reasonErr, errors.Join(rollbackErrs...))
+			}
+			return Applied{
+				Enforced:       false,
+				Backend:        BackendNone,
+				FallbackReason: reasonErr.Error(),
+			}, nil
 		}
 		sealed = append(sealed, candidate.path)
 	}
-	var cleanupOnce sync.Once
+
+	var cleanupMu sync.Mutex
+	pending := append([]string(nil), sealed...)
 	cleanup := func() {
-		cleanupOnce.Do(func() {
-			for i := len(sealed) - 1; i >= 0; i-- {
-				_ = UnlockPath(sealed[i])
+		cleanupMu.Lock()
+		defer cleanupMu.Unlock()
+		if len(pending) == 0 {
+			return
+		}
+		// Unlock shallowest-first (reverse of deepest-first seal order). Retain
+		// any path whose restore failed so a subsequent retry can finish cleanly
+		// while already-unlocked paths remain strict no-ops.
+		remaining := make([]string, 0, len(pending))
+		for i := len(pending) - 1; i >= 0; i-- {
+			target := pending[i]
+			if err := unlockPathFn(target); err != nil {
+				if opts.Logger != nil {
+					opts.Logger.Warn("process.sandbox.windows_unlock_failed", "path", target, "error", err)
+				}
+				remaining = append(remaining, target)
 			}
-		})
-	}
-	if len(sealErrs) > 0 && len(sealed) == 0 && alreadyEnforced == 0 {
-		return Applied{
-			Enforced:       false,
-			Backend:        BackendNone,
-			FallbackReason: errors.Join(sealErrs...).Error(),
-		}, nil
+		}
+		for l, r := 0, len(remaining)-1; l < r; l, r = l+1, r-1 {
+			remaining[l], remaining[r] = remaining[r], remaining[l]
+		}
+		pending = remaining
 	}
 	return Applied{
 		Enforced: true,
