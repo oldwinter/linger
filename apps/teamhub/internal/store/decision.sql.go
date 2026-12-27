@@ -404,6 +404,83 @@ func (q *Queries) ListDecisionsByMessages(ctx context.Context, messageIds []stri
 	return items, nil
 }
 
+const listDecisionsByTenantMessages = `-- name: ListDecisionsByTenantMessages :many
+SELECT id,tenant_id,room_id,message_id,kind,requested_by_actor_id,decider_actor_id,alter_ego_task_id,status,
+       request,view,answer,result,expires_at,decided_at,decided_by_actor_id,finished_at,created_at,
+       (screenshot IS NOT NULL)::boolean AS has_screenshot
+FROM decisions
+WHERE tenant_id=$1::text
+  AND message_id=ANY($2::text[])
+`
+
+type ListDecisionsByTenantMessagesParams struct {
+	TenantID   string   `json:"tenant_id"`
+	MessageIds []string `json:"message_ids"`
+}
+
+type ListDecisionsByTenantMessagesRow struct {
+	ID                 string             `json:"id"`
+	TenantID           string             `json:"tenant_id"`
+	RoomID             string             `json:"room_id"`
+	MessageID          string             `json:"message_id"`
+	Kind               string             `json:"kind"`
+	RequestedByActorID string             `json:"requested_by_actor_id"`
+	DeciderActorID     string             `json:"decider_actor_id"`
+	AlterEgoTaskID     pgtype.Text        `json:"alter_ego_task_id"`
+	Status             string             `json:"status"`
+	Request            []byte             `json:"request"`
+	View               []byte             `json:"view"`
+	Answer             []byte             `json:"answer"`
+	Result             []byte             `json:"result"`
+	ExpiresAt          pgtype.Timestamptz `json:"expires_at"`
+	DecidedAt          pgtype.Timestamptz `json:"decided_at"`
+	DecidedByActorID   pgtype.Text        `json:"decided_by_actor_id"`
+	FinishedAt         pgtype.Timestamptz `json:"finished_at"`
+	CreatedAt          pgtype.Timestamptz `json:"created_at"`
+	HasScreenshot      bool               `json:"has_screenshot"`
+}
+
+// A tenant-scoped card snapshot batch never reads a permission card's screenshot.
+func (q *Queries) ListDecisionsByTenantMessages(ctx context.Context, arg ListDecisionsByTenantMessagesParams) ([]ListDecisionsByTenantMessagesRow, error) {
+	rows, err := q.db.Query(ctx, listDecisionsByTenantMessages, arg.TenantID, arg.MessageIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListDecisionsByTenantMessagesRow{}
+	for rows.Next() {
+		var i ListDecisionsByTenantMessagesRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.TenantID,
+			&i.RoomID,
+			&i.MessageID,
+			&i.Kind,
+			&i.RequestedByActorID,
+			&i.DeciderActorID,
+			&i.AlterEgoTaskID,
+			&i.Status,
+			&i.Request,
+			&i.View,
+			&i.Answer,
+			&i.Result,
+			&i.ExpiresAt,
+			&i.DecidedAt,
+			&i.DecidedByActorID,
+			&i.FinishedAt,
+			&i.CreatedAt,
+			&i.HasScreenshot,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listProfileSetupReminderCards = `-- name: ListProfileSetupReminderCards :many
 SELECT decision.id AS decision_id,decision.room_id
 FROM external_connection_agent_grants grant_row

@@ -1482,6 +1482,9 @@ func (a *App) CloseContext(ctx context.Context) error {
 		if a.stopWorkers != nil {
 			a.stopWorkers()
 		}
+		if closer, ok := a.vaultMirror.(interface{ BeginClose() }); ok {
+			closer.BeginClose()
+		}
 		go func() {
 			defer close(a.closeDone)
 			a.stopRiverJobs()

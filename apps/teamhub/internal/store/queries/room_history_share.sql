@@ -58,12 +58,21 @@ WHERE share_id=sqlc.arg(share_id)::text AND position>sqlc.arg(after_position)::b
 ORDER BY position
 LIMIT 50;
 
--- name: GetDocumentVersionContentObjectID :one
-SELECT content_object_id FROM document_versions WHERE id=sqlc.arg(id)::text;
+-- name: ListDocumentVersionContentObjectIDsByTenant :many
+SELECT id, content_object_id
+FROM document_versions
+WHERE tenant_id=sqlc.arg(tenant_id)::text
+  AND id=ANY(sqlc.arg(ids)::text[])
+ORDER BY array_position(sqlc.arg(ids)::text[], id);
 
--- name: CreateRoomHistoryShareAsset :exec
+-- name: CreateRoomHistoryShareAssets :exec
 INSERT INTO room_history_share_assets(share_id, id, media_type, content)
-VALUES (sqlc.arg(share_id)::text, sqlc.arg(id)::text, sqlc.arg(media_type)::text, sqlc.arg(content)::bytea);
+SELECT sqlc.arg(share_id)::text, u.id, u.media_type, u.content
+FROM (
+    SELECT unnest(sqlc.arg(ids)::text[]) AS id,
+           unnest(sqlc.arg(media_types)::text[]) AS media_type,
+           unnest(sqlc.arg(contents)::bytea[]) AS content
+) u;
 
 -- name: GetHumanActorAvatarImage :one
 SELECT account.profile_avatar_image
@@ -71,6 +80,11 @@ FROM actors actor
 JOIN accounts account ON account.id=actor.account_id
 WHERE actor.tenant_id=sqlc.arg(tenant_id)::text AND actor.id=sqlc.arg(actor_id)::text;
 
--- name: CreateRoomHistoryShareMessage :exec
+-- name: CreateRoomHistoryShareMessages :exec
 INSERT INTO room_history_share_messages(share_id, position, message_id, presentation)
-VALUES (sqlc.arg(share_id)::text, sqlc.arg(position)::bigint, sqlc.arg(message_id)::text, sqlc.arg(presentation)::jsonb);
+SELECT sqlc.arg(share_id)::text, u.position, u.message_id, u.presentation::jsonb
+FROM (
+    SELECT unnest(sqlc.arg(positions)::bigint[]) AS position,
+           unnest(sqlc.arg(message_ids)::text[]) AS message_id,
+           unnest(sqlc.arg(presentations)::text[]) AS presentation
+) u;
