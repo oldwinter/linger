@@ -7,6 +7,7 @@ import {
   assertDirectoryLock,
   canonicalRealDirectory,
   canonicalRealFile,
+  comparablePath,
   UnsafeDirectoryError,
 } from "./filesystem-lock.js";
 import { agentWorkspaceRoot } from "./paths.js";
@@ -18,6 +19,66 @@ export const MEMORY_REVISION_FILE = "memory.revision";
 const WINDOWS_RENAME_RETRY_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
 const WINDOWS_RENAME_MAX_ATTEMPTS = 5;
 const WINDOWS_RENAME_INITIAL_DELAY_MS = 20;
+
+const ATOMIC_FILE_LOCK_STALE_MS = 30_000;
+const ATOMIC_FILE_LOCK_TIMEOUT_MS = 10_000;
+const ATOMIC_FILE_LOCK_INITIAL_DELAY_MS = 5;
+const ATOMIC_FILE_LOCK_MAX_DELAY_MS = 50;
+
+const atomicFileQueues = new Map<string, Promise<unknown>>();
+
+async function withAtomicFileLock<T>(
+  filePath: string,
+  operation: () => Promise<T>,
+): Promise<T> {
+  const resolved = path.resolve(filePath);
+  const queueKey = comparablePath(resolved);
+  const lockDir = path.join(
+    path.dirname(resolved),
+    `.${path.basename(resolved)}.lock`,
+  );
+  const previous = atomicFileQueues.get(queueKey) ?? Promise.resolve();
+  const current = previous
+    .catch(() => undefined)
+    .then(async () => {
+      const deadline = Date.now() + ATOMIC_FILE_LOCK_TIMEOUT_MS;
+      let delayMs = ATOMIC_FILE_LOCK_INITIAL_DELAY_MS;
+      let acquired = false;
+      while (!acquired) {
+        assertDirectoryLock();
+        try {
+          await fs.mkdir(lockDir);
+          acquired = true;
+        } catch (error) {
+          if (!isNodeError(error, "EEXIST")) throw error;
+          const stat = await fs.stat(lockDir).catch(() => undefined);
+          if (stat && Date.now() - stat.mtimeMs > ATOMIC_FILE_LOCK_STALE_MS) {
+            await fs.rmdir(lockDir).catch(() => undefined);
+            continue;
+          }
+          if (Date.now() >= deadline) {
+            throw error;
+          }
+          await sleep(delayMs);
+          delayMs = Math.min(delayMs * 2, ATOMIC_FILE_LOCK_MAX_DELAY_MS);
+        }
+      }
+      try {
+        assertDirectoryLock();
+        return await operation();
+      } finally {
+        await fs.rmdir(lockDir).catch(() => undefined);
+      }
+    });
+  atomicFileQueues.set(queueKey, current);
+  try {
+    return await current;
+  } finally {
+    if (atomicFileQueues.get(queueKey) === current) {
+      atomicFileQueues.delete(queueKey);
+    }
+  }
+}
 
 async function renameAtomic(from: string, to: string): Promise<void> {
   let delayMs = WINDOWS_RENAME_INITIAL_DELAY_MS;
@@ -103,12 +164,29 @@ export async function writeAtomicJsonFile(
     } finally {
       await handle.close();
     }
-    await renameAtomic(temporary, filePath);
-    renamed = true;
+    await withAtomicFileLock(filePath, async () => {
+      await renameAtomic(temporary, filePath);
+      renamed = true;
+    });
   } finally {
     if (created && !renamed) {
       await fs.unlink(temporary).catch(() => undefined);
     }
+  }
+}
+
+async function quarantineCorruptFileUnlocked(
+  filePath: string,
+): Promise<string | undefined> {
+  assertDirectoryLock();
+  try {
+    const stat = await fs.lstat(filePath);
+    if (!stat.isFile() || stat.isSymbolicLink()) return undefined;
+    const quarantinePath = `${filePath}.corrupt.${Date.now()}.${randomUUID().slice(0, 8)}`;
+    await renameAtomic(filePath, quarantinePath);
+    return quarantinePath;
+  } catch {
+    return undefined;
   }
 }
 
@@ -122,13 +200,90 @@ export async function quarantineCorruptFile(
 ): Promise<string | undefined> {
   assertDirectoryLock();
   try {
-    const stat = await fs.lstat(filePath);
-    if (!stat.isFile() || stat.isSymbolicLink()) return undefined;
-    const quarantinePath = `${filePath}.corrupt.${Date.now()}.${randomUUID().slice(0, 8)}`;
-    await renameAtomic(filePath, quarantinePath);
-    return quarantinePath;
+    return await withAtomicFileLock(filePath, () =>
+      quarantineCorruptFileUnlocked(filePath),
+    );
   } catch {
     return undefined;
+  }
+}
+
+export type ReadRecoverableJsonResult<T> =
+  | { readonly status: "missing" }
+  | { readonly status: "valid"; readonly value: T }
+  | {
+      readonly status: "corrupt";
+      readonly reason: "invalid_json" | "invalid_schema";
+      readonly quarantinedPath?: string;
+    };
+
+async function readAndParseJson<T>(
+  filePath: string,
+  parse: (value: unknown) => T | undefined,
+): Promise<
+  | { readonly status: "missing" }
+  | { readonly status: "valid"; readonly value: T }
+  | {
+      readonly status: "corrupt";
+      readonly reason: "invalid_json" | "invalid_schema";
+    }
+> {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(await fs.readFile(filePath, "utf8")) as unknown;
+  } catch (error) {
+    if (isNodeError(error, "ENOENT")) return { status: "missing" };
+    if (error instanceof SyntaxError) {
+      return { status: "corrupt", reason: "invalid_json" };
+    }
+    throw error;
+  }
+  const parsed = parse(raw);
+  if (parsed === undefined) {
+    return { status: "corrupt", reason: "invalid_schema" };
+  }
+  return { status: "valid", value: parsed };
+}
+
+/**
+ * Reads and validates a JSON state file. On corruption or schema mismatch,
+ * serializes against concurrent writers/readers on the same path, re-reads to
+ * avoid quarantining a freshly published valid replacement, and quarantines
+ * the damaged file only if it is still corrupt under the lock.
+ */
+export async function readRecoverableJsonFile<T>(
+  filePath: string,
+  parse: (value: unknown) => T | undefined,
+): Promise<ReadRecoverableJsonResult<T>> {
+  const initial = await readAndParseJson(filePath, parse);
+  if (initial.status !== "corrupt") {
+    return initial;
+  }
+  try {
+    return await withAtomicFileLock(filePath, async () => {
+      const rechecked = await readAndParseJson(filePath, parse);
+      if (rechecked.status !== "corrupt") {
+        return rechecked;
+      }
+      const quarantinedPath = await quarantineCorruptFileUnlocked(filePath);
+      return {
+        status: "corrupt",
+        reason: rechecked.reason,
+        ...(quarantinedPath ? { quarantinedPath } : {}),
+      };
+    });
+  } catch (error) {
+    if (isNodeError(error, "ENOENT")) {
+      return { status: "missing" };
+    }
+    if (
+      isNodeError(error, "EACCES") ||
+      isNodeError(error, "EPERM") ||
+      isNodeError(error, "EROFS")
+    ) {
+      return { status: "corrupt", reason: initial.reason };
+    }
+    throw error;
   }
 }
 
@@ -211,10 +366,15 @@ export async function writeTextFile(
 }
 
 export async function* walkFiles(root: string): AsyncGenerator<string> {
-  if (!(await pathExists(root))) {
-    return;
+  let entries;
+  try {
+    entries = await fs.readdir(root, { withFileTypes: true });
+  } catch (error) {
+    if (isNodeError(error, "ENOENT")) {
+      return;
+    }
+    throw error;
   }
-  const entries = await fs.readdir(root, { withFileTypes: true });
   for (const entry of entries) {
     const fullPath = path.join(root, entry.name);
     if (entry.isDirectory()) {

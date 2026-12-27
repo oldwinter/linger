@@ -15,7 +15,8 @@ import type {
 const SAMPLE_RATE = 16_000;
 const CHANNELS = 1;
 const BITS_PER_SAMPLE = 16;
-const BYTES_PER_SECOND = SAMPLE_RATE * CHANNELS * (BITS_PER_SAMPLE / 8);
+const PCM_FRAME_BYTES = CHANNELS * (BITS_PER_SAMPLE / 8);
+const BYTES_PER_SECOND = SAMPLE_RATE * PCM_FRAME_BYTES;
 const MAX_CAPTURE_PCM_BYTES = BYTES_PER_SECOND * 305; // Bounded just above 5 min
 const PARTIAL_EMIT_INTERVAL_MS = 1_500;
 export const DEFAULT_CAPTURE_SIGKILL_GRACE_MS = 1_500;
@@ -26,6 +27,10 @@ export class AudioCaptureAbortedError extends Error {
     super(message);
     this.name = "AudioCaptureAbortedError";
   }
+}
+
+function alignPcmByteLength(byteLength: number): number {
+  return byteLength - (byteLength % PCM_FRAME_BYTES);
 }
 
 function writeWavHeader(
@@ -41,8 +46,8 @@ function writeWavHeader(
   target.writeUInt16LE(1, 20); // PCM
   target.writeUInt16LE(CHANNELS, 22);
   target.writeUInt32LE(sampleRate, 24);
-  target.writeUInt32LE(sampleRate * CHANNELS * (BITS_PER_SAMPLE / 8), 28);
-  target.writeUInt16LE(CHANNELS * (BITS_PER_SAMPLE / 8), 32);
+  target.writeUInt32LE(sampleRate * PCM_FRAME_BYTES, 28);
+  target.writeUInt16LE(PCM_FRAME_BYTES, 32);
   target.writeUInt16LE(BITS_PER_SAMPLE, 34);
   target.write("data", 36, 4, "ascii");
   target.writeUInt32LE(dataSize, 40);
@@ -53,13 +58,14 @@ function encodePcmChunksToWav(
   totalBytes: number,
   sampleRate = SAMPLE_RATE,
 ): Buffer {
-  const wav = Buffer.allocUnsafe(44 + totalBytes);
+  const alignedBytes = alignPcmByteLength(totalBytes);
+  const wav = Buffer.allocUnsafe(44 + alignedBytes);
   try {
-    writeWavHeader(wav, totalBytes, sampleRate);
+    writeWavHeader(wav, alignedBytes, sampleRate);
     let offset = 44;
     for (const chunk of chunks) {
-      if (offset >= 44 + totalBytes) break;
-      const remaining = 44 + totalBytes - offset;
+      if (offset >= 44 + alignedBytes) break;
+      const remaining = 44 + alignedBytes - offset;
       const bytesToCopy = Math.min(chunk.byteLength, remaining);
       chunk.copy(wav, offset, 0, bytesToCopy);
       offset += bytesToCopy;
@@ -75,7 +81,11 @@ export function encodePcm16LeToWav(
   pcmBytes: Buffer,
   sampleRate = SAMPLE_RATE,
 ): Buffer {
-  return encodePcmChunksToWav([pcmBytes], pcmBytes.byteLength, sampleRate);
+  return encodePcmChunksToWav(
+    [pcmBytes],
+    alignPcmByteLength(pcmBytes.byteLength),
+    sampleRate,
+  );
 }
 
 interface CaptureCommand {
@@ -271,13 +281,15 @@ function attachChildLifecycle(
     if (!exited && !terminating) {
       terminating = true;
       sendSignal("SIGTERM");
-      sigkillTimer = setTimeout(() => {
-        sigkillTimer = undefined;
-        if (!exited) {
-          sendSignal("SIGKILL");
-        }
-      }, options.sigkillGraceMs);
-      sigkillTimer.unref?.();
+      if (!exited) {
+        sigkillTimer = setTimeout(() => {
+          sigkillTimer = undefined;
+          if (!exited) {
+            sendSignal("SIGKILL");
+          }
+        }, options.sigkillGraceMs);
+        sigkillTimer.unref?.();
+      }
     }
     if (exited) {
       terminatePromise = Promise.resolve();
@@ -563,18 +575,19 @@ export function createDefaultAudioCapture(
       if (options.onPartialAudio) {
         const emitPartial = options.onPartialAudio;
         partialTimer = setInterval(() => {
+          const alignedBytes = alignPcmByteLength(totalBytes);
           if (
             stopped ||
-            totalBytes === 0 ||
-            totalBytes === lastPartialSampledBytes
+            alignedBytes === 0 ||
+            alignedBytes === lastPartialSampledBytes
           ) {
             return;
           }
           if (options.shouldSamplePartial && !options.shouldSamplePartial()) {
             return;
           }
-          lastPartialSampledBytes = totalBytes;
-          const wav = encodePcmChunksToWav(chunks, totalBytes);
+          lastPartialSampledBytes = alignedBytes;
+          const wav = encodePcmChunksToWav(chunks, alignedBytes);
           emitPartial(wav, Date.now() - startedAt);
         }, PARTIAL_EMIT_INTERVAL_MS);
         partialTimer.unref?.();
@@ -595,18 +608,28 @@ export function createDefaultAudioCapture(
           stopped = true;
           detachActiveListeners();
           let wav: Buffer | null = null;
+          let encodeError: unknown;
+          let hasEncodeError = false;
           try {
-            if (totalBytes > 0) {
-              wav = encodePcmChunksToWav(chunks, totalBytes);
+            const alignedBytes = alignPcmByteLength(totalBytes);
+            if (alignedBytes > 0) {
+              wav = encodePcmChunksToWav(chunks, alignedBytes);
             }
+          } catch (error) {
+            encodeError = error;
+            hasEncodeError = true;
           } finally {
             clearBuffers();
           }
           try {
             await lifecycle.terminate();
-          } catch (error) {
+          } catch (terminateError) {
             wav?.fill(0);
-            throw error;
+            if (!hasEncodeError) throw terminateError;
+          }
+          if (hasEncodeError) {
+            wav?.fill(0);
+            throw encodeError;
           }
           return wav;
         },

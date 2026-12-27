@@ -61,8 +61,10 @@ export interface PreviewViewsHost {
 interface Preview {
   readonly envId: string;
   readonly view: WebContentsView;
-  readonly popups: Set<BrowserWindow>;
+  readonly webContents: WebContents;
+  readonly popups: Map<BrowserWindow, WebContents>;
   readonly cleanup: (() => void)[];
+  destroyed: boolean;
   requestedUrl?: string;
   loading: boolean;
   error: PreviewLoadError | null;
@@ -601,9 +603,9 @@ export class PreviewViews {
     };
     for (const preview of this.#previews.values()) {
       if (preview.envId !== envId) continue;
-      collect(preview.view.webContents);
-      for (const popup of preview.popups) {
-        if (!popup.isDestroyed()) collect(popup.webContents);
+      if (!preview.destroyed) collect(preview.webContents);
+      for (const [popup, popupContents] of preview.popups) {
+        if (!popup.isDestroyed()) collect(popupContents);
       }
     }
     return [...origins];
@@ -615,19 +617,23 @@ export class PreviewViews {
   ): { readonly id: string; readonly webContents: WebContents } | null {
     if (id) {
       const matched = this.#previews.get(id);
-      if (matched && !matched.view.webContents.isDestroyed()) {
-        return { id, webContents: matched.view.webContents };
+      if (matched && !this.#isPreviewDestroyed(matched)) {
+        return { id, webContents: matched.webContents };
       }
       return null;
     }
     const entries = [...this.#previews.entries()];
     for (let i = entries.length - 1; i >= 0; i -= 1) {
       const [entryId, preview] = entries[i]!;
-      if (!preview.view.webContents.isDestroyed()) {
-        return { id: entryId, webContents: preview.view.webContents };
+      if (!this.#isPreviewDestroyed(preview)) {
+        return { id: entryId, webContents: preview.webContents };
       }
     }
     return null;
+  }
+
+  #isPreviewDestroyed(preview: Preview): boolean {
+    return preview.destroyed || preview.webContents.isDestroyed();
   }
 
   #fromPage(event: IpcMainInvokeEvent): boolean {
@@ -660,12 +666,12 @@ export class PreviewViews {
     const envId = normalizeBrowserEnvId(rawEnvId, true);
     if (!envId) throw new Error("Invalid browser environment ID");
     let preview = this.#previews.get(id);
-    if (
-      preview?.view.webContents.isDestroyed() ||
-      (preview && preview.envId !== envId)
-    ) {
-      this.#close(id);
-      preview = undefined;
+    if (preview) {
+      const destroyed = this.#isPreviewDestroyed(preview);
+      if (destroyed || preview.envId !== envId) {
+        this.#close(id, destroyed);
+        preview = undefined;
+      }
     }
     if (!preview) {
       const window = this.#host.window();
@@ -676,21 +682,26 @@ export class PreviewViews {
       const view = new WebContentsView({
         webPreferences: previewWebPreferences(targetSession),
       });
+      // Capture WebContents once at creation time so destroyed-path teardown
+      // never re-reads the native `view.webContents` getter after destruction.
+      const viewContents = view.webContents;
       try {
-        applyPreviewUserAgent(view.webContents, targetSession);
+        applyPreviewUserAgent(viewContents, targetSession);
         view.setBackgroundColor("#ffffff");
         view.setVisible(false);
         window.contentView.addChildView(view);
       } catch (error) {
-        if (!view.webContents.isDestroyed()) view.webContents.close();
+        if (!viewContents.isDestroyed()) viewContents.close();
         throw error;
       }
       this.#watchWindowClose(window);
       preview = {
         envId,
         view,
-        popups: new Set(),
+        webContents: viewContents,
+        popups: new Map(),
         cleanup: [],
+        destroyed: false,
         loading: false,
         error: null,
       };
@@ -702,9 +713,9 @@ export class PreviewViews {
 
   #place(id: string, value: unknown): void {
     const preview = this.#previews.get(id);
-    const view = preview?.view;
     const page = this.#host.content();
-    if (!preview || !view || !page || view.webContents.isDestroyed()) return;
+    if (!preview || !page || this.#isPreviewDestroyed(preview)) return;
+    const view = preview.view;
     if (preview.error) {
       view.setVisible(false);
       return;
@@ -720,31 +731,29 @@ export class PreviewViews {
   }
 
   #hide(id: string): void {
-    const view = this.#previews.get(id)?.view;
-    if (!view || view.webContents.isDestroyed()) return;
-    view.setVisible(false);
+    const preview = this.#previews.get(id);
+    if (!preview || this.#isPreviewDestroyed(preview)) return;
+    preview.view.setVisible(false);
   }
 
   #setZoom(id: string, factor: unknown): void {
     if (typeof factor !== "number" || !Number.isFinite(factor))
       throw new Error("Invalid zoom factor");
     const preview = this.#previews.get(id);
-    const contents = preview?.view.webContents;
-    if (!preview || !contents || contents.isDestroyed()) return;
-    contents.setZoomFactor(Math.min(3, Math.max(0.5, factor)));
+    if (!preview || this.#isPreviewDestroyed(preview)) return;
+    preview.webContents.setZoomFactor(Math.min(3, Math.max(0.5, factor)));
     this.#report(id, preview);
   }
 
   #command(id: string, value: unknown): void {
     const preview = this.#previews.get(id);
-    const contents = preview?.view.webContents;
     if (
       !preview ||
-      !contents ||
-      contents.isDestroyed() ||
+      this.#isPreviewDestroyed(preview) ||
       !COMMANDS.has(value as PreviewCommand)
     )
       return;
+    const contents = preview.webContents;
     const history = contents.navigationHistory;
     switch (value as PreviewCommand) {
       case "back":
@@ -770,27 +779,31 @@ export class PreviewViews {
     }
   }
 
-  #close(id: string): void {
+  #close(id: string, alreadyDestroyed = false): void {
     const preview = this.#previews.get(id);
     if (!preview) return;
+    if (alreadyDestroyed) {
+      preview.destroyed = true;
+    }
     this.#previews.delete(id);
     for (const off of preview.cleanup.splice(0)) off();
-    const popups = [...preview.popups];
+    const popups = [...preview.popups.keys()];
     preview.popups.clear();
     for (const popup of popups) if (!popup.isDestroyed()) popup.close();
     const window = this.#host.window();
     if (window && !window.isDestroyed())
       window.contentView.removeChildView(preview.view);
-    if (!preview.view.webContents.isDestroyed())
-      preview.view.webContents.close();
+    if (!preview.destroyed && !preview.webContents.isDestroyed())
+      preview.webContents.close();
   }
 
   #load(id: string, preview: Preview, url: string): void {
+    if (this.#isPreviewDestroyed(preview)) return;
     preview.requestedUrl = url;
     preview.error = null;
     preview.loading = true;
     this.#report(id, preview);
-    preview.view.webContents.loadURL(url).catch(() => {
+    preview.webContents.loadURL(url).catch(() => {
       // did-fail-load reports non-aborted load failures to the page.
     });
   }
@@ -799,8 +812,11 @@ export class PreviewViews {
   // a sign-in window, open a window: at most MAX_POPUPS, titled with their
   // site so a page cannot pass one off as Linger, and closed with the view.
   #guard(id: string, preview: Preview): void {
-    const contents = preview.view.webContents;
-    preview.cleanup.push(keepToWeb(contents));
+    const contents = preview.webContents;
+    const cleanupWeb = keepToWeb(contents);
+    preview.cleanup.push(() => {
+      if (!preview.destroyed) cleanupWeb();
+    });
     void contents.setVisualZoomLevelLimits?.(1, 3).catch(() => {
       this.#host.warn("preview.visual_zoom_unavailable", {});
     });
@@ -822,7 +838,7 @@ export class PreviewViews {
     };
     contents.on("before-input-event", onInput);
     preview.cleanup.push(() => {
-      if (!contents.isDestroyed()) {
+      if (!preview.destroyed && !contents.isDestroyed()) {
         contents.removeListener("before-input-event", onInput);
       }
     });
@@ -862,11 +878,11 @@ export class PreviewViews {
         if (!popup.isDestroyed()) popup.close();
         return;
       }
-      preview.popups.add(popup);
       // Capture WebContents before `closed` fires: Electron throws
       // `TypeError: Object has been destroyed` if `popup.webContents` is read
       // after the BrowserWindow closes.
       const popupContents = popup.webContents;
+      preview.popups.set(popup, popupContents);
       applyPreviewUserAgent(
         popupContents,
         ensurePreviewSessionForEnv(preview.envId),
@@ -898,8 +914,9 @@ export class PreviewViews {
       });
     });
     const onDestroyed = () => {
+      preview.destroyed = true;
       if (this.#previews.get(id) === preview) {
-        this.#close(id);
+        this.#close(id, true);
       }
     };
     contents.once("destroyed", onDestroyed);
@@ -996,7 +1013,7 @@ export class PreviewViews {
     contents.on("did-fail-load", onDidFailLoad);
     contents.on("render-process-gone", onRenderProcessGone);
     preview.cleanup.push(() => {
-      if (contents.isDestroyed()) return;
+      if (preview.destroyed || contents.isDestroyed()) return;
       contents.removeListener("destroyed", onDestroyed);
       contents.removeListener("did-start-navigation", onDidStartNavigation);
       contents.removeListener("did-start-loading", onDidStartLoading);
@@ -1009,14 +1026,14 @@ export class PreviewViews {
   }
 
   #report(id: string, preview: Preview): void {
-    const contents = preview.view.webContents;
+    const contents = preview.webContents;
     const page = this.#host.content()?.webContents;
     const server = this.#host.serverUrl();
     if (
       !page ||
       !server ||
       page.isDestroyed() ||
-      contents.isDestroyed() ||
+      this.#isPreviewDestroyed(preview) ||
       !sameOrigin(page.getURL(), server)
     )
       return;

@@ -312,5 +312,74 @@ describe("Global Dictation ASR client (local-first + honest cloud + zero vocab/t
     });
     expect(cloudResult.text).toBe("single fetch transcript");
     expect(resolveVoiceProfile).toHaveBeenCalledTimes(1);
+
+    // Same-client settings refresh: a second transcribe() reflects updated server /voice-settings
+    // while still fetching /voice-settings at most once per call.
+    const refreshUrls: string[] = [];
+    let currentProvider = "auto";
+    const refreshFetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      refreshUrls.push(url);
+      if (url.endsWith("/voice-settings")) {
+        return Response.json({
+          speech_provider: currentProvider,
+          local_model_id: "whisper-large-v3-turbo",
+          spoken_languages: ["en"],
+          custom_vocabulary: [],
+        });
+      }
+      return Response.json({
+        text: currentProvider === "auto" ? "local turn" : "cloud turn",
+        transcript: currentProvider === "auto" ? "local turn" : "cloud turn",
+      });
+    });
+
+    const sharedClient = new DefaultGlobalDictationAsrClient({
+      getServerUrl: () => "http://127.0.0.1:3000",
+      getTenantId: () => "tenant_1",
+      getSessionCookie,
+      isAirgapEnabled: () => false,
+      discoverLocalSidecar: () => ({
+        endpointUrl: "http://127.0.0.1:18771/v1/audio/transcriptions",
+        modelId: "whisper-large-v3-turbo",
+      }),
+      fetchImpl: refreshFetchMock,
+    });
+
+    const firstTurn = await sharedClient.transcribe({
+      wav: Buffer.from("RIFF0000WAVE"),
+      partial: false,
+      signal: new AbortController().signal,
+    });
+    expect(firstTurn.transcriptionDestination).toBe("local");
+    expect(firstTurn.text).toBe("local turn");
+    expect(
+      refreshUrls.filter((u) => u.endsWith("/voice-settings")),
+    ).toHaveLength(1);
+
+    // Server setting flips to explicit cloud ("soniox") before next transcribe().
+    currentProvider = "soniox";
+    const secondTurn = await sharedClient.transcribe({
+      wav: Buffer.from("RIFF0000WAVE"),
+      partial: false,
+      signal: new AbortController().signal,
+    });
+    expect(secondTurn.transcriptionDestination).toBe("cloud");
+    expect(secondTurn.providerLabel).toBe("Cloud Transcription (Soniox)");
+    expect(secondTurn.text).toBe("cloud turn");
+    expect(
+      refreshUrls.filter((u) => u.endsWith("/voice-settings")),
+    ).toHaveLength(2);
+    expect(refreshUrls).toEqual([
+      "http://127.0.0.1:3000/v0/tenants/tenant_1/voice-settings",
+      "http://127.0.0.1:18771/v1/audio/transcriptions",
+      "http://127.0.0.1:3000/v0/tenants/tenant_1/voice-settings",
+      "http://127.0.0.1:3000/v1/voice-companion/audio/transcribe",
+    ]);
   });
 });

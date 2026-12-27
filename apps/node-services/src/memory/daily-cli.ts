@@ -8,8 +8,7 @@ import { loadAnotherMeSubjects } from "./collector.js";
 import { closeMemoryDatabase } from "./database.js";
 import { localTimeZone, previousDate } from "./date.js";
 import {
-  quarantineCorruptFile,
-  readJsonFile,
+  readRecoverableJsonFile,
   walkFiles,
   writeAtomicJsonFile,
   writeTextFile,
@@ -292,6 +291,13 @@ async function resolveDailySubjectOptions(
   }));
 }
 
+function expectedDailyMemoryPath(
+  memorySubjectKey: string,
+  date: string,
+): string {
+  return `${memorySubjectKey}/timeline/daily/${date}.md`;
+}
+
 function isSessionSummaryFile(value: unknown): value is SessionSummaryFile {
   return (
     isRecord(value) &&
@@ -304,6 +310,12 @@ function isValidDailyCollection(
   value: unknown,
   options: DailyOptions,
 ): value is DailyCollection {
+  const subjectKey = options.subject.memorySubjectKey;
+  const expectedOutputPath = expectedDailyMemoryPath(subjectKey, options.date);
+  const expectedPreviousPath = expectedDailyMemoryPath(
+    subjectKey,
+    previousDate(options.date),
+  );
   return (
     isRecord(value) &&
     value.schemaVersion === 4 &&
@@ -312,62 +324,42 @@ function isValidDailyCollection(
     typeof value.generatedAt === "string" &&
     isRecord(value.source) &&
     typeof value.source.memoryRoot === "string" &&
-    value.memorySubjectKey === options.subject.memorySubjectKey &&
+    value.memorySubjectKey === subjectKey &&
     Array.isArray(value.sessionFiles) &&
     value.sessionFiles.every(isSessionSummaryFile) &&
     Array.isArray(value.previousDailyFiles) &&
-    value.previousDailyFiles.every(isSessionSummaryFile) &&
+    value.previousDailyFiles.length <= 1 &&
+    value.previousDailyFiles.every(
+      (entry) =>
+        isSessionSummaryFile(entry) && entry.path === expectedPreviousPath,
+    ) &&
     isRecord(value.requiredOutputs) &&
-    typeof value.requiredOutputs.dailyMemoryPath === "string"
+    value.requiredOutputs.dailyMemoryPath === expectedOutputPath
   );
-}
-
-async function recoverCorruptDailyCollection(
-  collectionPath: string,
-  options: DailyOptions,
-  reason: "invalid_json" | "invalid_schema",
-): Promise<DailyCollection> {
-  const quarantinedPath = await quarantineCorruptFile(collectionPath);
-  memoryLogger().log("warn", "memory.daily_collection_corrupt", {
-    memory_subject_key: options.subject.memorySubjectKey,
-    date: options.date,
-    reason,
-    quarantined: quarantinedPath !== undefined,
-    ...(quarantinedPath
-      ? { quarantine_file: path.basename(quarantinedPath) }
-      : {}),
-  });
-  return collectAndPersistDaily(options);
 }
 
 export async function ensureDailyCollection(
   options: DailyOptions,
 ): Promise<DailyCollection> {
   const collectionPath = dailyCollectionPath(options);
-  let raw: unknown;
-  try {
-    raw = await readJsonFile<unknown>(collectionPath);
-  } catch (error) {
-    if (isNodeError(error, "ENOENT")) {
-      return collectAndPersistDaily(options);
-    }
-    if (error instanceof SyntaxError) {
-      return recoverCorruptDailyCollection(
-        collectionPath,
-        options,
-        "invalid_json",
-      );
-    }
-    throw error;
+  const result = await readRecoverableJsonFile(collectionPath, (raw) =>
+    isValidDailyCollection(raw, options) ? raw : undefined,
+  );
+  if (result.status === "valid") {
+    return result.value;
   }
-  if (!isValidDailyCollection(raw, options)) {
-    return recoverCorruptDailyCollection(
-      collectionPath,
-      options,
-      "invalid_schema",
-    );
+  if (result.status === "corrupt") {
+    memoryLogger().log("warn", "memory.daily_collection_corrupt", {
+      memory_subject_key: options.subject.memorySubjectKey,
+      date: options.date,
+      reason: result.reason,
+      quarantined: result.quarantinedPath !== undefined,
+      ...(result.quarantinedPath
+        ? { quarantine_file: path.basename(result.quarantinedPath) }
+        : {}),
+    });
   }
-  return raw;
+  return collectAndPersistDaily(options);
 }
 
 /** Collects and saves one day's Daily evidence; `stage` fetches today's Pocket Note first. */
@@ -427,7 +419,7 @@ async function collectDaily(
       date,
     ),
     requiredOutputs: {
-      dailyMemoryPath: `${memorySubjectKey}/timeline/daily/${date}.md`,
+      dailyMemoryPath: expectedDailyMemoryPath(memorySubjectKey, date),
     },
   };
 }

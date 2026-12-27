@@ -2,8 +2,7 @@ import path from "node:path";
 import { assertDateString } from "./date.js";
 import {
   markMemoryChanged,
-  quarantineCorruptFile,
-  readJsonFile,
+  readRecoverableJsonFile,
   writeAtomicJsonFile,
 } from "./fs-utils.js";
 import { memoryFilePath } from "./paths.js";
@@ -14,30 +13,28 @@ import type {
   SessionlyCheckpoint,
   SessionlyMessageCursor,
 } from "./types.js";
-import { isNodeError, isRecord } from "@linger/service-kit";
+import { isRecord } from "@linger/service-kit";
 
-async function quarantineCorruptCheckpoint(
-  filePath: string,
-  input: {
-    date: string;
-    memorySubjectKey: string;
-    roomId: string;
-    recordingId?: string;
-  },
-  reason: "invalid_json" | "invalid_schema",
-): Promise<void> {
-  const quarantinedPath = await quarantineCorruptFile(filePath);
-  memoryLogger().log("warn", "memory.sessionly_checkpoint_corrupt", {
-    memory_subject_key: input.memorySubjectKey,
-    date: input.date,
-    room_id: input.roomId,
-    ...(input.recordingId ? { recording_id: input.recordingId } : {}),
-    reason,
-    quarantined: quarantinedPath !== undefined,
-    ...(quarantinedPath
-      ? { quarantine_file: path.basename(quarantinedPath) }
-      : {}),
-  });
+const ISO_TIMESTAMP_PATTERN =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/u;
+
+function isValidIsoTimestamp(value: unknown): value is string {
+  if (typeof value !== "string" || !ISO_TIMESTAMP_PATTERN.test(value)) {
+    return false;
+  }
+  if (!Number.isFinite(Date.parse(value))) return false;
+  const datePart = value.slice(0, 10);
+  const checkDate = new Date(`${datePart}T00:00:00Z`);
+  if (
+    !Number.isFinite(checkDate.getTime()) ||
+    checkDate.toISOString().slice(0, 10) !== datePart
+  ) {
+    return false;
+  }
+  const hour = Number(value.slice(11, 13));
+  const minute = Number(value.slice(14, 16));
+  const second = Number(value.slice(17, 19));
+  return hour <= 23 && minute <= 59 && second <= 59;
 }
 
 export async function readSessionlyCheckpoint(
@@ -50,23 +47,26 @@ export async function readSessionlyCheckpoint(
   },
 ): Promise<SessionlyCheckpoint | undefined> {
   const filePath = sessionlyCheckpointPath(memoryRoot, input);
-  let raw: unknown;
-  try {
-    raw = await readJsonFile<unknown>(filePath);
-  } catch (error) {
-    if (isNodeError(error, "ENOENT")) return undefined;
-    if (error instanceof SyntaxError) {
-      await quarantineCorruptCheckpoint(filePath, input, "invalid_json");
-      return undefined;
-    }
-    throw error;
+  const result = await readRecoverableJsonFile(filePath, (raw) =>
+    parseCheckpoint(raw, input),
+  );
+  if (result.status === "valid") {
+    return result.value;
   }
-  const checkpoint = parseCheckpoint(raw, input);
-  if (!checkpoint) {
-    await quarantineCorruptCheckpoint(filePath, input, "invalid_schema");
-    return undefined;
+  if (result.status === "corrupt") {
+    memoryLogger().log("warn", "memory.sessionly_checkpoint_corrupt", {
+      memory_subject_key: input.memorySubjectKey,
+      date: input.date,
+      room_id: input.roomId,
+      ...(input.recordingId ? { recording_id: input.recordingId } : {}),
+      reason: result.reason,
+      quarantined: result.quarantinedPath !== undefined,
+      ...(result.quarantinedPath
+        ? { quarantine_file: path.basename(result.quarantinedPath) }
+        : {}),
+    });
   }
-  return checkpoint;
+  return undefined;
 }
 
 export async function writeSessionlyCheckpoint(
@@ -178,30 +178,48 @@ function parseCheckpoint(
     value.recordingId !== expected.recordingId ||
     !isRecord(value.lastMessage) ||
     typeof value.lastMessage.messageId !== "string" ||
-    typeof value.lastMessage.createdAt !== "string" ||
-    typeof value.updatedAt !== "string"
+    value.lastMessage.messageId.length === 0 ||
+    !isValidIsoTimestamp(value.lastMessage.createdAt) ||
+    !isValidIsoTimestamp(value.updatedAt)
   ) {
     return undefined;
   }
   if (expected.recordingId !== undefined) {
-    if (typeof value.sourceVersion !== "string") return undefined;
+    if (
+      typeof value.sourceVersion !== "string" ||
+      value.sourceVersion.length === 0
+    ) {
+      return undefined;
+    }
+    if (
+      value.recordingTitle !== undefined &&
+      typeof value.recordingTitle !== "string"
+    ) {
+      return undefined;
+    }
+    let summary: SessionlyCheckpoint["summary"];
+    if (value.summary !== undefined) {
+      if (
+        !isRecord(value.summary) ||
+        typeof value.summary.markdown !== "string" ||
+        typeof value.summary.rawSha256 !== "string" ||
+        value.summary.rawSha256.length === 0
+      ) {
+        return undefined;
+      }
+      summary = {
+        markdown: value.summary.markdown,
+        rawSha256: value.summary.rawSha256,
+      };
+    }
     return {
       schemaVersion: 1,
       recordingId: expected.recordingId,
       sourceVersion: value.sourceVersion,
-      ...(typeof value.recordingTitle === "string"
+      ...(value.recordingTitle !== undefined
         ? { recordingTitle: value.recordingTitle }
         : {}),
-      ...(isRecord(value.summary) &&
-      typeof value.summary.markdown === "string" &&
-      typeof value.summary.rawSha256 === "string"
-        ? {
-            summary: {
-              markdown: value.summary.markdown,
-              rawSha256: value.summary.rawSha256,
-            },
-          }
-        : {}),
+      ...(summary !== undefined ? { summary } : {}),
       date: value.date,
       memorySubjectKey: value.memorySubjectKey,
       roomId: value.roomId,
@@ -211,6 +229,13 @@ function parseCheckpoint(
       },
       updatedAt: value.updatedAt,
     };
+  }
+  if (
+    value.sourceVersion !== undefined ||
+    value.recordingTitle !== undefined ||
+    value.summary !== undefined
+  ) {
+    return undefined;
   }
   return {
     schemaVersion: 1,

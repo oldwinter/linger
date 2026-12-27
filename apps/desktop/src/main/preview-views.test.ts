@@ -776,4 +776,44 @@ describe("PreviewViews", () => {
     ).toBe(0);
     expect(second.capturedContents.listenerCount("will-navigate")).toBe(0);
   });
+
+  it("P1-2: cleans up a self-closing preview on destroyed without re-reading view.webContents getter", async () => {
+    const { call, window, previews } = setup();
+    await call(IPC.previewOpen, "a", "https://github.com/");
+    const view = state.views[0]!;
+    const capturedContents = view.webContents;
+
+    // Attach a popup so we also verify popup teardown runs on the destroyed path.
+    const popup = new state.MockPopup();
+    capturedContents.emit("did-create-window", popup);
+
+    // Simulate Electron v44 invalidated WebContentsView.webContents getter after destruction.
+    let getterReadsAfterDestroy = 0;
+    Object.defineProperty(view, "webContents", {
+      configurable: true,
+      get() {
+        if (capturedContents.destroyed) {
+          getterReadsAfterDestroy += 1;
+          throw new TypeError("Object has been destroyed");
+        }
+        return capturedContents;
+      },
+    });
+
+    capturedContents.destroyed = true;
+    expect(() => capturedContents.emit("destroyed")).not.toThrow();
+
+    expect(getterReadsAfterDestroy).toBe(0);
+    expect(popup.close).toHaveBeenCalledOnce();
+    expect(window.contentView.removeChildView).toHaveBeenCalledTimes(1);
+    expect(window.contentView.removeChildView.mock.calls[0]?.[0]).toBe(view);
+    expect(previews.getWebContents("a")).toBeNull();
+
+    // Slot was freed cleanly and can be reopened without throwing.
+    await call(IPC.previewOpen, "a", "https://example.com/");
+    expect(state.views).toHaveLength(2);
+    expect(previews.getWebContents("a")?.webContents).toBe(
+      state.views[1]!.webContents,
+    );
+  });
 });

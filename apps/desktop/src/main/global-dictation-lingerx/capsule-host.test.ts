@@ -7,7 +7,7 @@ const electronState = vi.hoisted(() => {
   /* eslint-enable @typescript-eslint/no-require-imports */
 
   const windows: MockBrowserWindow[] = [];
-  const ipcListeners = new Map<string, Set<(...args: unknown[]) => void>>();
+  const ipcEmitter = new EventEmitter();
   const screenEmitter = new EventEmitter();
   const protocolHandlers = new Map<string, (...args: unknown[]) => unknown>();
 
@@ -74,7 +74,7 @@ const electronState = vi.hoisted(() => {
 
   return {
     windows,
-    ipcListeners,
+    ipcEmitter,
     screenEmitter,
     protocolHandlers,
     fakeSession,
@@ -86,15 +86,10 @@ vi.mock("electron", () => ({
   BrowserWindow: electronState.MockBrowserWindow,
   ipcMain: {
     on: vi.fn((channel: string, listener: (...args: unknown[]) => void) => {
-      let set = electronState.ipcListeners.get(channel);
-      if (!set) {
-        set = new Set();
-        electronState.ipcListeners.set(channel, set);
-      }
-      set.add(listener);
+      electronState.ipcEmitter.on(channel, listener);
     }),
     off: vi.fn((channel: string, listener: (...args: unknown[]) => void) => {
-      electronState.ipcListeners.get(channel)?.delete(listener);
+      electronState.ipcEmitter.off(channel, listener);
     }),
   },
   screen: Object.assign(electronState.screenEmitter, {
@@ -152,16 +147,28 @@ function samplePayload(
   };
 }
 
+const IPC_CHANNELS = [
+  GLOBAL_DICTATION_CAPSULE_IPC.toggleExpand,
+  GLOBAL_DICTATION_CAPSULE_IPC.cancel,
+  GLOBAL_DICTATION_CAPSULE_IPC.copyLast,
+] as const;
+
+const SCREEN_EVENTS = [
+  "display-added",
+  "display-removed",
+  "display-metrics-changed",
+] as const;
+
 beforeEach(() => {
   electronState.windows.length = 0;
-  electronState.ipcListeners.clear();
+  electronState.ipcEmitter.removeAllListeners();
   electronState.protocolHandlers.clear();
   electronState.screenEmitter.removeAllListeners();
   vi.clearAllMocks();
 });
 
 describe("ElectronDictationCapsuleView render-process-gone recovery", () => {
-  it("tears down the dead window on render-process-gone, logs structured details, and recreates cleanly on next showInactive()", () => {
+  it("tears down the dead window on render-process-gone, clears stale pendingPayload, avoids duplicate IPC/screen listeners, and recreates cleanly", () => {
     const warn = vi.fn();
     const log: Logger = {
       info: vi.fn(),
@@ -184,14 +191,14 @@ describe("ElectronDictationCapsuleView render-process-gone recovery", () => {
     expect(electronState.windows).toHaveLength(1);
     const firstWin = electronState.windows[0]!;
     const firstWc = firstWin.webContents;
-    firstWc.emit("did-finish-load");
-    expect(capsule.isVisible()).toBe(true);
-    expect(firstWc.send).toHaveBeenCalledWith(
-      GLOBAL_DICTATION_CAPSULE_IPC.stateEvent,
-      firstPayload,
-    );
+    for (const channel of IPC_CHANNELS) {
+      expect(electronState.ipcEmitter.listenerCount(channel)).toBe(1);
+    }
+    for (const event of SCREEN_EVENTS) {
+      expect(electronState.screenEmitter.listenerCount(event)).toBe(1);
+    }
 
-    // Simulate renderer process crash while BrowserWindow handle is still alive.
+    // Crash BEFORE did-finish-load so pendingPayload is populated; render-process-gone must clear it.
     firstWc.emit("render-process-gone", {}, { reason: "crashed", exitCode: 9 });
 
     expect(warn).toHaveBeenCalledWith(
@@ -200,13 +207,16 @@ describe("ElectronDictationCapsuleView render-process-gone recovery", () => {
     );
     expect(firstWin.destroy).toHaveBeenCalledOnce();
     expect(capsule.isVisible()).toBe(false);
+    // Late did-finish-load on the dead WebContents never delivers stale previewText.
+    firstWc.emit("did-finish-load");
+    expect(firstWc.send).not.toHaveBeenCalled();
 
     // update() while crashed is a safe no-op.
     expect(() =>
       capsule.update(samplePayload({ previewText: "during outage" })),
     ).not.toThrow();
 
-    // Next showInactive() creates a fresh BrowserWindow cleanly instead of reusing dead handle.
+    // Next showInactive() creates a fresh BrowserWindow cleanly without duplicating IPC/screen listeners.
     const nextPayload = samplePayload({ previewText: "after recovery" });
     capsule.showInactive(nextPayload);
     expect(electronState.windows).toHaveLength(2);
@@ -214,6 +224,12 @@ describe("ElectronDictationCapsuleView render-process-gone recovery", () => {
     const secondWc = secondWin.webContents;
     expect(secondWin).not.toBe(firstWin);
     expect(secondWin.showInactive).toHaveBeenCalledOnce();
+    for (const channel of IPC_CHANNELS) {
+      expect(electronState.ipcEmitter.listenerCount(channel)).toBe(1);
+    }
+    for (const event of SCREEN_EVENTS) {
+      expect(electronState.screenEmitter.listenerCount(event)).toBe(1);
+    }
     secondWc.emit("did-finish-load");
     expect(capsule.isVisible()).toBe(true);
     expect(secondWc.send).toHaveBeenCalledWith(
@@ -221,12 +237,39 @@ describe("ElectronDictationCapsuleView render-process-gone recovery", () => {
       nextPayload,
     );
 
-    // destroy() detaches render-process-gone listener and tears down cleanly.
+    // Matching window external `closed` clears state & pendingPayload and allows fresh recreation.
+    secondWin.destroyed = true;
+    secondWc.destroyed = true;
+    secondWin.emit("closed");
+    expect(capsule.isVisible()).toBe(false);
+    secondWc.send.mockClear();
+    secondWc.emit("did-finish-load");
+    expect(secondWc.send).not.toHaveBeenCalled();
+
+    const thirdPayload = samplePayload({ previewText: "after external close" });
+    capsule.showInactive(thirdPayload);
+    expect(electronState.windows).toHaveLength(3);
+    const thirdWin = electronState.windows[2]!;
+    const thirdWc = thirdWin.webContents;
+    for (const channel of IPC_CHANNELS) {
+      expect(electronState.ipcEmitter.listenerCount(channel)).toBe(1);
+    }
+    for (const event of SCREEN_EVENTS) {
+      expect(electronState.screenEmitter.listenerCount(event)).toBe(1);
+    }
+
+    // destroy() detaches all IPC, screen, and WebContents listeners cleanly.
     capsule.destroy();
-    expect(secondWin.destroy).toHaveBeenCalledOnce();
-    expect(secondWc.listenerCount("render-process-gone")).toBe(0);
+    expect(thirdWin.destroy).toHaveBeenCalledOnce();
+    expect(thirdWc.listenerCount("render-process-gone")).toBe(0);
+    for (const channel of IPC_CHANNELS) {
+      expect(electronState.ipcEmitter.listenerCount(channel)).toBe(0);
+    }
+    for (const event of SCREEN_EVENTS) {
+      expect(electronState.screenEmitter.listenerCount(event)).toBe(0);
+    }
     // Subsequent showInactive() after explicit destroy() stays closed.
     capsule.showInactive(samplePayload());
-    expect(electronState.windows).toHaveLength(2);
+    expect(electronState.windows).toHaveLength(3);
   });
 });

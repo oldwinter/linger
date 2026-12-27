@@ -9,6 +9,7 @@ import {
 } from "../../src/memory/daily-cli.js";
 import {
   quarantineCorruptFile,
+  walkFiles,
   writeAtomicJsonFile,
 } from "../../src/memory/fs-utils.js";
 import {
@@ -84,6 +85,7 @@ describe("Memory atomic JSON durability and corrupt file recovery", () => {
   });
 
   afterEach(async () => {
+    vi.useRealTimers();
     vi.restoreAllMocks();
     setMemoryLogger(previousLogger);
     await fs.rm(root, { recursive: true, force: true });
@@ -374,5 +376,507 @@ describe("Memory atomic JSON durability and corrupt file recovery", () => {
       Object.assign(new Error("rename denied"), { code: "EPERM" }),
     );
     await expect(readSessionlyCheckpoint(root, input)).resolves.toBeUndefined();
+  });
+
+  it("handles terminal write failure and Windows rename retry exhaustion vs transient recovery", async () => {
+    const target = path.join(root, "retry-target.json");
+    const originalPayload = { version: 1 };
+    await writeAtomicJsonFile(target, originalPayload);
+    const originalBytes = await fs.readFile(target, "utf8");
+
+    // 1. Terminal writeFile error cleans up temp file and preserves original bytes.
+    const realOpen = fs.open.bind(fs);
+    vi.spyOn(fs, "open").mockImplementationOnce(
+      async (filePath, flags, mode) => {
+        const handle = await realOpen(filePath, flags, mode);
+        handle.writeFile = async () => {
+          throw Object.assign(new Error("no space left"), { code: "ENOSPC" });
+        };
+        return handle;
+      },
+    );
+    await expect(
+      writeAtomicJsonFile(target, { version: 2 }),
+    ).rejects.toMatchObject({ code: "ENOSPC" });
+    expect(await fs.readFile(target, "utf8")).toBe(originalBytes);
+    expect(
+      (await fs.readdir(root)).filter((name) => name.endsWith(".tmp")),
+    ).toEqual([]);
+
+    // 2. Simulated win32 transient EBUSY/EPERM recovers on attempt 3.
+    const originalPlatform = Object.getOwnPropertyDescriptor(
+      process,
+      "platform",
+    )!;
+    Object.defineProperty(process, "platform", {
+      value: "win32",
+      configurable: true,
+    });
+    try {
+      const realRename = fs.rename.bind(fs);
+      let transientAttempts = 0;
+      const transientSpy = vi
+        .spyOn(fs, "rename")
+        .mockImplementation(async (from, to) => {
+          transientAttempts += 1;
+          if (transientAttempts <= 2) {
+            throw Object.assign(new Error("transient lock"), {
+              code: transientAttempts === 1 ? "EBUSY" : "EPERM",
+            });
+          }
+          return realRename(from, to);
+        });
+      await writeAtomicJsonFile(target, { version: 2 });
+      expect(transientAttempts).toBe(3);
+      expect(JSON.parse(await fs.readFile(target, "utf8"))).toEqual({
+        version: 2,
+      });
+      expect(
+        (await fs.readdir(root)).filter((name) => name.endsWith(".tmp")),
+      ).toEqual([]);
+      transientSpy.mockRestore();
+
+      // 3. Simulated win32 persistent EBUSY exhausts all 5 attempts, preserving prior bytes and cleaning temp.
+      const beforeExhaust = await fs.readFile(target, "utf8");
+      let exhaustAttempts = 0;
+      const exhaustSpy = vi.spyOn(fs, "rename").mockImplementation(async () => {
+        exhaustAttempts += 1;
+        throw Object.assign(new Error("permanently locked"), { code: "EBUSY" });
+      });
+      await expect(
+        writeAtomicJsonFile(target, { version: 3 }),
+      ).rejects.toMatchObject({
+        code: "EBUSY",
+      });
+      expect(exhaustAttempts).toBe(5);
+      expect(await fs.readFile(target, "utf8")).toBe(beforeExhaust);
+      expect(
+        (await fs.readdir(root)).filter((name) => name.endsWith(".tmp")),
+      ).toEqual([]);
+      exhaustSpy.mockRestore();
+
+      // 4. Simulated win32 quarantine rename exhaustion leaves corrupt file untouched and logs quarantined=false.
+      const cpInput = {
+        date: DATE,
+        memorySubjectKey: SUBJECT_KEY,
+        roomId: "room_win_quarantine",
+      };
+      const cpPath = sessionlyCheckpointPath(root, cpInput);
+      await fs.mkdir(path.dirname(cpPath), { recursive: true });
+      await fs.writeFile(cpPath, "{corrupt", "utf8");
+      let quarantineAttempts = 0;
+      const quarantineSpy = vi
+        .spyOn(fs, "rename")
+        .mockImplementation(async () => {
+          quarantineAttempts += 1;
+          throw Object.assign(new Error("quarantine denied"), {
+            code: "EPERM",
+          });
+        });
+      await expect(
+        readSessionlyCheckpoint(root, cpInput),
+      ).resolves.toBeUndefined();
+      expect(quarantineAttempts).toBe(5);
+      expect(await fs.readFile(cpPath, "utf8")).toBe("{corrupt");
+      expect(
+        (await fs.readdir(path.dirname(cpPath))).filter((name) =>
+          name.includes(".corrupt."),
+        ),
+      ).toHaveLength(0);
+      expect(logLines.map((line) => JSON.parse(line))).toContainEqual(
+        expect.objectContaining({
+          level: "warn",
+          event: "memory.sessionly_checkpoint_corrupt",
+          room_id: "room_win_quarantine",
+          quarantined: false,
+        }),
+      );
+      quarantineSpy.mockRestore();
+    } finally {
+      Object.defineProperty(process, "platform", originalPlatform);
+    }
+  });
+
+  it("P2-1: stale reader does not quarantine a valid replacement published concurrently before lock acquisition", async () => {
+    const input = {
+      date: DATE,
+      memorySubjectKey: SUBJECT_KEY,
+      roomId: "room_race",
+    };
+    const cpPath = sessionlyCheckpointPath(root, input);
+    await fs.mkdir(path.dirname(cpPath), { recursive: true });
+    await fs.writeFile(cpPath, "{truncated-by-crash", "utf8");
+
+    const realReadFile = fs.readFile.bind(fs);
+    let interceptedInitialRead = false;
+    vi.spyOn(fs, "readFile").mockImplementation(((filePath, ...rest) => {
+      if (
+        !interceptedInitialRead &&
+        typeof filePath === "string" &&
+        filePath === cpPath
+      ) {
+        interceptedInitialRead = true;
+        return (async () => {
+          const broken = await (
+            realReadFile as (...args: unknown[]) => Promise<unknown>
+          )(filePath, ...rest);
+          // Process B replaces the corrupt file with a valid checkpoint while
+          // Reader A still holds the stale broken bytes in memory.
+          await writeSessionlyCheckpoint(root, {
+            ...input,
+            lastMessage: {
+              messageId: "msg_from_b",
+              createdAt: "2026-10-18T03:00:00Z",
+            },
+          });
+          return broken;
+        })();
+      }
+      return (realReadFile as (...args: unknown[]) => Promise<unknown>)(
+        filePath,
+        ...rest,
+      );
+    }) as typeof fs.readFile);
+
+    const resolved = await readSessionlyCheckpoint(root, input);
+    expect(resolved).toMatchObject({
+      schemaVersion: 1,
+      roomId: "room_race",
+      lastMessage: {
+        messageId: "msg_from_b",
+        createdAt: "2026-10-18T03:00:00Z",
+      },
+    });
+    // Process B's valid file remains in place and zero corrupt quarantine files were created.
+    const entries = await fs.readdir(path.dirname(cpPath));
+    expect(entries.filter((name) => name.includes(".corrupt."))).toEqual([]);
+    expect(JSON.parse(await fs.readFile(cpPath, "utf8"))).toMatchObject({
+      lastMessage: { messageId: "msg_from_b" },
+    });
+    expect(logLines).toHaveLength(0);
+
+    // Same forced interleaving for ensureDailyCollection.
+    vi.restoreAllMocks();
+    const collectionPath = dailyCollectionFile(root);
+    await fs.mkdir(path.dirname(collectionPath), { recursive: true });
+    await fs.writeFile(collectionPath, '{"schemaVersion":4,"broken":', "utf8");
+    const validReplacement = {
+      schemaVersion: 4 as const,
+      date: DATE,
+      timeZone: "UTC",
+      generatedAt: "2026-10-18T04:00:00.000Z",
+      source: { memoryRoot: root },
+      memorySubjectKey: SUBJECT_KEY,
+      sessionFiles: [{ path: "teamhub://rooms/room_b/messages", content: "B" }],
+      previousDailyFiles: [],
+      requiredOutputs: {
+        dailyMemoryPath: `${SUBJECT_KEY}/timeline/daily/${DATE}.md`,
+      },
+    };
+    let interceptedDailyRead = false;
+    vi.spyOn(fs, "readFile").mockImplementation(((filePath, ...rest) => {
+      if (
+        !interceptedDailyRead &&
+        typeof filePath === "string" &&
+        filePath === collectionPath
+      ) {
+        interceptedDailyRead = true;
+        return (async () => {
+          const broken = await (
+            realReadFile as (...args: unknown[]) => Promise<unknown>
+          )(filePath, ...rest);
+          await writeAtomicJsonFile(collectionPath, validReplacement);
+          return broken;
+        })();
+      }
+      return (realReadFile as (...args: unknown[]) => Promise<unknown>)(
+        filePath,
+        ...rest,
+      );
+    }) as typeof fs.readFile);
+
+    const dailyResult = await ensureDailyCollection(createDailyOptions(root));
+    expect(dailyResult).toEqual(validReplacement);
+    expect(
+      (await fs.readdir(path.dirname(collectionPath))).filter((name) =>
+        name.includes(".corrupt."),
+      ),
+    ).toEqual([]);
+
+    // Reverse interleaving: Reader A holds lock while quarantining corrupt file as Process B writes.
+    vi.restoreAllMocks();
+    const reverseInput = {
+      date: DATE,
+      memorySubjectKey: SUBJECT_KEY,
+      roomId: "room_race_reverse",
+    };
+    const reversePath = sessionlyCheckpointPath(root, reverseInput);
+    await fs.mkdir(path.dirname(reversePath), { recursive: true });
+    await fs.writeFile(reversePath, "{corrupt-first", "utf8");
+
+    const realRename = fs.rename.bind(fs);
+    let releaseQuarantine!: () => void;
+    const quarantineGate = new Promise<void>((resolve) => {
+      releaseQuarantine = resolve;
+    });
+    let quarantineEntered!: () => void;
+    const enteredPromise = new Promise<void>((resolve) => {
+      quarantineEntered = resolve;
+    });
+    vi.spyOn(fs, "rename").mockImplementation(async (from, to) => {
+      if (typeof to === "string" && to.includes(".corrupt.")) {
+        quarantineEntered();
+        await quarantineGate;
+      }
+      return realRename(from, to);
+    });
+
+    const readerPromise = readSessionlyCheckpoint(root, reverseInput);
+    await enteredPromise;
+
+    let writerDone = false;
+    const writerPromise = writeSessionlyCheckpoint(root, {
+      ...reverseInput,
+      lastMessage: {
+        messageId: "msg_after_quarantine",
+        createdAt: "2026-10-18T05:00:00Z",
+      },
+    }).then(() => {
+      writerDone = true;
+    });
+    await Promise.resolve();
+    expect(writerDone).toBe(false);
+
+    releaseQuarantine();
+    await expect(readerPromise).resolves.toBeUndefined();
+    await writerPromise;
+    expect(writerDone).toBe(true);
+
+    // Corrupt file was quarantined AND Process B's valid file landed intact.
+    const reverseEntries = await fs.readdir(path.dirname(reversePath));
+    expect(
+      reverseEntries.filter((name) => name.includes(".corrupt.")),
+    ).toHaveLength(1);
+    expect(await readSessionlyCheckpoint(root, reverseInput)).toMatchObject({
+      lastMessage: { messageId: "msg_after_quarantine" },
+    });
+  });
+
+  it("P2-2: walkFiles propagates EACCES/EIO instead of treating unreadable evidence directories as empty", async () => {
+    const missingFiles: string[] = [];
+    for await (const file of walkFiles(path.join(root, "does-not-exist"))) {
+      missingFiles.push(file);
+    }
+    expect(missingFiles).toEqual([]);
+
+    const collectionPath = dailyCollectionFile(root);
+    await fs.mkdir(path.dirname(collectionPath), { recursive: true });
+    await fs.writeFile(collectionPath, "{corrupt", "utf8");
+
+    const sessionsDir = path.join(
+      root,
+      SUBJECT_KEY,
+      "memory-state",
+      "evidence",
+      DATE,
+      "sessions",
+    );
+    const realReaddir = fs.readdir.bind(fs);
+    vi.spyOn(fs, "readdir").mockImplementation(((target, ...rest) => {
+      if (typeof target === "string" && target === sessionsDir) {
+        return Promise.reject(
+          Object.assign(new Error("permission denied"), { code: "EACCES" }),
+        );
+      }
+      return (realReaddir as (...args: unknown[]) => Promise<unknown>)(
+        target,
+        ...rest,
+      );
+    }) as typeof fs.readdir);
+
+    await expect(
+      ensureDailyCollection(createDailyOptions(root)),
+    ).rejects.toMatchObject({ code: "EACCES" });
+    // Corrupt file was quarantined, and no empty replacement cache was written.
+    await expect(fs.stat(collectionPath)).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+  });
+
+  it("P2-3: ensureDailyCollection rejects and rebuilds collections with mismatched dailyMemoryPath or previousDailyFiles", async () => {
+    const collectionPath = dailyCollectionFile(root);
+    await fs.mkdir(path.dirname(collectionPath), { recursive: true });
+    const crossDayPayload = {
+      schemaVersion: 4,
+      date: DATE,
+      timeZone: "UTC",
+      generatedAt: "2026-10-18T00:00:00.000Z",
+      source: { memoryRoot: root },
+      memorySubjectKey: SUBJECT_KEY,
+      sessionFiles: [],
+      previousDailyFiles: [],
+      requiredOutputs: {
+        dailyMemoryPath: `${SUBJECT_KEY}/timeline/daily/2026-10-17.md`,
+      },
+    };
+    await fs.writeFile(
+      collectionPath,
+      JSON.stringify(crossDayPayload, null, 2),
+      "utf8",
+    );
+
+    const rebuilt = await ensureDailyCollection(createDailyOptions(root));
+    expect(rebuilt.requiredOutputs.dailyMemoryPath).toBe(
+      `${SUBJECT_KEY}/timeline/daily/${DATE}.md`,
+    );
+    expect(rebuilt.sessionFiles).toHaveLength(1);
+    const quarantined = (await fs.readdir(path.dirname(collectionPath))).filter(
+      (name) => name.startsWith("collection.json.corrupt."),
+    );
+    expect(quarantined).toHaveLength(1);
+
+    // Out-of-window previousDailyFiles entry is also rejected and rebuilt.
+    const badPrevious = {
+      ...rebuilt,
+      previousDailyFiles: [
+        {
+          path: `${SUBJECT_KEY}/timeline/daily/2026-10-01.md`,
+          content: "stale day",
+        },
+      ],
+    };
+    await fs.writeFile(collectionPath, JSON.stringify(badPrevious), "utf8");
+    const rebuiltAgain = await ensureDailyCollection(createDailyOptions(root));
+    expect(rebuiltAgain.previousDailyFiles).toEqual([]);
+  });
+
+  it("P2-4: readSessionlyCheckpoint rejects unparseable cursor timestamps and malformed optional fields while keeping legacy absent fields", async () => {
+    const roomInput = {
+      date: DATE,
+      memorySubjectKey: SUBJECT_KEY,
+      roomId: "room_validate",
+    };
+    const roomPath = sessionlyCheckpointPath(root, roomInput);
+    await fs.mkdir(path.dirname(roomPath), { recursive: true });
+
+    // Unparseable cursor createdAt ("zzzz") must be quarantined, not accepted.
+    await fs.writeFile(
+      roomPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        date: DATE,
+        memorySubjectKey: SUBJECT_KEY,
+        roomId: "room_validate",
+        lastMessage: { messageId: "m1", createdAt: "zzzz" },
+        updatedAt: "2026-10-18T02:00:00Z",
+      }),
+      "utf8",
+    );
+    await expect(readSessionlyCheckpoint(root, roomInput)).resolves.toBe(
+      undefined,
+    );
+
+    // Rolled-over invalid calendar date in createdAt is also rejected.
+    await fs.writeFile(
+      roomPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        date: DATE,
+        memorySubjectKey: SUBJECT_KEY,
+        roomId: "room_validate",
+        lastMessage: { messageId: "m1", createdAt: "2026-02-31T00:00:00Z" },
+        updatedAt: "2026-10-18T02:00:00Z",
+      }),
+      "utf8",
+    );
+    await expect(readSessionlyCheckpoint(root, roomInput)).resolves.toBe(
+      undefined,
+    );
+
+    // Malformed summary on a recording checkpoint is quarantined (not silently dropped).
+    const recInput = {
+      date: DATE,
+      memorySubjectKey: SUBJECT_KEY,
+      roomId: "room_validate",
+      recordingId: "cap_1",
+    };
+    const recPath = sessionlyCheckpointPath(root, recInput);
+    await fs.mkdir(path.dirname(recPath), { recursive: true });
+    await fs.writeFile(
+      recPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        date: DATE,
+        memorySubjectKey: SUBJECT_KEY,
+        roomId: "room_validate",
+        recordingId: "cap_1",
+        sourceVersion: "ver_1:sha_1",
+        summary: { markdown: 123, rawSha256: "" },
+        lastMessage: {
+          messageId: "ver_1",
+          createdAt: "2026-10-18T02:00:00Z",
+        },
+        updatedAt: "2026-10-18T02:00:00Z",
+      }),
+      "utf8",
+    );
+    await expect(readSessionlyCheckpoint(root, recInput)).resolves.toBe(
+      undefined,
+    );
+
+    // Malformed recordingTitle is rejected.
+    await fs.writeFile(
+      recPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        date: DATE,
+        memorySubjectKey: SUBJECT_KEY,
+        roomId: "room_validate",
+        recordingId: "cap_1",
+        sourceVersion: "ver_1:sha_1",
+        recordingTitle: 42,
+        lastMessage: {
+          messageId: "ver_1",
+          createdAt: "2026-10-18T02:00:00Z",
+        },
+        updatedAt: "2026-10-18T02:00:00Z",
+      }),
+      "utf8",
+    );
+    await expect(readSessionlyCheckpoint(root, recInput)).resolves.toBe(
+      undefined,
+    );
+
+    // Valid legacy recording checkpoint with absent summary and recordingTitle is preserved.
+    await fs.writeFile(
+      recPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        date: DATE,
+        memorySubjectKey: SUBJECT_KEY,
+        roomId: "room_validate",
+        recordingId: "cap_1",
+        sourceVersion: "ver_1:sha_1",
+        lastMessage: {
+          messageId: "ver_1",
+          createdAt: "2026-10-18T02:00:00+08:00",
+        },
+        updatedAt: "2026-10-18T02:00:00.000Z",
+      }),
+      "utf8",
+    );
+    await expect(readSessionlyCheckpoint(root, recInput)).resolves.toEqual({
+      schemaVersion: 1,
+      date: DATE,
+      memorySubjectKey: SUBJECT_KEY,
+      roomId: "room_validate",
+      recordingId: "cap_1",
+      sourceVersion: "ver_1:sha_1",
+      lastMessage: {
+        messageId: "ver_1",
+        createdAt: "2026-10-18T02:00:00+08:00",
+      },
+      updatedAt: "2026-10-18T02:00:00.000Z",
+    });
   });
 });

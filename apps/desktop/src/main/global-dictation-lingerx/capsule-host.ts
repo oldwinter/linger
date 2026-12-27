@@ -277,6 +277,7 @@ export class ElectronDictationCapsuleView implements GlobalDictationCapsuleView 
       this.#window = null;
       this.#visible = false;
       this.#ready = false;
+      this.#pendingPayload = null;
       if (!win.isDestroyed()) {
         try {
           win.destroy();
@@ -291,6 +292,7 @@ export class ElectronDictationCapsuleView implements GlobalDictationCapsuleView 
         this.#window = null;
         this.#visible = false;
         this.#ready = false;
+        this.#pendingPayload = null;
       }
     };
 

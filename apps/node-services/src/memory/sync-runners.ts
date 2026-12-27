@@ -10,8 +10,7 @@ import { assertDateString, localTimeZone } from "./date.js";
 import {
   ensureDir,
   markMemoryChanged,
-  quarantineCorruptFile,
-  readJsonFile,
+  readRecoverableJsonFile,
   writeAtomicJsonFile,
 } from "./fs-utils.js";
 import { runValidatedMemoryModelUpdate } from "./llm.js";
@@ -370,9 +369,7 @@ export async function runWeeklyCli(
     const subjectOptions = { ...weekOptions, memorySubjectKey };
     const collection =
       action === "run" || action === "collect"
-        ? await readJsonFile<WeeklyCollection>(
-            await collectWeeklyCommand(subjectOptions, memorySubjectKey),
-          )
+        ? await collectWeeklyCommand(subjectOptions, memorySubjectKey)
         : await ensureWeeklyCollection(subjectOptions, memorySubjectKey);
     // Missing upstream reports are pending work, not evidence of an empty week.
     const dailyPaths = new Set(
@@ -567,11 +564,27 @@ async function collectSessionlyCommand(
 async function collectWeeklyCommand(
   options: CliOptions & { weekStart: string },
   memorySubjectKey: string,
-): Promise<string> {
+): Promise<WeeklyCollection> {
   const collection = await collectWeekly(options, memorySubjectKey);
   const collectionPath = weeklyCollectionPath(options, memorySubjectKey);
   await writeAtomicJsonFile(collectionPath, collection);
-  return collectionPath;
+  return collection;
+}
+
+function allowedWeeklyEvidencePaths(
+  memorySubjectKey: string,
+  weekStart: string,
+): Set<string> {
+  const allowed = new Set<string>();
+  for (let offset = 0; offset < 7; offset += 1) {
+    allowed.add(
+      `${memorySubjectKey}/timeline/daily/${addDays(weekStart, offset)}.md`,
+    );
+  }
+  allowed.add(
+    `${memorySubjectKey}/timeline/weekly/${addDays(weekStart, -7)}.md`,
+  );
+  return allowed;
 }
 
 function isValidWeeklyCollection(
@@ -579,24 +592,35 @@ function isValidWeeklyCollection(
   memorySubjectKey: string,
   weekStart: string,
 ): value is WeeklyCollection {
-  return (
-    isRecord(value) &&
-    value.schemaVersion === 1 &&
-    value.weekStart === weekStart &&
-    typeof value.weekEnd === "string" &&
-    typeof value.timeZone === "string" &&
-    typeof value.generatedAt === "string" &&
-    isRecord(value.source) &&
-    typeof value.source.memoryRoot === "string" &&
-    value.memorySubjectKey === memorySubjectKey &&
-    Array.isArray(value.existingMemoryFiles) &&
-    value.existingMemoryFiles.every(
-      (entry) =>
-        isRecord(entry) &&
-        typeof entry.path === "string" &&
-        typeof entry.content === "string",
-    )
-  );
+  if (
+    !isRecord(value) ||
+    value.schemaVersion !== 1 ||
+    value.weekStart !== weekStart ||
+    value.weekEnd !== addDays(weekStart, 6) ||
+    typeof value.timeZone !== "string" ||
+    typeof value.generatedAt !== "string" ||
+    !isRecord(value.source) ||
+    typeof value.source.memoryRoot !== "string" ||
+    value.memorySubjectKey !== memorySubjectKey ||
+    !Array.isArray(value.existingMemoryFiles)
+  ) {
+    return false;
+  }
+  const allowedPaths = allowedWeeklyEvidencePaths(memorySubjectKey, weekStart);
+  const seenPaths = new Set<string>();
+  for (const entry of value.existingMemoryFiles) {
+    if (
+      !isRecord(entry) ||
+      typeof entry.path !== "string" ||
+      typeof entry.content !== "string" ||
+      !allowedPaths.has(entry.path) ||
+      seenPaths.has(entry.path)
+    ) {
+      return false;
+    }
+    seenPaths.add(entry.path);
+  }
+  return true;
 }
 
 async function ensureWeeklyCollection(
@@ -604,37 +628,26 @@ async function ensureWeeklyCollection(
   memorySubjectKey: string,
 ): Promise<WeeklyCollection> {
   const collectionPath = weeklyCollectionPath(options, memorySubjectKey);
-  let raw: unknown;
-  let corruptReason: "invalid_json" | "invalid_schema" | undefined;
-  try {
-    raw = await readJsonFile<unknown>(collectionPath);
-    if (isValidWeeklyCollection(raw, memorySubjectKey, options.weekStart)) {
-      return raw;
-    }
-    corruptReason = "invalid_schema";
-  } catch (error) {
-    if (isNodeError(error, "ENOENT")) {
-      await collectWeeklyCommand(options, memorySubjectKey);
-      return readJsonFile<WeeklyCollection>(collectionPath);
-    }
-    if (error instanceof SyntaxError) {
-      corruptReason = "invalid_json";
-    } else {
-      throw error;
-    }
+  const result = await readRecoverableJsonFile(collectionPath, (raw) =>
+    isValidWeeklyCollection(raw, memorySubjectKey, options.weekStart)
+      ? raw
+      : undefined,
+  );
+  if (result.status === "valid") {
+    return result.value;
   }
-  const quarantinedPath = await quarantineCorruptFile(collectionPath);
-  memoryLogger().log("warn", "memory.weekly_collection_corrupt", {
-    memory_subject_key: memorySubjectKey,
-    week_start: options.weekStart,
-    reason: corruptReason,
-    quarantined: quarantinedPath !== undefined,
-    ...(quarantinedPath
-      ? { quarantine_file: path.basename(quarantinedPath) }
-      : {}),
-  });
-  await collectWeeklyCommand(options, memorySubjectKey);
-  return readJsonFile<WeeklyCollection>(collectionPath);
+  if (result.status === "corrupt") {
+    memoryLogger().log("warn", "memory.weekly_collection_corrupt", {
+      memory_subject_key: memorySubjectKey,
+      week_start: options.weekStart,
+      reason: result.reason,
+      quarantined: result.quarantinedPath !== undefined,
+      ...(result.quarantinedPath
+        ? { quarantine_file: path.basename(result.quarantinedPath) }
+        : {}),
+    });
+  }
+  return collectWeeklyCommand(options, memorySubjectKey);
 }
 
 async function toSessionlyCollections(
