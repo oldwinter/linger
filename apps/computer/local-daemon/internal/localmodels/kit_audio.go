@@ -4,10 +4,15 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
 
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
@@ -196,13 +201,91 @@ func (t *TtsLibrary) refreshRemote(ctx context.Context, selector string) wire.Lo
 	return snapshot
 }
 
+// sidecarStartGate is a zero-value-safe mutual exclusion lock whose
+// LockContext method unblocks promptly when the caller context cancels.
+type sidecarStartGate struct {
+	mu   sync.Mutex
+	held bool
+	done chan struct{}
+}
+
+func (g *sidecarStartGate) Lock() {
+	_ = g.LockContext(context.Background())
+}
+
+func (g *sidecarStartGate) LockContext(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		g.mu.Lock()
+		if !g.held {
+			if err := ctx.Err(); err != nil {
+				g.mu.Unlock()
+				return err
+			}
+			g.held = true
+			g.done = make(chan struct{})
+			g.mu.Unlock()
+			return nil
+		}
+		waitCh := g.done
+		g.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-waitCh:
+		}
+	}
+}
+
+func (g *sidecarStartGate) lockWithDeadline(ctx context.Context, deadline time.Time) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if !deadline.IsZero() {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, deadline)
+		defer cancel()
+	}
+	return g.LockContext(ctx)
+}
+
+func (g *sidecarStartGate) Unlock() {
+	g.mu.Lock()
+	if !g.held {
+		g.mu.Unlock()
+		panic("localmodels: unlock of unlocked sidecarStartGate")
+	}
+	close(g.done)
+	g.held = false
+	g.done = nil
+	g.mu.Unlock()
+}
+
 // A downstream PCM callback can also return a network error. Only retry a
 // failed upstream dial, never a request that has already delivered samples.
 type audioDialFailure struct{ error }
 
 func (e *audioDialFailure) Unwrap() error { return e.error }
 
-func isRetryableSidecarDialError(ctx context.Context, err error) bool {
+type bodyReadTracker struct {
+	io.ReadCloser
+	read *atomic.Bool
+}
+
+func (b *bodyReadTracker) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if n > 0 {
+		b.read.Store(true)
+	}
+	return n, err
+}
+
+func isRetryableSidecarDialError(ctx context.Context, err error, requestDispatched bool) bool {
 	if err == nil {
 		return false
 	}
@@ -212,13 +295,19 @@ func isRetryableSidecarDialError(ctx context.Context, err error) bool {
 	if errors.Is(err, context.Canceled) {
 		return false
 	}
-	if errors.Is(err, context.DeadlineExceeded) {
-		// Caller context is still active, so DeadlineExceeded came from a
-		// per-attempt dial or request timeout before any response arrived.
+	var op *net.OpError
+	if errors.As(err, &op) && op.Op == "dial" {
 		return true
 	}
-	var op *net.OpError
-	return errors.As(err, &op) && op.Op == "dial"
+	if requestDispatched {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		// Caller context is still active and no connection or request write
+		// started, so DeadlineExceeded came from a per-attempt dial timeout.
+		return true
+	}
+	return false
 }
 
 func (c *KitClient) postAudio(ctx context.Context, path, media string, data []byte, stream bool, asrFinal *bool) (*http.Response, error) {
@@ -238,6 +327,33 @@ func (c *KitClient) postAudio(ctx context.Context, path, media string, data []by
 		}
 		req.Header.Set("X-Linger-ASR-Final", phase)
 	}
+	var requestDispatched atomic.Bool
+	trace := &httptrace.ClientTrace{
+		GotConn: func(info httptrace.GotConnInfo) {
+			if !info.Reused {
+				requestDispatched.Store(true)
+			}
+		},
+		WroteHeaderField: func(string, []string) {
+			requestDispatched.Store(true)
+		},
+		WroteHeaders: func() {
+			requestDispatched.Store(true)
+		},
+		WroteRequest: func(httptrace.WroteRequestInfo) {
+			requestDispatched.Store(true)
+		},
+		GotFirstResponseByte: func() {
+			requestDispatched.Store(true)
+		},
+	}
+	req = req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
+	if len(data) > 0 {
+		req.Body = &bodyReadTracker{ReadCloser: req.Body, read: &requestDispatched}
+		req.GetBody = func() (io.ReadCloser, error) {
+			return &bodyReadTracker{ReadCloser: io.NopCloser(bytes.NewReader(data)), read: &requestDispatched}, nil
+		}
+	}
 	client := *c.http
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	if stream {
@@ -250,7 +366,7 @@ func (c *KitClient) postAudio(ctx context.Context, path, media string, data []by
 		kind = "audio"
 	}
 	resp, err := doObserved(&client, req, "media", kind)
-	if isRetryableSidecarDialError(ctx, err) {
+	if isRetryableSidecarDialError(ctx, err, requestDispatched.Load()) {
 		return nil, &audioDialFailure{err}
 	}
 	return resp, err

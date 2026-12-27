@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -484,54 +485,62 @@ func TestSidecarRetrySkipsCancelledContext(t *testing.T) {
 	// (a) Caller context canceled -> never retry even on transient dial/timeout errors.
 	canceledCtx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if isRetryableSidecarDialError(canceledCtx, dialErr) {
+	if isRetryableSidecarDialError(canceledCtx, dialErr, false) {
 		t.Fatal("canceled caller ctx must not retry dial errors")
 	}
-	if isRetryableSidecarDialError(canceledCtx, context.DeadlineExceeded) {
+	if isRetryableSidecarDialError(canceledCtx, context.DeadlineExceeded, false) {
 		t.Fatal("canceled caller ctx must not retry DeadlineExceeded")
 	}
-	if isRetryableSidecarDialError(canceledCtx, context.Canceled) {
+	if isRetryableSidecarDialError(canceledCtx, context.Canceled, false) {
 		t.Fatal("canceled caller ctx must not retry context.Canceled")
 	}
 
 	// (b) Caller context deadline exceeded -> never retry.
 	expiredCtx, expireCancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
 	defer expireCancel()
-	if isRetryableSidecarDialError(expiredCtx, dialErr) {
+	if isRetryableSidecarDialError(expiredCtx, dialErr, false) {
 		t.Fatal("expired caller ctx must not retry dial errors")
 	}
-	if isRetryableSidecarDialError(expiredCtx, context.DeadlineExceeded) {
+	if isRetryableSidecarDialError(expiredCtx, context.DeadlineExceeded, false) {
 		t.Fatal("expired caller ctx must not retry DeadlineExceeded")
 	}
 
-	// (c) Caller context still active + per-attempt dial timeout -> retryable.
-	if !isRetryableSidecarDialError(activeCtx, context.DeadlineExceeded) {
-		t.Fatal("active caller ctx + per-attempt context.DeadlineExceeded must remain retryable")
+	// (c) Caller context still active + pre-send dial timeout or dial error -> retryable.
+	if !isRetryableSidecarDialError(activeCtx, context.DeadlineExceeded, false) {
+		t.Fatal("active caller ctx + pre-send context.DeadlineExceeded must remain retryable")
 	}
-	if !isRetryableSidecarDialError(activeCtx, fmt.Errorf("dial attempt timed out: %w", context.DeadlineExceeded)) {
-		t.Fatal("active caller ctx + wrapped DeadlineExceeded must remain retryable")
+	if !isRetryableSidecarDialError(activeCtx, fmt.Errorf("dial attempt timed out: %w", context.DeadlineExceeded), false) {
+		t.Fatal("active caller ctx + pre-send wrapped DeadlineExceeded must remain retryable")
 	}
-	if !isRetryableSidecarDialError(activeCtx, urlTimeoutErr) {
-		t.Fatal("active caller ctx + url.Error wrapping DeadlineExceeded must remain retryable")
+	if !isRetryableSidecarDialError(activeCtx, urlTimeoutErr, false) {
+		t.Fatal("active caller ctx + pre-send url.Error wrapping DeadlineExceeded must remain retryable")
 	}
-	if !isRetryableSidecarDialError(activeCtx, dialErr) {
+	if !isRetryableSidecarDialError(activeCtx, dialErr, false) {
 		t.Fatal("active caller ctx + transient dial error should remain retryable")
 	}
 
+	// (d) Once request headers/body have been written/sent, header timeouts must NEVER replay.
+	if isRetryableSidecarDialError(activeCtx, context.DeadlineExceeded, true) {
+		t.Fatal("post-send context.DeadlineExceeded must not replay")
+	}
+	if isRetryableSidecarDialError(activeCtx, urlTimeoutErr, true) {
+		t.Fatal("post-send url.Error wrapping DeadlineExceeded must not replay")
+	}
+
 	// Explicit cancellation errors remain non-retryable.
-	if isRetryableSidecarDialError(activeCtx, context.Canceled) {
+	if isRetryableSidecarDialError(activeCtx, context.Canceled, false) {
 		t.Fatal("context.Canceled must not be retryable")
 	}
-	if isRetryableSidecarDialError(activeCtx, fmt.Errorf("wrapped: %w", context.Canceled)) {
+	if isRetryableSidecarDialError(activeCtx, fmt.Errorf("wrapped: %w", context.Canceled), false) {
 		t.Fatal("wrapped context.Canceled must not be retryable")
 	}
-	if isRetryableSidecarDialError(activeCtx, &net.OpError{Op: "dial", Net: "tcp", Err: context.Canceled}) {
+	if isRetryableSidecarDialError(activeCtx, &net.OpError{Op: "dial", Net: "tcp", Err: context.Canceled}, false) {
 		t.Fatal("dial error wrapping context.Canceled must not be retryable")
 	}
-	if isRetryableSidecarDialError(activeCtx, &net.OpError{Op: "read", Net: "tcp", Err: errors.New("connection reset")}) {
+	if isRetryableSidecarDialError(activeCtx, &net.OpError{Op: "read", Net: "tcp", Err: errors.New("connection reset")}, false) {
 		t.Fatal("non-dial net.OpError must not be retryable")
 	}
-	if isRetryableSidecarDialError(activeCtx, errors.New("non-network error")) {
+	if isRetryableSidecarDialError(activeCtx, errors.New("non-network error"), false) {
 		t.Fatal("non-network error must not be retryable")
 	}
 }
@@ -821,4 +830,744 @@ func TestExternalGatewayProxyLiveClientUpstreamCancelAndTimeoutReturn502And504(t
 			}
 		})
 	}
+}
+
+func writeTestSidecarKeyFile(t *testing.T) string {
+	t.Helper()
+	keyFile, err := os.CreateTemp(t.TempDir(), "sidecar-*.key")
+	if err != nil {
+		t.Fatalf("create temp key: %v", err)
+	}
+	if _, err := keyFile.WriteString("test-sidecar-token"); err != nil {
+		_ = keyFile.Close()
+		t.Fatalf("write temp key: %v", err)
+	}
+	if err := keyFile.Close(); err != nil {
+		t.Fatalf("close temp key: %v", err)
+	}
+	return keyFile.Name()
+}
+
+type switchableAudioSidecar struct {
+	initialURL string
+	restartURL string
+	keyFile    string
+	restarts   atomic.Int32
+	calls      atomic.Int32
+}
+
+func (s *switchableAudioSidecar) waitForActiveLoad(ctx context.Context) error {
+	return ctx.Err()
+}
+
+func (s *switchableAudioSidecar) ensureSidecar(ctx context.Context, forceRestart bool) (string, string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", "", err
+	}
+	s.calls.Add(1)
+	if forceRestart {
+		s.restarts.Add(1)
+		return s.restartURL, s.keyFile, nil
+	}
+	return s.initialURL, s.keyFile, nil
+}
+
+func TestKitAudioHeaderTimeoutNeverReplaysASRAndTTS(t *testing.T) {
+	keyFile := writeTestSidecarKeyFile(t)
+
+	cases := []struct {
+		name           string
+		path           string
+		useClientTimer bool
+		run            func(ctx context.Context, tr audioTransport, sidecar audioSidecar) error
+	}{
+		{
+			name: "asr_response_header_timeout",
+			path: kitASR,
+			run: func(ctx context.Context, tr audioTransport, sidecar audioSidecar) error {
+				s := &SpeechLibrary{}
+				_, err := runAudio(ctx, tr, nil, sidecar, func(c *KitClient) (SpeechTranscribeResult, error) {
+					return s.postKitTranscription(ctx, c, []byte("RIFF-asr-audio"), SpeechTranscribeRequest{ModelID: "whisper"})
+				})
+				return err
+			},
+		},
+		{
+			name:           "asr_client_timeout_awaiting_headers",
+			path:           kitASR,
+			useClientTimer: true,
+			run: func(ctx context.Context, tr audioTransport, sidecar audioSidecar) error {
+				s := &SpeechLibrary{}
+				_, err := runAudio(ctx, tr, nil, sidecar, func(c *KitClient) (SpeechTranscribeResult, error) {
+					return s.postKitTranscription(ctx, c, []byte("RIFF-asr-audio"), SpeechTranscribeRequest{ModelID: "whisper"})
+				})
+				return err
+			},
+		},
+		{
+			name: "tts_response_header_timeout",
+			path: kitTTS,
+			run: func(ctx context.Context, tr audioTransport, sidecar audioSidecar) error {
+				_, err := runAudio(ctx, tr, nil, sidecar, func(c *KitClient) (TtsSynthesizeResult, error) {
+					return c.postSynthesis(ctx, TtsSynthesizeRequest{Input: "hello world"})
+				})
+				return err
+			},
+		},
+		{
+			name:           "tts_client_timeout_awaiting_headers",
+			path:           kitTTS,
+			useClientTimer: true,
+			run: func(ctx context.Context, tr audioTransport, sidecar audioSidecar) error {
+				_, err := runAudio(ctx, tr, nil, sidecar, func(c *KitClient) (TtsSynthesizeResult, error) {
+					return c.postSynthesis(ctx, TtsSynthesizeRequest{Input: "hello world"})
+				})
+				return err
+			},
+		},
+		{
+			name: "tts_stream_response_header_timeout",
+			path: kitTTS,
+			run: func(ctx context.Context, tr audioTransport, sidecar audioSidecar) error {
+				_, err := runAudio(ctx, tr, nil, sidecar, func(c *KitClient) (TtsStreamResult, error) {
+					return c.postSynthesisStream(ctx, TtsSynthesizeRequest{Input: "hello stream"}, func(TtsStreamMeta, []byte) error {
+						return nil
+					})
+				})
+				return err
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var receivedPosts atomic.Int32
+			var receivedBytes atomic.Int64
+			release := make(chan struct{})
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != tc.path {
+					http.NotFound(w, r)
+					return
+				}
+				body, _ := io.ReadAll(r.Body)
+				receivedBytes.Add(int64(len(body)))
+				receivedPosts.Add(1)
+				select {
+				case <-r.Context().Done():
+				case <-release:
+				}
+			}))
+			defer func() {
+				close(release)
+				srv.Close()
+			}()
+
+			transport := &http.Transport{
+				Proxy:             nil,
+				DisableKeepAlives: true,
+			}
+			client := &http.Client{Transport: transport}
+			if tc.useClientTimer {
+				client.Timeout = 60 * time.Millisecond
+			} else {
+				transport.ResponseHeaderTimeout = 60 * time.Millisecond
+				client.Timeout = 5 * time.Second
+			}
+
+			sidecar := &stubAudioSidecar{baseURL: srv.URL, keyFile: keyFile}
+			tr := newAudioTransport(nil, nil, nil, client, transcriptionFailure)
+
+			err := tc.run(t.Context(), tr, sidecar)
+			if err == nil {
+				t.Fatal("expected header timeout error, got nil")
+			}
+			if got := receivedBytes.Load(); got == 0 {
+				t.Fatal("expected sidecar to receive full POST body before header timeout")
+			}
+			if got := receivedPosts.Load(); got != 1 {
+				t.Fatalf("sidecar received %d POSTs, want exactly 1 (0 replays)", got)
+			}
+			if got := sidecar.restarts.Load(); got != 0 {
+				t.Fatalf("sidecar restarts=%d, want 0 after request was written", got)
+			}
+		})
+	}
+	t.Run("keepalive_reused_conn_header_timeout_never_replays", func(t *testing.T) {
+		var posts atomic.Int32
+		release := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.ReadAll(r.Body)
+			if posts.Add(1) == 1 {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"text":"warmup","model":"whisper","requested_device":"cpu"}`)
+				return
+			}
+			select {
+			case <-r.Context().Done():
+			case <-release:
+			}
+		}))
+		defer func() {
+			close(release)
+			srv.Close()
+		}()
+
+		transport := &http.Transport{
+			Proxy:                 nil,
+			DisableKeepAlives:     false,
+			ResponseHeaderTimeout: 60 * time.Millisecond,
+		}
+		defer transport.CloseIdleConnections()
+		client := &http.Client{Transport: transport, Timeout: 5 * time.Second}
+		sidecar := &stubAudioSidecar{baseURL: srv.URL, keyFile: keyFile}
+		tr := newAudioTransport(nil, nil, nil, client, transcriptionFailure)
+		speech := &SpeechLibrary{}
+
+		// Warm up an idle keep-alive connection.
+		res, err := runAudio(t.Context(), tr, nil, sidecar, func(c *KitClient) (SpeechTranscribeResult, error) {
+			return speech.postKitTranscription(t.Context(), c, []byte("RIFF"), SpeechTranscribeRequest{ModelID: "whisper"})
+		})
+		if err != nil || res.Text != "warmup" {
+			t.Fatalf("warmup request failed: res=%+v err=%v", res, err)
+		}
+
+		// Second request reuses the keep-alive connection and hits ResponseHeaderTimeout.
+		_, err = runAudio(t.Context(), tr, nil, sidecar, func(c *KitClient) (SpeechTranscribeResult, error) {
+			return speech.postKitTranscription(t.Context(), c, []byte("RIFF"), SpeechTranscribeRequest{ModelID: "whisper"})
+		})
+		if err == nil {
+			t.Fatal("expected header timeout error on second request, got nil")
+		}
+		if got := posts.Load(); got != 2 {
+			t.Fatalf("total POSTs=%d, want 2 (1 warmup + 1 timed-out, 0 replays)", got)
+		}
+		if got := sidecar.restarts.Load(); got != 0 {
+			t.Fatalf("restarts=%d, want 0", got)
+		}
+	})
+}
+
+func closedLoopbackURL(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen loopback: %v", err)
+	}
+	addr := ln.Addr().String()
+	if err := ln.Close(); err != nil {
+		t.Fatalf("close loopback listener: %v", err)
+	}
+	return "http://" + addr
+}
+
+func TestKitAudioDialRefusedRetriesLiveAndAbortsCanceled(t *testing.T) {
+	keyFile := writeTestSidecarKeyFile(t)
+
+	t.Run("live_ctx_econnrefused_retries_once_and_succeeds", func(t *testing.T) {
+		var asrPosts atomic.Int32
+		var ttsPosts atomic.Int32
+		liveSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.ReadAll(r.Body)
+			switch r.URL.Path {
+			case kitASR:
+				asrPosts.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"text":"hello","model":"whisper","requested_device":"cpu"}`)
+			case kitTTS:
+				ttsPosts.Add(1)
+				w.Header().Set("Content-Type", "audio/wav")
+				_, _ = w.Write([]byte("RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x80>\x00\x00\x00}\x00\x00\x02\x00\x10\x00data\x00\x00\x00\x00"))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer liveSrv.Close()
+
+		deadURL := closedLoopbackURL(t)
+		client := &http.Client{
+			Timeout:   2 * time.Second,
+			Transport: &http.Transport{Proxy: nil, DisableKeepAlives: true},
+		}
+
+		asrSidecar := &switchableAudioSidecar{initialURL: deadURL, restartURL: liveSrv.URL, keyFile: keyFile}
+		asrTr := newAudioTransport(nil, nil, nil, client, transcriptionFailure)
+		speech := &SpeechLibrary{}
+		asrRes, err := runAudio(t.Context(), asrTr, nil, asrSidecar, func(c *KitClient) (SpeechTranscribeResult, error) {
+			return speech.postKitTranscription(t.Context(), c, []byte("RIFF"), SpeechTranscribeRequest{ModelID: "whisper"})
+		})
+		if err != nil {
+			t.Fatalf("ASR retry after ECONNREFUSED failed: %v", err)
+		}
+		if asrRes.Text != "hello" || asrSidecar.restarts.Load() != 1 || asrPosts.Load() != 1 {
+			t.Fatalf("ASR result=%+v restarts=%d posts=%d, want text=hello restarts=1 posts=1", asrRes, asrSidecar.restarts.Load(), asrPosts.Load())
+		}
+
+		ttsSidecar := &switchableAudioSidecar{initialURL: deadURL, restartURL: liveSrv.URL, keyFile: keyFile}
+		ttsTr := newAudioTransport(nil, nil, nil, client, synthesisFailure)
+		ttsRes, err := runAudio(t.Context(), ttsTr, nil, ttsSidecar, func(c *KitClient) (TtsSynthesizeResult, error) {
+			return c.postSynthesis(t.Context(), TtsSynthesizeRequest{Input: "hello"})
+		})
+		if err != nil {
+			t.Fatalf("TTS retry after ECONNREFUSED failed: %v", err)
+		}
+		if ttsRes.AudioWavBase64 == "" || ttsSidecar.restarts.Load() != 1 || ttsPosts.Load() != 1 {
+			t.Fatalf("TTS restarts=%d posts=%d, want restarts=1 posts=1", ttsSidecar.restarts.Load(), ttsPosts.Load())
+		}
+	})
+
+	t.Run("canceled_ctx_econnrefused_aborts_immediately_without_retry", func(t *testing.T) {
+		deadURL := closedLoopbackURL(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		var dialAttempts atomic.Int32
+		baseDialer := &net.Dialer{Timeout: time.Second}
+		transport := &http.Transport{
+			Proxy:             nil,
+			DisableKeepAlives: true,
+			DialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
+				dialAttempts.Add(1)
+				conn, err := baseDialer.DialContext(dctx, network, addr)
+				if err != nil {
+					cancel()
+				}
+				return conn, err
+			},
+		}
+		client := &http.Client{Timeout: 2 * time.Second, Transport: transport}
+		sidecar := &switchableAudioSidecar{initialURL: deadURL, restartURL: deadURL, keyFile: keyFile}
+		tr := newAudioTransport(nil, nil, nil, client, transcriptionFailure)
+
+		start := time.Now()
+		_, err := runAudio(ctx, tr, nil, sidecar, func(c *KitClient) (string, error) {
+			resp, postErr := c.postAudio(ctx, kitASR, "application/octet-stream", []byte("RIFF"), false, nil)
+			if postErr != nil {
+				return "", postErr
+			}
+			_ = resp.Body.Close()
+			return "ok", nil
+		})
+		elapsed := time.Since(start)
+		if err == nil {
+			t.Fatal("expected error on ECONNREFUSED with canceled ctx")
+		}
+		if elapsed >= 200*time.Millisecond {
+			t.Fatalf("expected immediate abort on canceled dial, took %v", elapsed)
+		}
+		if got := sidecar.restarts.Load(); got != 0 {
+			t.Fatalf("restarts=%d, want 0 on canceled ctx", got)
+		}
+		if got := dialAttempts.Load(); got != 1 {
+			t.Fatalf("dialAttempts=%d, want 1", got)
+		}
+	})
+
+	t.Run("live_ctx_pre_write_dial_timeout_retries_once", func(t *testing.T) {
+		var posts atomic.Int32
+		liveSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.ReadAll(r.Body)
+			posts.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"text":"recovered","model":"whisper","requested_device":"cpu"}`)
+		}))
+		defer liveSrv.Close()
+
+		var dialAttempts atomic.Int32
+		baseDialer := &net.Dialer{Timeout: time.Second}
+		transport := &http.Transport{
+			Proxy:             nil,
+			DisableKeepAlives: true,
+			DialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
+				if dialAttempts.Add(1) == 1 {
+					<-dctx.Done()
+					return nil, dctx.Err()
+				}
+				return baseDialer.DialContext(dctx, network, addr)
+			},
+		}
+		client := &http.Client{Timeout: 50 * time.Millisecond, Transport: transport}
+		sidecar := &switchableAudioSidecar{initialURL: liveSrv.URL, restartURL: liveSrv.URL, keyFile: keyFile}
+		tr := newAudioTransport(nil, nil, nil, client, transcriptionFailure)
+		speech := &SpeechLibrary{}
+
+		res, err := runAudio(t.Context(), tr, nil, sidecar, func(c *KitClient) (SpeechTranscribeResult, error) {
+			return speech.postKitTranscription(t.Context(), c, []byte("RIFF"), SpeechTranscribeRequest{ModelID: "whisper"})
+		})
+		if err != nil {
+			t.Fatalf("expected live dial timeout before write to retry cleanly, got: %v", err)
+		}
+		if res.Text != "recovered" || sidecar.restarts.Load() != 1 || posts.Load() != 1 {
+			t.Fatalf("result=%+v restarts=%d posts=%d, want recovered/1/1", res, sidecar.restarts.Load(), posts.Load())
+		}
+	})
+}
+
+func TestKitAudioStartGateCancelsPromptly(t *testing.T) {
+	keyFile := writeTestSidecarKeyFile(t)
+
+	t.Run("speech_transcribe_cancels_promptly_while_configure_holds_start_gate", func(t *testing.T) {
+		configEntered := make(chan struct{})
+		releaseConfig := make(chan struct{})
+		var configEnteredOnce sync.Once
+		var releaseOnce sync.Once
+		release := func() { releaseOnce.Do(func() { close(releaseConfig) }) }
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v1/speech/config":
+				configEnteredOnce.Do(func() { close(configEntered) })
+				select {
+				case <-time.After(650 * time.Millisecond):
+				case <-releaseConfig:
+				case <-r.Context().Done():
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"state":"standby","requested_device":"cpu"}`)
+			default:
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"state":"standby"}`)
+			}
+		}))
+		defer func() {
+			release()
+			srv.Close()
+		}()
+
+		dir := t.TempDir()
+		lib := NewSpeech(SpeechOptions{
+			Tool:       &Tool{BaseDirectory: dir, StateDirectory: dir},
+			HTTPClient: &http.Client{Transport: &http.Transport{Proxy: nil, DisableKeepAlives: true}},
+		})
+		defer lib.Close()
+		lib.mu.Lock()
+		lib.sidecarBaseURL = srv.URL
+		lib.sidecarKeyFile = keyFile
+		lib.mu.Unlock()
+
+		configDone := make(chan struct{})
+		go func() {
+			defer close(configDone)
+			_, _ = lib.Act(t.Context(), SpeechAction{Name: SpeechActionConfigure, Language: "en"}, time.Now().Add(5*time.Second))
+		}()
+
+		select {
+		case <-configEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for speech configure to acquire start gate")
+		}
+
+		ctx2, cancel2 := context.WithCancel(t.Context())
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := lib.Transcribe(ctx2, SpeechTranscribeRequest{
+				AudioWavBase64: base64.StdEncoding.EncodeToString([]byte("RIFF")),
+			})
+			errCh <- err
+		}()
+
+		// Give goroutine 2 time to enter startMu.LockContext while configure holds the gate.
+		time.Sleep(25 * time.Millisecond)
+
+		cancelAt := time.Now()
+		cancel2()
+
+		var err error
+		select {
+		case err = <-errCh:
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("SpeechLibrary.Transcribe stalled behind startMu during configuration")
+		}
+		latency := time.Since(cancelAt)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Transcribe err=%v, want context.Canceled", err)
+		}
+		if latency >= 100*time.Millisecond {
+			t.Fatalf("expected SpeechLibrary.Transcribe cancel latency < 100ms, got %v", latency)
+		}
+		t.Logf("SpeechLibrary.Transcribe start-gate cancel latency: %v", latency)
+
+		// Configure is still holding the gate until released; verify clean completion.
+		select {
+		case <-configDone:
+			t.Fatal("configure completed unexpectedly early before cancellation check")
+		default:
+		}
+		release()
+		select {
+		case <-configDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for speech configure to finish")
+		}
+	})
+
+	t.Run("tts_synthesize_cancels_promptly_while_configure_holds_start_gate", func(t *testing.T) {
+		configEntered := make(chan struct{})
+		releaseConfig := make(chan struct{})
+		var configEnteredOnce sync.Once
+		var releaseOnce sync.Once
+		release := func() { releaseOnce.Do(func() { close(releaseConfig) }) }
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v1/tts/config":
+				configEnteredOnce.Do(func() { close(configEntered) })
+				select {
+				case <-time.After(650 * time.Millisecond):
+				case <-releaseConfig:
+				case <-r.Context().Done():
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"state":"standby","requested_device":"cpu"}`)
+			default:
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"state":"standby"}`)
+			}
+		}))
+		defer func() {
+			release()
+			srv.Close()
+		}()
+
+		dir := t.TempDir()
+		lib := NewTts(TtsOptions{
+			Tool:       &Tool{BaseDirectory: dir, StateDirectory: dir},
+			HTTPClient: &http.Client{Transport: &http.Transport{Proxy: nil, DisableKeepAlives: true}},
+		})
+		defer lib.Close()
+		lib.mu.Lock()
+		lib.sidecarBaseURL = srv.URL
+		lib.sidecarKeyFile = keyFile
+		lib.mu.Unlock()
+
+		configDone := make(chan struct{})
+		go func() {
+			defer close(configDone)
+			_, _ = lib.Act(t.Context(), TtsAction{Name: TtsActionConfigure, Voice: "vivian"}, time.Now().Add(5*time.Second))
+		}()
+
+		select {
+		case <-configEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for TTS configure to acquire start gate")
+		}
+
+		ctx2, cancel2 := context.WithCancel(t.Context())
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := lib.Synthesize(ctx2, TtsSynthesizeRequest{Input: "hello"})
+			errCh <- err
+		}()
+
+		ctx3, cancel3 := context.WithCancel(t.Context())
+		streamErrCh := make(chan error, 1)
+		go func() {
+			_, err := lib.SynthesizeStream(ctx3, TtsSynthesizeRequest{Input: "hello"}, func(TtsStreamMeta, []byte) error {
+				return nil
+			})
+			streamErrCh <- err
+		}()
+
+		time.Sleep(25 * time.Millisecond)
+
+		cancelAt := time.Now()
+		cancel2()
+		cancel3()
+
+		for label, ch := range map[string]chan error{"Synthesize": errCh, "SynthesizeStream": streamErrCh} {
+			var err error
+			select {
+			case err = <-ch:
+			case <-time.After(500 * time.Millisecond):
+				t.Fatalf("TtsLibrary.%s stalled behind startMu during configuration", label)
+			}
+			latency := time.Since(cancelAt)
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("TtsLibrary.%s err=%v, want context.Canceled", label, err)
+			}
+			if latency >= 100*time.Millisecond {
+				t.Fatalf("expected TtsLibrary.%s cancel latency < 100ms, got %v", label, latency)
+			}
+			t.Logf("TtsLibrary.%s start-gate cancel latency: %v", label, latency)
+		}
+
+		select {
+		case <-configDone:
+			t.Fatal("TTS configure completed unexpectedly early before cancellation check")
+		default:
+		}
+		release()
+		select {
+		case <-configDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for TTS configure to finish")
+		}
+	})
+
+	t.Run("zero_value_structs_and_start_gate_mutual_exclusion", func(t *testing.T) {
+		var speech SpeechLibrary
+		var tts TtsLibrary
+		if err := speech.startMu.LockContext(t.Context()); err != nil {
+			t.Fatalf("zero-value SpeechLibrary LockContext: %v", err)
+		}
+		canceledCtx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if err := speech.startMu.LockContext(canceledCtx); !errors.Is(err, context.Canceled) {
+			t.Fatalf("zero-value SpeechLibrary canceled LockContext=%v, want context.Canceled", err)
+		}
+		speech.startMu.Unlock()
+
+		var active atomic.Int32
+		var maxActive atomic.Int32
+		var counter int
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for range 25 {
+					tts.startMu.Lock()
+					cur := active.Add(1)
+					for {
+						prev := maxActive.Load()
+						if cur <= prev || maxActive.CompareAndSwap(prev, cur) {
+							break
+						}
+					}
+					counter++
+					active.Add(-1)
+					tts.startMu.Unlock()
+				}
+			}()
+		}
+		wg.Wait()
+		if maxActive.Load() != 1 || counter != 200 {
+			t.Fatalf("mutual exclusion violated: maxActive=%d counter=%d, want 1 and 200", maxActive.Load(), counter)
+		}
+	})
+}
+
+func TestTtsStreamMidErrorBodyCancelReturnsContextCanceled(t *testing.T) {
+	t.Run("blocking_504_body_cancel_returns_context_canceled_and_closes_once", func(t *testing.T) {
+		body := &blockingTestBody{
+			enteredCh: make(chan struct{}),
+			closedCh:  make(chan struct{}),
+		}
+		client := &KitClient{
+			origin: "http://127.0.0.1:18080",
+			token:  "test-token",
+			http: &http.Client{
+				Transport: abortRoundTripFunc(func(_ *http.Request) (*http.Response, error) {
+					return &http.Response{
+						StatusCode: http.StatusGatewayTimeout,
+						Header:     make(http.Header),
+						Body:       body,
+					}, nil
+				}),
+			},
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := client.postSynthesisStream(ctx, TtsSynthesizeRequest{Input: "hello"}, func(TtsStreamMeta, []byte) error {
+				return nil
+			})
+			errCh <- err
+		}()
+
+		select {
+		case <-body.enteredCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for postSynthesisStream to enter 504 error-body read")
+		}
+
+		cancelAt := time.Now()
+		cancel()
+
+		var err error
+		select {
+		case err = <-errCh:
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("postSynthesisStream did not unblock when canceled mid-504-body")
+		}
+		latency := time.Since(cancelAt)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err=%v, want context.Canceled", err)
+		}
+		var ttsErr *TtsSynthesizeError
+		if errors.As(err, &ttsErr) {
+			t.Fatalf("expected non-retryable context.Canceled, got TtsSynthesizeError %+v", ttsErr)
+		}
+		if latency >= 100*time.Millisecond {
+			t.Fatalf("expected unblock latency < 100ms, got %v", latency)
+		}
+		if got := body.closeCount.Load(); got != 1 {
+			t.Fatalf("body.Close() count=%d, want 1", got)
+		}
+	})
+
+	t.Run("real_http_504_stalled_error_body_returns_context_canceled", func(t *testing.T) {
+		headersFlushed := make(chan struct{})
+		release := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusGatewayTimeout)
+			_, _ = io.WriteString(w, `{"error":{"code":"GATEWAY_TIMEOUT","message":"partial`)
+			if flusher, ok := w.(http.Flusher); ok {
+				flusher.Flush()
+			}
+			close(headersFlushed)
+			select {
+			case <-r.Context().Done():
+			case <-release:
+			}
+		}))
+		defer func() {
+			close(release)
+			srv.Close()
+		}()
+
+		client := &KitClient{
+			origin: srv.URL,
+			token:  "test-token",
+			http: &http.Client{
+				Transport: &http.Transport{Proxy: nil, DisableKeepAlives: true},
+			},
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := client.postSynthesisStream(ctx, TtsSynthesizeRequest{Input: "hello"}, func(TtsStreamMeta, []byte) error {
+				return nil
+			})
+			errCh <- err
+		}()
+
+		select {
+		case <-headersFlushed:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for server to flush 504 headers")
+		}
+		time.Sleep(15 * time.Millisecond)
+
+		cancelAt := time.Now()
+		cancel()
+
+		var err error
+		select {
+		case err = <-errCh:
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("postSynthesisStream did not unblock on real HTTP 504 mid-body cancel")
+		}
+		latency := time.Since(cancelAt)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err=%v, want context.Canceled", err)
+		}
+		var ttsErr *TtsSynthesizeError
+		if errors.As(err, &ttsErr) {
+			t.Fatalf("expected non-retryable context.Canceled, got TtsSynthesizeError %+v", ttsErr)
+		}
+		if latency >= 200*time.Millisecond {
+			t.Fatalf("expected unblock latency < 200ms, got %v", latency)
+		}
+	})
 }

@@ -206,7 +206,7 @@ type TtsLibrary struct {
 	stop             context.CancelFunc
 
 	refreshMu sync.Mutex
-	startMu   sync.Mutex
+	startMu   sidecarStartGate
 	probeMu   sync.Mutex
 	wg        sync.WaitGroup
 	publisher sidecarProgressPublisher[wire.LocalTtsSnapshot]
@@ -840,12 +840,16 @@ func (t *TtsLibrary) Act(ctx context.Context, action TtsAction, deadline time.Ti
 		return t.loadTtsModel(ctx, action, deadline)
 	}
 	if action.Name == TtsActionUnload {
-		t.startMu.Lock()
+		if err := t.startMu.lockWithDeadline(ctx, deadline); err != nil {
+			return nil, false
+		}
 		defer t.startMu.Unlock()
 		return t.unloadWhileHoldingStartMu(ctx, deadline)
 	}
 	if action.Name == TtsActionConfigure {
-		t.startMu.Lock()
+		if err := t.startMu.lockWithDeadline(ctx, deadline); err != nil {
+			return nil, false
+		}
 		defer t.startMu.Unlock()
 		if t.requestExpired(ctx, deadline) {
 			return nil, false
@@ -981,7 +985,9 @@ func (t *TtsLibrary) requestExpired(ctx context.Context, deadline time.Time) boo
 // confirms the previous model unloaded before starting the new load so
 // switching across engines cannot leave duplicate sidecars.
 func (t *TtsLibrary) loadTtsModel(ctx context.Context, action TtsAction, deadline time.Time) (*wire.LocalTtsActionRefusal, bool) {
-	t.startMu.Lock()
+	if err := t.startMu.lockWithDeadline(ctx, deadline); err != nil {
+		return nil, false
+	}
 	defer t.startMu.Unlock()
 	if t.requestExpired(ctx, deadline) {
 		return nil, false
@@ -1463,7 +1469,9 @@ func (t *TtsLibrary) ensureSidecar(ctx context.Context, forceRestart bool) (base
 		if err := t.waitForActiveLoad(ctx); err != nil {
 			return "", "", err
 		}
-		t.startMu.Lock()
+		if err := t.startMu.LockContext(ctx); err != nil {
+			return "", "", err
+		}
 		t.mu.Lock()
 		active := t.activeLoad
 		t.mu.Unlock()
@@ -1513,6 +1521,9 @@ func (t *TtsLibrary) ensureSidecar(ctx context.Context, forceRestart bool) (base
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return "", "", err
+	}
 	if tool == nil {
 		return "", "", &TtsSynthesizeError{
 			Code:    CodeToolNotInstalled,
@@ -1531,6 +1542,9 @@ func (t *TtsLibrary) ensureSidecar(ctx context.Context, forceRestart bool) (base
 	args := []string{"-P", "-s", "-m", "localmodels", "tts", "start", "--base-dir", tool.BaseDirectory, "--standby", "--json"}
 	stdout, stderr, runErr := t.runToolWith(startCtx, tool, args)
 	if runErr != nil {
+		if ctx.Err() != nil {
+			return "", "", ctx.Err()
+		}
 		if detail, unsupported := t.checkTtsUnsupported(startCtx); unsupported {
 			return "", "", &TtsSynthesizeError{
 				Code:    CodeTtsUnsupported,
@@ -1703,7 +1717,9 @@ func (t *TtsLibrary) ShutdownSidecar(ctx context.Context) error {
 	if tool == nil {
 		return errors.New("localmodels tool is not installed")
 	}
-	t.startMu.Lock()
+	if err := t.startMu.LockContext(ctx); err != nil {
+		return err
+	}
 	defer t.startMu.Unlock()
 	if !t.stopSupersededLoad(ctx, time.Time{}) {
 		return ctx.Err()
@@ -2008,6 +2024,9 @@ func (c *KitClient) postSynthesis(ctx context.Context, req TtsSynthesizeRequest)
 	defer func() { _ = resp.Body.Close() }()
 	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxTtsAudioBytes+1))
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return TtsSynthesizeResult{}, ctxErr
+		}
 		return TtsSynthesizeResult{}, &TtsSynthesizeError{
 			Code:      "SYNTHESIZE_READ_FAILED",
 			Message:   err.Error(),
@@ -2015,6 +2034,9 @@ func (c *KitClient) postSynthesis(ctx context.Context, req TtsSynthesizeRequest)
 		}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return TtsSynthesizeResult{}, ctxErr
+		}
 		code := fmt.Sprintf("SIDECAR_HTTP_%d", resp.StatusCode)
 		message := clip(strings.TrimSpace(string(respBytes)), 1000)
 		var errDoc struct {
@@ -2186,7 +2208,13 @@ func (c *KitClient) postSynthesisStream(ctx context.Context, req TtsSynthesizeRe
 	defer stopBodyClose()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if err := ctx.Err(); err != nil {
+			return TtsStreamResult{}, err
+		}
 		errBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 16*1024))
+		if err := ctx.Err(); err != nil {
+			return TtsStreamResult{}, err
+		}
 		code := fmt.Sprintf("SIDECAR_HTTP_%d", resp.StatusCode)
 		if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusNotImplemented {
 			code = "LOCAL_TTS_STREAM_UNSUPPORTED"
