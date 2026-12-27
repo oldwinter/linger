@@ -442,10 +442,16 @@ describe("DesktopUpdatesSettings", () => {
     expect(dialogError).not.toHaveTextContent(
       "Hardcoded English active ops error should not shadow zh-CN.",
     );
-    expect(
-      screen.queryByTestId("desktop-updates-rollback-feedback"),
-    ).toBeNull();
+    const cardFeedback = screen.getByTestId(
+      "desktop-updates-rollback-feedback",
+    );
+    expect(cardFeedback).not.toBeVisible();
+    expect(cardFeedback).not.toHaveAttribute("role", "alert");
+    expect(cardFeedback).toHaveTextContent(
+      zhCN.desktopUpdatesSettings.rollbackReasonActiveOps,
+    );
     expect(screen.getAllByRole("alert")).toHaveLength(1);
+    expect(document.querySelectorAll('[role="alert"]')).toHaveLength(1);
   });
 
   it("deduplicates same-tick double-clicks on rollback confirmation, keeps a single alert while dialog is open, and survives [null] history items", async () => {
@@ -530,17 +536,23 @@ describe("DesktopUpdatesSettings", () => {
         "desktop-updates-rollback-dialog-error",
       ),
     ).toBeVisible();
-    expect(
-      screen.queryByTestId("desktop-updates-rollback-feedback"),
-    ).toBeNull();
+    const cardFeedbackWhileOpen = screen.getByTestId(
+      "desktop-updates-rollback-feedback",
+    );
+    expect(cardFeedbackWhileOpen).not.toBeVisible();
+    expect(cardFeedbackWhileOpen).not.toHaveAttribute("role", "alert");
     expect(screen.getAllByRole("alert")).toHaveLength(1);
+    expect(document.querySelectorAll('[role="alert"]')).toHaveLength(1);
 
-    // Closing the dialog preserves a single card-level alert.
+    // Closing the dialog preserves a single visible card-level alert.
     fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-    expect(
-      screen.getByTestId("desktop-updates-rollback-feedback"),
-    ).toHaveAttribute("role", "alert");
+    const cardFeedbackAfterClose = screen.getByTestId(
+      "desktop-updates-rollback-feedback",
+    );
+    expect(cardFeedbackAfterClose).toBeVisible();
+    expect(cardFeedbackAfterClose).toHaveAttribute("role", "alert");
     expect(screen.getAllByRole("alert")).toHaveLength(1);
+    expect(document.querySelectorAll('[role="alert"]')).toHaveLength(1);
   });
 });

@@ -426,6 +426,9 @@ export function DesktopUpdateTimeMachinePanel({
     typeof updateApi.rollbackToPreviousVersion === "function",
   );
   const isConfirmDialogOpen = Boolean(confirmOpen && targetVersion);
+  const suppressCardAlert = Boolean(
+    isConfirmDialogOpen && feedback?.tone === "danger",
+  );
   // Desktop can also infer upgradedFrom from a local pointer or a viewed changelog.
   const from =
     typeof report.upgradedFrom === "string"
@@ -585,15 +588,25 @@ export function DesktopUpdateTimeMachinePanel({
           </div>
         ) : null}
 
-        {feedback && !(isConfirmDialogOpen && feedback.tone === "danger") ? (
+        {feedback ? (
           <p
+            aria-hidden={suppressCardAlert || undefined}
             className={
-              feedback.tone === "success"
-                ? "mt-3 text-xs text-(--app-status-success-text)"
-                : "mt-3 text-xs text-(--app-status-danger-text)"
+              suppressCardAlert
+                ? "hidden"
+                : feedback.tone === "success"
+                  ? "mt-3 text-xs text-(--app-status-success-text)"
+                  : "mt-3 text-xs text-(--app-status-danger-text)"
             }
             data-testid="desktop-updates-rollback-feedback"
-            role={feedback.tone === "danger" ? "alert" : "status"}
+            hidden={suppressCardAlert}
+            role={
+              suppressCardAlert
+                ? undefined
+                : feedback.tone === "danger"
+                  ? "alert"
+                  : "status"
+            }
           >
             {feedback.text}
           </p>
