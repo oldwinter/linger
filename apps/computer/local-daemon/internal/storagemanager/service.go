@@ -77,12 +77,16 @@ type Service struct {
 
 	cleanupMu sync.Mutex
 
-	awMu            sync.Mutex
-	migrateMu       sync.Mutex
-	historyPolicyMu sync.Mutex
-	dropWatcher     *WorkspaceDropWatcher
+	awMu               sync.Mutex
+	migrateMu          sync.Mutex
+	historyPolicyMu    sync.Mutex
+	autoHygieneMu      sync.Mutex
+	autoHygieneCurrent *autoHygieneRun
+	dropWatcher        *WorkspaceDropWatcher
 
 	// Unexported test hooks for deterministic fault/race injection.
+	autoHygieneStartDelay          time.Duration
+	autoHygieneInterval            time.Duration
 	onBeforePublishMigrationFile   func(dstRoot *os.Root, cand string) error
 	onMigrationChunkCopied         func(chunkBytes int64) error
 	disableHardlinkPublish         bool
