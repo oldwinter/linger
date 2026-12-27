@@ -6,6 +6,8 @@ import {
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
 import {
+  useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type KeyboardEvent,
@@ -22,6 +24,13 @@ import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 import { isImeComposition } from "@/lib/ime";
 
+import {
+  ApprovalExpandGuardBar,
+  ApprovalShortcutKbd,
+  useOptionalApprovalUxCard,
+} from "./approval-ux-lingerx/approval-ux-card-context";
+import { approvalUxMessages } from "./approval-ux-lingerx/approval-ux.messages";
+import type { ApprovalShortcutAction } from "./approval-ux-lingerx/approval-ux-store";
 import { cardsMessages } from "./cards.messages";
 import { cliActionCardsMessages } from "./cli-action-confirmation.messages";
 
@@ -45,6 +54,20 @@ export function CardRow({
   title: ReactNode;
   trailing?: ReactNode;
 }) {
+  const approvalUx = useOptionalApprovalUxCard();
+  const toggleRef = useRef(onToggle);
+  useLayoutEffect(() => {
+    toggleRef.current = onToggle;
+  });
+  useEffect(() => {
+    if (!approvalUx || !toggleRef.current) return;
+    approvalUx.reportExpanded({
+      open,
+      triggerExpand: () => {
+        if (!open) toggleRef.current?.();
+      },
+    });
+  }, [approvalUx, open]);
   const body = (
     <>
       <span className="flex size-10 shrink-0 items-center justify-center [&>svg]:size-6 [&>img]:size-7 text-app-ink">
@@ -168,6 +191,7 @@ function DenyReasonControl({
   composing,
   denyLabel,
   denyRisk,
+  denyShortcutKey,
   disabled,
   draft,
   hasDraft,
@@ -184,6 +208,7 @@ function DenyReasonControl({
   composing: boolean;
   denyLabel: string;
   denyRisk?: VoiceRisk;
+  denyShortcutKey?: string;
   disabled: boolean;
   draft: string;
   hasDraft: boolean;
@@ -224,6 +249,9 @@ function DenyReasonControl({
             type="button"
           >
             {denyLabel}
+            {denyShortcutKey ? (
+              <ApprovalShortcutKbd keys={[denyShortcutKey]} tone="secondary" />
+            ) : null}
           </button>
         </div>
         <div
@@ -294,6 +322,99 @@ function DenyReasonControl({
   );
 }
 
+function useGuardedDecisionShortcutRegistration({
+  approvalUx,
+  approveDisabled,
+  composing,
+  deny,
+  disabled,
+  hasRemember,
+  isArmed,
+  rememberLabel,
+  requireSecondConfirm,
+  triggerApprove,
+  triggerRemember,
+}: {
+  approvalUx: ReturnType<typeof useOptionalApprovalUxCard>;
+  approveDisabled: boolean;
+  composing: boolean;
+  deny: () => void;
+  disabled: boolean;
+  hasRemember: boolean;
+  isArmed: boolean;
+  rememberLabel?: string;
+  requireSecondConfirm: boolean;
+  triggerApprove: () => void;
+  triggerRemember: () => void;
+}) {
+  const latestHandlersRef = useRef({
+    deny,
+    triggerApprove,
+    triggerRemember,
+  });
+  useLayoutEffect(() => {
+    latestHandlersRef.current = {
+      deny,
+      triggerApprove,
+      triggerRemember,
+    };
+  });
+
+  useEffect(() => {
+    if (!approvalUx) return;
+    approvalUx.reportSecondConfirmOpen(isArmed);
+  }, [approvalUx, isArmed]);
+
+  useEffect(() => {
+    if (!approvalUx) return;
+    approvalUx.reportDenyReasonComposing(composing);
+  }, [approvalUx, composing]);
+
+  useEffect(() => {
+    if (!approvalUx) return;
+    if (isArmed || composing) {
+      approvalUx.registerActions([]);
+      return;
+    }
+    const actions: ApprovalShortcutAction[] = [
+      {
+        disabled: approveDisabled,
+        id: "approve",
+        invoke: () => latestHandlersRef.current.triggerApprove(),
+        kind: "approve",
+        opensSecondConfirm: requireSecondConfirm,
+      },
+    ];
+    if (hasRemember && rememberLabel) {
+      actions.push({
+        disabled: approveDisabled,
+        id: "remember",
+        invoke: () => latestHandlersRef.current.triggerRemember(),
+        kind: "approve_remember",
+      });
+    }
+    actions.push({
+      disabled,
+      id: "deny",
+      invoke: () => latestHandlersRef.current.deny(),
+      kind: "deny",
+    });
+    approvalUx.registerActions(actions);
+    return () => {
+      approvalUx.registerActions([]);
+    };
+  }, [
+    approvalUx,
+    approveDisabled,
+    composing,
+    disabled,
+    hasRemember,
+    isArmed,
+    rememberLabel,
+    requireSecondConfirm,
+  ]);
+}
+
 /**
  * Approve, or the soft deny beside it. When `allowDenyReason` is enabled, the
  * pencil next to deny turns it into a reason field in place (approve shrinks
@@ -342,6 +463,7 @@ export function DecisionActions({
   secondConfirmRisk?: VoiceRisk;
 }) {
   const t = useT();
+  const approvalUx = useOptionalApprovalUxCard();
   const approveLabel = approveText ?? t(cardsMessages.approve);
   const denyLabel = denyText ?? t(cardsMessages.deny);
   const [composing, setComposing] = useState(false);
@@ -352,6 +474,13 @@ export function DecisionActions({
   const approveButtonRef = useRef<HTMLButtonElement>(null);
   const cancelArmRef = useRef<HTMLButtonElement>(null);
   const hasDraft = draft.trim() !== "";
+  const approveBlocked = Boolean(approvalUx?.approveBlocked);
+  const approveDisabled = disabled || approveBlocked;
+  const approveGuardTitle = approvalUx?.cooldownActive
+    ? t(approvalUxMessages.cooldownGuardedHint)
+    : approvalUx?.requiresExpandBeforeApprove
+      ? t(approvalUxMessages.expandToReviewHint)
+      : undefined;
   const isArmed = armed && requireSecondConfirm && !disabled && !composing;
   const toggleLabel = t(
     composing
@@ -418,6 +547,30 @@ export function DecisionActions({
   const canComposeReason = allowDenyReason || reasonRequired;
   const hasRemember = Boolean(rememberLabel && onApproveRemember);
   const stacked = hasRemember && !composing;
+  const denyShortcutKey = hasRemember ? "3" : "2";
+
+  const triggerApprove = () => {
+    if (approveDisabled) return;
+    if (requireSecondConfirm) armSecondConfirm();
+    else onApprove();
+  };
+  const triggerRemember = () => {
+    if (approveDisabled) return;
+    onApproveRemember?.();
+  };
+  useGuardedDecisionShortcutRegistration({
+    approvalUx,
+    approveDisabled,
+    composing,
+    deny,
+    disabled,
+    hasRemember,
+    isArmed,
+    rememberLabel,
+    requireSecondConfirm,
+    triggerApprove,
+    triggerRemember,
+  });
 
   if (isArmed) {
     return (
@@ -444,93 +597,116 @@ export function DecisionActions({
   }
 
   return (
-    <div
-      aria-label={t(cardsMessages.approvalActions)}
-      className={cn(
-        "card-actions w-full gap-2",
-        stacked
-          ? "flex flex-col"
-          : "grid transition-[grid-template-columns] duration-[var(--app-emphasized-duration)] ease-[var(--app-out-quint)] motion-reduce:transition-none",
-        !stacked &&
-          (composing
-            ? "grid-cols-[0fr_1fr]"
-            : "grid-cols-[auto_auto] justify-start"),
-      )}
-      role="group"
-    >
-      {hasRemember && composing ? (
-        <span aria-hidden="true" />
-      ) : (
-        <button
-          aria-label={approveLabel}
-          className={buttonClassName({
-            className: "group/tip w-full",
-            size: composing ? "icon" : "large",
-            tone: approveTone,
-          })}
-          data-approve-tone={approveTone}
-          data-voice-risk={approveRisk}
-          disabled={disabled}
-          onClick={() => {
-            if (requireSecondConfirm) armSecondConfirm();
-            else onApprove();
-          }}
-          ref={approveButtonRef}
-          type="button"
-        >
-          {composing ? (
-            <>
-              <Icon icon={Tick02Icon} size={14} />
-              <HoverTip align="start">{approveLabel}</HoverTip>
-            </>
-          ) : (
-            approveLabel
-          )}
-        </button>
-      )}
-      {hasRemember && !composing ? (
-        <Button
-          aria-label={rememberLabel}
-          className="w-full"
-          data-voice-risk="never"
-          disabled={disabled}
-          onClick={onApproveRemember}
-          size="large"
-          tone="secondary"
-        >
-          {rememberLabel}
-        </Button>
-      ) : null}
-      {!canComposeReason ? (
-        <Button
-          className="w-full"
-          data-voice-risk={denyRisk}
-          disabled={disabled}
-          onClick={() => onDeny()}
-          size="large"
-          tone="subtle"
-        >
-          {denyLabel}
-        </Button>
-      ) : (
-        <DenyReasonControl
-          composing={composing}
-          denyLabel={denyLabel}
-          denyRisk={denyRisk}
-          disabled={disabled}
-          draft={draft}
-          hasDraft={hasDraft}
-          inputRef={inputRef}
-          onDeny={deny}
-          onDraftChange={setDraft}
-          onKeyDown={onReasonKeyDown}
-          onToggleComposing={() => setComposingAndFocus(!composing)}
-          reasonRequired={reasonRequired}
-          stacked={stacked}
-          toggleLabel={toggleLabel}
-          toggleRef={toggleRef}
-        />
-      )}
+    <div className="w-full">
+      {!composing ? <ApprovalExpandGuardBar /> : null}
+      <div
+        aria-label={t(cardsMessages.approvalActions)}
+        className={cn(
+          "card-actions w-full gap-2",
+          stacked
+            ? "flex flex-col"
+            : "grid transition-[grid-template-columns] duration-[var(--app-emphasized-duration)] ease-[var(--app-out-quint)] motion-reduce:transition-none",
+          !stacked &&
+            (composing
+              ? "grid-cols-[0fr_1fr]"
+              : "grid-cols-[auto_auto] justify-start"),
+        )}
+        role="group"
+      >
+        {hasRemember && composing ? (
+          <span aria-hidden="true" />
+        ) : (
+          <button
+            aria-label={approveLabel}
+            className={buttonClassName({
+              className: "group/tip w-full",
+              size: composing ? "icon" : "large",
+              tone: approveTone,
+            })}
+            data-approval-cooldown={
+              approvalUx?.cooldownActive ? "active" : undefined
+            }
+            data-approval-expand-guard={
+              approvalUx?.requiresExpandBeforeApprove ? "active" : undefined
+            }
+            data-approve-tone={approveTone}
+            data-voice-risk={approveRisk}
+            disabled={approveDisabled}
+            onClick={triggerApprove}
+            ref={approveButtonRef}
+            title={approveGuardTitle}
+            type="button"
+          >
+            {composing ? (
+              <>
+                <Icon icon={Tick02Icon} size={14} />
+                <HoverTip align="start">{approveLabel}</HoverTip>
+              </>
+            ) : (
+              <>
+                {approveLabel}
+                <ApprovalShortcutKbd
+                  keys={["1", t(approvalUxMessages.keyboardShortcutEnter)]}
+                  tone="primary"
+                />
+              </>
+            )}
+          </button>
+        )}
+        {hasRemember && !composing ? (
+          <Button
+            aria-label={rememberLabel}
+            className="w-full"
+            data-approval-cooldown={
+              approvalUx?.cooldownActive ? "active" : undefined
+            }
+            data-approval-expand-guard={
+              approvalUx?.requiresExpandBeforeApprove ? "active" : undefined
+            }
+            data-voice-risk="never"
+            disabled={approveDisabled}
+            onClick={triggerRemember}
+            size="large"
+            title={approveGuardTitle}
+            tone="secondary"
+          >
+            {rememberLabel}
+            <ApprovalShortcutKbd keys={["2"]} tone="secondary" />
+          </Button>
+        ) : null}
+        {!canComposeReason ? (
+          <Button
+            className="w-full"
+            data-voice-risk={denyRisk}
+            disabled={disabled}
+            onClick={() => onDeny()}
+            size="large"
+            tone="subtle"
+          >
+            {denyLabel}
+            <ApprovalShortcutKbd keys={[denyShortcutKey]} tone="secondary" />
+          </Button>
+        ) : (
+          <DenyReasonControl
+            composing={composing}
+            denyLabel={denyLabel}
+            denyRisk={denyRisk}
+            denyShortcutKey={denyShortcutKey}
+            disabled={disabled}
+            draft={draft}
+            hasDraft={hasDraft}
+            inputRef={inputRef}
+            onDeny={deny}
+            onDraftChange={setDraft}
+            onKeyDown={onReasonKeyDown}
+            onToggleComposing={() => setComposingAndFocus(!composing)}
+            reasonRequired={reasonRequired}
+            stacked={stacked}
+            toggleLabel={toggleLabel}
+            toggleRef={toggleRef}
+          />
+        )}
+      </div>
     </div>
   );
 }

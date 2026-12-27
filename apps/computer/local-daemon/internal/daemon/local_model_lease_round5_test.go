@@ -197,6 +197,7 @@ func (m *round5UnloadableLocalModels) PiModelContextWindow(string) int          
 func (m *round5UnloadableLocalModels) PiModelEffectiveContextWindow(string) int { return 0 }
 
 func TestEmptySelectorAfterLastModelUnloadEnsuresAndHoldsLeaseOrFailsClosed(t *testing.T) {
+	t.Parallel()
 	t.Run("empty selector after last model unloaded waits, ensures default local model, and holds active lease", func(t *testing.T) {
 		invoker := newFakeModelInvoker()
 		d, stream := modelInvokeFixture(t, invoker)
@@ -351,6 +352,7 @@ func (b *piDefaultStubBackend) UnloadModel(context.Context, string) error {
 }
 
 func TestPiDefaultSelectorHoldsActiveLeaseAndBlocksConcurrentIdleUnload(t *testing.T) {
+	t.Parallel()
 	backend := &piDefaultStubBackend{loaded: true}
 	lib := localmodels.New(localmodels.Options{
 		ActionTimeout: 2 * time.Second,
@@ -450,6 +452,7 @@ func TestPiDefaultSelectorHoldsActiveLeaseAndBlocksConcurrentIdleUnload(t *testi
 }
 
 func TestPiDefaultSessionCompactHoldsSingleLeaseWithoutDoubleLeaseDeadlock(t *testing.T) {
+	t.Parallel()
 	backend := &piDefaultStubBackend{loaded: true}
 	lib := localmodels.New(localmodels.Options{
 		ActionTimeout: 2 * time.Second,

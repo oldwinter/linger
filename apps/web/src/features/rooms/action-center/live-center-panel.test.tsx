@@ -10,6 +10,7 @@ import { MemoryRouter, Route, Routes, useLocation } from "react-router";
 import { describe, expect, it, vi } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import { InterfaceContext } from "@/features/rooms/interface-mode/workspace-context";
 import type {
   TeamHubRoomListItem,
   TeamHubWorkItem,
@@ -1254,6 +1255,101 @@ describe("LiveCenterPanel", () => {
     expect(screen.getAllByTestId("live-center-empty-state")).toHaveLength(1);
     expect(screen.queryByTestId("action-home-section")).toBeNull();
     expect(screen.queryByText(/All clear for today/i)).toBeNull();
+  });
+
+  it("shows 3 focused tabs and omits LivePanelsDock in Everyday Mode while preserving 5 tabs in Engineering Mode (S1-19)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const ownerActor = runtime.seed.identity.actors[0]!;
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/work-items", () => ({
+        items: [],
+        page: { has_more: false },
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/inbox/needs-you", () => ({
+        counts: { needs_you: 0, snoozed: 0, waiting: 0 },
+        decisions: [],
+        generated_at: "2026-12-12T12:00:00Z",
+        herdr_terminals: [],
+        waiting_work_items: [],
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/agents", () => ({
+        items: [],
+        page: { has_more: false },
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/routines", () => ({
+        items: [],
+        page: { has_more: false },
+      }));
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    const view = render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <InterfaceContext
+              value={
+                { simple: true } as Parameters<
+                  typeof InterfaceContext.Provider
+                >[0]["value"]
+              }
+            >
+              <LiveCenterPanel
+                currentActorId={ownerActor.id}
+                failedRoomIds={[]}
+                mode="sidebar"
+                rooms={[]}
+                runningRoomIds={[]}
+                tenantId={tenantId}
+              />
+            </InterfaceContext>
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const everydayTabs = await screen.findAllByRole("tab");
+    expect(everydayTabs).toHaveLength(3);
+    expect(screen.getByTestId("live-center-tab-all")).toBeVisible();
+    expect(screen.getByTestId("live-center-tab-needs-you")).toBeVisible();
+    expect(screen.getByTestId("live-center-tab-live")).toBeVisible();
+    expect(screen.queryByTestId("live-center-tab-unreads")).toBeNull();
+    expect(screen.queryByTestId("live-center-tab-schedule")).toBeNull();
+    expect(screen.queryByTestId("live-center-live-panels-dock")).toBeNull();
+
+    view.rerender(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <InterfaceContext
+              value={
+                { simple: false } as Parameters<
+                  typeof InterfaceContext.Provider
+                >[0]["value"]
+              }
+            >
+              <LiveCenterPanel
+                currentActorId={ownerActor.id}
+                failedRoomIds={[]}
+                mode="sidebar"
+                rooms={[]}
+                runningRoomIds={[]}
+                tenantId={tenantId}
+              />
+            </InterfaceContext>
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findAllByRole("tab")).toHaveLength(5);
+    expect(screen.getByTestId("live-center-tab-unreads")).toBeVisible();
+    expect(screen.getByTestId("live-center-tab-schedule")).toBeVisible();
+    // LivePanelsDock remains hidden unless tear-off-pinned-cards experimental flag is enabled.
+    expect(screen.queryByTestId("live-center-live-panels-dock")).toBeNull();
   });
 
   it("preserves the desktop sidebar header safe-area slot when Handoff Brief is open and keeps overlay mode compact (#2437)", async () => {

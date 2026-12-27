@@ -1,6 +1,9 @@
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
+
 import { InferenceLedgerPanel } from "./inference-ledger-panel";
 import { MagpieCockpit } from "./magpie-cockpit";
 import { SiliconInspectorPanel } from "./silicon-inspector-panel";
@@ -121,6 +124,7 @@ function makeSnapshot(
 
 afterEach(() => {
   cleanup();
+  resetLanguageForTest();
 });
 
 describe("system-monitor chaos resilience (#593)", () => {
@@ -198,5 +202,23 @@ describe("system-monitor chaos resilience (#593)", () => {
     expect(
       screen.getByText(/No local models are currently loaded/i),
     ).toBeVisible();
+  });
+
+  it("localizes snake_case memory_bandwidth bottleneck alias in English and zh-CN", async () => {
+    const inference = makeInference();
+    const { rerender } = render(
+      <MagpieCockpit snapshot={makeSnapshot(inference, "memory_bandwidth")} />,
+    );
+    expect(screen.getByText("Memory BW Bound")).toBeVisible();
+    expect(screen.queryByText("memory_bandwidth")).toBeNull();
+
+    await setLanguage("zh-CN");
+    rerender(
+      <MagpieCockpit snapshot={makeSnapshot(inference, "memory_bandwidth")} />,
+    );
+    expect(
+      screen.getByText(zhCN.systemMonitor.bottleneckMemoryBwBound),
+    ).toBeVisible();
+    expect(screen.queryByText("memory_bandwidth")).toBeNull();
   });
 });

@@ -1,3 +1,5 @@
+import type { CSSProperties } from "react";
+
 /**
  * Shared Town Atelier layout and surface tokens for the right sidebar.
  *
@@ -39,8 +41,20 @@ export const AGENT_INFO_INTERACTIVE_CARD_CLASS =
  * Matches `bg-sidebar/50` composited over `bg-card` across Light, Town Dark,
  * and Pure Black themes without leaving a darker rectangular box over text.
  */
+const AGENT_INFO_SUBTAB_SURFACE =
+  "color-mix(in srgb, hsl(var(--town-sidebar)) 50%, hsl(var(--town-card)))";
+const AGENT_INFO_SUBTAB_SURFACE_90 = `color-mix(in oklab, ${AGENT_INFO_SUBTAB_SURFACE} 90%, transparent)`;
+
 export const AGENT_INFO_SUBTAB_FADE_LEFT_CLASS =
-  "absolute inset-y-0 left-0 z-10 flex w-7 items-center justify-start bg-gradient-to-r from-[color-mix(in_srgb,hsl(var(--town-sidebar))_50%,hsl(var(--town-card)))] via-[color-mix(in_srgb,hsl(var(--town-sidebar))_50%,hsl(var(--town-card)))]/90 to-transparent pl-0.5 text-muted-foreground transition-colors hover:text-foreground";
+  "absolute inset-y-0 left-0 z-10 flex w-7 items-center justify-start pl-0.5 text-muted-foreground transition-colors hover:text-foreground";
+
+export const AGENT_INFO_SUBTAB_FADE_LEFT_STYLE: CSSProperties = {
+  backgroundImage: `linear-gradient(to right, ${AGENT_INFO_SUBTAB_SURFACE}, ${AGENT_INFO_SUBTAB_SURFACE_90}, transparent)`,
+};
 
 export const AGENT_INFO_SUBTAB_FADE_RIGHT_CLASS =
-  "absolute inset-y-0 right-0 z-10 flex w-7 items-center justify-end bg-gradient-to-l from-[color-mix(in_srgb,hsl(var(--town-sidebar))_50%,hsl(var(--town-card)))] via-[color-mix(in_srgb,hsl(var(--town-sidebar))_50%,hsl(var(--town-card)))]/90 to-transparent pr-0.5 text-muted-foreground transition-colors hover:text-foreground";
+  "absolute inset-y-0 right-0 z-10 flex w-7 items-center justify-end pr-0.5 text-muted-foreground transition-colors hover:text-foreground";
+
+export const AGENT_INFO_SUBTAB_FADE_RIGHT_STYLE: CSSProperties = {
+  backgroundImage: `linear-gradient(to left, ${AGENT_INFO_SUBTAB_SURFACE}, ${AGENT_INFO_SUBTAB_SURFACE_90}, transparent)`,
+};

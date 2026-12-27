@@ -459,9 +459,7 @@ export function ActivityPopoverShell({
         className={cn(
           "fixed transition-opacity duration-150 motion-reduce:transition-none",
           backdropZ,
-          isAnchored
-            ? "bg-(--app-overlay) backdrop-blur-[1px]"
-            : "inset-0 bg-(--app-overlay) backdrop-blur-[2px]",
+          isAnchored ? "bg-(--app-overlay)" : "inset-0 bg-(--app-overlay)",
         )}
         data-popover-backdrop={geometry.layoutMode}
         data-testid="activity-popover-backdrop"
@@ -469,12 +467,17 @@ export function ActivityPopoverShell({
         style={
           isAnchored
             ? {
+                WebkitBackdropFilter: "blur(1px)",
+                backdropFilter: "blur(1px)",
                 bottom: 0,
                 left: geometry.sidebarRight,
                 right: 0,
                 top: geometry.topChromeHeight,
               }
-            : undefined
+            : {
+                WebkitBackdropFilter: "blur(2px)",
+                backdropFilter: "blur(2px)",
+              }
         }
       />
 
@@ -482,7 +485,7 @@ export function ActivityPopoverShell({
         aria-labelledby={titleId}
         aria-modal={isAnchored ? undefined : true}
         className={cn(
-          "fixed flex flex-col overflow-hidden border border-border/90 bg-popover text-foreground shadow-[var(--town-shadow-xl)] ring-1 ring-border/40 outline-none",
+          "fixed flex flex-col overflow-hidden border border-border/90 bg-popover text-foreground shadow-xl ring-1 ring-border/40 outline-none",
           panelZ,
           isAnchored && "rounded-2xl",
           geometry.layoutMode === "centered" &&

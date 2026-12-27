@@ -58,9 +58,10 @@ type StartConfig struct {
 
 // StartOptions supplies optional Go-side overrides for embedding or tests.
 type StartOptions struct {
-	CacheOpener    cache.Opener
-	CoalesceWindow time.Duration
-	PushHTTPClient *http.Client
+	CacheOpener          cache.Opener
+	CoalesceWindow       time.Duration
+	PushHTTPClient       *http.Client
+	TerminalPollInterval time.Duration
 }
 
 // ActionRequest is the JSON envelope passed to Runtime.Dispatch.

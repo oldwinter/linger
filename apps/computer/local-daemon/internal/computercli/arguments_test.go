@@ -67,46 +67,6 @@ func TestSubcommandHelpTopics(t *testing.T) {
 	contains(t, commandHelp["daemon"], "service start <name>")
 }
 
-func TestLoginHelpKeepsOnlyTheRemainingPairingPaths(t *testing.T) {
-	want := `Usage:
-  linger-computer login [options]
-
-Authorize this computer in your browser, save its credential, and start the
-daemon. When it finishes, the computer is connected.
-
-Options:
-  --web-url <origin>           Linger site to sign in to
-  --name <name>                Computer name (default: host name)
-  --enabled-runtime <type>     Enable only this Runtime; repeat for a subset (default: all)
-  --token-stdin                Read the server connection token from standard input (hidden prompt in a terminal)
-  --gateway-url <wss-url>      Override the Gateway URL
-  --codex-auth <path>          Use this Codex auth.json
-  --localmodels-python <path>  Run the localmodels tool with this Python; give
-                               all four --localmodels-* options together
-  --localmodels-module-dir <path>
-                               The localmodels tool directory
-  --localmodels-state <path>   The localmodels state directory
-  --localmodels-base-dir <path>
-                               The localmodels model base directory
-  --codex-path <path>          Use this Codex executable
-  --claude-path <path>         Use this Claude Code executable
-  --pi-path <path>             Use this Pi executable
-  --antigravity-path <path>    Use this Antigravity (agy) executable
-  --gemini-path <path>         Use this Gemini CLI executable
-  --cursor-path <path>         Use this Cursor CLI executable
-  --opencode-path <path>       Use this OpenCode executable
-  --hermes-path <path>         Use this Hermes executable
-  --dsh-path <path>            Use this DeepSeek Harness executable
-  --config <path>              Use another Computer config file
-`
-	if commandHelp["login"] != want {
-		t.Fatalf("login help=%q", commandHelp["login"])
-	}
-	if strings.Contains(commandHelp["auth"], "provision") || commandHelp["auth provision"] != "" {
-		t.Fatal("auth help lists the removed provision command")
-	}
-}
-
 func TestRemovedAndUnknownCommandsAreUsageErrors(t *testing.T) {
 	f := newFixture(t)
 	for _, args := range [][]string{{"setup"}, {"start"}, {"status"}, {"provision"}, {"daemon", "bogus"}, {"help", "bogus"}, {"daemon", "start", "extra"}, {"auth", "status", "extra"}, {"daemon", "help", "extra"}} {

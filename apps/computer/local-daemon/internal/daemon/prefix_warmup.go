@@ -57,12 +57,13 @@ type staticPrefixBundle struct {
 // RoomPrefixWarmupRequest holds the resolved Pi inputs for one detached
 // Layer-2 cold-Room ephemeral prefix warm-up turn.
 type RoomPrefixWarmupRequest struct {
-	Model        string
-	Effort       string
-	Engine       string
-	WorkingDir   string
-	SkillsDir    string
-	SystemPrompt string
+	Model         string
+	Effort        string
+	Engine        string
+	ContextWindow int
+	WorkingDir    string
+	SkillsDir     string
+	SystemPrompt  string
 }
 
 // PrefixWarmupRunner fetches deployment-level static system-prompt prefixes
@@ -87,8 +88,9 @@ type PrefixWarmupRunner struct {
 	DiskIdleWaitTimeout  time.Duration
 	WarmupMCPServers     func(ctx context.Context) (json.RawMessage, func(), error)
 	ProbeEffortMeta      func(ctx context.Context, target localmodels.PrefixWarmupTarget) localmodels.PolyStrataReasoningEffortMeta
-	RunWarmup            func(ctx context.Context, profile native.Profile, dir, instructionsFile, model, effort string, pin native.StrataPinSpec, mcpConfig json.RawMessage) error
+	RunWarmup            func(ctx context.Context, profile native.Profile, dir, instructionsFile, model, effort string, pin native.StrataPinSpec, mcpConfig json.RawMessage, opts ...native.PiPrefixWarmupOptions) error
 	RunRoomWarmup        func(ctx context.Context, profile native.Profile, opts native.PiPrefixWarmupOptions, instructionsFile, model, effort string, pin native.StrataPinSpec, mcpConfig json.RawMessage) (int, error)
+	RunOMLXRoomWarmup    func(ctx context.Context, profile native.Profile, dir, instructionsFile, model string, mcpConfig json.RawMessage, opts ...native.PiOMLXWarmupOptions) (int, error)
 }
 
 // Warmup fetches the deployment's static prefix bundle and runs one-shot
@@ -276,6 +278,12 @@ func (r *PrefixWarmupRunner) Warmup(ctx context.Context, target localmodels.Pref
 
 	// Warm the default effort into host RAM first so interactive default
 	// sessions get immediate KV prefix reuse before background SSD pins run.
+	warmupOpts := native.PiPrefixWarmupOptions{
+		ScratchDir:         workDir,
+		WorkDir:            workDir,
+		ContextWindow:      contextWindow,
+		DisableMicroPrefix: r.DisableMicroPrefix,
+	}
 	ramCtx, ramCancel := context.WithTimeout(ctx, timeout)
 	for _, item := range prepared {
 		pin := native.StrataPinSpec{
@@ -284,7 +292,7 @@ func (r *PrefixWarmupRunner) Warmup(ctx context.Context, target localmodels.Pref
 			Resident:    "ram",
 			Anchor:      bundle.Marker,
 		}
-		if err := run(ramCtx, profile, workDir, item.instructionsPath, target.PiModel, ramEffort, pin, mcpConfig); err != nil {
+		if err := run(ramCtx, profile, workDir, item.instructionsPath, target.PiModel, ramEffort, pin, mcpConfig, warmupOpts); err != nil {
 			ramCancel()
 			return false, err
 		}
@@ -346,7 +354,7 @@ func (r *PrefixWarmupRunner) Warmup(ctx context.Context, target localmodels.Pref
 					idleWaitCancel()
 				}
 				stepCtx, stepCancel := context.WithTimeout(baseStepCtx, timeout)
-				stepErr := run(stepCtx, profile, workDir, item.instructionsPath, target.PiModel, effort, pin, mcpConfig)
+				stepErr := run(stepCtx, profile, workDir, item.instructionsPath, target.PiModel, effort, pin, mcpConfig, warmupOpts)
 				stepCancel()
 				preemptedByLease := isPreempted != nil && isPreempted()
 				if releaseIdle != nil {
@@ -449,6 +457,44 @@ func (r *PrefixWarmupRunner) WarmupRoomPrefix(ctx context.Context, req RoomPrefi
 		WindowsGitBashPath:  activeGitBashPath,
 		LocalEngine:         req.Engine,
 	}
+	if native.IsOMLXLocalEngine(req.Engine) {
+		runOMLX := r.RunOMLXRoomWarmup
+		if runOMLX == nil {
+			runOMLX = native.WarmupPiOMLXPrefixWithResult
+		}
+		prompts := []string{""}
+		forkedGDN := localmodels.IsOMLXHybridGDNModel(req.Model)
+		if forkedGDN {
+			prompts = []string{"a", "b"}
+		}
+		warmedTokens := 0
+		for _, userPrompt := range prompts {
+			if err := ctx.Err(); err != nil {
+				return 0, err
+			}
+			entryProfile := profile
+			entryProfile.TaskID = "room-prefix-warmup"
+			omlxOpts := native.PiOMLXWarmupOptions{
+				ContextWindow:      req.ContextWindow,
+				DisableMicroPrefix: r.DisableMicroPrefix,
+				Effort:             req.Effort,
+				ScratchDir:         scratchDir,
+				SkillsDir:          req.SkillsDir,
+			}
+			if forkedGDN {
+				entryProfile.TaskID += ":" + userPrompt
+				omlxOpts.Prompt = userPrompt
+			}
+			tokens, err := runOMLX(ctx, entryProfile, req.WorkingDir, instructionsPath, req.Model, mcpConfig, omlxOpts)
+			if err != nil {
+				return 0, err
+			}
+			if tokens > warmedTokens {
+				warmedTokens = tokens
+			}
+		}
+		return warmedTokens, nil
+	}
 	pin := native.StrataPinSpec{
 		Name:                 "linger-room-ephemeral",
 		PrefillOnly:          true,
@@ -456,9 +502,11 @@ func (r *PrefixWarmupRunner) WarmupRoomPrefix(ctx context.Context, req RoomPrefi
 		RequireTransactional: true,
 	}
 	opts := native.PiPrefixWarmupOptions{
-		ScratchDir: scratchDir,
-		WorkDir:    req.WorkingDir,
-		SkillsDir:  req.SkillsDir,
+		ScratchDir:         scratchDir,
+		WorkDir:            req.WorkingDir,
+		SkillsDir:          req.SkillsDir,
+		ContextWindow:      req.ContextWindow,
+		DisableMicroPrefix: r.DisableMicroPrefix,
 	}
 	run := r.RunRoomWarmup
 	if run == nil {
@@ -484,7 +532,7 @@ func (d *Daemon) applyPinnedMinimalSkills(spec *provider.OperationSpec) {
 	}
 	effectiveModel := resolveEffectivePiModel(spec.Model, spec.DefaultModel)
 	pinned := d.pinnedMinimalSkills.Get(effectiveModel)
-	prefixBlock, extraBlock, matched := native.SplitPinnedPiMinimalSkills(spec.WorkingDirectory, pinned)
+	prefixBlock, extraBlock, matched := native.SplitPinnedPiMinimalSkills(spec.ContextWorkspaceDir(), pinned)
 	if !matched {
 		return
 	}
@@ -524,6 +572,7 @@ func (d *Daemon) reuseOrApplyPinnedMinimalSkills(
 		spec.DefaultModel == prepared.DefaultModel &&
 		spec.ContextWindow == prepared.ContextWindow &&
 		spec.WorkingDirectory == prepared.WorkingDirectory &&
+		spec.ContextWorkspaceDir() == prepared.ContextWorkspaceDir() &&
 		spec.SystemPrompt == prePinnedSystemPrompt &&
 		spec.StaticPrefixBytes == prePinnedStaticPrefixBytes {
 		spec.SystemPrompt = prepared.SystemPrompt

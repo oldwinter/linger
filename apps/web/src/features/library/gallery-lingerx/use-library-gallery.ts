@@ -84,6 +84,40 @@ export function galleryItemToKnownVersion(
 
 type GalleryData = InfiniteData<TeamHubLibraryGalleryPage>;
 
+function validGalleryItems(
+  items:
+    | readonly (TeamHubLibraryGalleryItem | null | undefined)[]
+    | null
+    | undefined,
+): TeamHubLibraryGalleryItem[] {
+  return Array.isArray(items)
+    ? items.filter(
+        (item): item is TeamHubLibraryGalleryItem =>
+          Boolean(item) &&
+          typeof item === "object" &&
+          typeof item.document_version_id === "string" &&
+          item.document_version_id.length > 0,
+      )
+    : [];
+}
+
+function validGalleryRooms(
+  rooms:
+    | readonly (TeamHubLibraryGalleryPage["rooms"][number] | null | undefined)[]
+    | null
+    | undefined,
+): TeamHubLibraryGalleryPage["rooms"] {
+  return Array.isArray(rooms)
+    ? rooms.filter(
+        (room): room is TeamHubLibraryGalleryPage["rooms"][number] =>
+          Boolean(room) &&
+          typeof room === "object" &&
+          typeof room.id === "string" &&
+          room.id.length > 0,
+      )
+    : [];
+}
+
 // Project pending hides/restores without replacing cached pages. A failed
 // request then reveals only its own version, even after another mutation or filter change.
 function withoutVersions(
@@ -92,16 +126,19 @@ function withoutVersions(
   hiddenCountDirection: 1 | -1 | 0 = 0,
 ): GalleryData {
   if (!versionIds.size) return data;
+  const rawPages = Array.isArray(data?.pages) ? data.pages : [];
   const removed = new Set<string>();
   const perRoom = new Map<string, number>();
-  const pages = data.pages.map((page) => {
-    const items = page.items.filter((item) => {
+  const pages = rawPages.map((page) => {
+    const items = validGalleryItems(page?.items).filter((item) => {
       const id = item.document_version_id;
       if (!versionIds.has(id)) return true;
       if (!removed.has(id)) {
         removed.add(id);
         const room = item.parent_room_id ?? item.room_id;
-        perRoom.set(room, (perRoom.get(room) ?? 0) + 1);
+        if (room) {
+          perRoom.set(room, (perRoom.get(room) ?? 0) + 1);
+        }
       }
       return false;
     });
@@ -112,25 +149,31 @@ function withoutVersions(
     ...data,
     pages: pages.map((page) => {
       const nextRooms: TeamHubLibraryGalleryPage["rooms"][number][] = [];
-      for (const room of page.rooms) {
-        const remaining = room.image_count - (perRoom.get(room.id) ?? 0);
+      for (const room of validGalleryRooms(page?.rooms)) {
+        const currentCount =
+          typeof room.image_count === "number" ? room.image_count : 0;
+        const remaining = currentCount - (perRoom.get(room.id) ?? 0);
         if (remaining > 0) {
           nextRooms.push({ ...room, image_count: remaining });
         }
       }
+      const baseHiddenCount =
+        typeof page?.hidden_count === "number" ? page.hidden_count : undefined;
       const nextHiddenCount =
         hiddenCountDirection === 1
-          ? (page.hidden_count ?? 0) + removed.size
+          ? (baseHiddenCount ?? 0) + removed.size
           : hiddenCountDirection === -1
-            ? Math.max(0, (page.hidden_count ?? removed.size) - removed.size)
-            : page.hidden_count;
+            ? Math.max(0, (baseHiddenCount ?? removed.size) - removed.size)
+            : baseHiddenCount;
+      const baseTotalCount =
+        typeof page?.total_count === "number" ? page.total_count : 0;
       return {
         ...page,
         ...(nextHiddenCount !== undefined
           ? { hidden_count: nextHiddenCount }
           : {}),
         rooms: nextRooms,
-        total_count: Math.max(0, page.total_count - removed.size),
+        total_count: Math.max(0, baseTotalCount - removed.size),
       };
     }),
   };
@@ -152,7 +195,7 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
     string | undefined
   >({
     getNextPageParam: (lastPage, _allPages, _lastPageParam, allPageParams) => {
-      const next = lastPage.page.has_more
+      const next = lastPage?.page?.has_more
         ? lastPage.page.next_cursor
         : undefined;
       return next && !allPageParams.includes(next) ? next : undefined;
@@ -202,7 +245,7 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
     const seen = new Set<string>();
     const deduped: TeamHubLibraryGalleryItem[] = [];
     for (const page of visible?.pages ?? []) {
-      for (const item of page.items) {
+      for (const item of validGalleryItems(page?.items)) {
         if (seen.has(item.document_version_id)) continue;
         seen.add(item.document_version_id);
         deduped.push(item);
@@ -212,7 +255,8 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
   }, [visible?.pages]);
 
   const firstPage = visible?.pages[0];
-  const totalCount = firstPage?.total_count ?? 0;
+  const totalCount =
+    typeof firstPage?.total_count === "number" ? firstPage.total_count : 0;
   // While a filter switch is fetching within the same tenant, keep the last
   // known tenant-scoped hidden_count so the Hidden (N) toggle never flickers.
   const cachedTenantHiddenCount =
@@ -224,8 +268,16 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
           })
           .map(([, data]) => data?.pages[0]?.hidden_count)
           .find((count): count is number => typeof count === "number");
-  const hiddenCount = firstPage?.hidden_count ?? cachedTenantHiddenCount ?? 0;
-  const rooms = firstPage?.rooms ?? [];
+  const hiddenCount =
+    (typeof firstPage?.hidden_count === "number"
+      ? firstPage.hidden_count
+      : undefined) ??
+    cachedTenantHiddenCount ??
+    0;
+  const rooms = useMemo(
+    () => validGalleryRooms(firstPage?.rooms),
+    [firstPage?.rooms],
+  );
 
   const hideMutation = useMutation({
     mutationKey: hideKey,

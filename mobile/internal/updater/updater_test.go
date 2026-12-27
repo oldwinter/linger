@@ -83,6 +83,7 @@ func sha256Hex(data []byte) string {
 }
 
 func TestSemVerParseAndCompare(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		a, b string
 		want int
@@ -128,6 +129,7 @@ func TestSemVerParseAndCompare(t *testing.T) {
 }
 
 func TestParseSHA256SumsAndMatchAPKAsset(t *testing.T) {
+	t.Parallel()
 	apkHash := strings.Repeat("a", 64)
 	sums := fmt.Sprintf(`
 # release checksums
@@ -210,6 +212,7 @@ invalidshort  LingerX-bad.apk
 }
 
 func TestManagerCheckETag304DownloadVerifyAndInstallFlow(t *testing.T) {
+	t.Parallel()
 	apkBytes := bytes.Repeat([]byte("PK\x03\x04lingerx-apk-payload-"), 2048)
 	apkDigest := sha256Hex(apkBytes)
 
@@ -415,6 +418,7 @@ func TestManagerCheckETag304DownloadVerifyAndInstallFlow(t *testing.T) {
 }
 
 func TestSHA256MismatchDeletesFileAndRefusesInstall(t *testing.T) {
+	t.Parallel()
 	apkBytes := []byte("tampered-apk-bytes")
 	expectedDigest := sha256Hex([]byte("original-legitimate-apk-bytes"))
 
@@ -477,6 +481,7 @@ func TestSHA256MismatchDeletesFileAndRefusesInstall(t *testing.T) {
 }
 
 func TestDownloadCancellationSizeLimitAndHTTPSOnly(t *testing.T) {
+	t.Parallel()
 	// 1. Plain HTTP rejected when AllowInsecureHTTP is false.
 	if err := ValidateURL("http://example.com/app.apk", false); CodeOf(err) != ErrCodeInsecureURL {
 		t.Fatalf("expected insecure_url error for http://, got %v", err)
@@ -568,6 +573,7 @@ func TestDownloadCancellationSizeLimitAndHTTPSOnly(t *testing.T) {
 }
 
 func TestNoDowngradeSkipVersionAutoCheckToggleAndSignatureConflict(t *testing.T) {
+	t.Parallel()
 	releaseVer := "v0.3.1"
 	var serverURL string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -669,6 +675,7 @@ func TestNoDowngradeSkipVersionAutoCheckToggleAndSignatureConflict(t *testing.T)
 }
 
 func TestRateLimitAndNonAndroidGate(t *testing.T) {
+	t.Parallel()
 	var hits atomic.Int32
 	rateSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
@@ -728,6 +735,7 @@ func TestRateLimitAndNonAndroidGate(t *testing.T) {
 }
 
 func TestOnAppResumedAutoInstallsAfterExternalPermissionGrant(t *testing.T) {
+	t.Parallel()
 	apkBytes := []byte("verified-apk-contents-for-resume")
 	apkDigest := sha256Hex(apkBytes)
 	var serverURL string
@@ -789,6 +797,7 @@ func TestOnAppResumedAutoInstallsAfterExternalPermissionGrant(t *testing.T) {
 }
 
 func TestValidateURLAndHTTPSRedirectDowngradeRejection(t *testing.T) {
+	t.Parallel()
 	badURLs := []string{
 		"",
 		"https://",
@@ -859,6 +868,7 @@ func TestValidateURLAndHTTPSRedirectDowngradeRejection(t *testing.T) {
 }
 
 func TestParseSHA256SumsPathTraversalDuplicatesAndLongLines(t *testing.T) {
+	t.Parallel()
 	hashA := strings.Repeat("a", 64)
 	hashB := strings.Repeat("b", 64)
 
@@ -896,6 +906,7 @@ func TestParseSHA256SumsPathTraversalDuplicatesAndLongLines(t *testing.T) {
 }
 
 func TestDownloadAndVerifyAPKRejectsSymlinkReuse(t *testing.T) {
+	t.Parallel()
 	apkBytes := []byte("real-verified-apk-payload")
 	apkDigest := sha256Hex(apkBytes)
 
@@ -940,6 +951,7 @@ func TestDownloadAndVerifyAPKRejectsSymlinkReuse(t *testing.T) {
 }
 
 func TestManagerConcurrentCheckDownloadSkipAndPrefsRaceSafe(t *testing.T) {
+	t.Parallel()
 	apkBytes := bytes.Repeat([]byte("APK-RACE-SAFE-PAYLOAD-"), 512)
 	apkDigest := sha256Hex(apkBytes)
 
@@ -1061,6 +1073,7 @@ func TestManagerConcurrentCheckDownloadSkipAndPrefsRaceSafe(t *testing.T) {
 }
 
 func TestRefreshAppInfoSuppressesRedundantNotifications(t *testing.T) {
+	t.Parallel()
 	plat := &fakePlatform{
 		appInfo: AppInfo{
 			VersionName:    "0.3.2",
@@ -1101,6 +1114,7 @@ func TestRefreshAppInfoSuppressesRedundantNotifications(t *testing.T) {
 }
 
 func TestMatchAPKAssetForProfilePreservesOfflineFullAndFlagsFallback(t *testing.T) {
+	t.Parallel()
 	v061Assets := []ReleaseAsset{
 		{Name: "LingerX-0.6.1-android-arm64-offline-full.apk", DownloadURL: "https://example.com/full.apk", Size: 17500000},
 		{Name: "LingerX-0.6.1-android-arm64-voice-pack.apk", DownloadURL: "https://example.com/vp.apk", Size: 6700000},
@@ -1145,6 +1159,7 @@ func TestMatchAPKAssetForProfilePreservesOfflineFullAndFlagsFallback(t *testing.
 }
 
 func TestManagerOfflineFullSelectionAndReleaseCacheIsolation(t *testing.T) {
+	t.Parallel()
 	slimBytes := bytes.Repeat([]byte("SLIM-APK-"), 512)
 	fullBytes := bytes.Repeat([]byte("FULL-APK-VOICE-"), 512)
 	slimSHA := sha256Hex(slimBytes)
@@ -1293,6 +1308,7 @@ func TestManagerOfflineFullSelectionAndReleaseCacheIsolation(t *testing.T) {
 }
 
 func TestFetchLatestReleaseForProfileResolvesCompanionPacksOfflineFullAPK(t *testing.T) {
+	t.Parallel()
 	slimBytes := []byte("slim-v090-apk")
 	fullBytes := []byte("offline-full-v090-apk")
 	slimSHA := sha256Hex(slimBytes)

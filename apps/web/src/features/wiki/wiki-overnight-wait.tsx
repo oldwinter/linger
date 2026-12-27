@@ -35,7 +35,9 @@ export function WikiOvernightWait({
   const display = useWikiDisplayState(tenantId);
   const t = useT();
   const pages = (
-    documents.data?.pages.flatMap((page) => page.items) ?? []
+    documents.data?.pages.flatMap((page) =>
+      Array.isArray(page?.items) ? page.items : [],
+    ) ?? []
   ).filter((page) => !isWikiPageHidden(display.decisions, wikiPagePath(page)));
   const [read, setRead] = useState(() =>
     readRecentWikiPages(accountId, tenantId),

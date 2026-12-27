@@ -37,6 +37,9 @@ void import("@/app/theme").then((module) => {
 void import("@/app/live-atmosphere").then((module) => {
   module.initLiveAtmosphere();
 });
+void import("@/app/power-saving").then((module) => {
+  module.initPowerSavingMode();
+});
 markDesktopShell();
 loadHanFont(navigator.languages);
 

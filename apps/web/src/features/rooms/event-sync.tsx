@@ -463,6 +463,10 @@ function collectInvalidation(
     case "room-background-tasks":
       addPrefixKey(collector, roomBackgroundTasksQueryKey(tenantId, hint.id));
       return;
+    case "room-activity-summaries":
+      // Handled directly by RoomRealtimeSync into the lightweight in-memory
+      // activity-summary store without refetching the Room message list.
+      return;
     case "agents":
     case "computers": {
       const queries: QueryKey[] = [

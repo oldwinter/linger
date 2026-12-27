@@ -105,8 +105,14 @@ describe("evolution/guards live repository anti-regression ratchets", () => {
     });
     const parsed = JSON.parse(stdout);
     assert.equal(parsed.ok, true);
-    assert.equal(parsed.checks.length, 68);
+    assert.equal(parsed.checks.length, 69);
+    assert.ok(
+      parsed.checks.some((check) => check.id === "tear-model-inventory"),
+      "expected Guard 69 (tear-model-inventory) in CLI output",
+    );
     assert.deepEqual(parsed.violations, []);
+    assert.deepEqual(parsed.ratchetDownCandidates, []);
+    assert.deepEqual(parsed.ratchetUpCandidates, []);
   });
 });
 
@@ -468,9 +474,74 @@ func closeInheritedFDs() {
     );
   });
 
-  test("runAllAntiRegressionRatchets aggregates checks cleanly on live repo", () => {
+  test("runAllAntiRegressionRatchets aggregates all 69 checks, propagates ratchetUpCandidates, and matches README 1:1", () => {
     const summary = runAllAntiRegressionRatchets(REPO_ROOT);
     assert.equal(summary.ok, true, summary.violations.join("\n"));
-    assert.equal(summary.checks.length, 68);
+    assert.equal(summary.checks.length, 69);
+    assert.equal(
+      summary.ratchetDownCandidates.every((entry) => entry !== undefined),
+      true,
+      "ratchetDownCandidates must not contain undefined placeholders",
+    );
+    assert.ok(Array.isArray(summary.ratchetUpCandidates));
+
+    const tearInventoryCheck = summary.checks.find(
+      (check) => check.id === "tear-model-inventory",
+    );
+    assert.ok(tearInventoryCheck, "tear-model-inventory must be registered");
+    assert.equal(tearInventoryCheck.ok, true);
+    assert.ok(tearInventoryCheck.measured.count >= 19);
+
+    // Lowering tear_model_min_count below the live discovered count surfaces ratchetUpCandidates cleanly.
+    const liveBaseline = loadRatchetBaseline();
+    const loweredSummary = runAllAntiRegressionRatchets(REPO_ROOT, {
+      ...liveBaseline,
+      tear_model_min_count: tearInventoryCheck.measured.count - 1,
+    });
+    assert.equal(loweredSummary.ok, true, loweredSummary.violations.join("\n"));
+    assert.equal(loweredSummary.ratchetUpCandidates.length, 1);
+    assert.deepEqual(loweredSummary.ratchetUpCandidates[0], {
+      guard: "tear-model-inventory",
+      baseline: tearInventoryCheck.measured.count - 1,
+      actual: tearInventoryCheck.measured.count,
+    });
+
+    // Verify evolution/guards/README.md Active Guards table aligns 1:1 with all 69 registered guards.
+    const readmeText = fs.readFileSync(
+      path.join(GUARD_DIR, "README.md"),
+      "utf8",
+    );
+    const documentedIds = [
+      ...readmeText.matchAll(/^\|\s*`([^`]+)`\s*\|/gm),
+    ].map((match) => match[1]);
+    const registeredIds = summary.checks.map((check) => check.id);
+
+    assert.equal(
+      new Set(documentedIds).size,
+      documentedIds.length,
+      "evolution/guards/README.md must not list duplicate guard IDs",
+    );
+    assert.equal(
+      new Set(registeredIds).size,
+      registeredIds.length,
+      "runAllAntiRegressionRatchets must not register duplicate guard IDs",
+    );
+
+    const missingFromReadme = registeredIds.filter(
+      (id) => !documentedIds.includes(id),
+    );
+    const extraInReadme = documentedIds.filter(
+      (id) => !registeredIds.includes(id),
+    );
+    assert.deepEqual(
+      missingFromReadme,
+      [],
+      `Guards missing from evolution/guards/README.md: ${missingFromReadme.join(", ")}`,
+    );
+    assert.deepEqual(
+      extraInReadme,
+      [],
+      `Stale/unregistered guards listed in evolution/guards/README.md: ${extraInReadme.join(", ")}`,
+    );
   });
 });

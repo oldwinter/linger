@@ -37,6 +37,8 @@ var (
 	ErrAssetStorageCapacity   = errors.New("Document Asset storage capacity exhausted")
 	// ErrTrashSnapshotChanged indicates Library Trash changed since the caller's snapshot.
 	ErrTrashSnapshotChanged = errors.New("Library Trash changed since snapshot")
+	// ErrForbidden indicates a Document operation is outside the caller's authorized scope.
+	ErrForbidden = errors.New("Document operation is forbidden")
 )
 
 type View string
@@ -116,6 +118,7 @@ type Document struct {
 	SearchMatch                                                                *SearchMatch
 	SizeBytes                                                                  int64
 	CanEditNativeContent                                                       bool
+	CanRollbackWikiVersion                                                     bool
 	CreatedAt, UpdatedAt                                                       time.Time
 }
 

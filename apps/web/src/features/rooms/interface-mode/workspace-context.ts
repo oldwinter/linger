@@ -42,4 +42,30 @@ type Workspace = BasePreferences & {
   inChat: boolean;
 };
 export const InterfaceContext = createContext<Workspace | null>(null);
-export const useInterfaceMode = () => useContext(InterfaceContext);
+
+let interfaceModeOverrideForTest: (() => Workspace | null) | null = null;
+
+export function setInterfaceModeOverrideForTest(
+  override: (() => Workspace | null) | null,
+) {
+  interfaceModeOverrideForTest = override;
+}
+
+if (import.meta.env.MODE === "test") {
+  const key = Symbol.for("linger.test.resetRegistry");
+  const g = globalThis as Record<symbol, Set<() => void> | undefined>;
+  (g[key] ??= new Set()).add(() => {
+    interfaceModeOverrideForTest = null;
+  });
+}
+
+export const useInterfaceMode = () => {
+  const context = useContext(InterfaceContext);
+  if (
+    import.meta.env.MODE === "test" &&
+    interfaceModeOverrideForTest !== null
+  ) {
+    return interfaceModeOverrideForTest();
+  }
+  return context;
+};

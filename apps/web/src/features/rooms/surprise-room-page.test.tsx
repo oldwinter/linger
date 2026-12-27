@@ -1,17 +1,23 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MotionGlobalConfig } from "motion-utils";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createMemoryRouter, RouterProvider } from "react-router";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 import zhCN from "@/i18n/locales/zh-CN.json";
+import { createMediaQueryList } from "@/test/global-properties";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
 import { clearRoomDeckPreferences } from "./room-deck/room-deck-preferences";
+import { setSurpriseRiffleDelaysForTest } from "./room-deck/room-deck-stage-motion";
 import { SurpriseRoomPage } from "./surprise-room-page";
+
+beforeEach(() => {
+  setSurpriseRiffleDelaysForTest([1, 1, 1, 1, 1, 1]);
+});
 
 afterEach(() => {
   MotionGlobalConfig.skipAnimations = true;
@@ -66,11 +72,9 @@ describe("Surprise me", () => {
   });
 
   it("lands immediately under reduced motion and offers Retry on error", async () => {
-    const matchMedia = window.matchMedia.bind(window);
-    vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
-      ...matchMedia(query),
-      matches: query === "(prefers-reduced-motion: reduce)",
-    }));
+    vi.spyOn(window, "matchMedia").mockImplementation((query) =>
+      createMediaQueryList(query, query === "(prefers-reduced-motion: reduce)"),
+    );
     vi.spyOn(Math, "random").mockReturnValue(0);
     const runtime = createTestTeamHubRuntime();
     const seeded = createTestTeamHubRuntime(runtime.seed);
@@ -107,11 +111,9 @@ describe("Surprise me", () => {
 
   it("resets the split-flap card horizontal offset after a non-reduced-motion reveal", async () => {
     MotionGlobalConfig.skipAnimations = false;
-    const matchMedia = window.matchMedia.bind(window);
-    vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
-      ...matchMedia(query),
-      matches: false,
-    }));
+    vi.spyOn(window, "matchMedia").mockImplementation((query) =>
+      createMediaQueryList(query, false),
+    );
     vi.spyOn(Math, "random").mockReturnValue(0);
     const runtime = createTestTeamHubRuntime();
     const router = createMemoryRouter(
@@ -155,11 +157,9 @@ describe("Surprise me", () => {
   });
 
   it("switches visual styles, opens Quick Peek on demand, and preserves the recent trail", async () => {
-    const matchMedia = window.matchMedia.bind(window);
-    vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
-      ...matchMedia(query),
-      matches: query === "(prefers-reduced-motion: reduce)",
-    }));
+    vi.spyOn(window, "matchMedia").mockImplementation((query) =>
+      createMediaQueryList(query, query === "(prefers-reduced-motion: reduce)"),
+    );
     vi.spyOn(Math, "random").mockReturnValue(0);
     const runtime = createTestTeamHubRuntime();
     const router = createMemoryRouter(
@@ -210,11 +210,9 @@ describe("Surprise me", () => {
   });
 
   it("clamps ultra-long titles cleanly, guards Space on focused controls, closes Quick Peek on Escape, and localizes Split-Flap count (#1000)", async () => {
-    const matchMedia = window.matchMedia.bind(window);
-    vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
-      ...matchMedia(query),
-      matches: query === "(prefers-reduced-motion: reduce)",
-    }));
+    vi.spyOn(window, "matchMedia").mockImplementation((query) =>
+      createMediaQueryList(query, query === "(prefers-reduced-motion: reduce)"),
+    );
     vi.spyOn(Math, "random").mockReturnValue(0);
 
     const longTitle =

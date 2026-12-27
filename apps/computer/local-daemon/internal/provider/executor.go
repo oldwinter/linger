@@ -19,7 +19,6 @@ import (
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
-	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process/sandbox"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/redact"
@@ -38,8 +37,11 @@ const reasoningFlushDelay = 1500 * time.Millisecond
 
 // OperationSpec binds one admitted operation to its runtime and negotiated features.
 type OperationSpec struct {
-	Communication                 *runcommunication.Client `json:"-"`
-	OnAntigravityCredentialPinned func(string)             `json:"-"`
+	Communication *runcommunication.Client `json:"-"`
+	// PrepareRunCommunicationShape marks a Room provider prepare whose eventual
+	// run.start is eligible for the managed run-communication MCP shape.
+	PrepareRunCommunicationShape  bool         `json:"-"`
+	OnAntigravityCredentialPinned func(string) `json:"-"`
 
 	// A continuation prompt requires the exact native history of the interrupted Task.
 	ResumeAfterYield  bool
@@ -152,6 +154,9 @@ type OperationSpec struct {
 	// capability-scoped loopback external-gateway proxy lease (never exposing
 	// the upstream gateway's real port to child_env).
 	ExternalGateway *ExternalGatewayBinding
+	// GitGateway optionally binds this Operation to a host-side loopback
+	// scoped Git & GitHub capability lease (never exposing host PAT/SSH/Keychain).
+	GitGateway *GitGatewayBinding
 }
 
 // ExternalGatewayBinding holds the capability-scoped loopback proxy endpoints
@@ -455,6 +460,13 @@ func (e Executor) PrepareProvider(ctx context.Context, spec OperationSpec) (Resu
 	spec.WaitingForHuman = nil
 	spec.ResolveComputerTarget = nil
 	spec.RegisterToolReviewer = nil
+	// The daemon marks only Room prepares that will carry run communication.
+	// Re-apply the runtime and policy gates here before passing the signal to
+	// the native adapter so ordinary provider prepares remain unmodified.
+	prepareRunCommunicationShape := spec.PrepareRunCommunicationShape &&
+		native.RuntimeSupportsRunCommunication(spec.Provider) &&
+		permission.PolicyModeFromEnv(spec.Environment) == permission.PolicyModeDefault
+	spec.PrepareRunCommunicationShape = prepareRunCommunicationShape
 	execution, err := e.Start(ctx, spec, func(context.Context, protocol.Event) error { return nil })
 	if err != nil {
 		return Result{}, err
@@ -570,10 +582,21 @@ func (e Executor) Start(ctx context.Context, spec OperationSpec, emit EmitFunc) 
 		spec.ExternalGateway = &bound
 		releaseExternalGateway = safeRelease
 	}
+	releaseGitGateway := func() {}
+	if spec.GitGateway != nil && spec.GitGateway.Release != nil {
+		origRelease := spec.GitGateway.Release
+		var once sync.Once
+		safeRelease := func() { once.Do(origRelease) }
+		bound := *spec.GitGateway
+		bound.Release = safeRelease
+		spec.GitGateway = &bound
+		releaseGitGateway = safeRelease
+	}
 	started := false
 	defer func() {
 		if !started {
 			releaseExternalGateway()
+			releaseGitGateway()
 		}
 	}()
 	if emit == nil {
@@ -659,6 +682,9 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		releaseGatewayOnce.Do(func() {
 			if spec.ExternalGateway != nil && spec.ExternalGateway.Release != nil {
 				spec.ExternalGateway.Release()
+			}
+			if spec.GitGateway != nil && spec.GitGateway.Release != nil {
+				spec.GitGateway.Release()
 			}
 			if dshOverlayPatchPath != "" {
 				_ = os.Remove(dshOverlayPatchPath)
@@ -784,6 +810,12 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		for _, key := range []string{"TMPDIR", "TMP", "TEMP", "GOTMPDIR"} {
 			environment[key] = operationTemp.Path
 		}
+		// macOS's default shell (/bin/zsh) ignores TMPDIR for here-documents
+		// (<<EOF), here-strings (<<<), and =(...) process substitutions,
+		// defaulting to /tmp/zsh which Seatbelt denies. Route TMPPREFIX into
+		// OperationTemp so zsh scratch files stay inside WritablePaths.
+		deleteCaseInsensitiveKeys(environment, "TMPPREFIX")
+		environment["TMPPREFIX"] = filepath.Join(operationTemp.Path, "zsh")
 		if spec.Provider == "claude" {
 			// Claude Code ignores TMPDIR for its /tmp/claude-<uid> bash scratch
 			// directory unless CLAUDE_CODE_TMPDIR is set; routing it into
@@ -1210,6 +1242,14 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		}
 	}
 	environment = injectOperationLineageEnv(environment, spec)
+	// DSH has its own strict environment sanitizer and does not support the
+	// GitHub CLI loopback contract. Keep gateway bindings out of its child env.
+	if spec.GitGateway != nil && spec.Provider != "dsh" {
+		if environment == nil {
+			environment = make(map[string]string)
+		}
+		applyGitGatewayEnvironment(environment, spec.GitGateway)
+	}
 	var dshProfileLeaseRelease func() error
 	if dshManagedProfileLease != nil {
 		lease := dshManagedProfileLease
@@ -1318,15 +1358,18 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		var reviewMu sync.Mutex
 		var reviews []native.Event
 		reviewWake := make(chan struct{}, 1)
+		queueEvents := func(events ...native.Event) {
+			reviewMu.Lock()
+			reviews = append(reviews, events...)
+			reviewMu.Unlock()
+			select {
+			case reviewWake <- struct{}{}:
+			default:
+			}
+		}
 		observeReview := func(title string) func(string, string) {
 			return func(id, outcome string) {
-				reviewMu.Lock()
-				reviews = append(reviews, native.Event{Kind: native.EventReview, ID: id, Title: title, Status: outcome})
-				reviewMu.Unlock()
-				select {
-				case reviewWake <- struct{}{}:
-				default:
-				}
+				queueEvents(native.Event{Kind: native.EventReview, ID: id, Title: title, Status: outcome})
 			}
 		}
 		var reviewer *permission.Reviewer
@@ -1355,8 +1398,16 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		if runtimeHome != nil {
 			runtimeHomePath = runtimeHome.Path
 		}
+		var communicationSeq atomic.Uint64
 		runSpec := native.RunSpec{
-			Communication:         spec.Communication,
+			Communication:                spec.Communication,
+			PrepareRunCommunicationShape: spec.PrepareRunCommunicationShape,
+			ObserveCommunication: func(a runcommunication.BridgeAuditEvent) {
+				// Runtime-specific MCP events lack the typed receipt marker that
+				// suppresses another send after an uncertain or refused write.
+				id := fmt.Sprintf("run-communication-%d", communicationSeq.Add(1))
+				queueEvents(native.CommunicationEvents(id, a)...)
+			},
 			CodexVersion:          spec.CodexVersion,
 			HumanInteraction:      questions,
 			WaitingForHuman:       spec.WaitingForHuman,
@@ -1410,6 +1461,9 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			}
 		}
 		prompt := spec.Prompt
+		if spec.GitGateway != nil && spec.Provider != "dsh" {
+			prompt = appendGitGatewayUsageGuidance(prompt)
+		}
 		if spec.PreviousSession != nil && spec.ResumeSessionID == "" && spec.OperationKind == "run.start" {
 			exportCtx, cancelExport := context.WithTimeout(executionCtx, previousContextExportTimeout)
 			relPath, exported := exportPreviousContext(exportCtx, e.RuntimeHomeRoot, spec)
@@ -1766,6 +1820,11 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 	return execution, nil
 }
 
+func appendGitGatewayUsageGuidance(prompt string) string {
+	const guidance = "\n\nThe scoped GitHub API gateway is available at $GITHUB_API_URL. For API requests, use: curl -fsS -H \"@$LINGER_GIT_GATEWAY_AUTH_HEADER_FILE\" \"$GITHUB_API_URL/repos/<owner>/<repo>\". GH_TOKEN and GITHUB_TOKEN are intentionally unavailable."
+	return strings.TrimRight(prompt, "\n") + guidance
+}
+
 func thinkingTitle(title string) string {
 	return clip(redact.Text(title), native.MaxReasoningTitleRunes)
 }
@@ -1968,93 +2027,6 @@ func scrubBYORUnrelatedSecrets(providerType string, vars map[string]string) map[
 		out[k] = v
 	}
 	return out
-}
-
-func operationUsesRunSandbox(kind string) bool {
-	return kind == "run.start" || kind == operationProviderPrepareKind || kind == operationMCPPrepareKind
-}
-
-func buildOperationSandboxPolicy(
-	spec OperationSpec,
-	readOnlySweep bool,
-	hostHome, runtimeHomePath, operationTempPath, sandboxHelper, stateDir, desktopBridgeSocket string,
-	logger *slog.Logger,
-) (*sandbox.Policy, sandbox.ApplyOptions) {
-	// Provider and MCP prepares park resident processes that run.start adopts,
-	// so they must build the identical OS sandbox policy to preserve confinement
-	// parity and prevent prewarming from masking sandbox regressions.
-	if !operationUsesRunSandbox(spec.OperationKind) {
-		return nil, sandbox.ApplyOptions{}
-	}
-	readOnlyPaths := appendManagedRuntimeToolReadOnlyPaths(appendContextWorkspaceReadOnlyPaths(nil, spec, readOnlySweep), spec)
-	if runtimeHomePath != "" && filepath.IsAbs(runtimeHomePath) {
-		switch spec.Provider {
-		case "codex", "claude", "antigravity":
-			if readOnlySweep {
-				readOnlyPaths = append(readOnlyPaths, runtimeHomePath)
-			} else if spec.Provider == "codex" {
-				for _, rel := range []string{"config.toml", "hooks.json", "rules", ".linger-config"} {
-					if candidate := filepath.Join(runtimeHomePath, rel); pathExists(candidate) {
-						readOnlyPaths = append(readOnlyPaths, candidate)
-					}
-				}
-			} else if spec.Provider == "claude" {
-				if settings := filepath.Join(runtimeHomePath, "settings.json"); pathExists(settings) {
-					readOnlyPaths = append(readOnlyPaths, settings)
-				}
-			}
-		case "pi":
-			if readOnlySweep {
-				readOnlyPaths = appendUniqueSandboxPath(readOnlyPaths, runtimeHomePath)
-			}
-		case "gemini", "cursor", "opencode", "hermes", "dsh":
-			readOnlyPaths = append(readOnlyPaths, localworkspace.BYORManagedReadOnlyPaths(spec.Provider, runtimeHomePath)...)
-		}
-	}
-	var writablePaths []string
-	if operationTempPath != "" && filepath.IsAbs(operationTempPath) {
-		writablePaths = append(writablePaths, operationTempPath)
-	}
-	if !readOnlySweep {
-		if spec.WorkingDirectory != "" && filepath.IsAbs(spec.WorkingDirectory) {
-			writablePaths = append(writablePaths, spec.WorkingDirectory)
-		}
-		writablePaths = appendWorktreeWritablePaths(writablePaths, spec)
-		if runtimeHomePath != "" && filepath.IsAbs(runtimeHomePath) {
-			writablePaths = append(writablePaths, runtimeHomePath)
-		}
-	}
-	if spec.Provider == "pi" {
-		if piAgentDir, ok := cleanAbsoluteSandboxCandidate(lookupEnvCaseInsensitive(spec.Environment, "PI_CODING_AGENT_DIR")); ok {
-			if readOnlySweep || (spec.ExternalGateway != nil && strings.TrimSpace(spec.ExternalGateway.OpenAIBaseURL) != "") {
-				readOnlyPaths = appendUniqueSandboxPath(readOnlyPaths, piAgentDir)
-			} else {
-				// Pi acquires *.lock directories inside PI_CODING_AGENT_DIR
-				// (auth.json.lock, settings.json.lock, trust.json.lock) even
-				// when reading credentials or settings.
-				writablePaths = appendUniqueSandboxPath(writablePaths, piAgentDir)
-				readOnlyPaths = appendDarwinPiConfigReadOnlyPaths(readOnlyPaths, piAgentDir, false)
-			}
-		}
-	}
-	var helperArgs []string
-	if sandboxHelper != "" {
-		helperArgs = []string{"sandbox-exec"}
-	}
-	basePolicy := sandbox.Policy{
-		ReadOnlySweep: readOnlySweep, ReadOnlyPaths: readOnlyPaths,
-		ReadablePaths: appendContextReadablePaths(spec), WritablePaths: writablePaths,
-		DeniedPaths: sandbox.DefaultSensitivePathsWithEnv(hostHome, spec.Environment), AllowNetworkOutbound: true,
-	}.WithDesktopBridgeIsolation(stateDir, desktopBridgeSocket)
-	policy := &basePolicy
-	opts := sandbox.ApplyOptions{
-		HelperExecutable:  sandboxHelper,
-		HelperLeadingArgs: helperArgs,
-		// macOS Seatbelt is fail-closed. Linux retains fallback only without its optional helper.
-		RequireEnforcement: runtime.GOOS == "darwin" || sandboxHelper != "",
-		Logger:             logger,
-	}
-	return policy, opts
 }
 
 func deleteCaseInsensitiveKeys(values map[string]string, names ...string) {

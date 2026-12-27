@@ -561,31 +561,68 @@ export function StudioMicroOffice({
           ) : null}
         </div>
 
-        <div className="flex flex-wrap items-center gap-1.5 text-xs text-app-muted tabular-nums">
-          {counts.working > 0 ? (
-            <StatusPill tone="info">
-              {t(m.activeCountLabel, { count: counts.working })}
-            </StatusPill>
-          ) : null}
-          {counts.lookAround > 0 ? (
-            <StatusPill tone="info">
-              {t(m.lookAroundCountLabel, { count: counts.lookAround })}
-            </StatusPill>
-          ) : null}
-          {counts.needsYou > 0 ? (
-            <StatusPill tone="warning">
-              {t(m.needsYouCountLabel, { count: counts.needsYou })}
-            </StatusPill>
-          ) : null}
-          {counts.error > 0 ? (
-            <StatusPill tone="danger">
-              {t(m.errorCountLabel, { count: counts.error })}
-            </StatusPill>
-          ) : null}
-          {counts.done > 0 ? (
-            <StatusPill tone="success">
-              {t(m.doneCountLabel, { count: counts.done })}
-            </StatusPill>
+        <div className="flex flex-wrap items-center gap-2 text-xs text-app-muted tabular-nums">
+          {counts.working > 0 ||
+          counts.lookAround > 0 ||
+          counts.needsYou > 0 ||
+          counts.error > 0 ||
+          counts.done > 0 ? (
+            <div
+              className="inline-flex max-w-full flex-wrap items-center gap-x-2.5 gap-y-1 rounded-lg border border-border bg-app-surface-soft px-2.5 py-1 text-xs font-medium text-app-ink"
+              data-testid="live-studio-status-summary"
+            >
+              {counts.working > 0 ? (
+                <span className="inline-flex items-center gap-1.5">
+                  <span
+                    aria-hidden="true"
+                    className="size-1.5 rounded-full bg-app-info"
+                  />
+                  <span>
+                    {t(m.activeCountLabel, { count: counts.working })}
+                  </span>
+                </span>
+              ) : null}
+              {counts.lookAround > 0 ? (
+                <span className="inline-flex items-center gap-1.5">
+                  <span
+                    aria-hidden="true"
+                    className="size-1.5 rounded-full bg-app-info/70"
+                  />
+                  <span>
+                    {t(m.lookAroundCountLabel, { count: counts.lookAround })}
+                  </span>
+                </span>
+              ) : null}
+              {counts.needsYou > 0 ? (
+                <span className="inline-flex items-center gap-1.5 text-(--app-status-warning-text)">
+                  <span
+                    aria-hidden="true"
+                    className="size-1.5 rounded-full bg-app-warning"
+                  />
+                  <span>
+                    {t(m.needsYouCountLabel, { count: counts.needsYou })}
+                  </span>
+                </span>
+              ) : null}
+              {counts.error > 0 ? (
+                <span className="inline-flex items-center gap-1.5 text-(--app-status-danger-text)">
+                  <span
+                    aria-hidden="true"
+                    className="size-1.5 rounded-full bg-app-danger"
+                  />
+                  <span>{t(m.errorCountLabel, { count: counts.error })}</span>
+                </span>
+              ) : null}
+              {counts.done > 0 ? (
+                <span className="inline-flex items-center gap-1.5 text-(--app-status-success-text)">
+                  <span
+                    aria-hidden="true"
+                    className="size-1.5 rounded-full bg-app-success"
+                  />
+                  <span>{t(m.doneCountLabel, { count: counts.done })}</span>
+                </span>
+              ) : null}
+            </div>
           ) : null}
 
           {visibleHandoffs.length > 0 ? (

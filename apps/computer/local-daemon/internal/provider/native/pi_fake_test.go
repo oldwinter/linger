@@ -40,7 +40,7 @@ func init() {
 		os.Exit(piFakeCatalog())
 	case "invoke-clamp":
 		os.Exit(piFakeInvokeClamp(os.Args[1:]))
-	case "prefix-warmup", "prefix-warmup-cancel", "prefix-warmup-length", "prefix-warmup-error",
+	case "prefix-warmup", "prefix-warmup-cancel", "prefix-warmup-length", "prefix-warmup-error", "prefix-warmup-zero-usage",
 		"prefix-warmup-reasoning", "prefix-warmup-reasoning-with-off", "prefix-warmup-clamped", "prefix-warmup-bad-state", "prefix-warmup-non-reasoning":
 		os.Exit(piFakePrefixWarmup(mode, os.Args[1:]))
 	case "resident":
@@ -1089,16 +1089,23 @@ func piFakePrefixWarmup(mode string, args []string) int {
 				stopReason = "error"
 				errorMessage = `400: {"type":"exceed_context_size_error","code":400,"message":"prefix exceeds context"}`
 			}
+			usage := map[string]any{"input": 100, "output": 0, "cacheRead": 0, "cacheWrite": 100}
+			if mode == "prefix-warmup-zero-usage" {
+				usage = nil
+			}
 			providerName, modelID := resolveWarmupModel()
 			send(map[string]any{"type": "message_start", "message": map[string]any{"role": "assistant"}})
-			send(map[string]any{"type": "message_end", "message": map[string]any{
+			msg := map[string]any{
 				"role":         "assistant",
 				"model":        piQualifiedModel(providerName, modelID),
 				"stopReason":   stopReason,
 				"errorMessage": errorMessage,
 				"content":      []any{},
-				"usage":        map[string]any{"input": 100, "output": 0, "cacheRead": 0, "cacheWrite": 100},
-			}})
+			}
+			if usage != nil {
+				msg["usage"] = usage
+			}
+			send(map[string]any{"type": "message_end", "message": msg})
 			send(map[string]any{"type": "agent_end"})
 			send(map[string]any{"type": "agent_settled", "aborted": false})
 		case "clear_queue":

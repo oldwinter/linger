@@ -9,6 +9,16 @@ import (
 	"time"
 )
 
+const supportsProcessAliveProbe = true
+
+func processAlive(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	err := syscall.Kill(pid, 0)
+	return !errors.Is(err, syscall.ESRCH)
+}
+
 func assertGrandchildReaped(t *testing.T, pid int, timeout time.Duration) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)

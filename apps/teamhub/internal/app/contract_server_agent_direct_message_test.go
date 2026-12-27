@@ -28,6 +28,7 @@ func (f *fakeAgentDirectMessageService) Send(
 }
 
 func TestSendAgentDirectMessageUsesAgentBearer(t *testing.T) {
+	t.Parallel()
 	contextToken := "th_agent_" + strings.Repeat("A", 43)
 	invocationID := "agent-invocation-sha256:" + strings.Repeat("b", 64)
 
@@ -66,6 +67,7 @@ func TestSendAgentDirectMessageUsesAgentBearer(t *testing.T) {
 }
 
 func TestSendAgentDirectMessageRejectsInvalidCredentialAndBody(t *testing.T) {
+	t.Parallel()
 	valid := validAgentDirectMessageRequest()
 	validBody := validAgentDirectMessageBody()
 	tests := []struct {
@@ -102,6 +104,7 @@ func TestSendAgentDirectMessageRejectsInvalidCredentialAndBody(t *testing.T) {
 }
 
 func TestSendAgentDirectMessageErrorMapping(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		err    error
 		status int

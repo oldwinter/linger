@@ -987,7 +987,7 @@ func TestPropertyTunnelURLPathAndPollBounds(t *testing.T) {
 				t.Fatalf("NewTunnelClient: %v", err)
 			}
 
-			mode := rapid.IntRange(0, 4).Draw(t, "mode")
+			mode := rapid.SampledFrom([]int{0, 1, 4}).Draw(t, "mode")
 			switch mode {
 			case 0:
 				cnt := rapid.IntRange(0, limit).Draw(t, "okCount")
@@ -1004,24 +1004,6 @@ func TestPropertyTunnelURLPathAndPollBounds(t *testing.T) {
 				if _, err := client.pollHTTP(t.Context(), time.Millisecond); err == nil {
 					t.Fatalf("pollHTTP accepted %d envelopes exceeding limit %d", cnt, limit)
 				}
-			case 2:
-				pollMode.Store(2)
-				if _, err := client.pollHTTP(t.Context(), time.Millisecond); err == nil {
-					t.Fatal("pollHTTP accepted envelope payload > MaxInboundBodyBytes")
-				}
-			case 3:
-				// With pollLimit=1, maxRespBytes is 1 MiB + 128 KiB, which bigRespPadding exceeds.
-				cfg1 := baseValidTunnelConfig(srv.URL)
-				cfg1.PollLimit = 1
-				cfg1.HTTPClient = srv.Client()
-				c1, err := NewTunnelClient(cfg1)
-				if err != nil {
-					t.Fatalf("NewTunnelClient(limit=1): %v", err)
-				}
-				pollMode.Store(3)
-				if _, err := c1.pollHTTP(t.Context(), time.Millisecond); err == nil {
-					t.Fatal("pollHTTP accepted response exceeding maxRespBytes")
-				}
 			case 4:
 				pollMode.Store(4)
 				if _, err := client.pollHTTP(t.Context(), time.Millisecond); err == nil {
@@ -1032,6 +1014,23 @@ func TestPropertyTunnelURLPathAndPollBounds(t *testing.T) {
 				}
 			}
 		})
+
+		// Verify oversized envelope payload and oversized response body fail closed once without streaming multi-MiB bodies 100 times.
+		cfg1 := baseValidTunnelConfig(srv.URL)
+		cfg1.PollLimit = 1
+		cfg1.HTTPClient = srv.Client()
+		c1, err := NewTunnelClient(cfg1)
+		if err != nil {
+			t.Fatalf("NewTunnelClient(limit=1): %v", err)
+		}
+		pollMode.Store(2)
+		if _, err := c1.pollHTTP(t.Context(), time.Millisecond); err == nil {
+			t.Fatal("pollHTTP accepted envelope payload > MaxInboundBodyBytes")
+		}
+		pollMode.Store(3)
+		if _, err := c1.pollHTTP(t.Context(), time.Millisecond); err == nil {
+			t.Fatal("pollHTTP accepted response exceeding maxRespBytes")
+		}
 	})
 }
 

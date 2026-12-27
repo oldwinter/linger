@@ -173,4 +173,79 @@ describe("Composer Document catalog", () => {
       runtime.server.requestsTo("GET", "/v0/library/documents"),
     ).toHaveLength(0);
   });
+
+  it("handles page: null and items: null from shareable documents without crashing", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/library/documents", () => ({
+      items: [],
+      page: null,
+    }));
+    const { result } = renderHook(
+      () =>
+        useComposerDocumentOptions({
+          accountId: "account",
+          roomId: "room",
+          client: runtime.client,
+          draftDocumentIds: [],
+          roomDocuments: [],
+          tenantId: "tenant",
+        }),
+      { wrapper },
+    );
+
+    act(() => result.current.onDocumentQueryChange(""));
+    await waitFor(() =>
+      expect(result.current.shareableDocuments.isSuccess).toBe(true),
+    );
+    expect(result.current.shareableDocuments.hasNextPage).toBe(false);
+    expect(result.current.documents).toEqual([]);
+
+    act(() => result.current.onLoadMoreDocuments());
+    expect(
+      runtime.server.requestsTo("GET", "/v0/library/documents"),
+    ).toHaveLength(1);
+  });
+
+  it("filters null items and handles null search results gracefully", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const validDoc = {
+      capabilities: { manage: true },
+      from: [null, { binding_kind: "room" }],
+      id: "doc-valid",
+      tenant_id: "tenant",
+      title: "Valid Doc",
+      updated_at: "2026-12-26T00:00:00Z",
+    };
+    runtime.server
+      .on("GET", "/v0/library/documents", () => ({
+        items: [null, validDoc],
+        page: null,
+      }))
+      .on("GET", "/v0/library/documents/search", () => ({
+        items: null,
+      }));
+    const { result } = renderHook(
+      () =>
+        useComposerDocumentOptions({
+          accountId: "account",
+          roomId: "room",
+          client: runtime.client,
+          draftDocumentIds: [],
+          roomDocuments: [],
+          tenantId: "tenant",
+        }),
+      { wrapper },
+    );
+
+    act(() => result.current.onDocumentQueryChange("valid"));
+    await waitFor(() =>
+      expect(result.current.shareableDocuments.isSuccess).toBe(true),
+    );
+    await waitFor(() =>
+      expect(
+        runtime.server.requestsTo("GET", "/v0/library/documents/search"),
+      ).toHaveLength(1),
+    );
+    expect(result.current.documents.map(({ id }) => id)).toEqual(["doc-valid"]);
+  });
 });

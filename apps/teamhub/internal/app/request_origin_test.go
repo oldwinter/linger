@@ -16,6 +16,7 @@ import (
 )
 
 func TestRequestOriginLogs(t *testing.T) {
+	t.Parallel()
 	for _, code := range []int{200, 304, 401, 499} {
 		t.Run(strconv.Itoa(code), func(t *testing.T) {
 			var logs bytes.Buffer
@@ -63,6 +64,7 @@ func TestRequestOriginLogs(t *testing.T) {
 }
 
 func TestRequestOriginTrustedProxyChain(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ peer, forwarded, want string }{
 		{"10.0.0.1:80", "198.51.100.1, 10.1.0.1", "198.51.100.1"},
 		{"10.0.0.1:80", "198.51.100.1, 203.0.113.1", "203.0.113.1"},

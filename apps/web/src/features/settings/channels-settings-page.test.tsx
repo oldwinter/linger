@@ -9,6 +9,7 @@ import {
 import { MemoryRouter } from "react-router";
 import { describe, expect, it, vi } from "vitest";
 
+import { InterfaceContext } from "@/features/rooms/interface-mode/workspace-context";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import {
   TeamHubRuntimeProvider,
@@ -406,5 +407,59 @@ describe("ChannelsSettingsPage", () => {
     fireEvent.click(confirmDisconnectBtn);
     await waitFor(() => expect(deleteFn).toHaveBeenCalledTimes(1));
     resolveDelete();
+  });
+
+  it("tucks unconnected Matrix and Mattermost behind a More channels disclosure in Everyday Mode", async () => {
+    const api = {
+      GET: vi.fn(async () => ({
+        data: {
+          available: true,
+          supported_providers: ["wechat", "telegram", "matrix", "mattermost"],
+          bindings: [],
+        },
+      })),
+      POST: vi.fn(),
+      PATCH: vi.fn(),
+      DELETE: vi.fn(),
+    };
+    const everydayValue = {
+      simple: true,
+      mode: "simple" as const,
+      choose: vi.fn(),
+      ComposerTools: () => null,
+      rooms: [],
+      pending: 0,
+      busy: false,
+      openSearch: vi.fn(),
+      openActions: vi.fn(),
+      openSettings: vi.fn(),
+      createRoom: vi.fn(),
+      direct: false,
+      inChat: false,
+    } as unknown as NonNullable<React.ContextType<typeof InterfaceContext>>;
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const runtime = { client: { api } } as unknown as TeamHubRuntime;
+
+    render(
+      <MemoryRouter initialEntries={["/settings/channels"]}>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <InterfaceContext.Provider value={everydayValue}>
+              <ChannelsSettingsPage />
+            </InterfaceContext.Provider>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    const disclosure = await screen.findByTestId<HTMLDetailsElement>(
+      "channels-more-disclosure",
+    );
+    expect(disclosure.open).toBe(false);
+    expect(disclosure.querySelector("summary")).toHaveTextContent(
+      "More channels (2)",
+    );
   });
 });

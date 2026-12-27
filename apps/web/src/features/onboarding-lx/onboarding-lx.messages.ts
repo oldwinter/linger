@@ -47,7 +47,7 @@ export const onboardingLxMessages = defineMessages("onboardingLx", {
   // Card 2: Trust radar & everyday starters
   card2Title: "Your computer is ready — pick a place to start",
   card2Subtitle:
-    "Everything starts cleanly in Simple Mode. Switch to the full workspace anytime from the menu.",
+    "Everything starts cleanly in Everyday Mode. Switch to Engineering Mode anytime from the menu.",
   radarOutboundZero: "0 B outbound",
   radarAuditVerified: "Verified install · Ed25519",
   radarHardwareUnified: "{gpu} · {mem} unified memory",
@@ -100,13 +100,13 @@ export const onboardingLxMessages = defineMessages("onboardingLx", {
   checklistTitle: "Getting started checklist",
   checklistSubtitle: "Go at your own pace — hide this anytime.",
   checklistReopenGuide: "Open interactive guide",
-  checklistHidePill: "Hide home pill",
-  checklistShowPill: "Show home pill",
+  checklistHidePill: "Hide checklist",
+  checklistShowPill: "Show checklist",
   checklistAllDone: "All set — you have explored the essentials.",
   checklistDesktopOnly: "Desktop app",
-  milestoneFirstChatTitle: "Send your first message & check 0 B outbound",
+  milestoneFirstChatTitle: "Send your first message with Another Me",
   milestoneFirstChatDesc:
-    "Start a chat and click the green local badge to inspect traffic.",
+    "Start a conversation and see how Another Me helps right from your workspace.",
   milestoneQuickPanelTitle: "Summon the Quick Panel with {keys}",
   milestoneQuickPanelDesc:
     "Ask Another Me from above any app without switching windows.",
@@ -119,15 +119,15 @@ export const onboardingLxMessages = defineMessages("onboardingLx", {
   milestonePhoneTitle: "Pair your phone with a single QR code",
   milestonePhoneDesc:
     "Keep up with Another Me and approvals while away from your desk.",
-  milestoneExpertTitle: "Preview Expert mode whenever you are ready",
+  milestoneExpertTitle: "Try Engineering Mode when you need full tools",
   milestoneExpertDesc:
-    "Explore the full multi-panel workspace without changing your default.",
+    "Explore the Engineering Mode workspace (you can switch back to Everyday Mode anytime in Settings).",
   milestoneActionGo: "Try",
   milestoneActionOpen: "Open",
   milestoneActionDone: "Done",
 
-  // Simple Mode Settings guardrail
-  settingsBackToSimple: "Back to Simple Chat",
+  // Everyday Mode Settings guardrail
+  settingsBackToSimple: "Back to Everyday Chat",
   settingsEssentialsHeading: "Essentials",
   settingsEssentialModels: "Models & Privacy",
   settingsEssentialShortcuts: "Shortcuts & Desktop",
@@ -136,10 +136,10 @@ export const onboardingLxMessages = defineMessages("onboardingLx", {
   settingsQuickPairPhone: "Quick Pair QR",
   settingsEssentialInterface: "Interface Mode & Profile",
   settingsEssentialGuide: "Onboarding Guide",
-  settingsShowAllExpert: "Show all Expert settings",
+  settingsShowAllExpert: "Show all Engineering settings",
   settingsHideAllExpert: "Back to essentials",
   settingsSimpleNotice:
-    "Showing essentials for Simple Mode. Expand anytime for full controls.",
+    "Showing essentials for Everyday Mode. Expand anytime for full Engineering controls.",
 
   // Unified single-QR phone pairing overlay
   quickPairTitle: "Pair your phone",

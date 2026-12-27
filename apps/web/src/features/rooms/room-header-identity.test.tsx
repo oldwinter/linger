@@ -1,4 +1,5 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
+import type { ContextType } from "react";
 import { describe, expect, it, vi } from "vitest";
 
 import {
@@ -8,6 +9,7 @@ import {
 import type { TeamHubTenantAgent } from "@/features/teamhub/teamhub-types";
 import { translate } from "@/i18n/language";
 import type { AgentComputerIdentity } from "./agent-computer-identity";
+import { InterfaceContext } from "./interface-mode/workspace-context";
 import { RoomHeaderIdentityPill } from "./room-header-identity";
 
 const STUDIO_COMPUTER: AgentComputerIdentity = {
@@ -53,6 +55,67 @@ describe("RoomHeaderIdentityPill mobile layout (#1443) and Wave 2 Agent menu", (
     );
     expect(hostTag).toBeTruthy();
     expect(hostTag).toHaveClass("hidden", "sm:inline-flex");
+    expect(hostTag).not.toHaveClass("inline-flex");
+  });
+
+  it("hides healthy personal-machine AgentHostTag in Everyday Mode while preserving offline/teammate indicators without inline-flex conflict", () => {
+    const simpleValue = {
+      simple: true,
+    } as unknown as ContextType<typeof InterfaceContext>;
+
+    const { container, rerender } = render(
+      <InterfaceContext.Provider value={simpleValue}>
+        <RoomHeaderIdentityPill
+          detailsOpen={false}
+          directAgentComputer={STUDIO_COMPUTER}
+          headerPeer={{
+            display_name: "Codex",
+            id: "actor-codex",
+            kind: "agent",
+            tenant_id: "tenant-1",
+          }}
+          members={[]}
+          onOpenAgent={vi.fn()}
+          onOpenSettings={vi.fn()}
+          onTogglePanel={vi.fn()}
+          roomName="Codex"
+        />
+      </InterfaceContext.Provider>,
+    );
+
+    expect(screen.getByRole("heading", { name: "Codex" })).toBeVisible();
+    expect(container.querySelector("[data-agent-host-tag]")).toBeNull();
+
+    // Offline machine keeps responsive hidden sm:inline-flex tag without bare inline-flex.
+    rerender(
+      <InterfaceContext.Provider value={simpleValue}>
+        <RoomHeaderIdentityPill
+          detailsOpen={false}
+          directAgentComputer={{
+            ...STUDIO_COMPUTER,
+            computer: { ...STUDIO_COMPUTER.computer, online: false },
+          }}
+          headerPeer={{
+            display_name: "Codex",
+            id: "actor-codex",
+            kind: "agent",
+            tenant_id: "tenant-1",
+          }}
+          members={[]}
+          onOpenAgent={vi.fn()}
+          onOpenSettings={vi.fn()}
+          onTogglePanel={vi.fn()}
+          roomName="Codex"
+        />
+      </InterfaceContext.Provider>,
+    );
+
+    const offlineTag = container.querySelector(
+      '[data-agent-host-tag="comp-studio"]',
+    );
+    expect(offlineTag).toBeTruthy();
+    expect(offlineTag).toHaveClass("hidden", "sm:inline-flex");
+    expect(offlineTag).not.toHaveClass("inline-flex");
   });
 
   it("renders sectioned Agent lifecycle actions inside the identity capsule menu with voiceRisk and danger sink", () => {

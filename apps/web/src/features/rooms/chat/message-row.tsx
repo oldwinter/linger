@@ -43,7 +43,7 @@ import { MessageActionButton, TearOffHandle } from "./message-action-button";
 import { openTearOff } from "@/features/pinned-widgets/tear-off";
 import { tearOffMessages } from "@/features/pinned-widgets/tear-off-entry.messages";
 import { useOptionalDeveloperMode } from "@/features/developer-mode/developer-mode-context";
-import { developerModeMessages } from "@/features/developer-mode/developer-mode.messages";
+import type { Message } from "@/i18n/messages";
 import {
   MessageReferenceCitationsSlot,
   saveToHelperMenuItem,
@@ -119,14 +119,13 @@ import { composerMessages } from "./composer.messages";
 import { messageQuoteText } from "./message-quote";
 import { messagePlainText } from "./message-plain-text";
 import { chatMessages } from "./chat.messages";
-import { sideChatMessages } from "../side-chat/side-chat.messages";
 import { OwnMessageReceipts } from "./own-message-receipts";
 import { MessageBubble } from "./message-bubble";
 import { MessageCard } from "./message-card";
 import { AgentMessageReceiptsSlot } from "./action-receipt/action-receipt-slot";
 import { MessageReplyTelemetrySlot } from "./reply-telemetry-lingerx/reply-telemetry-slot";
 import { readAloudMessages } from "../read-aloud-lingerx/read-aloud.messages";
-import { toggleMessageReadAloud } from "../read-aloud-lingerx/read-aloud-controller";
+import { toggleMessageReadAloudLazy } from "../read-aloud-lingerx/read-aloud-launcher";
 import {
   MessageReadAloudSlot,
   resolveReadableAssistantText,
@@ -194,6 +193,17 @@ export type { PendingRoomMessage } from "./pending-room-message";
 const SENDING_NOTICE_DELAY_MS = 1000;
 const EMPTY_ACTOR_KINDS: Readonly<Record<string, "human" | "agent">> = {};
 const EMPTY_DOCUMENT_IDS: ReadonlySet<string> = new Set();
+
+// References `sideChat.forkToSideChat` and `developerMode.inspectTrace` so
+// MessageRow avoids statically pulling both full feature catalogs into Room Chat.
+const forkToSideChatMessage: Message<"Continue in Side Chat…"> = {
+  id: "sideChat.forkToSideChat",
+  source: "Continue in Side Chat…",
+};
+const inspectTraceMessage: Message<"Inspect trace"> = {
+  id: "developerMode.inspectTrace",
+  source: "Inspect trace",
+};
 
 interface MessageRowProps {
   actorDisplayNames: Readonly<Record<string, string>>;
@@ -284,8 +294,31 @@ function MessageQuoteProvider({
   );
 }
 
+let messageRowRenderObserverForTest: ((messageId: string) => void) | null =
+  null;
+
+export function setMessageRowRenderObserverForTest(
+  observer: ((messageId: string) => void) | null,
+) {
+  messageRowRenderObserverForTest = observer;
+}
+
+if (import.meta.env.MODE === "test") {
+  const key = Symbol.for("linger.test.resetRegistry");
+  const g = globalThis as Record<symbol, Set<() => void> | undefined>;
+  (g[key] ??= new Set()).add(() => {
+    messageRowRenderObserverForTest = null;
+  });
+}
+
 export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
   const { message } = props;
+  if (
+    import.meta.env.MODE === "test" &&
+    messageRowRenderObserverForTest !== null
+  ) {
+    messageRowRenderObserverForTest(message.id);
+  }
 
   if (message.card_context_message_id) return null;
   if (message.message_kind === "room_notice") {
@@ -585,6 +618,7 @@ function ConversationMessageRow({
   const readAloudEligible = readAloudText.length > 0;
   const [reactionError, setReactionError] = useState(false);
   const [pinError, setPinError] = useState<string | null>(null);
+  const pinInFlightIdsRef = useRef<Set<string>>(new Set());
   const { cheer, cheerOnAdd } = useReactionCheer();
   const toggleReaction =
     onToggleReaction && currentActorId && messageSupportsReactions(message)
@@ -656,14 +690,27 @@ function ConversationMessageRow({
   const reactionsUnderBubble = Boolean(reactionBar && hasReactions);
   const togglePin = onTogglePin
     ? () => {
+        const messageId = message.id;
+        if (pinInFlightIdsRef.current.has(messageId)) return;
+        pinInFlightIdsRef.current.add(messageId);
         setPinError(null);
-        void onTogglePin(message, isPinned).catch(() =>
-          setPinError(
-            isPinned
-              ? translate(chatMessages.couldNotUnpinMessage)
-              : translate(chatMessages.couldNotPinMessage),
-          ),
-        );
+        let request: Promise<void>;
+        try {
+          request = Promise.resolve(onTogglePin(message, isPinned));
+        } catch (error) {
+          request = Promise.reject(error);
+        }
+        void request
+          .catch(() =>
+            setPinError(
+              isPinned
+                ? translate(chatMessages.couldNotUnpinMessage)
+                : translate(chatMessages.couldNotPinMessage),
+            ),
+          )
+          .finally(() => {
+            pinInFlightIdsRef.current.delete(messageId);
+          });
       }
     : undefined;
   const [contextMenu, setContextMenu] = useState<{
@@ -1455,7 +1502,7 @@ function ConversationMessageActions({
   const isReadingAloud = useIsMessageReadingAloud(message.id);
   const handleToggleReadAloud = () => {
     if (!readAloudEligible || !queryClient) return;
-    toggleMessageReadAloud({
+    toggleMessageReadAloudLazy({
       client: runtime?.client,
       fallbackLanguage: language === "zh-CN" ? "zh" : "en",
       messageId: message.id,
@@ -1559,7 +1606,7 @@ function ConversationMessageActions({
     continueItems.push({
       icon: <Icon icon={GitForkIcon} size={14} />,
       id: "msg-fork-side-chat",
-      label: t(sideChatMessages.forkToSideChat),
+      label: t(forkToSideChatMessage),
       onSelect: () => onForkToSideChat(message),
     });
   }
@@ -1575,7 +1622,7 @@ function ConversationMessageActions({
     continueItems.push({
       icon: <Icon icon={Bug01Icon} size={14} />,
       id: "msg-inspect-trace",
-      label: t(developerModeMessages.inspectTrace),
+      label: t(inspectTraceMessage),
       onSelect: () =>
         devMode.openTraceTarget({
           id: message.id,

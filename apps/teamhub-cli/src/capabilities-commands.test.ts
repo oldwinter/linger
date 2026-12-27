@@ -6,7 +6,12 @@ import { Ajv } from "ajv";
 import addFormats from "ajv-formats";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { runCli } from "./cli.js";
-import { commandSchema, findCommand } from "./domain-commands.js";
+import {
+  commandDefinitions,
+  commandSchema,
+  findCommand,
+} from "./domain-commands.js";
+import zhSynonyms from "./i18n/locales/zh-CN.synonyms.json" with { type: "json" };
 
 const roots: string[] = [];
 
@@ -572,6 +577,106 @@ describe("offline capabilities search", () => {
           `missing "${target}" for "${q}", got ${JSON.stringify(body.matches.map((m) => m.command))}`,
         ).toBe(true);
       }
+    }
+  });
+
+  it("enforces zero ghost keys and full active non-connector coverage in zh-CN.synonyms.json", async () => {
+    const registeredCommands = new Set(
+      commandDefinitions.map((def) => def.command.join(" ")),
+    );
+    const registeredDomains = new Set(
+      commandDefinitions.map((def) => def.command[0]!),
+    );
+    const nonConnectorDomains = new Set(
+      commandDefinitions
+        .filter((def) => !def.toolName.startsWith("connector_"))
+        .map((def) => def.command[0]!),
+    );
+    const nonConnectorCommands = commandDefinitions
+      .filter((def) => !def.toolName.startsWith("connector_"))
+      .map((def) => def.command.join(" "));
+
+    // 1. ZERO ghost domain keys (every domain key resolves to a registered domain).
+    const ghostDomains = Object.keys(zhSynonyms.domains).filter(
+      (domain) => !registeredDomains.has(domain),
+    );
+    expect(
+      ghostDomains,
+      "Ghost domain keys in zh-CN.synonyms.json not present in commandDefinitions",
+    ).toEqual([]);
+
+    // 2. ZERO ghost command keys (every command key resolves to a registered command).
+    const ghostCommands = Object.keys(zhSynonyms.commands).filter(
+      (cmd) => !registeredCommands.has(cmd),
+    );
+    expect(
+      ghostCommands,
+      "Ghost command keys in zh-CN.synonyms.json not present in commandDefinitions",
+    ).toEqual([]);
+
+    // 3. ZERO ghost bridge command targets.
+    const ghostBridges = zhSynonyms.bridges
+      .map((bridge) => bridge.command)
+      .filter((cmd) => !registeredCommands.has(cmd));
+    expect(
+      ghostBridges,
+      "Ghost bridge commands in zh-CN.synonyms.json not present in commandDefinitions",
+    ).toEqual([]);
+
+    // 4. Regression guard: retired commands/domains stay removed.
+    expect(zhSynonyms.domains).not.toHaveProperty("fal");
+    expect(zhSynonyms.domains).not.toHaveProperty("higgsfield");
+    expect(zhSynonyms.commands).not.toHaveProperty("computer accounts list");
+    expect(zhSynonyms.commands).not.toHaveProperty("computer accounts usage");
+
+    // 5. Every active non-connector top-level domain has non-empty Chinese synonym coverage.
+    const missingDomains = [...nonConnectorDomains].sort().filter((domain) => {
+      const terms = (zhSynonyms.domains as Record<string, readonly string[]>)[
+        domain
+      ];
+      return !Array.isArray(terms) || terms.length === 0;
+    });
+    expect(
+      missingDomains,
+      "Active non-connector CLI domains missing from zh-CN.synonyms.json domains",
+    ).toEqual([]);
+
+    // 6. Every active non-connector command has non-empty synonym coverage.
+    const missingCommands = nonConnectorCommands.filter((cmd) => {
+      const terms = (zhSynonyms.commands as Record<string, readonly string[]>)[
+        cmd
+      ];
+      return !Array.isArray(terms) || terms.length === 0;
+    });
+    expect(
+      missingCommands,
+      "Active non-connector CLI commands missing from zh-CN.synonyms.json commands",
+    ).toEqual([]);
+
+    // 7. Smoke-test newly indexed domains and commands in Chinese offline search.
+    const zhQueries: ReadonlyArray<readonly [string, string]> = [
+      ["\u4e2a\u4eba\u76ee\u6807", "pulse goals"],
+      ["\u8bca\u65ad\u534f\u4f5c\u5206\u5de5", "crew diagnose"],
+      ["\u53d1\u8d77\u966a\u5ba1\u56e2\u8fa9\u8bba", "jury run"],
+      ["\u56fe\u7247\u6587\u5b57\u8bc6\u522b", "ocr"],
+      ["\u521b\u5efa\u5de5\u4f5c\u9879", "work-item create"],
+      ["\u5217\u51fa\u81ea\u5b9a\u4e49\u6a21\u578b", "models custom list"],
+      ["\u5217\u51fa\u591a\u6a21\u6001\u6a21\u578b", "models multimodal list"],
+      ["\u67e5\u770b\u786c\u4ef6\u52a0\u901f\u8bbe\u7f6e", "models accel get"],
+      ["\u5217\u51fa\u8fdc\u7a0b\u673a\u5668", "computer hc machines"],
+      ["\u5217\u51fa\u5916\u90e8\u63d0\u95ee\u8005", "channel askers list"],
+    ];
+    for (const [query, expectedCommand] of zhQueries) {
+      const res = await runOffline(["capabilities", "search", query, "--json"]);
+      expect(res.code, query).toBe(0);
+      expect(res.fetcher).not.toHaveBeenCalled();
+      const payload = JSON.parse(res.stdout) as {
+        matches: Array<{ command: string }>;
+      };
+      expect(
+        payload.matches.some((m) => m.command === expectedCommand),
+        `expected "${expectedCommand}" for Chinese query "${query}", got ${JSON.stringify(payload.matches.map((m) => m.command))}`,
+      ).toBe(true);
     }
   });
 });

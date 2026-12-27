@@ -22,6 +22,7 @@ import (
 	"net/http/httptest"
 	"net/http/httptrace"
 	"net/netip"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1015,6 +1016,516 @@ func TestRelaySystemProxyExceptionsRespectWSSPort(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRelayProxyExceptionNormalizationAndEdgeCases(t *testing.T) {
+	t.Parallel()
+
+	t.Run("matchesProxyException", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name       string
+			authority  string
+			exceptions []string
+			want       bool
+		}{
+			// 1. Leading-zero numeric ports (domain and IPv6 brackets).
+			{
+				name:       "leading_zero_port_matches_default_wss_port",
+				authority:  "relay.test.example",
+				exceptions: []string{"relay.test.example:0443"},
+				want:       true,
+			},
+			{
+				name:       "leading_zero_port_matches_explicit_port",
+				authority:  "relay.test.example:443",
+				exceptions: []string{"relay.test.example:000443"},
+				want:       true,
+			},
+			{
+				name:       "leading_zero_custom_port_matches",
+				authority:  "relay.test.example:8443",
+				exceptions: []string{"relay.test.example:08443"},
+				want:       true,
+			},
+			{
+				name:       "leading_zero_target_port_matches_canonical_exception",
+				authority:  "relay.test.example:0443",
+				exceptions: []string{"relay.test.example:443"},
+				want:       true,
+			},
+			{
+				name:       "leading_zero_port_mismatch_does_not_bypass",
+				authority:  "relay.test.example:8443",
+				exceptions: []string{"relay.test.example:0443"},
+				want:       false,
+			},
+			{
+				name:       "ipv6_bracketed_leading_zero_port_matches",
+				authority:  "[::1]:443",
+				exceptions: []string{"[::1]:0443"},
+				want:       true,
+			},
+			{
+				name:       "ipv6_bracketed_unexpanded_matches_canonical",
+				authority:  "[0:0:0:0:0:0:0:1]:0443",
+				exceptions: []string{"[::1]:443"},
+				want:       true,
+			},
+			{
+				name:       "ipv6_bracketed_port_mismatch_does_not_bypass",
+				authority:  "[::1]:8443",
+				exceptions: []string{"[::1]:0443"},
+				want:       false,
+			},
+			// Invalid ports rejected fail-closed.
+			{
+				name:       "invalid_port_zero_rejected",
+				authority:  "relay.test.example",
+				exceptions: []string{"relay.test.example:0", "relay.test.example:0000"},
+				want:       false,
+			},
+			{
+				name:       "invalid_port_above_65535_rejected",
+				authority:  "relay.test.example:443",
+				exceptions: []string{"relay.test.example:65536", "relay.test.example:99999"},
+				want:       false,
+			},
+			{
+				name:       "invalid_port_negative_sign_alpha_empty_rejected",
+				authority:  "relay.test.example:443",
+				exceptions: []string{"relay.test.example:-1", "relay.test.example:+443", "relay.test.example:abc", "relay.test.example:"},
+				want:       false,
+			},
+			{
+				name:       "invalid_target_port_rejected_fail_closed",
+				authority:  "relay.test.example:65536",
+				exceptions: []string{"*"},
+				want:       false,
+			},
+			{
+				name:       "invalid_target_port_zero_rejected_fail_closed",
+				authority:  "relay.test.example:0",
+				exceptions: []string{"relay.test.example:*"},
+				want:       false,
+			},
+			{
+				name:       "extra_colon_in_exception_rejected",
+				authority:  "relay.test.example:443",
+				exceptions: []string{"relay.test.example:443:443"},
+				want:       false,
+			},
+
+			// 2. Wildcard port :*.
+			{
+				name:       "wildcard_port_matches_default_port",
+				authority:  "relay.test.example",
+				exceptions: []string{"relay.test.example:*"},
+				want:       true,
+			},
+			{
+				name:       "wildcard_port_matches_custom_port",
+				authority:  "relay.test.example:8443",
+				exceptions: []string{"relay.test.example:*"},
+				want:       true,
+			},
+			{
+				name:       "wildcard_port_ipv6_matches_any_port",
+				authority:  "[::1]:8443",
+				exceptions: []string{"[::1]:*"},
+				want:       true,
+			},
+			{
+				name:       "wildcard_port_with_wildcard_subdomain_matches",
+				authority:  "relay.test.example:9443",
+				exceptions: []string{"*.test.example:*"},
+				want:       true,
+			},
+			{
+				name:       "wildcard_port_with_leading_dot_subdomain_matches",
+				authority:  "relay.test.example:9443",
+				exceptions: []string{".test.example:*"},
+				want:       true,
+			},
+			{
+				name:       "wildcard_host_and_wildcard_port_matches",
+				authority:  "relay.test.example:9443",
+				exceptions: []string{"*:*"},
+				want:       true,
+			},
+			{
+				name:       "wildcard_port_does_not_match_other_host",
+				authority:  "other.example.org:443",
+				exceptions: []string{"relay.test.example:*"},
+				want:       false,
+			},
+			{
+				name:       "malformed_wildcard_ports_rejected",
+				authority:  "relay.test.example:443",
+				exceptions: []string{"relay.test.example:**", "relay.test.example:44*", "relay.test.example:*43", ":*"},
+				want:       false,
+			},
+
+			// 3. WinINET scheme prefix.
+			{
+				name:       "wininet_https_scheme_matches_default_port",
+				authority:  "relay.test.example",
+				exceptions: []string{"https://relay.test.example"},
+				want:       true,
+			},
+			{
+				name:       "wininet_https_scheme_uppercase_matches",
+				authority:  "relay.test.example:8443",
+				exceptions: []string{"HTTPS://RELAY.TEST.EXAMPLE"},
+				want:       true,
+			},
+			{
+				name:       "wininet_https_scheme_with_leading_zero_port",
+				authority:  "relay.test.example",
+				exceptions: []string{"https://relay.test.example:0443"},
+				want:       true,
+			},
+			{
+				name:       "wininet_https_scheme_with_mismatched_port_does_not_bypass",
+				authority:  "relay.test.example:8443",
+				exceptions: []string{"https://relay.test.example:443"},
+				want:       false,
+			},
+			{
+				name:       "wininet_https_scheme_with_wildcard_port",
+				authority:  "relay.test.example:8443",
+				exceptions: []string{"https://relay.test.example:*"},
+				want:       true,
+			},
+			{
+				name:       "wininet_wss_scheme_matches",
+				authority:  "relay.test.example:8443",
+				exceptions: []string{"wss://relay.test.example:08443"},
+				want:       true,
+			},
+			{
+				name:       "wininet_https_scheme_with_wildcard_host_and_ipv6",
+				authority:  "[::1]:443",
+				exceptions: []string{"https://[::1]:0443"},
+				want:       true,
+			},
+			{
+				name:       "wininet_http_scheme_does_not_bypass_wss_target",
+				authority:  "relay.test.example:8080",
+				exceptions: []string{"http://relay.test.example:8080", "http://relay.test.example"},
+				want:       false,
+			},
+			{
+				name:       "wininet_ws_and_ftp_schemes_do_not_bypass_wss_target",
+				authority:  "relay.test.example",
+				exceptions: []string{"ws://relay.test.example", "ftp://relay.test.example"},
+				want:       false,
+			},
+			{
+				name:       "wininet_malformed_scheme_path_userinfo_rejected",
+				authority:  "relay.test.example",
+				exceptions: []string{"://relay.test.example", "https://", "https://relay.test.example/v1/host", "https://user:pass@relay.test.example"},
+				want:       false,
+			},
+			{
+				name:       "wininet_scheme_with_cidr_like_path_rejected",
+				authority:  "10.1.2.3:443",
+				exceptions: []string{"https://10.0.0.0/8"},
+				want:       false,
+			},
+
+			// 4. Trailing DNS root dot (FQDN) and malformed dots/CIDR/IP preservation.
+			{
+				name:       "fqdn_target_root_dot_matches_plain_exception",
+				authority:  "relay.test.example.",
+				exceptions: []string{"relay.test.example"},
+				want:       true,
+			},
+			{
+				name:       "plain_target_matches_fqdn_exception_root_dot",
+				authority:  "relay.test.example",
+				exceptions: []string{"relay.test.example."},
+				want:       true,
+			},
+			{
+				name:       "fqdn_both_sides_with_scheme_and_leading_zero_port",
+				authority:  "relay.test.example.:0443",
+				exceptions: []string{"https://relay.test.example.:443"},
+				want:       true,
+			},
+			{
+				name:       "fqdn_target_matches_wildcard_and_leading_dot_fqdn_exceptions",
+				authority:  "relay.test.example.",
+				exceptions: []string{"*.test.example."},
+				want:       true,
+			},
+			{
+				name:       "bare_dot_and_wildcard_dot_do_not_match",
+				authority:  "relay.test.example",
+				exceptions: []string{".", "..", "*.", "*.:443", ".:443"},
+				want:       false,
+			},
+			{
+				name:       "double_dot_exception_rejected_fail_closed",
+				authority:  "relay.test.example",
+				exceptions: []string{"relay.test.example..", "relay..test.example"},
+				want:       false,
+			},
+			{
+				name:       "double_dot_target_rejected_fail_closed",
+				authority:  "relay.test.example..",
+				exceptions: []string{"relay.test.example", "*"},
+				want:       false,
+			},
+			{
+				name:       "ip_literal_with_trailing_dot_rejected",
+				authority:  "127.0.0.1:443",
+				exceptions: []string{"127.0.0.1.", "::1."},
+				want:       false,
+			},
+			{
+				name:       "cidr_exceptions_preserved_for_ip_targets",
+				authority:  "10.20.30.40:443",
+				exceptions: []string{"10.0.0.0/8"},
+				want:       true,
+			},
+			{
+				name:       "cidr_ipv6_exception_preserved",
+				authority:  "[::1]:8443",
+				exceptions: []string{"::1/128"},
+				want:       true,
+			},
+			{
+				name:       "cidr_exception_does_not_match_unrelated_ip_or_domain",
+				authority:  "relay.test.example:443",
+				exceptions: []string{"10.0.0.0/8", "10.0.0.0/8."},
+				want:       false,
+			},
+			{
+				name:       "subdomain_exception_does_not_match_suffix_spoofed_host",
+				authority:  "eviltest.example:443",
+				exceptions: []string{"*.test.example", ".test.example"},
+				want:       false,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				if got := matchesProxyException(tc.authority, tc.exceptions); got != tc.want {
+					t.Errorf("matchesProxyException(%q, %v) = %v, want %v", tc.authority, tc.exceptions, got, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("no_proxy_and_resolveRelayProxy_end_to_end", func(t *testing.T) {
+		t.Parallel()
+		sysResolver := fixedSystemProxyResolver(parseWindowsInternetSettingsProxy(
+			true,
+			"127.0.0.1:7890",
+			"relay.test.example:0443;wild.test.example:*;https://wininet.test.example;wss://wss-only.test.example:08443;http://http-only.test.example:8080;fqdn.test.example.",
+		))
+
+		cases := []struct {
+			name      string
+			endpoint  string
+			env       map[string]string
+			wantProxy bool
+		}{
+			{
+				name:      "fqdn_target_matches_no_proxy_without_root_dot",
+				endpoint:  "wss://relay.test.example./v1/host",
+				env:       map[string]string{"HTTPS_PROXY": "http://127.0.0.1:7890", "NO_PROXY": "relay.test.example"},
+				wantProxy: false,
+			},
+			{
+				name:      "plain_target_matches_no_proxy_with_root_dot",
+				endpoint:  "wss://relay.test.example/v1/host",
+				env:       map[string]string{"HTTPS_PROXY": "http://127.0.0.1:7890", "NO_PROXY": "relay.test.example."},
+				wantProxy: false,
+			},
+			{
+				name:      "no_proxy_leading_zero_port_matches_default_wss_port",
+				endpoint:  "wss://relay.test.example/v1/host",
+				env:       map[string]string{"HTTPS_PROXY": "http://127.0.0.1:7890", "NO_PROXY": "relay.test.example:0443"},
+				wantProxy: false,
+			},
+			{
+				name:      "no_proxy_wildcard_port_matches_custom_wss_port",
+				endpoint:  "wss://relay.test.example:8443/v1/host",
+				env:       map[string]string{"HTTPS_PROXY": "http://127.0.0.1:7890", "NO_PROXY": "relay.test.example:*"},
+				wantProxy: false,
+			},
+			{
+				name:      "no_proxy_invalid_ports_and_dots_do_not_bypass",
+				endpoint:  "wss://other.test.example/v1/host",
+				env:       map[string]string{"HTTPS_PROXY": "http://127.0.0.1:7890", "NO_PROXY": "other.test.example:0,other.test.example:65536,other.test.example:abc,other.test.example:-1,.,other.test.example.."},
+				wantProxy: true,
+			},
+			{
+				name:      "no_proxy_cidr_and_domain_coexist",
+				endpoint:  "wss://relay.test.example./v1/host",
+				env:       map[string]string{"HTTPS_PROXY": "http://127.0.0.1:7890", "NO_PROXY": "10.0.0.0/8,relay.test.example"},
+				wantProxy: false,
+			},
+			{
+				name:      "system_proxy_leading_zero_port_bypasses_default_port",
+				endpoint:  "wss://relay.test.example/v1/host",
+				env:       map[string]string{},
+				wantProxy: false,
+			},
+			{
+				name:      "system_proxy_leading_zero_port_does_not_bypass_other_port",
+				endpoint:  "wss://relay.test.example:8443/v1/host",
+				env:       map[string]string{},
+				wantProxy: true,
+			},
+			{
+				name:      "system_proxy_wildcard_port_bypasses_any_port",
+				endpoint:  "wss://wild.test.example:9443/v1/host",
+				env:       map[string]string{},
+				wantProxy: false,
+			},
+			{
+				name:      "system_proxy_wininet_https_prefix_bypasses",
+				endpoint:  "wss://wininet.test.example/v1/host",
+				env:       map[string]string{},
+				wantProxy: false,
+			},
+			{
+				name:      "system_proxy_wininet_wss_prefix_with_leading_zero_port_bypasses",
+				endpoint:  "wss://wss-only.test.example:8443/v1/host",
+				env:       map[string]string{},
+				wantProxy: false,
+			},
+			{
+				name:      "system_proxy_wininet_http_prefix_does_not_bypass_wss",
+				endpoint:  "wss://http-only.test.example:8080/v1/host",
+				env:       map[string]string{},
+				wantProxy: true,
+			},
+			{
+				name:      "system_proxy_fqdn_exception_bypasses_plain_target",
+				endpoint:  "wss://fqdn.test.example/v1/host",
+				env:       map[string]string{},
+				wantProxy: false,
+			},
+			{
+				name:      "system_proxy_fqdn_target_bypasses_plain_exception",
+				endpoint:  "wss://relay.test.example./v1/host",
+				env:       map[string]string{},
+				wantProxy: false,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				target, err := validateProxyRelayTarget(tc.endpoint)
+				if err != nil {
+					t.Fatalf("validateProxyRelayTarget(%q): %v", tc.endpoint, err)
+				}
+				choice, err := resolveRelayProxy(t.Context(), target, envMap(tc.env), sysResolver)
+				if err != nil {
+					t.Fatalf("resolveRelayProxy(%q): %v", tc.endpoint, err)
+				}
+				if got := choice != nil; got != tc.wantProxy {
+					t.Errorf("using proxy = %v, want %v", got, tc.wantProxy)
+				}
+			})
+		}
+
+		t.Run("double_dot_target_rejected_by_validateProxyRelayTarget", func(t *testing.T) {
+			t.Parallel()
+			if _, err := validateProxyRelayTarget("wss://relay.test.example../v1/host"); !errors.Is(err, errRelayProxyTarget) {
+				t.Fatalf("err = %v, want errRelayProxyTarget", err)
+			}
+		})
+	})
+
+	t.Run("isNoProxyMatch_direct_edge_cases", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name    string
+			rawURL  string
+			noProxy string
+			want    bool
+		}{
+			{
+				name:    "fqdn_target_matches_plain_no_proxy",
+				rawURL:  "wss://relay.test.example./v1/host",
+				noProxy: "relay.test.example",
+				want:    true,
+			},
+			{
+				name:    "plain_target_matches_fqdn_no_proxy",
+				rawURL:  "wss://relay.test.example/v1/host",
+				noProxy: "relay.test.example.",
+				want:    true,
+			},
+			{
+				name:    "leading_zero_port_matches",
+				rawURL:  "wss://relay.test.example/v1/host",
+				noProxy: "relay.test.example:0443",
+				want:    true,
+			},
+			{
+				name:    "wildcard_port_matches_custom_port",
+				rawURL:  "wss://relay.test.example:8443/v1/host",
+				noProxy: "relay.test.example:*",
+				want:    true,
+			},
+			{
+				name:    "ipv4_cidr_preserved",
+				rawURL:  "https://10.20.30.40/v1/host",
+				noProxy: "10.0.0.0/8",
+				want:    true,
+			},
+			{
+				name:    "ipv6_bracketed_leading_zero_port",
+				rawURL:  "https://[2001:db8::1]:8443/v1/host",
+				noProxy: "[2001:db8::1]:08443",
+				want:    true,
+			},
+			{
+				name:    "ipv6_bracketed_wildcard_port",
+				rawURL:  "https://[2001:db8::1]:8443/v1/host",
+				noProxy: "[2001:db8::1]:*",
+				want:    true,
+			},
+			{
+				name:    "bare_dot_and_double_dot_do_not_bypass",
+				rawURL:  "wss://relay.test.example./v1/host",
+				noProxy: ".,..,relay.test.example..",
+				want:    false,
+			},
+			{
+				name:    "invalid_ports_do_not_bypass",
+				rawURL:  "wss://relay.test.example/v1/host",
+				noProxy: "relay.test.example:0,relay.test.example:65536,relay.test.example:abc,relay.test.example:-1",
+				want:    false,
+			},
+			{
+				name:    "double_dot_target_fails_closed",
+				rawURL:  "wss://relay.test.example../v1/host",
+				noProxy: "relay.test.example,*",
+				want:    false,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				u, err := url.Parse(tc.rawURL)
+				if err != nil {
+					t.Fatalf("url.Parse(%q): %v", tc.rawURL, err)
+				}
+				if got := isNoProxyMatch(u, tc.noProxy); got != tc.want {
+					t.Errorf("isNoProxyMatch(%q, %q) = %v, want %v", tc.rawURL, tc.noProxy, got, tc.want)
+				}
+			})
+		}
+	})
 }
 
 // Scenario F: macOS `scutil --proxy` and Windows Internet Settings parsing,

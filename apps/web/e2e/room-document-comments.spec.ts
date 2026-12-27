@@ -22,8 +22,14 @@ test("keeps the empty Comments drawer inside a narrow viewport", async ({
   try {
     await alice.waitForSaveStatus("Saved");
     await alice.page.setViewportSize({ height: 844, width: 390 });
+    await expect(
+      alice.surface.getByRole("button", { name: "Comments", exact: true }),
+    ).toBeHidden();
     await alice.surface
-      .getByRole("button", { name: "Comments", exact: true })
+      .getByRole("button", { name: "More Document actions", exact: true })
+      .click();
+    await alice.page
+      .getByRole("menuitem", { name: "Comments", exact: true })
       .click();
     const comments = alice.surface.getByRole("complementary", {
       name: "All Document comments",

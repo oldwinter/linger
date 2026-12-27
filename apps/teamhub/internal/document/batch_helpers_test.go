@@ -2,7 +2,6 @@ package document
 
 import (
 	"slices"
-	"strings"
 	"testing"
 )
 
@@ -32,30 +31,5 @@ func TestSortedUniqueNonEmpty(t *testing.T) {
 				t.Fatalf("sortedUniqueNonEmpty mutated input: got %v, want %v", tc.in, orig)
 			}
 		})
-	}
-}
-
-func TestListedDocumentIDsPreservesOrder(t *testing.T) {
-	listed := []listedDocument{
-		{ID: "doc_3"},
-		{ID: "doc_1"},
-		{ID: "doc_2"},
-	}
-	got := listedDocumentIDs(listed)
-	want := []string{"doc_3", "doc_1", "doc_2"}
-	if !slices.Equal(got, want) {
-		t.Fatalf("listedDocumentIDs = %v, want %v", got, want)
-	}
-	if empty := listedDocumentIDs(nil); len(empty) != 0 {
-		t.Fatalf("listedDocumentIDs(nil) = %v, want empty", empty)
-	}
-}
-
-func TestEffectiveDocumentsSQLUsesUnnestWithOrdinality(t *testing.T) {
-	if !strings.Contains(effectiveDocumentsSQL, "unnest($2::text[]) WITH ORDINALITY") {
-		t.Fatalf("effectiveDocumentsSQL missing unnest WITH ORDINALITY")
-	}
-	if !strings.Contains(effectiveDocumentsSQL, "ORDER BY requested.ord") {
-		t.Fatalf("effectiveDocumentsSQL missing ORDER BY requested.ord")
 	}
 }

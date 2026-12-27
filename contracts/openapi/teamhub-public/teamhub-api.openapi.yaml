@@ -4505,6 +4505,39 @@ paths:
           $ref: '../components/common.yaml#/components/responses/NotFound'
         '500':
           $ref: '../components/common.yaml#/components/responses/InternalError'
+  /v0/rooms/{roomId}/activity-group-summaries/batch:
+    parameters:
+      - $ref: '#/components/parameters/RoomId'
+    post:
+      tags: [Messages]
+      operationId: batchActivityGroupSummaries
+      summary: Read cached one-line human summaries for collapsed Room activity groups and queue misses asynchronously.
+      description: >-
+        Non-blocking batch lookup scoped to the authenticated Room member.
+        Returns persisted summaries immediately and queues up to 12 cache misses
+        (newest first) for asynchronous background generation unless read_only
+        is true or Air-Gapped mode has no loaded local model.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '../components/activity-group-summary.yaml#/components/schemas/ActivityGroupSummaryBatchRequest'
+      responses:
+        '200':
+          description: Cached summaries and pending segment keys.
+          content:
+            application/json:
+              schema:
+                $ref: '../components/activity-group-summary.yaml#/components/schemas/ActivityGroupSummaryBatchResponse'
+        '400':
+          $ref: '../components/common.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
+        '500':
+          $ref: '../components/common.yaml#/components/responses/InternalError'
   /v0/rooms/{roomId}/runtime-presentation-runs:
     parameters:
       - $ref: '#/components/parameters/RoomId'
@@ -6852,6 +6885,8 @@ paths:
           $ref: '../components/common.yaml#/components/responses/Conflict'
         '503':
           $ref: '../components/common.yaml#/components/responses/ServiceUnavailable'
+  /v0/tenants/{tenantId}/personal-wiki/documents/{documentId}/versions/{documentVersionId}/rollback:
+    $ref: '../paths/teamhub-public-wiki-rollback-lingerx.yaml#/personalWikiDocumentVersionRollback'
   /v0/documents/batch-trash:
     post:
       tags: [Documents]
@@ -8839,6 +8874,16 @@ paths:
         '403': { $ref: '../components/common.yaml#/components/responses/Forbidden' }
         '404': { $ref: '../components/common.yaml#/components/responses/NotFound' }
         '503': { $ref: '../components/common.yaml#/components/responses/ServiceUnavailable' }
+  /v0/tenants/{tenantId}/me/meetings/preferences:
+    $ref: '../paths/teamhub-public-meeting-workspace-lingerx.yaml#/meetingWorkspacePreferences'
+  /v0/tenants/{tenantId}/me/meetings/templates:
+    $ref: '../paths/teamhub-public-meeting-workspace-lingerx.yaml#/meetingSummaryTemplates'
+  /v0/tenants/{tenantId}/me/meetings/templates/{templateId}:
+    $ref: '../paths/teamhub-public-meeting-workspace-lingerx.yaml#/meetingSummaryTemplate'
+  /v0/tenants/{tenantId}/me/meetings/templates/{templateId}/favorite:
+    $ref: '../paths/teamhub-public-meeting-workspace-lingerx.yaml#/meetingSummaryTemplateFavorite'
+  /v0/tenants/{tenantId}/me/meetings/series-defaults/{calendarSeriesId}:
+    $ref: '../paths/teamhub-public-meeting-workspace-lingerx.yaml#/meetingSeriesTemplateDefault'
   /v0/tenants/{tenantId}/me/meetings/{captureSessionId}:
     parameters:
       - $ref: '#/components/parameters/TenantId'
@@ -8853,6 +8898,16 @@ paths:
           description: The meeting no longer shows in this Human's Meetings.
         '401': { $ref: '../components/common.yaml#/components/responses/Unauthenticated' }
         '404': { $ref: '../components/common.yaml#/components/responses/NotFound' }
+  /v0/tenants/{tenantId}/me/meetings/{captureSessionId}/memo:
+    $ref: '../paths/teamhub-public-meeting-workspace-lingerx.yaml#/meetingMemo'
+  /v0/tenants/{tenantId}/me/meetings/{captureSessionId}/share:
+    $ref: '../paths/teamhub-public-meeting-workspace-lingerx.yaml#/meetingShare'
+  /v0/tenants/{tenantId}/me/meetings/{captureSessionId}/transcript:
+    $ref: '../paths/teamhub-public-meeting-workspace-lingerx.yaml#/meetingTranscript'
+  /v0/tenants/{tenantId}/me/meetings/{captureSessionId}/transcript/edits:
+    $ref: '../paths/teamhub-public-meeting-workspace-lingerx.yaml#/meetingTranscriptEdits'
+  /v0/tenants/{tenantId}/me/meetings/{captureSessionId}/speakers/{speakerId}:
+    $ref: '../paths/teamhub-public-meeting-workspace-lingerx.yaml#/meetingSpeaker'
   /v0/tenants/{tenantId}/me/meetings/{captureSessionId}/summary/regenerate:
     parameters:
       - $ref: '#/components/parameters/TenantId'
@@ -8860,8 +8915,13 @@ paths:
     post:
       tags: [Personal Wiki]
       operationId: regenerateMeetingSummary
-      summary: Queue regeneration of an unavailable meeting summary for the authenticated Human.
-      description: Resets the durable summary trigger and any summary-less checkpoint for this recording so Memory regenerates the personal summary. Idempotent when the summary is already pending or ready.
+      summary: Queue generation or regeneration of a meeting summary for the authenticated Human.
+      description: Resets the durable summary trigger and any summary-less checkpoint (or forces regeneration when force is true) with optional template_id, length_mode, and calendar_series_id. Idempotent when already pending or ready without force.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: '../components/meeting-workspace-lingerx.yaml#/components/schemas/MeetingSummaryRegenerateOptionsRequest' }
       responses:
         '200':
           description: Updated summary lifecycle state for this meeting.
@@ -9415,6 +9475,24 @@ paths:
     $ref: '../paths/teamhub-public-ops-canvas-lingerx.yaml#/tenantOpsCanvasHandoffWireApprove'
   /v0/tenants/{tenantId}/ops-canvas/handoff-wires/{wireId}/reject:
     $ref: '../paths/teamhub-public-ops-canvas-lingerx.yaml#/tenantOpsCanvasHandoffWireReject'
+  /v0/tenants/{tenantId}/ops-canvas/zones:
+    $ref: '../paths/teamhub-public-ops-canvas-lingerx.yaml#/tenantOpsCanvasZones'
+  /v0/tenants/{tenantId}/ops-canvas/zones/{zoneId}:
+    $ref: '../paths/teamhub-public-ops-canvas-lingerx.yaml#/tenantOpsCanvasZone'
+  /v0/tenants/{tenantId}/ops-canvas/zones/{zoneId}/members:
+    $ref: '../paths/teamhub-public-ops-canvas-lingerx.yaml#/tenantOpsCanvasZoneMembers'
+  /v0/tenants/{tenantId}/ops-canvas/zones/{zoneId}/members/{memberKind}/{memberId}:
+    $ref: '../paths/teamhub-public-ops-canvas-lingerx.yaml#/tenantOpsCanvasZoneMember'
+  /v0/tenants/{tenantId}/ops-canvas/zones/{zoneId}/pause:
+    $ref: '../paths/teamhub-public-ops-canvas-lingerx.yaml#/tenantOpsCanvasZonePause'
+  /v0/tenants/{tenantId}/ops-canvas/zones/{zoneId}/resume:
+    $ref: '../paths/teamhub-public-ops-canvas-lingerx.yaml#/tenantOpsCanvasZoneResume'
+  /v0/tenants/{tenantId}/ops-canvas/zones/{zoneId}/archive:
+    $ref: '../paths/teamhub-public-ops-canvas-lingerx.yaml#/tenantOpsCanvasZoneArchive'
+  /v0/tenants/{tenantId}/ops-canvas/context:
+    $ref: '../paths/teamhub-public-ops-canvas-lingerx.yaml#/tenantOpsCanvasMountedContext'
+  /v0/tenants/{tenantId}/ops-canvas/mobile-outline:
+    $ref: '../paths/teamhub-public-ops-canvas-lingerx.yaml#/tenantOpsCanvasMobileOutline'
   /v0/tenants/{tenantId}/personal-pulse/moments:
     $ref: '../paths/teamhub-public-personal-pulse.yaml#/tenantPersonalMomentsEdition'
   /v0/tenants/{tenantId}/personal-pulse/moments/feedback:
@@ -9847,6 +9925,12 @@ components:
       $ref: '../components/room-documents.yaml#/components/schemas/Document'
     DocumentVersion:
       $ref: '../components/room-documents.yaml#/components/schemas/DocumentVersion'
+    PersonalWikiDocumentVersionRollbackRequest:
+      $ref: '../paths/teamhub-public-wiki-rollback-lingerx.yaml#/components/schemas/PersonalWikiDocumentVersionRollbackRequest'
+    PersonalWikiDocumentVersionRollbackStatus:
+      $ref: '../paths/teamhub-public-wiki-rollback-lingerx.yaml#/components/schemas/PersonalWikiDocumentVersionRollbackStatus'
+    PersonalWikiDocumentVersionRollbackResult:
+      $ref: '../paths/teamhub-public-wiki-rollback-lingerx.yaml#/components/schemas/PersonalWikiDocumentVersionRollbackResult'
     DocumentRevisionInput:
       $ref: '../components/room-documents.yaml#/components/schemas/DocumentRevisionInput'
     DocumentPublicationGroupItemsResponse:

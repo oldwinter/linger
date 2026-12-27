@@ -11,6 +11,7 @@ import { createMemoryRouter, MemoryRouter, RouterProvider } from "react-router";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { AirgapProvider } from "@/features/airgap/airgap-context";
+import { InterfaceContext } from "@/features/rooms/interface-mode/workspace-context";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { VoiceSettingsPage } from "@/features/voice-settings/voice-settings-page";
 import { DEFAULT_VOICE_SETTINGS } from "@/features/voice-settings/voice-settings-queries";
@@ -50,6 +51,7 @@ function setup(
   options: {
     airgap?: boolean;
     delayed?: Promise<void>;
+    delayedRefetch?: () => Promise<void> | undefined;
     engine?: "missing" | "installable";
     free?: number | null;
     refuseOnce?: boolean;
@@ -57,11 +59,14 @@ function setup(
     busy?: boolean;
     denied?: boolean;
     platform?: string;
+    arch?: string;
     page?: "voice" | "models";
     readonly?: boolean;
+    simple?: boolean;
     status?: "error" | "unavailable";
     offline?: boolean;
     wrongTarget?: boolean;
+    unknownHost?: boolean;
   } = {},
 ) {
   const runtime = createTestTeamHubRuntime();
@@ -70,6 +75,7 @@ function setup(
   });
   const actions: unknown[] = [];
   const probes: string[] = [];
+  const modelRefreshes: string[] = [];
   let repaired = false;
   const computer = {
     computer_id: "mac",
@@ -81,9 +87,13 @@ function setup(
     { ...runtime.seed.localComputers[0]!, ...computer },
   ];
   runtime.server
-    .on("POST", `${root}local-models`, () =>
-      Response.json({ action: "refresh", computer_id: "mac" }, { status: 202 }),
-    )
+    .on("POST", `${root}local-models`, ({ params }) => {
+      modelRefreshes.push(params.computerId ?? "");
+      return Response.json(
+        { action: "refresh", computer_id: params.computerId },
+        { status: 202 },
+      );
+    })
     .on("GET", "/v0/tenants/{tenantId}/voice-settings", () => ({
       ...DEFAULT_VOICE_SETTINGS,
       local_computer_id: "mac",
@@ -131,6 +141,8 @@ function setup(
     .on("GET", `${root}local-models/multimodal-status`, async ({ params }) => {
       probes.push(params.tenantId ?? "");
       if (params.tenantId === tenantId) await options.delayed;
+      const refetchWait = options.delayedRefetch?.();
+      if (refetchWait) await refetchWait;
       if (options.status === "error")
         return Response.json({ code: "UNAVAILABLE" }, { status: 503 });
       return {
@@ -172,7 +184,7 @@ function setup(
           display_name: "Studio",
           status: options.offline ? "offline" : "online",
           host:
-            params.computerId === "unknown"
+            params.computerId === "unknown" || options.unknownHost
               ? undefined
               : {
                   ...host,
@@ -180,6 +192,7 @@ function setup(
                     params.computerId === "pc"
                       ? "windows"
                       : (options.platform ?? host.platform),
+                  arch: options.arch ?? host.arch,
                   disk_free_bytes:
                     options.free === null
                       ? undefined
@@ -244,33 +257,48 @@ function setup(
         { initialEntries: [`/t/${tenantId}/settings/${options.page}`] },
       )
     : undefined;
-  const panels = (computerId: string, tenant = tenantId) => (
-    <QueryClientProvider client={client}>
-      <TeamHubRuntimeProvider runtime={runtime}>
-        <AirgapProvider initialState={{ enabled: options.airgap ?? false }}>
-          {router ? (
-            <RouterProvider router={router} />
-          ) : (
-            <MemoryRouter>
-              {(["asr", "tts"] as const).map((mode) => (
-                <VoiceModelsUnifiedSection
-                  key={mode}
-                  mode={mode}
-                  computerId={computerId}
-                  computerName="Studio"
-                  computerOffline={false}
-                  tenantId={tenant}
-                />
-              ))}
-            </MemoryRouter>
-          )}
-        </AirgapProvider>
-      </TeamHubRuntimeProvider>
-    </QueryClientProvider>
-  );
+  const everydayContext = options.simple
+    ? ({ simple: true } as unknown as NonNullable<
+        React.ContextType<typeof InterfaceContext>
+      >)
+    : null;
+  const panels = (computerId: string, tenant = tenantId) => {
+    const content = (
+      <QueryClientProvider client={client}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <AirgapProvider initialState={{ enabled: options.airgap ?? false }}>
+            {router ? (
+              <RouterProvider router={router} />
+            ) : (
+              <MemoryRouter>
+                {(["asr", "tts"] as const).map((mode) => (
+                  <VoiceModelsUnifiedSection
+                    key={mode}
+                    mode={mode}
+                    computerId={computerId}
+                    computerName="Studio"
+                    computerOffline={false}
+                    tenantId={tenant}
+                  />
+                ))}
+              </MemoryRouter>
+            )}
+          </AirgapProvider>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>
+    );
+    return everydayContext ? (
+      <InterfaceContext.Provider value={everydayContext}>
+        {content}
+      </InterfaceContext.Provider>
+    ) : (
+      content
+    );
+  };
   const { rerender } = render(panels("mac"));
   return {
     actions,
+    modelRefreshes,
     probes,
     select: (id: string, tenant?: string) => rerender(panels(id, tenant)),
   };
@@ -528,6 +556,196 @@ describe("Voice downloads on the selected computer", () => {
         expect(actions).toHaveLength(1);
       } finally {
         await setLanguage("en");
+      }
+    },
+  );
+
+  it.each(["en", "zh-CN"] as const)(
+    "keeps platform reason, aria-describedby target, and Check again visible in Everyday Mode (%s) without leaking engineering badges",
+    async (lang) => {
+      await setLanguage(lang);
+      try {
+        const incompatible = setup({
+          page: "voice",
+          platform: "windows",
+          simple: true,
+        });
+        const expectedPlatform =
+          lang === "en"
+            ? /Requires Apple Silicon/
+            : /\u9700\u8981 Apple \u82af\u7247 Mac/;
+        for (const pattern of [/Qwen3-ASR/, /Qwen3-TTS/]) {
+          const button = await screen.findByRole("button", { name: pattern });
+          expect(button).toBeDisabled();
+          const describedBy = button.getAttribute("aria-describedby");
+          expect(describedBy).toBeTruthy();
+          const target = document.getElementById(describedBy!);
+          expect(target).not.toBeNull();
+          expect(target).toBeVisible();
+          expect(button).toHaveAccessibleDescription(expectedPlatform);
+        }
+        expect(document.querySelector("[data-voice-engine-badge]")).toBeNull();
+        expect(incompatible.probes).toEqual([]);
+
+        cleanup();
+
+        const config: {
+          page: "voice";
+          simple: true;
+          status?: "error";
+        } = { page: "voice", simple: true, status: "error" };
+        setup(config);
+        const asrButton = await screen.findByRole("button", {
+          name: /Qwen3-ASR/,
+        });
+        await waitFor(() => expect(asrButton).toBeDisabled());
+        const describedBy = asrButton.getAttribute("aria-describedby");
+        expect(describedBy).toBeTruthy();
+        expect(document.getElementById(describedBy!)).toBeVisible();
+        const checkAgain = await screen.findByRole("button", {
+          name:
+            lang === "en"
+              ? /Check again.*Qwen3-ASR/
+              : /\u91cd\u65b0\u68c0\u67e5.*Qwen3-ASR/,
+        });
+        delete config.status;
+        fireEvent.click(checkAgain);
+        await waitFor(() => expect(asrButton).toBeEnabled());
+        expect(asrButton.getAttribute("aria-describedby")).toBeNull();
+        expect(document.querySelector("[data-voice-engine-badge]")).toBeNull();
+      } finally {
+        await setLanguage("en");
+      }
+    },
+  );
+
+  it("shows airgap block and Intel Mac incompatibility with valid aria-describedby in Everyday Mode", async () => {
+    setup({
+      page: "voice",
+      simple: true,
+      airgap: true,
+    });
+    for (const button of await downloads()) {
+      expect(button).toBeDisabled();
+      const describedBy = button.getAttribute("aria-describedby");
+      expect(describedBy).toBeTruthy();
+      expect(document.getElementById(describedBy!)).toBeVisible();
+      expect(button).toHaveAccessibleDescription(/Air-Gapped Mode/);
+    }
+    cleanup();
+
+    setup({
+      page: "voice",
+      simple: true,
+      platform: "darwin",
+      arch: "x86_64",
+    });
+    for (const button of await downloads()) {
+      expect(button).toBeDisabled();
+      const describedBy = button.getAttribute("aria-describedby");
+      expect(describedBy).toBeTruthy();
+      expect(document.getElementById(describedBy!)).toBeVisible();
+      expect(button).toHaveAccessibleDescription(/Requires Apple Silicon/);
+    }
+  });
+
+  it("shows low-disk warning without platform mismatch in Everyday Mode on Apple Silicon", async () => {
+    setup({
+      page: "voice",
+      simple: true,
+      free: 2_300_000_000,
+    });
+    const asrButton = await screen.findByRole("button", {
+      name: /Download Qwen3-ASR/,
+    });
+    await waitFor(() => expect(asrButton).toBeEnabled());
+    const describedBy = asrButton.getAttribute("aria-describedby");
+    expect(describedBy).toBeTruthy();
+    const target = document.getElementById(describedBy!);
+    expect(target).toBeVisible();
+    expect(asrButton).toHaveAccessibleDescription(/short by about/);
+    expect(asrButton).not.toHaveAccessibleDescription(/Requires Apple Silicon/);
+  });
+
+  it("provides Check again recovery when computer.host is initially unknown and enables download once Apple Silicon arrives", async () => {
+    const config: {
+      unknownHost: boolean;
+      platform?: string;
+    } = { unknownHost: true };
+    const { probes, modelRefreshes } = setup(config);
+    const buttons = await downloads();
+    for (const button of buttons) {
+      expect(button).toBeDisabled();
+      expect(button).toHaveAccessibleDescription(/reported its chip/);
+    }
+    expect(probes).toEqual([]);
+    const checkAgain = await screen.findByRole("button", {
+      name: /Check again.*Qwen3-ASR/,
+    });
+    config.unknownHost = false;
+    fireEvent.click(checkAgain);
+    await waitFor(() => expect(modelRefreshes).toEqual(["mac"]));
+    for (const button of buttons) {
+      await waitFor(() => expect(button).toBeEnabled());
+    }
+    expect(probes).toEqual([tenantId]);
+  });
+
+  it("updates unknown host to platform-unsupported without probing capabilities when recheck returns Windows", async () => {
+    const config: {
+      unknownHost: boolean;
+      platform?: string;
+    } = { unknownHost: true };
+    const { probes } = setup(config);
+    const buttons = await downloads();
+    const checkAgain = await screen.findByRole("button", {
+      name: /Check again.*Qwen3-ASR/,
+    });
+    config.unknownHost = false;
+    config.platform = "windows";
+    fireEvent.click(checkAgain);
+    for (const button of buttons) {
+      await waitFor(() =>
+        expect(button).toHaveAccessibleDescription(/Requires Apple Silicon/),
+      );
+      expect(button).toBeDisabled();
+    }
+    expect(
+      screen.queryByRole("button", { name: /Check again.*Qwen3-ASR/ }),
+    ).toBeNull();
+    expect(probes).toEqual([]);
+  });
+
+  it.each(["error", "unavailable"] as const)(
+    "shows checking state while refetching capabilities after %s",
+    async (initialStatus) => {
+      const refetchGate: { current?: ReturnType<typeof deferred> } = {};
+      const config: {
+        status?: "error" | "unavailable";
+        delayedRefetch?: () => Promise<void> | undefined;
+      } = {
+        status: initialStatus,
+        delayedRefetch: () => refetchGate.current?.promise,
+      };
+      setup(config);
+      const buttons = await downloads();
+      const checkAgain = await screen.findByRole("button", {
+        name: /Check again.*Qwen3-ASR/,
+      });
+      expect(buttons[0]).toHaveAccessibleDescription(/confirm voice support/);
+      const nextRequest = deferred();
+      refetchGate.current = nextRequest;
+      delete config.status;
+      fireEvent.click(checkAgain);
+      await waitFor(() =>
+        expect(buttons[0]).toHaveAccessibleDescription(/Checking/),
+      );
+      expect(
+        screen.queryByRole("button", { name: /Check again.*Qwen3-ASR/ }),
+      ).toBeNull();
+      await act(async () => nextRequest.resolve());
+      for (const button of buttons) {
+        await waitFor(() => expect(button).toBeEnabled());
       }
     },
   );

@@ -883,7 +883,8 @@ describe("Companion diagnostics guard, config, and network activity", () => {
 
   it("records Companion metadata checks, outbound traffic, and air-gapped blocks without leaking paths or secrets", async () => {
     recordCompanionActivity({
-      target: "https://user:secret@companion.lingerx.dev/v1/vaults/v1?jwt=abc",
+      target:
+        "https://user:secret@companion.lingerx.dev/v1/vaults/v1?jwt=tok_xyz999",
       kind: "entitlement",
       state: "blocked",
       reason: "air_gapped",
@@ -903,7 +904,9 @@ describe("Companion diagnostics guard, config, and network activity", () => {
       received: 0,
       estimated: false,
     });
-    expect(JSON.stringify(blockedEvents)).not.toMatch(/secret|vaults|jwt|abc/);
+    expect(JSON.stringify(blockedEvents)).not.toMatch(
+      /secret|vaults|jwt|tok_xyz999/,
+    );
 
     desktopActivity(true);
 

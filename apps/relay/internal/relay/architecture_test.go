@@ -95,6 +95,7 @@ var relaySlogAttrConstructors = map[string]bool{
 }
 
 func TestRelayStatelessAndConfigOnlyEnv(t *testing.T) {
+	t.Parallel()
 	files, violations, err := checkRelayStatelessAndConfigEnv(os.DirFS("../.."))
 	if err != nil {
 		t.Fatal(err)
@@ -108,6 +109,7 @@ func TestRelayStatelessAndConfigOnlyEnv(t *testing.T) {
 }
 
 func TestRelayStatelessAndConfigOnlyEnvRules(t *testing.T) {
+	t.Parallel()
 	cases := map[string]fstest.MapFS{
 		"database/sql import": {
 			"internal/relay/db.go": {Data: []byte("package relay\n\nimport _ \"database/sql\"\n")},
@@ -158,6 +160,7 @@ func TestRelayStatelessAndConfigOnlyEnvRules(t *testing.T) {
 }
 
 func TestRelaySlogConventions(t *testing.T) {
+	t.Parallel()
 	callsByPkg, violations, err := checkRelaySlogConventions(os.DirFS("../.."))
 	if err != nil {
 		t.Fatal(err)
@@ -173,6 +176,7 @@ func TestRelaySlogConventions(t *testing.T) {
 }
 
 func TestRelaySlogConventionsRules(t *testing.T) {
+	t.Parallel()
 	cases := map[string]fstest.MapFS{
 		"relay missing prefix": {
 			"internal/relay/log.go": {Data: []byte("package relay\n\nfunc f(s *Server) { s.logger.Info(\"host_online\", \"host_id\", \"h\") }\n")},

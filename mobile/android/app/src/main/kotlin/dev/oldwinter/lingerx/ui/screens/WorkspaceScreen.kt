@@ -51,6 +51,7 @@ import dev.oldwinter.lingerx.core.WorkspaceAccessState
 import dev.oldwinter.lingerx.core.WorkspaceController
 import dev.oldwinter.lingerx.core.WorkspaceSegment
 import dev.oldwinter.lingerx.core.WorkspaceSummaryDto
+import dev.oldwinter.lingerx.ui.components.PullToRefreshThresholdHaptic
 import dev.oldwinter.lingerx.ui.components.TownBadge
 import dev.oldwinter.lingerx.ui.components.TownCompactIconButton
 import dev.oldwinter.lingerx.ui.components.TownEmptyState
@@ -142,6 +143,7 @@ fun WorkspaceScreen(
     val activeWorkspace = ui.activeWorkspace
     var filesSearchOpen by rememberSaveable(activeWorkspace?.id) { mutableStateOf(false) }
     val pullState = rememberPullToRefreshState()
+    PullToRefreshThresholdHaptic(pullState)
 
     Column(
         modifier = modifier
