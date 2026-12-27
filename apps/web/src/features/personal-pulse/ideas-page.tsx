@@ -216,12 +216,28 @@ function ideaCountsEqual(a: IdeaStatusCounts, b: IdeaStatusCounts): boolean {
   );
 }
 
+function isPersonalIdeaRecord(value: unknown): value is PersonalIdea {
+  return (
+    value !== null &&
+    typeof value === "object" &&
+    typeof (value as { id?: unknown }).id === "string" &&
+    (value as { id: string }).id.length > 0
+  );
+}
+
+function safeIdeaList(
+  items: readonly PersonalIdea[] | null | undefined,
+): PersonalIdea[] {
+  return Array.isArray(items) ? items.filter(isPersonalIdeaRecord) : [];
+}
+
 function countIdeasByStatus(items: readonly PersonalIdea[]): IdeaStatusCounts {
   let dismissed = 0;
   let fresh = 0;
   let incubating = 0;
   let promoted = 0;
   for (const item of items) {
+    if (!isPersonalIdeaRecord(item)) continue;
     if (item.status === "incubating") incubating += 1;
     else if (item.status === "promoted") promoted += 1;
     else if (item.status === "dismissed") dismissed += 1;
@@ -271,12 +287,18 @@ function IdeasPageContent({ tenantId }: { readonly tenantId: string }) {
   const activeScopeRef = useRef(tenantId);
   const scopeSeqRef = useRef(0);
   const distillSeqRef = useRef(0);
+  const captureInFlightRef = useRef(false);
+  const distillInFlightRef = useRef(false);
   useEffect(() => {
     activeScopeRef.current = tenantId;
     scopeSeqRef.current += 1;
+    captureInFlightRef.current = false;
+    distillInFlightRef.current = false;
     return () => {
       activeScopeRef.current = "";
       scopeSeqRef.current += 1;
+      captureInFlightRef.current = false;
+      distillInFlightRef.current = false;
     };
   }, [tenantId]);
 
@@ -335,11 +357,11 @@ function IdeasPageContent({ tenantId }: { readonly tenantId: string }) {
     ? undefined
     : ideasQuery.data;
   const activeItems = useMemo(
-    () => (Array.isArray(activeResponse?.items) ? activeResponse.items : []),
+    () => safeIdeaList(activeResponse?.items),
     [activeResponse?.items],
   );
   const rawItems = useMemo(
-    () => (Array.isArray(ideasQuery.data?.items) ? ideasQuery.data.items : []),
+    () => safeIdeaList(ideasQuery.data?.items),
     [ideasQuery.data?.items],
   );
   const serverCounts = useMemo(
@@ -370,11 +392,7 @@ function IdeasPageContent({ tenantId }: { readonly tenantId: string }) {
     const allServerCounts = normalizeIdeaCounts(allFallbackResponse.counts);
     const nextCounts = hasPositiveIdeaCounts(allServerCounts)
       ? allServerCounts
-      : countIdeasByStatus(
-          Array.isArray(allFallbackResponse.items)
-            ? allFallbackResponse.items
-            : [],
-        );
+      : countIdeasByStatus(safeIdeaList(allFallbackResponse.items));
     setFallbackBaseline((prev) => {
       if (!hasPositiveIdeaCounts(nextCounts)) {
         return prev?.tenantId === tenantId ? null : prev;
@@ -558,8 +576,10 @@ function IdeasPageContent({ tenantId }: { readonly tenantId: string }) {
 
   async function handleCaptureSubmit(event: FormEvent) {
     event.preventDefault();
+    if (captureInFlightRef.current) return;
     const title = captureTitle.trim();
     if (!title) return;
+    captureInFlightRef.current = true;
     const reqScope = tenantId;
     const scopeSeq = scopeSeqRef.current;
     const isScopeStale = () =>
@@ -592,6 +612,10 @@ function IdeasPageContent({ tenantId }: { readonly tenantId: string }) {
     } catch {
       if (isScopeStale()) return;
       setBanner({ isError: true, text: t(m.captureFailed) });
+    } finally {
+      if (!isScopeStale()) {
+        captureInFlightRef.current = false;
+      }
     }
   }
 
@@ -640,6 +664,8 @@ function IdeasPageContent({ tenantId }: { readonly tenantId: string }) {
   }
 
   async function handleDistill() {
+    if (distillInFlightRef.current) return;
+    distillInFlightRef.current = true;
     const reqScope = tenantId;
     const scopeSeq = scopeSeqRef.current;
     const reqSeq = ++distillSeqRef.current;
@@ -688,6 +714,10 @@ function IdeasPageContent({ tenantId }: { readonly tenantId: string }) {
     } catch {
       if (isStale()) return;
       setBanner({ isError: true, text: t(m.distillFailed) });
+    } finally {
+      if (!isStale()) {
+        distillInFlightRef.current = false;
+      }
     }
   }
 
@@ -699,6 +729,8 @@ function IdeasPageContent({ tenantId }: { readonly tenantId: string }) {
     readonly title: string;
     readonly whyNow: string;
   }) {
+    if (captureInFlightRef.current) return;
+    captureInFlightRef.current = true;
     const reqScope = tenantId;
     const scopeSeq = scopeSeqRef.current;
     const isScopeStale = () =>
@@ -716,6 +748,10 @@ function IdeasPageContent({ tenantId }: { readonly tenantId: string }) {
     } catch {
       if (isScopeStale()) return;
       setBanner({ isError: true, text: t(m.captureFailed) });
+    } finally {
+      if (!isScopeStale()) {
+        captureInFlightRef.current = false;
+      }
     }
   }
 
@@ -1085,8 +1121,9 @@ function IdeasPageContent({ tenantId }: { readonly tenantId: string }) {
           <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
             {visibleIdeas.map((idea, index) => {
               const evidence = Array.isArray(idea.evidence)
-                ? idea.evidence.filter((ev): ev is NonNullable<typeof ev> =>
-                    Boolean(ev),
+                ? idea.evidence.filter(
+                    (ev): ev is NonNullable<typeof ev> =>
+                      ev !== null && typeof ev === "object",
                   )
                 : [];
               const tags = Array.isArray(idea.tags)

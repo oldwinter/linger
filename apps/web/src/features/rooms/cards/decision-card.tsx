@@ -1136,7 +1136,14 @@ function approvalSummary(
   const change = card.agent_change;
   if (change) {
     const create = change.action === "create";
-    const changes = Array.isArray(change.changes) ? change.changes : [];
+    const changes = Array.isArray(change.changes)
+      ? change.changes.filter(
+          (item): item is NonNullable<typeof item> =>
+            item !== null &&
+            typeof item === "object" &&
+            typeof item.field === "string",
+        )
+      : [];
     const description = changes.find(
       (item) => item.field === "description",
     )?.after;

@@ -25,6 +25,19 @@ const fieldNames: Record<string, Message<string>> = {
   prompt: cardsMessages.agentFieldInstructions,
 };
 
+function validAgentChanges(
+  raw: readonly AgentChange[] | null | undefined,
+): AgentChange[] {
+  return Array.isArray(raw)
+    ? raw.filter(
+        (item): item is AgentChange =>
+          item !== null &&
+          typeof item === "object" &&
+          typeof item.field === "string",
+      )
+    : [];
+}
+
 export function AgentChangeDecision(props: RoomMessageCardProps) {
   const t = useT();
   const decision = useCardDecision(props);
@@ -33,7 +46,7 @@ export function AgentChangeDecision(props: RoomMessageCardProps) {
   const change = card.agent_change;
   if (!change) return null;
   const create = change.action === "create";
-  const changes = Array.isArray(change.changes) ? change.changes : [];
+  const changes = validAgentChanges(change.changes);
   const description = changes.find(
     (item) => item.field === "description",
   )?.after;
@@ -105,7 +118,7 @@ function capitalize(text: string) {
  * new value.
  */
 export function AgentChangeDecisionView({ view }: { view: AgentChangeView }) {
-  const changes = Array.isArray(view.changes) ? view.changes : [];
+  const changes = validAgentChanges(view.changes);
   const fields = changes.filter((change) => change.field !== "prompt");
   const prompt = changes.find((change) => change.field === "prompt");
   return (
