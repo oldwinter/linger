@@ -60,6 +60,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/mailcanvas"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/mcpcontext"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/mcpserver"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/meetingworkspace"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/memoryclient"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/mobilegateway"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/mobilepush"
@@ -299,6 +300,7 @@ type App struct {
 	agentMessages              *agentmessages.Service
 	canvas                     *agentconnectedapps.Canvas
 	mailCanvas                 *mailcanvas.Service
+	meetingWorkspace           *meetingworkspace.Service
 	voice                      *voice.Service
 	agentCredentials           *agentcredential.Service
 	tracking                   *reminder.TrackingService
@@ -793,6 +795,7 @@ func (a *App) registerFeatures(ctx context.Context, cfg config.Config, deps Deps
 		return err
 	}
 	a.registerMobile(cfg.Mobile)
+	a.registerMeetingWorkspace()
 	a.registerVoiceService()
 	if err := a.registerIMChannels(cfg); err != nil {
 		return err
@@ -996,7 +999,7 @@ func (a *App) registerVoiceService() {
 	a.voice = voice.New(voice.Deps{
 		Pool: a.pool, Artifacts: a.artifacts, Documents: a.documents, DocumentComments: a.documentComments, Collaboration: a.collaboration,
 		Canvas: a.canvas, AgentConnectedApps: a.agentConnectedApps, Agents: a.agents, Reminders: a.reminders, WorkItems: a.workItems, TypedCards: a.typedCards,
-		Memory: a.memory, LocalComputers: a.localComputers, Answerer: a.voiceCaptureAnswerer, QuickNotes: a.voiceQuickNotes, VoiceMedia: a.voiceMedia, MaxRunningTasks: a.cfg.MaxRunningTasks, Logger: a.logger,
+		Memory: a.memory, LocalComputers: a.localComputers, Answerer: a.voiceCaptureAnswerer, QuickNotes: a.voiceQuickNotes, MeetingWorkspace: a.meetingWorkspace, VoiceMedia: a.voiceMedia, MaxRunningTasks: a.cfg.MaxRunningTasks, Logger: a.logger,
 	})
 }
 

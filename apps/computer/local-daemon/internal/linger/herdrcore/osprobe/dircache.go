@@ -14,7 +14,7 @@ const (
 	defaultDirCacheMaxEntries = 512
 	defaultDirCacheIdleTTL    = 5 * time.Minute
 	quietDirAgeThreshold      = 48 * time.Hour
-	quietDirRecheckFloor      = 30 * time.Second
+	quietDirRecheckInterval   = 30 * time.Second
 	quietDirRecheckSpan       = 15 * time.Second
 )
 
@@ -233,7 +233,7 @@ func quietRecheckDelay(dir string) time.Duration {
 	h := fnv.New32a()
 	_, _ = h.Write([]byte(dir))
 	jitter := time.Duration(h.Sum32()%uint32(quietDirRecheckSpan/time.Millisecond+1)) * time.Millisecond
-	return quietDirRecheckFloor + jitter
+	return quietDirRecheckInterval + jitter
 }
 
 func cloneDirEntries(src []DirEntry) []DirEntry {
