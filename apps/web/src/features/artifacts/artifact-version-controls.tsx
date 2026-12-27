@@ -276,6 +276,7 @@ export function ArtifactChangeBanner({
           aria-label={t(m.dismissBanner)}
           className="flex size-6 items-center justify-center rounded-sm text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
           data-testid="artifact-banner-dismiss-btn"
+          data-voice-close=""
           onClick={onMarkAsRead}
           type="button"
         >

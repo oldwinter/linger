@@ -52,6 +52,7 @@
     "exportShowInFinder": "在访达中显示",
     "exportShowInExplorer": "在资源管理器中显示",
     "exportShowInFileManager": "在文件管理器中显示",
-    "exportRevealFailed": "无法打开导出文件所在位置。"
+    "exportRevealFailed": "无法打开导出文件所在位置。",
+    "browserPreferenceLabel": "产物上次查看版本记录"
   }
 }

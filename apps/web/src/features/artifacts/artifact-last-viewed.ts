@@ -1,6 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
+import {
+  notifyPreferenceChange,
+  subscribePreferenceChange,
+} from "@/lib/local-preference-keys";
+
 export const ARTIFACT_LAST_VIEWED_STORAGE_KEY = "lingerx.artifactLastViewed.v1";
+const ARTIFACT_LAST_VIEWED_CHANGE_EVENT =
+  "lingerx:artifact-last-viewed-changed";
 export const MAX_ARTIFACT_LAST_VIEWED_ENTRIES = 500;
 
 export interface ArtifactLastViewedRecord {
@@ -168,6 +175,9 @@ function writeArtifactLastViewedMap(
   }
   try {
     storage.setItem(ARTIFACT_LAST_VIEWED_STORAGE_KEY, JSON.stringify(plain));
+    if (storageOverride === undefined) {
+      notifyPreferenceChange(ARTIFACT_LAST_VIEWED_CHANGE_EVENT);
+    }
     return true;
   } catch {
     // On QuotaExceededError, shrink to the freshest half and retry once.
@@ -186,6 +196,9 @@ function writeArtifactLastViewedMap(
     }
     try {
       storage.setItem(ARTIFACT_LAST_VIEWED_STORAGE_KEY, JSON.stringify(shrunk));
+      if (storageOverride === undefined) {
+        notifyPreferenceChange(ARTIFACT_LAST_VIEWED_CHANGE_EVENT);
+      }
       return true;
     } catch {
       return false;
@@ -271,9 +284,24 @@ export function clearArtifactLastViewedStorage(
   if (!storage) return;
   try {
     storage.removeItem(ARTIFACT_LAST_VIEWED_STORAGE_KEY);
+    if (storageOverride === undefined) {
+      notifyPreferenceChange(ARTIFACT_LAST_VIEWED_CHANGE_EVENT);
+    }
   } catch {
     // Ignore restricted storage environments.
   }
+}
+
+export function hasArtifactLastViewedHistory(): boolean {
+  return Object.keys(readArtifactLastViewedMap()).length > 0;
+}
+
+export function clearArtifactLastViewedHistory(): void {
+  clearArtifactLastViewedStorage();
+}
+
+export function subscribeArtifactLastViewed(listener: () => void): () => void {
+  return subscribePreferenceChange(ARTIFACT_LAST_VIEWED_CHANGE_EVENT, listener);
 }
 
 // Tracks live mounted viewers per composite storage key so React StrictMode

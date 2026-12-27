@@ -69,4 +69,7 @@ export const artifactDiffExportMessages = defineMessages("artifactDiffExport", {
   exportShowInExplorer: "Show in Explorer",
   exportShowInFileManager: "Show in File Manager",
   exportRevealFailed: "Could not open the exported file location.",
+
+  // Settings -> Browser preferences entry.
+  browserPreferenceLabel: "Last-viewed artifact versions",
 });

@@ -7,6 +7,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import { Select, SelectItem } from "@/components/ui/select";
 import { Spinner } from "@/components/ui/spinner";
 import { showToast } from "@/components/ui/toast";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
@@ -514,26 +515,27 @@ function ArtifactDiffToolbar({
   return (
     <div className="flex flex-wrap items-center justify-between gap-2 border-b border-app-border bg-app-surface-soft px-3 py-2 sm:px-4">
       <div className="flex flex-wrap items-center gap-2">
-        <label
-          className="flex items-center gap-1.5 text-xs text-app-muted"
-          htmlFor={`artifact-diff-baseline-${documentId}`}
-        >
-          <span>{t(m.compareFromLabel)}</span>
-          <select
-            aria-label={t(m.compareFromLabel)}
-            className="h-7 rounded-md border border-app-border bg-app-surface px-2 text-xs font-medium text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
-            data-testid="artifact-diff-baseline-select"
-            id={`artifact-diff-baseline-${documentId}`}
-            onChange={(event) => onSelectBaseline(event.target.value)}
-            value={activeBaselineVersion.id}
-          >
-            {comparableVersions.map((version) => (
-              <option key={version.id} value={version.id}>
-                {t(m.versionOption, { version: version.version_number })}
-              </option>
-            ))}
-          </select>
-        </label>
+        <div className="flex items-center gap-1.5 text-xs text-app-muted">
+          <label htmlFor={`artifact-diff-baseline-${documentId}`}>
+            {t(m.compareFromLabel)}
+          </label>
+          <div data-testid="artifact-diff-baseline-select">
+            <Select
+              aria-label={t(m.compareFromLabel)}
+              className="h-7 rounded-md border border-app-border bg-app-surface px-2 text-xs font-medium text-app-ink"
+              id={`artifact-diff-baseline-${documentId}`}
+              onValueChange={onSelectBaseline}
+              value={activeBaselineVersion.id}
+              variant="subtle"
+            >
+              {comparableVersions.map((version) => (
+                <SelectItem key={version.id} value={version.id}>
+                  {t(m.versionOption, { version: version.version_number })}
+                </SelectItem>
+              ))}
+            </Select>
+          </div>
+        </div>
         <span className="text-xs text-app-subtle">→</span>
         <span className="rounded-md bg-app-rail px-2 py-0.5 text-xs font-medium text-app-ink">
           {t(m.currentVersionOption, {
