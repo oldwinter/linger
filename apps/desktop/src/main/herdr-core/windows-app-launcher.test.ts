@@ -1,3 +1,5 @@
+import type { ChildProcess, spawn } from "node:child_process";
+import { EventEmitter } from "node:events";
 import {
   mkdirSync,
   mkdtempSync,
@@ -21,11 +23,13 @@ import {
 } from "./windows-app-launcher.js";
 import {
   HerdrCoreWorktreeService,
+  spawnDetachedWindowsExe,
   type HerdrCoreWorktreeFs,
 } from "./worktree-service.js";
 
 const UNICODE_SPACE_DIR =
   "C:\\Users\\Alice\\\u6d4b\u8bd5 \u76ee\u5f55\\LingerX \u9879\u76ee";
+const WIN_CMD_EXE = "C:\\Windows\\System32\\cmd.exe";
 
 const tempDirs: string[] = [];
 
@@ -35,47 +39,6 @@ afterEach(() => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
-
-function createVirtualWindowsFs(options: {
-  readonly files?: readonly string[];
-  readonly dirs?: readonly string[];
-  readonly caseInsensitive?: boolean;
-}): HerdrCoreWorktreeFs {
-  const fold = (p: string): string => {
-    const normalized = path.win32.resolve(p);
-    return options.caseInsensitive === false
-      ? normalized
-      : normalized.toLowerCase();
-  };
-  const fileSet = new Set((options.files ?? []).map(fold));
-  const dirSet = new Set((options.dirs ?? []).map(fold));
-
-  return {
-    realpathSync: (targetPath: string): string => {
-      const key = fold(targetPath);
-      if (!fileSet.has(key) && !dirSet.has(key)) {
-        const err = new Error(`ENOENT: ${targetPath}`) as NodeJS.ErrnoException;
-        err.code = "ENOENT";
-        throw err;
-      }
-      return path.win32.resolve(targetPath);
-    },
-    statSync: (targetPath: string) => {
-      const key = fold(targetPath);
-      const isDir = dirSet.has(key);
-      const isRegularFile = fileSet.has(key);
-      if (!isDir && !isRegularFile) {
-        const err = new Error(`ENOENT: ${targetPath}`) as NodeJS.ErrnoException;
-        err.code = "ENOENT";
-        throw err;
-      }
-      return {
-        isDirectory: () => isDir,
-        isFile: () => isRegularFile,
-      };
-    },
-  };
-}
 
 function createErrnoError(
   code: string,
@@ -88,6 +51,85 @@ function createErrnoError(
     err.stderr = stderr;
   }
   return err;
+}
+
+function createVirtualWindowsFs(options: {
+  readonly files?: readonly string[];
+  readonly dirs?: readonly string[];
+  readonly accessDenied?: readonly string[];
+  readonly caseInsensitive?: boolean;
+}): HerdrCoreWorktreeFs {
+  const fold = (p: string): string => {
+    const normalized = path.win32.resolve(p);
+    return options.caseInsensitive === false
+      ? normalized
+      : normalized.toLowerCase();
+  };
+  const fileSet = new Set((options.files ?? []).map(fold));
+  const dirSet = new Set((options.dirs ?? []).map(fold));
+  const deniedSet = new Set((options.accessDenied ?? []).map(fold));
+
+  return {
+    realpathSync: (targetPath: string): string => {
+      const key = fold(targetPath);
+      if (deniedSet.has(key)) {
+        throw createErrnoError("EACCES", `EACCES: ${targetPath}`);
+      }
+      if (!fileSet.has(key) && !dirSet.has(key)) {
+        throw createErrnoError("ENOENT", `ENOENT: ${targetPath}`);
+      }
+      return path.win32.resolve(targetPath);
+    },
+    statSync: (targetPath: string) => {
+      const key = fold(targetPath);
+      if (deniedSet.has(key)) {
+        throw createErrnoError("EACCES", `EACCES: ${targetPath}`);
+      }
+      const isDir = dirSet.has(key);
+      const isRegularFile = fileSet.has(key);
+      if (!isDir && !isRegularFile) {
+        throw createErrnoError("ENOENT", `ENOENT: ${targetPath}`);
+      }
+      return {
+        isDirectory: () => isDir,
+        isFile: () => isRegularFile,
+      };
+    },
+  };
+}
+
+function createVirtualPosixFs(options: {
+  readonly files?: readonly string[];
+  readonly dirs?: readonly string[];
+}): HerdrCoreWorktreeFs {
+  const fileSet = new Set(
+    (options.files ?? []).map((p) => path.posix.resolve(p)),
+  );
+  const dirSet = new Set(
+    (options.dirs ?? []).map((p) => path.posix.resolve(p)),
+  );
+
+  return {
+    realpathSync: (targetPath: string): string => {
+      const normalized = path.posix.resolve(targetPath);
+      if (!fileSet.has(normalized) && !dirSet.has(normalized)) {
+        throw createErrnoError("ENOENT", `ENOENT: ${targetPath}`);
+      }
+      return normalized;
+    },
+    statSync: (targetPath: string) => {
+      const normalized = path.posix.resolve(targetPath);
+      const isDir = dirSet.has(normalized);
+      const isRegularFile = fileSet.has(normalized);
+      if (!isDir && !isRegularFile) {
+        throw createErrnoError("ENOENT", `ENOENT: ${targetPath}`);
+      }
+      return {
+        isDirectory: () => isDir,
+        isFile: () => isRegularFile,
+      };
+    },
+  };
 }
 
 describe("Windows openInApp resolution and safe .cmd launcher (#2826)", () => {
@@ -103,10 +145,10 @@ describe("Windows openInApp resolution and safe .cmd launcher (#2826)", () => {
       env: {
         Path: shimDir,
         PATHEXT: ".COM;.EXE;.BAT;.CMD",
-        ComSpec: "C:\\Windows\\System32\\cmd.exe",
+        ComSpec: WIN_CMD_EXE,
       },
       fs: createVirtualWindowsFs({
-        files: [codeCmd, cursorCmd],
+        files: [codeCmd, cursorCmd, WIN_CMD_EXE],
         dirs: [UNICODE_SPACE_DIR],
       }),
       runAppCommand,
@@ -120,7 +162,7 @@ describe("Windows openInApp resolution and safe .cmd launcher (#2826)", () => {
     expect(vscodeRes).toEqual({ ok: true });
     expect(runAppCommand).toHaveBeenNthCalledWith(
       1,
-      "C:\\Windows\\System32\\cmd.exe",
+      WIN_CMD_EXE,
       ["/d", "/s", "/c", `""${codeCmd}" "${UNICODE_SPACE_DIR}""`],
       { windowsVerbatimArguments: true },
     );
@@ -132,7 +174,7 @@ describe("Windows openInApp resolution and safe .cmd launcher (#2826)", () => {
     expect(cursorRes).toEqual({ ok: true });
     expect(runAppCommand).toHaveBeenNthCalledWith(
       2,
-      "C:\\Windows\\System32\\cmd.exe",
+      WIN_CMD_EXE,
       ["/d", "/s", "/c", `""${cursorCmd}" "${UNICODE_SPACE_DIR}""`],
       { windowsVerbatimArguments: true },
     );
@@ -172,7 +214,47 @@ describe("Windows openInApp resolution and safe .cmd launcher (#2826)", () => {
     );
   });
 
-  it("prefers sibling GUI .exe over .cmd shims (zero cmd.exe), safely allowing & and % in paths", async () => {
+  it("parses quoted PATH entries containing both spaces and semicolons without splitting inside quotes", async () => {
+    const semiBin = "C:\\Program Files\\Editor;Preview\\bin";
+    const codeCmd = `${semiBin}\\code.cmd`;
+    const cursorExe = "C:\\Tools\\Other\\cursor.exe";
+    const runAppCommand = vi.fn(async () => undefined);
+
+    const service = new HerdrCoreWorktreeService({
+      stateDir: "C:\\Users\\Alice\\AppData\\Roaming\\LingerX\\worktrees",
+      platform: "win32",
+      env: {
+        PATH: `"${semiBin}";C:\\Tools\\Other`,
+        PATHEXT: ".COM;.EXE;.BAT;.CMD",
+        ComSpec: WIN_CMD_EXE,
+      },
+      fs: createVirtualWindowsFs({
+        files: [codeCmd, cursorExe, WIN_CMD_EXE],
+        dirs: [UNICODE_SPACE_DIR],
+      }),
+      runAppCommand,
+      getAllowedOpenRoots: async () => [UNICODE_SPACE_DIR],
+    });
+
+    expect(
+      await service.openInApp({ app: "vscode", path: UNICODE_SPACE_DIR }),
+    ).toEqual({ ok: true });
+    expect(runAppCommand).toHaveBeenNthCalledWith(
+      1,
+      WIN_CMD_EXE,
+      ["/d", "/s", "/c", `""${codeCmd}" "${UNICODE_SPACE_DIR}""`],
+      { windowsVerbatimArguments: true },
+    );
+
+    expect(
+      await service.openInApp({ app: "cursor", path: UNICODE_SPACE_DIR }),
+    ).toEqual({ ok: true });
+    expect(runAppCommand).toHaveBeenNthCalledWith(2, cursorExe, [
+      UNICODE_SPACE_DIR,
+    ]);
+  });
+
+  it("prefers companion GUI .exe matching the shim directory layout (zero cmd.exe), safely allowing & and % in paths", async () => {
     const vsCodeRoot =
       "C:\\Users\\Alice\\AppData\\Local\\Programs\\Microsoft VS Code";
     const vsCodeBin = `${vsCodeRoot}\\bin`;
@@ -189,7 +271,7 @@ describe("Windows openInApp resolution and safe .cmd launcher (#2826)", () => {
       env: {
         PATH: `${vsCodeBin};${cursorBin}`,
         PATHEXT: ".COM;.EXE;.BAT;.CMD",
-        ComSpec: "C:\\Windows\\System32\\cmd.exe",
+        ComSpec: WIN_CMD_EXE,
       },
       fs: createVirtualWindowsFs({
         files: [
@@ -199,6 +281,7 @@ describe("Windows openInApp resolution and safe .cmd launcher (#2826)", () => {
           `${cursorBin}\\cursor`,
           `${cursorBin}\\cursor.cmd`,
           cursorExe,
+          WIN_CMD_EXE,
         ],
         dirs: [specialDir],
       }),
@@ -215,6 +298,63 @@ describe("Windows openInApp resolution and safe .cmd launcher (#2826)", () => {
       await service.openInApp({ app: "cursor", path: specialDir }),
     ).toEqual({ ok: true });
     expect(runAppCommand).toHaveBeenNthCalledWith(2, cursorExe, [specialDir]);
+  });
+
+  it("matches companion GUI .exe strictly by shim layout so Preview\\bin\\cursor.cmd never jumps 3 levels up", () => {
+    const nestedAndFlatFiles = new Set([
+      "d:\\apps\\cursor.exe",
+      "d:\\apps\\versions\\preview\\cursor.exe",
+      "d:\\apps\\versions\\preview\\bin\\cursor.cmd",
+      "d:\\apps\\official\\cursor.exe",
+      "d:\\apps\\official\\resources\\app\\bin\\cursor.cmd",
+      "c:\\tools\\code.exe",
+      "c:\\tools\\customshim\\code.cmd",
+    ]);
+    const isFile = (p: string) => nestedAndFlatFiles.has(p.toLowerCase());
+
+    // Flat ...\bin\cursor.cmd picks sibling ..\Cursor.exe even when ..\..\..\Cursor.exe also exists.
+    expect(
+      resolveWindowsAppTarget("cursor", {
+        env: {
+          PATH: "D:\\Apps\\Versions\\Preview\\bin",
+          PATHEXT: ".COM;.EXE;.BAT;.CMD",
+        },
+        isFile,
+      }),
+    ).toEqual({
+      kind: "direct",
+      executablePath: "D:\\Apps\\Versions\\Preview\\Cursor.exe",
+      isGuiApp: true,
+    });
+
+    // Official ...\resources\app\bin\cursor.cmd picks 3-level parent Cursor.exe.
+    expect(
+      resolveWindowsAppTarget("cursor", {
+        env: {
+          PATH: "D:\\Apps\\Official\\resources\\app\\bin",
+          PATHEXT: ".COM;.EXE;.BAT;.CMD",
+        },
+        isFile,
+      }),
+    ).toEqual({
+      kind: "direct",
+      executablePath: "D:\\Apps\\Official\\Cursor.exe",
+      isGuiApp: true,
+    });
+
+    // Standalone shim outside a bin\ layout does not jump to an unrelated parent Code.exe.
+    expect(
+      resolveWindowsAppTarget("vscode", {
+        env: {
+          PATH: "C:\\Tools\\CustomShim",
+          PATHEXT: ".COM;.EXE;.BAT;.CMD",
+        },
+        isFile,
+      }),
+    ).toEqual({
+      kind: "batch",
+      executablePath: "C:\\Tools\\CustomShim\\code.cmd",
+    });
   });
 
   it("resolves standard Windows install .exe paths when neither code nor cursor is on PATH", async () => {
@@ -331,25 +471,6 @@ describe("Windows openInApp resolution and safe .cmd launcher (#2826)", () => {
       executablePath: "C:\\first\\code.cmd",
     });
 
-    // Cursor flat bin\cursor.cmd -> ..\Cursor.exe layout is also resolved directly.
-    const flatCursorFiles = new Set([
-      "c:\\tools\\cursor\\bin\\cursor.cmd",
-      "c:\\tools\\cursor\\cursor.exe",
-    ]);
-    expect(
-      resolveWindowsAppTarget("cursor", {
-        env: {
-          PATH: "C:\\Tools\\cursor\\bin",
-          PATHEXT: ".COM;.EXE;.BAT;.CMD",
-        },
-        isFile: (p) => flatCursorFiles.has(p.toLowerCase()),
-      }),
-    ).toEqual({
-      kind: "direct",
-      executablePath: "C:\\Tools\\cursor\\Cursor.exe",
-      isGuiApp: true,
-    });
-
     // Ignores relative, UNC, and non-batch/non-exe PATHEXT entries (.vbs/.js).
     const unsafeEnvFiles = new Set([
       "\\\\evil\\share\\code.exe",
@@ -379,10 +500,10 @@ describe("Windows openInApp resolution and safe .cmd launcher (#2826)", () => {
       env: {
         PATH: binDir,
         PATHEXT: ".COM;.EXE;.BAT;.CMD",
-        ComSpec: "C:\\Windows\\System32\\cmd.exe",
+        ComSpec: WIN_CMD_EXE,
       },
       fs: createVirtualWindowsFs({
-        files: [codeCmd],
+        files: [codeCmd, WIN_CMD_EXE],
         dirs: [fakeExeDir, UNICODE_SPACE_DIR],
       }),
       runAppCommand,
@@ -395,7 +516,7 @@ describe("Windows openInApp resolution and safe .cmd launcher (#2826)", () => {
     });
     expect(res).toEqual({ ok: true });
     expect(runAppCommand).toHaveBeenCalledWith(
-      "C:\\Windows\\System32\\cmd.exe",
+      WIN_CMD_EXE,
       ["/d", "/s", "/c", `""${codeCmd}" "${UNICODE_SPACE_DIR}""`],
       { windowsVerbatimArguments: true },
     );
@@ -430,10 +551,10 @@ describe("Windows openInApp resolution and safe .cmd launcher (#2826)", () => {
         env: {
           PATH: shimDir,
           PATHEXT: ".COM;.EXE;.BAT;.CMD",
-          ComSpec: "C:\\Windows\\System32\\cmd.exe",
+          ComSpec: WIN_CMD_EXE,
         },
         fs: createVirtualWindowsFs({
-          files: [codeCmd],
+          files: [codeCmd, WIN_CMD_EXE],
           dirs: [hostileDir],
         }),
         runAppCommand,
@@ -470,10 +591,10 @@ describe("Windows openInApp resolution and safe .cmd launcher (#2826)", () => {
         env: {
           PATH: hostileShimDir,
           PATHEXT: ".CMD",
-          ComSpec: "C:\\Windows\\System32\\cmd.exe",
+          ComSpec: WIN_CMD_EXE,
         },
         fs: createVirtualWindowsFs({
-          files: [hostileShim],
+          files: [hostileShim, WIN_CMD_EXE],
           dirs: [UNICODE_SPACE_DIR],
         }),
         runAppCommand,
@@ -495,23 +616,46 @@ describe("Windows openInApp resolution and safe .cmd launcher (#2826)", () => {
     ).toBeNull();
   });
 
-  it("validates ComSpec safely and classifies APP_NOT_FOUND vs OPEN_FAILED accurately", async () => {
+  it("falls back past stale ComSpec to SystemRoot and distinguishes missing cmd.exe (OPEN_FAILED) from missing editors (APP_NOT_FOUND)", async () => {
+    const existingCmdOnly = (p: string) =>
+      p.toLowerCase() === WIN_CMD_EXE.toLowerCase();
+
     expect(
-      resolveWindowsCmdExe({ ComSpec: "C:\\Windows\\System32\\cmd.exe" }),
-    ).toBe("C:\\Windows\\System32\\cmd.exe");
+      resolveWindowsCmdExe({ ComSpec: WIN_CMD_EXE }, existingCmdOnly),
+    ).toBe(WIN_CMD_EXE);
     expect(
-      resolveWindowsCmdExe({ COMSPEC: '"C:\\Windows\\System32\\cmd.exe"' }),
-    ).toBe("C:\\Windows\\System32\\cmd.exe");
-    expect(resolveWindowsCmdExe({ SystemRoot: "C:\\Windows" })).toBe(
-      "C:\\Windows\\System32\\cmd.exe",
-    );
+      resolveWindowsCmdExe({ COMSPEC: `"${WIN_CMD_EXE}"` }, existingCmdOnly),
+    ).toBe(WIN_CMD_EXE);
+    // Stale ComSpec that does not exist falls back to existing %SystemRoot%\System32\cmd.exe.
+    expect(
+      resolveWindowsCmdExe(
+        {
+          ComSpec: "C:\\Stale\\OldShell\\cmd.exe",
+          SystemRoot: "C:\\Windows",
+        },
+        existingCmdOnly,
+      ),
+    ).toBe(WIN_CMD_EXE);
+    // When both ComSpec and SystemRoot\System32\cmd.exe are missing, falls back to "cmd.exe".
+    expect(
+      resolveWindowsCmdExe(
+        {
+          ComSpec: "C:\\Stale\\OldShell\\cmd.exe",
+          SystemRoot: "C:\\StaleWindows",
+        },
+        existingCmdOnly,
+      ),
+    ).toBe("cmd.exe");
     expect(resolveWindowsCmdExe({})).toBe("cmd.exe");
     expect(
-      resolveWindowsCmdExe({
-        ComSpec: "\\\\attacker\\share\\cmd.exe",
-        SystemRoot: "C:\\Windows",
-      }),
-    ).toBe("C:\\Windows\\System32\\cmd.exe");
+      resolveWindowsCmdExe(
+        {
+          ComSpec: "\\\\attacker\\share\\cmd.exe",
+          SystemRoot: "C:\\Windows",
+        },
+        existingCmdOnly,
+      ),
+    ).toBe(WIN_CMD_EXE);
     expect(resolveWindowsCmdExe({ ComSpec: "C:\\Tools\\powershell.exe" })).toBe(
       "cmd.exe",
     );
@@ -519,7 +663,40 @@ describe("Windows openInApp resolution and safe .cmd launcher (#2826)", () => {
       "C:\\Bin",
     );
 
-    // 1. Truly missing app on Windows returns APP_NOT_FOUND without spawning anything.
+    const shimDir = "C:\\Tools\\Bin";
+    const codeCmd = `${shimDir}\\code.cmd`;
+
+    // 1. Stale ComSpec in openInApp falls back to %SystemRoot%\System32\cmd.exe end-to-end.
+    const staleComSpecRun = vi.fn(async () => undefined);
+    const staleComSpecService = new HerdrCoreWorktreeService({
+      stateDir: "C:\\Users\\Alice\\AppData\\Roaming\\LingerX\\worktrees",
+      platform: "win32",
+      env: {
+        PATH: shimDir,
+        PATHEXT: ".COM;.EXE;.BAT;.CMD",
+        ComSpec: "C:\\Missing\\cmd.exe",
+        SystemRoot: "C:\\Windows",
+      },
+      fs: createVirtualWindowsFs({
+        files: [codeCmd, WIN_CMD_EXE],
+        dirs: [UNICODE_SPACE_DIR],
+      }),
+      runAppCommand: staleComSpecRun,
+      getAllowedOpenRoots: async () => [UNICODE_SPACE_DIR],
+    });
+    expect(
+      await staleComSpecService.openInApp({
+        app: "vscode",
+        path: UNICODE_SPACE_DIR,
+      }),
+    ).toEqual({ ok: true });
+    expect(staleComSpecRun).toHaveBeenCalledWith(
+      WIN_CMD_EXE,
+      ["/d", "/s", "/c", `""${codeCmd}" "${UNICODE_SPACE_DIR}""`],
+      { windowsVerbatimArguments: true },
+    );
+
+    // 2. Truly missing app on Windows returns APP_NOT_FOUND without spawning anything.
     const missingRun = vi.fn(async () => undefined);
     const missingService = new HerdrCoreWorktreeService({
       stateDir: "C:\\Users\\Alice\\AppData\\Roaming\\LingerX\\worktrees",
@@ -537,19 +714,62 @@ describe("Windows openInApp resolution and safe .cmd launcher (#2826)", () => {
     ).toMatchObject({ ok: false, code: "APP_NOT_FOUND" });
     expect(missingRun).not.toHaveBeenCalled();
 
-    // 2. Non-ENOENT failure (e.g. EINVAL or non-zero exit with stderr) returns OPEN_FAILED with diagnostics.
-    const shimDir = "C:\\Tools\\Bin";
-    const codeCmd = `${shimDir}\\code.cmd`;
+    // 3. When a .cmd shim WAS located but spawning cmd.exe hits ENOENT, report OPEN_FAILED (never APP_NOT_FOUND).
+    const missingCmdExeService = new HerdrCoreWorktreeService({
+      stateDir: "C:\\Users\\Alice\\AppData\\Roaming\\LingerX\\worktrees",
+      platform: "win32",
+      env: { PATH: shimDir, PATHEXT: ".CMD" },
+      fs: createVirtualWindowsFs({
+        files: [codeCmd],
+        dirs: [UNICODE_SPACE_DIR],
+      }),
+      runAppCommand: async () => {
+        throw createErrnoError("ENOENT", "spawn cmd.exe ENOENT");
+      },
+      getAllowedOpenRoots: async () => [UNICODE_SPACE_DIR],
+    });
+    const missingCmdRes = await missingCmdExeService.openInApp({
+      app: "vscode",
+      path: UNICODE_SPACE_DIR,
+    });
+    expect(missingCmdRes).toMatchObject({ ok: false, code: "OPEN_FAILED" });
+    if (!missingCmdRes.ok) {
+      expect(missingCmdRes.message).toContain("spawn cmd.exe ENOENT");
+    }
+
+    // 4. When a direct .exe disappears before spawn (ENOENT), report APP_NOT_FOUND.
+    const directExe = "C:\\Program Files\\Microsoft VS Code\\Code.exe";
+    const vanishedDirectService = new HerdrCoreWorktreeService({
+      stateDir: "C:\\Users\\Alice\\AppData\\Roaming\\LingerX\\worktrees",
+      platform: "win32",
+      env: { PATH: "", ProgramFiles: "C:\\Program Files" },
+      fs: createVirtualWindowsFs({
+        files: [directExe],
+        dirs: [UNICODE_SPACE_DIR],
+      }),
+      runAppCommand: async () => {
+        throw createErrnoError("ENOENT", `spawn ${directExe} ENOENT`);
+      },
+      getAllowedOpenRoots: async () => [UNICODE_SPACE_DIR],
+    });
+    expect(
+      await vanishedDirectService.openInApp({
+        app: "vscode",
+        path: UNICODE_SPACE_DIR,
+      }),
+    ).toMatchObject({ ok: false, code: "APP_NOT_FOUND" });
+
+    // 5. Non-ENOENT failure (e.g. EINVAL or non-zero exit with stderr) returns OPEN_FAILED with diagnostics.
     const failingService = new HerdrCoreWorktreeService({
       stateDir: "C:\\Users\\Alice\\AppData\\Roaming\\LingerX\\worktrees",
       platform: "win32",
       env: {
         PATH: shimDir,
         PATHEXT: ".COM;.EXE;.BAT;.CMD",
-        ComSpec: "C:\\Windows\\System32\\cmd.exe",
+        ComSpec: WIN_CMD_EXE,
       },
       fs: createVirtualWindowsFs({
-        files: [codeCmd],
+        files: [codeCmd, WIN_CMD_EXE],
         dirs: [UNICODE_SPACE_DIR],
       }),
       runAppCommand: async () => {
@@ -566,28 +786,7 @@ describe("Windows openInApp resolution and safe .cmd launcher (#2826)", () => {
       expect(failedRes.message).toContain("batch launch failed");
     }
 
-    // 3. ENOENT from runAppCommand (e.g. executable disappeared after stat) returns APP_NOT_FOUND.
-    const vanishedService = new HerdrCoreWorktreeService({
-      stateDir: "C:\\Users\\Alice\\AppData\\Roaming\\LingerX\\worktrees",
-      platform: "win32",
-      env: { PATH: shimDir, PATHEXT: ".CMD" },
-      fs: createVirtualWindowsFs({
-        files: [codeCmd],
-        dirs: [UNICODE_SPACE_DIR],
-      }),
-      runAppCommand: async () => {
-        throw createErrnoError("ENOENT", "spawn cmd.exe ENOENT");
-      },
-      getAllowedOpenRoots: async () => [UNICODE_SPACE_DIR],
-    });
-    expect(
-      await vanishedService.openInApp({
-        app: "vscode",
-        path: UNICODE_SPACE_DIR,
-      }),
-    ).toMatchObject({ ok: false, code: "APP_NOT_FOUND" });
-
-    // 4. Explorer ("finder") on Windows uses openPath directly with the normalized directory.
+    // 6. Explorer ("finder") on Windows uses openPath directly with the normalized directory.
     const openPath = vi.fn(async () => "");
     const explorerService = new HerdrCoreWorktreeService({
       stateDir: "C:\\Users\\Alice\\AppData\\Roaming\\LingerX\\worktrees",
@@ -605,17 +804,170 @@ describe("Windows openInApp resolution and safe .cmd launcher (#2826)", () => {
     expect(openPath).toHaveBeenCalledWith(UNICODE_SPACE_DIR);
   });
 
-  it("preserves macOS and Linux openInApp behavior and APP_NOT_FOUND classification", async () => {
-    const base = mkdtempSync(path.join(os.tmpdir(), "linger-open-nonwin-"));
-    tempDirs.push(base);
-    const repoDir = path.join(base, "repo");
-    mkdirSync(repoDir, { recursive: true });
+  it("returns OPEN_FAILED when sole installation is inaccessible (EACCES) while still checking later candidates", async () => {
+    const lockedExe =
+      "C:\\Users\\Alice\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe";
+    const fallbackExe = "C:\\Program Files\\Microsoft VS Code\\Code.exe";
+
+    // 1. Sole candidate fails statSync with EACCES -> reports OPEN_FAILED, never APP_NOT_FOUND.
+    const lockedRun = vi.fn(async () => undefined);
+    const lockedOnlyService = new HerdrCoreWorktreeService({
+      stateDir: "C:\\Users\\Alice\\AppData\\Roaming\\LingerX\\worktrees",
+      platform: "win32",
+      env: {
+        PATH: "",
+        LOCALAPPDATA: "C:\\Users\\Alice\\AppData\\Local",
+      },
+      fs: createVirtualWindowsFs({
+        accessDenied: [lockedExe],
+        dirs: [UNICODE_SPACE_DIR],
+      }),
+      runAppCommand: lockedRun,
+      getAllowedOpenRoots: async () => [UNICODE_SPACE_DIR],
+    });
+    const lockedRes = await lockedOnlyService.openInApp({
+      app: "vscode",
+      path: UNICODE_SPACE_DIR,
+    });
+    expect(lockedRes).toMatchObject({ ok: false, code: "OPEN_FAILED" });
+    expect(lockedRun).not.toHaveBeenCalled();
+
+    // 2. First candidate returns EACCES, second candidate is accessible -> succeeds with second candidate.
+    const fallbackRun = vi.fn(async () => undefined);
+    const fallbackService = new HerdrCoreWorktreeService({
+      stateDir: "C:\\Users\\Alice\\AppData\\Roaming\\LingerX\\worktrees",
+      platform: "win32",
+      env: {
+        PATH: "",
+        LOCALAPPDATA: "C:\\Users\\Alice\\AppData\\Local",
+        ProgramFiles: "C:\\Program Files",
+      },
+      fs: createVirtualWindowsFs({
+        accessDenied: [lockedExe],
+        files: [fallbackExe],
+        dirs: [UNICODE_SPACE_DIR],
+      }),
+      runAppCommand: fallbackRun,
+      getAllowedOpenRoots: async () => [UNICODE_SPACE_DIR],
+    });
+    expect(
+      await fallbackService.openInApp({
+        app: "vscode",
+        path: UNICODE_SPACE_DIR,
+      }),
+    ).toEqual({ ok: true });
+    expect(fallbackRun).toHaveBeenCalledWith(fallbackExe, [UNICODE_SPACE_DIR]);
+  });
+
+  it("blocks Windows drive root C:\\ with PATH_NOT_ALLOWED without spawning anything", async () => {
+    const runAppCommand = vi.fn(async () => undefined);
+    const openPath = vi.fn(async () => "");
+    const codeExe = "C:\\Program Files\\Microsoft VS Code\\Code.exe";
+
+    const service = new HerdrCoreWorktreeService({
+      stateDir: "C:\\Users\\Alice\\AppData\\Roaming\\LingerX\\worktrees",
+      platform: "win32",
+      env: { PATH: "", ProgramFiles: "C:\\Program Files" },
+      fs: createVirtualWindowsFs({
+        files: [codeExe],
+        dirs: ["C:\\"],
+      }),
+      runAppCommand,
+      openPath,
+      getAllowedOpenRoots: async () => ["C:\\"],
+    });
+
+    for (const app of ["vscode", "cursor", "finder"] as const) {
+      const res = await service.openInApp({ app, path: "C:\\" });
+      expect(res).toEqual({
+        ok: false,
+        code: "PATH_NOT_ALLOWED",
+        message: "Opening system or credential directories is not permitted.",
+      });
+    }
+    expect(runAppCommand).not.toHaveBeenCalled();
+    expect(openPath).not.toHaveBeenCalled();
+  });
+
+  it("handles spawnDetachedWindowsExe synchronous throw, async error event, and spawn -> unref ordering", async () => {
+    const exePath = "C:\\Program Files\\Microsoft VS Code\\Code.exe";
+    const env: NodeJS.ProcessEnv = { SystemRoot: "C:\\Windows" };
+
+    // 1. Synchronous throw from spawn rejects cleanly.
+    const syncThrowSpawn = vi.fn(() => {
+      throw createErrnoError("EINVAL", "sync spawn failure");
+    }) as unknown as typeof spawn;
+    await expect(
+      spawnDetachedWindowsExe(
+        exePath,
+        [UNICODE_SPACE_DIR],
+        env,
+        syncThrowSpawn,
+      ),
+    ).rejects.toThrow("sync spawn failure");
+
+    // 2. Asynchronous error event rejects without calling unref and cleans up listeners.
+    const errorChild = Object.assign(new EventEmitter(), {
+      unref: vi.fn(),
+    });
+    const asyncErrorSpawn = vi.fn(
+      () => errorChild as unknown as ChildProcess,
+    ) as unknown as typeof spawn;
+    const errorPromise = spawnDetachedWindowsExe(
+      exePath,
+      [UNICODE_SPACE_DIR],
+      env,
+      asyncErrorSpawn,
+    );
+    errorChild.emit("error", createErrnoError("ENOENT", "spawn ENOENT"));
+    await expect(errorPromise).rejects.toMatchObject({ code: "ENOENT" });
+    expect(errorChild.unref).not.toHaveBeenCalled();
+    expect(errorChild.listenerCount("error")).toBe(0);
+    expect(errorChild.listenerCount("spawn")).toBe(0);
+
+    // 3. Asynchronous spawn event calls unref() before resolving and passes detached/non-shell options.
+    const order: string[] = [];
+    const okChild = Object.assign(new EventEmitter(), {
+      unref: vi.fn(() => {
+        order.push("unref");
+      }),
+    });
+    const okSpawn = vi.fn(
+      () => okChild as unknown as ChildProcess,
+    ) as unknown as typeof spawn;
+    const okPromise = spawnDetachedWindowsExe(
+      exePath,
+      [UNICODE_SPACE_DIR],
+      env,
+      okSpawn,
+    ).then(() => {
+      order.push("resolved");
+    });
+    order.push("spawn");
+    okChild.emit("spawn");
+    await okPromise;
+
+    expect(order).toEqual(["spawn", "unref", "resolved"]);
+    expect(okSpawn).toHaveBeenCalledWith(exePath, [UNICODE_SPACE_DIR], {
+      detached: true,
+      stdio: "ignore",
+      shell: false,
+      env,
+    });
+    expect(okChild.listenerCount("error")).toBe(0);
+    expect(okChild.listenerCount("spawn")).toBe(0);
+  });
+
+  it("preserves macOS and Linux openInApp behavior and APP_NOT_FOUND classification across all host OSes", async () => {
+    const repoDir = "/workspace/demo-repo";
+    const posixFs = createVirtualPosixFs({ dirs: [repoDir] });
 
     // Linux: calls CLI binary directly without cmd.exe and maps ENOENT -> APP_NOT_FOUND.
     const linuxRun = vi.fn(async () => undefined);
     const linuxService = new HerdrCoreWorktreeService({
-      stateDir: path.join(base, "state"),
+      stateDir: "/workspace/state",
       platform: "linux",
+      fs: posixFs,
       runAppCommand: linuxRun,
       getAllowedOpenRoots: async () => [repoDir],
     });
@@ -625,8 +977,9 @@ describe("Windows openInApp resolution and safe .cmd launcher (#2826)", () => {
     expect(linuxRun).toHaveBeenCalledWith("code", [repoDir]);
 
     const linuxMissing = new HerdrCoreWorktreeService({
-      stateDir: path.join(base, "state"),
+      stateDir: "/workspace/state",
       platform: "linux",
+      fs: posixFs,
       runAppCommand: async () => {
         throw createErrnoError("ENOENT", "spawn cursor ENOENT");
       },
@@ -639,8 +992,9 @@ describe("Windows openInApp resolution and safe .cmd launcher (#2826)", () => {
     // macOS: open -a fails -> falls back to CLI binary -> ENOENT maps to APP_NOT_FOUND.
     const macCalls: Array<{ cmd: string; args: readonly string[] }> = [];
     const macMissing = new HerdrCoreWorktreeService({
-      stateDir: path.join(base, "state"),
+      stateDir: "/workspace/state",
       platform: "darwin",
+      fs: posixFs,
       runAppCommand: async (cmd, args) => {
         macCalls.push({ cmd, args });
         if (cmd === "open") {
@@ -653,7 +1007,10 @@ describe("Windows openInApp resolution and safe .cmd launcher (#2826)", () => {
     expect(
       await macMissing.openInApp({ app: "vscode", path: repoDir }),
     ).toMatchObject({ ok: false, code: "APP_NOT_FOUND" });
-    expect(macCalls.map((c) => c.cmd)).toEqual(["open", "code"]);
+    expect(macCalls).toEqual([
+      { cmd: "open", args: ["-a", "Visual Studio Code", "--", repoDir] },
+      { cmd: "code", args: [repoDir] },
+    ]);
   });
 
   it.runIf(process.platform === "win32")(

@@ -41,7 +41,10 @@ import {
   normalizePlatformPath,
 } from "../local-models-storage.js";
 import { normalizeWorkspacePath } from "../workspace-grants.js";
-import { planWindowsAppLaunch } from "./windows-app-launcher.js";
+import {
+  planWindowsAppLaunch,
+  type WindowsFileProbeResult,
+} from "./windows-app-launcher.js";
 import type {
   HerdrCoreWorktreePort,
   WorktreeCreateInput,
@@ -647,17 +650,19 @@ async function defaultDetectPr(
   }
 }
 
-async function spawnDetachedWindowsExe(
+export async function spawnDetachedWindowsExe(
   command: string,
   args: readonly string[],
   env: NodeJS.ProcessEnv,
+  spawnFn?: typeof spawn,
 ): Promise<void> {
   // detached: true sets DETACHED_PROCESS so console shims do not allocate a
   // console window, while omitting windowsHide avoids forcing SW_HIDE onto
   // the GUI editor's initial ShowWindow call.
+  const spawnProcess = spawnFn ?? spawn;
   await new Promise<void>((resolve, reject) => {
     let settled = false;
-    const child = spawn(command, [...args], {
+    const child = spawnProcess(command, [...args], {
       detached: true,
       stdio: "ignore",
       shell: false,
@@ -708,11 +713,11 @@ async function defaultRunAppCommand(
     timeout: LAUNCH_TIMEOUT_MS,
     maxBuffer: 64 * 1024,
     env: effectiveEnv,
-    windowsHide: true,
     shell: false,
     ...(options?.windowsVerbatimArguments
       ? { windowsVerbatimArguments: true }
       : {}),
+    windowsHide: true,
   });
 }
 
@@ -800,11 +805,24 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
     }
   }
 
-  #isFile(candidatePath: string): boolean {
+  #probeFile(candidatePath: string): WindowsFileProbeResult {
     try {
-      return this.#statSync(candidatePath).isFile();
-    } catch {
-      return false;
+      return this.#statSync(candidatePath).isFile() ? "file" : "missing";
+    } catch (error) {
+      const code =
+        typeof error === "object" &&
+        error !== null &&
+        "code" in error &&
+        typeof error.code === "string"
+          ? error.code
+          : undefined;
+      if (code === "ENOENT" || code === "ENOTDIR") {
+        return "missing";
+      }
+      if (code === "EACCES" || code === "EPERM") {
+        return "access_denied";
+      }
+      return "missing";
     }
   }
 
@@ -2123,7 +2141,7 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
     if (this.#platform === "win32") {
       const plan = planWindowsAppLaunch(app, cleanDir, {
         env: this.#env,
-        isFile: (candidate) => this.#isFile(candidate),
+        probeFile: (candidate) => this.#probeFile(candidate),
       });
       if (!plan.ok) {
         return {
@@ -2142,7 +2160,10 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
         }
         return { ok: true };
       } catch (error) {
-        if (isCommandMissingError(error)) {
+        // Reserve APP_NOT_FOUND for missing editor targets; when an already
+        // located .cmd shim fails because the cmd.exe interpreter is missing,
+        // surface OPEN_FAILED with diagnostics instead.
+        if (plan.kind === "direct" && isCommandMissingError(error)) {
           return {
             ok: false,
             code: "APP_NOT_FOUND",

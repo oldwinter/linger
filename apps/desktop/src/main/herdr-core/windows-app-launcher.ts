@@ -7,6 +7,8 @@ import {
 
 export type WindowsEditorApp = "vscode" | "cursor";
 
+export type WindowsFileProbeResult = "file" | "missing" | "access_denied";
+
 export type ResolvedWindowsAppTarget =
   | {
       readonly kind: "direct";
@@ -16,6 +18,10 @@ export type ResolvedWindowsAppTarget =
   | {
       readonly kind: "batch";
       readonly executablePath: string;
+    }
+  | {
+      readonly kind: "access_denied";
+      readonly candidatePath: string;
     };
 
 export type WindowsAppLaunchPlan =
@@ -35,13 +41,17 @@ export type WindowsAppLaunchPlan =
     }
   | {
       readonly ok: false;
-      readonly code: "APP_NOT_FOUND" | "UNSAFE_BATCH_ARGUMENT";
+      readonly code:
+        | "APP_NOT_FOUND"
+        | "APP_ACCESS_DENIED"
+        | "UNSAFE_BATCH_ARGUMENT";
       readonly message: string;
     };
 
 export interface ResolveWindowsAppOptions {
   readonly env: Readonly<Record<string, string | undefined>>;
-  readonly isFile: (candidatePath: string) => boolean;
+  readonly isFile?: (candidatePath: string) => boolean;
+  readonly probeFile?: (candidatePath: string) => WindowsFileProbeResult;
 }
 
 interface WindowsStandardInstallLocation {
@@ -49,11 +59,16 @@ interface WindowsStandardInstallLocation {
   readonly segments: readonly string[];
 }
 
+interface WindowsShimCompanionRule {
+  readonly requiredTrailingDirs: readonly string[];
+  readonly relativeExeSegments: readonly string[];
+}
+
 interface WindowsAppDefinition {
   readonly cliBin: string;
   readonly displayName: string;
   readonly guiExeName: string;
-  readonly relativeExeFromShim: readonly (readonly string[])[];
+  readonly companionRules: readonly WindowsShimCompanionRule[];
   readonly standardInstallSubpaths: readonly WindowsStandardInstallLocation[];
 }
 
@@ -82,9 +97,17 @@ const WINDOWS_APP_DEFINITIONS: Readonly<
     cliBin: "code",
     displayName: "Visual Studio Code",
     guiExeName: "Code.exe",
-    relativeExeFromShim: [
-      ["..", "Code.exe"],
-      ["..", "..", "..", "Code.exe"],
+    // Match the most specific shim layout first so a flat ...\bin\code.cmd
+    // never jumps three levels up to an unrelated install.
+    companionRules: [
+      {
+        requiredTrailingDirs: ["resources", "app", "bin"],
+        relativeExeSegments: ["..", "..", "..", "Code.exe"],
+      },
+      {
+        requiredTrailingDirs: ["bin"],
+        relativeExeSegments: ["..", "Code.exe"],
+      },
     ],
     standardInstallSubpaths: [
       {
@@ -105,9 +128,17 @@ const WINDOWS_APP_DEFINITIONS: Readonly<
     cliBin: "cursor",
     displayName: "Cursor",
     guiExeName: "Cursor.exe",
-    relativeExeFromShim: [
-      ["..", "..", "..", "Cursor.exe"],
-      ["..", "Cursor.exe"],
+    // Official Cursor installs put cursor.cmd under ...\resources\app\bin\;
+    // flat ...\bin\cursor.cmd installs only check sibling ..\Cursor.exe.
+    companionRules: [
+      {
+        requiredTrailingDirs: ["resources", "app", "bin"],
+        relativeExeSegments: ["..", "..", "..", "Cursor.exe"],
+      },
+      {
+        requiredTrailingDirs: ["bin"],
+        relativeExeSegments: ["..", "Cursor.exe"],
+      },
     ],
     standardInstallSubpaths: [
       {
@@ -150,6 +181,45 @@ function isSafeWin32LocalAbsolutePath(rawPath: string): boolean {
 
 function normalizeWin32Path(rawPath: string): string {
   return path.win32.resolve(normalizePlatformPath(rawPath, "win32"));
+}
+
+function hasTrailingDirSegments(
+  dir: string,
+  expected: readonly string[],
+): boolean {
+  let cursor = normalizeWin32Path(dir);
+  for (let i = expected.length - 1; i >= 0; i -= 1) {
+    const base = path.win32.basename(cursor).toLowerCase();
+    if (!base || base !== expected[i]!.toLowerCase()) {
+      return false;
+    }
+    const parent = path.win32.dirname(cursor);
+    if (parent === cursor) {
+      return false;
+    }
+    cursor = parent;
+  }
+  return true;
+}
+
+function splitWindowsPathEntries(rawPath: string): string[] {
+  const entries: string[] = [];
+  let current = "";
+  let inQuotes = false;
+
+  for (const ch of rawPath) {
+    if (ch === '"') {
+      inQuotes = !inQuotes;
+      current += ch;
+    } else if (ch === ";" && !inQuotes) {
+      entries.push(current);
+      current = "";
+    } else {
+      current += ch;
+    }
+  }
+  entries.push(current);
+  return entries;
 }
 
 /**
@@ -206,7 +276,7 @@ function parseWindowsPathDirs(rawPath: string | undefined): string[] {
   const seen = new Set<string>();
   const dirs: string[] = [];
 
-  for (const rawEntry of rawPath.split(";")) {
+  for (const rawEntry of splitWindowsPathEntries(rawPath)) {
     let entry = rawEntry.trim();
     if (entry.length >= 2 && entry.startsWith('"') && entry.endsWith('"')) {
       entry = entry.slice(1, -1).trim();
@@ -239,10 +309,12 @@ export function isSafeWindowsCmdToken(value: string): boolean {
 
 /**
  * Resolves `ComSpec` (validating that it is a safe local absolute `cmd.exe`
- * path), falling back to `%SystemRoot%\System32\cmd.exe` or `"cmd.exe"`.
+ * path and verifying existence when `isFile` is provided), falling back to
+ * `%SystemRoot%\System32\cmd.exe` and finally `"cmd.exe"`.
  */
 export function resolveWindowsCmdExe(
   env: Readonly<Record<string, string | undefined>>,
+  isFile?: (candidatePath: string) => boolean,
 ): string {
   const rawComSpec = getWindowsEnv(env, "ComSpec")?.trim();
   if (rawComSpec) {
@@ -257,16 +329,22 @@ export function resolveWindowsCmdExe(
       isSafeWin32LocalAbsolutePath(unquoted) &&
       path.win32.basename(unquoted).toLowerCase() === "cmd.exe"
     ) {
-      return normalizeWin32Path(unquoted);
+      const normalizedComSpec = normalizeWin32Path(unquoted);
+      if (!isFile || isFile(normalizedComSpec)) {
+        return normalizedComSpec;
+      }
     }
   }
   const rawSystemRoot = getWindowsEnv(env, "SystemRoot")?.trim();
   if (rawSystemRoot && isSafeWin32LocalAbsolutePath(rawSystemRoot)) {
-    return path.win32.join(
+    const systemCmd = path.win32.join(
       normalizeWin32Path(rawSystemRoot),
       "System32",
       "cmd.exe",
     );
+    if (!isFile || isFile(systemCmd)) {
+      return systemCmd;
+    }
   }
   return "cmd.exe";
 }
@@ -289,27 +367,48 @@ export function buildWindowsCmdCommandLine(
   return `"${tokens.join(" ")}"`;
 }
 
+function makeFileProber(
+  options: ResolveWindowsAppOptions,
+): (candidatePath: string) => WindowsFileProbeResult {
+  if (options.probeFile) {
+    return options.probeFile;
+  }
+  return (candidatePath: string): WindowsFileProbeResult =>
+    options.isFile?.(candidatePath) ? "file" : "missing";
+}
+
 /**
  * Resolves the Windows executable target for an allowlisted editor (`vscode` or
  * `cursor`). Walks `PATH` in exact directory order, preferring direct `.exe`/
- * `.com` binaries and official companion GUI `.exe` binaries next to `.cmd`/
- * `.bat` shims over spawning `cmd.exe`, then falls back to standard Windows
- * installation directories when nothing is on `PATH`.
+ * `.com` binaries and official companion GUI `.exe` binaries matching the
+ * shim's parent layout over spawning `cmd.exe`, then falls back to standard
+ * Windows installation directories when nothing is on `PATH`.
  */
 export function resolveWindowsAppTarget(
   app: WindowsEditorApp,
   options: ResolveWindowsAppOptions,
 ): ResolvedWindowsAppTarget | null {
   const def = WINDOWS_APP_DEFINITIONS[app];
+  const probe = makeFileProber(options);
   const pathDirs = parseWindowsPathDirs(getWindowsEnv(options.env, "PATH"));
   const { directExts, batchExts } = parseWindowsPathext(
     getWindowsEnv(options.env, "PATHEXT"),
   );
 
+  let firstAccessDeniedPath: string | undefined;
+  const checkFile = (candidate: string): boolean => {
+    const result = probe(candidate);
+    if (result === "file") return true;
+    if (result === "access_denied" && !firstAccessDeniedPath) {
+      firstAccessDeniedPath = candidate;
+    }
+    return false;
+  };
+
   for (const dir of pathDirs) {
     for (const ext of directExts) {
       const candidate = path.win32.join(dir, `${def.cliBin}${ext}`);
-      if (options.isFile(candidate)) {
+      if (checkFile(candidate)) {
         return {
           kind: "direct",
           executablePath: candidate,
@@ -322,7 +421,7 @@ export function resolveWindowsAppTarget(
         def.guiExeName.toLowerCase() === `${def.cliBin}${ext}`
       ) {
         const guiNamed = path.win32.join(dir, def.guiExeName);
-        if (options.isFile(guiNamed)) {
+        if (checkFile(guiNamed)) {
           return {
             kind: "direct",
             executablePath: guiNamed,
@@ -334,20 +433,23 @@ export function resolveWindowsAppTarget(
 
     for (const ext of batchExts) {
       const shimCandidate = path.win32.join(dir, `${def.cliBin}${ext}`);
-      if (!options.isFile(shimCandidate)) continue;
+      if (!checkFile(shimCandidate)) continue;
 
-      for (const relSegments of def.relativeExeFromShim) {
-        const companion = path.win32.resolve(dir, ...relSegments);
-        if (
-          isSafeWin32LocalAbsolutePath(companion) &&
-          options.isFile(companion)
-        ) {
+      for (const rule of def.companionRules) {
+        if (!hasTrailingDirSegments(dir, rule.requiredTrailingDirs)) {
+          continue;
+        }
+        const companion = path.win32.resolve(dir, ...rule.relativeExeSegments);
+        if (isSafeWin32LocalAbsolutePath(companion) && checkFile(companion)) {
           return {
             kind: "direct",
             executablePath: companion,
             isGuiApp: true,
           };
         }
+        // Only apply the most specific matching layout rule so a nested
+        // resources\app\bin shim does not probe unrelated parent directories.
+        break;
       }
 
       return {
@@ -364,13 +466,20 @@ export function resolveWindowsAppTarget(
       normalizeWin32Path(baseDir),
       ...loc.segments,
     );
-    if (isSafeWin32LocalAbsolutePath(candidate) && options.isFile(candidate)) {
+    if (isSafeWin32LocalAbsolutePath(candidate) && checkFile(candidate)) {
       return {
         kind: "direct",
         executablePath: candidate,
         isGuiApp: true,
       };
     }
+  }
+
+  if (firstAccessDeniedPath) {
+    return {
+      kind: "access_denied",
+      candidatePath: firstAccessDeniedPath,
+    };
   }
 
   return null;
@@ -386,12 +495,21 @@ export function planWindowsAppLaunch(
   options: ResolveWindowsAppOptions,
 ): WindowsAppLaunchPlan {
   const def = WINDOWS_APP_DEFINITIONS[app];
+  const probe = makeFileProber(options);
   const resolved = resolveWindowsAppTarget(app, options);
   if (!resolved) {
     return {
       ok: false,
       code: "APP_NOT_FOUND",
       message: `${def.displayName} (${def.cliBin}) is not installed.`,
+    };
+  }
+
+  if (resolved.kind === "access_denied") {
+    return {
+      ok: false,
+      code: "APP_ACCESS_DENIED",
+      message: `${def.displayName} (${def.cliBin}) could not be accessed due to filesystem permissions.`,
     };
   }
 
@@ -419,7 +537,10 @@ export function planWindowsAppLaunch(
   return {
     ok: true,
     kind: "batch",
-    command: resolveWindowsCmdExe(options.env),
+    command: resolveWindowsCmdExe(
+      options.env,
+      (candidate) => probe(candidate) === "file",
+    ),
     args: ["/d", "/s", "/c", commandLine],
     windowsVerbatimArguments: true,
   };
