@@ -22,8 +22,10 @@ import {
   type TeamHubClient,
 } from "@/features/teamhub/teamhub-client";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
+import { wikiMessages } from "@/features/wiki/wiki.messages";
 import { commonMessages } from "@/i18n/common.messages";
-import { formatLocale } from "@/i18n/language";
+import { formatLocale, type Translate } from "@/i18n/language";
+import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
 import { formatDateTime } from "@/lib/date-format";
 
@@ -38,6 +40,32 @@ type AskHistoryMessage =
   components["schemas"]["SharedWikiGardenAskHistoryMessage"];
 
 const GARDEN_TOKEN_PATTERN = /^garden_share_[A-Za-z0-9_-]{43}$/u;
+
+const GARDEN_COLLECTION_MESSAGES: Readonly<Record<string, Message<string>>> = {
+  adrs: wikiMessages.adrs,
+  clients: wikiMessages.companies,
+  companies: wikiMessages.companies,
+  contacts: wikiMessages.people,
+  ideas: wikiMessages.ideas,
+  people: wikiMessages.people,
+  projects: wikiMessages.projects,
+  runbooks: wikiMessages.runbooks,
+  topics: wikiMessages.topics,
+};
+
+function formatGardenCollectionLabel(collection: string, t: Translate): string {
+  const trimmed = collection.trim();
+  if (!trimmed) return "";
+  const normalized = trimmed.toLowerCase();
+  const known = GARDEN_COLLECTION_MESSAGES[normalized];
+  if (known) return t(known);
+  if (/^[a-z0-9_-]+$/iu.test(trimmed)) {
+    return trimmed
+      .replace(/[-_]+/gu, " ")
+      .replace(/\b\w/gu, (char) => char.toUpperCase());
+  }
+  return trimmed;
+}
 
 const ANONYMOUS_FETCH_OPTIONS = {
   cache: "no-store",
@@ -188,20 +216,25 @@ function SharedGardenSurface({ token }: { token: string }) {
   const filteredPages = useMemo(() => {
     const q = filterText.trim().toLowerCase();
     if (!q) return pages;
-    return pages.filter(
-      (p) =>
+    return pages.filter((p) => {
+      const rawCollection =
+        typeof p.collection === "string" ? p.collection : "";
+      const localizedCollection = rawCollection
+        ? formatGardenCollectionLabel(rawCollection, t)
+        : "";
+      return (
         (typeof p.title === "string" ? p.title : "")
           .toLowerCase()
           .includes(q) ||
-        (typeof p.collection === "string" ? p.collection : "")
-          .toLowerCase()
-          .includes(q) ||
+        rawCollection.toLowerCase().includes(q) ||
+        localizedCollection.toLowerCase().includes(q) ||
         (typeof p.excerpt === "string" ? p.excerpt : "")
           .toLowerCase()
           .includes(q) ||
-        p.slug.toLowerCase().includes(q),
-    );
-  }, [filterText, pages]);
+        p.slug.toLowerCase().includes(q)
+      );
+    });
+  }, [filterText, pages, t]);
 
   const askMutation = useMutation({
     mutationFn: async (question: string) => {
@@ -439,7 +472,10 @@ function SharedGardenSurface({ token }: { token: string }) {
                             {typeof page.collection === "string" &&
                             page.collection.trim() ? (
                               <span className="mt-0.5 truncate text-[11px] text-app-muted">
-                                {page.collection}
+                                {formatGardenCollectionLabel(
+                                  page.collection,
+                                  t,
+                                )}
                               </span>
                             ) : null}
                           </button>
@@ -477,7 +513,12 @@ function SharedGardenSurface({ token }: { token: string }) {
                       <div className="mb-4 flex flex-wrap items-center gap-2 text-xs text-app-muted">
                         <span className="inline-flex items-center gap-1 rounded-md border border-app-border bg-app-surface-soft px-2 py-0.5 font-medium text-app-ink">
                           <Icon icon={BookOpen02Icon} size={12} />
-                          <span>{activePage.collection}</span>
+                          <span>
+                            {formatGardenCollectionLabel(
+                              activePage.collection,
+                              t,
+                            )}
+                          </span>
                         </span>
                       </div>
                     ) : null}
