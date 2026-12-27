@@ -202,6 +202,13 @@ export class WaitingBackgroundWatchdog {
     const wasPaused = this.#humanApprovalTokens.size > 0;
     this.#humanApprovalTokens.add(normalized);
     if (wasPaused) {
+      if (
+        this.#waiting &&
+        this.#totalPausedMs(this.#now()) >= this.#humanApprovalWallClockCapMs
+      ) {
+        const generation = ++this.#wallCapTimerGeneration;
+        this.#fire(generation, true);
+      }
       return;
     }
     const nowMs = this.#now();
@@ -308,7 +315,18 @@ export class WaitingBackgroundWatchdog {
         }
         return;
       }
-      // Leaving waiting_background (working / thinking / queued) disarms the watchdog.
+      // Leaving waiting_background (working / thinking / queued) disarms the
+      // watchdog, unless a held approval pause has already hit the 24h cap
+      // before its due timer callback dispatched.
+      if (
+        this.#waiting &&
+        this.#humanApprovalTokens.size > 0 &&
+        this.#totalPausedMs(this.#now()) >= this.#humanApprovalWallClockCapMs
+      ) {
+        const generation = ++this.#wallCapTimerGeneration;
+        this.#fire(generation, true);
+        return;
+      }
       this.#exitWaiting();
       return;
     }

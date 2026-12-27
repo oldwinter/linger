@@ -609,6 +609,82 @@ func TestHumanApprovalDecisionDeadlineExtension(t *testing.T) {
 			t.Fatalf("expected timeout at immutable +50h ceiling, got %+v", evalAtCap)
 		}
 	})
+
+	t.Run("connection_auth credits authorizing duration through finished_at while regular approvals stop at decided_at", func(t *testing.T) {
+		attemptStart := base
+		baseBudget := 24 * time.Hour
+		origDeadline := attemptStart.Add(baseBudget)
+
+		// connection_auth opened at +23h55m (5m active budget left), entered authorizing
+		// at +23h56m (decided_at set), and finished OAuth at +24h04m (finished_at set).
+		connAuthPending := []HumanApprovalDecisionWindow{
+			{
+				ID:        "dec-conn-auth-1",
+				Kind:      "connection_auth",
+				Status:    "authorizing",
+				CreatedAt: attemptStart.Add(23*time.Hour + 55*time.Minute),
+				DecidedAt: tsPtr(attemptStart.Add(23*time.Hour + 56*time.Minute)),
+			},
+		}
+		evalPending := EvaluateHumanApprovalAttemptDeadline(attemptStart, origDeadline, baseBudget, connAuthPending, attemptStart.Add(24*time.Hour))
+		if evalPending.TimedOut {
+			t.Fatalf("authorizing connection_auth timed out prematurely at +24h: %+v", evalPending)
+		}
+		wantPending := attemptStart.Add(24*time.Hour + 5*time.Minute)
+		if evalPending.ShouldExtendDeadlineTo == nil || !evalPending.ShouldExtendDeadlineTo.Equal(wantPending) {
+			t.Fatalf("pending extension = %v, want %s", evalPending.ShouldExtendDeadlineTo, wantPending)
+		}
+
+		// Once OAuth finishes at +24h04m, total human wait is 9m -> deadline is +24h09m (preserving 5m active budget).
+		connAuthSettled := []HumanApprovalDecisionWindow{
+			{
+				ID:         "dec-conn-auth-1",
+				Kind:       "connection_auth",
+				Status:     "succeeded",
+				CreatedAt:  attemptStart.Add(23*time.Hour + 55*time.Minute),
+				DecidedAt:  tsPtr(attemptStart.Add(23*time.Hour + 56*time.Minute)),
+				FinishedAt: tsPtr(attemptStart.Add(24*time.Hour + 4*time.Minute)),
+			},
+		}
+		evalSettled := EvaluateHumanApprovalAttemptDeadline(attemptStart, wantPending, baseBudget, connAuthSettled, attemptStart.Add(24*time.Hour+4*time.Minute))
+		if evalSettled.TimedOut {
+			t.Fatalf("settled connection_auth prematurely timed out at +24h04m: %+v", evalSettled)
+		}
+		wantSettled := attemptStart.Add(24*time.Hour + 9*time.Minute)
+		if !evalSettled.EffectiveDeadline.Equal(wantSettled) {
+			t.Fatalf("EffectiveDeadline = %s, want %s", evalSettled.EffectiveDeadline, wantSettled)
+		}
+		if evalSettled.ShouldExtendDeadlineTo == nil || !evalSettled.ShouldExtendDeadlineTo.Equal(wantSettled) {
+			t.Fatalf("ShouldExtendDeadlineTo = %v, want %s", evalSettled.ShouldExtendDeadlineTo, wantSettled)
+		}
+		evalBeforeEnd := EvaluateHumanApprovalAttemptDeadline(attemptStart, wantSettled, baseBudget, connAuthSettled, wantSettled.Add(-time.Second))
+		if evalBeforeEnd.TimedOut {
+			t.Fatalf("connection_auth timed out 1s before +24h09m: %+v", evalBeforeEnd)
+		}
+		evalAtEnd := EvaluateHumanApprovalAttemptDeadline(attemptStart, wantSettled, baseBudget, connAuthSettled, wantSettled)
+		if !evalAtEnd.TimedOut {
+			t.Fatalf("connection_auth did not time out at +24h09m: %+v", evalAtEnd)
+		}
+
+		// Regular connector_write with the exact same timestamps credits ONLY decided_at (1m -> +24h01m),
+		// never post-approval tool execution duration.
+		regularSettled := []HumanApprovalDecisionWindow{
+			{
+				ID:         "dec-write-1",
+				Kind:       "connector_write",
+				Status:     "succeeded",
+				CreatedAt:  attemptStart.Add(23*time.Hour + 55*time.Minute),
+				DecidedAt:  tsPtr(attemptStart.Add(23*time.Hour + 56*time.Minute)),
+				FinishedAt: tsPtr(attemptStart.Add(24*time.Hour + 4*time.Minute)),
+			},
+		}
+		evalRegular := EvaluateHumanApprovalAttemptDeadline(attemptStart, wantPending, baseBudget, regularSettled, attemptStart.Add(24*time.Hour+4*time.Minute))
+		wantRegular := attemptStart.Add(24*time.Hour + 1*time.Minute)
+		if !evalRegular.EffectiveDeadline.Equal(wantRegular) || !evalRegular.TimedOut {
+			t.Fatalf("regular connector_write got EffectiveDeadline=%s TimedOut=%v, want %s TimedOut=true",
+				evalRegular.EffectiveDeadline, evalRegular.TimedOut, wantRegular)
+		}
+	})
 }
 
 type fakeBudgetFact struct {
@@ -664,17 +740,32 @@ func (r *fakeDecisionRows) Scan(dest ...any) error {
 	}
 	w := r.windows[r.idx-1]
 	*(dest[0].(*string)) = w.ID
-	*(dest[1].(*string)) = w.Status
-	*(dest[2].(*pgtype.Timestamptz)) = pgtype.Timestamptz{Time: w.CreatedAt, Valid: !w.CreatedAt.IsZero()}
-	if w.SettledAt != nil && !w.SettledAt.IsZero() {
-		*(dest[3].(*pgtype.Timestamptz)) = pgtype.Timestamptz{Time: *w.SettledAt, Valid: true}
-	} else {
-		*(dest[3].(*pgtype.Timestamptz)) = pgtype.Timestamptz{}
+	*(dest[1].(*string)) = w.Kind
+	*(dest[2].(*string)) = w.Status
+	*(dest[3].(*pgtype.Timestamptz)) = pgtype.Timestamptz{Time: w.CreatedAt, Valid: !w.CreatedAt.IsZero()}
+	decided := w.DecidedAt
+	finished := w.FinishedAt
+	if decided == nil && finished == nil && w.SettledAt != nil && !w.SettledAt.IsZero() {
+		if w.Kind == "connection_auth" {
+			finished = w.SettledAt
+		} else {
+			decided = w.SettledAt
+		}
 	}
-	if w.ExpiresAt != nil && !w.ExpiresAt.IsZero() {
-		*(dest[4].(*pgtype.Timestamptz)) = pgtype.Timestamptz{Time: *w.ExpiresAt, Valid: true}
+	if decided != nil && !decided.IsZero() {
+		*(dest[4].(*pgtype.Timestamptz)) = pgtype.Timestamptz{Time: *decided, Valid: true}
 	} else {
 		*(dest[4].(*pgtype.Timestamptz)) = pgtype.Timestamptz{}
+	}
+	if finished != nil && !finished.IsZero() {
+		*(dest[5].(*pgtype.Timestamptz)) = pgtype.Timestamptz{Time: *finished, Valid: true}
+	} else {
+		*(dest[5].(*pgtype.Timestamptz)) = pgtype.Timestamptz{}
+	}
+	if w.ExpiresAt != nil && !w.ExpiresAt.IsZero() {
+		*(dest[6].(*pgtype.Timestamptz)) = pgtype.Timestamptz{Time: *w.ExpiresAt, Valid: true}
+	} else {
+		*(dest[6].(*pgtype.Timestamptz)) = pgtype.Timestamptz{}
 	}
 	return nil
 }
@@ -685,6 +776,7 @@ type fakeAttemptDeadlineTx struct {
 	deadlineAt    time.Time
 	queryCount    int
 	updateCount   int
+	appliedCount  int
 	lastWrittenAt time.Time
 }
 
@@ -715,12 +807,22 @@ func (f *fakeAttemptDeadlineTx) Exec(_ context.Context, sql string, args ...any)
 	next := args[0].(time.Time)
 	f.lastWrittenAt = next
 	if strings.Contains(sql, "LEAST(deadline_at") {
+		if strings.Contains(sql, "AND deadline_at = $6") {
+			expected := args[5].(time.Time)
+			if !f.deadlineAt.Equal(expected) {
+				return pgconn.NewCommandTag("UPDATE 0"), nil
+			}
+		}
 		if next.Before(f.deadlineAt) {
 			f.deadlineAt = next
 		}
-	} else if next.After(f.deadlineAt) {
+		f.appliedCount++
+		return pgconn.NewCommandTag("UPDATE 1"), nil
+	}
+	if next.After(f.deadlineAt) {
 		f.deadlineAt = next
 	}
+	f.appliedCount++
 	return pgconn.NewCommandTag("UPDATE 1"), nil
 }
 
@@ -987,6 +1089,237 @@ func TestReconcileAttemptHumanApprovalDeadlineTxFeedbackLoop(t *testing.T) {
 		}
 		if tx.queryCount != 0 || tx.updateCount != 0 {
 			t.Fatalf("expected 0 queries and 0 updates on invalid CreatedAt, got queries=%d updates=%d", tx.queryCount, tx.updateCount)
+		}
+	})
+
+	t.Run("backward DB clock step never erases committed budget-parked credit or settled approval extension", func(t *testing.T) {
+		spec24h, err := json.Marshal(RunSpecV1{
+			SchemaVersion:      1,
+			ResultAgentActorID: "actor-1",
+			AttemptPolicy:      AttemptPolicyV1{PolicyVersion: 1, TimeoutSeconds: 24 * 60 * 60},
+		})
+		if err != nil {
+			t.Fatalf("marshal 24h spec: %v", err)
+		}
+		tx := &fakeAttemptDeadlineTx{
+			deadlineAt: base.Add(26 * time.Hour),
+			budgetFacts: []fakeBudgetFact{
+				{reason: "budget_exhausted", createdAt: base.Add(1 * time.Hour)},
+				{reason: "budget_resumed", createdAt: base.Add(3 * time.Hour)},
+			},
+		}
+		snapshot := store.LockTaskExecutionSnapshotRow{
+			TenantID: "tenant-1",
+			TaskID:   "task-1",
+			Spec:     spec24h,
+		}
+		attempt := store.TaskAttempt{
+			ID:         "att-clock-rollback",
+			TaskID:     "task-1",
+			TenantID:   "tenant-1",
+			Generation: 1,
+			Status:     "running",
+			CreatedAt:  pgtype.Timestamptz{Time: base, Valid: true},
+			DeadlineAt: pgtype.Timestamptz{Time: tx.deadlineAt, Valid: true},
+		}
+
+		// Backward DB clock step momentarily places now (+2h59m) before committed budget_resumed (+3h).
+		timedOut, err := reconcileAttemptHumanApprovalDeadlineTx(context.Background(), tx, snapshot, attempt, base.Add(2*time.Hour+59*time.Minute))
+		if err != nil {
+			t.Fatalf("unexpected error on backward clock step: %v", err)
+		}
+		if timedOut {
+			t.Fatal("unexpected timeout during backward DB clock step")
+		}
+		if tx.updateCount != 0 {
+			t.Fatalf("updateCount = %d, want 0 (must not destructively shorten +26h deadline)", tx.updateCount)
+		}
+		wantParkedDeadline := base.Add(26 * time.Hour)
+		if !tx.deadlineAt.Equal(wantParkedDeadline) {
+			t.Fatalf("deadline_at = %s, want preserved %s", tx.deadlineAt, wantParkedDeadline)
+		}
+
+		// Backward DB clock step right after a settled approval also skips destructive LEAST shortening.
+		txDecision := &fakeAttemptDeadlineTx{
+			deadlineAt: base.Add(24*time.Hour + 30*time.Minute),
+			windows: []HumanApprovalDecisionWindow{
+				{
+					ID:        "dec-clock-skew",
+					Kind:      "connector_write",
+					Status:    "approved",
+					CreatedAt: base.Add(1*time.Hour + 31*time.Minute),
+					DecidedAt: tsPtr(base.Add(2*time.Hour + 1*time.Minute)),
+				},
+			},
+		}
+		attemptDecision := attempt
+		attemptDecision.DeadlineAt = pgtype.Timestamptz{Time: txDecision.deadlineAt, Valid: true}
+		timedOutDec, err := reconcileAttemptHumanApprovalDeadlineTx(context.Background(), txDecision, snapshot, attemptDecision, base.Add(2*time.Hour))
+		if err != nil || timedOutDec {
+			t.Fatalf("decision clock skew got (%v, %v), want (false, nil)", timedOutDec, err)
+		}
+		if txDecision.updateCount != 0 || !txDecision.deadlineAt.Equal(base.Add(24*time.Hour+30*time.Minute)) {
+			t.Fatalf("decision clock skew mutated deadline: updates=%d deadline=%s", txDecision.updateCount, txDecision.deadlineAt)
+		}
+	})
+
+	t.Run("reconcile preserves its own bounded 15s pending floor across consecutive ticks and clamps only after settlement", func(t *testing.T) {
+		spec1h, err := json.Marshal(RunSpecV1{
+			SchemaVersion:      1,
+			ResultAgentActorID: "actor-1",
+			AttemptPolicy:      AttemptPolicyV1{PolicyVersion: 1, TimeoutSeconds: 3600},
+		})
+		if err != nil {
+			t.Fatalf("marshal 1h spec: %v", err)
+		}
+		tx := &fakeAttemptDeadlineTx{
+			deadlineAt: base.Add(1 * time.Hour),
+			windows: []HumanApprovalDecisionWindow{
+				{
+					ID:        "dec-near-deadline",
+					Kind:      "connector_write",
+					Status:    "pending",
+					CreatedAt: base.Add(59*time.Minute + 59*time.Second),
+				},
+			},
+		}
+		snapshot := store.LockTaskExecutionSnapshotRow{
+			TenantID: "tenant-1",
+			TaskID:   "task-1",
+			Spec:     spec1h,
+		}
+		makeAttempt := func() store.TaskAttempt {
+			return store.TaskAttempt{
+				ID:         "att-floor",
+				TaskID:     "task-1",
+				TenantID:   "tenant-1",
+				Generation: 1,
+				Status:     "running",
+				CreatedAt:  pgtype.Timestamptz{Time: base, Valid: true},
+				DeadlineAt: pgtype.Timestamptz{Time: tx.deadlineAt, Valid: true},
+			}
+		}
+
+		// Tick 1 at +1h: bumps deadline_at to +1h00m15s (bounded 15s floor).
+		timedOut1, err := reconcileAttemptHumanApprovalDeadlineTx(context.Background(), tx, snapshot, makeAttempt(), base.Add(1*time.Hour))
+		if err != nil || timedOut1 {
+			t.Fatalf("tick 1 got (%v, %v), want (false, nil)", timedOut1, err)
+		}
+		wantFloor := base.Add(1*time.Hour + 15*time.Second)
+		if !tx.deadlineAt.Equal(wantFloor) || tx.updateCount != 1 {
+			t.Fatalf("tick 1 deadline=%s updates=%d, want %s updates=1", tx.deadlineAt, tx.updateCount, wantFloor)
+		}
+
+		// Tick 2 at +1h00m01s and Tick 3 at +1h00m14s: must NOT shrink back to +1h00m02s or oscillate.
+		for _, offset := range []time.Duration{1*time.Hour + 1*time.Second, 1*time.Hour + 14*time.Second} {
+			timedOut, err := reconcileAttemptHumanApprovalDeadlineTx(context.Background(), tx, snapshot, makeAttempt(), base.Add(offset))
+			if err != nil || timedOut {
+				t.Fatalf("tick +%s got (%v, %v), want (false, nil)", offset, timedOut, err)
+			}
+			if !tx.deadlineAt.Equal(wantFloor) || tx.updateCount != 1 {
+				t.Fatalf("tick +%s shrunk or rewrote bounded floor: deadline=%s updates=%d, want %s updates=1",
+					offset, tx.deadlineAt, tx.updateCount, wantFloor)
+			}
+		}
+
+		// Once settled at +1h00m05s (6s wait -> authoritative +1h00m06s), reconcile clamps leftover floor cleanly.
+		tx.windows[0].Status = "approved"
+		tx.windows[0].DecidedAt = tsPtr(base.Add(1*time.Hour + 5*time.Second))
+		timedOutSettled, err := reconcileAttemptHumanApprovalDeadlineTx(context.Background(), tx, snapshot, makeAttempt(), base.Add(1*time.Hour+5*time.Second))
+		if err != nil || timedOutSettled {
+			t.Fatalf("post-settlement tick got (%v, %v), want (false, nil)", timedOutSettled, err)
+		}
+		wantSettled := base.Add(1*time.Hour + 6*time.Second)
+		if !tx.deadlineAt.Equal(wantSettled) {
+			t.Fatalf("post-settlement clamped deadline=%s, want %s", tx.deadlineAt, wantSettled)
+		}
+	})
+
+	t.Run("reconcile LEAST clamp uses compare-and-set so concurrent post-commit GREATEST extension is never overwritten", func(t *testing.T) {
+		// Simulate a concurrent post-commit hook advancing DB deadline_at to +32h
+		// AFTER reconcile read stale +30h05m.
+		concurrentExtension := base.Add(32 * time.Hour)
+		tx := &fakeAttemptDeadlineTx{
+			deadlineAt: concurrentExtension,
+			windows: []HumanApprovalDecisionWindow{
+				{
+					ID:        "dec-cas-race",
+					Kind:      "connector_write",
+					Status:    "pending",
+					CreatedAt: base.Add(5 * time.Minute),
+				},
+			},
+		}
+		snapshot := store.LockTaskExecutionSnapshotRow{
+			TenantID: "tenant-1",
+			TaskID:   "task-1",
+			Spec:     []byte(`{}`),
+		}
+		staleObserved := store.TaskAttempt{
+			ID:         "att-cas",
+			TaskID:     "task-1",
+			TenantID:   "tenant-1",
+			Generation: 1,
+			Status:     "running",
+			CreatedAt:  pgtype.Timestamptz{Time: base, Valid: true},
+			DeadlineAt: pgtype.Timestamptz{Time: base.Add(30*time.Hour + 5*time.Minute), Valid: true},
+		}
+
+		timedOut, err := reconcileAttemptHumanApprovalDeadlineTx(context.Background(), tx, snapshot, staleObserved, base.Add(20*time.Hour))
+		if err != nil || timedOut {
+			t.Fatalf("got (%v, %v), want (false, nil)", timedOut, err)
+		}
+		if tx.appliedCount != 0 {
+			t.Fatalf("appliedCount = %d, want 0 when CAS predicate detects concurrent deadline_at change", tx.appliedCount)
+		}
+		if !tx.deadlineAt.Equal(concurrentExtension) {
+			t.Fatalf("concurrent post-commit extension clobbered: got %s, want %s", tx.deadlineAt, concurrentExtension)
+		}
+	})
+
+	t.Run("reconciler preserves full connection_auth authorizing duration through finished_at", func(t *testing.T) {
+		spec24h, err := json.Marshal(RunSpecV1{
+			SchemaVersion:      1,
+			ResultAgentActorID: "actor-1",
+			AttemptPolicy:      AttemptPolicyV1{PolicyVersion: 1, TimeoutSeconds: 24 * 60 * 60},
+		})
+		if err != nil {
+			t.Fatalf("marshal 24h spec: %v", err)
+		}
+		tx := &fakeAttemptDeadlineTx{
+			deadlineAt: base.Add(24*time.Hour + 5*time.Minute),
+			windows: []HumanApprovalDecisionWindow{
+				{
+					ID:         "dec-conn-auth-tx",
+					Kind:       "connection_auth",
+					Status:     "succeeded",
+					CreatedAt:  base.Add(23*time.Hour + 55*time.Minute),
+					DecidedAt:  tsPtr(base.Add(23*time.Hour + 56*time.Minute)),
+					FinishedAt: tsPtr(base.Add(24*time.Hour + 4*time.Minute)),
+				},
+			},
+		}
+		snapshot := store.LockTaskExecutionSnapshotRow{
+			TenantID: "tenant-1",
+			TaskID:   "task-1",
+			Spec:     spec24h,
+		}
+		attempt := store.TaskAttempt{
+			ID:         "att-conn-auth",
+			TaskID:     "task-1",
+			TenantID:   "tenant-1",
+			Generation: 1,
+			Status:     "running",
+			CreatedAt:  pgtype.Timestamptz{Time: base, Valid: true},
+			DeadlineAt: pgtype.Timestamptz{Time: tx.deadlineAt, Valid: true},
+		}
+		timedOut, err := reconcileAttemptHumanApprovalDeadlineTx(context.Background(), tx, snapshot, attempt, base.Add(24*time.Hour+4*time.Minute))
+		if err != nil || timedOut {
+			t.Fatalf("connection_auth reconcile got (%v, %v), want (false, nil)", timedOut, err)
+		}
+		wantDeadline := base.Add(24*time.Hour + 9*time.Minute)
+		if !tx.deadlineAt.Equal(wantDeadline) {
+			t.Fatalf("connection_auth deadline_at = %s, want %s", tx.deadlineAt, wantDeadline)
 		}
 	})
 }

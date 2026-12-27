@@ -26,11 +26,14 @@ const pendingApprovalMinDeadlineAhead = 15 * time.Second
 // HumanApprovalDecisionWindow represents one persisted human-approval decision
 // row attached to a Delegated Task (`decisions.alter_ego_task_id = task_id`).
 type HumanApprovalDecisionWindow struct {
-	ID        string
-	Status    string
-	CreatedAt time.Time
-	SettledAt *time.Time
-	ExpiresAt *time.Time
+	ID         string
+	Kind       string
+	Status     string
+	CreatedAt  time.Time
+	SettledAt  *time.Time
+	DecidedAt  *time.Time
+	FinishedAt *time.Time
+	ExpiresAt  *time.Time
 }
 
 // AttemptDeadlineEvaluation reports the durable, pause-aware timeout decision
@@ -88,6 +91,59 @@ func isDecisionPendingAt(d HumanApprovalDecisionWindow, now time.Time) bool {
 		return false
 	}
 	return true
+}
+
+// decisionSettledAt returns the timestamp at which human wait ended for a
+// settled decision. connection_auth cards remain human-blocking throughout
+// OAuth authorization until finished_at, whereas regular approval cards end
+// human wait at decided_at so post-approval tool execution is never credited.
+func decisionSettledAt(d HumanApprovalDecisionWindow) (time.Time, bool) {
+	if d.Kind == "connection_auth" {
+		if d.FinishedAt != nil && !d.FinishedAt.IsZero() {
+			return d.FinishedAt.UTC(), true
+		}
+		if d.SettledAt != nil && !d.SettledAt.IsZero() {
+			return d.SettledAt.UTC(), true
+		}
+		if d.DecidedAt != nil && !d.DecidedAt.IsZero() {
+			return d.DecidedAt.UTC(), true
+		}
+		return time.Time{}, false
+	}
+	if d.DecidedAt != nil && !d.DecidedAt.IsZero() {
+		return d.DecidedAt.UTC(), true
+	}
+	if d.SettledAt != nil && !d.SettledAt.IsZero() {
+		return d.SettledAt.UTC(), true
+	}
+	if d.FinishedAt != nil && !d.FinishedAt.IsZero() {
+		return d.FinishedAt.UTC(), true
+	}
+	return time.Time{}, false
+}
+
+func hasFutureDecisionTimestamp(windows []HumanApprovalDecisionWindow, attemptStart, now time.Time) bool {
+	if now.IsZero() {
+		return false
+	}
+	nowUTC := now.UTC()
+	startUTC := attemptStart.UTC()
+	for _, d := range windows {
+		if d.CreatedAt.IsZero() {
+			continue
+		}
+		createdUTC := d.CreatedAt.UTC()
+		if !startUTC.IsZero() && createdUTC.Before(startUTC) {
+			continue
+		}
+		if createdUTC.After(nowUTC) {
+			return true
+		}
+		if settledUTC, ok := decisionSettledAt(d); ok && settledUTC.After(nowUTC) {
+			return true
+		}
+	}
+	return false
 }
 
 func mergeIntervalsDuration(intervals []timeInterval, capDuration time.Duration) time.Duration {
@@ -224,9 +280,10 @@ func EvaluateHumanApprovalAttemptDeadlineWithBudgetPause(
 			continue
 		}
 		var endUTC time.Time
+		settledUTC, hasSettled := decisionSettledAt(d)
 		switch {
-		case d.SettledAt != nil && !d.SettledAt.IsZero():
-			endUTC = d.SettledAt.UTC()
+		case hasSettled:
+			endUTC = settledUTC
 		case d.ExpiresAt != nil && !d.ExpiresAt.IsZero() && !d.ExpiresAt.After(nowUTC):
 			endUTC = d.ExpiresAt.UTC()
 		default:
@@ -313,6 +370,9 @@ func EvaluateHumanApprovalAttemptDeadlineWithBudgetPause(
 		// reached, advance persisted deadline_at to effectiveDeadline (with a
 		// small anti-hot-loop floor, still capped at hardWallCeiling) so
 		// ScheduleTaskExecutionReconcile does not spin on a stale past timestamp.
+		// When the persisted deadline is still ahead of now, preserve an already
+		// persisted bounded pending floor (within now + 15s and hardWallCeiling)
+		// so back-to-back reconciles do not shrink and re-bump it.
 		if !nowUTC.Before(curDeadlineUTC) {
 			bump := effectiveDeadline
 			minBump := nowUTC.Add(pendingApprovalMinDeadlineAhead)
@@ -327,6 +387,16 @@ func EvaluateHumanApprovalAttemptDeadlineWithBudgetPause(
 			}
 			if bump.After(curDeadlineUTC) {
 				shouldExtendTo = &bump
+			}
+		} else if curDeadlineUTC.After(effectiveDeadline) {
+			maxPendingFloor := nowUTC.Add(pendingApprovalMinDeadlineAhead)
+			if maxPendingFloor.After(hardWallCeiling) {
+				maxPendingFloor = hardWallCeiling
+			}
+			if !curDeadlineUTC.After(maxPendingFloor) {
+				effectiveDeadline = curDeadlineUTC
+			} else if maxPendingFloor.After(effectiveDeadline) {
+				effectiveDeadline = maxPendingFloor
 			}
 		}
 		return AttemptDeadlineEvaluation{
@@ -378,7 +448,7 @@ func listTaskApprovalDecisionWindows(
 	since time.Time,
 ) ([]HumanApprovalDecisionWindow, error) {
 	rows, err := db.Query(ctx, `
-SELECT id, status, created_at, COALESCE(decided_at, finished_at), expires_at
+SELECT id, kind, status, created_at, decided_at, finished_at, expires_at
 FROM decisions
 WHERE tenant_id = $1::text
   AND alter_ego_task_id = $2::text
@@ -393,11 +463,11 @@ ORDER BY created_at ASC, id ASC`,
 	var out []HumanApprovalDecisionWindow
 	for rows.Next() {
 		var (
-			id, status           string
-			createdAt            pgtype.Timestamptz
-			settledAt, expiresAt pgtype.Timestamptz
+			id, kind, status                 string
+			createdAt                        pgtype.Timestamptz
+			decidedAt, finishedAt, expiresAt pgtype.Timestamptz
 		)
-		if scanErr := rows.Scan(&id, &status, &createdAt, &settledAt, &expiresAt); scanErr != nil {
+		if scanErr := rows.Scan(&id, &kind, &status, &createdAt, &decidedAt, &finishedAt, &expiresAt); scanErr != nil {
 			return nil, scanErr
 		}
 		if !createdAt.Valid {
@@ -405,11 +475,20 @@ ORDER BY created_at ASC, id ASC`,
 		}
 		item := HumanApprovalDecisionWindow{
 			ID:        id,
+			Kind:      kind,
 			Status:    status,
 			CreatedAt: createdAt.Time.UTC(),
 		}
-		if settledAt.Valid {
-			ts := settledAt.Time.UTC()
+		if decidedAt.Valid {
+			ts := decidedAt.Time.UTC()
+			item.DecidedAt = &ts
+		}
+		if finishedAt.Valid {
+			ts := finishedAt.Time.UTC()
+			item.FinishedAt = &ts
+		}
+		if settledUTC, ok := decisionSettledAt(item); ok {
+			ts := settledUTC
 			item.SettledAt = &ts
 		}
 		if expiresAt.Valid {
@@ -427,7 +506,7 @@ func listAttemptBudgetPauseDuration(
 	tenantID, taskID string,
 	generation int64,
 	since, now time.Time,
-) (time.Duration, error) {
+) (time.Duration, bool, error) {
 	rows, err := db.Query(ctx, `
 SELECT reason_code, created_at
 FROM task_execution_facts
@@ -440,27 +519,31 @@ ORDER BY execution_revision ASC`,
 		tenantID, taskID, generation, since.UTC(),
 	)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	defer rows.Close()
 	nowUTC := now.UTC()
 	var intervals []timeInterval
 	var openStart time.Time
+	hasFutureFact := false
 	for rows.Next() {
 		var (
 			reason    pgtype.Text
 			createdAt pgtype.Timestamptz
 		)
 		if scanErr := rows.Scan(&reason, &createdAt); scanErr != nil {
-			return 0, scanErr
+			return 0, false, scanErr
 		}
 		if !reason.Valid || !createdAt.Valid {
 			continue
 		}
 		ts := createdAt.Time.UTC()
 		if !nowUTC.IsZero() && ts.After(nowUTC) {
-			continue
+			hasFutureFact = true
 		}
+		// Include all committed budget_exhausted -> budget_resumed pairs even if
+		// a backward database clock step momentarily places now before created_at:
+		// ClearTaskBudgetPause already committed the matching deadline extension.
 		switch reason.String {
 		case "budget_exhausted":
 			openStart = ts
@@ -474,9 +557,9 @@ ORDER BY execution_revision ASC`,
 		}
 	}
 	if err := rows.Err(); err != nil {
-		return 0, err
+		return 0, false, err
 	}
-	return mergeIntervalsDuration(intervals, 0), nil
+	return mergeIntervalsDuration(intervals, 0), hasFutureFact, nil
 }
 
 // reconcileAttemptHumanApprovalDeadlineTx checks persisted human-approval
@@ -515,7 +598,7 @@ func reconcileAttemptHumanApprovalDeadlineTx(
 		return false, nil
 	}
 
-	parkedCredit, err := listAttemptBudgetPauseDuration(
+	parkedCredit, hasFutureBudgetFact, err := listAttemptBudgetPauseDuration(
 		ctx, tx, snapshot.TenantID, snapshot.TaskID, current.Generation, attemptStartUTC, nowUTC,
 	)
 	if err != nil {
@@ -525,6 +608,7 @@ func reconcileAttemptHumanApprovalDeadlineTx(
 	if err != nil {
 		return false, err
 	}
+	clockSkewDetected := hasFutureBudgetFact || hasFutureDecisionTimestamp(windows, attemptStartUTC, nowUTC)
 	eval := EvaluateHumanApprovalAttemptDeadlineWithBudgetPause(
 		attemptStartUTC,
 		curDeadlineUTC,
@@ -552,7 +636,9 @@ WHERE id = $2::text
 		); execErr != nil {
 			return false, execErr
 		}
-	} else if !eval.TimedOut && !eval.EffectiveDeadline.IsZero() && eval.EffectiveDeadline.Before(curDeadlineUTC) {
+	} else if !eval.TimedOut && !clockSkewDetected && !eval.EffectiveDeadline.IsZero() && eval.EffectiveDeadline.Before(curDeadlineUTC) {
+		// Compare-and-set on the observed deadline_at so a reconcile clamp never
+		// overwrites a concurrent post-commit GREATEST extension written on the pool.
 		if _, execErr := tx.Exec(ctx, `
 UPDATE task_attempts
 SET deadline_at = LEAST(deadline_at, $1::timestamptz),
@@ -562,12 +648,13 @@ WHERE id = $2::text
   AND tenant_id = $4::text
   AND generation = $5::bigint
   AND status = 'running'
-  AND deadline_at IS NOT NULL`,
+  AND deadline_at = $6::timestamptz`,
 			eval.EffectiveDeadline.UTC(),
 			current.ID,
 			current.TaskID,
 			current.TenantID,
 			current.Generation,
+			curDeadlineUTC,
 		); execErr != nil {
 			return false, execErr
 		}
@@ -595,7 +682,11 @@ func (s *Service) ExtendRunningAttemptDeadlineForHumanDecision(
 	}
 	var decisionCreatedAt, decisionSettledAt pgtype.Timestamptz
 	err := s.pool.QueryRow(ctx, `
-SELECT created_at, COALESCE(decided_at, finished_at, clock_timestamp())
+SELECT created_at,
+       CASE WHEN kind = 'connection_auth'
+         THEN COALESCE(finished_at, decided_at, clock_timestamp())
+         ELSE COALESCE(decided_at, finished_at, clock_timestamp())
+       END
 FROM decisions
 WHERE id = $1::text
   AND tenant_id = $2::text
@@ -658,7 +749,7 @@ LIMIT 1`,
 	if nowUTC.IsZero() {
 		nowUTC = time.Now().UTC()
 	}
-	parkedCredit, err := listAttemptBudgetPauseDuration(
+	parkedCredit, _, err := listAttemptBudgetPauseDuration(
 		ctx, s.pool, tenantID, taskID, generation, attemptCreatedAt.Time.UTC(), nowUTC,
 	)
 	if err != nil {

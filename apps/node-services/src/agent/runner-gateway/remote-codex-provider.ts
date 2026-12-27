@@ -794,6 +794,7 @@ export class RemoteRuntimeProvider implements AgentProvider {
                           : {}),
                       }
                     : { action: "allow" },
+                  signal ?? this.#closed.signal,
                 ),
               )
               .catch((error: unknown) => {
@@ -849,7 +850,12 @@ export class RemoteRuntimeProvider implements AgentProvider {
                   if (reviewSignal.aborted) {
                     return;
                   }
-                  return run.respond(operation.operationId, requestId, result);
+                  return run.respond(
+                    operation.operationId,
+                    requestId,
+                    result,
+                    reviewSignal,
+                  );
                 })
                 .catch((error: unknown) => {
                   this.#logger?.log(
@@ -1448,23 +1454,36 @@ class RemoteAgentRun implements AgentRun {
     operationId: string,
     requestId: string,
     payload: Record<string, unknown>,
+    signal?: AbortSignal,
   ): Promise<void> {
     if (operationId !== this.#operation.operationId) return;
+    const respondSignal = signal
+      ? AbortSignal.any([this.#streamAbortController.signal, signal])
+      : this.#streamAbortController.signal;
+    if (respondSignal.aborted) {
+      return;
+    }
     const approvalToken = humanInteractionApprovalToken(
       operationId,
       requestId,
       "human_interaction",
     );
     try {
-      await this.input({
-        type: "text",
-        text: "",
-        runtime_response: {
-          request_id: requestId,
-          payload: payload as OpaqueObject,
+      await this.input(
+        {
+          type: "text",
+          text: "",
+          runtime_response: {
+            request_id: requestId,
+            payload: payload as OpaqueObject,
+          },
         },
-      });
+        respondSignal,
+      );
     } catch (error) {
+      if (respondSignal.aborted) {
+        return;
+      }
       if (
         error instanceof RunnerOperationInputError &&
         error.effect === "definitely_not_applied" &&
@@ -1491,6 +1510,12 @@ class RemoteAgentRun implements AgentRun {
     input: RunnerOperationInput["input"],
     signal?: AbortSignal,
   ): Promise<ProviderSteerAck> {
+    if (this.#streamAbortController.signal.aborted) {
+      throw (
+        this.#streamAbortController.signal.reason ??
+        new Error("RemoteAgentRun aborted")
+      );
+    }
     signal?.throwIfAborted();
     const contextViewRef = this.#inputContextViewRef();
     return this.#operation.input({

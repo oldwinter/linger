@@ -793,6 +793,152 @@ describe("RemoteCodexProvider", () => {
     await provider.close();
   });
 
+  it("propagates abort signal into respond and skips operation.input when run cancels while queued behind withContextView", async () => {
+    const base = new ScriptedDispatcher();
+    const originalStart = base.startOperation.bind(base);
+    let releaseStream!: () => void;
+    const streamHold = new Promise<void>((resolve) => {
+      releaseStream = resolve;
+    });
+    const dispatcher: RunnerOperationDispatcher = {
+      startOperation: async (target: RunnerOperationTarget) => {
+        const operation = await originalStart(target);
+        if (target.request.kind !== "run.start") return operation;
+        let rejectResult!: (error: unknown) => void;
+        const pendingResult = new Promise<OperationResult>((_res, rej) => {
+          rejectResult = rej;
+        });
+        pendingResult.catch(() => undefined);
+        return {
+          ...operation,
+          cancel: async (reason: string) => {
+            await operation.cancel(reason);
+            releaseStream();
+            rejectResult(new ProviderRunInterruptedError(reason));
+          },
+          result: pendingResult,
+          events: (async function* () {
+            yield {
+              type: "run.started" as const,
+              turn_id: "turn-1",
+              session: { threadId: "thread-1" },
+            };
+            yield {
+              type: "human_interaction.requested" as const,
+              request: {
+                request_id: "review-queued-cancel",
+                kind: "permission_review",
+                runtime: "codex",
+                surface: "shell",
+                tool: "Bash",
+              },
+            };
+            await streamHold;
+          })(),
+        };
+      },
+    };
+
+    const logger = {
+      log: vi.fn(),
+      child() {
+        return this;
+      },
+    };
+    const onPermissionReview = vi.fn(async () => ({
+      decision: "needs_approval",
+      message: "resolved before cancel",
+      policy_version: "v",
+    }));
+
+    // Simulate local-backend.ts withContextView queueing respond() behind an in-flight view refresh.
+    let blockNextWithContextView = false;
+    let enteredQueuedRespond!: () => void;
+    const respondQueued = new Promise<void>((resolve) => {
+      enteredQueuedRespond = resolve;
+    });
+    let releaseContextView!: () => void;
+    const contextViewBarrier = new Promise<void>((resolve) => {
+      releaseContextView = resolve;
+    });
+    let respondWithContextViewSignal: AbortSignal | undefined;
+
+    const provider = new RemoteCodexProvider({
+      dispatcher,
+      runtime: { type: "codex" },
+      target: {
+        tenantId: "tenant-acme",
+        runnerId: "runner-local",
+        ...contextScope,
+        agentId: "agent-reviewer",
+        workspaceGrantId: "grant-repo",
+      },
+      onPermissionReview,
+      logger,
+      contextRunResources: {
+        async resolve() {
+          return { mcp_servers: [] };
+        },
+        currentContextViewRef() {
+          return contextScope.contextViewRef;
+        },
+        withContextView: async <T>(
+          operation: () => Promise<T>,
+          viewSignal?: AbortSignal,
+        ): Promise<T> => {
+          if (!blockNextWithContextView) {
+            return await operation();
+          }
+          respondWithContextViewSignal = viewSignal;
+          enteredQueuedRespond();
+          await contextViewBarrier;
+          // Mirror local-backend.ts:557 (and verify #input guards even if operation ran).
+          viewSignal?.throwIfAborted();
+          return await operation();
+        },
+      },
+    });
+
+    const session = await provider.createSession(sessionOptions());
+    const run = await provider.startRun(
+      session,
+      { type: "text", text: "work" },
+      {
+        runContext: {
+          executionRunRef: "run-queued-cancel",
+          sourceInboxIds: ["room:room-main"],
+        },
+      },
+    );
+    // Start queueing subsequent withContextView calls (i.e. run.respond -> run.input).
+    blockNextWithContextView = true;
+
+    const consuming = (async () => {
+      for await (const _event of run.events) void _event;
+    })();
+    await respondQueued;
+    expect(onPermissionReview).toHaveBeenCalledTimes(1);
+    expect(respondWithContextViewSignal).toBeDefined();
+    expect(respondWithContextViewSignal?.aborted).toBe(false);
+
+    // Cancel while the resolved permission review's respond() is queued behind withContextView.
+    run.cancel("waiting_background_timeout");
+    expect(respondWithContextViewSignal?.aborted).toBe(true);
+
+    releaseContextView();
+    await consuming;
+    await expect(run.wait()).rejects.toThrow();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    expect(base.runInputs).toHaveLength(0);
+    expect(logger.log).not.toHaveBeenCalledWith(
+      "warn",
+      "permission_review.response_failed",
+      expect.anything(),
+    );
+    await provider.close();
+  });
+
   it.each(["create", "restore cold marker"])(
     "defers native session creation to the first run: %s",
     async (mode) => {

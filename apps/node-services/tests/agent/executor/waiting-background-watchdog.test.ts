@@ -1618,4 +1618,107 @@ describe("WaitingBackgroundWatchdog human-approval pause-aware timeouts", () => 
     expect(liveTimers.size).toBe(0);
     watchdog.dispose();
   });
+
+  it("fires pause-cap timeout on nonterminal status exit to working at exact 24h before wall timer dispatches", () => {
+    const HOUR = 60 * 60_000;
+    let nowMs = 95_000_000;
+    const timeouts: WaitingBackgroundTimeoutSnapshot[] = [];
+    const liveTimers = new Map<
+      number,
+      { readonly id: number; readonly delayMs: number; readonly cb: () => void }
+    >();
+    const allTimers: Array<{
+      readonly id: number;
+      readonly delayMs: number;
+      readonly cb: () => void;
+    }> = [];
+    let nextTimerId = 0;
+
+    const watchdog = new WaitingBackgroundWatchdog({
+      idleTimeoutMs: 15 * 60_000,
+      onTimeout: (snapshot) => timeouts.push(snapshot),
+      now: () => nowMs,
+      setTimer: (cb, delayMs) => {
+        const handle = { id: ++nextTimerId, delayMs, cb };
+        liveTimers.set(handle.id, handle);
+        allTimers.push(handle);
+        return handle as unknown as ReturnType<typeof setTimeout>;
+      },
+      clearTimer: (timer) => {
+        liveTimers.delete((timer as unknown as { id: number }).id);
+      },
+    });
+
+    watchdog.observe({
+      type: "status.changed",
+      status: "waiting_background",
+    });
+
+    // Round 1: pause 20h, resume, 1s active.
+    watchdog.pauseForHumanApproval("exit-r1");
+    nowMs += 20 * HOUR;
+    watchdog.resumeFromHumanApproval("exit-r1");
+    nowMs += 1_000;
+
+    // Round 2: pause 4h (cumulative reaches exact 24h), and nonterminal status.changed
+    // ("working") arrives BEFORE the due wall-cap timer callback dispatches.
+    watchdog.pauseForHumanApproval("exit-r2");
+    const dueWallTimer = allTimers[allTimers.length - 1]!;
+    expect(dueWallTimer.delayMs).toBe(4 * HOUR);
+
+    nowMs += 4 * HOUR;
+    watchdog.observe({ type: "status.changed", status: "working" });
+
+    expect(timeouts).toHaveLength(1);
+    expect(timeouts[0]!.idleTimeoutMs).toBe(24 * HOUR);
+    expect(timeouts[0]!.idleDurationMs).toBe(24 * HOUR);
+    expect(watchdog.waiting).toBe(false);
+    expect(liveTimers.size).toBe(0);
+
+    // Subsequent token release and late wall timer dispatch must not double-fire.
+    watchdog.resumeFromHumanApproval("exit-r2");
+    dueWallTimer.cb();
+    expect(timeouts).toHaveLength(1);
+    watchdog.dispose();
+
+    // Verify normal nonterminal exit strictly before cap (24h - 1ms) does NOT time out,
+    // and terminal run.completed at 24h disarms without firing a spurious timeout.
+    const beforeCapTimeouts: WaitingBackgroundTimeoutSnapshot[] = [];
+    const beforeLiveTimers = new Set<number>();
+    let beforeNow = 100_000_000;
+    let beforeId = 0;
+    const beforeCapWatchdog = new WaitingBackgroundWatchdog({
+      idleTimeoutMs: 15 * 60_000,
+      onTimeout: (snapshot) => beforeCapTimeouts.push(snapshot),
+      now: () => beforeNow,
+      setTimer: () => {
+        const id = ++beforeId;
+        beforeLiveTimers.add(id);
+        return id as unknown as ReturnType<typeof setTimeout>;
+      },
+      clearTimer: (timer) => {
+        beforeLiveTimers.delete(timer as unknown as number);
+      },
+    });
+    beforeCapWatchdog.observe({
+      type: "status.changed",
+      status: "waiting_background",
+    });
+    beforeCapWatchdog.pauseForHumanApproval("before-cap");
+    beforeNow += 24 * HOUR - 1;
+    beforeCapWatchdog.observe({ type: "status.changed", status: "working" });
+    expect(beforeCapTimeouts).toHaveLength(0);
+    expect(beforeLiveTimers.size).toBe(0);
+
+    // Re-enter waiting_background at 24h - 1ms, reach 24h, then observe terminal run.completed.
+    beforeCapWatchdog.observe({
+      type: "status.changed",
+      status: "waiting_background",
+    });
+    beforeNow += 1;
+    beforeCapWatchdog.observe({ type: "run.completed" });
+    expect(beforeCapTimeouts).toHaveLength(0);
+    expect(beforeLiveTimers.size).toBe(0);
+    beforeCapWatchdog.dispose();
+  });
 });
