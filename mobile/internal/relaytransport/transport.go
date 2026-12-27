@@ -51,6 +51,11 @@ type RouteEvent struct {
 	SPKIPinned            bool      `json:"spki_pinned"`
 	Reason                string    `json:"reason,omitempty"`
 	Timestamp             time.Time `json:"timestamp"`
+	// DialFailedHigherTier records the highest-priority strictly-better tier
+	// that failed during this winning dial attempt (empty when the winning tier
+	// succeeded without a strictly-higher-priority tier failing). Internal-only;
+	// omitted from JSON wire payloads.
+	DialFailedHigherTier string `json:"-"`
 }
 
 // RouteDiagnostics is an immutable snapshot of the active 3-tier Noise_XK
@@ -1040,10 +1045,14 @@ func (t *Transport) dialCandidates(ctx context.Context, hello HelloPayload, forc
 	}
 
 	var (
-		lastErr              error
-		hadHigherTierFailure bool
-		failedHigherTier     string
+		lastErr        error
+		bestFailedTier string
 	)
+	recordFailedTier := func(failedTier string) {
+		if routeTierRank(failedTier) < routeTierRank(bestFailedTier) {
+			bestFailedTier = failedTier
+		}
+	}
 	for _, cand := range candidates {
 		if t.isClosed() {
 			return nil, 0, ErrSessionClosed
@@ -1080,11 +1089,14 @@ func (t *Transport) dialCandidates(ctx context.Context, hello HelloPayload, forc
 		stopClose()
 		cancel()
 		if err == nil {
+			dialHadHigherFailure := isStrictlyHigherPriorityTier(bestFailedTier, cand.Tier)
+			dialFailedHigherTier := ""
 			installReason := reason
-			if hadHigherTierFailure {
+			if dialHadHigherFailure {
+				dialFailedHigherTier = bestFailedTier
 				installReason = "auto_failover"
 			}
-			installed, _, installSeq, cbs, oldRevokedErr := t.installSessionForCtxWithFailedTier(nil, sess, cand.Tier, cand.URL, installReason, hadHigherTierFailure, failedHigherTier, false, false, nil)
+			installed, _, installSeq, cbs, oldRevokedErr := t.installSessionForCtxWithFailedTier(nil, sess, cand.Tier, cand.URL, installReason, dialHadHigherFailure, dialFailedHigherTier, false, false, nil)
 			if !installed {
 				if oldRevokedErr != nil {
 					pendingCbs = cbs
@@ -1098,12 +1110,7 @@ func (t *Transport) dialCandidates(ctx context.Context, hello HelloPayload, forc
 				}
 				if sessErr := sess.Err(); sessErr != nil {
 					lastErr = sessErr
-					if cand.Tier == RouteLAN || cand.Tier == RouteTailscale || cand.Tier == RouteVPN {
-						hadHigherTierFailure = true
-						if failedHigherTier == "" {
-							failedHigherTier = cand.Tier
-						}
-					}
+					recordFailedTier(cand.Tier)
 					if IsPhoneRevokedError(sessErr) {
 						revokedErr = sessErr
 						return nil, 0, sessErr
@@ -1119,12 +1126,7 @@ func (t *Transport) dialCandidates(ctx context.Context, hello HelloPayload, forc
 			return nil, 0, ErrSessionClosed
 		}
 		lastErr = err
-		if cand.Tier == RouteLAN || cand.Tier == RouteTailscale || cand.Tier == RouteVPN {
-			hadHigherTierFailure = true
-			if failedHigherTier == "" {
-				failedHigherTier = cand.Tier
-			}
-		}
+		recordFailedTier(cand.Tier)
 		// A cryptographic refusal from the computer itself (e.g. PHONE_REMOVED,
 		// INVITE_INVALID) applies identically on every route; fail fast.
 		if IsPhoneRevokedError(err) {
@@ -1155,6 +1157,12 @@ func routeTierRank(tier string) int {
 	default:
 		return 99
 	}
+}
+
+func isStrictlyHigherPriorityTier(failedTier, succeededTier string) bool {
+	fr := routeTierRank(failedTier)
+	sr := routeTierRank(succeededTier)
+	return fr < 99 && sr < 99 && fr < sr
 }
 
 // RevocationGen returns the monotonic generation counter incremented whenever
@@ -1418,14 +1426,22 @@ func (t *Transport) installSessionForCtxWithFailedTier(
 	}
 	t.relayStaticPublicKeys = MergeRelayStaticPublicKeys(t.relayStaticPublicKeys, nodes)
 
+	strictFailedHigherTier := ""
+	if hadHigherTierFailure && isStrictlyHigherPriorityTier(failedHigherTier, tier) {
+		strictFailedHigherTier = failedHigherTier
+	}
+	strictHadHigherFailure := hadHigherTierFailure &&
+		(strictFailedHigherTier != "" ||
+			(failedHigherTier == "" && routeTierRank(tier) > routeTierRank(RouteLAN) && routeTierRank(tier) < 99))
+
 	kind := RouteTransitionInitial
 	fromTier := prevTier
 	switch {
 	case prevTier == "":
-		if hadHigherTierFailure && routeTierRank(tier) > routeTierRank(RouteLAN) {
+		if strictHadHigherFailure {
 			kind = RouteTransitionDowngrade
-			if failedHigherTier != "" {
-				fromTier = failedHigherTier
+			if strictFailedHigherTier != "" {
+				fromTier = strictFailedHigherTier
 			}
 			t.downgradeCount++
 		} else {
@@ -1462,6 +1478,7 @@ func (t *Transport) installSessionForCtxWithFailedTier(
 		SPKIPinned:            spkiPinned,
 		Reason:                reason,
 		Timestamp:             now,
+		DialFailedHigherTier:  strictFailedHigherTier,
 	}
 	shouldEmitEvent := prevTier != tier || prevEndpoint != endpoint || reason == "try_lan_upgrade" || t.lastTransition == nil
 	cbsShouldEmitEv := shouldEmitEvent

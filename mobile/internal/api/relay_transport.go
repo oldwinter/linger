@@ -355,9 +355,17 @@ func directTierRank(tier string) int {
 		return 2
 	case relaytransport.RouteVPN:
 		return 3
-	default:
+	case relaytransport.RouteRelay:
 		return 4
+	default:
+		return 99
 	}
+}
+
+func isStrictlyHigherPriorityTier(failedTier, succeededTier string) bool {
+	fr := directTierRank(failedTier)
+	sr := directTierRank(succeededTier)
+	return fr < 99 && sr < 99 && fr < sr
 }
 
 // commitRouteTransitionLocked updates Client's single-source-of-truth committed
@@ -400,13 +408,14 @@ func (c *Client) commitRouteTransitionLocked(
 	if prevTier == newTier {
 		if allowSameTierSwitch &&
 			transportEv != nil &&
-			transportEv.FromEndpoint != "" &&
-			transportEv.ToEndpoint != "" &&
-			transportEv.FromEndpoint != transportEv.ToEndpoint {
+			prevEndpoint != "" &&
+			newEndpoint != "" &&
+			prevEndpoint != newEndpoint {
 			ev := *transportEv
 			ev.Kind = relaytransport.RouteTransitionSwitch
 			ev.FromTier = prevTier
 			ev.ToTier = newTier
+			ev.FromEndpoint = prevEndpoint
 			ev.ToEndpoint = newEndpoint
 			ev.Timestamp = ts
 			evCopy := ev
@@ -422,18 +431,18 @@ func (c *Client) commitRouteTransitionLocked(
 			ev.ToTier = newTier
 			ev.ToEndpoint = newEndpoint
 			ev.Timestamp = ts
-			switch {
-			case ev.Kind == relaytransport.RouteTransitionDowngrade ||
-				(ev.FromTier != "" && ev.FromTier != newTier && directTierRank(newTier) > directTierRank(ev.FromTier)):
+			// First client commit: classify solely from the winning dial's own
+			// strictly-higher-priority failed tier, never from Transport's
+			// uncommitted prevTier/FromTier.
+			if isStrictlyHigherPriorityTier(ev.DialFailedHigherTier, newTier) {
 				ev.Kind = relaytransport.RouteTransitionDowngrade
+				ev.FromTier = ev.DialFailedHigherTier
+				ev.FromEndpoint = ""
 				c.downgradeCount++
-			case ev.Kind == relaytransport.RouteTransitionUpgrade ||
-				(ev.FromTier != "" && ev.FromTier != newTier && directTierRank(newTier) < directTierRank(ev.FromTier)):
-				ev.Kind = relaytransport.RouteTransitionUpgrade
-				c.upgradeCount++
-			default:
+			} else {
 				ev.Kind = relaytransport.RouteTransitionInitial
 				ev.FromTier = ""
+				ev.FromEndpoint = ""
 			}
 			evCopy := ev
 			c.lastRouteEvent = &evCopy
@@ -477,9 +486,7 @@ func (c *Client) commitRouteTransitionLocked(
 		ev.Kind = kind
 		ev.FromTier = prevTier
 		ev.ToTier = newTier
-		if ev.FromEndpoint == "" {
-			ev.FromEndpoint = prevEndpoint
-		}
+		ev.FromEndpoint = prevEndpoint
 		ev.ToEndpoint = newEndpoint
 		ev.Timestamp = ts
 	} else {
