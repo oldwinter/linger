@@ -1,6 +1,11 @@
 // @vitest-environment jsdom
+import JSZip from "jszip";
 import { describe, expect, it } from "vitest";
 
+import {
+  buildOfflineDocxBytes,
+  buildOfflinePptxBytes,
+} from "./artifact-export-ooxml";
 import {
   escapeXml,
   isSafeOfflineImageUrl,
@@ -189,5 +194,111 @@ describe("artifact-export-sanitize", () => {
     expect(cleanSvg).not.toMatch(/<script/iu);
     expect(cleanSvg).not.toMatch(/onload/iu);
     expect(cleanSvg).not.toMatch(/@import/iu);
+  });
+
+  it("blocks entity-obfuscated Markdown/HTML URIs, unquoted unsafe data: MIMEs, and nested/unclosed tags across .md, .docx, and .pptx", async () => {
+    const safePngDataUri = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==";
+    const adversarialMd = [
+      "# Entity & Unquoted URI Audit",
+      "[HexTab](java&#x09;script:alert(1))",
+      "[DecNewline](java&#10;script:alert(2))",
+      "[NamedColon](javascript&colon;alert(3))",
+      "[DecTab](java&#9;script:alert(4))",
+      "[DoubleEncoded](java&amp;#x09;script&amp;colon;alert(5))",
+      "[RefDef]: java&#x09;script:alert(6)",
+      '<a href="java&#x09;script:alert(7)">QuotedEntityLink</a>',
+      "<a href=javascript&colon;alert(8)>UnquotedEntityLink</a>",
+      "<a href=data:image/svg+xml;base64,PHN2Zz4=>UnquotedSvgLink</a>",
+      "<img src=data:image/svg+xml,<svg/onload=alert(9)>>",
+      "<a href=data:text/html,<script>alert(10)</script>>UnquotedHtmlData</a>",
+      "<a href=data:application/xhtml+xml;base64,PHg/>UnquotedAppData</a>",
+      `<img src=${safePngDataUri} alt="safe-raster">`,
+      "<scr<script>ipt>nested1()</scr</script>ipt>",
+      "<scr<script></script>ipt>nested2()</scr<script></script>ipt>",
+      '<iframe srcdoc="<b>unclosed</b>"',
+      '<script src="https://evil.test/unclosed-mid.js"',
+      "## Preserved Section",
+      "[Safe Guide](https://docs.example.com/guide?a=1&b=2)",
+    ].join("\n\n");
+
+    const cleanMd = stripLingerPreviewScriptsFromMarkdown(adversarialMd);
+
+    expect(cleanMd).toContain("# Entity & Unquoted URI Audit");
+    expect(cleanMd).toContain("## Preserved Section");
+    expect(cleanMd).toContain(
+      "[Safe Guide](https://docs.example.com/guide?a=1&b=2)",
+    );
+    expect(cleanMd).toContain(safePngDataUri);
+    expect(cleanMd).toContain("HexTab");
+    expect(cleanMd).toContain("DecNewline");
+    expect(cleanMd).toContain("NamedColon");
+    expect(cleanMd).toContain("DecTab");
+    expect(cleanMd).toContain("DoubleEncoded");
+
+    const forbiddenPatterns = [
+      /java&#x09;script/iu,
+      /java&#10;script/iu,
+      /javascript&colon;/iu,
+      /java&#9;script/iu,
+      /javascript:/iu,
+      /data:image\/svg\+xml/iu,
+      /data:text\/html/iu,
+      /data:application\/xhtml\+xml/iu,
+      /alert\(\d+\)/iu,
+      /nested[12]\(\)/iu,
+      /<script/iu,
+      /<iframe/iu,
+      /srcdoc/iu,
+      /onload/iu,
+    ];
+    for (const pattern of forbiddenPatterns) {
+      expect(cleanMd).not.toMatch(pattern);
+    }
+
+    // Verify HTML sanitizer also neutralizes unquoted unsafe data: MIMEs and entity-obfuscated URIs.
+    const cleanHtml = stripLingerPreviewScriptsFromHtml(
+      `<p><a href=data:image/svg+xml;base64,PHN2Zz4=>Svg</a><img src=data:image/svg+xml,<svg/onload=alert(1)>><a href=java&#x09;script:alert(2)>Ent</a><img src="${safePngDataUri}" /></p>`,
+    );
+    expect(cleanHtml).toContain(safePngDataUri);
+    expect(cleanHtml).not.toMatch(/data:image\/svg\+xml/iu);
+    expect(cleanHtml).not.toMatch(/javascript:/iu);
+    expect(cleanHtml).not.toMatch(/java&#x09;script/iu);
+    expect(cleanHtml).not.toMatch(/onload/iu);
+
+    // Verify Markdown-derived .docx and .pptx OOXML archives carry zero obfuscated vectors.
+    const docxBytes = await buildOfflineDocxBytes({
+      content: adversarialMd,
+      sourceKind: "markdown",
+      title: "Entity Audit",
+    });
+    const docxZip = await JSZip.loadAsync(docxBytes);
+    const docxXml =
+      (await docxZip.file("word/document.xml")?.async("string")) ?? "";
+    expect(docxXml).toContain("Preserved Section");
+    for (const pattern of forbiddenPatterns) {
+      expect(docxXml).not.toMatch(pattern);
+    }
+
+    const pptxBytes = await buildOfflinePptxBytes({
+      content: adversarialMd,
+      sourceKind: "markdown",
+      title: "Entity Audit",
+    });
+    const pptxZip = await JSZip.loadAsync(pptxBytes);
+    const slideFiles = Object.keys(pptxZip.files).filter((name) =>
+      /^ppt\/slides\/slide\d+\.xml$/u.test(name),
+    );
+    expect(slideFiles.length).toBeGreaterThanOrEqual(2);
+    const allSlideXml = (
+      await Promise.all(
+        slideFiles.map(
+          async (name) => (await pptxZip.file(name)?.async("string")) ?? "",
+        ),
+      )
+    ).join("\n");
+    expect(allSlideXml).toContain("Preserved Section");
+    for (const pattern of forbiddenPatterns) {
+      expect(allSlideXml).not.toMatch(pattern);
+    }
   });
 });

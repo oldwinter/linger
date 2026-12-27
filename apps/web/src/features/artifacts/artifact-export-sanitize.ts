@@ -24,10 +24,27 @@ const WINDOWS_RESERVED_BASENAMES = new Set([
 ]);
 
 const DANGEROUS_URI_SCHEME_RE =
-  /^\s*(?:(?:javascript|vbscript|livescript|file|ftp)\s*:|data\s*:\s*(?:text\/html|image\/svg\+xml|application\/))/iu;
-const EXTERNAL_URL_RE = /^\s*(?:https?:|\/\/)/iu;
+  /^(?:javascript|vbscript|livescript|file|ftp):/iu;
+const DATA_URI_SCHEME_RE = /^data:/iu;
+const EXTERNAL_URL_RE = /^(?:https?:|\/\/)/iu;
 const SAFE_OFFLINE_DATA_IMAGE_RE =
   /^data:image\/(?:png|jpeg|jpg|gif|webp|bmp|avif);base64,[A-Za-z0-9+/=\s]+$/iu;
+
+const HTML_NAMED_URI_ENTITIES: Readonly<Record<string, string>> = {
+  amp: "&",
+  apos: "'",
+  bsol: "\\",
+  colon: ":",
+  gt: ">",
+  lpar: "(",
+  lt: "<",
+  newline: "\n",
+  quot: '"',
+  rpar: ")",
+  semi: ";",
+  sol: "/",
+  tab: "\t",
+};
 
 const LINGER_PREVIEW_COMMENT_RE =
   /<!--\s*(?:linger|lingerx)[a-z0-9_-]*[\s\S]*?-->/giu;
@@ -96,6 +113,51 @@ export function stripUnsafeCssUrls(cssText: string): string {
     .replace(CSS_UNSAFE_URL_RE, "none");
 }
 
+function stripAsciiControlAndWhitespace(input: string): string {
+  let out = "";
+  for (const ch of input) {
+    const cp = ch.codePointAt(0);
+    if (cp === undefined) continue;
+    if (cp <= 0x20 || cp === 0x7f) continue;
+    if (/\s/u.test(ch)) continue;
+    out += ch;
+  }
+  return out;
+}
+
+/**
+ * Bounded HTML entity decoder for URI scheme validation: decodes numeric
+ * decimal (`&#9;`), numeric hex (`&#x09;`), and common named entities
+ * (`&colon;`, `&tab;`, `&newline;`, etc.) up to a safe fixpoint, then strips
+ * ASCII control and whitespace characters (`0x00-0x20`, `0x7f`) so obfuscated
+ * schemes like `java&#x09;script:` or `javascript&colon;` cannot bypass checks.
+ */
+function decodeHtmlEntitiesForUriCheck(rawValue: string): string {
+  let decoded = rawValue;
+  for (let pass = 0; pass < MAX_SANITIZE_PASSES; pass += 1) {
+    const next = decoded
+      .replace(/&#x([0-9a-f]+);?/giu, (_match, hex: string) => {
+        const cp = Number.parseInt(hex, 16);
+        if (!Number.isFinite(cp) || cp < 0 || cp > 0x10ffff) return "";
+        if (cp <= 0x20 || cp === 0x7f) return "";
+        return String.fromCodePoint(cp);
+      })
+      .replace(/&#(\d+);?/gu, (_match, dec: string) => {
+        const cp = Number.parseInt(dec, 10);
+        if (!Number.isFinite(cp) || cp < 0 || cp > 0x10ffff) return "";
+        if (cp <= 0x20 || cp === 0x7f) return "";
+        return String.fromCodePoint(cp);
+      })
+      .replace(/&([a-z]+);/giu, (full, name: string) => {
+        const mapped = HTML_NAMED_URI_ENTITIES[name.toLowerCase()];
+        return mapped ?? full;
+      });
+    if (next === decoded) break;
+    decoded = next;
+  }
+  return stripAsciiControlAndWhitespace(stripInvalidXmlChars(decoded));
+}
+
 function isBlockedUriValue(
   rawValue: string,
   options: {
@@ -103,13 +165,17 @@ function isBlockedUriValue(
     readonly allowHashOnly?: boolean;
   },
 ): boolean {
-  // Collapse whitespace & control chars so obfuscated `java\tscript:` cannot bypass.
-  const normalized = stripInvalidXmlChars(rawValue)
-    .replace(/[\s]+/gu, "")
-    .trim();
+  const normalized = decodeHtmlEntitiesForUriCheck(rawValue);
   if (!normalized) return false;
   if (normalized.startsWith("#")) return false;
   if (DANGEROUS_URI_SCHEME_RE.test(normalized)) return true;
+  if (DATA_URI_SCHEME_RE.test(normalized)) {
+    const trimmedRaw = rawValue.trim();
+    const isSafeRasterDataUri =
+      SAFE_OFFLINE_DATA_IMAGE_RE.test(trimmedRaw) &&
+      SAFE_OFFLINE_DATA_IMAGE_RE.test(normalized);
+    return !isSafeRasterDataUri;
+  }
   if (options.stripExternalUrls && EXTERNAL_URL_RE.test(normalized)) {
     return true;
   }
@@ -295,25 +361,41 @@ function stripHtmlWithRegexFallback(
   let cleaned = html;
   for (let pass = 0; pass < MAX_SANITIZE_PASSES; pass += 1) {
     const previous = cleaned;
+    // Strip paired active elements to a fixpoint BEFORE stripping unpaired tags
+    // so nested obfuscations like `<scr<script></script>ipt>x()</scr<script></script>ipt>`
+    // collapse into `<script>x()</script>` and are removed together with their body.
+    for (
+      let pairedPass = 0;
+      pairedPass < MAX_SANITIZE_PASSES;
+      pairedPass += 1
+    ) {
+      const beforePaired = cleaned;
+      cleaned = cleaned
+        .replace(LINGER_PREVIEW_COMMENT_RE, "")
+        .replace(LINGER_PREVIEW_STYLE_RE, "")
+        // Strip paired <iframe>/<object>/<embed>/<frameset> first so nested
+        // `<script>` inside `srcdoc="..."` is removed atomically with zero residue.
+        .replace(
+          /<(?:iframe|object|embed|applet|frame|frameset)\b[\s\S]*?<\/(?:iframe|object|embed|applet|frame|frameset)\s*>/giu,
+          "",
+        )
+        .replace(
+          /<(?:script|noscript)\b[\s\S]*?<\/(?:script|noscript)\s*>/giu,
+          "",
+        );
+      if (cleaned === beforePaired) break;
+    }
+
     cleaned = cleaned
-      .replace(LINGER_PREVIEW_COMMENT_RE, "")
-      .replace(LINGER_PREVIEW_STYLE_RE, "")
-      // Strip paired <iframe>/<object>/<embed>/<frameset> first so nested
-      // `<script>` inside `srcdoc="..."` is removed atomically with zero residue.
       .replace(
-        /<(?:iframe|object|embed|applet|frame|frameset)\b[\s\S]*?<\/(?:iframe|object|embed|applet|frame|frameset)\s*>/giu,
+        /<\/?(?:script|noscript|iframe|object|embed|applet|frame|frameset)(?:[\s/](?:[^>"']|"[^"]*"|'[^']*')*)?>/giu,
         "",
       )
+      // Strip malformed unclosed `<script ...` or `<iframe ...` tags on any line.
       .replace(
-        /<(?:script|noscript)\b[\s\S]*?<\/(?:script|noscript)\s*>/giu,
+        /<\/?(?:script|noscript|iframe|object|embed|applet|frame|frameset)\b(?:[^>\n"']|"[^"\n]*"|'[^'\n]*')*$/gmu,
         "",
       )
-      .replace(
-        /<\/?(?:script|noscript|iframe|object|embed|applet|frame|frameset)(?:[\s/][^>]*)?>/giu,
-        "",
-      )
-      // Strip trailing unclosed `<script ...` or `<iframe ...` truncated at EOF.
-      .replace(/<(?:script|iframe|object|embed)\b[^>]*$/giu, "")
       // Strip inline event handlers including slash-separated `<svg/onload=...>`.
       .replace(/(?:[\s/]+)on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/giu, "")
       // Strip srcdoc and srcset attributes.
@@ -326,20 +408,39 @@ function stripHtmlWithRegexFallback(
         /(?:[\s/]+)data-linger-[a-z0-9_-]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))?/giu,
         "",
       )
-      // Strip dangerous URI attributes (`javascript:`, `vbscript:`, `data:text/html`, `file:`, `ftp:`).
+      // Enforce the unified entity-decoding unsafe-URI validator on BOTH quoted and
+      // unquoted URI attributes (blocking entity-obfuscated `javascript:`/`vbscript:`
+      // and all unsafe `data:` MIMEs including unquoted `data:image/svg+xml`).
       .replace(
-        /(?:[\s/]+)(?:href|src|xlink:href|action|formaction|poster)\s*=\s*(?:"\s*(?:javascript|vbscript|livescript|file|ftp|data\s*:\s*(?:text\/html|image\/svg\+xml|application\/))[^"]*"|'\s*(?:javascript|vbscript|livescript|file|ftp|data\s*:\s*(?:text\/html|image\/svg\+xml|application\/))[^']*'|(?:\s*(?:javascript|vbscript|livescript|file|ftp|data:text\/html)[^\s>]*))/giu,
-        "",
+        /(?:[\s/]+)(href|src|xlink:href|action|formaction|poster)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/giu,
+        (
+          full,
+          attrName: string,
+          dqVal: string | undefined,
+          sqVal: string | undefined,
+          uqVal: string | undefined,
+        ) => {
+          const rawVal = dqVal ?? sqVal ?? uqVal ?? "";
+          const lowerAttr = attrName.toLowerCase();
+          const isResourceAttr =
+            lowerAttr === "src" ||
+            lowerAttr === "xlink:href" ||
+            lowerAttr === "poster";
+          if (
+            isBlockedUriValue(rawVal, {
+              stripExternalUrls: options.stripExternalUrls && isResourceAttr,
+            })
+          ) {
+            return "";
+          }
+          return full;
+        },
       );
 
     if (options.stripExternalUrls) {
       cleaned = cleaned
         .replace(
-          /<link\b[^>]*href\s*=\s*["']\s*(?:https?:)?\/\/[^"']*["'][^>]*\/?>/giu,
-          "",
-        )
-        .replace(
-          /(?:[\s/]+)(?:src|xlink:href|poster)\s*=\s*(?:"\s*(?:https?:)?\/\/[^"]*"|'\s*(?:https?:)?\/\/[^']*')/giu,
+          /<link\b[^>]*href\s*=\s*(?:"\s*(?:https?:)?\/\/[^"]*"|'\s*(?:https?:)?\/\/[^']*'|(?:\s*(?:https?:)?\/\/[^\s>]*))[^>]*\/?>/giu,
           "",
         )
         .replace(CSS_IMPORT_RE, "")
@@ -451,9 +552,11 @@ function stripDangerousMarkdownLinks(line: string): string {
           const rawTarget = line
             .slice(bracketEnd + 2, j - 1)
             .trim()
+            .replace(/\s+(?:"[^"]*"|'[^']*'|\([^)]*\))\s*$/u, "")
+            .trim()
             .replace(/^<|>$/gu, "")
             .trim();
-          const target = rawTarget.split(/\s+/u)[0] ?? "";
+          const target = rawTarget;
           if (
             isBlockedUriValue(target, { stripExternalUrls: false }) ||
             (isImage && isBlockedUriValue(target, { stripExternalUrls: true }))
@@ -471,11 +574,15 @@ function stripDangerousMarkdownLinks(line: string): string {
     i += 1;
   }
 
-  return out.replace(
-    /^(\s*\[[^\]]+\]:\s*)<?([^\s>]+)>?.*$/gmu,
-    (full, _prefix: string, target: string) =>
-      isBlockedUriValue(target, { stripExternalUrls: false }) ? "" : full,
-  );
+  return out
+    .replace(/<([^<>\s]+)>/gu, (full, inner: string) =>
+      isBlockedUriValue(inner, { stripExternalUrls: false }) ? "" : full,
+    )
+    .replace(
+      /^(\s*\[[^\]]+\]:\s*)<?([^\s>]+)>?.*$/gmu,
+      (full, _prefix: string, target: string) =>
+        isBlockedUriValue(target, { stripExternalUrls: false }) ? "" : full,
+    );
 }
 
 /**
