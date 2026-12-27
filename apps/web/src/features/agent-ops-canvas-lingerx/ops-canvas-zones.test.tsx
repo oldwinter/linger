@@ -14,7 +14,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { StudioApprovalDrawer } from "@/features/live-studio/studio-approval-drawer";
 import { InterfaceContext } from "@/features/rooms/interface-mode/workspace-context";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
-import { translate } from "@/i18n/language";
+import { resetLanguageForTest, setLanguage, translate } from "@/i18n/language";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
@@ -32,6 +32,7 @@ import type {
   OpsCanvasSnapshotResponse,
 } from "./ops-canvas-types";
 import OpsCanvasView from "./ops-canvas-view";
+import { OpsCanvasZoneContextPopover } from "./ops-canvas-zone-context-popover";
 import { OpsCanvasZoneInspector } from "./ops-canvas-zone-inspector";
 import {
   OPS_CANVAS_ZONE_PRESET_COLORS,
@@ -1974,5 +1975,367 @@ describe("Ops Canvas Track A Wave A2b — Project Context Zones & Dynamic Permis
     expect(
       await screen.findByTestId("ops-canvas-error-banner"),
     ).toBeInTheDocument();
+  });
+
+  it("renders OpsCanvasZoneContextPopover cleanly when mountedSlots contains null or malformed entries", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let payloadMode: "null-only" | "mixed" = "null-only";
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/ops-canvas/context", () =>
+      payloadMode === "null-only"
+        ? {
+            activeZoneIds: ["pzone_launch", null],
+            mountedSlots: [null],
+            renderedByteCount: 128,
+            renderedContextBlock: "",
+            targetId: "agent-1",
+            targetKind: "agent",
+          }
+        : {
+            activeZoneIds: [null, "pzone_launch"],
+            mountedSlots: [
+              null,
+              { bad: true },
+              {
+                documentId: "doc-launch-spec",
+                excerpt: "Verify rollback checklist before ship.",
+                kind: "document",
+                provenanceLabel: "Launch War Room · Read-only",
+                readOnly: true,
+                refId: "ref-doc-1",
+                slotId: "slot-valid-1",
+                title: "Launch Spec v2",
+                zoneId: "pzone_launch",
+                zoneTitle: "Launch War Room",
+              },
+            ],
+            renderedByteCount: 256,
+            renderedContextBlock: "Verify rollback checklist before ship.",
+            targetId: "agent-2",
+            targetKind: "agent",
+          },
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    const { unmount } = render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <OpsCanvasZoneContextPopover
+              onClose={vi.fn()}
+              onOpenZoneSettings={vi.fn()}
+              simple={false}
+              target={{ id: "agent-1", kind: "agent", title: "QA Reviewer" }}
+              tenantId={runtime.seed.tenant.id}
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    expect(
+      await screen.findByTestId("ops-canvas-zone-context-empty"),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Active zones: 1")).toBeInTheDocument();
+    expect(screen.getByText("128 bytes rendered")).toBeInTheDocument();
+    expect(
+      screen.getByTestId("ops-canvas-zone-context-open-settings"),
+    ).toBeInTheDocument();
+
+    unmount();
+    payloadMode = "mixed";
+
+    render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <OpsCanvasZoneContextPopover
+              onClose={vi.fn()}
+              onOpenZoneSettings={vi.fn()}
+              simple={false}
+              target={{ id: "agent-2", kind: "agent", title: "Docs Writer" }}
+              tenantId={runtime.seed.tenant.id}
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    expect(
+      await screen.findByTestId("ops-canvas-zone-context-slot-slot-valid-1"),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Launch Spec v2")).toBeInTheDocument();
+    expect(screen.getByText("256 bytes rendered")).toBeInTheDocument();
+  });
+
+  it("closes OpsCanvasZoneInspector on Escape while inputs are focused, respects IME composition, and closes inner confirm dialog first", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/ops-canvas/snapshot", () =>
+      makeZoneSnapshot(),
+    );
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-wiki/documents",
+      () => ({ items: [] }),
+    );
+
+    renderStrictCanvas({ runtime, simple: false });
+
+    // Open Zone Inspector
+    const inspectBtn = await screen.findByTestId(
+      "ops-canvas-zone-settings-pzone_launch",
+    );
+    fireEvent.click(inspectBtn);
+    expect(
+      await screen.findByTestId("ops-canvas-zone-inspector"),
+    ).toBeInTheDocument();
+
+    // Focus title input: IME Escape MUST NOT close inspector
+    const titleInput = screen.getByTestId(
+      "ops-canvas-zone-inspector-title-input",
+    );
+    titleInput.focus();
+    fireEvent.keyDown(titleInput, { isComposing: true, key: "Escape" });
+    expect(screen.getByTestId("ops-canvas-zone-inspector")).toBeInTheDocument();
+    fireEvent.keyDown(titleInput, { key: "Escape", keyCode: 229 });
+    expect(screen.getByTestId("ops-canvas-zone-inspector")).toBeInTheDocument();
+
+    // Non-IME Escape while title input is focused closes inspector cleanly
+    fireEvent.keyDown(titleInput, { key: "Escape" });
+    await waitFor(() => {
+      expect(screen.queryByTestId("ops-canvas-zone-inspector")).toBeNull();
+    });
+
+    // Re-open inspector and verify Escape closes from Wiki page key input too
+    fireEvent.click(
+      screen.getByTestId("ops-canvas-zone-settings-pzone_launch"),
+    );
+    const pageKeyInput = await screen.findByTestId(
+      "ops-canvas-zone-inspector-page-key-input",
+    );
+    pageKeyInput.focus();
+    fireEvent.keyDown(pageKeyInput, { key: "Escape" });
+    await waitFor(() => {
+      expect(screen.queryByTestId("ops-canvas-zone-inspector")).toBeNull();
+    });
+
+    // Re-open inspector, open Pause ConfirmDialog on top: first Escape closes ConfirmDialog only, second closes inspector
+    fireEvent.click(
+      screen.getByTestId("ops-canvas-zone-settings-pzone_launch"),
+    );
+    fireEvent.click(
+      await screen.findByTestId("ops-canvas-zone-inspector-pause"),
+    );
+    const confirmDialog = await screen.findByRole("dialog");
+    expect(confirmDialog).toBeInTheDocument();
+
+    fireEvent.keyDown(confirmDialog, { key: "Escape" });
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).toBeNull();
+    });
+    expect(screen.getByTestId("ops-canvas-zone-inspector")).toBeInTheDocument();
+
+    const titleAgain = screen.getByTestId(
+      "ops-canvas-zone-inspector-title-input",
+    );
+    titleAgain.focus();
+    fireEvent.keyDown(titleAgain, { key: "Escape" });
+    await waitFor(() => {
+      expect(screen.queryByTestId("ops-canvas-zone-inspector")).toBeNull();
+    });
+  });
+
+  it("assigns distinct target-scoped accessible names to every button in OpsCanvasZoneInspector (en and zh-CN)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-wiki/documents",
+      () => ({ items: [] }),
+    );
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/ops-canvas/zones", () => ({
+      zones: [
+        makeZone({
+          archivedAt: "2026-12-20T00:00:00Z",
+          title: "Old Sprint A",
+          zoneId: "pzone_arch_1",
+        }),
+        makeZone({
+          archivedAt: "2026-12-21T00:00:00Z",
+          title: "Old Sprint B",
+          zoneId: "pzone_arch_2",
+        }),
+      ],
+    }));
+
+    const zone = makeZone({
+      memberAgentIds: ["agent-1"],
+      memberRoomIds: ["room-1"],
+      sharedWikiRefs: [
+        {
+          documentId: "doc-unlisted-a",
+          kind: "document",
+          readOnly: true,
+          refId: "ref-doc-a",
+          title: "Architecture ADR",
+        },
+        {
+          documentId: "doc-unlisted-b",
+          kind: "document",
+          readOnly: true,
+          refId: "ref-doc-b",
+          title: "Incident Playbook",
+        },
+        {
+          kind: "wiki_page",
+          readOnly: true,
+          refId: "ref-page-a",
+          title: "release/checklist.md",
+          wikiPageKey: "release/checklist.md",
+        },
+        {
+          kind: "wiki_page",
+          readOnly: true,
+          refId: "ref-page-b",
+          title: "ops/runbook.md",
+          wikiPageKey: "ops/runbook.md",
+        },
+      ],
+    });
+
+    const projectedNodes = makeZoneSnapshot().nodes.map((node) => ({
+      activeQueueRule: null,
+      blockedByCount: 0,
+      completable: node.kind === "agent" || node.kind === "task",
+      hasConflict: false,
+      node,
+      queuedBehindTitle: null,
+      runBadgeId: null,
+      summary: node.summary,
+      title: node.title,
+      triggerCount: 0,
+    }));
+
+    const checkDistinctAccessibleNames = async (lang: "en" | "zh-CN") => {
+      if (lang === "zh-CN") {
+        await setLanguage("zh-CN");
+      } else {
+        resetLanguageForTest();
+      }
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      const { unmount } = render(
+        <StrictMode>
+          <QueryClientProvider client={queryClient}>
+            <TeamHubRuntimeProvider runtime={runtime}>
+              <OpsCanvasZoneInspector
+                memberBusyKey={null}
+                onAddMember={vi.fn()}
+                onClearServerError={vi.fn()}
+                onClose={vi.fn()}
+                onInspectMemberContext={vi.fn()}
+                onRemoveMember={vi.fn()}
+                onRequestArchiveZone={vi.fn()}
+                onRequestDeleteZone={vi.fn()}
+                onRequestPauseZone={vi.fn()}
+                onResumeZone={vi.fn()}
+                onSaveZone={vi.fn()}
+                pausing={false}
+                projectedNodes={projectedNodes}
+                readOnly={false}
+                resuming={false}
+                saving={false}
+                serverError={null}
+                simple={false}
+                tenantId={runtime.seed.tenant.id}
+                zone={zone}
+              />
+            </TeamHubRuntimeProvider>
+          </QueryClientProvider>
+        </StrictMode>,
+      );
+
+      fireEvent.click(screen.getByTestId("ops-canvas-zone-archived-toggle"));
+      await screen.findByTestId("ops-canvas-zone-delete-pzone_arch_2");
+
+      const inspector = screen.getByTestId("ops-canvas-zone-inspector");
+      const buttons = within(inspector).getAllByRole("button");
+      const accessibleNames = buttons.map((button) => {
+        const explicit = button.getAttribute("aria-label")?.trim();
+        return explicit || button.textContent?.trim() || "";
+      });
+
+      // Every button must have a non-empty, unique accessible name.
+      expect(accessibleNames.every((name) => name.length > 0)).toBe(true);
+      expect(new Set(accessibleNames).size).toBe(accessibleNames.length);
+
+      if (lang === "en") {
+        expect(
+          screen.getByTestId(
+            "ops-canvas-zone-inspector-remove-doc-doc-unlisted-a",
+          ),
+        ).toHaveAttribute("aria-label", "Remove document Architecture ADR");
+        expect(
+          screen.getByTestId(
+            "ops-canvas-zone-inspector-remove-page-key-release/checklist.md",
+          ),
+        ).toHaveAttribute(
+          "aria-label",
+          "Remove Wiki page release/checklist.md",
+        );
+        expect(
+          screen.getByTestId("ops-canvas-zone-inspect-context-room-room-1"),
+        ).toHaveAttribute("aria-label", "Inspect context for Release Room");
+        expect(
+          screen.getByTestId("ops-canvas-zone-remove-member-room-room-1"),
+        ).toHaveAttribute("aria-label", "Revoke Release Room");
+        expect(
+          screen.getByTestId("ops-canvas-zone-add-member-agent-agent-2"),
+        ).toHaveAttribute("aria-label", "Mount Docs Writer");
+        expect(
+          screen.getByTestId("ops-canvas-zone-delete-pzone_arch_1"),
+        ).toHaveAttribute("aria-label", "Delete zone Old Sprint A permanently");
+      } else {
+        expect(
+          screen.getByTestId(
+            "ops-canvas-zone-inspector-remove-doc-doc-unlisted-a",
+          ),
+        ).toHaveAttribute(
+          "aria-label",
+          "\u79fb\u9664\u6587\u6863\u300cArchitecture ADR\u300d",
+        );
+        expect(
+          screen.getByTestId(
+            "ops-canvas-zone-inspector-remove-page-key-release/checklist.md",
+          ),
+        ).toHaveAttribute(
+          "aria-label",
+          "\u79fb\u9664 Wiki \u9875\u9762\u300crelease/checklist.md\u300d",
+        );
+        expect(
+          screen.getByTestId("ops-canvas-zone-inspect-context-room-room-1"),
+        ).toHaveAttribute(
+          "aria-label",
+          "\u67e5\u770b\u300cRelease Room\u300d\u7684\u4e0a\u4e0b\u6587",
+        );
+        expect(
+          screen.getByTestId("ops-canvas-zone-remove-member-room-room-1"),
+        ).toHaveAttribute(
+          "aria-label",
+          "\u79fb\u9664\u6210\u5458\u300cRelease Room\u300d",
+        );
+      }
+
+      unmount();
+    };
+
+    try {
+      await checkDistinctAccessibleNames("en");
+      await checkDistinctAccessibleNames("zh-CN");
+    } finally {
+      resetLanguageForTest();
+    }
   });
 });
