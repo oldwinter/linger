@@ -181,20 +181,15 @@ WHERE run.status = 'running'
   AND (run.status_room_id IS NULL OR run.status_room_id = '' OR run.status_room_id = $2)`
 
 // countLiveRunningOnAgentQuery counts running executions for one agent using
-// the running partial index and the primary key lookup on
+// the running partial index and the (tenant_id, agent_actor_id) index on
 // agent_execution_contexts.
 const countLiveRunningOnAgentQuery = `
 SELECT count(*)::bigint
 FROM agent_local_runs run
-JOIN LATERAL (
-    SELECT 1
-    FROM agent_execution_contexts ctx
-    WHERE ctx.context_key = run.context_key
-      AND ctx.tenant_id = $1
-      AND ctx.agent_actor_id = $2
-    LIMIT 1
-) matched ON true
-WHERE run.status = 'running'`
+JOIN agent_execution_contexts ctx ON ctx.context_key = run.context_key
+WHERE ctx.tenant_id = $1
+  AND ctx.agent_actor_id = $2
+  AND run.status = 'running'`
 
 // loadRecentRunsQuery splits active (running/queued) runs, directly indexed
 // per-kind contexts (partitioned per agent_execution_contexts_identity_check),
