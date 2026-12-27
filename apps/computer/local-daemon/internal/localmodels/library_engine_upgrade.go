@@ -199,6 +199,23 @@ func (l *Library) hasPendingOrActiveEngineUpgradeLocked(id string) bool {
 	return pending
 }
 
+// isConcurrencyProbingLocked reports whether id has an active post-load
+// concurrency probe or its snapshot row still carries the probing overlay
+// (which can briefly outlive l.probes[id] until the probe's trailing Refresh
+// commits). Caller holds l.mu.
+func (l *Library) isConcurrencyProbingLocked(id string, row *wire.LocalModel) bool {
+	if id == "" {
+		return false
+	}
+	if _, probing := l.probes[id]; probing {
+		return true
+	}
+	if row == nil && l.current != nil && l.current.Available {
+		row = l.rowByIDLocked(id)
+	}
+	return row != nil && row.ConcurrencyProbing != nil && *row.ConcurrencyProbing
+}
+
 // applyEngineUpgradeOverlaysLocked overlays active, deferred, and terminal
 // rollback/failure engine-upgrade states onto snapshot.Models without mutating
 // model.State (so loaded models remain visibly loaded during staging, deferral,
@@ -222,9 +239,11 @@ func (l *Library) applyEngineUpgradeOverlaysLocked(snapshot *wire.LocalModelsSna
 			continue
 		}
 		if pending && model.State != "loaded" {
-			if !l.loadReservationHeldLocked(model.ID) {
-				// Deferred upgrades only apply while the model stays loaded; prune
-				// before stamping waiting_for_idle so idle/failed rows never wedge.
+			if !l.loadReservationHeldLocked(model.ID) && !l.isConcurrencyProbingLocked(model.ID, model) {
+				// Deferred upgrades only apply while the model stays loaded (or
+				// transiently loading under an active load reservation or
+				// post-load concurrency probe); prune before stamping
+				// waiting_for_idle so idle/failed rows never wedge.
 				delete(l.pendingEngineUpgrades, model.ID)
 			}
 			pending = false
@@ -290,7 +309,7 @@ func (l *Library) applyEngineUpgradeOverlaysLocked(snapshot *wire.LocalModelsSna
 			delete(l.pendingEngineUpgrades, id)
 			continue
 		}
-		if row.State != "loaded" && !l.loadReservationHeldLocked(id) {
+		if row.State != "loaded" && !l.loadReservationHeldLocked(id) && !l.isConcurrencyProbingLocked(id, &row) {
 			delete(l.pendingEngineUpgrades, id)
 		}
 	}
@@ -325,7 +344,7 @@ func (l *Library) publishEngineUpgradeSnapshot(immediate bool) {
 		published = l.prepareThrottledPublishLocked()
 	}()
 	if published != nil {
-		l.publish(*published)
+		l.publishSafely(*published)
 	}
 }
 
@@ -342,6 +361,13 @@ func blockedReasonRefusal(reason string) *wire.LocalModelActionRefusal {
 	default:
 		return &wire.LocalModelActionRefusal{Code: "INVALID_STATE", Detail: "this model's engine upgrade is blocked on this host"}
 	}
+}
+
+func engineUpgradeBlockedRefusal(row *wire.LocalModel) *wire.LocalModelActionRefusal {
+	if row != nil && row.EngineUpdate != nil && row.EngineUpdate.Available && !row.EngineUpdate.Upgradeable {
+		return blockedReasonRefusal(row.EngineUpdate.BlockedReason)
+	}
+	return nil
 }
 
 func (l *Library) startEngineUpgrade(ctx context.Context, action Action, deadline time.Time) (*wire.LocalModelActionRefusal, bool) {
@@ -411,11 +437,10 @@ func (l *Library) startEngineUpgrade(ctx context.Context, action Action, deadlin
 		}
 		delete(l.pendingEngineUpgrades, action.Model)
 	}
-	if row.EngineUpdate != nil && row.EngineUpdate.Available && !row.EngineUpdate.Upgradeable {
-		reason := row.EngineUpdate.BlockedReason
+	if refusal := engineUpgradeBlockedRefusal(row); refusal != nil {
 		l.mu.Unlock()
 		l.publishMu.Unlock()
-		return blockedReasonRefusal(reason), true
+		return refusal, true
 	}
 	delete(l.engineUpgradeNotices, action.Model)
 
@@ -563,38 +588,56 @@ func (l *Library) cancelDeferredEngineUpgrade(modelID string) bool {
 	return true
 }
 
-// shouldDeferUpgradeForLoadReservationLocked reports whether an accepted
-// pending deferred engine upgrade is only transiently blocked by an active
-// load reservation and should stay pending until that reservation releases.
-// Caller holds l.mu.
-func (l *Library) shouldDeferUpgradeForLoadReservationLocked(id string) bool {
-	if l.closed || l.stoppingCount > 0 || !l.loadReservationHeldLocked(id) {
-		return false
+// deferredUpgradeWaitChannelLocked returns the channel to wait on when an
+// accepted pending deferred engine upgrade is transiently blocked by an active
+// load reservation or post-load concurrency probe. Returning nil means no
+// transient load/probe wait applies. Caller holds l.mu.
+func (l *Library) deferredUpgradeWaitChannelLocked(id string) <-chan struct{} {
+	if l.closed || l.stoppingCount > 0 {
+		return nil
 	}
-	if l.engineUpgrades[id] != nil || l.activeUpgradeModels[id] > 0 {
-		return false
+	if l.engineUpgrades[id] != nil || l.activeUpgradeModels[id] > 0 || l.isUnloadingLocked(id) {
+		return nil
 	}
+	var row *wire.LocalModel
 	if l.current != nil {
 		if !l.current.Available {
-			return false
+			return nil
 		}
-		row := l.rowLocked(func(model wire.LocalModel) bool { return model.ID == id })
+		row = l.rowLocked(func(model wire.LocalModel) bool { return model.ID == id })
 		if row == nil || row.State == "absent" {
-			return false
+			return nil
 		}
 	}
-	return true
+	if res := l.loadReservations[id]; res != nil && res.done != nil {
+		return res.done
+	}
+	if l.isConcurrencyProbingLocked(id, row) {
+		if l.changed == nil {
+			l.changed = make(chan struct{})
+		}
+		return l.changed
+	}
+	return nil
+}
+
+// shouldDeferUpgradeForLoadReservationLocked reports whether an accepted
+// pending deferred engine upgrade is transiently blocked by an active load
+// reservation or post-load concurrency probe and should stay pending until
+// it completes. Caller holds l.mu.
+func (l *Library) shouldDeferUpgradeForLoadReservationLocked(id string) bool {
+	return l.deferredUpgradeWaitChannelLocked(id) != nil
 }
 
 // takeDeferredUpgradeLoadWaitLocked registers at most one tracked waiter per
 // model to re-attempt an accepted deferred engine upgrade once the blocking
-// load reservation releases. Caller holds l.mu.
+// load reservation or post-load concurrency probe completes. Caller holds l.mu.
 func (l *Library) takeDeferredUpgradeLoadWaitLocked(id string) (deferredUpgradeReservationWait, bool) {
 	if l.closed || l.stoppingCount > 0 {
 		return deferredUpgradeReservationWait{}, false
 	}
-	res := l.loadReservations[id]
-	if res == nil || res.done == nil {
+	done := l.deferredUpgradeWaitChannelLocked(id)
+	if done == nil {
 		return deferredUpgradeReservationWait{}, false
 	}
 	if l.deferredUpgradeWaiters == nil {
@@ -610,7 +653,7 @@ func (l *Library) takeDeferredUpgradeLoadWaitLocked(id string) (deferredUpgradeR
 	return deferredUpgradeReservationWait{
 		modelID:   id,
 		token:     token,
-		done:      res.done,
+		done:      done,
 		launchCtx: l.launchCtx,
 		stopGen:   l.stopGen,
 	}, true
@@ -634,6 +677,11 @@ func (l *Library) prepareDeferredEngineUpgradeLocked(id string, pending pendingE
 		}
 		row = l.rowLocked(func(model wire.LocalModel) bool { return model.ID == id })
 		if row == nil || (row.State != "loaded" && row.State != "idle") {
+			return nil
+		}
+		if refusal := engineUpgradeBlockedRefusal(row); refusal != nil {
+			l.recordEngineUpgradeFailureLocked(id, refusal.Code, refusal.Detail)
+			slog.Warn("local_models.engine_upgrade_deferred_blocked", "model", id, "code", refusal.Code, "reason", row.EngineUpdate.BlockedReason, "staged", pending.staged)
 			return nil
 		}
 	}
@@ -799,6 +847,24 @@ func (l *Library) launchDeferredEngineUpgradeWithBarrier(action Action, preclaim
 				releaseSwapUnload()
 			}
 			return
+		}
+	}
+	if l.current != nil && l.current.Available {
+		if row := l.rowLocked(func(model wire.LocalModel) bool { return model.ID == action.Model }); row != nil {
+			if refusal := engineUpgradeBlockedRefusal(row); refusal != nil {
+				blockedReason := row.EngineUpdate.BlockedReason
+				l.recordEngineUpgradeFailureLocked(action.Model, refusal.Code, refusal.Detail)
+				l.mu.Unlock()
+				if preclaimedOverlayID != 0 {
+					l.releasePreclaimedEngineUpgrade(action.Model, preclaimedOverlayID, preclaimedJob)
+				}
+				l.publishEngineUpgradeSnapshot(true)
+				if releaseSwapUnload != nil {
+					releaseSwapUnload()
+				}
+				slog.Warn("local_models.engine_upgrade_deferred_blocked", "model", action.Model, "code", refusal.Code, "reason", blockedReason)
+				return
+			}
 		}
 	}
 	launchCtx, gen, refusal := l.enterPreLaunchLocked()
@@ -1566,7 +1632,34 @@ func (l *Library) completeEngineUpgradeStage(action Action, overlayID uint64) {
 		return
 	}
 	row := l.rowLocked(func(model wire.LocalModel) bool { return model.ID == action.Model })
-	if row != nil && row.State != "absent" && !action.ForceTerminate && l.loadReservationHeldLocked(action.Model) && l.activeUpgradeModels[action.Model] == 0 && !l.isUnloadingLocked(action.Model) {
+	if refusal := engineUpgradeBlockedRefusal(row); refusal != nil {
+		blockedReason := row.EngineUpdate.BlockedReason
+		l.clearEngineUpgradeOverlayLocked(action.Model, overlayID)
+		l.recordEngineUpgradeFailureLocked(action.Model, refusal.Code, refusal.Detail)
+		var published *wire.LocalModelsSnapshot
+		if l.current != nil && l.current.Available {
+			l.advanceObservedAtLocked()
+			l.applyEngineUpgradeOverlaysLocked(l.current)
+			l.signalLocked()
+			if l.progressTimer != nil {
+				l.progressTimer.Stop()
+				l.progressTimer = nil
+			}
+			l.lastProgress = l.now()
+			copied := cloneSnapshot(*l.current)
+			published = &copied
+		}
+		l.mu.Unlock()
+		func() {
+			defer l.publishMu.Unlock()
+			if published != nil {
+				l.publishSafely(*published)
+			}
+		}()
+		slog.Warn("local_models.engine_upgrade_blocked_after_stage", "model", action.Model, "code", refusal.Code, "reason", blockedReason)
+		return
+	}
+	if row != nil && row.State != "absent" && !action.ForceTerminate && (l.loadReservationHeldLocked(action.Model) || l.isConcurrencyProbingLocked(action.Model, row)) && l.activeUpgradeModels[action.Model] == 0 && !l.isUnloadingLocked(action.Model) {
 		l.clearEngineUpgradeOverlayLocked(action.Model, overlayID)
 		l.pendingEngineUpgrades[action.Model] = pendingEngineUpgrade{
 			action: swapAction,
@@ -1607,16 +1700,14 @@ func (l *Library) completeEngineUpgradeStage(action Action, overlayID uint64) {
 		func() {
 			defer l.publishMu.Unlock()
 			if published != nil {
-				invokeHookSafely("local_models.engine_upgrade_publish_panic", action.Model, func() {
-					l.publish(*published)
-				})
+				l.publishSafely(*published)
 			}
 		}()
 		if startWait {
 			waitStarted = true
 			go l.waitDeferredEngineUpgradeForLoadReservation(wait)
 		}
-		slog.Info("local_models.engine_upgrade_deferred_after_stage", "model", action.Model, "reason", "load_reservation")
+		slog.Info("local_models.engine_upgrade_deferred_after_stage", "model", action.Model, "reason", "load_or_probe")
 		return
 	}
 	if row == nil || (row.State != "loaded" && row.State != "idle") || l.jobs[action.Model] != nil || l.loadReservationHeldLocked(action.Model) || l.activeUpgradeModels[action.Model] > 0 || l.isUnloadingLocked(action.Model) {
@@ -1655,9 +1746,7 @@ func (l *Library) completeEngineUpgradeStage(action Action, overlayID uint64) {
 		func() {
 			defer l.publishMu.Unlock()
 			if published != nil {
-				invokeHookSafely("local_models.engine_upgrade_publish_panic", action.Model, func() {
-					l.publish(*published)
-				})
+				l.publishSafely(*published)
 			}
 		}()
 		slog.Info("local_models.engine_upgrade_deferred_after_stage", "model", action.Model, "active_leases", activeLeases)
@@ -1729,11 +1818,13 @@ func (l *Library) completeEngineUpgradeStage(action Action, overlayID uint64) {
 	l.launchDeferredEngineUpgradeWithBarrier(swapAction, overlayID, swapJob, releaseSwapUnload)
 }
 
-func (l *Library) recordEngineUpgradeFailure(modelID, code, detail string) {
+func (l *Library) recordEngineUpgradeFailureLocked(modelID, code, detail string) {
 	if !slices.Contains(errorCodes, code) {
 		code = "UNKNOWN_ERROR"
 	}
-	l.mu.Lock()
+	if l.engineUpgradeNotices == nil {
+		l.engineUpgradeNotices = make(map[string]*engineUpgradeNotice)
+	}
 	l.engineUpgradeNotices[modelID] = &engineUpgradeNotice{
 		state: engineUpgradeStateFailed,
 		err: &wire.LocalModelError{
@@ -1741,6 +1832,11 @@ func (l *Library) recordEngineUpgradeFailure(modelID, code, detail string) {
 			Detail: clip(strings.TrimSpace(detail), 4000),
 		},
 	}
+}
+
+func (l *Library) recordEngineUpgradeFailure(modelID, code, detail string) {
+	l.mu.Lock()
+	l.recordEngineUpgradeFailureLocked(modelID, code, detail)
 	l.mu.Unlock()
 	l.publishEngineUpgradeSnapshot(true)
 }

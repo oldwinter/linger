@@ -3445,8 +3445,6 @@ func (l *Library) actWithOrigin(ctx context.Context, action Action, deadline tim
 			reason = "explicit_remove"
 		}
 		l.mu.Lock()
-		delete(l.pendingEngineUpgrades, action.Model)
-		delete(l.engineUpgradeNotices, action.Model)
 		disarmLogs, settleChans := l.crashAutoRestartDisarmAndCaptureLocked(action.Model, reason)
 		l.mu.Unlock()
 		emitCrashLogEntries(disarmLogs)

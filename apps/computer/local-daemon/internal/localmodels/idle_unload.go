@@ -701,8 +701,7 @@ func (l *Library) waitDeferredEngineUpgradeForLoadReservation(wait deferredUpgra
 			l.mu.Unlock()
 			return
 		}
-		if l.shouldDeferUpgradeForLoadReservationLocked(wait.modelID) {
-			nextDone = l.loadReservations[wait.modelID].done
+		if nextDone = l.deferredUpgradeWaitChannelLocked(wait.modelID); nextDone != nil {
 			l.mu.Unlock()
 			done = nextDone
 			continue

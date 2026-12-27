@@ -5389,3 +5389,903 @@ func TestPrefixWarmupInvalidationPanicUnlinksAbortedInFlightDoneChannels(t *test
 		t.Fatalf("invalidation panics = %d, want 3", got)
 	}
 }
+
+func TestDeferredEngineUpgradePreservedThroughConcurrencyProbeCompletion(t *testing.T) {
+	newProbeServer := func(t *testing.T) (srv *httptest.Server, entered <-chan struct{}, release func()) {
+		t.Helper()
+		probeEntered := make(chan struct{}, 1)
+		probeGate := make(chan struct{})
+		var releaseOnce sync.Once
+		release = func() { releaseOnce.Do(func() { close(probeGate) }) }
+
+		srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v1/models" {
+				select {
+				case probeEntered <- struct{}{}:
+				default:
+				}
+				select {
+				case <-probeGate:
+				case <-r.Context().Done():
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"data":[]}`))
+				return
+			}
+			if r.URL.Path == "/v1/chat/completions" {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"OK"}}],"usage":{"prompt_tokens":16,"completion_tokens":1}}`))
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		t.Cleanup(srv.Close)
+		t.Cleanup(release)
+		return srv, probeEntered, release
+	}
+
+	t.Run("after_load_reservation_releases_into_active_concurrency_probe", func(t *testing.T) {
+		const (
+			modelID = "m1-probe-after-load-res-upgrade"
+			piModel = "local/m1-probe-after-load-res-upgrade"
+		)
+		srv, probeEntered, releaseProbe := newProbeServer(t)
+
+		fake := newFakeTool(t)
+		writeEngineUpgradeCapableKit(t, fake)
+
+		initialRow := modelWithEngineUpdate(modelID, "loaded", true, "")
+		initialRow["pi_model"] = piModel
+		initialRow["engine"] = "llama.cpp"
+		initialRow["concurrency"] = 1
+		fake.write("status.json", status(initialRow))
+
+		probedRow := modelWithEngineUpdate(modelID, "loaded", true, "")
+		probedRow["pi_model"] = piModel
+		probedRow["engine"] = "llama.cpp"
+		probedRow["concurrency"] = 2
+		probedRow["endpoint"] = map[string]any{
+			"base_url":      srv.URL + "/v1",
+			"gateway_model": piModel,
+		}
+		probedStatus, _ := json.Marshal(status(probedRow))
+
+		afterRow := model(modelID, "loaded")
+		afterRow["pi_model"] = piModel
+		afterRow["engine"] = "llama.cpp"
+		afterRow["concurrency"] = 2
+		afterRow["endpoint"] = map[string]any{
+			"base_url":      srv.URL + "/v1",
+			"gateway_model": piModel,
+		}
+		afterRow["engine_update"] = map[string]any{"available": false, "upgradeable": false}
+		afterStatus, _ := json.Marshal(status(afterRow))
+
+		loadGate := filepath.Join(fake.state, "probe-load-finish-gate")
+		if err := os.WriteFile(loadGate, []byte("1"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		releaseLoad := func() { _ = os.Remove(loadGate) }
+		t.Cleanup(releaseLoad)
+
+		fake.script("load", fakeScript{
+			Lines: []fakeLine{
+				{Line: progressLine(modelID, "load", 0, 2)},
+				{Line: resultLine(modelID), WaitFile: "probe-load-finish-gate"},
+			},
+			StatusAfter: probedStatus,
+		})
+		fake.script("upgrade-stage", fakeScript{
+			Lines: []fakeLine{
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"stage_start","engine_tag":"llama-b5200","total_bytes":100}`)},
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"stage_done","engine_tag":"llama-b5200","ok":true}`)},
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"result","ok":true,"upgraded":[],"failed":[],"rolled_back":[]}`)},
+			},
+		})
+		fake.script("upgrade", fakeScript{
+			Lines: []fakeLine{
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"model_swap_start","model_id":"` + modelID + `","was_loaded":true}`)},
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"model_done","model_id":"` + modelID + `","ok":true,"was_loaded":true,"rolled_back":false}`)},
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"result","ok":true,"upgraded":["` + modelID + `"],"failed":[],"rolled_back":[]}`)},
+			},
+			StatusAfter: afterStatus,
+		})
+
+		record := &recorder{}
+		lib := New(Options{
+			Tool:                &fake.tool,
+			Environment:         map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PATH": os.Getenv("PATH")},
+			JobDirectory:        filepath.Join(t.TempDir(), "jobs"),
+			ProbeCacheDirectory: t.TempDir(),
+			Publish:             record.publish,
+			RuntimeChanged:      record.runtimeChanged,
+			ProgressInterval:    10 * time.Millisecond,
+		})
+		lib.prober.cfg.promptWords = 16
+		lib.prober.cfg.readinessPollInterval = time.Millisecond
+		lib.prober.cfg.noiseAllowance = 500 * time.Millisecond
+		t.Cleanup(lib.Close)
+
+		lib.Refresh(t.Context())
+		if err := lib.awaitSettled(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+
+		_, releaseLease, ok := lib.AcquireUseChecked(piModel)
+		if !ok {
+			t.Fatal("AcquireUseChecked failed")
+		}
+		refusal, answered := lib.Act(t.Context(), Action{
+			Name:           ActionUpgradeEngine,
+			Model:          modelID,
+			DeferUntilIdle: true,
+		}, soon())
+		if !answered || refusal != nil {
+			releaseLease()
+			t.Fatalf("Act(deferred upgrade) = (%+v, %v), want accepted", refusal, answered)
+		}
+
+		type actRes struct {
+			refusal  *wire.LocalModelActionRefusal
+			answered bool
+		}
+		loadDone := make(chan actRes, 1)
+		go func() {
+			ref, ans := lib.Act(t.Context(), Action{Name: ActionLoad, Model: modelID, Force: true}, time.Now().Add(5*time.Second))
+			loadDone <- actRes{refusal: ref, answered: ans}
+		}()
+		waitFor(t, "load acquires reservation", func() bool {
+			lib.mu.Lock()
+			defer lib.mu.Unlock()
+			return lib.loadReservationHeldLocked(modelID)
+		})
+
+		releaseLease()
+		releaseLoad()
+
+		loadRes := <-loadDone
+		if !loadRes.answered || loadRes.refusal != nil {
+			t.Fatalf("Act(load) = (%+v, %v), want accepted", loadRes.refusal, loadRes.answered)
+		}
+		select {
+		case <-probeEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for concurrency probe to start")
+		}
+		waitFor(t, "load reservation released while concurrency probe remains active", func() bool {
+			lib.mu.Lock()
+			defer lib.mu.Unlock()
+			_, probing := lib.probes[modelID]
+			return !lib.loadReservationHeldLocked(modelID) && probing
+		})
+
+		// Even an extra Refresh while probing must preserve pending upgrade and waiter.
+		lib.Refresh(t.Context())
+
+		lib.mu.Lock()
+		_, stillPending := lib.pendingEngineUpgrades[modelID]
+		_, stillProbing := lib.probes[modelID]
+		waiters := len(lib.deferredUpgradeWaiters)
+		lib.mu.Unlock()
+		if !stillPending || !stillProbing || waiters != 1 {
+			t.Fatalf("during active concurrency probe: pending=%v probing=%v waiters=%d, want true/true/1", stillPending, stillProbing, waiters)
+		}
+		if stages := countStageOnlyCalls(fake, modelID); stages != 0 {
+			t.Fatalf("stage calls while probing = %d, want 0", stages)
+		}
+		if swaps := len(callsWithPrefix(fake, "upgrade ")) - countStageOnlyCalls(fake, modelID); swaps != 0 {
+			t.Fatalf("swap calls while probing = %d, want 0", swaps)
+		}
+
+		releaseProbe()
+
+		waitFor(t, "deferred upgrade stages and swaps once concurrency probe completes", func() bool {
+			row := modelState(record.last(), modelID)
+			lib.mu.Lock()
+			clean := len(lib.pendingEngineUpgrades) == 0 &&
+				len(lib.deferredUpgradeWaiters) == 0 &&
+				len(lib.probes) == 0 &&
+				len(lib.engineUpgrades) == 0 &&
+				len(lib.jobs) == 0 &&
+				lib.activePreLaunch == 0
+			lib.mu.Unlock()
+			return clean && !lib.HasPendingUnload() && row != nil && row.State == "loaded" && row.EngineUpdate != nil && !row.EngineUpdate.Available
+		})
+		if stages := countStageOnlyCalls(fake, modelID); stages < 1 {
+			t.Fatalf("--stage-only calls = %d, want >= 1; calls=%v", stages, fake.calls())
+		}
+		if swaps := len(callsWithPrefix(fake, "upgrade ")) - countStageOnlyCalls(fake, modelID); swaps < 1 {
+			t.Fatalf("swap calls = %d, want >= 1; calls=%v", swaps, fake.calls())
+		}
+	})
+
+	t.Run("lease_released_directly_while_concurrency_probe_active", func(t *testing.T) {
+		const (
+			modelID = "m1-probe-direct-lease-upgrade"
+			piModel = "local/m1-probe-direct-lease-upgrade"
+		)
+		srv, probeEntered, releaseProbe := newProbeServer(t)
+
+		fake := newFakeTool(t)
+		writeEngineUpgradeCapableKit(t, fake)
+
+		initialRow := modelWithEngineUpdate(modelID, "loaded", true, "")
+		initialRow["pi_model"] = piModel
+		initialRow["engine"] = "llama.cpp"
+		initialRow["concurrency"] = 1
+		fake.write("status.json", status(initialRow))
+
+		probedRow := modelWithEngineUpdate(modelID, "loaded", true, "")
+		probedRow["pi_model"] = piModel
+		probedRow["engine"] = "llama.cpp"
+		probedRow["concurrency"] = 2
+		probedRow["endpoint"] = map[string]any{
+			"base_url":      srv.URL + "/v1",
+			"gateway_model": piModel,
+		}
+
+		afterRow := model(modelID, "loaded")
+		afterRow["pi_model"] = piModel
+		afterRow["engine"] = "llama.cpp"
+		afterRow["concurrency"] = 2
+		afterRow["endpoint"] = map[string]any{
+			"base_url":      srv.URL + "/v1",
+			"gateway_model": piModel,
+		}
+		afterRow["engine_update"] = map[string]any{"available": false, "upgradeable": false}
+		afterStatus, _ := json.Marshal(status(afterRow))
+
+		fake.script("upgrade-stage", fakeScript{
+			Lines: []fakeLine{
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"stage_start","engine_tag":"llama-b5200","total_bytes":100}`)},
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"stage_done","engine_tag":"llama-b5200","ok":true}`)},
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"result","ok":true,"upgraded":[],"failed":[],"rolled_back":[]}`)},
+			},
+		})
+		fake.script("upgrade", fakeScript{
+			Lines: []fakeLine{
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"model_swap_start","model_id":"` + modelID + `","was_loaded":true}`)},
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"model_done","model_id":"` + modelID + `","ok":true,"was_loaded":true,"rolled_back":false}`)},
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"result","ok":true,"upgraded":["` + modelID + `"],"failed":[],"rolled_back":[]}`)},
+			},
+			StatusAfter: afterStatus,
+		})
+
+		record := &recorder{}
+		lib := New(Options{
+			Tool:                &fake.tool,
+			Environment:         map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PATH": os.Getenv("PATH")},
+			JobDirectory:        filepath.Join(t.TempDir(), "jobs"),
+			ProbeCacheDirectory: t.TempDir(),
+			Publish:             record.publish,
+			RuntimeChanged:      record.runtimeChanged,
+			ProgressInterval:    10 * time.Millisecond,
+		})
+		lib.prober.cfg.promptWords = 16
+		lib.prober.cfg.readinessPollInterval = time.Millisecond
+		lib.prober.cfg.noiseAllowance = 500 * time.Millisecond
+		t.Cleanup(lib.Close)
+
+		lib.Refresh(t.Context())
+		if err := lib.awaitSettled(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+
+		_, releaseLease, ok := lib.AcquireUseChecked(piModel)
+		if !ok {
+			t.Fatal("AcquireUseChecked failed")
+		}
+		refusal, answered := lib.Act(t.Context(), Action{
+			Name:           ActionUpgradeEngine,
+			Model:          modelID,
+			DeferUntilIdle: true,
+		}, soon())
+		if !answered || refusal != nil {
+			releaseLease()
+			t.Fatalf("Act(deferred upgrade) = (%+v, %v), want accepted", refusal, answered)
+		}
+
+		fake.write("status.json", status(probedRow))
+		lib.Refresh(t.Context())
+		select {
+		case <-probeEntered:
+		case <-time.After(5 * time.Second):
+			releaseLease()
+			t.Fatal("timed out waiting for concurrency probe to start")
+		}
+
+		releaseLease()
+		lib.Refresh(t.Context())
+
+		lib.mu.Lock()
+		_, stillPending := lib.pendingEngineUpgrades[modelID]
+		_, stillProbing := lib.probes[modelID]
+		waiters := len(lib.deferredUpgradeWaiters)
+		lib.mu.Unlock()
+		if !stillPending || !stillProbing || waiters != 1 {
+			t.Fatalf("after lease release during probe: pending=%v probing=%v waiters=%d, want true/true/1", stillPending, stillProbing, waiters)
+		}
+		if stages := countStageOnlyCalls(fake, modelID); stages != 0 {
+			t.Fatalf("stage calls while probing = %d, want 0", stages)
+		}
+		if swaps := len(callsWithPrefix(fake, "upgrade ")) - countStageOnlyCalls(fake, modelID); swaps != 0 {
+			t.Fatalf("swap calls while probing = %d, want 0", swaps)
+		}
+
+		releaseProbe()
+
+		waitFor(t, "deferred upgrade stages and swaps once concurrency probe completes", func() bool {
+			row := modelState(record.last(), modelID)
+			lib.mu.Lock()
+			clean := len(lib.pendingEngineUpgrades) == 0 &&
+				len(lib.deferredUpgradeWaiters) == 0 &&
+				len(lib.probes) == 0 &&
+				len(lib.engineUpgrades) == 0 &&
+				len(lib.jobs) == 0 &&
+				lib.activePreLaunch == 0
+			lib.mu.Unlock()
+			return clean && !lib.HasPendingUnload() && row != nil && row.State == "loaded" && row.EngineUpdate != nil && !row.EngineUpdate.Available
+		})
+		if stages := countStageOnlyCalls(fake, modelID); stages < 1 {
+			t.Fatalf("--stage-only calls = %d, want >= 1; calls=%v", stages, fake.calls())
+		}
+		if swaps := len(callsWithPrefix(fake, "upgrade ")) - countStageOnlyCalls(fake, modelID); swaps < 1 {
+			t.Fatalf("swap calls = %d, want >= 1; calls=%v", swaps, fake.calls())
+		}
+	})
+}
+
+func TestBusyUnloadAndRemovePreservePendingDeferredEngineUpgrade(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		action Action
+	}{
+		{
+			name:   "unload_rejected_model_busy",
+			action: Action{Name: ActionUnload},
+		},
+		{
+			name:   "remove_respect_leases_rejected_model_busy",
+			action: Action{Name: ActionRemove, RespectLeases: true},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const (
+				modelID = "m1-busy-teardown-preserves-upgrade"
+				piModel = "local/m1-busy-teardown-preserves-upgrade"
+			)
+			fake := newFakeTool(t)
+			writeEngineUpgradeCapableKit(t, fake)
+
+			beforeRow := modelWithEngineUpdate(modelID, "loaded", true, "")
+			beforeRow["pi_model"] = piModel
+			beforeRow["engine"] = "polystrata"
+			beforeRow["concurrency"] = 1
+			fake.write("status.json", status(beforeRow))
+
+			afterRow := model(modelID, "loaded")
+			afterRow["pi_model"] = piModel
+			afterRow["engine"] = "polystrata"
+			afterRow["concurrency"] = 1
+			afterRow["engine_update"] = map[string]any{"available": false, "upgradeable": false}
+			afterStatus, _ := json.Marshal(status(afterRow))
+
+			fake.script("upgrade-stage", fakeScript{
+				Lines: []fakeLine{
+					{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"stage_start","engine_tag":"polystrata-0.2.22","total_bytes":100}`)},
+					{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"stage_done","engine_tag":"polystrata-0.2.22","ok":true}`)},
+					{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"result","ok":true,"upgraded":[],"failed":[],"rolled_back":[]}`)},
+				},
+			})
+			fake.script("upgrade", fakeScript{
+				Lines: []fakeLine{
+					{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"model_swap_start","model_id":"` + modelID + `","was_loaded":true}`)},
+					{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"model_done","model_id":"` + modelID + `","ok":true,"was_loaded":true,"rolled_back":false}`)},
+					{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"result","ok":true,"upgraded":["` + modelID + `"],"failed":[],"rolled_back":[]}`)},
+				},
+				StatusAfter: afterStatus,
+			})
+
+			record := &recorder{}
+			lib := New(Options{
+				Tool:             &fake.tool,
+				Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PATH": os.Getenv("PATH")},
+				JobDirectory:     filepath.Join(t.TempDir(), "jobs"),
+				Publish:          record.publish,
+				RuntimeChanged:   record.runtimeChanged,
+				ProgressInterval: 10 * time.Millisecond,
+			})
+			t.Cleanup(lib.Close)
+
+			lib.Refresh(t.Context())
+			if err := lib.awaitSettled(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+
+			_, releaseLease, ok := lib.AcquireUseChecked(piModel)
+			if !ok {
+				t.Fatal("AcquireUseChecked failed")
+			}
+
+			refusal, answered := lib.Act(t.Context(), Action{
+				Name:           ActionUpgradeEngine,
+				Model:          modelID,
+				DeferUntilIdle: true,
+			}, soon())
+			if !answered || refusal != nil {
+				releaseLease()
+				t.Fatalf("Act(deferred upgrade) = (%+v, %v), want accepted", refusal, answered)
+			}
+
+			busyAction := tc.action
+			busyAction.Model = modelID
+			busyRefusal, busyAnswered := lib.Act(t.Context(), busyAction, soon())
+			if !busyAnswered || busyRefusal == nil || busyRefusal.Code != CodeModelBusy {
+				releaseLease()
+				t.Fatalf("Act(%s) while leased = (%+v, %v), want CodeModelBusy", busyAction.Name, busyRefusal, busyAnswered)
+			}
+
+			lib.mu.Lock()
+			_, stillPending := lib.pendingEngineUpgrades[modelID]
+			lib.mu.Unlock()
+			if !stillPending {
+				releaseLease()
+				t.Fatalf("pendingEngineUpgrades[%q] was prematurely deleted by rejected %s", modelID, busyAction.Name)
+			}
+			if got := len(callsWithPrefix(fake, busyAction.Name+" ")); got != 0 {
+				releaseLease()
+				t.Fatalf("unexpected %s tool calls = %d, want 0", busyAction.Name, got)
+			}
+
+			releaseLease()
+
+			waitFor(t, "preserved deferred upgrade stages and swaps after rejected busy action", func() bool {
+				row := modelState(record.last(), modelID)
+				lib.mu.Lock()
+				clean := len(lib.pendingEngineUpgrades) == 0 &&
+					len(lib.engineUpgrades) == 0 &&
+					len(lib.jobs) == 0 &&
+					lib.activePreLaunch == 0
+				lib.mu.Unlock()
+				return clean && !lib.HasPendingUnload() && row != nil && row.State == "loaded" && row.EngineUpdate != nil && !row.EngineUpdate.Available
+			})
+			if stages := countStageOnlyCalls(fake, modelID); stages < 1 {
+				t.Fatalf("--stage-only calls = %d, want >= 1; calls=%v", stages, fake.calls())
+			}
+			if swaps := len(callsWithPrefix(fake, "upgrade ")) - countStageOnlyCalls(fake, modelID); swaps < 1 {
+				t.Fatalf("swap calls = %d, want >= 1; calls=%v", swaps, fake.calls())
+			}
+		})
+	}
+}
+
+func TestStagedDeferredUpgradePublishPanicContainedAndCompletesSwap(t *testing.T) {
+	const (
+		modelID = "m1-staged-publish-panic"
+		piModel = "local/m1-staged-publish-panic"
+	)
+	fake := newFakeTool(t)
+	writeEngineUpgradeCapableKit(t, fake)
+
+	beforeRow := modelWithEngineUpdate(modelID, "loaded", true, "")
+	beforeRow["pi_model"] = piModel
+	beforeRow["engine"] = "polystrata"
+	beforeRow["concurrency"] = 1
+	fake.write("status.json", status(beforeRow))
+
+	afterRow := model(modelID, "loaded")
+	afterRow["pi_model"] = piModel
+	afterRow["engine"] = "polystrata"
+	afterRow["concurrency"] = 1
+	afterRow["engine_update"] = map[string]any{"available": false, "upgradeable": false}
+	afterStatus, _ := json.Marshal(status(afterRow))
+
+	stageGate := filepath.Join(fake.state, "staged-pub-panic-stage-gate")
+	if err := os.WriteFile(stageGate, []byte("1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	releaseStage := func() { _ = os.Remove(stageGate) }
+	t.Cleanup(releaseStage)
+
+	fake.script("upgrade-stage", fakeScript{
+		Lines: []fakeLine{
+			{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"stage_start","engine_tag":"polystrata-0.2.22","total_bytes":100}`)},
+			{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"stage_done","engine_tag":"polystrata-0.2.22","ok":true}`), WaitFile: "staged-pub-panic-stage-gate"},
+			{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"result","ok":true,"upgraded":[],"failed":[],"rolled_back":[]}`)},
+		},
+	})
+	fake.script("upgrade", fakeScript{
+		Lines: []fakeLine{
+			{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"model_swap_start","model_id":"` + modelID + `","was_loaded":true}`)},
+			{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"model_done","model_id":"` + modelID + `","ok":true,"was_loaded":true,"rolled_back":false}`)},
+			{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"result","ok":true,"upgraded":["` + modelID + `"],"failed":[],"rolled_back":[]}`)},
+		},
+		StatusAfter: afterStatus,
+	})
+
+	var (
+		armPanic      atomic.Bool
+		publishPanics atomic.Int32
+	)
+	record := &recorder{}
+	lib := New(Options{
+		Tool:             &fake.tool,
+		Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PATH": os.Getenv("PATH")},
+		JobDirectory:     filepath.Join(t.TempDir(), "jobs"),
+		ProgressInterval: 10 * time.Millisecond,
+		Publish: func(snap wire.LocalModelsSnapshot) {
+			record.publish(snap)
+			if armPanic.Load() {
+				if row := modelState(snap, modelID); row != nil && row.EngineUpdate != nil && row.EngineUpdate.UpgradeState == engineUpgradeStateRestarting {
+					publishPanics.Add(1)
+					panic("injected staged deferred upgrade restarting Publish panic")
+				}
+			}
+		},
+		RuntimeChanged: record.runtimeChanged,
+	})
+	t.Cleanup(lib.Close)
+
+	lib.Refresh(t.Context())
+	if err := lib.awaitSettled(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	refusal, answered := lib.Act(t.Context(), Action{
+		Name:  ActionUpgradeEngine,
+		Model: modelID,
+	}, soon())
+	if !answered || refusal != nil {
+		releaseStage()
+		t.Fatalf("Act(upgrade) = (%+v, %v), want accepted", refusal, answered)
+	}
+	waitFor(t, "stage-only started", func() bool {
+		return countStageOnlyCalls(fake, modelID) == 1
+	})
+
+	// Acquire an active lease while staging so completeEngineUpgradeStage defers with staged=true.
+	_, releaseLease, ok := lib.AcquireUseChecked(piModel)
+	if !ok {
+		releaseStage()
+		t.Fatal("AcquireUseChecked failed while staging")
+	}
+	releaseStage()
+
+	waitFor(t, "staged upgrade deferred to waiting_for_idle", func() bool {
+		lib.mu.Lock()
+		defer lib.mu.Unlock()
+		pending, exists := lib.pendingEngineUpgrades[modelID]
+		return exists && pending.staged && len(lib.engineUpgrades) == 0
+	})
+
+	armPanic.Store(true)
+	panicked := false
+	func() {
+		defer func() {
+			if recover() != nil {
+				panicked = true
+			}
+		}()
+		releaseLease()
+	}()
+	if panicked {
+		t.Fatal("releaseLease() panicked; expected publishSafely to contain staged restarting Publish panic")
+	}
+	if got := publishPanics.Load(); got < 1 {
+		t.Fatalf("restarting Publish panics = %d, want >= 1", got)
+	}
+
+	waitFor(t, "staged deferred upgrade completes swap cleanly despite Publish panic", func() bool {
+		snap := lib.Snapshot()
+		row := modelState(*snap, modelID)
+		lib.mu.Lock()
+		clean := len(lib.pendingEngineUpgrades) == 0 &&
+			len(lib.engineUpgrades) == 0 &&
+			len(lib.jobs) == 0 &&
+			len(lib.activeUpgradeModels) == 0 &&
+			lib.activePreLaunch == 0
+		lib.mu.Unlock()
+		return clean &&
+			!lib.HasPendingUnload() &&
+			lib.ActiveJobCount() == 0 &&
+			row != nil &&
+			row.State == "loaded" &&
+			row.EngineUpdate != nil &&
+			!row.EngineUpdate.Available &&
+			row.EngineUpdate.UpgradeState == ""
+	})
+	if stages := countStageOnlyCalls(fake, modelID); stages != 1 {
+		t.Fatalf("--stage-only calls = %d, want 1; calls=%v", stages, fake.calls())
+	}
+	if swaps := len(callsWithPrefix(fake, "upgrade ")) - countStageOnlyCalls(fake, modelID); swaps != 1 {
+		t.Fatalf("swap calls = %d, want 1; calls=%v", swaps, fake.calls())
+	}
+	_, rel, granted := lib.AcquireUseChecked(piModel)
+	if !granted {
+		t.Fatal("AcquireUseChecked failed after staged swap completed")
+	}
+	rel()
+}
+
+func TestDeferredEngineUpgradeRechecksEligibilityBeforeLaunch(t *testing.T) {
+	assertBlockedDiskInsufficient := func(t *testing.T, lib *Library, record *recorder, fake *fakeTool, modelID, piModel string, wantStages int) {
+		t.Helper()
+		waitFor(t, "deferred upgrade fails with DISK_INSUFFICIENT and clears occupancy", func() bool {
+			snap := record.last()
+			row := modelState(snap, modelID)
+			lib.mu.Lock()
+			clean := len(lib.pendingEngineUpgrades) == 0 &&
+				len(lib.deferredUpgradeWaiters) == 0 &&
+				len(lib.engineUpgrades) == 0 &&
+				len(lib.jobs) == 0 &&
+				len(lib.activeUpgradeModels) == 0 &&
+				lib.activePreLaunch == 0
+			lib.mu.Unlock()
+			return clean &&
+				!lib.HasPendingUnload() &&
+				lib.ActiveJobCount() == 0 &&
+				row != nil &&
+				row.State == "loaded" &&
+				row.EngineUpdate != nil &&
+				row.EngineUpdate.UpgradeState == engineUpgradeStateFailed &&
+				row.EngineUpdate.Deferred == nil &&
+				row.EngineUpdate.Error != nil &&
+				row.EngineUpdate.Error.Code == "DISK_INSUFFICIENT"
+		})
+		if stages := countStageOnlyCalls(fake, modelID); stages != wantStages {
+			t.Fatalf("--stage-only calls = %d, want %d; calls=%v", stages, wantStages, fake.calls())
+		}
+		if swaps := len(callsWithPrefix(fake, "upgrade ")) - countStageOnlyCalls(fake, modelID); swaps != 0 {
+			t.Fatalf("swap calls when blocked=insufficient_disk = %d, want 0; calls=%v", swaps, fake.calls())
+		}
+		curSnap := lib.Snapshot()
+		curRow := modelState(*curSnap, modelID)
+		if curRow == nil || curRow.EngineUpdate == nil || curRow.EngineUpdate.UpgradeState != engineUpgradeStateFailed ||
+			curRow.EngineUpdate.Error == nil || curRow.EngineUpdate.Error.Code != "DISK_INSUFFICIENT" {
+			t.Fatalf("current snapshot EngineUpdate = %+v, want failed/DISK_INSUFFICIENT", curRow)
+		}
+		_, rel, granted := lib.AcquireUseChecked(piModel)
+		if !granted {
+			t.Fatal("AcquireUseChecked failed after blocked deferred upgrade rejection")
+		}
+		rel()
+	}
+
+	t.Run("unstaged_deferred_upgrade_rejected_on_insufficient_disk", func(t *testing.T) {
+		const (
+			modelID = "m1-unstaged-disk-blocked"
+			piModel = "local/m1-unstaged-disk-blocked"
+		)
+		fake := newFakeTool(t)
+		writeEngineUpgradeCapableKit(t, fake)
+
+		beforeRow := modelWithEngineUpdate(modelID, "loaded", true, "")
+		beforeRow["pi_model"] = piModel
+		beforeRow["engine"] = "polystrata"
+		beforeRow["concurrency"] = 1
+		fake.write("status.json", status(beforeRow))
+
+		blockedRow := modelWithEngineUpdate(modelID, "loaded", false, "insufficient_disk")
+		blockedRow["pi_model"] = piModel
+		blockedRow["engine"] = "polystrata"
+		blockedRow["concurrency"] = 1
+
+		record := &recorder{}
+		lib := New(Options{
+			Tool:             &fake.tool,
+			Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PATH": os.Getenv("PATH")},
+			JobDirectory:     filepath.Join(t.TempDir(), "jobs"),
+			Publish:          record.publish,
+			RuntimeChanged:   record.runtimeChanged,
+			ProgressInterval: 10 * time.Millisecond,
+		})
+		t.Cleanup(lib.Close)
+
+		lib.Refresh(t.Context())
+		if err := lib.awaitSettled(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+
+		_, releaseLease, ok := lib.AcquireUseChecked(piModel)
+		if !ok {
+			t.Fatal("AcquireUseChecked failed")
+		}
+		refusal, answered := lib.Act(t.Context(), Action{
+			Name:           ActionUpgradeEngine,
+			Model:          modelID,
+			DeferUntilIdle: true,
+		}, soon())
+		if !answered || refusal != nil {
+			releaseLease()
+			t.Fatalf("Act(deferred upgrade) = (%+v, %v), want accepted", refusal, answered)
+		}
+
+		// Disk space becomes insufficient before the lease releases.
+		fake.write("status.json", status(blockedRow))
+		lib.Refresh(t.Context())
+
+		releaseLease()
+		assertBlockedDiskInsufficient(t, lib, record, fake, modelID, piModel, 0)
+	})
+
+	t.Run("staged_deferred_upgrade_rejected_on_insufficient_disk", func(t *testing.T) {
+		const (
+			modelID = "m1-staged-disk-blocked"
+			piModel = "local/m1-staged-disk-blocked"
+		)
+		fake := newFakeTool(t)
+		writeEngineUpgradeCapableKit(t, fake)
+
+		beforeRow := modelWithEngineUpdate(modelID, "loaded", true, "")
+		beforeRow["pi_model"] = piModel
+		beforeRow["engine"] = "polystrata"
+		beforeRow["concurrency"] = 1
+		fake.write("status.json", status(beforeRow))
+
+		blockedRow := modelWithEngineUpdate(modelID, "loaded", false, "insufficient_disk")
+		blockedRow["pi_model"] = piModel
+		blockedRow["engine"] = "polystrata"
+		blockedRow["concurrency"] = 1
+
+		stageGate := filepath.Join(fake.state, "staged-disk-blocked-gate")
+		if err := os.WriteFile(stageGate, []byte("1"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		releaseStage := func() { _ = os.Remove(stageGate) }
+		t.Cleanup(releaseStage)
+
+		fake.script("upgrade-stage", fakeScript{
+			Lines: []fakeLine{
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"stage_start","engine_tag":"polystrata-0.2.22","total_bytes":100}`)},
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"stage_done","engine_tag":"polystrata-0.2.22","ok":true}`), WaitFile: "staged-disk-blocked-gate"},
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"result","ok":true,"upgraded":[],"failed":[],"rolled_back":[]}`)},
+			},
+		})
+
+		record := &recorder{}
+		lib := New(Options{
+			Tool:             &fake.tool,
+			Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PATH": os.Getenv("PATH")},
+			JobDirectory:     filepath.Join(t.TempDir(), "jobs"),
+			Publish:          record.publish,
+			RuntimeChanged:   record.runtimeChanged,
+			ProgressInterval: 10 * time.Millisecond,
+		})
+		t.Cleanup(lib.Close)
+
+		lib.Refresh(t.Context())
+		if err := lib.awaitSettled(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+
+		refusal, answered := lib.Act(t.Context(), Action{
+			Name:  ActionUpgradeEngine,
+			Model: modelID,
+		}, soon())
+		if !answered || refusal != nil {
+			releaseStage()
+			t.Fatalf("Act(upgrade) = (%+v, %v), want accepted", refusal, answered)
+		}
+		waitFor(t, "stage-only started", func() bool {
+			return countStageOnlyCalls(fake, modelID) == 1
+		})
+
+		_, releaseLease, ok := lib.AcquireUseChecked(piModel)
+		if !ok {
+			releaseStage()
+			t.Fatal("AcquireUseChecked failed while staging")
+		}
+		releaseStage()
+
+		waitFor(t, "staged upgrade deferred to waiting_for_idle", func() bool {
+			lib.mu.Lock()
+			defer lib.mu.Unlock()
+			pending, exists := lib.pendingEngineUpgrades[modelID]
+			return exists && pending.staged && len(lib.engineUpgrades) == 0
+		})
+
+		// Disk space becomes insufficient after staging but before swap launch.
+		fake.write("status.json", status(blockedRow))
+		lib.Refresh(t.Context())
+
+		releaseLease()
+		assertBlockedDiskInsufficient(t, lib, record, fake, modelID, piModel, 1)
+	})
+
+	t.Run("waiter_deferred_upgrade_rejected_on_insufficient_disk", func(t *testing.T) {
+		const (
+			modelID = "m1-waiter-disk-blocked"
+			piModel = "local/m1-waiter-disk-blocked"
+		)
+		fake := newFakeTool(t)
+		writeEngineUpgradeCapableKit(t, fake)
+
+		beforeRow := modelWithEngineUpdate(modelID, "loaded", true, "")
+		beforeRow["pi_model"] = piModel
+		beforeRow["engine"] = "polystrata"
+		beforeRow["concurrency"] = 1
+		fake.write("status.json", status(beforeRow))
+
+		blockedRow := modelWithEngineUpdate(modelID, "loaded", false, "insufficient_disk")
+		blockedRow["pi_model"] = piModel
+		blockedRow["engine"] = "polystrata"
+		blockedRow["concurrency"] = 1
+		blockedStatus, _ := json.Marshal(status(blockedRow))
+
+		loadGate := filepath.Join(fake.state, "waiter-disk-blocked-load-gate")
+		if err := os.WriteFile(loadGate, []byte("1"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		releaseLoad := func() { _ = os.Remove(loadGate) }
+		t.Cleanup(releaseLoad)
+
+		fake.script("load", fakeScript{
+			Lines: []fakeLine{
+				{Line: progressLine(modelID, "load", 0, 2)},
+				{Line: resultLine(modelID), WaitFile: "waiter-disk-blocked-load-gate"},
+			},
+			StatusAfter: blockedStatus,
+		})
+
+		record := &recorder{}
+		lib := New(Options{
+			Tool:             &fake.tool,
+			Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PATH": os.Getenv("PATH")},
+			JobDirectory:     filepath.Join(t.TempDir(), "jobs"),
+			Publish:          record.publish,
+			RuntimeChanged:   record.runtimeChanged,
+			ProgressInterval: 10 * time.Millisecond,
+		})
+		t.Cleanup(lib.Close)
+
+		lib.Refresh(t.Context())
+		if err := lib.awaitSettled(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+
+		_, releaseLease, ok := lib.AcquireUseChecked(piModel)
+		if !ok {
+			t.Fatal("AcquireUseChecked failed")
+		}
+		refusal, answered := lib.Act(t.Context(), Action{
+			Name:           ActionUpgradeEngine,
+			Model:          modelID,
+			DeferUntilIdle: true,
+		}, soon())
+		if !answered || refusal != nil {
+			releaseLease()
+			t.Fatalf("Act(deferred upgrade) = (%+v, %v), want accepted", refusal, answered)
+		}
+
+		type actRes struct {
+			refusal  *wire.LocalModelActionRefusal
+			answered bool
+		}
+		loadDone := make(chan actRes, 1)
+		go func() {
+			ref, ans := lib.Act(t.Context(), Action{Name: ActionLoad, Model: modelID, Force: true}, time.Now().Add(5*time.Second))
+			loadDone <- actRes{refusal: ref, answered: ans}
+		}()
+		waitFor(t, "load acquires reservation", func() bool {
+			lib.mu.Lock()
+			defer lib.mu.Unlock()
+			return lib.loadReservationHeldLocked(modelID)
+		})
+
+		releaseLease()
+		waitFor(t, "deferred upgrade waiter registered", func() bool {
+			lib.mu.Lock()
+			defer lib.mu.Unlock()
+			return len(lib.deferredUpgradeWaiters) == 1
+		})
+
+		releaseLoad()
+		loadRes := <-loadDone
+		if !loadRes.answered || loadRes.refusal != nil {
+			t.Fatalf("Act(load) = (%+v, %v), want accepted", loadRes.refusal, loadRes.answered)
+		}
+
+		assertBlockedDiskInsufficient(t, lib, record, fake, modelID, piModel, 0)
+	})
+}

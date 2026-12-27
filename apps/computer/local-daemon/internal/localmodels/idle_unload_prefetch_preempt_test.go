@@ -1059,7 +1059,7 @@ func TestAcquireUseCheckedPanicDoesNotLeakLeasesOrPreempt(t *testing.T) {
 			modelB = "qwen-panic-pub-b"
 			piB    = "localmodels-lib/qwen-panic-pub-b"
 		)
-		lib, _ := newDriftedPrefetchTestLibrary(t, modelA, piA, fastStageDoneScript())
+		lib, fake := newDriftedPrefetchTestLibrary(t, modelA, piA, fastStageDoneScript())
 		lib.mu.Lock()
 		lib.current.Models = append(lib.current.Models, wire.LocalModel{
 			ID:      modelB,
@@ -1074,13 +1074,17 @@ func TestAcquireUseCheckedPanicDoesNotLeakLeasesOrPreempt(t *testing.T) {
 			t.Fatal("AcquireUseChecked(\"\") failed")
 		}
 
+		var publishPanics atomic.Int32
 		lib.mu.Lock()
 		lib.pendingEngineUpgrades[modelA] = pendingEngineUpgrade{
 			action: Action{Name: ActionUpgradeEngine, Model: modelA, DeferUntilIdle: true},
 			staged: true,
 		}
 		lib.mu.Unlock()
-		lib.publish = func(wire.LocalModelsSnapshot) { panic("injected publish panic") }
+		lib.publish = func(wire.LocalModelsSnapshot) {
+			publishPanics.Add(1)
+			panic("injected publish panic")
+		}
 
 		panicked := false
 		func() {
@@ -1091,14 +1095,27 @@ func TestAcquireUseCheckedPanicDoesNotLeakLeasesOrPreempt(t *testing.T) {
 			}()
 			release()
 		}()
-		if !panicked {
-			t.Fatal("expected release() to propagate injected publish panic")
+		if panicked {
+			t.Fatal("expected publishSafely to contain injected publish panic during release()")
+		}
+		if got := publishPanics.Load(); got < 1 {
+			t.Fatalf("injected publish panics = %d, want >= 1", got)
 		}
 		if got := lib.ActiveInferenceLeaseCount(); got != 0 {
 			t.Fatalf("ActiveInferenceLeaseCount after panicking publish = %d, want 0", got)
 		}
-		if got := lib.ActiveJobCount(); got != 0 {
-			t.Fatalf("ActiveJobCount after panicking publish = %d, want 0", got)
+		waitFor(t, "staged deferred upgrade completes cleanly after contained publish panic", func() bool {
+			lib.mu.Lock()
+			clean := len(lib.engineUpgrades) == 0 &&
+				len(lib.jobs) == 0 &&
+				len(lib.activeUpgradeModels) == 0 &&
+				len(lib.pendingEngineUpgrades) == 0 &&
+				lib.activePreLaunch == 0
+			lib.mu.Unlock()
+			return clean && !lib.HasPendingUnload() && lib.ActiveJobCount() == 0
+		})
+		if swaps := len(callsWithPrefix(fake, "upgrade ")) - countStageOnlyCalls(fake, modelA); swaps < 1 {
+			t.Fatalf("swap calls after contained publish panic = %d, want >= 1; calls=%v", swaps, fake.calls())
 		}
 		assertPrefetchPreemptZero(t, lib, "after panicking publish on deferred upgrade release")
 	})
