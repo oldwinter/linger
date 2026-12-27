@@ -16,6 +16,7 @@ import (
 )
 
 func TestModelInvokerPiResidentSession(t *testing.T) {
+	t.Parallel()
 	fakeBin := buildAntigravityFakeBinary(t)
 	home := t.TempDir()
 	agentDir := filepath.Join(home, ".pi", "agent")
@@ -256,6 +257,7 @@ func TestModelInvokerPiResidentSession(t *testing.T) {
 }
 
 func TestModelInvokerPiResidentSessionRealCLI(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("fixture launches the POSIX pnpm Pi shim")
 	}

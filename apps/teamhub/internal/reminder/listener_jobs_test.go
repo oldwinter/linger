@@ -62,6 +62,7 @@ func persistedPollCursor(t *testing.T, cursor pollCursor) pollCursor {
 }
 
 func TestGmailPollResumesSixPagesAndSkipsMissingMessage(t *testing.T) {
+	t.Parallel()
 	historyCalls := 0
 	provider := pollTestProvider(t, func(endpoint string, p map[string]string) (int, any) {
 		if endpoint == "/gmail/v1/users/me/history" {
@@ -104,6 +105,7 @@ func TestGmailPollResumesSixPagesAndSkipsMissingMessage(t *testing.T) {
 }
 
 func TestGmailPollKeepsHistoryOnFailedReadAndInvalidPage(t *testing.T) {
+	t.Parallel()
 	for _, status := range []int{401, 403, 500, 400} {
 		t.Run(strconv.Itoa(status), func(t *testing.T) {
 			provider := pollTestProvider(t, func(_ string, _ map[string]string) (int, any) { return status, map[string]any{} })
@@ -124,6 +126,7 @@ func TestGmailPollKeepsHistoryOnFailedReadAndInvalidPage(t *testing.T) {
 }
 
 func TestSlackPollCommitsPagesAndRotatesChannelsAcrossRateLimit(t *testing.T) {
+	t.Parallel()
 	historyCalls := 0
 	provider := pollTestProvider(t, func(endpoint string, p map[string]string) (int, any) {
 		switch endpoint {
@@ -196,6 +199,7 @@ func TestSlackPollCommitsPagesAndRotatesChannelsAcrossRateLimit(t *testing.T) {
 }
 
 func TestSlackDiscoveryPreservesMentionsWhileChannelsWait(t *testing.T) {
+	t.Parallel()
 	historyCalls := 0
 	boundary, mentionTS := "", ""
 	provider := pollTestProvider(t, func(endpoint string, p map[string]string) (int, any) {
@@ -245,6 +249,7 @@ func TestSlackDiscoveryPreservesMentionsWhileChannelsWait(t *testing.T) {
 }
 
 func TestSlackDiscoveryKeepsExistingChannelContinuation(t *testing.T) {
+	t.Parallel()
 	provider := pollTestProvider(t, func(endpoint string, _ map[string]string) (int, any) {
 		if endpoint == "/auth.test" {
 			return http.StatusOK, map[string]any{"ok": true, "team_id": "T", "user_id": "U"}
@@ -267,6 +272,7 @@ func TestSlackDiscoveryKeepsExistingChannelContinuation(t *testing.T) {
 }
 
 func TestSlackEmptyChannelBootstrapsWithoutReplayingLaterMessages(t *testing.T) {
+	t.Parallel()
 	calls := 0
 	newTS := ""
 	provider := pollTestProvider(t, func(endpoint string, p map[string]string) (int, any) {
@@ -301,6 +307,7 @@ func TestSlackEmptyChannelBootstrapsWithoutReplayingLaterMessages(t *testing.T) 
 }
 
 func TestSlackExpiredPageReplaysTheCommittedChannelCheckpoint(t *testing.T) {
+	t.Parallel()
 	historyCalls := 0
 	provider := pollTestProvider(t, func(endpoint string, p map[string]string) (int, any) {
 		switch endpoint {
@@ -356,6 +363,7 @@ func TestSlackExpiredPageReplaysTheCommittedChannelCheckpoint(t *testing.T) {
 }
 
 func TestGmailPollReadsBodyInsteadOfPreview(t *testing.T) {
+	t.Parallel()
 	calls := 0
 	body := strings.Repeat("Background information. ", 120) + "Payment failed. Update your card today or service stops."
 	provider := pollTestProvider(t, func(endpoint string, p map[string]string) (int, any) {
@@ -375,6 +383,7 @@ func TestGmailPollReadsBodyInsteadOfPreview(t *testing.T) {
 }
 
 func TestOutlookPollHydratesNewMailAndPreservesCursorOnBodyFailure(t *testing.T) {
+	t.Parallel()
 	for _, status := range []int{200, 404, 403, 500} {
 		t.Run(strconv.Itoa(status), func(t *testing.T) {
 			calls := 0
@@ -415,6 +424,7 @@ func TestOutlookPollHydratesNewMailAndPreservesCursorOnBodyFailure(t *testing.T)
 }
 
 func TestOversizedMailDoesNotBlockLaterMessages(t *testing.T) {
+	t.Parallel()
 	for _, source := range []string{"gmail", "outlook"} {
 		t.Run(source, func(t *testing.T) {
 			metadataReads := 0
@@ -473,6 +483,7 @@ func TestOversizedMailDoesNotBlockLaterMessages(t *testing.T) {
 }
 
 func TestNextAlignedPollAtConvergesConnectionsPerRoomAndSpreadsRooms(t *testing.T) {
+	t.Parallel()
 	interval := 10 * time.Minute
 	roomA := "room_alpha"
 	baseNow := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
@@ -523,6 +534,7 @@ func TestNextAlignedPollAtConvergesConnectionsPerRoomAndSpreadsRooms(t *testing.
 }
 
 func TestNextPollAtKeepsFastDrainUnalignedAndSnapsSteadyState(t *testing.T) {
+	t.Parallel()
 	interval := 10 * time.Minute
 	roomID := "room_drain"
 	now := time.Date(2026, 12, 1, 14, 2, 13, 0, time.UTC)
@@ -540,6 +552,7 @@ func TestNextPollAtKeepsFastDrainUnalignedAndSnapsSteadyState(t *testing.T) {
 }
 
 func TestSlackPollAlignsSingleChannelAndRotatesMultiChannel(t *testing.T) {
+	t.Parallel()
 	makeProvider := func(channels []map[string]string) *composio.Client {
 		return pollTestProvider(t, func(endpoint string, _ map[string]string) (int, any) {
 			switch endpoint {

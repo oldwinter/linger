@@ -8,6 +8,7 @@ import (
 )
 
 func TestBacktestListenerDecisions(t *testing.T) {
+	t.Parallel()
 	saved := Cadence{Kind: "event_listener", EventRules: []EventRule{{Source: "slack", Event: "message", Contains: "deploy"}}}
 	draft := Cadence{Kind: "event_listener", EventRules: []EventRule{{Source: "github", Event: "pr_closed"}, {Source: "slack", Event: "message", Contains: "review"}}}
 	sample := func(id, text string) BacktestEvent {
@@ -54,6 +55,7 @@ func TestBacktestListenerDecisions(t *testing.T) {
 }
 
 func TestBacktestOnceWaitIndependentConsumption(t *testing.T) {
+	t.Parallel()
 	deadline := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 	saved := Cadence{Kind: "once_wait", WaitEventSource: "github", WaitEventKey: "org/repo#1", WaitEventKinds: []string{"workflow_finished"}, RunAt: &deadline}
 	draft := saved
@@ -77,6 +79,7 @@ func TestBacktestOnceWaitIndependentConsumption(t *testing.T) {
 }
 
 func TestBacktestCalendarWindows(t *testing.T) {
+	t.Parallel()
 	hour, minute := 9, 0
 	ny := Cadence{Kind: "daily", Timezone: "America/New_York", Hour: &hour, Minute: &minute}
 	utcHour := 14

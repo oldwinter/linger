@@ -14,6 +14,7 @@ import (
 
 // Invalid input and an unconfigured Gateway stop before any database read.
 func TestVoiceCaptureQuestionsRejectBeforeStorage(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		name, method, body string
 		handle             func(*App, *gin.Context)
@@ -42,6 +43,7 @@ func TestVoiceCaptureQuestionsRejectBeforeStorage(t *testing.T) {
 }
 
 func TestVoiceCaptureQuestionModelShowsTaskRequests(t *testing.T) {
+	t.Parallel()
 	answer, err := voice.VoiceCaptureQuestionModel(store.VoiceCaptureQuestion{ID: "q1", Kind: "answer", Answer: "500k", Sources: []byte("[]")})
 	if err != nil || answer.Kind != "answer" || answer.TaskTitle != nil || answer.SentMessageId != nil {
 		t.Fatalf("answer=%+v err=%v", answer, err)

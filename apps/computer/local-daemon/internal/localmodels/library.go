@@ -182,11 +182,11 @@ type Library struct {
 	// loaded identifies the loaded models of the last status read; nil
 	// before the first one.
 	loaded *string
-	// testWaiting and testInstallerBusy let tests order goroutines: they
-	// are told when waitLoaded starts and when a lock probe finds the
-	// installer busy. Nil outside tests.
-	testWaiting       func(id string)
-	testInstallerBusy func()
+	// testWaiting, testInstallerBusy, and testAfterDiskLookup let tests order
+	// goroutines deterministically. Nil outside tests.
+	testWaiting         func(id string)
+	testInstallerBusy   func()
+	testAfterDiskLookup func()
 	// catalog identifies the models the Pi catalog lists from the last
 	// status read (catalogKey); nil before the first one.
 	catalog *string
@@ -206,6 +206,7 @@ type Library struct {
 	onPrefixWarmupInvalidated    func(piModel string)
 	prefetchCancel               context.CancelFunc
 	prefetchActive               bool
+	prefetchYieldInFlight        int
 	prefetchUserPreempt          int
 	stagedPrefetchTargets        map[string]string
 	prefixWarmupInFlight         map[string][]<-chan struct{}
@@ -264,6 +265,13 @@ type Library struct {
 	// engine_update without altering model.State.
 	engineUpgradeNotices map[string]*engineUpgradeNotice
 	engineUpgradeSeq     uint64
+	// activeUpgradeModels reserves per-model engine-upgrade occupancy under
+	// l.mu before unlocking for pre-launch and holds it until
+	// superviseEngineUpgrade claims engineUpgrades or the child exits (or
+	// launch fails). activeUpgradeLaunches counts started engine-upgrade
+	// processes after leavePreLaunch until engineUpgrades or child exit.
+	activeUpgradeLaunches int
+	activeUpgradeModels   map[string]int
 	// healthURLs caches validated explicit loopback health_url endpoints from
 	// runtime-index.json keyed by model ID so warm-cache health probes honor
 	// custom health paths without extra disk I/O.
@@ -410,6 +418,7 @@ func New(options Options) *Library {
 		pendingEngineUpgrades: make(map[string]pendingEngineUpgrade),
 		engineUpgrades:        make(map[string]*engineUpgradeOverlay),
 		engineUpgradeNotices:  make(map[string]*engineUpgradeNotice),
+		activeUpgradeModels:   make(map[string]int),
 		healthURLs:            make(map[string]cachedHealthEndpoint),
 		diskEngines:           make(map[string]piServingHints),
 		bgRefreshDelay:        250 * time.Millisecond,
@@ -486,9 +495,9 @@ func (l *Library) ActiveInferenceLeaseCount() int {
 }
 
 func (l *Library) cancelBackgroundPrefetchLocked() {
-	if l.prefetchCancel != nil {
-		l.prefetchCancel()
+	if cancel := l.prefetchCancel; cancel != nil {
 		l.prefetchCancel = nil
+		cancel()
 	}
 }
 
@@ -531,7 +540,7 @@ func (l *Library) ActiveJobCount() int {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	count := len(l.jobs) + l.activePreLaunch + l.activeKitCalls + len(l.unloading)
+	count := len(l.jobs) + l.activePreLaunch + l.activeKitCalls + l.activeUpgradeLaunches + len(l.unloading)
 	for id := range l.engineUpgrades {
 		if _, counted := l.jobs[id]; !counted {
 			count++
@@ -598,6 +607,7 @@ func (l *Library) Close() {
 	}
 	l.stopAllPrefixWarmupsLocked()
 	l.cancelStartupRestoreLocked()
+	l.cancelBackgroundPrefetchLocked()
 	clear(l.pendingEngineUpgrades)
 	closeCrashLogs := l.crashAutoRestartCancelAllLocked("close")
 	if l.launchCancel != nil {
@@ -681,9 +691,7 @@ func (l *Library) checkLaunchAllowed(gen uint64) *wire.LocalModelActionRefusal {
 	return l.launchRefusalLocked(gen)
 }
 
-func (l *Library) enterPreLaunch() (context.Context, uint64, *wire.LocalModelActionRefusal) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
+func (l *Library) enterPreLaunchLocked() (context.Context, uint64, *wire.LocalModelActionRefusal) {
 	if l.closed {
 		refusal := closedRefusal
 		return nil, 0, &refusal
@@ -692,6 +700,7 @@ func (l *Library) enterPreLaunch() (context.Context, uint64, *wire.LocalModelAct
 		refusal := stoppingRefusal
 		return nil, 0, &refusal
 	}
+	l.cancelBackgroundPrefetchLocked()
 	l.wg.Add(1)
 	if l.activePreLaunch == 0 {
 		l.preLaunchZero = make(chan struct{})
@@ -700,27 +709,50 @@ func (l *Library) enterPreLaunch() (context.Context, uint64, *wire.LocalModelAct
 	return l.launchCtx, l.stopGen, nil
 }
 
-func (l *Library) leavePreLaunch() {
+func (l *Library) enterPreLaunch() (context.Context, uint64, *wire.LocalModelActionRefusal) {
 	l.mu.Lock()
-	l.activePreLaunch--
+	defer l.mu.Unlock()
+	return l.enterPreLaunchLocked()
+}
+
+func (l *Library) leavePreLaunchLocked() {
+	if l.activePreLaunch > 0 {
+		l.activePreLaunch--
+	}
 	if l.activePreLaunch == 0 && l.preLaunchZero != nil {
 		close(l.preLaunchZero)
 		l.preLaunchZero = nil
 	}
+}
+
+func (l *Library) leavePreLaunch() {
+	l.mu.Lock()
+	l.leavePreLaunchLocked()
 	l.mu.Unlock()
 }
 
-// beginStopAll cancels any in-flight startup restore and fences all in-flight
-// and incoming pre-launch startLoad / startJob goroutines so none can spawn a
-// detached localmodels child after StopAll starts. Cancelling restore contexts
-// before launchCancel ensures a preempted RestoreOnStartup observes
-// context.Canceled rather than treating stoppingRefusal as a load error and
-// clearing resume-models.json. The returned release function must be called
-// when StopAll returns.
+// beginStopAll cancels any in-flight startup restore and background engine
+// prefetch and fences all in-flight and incoming pre-launch startLoad /
+// startJob goroutines so none can spawn a detached localmodels child after
+// StopAll starts. Cancelling restore contexts before launchCancel ensures a
+// preempted RestoreOnStartup observes context.Canceled rather than treating
+// stoppingRefusal as a load error and clearing resume-models.json. The
+// returned release function must be called when StopAll returns.
 func (l *Library) beginStopAll() func() {
 	l.mu.Lock()
 	l.cancelStartupRestoreLocked()
+	l.cancelBackgroundPrefetchLocked()
 	clear(l.pendingEngineUpgrades)
+	for id, active := range l.prefixWarmups {
+		delete(l.prefixWarmups, id)
+		if active.cancel != nil {
+			active.cancel()
+		}
+	}
+	for id := range l.prefixWarmupRetries {
+		l.clearPrefixWarmupRetryLocked(id)
+	}
+	clear(l.prefixWarmed)
 	stopCrashLogs := l.crashAutoRestartCancelAllLocked("stop_all")
 	l.stoppingCount++
 	l.stopGen++
@@ -1172,7 +1204,7 @@ func (l *Library) PublishCachedIfFresh(ctx context.Context) bool {
 		l.mu.Unlock()
 		return false
 	}
-	if len(l.jobs) > 0 || len(l.unloading) > 0 || len(l.engineUpgrades) > 0 || len(l.pendingEngineUpgrades) > 0 || l.hasAdoptedJobLocked(*l.current) {
+	if len(l.jobs) > 0 || len(l.unloading) > 0 || len(l.engineUpgrades) > 0 || len(l.activeUpgradeModels) > 0 || len(l.pendingEngineUpgrades) > 0 || l.hasAdoptedJobLocked(*l.current) {
 		l.mu.Unlock()
 		return false
 	}

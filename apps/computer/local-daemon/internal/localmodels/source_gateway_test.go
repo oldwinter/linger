@@ -30,6 +30,7 @@ func writeActiveByokSource(t *testing.T, dir, model string) {
 }
 
 func TestAutomaticByokWindowRefreshKeepsPinnedWindows(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name       string
 		legacy     bool
@@ -161,6 +162,7 @@ func TestAutomaticByokWindowRefreshKeepsPinnedWindows(t *testing.T) {
 }
 
 func TestAutomaticByokWindowRecoversBeforePeriodicRefresh(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	var lists int
 	periodic := false
@@ -213,6 +215,7 @@ func TestAutomaticByokWindowRecoversBeforePeriodicRefresh(t *testing.T) {
 }
 
 func TestAutomaticByokWindowRefreshSkipsInactiveSources(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"local", "subscription", ""} {
 		t.Run(mode, func(t *testing.T) {
 			dir := t.TempDir()
@@ -240,6 +243,7 @@ func TestAutomaticByokWindowRefreshSkipsInactiveSources(t *testing.T) {
 }
 
 func TestAutomaticByokWindowRefreshDiscardsStaleResults(t *testing.T) {
+	t.Parallel()
 	for _, change := range []string{"endpoint", "model", "generation"} {
 		t.Run(change, func(t *testing.T) {
 			dir := t.TempDir()
@@ -299,6 +303,7 @@ func TestAutomaticByokWindowRefreshDiscardsStaleResults(t *testing.T) {
 }
 
 func TestEnsureGatewayUpgradesLegacyBifrostByokToDirectPi(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	creds := ByokCredentials{
 		Schema:        byokCredentialsSchema,
@@ -357,6 +362,7 @@ func TestEnsureGatewayUpgradesLegacyBifrostByokToDirectPi(t *testing.T) {
 }
 
 func TestReconcileOnStartupScrubsLegacyLocalModeAndKeepsSavedByok(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	creds := ByokCredentials{
 		Schema:        byokCredentialsSchema,
@@ -407,6 +413,7 @@ func TestReconcileOnStartupScrubsLegacyLocalModeAndKeepsSavedByok(t *testing.T) 
 }
 
 func TestEnsureGatewayStartsInProcessProxyForCustomByokEndpointPath(t *testing.T) {
+	t.Parallel()
 	var (
 		mu       sync.Mutex
 		seenPath string
@@ -524,6 +531,7 @@ func TestEnsureGatewayStartsInProcessProxyForCustomByokEndpointPath(t *testing.T
 }
 
 func TestGatewayModeNamesTheManagedSourceARuntimeReaches(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	ms := NewModelSource(ModelSourceOptions{StateDirectory: stateDir})
 	if got := ms.GatewayMode("pi"); got != "" {
@@ -555,6 +563,7 @@ func TestGatewayModeNamesTheManagedSourceARuntimeReaches(t *testing.T) {
 }
 
 func TestEnsureGatewayFastPathDetectsCredentialChangesAndReconcileNormalizesLegacy(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	creds := ByokCredentials{
 		Schema: byokCredentialsSchema, Protocol: "openai-chat",
@@ -602,6 +611,7 @@ func TestEnsureGatewayFastPathDetectsCredentialChangesAndReconcileNormalizesLega
 }
 
 func TestEnsureGatewaySkipsWriteWhenContextCanceled(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	creds := ByokCredentials{
 		Schema: byokCredentialsSchema, Protocol: "openai-chat",
@@ -624,6 +634,7 @@ func TestEnsureGatewaySkipsWriteWhenContextCanceled(t *testing.T) {
 }
 
 func TestEnsureGatewayForExplicitByokModelWorksInSubscriptionMode(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	creds := ByokCredentials{
 		Schema: byokCredentialsSchema, Protocol: "openai-chat",

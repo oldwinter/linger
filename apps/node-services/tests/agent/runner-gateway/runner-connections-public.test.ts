@@ -102,7 +102,7 @@ describe("RunnerGateway", () => {
 
   it.each([
     [MINIMUM_CURRENT_COMPUTER_VERSION, true],
-    ["dev", true],
+    ["0.87.0", true],
   ])(
     "prepares durable empty sessions on a current release (%s)",
     async (daemonVersion, supported) => {

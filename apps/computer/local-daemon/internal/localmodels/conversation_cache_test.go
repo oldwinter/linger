@@ -12,6 +12,7 @@ import (
 )
 
 func TestLoadedPiModelInstance(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	library := newEnsureLibrary(t, fake, 0)
 	direct := NormalizeLocalPiModel(testPiModel)
@@ -181,6 +182,7 @@ sys.stdin.read()
 }
 
 func TestLoadedPiModelInstanceFromRuntimeIndex(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	library := newEnsureLibrary(t, fake, 0)
 	library.backgroundRefresh = func() {}

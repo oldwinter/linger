@@ -20,6 +20,7 @@ func fixtureWarmup(name, storage string) PiWarmupRequest {
 }
 
 func TestWarmupPiPrefix(t *testing.T) {
+	t.Parallel()
 	program, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -159,6 +160,7 @@ func TestWarmupPiPrefix(t *testing.T) {
 }
 
 func TestWarmupPiPrefixCancelsCleanly(t *testing.T) {
+	t.Parallel()
 	program, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -210,6 +212,7 @@ func TestWarmupPiPrefixCancelsCleanly(t *testing.T) {
 }
 
 func TestWarmupPiPrefixStopReasonHandling(t *testing.T) {
+	t.Parallel()
 	program, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -891,6 +894,7 @@ func TestWarmupPiPrefixToolFreeMatchesAModelCall(t *testing.T) {
 }
 
 func TestWarmupPiOMLXPrefix(t *testing.T) {
+	t.Parallel()
 	program, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -970,6 +974,7 @@ func TestWarmupPiOMLXPrefix(t *testing.T) {
 }
 
 func TestWarmupPiPrefixClearsCrossProtocolAmbientEnv(t *testing.T) {
+	t.Parallel()
 	program, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -1047,6 +1052,7 @@ func TestWarmupPiPrefixClearsCrossProtocolAmbientEnv(t *testing.T) {
 }
 
 func TestWarmupPiPrefixRejectsModelMismatchAndBadStateWithoutPrompt(t *testing.T) {
+	t.Parallel()
 	program, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)

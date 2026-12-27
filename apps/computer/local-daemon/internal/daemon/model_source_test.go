@@ -86,6 +86,7 @@ func (f *fakeModelSourceManager) ResolvePiModel(string) localmodels.PiModelBindi
 func (f *fakeModelSourceManager) GatewayMode(string) string { return f.gatewayMode }
 
 func TestHandleModelSourceCommandValidatesOwnerExpiryAndActions(t *testing.T) {
+	t.Parallel()
 	manager := &fakeModelSourceManager{}
 	d := &Daemon{
 		computerID:      "comp-1",
@@ -204,6 +205,7 @@ func TestHandleModelSourceCommandValidatesOwnerExpiryAndActions(t *testing.T) {
 }
 
 func TestHandleModelSourceCommandRejectsMissingOrUnknownByokProtocol(t *testing.T) {
+	t.Parallel()
 	manager := &fakeModelSourceManager{}
 	d := &Daemon{
 		computerID:      "comp-1",
@@ -295,6 +297,7 @@ func TestHandleModelSourceCommandRejectsMissingOrUnknownByokProtocol(t *testing.
 }
 
 func TestHandleModelSourceCommandForwardsByokGatewayFailure(t *testing.T) {
+	t.Parallel()
 	const gatewayDetail = "cannot record Bifrost process identity ([Errno 1] Operation not permitted: '/bin/ps'); stopped it"
 	manager := &fakeModelSourceManager{
 		applyErr: &localmodels.ModelSourceError{
@@ -421,6 +424,7 @@ func TestHandleModelSourceCommandLogsApplySuccessAndForwardsTargetMismatch(t *te
 }
 
 func TestHandleModelSourceCommandValidatesSubscriptionRequests(t *testing.T) {
+	t.Parallel()
 	manager := &fakeModelSourceManager{
 		applyStatus: &wire.ModelSourceStatus{
 			Mode:    "subscription",
@@ -534,6 +538,7 @@ func TestHandleModelSourceCommandValidatesSubscriptionRequests(t *testing.T) {
 }
 
 func TestHandleModelSourceCommandGatesAntigravityRuntimeOnServiceFeature(t *testing.T) {
+	t.Parallel()
 	manager := &fakeModelSourceManager{
 		status: &wire.ModelSourceStatus{
 			Mode:         "subscription",

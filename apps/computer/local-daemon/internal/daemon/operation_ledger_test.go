@@ -71,6 +71,7 @@ func appendEvents(t *testing.T, ledger *MemoryLedger, identity OperationIdentity
 }
 
 func TestLedgerResumesAnOperationByIDWithItsUnacknowledgedEventsInOrder(t *testing.T) {
+	t.Parallel()
 	ledger, identity := begunLedger(t, "operation-1")
 	appendEvents(t, ledger, identity, 3)
 	if err := ledger.Acknowledge(t.Context(), identity, 1); err != nil {
@@ -125,6 +126,7 @@ func TestLedgerResumesAnOperationByIDWithItsUnacknowledgedEventsInOrder(t *testi
 }
 
 func TestLedgerRejectsIdentityAndStartPayloadReuse(t *testing.T) {
+	t.Parallel()
 	ledger := NewMemoryLedger()
 	command := protocol.Command{
 		Type: protocol.CommandOperationStart, CommandID: "start-1", ProtocolVersion: "2",
@@ -149,6 +151,7 @@ func TestLedgerRejectsIdentityAndStartPayloadReuse(t *testing.T) {
 }
 
 func TestLedgerForgetsAnAcknowledgedTerminalAfterRetention(t *testing.T) {
+	t.Parallel()
 	ledger, identity := begunLedger(t, "operation-forget")
 	terminal, err := ledger.Complete(t.Context(), identity, protocol.Event{Type: protocol.EventOperationCompleted})
 	if err != nil {
@@ -174,6 +177,7 @@ func TestLedgerForgetsAnAcknowledgedTerminalAfterRetention(t *testing.T) {
 }
 
 func TestLedgerBoundsUnacknowledgedEventsAndReservesTheTerminal(t *testing.T) {
+	t.Parallel()
 	ledger, identity := begunLedger(t, "operation-capacity")
 	appendEvents(t, ledger, identity, maxUnacknowledgedOperationEvents)
 	if _, err := ledger.Append(t.Context(), identity, protocol.Event{Type: protocol.EventOperationEvent}); !errors.Is(err, ErrLedgerCapacity) {
@@ -198,6 +202,7 @@ func TestLedgerBoundsUnacknowledgedEventsAndReservesTheTerminal(t *testing.T) {
 }
 
 func TestLedgerActiveListsRunningOperations(t *testing.T) {
+	t.Parallel()
 	ledger, identity := begunLedger(t, "operation-active")
 	appendEvents(t, ledger, identity, 1)
 	finished, finishedIdentity := ledger, ledgerIdentity("operation-finished")
@@ -219,6 +224,7 @@ func TestLedgerActiveListsRunningOperations(t *testing.T) {
 }
 
 func TestLedgerBusyInputRejectionIsReplayedAndKeepsThePendingClaim(t *testing.T) {
+	t.Parallel()
 	ledger, identity := begunLedger(t, "overlap")
 	first := retainedInputCommand(identity)
 	if result, err := ledger.BeginInput(t.Context(), identity, first); err != nil || result.Disposition != BeginInputNew {
@@ -257,6 +263,7 @@ func TestLedgerBusyInputRejectionIsReplayedAndKeepsThePendingClaim(t *testing.T)
 }
 
 func TestLedgerRejectsNewInputAfterTerminalWithoutChangingSequence(t *testing.T) {
+	t.Parallel()
 	ledger, identity := begunLedger(t, "terminal")
 	terminal := operationEventFromIdentity(identity)
 	terminal.Type = protocol.EventOperationCompleted
@@ -287,6 +294,7 @@ func TestLedgerRejectsNewInputAfterTerminalWithoutChangingSequence(t *testing.T)
 }
 
 func TestLedgerTerminalInputEvidenceSurvivesAcknowledgement(t *testing.T) {
+	t.Parallel()
 	for _, scenario := range []string{"applied", "rejected"} {
 		t.Run(scenario, func(t *testing.T) {
 			ledger, identity := begunLedger(t, "evidence")
@@ -333,6 +341,7 @@ func TestLedgerTerminalInputEvidenceSurvivesAcknowledgement(t *testing.T) {
 }
 
 func TestLedgerReportsInputsToAnInterruptedOperationAsUncertain(t *testing.T) {
+	t.Parallel()
 	ledger, identity := begunLedger(t, "interrupted")
 	if _, err := ledger.Interrupt(t.Context(), identity, protocol.Event{Type: protocol.EventOperationFailed}); err != nil {
 		t.Fatal(err)
@@ -350,6 +359,7 @@ func TestLedgerReportsInputsToAnInterruptedOperationAsUncertain(t *testing.T) {
 }
 
 func TestLedgerPreparationIsReplayedUntilDeleted(t *testing.T) {
+	t.Parallel()
 	ledger := NewMemoryLedger()
 	identity := ledgerIdentity("prepared")
 	command := protocol.Command{Type: protocol.CommandOperationPrepare, CommandID: "prepare-1", OperationID: identity.OperationID}
@@ -382,6 +392,7 @@ func TestLedgerPreparationIsReplayedUntilDeleted(t *testing.T) {
 }
 
 func TestDaemonLateInputReturnsReceiptBeforeReplayingTerminal(t *testing.T) {
+	t.Parallel()
 	ledger, identity := begunLedger(t, "late-input")
 	terminal := operationEventFromIdentity(identity)
 	terminal.Type = protocol.EventOperationCompleted

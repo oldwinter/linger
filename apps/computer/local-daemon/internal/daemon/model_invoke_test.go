@@ -140,6 +140,7 @@ func waitForModelInvoked(t *testing.T, stream *fakeStream, invokeID string) map[
 }
 
 func TestModelInvokeRunsTheCallAndReportsItsResult(t *testing.T) {
+	t.Parallel()
 	for _, runtime := range []string{"codex", "pi", "antigravity"} {
 		t.Run(runtime, func(t *testing.T) {
 			invoker := newFakeModelInvoker()
@@ -171,6 +172,7 @@ func TestModelInvokeRunsTheCallAndReportsItsResult(t *testing.T) {
 }
 
 func TestModelInvokeRunsEveryCallItReceives(t *testing.T) {
+	t.Parallel()
 	invoker := newFakeModelInvoker()
 	d, stream := modelInvokeFixture(t, invoker)
 	// The Agent Service's scheduler bounds concurrency; the Daemon has no cap.
@@ -195,6 +197,7 @@ func TestModelInvokeRunsEveryCallItReceives(t *testing.T) {
 }
 
 func TestActiveModelInvokeCountTracksInFlightCalls(t *testing.T) {
+	t.Parallel()
 	invoker := newFakeModelInvoker()
 	d, stream := modelInvokeFixture(t, invoker)
 	if got := d.ActiveModelInvokeCount(); got != 0 {
@@ -236,6 +239,7 @@ func TestActiveModelInvokeCountTracksInFlightCalls(t *testing.T) {
 }
 
 func TestModelInvokeIsCanceledByDisconnectAndDrain(t *testing.T) {
+	t.Parallel()
 	for name, stop := range map[string]func(*Daemon, context.CancelFunc){
 		"connection lost": func(_ *Daemon, cancelConnection context.CancelFunc) { cancelConnection() },
 		"connection cleanup": func(d *Daemon, _ context.CancelFunc) {
@@ -266,6 +270,7 @@ func TestModelInvokeIsCanceledByDisconnectAndDrain(t *testing.T) {
 }
 
 func TestModelInvokeCancelStopsOnlyThatCall(t *testing.T) {
+	t.Parallel()
 	invoker := newFakeModelInvoker()
 	d, stream := modelInvokeFixture(t, invoker)
 	for _, id := range []string{"invoke-keep", "invoke-yield"} {
@@ -297,6 +302,7 @@ func TestModelInvokeCancelStopsOnlyThatCall(t *testing.T) {
 }
 
 func TestModelInvokeRefusesWithoutRunningTheCall(t *testing.T) {
+	t.Parallel()
 	for name, test := range map[string]struct {
 		setup   func(*Daemon)
 		payload map[string]any
@@ -330,6 +336,7 @@ func TestModelInvokeRefusesWithoutRunningTheCall(t *testing.T) {
 }
 
 func TestModelInvokeWithoutAnInvokerAnswersRuntimeUnavailable(t *testing.T) {
+	t.Parallel()
 	d, stream := modelInvokeFixture(t, nil)
 	if err := d.handleModelInvoke(context.Background(), stream, modelInvokeCommand("invoke-none", nil)); err != nil {
 		t.Fatal(err)
@@ -340,6 +347,7 @@ func TestModelInvokeWithoutAnInvokerAnswersRuntimeUnavailable(t *testing.T) {
 }
 
 func TestModelInvokeCarriesWorkspaceFilesBothWays(t *testing.T) {
+	t.Parallel()
 	invoker := &workspaceModelInvoker{}
 	d, stream := modelInvokeFixture(t, invoker)
 	command := modelInvokeCommand("invoke-files", map[string]any{
@@ -378,6 +386,7 @@ func (w *workspaceModelInvoker) Invoke(_ context.Context, request provider.Model
 // A reply within the text and tree bounds can still encode past the frame
 // limit; it is reported as failed instead of closing the connection.
 func TestModelInvokeDegradesAReplyLargerThanAFrame(t *testing.T) {
+	t.Parallel()
 	invoker := &oversizedModelInvoker{}
 	d, stream := modelInvokeFixture(t, invoker)
 	d.modelInvokeUsageDetails.Store(true)
@@ -556,6 +565,7 @@ func TestModelInvokeLogsNoReasonForACompletedCall(t *testing.T) {
 }
 
 func TestModelInvokePassesEffortThroughForProviderClamping(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name        string
 		runtimeType string
@@ -662,6 +672,7 @@ func (f fixedOutcomeModelInvoker) Invoke(context.Context, provider.ModelInvokeRe
 }
 
 func TestModelInvokeOutcomesFollowWelcomeServiceFeature(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name            string
 		result          provider.ModelInvokeResult
@@ -728,6 +739,7 @@ func TestModelInvokeOutcomesFollowWelcomeServiceFeature(t *testing.T) {
 // Pi may list the Computer's downloaded local models with none loaded; a
 // model call, which names no model, is refused instead of starting Pi.
 func TestModelInvokeRefusesAPiWithNoLoadedModel(t *testing.T) {
+	t.Parallel()
 	invoker := newFakeModelInvoker()
 	d, stream := modelInvokeFixture(t, invoker)
 	d.modelInvokeUnready = func(runtimeType string) bool { return runtimeType == "pi" }
@@ -756,6 +768,7 @@ func TestModelInvokeRefusesAPiWithNoLoadedModel(t *testing.T) {
 // A Pi model call that names its model loads it on demand through the local
 // model library, matching a Pi Run, even when no model was loaded yet.
 func TestModelInvokeLoadsNamedPiLocalModelOnDemand(t *testing.T) {
+	t.Parallel()
 	invoker := newFakeModelInvoker()
 	d, stream := modelInvokeFixture(t, invoker)
 	library := &fakeLocalModels{}
@@ -822,6 +835,7 @@ func TestModelInvokeLoadsNamedPiLocalModelOnDemand(t *testing.T) {
 // request model with a catalog default lacking "none" still preserves "none"
 // when config.toml selects a supporting model.
 func TestModelInvokeCodexResolvesConfigModelBeforeClampingEffort(t *testing.T) {
+	t.Parallel()
 	codexHome := t.TempDir()
 	if err := os.WriteFile(filepath.Join(codexHome, "auth.json"), []byte(`{}`), 0o600); err != nil {
 		t.Fatal(err)
@@ -924,6 +938,7 @@ func TestModelInvokeCodexResolvesConfigModelBeforeClampingEffort(t *testing.T) {
 }
 
 func TestModelInvokeAntigravityEffortValidationPassesThrough(t *testing.T) {
+	t.Parallel()
 	invoker := newFakeModelInvoker()
 	d, stream := modelInvokeFixture(t, invoker)
 	// Stale diagnostics lacking "none" and "low" must not pre-clamp Antigravity before live ACP clamping runs.
@@ -973,6 +988,7 @@ func TestModelInvokeAntigravityEffortValidationPassesThrough(t *testing.T) {
 }
 
 func TestModelInvokeWakeLocalModelFalseSkipsStandbyWithoutWaking(t *testing.T) {
+	t.Parallel()
 	invoker := newFakeModelInvoker()
 	d, stream := modelInvokeFixture(t, invoker)
 	library := &fakeLocalModels{
@@ -1044,6 +1060,7 @@ func TestModelInvokeWakeLocalModelFalseSkipsStandbyWithoutWaking(t *testing.T) {
 }
 
 func TestSendModelInvokedUsageOutcomesAndFeatureGate(t *testing.T) {
+	t.Parallel()
 	d, stream := modelInvokeFixture(t, newFakeModelInvoker())
 	command := modelInvokeCommand("invoke-usage", nil)
 	res := provider.ModelInvokeResult{
@@ -1092,6 +1109,7 @@ func TestSendModelInvokedUsageOutcomesAndFeatureGate(t *testing.T) {
 }
 
 func TestModelInvokeSetsPiNativeJSONSchemaOnlyForLlamaCppModels(t *testing.T) {
+	t.Parallel()
 	invoker := newFakeModelInvoker()
 	close(invoker.release)
 	stream := &fakeStream{}
@@ -1169,6 +1187,7 @@ func TestModelInvokeSetsPiNativeJSONSchemaOnlyForLlamaCppModels(t *testing.T) {
 }
 
 func TestModelInvokeSetsPiNativeJSONSchemaForProbedByokModels(t *testing.T) {
+	t.Parallel()
 	invoker := newFakeModelInvoker()
 	close(invoker.release)
 	stream := &fakeStream{}
@@ -1241,6 +1260,7 @@ func TestModelInvokeSetsPiNativeJSONSchemaForProbedByokModels(t *testing.T) {
 }
 
 func TestModelInvokePreservesByokReasoningEffortForStreamingCalls(t *testing.T) {
+	t.Parallel()
 	invoker := newFakeModelInvoker()
 	close(invoker.release)
 	stream := &fakeStream{}
@@ -1369,6 +1389,7 @@ func TestModelInvokePreservesByokReasoningEffortForStreamingCalls(t *testing.T) 
 }
 
 func TestModelInvokeManagedSchemaThinking(t *testing.T) {
+	t.Parallel()
 	invoker := newFakeModelInvoker()
 	close(invoker.release)
 	stream := &fakeStream{}
@@ -1461,6 +1482,7 @@ func TestModelInvokeManagedSchemaThinking(t *testing.T) {
 }
 
 func TestModelInvokeFallsBackFromPiNativeJSONSchemaOnFailure(t *testing.T) {
+	t.Parallel()
 	invoker := newFakeModelInvoker()
 	close(invoker.release)
 	stream := &fakeStream{}
@@ -1602,6 +1624,7 @@ func TestModelInvokeFallsBackFromPiNativeJSONSchemaOnFailure(t *testing.T) {
 }
 
 func TestModelInvokeStreamsDeltasWhenAdvertised(t *testing.T) {
+	t.Parallel()
 	invoker := newFakeModelInvoker()
 	invoker.deltas = []string{`{"speech":"Hi`, `, friend."}`}
 	close(invoker.release)
@@ -1719,6 +1742,7 @@ func (f callbackModelInvoker) Invoke(ctx context.Context, request provider.Model
 func (f callbackModelInvoker) Close() {}
 
 func TestModelInvokeDeltaRespectsTimeoutAndNeverRacesAfterTerminal(t *testing.T) {
+	t.Parallel()
 	t.Run("onDelta_respects_invoke_timeout", func(t *testing.T) {
 		stream := &blockingDeltaStream{
 			blockDelta:   true,
@@ -1845,6 +1869,7 @@ func TestModelInvokeDeltaRespectsTimeoutAndNeverRacesAfterTerminal(t *testing.T)
 }
 
 func TestByokStreamingSchemaEffortAfterReload(t *testing.T) {
+	t.Parallel()
 	var attempts []string
 	var mu sync.Mutex
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1964,6 +1989,7 @@ func TestModelInvokeManagedDefaultBinding(t *testing.T) {
 }
 
 func TestModelInvokeWarmupForwardingAndRetainedFailureReceipt(t *testing.T) {
+	t.Parallel()
 	stream := &fakeStream{}
 	invoker := newFakeModelInvoker()
 	close(invoker.release)

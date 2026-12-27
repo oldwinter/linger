@@ -264,6 +264,7 @@ func piProviderPrepareCmd(prepareID, agentID, roomID string, warmPrefix bool) pr
 }
 
 func TestRoomPrefixWarmupRequiresWarmPrefixFlag(t *testing.T) {
+	t.Parallel()
 	var calls atomic.Int32
 	f := newPiRoomWarmupFixture(t, func(opts *Options) {
 		opts.WarmupRoomPrefix = func(context.Context, RoomPrefixWarmupRequest) (int, error) {
@@ -288,6 +289,7 @@ func TestRoomPrefixWarmupRequiresWarmPrefixFlag(t *testing.T) {
 }
 
 func TestRoomPrefixWarmupSchedulesOnAllThreeComposePaths(t *testing.T) {
+	t.Parallel()
 	t.Run("cold prepare ready schedules warmup", func(t *testing.T) {
 		got := make(chan RoomPrefixWarmupRequest, 2)
 		f := newPiRoomWarmupFixture(t, func(opts *Options) {
@@ -383,6 +385,7 @@ func TestRoomPrefixWarmupSchedulesOnAllThreeComposePaths(t *testing.T) {
 }
 
 func TestRoomPrefixWarmupSkipsExistingPiSessionHistory(t *testing.T) {
+	t.Parallel()
 	var calls atomic.Int32
 	f := newPiRoomWarmupFixture(t, func(opts *Options) {
 		opts.WarmupRoomPrefix = func(context.Context, RoomPrefixWarmupRequest) (int, error) {
@@ -526,6 +529,7 @@ func TestRoomPrefixWarmupHardwareGateAndCacheInvalidation(t *testing.T) {
 }
 
 func TestRoomPrefixWarmupRequiresEphemeralTransactional(t *testing.T) {
+	t.Parallel()
 	t.Run("skips poly.16-style /v1/status advertising only ephemeral_non_evicting without calling warmupRoomPrefix", func(t *testing.T) {
 
 		var calls atomic.Int32
@@ -588,6 +592,7 @@ func TestRoomPrefixWarmupRequiresEphemeralTransactional(t *testing.T) {
 }
 
 func TestRoomPrefixWarmupImmediateCancellationAndDedup(t *testing.T) {
+	t.Parallel()
 	t.Run("cancels immediately on operation.start, model_invoke, agent stop, multi-agent fan-out, and invalidation", func(t *testing.T) {
 		triggers := []struct {
 			name    string
@@ -1268,6 +1273,7 @@ func TestRoomPrefixWarmupImmediateCancellationAndDedup(t *testing.T) {
 }
 
 func TestPrefixWarmupRunnerWarmupRoomPrefix(t *testing.T) {
+	t.Parallel()
 	workDir := t.TempDir()
 	skillsDir := filepath.Join(workDir, ".agents", "skills")
 	if err := os.MkdirAll(skillsDir, 0o700); err != nil {
@@ -1339,6 +1345,7 @@ func TestPrefixWarmupRunnerWarmupRoomPrefix(t *testing.T) {
 }
 
 func TestRoomPrefixWarmupParkedResidentIsTrackedAndReadOnly(t *testing.T) {
+	t.Parallel()
 	t.Run("skips ensureContextView and PrepareProvider and schedules PolyStrata warmup", func(t *testing.T) {
 		var viewFetches atomic.Int32
 		contentServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -1509,6 +1516,7 @@ func TestRoomPrefixWarmupParkedResidentIsTrackedAndReadOnly(t *testing.T) {
 }
 
 func TestRoomPrefixWarmupDefaultModelFallback(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name      string
 		specModel string
@@ -1559,6 +1567,7 @@ func TestRoomPrefixWarmupDefaultModelFallback(t *testing.T) {
 }
 
 func TestPrefixWarmupRunnerWarmupRoomPrefixCanceledContextBailsEarly(t *testing.T) {
+	t.Parallel()
 	t.Run("already canceled context skips scratch files, WarmupMCPServers, and RunWarmupWithOptions", func(t *testing.T) {
 		tempBase := filepath.Join(t.TempDir(), "should-not-be-created")
 		var mcpCalled, runCalled atomic.Int32
@@ -1666,6 +1675,7 @@ func (b blockingCompactSession) CompactWithPrepare(ctx context.Context, _ string
 }
 
 func TestRoomPrefixWarmupSessionCompactBlocksWarmup(t *testing.T) {
+	t.Parallel()
 	var calls atomic.Int32
 	f := newPiRoomWarmupFixture(t, func(opts *Options) {
 		opts.WarmupRoomPrefix = func(context.Context, RoomPrefixWarmupRequest) (int, error) {
@@ -1716,6 +1726,7 @@ func TestRoomPrefixWarmupSessionCompactBlocksWarmup(t *testing.T) {
 }
 
 func TestRoomPrefixWarmupConnectionLostCancelsWarmup(t *testing.T) {
+	t.Parallel()
 	device, err := transport.GenerateIdentity()
 	if err != nil {
 		t.Fatal(err)
@@ -1769,6 +1780,7 @@ func TestRoomPrefixWarmupConnectionLostCancelsWarmup(t *testing.T) {
 }
 
 func TestRoomPrefixWarmupStandbyDefaultModelAndUseLease(t *testing.T) {
+	t.Parallel()
 	t.Run("skips when DefaultModel fallback resolves to standby local model", func(t *testing.T) {
 		var calls atomic.Int32
 		f := newPiRoomWarmupFixture(t, func(opts *Options) {
@@ -1852,6 +1864,7 @@ func TestRoomPrefixWarmupStandbyDefaultModelAndUseLease(t *testing.T) {
 }
 
 func TestRoomPrefixWarmupParkedComposeNeverBlocksStartOrCompact(t *testing.T) {
+	t.Parallel()
 	t.Run("parkedOnly compose prepare never blocks real operation.start", func(t *testing.T) {
 		var warmupCalls atomic.Int32
 		resolver := &nonCooperativeComposeResolver{
@@ -2440,6 +2453,7 @@ func TestRoomPrefixWarmupParkedComposeNeverBlocksStartOrCompact(t *testing.T) {
 }
 
 func TestRoomPrefixWarmupReplacingParkedOnlyComposeNeverBlocksOperationStart(t *testing.T) {
+	t.Parallel()
 	const (
 		localModel = "localmodels/qwen3-32b"
 		byokModel  = "localmodels-byok/gpt-4o-mini"
@@ -2833,6 +2847,7 @@ func TestRoomPrefixWarmupReplacingParkedOnlyComposeNeverBlocksOperationStart(t *
 }
 
 func TestRoomPrefixWarmupRollbackWithinProbeWindow(t *testing.T) {
+	t.Parallel()
 	var rolledBack atomic.Bool
 	var probeHits atomic.Int32
 
@@ -2903,6 +2918,7 @@ func TestRoomPrefixWarmupRollbackWithinProbeWindow(t *testing.T) {
 }
 
 func TestRoomPrefixWarmupRefusedByPostSwapIsNonFatal(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name      string
 		warmupErr error
@@ -2979,6 +2995,7 @@ func TestRoomPrefixWarmupRefusedByPostSwapIsNonFatal(t *testing.T) {
 }
 
 func TestRoomPrefixWarmupBrowseInOtherRoomKeepsInFlightIntact(t *testing.T) {
+	t.Parallel()
 	t.Run("pi browse in other room", func(t *testing.T) {
 		warmupStarted := make(chan context.Context, 1)
 		releaseWarmup := make(chan struct{})
@@ -3289,6 +3306,7 @@ func newRuntimeSwitchFixture(
 }
 
 func TestRoomPrefixWarmupRuntimeSwitchDoesNotUpgradePiPrepare(t *testing.T) {
+	t.Parallel()
 	t.Run("compose prepare for another runtime cancels and replaces in-flight Pi browse prepare with zero Pi warmups", func(t *testing.T) {
 		for _, replacement := range runtimeSwitchReplacementCases() {
 			t.Run(replacement.runtimeType, func(t *testing.T) {
@@ -3598,6 +3616,7 @@ func TestRoomPrefixWarmupRuntimeSwitchDoesNotUpgradePiPrepare(t *testing.T) {
 }
 
 func TestRoomPrefixWarmupPiModelSwitchAndInvalidationEpoch(t *testing.T) {
+	t.Parallel()
 	const (
 		localModel = "localmodels/qwen3-32b"
 		byokModel  = "localmodels-byok/gpt-4o-mini"
@@ -4177,6 +4196,7 @@ func TestRoomPrefixWarmupPiModelSwitchAndInvalidationEpoch(t *testing.T) {
 }
 
 func TestRoomPrefixWarmupOlderComposeCannotCancelNewerRoom(t *testing.T) {
+	t.Parallel()
 	specForContext := func(base provider.OperationSpec, contextKey string) provider.OperationSpec {
 		spec := base
 		spec.SystemPrompt = base.SystemPrompt + "\nContext: " + contextKey

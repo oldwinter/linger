@@ -83,6 +83,7 @@ func assertRawCompatSupportsDeveloperRole(t *testing.T, model map[string]any, wa
 }
 
 func TestWriteByokPiProfileCompat(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name                 string
 		protocol             string
@@ -455,6 +456,7 @@ func TestWriteByokPiProfileCompat(t *testing.T) {
 }
 
 func TestSyncLocalPiProfileCompatAndByokPreservation(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	byokCreds := ByokCredentials{
 		Protocol:      "openai-chat",
@@ -513,6 +515,7 @@ func TestSyncLocalPiProfileCompatAndByokPreservation(t *testing.T) {
 }
 
 func TestEnsureGatewayRewritesStaleModelsJSONMissingCompat(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	creds := ByokCredentials{
 		Schema:        byokCredentialsSchema,
@@ -564,6 +567,7 @@ func TestEnsureGatewayRewritesStaleModelsJSONMissingCompat(t *testing.T) {
 }
 
 func TestManagedPiMatchesLocalSpecDetectsMissingCompat(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	spec := DirectPiModelSpec{
 		Provider:      "localmodels-lib-qwen",
@@ -607,6 +611,7 @@ func TestManagedPiMatchesLocalSpecDetectsMissingCompat(t *testing.T) {
 }
 
 func TestPiMaxTokensDefaultAndTinyContextClamp(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		contextWindow uint64
 		want          uint64
@@ -635,6 +640,7 @@ func TestPiMaxTokensDefaultAndTinyContextClamp(t *testing.T) {
 }
 
 func TestManagedPiProfileUpgradesLegacyMaxTokensAndPreservesOverridesAndByok(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	piDir := ManagedPiDir(stateDir)
 	modelsPath := filepath.Join(piDir, "models.json")
@@ -838,6 +844,7 @@ func TestManagedPiProfileUpgradesLegacyMaxTokensAndPreservesOverridesAndByok(t *
 }
 
 func TestSyncLocalPiProfilePreservesOversizedAndCorruptedModelsJSON(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	piDir := ManagedPiDir(stateDir)
 	modelsPath := filepath.Join(piDir, "models.json")
@@ -898,6 +905,7 @@ func TestSyncLocalPiProfilePreservesOversizedAndCorruptedModelsJSON(t *testing.T
 }
 
 func TestEnsureDiskPiProfileSyncedConcurrentUpsertPreservesOtherLoadedModels(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	piDir := ManagedPiDir(stateDir)
 	modelsPath := filepath.Join(piDir, "models.json")
@@ -1001,6 +1009,7 @@ func TestEnsureDiskPiProfileSyncedConcurrentUpsertPreservesOtherLoadedModels(t *
 }
 
 func TestWriteByokPiProfileIsolatesHeadersAcrossEndpointSwitch(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	piDir := ManagedPiDir(stateDir)
 	modelsPath := filepath.Join(piDir, "models.json")
@@ -1107,6 +1116,7 @@ func TestWriteByokPiProfileIsolatesHeadersAcrossEndpointSwitch(t *testing.T) {
 }
 
 func TestEnsureDiskPiProfileSyncedSkipsStalePortAfterReload(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	piDir := ManagedPiDir(stateDir)
 	modelsPath := filepath.Join(piDir, "models.json")
@@ -1188,6 +1198,7 @@ func TestEnsureDiskPiProfileSyncedSkipsStalePortAfterReload(t *testing.T) {
 }
 
 func TestSyncLocalPiProfilePreservesExact64BitIntegers(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	piDir := ManagedPiDir(stateDir)
 	modelsPath := filepath.Join(piDir, "models.json")
@@ -1249,6 +1260,7 @@ func TestSyncLocalPiProfilePreservesExact64BitIntegers(t *testing.T) {
 }
 
 func TestSyncLocalPiProfileWriterNeverExceedsReaderSizeLimit(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	piDir := ManagedPiDir(stateDir)
 	modelsPath := filepath.Join(piDir, "models.json")
@@ -1304,6 +1316,7 @@ func TestSyncLocalPiProfileWriterNeverExceedsReaderSizeLimit(t *testing.T) {
 }
 
 func TestRefreshPiProfileSyncNotCanceledByEnsureLoadedAndFencedByStopAll(t *testing.T) {
+	t.Parallel()
 	// 1. Concurrent ensureDiskPiProfileSynced(A) during Refresh must neither cancel
 	// Refresh's SyncLocalPiProfile (which prunes unloaded B) nor resurrect B into l.specs.
 	fake := newFakeTool(t)
@@ -1344,7 +1357,7 @@ func TestRefreshPiProfileSyncNotCanceledByEnsureLoadedAndFencedByStopAll(t *test
 	var pauseOnce bool
 	lib := New(Options{
 		Tool:             &fake.tool,
-		Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "PYTHONHOME": "/elsewhere", "PATH": os.Getenv("PATH")},
+		Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PYTHONHOME": "/elsewhere", "PATH": os.Getenv("PATH")},
 		JobDirectory:     filepath.Join(t.TempDir(), "jobs"),
 		ProgressInterval: time.Second,
 		WithPiSettingsSync: func(fn func()) {
@@ -1399,7 +1412,7 @@ func TestRefreshPiProfileSyncNotCanceledByEnsureLoadedAndFencedByStopAll(t *test
 	var pausedStop bool
 	stopLib := New(Options{
 		Tool:             &stopFake.tool,
-		Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "PYTHONHOME": "/elsewhere", "PATH": os.Getenv("PATH")},
+		Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PYTHONHOME": "/elsewhere", "PATH": os.Getenv("PATH")},
 		JobDirectory:     filepath.Join(t.TempDir(), "jobs2"),
 		ProgressInterval: time.Second,
 		WithPiSettingsSync: func(fn func()) {
@@ -1439,6 +1452,7 @@ func TestRefreshPiProfileSyncNotCanceledByEnsureLoadedAndFencedByStopAll(t *test
 }
 
 func TestBuildByokProviderEntryDisablesOffWhenSupportedEffortsExcludeNone(t *testing.T) {
+	t.Parallel()
 	entry := buildByokProviderEntry(ByokCredentials{
 		ModelID:          "demo",
 		SupportedEfforts: []string{"low", "high"},
@@ -1450,6 +1464,7 @@ func TestBuildByokProviderEntryDisablesOffWhenSupportedEffortsExcludeNone(t *tes
 }
 
 func TestWriteByokPiProfileSupportedEfforts(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	creds := ByokCredentials{
 		Protocol: "openai-chat", BaseURL: "http://localhost:8000", Path: "/v1",
@@ -1512,6 +1527,7 @@ func testPiAdapter(efforts []string, control string) *kitpolicy.Adapter {
 }
 
 func TestSyncLocalPiProfileAdapterAndReload(t *testing.T) {
+	t.Parallel()
 	t.Run("local_without_none_keeps_off_disabled_and_clears_stale_template", func(t *testing.T) {
 		stateDir := t.TempDir()
 		spec := DirectPiModelSpec{
@@ -1644,6 +1660,7 @@ func TestSyncLocalPiProfileAdapterAndReload(t *testing.T) {
 }
 
 func TestPiModelsSchemaRepairHealsLegacyZeroMaxTokensAndPreservesCustomFields(t *testing.T) {
+	// Reads deltas on package-global managedPiModelsCache.loads, so keep sequential.
 	stateDir := t.TempDir()
 	piDir := ManagedPiDir(stateDir)
 	modelsPath := filepath.Join(piDir, "models.json")

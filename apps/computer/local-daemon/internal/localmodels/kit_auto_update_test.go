@@ -41,6 +41,7 @@ func newPrivacyAuditedTLSClient(ts *httptest.Server) *http.Client {
 }
 
 func TestKitUpdaterPrivacyZeroUploadAudit(t *testing.T) {
+	t.Parallel()
 	// Verify default HTTP client sets no cookie jar and strips sensitive headers on redirects.
 	prodClient := artifact.NewHTTPClient(nil)
 	if prodClient.Jar != nil {
@@ -482,6 +483,7 @@ func TestKitUpdaterSilentAutoUpdateStableThinKitOnly(t *testing.T) {
 }
 
 func TestKitUpdaterAutoUpdateControlsAndPrecedence(t *testing.T) {
+	t.Parallel()
 	t.Run("user opt-out persists 0600, falls back to check-only, and manual Apply still works", func(t *testing.T) {
 		env := setupKitUpdaterTestEnv(t, "0.2.0")
 		target := CurrentKitTarget()
@@ -643,6 +645,7 @@ func TestKitUpdaterAutoUpdateControlsAndPrecedence(t *testing.T) {
 }
 
 func TestKitUpdaterSilentAutoUpdateWaitsForActiveJobsWithoutDisruption(t *testing.T) {
+	t.Parallel()
 	env := setupKitUpdaterTestEnv(t, "0.2.0")
 	lib := New(Options{ToolHandle: env.handle, JobDirectory: filepath.Join(t.TempDir(), "jobs")})
 	defer lib.Close()
@@ -746,6 +749,7 @@ func TestKitUpdaterSilentAutoUpdateWaitsForActiveJobsWithoutDisruption(t *testin
 }
 
 func TestKitUpdaterAutoUpdateAntiLoopBackoffAndSuppression(t *testing.T) {
+	t.Parallel()
 	t.Run("transient download failures back off exponentially then suppress without looping", func(t *testing.T) {
 		env := setupKitUpdaterTestEnv(t, "0.2.0")
 		target := CurrentKitTarget()
@@ -981,6 +985,7 @@ func TestKitUpdaterAutoUpdateAntiLoopBackoffAndSuppression(t *testing.T) {
 }
 
 func TestKitManifestReleaseNotesURLValidation(t *testing.T) {
+	t.Parallel()
 	signer := newTestKitSigner(t, "test-release-notes-key", 0x55)
 	rt := buildRunnableV2RuntimeArchive(t, "3.12.16-r20260325.1a2b3c4d", fakeKitPythonConfig{})
 	kit := buildRunnableV2ThinKitArchive(t, "0.2.1", strings.Repeat("5", 40), rt, fakeKitPythonConfig{})
@@ -1020,6 +1025,7 @@ func TestKitManifestReleaseNotesURLValidation(t *testing.T) {
 }
 
 func TestKitUpdaterAutoUpdatePrefsSerializationConcurrency(t *testing.T) {
+	t.Parallel()
 	env := setupKitUpdaterTestEnv(t, "0.2.0")
 	rt := buildRunnableV2RuntimeArchive(t, "3.12.16-r20260325.1a2b3c4d", fakeKitPythonConfig{})
 	kit := buildRunnableV2ThinKitArchive(t, "0.2.1", strings.Repeat("6", 40), rt, fakeKitPythonConfig{})
@@ -1111,6 +1117,7 @@ func TestKitUpdaterAutoUpdatePrefsSerializationConcurrency(t *testing.T) {
 }
 
 func TestKitUpdaterSetAutoUpdateFalseAbortsMidFlightAutoApply(t *testing.T) {
+	t.Parallel()
 	t.Run("aborts cleanly while waiting_for_jobs without activating or recording failure", func(t *testing.T) {
 		env := setupKitUpdaterTestEnv(t, "0.2.0")
 		lib := New(Options{ToolHandle: env.handle, JobDirectory: filepath.Join(t.TempDir(), "jobs")})
@@ -1327,6 +1334,7 @@ func TestKitUpdaterSetAutoUpdateFalseAbortsMidFlightAutoApply(t *testing.T) {
 }
 
 func TestKitUpdaterManualForceRetryRecoversAndClearsRejected(t *testing.T) {
+	t.Parallel()
 	env := setupKitUpdaterTestEnv(t, "0.2.0")
 	target := CurrentKitTarget()
 	rt := buildRunnableV2RuntimeArchive(t, "3.12.16-r20260325.1a2b3c4d", fakeKitPythonConfig{})
@@ -1446,6 +1454,7 @@ func TestKitUpdaterManualForceRetryRecoversAndClearsRejected(t *testing.T) {
 }
 
 func TestKitUpdaterDismissAndCheckClearStaleAutoUpdateMetadata(t *testing.T) {
+	t.Parallel()
 	env := setupKitUpdaterTestEnv(t, "0.2.0")
 	target := CurrentKitTarget()
 	rt := buildRunnableV2RuntimeArchive(t, "3.12.16-r20260325.1a2b3c4d", fakeKitPythonConfig{})
@@ -1525,6 +1534,7 @@ func TestKitUpdaterDismissAndCheckClearStaleAutoUpdateMetadata(t *testing.T) {
 }
 
 func TestClipUTF8AndInvalidAutoUpdateEnvWarning(t *testing.T) {
+	t.Parallel()
 	// 450 3-byte runes (1350 bytes) clipped to 400 runes must stay valid UTF-8.
 	multibyte := strings.Repeat("\u3042", 450)
 	clamped := clip(multibyte, 400)
@@ -1583,6 +1593,7 @@ func TestClipUTF8AndInvalidAutoUpdateEnvWarning(t *testing.T) {
 }
 
 func TestKitUpdaterNotifySeqDropsOutOfOrderSnapshots(t *testing.T) {
+	t.Parallel()
 	env := setupKitUpdaterTestEnv(t, "0.2.0")
 	updater := NewKitUpdater(KitUpdaterOptions{
 		ToolHandle:       env.handle,
@@ -1610,6 +1621,7 @@ func TestKitUpdaterNotifySeqDropsOutOfOrderSnapshots(t *testing.T) {
 }
 
 func TestKitUpdaterShutdownCancelNeverBlacklistsHealthyRelease(t *testing.T) {
+	t.Parallel()
 	t.Run("errorCodeFor unwraps liveVerifyAbortError", func(t *testing.T) {
 		wrapped := fmt.Errorf("kit activation aborted: %w", &liveVerifyAbortError{
 			code: "library_stopping",

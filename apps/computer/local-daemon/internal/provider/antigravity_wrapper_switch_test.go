@@ -42,6 +42,7 @@ func testAntigravityEmailLessOAuthPayload(t *testing.T, subject, accessToken, re
 }
 
 func TestMonitorRuntimeDiagnosticsDetectsWrapperSwitchToEmailLessAccountWithUnchangedHost(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -151,6 +152,7 @@ func TestMonitorRuntimeDiagnosticsDetectsWrapperSwitchToEmailLessAccountWithUnch
 }
 
 func TestMonitorRuntimeDiagnosticsPreservesConfirmedAdoptedAccountAndInvalidatesNewOrRevertedAccount(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -339,6 +341,7 @@ func TestMonitorRuntimeDiagnosticsPreservesConfirmedAdoptedAccountAndInvalidates
 }
 
 func TestExecutorWrapperSwitchToEmailLessAccountIsolatesCooldownsAndPreservesEmptyEmail(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 16, 2, 0, 0, 0, time.UTC)
 	clock := func() time.Time { return now }
 
@@ -997,6 +1000,7 @@ func TestExecutorWrapperSwitchToEmailLessAccountIsolatesCooldownsAndPreservesEmp
 }
 
 func TestAntigravityInternalIdentityFieldsNeverSerializeToWireJSON(t *testing.T) {
+	t.Parallel()
 	const localHash = "deadbeefcafebabe0123456789abcdef0123456789abcdef0123456789abcdef"
 	diag := RuntimeDiagnostic{
 		Type:                        "antigravity",

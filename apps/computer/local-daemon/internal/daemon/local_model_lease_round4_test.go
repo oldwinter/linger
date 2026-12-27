@@ -171,6 +171,7 @@ func (g *guardedRestartingLocalModels) PiModelContextWindow(string) int         
 func (g *guardedRestartingLocalModels) PiModelEffectiveContextWindow(string) int { return 0 }
 
 func TestModelInvokeEmptyModelWaitsForRestartingAndNeverInvokesUnleased(t *testing.T) {
+	t.Parallel()
 	invoker := newFakeModelInvoker()
 	d, stream := modelInvokeFixture(t, invoker)
 	lib := newGuardedRestartingLocalModels(localRunModel)
@@ -229,6 +230,7 @@ func TestModelInvokeEmptyModelWaitsForRestartingAndNeverInvokesUnleased(t *testi
 }
 
 func TestSessionCompactRetriesAfterPostEnsureUnloadReservationAndNeverCompactsUnleased(t *testing.T) {
+	t.Parallel()
 	t.Run("retries until real active lease is acquired after post-ensure reservation", func(t *testing.T) {
 		session := newFakeParkedSession(native.CompactResult{Outcome: "compacted"})
 		session.modelID = localRunModel

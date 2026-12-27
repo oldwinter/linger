@@ -9,6 +9,7 @@ import (
 )
 
 func TestParseLinuxTrackedEnvPreservesTagsAndReportsEnvReadFailed(t *testing.T) {
+	t.Parallel()
 	if env, ok, conflict := parseLinuxTrackedEnv([]byte("LINGERX_MANAGED=1\x00LINGERX_OP_ID=op-1\x00")); !ok || conflict || env[rmproc.EnvOperationID] != "op-1" {
 		t.Fatalf("valid parse = (%v, %v, %v), want ok=true conflict=false", env, ok, conflict)
 	}

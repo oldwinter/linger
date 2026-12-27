@@ -2719,7 +2719,11 @@ export class LiveVoiceWorker {
                 "Voice live tasks were not read",
               );
             }
-            if (this.tasksHinted) wait = tasksHintSettleMs;
+            const hintSettle = Math.min(
+              tasksHintSettleMs,
+              this.options.tasksPollMs ?? tasksPollMs,
+            );
+            if (this.tasksHinted) wait = hintSettle;
             await new Promise<void>((resolve) => {
               const signal = this.stopping.signal;
               const done = () => {
@@ -2732,7 +2736,7 @@ export class LiveVoiceWorker {
               // A hint ends the wait after a moment, so a burst reads once.
               this.tasksWake = () => {
                 clearTimeout(timer);
-                setTimeout(done, tasksHintSettleMs);
+                setTimeout(done, hintSettle);
                 this.tasksWake = () => undefined;
               };
               signal.addEventListener("abort", done, { once: true });

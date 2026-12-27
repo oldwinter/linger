@@ -16,6 +16,7 @@ import (
 // line is killed/reaped by Unload; releasing its gate afterwards cannot
 // resurrect the model or rearm recovery.
 func TestCrashAutoRestartLegacyLoadKilledByUnload(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	fake.write("status.json", status(model(testModel, "loaded")))
 	fake.script("unload", fakeScript{
@@ -74,6 +75,7 @@ func TestCrashAutoRestartLegacyLoadKilledByUnload(t *testing.T) {
 // P1-1 (legacy Close): Close kills the automatic child and returns without
 // waiting for the blocked gate.
 func TestCrashAutoRestartLegacyLoadKilledByClose(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	fake.write("status.json", status(model(testModel, "loaded")))
 	fake.script("unload", fakeScript{
@@ -131,6 +133,7 @@ func TestCrashAutoRestartLegacyLoadKilledByClose(t *testing.T) {
 // P1-1 (backend): a backend load completing after cancellation (teardown)
 // is reconciled by a corrective unload and cannot undo the unload.
 func TestCrashAutoRestartBackendCompletionAfterUnloadReconciled(t *testing.T) {
+	t.Parallel()
 	clock := newTestClock(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC))
 	timers := newFakeCrashTimerFactory()
 	backend := newFakeCrashBackend(backendModelRow(testModel, "loaded", "", ""))
@@ -189,6 +192,7 @@ func TestCrashAutoRestartBackendCompletionAfterUnloadReconciled(t *testing.T) {
 
 // P1-4: a veto arriving during backoff cancels the pending timer.
 func TestCrashAutoRestartLaterVetoDuringBackoffCancelsTimer(t *testing.T) {
+	t.Parallel()
 	setupPending := func(t *testing.T) (*Library, *fakeCrashBackend, *fakeCrashTimerFactory, *fakeCrashTimer, *testClock) {
 		t.Helper()
 		clock := newTestClock(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC))
@@ -250,6 +254,7 @@ func TestCrashAutoRestartLaterVetoDuringBackoffCancelsTimer(t *testing.T) {
 // P1-4: a legacy terminal OUT_OF_MEMORY error after progress (followed by
 // an idle snapshot) aborts retries instead of launching a second load.
 func TestCrashAutoRestartLegacyTerminalOOMThroughIdleAborts(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	fake.write("status.json", status(model(testModel, "loaded")))
 	fake.script("unload", fakeScript{
@@ -291,6 +296,7 @@ func TestCrashAutoRestartLegacyTerminalOOMThroughIdleAborts(t *testing.T) {
 // P1-4: a structured shortfall refusal on the legacy load itself aborts
 // immediately (shortfall carried through the refusal).
 func TestCrashAutoRestartLegacyShortfallRefusalAborts(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	fake.write("status.json", status(model(testModel, "loaded")))
 	fake.script("unload", fakeScript{

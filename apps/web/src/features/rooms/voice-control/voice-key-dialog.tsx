@@ -23,6 +23,7 @@ import type {
   TeamHubVoiceProviderKeyStatus,
 } from "@/features/teamhub/teamhub-types";
 import {
+  getVoiceModelDownloadPollMs,
   requestedVoiceModelSnapshot,
   type RequestedVoiceModelSnapshot,
   useVoiceModelActionState,
@@ -559,7 +560,9 @@ function LocalQuickSetupPanel({
     enabled: Boolean(computerId),
     refetchInterval: (query) =>
       speechActionState.pollInterval(query.state.data) ||
-      (enablingSpeechId ? QUICK_DOWNLOAD_POLL_MS : false),
+      (enablingSpeechId
+        ? getVoiceModelDownloadPollMs(QUICK_DOWNLOAD_POLL_MS)
+        : false),
   });
 
   const ttsQuery = useQuery({
@@ -567,7 +570,9 @@ function LocalQuickSetupPanel({
     enabled: wantsLive && Boolean(computerId),
     refetchInterval: (query) =>
       ttsActionState.pollInterval(query.state.data) ||
-      (enablingTtsId ? QUICK_DOWNLOAD_POLL_MS : false),
+      (enablingTtsId
+        ? getVoiceModelDownloadPollMs(QUICK_DOWNLOAD_POLL_MS)
+        : false),
   });
 
   const { clearConfirmed: clearConfirmedSpeech } = speechActionState;

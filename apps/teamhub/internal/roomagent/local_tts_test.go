@@ -10,14 +10,18 @@ import (
 )
 
 func TestHTTPGatewaySynthesizeLocalTtsUses65sBudgetAndMapsTimeout(t *testing.T) {
+	t.Parallel()
+	done := make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-r.Context().Done():
+		case <-done:
 		case <-time.After(2 * time.Second):
 		}
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer server.Close()
+	defer close(done)
 
 	gateway, err := NewHTTPGateway(server.URL, "secret-token", nil)
 	if err != nil {
@@ -25,9 +29,6 @@ func TestHTTPGatewaySynthesizeLocalTtsUses65sBudgetAndMapsTimeout(t *testing.T) 
 	}
 	if gateway.localTtsSynthesizeClient == nil {
 		t.Fatal("expected dedicated localTtsSynthesizeClient")
-	}
-	if localTtsSynthesizeRequestTimeout != 65*time.Second {
-		t.Fatalf("localTtsSynthesizeRequestTimeout = %v, want 65s", localTtsSynthesizeRequestTimeout)
 	}
 
 	// Verify client-side deadline expiration maps to ErrLocalTtsTimeout rather

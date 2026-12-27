@@ -19,6 +19,7 @@ import (
 )
 
 func TestPrefixWarmupSelectionStateAndDedup(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	mPoly := model("poly-one", "loaded")
 	mPoly["engine"] = "polystrata"
@@ -42,7 +43,7 @@ func TestPrefixWarmupSelectionStateAndDedup(t *testing.T) {
 	record := &recorder{}
 	library := New(Options{
 		Tool:             &fake.tool,
-		Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "PYTHONHOME": "/elsewhere", "PATH": os.Getenv("PATH")},
+		Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PYTHONHOME": "/elsewhere", "PATH": os.Getenv("PATH")},
 		JobDirectory:     filepath.Join(t.TempDir(), "jobs"),
 		Publish:          record.publish,
 		RuntimeChanged:   record.runtimeChanged,
@@ -127,6 +128,7 @@ func TestPrefixWarmupSelectionStateAndDedup(t *testing.T) {
 }
 
 func TestPrefixWarmupRetriesUnreadyOnRefresh(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	mPoly := model("poly-one", "loaded")
 	mPoly["engine"] = "polystrata"
@@ -139,7 +141,7 @@ func TestPrefixWarmupRetriesUnreadyOnRefresh(t *testing.T) {
 	record := &recorder{}
 	library := New(Options{
 		Tool:             &fake.tool,
-		Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "PYTHONHOME": "/elsewhere", "PATH": os.Getenv("PATH")},
+		Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PYTHONHOME": "/elsewhere", "PATH": os.Getenv("PATH")},
 		JobDirectory:     filepath.Join(t.TempDir(), "jobs"),
 		Publish:          record.publish,
 		RuntimeChanged:   record.runtimeChanged,
@@ -174,6 +176,7 @@ func TestPrefixWarmupRetriesUnreadyOnRefresh(t *testing.T) {
 }
 
 func TestPrefixWarmupCancelsOnLifecycleEvents(t *testing.T) {
+	t.Parallel()
 	newLoadedLibrary := func(t *testing.T) (*fakeTool, *Library, <-chan struct{}, <-chan struct{}) {
 		t.Helper()
 		fake := newFakeTool(t)
@@ -187,7 +190,7 @@ func TestPrefixWarmupCancelsOnLifecycleEvents(t *testing.T) {
 		record := &recorder{}
 		library := New(Options{
 			Tool:             &fake.tool,
-			Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "PYTHONHOME": "/elsewhere", "PATH": os.Getenv("PATH")},
+			Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PYTHONHOME": "/elsewhere", "PATH": os.Getenv("PATH")},
 			JobDirectory:     filepath.Join(t.TempDir(), "jobs"),
 			Publish:          record.publish,
 			RuntimeChanged:   record.runtimeChanged,
@@ -274,6 +277,7 @@ func TestPrefixWarmupCancelsOnLifecycleEvents(t *testing.T) {
 }
 
 func TestPrefixWarmupDoesNotSpinAfterErrorUntilReload(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	mPoly := model("poly-err", "loaded")
 	mPoly["engine"] = "polystrata"
@@ -297,7 +301,7 @@ func TestPrefixWarmupDoesNotSpinAfterErrorUntilReload(t *testing.T) {
 	record := &recorder{}
 	library := New(Options{
 		Tool:             &fake.tool,
-		Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "PYTHONHOME": "/elsewhere", "PATH": os.Getenv("PATH")},
+		Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PYTHONHOME": "/elsewhere", "PATH": os.Getenv("PATH")},
 		JobDirectory:     filepath.Join(t.TempDir(), "jobs"),
 		Publish:          record.publish,
 		ProgressInterval: time.Second,
@@ -491,6 +495,7 @@ func TestPrefixWarmupTransientErrorRecoversAndMarksWarmed(t *testing.T) {
 }
 
 func TestPrefixWarmupUsesEffectivePostureContextTokens(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	mPoly := model("poly-posture", "loaded")
 	mPoly["engine"] = "polystrata"
@@ -507,7 +512,7 @@ func TestPrefixWarmupUsesEffectivePostureContextTokens(t *testing.T) {
 	record := &recorder{}
 	library := New(Options{
 		Tool:             &fake.tool,
-		Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "PYTHONHOME": "/elsewhere", "PATH": os.Getenv("PATH")},
+		Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PYTHONHOME": "/elsewhere", "PATH": os.Getenv("PATH")},
 		JobDirectory:     filepath.Join(t.TempDir(), "jobs"),
 		Publish:          record.publish,
 		ProgressInterval: time.Second,
@@ -530,6 +535,7 @@ func TestPrefixWarmupUsesEffectivePostureContextTokens(t *testing.T) {
 }
 
 func TestPrefixWarmupMacOSUnifiedDualEngine(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 
 	mPoly := model("inkling-2-mini-q4-poly:UD-Q4_K_XL", "loaded")
@@ -565,7 +571,7 @@ func TestPrefixWarmupMacOSUnifiedDualEngine(t *testing.T) {
 	record := &recorder{}
 	library := New(Options{
 		Tool:             &fake.tool,
-		Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "PYTHONHOME": "/elsewhere", "PATH": os.Getenv("PATH")},
+		Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PYTHONHOME": "/elsewhere", "PATH": os.Getenv("PATH")},
 		JobDirectory:     filepath.Join(t.TempDir(), "jobs"),
 		Publish:          record.publish,
 		ProgressInterval: time.Second,
@@ -596,6 +602,7 @@ func TestPrefixWarmupMacOSUnifiedDualEngine(t *testing.T) {
 }
 
 func TestKitWarmupTargetBeginIdleStep(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	mPoly := model("qwen4:Q4", "loaded")
 	mPoly["engine"] = "polystrata"
@@ -608,7 +615,7 @@ func TestKitWarmupTargetBeginIdleStep(t *testing.T) {
 	record := &recorder{}
 	library := New(Options{
 		Tool:             &fake.tool,
-		Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "PYTHONHOME": "/elsewhere", "PATH": os.Getenv("PATH")},
+		Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PYTHONHOME": "/elsewhere", "PATH": os.Getenv("PATH")},
 		JobDirectory:     filepath.Join(t.TempDir(), "jobs"),
 		Publish:          record.publish,
 		ProgressInterval: time.Second,
@@ -703,6 +710,7 @@ func TestKitWarmupTargetBeginIdleStep(t *testing.T) {
 }
 
 func TestRoomWarmupCredentialsAndReload(t *testing.T) {
+	t.Parallel()
 	useTestKit(t)
 	fake := newFakeTool(t)
 	library := New(Options{
@@ -741,6 +749,7 @@ func TestRoomWarmupCredentialsAndReload(t *testing.T) {
 }
 
 func TestLibraryRoomWarmupTarget(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	mPoly := model("poly-room", "loaded")
 	mPoly["engine"] = "polystrata"
@@ -753,7 +762,7 @@ func TestLibraryRoomWarmupTarget(t *testing.T) {
 	record := &recorder{}
 	library := New(Options{
 		Tool:             &fake.tool,
-		Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "PYTHONHOME": "/elsewhere", "PATH": os.Getenv("PATH")},
+		Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PYTHONHOME": "/elsewhere", "PATH": os.Getenv("PATH")},
 		JobDirectory:     filepath.Join(t.TempDir(), "jobs"),
 		Publish:          record.publish,
 		ProgressInterval: time.Second,
@@ -773,6 +782,7 @@ func TestLibraryRoomWarmupTarget(t *testing.T) {
 }
 
 func TestLibraryBeforeModelTeardownCalledBeforeUnloadAndClose(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	mPoly := model("poly-teardown", "loaded")
 	mPoly["engine"] = "polystrata"
@@ -788,7 +798,7 @@ func TestLibraryBeforeModelTeardownCalledBeforeUnloadAndClose(t *testing.T) {
 	record := &recorder{}
 	library = New(Options{
 		Tool:             &fake.tool,
-		Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "PYTHONHOME": "/elsewhere", "PATH": os.Getenv("PATH")},
+		Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PYTHONHOME": "/elsewhere", "PATH": os.Getenv("PATH")},
 		JobDirectory:     filepath.Join(t.TempDir(), "jobs"),
 		Publish:          record.publish,
 		RuntimeChanged:   record.runtimeChanged,
@@ -847,6 +857,7 @@ func reconcileTestWarmups(lib *Library, snapshot *wire.LocalModelsSnapshot, gen 
 }
 
 func TestPrefixWarmupInvalidationCallbacks(t *testing.T) {
+	t.Parallel()
 	t.Run("library reload, offline unload, cancel, and cancelAll notify after unlocking while Close preserves pins", func(t *testing.T) {
 		var mu sync.Mutex
 		var invalidated []string
@@ -1073,6 +1084,7 @@ func TestPrefixWarmupInvalidationCallbacks(t *testing.T) {
 }
 
 func TestPrefixWarmupSerializesSupersededGoroutines(t *testing.T) {
+	t.Parallel()
 	const (
 		modelA = "qwen4-24k"
 		piA    = "localmodels-lib-qwen4/Qwen4-24K"
@@ -1202,6 +1214,7 @@ func TestPrefixWarmupSerializesSupersededGoroutines(t *testing.T) {
 }
 
 func TestPrefixWarmupCancelFailsClosedBeforeFirstRefresh(t *testing.T) {
+	t.Parallel()
 	var mu sync.Mutex
 	var invalidated []string
 	lib := New(Options{

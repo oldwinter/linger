@@ -532,14 +532,36 @@ function Editor({ card, rooms }: { card: Card; rooms: Rooms }) {
   );
 }
 
+let tearOffPreviewDelayMsForTest: number | null = null;
+
+export function setTearOffPreviewDelayMsForTest(ms: number | null): void {
+  tearOffPreviewDelayMsForTest = ms;
+}
+
+if (import.meta.env.MODE === "test") {
+  const key = Symbol.for("linger.test.resetRegistry");
+  const g = globalThis as Record<symbol, Set<() => void> | undefined>;
+  (g[key] ??= new Set()).add(() => {
+    tearOffPreviewDelayMsForTest = null;
+  });
+}
+
 function Preview({ card, draft }: { card: Card; draft?: Briefing }) {
   const t = useT();
   const { client } = useTeamHubRuntime();
-  const [ready, setReady] = useState(false);
+  const previewDelayMs =
+    import.meta.env.MODE === "test" && tearOffPreviewDelayMsForTest !== null
+      ? tearOffPreviewDelayMsForTest
+      : 250;
+  const [ready, setReady] = useState(previewDelayMs === 0);
   useEffect(() => {
-    const timer = window.setTimeout(() => setReady(true), 250);
+    if (previewDelayMs === 0) {
+      setReady(true);
+      return;
+    }
+    const timer = window.setTimeout(() => setReady(true), previewDelayMs);
     return () => window.clearTimeout(timer);
-  }, []);
+  }, [previewDelayMs]);
   const query = useQuery({
     queryKey: [
       "pinned-briefing",

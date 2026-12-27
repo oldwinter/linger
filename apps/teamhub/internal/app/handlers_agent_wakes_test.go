@@ -27,6 +27,7 @@ func (recorder *serviceWakeRecorder) Flush() {
 }
 
 func TestStreamAgentWakes(t *testing.T) {
+	t.Parallel()
 	broker := realtime.NewBroker(4)
 	app := &App{
 		broker:      broker,

@@ -13,6 +13,7 @@ import (
 )
 
 func TestRestoreOnStartupMigratesLegacyLocalRuntimeModelAfterReconcileOnStartup(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	modelsDir := filepath.Join(fake.state, "library", "models")
 	if err := os.MkdirAll(modelsDir, 0o700); err != nil {
@@ -77,7 +78,7 @@ func TestRestoreOnStartupMigratesLegacyLocalRuntimeModelAfterReconcileOnStartup(
 		StateDirectory: fake.state,
 		Tool:           &fake.tool,
 		Library:        lib,
-		Environment:    map[string]string{"LOCALMODELS_FAKE_TOOL": "1"},
+		Environment:    map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0"},
 		JobDirectory:   filepath.Join(t.TempDir(), "jobs"),
 		OnApplied: func(context.Context) map[string][]RuntimeModelOption {
 			return map[string][]RuntimeModelOption{
@@ -118,6 +119,7 @@ func TestRestoreOnStartupMigratesLegacyLocalRuntimeModelAfterReconcileOnStartup(
 }
 
 func TestRestoreKeepsOwnerSourceSwitch(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	lib := newLibrary(t, fake, &recorder{}, time.Second)
 	ms := NewModelSource(ModelSourceOptions{StateDirectory: fake.state})

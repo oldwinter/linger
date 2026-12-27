@@ -93,6 +93,7 @@ func pairCompanionRuntime(t *testing.T) (*Runtime, *testutil.FakeServer) {
 }
 
 func TestWorkspaceActionsCompanionServer(t *testing.T) {
+	t.Parallel()
 	rt, _ := pairCompanionRuntime(t)
 
 	// 1. workspace.list
@@ -246,6 +247,7 @@ func TestWorkspaceActionsCompanionServer(t *testing.T) {
 }
 
 func TestWorkspaceActionsUnavailableOnDirectTeamHubAndDisconnected(t *testing.T) {
+	t.Parallel()
 	// Disconnected runtime -> NOT_CONNECTED
 	disconnected := startWorkspaceTestRuntime(t)
 	for _, tc := range []struct {
@@ -299,6 +301,7 @@ func TestWorkspaceActionsUnavailableOnDirectTeamHubAndDisconnected(t *testing.T)
 }
 
 func TestWorkspaceActionsDemoModeAndConcurrency(t *testing.T) {
+	t.Parallel()
 	rt := startWorkspaceTestRuntime(t)
 	resp, _, err := dispatchWorkspaceRaw(t, rt, "demo.enable", nil)
 	if err != nil || !resp.OK {
@@ -477,6 +480,7 @@ func TestWorkspaceActionsDemoModeAndConcurrency(t *testing.T) {
 }
 
 func TestClassifyWorkspaceAPIError(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name      string
 		err       error

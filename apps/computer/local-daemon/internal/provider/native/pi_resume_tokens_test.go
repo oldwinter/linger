@@ -9,6 +9,7 @@ import (
 )
 
 func TestPiTextTokens(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		text string
 		want int
@@ -38,6 +39,7 @@ func piResumeFixture(t *testing.T) (RunSpec, string, string) {
 }
 
 func TestPiResumeTokensActiveBranchAndCompaction(t *testing.T) {
+	t.Parallel()
 	spec, file, header := piResumeFixture(t)
 	spec.SystemPrompt = strings.Repeat("s", 4*(6144-10))
 	// The active compaction keeps m1. Ignore the earlier summary and the
@@ -65,6 +67,7 @@ func TestPiResumeTokensActiveBranchAndCompaction(t *testing.T) {
 }
 
 func TestPiResumeTokensEffectiveSystemPrompt(t *testing.T) {
+	t.Parallel()
 	spec, file, header := piResumeFixture(t)
 	base, developer := "base", "developer"
 	spec.BaseInstructions, spec.DeveloperInstructions = &base, &developer
@@ -99,6 +102,7 @@ func TestPiResumeTokensEffectiveSystemPrompt(t *testing.T) {
 }
 
 func TestPiResumeTokensImages(t *testing.T) {
+	t.Parallel()
 	spec, file, header := piResumeFixture(t)
 	lines := `{"type":"message","id":"a","message":{"role":"user","content":[{"type":"image"},{"type":"image"}]}}
 {"type":"message","id":"b","parentId":"a","message":{"role":"assistant","content":[{"type":"image"},{"type":"image"}]}}
@@ -112,6 +116,7 @@ func TestPiResumeTokensImages(t *testing.T) {
 }
 
 func TestPiResumeTokensLargeFinalLineWithoutNewline(t *testing.T) {
+	t.Parallel()
 	spec, file, header := piResumeFixture(t)
 	const size = 17 << 19 // 8.5 MiB
 	line := `{"type":"message","id":"a","message":{"role":"toolResult","content":"` + strings.Repeat("x", size) + `"}}`
@@ -124,6 +129,7 @@ func TestPiResumeTokensLargeFinalLineWithoutNewline(t *testing.T) {
 }
 
 func TestPiResumeTokensCompactionKeepsEditedTurns(t *testing.T) {
+	t.Parallel()
 	spec, file, header := piResumeFixture(t)
 	lines := `{"type":"message","id":"old","message":{"role":"user","content":"already summarized"}}
 {"type":"message","id":"keep","parentId":"old","message":{"role":"user","content":"kept"}}
@@ -144,6 +150,7 @@ func TestPiResumeTokensCompactionKeepsEditedTurns(t *testing.T) {
 }
 
 func TestPiResumeTokensUncompactedHistory(t *testing.T) {
+	t.Parallel()
 	spec, file, header := piResumeFixture(t)
 	lines := `{"type":"message","id":"a","parentId":null,"message":{"role":"user","content":"12345"}}
 {"type":"message","id":"b","parentId":"a","message":{"role":"assistant","content":[{"type":"thinking","thinking":"abcd"},{"type":"toolCall","name":"read","arguments":{}}]}}
@@ -160,6 +167,7 @@ func TestPiResumeTokensUncompactedHistory(t *testing.T) {
 }
 
 func TestPiResumeTokensUnverifiedTranscript(t *testing.T) {
+	t.Parallel()
 	spec, file, header := piResumeFixture(t)
 	spec.SystemPrompt = strings.Repeat("s", 30000)
 	assertInvalid := func(t *testing.T) {

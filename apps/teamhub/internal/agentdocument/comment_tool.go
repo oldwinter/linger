@@ -265,17 +265,20 @@ func (s *CommentTool) authorize(
 	if err != nil {
 		return agentauth.Authorization{}, document.Thread{}, err
 	}
+	scopedDocID, scoped, scopeErr := agentauth.DocumentScope(authorization)
 	if authorization.Principal == nil || authorization.AgentID == "" ||
 		authorization.AgentActorID == "" || authorization.TenantID == "" ||
-		authorization.Target.Kind != "document" || authorization.DocumentID == "" {
+		scopeErr != nil || !scoped || scopedDocID == "" {
 		return agentauth.Authorization{}, document.Thread{}, ErrCommentToolForbidden
 	}
+	authorization.DocumentID = scopedDocID
 
 	thread, err := s.comments.GetThreadForAgent(ctx, authorization.AgentID, threadID)
 	if err != nil {
 		return agentauth.Authorization{}, document.Thread{}, err
 	}
-	if thread.ID != threadID || thread.DocumentID != authorization.DocumentID ||
+	if thread.ID != threadID || thread.DocumentID != scopedDocID ||
+		!agentauth.AllowsDocumentTarget(authorization, thread.DocumentID) ||
 		thread.AnchorStatus != "attached" || thread.Resolved {
 		return agentauth.Authorization{}, document.Thread{}, ErrCommentToolForbidden
 	}

@@ -34,7 +34,12 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
+	systel "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/telemetry"
 )
+
+func mainTestNormalHostMemory() systel.HostMemorySnapshot {
+	return systel.HostMemorySnapshot{HasPressure: true, NativePressure: true, Pressure: "normal"}
+}
 
 // Extend the transient protocol failure regression through the real discovery
 // and registration projection used by the daemon, including auth failures.
@@ -1327,6 +1332,7 @@ done
 			Ledger:             daemon.NewMemoryLedger(),
 			Registrations:      registration.NewMemoryStore(),
 			Assignments:        assignment.NewMemoryStore(),
+			SampleHostMemory:   mainTestNormalHostMemory,
 			Executor: provider.Executor{
 				NewBackend: func(string, native.Profile) (native.Runtime, error) { return backend, nil },
 			},
@@ -1594,6 +1600,7 @@ done
 		Ledger:             daemon.NewMemoryLedger(),
 		Registrations:      registration.NewMemoryStore(),
 		Assignments:        assignment.NewMemoryStore(),
+		SampleHostMemory:   mainTestNormalHostMemory,
 		Executor: provider.Executor{
 			NewBackend: func(string, native.Profile) (native.Runtime, error) {
 				return mainTestCountingPrepareBackend{starts: &freshPrepareStarts}, nil
@@ -1905,6 +1912,7 @@ done
 			Ledger:             daemon.NewMemoryLedger(),
 			Registrations:      registration.NewMemoryStore(),
 			Assignments:        assignment.NewMemoryStore(),
+			SampleHostMemory:   mainTestNormalHostMemory,
 			Executor: provider.Executor{
 				NewBackend: func(string, native.Profile) (native.Runtime, error) { return blockingBackend, nil },
 			},
@@ -2394,6 +2402,7 @@ func TestApplyRuntimeDiscoverySkipsGatewayPublishWhenOnlyExecutionPathOrCheckedA
 		Ledger:              daemon.NewMemoryLedger(),
 		Registrations:       registration.NewMemoryStore(),
 		Assignments:         assignment.NewMemoryStore(),
+		SampleHostMemory:    mainTestNormalHostMemory,
 		Runtimes:            initialRuntimes,
 		RuntimeDiagnostics:  initialDiagnosticsJSON,
 		RuntimeObservations: runtimeObservations(computer, provider.GatewayDiagnostics(initialResult.Diagnostics), 10),
@@ -2565,6 +2574,7 @@ func TestApplyRuntimeDiscoveryCommitsOnlyAfterGatewayPublishSucceeds(t *testing.
 		Ledger:              daemon.NewMemoryLedger(),
 		Registrations:       registration.NewMemoryStore(),
 		Assignments:         assignment.NewMemoryStore(),
+		SampleHostMemory:    mainTestNormalHostMemory,
 		Runtimes:            initialRuntimes,
 		RuntimeDiagnostics:  initialDiagnosticsJSON,
 		RuntimeObservations: runtimeObservations(computer, provider.GatewayDiagnostics(initialResult.Diagnostics), 10),

@@ -189,6 +189,7 @@ func prepareDaemonFixture(t *testing.T, backend *prepareBackend, withoutSockets 
 }
 
 func TestOperationPrepareReusesExactMCPBindingWithoutStartingTurn(t *testing.T) {
+	t.Parallel()
 	backend := &prepareBackend{}
 	d, stream, prepare := prepareDaemonFixture(t, backend)
 	if err := d.handleOperationPrepare(context.Background(), stream, prepare); err != nil {
@@ -232,6 +233,7 @@ func TestOperationPrepareReusesExactMCPBindingWithoutStartingTurn(t *testing.T) 
 }
 
 func TestOperationPrepareDuplicateIsIdempotent(t *testing.T) {
+	t.Parallel()
 	backend := &prepareBackend{}
 	d, stream, prepare := prepareDaemonFixture(t, backend)
 	if err := d.handleOperationPrepare(context.Background(), stream, prepare); err != nil {
@@ -250,6 +252,7 @@ func TestOperationPrepareDuplicateIsIdempotent(t *testing.T) {
 }
 
 func TestOperationPrepareMismatchFallsBackToFreshBinding(t *testing.T) {
+	t.Parallel()
 	mutations := map[string]func(*protocol.Command){
 		"tenant":             func(command *protocol.Command) { command.TenantID = "tenant-2" },
 		"agent":              func(command *protocol.Command) { command.AgentID = "agent-2" },
@@ -293,6 +296,7 @@ func TestOperationPrepareMismatchFallsBackToFreshBinding(t *testing.T) {
 }
 
 func TestOperationPrepareFailureDoesNotBlockStartFallback(t *testing.T) {
+	t.Parallel()
 	backend := &prepareBackend{prepareErr: errors.New("reload unavailable")}
 	d, stream, prepare := prepareDaemonFixture(t, backend)
 	if err := d.handleOperationPrepare(context.Background(), stream, prepare); err != nil {
@@ -309,6 +313,7 @@ func TestOperationPrepareFailureDoesNotBlockStartFallback(t *testing.T) {
 }
 
 func TestOperationStartDoesNotReuseNarrowedToolAuthority(t *testing.T) {
+	t.Parallel()
 	backend := &prepareBackend{}
 	d, stream, prepare := prepareDaemonFixture(t, backend)
 	if err := d.handleOperationPrepare(t.Context(), stream, prepare); err != nil {
@@ -341,6 +346,7 @@ func TestOperationStartDoesNotReuseNarrowedToolAuthority(t *testing.T) {
 }
 
 func TestOperationStartJoinsInFlightPrepareAndReusesRuntime(t *testing.T) {
+	t.Parallel()
 	release := make(chan struct{})
 	backend := &prepareBackend{
 		prepareStarted: make(chan struct{}),
@@ -394,6 +400,7 @@ func TestOperationStartJoinsInFlightPrepareAndReusesRuntime(t *testing.T) {
 }
 
 func TestOperationPreparedProxyLivesUntilAdoptedOperationCancels(t *testing.T) {
+	t.Parallel()
 	var upstreamCalls atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		upstreamCalls.Add(1)
@@ -477,7 +484,7 @@ func TestOperationPrepareUnadoptedNativeFenceExpires(t *testing.T) {
 func testUnadoptedPreparationExpires(t *testing.T, backend *prepareBackend) {
 	t.Helper()
 	// The ready but unadopted preparation reaches its speculative deadline.
-	shortenForTest(t, &operationMCPPrepareTimeout, time.Second)
+	shortenForTest(t, &operationMCPPrepareTimeout, 80*time.Millisecond)
 	d, stream, command := prepareDaemonFixture(t, backend)
 	if err := d.handleOperationPrepare(t.Context(), stream, command); err != nil {
 		t.Fatal(err)
@@ -507,7 +514,7 @@ func testUnadoptedPreparationExpires(t *testing.T, backend *prepareBackend) {
 
 func TestOperationStartOwnsPrepareBeyondSpeculativeDeadline(t *testing.T) {
 	// The speculative deadline passes after start adopts the preparation.
-	shortenForTest(t, &operationMCPPrepareTimeout, 500*time.Millisecond)
+	shortenForTest(t, &operationMCPPrepareTimeout, 120*time.Millisecond)
 	release := make(chan struct{})
 	backend := &prepareBackend{prepareStarted: make(chan struct{}), blockPrepare: true, prepareRelease: release}
 	d, stream, prepare := prepareDaemonFixture(t, backend)
@@ -518,7 +525,7 @@ func TestOperationStartOwnsPrepareBeyondSpeculativeDeadline(t *testing.T) {
 	if err := d.handleOperationStart(t.Context(), stream, startFromPrepare(prepare)); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(operationMCPPrepareTimeout + 100*time.Millisecond)
+	time.Sleep(operationMCPPrepareTimeout + 40*time.Millisecond)
 	beforeReady := len(backend.snapshot())
 	close(release)
 	d.WaitForOperations()
@@ -535,6 +542,7 @@ func TestOperationStartOwnsPrepareBeyondSpeculativeDeadline(t *testing.T) {
 }
 
 func TestOperationPrepareAdoptionAndExpiryRace(t *testing.T) {
+	t.Parallel()
 	for attempt := 0; attempt < 20; attempt++ {
 		release := make(chan struct{})
 		backend := &prepareBackend{prepareStarted: make(chan struct{}), blockPrepare: true, prepareRelease: release}
@@ -578,6 +586,7 @@ func TestOperationPrepareAdoptionAndExpiryRace(t *testing.T) {
 }
 
 func TestOperationPrepareExpiryReleasesDaemonOccupancyAfterNativeFence(t *testing.T) {
+	t.Parallel()
 	backend := &prepareBackend{prepareStarted: make(chan struct{}), blockPrepare: true,
 		prepareResult: &native.Outcome{Status: "failed", Error: "child still running", ExitUnconfirmed: true}}
 	d, stream, prepare := prepareDaemonFixture(t, backend)
@@ -599,6 +608,7 @@ func TestOperationPrepareExpiryReleasesDaemonOccupancyAfterNativeFence(t *testin
 }
 
 func TestOperationStartPendingPrepareCanBeCancelled(t *testing.T) {
+	t.Parallel()
 	backend := &prepareBackend{prepareStarted: make(chan struct{}), blockPrepare: true}
 	d, stream, prepare := prepareDaemonFixture(t, backend)
 	if err := d.handleOperationPrepare(t.Context(), stream, prepare); err != nil {
@@ -624,6 +634,7 @@ func TestOperationStartPendingPrepareCanBeCancelled(t *testing.T) {
 }
 
 func TestOperationStartRejectsUnconfirmedPrepareCleanup(t *testing.T) {
+	t.Parallel()
 	backend := &prepareBackend{prepareResult: &native.Outcome{Status: "failed", Error: "child still running", ExitUnconfirmed: true}}
 	d, stream, prepare := prepareDaemonFixture(t, backend)
 	if err := d.handleOperationPrepare(t.Context(), stream, prepare); err != nil {
@@ -650,6 +661,7 @@ func TestOperationStartRejectsUnconfirmedPrepareCleanup(t *testing.T) {
 }
 
 func TestOperationStartRevalidatesAssignmentAfterPrepareWait(t *testing.T) {
+	t.Parallel()
 	for _, change := range []string{"none", "revision", "runner_id", "missing", "removed"} {
 		t.Run(change, func(t *testing.T) {
 			release := make(chan struct{})
@@ -704,7 +716,7 @@ func TestOperationStartRevalidatesAssignmentAfterPrepareWait(t *testing.T) {
 
 func TestOperationStartFallsBackOnlyAfterPrepareDeadlineAndCleanup(t *testing.T) {
 	// The unadopted preparation reaches its speculative deadline.
-	shortenForTest(t, &operationMCPPrepareTimeout, 500*time.Millisecond)
+	shortenForTest(t, &operationMCPPrepareTimeout, 150*time.Millisecond)
 	backend := &prepareBackend{prepareStarted: make(chan struct{}), blockPrepare: true}
 	d, stream, prepare := prepareDaemonFixture(t, backend)
 	startedAt := time.Now()
@@ -723,7 +735,7 @@ func TestOperationStartFallsBackOnlyAfterPrepareDeadlineAndCleanup(t *testing.T)
 	}
 	d.WaitForOperations()
 	elapsed := time.Since(startedAt)
-	if elapsed < operationMCPPrepareTimeout-100*time.Millisecond || elapsed > operationMCPPrepareTimeout+time.Second {
+	if elapsed < operationMCPPrepareTimeout-40*time.Millisecond || elapsed > operationMCPPrepareTimeout+time.Second {
 		t.Fatalf("operation.start fallback wait=%s, want prepare deadline before fallback", elapsed)
 	}
 	d.WaitForOperations()
@@ -738,8 +750,8 @@ func TestOperationStartFallsBackOnlyAfterPrepareDeadlineAndCleanup(t *testing.T)
 
 func TestPreparedOperationCleanupTimeoutDoesNotAuthorizeFallback(t *testing.T) {
 	// Both the speculative prepare deadline and the cleanup limit expire.
-	shortenForTest(t, &operationMCPPrepareTimeout, 500*time.Millisecond)
-	shortenForTest(t, &operationMCPCleanupLimit, 300*time.Millisecond)
+	shortenForTest(t, &operationMCPPrepareTimeout, 150*time.Millisecond)
+	shortenForTest(t, &operationMCPCleanupLimit, 100*time.Millisecond)
 	release := make(chan struct{})
 	backend := &prepareBackend{
 		prepareStarted: make(chan struct{}),
@@ -767,7 +779,7 @@ func TestPreparedOperationCleanupTimeoutDoesNotAuthorizeFallback(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	elapsed := time.Since(startedAt)
-	if elapsed < operationMCPPrepareTimeout+operationMCPCleanupLimit-100*time.Millisecond || elapsed > operationMCPPrepareTimeout+operationMCPCleanupLimit+time.Second {
+	if elapsed < operationMCPPrepareTimeout+operationMCPCleanupLimit-40*time.Millisecond || elapsed > operationMCPPrepareTimeout+operationMCPCleanupLimit+time.Second {
 		t.Fatalf("operation.start cleanup wait=%s, want separate prepare and cleanup budgets", elapsed)
 	}
 	options := backend.snapshot()
@@ -794,6 +806,7 @@ func TestPreparedOperationCleanupTimeoutDoesNotAuthorizeFallback(t *testing.T) {
 }
 
 func TestOperationStartReplayDoesNotInitializeOrStartAgain(t *testing.T) {
+	t.Parallel()
 	backend := &prepareBackend{}
 	d, stream, prepare := prepareDaemonFixture(t, backend)
 	if err := d.handleOperationPrepare(context.Background(), stream, prepare); err != nil {
@@ -813,6 +826,7 @@ func TestOperationStartReplayDoesNotInitializeOrStartAgain(t *testing.T) {
 }
 
 func TestOperationPrepareCancellationDiscardsUnadmittedAuthority(t *testing.T) {
+	t.Parallel()
 	backend := &prepareBackend{prepareStarted: make(chan struct{}), blockPrepare: true}
 	d, stream, prepare := prepareDaemonFixture(t, backend)
 	if err := d.handleOperationPrepare(context.Background(), stream, prepare); err != nil {
@@ -906,6 +920,7 @@ func TestOperationPrepareCancelSuppressesReceiptBeforeCancelling(t *testing.T) {
 }
 
 func TestOperationPrepareReservesItsContextUntilStartOrCancel(t *testing.T) {
+	t.Parallel()
 	backend := &prepareBackend{prepareStarted: make(chan struct{}), blockPrepare: true}
 	d, stream, prepare := prepareDaemonFixture(t, backend)
 	if err := d.handleOperationPrepare(context.Background(), stream, prepare); err != nil {
@@ -934,6 +949,7 @@ func TestOperationPrepareReservesItsContextUntilStartOrCancel(t *testing.T) {
 }
 
 func TestOperationPrepareBlocksACompetingStartInItsContext(t *testing.T) {
+	t.Parallel()
 	backend := &prepareBackend{prepareStarted: make(chan struct{}), blockPrepare: true}
 	d, stream, prepare := prepareDaemonFixture(t, backend)
 	if err := d.handleOperationPrepare(context.Background(), stream, prepare); err != nil {
@@ -967,6 +983,7 @@ func TestOperationPrepareBlocksACompetingStartInItsContext(t *testing.T) {
 }
 
 func TestOperationPrepareIsDiscardedWhenGatewayConnectionEnds(t *testing.T) {
+	t.Parallel()
 	backend := &prepareBackend{}
 	d, _, prepare := prepareDaemonFixture(t, backend)
 	device, err := transport.GenerateIdentity()
@@ -1032,6 +1049,7 @@ func TestOperationPrepareIsDiscardedWhenGatewayConnectionEnds(t *testing.T) {
 }
 
 func TestOperationPrepareRunsAfterGatewayWelcome(t *testing.T) {
+	t.Parallel()
 	backend := &prepareBackend{}
 	d, _, prepare := prepareDaemonFixture(t, backend)
 	device, err := transport.GenerateIdentity()
@@ -1071,6 +1089,7 @@ func TestOperationPrepareRunsAfterGatewayWelcome(t *testing.T) {
 }
 
 func TestOperationPrepareResumeMeasurementReceipts(t *testing.T) {
+	t.Parallel()
 	for _, outcome := range []string{"completed", "failed", "timeout"} {
 		t.Run(outcome, func(t *testing.T) {
 			resume := &native.NativeResumeMeasurement{DurationMs: 123, Result: "success"}
@@ -1130,6 +1149,7 @@ func TestOperationPrepareResumeMeasurementReceipts(t *testing.T) {
 }
 
 func TestOperationPrepareDeadlineRetainsResumeMeasurementWithoutExecute(t *testing.T) {
+	t.Parallel()
 	backend := &prepareBackend{blockPrepare: true, prepareStarted: make(chan struct{}), prepareResult: &native.Outcome{
 		Status: "failed", Error: "resume canceled", NativeResume: &native.NativeResumeMeasurement{DurationMs: 12, Result: "canceled"},
 	}}

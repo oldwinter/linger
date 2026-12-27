@@ -102,6 +102,7 @@ func coldCacheStartCommand(id string) protocol.Command {
 }
 
 func TestColdCacheRotationBeforePiAndFreshRetry(t *testing.T) {
+	t.Parallel()
 	for _, export := range []bool{true, false} {
 		t.Run(fmt.Sprintf("export=%t", export), func(t *testing.T) {
 			root, workspace := t.TempDir(), t.TempDir()
@@ -232,6 +233,7 @@ func coldCacheResumeFixture(t *testing.T) (*Daemon, *coldCacheLibrary, provider.
 }
 
 func TestColdCacheShortResumeCountsSystemPromptOnce(t *testing.T) {
+	t.Parallel()
 	d, _, spec, file := coldCacheResumeFixture(t)
 	base, developer := strings.Repeat("abc ", 1500), strings.Repeat("dev ", 1600)
 	spec.BaseInstructions, spec.DeveloperInstructions = &base, &developer
@@ -250,6 +252,7 @@ func TestColdCacheShortResumeCountsSystemPromptOnce(t *testing.T) {
 }
 
 func TestColdCacheResumeSkillIndex(t *testing.T) {
+	t.Parallel()
 	d, _, spec, _ := coldCacheResumeFixture(t)
 	spec.ContextWindow = 32768
 	spec.SystemPrompt = strings.Repeat("s", 4*(coldCacheRotatePromptTokens-2))
@@ -292,6 +295,7 @@ func TestColdCacheResumeSkillIndex(t *testing.T) {
 }
 
 func TestColdCacheResume64KLocalAndPinnedSkills(t *testing.T) {
+	t.Parallel()
 	t.Run("64K local model includes minimal skill index in estimate", func(t *testing.T) {
 		d, _, spec, _ := coldCacheResumeFixture(t)
 		spec.ContextWindow = 64 * 1024
@@ -432,6 +436,7 @@ func TestColdCacheResume64KLocalAndPinnedSkills(t *testing.T) {
 }
 
 func TestColdCacheResumeWithManySkills(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name        string
 		count       int
@@ -484,6 +489,7 @@ func TestColdCacheResumeWithManySkills(t *testing.T) {
 }
 
 func TestColdCacheResumeAfterYield(t *testing.T) {
+	t.Parallel()
 	d, lib, spec, _ := coldCacheResumeFixture(t)
 	spec.SystemPrompt = strings.Repeat("s", 4*coldCacheRotatePromptTokens)
 	if _, tokens := d.inspectPiSessionCache(t.Context(), spec); tokens <= coldCacheRotatePromptTokens {
@@ -521,6 +527,7 @@ func TestColdCacheUnavailableLookupPreservesResume(t *testing.T) {
 }
 
 func TestColdCacheSessionEligibility(t *testing.T) {
+	t.Parallel()
 	d, lib, spec, _ := coldCacheResumeFixture(t)
 	spec.SystemPrompt = strings.Repeat("s", 4*(coldCacheRotatePromptTokens-2))
 	for _, tc := range []struct{ kind, provider, model string }{
@@ -574,6 +581,7 @@ func TestColdCacheSessionEligibility(t *testing.T) {
 }
 
 func TestColdCacheMissingSessionKeepsNativeFailure(t *testing.T) {
+	t.Parallel()
 	lib := &coldCacheLibrary{instance: &localmodels.PiModelInstance{}}
 	lib.managedPiDir = t.TempDir()
 	backend := &coldCacheRuntime{startErr: native.ErrSessionNotFound}
@@ -601,6 +609,7 @@ func TestColdCacheMissingSessionKeepsNativeFailure(t *testing.T) {
 }
 
 func TestColdCacheRotationsBoundedAndConsumedOnce(t *testing.T) {
+	t.Parallel()
 	d := &Daemon{}
 	for i := 0; i <= maxColdCacheRotations; i++ {
 		d.recordColdCacheRotatedSession(fmt.Sprintf("session-%d", i))

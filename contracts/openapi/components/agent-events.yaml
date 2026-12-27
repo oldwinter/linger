@@ -1,0 +1,64 @@
+components:
+  schemas:
+    AgentEventStreamType:
+      type: string
+      description: Allowlisted event type emitted on the Agent NDJSON event stream.
+      enum:
+        - message.created
+        - run.updated
+        - confirmation.updated
+        - work_item.updated
+        - room.updated
+        - heartbeat
+      x-enum-varnames:
+        - AgentEventStreamTypeMessageCreated
+        - AgentEventStreamTypeRunUpdated
+        - AgentEventStreamTypeConfirmationUpdated
+        - AgentEventStreamTypeWorkItemUpdated
+        - AgentEventStreamTypeRoomUpdated
+        - AgentEventStreamTypeHeartbeat
+    AgentEventStreamItem:
+      type: object
+      additionalProperties: false
+      description: >-
+        One sanitized NDJSON event line emitted by GET /api/agent/v1/events/stream.
+        Only allowlisted metadata and redacted excerpts are projected.
+      required:
+        - seq
+        - type
+        - occurred_at
+      properties:
+        seq:
+          type: integer
+          minimum: 0
+          description: Monotonic stream event sequence (0 for heartbeat frames, >= 1 for events).
+        type:
+          $ref: "#/components/schemas/AgentEventStreamType"
+        occurred_at:
+          type: string
+          format: date-time
+          description: RFC 3339 UTC timestamp when the event occurred.
+        room_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: Authorized Room identifier associated with the event.
+        actor_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: Actor identifier that originated the event.
+        resource_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: Resource identifier referenced by the event.
+        status:
+          type: string
+          minLength: 1
+          maxLength: 64
+          description: Sanitized short status tag for lifecycle events.
+        excerpt:
+          type: string
+          maxLength: 240
+          description: Redacted, rune-bounded plain-text excerpt with secrets and host paths stripped.
