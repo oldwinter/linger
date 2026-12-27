@@ -169,26 +169,29 @@ func preservedGitConfigEntries(env map[string]string) []struct{ key, value strin
 	return entries
 }
 
-func parseGitConfigKey(key string) (section, variable string, ok bool) {
+func parseGitConfigKey(key string) (section, subsection, variable string, ok bool) {
 	trimmed := strings.TrimSpace(key)
 	if trimmed == "" || strings.ContainsAny(trimmed, "\x00\r\n") {
-		return "", "", false
+		return "", "", "", false
 	}
 	firstDot := strings.IndexByte(trimmed, '.')
 	lastDot := strings.LastIndexByte(trimmed, '.')
 	if firstDot <= 0 || lastDot >= len(trimmed)-1 {
-		return "", "", false
+		return "", "", "", false
 	}
 	section = strings.ToLower(trimmed[:firstDot])
 	variable = strings.ToLower(trimmed[lastDot+1:])
-	if section == "" || variable == "" || strings.ContainsAny(section, " \t") || strings.ContainsAny(variable, " \t") {
-		return "", "", false
+	if firstDot != lastDot {
+		subsection = trimmed[firstDot+1 : lastDot]
 	}
-	return section, variable, true
+	if section == "" || variable == "" || strings.ContainsAny(section, " \t") || strings.ContainsAny(variable, " \t") {
+		return "", "", "", false
+	}
+	return section, subsection, variable, true
 }
 
 func sensitiveGitConfigKey(key string) bool {
-	section, variable, ok := parseGitConfigKey(key)
+	section, subsection, variable, ok := parseGitConfigKey(key)
 	if !ok {
 		return true
 	}
@@ -198,6 +201,10 @@ func sensitiveGitConfigKey(key string) bool {
 		"fsck", "gpg", "uploadpack", "receive", "extensions", "safe",
 		"hook", "trailer", "imap", "ssh", "pager", "guitool":
 		return true
+	case "init":
+		return variable == "templatedir"
+	case "transfer", "fetch":
+		return strings.HasPrefix(variable, "fsck") || strings.EqualFold(subsection, "fsck")
 	case "core":
 		switch variable {
 		case "askpass", "fsmonitor", "fsmonitorhookversion", "hookspath",
@@ -217,7 +224,8 @@ func sensitiveGitConfigKey(key string) bool {
 		}
 	case "remote":
 		switch variable {
-		case "url", "pushurl", "proxy", "vcs", "uploadpack", "receivepack":
+		case "url", "pushurl", "proxy", "vcs", "uploadpack", "receivepack",
+			"promisor", "partialclonefilter":
 			return true
 		}
 	case "url":

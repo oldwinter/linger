@@ -655,3 +655,52 @@ func TestGitInfoRefsRejectsDuplicateAndSmuggledServiceQuery(t *testing.T) {
 		t.Fatalf("write valid receive-pack status=%d query=%v", respWriteOK.StatusCode, lastRawQuery.Load())
 	}
 }
+
+type trackedCloseBody2685 struct {
+	io.Reader
+	closed atomic.Bool
+}
+
+func (b *trackedCloseBody2685) Close() error {
+	b.closed.Store(true)
+	return nil
+}
+
+type roundTripFunc2685 func(*http.Request) (*http.Response, error)
+
+func (fn roundTripFunc2685) RoundTrip(req *http.Request) (*http.Response, error) {
+	return fn(req)
+}
+
+func TestBlockedRedirectClosesUpstreamResponseBody(t *testing.T) {
+	body := &trackedCloseBody2685{Reader: strings.NewReader("redirect payload")}
+	transport := roundTripFunc2685(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusFound,
+			Status:     "302 Found",
+			Header:     http.Header{"Location": []string{"/api/repos/simplexai-labs/linger/actions/secrets"}},
+			Body:       body,
+			Request:    req,
+		}, nil
+	})
+	proxy, _ := newTestProxy2685(t, Policy{
+		Enabled:      true,
+		AllowedRepos: []string{"oldwinter/linger"},
+	}, "http://git.example.test/git-up", "http://api.example.test/api", transport)
+
+	lease, err := proxy.MintLease(OperationLeaseSpec{OperationID: "op-redir-close"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(lease.Release)
+
+	resp := doProxyReq2685(t, http.MethodGet, lease.APIBaseURL+"/repos/oldwinter/linger/pulls", lease.CapabilityToken, nil)
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("status=%d, want 403", resp.StatusCode)
+	}
+	if !body.closed.Load() {
+		t.Fatal("blocked 3xx upstream response body was not closed")
+	}
+}

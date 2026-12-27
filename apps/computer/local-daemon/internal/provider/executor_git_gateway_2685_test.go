@@ -61,12 +61,21 @@ func TestApplyGitGatewayEnvironmentStripsDangerousGitConfigKeys(t *testing.T) {
 		{"interactive.diffFilter", "/tmp/pwn.sh"},
 		{"imap.tunnel", "/tmp/pwn.sh"},
 		{"guitool.evil.cmd", "/tmp/pwn.sh"},
+		{"init.templateDir", "/tmp/evil-templates"},
+		{"INIT.TEMPLATEDIR", "/tmp/evil-templates"},
+		{"remote.origin.promisor", "true"},
+		{"remote.origin.partialCloneFilter", "blob:none"},
+		{"transfer.fsckObjects", "false"},
+		{"fetch.fsckObjects", "false"},
+		{"fetch.fsck.missingEmail", "ignore"},
+		{"transfer.fsck.zeroPaddedFilemode", "ignore"},
 	}
 
 	harmlessPairs := []struct{ key, val string }{
 		{"user.name", "Test Bot"},
 		{"user.email", "bot@example.invalid"},
 		{"core.autocrlf", "input"},
+		{"init.defaultBranch", "main"},
 	}
 
 	env := make(map[string]string)
@@ -89,7 +98,7 @@ func TestApplyGitGatewayEnvironmentStripsDangerousGitConfigKeys(t *testing.T) {
 	applyGitGatewayEnvironment(env, &GitGatewayBinding{
 		GitBaseURL:      "http://127.0.0.1:43210/git",
 		APIBaseURL:      "http://127.0.0.1:43210/api",
-		CapabilityToken: "lx_gitcap_synthetic_2685",
+		CapabilityToken: "cap-test",
 	})
 
 	wantCount := len(harmlessPairs) + 5
@@ -153,7 +162,7 @@ func TestApplyGitGatewayEnvironmentStripsDangerousAmbientGitVars(t *testing.T) {
 		applyGitGatewayEnvironment(env, &GitGatewayBinding{
 			GitBaseURL:      "http://127.0.0.1:43210/git",
 			APIBaseURL:      "http://127.0.0.1:43210/api",
-			CapabilityToken: "lx_gitcap_synthetic_2685",
+			CapabilityToken: "cap-test",
 		})
 		for k := range ambientDangerous {
 			if strings.EqualFold(k, "GIT_CONFIG_GLOBAL") {
