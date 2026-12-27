@@ -68,6 +68,86 @@ export function defaultForceKillChild(child: PipedChildProcess): boolean {
   return process.platform === "win32" ? child.kill() : child.kill("SIGKILL");
 }
 
+type LockReleaseOutcome =
+  | { readonly ok: true; readonly exitCode: number | null }
+  | { readonly ok: false; readonly error: Error };
+
+function toError(error: unknown): Error {
+  return error instanceof Error ? error : new Error(String(error));
+}
+
+function beginAttachedRelease(
+  lock: WindowsFileLock,
+): Promise<LockReleaseOutcome> {
+  return lock.release().then(
+    (exitCode): LockReleaseOutcome => ({ ok: true, exitCode }),
+    (error: unknown): LockReleaseOutcome => ({
+      ok: false,
+      error: toError(error),
+    }),
+  );
+}
+
+/**
+ * Runs an operation while a file lock is held, providing a `triggerRelease()`
+ * callback whose rejection handler is attached immediately to prevent
+ * `unhandledRejection`. If both the operation and lock cleanup fail, throws an
+ * `AggregateError` preserving every error in order without masking the root
+ * operation failure.
+ */
+export async function runWithAttachedLockRelease<T>(
+  lock: WindowsFileLock,
+  operation: (triggerRelease: () => void) => Promise<T>,
+): Promise<{ readonly result: T; readonly exitCode: number | null }> {
+  let releaseOutcome: Promise<LockReleaseOutcome> | undefined;
+  const triggerRelease = () => {
+    if (!releaseOutcome) {
+      releaseOutcome = beginAttachedRelease(lock);
+    }
+  };
+
+  let result!: T;
+  let exitCode: number | null = null;
+  const errors: Error[] = [];
+
+  try {
+    result = await operation(triggerRelease);
+  } catch (error) {
+    errors.push(toError(error));
+  } finally {
+    if (releaseOutcome) {
+      const settled = await releaseOutcome;
+      if (settled.ok) {
+        exitCode = settled.exitCode;
+      } else {
+        errors.push(settled.error);
+        try {
+          exitCode = await lock.release({ force: true });
+        } catch (cleanupError) {
+          errors.push(toError(cleanupError));
+        }
+      }
+    } else {
+      try {
+        exitCode = await lock.release();
+      } catch (cleanupError) {
+        errors.push(toError(cleanupError));
+      }
+    }
+  }
+
+  if (errors.length === 1) {
+    throw errors[0]!;
+  }
+  if (errors.length > 1) {
+    throw new AggregateError(
+      errors,
+      `Operation and lock cleanup failed with ${String(errors.length)} errors`,
+    );
+  }
+  return { result, exitCode };
+}
+
 function defaultIsPidAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);

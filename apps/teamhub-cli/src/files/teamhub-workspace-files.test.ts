@@ -21,7 +21,7 @@ import {
 } from "./teamhub-workspace-files.js";
 import {
   createWindowsFileLockRegistry,
-  type WindowsFileLock,
+  runWithAttachedLockRelease,
 } from "./windows-file-lock.test-helper.js";
 
 const RECORD = `${"b".repeat(64)}.json`;
@@ -43,19 +43,6 @@ const actualFS =
 const platform = process.platform;
 const roots: string[] = [];
 const lockRegistry = createWindowsFileLockRegistry();
-type LockReleaseOutcome =
-  | { readonly ok: true; readonly exitCode: number | null }
-  | { readonly ok: false; readonly error: Error };
-const beginAttachedRelease = (
-  lock: WindowsFileLock,
-): Promise<LockReleaseOutcome> =>
-  lock.release().then(
-    (exitCode): LockReleaseOutcome => ({ ok: true, exitCode }),
-    (error: unknown): LockReleaseOutcome => ({
-      ok: false,
-      error: error instanceof Error ? error : new Error(String(error)),
-    }),
-  );
 const sha = (value: string) => createHash("sha256").update(value).digest("hex");
 afterEach(async () => {
   Object.defineProperty(process, "platform", { value: platform });
@@ -321,37 +308,26 @@ describe("native TeamHub workspace paths", () => {
       const target = path.join(f.workspace, "book.xlsx");
       await writeFile(target, "first");
       let retries = 0;
-      let exitCode: number | null;
-      let releaseError: Error | undefined;
-      let releaseOutcome: Promise<LockReleaseOutcome> | undefined;
       const lock = await lockRegistry.holdWindowsFile(target);
-      vi.mocked(replaceHostFile).mockImplementationOnce(
-        (source, destination, beforeReplace) =>
-          actualHostFS.replaceHostFile(source, destination, beforeReplace, {
-            onRetry: () => {
-              retries += 1;
-              if (retries === 1 && !releaseOutcome) {
-                releaseOutcome = beginAttachedRelease(lock);
-              }
-            },
-          }),
+      const { exitCode } = await runWithAttachedLockRelease(
+        lock,
+        (triggerRelease) => {
+          vi.mocked(replaceHostFile).mockImplementationOnce(
+            (source, destination, beforeReplace) =>
+              actualHostFS.replaceHostFile(source, destination, beforeReplace, {
+                onRetry: () => {
+                  retries += 1;
+                  if (retries === 1) triggerRelease();
+                },
+              }),
+          );
+          return f.files.install(
+            "book.xlsx",
+            Buffer.from("second"),
+            sha("first"),
+          );
+        },
       );
-      try {
-        await f.files.install("book.xlsx", Buffer.from("second"), sha("first"));
-      } finally {
-        if (releaseOutcome) {
-          const settled = await releaseOutcome;
-          if (!settled.ok) {
-            releaseError = settled.error;
-            exitCode = await lock.release({ force: true });
-          } else {
-            exitCode = settled.exitCode;
-          }
-        } else {
-          exitCode = await lock.release();
-        }
-      }
-      if (releaseError !== undefined) throw releaseError;
       expect(retries).toBeGreaterThanOrEqual(1);
       expect(exitCode).toBe(0);
       expect(await readFile(target, "utf8")).toBe("second");
@@ -366,17 +342,14 @@ describe("native TeamHub workspace paths", () => {
       const f = await fixture();
       const target = path.join(f.workspace, "book.xlsx");
       await writeFile(target, "first");
-      let exitCode: number | null;
       const lock = await lockRegistry.holdWindowsFile(target);
-      try {
-        await expect(
+      const { exitCode } = await runWithAttachedLockRelease(lock, () =>
+        expect(
           f.files.install("book.xlsx", Buffer.from("second"), sha("first")),
         ).rejects.toMatchObject({
           code: "file_in_use",
-        });
-      } finally {
-        exitCode = await lock.release();
-      }
+        }),
+      );
       expect(exitCode).toBe(0);
       expect(await readFile(target, "utf8")).toBe("first");
       expect(await readdir(f.workspace)).toEqual(["book.xlsx"]);
