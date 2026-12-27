@@ -297,3 +297,149 @@ func TestApplyTranscriptEditCapsTotalRunesSourceRefsAndMergeCount(t *testing.T) 
 		t.Fatalf("merge exceeding MaxMergeSegments: err=%v want ErrInvalidTranscriptEdit", err)
 	}
 }
+
+func TestMergeSegmentsRejectsInvalidIntermediateTimestamps(t *testing.T) {
+	t.Parallel()
+
+	// Valid 3-segment merge succeeds with monotonic envelope.
+	valid := []meetingworkspace.StoredSegment{
+		{ID: "s1", SourceSegmentIDs: []string{"s1"}, StartOffsetMS: 1000, EndOffsetMS: 2000, SpeakerID: "spk_1", Text: "one"},
+		{ID: "s2", SourceSegmentIDs: []string{"s2"}, StartOffsetMS: 2100, EndOffsetMS: 3500, SpeakerID: "spk_1", Text: "two"},
+		{ID: "s3", SourceSegmentIDs: []string{"s3"}, StartOffsetMS: 3600, EndOffsetMS: 5000, SpeakerID: "spk_1", Text: "three"},
+	}
+	merged, hasEdits, err := meetingworkspace.ApplyTranscriptEdit(valid, valid, meetingworkspace.TranscriptEditInput{
+		Operation:  "merge_segments",
+		SegmentIDs: []string{"s1", "s2", "s3"},
+	})
+	if err != nil || !hasEdits || len(merged) != 1 || merged[0].StartOffsetMS != 1000 || merged[0].EndOffsetMS != 5000 {
+		t.Fatalf("valid 3-segment merge failed: merged=%+v hasEdits=%t err=%v", merged, hasEdits, err)
+	}
+
+	cases := []struct {
+		name   string
+		middle meetingworkspace.StoredSegment
+	}{
+		{
+			name:   "intermediate negative start",
+			middle: meetingworkspace.StoredSegment{ID: "s2", SourceSegmentIDs: []string{"s2"}, StartOffsetMS: -50, EndOffsetMS: 3000, SpeakerID: "spk_1", Text: "two"},
+		},
+		{
+			name:   "intermediate negative start and end",
+			middle: meetingworkspace.StoredSegment{ID: "s2", SourceSegmentIDs: []string{"s2"}, StartOffsetMS: -500, EndOffsetMS: -100, SpeakerID: "spk_1", Text: "two"},
+		},
+		{
+			name:   "intermediate inverted range",
+			middle: meetingworkspace.StoredSegment{ID: "s2", SourceSegmentIDs: []string{"s2"}, StartOffsetMS: 3500, EndOffsetMS: 2500, SpeakerID: "spk_1", Text: "two"},
+		},
+		{
+			name:   "intermediate regressive start before previous segment",
+			middle: meetingworkspace.StoredSegment{ID: "s2", SourceSegmentIDs: []string{"s2"}, StartOffsetMS: 500, EndOffsetMS: 3000, SpeakerID: "spk_1", Text: "two"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			segs := []meetingworkspace.StoredSegment{
+				{ID: "s1", SourceSegmentIDs: []string{"s1"}, StartOffsetMS: 1000, EndOffsetMS: 2000, SpeakerID: "spk_1", Text: "one"},
+				tc.middle,
+				{ID: "s3", SourceSegmentIDs: []string{"s3"}, StartOffsetMS: 3600, EndOffsetMS: 5000, SpeakerID: "spk_1", Text: "three"},
+			}
+			beforeText := segs[0].Text
+			got, hasEdits, err := meetingworkspace.ApplyTranscriptEdit(segs, segs, meetingworkspace.TranscriptEditInput{
+				Operation:  "merge_segments",
+				SegmentIDs: []string{"s1", "s2", "s3"},
+			})
+			if !errors.Is(err, meetingworkspace.ErrInvalidTranscriptEdit) {
+				t.Fatalf("%s: err=%v want ErrInvalidTranscriptEdit", tc.name, err)
+			}
+			if got != nil || hasEdits || len(segs) != 3 || segs[0].Text != beforeText {
+				t.Fatalf("%s: state mutated on error: got=%v hasEdits=%t segs=%+v", tc.name, got, hasEdits, segs)
+			}
+		})
+	}
+}
+
+func TestResetToOriginalEnforcesAggregateTranscriptCaps(t *testing.T) {
+	t.Parallel()
+
+	current := []meetingworkspace.StoredSegment{
+		{ID: "cur_1", SourceSegmentIDs: []string{"cur_1"}, StartOffsetMS: 0, EndOffsetMS: 1000, SpeakerID: "spk_1", Text: "edited", Edited: true},
+	}
+
+	// Normal reset_to_original succeeds cleanly.
+	normalOrig := []meetingworkspace.StoredSegment{
+		{ID: "orig_1", SourceSegmentIDs: []string{"orig_1"}, StartOffsetMS: 0, EndOffsetMS: 1000, SpeakerID: "spk_1", Text: "original"},
+	}
+	reset, hasEdits, err := meetingworkspace.ApplyTranscriptEdit(current, normalOrig, meetingworkspace.TranscriptEditInput{
+		Operation: "reset_to_original",
+	})
+	if err != nil || hasEdits || len(reset) != 1 || reset[0].ID != "orig_1" {
+		t.Fatalf("normal reset_to_original failed: reset=%+v hasEdits=%t err=%v", reset, hasEdits, err)
+	}
+
+	// 1. Segment count cap exceeded.
+	tooManySegs := make([]meetingworkspace.StoredSegment, meetingworkspace.MaxTranscriptSegments+1)
+	for i := range tooManySegs {
+		id := fmt.Sprintf("o_%d", i)
+		tooManySegs[i] = meetingworkspace.StoredSegment{
+			ID:               id,
+			SourceSegmentIDs: []string{id},
+			StartOffsetMS:    int64(i * 10),
+			EndOffsetMS:      int64(i*10 + 5),
+			Text:             "a",
+		}
+	}
+	if got, hasEdits, err := meetingworkspace.ApplyTranscriptEdit(current, tooManySegs, meetingworkspace.TranscriptEditInput{
+		Operation: "reset_to_original",
+	}); !errors.Is(err, meetingworkspace.ErrInvalidTranscriptEdit) || got != nil || hasEdits {
+		t.Fatalf("reset exceeding MaxTranscriptSegments: got=%v hasEdits=%t err=%v", got, hasEdits, err)
+	}
+
+	// 2. Total rune cap exceeded.
+	bigChunk := strings.Repeat("r", meetingworkspace.MaxSegmentTextRunes)
+	overRuneCount := (meetingworkspace.MaxTranscriptTotalRunes / meetingworkspace.MaxSegmentTextRunes) + 1
+	tooManyRunes := make([]meetingworkspace.StoredSegment, overRuneCount)
+	for i := range tooManyRunes {
+		id := fmt.Sprintf("r_%d", i)
+		tooManyRunes[i] = meetingworkspace.StoredSegment{
+			ID:               id,
+			SourceSegmentIDs: []string{id},
+			StartOffsetMS:    int64(i * 100),
+			EndOffsetMS:      int64(i*100 + 50),
+			Text:             bigChunk,
+		}
+	}
+	if got, hasEdits, err := meetingworkspace.ApplyTranscriptEdit(current, tooManyRunes, meetingworkspace.TranscriptEditInput{
+		Operation: "reset_to_original",
+	}); !errors.Is(err, meetingworkspace.ErrInvalidTranscriptEdit) || got != nil || hasEdits {
+		t.Fatalf("reset exceeding MaxTranscriptTotalRunes: got=%v hasEdits=%t err=%v", got, hasEdits, err)
+	}
+
+	// 3. Total source_segment_ids cap exceeded.
+	heavyRefs := make([]string, 500)
+	for i := range heavyRefs {
+		heavyRefs[i] = fmt.Sprintf("ref_%d", i)
+	}
+	overRefCount := (meetingworkspace.MaxTranscriptTotalSourceRefs / len(heavyRefs)) + 1
+	tooManyRefs := make([]meetingworkspace.StoredSegment, overRefCount)
+	for i := range tooManyRefs {
+		id := fmt.Sprintf("refseg_%d", i)
+		tooManyRefs[i] = meetingworkspace.StoredSegment{
+			ID:               id,
+			SourceSegmentIDs: append([]string(nil), heavyRefs...),
+			StartOffsetMS:    int64(i * 100),
+			EndOffsetMS:      int64(i*100 + 50),
+			Text:             "hi",
+		}
+	}
+	if got, hasEdits, err := meetingworkspace.ApplyTranscriptEdit(current, tooManyRefs, meetingworkspace.TranscriptEditInput{
+		Operation: "reset_to_original",
+	}); !errors.Is(err, meetingworkspace.ErrInvalidTranscriptEdit) || got != nil || hasEdits {
+		t.Fatalf("reset exceeding MaxTranscriptTotalSourceRefs: got=%v hasEdits=%t err=%v", got, hasEdits, err)
+	}
+	// Verify caller current slice was never mutated.
+	if len(current) != 1 || current[0].ID != "cur_1" || current[0].Text != "edited" {
+		t.Fatalf("caller current slice mutated: %+v", current)
+	}
+}
