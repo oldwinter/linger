@@ -226,6 +226,38 @@ var DaemonToAgentMessages = []Message{
 	{Name: "ComputerToolResult", Type: "executed", Match: map[string]string{"kind": "computer_tool"}},
 }
 
+// McpServerDiagnosis mirrors the McpServerDiagnosis schema shape.
+type McpServerDiagnosis struct {
+	ServerID    string `json:"server_id"`
+	DisplayName string `json:"display_name"`
+	Reason      string `json:"reason"`
+	Detail      string `json:"detail,omitempty"`
+	Retryable   bool   `json:"retryable"`
+}
+
+// FixedFields lists the keys whose value the schema fixes for a McpServerDiagnosis.
+func (McpServerDiagnosis) FixedFields() map[string]string { return nil }
+
+// RequiredFields lists the keys a McpServerDiagnosis must carry.
+func (McpServerDiagnosis) RequiredFields() []string {
+	return []string{"server_id", "display_name", "reason", "retryable"}
+}
+
+// McpDiagnosisSummary mirrors the McpDiagnosisSummary schema shape.
+type McpDiagnosisSummary struct {
+	Status        string               `json:"status"`
+	Servers       []McpServerDiagnosis `json:"servers,omitempty"`
+	Retryable     bool                 `json:"retryable"`
+	SettingsRoute string               `json:"settings_route,omitempty"`
+	AgentActorID  string               `json:"agent_actor_id,omitempty"`
+}
+
+// FixedFields lists the keys whose value the schema fixes for a McpDiagnosisSummary.
+func (McpDiagnosisSummary) FixedFields() map[string]string { return nil }
+
+// RequiredFields lists the keys a McpDiagnosisSummary must carry.
+func (McpDiagnosisSummary) RequiredFields() []string { return []string{"status", "retryable"} }
+
 // RuntimeModel mirrors the RuntimeModel schema shape.
 type RuntimeModel struct {
 	ID                     string   `json:"id"`

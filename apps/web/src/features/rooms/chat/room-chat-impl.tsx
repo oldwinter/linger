@@ -1,5 +1,5 @@
 import "@/app/room-chat-surface.css";
-import { lazy, Suspense, useEffect, useRef } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef } from "react";
 import { useLocation } from "react-router";
 
 import { useInterfaceMode } from "../interface-mode/workspace-context";
@@ -10,6 +10,7 @@ import { useT } from "@/i18n/use-translation";
 
 import { useRoomOutletContext } from "../room-connectivity";
 import { composerMessages } from "./composer.messages";
+import { selectActiveRoomMcpDiagnosis } from "./mcp-diagnosis-lingerx/mcp-diagnosis-state";
 import { RoomReadStateSync } from "./room-read-state-sync";
 import { useOptionalVoiceMaterials as readVoiceMaterials } from "./voice-mode/voice-materials-context";
 import { useOptionalVoiceModeSession } from "./voice-mode/voice-mode-session";
@@ -66,6 +67,11 @@ const LazySimpleChatActionStrip = lazy(() =>
   })),
 );
 
+const LazyMcpMissingDiagnosisBar = lazy(async () => ({
+  default: (await import("./mcp-diagnosis-lingerx/mcp-missing-diagnosis-bar"))
+    .McpMissingDiagnosisBar,
+}));
+
 export function RoomChatImpl() {
   const t = useT();
   // The sub-hooks run in this order so their effects keep the order the Room
@@ -83,7 +89,27 @@ export function RoomChatImpl() {
     setForwardMessage,
     tenantId,
   } = data;
-  const { currentActor, interactions, onboarding, timeline } = state;
+  const {
+    agentStreaming,
+    conversation,
+    currentActor,
+    dock,
+    interactions,
+    onboarding,
+    timeline,
+  } = state;
+  const mcpDiagnosis = useMemo(
+    () =>
+      selectActiveRoomMcpDiagnosis({
+        runStatuses: conversation.streamingRunStatuses,
+        runtimePresentationEventsByRunStatusId:
+          agentStreaming.runtimePresentationEventsByRunStatusId,
+      }),
+    [
+      agentStreaming.runtimePresentationEventsByRunStatusId,
+      conversation.streamingRunStatuses,
+    ],
+  );
   const {
     onSaveHelperSnippet,
     registerComposerDraftInserter,
@@ -302,6 +328,25 @@ export function RoomChatImpl() {
               </Suspense>
             ) : null}
             <ReadAloudRoomDock roomId={roomId} tenantId={tenantId} />
+            {mcpDiagnosis ? (
+              <Suspense fallback={null}>
+                <LazyMcpMissingDiagnosisBar
+                  diagnosis={mcpDiagnosis}
+                  onRetry={
+                    mcpDiagnosis.retryable &&
+                    mcpDiagnosis.retryRunId &&
+                    dock.redeliverRoomRun
+                      ? async () => {
+                          await dock.redeliverRoomRun?.(
+                            mcpDiagnosis.retryRunId!,
+                          );
+                        }
+                      : undefined
+                  }
+                  tenantId={tenantId}
+                />
+              </Suspense>
+            ) : null}
             <Suspense fallback={null}>
               <LazyRoomChatComposerSection
                 onStarterAvailabilityChange={handleStarterAvailabilityChange}

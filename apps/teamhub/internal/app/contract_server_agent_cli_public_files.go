@@ -14,39 +14,47 @@ import (
 )
 
 func (a *App) authorizeAgentAction(c *gin.Context, action string) (agentcredential.Principal, bool) {
+	auth, ok := a.authorizeAgentActionDetails(c, action)
+	if !ok || auth.Principal == nil {
+		return agentcredential.Principal{}, false
+	}
+	return *auth.Principal, true
+}
+
+func (a *App) authorizeAgentActionDetails(c *gin.Context, action string) (agentauth.Authorization, bool) {
 	token, ok := strictAgentBearer(c)
 	if !ok {
 		a.writeError(c, http.StatusUnauthorized, "UNAUTHENTICATED", "Agent credential is required")
-		return agentcredential.Principal{}, false
+		return agentauth.Authorization{}, false
 	}
 	if a.agentAuth == nil {
 		a.writeError(c, http.StatusServiceUnavailable, "UNAVAILABLE", "Authorization service is temporarily unavailable")
-		return agentcredential.Principal{}, false
+		return agentauth.Authorization{}, false
 	}
 	auth, err := a.agentAuth.Authorize(c.Request.Context(), token, action)
 	switch {
 	case err == nil && auth.Principal != nil:
 		p := *auth.Principal
 		c.Request = c.Request.WithContext(agentcredential.WithPrincipal(c.Request.Context(), p))
-		return p, true
+		return auth, true
 	case errors.Is(err, agentauth.ErrCredentialInvalid):
 		a.writeError(c, http.StatusUnauthorized, "UNAUTHENTICATED", "Agent credential is invalid")
-		return agentcredential.Principal{}, false
+		return agentauth.Authorization{}, false
 	case errors.Is(err, agentauth.ErrInvalid):
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Agent command target is invalid")
-		return agentcredential.Principal{}, false
+		return agentauth.Authorization{}, false
 	case errors.Is(err, agentauth.ErrReadOnlySweepForbidden):
 		a.writeError(c, http.StatusForbidden, "FORBIDDEN", "Document writes are forbidden under read_only_sweep policy")
-		return agentcredential.Principal{}, false
+		return agentauth.Authorization{}, false
 	case errors.Is(err, agentauth.ErrExternalNonOwnerForbidden):
 		a.writeError(c, http.StatusForbidden, "FORBIDDEN", "File operation is forbidden in an external non-Owner context")
-		return agentcredential.Principal{}, false
+		return agentauth.Authorization{}, false
 	case errors.Is(err, agentauth.ErrForbidden), err == nil:
 		a.writeError(c, http.StatusForbidden, "FORBIDDEN", "Agent file operation is forbidden")
-		return agentcredential.Principal{}, false
+		return agentauth.Authorization{}, false
 	default:
 		a.writeError(c, http.StatusServiceUnavailable, "UNAVAILABLE", "Authorization service is temporarily unavailable")
-		return agentcredential.Principal{}, false
+		return agentauth.Authorization{}, false
 	}
 }
 

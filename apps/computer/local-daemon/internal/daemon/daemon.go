@@ -408,6 +408,8 @@ type Daemon struct {
 	localModelLoadingStatus atomic.Bool
 	prestartRuntimeStages   atomic.Bool
 	activityProgress        atomic.Bool
+	mcpDiagnosis            atomic.Bool
+	mcpDiagnosisTimeout     time.Duration
 	modelResponseTelemetry  atomic.Bool
 	modelResponseTruncation atomic.Bool
 	// modelInvokeOutcomes holds whether the current Agent Service declared

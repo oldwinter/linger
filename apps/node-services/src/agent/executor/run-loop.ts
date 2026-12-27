@@ -2691,6 +2691,9 @@ export class RunLoop {
       ...("title" in event && event.title !== undefined
         ? { title: event.title }
         : {}),
+      ...("mcpDiagnosis" in event && event.mcpDiagnosis !== undefined
+        ? { mcpDiagnosis: event.mcpDiagnosis }
+        : {}),
     });
   }
 
@@ -3608,12 +3611,20 @@ function coalescePendingStatusUpdates(pending: RuntimeStatusUpdate[]) {
   const retained: RuntimeStatusUpdate[] = [];
   const updated = new Set<string>();
   let hasNewerStatus = false;
+  let hasNewerMcpDiagnosis = false;
   let hasNewerUsage = false;
   for (let index = pending.length - 1; index >= 0; index--) {
     const update = pending[index]!;
     if (update.type === "status.changed") {
-      if (hasNewerStatus) continue;
-      hasNewerStatus = true;
+      const carriesMcpDiagnosis =
+        "mcpDiagnosis" in update && update.mcpDiagnosis !== undefined;
+      if (carriesMcpDiagnosis) {
+        if (hasNewerMcpDiagnosis) continue;
+        hasNewerMcpDiagnosis = true;
+      } else {
+        if (hasNewerStatus) continue;
+        hasNewerStatus = true;
+      }
     } else if (update.type === "usage.updated") {
       if (hasNewerUsage) continue;
       hasNewerUsage = true;

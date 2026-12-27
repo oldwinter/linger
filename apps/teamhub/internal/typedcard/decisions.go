@@ -143,7 +143,21 @@ func (command DecisionCommand) draft() (decisionDraft, error) {
 			request: write.Request, view: write.View, lifetime: decisionTTL}, nil
 	case command.AgentChange != nil:
 		change := command.AgentChange
-		if (change.View.Action != "create" && change.View.Action != "update") ||
+		if change.View.IsSkillAction() {
+			review := change.View.SkillReview
+			pub := change.Request.SkillPublish
+			if review == nil || pub == nil || strings.TrimSpace(review.SkillName) == "" ||
+				strings.TrimSpace(review.Source) == "" || len(review.PackageSHA256) != 64 ||
+				len(pub.StagedFiles) == 0 || strings.TrimSpace(pub.AgentManagementID) == "" {
+				return decisionDraft{}, ErrInvalid
+			}
+			if change.View.Changes == nil {
+				change.View.Changes = []AgentChange{}
+			}
+			if review.AllowedTools == nil {
+				review.AllowedTools = []string{}
+			}
+		} else if (change.View.Action != "create" && change.View.Action != "update") ||
 			(change.View.Action == "update") != (change.Request.TargetActorID != "") || len(change.View.Changes) == 0 {
 			return decisionDraft{}, ErrInvalid
 		}
@@ -340,7 +354,7 @@ func (s *Service) CreateDecision(
 		return CreateResult{}, err
 	}
 	if found {
-		if replay.DecisionID, replay.ExpiresAt, err = decisionMetaOfMessage(ctx, tx, replay.MessageID); err != nil {
+		if replay.DecisionID, replay.ExpiresAt, replay.DecisionView, err = decisionMetaOfMessage(ctx, tx, replay.MessageID); err != nil {
 			return CreateResult{}, err
 		}
 		return replay, tx.Commit(ctx)
@@ -950,7 +964,7 @@ func (d *decisionAnswerStep) apply(ctx context.Context, tx pgx.Tx, queries *stor
 	case decisionRuns(authority.Kind) || authority.AlterEgoTaskID != "" || runtime.Herdr != nil || runtime.HerdrCore != nil:
 		// The run job runs the approved request, hands the answer off to a
 		// delegated Task's AlterEgo, or delivers a herdr / herdr-core answer.
-		return decisionOutcome{status: status}, jobs.InsertTx(ctx, tx, jobs.DecisionRunArgs{DecisionID: d.id}, nil)
+		return decisionOutcome{status: status}, d.service.insertJobTx(ctx, tx, jobs.DecisionRunArgs{DecisionID: d.id}, nil)
 	}
 	text, err := decisionNoticeText(d.id, decisionRecord{Kind: authority.Kind, Status: status, View: authority.View, Answer: encoded})
 	if err != nil {
@@ -1097,13 +1111,14 @@ func (s *Service) ExpireDecision(ctx context.Context, decisionID string) (bool, 
 	if err := queries.AcquireAdvisoryTransactionLock(ctx, "room-membership|"+location.RoomID); err != nil {
 		return false, 0, err
 	}
-	var status string
+	var kind, status string
+	var request json.RawMessage
 	var remaining float64
 	var alterEgo bool
-	err = tx.QueryRow(ctx, `SELECT decision.status, extract(epoch FROM decision.expires_at-clock_timestamp())::float8, decision.alter_ego_task_id IS NOT NULL
+	err = tx.QueryRow(ctx, `SELECT decision.kind, decision.request, decision.status, extract(epoch FROM decision.expires_at-clock_timestamp())::float8, decision.alter_ego_task_id IS NOT NULL
  FROM decisions decision
  JOIN message_cards card ON card.message_id=decision.message_id
- WHERE decision.id=$1 AND decision.expires_at IS NOT NULL FOR UPDATE OF decision, card`, decisionID).Scan(&status, &remaining, &alterEgo)
+ WHERE decision.id=$1 AND decision.expires_at IS NOT NULL FOR UPDATE OF decision, card`, decisionID).Scan(&kind, &request, &status, &remaining, &alterEgo)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, 0, nil
 	}
@@ -1132,7 +1147,11 @@ func (s *Service) ExpireDecision(ctx context.Context, decisionID string) (bool, 
 	if err := endSettledDecision(ctx, tx, decisionID, alterEgo); err != nil {
 		return false, 0, err
 	}
-	return true, 0, tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return false, 0, err
+	}
+	s.runDecisionCleanup(ctx, kind, decisionID, "expired", request)
+	return true, 0, nil
 }
 
 // DecisionNotice tells a delegated Task's AlterEgo how its decision ended;

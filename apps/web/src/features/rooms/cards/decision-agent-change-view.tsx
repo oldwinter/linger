@@ -1,9 +1,16 @@
-import { AiBrain01Icon, ArrowDown01Icon } from "@hugeicons/core-free-icons";
+import {
+  AiBrain01Icon,
+  Alert02Icon,
+  ArrowDown01Icon,
+  PackageIcon,
+  ShieldKeyIcon,
+} from "@hugeicons/core-free-icons";
 import { useState } from "react";
 
 import { Icon } from "@/components/ui/icon";
 import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
+import { cn } from "@/lib/cn";
 
 import { AgentChangeFields } from "./agent-change-fields";
 import { cardsMessages } from "./cards.messages";
@@ -18,6 +25,7 @@ import type {
 
 type AgentChangeView = NonNullable<DecisionMessageCard["agent_change"]>;
 type AgentChange = AgentChangeView["changes"][number];
+type SkillReviewView = NonNullable<AgentChangeView["skill_review"]>;
 
 const fieldNames: Record<string, Message<string>> = {
   description: cardsMessages.agentFieldDescription,
@@ -32,6 +40,23 @@ export function AgentChangeDecision(props: RoomMessageCardProps) {
   const [open, setOpen] = useState(false);
   const change = card.agent_change;
   if (!change) return null;
+
+  if (
+    change.skill_review &&
+    (change.action === "skill_publish" || change.action === "skill_install")
+  ) {
+    return (
+      <SkillReviewDecision
+        agentName={change.agent_name}
+        card={card}
+        decision={decision}
+        open={open}
+        onOpenChange={setOpen}
+        review={change.skill_review}
+      />
+    );
+  }
+
   const create = change.action === "create";
   const changes = Array.isArray(change.changes) ? change.changes : [];
   const description = changes.find(
@@ -88,6 +113,205 @@ export function AgentChangeDecision(props: RoomMessageCardProps) {
                 denyRisk: "never",
                 denied: cardsMessages.notApplied,
                 running: cardsMessages.applying,
+              }
+        }
+      />
+    </CardBox>
+  );
+}
+
+function SkillReviewDecision({
+  agentName,
+  card,
+  decision,
+  onOpenChange,
+  open,
+  review,
+}: {
+  agentName: string;
+  card: DecisionMessageCard;
+  decision: ReturnType<typeof useCardDecision>;
+  onOpenChange: (open: boolean) => void;
+  open: boolean;
+  review: SkillReviewView;
+}) {
+  const t = useT();
+  const isInstall = review.action === "install";
+  const elevatedSet = new Set(review.elevated_tools ?? []);
+  const isElevated = review.allowed_tools_status === "elevated";
+  const isEmptyTools = review.allowed_tools_status === "empty";
+
+  return (
+    <CardBox
+      wide={open}
+      label={t(cardsMessages.labelConfirmationRequest)}
+      context={
+        <CardHeader
+          badge={
+            <span
+              className="card-hero-badge"
+              data-testid="skill-confirm-action-badge"
+            >
+              {t(
+                isInstall
+                  ? cardsMessages.skillActionInstall
+                  : cardsMessages.skillActionPublish,
+              )}
+            </span>
+          }
+          icon={<Icon icon={PackageIcon} size={19} />}
+          iconVariant="system"
+          subtitle={agentName}
+          title={decisionCardHeading(card, t)}
+        />
+      }
+    >
+      <div
+        className="mt-2.5 space-y-2.5"
+        data-testid="skill-confirm-review-summary"
+      >
+        <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1.5 rounded-[11px] border border-app-border bg-app-surface px-3 py-2 text-xs leading-5">
+          <dt className="text-app-muted">{t(cardsMessages.skillFieldName)}</dt>
+          <dd
+            className="min-w-0 font-medium text-app-ink [overflow-wrap:anywhere]"
+            data-testid="skill-confirm-name"
+          >
+            {review.skill_name}
+            {review.manifest_version ? (
+              <span className="ml-1.5 font-normal text-app-muted">
+                v{review.manifest_version}
+              </span>
+            ) : null}
+          </dd>
+
+          <dt className="text-app-muted">
+            {t(cardsMessages.skillFieldSource)}
+          </dt>
+          <dd
+            className="min-w-0 font-mono text-[11.5px] text-app-ink [overflow-wrap:anywhere]"
+            data-testid="skill-confirm-source"
+          >
+            {review.source}
+          </dd>
+        </dl>
+
+        <section
+          aria-label={t(cardsMessages.skillFieldAllowedTools)}
+          className={cn(
+            "rounded-[11px] border px-3 py-2 text-xs leading-5",
+            isElevated
+              ? "border-app-warning/50 bg-app-surface-soft"
+              : "border-app-border bg-app-surface",
+          )}
+          data-testid="skill-confirm-allowed-tools"
+        >
+          <div className="flex items-center gap-1.5 font-medium text-app-ink">
+            <Icon
+              className={cn(
+                "shrink-0",
+                isElevated ? "text-app-warning" : "text-app-muted",
+              )}
+              icon={isElevated ? Alert02Icon : ShieldKeyIcon}
+              size={14}
+            />
+            <span>{t(cardsMessages.skillFieldAllowedTools)}</span>
+          </div>
+
+          {isEmptyTools ? (
+            <p
+              className="mt-1 text-app-muted"
+              data-testid="skill-confirm-allowed-tools-empty"
+            >
+              {t(cardsMessages.skillAllowedToolsEmpty)}
+            </p>
+          ) : (
+            <>
+              <p
+                className={cn(
+                  "mt-1 text-[11.5px]",
+                  isElevated ? "text-app-warning" : "text-app-muted",
+                )}
+                data-testid="skill-confirm-allowed-tools-status"
+              >
+                {t(
+                  isElevated
+                    ? cardsMessages.skillAllowedToolsElevatedWarning
+                    : cardsMessages.skillAllowedToolsScoped,
+                )}
+              </p>
+              <ul className="mt-2 flex flex-wrap gap-1.5">
+                {review.allowed_tools.map((tool) => {
+                  const elevated = elevatedSet.has(tool);
+                  return (
+                    <li
+                      className={cn(
+                        "inline-flex max-w-full items-center rounded-md border px-2 py-0.5 font-mono text-[11px] [overflow-wrap:anywhere]",
+                        elevated
+                          ? "border-app-warning/60 bg-app-surface font-semibold text-app-ink"
+                          : "border-app-border bg-app-surface-soft text-app-body",
+                      )}
+                      data-elevated={elevated ? "true" : "false"}
+                      key={tool}
+                    >
+                      {tool}
+                    </li>
+                  );
+                })}
+              </ul>
+            </>
+          )}
+        </section>
+
+        <ApprovalDetails
+          open={open}
+          onOpenChange={onOpenChange}
+          detail={review.description}
+          title={t(cardsMessages.skillReviewDetails)}
+        >
+          <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1.5 rounded-[11px] border border-app-border bg-app-surface px-3 py-2 text-xs leading-5">
+            {review.description ? (
+              <>
+                <dt className="text-app-muted">
+                  {t(cardsMessages.fieldDescription)}
+                </dt>
+                <dd className="min-w-0 text-app-ink [overflow-wrap:anywhere]">
+                  {review.description}
+                </dd>
+              </>
+            ) : null}
+            <dt className="text-app-muted">
+              {t(cardsMessages.skillFieldFiles)}
+            </dt>
+            <dd className="min-w-0 text-app-ink">
+              {t(cardsMessages.fileCount, { count: review.file_count })}
+            </dd>
+            <dt className="text-app-muted">
+              {t(cardsMessages.skillFieldDigest)}
+            </dt>
+            <dd className="min-w-0 font-mono text-[11px] text-app-muted [overflow-wrap:anywhere]">
+              {review.package_sha256.slice(0, 16)}…
+            </dd>
+          </dl>
+        </ApprovalDetails>
+      </div>
+
+      <ApprovalFooter
+        decision={decision}
+        words={
+          isInstall
+            ? {
+                approve: cardsMessages.installSkill,
+                approved: cardsMessages.installedSkill,
+                deny: cardsMessages.dontInstallSkill,
+                denied: cardsMessages.notInstalledSkill,
+                running: cardsMessages.installingSkill,
+              }
+            : {
+                approve: cardsMessages.publishSkill,
+                approved: cardsMessages.publishedSkill,
+                deny: cardsMessages.dontPublishSkill,
+                denied: cardsMessages.notPublishedSkill,
+                running: cardsMessages.publishingSkill,
               }
         }
       />

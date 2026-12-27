@@ -269,7 +269,7 @@ func (d *Daemon) startAcceptedOperation(ctx context.Context, command protocol.Co
 		d.admissionMu.Unlock()
 		if err == nil {
 			logTiming("started")
-			d.awaitOperation(ctx, command, spec, execution.Result)
+			d.awaitOperation(ctx, command, spec, proxies, emit, execution.Result)
 			return
 		}
 	}
@@ -286,6 +286,40 @@ func (d *Daemon) startAcceptedOperation(ctx context.Context, command protocol.Co
 
 func isReadOnlySweepOperation(spec provider.OperationSpec) bool {
 	return permission.PolicyModeFromEnv(spec.Environment) == permission.PolicyModeReadOnlySweep
+}
+
+const defaultMCPDiagnosisTimeout = 5 * time.Second
+
+func (d *Daemon) mcpDiagnosisWaitTimeout() time.Duration {
+	if d != nil && d.mcpDiagnosisTimeout > 0 {
+		return d.mcpDiagnosisTimeout
+	}
+	return defaultMCPDiagnosisTimeout
+}
+
+// observeOperationMCPReadiness diagnoses bound MCP servers off the provider
+// start critical path and emits a structured, sanitized status.changed event
+// so active chat rooms surface degraded MCP servers and automatically clear
+// stale banners when servers recover on a healthy turn.
+func (d *Daemon) observeOperationMCPReadiness(ctx context.Context, proxies *mcpproxy.Set, emit func(context.Context, protocol.Event) error) {
+	if proxies == nil || !proxies.HasServers() || emit == nil {
+		return
+	}
+	timeoutCtx, cancel := context.WithTimeout(ctx, d.mcpDiagnosisWaitTimeout())
+	defer cancel()
+	summary := proxies.DiagnoseReadiness(timeoutCtx)
+	if ctx.Err() != nil {
+		return
+	}
+	_ = emit(ctx, protocol.Event{
+		Type:   protocol.EventOperationEvent,
+		SentAt: time.Now().UTC(),
+		Payload: mustJSON(map[string]any{
+			"type":          "status.changed",
+			"status":        "working",
+			"mcp_diagnosis": summary,
+		}),
+	})
 }
 
 func wrapToolReviewerForPolicyMode(

@@ -664,7 +664,7 @@ func (tx *lockOrderFakeTx) QueryRow(_ context.Context, sql string, args ...any) 
 			"", st.request, st.view, st.status, open, "private",
 		}}
 
-	case strings.Contains(sql, "SELECT decision.status, extract(epoch FROM decision.expires_at-clock_timestamp())"):
+	case strings.Contains(sql, "SELECT decision.kind, decision.request, decision.status, extract(epoch FROM decision.expires_at-clock_timestamp())"):
 		if err := tx.acquireRank(rankDecisionCard, "ExpireDecision FOR UPDATE OF decision, card"); err != nil {
 			return fakeRow{err: err}
 		}
@@ -673,7 +673,7 @@ func (tx *lockOrderFakeTx) QueryRow(_ context.Context, sql string, args ...any) 
 			return fakeRow{err: pgx.ErrNoRows}
 		}
 		remaining := time.Until(st.expiresAt.Time).Seconds()
-		return fakeRow{vals: []any{st.status, remaining, false}}
+		return fakeRow{vals: []any{st.kind, st.request, st.status, remaining, false}}
 
 	case strings.Contains(sql, "SELECT kind, tenant_id, room_id, requested_by_actor_id, decider_actor_id, request, status"):
 		// claimDecision takes a row lock on decisions without room-membership lock (executor claim tx).

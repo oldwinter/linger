@@ -69,8 +69,8 @@ trackingItemsList:
 skillPackage:
   post:
     operationId: publishAgentSkillPackage
-    summary: Publish a local Skill package into this Agent's ordinary Skill bindings
-    description: A stable Agent bearer publishes for its Human Sponsor. X-Package-SHA256 is the archive digest and X-TeamHub-Operation-Id is the stable operation identity. Builders must use staged Build Skills followed by Human confirmation.
+    summary: Request owner confirmation to publish or install a local Skill package into this Agent's bindings
+    description: A stable Agent bearer submits a verified Skill archive for explicit Human Sponsor confirmation. X-Package-SHA256 is the archive digest and X-TeamHub-Operation-Id is the stable operation identity. Optional X-Skill-Action (publish|install) and X-Skill-Source provide review metadata. Execution never occurs silently before approval.
     security:
       - agentBearer: []
     requestBody:
@@ -82,7 +82,13 @@ skillPackage:
             format: binary
     responses:
       "201":
-        description: Immutable package version and ordinary Agent binding.
+        description: Immutable package version and ordinary Agent binding (when confirmed).
+        content:
+          application/json:
+            schema:
+              $ref: ../components/agent-cli-capabilities.yaml#/components/schemas/AgentCapabilityResult
+      "202":
+        description: Confirmation card posted; waiting for explicit owner approval before publishing or binding.
         content:
           application/json:
             schema:

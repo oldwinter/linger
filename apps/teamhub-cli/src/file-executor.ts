@@ -62,17 +62,37 @@ export async function executeFileCommand(
       folderPath: path.basename(targetPath),
       signal,
     });
+    const skillHeaders: Record<string, string> = {
+      "content-type": "application/zip",
+      "x-package-sha256": packed.archiveSha256,
+      "idempotency-key": packed.packageSha256,
+      "x-teamhub-operation-id": packed.packageSha256,
+    };
+    if (
+      typeof command.body.action === "string" &&
+      (command.body.action === "publish" || command.body.action === "install")
+    ) {
+      skillHeaders["x-skill-action"] = command.body.action;
+    }
+    if (
+      typeof command.body.source === "string" &&
+      command.body.source.trim().length > 0
+    ) {
+      skillHeaders["x-skill-source"] = command.body.source.trim();
+    }
     const response = await client.request("/api/agent/v1/skills/packages", {
       method: "POST",
-      headers: {
-        "content-type": "application/zip",
-        "x-package-sha256": packed.archiveSha256,
-        "idempotency-key": packed.packageSha256,
-        "x-teamhub-operation-id": packed.packageSha256,
-      },
+      headers: skillHeaders,
       body: Uint8Array.from(packed.archive),
     });
     const result = (await response.json()) as Record<string, unknown>;
+    if (result.status === "confirmation_pending" || response.status === 202) {
+      await emit({
+        status: "confirmation_pending",
+        ...result,
+      });
+      return;
+    }
     await emit({
       status: result.replayed ? "unchanged" : "published",
       ...result,

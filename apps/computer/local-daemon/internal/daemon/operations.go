@@ -21,8 +21,16 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/worktree"
 )
 
-func (d *Daemon) awaitOperation(ctx context.Context, command protocol.Command, spec provider.OperationSpec, resultCh <-chan provider.Result) {
+func (d *Daemon) awaitOperation(ctx context.Context, command protocol.Command, spec provider.OperationSpec, proxies *mcpproxy.Set, emit func(context.Context, protocol.Event) error, resultCh <-chan provider.Result) {
+	diagCtx, cancelDiag := context.WithCancel(ctx)
+	diagDone := make(chan struct{})
+	go func() {
+		defer close(diagDone)
+		d.observeOperationMCPReadiness(diagCtx, proxies, emit)
+	}()
 	result, ok := <-resultCh
+	cancelDiag()
+	<-diagDone
 	if !ok {
 		result = provider.Result{Status: "failed", Error: "provider result channel closed without a result"}
 	}
