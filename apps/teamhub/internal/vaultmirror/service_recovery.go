@@ -19,7 +19,10 @@ func (s *Service) ListSnapshots(ctx context.Context, accountID, tenantID string,
 	if err != nil {
 		return SnapshotListPage{}, err
 	}
-	unlock := s.coordinator.lockOwner(owner.TenantID, owner.OwnerActorID)
+	unlock, err := s.lockOwnerCtx(opCtx, owner)
+	if err != nil {
+		return SnapshotListPage{}, err
+	}
 	defer unlock()
 	return ListSnapshots(s.RecoveryDirForOwner(owner.TenantID, owner.OwnerActorID), filter)
 }
@@ -36,21 +39,24 @@ func (s *Service) CreateManualSnapshot(ctx context.Context, accountID, tenantID,
 	if err != nil {
 		return SnapshotDetail{}, err
 	}
-	unlock := s.coordinator.lockOwner(owner.TenantID, owner.OwnerActorID)
+	unlock, err := s.lockOwnerCtx(ctx, owner)
+	if err != nil {
+		return SnapshotDetail{}, err
+	}
 	defer unlock()
 
 	ws, err := s.backend.CollectWorkspace(ctx, owner)
 	if err != nil {
 		return SnapshotDetail{}, err
 	}
-	if err := ctx.Err(); err != nil {
+	if err := s.opErr(ctx); err != nil {
 		return SnapshotDetail{}, err
 	}
 	rendered, _, redactions, err := s.renderWorkspace(ws)
 	if err != nil {
 		return SnapshotDetail{}, err
 	}
-	if err := ctx.Err(); err != nil {
+	if err := s.opErr(ctx); err != nil {
 		return SnapshotDetail{}, err
 	}
 	files := mapValuesSorted(rendered)
@@ -77,6 +83,10 @@ func (s *Service) CreateManualSnapshot(ctx context.Context, accountID, tenantID,
 	if err != nil {
 		return SnapshotDetail{}, err
 	}
+	snapshotNow := s.now().UTC()
+	if err := s.opErr(ctx); err != nil {
+		return SnapshotDetail{}, err
+	}
 	manifest, _, err := WriteSnapshot(recoveryDir, WriteSnapshotInput{
 		TenantID:           owner.TenantID,
 		OwnerActorID:       owner.OwnerActorID,
@@ -87,7 +97,7 @@ func (s *Service) CreateManualSnapshot(ctx context.Context, accountID, tenantID,
 		Note:               note,
 		Files:              files,
 		Redactions:         redactions,
-		Now:                s.now().UTC(),
+		Now:                snapshotNow,
 	}, policy)
 	if err != nil {
 		return SnapshotDetail{}, err
@@ -106,7 +116,10 @@ func (s *Service) GetSnapshotDetail(ctx context.Context, accountID, tenantID, sn
 	if err != nil {
 		return SnapshotDetail{}, err
 	}
-	unlock := s.coordinator.lockOwner(owner.TenantID, owner.OwnerActorID)
+	unlock, err := s.lockOwnerCtx(opCtx, owner)
+	if err != nil {
+		return SnapshotDetail{}, err
+	}
 	defer unlock()
 	m, err := GetSnapshot(s.RecoveryDirForOwner(owner.TenantID, owner.OwnerActorID), snapshotID)
 	if err != nil {
@@ -126,7 +139,10 @@ func (s *Service) UpdateSnapshot(ctx context.Context, accountID, tenantID, snaps
 	if err != nil {
 		return SnapshotDetail{}, err
 	}
-	unlock := s.coordinator.lockOwner(owner.TenantID, owner.OwnerActorID)
+	unlock, err := s.lockOwnerCtx(opCtx, owner)
+	if err != nil {
+		return SnapshotDetail{}, err
+	}
 	defer unlock()
 	m, err := UpdateSnapshotMeta(s.RecoveryDirForOwner(owner.TenantID, owner.OwnerActorID), snapshotID, note, pinned)
 	if err != nil {
@@ -146,7 +162,10 @@ func (s *Service) DeleteSnapshot(ctx context.Context, accountID, tenantID, snaps
 	if err != nil {
 		return err
 	}
-	unlock := s.coordinator.lockOwner(owner.TenantID, owner.OwnerActorID)
+	unlock, err := s.lockOwnerCtx(opCtx, owner)
+	if err != nil {
+		return err
+	}
 	defer unlock()
 	return DeleteSnapshot(s.RecoveryDirForOwner(owner.TenantID, owner.OwnerActorID), snapshotID)
 }
@@ -164,7 +183,10 @@ func (s *Service) DiffSnapshot(ctx context.Context, accountID, tenantID, snapsho
 	if err != nil {
 		return SnapshotDiffResult{}, err
 	}
-	unlock := s.coordinator.lockOwner(owner.TenantID, owner.OwnerActorID)
+	unlock, err := s.lockOwnerCtx(ctx, owner)
+	if err != nil {
+		return SnapshotDiffResult{}, err
+	}
 	defer unlock()
 
 	recoveryDir := s.RecoveryDirForOwner(owner.TenantID, owner.OwnerActorID)
@@ -324,7 +346,10 @@ func (s *Service) RestoreSnapshot(ctx context.Context, accountID, tenantID, snap
 	if err != nil {
 		return RestoreResult{}, err
 	}
-	unlock := s.coordinator.lockOwner(owner.TenantID, owner.OwnerActorID)
+	unlock, err := s.lockOwnerCtx(ctx, owner)
+	if err != nil {
+		return RestoreResult{}, err
+	}
 	defer unlock()
 
 	recoveryDir := s.RecoveryDirForOwner(owner.TenantID, owner.OwnerActorID)
@@ -391,14 +416,14 @@ func (s *Service) RestoreSnapshot(ctx context.Context, accountID, tenantID, snap
 	if err != nil {
 		return RestoreResult{}, err
 	}
-	if err := ctx.Err(); err != nil {
+	if err := s.opErr(ctx); err != nil {
 		return RestoreResult{}, err
 	}
 	liveRendered, _, liveRedactions, err := s.renderWorkspace(ws)
 	if err != nil {
 		return RestoreResult{}, err
 	}
-	if err := ctx.Err(); err != nil {
+	if err := s.opErr(ctx); err != nil {
 		return RestoreResult{}, err
 	}
 
@@ -409,6 +434,11 @@ func (s *Service) RestoreSnapshot(ctx context.Context, accountID, tenantID, snap
 	if err != nil {
 		return RestoreResult{}, err
 	}
+	safetyFiles := mapValuesSorted(liveRendered)
+	safetyNow := s.now().UTC()
+	if err := s.opErr(ctx); err != nil {
+		return RestoreResult{}, err
+	}
 	safetySnap, _, err := WriteSnapshot(recoveryDir, WriteSnapshotInput{
 		TenantID:               owner.TenantID,
 		OwnerActorID:           owner.OwnerActorID,
@@ -416,9 +446,9 @@ func (s *Service) RestoreSnapshot(ctx context.Context, accountID, tenantID, snap
 		Scope:                  ScopeWorkspace,
 		RestoredFromSnapshotID: snapshotID,
 		Note:                   "",
-		Files:                  mapValuesSorted(liveRendered),
+		Files:                  safetyFiles,
 		Redactions:             liveRedactions,
-		Now:                    s.now().UTC(),
+		Now:                    safetyNow,
 	}, policy)
 	if err != nil {
 		return RestoreResult{}, fmt.Errorf("create mandatory pre_rollback safety snapshot: %w", err)

@@ -74,7 +74,10 @@ func (s *Service) GetStyleProfile(ctx context.Context, accountID, tenantID strin
 	if err != nil {
 		return StyleProfileRecord{}, err
 	}
-	unlock := s.coordinator.lockOwner(owner.TenantID, owner.OwnerActorID)
+	unlock, err := s.lockOwnerCtx(opCtx, owner)
+	if err != nil {
+		return StyleProfileRecord{}, err
+	}
 	defer unlock()
 
 	body, updatedAt, ok, err := s.loadStyleProfileLocked(owner)
@@ -119,30 +122,37 @@ func (s *Service) PutStyleProfile(ctx context.Context, accountID, tenantID, rawM
 	if err != nil {
 		return StyleProfileRecord{}, err
 	}
-	unlock := s.coordinator.lockOwner(owner.TenantID, owner.OwnerActorID)
+	unlock, err := s.lockOwnerCtx(ctx, owner)
+	if err != nil {
+		return StyleProfileRecord{}, err
+	}
 	defer unlock()
 
 	// Capture a reversible Time Machine snapshot before mutating style-profile.md.
-	if ws, wsErr := s.backend.CollectWorkspace(ctx, owner); wsErr == nil && ctx.Err() == nil {
-		if rendered, _, redactions, rErr := s.renderWorkspace(ws); rErr == nil && ctx.Err() == nil {
+	if ws, wsErr := s.backend.CollectWorkspace(ctx, owner); wsErr == nil && s.opErr(ctx) == nil {
+		if rendered, _, redactions, rErr := s.renderWorkspace(ws); rErr == nil && s.opErr(ctx) == nil {
 			recoveryDir := s.RecoveryDirForOwner(owner.TenantID, owner.OwnerActorID)
 			policy, pErr := LoadPolicy(recoveryDir)
 			if pErr != nil {
 				policy = DefaultPolicy()
 			}
-			_, _, _ = WriteSnapshot(recoveryDir, WriteSnapshotInput{
-				TenantID:     owner.TenantID,
-				OwnerActorID: owner.OwnerActorID,
-				Trigger:      TriggerPreStyleEdit,
-				Scope:        ScopeWorkspace,
-				Note:         "",
-				Files:        mapValuesSorted(rendered),
-				Redactions:   redactions,
-				Now:          s.now().UTC(),
-			}, policy)
+			snapshotFiles := mapValuesSorted(rendered)
+			snapshotNow := s.now().UTC()
+			if s.opErr(ctx) == nil {
+				_, _, _ = WriteSnapshot(recoveryDir, WriteSnapshotInput{
+					TenantID:     owner.TenantID,
+					OwnerActorID: owner.OwnerActorID,
+					Trigger:      TriggerPreStyleEdit,
+					Scope:        ScopeWorkspace,
+					Note:         "",
+					Files:        snapshotFiles,
+					Redactions:   redactions,
+					Now:          snapshotNow,
+				}, policy)
+			}
 		}
 	}
-	if err := ctx.Err(); err != nil {
+	if err := s.opErr(ctx); err != nil {
 		return StyleProfileRecord{}, err
 	}
 
