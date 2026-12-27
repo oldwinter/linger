@@ -1089,3 +1089,238 @@ func TestR9OnSessionClosedAndDiagnosticsMutatorsAdvanceRouteSeq(t *testing.T) {
 		t.Fatalf("DiagnosticsWithSeq lazy cleanup failed: seq %d->%d diag=%+v", seq6, seq7, diag7)
 	}
 }
+
+func TestR10ClosedCandidateRejectedPreservesHealthyRelaySession(t *testing.T) {
+	hostKey, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	phoneKey, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const relayURL = "wss://relay.example.invalid/ws"
+	var routeEvents atomic.Int32
+	tr, err := NewTransport(TransportConfig{
+		HostPublicKey:     hostKey.Public,
+		PhoneKey:          phoneKey,
+		RelayEndpoints:    []string{relayURL},
+		PreferredRoute:    RouteAuto,
+		KeepaliveInterval: -1,
+		OnRouteEvent: func(RouteEvent) {
+			routeEvents.Add(1)
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewTransport: %v", err)
+	}
+	defer func() { _ = tr.Close() }()
+
+	var replyPongs atomic.Bool
+	replyPongs.Store(true)
+	relaySess, cleanupRelay := dialInMemorySessionWithKeepalive(t, -1, 0, &replyPongs, nil, nil)
+	defer cleanupRelay()
+
+	if !tr.installSessionWithReason(relaySess, RouteRelay, relayURL, "connect", false) {
+		t.Fatal("failed to install healthy Relay session")
+	}
+	diagBefore, seqBefore := tr.DiagnosticsWithSeq()
+	eventsBefore := routeEvents.Load()
+	if diagBefore.ActiveTier != RouteRelay || !diagBefore.EndToEndEncrypted || tr.Session() != relaySess {
+		t.Fatalf("unexpected initial Relay state: diag=%+v sess=%p", diagBefore, tr.Session())
+	}
+
+	// Build an already-closed LAN candidate session.
+	closedSess, cleanupLAN := dialInMemorySessionWithKeepalive(t, -1, 0, &replyPongs, nil, nil)
+	defer cleanupLAN()
+	_ = closedSess.Close()
+	if closedSess.Err() == nil {
+		t.Fatal("expected closedSess.Err() != nil")
+	}
+
+	installed, ev, cbs := tr.installSessionForCtx(
+		context.Background(),
+		closedSess,
+		RouteLAN,
+		"ws://192.168.1.99:7787",
+		"try_lan_upgrade",
+		false,
+		true,
+		false,
+		nil,
+	)
+	if installed || ev != nil || cbs != nil {
+		t.Fatalf("expected closed LAN candidate to be rejected cleanly, got installed=%v ev=%+v cbs=%+v", installed, ev, cbs)
+	}
+	if tr.Session() != relaySess || relaySess.Err() != nil {
+		t.Fatalf("closed LAN candidate disturbed healthy Relay session: cur=%p relayErr=%v", tr.Session(), relaySess.Err())
+	}
+	diagAfter, seqAfter := tr.DiagnosticsWithSeq()
+	if seqAfter != seqBefore || diagAfter.ActiveTier != RouteRelay || diagAfter.ActiveEndpoint != relayURL || !diagAfter.EndToEndEncrypted {
+		t.Fatalf("closed LAN candidate mutated Transport state: seq %d->%d diag=%+v", seqBefore, seqAfter, diagAfter)
+	}
+	if routeEvents.Load() != eventsBefore {
+		t.Fatalf("closed LAN candidate emitted route events: before=%d after=%d", eventsBefore, routeEvents.Load())
+	}
+}
+
+func TestR10DiagnosticsWithSeqPublishesRTTAndSeqAtomically(t *testing.T) {
+	hostKey, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	phoneKey, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const relayURL = "wss://relay.example.invalid/ws"
+	tr, err := NewTransport(TransportConfig{
+		HostPublicKey:     hostKey.Public,
+		PhoneKey:          phoneKey,
+		RelayEndpoints:    []string{relayURL},
+		PreferredRoute:    RouteAuto,
+		KeepaliveInterval: -1,
+	})
+	if err != nil {
+		t.Fatalf("NewTransport: %v", err)
+	}
+	defer func() { _ = tr.Close() }()
+
+	var replyPongs atomic.Bool
+	replyPongs.Store(true)
+	sess, cleanup := dialInMemorySessionWithKeepalive(t, -1, 0, &replyPongs, nil, nil)
+	defer cleanup()
+
+	sess.mu.Lock()
+	sess.lastRTT = 1 * time.Millisecond
+	sess.mu.Unlock()
+	if !tr.installSessionWithReason(sess, RouteRelay, relayURL, "connect", false) {
+		t.Fatal("failed to install session")
+	}
+
+	diag0, seq0 := tr.DiagnosticsWithSeq()
+	if diag0.RTTMs != 1 {
+		t.Fatalf("expected initial RTTMs=1, got %d", diag0.RTTMs)
+	}
+
+	// Mutate Session.lastRTT out-of-band (simulating recordPong before async OnRTTUpdated runs).
+	// DiagnosticsWithSeq and RTT() MUST NOT observe 50ms paired with old seq0!
+	sess.mu.Lock()
+	sess.lastRTT = 50 * time.Millisecond
+	sess.mu.Unlock()
+
+	diagTornCheck, seqTornCheck := tr.DiagnosticsWithSeq()
+	if diagTornCheck.RTTMs != 1 || seqTornCheck != seq0 || tr.RTT() != 1*time.Millisecond {
+		t.Fatalf("observed out-of-band Session RTT with old seq: rtt=%d trRTT=%v seq=%d (want rtt=1 seq=%d)",
+			diagTornCheck.RTTMs, tr.RTT(), seqTornCheck, seq0)
+	}
+
+	// Publishing RTT via handleSessionRTT updates RTTMs and Seq atomically under t.mu.
+	stop := make(chan struct{})
+	var torn atomic.Bool
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		prevDiag, prevSeq := tr.DiagnosticsWithSeq()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			d, s := tr.DiagnosticsWithSeq()
+			if d.RTTMs != prevDiag.RTTMs && s <= prevSeq {
+				torn.Store(true)
+			}
+			if s >= prevSeq {
+				prevDiag, prevSeq = d, s
+			}
+		}
+	}()
+
+	for i := 2; i <= 250; i++ {
+		tr.handleSessionRTT(sess, time.Duration(i)*time.Millisecond)
+	}
+	close(stop)
+	wg.Wait()
+
+	if torn.Load() {
+		t.Fatal("observed RTTMs change without strictly newer routeSeq")
+	}
+	diagEnd, seqEnd := tr.DiagnosticsWithSeq()
+	if diagEnd.RTTMs != 250 || seqEnd <= seq0 {
+		t.Fatalf("expected final RTTMs=250 and seq>%d, got rtt=%d seq=%d", seq0, diagEnd.RTTMs, seqEnd)
+	}
+}
+
+func TestR10RevocationIdentityPreservedOnceAndDisconnectedWithdraw(t *testing.T) {
+	hostKey, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	phoneKey, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const relayURL = "wss://relay.example.invalid/ws"
+	var revokedCount atomic.Int32
+	tr, err := NewTransport(TransportConfig{
+		HostPublicKey:     hostKey.Public,
+		PhoneKey:          phoneKey,
+		RelayEndpoints:    []string{relayURL},
+		PreferredRoute:    RouteAuto,
+		KeepaliveInterval: -1,
+		OnRevoked: func(error) {
+			revokedCount.Add(1)
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewTransport: %v", err)
+	}
+	defer func() { _ = tr.Close() }()
+
+	oldSess := &Session{}
+	activeSess := &Session{}
+	tr.mu.Lock()
+	tr.session = activeSess
+	tr.activeTier = RouteRelay
+	tr.activeEndpoint = relayURL
+	tr.lastRTT = 25 * time.Millisecond
+	tr.routeSeq = tr.routeSeqClock.Add(1)
+	tr.mu.Unlock()
+
+	// Superseded older session closing + revoking MUST NOT fire OnRevoked.
+	tr.onSessionClosed(oldSess)
+	tr.handleSessionRevoked(oldSess, &RefusedError{Code: "PHONE_REMOVED"})
+	if got := revokedCount.Load(); got != 0 {
+		t.Fatalf("superseded session triggered OnRevoked %d times", got)
+	}
+
+	// Active session closing first (clearing t.session = nil) then reporting 4403
+	// MUST fire OnRevoked exactly once (even if handleSessionRevoked is called twice).
+	tr.onSessionClosed(activeSess)
+	if tr.Session() != nil || tr.RTT() != 0 {
+		t.Fatalf("expected session=nil and rtt=0 after onSessionClosed, got sess=%p rtt=%v", tr.Session(), tr.RTT())
+	}
+	tr.handleSessionRevoked(activeSess, &RefusedError{Code: "PHONE_REMOVED"})
+	tr.handleSessionRevoked(activeSess, &RefusedError{Code: "PHONE_REMOVED"})
+	if got := revokedCount.Load(); got != 1 {
+		t.Fatalf("expected OnRevoked to fire exactly once for active closed session, got %d", got)
+	}
+
+	// SetRelayRoutes withdrawing the now-disconnected Relay route (t.session == nil)
+	// MUST return true and clear activeTier/activeEndpoint while advancing routeSeq.
+	_, seqBeforeWithdraw := tr.DiagnosticsWithSeq()
+	if withdrew := tr.SetRelayRoutes("wss://replacement.example.invalid/ws", []string{"wss://replacement.example.invalid/ws"}); !withdrew {
+		t.Fatal("expected SetRelayRoutes to return true when withdrawing a disconnected Relay route")
+	}
+	diagAfterWithdraw, seqAfterWithdraw := tr.DiagnosticsWithSeq()
+	if seqAfterWithdraw <= seqBeforeWithdraw || diagAfterWithdraw.ActiveTier != "" || diagAfterWithdraw.ActiveEndpoint != "" {
+		t.Fatalf("expected cleared route and advanced seq after disconnected withdraw: seq %d->%d diag=%+v",
+			seqBeforeWithdraw, seqAfterWithdraw, diagAfterWithdraw)
+	}
+}

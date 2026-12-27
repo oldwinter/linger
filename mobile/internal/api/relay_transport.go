@@ -337,6 +337,12 @@ func (c *Client) RouteStateSnapshot() ClientRouteSnapshot {
 				diag.RelayHost = relaytransport.ExtractEndpointHost(ep)
 			}
 		}
+		if diag.ActiveTier == "" && diag.ActiveEndpoint == "" {
+			return ClientRouteSnapshot{
+				Seq:  seq,
+				Diag: diag,
+			}
+		}
 		tier := diag.ActiveTier
 		if tier == "" {
 			tier = relaytransport.RouteRelay

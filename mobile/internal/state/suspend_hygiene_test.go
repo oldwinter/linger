@@ -16,6 +16,7 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/oldwinter/linger/mobile/internal/api"
 	"github.com/oldwinter/linger/mobile/internal/config"
+	"github.com/oldwinter/linger/mobile/internal/realtime"
 	"github.com/oldwinter/linger/mobile/internal/relaytransport"
 )
 
@@ -2102,4 +2103,346 @@ func TestR9LateOldSessionCloseDoesNotClearNewSession(t *testing.T) {
 	if !pub.RouteDiagnostics.EndToEndEncrypted || pub.ActiveEndpoint != relayWSB {
 		t.Fatalf("expected public EndToEndEncrypted=true on Relay B (%q), got ep=%q diag=%+v", relayWSB, pub.ActiveEndpoint, pub.RouteDiagnostics)
 	}
+}
+
+func TestR10SuspendedRevocation4403ExpiresAndBlocksOfflineRestart(t *testing.T) {
+	for _, code := range []string{"PHONE_REMOVED", "PHONE_UNKNOWN"} {
+		t.Run(code, func(t *testing.T) {
+			hostKey, err := relaytransport.GenerateKeyPair()
+			if err != nil {
+				t.Fatal(err)
+			}
+			phoneKey, err := relaytransport.GenerateKeyPair()
+			if err != nil {
+				t.Fatal(err)
+			}
+			gw := &pendingTestGateway{
+				key:        hostKey,
+				approved:   true,
+				apiHandler: testTeamHubMux(0),
+			}
+			srv := gw.start(t)
+			wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+
+			prefs := config.NewMemoryPreferencesBackend()
+			secrets := config.NewMemorySecretsBackend()
+			cfgStore := config.NewStore(prefs, secrets)
+			dataDir := t.TempDir()
+
+			profile := config.HostProfile{
+				ID:             "relay_r10_susp_revoked_" + strings.ToLower(code),
+				Name:           "Studio Mac",
+				Mode:           config.HostModeRelay,
+				RelayURL:       wsURL,
+				ManualRelayURL: wsURL,
+				HostPublicKey:  relaytransport.EncodeKey(hostKey.Public),
+				RelayHostID:    relaytransport.HostIDOf(hostKey.Public),
+				AddedAt:        time.Now().UTC(),
+			}
+			if err := cfgStore.SaveNoisePrivateKey(profile.ID, phoneKey.Private); err != nil {
+				t.Fatal(err)
+			}
+			if err := cfgStore.UpsertHost(profile); err != nil {
+				t.Fatal(err)
+			}
+
+			store := NewAppStore(Options{
+				ConfigStore: cfgStore,
+				DataDir:     dataDir,
+			})
+			defer store.Close()
+
+			if err := store.ConnectHost(context.Background(), profile.ID); err != nil {
+				t.Fatalf("ConnectHost: %v", err)
+			}
+			snap := store.Snapshot()
+			if snap.Phase != PhaseConnected || len(snap.Rooms) != 1 || snap.WorkspaceScope == "" {
+				t.Fatalf("expected connected workspace with 1 room, got phase=%q rooms=%d scope=%q", snap.Phase, len(snap.Rooms), snap.WorkspaceScope)
+			}
+			binding := config.BindCredentials("", phoneKey.Private)
+			savedProf, ok := cfgStore.Host(profile.ID)
+			if !ok || !cfgStore.CanResumeWorkspace(savedProf, binding) {
+				t.Fatal("expected workspace proof recorded after verified connect")
+			}
+
+			// Suspend the store so SSE pauses (no SSE redial loop can mask live-socket revocation).
+			store.SetSuspended(true)
+			deadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(deadline) {
+				if store.Snapshot().SSEState == realtime.StatePaused {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			if got := store.Snapshot().SSEState; got != realtime.StatePaused {
+				t.Fatalf("expected SSE paused while suspended, got %q", got)
+			}
+
+			store.mu.RLock()
+			client := store.client
+			store.mu.RUnlock()
+			if client == nil || client.RelayTransport() == nil {
+				t.Fatal("expected active client with RelayTransport")
+			}
+			sess := client.RelayTransport().Session()
+			if sess == nil {
+				t.Fatal("expected live Noise_XK session while suspended")
+			}
+
+			// Host revokes phone over the live Noise_XK socket (4403 PHONE_REMOVED / PHONE_UNKNOWN).
+			gw.rejectLive(code)
+			select {
+			case <-sess.Closed():
+			case <-time.After(5 * time.Second):
+				t.Fatalf("%s: timed out waiting for revoked session to close", code)
+			}
+
+			// Immediately upon session close, revocation MUST have reached AppStore -> PhaseExpired.
+			cur := store.Snapshot()
+			if cur.Phase != PhaseExpired {
+				t.Fatalf("%s: expected PhaseExpired after suspended 4403 revocation, got phase=%q sse=%q err=%q", code, cur.Phase, cur.SSEState, cur.TransientError)
+			}
+			if cur.WorkspaceScope != "" || len(cur.Rooms) != 0 || store.Cache() != nil {
+				t.Fatalf("%s: expected workspace and cache cleared after revocation, got scope=%q rooms=%d cache=%v", code, cur.WorkspaceScope, len(cur.Rooms), store.Cache() != nil)
+			}
+			if cfgStore.CanResumeWorkspace(savedProf, binding) {
+				t.Fatalf("%s: workspace proof survived suspended 4403 revocation", code)
+			}
+
+			// Offline restart with persisted prefs/secrets/dataDir MUST NOT reopen any room or cache.
+			store.Close()
+			srv.Close()
+
+			offlineCfg := config.NewStore(prefs, secrets)
+			offlineStore := NewAppStore(Options{
+				ConfigStore: offlineCfg,
+				DataDir:     dataDir,
+			})
+			defer offlineStore.Close()
+
+			offlineCtx, offlineCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer offlineCancel()
+			_ = offlineStore.ConnectHost(offlineCtx, profile.ID)
+
+			offlineSnap := offlineStore.Snapshot()
+			if offlineSnap.WorkspaceScope != "" || len(offlineSnap.Rooms) != 0 || offlineStore.Cache() != nil {
+				t.Fatalf("%s: offline restart reopened revoked workspace: scope=%q rooms=%d cache=%v", code, offlineSnap.WorkspaceScope, len(offlineSnap.Rooms), offlineStore.Cache() != nil)
+			}
+		})
+	}
+}
+
+func TestR10WithdrawDisconnectedRelayClearsRouteAndPublicSnapshot(t *testing.T) {
+	hostKey, err := relaytransport.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	phoneKey, err := relaytransport.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const hostID = "host_r10_withdraw_disconn"
+	relaySrv, dropAllSockets := startTestNoiseRelayHTTPServerWithControls(t, hostKey, newTestRelayAPIMux(hostID), nil)
+	relayWS := "ws" + strings.TrimPrefix(relaySrv.URL, "http") + "/v1/connect/test"
+
+	cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+	host := config.HostProfile{
+		ID:             hostID,
+		Name:           "Studio",
+		Mode:           config.HostModeRelay,
+		RelayURL:       relayWS,
+		ManualRelayURL: relayWS,
+		HostPublicKey:  relaytransport.EncodeKey(hostKey.Public),
+		AllowPlainHTTP: true,
+		PreferredRoute: config.RoutePreferenceAuto,
+		AccountID:      "acct_1",
+		TenantID:       "ten_1",
+	}
+	if err := cfgStore.UpsertHost(host); err != nil {
+		t.Fatalf("UpsertHost: %v", err)
+	}
+	if err := cfgStore.SaveSecret(host.ID, "tok_r10_wd"); err != nil {
+		t.Fatalf("SaveSecret: %v", err)
+	}
+	if err := cfgStore.SaveNoisePrivateKey(host.ID, phoneKey.Private); err != nil {
+		t.Fatalf("SaveNoisePrivateKey: %v", err)
+	}
+	if err := cfgStore.SetActiveHost(host.ID); err != nil {
+		t.Fatalf("SetActiveHost: %v", err)
+	}
+
+	store := NewAppStore(Options{ConfigStore: cfgStore, DataDir: t.TempDir()})
+	defer store.Disconnect()
+
+	if err := store.ConnectHost(context.Background(), host.ID); err != nil {
+		t.Fatalf("ConnectHost: %v", err)
+	}
+	store.mu.RLock()
+	client := store.client
+	store.mu.RUnlock()
+	if client == nil || client.RelayTransport() == nil {
+		t.Fatal("expected connected client with RelayTransport")
+	}
+
+	// Disconnect active Relay session so t.session == nil while activeTier == "relay".
+	sess := client.RelayTransport().Session()
+	if sess == nil {
+		t.Fatal("expected live Noise_XK session")
+	}
+	dropAllSockets()
+	relaySrv.Close()
+	select {
+	case <-sess.Closed():
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for disconnected Relay session to close")
+	}
+	if client.RelayTransport().Session() != nil {
+		t.Fatal("expected Transport.Session() == nil after disconnect")
+	}
+
+	// Replace the Relay URL after disconnect: withdrawal MUST still fire and clear all 5 route fields.
+	replacement := "wss://relay-new.example.invalid/ws"
+	if err := store.UpdateSavedHostRelay(host.ID, config.HostRelayUpdate{
+		RelayURL: &replacement,
+	}); err != nil {
+		t.Fatalf("UpdateSavedHostRelay: %v", err)
+	}
+
+	live := client.RouteStateSnapshot()
+	if live.Via != "" || live.Tier != "" || live.Endpoint != "" || live.RelayEncrypted || live.Diag.ActiveTier != "" || live.Diag.ActiveEndpoint != "" {
+		t.Fatalf("expected cleared live route after withdrawing disconnected Relay, got %+v", live)
+	}
+	pub := store.Snapshot()
+	if pub.ActiveVia != "" || pub.ActiveRouteTier != "" || pub.ActiveEndpoint != "" || pub.RelayEncrypted {
+		t.Fatalf("expected cleared public route fields after withdrawing disconnected Relay, got via=%q tier=%q ep=%q e2ee=%v",
+			pub.ActiveVia, pub.ActiveRouteTier, pub.ActiveEndpoint, pub.RelayEncrypted)
+	}
+	if pub.RouteDiagnostics != (relaytransport.RouteDiagnostics{}) {
+		t.Fatalf("expected zero public RouteDiagnostics after withdrawing disconnected Relay, got %+v", pub.RouteDiagnostics)
+	}
+}
+
+func TestR10PreferredRouteSyncsOfflineAndAfterWithdraw(t *testing.T) {
+	connectRelayHost := func(t *testing.T, hostID string) (*AppStore, *api.Client) {
+		t.Helper()
+		hostKey, err := relaytransport.GenerateKeyPair()
+		if err != nil {
+			t.Fatal(err)
+		}
+		phoneKey, err := relaytransport.GenerateKeyPair()
+		if err != nil {
+			t.Fatal(err)
+		}
+		relaySrv, _ := startTestNoiseRelayHTTPServerWithControls(t, hostKey, newTestRelayAPIMux(hostID), nil)
+		relayWS := "ws" + strings.TrimPrefix(relaySrv.URL, "http") + "/v1/connect/test"
+
+		cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+		host := config.HostProfile{
+			ID:             hostID,
+			Name:           "Studio",
+			Mode:           config.HostModeRelay,
+			RelayURL:       relayWS,
+			ManualRelayURL: relayWS,
+			HostPublicKey:  relaytransport.EncodeKey(hostKey.Public),
+			AllowPlainHTTP: true,
+			PreferredRoute: config.RoutePreferenceAuto,
+			AccountID:      "acct_1",
+			TenantID:       "ten_1",
+		}
+		if err := cfgStore.UpsertHost(host); err != nil {
+			t.Fatalf("UpsertHost: %v", err)
+		}
+		if err := cfgStore.SaveSecret(host.ID, "tok_"+hostID); err != nil {
+			t.Fatalf("SaveSecret: %v", err)
+		}
+		if err := cfgStore.SaveNoisePrivateKey(host.ID, phoneKey.Private); err != nil {
+			t.Fatalf("SaveNoisePrivateKey: %v", err)
+		}
+		if err := cfgStore.SetActiveHost(host.ID); err != nil {
+			t.Fatalf("SetActiveHost: %v", err)
+		}
+
+		store := NewAppStore(Options{ConfigStore: cfgStore, DataDir: t.TempDir()})
+		t.Cleanup(store.Disconnect)
+
+		if err := store.ConnectHost(context.Background(), host.ID); err != nil {
+			t.Fatalf("ConnectHost: %v", err)
+		}
+		store.mu.RLock()
+		client := store.client
+		store.mu.RUnlock()
+		if client == nil || client.RelayTransport() == nil {
+			t.Fatal("expected connected client with RelayTransport")
+		}
+		return store, client
+	}
+
+	t.Run("offline", func(t *testing.T) {
+		const hostID = "host_r10_pref_offline"
+		store, client := connectRelayHost(t, hostID)
+
+		store.SetOnline(false)
+		beforeSeq := client.RouteStateSnapshot().Seq
+		if err := store.SetHostPreferredRoute(context.Background(), hostID, config.RoutePreferenceLAN); err != nil {
+			t.Fatalf("SetHostPreferredRoute(lan) while offline: %v", err)
+		}
+		liveOffline := client.RouteStateSnapshot()
+		if liveOffline.Seq <= beforeSeq || liveOffline.Diag.PreferredRoute != relaytransport.RouteLAN {
+			t.Fatalf("expected live PreferredRoute=lan and Seq>%d while offline, got seq=%d diag=%+v",
+				beforeSeq, liveOffline.Seq, liveOffline.Diag)
+		}
+		snapOffline := store.Snapshot()
+		if snapOffline.RouteDiagnostics.PreferredRoute != relaytransport.RouteLAN {
+			t.Fatalf("expected public RouteDiagnostics.PreferredRoute=lan while offline, got %+v", snapOffline.RouteDiagnostics)
+		}
+	})
+
+	t.Run("after_withdraw_online", func(t *testing.T) {
+		const hostID = "host_r10_pref_after_withdraw"
+		store, _ := connectRelayHost(t, hostID)
+
+		// Withdraw the last Relay address: withdrawal itself produces zero diagnostics.
+		empty := ""
+		if err := store.UpdateSavedHostRelay(hostID, config.HostRelayUpdate{
+			RelayURL: &empty,
+		}); err != nil {
+			t.Fatalf("UpdateSavedHostRelay(clear): %v", err)
+		}
+		snapWithdrawn := store.Snapshot()
+		if snapWithdrawn.ActiveRouteTier != "" || snapWithdrawn.ActiveEndpoint != "" || snapWithdrawn.RelayEncrypted || snapWithdrawn.RouteDiagnostics != (relaytransport.RouteDiagnostics{}) {
+			t.Fatalf("expected cleared route and zero RouteDiagnostics on withdrawal, got tier=%q ep=%q e2ee=%v diag=%+v",
+				snapWithdrawn.ActiveRouteTier, snapWithdrawn.ActiveEndpoint, snapWithdrawn.RelayEncrypted, snapWithdrawn.RouteDiagnostics)
+		}
+
+		// Editing PreferredRoute after withdrawal via SetHostPreferredRoute (online probe fails)
+		// updates RouteDiagnostics.PreferredRoute while keeping active route fields empty.
+		if err := store.SetHostPreferredRoute(context.Background(), hostID, config.RoutePreferenceTailscale); err != nil {
+			t.Fatalf("SetHostPreferredRoute(tailscale) after withdrawal: %v", err)
+		}
+		snapAfterSet := store.Snapshot()
+		if snapAfterSet.RouteDiagnostics.PreferredRoute != relaytransport.RouteTailscale {
+			t.Fatalf("expected public PreferredRoute=tailscale after withdrawal, got %+v", snapAfterSet.RouteDiagnostics)
+		}
+		if snapAfterSet.ActiveRouteTier != "" || snapAfterSet.ActiveEndpoint != "" || snapAfterSet.RelayEncrypted || snapAfterSet.RouteDiagnostics.ActiveTier != "" {
+			t.Fatalf("SetHostPreferredRoute after withdrawal resurrected route fields: tier=%q ep=%q e2ee=%v diag=%+v",
+				snapAfterSet.ActiveRouteTier, snapAfterSet.ActiveEndpoint, snapAfterSet.RelayEncrypted, snapAfterSet.RouteDiagnostics)
+		}
+
+		// Editing PreferredRoute after withdrawal via UpdateSavedHostRelay also syncs PreferredRoute cleanly.
+		relayPref := config.RoutePreferenceRelay
+		if err := store.UpdateSavedHostRelay(hostID, config.HostRelayUpdate{
+			PreferredRoute: &relayPref,
+		}); err != nil {
+			t.Fatalf("UpdateSavedHostRelay(relay) after withdrawal: %v", err)
+		}
+		snapAfterUpdate := store.Snapshot()
+		if snapAfterUpdate.RouteDiagnostics.PreferredRoute != relaytransport.RouteRelay {
+			t.Fatalf("expected public PreferredRoute=relay after UpdateSavedHostRelay, got %+v", snapAfterUpdate.RouteDiagnostics)
+		}
+		if snapAfterUpdate.ActiveRouteTier != "" || snapAfterUpdate.ActiveEndpoint != "" || snapAfterUpdate.RelayEncrypted || snapAfterUpdate.RouteDiagnostics.ActiveTier != "" {
+			t.Fatalf("UpdateSavedHostRelay after withdrawal resurrected route fields: tier=%q ep=%q e2ee=%v diag=%+v",
+				snapAfterUpdate.ActiveRouteTier, snapAfterUpdate.ActiveEndpoint, snapAfterUpdate.RelayEncrypted, snapAfterUpdate.RouteDiagnostics)
+		}
+	})
 }

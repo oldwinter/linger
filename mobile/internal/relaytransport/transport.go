@@ -134,27 +134,28 @@ type Transport struct {
 
 	dialMu sync.Mutex
 
-	mu                    sync.RWMutex
-	lanEndpoints          []string
-	tailscaleEndpoints    []string
-	vpnEndpoints          []string
-	relayEndpoints        []string
-	manualRelayURL        string
-	relaySPKIPins         map[string][]string
-	relayStaticPublicKeys map[string]string
-	preferredRoute        string
-	session               *Session
-	activeTier            string
-	activeEndpoint        string
-	routeSeqClock         *atomic.Uint64
-	routeSeq              uint64
-	lastRTT               time.Duration
-	lastTransition        *RouteEvent
-	upgradeCount          int
-	downgradeCount        int
-	updatedAt             time.Time
-	suspended             bool
-	closed                bool
+	mu                      sync.RWMutex
+	lanEndpoints            []string
+	tailscaleEndpoints      []string
+	vpnEndpoints            []string
+	relayEndpoints          []string
+	manualRelayURL          string
+	relaySPKIPins           map[string][]string
+	relayStaticPublicKeys   map[string]string
+	preferredRoute          string
+	session                 *Session
+	lastClosedActiveSession *Session
+	activeTier              string
+	activeEndpoint          string
+	routeSeqClock           *atomic.Uint64
+	routeSeq                uint64
+	lastRTT                 time.Duration
+	lastTransition          *RouteEvent
+	upgradeCount            int
+	downgradeCount          int
+	updatedAt               time.Time
+	suspended               bool
+	closed                  bool
 }
 
 // NewTransport creates a lazy Noise_XK Transport; no socket is opened until
@@ -265,17 +266,12 @@ func (t *Transport) ActiveRoute() (tier, endpoint string) {
 }
 
 // RTT returns the most recently measured round-trip latency of the active
-// Noise_XK session (from handshake or control ping/pong).
+// Noise_XK session (from handshake or control ping/pong), published atomically
+// alongside routeSeq under t.mu.
 func (t *Transport) RTT() time.Duration {
 	t.mu.RLock()
-	sess := t.session
 	last := t.lastRTT
 	t.mu.RUnlock()
-	if sess != nil && sess.Err() == nil {
-		if srtt := sess.RTT(); srtt > 0 {
-			return srtt
-		}
-	}
 	return last
 }
 
@@ -302,7 +298,9 @@ func (t *Transport) DiagnosticsWithSeq() (RouteDiagnostics, uint64) {
 
 	t.mu.Lock()
 	if t.session != nil && t.session.Err() != nil {
+		t.lastClosedActiveSession = t.session
 		t.session = nil
+		t.lastRTT = 0
 		t.routeSeq = t.routeSeqClock.Add(1)
 	}
 	diag, seq := t.diagnosticsLocked(), t.routeSeq
@@ -311,18 +309,12 @@ func (t *Transport) DiagnosticsWithSeq() (RouteDiagnostics, uint64) {
 }
 
 func (t *Transport) diagnosticsLocked() RouteDiagnostics {
-	rtt := t.lastRTT
-	if t.session != nil && t.session.Err() == nil {
-		if srtt := t.session.RTT(); srtt > 0 {
-			rtt = srtt
-		}
-	}
 	diag := RouteDiagnostics{
 		ActiveTier:        t.activeTier,
 		ActiveEndpoint:    t.activeEndpoint,
 		PreferredRoute:    t.preferredRoute,
 		EndToEndEncrypted: t.activeTier != "" && t.session != nil && t.session.Err() == nil,
-		RTTMs:             rtt.Milliseconds(),
+		RTTMs:             t.lastRTT.Milliseconds(),
 		UpgradeCount:      t.upgradeCount,
 		DowngradeCount:    t.downgradeCount,
 		UpdatedAt:         t.updatedAt,
@@ -510,7 +502,8 @@ func (t *Transport) StaticPublicKeyFor(endpointURL string) string {
 }
 
 // SetRelayRoutes refreshes retries after an explicit edit, including removal.
-// It reports whether a live route was withdrawn. Direct sessions stay up.
+// It reports whether an active Relay route (live or disconnected) was withdrawn.
+// Direct sessions stay up.
 func (t *Transport) SetRelayRoutes(manual string, urls []string) bool {
 	t.mu.Lock()
 	t.manualRelayURL = manual
@@ -521,14 +514,15 @@ func (t *Transport) SetRelayRoutes(manual string, urls []string) bool {
 	}
 	removed := t.session
 	t.session = nil
+	t.lastClosedActiveSession = nil
 	t.activeTier, t.activeEndpoint = "", ""
-	t.routeSeq = t.routeSeqClock.Add(1)
 	t.lastRTT = 0
+	t.routeSeq = t.routeSeqClock.Add(1)
 	t.mu.Unlock()
 	if removed != nil {
 		_ = removed.Close()
 	}
-	return removed != nil
+	return true
 }
 
 // UpdateEndpoints replaces the configured LAN, Tailscale, and Relay candidate
@@ -756,6 +750,14 @@ func (t *Transport) tryLANUpgrade(ctx context.Context, canInstall func() bool, s
 				if t.isClosed() {
 					return false, t.Diagnostics(), nil, ErrSessionClosed
 				}
+				if sessErr := sess.Err(); sessErr != nil && !t.Suspended() && (canInstall == nil || canInstall()) {
+					lastErr = sessErr
+					if IsPhoneRevokedError(sessErr) {
+						revokedErr = sessErr
+						return false, t.Diagnostics(), nil, sessErr
+					}
+					continue
+				}
 				return false, t.Diagnostics(), nil, context.Canceled
 			}
 			pendingCbs = cbs
@@ -810,6 +812,11 @@ func (t *Transport) dialOne(
 			t.handleSessionRevoked(s, err)
 		},
 		OnClosed: func(closedSess *Session) {
+			sessMu.Lock()
+			if sessRef == nil {
+				sessRef = closedSess
+			}
+			sessMu.Unlock()
 			t.onSessionClosed(closedSess)
 		},
 	})
@@ -829,6 +836,8 @@ func (t *Transport) onSessionClosed(sess *Session) {
 	t.mu.Lock()
 	if t.session == sess {
 		t.session = nil
+		t.lastClosedActiveSession = sess
+		t.lastRTT = 0
 		t.routeSeq = t.routeSeqClock.Add(1)
 	}
 	t.mu.Unlock()
@@ -854,10 +863,25 @@ func (t *Transport) handleSessionRevoked(sess *Session, err error) {
 	if !IsPhoneRevokedError(err) {
 		return
 	}
-	t.mu.RLock()
-	active := !t.closed && (sess == nil || t.session == sess)
+	t.mu.Lock()
+	active := false
+	if !t.closed {
+		switch {
+		case sess == nil:
+			active = true
+		case t.session == sess:
+			active = true
+			t.session = nil
+			t.lastClosedActiveSession = nil
+			t.lastRTT = 0
+			t.routeSeq = t.routeSeqClock.Add(1)
+		case t.session == nil && t.lastClosedActiveSession == sess:
+			active = true
+			t.lastClosedActiveSession = nil
+		}
+	}
 	cb := t.onRevoked
-	t.mu.RUnlock()
+	t.mu.Unlock()
 	if active && cb != nil {
 		cb(err)
 	}
@@ -972,6 +996,20 @@ func (t *Transport) dialCandidates(ctx context.Context, hello HelloPayload, forc
 			}
 			installed, _, cbs := t.installSessionForCtx(nil, sess, cand.Tier, cand.URL, installReason, hadHigherTierFailure, false, false, nil)
 			if !installed {
+				if t.isClosed() {
+					return nil, ErrSessionClosed
+				}
+				if sessErr := sess.Err(); sessErr != nil {
+					lastErr = sessErr
+					if cand.Tier == RouteLAN || cand.Tier == RouteTailscale || cand.Tier == RouteVPN {
+						hadHigherTierFailure = true
+					}
+					if IsPhoneRevokedError(sessErr) {
+						revokedErr = sessErr
+						return nil, sessErr
+					}
+					continue
+				}
 				return nil, ErrSessionClosed
 			}
 			pendingCbs = cbs
@@ -1066,12 +1104,17 @@ func (t *Transport) installSessionForCtx(
 	suppressRouteCallbacks bool,
 	canInstall func() bool,
 ) (bool, *RouteEvent, *sessionInstallCallbacks) {
+	if sess == nil {
+		return false, nil, nil
+	}
 	welcome := sess.Welcome()
 	now := time.Now().UTC()
 	t.mu.Lock()
 	// Reject a dial that completed after close, route withdrawal, suspension,
-	// caller context cancellation, or a superseded resume epoch.
+	// caller context cancellation, a superseded resume epoch, or an already-closed
+	// candidate session so healthy sessions and route diagnostics stay untouched.
 	if t.closed ||
+		sess.Err() != nil ||
 		(rejectIfSuspended && t.suspended) ||
 		(ctx != nil && ctx.Err() != nil) ||
 		(canInstall != nil && !canInstall()) ||
@@ -1083,16 +1126,15 @@ func (t *Transport) installSessionForCtx(
 	old := t.session
 	prevTier := t.activeTier
 	prevEndpoint := t.activeEndpoint
-	if sess.Err() == nil {
-		t.session = sess
-	} else {
-		t.session = nil
-	}
+	t.session = sess
+	t.lastClosedActiveSession = nil
 	t.activeTier = tier
 	t.activeEndpoint = endpoint
 	t.routeSeq = t.routeSeqClock.Add(1)
 	if srtt := sess.RTT(); srtt > 0 {
 		t.lastRTT = srtt
+	} else {
+		t.lastRTT = 0
 	}
 	t.updatedAt = now
 	// Merge newly advertised LAN, virtual LAN (VPN), and Relay URLs from the
@@ -1270,8 +1312,10 @@ func (t *Transport) Close() error {
 	t.closed = true
 	sess := t.session
 	t.session = nil
+	t.lastClosedActiveSession = nil
 	t.activeTier = ""
 	t.activeEndpoint = ""
+	t.lastRTT = 0
 	t.routeSeq = t.routeSeqClock.Add(1)
 	t.phoneKey.Zero()
 	t.mu.Unlock()

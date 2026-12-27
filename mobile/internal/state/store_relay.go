@@ -783,29 +783,32 @@ func (s *AppStore) UpdateSavedHostRelay(hostID string, update config.HostRelayUp
 						}
 					}
 				} else if update.PreferredRoute != nil {
-					if snap.Diag.ActiveTier != "" {
-						s.applyClientRouteSnapshotLocked(snap)
-					} else if snap.Seq > s.lastCommittedRouteSeq {
-						s.lastCommittedRouteSeq = snap.Seq
-					}
+					s.syncPreferredRouteLocked(client, h.EffectivePreferredRoute())
 				}
 			}
 			s.mu.Unlock()
 		} else if update.PreferredRoute != nil {
 			s.mu.Lock()
 			if s.connGen == gen && s.client == client {
-				snap := client.RouteStateSnapshot()
-				if snap.Diag.ActiveTier != "" {
-					s.applyClientRouteSnapshotLocked(snap)
-				} else if snap.Seq > s.lastCommittedRouteSeq {
-					s.lastCommittedRouteSeq = snap.Seq
-				}
+				s.syncPreferredRouteLocked(client, h.EffectivePreferredRoute())
 			}
 			s.mu.Unlock()
 		}
 	}
 	s.notify()
 	return nil
+}
+
+func (s *AppStore) syncPreferredRouteLocked(client *api.Client, pref string) {
+	snap := client.RouteStateSnapshot()
+	if snap.Diag.ActiveTier != "" {
+		s.applyClientRouteSnapshotLocked(snap)
+		return
+	}
+	s.routeDiag.PreferredRoute = relaytransport.NormalizePreferredRoute(pref)
+	if snap.Seq > s.lastCommittedRouteSeq {
+		s.lastCommittedRouteSeq = snap.Seq
+	}
 }
 
 // SetHostPreferredRoute changes the 3-tier route preference ("auto", "lan",
@@ -820,10 +823,41 @@ func (s *AppStore) SetHostPreferredRoute(ctx context.Context, hostID, route stri
 		s.SetTransientError(api.PresentError(err))
 		return err
 	}
-	session, ah, hasActive := s.sessionWithHostFor(ctx)
-	if hasActive && ah.ID == hostID && session.Client != nil {
+	var (
+		connClient *api.Client
+		connGen    uint64
+		online     bool
+	)
+	s.mu.RLock()
+	session := sessionFor(ctx, s.outboxSessionLocked())
+	ah, hasActive := config.HostProfile{}, false
+	if s.cfg != nil {
+		if h, ok := s.cfg.ActiveHost(); ok &&
+			(s.identityHostID == "" || h.ID == s.identityHostID) &&
+			(s.profileAddedAt.IsZero() || s.profileAddedAt.Equal(h.AddedAt)) {
+			ah, hasActive = h, true
+		}
+	}
+	if hasActive && ah.ID == hostID && s.client != nil && s.phase != PhaseExpired {
+		connClient = s.client
+		connGen = s.connGen
+		online = s.online
+	}
+	s.mu.RUnlock()
+
+	if connClient != nil {
+		connClient.SetPreferredRoute(pref)
+		if !online || session.Client == nil || session.Client != connClient {
+			s.mu.Lock()
+			if s.connGen == connGen && s.client == connClient {
+				s.syncPreferredRouteLocked(connClient, pref)
+			}
+			s.mu.Unlock()
+			s.ClearTransientError()
+			s.notify()
+			return nil
+		}
 		client := session.Client
-		client.SetPreferredRoute(pref)
 		probeCtx, release := session.Bind(ctx)
 		defer release()
 		res, err := client.ProbeAndSelectEndpoint(probeCtx, discovery.DefaultLANProbeTimeout)
@@ -835,12 +869,7 @@ func (s *AppStore) SetHostPreferredRoute(ctx context.Context, hostID, route stri
 			s.mu.Lock()
 			matchedConn := s.connGen == session.connGen && s.client == client
 			if matchedConn {
-				snap := client.RouteStateSnapshot()
-				if snap.Diag.ActiveTier != "" {
-					s.applyClientRouteSnapshotLocked(snap)
-				} else if snap.Seq > s.lastCommittedRouteSeq {
-					s.lastCommittedRouteSeq = snap.Seq
-				}
+				s.syncPreferredRouteLocked(client, pref)
 			}
 			matchedSession := s.sameWorkspaceSessionLocked(session)
 			if matchedSession {
