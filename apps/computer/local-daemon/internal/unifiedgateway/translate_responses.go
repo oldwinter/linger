@@ -261,6 +261,8 @@ func (s *Service) handleResponses(w http.ResponseWriter, r *http.Request, bounda
 		return
 	}
 	defer resp.Body.Close()
+	stopOMLXAbort := armOMLXStreamAbort(upCtx, s.httpClient, model, resp)
+	defer stopOMLXAbort()
 
 	idleReader := newIdleTimeoutReader(resp.Body, s.upstreamIdleTimeout, cancelUpstream)
 	defer idleReader.Stop()

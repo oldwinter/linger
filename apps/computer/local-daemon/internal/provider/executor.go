@@ -157,6 +157,12 @@ type OperationSpec struct {
 	// GitGateway optionally binds this Operation to a host-side loopback
 	// scoped Git & GitHub capability lease (never exposing host PAT/SSH/Keychain).
 	GitGateway *GitGatewayBinding
+	// Ephemeral marks an isolated incognito/ephemeral session so local oMLX
+	// requests send X-oMLX-Cache: off and neither read nor write prefix cache.
+	Ephemeral bool
+	// OMLXController bridges a managed loopback oMLX backend into Pi turns for
+	// per-request prefill progress polling and single-request abort.
+	OMLXController native.OMLXRequestController `json:"-"`
 }
 
 // ExternalGatewayBinding holds the capability-scoped loopback proxy endpoints
@@ -937,12 +943,15 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			environment["LINGER_PI_SESSION_ROOT"] = filepath.Join(runtimeHome.Path, "sessions")
 		}
 		for k := range environment {
-			if strings.EqualFold(k, native.PiPrefillProgressEnvKey) {
+			if strings.EqualFold(k, native.PiPrefillProgressEnvKey) || strings.EqualFold(k, native.PiOMLXCacheOffEnvKey) {
 				delete(environment, k)
 			}
 		}
 		if (spec.OperationKind == "run.start" || spec.OperationKind == operationProviderPrepareKind) && spec.SupportsActivityProgress && native.IsPolyStrataLocalEngine(spec.LocalEngine) {
 			environment[native.PiPrefillProgressEnvKey] = "1"
+		}
+		if spec.Ephemeral && (native.IsOMLXLocalEngine(spec.LocalEngine) || native.IsOMLXPiModel(spec.Model)) {
+			environment[native.PiOMLXCacheOffEnvKey] = "1"
 		}
 	}
 	if e.RuntimeHomeRoot != "" && spec.Provider == "antigravity" {
@@ -1282,6 +1291,8 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		PiConfigDigest:             piConfigDigest,
 		ResidentSkillDigest:        residentSkillDigest,
 		LocalEngine:                spec.LocalEngine,
+		OMLXController:             spec.OMLXController,
+		OMLXPrefillProgress:        (spec.OperationKind == "run.start" || spec.OperationKind == operationProviderPrepareKind) && spec.SupportsActivityProgress && (native.IsOMLXLocalEngine(spec.LocalEngine) || native.IsOMLXPiModel(spec.Model)),
 		SandboxPolicy:              sandboxPolicy,
 		SandboxApplyOptions:        sandboxOpts,
 		OnSandboxCleanup:           registerSandboxCleanup,

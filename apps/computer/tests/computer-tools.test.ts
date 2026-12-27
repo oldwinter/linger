@@ -7989,6 +7989,7 @@ it("supports oMLX prefix warmup, cache-store-off compaction headers, deferred ex
             provider: "localmodels-lib-omlx-qwen35",
             id: "Qwen3.5-9B-oQ4e",
             api: "openai-completions",
+            baseUrl: "http://127.0.0.1:8000/v1",
             contextWindow: 32768,
             maxTokens: 4096,
           },

@@ -19,6 +19,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
 	"github.com/simplexai-labs/linger/secguard-go/netaddr"
 )
 
@@ -1355,6 +1356,34 @@ func forwardUpstreamJSONRequestWithTimeout(
 		timer.Stop()
 	}
 	return resp, timedOut.Load(), doErr
+}
+
+// armOMLXStreamAbort registers a cancellation callback on upCtx when the
+// upstream response belongs to a local oMLX server and returned
+// X-oMLX-Request-ID. On normal completion, callers invoke the returned stop
+// function before canceling upCtx so no abort request or goroutine is spawned.
+func armOMLXStreamAbort(
+	upCtx context.Context,
+	client *http.Client,
+	model ModelInfo,
+	resp *http.Response,
+) func() {
+	if resp == nil || upCtx == nil {
+		return func() {}
+	}
+	if !strings.EqualFold(strings.TrimSpace(model.Engine), localmodels.EngineOMLX) {
+		return func() {}
+	}
+	reqID := strings.TrimSpace(resp.Header.Get(localmodels.OMLXRequestIDHeader))
+	if reqID == "" {
+		return func() {}
+	}
+	stop := context.AfterFunc(upCtx, func() {
+		_ = localmodels.AbortOMLXRequest(upCtx, client, model.BaseURL, model.APIKey, model.ServedModel, reqID)
+	})
+	return func() {
+		stop()
+	}
 }
 
 func readUpstreamErrorMessage(statusCode int, body io.Reader) (string, error) {
