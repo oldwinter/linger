@@ -3,10 +3,12 @@ package permission
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -72,11 +74,6 @@ func TestReviewerReadOnlySweepAllowsOnlyReadToolsAndAllowlistedShell(t *testing.
 	if err := os.MkdirAll(repoDir, 0o755); err != nil {
 		t.Fatalf("mkdir repo: %v", err)
 	}
-	repoSlash := filepath.ToSlash(repoDir)
-	gitCRepoCmd := "git -C " + repoSlash + " log -n 10 --oneline"
-	if strings.ContainsAny(repoSlash, " \t") {
-		gitCRepoCmd = "git -C '" + repoSlash + "' log -n 10 --oneline"
-	}
 
 	reviewer := &Reviewer{
 		Requester: panicRequester{t: t},
@@ -93,13 +90,14 @@ func TestReviewerReadOnlySweepAllowsOnlyReadToolsAndAllowlistedShell(t *testing.
 
 	allowedTools := []Request{
 		{Action: Action{Tool: "Read", Input: `{"file_path":"README.md"}`}},
+		{Action: Action{Tool: "Read", Input: `{"file_path":` + jsonString(t, filepath.Join(repoDir, "README.md")) + `}`}},
 		{Action: Action{Tool: "Grep", Input: `{"pattern":"TODO"}`}},
 		{Action: Action{Tool: "Glob", Input: `{"pattern":"**/*.go"}`}},
 		{Action: Action{Tool: "LS", Input: `{"path":"."}`}},
 		{Action: Action{Tool: "read_file", Input: `{"path":"go.mod"}`}},
 		{Action: Action{Tool: "grep_search", Input: `{"query":"func main"}`}},
 		{Action: Action{Tool: "Bash", Command: "git status --short"}},
-		{Action: Action{Tool: "Bash", Command: gitCRepoCmd}},
+		{Action: Action{Tool: "Bash", Input: `{"command":"git status","cwd":` + jsonString(t, repoDir) + `}`}},
 		{Action: Action{Tool: "Bash", Command: "git -C repo log -n 10 --oneline"}},
 		{Action: Action{Tool: "Bash", Command: `git log -S"foo"`}},
 		{Action: Action{Tool: "Bash", Command: "git log -S'foo'"}},
@@ -162,6 +160,92 @@ func TestReviewerReadOnlySweepAllowsOnlyReadToolsAndAllowlistedShell(t *testing.
 		verdict := reviewer.Review(context.Background(), req)
 		if verdict.Decision != Allow {
 			t.Fatalf("tool=%q cmd=%q denied unexpectedly: %+v", req.Action.Tool, req.Action.Command, verdict)
+		}
+	}
+
+	// Verify native t.TempDir() paths (including Windows drive roots and legal
+	// directory characters such as spaces, Unicode, parens, ampersands,
+	// apostrophes, or percent signs) via structured argv validation and direct
+	// path confinement so TMPDIR contents cannot trip strict shell lexing.
+	specialDirs := []string{
+		repoDir,
+		filepath.ToSlash(repoDir),
+	}
+	for _, subName := range []string{"plain", "New Folder", "\u7528\u6237", "win(11)", "Acme&Co", "O'Connor", "100%OS%"} {
+		dir := filepath.Join(workspace, subName, "repo")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("mkdir %q: %v", subName, err)
+		}
+		specialDirs = append(specialDirs, dir, filepath.ToSlash(dir))
+	}
+	for _, nativeRepo := range specialDirs {
+		inv, ok, reason := ValidateReadOnlyGitInWorkspace(
+			[]string{"-C", nativeRepo, "log", "-n", "10", "--oneline"},
+			workspace,
+		)
+		if !ok {
+			t.Fatalf("ValidateReadOnlyGitInWorkspace(-C %q) denied unexpectedly: %s", nativeRepo, reason)
+		}
+		if inv.Subcommand != "log" || len(inv.GlobalCDirs) != 1 || inv.GlobalCDirs[0] != nativeRepo {
+			t.Fatalf("ValidateReadOnlyGitInWorkspace(-C %q) = %+v", nativeRepo, inv)
+		}
+		if reason := confineSweepPath(nativeRepo, workspace); reason != "" {
+			t.Fatalf("confineSweepPath(%q, %q) denied unexpectedly: %s", nativeRepo, workspace, reason)
+		}
+	}
+
+	// Verify allowlisted shell parsing of absolute `git -C` paths using
+	// controlled OS-native absolute fixtures independent of the host TMPDIR.
+	shellFixtures := []struct {
+		name      string
+		workspace string
+		cmd       string
+	}{
+		{
+			name:      "unquoted absolute path",
+			workspace: "/linger-test/workspace",
+			cmd:       "git -C /linger-test/workspace/repo log -n 10 --oneline",
+		},
+		{
+			name:      "quoted space absolute path",
+			workspace: "/linger-test/New Folder/workspace",
+			cmd:       "git -C '/linger-test/New Folder/workspace/repo' log -n 10 --oneline",
+		},
+	}
+	if runtime.GOOS == "windows" {
+		shellFixtures = []struct {
+			name      string
+			workspace string
+			cmd       string
+		}{
+			{
+				name:      "unquoted windows absolute path",
+				workspace: `C:\linger-test\workspace`,
+				cmd:       "git -C C:/linger-test/workspace/repo log -n 10 --oneline",
+			},
+			{
+				name:      "quoted space windows absolute path",
+				workspace: `C:\linger-test\New Folder\workspace`,
+				cmd:       "git -C 'C:/linger-test/New Folder/workspace/repo' log -n 10 --oneline",
+			},
+		}
+	}
+	for _, tc := range shellFixtures {
+		fixtureReviewer := &Reviewer{
+			Requester: panicRequester{t: t},
+			Mode:      PolicyModeReadOnlySweep,
+			LocalAllowed: func(string, string) bool {
+				return true
+			},
+			Environment: Environment{
+				Workspace: tc.workspace,
+			},
+		}
+		verdict := fixtureReviewer.Review(context.Background(), Request{
+			Action: Action{Tool: "Bash", Command: tc.cmd},
+		})
+		if verdict.Decision != Allow {
+			t.Fatalf("%s: cmd=%q denied unexpectedly: %+v", tc.name, tc.cmd, verdict)
 		}
 	}
 }
@@ -829,6 +913,211 @@ func TestGitSpecColonRemainderAndWindowsDrivePaths(t *testing.T) {
 		}, workspace)
 		if verdict.Decision != Deny {
 			t.Fatalf("EvaluateReadOnlySweep(%q) = %+v, want Deny", cmd, verdict)
+		}
+	}
+}
+
+func TestEvalSweepSymlinksRejectsRegularFileParentAndNarrowsWindowsWildcards(t *testing.T) {
+	t.Parallel()
+
+	ws := filepath.Join(t.TempDir(), "workspace")
+	sub := filepath.Join(ws, "sub")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatalf("mkdir sub: %v", err)
+	}
+	readmePath := filepath.Join(ws, "README.md")
+	if err := os.WriteFile(readmePath, []byte("hello\n"), 0o644); err != nil {
+		t.Fatalf("write README.md: %v", err)
+	}
+	nestedFile := filepath.Join(sub, "notes.txt")
+	if err := os.WriteFile(nestedFile, []byte("notes\n"), 0o644); err != nil {
+		t.Fatalf("write notes.txt: %v", err)
+	}
+
+	// Regular files must never be accepted as parent directories for wildcard
+	// patterns or child paths.
+	denied := []struct {
+		name string
+		req  Request
+	}{
+		{"glob under regular file", Request{Action: Action{Tool: "Glob", Input: `{"pattern":"README.md/*.go"}`}}},
+		{"recursive glob under regular file", Request{Action: Action{Tool: "Glob", Input: `{"pattern":"README.md/**/*.go"}`}}},
+		{"question wildcard under regular file", Request{Action: Action{Tool: "Glob", Input: `{"pattern":"README.md/file?.go"}`}}},
+		{"glob under nested regular file", Request{Action: Action{Tool: "Glob", Input: `{"pattern":"sub/notes.txt/*.go"}`}}},
+		{"read child under regular file", Request{Action: Action{Tool: "Read", Input: `{"file_path":"README.md/child.txt"}`}}},
+	}
+	for _, tc := range denied {
+		t.Run(tc.name, func(t *testing.T) {
+			verdict := EvaluateReadOnlySweep(tc.req, ws)
+			if verdict.Decision != Deny {
+				t.Fatalf("%s: got %+v, want Deny", tc.name, verdict)
+			}
+			if !strings.HasPrefix(verdict.Message, ReadOnlySweepBlockedPrefix) {
+				t.Fatalf("%s: message=%q, want prefix %q", tc.name, verdict.Message, ReadOnlySweepBlockedPrefix)
+			}
+		})
+	}
+
+	for _, badTarget := range []string{
+		filepath.Join(ws, "README.md", "*.go"),
+		filepath.Join(ws, "README.md", "nested", "*.go"),
+		filepath.Join(ws, "README.md", "child.txt"),
+		filepath.Join(sub, "notes.txt", "*.go"),
+	} {
+		if resolved, err := evalSweepSymlinksWithMissingTail(badTarget); err == nil {
+			t.Fatalf("evalSweepSymlinksWithMissingTail(%q) = %q, nil; want ENOTDIR error", badTarget, resolved)
+		} else if !errors.Is(err, syscall.ENOTDIR) {
+			t.Fatalf("evalSweepSymlinksWithMissingTail(%q) error = %v, want ENOTDIR", badTarget, err)
+		}
+	}
+
+	if runtime.GOOS != "windows" {
+		fileLink := filepath.Join(ws, "readme_link")
+		if err := os.Symlink(readmePath, fileLink); err != nil {
+			t.Fatalf("symlink readme_link: %v", err)
+		}
+		verdict := EvaluateReadOnlySweep(Request{
+			Action: Action{Tool: "Glob", Input: `{"pattern":"readme_link/*.go"}`},
+		}, ws)
+		if verdict.Decision != Deny {
+			t.Fatalf("glob under symlink-to-regular-file got %+v, want Deny", verdict)
+		}
+	}
+
+	// Valid directory wildcard expansions and existing regular files stay allowed.
+	allowed := []Request{
+		{Action: Action{Tool: "Read", Input: `{"file_path":"README.md"}`}},
+		{Action: Action{Tool: "Glob", Input: `{"pattern":"*.go"}`}},
+		{Action: Action{Tool: "Glob", Input: `{"pattern":"**/*.go"}`}},
+		{Action: Action{Tool: "Glob", Input: `{"pattern":"sub/*.go"}`}},
+		{Action: Action{Tool: "Glob", Input: `{"pattern":"sub/file?.go"}`}},
+		{Action: Action{Tool: "Glob", Input: `{"pattern":"sub/missing/*.go"}`}},
+		{Action: Action{Tool: "Glob", Input: `{"pattern":"**/README.md"}`}},
+	}
+	for _, req := range allowed {
+		verdict := EvaluateReadOnlySweep(req, ws)
+		if verdict.Decision != Allow {
+			t.Fatalf("allowed req %+v denied unexpectedly: %+v", req, verdict)
+		}
+	}
+
+	resolvedWS, err := filepath.EvalSymlinks(ws)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(ws): %v", err)
+	}
+	for _, relPattern := range []string{
+		filepath.Join("sub", "*.go"),
+		filepath.Join("sub", "file?.go"),
+		filepath.Join("**", "README.md"),
+	} {
+		got, err := evalSweepSymlinksWithMissingTail(filepath.Join(ws, relPattern))
+		if err != nil {
+			t.Fatalf("evalSweepSymlinksWithMissingTail(%q) unexpected error: %v", relPattern, err)
+		}
+		want := filepath.Clean(filepath.Join(resolvedWS, relPattern))
+		if got != want {
+			t.Fatalf("evalSweepSymlinksWithMissingTail(%q) = %q, want %q", relPattern, got, want)
+		}
+	}
+
+	// Verify Windows wildcard fallback narrows strictly to ERROR_INVALID_NAME
+	// on wildcard segments and never swallows ENOTDIR, permission errors, or
+	// non-wildcard invalid-name errors.
+	errCases := []struct {
+		name string
+		goos string
+		cur  string
+		err  error
+		want bool
+	}{
+		{
+			name: "windows star leaf invalid name",
+			goos: "windows",
+			cur:  `C:\ws\sub\*.go`,
+			err:  &os.PathError{Op: "CreateFile", Path: `C:\ws\sub\*.go`, Err: windowsErrorInvalidName},
+			want: true,
+		},
+		{
+			name: "windows question leaf invalid name",
+			goos: "windows",
+			cur:  `C:\ws\sub\file?.go`,
+			err:  &os.PathError{Op: "CreateFile", Path: `C:\ws\sub\file?.go`, Err: windowsErrorInvalidName},
+			want: true,
+		},
+		{
+			name: "windows intermediate globstar invalid name",
+			goos: "windows",
+			cur:  `C:\ws\**\README.md`,
+			err:  &os.PathError{Op: "CreateFile", Path: `C:\ws\**`, Err: windowsErrorInvalidName},
+			want: true,
+		},
+		{
+			name: "windows extended length prefix with wildcard leaf",
+			goos: "windows",
+			cur:  `\\?\C:\ws\sub\*.go`,
+			err:  &os.PathError{Op: "CreateFile", Path: `\\?\C:\ws\sub\*.go`, Err: windowsErrorInvalidName},
+			want: true,
+		},
+		{
+			name: "windows raw invalid name fallback with wildcard",
+			goos: "windows",
+			cur:  `C:\ws\sub\*.go`,
+			err:  windowsErrorInvalidName,
+			want: true,
+		},
+		{
+			name: "windows ENOTDIR with wildcard must not be swallowed",
+			goos: "windows",
+			cur:  `C:\ws\README.md\*.go`,
+			err:  syscall.ENOTDIR,
+			want: false,
+		},
+		{
+			name: "windows permission error with wildcard must not be swallowed",
+			goos: "windows",
+			cur:  `C:\ws\secret\*.go`,
+			err:  os.ErrPermission,
+			want: false,
+		},
+		{
+			name: "windows symlink loop error with wildcard must not be swallowed",
+			goos: "windows",
+			cur:  `C:\ws\loop\*.go`,
+			err:  errors.New("EvalSymlinks: too many links"),
+			want: false,
+		},
+		{
+			name: "windows non-wildcard failing segment before wildcard leaf",
+			goos: "windows",
+			cur:  `C:\ws\bad:name\*.go`,
+			err:  &os.PathError{Op: "CreateFile", Path: `C:\ws\bad:name`, Err: windowsErrorInvalidName},
+			want: false,
+		},
+		{
+			name: "windows extended length prefix question mark is not a wildcard",
+			goos: "windows",
+			cur:  `\\?\C:\ws\bad:name`,
+			err:  &os.PathError{Op: "CreateFile", Path: `\\?\C:\ws\bad:name`, Err: windowsErrorInvalidName},
+			want: false,
+		},
+		{
+			name: "darwin never uses windows wildcard fallback",
+			goos: "darwin",
+			cur:  `/ws/sub/*.go`,
+			err:  &os.PathError{Op: "lstat", Path: `/ws/sub/*.go`, Err: windowsErrorInvalidName},
+			want: false,
+		},
+		{
+			name: "linux never uses windows wildcard fallback",
+			goos: "linux",
+			cur:  `/ws/sub/*.go`,
+			err:  &os.PathError{Op: "lstat", Path: `/ws/sub/*.go`, Err: windowsErrorInvalidName},
+			want: false,
+		},
+	}
+	for _, tc := range errCases {
+		if got := isWindowsWildcardInvalidNameErr(tc.goos, tc.cur, tc.err); got != tc.want {
+			t.Fatalf("%s: isWindowsWildcardInvalidNameErr(%q, %q, %v) = %v, want %v", tc.name, tc.goos, tc.cur, tc.err, got, tc.want)
 		}
 	}
 }
