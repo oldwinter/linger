@@ -8,6 +8,14 @@ import {
 } from "./command-input.js";
 import { pendingConfirmationOutputSchema } from "./confirmation-contract.js";
 import { displayText } from "./display-text.js";
+import {
+  dryRunCommandOptions,
+  dryRunInputSchemaProperties,
+  isDryRunPlanResult,
+  parseDryRunFlags,
+  renderDryRunPlan,
+  withDryRunOutputSchema,
+} from "./dry-run-contract.js";
 import { operationHeaders, teamHubData } from "./http-client.js";
 import {
   conflictingFlags,
@@ -516,19 +524,24 @@ export const widgetsCommandDefinitions: readonly CommandDefinition[] = [
       "remove live card",
       "destroy pinned card",
     ],
-    usage: ["<widget-id> [--rationale <reason>] [flags]"],
+    usage: [
+      "<widget-id> [--rationale <reason>] [--dry-run] [--expected-version <token>] [flags]",
+    ],
     arguments: ["<widget-id>  Explicit pinned widget ID to delete."],
     options: {
       "--rationale": {
         description:
           "Optional reason shown on the Sponsor widget deletion confirmation card (1-240 characters).",
       },
+      ...dryRunCommandOptions,
     },
     examples: [
-      'teamhub widgets delete pwid_123 --rationale "Sprint finished" --json',
+      "teamhub widgets delete pwid_123 --dry-run --json",
+      'teamhub widgets delete pwid_123 --rationale "Sprint finished" --expected-version pwidv1:0123456789abcdef --json',
     ],
     notes: [
       "Requires explicit Sponsor approval on a cli_action_confirmation card with TOCTOU verification (exits with code 6).",
+      "Use --dry-run to inspect the deletion plan and state version without creating a confirmation card (exits with code 0); pass --expected-version on apply to enforce TOCTOU.",
     ],
     inputSchema: {
       type: "object",
@@ -537,20 +550,23 @@ export const widgetsCommandDefinitions: readonly CommandDefinition[] = [
       properties: {
         widget_id: { type: "string", minLength: 1, maxLength: 128 },
         rationale: { type: "string", maxLength: 240 },
+        ...dryRunInputSchemaProperties,
       },
     },
-    outputSchema: pendingConfirmationOutputSchema,
+    outputSchema: withDryRunOutputSchema(pendingConfirmationOutputSchema),
     async normalize(args) {
       assertPositionals(args, 1);
       const widgetId = validateWidgetIdentifier(
         args.positionals[0]!,
         "widget_id",
       );
+      const dryRunFlags = parseDryRunFlags(args);
       const rationale = parseRationaleFlag(option(args, "--rationale"));
       return {
         input: {
           widget_id: widgetId,
           ...(rationale !== undefined ? { rationale } : {}),
+          ...dryRunFlags,
         },
       };
     },
@@ -566,7 +582,9 @@ export const widgetsCommandDefinitions: readonly CommandDefinition[] = [
       );
     },
     render(result) {
-      return `Pinned widget deletion requested (${widgetText(result.approval_request_id)}).`;
+      return isDryRunPlanResult(result)
+        ? renderDryRunPlan(result, { command: ["widgets", "delete"] })
+        : `Pinned widget deletion requested (${widgetText(result.approval_request_id)}).`;
     },
   },
 ];

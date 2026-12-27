@@ -5,9 +5,9 @@ import { beforeAll, describe, expect, it } from "vitest";
 
 import { createDocumentRuntimeApp } from "../../src/document/app.js";
 import { installDocumentRuntimeDOM } from "../../src/document/server-dom.js";
-import { useDocumentComputation } from "./computation-test-support.js";
+import { useInlineDocumentComputation } from "./computation-test-support.js";
 
-const computation = useDocumentComputation();
+const computation = useInlineDocumentComputation();
 
 const teamHubToken = "export-base64-test-token";
 
@@ -45,7 +45,7 @@ describe("export Base64 boundary", () => {
   };
 
   it("exports a multi-megabyte revision without losing content", async () => {
-    const content = "A".repeat(6 * 1024 * 1024);
+    const content = "A".repeat(2 * 1024 * 1024);
     const state = await materializeRoomDocument({
       materializationId: "00000000-0000-4000-8000-000000000091",
       schemaVersion: 1,

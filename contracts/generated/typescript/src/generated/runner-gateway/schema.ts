@@ -445,6 +445,7 @@ export const runnerGatewayEnvelopeSchema = {
         "dsh_extensions",
         "model_response_truncation",
         "system_telemetry_pinned_source",
+        "runtime_diagnostics_pending",
       ],
     },
     ReasoningEffort: {
@@ -7518,6 +7519,12 @@ export const runnerGatewayEnvelopeSchema = {
       pattern: "^(auto|[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*)$",
       maxLength: 32,
     },
+    LocalSpokenLanguage: {
+      type: "string",
+      pattern: "^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*$",
+      minLength: 2,
+      maxLength: 32,
+    },
     LocalSpeechEngine: {
       description:
         "Speech inference engine identifier (such as sherpa-onnx, whisper.cpp, or a newer localmodels speech engine). Engines outside sherpa-onnx and whisper.cpp travel only when runner.welcome service_features names local_speech_forward_compat.",
@@ -8074,6 +8081,22 @@ export const runnerGatewayEnvelopeSchema = {
             },
             language: {
               $ref: "#/$defs/LocalSpeechLanguage",
+            },
+            spoken_languages: {
+              type: "array",
+              maxItems: 8,
+              items: {
+                $ref: "#/$defs/LocalSpokenLanguage",
+              },
+            },
+            custom_vocabulary: {
+              type: "array",
+              maxItems: 200,
+              items: {
+                type: "string",
+                minLength: 1,
+                maxLength: 64,
+              },
             },
             use_gpu: {
               type: "boolean",
@@ -9456,6 +9479,11 @@ export const runnerGatewayEnvelopeSchema = {
         },
         runtime_diagnostics: {
           $ref: "#/$defs/RuntimeDiagnostics",
+        },
+        runtime_diagnostics_pending: {
+          description:
+            "Sent only when runner.welcome service_features advertises runtime_diagnostics_pending.",
+          type: "boolean",
         },
         windows_git_bash: {
           description:

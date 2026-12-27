@@ -103,6 +103,7 @@ func TestHerdrCoreAttachBridgeCloseDoesNotDeadlockOnStalledWriter(t *testing.T) 
 }
 
 func TestHerdrCoreAttachBridgeRunSynchronizesAfterFuncBeforeWaitGroupDone(t *testing.T) {
+	t.Parallel()
 	hcSrv := newFakeHerdrCoreServer(t)
 	hcSrv.terminals["vps/t7"] = herdrcore.Terminal{
 		Address: "vps/t7",
@@ -173,6 +174,7 @@ func (g *gatedAttachHerdrCoreClient) AttachWithOptions(ctx context.Context, para
 }
 
 func TestHerdrCoreAttachCloseGenRejectsInFlightDialAfterEpochChange(t *testing.T) {
+	t.Parallel()
 	hcSrv := newFakeHerdrCoreServer(t)
 	hcSrv.terminals["vps/t7"] = herdrcore.Terminal{
 		Address: "vps/t7",
@@ -334,6 +336,7 @@ func (p scriptedControlPlane) Connect(context.Context, transport.Hello) (transpo
 }
 
 func TestDaemonConnectionWelcomeEpochRaceWithOperationStartAndDisconnectCleanup(t *testing.T) {
+	t.Parallel()
 	device, err := transport.GenerateIdentity()
 	if err != nil {
 		t.Fatal(err)
@@ -435,6 +438,7 @@ func TestDaemonConnectionWelcomeEpochRaceWithOperationStartAndDisconnectCleanup(
 }
 
 func TestLocalTtsStreamReplacementPreservesCancelAndDrainWaits(t *testing.T) {
+	t.Parallel()
 	stream := &syncedEventStream{ch: make(chan protocol.Event, 16)}
 	startedA := make(chan struct{})
 	exitedA := make(chan struct{})
@@ -544,6 +548,7 @@ func TestLocalTtsStreamReplacementPreservesCancelAndDrainWaits(t *testing.T) {
 }
 
 func TestLocalAiControllerConcurrentAccessDeepCopyAndBoundedDecisionsLog(t *testing.T) {
+	t.Parallel()
 	ctrl := NewLocalAiController("comp-1")
 	ctrl.mu.Lock()
 	ctrl.audit.EntityCounts["API_KEY"] = 2
@@ -688,6 +693,7 @@ func TestLocalAiControllerConcurrentAccessDeepCopyAndBoundedDecisionsLog(t *test
 }
 
 func TestPreparedOperationReleaseStopsExpiryTimerAndPreservesCancelSource(t *testing.T) {
+	t.Parallel()
 	connCtx, cancelConn := context.WithCancel(t.Context())
 	prepCtx, cancelPrep := context.WithCancel(context.WithoutCancel(connCtx))
 	defer cancelPrep()
@@ -732,6 +738,7 @@ func TestPreparedOperationReleaseStopsExpiryTimerAndPreservesCancelSource(t *tes
 }
 
 func TestMemoryLedgerAcknowledgeClearsVacatedEventPayloads(t *testing.T) {
+	t.Parallel()
 	ledger := NewMemoryLedger()
 	id := OperationIdentity{
 		OperationID:    "op-ack-clear",

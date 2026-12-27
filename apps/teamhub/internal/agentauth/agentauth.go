@@ -425,6 +425,9 @@ func authorizeAgentPrincipalWithLookup(
 	if err := enforceActionPolicy(ctx, i, action, policy); err != nil {
 		return Authorization{}, err
 	}
+	if reqDocID, hasReqDoc := RequestedDocumentIDFromContext(ctx); hasReqDoc && !AllowsDocumentTarget(i, reqDocID) {
+		return Authorization{}, ErrDocumentScopeForbidden
+	}
 	// Delegated Tasks and specialist Agent dispatch belong to the caller's Room Context.
 	if (action == "create_task" || action == "check_task" || action == "send_task" || action == "stop_task" || action == "update_task" || action == "dispatch_agent") &&
 		(target.Kind != "room" || i.RoomID == "") {
@@ -501,6 +504,12 @@ func userArtifactOwnerAction(action string) bool {
 		return true
 	}
 	return false
+}
+
+// AllowsAction reports whether auth is permitted to perform action under the
+// current actionPolicyTable rules.
+func AllowsAction(auth Authorization, action string) bool {
+	return businessCapability(auth, action)
 }
 
 // Admit actions using the current Agent type and resolved resource role.

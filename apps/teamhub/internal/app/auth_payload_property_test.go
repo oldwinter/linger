@@ -360,6 +360,9 @@ func TestPropertyAgentAPIRunTokenBindingAndReadOnlySweepRoutes(t *testing.T) {
 
 			runID := "run_" + rapid.StringMatching(`[a-z0-9]{4,12}`).Draw(t, "runID")
 			ctxID := "ctx_" + rapid.StringMatching(`[a-z0-9]{4,12}`).Draw(t, "ctxID")
+			if contextKind == agentcredential.ContextKindDocument && rapid.Bool().Draw(t, "matchDoc1") {
+				ctxID = "doc_1"
+			}
 			participantTaskID := ""
 			if contextKind == agentcredential.ContextKindTask {
 				participantTaskID = ctxID
@@ -462,6 +465,13 @@ func TestPropertyAgentAPIRunTokenBindingAndReadOnlySweepRoutes(t *testing.T) {
 			if policyMode == agentcredential.PolicyModeReadOnlySweep && !isAllowedRoute {
 				if rec.Code != http.StatusForbidden || handlerReached {
 					t.Fatalf("disallowed read_only_sweep route %s %s: status=%d reached=%v, want 403 & false", method, pattern, rec.Code, handlerReached)
+				}
+				return
+			}
+
+			if strings.Contains(pattern, ":documentId") && !claims.AllowsDocumentTarget("doc_1") {
+				if rec.Code != http.StatusForbidden || handlerReached {
+					t.Fatalf("cross-document run token (%s/%s) on %s %s: status=%d reached=%v, want 403 & false", contextKind, ctxID, method, pattern, rec.Code, handlerReached)
 				}
 				return
 			}

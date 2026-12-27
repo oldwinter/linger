@@ -4292,10 +4292,110 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/agent/v1/confirmations/{requestId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Read the sanitized status of one confirmation request initiated by the authenticated Agent. */
+    get: operations["getAgentConfirmationStatus"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/events/stream": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Stream sanitized, tenant- and membership-scoped Agent events as NDJSON lines. */
+    get: operations["streamAgentEvents"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/brief/today": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Aggregate a sanitized daily brief for the authenticated Agent across pending confirmations, active work items, recent failed runs, and authorized Personal Pulse goals. */
+    get: operations["getAgentTodayBrief"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/rooms/{roomId}/catchup": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Aggregate a sanitized, noise-filtered Room catchup projection for an authorized Room member. */
+    get: operations["getAgentRoomCatchup"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
 }
 export type webhooks = Record<string, never>;
 export interface components {
   schemas: {
+    /**
+     * @description Allowlisted event type emitted on the Agent NDJSON event stream.
+     * @enum {string}
+     */
+    AgentEventStreamType:
+      | "message.created"
+      | "run.updated"
+      | "confirmation.updated"
+      | "work_item.updated"
+      | "room.updated"
+      | "heartbeat";
+    /** @description One sanitized NDJSON event line emitted by GET /api/agent/v1/events/stream. Only allowlisted metadata and redacted excerpts are projected. */
+    AgentEventStreamItem: {
+      /** @description Monotonic stream event sequence (0 for heartbeat frames, >= 1 for events). */
+      seq: number;
+      type: components["schemas"]["AgentEventStreamType"];
+      /**
+       * Format: date-time
+       * @description RFC 3339 UTC timestamp when the event occurred.
+       */
+      occurred_at: string;
+      /** @description Authorized Room identifier associated with the event. */
+      room_id?: string;
+      /** @description Actor identifier that originated the event. */
+      actor_id?: string;
+      /** @description Resource identifier referenced by the event. */
+      resource_id?: string;
+      /** @description Sanitized short status tag for lifecycle events. */
+      status?: string;
+      /** @description Redacted, rune-bounded plain-text excerpt with secrets and host paths stripped. */
+      excerpt?: string;
+    };
     AgentMessageCommitMetadata: {
       invocation_id: string;
       inbox_id: string;
@@ -10048,18 +10148,89 @@ export interface components {
       room_id?: string;
       name?: string;
       description?: string;
+      /** @description When true, authorizes and returns a canonical dry-run plan without mutating the Room. */
+      dry_run?: boolean;
+      /** @description Optimistic-concurrency state version token from a prior dry-run plan; fails closed with HTTP 409 version_conflict on drift. */
+      expected_state_version?: string;
       operation_id?: string;
     };
+    /**
+     * @description Security tier of the planned write operation (Tier B bounded write or Tier C Sponsor-confirmed write).
+     * @enum {string}
+     */
+    AgentDryRunTier: "B" | "C";
+    /**
+     * @description Sanitized machine-readable risk flag attached to a dry-run execution plan.
+     * @enum {string}
+     */
+    AgentDryRunRiskFlag:
+      | "destructive"
+      | "irreversible"
+      | "confirmation_required"
+      | "multi_item"
+      | "archive_state_change"
+      | "security_downgrade"
+      | "external_side_effect"
+      | "metadata_change";
+    /** @description One sanitized field-level state transition in a dry-run plan. */
+    AgentDryRunDiffChange: {
+      field: string;
+      before?: string;
+      after?: string;
+    };
+    /** @description Sanitized snake_case summary of the target resource and state transition computed without mutating backend state. */
+    AgentDryRunFrozenDiff: {
+      resource_type: string;
+      target_id: string;
+      target_name?: string;
+      state_before?: string;
+      state_after?: string;
+      summary: string;
+      changes: components["schemas"]["AgentDryRunDiffChange"][];
+    };
+    /** @description Canonical Plan -> Verify -> Apply dry-run plan returned when dry_run is true on a supported Tier B or Tier C Agent API write endpoint. */
+    AgentDryRunPlan: {
+      /** @constant */
+      dry_run: true;
+      /** @description Authoritative server_action key from TeamHub actionPolicyTable. */
+      action: string;
+      tier: components["schemas"]["AgentDryRunTier"];
+      /** @description True when real execution requires a Sponsor cli_action_confirmation card. */
+      requires_confirmation: boolean;
+      /** @description Number of target records that would be mutated by real execution. */
+      affected_count: number;
+      /** @description Deterministic state version token enforced on apply via expected_state_version. */
+      expected_state_version: string;
+      risk_flags: components["schemas"]["AgentDryRunRiskFlag"][];
+      frozen_diff: components["schemas"]["AgentDryRunFrozenDiff"];
+    };
+    AgentRoomUpdateResponse:
+      | components["schemas"]["AgentRoomDetail"]
+      | components["schemas"]["AgentDryRunPlan"];
     AgentRoomArchiveRequest: {
       room_id?: string;
       archived: boolean;
+      /** @description When true, authorizes and returns a canonical dry-run plan without changing archive state. */
+      dry_run?: boolean;
+      /** @description Optimistic-concurrency state version token from a prior dry-run plan; fails closed with HTTP 409 version_conflict on drift. */
+      expected_state_version?: string;
       operation_id?: string;
     };
+    AgentRoomArchiveResponse:
+      | components["schemas"]["AgentRoomDetail"]
+      | components["schemas"]["AgentDryRunPlan"];
     AgentRoomDeleteRequest: {
       room_id: string;
       rationale?: string;
+      /** @description When true, runs full preflight authorization and returns a canonical dry-run plan without creating a confirmation card or deleting the Room. */
+      dry_run?: boolean;
+      /** @description Optimistic-concurrency state version token from a prior dry-run plan; fails closed with HTTP 409 version_conflict before creating a confirmation card. */
+      expected_state_version?: string;
       operation_id?: string;
     };
+    AgentRoomDeleteResponse:
+      | components["schemas"]["AgentCliPendingConfirmationResponse"]
+      | components["schemas"]["AgentDryRunPlan"];
     AgentMessagePinsListRequest: {
       room_id?: string;
     };
@@ -10307,13 +10478,27 @@ export interface components {
       kind?: components["schemas"]["AgentWikiAnnotationKind"];
       target_section?: string;
       content?: string;
+      /** @description When true, authorizes and returns a canonical dry-run plan without updating the annotation. */
+      dry_run?: boolean;
+      /** @description Optimistic-concurrency state version token from a prior dry-run plan; fails closed with HTTP 409 version_conflict on drift. */
+      expected_state_version?: string;
       operation_id?: string;
     };
+    AgentWikiAnnotationUpdateResponse:
+      | components["schemas"]["AgentWikiAnnotation"]
+      | components["schemas"]["AgentDryRunPlan"];
     AgentWikiAnnotationDeleteRequest: {
       annotation_id: string;
       rationale?: string;
+      /** @description When true, runs full preflight authorization and returns a canonical dry-run plan without creating a confirmation card or deleting the annotation. */
+      dry_run?: boolean;
+      /** @description Optimistic-concurrency state version token from a prior dry-run plan; fails closed with HTTP 409 version_conflict before creating a confirmation card. */
+      expected_state_version?: string;
       operation_id?: string;
     };
+    AgentWikiAnnotationDeleteResponse:
+      | components["schemas"]["AgentCliPendingConfirmationResponse"]
+      | components["schemas"]["AgentDryRunPlan"];
     /** @enum {string} */
     AgentWikiMemoryEntryKind: "daily" | "weekly" | "meeting";
     AgentWikiMemoryMeetingFiles: {
@@ -10652,8 +10837,15 @@ export interface components {
     AgentWidgetDeleteRequest: {
       widget_id: string;
       rationale?: string;
+      /** @description When true, runs full preflight authorization and returns a canonical dry-run plan without creating a confirmation card or deleting the widget. */
+      dry_run?: boolean;
+      /** @description Optimistic-concurrency state version token from a prior dry-run plan; fails closed with HTTP 409 version_conflict before creating a confirmation card. */
+      expected_state_version?: string;
       operation_id?: string;
     };
+    AgentWidgetDeleteResponse:
+      | components["schemas"]["AgentCliPendingConfirmationResponse"]
+      | components["schemas"]["AgentDryRunPlan"];
     AgentBriefingAsrModelSummary: {
       id: string;
       name: string;
@@ -11019,6 +11211,152 @@ export interface components {
         degraded_reason?: components["schemas"]["LocalSandboxPassportDegradedReason"];
       } | null;
       output_controls: components["schemas"]["AgentWhoamiOutputControls"];
+    };
+    /**
+     * @description Normalized lifecycle state of a Sponsor confirmation request.
+     * @enum {string}
+     */
+    AgentConfirmationStatus:
+      | "pending"
+      | "approved"
+      | "rejected"
+      | "expired"
+      | "cancelled";
+    /**
+     * @description Execution state of an approved confirmation card when an executor applies it.
+     * @enum {string}
+     */
+    AgentConfirmationExecutionStatus:
+      | "pending"
+      | "executing"
+      | "succeeded"
+      | "failed"
+      | "unknown";
+    /** @description Sanitized confirmation status projection for a decision card owned by the authenticated Agent and Sponsor scope. Never includes raw secret arguments or host filesystem paths. */
+    AgentConfirmationStatusResponse: {
+      /** @description Confirmation decision identifier. */
+      request_id: string;
+      /** @description Canonical action code or decision kind requested by the Agent. */
+      action: string;
+      status: components["schemas"]["AgentConfirmationStatus"];
+      /**
+       * Format: date-time
+       * @description RFC 3339 UTC timestamp when the confirmation card was created.
+       */
+      created_at: string;
+      /**
+       * Format: date-time
+       * @description RFC 3339 UTC timestamp when the Sponsor decided the confirmation card.
+       */
+      decided_at?: string;
+      /**
+       * Format: date-time
+       * @description RFC 3339 UTC timestamp when the confirmation card expires.
+       */
+      expires_at?: string;
+      execution_status?: components["schemas"]["AgentConfirmationExecutionStatus"];
+      /** @description Sanitized summary or outcome excerpt with secrets and host paths redacted. */
+      summary?: string;
+    };
+    /** @description Sanitized pending Tier C confirmation card owned by the authenticated Agent and Sponsor scope. Never includes raw request arguments or host paths. */
+    AgentBriefConfirmationItem: {
+      request_id: string;
+      action: string;
+      room_id: string;
+      status: components["schemas"]["AgentConfirmationStatus"];
+      summary?: string;
+      /** Format: date-time */
+      expires_at?: string;
+    };
+    /** @description Sanitized summary of an active Work Item visible to the authenticated Agent. */
+    AgentBriefWorkItem: {
+      id: string;
+      room_id?: string;
+      title: string;
+      status: string;
+      /** Format: date-time */
+      updated_at: string;
+    };
+    /** @description Sanitized summary of a recently failed Agent Run within the requested window. */
+    AgentBriefFailedRun: {
+      run_id: string;
+      room_id?: string;
+      status: string;
+      error_summary?: string;
+      /** Format: date-time */
+      updated_at: string;
+    };
+    /** @description Sanitized active Personal Pulse Goal included only when the caller is authorized for get_personal_goals (AnotherMe outside Task Context). */
+    AgentBriefGoal: {
+      id: string;
+      title: string;
+      status: string;
+      health: string;
+      progress_percent: number;
+      target_date?: string;
+    };
+    AgentBriefSummaryCounts: {
+      pending_confirmations: number;
+      active_work_items: number;
+      recent_failed_runs: number;
+      active_goals: number;
+      /** @description True when one or more sections were capped by the per-section limit. */
+      truncated: boolean;
+    };
+    /** @description Composite daily brief aggregated server-side strictly within the authenticated Agent's Tenant, Actor, and Room authorization scope. */
+    AgentTodayBriefResponse: {
+      /** Format: date-time */
+      generated_at: string;
+      window_hours: number;
+      pending_confirmations: components["schemas"]["AgentBriefConfirmationItem"][];
+      active_work_items: components["schemas"]["AgentBriefWorkItem"][];
+      recent_failed_runs: components["schemas"]["AgentBriefFailedRun"][];
+      active_goals: components["schemas"]["AgentBriefGoal"][];
+      summary_counts: components["schemas"]["AgentBriefSummaryCounts"];
+    };
+    /** @enum {string} */
+    AgentCatchupRoomKind: "room" | "direct" | "thread";
+    AgentCatchupRoom: {
+      id: string;
+      name: string;
+      kind: components["schemas"]["AgentCatchupRoomKind"];
+    };
+    AgentCatchupWindow: {
+      /** Format: date-time */
+      since: string;
+      /** Format: date-time */
+      until: string;
+      message_count: number;
+      truncated: boolean;
+    };
+    /** @description Sanitized, noise-filtered recent Room message highlight. */
+    AgentCatchupHighlight: {
+      message_id: string;
+      author_actor_id: string;
+      author_display_name: string;
+      author_kind: string;
+      message_kind: string;
+      excerpt: string;
+      /** Format: date-time */
+      created_at: string;
+    };
+    /** @description Sanitized summary of a recent Agent Run inside the Room. */
+    AgentCatchupRunSummary: {
+      run_id: string;
+      agent_actor_id?: string;
+      status: string;
+      summary?: string;
+      /** Format: date-time */
+      updated_at: string;
+    };
+    /** @description Sanitized, noise-filtered Room catchup projection scoped strictly to an authorized Room member in the authenticated Agent's Tenant. */
+    AgentRoomCatchupResponse: {
+      room: components["schemas"]["AgentCatchupRoom"];
+      window: components["schemas"]["AgentCatchupWindow"];
+      highlights: components["schemas"]["AgentCatchupHighlight"][];
+      open_work_items: components["schemas"]["AgentBriefWorkItem"][];
+      pending_confirmations: components["schemas"]["AgentBriefConfirmationItem"][];
+      recent_runs: components["schemas"]["AgentCatchupRunSummary"][];
     };
   };
   responses: {
@@ -17888,13 +18226,13 @@ export interface operations {
       };
     };
     responses: {
-      /** @description Updated Room detail projection. */
+      /** @description Updated Room detail projection or canonical dry-run plan when dry_run is true. */
       200: {
         headers: {
           [name: string]: unknown;
         };
         content: {
-          "application/json": components["schemas"]["AgentRoomDetail"];
+          "application/json": components["schemas"]["AgentRoomUpdateResponse"];
         };
       };
       400: components["responses"]["BadRequest"];
@@ -17919,13 +18257,13 @@ export interface operations {
       };
     };
     responses: {
-      /** @description Room detail with updated archive status. */
+      /** @description Room detail with updated archive status or canonical dry-run plan when dry_run is true. */
       200: {
         headers: {
           [name: string]: unknown;
         };
         content: {
-          "application/json": components["schemas"]["AgentRoomDetail"];
+          "application/json": components["schemas"]["AgentRoomArchiveResponse"];
         };
       };
       400: components["responses"]["BadRequest"];
@@ -17950,13 +18288,13 @@ export interface operations {
       };
     };
     responses: {
-      /** @description Sponsor confirmation card created or reused; CLI exits with code 6. */
+      /** @description Sponsor confirmation card created or reused (CLI exits with code 6), or canonical dry-run plan when dry_run is true. */
       200: {
         headers: {
           [name: string]: unknown;
         };
         content: {
-          "application/json": components["schemas"]["AgentCliPendingConfirmationResponse"];
+          "application/json": components["schemas"]["AgentRoomDeleteResponse"];
         };
       };
       400: components["responses"]["BadRequest"];
@@ -18280,19 +18618,20 @@ export interface operations {
       };
     };
     responses: {
-      /** @description Updated Personal Wiki annotation. */
+      /** @description Updated Personal Wiki annotation or canonical dry-run plan when dry_run is true. */
       200: {
         headers: {
           [name: string]: unknown;
         };
         content: {
-          "application/json": components["schemas"]["AgentWikiAnnotation"];
+          "application/json": components["schemas"]["AgentWikiAnnotationUpdateResponse"];
         };
       };
       400: components["responses"]["BadRequest"];
       401: components["responses"]["Unauthenticated"];
       403: components["responses"]["Forbidden"];
       404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
       503: components["responses"]["ServiceUnavailable"];
       default: components["responses"]["InternalError"];
     };
@@ -18310,13 +18649,13 @@ export interface operations {
       };
     };
     responses: {
-      /** @description Sponsor confirmation card created or reused; CLI exits with code 6. */
+      /** @description Sponsor confirmation card created or reused (CLI exits with code 6), or canonical dry-run plan when dry_run is true. */
       200: {
         headers: {
           [name: string]: unknown;
         };
         content: {
-          "application/json": components["schemas"]["AgentCliPendingConfirmationResponse"];
+          "application/json": components["schemas"]["AgentWikiAnnotationDeleteResponse"];
         };
       };
       400: components["responses"]["BadRequest"];
@@ -18699,13 +19038,13 @@ export interface operations {
       };
     };
     responses: {
-      /** @description Sponsor confirmation card created or reused; CLI exits with code 6. */
+      /** @description Sponsor confirmation card created or reused (CLI exits with code 6), or canonical dry-run plan when dry_run is true. */
       200: {
         headers: {
           [name: string]: unknown;
         };
         content: {
-          "application/json": components["schemas"]["AgentCliPendingConfirmationResponse"];
+          "application/json": components["schemas"]["AgentWidgetDeleteResponse"];
         };
       };
       400: components["responses"]["BadRequest"];
@@ -19149,6 +19488,138 @@ export interface operations {
       };
       401: components["responses"]["Unauthenticated"];
       403: components["responses"]["Forbidden"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  getAgentConfirmationStatus: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        /** @description Confirmation decision identifier returned by a Tier C confirmation receipt. */
+        requestId: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Sanitized confirmation status for the caller-owned decision card. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentConfirmationStatusResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  streamAgentEvents: {
+    parameters: {
+      query?: {
+        /** @description Optional Room ID filter; caller membership is verified fail-closed before streaming. */
+        room_id?: string;
+        /** @description Optional comma-separated allowlisted event types (message.created,run.updated,confirmation.updated,work_item.updated,room.updated). */
+        types?: string;
+        /** @description Maximum server stream duration in seconds (default 60, range 1..300). */
+        timeout_seconds?: number;
+        /** @description Maximum non-heartbeat events to emit before closing cleanly (default 100, range 1..500). */
+        max_events?: number;
+        /** @description Heartbeat emission interval in seconds (default 15, range 1..60). */
+        heartbeat_seconds?: number;
+      };
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description UTF-8 newline-delimited JSON stream where each line encodes an AgentEventStreamItem object flushed immediately on arrival. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/x-ndjson": string;
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  getAgentTodayBrief: {
+    parameters: {
+      query?: {
+        /** @description Lookback window in hours for recent failed runs (default 24, range 1..168). */
+        window_hours?: number;
+        /** @description Maximum items returned per section (default 10, range 1..25). */
+        limit?: number;
+      };
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Sanitized daily brief projection strictly scoped to the authenticated Agent. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentTodayBriefResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  getAgentRoomCatchup: {
+    parameters: {
+      query?: {
+        /** @description Lookback window in hours when since is not supplied (default 24, range 1..168). */
+        since_hours?: number;
+        /** @description RFC 3339 UTC timestamp lower bound for Room highlights and recent runs (within the last 168 hours; mutually exclusive with since_hours). */
+        since?: string;
+        /** @description Maximum message highlights returned (default 30, range 1..100). */
+        limit?: number;
+      };
+      header?: never;
+      path: {
+        /** @description Authorized Room identifier in the authenticated Agent's Tenant. */
+        roomId: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Sanitized Room catchup projection strictly scoped to the authorized Room and caller. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentRoomCatchupResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
       503: components["responses"]["ServiceUnavailable"];
       default: components["responses"]["InternalError"];
     };

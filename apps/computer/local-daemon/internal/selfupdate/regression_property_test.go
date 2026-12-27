@@ -173,6 +173,7 @@ func propRenderWindowsInstaller(target string, app, deps protocol.ReleaseFile, p
 
 // Covers commit 4afb16f4a (windows-stager-digest-utf8-and-tamper-verification).
 func TestPropertyWindowsStagerDigestUTF8AndTamperVerification_4afb16f4a(t *testing.T) {
+	t.Parallel()
 	t.Run("writeExclusivePrivateFile_creates_0600_and_never_overwrites", func(t *testing.T) {
 		rapid.Check(t, func(rt *rapid.T) {
 			dir := t.TempDir()
@@ -565,6 +566,7 @@ func propFlipASCIICase(t *rapid.T, s, label string) string {
 
 // Covers commit 4afb16f4a (windows-stager-download-origin-redirect-and-proxy-hardening).
 func TestPropertyWindowsStagerOriginRedirectAndProxyHardening_4afb16f4a(t *testing.T) {
+	t.Parallel()
 	t.Run("sameURLOrigin_nil_safety_symmetry_and_case_folding", func(t *testing.T) {
 		rapid.Check(t, func(rt *rapid.T) {
 			schemeA := rapid.SampledFrom([]string{"http", "https", "HTTP", "HTTPS", "HtTpS"}).Draw(rt, "schemeA")
@@ -836,6 +838,7 @@ func TestPropertyWindowsStagerOriginRedirectAndProxyHardening_4afb16f4a(t *testi
 
 // Covers commit 2b8499941 (selfupdate-bounded-archive-entry-and-stager-origin).
 func TestPropertySelfUpdateBoundedArchiveEntryAndStagerOrigin_2b8499941(t *testing.T) {
+	t.Parallel()
 	t.Run("extractArchiveEntry_enforces_type_and_size_bounds", func(t *testing.T) {
 		rapid.Check(t, func(rt *rapid.T) {
 			targetEntry := rapid.SampledFrom([]string{installerEntry, windowsInstallerEntry, "dir/entry.txt"}).Draw(rt, "target_entry")
@@ -1004,6 +1007,7 @@ func propExpectedValidWebOrigin(origin string) bool {
 
 // Covers commit 5b4adc6b7 (selfupdate-web-origin-https-and-loopback-validation).
 func TestPropertySelfUpdateWebOriginHTTPSAndLoopbackValidation_5b4adc6b7(t *testing.T) {
+	t.Parallel()
 	t.Run("isLoopbackWebOriginHost_matches_exact_loopback_set", func(t *testing.T) {
 		rapid.Check(t, func(rt *rapid.T) {
 			var host string

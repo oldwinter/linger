@@ -206,6 +206,42 @@ func (e ActionHomeVerbKind) Valid() bool {
 	}
 }
 
+// Defines values for ActivityGroupSummaryEntryKind.
+const (
+	ActivityGroupSummaryEntryKindAgentComm      ActivityGroupSummaryEntryKind = "agent_comm"
+	ActivityGroupSummaryEntryKindAgentDispatch  ActivityGroupSummaryEntryKind = "agent_dispatch"
+	ActivityGroupSummaryEntryKindAgentProgress  ActivityGroupSummaryEntryKind = "agent_progress"
+	ActivityGroupSummaryEntryKindBackgroundTask ActivityGroupSummaryEntryKind = "background_task"
+	ActivityGroupSummaryEntryKindMemoryUpdate   ActivityGroupSummaryEntryKind = "memory_update"
+	ActivityGroupSummaryEntryKindRoomNotice     ActivityGroupSummaryEntryKind = "room_notice"
+	ActivityGroupSummaryEntryKindSettledCard    ActivityGroupSummaryEntryKind = "settled_card"
+	ActivityGroupSummaryEntryKindWorkItem       ActivityGroupSummaryEntryKind = "work_item"
+)
+
+// Valid indicates whether the value is a known member of the ActivityGroupSummaryEntryKind enum.
+func (e ActivityGroupSummaryEntryKind) Valid() bool {
+	switch e {
+	case ActivityGroupSummaryEntryKindAgentComm:
+		return true
+	case ActivityGroupSummaryEntryKindAgentDispatch:
+		return true
+	case ActivityGroupSummaryEntryKindAgentProgress:
+		return true
+	case ActivityGroupSummaryEntryKindBackgroundTask:
+		return true
+	case ActivityGroupSummaryEntryKindMemoryUpdate:
+		return true
+	case ActivityGroupSummaryEntryKindRoomNotice:
+		return true
+	case ActivityGroupSummaryEntryKindSettledCard:
+		return true
+	case ActivityGroupSummaryEntryKindWorkItem:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for ActorKind.
 const (
 	ActorKindAgent ActorKind = "agent"
@@ -17396,6 +17432,36 @@ func (e VoiceTtsEngine) Valid() bool {
 	}
 }
 
+// Defines values for VoiceVocabularyWikiSuggestionSourceKind.
+const (
+	VoiceVocabularyWikiSuggestionSourceKindClient   VoiceVocabularyWikiSuggestionSourceKind = "client"
+	VoiceVocabularyWikiSuggestionSourceKindContact  VoiceVocabularyWikiSuggestionSourceKind = "contact"
+	VoiceVocabularyWikiSuggestionSourceKindEntity   VoiceVocabularyWikiSuggestionSourceKind = "entity"
+	VoiceVocabularyWikiSuggestionSourceKindGlossary VoiceVocabularyWikiSuggestionSourceKind = "glossary"
+	VoiceVocabularyWikiSuggestionSourceKindProject  VoiceVocabularyWikiSuggestionSourceKind = "project"
+	VoiceVocabularyWikiSuggestionSourceKindTopic    VoiceVocabularyWikiSuggestionSourceKind = "topic"
+)
+
+// Valid indicates whether the value is a known member of the VoiceVocabularyWikiSuggestionSourceKind enum.
+func (e VoiceVocabularyWikiSuggestionSourceKind) Valid() bool {
+	switch e {
+	case VoiceVocabularyWikiSuggestionSourceKindClient:
+		return true
+	case VoiceVocabularyWikiSuggestionSourceKindContact:
+		return true
+	case VoiceVocabularyWikiSuggestionSourceKindEntity:
+		return true
+	case VoiceVocabularyWikiSuggestionSourceKindGlossary:
+		return true
+	case VoiceVocabularyWikiSuggestionSourceKindProject:
+		return true
+	case VoiceVocabularyWikiSuggestionSourceKindTopic:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for WebFreeSearchSource.
 const (
 	WebFreeSearchSourceDuckDuckGo WebFreeSearchSource = "duckduckgo"
@@ -19156,6 +19222,48 @@ type ActionHomeWorkItemTarget struct {
 
 	// WorkItemId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	WorkItemId Id `json:"work_item_id"`
+}
+
+// ActivityGroupSummaryBatchRequest defines model for ActivityGroupSummaryBatchRequest.
+type ActivityGroupSummaryBatchRequest struct {
+	Items []ActivityGroupSummaryItem `json:"items"`
+
+	// ReadOnly When true, return cached summaries only without enqueueing background generation.
+	ReadOnly *bool `json:"read_only,omitempty"`
+}
+
+// ActivityGroupSummaryBatchResponse defines model for ActivityGroupSummaryBatchResponse.
+type ActivityGroupSummaryBatchResponse struct {
+	Pending   []string                             `json:"pending"`
+	Summaries map[string]ActivityGroupSummaryValue `json:"summaries"`
+}
+
+// ActivityGroupSummaryEntry Minimal-disclosure metadata for one collapsed activity entry. Never carries full tool stdout, file bodies, or stack traces.
+type ActivityGroupSummaryEntry struct {
+	Action  *string                       `json:"action,omitempty"`
+	Actor   *string                       `json:"actor,omitempty"`
+	Id      string                        `json:"id"`
+	Kind    ActivityGroupSummaryEntryKind `json:"kind"`
+	Status  *string                       `json:"status,omitempty"`
+	Subject *string                       `json:"subject,omitempty"`
+	Target  *string                       `json:"target,omitempty"`
+}
+
+// ActivityGroupSummaryEntryKind defines model for ActivityGroupSummaryEntryKind.
+type ActivityGroupSummaryEntryKind string
+
+// ActivityGroupSummaryItem defines model for ActivityGroupSummaryItem.
+type ActivityGroupSummaryItem struct {
+	Entries        []ActivityGroupSummaryEntry `json:"entries"`
+	EntrySignature *string                     `json:"entry_signature,omitempty"`
+	SegmentKey     string                      `json:"segment_key"`
+}
+
+// ActivityGroupSummaryValue defines model for ActivityGroupSummaryValue.
+type ActivityGroupSummaryValue struct {
+	En    string  `json:"en"`
+	Model *string `json:"model,omitempty"`
+	Zh    string  `json:"zh"`
 }
 
 // Actor defines model for Actor.
@@ -39504,7 +39612,9 @@ type UpdateTeamBotRequest struct {
 
 // UpdateVoiceSettingsRequest defines model for UpdateVoiceSettingsRequest.
 type UpdateVoiceSettingsRequest struct {
-	KeepLoadedSeconds *int `json:"keep_loaded_seconds,omitempty"`
+	// CustomVocabulary Personal ASR and summary proper-noun/jargon vocabulary hints (1..64 Unicode runes each, no control characters, deduplicated preserving first-seen casing/order). Omitted preserves existing; [] or null clears.
+	CustomVocabulary  *[]string `json:"custom_vocabulary,omitempty"`
+	KeepLoadedSeconds *int      `json:"keep_loaded_seconds,omitempty"`
 
 	// Language Speech recognition language: auto (default) or an ISO-639-1 / BCP-47 language tag such as zh, en, ja, ko, or yue.
 	Language *LocalSpeechLanguage `json:"language,omitempty"`
@@ -39516,11 +39626,17 @@ type UpdateVoiceSettingsRequest struct {
 	LocalModelId *LocalSpeechModelId `json:"local_model_id,omitempty"`
 
 	// SilenceTimeoutSeconds Seconds of silence before dictation auto-stops (0 disables auto-stop). Enforced client-side by the Web dictation client across both local and cloud transcription.
-	SilenceTimeoutSeconds *int                   `json:"silence_timeout_seconds,omitempty"`
-	SpeechProvider        *VoiceSpeechProvider   `json:"speech_provider,omitempty"`
-	TtsAutoReadReply      *bool                  `json:"tts_auto_read_reply,omitempty"`
-	TtsCoexistPolicy      *VoiceTtsCoexistPolicy `json:"tts_coexist_policy,omitempty"`
-	TtsEngine             *VoiceTtsEngine        `json:"tts_engine,omitempty"`
+	SilenceTimeoutSeconds *int                 `json:"silence_timeout_seconds,omitempty"`
+	SpeechProvider        *VoiceSpeechProvider `json:"speech_provider,omitempty"`
+
+	// SpokenLanguages Ordered BCP-47 / ISO-639 spoken language hints for ASR (e.g. ["zh", "en"]). Omitted preserves existing; [] or null clears and falls back to legacy language or auto-detect.
+	SpokenLanguages *[]string `json:"spoken_languages,omitempty"`
+
+	// SummaryOutputLanguage Summary and quick-notes output language ("auto_dominant" matches the meeting's dominant language without forced translation, or an explicit BCP-47 / ISO-639 language code).
+	SummaryOutputLanguage *VoiceSummaryOutputLanguage `json:"summary_output_language,omitempty"`
+	TtsAutoReadReply      *bool                       `json:"tts_auto_read_reply,omitempty"`
+	TtsCoexistPolicy      *VoiceTtsCoexistPolicy      `json:"tts_coexist_policy,omitempty"`
+	TtsEngine             *VoiceTtsEngine             `json:"tts_engine,omitempty"`
 
 	// TtsModelId Stable localmodels tts catalog id, such as kokoro-v1.0-int8, moss-tts-nano-100m, qwen3-tts-0.6b-customvoice, or qwen3-tts-1.7b-customvoice.
 	TtsModelId        *LocalTtsModelId `json:"tts_model_id,omitempty"`
@@ -40060,6 +40176,9 @@ type VoiceConnectionCredential struct {
 	Generation int64     `json:"generation"`
 }
 
+// VoiceCustomVocabulary Personal ASR and summary proper-noun/jargon vocabulary hints (1..64 Unicode runes each, no control characters, deduplicated preserving first-seen casing/order).
+type VoiceCustomVocabulary = []string
+
 // VoiceDictationCommitReceipt defines model for VoiceDictationCommitReceipt.
 type VoiceDictationCommitReceipt struct {
 	// RequestId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
@@ -40251,6 +40370,9 @@ type VoiceSessionStatus string
 
 // VoiceSettings defines model for VoiceSettings.
 type VoiceSettings struct {
+	// CustomVocabulary Personal ASR and summary proper-noun/jargon vocabulary hints (1..64 Unicode runes each, no control characters, deduplicated preserving first-seen casing/order).
+	CustomVocabulary *VoiceCustomVocabulary `json:"custom_vocabulary,omitempty"`
+
 	// KeepLoadedSeconds -1 never unloads while sidecar runs; 0 unloads immediately; positive values set idle TTL in seconds (default 900).
 	KeepLoadedSeconds int `json:"keep_loaded_seconds"`
 
@@ -40266,6 +40388,12 @@ type VoiceSettings struct {
 	// SilenceTimeoutSeconds Seconds of silence before dictation auto-stops (0 disables auto-stop). Enforced client-side by the Web dictation client across both local and cloud transcription.
 	SilenceTimeoutSeconds int                 `json:"silence_timeout_seconds"`
 	SpeechProvider        VoiceSpeechProvider `json:"speech_provider"`
+
+	// SpokenLanguages Ordered BCP-47 / ISO-639 spoken language hints for ASR (e.g. ["zh", "en"]). Empty falls back to legacy language or auto-detect.
+	SpokenLanguages *VoiceSpokenLanguages `json:"spoken_languages,omitempty"`
+
+	// SummaryOutputLanguage Summary and quick-notes output language ("auto_dominant" matches the meeting's dominant language without forced translation, or an explicit BCP-47 / ISO-639 language code).
+	SummaryOutputLanguage *VoiceSummaryOutputLanguage `json:"summary_output_language,omitempty"`
 
 	// TtsAutoReadReply Whether to automatically read each completed assistant reply aloud (default false).
 	TtsAutoReadReply *bool                  `json:"tts_auto_read_reply,omitempty"`
@@ -40288,6 +40416,12 @@ type VoiceSettings struct {
 
 // VoiceSpeechProvider defines model for VoiceSpeechProvider.
 type VoiceSpeechProvider string
+
+// VoiceSpokenLanguages Ordered BCP-47 / ISO-639 spoken language hints for ASR (e.g. ["zh", "en"]). Empty falls back to legacy language or auto-detect.
+type VoiceSpokenLanguages = []string
+
+// VoiceSummaryOutputLanguage Summary and quick-notes output language ("auto_dominant" matches the meeting's dominant language without forced translation, or an explicit BCP-47 / ISO-639 language code).
+type VoiceSummaryOutputLanguage = string
 
 // VoiceTranscriptEvent defines model for VoiceTranscriptEvent.
 type VoiceTranscriptEvent struct {
@@ -40340,6 +40474,25 @@ type VoiceTtsCoexistPolicy string
 
 // VoiceTtsEngine defines model for VoiceTtsEngine.
 type VoiceTtsEngine string
+
+// VoiceVocabularyWikiSuggestion defines model for VoiceVocabularyWikiSuggestion.
+type VoiceVocabularyWikiSuggestion struct {
+	AlreadyInVocabulary bool `json:"already_in_vocabulary"`
+
+	// PageId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	PageId     Id                                      `json:"page_id"`
+	PageTitle  string                                  `json:"page_title"`
+	SourceKind VoiceVocabularyWikiSuggestionSourceKind `json:"source_kind"`
+	Term       string                                  `json:"term"`
+}
+
+// VoiceVocabularyWikiSuggestionSourceKind defines model for VoiceVocabularyWikiSuggestionSourceKind.
+type VoiceVocabularyWikiSuggestionSourceKind string
+
+// VoiceVocabularyWikiSuggestionsResponse defines model for VoiceVocabularyWikiSuggestionsResponse.
+type VoiceVocabularyWikiSuggestionsResponse struct {
+	Suggestions []VoiceVocabularyWikiSuggestion `json:"suggestions"`
+}
 
 // WebFreeSearchSource Built-in keyless free search source run locally in parallel.
 type WebFreeSearchSource string
@@ -43460,6 +43613,9 @@ type UpdateMobileRelayNodeJSONRequestBody = UpdateMobileRelayNodeRequest
 // UpdateRoomJSONRequestBody defines body for UpdateRoom for application/json ContentType.
 type UpdateRoomJSONRequestBody = RoomUpdateRequest
 
+// BatchActivityGroupSummariesJSONRequestBody defines body for BatchActivityGroupSummaries for application/json ContentType.
+type BatchActivityGroupSummariesJSONRequestBody = ActivityGroupSummaryBatchRequest
+
 // UpdateRoomArchiveJSONRequestBody defines body for UpdateRoomArchive for application/json ContentType.
 type UpdateRoomArchiveJSONRequestBody = RoomArchiveUpdateRequest
 
@@ -44239,6 +44395,9 @@ type UpdateVaultMirrorSettingsJSONRequestBody = VaultMirrorSettingsPatchRequest
 
 // SubmitVoiceCompanionBargeInJSONRequestBody defines body for SubmitVoiceCompanionBargeIn for application/json ContentType.
 type SubmitVoiceCompanionBargeInJSONRequestBody = VoiceCompanionBargeInRequest
+
+// PatchVoiceSettingsJSONRequestBody defines body for PatchVoiceSettings for application/json ContentType.
+type PatchVoiceSettingsJSONRequestBody = UpdateVoiceSettingsRequest
 
 // UpdateVoiceSettingsJSONRequestBody defines body for UpdateVoiceSettings for application/json ContentType.
 type UpdateVoiceSettingsJSONRequestBody = UpdateVoiceSettingsRequest

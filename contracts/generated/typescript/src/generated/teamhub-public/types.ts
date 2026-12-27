@@ -3991,6 +3991,28 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/rooms/{roomId}/activity-group-summaries/batch": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        roomId: components["parameters"]["RoomId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Read cached one-line human summaries for collapsed Room activity groups and queue misses asynchronously.
+     * @description Non-blocking batch lookup scoped to the authenticated Room member. Returns persisted summaries immediately and queues up to 12 cache misses (newest first) for asynchronous background generation unless read_only is true or Air-Gapped mode has no loaded local model.
+     */
+    post: operations["batchActivityGroupSummaries"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/rooms/{roomId}/runtime-presentation-runs": {
     parameters: {
       query?: never;
@@ -4120,6 +4142,29 @@ export interface paths {
     get: operations["getVoiceSettings"];
     /** Update the caller's voice transcription settings in one Tenant. */
     put: operations["updateVoiceSettings"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    /** Partially update the caller's voice transcription, vocabulary, and language settings in one Tenant. */
+    patch: operations["patchVoiceSettings"];
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/voice-settings/vocabulary/wiki-suggestions": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    /**
+     * Read-only personal vocabulary term suggestions extracted from the caller's Personal Wiki entities.
+     * @description Strictly read-only; scans the caller's own Personal Wiki entities (contacts, clients, projects, glossary/topics) within the tenant and never mutates voice_settings or Personal Wiki.
+     */
+    get: operations["listVoiceVocabularyWikiSuggestions"];
+    put?: never;
     post?: never;
     delete?: never;
     options?: never;
@@ -22456,6 +22501,47 @@ export interface components {
     RoomRunStatusList: {
       items: components["schemas"]["RoomRunStatus"][];
     };
+    /** @enum {string} */
+    ActivityGroupSummaryEntryKind:
+      | "agent_comm"
+      | "agent_dispatch"
+      | "agent_progress"
+      | "room_notice"
+      | "settled_card"
+      | "background_task"
+      | "work_item"
+      | "memory_update";
+    /** @description Minimal-disclosure metadata for one collapsed activity entry. Never carries full tool stdout, file bodies, or stack traces. */
+    ActivityGroupSummaryEntry: {
+      id: string;
+      kind: components["schemas"]["ActivityGroupSummaryEntryKind"];
+      actor?: string;
+      action?: string;
+      subject?: string;
+      status?: string;
+      target?: string;
+    };
+    ActivityGroupSummaryItem: {
+      segment_key: string;
+      entry_signature?: string;
+      entries: components["schemas"]["ActivityGroupSummaryEntry"][];
+    };
+    ActivityGroupSummaryBatchRequest: {
+      /** @description When true, return cached summaries only without enqueueing background generation. */
+      read_only?: boolean;
+      items: components["schemas"]["ActivityGroupSummaryItem"][];
+    };
+    ActivityGroupSummaryValue: {
+      zh: string;
+      en: string;
+      model?: string;
+    };
+    ActivityGroupSummaryBatchResponse: {
+      summaries: {
+        [key: string]: components["schemas"]["ActivityGroupSummaryValue"];
+      };
+      pending: string[];
+    };
     AgentRuntimePositiveInt64: string;
     AgentRuntimeWorkingStatusChangedEvent: {
       /** @constant */
@@ -22813,6 +22899,12 @@ export interface components {
     VoiceTtsEngine: "local" | "system" | "cloud";
     /** @enum {string} */
     VoiceTtsCoexistPolicy: "yield_to_llm" | "keep_both" | "unload_chat";
+    /** @description Personal ASR and summary proper-noun/jargon vocabulary hints (1..64 Unicode runes each, no control characters, deduplicated preserving first-seen casing/order). */
+    VoiceCustomVocabulary: string[];
+    /** @description Ordered BCP-47 / ISO-639 spoken language hints for ASR (e.g. ["zh", "en"]). Empty falls back to legacy language or auto-detect. */
+    VoiceSpokenLanguages: string[];
+    /** @description Summary and quick-notes output language ("auto_dominant" matches the meeting's dominant language without forced translation, or an explicit BCP-47 / ISO-639 language code). */
+    VoiceSummaryOutputLanguage: string;
     VoiceSettings: {
       speech_provider: components["schemas"]["VoiceSpeechProvider"];
       local_computer_id?: components["schemas"]["Id"];
@@ -22833,6 +22925,9 @@ export interface components {
       tts_speed?: number;
       tts_volume?: number;
       tts_coexist_policy?: components["schemas"]["VoiceTtsCoexistPolicy"];
+      custom_vocabulary?: components["schemas"]["VoiceCustomVocabulary"];
+      spoken_languages?: components["schemas"]["VoiceSpokenLanguages"];
+      summary_output_language?: components["schemas"]["VoiceSummaryOutputLanguage"];
       updated_at?: components["schemas"]["Timestamp"];
     };
     UpdateVoiceSettingsRequest: {
@@ -22852,6 +22947,29 @@ export interface components {
       tts_speed?: number;
       tts_volume?: number;
       tts_coexist_policy?: components["schemas"]["VoiceTtsCoexistPolicy"];
+      /** @description Personal ASR and summary proper-noun/jargon vocabulary hints (1..64 Unicode runes each, no control characters, deduplicated preserving first-seen casing/order). Omitted preserves existing; [] or null clears. */
+      custom_vocabulary?: string[] | null;
+      /** @description Ordered BCP-47 / ISO-639 spoken language hints for ASR (e.g. ["zh", "en"]). Omitted preserves existing; [] or null clears and falls back to legacy language or auto-detect. */
+      spoken_languages?: string[] | null;
+      summary_output_language?: components["schemas"]["VoiceSummaryOutputLanguage"];
+    };
+    /** @enum {string} */
+    VoiceVocabularyWikiSuggestionSourceKind:
+      | "contact"
+      | "project"
+      | "client"
+      | "glossary"
+      | "topic"
+      | "entity";
+    VoiceVocabularyWikiSuggestion: {
+      term: string;
+      source_kind: components["schemas"]["VoiceVocabularyWikiSuggestionSourceKind"];
+      page_id: components["schemas"]["Id"];
+      page_title: string;
+      already_in_vocabulary: boolean;
+    };
+    VoiceVocabularyWikiSuggestionsResponse: {
+      suggestions: components["schemas"]["VoiceVocabularyWikiSuggestion"][];
     };
     /** @enum {string} */
     VoiceProvider: "soniox" | "xai" | "openai";
@@ -40048,6 +40166,36 @@ export interface operations {
       500: components["responses"]["InternalError"];
     };
   };
+  batchActivityGroupSummaries: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        roomId: components["parameters"]["RoomId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["ActivityGroupSummaryBatchRequest"];
+      };
+    };
+    responses: {
+      /** @description Cached summaries and pending segment keys. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ActivityGroupSummaryBatchResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      500: components["responses"]["InternalError"];
+    };
+  };
   listRoomRuntimePresentationRuns: {
     parameters: {
       query?: {
@@ -40265,6 +40413,59 @@ export interface operations {
         };
       };
       400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  patchVoiceSettings: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["UpdateVoiceSettingsRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated voice transcription settings. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["VoiceSettings"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  listVoiceVocabularyWikiSuggestions: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Bounded, deterministic, deduplicated vocabulary suggestions. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["VoiceVocabularyWikiSuggestionsResponse"];
+        };
+      };
       401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
     };

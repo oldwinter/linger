@@ -2,7 +2,6 @@ package migrations_test
 
 import (
 	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -10,16 +9,9 @@ import (
 func TestPersonalPulseV2EngineMigration(t *testing.T) {
 	t.Parallel()
 
-	matches, err := filepath.Glob("*_personal_pulse_v2_engine.sql")
+	raw, err := os.ReadFile("01050_personal_pulse_v2_engine.sql")
 	if err != nil {
-		t.Fatalf("glob personal_pulse_v2_engine migration: %v", err)
-	}
-	if len(matches) != 1 {
-		t.Fatalf("expected exactly 1 *_personal_pulse_v2_engine.sql migration, got %v", matches)
-	}
-	raw, err := os.ReadFile(matches[0])
-	if err != nil {
-		t.Fatalf("read %s: %v", matches[0], err)
+		t.Fatalf("read 01050_personal_pulse_v2_engine.sql: %v", err)
 	}
 	sql := string(raw)
 	upPart, downPart, ok := strings.Cut(sql, "-- +goose Down")

@@ -16,7 +16,9 @@ import type { TeamHubPocketNotePage } from "@/features/teamhub/teamhub-types";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
-import PocketNotePanel from "./pocket-note-panel";
+import PocketNotePanel, {
+  setPocketNoteTimingsForTest,
+} from "./pocket-note-panel";
 
 // Covers commits:
 // - fbb508fc9 (pocket-note-panel-viewport-clamping)
@@ -326,6 +328,7 @@ describe("PocketNotePanel viewport clamping [fbb508fc9]", () => {
 
 describe("PocketNotePanel single-flight save coalescing [9db4331d8]", () => {
   beforeEach(() => {
+    setPocketNoteTimingsForTest({ autosaveDelayMs: 5 });
     Object.defineProperties(Range.prototype, {
       getBoundingClientRect: { configurable: true, value: () => new DOMRect() },
       getClientRects: { configurable: true, value: () => [] },

@@ -28,7 +28,16 @@ import {
 } from "./room-queries";
 import { loadRoomShellRoute } from "./room-shell-loader";
 import { loadRoomSurfaceRoute } from "./room-surface-loader";
+import { setSurpriseRiffleDelaysForTest } from "./room-deck/room-deck-stage-motion";
 import { writeAgentTaskSidebarPinned } from "./task-sidebar/agent-task-sidebar/agent-task-sidebar-storage";
+import {
+  openPanelTab,
+  readPanelTabState,
+} from "./task-sidebar/panel-tab-store";
+import {
+  readPanelSidebarWidth,
+  writePanelSidebarWidth,
+} from "./task-sidebar/panel-width";
 
 const TENANT_ID = "tenant-northstar";
 const ACCOUNT_ID = "account-jenny";
@@ -81,7 +90,14 @@ async function clickStandaloneWorldRadioBackLink(): Promise<void> {
   fireEvent.click(backLink);
 }
 
-function setupIsolatedEnvironment() {
+function setupIsolatedEnvironment({
+  pinTaskSidebar = true,
+  beforeRender,
+}: {
+  pinTaskSidebar?: boolean;
+  beforeRender?: () => void;
+} = {}) {
+  setSurpriseRiffleDelaysForTest([1, 1, 1, 1, 1, 1]);
   Object.defineProperty(window, "innerWidth", {
     configurable: true,
     value: 1573,
@@ -178,7 +194,8 @@ function setupIsolatedEnvironment() {
 
   localStorage.setItem(modeKey(ACCOUNT_ID), JSON.stringify(silence("expert")));
   setExperimentalFeatureEnabled(ACCOUNT_ID, "voice-companion-bot-fm", true);
-  writeAgentTaskSidebarPinned(ACCOUNT_ID, true);
+  writeAgentTaskSidebarPinned(ACCOUNT_ID, pinTaskSidebar);
+  beforeRender?.();
 
   const queryClient = new QueryClient({
     defaultOptions: {
@@ -228,6 +245,8 @@ describe("Room return after multi-page browsing through Briefing and World Radio
       loadRoomShellRoute(),
       loadRoomSurfaceRoute(),
       preloadRoomChat(),
+      import("./task-sidebar/room-task-sidebar"),
+      import("./task-sidebar/agent-task-sidebar/agent-task-sidebar-panel"),
       loadSecondaryRoute("catch-up"),
       loadSecondaryRoute("who-is-awake"),
       loadSecondaryRoute("surprise-room"),
@@ -432,29 +451,179 @@ describe("Room return after multi-page browsing through Briefing and World Radio
       queryClient.clear();
     }
   }, 20_000);
-
-  it("keeps the short-path direct World Radio return flow intact as control", async () => {
-    const { queryClient, router } = setupIsolatedEnvironment();
+  it("preserves an expanded right document sidebar (tabs and width) on World Radio Back Esc click after multi-hop browsing", async () => {
+    const docScope = {
+      accountId: ACCOUNT_ID,
+      tenantId: TENANT_ID,
+      roomId: ANOTHER_ME_ROOM_ID,
+    };
+    const { queryClient, router } = setupIsolatedEnvironment({
+      pinTaskSidebar: false,
+      beforeRender: () => {
+        writePanelSidebarWidth(518, ACCOUNT_ID);
+        openPanelTab(docScope, {
+          kind: "file",
+          documentId: "document-product-v0-brief",
+          title: "product-v0-brief.md",
+        });
+        openPanelTab(docScope, {
+          kind: "file",
+          documentId: "document-2048-prd",
+          title: "2048-prd.md",
+        });
+      },
+    });
     try {
-      expect(await screen.findByText(SEED_MESSAGE_TEXT)).toBeVisible();
-      const composer = await findRoomComposer();
-      fireEvent.change(composer, { target: { value: UNSENT_DRAFT_TEXT } });
-      await expectOpenRightTaskPanel();
+      expect(
+        await screen.findByText(SEED_MESSAGE_TEXT, {}, LAZY_ROUTE_WAIT),
+      ).toBeVisible();
+      const showSidebarButton = await screen.findByRole(
+        "button",
+        { name: "Show sidebar" },
+        LAZY_ROUTE_WAIT,
+      );
+      fireEvent.click(showSidebarButton);
 
-      await router.navigate(`/t/${TENANT_ID}/radio`);
+      await waitFor(() => {
+        const sidebar = document.querySelector<HTMLElement>(".panel-sidebar");
+        expect(sidebar).not.toBeNull();
+        expect(sidebar).toHaveAttribute("data-open", "true");
+      }, LAZY_ROUTE_WAIT);
+      const originalTabs = readPanelTabState(docScope);
+      expect(originalTabs.activeTabId).toBe("file:document-2048-prd");
+
+      // Multi-hop path: Room -> Briefing (World Radio tab) -> standalone World Radio -> Back Esc
+      await router.navigate(`/t/${TENANT_ID}/briefing`);
+      const radioTab = await screen.findByRole(
+        "tab",
+        { name: "World Radio" },
+        LAZY_ROUTE_WAIT,
+      );
+      fireEvent.click(radioTab);
+      const embeddedStage = await screen.findByTestId(
+        "world-radio-stage",
+        {},
+        LAZY_ROUTE_WAIT,
+      );
+      expect(embeddedStage.tagName).toBe("SECTION");
+      fireEvent.click(
+        within(embeddedStage).getByTestId("world-radio-open-fullscreen"),
+      );
+      await waitFor(() => {
+        const stage = screen.getByTestId("world-radio-stage");
+        expect(stage.tagName).toBe("MAIN");
+      }, LAZY_ROUTE_WAIT);
       await clickStandaloneWorldRadioBackLink();
 
-      await waitFor(() =>
-        expect(router.state.location.pathname).toBe(
-          `/t/${TENANT_ID}/rooms/${ANOTHER_ME_ROOM_ID}/chat`,
-        ),
+      await waitFor(
+        () =>
+          expect(router.state.location.pathname).toBe(
+            `/t/${TENANT_ID}/rooms/${ANOTHER_ME_ROOM_ID}/chat`,
+          ),
+        LAZY_ROUTE_WAIT,
       );
-      expect(await screen.findByText(SEED_MESSAGE_TEXT)).toBeVisible();
+      await waitFor(() => {
+        const sidebar = document.querySelector<HTMLElement>(".panel-sidebar");
+        expect(sidebar).not.toBeNull();
+        expect(sidebar).toHaveAttribute("data-open", "true");
+        expect(sidebar?.style.getPropertyValue("--panel-sidebar-width")).toBe(
+          "518px",
+        );
+      }, LAZY_ROUTE_WAIT);
+      expect(readPanelTabState(docScope)).toEqual(originalTabs);
+      expect(readPanelSidebarWidth(ACCOUNT_ID)).toBe(518);
+    } finally {
+      router.dispose();
+      queryClient.clear();
+    }
+  }, 20_000);
+
+  it("preserves an expanded right document sidebar on World Radio Escape key return and keeps a collapsed sidebar collapsed", async () => {
+    const docScope = {
+      accountId: ACCOUNT_ID,
+      tenantId: TENANT_ID,
+      roomId: ANOTHER_ME_ROOM_ID,
+    };
+    const { queryClient, router } = setupIsolatedEnvironment({
+      pinTaskSidebar: false,
+      beforeRender: () => {
+        writePanelSidebarWidth(518, ACCOUNT_ID);
+        openPanelTab(docScope, {
+          kind: "file",
+          documentId: "document-product-v0-brief",
+          title: "product-v0-brief.md",
+        });
+      },
+    });
+    try {
       expect(
-        screen.queryByRole("heading", { name: "Couldn't load this page" }),
-      ).toBeNull();
-      await expectOpenRightTaskPanel();
-      expect(await findRoomComposer()).toHaveValue(UNSENT_DRAFT_TEXT);
+        await screen.findByText(SEED_MESSAGE_TEXT, {}, LAZY_ROUTE_WAIT),
+      ).toBeVisible();
+      const showSidebarButton = await screen.findByRole(
+        "button",
+        { name: "Show sidebar" },
+        LAZY_ROUTE_WAIT,
+      );
+      fireEvent.click(showSidebarButton);
+      await waitFor(() => {
+        const sidebar = document.querySelector<HTMLElement>(".panel-sidebar");
+        expect(sidebar).toHaveAttribute("data-open", "true");
+      }, LAZY_ROUTE_WAIT);
+
+      // Direct path: Room -> standalone World Radio -> Escape key
+      await router.navigate(`/t/${TENANT_ID}/radio`);
+      const stage = await screen.findByTestId(
+        "world-radio-stage",
+        {},
+        LAZY_ROUTE_WAIT,
+      );
+      expect(stage.tagName).toBe("MAIN");
+      fireEvent.keyDown(window, { key: "Escape" });
+
+      await waitFor(
+        () =>
+          expect(router.state.location.pathname).toBe(
+            `/t/${TENANT_ID}/rooms/${ANOTHER_ME_ROOM_ID}/chat`,
+          ),
+        LAZY_ROUTE_WAIT,
+      );
+      await waitFor(() => {
+        const sidebar = document.querySelector<HTMLElement>(".panel-sidebar");
+        expect(sidebar).toHaveAttribute("data-open", "true");
+        expect(sidebar?.style.getPropertyValue("--panel-sidebar-width")).toBe(
+          "518px",
+        );
+      }, LAZY_ROUTE_WAIT);
+
+      // Explicitly collapse the sidebar, then repeat Escape return: it must stay collapsed.
+      const hideButton = await screen.findByRole(
+        "button",
+        { name: "Hide sidebar" },
+        LAZY_ROUTE_WAIT,
+      );
+      fireEvent.click(hideButton);
+      await waitFor(() => {
+        const sidebar = document.querySelector<HTMLElement>(".panel-sidebar");
+        expect(sidebar?.getAttribute("data-open")).not.toBe("true");
+      }, LAZY_ROUTE_WAIT);
+
+      await router.navigate(`/t/${TENANT_ID}/radio`);
+      await screen.findByTestId("world-radio-stage", {}, LAZY_ROUTE_WAIT);
+      fireEvent.keyDown(window, { key: "Escape" });
+
+      await waitFor(
+        () =>
+          expect(router.state.location.pathname).toBe(
+            `/t/${TENANT_ID}/rooms/${ANOTHER_ME_ROOM_ID}/chat`,
+          ),
+        LAZY_ROUTE_WAIT,
+      );
+      expect(
+        await screen.findByText(SEED_MESSAGE_TEXT, {}, LAZY_ROUTE_WAIT),
+      ).toBeVisible();
+      const collapsedSidebar =
+        document.querySelector<HTMLElement>(".panel-sidebar");
+      expect(collapsedSidebar?.getAttribute("data-open")).not.toBe("true");
     } finally {
       router.dispose();
       queryClient.clear();

@@ -32,33 +32,17 @@ import {
 import { detectApprovalPayloadTruncation } from "./payload-truncation";
 import { useApprovalCooldown } from "./use-approval-cooldown";
 
-export interface ApprovalUxRoomScope {
-  readonly tenantId: string;
-  readonly roomId: string;
-  readonly scopeKey: string;
-}
+import {
+  ApprovalUxRoomScopeProvider,
+  useOptionalApprovalUxRoomScope,
+  type ApprovalUxRoomScope,
+} from "./approval-ux-room-scope";
 
-const ApprovalUxRoomScopeContext = createContext<ApprovalUxRoomScope | null>(
-  null,
-);
-
-export function ApprovalUxRoomScopeProvider({
-  children,
-  value,
-}: {
-  readonly children: ReactNode;
-  readonly value: ApprovalUxRoomScope;
-}) {
-  return (
-    <ApprovalUxRoomScopeContext.Provider value={value}>
-      {children}
-    </ApprovalUxRoomScopeContext.Provider>
-  );
-}
-
-export function useOptionalApprovalUxRoomScope(): ApprovalUxRoomScope | null {
-  return useContext(ApprovalUxRoomScopeContext);
-}
+export {
+  ApprovalUxRoomScopeProvider,
+  useOptionalApprovalUxRoomScope,
+  type ApprovalUxRoomScope,
+};
 
 const APPROVAL_CARD_KINDS = new Set<DecisionMessageCard["kind"]>([
   "agent_change",

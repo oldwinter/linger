@@ -135,6 +135,12 @@ components:
           maximum: 100
         tts_coexist_policy:
           $ref: "#/components/schemas/VoiceTtsCoexistPolicy"
+        custom_vocabulary:
+          $ref: "#/components/schemas/VoiceCustomVocabulary"
+        spoken_languages:
+          $ref: "#/components/schemas/VoiceSpokenLanguages"
+        summary_output_language:
+          $ref: "#/components/schemas/VoiceSummaryOutputLanguage"
         updated_at:
           $ref: "./common.yaml#/components/schemas/Timestamp"
     UpdateVoiceSettingsRequest:
@@ -185,6 +191,94 @@ components:
           maximum: 100
         tts_coexist_policy:
           $ref: "#/components/schemas/VoiceTtsCoexistPolicy"
+        custom_vocabulary:
+          type: array
+          nullable: true
+          maxItems: 200
+          description: Personal ASR and summary proper-noun/jargon vocabulary hints (1..64 Unicode runes each, no control characters, deduplicated preserving first-seen casing/order). Omitted preserves existing; [] or null clears.
+          items:
+            type: string
+            minLength: 1
+            maxLength: 64
+        spoken_languages:
+          type: array
+          nullable: true
+          maxItems: 8
+          description: Ordered BCP-47 / ISO-639 spoken language hints for ASR (e.g. ["zh", "en"]). Omitted preserves existing; [] or null clears and falls back to legacy language or auto-detect.
+          items:
+            type: string
+            minLength: 2
+            maxLength: 32
+            pattern: "^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*$"
+        summary_output_language:
+          $ref: "#/components/schemas/VoiceSummaryOutputLanguage"
+    VoiceCustomVocabulary:
+      type: array
+      maxItems: 200
+      description: Personal ASR and summary proper-noun/jargon vocabulary hints (1..64 Unicode runes each, no control characters, deduplicated preserving first-seen casing/order).
+      items:
+        type: string
+        minLength: 1
+        maxLength: 64
+    VoiceSpokenLanguages:
+      type: array
+      maxItems: 8
+      description: Ordered BCP-47 / ISO-639 spoken language hints for ASR (e.g. ["zh", "en"]). Empty falls back to legacy language or auto-detect.
+      items:
+        type: string
+        minLength: 2
+        maxLength: 32
+        pattern: "^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*$"
+    VoiceSummaryOutputLanguage:
+      type: string
+      minLength: 2
+      maxLength: 32
+      pattern: "^(auto_dominant|[a-z]{2,3}(-[A-Za-z0-9]{2,8})*)$"
+      description: Summary and quick-notes output language ("auto_dominant" matches the meeting's dominant language without forced translation, or an explicit BCP-47 / ISO-639 language code).
+    VoiceVocabularyWikiSuggestionSourceKind:
+      type: string
+      enum: [contact, project, client, glossary, topic, entity]
+      x-enum-varnames:
+        - VoiceVocabularyWikiSuggestionSourceKindContact
+        - VoiceVocabularyWikiSuggestionSourceKindProject
+        - VoiceVocabularyWikiSuggestionSourceKindClient
+        - VoiceVocabularyWikiSuggestionSourceKindGlossary
+        - VoiceVocabularyWikiSuggestionSourceKindTopic
+        - VoiceVocabularyWikiSuggestionSourceKindEntity
+    VoiceVocabularyWikiSuggestion:
+      type: object
+      additionalProperties: false
+      required:
+        - term
+        - source_kind
+        - page_id
+        - page_title
+        - already_in_vocabulary
+      properties:
+        term:
+          type: string
+          minLength: 1
+          maxLength: 64
+        source_kind:
+          $ref: "#/components/schemas/VoiceVocabularyWikiSuggestionSourceKind"
+        page_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        page_title:
+          type: string
+          minLength: 1
+          maxLength: 240
+        already_in_vocabulary:
+          type: boolean
+    VoiceVocabularyWikiSuggestionsResponse:
+      type: object
+      additionalProperties: false
+      required: [suggestions]
+      properties:
+        suggestions:
+          type: array
+          maxItems: 200
+          items:
+            $ref: "#/components/schemas/VoiceVocabularyWikiSuggestion"
     VoiceProvider:
       type: string
       enum: [soniox, xai, openai]

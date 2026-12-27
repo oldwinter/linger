@@ -69,15 +69,18 @@ type Options struct {
 	TeamHubCLIBin string
 	// WindowsGitBash reports whether a usable non-WSL Git Bash executable is
 	// available on this Windows Computer. Nil indicates a non-Windows Computer.
-	WindowsGitBash     *bool
-	ComputerID         string
-	OperationResolver  OperationResolver
-	RetryDelay         func(attempt int) time.Duration
-	DisplayName        string
-	Runtimes           []string
-	EnabledRuntimes    []string
-	RuntimeDiagnostics json.RawMessage
-	WorkspaceGrants    json.RawMessage
+	WindowsGitBash    *bool
+	ComputerID        string
+	OperationResolver OperationResolver
+	RetryDelay        func(attempt int) time.Duration
+	DisplayName       string
+	Runtimes          []string
+	EnabledRuntimes   []string
+	// StartupBackfillPending reports whether startup runtime discovery still has
+	// a background backfill in flight.
+	StartupBackfillPending bool
+	RuntimeDiagnostics     json.RawMessage
+	WorkspaceGrants        json.RawMessage
 	// WorkspaceGrantRoots maps grant_id to its authorized host RootPath for
 	// sandboxed local capability RPCs such as Routine prechecks.
 	WorkspaceGrantRoots map[string]lingercontext.WorkspaceGrant
@@ -209,6 +212,8 @@ type Options struct {
 	ProbeRoomWarmupCapabilities func(ctx context.Context, model string) localmodels.PolyStrataWarmupCapabilities
 	// HostRAMBytes returns host total RAM in bytes as a fallback for warm-up gating.
 	HostRAMBytes func() uint64
+	// SampleHostMemory overrides host RAM/swap memory pressure sampling (defaults to telemetry.SampleHostMemoryFast).
+	SampleHostMemory func() telemetry.HostMemorySnapshot
 	// LocalVaults manages zero-copy Obsidian / Markdown local vaults and FTS5 indexes.
 	LocalVaults *localVaultService
 	// AudioProvider optionally injects the Phase 3 Sherpa-ONNX / MLX Audio provider.
@@ -278,35 +283,37 @@ type computerUseController interface {
 }
 
 type Daemon struct {
-	controlPlane            transport.ControlPlane
-	identityStore           transport.IdentityStore
-	executor                provider.Executor
-	protocolVersion         string
-	computerID              string
-	operationResolver       OperationResolver
-	enabledRuntimes         []string
-	ledger                  OperationLedgerStore
-	idleSweeperMu           sync.Mutex
-	idleSweeper             *managedIdleMemorySweeper
-	registrations           registration.Store
-	assignments             assignment.Store
-	contextViews            *lingercontext.ViewStore
-	localSkills             LocalSkillCatalog
-	localTools              LocalToolBinder
-	localVaults             *localVaultService
-	herdrPanes              HerdrPanes
-	herdrCoreMu             sync.Mutex
-	herdrCoreProbeFlight    *herdrCoreProbeFlight
-	herdrCoreLastProbe      time.Time
-	herdrCore               HerdrCoreClient
-	herdrCoreDiscover       func() (HerdrCoreClient, bool)
-	herdrCoreRepairer       *herdrcore.SessionRepairer
-	herdrCorePaneHealth     *herdrcore.PaneHealthEvaluator
-	herdrCoreTranscript     *transcript.Engine
-	herdrCoreUX             *herdrCoreUXState
-	herdrCoreUXTickInterval time.Duration
-	herdrCorePTYUsage       func() (*lifecycle.PTYUsage, error)
-	herdrCoreStreamTarget   HerdrCoreStreamTarget
+	controlPlane                    transport.ControlPlane
+	identityStore                   transport.IdentityStore
+	executor                        provider.Executor
+	protocolVersion                 string
+	computerID                      string
+	operationResolver               OperationResolver
+	enabledRuntimes                 []string
+	startupBackfillPending          atomic.Bool
+	reportRuntimeDiagnosticsPending atomic.Bool
+	ledger                          OperationLedgerStore
+	idleSweeperMu                   sync.Mutex
+	idleSweeper                     *managedIdleMemorySweeper
+	registrations                   registration.Store
+	assignments                     assignment.Store
+	contextViews                    *lingercontext.ViewStore
+	localSkills                     LocalSkillCatalog
+	localTools                      LocalToolBinder
+	localVaults                     *localVaultService
+	herdrPanes                      HerdrPanes
+	herdrCoreMu                     sync.Mutex
+	herdrCoreProbeFlight            *herdrCoreProbeFlight
+	herdrCoreLastProbe              time.Time
+	herdrCore                       HerdrCoreClient
+	herdrCoreDiscover               func() (HerdrCoreClient, bool)
+	herdrCoreRepairer               *herdrcore.SessionRepairer
+	herdrCorePaneHealth             *herdrcore.PaneHealthEvaluator
+	herdrCoreTranscript             *transcript.Engine
+	herdrCoreUX                     *herdrCoreUXState
+	herdrCoreUXTickInterval         time.Duration
+	herdrCorePTYUsage               func() (*lifecycle.PTYUsage, error)
+	herdrCoreStreamTarget           HerdrCoreStreamTarget
 	// gatewayOrigin is the Hub's HTTP(S) origin derived from a non-loopback
 	// Runner Gateway URL, used to rescue loopback URLs from older Hubs.
 	gatewayOrigin string
@@ -836,6 +843,7 @@ func New(options Options) (*Daemon, error) {
 		warmupRoomPrefix:               options.WarmupRoomPrefix,
 		probeRoomWarmupCaps:            options.ProbeRoomWarmupCapabilities,
 		hostRAMBytesFn:                 options.HostRAMBytes,
+		sampleHostMemory:               options.SampleHostMemory,
 		modelInvoker:                   options.ModelInvoker,
 		modelInvokes:                   make(map[string]*modelInvoke),
 		localModels:                    options.LocalModels,
@@ -988,6 +996,7 @@ func New(options Options) (*Daemon, error) {
 		d.worldRadio = options.WorldRadio
 		d.atlasVideos = options.AtlasVideos
 	}
+	d.startupBackfillPending.Store(options.StartupBackfillPending)
 	return d, nil
 }
 

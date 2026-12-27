@@ -10,6 +10,7 @@ import (
 )
 
 func TestMessageAttachmentCredentialNamesItsRoomUploaderAndExpiry(t *testing.T) {
+	t.Parallel()
 	a := &Service{signingKey: []byte("attachment-test-key")}
 	room := store.Room{ID: "room_a", TenantID: "tenant_a"}
 	sign := func(credential messageAttachmentCredential) string {
@@ -50,6 +51,7 @@ func TestMessageAttachmentCredentialNamesItsRoomUploaderAndExpiry(t *testing.T) 
 }
 
 func TestKeepMessageAttachmentObjectAfterUploadTransaction(t *testing.T) {
+	t.Parallel()
 	ordinaryFailure := errors.New("transaction rolled back before commit")
 	unknownCommit := errors.Join(errMessageAttachmentCommitOutcomeUnknown, errors.New("connection lost during commit"))
 

@@ -40,7 +40,7 @@ func newRoomFeed(t *testing.T, count int, intercept func(http.ResponseWriter, *h
 	}
 	s, _ := newTestStore(nil)
 	s.dataDir = t.TempDir()
-	t.Cleanup(s.Disconnect)
+	t.Cleanup(s.Close)
 	peer, err := api.NewClient(api.ClientConfig{BaseURL: srv.URL, Mode: api.AuthModeCompanion, Token: srv.ValidToken, AllowPlainHTTP: true})
 	if err != nil {
 		t.Fatal(err)
@@ -144,6 +144,7 @@ func (f *roomFeed) expectBodies(t *testing.T, id string, n int) {
 }
 
 func TestRoomCatchupInvalidationOnly(t *testing.T) {
+	t.Parallel()
 	for _, n := range []int{1, realtime.MaxRoomCursors} {
 		t.Run(fmt.Sprintf("room_%d", n+1), func(t *testing.T) {
 			f := newRoomFeed(t, n, nil)
@@ -171,6 +172,7 @@ func TestRoomCatchupInvalidationOnly(t *testing.T) {
 }
 
 func TestRoomCatchupCoalescesWhileListAdvances(t *testing.T) {
+	t.Parallel()
 	var seq atomic.Int64
 	seq.Store(2)
 	var gets atomic.Int32
@@ -220,6 +222,7 @@ func TestRoomCatchupCoalescesWhileListAdvances(t *testing.T) {
 }
 
 func TestRoomCatchupReconnectGap(t *testing.T) {
+	t.Parallel()
 	const id = "room_general"
 	var latest atomic.Int64
 	latest.Store(2)
@@ -263,6 +266,7 @@ func TestRoomCatchupReconnectGap(t *testing.T) {
 }
 
 func TestRoomCatchupLateResponse(t *testing.T) {
+	t.Parallel()
 	started, release := make(chan struct{}), make(chan struct{})
 	var gets atomic.Int32
 	f := newRoomFeed(t, 1, func(w http.ResponseWriter, r *http.Request) bool {
@@ -303,6 +307,7 @@ func TestRoomCatchupLateResponse(t *testing.T) {
 }
 
 func TestRoomCatchupGapFromEmptyRoom(t *testing.T) {
+	t.Parallel()
 	f := newRoomFeed(t, 1, nil)
 	f.connected(t)
 	const id = "room_empty"
@@ -315,6 +320,7 @@ func TestRoomCatchupGapFromEmptyRoom(t *testing.T) {
 }
 
 func TestRoomCatchupSpansPages(t *testing.T) {
+	t.Parallel()
 	const id = "room_general"
 	var gets atomic.Int32
 	f := newRoomFeed(t, 1, func(w http.ResponseWriter, r *http.Request) bool {

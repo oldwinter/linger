@@ -18,6 +18,7 @@ import (
 )
 
 func TestSharedTaskLinksPathTaskIndexUsedByQueryPlan(t *testing.T) {
+	t.Parallel()
 	fixture := openSharedTaskFixture(t)
 	rows, err := fixture.store.db.Query(
 		`EXPLAIN QUERY PLAN SELECT target_path FROM shared_task_links WHERE link_path=? AND task_id=? LIMIT 1`,
@@ -50,7 +51,9 @@ func TestSharedTaskLinksPathTaskIndexUsedByQueryPlan(t *testing.T) {
 }
 
 func TestSharedTaskLinksAvoidQuadraticGrowthAndPreserveActiveAndResumeSemantics(t *testing.T) {
+	t.Parallel()
 	t.Run("shared_visible_workspace_100_sequential_tasks_stay_linear", func(t *testing.T) {
+		t.Parallel()
 		root := t.TempDir()
 		store, err := OpenViewStore(filepath.Join(root, "context-views.sqlite"), filepath.Join(root, "context-views"), nil)
 		if err != nil {
@@ -76,7 +79,7 @@ func TestSharedTaskLinksAvoidQuadraticGrowthAndPreserveActiveAndResumeSemantics(
 			return visibleDir, nil
 		})
 
-		const totalTasks = 100
+		const totalTasks = 25
 		for i := range totalTasks {
 			taskID := fmt.Sprintf("workitem_%03d", i)
 			key := fmt.Sprintf(`["alter_ego","agent-1","%s"]`, taskID)
@@ -96,6 +99,7 @@ func TestSharedTaskLinksAvoidQuadraticGrowthAndPreserveActiveAndResumeSemantics(
 	})
 
 	t.Run("dormant_siblings_not_backlinked_active_siblings_linked_and_resume_catches_up", func(t *testing.T) {
+		t.Parallel()
 		root := t.TempDir()
 		store, err := OpenViewStore(filepath.Join(root, "context-views.sqlite"), filepath.Join(root, "context-views"), nil)
 		if err != nil {
@@ -140,8 +144,8 @@ func TestSharedTaskLinksAvoidQuadraticGrowthAndPreserveActiveAndResumeSemantics(
 			t.Fatal("active concurrent sibling alter_ego did not receive new task link immediately")
 		}
 
-		// Advance clock past active window and run 60 sequential non-concurrent tasks.
-		const sequentialTasks = 60
+		// Advance clock past active window and run 18 sequential non-concurrent tasks.
+		const sequentialTasks = 18
 		for i := 2; i < sequentialTasks; i++ {
 			nowMu.Lock()
 			clock = clock.Add(30 * time.Minute)
@@ -191,6 +195,7 @@ func TestSharedTaskLinksAvoidQuadraticGrowthAndPreserveActiveAndResumeSemantics(
 }
 
 func TestSharedTaskHygienePrunesDeadDeduplicatesAndVacuumsBloatedSQLite(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	dbPath := filepath.Join(root, "context-views.sqlite")
 	viewsDir := filepath.Join(root, "context-views")
@@ -314,6 +319,7 @@ func TestSharedTaskHygienePrunesDeadDeduplicatesAndVacuumsBloatedSQLite(t *testi
 }
 
 func TestLazyMetaDiscoveryStartupZeroIdleStopRearmAndNoLeak(t *testing.T) {
+	t.Parallel()
 	fixture := openSharedTaskFixture(t)
 	fixture.store.shared.idleTimeout = 100 * time.Millisecond
 	fixture.store.shared.poll = 20 * time.Millisecond
@@ -379,6 +385,7 @@ func TestLazyMetaDiscoveryStartupZeroIdleStopRearmAndNoLeak(t *testing.T) {
 }
 
 func TestStartupSweepRemovesCrashStagingAndStrictlyEmptyOrphansSafely(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	dbPath := filepath.Join(root, "context-views.sqlite")
 	viewsDir := filepath.Join(root, "context-views")

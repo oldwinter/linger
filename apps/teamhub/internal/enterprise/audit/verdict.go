@@ -1,6 +1,9 @@
 package audit
 
-import "strings"
+import (
+	"math"
+	"strings"
+)
 
 // EvaluateOptions configures compliance verdict evaluation for a ledger window.
 type EvaluateOptions struct {
@@ -29,77 +32,19 @@ type EvaluateOptions struct {
 //   - CONTROLLED_EGRESS_COMPLIANT otherwise (valid chain with controlled egress,
 //     cloud token consumption, or interrupted airgap lock).
 func EvaluateCompliance(events []AuditEvent, opts EvaluateOptions) (ComplianceSummary, ChainVerificationResult) {
-	var verify ChainVerificationResult
+	first, prev := int64(1), GenesisPrevHash
 	if opts.WindowAnchorSeq > 0 {
-		verify = VerifyChainFrom(events, opts.WindowAnchorSeq, opts.WindowAnchorPrevHash)
-	} else {
-		verify = VerifyChain(events)
+		first, prev = opts.WindowAnchorSeq, opts.WindowAnchorPrevHash
 	}
-
 	summary := ComplianceSummary{
-		ChainVerified:          verify.Valid,
-		FirstInvalidSeq:        verify.FirstInvalidSeq,
-		TotalEvents:            len(events),
-		RedactedCategoryCounts: make(map[string]int),
+		TotalEvents:          len(events),
+		AirgapLockContinuous: len(events) > 0 || opts.AirgapLockedBaseline,
 	}
+	verify := verifyAndAggregate(events, first, prev, &summary)
+	summary.ChainVerified = verify.Valid
 	if !verify.Valid {
+		summary.FirstInvalidSeq = verify.FirstInvalidSeq
 		summary.VerificationError = verify.Detail
-	}
-
-	airgapContinuous := opts.AirgapLockedBaseline
-	if len(events) > 0 {
-		airgapContinuous = true
-	}
-
-	for _, ev := range events {
-		if !ev.AirgapLocked {
-			airgapContinuous = false
-		}
-		if ev.EventType == EventTypeAirgapStateChange &&
-			(strings.EqualFold(ev.Action, "airgap.disable") || strings.EqualFold(ev.Action, "airgap.unlock")) {
-			airgapContinuous = false
-		}
-
-		switch ev.DomainClass {
-		case DomainClassInternet:
-			summary.InternetBytesSent += ev.BytesSent
-			if ev.BytesSent > 0 {
-				summary.UnallowlistedInternetEgress = true
-			}
-			if isBlockedOutcome(ev.Outcome) {
-				summary.BlockedEgressCount++
-			}
-		case DomainClassMetadataBlocked:
-			summary.InternetBytesSent += ev.BytesSent
-			if isBlockedOutcome(ev.Outcome) {
-				summary.BlockedEgressCount++
-			}
-		case DomainClassAllowlisted:
-			summary.AllowlistedBytesSent += ev.BytesSent
-			if isBlockedOutcome(ev.Outcome) {
-				summary.BlockedEgressCount++
-			}
-		case DomainClassPrivateLAN:
-			summary.PrivateLANBytesSent += ev.BytesSent
-			if isBlockedOutcome(ev.Outcome) {
-				summary.BlockedEgressCount++
-			}
-		case DomainClassLoopback:
-			summary.LoopbackBytesSent += ev.BytesSent
-		}
-
-		summary.LocalTokens += ev.LocalTokens
-		summary.PoolTokens += ev.PoolTokens
-		summary.CloudTokens += ev.CloudTokens
-		summary.TotalRedacted += ev.RedactedTotal
-		for cat, count := range ev.RedactedCategoryCounts {
-			summary.RedactedCategoryCounts[cat] += count
-		}
-	}
-
-	summary.AirgapLockContinuous = airgapContinuous
-
-	if !verify.Valid {
 		summary.Verdict = VerdictChainIntegrityViolation
 		summary.VerdictReasons = []string{"chain_integrity_violation:" + verify.Reason}
 		return summary, verify
@@ -127,6 +72,55 @@ func EvaluateCompliance(events []AuditEvent, opts EvaluateOptions) (ComplianceSu
 		summary.VerdictReasons = reasons
 	}
 	return summary, verify
+}
+
+func addCounter[T int | int64](total *T, delta, limit T) bool {
+	if delta < 0 || delta > limit-*total {
+		return false
+	}
+	*total += delta
+	return true
+}
+
+// addEvent only receives structurally valid events with nonnegative counters.
+func (s *ComplianceSummary) addEvent(ev AuditEvent) bool {
+	if !ev.AirgapLocked || (ev.EventType == EventTypeAirgapStateChange &&
+		(strings.EqualFold(ev.Action, "airgap.disable") || strings.EqualFold(ev.Action, "airgap.unlock"))) {
+		s.AirgapLockContinuous = false
+	}
+	var sent *int64
+	switch ev.DomainClass {
+	case DomainClassInternet, DomainClassMetadataBlocked:
+		sent = &s.InternetBytesSent
+		if ev.DomainClass == DomainClassInternet && ev.BytesSent > 0 {
+			s.UnallowlistedInternetEgress = true
+		}
+	case DomainClassAllowlisted:
+		sent = &s.AllowlistedBytesSent
+	case DomainClassPrivateLAN:
+		sent = &s.PrivateLANBytesSent
+	case DomainClassLoopback:
+		sent = &s.LoopbackBytesSent
+	}
+	if sent != nil {
+		if !addCounter(sent, ev.BytesSent, math.MaxInt64) {
+			return false
+		}
+		if ev.DomainClass != DomainClassLoopback && isBlockedOutcome(ev.Outcome) && !addCounter(&s.BlockedEgressCount, 1, math.MaxInt) {
+			return false
+		}
+	}
+	for cat, count := range ev.RedactedCategoryCounts {
+		total := s.RedactedCategoryCounts[cat]
+		if !addCounter(&total, count, math.MaxInt) {
+			return false
+		}
+		s.RedactedCategoryCounts[cat] = total
+	}
+	return addCounter(&s.LocalTokens, ev.LocalTokens, math.MaxInt64) &&
+		addCounter(&s.PoolTokens, ev.PoolTokens, math.MaxInt64) &&
+		addCounter(&s.CloudTokens, ev.CloudTokens, math.MaxInt64) &&
+		addCounter(&s.TotalRedacted, ev.RedactedTotal, math.MaxInt)
 }
 
 func isBlockedOutcome(outcome string) bool {

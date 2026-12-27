@@ -91,6 +91,22 @@ function prefersReducedMotion(): boolean {
  * central magnetic reticle snap, click-on-country locking, and strict zero-leak
  * RAF + canvas memory release on unmount, close, or hidden visibility.
  */
+let globeRenderObserverForTest: (() => void) | null = null;
+
+export function setWorldRadioGlobeRenderObserverForTest(
+  observer: (() => void) | null,
+): void {
+  globeRenderObserverForTest = observer;
+}
+
+if (import.meta.env.MODE === "test") {
+  const key = Symbol.for("linger.test.resetRegistry");
+  const g = globalThis as Record<symbol, Set<() => void> | undefined>;
+  (g[key] ??= new Set()).add(() => {
+    globeRenderObserverForTest = null;
+  });
+}
+
 export const WorldRadioGlobe = memo(function WorldRadioGlobe({
   active = true,
   activeStation,
@@ -159,6 +175,9 @@ export const WorldRadioGlobe = memo(function WorldRadioGlobe({
       stations,
       theme,
     };
+    if (import.meta.env.MODE === "test") {
+      globeRenderObserverForTest?.();
+    }
   });
 
   // Load world-atlas lazily only when mounted & active.

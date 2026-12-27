@@ -13,6 +13,7 @@ import (
 )
 
 func TestMessageActivityRecordMatchesNativeTurn(t *testing.T) {
+	t.Parallel()
 	callIDs := map[string]struct{}{"call-target": {}}
 	turnIDs := map[string]struct{}{"turn-target": {}}
 	tests := []struct {
@@ -37,6 +38,7 @@ func TestMessageActivityRecordMatchesNativeTurn(t *testing.T) {
 }
 
 func TestMessageActivityRecordFallsBackToExactCallWithoutNativeTurn(t *testing.T) {
+	t.Parallel()
 	callIDs := map[string]struct{}{"call-target": {}}
 	if !messageActivityRecordMatches(roomagent.RuntimeHistoryRecord{ToolCallID: "call-target"}, callIDs, nil) {
 		t.Fatal("exact tool call did not match")
@@ -47,6 +49,7 @@ func TestMessageActivityRecordFallsBackToExactCallWithoutNativeTurn(t *testing.T
 }
 
 func TestMessageActivityHistoryReadsTheCompleteExactNativeTurn(t *testing.T) {
+	t.Parallel()
 	inspector := &messageActivityInspectorStub{pages: map[string]roomagent.RuntimeHistory{
 		"": {
 			Status: "available", ProviderKind: "codex", PreviousCursor: "earlier",
@@ -99,6 +102,7 @@ func TestMessageActivityHistoryReadsTheCompleteExactNativeTurn(t *testing.T) {
 }
 
 func TestMessageActivityHistoryUsesPersistedNativeActivities(t *testing.T) {
+	t.Parallel()
 	inspector := &messageActivityInspectorStub{pages: map[string]roomagent.RuntimeHistory{
 		"": {Status: "available", ProviderKind: "codex", Records: []roomagent.RuntimeHistoryRecord{
 			{Ordinal: 1, TurnID: "target-turn", ToolCallID: "call_cli", Category: "tool_call"},
@@ -125,6 +129,7 @@ func TestMessageActivityHistoryUsesPersistedNativeActivities(t *testing.T) {
 }
 
 func TestMessageActivityHistoryReadsRecordedTurnWithoutLinkedCall(t *testing.T) {
+	t.Parallel()
 	// The published activity names a nested call the native history never
 	// records, as Codex code mode does; the Run's recorded turn still links.
 	inspector := &messageActivityInspectorStub{pages: map[string]roomagent.RuntimeHistory{
@@ -155,6 +160,7 @@ func TestMessageActivityHistoryReadsRecordedTurnWithoutLinkedCall(t *testing.T) 
 }
 
 func TestMessageActivityHistoryKeepsLinkedCallsAnOlderDaemonLeftWithoutTurn(t *testing.T) {
+	t.Parallel()
 	// A Daemon that does not carry Codex turns forward stamps only the
 	// lifecycle records; its linked calls still belong to the Run.
 	inspector := &messageActivityInspectorStub{pages: map[string]roomagent.RuntimeHistory{
@@ -185,6 +191,7 @@ func TestMessageActivityHistoryKeepsLinkedCallsAnOlderDaemonLeftWithoutTurn(t *t
 }
 
 func TestMessageActivityHistoryLinksPiAndAntigravityHashedCallsAndMultiTurnIsolation(t *testing.T) {
+	t.Parallel()
 	hashActivity := func(opID, prefix, rawCallID string) string {
 		callDigest := sha256.Sum256([]byte(rawCallID))
 		invocationID := prefix + hex.EncodeToString(callDigest[:])

@@ -14,6 +14,7 @@ import (
 )
 
 func TestResourceManagerAtomicLineageRegistryAndActiveOpsRevalidation(t *testing.T) {
+	t.Parallel()
 	const (
 		daemonPID = 500
 		instID    = "daemon-500-rm-r7-atomic"
@@ -177,6 +178,7 @@ func TestResourceManagerAtomicLineageRegistryAndActiveOpsRevalidation(t *testing
 }
 
 func TestDaemonStartedAtMsUsesRealOSProcessBirthTime(t *testing.T) {
+	t.Parallel()
 	wantOSStartMs, ok := lookupProcessStartTimeMsPlatform(os.Getpid())
 	if !ok || wantOSStartMs <= 0 {
 		t.Fatalf("expected OS start time for current PID %d", os.Getpid())

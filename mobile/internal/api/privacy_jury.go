@@ -501,7 +501,7 @@ func (c *Client) RunLocalArenaDebate(ctx context.Context, req LocalArenaDebateRe
 	defer resp.Body.Close()
 
 	c.mu.Lock()
-	c.lastRTT = rtt
+	c.recordRTTLocked(rtt)
 	mode := c.mode
 	c.mu.Unlock()
 	if mode == AuthModeDirect {

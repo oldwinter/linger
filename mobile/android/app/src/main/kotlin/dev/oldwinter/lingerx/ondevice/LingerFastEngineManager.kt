@@ -43,9 +43,17 @@ class LingerFastEngineManager(
     private val localNotesProvider: () -> List<LocalSearchSnippet> = { emptyList() },
     private val bridge: LingerInferNativeBridge = AndroidLingerInferNativeBridge(),
     private val sdkIntProvider: () -> Int = { Build.VERSION.SDK_INT },
+    private val htpRuntimeDirProvider: () -> String? = { null },
+    private val nowMsProvider: () -> Long = { System.nanoTime() / 1_000_000L },
+    private val thermalProbeTtlMs: Long = ThermalProbeCache.DEFAULT_TTL_MS,
 ) : OnDeviceInferenceEngine {
 
     private val json = Json { ignoreUnknownKeys = true }
+    private val thermalProbeCache = ThermalProbeCache(
+        ttlMs = thermalProbeTtlMs,
+        nowMs = nowMsProvider,
+        probe = { hardwareProvider().thermalStatus },
+    )
     private val executor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "linger-fast-ggml").apply {
             isDaemon = true
@@ -62,6 +70,9 @@ class LingerFastEngineManager(
 
     @Volatile
     private var nativeHandle: Long = 0L
+
+    @Volatile
+    private var handleHtpRuntimeDir: String? = null
 
     @Volatile
     private var loadedSpec: OnDeviceModelSpec? = null
@@ -179,16 +190,33 @@ class LingerFastEngineManager(
             "GGUF model file does not exist: ${modelFile.name}"
         }
         val mmprojPath = bundle.mmprojFile?.takeIf { it.isFile && it.length() > 0L }?.absolutePath
+        val detectedAbiVersion = runCatching { bridge.abiVersion() }
+            .getOrDefault(LingerInferNative.MIN_SUPPORTED_ABI_VERSION)
         val rawEngramFile = bundle.engramPleFile?.takeIf { it.isFile && it.length() > 0L }
-        val verifiedEngramPlePath = rawEngramFile
-            ?.takeIf { GgufEngramHeaderGuard.inspect(it).supported }
-            ?.absolutePath
+        val verifiedEngramPlePath = when {
+            rawEngramFile != null -> rawEngramFile
+                .takeIf { GgufEngramHeaderGuard.inspect(it, engineAbiVersion = detectedAbiVersion).supported }
+                ?.absolutePath
+            detectedAbiVersion >= LingerInferNative.ABI_VERSION_V3 && bundle.shardFiles.isNotEmpty() ->
+                bundle.shardFiles
+                    .firstOrNull { shard ->
+                        shard.isFile && shard.length() > 0L &&
+                            GgufEngramHeaderGuard.inspect(
+                                file = shard,
+                                engineAbiVersion = detectedAbiVersion,
+                                requireExplicitPleTensor = true,
+                            ).supported
+                    }
+                    ?.absolutePath
+            else -> null
+        }
         val draftPath = bundle.draftFile?.takeIf { it.isFile && it.length() > 0L }?.absolutePath
         val expertsDirFile = bundle.expertsDir?.takeIf { it.isDirectory }
         val expertsDirPath = expertsDirFile?.absolutePath
         val expertsPackActive = expertsDirFile != null && File(expertsDirFile, "experts_manifest.json").isFile
         val engramOffloadActive = verifiedEngramPlePath != null
         val htpDirPath = options.htpRuntimeDir?.trim()?.takeIf { it.isNotEmpty() }
+            ?: runCatching { htpRuntimeDirProvider() }.getOrNull()?.trim()?.takeIf { it.isNotEmpty() }
         val safeContext = options.maxContextTokens.coerceIn(MIN_CONTEXT_TOKENS, MAX_CONTEXT_TOKENS)
         val safeThreads = options.cpuThreads.coerceIn(1, 16)
         val safeVision = options.normalizedVisionResolution()
@@ -238,7 +266,7 @@ class LingerFastEngineManager(
         kvCacheDir.mkdirs()
         blacklistSentinelFile.parentFile?.mkdirs()
 
-        val handle = ensureHandleLocked()
+        val handle = ensureHandleLocked(htpDirPath)
         if (loadedSpec != null) {
             runCatching { bridge.unload(handle) }
             clearLoadedStateLocked()
@@ -272,7 +300,9 @@ class LingerFastEngineManager(
         }
 
         val probe = runCatching {
-            DeviceHardwareInspector.parseNativeHardwareProbe(bridge.probeHardware(blacklistSentinelFile.absolutePath))
+            DeviceHardwareInspector.parseNativeHardwareProbe(
+                bridge.probeHardwareV3(blacklistSentinelFile.absolutePath, htpDirPath),
+            )
         }.getOrNull()
         val resolvedLabel = resolveBackendLabel(options.accelerator, probe)
 
@@ -489,6 +519,19 @@ class LingerFastEngineManager(
         hudTelemetryListener.set(listener)
     }
 
+    override fun resetHtpSafeMode(): Boolean = resetHtpSafeMode(
+        runCatching { htpRuntimeDirProvider() }.getOrNull(),
+    )
+
+    fun resetHtpSafeMode(htpRuntimeDir: String?): Boolean {
+        if (closed.get() || !isSupportedOnDevice()) return false
+        val loadRes = runCatching { bridge.ensureAvailable() }.getOrNull() ?: return false
+        if (!loadRes.loaded) return false
+        val cleanDir = htpRuntimeDir?.trim()?.takeIf { it.isNotEmpty() }
+            ?: loadedHtpRuntimeDir
+        return runCatching { bridge.resetHtpSafeMode(cleanDir) == 0 }.getOrDefault(false)
+    }
+
     override fun parkExpertMemory(targetBudgetBytes: Long): ExpertMemoryParkResult {
         if (closed.get() || !isSupportedOnDevice() || !isElasticMoeLoaded()) {
             return ExpertMemoryParkResult(ok = true)
@@ -655,7 +698,7 @@ class LingerFastEngineManager(
 
     private fun emitMemoryProtectionHudUpdate(trimStateLabel: String) {
         val listener = hudTelemetryListener.get() ?: return
-        val thermal = runCatching { hardwareProvider().thermalStatus }.getOrDefault("nominal")
+        val thermal = thermalProbeCache.get()
         val base = lastEmittedHud.get() ?: LiveInferenceHudSample(
             phase = if (generating.get()) HudSamplePhase.DECODE else HudSamplePhase.IDLE,
             contextCapacityTokens = loadedContextTokens,
@@ -745,21 +788,37 @@ class LingerFastEngineManager(
         }
     }
 
-    private fun ensureHandleLocked(): Long {
+    private fun ensureHandleLocked(htpRuntimeDir: String? = null): Long {
         if (closed.get()) {
             throw IllegalStateException("Linger Fast GGML engine has been closed")
         }
+        val normalizedHtp = htpRuntimeDir?.trim()?.takeIf { it.isNotEmpty() }
         val existing = nativeHandle
-        if (existing != 0L) return existing
-        val created = bridge.create(
+        if (existing != 0L) {
+            if (handleHtpRuntimeDir == normalizedHtp) {
+                return existing
+            }
+            synchronized(handleLifecycleLock) {
+                if (loadedSpec != null) {
+                    runCatching { bridge.unload(existing) }
+                    clearLoadedStateLocked()
+                }
+                runCatching { bridge.destroy(existing) }
+                nativeHandle = 0L
+                handleHtpRuntimeDir = null
+            }
+        }
+        val created = bridge.createV3(
             kvCacheDir = kvCacheDir.absolutePath,
             blacklistPath = blacklistSentinelFile.absolutePath,
+            htpRuntimeDir = normalizedHtp,
         )
         if (created == 0L) {
             throw IllegalStateException("Failed to create Linger Fast GGML native engine handle")
         }
         synchronized(handleLifecycleLock) {
             nativeHandle = created
+            handleHtpRuntimeDir = normalizedHtp
         }
         return created
     }
@@ -798,7 +857,7 @@ class LingerFastEngineManager(
             }
 
             override fun onHudSample(sampleJson: String) {
-                val thermal = runCatching { hardwareProvider().thermalStatus }.getOrDefault("nominal")
+                val thermal = thermalProbeCache.get()
                 val parsed = parseHudSample(sampleJson, thermal) ?: return
                 lastHud = parsed
                 lastEmittedHud.set(parsed)
@@ -1060,19 +1119,31 @@ class LingerFastEngineManager(
         internal fun resolveBackendLabel(
             requested: AcceleratorPreference,
             probe: NativeHardwareProbeInfo?,
-        ): String = when (requested) {
-            AcceleratorPreference.CPU -> "CPU (GGML)"
-            AcceleratorPreference.NPU -> "Hexagon HTP"
-            AcceleratorPreference.GPU -> {
-                val gpu = probe?.vulkanDeviceName?.takeIf { it.isNotBlank() }
-                if (gpu != null) "Vulkan ($gpu)" else "Vulkan GPU"
-            }
-            AcceleratorPreference.AUTO -> {
-                if (probe != null && probe.vulkanAvailable && !probe.vulkanBlacklisted) {
-                    val gpu = probe.vulkanDeviceName.takeIf { it.isNotBlank() }
-                    if (gpu != null) "Vulkan ($gpu)" else "Vulkan GPU"
-                } else {
-                    "CPU (GGML)"
+        ): String {
+            val htpActive = probe != null && probe.htpAvailable && !probe.htpSafeModeTripped &&
+                probe.activeBackend.equals("hexagon-htp", ignoreCase = true)
+            val htpArch = probe?.htpArchDetected?.trim().orEmpty()
+                .takeUnless { it.equals("none", ignoreCase = true) }
+                .orEmpty()
+            val vulkanLabel = probe?.vulkanDeviceName?.takeIf { it.isNotBlank() }
+                ?.let { "Vulkan ($it)" }
+                ?: "Vulkan GPU"
+            return when (requested) {
+                AcceleratorPreference.CPU -> "CPU (GGML)"
+                AcceleratorPreference.NPU -> when {
+                    probe?.htpSafeModeTripped == true -> "CPU (HTP safe mode)"
+                    htpActive && htpArch.isNotEmpty() -> "Hexagon HTP ($htpArch)"
+                    htpActive -> "Hexagon HTP"
+                    probe != null && probe.vulkanAvailable && !probe.vulkanBlacklisted -> vulkanLabel
+                    probe != null -> "CPU (GGML)"
+                    else -> "Hexagon HTP"
+                }
+                AcceleratorPreference.GPU -> vulkanLabel
+                AcceleratorPreference.AUTO -> when {
+                    htpActive && htpArch.isNotEmpty() -> "Hexagon HTP ($htpArch)"
+                    htpActive -> "Hexagon HTP"
+                    probe != null && probe.vulkanAvailable && !probe.vulkanBlacklisted -> vulkanLabel
+                    else -> "CPU (GGML)"
                 }
             }
         }

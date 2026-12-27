@@ -14,6 +14,7 @@ import (
 )
 
 func TestCancelOperationByIDReturnsNotFoundForExpiredOperation(t *testing.T) {
+	t.Parallel()
 	d := &Daemon{
 		activeOperations: map[string]*activeOperation{},
 	}
@@ -30,6 +31,7 @@ func TestCancelOperationByIDReturnsNotFoundForExpiredOperation(t *testing.T) {
 }
 
 func TestMemoryPressurePolicyToWireMatchesDefaultsAndCustomSettings(t *testing.T) {
+	t.Parallel()
 	const gib = uint64(1 << 30)
 
 	defWire := DefaultMemoryPressurePolicy().ToWire()
@@ -76,6 +78,7 @@ func TestMemoryPressurePolicyToWireMatchesDefaultsAndCustomSettings(t *testing.T
 }
 
 func TestCancelOperationByIDPreservesFullLedgerIdentity(t *testing.T) {
+	t.Parallel()
 	var cancelled atomic.Bool
 	d := &Daemon{
 		activeOperations: map[string]*activeOperation{
@@ -125,6 +128,7 @@ func TestCancelOperationByIDPreservesFullLedgerIdentity(t *testing.T) {
 }
 
 func TestSampleHostMemorySnapshotSeparatesNativeAndRatioPressure(t *testing.T) {
+	t.Parallel()
 	prev := CurrentMemoryPressurePolicy()
 	t.Cleanup(func() { SetMemoryPressurePolicy(prev) })
 
@@ -252,6 +256,7 @@ func (b *daemonBlockingUnloadBackend) UnloadModel(ctx context.Context, modelID s
 }
 
 func TestDaemonEmptyModelChecksRespectUnloadingReservationConcurrent(t *testing.T) {
+	t.Parallel()
 	backend := &daemonBlockingUnloadBackend{
 		started: make(chan string, 1),
 		release: make(chan struct{}),
@@ -326,6 +331,7 @@ func TestDaemonEmptyModelChecksRespectUnloadingReservationConcurrent(t *testing.
 }
 
 func TestBuildHeartbeatPayloadLegacyVsPolicyAwarePeer(t *testing.T) {
+	t.Parallel()
 	prev := CurrentMemoryPressurePolicy()
 	t.Cleanup(func() { SetMemoryPressurePolicy(prev) })
 

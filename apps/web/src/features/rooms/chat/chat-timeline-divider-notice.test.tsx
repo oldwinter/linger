@@ -12,7 +12,7 @@ import {
   setLanguage,
 } from "@/i18n/language";
 import zhCN from "@/i18n/locales/lingerx/chat-dividers.zh-CN.json";
-import { formatShortTime } from "@/lib/date-format";
+import { formatAdaptiveTimestamp } from "@/lib/date-format";
 
 import {
   formatDividerTokens,
@@ -95,7 +95,9 @@ describe("ChatTimelineDividerNotice", () => {
     expect(row).toHaveAttribute("data-notice-type", "context_compacted");
     expect(row).toHaveTextContent("Context compacted");
     expect(row).toHaveTextContent("195.1k → 51.3k tokens");
-    expect(row).toHaveTextContent(formatShortTime(FIXED_CREATED_AT, "en-US"));
+    expect(row).toHaveTextContent(
+      formatAdaptiveTimestamp(FIXED_CREATED_AT, { locale: "en-US" }),
+    );
 
     const titled = row.querySelector("[title]");
     expect(titled?.getAttribute("title")).toContain("195,100 → 51,300 tokens");
@@ -175,7 +177,9 @@ describe("ChatTimelineDividerNotice", () => {
     expect(row).toHaveTextContent("Gemini 4 Neon");
     expect(row).toHaveTextContent("Antigravity");
     expect(row).toHaveTextContent("Agent default");
-    expect(row).toHaveTextContent(formatShortTime(FIXED_CREATED_AT, "en-US"));
+    expect(row).toHaveTextContent(
+      formatAdaptiveTimestamp(FIXED_CREATED_AT, { locale: "en-US" }),
+    );
 
     // Previous runtime icon is softly dimmed; new runtime icon stays active.
     const logos = [...row.querySelectorAll("svg[data-runtime-logo]")];
@@ -283,5 +287,108 @@ describe("ChatTimelineDividerNotice", () => {
     expect(screen.getByRole("note")).toHaveTextContent(
       zhCN.chatDividers.noticeRuntimeScopeDeferred,
     );
+  });
+
+  it("formats same-day, prior-day, prior-year, and invalid divider timestamps in en and zh-CN (#2171)", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-26T08:30:00.000Z"));
+    const OriginalDateTimeFormat = Intl.DateTimeFormat;
+    const dtfSpy = vi
+      .spyOn(Intl, "DateTimeFormat")
+      .mockImplementation(function MockDateTimeFormat(locales, options) {
+        return new OriginalDateTimeFormat(locales, {
+          timeZone: "Asia/Shanghai",
+          ...options,
+        });
+      });
+    try {
+      const makeAt = (created_at: string) => ({
+        ...makeNoticeMessage(agentActor, {
+          agent: agentActor,
+          tokens_after: 51_300,
+          tokens_before: 195_100,
+          trigger: "auto",
+          type: "context_compacted",
+        }),
+        created_at,
+      });
+
+      const { rerender } = render(
+        <QueryClientProvider client={new QueryClient()}>
+          <RoomNoticeRow
+            message={makeAt("2026-12-26T06:15:09.000Z")}
+            onOpenProfile={vi.fn()}
+          />
+        </QueryClientProvider>,
+      );
+      expect(screen.getByRole("note").querySelector("time")?.textContent).toBe(
+        "2:15 PM",
+      );
+
+      rerender(
+        <QueryClientProvider client={new QueryClient()}>
+          <RoomNoticeRow
+            message={makeAt("2026-12-20T06:15:09.000Z")}
+            onOpenProfile={vi.fn()}
+          />
+        </QueryClientProvider>,
+      );
+      expect(screen.getByRole("note").querySelector("time")?.textContent).toBe(
+        "Dec 20, 02:15 PM",
+      );
+
+      rerender(
+        <QueryClientProvider client={new QueryClient()}>
+          <RoomNoticeRow
+            message={makeAt("2025-11-15T06:15:09.000Z")}
+            onOpenProfile={vi.fn()}
+          />
+        </QueryClientProvider>,
+      );
+      expect(screen.getByRole("note").querySelector("time")?.textContent).toBe(
+        "Nov 15, 2025, 02:15 PM",
+      );
+
+      await act(() => setLanguage("zh-CN"));
+      expect(screen.getByRole("note").querySelector("time")?.textContent).toBe(
+        "2025\u5e7411\u670815\u65e5 14:15",
+      );
+
+      rerender(
+        <QueryClientProvider client={new QueryClient()}>
+          <RoomNoticeRow
+            message={makeAt("2026-12-20T06:15:09.000Z")}
+            onOpenProfile={vi.fn()}
+          />
+        </QueryClientProvider>,
+      );
+      expect(screen.getByRole("note").querySelector("time")?.textContent).toBe(
+        "12\u670820\u65e5 14:15",
+      );
+
+      rerender(
+        <QueryClientProvider client={new QueryClient()}>
+          <RoomNoticeRow
+            message={makeAt("2026-12-26T06:15:09.000Z")}
+            onOpenProfile={vi.fn()}
+          />
+        </QueryClientProvider>,
+      );
+      expect(screen.getByRole("note").querySelector("time")?.textContent).toBe(
+        "14:15",
+      );
+
+      for (const invalid of ["", "not-a-date", "2026-02-30T01:02:03Z"]) {
+        rerender(
+          <QueryClientProvider client={new QueryClient()}>
+            <RoomNoticeRow message={makeAt(invalid)} onOpenProfile={vi.fn()} />
+          </QueryClientProvider>,
+        );
+        expect(screen.getByRole("note").querySelector("time")).toBeNull();
+      }
+    } finally {
+      vi.useRealTimers();
+      dtfSpy.mockRestore();
+    }
   });
 });

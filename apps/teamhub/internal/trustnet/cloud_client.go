@@ -17,15 +17,19 @@ import (
 	"time"
 
 	"github.com/simplexai-labs/linger/secguard-go/airgap"
+	"github.com/simplexai-labs/linger/secguard-go/netaddr"
 	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 	"golang.org/x/crypto/curve25519"
 )
 
 const (
 	defaultPeerHTTPTimeout = 20 * time.Second
+	defaultPeerDialTimeout = 10 * time.Second
 	maxPeerResponseBytes   = 20 << 20
 	peerHostBindProofLabel = "linger-peer-host-bind/v1"
 )
+
+var errPeerRedirectBlocked = errors.New("peer relay HTTP redirects are forbidden")
 
 // CloudHostBindChallenge mirrors Companion Cloud POST /v1/peers/hosts/challenge response.
 type CloudHostBindChallenge struct {
@@ -134,19 +138,54 @@ type HTTPPeerRelayClient struct {
 	client *http.Client
 }
 
-// NewHTTPPeerRelayClient constructs an Air-Gap and Network-Activity-guarded PeerRelayClient.
+// NewHTTPPeerRelayClient constructs an SSRF-, Air-Gap-, and Network-Activity-guarded PeerRelayClient.
 func NewHTTPPeerRelayClient(
 	base http.RoundTripper,
 	ledger *networkactivity.Ledger,
 	allow func(context.Context, networkactivity.Event) bool,
 ) *HTTPPeerRelayClient {
-	airgapped := airgap.WrapTransport(base, ledger, networkactivity.SourceTrustA2A, "peer_relay")
+	return newHTTPPeerRelayClientWithPolicy(base, ledger, allow, netaddr.PolicyPublicOnly)
+}
+
+func newHTTPPeerRelayClientWithPolicy(
+	base http.RoundTripper,
+	ledger *networkactivity.Ledger,
+	allow func(context.Context, networkactivity.Event) bool,
+	policy netaddr.DialPolicy,
+) *HTTPPeerRelayClient {
+	hardened := hardenPeerRelayTransport(base, policy)
+	airgapped := airgap.WrapTransport(hardened, ledger, networkactivity.SourceTrustA2A, "peer_relay")
 	return &HTTPPeerRelayClient{
 		client: &http.Client{
 			Timeout:   defaultPeerHTTPTimeout,
 			Transport: networkactivity.GuardedServerTransport(airgapped, ledger, networkactivity.SourceTrustA2A, "peer_relay", allow),
+			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+				return errPeerRedirectBlocked
+			},
 		},
 	}
+}
+
+func hardenPeerRelayTransport(base http.RoundTripper, policy netaddr.DialPolicy) http.RoundTripper {
+	if base == nil {
+		if def, ok := http.DefaultTransport.(*http.Transport); ok {
+			cloned := def.Clone()
+			cloned.Proxy = nil
+			cloned.DialContext = netaddr.DialContext(policy, defaultPeerDialTimeout)
+			return cloned
+		}
+		return &http.Transport{
+			Proxy:       nil,
+			DialContext: netaddr.DialContext(policy, defaultPeerDialTimeout),
+		}
+	}
+	if tr, ok := base.(*http.Transport); ok {
+		cloned := tr.Clone()
+		cloned.Proxy = nil
+		cloned.DialContext = netaddr.DialContext(policy, defaultPeerDialTimeout)
+		return cloned
+	}
+	return base
 }
 
 // RegisterHost binds the local X25519 public key to its derived host ID on Companion Cloud
@@ -248,6 +287,14 @@ func (c *HTTPPeerRelayClient) RevokePeer(ctx context.Context, endpoint, bearer s
 }
 
 func (c *HTTPPeerRelayClient) doJSON(ctx context.Context, method, targetURL, bearer string, body any, dst any) error {
+	parsedURL, err := url.Parse(targetURL)
+	if err != nil {
+		return err
+	}
+	scheme := strings.ToLower(parsedURL.Scheme)
+	if (scheme != "http" && scheme != "https") || parsedURL.User != nil {
+		return fmt.Errorf("%w: invalid peer relay URL", ErrCloudUpstream)
+	}
 	var reader io.Reader
 	if body != nil {
 		raw, err := json.Marshal(body)
