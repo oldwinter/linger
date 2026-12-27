@@ -3,8 +3,8 @@ package webhook
 import (
 	"encoding/json"
 	"errors"
-	"math"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"slices"
@@ -15,11 +15,10 @@ import (
 )
 
 const (
-	maxSignatureHeaderBytes  = 4096
-	maxLinearExtractedLabels = 64
-	maxPercentDecodeRounds   = 3
-	minInt64AsFloat64        = -0x1p63 // -9223372036854775808, exact in IEEE-754 float64
-	maxInt64BoundF64         = 0x1p63  // +9223372036854775808, strictly greater than math.MaxInt64
+	maxSignatureHeaderBytes   = 4096
+	maxLinearExtractedLabels  = 64
+	maxPercentDecodeRounds    = 16
+	maxPercentDecodeWorkBytes = 1 << 20
 )
 
 var (
@@ -267,41 +266,37 @@ func fromHexByte(b byte) (byte, bool) {
 	}
 }
 
-// decodePercentBounded performs at most maxPercentDecodeRounds lenient
-// percent-decoding passes without failing on malformed '%' sequences. Each
-// decoded '%XX' replaces 3 bytes with at most 1 byte so output never expands.
-func decodePercentBounded(raw string) string {
-	cur := sanitizeWebhookString(raw)
-	for range maxPercentDecodeRounds {
-		if !strings.ContainsRune(cur, '%') {
-			break
-		}
-		var b strings.Builder
-		b.Grow(len(cur))
-		changed := false
-		for i := 0; i < len(cur); {
-			if cur[i] == '%' && i+2 < len(cur) {
-				if hi, okHi := fromHexByte(cur[i+1]); okHi {
-					if lo, okLo := fromHexByte(cur[i+2]); okLo {
-						decoded := (hi << 4) | lo
-						if decoded != 0 {
-							b.WriteByte(decoded)
-						}
-						i += 3
-						changed = true
-						continue
+// decodePercentOnce performs a single lenient percent-decoding pass without
+// failing on malformed '%' sequences. Each decoded '%XX' replaces 3 bytes with
+// at most 1 byte so output never expands.
+func decodePercentOnce(cur string) (string, bool) {
+	if !strings.ContainsRune(cur, '%') {
+		return cur, false
+	}
+	var b strings.Builder
+	b.Grow(len(cur))
+	changed := false
+	for i := 0; i < len(cur); {
+		if cur[i] == '%' && i+2 < len(cur) {
+			if hi, okHi := fromHexByte(cur[i+1]); okHi {
+				if lo, okLo := fromHexByte(cur[i+2]); okLo {
+					decoded := (hi << 4) | lo
+					if decoded != 0 {
+						b.WriteByte(decoded)
 					}
+					i += 3
+					changed = true
+					continue
 				}
 			}
-			b.WriteByte(cur[i])
-			i++
 		}
-		if !changed {
-			break
-		}
-		cur = sanitizeWebhookString(b.String())
+		b.WriteByte(cur[i])
+		i++
 	}
-	return cur
+	if !changed {
+		return cur, false
+	}
+	return sanitizeWebhookString(b.String()), true
 }
 
 func normalizeWhitespaceToSpace(s string) string {
@@ -330,13 +325,79 @@ func normalizeWhitespaceToSpace(s string) string {
 	return b.String()
 }
 
+func isInvisibleFormatRune(r rune) bool {
+	if unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Variation_Selector, r) {
+		return true
+	}
+	switch r {
+	case '\u034f', // Combining Grapheme Joiner
+		'\u115f', // Hangul Choseong Filler
+		'\u1160', // Hangul Jungseong Filler
+		'\u17b4', // Khmer Vowel Inherent Aq
+		'\u17b5', // Khmer Vowel Inherent Aa
+		'\u180e', // Mongolian Vowel Separator
+		'\u2800', // Braille Pattern Blank
+		'\u3164', // Hangul Filler
+		'\uffa0': // Halfwidth Hangul Filler
+		return true
+	default:
+		return false
+	}
+}
+
+func stripInvisibleFormatRunes(s string) string {
+	if s == "" {
+		return ""
+	}
+	hasInvisible := false
+	for _, r := range s {
+		if isInvisibleFormatRune(r) {
+			hasInvisible = true
+			break
+		}
+	}
+	if !hasInvisible {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if isInvisibleFormatRune(r) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+// normalizeObfuscatedMaterial alternates invisible-rune stripping and lenient
+// percent-decoding until a fixed point within strict round and byte-work
+// budgets so multi-layer percent-encoding, variation selectors, Hangul fillers,
+// and interleaved invisible characters cannot evade secret or ID detection.
+func normalizeObfuscatedMaterial(raw string) string {
+	cur := stripInvisibleFormatRunes(sanitizeWebhookString(raw))
+	workBytes := 0
+	for range maxPercentDecodeRounds {
+		if !strings.ContainsRune(cur, '%') || workBytes >= maxPercentDecodeWorkBytes {
+			break
+		}
+		workBytes += len(cur)
+		decoded, changed := decodePercentOnce(cur)
+		if !changed {
+			break
+		}
+		cur = stripInvisibleFormatRunes(decoded)
+	}
+	return cur
+}
+
 func stripWhitespaceAndControls(s string) string {
 	if s == "" {
 		return ""
 	}
 	hasStrippable := false
 	for _, r := range s {
-		if unicode.IsSpace(r) || unicode.IsControl(r) {
+		if unicode.IsSpace(r) || unicode.IsControl(r) || isInvisibleFormatRune(r) {
 			hasStrippable = true
 			break
 		}
@@ -347,7 +408,7 @@ func stripWhitespaceAndControls(s string) string {
 	var b strings.Builder
 	b.Grow(len(s))
 	for _, r := range s {
-		if unicode.IsSpace(r) || unicode.IsControl(r) {
+		if unicode.IsSpace(r) || unicode.IsControl(r) || isInvisibleFormatRune(r) {
 			continue
 		}
 		b.WriteRune(r)
@@ -360,11 +421,11 @@ func containsWebhookIDMaterial(raw string) bool {
 	if secretWebhookIDPattern.MatchString(cleaned) || secretWebhookIDLoosePattern.MatchString(cleaned) {
 		return true
 	}
-	decoded := decodePercentBounded(cleaned)
-	if decoded != cleaned && (secretWebhookIDPattern.MatchString(decoded) || secretWebhookIDLoosePattern.MatchString(decoded)) {
+	normalized := normalizeObfuscatedMaterial(cleaned)
+	if normalized != cleaned && (secretWebhookIDPattern.MatchString(normalized) || secretWebhookIDLoosePattern.MatchString(normalized)) {
 		return true
 	}
-	spaced := normalizeWhitespaceToSpace(decoded)
+	spaced := normalizeWhitespaceToSpace(normalized)
 	return secretWebhookIDSplitPattern.MatchString(spaced)
 }
 
@@ -373,12 +434,12 @@ func containsIngestPathMaterial(raw string) bool {
 	if matchIngestPathCandidate(cleaned) {
 		return true
 	}
-	decoded := decodePercentBounded(cleaned)
-	if decoded != cleaned && matchIngestPathCandidate(decoded) {
+	normalized := normalizeObfuscatedMaterial(cleaned)
+	if normalized != cleaned && matchIngestPathCandidate(normalized) {
 		return true
 	}
-	compact := stripWhitespaceAndControls(decoded)
-	if compact != decoded && matchIngestPathCandidate(compact) {
+	compact := stripWhitespaceAndControls(normalized)
+	if compact != normalized && matchIngestPathCandidate(compact) {
 		return true
 	}
 	return false
@@ -396,7 +457,7 @@ func matchIngestPathCandidate(s string) bool {
 }
 
 func containsNormalizedToken(value, secretToken string) bool {
-	cleanedToken := strings.ToLower(strings.TrimSpace(sanitizeWebhookString(secretToken)))
+	cleanedToken := strings.ToLower(strings.TrimSpace(stripInvisibleFormatRunes(sanitizeWebhookString(secretToken))))
 	if cleanedToken == "" || value == "" {
 		return false
 	}
@@ -404,15 +465,15 @@ func containsNormalizedToken(value, secretToken string) bool {
 	if strings.Contains(strings.ToLower(cleanedVal), cleanedToken) {
 		return true
 	}
-	decodedVal := decodePercentBounded(cleanedVal)
-	if decodedVal != cleanedVal && strings.Contains(strings.ToLower(decodedVal), cleanedToken) {
+	normalizedVal := normalizeObfuscatedMaterial(cleanedVal)
+	if normalizedVal != cleanedVal && strings.Contains(strings.ToLower(normalizedVal), cleanedToken) {
 		return true
 	}
 	compactToken := stripWhitespaceAndControls(cleanedToken)
 	if compactToken == "" {
 		return false
 	}
-	compactVal := strings.ToLower(stripWhitespaceAndControls(decodedVal))
+	compactVal := strings.ToLower(stripWhitespaceAndControls(normalizedVal))
 	return strings.Contains(compactVal, compactToken)
 }
 
@@ -538,48 +599,6 @@ func normalizeWhereHeaders(sanitizedHeaders map[string]string, rules []WhereRule
 	return sanitizedHeaders
 }
 
-func asExactInt64(v any) (int64, bool) {
-	switch n := v.(type) {
-	case int:
-		return int64(n), true
-	case int64:
-		return n, true
-	case int32:
-		return int64(n), true
-	case json.Number:
-		i, err := n.Int64()
-		if err != nil {
-			return 0, false
-		}
-		return i, true
-	default:
-		return 0, false
-	}
-}
-
-func int64EqualsFloat64(i int64, f float64) bool {
-	if math.IsNaN(f) || math.IsInf(f, 0) {
-		return false
-	}
-	if math.Trunc(f) != f {
-		return false
-	}
-	if f < minInt64AsFloat64 || f >= maxInt64BoundF64 {
-		return false
-	}
-	return int64(f) == i
-}
-
-func formatFloatScalarSafe(x float64) string {
-	if math.IsNaN(x) || math.IsInf(x, 0) {
-		return ""
-	}
-	if math.Trunc(x) == x && x >= -maxSafeJSONInt && x <= maxSafeJSONInt {
-		return strconv.FormatInt(int64(x), 10)
-	}
-	return strconv.FormatFloat(x, 'g', -1, 64)
-}
-
 func isHeaderRuleIndeterminateInSummary(sanitizedHeaders map[string]string, rule WhereRule) bool {
 	if len(sanitizedHeaders) == 0 {
 		return true
@@ -601,6 +620,72 @@ func isHeaderRuleIndeterminateInSummary(sanitizedHeaders map[string]string, rule
 		}
 	}
 	return false
+}
+
+var reservedNonPublicTLDs = map[string]struct{}{
+	"alt":         {}, // RFC 9476
+	"local":       {},
+	"localhost":   {},
+	"internal":    {},
+	"localdomain": {},
+	"lan":         {},
+	"home":        {},
+	"corp":        {},
+	"intranet":    {},
+	"private":     {},
+	"arpa":        {},
+}
+
+func validatePublicWebhookHostname(parsed *url.URL, host string) error {
+	if strings.HasPrefix(parsed.Host, "[") {
+		addr, err := netip.ParseAddr(host)
+		if err != nil || !addr.Is6() {
+			return errors.New("public webhook callback URL has invalid bracketed host")
+		}
+		return nil
+	}
+	if _, err := netip.ParseAddr(host); err == nil {
+		return nil
+	}
+	if len(host) > 253 {
+		return errors.New("public webhook callback hostname is too long")
+	}
+	labels := strings.Split(host, ".")
+	if len(labels) < 2 {
+		return errors.New("public webhook callback host must be a fully qualified domain name")
+	}
+	for _, label := range labels {
+		if len(label) < 1 || len(label) > 63 {
+			return errors.New("public webhook callback hostname has invalid label length")
+		}
+		if label[0] == '-' || label[len(label)-1] == '-' {
+			return errors.New("public webhook callback hostname label must not start or end with hyphen")
+		}
+		for i := 0; i < len(label); i++ {
+			b := label[i]
+			if (b < 'a' || b > 'z') && (b < '0' || b > '9') && b != '-' {
+				return errors.New("public webhook callback hostname contains invalid character")
+			}
+		}
+	}
+	tld := labels[len(labels)-1]
+	if len(tld) < 2 {
+		return errors.New("public webhook callback hostname has invalid top-level domain")
+	}
+	allDigits := true
+	for i := 0; i < len(tld); i++ {
+		if tld[i] < '0' || tld[i] > '9' {
+			allDigits = false
+			break
+		}
+	}
+	if allDigits {
+		return errors.New("public webhook callback hostname must not use an all-numeric top-level domain")
+	}
+	if _, reserved := reservedNonPublicTLDs[tld]; reserved {
+		return errors.New("public webhook callback hostname uses a reserved non-public top-level domain")
+	}
+	return nil
 }
 
 func validateOriginHostAndPort(parsed *url.URL) error {
