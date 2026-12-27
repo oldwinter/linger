@@ -280,9 +280,11 @@ type HandoffTriggerEvent struct {
 // lineage propagation uses trusted structural messageId bindings rather than
 // parsing untrusted message prose.
 type HandoffDispatchReceipt struct {
-	MessageID     string
-	TargetRoomID  string
-	TargetAgentID string
+	MessageID         string
+	TargetRoomID      string
+	TargetAgentID     string
+	AlreadyDispatched bool
+	DispatchedAt      time.Time
 }
 
 // HandoffDispatchEvent carries an authorized handoff payload ready for downstream delivery.

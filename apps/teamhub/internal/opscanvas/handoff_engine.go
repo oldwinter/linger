@@ -21,6 +21,7 @@ type handoffZonePauseChecker func(tenantID, accountID string, source, target Han
 type handoffActiveZonesResolver func(tenantID, accountID string, source, target HandoffEndpoint) ([]persistedHandoffZoneBinding, error)
 type handoffZoneAttributionValidator func(tenantID, accountID string, bindings []persistedHandoffZoneBinding, source, target HandoffEndpoint) (string, string, bool, error)
 type handoffLegacyPauseEpochChecker func(tenantID, accountID string, createdAt time.Time, source, target HandoffEndpoint) (string, bool, error)
+type handoffCommittedDispatchLookup func(ctx context.Context, tenantID, wireID, operationID string) (HandoffDispatchReceipt, bool, error)
 
 type handoffWireEngine struct {
 	store                   *sidecarStore
@@ -29,6 +30,7 @@ type handoffWireEngine struct {
 	queuedRunLeaseTimeout   time.Duration
 	cbMu                    sync.RWMutex
 	dispatchCB              HandoffDispatchCallback
+	committedDispatchLookup handoffCommittedDispatchLookup
 	riskAssess              HandoffRiskAssessor
 	lockChecker             EnterpriseAutoReviewLockChecker
 	endpointAuthorizer      endpointAuthorizerFn
@@ -90,6 +92,18 @@ func (e *handoffWireEngine) getDispatchCallback() HandoffDispatchCallback {
 	e.cbMu.RLock()
 	defer e.cbMu.RUnlock()
 	return e.dispatchCB
+}
+
+func (e *handoffWireEngine) SetCommittedDispatchLookup(fn handoffCommittedDispatchLookup) {
+	e.cbMu.Lock()
+	e.committedDispatchLookup = fn
+	e.cbMu.Unlock()
+}
+
+func (e *handoffWireEngine) getCommittedDispatchLookup() handoffCommittedDispatchLookup {
+	e.cbMu.RLock()
+	defer e.cbMu.RUnlock()
+	return e.committedDispatchLookup
 }
 
 func (e *handoffWireEngine) getRiskDependencies() (HandoffRiskAssessor, EnterpriseAutoReviewLockChecker) {
@@ -864,6 +878,7 @@ func cutWirePendingRuns(wire *persistedHandoffWire, liveRunningTargetCount int, 
 		lastCancelledHop   int
 		lastCancelledChain string
 		dispatchedCount    int
+		cancelledOpIDs     []string
 	)
 	for i := range wire.Runs {
 		r := &wire.Runs[i]
@@ -874,17 +889,18 @@ func cutWirePendingRuns(wire *persistedHandoffWire, liveRunningTargetCount int, 
 			r.Message = "Cancelled because handoff wire was cut or disabled"
 			r.CancelledAt = &now
 			r.UpdatedAt = now
-			r.ClaimToken = ""
-			r.ClaimOwner = ""
-			r.ClaimExpiresAt = nil
 			clearQueuedRunMetadata(r)
 			cancelledPending++
+			cancelledOpIDs = append(cancelledOpIDs, r.OperationID)
 			lastCancelledOpID = r.OperationID
 			lastCancelledHop = r.HopCount
 			lastCancelledChain = r.ChainID
 		case HandoffRunStatusDispatched:
 			dispatchedCount++
 		}
+	}
+	for _, opID := range cancelledOpIDs {
+		wire.Runs = stripQueuedLeaseSupersededSentinels(wire.Runs, opID)
 	}
 	if dispatchedCount == 0 && wire.LastRunReceipt != nil && wire.LastRunReceipt.Status == HandoffRunStatusDispatched {
 		dispatchedCount = 1
@@ -1126,24 +1142,22 @@ func (e *handoffWireEngine) TriggerHandoffEvents(ctx context.Context, events []H
 		}
 
 		// Reclaim abandoned or lease-expired queued runs on matching enabled
-		// wires before lineage lookup and idempotency checks so retries recover
-		// cleanly when an earlier detached cleanup timed out or a process died.
+		// wires ONLY when the run matches an incoming event's OperationID (or
+		// SourceEventID), reconciling already-committed PG dispatches first so
+		// crash-window retries never duplicate messages and unrelated in-flight
+		// events on the same wire are never dropped.
 		leaseTTL := e.queuedRunLeaseTTL()
+		committedLookup := e.getCommittedDispatchLookup()
 		reclaimedKeys := make([]string, 0)
 		newActiveKeys := make([]string, 0)
+		reclaimedOldRuns := make(map[string]reclaimedQueuedRunMeta)
 		for i := range state.Wires {
 			w := &state.Wires[i]
 			if !w.Enabled || len(w.Runs) == 0 {
 				continue
 			}
-			matchesEvent := false
-			for _, ev := range validEvents {
-				if w.Source.Normalize() == ev.Source && w.Trigger == ev.Trigger {
-					matchesEvent = true
-					break
-				}
-			}
-			if !matchesEvent {
+			matchingOps, matchingSourceEvents := matchingIncomingEventsForWire(*w, validEvents)
+			if len(matchingOps) == 0 && len(matchingSourceEvents) == 0 {
 				continue
 			}
 			ownerKey := handoffOwnerAuthKey(w.AccountID, w.HumanActorID)
@@ -1153,26 +1167,109 @@ func (e *handoffWireEngine) TriggerHandoffEvents(ctx context.Context, events []H
 			if !ownerAuthMap[ownerKey][w.Source.Normalize().CanonicalNodeID()] {
 				continue
 			}
-			wireReclaimed := false
+
+			// Drop any orphaned superseded sentinel whose real run is already gone.
+			nonSentinelOps := make(map[string]struct{}, len(w.Runs))
+			for _, r := range w.Runs {
+				if !isQueuedLeaseSupersededSentinel(r) {
+					nonSentinelOps[r.OperationID] = struct{}{}
+				}
+			}
+
+			wireMutated := false
+			reconciledOps := make(map[string]struct{})
 			kept := make([]persistedHandoffRun, 0, len(w.Runs))
 			for _, existing := range w.Runs {
-				key := queuedRunTrackingKey(tenantID, w.WireID, existing.OperationID, existing.QueuedAttemptID)
-				if e.isQueuedRunReclaimable(key, existing, now, leaseTTL) {
-					reclaimedKeys = append(reclaimedKeys, key)
-					restoreConsumedLineageUnlocked(
-						&state,
-						existing.QueuedConsumedActiveLineage,
-						existing.QueuedConsumedDispatchedMsgs,
-						now,
-						e.lineageTTL,
-					)
-					wireReclaimed = true
+				if isQueuedLeaseSupersededSentinel(existing) {
+					if _, hasReal := nonSentinelOps[existing.OperationID]; !hasReal {
+						wireMutated = true
+						continue
+					}
+					kept = append(kept, existing)
 					continue
 				}
-				kept = append(kept, existing)
+				if existing.Status != HandoffRunStatusQueued ||
+					!queuedRunMatchesIncomingEvent(existing, matchingOps, matchingSourceEvents) {
+					kept = append(kept, existing)
+					continue
+				}
+				key := queuedRunTrackingKey(tenantID, w.WireID, existing.OperationID, effectiveQueuedAttemptID(existing))
+				if !e.isQueuedRunReclaimable(key, existing, now, leaseTTL) {
+					kept = append(kept, existing)
+					continue
+				}
+				if committedLookup != nil {
+					if lookupErr := lookupCtx.Err(); lookupErr != nil {
+						phase1Errs = append(phase1Errs, lookupErr)
+						kept = append(kept, existing)
+						continue
+					}
+					committedReceipt, found, lookupErr := committedLookup(lookupCtx, tenantID, w.WireID, existing.OperationID)
+					if lookupErr != nil {
+						phase1Errs = append(phase1Errs, lookupErr)
+						kept = append(kept, existing)
+						continue
+					}
+					if found {
+						target := existing.SnapshotTarget.Normalize()
+						if !target.ValidTarget() {
+							target = w.Target.Normalize()
+						}
+						effectiveMax := clampHandoffHops(w.MaxHops)
+						ts := now
+						if !committedReceipt.DispatchedAt.IsZero() {
+							ts = committedReceipt.DispatchedAt.UTC()
+						}
+						existing.Status = HandoffRunStatusDispatched
+						existing.ReasonCode = ""
+						existing.Message = SanitizeSingleLine(
+							fmt.Sprintf("Dispatched handoff to %s (hop %d/%d)", target.CanonicalNodeID(), existing.HopCount, effectiveMax),
+							MaxSummaryRunes,
+						)
+						existing.DispatchedAt = &ts
+						existing.UpdatedAt = now
+						clearQueuedRunMetadata(&existing)
+						recordDispatchedLineage(
+							&state,
+							w.AccountID,
+							w.WireID,
+							target,
+							committedReceipt,
+							existing.ChainID,
+							existing.HopCount,
+							existing.VisitedNodeIDs,
+							now,
+							e.lineageTTL,
+						)
+						reclaimedKeys = append(reclaimedKeys, key)
+						reconciledOps[existing.OperationID] = struct{}{}
+						kept = append(kept, existing)
+						immediateReceipts = append(immediateReceipts, existing.toReceipt())
+						wireMutated = true
+						continue
+					}
+				}
+				meta := reclaimedQueuedRunMeta{
+					opID:          existing.OperationID,
+					sourceEventID: existing.SourceEventID,
+					createdAt:     existing.CreatedAt,
+				}
+				recordReclaimedQueuedMeta(reclaimedOldRuns, w.WireID, meta)
+				reclaimedKeys = append(reclaimedKeys, key)
+				restoreConsumedLineageUnlocked(
+					&state,
+					existing.QueuedConsumedActiveLineage,
+					existing.QueuedConsumedDispatchedMsgs,
+					now,
+					e.lineageTTL,
+				)
+				wireMutated = true
 			}
-			if wireReclaimed {
-				w.Runs = kept
+			if wireMutated {
+				for opID := range reconciledOps {
+					kept = stripQueuedLeaseSupersededSentinels(kept, opID)
+				}
+				w.Runs = trimPersistedHandoffRuns(kept, MaxTerminalHandoffRunsRetained)
 				recomputeWireLastRunReceipt(w)
 				w.UpdatedAt = now
 				mutatedInPhase1 = true
@@ -1245,6 +1342,7 @@ func (e *handoffWireEngine) TriggerHandoffEvents(ctx context.Context, events []H
 						UpdatedAt:     now,
 					}
 					rec := run.toReceipt()
+					w.Runs = stripQueuedLeaseSupersededSentinels(w.Runs, opID)
 					w.Runs = trimPersistedHandoffRuns(append(w.Runs, run), MaxTerminalHandoffRunsRetained)
 					w.LastRunReceipt = &rec
 					w.UpdatedAt = now
@@ -1278,6 +1376,7 @@ func (e *handoffWireEngine) TriggerHandoffEvents(ctx context.Context, events []H
 							CancelledAt:   &cancelledAt,
 						}
 						rec := run.toReceipt()
+						w.Runs = stripQueuedLeaseSupersededSentinels(w.Runs, opID)
 						w.Runs = trimPersistedHandoffRuns(append(w.Runs, run), MaxTerminalHandoffRunsRetained)
 						w.LastRunReceipt = &rec
 						w.UpdatedAt = now
@@ -1362,6 +1461,7 @@ func (e *handoffWireEngine) TriggerHandoffEvents(ctx context.Context, events []H
 						UpdatedAt:      now,
 					}
 					rec := run.toReceipt()
+					w.Runs = stripQueuedLeaseSupersededSentinels(w.Runs, opID)
 					w.Runs = trimPersistedHandoffRuns(append(w.Runs, run), MaxTerminalHandoffRunsRetained)
 					w.LastRunReceipt = &rec
 					w.UpdatedAt = now
@@ -1388,6 +1488,7 @@ func (e *handoffWireEngine) TriggerHandoffEvents(ctx context.Context, events []H
 						UpdatedAt:      now,
 					}
 					rec := run.toReceipt()
+					w.Runs = stripQueuedLeaseSupersededSentinels(w.Runs, opID)
 					w.Runs = trimPersistedHandoffRuns(append(w.Runs, run), MaxTerminalHandoffRunsRetained)
 					w.LastRunReceipt = &rec
 					w.UpdatedAt = now
@@ -1453,7 +1554,19 @@ func (e *handoffWireEngine) TriggerHandoffEvents(ctx context.Context, events []H
 				normSrc := w.Source.Normalize()
 				normDst := w.Target.Normalize()
 				queuedAttemptID := newRandomHexID("hqatt")
-				leaseExpiresAt := now.Add(leaseTTL)
+				runCreatedAt := now
+				if reclaimedMeta, wasReclaimed := lookupReclaimedQueuedMeta(reclaimedOldRuns, w.WireID, opID, event.SourceEventID); wasReclaimed {
+					sentinelCreatedAt := reclaimedMeta.createdAt
+					if sentinelCreatedAt.IsZero() {
+						sentinelCreatedAt = now
+					}
+					sentinelCreatedAt = upsertQueuedLeaseSupersededSentinel(w, reclaimedMeta.opID, reclaimedMeta.sourceEventID, sentinelCreatedAt, now)
+					if !runCreatedAt.After(sentinelCreatedAt) {
+						runCreatedAt = sentinelCreatedAt.Add(time.Nanosecond)
+					}
+				}
+				leaseExpiresAt := runCreatedAt.Add(leaseTTL)
+				claimExpiresAt := leaseExpiresAt
 				run := persistedHandoffRun{
 					OperationID:             opID,
 					SourceEventID:           event.SourceEventID,
@@ -1470,8 +1583,10 @@ func (e *handoffWireEngine) TriggerHandoffEvents(ctx context.Context, events []H
 					SnapshotDigest:          computeHandoffSnapshotDigest(normSrc, normDst, w.Trigger, renderedPrompt),
 					PromptRendered:          renderedPrompt,
 					Message:                 "Queued for risk evaluation and handoff dispatch",
-					CreatedAt:               now,
-					UpdatedAt:               now,
+					CreatedAt:               runCreatedAt,
+					UpdatedAt:               runCreatedAt,
+					ClaimToken:              queuedAttemptID,
+					ClaimExpiresAt:          &claimExpiresAt,
 					QueuedAttemptID:         queuedAttemptID,
 					QueuedLeaseExpiresAt:    &leaseExpiresAt,
 				}
@@ -1490,7 +1605,7 @@ func (e *handoffWireEngine) TriggerHandoffEvents(ctx context.Context, events []H
 					chainID:         lineage.ChainID,
 					hopCount:        nextHop,
 					visitedNodes:    visited,
-					triggeredAt:     now,
+					triggeredAt:     runCreatedAt,
 				})
 				newActiveKeys = append(newActiveKeys, queuedRunTrackingKey(tenantID, w.WireID, opID, queuedAttemptID))
 				candCaptures = append(candCaptures, capture)
@@ -1559,15 +1674,13 @@ func (e *handoffWireEngine) TriggerHandoffEvents(ctx context.Context, events []H
 			if wireIdx < 0 {
 				continue
 			}
-			runIdx := findRunIndexByOpID(state.Wires[wireIdx].Runs, candidates[k].operationID)
+			runIdx := findQueuedRunIndexForCandidate(state.Wires[wireIdx].Runs, candidates[k])
 			if runIdx < 0 {
 				continue
 			}
 			r := &state.Wires[wireIdx].Runs[runIdx]
-			if r.Status == HandoffRunStatusQueued && r.QueuedAttemptID == candidates[k].queuedAttemptID {
-				r.QueuedConsumedActiveLineage = cloneActiveLineageEntries(candidates[k].consumedActiveLineage)
-				r.QueuedConsumedDispatchedMsgs = cloneDispatchedMessageEntries(candidates[k].consumedDispatchedMsgs)
-			}
+			r.QueuedConsumedActiveLineage = cloneActiveLineageEntries(candidates[k].consumedActiveLineage)
+			r.QueuedConsumedDispatchedMsgs = cloneDispatchedMessageEntries(candidates[k].consumedDispatchedMsgs)
 		}
 
 		if mutatedInPhase1 {
@@ -1668,15 +1781,12 @@ func (e *handoffWireEngine) TriggerHandoffEvents(ctx context.Context, events []H
 				return nil
 			}
 			w := &state.Wires[wireIdx]
-			runIdx := findRunIndexByOpID(w.Runs, cand.operationID)
+			runIdx := findQueuedRunIndexForCandidate(w.Runs, cand)
 			if runIdx < 0 {
-				return nil
-			}
-			r := &w.Runs[runIdx]
-			if r.Status != HandoffRunStatusQueued || r.QueuedAttemptID != cand.queuedAttemptID {
 				// Run was already cancelled, reclaimed by a newer retry, or settled during Phase 2 -> 0 dispatches!
 				return nil
 			}
+			r := &w.Runs[runIdx]
 			if !w.Enabled {
 				r.Status = HandoffRunStatusCancelled
 				r.ReasonCode = "wire_cut"
@@ -1687,6 +1797,7 @@ func (e *handoffWireEngine) TriggerHandoffEvents(ctx context.Context, events []H
 				rec := r.toReceipt()
 				w.LastRunReceipt = &rec
 				w.UpdatedAt = now
+				w.Runs = stripQueuedLeaseSupersededSentinels(w.Runs, cand.operationID)
 				w.Runs = trimPersistedHandoffRuns(w.Runs, MaxTerminalHandoffRunsRetained)
 				if writeErr := e.store.writeHandoffStateUnlocked(tenantID, state); writeErr != nil {
 					return writeErr
@@ -1707,6 +1818,7 @@ func (e *handoffWireEngine) TriggerHandoffEvents(ctx context.Context, events []H
 				rec := r.toReceipt()
 				w.LastRunReceipt = &rec
 				w.UpdatedAt = now
+				w.Runs = stripQueuedLeaseSupersededSentinels(w.Runs, cand.operationID)
 				w.Runs = trimPersistedHandoffRuns(w.Runs, MaxTerminalHandoffRunsRetained)
 				if writeErr := e.store.writeHandoffStateUnlocked(tenantID, state); writeErr != nil {
 					return writeErr
@@ -1752,6 +1864,7 @@ func (e *handoffWireEngine) TriggerHandoffEvents(ctx context.Context, events []H
 				rec := r.toReceipt()
 				w.LastRunReceipt = &rec
 				w.UpdatedAt = now
+				w.Runs = stripQueuedLeaseSupersededSentinels(w.Runs, cand.operationID)
 				w.Runs = trimPersistedHandoffRuns(w.Runs, MaxTerminalHandoffRunsRetained)
 				if writeErr := e.store.writeHandoffStateUnlocked(tenantID, state); writeErr != nil {
 					return writeErr
@@ -1771,11 +1884,11 @@ func (e *handoffWireEngine) TriggerHandoffEvents(ctx context.Context, events []H
 							return valErr
 						}
 						if invalidZoneID != "" {
-							cancelRunForZoneInPlace(w, r, invalidZoneID, reasonCode, now)
+							rec := cancelRunForZoneInPlace(w, r, invalidZoneID, reasonCode, now)
 							if writeErr := e.store.writeHandoffStateUnlocked(tenantID, state); writeErr != nil {
 								return writeErr
 							}
-							finalReceipts = append(finalReceipts, r.toReceipt())
+							finalReceipts = append(finalReceipts, rec)
 							publishedAny = true
 							return nil
 						}
@@ -1785,11 +1898,11 @@ func (e *handoffWireEngine) TriggerHandoffEvents(ctx context.Context, events []H
 				// Legacy unattributed run: fail closed on wire-level zone pause checks.
 				if pauseChecker := e.getZonePauseChecker(); pauseChecker != nil {
 					if zonePaused, pausedZoneID := pauseChecker(tenantID, w.AccountID, dispatchSource, dispatchTarget); zonePaused {
-						cancelRunForZoneInPlace(w, r, pausedZoneID, "zone_paused", now)
+						rec := cancelRunForZoneInPlace(w, r, pausedZoneID, "zone_paused", now)
 						if writeErr := e.store.writeHandoffStateUnlocked(tenantID, state); writeErr != nil {
 							return writeErr
 						}
-						finalReceipts = append(finalReceipts, r.toReceipt())
+						finalReceipts = append(finalReceipts, rec)
 						publishedAny = true
 						return nil
 					}
@@ -1798,11 +1911,11 @@ func (e *handoffWireEngine) TriggerHandoffEvents(ctx context.Context, events []H
 					if staleZoneID, _, staleErr := legacyChecker(tenantID, w.AccountID, r.CreatedAt, dispatchSource, dispatchTarget); staleErr != nil {
 						return staleErr
 					} else if staleZoneID != "" {
-						cancelRunForZoneInPlace(w, r, staleZoneID, "zone_paused", now)
+						rec := cancelRunForZoneInPlace(w, r, staleZoneID, "zone_paused", now)
 						if writeErr := e.store.writeHandoffStateUnlocked(tenantID, state); writeErr != nil {
 							return writeErr
 						}
-						finalReceipts = append(finalReceipts, r.toReceipt())
+						finalReceipts = append(finalReceipts, rec)
 						publishedAny = true
 						return nil
 					}
@@ -1823,6 +1936,7 @@ func (e *handoffWireEngine) TriggerHandoffEvents(ctx context.Context, events []H
 				rec := r.toReceipt()
 				w.LastRunReceipt = &rec
 				w.UpdatedAt = now
+				w.Runs = stripQueuedLeaseSupersededSentinels(w.Runs, cand.operationID)
 				w.Runs = trimPersistedHandoffRuns(w.Runs, MaxTerminalHandoffRunsRetained)
 				if writeErr := e.store.writeHandoffStateUnlocked(tenantID, state); writeErr != nil {
 					return writeErr
@@ -1840,6 +1954,7 @@ func (e *handoffWireEngine) TriggerHandoffEvents(ctx context.Context, events []H
 				rec := r.toReceipt()
 				w.LastRunReceipt = &rec
 				w.UpdatedAt = now
+				w.Runs = stripQueuedLeaseSupersededSentinels(w.Runs, cand.operationID)
 				w.Runs = trimPersistedHandoffRuns(w.Runs, MaxTerminalHandoffRunsRetained)
 				if writeErr := e.store.writeHandoffStateUnlocked(tenantID, state); writeErr != nil {
 					return writeErr
@@ -1888,6 +2003,7 @@ func (e *handoffWireEngine) TriggerHandoffEvents(ctx context.Context, events []H
 				rec := r.toReceipt()
 				w.LastRunReceipt = &rec
 				w.UpdatedAt = now
+				w.Runs = stripQueuedLeaseSupersededSentinels(w.Runs, cand.operationID)
 				w.Runs = trimPersistedHandoffRuns(w.Runs, MaxTerminalHandoffRunsRetained)
 				if writeErr := e.store.writeHandoffStateUnlocked(tenantID, state); writeErr != nil {
 					return writeErr
@@ -1943,6 +2059,9 @@ func (e *handoffWireEngine) TriggerHandoffEvents(ctx context.Context, events []H
 				r.Message = msg
 			} else {
 				ts := now
+				if !dispatchReceipt.DispatchedAt.IsZero() {
+					ts = dispatchReceipt.DispatchedAt.UTC()
+				}
 				r.Status = HandoffRunStatusDispatched
 				r.ReasonCode = ""
 				r.Message = SanitizeSingleLine(fmt.Sprintf("Dispatched handoff to %s (hop %d/%d)", targetKey, r.HopCount, effectiveMax), MaxSummaryRunes)
@@ -1964,6 +2083,7 @@ func (e *handoffWireEngine) TriggerHandoffEvents(ctx context.Context, events []H
 			rec := r.toReceipt()
 			w.LastRunReceipt = &rec
 			w.UpdatedAt = now
+			w.Runs = stripQueuedLeaseSupersededSentinels(w.Runs, cand.operationID)
 			w.Runs = trimPersistedHandoffRuns(w.Runs, MaxTerminalHandoffRunsRetained)
 			if writeErr := e.store.writeHandoffStateUnlocked(tenantID, state); writeErr != nil {
 				return writeErr
@@ -2019,7 +2139,186 @@ func hasMapKey(m map[string]struct{}, key string) bool {
 	return ok
 }
 
-const maxAbandonedQueuedRuns = 1024
+const (
+	maxAbandonedQueuedRuns             = 1024
+	handoffReasonQueuedLeaseSuperseded = "queued_lease_superseded"
+)
+
+type reclaimedQueuedRunMeta struct {
+	opID          string
+	sourceEventID string
+	createdAt     time.Time
+}
+
+func recordReclaimedQueuedMeta(m map[string]reclaimedQueuedRunMeta, wireID string, meta reclaimedQueuedRunMeta) {
+	if m == nil || wireID == "" || meta.opID == "" {
+		return
+	}
+	m[wireID+"\x00"+meta.opID] = meta
+	if meta.sourceEventID != "" {
+		m[wireID+"\x00src:"+meta.sourceEventID] = meta
+	}
+}
+
+func lookupReclaimedQueuedMeta(m map[string]reclaimedQueuedRunMeta, wireID, opID, sourceEventID string) (reclaimedQueuedRunMeta, bool) {
+	if len(m) == 0 || wireID == "" {
+		return reclaimedQueuedRunMeta{}, false
+	}
+	if meta, ok := m[wireID+"\x00"+opID]; ok {
+		return meta, true
+	}
+	if sourceEventID != "" {
+		if meta, ok := m[wireID+"\x00src:"+sourceEventID]; ok {
+			return meta, true
+		}
+	}
+	return reclaimedQueuedRunMeta{}, false
+}
+
+func matchingIncomingEventsForWire(w persistedHandoffWire, events []HandoffTriggerEvent) (map[string]struct{}, map[string]struct{}) {
+	var (
+		matchingOps          map[string]struct{}
+		matchingSourceEvents map[string]struct{}
+	)
+	wireSrc := w.Source.Normalize()
+	for _, ev := range events {
+		if wireSrc != ev.Source || w.Trigger != ev.Trigger {
+			continue
+		}
+		if ev.OperationID == "" && ev.SourceEventID == "" {
+			continue
+		}
+		if matchingOps == nil {
+			matchingOps = make(map[string]struct{})
+		}
+		if ev.OperationID != "" {
+			matchingOps[ev.OperationID] = struct{}{}
+		}
+		if ev.SourceEventID != "" {
+			if matchingSourceEvents == nil {
+				matchingSourceEvents = make(map[string]struct{})
+			}
+			matchingSourceEvents[ev.SourceEventID] = struct{}{}
+			if ev.OperationID == "" {
+				matchingOps[deriveTriggerOperationID(w.WireID, ev.Trigger, ev.SourceEventID, "")] = struct{}{}
+			}
+		}
+	}
+	return matchingOps, matchingSourceEvents
+}
+
+func queuedRunMatchesIncomingEvent(
+	r persistedHandoffRun,
+	matchingOps map[string]struct{},
+	matchingSourceEvents map[string]struct{},
+) bool {
+	if hasMapKey(matchingOps, r.OperationID) {
+		return true
+	}
+	if r.SourceEventID != "" && hasMapKey(matchingSourceEvents, r.SourceEventID) {
+		return true
+	}
+	return false
+}
+
+func isQueuedLeaseSupersededSentinel(r persistedHandoffRun) bool {
+	return r.Status == HandoffRunStatusCancelled && r.ReasonCode == handoffReasonQueuedLeaseSuperseded
+}
+
+func stripQueuedLeaseSupersededSentinels(runs []persistedHandoffRun, opID string) []persistedHandoffRun {
+	found := false
+	for _, r := range runs {
+		if isQueuedLeaseSupersededSentinel(r) && (opID == "" || r.OperationID == opID) {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return runs
+	}
+	out := make([]persistedHandoffRun, 0, len(runs)-1)
+	for _, r := range runs {
+		if isQueuedLeaseSupersededSentinel(r) && (opID == "" || r.OperationID == opID) {
+			continue
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
+// upsertQueuedLeaseSupersededSentinel places a cancelled sentinel ahead of a
+// reclaimed queued replacement (strictly earlier CreatedAt, fresh UpdatedAt so
+// trimPersistedHandoffRuns retains it). Older writers that locate queued runs
+// by first matching OperationID see status=cancelled and abort instead of
+// deleting or double-dispatching the newer replacement.
+func upsertQueuedLeaseSupersededSentinel(
+	w *persistedHandoffWire,
+	opID, sourceEventID string,
+	oldCreatedAt, now time.Time,
+) time.Time {
+	for i := range w.Runs {
+		if w.Runs[i].OperationID == opID && isQueuedLeaseSupersededSentinel(w.Runs[i]) {
+			if oldCreatedAt.Before(w.Runs[i].CreatedAt) {
+				w.Runs[i].CreatedAt = oldCreatedAt
+			}
+			w.Runs[i].UpdatedAt = now
+			ts := now
+			w.Runs[i].CancelledAt = &ts
+			return w.Runs[i].CreatedAt
+		}
+	}
+	ts := now
+	w.Runs = append(w.Runs, persistedHandoffRun{
+		OperationID:   opID,
+		SourceEventID: sourceEventID,
+		Status:        HandoffRunStatusCancelled,
+		ReasonCode:    handoffReasonQueuedLeaseSuperseded,
+		Message:       "Superseded by reclaimed handoff retry attempt",
+		CreatedAt:     oldCreatedAt,
+		UpdatedAt:     now,
+		CancelledAt:   &ts,
+	})
+	return oldCreatedAt
+}
+
+func effectiveQueuedAttemptID(r persistedHandoffRun) string {
+	if r.ClaimToken != "" {
+		return r.ClaimToken
+	}
+	return r.QueuedAttemptID
+}
+
+func effectiveQueuedLeaseExpiresAt(r persistedHandoffRun) *time.Time {
+	if r.ClaimExpiresAt != nil && !r.ClaimExpiresAt.IsZero() {
+		return r.ClaimExpiresAt
+	}
+	if r.QueuedLeaseExpiresAt != nil && !r.QueuedLeaseExpiresAt.IsZero() {
+		return r.QueuedLeaseExpiresAt
+	}
+	return nil
+}
+
+func queuedRunMatchesCandidate(r persistedHandoffRun, cand queuedHandoffCandidate) bool {
+	if r.OperationID != cand.operationID || r.Status != HandoffRunStatusQueued {
+		return false
+	}
+	if storedAttempt := effectiveQueuedAttemptID(r); storedAttempt != "" {
+		return storedAttempt == cand.queuedAttemptID
+	}
+	// If an older writer stripped attempt fields during an unrelated rewrite,
+	// match on exact Phase 1 CreatedAt so the genuine in-flight attempt finishes
+	// while a stale zombie still cannot hijack a newer replacement run.
+	return !cand.triggeredAt.IsZero() && r.CreatedAt.Equal(cand.triggeredAt)
+}
+
+func findQueuedRunIndexForCandidate(runs []persistedHandoffRun, cand queuedHandoffCandidate) int {
+	for i := range runs {
+		if queuedRunMatchesCandidate(runs[i], cand) {
+			return i
+		}
+	}
+	return -1
+}
 
 func queuedRunTrackingKey(tenantID, wireID, opID, attemptID string) string {
 	return tenantID + "\x00" + wireID + "\x00" + opID + "\x00" + attemptID
@@ -2033,8 +2332,8 @@ func (e *handoffWireEngine) queuedRunLeaseTTL() time.Duration {
 }
 
 func isQueuedRunLeaseExpired(r persistedHandoffRun, now time.Time, leaseTTL time.Duration) bool {
-	if r.QueuedLeaseExpiresAt != nil && !r.QueuedLeaseExpiresAt.IsZero() {
-		return !now.Before(*r.QueuedLeaseExpiresAt)
+	if exp := effectiveQueuedLeaseExpiresAt(r); exp != nil {
+		return !now.Before(*exp)
 	}
 	if r.CreatedAt.IsZero() {
 		return true
@@ -2046,6 +2345,9 @@ func clearQueuedRunMetadata(r *persistedHandoffRun) {
 	if r == nil {
 		return
 	}
+	r.ClaimToken = ""
+	r.ClaimOwner = ""
+	r.ClaimExpiresAt = nil
 	r.QueuedAttemptID = ""
 	r.QueuedLeaseExpiresAt = nil
 	r.QueuedConsumedActiveLineage = nil
@@ -2212,17 +2514,20 @@ func recomputeWireLastRunReceipt(w *persistedHandoffWire) {
 	if w == nil {
 		return
 	}
-	if len(w.Runs) == 0 {
-		w.LastRunReceipt = nil
-		return
-	}
 	currentOpID := ""
 	if w.LastRunReceipt != nil {
 		currentOpID = w.LastRunReceipt.OperationID
 	}
-	bestIdx := 0
-	for i := 1; i < len(w.Runs); i++ {
+	bestIdx := -1
+	for i := range w.Runs {
 		cur := w.Runs[i]
+		if isQueuedLeaseSupersededSentinel(cur) {
+			continue
+		}
+		if bestIdx < 0 {
+			bestIdx = i
+			continue
+		}
 		best := w.Runs[bestIdx]
 		if cur.UpdatedAt.After(best.UpdatedAt) {
 			bestIdx = i
@@ -2249,6 +2554,10 @@ func recomputeWireLastRunReceipt(w *persistedHandoffWire) {
 			bestIdx = i
 		}
 	}
+	if bestIdx < 0 {
+		w.LastRunReceipt = nil
+		return
+	}
 	rec := w.Runs[bestIdx].toReceipt()
 	w.LastRunReceipt = &rec
 }
@@ -2273,14 +2582,12 @@ func rollbackQueuedCandidateUnlocked(
 		return false
 	}
 	w := &state.Wires[wireIdx]
-	runIdx := findRunIndexByOpID(w.Runs, cand.operationID)
-	if runIdx < 0 || w.Runs[runIdx].Status != HandoffRunStatusQueued {
-		return false
-	}
-	if cand.queuedAttemptID != "" && w.Runs[runIdx].QueuedAttemptID != cand.queuedAttemptID {
+	runIdx := findQueuedRunIndexForCandidate(w.Runs, cand)
+	if runIdx < 0 {
 		return false
 	}
 	w.Runs = append(w.Runs[:runIdx], w.Runs[runIdx+1:]...)
+	w.Runs = stripQueuedLeaseSupersededSentinels(w.Runs, cand.operationID)
 	recomputeWireLastRunReceipt(w)
 	w.UpdatedAt = now
 	restoreConsumedLineageUnlocked(state, cand.consumedActiveLineage, cand.consumedDispatchedMsgs, now, lineageTTL)
@@ -2686,6 +2993,9 @@ func (e *handoffWireEngine) ApproveRun(
 			returnedErr = dispatchErr
 		} else {
 			ts := now
+			if !dispatchReceipt.DispatchedAt.IsZero() {
+				ts = dispatchReceipt.DispatchedAt.UTC()
+			}
 			r.Status = HandoffRunStatusDispatched
 			r.ReasonCode = "owner_approved"
 			r.Message = SanitizeSingleLine(fmt.Sprintf("Approved by owner and dispatched to %s (hop %d/%d)", targetKey, r.HopCount, effectiveMax), MaxSummaryRunes)
@@ -2707,6 +3017,7 @@ func (e *handoffWireEngine) ApproveRun(
 		rec := r.toReceipt()
 		w.LastRunReceipt = &rec
 		w.UpdatedAt = now
+		w.Runs = stripQueuedLeaseSupersededSentinels(w.Runs, operationID)
 		w.Runs = trimPersistedHandoffRuns(w.Runs, MaxTerminalHandoffRunsRetained)
 		if writeErr := e.store.writeHandoffStateUnlocked(scope.TenantID, state); writeErr != nil {
 			return writeErr
@@ -2714,7 +3025,7 @@ func (e *handoffWireEngine) ApproveRun(
 		finalResult = HandoffWireDecisionResult{
 			Wire:             w.toDomain(scope.TenantID),
 			Receipt:          rec,
-			IdempotentReplay: false,
+			IdempotentReplay: dispatchReceipt.AlreadyDispatched,
 		}
 		shouldPublish = true
 		return nil
@@ -2825,13 +3136,11 @@ func (e *handoffWireEngine) RejectRun(
 		r.Message = cleanReason
 		r.CancelledAt = &now
 		r.UpdatedAt = now
-		r.ClaimToken = ""
-		r.ClaimOwner = ""
-		r.ClaimExpiresAt = nil
 		clearQueuedRunMetadata(r)
 		rec := r.toReceipt()
 		w.LastRunReceipt = &rec
 		w.UpdatedAt = now
+		w.Runs = stripQueuedLeaseSupersededSentinels(w.Runs, operationID)
 		w.Runs = trimPersistedHandoffRuns(w.Runs, MaxTerminalHandoffRunsRetained)
 
 		if err := e.store.writeHandoffStateUnlocked(scope.TenantID, state); err != nil {
@@ -3000,6 +3309,9 @@ func deriveTriggerOperationID(wireID string, trigger HandoffTrigger, sourceEvent
 
 func hasExistingHandoffRun(runs []persistedHandoffRun, opID, sourceEventID string) bool {
 	for _, r := range runs {
+		if isQueuedLeaseSupersededSentinel(r) {
+			continue
+		}
 		if r.OperationID == opID {
 			return true
 		}
@@ -3287,12 +3599,19 @@ func findWireIndexByID(wires []persistedHandoffWire, wireID string) int {
 }
 
 func findRunIndexByOpID(runs []persistedHandoffRun, opID string) int {
+	fallback := -1
 	for i := range runs {
-		if runs[i].OperationID == opID {
+		if runs[i].OperationID != opID {
+			continue
+		}
+		if !isQueuedLeaseSupersededSentinel(runs[i]) {
 			return i
 		}
+		if fallback < 0 {
+			fallback = i
+		}
 	}
-	return -1
+	return fallback
 }
 
 func containsString(items []string, target string) bool {
@@ -3429,6 +3748,7 @@ func (e *handoffWireEngine) CancelPendingForZoneWithReason(
 			wireCancelled := 0
 			var lastOpID, lastChainID string
 			var lastHop int
+			var cancelledOpIDs []string
 			for j := range w.Runs {
 				r := &w.Runs[j]
 				if r.Status != HandoffRunStatusQueued && r.Status != HandoffRunStatusAwaitingApproval {
@@ -3442,12 +3762,10 @@ func (e *handoffWireEngine) CancelPendingForZoneWithReason(
 				r.Message = SanitizeSingleLine(runMsg, MaxSummaryRunes)
 				r.CancelledAt = &now
 				r.UpdatedAt = now
-				r.ClaimToken = ""
-				r.ClaimOwner = ""
-				r.ClaimExpiresAt = nil
 				clearQueuedRunMetadata(r)
 				wireCancelled++
 				cancelledPending++
+				cancelledOpIDs = append(cancelledOpIDs, r.OperationID)
 				lastOpID = r.OperationID
 				lastHop = r.HopCount
 				lastChainID = r.ChainID
@@ -3465,6 +3783,9 @@ func (e *handoffWireEngine) CancelPendingForZoneWithReason(
 				}
 				w.LastRunReceipt = &rec
 				w.UpdatedAt = now
+				for _, opID := range cancelledOpIDs {
+					w.Runs = stripQueuedLeaseSupersededSentinels(w.Runs, opID)
+				}
 				w.Runs = trimPersistedHandoffRuns(w.Runs, MaxTerminalHandoffRunsRetained)
 				mutated = true
 			}
@@ -3545,6 +3866,7 @@ func (e *handoffWireEngine) CancelStalePausedRunsForZone(
 			wireCancelled := 0
 			var lastOpID, lastChainID string
 			var lastHop int
+			var cancelledOpIDs []string
 			for j := range w.Runs {
 				r := &w.Runs[j]
 				if r.Status != HandoffRunStatusQueued && r.Status != HandoffRunStatusAwaitingApproval {
@@ -3566,12 +3888,10 @@ func (e *handoffWireEngine) CancelStalePausedRunsForZone(
 				r.Message = SanitizeSingleLine(runMsg, MaxSummaryRunes)
 				r.CancelledAt = &now
 				r.UpdatedAt = now
-				r.ClaimToken = ""
-				r.ClaimOwner = ""
-				r.ClaimExpiresAt = nil
 				clearQueuedRunMetadata(r)
 				wireCancelled++
 				cancelledPending++
+				cancelledOpIDs = append(cancelledOpIDs, r.OperationID)
 				lastOpID = r.OperationID
 				lastHop = r.HopCount
 				lastChainID = r.ChainID
@@ -3589,6 +3909,9 @@ func (e *handoffWireEngine) CancelStalePausedRunsForZone(
 				}
 				w.LastRunReceipt = &rec
 				w.UpdatedAt = now
+				for _, opID := range cancelledOpIDs {
+					w.Runs = stripQueuedLeaseSupersededSentinels(w.Runs, opID)
+				}
 				w.Runs = trimPersistedHandoffRuns(w.Runs, MaxTerminalHandoffRunsRetained)
 				mutated = true
 			}
@@ -3607,21 +3930,21 @@ func (e *handoffWireEngine) CancelStalePausedRunsForZone(
 	return cancelledPending, nil
 }
 
-func cancelRunForZoneInPlace(w *persistedHandoffWire, r *persistedHandoffRun, zoneID, reasonCode string, now time.Time) {
+func cancelRunForZoneInPlace(w *persistedHandoffWire, r *persistedHandoffRun, zoneID, reasonCode string, now time.Time) HandoffRunReceipt {
 	runMsg, _ := zoneCancelMessages(zoneID, reasonCode, 0)
+	opID := r.OperationID
 	r.Status = HandoffRunStatusCancelled
 	r.ReasonCode = reasonCode
 	r.Message = SanitizeSingleLine(runMsg, MaxSummaryRunes)
 	r.CancelledAt = &now
 	r.UpdatedAt = now
-	r.ClaimToken = ""
-	r.ClaimOwner = ""
-	r.ClaimExpiresAt = nil
 	clearQueuedRunMetadata(r)
 	rec := r.toReceipt()
 	w.LastRunReceipt = &rec
 	w.UpdatedAt = now
+	w.Runs = stripQueuedLeaseSupersededSentinels(w.Runs, opID)
 	w.Runs = trimPersistedHandoffRuns(w.Runs, MaxTerminalHandoffRunsRetained)
+	return rec
 }
 
 func findRunZoneBinding(r persistedHandoffRun, zoneID string) (persistedHandoffZoneBinding, bool) {

@@ -83,6 +83,9 @@ func New(cfg Config) *Service {
 	handoff.SetActiveZonesResolver(zones.ActiveZoneBindingsForHandoff)
 	handoff.SetZoneAttributionValidator(zones.ValidateHandoffZoneAttribution)
 	handoff.SetLegacyPauseEpochChecker(zones.HasStalePausedZoneForLegacyRun)
+	if cfg.Pool != nil {
+		handoff.SetCommittedDispatchLookup(newPostgresCommittedHandoffLookup(cfg.Pool))
+	}
 	svc := &Service{
 		reader:    reader,
 		store:     store,
