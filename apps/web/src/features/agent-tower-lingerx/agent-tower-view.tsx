@@ -73,9 +73,9 @@ type Panel =
   | "layout"
   | null;
 interface Visit {
-  stop: Stop | "checking" | "unavailable";
+  stop: Stop | "checking";
   guest: string;
-  seen: Set<string>;
+  seen?: Set<string>;
 }
 function soloist(id?: string) {
   return id === "band_01" || id === "note_01" ? id : "beat_12";
@@ -131,6 +131,8 @@ function Headquarters({
     online,
     quota,
     canReview,
+    visible = true,
+    inboxReady = true,
     refreshDesks,
   } = useTower(tenant, layout, clothes, simple);
   const reduce = usePrefersReducedMotion(),
@@ -149,6 +151,7 @@ function Headquarters({
   const selected = actor?.key ?? null;
   const closeDesk = !!actor && zoom;
   const cabinet = visit?.stop === "cabinet";
+  const checking = visit?.stop === "checking";
   const modal = visit?.stop === "album" || visit?.stop === "theatre";
   const closeup: "cabinet" | "desk" | undefined = cabinet
     ? "cabinet"
@@ -158,19 +161,21 @@ function Headquarters({
   const physical = actor?.state === "conference" ? undefined : actor?.figure;
   const figure = actor && !stowed.has(actor.id) ? physical : undefined;
   const suite = building.suites.find((s) => s.id === focus.room);
-  const current = visit
-    ? { floor: 1, room: null }
-    : focus.room
-      ? suite
-        ? { room: suite.id, floor: suite.floor }
-        : overview
-      : focus.floor !== null && focus.floor > building.roof
-        ? overview
-        : focus;
-  const decision =
-    actor && canReview !== false
-      ? pendingFor(actor, inbox.decisions)
+  const current =
+    visit && !checking
+      ? { floor: 1, room: null }
+      : focus.room
+        ? suite
+          ? { room: suite.id, floor: suite.floor }
+          : overview
+        : focus.floor !== null && focus.floor > building.roof
+          ? overview
+          : focus;
+  const pending =
+    owner && canReview !== false
+      ? pendingFor(owner, inbox.decisions)
       : undefined;
+  const decision = actor ? pending : undefined;
   const approving = panel !== null && typeof panel === "object";
   const approveOpen =
     approving &&
@@ -180,16 +185,20 @@ function Headquarters({
     panel.roomId === decision.room_id;
   // An inbox refresh can remove this approval or replace it with a different one.
   if (approving && !approveOpen) setPanel(null);
-  if (visit?.stop === "unavailable") {
-    setVisit(null);
-    setDesk(null);
-    setFocus(overview);
-  }
-  if (!visit && desk && !owner) {
+  // A suspended activity query briefly has no running tasks. Keep the desk
+  // identity, not the disappearing projection, until we have a fresh read.
+  if (!visible && desk && !visit && !fallback) {
+    setPanel(null);
+    setVisit({ stop: "checking", guest: soloist() });
+  } else if (!visit && desk && !owner) {
     setDesk(null);
     setZoom(false);
     setPanel(null);
     if (!suite) setFocus(overview);
+  }
+  const inboxIds = () => new Set(inbox.decisions.map((d) => d.decision_id));
+  if (visit && !checking && !visit.seen && inboxReady) {
+    setVisit({ ...visit, seen: inboxIds() });
   }
   const popover = panel === "theme" || panel === "layout" || panel === "perks";
   const open = (next: Focus) => {
@@ -229,7 +238,7 @@ function Headquarters({
     setVisit({
       stop: target,
       guest: soloist(guest ?? visit?.guest ?? actor?.figure),
-      seen: visit?.seen ?? new Set(inbox.decisions.map((d) => d.decision_id)),
+      seen: visit?.seen ?? (inboxReady ? inboxIds() : undefined),
     });
   }
   function leave() {
@@ -238,22 +247,27 @@ function Headquarters({
       setVisit(null);
       return;
     }
-    // Unmount audio immediately. Never reopen a drawer on return. Ignore a
-    // late response if the user navigated elsewhere during the refresh.
-    const pending = { ...visit, stop: "checking" as const };
-    setVisit(pending);
-    void refreshDesks()
+    setVisit({ ...visit, stop: "checking" });
+  }
+  const refresh = useEffectEvent(() => refreshDesks());
+  useEffect(() => {
+    if (!checking || !visible || fallback) return;
+    let active = true;
+    void refresh()
       .catch(() => false)
       .then((ok) => {
-        setVisit((value) =>
-          value !== pending
-            ? value
-            : ok
-              ? null
-              : { ...pending, stop: "unavailable" },
-        );
+        if (!active) return;
+        if (!ok) {
+          setDesk(null);
+          setZoom(false);
+          setFocus(overview);
+        }
+        setVisit(null);
       });
-  }
+    return () => {
+      active = false;
+    };
+  }, [checking, visible, fallback]);
   function toggleStowed() {
     if (!actor || !physical) return;
     const next = new Set(stowed);
@@ -314,7 +328,7 @@ function Headquarters({
       focus: { floor: current.floor, room: current.room },
       reduce,
       selected,
-      pocket: { figure, closeup, suspended: modal || fallback },
+      pocket: { figure, closeup, suspended: modal || fallback || checking },
     };
     stage.current?.updateScene(scene);
   }, [
@@ -333,11 +347,13 @@ function Headquarters({
     figure,
     closeup,
     modal,
+    checking,
     fallback,
   ]);
   const escapeAction = useEffectEvent(() => {
     if (panel) setPanel(null);
     else if (closeDesk) setZoom(false);
+    else if (checking) open(overview);
     else if (visit) leave();
     else if (selected) select(null);
     else if (zen) setZen(false);
@@ -398,11 +414,13 @@ function Headquarters({
         reduce={reduce}
         notify={
           canReview !== false &&
+          !!visit.seen &&
           inbox.decisions.some(
             (d) =>
               d?.card?.status === "pending" &&
               !d.snoozed &&
-              !visit.seen.has(d.decision_id),
+              (!desk || d === pending) &&
+              !visit.seen?.has(d.decision_id),
           )
         }
         hasDesk={!!desk}
@@ -493,7 +511,7 @@ function Headquarters({
       <div
         ref={host}
         className="absolute inset-0"
-        inert={approveOpen || modal}
+        inert={approveOpen || modal || checking}
       />
       {!closeup &&
         !approveOpen &&
@@ -523,7 +541,7 @@ function Headquarters({
             <span className="truncate">{s.label}</span>
           </button>
         ))}
-      {!closeup && !approveOpen && (
+      {!closeup && !approveOpen && !checking && (
         <div className="pointer-events-none absolute inset-x-0 top-0 flex flex-wrap items-start justify-between gap-2 p-2 sm:p-4">
           <div
             className={
@@ -614,7 +632,7 @@ function Headquarters({
           </div>
         </div>
       )}
-      {!approveOpen && !popover && !closeup && (
+      {!approveOpen && !popover && !closeup && !checking && (
         <nav
           aria-label={t(m.directory)}
           className={
@@ -938,8 +956,10 @@ function Headquarters({
               error_streak: 0,
               compacting: false,
             }}
-            onClose={() => setPanel(null)}
-            onDecisionResolved={() => select(null)}
+            onClose={() => setPanel((open) => (open === panel ? null : open))}
+            onDecisionResolved={() =>
+              setPanel((open) => (open === panel ? null : open))
+            }
           />
         </div>
       )}

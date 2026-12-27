@@ -7,6 +7,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
+import { withLocalPreloadRetry } from "@/app/vite-preload-recovery";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { useT } from "@/i18n/use-translation";
 import type { Season } from "../environment";
@@ -66,8 +67,12 @@ function Scene({
   onPlay,
 }: Props) {
   // A retry needs a fresh lazy wrapper because React caches rejected imports.
-  const [Album] = useState(() => lazy(() => import("./album/album")));
-  const [Theatre] = useState(() => lazy(() => import("./theatre/theatre")));
+  const [Album] = useState(() =>
+    lazy(() => withLocalPreloadRetry(() => import("./album/album"))),
+  );
+  const [Theatre] = useState(() =>
+    lazy(() => withLocalPreloadRetry(() => import("./theatre/theatre"))),
+  );
   return (
     <Suspense fallback={<Notice view={view} onClose={onClose} />}>
       <FocusScene>

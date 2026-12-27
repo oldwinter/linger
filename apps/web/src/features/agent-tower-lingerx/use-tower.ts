@@ -25,6 +25,7 @@ import { adapt } from "./tower-data-adapter";
 import { plan, type Layout } from "./plan";
 import type { Clothes } from "./preferences";
 import { m } from "./tower.messages";
+import { deskRefresh } from "./pocket/desk-refresh";
 
 const subscribe = (notify: () => void) => onlineManager.subscribe(notify);
 const connected = () => onlineManager.isOnline() && navigator.onLine !== false;
@@ -40,7 +41,7 @@ export function useTower(
     visible = useDocumentVisibility(),
     t = useT();
   const available = useSyncExternalStore(subscribe, connected);
-  const [reviewAfter, setReviewAfter] = useState(0);
+  const [review, setReview] = useState<ReturnType<typeof deskRefresh>>();
   const inboxKey = needsYouInboxQueryKey(tenantId);
   const agentOptions = tenantAgentsQueryOptions(client, tenantId);
   const roomOptions = tenantRoomsQueryOptions(client, tenantId);
@@ -51,12 +52,6 @@ export function useTower(
     inboxKey,
     liveStudioSnapshotQueryKey(tenantId),
   ];
-  function refreshed(since: number) {
-    return deskKeys.every((key) => {
-      const state = cache.getQueryState(key);
-      return state?.status === "success" && state.dataUpdatedAt >= since;
-    });
-  }
   const { data: agents, isError: agentError } = useQuery(agentOptions);
   const { data: another } = useQuery(anotherMeQueryOptions(client, tenantId));
   const { data: rooms, isError: roomError } = useQuery(roomOptions);
@@ -127,38 +122,22 @@ export function useTower(
   return {
     building,
     inbox,
+    visible,
+    inboxReady: cache.getQueryState(inboxKey)?.status === "success",
     canReview:
       available &&
       !agentError &&
       !roomError &&
       !inboxError &&
       visible &&
-      (!reviewAfter || refreshed(reviewAfter)),
+      (!review || review.current()),
     // On return the directory and the snapshot may have different ages. Use
     // the original queries, including their scope checks, without a new poll.
     async refreshDesks() {
-      const since = Date.now();
-      setReviewAfter(since);
+      const check = deskRefresh(cache, deskKeys);
+      setReview(check);
       if (!visible || !connected()) return false;
-      const refreshing = Promise.all(
-        deskKeys.map((queryKey) =>
-          cache.refetchQueries({ queryKey, exact: true, type: "active" }),
-        ),
-      );
-      // Let shared queries finish even if the user has left. A paused or
-      // unresponsive endpoint must never hold the user inside the theatre.
-      let timer: number | undefined;
-      try {
-        await Promise.race([
-          refreshing,
-          new Promise<void>((resolve) => {
-            timer = window.setTimeout(resolve, 4000);
-          }),
-        ]);
-        return connected() && refreshed(since);
-      } finally {
-        window.clearTimeout(timer);
-      }
+      return (await check.refresh()) && connected();
     },
     quota: snapshot?.studio_lighting === "night_quota_wait",
     online: view?.online ?? models?.available ?? false,

@@ -57,7 +57,15 @@ const task: Signal = {
 
 function mount() {
   const refreshDesks = vi.fn().mockResolvedValue(true);
-  const state = { signals: [task], pending: false, canReview: true };
+  const resolved: (() => void)[] = [];
+  const state = {
+    signals: [task],
+    pending: false,
+    related: false,
+    canReview: true,
+    visible: true,
+    inboxReady: true,
+  };
   vi.spyOn(tower, "useTower").mockImplementation(
     (_tenant, layout) =>
       ({
@@ -84,20 +92,34 @@ function mount() {
           layout,
         ),
         inbox: {
-          decisions: state.pending
-            ? [
-                {
-                  decision_id: "d",
-                  room_id: "design",
-                  card: {
-                    status: "pending",
-                    requester: { id: "a" },
-                    title: "Private decision",
+          decisions: [
+            ...(state.pending
+              ? [
+                  {
+                    decision_id: "d",
+                    room_id: "design",
+                    card: {
+                      status: "pending",
+                      requester: { id: "a" },
+                      title: "Private decision",
+                    },
                   },
-                },
-              ]
-            : [],
+                ]
+              : []),
+            ...(state.related
+              ? [
+                  {
+                    decision_id: "r",
+                    room_id: "work-room",
+                    alter_ego_task_id: "A",
+                    card: { status: "pending", title: "Private decision" },
+                  },
+                ]
+              : []),
+          ],
         },
+        visible: state.visible,
+        inboxReady: state.inboxReady,
         canReview: state.canReview,
         refreshDesks,
         online: true,
@@ -112,8 +134,25 @@ function mount() {
           path="/t/:tenantId/studio"
           element={
             <AgentTowerView
-              StudioApprovalDrawer={({ agent }) => (
-                <div role="dialog">{agent.room_id}</div>
+              StudioApprovalDrawer={({
+                agent,
+                onDecisionResolved,
+                onClose,
+              }) => (
+                <div role="dialog">
+                  {agent.room_id}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      resolved.push(() =>
+                        onDecisionResolved(agent.display_name),
+                      );
+                      onClose();
+                    }}
+                  >
+                    Save and leave
+                  </button>
+                </div>
               )}
             />
           }
@@ -125,6 +164,7 @@ function mount() {
   click("Nova'1");
   return {
     state,
+    resolved,
     refresh: () => app.rerender(view()),
     refreshDesks,
     unmount: app.unmount,
@@ -177,6 +217,12 @@ it("uses live raycast callbacks, suspends the tower, and returns to the original
     ];
     state.pending = true;
     refresh();
+    expect(screen.getByRole("dialog")).not.toHaveTextContent(
+      "New review waiting",
+    );
+    state.related = true;
+    state.signals.push({ ...task, state: "needs_you", decision: "r" });
+    refresh();
     expect(screen.getByRole("dialog")).toHaveTextContent("New review waiting");
     expect(screen.getByRole("dialog")).not.toHaveTextContent(
       "Private decision",
@@ -207,6 +253,106 @@ it("uses live raycast callbacks, suspends the tower, and returns to the original
     unmount();
   }
 });
+
+it("uses the first successful inbox as a baseline even if the global album was opened first", async () => {
+  const { state, refresh, unmount } = mount();
+  try {
+    state.inboxReady = false;
+    refresh();
+    fireEvent.keyDown(window, { key: "Escape" });
+    click("Pocket Ensemble");
+    click("See the cabinet");
+    click("Group portrait");
+    await screen.findByRole("slider");
+    state.inboxReady = true;
+    state.pending = true;
+    refresh();
+    expect(screen.getByRole("dialog")).not.toHaveTextContent(
+      "New review waiting",
+    );
+    state.related = true;
+    refresh();
+    expect(screen.getByRole("dialog")).toHaveTextContent("New review waiting");
+  } finally {
+    unmount();
+  }
+});
+
+it("ignores a resolved callback from an earlier drawer instance during another review, selection or visit", async () => {
+  const { state, resolved, refresh, unmount } = mount();
+  try {
+    state.related = true;
+    state.signals = [{ ...task, state: "needs_you", decision: "r" }];
+    refresh();
+    click("Handle now");
+    click("Save and leave");
+    click("Handle now");
+    act(() => resolved[0]!());
+    expect(screen.getByRole("dialog")).toHaveTextContent("work-room");
+    click("Save and leave");
+    click("Nova'2 · design");
+    act(() => resolved[1]!());
+    expect(
+      within(screen.getByTestId("tower-card")).getByRole("heading"),
+    ).toHaveTextContent("Nova'2");
+    click("Nova'1 · launch");
+    click("Handle now");
+    click("Save and leave");
+    click("Nova'2 · design");
+    click("Visit 1F");
+    click("See the cabinet");
+    click("Group portrait");
+    await screen.findByRole("slider");
+    act(() => resolved[2]!());
+    expect(screen.getByRole("dialog")).toBeVisible();
+    expect(scene().pocket.suspended).toBe(true);
+  } finally {
+    unmount();
+  }
+});
+
+it.each([true, false])(
+  "rechecks a close-up after hidden activity polling stops (authorized: %s)",
+  async (ok) => {
+    const { state, refreshDesks, refresh, unmount } = mount();
+    try {
+      let finish!: (value: boolean) => void;
+      refreshDesks.mockReturnValueOnce(
+        new Promise<boolean>((resolve) => {
+          finish = resolve;
+        }),
+      );
+      click("See the desk");
+      state.signals = [];
+      state.visible = false;
+      refresh();
+      expect(refreshDesks).not.toHaveBeenCalled();
+      state.visible = true;
+      refresh();
+      expect(refreshDesks).toHaveBeenCalledOnce();
+      expect(screen.getByRole("status")).toHaveTextContent(
+        "Checking your desk",
+      );
+      expect(screen.queryByRole("button", { name: "Handle now" })).toBeNull();
+      state.signals = [task];
+      refresh();
+      await act(async () => finish(ok));
+      if (ok) {
+        expect(scene().pocket).toMatchObject({
+          closeup: "desk",
+          figure: "beat_12",
+          suspended: false,
+        });
+        expect(button("Back to card")).toHaveFocus();
+      } else {
+        expect(button("All")).toHaveAttribute("aria-pressed", "true");
+        expect(scene().selected).toBeNull();
+      }
+    } finally {
+      unmount();
+    }
+  },
+);
 
 it("leaves a failed refresh at the overview without reopening the previous desk", async () => {
   const { refreshDesks, unmount } = mount();
