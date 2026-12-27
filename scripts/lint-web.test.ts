@@ -19,6 +19,7 @@ import {
   collectLintableFiles,
   estimateBaseCommandLineChars,
   estimateCommandLineChars,
+  inspectEslintArgs,
   isLintableFilePath,
   parseLintArgs,
   planShards,
@@ -27,7 +28,6 @@ import {
   resolveEslintBin,
   runWebLint,
   shardCacheFileName,
-  tokenizeEslintArgs,
 } from "./lint-web.mjs";
 
 const repoRoot = path.resolve(import.meta.dirname, "..");
@@ -128,6 +128,7 @@ describe("parseLintArgs (strict safe-flag allowlist)", () => {
       ["--max-warnings=0", "--cache", "--cache-location", "--no-cache"],
       ["--max-warnings=0", "--cache", "--cache-location=--no-cache"],
       ["--max-warnings=0", "--cache", "--cache-strategy"],
+      ["--max-warnings=0", "--cache-location", "--no-cache", "src/main.tsx"],
       ["--max-warnings=0", "--max-warnings"],
     ]) {
       const parsed = parseLintArgs(argv);
@@ -145,13 +146,28 @@ describe("parseLintArgs (strict safe-flag allowlist)", () => {
       ["--max-warnings=0", "--suppress-all"],
       ["--max-warnings=0", "--format", "json"],
       ["--max-warnings=0", "-f", "compact"],
+      ["--max-warnings=0", "--f", "json"],
+      ["--max-warnings=0", "--pass-on-no-patterns", "--f", "json"],
       ["--max-warnings=0", "--ext", ".ts"],
       ["--max-warnings=0", "--ignore-pattern", "e2e/**"],
       ["--max-warnings=0", "--ignore-pattern", "-"],
       ["--max-warnings=0", "--fix", "-o", "-"],
+      ["--max-warnings=0", "--fix", "--o", "-"],
+      ["--max-warnings=0", "--o", "-"],
+      ["--max-warnings=0", "--c", "eslint.config.mjs"],
       ["--max-warnings=0", "--help", "--no-help"],
+      ["--max-warnings=0", "--help", "--no-h"],
+      ["--max-warnings=0", "--version", "--no-v"],
       ["--max-warnings=0", "--help=false"],
+      ["--max-warnings=0", "--help= false"],
+      ["--max-warnings=0", "--help=  false  "],
       ["--max-warnings=0", "-h=false"],
+      ["--max-warnings=0", "--h= false"],
+      ["--max-warnings=0", "--v= false"],
+      ["--max-warnings=0", "--", "--"],
+      ["--max-warnings=0", "--stdin=true"],
+      ["--max-warnings=0", "--init=true"],
+      ["--max-warnings=0", "--mcp=true"],
       ["--max-warnings=0", "--rule", "no-console: off"],
       ["--max-warnings=0", "-c", "eslint.config.mjs"],
       ["--max-warnings=0", "-o", "report.json"],
@@ -168,47 +184,84 @@ describe("parseLintArgs (strict safe-flag allowlist)", () => {
       ["--max-warnings=0", "src/main.tsx"],
       ["--max-warnings=0", "-"],
       ["--max-warnings=0", "--format", "json", "src/main.tsx"],
-      ["--max-warnings=0", "--cache-location", "--no-cache", "src/main.tsx"],
       ["--max-warnings=0", "--", "--weird-file.ts"],
+      ["--max-warnings=0", "--", "--", "src/main.tsx"],
       ["--stdin", "--stdin-filename", "a.ts"],
+      ["--stdin"],
+      ["--init"],
+      ["--mcp"],
       ["--print-config", "src/main.tsx"],
       ["--help"],
+      ["--h"],
+      ["--no-h= false"],
       ["--version"],
+      ["--v"],
+      ["--no-v= false"],
+      ["--env-info"],
+      ["--inspect-config"],
     ]) {
       const parsed = parseLintArgs(argv);
       expect(parsed.delegateDirect, argv.join(" ")).toBe(true);
       expect(parsed.prependDefaultTargets, argv.join(" ")).toBe(false);
     }
 
-    // Verify optionator-aligned tokenizer captures dash-prefixed cache values
-    // and never mistakes `-` after `-o` / `--ignore-pattern` for a positional target.
+    // Verify real ESLint optionator inspection captures dash-prefixed cache
+    // values and handles double-dash aliases, whitespace booleans, repeated `--`,
+    // and literal `--stdin` vs `--stdin=true`.
     expect(
-      tokenizeEslintArgs(["--no-cache", "--cache-location", "-", "src/a.js"]),
+      inspectEslintArgs(["--no-cache", "--cache-location", "-", "src/a.js"]),
     ).toEqual({
+      parseError: false,
       positionalTargets: ["src/a.js"],
       cacheArgs: [{ flag: "--cache-location", value: "-" }],
       prependDefaultTargets: false,
     });
     expect(
-      tokenizeEslintArgs(["--cache-location", "-.eslintcache", "src/a.js"]),
+      inspectEslintArgs(["--cache-location", "-.eslintcache", "src/a.js"]),
     ).toEqual({
+      parseError: false,
       positionalTargets: ["src/a.js"],
       cacheArgs: [{ flag: "--cache-location", value: "-.eslintcache" }],
       prependDefaultTargets: false,
     });
     expect(
-      tokenizeEslintArgs(["--max-warnings=0", "--fix", "-o", "-"]),
+      inspectEslintArgs(["--max-warnings=0", "--fix", "--o", "-"]),
     ).toEqual({
+      parseError: false,
       positionalTargets: [],
       cacheArgs: [],
       prependDefaultTargets: true,
     });
     expect(
-      tokenizeEslintArgs(["--max-warnings=0", "--ignore-pattern", "-"]),
+      inspectEslintArgs([
+        "--max-warnings=0",
+        "--pass-on-no-patterns",
+        "--f",
+        "json",
+      ]),
     ).toEqual({
+      parseError: false,
       positionalTargets: [],
       cacheArgs: [],
       prependDefaultTargets: true,
+    });
+    expect(inspectEslintArgs(["--max-warnings=0", "--", "--"])).toEqual({
+      parseError: false,
+      positionalTargets: [],
+      cacheArgs: [],
+      prependDefaultTargets: true,
+    });
+    expect(inspectEslintArgs(["--max-warnings=0", "--stdin=true"])).toEqual({
+      parseError: false,
+      positionalTargets: [],
+      cacheArgs: [],
+      prependDefaultTargets: true,
+    });
+    expect(inspectEslintArgs(["--max-warnings=0", "--stdin"])).toEqual({
+      parseError: false,
+      positionalTargets: [],
+      cacheArgs: [],
+      prependDefaultTargets: false,
     });
   });
 });
@@ -870,6 +923,102 @@ process.exitCode = 0;
       targets: ["src"],
     });
     expect(ignoreCode).toBe(0);
+    expect(fs.readFileSync(outsidePath, "utf8")).toBe(outsideOriginal);
+  });
+
+  it("matches real ESLint 10.5 optionator semantics on --f/--o/--c, --no-h/--no-v, whitespace booleans, -- --, and --stdin vs --stdin=true", () => {
+    const root = makeTempDir("lint-web-optionator-parity-");
+    const defaultCfg = path.join(root, "eslint.config.mjs");
+    const customCfg = path.join(root, "custom.config.mjs");
+    const cfgBody = `export default [{ files: ["**/*.{js,mjs,ts}"], rules: { semi: ["error", "always"] } }];\n`;
+    fs.writeFileSync(defaultCfg, cfgBody, "utf8");
+    fs.writeFileSync(customCfg, cfgBody, "utf8");
+
+    // Populate all 11 DEFAULT_TARGETS (10 clean + 1 with a real error in src/err.js
+    // for the --pass-on-no-patterns --f json check, plus fixable outside.js).
+    const cleanDefaultFiles = [
+      "src/clean.js",
+      "e2e/spec.js",
+      "scripts/helper.js",
+      "build-assets.mjs",
+      "panel-url-preview.mjs",
+      "postcss.config.mjs",
+      "static-host.mjs",
+      "vite.config.ts",
+      "vite.infographic-preview.config.ts",
+      "vite.mermaid-preview.config.ts",
+      "vitest.config.ts",
+    ];
+    for (const rel of cleanDefaultFiles) {
+      const abs = path.join(root, rel);
+      fs.mkdirSync(path.dirname(abs), { recursive: true });
+      fs.writeFileSync(abs, "export const ok = 1;\n", "utf8");
+    }
+
+    const outsidePath = path.join(root, "outside.js");
+    const outsideOriginal = "export const fixableOutside = 1\n";
+    fs.writeFileSync(outsidePath, outsideOriginal, "utf8");
+
+    const scriptPath = path.join(repoRoot, "scripts/lint-web.mjs");
+    const runCli = (args: string[], input?: string) =>
+      spawnSync(process.execPath, [scriptPath, "--max-warnings=0", ...args], {
+        cwd: root,
+        encoding: "utf8",
+        input,
+      });
+
+    // 1. All optionator variants that MUST preserve DEFAULT_TARGETS and leave
+    //    outside.js completely untouched (even under --fix --o - and --stdin=true
+    //    with broken piped stdin):
+    const cleanVariantCases: Array<{ args: string[]; input?: string }> = [
+      { args: ["--fix", "--o", "-"] },
+      { args: ["--o", "-"] },
+      { args: ["--c", customCfg] },
+      { args: ["--help", "--no-h"] },
+      { args: ["--version", "--no-v"] },
+      { args: ["--help= false"] },
+      { args: ["--help=  false  "] },
+      { args: ["--h= false"] },
+      { args: ["--", "--"] },
+      { args: ["--stdin=true"], input: "const brokenStdin = 1\n" },
+    ];
+    for (const { args, input } of cleanVariantCases) {
+      const res = runCli(args, input);
+      expect(res.status, `${args.join(" ")} stderr=${res.stderr}`).toBe(0);
+      expect(
+        fs.readFileSync(outsidePath, "utf8"),
+        `outside.js modified by ${args.join(" ")}`,
+      ).toBe(outsideOriginal);
+    }
+
+    // 2. Literal `--stdin` matches eslint/bin/eslint.js:193 — does NOT prepend
+    //    DEFAULT_TARGETS and lints piped stdin (failing on missing semicolon).
+    const literalStdinRes = runCli(["--stdin"], "const brokenStdin = 1\n");
+    expect(literalStdinRes.status).toBe(1);
+    expect(literalStdinRes.stdout).toContain("semi");
+    expect(fs.readFileSync(outsidePath, "utf8")).toBe(outsideOriginal);
+
+    // 3. `--pass-on-no-patterns --f json` with 1 failing file among the 11
+    //    DEFAULT_TARGETS MUST lint all 11 default files and return exit 1
+    //    (NOT exit 0 with `[]`).
+    fs.writeFileSync(
+      path.join(root, "src/clean.js"),
+      "export const broken = 1\n",
+      "utf8",
+    );
+    const jsonRes = runCli(["--pass-on-no-patterns", "--f", "json"]);
+    expect(jsonRes.status).toBe(1);
+    const report = JSON.parse(jsonRes.stdout) as Array<{
+      filePath: string;
+      errorCount: number;
+    }>;
+    expect(report).toHaveLength(11);
+    const failing = report.filter((entry) => entry.errorCount > 0);
+    expect(failing).toHaveLength(1);
+    expect(path.basename(failing[0].filePath)).toBe("clean.js");
+    expect(
+      report.some((entry) => path.basename(entry.filePath) === "outside.js"),
+    ).toBe(false);
     expect(fs.readFileSync(outsidePath, "utf8")).toBe(outsideOriginal);
   });
 
