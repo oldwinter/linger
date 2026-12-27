@@ -22,6 +22,10 @@ import (
 // verified single-user Linux UPG. Client.dial additionally verifies the peer
 // UID via LOCAL_PEERCRED/SO_PEERCRED.
 func validateUnixSocket(socketPath string) error {
+	return validateUnixSocketWithUPG(socketPath, isLinuxUserPrivateGroup)
+}
+
+func validateUnixSocketWithUPG(socketPath string, isUPG func(uid, gid uint32) bool) error {
 	dirPath := filepath.Dir(socketPath)
 	dirInfo, err := os.Lstat(dirPath)
 	if err != nil {
@@ -57,7 +61,7 @@ func validateUnixSocket(socketPath string) error {
 		if int(stat.Uid) != euid {
 			return fmt.Errorf("herdr-core socket %q is not owned by the current user", socketPath)
 		}
-		if !isSafeUnixSocketMode(info.Mode(), stat.Uid, stat.Gid, uint32(euid), uint32(os.Getegid()), isLinuxUserPrivateGroup) {
+		if !isSafeUnixSocketMode(info.Mode(), stat.Uid, stat.Gid, uint32(euid), uint32(os.Getegid()), isUPG) {
 			return fmt.Errorf("herdr-core socket %q permissions %04o must not allow group or other write access", socketPath, info.Mode().Perm())
 		}
 	} else if info.Mode().Perm()&0o022 != 0 {
