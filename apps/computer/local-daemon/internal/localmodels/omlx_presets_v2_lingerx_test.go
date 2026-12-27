@@ -591,6 +591,11 @@ func TestParseOMLXStatusProbeCustomKernelsMatrix(t *testing.T) {
 		{"map_matching_available_enabled_valid", `{"version":"0.8.9","custom_kernels":{"k":{"available":true,"enabled":true}}}`, true, 1},
 		{"map_string_value_malformed", `{"version":"0.8.9","custom_kernels":{"k":"garbage"}}`, false, 0},
 		{"map_nonbool_available_malformed", `{"version":"0.8.9","custom_kernels":{"k":{"available":"yes"}}}`, false, 0},
+		{"array_null_elem_malformed", `{"version":"0.8.9","custom_kernels":[null]}`, false, 0},
+		{"map_null_value_malformed", `{"version":"0.8.9","custom_kernels":{"k":null}}`, false, 0},
+		{"map_null_available_malformed", `{"version":"0.8.9","custom_kernels":{"k":{"available":null}}}`, false, 0},
+		{"map_null_enabled_malformed", `{"version":"0.8.9","custom_kernels":{"k":{"enabled":null}}}`, false, 0},
+		{"map_true_available_null_enabled_malformed", `{"version":"0.8.9","custom_kernels":{"k":{"available":true,"enabled":null}}}`, false, 0},
 		{"string_garbage_malformed", `{"version":"0.8.9","custom_kernels":"garbage"}`, false, 0},
 	}
 	for _, tc := range cases {

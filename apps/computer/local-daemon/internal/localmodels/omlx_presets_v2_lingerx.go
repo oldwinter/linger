@@ -1346,7 +1346,7 @@ func ParseOMLXStatusProbe(body []byte, now time.Time) (OMLXRuntimeProbeSnapshot,
 
 func parseOMLXCustomKernelsField(raw []byte) (reported bool, available int, total int) {
 	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 {
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return false, 0, 0
 	}
 	// Strict non-negative integer count: e.g. 0 or 3 (rejects negative ints and floats).
@@ -1357,28 +1357,32 @@ func parseOMLXCustomKernelsField(raw []byte) (reported bool, available int, tota
 		}
 		return false, 0, 0
 	}
-	// Boolean flag: e.g. false or true.
-	var flag bool
-	if err := json.Unmarshal(trimmed, &flag); err == nil {
-		if flag {
+	// Boolean flag: e.g. false or true (strictly non-null).
+	var flag *bool
+	if err := json.Unmarshal(trimmed, &flag); err == nil && flag != nil {
+		if *flag {
 			return true, 1, 1
 		}
 		return true, 0, 0
 	}
 	// Array of kernel names or valid kernel entries: e.g. [] or ["paged_attention"].
 	var list []json.RawMessage
-	if err := json.Unmarshal(trimmed, &list); err == nil {
+	if err := json.Unmarshal(trimmed, &list); err == nil && list != nil {
 		avail := 0
 		for _, elem := range list {
-			var name string
-			if json.Unmarshal(elem, &name) == nil {
-				if strings.TrimSpace(name) == "" {
+			elemTrim := bytes.TrimSpace(elem)
+			if len(elemTrim) == 0 || bytes.Equal(elemTrim, []byte("null")) {
+				return false, 0, 0
+			}
+			var name *string
+			if json.Unmarshal(elemTrim, &name) == nil && name != nil {
+				if strings.TrimSpace(*name) == "" {
 					return false, 0, 0
 				}
 				avail++
 				continue
 			}
-			active, valid := parseOMLXCustomKernelMapValue(elem)
+			active, valid := parseOMLXCustomKernelMapValue(elemTrim)
 			if !valid {
 				return false, 0, 0
 			}
@@ -1389,8 +1393,8 @@ func parseOMLXCustomKernelsField(raw []byte) (reported bool, available int, tota
 		return true, avail, len(list)
 	}
 	// Map of kernel name -> bool or {"available": bool} / {"enabled": bool}.
-	// Any unrecognized or mixed value shape returns reported=false so malformed
-	// payloads never trigger a false omlx_missing_native_kernels finding.
+	// Any unrecognized, null, or mixed value shape returns reported=false so
+	// malformed payloads never trigger a false omlx_missing_native_kernels finding.
 	var obj map[string]json.RawMessage
 	if err := json.Unmarshal(trimmed, &obj); err == nil && obj != nil {
 		avail := 0
@@ -1410,12 +1414,12 @@ func parseOMLXCustomKernelsField(raw []byte) (reported bool, available int, tota
 
 func parseOMLXCustomKernelMapValue(raw []byte) (active bool, valid bool) {
 	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 {
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return false, false
 	}
-	var b bool
-	if json.Unmarshal(trimmed, &b) == nil {
-		return b, true
+	var bp *bool
+	if json.Unmarshal(trimmed, &bp) == nil && bp != nil {
+		return *bp, true
 	}
 	var nested map[string]json.RawMessage
 	if json.Unmarshal(trimmed, &nested) != nil || nested == nil {
@@ -1432,24 +1436,24 @@ func parseOMLXCustomKernelMapValue(raw []byte) (active bool, valid bool) {
 	if !hasAv && !hasEn {
 		return false, false
 	}
-	var avBool, enBool bool
+	var avPtr, enPtr *bool
 	if hasAv {
-		if json.Unmarshal(avRaw, &avBool) != nil {
+		if bytes.Equal(bytes.TrimSpace(avRaw), []byte("null")) || json.Unmarshal(avRaw, &avPtr) != nil || avPtr == nil {
 			return false, false
 		}
 	}
 	if hasEn {
-		if json.Unmarshal(enRaw, &enBool) != nil {
+		if bytes.Equal(bytes.TrimSpace(enRaw), []byte("null")) || json.Unmarshal(enRaw, &enPtr) != nil || enPtr == nil {
 			return false, false
 		}
 	}
-	if hasAv && hasEn && avBool != enBool {
+	if hasAv && hasEn && *avPtr != *enPtr {
 		return false, false
 	}
 	if hasAv {
-		return avBool, true
+		return *avPtr, true
 	}
-	return enBool, true
+	return *enPtr, true
 }
 
 // FetchUpdateCheck performs a strictly read-only, bounded loopback request to
