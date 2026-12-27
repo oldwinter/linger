@@ -1318,6 +1318,9 @@ describe("Action Home feed, in-place verb actions, and mute learning", () => {
         </>,
       );
 
+      // Briefing Action Home defaults to a compact 1-line strip; expand to inspect cards.
+      fireEvent.click(await screen.findByTestId("action-home-strip-toggle"));
+
       const cardA = await screen.findByTestId(
         "action-home-card-decision:dec_a",
       );
