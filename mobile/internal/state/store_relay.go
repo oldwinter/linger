@@ -783,14 +783,14 @@ func (s *AppStore) UpdateSavedHostRelay(hostID string, update config.HostRelayUp
 						}
 					}
 				} else if update.PreferredRoute != nil {
-					s.syncPreferredRouteLocked(client, h.EffectivePreferredRoute())
+					s.syncPreferredRouteLocked(client)
 				}
 			}
 			s.mu.Unlock()
 		} else if update.PreferredRoute != nil {
 			s.mu.Lock()
 			if s.connGen == gen && s.client == client {
-				s.syncPreferredRouteLocked(client, h.EffectivePreferredRoute())
+				s.syncPreferredRouteLocked(client)
 			}
 			s.mu.Unlock()
 		}
@@ -799,13 +799,26 @@ func (s *AppStore) UpdateSavedHostRelay(hostID string, update config.HostRelayUp
 	return nil
 }
 
-func (s *AppStore) syncPreferredRouteLocked(client *api.Client, pref string) {
+func (s *AppStore) syncPreferredRouteLocked(client *api.Client) {
 	snap := client.RouteStateSnapshot()
 	if snap.Diag.ActiveTier != "" {
 		s.applyClientRouteSnapshotLocked(snap)
 		return
 	}
-	s.routeDiag.PreferredRoute = relaytransport.NormalizePreferredRoute(pref)
+	// Never overwrite with a stale local pref captured before an async probe:
+	// always read the current authoritative preference from the live client
+	// snapshot (falling back to the saved active host profile if empty).
+	curPref := snap.Diag.PreferredRoute
+	if curPref == "" && s.cfg != nil {
+		if ah, ok := s.cfg.ActiveHost(); ok &&
+			(s.identityHostID == "" || ah.ID == s.identityHostID) &&
+			(s.profileAddedAt.IsZero() || s.profileAddedAt.Equal(ah.AddedAt)) {
+			curPref = ah.EffectivePreferredRoute()
+		}
+	}
+	if curPref != "" && (snap.Seq == 0 || snap.Seq >= s.lastCommittedRouteSeq) {
+		s.routeDiag.PreferredRoute = relaytransport.NormalizePreferredRoute(curPref)
+	}
 	if snap.Seq > s.lastCommittedRouteSeq {
 		s.lastCommittedRouteSeq = snap.Seq
 	}
@@ -824,9 +837,10 @@ func (s *AppStore) SetHostPreferredRoute(ctx context.Context, hostID, route stri
 		return err
 	}
 	var (
-		connClient *api.Client
-		connGen    uint64
-		online     bool
+		connClient  *api.Client
+		connGen     uint64
+		online      bool
+		currentPref string
 	)
 	s.mu.RLock()
 	session := sessionFor(ctx, s.outboxSessionLocked())
@@ -842,15 +856,16 @@ func (s *AppStore) SetHostPreferredRoute(ctx context.Context, hostID, route stri
 		connClient = s.client
 		connGen = s.connGen
 		online = s.online
+		currentPref = ah.EffectivePreferredRoute()
 	}
 	s.mu.RUnlock()
 
 	if connClient != nil {
-		connClient.SetPreferredRoute(pref)
+		connClient.SetPreferredRoute(currentPref)
 		if !online || session.Client == nil || session.Client != connClient {
 			s.mu.Lock()
 			if s.connGen == connGen && s.client == connClient {
-				s.syncPreferredRouteLocked(connClient, pref)
+				s.syncPreferredRouteLocked(connClient)
 			}
 			s.mu.Unlock()
 			s.ClearTransientError()
@@ -869,7 +884,7 @@ func (s *AppStore) SetHostPreferredRoute(ctx context.Context, hostID, route stri
 			s.mu.Lock()
 			matchedConn := s.connGen == session.connGen && s.client == client
 			if matchedConn {
-				s.syncPreferredRouteLocked(client, pref)
+				s.syncPreferredRouteLocked(client)
 			}
 			matchedSession := s.sameWorkspaceSessionLocked(session)
 			if matchedSession {
@@ -886,7 +901,7 @@ func (s *AppStore) SetHostPreferredRoute(ctx context.Context, hostID, route stri
 			s.mu.Unlock()
 			return context.Canceled
 		}
-		s.applyClientRouteSnapshotLocked(client.RouteStateSnapshot())
+		s.syncPreferredRouteLocked(client)
 		if !s.rttPinned {
 			s.rttMs = int(res.RTT.Milliseconds())
 		}

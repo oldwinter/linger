@@ -1283,8 +1283,8 @@ func TestR10RevocationIdentityPreservedOnceAndDisconnectedWithdraw(t *testing.T)
 	}
 	defer func() { _ = tr.Close() }()
 
-	oldSess := &Session{}
-	activeSess := &Session{}
+	oldSess := &Session{closing: true, closeErr: &RefusedError{Code: "PHONE_REMOVED"}}
+	activeSess := &Session{closing: true, closeErr: &RefusedError{Code: "PHONE_REMOVED"}}
 	tr.mu.Lock()
 	tr.session = activeSess
 	tr.activeTier = RouteRelay
@@ -1300,8 +1300,8 @@ func TestR10RevocationIdentityPreservedOnceAndDisconnectedWithdraw(t *testing.T)
 		t.Fatalf("superseded session triggered OnRevoked %d times", got)
 	}
 
-	// Active session closing first (clearing t.session = nil) then reporting 4403
-	// MUST fire OnRevoked exactly once (even if handleSessionRevoked is called twice).
+	// Active session closing with 4403 claims revocation atomically inside onSessionClosed
+	// and fires OnRevoked strictly once even if SetRelayRoutes and handleSessionRevoked follow.
 	tr.onSessionClosed(activeSess)
 	if tr.Session() != nil || tr.RTT() != 0 {
 		t.Fatalf("expected session=nil and rtt=0 after onSessionClosed, got sess=%p rtt=%v", tr.Session(), tr.RTT())
@@ -1322,5 +1322,118 @@ func TestR10RevocationIdentityPreservedOnceAndDisconnectedWithdraw(t *testing.T)
 	if seqAfterWithdraw <= seqBeforeWithdraw || diagAfterWithdraw.ActiveTier != "" || diagAfterWithdraw.ActiveEndpoint != "" {
 		t.Fatalf("expected cleared route and advanced seq after disconnected withdraw: seq %d->%d diag=%+v",
 			seqBeforeWithdraw, seqAfterWithdraw, diagAfterWithdraw)
+	}
+}
+
+func TestR11RevocationNotStolenBySetRelayRoutesAndNoCloseDeadlock(t *testing.T) {
+	for _, code := range []string{"PHONE_REMOVED", "PHONE_UNKNOWN"} {
+		t.Run(code+"_set_relay_routes_before_onSessionClosed", func(t *testing.T) {
+			hostKey, err := GenerateKeyPair()
+			if err != nil {
+				t.Fatal(err)
+			}
+			phoneKey, err := GenerateKeyPair()
+			if err != nil {
+				t.Fatal(err)
+			}
+			const relayURL = "wss://relay.example.invalid/ws"
+			var revokedCount atomic.Int32
+			var tr *Transport
+			tr, err = NewTransport(TransportConfig{
+				HostPublicKey:     hostKey.Public,
+				PhoneKey:          phoneKey,
+				RelayEndpoints:    []string{relayURL},
+				PreferredRoute:    RouteAuto,
+				KeepaliveInterval: -1,
+				OnRevoked: func(error) {
+					revokedCount.Add(1)
+					// Verify synchronous Transport.Close() inside OnRevoked cannot self-deadlock.
+					_ = tr.Close()
+				},
+			})
+			if err != nil {
+				t.Fatalf("NewTransport: %v", err)
+			}
+
+			closedCh := make(chan struct{})
+			close(closedCh)
+			revErr := &CloseError{Code: CloseRefused, Reason: code}
+			activeSess := &Session{
+				wire:     noopTestWire{},
+				closing:  true,
+				closeErr: revErr,
+				closed:   closedCh,
+				cancel:   func(error) {},
+			}
+			tr.mu.Lock()
+			tr.session = activeSess
+			tr.activeTier = RouteRelay
+			tr.activeEndpoint = relayURL
+			tr.routeSeq = tr.routeSeqClock.Add(1)
+			tr.mu.Unlock()
+
+			// Even if SetRelayRoutes wins t.mu before onSessionClosed / handleSessionRevoked,
+			// revocation on activeSess MUST still be claimed and delivered strictly once.
+			if withdrew := tr.SetRelayRoutes("", nil); !withdrew {
+				t.Fatal("expected SetRelayRoutes to withdraw active Relay route")
+			}
+			tr.onSessionClosed(activeSess)
+			tr.handleSessionRevoked(activeSess, revErr)
+			if got := revokedCount.Load(); got != 1 {
+				t.Fatalf("%s: expected OnRevoked count=1 when SetRelayRoutes interleaved, got %d", code, got)
+			}
+		})
+
+		t.Run(code+"_onSessionClosed_claims_before_SetRelayRoutes", func(t *testing.T) {
+			hostKey, err := GenerateKeyPair()
+			if err != nil {
+				t.Fatal(err)
+			}
+			phoneKey, err := GenerateKeyPair()
+			if err != nil {
+				t.Fatal(err)
+			}
+			const relayURL = "wss://relay.example.invalid/ws"
+			var revokedCount atomic.Int32
+			var tr *Transport
+			tr, err = NewTransport(TransportConfig{
+				HostPublicKey:     hostKey.Public,
+				PhoneKey:          phoneKey,
+				RelayEndpoints:    []string{relayURL},
+				PreferredRoute:    RouteAuto,
+				KeepaliveInterval: -1,
+				OnRevoked: func(error) {
+					revokedCount.Add(1)
+					_ = tr.Close()
+				},
+			})
+			if err != nil {
+				t.Fatalf("NewTransport: %v", err)
+			}
+
+			closedCh := make(chan struct{})
+			close(closedCh)
+			revErr := &CloseError{Code: CloseRefused, Reason: code}
+			activeSess := &Session{
+				wire:     noopTestWire{},
+				closing:  true,
+				closeErr: revErr,
+				closed:   closedCh,
+				cancel:   func(error) {},
+			}
+			tr.mu.Lock()
+			tr.session = activeSess
+			tr.activeTier = RouteRelay
+			tr.activeEndpoint = relayURL
+			tr.routeSeq = tr.routeSeqClock.Add(1)
+			tr.mu.Unlock()
+
+			tr.onSessionClosed(activeSess)
+			_ = tr.SetRelayRoutes("", nil)
+			tr.handleSessionRevoked(activeSess, revErr)
+			if got := revokedCount.Load(); got != 1 {
+				t.Fatalf("%s: expected OnRevoked count=1 after onSessionClosed + SetRelayRoutes, got %d", code, got)
+			}
+		})
 	}
 }

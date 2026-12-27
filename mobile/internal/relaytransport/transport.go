@@ -134,28 +134,27 @@ type Transport struct {
 
 	dialMu sync.Mutex
 
-	mu                      sync.RWMutex
-	lanEndpoints            []string
-	tailscaleEndpoints      []string
-	vpnEndpoints            []string
-	relayEndpoints          []string
-	manualRelayURL          string
-	relaySPKIPins           map[string][]string
-	relayStaticPublicKeys   map[string]string
-	preferredRoute          string
-	session                 *Session
-	lastClosedActiveSession *Session
-	activeTier              string
-	activeEndpoint          string
-	routeSeqClock           *atomic.Uint64
-	routeSeq                uint64
-	lastRTT                 time.Duration
-	lastTransition          *RouteEvent
-	upgradeCount            int
-	downgradeCount          int
-	updatedAt               time.Time
-	suspended               bool
-	closed                  bool
+	mu                    sync.RWMutex
+	lanEndpoints          []string
+	tailscaleEndpoints    []string
+	vpnEndpoints          []string
+	relayEndpoints        []string
+	manualRelayURL        string
+	relaySPKIPins         map[string][]string
+	relayStaticPublicKeys map[string]string
+	preferredRoute        string
+	session               *Session
+	activeTier            string
+	activeEndpoint        string
+	routeSeqClock         *atomic.Uint64
+	routeSeq              uint64
+	lastRTT               time.Duration
+	lastTransition        *RouteEvent
+	upgradeCount          int
+	downgradeCount        int
+	updatedAt             time.Time
+	suspended             bool
+	closed                bool
 }
 
 // NewTransport creates a lazy Noise_XK Transport; no socket is opened until
@@ -296,15 +295,30 @@ func (t *Transport) DiagnosticsWithSeq() (RouteDiagnostics, uint64) {
 	}
 	t.mu.RUnlock()
 
+	var (
+		revErr error
+		revCb  func(error)
+	)
 	t.mu.Lock()
-	if t.session != nil && t.session.Err() != nil {
-		t.lastClosedActiveSession = t.session
-		t.session = nil
-		t.lastRTT = 0
-		t.routeSeq = t.routeSeqClock.Add(1)
+	if t.session != nil {
+		if err := t.session.Err(); err != nil {
+			closedSess := t.session
+			t.session = nil
+			t.lastRTT = 0
+			t.routeSeq = t.routeSeqClock.Add(1)
+			if !t.closed && IsPhoneRevokedError(err) && closedSess.claimRevocationNotified() {
+				revErr = err
+				revCb = t.onRevoked
+			}
+		}
 	}
 	diag, seq := t.diagnosticsLocked(), t.routeSeq
 	t.mu.Unlock()
+	if revCb != nil {
+		// Deliver asynchronously from read-side DiagnosticsWithSeq (which may be
+		// called under api.Client.mu / AppStore.mu) to keep lock order acyclic.
+		go revCb(revErr)
+	}
 	return diag, seq
 }
 
@@ -513,12 +527,24 @@ func (t *Transport) SetRelayRoutes(manual string, urls []string) bool {
 		return false
 	}
 	removed := t.session
+	var (
+		revErr error
+		revCb  func(error)
+	)
+	if removed != nil && !t.closed {
+		if err := removed.Err(); IsPhoneRevokedError(err) && removed.claimRevocationNotified() {
+			revErr = err
+			revCb = t.onRevoked
+		}
+	}
 	t.session = nil
-	t.lastClosedActiveSession = nil
 	t.activeTier, t.activeEndpoint = "", ""
 	t.lastRTT = 0
 	t.routeSeq = t.routeSeqClock.Add(1)
 	t.mu.Unlock()
+	if revCb != nil {
+		revCb(revErr)
+	}
 	if removed != nil {
 		_ = removed.Close()
 	}
@@ -833,14 +859,26 @@ func (t *Transport) onSessionClosed(sess *Session) {
 	if sess == nil {
 		return
 	}
+	var (
+		revErr error
+		revCb  func(error)
+	)
 	t.mu.Lock()
 	if t.session == sess {
 		t.session = nil
-		t.lastClosedActiveSession = sess
 		t.lastRTT = 0
 		t.routeSeq = t.routeSeqClock.Add(1)
+		if !t.closed {
+			if err := sess.Err(); IsPhoneRevokedError(err) && sess.claimRevocationNotified() {
+				revErr = err
+				revCb = t.onRevoked
+			}
+		}
 	}
 	t.mu.Unlock()
+	if revCb != nil {
+		revCb(revErr)
+	}
 }
 
 func (t *Transport) handleSessionRTT(sess *Session, rtt time.Duration) {
@@ -870,14 +908,12 @@ func (t *Transport) handleSessionRevoked(sess *Session, err error) {
 		case sess == nil:
 			active = true
 		case t.session == sess:
-			active = true
-			t.session = nil
-			t.lastClosedActiveSession = nil
-			t.lastRTT = 0
-			t.routeSeq = t.routeSeqClock.Add(1)
-		case t.session == nil && t.lastClosedActiveSession == sess:
-			active = true
-			t.lastClosedActiveSession = nil
+			if sess.claimRevocationNotified() {
+				active = true
+				t.session = nil
+				t.lastRTT = 0
+				t.routeSeq = t.routeSeqClock.Add(1)
+			}
 		}
 	}
 	cb := t.onRevoked
@@ -1127,7 +1163,6 @@ func (t *Transport) installSessionForCtx(
 	prevTier := t.activeTier
 	prevEndpoint := t.activeEndpoint
 	t.session = sess
-	t.lastClosedActiveSession = nil
 	t.activeTier = tier
 	t.activeEndpoint = endpoint
 	t.routeSeq = t.routeSeqClock.Add(1)
@@ -1312,7 +1347,6 @@ func (t *Transport) Close() error {
 	t.closed = true
 	sess := t.session
 	t.session = nil
-	t.lastClosedActiveSession = nil
 	t.activeTier = ""
 	t.activeEndpoint = ""
 	t.lastRTT = 0

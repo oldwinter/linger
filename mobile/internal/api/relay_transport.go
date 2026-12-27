@@ -47,6 +47,12 @@ func buildRelayTransport(cfg ClientConfig, c *Client) (*relaytransport.Transport
 			if c != nil {
 				c.mu.Lock()
 				if c.useRelayTransportLocked() {
+					if tr := c.relayTransport; tr != nil {
+						if activeTier, activeEp := tr.ActiveRoute(); activeTier == "" && activeEp == "" {
+							c.mu.Unlock()
+							return
+						}
+					}
 					c.activeEndpoint = endpoint
 				}
 				c.routeSeq = c.routeSeqClock.Add(1)
@@ -325,23 +331,14 @@ func (c *Client) RouteStateSnapshot() ClientRouteSnapshot {
 
 	if useRelay && relayTr != nil {
 		diag := relayDiag
-		if diag.RTTMs <= 0 && lastRTT > 0 {
-			diag.RTTMs = lastRTT.Milliseconds()
-		}
-		if diag.ActiveTier == "" && ep != "" {
-			diag.ActiveTier = relaytransport.RouteRelay
-		}
-		if diag.ActiveEndpoint == "" && ep != "" {
-			diag.ActiveEndpoint = ep
-			if diag.ActiveTier == relaytransport.RouteRelay {
-				diag.RelayHost = relaytransport.ExtractEndpointHost(ep)
-			}
-		}
 		if diag.ActiveTier == "" && diag.ActiveEndpoint == "" {
 			return ClientRouteSnapshot{
 				Seq:  seq,
 				Diag: diag,
 			}
+		}
+		if diag.RTTMs <= 0 && lastRTT > 0 {
+			diag.RTTMs = lastRTT.Milliseconds()
 		}
 		tier := diag.ActiveTier
 		if tier == "" {
@@ -467,7 +464,8 @@ func (c *Client) tryLANUpgrade(ctx context.Context, canInstall func() bool, supp
 		}
 		if upgraded {
 			c.mu.Lock()
-			if ctx.Err() != nil || c.suspended || (canInstall != nil && !canInstall()) {
+			trTier, trEp := relayTr.ActiveRoute()
+			if ctx.Err() != nil || c.suspended || (canInstall != nil && !canInstall()) || (trTier == "" && trEp == "") {
 				c.mu.Unlock()
 				return false, c.RouteDiagnostics(), nil, context.Canceled
 			}
@@ -553,6 +551,7 @@ func (c *Client) tryLANUpgrade(ctx context.Context, canInstall func() bool, supp
 // SetRelayRoutes updates the active transport after the user edits a Relay.
 func (c *Client) SetRelayRoutes(manual string, urls []string) bool {
 	c.mu.Lock()
+	c.relayRoutesGen++
 	tr := c.relayTransport
 	c.relayURL = ""
 	if len(urls) > 0 {
@@ -563,6 +562,7 @@ func (c *Client) SetRelayRoutes(manual string, urls []string) bool {
 		return false
 	}
 	c.mu.Lock()
+	c.relayRoutesGen++
 	if _, ep := tr.ActiveRoute(); ep == "" && c.useRelayTransportLocked() {
 		c.activeEndpoint = ""
 		c.lastRTT = 0
@@ -591,6 +591,7 @@ func (c *Client) SetPreferredRoute(route string) {
 func (c *Client) PairViaRelay(ctx context.Context, invite, deviceName, platform string) (*relaytransport.Session, relaytransport.WelcomePayload, error) {
 	c.mu.RLock()
 	tr := c.relayTransport
+	routesGen := c.relayRoutesGen
 	c.mu.RUnlock()
 	if tr == nil {
 		return nil, relaytransport.WelcomePayload{}, errors.New("api: relay transport is not configured")
@@ -602,6 +603,11 @@ func (c *Client) PairViaRelay(ctx context.Context, invite, deviceName, platform 
 	}
 	rtt := time.Since(start)
 	c.mu.Lock()
+	trTier, trEp := tr.ActiveRoute()
+	if c.relayRoutesGen != routesGen || (trTier == "" && trEp == "") {
+		c.mu.Unlock()
+		return nil, relaytransport.WelcomePayload{}, context.Canceled
+	}
 	c.activeVia = "relay"
 	c.activeEndpoint = sess.Endpoint()
 	if c.baseURL == "" {
@@ -707,6 +713,7 @@ func (c *Client) probeThreeTier(ctx context.Context, lanTimeout time.Duration) (
 	mode := c.mode
 	pref := c.preferredRoute
 	relayTr := c.relayTransport
+	routesGen := c.relayRoutesGen
 	onRouteChanged := c.onRouteChanged
 	c.mu.RUnlock()
 
@@ -723,6 +730,11 @@ func (c *Client) probeThreeTier(ctx context.Context, lanTimeout time.Duration) (
 		}
 		rtt := time.Since(start)
 		c.mu.Lock()
+		trDiag, _ := relayTr.DiagnosticsWithSeq()
+		if c.relayRoutesGen != routesGen || (trDiag.ActiveTier == "" && trDiag.ActiveEndpoint == "") {
+			c.mu.Unlock()
+			return discovery.ReachableResult{}, context.Canceled
+		}
 		c.activeVia = "relay"
 		c.activeEndpoint = ep
 		c.lastRTT = rtt
@@ -839,6 +851,17 @@ func (c *Client) probeThreeTier(ctx context.Context, lanTimeout time.Duration) (
 
 	now := time.Now().UTC()
 	c.mu.Lock()
+	if res.Target.Via == discovery.RouteRelay {
+		trEmpty := relayTr == nil
+		if relayTr != nil {
+			trDiag, _ := relayTr.DiagnosticsWithSeq()
+			trEmpty = trDiag.ActiveTier == "" && trDiag.ActiveEndpoint == ""
+		}
+		if c.relayRoutesGen != routesGen || trEmpty {
+			c.mu.Unlock()
+			return discovery.ReachableResult{}, context.Canceled
+		}
+	}
 	prevTier := tierForDirectVia(c.activeVia)
 	prevEp := c.activeEndpoint
 	if res.Target.Via == discovery.RouteRelay {

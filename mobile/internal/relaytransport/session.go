@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/flynn/noise"
@@ -214,17 +215,18 @@ type DialConfig struct {
 // Session is one live, Noise_XK-encrypted multiplexed session with a TeamHub
 // Mobile Gateway. It implements http.RoundTripper and is safe for concurrent use.
 type Session struct {
-	wire         Wire
-	send         *noise.CipherState
-	recv         *noise.CipherState
-	welcome      WelcomePayload
-	routeLabel   string
-	endpoint     string
-	onApproved   func()
-	onRTTUpdated func(time.Duration)
-	onRevoked    func(error)
-	onClosed     func(*Session)
-	onClosedDone chan struct{}
+	wire               Wire
+	send               *noise.CipherState
+	recv               *noise.CipherState
+	welcome            WelcomePayload
+	routeLabel         string
+	endpoint           string
+	onApproved         func()
+	onRTTUpdated       func(time.Duration)
+	onRevoked          func(error)
+	onClosed           func(*Session)
+	onClosedDone       chan struct{}
+	revocationNotified atomic.Bool
 
 	ctx    context.Context
 	cancel context.CancelCauseFunc
@@ -456,6 +458,13 @@ func (s *Session) WaitApproved(ctx context.Context) error {
 
 // Closed returns a channel that closes when the session terminates.
 func (s *Session) Closed() <-chan struct{} { return s.closed }
+
+func (s *Session) claimRevocationNotified() bool {
+	if s == nil {
+		return false
+	}
+	return s.revocationNotified.CompareAndSwap(false, true)
+}
 
 // Err returns the session termination cause once closed, or nil while open.
 func (s *Session) Err() error {
