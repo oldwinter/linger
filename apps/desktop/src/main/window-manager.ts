@@ -845,6 +845,14 @@ export class WindowManagerModule implements Module {
   hasVoiceWindow(): boolean {
     return Boolean(this.#voiceWindow && !this.#voiceWindow.child.isDestroyed());
   }
+  // Reports whether a floating meeting Recording window is currently active.
+  hasActiveMeetingRecording(): boolean {
+    return Boolean(
+      this.#voiceWindow &&
+      !this.#voiceWindow.child.isDestroyed() &&
+      this.#voiceWindow.kind === "recording",
+    );
+  }
   closeFloatingVoiceWindow(): void {
     this.#voiceWindow?.close();
   }
@@ -2531,6 +2539,9 @@ export class WindowManagerModule implements Module {
       if (!close) return;
       const tracked = { child, close, frameName, inset, kind };
       this.#voiceWindow = tracked;
+      if (kind === "recording") {
+        this.#ctx?.bus.emit("meeting-recording.changed", true);
+      }
       if (main && !main.isDestroyed()) {
         const { workArea } = screen.getDisplayMatching(main.getBounds());
         const current = child.getBounds();
@@ -2555,7 +2566,12 @@ export class WindowManagerModule implements Module {
         }
       }
       child.on("closed", () => {
-        if (this.#voiceWindow === tracked) this.#voiceWindow = undefined;
+        if (this.#voiceWindow === tracked) {
+          this.#voiceWindow = undefined;
+          if (tracked.kind === "recording") {
+            this.#ctx?.bus.emit("meeting-recording.changed", false);
+          }
+        }
       });
     });
     contents.on("will-attach-webview", (event) => event.preventDefault());

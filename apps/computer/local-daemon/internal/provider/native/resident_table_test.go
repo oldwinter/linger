@@ -160,6 +160,7 @@ func TestResidentCapEvictsLeastRecentlyParked(t *testing.T) {
 }
 
 func TestResidentCapZeroDisables(t *testing.T) {
+	t.Parallel()
 	table := newFakeTable(0)
 	if table.park(newFakeResident("a", nil), fakeFence(), false, quietLogger(), nil) {
 		t.Fatal("cap 0 parked")
@@ -167,6 +168,7 @@ func TestResidentCapZeroDisables(t *testing.T) {
 }
 
 func TestResidentDeadProcessIsNotTaken(t *testing.T) {
+	t.Parallel()
 	table := newFakeTable(2)
 	p := newFakeResident("a", nil)
 	table.park(p, fakeFence(), false, quietLogger(), nil)
@@ -180,6 +182,7 @@ func TestResidentDeadProcessIsNotTaken(t *testing.T) {
 }
 
 func TestResidentPeekDoesNotTake(t *testing.T) {
+	t.Parallel()
 	table := newFakeTable(2)
 	p := newFakeResident("a", nil)
 	table.park(p, fakeFence(), false, quietLogger(), nil)
@@ -230,6 +233,7 @@ func TestResidentCapVictimBlocksSpawnOnItsKey(t *testing.T) {
 }
 
 func TestResidentReleaseByScope(t *testing.T) {
+	t.Parallel()
 	table := newFakeTable(4)
 	mine := newFakeResident("mine", nil)
 	other := &fakeResident{}
@@ -308,6 +312,7 @@ func TestResidentSlowStopDoesNotBlockOtherKeys(t *testing.T) {
 // A prestart lives like any parked process: no deadline retires it, and
 // the take that adopts it clears the mark.
 func TestResidentPrestartHasNoDeadlineAndAdoptionClearsIt(t *testing.T) {
+	t.Parallel()
 	table := newFakeTable(8)
 	p := newFakeResident("a", nil)
 	table.park(p, fakeFence(), true, quietLogger(), nil)
@@ -364,6 +369,7 @@ func TestResidentIdleReclaimsOnlyPrestarts(t *testing.T) {
 
 // The cap evicts a prestart no Run has used before a process a Run parked.
 func TestResidentCapEvictsPrestartsFirst(t *testing.T) {
+	t.Parallel()
 	table := newFakeTable(2)
 	ran := newFakeResident("ran", nil)
 	table.park(ran, fakeFence(), false, quietLogger(), nil)
@@ -379,6 +385,7 @@ func TestResidentCapEvictsPrestartsFirst(t *testing.T) {
 // Every recycle of the process an Operation would have used is counted for
 // it; evicting another Context's process to fit the cap is not.
 func TestResidentRecyclesAreCounted(t *testing.T) {
+	t.Parallel()
 	table := newFakeTable(1)
 	counters := &ReadinessCounters{}
 	table.park(newFakeResident("a", nil), fakeFence(), false, quietLogger(), nil)
@@ -428,6 +435,7 @@ func TestResidentFenceRefusesAfterRelease(t *testing.T) {
 }
 
 func TestResidentStopSerializesAndConfirmsOnce(t *testing.T) {
+	t.Parallel()
 	gate := make(chan struct{})
 	p := newFakeResident("a", gate)
 	var wg sync.WaitGroup
@@ -448,6 +456,7 @@ func TestResidentStopSerializesAndConfirmsOnce(t *testing.T) {
 }
 
 func TestResidentUnconfirmedStopHoldsKey(t *testing.T) {
+	t.Parallel()
 	table := newResidentTable[*stubbornResident]("stubborn")
 	var confirm atomic.Bool
 	p := &stubbornResident{confirm: &confirm}
@@ -469,6 +478,7 @@ func TestResidentUnconfirmedStopHoldsKey(t *testing.T) {
 }
 
 func TestResidentInvalidateAllAdvancesEpochAndRejectsStalePark(t *testing.T) {
+	t.Parallel()
 	table := newFakeTable(1)
 	fence := captureReleaseFence(Profile{ContextKey: "ctx", AgentID: "agent"})
 	epoch0 := table.currentEpoch()
@@ -619,6 +629,7 @@ func (s *stubbornResident) stop() bool {
 }
 
 func TestResidentTableParkAndHoldManageRuntimeHomeLock(t *testing.T) {
+	t.Parallel()
 	root := filepath.Join(t.TempDir(), "runtime-homes")
 	homePath := filepath.Join(root, "codex", strings.Repeat("1a", 32))
 	if err := os.MkdirAll(homePath, 0o700); err != nil {
@@ -710,6 +721,7 @@ func TestResidentTableParkAndHoldManageRuntimeHomeLock(t *testing.T) {
 }
 
 func TestHostRAMScaledResidentAndModelSessionCaps(t *testing.T) {
+	t.Parallel()
 	const giB = 1 << 30
 	for _, tc := range []struct {
 		ramBytes        uint64

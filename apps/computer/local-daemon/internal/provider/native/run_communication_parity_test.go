@@ -55,6 +55,7 @@ func newParityRunClient(t *testing.T, hubURL string, standard bool) *runcommunic
 }
 
 func TestRunCommunicationFiveRuntimeParityMatrix(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{"codex", "claude", "antigravity", "pi", "dsh"} {
 		if !RuntimeSupportsRunCommunication(kind) {
 			t.Fatalf("runtime %q must support unified run communication", kind)
@@ -63,6 +64,7 @@ func TestRunCommunicationFiveRuntimeParityMatrix(t *testing.T) {
 
 	// Verify Codex retains its native tool surface contract.
 	t.Run("codex_native_contract_preserved", func(t *testing.T) {
+		t.Parallel()
 		spec := RunSpec{
 			CodexVersion:        "codex-cli 0.179.0",
 			Communication:       newParityRunClient(t, "http://127.0.0.1:1", true),
@@ -82,6 +84,7 @@ func TestRunCommunicationFiveRuntimeParityMatrix(t *testing.T) {
 	// Parameterized parity matrix across all 4 newly unified runtimes.
 	for _, kind := range []string{"claude", "antigravity", "pi", "dsh"} {
 		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
 			var upstreamHits atomic.Int32
 			var statusCode atomic.Int32
 			statusCode.Store(http.StatusOK)
@@ -266,6 +269,7 @@ func TestRunCommunicationFiveRuntimeParityMatrix(t *testing.T) {
 }
 
 func TestRunCommunicationCancelRevokesBeforeOutcome(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	inner := &stubInnerRuntime{outcome: make(chan Outcome, 1)}
@@ -299,6 +303,7 @@ func TestRunCommunicationCancelRevokesBeforeOutcome(t *testing.T) {
 }
 
 func TestRunCommunicationResolvedInstructions(t *testing.T) {
+	t.Parallel()
 	base, developer := "base", "developer"
 	for _, kind := range []string{"claude", "antigravity", "pi", "dsh"} {
 		spec, err := augmentSpecWithRunCommunicationBridge(kind, RunSpec{
@@ -336,8 +341,10 @@ func runtimeProfileForTest(rt Runtime) Profile {
 }
 
 func TestRunCommunicationPrepareShapeMatchesRunWithoutStartingBridge(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{"claude", "pi", "antigravity"} {
 		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
 			profile := Profile{ManagedMCPExtension: "/abs/pi-managed-mcp-ext.mjs"}
 			var upstreamHits atomic.Int32
 			hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -407,6 +414,7 @@ func TestRunCommunicationPrepareShapeMatchesRunWithoutStartingBridge(t *testing.
 }
 
 func TestActiveRunCommunicationToolNamesAreExact(t *testing.T) {
+	t.Parallel()
 	spec := RunSpec{RunCommunicationBridgeActive: true}
 	for _, name := range runcommunication.ToolNames {
 		qualified := "mcp__" + RunCommunicationMCPServerName + "__" + name

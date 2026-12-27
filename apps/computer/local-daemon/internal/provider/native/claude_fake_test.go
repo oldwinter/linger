@@ -39,7 +39,7 @@ func claudeFakeProfile(t *testing.T, mode string, env map[string]string) Profile
 	for key, value := range env {
 		full[key] = value
 	}
-	return Profile{Program: program, Env: full, Logger: claudeQuietLogger()}
+	return Profile{Program: program, Env: withFakeGoRace(full), Logger: claudeQuietLogger()}
 }
 
 type claudeFake struct {
@@ -115,7 +115,7 @@ func (f *claudeFake) frames() {
 func claudeFakeChild() int {
 	program, _ := os.Executable()
 	cmd := exec.Command(program)
-	cmd.Env = []string{claudeFakeKey + "=sleeper"}
+	cmd.Env = withFakeGoRaceSlice([]string{claudeFakeKey + "=sleeper"})
 	if err := cmd.Start(); err != nil {
 		return 0
 	}

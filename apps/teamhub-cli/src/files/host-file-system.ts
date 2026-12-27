@@ -26,7 +26,9 @@ export async function syncHostDirectory(directory: string): Promise<void> {
 }
 
 const WINDOWS_SHARING_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
-const REPLACE_RETRY_BUDGET_MS = 3_000;
+const REPLACE_RETRY_BUDGET_MS = 5_000;
+const REPLACE_RETRY_INITIAL_DELAY_MS = 25;
+const REPLACE_RETRY_MAX_DELAY_MS = 250;
 const WINDOWS_PROTECT_TIMEOUT_MS = 30_000;
 const WINDOWS_PROTECT_PROTOCOL = "linger-win-private-v1";
 const WINDOWS_DRIVE_ABSOLUTE_PATH = /^[a-z]:[\\/]/iu;
@@ -35,46 +37,110 @@ function isWindowsLocalAbsolutePath(candidate: string): boolean {
   return WINDOWS_DRIVE_ABSOLUTE_PATH.test(candidate);
 }
 
+export interface ReplaceHostFileOptions {
+  readonly platform?: NodeJS.Platform;
+  readonly retryBudgetMs?: number;
+  readonly initialDelayMs?: number;
+  readonly maxDelayMs?: number;
+  readonly onRetry?: (error: unknown, attempt: number, delayMs: number) => void;
+  readonly sleep?: (ms: number) => Promise<void>;
+  readonly now?: () => number;
+}
+
+function defaultSleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function clampNonNegativeMs(
+  value: number | undefined,
+  fallback: number,
+): number {
+  return value !== undefined && Number.isFinite(value)
+    ? Math.max(0, value)
+    : fallback;
+}
+
+function clampPositiveMs(value: number | undefined, fallback: number): number {
+  return value !== undefined && Number.isFinite(value) && value > 0
+    ? value
+    : fallback;
+}
+
+function readErrnoCode(error: Error): string | undefined {
+  return "code" in error && typeof error.code === "string"
+    ? error.code
+    : undefined;
+}
+
 /**
  * Windows refuses to replace a file another process holds open without
  * delete sharing (antivirus scans briefly, Office for as long as it is open),
- * so retry only those sharing errors there; other platforms rename directly.
+ * so retry only those sharing errors there with capped exponential backoff;
+ * other platforms rename directly.
  */
 export async function replaceHostFile(
   source: string,
   target: string,
   beforeReplace?: () => Promise<void>,
+  options?: ReplaceHostFileOptions,
 ): Promise<void> {
-  if (process.platform !== "win32") {
+  const platform = options?.platform ?? process.platform;
+  if (platform !== "win32") {
     await beforeReplace?.();
     return rename(source, target);
   }
-  let delay = 25;
+  const retryBudgetMs = clampNonNegativeMs(
+    options?.retryBudgetMs,
+    REPLACE_RETRY_BUDGET_MS,
+  );
+  const initialDelayMs = clampPositiveMs(
+    options?.initialDelayMs,
+    REPLACE_RETRY_INITIAL_DELAY_MS,
+  );
+  const maxDelayMs = Math.max(
+    initialDelayMs,
+    clampPositiveMs(options?.maxDelayMs, REPLACE_RETRY_MAX_DELAY_MS),
+  );
+  const sleep = options?.sleep ?? defaultSleep;
+  const now = options?.now ?? (() => performance.now());
+  const startedAt = now();
+  let delay = initialDelayMs;
   let waited = 0;
+  let attempt = 0;
   for (;;) {
+    attempt += 1;
     try {
       // The target can change while sharing violations delay replacement.
       await beforeReplace?.();
       return await rename(source, target);
     } catch (error) {
-      if (
-        !isWindowsFileSharingError(error) ||
-        waited >= REPLACE_RETRY_BUDGET_MS
-      )
+      const elapsed = Math.max(waited, Math.max(0, now() - startedAt));
+      const remaining = retryBudgetMs - elapsed;
+      if (!isWindowsFileSharingError(error, platform) || remaining <= 0) {
         throw error;
+      }
+      const wait = Math.min(delay, remaining);
+      options?.onRetry?.(error, attempt, wait);
+      await sleep(wait);
+      waited += wait;
+      delay = Math.min(delay * 2, maxDelayMs);
     }
-    const wait = Math.min(delay, REPLACE_RETRY_BUDGET_MS - waited);
-    await new Promise((resolve) => setTimeout(resolve, wait));
-    waited += wait;
-    delay *= 2;
   }
 }
 
 /** Recognizes sharing errors even when a file reader wraps the OS error. */
-export function isWindowsFileSharingError(error: unknown): boolean {
-  if (process.platform !== "win32" || !(error instanceof Error)) return false;
-  const cause = error.cause instanceof Error ? error.cause : error;
-  return WINDOWS_SHARING_CODES.has((cause as NodeJS.ErrnoException).code ?? "");
+export function isWindowsFileSharingError(
+  error: unknown,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  if (platform !== "win32") return false;
+  let current: unknown = error;
+  for (let depth = 0; depth < 4 && current instanceof Error; depth += 1) {
+    const code = readErrnoCode(current);
+    if (code !== undefined && WINDOWS_SHARING_CODES.has(code)) return true;
+    current = current.cause;
+  }
+  return false;
 }
 
 /**

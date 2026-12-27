@@ -371,7 +371,7 @@ func TestClaudeModelSessionsReuseProcessStreamDeltasAndRotateOnSignatureChange(t
 		Executable:      program,
 		Version:         "2.1.335",
 		Model:           "claude-sonnet-4-6",
-		Environment:     map[string]string{fixtureEnvKey: "claude-model-session", claudeSessionFixtureRecordEnv: recordPath},
+		Environment:     withFakeGoRace(map[string]string{fixtureEnvKey: "claude-model-session", claudeSessionFixtureRecordEnv: recordPath}),
 		Dir:             workDir,
 		Root:            rootDir,
 		AuthFingerprint: "fp-1",
@@ -473,11 +473,11 @@ func TestClaudeModelSessionsLimitsBusyCancelAndIdleCleanup(t *testing.T) {
 		rt := ClaudeModelRuntime{
 			Executable: program,
 			Version:    "2.1.335",
-			Environment: map[string]string{
+			Environment: withFakeGoRace(map[string]string{
 				fixtureEnvKey:                 "claude-model-session",
 				claudeSessionFixtureModeEnv:   "heavy-input",
 				claudeSessionFixtureRecordEnv: recordPath,
-			},
+			}),
 			Dir:  workDir,
 			Root: rootDir,
 		}
@@ -503,10 +503,10 @@ func TestClaudeModelSessionsLimitsBusyCancelAndIdleCleanup(t *testing.T) {
 		rt := ClaudeModelRuntime{
 			Executable: program,
 			Version:    "2.1.335",
-			Environment: map[string]string{
+			Environment: withFakeGoRace(map[string]string{
 				fixtureEnvKey:               "claude-model-session",
 				claudeSessionFixtureModeEnv: "overflow",
-			},
+			}),
 			Dir:  workDir,
 			Root: rootDir,
 		}
@@ -529,10 +529,10 @@ func TestClaudeModelSessionsLimitsBusyCancelAndIdleCleanup(t *testing.T) {
 		rt := ClaudeModelRuntime{
 			Executable: program,
 			Version:    "2.1.335",
-			Environment: map[string]string{
+			Environment: withFakeGoRace(map[string]string{
 				fixtureEnvKey:               "claude-model-session",
 				claudeSessionFixtureGateEnv: gate,
-			},
+			}),
 			Dir:  workDir,
 			Root: rootDir,
 		}
@@ -586,10 +586,10 @@ func TestClaudeModelSessionsLimitsBusyCancelAndIdleCleanup(t *testing.T) {
 		rt := ClaudeModelRuntime{
 			Executable: program,
 			Version:    "2.1.335",
-			Environment: map[string]string{
+			Environment: withFakeGoRace(map[string]string{
 				fixtureEnvKey:               "claude-model-session",
 				claudeSessionFixtureModeEnv: "hang",
-			},
+			}),
 			Dir:  workDir,
 			Root: rootDir,
 		}
@@ -620,10 +620,10 @@ func TestClaudeModelSessionsLimitsBusyCancelAndIdleCleanup(t *testing.T) {
 		rt := ClaudeModelRuntime{
 			Executable: program,
 			Version:    "2.1.335",
-			Environment: map[string]string{
+			Environment: withFakeGoRace(map[string]string{
 				fixtureEnvKey:               "claude-model-session",
 				claudeSessionFixtureModeEnv: "oversized-second-turn",
-			},
+			}),
 			Dir:  workDir,
 			Root: rootDir,
 		}
@@ -650,10 +650,10 @@ func TestClaudeModelSessionsLimitsBusyCancelAndIdleCleanup(t *testing.T) {
 		rt := ClaudeModelRuntime{
 			Executable: program,
 			Version:    "2.1.335",
-			Environment: map[string]string{
+			Environment: withFakeGoRace(map[string]string{
 				fixtureEnvKey:               "claude-model-session",
 				claudeSessionFixtureModeEnv: "overflow-pipe-full",
-			},
+			}),
 			Dir:  workDir,
 			Root: rootDir,
 		}
@@ -684,10 +684,10 @@ func TestClaudeModelSessionsLimitsBusyCancelAndIdleCleanup(t *testing.T) {
 		rt := ClaudeModelRuntime{
 			Executable: program,
 			Version:    "2.1.335",
-			Environment: map[string]string{
+			Environment: withFakeGoRace(map[string]string{
 				fixtureEnvKey:                 "claude-model-session",
 				claudeSessionFixtureRecordEnv: recordPath,
-			},
+			}),
 			Dir:  workDir,
 			Root: rootDir,
 		}
@@ -734,9 +734,9 @@ func TestClaudeModelSessionsLimitsBusyCancelAndIdleCleanup(t *testing.T) {
 		rt := ClaudeModelRuntime{
 			Executable: program,
 			Version:    "2.1.335",
-			Environment: map[string]string{
+			Environment: withFakeGoRace(map[string]string{
 				fixtureEnvKey: "claude-model-session",
-			},
+			}),
 			Dir:  workDir,
 			Root: rootDir,
 		}
@@ -779,10 +779,10 @@ func TestClaudeModelSessionsLimitsBusyCancelAndIdleCleanup(t *testing.T) {
 		}
 		// Heavy input retires the session and reports SessionRetained=false.
 		heavyRT := rt
-		heavyRT.Environment = map[string]string{
+		heavyRT.Environment = withFakeGoRace(map[string]string{
 			fixtureEnvKey:               "claude-model-session",
 			claudeSessionFixtureModeEnv: "heavy-input",
-		}
+		})
 		heavyAns, err := sessions.Run(t.Context(), heavyRT, ClaudeModelCall{
 			Session:      "heavy-sess",
 			Instructions: "Rules.",
@@ -806,7 +806,7 @@ func TestClaudeModelSessionsLimitsBusyCancelAndIdleCleanup(t *testing.T) {
 		}
 		released := false
 		proc, err := startClaudeModelProcess(
-			profileInvocation(program, nil, map[string]string{fixtureEnvKey: "claude-model-session"}),
+			profileInvocation(program, nil, withFakeGoRace(map[string]string{fixtureEnvKey: "claude-model-session"})),
 			workDir,
 			nil,
 			nil,
@@ -834,10 +834,10 @@ func TestClaudeModelSessionsLimitsBusyCancelAndIdleCleanup(t *testing.T) {
 		rt := ClaudeModelRuntime{
 			Executable: program,
 			Version:    "2.1.335",
-			Environment: map[string]string{
+			Environment: withFakeGoRace(map[string]string{
 				fixtureEnvKey:               "claude-model-session",
 				claudeSessionFixtureModeEnv: "ignore-eof",
-			},
+			}),
 			Dir:  workDir,
 			Root: rootDir,
 		}
@@ -869,10 +869,10 @@ func TestClaudeModelSessionsLimitsBusyCancelAndIdleCleanup(t *testing.T) {
 		rt := ClaudeModelRuntime{
 			Executable: program,
 			Version:    "2.1.335",
-			Environment: map[string]string{
+			Environment: withFakeGoRace(map[string]string{
 				fixtureEnvKey:               "claude-model-session",
 				claudeSessionFixtureModeEnv: "ignore-eof",
-			},
+			}),
 			Dir:  workDir,
 			Root: rootDir,
 		}

@@ -12,9 +12,12 @@ import {
 } from "@linger/service-kit/executable-artifact";
 
 import type {
+  ArtifactExportFormat,
   ArtifactFileActionResult,
   ArtifactFileRequest,
   DownloadArtifactFileRequest,
+  ExportArtifactHtmlToPdfRequest,
+  SaveExportedArtifactRequest,
 } from "../shared/api.js";
 import {
   placeFileWithoutClobber,
@@ -30,10 +33,21 @@ export { isBlockedExecutableFile };
 
 const ARTIFACT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const MAX_ARTIFACT_FILE_BYTES = 512 * 1024 * 1024;
+const MAX_EXPORTED_ARTIFACT_BYTES = 50 * 1024 * 1024;
+const MAX_EXPORT_HTML_BYTES = 10 * 1024 * 1024;
+const MAX_TRACKED_EXPORTED_PATHS = 64;
 const MAX_PREVIEW_METADATA_BYTES = 1024 * 1024;
 const DEFAULT_FETCH_TIMEOUT_MS = 120_000;
 const MAX_ACCEPTED_RETRIES = 5;
 const COMPLETE_MARKER = ".complete.json";
+
+const ALLOWED_EXPORT_FORMATS = new Set<ArtifactExportFormat>([
+  "md",
+  "docx",
+  "pptx",
+  "pdf",
+  "png",
+]);
 
 function isHtmlFilename(filename: string): boolean {
   const ext = path.extname(filename).toLowerCase();
@@ -71,6 +85,13 @@ export interface ArtifactFilesHost {
   revealInFolder(
     request: ArtifactFileRequest,
   ): Promise<ArtifactFileActionResult>;
+  saveExportedFile?(
+    request: SaveExportedArtifactRequest,
+  ): Promise<ArtifactFileActionResult>;
+  exportHtmlToPdf?(
+    request: ExportArtifactHtmlToPdfRequest,
+  ): Promise<ArtifactFileActionResult>;
+  revealExportedFile?(savedPath: string): Promise<ArtifactFileActionResult>;
   dispose(): void;
 }
 
@@ -92,6 +113,7 @@ export interface ArtifactFilesOptions {
   ) => Promise<void>;
   readonly openWithXdg?: (filePath: string) => Promise<void>;
   readonly showItemInFolder: (targetPath: string) => void;
+  readonly renderHtmlToPdf?: (html: string) => Promise<Uint8Array>;
   readonly fetchTimeoutMs?: number;
 }
 
@@ -160,8 +182,10 @@ export class ArtifactFiles implements ArtifactFilesHost {
   ) => Promise<void>;
   readonly #openWithXdg?: (filePath: string) => Promise<void>;
   readonly #showItemInFolder: (targetPath: string) => void;
+  readonly #renderHtmlToPdf?: (html: string) => Promise<Uint8Array>;
   readonly #fetchTimeoutMs: number;
   readonly #downloadedPaths = new Map<string, string>();
+  readonly #exportedPaths = new Set<string>();
   readonly #inFlightOpen = new Map<string, Promise<ArtifactFileActionResult>>();
   readonly #inFlightDownload = new Map<
     string,
@@ -185,6 +209,7 @@ export class ArtifactFiles implements ArtifactFilesHost {
     this.#openFileWithXdg = options.openFileWithXdg;
     this.#openWithXdg = options.openWithXdg;
     this.#showItemInFolder = options.showItemInFolder;
+    this.#renderHtmlToPdf = options.renderHtmlToPdf;
     this.#fetchTimeoutMs = options.fetchTimeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS;
   }
 
@@ -1028,6 +1053,179 @@ export class ArtifactFiles implements ArtifactFilesHost {
         message: error instanceof Error ? error.message : String(error),
         path: cleanTarget,
       };
+    }
+  }
+
+  #rememberExportedPath(realPath: string): void {
+    this.#exportedPaths.delete(realPath);
+    this.#exportedPaths.add(realPath);
+    if (this.#exportedPaths.size > MAX_TRACKED_EXPORTED_PATHS) {
+      const oldest = this.#exportedPaths.values().next().value;
+      if (oldest) this.#exportedPaths.delete(oldest);
+    }
+  }
+
+  #normalizeExportFilename(
+    rawFilename: string,
+    format: ArtifactExportFormat,
+  ): string | null {
+    if (!ALLOWED_EXPORT_FORMATS.has(format)) {
+      return null;
+    }
+    const rawLeaf = path.posix.basename(rawFilename.replaceAll("\\", "/"));
+    const safe = sanitizeFolderSegment(rawLeaf);
+    if (!safe) return null;
+    const expectedExt = `.${format}`;
+    if (safe.toLowerCase().endsWith(expectedExt)) {
+      return safe;
+    }
+    const stem = safe.replace(/\.[^.]+$/u, "") || "artifact";
+    return `${stem}${expectedExt}`;
+  }
+
+  async saveExportedFile(
+    request: SaveExportedArtifactRequest,
+  ): Promise<ArtifactFileActionResult> {
+    if (this.#disposed) {
+      return { ok: false, code: "NOT_AVAILABLE" };
+    }
+    if (
+      !request ||
+      typeof request.filename !== "string" ||
+      !(request.bytes instanceof Uint8Array) ||
+      request.bytes.byteLength === 0
+    ) {
+      return { ok: false, code: "INVALID_REQUEST" };
+    }
+    if (request.bytes.byteLength > MAX_EXPORTED_ARTIFACT_BYTES) {
+      return { ok: false, code: "FILE_TOO_LARGE" };
+    }
+    const safeFilename = this.#normalizeExportFilename(
+      request.filename,
+      request.format,
+    );
+    if (!safeFilename) {
+      return { ok: false, code: "INVALID_REQUEST" };
+    }
+    let stagingPath: string | undefined;
+    try {
+      await fs.mkdir(this.#downloadsDir, { recursive: true });
+      const realDownloadsDir = await fs.realpath(this.#downloadsDir);
+      stagingPath = path.join(
+        realDownloadsDir,
+        `.linger-export-${crypto.randomUUID()}.tmp`,
+      );
+      await fs.writeFile(stagingPath, request.bytes, { mode: 0o644 });
+      if (this.#disposed) {
+        return { ok: false, code: "CANCELLED" };
+      }
+      const targetPath = await placeFileWithoutClobber(
+        stagingPath,
+        realDownloadsDir,
+        safeFilename,
+        this.#platform,
+      );
+      const realTarget = await isExistingRegularFile(
+        targetPath,
+        realDownloadsDir,
+        this.#platform,
+      );
+      if (!realTarget) {
+        return { ok: false, code: "DOWNLOAD_FAILED" };
+      }
+      const cleanPath = normalizePlatformPath(realTarget, this.#platform);
+      this.#rememberExportedPath(cleanPath);
+      this.#rememberExportedPath(realTarget);
+      return {
+        ok: true,
+        path: cleanPath,
+        sizeBytes: request.bytes.byteLength,
+      };
+    } catch (error) {
+      return {
+        ok: false,
+        code: "DOWNLOAD_FAILED",
+        message: error instanceof Error ? error.message : String(error),
+      };
+    } finally {
+      if (stagingPath) {
+        await fs.rm(stagingPath, { force: true }).catch(() => undefined);
+      }
+    }
+  }
+
+  async exportHtmlToPdf(
+    request: ExportArtifactHtmlToPdfRequest,
+  ): Promise<ArtifactFileActionResult> {
+    if (this.#disposed || !this.#renderHtmlToPdf) {
+      return { ok: false, code: "NOT_AVAILABLE" };
+    }
+    if (
+      !request ||
+      typeof request.filename !== "string" ||
+      typeof request.html !== "string" ||
+      !request.html.trim()
+    ) {
+      return { ok: false, code: "INVALID_REQUEST" };
+    }
+    if (Buffer.byteLength(request.html, "utf8") > MAX_EXPORT_HTML_BYTES) {
+      return { ok: false, code: "FILE_TOO_LARGE" };
+    }
+    try {
+      const pdfBytes = await this.#renderHtmlToPdf(request.html);
+      return await this.saveExportedFile({
+        bytes: pdfBytes,
+        filename: request.filename,
+        format: "pdf",
+      });
+    } catch (error) {
+      return {
+        ok: false,
+        code: "DOWNLOAD_FAILED",
+        message: error instanceof Error ? error.message : String(error),
+      };
+    }
+  }
+
+  async revealExportedFile(
+    savedPath: string,
+  ): Promise<ArtifactFileActionResult> {
+    if (this.#disposed) {
+      return { ok: false, code: "NOT_AVAILABLE" };
+    }
+    if (typeof savedPath !== "string" || !savedPath.trim()) {
+      return { ok: false, code: "INVALID_REQUEST" };
+    }
+    const normalized = normalizePlatformPath(
+      path.resolve(savedPath),
+      this.#platform,
+    );
+    if (
+      !this.#exportedPaths.has(savedPath) &&
+      !this.#exportedPaths.has(normalized)
+    ) {
+      return { ok: false, code: "INVALID_REQUEST" };
+    }
+    try {
+      const realDownloadsDir = await fs.realpath(this.#downloadsDir);
+      const verified = await isExistingRegularFile(
+        normalized,
+        realDownloadsDir,
+        this.#platform,
+      );
+      if (!verified) {
+        return { ok: false, code: "NOT_FOUND" };
+      }
+      const cleanVerified = normalizePlatformPath(verified, this.#platform);
+      if (
+        !this.#exportedPaths.has(verified) &&
+        !this.#exportedPaths.has(cleanVerified)
+      ) {
+        return { ok: false, code: "INVALID_REQUEST" };
+      }
+      return this.#revealFile(verified, false);
+    } catch {
+      return { ok: false, code: "NOT_FOUND" };
     }
   }
 }
