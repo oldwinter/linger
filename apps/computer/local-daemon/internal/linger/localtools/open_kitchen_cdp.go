@@ -647,10 +647,12 @@ func setOpenKitchenCookiesViaCDP(ctx context.Context, browserEndpoint string, co
 			"name":     c.Name,
 			"value":    c.Value,
 			"url":      cookieSetURL(c),
-			"domain":   c.Domain,
 			"path":     c.Path,
 			"secure":   c.Secure,
 			"httpOnly": c.HTTPOnly,
+		}
+		if !c.HostOnly {
+			entry["domain"] = c.Domain
 		}
 		if c.SameSite != "" {
 			entry["sameSite"] = c.SameSite

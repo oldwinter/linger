@@ -91,8 +91,10 @@ import {
   DEFAULT_BROWSER_ENV_ID,
   PREVIEW_PARTITION,
   clearSiteInPreviewSession,
+  importManualCookiesToSession,
   isValidBrowserEnvColor,
   normalizeBrowserEnvId,
+  normalizeManageableDomain,
   parseManualCookiesForDomain,
   previewPartitionForEnv,
 } from "./browser-environments-lingerx.js";
@@ -753,6 +755,436 @@ describe("browser-environments-lingerx", () => {
     expect(clearedOrigins).toContain("https://auth.github.com");
     expect(clearedOrigins).toContain("https://app.github.com:8443");
     expect(clearedOrigins).not.toContain("https://unrelated.example.com");
+  });
+
+  it("rejects ICANN and private public suffixes in TS with exact Go daemon parity", () => {
+    // Exact PoC: co.uk supercookie paste must be rejected fail-closed.
+    const coUkPaste = parseManualCookiesForDomain(
+      "co.uk",
+      JSON.stringify([
+        { name: "sid", value: "1", domain: ".co.uk", path: "/", secure: true },
+        {
+          name: "bank",
+          value: "2",
+          domain: "bank.co.uk",
+          path: "/",
+          secure: true,
+        },
+      ]),
+    );
+    expect(coUkPaste.ok).toBe(false);
+    expect(coUkPaste.errorCode).toBe("INVALID_DOMAIN");
+    expect(coUkPaste.cookies).toEqual([]);
+
+    for (const suffix of [
+      "co.uk",
+      ".co.uk",
+      "CO.UK",
+      "com.cn",
+      "org.uk",
+      "edu.cn",
+      "foo.sch.uk",
+      "foo.ck",
+      "xn--55qx5d.cn",
+      "xn--fiqs8s",
+      "github.io",
+      "s3.amazonaws.com",
+      "appspot.com",
+      "vercel.app",
+      "pages.dev",
+      "github.com.",
+      "..github.com",
+      "localhost",
+      "127.0.0.1",
+      "[::1]",
+      "github.com\r\n",
+    ]) {
+      expect(normalizeManageableDomain(suffix)).toBeUndefined();
+      const res = parseManualCookiesForDomain(suffix, "sid=1");
+      expect(res.ok).toBe(false);
+      expect(res.errorCode).toBe("INVALID_DOMAIN");
+    }
+
+    for (const validDomain of [
+      "example.co.uk",
+      "foo.github.io",
+      "mybucket.s3.amazonaws.com",
+      "www.ck",
+      "foo.xn--55qx5d.cn",
+    ]) {
+      expect(normalizeManageableDomain(validDomain)).toBe(validDomain);
+      const res = parseManualCookiesForDomain(validDomain, "sid=1");
+      expect(res.ok).toBe(true);
+      expect(res.domain).toBe(validDomain);
+    }
+
+    // Subdomain cookie targeting a private public suffix under a valid parent domain is blocked.
+    const s3Super = parseManualCookiesForDomain(
+      "amazonaws.com",
+      JSON.stringify([
+        {
+          name: "super",
+          value: "1",
+          domain: ".s3.amazonaws.com",
+          path: "/",
+          secure: true,
+        },
+      ]),
+    );
+    expect(s3Super.ok).toBe(false);
+    expect(s3Super.errorCode).toBe("COOKIE_DOMAIN_MISMATCH");
+  });
+
+  it("enforces RFC 6265bis __Host- and __Secure- prefix rules and omits domain for host-only Electron cookies", async () => {
+    // Exact PoC: prefix-violating __Host- and __Secure- cookies must be rejected.
+    const poc = parseManualCookiesForDomain(
+      "app.example.com",
+      JSON.stringify([
+        {
+          name: "__Host-sid",
+          value: "x",
+          domain: ".app.example.com",
+          path: "/admin",
+          secure: false,
+        },
+        {
+          name: "__Secure-tok",
+          value: "y",
+          domain: "app.example.com",
+          path: "/",
+          secure: false,
+        },
+      ]),
+    );
+    expect(poc.ok).toBe(false);
+    expect(poc.errorCode).toBe("INVALID_COOKIE_PREFIX");
+    expect(poc.cookies).toEqual([]);
+
+    const invalidPayloads = [
+      JSON.stringify([
+        {
+          name: "__Host-sid",
+          value: "1",
+          domain: "app.example.com",
+          path: "/",
+          secure: false,
+        },
+      ]),
+      JSON.stringify([
+        {
+          name: "__host-sid",
+          value: "1",
+          domain: "app.example.com",
+          path: "/admin",
+          secure: true,
+        },
+      ]),
+      JSON.stringify([
+        {
+          name: "__HOST-sid",
+          value: "1",
+          domain: "app.example.com",
+          secure: true,
+        },
+      ]),
+      JSON.stringify([
+        {
+          name: "__Host-sid",
+          value: "1",
+          domain: "app.example.com",
+          path: "admin",
+          secure: true,
+        },
+      ]),
+      JSON.stringify([
+        {
+          name: "__Host-sid",
+          value: "1",
+          domain: ".app.example.com",
+          path: "/",
+          secure: true,
+          hostOnly: true,
+        },
+      ]),
+      JSON.stringify([
+        {
+          name: "__Host-sid",
+          value: "1",
+          domain: "app.example.com",
+          path: "/",
+          secure: true,
+          hostOnly: false,
+        },
+      ]),
+      JSON.stringify([
+        {
+          name: "__SECURE-tok",
+          value: "1",
+          domain: "app.example.com",
+          path: "/",
+          secure: false,
+        },
+      ]),
+      JSON.stringify([
+        {
+          name: "ok",
+          value: "1",
+          domain: "app.example.com",
+          path: "/",
+          secure: true,
+        },
+        {
+          name: "__Host-bad",
+          value: "2",
+          domain: ".app.example.com",
+          path: "/",
+          secure: true,
+        },
+      ]),
+      "Set-Cookie: __Host-sid=abc; Domain=app.example.com; Path=/; Secure; HttpOnly",
+      "Set-Cookie: __Host-sid=abc; Secure; HttpOnly",
+      "Set-Cookie: __Host-sid=abc; Path=/; HttpOnly",
+      "Set-Cookie: __Secure-tok=abc; Path=/; HttpOnly",
+      "# Netscape HTTP Cookie File\napp.example.com\tTRUE\t/\tTRUE\t1893456000\t__Host-sid\tabc\n",
+    ];
+    for (const payload of invalidPayloads) {
+      const res = parseManualCookiesForDomain("app.example.com", payload);
+      expect(res.ok).toBe(false);
+      expect(res.errorCode).toBe("INVALID_COOKIE_PREFIX");
+      expect(res.cookies).toEqual([]);
+    }
+
+    // Valid __Host- and __Secure- cookies write https:// URLs and omit domain on host-only cookies.
+    const validJson = JSON.stringify([
+      {
+        name: "__Host-sid",
+        value: "v1",
+        domain: "app.example.com",
+        hostOnly: true,
+        path: "/",
+        secure: true,
+        httpOnly: true,
+      },
+      {
+        name: "__Secure-tok",
+        value: "v2",
+        domain: ".app.example.com",
+        path: "/admin",
+        secure: true,
+        httpOnly: true,
+      },
+    ]);
+    const ses = ensurePreviewSessionForEnv("prefix-test");
+    const mockSes = createdPartitions.get(
+      "persist:linger-preview-env-prefix-test",
+    )!;
+    const written = await importManualCookiesToSession(
+      ses,
+      "app.example.com",
+      validJson,
+    );
+    expect(written).toBe(2);
+    expect(mockSes.cookies.set).toHaveBeenCalledTimes(2);
+    const firstDetails = mockSes.cookies.set.mock.calls[0]?.[0] as Record<
+      string,
+      unknown
+    >;
+    const secondDetails = mockSes.cookies.set.mock.calls[1]?.[0] as Record<
+      string,
+      unknown
+    >;
+    expect(firstDetails.url).toBe("https://app.example.com/");
+    expect(firstDetails.domain).toBeUndefined();
+    expect(firstDetails.secure).toBe(true);
+    expect(firstDetails.httpOnly).toBe(true);
+    expect(secondDetails.url).toBe("https://app.example.com/admin");
+    expect(secondDetails.domain).toBe(".app.example.com");
+    expect(secondDetails.secure).toBe(true);
+
+    // Valid Netscape host-only (FALSE) __Host- cookie succeeds.
+    const nsValid = parseManualCookiesForDomain(
+      "app.example.com",
+      "# Netscape HTTP Cookie File\napp.example.com\tFALSE\t/\tTRUE\t1893456000\t__Host-sid\tabc\n",
+    );
+    expect(nsValid.ok).toBe(true);
+    expect(nsValid.cookies[0]?.hostOnly).toBe(true);
+  });
+
+  it("parses Set-Cookie attributes faithfully, blocks cross-domain Domain=evil.com, and preserves HttpOnly", () => {
+    // Exact PoC and smuggling variants must fail-closed with COOKIE_DOMAIN_MISMATCH.
+    for (const payload of [
+      "session=secret123; Domain=evil.com; Path=/; Secure; HttpOnly",
+      "Set-Cookie: session=secret123; Domain=evil.com; Path=/; Secure; HttpOnly",
+      "Cookie: session=secret123; Domain=evil.com; Path=/; Secure; HttpOnly",
+      "session=secret123; Domain=evil.com; Domain=github.com; Path=/; Secure; HttpOnly",
+      "session=secret123; Domain=github.com; Domain=evil.com; Path=/; Secure; HttpOnly",
+      "Set-Cookie: ok=1; Path=/; Secure; HttpOnly\nSet-Cookie: bad=2; Domain=evil.com; Path=/; Secure",
+    ]) {
+      const res = parseManualCookiesForDomain("github.com", payload);
+      expect(res.ok).toBe(false);
+      expect(res.errorCode).toBe("COOKIE_DOMAIN_MISMATCH");
+      expect(res.rejectedDomains).toContain("evil.com");
+      expect(res.cookies).toEqual([]);
+    }
+
+    const emptyDomain = parseManualCookiesForDomain(
+      "github.com",
+      "session=secret123; Domain=; Path=/; Secure; HttpOnly",
+    );
+    expect(emptyDomain.ok).toBe(false);
+    expect(emptyDomain.errorCode).toBe("COOKIE_DOMAIN_MISMATCH");
+    expect(emptyDomain.rejectedDomains).toEqual(["(invalid)"]);
+
+    // Preserves HttpOnly=true, Secure=false when omitted, Path, SameSite, and Expires.
+    const preserved = parseManualCookiesForDomain(
+      "github.com",
+      "session=secret123; Path=/app; HttpOnly; SameSite=Strict; Expires=Wed, 21 Oct 2037 07:28:00 GMT",
+    );
+    expect(preserved.ok).toBe(true);
+    expect(preserved.cookies).toEqual([
+      {
+        name: "session",
+        value: "secret123",
+        domain: "github.com",
+        hostOnly: true,
+        path: "/app",
+        secure: false,
+        httpOnly: true,
+        sameSite: "strict",
+        expirationDate: 2139722880,
+      },
+    ]);
+
+    // Matching Domain, value containing '=', Secure, HttpOnly, and Max-Age precedence over Expires.
+    const withDomain = parseManualCookiesForDomain(
+      "github.com",
+      "Set-Cookie: tok=abc==; Domain=.github.com; Path=/v2; Secure; HttpOnly; SameSite=Lax; Max-Age=3600; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+    );
+    expect(withDomain.ok).toBe(true);
+    expect(withDomain.cookies[0]?.value).toBe("abc==");
+    expect(withDomain.cookies[0]?.domain).toBe(".github.com");
+    expect(withDomain.cookies[0]?.hostOnly).toBe(false);
+    expect(withDomain.cookies[0]?.secure).toBe(true);
+    expect(withDomain.cookies[0]?.httpOnly).toBe(true);
+    expect(withDomain.cookies[0]?.sameSite).toBe("lax");
+    expect(withDomain.cookies[0]?.expirationDate).toBeGreaterThan(
+      Math.floor(Date.now() / 1000),
+    );
+  });
+
+  it("checks domain consistency before dropping malformed or control-character cookies", () => {
+    // Exact PoC: malformed CRLF cookie carrying evil.com must reject the batch.
+    const cases: ReadonlyArray<{
+      readonly payload: string;
+      readonly expectedRejected: string;
+    }> = [
+      {
+        payload: JSON.stringify([
+          { name: "ok", value: "1", domain: "github.com" },
+          { name: "bad\r\ninject", value: "2", domain: "evil.com" },
+        ]),
+        expectedRejected: "evil.com",
+      },
+      {
+        payload: JSON.stringify([
+          { name: "ok", value: "1", domain: "github.com" },
+          { name: "", value: "2", domain: "evil.com" },
+        ]),
+        expectedRejected: "evil.com",
+      },
+      {
+        payload: JSON.stringify([
+          { name: "ok", value: "1", domain: "github.com" },
+          { name: "x", value: "a\u0000b", domain: "evil.com" },
+        ]),
+        expectedRejected: "evil.com",
+      },
+      {
+        payload: JSON.stringify([
+          { name: "ok", value: "1", domain: "github.com" },
+          { name: "x", value: "1", domain: "evil.com", path: "/a\r\nb" },
+        ]),
+        expectedRejected: "evil.com",
+      },
+      {
+        payload:
+          "# Netscape HTTP Cookie File\n.github.com\tTRUE\t/\tTRUE\t1893456000\tok\t1\n.evil.com\tTRUE\t/\tTRUE\t1893456000\tbad;name\t2\n",
+        expectedRejected: "evil.com",
+      },
+      {
+        payload: "Set-Cookie: ; Domain=evil.com; Path=/; Secure",
+        expectedRejected: "evil.com",
+      },
+      {
+        payload: JSON.stringify([
+          { name: "ok", value: "1", domain: "github.com\r\n" },
+        ]),
+        expectedRejected: "(invalid)",
+      },
+    ];
+    for (const tc of cases) {
+      const res = parseManualCookiesForDomain("github.com", tc.payload);
+      expect(res.ok).toBe(false);
+      expect(res.errorCode).toBe("COOKIE_DOMAIN_MISMATCH");
+      expect(res.rejectedDomains).toContain(tc.expectedRejected);
+      expect(res.cookies).toEqual([]);
+    }
+
+    // Trailing CRLF on a cookie name must not be silently stripped by trim().
+    const crlfName = parseManualCookiesForDomain(
+      "github.com",
+      JSON.stringify([{ name: "ok\r\n", value: "1", domain: "github.com" }]),
+    );
+    expect(crlfName.ok).toBe(false);
+    expect(crlfName.cookies).toEqual([]);
+  });
+
+  it("rolls back already-written cookies when a mid-batch Electron session write fails", async () => {
+    const ses = ensurePreviewSessionForEnv("rollback-test");
+    const mockSes = createdPartitions.get(
+      "persist:linger-preview-env-rollback-test",
+    )!;
+    // Seed one pre-existing cookie ("first") so rollback must restore it,
+    // while removing a newly inserted cookie ("second") when "third" fails.
+    mockSes.cookies.get.mockResolvedValueOnce([
+      {
+        name: "first",
+        value: "old-value",
+        domain: "github.com",
+        hostOnly: true,
+        path: "/",
+        secure: true,
+        httpOnly: true,
+      },
+    ]);
+    mockSes.cookies.set
+      .mockResolvedValueOnce(undefined) // first overwrite succeeds
+      .mockResolvedValueOnce(undefined) // second insert succeeds
+      .mockRejectedValueOnce(new Error("cookie db busy")) // third fails
+      .mockResolvedValueOnce(undefined); // rollback restores first
+
+    await expect(
+      importManualCookiesToSession(
+        ses,
+        "github.com",
+        "first=new-value; second=ghost; third=boom",
+      ),
+    ).rejects.toThrow("cookie db busy");
+
+    expect(mockSes.cookies.remove).toHaveBeenCalledTimes(1);
+    expect(mockSes.cookies.remove).toHaveBeenCalledWith(
+      "https://github.com/",
+      "second",
+    );
+    // Fourth cookies.set call restores prior "first" cookie verbatim.
+    expect(mockSes.cookies.set).toHaveBeenCalledTimes(4);
+    expect(mockSes.cookies.set.mock.calls[3]?.[0]).toMatchObject({
+      url: "https://github.com/",
+      name: "first",
+      value: "old-value",
+      secure: true,
+      httpOnly: true,
+    });
   });
 
   it("never touches safeStorage, /usr/bin/security, global --use-mock-keychain, or external browser paths", () => {

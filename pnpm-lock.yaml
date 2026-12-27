@@ -190,6 +190,9 @@ importers:
       proxy-chain:
         specifier: 3.0.4
         version: 3.0.4(patch_hash=4fce2a4b0da62e2176f030a2256340dda95905d66201978a00d951d25598088b)(supports-color@10.2.2)
+      tldts:
+        specifier: 7.4.4
+        version: 7.4.4
       yazl:
         specifier: 3.3.1
         version: 3.3.1

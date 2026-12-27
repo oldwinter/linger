@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -105,6 +106,7 @@ type parsedBrowserCookie struct {
 	Name     string  `json:"name"`
 	Value    string  `json:"value"`
 	Domain   string  `json:"domain"`
+	HostOnly bool    `json:"host_only,omitempty"`
 	Path     string  `json:"path"`
 	Secure   bool    `json:"secure"`
 	HTTPOnly bool    `json:"http_only"`
@@ -386,6 +388,16 @@ func (m *Manager) isBrowserEnvActive(rawEnvID string) bool {
 	return false
 }
 
+func (m *Manager) visibleCustomBrowserEnvironmentsLocked(rawCustom []BrowserEnvironment) []BrowserEnvironment {
+	custom := make([]BrowserEnvironment, 0, len(rawCustom))
+	for _, env := range rawCustom {
+		if !m.isBrowserEnvDeletingLocked(env.ID) {
+			custom = append(custom, env)
+		}
+	}
+	return custom
+}
+
 // ListBrowserEnvironments returns the built-in default environment followed by
 // all persisted custom color-tagged browser environments (excluding any
 // environment currently undergoing deletion).
@@ -394,13 +406,7 @@ func (m *Manager) ListBrowserEnvironments() BrowserEnvironmentsSnapshot {
 		return buildBrowserEnvironmentsSnapshot(nil)
 	}
 	m.browserEnvMu.Lock()
-	rawCustom := m.loadCustomBrowserEnvironmentsLocked()
-	custom := make([]BrowserEnvironment, 0, len(rawCustom))
-	for _, env := range rawCustom {
-		if !m.isBrowserEnvDeletingLocked(env.ID) {
-			custom = append(custom, env)
-		}
-	}
+	custom := m.visibleCustomBrowserEnvironmentsLocked(m.loadCustomBrowserEnvironmentsLocked())
 	m.browserEnvMu.Unlock()
 	return buildBrowserEnvironmentsSnapshot(custom)
 }
@@ -513,6 +519,11 @@ func (m *Manager) CreateBrowserEnvironment(rawName, rawColor string) (BrowserEnv
 		)
 	}
 	existingIDs := map[string]bool{DefaultBrowserEnvironmentID: true}
+	for id, deleting := range m.deletingBrowserEnvs {
+		if deleting {
+			existingIDs[id] = true
+		}
+	}
 	for _, env := range custom {
 		existingIDs[env.ID] = true
 		if strings.EqualFold(env.Name, name) {
@@ -536,7 +547,7 @@ func (m *Manager) CreateBrowserEnvironment(rawName, rawColor string) (BrowserEnv
 	if err := m.saveCustomBrowserEnvironmentsLocked(custom); err != nil {
 		return BrowserEnvironment{}, BrowserEnvironmentsSnapshot{}, err
 	}
-	return created, buildBrowserEnvironmentsSnapshot(custom), nil
+	return created, buildBrowserEnvironmentsSnapshot(m.visibleCustomBrowserEnvironmentsLocked(custom)), nil
 }
 
 // UpdateBrowserEnvironment renames or recolors an existing custom browser
@@ -558,8 +569,19 @@ func (m *Manager) UpdateBrowserEnvironment(rawID, rawName, rawColor string) (Bro
 		return BrowserEnvironment{}, BrowserEnvironmentsSnapshot{}, err
 	}
 
+	envLock := m.browserEnvLifecycleLock(id)
+	envLock.RLock()
+	defer envLock.RUnlock()
+
 	m.browserEnvMu.Lock()
 	defer m.browserEnvMu.Unlock()
+	if m.isBrowserEnvDeletingLocked(id) {
+		return BrowserEnvironment{}, BrowserEnvironmentsSnapshot{}, codedErrorf(
+			"BROWSER_ENV_NOT_FOUND",
+			"browser environment %q not found",
+			id,
+		)
+	}
 	custom := m.loadCustomBrowserEnvironmentsLocked()
 	targetIdx := -1
 	for i, env := range custom {
@@ -588,7 +610,7 @@ func (m *Manager) UpdateBrowserEnvironment(rawID, rawName, rawColor string) (Bro
 	if err := m.saveCustomBrowserEnvironmentsLocked(custom); err != nil {
 		return BrowserEnvironment{}, BrowserEnvironmentsSnapshot{}, err
 	}
-	return custom[targetIdx], buildBrowserEnvironmentsSnapshot(custom), nil
+	return custom[targetIdx], buildBrowserEnvironmentsSnapshot(m.visibleCustomBrowserEnvironmentsLocked(custom)), nil
 }
 
 // DeleteBrowserEnvironment permanently removes a custom browser environment:
@@ -662,7 +684,7 @@ func (m *Manager) DeleteBrowserEnvironment(ctx context.Context, rawID string) (B
 	if err := m.saveCustomBrowserEnvironmentsLocked(filtered); err != nil {
 		return BrowserEnvironmentsSnapshot{}, err
 	}
-	return buildBrowserEnvironmentsSnapshot(filtered), nil
+	return buildBrowserEnvironmentsSnapshot(m.visibleCustomBrowserEnvironmentsLocked(filtered)), nil
 }
 
 func (m *Manager) loadBrowserEnvCookieJarLocked(envID string) persistedBrowserEnvCookieJar {
@@ -730,6 +752,9 @@ func (m *Manager) deleteImportedCookiesDomain(envID, domain string) error {
 	}
 	m.browserEnvMu.Lock()
 	defer m.browserEnvMu.Unlock()
+	if envID != DefaultBrowserEnvironmentID && m.isBrowserEnvDeletingLocked(envID) {
+		return codedErrorf("BROWSER_ENV_NOT_FOUND", "browser environment %q not found", envID)
+	}
 	jar := m.loadBrowserEnvCookieJarLocked(envID)
 	changed := false
 	for key := range jar.Domains {
@@ -776,7 +801,18 @@ func (m *Manager) applyImportedCookiesToBrowser(ctx context.Context, envID, brow
 	}
 	var all []parsedBrowserCookie
 	for _, cookies := range jar.Domains {
-		all = append(all, cookies...)
+		for _, c := range cookies {
+			// Legacy on-disk jars created before HostOnly tracking omitted
+			// host_only; preserve valid __Host- cookies without leading dots
+			// as host-only while dropping any prefix-violating records.
+			if hasHostCookiePrefix(c.Name) && !strings.HasPrefix(strings.TrimSpace(c.Domain), ".") {
+				c.HostOnly = true
+			}
+			if !isValidCookiePrefixSemantics(c.Name, c.Domain, c.Path, c.Secure, c.HostOnly) {
+				continue
+			}
+			all = append(all, c)
+		}
 	}
 	if len(all) == 0 {
 		return nil
@@ -807,7 +843,46 @@ func normalizeCookieSameSite(raw string) string {
 	}
 }
 
+func isRegistrableOrSubdomain(host string) bool {
+	if !isValidRFC1123Domain(host) {
+		return false
+	}
+	_, err := publicsuffix.EffectiveTLDPlusOne(host)
+	return err == nil
+}
+
+func hasHostCookiePrefix(name string) bool {
+	return strings.HasPrefix(strings.ToLower(name), "__host-")
+}
+
+func hasSecureCookiePrefix(name string) bool {
+	return strings.HasPrefix(strings.ToLower(name), "__secure-")
+}
+
+func hasSecureRequiredCookiePrefix(name string) bool {
+	return hasHostCookiePrefix(name) || hasSecureCookiePrefix(name)
+}
+
+func isValidCookiePrefixSemantics(name, cookieDomain, rawPath string, secure, hostOnly bool) bool {
+	if hasSecureCookiePrefix(name) {
+		return secure
+	}
+	if hasHostCookiePrefix(name) {
+		if !secure || !hostOnly {
+			return false
+		}
+		if strings.HasPrefix(strings.TrimSpace(cookieDomain), ".") {
+			return false
+		}
+		return rawPath == "/"
+	}
+	return true
+}
+
 func sanitizeRejectedCookieDomainLabel(raw string) string {
+	if hasCookieControlChars(raw) {
+		return "(invalid)"
+	}
 	trimmed := strings.ToLower(strings.TrimSpace(raw))
 	if trimmed == "" || strings.Contains(trimmed, "*") || strings.Contains(trimmed, "://") || strings.ContainsAny(trimmed, "/ \t\r\n") {
 		return "(invalid)"
@@ -848,6 +923,9 @@ func boundedRejectedDomainsList(rejectedSet map[string]bool) []string {
 }
 
 func validateSingleDomainCookieHost(rawHost, targetDomain string) (string, bool) {
+	if hasCookieControlChars(rawHost) {
+		return "(invalid)", false
+	}
 	trimmed := strings.ToLower(strings.TrimSpace(rawHost))
 	if trimmed == "" {
 		return targetDomain, true
@@ -859,6 +937,9 @@ func validateSingleDomainCookieHost(rawHost, targetDomain string) (string, bool)
 	if !isValidRFC1123Domain(stripped) {
 		return "(invalid)", false
 	}
+	if !isRegistrableOrSubdomain(stripped) {
+		return stripped, false
+	}
 	if !hostMatchesManagedDomain(stripped, targetDomain) {
 		return stripped, false
 	}
@@ -866,33 +947,291 @@ func validateSingleDomainCookieHost(rawHost, targetDomain string) (string, bool)
 }
 
 type rawCookieEditorEntry struct {
-	Name           string  `json:"name"`
-	Value          string  `json:"value"`
-	Domain         string  `json:"domain"`
-	Path           string  `json:"path"`
-	Secure         bool    `json:"secure"`
-	HTTPOnly       bool    `json:"httpOnly"`
-	SameSite       string  `json:"sameSite"`
-	ExpirationDate float64 `json:"expirationDate"`
-	Expires        float64 `json:"expires"`
+	Name                string   `json:"name"`
+	Value               string   `json:"value"`
+	Domain              string   `json:"domain"`
+	HostOnly            *bool    `json:"hostOnly,omitempty"`
+	Path                string   `json:"path"`
+	Secure              bool     `json:"secure"`
+	HTTPOnly            bool     `json:"httpOnly"`
+	SameSite            string   `json:"sameSite"`
+	ExpirationDate      float64  `json:"expirationDate"`
+	Expires             float64  `json:"expires"`
+	ExtraDomains        []string `json:"-"`
+	DomainExplicitEmpty bool     `json:"-"`
+	FromSetCookie       bool     `json:"-"`
+	HasPathAttr         bool     `json:"-"`
 }
 
 func normalizeManualCookieTargetDomain(raw string) (string, error) {
-	trimmed := strings.ToLower(strings.TrimSpace(raw))
-	trimmed = strings.TrimPrefix(trimmed, ".")
-	if !isValidRFC1123Domain(trimmed) {
+	if hasCookieControlChars(raw) {
 		return "", errors.New("invalid site domain")
 	}
-	if _, err := publicsuffix.EffectiveTLDPlusOne(trimmed); err != nil {
+	trimmed := strings.ToLower(strings.TrimSpace(raw))
+	trimmed = strings.TrimPrefix(trimmed, ".")
+	if !isRegistrableOrSubdomain(trimmed) {
 		return "", errors.New("invalid site domain")
 	}
 	return trimmed, nil
 }
 
+func isSetCookieAttrSegment(segment string) bool {
+	part := strings.TrimSpace(segment)
+	if part == "" {
+		return false
+	}
+	eqIdx := strings.IndexByte(part, '=')
+	if eqIdx < 0 {
+		switch strings.ToLower(part) {
+		case "secure", "httponly", "partitioned":
+			return true
+		default:
+			return false
+		}
+	}
+	attrName := strings.ToLower(strings.TrimSpace(part[:eqIdx]))
+	switch attrName {
+	case "path", "domain", "expires", "max-age", "samesite", "priority", "secure", "httponly", "partitioned":
+		return true
+	default:
+		return false
+	}
+}
+
+func parseSetCookieDate(raw string) (float64, bool) {
+	val := strings.TrimSpace(raw)
+	if val == "" {
+		return 0, false
+	}
+	if t, err := http.ParseTime(val); err == nil {
+		if unix := t.Unix(); unix > 0 {
+			return float64(unix), true
+		}
+		return 0, true
+	}
+	for _, layout := range []string{
+		"Mon, 02-Jan-2006 15:04:05 MST",
+		"Mon, 02-Jan-2006 15:04:05 GMT",
+		"Monday, 02-Jan-2006 15:04:05 MST",
+		"Monday, 02-Jan-2006 15:04:05 GMT",
+		"02-Jan-2006 15:04:05 MST",
+		"02-Jan-2006 15:04:05 GMT",
+		time.RFC1123,
+		time.RFC1123Z,
+		time.RFC850,
+	} {
+		if t, err := time.Parse(layout, val); err == nil {
+			if unix := t.Unix(); unix > 0 {
+				return float64(unix), true
+			}
+			return 0, true
+		}
+	}
+	return 0, false
+}
+
+func parseSetCookieBoolAttr(hasEq bool, rawVal string) bool {
+	if !hasEq {
+		return true
+	}
+	v := strings.TrimSpace(rawVal)
+	if v == "" || strings.EqualFold(v, "true") {
+		return true
+	}
+	if strings.EqualFold(v, "false") {
+		return false
+	}
+	return true
+}
+
+func parseSetCookieLine(line, targetDomain string, nowUnix int64) (rawCookieEditorEntry, bool) {
+	segments := strings.Split(line, ";")
+	if len(segments) == 0 {
+		return rawCookieEditorEntry{}, false
+	}
+	pairRaw := segments[0]
+	var name, val string
+	if rawEq := strings.IndexByte(pairRaw, '='); rawEq > 0 {
+		name = strings.Trim(pairRaw[:rawEq], " ")
+		val = strings.Trim(pairRaw[rawEq+1:], " ")
+	}
+
+	var (
+		hasDomainAttr       bool
+		domainExplicitEmpty bool
+		cookieDomain        string
+		extraDomains        []string
+		hasPathAttr         bool
+		cookiePath          string
+		secure              bool
+		httpOnly            bool
+		sameSite            string
+		hasMaxAge           bool
+		maxAgeExpires       float64
+		expiresVal          float64
+	)
+
+	for _, seg := range segments[1:] {
+		part := strings.Trim(seg, " ")
+		if part == "" {
+			continue
+		}
+		eqIdx := strings.IndexByte(part, '=')
+		var attrName, attrVal string
+		hasEq := eqIdx >= 0
+		if hasEq {
+			attrName = strings.ToLower(strings.Trim(part[:eqIdx], " "))
+			attrVal = strings.Trim(part[eqIdx+1:], " ")
+		} else {
+			attrName = strings.ToLower(part)
+		}
+		switch attrName {
+		case "domain":
+			if hasDomainAttr {
+				if cookieDomain == "" {
+					domainExplicitEmpty = true
+				} else {
+					extraDomains = append(extraDomains, cookieDomain)
+				}
+			}
+			hasDomainAttr = true
+			if !hasEq || strings.TrimSpace(attrVal) == "" {
+				domainExplicitEmpty = true
+				cookieDomain = ""
+			} else {
+				cookieDomain = attrVal
+			}
+		case "path":
+			hasPathAttr = true
+			if hasEq {
+				cookiePath = attrVal
+			} else {
+				cookiePath = ""
+			}
+		case "secure":
+			secure = parseSetCookieBoolAttr(hasEq, attrVal)
+		case "httponly":
+			httpOnly = parseSetCookieBoolAttr(hasEq, attrVal)
+		case "samesite":
+			if hasEq {
+				sameSite = attrVal
+			}
+		case "max-age":
+			if hasEq {
+				if secs, err := strconv.ParseInt(strings.TrimSpace(attrVal), 10, 64); err == nil {
+					hasMaxAge = true
+					if secs > 0 {
+						maxAgeExpires = float64(nowUnix) + float64(secs)
+					} else {
+						maxAgeExpires = 0
+					}
+				}
+			}
+		case "expires":
+			if hasEq {
+				if exp, ok := parseSetCookieDate(attrVal); ok {
+					expiresVal = exp
+				}
+			}
+		}
+	}
+
+	if name == "" && !hasDomainAttr {
+		return rawCookieEditorEntry{}, false
+	}
+	if !hasDomainAttr {
+		cookieDomain = targetDomain
+	}
+	hostOnly := !hasDomainAttr
+	finalExpires := expiresVal
+	if hasMaxAge {
+		finalExpires = maxAgeExpires
+	}
+	return rawCookieEditorEntry{
+		Name:                name,
+		Value:               val,
+		Domain:              cookieDomain,
+		HostOnly:            &hostOnly,
+		Path:                cookiePath,
+		Secure:              secure,
+		HTTPOnly:            httpOnly,
+		SameSite:            sameSite,
+		ExpirationDate:      finalExpires,
+		ExtraDomains:        extraDomains,
+		DomainExplicitEmpty: domainExplicitEmpty,
+		FromSetCookie:       true,
+		HasPathAttr:         hasPathAttr,
+	}, true
+}
+
+func parseHeaderCookiesForDomain(rawText, targetDomain string, nowUnix int64) []rawCookieEditorEntry {
+	var items []rawCookieEditorEntry
+	for _, rawLine := range strings.Split(rawText, "\n") {
+		line := strings.TrimSuffix(rawLine, "\r")
+		trimmedLine := strings.Trim(line, " ")
+		if trimmedLine == "" {
+			continue
+		}
+		explicitSetCookie := false
+		if len(trimmedLine) >= 11 && strings.EqualFold(trimmedLine[:11], "set-cookie:") {
+			explicitSetCookie = true
+			trimmedLine = strings.Trim(trimmedLine[11:], " ")
+		} else if len(trimmedLine) >= 7 && strings.EqualFold(trimmedLine[:7], "cookie:") {
+			trimmedLine = strings.Trim(trimmedLine[7:], " ")
+		}
+		if trimmedLine == "" {
+			continue
+		}
+		segments := strings.Split(trimmedLine, ";")
+		hasSetCookieAttrs := explicitSetCookie
+		if !hasSetCookieAttrs {
+			for _, seg := range segments[1:] {
+				if isSetCookieAttrSegment(seg) {
+					hasSetCookieAttrs = true
+					break
+				}
+			}
+		}
+		if hasSetCookieAttrs {
+			if entry, ok := parseSetCookieLine(trimmedLine, targetDomain, nowUnix); ok {
+				items = append(items, entry)
+			}
+			continue
+		}
+		for _, segment := range segments {
+			part := strings.Trim(segment, " ")
+			if part == "" {
+				continue
+			}
+			eqIdx := strings.IndexByte(part, '=')
+			if eqIdx <= 0 {
+				continue
+			}
+			name := strings.Trim(part[:eqIdx], " ")
+			val := strings.Trim(part[eqIdx+1:], " ")
+			switch strings.ToLower(strings.TrimSpace(name)) {
+			case "path", "domain", "expires", "max-age", "samesite", "secure", "httponly", "priority", "partitioned":
+				continue
+			}
+			hostOnly := true
+			items = append(items, rawCookieEditorEntry{
+				Name:     name,
+				Value:    val,
+				Domain:   targetDomain,
+				HostOnly: &hostOnly,
+				Path:     "/",
+				Secure:   true,
+			})
+		}
+	}
+	return items
+}
+
 // ParseManualCookiesForDomain parses pasted Cookie-Editor JSON, Netscape
-// cookies.txt, or HTTP Cookie header ("name=value;") text and strictly
-// enforces single-domain matching against targetDomain. Cross-domain or
-// wildcard cookies are rejected so callers never inject foreign-site cookies.
+// cookies.txt, or HTTP Cookie / Set-Cookie header text and strictly enforces
+// single-domain matching and RFC 6265bis prefix rules against targetDomain.
+// Cross-domain, wildcard, public-suffix, or prefix-violating cookies are
+// rejected fail-closed so callers never inject unsafe cookies.
 func ParseManualCookiesForDomain(rawTargetDomain, rawText string) (BrowserEnvCookieImportPreview, []parsedBrowserCookie, error) {
 	domain, err := normalizeManualCookieTargetDomain(rawTargetDomain)
 	if err != nil {
@@ -963,7 +1302,7 @@ func ParseManualCookiesForDomain(rawTargetDomain, rawText string) (BrowserEnvCoo
 	case looksLikeNetscapeCookieFile(trimmed):
 		format = "netscape"
 		for _, line := range strings.Split(trimmed, "\n") {
-			line = strings.TrimRight(line, "\r")
+			line = strings.TrimSuffix(line, "\r")
 			lineTrim := strings.TrimSpace(line)
 			if lineTrim == "" {
 				continue
@@ -979,50 +1318,25 @@ func ParseManualCookiesForDomain(rawTargetDomain, rawText string) (BrowserEnvCoo
 			if len(parts) < 7 {
 				continue
 			}
+			rawDom := strings.Trim(parts[0], " ")
+			includeSubdomains := !strings.EqualFold(strings.TrimSpace(parts[1]), "FALSE")
+			hostOnly := !strings.HasPrefix(rawDom, ".") && !includeSubdomains
 			exp, _ := strconv.ParseFloat(strings.TrimSpace(parts[4]), 64)
 			rawItems = append(rawItems, rawCookieEditorEntry{
-				Domain:         strings.TrimSpace(parts[0]),
-				Path:           strings.TrimSpace(parts[2]),
+				Domain:         rawDom,
+				HostOnly:       &hostOnly,
+				Path:           strings.Trim(parts[2], " "),
 				Secure:         strings.EqualFold(strings.TrimSpace(parts[3]), "TRUE"),
 				HTTPOnly:       httpOnly,
 				ExpirationDate: exp,
-				Name:           strings.TrimSpace(parts[5]),
+				Name:           strings.Trim(parts[5], " "),
 				Value:          strings.Join(parts[6:], "\t"),
 			})
 		}
 
 	default:
 		format = "header"
-		headerText := trimmed
-		if len(headerText) >= 7 && strings.EqualFold(headerText[:7], "cookie:") {
-			headerText = strings.TrimSpace(headerText[7:])
-		}
-		// Reject obvious URL or multi-domain paste mistakes where lines carry
-		// unrelated keys without `=`.
-		for _, segment := range strings.Split(headerText, ";") {
-			part := strings.TrimSpace(segment)
-			if part == "" {
-				continue
-			}
-			eqIdx := strings.IndexByte(part, '=')
-			if eqIdx <= 0 {
-				continue
-			}
-			name := strings.TrimSpace(part[:eqIdx])
-			val := strings.TrimSpace(part[eqIdx+1:])
-			// Skip standard Set-Cookie attribute tokens if user pasted a Set-Cookie header.
-			switch strings.ToLower(name) {
-			case "path", "domain", "expires", "max-age", "samesite", "secure", "httponly", "priority", "partitioned":
-				continue
-			}
-			rawItems = append(rawItems, rawCookieEditorEntry{
-				Name:   name,
-				Value:  val,
-				Domain: domain,
-				Path:   "/",
-				Secure: true,
-			})
-		}
+		rawItems = parseHeaderCookiesForDomain(rawText, domain, time.Now().Unix())
 	}
 
 	if len(rawItems) == 0 {
@@ -1050,21 +1364,77 @@ func ParseManualCookiesForDomain(rawTargetDomain, rawText string) (BrowserEnvCoo
 	cookieNames := make([]string, 0, len(rawItems))
 	rejectedDomainsSet := map[string]bool{}
 	rejectedCount := 0
+	prefixViolationCount := 0
 
 	for _, item := range rawItems {
+		// Enforce domain consistency BEFORE name/value/path/prefix validation
+		// so malformed cookies carrying foreign domains always fail-closed.
+		domainValid := true
+		cookieDomain := ""
+		if item.DomainExplicitEmpty {
+			domainValid = false
+			rejectedDomainsSet["(invalid)"] = true
+		} else {
+			var ok bool
+			cookieDomain, ok = validateSingleDomainCookieHost(item.Domain, domain)
+			if !ok {
+				domainValid = false
+				rejectedDomainsSet[sanitizeRejectedCookieDomainLabel(item.Domain)] = true
+			}
+		}
+		for _, extraDom := range item.ExtraDomains {
+			if strings.TrimSpace(extraDom) == "" {
+				domainValid = false
+				rejectedDomainsSet["(invalid)"] = true
+				continue
+			}
+			if _, ok := validateSingleDomainCookieHost(extraDom, domain); !ok {
+				domainValid = false
+				rejectedDomainsSet[sanitizeRejectedCookieDomainLabel(extraDom)] = true
+			}
+		}
+		if !domainValid {
+			rejectedCount++
+			continue
+		}
+
+		if hasCookieControlChars(item.Name) || hasCookieControlChars(item.Value) || hasCookieControlChars(item.Path) {
+			rejectedCount++
+			continue
+		}
 		name := strings.TrimSpace(item.Name)
-		if name == "" || strings.ContainsAny(name, ";= \t\r\n") || hasCookieControlChars(name) || hasCookieControlChars(item.Value) {
+		if name == "" || strings.ContainsAny(name, ";= \t\r\n") {
 			rejectedCount++
 			continue
 		}
-		cookieDomain, ok := validateSingleDomainCookieHost(item.Domain, domain)
-		if !ok {
-			rejectedCount++
-			rejectedDomainsSet[sanitizeRejectedCookieDomainLabel(item.Domain)] = true
-			continue
+
+		rawPath := strings.TrimSpace(item.Path)
+		hostOnly := !strings.HasPrefix(cookieDomain, ".")
+		if item.HostOnly != nil {
+			hostOnly = hostOnly && *item.HostOnly
 		}
-		cookiePath := strings.TrimSpace(item.Path)
-		if cookiePath == "" || !strings.HasPrefix(cookiePath, "/") || hasCookieControlChars(cookiePath) {
+
+		if hasHostCookiePrefix(name) {
+			if item.FromSetCookie && !item.HasPathAttr {
+				rejectedCount++
+				prefixViolationCount++
+				continue
+			}
+			if !isValidCookiePrefixSemantics(name, cookieDomain, rawPath, item.Secure, hostOnly) {
+				rejectedCount++
+				prefixViolationCount++
+				continue
+			}
+		} else if hasSecureCookiePrefix(name) {
+			if !isValidCookiePrefixSemantics(name, cookieDomain, rawPath, item.Secure, hostOnly) {
+				rejectedCount++
+				prefixViolationCount++
+				continue
+			}
+		}
+
+		cookiePath := rawPath
+		if cookiePath == "" || !strings.HasPrefix(cookiePath, "/") {
 			cookiePath = "/"
 		}
 		expires := item.ExpirationDate
@@ -1078,6 +1448,7 @@ func ParseManualCookiesForDomain(rawTargetDomain, rawText string) (BrowserEnvCoo
 			Name:     name,
 			Value:    item.Value,
 			Domain:   cookieDomain,
+			HostOnly: hostOnly,
 			Path:     cookiePath,
 			Secure:   item.Secure,
 			HTTPOnly: item.HTTPOnly,
@@ -1108,6 +1479,14 @@ func ParseManualCookiesForDomain(rawTargetDomain, rawText string) (BrowserEnvCoo
 			domain,
 		)
 		return preview, nil, codedError("COOKIE_DOMAIN_MISMATCH", preview.ErrorMessage)
+	}
+	if prefixViolationCount > 0 {
+		preview.CanImport = false
+		preview.ValidCount = 0
+		preview.CookieNames = nil
+		preview.ErrorCode = "INVALID_COOKIE_PREFIX"
+		preview.ErrorMessage = "Blocked: pasted cookies violate RFC 6265bis __Host- or __Secure- prefix requirements (__Secure- requires Secure; __Host- requires Secure, Path=/, and host-only without a Domain attribute)."
+		return preview, nil, codedError("INVALID_COOKIE_PREFIX", preview.ErrorMessage)
 	}
 	if len(valid) == 0 {
 		preview.CanImport = false
@@ -1182,6 +1561,41 @@ func (m *Manager) ImportBrowserEnvCookies(ctx context.Context, rawEnvID, targetD
 		)
 	}
 
+	snapshotRunning := func() []*nativeBrowser {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		running := make([]*nativeBrowser, 0, len(m.browsers))
+		for _, b := range m.browsers {
+			if b == nil || b.effectiveEnvID() != env.ID {
+				continue
+			}
+			select {
+			case <-b.done:
+				continue
+			default:
+				if b.endpoint != "" {
+					running = append(running, b)
+				}
+			}
+		}
+		return running
+	}
+
+	// Inject into all currently running managed browsers BEFORE persisting to
+	// the on-disk jar so a CDP failure never leaves ghost cookies on disk or
+	// visible to concurrent readers.
+	running := snapshotRunning()
+	injected := make(map[*nativeBrowser]bool, len(running))
+	appliedLive := false
+	for _, b := range running {
+		if cErr := setOpenKitchenCookiesViaCDP(ctx, b.endpoint, cookies); cErr != nil {
+			envLock.RUnlock()
+			return BrowserEnvCookieImportResult{}, cErr
+		}
+		injected[b] = true
+		appliedLive = true
+	}
+
 	m.browserEnvMu.Lock()
 	if env.ID != DefaultBrowserEnvironmentID && m.isBrowserEnvDeletingLocked(env.ID) {
 		m.browserEnvMu.Unlock()
@@ -1196,6 +1610,8 @@ func (m *Manager) ImportBrowserEnvCookies(ctx context.Context, rawEnvID, targetD
 	if jar.Domains == nil {
 		jar.Domains = map[string][]parsedBrowserCookie{}
 	}
+	priorCookies, hadPrior := jar.Domains[preview.Domain]
+	priorCopy := append([]parsedBrowserCookie(nil), priorCookies...)
 	jar.Domains[preview.Domain] = cookies
 	saveErr := m.saveBrowserEnvCookieJarLocked(jar)
 	m.browserEnvMu.Unlock()
@@ -1204,28 +1620,35 @@ func (m *Manager) ImportBrowserEnvCookies(ctx context.Context, rawEnvID, targetD
 		return BrowserEnvCookieImportResult{}, saveErr
 	}
 
-	// Inject immediately into any currently running managed browsers belonging
-	// strictly to env.ID.
-	m.mu.Lock()
-	running := make([]*nativeBrowser, 0, len(m.browsers))
-	for _, b := range m.browsers {
-		if b == nil || b.effectiveEnvID() != env.ID {
-			continue
+	// Inject into any managed browser that finished launching between the
+	// initial snapshot and disk persistence; roll back the domain entry if
+	// live CDP injection fails so no uncommitted ghost cookies survive on disk.
+	rollbackJar := func() {
+		m.browserEnvMu.Lock()
+		defer m.browserEnvMu.Unlock()
+		if env.ID != DefaultBrowserEnvironmentID && m.isBrowserEnvDeletingLocked(env.ID) {
+			return
 		}
-		select {
-		case <-b.done:
-			continue
-		default:
-			if b.endpoint != "" {
-				running = append(running, b)
-			}
+		current := m.loadBrowserEnvCookieJarLocked(env.ID)
+		if current.Domains == nil {
+			current.Domains = map[string][]parsedBrowserCookie{}
 		}
+		if !slices.Equal(current.Domains[preview.Domain], cookies) {
+			return
+		}
+		if hadPrior {
+			current.Domains[preview.Domain] = priorCopy
+		} else {
+			delete(current.Domains, preview.Domain)
+		}
+		_ = m.saveBrowserEnvCookieJarLocked(current)
 	}
-	m.mu.Unlock()
-
-	appliedLive := false
-	for _, b := range running {
+	for _, b := range snapshotRunning() {
+		if injected[b] {
+			continue
+		}
 		if cErr := setOpenKitchenCookiesViaCDP(ctx, b.endpoint, cookies); cErr != nil {
+			rollbackJar()
 			envLock.RUnlock()
 			return BrowserEnvCookieImportResult{}, cErr
 		}
@@ -1376,7 +1799,7 @@ func (op *operation) clearLastBrowserURL() {
 func cookieSetURL(c parsedBrowserCookie) string {
 	host := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(c.Domain)), ".")
 	scheme := "https"
-	if !c.Secure {
+	if !c.Secure && !hasSecureRequiredCookiePrefix(c.Name) {
 		scheme = "http"
 	}
 	p := c.Path
