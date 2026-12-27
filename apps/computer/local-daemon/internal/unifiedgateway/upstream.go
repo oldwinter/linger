@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -1317,6 +1318,24 @@ func forwardUpstreamEmbeddingsRequestWithTimeout(
 	return forwardUpstreamJSONRequestWithTimeout(ctx, cancel, client, targetURL, model.APIKey, bodyBytes, headerTimeout)
 }
 
+func isClientCancelled(clientCtx context.Context, cw *countingResponseWriter) bool {
+	if clientCtx != nil && clientCtx.Err() != nil {
+		return true
+	}
+	return cw != nil && cw.writeErr != nil
+}
+
+func isUpstreamTimeoutError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
 func forwardUpstreamJSONRequestWithTimeout(
 	ctx context.Context,
 	cancel context.CancelFunc,
@@ -1338,16 +1357,28 @@ func forwardUpstreamJSONRequestWithTimeout(
 		req.Header.Set("Authorization", "Bearer "+key)
 	}
 	var timedOut atomic.Bool
+	var headerDone atomic.Bool
 	var timer *time.Timer
 	if headerTimeout > 0 && cancel != nil {
 		timer = time.AfterFunc(headerTimeout, func() {
-			timedOut.Store(true)
-			cancel()
+			if headerDone.CompareAndSwap(false, true) {
+				timedOut.Store(true)
+				cancel()
+			}
 		})
 	}
 	resp, doErr := client.Do(req)
+	wonHeader := headerDone.CompareAndSwap(false, true)
 	if timer != nil {
 		timer.Stop()
+	}
+	if !wonHeader {
+		// The header timeout callback won the race and is cancelling ctx, so
+		// never hand back a response body bound to an already-cancelled context.
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		return nil, true, context.DeadlineExceeded
 	}
 	if doErr == nil && resp != nil && resp.Body != nil {
 		resp.Body = newCancelClosingReadCloser(ctx, resp.Body)

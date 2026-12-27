@@ -159,12 +159,13 @@ func (s *Service) handleEmbeddings(w http.ResponseWriter, r *http.Request, bound
 		upCtx, upCancel, s.httpClient, model, upstreamReqBytes, s.upstreamIdleTimeout,
 	)
 	if doErr != nil {
-		if timedOut {
+		clientCancelled := isClientCancelled(r.Context(), cw)
+		if timedOut || (!clientCancelled && isUpstreamTimeoutError(doErr)) {
 			writeProtocolError(cw, protoOpenAIChat, http.StatusGatewayTimeout, "timeout_error", "upstream_timeout", "Local embedding model timed out waiting for response.")
 			s.recordRequestMetric(started, "embeddings", model.ID, boundary, http.StatusGatewayTimeout, 0, 0, 0, reqBytes, cw.written, "failed")
 			return
 		}
-		if r.Context().Err() != nil {
+		if clientCancelled {
 			s.recordRequestMetric(started, "embeddings", model.ID, boundary, 499, 0, 0, 0, reqBytes, cw.written, "cancelled")
 			return
 		}
@@ -180,12 +181,13 @@ func (s *Service) handleEmbeddings(w http.ResponseWriter, r *http.Request, bound
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		msg, readErr := readUpstreamErrorMessage(resp.StatusCode, idleReader)
-		if readErr != nil && idleReader.TimedOut() {
+		clientCancelled := isClientCancelled(r.Context(), cw)
+		if readErr != nil && (idleReader.TimedOut() || (!clientCancelled && isUpstreamTimeoutError(readErr))) {
 			writeProtocolError(cw, protoOpenAIChat, http.StatusGatewayTimeout, "timeout_error", "upstream_timeout", "Local embedding model timed out while reading error response.")
 			s.recordRequestMetric(started, "embeddings", model.ID, boundary, http.StatusGatewayTimeout, ttftMs, 0, 0, reqBytes, cw.written, "failed")
 			return
 		}
-		if r.Context().Err() != nil {
+		if clientCancelled {
 			s.recordRequestMetric(started, "embeddings", model.ID, boundary, 499, ttftMs, 0, 0, reqBytes, cw.written, "cancelled")
 			return
 		}
@@ -201,12 +203,13 @@ func (s *Service) handleEmbeddings(w http.ResponseWriter, r *http.Request, bound
 	rawResp, readErr := readBoundedUpstreamBody(idleReader, maxEmbeddingsResponseBytes)
 	idleReader.Stop()
 	if readErr != nil {
-		if idleReader.TimedOut() {
+		clientCancelled := isClientCancelled(r.Context(), cw)
+		if idleReader.TimedOut() || (!clientCancelled && isUpstreamTimeoutError(readErr)) {
 			writeProtocolError(cw, protoOpenAIChat, http.StatusGatewayTimeout, "timeout_error", "upstream_timeout", "Local embedding model timed out while reading response.")
 			s.recordRequestMetric(started, "embeddings", model.ID, boundary, http.StatusGatewayTimeout, ttftMs, 0, 0, reqBytes, cw.written, "failed")
 			return
 		}
-		if r.Context().Err() != nil {
+		if clientCancelled {
 			s.recordRequestMetric(started, "embeddings", model.ID, boundary, 499, ttftMs, 0, 0, reqBytes, cw.written, "cancelled")
 			return
 		}

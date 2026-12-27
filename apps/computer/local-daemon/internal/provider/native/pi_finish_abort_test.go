@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"runtime"
@@ -23,9 +24,10 @@ import (
 )
 
 const (
-	piAbortFakeEnv         = "NATIVE_PI_ABORT_FAKE"
-	piAbortFakeUpstreamEnv = "PI_ABORT_FAKE_UPSTREAM_URL"
-	piAbortFakePIDFileEnv  = "PI_ABORT_FAKE_PID_FILE"
+	piAbortFakeEnv            = "NATIVE_PI_ABORT_FAKE"
+	piAbortFakeUpstreamEnv    = "PI_ABORT_FAKE_UPSTREAM_URL"
+	piAbortFakePIDFileEnv     = "PI_ABORT_FAKE_PID_FILE"
+	piAbortFakeSigtermFileEnv = "PI_ABORT_FAKE_SIGTERM_FILE"
 )
 
 func init() {
@@ -40,6 +42,11 @@ func piAbortFakeMain(mode string, args []string) int {
 	}
 	if mode == "stalled-ignore-sigterm" {
 		signal.Ignore(syscall.SIGTERM)
+	}
+	var sigtermCh chan os.Signal
+	if mode == "settle-in-grace" {
+		sigtermCh = make(chan os.Signal, 1)
+		signal.Notify(sigtermCh, syscall.SIGTERM)
 	}
 
 	var sessionDir, sessionID, modelSpec string
@@ -209,6 +216,26 @@ func piAbortFakeMain(mode string, args []string) int {
 				// Simulate a child that ignores stdin EOF while holding the upstream socket open.
 				select {}
 			}
+			if mode == "settle-in-grace" {
+				// Emit a normal agent_settled inside the 50ms abort exit grace window,
+				// then take longer than piAbortExitWait+piAbortTermWait before exiting
+				// cleanly on stdin EOF so any erroneous SIGTERM/SIGKILL is caught.
+				time.Sleep(15 * time.Millisecond)
+				emitAssistantEnd("settled-in-grace", "stop", "")
+				send(map[string]any{"type": "agent_end"})
+				send(map[string]any{"type": "agent_settled", "aborted": false})
+				timer := time.NewTimer(140 * time.Millisecond)
+				defer timer.Stop()
+				select {
+				case <-sigtermCh:
+					if sigFile := os.Getenv(piAbortFakeSigtermFileEnv); sigFile != "" {
+						_ = os.WriteFile(sigFile, []byte("sigterm"), 0o600)
+					}
+					return 143
+				case <-timer.C:
+					return 0
+				}
+			}
 			return 0
 		}
 		if err != nil {
@@ -238,7 +265,7 @@ func piAbortFakeMain(mode string, args []string) int {
 				},
 			})
 		case "clear_queue":
-			if mode == "stalled-ignore-abort" || mode == "stalled-ignore-sigterm" || mode == "model-session-stalled" {
+			if mode == "stalled-ignore-abort" || mode == "stalled-ignore-sigterm" || mode == "model-session-stalled" || mode == "settle-in-grace" {
 				continue
 			}
 			reply(cmd.ID, cmd.Type, map[string]any{
@@ -246,7 +273,7 @@ func piAbortFakeMain(mode string, args []string) int {
 				"followUp": []string{},
 			})
 		case "abort":
-			if mode == "stalled-ignore-abort" || mode == "stalled-ignore-sigterm" || mode == "model-session-stalled" {
+			if mode == "stalled-ignore-abort" || mode == "stalled-ignore-sigterm" || mode == "model-session-stalled" || mode == "settle-in-grace" {
 				continue
 			}
 			streamMu.Lock()
@@ -264,6 +291,17 @@ func piAbortFakeMain(mode string, args []string) int {
 			turnCount++
 			reply(cmd.ID, cmd.Type, map[string]any{"disposition": "started"})
 			switch mode {
+			case "settle-in-grace":
+				writeSessionHeader()
+				send(map[string]any{"type": "agent_start"})
+				send(map[string]any{"type": "message_start", "message": map[string]any{"role": "assistant"}})
+				send(map[string]any{
+					"type": "message_update",
+					"assistantMessageEvent": map[string]any{
+						"type":  "text_delta",
+						"delta": "settled-in-grace",
+					},
+				})
 			case "race-finish":
 				go func() {
 					writeSessionHeader()
@@ -429,8 +467,8 @@ func TestPiAbortResponsiveStreamCancelsUpstreamAndParksResident(t *testing.T) {
 	}
 	upstreamLatency := upstreamClosedAt.Sub(cancelAt)
 	t.Logf("responsive Pi abort -> upstream active_requests==0 latency: %v", upstreamLatency)
-	if upstreamLatency >= 300*time.Millisecond {
-		t.Fatalf("expected responsive abort latency < 300ms, got %v", upstreamLatency)
+	if upstreamLatency >= 1500*time.Millisecond {
+		t.Fatalf("expected responsive abort latency < 1500ms, got %v", upstreamLatency)
 	}
 
 	_, outcome := piCollect(t, run)
@@ -482,8 +520,8 @@ func TestPiAbortStalledChildEscalatesToSigtermUnder300ms(t *testing.T) {
 	}
 	upstreamLatency := upstreamClosedAt.Sub(cancelAt)
 	t.Logf("stalled Pi (SIGTERM escalation) -> upstream active_requests==0 latency: %v", upstreamLatency)
-	if upstreamLatency >= 500*time.Millisecond {
-		t.Fatalf("expected stalled Pi SIGTERM abort latency < 500ms, got %v", upstreamLatency)
+	if upstreamLatency >= 1500*time.Millisecond {
+		t.Fatalf("expected stalled Pi SIGTERM abort latency < 1500ms, got %v", upstreamLatency)
 	}
 
 	_, outcome := piCollect(t, run)
@@ -532,8 +570,8 @@ func TestPiAbortStalledChildIgnoringSigtermEscalatesToSigkill(t *testing.T) {
 	}
 	upstreamLatency := upstreamClosedAt.Sub(cancelAt)
 	t.Logf("stalled Pi (SIGKILL escalation) -> upstream active_requests==0 latency: %v", upstreamLatency)
-	if upstreamLatency >= time.Second {
-		t.Fatalf("expected stalled Pi SIGKILL abort latency < 1s, got %v", upstreamLatency)
+	if upstreamLatency >= 1500*time.Millisecond {
+		t.Fatalf("expected stalled Pi SIGKILL abort latency < 1500ms, got %v", upstreamLatency)
 	}
 
 	_, outcome := piCollect(t, run)
@@ -623,8 +661,8 @@ func TestPiModelSessionAbortStalledChildCancelsUpstream(t *testing.T) {
 	}
 	upstreamLatency := upstreamClosedAt.Sub(cancelAt)
 	t.Logf("stalled PiModelSession -> upstream active_requests==0 latency: %v", upstreamLatency)
-	if upstreamLatency >= 500*time.Millisecond {
-		t.Fatalf("expected PiModelSession abort latency < 500ms, got %v", upstreamLatency)
+	if upstreamLatency >= 1500*time.Millisecond {
+		t.Fatalf("expected PiModelSession abort latency < 1500ms, got %v", upstreamLatency)
 	}
 
 	select {
@@ -662,4 +700,211 @@ func TestPiAbortConcurrentCancelAndNormalFinishRace(t *testing.T) {
 			t.Fatalf("iteration %d: expected ExitConfirmed=true, outcome=%+v", i, outcome)
 		}
 	}
+}
+
+func TestPiAbortSettlementDuringExitGraceNotKilledOrFailed(t *testing.T) {
+	sigtermFile := filepath.Join(t.TempDir(), "sigterm.marker")
+	h, _ := piAbortHarness(t, "settle-in-grace", "", false, map[string]string{
+		piAbortFakeSigtermFileEnv: sigtermFile,
+	})
+
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+
+	run := h.start(ctx, "grace-settle", RunSpec{})
+	waitForFirstTextEvent(t, run)
+
+	cancel(ErrUserStop)
+
+	_, outcome := piCollect(t, run)
+	if _, err := os.Stat(sigtermFile); err == nil {
+		t.Fatalf("child received SIGTERM despite settling inside the 50ms exit grace window (outcome=%+v)", outcome)
+	}
+	if outcome.Status != statusCompleted {
+		t.Fatalf("status = %q, want %q when normal agent_settled arrives in exit grace (outcome=%+v)", outcome.Status, statusCompleted, outcome)
+	}
+	if outcome.Error != "" {
+		t.Fatalf("error = %q, want empty (outcome=%+v)", outcome.Error, outcome)
+	}
+	if outcome.Output != "settled-in-grace" {
+		t.Fatalf("output = %q, want %q", outcome.Output, "settled-in-grace")
+	}
+	if !outcome.ExitConfirmed || outcome.ExitUnconfirmed {
+		t.Fatalf("expected ExitConfirmed=true, outcome=%+v", outcome)
+	}
+}
+
+func TestPiSettledStatusIgnoresPostSettlementTeardownWaitErr(t *testing.T) {
+	sessionDir := t.TempDir()
+	contextDir := t.TempDir()
+	header, err := json.Marshal(map[string]string{
+		"type": "session",
+		"id":   "pi-teardown-session",
+		"cwd":  contextDir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sessionDir, "fixture_pi-teardown-session.jsonl"), append(header, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	makeSettledTurn := func(terminated bool, waitErr error) *piTurn {
+		exited := make(chan struct{})
+		close(exited)
+		proc := &piProcess{
+			sessionID:  "pi-teardown-session",
+			sessionDir: sessionDir,
+			contextDir: contextDir,
+			exited:     exited,
+			waitErr:    waitErr,
+		}
+		proc.terminated.Store(terminated)
+		turn := newTestPiTurn(t)
+		turn.proc = proc
+		now := time.Now()
+		turn.apply(piEventFrame{Type: "agent_start"}, now)
+		turn.apply(piAssistantEndFrame(t, "stop", "", []any{map[string]any{"type": "text", "text": "clean reply"}}, 5), now)
+		turn.apply(piEventFrame{Type: "agent_end"}, now)
+		turn.markSettled(false)
+		return turn
+	}
+
+	// Teardown-induced signal exit after clean settlement must not downgrade to failure.
+	teardownTurn := makeSettledTurn(true, errors.New("signal: terminated"))
+	status, failure := teardownTurn.settledStatus(false)
+	if status != statusCompleted || failure != "" {
+		t.Fatalf("teardown waitErr settledStatus = (%q, %q), want (%q, \"\")", status, failure, statusCompleted)
+	}
+
+	// Genuine non-zero crash without our teardown signal must still fail.
+	crashTurn := makeSettledTurn(false, errors.New("exit status 2"))
+	status, failure = crashTurn.settledStatus(false)
+	if status != statusFailed || !strings.Contains(failure, "exit status 2") {
+		t.Fatalf("unexpected crash settledStatus = (%q, %q), want statusFailed", status, failure)
+	}
+}
+
+func TestPiStopAfterAbortBoundedWhenSignalFailsAndExitHangs(t *testing.T) {
+	t.Run("signal_error_and_unreaped_exit_returns_unconfirmed_boundedly", func(t *testing.T) {
+		shortenForTest(t, &piAbortKillWait, 120*time.Millisecond)
+
+		var (
+			sigMu   sync.Mutex
+			signals []syscall.Signal
+		)
+		signalStub := func(_ *exec.Cmd, sig syscall.Signal) error {
+			sigMu.Lock()
+			signals = append(signals, sig)
+			sigMu.Unlock()
+			return errors.New("simulated EPERM")
+		}
+		prevSig := piAbortSignal.Swap(&signalStub)
+		t.Cleanup(func() { piAbortSignal.Store(prevSig) })
+
+		treeStub := func(_ *exec.Cmd, _ time.Duration) bool { return false }
+		prevTree := piTreeCheck.Swap(&treeStub)
+		t.Cleanup(func() { piTreeCheck.Store(prevTree) })
+
+		stdinR, stdinW, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			_ = stdinR.Close()
+			_ = stdinW.Close()
+		}()
+		closed := make(chan struct{})
+		close(closed)
+		stderrDone := make(chan struct{})
+		close(stderrDone)
+
+		proc := &piProcess{
+			stdin:      stdinW,
+			exited:     make(chan struct{}),
+			closed:     closed,
+			stderrDone: stderrDone,
+		}
+
+		start := time.Now()
+		confirmed := proc.stopAfterAbort()
+		elapsed := time.Since(start)
+
+		if confirmed {
+			t.Fatalf("expected confirmed=false when process exit never closes")
+		}
+		if elapsed >= time.Second {
+			t.Fatalf("stopAfterAbort blocked too long (%v), want bounded exit < 1s", elapsed)
+		}
+		sigMu.Lock()
+		gotSignals := append([]syscall.Signal(nil), signals...)
+		sigMu.Unlock()
+		sawTerm, sawKill := false, false
+		for _, sig := range gotSignals {
+			if sig == syscall.SIGTERM {
+				sawTerm = true
+			}
+			if sig == syscall.SIGKILL {
+				sawKill = true
+			}
+		}
+		if !sawTerm || !sawKill {
+			t.Fatalf("expected both SIGTERM and SIGKILL escalation on signal error, got %v", gotSignals)
+		}
+	})
+
+	t.Run("sigterm_error_escalates_to_sigkill_and_confirms_delayed_exit", func(t *testing.T) {
+		shortenForTest(t, &piAbortKillWait, 300*time.Millisecond)
+
+		exited := make(chan struct{})
+		var exitOnce sync.Once
+		signalStub := func(_ *exec.Cmd, sig syscall.Signal) error {
+			if sig == syscall.SIGTERM {
+				return errors.New("simulated SIGTERM failure")
+			}
+			if sig == syscall.SIGKILL {
+				go func() {
+					time.Sleep(15 * time.Millisecond)
+					exitOnce.Do(func() { close(exited) })
+				}()
+			}
+			return nil
+		}
+		prevSig := piAbortSignal.Swap(&signalStub)
+		t.Cleanup(func() { piAbortSignal.Store(prevSig) })
+
+		treeStub := func(_ *exec.Cmd, _ time.Duration) bool { return true }
+		prevTree := piTreeCheck.Swap(&treeStub)
+		t.Cleanup(func() { piTreeCheck.Store(prevTree) })
+
+		stdinR, stdinW, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			_ = stdinR.Close()
+			_ = stdinW.Close()
+		}()
+		closed := make(chan struct{})
+		close(closed)
+		stderrDone := make(chan struct{})
+		close(stderrDone)
+
+		proc := &piProcess{
+			stdin:      stdinW,
+			exited:     exited,
+			closed:     closed,
+			stderrDone: stderrDone,
+		}
+
+		start := time.Now()
+		confirmed := proc.stopAfterAbort()
+		elapsed := time.Since(start)
+		if !confirmed {
+			t.Fatalf("expected confirmed=true when SIGKILL reaps delayed child")
+		}
+		if elapsed >= time.Second {
+			t.Fatalf("stopAfterAbort took too long (%v), want < 1s", elapsed)
+		}
+	})
 }

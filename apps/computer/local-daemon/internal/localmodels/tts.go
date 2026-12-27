@@ -1532,7 +1532,7 @@ func (t *TtsLibrary) synthesizeOnSidecar(ctx context.Context, req TtsSynthesizeR
 		return TtsSynthesizeResult{}, err
 	}
 	result, err := t.postSynthesis(ctx, baseURL, keyFile, req)
-	if err != nil && ctx.Err() == nil && isRetryableSidecarDialError(err) {
+	if isRetryableSidecarDialError(ctx, err) {
 		baseURL, keyFile, startErr := t.ensureSidecar(ctx, true)
 		if startErr != nil {
 			return TtsSynthesizeResult{}, startErr
@@ -1606,7 +1606,7 @@ func (t *TtsLibrary) synthesizeStreamOnSidecar(
 		return onChunk(meta, pcm)
 	}
 	result, err := t.postSynthesisStream(ctx, baseURL, keyFile, req, wrapped)
-	if err != nil && !emitted && ctx.Err() == nil && isRetryableSidecarDialError(err) {
+	if !emitted && isRetryableSidecarDialError(ctx, err) {
 		baseURL, keyFile, startErr := t.ensureSidecar(ctx, true)
 		if startErr != nil {
 			return TtsStreamResult{}, startErr

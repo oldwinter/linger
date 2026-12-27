@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -368,12 +369,19 @@ func TestExternalGatewayProxyStreamingCancelPropagatesToUpstream(t *testing.T) {
 }
 
 type blockingTestBody struct {
+	enteredCh  chan struct{}
+	enterOnce  sync.Once
 	closedCh   chan struct{}
 	closeOnce  sync.Once
 	closeCount atomic.Int32
 }
 
 func (b *blockingTestBody) Read(_ []byte) (int, error) {
+	b.enterOnce.Do(func() {
+		if b.enteredCh != nil {
+			close(b.enteredCh)
+		}
+	})
 	<-b.closedCh
 	return 0, io.ErrClosedPipe
 }
@@ -393,7 +401,10 @@ func (f abortRoundTripFunc) RoundTrip(req *http.Request) (*http.Response, error)
 }
 
 func TestCancelClosingRoundTripperClosesBlockedBodyOnCancel(t *testing.T) {
-	body := &blockingTestBody{closedCh: make(chan struct{})}
+	body := &blockingTestBody{
+		enteredCh: make(chan struct{}),
+		closedCh:  make(chan struct{}),
+	}
 	var baseCalls atomic.Int32
 	rt := cancelClosingRoundTripper{
 		base: abortRoundTripFunc(func(_ *http.Request) (*http.Response, error) {
@@ -436,6 +447,12 @@ func TestCancelClosingRoundTripperClosesBlockedBodyOnCancel(t *testing.T) {
 		readErrCh <- rErr
 	}()
 
+	select {
+	case <-body.enteredCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for goroutine to enter blocked Read")
+	}
+
 	cancelAt := time.Now()
 	cancel()
 
@@ -458,17 +475,55 @@ func TestCancelClosingRoundTripperClosesBlockedBodyOnCancel(t *testing.T) {
 }
 
 func TestSidecarRetrySkipsCancelledContext(t *testing.T) {
-	if isRetryableSidecarDialError(context.Canceled) {
+	activeCtx := t.Context()
+	dialErr := &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}
+	urlTimeoutErr := &url.Error{Op: "Post", URL: "http://127.0.0.1:8000", Err: context.DeadlineExceeded}
+
+	// (a) Caller context canceled -> never retry even on transient dial/timeout errors.
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if isRetryableSidecarDialError(canceledCtx, dialErr) {
+		t.Fatal("canceled caller ctx must not retry dial errors")
+	}
+	if isRetryableSidecarDialError(canceledCtx, context.DeadlineExceeded) {
+		t.Fatal("canceled caller ctx must not retry DeadlineExceeded")
+	}
+	if isRetryableSidecarDialError(canceledCtx, context.Canceled) {
+		t.Fatal("canceled caller ctx must not retry context.Canceled")
+	}
+
+	// (b) Caller context deadline exceeded -> never retry.
+	expiredCtx, expireCancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer expireCancel()
+	if isRetryableSidecarDialError(expiredCtx, dialErr) {
+		t.Fatal("expired caller ctx must not retry dial errors")
+	}
+	if isRetryableSidecarDialError(expiredCtx, context.DeadlineExceeded) {
+		t.Fatal("expired caller ctx must not retry DeadlineExceeded")
+	}
+
+	// (c) Caller context still active + per-attempt dial timeout -> retryable.
+	if !isRetryableSidecarDialError(activeCtx, context.DeadlineExceeded) {
+		t.Fatal("active caller ctx + per-attempt context.DeadlineExceeded must remain retryable")
+	}
+	if !isRetryableSidecarDialError(activeCtx, fmt.Errorf("dial attempt timed out: %w", context.DeadlineExceeded)) {
+		t.Fatal("active caller ctx + wrapped DeadlineExceeded must remain retryable")
+	}
+	if !isRetryableSidecarDialError(activeCtx, urlTimeoutErr) {
+		t.Fatal("active caller ctx + url.Error wrapping DeadlineExceeded must remain retryable")
+	}
+	if !isRetryableSidecarDialError(activeCtx, dialErr) {
+		t.Fatal("active caller ctx + transient dial error should remain retryable")
+	}
+
+	// Explicit cancellation errors remain non-retryable.
+	if isRetryableSidecarDialError(activeCtx, context.Canceled) {
 		t.Fatal("context.Canceled must not be retryable")
 	}
-	if isRetryableSidecarDialError(context.DeadlineExceeded) {
-		t.Fatal("context.DeadlineExceeded must not be retryable")
-	}
-	if isRetryableSidecarDialError(fmt.Errorf("wrapped: %w", context.Canceled)) {
+	if isRetryableSidecarDialError(activeCtx, fmt.Errorf("wrapped: %w", context.Canceled)) {
 		t.Fatal("wrapped context.Canceled must not be retryable")
 	}
-	dialErr := &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}
-	if !isRetryableSidecarDialError(dialErr) {
-		t.Fatal("transient dial error should remain retryable")
+	if isRetryableSidecarDialError(activeCtx, errors.New("non-network error")) {
+		t.Fatal("non-network error must not be retryable")
 	}
 }

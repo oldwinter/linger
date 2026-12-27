@@ -138,7 +138,7 @@ func (s *Service) handleResponses(w http.ResponseWriter, r *http.Request, bounda
 
 	prepared, prepErr := s.prepareModel(upCtx, req.Model, sendKeepalive)
 	if prepErr != nil {
-		s.writePrepError(cw, protoOpenAIResponses, sseHeadersSent, prepErr, started, "responses", boundary, int64(len(rawBody)))
+		s.writePrepError(r.Context(), cw, protoOpenAIResponses, sseHeadersSent, prepErr, started, "responses", boundary, int64(len(rawBody)))
 		return
 	}
 	defer prepared.Release()
@@ -242,11 +242,12 @@ func (s *Service) handleResponses(w http.ResponseWriter, r *http.Request, bounda
 		status := http.StatusBadGateway
 		code := "upstream_unavailable"
 		msg := "Local model backend is unreachable."
-		if headerTimedOut {
+		clientCancelled := isClientCancelled(r.Context(), cw)
+		if headerTimedOut || (!clientCancelled && isUpstreamTimeoutError(err)) {
 			status = http.StatusGatewayTimeout
 			code = "upstream_timeout"
 			msg = "Local model backend timed out waiting for response headers."
-		} else if errors.Is(err, context.Canceled) || r.Context().Err() != nil || cw.writeErr != nil {
+		} else if clientCancelled {
 			state = "cancelled"
 			status = 499
 		}
@@ -267,13 +268,13 @@ func (s *Service) handleResponses(w http.ResponseWriter, r *http.Request, bounda
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		errMsg, readErr := readUpstreamErrorMessage(resp.StatusCode, idleReader)
-		if readErr != nil && !idleReader.TimedOut() && (errors.Is(readErr, context.Canceled) || r.Context().Err() != nil || cw.writeErr != nil) {
+		if readErr != nil && !idleReader.TimedOut() && isClientCancelled(r.Context(), cw) {
 			s.recordRequestMetric(started, "responses", model.ID, boundary, 499, 0, 0, 0, int64(len(rawBody)), cw.written, "cancelled")
 			return
 		}
 		status := resp.StatusCode
 		code := "upstream_error"
-		if readErr != nil && idleReader.TimedOut() {
+		if readErr != nil && (idleReader.TimedOut() || isUpstreamTimeoutError(readErr)) {
 			status = http.StatusGatewayTimeout
 			code = "upstream_timeout"
 			errMsg = "Local model backend timed out while sending error details."
@@ -290,14 +291,14 @@ func (s *Service) handleResponses(w http.ResponseWriter, r *http.Request, bounda
 	if !req.Stream {
 		respBytes, readErr := readBoundedUpstreamBody(idleReader, maxInferenceBodyBytes)
 		if readErr != nil {
-			if !idleReader.TimedOut() && (errors.Is(readErr, context.Canceled) || r.Context().Err() != nil || cw.writeErr != nil) {
+			if !idleReader.TimedOut() && isClientCancelled(r.Context(), cw) {
 				s.recordRequestMetric(started, "responses", model.ID, boundary, 499, 0, 0, 0, int64(len(rawBody)), cw.written, "cancelled")
 				return
 			}
 			status := http.StatusBadGateway
 			code := "upstream_read_failed"
 			msg := "Failed to read local model response."
-			if idleReader.TimedOut() {
+			if idleReader.TimedOut() || isUpstreamTimeoutError(readErr) {
 				status = http.StatusGatewayTimeout
 				code = "upstream_timeout"
 				msg = "Local model backend timed out while sending response."
@@ -1389,10 +1390,11 @@ func (s *Service) streamResponsesFromChatSSE(
 		state := "failed"
 		status := http.StatusBadGateway
 		errMsg := streamErr.Error()
-		if idleReader.TimedOut() {
+		clientCancelled := isClientCancelled(clientCtx, cw)
+		if idleReader.TimedOut() || (!clientCancelled && isUpstreamTimeoutError(streamErr)) {
 			status = http.StatusGatewayTimeout
 			errMsg = "Local model stream timed out waiting for data."
-		} else if errors.Is(streamErr, context.Canceled) || clientCtx.Err() != nil || cw.writeErr != nil {
+		} else if clientCancelled {
 			state = "cancelled"
 			status = 499
 		}

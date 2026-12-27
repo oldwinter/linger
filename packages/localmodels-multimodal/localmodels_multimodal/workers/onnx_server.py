@@ -60,7 +60,26 @@ MAX_RERANK_DOCS = 64
 MAX_RERANK_TEXT_CHARS = 8_192
 MAX_EMBED_SEQ_TOKENS = 2_048
 MAX_RERANK_SEQ_TOKENS = 2_048
-EMBED_MICRO_BATCH_SIZE = 1
+DEFAULT_EMBED_MICRO_BATCH_SIZE = 4
+MIN_EMBED_MICRO_BATCH_SIZE = 1
+MAX_EMBED_MICRO_BATCH_SIZE = 32
+
+
+def _resolve_embed_micro_batch_size(override: Any = None) -> int:
+    """Resolve micro-batch size for ONNX embeddings, clamped to [1, 32] (default 4)."""
+    raw_val = override
+    if raw_val is None:
+        raw_val = os.environ.get("LINGER_ONNX_EMBED_MICRO_BATCH_SIZE", "")
+        if not str(raw_val).strip():
+            return DEFAULT_EMBED_MICRO_BATCH_SIZE
+    try:
+        parsed = int(str(raw_val).strip())
+    except (TypeError, ValueError):
+        return DEFAULT_EMBED_MICRO_BATCH_SIZE
+    return max(MIN_EMBED_MICRO_BATCH_SIZE, min(MAX_EMBED_MICRO_BATCH_SIZE, parsed))
+
+
+EMBED_MICRO_BATCH_SIZE = _resolve_embed_micro_batch_size()
 
 DEFAULT_RERANK_INSTRUCTION = (
     "Given a web search query, retrieve relevant passages that answer the query"
@@ -94,8 +113,51 @@ class ClientDisconnectedError(Exception):
     """Raised when the HTTP peer closes the connection mid-inference."""
 
 
-def _is_client_socket_disconnected(sock: Any) -> bool:
-    """Return True if the HTTP peer closed or reset the TCP socket."""
+def _should_abort_on_eof(headers: Any, request_version: str) -> bool:
+    """Return True only when the client participates in the full-duplex EOF-cancel contract.
+
+    Standard HTTP/1.1 clients may half-close their write side (SHUT_WR) after
+    sending a request while still waiting for the response; treating a plain
+    FIN/EOF as disconnect would drop their response. EOF-peek cancellation is
+    therefore enabled only when:
+    - the request explicitly sets ``X-Linger-Cancel-On-Close: 1`` (and disabled
+      when set to ``0``), or
+    - the caller is Go's standard ``Go-http-client/`` over HTTP/1.1 keep-alive
+      (without ``Connection: close``), which never sends SHUT_WR before reading
+      the response body.
+    """
+    opt = (headers.get("X-Linger-Cancel-On-Close") or "").strip().lower()
+    if opt in ("1", "true", "yes"):
+        return True
+    if opt in ("0", "false", "no"):
+        return False
+    user_agent = (headers.get("User-Agent") or "").strip()
+    if not user_agent.startswith("Go-http-client/"):
+        return False
+    if (request_version or "").upper() != "HTTP/1.1":
+        return False
+    conn_tokens = {
+        tok.strip().lower()
+        for tok in (headers.get("Connection") or "").split(",")
+        if tok.strip()
+    }
+    return "close" not in conn_tokens
+
+
+def _is_client_socket_disconnected(
+    sock: Any,
+    *,
+    allow_eof: bool = True,
+    lock: Optional[threading.Lock] = None,
+) -> bool:
+    """Return True if the HTTP peer closed or reset the TCP socket.
+
+    When ``allow_eof`` is False, a clean FIN/EOF (``recv == b""``) is ignored
+    so RFC 9110 half-closed (``SHUT_WR``) clients still receive their response,
+    while hard TCP resets still abort immediately. On platforms without
+    ``MSG_DONTWAIT`` (Windows), ``lock`` serializes timeout swap/restore across
+    threads sharing the socket so ``timeout=0.0`` is never leaked.
+    """
     if sock is None:
         return False
     try:
@@ -106,7 +168,7 @@ def _is_client_socket_disconnected(sock: Any) -> bool:
     if hasattr(socket, "MSG_PEEK") and hasattr(socket, "MSG_DONTWAIT"):
         try:
             data = sock.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT)
-            return data == b""
+            return bool(allow_eof) if data == b"" else False
         except (BlockingIOError, InterruptedError):
             return False
         except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
@@ -115,31 +177,41 @@ def _is_client_socket_disconnected(sock: Any) -> bool:
             if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
                 return False
             return True
-    try:
-        rlist, _, xlist = select.select([sock], [], [sock], 0.0)
-    except (ValueError, OSError):
-        return True
-    if not rlist and not xlist:
-        return False
-    prev_timeout = None
-    try:
-        prev_timeout = sock.gettimeout()
-        sock.settimeout(0.0)
-        data = sock.recv(1, socket.MSG_PEEK)
-        return data == b""
-    except (BlockingIOError, TimeoutError, InterruptedError):
-        return False
-    except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
-        return True
-    except OSError as exc:
-        if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
-            return False
-        return True
-    finally:
+
+    def _probe_with_timeout_swap() -> bool:
         try:
-            sock.settimeout(prev_timeout)
-        except OSError:
-            pass
+            rlist, _, xlist = select.select([sock], [], [sock], 0.0)
+        except (ValueError, OSError):
+            return True
+        if not rlist and not xlist:
+            return False
+        prev_timeout = None
+        got_prev = False
+        try:
+            prev_timeout = sock.gettimeout()
+            got_prev = True
+            sock.settimeout(0.0)
+            data = sock.recv(1, socket.MSG_PEEK)
+            return bool(allow_eof) if data == b"" else False
+        except (BlockingIOError, TimeoutError, InterruptedError):
+            return False
+        except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
+            return True
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
+                return False
+            return True
+        finally:
+            if got_prev:
+                try:
+                    sock.settimeout(prev_timeout)
+                except OSError:
+                    pass
+
+    if lock is not None:
+        with lock:
+            return _probe_with_timeout_swap()
+    return _probe_with_timeout_swap()
 
 
 def _check_cancelled(cancel_check: Optional[Callable[[], bool]]) -> None:
@@ -1008,11 +1080,15 @@ class ONNXInferenceRuntime:
                 )
             target_dim = dimensions
 
-        # Process in bounded micro-batches so a client disconnect mid-batch aborts
-        # remaining items promptly without changing per-item embedding outputs.
+        # Process in bounded micro-batches so vectorized ONNX execution stays fast
+        # while a client disconnect mid-batch still aborts remaining items promptly.
         data: List[Dict[str, Any]] = []
         prompt_tokens = 0
-        chunk_size = max(1, int(EMBED_MICRO_BATCH_SIZE))
+        env_override = os.environ.get("LINGER_ONNX_EMBED_MICRO_BATCH_SIZE", "").strip()
+        if env_override:
+            chunk_size = _resolve_embed_micro_batch_size(env_override)
+        else:
+            chunk_size = _resolve_embed_micro_batch_size(EMBED_MICRO_BATCH_SIZE)
         for start in range(0, len(cleaned), chunk_size):
             _check_cancelled(cancel_check)
             chunk_texts = cleaned[start : start + chunk_size]
@@ -1417,14 +1493,22 @@ class _ONNXRequestHandler(BaseHTTPRequestHandler):
         return
 
     def _make_cancel_check(self) -> Callable[[], bool]:
+        allow_eof = _should_abort_on_eof(self.headers, self.request_version)
+        sock_lock = threading.Lock()
         disconnected = False
 
         def _check() -> bool:
             nonlocal disconnected
-            if disconnected:
-                return True
-            if _is_client_socket_disconnected(self.connection):
-                disconnected = True
+            with sock_lock:
+                if disconnected:
+                    return True
+            if _is_client_socket_disconnected(
+                self.connection,
+                allow_eof=allow_eof,
+                lock=sock_lock,
+            ):
+                with sock_lock:
+                    disconnected = True
                 return True
             return False
 

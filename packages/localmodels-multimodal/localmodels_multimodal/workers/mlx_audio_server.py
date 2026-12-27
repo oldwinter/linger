@@ -279,16 +279,23 @@ class MlxAudioBackend:
         *,
         model: str = "",
         language: str = "auto",
+        cancel_check: Optional[Callable[[], bool]] = None,
     ) -> Dict[str, Any]:
         target_model = model or MODEL_ID_QWEN3_ASR_8BIT
         if target_model != MODEL_ID_QWEN3_ASR_8BIT:
             raise ValueError(f"Unsupported MLX Audio ASR model: {target_model}")
+        if cancel_check is not None and cancel_check():
+            raise ClientDisconnectedError("client disconnected before ASR transcription")
 
         started = time.monotonic()
         samples, _sample_rate, duration_s = decode_wav_to_mono_float32(wav_bytes, target_sample_rate=16000)
         qwen_lang = _map_qwen_language(language, for_tts=False)
         with self._lock:
+            if cancel_check is not None and cancel_check():
+                raise ClientDisconnectedError("client disconnected while queued for ASR")
             asr = self._ensure_asr()
+            if cancel_check is not None and cancel_check():
+                raise ClientDisconnectedError("client disconnected after ASR model load")
             gen_kwargs: Dict[str, Any] = {"verbose": False}
             if qwen_lang is not None:
                 gen_kwargs["language"] = qwen_lang
@@ -333,7 +340,11 @@ class MlxAudioBackend:
         sample_rate = 24000
 
         with self._lock:
+            if cancel_check is not None and cancel_check():
+                raise ClientDisconnectedError("client disconnected while queued for TTS synthesis")
             tts = self._ensure_tts()
+            if cancel_check is not None and cancel_check():
+                raise ClientDisconnectedError("client disconnected after TTS model load")
             sample_rate = int(getattr(tts, "sample_rate", 24000) or 24000)
             gen = tts.generate_custom_voice(
                 text=text,
@@ -344,7 +355,14 @@ class MlxAudioBackend:
                 stream=False,
             )
             try:
-                for res in gen:
+                it = iter(gen)
+                while True:
+                    if cancel_check is not None and cancel_check():
+                        raise ClientDisconnectedError("client disconnected during TTS synthesis")
+                    try:
+                        res = next(it)
+                    except StopIteration:
+                        break
                     if cancel_check is not None and cancel_check():
                         raise ClientDisconnectedError("client disconnected during TTS synthesis")
                     if first_chunk_ms is None:
@@ -405,7 +423,11 @@ class MlxAudioBackend:
         first_chunk_ms: Optional[int] = None
 
         with self._lock:
+            if cancel_check is not None and cancel_check():
+                return
             tts = self._ensure_tts()
+            if cancel_check is not None and cancel_check():
+                return
             sample_rate = int(getattr(tts, "sample_rate", 24000) or 24000)
             gen = tts.generate_custom_voice(
                 text=text,
@@ -417,7 +439,14 @@ class MlxAudioBackend:
                 streaming_interval=1.5,
             )
             try:
-                for res in gen:
+                it = iter(gen)
+                while True:
+                    if cancel_check is not None and cancel_check():
+                        return
+                    try:
+                        res = next(it)
+                    except StopIteration:
+                        break
                     if cancel_check is not None and cancel_check():
                         return
                     if getattr(res, "sample_rate", None):

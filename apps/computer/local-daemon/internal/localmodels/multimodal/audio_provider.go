@@ -2905,6 +2905,7 @@ func (p *AudioProvider) Transcribe(ctx context.Context, req localmodels.SpeechTr
 		}
 		httpReq.Header.Set("Authorization", "Bearer "+worker.bearerToken)
 		httpReq.Header.Set("Content-Type", "audio/wav")
+		httpReq.Header.Set("X-Linger-Cancel-On-Close", "1")
 
 		resp, doErr := p.httpClient.Do(httpReq)
 		if doErr != nil {
@@ -3089,6 +3090,7 @@ func (p *AudioProvider) Synthesize(ctx context.Context, req localmodels.TtsSynth
 		}
 		httpReq.Header.Set("Authorization", "Bearer "+worker.bearerToken)
 		httpReq.Header.Set("Content-Type", "application/json")
+		httpReq.Header.Set("X-Linger-Cancel-On-Close", "1")
 
 		resp, doErr := p.httpClient.Do(httpReq)
 		if doErr != nil {
@@ -3269,6 +3271,7 @@ func (p *AudioProvider) SynthesizeStream(
 		}
 		httpReq.Header.Set("Authorization", "Bearer "+worker.bearerToken)
 		httpReq.Header.Set("Content-Type", "application/json")
+		httpReq.Header.Set("X-Linger-Cancel-On-Close", "1")
 
 		resp, doErr := p.httpClient.Do(httpReq)
 		if doErr != nil {

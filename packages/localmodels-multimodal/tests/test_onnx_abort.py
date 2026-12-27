@@ -6,32 +6,65 @@ import base64
 import http.client
 import io
 import json
+import os
 import socket
+import struct
 import sys
 import tempfile
 import threading
 import time
 import unittest
+import wave
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from unittest import mock
 
-import numpy as np
-from PIL import Image
+try:
+    import numpy as np
+except ImportError:  # pragma: no cover - optional dependency in bare stdlib environments
+    np = None  # type: ignore[assignment]
+
+try:
+    from PIL import Image
+except ImportError:  # pragma: no cover - optional dependency in bare stdlib environments
+    Image = None  # type: ignore[assignment]
+
+HAS_NUMPY = np is not None
+HAS_NUMPY_PIL = np is not None and Image is not None
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
 if str(PACKAGE_ROOT) not in sys.path:
     sys.path.insert(0, str(PACKAGE_ROOT))
 
-from localmodels_multimodal.catalog_audio import MODEL_ID_KOKORO_V11  # noqa: E402
+from localmodels_multimodal.catalog_audio import (  # noqa: E402
+    MODEL_ID_FUNASR_NANO,
+    MODEL_ID_KOKORO_V11,
+    MODEL_ID_QWEN3_ASR_8BIT,
+    MODEL_ID_QWEN3_TTS_CUSTOMVOICE,
+)
 from localmodels_multimodal.catalog_onnx import (  # noqa: E402
     ONNX_MODEL_EMBEDDING_ID,
     ONNX_MODEL_OCR_ID,
     ONNX_MODEL_RERANKER_ID,
 )
-from localmodels_multimodal.workers import onnx_server  # noqa: E402
-from localmodels_multimodal.workers._audio_http import LoopbackAudioServer  # noqa: E402
+from localmodels_multimodal.workers import _audio_http, onnx_server  # noqa: E402
+from localmodels_multimodal.workers._audio_http import (  # noqa: E402
+    ClientDisconnectedError,
+    LoopbackAudioServer,
+    is_client_socket_disconnected,
+)
 from localmodels_multimodal.workers.mlx_audio_server import MlxAudioBackend  # noqa: E402
 from localmodels_multimodal.workers.sherpa_audio_server import SherpaAudioBackend  # noqa: E402
+
+
+def _make_tiny_wav_bytes(sample_rate: int = 16000, samples: int = 320) -> bytes:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(struct.pack(f"<{samples}h", *([1000] * samples)))
+    return buf.getvalue()
 
 
 class _FakePort:
@@ -51,11 +84,12 @@ class _FakeTokenizer:
 
 
 class _SlowEmbeddingSession:
-    def __init__(self, per_item_delay_s: float = 0.04) -> None:
-        self.per_item_delay_s = per_item_delay_s
-        self.first_item_started = threading.Event()
+    def __init__(self, per_batch_delay_s: float = 0.04) -> None:
+        self.per_batch_delay_s = per_batch_delay_s
+        self.first_batch_started = threading.Event()
         self.allow_continue = threading.Event()
         self.calls = 0
+        self.batch_sizes: List[int] = []
         self.lock = threading.Lock()
 
     def get_inputs(self) -> List[_FakePort]:
@@ -65,15 +99,16 @@ class _SlowEmbeddingSession:
         return [_FakePort("last_hidden_state", [1, 4, 4])]
 
     def run(self, _outputs: object, feed: Dict[str, Any]) -> List[Any]:
+        batch, seq = feed["input_ids"].shape
         with self.lock:
             self.calls += 1
+            self.batch_sizes.append(int(batch))
             call_num = self.calls
         if call_num == 1:
-            self.first_item_started.set()
+            self.first_batch_started.set()
             self.allow_continue.wait(timeout=2.0)
         else:
-            time.sleep(self.per_item_delay_s)
-        batch, seq = feed["input_ids"].shape
+            time.sleep(self.per_batch_delay_s)
         arr = np.ones((batch, seq, 4), dtype=np.float32)
         return [arr]
 
@@ -146,20 +181,120 @@ class _SlowOCRRecSession:
         return [probs]
 
 
-def _make_raw_http_post(port: int, path: str, token: str, payload: Dict[str, Any]) -> socket.socket:
-    body = json.dumps(payload).encode("utf-8")
-    raw_req = (
-        f"POST {path} HTTP/1.1\r\n"
-        f"Host: 127.0.0.1:{port}\r\n"
-        f"Authorization: Bearer {token}\r\n"
-        "Content-Type: application/json\r\n"
-        f"Content-Length: {len(body)}\r\n"
-        "Connection: close\r\n"
-        "\r\n"
-    ).encode("ascii") + body
+def _make_raw_http_post(
+    port: int,
+    path: str,
+    token: str,
+    payload: Optional[Dict[str, Any]] = None,
+    *,
+    raw_body: Optional[bytes] = None,
+    content_type: str = "application/json",
+    cancel_on_close: Optional[bool] = True,
+    extra_headers: Optional[Dict[str, str]] = None,
+    connection_header: Optional[str] = "close",
+) -> socket.socket:
+    body = raw_body if raw_body is not None else json.dumps(payload or {}).encode("utf-8")
+    header_lines = [
+        f"POST {path} HTTP/1.1",
+        f"Host: 127.0.0.1:{port}",
+        f"Authorization: Bearer {token}",
+        f"Content-Type: {content_type}",
+        f"Content-Length: {len(body)}",
+    ]
+    if connection_header is not None:
+        header_lines.append(f"Connection: {connection_header}")
+    if cancel_on_close is True:
+        header_lines.append("X-Linger-Cancel-On-Close: 1")
+    elif cancel_on_close is False:
+        header_lines.append("X-Linger-Cancel-On-Close: 0")
+    if extra_headers:
+        for key, value in extra_headers.items():
+            header_lines.append(f"{key}: {value}")
+    raw_req = ("\r\n".join(header_lines) + "\r\n\r\n").encode("ascii") + body
     sock = socket.create_connection(("127.0.0.1", port), timeout=5.0)
     sock.sendall(raw_req)
     return sock
+
+
+def _read_all_socket(sock: socket.socket) -> bytes:
+    chunks: List[bytes] = []
+    while True:
+        data = sock.recv(4096)
+        if not data:
+            break
+        chunks.append(data)
+    return b"".join(chunks)
+
+
+class TestAbortHelpersAndBatchConfig(unittest.TestCase):
+    def test_embed_micro_batch_size_default_and_clamping(self) -> None:
+        self.assertEqual(onnx_server.DEFAULT_EMBED_MICRO_BATCH_SIZE, 4)
+        self.assertEqual(onnx_server._resolve_embed_micro_batch_size("4"), 4)
+        self.assertEqual(onnx_server._resolve_embed_micro_batch_size("8"), 8)
+        self.assertEqual(onnx_server._resolve_embed_micro_batch_size("0"), 1)
+        self.assertEqual(onnx_server._resolve_embed_micro_batch_size("-7"), 1)
+        self.assertEqual(onnx_server._resolve_embed_micro_batch_size("128"), 32)
+        self.assertEqual(onnx_server._resolve_embed_micro_batch_size("not-a-number"), 4)
+        with mock.patch.dict(os.environ, {"LINGER_ONNX_EMBED_MICRO_BATCH_SIZE": "6"}, clear=False):
+            self.assertEqual(onnx_server._resolve_embed_micro_batch_size(), 6)
+
+    def test_should_abort_on_eof_opt_in_contract(self) -> None:
+        for fn in (onnx_server._should_abort_on_eof, _audio_http._should_abort_on_eof):
+            self.assertTrue(fn({"X-Linger-Cancel-On-Close": "1"}, "HTTP/1.1"))
+            self.assertFalse(fn({"X-Linger-Cancel-On-Close": "0", "User-Agent": "Go-http-client/1.1"}, "HTTP/1.1"))
+            self.assertTrue(fn({"User-Agent": "Go-http-client/1.1"}, "HTTP/1.1"))
+            self.assertFalse(fn({"User-Agent": "Go-http-client/1.1", "Connection": "close"}, "HTTP/1.1"))
+            self.assertFalse(fn({"User-Agent": "curl/8.5.0"}, "HTTP/1.1"))
+            self.assertFalse(fn({}, "HTTP/1.1"))
+
+    def test_windows_timeout_swap_fallback_serialized_by_lock(self) -> None:
+        """Concurrent threads probing without MSG_DONTWAIT must never leak timeout=0.0."""
+
+        class _FakeSock:
+            def __init__(self) -> None:
+                self._timeout: Optional[float] = 15.0
+                self.min_restored_timeout: Optional[float] = 15.0
+
+            def fileno(self) -> int:
+                return 3
+
+            def gettimeout(self) -> Optional[float]:
+                return self._timeout
+
+            def settimeout(self, val: Optional[float]) -> None:
+                self._timeout = val
+                if val == 0.0:
+                    time.sleep(0.0005)
+
+            def recv(self, _n: int, _flags: int = 0) -> bytes:
+                raise BlockingIOError("would block")
+
+        fake_sock = _FakeSock()
+        sock_lock = threading.Lock()
+        errors: List[Exception] = []
+
+        def _worker() -> None:
+            try:
+                for _ in range(30):
+                    res = is_client_socket_disconnected(fake_sock, allow_eof=True, lock=sock_lock)
+                    if res:
+                        errors.append(AssertionError("expected False on BlockingIOError"))
+            except Exception as exc:  # pragma: no cover
+                errors.append(exc)
+
+        with (
+            mock.patch.object(_audio_http.select, "select", return_value=([fake_sock], [], [])),
+            mock.patch.object(_audio_http, "socket", wraps=socket) as sock_mod,
+        ):
+            delattr(sock_mod, "MSG_DONTWAIT")
+            threads = [threading.Thread(target=_worker) for _ in range(4)]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join(timeout=5.0)
+
+        self.assertEqual(errors, [])
+        self.assertEqual(fake_sock.gettimeout(), 15.0, "socket timeout must never be left at 0.0")
 
 
 class TestONNXServerClientDisconnectAbort(unittest.TestCase):
@@ -204,8 +339,9 @@ class TestONNXServerClientDisconnectAbort(unittest.TestCase):
         finally:
             conn.close()
 
-    def test_embeddings_client_disconnect_aborts_remaining_batch_items(self) -> None:
-        sess = _SlowEmbeddingSession(per_item_delay_s=0.05)
+    @unittest.skipUnless(HAS_NUMPY, "requires numpy")
+    def test_embeddings_client_disconnect_aborts_remaining_micro_batches_and_vectorizes(self) -> None:
+        sess = _SlowEmbeddingSession(per_batch_delay_s=0.05)
         self.runtime._embed_bundle = {
             "sess": sess,
             "onnx_path": self.root / "embed.onnx",
@@ -220,35 +356,90 @@ class TestONNXServerClientDisconnectAbort(unittest.TestCase):
             "model_id": ONNX_MODEL_EMBEDDING_ID,
         }
 
-        texts = [f"document item {i}" for i in range(16)]
-        sock = _make_raw_http_post(self.port, "/v1/embeddings", self.token, {"input": texts})
+        texts = [f"document item {i}" for i in range(24)]
+        # Verify Go-http-client/1.1 keep-alive (controlled Linger client) triggers EOF abort.
+        sock = _make_raw_http_post(
+            self.port,
+            "/v1/embeddings",
+            self.token,
+            {"input": texts},
+            cancel_on_close=None,
+            connection_header=None,
+            extra_headers={"User-Agent": "Go-http-client/1.1"},
+        )
         try:
-            self.assertTrue(sess.first_item_started.wait(timeout=3.0), "first embedding item did not start")
-            # Drop the client TCP socket while item 1 is running.
+            self.assertTrue(sess.first_batch_started.wait(timeout=3.0), "first embedding micro-batch did not start")
             disconnect_at = time.monotonic()
             sock.close()
         finally:
             sess.allow_continue.set()
 
-        # Give the handler thread a brief window to notice EOF between items and exit.
         time.sleep(0.12)
         with sess.lock:
             calls_after_abort = sess.calls
+            observed_batches = list(sess.batch_sizes)
+        self.assertGreater(len(observed_batches), 0)
+        self.assertEqual(
+            observed_batches[0],
+            4,
+            f"expected vectorized micro-batch size 4 (>1), got {observed_batches}",
+        )
         self.assertLessEqual(
             calls_after_abort,
             2,
-            f"expected batch abort after <=2 items out of 16, ran {calls_after_abort}",
+            f"expected batch abort after <=2 micro-batches out of 6, ran {calls_after_abort}",
         )
 
         # Very next request on the same worker must succeed cleanly with all items.
         t_next = time.monotonic()
-        sess.per_item_delay_s = 0.0
-        status, body = self._post_json("/v1/embeddings", {"input": ["alpha", "beta", "gamma"]})
+        sess.per_batch_delay_s = 0.0
+        status, body = self._post_json("/v1/embeddings", {"input": ["alpha", "beta", "gamma", "delta", "epsilon"]})
         self.assertEqual(status, 200)
-        self.assertEqual(len(body.get("data", [])), 3)
+        self.assertEqual(len(body.get("data", [])), 5)
         self.assertLess(time.monotonic() - disconnect_at, 1.0)
         self.assertLess(time.monotonic() - t_next, 1.0)
 
+    @unittest.skipUnless(HAS_NUMPY, "requires numpy")
+    def test_embeddings_generic_http_client_shut_wr_receives_full_200_response(self) -> None:
+        """Generic RFC 9110 client half-closing with SHUT_WR must NOT be aborted."""
+        sess = _SlowEmbeddingSession(per_batch_delay_s=0.01)
+        sess.allow_continue.set()
+        self.runtime._embed_bundle = {
+            "sess": sess,
+            "onnx_path": self.root / "embed.onnx",
+            "trusted_root": self.root,
+            "provider": "CPUExecutionProvider",
+            "tokenizer": _FakeTokenizer(),
+            "config": {"hidden_size": 4},
+            "padding_side": "right",
+            "pad_id": 0,
+            "eos_id": 2,
+            "hidden_size": 4,
+            "model_id": ONNX_MODEL_EMBEDDING_ID,
+        }
+
+        texts = [f"half-close item {i}" for i in range(10)]
+        sock = _make_raw_http_post(
+            self.port,
+            "/v1/embeddings",
+            self.token,
+            {"input": texts},
+            cancel_on_close=None,
+            connection_header="close",
+            extra_headers={"User-Agent": "GenericClient/1.0"},
+        )
+        try:
+            sock.shutdown(socket.SHUT_WR)
+            raw_resp = _read_all_socket(sock)
+        finally:
+            sock.close()
+
+        self.assertIn(b"200 OK", raw_resp, f"expected full 200 OK after SHUT_WR, got {raw_resp!r}")
+        _, _, body_bytes = raw_resp.partition(b"\r\n\r\n")
+        parsed = json.loads(body_bytes.decode("utf-8"))
+        self.assertEqual(len(parsed.get("data", [])), 10)
+
+    @unittest.skipUnless(HAS_NUMPY, "requires numpy")
     def test_rerank_client_disconnect_aborts_remaining_documents(self) -> None:
         sess = _SlowRerankSession(per_doc_delay_s=0.05)
         self.runtime._rerank_bundle = {
@@ -271,6 +462,7 @@ class TestONNXServerClientDisconnectAbort(unittest.TestCase):
             "/v1/rerank",
             self.token,
             {"query": "abort test", "documents": docs},
+            cancel_on_close=True,
         )
         try:
             self.assertTrue(sess.first_doc_started.wait(timeout=3.0), "first rerank doc did not start")
@@ -295,6 +487,7 @@ class TestONNXServerClientDisconnectAbort(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(len(body.get("results", [])), 2)
 
+    @unittest.skipUnless(HAS_NUMPY_PIL, "requires numpy and Pillow")
     def test_ocr_client_disconnect_aborts_remaining_boxes(self) -> None:
         rec_sess = _SlowOCRRecSession(per_box_delay_s=0.05)
         self.runtime._ocr_bundle = {
@@ -317,7 +510,13 @@ class TestONNXServerClientDisconnectAbort(unittest.TestCase):
         Image.new("RGB", (128, 128), color=(255, 255, 255)).save(buf, format="PNG")
         img_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
 
-        sock = _make_raw_http_post(self.port, "/v1/ocr", self.token, {"image_base64": img_b64})
+        sock = _make_raw_http_post(
+            self.port,
+            "/v1/ocr",
+            self.token,
+            {"image_base64": img_b64},
+            cancel_on_close=True,
+        )
         try:
             self.assertTrue(rec_sess.first_box_started.wait(timeout=3.0), "first OCR box did not start")
             sock.close()
@@ -354,6 +553,7 @@ class _SlowFakeSherpaEngine:
         self.first_chunk_emitted = threading.Event()
         self.allow_continue = threading.Event()
         self.chunks_generated = 0
+        self.generate_calls: List[str] = []
         self.finished_event = threading.Event()
         self.lock = threading.Lock()
 
@@ -365,7 +565,9 @@ class _SlowFakeSherpaEngine:
         speed: float = 1.0,
         callback: Any = None,
     ) -> _FakeSherpaAudio:
-        _ = (text, sid, speed)
+        _ = (sid, speed)
+        with self.lock:
+            self.generate_calls.append(text)
         all_samples: List[float] = []
         chunk = [0.25] * 240
         try:
@@ -386,6 +588,32 @@ class _SlowFakeSherpaEngine:
         finally:
             self.finished_event.set()
         return _FakeSherpaAudio(all_samples, sample_rate=self.sample_rate)
+
+
+class _FakeSherpaRecognizer:
+    def __init__(self) -> None:
+        self.first_started = threading.Event()
+        self.allow_finish = threading.Event()
+        self.decode_calls = 0
+        self.lock = threading.Lock()
+
+    def create_stream(self) -> Any:
+        return type(
+            "_Stream",
+            (),
+            {
+                "accept_waveform": lambda self, _sr, _samples: None,
+                "result": type("_Res", (), {"text": "hello world", "lang": "en"})(),
+            },
+        )()
+
+    def decode_stream(self, _stream: Any) -> None:
+        with self.lock:
+            self.decode_calls += 1
+            call_num = self.decode_calls
+        if call_num == 1:
+            self.first_started.set()
+            self.allow_finish.wait(timeout=2.0)
 
 
 class TestAudioWorkerClientDisconnectAbort(unittest.TestCase):
@@ -429,11 +657,11 @@ class TestAudioWorkerClientDisconnectAbort(unittest.TestCase):
                 "voice": "lx_kokoro_zf_001",
                 "stream": True,
             },
+            cancel_on_close=True,
         )
         disconnect_at = time.monotonic()
         try:
             self.assertTrue(engine.first_chunk_emitted.wait(timeout=3.0), "first TTS chunk did not emit")
-            # Read response headers + first chunk bytes so streaming is established.
             initial = sock.recv(4096)
             self.assertIn(b"200 OK", initial)
             disconnect_at = time.monotonic()
@@ -494,6 +722,7 @@ class TestAudioWorkerClientDisconnectAbort(unittest.TestCase):
                 "voice": "lx_kokoro_zf_001",
                 "stream": False,
             },
+            cancel_on_close=True,
         )
         disconnect_at = time.monotonic()
         try:
@@ -508,7 +737,177 @@ class TestAudioWorkerClientDisconnectAbort(unittest.TestCase):
         with engine.lock:
             self.assertLessEqual(engine.chunks_generated, 2)
 
-    def test_mlx_audio_stream_cancels_and_closes_generator(self) -> None:
+    def test_audio_generic_http_client_shut_wr_receives_full_200_response(self) -> None:
+        """Generic RFC 9110 client half-closing with SHUT_WR must still get WAV and ASR 200."""
+        engine = _SlowFakeSherpaEngine(total_chunks=3, chunk_delay_s=0.01)
+        engine.allow_continue.set()
+        self.backend._tts_engine = engine
+        self.backend._tts_provider = "cpu"
+        self.backend._tts_fallback_reason = ""
+        self.backend._active_model = MODEL_ID_KOKORO_V11
+
+        sock = _make_raw_http_post(
+            self.port,
+            "/v1/tts/synthesize",
+            self.token,
+            {
+                "text": "half-close wav test",
+                "model": MODEL_ID_KOKORO_V11,
+                "voice": "lx_kokoro_zf_001",
+                "stream": False,
+            },
+            cancel_on_close=None,
+            connection_header="close",
+            extra_headers={"User-Agent": "GenericClient/1.0"},
+        )
+        try:
+            sock.shutdown(socket.SHUT_WR)
+            raw_resp = _read_all_socket(sock)
+        finally:
+            sock.close()
+
+        self.assertIn(b"200 OK", raw_resp)
+        _, _, wav_body = raw_resp.partition(b"\r\n\r\n")
+        self.assertTrue(wav_body.startswith(b"RIFF"), "expected complete WAV payload after SHUT_WR")
+
+        rec = _FakeSherpaRecognizer()
+        rec.allow_finish.set()
+        self.backend._asr_recognizer = rec
+        self.backend._asr_provider = "cpu"
+        self.backend._asr_fallback_reason = ""
+
+        asr_sock = _make_raw_http_post(
+            self.port,
+            f"/v1/asr/transcribe?model={MODEL_ID_FUNASR_NANO}",
+            self.token,
+            raw_body=_make_tiny_wav_bytes(),
+            content_type="audio/wav",
+            cancel_on_close=None,
+            connection_header="close",
+            extra_headers={"User-Agent": "GenericClient/1.0"},
+        )
+        try:
+            asr_sock.shutdown(socket.SHUT_WR)
+            raw_asr = _read_all_socket(asr_sock)
+        finally:
+            asr_sock.close()
+
+        self.assertIn(b"200 OK", raw_asr)
+        _, _, asr_body = raw_asr.partition(b"\r\n\r\n")
+        parsed = json.loads(asr_body.decode("utf-8"))
+        self.assertEqual(parsed.get("text"), "hello world")
+
+    def test_sherpa_queued_tts_cancelled_while_waiting_never_runs_inference(self) -> None:
+        """A queued synthesis whose client disconnects behind an active request must never invoke generate()."""
+        engine = _SlowFakeSherpaEngine(total_chunks=2, chunk_delay_s=0.0)
+        self.backend._tts_engine = engine
+        self.backend._tts_provider = "cpu"
+        self.backend._tts_fallback_reason = ""
+        self.backend._active_model = MODEL_ID_KOKORO_V11
+
+        # Request 1 holds _tts_lock until we release allow_continue.
+        first_sock = _make_raw_http_post(
+            self.port,
+            "/v1/tts/synthesize",
+            self.token,
+            {
+                "text": "req-1-active",
+                "model": MODEL_ID_KOKORO_V11,
+                "voice": "lx_kokoro_zf_001",
+                "stream": False,
+            },
+            cancel_on_close=True,
+        )
+        queued_sock = None
+        try:
+            self.assertTrue(engine.first_chunk_emitted.wait(timeout=3.0), "request 1 did not acquire lock")
+
+            # Request 2 queues behind _tts_lock, then disconnects before lock is released.
+            queued_sock = _make_raw_http_post(
+                self.port,
+                "/v1/tts/synthesize",
+                self.token,
+                {
+                    "text": "req-2-queued-cancelled",
+                    "model": MODEL_ID_KOKORO_V11,
+                    "voice": "lx_kokoro_zf_001",
+                    "stream": False,
+                },
+                cancel_on_close=True,
+            )
+            time.sleep(0.05)
+            queued_sock.close()
+            queued_sock = None
+            time.sleep(0.03)
+
+            # Release request 1 so request 2 acquires _tts_lock and checks cancel_check().
+            engine.allow_continue.set()
+            first_resp = _read_all_socket(first_sock)
+            self.assertIn(b"200 OK", first_resp)
+        finally:
+            engine.allow_continue.set()
+            first_sock.close()
+            if queued_sock is not None:
+                queued_sock.close()
+
+        time.sleep(0.08)
+        with engine.lock:
+            calls = list(engine.generate_calls)
+        self.assertEqual(
+            calls,
+            ["req-1-active"],
+            f"queued cancelled TTS must never call generate(), saw calls={calls}",
+        )
+
+    def test_sherpa_queued_asr_cancelled_while_waiting_never_runs_transcription(self) -> None:
+        """A queued ASR request whose client disconnects behind an active ASR must never call decode_stream()."""
+        rec = _FakeSherpaRecognizer()
+        self.backend._asr_recognizer = rec
+        self.backend._asr_provider = "cpu"
+        self.backend._asr_fallback_reason = ""
+
+        wav_bytes = _make_tiny_wav_bytes()
+        first_sock = _make_raw_http_post(
+            self.port,
+            f"/v1/asr/transcribe?model={MODEL_ID_FUNASR_NANO}",
+            self.token,
+            raw_body=wav_bytes,
+            content_type="audio/wav",
+            cancel_on_close=True,
+        )
+        queued_sock = None
+        try:
+            self.assertTrue(rec.first_started.wait(timeout=3.0), "first ASR request did not start")
+
+            queued_sock = _make_raw_http_post(
+                self.port,
+                f"/v1/asr/transcribe?model={MODEL_ID_FUNASR_NANO}",
+                self.token,
+                raw_body=wav_bytes,
+                content_type="audio/wav",
+                cancel_on_close=True,
+            )
+            time.sleep(0.05)
+            queued_sock.close()
+            queued_sock = None
+            time.sleep(0.03)
+
+            rec.allow_finish.set()
+            first_resp = _read_all_socket(first_sock)
+            self.assertIn(b"200 OK", first_resp)
+        finally:
+            rec.allow_finish.set()
+            first_sock.close()
+            if queued_sock is not None:
+                queued_sock.close()
+
+        time.sleep(0.08)
+        with rec.lock:
+            calls = rec.decode_calls
+        self.assertEqual(calls, 1, f"queued cancelled ASR must never call decode_stream(), saw {calls}")
+
+    @unittest.skipUnless(HAS_NUMPY, "requires numpy")
+    def test_mlx_audio_stream_checks_cancel_before_next_and_closes_generator(self) -> None:
         closed = False
         produced = 0
 
@@ -547,7 +946,84 @@ class TestAudioWorkerClientDisconnectAbort(unittest.TestCase):
 
         self.assertEqual(len(chunks), 1)
         self.assertTrue(closed, "expected MLX generator to be closed on cancel")
-        self.assertLessEqual(produced, 2)
+        self.assertEqual(
+            produced,
+            1,
+            f"cancel_check must run before next() so zero extra chunks are generated, got {produced}",
+        )
+
+    @unittest.skipUnless(HAS_NUMPY, "requires numpy")
+    def test_mlx_audio_queued_tts_and_asr_cancelled_while_waiting_never_run_inference(self) -> None:
+        tts_calls = 0
+        asr_calls = 0
+
+        class _CountingMlxTTS:
+            sample_rate = 24000
+
+            def generate_custom_voice(self, **_kwargs: Any) -> Any:
+                nonlocal tts_calls
+                tts_calls += 1
+                yield type("_Res", (), {"audio": [0.1] * 120, "sample_rate": 24000})()
+
+        class _CountingMlxASR:
+            def generate(self, *_args: Any, **_kwargs: Any) -> Any:
+                nonlocal asr_calls
+                asr_calls += 1
+                return type("_Res", (), {"text": "should not run", "language": "en"})()
+
+        backend = MlxAudioBackend(asr_dir=Path(self.td.name), tts_dir=Path(self.td.name))
+        backend._tts_model = _CountingMlxTTS()
+        backend._asr_model = _CountingMlxASR()
+
+        cancelled_tts = False
+        cancelled_asr = False
+        tts_err: List[BaseException] = []
+        asr_err: List[BaseException] = []
+
+        # Hold backend._lock while both queued requests wait, then mark cancelled before releasing.
+        with backend._lock:
+            t1 = threading.Thread(
+                target=lambda: _capture_exc(
+                    tts_err,
+                    lambda: backend.synthesize_wav(
+                        text="queued mlx tts",
+                        model=MODEL_ID_QWEN3_TTS_CUSTOMVOICE,
+                        cancel_check=lambda: cancelled_tts,
+                    ),
+                ),
+            )
+            t2 = threading.Thread(
+                target=lambda: _capture_exc(
+                    asr_err,
+                    lambda: backend.transcribe(
+                        _make_tiny_wav_bytes(),
+                        model=MODEL_ID_QWEN3_ASR_8BIT,
+                        cancel_check=lambda: cancelled_asr,
+                    ),
+                ),
+            )
+            t1.start()
+            t2.start()
+            time.sleep(0.05)
+            cancelled_tts = True
+            cancelled_asr = True
+
+        t1.join(timeout=2.0)
+        t2.join(timeout=2.0)
+
+        self.assertEqual(tts_calls, 0, "queued cancelled MLX TTS must not run inference")
+        self.assertEqual(asr_calls, 0, "queued cancelled MLX ASR must not run inference")
+        self.assertEqual(len(tts_err), 1)
+        self.assertIsInstance(tts_err[0], ClientDisconnectedError)
+        self.assertEqual(len(asr_err), 1)
+        self.assertIsInstance(asr_err[0], ClientDisconnectedError)
+
+
+def _capture_exc(bucket: List[BaseException], fn: Any) -> None:
+    try:
+        fn()
+    except BaseException as exc:  # noqa: BLE001
+        bucket.append(exc)
 
 
 if __name__ == "__main__":

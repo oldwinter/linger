@@ -34,8 +34,51 @@ class ClientDisconnectedError(Exception):
     """Raised when an HTTP audio client closes its connection mid-synthesis."""
 
 
-def is_client_socket_disconnected(sock: Any) -> bool:
-    """Return True if the HTTP peer closed or reset the client TCP socket."""
+def _should_abort_on_eof(headers: Any, request_version: str) -> bool:
+    """Return True only when the client participates in the full-duplex EOF-cancel contract.
+
+    Standard HTTP/1.1 clients may half-close their write side (SHUT_WR) after
+    sending a request while waiting for the response; treating a plain FIN/EOF
+    as disconnect would drop their response. EOF-peek cancellation is therefore
+    enabled only when:
+    - the request explicitly sets ``X-Linger-Cancel-On-Close: 1`` (and disabled
+      when set to ``0``), or
+    - the caller is Go's standard ``Go-http-client/`` over HTTP/1.1 keep-alive
+      (without ``Connection: close``), which never sends SHUT_WR before reading
+      the response body.
+    """
+    opt = (headers.get("X-Linger-Cancel-On-Close") or "").strip().lower()
+    if opt in ("1", "true", "yes"):
+        return True
+    if opt in ("0", "false", "no"):
+        return False
+    user_agent = (headers.get("User-Agent") or "").strip()
+    if not user_agent.startswith("Go-http-client/"):
+        return False
+    if (request_version or "").upper() != "HTTP/1.1":
+        return False
+    conn_tokens = {
+        tok.strip().lower()
+        for tok in (headers.get("Connection") or "").split(",")
+        if tok.strip()
+    }
+    return "close" not in conn_tokens
+
+
+def is_client_socket_disconnected(
+    sock: Any,
+    *,
+    allow_eof: bool = True,
+    lock: Optional[threading.Lock] = None,
+) -> bool:
+    """Return True if the HTTP peer closed or reset the client TCP socket.
+
+    When ``allow_eof`` is False, a clean FIN/EOF (``recv == b""``) is ignored
+    so RFC 9110 half-closed (``SHUT_WR``) clients still receive their response,
+    while hard TCP resets still abort immediately. On platforms without
+    ``MSG_DONTWAIT`` (Windows), ``lock`` serializes timeout swap/restore across
+    threads sharing the same socket so ``timeout=0.0`` is never leaked.
+    """
     if sock is None:
         return False
     try:
@@ -46,7 +89,7 @@ def is_client_socket_disconnected(sock: Any) -> bool:
     if hasattr(socket, "MSG_PEEK") and hasattr(socket, "MSG_DONTWAIT"):
         try:
             data = sock.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT)
-            return data == b""
+            return bool(allow_eof) if data == b"" else False
         except (BlockingIOError, InterruptedError):
             return False
         except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
@@ -55,31 +98,41 @@ def is_client_socket_disconnected(sock: Any) -> bool:
             if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
                 return False
             return True
-    try:
-        rlist, _, xlist = select.select([sock], [], [sock], 0.0)
-    except (ValueError, OSError):
-        return True
-    if not rlist and not xlist:
-        return False
-    prev_timeout = None
-    try:
-        prev_timeout = sock.gettimeout()
-        sock.settimeout(0.0)
-        data = sock.recv(1, socket.MSG_PEEK)
-        return data == b""
-    except (BlockingIOError, TimeoutError, InterruptedError):
-        return False
-    except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
-        return True
-    except OSError as exc:
-        if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
-            return False
-        return True
-    finally:
+
+    def _probe_with_timeout_swap() -> bool:
         try:
-            sock.settimeout(prev_timeout)
-        except OSError:
-            pass
+            rlist, _, xlist = select.select([sock], [], [sock], 0.0)
+        except (ValueError, OSError):
+            return True
+        if not rlist and not xlist:
+            return False
+        prev_timeout = None
+        got_prev = False
+        try:
+            prev_timeout = sock.gettimeout()
+            got_prev = True
+            sock.settimeout(0.0)
+            data = sock.recv(1, socket.MSG_PEEK)
+            return bool(allow_eof) if data == b"" else False
+        except (BlockingIOError, TimeoutError, InterruptedError):
+            return False
+        except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
+            return True
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
+                return False
+            return True
+        finally:
+            if got_prev:
+                try:
+                    sock.settimeout(prev_timeout)
+                except OSError:
+                    pass
+
+    if lock is not None:
+        with lock:
+            return _probe_with_timeout_swap()
+    return _probe_with_timeout_swap()
 
 
 def _accepts_kwarg(fn: Callable[..., Any], name: str) -> bool:
@@ -451,14 +504,22 @@ class _AudioRequestHandler(BaseHTTPRequestHandler):
         return bool(provided) and hmac.compare_digest(provided, expected)
 
     def _make_cancel_check(self) -> Callable[[], bool]:
+        allow_eof = _should_abort_on_eof(self.headers, self.request_version)
+        sock_lock = threading.Lock()
         disconnected = False
 
         def _check() -> bool:
             nonlocal disconnected
-            if disconnected:
-                return True
-            if is_client_socket_disconnected(self.connection):
-                disconnected = True
+            with sock_lock:
+                if disconnected:
+                    return True
+            if is_client_socket_disconnected(
+                self.connection,
+                allow_eof=allow_eof,
+                lock=sock_lock,
+            ):
+                with sock_lock:
+                    disconnected = True
                 return True
             return False
 
@@ -582,7 +643,18 @@ class _AudioRequestHandler(BaseHTTPRequestHandler):
                     raw_body,
                     qs,
                 )
-                result = srv.backend.transcribe(wav_bytes, model=model, language=language)
+                cancel_check = self._make_cancel_check()
+                if cancel_check():
+                    raise ClientDisconnectedError("client disconnected before ASR transcription")
+                asr_kwargs: Dict[str, Any] = {
+                    "model": model,
+                    "language": language,
+                }
+                if _accepts_kwarg(srv.backend.transcribe, "cancel_check"):
+                    asr_kwargs["cancel_check"] = cancel_check
+                result = srv.backend.transcribe(wav_bytes, **asr_kwargs)
+                if cancel_check():
+                    raise ClientDisconnectedError("client disconnected before ASR response write")
                 self._send_json(200, result)
                 return
 

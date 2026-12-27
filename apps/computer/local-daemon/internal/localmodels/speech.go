@@ -1526,7 +1526,7 @@ func (s *SpeechLibrary) transcribeOnSidecar(ctx context.Context, audioBytes []by
 		return SpeechTranscribeResult{}, err
 	}
 	result, err := s.postTranscription(ctx, baseURL, keyFile, audioBytes, req)
-	if err != nil && ctx.Err() == nil && isRetryableSidecarDialError(err) {
+	if isRetryableSidecarDialError(ctx, err) {
 		// Sidecar may have exited after idle stop; restart once and retry.
 		baseURL, keyFile, startErr := s.ensureSidecar(ctx, true)
 		if startErr != nil {
@@ -2802,9 +2802,20 @@ func decodeSpeechFallbackDetail(raw json.RawMessage) string {
 	return clip(string(trimmed), 1000)
 }
 
-func isRetryableSidecarDialError(err error) bool {
-	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+func isRetryableSidecarDialError(ctx context.Context, err error) bool {
+	if err == nil {
 		return false
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		// Caller context is still active, so DeadlineExceeded came from a
+		// per-attempt dial or request timeout and remains retryable.
+		return true
 	}
 	var netErr net.Error
 	if errors.As(err, &netErr) {

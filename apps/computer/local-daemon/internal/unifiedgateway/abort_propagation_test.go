@@ -476,12 +476,19 @@ func TestUnifiedGatewayEmbeddingsAndTTSAbortPropagation(t *testing.T) {
 }
 
 type blockingSSEReader struct {
+	enteredCh  chan struct{}
+	enterOnce  sync.Once
 	closedCh   chan struct{}
 	closeOnce  sync.Once
 	closeCount atomic.Int32
 }
 
 func (b *blockingSSEReader) Read(_ []byte) (int, error) {
+	b.enterOnce.Do(func() {
+		if b.enteredCh != nil {
+			close(b.enteredCh)
+		}
+	})
 	<-b.closedCh
 	return 0, io.EOF
 }
@@ -496,7 +503,10 @@ func (b *blockingSSEReader) Close() error {
 
 func TestCancelClosingReadCloserUnblocksBlockedSSERead(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
-	rawBody := &blockingSSEReader{closedCh: make(chan struct{})}
+	rawBody := &blockingSSEReader{
+		enteredCh: make(chan struct{}),
+		closedCh:  make(chan struct{}),
+	}
 	body := newCancelClosingReadCloser(ctx, rawBody)
 	defer func() { _ = body.Close() }()
 
@@ -504,6 +514,12 @@ func TestCancelClosingReadCloserUnblocksBlockedSSERead(t *testing.T) {
 	go func() {
 		errCh <- readOpenAISSE(ctx, body, func([]byte) error { return nil })
 	}()
+
+	select {
+	case <-rawBody.enteredCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for readOpenAISSE to enter blocked Read")
+	}
 
 	cancelAt := time.Now()
 	cancel()
@@ -523,5 +539,247 @@ func TestCancelClosingReadCloserUnblocksBlockedSSERead(t *testing.T) {
 	}
 	if got := rawBody.closeCount.Load(); got != 1 {
 		t.Fatalf("expected rawBody.Close() called once, got %d", got)
+	}
+}
+
+type failingReadCloser struct {
+	err error
+}
+
+func (f *failingReadCloser) Read(_ []byte) (int, error) {
+	return 0, f.err
+}
+
+func (f *failingReadCloser) Close() error {
+	return nil
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func TestUnifiedGatewayIndependentUpstreamTimeoutAndCancelNotMisclassifiedAs499(t *testing.T) {
+	endpoints := []struct {
+		name          string
+		path          string
+		nonStreamBody string
+		streamBody    string
+		streamErrHint string
+	}{
+		{
+			name:          "openai_chat",
+			path:          "/v1/chat/completions",
+			nonStreamBody: `{"model":"qwen-local","stream":false,"messages":[{"role":"user","content":"hi"}]}`,
+			streamBody:    `{"model":"qwen-local","stream":true,"messages":[{"role":"user","content":"hi"}]}`,
+			streamErrHint: "error",
+		},
+		{
+			name:          "openai_responses",
+			path:          "/v1/responses",
+			nonStreamBody: `{"model":"qwen-local","stream":false,"input":"hi"}`,
+			streamBody:    `{"model":"qwen-local","stream":true,"input":"hi"}`,
+			streamErrHint: "response.failed",
+		},
+		{
+			name:          "anthropic_messages",
+			path:          "/v1/messages",
+			nonStreamBody: `{"model":"qwen-local","stream":false,"max_tokens":32,"messages":[{"role":"user","content":"hi"}]}`,
+			streamBody:    `{"model":"qwen-local","stream":true,"max_tokens":32,"messages":[{"role":"user","content":"hi"}]}`,
+			streamErrHint: "event: error",
+		},
+	}
+
+	scenarios := []struct {
+		name            string
+		transport       roundTripFunc
+		wantHTTPStatus  int
+		wantMetricState string
+	}{
+		{
+			name: "header_timeout_deadline_exceeded",
+			transport: func(_ *http.Request) (*http.Response, error) {
+				return nil, context.DeadlineExceeded
+			},
+			wantHTTPStatus:  http.StatusGatewayTimeout,
+			wantMetricState: "failed",
+		},
+		{
+			name: "header_independent_upstream_cancel",
+			transport: func(_ *http.Request) (*http.Response, error) {
+				return nil, context.Canceled
+			},
+			wantHTTPStatus:  http.StatusBadGateway,
+			wantMetricState: "failed",
+		},
+		{
+			name: "body_read_independent_upstream_cancel",
+			transport: func(_ *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       &failingReadCloser{err: context.Canceled},
+				}, nil
+			},
+			wantHTTPStatus:  http.StatusBadGateway,
+			wantMetricState: "failed",
+		},
+		{
+			name: "body_read_upstream_deadline_exceeded",
+			transport: func(_ *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       &failingReadCloser{err: context.DeadlineExceeded},
+				}, nil
+			},
+			wantHTTPStatus:  http.StatusGatewayTimeout,
+			wantMetricState: "failed",
+		},
+	}
+
+	for _, ep := range endpoints {
+		for _, sc := range scenarios {
+			t.Run(ep.name+"/"+sc.name+"/non_stream", func(t *testing.T) {
+				cat := &fakeCatalog{
+					models: []ModelInfo{{
+						ID:             "qwen-local",
+						Name:           "Qwen Local",
+						Kind:           ModelKindLLM,
+						Capabilities:   []string{CapabilityChat},
+						PiModel:        "localmodels-lib/qwen-local",
+						State:          "loaded",
+						BaseURL:        "http://127.0.0.1:18080",
+						ServedModel:    "qwen-local",
+						Installed:      true,
+						MaxConcurrency: 1,
+					}},
+				}
+				port := freeLoopbackPort(t)
+				svc, err := NewService(Options{
+					StateDirectory: t.TempDir(),
+					Catalog:        cat,
+					HTTPClient:     &http.Client{Transport: sc.transport},
+				})
+				if err != nil {
+					t.Fatalf("NewService: %v", err)
+				}
+				defer svc.Close(context.Background())
+				if _, err := svc.UpdateConfig(context.Background(), ConfigPatch{Port: &port}); err != nil {
+					t.Fatalf("UpdateConfig: %v", err)
+				}
+				if _, err := svc.Start(); err != nil {
+					t.Fatalf("Start: %v", err)
+				}
+				apiKey, _ := svc.SecretAPIKey()
+				req, err := http.NewRequestWithContext(
+					t.Context(),
+					http.MethodPost,
+					fmt.Sprintf("http://127.0.0.1:%d%s", port, ep.path),
+					strings.NewReader(ep.nonStreamBody),
+				)
+				if err != nil {
+					t.Fatalf("new request: %v", err)
+				}
+				req.Header.Set("Authorization", "Bearer "+apiKey)
+				req.Header.Set("Content-Type", "application/json")
+
+				client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+				resp, err := client.Do(req)
+				if err != nil {
+					t.Fatalf("POST %s: %v", ep.path, err)
+				}
+				defer func() { _ = resp.Body.Close() }()
+				raw, err := io.ReadAll(resp.Body)
+				if err != nil {
+					t.Fatalf("read body: %v", err)
+				}
+				if resp.StatusCode != sc.wantHTTPStatus {
+					t.Fatalf("status=%d body=%q, want %d (must never be 499 or empty 200)", resp.StatusCode, string(raw), sc.wantHTTPStatus)
+				}
+				if len(strings.TrimSpace(string(raw))) == 0 {
+					t.Fatalf("expected non-empty error body for status %d", resp.StatusCode)
+				}
+				metrics := svc.Metrics()
+				if len(metrics.Recent) == 0 {
+					t.Fatalf("expected recorded metric")
+				}
+				rec := metrics.Recent[len(metrics.Recent)-1]
+				if rec.Status != sc.wantHTTPStatus || rec.State != sc.wantMetricState {
+					t.Fatalf("metric = %+v, want status=%d state=%q (not 499/cancelled)", rec, sc.wantHTTPStatus, sc.wantMetricState)
+				}
+			})
+		}
+
+		t.Run(ep.name+"/stream_body_independent_upstream_cancel", func(t *testing.T) {
+			cat := &fakeCatalog{
+				models: []ModelInfo{{
+					ID:             "qwen-local",
+					Name:           "Qwen Local",
+					Kind:           ModelKindLLM,
+					Capabilities:   []string{CapabilityChat},
+					PiModel:        "localmodels-lib/qwen-local",
+					State:          "loaded",
+					BaseURL:        "http://127.0.0.1:18080",
+					ServedModel:    "qwen-local",
+					Installed:      true,
+					MaxConcurrency: 1,
+				}},
+			}
+			port := freeLoopbackPort(t)
+			svc, err := NewService(Options{
+				StateDirectory: t.TempDir(),
+				Catalog:        cat,
+				HTTPClient: &http.Client{Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+						Body:       &failingReadCloser{err: context.Canceled},
+					}, nil
+				})},
+			})
+			if err != nil {
+				t.Fatalf("NewService: %v", err)
+			}
+			defer svc.Close(context.Background())
+			if _, err := svc.UpdateConfig(context.Background(), ConfigPatch{Port: &port}); err != nil {
+				t.Fatalf("UpdateConfig: %v", err)
+			}
+			if _, err := svc.Start(); err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			apiKey, _ := svc.SecretAPIKey()
+			req, _ := http.NewRequestWithContext(
+				t.Context(),
+				http.MethodPost,
+				fmt.Sprintf("http://127.0.0.1:%d%s", port, ep.path),
+				strings.NewReader(ep.streamBody),
+			)
+			req.Header.Set("Authorization", "Bearer "+apiKey)
+			req.Header.Set("Content-Type", "application/json")
+
+			client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatalf("POST %s stream: %v", ep.path, err)
+			}
+			defer func() { _ = resp.Body.Close() }()
+			raw, err := io.ReadAll(resp.Body)
+			if err != nil {
+				t.Fatalf("read stream body: %v", err)
+			}
+			if !strings.Contains(string(raw), ep.streamErrHint) {
+				t.Fatalf("expected SSE error containing %q when upstream cancels independently, got %q", ep.streamErrHint, string(raw))
+			}
+			metrics := svc.Metrics()
+			if len(metrics.Recent) == 0 {
+				t.Fatalf("expected recorded metric")
+			}
+			rec := metrics.Recent[len(metrics.Recent)-1]
+			if rec.Status != http.StatusBadGateway || rec.State != "failed" {
+				t.Fatalf("metric = %+v, want status=502 state=failed (not 499/cancelled)", rec)
+			}
+		})
 	}
 }

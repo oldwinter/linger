@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"os/exec"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -26,7 +28,35 @@ const (
 	piInvalidToolCallRetryText  = "Your previous tool call failed validation (invalid_tool_call). Retry using only a declared tool name and strictly valid JSON arguments matching its schema, or answer directly without calling a tool."
 )
 
-var piAbortBudget = 2 * time.Second
+var (
+	piAbortBudget   = 2 * time.Second
+	piAbortKillWait = 500 * time.Millisecond
+	// piAbortSignal replaces process.Signal inside urgent abort teardown in tests.
+	piAbortSignal atomic.Pointer[func(*exec.Cmd, syscall.Signal) error]
+)
+
+func piSignal(cmd *exec.Cmd, sig syscall.Signal) error {
+	if fn := piAbortSignal.Load(); fn != nil {
+		return (*fn)(cmd, sig)
+	}
+	return process.Signal(cmd, sig)
+}
+
+func (p *piProcess) exitErr() error {
+	if p == nil {
+		return nil
+	}
+	if p.exited != nil && !piDone(p.exited) {
+		return nil
+	}
+	return p.waitErr
+}
+
+func (t *piTurn) isSettledCleanly() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.settledClosed && !t.settleAborted && !t.aborted && t.failure == ""
+}
 
 // drive runs the startup exchange, waits for the turn to settle (and runs any
 // stop-hook continuation on the same bound Pi process), then parks the process
@@ -402,12 +432,10 @@ func (t *piTurn) finish(began time.Time, status, failure, startupFailureCode str
 	}
 	// Closing stdin during stop can make Pi exit cleanly without emitting agent_settled.
 	endedBeforeStop := piDone(p.closed) || piDone(p.exited)
-	t.mu.Lock()
-	settledCleanly := t.settledClosed && !t.settleAborted && !t.aborted && t.failure == ""
-	t.mu.Unlock()
+	settledCleanly := t.isSettledCleanly()
 	var confirmed bool
 	if interrupted && !settledCleanly && !endedBeforeStop {
-		confirmed = p.stopAfterAbort()
+		confirmed = p.stopAfterAbortIfUnsettled(t.isSettledCleanly)
 	} else {
 		confirmed = p.stop()
 	}
@@ -424,8 +452,8 @@ func (t *piTurn) finish(began time.Time, status, failure, startupFailureCode str
 	} else if status == statusCompleted {
 		status, failure = t.settledStatus(false)
 	}
-	if (status == statusAborted || status == piStatusCancelled) && p.waitErr != nil && !p.terminated.Load() {
-		status, failure = statusFailed, "Pi exited unsuccessfully: "+p.waitErr.Error()
+	if (status == statusAborted || status == piStatusCancelled) && !p.terminated.Load() && p.exitErr() != nil {
+		status, failure = statusFailed, "Pi exited unsuccessfully: "+p.exitErr().Error()
 		interrupted = false
 	}
 	outcome := t.outcomeFor(began, status, failure)
@@ -434,7 +462,7 @@ func (t *piTurn) finish(began time.Time, status, failure, startupFailureCode str
 	}
 	outcome.ExitConfirmed, outcome.ExitUnconfirmed = confirmed, !confirmed
 	if status == statusFailed && !interrupted && !p.terminated.Load() {
-		if p.cmd != nil {
+		if p.cmd != nil && (p.exited == nil || piDone(p.exited)) {
 			mergeProcessExitDiagnostics(&outcome.Diagnostics, p.cmd.ProcessState)
 		}
 		if outcome.Error != "" {
@@ -534,37 +562,84 @@ func (t *piTurn) abortQueue() (accepted, empty bool) {
 // active upstream HTTP streams promptly instead of blocking for the full idle
 // exit budget.
 func (p *piProcess) stopAfterAbort() bool {
-	return p.res.stop(p.stopTreeUrgent)
+	return p.stopAfterAbortIfUnsettled(nil)
 }
 
-func (p *piProcess) stopTreeUrgent() bool {
-	go func() { _ = p.stdin.Close() }()
+func (p *piProcess) stopAfterAbortIfUnsettled(isSettled func() bool) bool {
+	return p.res.stop(func() bool {
+		return p.stopTreeUrgent(isSettled)
+	})
+}
+
+func (p *piProcess) stopTreeUrgent(isSettled func() bool) bool {
+	go func() {
+		if p.stdin != nil {
+			_ = p.stdin.Close()
+		}
+	}()
 	exitWait := min(piExitWait, piAbortExitWait)
 	termWait := min(piTermWait, piAbortTermWait)
-	exited := false
-	if !isFastShutdown() && exitWait > 0 {
+	exited := p.exited != nil && piDone(p.exited)
+	if !exited && p.exited != nil && !isFastShutdown() && exitWait > 0 {
 		exited = piWaitClosed(p.exited, exitWait)
+	}
+	if !exited && p.exited != nil && isSettled != nil && isSettled() {
+		// Normal agent_settled arrived during the short abort exit grace window;
+		// stop urgent escalation and grant the remaining graceful stdin-EOF window.
+		if !isFastShutdown() {
+			if extra := piExitWait - exitWait; extra > 0 {
+				exited = piWaitClosed(p.exited, extra)
+			}
+		}
 	}
 	if !exited {
 		p.terminated.Store(true)
-		_ = process.Signal(p.cmd, syscall.SIGTERM)
-		if !piWaitClosed(p.exited, termWait) {
-			_ = process.Signal(p.cmd, syscall.SIGKILL)
-			go func() { _ = p.stdout.Close() }()
-			<-p.exited
+		_ = piSignal(p.cmd, syscall.SIGTERM)
+		waitAfterTerm := termWait
+		if isSettled != nil && isSettled() {
+			waitAfterTerm = piTermWait
+		}
+		if p.exited != nil {
+			exited = piWaitClosed(p.exited, waitAfterTerm)
+		}
+		if !exited && p.exited != nil && isSettled != nil && isSettled() {
+			// Settlement arrived during the short SIGTERM window; extend to the full
+			// graceful SIGTERM budget before escalating to SIGKILL.
+			if extra := piTermWait - waitAfterTerm; extra > 0 {
+				exited = piWaitClosed(p.exited, extra)
+			}
+		}
+		if !exited {
+			_ = piSignal(p.cmd, syscall.SIGKILL)
+			go func() {
+				if p.stdout != nil {
+					_ = p.stdout.Close()
+				}
+			}()
+			if p.exited != nil {
+				exited = piWaitClosed(p.exited, piAbortKillWait)
+			}
 		}
 	}
 	if !piTreeGone(p.cmd, piGroupGrace) {
-		_ = process.Signal(p.cmd, syscall.SIGKILL)
+		_ = piSignal(p.cmd, syscall.SIGKILL)
 	}
-	confirmed := piTreeGone(p.cmd, piGroupConfirmWait)
+	confirmed := exited && piTreeGone(p.cmd, piGroupConfirmWait)
 	if p.lineageOpID != "" {
 		_ = process.ReapOperationLineage(p.lineageOpID, p.workDir)
 	}
-	if !piWaitClosed(p.closed, piChildPipeDrain) {
-		go func() { _ = p.stdout.Close() }()
+	pipeDrain := piChildPipeDrain
+	if !exited {
+		pipeDrain = min(pipeDrain, piAbortKillWait)
 	}
-	if p.stderrDone != nil && !piWaitClosed(p.stderrDone, piChildPipeDrain) {
+	if p.closed != nil && !piWaitClosed(p.closed, pipeDrain) {
+		go func() {
+			if p.stdout != nil {
+				_ = p.stdout.Close()
+			}
+		}()
+	}
+	if p.stderrDone != nil && !piWaitClosed(p.stderrDone, pipeDrain) {
 		go func() {
 			if p.stderrR != nil {
 				_ = p.stderrR.Close()
@@ -572,7 +647,9 @@ func (p *piProcess) stopTreeUrgent() bool {
 		}()
 	}
 	if !confirmed {
-		p.front.Close()
+		if p.front != nil {
+			p.front.Close()
+		}
 		return false
 	}
 	p.release()
@@ -598,8 +675,8 @@ func (t *piTurn) settledStatus(abortAccepted bool) (string, string) {
 		return statusFailed, failure
 	case !sawAssistant:
 		return statusFailed, "Pi settled without an assistant result"
-	case p.waitErr != nil:
-		return statusFailed, "Pi exited unsuccessfully: " + p.waitErr.Error()
+	case !p.terminated.Load() && p.exitErr() != nil:
+		return statusFailed, "Pi exited unsuccessfully: " + p.exitErr().Error()
 	}
 	if !t.oneShot {
 		if err := piValidateSession(p.sessionDir, p.sessionID, p.contextDir); err != nil {
