@@ -125,14 +125,12 @@ import { MessageCard } from "./message-card";
 import { AgentMessageReceiptsSlot } from "./action-receipt/action-receipt-slot";
 import { MessageReplyTelemetrySlot } from "./reply-telemetry-lingerx/reply-telemetry-slot";
 import { readAloudMessages } from "../read-aloud-lingerx/read-aloud.messages";
+import { toggleMessageReadAloudLazy } from "../read-aloud-lingerx/read-aloud-launcher";
 import {
   MessageReadAloudSlot,
   resolveReadableAssistantText,
 } from "../read-aloud-lingerx/read-aloud-slot";
-import {
-  stopReadAloud,
-  useIsMessageReadingAloud,
-} from "../read-aloud-lingerx/read-aloud-store";
+import { useIsMessageReadingAloud } from "../read-aloud-lingerx/read-aloud-store";
 import { MessageTruncationContinueSlot } from "./truncation-continue-lingerx/truncation-continue-slot";
 import { AdaptiveMessageBody } from "./adaptive-message-body";
 import { BlockQuoteSource, MessageMarkdown } from "./message-markdown";
@@ -1504,28 +1502,15 @@ function ConversationMessageActions({
   const isReadingAloud = useIsMessageReadingAloud(message.id);
   const handleToggleReadAloud = () => {
     if (!readAloudEligible || !queryClient) return;
-    if (isReadingAloud) {
-      stopReadAloud();
-      return;
-    }
-    void import("../read-aloud-lingerx/read-aloud-controller")
-      .then(({ toggleMessageReadAloud }) => {
-        toggleMessageReadAloud({
-          client: runtime?.client,
-          fallbackLanguage: language === "zh-CN" ? "zh" : "en",
-          messageId: message.id,
-          queryClient,
-          rawText: readAloudText,
-          roomId: message.room_id,
-          tenantId,
-        });
-      })
-      .catch(() => {
-        showToast({
-          message: translate(readAloudMessages.playbackFailedToast),
-          tone: "neutral",
-        });
-      });
+    toggleMessageReadAloudLazy({
+      client: runtime?.client,
+      fallbackLanguage: language === "zh-CN" ? "zh" : "en",
+      messageId: message.id,
+      queryClient,
+      rawText: readAloudText,
+      roomId: message.room_id,
+      tenantId,
+    });
   };
   const devMode = useOptionalDeveloperMode();
   const canFork = !hasCardPayload && message.message_kind === "conversation";
