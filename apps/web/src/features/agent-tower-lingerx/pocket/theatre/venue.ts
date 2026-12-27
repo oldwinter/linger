@@ -1,0 +1,89 @@
+import { FileLoader } from "three";
+import { disposeTree } from "../../geometry";
+import { loadFigure } from "../figure-model";
+import { studio } from "./studio.js";
+import { performanceStage } from "./stage.js";
+import { transport, type Playback, type Settings } from "./transport";
+import mixUrl from "./mix.wav?url";
+
+export const cast = ["band_01", "beat_12", "note_01"] as const;
+
+export function openVenue(
+  canvas: HTMLCanvasElement,
+  film: HTMLVideoElement,
+  guest: string,
+  current: () => Settings,
+  ready: (mode: "live" | "film", player: ReturnType<typeof transport>) => void,
+  publish: (state: Playback) => void,
+) {
+  const scope = new AbortController();
+  const { signal } = scope;
+  let player: ReturnType<typeof transport> | undefined;
+  let room: ReturnType<typeof studio> | undefined;
+  let context: WebGL2RenderingContext | null = null;
+  let flat = false;
+
+  function release() {
+    if (player) player.dispose();
+    else if (room) room.dispose();
+    else if (context && !context.isContextLost())
+      context.getExtension("WEBGL_lose_context")?.loseContext();
+    player = undefined;
+    room = undefined;
+    context = null;
+  }
+
+  function fallback() {
+    if (signal.aborted || flat) return;
+    flat = true;
+    canvas.removeEventListener("webglcontextlost", fallback);
+    release();
+    player = transport(canvas, film, undefined, current(), publish);
+    ready("film", player);
+  }
+  async function enter() {
+    // Defer allocation until React commits the mount, including in Strict Mode.
+    await Promise.resolve();
+    if (signal.aborted) return;
+    context = canvas.getContext("webgl2", {
+      powerPreference: "high-performance",
+    });
+    const gl = context;
+    if (!gl?.getExtension("EXT_color_buffer_float")) return fallback();
+    canvas.addEventListener("webglcontextlost", fallback, { signal });
+    const loader = new FileLoader().setResponseType("arraybuffer");
+    const [music, ...models] = await Promise.allSettled([
+      loader.loadAsync(mixUrl),
+      ...cast.map(loadFigure),
+    ] as const);
+    const ensemble = models.flatMap((result) =>
+      result.status === "fulfilled" ? [result.value] : [],
+    );
+    if (
+      signal.aborted ||
+      flat ||
+      music.status !== "fulfilled" ||
+      typeof music.value === "string" ||
+      ensemble.length !== cast.length
+    ) {
+      ensemble.forEach((model) => disposeTree(model));
+      return fallback();
+    }
+    room = studio(canvas, gl);
+    const index = cast.findIndex((id) => id === guest);
+    const stage = performanceStage(room, ensemble, index < 0 ? 1 : index);
+    player = transport(
+      canvas,
+      film,
+      { stage, wav: music.value },
+      current(),
+      publish,
+    );
+    ready("live", player);
+  }
+  void enter().catch(fallback);
+  return () => {
+    scope.abort();
+    release();
+  };
+}
