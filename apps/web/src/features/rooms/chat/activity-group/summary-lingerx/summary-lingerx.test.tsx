@@ -1,4 +1,5 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
+import { StrictMode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { clearTeamHubQueries } from "@/features/rooms/bootstrap-queries";
@@ -842,6 +843,136 @@ describe("activity-group summary-lingerx", () => {
     });
     expect(postMock).toHaveBeenCalledTimes(3);
     expect(activitySummaryStore.pendingCount(ROOM_ID)).toBe(0);
+    expect(activitySummaryStore.trackedRoomCount()).toBe(0);
+  });
+
+  it("skips non-string or null batch summaries without aborting subsequent valid entries under StrictMode", async () => {
+    vi.useFakeTimers();
+    const badEntries1 = [
+      makeCommEntry("mal-1", "Bad step 1"),
+      makeCommEntry("mal-2", "Bad step 2"),
+    ];
+    const badEntries2 = [
+      makeCommEntry("mal-3", "Null step 1"),
+      makeCommEntry("mal-4", "Null step 2"),
+    ];
+    const goodEntries = [
+      makeCommEntry("mal-5", "Good step 1"),
+      makeCommEntry("mal-6", "Good step 2"),
+    ];
+    const badKey1 = computeActivitySegmentKey(["mal-1", "mal-2"]);
+    const badKey2 = computeActivitySegmentKey(["mal-3", "mal-4"]);
+    const goodKey = computeActivitySegmentKey(["mal-5", "mal-6"]);
+
+    const postMock = vi.fn().mockResolvedValueOnce({
+      data: {
+        pending: [null, 42],
+        summaries: {
+          [badKey1]: { en: { bad: true }, zh: 12345 },
+          [badKey2]: null,
+          [goodKey]: {
+            en: "Valid summary",
+            model: "local/qwen-fast",
+            zh: "\u6709\u6548\u6458\u8981",
+          },
+        },
+      },
+      response: new Response(null, { status: 200 }),
+    });
+
+    const runtime = createTestTeamHubRuntime();
+    runtime.client.api.POST = postMock as typeof runtime.client.api.POST;
+
+    const { container } = render(
+      <StrictMode>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <AgentActivityGroup
+            actorDisplayNames={DISPLAY_NAMES}
+            entries={badEntries1}
+            groupKey="g-bad-1"
+            onInspectEntry={vi.fn()}
+            onOpenProfile={vi.fn()}
+            roomId={ROOM_ID}
+            settled
+          />
+          <AgentActivityGroup
+            actorDisplayNames={DISPLAY_NAMES}
+            entries={badEntries2}
+            groupKey="g-bad-2"
+            onInspectEntry={vi.fn()}
+            onOpenProfile={vi.fn()}
+            roomId={ROOM_ID}
+            settled
+          />
+          <AgentActivityGroup
+            actorDisplayNames={DISPLAY_NAMES}
+            entries={goodEntries}
+            groupKey="g-good"
+            onInspectEntry={vi.fn()}
+            onOpenProfile={vi.fn()}
+            roomId={ROOM_ID}
+            settled
+          />
+        </TeamHubRuntimeProvider>
+      </StrictMode>,
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(50);
+    });
+
+    expect(postMock).toHaveBeenCalledTimes(1);
+    expect(activitySummaryStore.get(ROOM_ID, badKey1)).toBeUndefined();
+    expect(activitySummaryStore.get(ROOM_ID, badKey2)).toBeUndefined();
+    expect(activitySummaryStore.get(ROOM_ID, goodKey)).toEqual({
+      en: "Valid summary",
+      model: "local/qwen-fast",
+      zh: "\u6709\u6548\u6458\u8981",
+    });
+
+    const previews = container.querySelectorAll(
+      '[data-activity-group-preview="true"]',
+    );
+    expect(previews[0]).toHaveAttribute(
+      "data-activity-group-summary-source",
+      "fallback",
+    );
+    expect(previews[1]).toHaveAttribute(
+      "data-activity-group-summary-source",
+      "fallback",
+    );
+    expect(previews[2]).toHaveTextContent("Valid summary");
+    expect(previews[2]).toHaveAttribute(
+      "data-activity-group-summary-source",
+      "ai",
+    );
+
+    await act(async () => {
+      await setLanguage("zh-CN");
+    });
+    expect(
+      container.querySelectorAll('[data-activity-group-preview="true"]')[2],
+    ).toHaveTextContent("\u6709\u6548\u6458\u8981");
+
+    // Non-iterable pending and null summaries also degrade without throwing.
+    const extraItem = buildActivitySummaryRequestItem(
+      [
+        makeCommEntry("mal-7", "Extra step 1"),
+        makeCommEntry("mal-8", "Extra step 2"),
+      ],
+      DISPLAY_NAMES,
+    )!;
+    postMock.mockResolvedValueOnce({
+      data: { pending: 42, summaries: null },
+      response: new Response(null, { status: 200 }),
+    });
+    activitySummaryStore.request(runtime.client.api, ROOM_ID, extraItem);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(
+      activitySummaryStore.get(ROOM_ID, extraItem.segment_key),
+    ).toBeUndefined();
     expect(activitySummaryStore.trackedRoomCount()).toBe(0);
   });
 });

@@ -1,4 +1,11 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
+import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ToastViewport, clearToasts } from "@/components/ui/toast";
@@ -20,6 +27,9 @@ import {
   getArtifactLastViewed,
   setArtifactLastViewed,
 } from "./artifact-last-viewed";
+import { ArtifactDiffView } from "./artifact-diff-view";
+import { ArtifactExportMenu } from "./artifact-export-menu";
+import { ArtifactChangeBanner } from "./artifact-version-controls";
 
 function installWorkingLocalStorage(): () => void {
   try {
@@ -347,5 +357,185 @@ describe("ArtifactPreviewSurface version diff, lossless restore, and offline exp
       expect(screen.queryByTestId("artifact-diff-view")).toBeNull();
     });
     expect(uploadSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("renders calm fallback on versions [null] and diffs cleanly on [v2, null, v1] under StrictMode", async () => {
+    const { runtime, updatedDoc, v1, v2 } =
+      await createMultiVersionMarkdownFixture();
+    const originalGet = runtime.client.api.GET.bind(runtime.client.api);
+
+    // Case A: versions.items = [null] must not throw and renders calm empty fallback.
+    runtime.client.api.GET = vi.fn(async (path: unknown, init: unknown) => {
+      if (path === "/v0/documents/{documentId}/versions") {
+        return {
+          data: { items: [null] },
+          response: new Response(null, { status: 200 }),
+        };
+      }
+      return originalGet(path as never, init as never);
+    }) as typeof originalGet;
+
+    const { unmount } = render(
+      <StrictMode>
+        <ArtifactDiffView
+          canRestore={false}
+          client={runtime.client}
+          currentVersion={v2}
+          documentId={updatedDoc.id}
+          fullDocument={updatedDoc}
+        />
+      </StrictMode>,
+    );
+
+    expect(await screen.findByTestId("artifact-diff-empty")).toBeVisible();
+    expect(screen.queryByRole("alert")).toBeNull();
+    unmount();
+
+    // Case B: versions.items = [v2, null, v1] cleanly diffs v1 vs v2 and computes banner hunk count.
+    runtime.client.api.GET = vi.fn(async (path: unknown, init: unknown) => {
+      if (path === "/v0/documents/{documentId}/versions") {
+        return {
+          data: { items: [v2, null, v1] },
+          response: new Response(null, { status: 200 }),
+        };
+      }
+      return originalGet(path as never, init as never);
+    }) as typeof originalGet;
+
+    render(
+      <StrictMode>
+        <ArtifactChangeBanner
+          baselineVersionNumber={1}
+          client={runtime.client}
+          currentVersion={v2}
+          diffActive={false}
+          diffable
+          documentId={updatedDoc.id}
+          onMarkAsRead={vi.fn()}
+          onOpenDiff={vi.fn()}
+        />
+        <ArtifactDiffView
+          canRestore={false}
+          client={runtime.client}
+          currentVersion={v2}
+          documentId={updatedDoc.id}
+          fullDocument={updatedDoc}
+        />
+      </StrictMode>,
+    );
+
+    const banner = await screen.findByTestId("artifact-change-banner");
+    await waitFor(() => {
+      expect(banner.textContent).toContain("Changed in 3 places since v1");
+    });
+    const diffView = await screen.findByTestId("artifact-diff-view");
+    expect(await screen.findByTestId("artifact-diff-unified")).toBeVisible();
+    expect(diffView.textContent).toContain("# Release Plan v2");
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("blocks same-tick double-click on offline export and releases the lock after rejection under StrictMode", async () => {
+    const { runtime, v2 } = await createMultiVersionMarkdownFixture();
+    let resolveFirstExport!: (value: {
+      ok: boolean;
+      path: string;
+      sizeBytes: number;
+    }) => void;
+    let rejectSecondExport!: (error: Error) => void;
+    let exportCalls = 0;
+
+    const saveExportedFile = vi.fn(() => {
+      exportCalls += 1;
+      if (exportCalls === 1) {
+        return new Promise<{ ok: boolean; path: string; sizeBytes: number }>(
+          (resolve) => {
+            resolveFirstExport = resolve;
+          },
+        );
+      }
+      if (exportCalls === 2) {
+        return new Promise<{ ok: boolean; path: string; sizeBytes: number }>(
+          (_resolve, reject) => {
+            rejectSecondExport = reject;
+          },
+        );
+      }
+      return Promise.resolve({
+        ok: true,
+        path: "/Users/tester/Downloads/release-plan.md",
+        sizeBytes: 64,
+      });
+    });
+
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      artifactFiles: {
+        downloadFile: vi.fn(),
+        openWithDefaultApp: vi.fn(),
+        revealExportedFile: vi.fn(),
+        revealInFolder: vi.fn(),
+        saveExportedFile,
+      },
+      platform: "darwin",
+    };
+
+    const preview = {
+      blob: new Blob(["# Release Plan v2\n"], { type: "text/markdown" }),
+      decision: {
+        kind: "markdown" as const,
+        reason: "markdown",
+      },
+      textContent: "# Release Plan v2\n",
+      version: v2,
+    };
+
+    render(
+      <StrictMode>
+        <ArtifactExportMenu
+          client={runtime.client}
+          displayName="release-plan.md"
+          preview={preview as never}
+        />
+        <ToastViewport />
+      </StrictMode>,
+    );
+
+    // 1. Same-tick double-click fires strictly 1 saveExportedFile IPC call and 1 Toast.
+    fireEvent.click(screen.getByTestId("artifact-export-trigger"));
+    const mdOption = await screen.findByTestId("artifact-export-option-md");
+    await act(async () => {
+      mdOption.click();
+      mdOption.click();
+    });
+    await waitFor(() => {
+      expect(saveExportedFile).toHaveBeenCalledTimes(1);
+    });
+    resolveFirstExport({
+      ok: true,
+      path: "/Users/tester/Downloads/release-plan.md",
+      sizeBytes: 64,
+    });
+    await waitFor(() => {
+      expect(screen.getAllByText(/Exported release-plan\.md/)).toHaveLength(1);
+    });
+
+    // 2. Rejected export releases exportInFlightRef cleanly so subsequent export works.
+    clearToasts();
+    fireEvent.click(screen.getByTestId("artifact-export-trigger"));
+    const mdOption2 = await screen.findByTestId("artifact-export-option-md");
+    fireEvent.click(mdOption2);
+    await waitFor(() => {
+      expect(saveExportedFile).toHaveBeenCalledTimes(2);
+    });
+    rejectSecondExport(new Error("disk full"));
+    expect(await screen.findByText(/Export failed/)).toBeVisible();
+
+    clearToasts();
+    fireEvent.click(screen.getByTestId("artifact-export-trigger"));
+    const mdOption3 = await screen.findByTestId("artifact-export-option-md");
+    fireEvent.click(mdOption3);
+    await waitFor(() => {
+      expect(saveExportedFile).toHaveBeenCalledTimes(3);
+    });
+    expect(await screen.findByText(/Exported release-plan\.md/)).toBeVisible();
   });
 });
