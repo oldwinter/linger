@@ -757,12 +757,19 @@ export function MessageTimeline({
     const before = repliesBefore.get(message.id);
     const previousAuthor =
       previous && !isRoomNotice(previous) ? previous.author.id : undefined;
+    const isRecentMessage = index >= candidateMessages.length - 1;
+    const offscreenVirtualize =
+      index < candidateMessages.length - 12 &&
+      message.id !== focusedMessageId &&
+      !selectedContextMessageIds.has(message.id);
     return (
       <MessageRow
         entering={
           message.created_at > openedAtNewest &&
           !settledLiveReplyMessageIds.has(message.id)
         }
+        isRecentMessage={isRecentMessage}
+        offscreenVirtualize={offscreenVirtualize}
         showAuthor={
           options?.forceShowAuthor ||
           Boolean(options?.startsConversation) ||

@@ -19,6 +19,25 @@ const LazyFollowupChipsStrip = lazy(
   () => import("./followup-lingerx/followup-chips-strip"),
 );
 
+const LazyLongReplyFold = lazy(
+  () => import("./long-reply-lingerx/long-reply-fold"),
+);
+
+function shouldFoldLongReply(body: string, isRecentMessage: boolean): boolean {
+  if (body.length < 3_000) return false;
+  const charLimit = isRecentMessage ? 16_000 : 6_000;
+  if (body.length >= charLimit) return true;
+  const lineLimit = isRecentMessage ? 260 : 120;
+  let lines = 1;
+  let index = body.indexOf("\n");
+  while (index !== -1) {
+    lines += 1;
+    if (lines >= lineLimit) return true;
+    index = body.indexOf("\n", index + 1);
+  }
+  return false;
+}
+
 /**
  * Compact O(n) pre-check so ordinary prose replies never load the lazy
  * follow-up extractor chunk. Skips fenced code blocks and bounds tail scans.
@@ -57,9 +76,13 @@ export const AdaptiveMessageBody = memo(function AdaptiveMessageBody({
   authorKind,
   body,
   documentTitles,
+  focused = false,
+  focusNonce = null,
   hasCard,
+  isRecentMessage = false,
   mentionEveryone = false,
   mentions,
+  messageId,
   onOpenActor,
   onOpenMessageFile,
   onOpenUrl,
@@ -71,9 +94,13 @@ export const AdaptiveMessageBody = memo(function AdaptiveMessageBody({
   readonly authorKind: "agent" | "human";
   readonly body: string;
   readonly documentTitles: Readonly<Record<string, string>>;
+  readonly focused?: boolean;
+  readonly focusNonce?: number | null;
   readonly hasCard: boolean;
+  readonly isRecentMessage?: boolean;
   readonly mentionEveryone?: boolean;
   readonly mentions?: readonly TeamHubActorRef[];
+  readonly messageId?: string;
   readonly onOpenActor?: (actorId: string) => void;
   readonly onOpenMessageFile: (document: TeamHubMessageDocumentSegment) => void;
   readonly onOpenUrl?: (url: string) => void;
@@ -143,6 +170,33 @@ export const AdaptiveMessageBody = memo(function AdaptiveMessageBody({
     );
   }
 
+  const renderedBody =
+    !streaming &&
+    !hasCard &&
+    !focused &&
+    shouldFoldLongReply(body, isRecentMessage) ? (
+      <Suspense fallback={markdownFallback}>
+        <LazyLongReplyFold
+          authorKind={authorKind}
+          body={body}
+          documentTitles={documentTitles}
+          focused={focused}
+          focusNonce={focusNonce}
+          isRecentMessage={isRecentMessage}
+          mentionEveryone={mentionEveryone}
+          mentions={mentions}
+          messageId={messageId}
+          onOpenActor={onOpenActor}
+          onOpenDocument={onOpenDocument}
+          onOpenUrl={onOpenUrl}
+          segments={segments}
+          streaming={streaming}
+        />
+      </Suspense>
+    ) : (
+      markdownFallback
+    );
+
   if (
     agentPlain &&
     !streaming &&
@@ -151,7 +205,7 @@ export const AdaptiveMessageBody = memo(function AdaptiveMessageBody({
   ) {
     return (
       <>
-        {markdownFallback}
+        {renderedBody}
         <Suspense fallback={null}>
           <LazyFollowupChipsStrip
             body={body}
@@ -162,5 +216,5 @@ export const AdaptiveMessageBody = memo(function AdaptiveMessageBody({
     );
   }
 
-  return markdownFallback;
+  return renderedBody;
 });

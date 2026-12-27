@@ -39,7 +39,10 @@ import { sourceBlock } from "./quote-reply";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 import { writeClipboardText } from "@/lib/clipboard";
-import { useThrottledStreamingValue } from "@/lib/use-throttled-streaming-value";
+import {
+  POWER_SAVING_STREAM_INTERVAL_MS,
+  useThrottledStreamingValue,
+} from "@/lib/use-throttled-streaming-value";
 import { ActorAvatar } from "@/features/rooms/members/actor-avatar";
 
 import type {
@@ -92,6 +95,10 @@ const InlineInfographicBlock = lazy(async () => ({
 
 const CODE_COLLAPSE_THRESHOLD = 24;
 const CODE_COLLAPSE_PREVIEW_LINES = 16;
+const LONG_STREAM_MEDIUM_CHARS = 2_400;
+const LONG_STREAM_MEDIUM_INTERVAL_MS = 80;
+const LONG_STREAM_HEAVY_CHARS = 12_000;
+const LONG_STREAM_HEAVY_INTERVAL_MS = 140;
 const VAULT_CITE_PREFIX = "[vault:" + "lvlt_";
 const VAULT_CITE_RE = new RegExp(
   "\\[vault:" +
@@ -265,9 +272,17 @@ const MemoizedMarkdownContent = memo(function MarkdownContent({
 >) {
   const t = useT();
   const powerSaving = usePowerSavingMode();
+  const streamIntervalMs = powerSaving
+    ? POWER_SAVING_STREAM_INTERVAL_MS
+    : body.length >= LONG_STREAM_HEAVY_CHARS
+      ? LONG_STREAM_HEAVY_INTERVAL_MS
+      : body.length >= LONG_STREAM_MEDIUM_CHARS
+        ? LONG_STREAM_MEDIUM_INTERVAL_MS
+        : 0;
   const throttledBody = useThrottledStreamingValue(
     body,
-    Boolean(streaming) && powerSaving,
+    Boolean(streaming) && streamIntervalMs > 0,
+    streamIntervalMs || POWER_SAVING_STREAM_INTERVAL_MS,
   );
   const mentionContent = prepareMentionContent(
     throttledBody,
@@ -1325,7 +1340,7 @@ function MarkdownCodeBlock({
 }) {
   const preRef = useRef<HTMLPreElement>(null);
   const mountedRef = useRef(true);
-  const { streaming } = useContext(MarkdownLinksContext);
+  const { streaming: isStreamingMarkdown } = useContext(MarkdownLinksContext);
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">(
     "idle",
   );
@@ -1392,8 +1407,8 @@ function MarkdownCodeBlock({
   }, [copyState]);
 
   useEffect(() => {
-    if (!canHighlight || !language) {
-      setTokens(null);
+    if (!canHighlight || !language || isStreamingMarkdown) {
+      setTokens((prev) => (prev === null ? prev : null));
       return;
     }
     let cancelled = false;
@@ -1405,7 +1420,7 @@ function MarkdownCodeBlock({
     return () => {
       cancelled = true;
     };
-  }, [canHighlight, displayedCode, language]);
+  }, [canHighlight, displayedCode, isStreamingMarkdown, language]);
 
   const copyCode = () => {
     const text = normalizedCode || (preRef.current?.textContent ?? "");
@@ -1583,7 +1598,7 @@ function MarkdownCodeBlock({
           lineCount={lineCount}
           onCopy={copyCode}
           quoteAction={quoteAction}
-          streaming={Boolean(streaming)}
+          streaming={Boolean(isStreamingMarkdown)}
         />
       </Suspense>
     );

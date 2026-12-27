@@ -27,3 +27,7 @@ export const LazyRearviewComposerChips = lazy(async () => ({
   default: (await import("@/features/rearview-lingerx/rearview-composer-chips"))
     .RearviewComposerChips,
 }));
+
+export const LazyDraftRecoveryStrip = lazy(
+  () => import("./draft-recovery-lingerx/draft-recovery-strip"),
+);

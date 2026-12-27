@@ -267,6 +267,8 @@ interface MessageRowProps {
   /** Present only for owned local-library Pi Agent reply messages. */
   localModelMetricsTarget?: LocalModelMetricsTarget;
   focusNonce?: number | null;
+  isRecentMessage?: boolean;
+  offscreenVirtualize?: boolean;
   workspaceAgentIds: ReadonlySet<string>;
 }
 
@@ -510,6 +512,8 @@ function ConversationMessageRow({
   focused = false,
   focusHighlight,
   focusNonce,
+  isRecentMessage = false,
+  offscreenVirtualize = false,
   localModelMetricsTarget,
   workspaceAgentIds,
 }: MessageRowProps) {
@@ -864,9 +868,13 @@ function ConversationMessageRow({
             authorKind={message.author.kind}
             body={cleanBody}
             documentTitles={documentTitles}
+            focused={focused}
+            focusNonce={focusNonce}
             hasCard={Boolean(message.card || message.card_title)}
+            isRecentMessage={isRecentMessage}
             mentionEveryone={Boolean(message.mention_everyone)}
             mentions={presentationMentions}
+            messageId={message.id}
             onOpenActor={onOpenProfile}
             onOpenMessageFile={onOpenMessageFile}
             onOpenUrl={onOpenUrl}
@@ -1060,10 +1068,13 @@ function ConversationMessageRow({
     index: number,
   ) => (block.kind === "text" ? renderText(block, index) : renderBlock(block));
 
+  const virtualizeOffscreen =
+    offscreenVirtualize && !entering && !focused && !contextMenu;
+
   return (
     <article
       ref={rowRef}
-      className={`room-message-card message-row group ${card ? "has-typed-card" : ""} ${wideCard ? "has-wide-card" : ""} ${focused ? "message-row-focused" : ""}`}
+      className={`room-message-card message-row group ${card ? "has-typed-card" : ""} ${wideCard ? "has-wide-card" : ""} ${focused ? "message-row-focused" : ""}${virtualizeOffscreen ? " [content-visibility:auto] [contain-intrinsic-size:auto_140px]" : ""}`}
       data-entering={
         (entering && !isOwn) || ownEntranceElapsed !== undefined || undefined
       }

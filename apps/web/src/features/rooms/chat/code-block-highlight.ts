@@ -25,6 +25,41 @@ type CanonicalLanguage =
   | "yaml";
 
 const MAX_HIGHLIGHT_CHARS = 50_000;
+const MAX_CACHE_ENTRIES = 64;
+const MAX_CACHE_TOTAL_CHARS = 256_000;
+
+interface CodeHighlightCacheEntry {
+  readonly chars: number;
+  readonly tokens: readonly CodeToken[];
+}
+
+const highlightCache = new Map<string, CodeHighlightCacheEntry>();
+let highlightCacheTotalChars = 0;
+
+export function clearCodeHighlightCache(): void {
+  highlightCache.clear();
+  highlightCacheTotalChars = 0;
+}
+
+export function getCodeHighlightCacheStatsForTest(): {
+  readonly entries: number;
+  readonly maxEntries: number;
+  readonly maxTotalChars: number;
+  readonly totalChars: number;
+} {
+  return {
+    entries: highlightCache.size,
+    maxEntries: MAX_CACHE_ENTRIES,
+    maxTotalChars: MAX_CACHE_TOTAL_CHARS,
+    totalChars: highlightCacheTotalChars,
+  };
+}
+
+if (import.meta.env.MODE === "test") {
+  const key = Symbol.for("linger.test.resetRegistry");
+  const g = globalThis as Record<symbol, Set<() => void> | undefined>;
+  (g[key] ??= new Set()).add(clearCodeHighlightCache);
+}
 
 const LANGUAGE_ALIASES: Readonly<Record<string, CanonicalLanguage>> = {
   bash: "sh",
@@ -478,15 +513,46 @@ export function isSupportedHighlightLanguage(
  * Lightweight zero-dependency syntax tokenizer for chat code blocks.
  * Guarantees concatenation of token values equals the input string.
  */
-export function tokenizeCode(code: string, rawLanguage: string): CodeToken[] {
+export function tokenizeCode(
+  code: string,
+  rawLanguage: string,
+): readonly CodeToken[] {
   const normalized = normalizeCodeLanguage(rawLanguage);
   const lang = normalized ? LANGUAGE_ALIASES[normalized] : undefined;
   if (!lang || code.length === 0 || code.length > MAX_HIGHLIGHT_CHARS) {
     return code.length > 0 ? [{ kind: "plain", value: code }] : [];
   }
-  if (lang === "html") return tokenizeHtml(code);
-  if (lang === "yaml") return tokenizeYaml(code);
-  return tokenizeGeneral(code, lang);
+  const cacheKey = `${lang}\0${code}`;
+  const cached = highlightCache.get(cacheKey);
+  if (cached) {
+    highlightCache.delete(cacheKey);
+    highlightCache.set(cacheKey, cached);
+    return cached.tokens;
+  }
+  const tokens =
+    lang === "html"
+      ? tokenizeHtml(code)
+      : lang === "yaml"
+        ? tokenizeYaml(code)
+        : tokenizeGeneral(code, lang);
+  const chars = code.length;
+  if (chars <= MAX_CACHE_TOTAL_CHARS) {
+    while (
+      highlightCache.size >= MAX_CACHE_ENTRIES ||
+      highlightCacheTotalChars + chars > MAX_CACHE_TOTAL_CHARS
+    ) {
+      const oldestKey = highlightCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldest = highlightCache.get(oldestKey);
+      highlightCache.delete(oldestKey);
+      if (oldest) {
+        highlightCacheTotalChars -= oldest.chars;
+      }
+    }
+    highlightCache.set(cacheKey, { chars, tokens });
+    highlightCacheTotalChars += chars;
+  }
+  return tokens;
 }
 
 function pushToken(tokens: CodeToken[], kind: CodeTokenKind, value: string) {

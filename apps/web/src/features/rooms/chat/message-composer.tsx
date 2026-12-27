@@ -37,6 +37,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import { Icon } from "@/components/ui/icon";
 import { createPortal } from "react-dom";
@@ -57,11 +58,15 @@ import {
 import type { TeamHubActorRef } from "@/features/teamhub/teamhub-types";
 import type { TeamHubMessage } from "@/features/teamhub/teamhub-types";
 import type { TeamHubMessageSkillReference } from "@/features/teamhub/teamhub-message-content";
-import type {
-  RoomComposerDocumentContext,
-  RoomComposerDocumentReference,
-  RoomDraftScope,
-  VoiceDocumentSelection,
+import {
+  flushPendingRoomDrafts,
+  readRoomComposerDraftMeta,
+  subscribeRoomComposerDrafts,
+  type DraftPersistenceState,
+  type RoomComposerDocumentContext,
+  type RoomComposerDocumentReference,
+  type RoomDraftScope,
+  type VoiceDocumentSelection,
 } from "../room-drafts";
 import type { ComposerAttachment } from "./composer-attachment-drafts";
 import { ComposerAttachButton } from "./composer-attach-button";
@@ -85,10 +90,21 @@ import {
   LazyAtRearviewList as AtRearviewList,
   LazyComposerResizeHandle as ComposerResizeHandle,
   LazyComposerSlashMenu as ComposerSlashMenu,
+  LazyDraftRecoveryStrip,
   LazyImageAttachmentDialog,
   LazyRearviewComposerChips as RearviewComposerChips,
   LazyVoiceModeControls as VoiceModeControls,
 } from "./message-composer-lazy";
+import {
+  captureDiscardedDraft,
+  clearDiscardedDraft,
+  DISCARDED_DRAFT_TTL_MS,
+  draftRecoveryScopeKey,
+  getDiscardedDraft,
+  subscribeDiscardedDraft,
+  type DiscardedDraftPayload,
+} from "./draft-recovery-lingerx/draft-recovery-store";
+import type { DraftRecoveryNoticeKind } from "./draft-recovery-lingerx/draft-recovery-strip";
 
 import { ActorAvatar } from "../members/actor-avatar";
 import { useOptionalMediaAnnotationHost } from "../media-annotation-lingerx/media-annotation-context";
@@ -385,6 +401,32 @@ const EMPTY_MENTION_OPTIONS: TeamHubActorRef[] = [];
 const EMPTY_SKILL_OPTIONS: MessageSkillOption[] = [];
 const EMPTY_SKILL_REFERENCES: TeamHubMessageSkillReference[] = [];
 const EMPTY_CONTEXT_MESSAGES: TeamHubMessage[] = [];
+const RESTORED_DRAFT_MIN_CHARS = 80;
+const RESTORED_DRAFT_MIN_AGE_MS = 10_000;
+
+function useDraftPersistenceState(
+  scope: RoomDraftScope | undefined,
+): DraftPersistenceState {
+  const hasScope = Boolean(scope);
+  const accountId = scope?.accountId ?? "";
+  const tenantId = scope?.tenantId ?? "";
+  const roomId = scope?.roomId ?? "";
+  const threadId = scope?.threadId;
+  const subscribe = useCallback(
+    (listener: () => void) =>
+      hasScope ? subscribeRoomComposerDrafts(listener) : () => {},
+    [hasScope],
+  );
+  const getSnapshot = useCallback(
+    () =>
+      hasScope
+        ? readRoomComposerDraftMeta({ accountId, roomId, tenantId, threadId })
+            .persistenceState
+        : "persisted",
+    [accountId, hasScope, roomId, tenantId, threadId],
+  );
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+}
 
 function useMessageComposer(
   {
@@ -444,6 +486,85 @@ function useMessageComposer(
   ref: ForwardedRef<MessageComposerHandle>,
 ) {
   const t = useT();
+  const fallbackRecoveryScopeKey = useId();
+  const recoveryScopeKey = historyScope
+    ? draftRecoveryScopeKey(historyScope)
+    : `ephemeral:${fallbackRecoveryScopeKey}`;
+  const isEphemeralRecoveryScope = !historyScope;
+  useEffect(() => {
+    if (!isEphemeralRecoveryScope) return;
+    return () => {
+      clearDiscardedDraft(recoveryScopeKey);
+    };
+  }, [isEphemeralRecoveryScope, recoveryScopeKey]);
+  const draftPersistenceState = useDraftPersistenceState(historyScope);
+  const [memoryOnlyDismissed, setMemoryOnlyDismissed] = useState(false);
+  const [prevPersistenceState, setPrevPersistenceState] = useState(
+    draftPersistenceState,
+  );
+  if (draftPersistenceState !== prevPersistenceState) {
+    setPrevPersistenceState(draftPersistenceState);
+    if (draftPersistenceState === "persisted" && memoryOnlyDismissed) {
+      setMemoryOnlyDismissed(false);
+    }
+  }
+  const [restoredDraftNoticeOpen, setRestoredDraftNoticeOpen] = useState(() => {
+    if (
+      !historyScope ||
+      initialValue.trim().length < RESTORED_DRAFT_MIN_CHARS
+    ) {
+      return false;
+    }
+    const meta = readRoomComposerDraftMeta(historyScope);
+    return (
+      meta.savedAt !== undefined &&
+      Date.now() - meta.savedAt >= RESTORED_DRAFT_MIN_AGE_MS
+    );
+  });
+  const subscribeScopeDiscarded = useCallback(
+    (listener: () => void) =>
+      subscribeDiscardedDraft(recoveryScopeKey, listener),
+    [recoveryScopeKey],
+  );
+  const getScopeDiscarded = useCallback(
+    () => getDiscardedDraft(recoveryScopeKey),
+    [recoveryScopeKey],
+  );
+  const discardedDraft = useSyncExternalStore(
+    subscribeScopeDiscarded,
+    getScopeDiscarded,
+    getScopeDiscarded,
+  );
+  useEffect(() => {
+    if (!discardedDraft) return;
+    const remaining = Math.max(
+      0,
+      DISCARDED_DRAFT_TTL_MS - (Date.now() - discardedDraft.discardedAt),
+    );
+    const timer = window.setTimeout(() => {
+      clearDiscardedDraft(recoveryScopeKey);
+    }, remaining);
+    return () => window.clearTimeout(timer);
+  }, [discardedDraft, recoveryScopeKey]);
+  const dirtyDraftRef = useRef(false);
+  const handleCaptureDiscardedDraft = useCallback(
+    (payload: DiscardedDraftPayload) => {
+      captureDiscardedDraft(recoveryScopeKey, payload);
+    },
+    [recoveryScopeKey],
+  );
+  const handleUserTypedNonEmpty = useCallback(() => {
+    dirtyDraftRef.current = true;
+    clearDiscardedDraft(recoveryScopeKey);
+    setRestoredDraftNoticeOpen(false);
+  }, [recoveryScopeKey]);
+  const wrappedOnDraftStateChange = useCallback(
+    (nextDraft: MessageComposerDraft) => {
+      dirtyDraftRef.current = true;
+      onDraftStateChange?.(nextDraft);
+    },
+    [onDraftStateChange],
+  );
   const mentionQualifiers = useMemo(() => {
     if (!mentionComputerIdentities?.size && !mentionComputerLabels?.size) {
       return undefined;
@@ -496,7 +617,9 @@ function useMessageComposer(
     initialSkillReferences,
     initialValue,
     mentionOptions,
-    onDraftStateChange,
+    onCaptureDiscardedDraft: handleCaptureDiscardedDraft,
+    onDraftStateChange: wrappedOnDraftStateChange,
+    onUserTypedNonEmpty: handleUserTypedNonEmpty,
     roomMemberIds,
     skillOptions,
     voice,
@@ -680,6 +803,9 @@ function useMessageComposer(
       if (sentMode === "queue") {
         setManualDeliveryMode("steer");
       }
+      dirtyDraftRef.current = false;
+      clearDiscardedDraft(recoveryScopeKey);
+      setRestoredDraftNoticeOpen(false);
       promptOptimize.resetAfterSend();
       setFocusSheetState(null);
       restoreFocusAfterSendRef.current = true;
@@ -879,11 +1005,135 @@ function useMessageComposer(
     customHeight: resize.customHeight,
     draft,
     insertion,
+    onCaptureDiscardedDraft: handleCaptureDiscardedDraft,
     picker,
     quoteReply,
     ref,
     voiceModeEntered: voice.voiceMode.entered,
   });
+  const onDraftStateChangeRef = useRef(onDraftStateChange);
+  const draftStateSnapshotRef = useRef({
+    documentContexts: draft.documentContexts,
+    resolveReferences: draft.resolveReferences,
+    voiceMaterials: voice.voiceMaterials?.materials,
+  });
+  useLayoutEffect(() => {
+    onDraftStateChangeRef.current = onDraftStateChange;
+    draftStateSnapshotRef.current = {
+      documentContexts: draft.documentContexts,
+      resolveReferences: draft.resolveReferences,
+      voiceMaterials: voice.voiceMaterials?.materials,
+    };
+  }, [
+    draft.documentContexts,
+    draft.resolveReferences,
+    onDraftStateChange,
+    voice.voiceMaterials?.materials,
+  ]);
+  useEffect(() => {
+    if (!focusScopeKey) return;
+    const flushDraft = () => {
+      if (dirtyDraftRef.current) {
+        dirtyDraftRef.current = false;
+        const currentBody = draft.bodyRef.current;
+        const snapshot = draftStateSnapshotRef.current;
+        const resolved = snapshot.resolveReferences(currentBody);
+        onDraftStateChangeRef.current?.({
+          ...(snapshot.voiceMaterials?.length
+            ? { voiceMaterials: snapshot.voiceMaterials }
+            : {}),
+          body: currentBody,
+          documentContexts: snapshot.documentContexts,
+          documentReferences: resolved.documentReferences,
+          mentions: resolved.selectedMentions,
+          ...(Object.keys(resolved.selectedMentionTokens).length > 0
+            ? { mentionTokens: resolved.selectedMentionTokens }
+            : {}),
+          skillReferences: resolved.skillReferences,
+        });
+      }
+      flushPendingRoomDrafts();
+    };
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "hidden") {
+        flushDraft();
+      }
+    };
+    window.addEventListener("pagehide", flushDraft);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    return () => {
+      window.removeEventListener("pagehide", flushDraft);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
+  }, [draft.bodyRef, focusScopeKey]);
+  const recoveryNotice: DraftRecoveryNoticeKind | null =
+    voice.voiceMode.entered || Boolean(submitLabel)
+      ? null
+      : draftPersistenceState === "memory_only" &&
+          draft.body.trim().length > 0 &&
+          !memoryOnlyDismissed
+        ? "memory_only"
+        : discardedDraft &&
+            (draft.body.trim().length === 0 ||
+              (discardedDraft.replacedBody !== undefined &&
+                draft.body === discardedDraft.replacedBody))
+          ? "discarded"
+          : restoredDraftNoticeOpen && draft.body.trim().length > 0
+            ? "restored"
+            : null;
+  const clearRestoredDraft = useCallback(() => {
+    setRestoredDraftNoticeOpen(false);
+    handleCaptureDiscardedDraft({
+      body: draft.bodyRef.current,
+      documentContexts: [...draft.documentContexts],
+      documentReferences: [...draft.selectedDocumentsRef.current],
+      mentions: [...draft.selectedMentionsRef.current],
+      mentionTokens: { ...draft.selectedMentionTokensRef.current },
+      skillReferences: [...draft.selectedSkillsRef.current],
+    });
+    blockQuote.remove();
+    picker.rearviewComposer.clearAttachedEntries();
+    draft.setDocumentContexts([]);
+    draft.updateBody("", []);
+    attachments.setAttachmentError(null);
+    draft.setMessageError(null);
+    attachments.updateSelectedFiles(() => []);
+    attachments.attachmentIntentKeyRef.current = undefined;
+    picker.closePicker();
+    draft.selectedMentionsRef.current = [];
+    draft.selectedMentionTokensRef.current = {};
+    draft.selectedDocumentsRef.current = [];
+    draft.selectedSkillsRef.current = [];
+  }, [attachments, blockQuote, draft, handleCaptureDiscardedDraft, picker]);
+  const restoreDiscardedDraft = useCallback(() => {
+    const snapshot = getDiscardedDraft(recoveryScopeKey);
+    if (!snapshot) return;
+    clearDiscardedDraft(recoveryScopeKey);
+    draft.selectedMentionsRef.current = [...snapshot.mentions];
+    draft.selectedMentionTokensRef.current = snapshot.mentionTokens
+      ? { ...snapshot.mentionTokens }
+      : {};
+    draft.selectedDocumentsRef.current = [...snapshot.documentReferences];
+    draft.selectedSkillsRef.current = [...snapshot.skillReferences];
+    const nextContexts = [...snapshot.documentContexts];
+    draft.setDocumentContexts(nextContexts);
+    draft.pendingCaretRef.current = snapshot.body.length;
+    draft.updateBody(snapshot.body, nextContexts);
+    const textarea = draft.textareaRef.current;
+    if (textarea) {
+      textarea.focus();
+      textarea.setSelectionRange(snapshot.body.length, snapshot.body.length);
+    }
+  }, [draft, recoveryScopeKey]);
+  const dismissRecoveryNotice = useCallback(() => {
+    if (recoveryNotice === "memory_only") {
+      setMemoryOnlyDismissed(true);
+    } else if (recoveryNotice === "discarded") {
+      clearDiscardedDraft(recoveryScopeKey);
+    } else if (recoveryNotice === "restored") {
+      setRestoredDraftNoticeOpen(false);
+    }
+  }, [recoveryNotice, recoveryScopeKey]);
   const voiceTurn = useComposerVoiceTurn({
     agentWorking,
     disabled,
@@ -921,6 +1171,10 @@ function useMessageComposer(
     handleFocusSheetTextareaElement,
     openFocusSheet,
     promptOptimize,
+    clearRestoredDraft,
+    dismissRecoveryNotice,
+    recoveryNotice,
+    restoreDiscardedDraft,
     resize,
     resizeEnabled,
     syncHighlightScroll,
@@ -1107,6 +1361,19 @@ function MessageComposerView({
         slashSectionLabel={slashSectionLabel}
       />
       {!voiceMode.entered ? composerHeaderAddon : null}
+      {controller.recoveryNotice !== null &&
+      !voiceMode.entered &&
+      !controller.submitLabel ? (
+        <Suspense fallback={null}>
+          <LazyDraftRecoveryStrip
+            body={body}
+            notice={controller.recoveryNotice}
+            onClearRestored={controller.clearRestoredDraft}
+            onDismiss={controller.dismissRecoveryNotice}
+            onUndoDiscard={controller.restoreDiscardedDraft}
+          />
+        </Suspense>
+      ) : null}
 
       <div
         className="message-composer-box relative"

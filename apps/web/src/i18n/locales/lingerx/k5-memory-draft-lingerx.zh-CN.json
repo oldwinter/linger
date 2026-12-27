@@ -1,0 +1,15 @@
+{
+  "k5MemoryDraftLingerx": {
+    "expandLongReply": "展开全文（共约 {count} 字）",
+    "collapseLongReply": "收起长回复",
+    "longReplyPreviewLabel": "长回复预览",
+    "draftClearedNotice": "已清空刚才的草稿",
+    "undoClearDraft": "撤回恢复",
+    "draftRestoredNotice": "已恢复上次未发送的草稿",
+    "clearRestoredDraft": "清空",
+    "draftMemoryOnlyNotice": "当前浏览器空间不足，草稿暂仅保留在本页，刷新可能丢失",
+    "copyDraftBackup": "复制备份",
+    "draftBackupCopied": "已复制",
+    "dismissDraftNotice": "关闭提示"
+  }
+}
