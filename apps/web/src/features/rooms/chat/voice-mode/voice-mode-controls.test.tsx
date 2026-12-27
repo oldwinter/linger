@@ -8,9 +8,10 @@ import {
   within,
 } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import { setVoiceDelayOverrideForTest } from "@/features/teamhub/voice-request-scope";
 import { useEffect, useLayoutEffect, useRef } from "react";
 import { useVoiceMediaPolicy } from "@/features/rooms/voice-control/use-voice-media-policy";
 import { VoiceModeControls, type VoiceModeTarget } from "./voice-mode-controls";
@@ -23,8 +24,10 @@ import type {
   VoiceModeEvent,
   VoiceModeMicrophone,
 } from "./voice-mode-controller";
+import { setOpenVoiceModeForTest } from "./voice-mode-transport";
+import { setVoicePipHandlersForTest } from "./voice-pip";
 
-const transport = vi.hoisted(() => ({
+const transport = {
   receive: undefined as undefined | ((event: VoiceModeEvent) => void),
   commit: vi.fn<() => Promise<void>>(async () => undefined),
   close: vi.fn<() => Promise<void>>(async () => undefined),
@@ -34,21 +37,19 @@ const transport = vi.hoisted(() => ({
     | ((microphone: VoiceModeMicrophone | undefined) => void),
   level: undefined as undefined | ((level: number) => void),
   setMuted: vi.fn<(muted: boolean) => Promise<void>>(async () => undefined),
-}));
-const pip = vi.hoisted(() => ({
+};
+const pip = {
   close: vi.fn(),
   open: vi.fn(async () => undefined),
-}));
-vi.mock("./voice-pip", () => ({
-  closeVoicePip: pip.close,
-  openVoicePip: pip.open,
-}));
-vi.mock("./voice-mode-transport", () => ({
-  openVoiceMode: async (input: {
-    receive: (event: VoiceModeEvent) => void;
-    microphone: (microphone: VoiceModeMicrophone | undefined) => void;
-    level: (level: number) => void;
-  }) => {
+};
+
+beforeEach(() => {
+  setVoiceDelayOverrideForTest((ms) => Math.min(ms, 10));
+  setVoicePipHandlersForTest({
+    close: pip.close,
+    open: pip.open,
+  });
+  setOpenVoiceModeForTest(async (input) => {
     transport.receive = input.receive;
     transport.microphone = input.microphone;
     transport.level = input.level;
@@ -58,8 +59,8 @@ vi.mock("./voice-mode-transport", () => ({
       close: transport.close,
       setMuted: transport.setMuted,
     };
-  },
-}));
+  });
+});
 
 interface BoundControlsProps {
   target: VoiceModeTarget;
@@ -913,7 +914,7 @@ describe("Voice Mode without a voice key", () => {
 
   it("clears starting state when enter() is aborted during the legacy voice-settings fallback read", async () => {
     const runtime = createTestTeamHubRuntime();
-    let resolveSettings: (() => void) | undefined;
+    const resolveSettings: Array<() => void> = [];
     let settingsRequests = 0;
     runtime.server
       .on("GET", "/v0/tenants/{tenantId}/voice-media-policy", () => ({
@@ -930,7 +931,7 @@ describe("Voice Mode without a voice key", () => {
       .on("GET", "/v0/tenants/{tenantId}/voice-settings", () => {
         settingsRequests += 1;
         return new Promise((resolve) => {
-          resolveSettings = () =>
+          resolveSettings.push(() =>
             resolve({
               keep_loaded_seconds: 900,
               language: "auto",
@@ -939,7 +940,8 @@ describe("Voice Mode without a voice key", () => {
               silence_timeout_seconds: 0,
               speech_provider: "local" as const,
               use_gpu: true,
-            });
+            }),
+          );
         });
       });
 
@@ -968,14 +970,17 @@ describe("Voice Mode without a voice key", () => {
       name: "Start Voice Mode",
     });
 
-    // Click while the initial effect's voice-settings read is still pending, so enter() starts its own fallback read.
+    // Wait for the initial effect's voice-settings read to start (and stay pending),
+    // then click so enter() starts its own second fallback read.
+    await waitFor(() => expect(settingsRequests).toBe(1));
     fireEvent.click(button);
     await waitFor(() => expect(settingsRequests).toBeGreaterThanOrEqual(2));
     expect(button).toBeDisabled();
 
-    // Typing in the composer aborts the in-flight fallback read; once the composer clears again, the button must recover.
+    // Typing in the composer aborts the in-flight fallback read; resolve that aborted
+    // second request (keeping the initial effect's request pending) and verify recovery.
     view.rerender(renderControls(false));
-    resolveSettings?.();
+    resolveSettings[1]?.();
     view.rerender(renderControls(true));
 
     await waitFor(() =>

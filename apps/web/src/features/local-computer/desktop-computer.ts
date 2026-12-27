@@ -54,9 +54,28 @@ export interface DesktopComputer {
   recheckRuntimeHealth(): Promise<boolean>;
 }
 
+let desktopComputerOverrideForTest: (() => DesktopComputer | undefined) | null =
+  null;
+
+export function setDesktopComputerOverrideForTest(
+  override: (() => DesktopComputer | undefined) | null,
+) {
+  desktopComputerOverrideForTest = override;
+}
+
+if (import.meta.env.MODE === "test") {
+  const key = Symbol.for("linger.test.resetRegistry");
+  const g = globalThis as Record<symbol, Set<() => void> | undefined>;
+  (g[key] ??= new Set()).add(() => {
+    desktopComputerOverrideForTest = null;
+  });
+}
+
 // The computer this desktop app runs on, or undefined in a browser.
 export function useDesktopComputer(): DesktopComputer | undefined {
-  const [api] = useState(desktopComputerApi);
+  const override =
+    import.meta.env.MODE === "test" ? desktopComputerOverrideForTest : null;
+  const [api] = useState(() => (override ? undefined : desktopComputerApi()));
   const [status, setStatus] = useState<DesktopComputerStatus>();
   const [settled, setSettled] = useState(false);
   const [connecting, setConnecting] = useState(false);
@@ -147,6 +166,10 @@ export function useDesktopComputer(): DesktopComputer | undefined {
       return false;
     }
   }, [api]);
+
+  if (override) {
+    return override();
+  }
 
   return api
     ? {

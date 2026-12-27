@@ -16,12 +16,14 @@ import (
 	"github.com/oldwinter/linger/mobile/internal/api"
 	"github.com/oldwinter/linger/mobile/internal/config"
 	"github.com/oldwinter/linger/mobile/internal/i18n"
+	"github.com/oldwinter/linger/mobile/internal/realtime"
 	"github.com/oldwinter/linger/mobile/internal/relaytransport"
 	"github.com/oldwinter/linger/mobile/internal/state"
 	"github.com/oldwinter/linger/mobile/internal/testutil"
 )
 
 func TestAppStorePairRotateDiagnosticsAndUnpair(t *testing.T) {
+	t.Parallel()
 	srv, err := testutil.NewFakeServer(true)
 	if err != nil {
 		t.Fatalf("NewFakeServer: %v", err)
@@ -34,7 +36,7 @@ func TestAppStorePairRotateDiagnosticsAndUnpair(t *testing.T) {
 		ConfigStore: cfgStore,
 		DataDir:     dir,
 	})
-	defer store.Disconnect()
+	defer store.Close()
 
 	// Probe TOFU and pair with 6-digit PIN over TLS 1.3.
 	ctx := context.Background()
@@ -69,6 +71,17 @@ func TestAppStorePairRotateDiagnosticsAndUnpair(t *testing.T) {
 		t.Fatalf("diagnostics leaked sensitive secret:\n%s", diag)
 	}
 
+	// Wait for the initial SSE stream to connect with the paired token before
+	// rotating it, otherwise a delayed initial /v0/events handshake can hit 401
+	// after FakeServer rotates ValidToken and expire the workspace mid-rotation.
+	sseDeadline := time.Now().Add(3 * time.Second)
+	for store.Snapshot().SSEState != realtime.StateConnected && time.Now().Before(sseDeadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := store.Snapshot().SSEState; got != realtime.StateConnected {
+		t.Fatalf("SSE stream did not reach connected state before token rotation: got %s", got)
+	}
+
 	// Rotate device token.
 	if err := store.RotateActiveToken(ctx); err != nil {
 		t.Fatalf("RotateActiveToken: %v", err)
@@ -88,6 +101,7 @@ func TestAppStorePairRotateDiagnosticsAndUnpair(t *testing.T) {
 }
 
 func TestAppStoreDirectLoginAndOfflineCacheHydration(t *testing.T) {
+	t.Parallel()
 	srv, err := testutil.NewFakeServer(false)
 	if err != nil {
 		t.Fatalf("NewFakeServer(false): %v", err)
@@ -116,7 +130,7 @@ func TestAppStoreDirectLoginAndOfflineCacheHydration(t *testing.T) {
 		ConfigStore: config.NewStore(prefs, secrets),
 		DataDir:     dir,
 	})
-	defer store2.Disconnect()
+	defer store2.Close()
 	_ = store2.ConnectHost(context.Background(), prof.ID)
 	snap2 := store2.Snapshot()
 	if len(snap2.Rooms) != 1 || len(snap2.WorkItems) != 1 {
@@ -125,6 +139,7 @@ func TestAppStoreDirectLoginAndOfflineCacheHydration(t *testing.T) {
 }
 
 func TestStartPushBridgeSkipsRedundantNotifyWhenStatusUnchanged(t *testing.T) {
+	t.Parallel()
 	var notifyCount atomic.Int32
 	store := state.NewAppStore(state.Options{
 		ConfigStore: config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend()),
@@ -160,7 +175,7 @@ func TestUpdateSavedHostRelaySetsLocalizedStatusMessage(t *testing.T) {
 		ConfigStore: cfgStore,
 		DataDir:     t.TempDir(),
 	})
-	defer store.Disconnect()
+	defer store.Close()
 
 	for _, lang := range []config.LanguagePreference{config.LanguageEN, config.LanguageZhHans} {
 		i18n.SetPreference(lang)
@@ -182,6 +197,7 @@ func TestUpdateSavedHostRelaySetsLocalizedStatusMessage(t *testing.T) {
 }
 
 func TestPairWithURIFailsOverToTailscaleAndNeverRetries4xx(t *testing.T) {
+	t.Parallel()
 	srv, err := testutil.NewFakeServer(true)
 	if err != nil {
 		t.Fatalf("NewFakeServer: %v", err)
@@ -201,7 +217,7 @@ func TestPairWithURIFailsOverToTailscaleAndNeverRetries4xx(t *testing.T) {
 		DataDir:     t.TempDir(),
 		DeviceName:  "Pixel 9 Pro",
 	})
-	defer store.Disconnect()
+	defer store.Close()
 
 	var capturedDeviceName string
 	var capMu sync.Mutex
@@ -219,7 +235,7 @@ func TestPairWithURIFailsOverToTailscaleAndNeverRetries4xx(t *testing.T) {
 		return false
 	})
 
-	pairURI := fmt.Sprintf("lingerx://pair?v=1&host=192.0.2.1&port=%s&tls=1&fp=%s&code=%s&ts=%s",
+	pairURI := fmt.Sprintf("lingerx://pair?v=1&host=127.0.0.2&port=%s&tls=1&fp=%s&code=%s&ts=%s",
 		u.Port(), url.QueryEscape(srv.Fingerprint), url.QueryEscape(srv.PairCode), url.QueryEscape(u.Hostname()))
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -257,6 +273,7 @@ func TestPairWithURIFailsOverToTailscaleAndNeverRetries4xx(t *testing.T) {
 }
 
 func TestPairWithURISucceedsWhenInitialRefreshHangsOr503s(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name      string
 		hangTen   bool
@@ -301,7 +318,7 @@ func TestPairWithURISucceedsWhenInitialRefreshHangsOr503s(t *testing.T) {
 				ConfigStore: cfgStore,
 				DataDir:     t.TempDir(),
 			})
-			defer store.Disconnect()
+			defer store.Close()
 
 			start := time.Now()
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -325,6 +342,7 @@ func TestPairWithURISucceedsWhenInitialRefreshHangsOr503s(t *testing.T) {
 }
 
 func TestPairWithPINHandlesIPv6TailscaleAddresses(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name      string
 		tailscale []string
@@ -374,7 +392,7 @@ func TestPairWithPINHandlesIPv6TailscaleAddresses(t *testing.T) {
 				ConfigStore: cfgStore,
 				DataDir:     t.TempDir(),
 			})
-			defer store.Disconnect()
+			defer store.Close()
 
 			prof, err := store.PairWithPIN(context.Background(), srv.URL, srv.PairPIN, srv.Fingerprint, false)
 			if err != nil {
@@ -392,6 +410,7 @@ func TestPairWithPINHandlesIPv6TailscaleAddresses(t *testing.T) {
 }
 
 func TestUnpairInactiveCompanionHostNotifiesRemote(t *testing.T) {
+	t.Parallel()
 	srvA, err := testutil.NewFakeServer(true)
 	if err != nil {
 		t.Fatalf("NewFakeServer A: %v", err)
@@ -419,7 +438,7 @@ func TestUnpairInactiveCompanionHostNotifiesRemote(t *testing.T) {
 		ConfigStore: cfgStore,
 		DataDir:     t.TempDir(),
 	})
-	defer store.Disconnect()
+	defer store.Close()
 
 	ctx := context.Background()
 	profA, err := store.PairWithPIN(ctx, srvA.URL, srvA.PairPIN, srvA.Fingerprint, false)
@@ -440,6 +459,7 @@ func TestUnpairInactiveCompanionHostNotifiesRemote(t *testing.T) {
 }
 
 func TestRelayUpgradeSnapshotAndFormSave(t *testing.T) {
+	t.Parallel()
 	for _, retired := range []string{"ws://120.26.232.218:7787", "wss://120.26.232.218:7787", "wss://relay.heylinger.com"} {
 		key, err := relaytransport.GenerateKeyPair()
 		if err != nil {
@@ -459,7 +479,7 @@ func TestRelayUpgradeSnapshotAndFormSave(t *testing.T) {
 			t.Fatal(err)
 		}
 		app := state.NewAppStore(state.Options{ConfigStore: cfg, DataDir: t.TempDir()})
-		defer app.Disconnect()
+		defer app.Close()
 		snap := app.Snapshot()
 		if snap.ActiveHost == nil || len(snap.Hosts) != 1 {
 			t.Fatal("missing paired host")

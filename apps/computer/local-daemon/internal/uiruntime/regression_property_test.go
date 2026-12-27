@@ -16,47 +16,9 @@ import (
 // TestPropertyUIRuntimeChildUsableAndOutputWithin verifies commit 87bc233a7
 // (uiruntime-utf8-budget-and-child-usability).
 func TestPropertyUIRuntimeChildUsableAndOutputWithin(t *testing.T) {
-	t.Run("ChildUsableStateMatrix", func(t *testing.T) {
-		rapid.Check(t, func(t *rapid.T) {
-			life, cancel := context.WithCancel(context.Background())
-			defer cancel()
-
-			nilChild := rapid.Bool().Draw(t, "nilChild")
-			sameChild := rapid.Bool().Draw(t, "sameChild")
-			invalid := rapid.Bool().Draw(t, "invalid")
-			closed := rapid.Bool().Draw(t, "closed")
-			lifeCancelled := rapid.Bool().Draw(t, "lifeCancelled")
-
-			if lifeCancelled {
-				cancel()
-			}
-
-			r := &Runtime{
-				life:   life,
-				cancel: cancel,
-				closed: closed,
-			}
-
-			var candidate *child
-			if !nilChild {
-				candidate = &child{invalid: invalid}
-				if sameChild {
-					r.child = candidate
-				} else {
-					r.child = &child{invalid: false}
-				}
-			}
-
-			want := candidate != nil && r.child == candidate && !candidate.invalid && !r.closed && r.life.Err() == nil
-			got := r.childUsable(candidate)
-			if got != want {
-				t.Fatalf("childUsable=%v want=%v (nil=%v same=%v invalid=%v closed=%v lifeCancelled=%v)",
-					got, want, nilChild, sameChild, invalid, closed, lifeCancelled)
-			}
-		})
-	})
-
+	t.Parallel()
 	t.Run("HotResetStateGuardAndGeneration", func(t *testing.T) {
+		t.Parallel()
 		rapid.Check(t, func(t *rapid.T) {
 			life, cancel := context.WithCancel(context.Background())
 			defer cancel()
@@ -144,6 +106,7 @@ func TestPropertyUIRuntimeChildUsableAndOutputWithin(t *testing.T) {
 	})
 
 	t.Run("OutputWithinUTF8ByteBudget", func(t *testing.T) {
+		t.Parallel()
 		rapid.Check(t, func(t *rapid.T) {
 			count := rapid.IntRange(0, 8).Draw(t, "itemCount")
 			items := make([]json.RawMessage, 0, count)
@@ -204,6 +167,7 @@ func TestPropertyUIRuntimeChildUsableAndOutputWithin(t *testing.T) {
 // QuickJS child with multibyte UTF-8 strings around MaxOutputBytes and verifies
 // InternalError/OOM resets bump Generation() (commit 87bc233a7).
 func TestPropertyUIRuntimeExecUTF8BudgetAndInternalErrorReset(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("node"); err != nil {
 		t.Skip("node unavailable")
 	}

@@ -10,24 +10,51 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
 )
 
+var (
+	agyFakeBinOnce sync.Once
+	agyFakeBinDir  string
+	agyFakeBinPath string
+	agyFakeBinErr  error
+)
+
+func cleanupAntigravityFakeBinary() {
+	if agyFakeBinDir != "" {
+		_ = os.RemoveAll(agyFakeBinDir)
+	}
+}
+
 func buildAntigravityFakeBinary(t *testing.T) string {
 	t.Helper()
-	bin := filepath.Join(t.TempDir(), "agy-fake")
-	if runtime.GOOS == "windows" {
-		bin += ".exe"
+	agyFakeBinOnce.Do(func() {
+		dir, err := os.MkdirTemp("", "linger-provider-agy-fake-*")
+		if err != nil {
+			agyFakeBinErr = err
+			return
+		}
+		agyFakeBinDir = dir
+		bin := filepath.Join(dir, "agy-fake")
+		if runtime.GOOS == "windows" {
+			bin += ".exe"
+		}
+		cmd := exec.Command("go", "test", "-trimpath", "-c", "-o", bin, "./native")
+		cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			agyFakeBinErr = errors.New("compile native test binary: " + err.Error() + "\n" + string(out))
+			return
+		}
+		agyFakeBinPath = bin
+	})
+	if agyFakeBinErr != nil {
+		t.Fatal(agyFakeBinErr)
 	}
-	cmd := exec.CommandContext(t.Context(), "go", "test", "-trimpath", "-c", "-o", bin, "./native")
-	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("compile native test binary: %v\n%s", err, out)
-	}
-	return bin
+	return agyFakeBinPath
 }
 
 func TestModelInvokerAntigravity(t *testing.T) {
@@ -74,6 +101,7 @@ func TestModelInvokerAntigravity(t *testing.T) {
 	}
 
 	t.Run("text", func(t *testing.T) {
+		t.Parallel()
 		metaPath := filepath.Join(t.TempDir(), "meta.json")
 		invoker := makeInvoker("model-invoke", map[string]string{"AGY_FAKE_META": metaPath})
 		res := invoker.Invoke(t.Context(), ModelInvokeRequest{
@@ -123,6 +151,7 @@ func TestModelInvokerAntigravity(t *testing.T) {
 	})
 
 	t.Run("reuses_tempbase_fixed_empty_cwd_when_stable_unset", func(t *testing.T) {
+		t.Parallel()
 		var cwds []string
 		for i := range 2 {
 			metaPath := filepath.Join(t.TempDir(), "meta.json")
@@ -164,6 +193,7 @@ func TestModelInvokerAntigravity(t *testing.T) {
 	})
 
 	t.Run("session_rejects_non_empty_shared_work_dir", func(t *testing.T) {
+		t.Parallel()
 		invoker := makeInvoker("model-invoke", nil)
 		invoker.AntigravitySessions = &AntigravitySessions{Root: filepath.Join(t.TempDir(), "agy-sessions")}
 		defer invoker.Close()
@@ -190,6 +220,7 @@ func TestModelInvokerAntigravity(t *testing.T) {
 	})
 
 	t.Run("structured_uses_prompt_guided_json", func(t *testing.T) {
+		t.Parallel()
 		metaPath := filepath.Join(t.TempDir(), "meta.json")
 		recordPath := filepath.Join(t.TempDir(), "reqs.jsonl")
 		schema := json.RawMessage(`{"type":"object","properties":{"ok":{"type":"boolean"}}}`)
@@ -256,6 +287,7 @@ func TestModelInvokerAntigravity(t *testing.T) {
 	})
 
 	t.Run("session_reuses_resident_process", func(t *testing.T) {
+		t.Parallel()
 		metaPath := filepath.Join(t.TempDir(), "session-meta.json")
 		recordPath := filepath.Join(t.TempDir(), "session-turns.jsonl")
 		invoker := makeInvoker("model-invoke-json", map[string]string{
@@ -349,6 +381,7 @@ func TestModelInvokerAntigravity(t *testing.T) {
 	})
 
 	t.Run("background_non_streaming_session_key_bypasses_resident_pool", func(t *testing.T) {
+		t.Parallel()
 		recordPath := filepath.Join(t.TempDir(), "bg-turns.jsonl")
 		invoker := makeInvoker("model-invoke", map[string]string{"AGY_FAKE_RECORD": recordPath})
 		invoker.AntigravitySessions = &AntigravitySessions{Root: filepath.Join(t.TempDir(), "agy-bg-sessions")}
@@ -397,6 +430,7 @@ func TestModelInvokerAntigravity(t *testing.T) {
 	})
 
 	t.Run("streams_deltas_in_stateless_and_session_modes", func(t *testing.T) {
+		t.Parallel()
 		var textDeltas []string
 		resText := makeInvoker("model-invoke-stream", nil).Invoke(t.Context(), ModelInvokeRequest{
 			RuntimeType:     "antigravity",
@@ -534,6 +568,7 @@ func TestModelInvokerAntigravity(t *testing.T) {
 	})
 
 	t.Run("workspace_unsupported", func(t *testing.T) {
+		t.Parallel()
 		res := makeInvoker("model-invoke", nil).Invoke(t.Context(), ModelInvokeRequest{
 			RuntimeType:     "antigravity",
 			Mode:            ModelInvokeWorkspace,
@@ -547,6 +582,7 @@ func TestModelInvokerAntigravity(t *testing.T) {
 	})
 
 	t.Run("signed_out_auth_required", func(t *testing.T) {
+		t.Parallel()
 		res := makeInvoker("signed-out", nil).Invoke(t.Context(), ModelInvokeRequest{
 			RuntimeType:     "antigravity",
 			Mode:            ModelInvokeText,
@@ -560,6 +596,7 @@ func TestModelInvokerAntigravity(t *testing.T) {
 	})
 
 	t.Run("unknown_model_incompatible", func(t *testing.T) {
+		t.Parallel()
 		metaPath := filepath.Join(t.TempDir(), "meta.json")
 		res := makeInvoker("model-invoke", map[string]string{"AGY_FAKE_META": metaPath}).Invoke(t.Context(), ModelInvokeRequest{
 			RuntimeType:     "antigravity",
@@ -584,6 +621,7 @@ func TestModelInvokerAntigravity(t *testing.T) {
 	})
 
 	t.Run("session_unknown_model_prevalidated_without_spawn", func(t *testing.T) {
+		t.Parallel()
 		recordPath := filepath.Join(t.TempDir(), "session-turns.jsonl")
 		invoker := makeInvoker("model-invoke", map[string]string{"AGY_FAKE_RECORD": recordPath})
 		invoker.AntigravitySessions = &AntigravitySessions{Root: filepath.Join(t.TempDir(), "agy-sessions")}
@@ -612,6 +650,7 @@ func TestModelInvokerAntigravity(t *testing.T) {
 	})
 
 	t.Run("dynamic_alias_allowed_when_catalog_empty", func(t *testing.T) {
+		t.Parallel()
 		invoker := makeInvoker("model-invoke", nil)
 		baseLookup := invoker.Lookup
 		invoker.Lookup = func(ctx context.Context, runtimeType string) (ModelInvokeRuntime, bool, error) {
@@ -633,6 +672,7 @@ func TestModelInvokerAntigravity(t *testing.T) {
 	})
 
 	t.Run("syntax_invalid_model_rejected_when_catalog_empty", func(t *testing.T) {
+		t.Parallel()
 		metaPath := filepath.Join(t.TempDir(), "meta.json")
 		invoker := makeInvoker("model-invoke", map[string]string{"AGY_FAKE_META": metaPath})
 		baseLookup := invoker.Lookup
@@ -676,6 +716,7 @@ func TestModelInvokerAntigravity(t *testing.T) {
 	})
 
 	t.Run("overflow_output_limited", func(t *testing.T) {
+		t.Parallel()
 		res := makeInvoker("model-invoke-overflow", nil).Invoke(t.Context(), ModelInvokeRequest{
 			RuntimeType:     "antigravity",
 			Mode:            ModelInvokeText,
@@ -689,6 +730,7 @@ func TestModelInvokerAntigravity(t *testing.T) {
 	})
 
 	t.Run("tool_loop_fails_with_preserved_usage", func(t *testing.T) {
+		t.Parallel()
 		wantUsage := ModelInvokeUsage{
 			InputTokens:           242,
 			CachedInputTokens:     100,
@@ -739,6 +781,7 @@ func TestModelInvokerAntigravity(t *testing.T) {
 	})
 
 	t.Run("timeout", func(t *testing.T) {
+		t.Parallel()
 		res := makeInvoker("model-invoke-hang", nil).Invoke(t.Context(), ModelInvokeRequest{
 			RuntimeType:     "antigravity",
 			Mode:            ModelInvokeText,
@@ -762,6 +805,7 @@ func TestModelInvokerAntigravity(t *testing.T) {
 }
 
 func TestClassifyAntigravityModelInvokeFailure(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name   string
 		err    error
@@ -834,6 +878,7 @@ func TestClassifyAntigravityModelInvokeFailure(t *testing.T) {
 }
 
 func TestAttachNativeModelInvokeOutcomeUnifiedAndFailureUsage(t *testing.T) {
+	t.Parallel()
 	completed := attachNativeModelInvokeOutcome(
 		ModelInvokeResult{Outcome: ModelInvokeCompleted},
 		"gemini-2.5-pro",

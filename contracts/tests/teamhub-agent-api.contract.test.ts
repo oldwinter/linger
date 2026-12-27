@@ -446,4 +446,54 @@ describe("TeamHub Agent API contract", () => {
       });
     }
   });
+
+  it("locks Wave 4 confirmation status and NDJSON event stream contracts", async () => {
+    const confDoc = await readYaml<ComponentDocument>(
+      "components/agent-confirmations.yaml",
+    );
+    const confSchemas = confDoc.components?.schemas ?? {};
+    expect(confSchemas.AgentConfirmationStatus?.enum).toEqual([
+      "pending",
+      "approved",
+      "rejected",
+      "expired",
+      "cancelled",
+    ]);
+    expect(confSchemas.AgentConfirmationExecutionStatus?.enum).toEqual([
+      "pending",
+      "executing",
+      "succeeded",
+      "failed",
+      "unknown",
+    ]);
+    expect(confSchemas.AgentConfirmationStatusResponse).toMatchObject({
+      additionalProperties: false,
+      required: ["request_id", "action", "status", "created_at"],
+    });
+
+    const eventsDoc = await readYaml<ComponentDocument>(
+      "components/agent-events.yaml",
+    );
+    const eventSchemas = eventsDoc.components?.schemas ?? {};
+    expect(eventSchemas.AgentEventStreamType?.enum).toEqual([
+      "message.created",
+      "run.updated",
+      "confirmation.updated",
+      "work_item.updated",
+      "room.updated",
+      "heartbeat",
+    ]);
+    expect(eventSchemas.AgentEventStreamItem).toMatchObject({
+      additionalProperties: false,
+      required: ["seq", "type", "occurred_at"],
+    });
+
+    const spec = await readYaml<OpenApiDocument>(
+      "teamhub-agent-api/openapi.yaml",
+    );
+    expect(spec.paths).toHaveProperty(
+      "/api/agent/v1/confirmations/{requestId}",
+    );
+    expect(spec.paths).toHaveProperty("/api/agent/v1/events/stream");
+  });
 });

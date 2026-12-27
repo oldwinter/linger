@@ -55,6 +55,7 @@ func (c *triggeredDeadlineContext) Err() error {
 }
 
 func TestPiCatalogPreservesContextCauseAfterChildCleanup(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{"deadline", "cancel"} {
 		t.Run(kind, func(t *testing.T) {
 			pidFile := filepath.Join(t.TempDir(), "pid")
@@ -119,6 +120,7 @@ func TestPiCatalogPreservesContextCauseAfterChildCleanup(t *testing.T) {
 }
 
 func TestPiCatalogMasksNonContextFailure(t *testing.T) {
+	t.Parallel()
 	inv := fixtureInvocation(t, "print", map[string]string{"FIXTURE_STDOUT": "secret-output", "FIXTURE_EXIT": "1"})
 	_, err := DiscoverPiModels(t.Context(), inv)
 	if !errors.Is(err, errPiNoModels) || strings.Contains(err.Error(), "secret") {

@@ -8,21 +8,25 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { Icon } from "@/components/ui/icon";
 import type { TeamHubMessageActivityRecord } from "@/features/teamhub/teamhub-types";
 import { MessageMarkdown } from "../../chat/message-markdown";
-import { writeClipboardText } from "@/lib/clipboard";
+import { setClipboardWriterForTest } from "@/lib/clipboard";
 
 import {
   hasVisibleTrajectoryItems,
   RuntimeTrajectoryView,
 } from "./runtime-trajectory-view";
 
-vi.mock("@/lib/clipboard", () => ({
-  writeClipboardText: vi.fn().mockResolvedValue(undefined),
-}));
+const writeClipboardText = vi.fn<(value: string) => Promise<void>>();
+
+beforeEach(() => {
+  writeClipboardText.mockReset();
+  writeClipboardText.mockResolvedValue(undefined);
+  setClipboardWriterForTest(writeClipboardText);
+});
 
 describe("RuntimeTrajectoryView", () => {
   it("applies muted two-line prose to reasoning, commentary, and reply Markdown", () => {

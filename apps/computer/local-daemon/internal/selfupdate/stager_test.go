@@ -105,6 +105,7 @@ func expectStageError(t *testing.T, err error, stage string) {
 }
 
 func TestScriptStagerReportsDownloadStatus(t *testing.T) {
+	t.Parallel()
 	request, _ := releaseServer(t, t.TempDir(), installerArchive(t, "exit 0\n"))
 	request.App.SHA256 = strings.Repeat("e", 64)
 
@@ -114,6 +115,7 @@ func TestScriptStagerReportsDownloadStatus(t *testing.T) {
 
 // An archive that is not the welcome's, or not a usable one, is never run.
 func TestScriptStagerVerifiesArchiveBeforeRunningInstaller(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name string
 		// archive returns the archive the welcome names and the bytes served.
@@ -161,6 +163,7 @@ func TestScriptStagerVerifiesArchiveBeforeRunningInstaller(t *testing.T) {
 }
 
 func TestScriptStagerRunsArchiveInstallerWithReleaseEnvironment(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX installer uses bash and process group signals")
 	}
@@ -201,6 +204,7 @@ func TestScriptStagerRunsArchiveInstallerWithReleaseEnvironment(t *testing.T) {
 }
 
 func TestExtractInstallerIgnoresOtherEntries(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "app.tar.gz")
 	archive := appArchive(t,
 		archiveEntry{name: "/etc/passwd", typeflag: tar.TypeReg, content: "hostile"},
@@ -220,6 +224,7 @@ func TestExtractInstallerIgnoresOtherEntries(t *testing.T) {
 }
 
 func TestScriptStagerInterruptsInstallerOnCancel(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX installer uses bash and process group signals")
 	}
@@ -234,6 +239,7 @@ func TestScriptStagerInterruptsInstallerOnCancel(t *testing.T) {
 // Node check); bash defers its trap until that child exits, so the interrupt
 // must reach the whole process group.
 func TestScriptStagerInterruptsInstallerForegroundChildOnCancel(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX installer uses bash and process group signals")
 	}
@@ -248,6 +254,7 @@ func TestScriptStagerInterruptsInstallerForegroundChildOnCancel(t *testing.T) {
 // installer ignores INT for a moment to stand in for that race; a later resent
 // SIGINT must still run the trap inside interruptGrace.
 func TestScriptStagerInterruptsInstallerAfterIgnoredFirstSIGINT(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX installer uses bash and process group signals")
 	}
@@ -287,6 +294,7 @@ func expectInterruptRunsTrap(t *testing.T, directory, script, started, restored 
 }
 
 func TestTailWriterKeepsLastBytes(t *testing.T) {
+	t.Parallel()
 	writer := &tailWriter{limit: 4}
 	_, _ = writer.Write([]byte("abc"))
 	_, _ = writer.Write([]byte("defgh"))

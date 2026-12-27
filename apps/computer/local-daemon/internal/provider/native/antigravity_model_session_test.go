@@ -18,6 +18,7 @@ import (
 )
 
 func TestAntigravityModelSessionsReuseProcessAndSubtractDeltaUsage(t *testing.T) {
+	t.Parallel()
 	program, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -690,6 +691,7 @@ func TestAntigravityModelSessionsRetiresOnMaxInputLimitAndBusyFallback(t *testin
 }
 
 func TestAntigravitySessionTurnUsageReconciliation(t *testing.T) {
+	t.Parallel()
 	stepSum := antigravityPrintUsage{InputTokens: 130, OutputTokens: 35, ThinkingTokens: 8, CacheReadTokens: 120, CacheWriteTokens: 4}
 
 	// Turn 1 with under-reported result.usage picks higher stepSum.

@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -52,12 +53,20 @@ func TestNoPerTestGinSetModeCalls(t *testing.T) {
 	}
 
 	fset := token.NewFileSet()
+	needle := []byte("SetMode")
 	var violations []string
 	for _, entry := range entries {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), "_test.go") {
 			continue
 		}
-		file, err := parser.ParseFile(fset, entry.Name(), nil, 0)
+		raw, err := os.ReadFile(entry.Name())
+		if err != nil {
+			t.Fatalf("read %s: %v", entry.Name(), err)
+		}
+		if !bytes.Contains(raw, needle) {
+			continue
+		}
+		file, err := parser.ParseFile(fset, entry.Name(), raw, 0)
 		if err != nil {
 			t.Fatalf("parse %s: %v", entry.Name(), err)
 		}

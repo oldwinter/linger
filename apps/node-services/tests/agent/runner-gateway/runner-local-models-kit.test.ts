@@ -56,7 +56,7 @@ const availableStatus: LocalModelsKitUpdateStatus = {
 
 async function connect(
   registry?: TestLocalComputerRegistry,
-  daemonVersion = "dev",
+  daemonVersion = "0.87.0",
 ) {
   const computerRegistry = registry ?? createTestLocalComputerRegistry();
   computerRegistry.enroll({ ...target });

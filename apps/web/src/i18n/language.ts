@@ -262,3 +262,9 @@ export function resetLanguageForTest() {
   loadedTranslations.clear();
   for (const listener of listeners) listener();
 }
+
+if (import.meta.env.MODE === "test") {
+  (globalThis as { [key: symbol]: Set<() => void> | undefined })[
+    Symbol.for("linger.test.resetRegistry")
+  ]?.add(resetLanguageForTest);
+}
