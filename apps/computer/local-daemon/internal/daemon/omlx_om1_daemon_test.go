@@ -94,12 +94,12 @@ func TestModelInvokeRequestIsEphemeralChatClassification(t *testing.T) {
 		want bool
 	}{
 		{
-			name: "f3_ephemeral_chat_streaming_stateless_text",
+			name: "ordinary_streaming_text_without_explicit_marker_preserves_cache",
 			req: modelInvokeRequest{
 				Mode:         provider.ModelInvokeText,
 				StreamDeltas: true,
 			},
-			want: true,
+			want: false,
 		},
 		{
 			name: "explicit_ephemeral_flag",
@@ -107,6 +107,31 @@ func TestModelInvokeRequestIsEphemeralChatClassification(t *testing.T) {
 				Mode:         provider.ModelInvokeText,
 				Instructions: "custom",
 				Ephemeral:    true,
+			},
+			want: true,
+		},
+		{
+			name: "explicit_incognito_flag",
+			req: modelInvokeRequest{
+				Mode:         provider.ModelInvokeText,
+				StreamDeltas: true,
+				Incognito:    true,
+			},
+			want: true,
+		},
+		{
+			name: "explicit_pure_probe_flag",
+			req: modelInvokeRequest{
+				Mode:      provider.ModelInvokeText,
+				PureProbe: true,
+			},
+			want: true,
+		},
+		{
+			name: "explicit_omlx_cache_off_flag",
+			req: modelInvokeRequest{
+				Mode:         provider.ModelInvokeText,
+				OMLXCacheOff: true,
 			},
 			want: true,
 		},
@@ -139,11 +164,12 @@ func TestModelInvokeRequestIsEphemeralChatClassification(t *testing.T) {
 			want: false,
 		},
 		{
-			name: "warmup_call_keeps_cache",
+			name: "warmup_call_keeps_cache_even_if_flags_set",
 			req: modelInvokeRequest{
 				Mode:         provider.ModelInvokeText,
 				StreamDeltas: true,
 				Warmup:       true,
+				Ephemeral:    true,
 			},
 			want: false,
 		},

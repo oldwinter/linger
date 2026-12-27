@@ -28,7 +28,7 @@ func TestArmOMLXStreamAbortFiresOnCancelAndSkipsOnNormalFinish(t *testing.T) {
 
 	model := ModelInfo{
 		ID:          "qwen35",
-		ServedModel: "mlx-community/Qwen3.5-9B",
+		ServedModel: "Qwen3.5-9B-oQ4e[4bit]",
 		Engine:      localmodels.EngineOMLX,
 		BaseURL:     srv.URL + "/v1",
 		APIKey:      "gw-omlx-key",
@@ -54,12 +54,24 @@ func TestArmOMLXStreamAbortFiresOnCancelAndSkipsOnNormalFinish(t *testing.T) {
 
 	select {
 	case uri := <-abortCh:
-		want := "/admin/api/models/mlx-community%2FQwen3.5-9B/requests/chatcmpl-gw-99/abort"
+		want := "/admin/api/models/Qwen3.5-9B-oQ4e%5B4bit%5D/requests/chatcmpl-gw-99/abort"
 		if uri != want {
 			t.Fatalf("abort URI = %q, want %q", uri, want)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for oMLX stream abort")
+	}
+
+	// 2b. ServedModel containing '/' or '%' is rejected before any HTTP call.
+	slashModel := model
+	slashModel.ServedModel = "mlx-community/Qwen3.5-9B"
+	slashCtx, cancelSlash := context.WithCancel(context.Background())
+	stopSlash := armOMLXStreamAbort(slashCtx, srv.Client(), slashModel, resp)
+	defer stopSlash()
+	cancelSlash()
+	time.Sleep(20 * time.Millisecond)
+	if abortHits.Load() != 1 {
+		t.Fatalf("served model with '/' must not dispatch abort, got %d total hits", abortHits.Load())
 	}
 
 	// 3. Non-oMLX engine does not fire abort.

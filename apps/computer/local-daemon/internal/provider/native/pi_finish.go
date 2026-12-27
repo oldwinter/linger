@@ -154,10 +154,10 @@ func (t *piTurn) drive(prompt string) {
 	streamFailure, aborted := t.failure, t.aborted
 	t.mu.Unlock()
 	interrupted := t.runCtx.Err() != nil && !settled
-	if interrupted {
+	if t.runCtx.Err() != nil {
 		t.abortActiveOMLXRequest()
 	} else {
-		t.stopOMLXPrefillPoll()
+		t.clearActiveOMLXRequest()
 	}
 	switch {
 	case interrupted:

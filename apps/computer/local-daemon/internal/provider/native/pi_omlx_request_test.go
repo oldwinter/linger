@@ -3,6 +3,7 @@ package native
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -168,6 +169,48 @@ func TestPiTurnOMLXPrefillPollOlderOMLXZeroFakeProgress(t *testing.T) {
 	}
 }
 
+func TestPiTurnOMLXPrefillPollStopsImmediatelyOnFirstError(t *testing.T) {
+	origInterval := omlxPrefillPollInterval
+	omlxPrefillPollInterval = 10 * time.Millisecond
+	t.Cleanup(func() { omlxPrefillPollInterval = origInterval })
+
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"transport_error", errors.New("dial tcp 127.0.0.1:8000: connection refused")},
+		{"decode_error", errors.New("invalid character 'x' looking for beginning of value")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := &fakeOMLXController{pollErr: tc.err}
+			turn := newTestPiTurn(t)
+			turn.localEngine = "omlx"
+			turn.omlxController = ctrl
+			turn.omlxPrefillEnabled = true
+			turn.mu.Lock()
+			turn.active = true
+			turn.prefillPending = true
+			turn.mu.Unlock()
+
+			payload, _ := json.Marshal(piOMLXRequestMeta{
+				State:     "started",
+				RequestID: "req-err-1",
+				Model:     "Qwen3.5-9B-MLX-4bit",
+				BaseURL:   "http://127.0.0.1:8000",
+			})
+			turn.observeOMLXRequest(string(payload))
+
+			turn.omlxPollWG.Wait()
+			if got := ctrl.pollCalls.Load(); got != 1 {
+				t.Fatalf("%s: expected immediate stop after 1 poll error, got %d polls", tc.name, got)
+			}
+			if evs := piDrainEmitted(turn); len(evs) != 0 {
+				t.Fatalf("%s: expected 0 progress events on error, got %+v", tc.name, evs)
+			}
+		})
+	}
+}
+
 func TestPiTurnOMLXPrefillPollRejectsNonLoopbackAndTraversal(t *testing.T) {
 	origInterval := omlxPrefillPollInterval
 	omlxPrefillPollInterval = 10 * time.Millisecond
@@ -211,7 +254,7 @@ func TestPiTurnOMLXAbortOnCancelAndDisarmOnEnd(t *testing.T) {
 	startRaw, _ := json.Marshal(piOMLXRequestMeta{
 		State:     "started",
 		RequestID: "req-abort-1",
-		Model:     "mlx-community/Qwen3.5-9B",
+		Model:     "Qwen3.5-9B-MLX-4bit",
 		BaseURL:   "http://127.0.0.1:8000",
 	})
 	turn.observeOMLXRequest(string(startRaw))
@@ -236,18 +279,21 @@ func TestPiTurnOMLXAbortOnCancelAndDisarmOnEnd(t *testing.T) {
 	}
 
 	ctrl.mu.Lock()
-	defer ctrl.mu.Unlock()
 	if ctrl.abortCalls.Load() != 1 {
+		ctrl.mu.Unlock()
 		t.Fatalf("abortCalls = %d, want 1", ctrl.abortCalls.Load())
 	}
-	if ctrl.abortBaseURL != "http://127.0.0.1:8000" || ctrl.abortServed != "mlx-community/Qwen3.5-9B" || ctrl.abortReqID != "req-abort-1" {
+	if ctrl.abortBaseURL != "http://127.0.0.1:8000" || ctrl.abortServed != "Qwen3.5-9B-MLX-4bit" || ctrl.abortReqID != "req-abort-1" {
+		ctrl.mu.Unlock()
 		t.Fatalf("unexpected abort args: base=%q served=%q req=%q", ctrl.abortBaseURL, ctrl.abortServed, ctrl.abortReqID)
 	}
 	if ctrl.abortCtxErr != nil {
+		ctrl.mu.Unlock()
 		t.Fatalf("AbortRequest context must be detached from cancelled runCtx, got err=%v", ctrl.abortCtxErr)
 	}
+	ctrl.mu.Unlock()
 
-	// Normal completion disarms abort so no abort fires after message_end.
+	// Normal completion disarms abort so no abort fires after message_end or later defer cancel().
 	ctrl2 := &fakeOMLXController{}
 	turn2 := newTestPiTurn(t)
 	turn2.localEngine = "omlx"
@@ -257,9 +303,119 @@ func TestPiTurnOMLXAbortOnCancelAndDisarmOnEnd(t *testing.T) {
 	turn2.mu.Unlock()
 	turn2.observeOMLXRequest(string(startRaw))
 	turn2.apply(piMessageEndFrame(t, "assistant"), time.Now())
+	turn2.cancel()
 	turn2.abortActiveOMLXRequest()
-	time.Sleep(20 * time.Millisecond)
+	time.Sleep(25 * time.Millisecond)
 	if ctrl2.abortCalls.Load() != 0 {
 		t.Fatalf("expected 0 aborts after normal message_end, got %d", ctrl2.abortCalls.Load())
 	}
+}
+
+func TestPiTurnOMLXAbortCancelRaceWithAgentEndAndSettled(t *testing.T) {
+	t.Run("cancel_followed_immediately_by_agent_end_and_settled_aborts_exactly_once", func(t *testing.T) {
+		ctrl := &fakeOMLXController{abortDone: make(chan struct{})}
+		turn := newTestPiTurn(t)
+		turn.localEngine = "omlx"
+		turn.omlxController = ctrl
+		turn.mu.Lock()
+		turn.active = true
+		turn.mu.Unlock()
+
+		startRaw, _ := json.Marshal(piOMLXRequestMeta{
+			State:     "started",
+			RequestID: "req-race-settled",
+			Model:     "Qwen3.5-9B-MLX-4bit",
+			BaseURL:   "http://127.0.0.1:8000",
+		})
+		turn.observeOMLXRequest(string(startRaw))
+
+		// Cancel runCtx and immediately emit agent_end + agent_settled BEFORE
+		// drive()/runTurn() reaches abortActiveOMLXRequest().
+		turn.cancel()
+		now := time.Now()
+		turn.apply(piEventFrame{Type: "agent_end"}, now)
+		turn.apply(piEventFrame{Type: "agent_settled", Aborted: true}, now)
+		turn.abortActiveOMLXRequest()
+
+		select {
+		case <-ctrl.abortDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for single-request /abort after cancel + agent_end/agent_settled race")
+		}
+		time.Sleep(25 * time.Millisecond)
+
+		ctrl.mu.Lock()
+		defer ctrl.mu.Unlock()
+		if got := ctrl.abortCalls.Load(); got != 1 {
+			t.Fatalf("abortCalls = %d, want exactly 1", got)
+		}
+		if ctrl.abortBaseURL != "http://127.0.0.1:8000" || ctrl.abortServed != "Qwen3.5-9B-MLX-4bit" || ctrl.abortReqID != "req-race-settled" {
+			t.Fatalf("unexpected abort args: base=%q served=%q req=%q", ctrl.abortBaseURL, ctrl.abortServed, ctrl.abortReqID)
+		}
+		if ctrl.abortCtxErr != nil {
+			t.Fatalf("AbortRequest ctx must be detached, got %v", ctrl.abortCtxErr)
+		}
+	})
+
+	t.Run("cancel_followed_immediately_by_ended_status_aborts_exactly_once", func(t *testing.T) {
+		ctrl := &fakeOMLXController{abortDone: make(chan struct{})}
+		turn := newTestPiTurn(t)
+		turn.localEngine = "omlx"
+		turn.omlxController = ctrl
+		turn.mu.Lock()
+		turn.active = true
+		turn.mu.Unlock()
+
+		startRaw, _ := json.Marshal(piOMLXRequestMeta{
+			State:     "started",
+			RequestID: "req-race-ended",
+			Model:     "Qwen3.5-9B-MLX-4bit",
+			BaseURL:   "http://127.0.0.1:8000",
+		})
+		endedRaw, _ := json.Marshal(piOMLXRequestMeta{
+			State:     "ended",
+			RequestID: "req-race-ended",
+		})
+		turn.observeOMLXRequest(string(startRaw))
+		turn.cancel()
+		turn.observeOMLXRequest(string(endedRaw))
+
+		select {
+		case <-ctrl.abortDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for single-request /abort after cancel + ended race")
+		}
+		time.Sleep(25 * time.Millisecond)
+		if got := ctrl.abortCalls.Load(); got != 1 {
+			t.Fatalf("abortCalls = %d, want exactly 1", got)
+		}
+	})
+
+	t.Run("normal_completion_agent_end_and_settled_disarms_zero_aborts", func(t *testing.T) {
+		ctrl := &fakeOMLXController{}
+		turn := newTestPiTurn(t)
+		turn.localEngine = "omlx"
+		turn.omlxController = ctrl
+		turn.mu.Lock()
+		turn.active = true
+		turn.mu.Unlock()
+
+		startRaw, _ := json.Marshal(piOMLXRequestMeta{
+			State:     "started",
+			RequestID: "req-normal-done",
+			Model:     "Qwen3.5-9B-MLX-4bit",
+			BaseURL:   "http://127.0.0.1:8000",
+		})
+		turn.observeOMLXRequest(string(startRaw))
+
+		now := time.Now()
+		turn.apply(piEventFrame{Type: "agent_end"}, now)
+		turn.apply(piEventFrame{Type: "agent_settled"}, now)
+		// Simulate defer cancel() at end of turn after normal settlement.
+		turn.cancel()
+		time.Sleep(25 * time.Millisecond)
+		if got := ctrl.abortCalls.Load(); got != 0 {
+			t.Fatalf("normal completion must dispatch 0 aborts even after defer cancel(), got %d", got)
+		}
+	})
 }

@@ -1,5 +1,9 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { expect, it } from "vitest";
 
 it("captures X-oMLX-Request-ID from loopback streaming headers before body completion and emits started/first_token/ended", async () => {
@@ -116,12 +120,242 @@ it("captures X-oMLX-Request-ID from loopback streaming headers before body compl
   }
 });
 
-it("injects X-oMLX-Cache: off only for oMLX models when ephemeral cache-off hooks are registered", async () => {
+it("isolates overlapping concurrent loopback oMLX POST streams across out-of-order completion and stream errors", async () => {
+  const { OMLX_REQUEST_STATUS_KEY, registerOMLXRequestTracking } = await import(
+    new URL("../tools/pi-mcp.mjs", import.meta.url).href
+  );
+
+  const hooks = new Map<
+    string,
+    Array<(event: unknown, ctx: unknown) => void>
+  >();
+  const pi = {
+    on(name: string, handler: (event: unknown, ctx: unknown) => void) {
+      const list = hooks.get(name) ?? [];
+      list.push(handler);
+      hooks.set(name, list);
+    },
+  };
+  const emit = (name: string, event: unknown, ctx?: unknown) => {
+    for (const fn of hooks.get(name) ?? []) {
+      fn(event, ctx);
+    }
+  };
+
+  expect(registerOMLXRequestTracking(pi)).toBe(true);
+
+  const gates = new Map<string, () => void>();
+  const makeGate = (name: string) =>
+    new Promise<void>((resolve) => {
+      gates.set(name, resolve);
+    });
+  const waitGate = (name: string) => makeGate(name);
+
+  let holdBodyA = waitGate("bodyA");
+  let holdBodyB = waitGate("bodyB");
+  let holdHeadersA2 = waitGate("headersA2");
+  let holdBodyA2 = waitGate("bodyA2");
+  let resolveReqA2Arrived!: () => void;
+  const reqA2Arrived = new Promise<void>((resolve) => {
+    resolveReqA2Arrived = resolve;
+  });
+
+  const server = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk: Buffer) => chunks.push(chunk));
+    req.on("end", () => {
+      const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+        tag?: string;
+      };
+      switch (parsed.tag) {
+        case "A":
+          res.writeHead(200, {
+            "Content-Type": "text/event-stream",
+            "X-oMLX-Request-ID": "req-A",
+          });
+          res.flushHeaders();
+          void holdBodyA.then(() => {
+            res.write("data: [DONE]\n\n");
+            res.end();
+          });
+          break;
+        case "B":
+          res.writeHead(200, {
+            "Content-Type": "text/event-stream",
+            "X-oMLX-Request-ID": "req-B",
+          });
+          res.flushHeaders();
+          void holdBodyB.then(() => {
+            res.write("data: [DONE]\n\n");
+            res.end();
+          });
+          break;
+        case "A2":
+          resolveReqA2Arrived();
+          void holdHeadersA2.then(() => {
+            res.writeHead(200, {
+              "Content-Type": "text/event-stream",
+              "X-oMLX-Request-ID": "req-A2",
+            });
+            res.flushHeaders();
+            void holdBodyA2.then(() => {
+              res.write("data: [DONE]\n\n");
+              res.end();
+            });
+          });
+          break;
+        case "B2-error":
+          res.writeHead(200, {
+            "Content-Type": "text/event-stream",
+            "X-oMLX-Request-ID": "req-B2-err",
+          });
+          res.flushHeaders();
+          // Abruptly reset socket mid-stream to trigger undici:request:error.
+          setTimeout(() => {
+            res.destroy(new Error("simulated stream drop"));
+          }, 10);
+          break;
+        default:
+          res.writeHead(404);
+          res.end();
+      }
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`;
+  const origin = new URL(baseUrl).origin;
+
+  const frames: Array<{
+    state: string;
+    requestId?: string;
+    model?: string;
+    baseUrl?: string;
+  }> = [];
+  const ctx = {
+    model: {
+      provider: "localmodels-lib-omlx-qwen35",
+      id: "Qwen3.5-9B-MLX-4bit",
+      api: "openai-completions",
+      baseUrl,
+    },
+    ui: {
+      setStatus(key: string, text: string) {
+        if (key === OMLX_REQUEST_STATUS_KEY) {
+          frames.push(JSON.parse(text));
+        }
+      },
+    },
+  };
+
+  try {
+    // Part 1: Two concurrent streams with out-of-order completion (req-B finishes first).
+    emit("before_provider_request", { payload: { stream: true } }, ctx);
+    emit("before_provider_request", { payload: { stream: true } }, ctx);
+
+    const [respA, respB] = await Promise.all([
+      fetch(`${baseUrl}/chat/completions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ tag: "A" }),
+      }),
+      fetch(`${baseUrl}/chat/completions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ tag: "B" }),
+      }),
+    ]);
+
+    const startedIds1 = frames
+      .filter((f) => f.state === "started")
+      .map((f) => f.requestId);
+    expect(startedIds1).toContain("req-A");
+    expect(startedIds1).toContain("req-B");
+    expect(frames.filter((f) => f.state === "started")).toHaveLength(2);
+    expect(frames.filter((f) => f.state === "ended")).toHaveLength(0);
+
+    // Finish B first; A must remain open and NOT ended.
+    gates.get("bodyB")?.();
+    await respB.text();
+    expect(
+      frames.filter((f) => f.state === "ended").map((f) => f.requestId),
+    ).toEqual(["req-B"]);
+
+    // Now finish A; A emits its own ended event cleanly.
+    gates.get("bodyA")?.();
+    await respA.text();
+    expect(
+      frames.filter((f) => f.state === "ended").map((f) => f.requestId),
+    ).toEqual(["req-B", "req-A"]);
+
+    // Part 2: Stream B2 errors mid-flight while stream A2 has not even received
+    // headers yet; B2's error must NOT tear down A2's tracking or listeners.
+    frames.length = 0;
+    emit("before_provider_request", { payload: { stream: true } }, ctx);
+    emit("before_provider_request", { payload: { stream: true } }, ctx);
+
+    const fetchA2 = fetch(`${baseUrl}/chat/completions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ tag: "A2" }),
+    });
+    await reqA2Arrived;
+
+    const respB2 = await fetch(`${baseUrl}/chat/completions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ tag: "B2-error" }),
+    });
+    await expect(respB2.text()).rejects.toThrow();
+
+    // B2 emitted started + ended on error; listeners MUST still be live for A2.
+    expect(frames).toContainEqual({
+      state: "started",
+      requestId: "req-B2-err",
+      model: "Qwen3.5-9B-MLX-4bit",
+      baseUrl: origin,
+    });
+    expect(frames).toContainEqual({
+      state: "ended",
+      requestId: "req-B2-err",
+    });
+
+    // Release A2 headers and body; A2 MUST still capture req-A2 and emit ended.
+    gates.get("headersA2")?.();
+    const respA2 = await fetchA2;
+    expect(frames).toContainEqual({
+      state: "started",
+      requestId: "req-A2",
+      model: "Qwen3.5-9B-MLX-4bit",
+      baseUrl: origin,
+    });
+
+    gates.get("bodyA2")?.();
+    await respA2.text();
+    expect(frames).toContainEqual({
+      state: "ended",
+      requestId: "req-A2",
+    });
+  } finally {
+    gates.get("bodyA")?.();
+    gates.get("bodyB")?.();
+    gates.get("headersA2")?.();
+    gates.get("bodyA2")?.();
+    holdBodyA = Promise.resolve();
+    holdBodyB = Promise.resolve();
+    holdHeadersA2 = Promise.resolve();
+    holdBodyA2 = Promise.resolve();
+    emit("session_shutdown", {}, ctx);
+    server.close();
+  }
+});
+
+it("enforces strict loopback URL checks in all X-oMLX-Cache* hooks (pi-mcp, compaction, and embedded one-shot extensions)", async () => {
   const {
     OMLX_CACHE_HEADER,
     OMLX_CACHE_OFF,
     OMLX_CACHE_STORE_HEADER,
     OMLX_CACHE_STORE_OFF,
+    registerCompactionGuard,
     registerOMLXCacheOffHooks,
   } = await import(new URL("../tools/pi-mcp.mjs", import.meta.url).href);
 
@@ -138,35 +372,284 @@ it("injects X-oMLX-Cache: off only for oMLX models when ephemeral cache-off hook
   };
   expect(registerOMLXCacheOffHooks(pi)).toBe(true);
 
-  const omlxHeaders: Record<string, string> = {};
-  for (const fn of hooks.get("before_provider_headers") ?? []) {
-    fn(
-      { headers: omlxHeaders },
-      {
-        model: {
-          provider: "localmodels-lib-omlx-qwen35",
-          id: "Qwen3.5-9B-MLX-4bit",
-          baseUrl: "http://127.0.0.1:8000/v1",
-        },
-      },
-    );
-  }
-  expect(omlxHeaders[OMLX_CACHE_HEADER]).toBe(OMLX_CACHE_OFF);
-  expect(omlxHeaders[OMLX_CACHE_STORE_HEADER]).toBe(OMLX_CACHE_STORE_OFF);
+  const invokeCacheOff = (
+    model: Record<string, unknown>,
+    eventExtra?: Record<string, unknown>,
+  ) => {
+    const headers: Record<string, string> = {};
+    for (const fn of hooks.get("before_provider_headers") ?? []) {
+      fn({ headers, ...eventExtra }, { model });
+    }
+    return headers;
+  };
 
-  const cloudHeaders: Record<string, string> = {};
-  for (const fn of hooks.get("before_provider_headers") ?? []) {
-    fn(
-      { headers: cloudHeaders },
-      {
-        model: {
-          provider: "openai",
-          id: "gpt-4o",
-          baseUrl: "https://api.openai.com/v1",
+  // Verified loopback oMLX targets receive both X-oMLX-Cache and X-oMLX-Cache-Store.
+  for (const loopbackUrl of [
+    "http://127.0.0.1:8000/v1",
+    "http://localhost:8000/v1",
+    "http://[::1]:8000/v1",
+    "https://127.0.0.1:8443/v1",
+  ]) {
+    const headers = invokeCacheOff({
+      provider: "localmodels-lib-omlx-qwen35",
+      id: "Qwen3.5-9B-MLX-4bit",
+      baseUrl: loopbackUrl,
+    });
+    expect(headers[OMLX_CACHE_HEADER]).toBe(OMLX_CACHE_OFF);
+    expect(headers[OMLX_CACHE_STORE_HEADER]).toBe(OMLX_CACHE_STORE_OFF);
+  }
+
+  // Non-loopback, missing, unparseable, or proxy-path targets MUST receive ZERO
+  // X-oMLX-Cache* headers even when provider/engine claims "omlx".
+  for (const rejectedModel of [
+    {
+      provider: "omlx",
+      engine: "omlx",
+      id: "Qwen3.5-9B-MLX-4bit",
+      baseUrl: "https://api.example.com/v1",
+    },
+    {
+      provider: "omlx",
+      engine: "omlx",
+      id: "Qwen3.5-9B-MLX-4bit",
+      baseUrl: "http://192.168.1.50:8000/v1",
+    },
+    {
+      provider: "localmodels-lib-omlx-qwen35",
+      id: "Qwen3.5-9B-MLX-4bit",
+      baseUrl: "http://127.0.0.1.evil.com:8000/v1",
+    },
+    {
+      provider: "localmodels-lib-omlx-qwen35",
+      id: "Qwen3.5-9B-MLX-4bit",
+      baseUrl: "http://127.0.0.1:8000/p/openai/v1",
+    },
+    {
+      provider: "omlx",
+      engine: "omlx",
+      id: "Qwen3.5-9B-MLX-4bit",
+    },
+    {
+      provider: "omlx",
+      engine: "omlx",
+      id: "Qwen3.5-9B-MLX-4bit",
+      baseUrl: "not-a-valid-url",
+    },
+    {
+      provider: "openai",
+      id: "gpt-4o",
+      baseUrl: "https://api.openai.com/v1",
+    },
+  ]) {
+    const headers = invokeCacheOff(rejectedModel);
+    expect(headers[OMLX_CACHE_HEADER]).toBeUndefined();
+    expect(headers[OMLX_CACHE_STORE_HEADER]).toBeUndefined();
+  }
+
+  // Mismatched non-loopback event.url must fail closed even with loopback model.baseUrl.
+  const mismatchedHeaders = invokeCacheOff(
+    {
+      provider: "omlx",
+      id: "Qwen3.5-9B-MLX-4bit",
+      baseUrl: "http://127.0.0.1:8000/v1",
+    },
+    { url: "https://api.example.com/v1/chat/completions" },
+  );
+  expect(mismatchedHeaders[OMLX_CACHE_HEADER]).toBeUndefined();
+  expect(mismatchedHeaders[OMLX_CACHE_STORE_HEADER]).toBeUndefined();
+
+  // Compaction guard MUST also fail closed for non-loopback URLs even with provider="omlx".
+  const compactHooks = new Map<
+    string,
+    (event: unknown, ctx: unknown) => Promise<unknown>
+  >();
+  let capturedRemoteCompactOpts:
+    | { headers?: Record<string, string> }
+    | undefined;
+  registerCompactionGuard(
+    {
+      on(
+        name: string,
+        handler: (event: unknown, ctx: unknown) => Promise<unknown>,
+      ) {
+        compactHooks.set(name, handler);
+      },
+    },
+    {
+      compactFn: async (
+        _prep: unknown,
+        model: unknown,
+        _a: unknown,
+        _b: unknown,
+        _c: unknown,
+        _d: unknown,
+        _e: unknown,
+        streamFn: (
+          m: unknown,
+          ctx: unknown,
+          opts: { headers?: Record<string, string> },
+        ) => Promise<{ result: () => Promise<unknown> }>,
+      ) => {
+        const s = await streamFn(model, {}, { headers: { "X-Keep": "1" } });
+        await s.result();
+        return { summary: "ok", firstKeptEntryId: "e1", tokensBefore: 100 };
+      },
+    },
+  );
+  const beforeCompact = compactHooks.get("session_before_compact");
+  expect(beforeCompact).toBeTypeOf("function");
+  await beforeCompact?.(
+    {
+      reason: "threshold",
+      preparation: {
+        messagesToSummarize: [{ role: "user", content: "hello" }],
+        turnPrefixMessages: [],
+        previousSummary: "",
+        tokensBefore: 24000,
+      },
+    },
+    {
+      model: {
+        provider: "omlx",
+        engine: "omlx",
+        id: "Qwen3.5-9B-MLX-4bit",
+        api: "openai-completions",
+        baseUrl: "https://api.example.com/v1",
+      },
+      modelRegistry: {
+        streamSimple: async (
+          _m: unknown,
+          _c: unknown,
+          opts: { headers?: Record<string, string> },
+        ) => {
+          capturedRemoteCompactOpts = opts;
+          return {
+            async *[Symbol.asyncIterator]() {},
+            result: async () => ({ stopReason: "stop" }),
+          };
         },
       },
+    },
+  );
+  expect(
+    capturedRemoteCompactOpts?.headers?.[OMLX_CACHE_STORE_HEADER],
+  ).toBeUndefined();
+  expect(
+    capturedRemoteCompactOpts?.headers?.[OMLX_CACHE_HEADER],
+  ).toBeUndefined();
+
+  // Embedded one-shot extensions (pi_omlx_cache_off.mjs and pi_structured_output.mjs)
+  // MUST also enforce strict loopback URL checks before setting X-oMLX-Cache*.
+  const prevCacheOff = process.env.LINGER_PI_OMLX_CACHE_OFF;
+  const prevCacheStoreOff = process.env.LINGER_PI_OMLX_CACHE_STORE_OFF;
+  const tempDir = mkdtempSync(path.join(tmpdir(), "pi-omlx-ext-test-"));
+  try {
+    process.env.LINGER_PI_OMLX_CACHE_OFF = "1";
+    const cacheOffUrl = new URL(
+      "../local-daemon/internal/provider/native/pi_omlx_cache_off.mjs",
+      import.meta.url,
     );
+    const { default: registerCacheOffExt } = await import(
+      `${cacheOffUrl.href}?t=${Date.now()}`
+    );
+    const extHooks = new Map<
+      string,
+      Array<(event: unknown, ctx: unknown) => void>
+    >();
+    registerCacheOffExt({
+      on(name: string, fn: (event: unknown, ctx: unknown) => void) {
+        const list = extHooks.get(name) ?? [];
+        list.push(fn);
+        extHooks.set(name, list);
+      },
+    });
+    const runExt = (baseUrl?: string) => {
+      const headers: Record<string, string> = {};
+      for (const fn of extHooks.get("before_provider_headers") ?? []) {
+        fn(
+          { headers },
+          baseUrl === undefined
+            ? undefined
+            : { model: { provider: "omlx", baseUrl } },
+        );
+      }
+      return headers;
+    };
+    expect(runExt("http://127.0.0.1:8000/v1")).toEqual({
+      "X-oMLX-Cache-Store": "off",
+      "X-oMLX-Cache": "off",
+    });
+    expect(runExt("http://localhost:8000/v1")).toEqual({
+      "X-oMLX-Cache-Store": "off",
+      "X-oMLX-Cache": "off",
+    });
+    expect(runExt("http://[::1]:8000/v1")).toEqual({
+      "X-oMLX-Cache-Store": "off",
+      "X-oMLX-Cache": "off",
+    });
+    expect(runExt("https://api.example.com/v1")).toEqual({});
+    expect(runExt("http://192.168.1.50:8000/v1")).toEqual({});
+    expect(runExt("not-a-url")).toEqual({});
+    expect(runExt(undefined)).toEqual({});
+
+    // Copy pi_structured_output.mjs + structured.json into tempDir to test it directly.
+    const { readFileSync } = await import("node:fs");
+    const structuredSrc = readFileSync(
+      new URL(
+        "../local-daemon/internal/provider/native/pi_structured_output.mjs",
+        import.meta.url,
+      ),
+      "utf8",
+    );
+    writeFileSync(path.join(tempDir, "structured.json"), "{}");
+    const structuredCopy = path.join(tempDir, "pi_structured_output.mjs");
+    writeFileSync(structuredCopy, structuredSrc);
+    process.env.LINGER_PI_OMLX_CACHE_STORE_OFF = "1";
+    process.env.LINGER_PI_OMLX_CACHE_OFF = "1";
+    const { default: registerStructuredExt } = await import(
+      `${pathToFileURL(structuredCopy).href}?t=${Date.now()}`
+    );
+    const structHooks = new Map<
+      string,
+      Array<(event: unknown, ctx: unknown) => void>
+    >();
+    registerStructuredExt({
+      on(name: string, fn: (event: unknown, ctx: unknown) => void) {
+        const list = structHooks.get(name) ?? [];
+        list.push(fn);
+        structHooks.set(name, list);
+      },
+    });
+    const runStruct = (baseUrl?: string) => {
+      const headers: Record<string, string> = {};
+      for (const fn of structHooks.get("before_provider_headers") ?? []) {
+        fn(
+          { headers },
+          baseUrl === undefined
+            ? undefined
+            : { model: { provider: "omlx", baseUrl } },
+        );
+      }
+      return headers;
+    };
+    expect(runStruct("http://127.0.0.1:8000/v1")).toEqual({
+      "X-oMLX-Cache-Store": "off",
+      "X-oMLX-Cache": "off",
+    });
+    expect(runStruct("https://api.example.com/v1")).toEqual({});
+    expect(runStruct("http://192.168.1.50:8000/v1")).toEqual({});
+    expect(runStruct(undefined)).toEqual({});
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+    if (prevCacheOff === undefined) {
+      delete process.env.LINGER_PI_OMLX_CACHE_OFF;
+    } else {
+      process.env.LINGER_PI_OMLX_CACHE_OFF = prevCacheOff;
+    }
+    if (prevCacheStoreOff === undefined) {
+      delete process.env.LINGER_PI_OMLX_CACHE_STORE_OFF;
+    } else {
+      process.env.LINGER_PI_OMLX_CACHE_STORE_OFF = prevCacheStoreOff;
+    }
   }
-  expect(cloudHeaders[OMLX_CACHE_HEADER]).toBeUndefined();
-  expect(cloudHeaders[OMLX_CACHE_STORE_HEADER]).toBeUndefined();
 });

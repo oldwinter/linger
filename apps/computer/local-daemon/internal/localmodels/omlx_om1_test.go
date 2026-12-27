@@ -143,7 +143,7 @@ func TestOMLXAbortRequestSuccessAuthEscapingAndDetachedCtx(t *testing.T) {
 	cancelledCtx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	if err := backend.AbortRequest(cancelledCtx, "mlx-community/Qwen3.5-9B-oQ4e", "chatcmpl-req_123:45"); err != nil {
+	if err := backend.AbortRequest(cancelledCtx, "Qwen3.5-9B-oQ4e[4bit]", "chatcmpl-req_123:45"); err != nil {
 		t.Fatalf("AbortRequest on cancelled parent ctx: %v", err)
 	}
 
@@ -152,7 +152,7 @@ func TestOMLXAbortRequestSuccessAuthEscapingAndDetachedCtx(t *testing.T) {
 	if gotMethod != http.MethodPost {
 		t.Fatalf("method = %q, want POST", gotMethod)
 	}
-	wantURI := "/admin/api/models/mlx-community%2FQwen3.5-9B-oQ4e/requests/chatcmpl-req_123:45/abort"
+	wantURI := "/admin/api/models/Qwen3.5-9B-oQ4e%5B4bit%5D/requests/chatcmpl-req_123:45/abort"
 	if gotRawURI != wantURI {
 		t.Fatalf("RequestURI = %q, want %q", gotRawURI, wantURI)
 	}
@@ -193,16 +193,34 @@ func TestOMLXAbortRequestSecurityAndGracefulDegradation(t *testing.T) {
 		reqID  string
 	}{
 		{"", "req-1"},
+		{".", "req-1"},
+		{"..", "req-1"},
+		{"../", "req-1"},
 		{"../other", "req-1"},
+		{"a/b", "req-1"},
+		{"mlx-community/Qwen3.5-9B", "req-1"},
+		{"/", "req-1"},
+		{"%", "req-1"},
+		{"a%2Fb", "req-1"},
+		{"a%2fb", "req-1"},
+		{"model..v2", "req-1"},
 		{"model?x=1", "req-1"},
 		{"model#frag", "req-1"},
+		{"model\\bad", "req-1"},
+		{"model with space", "req-1"},
+		{" leading", "req-1"},
+		{"trailing ", "req-1"},
+		{"model\tname", "req-1"},
 		{"model\nline", "req-1"},
+		{"model\x00null", "req-1"},
+		{"model\x7fdel", "req-1"},
 		{"qwen", ""},
 		{"qwen", "../unload"},
 		{"qwen", "req/1"},
 		{"qwen", "req%2f1"},
 		{"qwen", "req?a=1"},
 		{"qwen", "req with space"},
+		{"qwen", " req-lead"},
 		{"qwen", strings.Repeat("a", 257)},
 	} {
 		if err := AbortOMLXRequest(context.Background(), srv.Client(), srv.URL, "secret", bad.served, bad.reqID); err == nil {
@@ -397,7 +415,10 @@ func TestEnsureQwen35A8PrefillHardwareANEMutualExclusionAndSixFamilies(t *testin
 	})
 
 	t.Run("m5_blocks_when_local_ane_configured", func(t *testing.T) {
-		st := &serverState{statusPayload: map[string]any{"version": "0.8.9"}}
+		st := &serverState{
+			statusPayload:   map[string]any{"version": "0.8.9"},
+			settingsPayload: map[string]any{"qwen35_ane_prefill_enabled": false},
+		}
 		backend, cleanup := newMockBackend(t, st)
 		defer cleanup()
 		if err := backend.ConfigureModelSettings(context.Background(), "Qwen3.5-9B-MLX-4bit", map[string]any{"qwen35_ane_prefill_enabled": true}); err != nil {
@@ -408,6 +429,63 @@ func TestEnsureQwen35A8PrefillHardwareANEMutualExclusionAndSixFamilies(t *testin
 		}
 		if st.putHits.Load() != 0 {
 			t.Fatalf("M5 with locally configured ANE must NOT enable A8, got %d PUTs", st.putHits.Load())
+		}
+	})
+
+	// P1-2: Fail CLOSED when FetchModelSettings fails (500, 404, invalid JSON, timeout).
+	t.Run("m5_fails_closed_when_fetch_settings_fails", func(t *testing.T) {
+		for _, mode := range []string{"http_500", "http_404", "invalid_json", "timeout"} {
+			t.Run(mode, func(t *testing.T) {
+				var putHits atomic.Int32
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					switch {
+					case r.Method == http.MethodGet && r.URL.Path == "/api/status":
+						_, _ = w.Write([]byte(`{"version":"0.8.9"}`))
+					case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/settings"):
+						switch mode {
+						case "http_500":
+							http.Error(w, `{"detail":"internal error"}`, http.StatusInternalServerError)
+						case "http_404":
+							http.NotFound(w, r)
+						case "invalid_json":
+							_, _ = w.Write([]byte(`not-valid-json`))
+						case "timeout":
+							select {
+							case <-r.Context().Done():
+							case <-time.After(300 * time.Millisecond):
+							}
+						}
+					case r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/settings"):
+						putHits.Add(1)
+						_, _ = w.Write([]byte(`{"status":"ok"}`))
+					default:
+						http.NotFound(w, r)
+					}
+				}))
+				defer srv.Close()
+
+				backend, err := NewOMLXBackend(OMLXConfig{BaseURL: srv.URL, APIKey: "k"})
+				if err != nil {
+					t.Fatalf("NewOMLXBackend: %v", err)
+				}
+				ctx := context.Background()
+				var cancel context.CancelFunc
+				if mode == "timeout" {
+					ctx, cancel = context.WithTimeout(ctx, 40*time.Millisecond)
+					defer cancel()
+				}
+				err = backend.ensureA8PrefillForHost(ctx, "Qwen3.5-9B-MLX-4bit", "qwen3_5", "darwin", "arm64", "Apple M5 Max")
+				if mode == "http_404" && err != nil {
+					t.Fatalf("404 settings should degrade without error while failing closed, got %v", err)
+				}
+				if mode != "http_404" && err == nil {
+					t.Fatalf("mode %s expected non-nil FetchModelSettings error", mode)
+				}
+				if putHits.Load() != 0 {
+					t.Fatalf("mode %s MUST fail closed and never invoke ConfigureModelSettings, got %d PUTs", mode, putHits.Load())
+				}
+			})
 		}
 	})
 
@@ -458,7 +536,10 @@ func TestEnsureQwen35A8PrefillHardwareANEMutualExclusionAndSixFamilies(t *testin
 			if !IsOMLXA8PrefillEligibleModel(tc.modelID, tc.modelType) {
 				t.Fatalf("IsOMLXA8PrefillEligibleModel(%q, %q) = false, want true", tc.modelID, tc.modelType)
 			}
-			st := &serverState{statusPayload: map[string]any{"version": "0.8.9"}}
+			st := &serverState{
+				statusPayload:   map[string]any{"version": "0.8.9"},
+				settingsPayload: map[string]any{"qwen35_ane_prefill_enabled": false},
+			}
 			backend, cleanup := newMockBackend(t, st)
 			defer cleanup()
 			if err := backend.ensureA8PrefillForHost(context.Background(), tc.modelID, tc.modelType, "darwin", "arm64", "Apple M5"); err != nil {

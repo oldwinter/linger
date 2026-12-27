@@ -77,6 +77,9 @@ type modelInvokeRequest struct {
 	QueueWaitMs               *uint64                    `json:"queue_wait_ms,omitempty"`
 	Warmup                    bool                       `json:"warmup,omitempty"`
 	Ephemeral                 bool                       `json:"ephemeral,omitempty"`
+	Incognito                 bool                       `json:"incognito,omitempty"`
+	PureProbe                 bool                       `json:"pure_probe,omitempty"`
+	OMLXCacheOff              bool                       `json:"omlx_cache_off,omitempty"`
 }
 
 func (r modelInvokeRequest) wakeLocalModel() bool {
@@ -84,16 +87,10 @@ func (r modelInvokeRequest) wakeLocalModel() bool {
 }
 
 func (r modelInvokeRequest) isEphemeralChat() bool {
-	if r.Ephemeral {
-		return true
+	if r.Warmup {
+		return false
 	}
-	// Incognito/ephemeral chats run stateless streaming text calls without a
-	// session key, system instructions, or warm-up flag.
-	return r.Mode == provider.ModelInvokeText &&
-		r.StreamDeltas &&
-		strings.TrimSpace(r.SessionKey) == "" &&
-		strings.TrimSpace(r.Instructions) == "" &&
-		!r.Warmup
+	return r.Ephemeral || r.Incognito || r.PureProbe || r.OMLXCacheOff
 }
 
 // handleModelInvoke admits one model call and runs it off the receive loop.

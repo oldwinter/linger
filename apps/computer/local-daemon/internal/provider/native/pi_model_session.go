@@ -649,6 +649,11 @@ func (s *piModelSession) runTurn(ctx context.Context, requestedModel string, reu
 		turn.mu.Lock()
 		turn.stopping = true
 		turn.mu.Unlock()
+		if runCtx.Err() != nil {
+			turn.abortActiveOMLXRequest()
+		} else {
+			turn.clearActiveOMLXRequest()
+		}
 		turn.stopAndWaitOMLXPrefillPoll()
 		s.proc.unbind(turn)
 		turn.emitMu.Lock()

@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -22,8 +24,6 @@ var (
 	omlxPrefillPollRequestTimeout = 1 * time.Second
 	omlxAbortRequestTimeout       = 2 * time.Second
 )
-
-const omlxPrefillPollMaxTransientErrors = 3
 
 // OMLXPrefillSample holds one sanitized prefill progress reading for an
 // in-flight local oMLX request.
@@ -59,6 +59,34 @@ type piOMLXActiveRequest struct {
 	baseURL     string
 	servedModel string
 	requestID   string
+
+	abortOnce sync.Once
+	stopAfter func() bool
+}
+
+func (r *piOMLXActiveRequest) triggerAbort(parent context.Context, ctrl OMLXRequestController, logger *slog.Logger) {
+	if r == nil || ctrl == nil {
+		return
+	}
+	if r.servedModel == "" || !isValidPiOMLXRequestID(r.requestID) {
+		return
+	}
+	r.abortOnce.Do(func() {
+		if parent == nil {
+			parent = context.Background()
+		}
+		timeout := omlxAbortRequestTimeout
+		if timeout <= 0 {
+			timeout = 2 * time.Second
+		}
+		go func() {
+			abortCtx, cancel := context.WithTimeout(context.WithoutCancel(parent), timeout)
+			defer cancel()
+			if err := ctrl.AbortRequest(abortCtx, r.baseURL, r.servedModel, r.requestID); err != nil && logger != nil {
+				logger.Debug("pi.omlx.abort_degraded", "error", err)
+			}
+		}()
+	})
 }
 
 func isValidPiOMLXRequestID(requestID string) bool {
@@ -120,12 +148,23 @@ func (t *piTurn) observeOMLXRequest(payload string) {
 			t.mu.Unlock()
 			return
 		}
-		t.activeOMLXReq = &piOMLXActiveRequest{
+		prevReq := t.activeOMLXReq
+		ctrl := t.omlxController
+		logger := t.logger
+		runCtx := t.runCtx
+		req := &piOMLXActiveRequest{
 			baseURL:     baseURL,
 			servedModel: servedModel,
 			requestID:   reqID,
 		}
-		canPoll := t.omlxController != nil &&
+		if ctrl != nil && runCtx != nil && servedModel != "" {
+			req.stopAfter = context.AfterFunc(runCtx, func() {
+				t.stopOMLXPrefillPoll()
+				req.triggerAbort(runCtx, ctrl, logger)
+			})
+		}
+		t.activeOMLXReq = req
+		canPoll := ctrl != nil &&
 			t.omlxPrefillEnabled &&
 			t.prefillPending &&
 			len(t.openExecutions) == 0 &&
@@ -140,8 +179,10 @@ func (t *piTurn) observeOMLXRequest(payload string) {
 			t.omlxPollCancel = cancel
 			t.omlxPollWG.Add(1)
 		}
-		ctrl := t.omlxController
 		t.mu.Unlock()
+		if prevReq != nil && prevReq.stopAfter != nil && (runCtx == nil || runCtx.Err() == nil) {
+			prevReq.stopAfter()
+		}
 		if prevCancel != nil {
 			prevCancel()
 		}
@@ -151,12 +192,7 @@ func (t *piTurn) observeOMLXRequest(payload string) {
 	case "first_token":
 		t.stopOMLXPrefillPoll()
 	case "ended":
-		t.stopOMLXPrefillPoll()
-		t.mu.Lock()
-		if t.activeOMLXReq != nil && (reqID == "" || t.activeOMLXReq.requestID == reqID) {
-			t.activeOMLXReq = nil
-		}
-		t.mu.Unlock()
+		t.clearActiveOMLXRequestIfMatch(reqID)
 	}
 }
 
@@ -176,7 +212,6 @@ func (t *piTurn) runOMLXPrefillPoll(pollCtx context.Context, ctrl OMLXRequestCon
 	var (
 		lastTotal          int64
 		highWaterProcessed int64
-		transientErrors    int
 	)
 	for {
 		select {
@@ -190,20 +225,11 @@ func (t *piTurn) runOMLXPrefillPoll(pollCtx context.Context, ctrl OMLXRequestCon
 		reqCtx, cancel := context.WithTimeout(pollCtx, reqTimeout)
 		sample, found, err := ctrl.PollPrefill(reqCtx, baseURL, requestID)
 		cancel()
-		if pollCtx.Err() != nil {
+		if pollCtx.Err() != nil || err != nil {
+			// Stop polling immediately on the first error (transport, HTTP
+			// non-2xx, decode, or ErrOMLXAdminUnsupported) without retries.
 			return
 		}
-		if err != nil {
-			if errors.Is(err, ErrOMLXAdminUnsupported) {
-				return
-			}
-			transientErrors++
-			if transientErrors >= omlxPrefillPollMaxTransientErrors {
-				return
-			}
-			continue
-		}
-		transientErrors = 0
 		if !found || sample.Total <= 0 || sample.Total > maxPrefillProgressCounter || sample.Processed < 0 {
 			continue
 		}
@@ -263,18 +289,49 @@ func (t *piTurn) stopAndWaitOMLXPrefillPoll() {
 }
 
 func (t *piTurn) clearActiveOMLXRequest() {
+	t.clearActiveOMLXRequestIfMatch("")
+}
+
+func (t *piTurn) clearActiveOMLXRequestIfMatch(reqID string) {
 	if t == nil {
 		return
 	}
 	t.stopOMLXPrefillPoll()
 	t.mu.Lock()
-	t.activeOMLXReq = nil
+	req := t.activeOMLXReq
+	if req != nil && (reqID == "" || req.requestID == reqID) {
+		t.activeOMLXReq = nil
+	} else {
+		req = nil
+	}
+	ctrl := t.omlxController
+	logger := t.logger
+	runCtx := t.runCtx
 	t.mu.Unlock()
+	if req == nil {
+		return
+	}
+	// If runCtx is already cancelled when agent_end / agent_settled / ended
+	// arrives, do NOT suppress abort: dispatch through the shared sync.Once
+	// guard so cancellation never loses the single-request /abort race.
+	if runCtx != nil && runCtx.Err() != nil {
+		if req.stopAfter != nil {
+			_ = req.stopAfter()
+		}
+		req.triggerAbort(runCtx, ctrl, logger)
+		return
+	}
+	if req.stopAfter != nil && !req.stopAfter() {
+		// runCtx cancelled concurrently before stopAfter could disarm the
+		// AfterFunc registration; invoke via the shared sync.Once guard.
+		req.triggerAbort(runCtx, ctrl, logger)
+	}
 }
 
 // abortActiveOMLXRequest fires a single bounded, detached loopback admin abort
 // request for the currently active oMLX request (if any) without blocking
-// stream teardown or unloading the model.
+// stream teardown or unloading the model. Shares a sync.Once guard with the
+// context.AfterFunc cancellation hook so abort runs at most once.
 func (t *piTurn) abortActiveOMLXRequest() {
 	if t == nil {
 		return
@@ -285,30 +342,13 @@ func (t *piTurn) abortActiveOMLXRequest() {
 	t.activeOMLXReq = nil
 	ctrl := t.omlxController
 	logger := t.logger
+	runCtx := t.runCtx
 	t.mu.Unlock()
 	if req == nil || ctrl == nil {
 		return
 	}
-	served := req.servedModel
-	if served == "" {
-		_, served = piSplitProviderModel("", t.pinnedModel(), "")
+	if req.stopAfter != nil {
+		_ = req.stopAfter()
 	}
-	if served == "" || !isValidPiOMLXRequestID(req.requestID) {
-		return
-	}
-	parent := t.runCtx
-	if parent == nil {
-		parent = context.Background()
-	}
-	timeout := omlxAbortRequestTimeout
-	if timeout <= 0 {
-		timeout = 2 * time.Second
-	}
-	go func() {
-		abortCtx, cancel := context.WithTimeout(context.WithoutCancel(parent), timeout)
-		defer cancel()
-		if err := ctrl.AbortRequest(abortCtx, req.baseURL, served, req.requestID); err != nil && logger != nil {
-			logger.Debug("pi.omlx.abort_degraded", "error", err)
-		}
-	}()
+	req.triggerAbort(runCtx, ctrl, logger)
 }

@@ -26,6 +26,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
@@ -3307,8 +3308,17 @@ func (b *OMLXBackend) ensureA8PrefillForHost(ctx context.Context, modelID, confi
 		return nil
 	}
 
-	if settings, settingsErr := b.FetchModelSettings(ctx, served); settingsErr == nil {
-		if isOMLXSettingTrue(settings, "qwen35_ane_prefill_enabled") {
+	settings, settingsErr := b.FetchModelSettings(ctx, served)
+	if settingsErr != nil {
+		// Fail CLOSED: never enable a8_prefill_enabled without positively
+		// confirming qwen35_ane_prefill_enabled is false.
+		if isOMLXIgnorableSettingsStatus(settingsErr) {
+			return nil
+		}
+		return settingsErr
+	}
+	if aneEnabled, ok := lookupOMLXBoolSetting(settings, "qwen35_ane_prefill_enabled"); ok {
+		if aneEnabled {
 			b.mu.Lock()
 			if b.anePrefillModels == nil {
 				b.anePrefillModels = make(map[string]bool)
@@ -3322,6 +3332,10 @@ func (b *OMLXBackend) ensureA8PrefillForHost(ctx context.Context, modelID, confi
 			b.mu.Unlock()
 			return nil
 		}
+	} else if hasOMLXSettingKey(settings, "qwen35_ane_prefill_enabled") {
+		// Fail closed if qwen35_ane_prefill_enabled is present with an
+		// unexpected non-boolean value.
+		return nil
 	}
 
 	err := b.ConfigureModelSettings(ctx, modelID, map[string]any{"a8_prefill_enabled": true})
@@ -3345,16 +3359,31 @@ func (b *OMLXBackend) ensureA8PrefillForHost(ctx context.Context, modelID, confi
 	return nil
 }
 
-func isOMLXSettingTrue(settings map[string]any, key string) bool {
+func lookupOMLXBoolSetting(settings map[string]any, key string) (bool, bool) {
 	if settings == nil {
-		return false
+		return false, false
 	}
 	if v, ok := settings[key].(bool); ok {
-		return v
+		return v, true
 	}
 	if nested, ok := settings["settings"].(map[string]any); ok {
 		if v, ok := nested[key].(bool); ok {
-			return v
+			return v, true
+		}
+	}
+	return false, false
+}
+
+func hasOMLXSettingKey(settings map[string]any, key string) bool {
+	if settings == nil {
+		return false
+	}
+	if _, exists := settings[key]; exists {
+		return true
+	}
+	if nested, ok := settings["settings"].(map[string]any); ok {
+		if _, exists := nested[key]; exists {
+			return true
 		}
 	}
 	return false
@@ -3383,14 +3412,15 @@ func isValidOMLXServedID(servedID string) bool {
 	if trimmed == "" || len(trimmed) > 256 || trimmed != servedID {
 		return false
 	}
-	for i := 0; i < len(trimmed); i++ {
-		c := trimmed[i]
-		if c <= 0x1f || c == 0x7f || c == '\\' || c == '?' || c == '#' {
+	if trimmed == "." || trimmed == ".." || strings.Contains(trimmed, "..") {
+		return false
+	}
+	for _, r := range trimmed {
+		if r <= 0x20 || r == 0x7f || unicode.IsSpace(r) || unicode.IsControl(r) {
 			return false
 		}
-	}
-	for _, seg := range strings.Split(trimmed, "/") {
-		if seg == ".." || seg == "." {
+		switch r {
+		case '/', '%', '\\', '?', '#':
 			return false
 		}
 	}
@@ -3413,15 +3443,13 @@ func AbortOMLXRequest(ctx context.Context, client *http.Client, baseURL, apiKey,
 		return errors.New("refusing non-loopback omlx abort request")
 	}
 	root = strings.TrimSuffix(root, "/v1")
-	served := strings.TrimSpace(servedID)
-	reqID := strings.TrimSpace(requestID)
-	if !isValidOMLXServedID(served) {
+	if !isValidOMLXServedID(servedID) {
 		return errors.New("invalid omlx served model ID for abort")
 	}
-	if !isValidOMLXRequestID(reqID) {
+	if !isValidOMLXRequestID(requestID) {
 		return errors.New("invalid omlx request ID for abort")
 	}
-	endpoint := root + "/admin/api/models/" + url.PathEscape(served) + "/requests/" + url.PathEscape(reqID) + "/abort"
+	endpoint := root + "/admin/api/models/" + url.PathEscape(servedID) + "/requests/" + url.PathEscape(requestID) + "/abort"
 	if validatedLoopbackURL(endpoint) == "" {
 		return errors.New("refusing non-loopback omlx abort request")
 	}
@@ -3460,9 +3488,11 @@ func (b *OMLXBackend) AbortRequest(ctx context.Context, modelID, requestID strin
 	if b == nil {
 		return errors.New("omlx backend is nil")
 	}
-	served := b.resolveServedModelID(modelID)
-	if served == "" {
-		served = strings.TrimSpace(modelID)
+	served := modelID
+	if strings.TrimSpace(modelID) == modelID {
+		if resolved := b.resolveServedModelID(modelID); resolved != "" {
+			served = resolved
+		}
 	}
 	return AbortOMLXRequest(ctx, b.client, b.baseURL, b.apiKey, served, requestID)
 }
