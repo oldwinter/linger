@@ -526,7 +526,7 @@ export class RunnerConnections {
     const previous = this.#connections.get(hello.runner_id);
     const placementConnectToken = this.owners
       .lifecycle()
-      .beginConnectionPlacements(hello.runner_id);
+      .beginConnectionPlacements(hello.runner_id, hello.agent_runners);
     try {
       const connectResult = await this.context.computerRegistry?.connect({
         computerId: hello.runner_id,

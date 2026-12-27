@@ -36,6 +36,19 @@ import {
 import { mergeAgentRunnerSnapshots } from "./runner-connections.js";
 import { logAgentEvent } from "../observability/agent-log.js";
 
+interface AuthoritativeAgentPlacement {
+  readonly ownerComputerId: string | undefined;
+  readonly minRevision: number;
+  readonly deleted: boolean;
+  readonly placement?: RunnerPlacement;
+}
+
+interface InFlightConnectToken {
+  readonly computerId: string;
+  readonly helloRevisions: ReadonlyMap<string, number>;
+  readonly minRevisionByAgent: Map<string, number>;
+}
+
 /**
  * Keeps each connected Computer's Agent Runners on the placement TeamHub's
  * registration rows name. A Computer's Runners are computed when it connects;
@@ -55,10 +68,12 @@ export class AgentRunnerLifecycle {
 
   readonly #agentMutationTails = new Map<string, Promise<void>>();
 
-  readonly #inFlightConnects = new Set<{
-    readonly computerId: string;
-    readonly revokedAgents: Set<string>;
-  }>();
+  readonly #inFlightConnects = new Set<InFlightConnectToken>();
+
+  readonly #authoritativePlacements = new Map<
+    string,
+    AuthoritativeAgentPlacement
+  >();
 
   constructor(
     private readonly context: RunnerGatewayContext,
@@ -149,7 +164,11 @@ export class AgentRunnerLifecycle {
           options.modelId,
           options.reasoningEffort,
         );
-      await this.#leaveOtherComputers(options.agentId, computerId);
+      await this.#leaveOtherComputers(
+        options.agentId,
+        computerId,
+        options.placement.assignmentRevision,
+      );
       options.signal?.throwIfAborted();
       // Target computer may have disconnected or reconnected to a newer epoch
       // (possibly mid-welcome) while awaiting removal on another computer.
@@ -219,12 +238,18 @@ export class AgentRunnerLifecycle {
   async #leaveOtherComputers(
     agentId: string,
     computerId: string | undefined,
+    explicitAssignmentRevision?: number,
   ): Promise<void> {
-    // Synchronously revoke this agent only on pre-existing in-flight connect
-    // tokens for other computers before awaiting any outbound removal write,
-    // so an older blocked removal can never retroactively poison a newer
-    // connect token created later with an authoritative placement.
-    this.#revokeAgentOnOtherInFlightConnects(agentId, computerId);
+    // Synchronously record the monotonic revision / deletion tombstone and
+    // update pre-existing in-flight connect tokens for other computers before
+    // awaiting any outbound removal write, so an older blocked removal can
+    // never retroactively poison a newer connect token carrying a higher
+    // authoritative assignmentRevision.
+    this.#recordAuthoritativeMutation(
+      agentId,
+      computerId,
+      explicitAssignmentRevision,
+    );
     this.#deleteRawPlacement(agentId, computerId);
     for (const record of this.#agentRunners.recordsForAgent(agentId)) {
       if (record.computerId === computerId) continue;
@@ -238,8 +263,8 @@ export class AgentRunnerLifecycle {
       if (!this.#isActiveTargetConnection(record.computerId, otherConnection)) {
         // Other computer is still in its pre-start welcome/snapshot window:
         // clear the stale desired record without emitting a premature command;
-        // its in-flight connect token filters out this agent before start()
-        // reconciles hello.agent_runners into an authoritative remove.
+        // its in-flight connect token filters out stale revisions before
+        // start() reconciles hello.agent_runners into an authoritative remove.
         this.#agentRunners.forget(record);
         this.owners.operations().wakeCapacityWaiters();
         continue;
@@ -253,40 +278,177 @@ export class AgentRunnerLifecycle {
   /**
    * Registers an in-flight Computer connection handshake before its initial
    * placement snapshot is fetched from TeamHub so concurrent delete,
-   * noteAgentPlacement, or migration mutations during connect(), welcome, or
-   * registration.snapshot cannot be resurrected by that stale snapshot.
+   * noteAgentPlacement, migration, or same-computer revision upgrades during
+   * connect(), welcome, or registration.snapshot are reconciled monotonically
+   * by assignmentRevision rather than rolling back or dropping valid revisions.
    */
-  beginConnectionPlacements(computerId: string): {
-    readonly computerId: string;
-    readonly revokedAgents: Set<string>;
-  } {
-    const token = {
+  beginConnectionPlacements(
+    computerId: string,
+    reportedSnapshots: readonly AgentRunnerSnapshot[] = [],
+  ): InFlightConnectToken {
+    const helloRevisions = new Map<string, number>();
+    for (const snapshot of reportedSnapshots) {
+      if (
+        "assignment_revision" in snapshot &&
+        typeof snapshot.assignment_revision === "number"
+      ) {
+        const previous = helloRevisions.get(snapshot.agent_id) ?? 0;
+        if (snapshot.assignment_revision > previous) {
+          helloRevisions.set(snapshot.agent_id, snapshot.assignment_revision);
+        }
+      }
+    }
+    const token: InFlightConnectToken = {
       computerId,
-      revokedAgents: new Set<string>(),
+      helloRevisions,
+      minRevisionByAgent: new Map(),
     };
     this.#inFlightConnects.add(token);
     return token;
   }
 
-  endConnectionPlacements(token: {
-    readonly computerId: string;
-    readonly revokedAgents: Set<string>;
-  }): void {
+  endConnectionPlacements(token: InFlightConnectToken): void {
     this.#inFlightConnects.delete(token);
   }
 
-  #revokeAgentOnOtherInFlightConnects(
+  #recordAuthoritativeMutation(
     agentId: string,
     keepComputerId: string | undefined,
+    explicitAssignmentRevision?: number,
   ): void {
+    const previous = this.#authoritativePlacements.get(agentId);
+    if (keepComputerId === undefined) {
+      // Deletion tombstone: reject any snapshot at or below the deleted
+      // revision and reject all pre-existing in-flight connect snapshots.
+      this.#authoritativePlacements.set(agentId, {
+        ownerComputerId: undefined,
+        minRevision: previous?.minRevision ?? 0,
+        deleted: true,
+      });
+      for (const pending of this.#inFlightConnects) {
+        pending.minRevisionByAgent.set(agentId, Number.POSITIVE_INFINITY);
+      }
+      return;
+    }
+
+    if (explicitAssignmentRevision !== undefined) {
+      if (previous && explicitAssignmentRevision < previous.minRevision) {
+        return;
+      }
+      const keepExistingPlacement =
+        previous &&
+        !previous.deleted &&
+        previous.ownerComputerId === keepComputerId &&
+        previous.placement &&
+        previous.placement.assignmentRevision === explicitAssignmentRevision
+          ? previous.placement
+          : undefined;
+      this.#authoritativePlacements.set(agentId, {
+        ownerComputerId: keepComputerId,
+        minRevision: explicitAssignmentRevision,
+        deleted: false,
+        ...(keepExistingPlacement ? { placement: keepExistingPlacement } : {}),
+      });
+      // Another computer cannot legally hold this agent again until a strictly
+      // higher assignmentRevision than the one now owned by keepComputerId.
+      const requiredOtherMin = explicitAssignmentRevision + 1;
+      for (const pending of this.#inFlightConnects) {
+        if (pending.computerId !== keepComputerId) {
+          const existingMin = pending.minRevisionByAgent.get(agentId) ?? 0;
+          if (requiredOtherMin > existingMin) {
+            pending.minRevisionByAgent.set(agentId, requiredOtherMin);
+          }
+        }
+      }
+      return;
+    }
+
+    // noteAgentPlacement(agentId, keepComputerId) without explicit revision:
+    // advance minRevision when ownership changes or clears a tombstone, while
+    // keeping idempotent duplicate notifications for the same owner stable.
+    const nextMin =
+      previous === undefined
+        ? 1
+        : previous.deleted || previous.ownerComputerId !== keepComputerId
+          ? previous.minRevision + 1
+          : previous.minRevision;
+    const keepExistingPlacement =
+      previous &&
+      !previous.deleted &&
+      previous.ownerComputerId === keepComputerId &&
+      previous.placement &&
+      previous.placement.assignmentRevision >= nextMin
+        ? previous.placement
+        : undefined;
+    this.#authoritativePlacements.set(agentId, {
+      ownerComputerId: keepComputerId,
+      minRevision: nextMin,
+      deleted: false,
+      ...(keepExistingPlacement ? { placement: keepExistingPlacement } : {}),
+    });
     for (const pending of this.#inFlightConnects) {
       if (pending.computerId !== keepComputerId) {
-        // Irrevocably mark the stale connect snapshot for this agent: even if
-        // a later ABA move assigns a newer revision back to pending.computerId,
-        // this older snapshot must never be un-revoked and resurrected.
-        pending.revokedAgents.add(agentId);
+        const helloRev = pending.helloRevisions.get(agentId) ?? 0;
+        const requiredOtherMin = Math.max(nextMin, helloRev + 1);
+        const existingMin = pending.minRevisionByAgent.get(agentId) ?? 0;
+        if (requiredOtherMin > existingMin) {
+          pending.minRevisionByAgent.set(agentId, requiredOtherMin);
+        }
       }
     }
+  }
+
+  #reconcileConnectPlacement(
+    computerId: string,
+    placement: RunnerPlacement,
+    connectToken?: InFlightConnectToken,
+  ): RunnerPlacement | undefined {
+    const tokenMin = connectToken?.minRevisionByAgent.get(placement.agentId);
+    const state = this.#authoritativePlacements.get(placement.agentId);
+    const rev = placement.assignmentRevision;
+
+    const authoritativeSameComputerPlacement = ():
+      | RunnerPlacement
+      | undefined =>
+      state &&
+      !state.deleted &&
+      state.ownerComputerId === computerId &&
+      state.placement &&
+      state.placement.assignmentRevision >= (tokenMin ?? 0)
+        ? state.placement
+        : undefined;
+
+    if (tokenMin !== undefined && rev < tokenMin) {
+      return authoritativeSameComputerPlacement();
+    }
+
+    if (!state || rev > state.minRevision) {
+      this.#authoritativePlacements.set(placement.agentId, {
+        ownerComputerId: computerId,
+        minRevision: rev,
+        deleted: false,
+        placement,
+      });
+      return placement;
+    }
+
+    if (rev === state.minRevision) {
+      if (!state.deleted && state.ownerComputerId === computerId) {
+        this.#authoritativePlacements.set(placement.agentId, {
+          ownerComputerId: computerId,
+          minRevision: rev,
+          deleted: false,
+          placement,
+        });
+        return placement;
+      }
+      return undefined;
+    }
+
+    // rev < state.minRevision: stale connect snapshot; preserve any newer
+    // authoritative placement already active on this same computer so we never
+    // roll back assignmentRevision, and filter out stale moved/deleted ones.
+    return authoritativeSameComputerPlacement();
   }
 
   /**
@@ -297,19 +459,20 @@ export class AgentRunnerLifecycle {
   connectionPlacements(
     computerId: string,
     placements: readonly RunnerPlacement[],
-    connectToken?: {
-      readonly computerId: string;
-      readonly revokedAgents: Set<string>;
-    },
+    connectToken?: InFlightConnectToken,
   ): AgentRunnerPlacement[] {
     if (connectToken) {
       this.#inFlightConnects.delete(connectToken);
     }
-    const activePlacements = connectToken
-      ? placements.filter(
-          (placement) => !connectToken.revokedAgents.has(placement.agentId),
-        )
-      : placements;
+    const activePlacements: RunnerPlacement[] = [];
+    for (const placement of placements) {
+      const reconciled = this.#reconcileConnectPlacement(
+        computerId,
+        placement,
+        connectToken,
+      );
+      if (reconciled) activePlacements.push(reconciled);
+    }
     if (activePlacements.length === 0) {
       this.#rawPlacements.delete(computerId);
     } else {
@@ -517,6 +680,20 @@ export class AgentRunnerLifecycle {
   }
 
   #setRawPlacement(computerId: string, placement: RunnerPlacement): void {
+    const previous = this.#authoritativePlacements.get(placement.agentId);
+    if (
+      !previous ||
+      placement.assignmentRevision > previous.minRevision ||
+      (placement.assignmentRevision === previous.minRevision &&
+        (previous.deleted || previous.ownerComputerId === computerId))
+    ) {
+      this.#authoritativePlacements.set(placement.agentId, {
+        ownerComputerId: computerId,
+        minRevision: placement.assignmentRevision,
+        deleted: false,
+        placement,
+      });
+    }
     let placements = this.#rawPlacements.get(computerId);
     if (!placements) {
       placements = new Map();
@@ -878,6 +1055,11 @@ export class AgentRunnerLifecycle {
 
   forgetComputer(computerId: string): void {
     this.#rawPlacements.delete(computerId);
+    for (const [agentId, state] of this.#authoritativePlacements) {
+      if (state.ownerComputerId === computerId) {
+        this.#authoritativePlacements.delete(agentId);
+      }
+    }
     this.#agentRunners.forgetComputer(computerId);
   }
 }
