@@ -2101,6 +2101,63 @@ func (e *handoffWireEngine) ApproveRun(
 			return ErrHandoffRunNotAwaitingReview
 		}
 
+		// Fail-closed revalidation of zone attribution and pause epochs before
+		// snapshot/dispatch checks so paused zones consistently surface
+		// ErrZonePaused even for pre-upgrade legacy pending runs.
+		if r.ZoneAttributionRecorded {
+			if len(r.ZoneBindings) > 0 {
+				if validator := e.getZoneAttributionValidator(); validator != nil {
+					invalidZoneID, reasonCode, currentlyPaused, valErr := validator(scope.TenantID, scope.AccountID, r.ZoneBindings, currentSource, currentTarget)
+					if valErr != nil {
+						return valErr
+					}
+					if invalidZoneID != "" {
+						cancelRunForZoneInPlace(w, r, invalidZoneID, reasonCode, now)
+						if writeErr := e.store.writeHandoffStateUnlocked(scope.TenantID, state); writeErr != nil {
+							return writeErr
+						}
+						if currentlyPaused {
+							returnedErr = fmt.Errorf("%w: project zone %s is paused", ErrZonePaused, invalidZoneID)
+						} else {
+							returnedErr = ErrWireCut
+						}
+						shouldPublish = true
+						return nil
+					}
+				}
+			}
+		} else {
+			// Legacy unattributed run: cancel fail-closed if a touching zone is paused or was paused since enqueue.
+			if pauseChecker := e.getZonePauseChecker(); pauseChecker != nil {
+				if zonePaused, pausedZoneID := pauseChecker(scope.TenantID, scope.AccountID, currentSource, currentTarget); zonePaused {
+					cancelRunForZoneInPlace(w, r, pausedZoneID, "zone_paused", now)
+					if writeErr := e.store.writeHandoffStateUnlocked(scope.TenantID, state); writeErr != nil {
+						return writeErr
+					}
+					returnedErr = fmt.Errorf("%w: project zone %s is paused", ErrZonePaused, pausedZoneID)
+					shouldPublish = true
+					return nil
+				}
+			}
+			if legacyChecker := e.getLegacyPauseEpochChecker(); legacyChecker != nil {
+				if staleZoneID, currentlyPaused, staleErr := legacyChecker(scope.TenantID, scope.AccountID, r.CreatedAt, currentSource, currentTarget); staleErr != nil {
+					return staleErr
+				} else if staleZoneID != "" {
+					cancelRunForZoneInPlace(w, r, staleZoneID, "zone_paused", now)
+					if writeErr := e.store.writeHandoffStateUnlocked(scope.TenantID, state); writeErr != nil {
+						return writeErr
+					}
+					if currentlyPaused {
+						returnedErr = fmt.Errorf("%w: project zone %s is paused", ErrZonePaused, staleZoneID)
+					} else {
+						returnedErr = ErrWireCut
+					}
+					shouldPublish = true
+					return nil
+				}
+			}
+		}
+
 		// Fail closed if the pending run lacks a complete immutable approval
 		// snapshot (for example a legacy v1 sidecar run without snapshot bindings)
 		// or if the wire's dispatch-defining parameters changed after entering
@@ -2193,61 +2250,6 @@ func (e *handoffWireEngine) ApproveRun(
 			returnedErr = fmt.Errorf("%w: target %s is no longer authorized for this owner", ErrWakeUnauthorized, approvedTarget.CanonicalNodeID())
 			shouldPublish = true
 			return nil
-		}
-
-		// Fail-closed revalidation of zone attribution and pause epochs before approval dispatch.
-		if r.ZoneAttributionRecorded {
-			if len(r.ZoneBindings) > 0 {
-				if validator := e.getZoneAttributionValidator(); validator != nil {
-					invalidZoneID, reasonCode, currentlyPaused, valErr := validator(scope.TenantID, scope.AccountID, r.ZoneBindings, approvedSource, approvedTarget)
-					if valErr != nil {
-						return valErr
-					}
-					if invalidZoneID != "" {
-						cancelRunForZoneInPlace(w, r, invalidZoneID, reasonCode, now)
-						if writeErr := e.store.writeHandoffStateUnlocked(scope.TenantID, state); writeErr != nil {
-							return writeErr
-						}
-						if currentlyPaused {
-							returnedErr = fmt.Errorf("%w: project zone %s is paused", ErrZonePaused, invalidZoneID)
-						} else {
-							returnedErr = ErrWireCut
-						}
-						shouldPublish = true
-						return nil
-					}
-				}
-			}
-		} else {
-			// Legacy unattributed run: cancel fail-closed if a touching zone is paused or was paused since enqueue.
-			if pauseChecker := e.getZonePauseChecker(); pauseChecker != nil {
-				if zonePaused, pausedZoneID := pauseChecker(scope.TenantID, scope.AccountID, approvedSource, approvedTarget); zonePaused {
-					cancelRunForZoneInPlace(w, r, pausedZoneID, "zone_paused", now)
-					if writeErr := e.store.writeHandoffStateUnlocked(scope.TenantID, state); writeErr != nil {
-						return writeErr
-					}
-					returnedErr = fmt.Errorf("%w: project zone %s is paused", ErrZonePaused, pausedZoneID)
-					shouldPublish = true
-					return nil
-				}
-			}
-			if legacyChecker := e.getLegacyPauseEpochChecker(); legacyChecker != nil {
-				if staleZoneID, currentlyPaused, staleErr := legacyChecker(scope.TenantID, scope.AccountID, r.CreatedAt, approvedSource, approvedTarget); staleErr != nil {
-					return staleErr
-				} else if staleZoneID != "" {
-					cancelRunForZoneInPlace(w, r, staleZoneID, "zone_paused", now)
-					if writeErr := e.store.writeHandoffStateUnlocked(scope.TenantID, state); writeErr != nil {
-						return writeErr
-					}
-					if currentlyPaused {
-						returnedErr = fmt.Errorf("%w: project zone %s is paused", ErrZonePaused, staleZoneID)
-					} else {
-						returnedErr = ErrWireCut
-					}
-					shouldPublish = true
-					return nil
-				}
-			}
 		}
 
 		// Re-check runtime cycle & hop cap in case maxHops was tightened while pending.
