@@ -2,7 +2,7 @@
 
 - **Status**: Frozen for Wave 2 frontend implementation
 - **Scope**: TeamHub Public API (`/v0/tenants/{tenantId}/personal-pulse/*`), Agent Read-Only API (`/api/agent/v1/personal-pulse/goals/query`), Async Synthesis Worker (`maintenance.personal_pulse_synthesize`), and Node Services Workload (`personal_pulse`)
-- **Migration**: `apps/teamhub/migrations/01048_personal_pulse_v2_engine.sql` (self-contained and reversible via `-- +goose Down`; ready for clean sequential bump if an earlier migration merges first)
+- **Migration**: `apps/teamhub/migrations/*_personal_pulse_v2_engine.sql` (sequential migration number assigned on merge; self-contained and reversible via `-- +goose Down`)
 - **OpenAPI Sources**:
   - `contracts/openapi/paths/teamhub-public-personal-pulse.yaml`
   - `contracts/openapi/components/personal-pulse.yaml`
@@ -71,7 +71,7 @@ All endpoints require an authenticated Human session scoped to `tenantId`, retur
 - Periodic sweep `maintenance.personal_pulse_synthesis_sweep` runs every `15 minutes`:
   1. **Local Morning Window**: If `curation.auto_nightly_enabled === true`, local hour in `curation.timezone` is `>= curation.local_morning_hour`, and no edition exists for today's local date, enqueues `maintenance.personal_pulse_synthesize`.
   2. **Significant-Signal Incremental Refresh**: If `>= 6 hours` have elapsed since the owner's last `generated_at` and new `meeting_memos`, `tracking_items`, `work_items`, or `pocket_notes` arrived since `generated_at`, enqueues `maintenance.personal_pulse_synthesize`.
-- Async model budget is `90s` (`25s` local loopback oMLX attempt + `65s` runtime fallback via `KindPersonalPulse = "personal_pulse"`). Pending model calls (`MODEL_CALL_PENDING`) or offline Local Computers snooze the River job for `30s` cleanly without overwriting an existing edition.
+- Async model budget is `90s` (`25s` local loopback oMLX attempt + `65s` runtime fallback via `KindPersonalPulse = "personal_pulse"`). Pending model calls (`MODEL_CALL_PENDING`) or offline Local Computers snooze the River job for `30s` cleanly without overwriting an existing edition, bounded by the `3 minute` retry window after which the worker clears `synthesis_requested_at`, preserves any cached edition (or seeds fallback if none exists), and releases the unique job key.
 
 ---
 
@@ -299,4 +299,4 @@ Response (`200 OK`):
 
 - Internal model calls now use `ModelCallKind = "personal_pulse"` (`roomagent.KindPersonalPulse`).
 - Node Services (`apps/node-services/src/runtime-model-call-workload.ts`) routes `"personal_pulse"` via `system_model_routes["personal_pulse"]`, falling back cleanly to `system_model_routes["profile_insight"]`, and finally to the owner's default Another Me placement (or local oMLX when attempted first by `ChainSynthesizer`).
-- Migration `01048` expands the PostgreSQL `system_model_routes_workload_kind_check` constraint to permit `'personal_pulse'`. Exposing `"personal_pulse"` in the public Settings UI enum (`contracts/openapi/components/system-model-routes.yaml` + `apps/web/src/features/settings/system-models-shared.ts`) is deferred to Wave 2/3 so Wave 1 maintains zero `apps/web/**` edits.
+- The `*_personal_pulse_v2_engine.sql` migration (sequential migration number assigned on merge) expands the PostgreSQL `system_model_routes_workload_kind_check` constraint to permit `'personal_pulse'`. Exposing `"personal_pulse"` in the public Settings UI enum (`contracts/openapi/components/system-model-routes.yaml` + `apps/web/src/features/settings/system-models-shared.ts`) is deferred to Wave 2/3 so Wave 1 maintains zero `apps/web/**` edits.

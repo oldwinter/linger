@@ -29,10 +29,12 @@ func TestPersonalPulseV2EngineMigration(t *testing.T) {
 	for _, needle := range []string{
 		"CREATE TABLE public.personal_pulse_editions",
 		"PRIMARY KEY (tenant_id, owner_actor_id, edition_day, locale)",
+		"overflow_cards_json jsonb NOT NULL DEFAULT '[]'::jsonb",
 		"CREATE TABLE public.personal_pulse_curation",
 		"local_morning_hour smallint NOT NULL DEFAULT 7",
 		"CHECK (local_morning_hour BETWEEN 0 AND 23)",
 		"CREATE TABLE public.personal_pulse_suppressions",
+		"'curation_mute'",
 		"personal_pulse_suppressions_owner_until_idx",
 		"ADD COLUMN suggestion_category text NOT NULL DEFAULT 'manual'",
 		"ADD COLUMN run_prompt text NOT NULL DEFAULT ''",

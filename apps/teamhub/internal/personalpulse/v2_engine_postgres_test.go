@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -17,9 +18,12 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/riverqueue/river"
+	"github.com/riverqueue/river/rivertype"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/memoryclient"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/platform/migrations"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/proactive"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/roomagent"
 	testdb "github.com/simplexai-labs/linger/apps/teamhub/tests/testsupport/database"
 	nodeservicesapi "github.com/simplexai-labs/linger/contracts-go/nodeservicesinternal"
 )
@@ -944,6 +948,316 @@ func TestV2EngineAsyncSynthesisCacheFirstScheduleDreamCurationAndCompatPostgres(
 	}
 	if jobPriority != 1 {
 		t.Fatalf("expected high-priority manual refresh job priority=1, got queue=%s priority=%d", jobQueue, jobPriority)
+	}
+}
+
+type failingEnqueuer struct {
+	err error
+}
+
+func (f *failingEnqueuer) EnqueuePersonalPulseSynthesis(context.Context, SynthesisJobRequest) error {
+	return f.err
+}
+
+func TestV2EngineRound2ClosureMatrixPostgres(t *testing.T) {
+	pool := openPulseTestPool(t)
+	ctx := context.Background()
+	suffix := fmt.Sprintf("pv2_r2_%d", time.Now().UnixNano())
+
+	tenantID := "ten_r2_" + suffix
+	accID := "acc_r2_" + suffix
+	actorID := "actor_r2_" + suffix
+
+	now := time.Date(2026, 12, 27, 9, 0, 0, 0, time.UTC)
+	mustExecPG(t, pool, `INSERT INTO public.accounts (id, email, password_hash, generation_language) VALUES ($1, $1 || '@example.com', 'x', 'en')`, accID)
+	mustExecPG(t, pool, `INSERT INTO public.actors (id, tenant_id, kind, display_name, account_id) VALUES ($1, $2, 'human', 'R2 Owner', $3)`, actorID, tenantID, accID)
+
+	// Seed 4 open tracking items + 4 distinct pocket notes (8 distinct topics -> 5 curated + 3 overflow)!
+	trackingTitles := []string{
+		"Vendor Invoice Review",
+		"Finalize Q4 Infrastructure Capacity Plan",
+		"Prepare Customer Onboarding Walkthrough",
+		"Audit Postgres Connection Pool Sizing",
+	}
+	firstTIID := ""
+	for i, title := range trackingTitles {
+		tiID := "ti_" + sha256Hex(fmt.Sprintf("r2_ti_%d_%s", i, suffix))[:32]
+		if i == 0 {
+			firstTIID = tiID
+		}
+		mustExecPG(t, pool, `INSERT INTO memory_index.tracking_items (
+			id, tenant_id, owner_actor_id, kind, content, due_text, source_ref, source_date, source_timezone, status, created_at, updated_at
+		) VALUES ($1, $2, $3, 'todo', $4, 'today', 'room:r2', '2026-12-27', 'UTC', 'open', $5, $5)`,
+			tiID, tenantID, actorID, title, now.Add(-time.Duration(i+1)*time.Minute))
+	}
+	workTitles := []string{
+		"Review Security Advisory Patch Notes",
+		"Update Mobile Push Certificate Renewal",
+		"Coordinate Partner API Changelog Draft",
+		"Verify Backup Restore Drill Metrics",
+	}
+	for i, title := range workTitles {
+		wiID := fmt.Sprintf("wi_r2_%d_%s", i, suffix)
+		mustExecPG(t, pool, `INSERT INTO public.work_items (
+			id, tenant_id, number, kind, title, description, priority, state, created_by_actor_id, updated_by_actor_id, created_at, updated_at
+		) VALUES ($1, $2, $3, 'task', $4, $5, 'high', 'open', $6, $6, $7, $7)`,
+			wiID, tenantID, int64(100+i), title, "Detailed follow-up notes for "+title, actorID, now.Add(-time.Duration(i+10)*time.Minute))
+	}
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	// --- [P2-4] Cold cache + refresh=true with async queue wired MUST return immediate fallback with generating=true and 0 sync LLM calls ---
+	enq := &recordingEnqueuer{}
+	synth := &captureSynthesizer{}
+	svc := NewService(pool, nil, nil, nil, logger)
+	svc.SetSynthesizer(synth)
+	svc.SetSynthesisEnqueuer(enq)
+	svc.nowFn = func() time.Time { return now }
+
+	coldRefreshEd, err := svc.GetMomentsEdition(ctx, tenantID, actorID, MomentsEditionInput{Locale: "en", Refresh: true})
+	if err != nil {
+		t.Fatalf("P2-4 cold refresh GetMomentsEdition failed: %v", err)
+	}
+	if synth.calls != 0 {
+		t.Fatalf("P2-4 violation: cold cache refresh=true invoked synchronous synthesizer (%d calls)", synth.calls)
+	}
+	if !coldRefreshEd.Generating || coldRefreshEd.GenerationSource != GenerationSourceFallback {
+		t.Fatalf("P2-4 violation: expected generating=true source=fallback, got generating=%v source=%s", coldRefreshEd.Generating, coldRefreshEd.GenerationSource)
+	}
+	if len(enq.requests) != 1 || !enq.requests[0].HighPriority || !enq.requests[0].Force {
+		t.Fatalf("P2-4 violation: expected 1 high-priority enqueue on cold refresh, got %+v", enq.requests)
+	}
+
+	// --- [P1-5] Overflow moments persist cleanly across subsequent cache-first GetMomentsEdition hits ---
+	if len(coldRefreshEd.Moments) != 5 || len(coldRefreshEd.OverflowMoments) != 3 {
+		t.Fatalf("P1-5 setup: expected 5 curated + 3 overflow moments, got curated=%d overflow=%d",
+			len(coldRefreshEd.Moments), len(coldRefreshEd.OverflowMoments))
+	}
+	cachedHitEd, err := svc.GetMomentsEdition(ctx, tenantID, actorID, MomentsEditionInput{Locale: "en", Refresh: false})
+	if err != nil {
+		t.Fatalf("P1-5 cached GetMomentsEdition failed: %v", err)
+	}
+	if len(cachedHitEd.Moments) != 5 || len(cachedHitEd.OverflowMoments) != 3 {
+		t.Fatalf("P1-5 violation: overflow_moments lost across cache hit! got curated=%d overflow=%d",
+			len(cachedHitEd.Moments), len(cachedHitEd.OverflowMoments))
+	}
+	// Also verify zero topic duplication across Moments + OverflowMoments on cache hit!
+	seenTopics := make(map[string]bool)
+	for _, card := range append(append([]MomentItem{}, cachedHitEd.Moments...), cachedHitEd.OverflowMoments...) {
+		if seenTopics[card.TopicSignature] {
+			t.Fatalf("P2-2 violation: duplicate topic %q across cached moments+overflow", card.TopicSignature)
+		}
+		seenTopics[card.TopicSignature] = true
+	}
+
+	// --- [P1-3] River deduplicates morning_schedule, incremental_signal, cold_start_upgrade, manual_refresh into 1 unique job ---
+	riverEnq := NewRiverSynthesisEnqueuer(pool)
+	for _, trigger := range []struct {
+		reason string
+		force  bool
+		high   bool
+	}{
+		{"morning_schedule", false, false},
+		{"incremental_signal", false, false},
+		{"cold_start_upgrade", false, false},
+		{"manual_refresh", true, true},
+	} {
+		if err := riverEnq.EnqueuePersonalPulseSynthesis(ctx, SynthesisJobRequest{
+			TenantID:     tenantID,
+			OwnerActorID: actorID,
+			EditionDay:   "2026-12-27",
+			Locale:       "en",
+			Force:        trigger.force,
+			HighPriority: trigger.high,
+			Reason:       trigger.reason,
+		}); err != nil {
+			t.Fatalf("P1-3 River enqueue (%s) failed: %v", trigger.reason, err)
+		}
+	}
+	var riverCount int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM public.river_job
+		WHERE kind = 'maintenance.personal_pulse_synthesize' AND args ->> 'tenant_id' = $1`, tenantID).Scan(&riverCount); err != nil {
+		t.Fatalf("query river_job count failed: %v", err)
+	}
+	if riverCount != 1 {
+		t.Fatalf("P1-3 violation: expected 1 deduplicated River job across all 4 triggers, got %d", riverCount)
+	}
+
+	// --- [P1-2 & P1-1] Persist an LLM edition, then simulate computer_offline -> cached LLM edition preserved AND bounded retry clears watermark ---
+	llmPayload, _ := json.Marshal(llmFullEditionPayload{
+		Headline:         "Preserved Cached LLM Headline",
+		SummaryNarration: "Good morning. Your infrastructure and invoice items are ready for quick review.",
+		Highlights:       []string{"Review Vendor Invoice"},
+		Cards: []llmSynthesizedCard{{
+			CardKey:     "tracking:" + firstTIID,
+			Title:       "Vendor Invoice Review",
+			Summary:     "Check the vendor invoice totals before end of day.",
+			ActionLabel: "Open task",
+			ActionKind:  "open",
+			EvidenceIDs: []string{"tracking:" + firstTIID},
+		}},
+		IdeaSuggestions:     []llmSynthesizedIdea{},
+		GoalRecommendations: []llmSynthesizedGoal{},
+		ActiveGoalNudges:    []llmActiveGoalNudge{},
+	})
+	synth.rawJSON = string(llmPayload)
+	svc.nowFn = func() time.Time { return now.Add(1 * time.Minute) }
+	if _, err := svc.SynthesizeAndPersistEdition(ctx, SynthesisJobRequest{
+		TenantID:     tenantID,
+		OwnerActorID: actorID,
+		EditionDay:   "2026-12-27",
+		Locale:       "en",
+	}); err != nil {
+		t.Fatalf("initial LLM SynthesizeAndPersistEdition failed: %v", err)
+	}
+
+	// Trigger manual refresh -> watermark set, then runtime goes computer_offline.
+	refreshAt := now.Add(2 * time.Minute)
+	svc.nowFn = func() time.Time { return refreshAt }
+	if _, err := svc.GetMomentsEdition(ctx, tenantID, actorID, MomentsEditionInput{Locale: "en", Refresh: true}); err != nil {
+		t.Fatalf("refresh before offline failed: %v", err)
+	}
+	synth.err = roomagent.ErrModelCallComputerOffline
+
+	// First attempt (within 3m window): MUST return ErrModelCallComputerOffline and preserve cached LLM edition intact!
+	_, offErr := svc.SynthesizeAndPersistEdition(ctx, SynthesisJobRequest{
+		TenantID:     tenantID,
+		OwnerActorID: actorID,
+		EditionDay:   "2026-12-27",
+		Locale:       "en",
+	})
+	if !errors.Is(offErr, roomagent.ErrModelCallComputerOffline) {
+		t.Fatalf("P1-2 violation: expected ErrModelCallComputerOffline, got %v", offErr)
+	}
+	preservedEd, err := svc.GetMomentsEdition(ctx, tenantID, actorID, MomentsEditionInput{Locale: "en"})
+	if err != nil {
+		t.Fatalf("GetMomentsEdition after offline failed: %v", err)
+	}
+	if preservedEd.Headline != "Preserved Cached LLM Headline" || preservedEd.GenerationSource != GenerationSourceLLM {
+		t.Fatalf("P1-2 violation: cached LLM edition was overwritten on computer_offline! got headline=%q source=%s",
+			preservedEd.Headline, preservedEd.GenerationSource)
+	}
+	if !preservedEd.Generating {
+		t.Fatalf("expected generating=true while retry window is still active")
+	}
+
+	// Past 3-minute bounded retry window: River worker stops snoozing, clears watermark, and STILL preserves cached LLM edition!
+	exhaustedAt := refreshAt.Add(maxPendingSnoozeWindow + 15*time.Second)
+	svc.nowFn = func() time.Time { return exhaustedAt }
+	worker := &synthesisWorker{
+		runner: svc,
+		logger: logger,
+		nowFn:  func() time.Time { return exhaustedAt },
+	}
+	if err := worker.Work(ctx, &river.Job[SynthesizeJobArgs]{
+		JobRow: &rivertype.JobRow{CreatedAt: refreshAt},
+		Args: SynthesizeJobArgs{
+			TenantID:     tenantID,
+			OwnerActorID: actorID,
+			EditionDay:   "2026-12-27",
+			Locale:       "en",
+		},
+	}); err != nil {
+		t.Fatalf("P1-1 violation: expected worker to finish cleanly after bounded window, got %v", err)
+	}
+	afterExhaustedEd, err := svc.GetMomentsEdition(ctx, tenantID, actorID, MomentsEditionInput{Locale: "en"})
+	if err != nil {
+		t.Fatalf("GetMomentsEdition after exhaustion failed: %v", err)
+	}
+	if afterExhaustedEd.Generating {
+		t.Fatalf("P1-1 violation: synthesis_requested_at was not cleared after retry exhaustion")
+	}
+	if afterExhaustedEd.Headline != "Preserved Cached LLM Headline" || afterExhaustedEd.GenerationSource != GenerationSourceLLM {
+		t.Fatalf("P1-2 violation: cached LLM edition overwritten during degraded finalization! got headline=%q source=%s",
+			afterExhaustedEd.Headline, afterExhaustedEd.GenerationSource)
+	}
+	synth.err = nil
+
+	// --- [P2-3] UpdateCuration unmuting immediately removes stale curation_mute suppression without touching dismissed rows ---
+	// Seed a separate dismissed idea suppression first.
+	dismissedSig := computeSemanticTopicSignature("Legacy Billing Cron", nil, nil)
+	mustExecPG(t, pool, `INSERT INTO public.personal_pulse_suppressions (
+		id, tenant_id, owner_actor_id, topic_key, entity_anchors, reason, exposure_count, suppressed_until, created_at, updated_at
+	) VALUES ('psup_dismissed_keep', $1, $2, $3, '[]'::jsonb, 'dismissed', 0, $4, $5, $5)`,
+		tenantID, actorID, dismissedSig, exhaustedAt.AddDate(0, 0, 30), exhaustedAt)
+
+	muteList := []string{"Vendor Invoice Review"}
+	if _, err := svc.UpdateCuration(ctx, tenantID, actorID, UpdateCurationInput{MutedTopics: &muteList}); err != nil {
+		t.Fatalf("P2-3 UpdateCuration(mute) failed: %v", err)
+	}
+	var curationMuteCount int
+	_ = pool.QueryRow(ctx, `SELECT count(*) FROM public.personal_pulse_suppressions
+		WHERE tenant_id = $1 AND owner_actor_id = $2 AND reason = 'curation_mute'`, tenantID, actorID).Scan(&curationMuteCount)
+	if curationMuteCount != 1 {
+		t.Fatalf("P2-3 expected 1 curation_mute suppression row, got %d", curationMuteCount)
+	}
+
+	// Unmute -> curation_mute row deleted immediately, topic immediately eligible again, dismissed row untouched!
+	emptyMute := []string{}
+	if _, err := svc.UpdateCuration(ctx, tenantID, actorID, UpdateCurationInput{MutedTopics: &emptyMute}); err != nil {
+		t.Fatalf("P2-3 UpdateCuration(unmute) failed: %v", err)
+	}
+	_ = pool.QueryRow(ctx, `SELECT count(*) FROM public.personal_pulse_suppressions
+		WHERE tenant_id = $1 AND owner_actor_id = $2 AND reason = 'curation_mute'`, tenantID, actorID).Scan(&curationMuteCount)
+	if curationMuteCount != 0 {
+		t.Fatalf("P2-3 violation: stale curation_mute row remained after unmute (count=%d)", curationMuteCount)
+	}
+	var dismissedStill int
+	_ = pool.QueryRow(ctx, `SELECT count(*) FROM public.personal_pulse_suppressions
+		WHERE tenant_id = $1 AND owner_actor_id = $2 AND reason = 'dismissed' AND topic_key = $3`,
+		tenantID, actorID, dismissedSig).Scan(&dismissedStill)
+	if dismissedStill != 1 {
+		t.Fatalf("P2-3 violation: unmuting curation erased unrelated dismissed row!")
+	}
+	refDay := time.Date(2026, 12, 27, 0, 0, 0, 0, time.UTC)
+	unmutedFabric, err := svc.loadContextFabric(ctx, tenantID, actorID, "en", "", refDay, refDay.Add(24*time.Hour), exhaustedAt)
+	if err != nil {
+		t.Fatalf("loadContextFabric after unmute failed: %v", err)
+	}
+	unmutedGate := buildSuppressionGate(unmutedFabric, exhaustedAt)
+	if sup, reason := unmutedGate.IsSuppressed(computeSemanticTopicSignature("Vendor Invoice Review", nil, nil), nil, "Vendor Invoice Review", "", ""); sup {
+		t.Fatalf("P2-3 violation: unmuted topic still suppressed (reason=%q)", reason)
+	}
+
+	// --- [P1-4] Honest error propagation on enqueue failure and feedback suppression DB failure ---
+	svc.SetSynthesisEnqueuer(&failingEnqueuer{err: errors.New("river queue unavailable")})
+	if err := svc.enqueueOwnerSynthesis(ctx, SynthesisJobRequest{
+		TenantID:     tenantID,
+		OwnerActorID: actorID,
+		EditionDay:   "2026-12-27",
+		Locale:       "en",
+		Reason:       "manual_refresh",
+	}, exhaustedAt); err == nil {
+		t.Fatalf("P1-4 violation: expected enqueueOwnerSynthesis to propagate enqueue error")
+	}
+	if _, hasReq, _ := svc.SynthesisRequestedAt(ctx, tenantID, actorID); hasReq {
+		t.Fatalf("P1-4 violation: synthesis_requested_at was left dangling after failed enqueue")
+	}
+	failedRefreshEd, err := svc.GetMomentsEdition(ctx, tenantID, actorID, MomentsEditionInput{Locale: "en", Refresh: true})
+	if err != nil {
+		t.Fatalf("GetMomentsEdition with failing enqueuer failed: %v", err)
+	}
+	if failedRefreshEd.Generating {
+		t.Fatalf("P1-4 violation: GetMomentsEdition returned generating=true despite enqueue failure")
+	}
+
+	// Simulate suppression DB failure via trigger and assert RecordMomentFeedback propagates error cleanly!
+	mustExecPG(t, pool, `CREATE OR REPLACE FUNCTION public.fail_pulse_suppression_test() RETURNS trigger AS $$
+	BEGIN
+		RAISE EXCEPTION 'simulated_suppression_db_failure';
+	END;
+	$$ LANGUAGE plpgsql;
+	CREATE TRIGGER trg_fail_pulse_suppression_test
+	BEFORE INSERT OR UPDATE ON public.personal_pulse_suppressions
+	FOR EACH ROW EXECUTE FUNCTION public.fail_pulse_suppression_test();`)
+	_, fbErr := svc.RecordMomentFeedback(ctx, tenantID, actorID, RecordMomentFeedbackInput{
+		MomentKey:      "moment:fail_test",
+		Action:         "stay_silent",
+		SubjectTitle:   "Simulated Failure Topic",
+		TopicSignature: "topic:fail_test",
+	})
+	if fbErr == nil || !strings.Contains(fbErr.Error(), "simulated_suppression_db_failure") {
+		t.Fatalf("P1-4 violation: expected RecordMomentFeedback to propagate suppression DB error, got %v", fbErr)
 	}
 }
 

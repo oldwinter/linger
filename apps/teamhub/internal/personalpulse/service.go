@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -25,6 +26,11 @@ import (
 
 const dateLayout = "2006-01-02"
 
+type editionLockEntry struct {
+	mu   sync.Mutex
+	refs int
+}
+
 // Service owns personal Ideas, Host-Verified Goals, and the Moments editorial
 // edition backed by TeamHub Postgres, Proactive Rules, Pocket Notes, and Wiki.
 type Service struct {
@@ -38,6 +44,8 @@ type Service struct {
 	synthesizer     Synthesizer
 	logger          *slog.Logger
 	nowFn           func() time.Time
+	editionLocksMu  sync.Mutex
+	editionLocks    map[string]*editionLockEntry
 }
 
 // NewService creates a Personal Pulse domain service.
@@ -47,13 +55,47 @@ func NewService(pool *pgxpool.Pool, proactiveBridge ProactiveBridge, memory Memo
 		q = store.New(pool)
 	}
 	return &Service{
-		pool:      pool,
-		queries:   q,
-		proactive: proactiveBridge,
-		memory:    memory,
-		workItems: workItems,
-		logger:    logger,
-		nowFn:     func() time.Time { return time.Now().UTC() },
+		pool:         pool,
+		queries:      q,
+		proactive:    proactiveBridge,
+		memory:       memory,
+		workItems:    workItems,
+		logger:       logger,
+		nowFn:        func() time.Time { return time.Now().UTC() },
+		editionLocks: make(map[string]*editionLockEntry),
+	}
+}
+
+func (s *Service) synthesisLogger() *slog.Logger {
+	return s.logger
+}
+
+func editionLockKey(tenantID, ownerActorID, editionDay, locale string) string {
+	return tenantID + "|" + ownerActorID + "|" + editionDay + "|" + locale
+}
+
+func (s *Service) lockEdition(key string) func() {
+	s.editionLocksMu.Lock()
+	if s.editionLocks == nil {
+		s.editionLocks = make(map[string]*editionLockEntry)
+	}
+	entry, ok := s.editionLocks[key]
+	if !ok {
+		entry = &editionLockEntry{}
+		s.editionLocks[key] = entry
+	}
+	entry.refs++
+	s.editionLocksMu.Unlock()
+
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		s.editionLocksMu.Lock()
+		entry.refs--
+		if entry.refs == 0 && s.editionLocks[key] == entry {
+			delete(s.editionLocks, key)
+		}
+		s.editionLocksMu.Unlock()
 	}
 }
 
@@ -320,8 +362,11 @@ func (s *Service) UpdateIdea(ctx context.Context, tenantID, ownerActorID, ideaID
 				anchors = appendUniqueString(anchors, ev.Kind+":"+ev.Ref, 12)
 			}
 		}
-		anchorsJSON, _ := json.Marshal(anchors)
-		_, _ = s.queries.UpsertPersonalPulseSuppression(ctx, store.UpsertPersonalPulseSuppressionParams{
+		anchorsJSON, mErr := json.Marshal(anchors)
+		if mErr != nil {
+			return Idea{}, mErr
+		}
+		if _, supErr := s.queries.UpsertPersonalPulseSuppression(ctx, store.UpsertPersonalPulseSuppressionParams{
 			ID:              ids.New("psup"),
 			TenantID:        tenantID,
 			OwnerActorID:    ownerActorID,
@@ -331,13 +376,35 @@ func (s *Service) UpdateIdea(ctx context.Context, tenantID, ownerActorID, ideaID
 			ExposureCount:   0,
 			SuppressedUntil: toPGTimestamptz(now.AddDate(0, 0, SuppressionCooldownDays)),
 			NowAt:           toPGTimestamptz(now),
-		})
+		}); supErr != nil {
+			if s.logger != nil {
+				s.logger.Warn("personal pulse failed to persist idea dismiss suppression",
+					"tenant_id", tenantID,
+					"owner_actor_id", ownerActorID,
+					"idea_id", ideaID,
+					"topic_key", current.TopicSignature,
+					"error", supErr,
+				)
+			}
+			return Idea{}, supErr
+		}
 	} else if prevStatus == "dismissed" && current.Status != "dismissed" && current.TopicSignature != "" {
-		_ = s.queries.DeletePersonalPulseSuppressionByTopic(ctx, store.DeletePersonalPulseSuppressionByTopicParams{
+		if delErr := s.queries.DeletePersonalPulseSuppressionByTopic(ctx, store.DeletePersonalPulseSuppressionByTopicParams{
 			TenantID:     tenantID,
 			OwnerActorID: ownerActorID,
 			TopicKey:     current.TopicSignature,
-		})
+		}); delErr != nil {
+			if s.logger != nil {
+				s.logger.Warn("personal pulse failed to clear idea dismiss suppression on restore",
+					"tenant_id", tenantID,
+					"owner_actor_id", ownerActorID,
+					"idea_id", ideaID,
+					"topic_key", current.TopicSignature,
+					"error", delErr,
+				)
+			}
+			return Idea{}, delErr
+		}
 	}
 
 	return ideaFromRow(updated), nil
@@ -1308,26 +1375,29 @@ func (s *Service) GetMomentsEdition(ctx context.Context, tenantID, ownerActorID 
 		generating = isSynthesisGenerating(pulseState.SynthesisRequestedAt, nil, now)
 	}
 
-	if input.Refresh && s.enqueuer != nil {
-		if enqErr := s.enqueueOwnerSynthesis(ctx, SynthesisJobRequest{
-			TenantID:     tenantID,
-			OwnerActorID: ownerActorID,
-			EditionDay:   refDayStr,
-			Locale:       fastLocale.String(),
-			Force:        true,
-			Reason:       "manual_refresh",
-			HighPriority: true,
-		}, now); enqErr == nil {
-			generating = true
-		}
-	}
-
-	// Serve persisted edition directly when cached (including while manual refresh runs async).
+	// Warm cache hit: serve persisted edition immediately (<10ms) and enqueue
+	// high-priority async refresh if requested while keeping generating honest.
 	if hasCached && (!input.Refresh || s.enqueuer != nil) {
+		if input.Refresh && s.enqueuer != nil {
+			if enqErr := s.enqueueOwnerSynthesis(ctx, SynthesisJobRequest{
+				TenantID:     tenantID,
+				OwnerActorID: ownerActorID,
+				EditionDay:   refDayStr,
+				Locale:       fastLocale.String(),
+				Force:        true,
+				Reason:       "manual_refresh",
+				HighPriority: true,
+			}, now); enqErr == nil {
+				generating = true
+			} else {
+				generating = false
+			}
+		}
 		return s.projectPersistedEdition(ctx, tenantID, ownerActorID, cachedRow, category, input.IncludeHidden, lastSeenAt, generating, now)
 	}
 
-	// Cold cache miss or synchronous refresh without River: assemble full Layer 1-3 fabric!
+	// Cold cache miss (or synchronous refresh when no async queue is wired):
+	// assemble Layer 1-3 fallback immediately.
 	fabric, err := s.loadContextFabric(ctx, tenantID, ownerActorID, input.Locale, input.AcceptLanguage, refDay, refDayEndUTC, now)
 	if err != nil {
 		return MomentsEditionResult{}, err
@@ -1336,26 +1406,60 @@ func (s *Service) GetMomentsEdition(ctx context.Context, tenantID, ownerActorID 
 	fallbackBundle, overflow, clusters := s.buildFallbackEditionBundle(fabric, refDayStr, refDayEndUTC, slot, now)
 
 	bundle := fallbackBundle
-	if s.enqueuer != nil && !input.Refresh {
-		// Persist instant fallback so first load is fast and jargon-free, then
-		// upgrade asynchronously via River maintenance.personal_pulse_synthesize.
-		_ = s.persistEditionBundle(ctx, tenantID, ownerActorID, refDay, bundle, now)
+	if s.enqueuer != nil {
+		// Frozen immediate async contract: when an async queue is configured,
+		// BOTH normal cold-start AND refresh=true return the instant fallback
+		// immediately with generating=true (if enqueue succeeds) without holding
+		// the HTTP request open for synchronous LLM inference.
+		if pErr := s.persistEditionBundle(ctx, tenantID, ownerActorID, refDay, bundle, now); pErr != nil && s.logger != nil {
+			s.logger.Warn("personal pulse failed to seed cold fallback edition cache",
+				"tenant_id", tenantID,
+				"owner_actor_id", ownerActorID,
+				"edition_day", refDayStr,
+				"locale", fabric.Locale.String(),
+				"error", pErr,
+			)
+		}
+		reason := "cold_start_upgrade"
+		if input.Refresh {
+			reason = "manual_refresh"
+		}
 		if enqErr := s.enqueueOwnerSynthesis(ctx, SynthesisJobRequest{
 			TenantID:     tenantID,
 			OwnerActorID: ownerActorID,
 			EditionDay:   refDayStr,
 			Locale:       fabric.Locale.String(),
-			Force:        false,
-			Reason:       "cold_start_upgrade",
+			Force:        input.Refresh,
+			Reason:       reason,
+			HighPriority: input.Refresh,
 		}, now); enqErr == nil {
 			generating = true
+		} else {
+			generating = false
 		}
 	} else if s.synthesizer != nil {
-		// Synchronous synthesis path (e.g. direct call without River or explicit refresh).
+		// Synchronous synthesis fallback only when no async queue is wired.
 		bundle = synthesizeFullEditionWithLLM(ctx, s.synthesizer, s.logger, fabric, clusters, fallbackBundle, false)
-		_ = s.persistEditionBundle(ctx, tenantID, ownerActorID, refDay, bundle, now)
+		overflow = bundle.OverflowMoments
+		if pErr := s.persistEditionBundle(ctx, tenantID, ownerActorID, refDay, bundle, now); pErr != nil && s.logger != nil {
+			s.logger.Warn("personal pulse failed to persist synchronous edition",
+				"tenant_id", tenantID,
+				"owner_actor_id", ownerActorID,
+				"edition_day", refDayStr,
+				"locale", fabric.Locale.String(),
+				"error", pErr,
+			)
+		}
 	} else {
-		_ = s.persistEditionBundle(ctx, tenantID, ownerActorID, refDay, bundle, now)
+		if pErr := s.persistEditionBundle(ctx, tenantID, ownerActorID, refDay, bundle, now); pErr != nil && s.logger != nil {
+			s.logger.Warn("personal pulse failed to persist fallback edition",
+				"tenant_id", tenantID,
+				"owner_actor_id", ownerActorID,
+				"edition_day", refDayStr,
+				"locale", fabric.Locale.String(),
+				"error", pErr,
+			)
+		}
 	}
 
 	s.recordEditionTopicExposures(ctx, tenantID, ownerActorID, bundle.CuratedCards, now)
@@ -1408,9 +1512,31 @@ func (s *Service) projectPersistedEdition(
 	now time.Time,
 ) (MomentsEditionResult, error) {
 	var cards []MomentItem
-	_ = json.Unmarshal(row.CardsJson, &cards)
+	if err := json.Unmarshal(row.CardsJson, &cards); err != nil && s.logger != nil {
+		s.logger.Warn("personal pulse failed to decode cached cards_json",
+			"tenant_id", tenantID,
+			"owner_actor_id", ownerActorID,
+			"error", err,
+		)
+	}
+	var overflowCards []MomentItem
+	if len(row.OverflowCardsJson) > 0 {
+		if err := json.Unmarshal(row.OverflowCardsJson, &overflowCards); err != nil && s.logger != nil {
+			s.logger.Warn("personal pulse failed to decode cached overflow_cards_json",
+				"tenant_id", tenantID,
+				"owner_actor_id", ownerActorID,
+				"error", err,
+			)
+		}
+	}
 	var highlights []string
-	_ = json.Unmarshal(row.HighlightsJson, &highlights)
+	if err := json.Unmarshal(row.HighlightsJson, &highlights); err != nil && s.logger != nil {
+		s.logger.Warn("personal pulse failed to decode cached highlights_json",
+			"tenant_id", tenantID,
+			"owner_actor_id", ownerActorID,
+			"error", err,
+		)
+	}
 
 	feedbackByKey := make(map[string]store.ListPersonalMomentFeedbackByOwnerRow)
 	if fbRows, fbErr := s.queries.ListPersonalMomentFeedbackByOwner(ctx, store.ListPersonalMomentFeedbackByOwnerParams{
@@ -1470,6 +1596,11 @@ func (s *Service) projectPersistedEdition(
 	if len(curated) > MaxCuratedMomentsPerEdition {
 		curated = curated[:MaxCuratedMomentsPerEdition]
 	}
+	overflowOut, hiddenOverflow, _ := applyLiveMomentOverlays(overflowCards, feedbackByKey, category, includeHidden, lastSeenAt, now)
+	hiddenCount += hiddenOverflow
+	if overflowOut == nil {
+		overflowOut = []MomentItem{}
+	}
 
 	synthMode := SynthesisModeDeterministic
 	if row.GenerationSource == GenerationSourceLLM {
@@ -1485,7 +1616,7 @@ func (s *Service) projectPersistedEdition(
 		Metrics:          metrics,
 		FocusPriorities:  focus,
 		Moments:          curated,
-		OverflowMoments:  []MomentItem{},
+		OverflowMoments:  overflowOut,
 		CuratedCount:     len(curated),
 		DreamingRules:    extractDreamingRuleViews(ruleBook),
 		LastSeenAt:       lastSeenAt,
@@ -1744,17 +1875,21 @@ func (s *Service) RecordMomentFeedback(ctx context.Context, tenantID, ownerActor
 
 	// Wire negative/positive feedback into the topic suppression ledger so
 	// stay_silent imposes a 30-day topic+entity cooldown while positive
-	// engagement clears any exposure fatigue suppression.
+	// engagement clears any exposure fatigue suppression. Propagate DB errors
+	// honestly rather than claiming success when suppression persistence fails.
 	topicSig := strings.TrimSpace(input.TopicSignature)
 	if topicSig == "" {
 		topicSig = computeSemanticTopicSignature(subject, input.EntityAnchors, nil)
 	}
 	if action == "stay_silent" && topicSig != "" {
-		anchorsJSON, _ := json.Marshal(input.EntityAnchors)
+		anchorsJSON, mErr := json.Marshal(input.EntityAnchors)
+		if mErr != nil {
+			return RecordMomentFeedbackResult{}, mErr
+		}
 		if len(anchorsJSON) == 0 || string(anchorsJSON) == "null" {
 			anchorsJSON = []byte("[]")
 		}
-		_, _ = s.queries.UpsertPersonalPulseSuppression(ctx, store.UpsertPersonalPulseSuppressionParams{
+		if _, supErr := s.queries.UpsertPersonalPulseSuppression(ctx, store.UpsertPersonalPulseSuppressionParams{
 			ID:              ids.New("psup"),
 			TenantID:        tenantID,
 			OwnerActorID:    ownerActorID,
@@ -1764,13 +1899,35 @@ func (s *Service) RecordMomentFeedback(ctx context.Context, tenantID, ownerActor
 			ExposureCount:   0,
 			SuppressedUntil: toPGTimestamptz(now.AddDate(0, 0, SuppressionCooldownDays)),
 			NowAt:           toPGTimestamptz(now),
-		})
+		}); supErr != nil {
+			if s.logger != nil {
+				s.logger.Warn("personal pulse failed to persist stay_silent suppression",
+					"tenant_id", tenantID,
+					"owner_actor_id", ownerActorID,
+					"moment_key", momentKey,
+					"topic_key", topicSig,
+					"error", supErr,
+				)
+			}
+			return RecordMomentFeedbackResult{}, supErr
+		}
 	} else if (action == "tell_sooner" || action == "keep_note") && topicSig != "" {
-		_ = s.queries.DeletePersonalPulseSuppressionByTopic(ctx, store.DeletePersonalPulseSuppressionByTopicParams{
+		if delErr := s.queries.DeletePersonalPulseSuppressionByTopic(ctx, store.DeletePersonalPulseSuppressionByTopicParams{
 			TenantID:     tenantID,
 			OwnerActorID: ownerActorID,
 			TopicKey:     topicSig,
-		})
+		}); delErr != nil {
+			if s.logger != nil {
+				s.logger.Warn("personal pulse failed to clear suppression after positive feedback",
+					"tenant_id", tenantID,
+					"owner_actor_id", ownerActorID,
+					"moment_key", momentKey,
+					"topic_key", topicSig,
+					"error", delErr,
+				)
+			}
+			return RecordMomentFeedbackResult{}, delErr
+		}
 	}
 
 	var outSnoozed *time.Time

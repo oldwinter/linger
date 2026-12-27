@@ -100,35 +100,72 @@ func (s *Service) UpdateCuration(ctx context.Context, tenantID, ownerActorID str
 		return Curation{}, err
 	}
 	now := s.nowUTC()
-	row, err := s.queries.UpsertPersonalPulseCuration(ctx, store.UpsertPersonalPulseCurationParams{
-		TenantID:           tenantID,
-		OwnerActorID:       ownerActorID,
-		FocusPrompt:        current.FocusPrompt,
-		MutedTopics:        mutedJSON,
-		AutoNightlyEnabled: current.AutoNightlyEnabled,
-		LocalMorningHour:   int16(current.LocalMorningHour),
-		Timezone:           current.Timezone,
-		NowAt:              toPGTimestamptz(now),
-	})
-	if err != nil {
-		return Curation{}, err
+	var row store.PersonalPulseCuration
+	applyCuration := func(q *store.Queries) error {
+		var upErr error
+		row, upErr = q.UpsertPersonalPulseCuration(ctx, store.UpsertPersonalPulseCurationParams{
+			TenantID:           tenantID,
+			OwnerActorID:       ownerActorID,
+			FocusPrompt:        current.FocusPrompt,
+			MutedTopics:        mutedJSON,
+			AutoNightlyEnabled: current.AutoNightlyEnabled,
+			LocalMorningHour:   int16(current.LocalMorningHour),
+			Timezone:           current.Timezone,
+			NowAt:              toPGTimestamptz(now),
+		})
+		if upErr != nil {
+			return upErr
+		}
+
+		// Mirror explicitly muted topics into the suppression ledger under
+		// reason='curation_mute' and remove stale curation mutes when unmuted
+		// without touching user-dismissed or exposure-fatigue rows.
+		activeTopicKeys := make([]string, 0, len(current.MutedTopics))
+		for _, topic := range current.MutedTopics {
+			sig := computeSemanticTopicSignature(topic, nil, nil)
+			if sig == "" {
+				continue
+			}
+			activeTopicKeys = append(activeTopicKeys, sig)
+			anchorsJSON, mErr := json.Marshal([]string{"muted:" + strings.ToLower(topic)})
+			if mErr != nil {
+				return mErr
+			}
+			if _, supErr := q.UpsertPersonalPulseSuppression(ctx, store.UpsertPersonalPulseSuppressionParams{
+				ID:              ids.New("psup"),
+				TenantID:        tenantID,
+				OwnerActorID:    ownerActorID,
+				TopicKey:        sig,
+				EntityAnchors:   anchorsJSON,
+				Reason:          "curation_mute",
+				ExposureCount:   0,
+				SuppressedUntil: toPGTimestamptz(now.AddDate(0, 0, SuppressionCooldownDays)),
+				NowAt:           toPGTimestamptz(now),
+			}); supErr != nil {
+				return supErr
+			}
+		}
+		return q.DeleteStalePersonalPulseCurationMutes(ctx, store.DeleteStalePersonalPulseCurationMutesParams{
+			TenantID:      tenantID,
+			OwnerActorID:  ownerActorID,
+			KeepTopicKeys: activeTopicKeys,
+		})
 	}
 
-	// Mirror explicitly muted topics into the suppression ledger with 30-day cooldown.
-	for _, topic := range current.MutedTopics {
-		sig := computeSemanticTopicSignature(topic, nil, nil)
-		anchorsJSON, _ := json.Marshal([]string{"muted:" + strings.ToLower(topic)})
-		_, _ = s.queries.UpsertPersonalPulseSuppression(ctx, store.UpsertPersonalPulseSuppressionParams{
-			ID:              ids.New("psup"),
-			TenantID:        tenantID,
-			OwnerActorID:    ownerActorID,
-			TopicKey:        sig,
-			EntityAnchors:   anchorsJSON,
-			Reason:          "muted",
-			ExposureCount:   0,
-			SuppressedUntil: toPGTimestamptz(now.AddDate(0, 0, SuppressionCooldownDays)),
-			NowAt:           toPGTimestamptz(now),
-		})
+	if s.pool != nil {
+		tx, txErr := s.pool.Begin(ctx)
+		if txErr != nil {
+			return Curation{}, txErr
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		if err := applyCuration(s.queries.WithTx(tx)); err != nil {
+			return Curation{}, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return Curation{}, err
+		}
+	} else if err := applyCuration(s.queries); err != nil {
+		return Curation{}, err
 	}
 	return curationFromRow(row), nil
 }
@@ -260,7 +297,17 @@ func (s *Service) EnqueueDueSynthesisJobs(ctx context.Context) (int, error) {
 				EditionDay:   localDay,
 				Locale:       locale,
 				Reason:       "morning_schedule",
-			}, now); err == nil {
+			}, now); err != nil {
+				if s.logger != nil {
+					s.logger.Warn("personal pulse morning synthesis enqueue failed",
+						"tenant_id", owner.TenantID,
+						"owner_actor_id", owner.OwnerActorID,
+						"edition_day", localDay,
+						"locale", locale,
+						"error", err,
+					)
+				}
+			} else {
 				enqueued++
 			}
 			continue
@@ -273,14 +320,34 @@ func (s *Service) EnqueueDueSynthesisJobs(ctx context.Context) (int, error) {
 				OwnerActorID: owner.OwnerActorID,
 				SinceAt:      toPGTimestamptz(*lastGen),
 			})
-			if sigErr == nil && sigCount > 0 {
+			if sigErr != nil {
+				if s.logger != nil {
+					s.logger.Warn("personal pulse incremental signal count failed",
+						"tenant_id", owner.TenantID,
+						"owner_actor_id", owner.OwnerActorID,
+						"error", sigErr,
+					)
+				}
+				continue
+			}
+			if sigCount > 0 {
 				if err := s.enqueueOwnerSynthesis(ctx, SynthesisJobRequest{
 					TenantID:     owner.TenantID,
 					OwnerActorID: owner.OwnerActorID,
 					EditionDay:   localDay,
 					Locale:       locale,
 					Reason:       "incremental_signal",
-				}, now); err == nil {
+				}, now); err != nil {
+					if s.logger != nil {
+						s.logger.Warn("personal pulse incremental synthesis enqueue failed",
+							"tenant_id", owner.TenantID,
+							"owner_actor_id", owner.OwnerActorID,
+							"edition_day", localDay,
+							"locale", locale,
+							"error", err,
+						)
+					}
+				} else {
 					enqueued++
 				}
 			}
@@ -294,14 +361,133 @@ func (s *Service) enqueueOwnerSynthesis(ctx context.Context, req SynthesisJobReq
 		return nil
 	}
 	if s.queries != nil {
-		_ = s.queries.SetPersonalPulseSynthesisRequested(ctx, store.SetPersonalPulseSynthesisRequestedParams{
+		if err := s.queries.SetPersonalPulseSynthesisRequested(ctx, store.SetPersonalPulseSynthesisRequestedParams{
 			TenantID:     req.TenantID,
 			OwnerActorID: req.OwnerActorID,
 			RequestedAt:  toPGTimestamptz(now),
 			NowAt:        toPGTimestamptz(now),
-		})
+		}); err != nil {
+			if s.logger != nil {
+				s.logger.Warn("personal pulse failed to set synthesis_requested_at watermark",
+					"tenant_id", req.TenantID,
+					"owner_actor_id", req.OwnerActorID,
+					"reason", req.Reason,
+					"error", err,
+				)
+			}
+			return err
+		}
 	}
-	return s.enqueuer.EnqueuePersonalPulseSynthesis(ctx, req)
+	if err := s.enqueuer.EnqueuePersonalPulseSynthesis(ctx, req); err != nil {
+		// Roll back the watermark so generating never remains dangling true when enqueue fails.
+		if s.queries != nil {
+			if clearErr := s.queries.SetPersonalPulseSynthesisRequested(ctx, store.SetPersonalPulseSynthesisRequestedParams{
+				TenantID:     req.TenantID,
+				OwnerActorID: req.OwnerActorID,
+				RequestedAt:  pgtype.Timestamptz{},
+				NowAt:        toPGTimestamptz(now),
+			}); clearErr != nil && s.logger != nil {
+				s.logger.Warn("personal pulse failed to roll back synthesis_requested_at after enqueue error",
+					"tenant_id", req.TenantID,
+					"owner_actor_id", req.OwnerActorID,
+					"error", clearErr,
+				)
+			}
+		}
+		if s.logger != nil {
+			s.logger.Warn("personal pulse async synthesis enqueue failed",
+				"tenant_id", req.TenantID,
+				"owner_actor_id", req.OwnerActorID,
+				"edition_day", req.EditionDay,
+				"locale", req.Locale,
+				"reason", req.Reason,
+				"error", err,
+			)
+		}
+		return err
+	}
+	return nil
+}
+
+// SynthesisRequestedAt returns the owner's current synthesis_requested_at
+// watermark so the River worker can bound pending/offline retries.
+func (s *Service) SynthesisRequestedAt(ctx context.Context, tenantID, ownerActorID string) (time.Time, bool, error) {
+	if s.queries == nil {
+		return time.Time{}, false, nil
+	}
+	st, err := s.queries.GetPersonalPulseState(ctx, store.GetPersonalPulseStateParams{
+		TenantID:     tenantID,
+		OwnerActorID: ownerActorID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return time.Time{}, false, nil
+	}
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	if !st.SynthesisRequestedAt.Valid {
+		return time.Time{}, false, nil
+	}
+	return st.SynthesisRequestedAt.Time.UTC(), true, nil
+}
+
+// FinalizeDegradedSynthesis completes a River synthesis job whose bounded
+// pending/offline retry window has expired. Any existing cached edition (such
+// as a prior LLM edition) is preserved untouched; if no edition exists yet, a
+// warm jargon-free fallback is persisted; synthesis_requested_at is cleared so
+// frontend polling exits cleanly.
+func (s *Service) FinalizeDegradedSynthesis(ctx context.Context, req SynthesisJobRequest, reason string) error {
+	if err := requireOwner(req.TenantID, req.OwnerActorID); err != nil {
+		return err
+	}
+	now := s.nowUTC()
+	refDay := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+	if strings.TrimSpace(req.EditionDay) != "" {
+		if parsed, err := parseRequiredDate(req.EditionDay); err == nil {
+			refDay = parsed
+		}
+	}
+	refDayStr := refDay.Format(dateLayout)
+	refDayEndUTC := refDay.Add(24 * time.Hour)
+
+	unlock := s.lockEdition(editionLockKey(req.TenantID, req.OwnerActorID, refDayStr, NormalizeLocale(req.Locale).String()))
+	defer unlock()
+
+	if s.queries != nil {
+		_, edErr := s.queries.GetPersonalPulseEdition(ctx, store.GetPersonalPulseEditionParams{
+			TenantID:     req.TenantID,
+			OwnerActorID: req.OwnerActorID,
+			EditionDay:   toPGDate(refDay),
+			Locale:       NormalizeLocale(req.Locale).String(),
+		})
+		if errors.Is(edErr, pgx.ErrNoRows) {
+			fabric, fabErr := s.loadContextFabric(ctx, req.TenantID, req.OwnerActorID, req.Locale, "", refDay, refDayEndUTC, now)
+			if fabErr != nil {
+				return fabErr
+			}
+			slotTime := now
+			if loc, locErr := time.LoadLocation(strings.TrimSpace(fabric.Curation.Timezone)); locErr == nil && loc != nil {
+				slotTime = now.In(loc)
+			}
+			fallbackBundle, _, _ := s.buildFallbackEditionBundle(fabric, refDayStr, refDayEndUTC, editionSlotForTime(slotTime), now)
+			fallbackBundle.FallbackReason = reason
+			if err := s.persistEditionBundle(ctx, req.TenantID, req.OwnerActorID, refDay, fallbackBundle, now); err != nil {
+				return err
+			}
+		} else if edErr != nil {
+			return edErr
+		}
+
+		if err := s.queries.SetPersonalPulseSynthesisRequested(ctx, store.SetPersonalPulseSynthesisRequestedParams{
+			TenantID:     req.TenantID,
+			OwnerActorID: req.OwnerActorID,
+			RequestedAt:  pgtype.Timestamptz{},
+			NowAt:        toPGTimestamptz(now),
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // SynthesizeAndPersistEdition executes the full 4-layer async synthesis
@@ -324,6 +510,11 @@ func (s *Service) SynthesizeAndPersistEdition(ctx context.Context, req Synthesis
 	refDayStr := refDay.Format(dateLayout)
 	refDayEndUTC := refDay.Add(24 * time.Hour)
 
+	// Serialize concurrent in-process synthesis runs for the same edition tuple
+	// without holding any database transaction open across the 90s model call.
+	unlock := s.lockEdition(editionLockKey(req.TenantID, req.OwnerActorID, refDayStr, NormalizeLocale(req.Locale).String()))
+	defer unlock()
+
 	// Load Layer 1 Context Fabric (all 5 foundations + live sources + curation/suppressions).
 	fabric, err := s.loadContextFabric(ctx, req.TenantID, req.OwnerActorID, req.Locale, "", refDay, refDayEndUTC, now)
 	if err != nil {
@@ -343,8 +534,13 @@ func (s *Service) SynthesizeAndPersistEdition(ctx context.Context, req Synthesis
 	// Run Layer 4 full-edition LLM synthesis (90s async budget, KindPersonalPulse, grounding + jargon guards).
 	bundle := synthesizeFullEditionWithLLM(ctx, s.synthesizer, s.logger, fabric, clusters, fallbackBundle, true)
 
-	// Handle MODEL_CALL_PENDING gracefully: let River retry without overwriting with fallback.
-	if bundle.FallbackReason == "model_call_pending" {
+	// Handle transient pending/offline runtime states cleanly: return the sentinel
+	// to River without overwriting an existing cached edition or clearing the watermark.
+	if bundle.FallbackReason == "model_call_pending" || bundle.FallbackReason == "computer_offline" {
+		retErr := roomagent.ErrModelCallPending
+		if bundle.FallbackReason == "computer_offline" {
+			retErr = roomagent.ErrModelCallComputerOffline
+		}
 		return SynthesisRunSummary{
 			TenantID:         req.TenantID,
 			OwnerActorID:     req.OwnerActorID,
@@ -353,10 +549,10 @@ func (s *Service) SynthesizeAndPersistEdition(ctx context.Context, req Synthesis
 			GenerationSource: GenerationSourceFallback,
 			FallbackReason:   bundle.FallbackReason,
 			Duration:         time.Since(start),
-		}, roomagent.ErrModelCallPending
+		}, retErr
 	}
 
-	// Persist synthesized edition into public.personal_pulse_editions.
+	// Persist synthesized edition into public.personal_pulse_editions (serialized under short tx lock).
 	if err := s.persistEditionBundle(ctx, req.TenantID, req.OwnerActorID, refDay, bundle, now); err != nil {
 		return SynthesisRunSummary{}, err
 	}
@@ -364,7 +560,17 @@ func (s *Service) SynthesizeAndPersistEdition(ctx context.Context, req Synthesis
 	// Persist distilled idea suggestions idempotently (respecting dismissed topics & suppressions!).
 	if len(bundle.IdeaSuggestions) > 0 {
 		gate := buildSuppressionGate(fabric, now)
-		_, _, _ = s.persistIdeaCandidatesTx(ctx, req.TenantID, req.OwnerActorID, fabric.Locale, bundle.IdeaSuggestions, gate, req.Force, now)
+		if _, _, ideaErr := s.persistIdeaCandidatesTx(ctx, req.TenantID, req.OwnerActorID, fabric.Locale, bundle.IdeaSuggestions, gate, req.Force, now); ideaErr != nil {
+			if s.logger != nil {
+				s.logger.Warn("personal pulse failed to persist synthesized ideas",
+					"tenant_id", req.TenantID,
+					"owner_actor_id", req.OwnerActorID,
+					"edition_day", refDayStr,
+					"error", ideaErr,
+				)
+			}
+			return SynthesisRunSummary{}, ideaErr
+		}
 	}
 
 	// Track topic exposure counts so ignored topics enter 7-day quiet suppression after 2 editions.
@@ -372,12 +578,22 @@ func (s *Service) SynthesizeAndPersistEdition(ctx context.Context, req Synthesis
 
 	// Clear synthesis_requested_at watermark now that the edition is persisted.
 	if s.queries != nil {
-		_ = s.queries.SetPersonalPulseSynthesisRequested(ctx, store.SetPersonalPulseSynthesisRequestedParams{
+		if clearErr := s.queries.SetPersonalPulseSynthesisRequested(ctx, store.SetPersonalPulseSynthesisRequestedParams{
 			TenantID:     req.TenantID,
 			OwnerActorID: req.OwnerActorID,
 			RequestedAt:  pgtype.Timestamptz{},
 			NowAt:        toPGTimestamptz(now),
-		})
+		}); clearErr != nil {
+			if s.logger != nil {
+				s.logger.Warn("personal pulse failed to clear synthesis_requested_at watermark",
+					"tenant_id", req.TenantID,
+					"owner_actor_id", req.OwnerActorID,
+					"edition_day", refDayStr,
+					"error", clearErr,
+				)
+			}
+			return SynthesisRunSummary{}, clearErr
+		}
 	}
 
 	return SynthesisRunSummary{
@@ -398,6 +614,24 @@ func (s *Service) SynthesizeAndPersistEdition(ctx context.Context, req Synthesis
 	}, nil
 }
 
+func marshalBoundedMomentSlice(items []MomentItem, maxBytes int) ([]byte, error) {
+	if len(items) == 0 {
+		return []byte("[]"), nil
+	}
+	slice := items
+	for len(slice) > 0 {
+		b, err := json.Marshal(slice)
+		if err != nil {
+			return nil, err
+		}
+		if len(b) <= maxBytes {
+			return b, nil
+		}
+		slice = slice[:len(slice)-1]
+	}
+	return []byte("[]"), nil
+}
+
 func (s *Service) persistEditionBundle(
 	ctx context.Context,
 	tenantID, ownerActorID string,
@@ -408,19 +642,32 @@ func (s *Service) persistEditionBundle(
 	if s.queries == nil {
 		return nil
 	}
-	highlightsJSON, _ := json.Marshal(bundle.Highlights)
+	highlightsJSON, err := json.Marshal(bundle.Highlights)
+	if err != nil {
+		return err
+	}
 	if len(highlightsJSON) == 0 || string(highlightsJSON) == "null" {
 		highlightsJSON = []byte("[]")
 	}
-	cardsJSON, _ := json.Marshal(bundle.CuratedCards)
-	if len(cardsJSON) == 0 || string(cardsJSON) == "null" {
-		cardsJSON = []byte("[]")
+	cardsJSON, err := marshalBoundedMomentSlice(bundle.CuratedCards, 60000)
+	if err != nil {
+		return err
 	}
-	ideasJSON, _ := json.Marshal(bundle.IdeaSuggestions)
+	overflowCardsJSON, err := marshalBoundedMomentSlice(bundle.OverflowMoments, 60000)
+	if err != nil {
+		return err
+	}
+	ideasJSON, err := json.Marshal(bundle.IdeaSuggestions)
+	if err != nil {
+		return err
+	}
 	if len(ideasJSON) == 0 || string(ideasJSON) == "null" {
 		ideasJSON = []byte("[]")
 	}
-	goalRecsJSON, _ := json.Marshal(bundle.GoalRecommendations)
+	goalRecsJSON, err := json.Marshal(bundle.GoalRecommendations)
+	if err != nil {
+		return err
+	}
 	if len(goalRecsJSON) == 0 || string(goalRecsJSON) == "null" {
 		goalRecsJSON = []byte("[]")
 	}
@@ -428,7 +675,10 @@ func (s *Service) persistEditionBundle(
 	if nudges == nil {
 		nudges = map[string]string{}
 	}
-	nudgesJSON, _ := json.Marshal(nudges)
+	nudgesJSON, err := json.Marshal(nudges)
+	if err != nil {
+		return err
+	}
 
 	genSource := bundle.GenerationSource
 	if genSource != GenerationSourceLLM {
@@ -439,7 +689,7 @@ func (s *Service) persistEditionBundle(
 		slot = "morning"
 	}
 
-	_, err := s.queries.UpsertPersonalPulseEdition(ctx, store.UpsertPersonalPulseEditionParams{
+	params := store.UpsertPersonalPulseEditionParams{
 		TenantID:                tenantID,
 		OwnerActorID:            ownerActorID,
 		EditionDay:              toPGDate(editionDay),
@@ -449,6 +699,7 @@ func (s *Service) persistEditionBundle(
 		SummaryNarration:        truncateRunes(bundle.SummaryNarration, 1200),
 		HighlightsJson:          highlightsJSON,
 		CardsJson:               cardsJSON,
+		OverflowCardsJson:       overflowCardsJSON,
 		IdeaSuggestionsJson:     ideasJSON,
 		GoalRecommendationsJson: goalRecsJSON,
 		ActiveGoalNudgesJson:    nudgesJSON,
@@ -457,8 +708,56 @@ func (s *Service) persistEditionBundle(
 		InputFingerprint:        truncateRunes(bundle.InputFingerprint, 128),
 		GeneratedAt:             toPGTimestamptz(bundle.GeneratedAt),
 		NowAt:                   toPGTimestamptz(now),
-	})
-	return err
+	}
+
+	writeWithGuard := func(q *store.Queries) error {
+		existing, getErr := q.GetPersonalPulseEdition(ctx, store.GetPersonalPulseEditionParams{
+			TenantID:     tenantID,
+			OwnerActorID: ownerActorID,
+			EditionDay:   toPGDate(editionDay),
+			Locale:       bundle.Locale,
+		})
+		if getErr == nil {
+			existingAt := existing.GeneratedAt.Time.UTC()
+			if existingAt.After(bundle.GeneratedAt) && !(existing.GenerationSource == GenerationSourceFallback && genSource == GenerationSourceLLM) {
+				if s.logger != nil {
+					s.logger.Info("personal pulse skipping stale edition overwrite",
+						"tenant_id", tenantID,
+						"owner_actor_id", ownerActorID,
+						"edition_day", editionDay.Format(dateLayout),
+						"locale", bundle.Locale,
+						"existing_generated_at", existingAt,
+						"candidate_generated_at", bundle.GeneratedAt,
+					)
+				}
+				return nil
+			}
+		} else if !errors.Is(getErr, pgx.ErrNoRows) {
+			return getErr
+		}
+		_, upErr := q.UpsertPersonalPulseEdition(ctx, params)
+		return upErr
+	}
+
+	if s.pool != nil {
+		tx, txErr := s.pool.Begin(ctx)
+		if txErr != nil {
+			return txErr
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		qtx := s.queries.WithTx(tx)
+		if err := qtx.LockPersonalPulseOwner(ctx, store.LockPersonalPulseOwnerParams{
+			TenantID:     tenantID,
+			OwnerActorID: ownerActorID,
+		}); err != nil {
+			return err
+		}
+		if err := writeWithGuard(qtx); err != nil {
+			return err
+		}
+		return tx.Commit(ctx)
+	}
+	return writeWithGuard(s.queries)
 }
 
 func (s *Service) recordEditionTopicExposures(ctx context.Context, tenantID, ownerActorID string, cards []MomentItem, now time.Time) {
@@ -478,13 +777,13 @@ func (s *Service) recordEditionTopicExposures(ctx context.Context, tenantID, own
 			continue
 		}
 		seen[sig] = struct{}{}
-		anchorsJSON, _ := json.Marshal(card.EntityAnchors)
-		if len(anchorsJSON) == 0 || string(anchorsJSON) == "null" {
+		anchorsJSON, mErr := json.Marshal(card.EntityAnchors)
+		if mErr != nil || len(anchorsJSON) == 0 || string(anchorsJSON) == "null" {
 			anchorsJSON = []byte("[]")
 		}
 		// Initial exposure sets suppressed_until = now (not yet suppressed); the
 		// 2nd consecutive exposure triggers 7-day quiet suppression in SQL!
-		_, _ = s.queries.RecordPersonalPulseTopicExposure(ctx, store.RecordPersonalPulseTopicExposureParams{
+		if _, expErr := s.queries.RecordPersonalPulseTopicExposure(ctx, store.RecordPersonalPulseTopicExposureParams{
 			ID:            ids.New("psup"),
 			TenantID:      tenantID,
 			OwnerActorID:  ownerActorID,
@@ -493,7 +792,14 @@ func (s *Service) recordEditionTopicExposures(ctx context.Context, tenantID, own
 			InitialUntil:  toPGTimestamptz(now),
 			FatigueUntil:  toPGTimestamptz(now.AddDate(0, 0, ExposureFatigueQuietDays)),
 			NowAt:         toPGTimestamptz(now),
-		})
+		}); expErr != nil && s.logger != nil {
+			s.logger.Warn("personal pulse failed to record topic exposure",
+				"tenant_id", tenantID,
+				"owner_actor_id", ownerActorID,
+				"topic_key", sig,
+				"error", expErr,
+			)
+		}
 	}
 }
 
@@ -556,6 +862,7 @@ func (s *Service) buildFallbackEditionBundle(
 		SummaryNarration:    narration,
 		Highlights:          highlights,
 		CuratedCards:        curated,
+		OverflowMoments:     overflow,
 		IdeaSuggestions:     ideaCandidates,
 		GoalRecommendations: goalRecs,
 		ActiveGoalNudges:    nudges,
@@ -1143,17 +1450,18 @@ func buildLayer2Moments(
 	return moments
 }
 
-// partitionCuratedMoments enforces the hard Moment quotas:
+// partitionCuratedMoments enforces the hard Moment quotas across the entire
+// Moments response:
 // - at most maxCurated (5) cards in the primary stream
-// - at most 1 card per topic_signature per edition day in the primary stream
-// - remaining non-duplicate items placed cleanly in overflow_moments.
+// - at most 1 card per topic_signature per edition day across BOTH moments and overflow_moments
+// - remaining distinct-topic items placed cleanly in overflow_moments.
 func partitionCuratedMoments(items []MomentItem, maxCurated int) (curated []MomentItem, overflow []MomentItem) {
 	if maxCurated <= 0 {
 		maxCurated = MaxCuratedMomentsPerEdition
 	}
 	curated = make([]MomentItem, 0, min(len(items), maxCurated))
 	overflow = make([]MomentItem, 0, max(0, len(items)-maxCurated))
-	seenTopics := make(map[string]struct{}, maxCurated)
+	seenTopics := make(map[string]struct{}, len(items))
 	seenKeys := make(map[string]struct{}, len(items))
 	for _, item := range items {
 		if _, dupKey := seenKeys[item.Key]; dupKey {
@@ -1165,12 +1473,13 @@ func partitionCuratedMoments(items []MomentItem, maxCurated int) (curated []Mome
 			sig = computeSemanticTopicSignature(item.Title, item.EntityAnchors, nil)
 			item.TopicSignature = sig
 		}
+		if _, dupTopic := seenTopics[sig]; dupTopic {
+			continue
+		}
+		seenTopics[sig] = struct{}{}
 		if len(curated) < maxCurated {
-			if _, dupTopic := seenTopics[sig]; !dupTopic {
-				seenTopics[sig] = struct{}{}
-				curated = append(curated, item)
-				continue
-			}
+			curated = append(curated, item)
+			continue
 		}
 		if len(overflow) < MaxMomentsPerEdition-maxCurated {
 			overflow = append(overflow, item)

@@ -120,13 +120,14 @@ func EnforceHumanVoice(text, fallback string) (string, bool) {
 }
 
 // ValidateEvidenceIDs enforces strict grounding: every claimed evidence_id must
-// exist in validCatalog. If any claimed ID is missing or fabricated, it returns
-// (nil, false) so the caller drops the ungrounded card.
+// exist in validCatalog. Every claimed ID is validated before capping the
+// returned deduplicated slice to 8 items so a fabricated ID beyond index 8
+// can never pass undetected.
 func ValidateEvidenceIDs(claimed []string, validCatalog map[string]EvidenceItem) ([]EvidenceItem, bool) {
 	if len(claimed) == 0 || len(validCatalog) == 0 {
 		return nil, false
 	}
-	resolved := make([]EvidenceItem, 0, len(claimed))
+	resolved := make([]EvidenceItem, 0, min(len(claimed), 8))
 	seen := make(map[string]struct{}, len(claimed))
 	for _, rawID := range claimed {
 		id := strings.TrimSpace(rawID)
@@ -141,9 +142,8 @@ func ValidateEvidenceIDs(claimed []string, validCatalog map[string]EvidenceItem)
 			continue
 		}
 		seen[id] = struct{}{}
-		resolved = append(resolved, ev)
-		if len(resolved) >= 8 {
-			break
+		if len(resolved) < 8 {
+			resolved = append(resolved, ev)
 		}
 	}
 	return resolved, len(resolved) > 0

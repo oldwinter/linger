@@ -869,6 +869,7 @@ SELECT
     summary_narration,
     highlights_json,
     cards_json,
+    overflow_cards_json,
     idea_suggestions_json,
     goal_recommendations_json,
     active_goal_nudges_json,
@@ -894,6 +895,7 @@ SELECT
     summary_narration,
     highlights_json,
     cards_json,
+    overflow_cards_json,
     idea_suggestions_json,
     goal_recommendations_json,
     active_goal_nudges_json,
@@ -919,6 +921,7 @@ INSERT INTO public.personal_pulse_editions (
     summary_narration,
     highlights_json,
     cards_json,
+    overflow_cards_json,
     idea_suggestions_json,
     goal_recommendations_json,
     active_goal_nudges_json,
@@ -938,6 +941,7 @@ VALUES (
     sqlc.arg(summary_narration)::text,
     sqlc.arg(highlights_json)::jsonb,
     sqlc.arg(cards_json)::jsonb,
+    sqlc.arg(overflow_cards_json)::jsonb,
     sqlc.arg(idea_suggestions_json)::jsonb,
     sqlc.arg(goal_recommendations_json)::jsonb,
     sqlc.arg(active_goal_nudges_json)::jsonb,
@@ -953,6 +957,7 @@ SET edition_slot = excluded.edition_slot,
     summary_narration = excluded.summary_narration,
     highlights_json = excluded.highlights_json,
     cards_json = excluded.cards_json,
+    overflow_cards_json = excluded.overflow_cards_json,
     idea_suggestions_json = excluded.idea_suggestions_json,
     goal_recommendations_json = excluded.goal_recommendations_json,
     active_goal_nudges_json = excluded.active_goal_nudges_json,
@@ -971,6 +976,7 @@ RETURNING
     summary_narration,
     highlights_json,
     cards_json,
+    overflow_cards_json,
     idea_suggestions_json,
     goal_recommendations_json,
     active_goal_nudges_json,
@@ -1096,7 +1102,11 @@ VALUES (
 )
 ON CONFLICT (tenant_id, owner_actor_id, topic_key) DO UPDATE
 SET entity_anchors = excluded.entity_anchors,
-    reason = excluded.reason,
+    reason = CASE
+        WHEN personal_pulse_suppressions.reason = 'dismissed' AND excluded.reason = 'curation_mute'
+        THEN personal_pulse_suppressions.reason
+        ELSE excluded.reason
+    END,
     exposure_count = GREATEST(personal_pulse_suppressions.exposure_count, excluded.exposure_count),
     suppressed_until = GREATEST(personal_pulse_suppressions.suppressed_until, excluded.suppressed_until),
     updated_at = excluded.updated_at
@@ -1167,6 +1177,15 @@ DELETE FROM public.personal_pulse_suppressions
 WHERE tenant_id = sqlc.arg(tenant_id)::text
   AND owner_actor_id = sqlc.arg(owner_actor_id)::text
   AND topic_key = sqlc.arg(topic_key)::text;
+
+-- name: DeleteStalePersonalPulseCurationMutes :exec
+-- Reconciles curation-sourced muted topics on UpdateCuration without touching
+-- user-dismissed ideas, explicit moment mutes, or exposure-fatigue records.
+DELETE FROM public.personal_pulse_suppressions
+WHERE tenant_id = sqlc.arg(tenant_id)::text
+  AND owner_actor_id = sqlc.arg(owner_actor_id)::text
+  AND reason = 'curation_mute'
+  AND NOT (topic_key = ANY(sqlc.arg(keep_topic_keys)::text[]));
 
 -- name: GetOwnerPulseMemoryProfile :one
 SELECT

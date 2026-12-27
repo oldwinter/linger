@@ -2706,6 +2706,7 @@ type PersonalPulseEdition struct {
 	SummaryNarration        string             `json:"summary_narration"`
 	HighlightsJson          []byte             `json:"highlights_json"`
 	CardsJson               []byte             `json:"cards_json"`
+	OverflowCardsJson       []byte             `json:"overflow_cards_json"`
 	IdeaSuggestionsJson     []byte             `json:"idea_suggestions_json"`
 	GoalRecommendationsJson []byte             `json:"goal_recommendations_json"`
 	ActiveGoalNudgesJson    []byte             `json:"active_goal_nudges_json"`

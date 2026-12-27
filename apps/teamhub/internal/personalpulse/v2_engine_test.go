@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/riverqueue/river"
+	"github.com/riverqueue/river/rivertype"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/proactive"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/roomagent"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
@@ -566,48 +567,133 @@ func TestCuratedMomentsHardQuotaAndSingleCardPerTopic(t *testing.T) {
 	if len(curated) != MaxCuratedMomentsPerEdition {
 		t.Fatalf("expected curated len=%d, got %d", MaxCuratedMomentsPerEdition, len(curated))
 	}
-	if len(overflow) != len(items)-MaxCuratedMomentsPerEdition {
-		t.Fatalf("expected overflow len=%d, got %d", len(items)-MaxCuratedMomentsPerEdition, len(overflow))
+	// 9 input items with 1 duplicate topic = 8 unique topics -> 5 curated + 3 overflow (duplicate dropped completely).
+	expectedOverflow := len(items) - 1 - MaxCuratedMomentsPerEdition
+	if len(overflow) != expectedOverflow {
+		t.Fatalf("expected overflow len=%d (duplicate topic excluded everywhere), got %d", expectedOverflow, len(overflow))
 	}
 	seenTopics := make(map[string]bool)
-	for _, card := range curated {
+	for _, card := range append(append([]MomentItem{}, curated...), overflow...) {
 		if seenTopics[card.TopicSignature] {
-			t.Fatalf("duplicate topic_signature %q in curated stream", card.TopicSignature)
+			t.Fatalf("duplicate topic_signature %q across moments + overflow_moments", card.TopicSignature)
 		}
 		seenTopics[card.TopicSignature] = true
 	}
 }
 
+func TestValidateEvidenceIDsValidatesAllClaimedIDsPastCap(t *testing.T) {
+	t.Parallel()
+
+	catalog := make(map[string]EvidenceItem, 10)
+	valid10 := make([]string, 0, 10)
+	for i := 1; i <= 10; i++ {
+		id := fmt.Sprintf("ev_%d", i)
+		catalog[id] = EvidenceItem{Label: fmt.Sprintf("Evidence %d", i), Kind: "tracking_item", Ref: id}
+		valid10 = append(valid10, id)
+	}
+
+	// 8 valid IDs followed by a fabricated 9th ID MUST fail validation!
+	withHallucinated9th := append(append([]string{}, valid10[:8]...), "fabricated:9th")
+	if resolved, ok := ValidateEvidenceIDs(withHallucinated9th, catalog); ok || len(resolved) != 0 {
+		t.Fatalf("expected ValidateEvidenceIDs to reject fabricated 9th ID, got ok=%v len=%d", ok, len(resolved))
+	}
+
+	// 10 valid IDs MUST pass and cap returned deduplicated evidence to 8.
+	resolved, ok := ValidateEvidenceIDs(valid10, catalog)
+	if !ok || len(resolved) != 8 {
+		t.Fatalf("expected 10 valid IDs to pass and cap at 8, got ok=%v len=%d", ok, len(resolved))
+	}
+}
+
+func TestSynthesizeJobArgsDeduplicatesReasonsAndForce(t *testing.T) {
+	t.Parallel()
+
+	args := SynthesizeJobArgs{
+		TenantID:     "ten_1",
+		OwnerActorID: "actor_1",
+		EditionDay:   "2026-12-27",
+		Locale:       "zh-CN",
+	}
+	raw, err := json.Marshal(args)
+	if err != nil {
+		t.Fatalf("marshal SynthesizeJobArgs: %v", err)
+	}
+	var fields map[string]any
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		t.Fatalf("unmarshal SynthesizeJobArgs: %v", err)
+	}
+	if len(fields) != 4 {
+		t.Fatalf("expected strictly 4 canonical unique fields in SynthesizeJobArgs, got %v", fields)
+	}
+	for _, forbidden := range []string{"force", "reason"} {
+		if _, exists := fields[forbidden]; exists {
+			t.Fatalf("SynthesizeJobArgs must not serialize mutable %q in ByArgs unique key", forbidden)
+		}
+	}
+}
+
 type stubSynthesisRunner struct {
-	err error
+	err          error
+	requestedAt  time.Time
+	hasRequested bool
+	finalized    int
+	finalReason  string
 }
 
 func (r *stubSynthesisRunner) SynthesizeAndPersistEdition(context.Context, SynthesisJobRequest) (SynthesisRunSummary, error) {
 	return SynthesisRunSummary{}, r.err
 }
 
+func (r *stubSynthesisRunner) SynthesisRequestedAt(context.Context, string, string) (time.Time, bool, error) {
+	return r.requestedAt, r.hasRequested, nil
+}
+
+func (r *stubSynthesisRunner) FinalizeDegradedSynthesis(_ context.Context, _ SynthesisJobRequest, reason string) error {
+	r.finalized++
+	r.finalReason = reason
+	r.hasRequested = false
+	return nil
+}
+
 func TestSynthesisWorkerSnoozesOnModelCallPendingAndOffline(t *testing.T) {
 	t.Parallel()
 
+	baseNow := time.Date(2026, 12, 27, 9, 0, 0, 0, time.UTC)
+
 	for _, tc := range []struct {
-		name string
-		err  error
+		name           string
+		err            error
+		expectedReason string
 	}{
-		{name: "pending", err: roomagent.ErrModelCallPending},
-		{name: "offline", err: roomagent.ErrModelCallComputerOffline},
+		{name: "pending", err: roomagent.ErrModelCallPending, expectedReason: "model_call_pending"},
+		{name: "offline", err: roomagent.ErrModelCallComputerOffline, expectedReason: "computer_offline"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			worker := &synthesisWorker{runner: &stubSynthesisRunner{err: tc.err}}
-			err := worker.Work(context.Background(), &river.Job[SynthesizeJobArgs]{
+			runner := &stubSynthesisRunner{
+				err:          tc.err,
+				requestedAt:  baseNow,
+				hasRequested: true,
+			}
+			now := baseNow.Add(60 * time.Second)
+			worker := &synthesisWorker{
+				runner: runner,
+				logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+				nowFn:  func() time.Time { return now },
+			}
+			job := &river.Job[SynthesizeJobArgs]{
+				JobRow: &rivertype.JobRow{CreatedAt: baseNow},
 				Args: SynthesizeJobArgs{
 					TenantID:     "ten_1",
 					OwnerActorID: "actor_1",
 					EditionDay:   "2026-12-27",
 					Locale:       "zh-CN",
 				},
-			})
+			}
+
+			// Within the 3-minute bounded retry window -> snooze cleanly for 30s.
+			err := worker.Work(context.Background(), job)
 			if err == nil {
-				t.Fatalf("expected River JobSnooze error, got nil")
+				t.Fatalf("expected River JobSnooze error within bounded window, got nil")
 			}
 			var snoozeErr *river.JobSnoozeError
 			if !errors.As(err, &snoozeErr) {
@@ -615,6 +701,22 @@ func TestSynthesisWorkerSnoozesOnModelCallPendingAndOffline(t *testing.T) {
 			}
 			if snoozeErr.Duration != pendingModelCallSnooze {
 				t.Fatalf("expected snooze duration %v, got %v", pendingModelCallSnooze, snoozeErr.Duration)
+			}
+			if runner.finalized != 0 {
+				t.Fatalf("expected 0 finalizations while within retry window, got %d", runner.finalized)
+			}
+
+			// Past the 3-minute bounded retry window -> stop snoozing, finalize & clear watermark, release job!
+			now = baseNow.Add(maxPendingSnoozeWindow + 10*time.Second)
+			if err := worker.Work(context.Background(), job); err != nil {
+				t.Fatalf("expected nil after bounded retry window exhaustion, got %v", err)
+			}
+			if runner.finalized != 1 || runner.finalReason != tc.expectedReason {
+				t.Fatalf("expected FinalizeDegradedSynthesis called once with reason=%q, got count=%d reason=%q",
+					tc.expectedReason, runner.finalized, runner.finalReason)
+			}
+			if runner.hasRequested {
+				t.Fatalf("expected synthesis_requested_at cleared after retry exhaustion")
 			}
 		})
 	}

@@ -21,6 +21,7 @@ CREATE TABLE public.personal_pulse_editions (
     summary_narration text NOT NULL DEFAULT '',
     highlights_json jsonb NOT NULL DEFAULT '[]'::jsonb,
     cards_json jsonb NOT NULL DEFAULT '[]'::jsonb,
+    overflow_cards_json jsonb NOT NULL DEFAULT '[]'::jsonb,
     idea_suggestions_json jsonb NOT NULL DEFAULT '[]'::jsonb,
     goal_recommendations_json jsonb NOT NULL DEFAULT '[]'::jsonb,
     active_goal_nudges_json jsonb NOT NULL DEFAULT '{}'::jsonb,
@@ -42,6 +43,8 @@ CREATE TABLE public.personal_pulse_editions (
         CHECK (jsonb_typeof(highlights_json) = 'array' AND octet_length(highlights_json::text) <= 8192),
     CONSTRAINT personal_pulse_editions_cards_check
         CHECK (jsonb_typeof(cards_json) = 'array' AND octet_length(cards_json::text) <= 65536),
+    CONSTRAINT personal_pulse_editions_overflow_cards_check
+        CHECK (jsonb_typeof(overflow_cards_json) = 'array' AND octet_length(overflow_cards_json::text) <= 65536),
     CONSTRAINT personal_pulse_editions_ideas_check
         CHECK (jsonb_typeof(idea_suggestions_json) = 'array' AND octet_length(idea_suggestions_json::text) <= 32768),
     CONSTRAINT personal_pulse_editions_goal_recs_check
@@ -107,7 +110,7 @@ CREATE TABLE public.personal_pulse_suppressions (
             AND octet_length(entity_anchors::text) <= 4096
         ),
     CONSTRAINT personal_pulse_suppressions_reason_check
-        CHECK (reason IN ('dismissed', 'not_interested', 'muted', 'exposure_fatigue')),
+        CHECK (reason IN ('dismissed', 'not_interested', 'muted', 'curation_mute', 'exposure_fatigue')),
     CONSTRAINT personal_pulse_suppressions_exposure_check
         CHECK (exposure_count >= 0)
 );

@@ -24,6 +24,7 @@ type PersistedEditionBundle struct {
 	SummaryNarration    string
 	Highlights          []string
 	CuratedCards        []MomentItem
+	OverflowMoments     []MomentItem
 	IdeaSuggestions     []candidateIdea
 	GoalRecommendations []GoalRecommendation
 	ActiveGoalNudges    map[string]string
@@ -782,6 +783,37 @@ func synthesizeFullEditionWithLLM(
 
 	out.DroppedUngrounded = droppedUngrounded
 	out.JargonRewrites = jargonRewrites
+	if len(out.CuratedCards) > 0 && len(out.OverflowMoments) > 0 {
+		curatedTopics := make(map[string]struct{}, len(out.CuratedCards))
+		curatedKeys := make(map[string]struct{}, len(out.CuratedCards))
+		for _, card := range out.CuratedCards {
+			curatedKeys[card.Key] = struct{}{}
+			if sig := strings.TrimSpace(card.TopicSignature); sig != "" {
+				curatedTopics[sig] = struct{}{}
+			}
+		}
+		filteredOverflow := make([]MomentItem, 0, len(out.OverflowMoments))
+		seenOverflowTopics := make(map[string]struct{}, len(out.OverflowMoments))
+		for _, ov := range out.OverflowMoments {
+			if _, dupKey := curatedKeys[ov.Key]; dupKey {
+				continue
+			}
+			sig := strings.TrimSpace(ov.TopicSignature)
+			if sig == "" {
+				sig = computeSemanticTopicSignature(ov.Title, ov.EntityAnchors, nil)
+				ov.TopicSignature = sig
+			}
+			if _, dupCur := curatedTopics[sig]; dupCur {
+				continue
+			}
+			if _, dupOv := seenOverflowTopics[sig]; dupOv {
+				continue
+			}
+			seenOverflowTopics[sig] = struct{}{}
+			filteredOverflow = append(filteredOverflow, ov)
+		}
+		out.OverflowMoments = filteredOverflow
+	}
 	if anyLLMFieldApplied {
 		out.GenerationSource = GenerationSourceLLM
 		out.ModelPath = res.ModelPath

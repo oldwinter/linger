@@ -128,6 +128,27 @@ func (q *Queries) DeletePersonalPulseSuppressionByTopic(ctx context.Context, arg
 	return err
 }
 
+const deleteStalePersonalPulseCurationMutes = `-- name: DeleteStalePersonalPulseCurationMutes :exec
+DELETE FROM public.personal_pulse_suppressions
+WHERE tenant_id = $1::text
+  AND owner_actor_id = $2::text
+  AND reason = 'curation_mute'
+  AND NOT (topic_key = ANY($3::text[]))
+`
+
+type DeleteStalePersonalPulseCurationMutesParams struct {
+	TenantID      string   `json:"tenant_id"`
+	OwnerActorID  string   `json:"owner_actor_id"`
+	KeepTopicKeys []string `json:"keep_topic_keys"`
+}
+
+// Reconciles curation-sourced muted topics on UpdateCuration without touching
+// user-dismissed ideas, explicit moment mutes, or exposure-fatigue records.
+func (q *Queries) DeleteStalePersonalPulseCurationMutes(ctx context.Context, arg DeleteStalePersonalPulseCurationMutesParams) error {
+	_, err := q.db.Exec(ctx, deleteStalePersonalPulseCurationMutes, arg.TenantID, arg.OwnerActorID, arg.KeepTopicKeys)
+	return err
+}
+
 const getLatestPersonalPulseEditionForOwner = `-- name: GetLatestPersonalPulseEditionForOwner :one
 SELECT
     tenant_id,
@@ -139,6 +160,7 @@ SELECT
     summary_narration,
     highlights_json,
     cards_json,
+    overflow_cards_json,
     idea_suggestions_json,
     goal_recommendations_json,
     active_goal_nudges_json,
@@ -172,6 +194,7 @@ func (q *Queries) GetLatestPersonalPulseEditionForOwner(ctx context.Context, arg
 		&i.SummaryNarration,
 		&i.HighlightsJson,
 		&i.CardsJson,
+		&i.OverflowCardsJson,
 		&i.IdeaSuggestionsJson,
 		&i.GoalRecommendationsJson,
 		&i.ActiveGoalNudgesJson,
@@ -533,6 +556,7 @@ SELECT
     summary_narration,
     highlights_json,
     cards_json,
+    overflow_cards_json,
     idea_suggestions_json,
     goal_recommendations_json,
     active_goal_nudges_json,
@@ -574,6 +598,7 @@ func (q *Queries) GetPersonalPulseEdition(ctx context.Context, arg GetPersonalPu
 		&i.SummaryNarration,
 		&i.HighlightsJson,
 		&i.CardsJson,
+		&i.OverflowCardsJson,
 		&i.IdeaSuggestionsJson,
 		&i.GoalRecommendationsJson,
 		&i.ActiveGoalNudgesJson,
@@ -3039,6 +3064,7 @@ INSERT INTO public.personal_pulse_editions (
     summary_narration,
     highlights_json,
     cards_json,
+    overflow_cards_json,
     idea_suggestions_json,
     goal_recommendations_json,
     active_goal_nudges_json,
@@ -3061,11 +3087,12 @@ VALUES (
     $10::jsonb,
     $11::jsonb,
     $12::jsonb,
-    $13::text,
+    $13::jsonb,
     $14::text,
     $15::text,
-    $16::timestamptz,
-    $17::timestamptz
+    $16::text,
+    $17::timestamptz,
+    $18::timestamptz
 )
 ON CONFLICT (tenant_id, owner_actor_id, edition_day, locale) DO UPDATE
 SET edition_slot = excluded.edition_slot,
@@ -3073,6 +3100,7 @@ SET edition_slot = excluded.edition_slot,
     summary_narration = excluded.summary_narration,
     highlights_json = excluded.highlights_json,
     cards_json = excluded.cards_json,
+    overflow_cards_json = excluded.overflow_cards_json,
     idea_suggestions_json = excluded.idea_suggestions_json,
     goal_recommendations_json = excluded.goal_recommendations_json,
     active_goal_nudges_json = excluded.active_goal_nudges_json,
@@ -3091,6 +3119,7 @@ RETURNING
     summary_narration,
     highlights_json,
     cards_json,
+    overflow_cards_json,
     idea_suggestions_json,
     goal_recommendations_json,
     active_goal_nudges_json,
@@ -3111,6 +3140,7 @@ type UpsertPersonalPulseEditionParams struct {
 	SummaryNarration        string             `json:"summary_narration"`
 	HighlightsJson          []byte             `json:"highlights_json"`
 	CardsJson               []byte             `json:"cards_json"`
+	OverflowCardsJson       []byte             `json:"overflow_cards_json"`
 	IdeaSuggestionsJson     []byte             `json:"idea_suggestions_json"`
 	GoalRecommendationsJson []byte             `json:"goal_recommendations_json"`
 	ActiveGoalNudgesJson    []byte             `json:"active_goal_nudges_json"`
@@ -3132,6 +3162,7 @@ func (q *Queries) UpsertPersonalPulseEdition(ctx context.Context, arg UpsertPers
 		arg.SummaryNarration,
 		arg.HighlightsJson,
 		arg.CardsJson,
+		arg.OverflowCardsJson,
 		arg.IdeaSuggestionsJson,
 		arg.GoalRecommendationsJson,
 		arg.ActiveGoalNudgesJson,
@@ -3152,6 +3183,7 @@ func (q *Queries) UpsertPersonalPulseEdition(ctx context.Context, arg UpsertPers
 		&i.SummaryNarration,
 		&i.HighlightsJson,
 		&i.CardsJson,
+		&i.OverflowCardsJson,
 		&i.IdeaSuggestionsJson,
 		&i.GoalRecommendationsJson,
 		&i.ActiveGoalNudgesJson,
@@ -3320,7 +3352,11 @@ VALUES (
 )
 ON CONFLICT (tenant_id, owner_actor_id, topic_key) DO UPDATE
 SET entity_anchors = excluded.entity_anchors,
-    reason = excluded.reason,
+    reason = CASE
+        WHEN personal_pulse_suppressions.reason = 'dismissed' AND excluded.reason = 'curation_mute'
+        THEN personal_pulse_suppressions.reason
+        ELSE excluded.reason
+    END,
     exposure_count = GREATEST(personal_pulse_suppressions.exposure_count, excluded.exposure_count),
     suppressed_until = GREATEST(personal_pulse_suppressions.suppressed_until, excluded.suppressed_until),
     updated_at = excluded.updated_at
