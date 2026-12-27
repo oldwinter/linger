@@ -3677,6 +3677,7 @@ func (LocalSpeechUnavailableReason) RequiredFields() []string { return []string{
 
 // LocalSpeechSnapshot mirrors the LocalSpeechSnapshot schema shape.
 type LocalSpeechSnapshot struct {
+	Remote      *bool                         `json:"remote,omitempty"`
 	Available   bool                          `json:"available"`
 	Reason      *LocalSpeechUnavailableReason `json:"reason,omitempty"`
 	ObservedAt  string                        `json:"observed_at"`
@@ -4021,6 +4022,7 @@ func (LocalTtsUnavailableReason) RequiredFields() []string { return []string{"co
 
 // LocalTtsSnapshot mirrors the LocalTtsSnapshot schema shape.
 type LocalTtsSnapshot struct {
+	Remote      *bool                      `json:"remote,omitempty"`
 	Available   bool                       `json:"available"`
 	Reason      *LocalTtsUnavailableReason `json:"reason,omitempty"`
 	ObservedAt  string                     `json:"observed_at"`

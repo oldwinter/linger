@@ -25,10 +25,8 @@ import { dispatchOpenActionCenter } from "./action-center/action-center-events";
 import type { ActionCenterTab } from "./action-center/action-center-summary";
 import { CalmStatusDot } from "./calm-status-lingerx/calm-status-dot";
 import { roomListMessages as m } from "./room-list.messages";
-import {
-  openFailedRunActivityTab,
-  RuntimeFailureDiagnosticsDetails,
-} from "./runtime-status/failure-diagnostics-card";
+import { RuntimeFailureDiagnosticsDetails } from "./runtime-status/failure-diagnostics-card";
+import { openFailedRunActivityTab } from "./runtime-status/open-failed-run-activity-tab";
 import { runtimeStatusMessages } from "./runtime-status/runtime-status.messages";
 import { sortSubsessionTasksApprovalFirst } from "./subsession-notification-policy";
 import type {

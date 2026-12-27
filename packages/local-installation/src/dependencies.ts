@@ -1,12 +1,10 @@
 import { DatabaseSync } from "node:sqlite";
 import path from "node:path";
-import { runProcess } from "./process.js";
 import { preparePrivateLockFile, privateDirectory } from "./instance.js";
 import { windowsPrivatePath } from "./windows-private.js";
 import type { InstallOutcome, InstallerEvent } from "./events.js";
 import {
   installNativeRuntime,
-  runtimeFailureCode,
   runtimeVersionFailure,
   type Dependency,
   type PreparationOptions,
@@ -19,7 +17,6 @@ export async function prepareDependencies(
   dependencies: RuntimeDependencies = {},
 ): Promise<InstallOutcome> {
   options.signal.throwIfAborted();
-  const run = dependencies.run ?? runProcess;
   const stage = "runtime";
   const emit = (state: InstallerEvent["state"], message: string) =>
     options.onEvent({ kind: "stage", stage, state, message });
@@ -46,10 +43,11 @@ export async function prepareDependencies(
   }
   try {
     emit("running", `Preparing the native ${options.dependency} runtime…`);
-    return await installNativeRuntime(options.dependency, options, {
-      ...dependencies,
-      run,
-    });
+    return await installNativeRuntime(
+      options.dependency,
+      options,
+      dependencies,
+    );
   } catch (error) {
     options.signal.throwIfAborted();
     const versionFailure = runtimeVersionFailure(error);
@@ -61,7 +59,6 @@ export async function prepareDependencies(
     emit("failed", message);
     const code =
       versionFailure?.code ??
-      runtimeFailureCode(error) ??
       ((error as { code?: unknown } | null)?.code === "COMMAND_TIMEOUT"
         ? "COMMAND_TIMEOUT"
         : undefined);

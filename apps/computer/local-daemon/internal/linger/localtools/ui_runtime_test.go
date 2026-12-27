@@ -577,14 +577,13 @@ func TestUIImageBudgetNeverFailsACompletedAction(t *testing.T) {
 
 func TestUIUnreachableDriverIsNotDispatched(t *testing.T) {
 	t.Parallel()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	address := listener.Addr().String()
-	_ = listener.Close()
+	// Dial loopback port 0 directly rather than closing a temporary net.Listen
+	// socket: concurrent fork/exec (e.g. parallel QuickJS child spawns) can
+	// inherit the listening fd until execve processes O_CLOEXEC, leaving the
+	// port in TCP_LISTEN long enough for the TCP handshake to succeed and then
+	// reset with ECONNRESET instead of failing at dial time.
 	u := &uiExecution{}
-	_, err = u.rpc(t.Context(), mcpproxy.ToolEndpoint{Name: "browser", URL: "http://" + address + "/mcp"}, "tools/call", map[string]any{})
+	_, err := u.rpc(t.Context(), mcpproxy.ToolEndpoint{Name: "browser", URL: "http://127.0.0.1:0/mcp"}, "tools/call", map[string]any{})
 	if !errors.Is(err, errNotSent) {
 		t.Fatalf("err=%v", err)
 	}

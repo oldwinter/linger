@@ -25,6 +25,8 @@ import {
   type HapticsStateSnapshot,
   type IMessageStatus,
   type LingerDesktopApi,
+  type MeetingCallDetectorEvent,
+  type MeetingCallDetectorStateSnapshot,
   type OpenKitchenSnapshot,
   type PowerAwakeStateSnapshot,
   type PreviewViewState,
@@ -884,6 +886,40 @@ const api: LingerDesktopApi = {
       ipcRenderer.invoke(IPC.globalDictationOpenAccessibilitySettings),
     setPreviewExpanded: (expanded) =>
       ipcRenderer.invoke(IPC.globalDictationSetPreviewExpanded, expanded),
+  },
+  meetingCallDetector: {
+    getSettings: () => ipcRenderer.invoke(IPC.meetingCallDetectorGetSettings),
+    updateSettings: (patch) =>
+      ipcRenderer.invoke(IPC.meetingCallDetectorUpdateSettings, patch),
+    getState: () => ipcRenderer.invoke(IPC.meetingCallDetectorGetState),
+    getCapability: () =>
+      ipcRenderer.invoke(IPC.meetingCallDetectorGetCapability),
+    reportMeetingNoteContext: (context) =>
+      ipcRenderer.invoke(IPC.meetingCallDetectorReportContext, context),
+    startNow: (countdownId) =>
+      ipcRenderer.invoke(IPC.meetingCallDetectorStartNow, countdownId),
+    skipCurrentCall: (countdownId) =>
+      ipcRenderer.invoke(IPC.meetingCallDetectorSkipCurrentCall, countdownId),
+    subscribeState: (listener) => {
+      const handler = (
+        _event: unknown,
+        state: MeetingCallDetectorStateSnapshot,
+      ): void => listener(state);
+      ipcRenderer.on(IPC.meetingCallDetectorStateEvent, handler);
+      return () => {
+        ipcRenderer.off(IPC.meetingCallDetectorStateEvent, handler);
+      };
+    },
+    subscribeEvents: (listener) => {
+      const handler = (
+        _event: unknown,
+        event: MeetingCallDetectorEvent,
+      ): void => listener(event);
+      ipcRenderer.on(IPC.meetingCallDetectorEvent, handler);
+      return () => {
+        ipcRenderer.off(IPC.meetingCallDetectorEvent, handler);
+      };
+    },
   },
 };
 

@@ -7,6 +7,7 @@ import {
   mkdtemp,
   readFile,
   readdir,
+  realpath,
   rm,
   stat,
   writeFile,
@@ -77,7 +78,9 @@ afterEach(async () => {
 });
 
 async function createTempRoot(baseDir = os.tmpdir()): Promise<string> {
-  const dir = await mkdtemp(path.join(baseDir, "linger-install-test-"));
+  const dir = await realpath(
+    await mkdtemp(path.join(baseDir, "linger-install-test-")),
+  );
   temporaryDirectories.push(dir);
   return dir;
 }

@@ -168,7 +168,7 @@ func (t *piTurn) observeOMLXRequest(payload string) {
 			t.omlxPrefillEnabled &&
 			t.prefillPending &&
 			len(t.openExecutions) == 0 &&
-			!t.strataPinActive &&
+			!t.prefillOnly &&
 			IsOMLXLocalEngine(t.localEngine)
 		var prevCancel context.CancelFunc
 		var pollCtx context.Context
@@ -246,7 +246,7 @@ func (t *piTurn) runOMLXPrefillPoll(pollCtx context.Context, ctrl OMLXRequestCon
 		pct := int(min(99, max(0, (doneTokens*100)/sample.Total)))
 
 		t.mu.Lock()
-		eligible := t.active && !t.stopping && t.prefillPending && len(t.openExecutions) == 0 && !t.strataPinActive
+		eligible := t.active && !t.stopping && t.prefillPending && len(t.openExecutions) == 0 && !t.prefillOnly
 		if eligible {
 			t.prefillActive = true
 		}

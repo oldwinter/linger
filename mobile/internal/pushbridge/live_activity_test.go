@@ -18,9 +18,10 @@ import (
 )
 
 type fakeAndroidProgressNotifier struct {
-	mu      sync.Mutex
-	shown   []pushbridge.AndroidProgressNotification
-	cancels []string
+	mu             sync.Mutex
+	shown          []pushbridge.AndroidProgressNotification
+	cancels        []string
+	stampedCancels []pushbridge.AndroidProgressCancelRequest
 }
 
 func (f *fakeAndroidProgressNotifier) ShowOrUpdate(n pushbridge.AndroidProgressNotification) error {
@@ -34,6 +35,14 @@ func (f *fakeAndroidProgressNotifier) Cancel(hostID string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.cancels = append(f.cancels, hostID)
+	return nil
+}
+
+func (f *fakeAndroidProgressNotifier) CancelStamped(req pushbridge.AndroidProgressCancelRequest) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.cancels = append(f.cancels, req.HostID)
+	f.stampedCancels = append(f.stampedCancels, req)
 	return nil
 }
 
@@ -433,5 +442,136 @@ func TestManagerOnMessageGatesLiveActivityAndFencesOldGeneration(t *testing.T) {
 			t.Fatal("timed out waiting for AndroidProgressNotifier.Cancel after ResetWorkspaceState")
 		}
 		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestManagerSessionAuthorizerStampsAndroidProgressNotificationAtSource(t *testing.T) {
+	t.Parallel()
+
+	notifier := &fakeAndroidProgressNotifier{}
+	prov := &fakeLiveActivityProvider{}
+	mgr := pushbridge.NewManager(pushbridge.Options{
+		Provider:                prov,
+		AndroidProgressNotifier: notifier,
+	})
+
+	const relayHost32 = "0123456789abcdef0123456789abcdef"
+	var currentEpoch atomic.Uint64
+	var currentPrivacyEpoch atomic.Uint64
+	currentEpoch.Store(7)
+	currentPrivacyEpoch.Store(3)
+
+	mgr.SetLiveActivitySessionAuthorizer(func(p pushbridge.LiveActivityPushPayload) (pushbridge.LiveActivitySessionStamp, bool) {
+		if p.HostID != relayHost32 {
+			return pushbridge.LiveActivitySessionStamp{}, false
+		}
+		return pushbridge.LiveActivitySessionStamp{
+			WorkspaceGeneration: currentEpoch.Load(),
+			WorkspaceScope:      "scope_alpha",
+			HostProfileID:       "relay_0123456789ab",
+			PrivacyEpoch:        currentPrivacyEpoch.Load(),
+		}, true
+	})
+	mgr.Start(nil, nil, nil)
+	defer mgr.Close()
+
+	raw, _ := json.Marshal(map[string]any{
+		"kind":                pushbridge.KindLiveActivity,
+		"event":               pushbridge.LiveActivityEventStart,
+		"timestamp":           2000,
+		"host_id":             relayHost32,
+		"room_id":             "room_1",
+		"active_count":        1,
+		"primary_agent_label": "Relay Worker",
+		"state":               "working",
+		"progress_current":    1,
+		"progress_total":      3,
+		"risk_tier":           "low",
+	})
+	prov.emitMessage(raw)
+
+	notifier.mu.Lock()
+	if len(notifier.shown) != 1 {
+		notifier.mu.Unlock()
+		t.Fatalf("expected 1 AndroidProgressNotification, got %d", len(notifier.shown))
+	}
+	got := notifier.shown[0]
+	notifier.mu.Unlock()
+
+	if got.SessionEpoch != 7 || got.WorkspaceScope != "scope_alpha" || got.HostProfileID != "relay_0123456789ab" || got.PrivacyEpoch != 3 {
+		t.Fatalf("expected source-captured session + privacy stamp on AndroidProgressNotification, got %+v", got)
+	}
+	if got.Payload.HostID != relayHost32 {
+		t.Fatalf("expected payload HostID=%q preserved, got %q", relayHost32, got.Payload.HostID)
+	}
+
+	// End event must stamp CancelStamped with full session + privacy tuple (R9 Fix #2).
+	endRaw, _ := json.Marshal(map[string]any{
+		"kind":                pushbridge.KindLiveActivity,
+		"event":               pushbridge.LiveActivityEventEnd,
+		"timestamp":           2004,
+		"host_id":             relayHost32,
+		"room_id":             "room_1",
+		"active_count":        0,
+		"primary_agent_label": "Relay Worker",
+		"state":               "done",
+		"risk_tier":           "low",
+	})
+	prov.emitMessage(endRaw)
+
+	notifier.mu.Lock()
+	if len(notifier.stampedCancels) != 1 {
+		notifier.mu.Unlock()
+		t.Fatalf("expected 1 stamped cancel on end event, got %d", len(notifier.stampedCancels))
+	}
+	gotCancel := notifier.stampedCancels[0]
+	notifier.mu.Unlock()
+	if gotCancel.HostID != relayHost32 || gotCancel.SessionEpoch != 7 || gotCancel.WorkspaceScope != "scope_alpha" ||
+		gotCancel.HostProfileID != "relay_0123456789ab" || gotCancel.PrivacyEpoch != 3 {
+		t.Fatalf("expected full source-captured stamp on CancelStamped, got %+v", gotCancel)
+	}
+
+	// Fencing to epoch 8 must reject stale epoch-7 ApplyFencedWithStamp deliveries fail-closed.
+	mgr.FenceWorkspace(8)
+	stalePayload := got.Payload
+	stalePayload.Event = pushbridge.LiveActivityEventUpdate
+	stalePayload.Timestamp = 2005
+	if st, ok := mgr.HandoffTracker().ApplyFencedWithStamp(
+		stalePayload,
+		mgr.HandoffTracker().ResetEpoch(),
+		pushbridge.LiveActivitySessionStamp{
+			WorkspaceGeneration: 7,
+			WorkspaceScope:      "scope_alpha",
+			HostProfileID:       "relay_0123456789ab",
+			PrivacyEpoch:        3,
+		},
+		nil,
+	); ok || st != nil {
+		t.Fatalf("expected fenced stale epoch-7 update dropped, got ok=%v st=%+v", ok, st)
+	}
+	notifier.mu.Lock()
+	finalShown := len(notifier.shown)
+	notifier.mu.Unlock()
+	if finalShown != 1 {
+		t.Fatalf("stale epoch-7 update must not notify AndroidProgressNotifier, got %d", finalShown)
+	}
+
+	// R10 Fix #2: Untracked Clear(relayHost32) must populate full session + privacy stamp via authorizer,
+	// whereas untracked Clear("foreign_host") must emit zero unstamped/foreign cancels!
+	currentEpoch.Store(9)
+	currentPrivacyEpoch.Store(5)
+	mgr.HandoffTracker().Clear(relayHost32)
+	mgr.HandoffTracker().Clear("foreign_host_untracked")
+
+	notifier.mu.Lock()
+	defer notifier.mu.Unlock()
+	if len(notifier.stampedCancels) != 2 {
+		t.Fatalf("expected exactly 2 stamped cancels (end + authorized untracked clear; foreign dropped), got %d (%+v)", len(notifier.stampedCancels), notifier.stampedCancels)
+	}
+	untrackedCancel := notifier.stampedCancels[1]
+	if untrackedCancel.HostID != relayHost32 || untrackedCancel.SessionEpoch != 9 ||
+		untrackedCancel.WorkspaceScope != "scope_alpha" || untrackedCancel.HostProfileID != "relay_0123456789ab" ||
+		untrackedCancel.PrivacyEpoch != 5 {
+		t.Fatalf("unexpected stamped untracked clear cancel: %+v", untrackedCancel)
 	}
 }

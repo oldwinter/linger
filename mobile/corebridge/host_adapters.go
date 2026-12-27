@@ -383,17 +383,43 @@ type hostAndroidProgressNotifier struct {
 }
 
 func (n hostAndroidProgressNotifier) ShowOrUpdate(notification pushbridge.AndroidProgressNotification) error {
-	_, err := invokeHostOp(n.host, "notify.androidProgress", map[string]any{
-		"action":       "upsert",
-		"notification": notification,
-	}, nil)
+	args := map[string]any{
+		"action":        "upsert",
+		"notification":  notification,
+		"privacy_epoch": notification.PrivacyEpoch,
+	}
+	if notification.SessionEpoch > 0 {
+		args["session_epoch"] = notification.SessionEpoch
+	}
+	if notification.WorkspaceScope != "" {
+		args["workspace_scope"] = notification.WorkspaceScope
+	}
+	if notification.HostProfileID != "" {
+		args["host_profile_id"] = notification.HostProfileID
+	}
+	_, err := invokeHostOp(n.host, "notify.androidProgress", args, nil)
 	return err
 }
 
 func (n hostAndroidProgressNotifier) Cancel(hostID string) error {
-	_, err := invokeHostOp(n.host, "notify.androidProgress", map[string]any{
-		"action":  "cancel",
-		"host_id": hostID,
-	}, nil)
+	return n.CancelStamped(pushbridge.AndroidProgressCancelRequest{HostID: hostID})
+}
+
+func (n hostAndroidProgressNotifier) CancelStamped(req pushbridge.AndroidProgressCancelRequest) error {
+	args := map[string]any{
+		"action":        "cancel",
+		"host_id":       req.HostID,
+		"privacy_epoch": req.PrivacyEpoch,
+	}
+	if req.SessionEpoch > 0 {
+		args["session_epoch"] = req.SessionEpoch
+	}
+	if req.WorkspaceScope != "" {
+		args["workspace_scope"] = req.WorkspaceScope
+	}
+	if req.HostProfileID != "" {
+		args["host_profile_id"] = req.HostProfileID
+	}
+	_, err := invokeHostOp(n.host, "notify.androidProgress", args, nil)
 	return err
 }

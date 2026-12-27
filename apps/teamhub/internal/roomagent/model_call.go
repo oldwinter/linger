@@ -68,12 +68,13 @@ type Kind = agentapi.ModelCallKind
 
 // Kinds TeamHub asks for.
 const (
-	KindApproval     = agentapi.ModelCallKindApproval
-	KindVoiceAsk     = agentapi.ModelCallKindVoiceAsk
-	KindMeetingNotes = agentapi.ModelCallKindMeetingNotes
-	KindTriage       = agentapi.ModelCallKindTriage
-	KindProfile      = agentapi.ModelCallKindProfile
-	KindInsight      = agentapi.ModelCallKindInsight
+	KindApproval      = agentapi.ModelCallKindApproval
+	KindVoiceAsk      = agentapi.ModelCallKindVoiceAsk
+	KindMeetingNotes  = agentapi.ModelCallKindMeetingNotes
+	KindTriage        = agentapi.ModelCallKindTriage
+	KindProfile       = agentapi.ModelCallKindProfile
+	KindInsight       = agentapi.ModelCallKindInsight
+	KindPersonalPulse = agentapi.ModelCallKindPersonalPulse
 )
 
 // ModelCallOwner names the Human whose Another Me's Computer runs the call.

@@ -170,7 +170,7 @@ class VoicePackInstallReceiver : BroadcastReceiver() {
         const val STATUS_FAILURE: Int = PackageInstaller.STATUS_FAILURE
         const val STATUS_FAILURE_ABORTED: Int = PackageInstaller.STATUS_FAILURE_ABORTED
 
-        private const val RESUME_NOTIFICATION_ID: Int = 4208
+        internal const val RESUME_NOTIFICATION_ID: Int = 4208
 
         /**
          * Pure state-recovery and BAL-compliance planner for [VoicePackInstallReceiver.onReceive].
@@ -343,6 +343,11 @@ class VoicePackInstallReceiver : BroadcastReceiver() {
             )
             val title = app.getString(R.string.voice_pack_resume_notif_title)
             val body = app.getString(R.string.voice_pack_resume_notif_body)
+            val lockScreenPrivateMode = UxPreferencesStore.readLockScreenPrivateNotifications(app)
+            val visibility = LockScreenNotificationPrivacyPolicy.resolveVisibility(
+                category = NotificationPrivacyCategory.VOICE_PACK_INSTALL,
+                lockScreenPrivateMode = lockScreenPrivateMode,
+            )
             val notification = NotificationCompat.Builder(app, PushBridgeHost.CHANNEL_ALERTS)
                 .setSmallIcon(R.drawable.ic_town_live)
                 .setContentTitle(title)
@@ -350,14 +355,17 @@ class VoicePackInstallReceiver : BroadcastReceiver() {
                 .setStyle(NotificationCompat.BigTextStyle().bigText(body))
                 .setCategory(NotificationCompat.CATEGORY_CALL)
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setVisibility(visibility)
                 .setAutoCancel(true)
                 .setContentIntent(pendingIntent)
                 .build()
 
-            return runCatching {
-                NotificationManagerCompat.from(app).notify(RESUME_NOTIFICATION_ID, notification)
-                true
-            }.getOrDefault(false)
+            // P2-3: Gate through PushBridgeHost's pending-cleanup lock so installs never post over uncleaned alerts.
+            return PushBridgeHost.postNonSensitiveSystemNotification(
+                context = app,
+                notificationId = RESUME_NOTIFICATION_ID,
+                notification = notification,
+            )
         }
     }
 }
