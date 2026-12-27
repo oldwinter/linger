@@ -26,6 +26,8 @@
     "mute": "静音",
     "unmute": "开启声音",
     "listen": "试音",
+    "reloadPlay": "重载播放",
+    "muted": "已静音",
     "reconnect": "恢复声音",
     "direct": "直放原声",
     "reduced": "减少动效",

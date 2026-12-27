@@ -705,7 +705,7 @@ function Headquarters({
                     title={r.title}
                     className={
                       choice(current.room === r.id) +
-                      " min-h-10 max-w-28 sm:min-h-9"
+                      " min-h-10 max-w-28 sm:min-h-9 sm:max-w-36"
                     }
                     onClick={() => open({ floor, room: r.id })}
                   >

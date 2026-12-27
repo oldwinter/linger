@@ -31,6 +31,8 @@ export const m = defineMessages("pocketTheatre", {
   mute: "Mute",
   unmute: "Unmute",
   listen: "Test sound",
+  reloadPlay: "Reload & play",
+  muted: "Muted",
   reconnect: "Restore sound",
   direct: "Play original audio",
   reduced: "Less motion",
