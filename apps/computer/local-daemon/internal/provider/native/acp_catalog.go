@@ -122,16 +122,6 @@ func (o *acpUsageObserver) handle(frame acpFrame) {
 	}
 }
 
-func (o *acpUsageObserver) snapshot(sessionID string) (usageSeq, cmdSeq uint64) {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	state, ok := o.sessions[sessionID]
-	if !ok {
-		return 0, 0
-	}
-	return state.usageSeq, state.cmdSeq
-}
-
 func (o *acpUsageObserver) updatedSession(session acpSession) (acpSession, bool) {
 	o.mu.Lock()
 	defer o.mu.Unlock()

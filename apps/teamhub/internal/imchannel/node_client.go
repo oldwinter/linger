@@ -148,7 +148,7 @@ func (c *HTTPNodeClient) SubmitPairingVerifyCode(ctx context.Context, pairingID,
 // TestChannel verifies credentials for a provider on Node Services without persisting state.
 func (c *HTTPNodeClient) TestChannel(ctx context.Context, provider string, credentials, cfg map[string]any) (NodeTestResult, error) {
 	req := nodeservicesinternal.InternalIMChannelTestRequest{
-		Provider:    nodeservicesinternal.IMChannelProvider(provider),
+		Provider:    provider,
 		Credentials: credentials,
 	}
 	if len(cfg) > 0 {

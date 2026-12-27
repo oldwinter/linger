@@ -35,8 +35,7 @@ var (
 )
 
 var (
-	errACPProcessBusy         = errors.New("ACP process is not idle")
-	errAntigravityProcessBusy = errACPProcessBusy
+	errACPProcessBusy = errors.New("ACP process is not idle")
 )
 
 type acpFrameHandler interface {

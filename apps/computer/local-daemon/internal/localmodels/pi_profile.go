@@ -2461,15 +2461,6 @@ func runtimeEffortsFromThinkingLevelMap(reasoning bool, levels map[string]*strin
 	return allowed, defaultEffort
 }
 
-func readBeforeByokDelete(after map[string]piProviderEntry, key string, entry piProviderEntry) map[string]piProviderEntry {
-	before := make(map[string]piProviderEntry, len(after)+1)
-	for k, v := range after {
-		before[k] = v
-	}
-	before[key] = entry
-	return before
-}
-
 // SyncExternalGatewayPiProfile merges the isolated "extgw-magpie" provider into
 // <stateDir>/pi-home/.pi/agent/models.json by provider key while preserving all
 // localmodels-lib-* entries and localmodels-byok.
