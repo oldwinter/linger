@@ -1242,12 +1242,39 @@ export async function runReadAloudSession(
 }
 
 /**
+ * Starts read-aloud playback for an already-claimed session `token`.
+ * Returns immediately without starting playback when `token` was invalidated
+ * while the controller chunk was loading asynchronously.
+ */
+export function startReadAloudSessionWithToken(
+  token: number,
+  request: StartReadAloudRequest,
+): void {
+  if (!isReadAloudTokenCurrent(token)) return;
+  const runner = sessionRunnerOverride ?? runReadAloudSession;
+  void Promise.resolve()
+    .then(() => {
+      if (!isReadAloudTokenCurrent(token)) return;
+      return runner(token, request);
+    })
+    .catch(() => {
+      if (isReadAloudTokenCurrent(token)) {
+        finishReadAloudSession(token);
+        showToast({
+          message: translate(m.playbackFailedToast),
+          tone: "neutral",
+        });
+      }
+    });
+}
+
+/**
  * Toggles read-aloud for a single Assistant reply:
  * - clicking the currently reading message stops immediately
  * - clicking another message stops the previous message and starts the new one
- * Runs via statically bundled controller core so cold-cache offline clicks
- * never fail on an uncached dynamic chunk, and surfaces a gentle toast on any
- * unexpected failure instead of dropping silently to idle.
+ * Claims the session token synchronously before running the playback pipeline
+ * and surfaces a gentle toast on any unexpected failure instead of dropping
+ * silently to idle.
  */
 export function toggleMessageReadAloud(request: StartReadAloudRequest): void {
   const current = getReadAloudSnapshot();
@@ -1263,18 +1290,7 @@ export function toggleMessageReadAloud(request: StartReadAloudRequest): void {
     tenantId: request.tenantId,
   });
 
-  const runner = sessionRunnerOverride ?? runReadAloudSession;
-  void Promise.resolve()
-    .then(() => runner(token, request))
-    .catch(() => {
-      if (isReadAloudTokenCurrent(token)) {
-        finishReadAloudSession(token);
-        showToast({
-          message: translate(m.playbackFailedToast),
-          tone: "neutral",
-        });
-      }
-    });
+  startReadAloudSessionWithToken(token, request);
 }
 
 /** Test hook to simulate unexpected controller runner failures cleanly. */
