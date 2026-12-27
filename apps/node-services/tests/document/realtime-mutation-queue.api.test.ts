@@ -20,182 +20,199 @@ interface CloseEvent {
 // proves the same close without waiting for the production default. The
 // queue-full head's deadline starts before the test's window to queue 129
 // frames (which takes about 10 ms), so it keeps a margin over that window.
-const authorizationDeadlineMs = 1_000;
+const authorizationDeadlineMs = 300;
 const queueFullWindowMs = 1_000;
-const queueFullAuthorizationDeadlineMs = 1_500;
+const queueFullAuthorizationDeadlineMs = 450;
 
 describe("Document Runtime mutation queue", () => {
-  it("keeps one rapidly editing client connected across a transient autosave lock", async () => {
-    const fixture = await createDelayedValidationFixture(1_250);
-    let closeEvent: CloseEvent | undefined;
-    let client: RealtimeClient | undefined;
-    let expectedStateVector: string | undefined;
-    let resolveCommitted!: () => void;
-    const committed = new Promise<void>((resolve) => {
-      resolveCommitted = resolve;
-    });
-
-    try {
-      client = await connectRealtimeClient({
-        token: "rapid_editor",
-        url: wsUrl(fixture.realtime.address),
-        onClose: (event) => {
-          closeEvent = event;
-        },
-        onStateless: (payload) => {
-          const envelope = JSON.parse(payload) as {
-            head?: { persisted_seq?: number; state_vector?: string };
-          };
-          if (
-            expectedStateVector !== undefined &&
-            envelope.head?.state_vector === expectedStateVector
-          )
-            resolveCommitted();
-        },
+  it.concurrent(
+    "keeps one rapidly editing client connected across a transient autosave lock",
+    async () => {
+      const fixture = await createDelayedValidationFixture(300);
+      let closeEvent: CloseEvent | undefined;
+      let client: RealtimeClient | undefined;
+      let expectedStateVector: string | undefined;
+      let resolveCommitted!: () => void;
+      const committed = new Promise<void>((resolve) => {
+        resolveCommitted = resolve;
       });
-      addCommentMarkToFirstText(client.document, "document_thread_rapid");
-      for (let index = 1; index < 4; index += 1) {
-        appendToFirstText(client.document, String(index % 10));
+
+      try {
+        client = await connectRealtimeClient({
+          token: "rapid_editor",
+          url: wsUrl(fixture.realtime.address),
+          onClose: (event) => {
+            closeEvent = event;
+          },
+          onStateless: (payload) => {
+            const envelope = JSON.parse(payload) as {
+              head?: { persisted_seq?: number; state_vector?: string };
+            };
+            if (
+              expectedStateVector !== undefined &&
+              envelope.head?.state_vector === expectedStateVector
+            )
+              resolveCommitted();
+          },
+        });
+        addCommentMarkToFirstText(client.document, "document_thread_rapid");
+        for (let index = 1; index < 4; index += 1) {
+          appendToFirstText(client.document, String(index % 10));
+        }
+        expectedStateVector = Buffer.from(
+          Y.encodeStateVector(client.document),
+        ).toString("base64");
+
+        await Promise.race([
+          committed,
+          rejectAfter(8_000, "rapid mutation commit"),
+        ]);
+        expect(fixture.validateRequests).toHaveLength(1);
+        expect(closeEvent).toBeUndefined();
+      } finally {
+        client?.provider.destroy();
+        await fixture.realtime.destroy();
       }
-      expectedStateVector = Buffer.from(
-        Y.encodeStateVector(client.document),
-      ).toString("base64");
+    },
+    10_000,
+  );
 
-      await Promise.race([
-        committed,
-        rejectAfter(8_000, "rapid mutation commit"),
-      ]);
-      expect(fixture.validateRequests).toHaveLength(1);
-      expect(closeEvent).toBeUndefined();
-    } finally {
-      client?.provider.destroy();
-      await fixture.realtime.destroy();
-    }
-  }, 10_000);
-
-  it("keeps a healthy mutation connected when reference validation exceeds 250ms", async () => {
-    const fixture = await createBlockedValidationFixture();
-    let closeEvent: CloseEvent | undefined;
-    let client: RealtimeClient | undefined;
-    let resolveCommitted!: () => void;
-    const committed = new Promise<void>((resolve) => {
-      resolveCommitted = resolve;
-    });
-
-    try {
-      client = await connectRealtimeClient({
-        token: "healthy_delayed_permit",
-        url: wsUrl(fixture.realtime.address),
-        onClose: (event) => {
-          closeEvent = event;
-        },
-        onStateless: (payload) => {
-          const envelope = JSON.parse(payload) as {
-            head?: { persisted_seq?: number };
-          };
-          if (envelope.head?.persisted_seq === 1) {
-            resolveCommitted();
-          }
-        },
+  it.concurrent(
+    "keeps a healthy mutation connected when reference validation exceeds 250ms",
+    async () => {
+      const fixture = await createBlockedValidationFixture();
+      let closeEvent: CloseEvent | undefined;
+      let client: RealtimeClient | undefined;
+      let resolveCommitted!: () => void;
+      const committed = new Promise<void>((resolve) => {
+        resolveCommitted = resolve;
       });
-      addCommentMarkToFirstText(client.document, "document_thread_delayed");
-      await Promise.race([
-        fixture.firstValidationObserved,
-        rejectAfter(2_000, "delayed reference validation"),
-      ]);
 
-      await new Promise((resolve) => setTimeout(resolve, 350));
-      expect(closeEvent).toBeUndefined();
-      fixture.releaseFirstValidation();
-      await Promise.race([
-        committed,
-        rejectAfter(2_000, "delayed mutation commit"),
-      ]);
-    } finally {
-      fixture.releaseFirstValidation();
-      client?.provider.destroy();
-      await fixture.realtime.destroy();
-    }
-  });
+      try {
+        client = await connectRealtimeClient({
+          token: "healthy_delayed_permit",
+          url: wsUrl(fixture.realtime.address),
+          onClose: (event) => {
+            closeEvent = event;
+          },
+          onStateless: (payload) => {
+            const envelope = JSON.parse(payload) as {
+              head?: { persisted_seq?: number };
+            };
+            if (envelope.head?.persisted_seq === 1) {
+              resolveCommitted();
+            }
+          },
+        });
+        addCommentMarkToFirstText(client.document, "document_thread_delayed");
+        await Promise.race([
+          fixture.firstValidationObserved,
+          rejectAfter(2_000, "delayed reference validation"),
+        ]);
 
-  it("fails a queued mutation closed after its authorization deadline", async () => {
-    const fixture = await createBlockedValidationFixture(
-      authorizationDeadlineMs,
-    );
-    const clients: RealtimeClient[] = [];
-    let activeClient: RealtimeClient | undefined;
-    let queuedClient: RealtimeClient | undefined;
-    let resolveActiveClose!: (event: CloseEvent) => void;
-    const activeClose = new Promise<CloseEvent>((resolve) => {
-      resolveActiveClose = resolve;
-    });
-    let resolveQueuedClose!: (event: CloseEvent) => void;
-    const queuedClose = new Promise<CloseEvent>((resolve) => {
-      resolveQueuedClose = resolve;
-    });
-
-    try {
-      const realtimeUrl = wsUrl(fixture.realtime.address);
-      activeClient = await connectRealtimeClient({
-        token: "active",
-        url: realtimeUrl,
-        onClose: (event) => {
-          resolveActiveClose(event);
-          activeClient?.provider.destroy();
-        },
-      });
-      clients.push(activeClient);
-      queuedClient = await connectRealtimeClient({
-        token: "queued",
-        url: realtimeUrl,
-        onClose: (event) => {
-          resolveQueuedClose(event);
-          queuedClient?.provider.destroy();
-        },
-      });
-      clients.push(queuedClient);
-      clients.push(
-        await connectRealtimeClient({ token: "observer", url: realtimeUrl }),
-      );
-      const observerBefore = Y.encodeStateAsUpdate(clients[2]!.document);
-
-      addCommentMarkToFirstText(clients[0]!.document, "document_thread_active");
-      await Promise.race([
-        fixture.firstValidationObserved,
-        rejectAfter(2_000, "first reference validation"),
-      ]);
-      // A queued frame that adds a reference waits on the check too, so it
-      // times out whether or not it reaches the head of the queue in time.
-      addCommentMarkToFirstText(clients[1]!.document, "document_thread_queued");
-
-      await expect(
-        Promise.all([
-          Promise.race([
-            activeClose,
-            rejectAfter(7_000, "active mutation close"),
-          ]),
-          Promise.race([
-            queuedClose,
-            rejectAfter(7_000, "queued mutation close"),
-          ]),
-        ]),
-      ).resolves.toEqual([
-        { code: 1000, reason: "Document mutation authorization timed out" },
-        { code: 1000, reason: "Document mutation authorization timed out" },
-      ]);
-      expect(fixture.validateRequests.length).toBeGreaterThanOrEqual(1);
-      expect(fixture.validateRequests.length).toBeLessThanOrEqual(2);
-      expect(Y.encodeStateAsUpdate(clients[2]!.document)).toEqual(
-        observerBefore,
-      );
-    } finally {
-      fixture.releaseFirstValidation();
-      for (const client of clients) {
-        client.provider.destroy();
+        await new Promise((resolve) => setTimeout(resolve, 280));
+        expect(closeEvent).toBeUndefined();
+        fixture.releaseFirstValidation();
+        await Promise.race([
+          committed,
+          rejectAfter(2_000, "delayed mutation commit"),
+        ]);
+      } finally {
+        fixture.releaseFirstValidation();
+        client?.provider.destroy();
+        await fixture.realtime.destroy();
       }
-      await fixture.realtime.destroy();
-    }
-  }, 9_000);
+    },
+  );
+
+  it.concurrent(
+    "fails a queued mutation closed after its authorization deadline",
+    async () => {
+      const fixture = await createBlockedValidationFixture(
+        authorizationDeadlineMs,
+      );
+      const clients: RealtimeClient[] = [];
+      let activeClient: RealtimeClient | undefined;
+      let queuedClient: RealtimeClient | undefined;
+      let resolveActiveClose!: (event: CloseEvent) => void;
+      const activeClose = new Promise<CloseEvent>((resolve) => {
+        resolveActiveClose = resolve;
+      });
+      let resolveQueuedClose!: (event: CloseEvent) => void;
+      const queuedClose = new Promise<CloseEvent>((resolve) => {
+        resolveQueuedClose = resolve;
+      });
+
+      try {
+        const realtimeUrl = wsUrl(fixture.realtime.address);
+        activeClient = await connectRealtimeClient({
+          token: "active",
+          url: realtimeUrl,
+          onClose: (event) => {
+            resolveActiveClose(event);
+            activeClient?.provider.destroy();
+          },
+        });
+        clients.push(activeClient);
+        queuedClient = await connectRealtimeClient({
+          token: "queued",
+          url: realtimeUrl,
+          onClose: (event) => {
+            resolveQueuedClose(event);
+            queuedClient?.provider.destroy();
+          },
+        });
+        clients.push(queuedClient);
+        clients.push(
+          await connectRealtimeClient({ token: "observer", url: realtimeUrl }),
+        );
+        const observerBefore = Y.encodeStateAsUpdate(clients[2]!.document);
+
+        addCommentMarkToFirstText(
+          clients[0]!.document,
+          "document_thread_active",
+        );
+        await Promise.race([
+          fixture.firstValidationObserved,
+          rejectAfter(2_000, "first reference validation"),
+        ]);
+        // A queued frame that adds a reference waits on the check too, so it
+        // times out whether or not it reaches the head of the queue in time.
+        addCommentMarkToFirstText(
+          clients[1]!.document,
+          "document_thread_queued",
+        );
+
+        await expect(
+          Promise.all([
+            Promise.race([
+              activeClose,
+              rejectAfter(7_000, "active mutation close"),
+            ]),
+            Promise.race([
+              queuedClose,
+              rejectAfter(7_000, "queued mutation close"),
+            ]),
+          ]),
+        ).resolves.toEqual([
+          { code: 1000, reason: "Document mutation authorization timed out" },
+          { code: 1000, reason: "Document mutation authorization timed out" },
+        ]);
+        expect(fixture.validateRequests.length).toBeGreaterThanOrEqual(1);
+        expect(fixture.validateRequests.length).toBeLessThanOrEqual(2);
+        expect(Y.encodeStateAsUpdate(clients[2]!.document)).toEqual(
+          observerBefore,
+        );
+      } finally {
+        fixture.releaseFirstValidation();
+        for (const client of clients) {
+          client.provider.destroy();
+        }
+        await fixture.realtime.destroy();
+      }
+    },
+    9_000,
+  );
 
   it("fails closed when a Document already has 128 waiting mutations", async () => {
     const consoleError = vi

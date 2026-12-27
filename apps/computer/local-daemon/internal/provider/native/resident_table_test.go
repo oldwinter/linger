@@ -18,7 +18,7 @@ import (
 // The test binary runs with residency off; a test that needs it raises its
 // provider's cap for its own duration.
 func init() {
-	codexResidents.setCap(0)
+	codexResidents.setCap(64)
 	claudeResidents.setCap(0)
 	piResidents.setCap(0)
 	antigravityResidents.setCap(0)
@@ -27,6 +27,22 @@ func init() {
 func withResidentCap[P residentProcess](t *testing.T, table *residentTable[P], limit int) {
 	t.Helper()
 	previous := table.setCap(limit)
+	if previous == limit {
+		return
+	}
+	t.Cleanup(func() { table.setCap(previous) })
+}
+
+func ensureResidentCapAtLeast[P residentProcess](t *testing.T, table *residentTable[P], minCap int) {
+	t.Helper()
+	table.mu.Lock()
+	previous := table.limit
+	if previous >= minCap {
+		table.mu.Unlock()
+		return
+	}
+	table.limit = minCap
+	table.mu.Unlock()
 	t.Cleanup(func() { table.setCap(previous) })
 }
 

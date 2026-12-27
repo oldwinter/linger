@@ -27,6 +27,7 @@ import (
 )
 
 func TestSanitizeOpenKitchenDisplayURLStripsSecretsAndQueryParams(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		raw        string
 		wantURL    string
@@ -67,6 +68,7 @@ func TestSanitizeOpenKitchenDisplayURLStripsSecretsAndQueryParams(t *testing.T) 
 }
 
 func TestDetectOpenKitchenBlockerCoversAllFiveCheckpointKinds(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name      string
 		url       string
@@ -155,6 +157,7 @@ func TestDetectOpenKitchenBlockerCoversAllFiveCheckpointKinds(t *testing.T) {
 }
 
 func TestOpenKitchenMockCDPFrameInputAndCookieManagement(t *testing.T) {
+	t.Parallel()
 	var (
 		mu             sync.Mutex
 		methodsCalled  []string
@@ -270,6 +273,7 @@ func TestOpenKitchenMockCDPFrameInputAndCookieManagement(t *testing.T) {
 }
 
 func TestOpenKitchenTakeoverLifecyclePauseResumeAndEmergencyStop(t *testing.T) {
+	t.Parallel()
 	executable, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -514,6 +518,7 @@ func TestOpenKitchenFlightModeBlocksExternalBrowsingAndRecordsNetworkActivity(t 
 }
 
 func TestOpenKitchenProfileSiteSignOutAndClearAll(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	executable, err := os.Executable()
 	if err != nil {
@@ -584,6 +589,7 @@ func TestOpenKitchenProfileSiteSignOutAndClearAll(t *testing.T) {
 }
 
 func TestOpenKitchenSlimModeReportsPackNotInstalledAndSSEStreamsUpdates(t *testing.T) {
+	t.Parallel()
 	executable, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -795,6 +801,7 @@ func TestOpenKitchenFlightModeBlocksDataBlobNonNavToolsAndStopsManagedBrowsers(t
 }
 
 func TestOpenKitchenConcurrencyStateMachineAndCloseCancellation(t *testing.T) {
+	t.Parallel()
 	executable, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)

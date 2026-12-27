@@ -102,7 +102,7 @@ describe("followup-extractor", () => {
     ]);
   });
 
-  it("falls back to trailing contiguous numbered list in the second half when no unchecked tasks exist", () => {
+  it("does not scrape ordinary numbered prose lists into follow-up chips", () => {
     const body = [
       "Here is a concise summary of the benchmark findings across all three environments.",
       "Everything remained within memory and latency targets.",
@@ -113,14 +113,7 @@ describe("followup-extractor", () => {
       "4. Fourth step capped at 3",
     ].join("\n");
 
-    const chips = extractFollowupChips(body);
-    expect(chips).toHaveLength(3);
-    expect(chips.map((c) => c.kind)).toEqual(["ordered", "ordered", "ordered"]);
-    expect(chips.map((c) => c.prompt)).toEqual([
-      "Compare Brotli sizes against baseline",
-      "Verify mobile 390px layout overflow",
-      "Open the draft pull request for review",
-    ]);
+    expect(extractFollowupChips(body)).toEqual([]);
   });
 
   it("returns empty for ordinary prose, single numbered item, early TOC lists, and fenced code blocks", () => {
@@ -266,13 +259,13 @@ describe("followup-extractor", () => {
 
   it("truncates safely by Unicode code point without splitting non-BMP UTF-16 surrogate pairs", () => {
     const emojiBlock = "\u{1F680}\u{1F4CC}\u2705\u{1F6E1}\uFE0F";
-    const longTask = `${"A".repeat(45)}${emojiBlock}${"B".repeat(250)}`;
+    const longTask = `${"A".repeat(29)}${emojiBlock}${"B".repeat(250)}`;
     const chips = extractFollowupChips(`- [ ] ${longTask}`);
     expect(chips).toHaveLength(1);
     const chip = chips[0]!;
     expect(hasLoneSurrogate(chip.label)).toBe(false);
     expect(hasLoneSurrogate(chip.prompt)).toBe(false);
-    expect([...chip.label].length).toBeLessThanOrEqual(49);
+    expect([...chip.label].length).toBeLessThanOrEqual(33);
     expect([...chip.prompt].length).toBeLessThanOrEqual(241);
     expect(chip.label.endsWith("\u2026")).toBe(true);
     expect(chip.prompt.endsWith("\u2026")).toBe(true);
@@ -383,7 +376,7 @@ describe("FollowupChipsStrip & AdaptiveMessageBody integration", () => {
     const inlineTripleBacktickBody = [
       "```inline-code``` is a single-line inline code span.",
       "",
-      "- [ ] Verify rollout metrics after inline code",
+      "- [ ] Verify rollout metrics",
     ].join("\n");
 
     renderWithMode(
@@ -402,7 +395,7 @@ describe("FollowupChipsStrip & AdaptiveMessageBody integration", () => {
     expect(strip).toBeVisible();
     expect(
       screen.getByRole("button", {
-        name: "Verify rollout metrics after inline code",
+        name: "Verify rollout metrics",
       }),
     ).toBeVisible();
   });
@@ -540,5 +533,66 @@ describe("FollowupChipsStrip & AdaptiveMessageBody integration", () => {
     fireEvent.click(secondButton);
     unmount();
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("renders FollowupChipsStrip only on the latest Agent message inside a timeline and updates when a newer message arrives", async () => {
+    const onQuickFollowUp = vi.fn();
+    const olderBody = "- [ ] Older action";
+    const latestBody = "- [ ] Latest action";
+
+    const { rerender } = render(
+      <div data-latest-agent-message-id="msg-2">
+        <div data-message-id="msg-1">
+          <FollowupChipsStrip
+            body={olderBody}
+            onQuickFollowUp={onQuickFollowUp}
+          />
+        </div>
+        <div data-message-id="msg-2">
+          <FollowupChipsStrip
+            body={latestBody}
+            onQuickFollowUp={onQuickFollowUp}
+          />
+        </div>
+      </div>,
+    );
+
+    expect(screen.getAllByTestId("followup-chips-strip")).toHaveLength(1);
+    expect(screen.getByRole("button", { name: "Latest action" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Older action" })).toBeNull();
+
+    // When a newer Agent message arrives, msg-2 hides and msg-3 renders.
+    rerender(
+      <div data-latest-agent-message-id="msg-3">
+        <div data-message-id="msg-1">
+          <FollowupChipsStrip
+            body={olderBody}
+            onQuickFollowUp={onQuickFollowUp}
+          />
+        </div>
+        <div data-message-id="msg-2">
+          <FollowupChipsStrip
+            body={latestBody}
+            onQuickFollowUp={onQuickFollowUp}
+          />
+        </div>
+        <div data-message-id="msg-3">
+          <FollowupChipsStrip
+            body="- [ ] Brand new step"
+            onQuickFollowUp={onQuickFollowUp}
+          />
+        </div>
+      </div>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getAllByTestId("followup-chips-strip")).toHaveLength(1);
+      expect(
+        screen.getByRole("button", { name: "Brand new step" }),
+      ).toBeVisible();
+      expect(
+        screen.queryByRole("button", { name: "Latest action" }),
+      ).toBeNull();
+    });
   });
 });

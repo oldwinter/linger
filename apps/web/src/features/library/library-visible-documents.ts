@@ -25,14 +25,14 @@ export function visibleLibraryDocuments(
         .map((source) => source.label ?? source.binding_kind)
         .join(" ");
       return matchesSearchTerms(
-        `${documentFileName(document)} ${document.title} ${document.owner.display_name} ${sources}`,
+        `${documentFileName(document)} ${document.title ?? ""} ${document.owner?.display_name ?? ""} ${sources}`,
         terms,
       );
     })
     .sort((a, b) =>
       sortBy === "name"
         ? documentFileName(a).localeCompare(documentFileName(b))
-        : b.updated_at.localeCompare(a.updated_at),
+        : (b.updated_at ?? "").localeCompare(a.updated_at ?? ""),
     );
 }
 
@@ -47,6 +47,6 @@ export function visibleLibraryFolders(
     .sort((a, b) =>
       sortBy === "name"
         ? a.name.localeCompare(b.name)
-        : b.updated_at.localeCompare(a.updated_at),
+        : (b.updated_at ?? "").localeCompare(a.updated_at ?? ""),
     );
 }

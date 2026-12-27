@@ -466,6 +466,22 @@ func (im *IdempotentImporter) Apply(ctx context.Context, raw []byte, req ImportR
 	im.inFlight[plan.OperationID] = inflight
 	im.mu.Unlock()
 
+	completed := false
+	defer func() {
+		if completed {
+			return
+		}
+		im.mu.Lock()
+		if im.inFlight[plan.OperationID] == inflight {
+			delete(im.inFlight, plan.OperationID)
+		}
+		if inflight.err == nil {
+			inflight.err = ErrImportApplyAborted
+		}
+		im.mu.Unlock()
+		close(inflight.done)
+	}()
+
 	assistantID, applyErr := applyFn(ctx, plan)
 	var outcome ImportOutcome
 	if applyErr == nil {
@@ -482,12 +498,15 @@ func (im *IdempotentImporter) Apply(ctx context.Context, raw []byte, req ImportR
 	im.mu.Lock()
 	inflight.outcome = outcome
 	inflight.err = applyErr
-	delete(im.inFlight, plan.OperationID)
+	if im.inFlight[plan.OperationID] == inflight {
+		delete(im.inFlight, plan.OperationID)
+	}
 	if applyErr == nil {
 		im.recordHistoryLocked(plan.OperationID, outcome)
 	}
-	close(inflight.done)
+	completed = true
 	im.mu.Unlock()
+	close(inflight.done)
 
 	if applyErr != nil {
 		return ImportOutcome{}, applyErr

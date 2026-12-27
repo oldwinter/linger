@@ -9,6 +9,7 @@ import (
 )
 
 func TestIsPreviousOccurrenceUnfinished(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 9, 21, 12, 0, 0, 0, time.UTC)
 	ts := func(at time.Time) pgtype.Timestamptz {
 		return pgtype.Timestamptz{Time: at, Valid: true}
@@ -69,6 +70,24 @@ func TestIsPreviousOccurrenceUnfinished(t *testing.T) {
 				LatestMessageTerminal:   true,
 			},
 			want: true,
+		},
+		{
+			name: "terminal message with pending human decision within 24h keeps overlap skip active",
+			state: store.GetRoutineLatestOccurrenceStateRow{
+				LatestMessageCreatedAt:  ts(now.Add(-15 * time.Minute)),
+				LatestMessageTerminal:   true,
+				HasPendingHumanDecision: true,
+			},
+			want: true,
+		},
+		{
+			name: "pending human decision older than 24h does not block forever",
+			state: store.GetRoutineLatestOccurrenceStateRow{
+				LatestMessageCreatedAt:  ts(now.Add(-24*time.Hour - time.Second)),
+				LatestMessageTerminal:   true,
+				HasPendingHumanDecision: true,
+			},
+			want: false,
 		},
 	}
 	for _, tc := range cases {

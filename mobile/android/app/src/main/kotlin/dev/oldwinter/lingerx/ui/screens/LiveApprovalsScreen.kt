@@ -68,6 +68,7 @@ import dev.oldwinter.lingerx.core.opsCoreGateway
 import dev.oldwinter.lingerx.core.runCoreGateway
 import dev.oldwinter.lingerx.core.sanitizeCliActionSingleLine
 import dev.oldwinter.lingerx.ui.components.DecisionCardView
+import dev.oldwinter.lingerx.ui.components.PullToRefreshThresholdHaptic
 import dev.oldwinter.lingerx.ui.components.TownAgentAvatar
 import dev.oldwinter.lingerx.ui.components.TownBadge
 import dev.oldwinter.lingerx.ui.components.TownCompactIconButton
@@ -300,6 +301,7 @@ fun LiveApprovalsScreen(
     )
 
     val pullState = rememberPullToRefreshState()
+    PullToRefreshThresholdHaptic(pullState)
 
     Column(
         modifier = modifier

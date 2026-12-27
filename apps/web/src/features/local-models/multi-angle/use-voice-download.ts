@@ -24,9 +24,11 @@ import {
   actOnLocalComputerMultimodal,
   localMultimodalActionMutationKey,
   localMultimodalStatusQueryOptions,
+  refreshLocalComputerModels,
 } from "../local-models-queries";
 import { localModelsVoiceEnginesMessages as m } from "./voice-engines.messages";
 import {
+  appleSiliconSupport,
   getPhase3VoiceModelMeta,
   isHostAppleSilicon,
 } from "./voice-models-enhanced";
@@ -96,7 +98,7 @@ export function useVoiceDownload(
   const pending = useIsMutating({ mutationKey }) > 0;
   const repair = useMutation({
     mutationKey,
-    mutationFn: async (action: "install" | "asr" | "tts") => {
+    mutationFn: async (action: "install" | "asr" | "tts" | "host") => {
       if (action === "install") {
         const result = await actOnLocalComputerMultimodal(
           client,
@@ -107,6 +109,12 @@ export function useVoiceDownload(
         if (!result.accepted || result.status.computer_id !== target)
           throw new Error("Voice installation not confirmed");
         queryClient.setQueryData(options.queryKey, result.status);
+      } else if (action === "host") {
+        // Trigger a fresh host snapshot from the selected computer, then re-read
+        // speech/TTS views even if the host snapshot was already saved.
+        await refreshLocalComputerModels(client, tenantId, target).catch(
+          () => undefined,
+        );
       } else {
         const refresh =
           action === "asr"
@@ -134,15 +142,30 @@ export function useVoiceDownload(
     if (!view?.available) return block(t(m.downloadUnknown));
     if (!view.viewer_is_owner) return block(t(m.downloadOwner));
     // Host restrictions and their guidance also apply to installed models.
-    if (!host || !isHostAppleSilicon(host)) return;
-    const recheck = (message: string, refreshVoice = false) => ({
-      ...block(message),
-      onRecheck: () => {
-        void capabilities.refetch({ cancelRefetch: false });
-        if (refreshVoice && !queryClient.isMutating({ mutationKey }))
-          repair.mutate(meta.role);
-      },
-    });
+    const hostSupport = appleSiliconSupport(host);
+    if (hostSupport === false) return;
+    if (!host || hostSupport === undefined) {
+      if (pending) return block(t(m.downloadChecking));
+      return {
+        ...block(t(m.platformUnknown)),
+        onRecheck: () => {
+          if (!queryClient.isMutating({ mutationKey })) {
+            repair.mutate("host");
+          }
+        },
+      };
+    }
+    const recheck = (message: string, refreshVoice = false) => {
+      if (capabilities.isFetching) return block(t(m.downloadChecking));
+      return {
+        ...block(message),
+        onRecheck: () => {
+          void capabilities.refetch({ cancelRefetch: false });
+          if (refreshVoice && !queryClient.isMutating({ mutationKey }))
+            repair.mutate(meta.role);
+        },
+      };
+    };
     if (capabilities.isLoading || pending) return block(t(m.downloadChecking));
     const status = capabilities.data;
     if (capabilities.isError || !status || status.computer_id !== computerId) {

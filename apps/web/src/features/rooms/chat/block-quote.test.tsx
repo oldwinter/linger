@@ -508,7 +508,13 @@ describe("Block quotes", () => {
         onSend={onSend}
       />,
     );
-    fireEvent.click(screen.getByTestId("composer-expand-writing-button"));
+    const inlineTextarea = screen.getByLabelText("Message Room");
+    inlineTextarea.focus();
+    fireEvent.keyDown(inlineTextarea, {
+      key: "E",
+      metaKey: true,
+      shiftKey: true,
+    });
     const sheet = await screen.findByTestId<HTMLTextAreaElement>(
       "composer-focus-sheet-textarea",
     );

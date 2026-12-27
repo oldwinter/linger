@@ -9318,6 +9318,7 @@ it("strips tool_search and sorts late-connecting direct MCP servers before Turn 
     await writeFile(
       mcpConfigPath,
       JSON.stringify({
+        startupWaitMs: 250,
         mcpServers: {
           alpha: {
             type: "http",

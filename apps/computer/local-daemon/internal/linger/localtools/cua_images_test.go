@@ -27,6 +27,7 @@ func windowPNG(t *testing.T) string {
 }
 
 func TestCompactScreenshotsReencodesPNGAsJPEGOfTheSameSize(t *testing.T) {
+	t.Parallel()
 	encoded := windowPNG(t)
 	result, _ := json.Marshal(map[string]any{
 		"content": []any{
@@ -71,6 +72,7 @@ func TestCompactScreenshotsReencodesPNGAsJPEGOfTheSameSize(t *testing.T) {
 }
 
 func TestCompactScreenshotsLeavesOtherResultsAlone(t *testing.T) {
+	t.Parallel()
 	for _, result := range []string{
 		`{"content":[{"type":"text","text":"- [0] AXWindow"}],"structuredContent":{"snapshot_id":"s2"}}`,
 		`{"content":[{"type":"image","mimeType":"image/jpeg","data":"already"}]}`,
@@ -84,6 +86,7 @@ func TestCompactScreenshotsLeavesOtherResultsAlone(t *testing.T) {
 }
 
 func TestWindowVisualReadScreenshotSource(t *testing.T) {
+	t.Parallel()
 	tree := json.RawMessage(`{"type":"text","text":"target tree"}`)
 	for _, platform := range []string{"linux", "windows", "darwin"} {
 		t.Run(platform, func(t *testing.T) {

@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -99,7 +100,7 @@ func isPrimaryGroupNamedForUser(uid, gid uint32) (string, bool) {
 	return "", gid == uid
 }
 
-// isUserPrivateGroup verifies that (uid, gid) is a strict single-user Linux
+// IsUserPrivateGroup verifies that (uid, gid) is a strict single-user Linux
 // User Private Group:
 //   - The group name matches the user's username (or gid == uid in minimal
 //     containers without /etc/passwd and /etc/group).
@@ -107,8 +108,8 @@ func isPrimaryGroupNamedForUser(uid, gid uint32) (string, bool) {
 //     appear as supplementary members of gid or share gid as their primary GID.
 //
 // Failing closed when another user belongs to the group prevents trusting or
-// mutating a group-writable directory that another local account could write to.
-func isUserPrivateGroup(uid, gid uint32) bool {
+// mutating a group-writable path that another local account could write to.
+func IsUserPrivateGroup(uid, gid uint32) bool {
 	username, ok := isPrimaryGroupNamedForUser(uid, gid)
 	if !ok {
 		return false
@@ -244,7 +245,7 @@ func isCurrentUserHomeDir(parent string, dirInfo os.FileInfo) bool {
 }
 
 func canTightenUPGParentDir(parent string, mode fs.FileMode, dirUID, dirGID, currentUID, currentGID uint32) bool {
-	if isTightenableUPGDir(mode, dirUID, dirGID, currentUID, currentGID, isUserPrivateGroup) {
+	if isTightenableUPGDir(mode, dirUID, dirGID, currentUID, currentGID, IsUserPrivateGroup) {
 		return true
 	}
 	// If the directory uses the user's own named primary group but another user
@@ -258,6 +259,125 @@ func canTightenUPGParentDir(parent string, mode fs.FileMode, dirUID, dirGID, cur
 		return false
 	}
 	return hasOwnerOnlyAncestor(parent, currentUID)
+}
+
+// HasTrustedUnixWritePermissions reports whether info (obtained from os.Lstat
+// or an O_NOFOLLOW handle) has safe POSIX write permissions for a path owned by
+// the current user. World-writable permissions (0o002) and symlinks are always
+// rejected. Non-group/world-writable permissions (0o022 == 0) are accepted.
+// Group-writable-only permissions (0o020, such as 0775 directories or
+// 0664/0775 files created under default Linux UPG umask 0002) are accepted only
+// on Linux when no special mode bits (setuid, setgid, sticky) are set, the
+// entry belongs to the current user's primary GID, and either
+// IsUserPrivateGroup verifies a strict single-user UPG or (when path is an
+// absolute path to a directory or single-link regular file) the primary group
+// is named for the user and path is enclosed inside a symlink-free self-owned
+// 0700 ancestor directory.
+func HasTrustedUnixWritePermissions(path string, info fs.FileInfo) bool {
+	return hasTrustedUnixWritePermissionsWith(
+		runtime.GOOS,
+		path,
+		info,
+		IsUserPrivateGroup,
+		func(uid, gid uint32) bool {
+			_, ok := isPrimaryGroupNamedForUser(uid, gid)
+			return ok
+		},
+		hasOwnerOnlyAncestor,
+	)
+}
+
+func hasTrustedUnixWritePermissionsWith(
+	goos string,
+	path string,
+	info fs.FileInfo,
+	isUPG func(uid, gid uint32) bool,
+	isNamedPrimary func(uid, gid uint32) bool,
+	hasPrivateAncestor func(path string, currentUID uint32) bool,
+) bool {
+	if info == nil || info.Mode()&os.ModeSymlink != 0 {
+		return false
+	}
+	uid := os.Getuid()
+	gid := os.Getgid()
+	if uid < 0 || gid < 0 {
+		return false
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return false
+	}
+	return isTrustedUnixWriteMode(
+		goos,
+		path,
+		info.Mode(),
+		stat.Uid,
+		stat.Gid,
+		statNlinkUint64(stat.Nlink),
+		uint32(uid),
+		uint32(gid),
+		isUPG,
+		isNamedPrimary,
+		hasPrivateAncestor,
+	)
+}
+
+// statNlinkUint64 widens syscall.Stat_t.Nlink without platform-specific
+// unconvert warnings across Unix targets (int16 on aix, uint16 on darwin,
+// uint32 on linux/arm64, uint64 on linux/amd64).
+func statNlinkUint64[T ~int16 | ~uint16 | ~uint32 | ~uint64](n T) uint64 {
+	return uint64(n)
+}
+
+func isTrustedUnixWriteMode(
+	goos string,
+	path string,
+	mode fs.FileMode,
+	entryUID, entryGID uint32,
+	nlink uint64,
+	currentUID, currentGID uint32,
+	isUPG func(uid, gid uint32) bool,
+	isNamedPrimary func(uid, gid uint32) bool,
+	hasPrivateAncestor func(path string, currentUID uint32) bool,
+) bool {
+	if mode&os.ModeSymlink != 0 {
+		return false
+	}
+	if entryUID != currentUID {
+		return false
+	}
+	perm := mode.Perm()
+	if perm&0o002 != 0 {
+		return false
+	}
+	if perm&0o020 == 0 {
+		return true
+	}
+	if goos != "linux" {
+		return false
+	}
+	if mode&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) != 0 {
+		return false
+	}
+	if entryGID != currentGID {
+		return false
+	}
+	if isUPG != nil && isUPG(entryUID, entryGID) {
+		return true
+	}
+	// When another local account belongs to the user's named primary group,
+	// allow group-write only for directories or single-link regular files
+	// enclosed inside a symlink-free self-owned 0700 ancestor directory.
+	if path == "" || !filepath.IsAbs(path) {
+		return false
+	}
+	if !mode.IsDir() && (!mode.IsRegular() || nlink != 1) {
+		return false
+	}
+	if isNamedPrimary == nil || !isNamedPrimary(entryUID, entryGID) {
+		return false
+	}
+	return hasPrivateAncestor != nil && hasPrivateAncestor(path, currentUID)
 }
 
 // openValidatedParentDir opens parent via O_NOFOLLOW and validates or tightens

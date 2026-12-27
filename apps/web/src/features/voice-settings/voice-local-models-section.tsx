@@ -878,9 +878,10 @@ function SpeechModelRow({
 
   const supportedOnHost = isPhase3VoiceModelSupportedOnHost(model.id, host);
   const hintId = useId();
+  const hasGuidance = Boolean(downloadHint || !supportedOnHost);
   const downloadProps = {
     onClick: downloadHint?.onRepair ?? onDownload,
-    "aria-describedby": downloadHint || !supportedOnHost ? hintId : undefined,
+    "aria-describedby": hasGuidance ? hintId : undefined,
     disabled:
       !canAct ||
       !supportedOnHost ||
@@ -972,7 +973,7 @@ function SpeechModelRow({
         !isLoadFailed
       }
       specs={
-        showDiagnostics ? (
+        showDiagnostics || hasGuidance ? (
           <>
             <VoiceModelEngineMetadataStrip
               hint={downloadHint?.message}
@@ -980,8 +981,9 @@ function SpeechModelRow({
               hintId={hintId}
               host={host}
               modelId={model.id}
+              showEngineDetails={showDiagnostics}
             />
-            <SpeechModelSpecStrip model={model} />
+            {showDiagnostics ? <SpeechModelSpecStrip model={model} /> : null}
           </>
         ) : undefined
       }

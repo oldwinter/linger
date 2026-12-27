@@ -11,6 +11,7 @@ import (
 	"context"
 	"log/slog"
 	"regexp"
+	"sync"
 
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -32,16 +33,60 @@ type HelperWorkItemService interface {
 	CreateCommentForHuman(ctx context.Context, accountID, workItemID, key string, input workitem.CommentInput) (workitem.Result[workitem.Comment], error)
 }
 
+// ZoneKnowledgeSource represents a read-only Project Context Zone reference
+// dynamically mounted onto an Agent while it belongs to an active zone.
+type ZoneKnowledgeSource struct {
+	ID              string
+	SourceKind      string // "document" or "wiki_page"
+	Title           string
+	DocumentID      string
+	WikiPageKey     string
+	ProvenanceLabel string
+	Excerpt         string
+}
+
+// ZoneContextProvider resolves live read-only Project Context Zone references
+// dynamically mounted onto an Agent. Removing an Agent from a zone or archiving
+// the zone immediately excludes those references with zero residue.
+type ZoneContextProvider func(ctx context.Context, tenantID, agentActorID string) ([]ZoneKnowledgeSource, error)
+
 // Service runs Agent registration commands and reads.
 type Service struct {
-	pool            *pgxpool.Pool
-	queries         *store.Queries
-	artifacts       artifactstore.ObjectStore
-	collaboration   *collaboration.Service
-	agentManagement roomagent.AgentManagement
-	workItems       HelperWorkItemService
-	logger          *slog.Logger
-	anotherMeState  anotherMePlacementState
+	pool                *pgxpool.Pool
+	queries             *store.Queries
+	artifacts           artifactstore.ObjectStore
+	collaboration       *collaboration.Service
+	agentManagement     roomagent.AgentManagement
+	workItems           HelperWorkItemService
+	logger              *slog.Logger
+	anotherMeState      anotherMePlacementState
+	zoneContextMu       sync.RWMutex
+	zoneContextProvider ZoneContextProvider
+}
+
+// SetZoneContextProvider attaches a live read-only Project Context Zone
+// provider projected into AgentIdentity knowledge sources.
+func (s *Service) SetZoneContextProvider(provider ZoneContextProvider) {
+	if s == nil {
+		return
+	}
+	s.zoneContextMu.Lock()
+	s.zoneContextProvider = provider
+	s.zoneContextMu.Unlock()
+}
+
+func (s *Service) getZoneContextProvider() ZoneContextProvider {
+	if s == nil {
+		return nil
+	}
+	s.zoneContextMu.RLock()
+	defer s.zoneContextMu.RUnlock()
+	return s.zoneContextProvider
+}
+
+// HasZoneContextProvider reports whether a live ZoneContextProvider is configured.
+func (s *Service) HasZoneContextProvider() bool {
+	return s.getZoneContextProvider() != nil
 }
 
 // New builds the Service. agentManagement may be nil when no Agent Service

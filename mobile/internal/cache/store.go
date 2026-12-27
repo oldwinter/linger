@@ -102,7 +102,36 @@ func (s *Store) Close() error {
 	return s.db.Close()
 }
 
+// latestCacheSchemaVersion is the highest schema_migrations version applied by
+// Store.migrate. Keep in lockstep with every migration step below; enforced by
+// TestLatestCacheSchemaVersionMatchesMigrations.
+const latestCacheSchemaVersion int64 = 5
+
 func (s *Store) migrate(ctx context.Context) error {
+	// Fast path for already-migrated databases: skip DDL parsing and write
+	// transactions when every schema version up to latestCacheSchemaVersion is
+	// already present.
+	applied := map[int64]bool{}
+	if rows, qErr := s.db.Query(ctx, `SELECT version FROM schema_migrations`); qErr == nil {
+		for _, row := range rows.Values {
+			if len(row) > 0 {
+				if v, ok := row[0].(int64); ok && v > 0 {
+					applied[v] = true
+				}
+			}
+		}
+		allApplied := true
+		for v := int64(1); v <= latestCacheSchemaVersion; v++ {
+			if !applied[v] {
+				allApplied = false
+				break
+			}
+		}
+		if allApplied {
+			return nil
+		}
+	}
+
 	stmts := []Statement{
 		{SQL: `CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)`},
 		{SQL: `CREATE TABLE IF NOT EXISTS rooms (
@@ -198,9 +227,9 @@ func (s *Store) migrate(ctx context.Context) error {
 		return fmt.Errorf("cache: migrate: %w", err)
 	}
 
-	// Check which migrations have been applied by version so partial or rolled-back
-	// test migrations (e.g. re-running v4 after v5 exists) execute cleanly.
-	applied := map[int64]bool{}
+	// Re-read applied versions (handles fresh databases created above and mock
+	// drivers that only answer COALESCE(MAX(version), 0)).
+	applied = map[int64]bool{}
 	if rows, qErr := s.db.Query(ctx, `SELECT version FROM schema_migrations`); qErr == nil {
 		for _, row := range rows.Values {
 			if len(row) > 0 {

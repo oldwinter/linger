@@ -1,5 +1,12 @@
 import { SquareLock02Icon, PencilEdit01Icon } from "@hugeicons/core-free-icons";
-import { useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type ReactNode,
+} from "react";
 import { flushSync } from "react-dom";
 
 import { AutoHeight } from "@/components/ui/auto-height";
@@ -10,6 +17,13 @@ import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 import { isImeComposition } from "@/lib/ime";
 
+import {
+  ApprovalExpandGuardBar,
+  ApprovalShortcutKbd,
+  useOptionalApprovalUxCard,
+} from "./approval-ux-lingerx/approval-ux-card-context";
+import { approvalUxMessages } from "./approval-ux-lingerx/approval-ux.messages";
+import type { ApprovalShortcutAction } from "./approval-ux-lingerx/approval-ux-store";
 import { ConnectedAppIcon } from "./connected-app-identity";
 import {
   CardActions,
@@ -116,6 +130,7 @@ export function DecisionActions({
   };
 }) {
   const t = useT();
+  const approvalUx = useOptionalApprovalUxCard();
   const [composing, setComposing] = useState(false);
   const [draft, setDraft] = useState("");
   const [rememberChecked, setRememberChecked] = useState(false);
@@ -125,6 +140,70 @@ export function DecisionActions({
   const toggleLabel = t(
     reason ? cardsMessages.continueReason : cardsMessages.addReason,
   );
+  const approveBlocked = Boolean(approvalUx?.approveBlocked);
+  const approveDisabled = disabled || approveBlocked;
+  const approveGuardTitle = approvalUx?.cooldownActive
+    ? t(approvalUxMessages.cooldownGuardedHint)
+    : approvalUx?.requiresExpandBeforeApprove
+      ? t(approvalUxMessages.expandToReviewHint)
+      : undefined;
+
+  const triggerPrimaryApprove = () => {
+    if (approveDisabled) return;
+    if (remember && rememberChecked) remember.onApprove();
+    else onApprove();
+  };
+  const triggerDenyAction = () => {
+    if (disabled) return;
+    if (reasonMode === "required") editReason(true);
+    else onDeny();
+  };
+  const latestHandlersRef = useRef({
+    triggerDenyAction,
+    triggerPrimaryApprove,
+  });
+  useLayoutEffect(() => {
+    latestHandlersRef.current = {
+      triggerDenyAction,
+      triggerPrimaryApprove,
+    };
+  });
+
+  useEffect(() => {
+    if (!approvalUx) return;
+    approvalUx.reportDenyReasonComposing(composing);
+  }, [approvalUx, composing]);
+
+  const effectiveApproveLabel =
+    remember && rememberChecked
+      ? (remember.approveLabel ?? approveLabel)
+      : approveLabel;
+
+  useEffect(() => {
+    if (!approvalUx) return;
+    if (composing) {
+      approvalUx.registerActions([]);
+      return;
+    }
+    const actions: ApprovalShortcutAction[] = [
+      {
+        disabled: approveDisabled,
+        id: "approve",
+        invoke: () => latestHandlersRef.current.triggerPrimaryApprove(),
+        kind: "approve",
+      },
+      {
+        disabled,
+        id: "deny",
+        invoke: () => latestHandlersRef.current.triggerDenyAction(),
+        kind: "deny",
+      },
+    ];
+    approvalUx.registerActions(actions);
+    return () => {
+      approvalUx.registerActions([]);
+    };
+  }, [approvalUx, approveDisabled, composing, disabled]);
 
   function editReason(next: boolean) {
     flushSync(() => setComposing(next));
@@ -149,35 +228,38 @@ export function DecisionActions({
   const groupLabel = t(cardsMessages.approvalActions);
   if (composing) {
     return (
-      <CardActions label={groupLabel}>
-        <input
-          aria-label={t(cardsMessages.denyReasonLabel)}
-          className="card-action-row ui-field-control w-full min-w-0 px-3 text-sm placeholder:text-app-placeholder"
-          disabled={disabled}
-          onChange={(event) => setDraft(event.target.value)}
-          onKeyDown={onReasonKeyDown}
-          placeholder={t(cardsMessages.denyReasonPlaceholder)}
-          ref={inputRef}
-          value={draft}
-        />
-        <CardButton
-          data-voice-close=""
-          disabled={disabled}
-          onClick={() => editReason(false)}
-          tone="subtle"
-        >
-          {t(commonMessages.cancel)}
-        </CardButton>
-        <CardButton
-          data-voice-risk={denyRisk ?? "confirm"}
-          disabled={disabled || !reason}
-          loading={loading}
-          onClick={submitReason}
-          tone="primary"
-        >
-          {t(cardsMessages.denyWithReason)}
-        </CardButton>
-      </CardActions>
+      <>
+        {null}
+        <CardActions label={groupLabel}>
+          <input
+            aria-label={t(cardsMessages.denyReasonLabel)}
+            className="card-action-row ui-field-control w-full min-w-0 px-3 text-sm placeholder:text-app-placeholder"
+            disabled={disabled}
+            onChange={(event) => setDraft(event.target.value)}
+            onKeyDown={onReasonKeyDown}
+            placeholder={t(cardsMessages.denyReasonPlaceholder)}
+            ref={inputRef}
+            value={draft}
+          />
+          <CardButton
+            data-voice-close=""
+            disabled={disabled}
+            onClick={() => editReason(false)}
+            tone="subtle"
+          >
+            {t(commonMessages.cancel)}
+          </CardButton>
+          <CardButton
+            data-voice-risk={denyRisk ?? "confirm"}
+            disabled={disabled || !reason}
+            loading={loading}
+            onClick={submitReason}
+            tone="primary"
+          >
+            {t(cardsMessages.denyWithReason)}
+          </CardButton>
+        </CardActions>
+      </>
     );
   }
 
@@ -192,77 +274,89 @@ export function DecisionActions({
   ) : undefined;
 
   return (
-    <CardActions label={groupLabel} leading={rememberControl}>
-      {reasonMode === "optional" ? (
-        <div className="card-deny">
-          <button
-            className={cn(
-              "card-deny-action min-w-0 rounded-l-full pl-3.5 pr-2.5 text-[13.5px] font-medium whitespace-nowrap",
-              subtleControl,
-            )}
+    <>
+      <ApprovalExpandGuardBar />
+      <CardActions label={groupLabel} leading={rememberControl}>
+        {reasonMode === "optional" ? (
+          <div className="card-deny">
+            <button
+              className={cn(
+                "card-deny-action min-w-0 rounded-l-full pl-3.5 pr-2.5 text-[13.5px] font-medium whitespace-nowrap",
+                subtleControl,
+              )}
+              data-voice-risk={denyRisk}
+              disabled={disabled}
+              onClick={() => onDeny()}
+              type="button"
+            >
+              {denyLabel}
+              <ApprovalShortcutKbd keys={["2"]} tone="secondary" />
+            </button>
+            <span aria-hidden="true" className="card-deny-sep" />
+            <button
+              aria-label={toggleLabel}
+              className={cn(
+                "card-deny-action group/tip relative inline-flex w-8 shrink-0 items-center justify-center rounded-r-full",
+                subtleControl,
+                reason ? "text-app-ink" : "text-app-muted",
+              )}
+              disabled={disabled}
+              onClick={() => editReason(true)}
+              ref={toggleRef}
+              type="button"
+            >
+              <Icon icon={PencilEdit01Icon} size={13} />
+              {reason ? (
+                <span
+                  aria-hidden="true"
+                  className="absolute top-1.5 right-1.5 size-1.5 rounded-full bg-app-ink"
+                />
+              ) : null}
+              <HoverTip>{toggleLabel}</HoverTip>
+            </button>
+          </div>
+        ) : (
+          <CardButton
+            tone="subtle"
             data-voice-risk={denyRisk}
             disabled={disabled}
-            onClick={() => onDeny()}
-            type="button"
-          >
-            {denyLabel}
-          </button>
-          <span aria-hidden="true" className="card-deny-sep" />
-          <button
-            aria-label={toggleLabel}
-            className={cn(
-              "card-deny-action group/tip relative inline-flex w-8 shrink-0 items-center justify-center rounded-r-full",
-              subtleControl,
-              reason ? "text-app-ink" : "text-app-muted",
-            )}
-            disabled={disabled}
-            onClick={() => editReason(true)}
+            onClick={() =>
+              reasonMode === "required" ? editReason(true) : onDeny()
+            }
             ref={toggleRef}
             type="button"
           >
-            <Icon icon={PencilEdit01Icon} size={13} />
-            {reason ? (
-              <span
-                aria-hidden="true"
-                className="absolute top-1.5 right-1.5 size-1.5 rounded-full bg-app-ink"
-              />
-            ) : null}
-            <HoverTip>{toggleLabel}</HoverTip>
-          </button>
-        </div>
-      ) : (
+            {denyLabel}
+            <ApprovalShortcutKbd keys={["2"]} tone="secondary" />
+          </CardButton>
+        )}
         <CardButton
-          tone="subtle"
-          data-voice-risk={denyRisk}
-          disabled={disabled}
-          onClick={() =>
-            reasonMode === "required" ? editReason(true) : onDeny()
+          className="min-w-0 max-w-full"
+          data-approval-cooldown={
+            approvalUx?.cooldownActive ? "active" : undefined
           }
-          ref={toggleRef}
-          type="button"
+          data-approval-expand-guard={
+            approvalUx?.requiresExpandBeforeApprove ? "active" : undefined
+          }
+          data-voice-risk={
+            remember && rememberChecked
+              ? (remember.voiceRisk ?? "never")
+              : approveRisk
+          }
+          disabled={approveDisabled}
+          loading={loading}
+          onClick={triggerPrimaryApprove}
+          title={approveGuardTitle}
+          tone="primary"
         >
-          {denyLabel}
+          {effectiveApproveLabel}
+          <ApprovalShortcutKbd
+            keys={["1", t(approvalUxMessages.keyboardShortcutEnter)]}
+            tone="primary"
+          />
         </CardButton>
-      )}
-      <CardButton
-        className="min-w-0 max-w-full"
-        data-voice-risk={
-          remember && rememberChecked
-            ? (remember.voiceRisk ?? "never")
-            : approveRisk
-        }
-        disabled={disabled}
-        loading={loading}
-        onClick={() =>
-          remember && rememberChecked ? remember.onApprove() : onApprove()
-        }
-        tone="primary"
-      >
-        {remember && rememberChecked
-          ? (remember.approveLabel ?? approveLabel)
-          : approveLabel}
-      </CardButton>
-    </CardActions>
+      </CardActions>
+    </>
   );
 }
 

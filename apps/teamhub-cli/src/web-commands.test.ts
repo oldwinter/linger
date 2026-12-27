@@ -147,6 +147,8 @@ describe("teamhub web search", () => {
         origin: "suggested",
         reason: "missing",
       },
+      next_action: "wait_for_approval",
+      retryable: false,
     });
   });
   it("names a rejected key and the used-up free searches", async () => {

@@ -19,6 +19,20 @@ import {
   useBrowserOffline,
 } from "./archived-inline-search-model";
 
+let archivedSearchDebounceMsForTest: number | null = null;
+
+export function setArchivedSearchDebounceMsForTest(ms: number | null) {
+  archivedSearchDebounceMsForTest = ms;
+}
+
+if (import.meta.env.MODE === "test") {
+  const key = Symbol.for("linger.test.resetRegistry");
+  const g = globalThis as Record<symbol, Set<() => void> | undefined>;
+  (g[key] ??= new Set()).add(() => {
+    archivedSearchDebounceMsForTest = null;
+  });
+}
+
 export interface ArchivedInlineSearchState {
   readonly backendError: boolean;
   readonly filteredRooms: readonly TeamHubRoomListItem[];
@@ -102,58 +116,64 @@ export function useArchivedInlineSearch({
     }
 
     const controller = new AbortController();
-    const timer = window.setTimeout(() => {
-      if (controller.signal.aborted || seq !== requestSeqRef.current) return;
-      setBackendState({
-        query: trimmedQuery,
-        snippets: EMPTY_SNIPPETS,
-        status: "searching",
-        tenantId,
-      });
-      void teamHubData(
-        client.api.GET("/v0/tenants/{tenantId}/messages/search", {
-          params: {
-            path: { tenantId },
-            query: {
-              limit: ARCHIVED_INLINE_SEARCH_BACKEND_LIMIT,
-              q: trimmedQuery,
-            },
-          },
-          signal: controller.signal,
-        }),
-      )
-        .then((response) => {
-          if (controller.signal.aborted || seq !== requestSeqRef.current) {
-            return;
-          }
-          const intersected = intersectArchivedMessageHits(
-            response?.items,
-            archivedRoomIdsRef.current,
-            trimmedQuery,
-          );
-          setBackendState({
-            query: trimmedQuery,
-            snippets: intersected,
-            status: "done",
-            tenantId,
-          });
-        })
-        .catch((error: unknown) => {
-          if (
-            controller.signal.aborted ||
-            seq !== requestSeqRef.current ||
-            isAbortError(error)
-          ) {
-            return;
-          }
-          setBackendState({
-            query: trimmedQuery,
-            snippets: EMPTY_SNIPPETS,
-            status: "error",
-            tenantId,
-          });
+    const timer = window.setTimeout(
+      () => {
+        if (controller.signal.aborted || seq !== requestSeqRef.current) return;
+        setBackendState({
+          query: trimmedQuery,
+          snippets: EMPTY_SNIPPETS,
+          status: "searching",
+          tenantId,
         });
-    }, ARCHIVED_INLINE_SEARCH_DEBOUNCE_MS);
+        void teamHubData(
+          client.api.GET("/v0/tenants/{tenantId}/messages/search", {
+            params: {
+              path: { tenantId },
+              query: {
+                limit: ARCHIVED_INLINE_SEARCH_BACKEND_LIMIT,
+                q: trimmedQuery,
+              },
+            },
+            signal: controller.signal,
+          }),
+        )
+          .then((response) => {
+            if (controller.signal.aborted || seq !== requestSeqRef.current) {
+              return;
+            }
+            const intersected = intersectArchivedMessageHits(
+              response?.items,
+              archivedRoomIdsRef.current,
+              trimmedQuery,
+            );
+            setBackendState({
+              query: trimmedQuery,
+              snippets: intersected,
+              status: "done",
+              tenantId,
+            });
+          })
+          .catch((error: unknown) => {
+            if (
+              controller.signal.aborted ||
+              seq !== requestSeqRef.current ||
+              isAbortError(error)
+            ) {
+              return;
+            }
+            setBackendState({
+              query: trimmedQuery,
+              snippets: EMPTY_SNIPPETS,
+              status: "error",
+              tenantId,
+            });
+          });
+      },
+      import.meta.env.MODE === "test" &&
+        archivedSearchDebounceMsForTest !== null
+        ? archivedSearchDebounceMsForTest
+        : ARCHIVED_INLINE_SEARCH_DEBOUNCE_MS,
+    );
 
     return () => {
       window.clearTimeout(timer);

@@ -35,6 +35,7 @@ func fakeOMLXUnloadPosts(t *testing.T, backend *OMLXBackend) int {
 // P1-1: held 202 polling races tuning cfg replacement — helpers read cfg
 // only under b.mu (zero data races under -race).
 func TestR8Held202TuningRace(t *testing.T) {
+	t.Parallel()
 	backend := startFakeManagedOMLXBackendEnv(t, map[string]string{"LINGER_FAKE_OMLX_HOLD_LOAD": "2"})
 	clock := newTestClock(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC))
 	timers := newFakeCrashTimerFactory()
@@ -81,6 +82,7 @@ func TestR8Held202TuningRace(t *testing.T) {
 // P1-2: fast Stop()+Start() between polls returns typed cancellation,
 // never false success or retryable LOAD_TIMEOUT.
 func TestR8StopStartBetweenPollsTypedCancellation(t *testing.T) {
+	t.Parallel()
 	backend := startFakeManagedOMLXBackendEnv(t, map[string]string{"LINGER_FAKE_OMLX_HOLD_LOAD": "2"})
 	snap, _, err := backend.Snapshot(context.Background(), time.Now())
 	if err != nil || len(snap.Models) != 1 {
@@ -128,13 +130,14 @@ func TestR8StopStartBetweenPollsTypedCancellation(t *testing.T) {
 // reload during a corrective 202 drain never POSTs an unload to the
 // replacement process.
 func TestR8CorrectiveDrainGenerationBound(t *testing.T) {
+	t.Parallel()
 	backend := startFakeManagedOMLXBackendEnv(t, map[string]string{"LINGER_FAKE_OMLX_HOLD_LOAD": "2"})
 	clock := newTestClock(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC))
 	timers := newFakeCrashTimerFactory()
 	record := &recorder{}
 	lib := New(Options{
 		Backends:          []LocalModelBackend{backend},
-		ActionTimeout:     1050 * time.Millisecond,
+		ActionTimeout:     450 * time.Millisecond,
 		JobDirectory:      filepath.Join(t.TempDir(), "jobs"),
 		Publish:           record.publish,
 		RuntimeChanged:    record.runtimeChanged,
@@ -165,7 +168,7 @@ func TestR8CorrectiveDrainGenerationBound(t *testing.T) {
 	})
 
 	// Short-deadline unload: busy while the queued op is unresolved.
-	refusal, answered := lib.Act(context.Background(), Action{Name: ActionUnload, Model: modelID}, time.Now().Add(550*time.Millisecond))
+	refusal, answered := lib.Act(context.Background(), Action{Name: ActionUnload, Model: modelID}, time.Now().Add(500*time.Millisecond))
 	if !answered || refusal == nil || refusal.Code != CodeModelBusy {
 		t.Fatalf("unload = (%+v, %v), want answered MODEL_BUSY", refusal, answered)
 	}
@@ -196,7 +199,7 @@ func TestR8CorrectiveDrainGenerationBound(t *testing.T) {
 	}
 	// Corrective cleanup for the ORIGINAL generation must terminate
 	// without POSTing an unload to the replacement process.
-	time.Sleep(600 * time.Millisecond)
+	time.Sleep(200 * time.Millisecond)
 	if posts := fakeOMLXUnloadPosts(t, backend); posts != 0 {
 		t.Fatalf("corrective unload POSTed against replacement process: unload_posts=%d", posts)
 	}

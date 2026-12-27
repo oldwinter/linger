@@ -2289,7 +2289,7 @@ WITH latest_wake AS (
     LIMIT 1
 ),
 latest_message AS (
-    SELECT m.id, m.created_at, m.mentioned_actor_ids
+    SELECT m.id, m.room_id, m.created_at, m.mentioned_actor_ids
     FROM messages m
     WHERE (
         m.room_id=$1::text
@@ -2344,7 +2344,53 @@ SELECT
             )
         )
         FROM latest_message lm
-    ), false)::boolean AS latest_message_terminal
+    ), false)::boolean AS latest_message_terminal,
+    coalesce((
+        SELECT EXISTS (
+            SELECT 1
+            FROM decisions d
+            JOIN messages dm ON dm.id=d.message_id
+            WHERE d.room_id=lm.room_id
+              AND d.status='pending'
+              AND (d.expires_at IS NULL OR d.expires_at>clock_timestamp())
+              AND d.created_at>=lm.created_at
+              AND (
+                  d.requested_by_actor_id=ANY(lm.mentioned_actor_ids)
+                  OR cardinality(lm.mentioned_actor_ids)=0
+              )
+              AND (
+                  dm.local_run_id IS NULL
+                  OR EXISTS (
+                      SELECT 1
+                      FROM agent_runtime_inputs input
+                      JOIN agent_local_run_inputs relation
+                        ON relation.context_key=input.context_key
+                       AND relation.input_id=input.input_id
+                      WHERE input.source_kind='inbox'
+                        AND input.source_message_id=lm.id
+                        AND relation.run_id=dm.local_run_id
+                  )
+                  OR EXISTS (
+                      SELECT 1
+                      FROM agent_execution_contexts ctx
+                      JOIN agent_runtime_inputs input
+                        ON input.context_key=ctx.context_key
+                      JOIN agent_local_run_inputs relation
+                        ON relation.context_key=input.context_key
+                       AND relation.input_id=input.input_id
+                      WHERE ctx.context_kind='meta'
+                        AND ctx.room_id=$1::text
+                        AND ctx.agent_actor_id=ANY(lm.mentioned_actor_ids)
+                        AND input.source_kind='inbox'
+                        AND input.created_at>=lm.created_at
+                        AND jsonb_typeof(input.payload->'invocationMessageIds')='array'
+                        AND (input.payload->'invocationMessageIds') ? lm.id
+                        AND relation.run_id=dm.local_run_id
+                  )
+              )
+        )
+        FROM latest_message lm
+    ), false)::boolean AS has_pending_human_decision
 `
 
 type GetRoutineLatestOccurrenceStateParams struct {
@@ -2356,6 +2402,7 @@ type GetRoutineLatestOccurrenceStateRow struct {
 	LatestUndeliveredWakeAt pgtype.Timestamptz `json:"latest_undelivered_wake_at"`
 	LatestMessageCreatedAt  pgtype.Timestamptz `json:"latest_message_created_at"`
 	LatestMessageTerminal   bool               `json:"latest_message_terminal"`
+	HasPendingHumanDecision bool               `json:"has_pending_human_decision"`
 }
 
 // Reports the Routine's newest undelivered quiet wake and newest trigger
@@ -2364,7 +2411,12 @@ type GetRoutineLatestOccurrenceStateRow struct {
 func (q *Queries) GetRoutineLatestOccurrenceState(ctx context.Context, arg GetRoutineLatestOccurrenceStateParams) (GetRoutineLatestOccurrenceStateRow, error) {
 	row := q.db.QueryRow(ctx, getRoutineLatestOccurrenceState, arg.RoomID, arg.RoutineID)
 	var i GetRoutineLatestOccurrenceStateRow
-	err := row.Scan(&i.LatestUndeliveredWakeAt, &i.LatestMessageCreatedAt, &i.LatestMessageTerminal)
+	err := row.Scan(
+		&i.LatestUndeliveredWakeAt,
+		&i.LatestMessageCreatedAt,
+		&i.LatestMessageTerminal,
+		&i.HasPendingHumanDecision,
+	)
 	return i, err
 }
 

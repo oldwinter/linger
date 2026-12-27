@@ -36,6 +36,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -63,6 +64,7 @@ import dev.oldwinter.lingerx.core.DocsTreeNavigator
 import dev.oldwinter.lingerx.core.DocsTreeView
 import dev.oldwinter.lingerx.core.LibraryDocDto
 import dev.oldwinter.lingerx.core.RoomListItemDto
+import dev.oldwinter.lingerx.ui.components.PullToRefreshThresholdHaptic
 import dev.oldwinter.lingerx.ui.components.TownBadge
 import dev.oldwinter.lingerx.ui.components.TownCompactIconButton
 import dev.oldwinter.lingerx.ui.components.TownConfirmSheet
@@ -347,9 +349,12 @@ fun LibraryDocsTab(
             }
 
             else -> {
+                val docsPullState = rememberPullToRefreshState()
+                PullToRefreshThresholdHaptic(docsPullState)
                 PullToRefreshBox(
                     isRefreshing = ui.loading,
                     onRefresh = { controller.loadTree(force = true) },
+                    state = docsPullState,
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth(),

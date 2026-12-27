@@ -5,12 +5,14 @@ import {
 } from "@hugeicons/core-free-icons";
 import LockIcon from "@hugeicons/core-free-icons/LockIcon";
 import Shield01Icon from "@hugeicons/core-free-icons/Shield01Icon";
-import { useLayoutEffect, useState, type RefObject } from "react";
+import { useEffect, useLayoutEffect, useState, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import { useNavigate } from "react-router";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import { useInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
+import { settingsDeclutterMessages as dm } from "@/i18n/settings-declutter-lingerx.messages";
 import { useT } from "@/i18n/use-translation";
 import { uxResilienceSecurityMessages as uxr } from "@/i18n/ux-resilience-security.messages";
 import { cn } from "@/lib/cn";
@@ -102,7 +104,34 @@ export default function AirgapPopover({
   const t = useT();
   const navigate = useNavigate();
   const airgap = useAirgap();
+  const interfaceMode = useInterfaceMode();
+  const isEveryday = Boolean(interfaceMode?.simple);
   const disableLockedByOrg = airgap.orgPolicyLocked && airgap.enabled;
+  const processEntries: readonly (readonly [
+    string,
+    AirgapEnforcementStatus,
+  ])[] = [
+    ...(airgap.enforcement.desktop
+      ? [[t(m.processDesktop), airgap.enforcement.desktop] as const]
+      : []),
+    ...(airgap.enforcement.daemon
+      ? [[t(m.processDaemon), airgap.enforcement.daemon] as const]
+      : []),
+    [t(m.processTeamHub), airgap.enforcement.teamhub] as const,
+    [t(m.processNodeServices), airgap.enforcement.nodeServices] as const,
+  ];
+  const degradedProcessCount = airgap.enabled
+    ? processEntries.filter(([, status]) => status !== "active").length
+    : 0;
+  const hasDegradedProcess = degradedProcessCount > 0;
+  const [detailsOpen, setDetailsOpen] = useState(hasDegradedProcess);
+
+  useEffect(() => {
+    if (hasDegradedProcess) {
+      setDetailsOpen(true);
+    }
+  }, [hasDegradedProcess]);
+
   const [coords, setCoords] = useState<PopoverCoords>(() =>
     computeAirgapPopoverCoords(anchorRef?.current ?? null),
   );
@@ -252,87 +281,104 @@ export default function AirgapPopover({
         </div>
       ) : null}
 
-      <div className="mt-3.5">
-        <p className="text-[11px] font-medium text-muted-foreground">
-          {t(m.enforcementHeading)}
-        </p>
-        <div className="mt-1.5 grid grid-cols-2 gap-1.5">
-          {(
-            [
-              ...(airgap.enforcement.desktop
-                ? [[t(m.processDesktop), airgap.enforcement.desktop] as const]
-                : []),
-              ...(airgap.enforcement.daemon
-                ? [[t(m.processDaemon), airgap.enforcement.daemon] as const]
-                : []),
-              [t(m.processTeamHub), airgap.enforcement.teamhub] as const,
-              [
-                t(m.processNodeServices),
-                airgap.enforcement.nodeServices,
-              ] as const,
-            ] as const
-          ).map(([name, status]) => (
-            <div
-              className="flex items-center justify-between gap-1.5 rounded-md border border-border/70 bg-background/60 px-2 py-1.5 text-[11px]"
-              key={name}
-            >
-              <span className="truncate text-foreground/90">{name}</span>
-              <span
-                className={cn(
-                  "inline-flex shrink-0 items-center gap-1 rounded-full border px-1.5 py-0.5 text-[10px] font-medium",
-                  statusToneClasses(status),
-                )}
-              >
-                {status === "active" ? (
-                  <Icon icon={Tick02Icon} size={10} />
-                ) : null}
-                {statusLabel(status)}
-              </span>
-            </div>
-          ))}
-        </div>
-      </div>
-
       {airgap.enabled ? (
         <p className="mt-3 rounded-lg bg-muted/40 px-2.5 py-2 text-[11px] leading-4 text-muted-foreground">
           {t(m.suspendedCompanionNotice)}
         </p>
       ) : null}
 
-      <div
-        className="mt-3.5 space-y-2 border-t border-border/70 pt-3 text-[11px] leading-4 text-muted-foreground"
-        data-testid="airgap-honest-boundary"
+      <details
+        className="mt-3 rounded-lg border border-border/70 bg-muted/20 px-3 py-2"
+        data-testid="airgap-tech-details"
+        onToggle={(event) => setDetailsOpen(event.currentTarget.open)}
+        open={detailsOpen}
       >
-        <p className="font-medium text-foreground">{t(m.boundaryHeading)}</p>
-        <div>
-          <span className="font-medium text-foreground/90">
-            {t(m.boundaryEnforcedLabel)}:
-          </span>{" "}
-          {t(m.boundaryEnforcedBody)}
-        </div>
-        <div>
-          <span className="font-medium text-foreground/90">
-            {t(m.boundaryOutsideLabel)}:
-          </span>{" "}
-          {t(m.boundaryOutsideBody)}
-        </div>
-      </div>
+        <summary className="cursor-pointer select-none text-xs font-medium text-muted-foreground transition-colors hover:text-foreground">
+          <span>{t(dm.airgapTechDetailsSummary)}</span>
+          {hasDegradedProcess ? (
+            <span
+              className={cn(
+                "ml-2 inline-flex shrink-0 items-center gap-1 rounded-full border px-1.5 py-0.5 text-[10px] font-medium",
+                WARNING_TONE_CLASSES,
+              )}
+              data-testid="airgap-degraded-badge"
+            >
+              <Icon icon={Alert02Icon} size={10} />
+              {t(dm.airgapDegradedProcessesBadge, {
+                count: degradedProcessCount,
+              })}
+            </span>
+          ) : null}
+        </summary>
 
-      <div className="mt-3 flex items-center justify-end border-t border-border/70 pt-2.5">
-        <button
-          className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-foreground transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-          onClick={() => {
-            onClose();
-            void navigate(
-              `/t/${encodeURIComponent(tenantId)}/settings/system?tab=network`,
-            );
-          }}
-          type="button"
+        <div className="mt-3">
+          <p className="text-[11px] font-medium text-muted-foreground">
+            {t(m.enforcementHeading)}
+          </p>
+          <div
+            className="mt-1.5 grid grid-cols-2 gap-1.5"
+            data-testid="airgap-enforcement-grid"
+          >
+            {processEntries.map(([name, status]) => (
+              <div
+                className="flex items-center justify-between gap-1.5 rounded-md border border-border/70 bg-background/60 px-2 py-1.5 text-[11px]"
+                key={name}
+              >
+                <span className="truncate text-foreground/90">{name}</span>
+                <span
+                  className={cn(
+                    "inline-flex shrink-0 items-center gap-1 rounded-full border px-1.5 py-0.5 text-[10px] font-medium",
+                    statusToneClasses(status),
+                  )}
+                >
+                  {status === "active" ? (
+                    <Icon icon={Tick02Icon} size={10} />
+                  ) : null}
+                  {statusLabel(status)}
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        <div
+          className="mt-3 space-y-2 border-t border-border/70 pt-2.5 text-[11px] leading-4 text-muted-foreground"
+          data-testid="airgap-honest-boundary"
         >
-          <span>{t(m.openNetworkActivity)}</span>
-          <Icon icon={ArrowRight01Icon} size={13} />
-        </button>
-      </div>
+          <p className="font-medium text-foreground">{t(m.boundaryHeading)}</p>
+          <div>
+            <span className="font-medium text-foreground/90">
+              {t(m.boundaryEnforcedLabel)}:
+            </span>{" "}
+            {t(m.boundaryEnforcedBody)}
+          </div>
+          <div>
+            <span className="font-medium text-foreground/90">
+              {t(m.boundaryOutsideLabel)}:
+            </span>{" "}
+            {t(m.boundaryOutsideBody)}
+          </div>
+        </div>
+      </details>
+
+      {!isEveryday ? (
+        <div className="mt-3 flex items-center justify-end border-t border-border/70 pt-2.5">
+          <button
+            className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-foreground transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            data-testid="airgap-open-network-activity"
+            onClick={() => {
+              onClose();
+              void navigate(
+                `/t/${encodeURIComponent(tenantId)}/settings/system?tab=network`,
+              );
+            }}
+            type="button"
+          >
+            <span>{t(m.openNetworkActivity)}</span>
+            <Icon icon={ArrowRight01Icon} size={13} />
+          </button>
+        </div>
+      ) : null}
     </div>
   );
 

@@ -6,6 +6,7 @@ import { Icon } from "@/components/ui/icon";
 import { useT } from "@/i18n/use-translation";
 
 import { wikiLivingMessages as m } from "./wiki-living.messages";
+import type { WikiRollbackNotice } from "./version-rollback-lingerx/wiki-rollback-undo-bar";
 
 const WikiAskDialog = lazy(() =>
   import("./wiki-living-actions-dialogs").then((module) => ({
@@ -22,6 +23,13 @@ const WikiEvolutionTimeline = lazy(() =>
     default: module.WikiEvolutionTimeline,
   })),
 );
+const WikiRollbackUndoBar = lazy(() =>
+  import("./version-rollback-lingerx/wiki-rollback-undo-bar").then(
+    (module) => ({
+      default: module.WikiRollbackUndoBar,
+    }),
+  ),
+);
 
 type ActiveLivingDialog = "ask" | "dispatch" | "timeline" | null;
 
@@ -31,6 +39,7 @@ type ActiveLivingDialog = "ask" | "dispatch" | "timeline" | null;
  * the page's retained version Evolution Timeline.
  */
 export function WikiLivingActions({
+  canRestore = false,
   documentId,
   pageKey,
   tenantId,
@@ -39,6 +48,7 @@ export function WikiLivingActions({
   timelineOpenExternal,
   onTimelineOpenExternalChange,
 }: {
+  canRestore?: boolean;
   documentId: string;
   pageKey?: string;
   tenantId: string;
@@ -50,6 +60,8 @@ export function WikiLivingActions({
 }) {
   const t = useT();
   const [activeDialog, setActiveDialog] = useState<ActiveLivingDialog>(null);
+  const [rollbackNotice, setRollbackNotice] =
+    useState<WikiRollbackNotice | null>(null);
 
   const isTimelineOpen =
     activeDialog === "timeline" || timelineOpenExternal === true;
@@ -116,10 +128,27 @@ export function WikiLivingActions({
         ) : null}
         {isTimelineOpen ? (
           <WikiEvolutionTimeline
+            canRestore={canRestore}
             documentId={documentId}
             onClose={closeDialog}
+            onRollbackSettled={(outcome) => {
+              closeDialog();
+              setRollbackNotice(
+                outcome.status === "already_current"
+                  ? { kind: "already_current" }
+                  : { kind: "restored", outcome },
+              );
+            }}
             tenantId={tenantId}
             title={title}
+          />
+        ) : null}
+        {rollbackNotice ? (
+          <WikiRollbackUndoBar
+            documentId={documentId}
+            notice={rollbackNotice}
+            onNoticeChange={setRollbackNotice}
+            tenantId={tenantId}
           />
         ) : null}
       </Suspense>

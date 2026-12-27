@@ -139,6 +139,7 @@ func TestCodexRequestKeepsItsStartAcrossItsOwnToolCall(t *testing.T) {
 // A Claude message streams one frame per content block, each repeating the
 // message's usage. It is one request: counted once, at its last frame.
 func TestClaudeModelResponses(t *testing.T) {
+	t.Parallel()
 	frames := []string{
 		`{"type":"system","subtype":"init","session_id":"87654321-4321-4321-8321-210987654321"}`,
 		`{"type":"assistant","message":{"id":"m1","model":"claude-x","content":[{"type":"thinking","thinking":"plan","text":"plan"}],"usage":{"input_tokens":10,"output_tokens":2,"cache_read_input_tokens":5}}}`,
@@ -186,6 +187,7 @@ func TestClaudeModelResponses(t *testing.T) {
 }
 
 func TestPiModelResponses(t *testing.T) {
+	t.Parallel()
 	h := piNewHarness(t, "requests", nil)
 	events, outcome := piCollect(t, h.start(t.Context(), "go", RunSpec{}))
 	if outcome.Status != statusCompleted {

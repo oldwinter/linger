@@ -15,11 +15,20 @@ import {
   RouterProvider,
   useOutletContext,
 } from "react-router";
-import { afterEach, describe, expect, it, type Mock, vi } from "vitest";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  type Mock,
+  vi,
+} from "vitest";
 
 import { markDesktopShell } from "@/app/desktop-shell";
 import type { RoomShellOutletContext } from "@/features/search/room-search-scope";
 import { SettingsLayout } from "@/features/settings/settings-page";
+import { createMediaQueryList } from "@/test/global-properties";
 import {
   acceptRoomCreation,
   acceptRoomMembers,
@@ -58,33 +67,22 @@ import {
   voiceSearchResults,
 } from "./chat/voice-mode/voice-ui-bridge";
 
-const mentionNotification = vi.hoisted(() => ({
-  lastProps: undefined as
-    | {
-        failedRoomIds?: readonly string[];
-        needsYouInbox?: unknown;
-        open: (roomId: string, messageId?: string) => void;
-        runningTasks?: readonly unknown[];
-        subsessionCompletionNotifications?: boolean;
-        subsessionOriginsByRoomId?: ReadonlyMap<string, string>;
-      }
-    | undefined,
-  open: undefined as ((roomId: string, messageId?: string) => void) | undefined,
-}));
+import {
+  setMentionNotificationOpenObserverForTest,
+  type MentionNotificationObservedProps,
+} from "./room-mention-notifications";
 
-vi.mock("./room-mention-notifications", () => ({
-  useRoomMentionNotifications: (props: {
-    failedRoomIds?: readonly string[];
-    needsYouInbox?: unknown;
-    open: (roomId: string, messageId?: string) => void;
-    runningTasks?: readonly unknown[];
-    subsessionCompletionNotifications?: boolean;
-    subsessionOriginsByRoomId?: ReadonlyMap<string, string>;
-  }) => {
-    mentionNotification.open = props.open;
+const mentionNotification = {
+  lastProps: undefined as MentionNotificationObservedProps | undefined,
+  open: undefined as ((roomId: string, messageId?: string) => void) | undefined,
+};
+
+beforeEach(() => {
+  setMentionNotificationOpenObserverForTest((open, props) => {
+    mentionNotification.open = open;
     mentionNotification.lastProps = props;
-  },
-}));
+  });
+});
 
 afterEach(() => {
   mentionNotification.open = undefined;
@@ -801,8 +799,13 @@ describe("Room shell Account menu", () => {
       within(menu).getByRole("menuitem", { name: "Switch to Engineering" }),
     ).toBeVisible();
     expect(
-      within(menu).getByRole("menuitem", { name: "Onboarding Guide" }),
+      within(menu).getByRole("menuitem", {
+        name: /Getting started checklist/,
+      }),
     ).toBeVisible();
+    expect(
+      within(menu).queryByRole("menuitem", { name: "Onboarding Guide" }),
+    ).toBeNull();
     const logout = within(menu).getByRole("menuitem", { name: "Log out" });
     // Step down through the menu (including relocated global items) to Log out.
     const menuItems = within(menu).getAllByRole("menuitem");
@@ -879,11 +882,9 @@ describe("Room shell Account menu", () => {
 });
 
 function mockMobileViewport() {
-  const matchMedia = window.matchMedia.bind(window);
-  vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
-    ...matchMedia(query),
-    matches: query === "(width < 48rem)",
-  }));
+  vi.spyOn(window, "matchMedia").mockImplementation((query) =>
+    createMediaQueryList(query, query === "(width < 48rem)"),
+  );
 }
 
 describe("Room shell mention notifications", () => {

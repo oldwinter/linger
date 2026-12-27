@@ -178,11 +178,12 @@ func TestAntigravityAccountInspectorFallsBackToNativeSingleWhenOrcaUnavailable(t
 
 func TestDefaultResolveOrcaExecutableSkipsBareOrcaOnLinux(t *testing.T) {
 	binDir := t.TempDir()
+	t.Setenv("PATH", binDir)
 	bareOrca := filepath.Join(binDir, "orca")
 	if err := os.WriteFile(bareOrca, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	env := map[string]string{"PATH": binDir}
+	env := map[string]string{"PATH": binDir, "HOME": t.TempDir()}
 	if got := defaultResolveOrcaExecutable("linux", env); got != "" {
 		t.Fatalf("linux resolved bare orca %q; must only look up orca-ide", got)
 	}
@@ -234,6 +235,63 @@ func TestParseOrcaAccountListSnapshotFallsBackToSelectedAccountWhenActiveUnread(
 	}
 	if len(snap.Accounts[1].QuotaBuckets) != 1 || snap.Accounts[1].QuotaBuckets[0].UsedPercent != 23 {
 		t.Fatalf("quota buckets = %+v", snap.Accounts[1].QuotaBuckets)
+	}
+}
+
+func TestFloorQuotaUsedPercentPreventsPrematureThresholdRounding(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		used float64
+		want int
+	}{
+		{used: 0, want: 0},
+		{used: (1 - 0.9) * 100, want: 10},  // IEEE-754 9.999999999999998 -> 10
+		{used: (1 - 0.74) * 100, want: 26}, // IEEE-754 26.000000000000004 -> 26
+		{used: 89.5, want: 89},
+		{used: 89.9, want: 89},
+		{used: 89.99, want: 89},
+		{used: (1 - 0.1) * 100, want: 90}, // exact 90.0 -> 90
+		{used: 90.0, want: 90},
+		{used: 99.9, want: 99},
+		{used: 100.0, want: 100},
+	}
+	for _, tc := range cases {
+		if got := floorQuotaUsedPercent(tc.used); got != tc.want {
+			t.Fatalf("floorQuotaUsedPercent(%v) = %d, want %d", tc.used, got, tc.want)
+		}
+	}
+
+	raw := []byte(`{
+		"ok": true,
+		"result": {
+			"antigravity": {
+				"accounts": [{"id": "acct-1", "displayName": "Owner", "active": true}],
+				"currentAccount": {"accountId": "acct-1", "identityKnown": true}
+			},
+			"rateLimits": {
+				"antigravityAccounts": [{
+					"accountId": "acct-1",
+					"active": true,
+					"rateLimits": {
+						"buckets": [
+							{"id": "gemini-5h", "usedPercent": 89.9, "windowMinutes": 300},
+							{"id": "3p-5h", "usedPercent": 90.0, "windowMinutes": 300}
+						]
+					}
+				}]
+			}
+		}
+	}`)
+	snap, ok := parseOrcaAccountListSnapshot(raw)
+	if !ok || len(snap.Accounts) != 1 || len(snap.Accounts[0].QuotaBuckets) != 2 {
+		t.Fatalf("unexpected snapshot: ok=%v snap=%+v", ok, snap)
+	}
+	if got := snap.Accounts[0].QuotaBuckets[0].UsedPercent; got != 89 {
+		t.Fatalf("89.9%% rounded to %d, want 89 (must not prematurely block >=90%%)", got)
+	}
+	if got := snap.Accounts[0].QuotaBuckets[1].UsedPercent; got != 90 {
+		t.Fatalf("90.0%% parsed as %d, want 90", got)
 	}
 }
 

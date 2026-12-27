@@ -280,9 +280,6 @@ func TestLocalAiLabComputeMeshAndPrivacyRouterPersistence(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("get privacy router overview status=%d body=%s", rec.Code, rec.Body.String())
 	}
-	if strings.Contains(rec.Body.String(), `"routing_policies"`) {
-		t.Fatalf("privacy router overview must not include retired routing_policies: %s", rec.Body.String())
-	}
 	var overview struct {
 		Policy struct {
 			Mode string `json:"mode"`

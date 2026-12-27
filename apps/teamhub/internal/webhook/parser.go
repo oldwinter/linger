@@ -762,6 +762,12 @@ func int64At(doc map[string]any, path string) int64 {
 	if !ok || val == nil {
 		return 0
 	}
+	if n, ok := asExactInt64(val); ok {
+		if n >= 1 {
+			return n
+		}
+		return 0
+	}
 	if f, ok := asFloat(val); ok && math.Trunc(f) == f && f >= 1 && f <= maxSafeJSONInt {
 		return int64(f)
 	}

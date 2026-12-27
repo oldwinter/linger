@@ -35,9 +35,12 @@ const WIKI_BINDING_KINDS: ReadonlySet<string> = new Set([
 function isRoomShareable(document: TeamHubDocument) {
   const from = Array.isArray(document.from) ? document.from : [];
   return (
-    document.capabilities.manage ||
+    Boolean(document.capabilities?.manage) ||
     from.length === 0 ||
-    from.some((binding) => !WIKI_BINDING_KINDS.has(binding.binding_kind))
+    from.some(
+      (binding) =>
+        Boolean(binding) && !WIKI_BINDING_KINDS.has(binding.binding_kind),
+    )
   );
 }
 const COMPOSER_DOCUMENT_SEARCH_DEBOUNCE_MS = 180;
@@ -89,7 +92,9 @@ export function useComposerDocumentOptions({
   >({
     enabled: documentQuery !== null,
     getNextPageParam: (lastPage) =>
-      lastPage.page.has_more ? lastPage.page.next_cursor : undefined,
+      lastPage?.page?.has_more
+        ? (lastPage.page.next_cursor ?? undefined)
+        : undefined,
     initialPageParam: undefined as string | undefined,
     queryFn: ({ pageParam }) =>
       teamHubData(
@@ -177,11 +182,20 @@ export function useComposerDocumentOptions({
 
   const documents = useMemo(() => {
     const catalog = new Map<string, TeamHubDocument>();
-    for (const document of [
-      ...(shareableDocuments.data?.pages.flatMap((page) => page.items) ?? []),
-      ...(searchedDocuments.data?.items ?? []),
-    ]) {
-      if (document.tenant_id === tenantId && isRoomShareable(document)) {
+    const shareableItems =
+      shareableDocuments.data?.pages.flatMap((page) =>
+        Array.isArray(page?.items) ? page.items : [],
+      ) ?? [];
+    const searchedItems = Array.isArray(searchedDocuments.data?.items)
+      ? searchedDocuments.data.items
+      : [];
+    for (const document of [...shareableItems, ...searchedItems]) {
+      if (
+        document &&
+        typeof document === "object" &&
+        document.tenant_id === tenantId &&
+        isRoomShareable(document)
+      ) {
         catalog.set(document.id, document);
       }
     }
@@ -191,7 +205,11 @@ export function useComposerDocumentOptions({
       if (document && !error) catalog.set(document.id, document);
     }
     // Room Documents win: they already carry the Room Binding the Composer needs.
-    for (const document of roomDocuments) catalog.set(document.id, document);
+    for (const document of Array.isArray(roomDocuments) ? roomDocuments : []) {
+      if (document && typeof document === "object") {
+        catalog.set(document.id, document);
+      }
+    }
     return [...catalog.values()];
   }, [
     draftDocuments,

@@ -1,15 +1,16 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  browseMeetings,
-  meetingDisplayPath,
-  MeetingRegenerateNotFoundError,
-  MeetingSummaryRegenerateUnavailableError,
-  readStagedMeetingSummary,
-  regenerateMeetingSummary,
-} from "../../src/memory/meeting-browser.js";
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import type {
   MeetingRow,
   MeetingSummaryActivityRow,
@@ -24,20 +25,45 @@ import {
   writeSessionlyCheckpoint,
 } from "../../src/memory/sessionly-checkpoint.js";
 
-const mocks = vi.hoisted(() => ({
+const mocks = {
   query: vi.fn(),
   subjects: vi.fn(),
   wiki: vi.fn(),
-}));
-vi.mock("../../src/memory/collector.js", () => ({
-  loadWikiGraphSubjectsForActor: mocks.subjects,
-}));
-vi.mock("../../src/memory/database.js", () => ({
-  memoryDatabase: () => mocks.query,
-}));
-vi.mock("../../src/memory/wiki-index.js", () => ({
-  readIndexedWiki: mocks.wiki,
-}));
+};
+let browseMeetings: typeof import("../../src/memory/meeting-browser.js").browseMeetings;
+let meetingDisplayPath: typeof import("../../src/memory/meeting-browser.js").meetingDisplayPath;
+let MeetingRegenerateNotFoundError: typeof import("../../src/memory/meeting-browser.js").MeetingRegenerateNotFoundError;
+let MeetingSummaryRegenerateUnavailableError: typeof import("../../src/memory/meeting-browser.js").MeetingSummaryRegenerateUnavailableError;
+let readStagedMeetingSummary: typeof import("../../src/memory/meeting-browser.js").readStagedMeetingSummary;
+let regenerateMeetingSummary: typeof import("../../src/memory/meeting-browser.js").regenerateMeetingSummary;
+
+beforeAll(async () => {
+  vi.resetModules();
+  vi.doMock("../../src/memory/collector.js", () => ({
+    loadWikiGraphSubjectsForActor: mocks.subjects,
+  }));
+  vi.doMock("../../src/memory/database.js", () => ({
+    memoryDatabase: () => mocks.query,
+  }));
+  vi.doMock("../../src/memory/wiki-index.js", () => ({
+    readIndexedWiki: mocks.wiki,
+  }));
+  ({
+    browseMeetings,
+    meetingDisplayPath,
+    MeetingRegenerateNotFoundError,
+    MeetingSummaryRegenerateUnavailableError,
+    readStagedMeetingSummary,
+    regenerateMeetingSummary,
+  } = await import("../../src/memory/meeting-browser.js"));
+});
+
+afterAll(() => {
+  vi.doUnmock("../../src/memory/collector.js");
+  vi.doUnmock("../../src/memory/database.js");
+  vi.doUnmock("../../src/memory/wiki-index.js");
+  vi.resetModules();
+});
 let root: string;
 /** The indexed published Wiki: page path to Markdown. */
 let published: Map<string, string>;
@@ -912,5 +938,46 @@ sources:
     mockSql([]);
     await expect(call()).rejects.toThrow(MeetingRegenerateNotFoundError);
     expect(wakeTriggers).not.toHaveBeenCalled();
+  });
+
+  it("reports unavailable with can_regenerate=true when auto_summarize_meetings is false", async () => {
+    const row: MeetingRow = {
+      id: "capture_manual_only",
+      room_id: "room_manual_only",
+      started_at: new Date("2026-09-25T22:55:00Z"),
+      updated_at: new Date("2026-09-25T23:00:00Z"),
+      recording_document_id: "doc_rec_manual",
+      recording_version_id: "ver_rec_manual",
+      recording_filename: "recording.m4a",
+      transcript_document_id: "doc_tr_manual",
+      transcript_version_id: "ver_tr_manual",
+      transcript_sha256: "b".repeat(64),
+      transcript_created_at: new Date("2026-09-25T23:00:00Z"),
+      title: "Manual Only Sync",
+    };
+    mockSql([row]);
+    activityRows = [
+      {
+        capture_id: row.id,
+        trigger_attempts: null,
+        eligible_recording: true,
+        ready_for_trigger: true,
+        ready_at: new Date("2026-09-25T23:00:00Z"),
+        private_changed_at: null,
+        triggers_activated_at: new Date("2026-09-25T22:00:00Z"),
+        triggers_scanned_at: new Date("2026-09-25T23:05:00Z"),
+        auto_summarize_meetings: false,
+        manual_summary_requested_at: null,
+      },
+    ];
+
+    const page = await browseMeetings({
+      dataRoot: root,
+      tenantId: "tenant_a",
+      ownerActorId: "human_a",
+    });
+    expect(page.items).toHaveLength(1);
+    expect(page.items[0]?.meeting?.summary_status).toBe("unavailable");
+    expect(page.items[0]?.meeting?.can_regenerate).toBe(true);
   });
 });
