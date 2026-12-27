@@ -802,8 +802,25 @@ jobs:
             max_parallel=4
           fi
 
+          now_epoch_seconds() {
+            local now=""
+            if now="$(date +%s 2>/dev/null)" && [[ "$now" =~ ^[0-9]+$ ]]; then
+              printf '%s\n' "$now"
+            else
+              printf '%s\n' "$SECONDS"
+            fi
+          }
+
+          start_epoch="$(now_epoch_seconds)"
+
           remaining_budget_seconds() {
-            local rem=$((budget_seconds - SECONDS))
+            local now
+            now="$(now_epoch_seconds)"
+            local elapsed=$((now - start_epoch))
+            if [ "$elapsed" -lt 0 ]; then
+              elapsed=0
+            fi
+            local rem=$((budget_seconds - elapsed))
             if [ "$rem" -lt 0 ]; then
               rem=0
             fi
@@ -906,8 +923,11 @@ jobs:
               ids+=("$artifact_id")
             done <<< "$ids_output"
             if [ "${#ids[@]}" -gt 0 ]; then
-              local result_dir
-              result_dir="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/linger-prune-XXXXXX")"
+              local result_dir=""
+              if ! result_dir="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/linger-prune-XXXXXX")"; then
+                echo "::warning::Failed to create temporary result directory for run $target_run_id; skipping artifact cleanup for this run."
+                return 0
+              fi
               local batch_pids=()
               local total="${#ids[@]}"
               local idx=0
@@ -928,9 +948,9 @@ jobs:
                     delete_rc=0
                     timeout "${del_timeout}s" gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact_id" >/dev/null || delete_rc=$?
                     if [ "$delete_rc" -eq 0 ]; then
-                      printf 'ok %s\n' "$artifact_id" >"$result_dir/$idx.res"
+                      { printf 'ok %s\n' "$artifact_id" >"$result_dir/$idx.res"; } 2>/dev/null || true
                     else
-                      printf 'fail %s %s\n' "$artifact_id" "$delete_rc" >"$result_dir/$idx.res"
+                      { printf 'fail %s %s\n' "$artifact_id" "$delete_rc" >"$result_dir/$idx.res"; } 2>/dev/null || true
                     fi
                   ) &
                   batch_pids+=("$!")
@@ -965,7 +985,9 @@ jobs:
                   echo "::warning::Failed to delete staging artifact ${ids[$i]} from run $target_run_id (no status recorded)"
                 fi
               done
-              rm -rf "$result_dir"
+              if ! rm -rf "$result_dir"; then
+                echo "::warning::Failed to remove temporary result directory $result_dir after pruning run $target_run_id."
+              fi
               if [ "$skipped_budget" -gt 0 ]; then
                 echo "::warning::Staging artifact cleanup reached ${budget_seconds}s time budget during run $target_run_id; skipped $skipped_budget remaining artifact(s)."
               fi
@@ -1209,8 +1231,25 @@ jobs:
             max_parallel=4
           fi
 
+          now_epoch_seconds() {
+            local now=""
+            if now="$(date +%s 2>/dev/null)" && [[ "$now" =~ ^[0-9]+$ ]]; then
+              printf '%s\n' "$now"
+            else
+              printf '%s\n' "$SECONDS"
+            fi
+          }
+
+          start_epoch="$(now_epoch_seconds)"
+
           remaining_budget_seconds() {
-            local rem=$((budget_seconds - SECONDS))
+            local now
+            now="$(now_epoch_seconds)"
+            local elapsed=$((now - start_epoch))
+            if [ "$elapsed" -lt 0 ]; then
+              elapsed=0
+            fi
+            local rem=$((budget_seconds - elapsed))
             if [ "$rem" -lt 0 ]; then
               rem=0
             fi
@@ -1265,7 +1304,11 @@ jobs:
             ids+=("$artifact_id")
           done <<< "$ids_output"
           if [ "${#ids[@]}" -gt 0 ]; then
-            result_dir="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/linger-infer-prune-XXXXXX")"
+            result_dir=""
+            if ! result_dir="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/linger-infer-prune-XXXXXX")"; then
+              echo "::warning::Failed to create temporary result directory for run $RUN_ID; skipping android-infer-pack cleanup."
+              exit 0
+            fi
             batch_pids=()
             total="${#ids[@]}"
             idx=0
@@ -1285,9 +1328,9 @@ jobs:
                   delete_rc=0
                   timeout "${del_timeout}s" gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact_id" >/dev/null || delete_rc=$?
                   if [ "$delete_rc" -eq 0 ]; then
-                    printf 'ok %s\n' "$artifact_id" >"$result_dir/$idx.res"
+                    { printf 'ok %s\n' "$artifact_id" >"$result_dir/$idx.res"; } 2>/dev/null || true
                   else
-                    printf 'fail %s %s\n' "$artifact_id" "$delete_rc" >"$result_dir/$idx.res"
+                    { printf 'fail %s %s\n' "$artifact_id" "$delete_rc" >"$result_dir/$idx.res"; } 2>/dev/null || true
                   fi
                 ) &
                 batch_pids+=("$!")
@@ -1320,7 +1363,9 @@ jobs:
                 echo "::warning::Failed to delete staging artifact ${ids[$i]} from run $RUN_ID (no status recorded)"
               fi
             done
-            rm -rf "$result_dir"
+            if ! rm -rf "$result_dir"; then
+              echo "::warning::Failed to remove temporary result directory $result_dir after pruning run $RUN_ID."
+            fi
             if [ "$skipped_budget" -gt 0 ]; then
               echo "::warning::android-infer-pack cleanup reached ${budget_seconds}s time budget during run $RUN_ID; skipped $skipped_budget remaining artifact(s)."
             fi
