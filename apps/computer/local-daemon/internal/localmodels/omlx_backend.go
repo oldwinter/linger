@@ -67,6 +67,7 @@ const (
 	defaultOMLXProbeTimeout          = 5 * time.Second
 	defaultOMLXLoadTimeout           = 2 * time.Minute
 	defaultOMLXSettingsTimeout       = 2 * time.Second
+	defaultOMLXAbortTimeout          = 2 * time.Second
 	defaultOMLXUnloadPollInterval    = 150 * time.Millisecond
 	defaultOMLXUnloadDrainTimeout    = 8 * time.Second
 	defaultOMLXLoadPollInterval      = 250 * time.Millisecond
@@ -255,6 +256,7 @@ type OMLXConfig struct {
 	UnloadDrainTimeout      time.Duration
 	HTTPClient              *http.Client
 	Now                     func() time.Time
+	HostCPUBrandString      string
 	ExtraArgs               []string
 }
 
@@ -575,7 +577,10 @@ type OMLXBackend struct {
 	configModelTypes      map[string]string
 	pinnedModels          map[string]bool
 	attemptedPinModels    map[string]bool
+	attemptedA8Models     map[string]bool
 	tunedA8Models         map[string]bool
+	anePrefillModels      map[string]bool
+	hostBrandFn           func() string
 	lastDescriptor        OMLXRuntimeDescriptor
 	hasDescriptor         bool
 	embeddingModels       []OMLXEmbeddingModel
@@ -785,6 +790,10 @@ func NewOMLXBackend(cfg OMLXConfig) (*OMLXBackend, error) {
 	if nowFunc == nil {
 		nowFunc = time.Now
 	}
+	hostBrandFn := detectHostCPUBrandString
+	if trimmedBrand := strings.TrimSpace(cfg.HostCPUBrandString); trimmedBrand != "" {
+		hostBrandFn = func() string { return trimmedBrand }
+	}
 	telemetryClient, err := NewOMLXTelemetryClient(OMLXTelemetryOptions{
 		BaseURL:      baseURL,
 		APIKey:       apiKey,
@@ -804,12 +813,15 @@ func NewOMLXBackend(cfg OMLXConfig) (*OMLXBackend, error) {
 		loadClient:            loadClient,
 		telemetry:             telemetryClient,
 		now:                   nowFunc,
+		hostBrandFn:           hostBrandFn,
 		servedModels:          make(map[string]string),
 		shutdownCh:            make(chan struct{}),
 		configModelTypes:      make(map[string]string),
 		pinnedModels:          make(map[string]bool),
 		attemptedPinModels:    make(map[string]bool),
+		attemptedA8Models:     make(map[string]bool),
 		tunedA8Models:         make(map[string]bool),
+		anePrefillModels:      make(map[string]bool),
 		globalBaselineGuard:   cfg.EffectiveMemoryGuard(),
 		modelContextMeta:      make(map[string]omlxModelContextMeta),
 		modelContextPresets:   make(map[string]uint64),
@@ -2569,11 +2581,14 @@ func (b *OMLXBackend) LoadModel(ctx context.Context, modelID string) error {
 	if cfgModelType == "" {
 		cfgModelType = b.configModelTypes[strings.TrimSpace(modelID)]
 	}
-	alreadyTuned := b.tunedA8Models[served]
+	alreadyAttemptedA8 := b.attemptedA8Models[served]
 	b.mu.Unlock()
-	if !alreadyTuned && runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" && IsQwen35Model(served, cfgModelType) {
+	if !alreadyAttemptedA8 && runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" && IsOMLXA8PrefillEligibleModel(served, cfgModelType) {
 		b.mu.Lock()
-		b.tunedA8Models[served] = true
+		if b.attemptedA8Models == nil {
+			b.attemptedA8Models = make(map[string]bool)
+		}
+		b.attemptedA8Models[served] = true
 		b.mu.Unlock()
 		tuneCtx, cancel := context.WithTimeout(ctx, defaultOMLXSettingsTimeout)
 		_ = b.EnsureQwen35A8Prefill(tuneCtx, served, cfgModelType)
@@ -3146,7 +3161,68 @@ func (b *OMLXBackend) ConfigureModelSettings(ctx context.Context, modelID string
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return &omlxHTTPStatusError{op: "settings", statusCode: resp.StatusCode}
 	}
+	if aneEnabled, ok := patch["qwen35_ane_prefill_enabled"].(bool); ok {
+		trimmed := strings.TrimSpace(modelID)
+		b.mu.Lock()
+		if b.anePrefillModels == nil {
+			b.anePrefillModels = make(map[string]bool)
+		}
+		if trimmed != "" {
+			b.anePrefillModels[trimmed] = aneEnabled
+		}
+		b.anePrefillModels[served] = aneEnabled
+		b.mu.Unlock()
+	}
 	return nil
+}
+
+// FetchModelSettings reads oMLX's loopback GET /admin/api/models/{id}/settings
+// endpoint with bounded body reading so callers can inspect active toggles such
+// as qwen35_ane_prefill_enabled before mutating model settings.
+func (b *OMLXBackend) FetchModelSettings(ctx context.Context, modelID string) (map[string]any, error) {
+	if b == nil {
+		return nil, errors.New("omlx backend is nil")
+	}
+	served := b.resolveServedModelID(modelID)
+	if served == "" {
+		return nil, errors.New("omlx settings requires a model ID")
+	}
+	endpoint := b.baseURL + "/admin/api/models/" + url.PathEscape(served) + "/settings"
+	if validatedLoopbackURL(endpoint) == "" {
+		return nil, errors.New("refusing non-loopback omlx settings request")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, errors.New("build omlx settings request")
+	}
+	if b.apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+b.apiKey)
+	}
+	ApplyOMLXCacheStoreOffHeader(req.Header)
+	resp, err := doObserved(b.client, req, "probe", "metadata")
+	if err != nil {
+		return nil, errors.New("omlx settings request failed")
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxOMLXAdminResponseBytes+1))
+	if err != nil {
+		return nil, errors.New("failed reading omlx settings response")
+	}
+	if len(body) > maxOMLXAdminResponseBytes {
+		return nil, errors.New("omlx settings response exceeded size cap")
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, &omlxHTTPStatusError{op: "settings", statusCode: resp.StatusCode}
+	}
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil, errors.New("invalid omlx settings payload")
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(trimmed, &decoded); err != nil {
+		return nil, errors.New("invalid omlx settings payload")
+	}
+	return decoded, nil
 }
 
 // ConfigureModelIdleTTL pushes an engine-level ttl_seconds setting to oMLX's
@@ -3179,25 +3255,231 @@ func (b *OMLXBackend) PinLightweightAuxiliaryModel(ctx context.Context, modelID 
 }
 
 // EnsureQwen35A8Prefill enables oMLX's Apple Silicon INT8/A8 prefill path
-// ({"a8_prefill_enabled": true}) for Qwen3.5 models on darwin/arm64 hosts.
+// ({"a8_prefill_enabled": true}) for eligible model families (qwen3_5, qwen3_6,
+// qwen3_8, deepseek_v41, minimax_m3, muse_glimmer) on darwin/arm64 hosts ONLY
+// when:
+//  1. The host SoC is strictly Apple M5+ (never M1-M4) OR oMLX GET /api/status
+//     explicitly advertises native INT8/NAX support; AND
+//  2. qwen35_ane_prefill_enabled is NOT enabled (mutually exclusive).
+//
 // HTTP 401/403/404/422 are ignored gracefully so loading is never blocked.
+func (b *OMLXBackend) resolveHostCPUBrandString() string {
+	if b != nil && b.hostBrandFn != nil {
+		return b.hostBrandFn()
+	}
+	return detectHostCPUBrandString()
+}
+
 func (b *OMLXBackend) EnsureQwen35A8Prefill(ctx context.Context, modelID, configModelType string) error {
-	return b.ensureQwen35A8PrefillForPlatform(ctx, modelID, configModelType, runtime.GOOS, runtime.GOARCH)
+	return b.ensureA8PrefillForHost(ctx, modelID, configModelType, runtime.GOOS, runtime.GOARCH, b.resolveHostCPUBrandString())
 }
 
 func (b *OMLXBackend) ensureQwen35A8PrefillForPlatform(ctx context.Context, modelID, configModelType, goos, goarch string) error {
-	if goos != "darwin" || goarch != "arm64" || !IsQwen35Model(modelID, configModelType) {
-		return nil
-	}
-	err := b.ConfigureModelSettings(ctx, modelID, map[string]any{"a8_prefill_enabled": true})
-	if err != nil && isOMLXIgnorableSettingsStatus(err) {
-		return nil
-	}
-	return err
+	return b.ensureA8PrefillForHost(ctx, modelID, configModelType, goos, goarch, b.resolveHostCPUBrandString())
 }
 
-// MicroProbe runs a minimal 1-token chat completion with X-oMLX-Cache-Store: off
-// to verify the decode loop is genuinely making progress without polluting KV cache.
+func (b *OMLXBackend) ensureA8PrefillForHost(ctx context.Context, modelID, configModelType, goos, goarch, brandString string) error {
+	if b == nil || goos != "darwin" || goarch != "arm64" || !IsOMLXA8PrefillEligibleModel(modelID, configModelType) {
+		return nil
+	}
+	served := b.resolveServedModelID(modelID)
+	trimmed := strings.TrimSpace(modelID)
+	b.mu.Lock()
+	localANE := b.anePrefillModels[served] || (trimmed != "" && b.anePrefillModels[trimmed])
+	b.mu.Unlock()
+	if localANE {
+		return nil
+	}
+
+	isM5Plus := IsAppleSiliconM5OrNewer(brandString)
+	statusNAX := false
+	if b.telemetry != nil {
+		if statusSnap, statusErr := b.telemetry.FetchStatus(ctx); statusErr == nil {
+			if statusSnap.ANEPrefillEnabled != nil && *statusSnap.ANEPrefillEnabled {
+				return nil
+			}
+			if statusSnap.NativeINT8NAXSupported != nil && *statusSnap.NativeINT8NAXSupported {
+				statusNAX = true
+			}
+		}
+	}
+	if !isM5Plus && !statusNAX {
+		return nil
+	}
+
+	if settings, settingsErr := b.FetchModelSettings(ctx, served); settingsErr == nil {
+		if isOMLXSettingTrue(settings, "qwen35_ane_prefill_enabled") {
+			b.mu.Lock()
+			if b.anePrefillModels == nil {
+				b.anePrefillModels = make(map[string]bool)
+			}
+			if trimmed != "" {
+				b.anePrefillModels[trimmed] = true
+			}
+			if served != "" {
+				b.anePrefillModels[served] = true
+			}
+			b.mu.Unlock()
+			return nil
+		}
+	}
+
+	err := b.ConfigureModelSettings(ctx, modelID, map[string]any{"a8_prefill_enabled": true})
+	if err != nil {
+		if isOMLXIgnorableSettingsStatus(err) {
+			return nil
+		}
+		return err
+	}
+	b.mu.Lock()
+	if b.tunedA8Models == nil {
+		b.tunedA8Models = make(map[string]bool)
+	}
+	if trimmed != "" {
+		b.tunedA8Models[trimmed] = true
+	}
+	if served != "" {
+		b.tunedA8Models[served] = true
+	}
+	b.mu.Unlock()
+	return nil
+}
+
+func isOMLXSettingTrue(settings map[string]any, key string) bool {
+	if settings == nil {
+		return false
+	}
+	if v, ok := settings[key].(bool); ok {
+		return v
+	}
+	if nested, ok := settings["settings"].(map[string]any); ok {
+		if v, ok := nested[key].(bool); ok {
+			return v
+		}
+	}
+	return false
+}
+
+func isValidOMLXRequestID(requestID string) bool {
+	trimmed := strings.TrimSpace(requestID)
+	if trimmed == "" || len(trimmed) > 256 || trimmed == "." || trimmed == ".." || trimmed != requestID {
+		return false
+	}
+	if strings.Contains(trimmed, "..") {
+		return false
+	}
+	for i := 0; i < len(trimmed); i++ {
+		c := trimmed[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if !isAlphaNum && c != '.' && c != '_' && c != ':' && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidOMLXServedID(servedID string) bool {
+	trimmed := strings.TrimSpace(servedID)
+	if trimmed == "" || len(trimmed) > 256 || trimmed != servedID {
+		return false
+	}
+	for i := 0; i < len(trimmed); i++ {
+		c := trimmed[i]
+		if c <= 0x1f || c == 0x7f || c == '\\' || c == '?' || c == '#' {
+			return false
+		}
+	}
+	for _, seg := range strings.Split(trimmed, "/") {
+		if seg == ".." || seg == "." {
+			return false
+		}
+	}
+	return true
+}
+
+// AbortOMLXRequest cancels a single in-flight inference request on a loopback
+// oMLX v0.8.6+ server via POST /admin/api/models/{servedID}/requests/{requestID}/abort
+// without unloading the model or affecting concurrent requests.
+//
+// Security invariants:
+//   - Refuses any non-loopback baseURL before sending requests or credentials.
+//   - Rejects malformed or path-traversal servedID / requestID values.
+//   - Detaches from a cancelled parent context with a strict 2s timeout.
+//   - Degrades silently (debug log only, nil error) when older oMLX returns
+//     HTTP 400/401/403/404/405/501 or transport errors.
+func AbortOMLXRequest(ctx context.Context, client *http.Client, baseURL, apiKey, servedID, requestID string) error {
+	root := validatedLoopbackURL(baseURL)
+	if root == "" {
+		return errors.New("refusing non-loopback omlx abort request")
+	}
+	root = strings.TrimSuffix(root, "/v1")
+	served := strings.TrimSpace(servedID)
+	reqID := strings.TrimSpace(requestID)
+	if !isValidOMLXServedID(served) {
+		return errors.New("invalid omlx served model ID for abort")
+	}
+	if !isValidOMLXRequestID(reqID) {
+		return errors.New("invalid omlx request ID for abort")
+	}
+	endpoint := root + "/admin/api/models/" + url.PathEscape(served) + "/requests/" + url.PathEscape(reqID) + "/abort"
+	if validatedLoopbackURL(endpoint) == "" {
+		return errors.New("refusing non-loopback omlx abort request")
+	}
+	parent := ctx
+	if parent == nil {
+		parent = context.Background()
+	}
+	abortCtx, cancel := context.WithTimeout(context.WithoutCancel(parent), defaultOMLXAbortTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(abortCtx, http.MethodPost, endpoint, nil)
+	if err != nil {
+		return errors.New("build omlx abort request")
+	}
+	if key := strings.TrimSpace(apiKey); key != "" {
+		req.Header.Set("Authorization", "Bearer "+key)
+	}
+	ApplyOMLXCacheStoreOffHeader(req.Header)
+	httpClient := wrapDirectLoopbackHTTPClient(client, defaultOMLXAbortTimeout)
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		slog.Debug("local_models.omlx_request_abort_degraded", "reason", "transport_error")
+		return nil
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	_ = resp.Body.Close()
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		return nil
+	}
+	slog.Debug("local_models.omlx_request_abort_degraded", "status", resp.StatusCode)
+	return nil
+}
+
+// AbortRequest cancels a single in-flight inference request on this oMLX
+// backend without unloading the model or affecting concurrent requests.
+func (b *OMLXBackend) AbortRequest(ctx context.Context, modelID, requestID string) error {
+	if b == nil {
+		return errors.New("omlx backend is nil")
+	}
+	served := b.resolveServedModelID(modelID)
+	if served == "" {
+		served = strings.TrimSpace(modelID)
+	}
+	return AbortOMLXRequest(ctx, b.client, b.baseURL, b.apiKey, served, requestID)
+}
+
+// CanAdminAbort reports whether this backend is a manageable or authenticated
+// local oMLX server eligible for admin single-request abort calls.
+func (b *OMLXBackend) CanAdminAbort() bool {
+	if b == nil {
+		return false
+	}
+	return b.IsManaged() || strings.TrimSpace(b.apiKey) != ""
+}
+
+// MicroProbe runs a minimal 1-token chat completion with X-oMLX-Cache: off
+// (and X-oMLX-Cache-Store: off for older oMLX builds) to verify the decode
+// loop is genuinely making progress with cold-cache determinism and without
+// reading or polluting KV cache.
 func (b *OMLXBackend) MicroProbe(ctx context.Context, modelID string) error {
 	if b == nil {
 		return errors.New("omlx backend is nil")
@@ -3214,7 +3496,7 @@ func (b *OMLXBackend) MicroProbe(ctx context.Context, modelID string) error {
 			{"role": "user", "content": "."},
 		},
 	}
-	return b.postChatCompletion(ctx, payload, true)
+	return b.postChatCompletionWithCacheMode(ctx, payload, omlxChatCacheOff)
 }
 
 // WarmupPrefix sends a standard max_tokens=1 prefill request without strata_pin
@@ -3273,7 +3555,23 @@ func (b *OMLXBackend) WarmupPrefixForked(ctx context.Context, modelID, systemPro
 	return nil
 }
 
+type omlxChatCacheMode int
+
+const (
+	omlxChatCacheNormal omlxChatCacheMode = iota
+	omlxChatCacheStoreOff
+	omlxChatCacheOff
+)
+
 func (b *OMLXBackend) postChatCompletion(ctx context.Context, payload map[string]any, cacheStoreOff bool) error {
+	mode := omlxChatCacheNormal
+	if cacheStoreOff {
+		mode = omlxChatCacheStoreOff
+	}
+	return b.postChatCompletionWithCacheMode(ctx, payload, mode)
+}
+
+func (b *OMLXBackend) postChatCompletionWithCacheMode(ctx context.Context, payload map[string]any, mode omlxChatCacheMode) error {
 	endpoint := b.baseURL + "/v1/chat/completions"
 	if validatedLoopbackURL(endpoint) == "" {
 		return errors.New("refusing non-loopback omlx request")
@@ -3290,7 +3588,11 @@ func (b *OMLXBackend) postChatCompletion(ctx context.Context, payload map[string
 	if b.apiKey != "" {
 		req.Header.Set("Authorization", "Bearer "+b.apiKey)
 	}
-	if cacheStoreOff {
+	switch mode {
+	case omlxChatCacheStoreOff:
+		ApplyOMLXCacheStoreOffHeader(req.Header)
+	case omlxChatCacheOff:
+		ApplyOMLXCacheOffHeader(req.Header)
 		ApplyOMLXCacheStoreOffHeader(req.Header)
 	}
 	resp, err := doObserved(b.client, req, "model", "prompt")

@@ -365,6 +365,7 @@ func TestOMLXLoadableBackendUnload202And400AndModelSourceWithoutKit(t *testing.T
 		TotalMemoryBytes:   24 << 30,
 		UnloadPollInterval: 10 * time.Millisecond,
 		UnloadDrainTimeout: 120 * time.Millisecond,
+		HostCPUBrandString: "Apple M5 Max",
 	})
 	if err != nil {
 		t.Fatal(err)

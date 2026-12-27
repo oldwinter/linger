@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
+import { channel as diagnosticsChannel } from "node:diagnostics_channel";
 import { readFileSync, lstatSync } from "node:fs";
 import { isAbsolute, posix, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -53,6 +54,10 @@ delete process.env.LINGER_PI_STRATA_PIN;
 // extension load; cleared immediately so child processes never observe it.
 const omlxWarmupEnabled = process.env.LINGER_PI_OMLX_WARMUP === "1";
 delete process.env.LINGER_PI_OMLX_WARMUP;
+// Ephemeral/incognito oMLX full prefix-cache isolation flag consumed at
+// extension load; cleared immediately so child processes never observe it.
+const omlxCacheOffEnabled = process.env.LINGER_PI_OMLX_CACHE_OFF === "1";
+delete process.env.LINGER_PI_OMLX_CACHE_OFF;
 // Universal external MCP deferral: all context windows (local and cloud)
 // defer non-core external MCP servers behind tool_search by default to keep
 // token-0 tool declarations lean. Keep LINGER_PI_DEFER_EXTERNAL_MCP readable
@@ -1414,8 +1419,14 @@ export function parseStrataPinConfig(raw) {
   };
 }
 
+export const OMLX_CACHE_HEADER = "X-oMLX-Cache";
+export const OMLX_CACHE_OFF = "off";
 export const OMLX_CACHE_STORE_HEADER = "X-oMLX-Cache-Store";
 export const OMLX_CACHE_STORE_OFF = "off";
+export const OMLX_REQUEST_ID_HEADER = "x-omlx-request-id";
+export const OMLX_REQUEST_STATUS_KEY = "linger.omlx_request";
+
+const OMLX_REQUEST_ID_PATTERN = /^[A-Za-z0-9._:-]{1,256}$/u;
 
 const OMLX_DEFAULT_PORT = "8000";
 
@@ -1563,6 +1574,250 @@ export function registerOMLXPrefixWarmupHooks(pi) {
     }
     return next;
   });
+}
+
+/**
+ * Injects X-oMLX-Cache: off (and X-oMLX-Cache-Store: off for older oMLX) on
+ * incognito/ephemeral chats targeting local oMLX models so private sessions
+ * neither read nor write prefix cache blocks.
+ */
+export function registerOMLXCacheOffHooks(pi) {
+  if (typeof pi?.on !== "function") {
+    return false;
+  }
+  pi.on("before_provider_headers", (event, ctx) => {
+    if (!event?.headers || typeof event.headers !== "object") {
+      return undefined;
+    }
+    if (!isOMLXModel(ctx?.model)) {
+      return undefined;
+    }
+    event.headers[OMLX_CACHE_HEADER] = OMLX_CACHE_OFF;
+    event.headers[OMLX_CACHE_STORE_HEADER] = OMLX_CACHE_STORE_OFF;
+    return undefined;
+  });
+  return true;
+}
+
+function readRawResponseHeader(rawHeaders, targetLower) {
+  if (!rawHeaders) {
+    return "";
+  }
+  if (Array.isArray(rawHeaders)) {
+    for (let i = 0; i + 1 < rawHeaders.length; i += 2) {
+      const key = Buffer.isBuffer(rawHeaders[i])
+        ? rawHeaders[i].toString("latin1")
+        : String(rawHeaders[i] ?? "");
+      if (key.toLowerCase() === targetLower) {
+        const val = Buffer.isBuffer(rawHeaders[i + 1])
+          ? rawHeaders[i + 1].toString("utf8")
+          : String(rawHeaders[i + 1] ?? "");
+        return val.trim();
+      }
+    }
+    return "";
+  }
+  if (typeof rawHeaders.get === "function") {
+    return String(rawHeaders.get(targetLower) ?? "").trim();
+  }
+  if (typeof rawHeaders === "object") {
+    for (const [key, val] of Object.entries(rawHeaders)) {
+      if (key.toLowerCase() === targetLower && typeof val === "string") {
+        return val.trim();
+      }
+    }
+  }
+  return "";
+}
+
+function sanitizeOmlxRequestId(raw) {
+  if (typeof raw !== "string") {
+    return "";
+  }
+  const trimmed = raw.trim();
+  if (
+    !trimmed ||
+    trimmed === "." ||
+    trimmed === ".." ||
+    trimmed.includes("..") ||
+    !OMLX_REQUEST_ID_PATTERN.test(trimmed)
+  ) {
+    return "";
+  }
+  return trimmed;
+}
+
+/**
+ * Observes HTTP response headers for foreground loopback oMLX inference
+ * requests via Node undici diagnostics channels (and after_provider_response)
+ * to capture X-oMLX-Request-ID before prefill finishes and forward its
+ * lifecycle (started / first_token / ended) to the Local Computer Daemon.
+ */
+export function registerOMLXRequestTracking(pi) {
+  if (typeof pi?.on !== "function") {
+    return false;
+  }
+  const guard = getForegroundRequestGuard(pi);
+  const requests = new WeakMap();
+  const listeners = [];
+  let active;
+
+  const stopTracking = () => {
+    if (active?.requestId) {
+      try {
+        active.send(
+          OMLX_REQUEST_STATUS_KEY,
+          JSON.stringify({ state: "ended", requestId: active.requestId }),
+        );
+      } catch {
+        /* Best effort. */
+      }
+    }
+    active = undefined;
+    for (const remove of listeners.splice(0)) {
+      remove();
+    }
+  };
+
+  const listen = (name, handler) => {
+    const channel = diagnosticsChannel("undici:" + name);
+    const safe = (event) => {
+      try {
+        handler(event);
+      } catch {
+        /* Best effort. */
+      }
+    };
+    channel.subscribe(safe);
+    listeners.push(() => channel.unsubscribe(safe));
+  };
+
+  const emitStarted = (scope, rawRequestId) => {
+    if (!scope || scope !== active || scope.requestId) {
+      return;
+    }
+    const requestId = sanitizeOmlxRequestId(rawRequestId);
+    if (!requestId) {
+      return;
+    }
+    scope.requestId = requestId;
+    scope.send(
+      OMLX_REQUEST_STATUS_KEY,
+      JSON.stringify({
+        state: "started",
+        requestId,
+        model: scope.model,
+        baseUrl: scope.baseUrl,
+      }),
+    );
+  };
+
+  guard.onReset(stopTracking);
+  pi.on("session_shutdown", stopTracking);
+  pi.on("message_update", (event) => {
+    const updateType = event?.assistantMessageEvent?.type;
+    if (
+      active?.requestId &&
+      !active.firstTokenSent &&
+      (updateType === "text_start" ||
+        updateType === "text_delta" ||
+        updateType === "thinking_start" ||
+        updateType === "thinking_delta" ||
+        updateType === "toolcall_start" ||
+        updateType === "toolcall_delta")
+    ) {
+      active.firstTokenSent = true;
+      try {
+        active.send(
+          OMLX_REQUEST_STATUS_KEY,
+          JSON.stringify({
+            state: "first_token",
+            requestId: active.requestId,
+          }),
+        );
+      } catch {
+        /* Best effort. */
+      }
+    }
+    return undefined;
+  });
+  pi.on("after_provider_response", (event) => {
+    if (active && !active.requestId) {
+      emitStarted(
+        active,
+        readRawResponseHeader(event?.headers, OMLX_REQUEST_ID_HEADER),
+      );
+    }
+    return undefined;
+  });
+
+  guard.onForegroundRequest((_event, ctx) => {
+    stopTracking();
+    const model = ctx?.model;
+    const rawBase = model?.baseUrl ?? model?.baseURL;
+    if (
+      !isOMLXModel(model) ||
+      !isLoopbackHttpBaseUrl(rawBase) ||
+      typeof ctx?.ui?.setStatus !== "function"
+    ) {
+      return;
+    }
+    let parsed;
+    try {
+      parsed = new URL(rawBase.trim());
+    } catch {
+      return;
+    }
+    if (parsed.pathname.startsWith("/p/")) {
+      return;
+    }
+    const scope = {
+      origin: parsed.origin,
+      baseUrl: parsed.origin,
+      model: typeof model.id === "string" ? model.id.trim() : "",
+      send: ctx.ui.setStatus.bind(ctx.ui),
+      requestId: "",
+      firstTokenSent: false,
+    };
+    active = scope;
+    listen("client:sendHeaders", ({ request }) => {
+      if (
+        !active ||
+        active !== scope ||
+        request.origin !== scope.origin ||
+        request.method !== "POST"
+      ) {
+        return;
+      }
+      const path = String(request.path ?? "").split("?", 1)[0];
+      if (!/\/(chat\/completions|messages|responses)$/u.test(path)) {
+        return;
+      }
+      requests.set(request, scope);
+    });
+    listen("request:headers", ({ request, response }) => {
+      const target = requests.get(request);
+      if (!target || target !== active) {
+        return;
+      }
+      emitStarted(
+        target,
+        readRawResponseHeader(response?.headers, OMLX_REQUEST_ID_HEADER),
+      );
+    });
+    listen("request:trailers", ({ request }) => {
+      if (requests.get(request) === active) {
+        stopTracking();
+      }
+    });
+    listen("request:error", ({ request }) => {
+      if (requests.get(request) === active) {
+        stopTracking();
+      }
+    });
+  });
+
+  return true;
 }
 
 /**
@@ -2041,7 +2296,12 @@ export function registerPrefillProgressTelemetry(pi, options = {}) {
       return;
     }
     stripStrataProgressHeader(event.headers, ctx?.model?.headers);
-    if (enabled && isForeground && isEligiblePrefillProgressModel(ctx?.model)) {
+    if (
+      enabled &&
+      isForeground &&
+      isEligiblePrefillProgressModel(ctx?.model) &&
+      !isOMLXModel(ctx?.model)
+    ) {
       event.headers[STRATA_PROGRESS_HEADER] = "1";
     }
   });
@@ -4788,6 +5048,10 @@ export default async function managedExtension(
   } else if (omlxWarmupEnabled) {
     registerOMLXPrefixWarmupHooks(pi);
   } else {
+    registerOMLXRequestTracking(pi);
+    if (omlxCacheOffEnabled) {
+      registerOMLXCacheOffHooks(pi);
+    }
     registerIncompleteResponseGuard(pi);
     registerUiObservationMasking(pi, { hookOut: uiMaskHooks });
     registerThinkingBudgetGears(pi);

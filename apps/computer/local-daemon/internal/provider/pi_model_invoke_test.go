@@ -573,7 +573,7 @@ func TestIsOMLXPiModelAndCacheStoreOffExtension(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read extension: %v", err)
 	}
-	if !strings.Contains(string(raw), "X-oMLX-Cache-Store") || !strings.Contains(string(raw), `"off"`) {
+	if !strings.Contains(string(raw), "X-oMLX-Cache-Store") || !strings.Contains(string(raw), "X-oMLX-Cache") || !strings.Contains(string(raw), "LINGER_PI_OMLX_CACHE_OFF") || !strings.Contains(string(raw), `"off"`) {
 		t.Fatalf("unexpected oMLX cache-off extension contents:\n%s", raw)
 	}
 
@@ -585,8 +585,8 @@ func TestIsOMLXPiModelAndCacheStoreOffExtension(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read structured extension: %v", err)
 	}
-	if !strings.Contains(string(rawStructured), "LINGER_PI_OMLX_CACHE_STORE_OFF") || !strings.Contains(string(rawStructured), "X-oMLX-Cache-Store") {
-		t.Fatalf("structured output extension missing oMLX cache-store-off hook:\n%s", rawStructured)
+	if !strings.Contains(string(rawStructured), "LINGER_PI_OMLX_CACHE_STORE_OFF") || !strings.Contains(string(rawStructured), "LINGER_PI_OMLX_CACHE_OFF") || !strings.Contains(string(rawStructured), "X-oMLX-Cache-Store") || !strings.Contains(string(rawStructured), "X-oMLX-Cache") {
+		t.Fatalf("structured output extension missing oMLX cache hooks:\n%s", rawStructured)
 	}
 }
 
