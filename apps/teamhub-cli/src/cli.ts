@@ -54,6 +54,8 @@ interface CliDependencies {
   readonly stderr: (text: string) => void;
   readonly timing?: CliTiming;
   readonly lookupHost?: HostLookupFn;
+  readonly sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  readonly signal?: AbortSignal;
 }
 
 // These failures prove an external write was not dispatched. Provider
@@ -432,6 +434,13 @@ export async function runCli(
               : target?.type === "room"
                 ? { roomId: target.id }
                 : {}),
+            stdout: dependencies.stdout,
+            json,
+            ...(command.outputBudget
+              ? { outputBudget: command.outputBudget }
+              : {}),
+            ...(dependencies.sleep ? { sleep: dependencies.sleep } : {}),
+            ...(dependencies.signal ? { signal: dependencies.signal } : {}),
           });
         const endpoint = routes!.routesByToolName[toolName];
         if (!endpoint)
@@ -459,6 +468,7 @@ export async function runCli(
         if (!externalWrite || isConnectedAppRejection(error)) throw error;
         throw externalOutcomeUnknown(error, operationId!);
       }
+      if (selected!.streaming) return 0;
       return await emit(result);
     };
     return await dispatch(await normalize());

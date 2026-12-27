@@ -686,6 +686,60 @@ func (e AgentCliPendingConfirmationResponseStatus) Valid() bool {
 	}
 }
 
+// Defines values for AgentConfirmationExecutionStatus.
+const (
+	AgentConfirmationExecutionStatusExecuting AgentConfirmationExecutionStatus = "executing"
+	AgentConfirmationExecutionStatusFailed    AgentConfirmationExecutionStatus = "failed"
+	AgentConfirmationExecutionStatusPending   AgentConfirmationExecutionStatus = "pending"
+	AgentConfirmationExecutionStatusSucceeded AgentConfirmationExecutionStatus = "succeeded"
+	AgentConfirmationExecutionStatusUnknown   AgentConfirmationExecutionStatus = "unknown"
+)
+
+// Valid indicates whether the value is a known member of the AgentConfirmationExecutionStatus enum.
+func (e AgentConfirmationExecutionStatus) Valid() bool {
+	switch e {
+	case AgentConfirmationExecutionStatusExecuting:
+		return true
+	case AgentConfirmationExecutionStatusFailed:
+		return true
+	case AgentConfirmationExecutionStatusPending:
+		return true
+	case AgentConfirmationExecutionStatusSucceeded:
+		return true
+	case AgentConfirmationExecutionStatusUnknown:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentConfirmationStatus.
+const (
+	AgentConfirmationStatusApproved  AgentConfirmationStatus = "approved"
+	AgentConfirmationStatusCancelled AgentConfirmationStatus = "cancelled"
+	AgentConfirmationStatusExpired   AgentConfirmationStatus = "expired"
+	AgentConfirmationStatusPending   AgentConfirmationStatus = "pending"
+	AgentConfirmationStatusRejected  AgentConfirmationStatus = "rejected"
+)
+
+// Valid indicates whether the value is a known member of the AgentConfirmationStatus enum.
+func (e AgentConfirmationStatus) Valid() bool {
+	switch e {
+	case AgentConfirmationStatusApproved:
+		return true
+	case AgentConfirmationStatusCancelled:
+		return true
+	case AgentConfirmationStatusExpired:
+		return true
+	case AgentConfirmationStatusPending:
+		return true
+	case AgentConfirmationStatusRejected:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for AgentContextMemberAgentType.
 const (
 	Anotherme AgentContextMemberAgentType = "anotherme"
@@ -7782,6 +7836,39 @@ type AgentCliWorkItemUpdateRequest struct {
 
 	// WorkItemId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	WorkItemId Id `json:"work_item_id"`
+}
+
+// AgentConfirmationExecutionStatus Execution state of an approved confirmation card when an executor applies it.
+type AgentConfirmationExecutionStatus string
+
+// AgentConfirmationStatus Normalized lifecycle state of a Sponsor confirmation request.
+type AgentConfirmationStatus string
+
+// AgentConfirmationStatusResponse Sanitized confirmation status projection for a decision card owned by the authenticated Agent and Sponsor scope. Never includes raw secret arguments or host filesystem paths.
+type AgentConfirmationStatusResponse struct {
+	// Action Canonical action code or decision kind requested by the Agent.
+	Action string `json:"action"`
+
+	// CreatedAt RFC 3339 UTC timestamp when the confirmation card was created.
+	CreatedAt time.Time `json:"created_at"`
+
+	// DecidedAt RFC 3339 UTC timestamp when the Sponsor decided the confirmation card.
+	DecidedAt *time.Time `json:"decided_at,omitempty"`
+
+	// ExecutionStatus Execution state of an approved confirmation card when an executor applies it.
+	ExecutionStatus *AgentConfirmationExecutionStatus `json:"execution_status,omitempty"`
+
+	// ExpiresAt RFC 3339 UTC timestamp when the confirmation card expires.
+	ExpiresAt *time.Time `json:"expires_at,omitempty"`
+
+	// RequestId Confirmation decision identifier.
+	RequestId string `json:"request_id"`
+
+	// Status Normalized lifecycle state of a Sponsor confirmation request.
+	Status AgentConfirmationStatus `json:"status"`
+
+	// Summary Sanitized summary or outcome excerpt with secrets and host paths redacted.
+	Summary *string `json:"summary,omitempty"`
 }
 
 // AgentConnectedApp defines model for AgentConnectedApp.
@@ -15395,6 +15482,24 @@ type RequestAgentSecureFormJSONBody struct {
 
 // RequestAgentSecureForm200JSONResponseBodyStatus defines parameters for RequestAgentSecureForm.
 type RequestAgentSecureForm200JSONResponseBodyStatus string
+
+// StreamAgentEventsParams defines parameters for StreamAgentEvents.
+type StreamAgentEventsParams struct {
+	// RoomId Optional Room ID filter; caller membership is verified fail-closed before streaming.
+	RoomId *string `form:"room_id,omitempty" json:"room_id,omitempty"`
+
+	// Types Optional comma-separated allowlisted event types (message.created,run.updated,confirmation.updated,work_item.updated,room.updated).
+	Types *string `form:"types,omitempty" json:"types,omitempty"`
+
+	// TimeoutSeconds Maximum server stream duration in seconds (default 60, range 1..300).
+	TimeoutSeconds *int `form:"timeout_seconds,omitempty" json:"timeout_seconds,omitempty"`
+
+	// MaxEvents Maximum non-heartbeat events to emit before closing cleanly (default 100, range 1..500).
+	MaxEvents *int `form:"max_events,omitempty" json:"max_events,omitempty"`
+
+	// HeartbeatSeconds Heartbeat emission interval in seconds (default 15, range 1..60).
+	HeartbeatSeconds *int `form:"heartbeat_seconds,omitempty" json:"heartbeat_seconds,omitempty"`
+}
 
 // PublicListAgentCLIFilesParams defines parameters for PublicListAgentCLIFiles.
 type PublicListAgentCLIFilesParams struct {
