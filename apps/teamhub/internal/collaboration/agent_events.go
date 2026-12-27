@@ -21,6 +21,15 @@ type AgentRoomEventScope struct {
 	AlterEgoTaskID string
 }
 
+// AgentRoomEventBaseline captures the committed room_seq watermark, parent Room
+// relationship, and the caller's latest room.member.added sequence for one Room
+// actively authorized to an Agent.
+type AgentRoomEventBaseline struct {
+	Watermark     int64
+	MemberJoinSeq int64
+	ParentRoomID  string
+}
+
 // AgentStreamRoomEvent is one persisted Room Event row visible to an active
 // Agent member for projection onto GET /api/agent/v1/events/stream.
 type AgentStreamRoomEvent struct {
@@ -139,6 +148,95 @@ func agentRoomEventWatermark(ctx context.Context, q agentEventQuerier, tenantID,
 		return 0, err
 	}
 	return seq, nil
+}
+
+// AgentAuthorizedRoomEventWatermarks returns the committed room_seq baseline
+// for every live, non-deleted Room inside tenantID that agentActorID is
+// actively authorized to read (matching IsAgentAuthorizedEventRoom's membership
+// and /btw cabin visibility rules).
+func (s *Service) AgentAuthorizedRoomEventWatermarks(ctx context.Context, tenantID, agentActorID string) (map[string]AgentRoomEventBaseline, error) {
+	if s == nil || s.pool == nil {
+		return map[string]AgentRoomEventBaseline{}, nil
+	}
+	return agentAuthorizedRoomEventWatermarks(ctx, s.pool, tenantID, agentActorID)
+}
+
+func agentAuthorizedRoomEventWatermarks(ctx context.Context, q agentEventQuerier, tenantID, agentActorID string) (map[string]AgentRoomEventBaseline, error) {
+	tenantID = strings.TrimSpace(tenantID)
+	agentActorID = strings.TrimSpace(agentActorID)
+	if q == nil || tenantID == "" || agentActorID == "" {
+		return map[string]AgentRoomEventBaseline{}, nil
+	}
+	rows, err := q.Query(ctx, `WITH authorized_rooms AS (
+  SELECT r.id, r.tenant_id, coalesce(r.parent_room_id, '')::text AS parent_room_id
+    FROM active_room_members membership
+    JOIN rooms r
+      ON r.id = membership.room_id
+     AND r.tenant_id = membership.tenant_id
+   WHERE membership.tenant_id = $1
+     AND membership.actor_id = $2
+     AND r.deleted_at IS NULL
+     AND r.deletion_started_at IS NULL
+     AND (
+       r.parent_room_id IS NULL
+       OR NOT EXISTS (
+         SELECT 1
+           FROM rooms parent
+          WHERE parent.id = r.parent_room_id
+            AND parent.tenant_id = r.tenant_id
+            AND parent.deleted_at IS NULL
+       )
+     )
+  UNION
+  SELECT child.id, child.tenant_id, coalesce(child.parent_room_id, '')::text AS parent_room_id
+    FROM active_room_members membership
+    JOIN rooms parent
+      ON parent.id = membership.room_id
+     AND parent.tenant_id = membership.tenant_id
+    JOIN rooms child
+      ON child.parent_room_id = parent.id
+     AND child.tenant_id = parent.tenant_id
+   WHERE membership.tenant_id = $1
+     AND membership.actor_id = $2
+     AND parent.deleted_at IS NULL
+     AND parent.deletion_started_at IS NULL
+     AND child.deleted_at IS NULL
+     AND child.deletion_started_at IS NULL
+     AND child.side_chat_kind <> 'btw'
+)
+SELECT r.id,
+       r.parent_room_id,
+       coalesce((SELECT max(e.room_seq) FROM room_events e WHERE e.room_id = r.id AND e.tenant_id = r.tenant_id), 0)::bigint AS watermark,
+       coalesce((
+         SELECT max(e.room_seq)
+           FROM room_events e
+          WHERE e.room_id = r.id
+            AND e.tenant_id = r.tenant_id
+            AND e.event_type = 'room.member.added'
+            AND e.resource_id = $2
+       ), 0)::bigint AS member_join_seq
+  FROM authorized_rooms r
+ ORDER BY r.id`, tenantID, agentActorID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	baselines := make(map[string]AgentRoomEventBaseline)
+	for rows.Next() {
+		var (
+			roomID   string
+			baseline AgentRoomEventBaseline
+		)
+		if scanErr := rows.Scan(&roomID, &baseline.ParentRoomID, &baseline.Watermark, &baseline.MemberJoinSeq); scanErr != nil {
+			return nil, scanErr
+		}
+		baselines[roomID] = baseline
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return baselines, nil
 }
 
 // ReadAgentRoomEventsThrough reads committed Room Events strictly within

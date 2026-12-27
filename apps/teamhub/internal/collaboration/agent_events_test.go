@@ -85,11 +85,50 @@ func (r *fakeAgentEventRows) Scan(dest ...any) error {
 	return nil
 }
 
+type fakeAgentBaselineRow struct {
+	roomID        string
+	parentRoomID  string
+	watermark     int64
+	memberJoinSeq int64
+}
+
+type fakeAgentBaselineRows struct {
+	pgx.Rows
+	rows  []fakeAgentBaselineRow
+	index int
+	err   error
+}
+
+func (r *fakeAgentBaselineRows) Close()                                       {}
+func (r *fakeAgentBaselineRows) Err() error                                   { return r.err }
+func (r *fakeAgentBaselineRows) CommandTag() pgconn.CommandTag                { return pgconn.CommandTag{} }
+func (r *fakeAgentBaselineRows) FieldDescriptions() []pgconn.FieldDescription { return nil }
+func (r *fakeAgentBaselineRows) RawValues() [][]byte                          { return nil }
+func (r *fakeAgentBaselineRows) Conn() *pgx.Conn                              { return nil }
+func (r *fakeAgentBaselineRows) Values() ([]any, error)                       { return nil, nil }
+func (r *fakeAgentBaselineRows) Next() bool {
+	if r.index >= len(r.rows) {
+		return false
+	}
+	r.index++
+	return true
+}
+
+func (r *fakeAgentBaselineRows) Scan(dest ...any) error {
+	row := r.rows[r.index-1]
+	*(dest[0].(*string)) = row.roomID
+	*(dest[1].(*string)) = row.parentRoomID
+	*(dest[2].(*int64)) = row.watermark
+	*(dest[3].(*int64)) = row.memberJoinSeq
+	return nil
+}
+
 type fakeAgentEventQuerier struct {
-	lastSQL   string
-	lastArgs  []any
-	rowResult fakeAgentEventRow
-	rows      []AgentStreamRoomEvent
+	lastSQL      string
+	lastArgs     []any
+	rowResult    fakeAgentEventRow
+	rows         []AgentStreamRoomEvent
+	baselineRows []fakeAgentBaselineRow
 }
 
 func (q *fakeAgentEventQuerier) QueryRow(_ context.Context, sql string, args ...any) pgx.Row {
@@ -101,6 +140,9 @@ func (q *fakeAgentEventQuerier) QueryRow(_ context.Context, sql string, args ...
 func (q *fakeAgentEventQuerier) Query(_ context.Context, sql string, args ...any) (pgx.Rows, error) {
 	q.lastSQL = sql
 	q.lastArgs = args
+	if strings.Contains(sql, "WITH authorized_rooms AS") {
+		return &fakeAgentBaselineRows{rows: q.baselineRows}, nil
+	}
 	return &fakeAgentEventRows{rows: q.rows}, nil
 }
 
@@ -215,6 +257,42 @@ func TestAgentEventRoomAuthorizationAndReadGuards(t *testing.T) {
 	for _, forbiddenFragment := range []string{"request->'params'", "request->>'params'", "d.answer", "d.screenshot"} {
 		if strings.Contains(q.lastSQL, forbiddenFragment) {
 			t.Fatalf("read SQL must never select sensitive field %q:\n%s", forbiddenFragment, q.lastSQL)
+		}
+	}
+
+	// Authorized batch watermarks fail closed on empty inputs and scope by tenant,
+	// active membership, live rooms, and /btw exclusion.
+	qEmpty := &fakeAgentEventQuerier{}
+	emptyBaselines, err := agentAuthorizedRoomEventWatermarks(context.Background(), qEmpty, "", "actor_1")
+	if err != nil || len(emptyBaselines) != 0 || qEmpty.lastSQL != "" {
+		t.Fatalf("empty tenant watermarks should fail closed: baselines=%v err=%v sql=%q", emptyBaselines, err, qEmpty.lastSQL)
+	}
+
+	q.baselineRows = []fakeAgentBaselineRow{
+		{roomID: "room_1", parentRoomID: "", watermark: 10, memberJoinSeq: 2},
+		{roomID: "thread_1", parentRoomID: "room_1", watermark: 4, memberJoinSeq: 0},
+	}
+	baselines, err := agentAuthorizedRoomEventWatermarks(context.Background(), q, "tenant_1", "actor_1")
+	if err != nil {
+		t.Fatalf("agentAuthorizedRoomEventWatermarks error = %v", err)
+	}
+	if len(baselines) != 2 ||
+		baselines["room_1"] != (AgentRoomEventBaseline{Watermark: 10, MemberJoinSeq: 2}) ||
+		baselines["thread_1"] != (AgentRoomEventBaseline{Watermark: 4, ParentRoomID: "room_1"}) {
+		t.Fatalf("unexpected baselines: %+v", baselines)
+	}
+	for _, requiredClause := range []string{
+		"active_room_members membership",
+		"membership.tenant_id = $1",
+		"membership.actor_id = $2",
+		"r.deleted_at IS NULL",
+		"r.deletion_started_at IS NULL",
+		"child.side_chat_kind <> 'btw'",
+		"e.event_type = 'room.member.added'",
+		"e.resource_id = $2",
+	} {
+		if !strings.Contains(q.lastSQL, requiredClause) {
+			t.Fatalf("batch watermarks SQL missing %q:\n%s", requiredClause, q.lastSQL)
 		}
 	}
 }

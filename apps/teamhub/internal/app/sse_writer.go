@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -17,19 +18,24 @@ import (
 const (
 	defaultSSEWriteTimeout  = 10 * time.Second
 	sseShutdownFlushTimeout = 500 * time.Millisecond
+	sseTrailerFlushTimeout  = 50 * time.Millisecond
 )
 
 // sseWriter bounds every Server-Sent Events write and flush with a per-write
 // deadline and surfaces underlying net/http FlushError failures even through
 // gin and compression ResponseWriter wrappers.
 type sseWriter struct {
-	c            *gin.Context
-	controller   *http.ResponseController
-	streamsDone  context.Context
-	writeTimeout time.Duration
-	failed       bool
-	stopWatch    func() bool
-	watchDone    chan struct{}
+	c                 *gin.Context
+	controller        *http.ResponseController
+	streamsDone       context.Context
+	writeTimeout      time.Duration
+	mu                sync.Mutex
+	failed            bool
+	activeDeadline    time.Time
+	hasActiveDeadline bool
+	lastHardDeadline  time.Time
+	stopWatch         func() bool
+	watchDone         chan struct{}
 }
 
 func (a *App) sseWriteTimeout() time.Duration {
@@ -59,7 +65,24 @@ func (a *App) newSSEWriter(c *gin.Context) (*sseWriter, bool) {
 		w.watchDone = watchDone
 		w.stopWatch = context.AfterFunc(streamsDone, func() {
 			defer close(watchDone)
-			_ = w.controller.SetWriteDeadline(time.Now().Add(w.shutdownFlushTimeout()))
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			if w.failed {
+				return
+			}
+			shutdownDeadline := time.Now().Add(w.shutdownFlushTimeout())
+			if w.hasActiveDeadline && !w.activeDeadline.After(shutdownDeadline) {
+				// Never extend an in-flight write whose deadline (for example a
+				// caller's hard streamDeadline) is already tighter than shutdown.
+				return
+			}
+			if !w.lastHardDeadline.IsZero() && !w.lastHardDeadline.After(shutdownDeadline) {
+				// Never extend past a caller's hard streamDeadline between writes.
+				return
+			}
+			_ = w.controller.SetWriteDeadline(shutdownDeadline)
+			w.activeDeadline = shutdownDeadline
+			w.hasActiveDeadline = true
 		})
 	}
 	return w, true
@@ -71,7 +94,7 @@ func (w *sseWriter) shutdownFlushTimeout() time.Duration {
 
 // Close detaches the shutdown deadline watcher and sets a bounded write
 // deadline for net/http's final chunked trailer flush without unblocking a
-// timed-out socket.
+// timed-out socket or extending an active future hard deadline.
 func (w *sseWriter) Close() {
 	if w == nil {
 		return
@@ -79,11 +102,53 @@ func (w *sseWriter) Close() {
 	if w.stopWatch != nil && !w.stopWatch() {
 		<-w.watchDone
 	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.hasActiveDeadline = false
+	w.activeDeadline = time.Time{}
 	if w.failed {
 		_ = w.controller.SetWriteDeadline(time.Now())
 		return
 	}
-	_ = w.controller.SetWriteDeadline(time.Now().Add(w.shutdownFlushTimeout()))
+	now := time.Now()
+	trailerDeadline := now.Add(w.shutdownFlushTimeout())
+	if !w.lastHardDeadline.IsZero() {
+		if w.lastHardDeadline.After(now) {
+			if w.lastHardDeadline.Before(trailerDeadline) {
+				trailerDeadline = w.lastHardDeadline
+			}
+		} else {
+			// Every prior write succeeded on this healthy socket before the
+			// stream deadline elapsed; net/http still needs a short live window
+			// to emit the 5-byte chunked EOF trailer cleanly.
+			bounded := now.Add(min(w.shutdownFlushTimeout(), sseTrailerFlushTimeout))
+			if bounded.Before(trailerDeadline) {
+				trailerDeadline = bounded
+			}
+		}
+	}
+	_ = w.controller.SetWriteDeadline(trailerDeadline)
+}
+
+func (w *sseWriter) finishWrite() {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	w.hasActiveDeadline = false
+	w.activeDeadline = time.Time{}
+	w.mu.Unlock()
+}
+
+func (w *sseWriter) markFailed() {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	w.failed = true
+	w.hasActiveDeadline = false
+	w.activeDeadline = time.Time{}
+	w.mu.Unlock()
 }
 
 func (w *sseWriter) prepareWrite() bool {
@@ -91,7 +156,12 @@ func (w *sseWriter) prepareWrite() bool {
 }
 
 func (w *sseWriter) prepareWriteUntil(hardDeadline time.Time) bool {
-	if w == nil || w.failed {
+	if w == nil {
+		return false
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.failed {
 		return false
 	}
 	if w.c.Request.Context().Err() != nil {
@@ -105,6 +175,7 @@ func (w *sseWriter) prepareWriteUntil(hardDeadline time.Time) bool {
 	now := time.Now()
 	deadline := now.Add(w.writeTimeout)
 	if !hardDeadline.IsZero() {
+		w.lastHardDeadline = hardDeadline
 		if !hardDeadline.After(now) {
 			// Leave w.failed false when declining to start a write past the
 			// stream's normal deadline so Close can flush a clean HTTP EOF.
@@ -118,6 +189,8 @@ func (w *sseWriter) prepareWriteUntil(hardDeadline time.Time) bool {
 		w.failed = true
 		return false
 	}
+	w.activeDeadline = deadline
+	w.hasActiveDeadline = true
 	return true
 }
 
@@ -125,8 +198,9 @@ func (w *sseWriter) writeLineUntil(line []byte, hardDeadline time.Time) bool {
 	if !w.prepareWriteUntil(hardDeadline) {
 		return false
 	}
+	defer w.finishWrite()
 	if _, err := w.c.Writer.Write(line); err != nil {
-		w.failed = true
+		w.markFailed()
 		return false
 	}
 	return w.flushAfterWrite()
@@ -136,8 +210,9 @@ func (w *sseWriter) writeRaw(text string) bool {
 	if !w.prepareWrite() {
 		return false
 	}
+	defer w.finishWrite()
 	if _, err := io.WriteString(w.c.Writer, text); err != nil {
-		w.failed = true
+		w.markFailed()
 		return false
 	}
 	return w.flushAfterWrite()
@@ -146,19 +221,20 @@ func (w *sseWriter) writeRaw(text string) bool {
 func (w *sseWriter) writeEvent(event, id string, payload any) bool {
 	encoded, err := json.Marshal(payload)
 	if err != nil {
-		w.failed = true
+		w.markFailed()
 		return false
 	}
 	if !w.prepareWrite() {
 		return false
 	}
+	defer w.finishWrite()
 	if id != "" {
 		if _, err := fmt.Fprintf(w.c.Writer, "id: %s\nevent: %s\ndata: %s\n\n", id, event, encoded); err != nil {
-			w.failed = true
+			w.markFailed()
 			return false
 		}
 	} else if _, err := fmt.Fprintf(w.c.Writer, "event: %s\ndata: %s\n\n", event, encoded); err != nil {
-		w.failed = true
+		w.markFailed()
 		return false
 	}
 	return w.flushAfterWrite()
@@ -168,8 +244,9 @@ func (w *sseWriter) writeEventBuffered(event string, encoded []byte) bool {
 	if !w.prepareWrite() {
 		return false
 	}
+	defer w.finishWrite()
 	if _, err := fmt.Fprintf(w.c.Writer, "event: %s\ndata: %s\n\n", event, encoded); err != nil {
-		w.failed = true
+		w.markFailed()
 		return false
 	}
 	return true
@@ -179,16 +256,17 @@ func (w *sseWriter) flush() bool {
 	if !w.prepareWrite() {
 		return false
 	}
+	defer w.finishWrite()
 	return w.flushAfterWrite()
 }
 
 func (w *sseWriter) flushAfterWrite() bool {
 	if err := flushResponseWriter(w.c.Writer); err != nil {
-		w.failed = true
+		w.markFailed()
 		return false
 	}
 	if w.c.Request.Context().Err() != nil {
-		w.failed = true
+		w.markFailed()
 		return false
 	}
 	return true
