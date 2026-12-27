@@ -14,6 +14,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import uxA11yW1ZhCN from "@/i18n/locales/lingerx/ux-a11y-w1.zh-CN.json";
+import uxA11yW2ZhCN from "@/i18n/locales/lingerx/ux-a11y-w2.zh-CN.json";
 import zhCN from "@/i18n/locales/zh-CN.json";
 import { defineGlobalProperty } from "@/test/global-properties";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
@@ -1354,4 +1356,163 @@ describe("WebhooksManagementSection", () => {
     expect(screen.getByTestId("webhook-card-wh_nullsafe")).toBeVisible();
     expect(screen.getByText("action = •••")).toBeVisible();
   });
+
+  it.each(["en", "zh-CN"] as const)(
+    "scopes repeated webhook card and delivery buttons per target and falls back safely when names are blank (%s)",
+    async (language) => {
+      await setLanguage(language);
+      const zh = language === "zh-CN";
+      const runtime = createTestTeamHubRuntime();
+      const tenantId = runtime.seed.tenant.id;
+      const hookA = makeEndpoint({
+        id: "wh_alpha",
+        name: "GitHub Alpha",
+        tenant_id: tenantId,
+      });
+      const hookB = makeEndpoint({
+        id: "wh_beta",
+        name: "Linear Beta",
+        tenant_id: tenantId,
+      });
+      const hookBlank = makeEndpoint({
+        filters: {
+          where: [{ op: "eq", path: "   ", value: "opened" }],
+        },
+        id: "wh_blank",
+        name: "   ",
+        tenant_id: tenantId,
+      });
+
+      runtime.server.on("GET", "/v0/tenants/{tenantId}/webhooks", () => ({
+        items: [hookA, hookB, hookBlank],
+      }));
+      runtime.server.on(
+        "GET",
+        "/v0/tenants/{tenantId}/webhooks/{hookId}/deliveries",
+        ({ params }) => ({
+          items: [
+            makeDelivery({
+              event_type: "pull_request.opened",
+              id: `whd_${params.hookId}_1`,
+              subject_key: "pr-101",
+              webhook_id: params.hookId,
+            }),
+            makeDelivery({
+              event_type: "pull_request.closed",
+              id: `whd_${params.hookId}_2`,
+              subject_key: "pr-102",
+              webhook_id: params.hookId,
+            }),
+          ],
+        }),
+      );
+
+      renderWebhooks(runtime);
+      const cardA = await screen.findByTestId("webhook-card-wh_alpha");
+      const cardB = screen.getByTestId("webhook-card-wh_beta");
+      const cardBlank = screen.getByTestId("webhook-card-wh_blank");
+
+      const visibleCopy = zh ? zhCN.webhooks.copyUrl : "Copy URL";
+      const visibleEdit = zh ? zhCN.webhooks.editWebhook : "Edit & rules";
+      const visibleDeliveries = zh
+        ? zhCN.webhooks.viewDeliveries
+        : "Deliveries";
+      const visibleRotate = zh ? zhCN.webhooks.rotateSecret : "Rotate secret";
+      const visibleDelete = zh ? zhCN.webhooks.deleteWebhook : "Delete";
+      const visiblePayload = zh
+        ? zhCN.webhooks.deliveryShowPayload
+        : "Payload summary";
+
+      const expectedEdit = (name: string) =>
+        zh
+          ? uxA11yW1ZhCN.uxA11yW1.editWebhookTarget.replace("{name}", name)
+          : `Edit ${name}`;
+      const expectedDeliveries = (name: string) =>
+        zh
+          ? uxA11yW1ZhCN.uxA11yW1.viewDeliveriesTarget.replace("{name}", name)
+          : `View deliveries for ${name}`;
+      const expectedRotate = (name: string) =>
+        zh
+          ? uxA11yW1ZhCN.uxA11yW1.rotateSecretTarget.replace("{name}", name)
+          : `Rotate secret for ${name}`;
+      const expectedDelete = (name: string) =>
+        zh
+          ? uxA11yW1ZhCN.uxA11yW1.deleteWebhookTarget.replace("{name}", name)
+          : `Delete ${name}`;
+
+      for (const [card, name] of [
+        [cardA, "GitHub Alpha"],
+        [cardB, "Linear Beta"],
+      ] as const) {
+        const editBtn = within(card).getByRole("button", {
+          name: expectedEdit(name),
+        });
+        const deliveriesBtn = within(card).getByRole("button", {
+          name: expectedDeliveries(name),
+        });
+        const rotateBtn = within(card).getByRole("button", {
+          name: expectedRotate(name),
+        });
+        const deleteBtn = within(card).getByRole("button", {
+          name: expectedDelete(name),
+        });
+        expect(editBtn.textContent?.trim()).toBe(visibleEdit);
+        expect(deliveriesBtn.textContent?.trim()).toBe(visibleDeliveries);
+        expect(rotateBtn.textContent?.trim()).toBe(visibleRotate);
+        expect(deleteBtn.textContent?.trim()).toBe(visibleDelete);
+      }
+
+      // Open deliveries for hookA and verify repeated Payload summary buttons have unique aria-labels.
+      fireEvent.click(
+        within(cardA).getByTestId("webhook-deliveries-toggle-wh_alpha"),
+      );
+      const deliveriesPanel = await within(cardA).findByTestId(
+        "webhook-deliveries-wh_alpha",
+      );
+      const formatActionTarget = (action: string, target: string) =>
+        zh
+          ? uxA11yW2ZhCN.uxA11yW2.actionOnTarget
+              .replace("{action}", action)
+              .replace("{target}", target)
+          : `${action}: ${target}`;
+      const payloadBtn1 = await within(deliveriesPanel).findByRole("button", {
+        name: formatActionTarget(
+          visiblePayload,
+          "pull_request.opened (pr-101)",
+        ),
+      });
+      const payloadBtn2 = within(deliveriesPanel).getByRole("button", {
+        name: formatActionTarget(
+          visiblePayload,
+          "pull_request.closed (pr-102)",
+        ),
+      });
+      expect(payloadBtn1.textContent?.trim()).toBe(visiblePayload);
+      expect(payloadBtn2.textContent?.trim()).toBe(visiblePayload);
+
+      // Blank webhook name and blank rule path fall back safely to base labels without dangling whitespace.
+      expect(
+        within(cardBlank).getByRole("button", { name: visibleCopy }),
+      ).toHaveAttribute("aria-label", visibleCopy);
+      expect(
+        within(cardBlank).getByRole("button", { name: visibleEdit }),
+      ).toHaveAttribute("aria-label", visibleEdit);
+      expect(
+        within(cardBlank).getByRole("button", { name: visibleDeliveries }),
+      ).toHaveAttribute("aria-label", visibleDeliveries);
+      expect(
+        within(cardBlank).getByRole("button", { name: visibleRotate }),
+      ).toHaveAttribute("aria-label", visibleRotate);
+      expect(
+        within(cardBlank).getByRole("button", { name: visibleDelete }),
+      ).toHaveAttribute("aria-label", visibleDelete);
+      const removeRuleFallback = zh
+        ? zhCN.webhooks.removeRuleConfirmAction
+        : "Remove rule";
+      expect(
+        within(cardBlank).getByRole("button", { name: removeRuleFallback }),
+      ).toHaveAttribute("aria-label", removeRuleFallback);
+      resetLanguageForTest();
+    },
+  );
 });

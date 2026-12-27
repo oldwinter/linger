@@ -17,11 +17,11 @@ func TestInvokePiModelPassesPinnedLocalModelFlag(t *testing.T) {
 	argvFile := filepath.Join(t.TempDir(), "argv.txt")
 	outcome, reportedModel, err := InvokePiModel(t.Context(), Profile{
 		Program: program,
-		Env: map[string]string{
+		Env: withFakeGoRace(map[string]string{
 			piFakeEnv:             "invoke-clamp",
 			piFakeArgvEnv:         argvFile,
 			"PI_FAKE_STATE_MODEL": pinnedModel,
-		},
+		}),
 	}, t.TempDir(), t.TempDir(), "", pinnedModel, "hello", "low")
 	if err != nil || outcome.Status != statusCompleted {
 		t.Fatalf("InvokePiModel(%q) = %+v, err=%v", pinnedModel, outcome, err)
@@ -70,11 +70,11 @@ func TestInvokePiModelAndSessionRejectMismatchedResolvedModelWithoutPrompt(t *te
 				commandsFile := filepath.Join(t.TempDir(), "commands.log")
 				_, _, err := InvokePiModel(t.Context(), Profile{
 					Program: program,
-					Env: map[string]string{
+					Env: withFakeGoRace(map[string]string{
 						piFakeEnv:             "invoke-clamp",
 						piFakeLogEnv:          commandsFile,
 						"PI_FAKE_STATE_MODEL": tc.reportedState,
-					},
+					}),
 				}, t.TempDir(), t.TempDir(), "", requestedModelA, "hello", "low")
 				if err == nil {
 					t.Fatalf("expected fail-closed error when Pi get_state returned %q for requested %q", tc.reportedState, requestedModelA)
@@ -111,12 +111,12 @@ func TestInvokePiModelAndSessionRejectMismatchedResolvedModelWithoutPrompt(t *te
 					Model:      requestedModelA,
 					Dir:        t.TempDir(),
 					Root:       t.TempDir(),
-					Environment: map[string]string{
+					Environment: withFakeGoRace(map[string]string{
 						fixtureEnvKey:                 "pi-model-session",
 						piFakeLogEnv:                  commandsFile,
 						piSessionFixtureRecordEnv:     recordFile,
 						piSessionFixtureStateModelEnv: tc.reportedState,
-					},
+					}),
 				}, PiModelCall{
 					Session: "session-mismatch-check",
 					Input:   "hello",
@@ -159,11 +159,11 @@ func TestInvokePiModelLocalConstraintRejectsEmptyDefaultAndByokModels(t *testing
 			Program:     program,
 			LocalEngine: "llama.cpp",
 			LocalOnly:   true,
-			Env: map[string]string{
+			Env: withFakeGoRace(map[string]string{
 				piFakeEnv:             "invoke-clamp",
 				piFakeLogEnv:          commandsFile,
 				"PI_FAKE_STATE_MODEL": "localmodels-byok/o3",
-			},
+			}),
 		}, t.TempDir(), t.TempDir(), "", "", badModel, "hello", "low", nil, reqEndpoint)
 		if err == nil {
 			t.Fatalf("expected local constraint to reject model %q", badModel)
@@ -180,11 +180,11 @@ func TestInvokePiModelLocalConstraintRejectsEmptyDefaultAndByokModels(t *testing
 		Program:     program,
 		LocalEngine: "llama.cpp",
 		LocalOnly:   true,
-		Env: map[string]string{
+		Env: withFakeGoRace(map[string]string{
 			piFakeEnv:             "invoke-clamp",
 			piFakeLogEnv:          commandsFile,
 			"PI_FAKE_STATE_MODEL": "localmodels-byok/o3",
-		},
+		}),
 	}, t.TempDir(), t.TempDir(), "", "", "localmodels-lib-spark/Spark-X2.6-4B", "hello", "low", nil, nil)
 	if err == nil {
 		t.Fatal("expected local constraint to reject BYOK resolved state")
@@ -208,10 +208,10 @@ func TestInvokePiModelDecouplesLocalEngineFromLocalOnlyForPolyStrataBYOK(t *test
 		Program:     program,
 		LocalEngine: "polystrata",
 		LocalOnly:   false,
-		Env: map[string]string{
+		Env: withFakeGoRace(map[string]string{
 			piFakeEnv:             "invoke-clamp",
 			"PI_FAKE_STATE_MODEL": byokModel,
-		},
+		}),
 	}, t.TempDir(), t.TempDir(), "", byokModel, "hello", "low")
 	if err != nil || outcome.Status != statusCompleted {
 		t.Fatalf("expected LocalOnly=false PolyStrata BYOK %q to succeed, got outcome=%+v err=%v", byokModel, outcome, err)
@@ -226,11 +226,11 @@ func TestInvokePiModelDecouplesLocalEngineFromLocalOnlyForPolyStrataBYOK(t *test
 		Program:     program,
 		LocalEngine: "polystrata",
 		LocalOnly:   true,
-		Env: map[string]string{
+		Env: withFakeGoRace(map[string]string{
 			piFakeEnv:             "invoke-clamp",
 			piFakeLogEnv:          commandsFile,
 			"PI_FAKE_STATE_MODEL": byokModel,
-		},
+		}),
 	}, t.TempDir(), t.TempDir(), "", byokModel, "hello", "low")
 	if err == nil {
 		t.Fatalf("expected LocalOnly=true to reject PolyStrata BYOK %q", byokModel)

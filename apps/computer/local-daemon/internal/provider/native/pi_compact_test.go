@@ -939,6 +939,7 @@ func TestPiCompactionPrepareOrderingAndErrors(t *testing.T) {
 }
 
 func TestPiResolveKeepRecentTokensPrecedence(t *testing.T) {
+	t.Parallel()
 	home := filepath.Join(t.TempDir(), "home")
 	if got := piAgentDirFromEnv([]string{"HOME=" + home}); got != "" {
 		t.Fatalf("default agentDir = %q, want empty (never fall back to ~/.pi/agent)", got)
@@ -1002,6 +1003,7 @@ func TestPiResolveKeepRecentTokensPrecedence(t *testing.T) {
 }
 
 func TestPiSessionCanCompactStructuralCases(t *testing.T) {
+	t.Parallel()
 	header := map[string]any{"type": "session", "version": 3, "id": "sess-1", "cwd": "/tmp"}
 	msg := func(id, parent, role, text string) map[string]any {
 		entry := map[string]any{
@@ -1019,6 +1021,7 @@ func TestPiSessionCanCompactStructuralCases(t *testing.T) {
 	}
 
 	t.Run("split turn cuts at assistant and summarizes user prefix", func(t *testing.T) {
+		t.Parallel()
 		path := filepath.Join(t.TempDir(), "split.jsonl")
 		// 400 chars = 100 tokens on assistant; keepRecentTokens = 80 cuts at m2 (assistant),
 		// splitting turn [m1, m2] so turnPrefixMessages contains m1 (user).
@@ -1039,6 +1042,7 @@ func TestPiSessionCanCompactStructuralCases(t *testing.T) {
 	})
 
 	t.Run("toolResult is never a cut point", func(t *testing.T) {
+		t.Parallel()
 		path := filepath.Join(t.TempDir(), "tool-result.jsonl")
 		// Huge toolResult exceeds budget on its own; cut point falls back to m2 (assistant),
 		// splitting the turn and summarizing m1 (user).
@@ -1082,6 +1086,7 @@ func TestPiSessionCanCompactStructuralCases(t *testing.T) {
 	})
 
 	t.Run("context_edit omission and replacement", func(t *testing.T) {
+		t.Parallel()
 		// Omitting m2 shrinks total tokens below keepRecentTokens -> not compactable.
 		pathOmit := filepath.Join(t.TempDir(), "edit-omit.jsonl")
 		piWriteJSONLLines(t, pathOmit, []map[string]any{
@@ -1124,6 +1129,7 @@ func TestPiSessionCanCompactStructuralCases(t *testing.T) {
 	})
 
 	t.Run("multi-compaction chain ignores older compaction and summarizes new tail", func(t *testing.T) {
+		t.Parallel()
 		path := filepath.Join(t.TempDir(), "multi-compact.jsonl")
 		piWriteJSONLLines(t, path, []map[string]any{
 			header,
@@ -1154,6 +1160,7 @@ func TestPiSessionCanCompactStructuralCases(t *testing.T) {
 	})
 
 	t.Run("branching ignores abandoned branch and handles long JSONL lines and images", func(t *testing.T) {
+		t.Parallel()
 		path := filepath.Join(t.TempDir(), "branch-and-long.jsonl")
 		piWriteJSONLLines(t, path, []map[string]any{
 			header,
@@ -1193,6 +1200,7 @@ func TestPiSessionCanCompactStructuralCases(t *testing.T) {
 	})
 
 	t.Run("ID-less JSONL entries are not compactable", func(t *testing.T) {
+		t.Parallel()
 		path := filepath.Join(t.TempDir(), "idless.jsonl")
 		piWriteJSONLLines(t, path, []map[string]any{
 			header,
@@ -1213,6 +1221,7 @@ func TestPiSessionCanCompactStructuralCases(t *testing.T) {
 }
 
 func TestPiCompactionThresholds(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		contextWindow int
 		wantReserve   int
@@ -1248,6 +1257,7 @@ func TestPiCompactionThresholds(t *testing.T) {
 }
 
 func TestPiCompactionThresholdsForModel24GBLocalSoftWindow(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		modelID       string
 		contextWindow int
@@ -1281,7 +1291,9 @@ func TestPiCompactionThresholdsForModel24GBLocalSoftWindow(t *testing.T) {
 }
 
 func TestSyncPiCompactionModelOverridesAndSafetyBoundary(t *testing.T) {
+	t.Parallel()
 	t.Run("atomically merges managed gateway and byok settings while preserving existing keys", func(t *testing.T) {
+		t.Parallel()
 		root := t.TempDir()
 		stateDir := filepath.Join(root, "localmodels", "state")
 		gatewayAgentDir := filepath.Join(root, "localmodels", "tools", "gateway-home", ".pi", "agent")
@@ -1394,6 +1406,7 @@ func TestSyncPiCompactionModelOverridesAndSafetyBoundary(t *testing.T) {
 	})
 
 	t.Run("refuses to touch personal ~/.pi/agent or symlinks", func(t *testing.T) {
+		t.Parallel()
 		root := t.TempDir()
 		stateDir := filepath.Join(root, "localmodels", "state")
 		personalAgentDir := filepath.Join(root, "home", ".pi", "agent")
@@ -1450,6 +1463,7 @@ func TestSyncPiCompactionModelOverridesAndSafetyBoundary(t *testing.T) {
 	})
 
 	t.Run("rejects unverified localmodels suffix paths outside explicit roots", func(t *testing.T) {
+		t.Parallel()
 		root := t.TempDir()
 		activeStateDir := filepath.Join(root, "active", "localmodels", "state")
 		unverifiedGatewayDir := filepath.Join(root, "other", "localmodels", "tools", "gateway-home", ".pi", "agent")
@@ -1484,6 +1498,7 @@ func TestSyncPiCompactionModelOverridesAndSafetyBoundary(t *testing.T) {
 	})
 
 	t.Run("coordinates settings.json with Pi directory lock and recovers stale locks", func(t *testing.T) {
+		t.Parallel()
 		root := t.TempDir()
 		stateDir := filepath.Join(root, "localmodels", "state")
 		agentDir := filepath.Join(root, "localmodels", "tools", "gateway-home", ".pi", "agent")

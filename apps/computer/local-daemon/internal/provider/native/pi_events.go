@@ -245,12 +245,14 @@ func (t *piTurn) apply(event piEventFrame, observed time.Time) {
 			t.mu.Unlock()
 		}
 	case "agent_end":
+		t.clearActiveOMLXRequest()
 		t.mu.Lock()
 		t.loopEnded = true
 		t.prefillPending = false
 		t.prefillActive = false
 		t.mu.Unlock()
 	case "agent_settled":
+		t.clearActiveOMLXRequest()
 		t.mu.Lock()
 		clear(t.openExecutions)
 		t.prefillPending = false
@@ -281,6 +283,7 @@ func (t *piTurn) apply(event piEventFrame, observed time.Time) {
 	case "message_update":
 		var emitResponding bool
 		if event.AssistantMessageEvent != nil && event.AssistantMessageEvent.Type != "start" {
+			t.stopOMLXPrefillPoll()
 			t.mu.Lock()
 			wasPrefilling := t.prefillActive
 			t.prefillPending = false
@@ -303,6 +306,7 @@ func (t *piTurn) apply(event piEventFrame, observed time.Time) {
 		}
 		t.applyDelta(event, observed)
 	case "message_end":
+		t.clearActiveOMLXRequest()
 		t.mu.Lock()
 		t.prefillPending = false
 		t.prefillActive = false
@@ -312,6 +316,7 @@ func (t *piTurn) apply(event piEventFrame, observed time.Time) {
 		if event.ToolCallID == "" {
 			return
 		}
+		t.stopOMLXPrefillPoll()
 		var input map[string]any
 		if json.Unmarshal(event.Args, &input) != nil {
 			input = nil
@@ -351,6 +356,7 @@ func (t *piTurn) apply(event piEventFrame, observed time.Time) {
 		}
 		t.emit(Event{Kind: EventToolOutput, ObservedAt: observed, Status: status, IsError: event.IsError, ToolName: event.ToolName, InvocationID: piInvocationID(event.ToolCallID), Output: output})
 	case "auto_retry_start":
+		t.clearActiveOMLXRequest()
 		t.mu.Lock()
 		t.prefillPending = false
 		t.prefillActive = false
@@ -383,6 +389,7 @@ func (t *piTurn) apply(event piEventFrame, observed time.Time) {
 		}
 		t.emit(Event{Kind: EventRetry, Status: outcome, ObservedAt: observed})
 	case "compaction_start", "auto_compaction_start":
+		t.clearActiveOMLXRequest()
 		t.mu.Lock()
 		t.modelPending = false
 		t.prefillPending = false

@@ -7,7 +7,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import type { ContextType, ReactNode } from "react";
+import { StrictMode, type ContextType, type ReactNode } from "react";
 import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { starterAgentMessages } from "@/features/teamhub/starter-agent.messages";
@@ -650,6 +650,71 @@ describe("Agent Info", () => {
     // Background card stays accessible inside Everyday Agent Info Details.
     expect(
       await screen.findByRole("button", { name: /Background card/ }),
+    ).toBeVisible();
+  });
+
+  it("mounts embedded BackgroundCard inside Details tab under StrictMode and preserves full edit/save flow", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server
+      .on(
+        "GET",
+        "/v0/tenants/{tenantId}/agents/{agentId}/background-card",
+        () => ({
+          content: "Drawer brief",
+          source_id: "drawer-src-1",
+          can_edit: true,
+        }),
+      )
+      .on(
+        "PUT",
+        "/v0/tenants/{tenantId}/agents/{agentId}/background-card",
+        ({ body }) => ({
+          content: (body as { content: string }).content,
+          source_id: "drawer-src-2",
+          can_edit: true,
+        }),
+      );
+    const registration = (await readTenantAgents(runtime)).items.find(
+      (item) => item.actor.display_name === "Codex",
+    )!;
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MemoryRouter>
+              <AgentInfoContent
+                accountId="account-1"
+                actor={registration.actor}
+                canEditBackgroundCard
+                details={<p>Agent instructions</p>}
+                tenantId="tenant-northstar"
+              />
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    const toggle = await screen.findByRole("button", {
+      name: "Background card",
+    });
+    expect(toggle.closest("section")).toHaveAttribute(
+      "data-background-card-embedded",
+      "true",
+    );
+    fireEvent.click(toggle);
+    expect(await screen.findByText("Drawer brief")).toBeVisible();
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Edit background" }),
+    );
+    const area = screen.getByRole("textbox");
+    fireEvent.change(area, { target: { value: "Saved from Agent Info" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save background" }));
+    expect(
+      await screen.findByText("Saved from Agent Info", { selector: "p" }),
     ).toBeVisible();
   });
 });

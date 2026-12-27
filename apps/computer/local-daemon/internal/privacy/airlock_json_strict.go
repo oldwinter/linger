@@ -611,7 +611,6 @@ func isKnownOpaqueTopLevelKey(key string) bool {
 		"functions",
 		"tool_choice",
 		"response_format",
-		"mcp_servers",
 		"container",
 		"thinking",
 		"reasoning",

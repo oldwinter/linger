@@ -34,13 +34,14 @@ type windowsWindowIdentity struct {
 }
 
 var (
-	windowsInspectWindow     = windowsInspectWindowOS
-	windowsProcessExeBase    = windowsProcessExeBaseOS
-	windowsPostDialogOK      = windowsPostDialogOKOS
-	windowsSystemDirectory   = windowsSystemDirectoryOS
-	windowsLaunchPollDelay   = 120 * time.Millisecond
-	windowsLaunchPollMax     = 2400 * time.Millisecond
-	windowsDialogSettleDelay = 150 * time.Millisecond
+	windowsInspectWindow           = windowsInspectWindowOS
+	windowsProcessExeBase          = windowsProcessExeBaseOS
+	windowsPostDialogOK            = windowsPostDialogOKOS
+	windowsSystemDirectory         = windowsSystemDirectoryOS
+	windowsEnumerateVisibleWindows = windowsEnumerateVisibleWindowsOS
+	windowsLaunchPollDelay         = 120 * time.Millisecond
+	windowsLaunchPollMax           = 2400 * time.Millisecond
+	windowsDialogSettleDelay       = 150 * time.Millisecond
 )
 
 const windowsMenuCleanupTimeout = 500 * time.Millisecond
@@ -406,8 +407,33 @@ func (c *cuaSession) dispatchWindowsDriverCall(ctx context.Context, name string,
 		return c.callWindowsSetValue(ctx, arguments)
 	case "click":
 		return c.callWindowsClick(ctx, arguments)
+	case "get_desktop_state", "screenshot":
+		if c.op != nil {
+			if blockErr := c.op.checkWindowsWholeScreenCaptureBlocked(ctx); blockErr != nil {
+				return nil, blockErr
+			}
+		}
+		res, err := c.client.request(ctx, "tools/call", map[string]any{"name": name, "arguments": arguments})
+		if err != nil {
+			return res, err
+		}
+		if c.op != nil {
+			if blockErr := c.op.checkWindowsWholeScreenCaptureBlocked(ctx); blockErr != nil {
+				return nil, blockErr
+			}
+		}
+		return res, nil
 	default:
-		return c.client.request(ctx, "tools/call", map[string]any{"name": name, "arguments": arguments})
+		res, err := c.client.request(ctx, "tools/call", map[string]any{"name": name, "arguments": arguments})
+		if err != nil {
+			return res, err
+		}
+		if c.op != nil && resultContainsImage(res) {
+			if blockErr := c.op.recheckWindowsPostCaptureBlocked(ctx, name, arguments); blockErr != nil {
+				return nil, blockErr
+			}
+		}
+		return res, nil
 	}
 }
 
@@ -443,9 +469,15 @@ func (c *cuaSession) callWindowsListWindows(ctx context.Context, arguments map[s
 				return windowsWindowMatchesAppQuery(appFilter, spec, item, id)
 			})
 			if matchedCount > 0 {
+				if c.op != nil {
+					matchedRes = c.op.redactBlockedListWindows(ctx, "windows", matchedRes)
+				}
 				return matchedRes, nil
 			}
 		}
+	}
+	if c.op != nil {
+		result = c.op.redactBlockedListWindows(ctx, "windows", result)
 	}
 	return result, nil
 }
@@ -699,7 +731,11 @@ func (c *cuaSession) callWindowsLaunchApp(ctx context.Context, arguments map[str
 		return result, err
 	}
 
-	return c.resolveWindowsLaunchAppWindows(ctx, selector, spec, preExisting, arguments["session"], result), nil
+	resolved := c.resolveWindowsLaunchAppWindows(ctx, selector, spec, preExisting, arguments["session"], result)
+	if c.op != nil {
+		resolved = c.op.redactBlockedListWindows(ctx, "windows", resolved)
+	}
+	return resolved, nil
 }
 
 func (c *cuaSession) resolveWindowsLaunchAppWindows(

@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,6 +21,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process/sandbox"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
+	ws "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 )
 
 type localSmokeSpec struct {
@@ -314,29 +316,76 @@ func TestP0LocalRealBinarySmoke(t *testing.T) {
 			}
 			t.Skip("agy binary not installed on this machine")
 		}
-		profile := captureProfile(t, OperationSpec{
-			Provider:         "antigravity",
-			ExecutablePath:   spec.AntigravityBin,
-			WorkingDirectory: workDir,
-			TenantID:         "tenant-smoke",
-			OwnerActorID:     "actor-smoke",
-			AgentID:          "agent-smoke-agy",
-			ScopeID:          "scope-smoke-agy",
-			OperationKind:    "run.start",
-			Model:            "gemini-4-neon",
-			Prompt:           "smoke",
-			Environment:      map[string]string{"HOME": hostHome},
+		mockBin := filepath.Join(shortRoot, "mock-bin")
+		if err := os.MkdirAll(mockBin, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		origPath := os.Getenv("PATH")
+		orca := mockAntigravityKeychain(t, mockBin)
+		syntheticToken := `{"auth_method":"consumer","token":{"access_token":"test-access-p0-local-smoke","token_type":"Bearer","refresh_token":"test-refresh-p0-local-smoke","expiry":"2099-01-01T00:00:00Z"}}`
+		encodedSecret := []byte("go-keyring-base64:" + base64.StdEncoding.EncodeToString([]byte(syntheticToken)) + "\n")
+		restoreSecret := ws.SetAntigravityKeychainLaunchSecretReaderForTest(func(context.Context) ([]byte, error) {
+			return encodedSecret, nil
 		})
+		t.Cleanup(restoreSecret)
+
+		agyEnv := map[string]string{
+			"HOME":             hostHome,
+			"PATH":             mockBin + ":" + origPath,
+			"ORCA_CLI_COMMAND": orca,
+		}
+		profile := captureProfile(t, OperationSpec{
+			Provider:               "antigravity",
+			ExecutablePath:         spec.AntigravityBin,
+			WorkingDirectory:       workDir,
+			TenantID:               "tenant-smoke",
+			OwnerActorID:           "actor-smoke",
+			AgentID:                "agent-smoke-agy",
+			ScopeID:                "scope-smoke-agy",
+			OperationKind:          "run.start",
+			Model:                  "gemini-4-neon",
+			Prompt:                 "smoke",
+			Environment:            agyEnv,
+			AntigravityLoginSource: ws.AntigravityStorageKeychain,
+			AccountEmail:           "host@example.com",
+			AccountIdentityKnown:   true,
+		})
+		if _, leaked := profile.Env["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"]; leaked {
+			t.Fatal("AGY_CLI_FORCE_FILE_TOKEN_STORAGE must not mutate profile.Env")
+		}
+		agyHome, err := ws.RuntimeHomePath(runtimeHomes, ws.RuntimeHomeIdentity{
+			TenantID:     "tenant-smoke",
+			OwnerActorID: "actor-smoke",
+			AgentID:      "agent-smoke-agy",
+			ScopeID:      "scope-smoke-agy",
+			ProviderType: "antigravity",
+		})
+		if err != nil {
+			t.Fatalf("RuntimeHomePath(antigravity): %v", err)
+		}
+		if !ws.AntigravityRuntimeHomeKeychainProjected(agyHome) {
+			t.Fatal("expected Executor.Start to project synthetic Keychain OAuth token into Antigravity RuntimeHome")
+		}
 		sbProfile, err := sandbox.BuildSeatbeltProfile(*profile.SandboxPolicy)
 		if err != nil {
-			t.Fatalf("BuildSeatbeltProfile(claude): %v", err)
+			t.Fatalf("BuildSeatbeltProfile(antigravity): %v", err)
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 
-		cmd := exec.CommandContext(ctx, "/usr/bin/sandbox-exec", "-p", sbProfile, spec.AntigravityBin, "acp")
+		cmd := exec.CommandContext(ctx, "/usr/bin/sandbox-exec", "-p", sbProfile, "--",
+			spec.AntigravityBin, "acp",
+			"--gemini-dir", ws.AntigravityGeminiDir(agyHome),
+			"--log-file", ws.AntigravityACPLogPath(agyHome),
+		)
 		cmd.Dir = workDir
-		cmd.Env = buildEnv(profile.Env)
+		childEnv := make(map[string]string, len(profile.Env)+1)
+		for k, v := range profile.Env {
+			childEnv[k] = v
+		}
+		childEnv["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] = "1"
+		childEnv["PATH"] = origPath
+		cmd.Env = buildEnv(childEnv)
 		stdin, err := cmd.StdinPipe()
 		if err != nil {
 			t.Fatal(err)
@@ -372,6 +421,39 @@ func TestP0LocalRealBinarySmoke(t *testing.T) {
 		}
 		if !sawInit {
 			t.Fatalf("real agy acp did not reply to initialize under Seatbelt\nstderr:\n%s", stderr.String())
+		}
+
+		// Verify session/list succeeds using the projected token under Seatbelt
+		// (not just initialize, which does not exercise OAuth/Keychain loading).
+		listReq, err := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      2,
+			"method":  "session/list",
+			"params":  map[string]any{"cwd": workDir},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = stdin.Write(append(listReq, '\n'))
+		sawSessionList := false
+		var sessionListLine string
+		for scanner.Scan() {
+			line := scanner.Text()
+			var msg map[string]any
+			if json.Unmarshal([]byte(line), &msg) != nil || msg["id"] != float64(2) {
+				continue
+			}
+			sessionListLine = line
+			if msg["error"] != nil {
+				t.Fatalf("real agy acp session/list failed under Seatbelt (expected projected OAuth auth): %s\nstderr:\n%s", line, stderr.String())
+			}
+			if msg["result"] != nil {
+				sawSessionList = true
+				break
+			}
+		}
+		if !sawSessionList {
+			t.Fatalf("real agy acp did not reply to session/list under Seatbelt (last=%q)\nstderr:\n%s", sessionListLine, stderr.String())
 		}
 	})
 

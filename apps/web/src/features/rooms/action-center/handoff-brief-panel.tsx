@@ -597,13 +597,16 @@ function HandoffBriefPanelBody({
             )}
           </div>
         ) : (
-          <div className="mt-3 rounded-xl border border-dashed border-border p-5 text-center text-[11px] text-muted-foreground">
+          <div
+            className="mt-3 rounded-xl border border-dashed border-border p-5 text-center text-[11px] text-muted-foreground"
+            data-testid="handoff-brief-empty-prompt"
+          >
             <Icon
               className="mx-auto mb-2 text-muted-foreground/80"
               icon={Note01Icon}
               size={20}
             />
-            {t(m.startHint)}
+            {t(m.emptyPrompt)}
           </div>
         )}
       </div>

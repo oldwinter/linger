@@ -15,7 +15,17 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/testgorace"
 )
+
+func withFakeGoRace(env map[string]string) map[string]string {
+	return testgorace.WithMap(env)
+}
+
+func withFakeGoRaceSlice(env []string) []string {
+	return testgorace.WithSlice(env)
+}
 
 // runFakeOMLXServer is the test binary re-exec mode for a managed oMLX
 // process (LINGER_FAKE_OMLX_SERVER=1): it serves just enough of the oMLX
@@ -221,7 +231,7 @@ func startFakeManagedOMLXBackendEnv(t *testing.T, extraEnv map[string]string) *O
 	for k, v := range extraEnv {
 		env[k] = v
 	}
-	if err := backend.Start(context.Background(), env); err != nil {
+	if err := backend.Start(context.Background(), withFakeGoRace(env)); err != nil {
 		t.Fatalf("backend.Start: %v", err)
 	}
 	t.Cleanup(func() { _ = backend.Stop(context.Background()) })
@@ -235,35 +245,7 @@ func startFakeManagedOMLXBackendEnv(t *testing.T, extraEnv map[string]string) *O
 
 func startFakeManagedOMLXBackend(t *testing.T) *OMLXBackend {
 	t.Helper()
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatalf("os.Executable: %v", err)
-	}
-	backend, err := NewOMLXBackend(OMLXConfig{
-		BinaryPath:       exe,
-		BasePath:         t.TempDir(),
-		ModelDir:         t.TempDir(),
-		Host:             "127.0.0.1",
-		Port:             freeLoopbackPort(t),
-		NoHFCache:        true,
-		TotalMemoryBytes: 24 << 30,
-	})
-	if err != nil {
-		t.Fatalf("NewOMLXBackend: %v", err)
-	}
-	backend.readyPollInterval = 10 * time.Millisecond
-	backend.loadPollInterval = 20 * time.Millisecond
-	env := map[string]string{"LINGER_FAKE_OMLX_SERVER": "1", "PATH": os.Getenv("PATH")}
-	if err := backend.Start(context.Background(), env); err != nil {
-		t.Fatalf("backend.Start: %v", err)
-	}
-	t.Cleanup(func() { _ = backend.Stop(context.Background()) })
-	waitFor(t, "fake managed omlx healthy", func() bool {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		defer cancel()
-		return backend.Healthy(ctx)
-	})
-	return backend
+	return startFakeManagedOMLXBackendEnv(t, nil)
 }
 
 // P2-2: duration + jitter saturates instead of wrapping negative.

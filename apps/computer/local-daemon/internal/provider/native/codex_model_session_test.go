@@ -778,9 +778,9 @@ func TestCodexModelServerReleasesProcessOwnershipAndKillsLingeringStdout(t *test
 		rt := CodexModelRuntime{
 			Executable: exe,
 			Dir:        t.TempDir(),
-			Environment: map[string]string{
+			Environment: withFakeGoRace(map[string]string{
 				fixtureEnvKey: "codex-model-session",
-			},
+			}),
 		}
 		server, err := startCodexModelServer(context.Background(), rt)
 		if err != nil {
@@ -803,11 +803,11 @@ func TestCodexModelServerReleasesProcessOwnershipAndKillsLingeringStdout(t *test
 		rt := CodexModelRuntime{
 			Executable: exe,
 			Dir:        t.TempDir(),
-			Environment: map[string]string{
+			Environment: withFakeGoRace(map[string]string{
 				fixtureEnvKey:            "codex-model-session",
 				"FIXTURE_HOLD_STDOUT":    "1",
 				"FIXTURE_CHILD_PID_FILE": pidFile,
-			},
+			}),
 		}
 		server, err := startCodexModelServer(context.Background(), rt)
 		if err != nil {

@@ -3632,6 +3632,81 @@ func (e CrewUnchangedGuaranteeCode) Valid() bool {
 	}
 }
 
+// Defines values for CuaBlockedAppMatchKind.
+const (
+	CuaBlockedAppMatchKindAumid       CuaBlockedAppMatchKind = "aumid"
+	CuaBlockedAppMatchKindBundleId    CuaBlockedAppMatchKind = "bundle_id"
+	CuaBlockedAppMatchKindProcessName CuaBlockedAppMatchKind = "process_name"
+	CuaBlockedAppMatchKindWmClass     CuaBlockedAppMatchKind = "wm_class"
+)
+
+// Valid indicates whether the value is a known member of the CuaBlockedAppMatchKind enum.
+func (e CuaBlockedAppMatchKind) Valid() bool {
+	switch e {
+	case CuaBlockedAppMatchKindAumid:
+		return true
+	case CuaBlockedAppMatchKindBundleId:
+		return true
+	case CuaBlockedAppMatchKindProcessName:
+		return true
+	case CuaBlockedAppMatchKindWmClass:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CuaBlockedAppSource.
+const (
+	CuaBlockedAppSourceCustom                CuaBlockedAppSource = "custom"
+	CuaBlockedAppSourceImportedPrivacyShield CuaBlockedAppSource = "imported_privacy_shield"
+	CuaBlockedAppSourcePicker                CuaBlockedAppSource = "picker"
+	CuaBlockedAppSourcePreset                CuaBlockedAppSource = "preset"
+	CuaBlockedAppSourceSystem                CuaBlockedAppSource = "system"
+)
+
+// Valid indicates whether the value is a known member of the CuaBlockedAppSource enum.
+func (e CuaBlockedAppSource) Valid() bool {
+	switch e {
+	case CuaBlockedAppSourceCustom:
+		return true
+	case CuaBlockedAppSourceImportedPrivacyShield:
+		return true
+	case CuaBlockedAppSourcePicker:
+		return true
+	case CuaBlockedAppSourcePreset:
+		return true
+	case CuaBlockedAppSourceSystem:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CuaBlockedAppUserSource.
+const (
+	CuaBlockedAppUserSourceCustom                CuaBlockedAppUserSource = "custom"
+	CuaBlockedAppUserSourceImportedPrivacyShield CuaBlockedAppUserSource = "imported_privacy_shield"
+	CuaBlockedAppUserSourcePicker                CuaBlockedAppUserSource = "picker"
+	CuaBlockedAppUserSourcePreset                CuaBlockedAppUserSource = "preset"
+)
+
+// Valid indicates whether the value is a known member of the CuaBlockedAppUserSource enum.
+func (e CuaBlockedAppUserSource) Valid() bool {
+	switch e {
+	case CuaBlockedAppUserSourceCustom:
+		return true
+	case CuaBlockedAppUserSourceImportedPrivacyShield:
+		return true
+	case CuaBlockedAppUserSourcePicker:
+		return true
+	case CuaBlockedAppUserSourcePreset:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for CurrentIdentityServerCapabilities.
 const (
 	LocalComputerEnrollmentDaemonId CurrentIdentityServerCapabilities = "local_computer_enrollment_daemon_id"
@@ -9664,9 +9739,14 @@ const (
 	LocalRuntimeDiagnosticErrorCodeLOCALCOMPUTEROFFLINE          LocalRuntimeDiagnosticErrorCode = "LOCAL_COMPUTER_OFFLINE"
 	LocalRuntimeDiagnosticErrorCodeLOCALCOMPUTERUPGRADEREQUIRED  LocalRuntimeDiagnosticErrorCode = "LOCAL_COMPUTER_UPGRADE_REQUIRED"
 	LocalRuntimeDiagnosticErrorCodeRUNTIMEAUTHENTICATIONREQUIRED LocalRuntimeDiagnosticErrorCode = "RUNTIME_AUTHENTICATION_REQUIRED"
+	LocalRuntimeDiagnosticErrorCodeRUNTIMECATALOGEMPTY           LocalRuntimeDiagnosticErrorCode = "RUNTIME_CATALOG_EMPTY"
+	LocalRuntimeDiagnosticErrorCodeRUNTIMECATALOGSTALE           LocalRuntimeDiagnosticErrorCode = "RUNTIME_CATALOG_STALE"
+	LocalRuntimeDiagnosticErrorCodeRUNTIMECATALOGTIMEOUT         LocalRuntimeDiagnosticErrorCode = "RUNTIME_CATALOG_TIMEOUT"
+	LocalRuntimeDiagnosticErrorCodeRUNTIMECATALOGUPSTREAMFAILED  LocalRuntimeDiagnosticErrorCode = "RUNTIME_CATALOG_UPSTREAM_FAILED"
 	LocalRuntimeDiagnosticErrorCodeRUNTIMEDIAGNOSTICFAILED       LocalRuntimeDiagnosticErrorCode = "RUNTIME_DIAGNOSTIC_FAILED"
 	LocalRuntimeDiagnosticErrorCodeRUNTIMEINCOMPATIBLE           LocalRuntimeDiagnosticErrorCode = "RUNTIME_INCOMPATIBLE"
 	LocalRuntimeDiagnosticErrorCodeRUNTIMENOTINSTALLED           LocalRuntimeDiagnosticErrorCode = "RUNTIME_NOT_INSTALLED"
+	LocalRuntimeDiagnosticErrorCodeRUNTIMEPROXYUNREACHABLE       LocalRuntimeDiagnosticErrorCode = "RUNTIME_PROXY_UNREACHABLE"
 )
 
 // Valid indicates whether the value is a known member of the LocalRuntimeDiagnosticErrorCode enum.
@@ -9678,11 +9758,21 @@ func (e LocalRuntimeDiagnosticErrorCode) Valid() bool {
 		return true
 	case LocalRuntimeDiagnosticErrorCodeRUNTIMEAUTHENTICATIONREQUIRED:
 		return true
+	case LocalRuntimeDiagnosticErrorCodeRUNTIMECATALOGEMPTY:
+		return true
+	case LocalRuntimeDiagnosticErrorCodeRUNTIMECATALOGSTALE:
+		return true
+	case LocalRuntimeDiagnosticErrorCodeRUNTIMECATALOGTIMEOUT:
+		return true
+	case LocalRuntimeDiagnosticErrorCodeRUNTIMECATALOGUPSTREAMFAILED:
+		return true
 	case LocalRuntimeDiagnosticErrorCodeRUNTIMEDIAGNOSTICFAILED:
 		return true
 	case LocalRuntimeDiagnosticErrorCodeRUNTIMEINCOMPATIBLE:
 		return true
 	case LocalRuntimeDiagnosticErrorCodeRUNTIMENOTINSTALLED:
+		return true
+	case LocalRuntimeDiagnosticErrorCodeRUNTIMEPROXYUNREACHABLE:
 		return true
 	default:
 		return false
@@ -23390,6 +23480,33 @@ type CrewWindowMetrics struct {
 	WindowDays int        `json:"window_days"`
 }
 
+// CuaBlockedAppEntry defines model for CuaBlockedAppEntry.
+type CuaBlockedAppEntry struct {
+	Id        string                 `json:"id"`
+	Label     string                 `json:"label"`
+	MatchKind CuaBlockedAppMatchKind `json:"match_kind"`
+	Pattern   string                 `json:"pattern"`
+	Source    CuaBlockedAppSource    `json:"source"`
+}
+
+// CuaBlockedAppInput defines model for CuaBlockedAppInput.
+type CuaBlockedAppInput struct {
+	Id        *string                  `json:"id,omitempty"`
+	Label     *string                  `json:"label,omitempty"`
+	MatchKind CuaBlockedAppMatchKind   `json:"match_kind"`
+	Pattern   string                   `json:"pattern"`
+	Source    *CuaBlockedAppUserSource `json:"source,omitempty"`
+}
+
+// CuaBlockedAppMatchKind defines model for CuaBlockedAppMatchKind.
+type CuaBlockedAppMatchKind string
+
+// CuaBlockedAppSource defines model for CuaBlockedAppSource.
+type CuaBlockedAppSource string
+
+// CuaBlockedAppUserSource defines model for CuaBlockedAppUserSource.
+type CuaBlockedAppUserSource string
+
 // CurrentIdentity defines model for CurrentIdentity.
 type CurrentIdentity struct {
 	Account Account `json:"account"`
@@ -28808,6 +28925,30 @@ type LocalComputerWorkspaceGrant struct {
 
 // LocalComputerWorkspaceGrantMode defines model for LocalComputerWorkspaceGrant.Mode.
 type LocalComputerWorkspaceGrantMode string
+
+// LocalCuaBlockedAppsUpdateRequest defines model for LocalCuaBlockedAppsUpdateRequest.
+type LocalCuaBlockedAppsUpdateRequest struct {
+	Entries []CuaBlockedAppInput `json:"entries"`
+}
+
+// LocalCuaBlockedAppsView defines model for LocalCuaBlockedAppsView.
+type LocalCuaBlockedAppsView struct {
+	ComputerId       string               `json:"computer_id"`
+	Entries          []CuaBlockedAppEntry `json:"entries"`
+	FailClosed       bool                 `json:"fail_closed"`
+	FailClosedReason *string              `json:"fail_closed_reason,omitempty"`
+	Online           bool                 `json:"online"`
+	SystemEntries    []CuaBlockedAppEntry `json:"system_entries"`
+	Unsupported      *bool                `json:"unsupported,omitempty"`
+	UpdatedAt        *string              `json:"updated_at,omitempty"`
+}
+
+// LocalCuaRunningAppsView defines model for LocalCuaRunningAppsView.
+type LocalCuaRunningAppsView struct {
+	Apps       []RunningCuaApp `json:"apps"`
+	ComputerId string          `json:"computer_id"`
+	Platform   string          `json:"platform"`
+}
 
 // LocalCustomModelCategory defines model for LocalCustomModelCategory.
 type LocalCustomModelCategory string
@@ -36770,6 +36911,13 @@ type RunLocalHealthCheckupResponse struct {
 	Report LocalHealthReport `json:"report"`
 }
 
+// RunningCuaApp defines model for RunningCuaApp.
+type RunningCuaApp struct {
+	Label     string                 `json:"label"`
+	MatchKind CuaBlockedAppMatchKind `json:"match_kind"`
+	Pattern   string                 `json:"pattern"`
+}
+
 // RuntimeCommand defines model for RuntimeCommand.
 type RuntimeCommand struct {
 	Description *string              `json:"description,omitempty"`
@@ -43975,6 +44123,9 @@ type PostLocalComputerBrowserPairingJSONRequestBody = BrowserPairingStartRequest
 
 // StartLocalComputerCliToolJobJSONRequestBody defines body for StartLocalComputerCliToolJob for application/json ContentType.
 type StartLocalComputerCliToolJobJSONRequestBody = CliToolJobRequest
+
+// SetLocalComputerCuaBlockedAppsJSONRequestBody defines body for SetLocalComputerCuaBlockedApps for application/json ContentType.
+type SetLocalComputerCuaBlockedAppsJSONRequestBody = LocalCuaBlockedAppsUpdateRequest
 
 // InstallLocalComputerDshExtensionJSONRequestBody defines body for InstallLocalComputerDshExtension for application/json ContentType.
 type InstallLocalComputerDshExtensionJSONRequestBody = LocalDshExtensionInstallRequest

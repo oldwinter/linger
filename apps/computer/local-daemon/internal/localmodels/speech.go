@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"mime/multipart"
 	"net"
 	"net/http"
@@ -2172,19 +2173,45 @@ func (s *SpeechLibrary) postTranscription(
 	if modelOut == "" {
 		modelOut = model
 	}
+	if parsed.Duration != nil {
+		d := *parsed.Duration
+		if math.IsNaN(d) || math.IsInf(d, 0) || d < 0 {
+			return SpeechTranscribeResult{}, &SpeechTranscribeError{
+				Code:      "INVALID_TRANSCRIPTION_RESPONSE",
+				Message:   "local speech sidecar returned an invalid audio duration",
+				Retryable: false,
+			}
+		}
+	}
 	segments := make([]wire.LocalAsrTranscribeSegment, 0, len(parsed.Segments))
-	for _, seg := range parsed.Segments {
-		start := seg.Start
-		if start < 0 {
-			start = 0
+	var prevStart, prevEnd float64
+	for i, seg := range parsed.Segments {
+		if math.IsNaN(seg.Start) || math.IsInf(seg.Start, 0) || seg.Start < 0 {
+			return SpeechTranscribeResult{}, &SpeechTranscribeError{
+				Code:      "INVALID_TRANSCRIPTION_RESPONSE",
+				Message:   "local speech sidecar returned an invalid segment start timestamp",
+				Retryable: false,
+			}
 		}
-		end := seg.End
-		if end < start {
-			end = start
+		if math.IsNaN(seg.End) || math.IsInf(seg.End, 0) || seg.End < seg.Start {
+			return SpeechTranscribeResult{}, &SpeechTranscribeError{
+				Code:      "INVALID_TRANSCRIPTION_RESPONSE",
+				Message:   "local speech sidecar returned an invalid segment end timestamp",
+				Retryable: false,
+			}
 		}
+		if i > 0 && (seg.Start < prevStart || seg.End < prevEnd) {
+			return SpeechTranscribeResult{}, &SpeechTranscribeError{
+				Code:      "INVALID_TRANSCRIPTION_RESPONSE",
+				Message:   "local speech sidecar returned non-monotonic segment timestamps",
+				Retryable: false,
+			}
+		}
+		prevStart = seg.Start
+		prevEnd = seg.End
 		segments = append(segments, wire.LocalAsrTranscribeSegment{
-			Start: start,
-			End:   end,
+			Start: seg.Start,
+			End:   seg.End,
 			Text:  seg.Text,
 		})
 	}

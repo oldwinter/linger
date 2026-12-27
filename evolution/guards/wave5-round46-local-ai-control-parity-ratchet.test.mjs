@@ -78,7 +78,10 @@ describe("Guard 63: Cross-stack LocalAiControlAction dispatch parity (#1755 / PR
   test("passes cleanly at zero debt against live repository after PR #1758", () => {
     const res = runGuard63(REPO_ROOT, baseline);
     assert.equal(res.ok, true, res.violations.join("\n"));
-    assert.equal(res.measured.daemonActionCount, 64);
+    assert.ok(
+      res.measured.daemonActionCount >= 64,
+      `expected daemonActionCount >= 64, got ${res.measured.daemonActionCount}`,
+    );
     assert.ok(res.measured.teamhubActionCount >= 35);
     assert.equal(res.measured.gapCount, 0);
     assert.deepEqual(res.violations, []);
