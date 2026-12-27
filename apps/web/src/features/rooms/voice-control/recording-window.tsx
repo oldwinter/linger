@@ -52,6 +52,20 @@ const LazyRecordingMemoPanel = lazy(async () => {
   return { default: RecordingMemoPanel };
 });
 
+const LazyRecordingCallAutoStopNotice = lazy(async () => {
+  const { RecordingCallAutoStopNotice } =
+    await import("@/features/voice-settings/dictation-call-capture-lingerx/dictation-call-capture-section");
+  return { default: RecordingCallAutoStopNotice };
+});
+
+function hasDesktopCallDetector(): boolean {
+  if (typeof window === "undefined") return false;
+  const candidate = (
+    window as { lingerDesktop?: { meetingCallDetector?: unknown } }
+  ).lingerDesktop?.meetingCallDetector;
+  return typeof candidate === "object" && candidate !== null;
+}
+
 // Inner height that keeps the docked title bar and recording controls visible.
 const collapsedPipHeight = 104;
 interface ExpandedPipSize {
@@ -318,6 +332,18 @@ export default function RecordingWindow({
               : undefined
       }
     >
+      {status === "recording" && hasDesktopCallDetector() ? (
+        <Suspense fallback={null}>
+          <LazyRecordingCallAutoStopNotice
+            onEndRecording={() => {
+              const latestVoice = voiceRef.current;
+              if (latestVoice) {
+                void endRecording(latestVoice).catch(() => undefined);
+              }
+            }}
+          />
+        </Suspense>
+      ) : null}
       <RecordingPanel
         autoStart={windowState.autoStart}
         coachClient={coachClient}
