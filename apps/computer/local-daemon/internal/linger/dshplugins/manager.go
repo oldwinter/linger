@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -160,6 +161,9 @@ type ManagerOptions struct {
 	DSHPackageRoot    string
 	ResolveDSH        DSHRuntimeLookup
 	HostEnv           map[string]string
+	RegionFile        string
+	LegacyRegionFile  string
+	RegionEnv         map[string]string
 	HostPlatform      string
 	HTTPClient        *http.Client
 	Recorder          *networkactivity.Ledger
@@ -180,6 +184,9 @@ type Manager struct {
 	explicitPkgRoot   string
 	resolveDSH        DSHRuntimeLookup
 	hostEnv           map[string]string
+	regionFile        string
+	legacyRegionFile  string
+	regionEnv         map[string]string
 	hostPlatform      string
 	httpClient        *http.Client
 	recorder          *networkactivity.Ledger
@@ -224,6 +231,26 @@ func NewManager(opts ManagerOptions) *Manager {
 	if platform == "" {
 		platform = currentNodePlatform()
 	}
+	// Managed services supply the installer's paths separately from the
+	// runtime environment. Keep this configuration out of subprocesses.
+	current, legacy := strings.TrimSpace(opts.RegionFile), strings.TrimSpace(opts.LegacyRegionFile)
+	regionEnv := opts.RegionEnv
+	if current == "" && legacy == "" {
+		stateDir, _ := artifact.LookupEnv(envCopy, "LINGER_LOCALMODELS_STATE")
+		stateDir = strings.TrimSpace(stateDir)
+		home := localmodels.LingerHomeFromStateDir(stateDir)
+		if stateDir == "" {
+			root, _ := artifact.LookupEnv(envCopy, "LINGER_HOME")
+			if trimmed := strings.TrimSpace(root); filepath.IsAbs(trimmed) {
+				home = trimmed
+			}
+		}
+		current, legacy = artifact.RegionFiles(home)
+		if regionEnv == nil {
+			regionEnv = envCopy
+		}
+	}
+	region, _ := artifact.LookupEnv(regionEnv, "SIMPLEX_REGION")
 	return &Manager{
 		inProcLock:        make(chan struct{}, 1),
 		stateDir:          strings.TrimSpace(opts.StateDir),
@@ -231,6 +258,9 @@ func NewManager(opts ManagerOptions) *Manager {
 		explicitPkgRoot:   strings.TrimSpace(opts.DSHPackageRoot),
 		resolveDSH:        opts.ResolveDSH,
 		hostEnv:           envCopy,
+		regionFile:        current,
+		legacyRegionFile:  legacy,
+		regionEnv:         map[string]string{"SIMPLEX_REGION": region},
 		hostPlatform:      platform,
 		httpClient:        opts.HTTPClient,
 		recorder:          opts.Recorder,
@@ -1559,20 +1589,21 @@ func (m *Manager) installRegistry(spec validatedInstallSpec) string {
 	if spec.Registry != "" || spec.SourceType == "git" {
 		return spec.Registry
 	}
-	stateDir, _ := artifact.LookupEnv(m.hostEnv, "LINGER_LOCALMODELS_STATE")
-	home := localmodels.LingerHomeFromStateDir(stateDir)
-	if root, _ := artifact.LookupEnv(m.hostEnv, "LINGER_HOME"); stateDir == "" && filepath.IsAbs(root) {
-		home = root
-	}
-	current, legacy := artifact.RegionFiles(home)
-	if artifact.ReadDownloadSourceState(m.hostEnv, current, legacy, m.now()).EffectiveRegion == "cn" {
+	if artifact.ReadDownloadSourceState(m.regionEnv, m.regionFile, m.legacyRegionFile, m.now()).EffectiveRegion == "cn" {
 		return artifact.NPMChinaMirror
 	}
 	return ""
 }
 
-// installCommandError keeps subprocess output private. pnpm can put machine
-// codes on either stream and wrap a specific timeout in a generic resolver error.
+var (
+	installANSI       = regexp.MustCompile(`\x1b\[[0-9;:]*m`)
+	installBuildError = regexp.MustCompile(`(?i)\b(?:allowBuilds|ignored build scripts|build-blocked|ERR_PNPM_IGNORED_BUILDS|ERR_PNPM_IGNORED_BUILD_SCRIPTS|ERR_PNPM_BUILD_BLOCKED)\b`)
+	// Node may emit only the native Error or TypeError diagnostic, without a code.
+	installFetchError = regexp.MustCompile(`(?im)^[ \t]*(?:(?:TypeError|Error):[ \t]*)?(?:socket hang up|fetch failed)[.!;]?[ \t\r]*$`)
+)
+
+// installCommandError keeps subprocess output private. A final pnpm response
+// takes precedence over transient network warnings, which can be on either stream.
 func installCommandError(stdout, stderr string, err error) error {
 	const timeout = "Extension installation timed out. Please try again."
 	if errors.Is(err, context.Canceled) {
@@ -1582,27 +1613,47 @@ func installCommandError(stdout, stderr string, err error) error {
 	if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &networkErr) && networkErr.Timeout()) {
 		return newCodedError(ErrCodeInstallTimeout, timeout, err)
 	}
-	detail := stderr + " " + err.Error()
-	lower := strings.ToLower(detail)
-	if strings.Contains(lower, "allowbuilds") || strings.Contains(lower, "ignored build scripts") || strings.Contains(lower, "build-blocked") {
+	detail := installANSI.ReplaceAllString(stdout+"\n"+stderr+"\n"+err.Error(), "")
+	if installBuildError.MatchString(detail) {
 		return newCodedError(ErrCodeBuildScriptsBlocked, "This extension wants to run custom setup scripts during installation, which are strictly blocked for your safety.", err)
 	}
 	var dnsErr *net.DNSError
 	var opErr *net.OpError
-	unreachable := errors.As(err, &dnsErr) || errors.As(err, &opErr)
-	for code := range strings.FieldsFuncSeq(detail+" "+stdout, func(r rune) bool {
-		return unicode.IsSpace(r) || strings.ContainsRune(`:,()[]{}"'=`, r)
+	transport := ""
+	if errors.As(err, &dnsErr) || errors.As(err, &opErr) || installFetchError.MatchString(detail) {
+		transport = ErrCodeRegistryNetworkError
+	}
+	var terminal string
+	for code := range strings.FieldsFuncSeq(detail, func(r rune) bool {
+		return r != '_' && !unicode.IsLetter(r) && !unicode.IsDigit(r)
 	}) {
 		switch code {
-		case "ETIMEDOUT", "ESOCKETTIMEDOUT", "ERR_SOCKET_TIMEOUT", "ERR_PNPM_FETCH_504":
-			return newCodedError(ErrCodeInstallTimeout, timeout, err)
-		case "ERR_PNPM_RESOLVING_NPM_RESOLVER_NETWORK_ERROR", "ECONNRESET", "ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "ENETUNREACH", "EHOSTUNREACH":
-			unreachable = true
+		case "ETIMEDOUT", "ESOCKETTIMEDOUT", "ERR_SOCKET_TIMEOUT", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT":
+			transport = ErrCodeInstallTimeout
+		case "ERR_PNPM_RESOLVING_NPM_RESOLVER_NETWORK_ERROR", "ERR_PNPM_META_FETCH_FAIL", "META_FETCH_FAIL", "UND_ERR_SOCKET",
+			"ECONNRESET", "ECONNREFUSED", "ECONNABORTED", "ENOTFOUND", "EAI_AGAIN", "ENETUNREACH", "EHOSTUNREACH":
+			if transport == "" {
+				transport = ErrCodeRegistryNetworkError
+			}
+		case "ERR_PNPM_FETCH_408", "ERR_PNPM_FETCH_504":
+			terminal = ErrCodeInstallTimeout
+		case "ERR_PNPM_FETCH_502", "ERR_PNPM_FETCH_503":
+			terminal = ErrCodeRegistryNetworkError
+		case "ERR_PNPM_FETCH_401", "ERR_PNPM_FETCH_403", "E401", "E403":
+			terminal = ErrCodeInstallFailed
 		case "ERR_PNPM_FETCH_404", "ERR_PNPM_NO_MATCHING_VERSION", "ERR_PNPM_NO_VERSIONS", "E404", "ETARGET":
-			return newCodedError(ErrCodeInvalidPackageSpec, "The requested extension package or version was not found.", err)
+			terminal = ErrCodeInvalidPackageSpec
 		}
 	}
-	if unreachable {
+	if terminal == "" {
+		terminal = transport
+	}
+	switch terminal {
+	case ErrCodeInvalidPackageSpec:
+		return newCodedError(ErrCodeInvalidPackageSpec, "The requested extension package or version was not found.", err)
+	case ErrCodeInstallTimeout:
+		return newCodedError(ErrCodeInstallTimeout, timeout, err)
+	case ErrCodeRegistryNetworkError:
 		return newCodedError(ErrCodeRegistryNetworkError, "Could not reach the extension registry. Check your connection and try again.", err)
 	}
 	return newCodedError(ErrCodeInstallFailed, "Could not install the extension.", err)

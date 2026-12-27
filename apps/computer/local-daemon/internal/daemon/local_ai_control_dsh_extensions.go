@@ -37,13 +37,21 @@ func (c *LocalAiController) getDSHPluginsManager() *dshplugins.Manager {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.dshPlugins == nil {
-		c.dshPlugins = dshplugins.NewManager(dshplugins.ManagerOptions{
-			StateDir:   c.stateDir,
-			ResolveDSH: c.dshRuntimeLookup,
-			Now:        c.now,
-		})
+		c.dshPlugins = dshplugins.NewManager(c.dshManagerOptionsLocked())
 	}
 	return c.dshPlugins
+}
+
+func (c *LocalAiController) dshManagerOptionsLocked() dshplugins.ManagerOptions {
+	opts := dshplugins.ManagerOptions{StateDir: c.stateDir, ResolveDSH: c.dshRuntimeLookup, Now: c.now}
+	// SetHubSearchConfig holds the daemon's download-source configuration,
+	// including installer paths unavailable in a managed service environment.
+	if p2 := c.p2; p2 != nil {
+		opts.RegionFile = p2.hubSearchRegionFile
+		opts.LegacyRegionFile = p2.hubSearchLegacyRegionFile
+		opts.RegionEnv = p2.hubSearchEnv
+	}
+	return opts
 }
 
 func (c *LocalAiController) dshExtensionsList(ctx context.Context) (map[string]any, error) {

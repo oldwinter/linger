@@ -36,6 +36,28 @@ func TestInstallCommandFailures(t *testing.T) {
 		{"missing package", "", "ERR_PNPM_FETCH_404", exit, "INVALID_PACKAGE_SPEC"},
 		{"missing version", "", "ERR_PNPM_NO_MATCHING_VERSION", exit, "INVALID_PACKAGE_SPEC"},
 		{"build blocked", "", "build-blocked", exit, "BUILD_SCRIPTS_BLOCKED"},
+		{"stdout build warning", "Ignored build scripts: helper", "ETIMEDOUT", exit, "BUILD_SCRIPTS_BLOCKED"},
+		{"stdout build code", "ERR_PNPM_IGNORED_BUILDS", "", exit, "BUILD_SCRIPTS_BLOCKED"},
+		{"stderr build config", "ECONNRESET", "allowBuilds", exit, "BUILD_SCRIPTS_BLOCKED"},
+		{"retry then missing", "", "WARN ETIMEDOUT.\nERR_PNPM_FETCH_404", exit, "INVALID_PACKAGE_SPEC"},
+		{"retry on stderr", "ERR_PNPM_NO_MATCHING_VERSION", "ETIMEDOUT", exit, "INVALID_PACKAGE_SPEC"},
+		{"typed timeout wins", "ERR_PNPM_FETCH_404", "", &net.DNSError{IsTimeout: true}, "INSTALL_TIMEOUT"},
+		{"deadline wins", "", "ERR_PNPM_FETCH_404", context.DeadlineExceeded, "INSTALL_TIMEOUT"},
+		{"colored code", "", "\x1b[31;1mERR_PNPM_FETCH_404\x1b[0m:", exit, "INVALID_PACKAGE_SPEC"},
+		{"punctuation", "", "error=ECONNABORTED;", exit, "REGISTRY_NETWORK_ERROR"},
+		{"bad gateway", "", "ERR_PNPM_FETCH_502", exit, "REGISTRY_NETWORK_ERROR"},
+		{"unavailable", "ERR_PNPM_FETCH_503", "", exit, "REGISTRY_NETWORK_ERROR"},
+		{"gateway timeout", "", "ERR_PNPM_FETCH_504", exit, "INSTALL_TIMEOUT"},
+		{"meta fetch", "", "ERR_PNPM_META_FETCH_FAIL", exit, "REGISTRY_NETWORK_ERROR"},
+		{"undici socket", "", "UND_ERR_SOCKET.", exit, "REGISTRY_NETWORK_ERROR"},
+		{"connect timeout", "UND_ERR_CONNECT_TIMEOUT", "", exit, "INSTALL_TIMEOUT"},
+		{"headers timeout", "", "UND_ERR_HEADERS_TIMEOUT", exit, "INSTALL_TIMEOUT"},
+		{"body timeout", "", "UND_ERR_BODY_TIMEOUT", exit, "INSTALL_TIMEOUT"},
+		{"node socket", "", "Error: socket hang up", exit, "REGISTRY_NETWORK_ERROR"},
+		{"node fetch", "TypeError: fetch failed", "", exit, "REGISTRY_NETWORK_ERROR"},
+		{"unrelated prose", "previous fetch failed unexpectedly", "", exit, "EXTENSION_INSTALL_FAILED"},
+		{"unauthorized", "ETIMEDOUT", "ERR_PNPM_FETCH_401", exit, "EXTENSION_INSTALL_FAILED"},
+		{"forbidden", "ERR_PNPM_FETCH_403", "ERR_PNPM_META_FETCH_FAIL", exit, "EXTENSION_INSTALL_FAILED"},
 		{"unknown", "", "NOT_ETIMEDOUT EAI_AGAIN_SUFFIX", exit, "EXTENSION_INSTALL_FAILED"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -46,7 +68,7 @@ func TestInstallCommandFailures(t *testing.T) {
 				HostEnv:        map[string]string{},
 				PnpmLookup:     func(map[string]string) string { return filepath.Join(root, "pnpm") },
 				CommandRunner: func(context.Context, string, []string, map[string]string, string) (string, string, error) {
-					return tc.stdout, tc.stderr + " /private/fixture-only/path", tc.err
+					return tc.stdout, tc.stderr + "\n/private/fixture-only/path", tc.err
 				},
 			})
 			res, err := mgr.Install(t.Context(), InstallRequest{PackageName: "@deepseek-ai/dsh-feishu"})
@@ -76,6 +98,7 @@ func TestInstallRegistryBoundaries(t *testing.T) {
 		mirror         bool
 	}{
 		{"legacy user preference", "", true},
+		{"blank state directory", " \t ", true},
 		{"unrelated state directory", filepath.Join(home, "custom", "state"), false},
 		{"relative state directory", "runtime/localmodels/state", false},
 	} {
@@ -85,14 +108,14 @@ func TestInstallRegistryBoundaries(t *testing.T) {
 				StateDir:       t.TempDir(),
 				DSHPackageRoot: root,
 				DSHBinaryPath:  filepath.Join(root, "dsh"),
-				HostEnv:        map[string]string{"LINGER_HOME": home, "LINGER_LOCALMODELS_STATE": tc.stateDir},
+				HostEnv:        map[string]string{"LINGER_HOME": " " + home + " ", "LINGER_LOCALMODELS_STATE": tc.stateDir},
 				PnpmLookup:     func(map[string]string) string { return filepath.Join(root, "pnpm") },
 				CommandRunner: func(_ context.Context, _ string, args []string, _ map[string]string, _ string) (string, string, error) {
 					ran = true
 					if slices.Contains(args, "--registry=https://registry.npmmirror.com") != tc.mirror {
 						t.Errorf("unexpected registry in %v", args)
 					}
-					return "", "", context.Canceled
+					return "ETIMEDOUT", "ERR_PNPM_FETCH_404", context.Canceled
 				},
 			})
 			req := InstallRequest{SourceType: "official", PackageName: "@deepseek-ai/dsh-feishu", Registry: "https://registry.npmmirror.com"}

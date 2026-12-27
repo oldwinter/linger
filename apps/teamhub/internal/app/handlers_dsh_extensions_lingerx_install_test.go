@@ -1,7 +1,10 @@
 package app
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -32,6 +35,8 @@ func TestDshExtensionsInstallErrors(t *testing.T) {
 		{"EXTENSION_INSTALL_FAILED", http.StatusBadGateway, http.StatusBadGateway},
 		{"INVALID_PACKAGE_SPEC", http.StatusBadRequest, http.StatusBadRequest},
 		{"BUILD_SCRIPTS_BLOCKED", http.StatusConflict, http.StatusConflict},
+		{"AIRGAP_BLOCKED", http.StatusForbidden, http.StatusForbidden},
+		{"LEGACY_INSTALL_ERROR", http.StatusInternalServerError, http.StatusBadGateway},
 	} {
 		t.Run(tc.code+"/"+http.StatusText(tc.upstream), func(t *testing.T) {
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -54,6 +59,30 @@ func TestDshExtensionsInstallErrors(t *testing.T) {
 			}
 			if body.Error.Message == "" || strings.Contains(rec.Body.String(), "fixture-only") {
 				t.Fatalf("unsafe or empty error response: %s", rec.Body)
+			}
+		})
+	}
+}
+
+func TestDshExtensionsInstallTransportErrors(t *testing.T) {
+	for _, tc := range []struct {
+		err    error
+		status int
+		code   string
+	}{
+		{fmt.Errorf("fixture-only: %w", context.DeadlineExceeded), http.StatusGatewayTimeout, "DAEMON_REQUEST_TIMEOUT"},
+		{errors.New("fixture-only connection failure"), http.StatusBadGateway, "DAEMON_REQUEST_FAILED"},
+		{&nodeServicesStatusError{StatusCode: http.StatusServiceUnavailable, Message: "fixture-only"}, http.StatusServiceUnavailable, "COMPUTER_OFFLINE"},
+	} {
+		t.Run(tc.code, func(t *testing.T) {
+			c, rec := localAiTestContext(http.MethodPost, "/", nil, nil)
+			newLocalAiLabTestApp("", "").writeDshExtensionInstallError(c, tc.err)
+			var body struct {
+				Error struct{ Code, Message string }
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil || rec.Code != tc.status || body.Error.Code != tc.code ||
+				body.Error.Message == "" || strings.Contains(rec.Body.String(), "fixture-only") {
+				t.Fatalf("expected safe %d %s, got %d %s", tc.status, tc.code, rec.Code, rec.Body)
 			}
 		})
 	}

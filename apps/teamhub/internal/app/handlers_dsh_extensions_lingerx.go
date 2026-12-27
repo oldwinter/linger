@@ -194,7 +194,9 @@ func (a *App) writeDshExtensionInstallError(c *gin.Context, err error) {
 		case "BUILD_SCRIPTS_BLOCKED":
 			a.writeError(c, http.StatusConflict, upstream.Code, "Extension setup scripts are blocked for your safety.")
 		default:
-			a.writeDshExtensionsUpstreamError(c, err, fallback)
+			a.writeDshExtensionsUpstreamError(c, &nodeServicesStatusError{
+				StatusCode: upstream.StatusCode, Code: upstream.Code,
+			}, fallback)
 		}
 		return
 	}
