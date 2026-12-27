@@ -1127,6 +1127,128 @@ func (q *Queries) ListRunningRoomIDsForTenantAccount(ctx context.Context, arg Li
 	return items, nil
 }
 
+const listRunningRoomOpenActivitiesForTenantAccount = `-- name: ListRunningRoomOpenActivitiesForTenantAccount :many
+WITH active_meta_runs AS MATERIALIZED (
+  SELECT run.run_id,
+         context.room_id::text AS room_id,
+         run.status_room_id::text AS status_room_id
+  FROM agent_local_runs run
+  JOIN agent_execution_contexts context
+    ON context.context_key = run.context_key
+   AND context.context_kind = 'meta'
+   AND context.tenant_id = $1::text
+  WHERE run.status = 'running'
+    AND run.status_room_id IS NOT NULL
+    AND context.room_id = ANY($2::text[])
+    AND NOT agent_local_run_replied(run.run_id)
+),
+active_task_runs AS MATERIALIZED (
+  SELECT alter_ego_run.run_id,
+         coalesce(task_room.parent_room_id, task_room.id)::text AS room_id,
+         task_room.id::text AS status_room_id
+  FROM work_items item
+  JOIN task_execution_generations generation
+    ON generation.task_id = item.id
+   AND generation.tenant_id = item.tenant_id
+   AND generation.generation = item.task_execution_generation
+  JOIN agent_execution_contexts alter_ego_context
+    ON alter_ego_context.tenant_id = item.tenant_id
+   AND alter_ego_context.context_kind = 'alter_ego'
+   AND alter_ego_context.agent_actor_id = generation.result_agent_actor_id
+   AND alter_ego_context.task_id = item.id
+  JOIN agent_local_runs alter_ego_run
+    ON alter_ego_run.context_key = alter_ego_context.context_key
+   AND alter_ego_run.status = 'running'
+  CROSS JOIN LATERAL (
+    SELECT origin.room_id
+    FROM work_item_room_links origin
+    WHERE origin.work_item_id = item.id
+      AND origin.tenant_id = item.tenant_id
+      AND origin.link_type = 'origin'
+    UNION
+    SELECT live.home_room_id AS room_id
+    FROM voice_live_tasks live
+    WHERE live.work_item_id = item.id
+  ) task_link
+  JOIN rooms task_room
+    ON task_room.id = task_link.room_id
+   AND task_room.tenant_id = item.tenant_id
+   AND task_room.deleted_at IS NULL
+   AND task_room.deletion_started_at IS NULL
+  WHERE item.tenant_id = $1::text
+    AND item.kind = 'task'
+    AND item.archived_at IS NULL
+    AND NOT item.quiet
+    AND item.task_execution_generation IS NOT NULL
+    AND item.task_execution_status = 'running'
+    AND coalesce(task_room.parent_room_id, task_room.id) = ANY($2::text[])
+),
+active_runs AS (
+  SELECT run_id, room_id, status_room_id FROM active_meta_runs
+  UNION ALL
+  SELECT run_id, room_id, status_room_id FROM active_task_runs
+)
+SELECT run.room_id,
+       run.status_room_id,
+       started.event_ordinal,
+       started.payload
+FROM active_runs run
+JOIN agent_runtime_status_events started
+  ON started.local_run_id = run.run_id
+ AND started.event_type = 'activity.started'
+ AND started.activity_id IS NOT NULL
+WHERE NOT EXISTS (
+  SELECT 1
+  FROM agent_runtime_status_events finished
+  WHERE finished.local_run_id = started.local_run_id
+    AND finished.activity_id = started.activity_id
+    AND finished.event_type = 'activity.finished'
+)
+ORDER BY run.room_id, started.event_ordinal DESC
+`
+
+type ListRunningRoomOpenActivitiesForTenantAccountParams struct {
+	TenantID string   `json:"tenant_id"`
+	RoomIds  []string `json:"room_ids"`
+}
+
+type ListRunningRoomOpenActivitiesForTenantAccountRow struct {
+	RoomID       string `json:"room_id"`
+	StatusRoomID string `json:"status_room_id"`
+	EventOrdinal int64  `json:"event_ordinal"`
+	Payload      []byte `json:"payload"`
+}
+
+// Currently open (started and not yet finished) activity.started events for
+// active running Meta Runs and visible running background Tasks whose Room ID
+// is in the caller's authorized running_room_ids set. TeamHub classifies these
+// server-side into a strict bounded enum (shell or python) and never returns
+// raw command strings in room-activity responses.
+func (q *Queries) ListRunningRoomOpenActivitiesForTenantAccount(ctx context.Context, arg ListRunningRoomOpenActivitiesForTenantAccountParams) ([]ListRunningRoomOpenActivitiesForTenantAccountRow, error) {
+	rows, err := q.db.Query(ctx, listRunningRoomOpenActivitiesForTenantAccount, arg.TenantID, arg.RoomIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListRunningRoomOpenActivitiesForTenantAccountRow{}
+	for rows.Next() {
+		var i ListRunningRoomOpenActivitiesForTenantAccountRow
+		if err := rows.Scan(
+			&i.RoomID,
+			&i.StatusRoomID,
+			&i.EventOrdinal,
+			&i.Payload,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listTenantRunningTasks = `-- name: ListTenantRunningTasks :many
 WITH caller AS MATERIALIZED (
   SELECT a.id, a.tenant_id

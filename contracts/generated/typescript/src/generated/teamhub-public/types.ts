@@ -21276,6 +21276,11 @@ export interface components {
       /** @enum {string} */
       status: "running" | "waiting_for_approval";
     };
+    /**
+     * @description Strict bounded execution category of a running Room's currently active tool call (shell command or Python script).
+     * @enum {string}
+     */
+    RoomRunningActivityKind: "shell" | "python";
     TenantRoomActivity: {
       /** @description Room IDs with at least one visible active (queued or running) Local Run in an active Room Agent membership that has not replied (see RoomRunStatus.replied). Work in a Thread counts for its parent Room. An empty array means no visible Room is working. */
       running_room_ids: string[];
@@ -21285,6 +21290,10 @@ export interface components {
       failed_rooms?: components["schemas"]["TenantFailedRoomRun"][];
       /** @description Non-quiet background Tasks currently running (or waiting for approval) for visible Rooms in this Tenant, oldest first. Optional for backward compatibility with older clients. */
       running_tasks?: components["schemas"]["TenantRunningTask"][];
+      /** @description Optional map of running Room ID (or active Thread Room ID) to its currently active bounded tool execution category (shell or python), derived server-side without exposing raw commands or arguments. Rooms currently thinking or running other tools are omitted. Optional for backward compatibility with older clients. */
+      running_room_activities?: {
+        [key: string]: components["schemas"]["RoomRunningActivityKind"];
+      };
     };
     DismissTenantFailedRoomRunsRequest: {
       /** @description Specific failed Local Run IDs to dismiss for the signed-in Human in this Tenant. */

@@ -22,6 +22,9 @@ import {
 import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
 import { Icon } from "@/components/ui/icon";
 import { suppressFollowUpClick } from "@/components/ui/suppress-follow-up-click";
+// LingerX: shared dynamic activity loading ring for live streaming dock.
+import { AgentActivityLoadingRing } from "../activity-ring-lingerx/agent-activity-loading-ring";
+import { deriveLiveActivityKindFromPresentationEvents } from "../activity-ring-lingerx/activity-ring-classifier";
 import { useRoomRenderTiming } from "../room-render-timing";
 import { cn } from "@/lib/cn";
 import type { Translate } from "@/i18n/language";
@@ -2105,6 +2108,27 @@ function ForegroundExecutionSection({
       ? waitingElapsedByEntryKey.get(shownEntry.key)
       : undefined;
   const shownWaitingStale = Boolean(shownWaitingElapsed?.isStale);
+  // LingerX: derive zero-lag live shell/python activity directly from streamed presentation events.
+  const shownLiveActivityRingKind = useMemo(() => {
+    if (
+      !shownEntry ||
+      shownEntry.waitingForDecision ||
+      shownWaitingStale ||
+      !shownLiveRun ||
+      !shownEntry.runtimeStatus ||
+      !isLiveAgentRunStatus(shownEntry.runtimeStatus)
+    ) {
+      return undefined;
+    }
+    return deriveLiveActivityKindFromPresentationEvents(
+      runtimePresentationEventsByRunStatusId[shownLiveRun.id],
+    );
+  }, [
+    runtimePresentationEventsByRunStatusId,
+    shownEntry,
+    shownLiveRun,
+    shownWaitingStale,
+  ]);
   const shownActivity = shownEntry?.runtimeStatus
     ? {
         runStatusId: shownEntry.runtimeStatus.runStatus.id,
@@ -2239,6 +2263,14 @@ function ForegroundExecutionSection({
               );
             }}
           />
+          {shownLiveActivityRingKind ? (
+            <AgentActivityLoadingRing
+              activity={shownLiveActivityRingKind}
+              data-testid="dock-activity-ring"
+              decorative
+              size="compact"
+            />
+          ) : null}
           <StatusLineTextRoll
             className="h-[21px] min-w-0 flex-1"
             current={displayLineCurrent}

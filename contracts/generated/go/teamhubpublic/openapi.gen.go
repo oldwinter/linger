@@ -14324,6 +14324,24 @@ func (e RoomRunVisibilityKind) Valid() bool {
 	}
 }
 
+// Defines values for RoomRunningActivityKind.
+const (
+	RoomRunningActivityKindPython RoomRunningActivityKind = "python"
+	RoomRunningActivityKindShell  RoomRunningActivityKind = "shell"
+)
+
+// Valid indicates whether the value is a known member of the RoomRunningActivityKind enum.
+func (e RoomRunningActivityKind) Valid() bool {
+	switch e {
+	case RoomRunningActivityKindPython:
+		return true
+	case RoomRunningActivityKindShell:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for RoomSidebarSortMode.
 const (
 	RoomSidebarSortModeDefault      RoomSidebarSortMode = "default"
@@ -36590,6 +36608,9 @@ type RoomRunUsageSummary struct {
 // RoomRunVisibilityKind Presentation classification for a Room Run status dock: foreground for active human chat or human-steered work, starting while queued or cold-starting before provider readiness, and background_* for quiet special wakes.
 type RoomRunVisibilityKind string
 
+// RoomRunningActivityKind Strict bounded execution category of a running Room's currently active tool call (shell command or Python script).
+type RoomRunningActivityKind string
+
 // RoomSeq Monotonically increasing sequence allocated within one Room.
 type RoomSeq = int64
 
@@ -39276,6 +39297,9 @@ type TenantRoomActivity struct {
 
 	// FailedRooms Structured details for each failed Room in failed_room_ids (latest failed Local Run in the last 7 days with no running Local Run). Optional for backward compatibility with older clients.
 	FailedRooms *[]TenantFailedRoomRun `json:"failed_rooms,omitempty"`
+
+	// RunningRoomActivities Optional map of running Room ID (or active Thread Room ID) to its currently active bounded tool execution category (shell or python), derived server-side without exposing raw commands or arguments. Rooms currently thinking or running other tools are omitted. Optional for backward compatibility with older clients.
+	RunningRoomActivities *map[string]RoomRunningActivityKind `json:"running_room_activities,omitempty"`
 
 	// RunningRoomIds Room IDs with at least one visible active (queued or running) Local Run in an active Room Agent membership that has not replied (see RoomRunStatus.replied). Work in a Thread counts for its parent Room. An empty array means no visible Room is working.
 	RunningRoomIds []string `json:"running_room_ids"`

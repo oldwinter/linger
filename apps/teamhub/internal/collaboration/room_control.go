@@ -348,10 +348,22 @@ func (s *Service) TenantRoomActivity(ctx context.Context, accountID, tenantID st
 	if err := g.Wait(); err != nil {
 		return httpapi.TenantRoomActivity{}, err
 	}
-	return buildTenantRoomActivity(workingIDs, failedRows, taskRows), nil
+	// LingerX: classify open shell/python activities only when at least one Room is running.
+	var openActivityRows []store.ListRunningRoomOpenActivitiesForTenantAccountRow
+	if len(workingIDs) > 0 {
+		var err error
+		openActivityRows, err = s.queries.ListRunningRoomOpenActivitiesForTenantAccount(ctx, store.ListRunningRoomOpenActivitiesForTenantAccountParams{
+			TenantID: tenantID,
+			RoomIds:  workingIDs,
+		})
+		if err != nil {
+			return httpapi.TenantRoomActivity{}, internal("load running Room tool activities", err)
+		}
+	}
+	return buildTenantRoomActivity(workingIDs, failedRows, taskRows, openActivityRows), nil
 }
 
-// tenantRoomActivity runs the three activity queries sequentially so callers
+// tenantRoomActivity runs the activity queries sequentially so callers
 // bound to a single-connection pgx.Tx never issue concurrent queries on one
 // transaction.
 func tenantRoomActivity(ctx context.Context, queries *store.Queries, accountID, tenantID string) (httpapi.TenantRoomActivity, error) {
@@ -367,22 +379,37 @@ func tenantRoomActivity(ctx context.Context, queries *store.Queries, accountID, 
 	if err != nil {
 		return httpapi.TenantRoomActivity{}, internal("load running Tasks activity", err)
 	}
-	return buildTenantRoomActivity(workingIDs, failedRows, taskRows), nil
+	var openActivityRows []store.ListRunningRoomOpenActivitiesForTenantAccountRow
+	if len(workingIDs) > 0 {
+		openActivityRows, err = queries.ListRunningRoomOpenActivitiesForTenantAccount(ctx, store.ListRunningRoomOpenActivitiesForTenantAccountParams{
+			TenantID: tenantID,
+			RoomIds:  workingIDs,
+		})
+		if err != nil {
+			return httpapi.TenantRoomActivity{}, internal("load running Room tool activities", err)
+		}
+	}
+	return buildTenantRoomActivity(workingIDs, failedRows, taskRows, openActivityRows), nil
 }
 
 func buildTenantRoomActivity(
 	workingIDs []string,
 	failedRows []store.ListFailedRoomRunsForTenantAccountRow,
 	taskRows []store.ListTenantRunningTasksRow,
+	openActivityRows []store.ListRunningRoomOpenActivitiesForTenantAccountRow,
 ) httpapi.TenantRoomActivity {
 	failedIDs, failedRooms := tenantFailedRoomModels(failedRows, workingIDs)
 	runningTasks := tenantRunningTaskModels(taskRows)
-	return httpapi.TenantRoomActivity{
+	activity := httpapi.TenantRoomActivity{
 		RunningRoomIds: workingIDs,
 		FailedRoomIds:  failedIDs,
 		FailedRooms:    &failedRooms,
 		RunningTasks:   &runningTasks,
 	}
+	if roomActivities := DeriveRunningRoomActivities(openActivityRows, workingIDs); len(roomActivities) > 0 {
+		activity.RunningRoomActivities = &roomActivities
+	}
+	return activity
 }
 
 // DismissTenantFailedRoomRuns idempotently persists per-Human dismissals for

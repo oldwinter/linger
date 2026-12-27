@@ -27,6 +27,27 @@ components:
           description: Non-quiet background Tasks currently running (or waiting for approval) for visible Rooms in this Tenant, oldest first. Optional for backward compatibility with older clients.
           items:
             $ref: "#/components/schemas/TenantRunningTask"
+        running_room_activities:
+          type: object
+          description: >-
+            Optional map of running Room ID (or active Thread Room ID) to its
+            currently active bounded tool execution category (shell or python),
+            derived server-side without exposing raw commands or arguments.
+            Rooms currently thinking or running other tools are omitted.
+            Optional for backward compatibility with older clients.
+          additionalProperties:
+            $ref: "#/components/schemas/RoomRunningActivityKind"
+    RoomRunningActivityKind:
+      type: string
+      description: >-
+        Strict bounded execution category of a running Room's currently active
+        tool call (shell command or Python script).
+      enum:
+        - shell
+        - python
+      x-enum-varnames:
+        - RoomRunningActivityKindShell
+        - RoomRunningActivityKindPython
     TenantFailedRoomRun:
       type: object
       additionalProperties: false

@@ -1050,3 +1050,87 @@ SELECT publish_teamhub_realtime_wake('agent-inbox:all', sqlc.arg(kind)::text, sq
 
 -- name: PublishRoomRunStatusInvalidation :exec
 SELECT publish_teamhub_realtime_wake('tenant:' || sqlc.arg(tenant_id)::text, 'invalidate.room-run-status', sqlc.arg(room_id)::text, 0, 0);
+
+-- name: ListRunningRoomOpenActivitiesForTenantAccount :many
+-- Currently open (started and not yet finished) activity.started events for
+-- active running Meta Runs and visible running background Tasks whose Room ID
+-- is in the caller's authorized running_room_ids set. TeamHub classifies these
+-- server-side into a strict bounded enum (shell or python) and never returns
+-- raw command strings in room-activity responses.
+WITH active_meta_runs AS MATERIALIZED (
+  SELECT run.run_id,
+         context.room_id::text AS room_id,
+         run.status_room_id::text AS status_room_id
+  FROM agent_local_runs run
+  JOIN agent_execution_contexts context
+    ON context.context_key = run.context_key
+   AND context.context_kind = 'meta'
+   AND context.tenant_id = sqlc.arg(tenant_id)::text
+  WHERE run.status = 'running'
+    AND run.status_room_id IS NOT NULL
+    AND context.room_id = ANY(sqlc.arg(room_ids)::text[])
+    AND NOT agent_local_run_replied(run.run_id)
+),
+active_task_runs AS MATERIALIZED (
+  SELECT alter_ego_run.run_id,
+         coalesce(task_room.parent_room_id, task_room.id)::text AS room_id,
+         task_room.id::text AS status_room_id
+  FROM work_items item
+  JOIN task_execution_generations generation
+    ON generation.task_id = item.id
+   AND generation.tenant_id = item.tenant_id
+   AND generation.generation = item.task_execution_generation
+  JOIN agent_execution_contexts alter_ego_context
+    ON alter_ego_context.tenant_id = item.tenant_id
+   AND alter_ego_context.context_kind = 'alter_ego'
+   AND alter_ego_context.agent_actor_id = generation.result_agent_actor_id
+   AND alter_ego_context.task_id = item.id
+  JOIN agent_local_runs alter_ego_run
+    ON alter_ego_run.context_key = alter_ego_context.context_key
+   AND alter_ego_run.status = 'running'
+  CROSS JOIN LATERAL (
+    SELECT origin.room_id
+    FROM work_item_room_links origin
+    WHERE origin.work_item_id = item.id
+      AND origin.tenant_id = item.tenant_id
+      AND origin.link_type = 'origin'
+    UNION
+    SELECT live.home_room_id AS room_id
+    FROM voice_live_tasks live
+    WHERE live.work_item_id = item.id
+  ) task_link
+  JOIN rooms task_room
+    ON task_room.id = task_link.room_id
+   AND task_room.tenant_id = item.tenant_id
+   AND task_room.deleted_at IS NULL
+   AND task_room.deletion_started_at IS NULL
+  WHERE item.tenant_id = sqlc.arg(tenant_id)::text
+    AND item.kind = 'task'
+    AND item.archived_at IS NULL
+    AND NOT item.quiet
+    AND item.task_execution_generation IS NOT NULL
+    AND item.task_execution_status = 'running'
+    AND coalesce(task_room.parent_room_id, task_room.id) = ANY(sqlc.arg(room_ids)::text[])
+),
+active_runs AS (
+  SELECT run_id, room_id, status_room_id FROM active_meta_runs
+  UNION ALL
+  SELECT run_id, room_id, status_room_id FROM active_task_runs
+)
+SELECT run.room_id,
+       run.status_room_id,
+       started.event_ordinal,
+       started.payload
+FROM active_runs run
+JOIN agent_runtime_status_events started
+  ON started.local_run_id = run.run_id
+ AND started.event_type = 'activity.started'
+ AND started.activity_id IS NOT NULL
+WHERE NOT EXISTS (
+  SELECT 1
+  FROM agent_runtime_status_events finished
+  WHERE finished.local_run_id = started.local_run_id
+    AND finished.activity_id = started.activity_id
+    AND finished.event_type = 'activity.finished'
+)
+ORDER BY run.room_id, started.event_ordinal DESC;
