@@ -619,9 +619,9 @@ func TestPiTurnKVCacheTelemetryMultiTurnAndEngines(t *testing.T) {
 			ManagedMCPExtension: extPath,
 			TaskID:              "op-warmup-kv",
 			Logger:              slog.New(slog.NewJSONHandler(&logs, nil)),
-			Env: map[string]string{
+			Env: withFakeGoRace(map[string]string{
 				piFakeEnv: "prefix-warmup",
-			},
+			}),
 		}
 		pin := StrataPinSpec{Name: "linger-meta", PrefillOnly: true, Resident: "ram"}
 		if err := WarmupPiPrefix(t.Context(), profile, temp, instructionsPath, "localmodels/test-qwen", "", pin, nil); err != nil {
@@ -657,9 +657,9 @@ func TestPiTurnKVCacheTelemetryMultiTurnAndEngines(t *testing.T) {
 			ManagedMCPExtension: extPath,
 			TaskID:              "op-omlx-warmup-kv",
 			Logger:              slog.New(slog.NewJSONHandler(&logs, nil)),
-			Env: map[string]string{
+			Env: withFakeGoRace(map[string]string{
 				piFakeEnv: "prefix-warmup",
-			},
+			}),
 		}
 		if err := WarmupPiOMLXPrefix(t.Context(), profile, temp, instructionsPath, "localmodels-lib-omlx-qwen/Qwen3.5-9B-oQ4e", nil, PiOMLXWarmupOptions{ContextWindow: 32768}); err != nil {
 			t.Fatalf("WarmupPiOMLXPrefix: %v", err)

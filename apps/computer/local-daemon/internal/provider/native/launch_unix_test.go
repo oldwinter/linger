@@ -77,9 +77,9 @@ func TestHelperCancellationKillsWholeTree(t *testing.T) {
 	receipt := filepath.Join(receiptDir, "pids")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	inv := NewInvocation("/bin/sh", []string{"-c", startPipeHolder + " wait"}).WithEnvironment(map[string]string{
+	inv := NewInvocation("/bin/sh", []string{"-c", startPipeHolder + " wait"}).WithEnvironment(withFakeGoRace(map[string]string{
 		"PATH": "/usr/bin:/bin", "RECEIPT": receipt, "PIPE_HOLDER": pipeHolderExecutable(t),
-	})
+	}))
 	done := make(chan error, 1)
 	go func() {
 		_, err := runOutput(ctx, ownedCommand(ctx, inv))
