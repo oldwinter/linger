@@ -146,7 +146,8 @@ const localRequirement = (
   agentId: string,
   overrides: Partial<{
     computerId: string;
-    runtimeType: "codex" | "claude" | "antigravity";
+    runtimeType: "codex" | "claude" | "antigravity" | "dsh";
+    modelId: string;
     assignmentRevision: number;
   }> = {},
 ) => ({
@@ -159,7 +160,7 @@ const localRequirement = (
     workspaceGrantId: "grant-repo",
     assignmentRevision: overrides.assignmentRevision ?? 1,
   },
-  modelId: `${overrides.runtimeType ?? "codex"}-default`,
+  modelId: overrides.modelId ?? `${overrides.runtimeType ?? "codex"}-default`,
   agentId,
 });
 
@@ -1742,6 +1743,385 @@ describe("RunnerGateway Agent Runner lifecycle", () => {
 
       connSource.disconnect();
       connTarget?.disconnect();
+    },
+  );
+
+  it.each([
+    ["delete", "welcome", "dev"],
+    ["delete", "welcome", "0.87.0"],
+    ["delete", "registration.snapshot", "dev"],
+    ["delete", "registration.snapshot", "0.87.0"],
+    ["noteAgentPlacement", "welcome", "dev"],
+    ["noteAgentPlacement", "welcome", "0.87.0"],
+    ["noteAgentPlacement", "registration.snapshot", "dev"],
+    ["noteAgentPlacement", "registration.snapshot", "0.87.0"],
+    ["migrate", "welcome", "dev"],
+    ["migrate", "welcome", "0.87.0"],
+    ["migrate", "registration.snapshot", "dev"],
+    ["migrate", "registration.snapshot", "0.87.0"],
+  ] as const)(
+    "prevents stale connect snapshots from resurrecting removed or migrated runners during %s while paused at %s (daemon %s)",
+    async (action, pauseStage, daemonVersion) => {
+      const gateway = createTestRunnerGateway({
+        heartbeatIntervalMs: 1_000,
+        initialRuntimeDiagnosticsSyncTimeoutMs: 10_000,
+      });
+      const sourcePrincipal = {
+        runnerId: "computer-source",
+        credentialGeneration: 0,
+        tenantOwners: [
+          { tenantId: "tenant-acme", ownerActorId: "actor-alice" },
+        ],
+      };
+      const targetPrincipal = {
+        runnerId: "computer-target",
+        credentialGeneration: 0,
+        tenantOwners: [
+          { tenantId: "tenant-acme", ownerActorId: "actor-alice" },
+        ],
+      };
+      const registry = testRegistryOf(gateway);
+      registry.enroll({
+        computerId: "computer-source",
+        tenantId: "tenant-acme",
+        ownerActorId: "actor-alice",
+      });
+      registry.enroll({
+        computerId: "computer-target",
+        tenantId: "tenant-acme",
+        ownerActorId: "actor-alice",
+      });
+      const sourcePlacement = {
+        ...placement({ agentId: "agent-b", runtime: { type: "codex" } }),
+        computerId: "computer-source",
+      };
+      placeAgent(gateway, sourcePlacement);
+
+      // Epoch 1 on source holds agent-b ready at runner_revision=1.
+      const peerSource1 = new RecordingPeer();
+      const connSource1 = await gateway.acceptConnection(
+        sourcePrincipal,
+        {
+          ...hello(),
+          runner_id: "computer-source",
+          daemon_version: daemonVersion,
+          runtimes: ["codex"],
+          runtime_diagnostics: runtimeDiagnostics({ ready: ["codex"] }),
+        },
+        peerSource1,
+      );
+      const sourceEnsure1 = requireCommand(peerSource1, "agent_runner.ensure");
+      expect(sourceEnsure1).toMatchObject({
+        agent_id: "agent-b",
+        runner_revision: 1,
+      });
+      await acknowledgeReady(connSource1, sourceEnsure1);
+
+      let connTarget: RunnerGatewayConnection | undefined;
+      let peerTarget: RecordingPeer | undefined;
+      if (action === "migrate") {
+        peerTarget = new RecordingPeer();
+        connTarget = await gateway.acceptConnection(
+          targetPrincipal,
+          {
+            ...hello(),
+            runner_id: "computer-target",
+            daemon_version: daemonVersion,
+            runtimes: ["codex"],
+            runtime_diagnostics: runtimeDiagnostics({ ready: ["codex"] }),
+          },
+          peerTarget,
+        );
+      }
+
+      // Source reconnects as epoch 2 carrying stale rev 1 in hello.agent_runners
+      // and pauses while sending welcome or runtime.registration.snapshot (AFTER
+      // computerRegistry.connect() has already returned the pre-mutation placement).
+      let markPaused!: () => void;
+      const paused = new Promise<void>((resolve) => {
+        markPaused = resolve;
+      });
+      let releasePause!: () => void;
+      const pauseGate = new Promise<void>((resolve) => {
+        releasePause = resolve;
+      });
+      const targetFrameType =
+        pauseStage === "welcome"
+          ? "runner.welcome"
+          : "runtime.registration.snapshot";
+      const peerSource2 = new RecordingPeer();
+      const origSource2Send = peerSource2.send.bind(peerSource2);
+      vi.spyOn(peerSource2, "send").mockImplementation(async (envelope) => {
+        if (envelope.type === targetFrameType) {
+          markPaused();
+          await pauseGate;
+        }
+        return origSource2Send(envelope);
+      });
+
+      const acceptingSource2 = gateway.acceptConnection(
+        sourcePrincipal,
+        {
+          ...hello(),
+          runner_id: "computer-source",
+          daemon_version: daemonVersion,
+          runtimes: ["codex"],
+          runtime_diagnostics: runtimeDiagnostics({ ready: ["codex"] }),
+          agent_runners: [
+            {
+              runner_id: "computer-source",
+              tenant_id: "tenant-acme",
+              agent_id: "agent-b",
+              registration_id: sourceEnsure1.registration_id,
+              assignment_revision: sourceEnsure1.assignment_revision,
+              runner_revision: 1,
+              workspace_grant_id: sourceEnsure1.workspace_grant_id,
+              runtime: sourceEnsure1.runtime,
+              state: "ready",
+              runner_pid: 4201,
+            },
+          ],
+        },
+        peerSource2,
+      );
+      await paused;
+
+      // Concurrently trigger delete, noteAgentPlacement, or migrate while epoch 2
+      // is paused in welcome / registration.snapshot before start() begins.
+      if (action === "delete") {
+        registry.unplace("agent-b");
+        await gateway.finalizeDeletedLocalAgentRunner("agent-b");
+      } else if (action === "noteAgentPlacement") {
+        registry.unplace("agent-b");
+        await gateway.noteAgentPlacement("agent-b", "computer-target");
+      } else {
+        placeAgent(gateway, {
+          ...placement({
+            agentId: "agent-b",
+            runtime: { type: "codex" },
+            assignmentRevision: 2,
+          }),
+          computerId: "computer-target",
+        });
+        const migratePromise = gateway.ensureReadyLocalAgentRunner(
+          localRequirement("agent-b", {
+            computerId: "computer-target",
+            runtimeType: "codex",
+            assignmentRevision: 2,
+          }),
+        );
+        const targetEnsure = await vi.waitFor(() =>
+          requireCommand(peerTarget!, "agent_runner.ensure"),
+        );
+        expect(targetEnsure.agent_id).toBe("agent-b");
+        await acknowledgeReady(connTarget!, targetEnsure);
+        await expect(migratePromise).resolves.toBe(1);
+      }
+
+      // No premature ensure/remove commands may be emitted before welcome/snapshot settles.
+      expect(commands(peerSource2, "agent_runner.ensure")).toHaveLength(0);
+      expect(commands(peerSource2, "agent_runner.remove")).toHaveLength(0);
+
+      releasePause();
+      const connSource2 = await acceptingSource2;
+
+      // Epoch 2 must filter out the revoked placement and reconcile the stale
+      // rev 1 snapshot into agent_runner.remove (rev 2) after welcome & snapshot.
+      expect(
+        peerSource2.allSent.slice(0, 3).map((frame) => frame.type),
+      ).toEqual([
+        "runner.welcome",
+        "runtime.registration.snapshot",
+        "agent_runner.remove",
+      ]);
+      expect(commands(peerSource2, "agent_runner.ensure")).toHaveLength(0);
+      const sourceRemove = requireCommand(peerSource2, "agent_runner.remove");
+      expect(sourceRemove).toMatchObject({
+        agent_id: "agent-b",
+        runner_revision: 2,
+      });
+      await connSource2.receive(
+        runnerOutcome(sourceRemove, {
+          type: "agent_runner.state",
+          state: "removed",
+        }),
+      );
+
+      // Subsequent diagnostics frames must never resurrect the removed placement.
+      await connSource2.receive({
+        type: "runner.runtime_diagnostics",
+        protocol_version: "2",
+        runner_id: "computer-source",
+        sent_at: "2026-07-30T00:00:01.000Z",
+        revision: 1,
+        runtime_diagnostics: runtimeDiagnostics({
+          ready: ["codex", "antigravity"],
+        }),
+        ...(daemonVersion === "dev"
+          ? { runtime_diagnostics_pending: false }
+          : {}),
+      });
+
+      // Zero operation.start dispatched to source computer B.
+      await expect(
+        gateway.startOperation({
+          ...operationTarget({
+            agentId: "agent-b",
+            runtime: { type: "codex" },
+          }),
+          runnerId: "computer-source",
+        }),
+      ).rejects.toThrow("Agent Runner desired state is not ready");
+      expect(
+        peerSource2.sent.filter((frame) => frame.type === "operation.start"),
+      ).toHaveLength(0);
+
+      if (action === "migrate") {
+        // Target computer A alone serves operations (zero A/B dual-active split-brain).
+        await expect(
+          gateway.startOperation({
+            ...operationTarget({
+              agentId: "agent-b",
+              runtime: { type: "codex" },
+            }),
+            runnerId: "computer-target",
+          }),
+        ).resolves.toMatchObject({ operationId: expect.any(String) });
+        expect(
+          peerTarget!.sent.filter((frame) => frame.type === "operation.start"),
+        ).toHaveLength(1);
+      }
+
+      connSource2.disconnect();
+      connTarget?.disconnect();
+    },
+  );
+
+  it.each(["slow-close", "no-close-callback"] as const)(
+    "immediately wakes replaced DSH handshake waiters without blocking same-agent follow-up requests (%s)",
+    async (closeMode) => {
+      const gateway = createTestRunnerGateway({
+        heartbeatIntervalMs: 1_000,
+        agentRunnerReadyTimeoutMs: 10_000,
+        postWelcomeDshSyncTimeoutMs: 10_000,
+      });
+      const dshModel = "deepseek-official/deepseek-chat";
+      placeAgent(
+        gateway,
+        placement({
+          agentId: "agent-dsh-replace",
+          runtime: { type: "dsh", model: dshModel },
+        }),
+      );
+      const fullDiagnostics = [
+        ...runtimeDiagnostics({ ready: ["codex"] }),
+        {
+          type: "dsh" as const,
+          status: "ready" as const,
+          protocol: "acp" as const,
+          version: "0.3.0-rc.4",
+          checked_at: "2026-07-30T00:00:00.000Z",
+          models: [
+            {
+              id: dshModel,
+              label: "DeepSeek Chat",
+              is_default: true,
+              allowed_reasoning_effort: [],
+            },
+          ],
+        },
+      ] as RunnerHello["runtime_diagnostics"];
+
+      let slowCloseTimer: ReturnType<typeof setTimeout> | undefined;
+      let conn1: RunnerGatewayConnection | undefined;
+      let conn2: RunnerGatewayConnection | undefined;
+      try {
+        const peer1 = new RecordingPeer();
+        const origClose1 = peer1.close.bind(peer1);
+        vi.spyOn(peer1, "close").mockImplementation((code, reason) => {
+          origClose1(code, reason);
+          if (closeMode === "slow-close") {
+            slowCloseTimer = setTimeout(() => {
+              conn1?.disconnect();
+            }, 1_000);
+            slowCloseTimer.unref?.();
+          }
+          // In "no-close-callback" mode, never invoke conn1.disconnect().
+        });
+
+        // Epoch 1 omits DSH from runner.hello so post-welcome DSH sync keeps
+        // agentRunnerHandshake open on the replaced connection.
+        conn1 = await gateway.acceptConnection(
+          principal(),
+          {
+            ...hello(),
+            daemon_version: "0.87.0",
+            runtimes: ["codex"],
+            runtime_diagnostics: runtimeDiagnostics({ ready: ["codex"] }),
+          },
+          peer1,
+        );
+
+        const req1 = gateway.ensureReadyLocalAgentRunner(
+          localRequirement("agent-dsh-replace", {
+            runtimeType: "dsh",
+            modelId: dshModel,
+          }),
+        );
+        let req1Settled = false;
+        const req1Result = req1.then(
+          (rev) => {
+            req1Settled = true;
+            return { ok: true as const, rev };
+          },
+          (error: unknown) => {
+            req1Settled = true;
+            return { ok: false as const, error };
+          },
+        );
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        expect(req1Settled).toBe(false);
+
+        // Replace epoch 1 with epoch 2 (DSH already ready in hello). Epoch 1's
+        // handshake waiter must wake immediately on replacement instead of
+        // waiting 1s for slow WS close or 10s for agentRunnerReadyTimeoutMs.
+        const replaceStartedAt = Date.now();
+        const peer2 = new RecordingPeer();
+        conn2 = await gateway.acceptConnection(
+          principal(),
+          {
+            ...hello(),
+            daemon_version: "0.87.0",
+            runtimes: ["codex", "dsh"],
+            runtime_diagnostics: fullDiagnostics,
+          },
+          peer2,
+        );
+        const ensure2 = requireCommand(peer2, "agent_runner.ensure");
+        await acknowledgeReady(conn2, ensure2);
+
+        const req2 = gateway.ensureReadyLocalAgentRunner(
+          localRequirement("agent-dsh-replace", {
+            runtimeType: "dsh",
+            modelId: dshModel,
+          }),
+        );
+
+        await expect(req1Result).resolves.toMatchObject({
+          ok: false,
+          error: expect.objectContaining({
+            message: expect.stringMatching(/disconnected/i),
+          }),
+        });
+        await expect(req2).resolves.toBe(ensure2.runner_revision);
+        const elapsedMs = Date.now() - replaceStartedAt;
+        expect(elapsedMs).toBeLessThan(250);
+        expect(peer1.closed).toHaveLength(1);
+        expect(peer1.closed[0]?.code).toBe(1012);
+      } finally {
+        if (slowCloseTimer) clearTimeout(slowCloseTimer);
+        conn2?.disconnect();
+      }
     },
   );
 

@@ -55,6 +55,11 @@ export class AgentRunnerLifecycle {
 
   readonly #agentMutationTails = new Map<string, Promise<void>>();
 
+  readonly #inFlightConnects = new Set<{
+    readonly computerId: string;
+    readonly revokedAgents: Set<string>;
+  }>();
+
   constructor(
     private readonly context: RunnerGatewayContext,
     private readonly owners: Pick<
@@ -215,24 +220,76 @@ export class AgentRunnerLifecycle {
     agentId: string,
     computerId: string | undefined,
   ): Promise<void> {
+    this.#recordAgentPlacementMutationForInFlightConnects(agentId, computerId);
     this.#deleteRawPlacement(agentId, computerId);
-    for (const record of this.#agentRunners.recordsForAgent(agentId)) {
-      if (record.computerId === computerId) continue;
-      const otherConnection = this.owners
-        .connections()
-        .getConnection(record.computerId);
-      if (!otherConnection?.connected) {
-        this.#agentRunners.forget(record);
-        continue;
+    try {
+      for (const record of this.#agentRunners.recordsForAgent(agentId)) {
+        if (record.computerId === computerId) continue;
+        const otherConnection = this.owners
+          .connections()
+          .getConnection(record.computerId);
+        if (!otherConnection?.connected) {
+          this.#agentRunners.forget(record);
+          continue;
+        }
+        if (
+          !this.#isActiveTargetConnection(record.computerId, otherConnection)
+        ) {
+          // Other computer is still in its pre-start welcome/snapshot window:
+          // clear the stale desired record without emitting a premature command;
+          // its in-flight connect token filters out this agent before start()
+          // reconciles hello.agent_runners into an authoritative remove.
+          this.#agentRunners.forget(record);
+          this.owners.operations().wakeCapacityWaiters();
+          continue;
+        }
+        const removal = this.#agentRunners.remove(record);
+        this.owners.operations().wakeCapacityWaiters();
+        if (removal) await this.#apply(removal, otherConnection);
       }
-      if (!this.#isActiveTargetConnection(record.computerId, otherConnection)) {
-        // Other computer is still in its initial welcome handshake; its own
-        // start() will reconcile removals once handshake finishes.
-        continue;
+    } finally {
+      this.#recordAgentPlacementMutationForInFlightConnects(
+        agentId,
+        computerId,
+      );
+    }
+  }
+
+  /**
+   * Registers an in-flight Computer connection handshake before its initial
+   * placement snapshot is fetched from TeamHub so concurrent delete,
+   * noteAgentPlacement, or migration mutations during connect(), welcome, or
+   * registration.snapshot cannot be resurrected by that stale snapshot.
+   */
+  beginConnectionPlacements(computerId: string): {
+    readonly computerId: string;
+    readonly revokedAgents: Set<string>;
+  } {
+    const token = {
+      computerId,
+      revokedAgents: new Set<string>(),
+    };
+    this.#inFlightConnects.add(token);
+    return token;
+  }
+
+  endConnectionPlacements(token: {
+    readonly computerId: string;
+    readonly revokedAgents: Set<string>;
+  }): void {
+    this.#inFlightConnects.delete(token);
+  }
+
+  #recordAgentPlacementMutationForInFlightConnects(
+    agentId: string,
+    keepComputerId: string | undefined,
+  ): void {
+    for (const pending of this.#inFlightConnects) {
+      if (pending.computerId === keepComputerId) {
+        pending.revokedAgents.delete(agentId);
+      } else {
+        pending.revokedAgents.add(agentId);
       }
-      const removal = this.#agentRunners.remove(record);
-      this.owners.operations().wakeCapacityWaiters();
-      if (removal) await this.#apply(removal, otherConnection);
     }
   }
 
@@ -244,20 +301,34 @@ export class AgentRunnerLifecycle {
   connectionPlacements(
     computerId: string,
     placements: readonly RunnerPlacement[],
+    connectToken?: {
+      readonly computerId: string;
+      readonly revokedAgents: Set<string>;
+    },
   ): AgentRunnerPlacement[] {
-    if (placements.length === 0) {
+    if (connectToken) {
+      this.#inFlightConnects.delete(connectToken);
+    }
+    const activePlacements = connectToken
+      ? placements.filter(
+          (placement) => !connectToken.revokedAgents.has(placement.agentId),
+        )
+      : placements;
+    if (activePlacements.length === 0) {
       this.#rawPlacements.delete(computerId);
     } else {
       this.#rawPlacements.set(
         computerId,
-        new Map(placements.map((placement) => [placement.agentId, placement])),
+        new Map(
+          activePlacements.map((placement) => [placement.agentId, placement]),
+        ),
       );
     }
     const connection = this.owners.connections().getConnection(computerId);
     const awaitingInitialDiagnostics = Boolean(
       connection?.awaitingInitialRuntimeDiagnosticsSync,
     );
-    return placements.flatMap((placement) => {
+    return activePlacements.flatMap((placement) => {
       // Keep raw TeamHub placements for runtimes that are still backfilling
       // diagnostics while allowing already execution-ready runtimes to
       // reconcile immediately without waiting on unrelated backfilling runtimes.
@@ -450,6 +521,10 @@ export class AgentRunnerLifecycle {
   }
 
   #setRawPlacement(computerId: string, placement: RunnerPlacement): void {
+    this.#recordAgentPlacementMutationForInFlightConnects(
+      placement.agentId,
+      computerId,
+    );
     let placements = this.#rawPlacements.get(computerId);
     if (!placements) {
       placements = new Map();
