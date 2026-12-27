@@ -1501,6 +1501,7 @@
       let selectedActionIndex = 0;
       let lastResizedHeight = 0;
       let resizeRaf = 0;
+      let isComposing = false;
 
       const isMac = () =>
         window.lingerQuickNote?.platform === "darwin" ||
@@ -1666,12 +1667,13 @@
       };
 
       const allowedEffortList = () => {
-        const allowed =
-          panelContext &&
-          Array.isArray(panelContext.allowedReasoningEfforts) &&
-          panelContext.allowedReasoningEfforts.length > 0
-            ? panelContext.allowedReasoningEfforts
-            : FALLBACK_EFFORTS;
+        const rawAllowed =
+          panelContext && Array.isArray(panelContext.allowedReasoningEfforts)
+            ? panelContext.allowedReasoningEfforts.filter(
+                (item) => typeof item === "string" && item.length > 0,
+              )
+            : [];
+        const allowed = rawAllowed.length > 0 ? rawAllowed : FALLBACK_EFFORTS;
         const selected = panelContext?.askReasoningEffort || "low";
         const values = ["default"];
         for (const item of allowed) {
@@ -1894,13 +1896,17 @@
         if (!window.lingerQuickNote?.setAskEffort) return;
         try {
           const updated = await window.lingerQuickNote.setAskEffort(nextEffort);
+          const resolvedEffort =
+            updated && typeof updated.askReasoningEffort === "string"
+              ? updated.askReasoningEffort
+              : nextEffort;
           if (panelContext) {
             panelContext = {
               ...panelContext,
-              askReasoningEffort: updated.askReasoningEffort,
+              askReasoningEffort: resolvedEffort,
             };
           }
-          effortSelect.value = updated.askReasoningEffort;
+          effortSelect.value = resolvedEffort;
           updateEffortTrigger();
           renderCommandList();
           if (actionsOpen) renderActionsMenu();
@@ -1944,7 +1950,11 @@
       const buildAskCommandListModel = () => {
         const query = note.value.trim();
         const lowerQuery = query.toLowerCase();
-        const recent = panelContext?.recentQuickAsks ?? [];
+        const recent = Array.isArray(panelContext?.recentQuickAsks)
+          ? panelContext.recentQuickAsks.filter(
+              (item) => item !== null && typeof item === "object",
+            )
+          : [];
         const currentEffort =
           effortSelect.value || panelContext?.askReasoningEffort || "low";
         const effortMeta = `${t("effortLabel")}: ${effortDisplayLabel(currentEffort)}`;
@@ -1995,8 +2005,10 @@
 
           const matchingRecent = recent.filter(
             (item) =>
-              item.title.toLowerCase().includes(lowerQuery) ||
-              (item.preview && item.preview.toLowerCase().includes(lowerQuery)),
+              (typeof item.title === "string" &&
+                item.title.toLowerCase().includes(lowerQuery)) ||
+              (typeof item.preview === "string" &&
+                item.preview.toLowerCase().includes(lowerQuery)),
           );
           if (matchingRecent.length > 0) {
             sections.push({
@@ -2537,11 +2549,28 @@
         }
       };
 
+      const normalizeAskSnapshot = (raw) => {
+        if (!raw || typeof raw !== "object") return null;
+        const messages = Array.isArray(raw.messages)
+          ? raw.messages.filter(
+              (msg) => msg !== null && typeof msg === "object",
+            )
+          : [];
+        return {
+          ...raw,
+          title: typeof raw.title === "string" ? raw.title : "",
+          messages,
+        };
+      };
+
       const latestAgentReplyText = () => {
-        if (!askSnapshot) return "";
-        for (let i = askSnapshot.messages.length - 1; i >= 0; i -= 1) {
-          if (askSnapshot.messages[i].authorKind === "agent") {
-            return askSnapshot.messages[i].body;
+        const messages = Array.isArray(askSnapshot?.messages)
+          ? askSnapshot.messages
+          : [];
+        for (let i = messages.length - 1; i >= 0; i -= 1) {
+          const msg = messages[i];
+          if (msg && msg.authorKind === "agent") {
+            return typeof msg.body === "string" ? msg.body : "";
           }
         }
         return "";
@@ -2609,19 +2638,26 @@
         btnCopyReply.hidden = !latestReply;
 
         previewMessages.textContent = "";
-        for (const msg of snap.messages) {
+        const messages = Array.isArray(snap.messages)
+          ? snap.messages.filter(
+              (msg) => msg !== null && typeof msg === "object",
+            )
+          : [];
+        for (const msg of messages) {
           const item = document.createElement("div");
           item.className =
             msg.authorKind === "agent" ? "msg msg-agent" : "msg msg-human";
           const author = document.createElement("div");
           author.className = "msg-author";
-          author.textContent = msg.authorName;
+          author.textContent =
+            typeof msg.authorName === "string" ? msg.authorName : "";
           const body = document.createElement("div");
           body.className = "msg-body";
+          const msgBody = typeof msg.body === "string" ? msg.body : "";
           if (msg.authorKind === "agent") {
-            renderMarkdownSafe(body, msg.body);
+            renderMarkdownSafe(body, msgBody);
           } else {
-            body.textContent = msg.body;
+            body.textContent = msgBody;
           }
           item.appendChild(author);
           item.appendChild(body);
@@ -2693,10 +2729,12 @@
       const refreshContext = async () => {
         if (!window.lingerQuickNote?.getContext) return;
         try {
-          panelContext = await window.lingerQuickNote.getContext();
+          const nextContext = await window.lingerQuickNote.getContext();
+          panelContext =
+            nextContext && typeof nextContext === "object" ? nextContext : null;
           if (mode !== "note") {
             applyModeUi();
-            if (panelContext.error && !askSnapshot) {
+            if (panelContext?.error && !askSnapshot) {
               show(panelContext.error, "error");
             }
           }
@@ -2754,7 +2792,7 @@
           writeDraft(note.value);
         }
         window.lingerQuickNote?.askStopPolling?.();
-        window.lingerQuickNote.cancel();
+        window.lingerQuickNote?.cancel?.();
       };
 
       const openRecentQuickAsk = async (sideChatId) => {
@@ -2764,12 +2802,17 @@
         show(t("asking"), "muted");
         try {
           const result = await window.lingerQuickNote.askOpenRecent(sideChatId);
-          if (result.ok) {
-            askSnapshot = result.snapshot;
-            show("", "muted");
-            applyModeUi();
+          if (result?.ok) {
+            const nextSnapshot = normalizeAskSnapshot(result.snapshot);
+            if (nextSnapshot) {
+              askSnapshot = nextSnapshot;
+              show("", "muted");
+              applyModeUi();
+            } else {
+              show(t("askFailed"), "error");
+            }
           } else {
-            show(result.message, "error");
+            show(result?.message || t("askFailed"), "error");
           }
         } catch {
           show(t("askFailed"), "error");
@@ -2788,8 +2831,8 @@
           const result = await window.lingerQuickNote.askPromote(
             askSnapshot.sideChatId,
           );
-          if (!result.ok) {
-            show(result.message, "error");
+          if (!result?.ok) {
+            show(result?.message || t("promoteFailed"), "error");
           }
         } catch {
           show(t("promoteFailed"), "error");
@@ -2804,8 +2847,8 @@
         hoverPaused = false;
         show(t("saving"), "muted");
         try {
-          const result = await window.lingerQuickNote.submit(text);
-          if (result.ok) {
+          const result = await window.lingerQuickNote?.submit?.(text);
+          if (result?.ok) {
             note.value = "";
             writeDraft("");
             draftPill.hidden = true;
@@ -2816,7 +2859,7 @@
             scheduleResize();
             return;
           }
-          show(result.message, "error");
+          show(result?.message || t("saveFailed"), "error");
         } catch {
           show(t("saveFailed"), "error");
         } finally {
@@ -2839,14 +2882,17 @@
                 prompt: text,
                 reasoningEffort: effortSelect.value || "low",
               });
-          if (result.ok) {
-            note.value = "";
-            askSnapshot = result.snapshot;
-            show("", "muted");
-            applyModeUi();
-            return;
+          if (result?.ok) {
+            const nextSnapshot = normalizeAskSnapshot(result.snapshot);
+            if (nextSnapshot) {
+              note.value = "";
+              askSnapshot = nextSnapshot;
+              show("", "muted");
+              applyModeUi();
+              return;
+            }
           }
-          show(result.message, "error");
+          show(result?.message || t("askFailed"), "error");
         } catch {
           show(t("askFailed"), "error");
         } finally {
@@ -2864,7 +2910,7 @@
         show(t("dispatching"), "muted");
         try {
           const result = await window.lingerQuickNote.dispatch(text);
-          if (result.ok) {
+          if (result?.ok) {
             note.value = "";
             savedRecently = true;
             dispatchedRoomId = result.sideChatId;
@@ -2872,7 +2918,7 @@
             show(t("dispatched"), "ok");
             return;
           }
-          show(result.message, "error");
+          show(result?.message || t("dispatchFailed"), "error");
         } catch {
           show(t("dispatchFailed"), "error");
         } finally {
@@ -2996,8 +3042,15 @@
         return !value.slice(pos).includes("\n");
       };
 
+      document.addEventListener("compositionstart", () => {
+        isComposing = true;
+      });
+      document.addEventListener("compositionend", () => {
+        isComposing = false;
+      });
+
       document.addEventListener("keydown", (event) => {
-        if (event.isComposing) return;
+        if (event.isComposing || event.keyCode === 229 || isComposing) return;
 
         // Escape: close Actions menu first, otherwise dismiss window
         if (event.key === "Escape") {
@@ -3203,10 +3256,12 @@
 
       window.lingerQuickNote?.onAskSnapshot?.((snapshot) => {
         if (mode !== "ask") return;
-        if (askSnapshot && askSnapshot.sideChatId !== snapshot.sideChatId) {
+        const normalized = normalizeAskSnapshot(snapshot);
+        if (!normalized) return;
+        if (askSnapshot && askSnapshot.sideChatId !== normalized.sideChatId) {
           return;
         }
-        askSnapshot = snapshot;
+        askSnapshot = normalized;
         renderAskPreview();
       });
 
