@@ -96,7 +96,7 @@ func codexFakeMain(args []string) int {
 	_ = json.Unmarshal([]byte(os.Getenv("FAKE_TURNS")), &server.turns)
 	if receipt := os.Getenv("FAKE_GRANDCHILD"); receipt != "" {
 		child := exec.Command(os.Args[0])
-		child.Env = []string{"CODEX_FAKE_SLEEPER=1"}
+		child.Env = withFakeGoRaceSlice([]string{"CODEX_FAKE_SLEEPER=1"})
 		if server.modes["child_holds_stdout"] {
 			child.Stdout = os.Stdout
 		}
@@ -490,6 +490,7 @@ func newCodexFake(t *testing.T, turns []codexFakeTurn, env map[string]string) *c
 	for key, value := range env {
 		f.env[key] = value
 	}
+	f.env = withFakeGoRace(f.env)
 	t.Cleanup(func() {
 		_, _ = StopCodexHomeForMaintenance(f.home)
 	})

@@ -9,6 +9,8 @@ import { StatusPill } from "@/components/ui/status-pill";
 import type { TeamHubApi } from "@/features/teamhub/teamhub-api";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT, useTranslation } from "@/i18n/use-translation";
+import { uxA11yW2Messages as uxa } from "@/i18n/ux-a11y-w2.messages";
+import { compactAriaTarget } from "@/lib/aria-target";
 import { formatUpdatedAt } from "@/lib/date-format";
 
 import {
@@ -136,6 +138,15 @@ function DeliveryRow({
   const errorHintMessage = deliveryErrorHint(delivery.error_code);
   const hasPayloadSummary =
     Object.keys(delivery.payload_summary ?? {}).length > 0;
+  const eventLabel = delivery.event_type || t(m.deliveryEventFallback);
+  const deliveryTarget = compactAriaTarget(
+    delivery.subject_key
+      ? `${eventLabel} (${delivery.subject_key})`
+      : eventLabel,
+  );
+  const payloadToggleLabel = expanded
+    ? t(m.deliveryHidePayload)
+    : t(m.deliveryShowPayload);
 
   return (
     <li className="rounded-lg border border-border bg-card px-3 py-2 text-xs">
@@ -166,13 +177,21 @@ function DeliveryRow({
           {hasPayloadSummary ? (
             <Button
               aria-expanded={expanded}
+              aria-label={
+                deliveryTarget
+                  ? t(uxa.actionOnTarget, {
+                      action: payloadToggleLabel,
+                      target: deliveryTarget,
+                    })
+                  : undefined
+              }
               data-voice-readonly=""
               onClick={onTogglePayload}
               size="compact"
               tone="ghost"
               type="button"
             >
-              {expanded ? t(m.deliveryHidePayload) : t(m.deliveryShowPayload)}
+              {payloadToggleLabel}
             </Button>
           ) : null}
         </div>

@@ -46,6 +46,12 @@ func buildPrecheckCommand(command string) *exec.Cmd {
 	return cmd
 }
 
+func buildDirectPrecheckCommand(program string, args []string) *exec.Cmd {
+	cmd := exec.Command(program, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	return cmd
+}
+
 func killProcessGroup(proc *os.Process) {
 	if proc == nil || proc.Pid <= 0 {
 		return

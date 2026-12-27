@@ -16,6 +16,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/computerconfig"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
 )
 
 func TestWindowShareWatcherPolicySyncAndBoundsFeedback(t *testing.T) {
@@ -377,4 +380,65 @@ print("OK")
 	} else if strings.TrimSpace(string(out)) != "OK" {
 		t.Fatalf("unexpected FloatingPIP.swift harness output: %q", string(out))
 	}
+}
+
+func TestWindowShareWatcherStoppedImmediatelyWhenAppBlockedMidSession(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "commands.log")
+	scriptPath := filepath.Join(t.TempDir(), "fake-window-share-block.sh")
+	script := `#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "` + logPath + `"
+done
+`
+	if err := os.WriteFile(scriptPath, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	store := permission.NewCuaBlockedAppsStore("")
+	mgr := &Manager{
+		goos:       "darwin",
+		uiFeatures: computerconfig.UIFeatures{PiP: true},
+		options:    Options{WindowShareHelperPath: scriptPath},
+	}
+	pip := newCuaPipController(mgr)
+	defer pip.Close()
+	mgr.cuaPip = pip
+	mgr.SetCuaBlockedApps(store)
+
+	nativeOn := true
+	pip.mu.Lock()
+	pip.nativePipCapableOverride = &nativeOn
+	pip.mu.Unlock()
+
+	watcher := mgr.sharedWindowShare()
+	defer watcher.close()
+
+	opBlocked := &operation{manager: mgr, label: "task-1p"}
+	opAllowed := &operation{manager: mgr, label: "task-notes"}
+	mgr.recordComputerUseWindow(opBlocked, 101, "com.1password.1password", "1Password", 42)
+	watcher.watchWindowForTask("task-1p", 42, 101, "1Password", "com.1password.1password")
+	mgr.recordComputerUseWindow(opAllowed, 202, "com.apple.Notes", "Notes", 99)
+	watcher.watchWindowForTask("task-notes", 99, 202, "Notes", "com.apple.Notes")
+
+	// Mid-session user blocks 1Password: ScreenCaptureKit helper must receive stop_task/stop immediately.
+	if _, err := store.Save([]permission.CuaBlockedAppEntry{
+		{ID: "preset-1pw", Label: "1Password", MatchKind: permission.CuaMatchKindBundleID, Pattern: "com.1password.1password", Source: permission.CuaBlockedSourcePreset},
+	}); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		raw, _ := os.ReadFile(logPath)
+		text := string(raw)
+		if strings.Contains(text, `"stop_task":"task-1p"`) && strings.Contains(text, `"stop":42`) {
+			if strings.Contains(text, `"stop_task":"task-notes"`) || strings.Contains(text, `"stop":99`) {
+				t.Fatalf("unblocked Notes task must stay streaming, log:\n%s", text)
+			}
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	raw, _ := os.ReadFile(logPath)
+	t.Fatalf("timed out waiting for stop_task/stop for blocked 1Password; log:\n%s", string(raw))
 }

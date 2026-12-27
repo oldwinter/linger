@@ -3632,6 +3632,81 @@ func (e CrewUnchangedGuaranteeCode) Valid() bool {
 	}
 }
 
+// Defines values for CuaBlockedAppMatchKind.
+const (
+	CuaBlockedAppMatchKindAumid       CuaBlockedAppMatchKind = "aumid"
+	CuaBlockedAppMatchKindBundleId    CuaBlockedAppMatchKind = "bundle_id"
+	CuaBlockedAppMatchKindProcessName CuaBlockedAppMatchKind = "process_name"
+	CuaBlockedAppMatchKindWmClass     CuaBlockedAppMatchKind = "wm_class"
+)
+
+// Valid indicates whether the value is a known member of the CuaBlockedAppMatchKind enum.
+func (e CuaBlockedAppMatchKind) Valid() bool {
+	switch e {
+	case CuaBlockedAppMatchKindAumid:
+		return true
+	case CuaBlockedAppMatchKindBundleId:
+		return true
+	case CuaBlockedAppMatchKindProcessName:
+		return true
+	case CuaBlockedAppMatchKindWmClass:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CuaBlockedAppSource.
+const (
+	CuaBlockedAppSourceCustom                CuaBlockedAppSource = "custom"
+	CuaBlockedAppSourceImportedPrivacyShield CuaBlockedAppSource = "imported_privacy_shield"
+	CuaBlockedAppSourcePicker                CuaBlockedAppSource = "picker"
+	CuaBlockedAppSourcePreset                CuaBlockedAppSource = "preset"
+	CuaBlockedAppSourceSystem                CuaBlockedAppSource = "system"
+)
+
+// Valid indicates whether the value is a known member of the CuaBlockedAppSource enum.
+func (e CuaBlockedAppSource) Valid() bool {
+	switch e {
+	case CuaBlockedAppSourceCustom:
+		return true
+	case CuaBlockedAppSourceImportedPrivacyShield:
+		return true
+	case CuaBlockedAppSourcePicker:
+		return true
+	case CuaBlockedAppSourcePreset:
+		return true
+	case CuaBlockedAppSourceSystem:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CuaBlockedAppUserSource.
+const (
+	CuaBlockedAppUserSourceCustom                CuaBlockedAppUserSource = "custom"
+	CuaBlockedAppUserSourceImportedPrivacyShield CuaBlockedAppUserSource = "imported_privacy_shield"
+	CuaBlockedAppUserSourcePicker                CuaBlockedAppUserSource = "picker"
+	CuaBlockedAppUserSourcePreset                CuaBlockedAppUserSource = "preset"
+)
+
+// Valid indicates whether the value is a known member of the CuaBlockedAppUserSource enum.
+func (e CuaBlockedAppUserSource) Valid() bool {
+	switch e {
+	case CuaBlockedAppUserSourceCustom:
+		return true
+	case CuaBlockedAppUserSourceImportedPrivacyShield:
+		return true
+	case CuaBlockedAppUserSourcePicker:
+		return true
+	case CuaBlockedAppUserSourcePreset:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for CurrentIdentityServerCapabilities.
 const (
 	LocalComputerEnrollmentDaemonId CurrentIdentityServerCapabilities = "local_computer_enrollment_daemon_id"
@@ -9664,9 +9739,14 @@ const (
 	LocalRuntimeDiagnosticErrorCodeLOCALCOMPUTEROFFLINE          LocalRuntimeDiagnosticErrorCode = "LOCAL_COMPUTER_OFFLINE"
 	LocalRuntimeDiagnosticErrorCodeLOCALCOMPUTERUPGRADEREQUIRED  LocalRuntimeDiagnosticErrorCode = "LOCAL_COMPUTER_UPGRADE_REQUIRED"
 	LocalRuntimeDiagnosticErrorCodeRUNTIMEAUTHENTICATIONREQUIRED LocalRuntimeDiagnosticErrorCode = "RUNTIME_AUTHENTICATION_REQUIRED"
+	LocalRuntimeDiagnosticErrorCodeRUNTIMECATALOGEMPTY           LocalRuntimeDiagnosticErrorCode = "RUNTIME_CATALOG_EMPTY"
+	LocalRuntimeDiagnosticErrorCodeRUNTIMECATALOGSTALE           LocalRuntimeDiagnosticErrorCode = "RUNTIME_CATALOG_STALE"
+	LocalRuntimeDiagnosticErrorCodeRUNTIMECATALOGTIMEOUT         LocalRuntimeDiagnosticErrorCode = "RUNTIME_CATALOG_TIMEOUT"
+	LocalRuntimeDiagnosticErrorCodeRUNTIMECATALOGUPSTREAMFAILED  LocalRuntimeDiagnosticErrorCode = "RUNTIME_CATALOG_UPSTREAM_FAILED"
 	LocalRuntimeDiagnosticErrorCodeRUNTIMEDIAGNOSTICFAILED       LocalRuntimeDiagnosticErrorCode = "RUNTIME_DIAGNOSTIC_FAILED"
 	LocalRuntimeDiagnosticErrorCodeRUNTIMEINCOMPATIBLE           LocalRuntimeDiagnosticErrorCode = "RUNTIME_INCOMPATIBLE"
 	LocalRuntimeDiagnosticErrorCodeRUNTIMENOTINSTALLED           LocalRuntimeDiagnosticErrorCode = "RUNTIME_NOT_INSTALLED"
+	LocalRuntimeDiagnosticErrorCodeRUNTIMEPROXYUNREACHABLE       LocalRuntimeDiagnosticErrorCode = "RUNTIME_PROXY_UNREACHABLE"
 )
 
 // Valid indicates whether the value is a known member of the LocalRuntimeDiagnosticErrorCode enum.
@@ -9678,11 +9758,21 @@ func (e LocalRuntimeDiagnosticErrorCode) Valid() bool {
 		return true
 	case LocalRuntimeDiagnosticErrorCodeRUNTIMEAUTHENTICATIONREQUIRED:
 		return true
+	case LocalRuntimeDiagnosticErrorCodeRUNTIMECATALOGEMPTY:
+		return true
+	case LocalRuntimeDiagnosticErrorCodeRUNTIMECATALOGSTALE:
+		return true
+	case LocalRuntimeDiagnosticErrorCodeRUNTIMECATALOGTIMEOUT:
+		return true
+	case LocalRuntimeDiagnosticErrorCodeRUNTIMECATALOGUPSTREAMFAILED:
+		return true
 	case LocalRuntimeDiagnosticErrorCodeRUNTIMEDIAGNOSTICFAILED:
 		return true
 	case LocalRuntimeDiagnosticErrorCodeRUNTIMEINCOMPATIBLE:
 		return true
 	case LocalRuntimeDiagnosticErrorCodeRUNTIMENOTINSTALLED:
+		return true
+	case LocalRuntimeDiagnosticErrorCodeRUNTIMEPROXYUNREACHABLE:
 		return true
 	default:
 		return false
@@ -17360,6 +17450,36 @@ func (e VoiceTtsEngine) Valid() bool {
 	}
 }
 
+// Defines values for VoiceVocabularyWikiSuggestionSourceKind.
+const (
+	VoiceVocabularyWikiSuggestionSourceKindClient   VoiceVocabularyWikiSuggestionSourceKind = "client"
+	VoiceVocabularyWikiSuggestionSourceKindContact  VoiceVocabularyWikiSuggestionSourceKind = "contact"
+	VoiceVocabularyWikiSuggestionSourceKindEntity   VoiceVocabularyWikiSuggestionSourceKind = "entity"
+	VoiceVocabularyWikiSuggestionSourceKindGlossary VoiceVocabularyWikiSuggestionSourceKind = "glossary"
+	VoiceVocabularyWikiSuggestionSourceKindProject  VoiceVocabularyWikiSuggestionSourceKind = "project"
+	VoiceVocabularyWikiSuggestionSourceKindTopic    VoiceVocabularyWikiSuggestionSourceKind = "topic"
+)
+
+// Valid indicates whether the value is a known member of the VoiceVocabularyWikiSuggestionSourceKind enum.
+func (e VoiceVocabularyWikiSuggestionSourceKind) Valid() bool {
+	switch e {
+	case VoiceVocabularyWikiSuggestionSourceKindClient:
+		return true
+	case VoiceVocabularyWikiSuggestionSourceKindContact:
+		return true
+	case VoiceVocabularyWikiSuggestionSourceKindEntity:
+		return true
+	case VoiceVocabularyWikiSuggestionSourceKindGlossary:
+		return true
+	case VoiceVocabularyWikiSuggestionSourceKindProject:
+		return true
+	case VoiceVocabularyWikiSuggestionSourceKindTopic:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for WebFreeSearchSource.
 const (
 	WebFreeSearchSourceDuckDuckGo WebFreeSearchSource = "duckduckgo"
@@ -23292,6 +23412,33 @@ type CrewWindowMetrics struct {
 	WindowDays int        `json:"window_days"`
 }
 
+// CuaBlockedAppEntry defines model for CuaBlockedAppEntry.
+type CuaBlockedAppEntry struct {
+	Id        string                 `json:"id"`
+	Label     string                 `json:"label"`
+	MatchKind CuaBlockedAppMatchKind `json:"match_kind"`
+	Pattern   string                 `json:"pattern"`
+	Source    CuaBlockedAppSource    `json:"source"`
+}
+
+// CuaBlockedAppInput defines model for CuaBlockedAppInput.
+type CuaBlockedAppInput struct {
+	Id        *string                  `json:"id,omitempty"`
+	Label     *string                  `json:"label,omitempty"`
+	MatchKind CuaBlockedAppMatchKind   `json:"match_kind"`
+	Pattern   string                   `json:"pattern"`
+	Source    *CuaBlockedAppUserSource `json:"source,omitempty"`
+}
+
+// CuaBlockedAppMatchKind defines model for CuaBlockedAppMatchKind.
+type CuaBlockedAppMatchKind string
+
+// CuaBlockedAppSource defines model for CuaBlockedAppSource.
+type CuaBlockedAppSource string
+
+// CuaBlockedAppUserSource defines model for CuaBlockedAppUserSource.
+type CuaBlockedAppUserSource string
+
 // CurrentIdentity defines model for CurrentIdentity.
 type CurrentIdentity struct {
 	Account Account `json:"account"`
@@ -28710,6 +28857,30 @@ type LocalComputerWorkspaceGrant struct {
 
 // LocalComputerWorkspaceGrantMode defines model for LocalComputerWorkspaceGrant.Mode.
 type LocalComputerWorkspaceGrantMode string
+
+// LocalCuaBlockedAppsUpdateRequest defines model for LocalCuaBlockedAppsUpdateRequest.
+type LocalCuaBlockedAppsUpdateRequest struct {
+	Entries []CuaBlockedAppInput `json:"entries"`
+}
+
+// LocalCuaBlockedAppsView defines model for LocalCuaBlockedAppsView.
+type LocalCuaBlockedAppsView struct {
+	ComputerId       string               `json:"computer_id"`
+	Entries          []CuaBlockedAppEntry `json:"entries"`
+	FailClosed       bool                 `json:"fail_closed"`
+	FailClosedReason *string              `json:"fail_closed_reason,omitempty"`
+	Online           bool                 `json:"online"`
+	SystemEntries    []CuaBlockedAppEntry `json:"system_entries"`
+	Unsupported      *bool                `json:"unsupported,omitempty"`
+	UpdatedAt        *string              `json:"updated_at,omitempty"`
+}
+
+// LocalCuaRunningAppsView defines model for LocalCuaRunningAppsView.
+type LocalCuaRunningAppsView struct {
+	Apps       []RunningCuaApp `json:"apps"`
+	ComputerId string          `json:"computer_id"`
+	Platform   string          `json:"platform"`
+}
 
 // LocalCustomModelCategory defines model for LocalCustomModelCategory.
 type LocalCustomModelCategory string
@@ -36604,6 +36775,13 @@ type RunLocalHealthCheckupResponse struct {
 	Report LocalHealthReport `json:"report"`
 }
 
+// RunningCuaApp defines model for RunningCuaApp.
+type RunningCuaApp struct {
+	Label     string                 `json:"label"`
+	MatchKind CuaBlockedAppMatchKind `json:"match_kind"`
+	Pattern   string                 `json:"pattern"`
+}
+
 // RuntimeCommand defines model for RuntimeCommand.
 type RuntimeCommand struct {
 	Description *string              `json:"description,omitempty"`
@@ -39469,7 +39647,9 @@ type UpdateTeamBotRequest struct {
 
 // UpdateVoiceSettingsRequest defines model for UpdateVoiceSettingsRequest.
 type UpdateVoiceSettingsRequest struct {
-	KeepLoadedSeconds *int `json:"keep_loaded_seconds,omitempty"`
+	// CustomVocabulary Personal ASR and summary proper-noun/jargon vocabulary hints (1..64 Unicode runes each, no control characters, deduplicated preserving first-seen casing/order). Omitted preserves existing; [] or null clears.
+	CustomVocabulary  *[]string `json:"custom_vocabulary,omitempty"`
+	KeepLoadedSeconds *int      `json:"keep_loaded_seconds,omitempty"`
 
 	// Language Speech recognition language: auto (default) or an ISO-639-1 / BCP-47 language tag such as zh, en, ja, ko, or yue.
 	Language *LocalSpeechLanguage `json:"language,omitempty"`
@@ -39481,11 +39661,17 @@ type UpdateVoiceSettingsRequest struct {
 	LocalModelId *LocalSpeechModelId `json:"local_model_id,omitempty"`
 
 	// SilenceTimeoutSeconds Seconds of silence before dictation auto-stops (0 disables auto-stop). Enforced client-side by the Web dictation client across both local and cloud transcription.
-	SilenceTimeoutSeconds *int                   `json:"silence_timeout_seconds,omitempty"`
-	SpeechProvider        *VoiceSpeechProvider   `json:"speech_provider,omitempty"`
-	TtsAutoReadReply      *bool                  `json:"tts_auto_read_reply,omitempty"`
-	TtsCoexistPolicy      *VoiceTtsCoexistPolicy `json:"tts_coexist_policy,omitempty"`
-	TtsEngine             *VoiceTtsEngine        `json:"tts_engine,omitempty"`
+	SilenceTimeoutSeconds *int                 `json:"silence_timeout_seconds,omitempty"`
+	SpeechProvider        *VoiceSpeechProvider `json:"speech_provider,omitempty"`
+
+	// SpokenLanguages Ordered BCP-47 / ISO-639 spoken language hints for ASR (e.g. ["zh", "en"]). Omitted preserves existing; [] or null clears and falls back to legacy language or auto-detect.
+	SpokenLanguages *[]string `json:"spoken_languages,omitempty"`
+
+	// SummaryOutputLanguage Summary and quick-notes output language ("auto_dominant" matches the meeting's dominant language without forced translation, or an explicit BCP-47 / ISO-639 language code).
+	SummaryOutputLanguage *VoiceSummaryOutputLanguage `json:"summary_output_language,omitempty"`
+	TtsAutoReadReply      *bool                       `json:"tts_auto_read_reply,omitempty"`
+	TtsCoexistPolicy      *VoiceTtsCoexistPolicy      `json:"tts_coexist_policy,omitempty"`
+	TtsEngine             *VoiceTtsEngine             `json:"tts_engine,omitempty"`
 
 	// TtsModelId Stable localmodels tts catalog id, such as kokoro-v1.0-int8, moss-tts-nano-100m, qwen3-tts-0.6b-customvoice, or qwen3-tts-1.7b-customvoice.
 	TtsModelId        *LocalTtsModelId `json:"tts_model_id,omitempty"`
@@ -40025,6 +40211,9 @@ type VoiceConnectionCredential struct {
 	Generation int64     `json:"generation"`
 }
 
+// VoiceCustomVocabulary Personal ASR and summary proper-noun/jargon vocabulary hints (1..64 Unicode runes each, no control characters, deduplicated preserving first-seen casing/order).
+type VoiceCustomVocabulary = []string
+
 // VoiceDictationCommitReceipt defines model for VoiceDictationCommitReceipt.
 type VoiceDictationCommitReceipt struct {
 	// RequestId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
@@ -40216,6 +40405,9 @@ type VoiceSessionStatus string
 
 // VoiceSettings defines model for VoiceSettings.
 type VoiceSettings struct {
+	// CustomVocabulary Personal ASR and summary proper-noun/jargon vocabulary hints (1..64 Unicode runes each, no control characters, deduplicated preserving first-seen casing/order).
+	CustomVocabulary *VoiceCustomVocabulary `json:"custom_vocabulary,omitempty"`
+
 	// KeepLoadedSeconds -1 never unloads while sidecar runs; 0 unloads immediately; positive values set idle TTL in seconds (default 900).
 	KeepLoadedSeconds int `json:"keep_loaded_seconds"`
 
@@ -40231,6 +40423,12 @@ type VoiceSettings struct {
 	// SilenceTimeoutSeconds Seconds of silence before dictation auto-stops (0 disables auto-stop). Enforced client-side by the Web dictation client across both local and cloud transcription.
 	SilenceTimeoutSeconds int                 `json:"silence_timeout_seconds"`
 	SpeechProvider        VoiceSpeechProvider `json:"speech_provider"`
+
+	// SpokenLanguages Ordered BCP-47 / ISO-639 spoken language hints for ASR (e.g. ["zh", "en"]). Empty falls back to legacy language or auto-detect.
+	SpokenLanguages *VoiceSpokenLanguages `json:"spoken_languages,omitempty"`
+
+	// SummaryOutputLanguage Summary and quick-notes output language ("auto_dominant" matches the meeting's dominant language without forced translation, or an explicit BCP-47 / ISO-639 language code).
+	SummaryOutputLanguage *VoiceSummaryOutputLanguage `json:"summary_output_language,omitempty"`
 
 	// TtsAutoReadReply Whether to automatically read each completed assistant reply aloud (default false).
 	TtsAutoReadReply *bool                  `json:"tts_auto_read_reply,omitempty"`
@@ -40253,6 +40451,12 @@ type VoiceSettings struct {
 
 // VoiceSpeechProvider defines model for VoiceSpeechProvider.
 type VoiceSpeechProvider string
+
+// VoiceSpokenLanguages Ordered BCP-47 / ISO-639 spoken language hints for ASR (e.g. ["zh", "en"]). Empty falls back to legacy language or auto-detect.
+type VoiceSpokenLanguages = []string
+
+// VoiceSummaryOutputLanguage Summary and quick-notes output language ("auto_dominant" matches the meeting's dominant language without forced translation, or an explicit BCP-47 / ISO-639 language code).
+type VoiceSummaryOutputLanguage = string
 
 // VoiceTranscriptEvent defines model for VoiceTranscriptEvent.
 type VoiceTranscriptEvent struct {
@@ -40305,6 +40509,25 @@ type VoiceTtsCoexistPolicy string
 
 // VoiceTtsEngine defines model for VoiceTtsEngine.
 type VoiceTtsEngine string
+
+// VoiceVocabularyWikiSuggestion defines model for VoiceVocabularyWikiSuggestion.
+type VoiceVocabularyWikiSuggestion struct {
+	AlreadyInVocabulary bool `json:"already_in_vocabulary"`
+
+	// PageId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	PageId     Id                                      `json:"page_id"`
+	PageTitle  string                                  `json:"page_title"`
+	SourceKind VoiceVocabularyWikiSuggestionSourceKind `json:"source_kind"`
+	Term       string                                  `json:"term"`
+}
+
+// VoiceVocabularyWikiSuggestionSourceKind defines model for VoiceVocabularyWikiSuggestionSourceKind.
+type VoiceVocabularyWikiSuggestionSourceKind string
+
+// VoiceVocabularyWikiSuggestionsResponse defines model for VoiceVocabularyWikiSuggestionsResponse.
+type VoiceVocabularyWikiSuggestionsResponse struct {
+	Suggestions []VoiceVocabularyWikiSuggestion `json:"suggestions"`
+}
 
 // WebFreeSearchSource Built-in keyless free search source run locally in parallel.
 type WebFreeSearchSource string
@@ -43788,6 +44011,9 @@ type PostLocalComputerBrowserPairingJSONRequestBody = BrowserPairingStartRequest
 // StartLocalComputerCliToolJobJSONRequestBody defines body for StartLocalComputerCliToolJob for application/json ContentType.
 type StartLocalComputerCliToolJobJSONRequestBody = CliToolJobRequest
 
+// SetLocalComputerCuaBlockedAppsJSONRequestBody defines body for SetLocalComputerCuaBlockedApps for application/json ContentType.
+type SetLocalComputerCuaBlockedAppsJSONRequestBody = LocalCuaBlockedAppsUpdateRequest
+
 // InstallLocalComputerDshExtensionJSONRequestBody defines body for InstallLocalComputerDshExtension for application/json ContentType.
 type InstallLocalComputerDshExtensionJSONRequestBody = LocalDshExtensionInstallRequest
 
@@ -44204,6 +44430,9 @@ type UpdateVaultMirrorSettingsJSONRequestBody = VaultMirrorSettingsPatchRequest
 
 // SubmitVoiceCompanionBargeInJSONRequestBody defines body for SubmitVoiceCompanionBargeIn for application/json ContentType.
 type SubmitVoiceCompanionBargeInJSONRequestBody = VoiceCompanionBargeInRequest
+
+// PatchVoiceSettingsJSONRequestBody defines body for PatchVoiceSettings for application/json ContentType.
+type PatchVoiceSettingsJSONRequestBody = UpdateVoiceSettingsRequest
 
 // UpdateVoiceSettingsJSONRequestBody defines body for UpdateVoiceSettings for application/json ContentType.
 type UpdateVoiceSettingsJSONRequestBody = UpdateVoiceSettingsRequest

@@ -506,6 +506,12 @@ func userArtifactOwnerAction(action string) bool {
 	return false
 }
 
+// AllowsAction reports whether auth is permitted to perform action under the
+// current actionPolicyTable rules.
+func AllowsAction(auth Authorization, action string) bool {
+	return businessCapability(auth, action)
+}
+
 // Admit actions using the current Agent type and resolved resource role.
 // Target is only request shape; ParticipantTaskID comes from current database membership.
 func businessCapability(i Authorization, action string) bool {

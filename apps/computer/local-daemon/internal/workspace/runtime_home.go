@@ -643,7 +643,7 @@ type runtimeHomeCandidate struct {
 // InspectRuntimeHomes measures directory counts, active locks, and byte totals
 // under root without removing or trimming any files.
 func InspectRuntimeHomes(root string, providers ...string) (RuntimeHomePruneReport, error) {
-	return pruneRuntimeHomes(root, RuntimeHomePruneOptions{
+	return pruneRuntimeHomes(context.Background(), root, RuntimeHomePruneOptions{
 		Providers: providers,
 		DryRun:    true,
 	}, nil, true)
@@ -654,15 +654,28 @@ func InspectRuntimeHomes(root string, providers ...string) (RuntimeHomePruneRepo
 // Currently active homes (tracked in-process or holding `.runtime_lock`) are
 // never removed, symlinks are never followed, and non-hex entries are ignored.
 func PruneRuntimeHomes(root string, opts RuntimeHomePruneOptions, logger *slog.Logger) (RuntimeHomePruneReport, error) {
-	return pruneRuntimeHomes(root, opts, logger, false)
+	return PruneRuntimeHomesContext(context.Background(), root, opts, logger)
 }
 
-func pruneRuntimeHomes(root string, opts RuntimeHomePruneOptions, logger *slog.Logger, inspectOnly bool) (RuntimeHomePruneReport, error) {
+// PruneRuntimeHomesContext behaves like PruneRuntimeHomes while honoring ctx
+// cancellation between providers and directory entries so daemon shutdown never
+// blocks on large prune passes.
+func PruneRuntimeHomesContext(ctx context.Context, root string, opts RuntimeHomePruneOptions, logger *slog.Logger) (RuntimeHomePruneReport, error) {
+	return pruneRuntimeHomes(ctx, root, opts, logger, false)
+}
+
+func pruneRuntimeHomes(ctx context.Context, root string, opts RuntimeHomePruneOptions, logger *slog.Logger, inspectOnly bool) (RuntimeHomePruneReport, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if !filepath.IsAbs(root) {
 		return RuntimeHomePruneReport{}, errors.New("Runtime home root must be absolute")
 	}
 	cleanRoot := filepath.Clean(root)
 	report := RuntimeHomePruneReport{Root: cleanRoot, DryRun: opts.DryRun}
+	if err := ctx.Err(); err != nil {
+		return report, err
+	}
 	rootInfo, err := os.Lstat(cleanRoot)
 	if errors.Is(err, fs.ErrNotExist) {
 		return report, nil
@@ -685,8 +698,11 @@ func pruneRuntimeHomes(root string, opts RuntimeHomePruneOptions, logger *slog.L
 	now := nowFn()
 
 	for _, provider := range providers {
+		if err := ctx.Err(); err != nil {
+			return report, err
+		}
 		providerRoot := filepath.Join(cleanRoot, provider)
-		stats := pruneProviderRuntimeHomes(provider, providerRoot, opts, now, logger, inspectOnly)
+		stats := pruneProviderRuntimeHomes(ctx, provider, providerRoot, opts, now, logger, inspectOnly)
 		report.Providers = append(report.Providers, stats)
 		report.TotalBeforeDirs += stats.BeforeDirs
 		report.TotalBeforeBytes += stats.BeforeBytes
@@ -712,6 +728,9 @@ func pruneRuntimeHomes(root string, opts RuntimeHomePruneOptions, logger *slog.L
 				"freed_bytes", stats.FreedBytes,
 				"failed_removals", stats.FailedRemovals,
 			)
+		}
+		if err := ctx.Err(); err != nil {
+			return report, err
 		}
 	}
 	if logger != nil && (report.TotalBeforeDirs > 0 || report.TotalRemovedDirs > 0 || report.TotalTrimmedDirs > 0) {
@@ -932,6 +951,7 @@ type evictHomeResult struct {
 }
 
 func pruneProviderRuntimeHomes(
+	ctx context.Context,
 	provider, providerRoot string,
 	opts RuntimeHomePruneOptions,
 	now time.Time,
@@ -939,6 +959,9 @@ func pruneProviderRuntimeHomes(
 	inspectOnly bool,
 ) ProviderRuntimeHomeStats {
 	stats := ProviderRuntimeHomeStats{Provider: provider}
+	if ctx.Err() != nil {
+		return stats
+	}
 	info, err := os.Lstat(providerRoot)
 	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 		return stats
@@ -950,6 +973,11 @@ func pruneProviderRuntimeHomes(
 	var active []runtimeHomeCandidate
 	var idle, protectedRefreshed []runtimeHomeCandidate
 	for _, entry := range entries {
+		if ctx.Err() != nil {
+			stats.AfterDirs = stats.BeforeDirs
+			stats.AfterBytes = stats.BeforeBytes
+			return stats
+		}
 		if entry.Type()&os.ModeSymlink != 0 || !entry.IsDir() {
 			continue
 		}
@@ -1022,6 +1050,9 @@ func pruneProviderRuntimeHomes(
 	stillIdle := make([]runtimeHomeCandidate, 0, len(idle))
 	initialActiveCount := len(active)
 	for idx, c := range idle {
+		if ctx.Err() != nil {
+			return stats
+		}
 		age := now.Sub(c.lastUsed)
 		idleExpired := opts.MaxIdleAge > 0 && age > opts.MaxIdleAge
 		slot := initialActiveCount + idx
@@ -1123,6 +1154,9 @@ func pruneProviderRuntimeHomes(
 	}
 
 	for _, entry := range evict {
+		if ctx.Err() != nil {
+			return stats
+		}
 		c := entry.candidate
 		if opts.DryRun {
 			stats.RemovedDirs++

@@ -24,7 +24,10 @@ import {
   type ModelCallAnswer,
   type ModelCallResults,
 } from "./model-call-results.js";
-import type { ModelCallLog } from "./model-call-log.js";
+import {
+  redactSensitiveModelCallText,
+  type ModelCallLog,
+} from "./model-call-log.js";
 import {
   createTeamHubAnotherMePlacementSource,
   createTeamHubBackgroundOutcomeReporter,
@@ -1823,8 +1826,10 @@ async function invokeAttempt(
       key: call.key,
       attempt,
       mode: call.mode,
-      ...(call.instructions ? { instructions: call.instructions } : {}),
-      input,
+      ...(call.instructions
+        ? { instructions: redactSensitiveModelCallText(call.instructions) }
+        : {}),
+      input: redactSensitiveModelCallText(input),
     });
     let outcome:
       | Awaited<ReturnType<RuntimeModelGateway["invokeModel"]>>

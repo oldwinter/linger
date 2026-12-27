@@ -44,6 +44,7 @@ import {
   nodeToHandoffSource,
   nodeToHandoffTarget,
   resolveWireEndpointNodeId,
+  safeValidHandoffWires,
 } from "./ops-canvas-handoff-model";
 import {
   useApproveOpsCanvasHandoffWire,
@@ -77,9 +78,35 @@ import {
   useSaveOpsCanvasLayout,
 } from "./ops-canvas-queries";
 import { OpsCanvasStage } from "./ops-canvas-stage";
+import {
+  OpsCanvasZoneContextPopover,
+  type OpsCanvasZoneContextTarget,
+} from "./ops-canvas-zone-context-popover";
+import { OpsCanvasZoneDialog } from "./ops-canvas-zone-dialog";
+import { OpsCanvasZoneInspector } from "./ops-canvas-zone-inspector";
+import {
+  buildFallbackMobileOutline,
+  computeNodeZoneMembershipDiff,
+  isProjectZoneGroupId,
+  nodeToZoneMember,
+  reconcileZoneCanvasFrames,
+  safeActiveZones,
+} from "./ops-canvas-zone-model";
+import {
+  useAddOpsCanvasZoneMember,
+  useArchiveOpsCanvasZone,
+  useCreateOpsCanvasZone,
+  useDeleteOpsCanvasZone,
+  useOpsCanvasMobileOutline,
+  usePauseOpsCanvasZone,
+  useRemoveOpsCanvasZoneMember,
+  useResumeOpsCanvasZone,
+  useUpdateOpsCanvasZone,
+} from "./ops-canvas-zone-queries";
 import { opsCanvasMessages as m } from "./ops-canvas.messages";
 import type {
   CreateOpsCanvasHandoffWireRequest,
+  CreateOpsCanvasProjectZoneRequest,
   OpsCanvasActionError,
   OpsCanvasGroupContextExtension,
   OpsCanvasGroupGeometry,
@@ -92,12 +119,17 @@ import type {
   OpsCanvasNode,
   OpsCanvasNodeGeometry,
   OpsCanvasPendingWire,
+  OpsCanvasProjectZone,
   OpsCanvasProjectedNode,
   OpsCanvasStageSize,
   OpsCanvasViewport,
+  OpsCanvasZoneMemberKind,
   UpdateOpsCanvasHandoffWireRequest,
+  UpdateOpsCanvasProjectZoneRequest,
 } from "./ops-canvas-types";
 import {
+  OPS_CANVAS_COMPACT_HEIGHT,
+  OPS_CANVAS_COMPACT_WIDTH,
   OPS_CANVAS_DEFAULT_STAGE_SIZE,
   OPS_CANVAS_DEFAULT_VIEWPORT,
   OPS_CANVAS_DETAIL_HEIGHT,
@@ -106,6 +138,7 @@ import {
   clampViewportForUi,
   computeFitViewport,
   computeFlightViewport,
+  isCompactZoom,
   isPointInsideGroup,
   zoomViewportAroundPoint,
 } from "./ops-canvas-viewport";
@@ -128,6 +161,11 @@ interface HandoffApprovalSession {
   readonly snapshotRun: OpsCanvasHandoffRunReceipt;
 }
 
+interface ZoneConfirmAction {
+  readonly kind: "pause" | "archive" | "delete";
+  readonly zone: OpsCanvasProjectZone;
+}
+
 interface OpsCanvasOverlayState {
   readonly pendingWire: OpsCanvasPendingWire | null;
   readonly handoffDraft: OpsCanvasHandoffDraft | null;
@@ -139,10 +177,18 @@ interface OpsCanvasOverlayState {
   readonly handoffApprovalError: OpsCanvasActionError | null;
   readonly cutConfirmWire: OpsCanvasHandoffWire | null;
   readonly cutConfirmError: string | null;
+  readonly zoneCreateOpen: boolean;
+  readonly zoneCreateError: OpsCanvasActionError | null;
+  readonly inspectingZoneId: string | null;
+  readonly zoneInspectorError: OpsCanvasActionError | null;
+  readonly contextInspectTarget: OpsCanvasZoneContextTarget | null;
+  readonly zoneConfirmAction: ZoneConfirmAction | null;
+  readonly zoneConfirmError: string | null;
 }
 
 const INITIAL_OVERLAY_STATE: OpsCanvasOverlayState = {
   approvalTarget: null,
+  contextInspectTarget: null,
   cutConfirmError: null,
   cutConfirmWire: null,
   handoffApprovalError: null,
@@ -150,8 +196,14 @@ const INITIAL_OVERLAY_STATE: OpsCanvasOverlayState = {
   handoffConfigError: null,
   handoffDraft: null,
   inspectingWireId: null,
+  inspectingZoneId: null,
   inspectorError: null,
   pendingWire: null,
+  zoneConfirmAction: null,
+  zoneConfirmError: null,
+  zoneCreateError: null,
+  zoneCreateOpen: false,
+  zoneInspectorError: null,
 };
 
 type OpsCanvasOverlayAction =
@@ -189,7 +241,31 @@ type OpsCanvasOverlayAction =
   | { readonly type: "open_cut_confirm"; readonly wire: OpsCanvasHandoffWire }
   | { readonly type: "close_cut_confirm" }
   | { readonly type: "set_cut_confirm_error"; readonly error: string | null }
-  | { readonly type: "wire_deleted"; readonly wireId: string };
+  | { readonly type: "wire_deleted"; readonly wireId: string }
+  | { readonly type: "open_zone_create" }
+  | { readonly type: "close_zone_create" }
+  | {
+      readonly type: "set_zone_create_error";
+      readonly error: OpsCanvasActionError | null;
+    }
+  | { readonly type: "open_zone_inspector"; readonly zoneId: string }
+  | { readonly type: "close_zone_inspector" }
+  | {
+      readonly type: "set_zone_inspector_error";
+      readonly error: OpsCanvasActionError | null;
+    }
+  | {
+      readonly type: "open_context_popover";
+      readonly target: OpsCanvasZoneContextTarget;
+    }
+  | { readonly type: "close_context_popover" }
+  | {
+      readonly type: "open_zone_confirm";
+      readonly confirm: ZoneConfirmAction;
+    }
+  | { readonly type: "close_zone_confirm" }
+  | { readonly type: "set_zone_confirm_error"; readonly error: string | null }
+  | { readonly type: "zone_removed"; readonly zoneId: string };
 
 function opsCanvasOverlayReducer(
   state: OpsCanvasOverlayState,
@@ -209,13 +285,18 @@ function opsCanvasOverlayReducer(
       return {
         ...state,
         approvalTarget: null,
+        contextInspectTarget: null,
         handoffApprovalError: null,
         handoffApprovalSession: null,
         handoffConfigError: null,
         handoffDraft: action.draft,
         inspectingWireId: null,
+        inspectingZoneId: null,
         inspectorError: null,
         pendingWire: null,
+        zoneCreateError: null,
+        zoneCreateOpen: false,
+        zoneInspectorError: null,
       };
     case "close_handoff_draft":
       return { ...state, handoffConfigError: null, handoffDraft: null };
@@ -225,12 +306,17 @@ function opsCanvasOverlayReducer(
       return {
         ...state,
         approvalTarget: null,
+        contextInspectTarget: null,
         handoffApprovalError: null,
         handoffApprovalSession: null,
         handoffConfigError: null,
         handoffDraft: null,
         inspectingWireId: action.wireId,
+        inspectingZoneId: null,
         inspectorError: null,
+        zoneCreateError: null,
+        zoneCreateOpen: false,
+        zoneInspectorError: null,
       };
     case "close_inspector":
       return { ...state, inspectingWireId: null, inspectorError: null };
@@ -240,12 +326,17 @@ function opsCanvasOverlayReducer(
       return {
         ...state,
         approvalTarget: action.target,
+        contextInspectTarget: null,
         handoffApprovalError: null,
         handoffApprovalSession: null,
         handoffConfigError: null,
         handoffDraft: null,
         inspectingWireId: null,
+        inspectingZoneId: null,
         inspectorError: null,
+        zoneCreateError: null,
+        zoneCreateOpen: false,
+        zoneInspectorError: null,
       };
     case "close_standard_approval":
       return { ...state, approvalTarget: null };
@@ -253,12 +344,17 @@ function opsCanvasOverlayReducer(
       return {
         ...state,
         approvalTarget: null,
+        contextInspectTarget: null,
         handoffApprovalError: null,
         handoffApprovalSession: action.session,
         handoffConfigError: null,
         handoffDraft: null,
         inspectingWireId: null,
+        inspectingZoneId: null,
         inspectorError: null,
+        zoneCreateError: null,
+        zoneCreateOpen: false,
+        zoneInspectorError: null,
       };
     case "close_handoff_approval":
       return {
@@ -295,6 +391,94 @@ function opsCanvasOverlayReducer(
           state.inspectingWireId === action.wireId
             ? null
             : state.inspectorError,
+      };
+    case "open_zone_create":
+      return {
+        ...state,
+        approvalTarget: null,
+        contextInspectTarget: null,
+        handoffApprovalError: null,
+        handoffApprovalSession: null,
+        handoffConfigError: null,
+        handoffDraft: null,
+        inspectingWireId: null,
+        inspectingZoneId: null,
+        inspectorError: null,
+        zoneCreateError: null,
+        zoneCreateOpen: true,
+        zoneInspectorError: null,
+      };
+    case "close_zone_create":
+      return { ...state, zoneCreateError: null, zoneCreateOpen: false };
+    case "set_zone_create_error":
+      return { ...state, zoneCreateError: action.error };
+    case "open_zone_inspector":
+      return {
+        ...state,
+        approvalTarget: null,
+        contextInspectTarget: null,
+        handoffApprovalError: null,
+        handoffApprovalSession: null,
+        handoffConfigError: null,
+        handoffDraft: null,
+        inspectingWireId: null,
+        inspectingZoneId: action.zoneId,
+        inspectorError: null,
+        zoneCreateError: null,
+        zoneCreateOpen: false,
+        zoneInspectorError: null,
+      };
+    case "close_zone_inspector":
+      return { ...state, inspectingZoneId: null, zoneInspectorError: null };
+    case "set_zone_inspector_error":
+      return { ...state, zoneInspectorError: action.error };
+    case "open_context_popover":
+      return {
+        ...state,
+        approvalTarget: null,
+        contextInspectTarget: action.target,
+        handoffApprovalError: null,
+        handoffApprovalSession: null,
+        handoffConfigError: null,
+        handoffDraft: null,
+        inspectingWireId: null,
+        inspectingZoneId: null,
+        inspectorError: null,
+        zoneCreateError: null,
+        zoneCreateOpen: false,
+        zoneInspectorError: null,
+      };
+    case "close_context_popover":
+      return { ...state, contextInspectTarget: null };
+    case "open_zone_confirm":
+      return {
+        ...state,
+        zoneConfirmAction: action.confirm,
+        zoneConfirmError: null,
+      };
+    case "close_zone_confirm":
+      return { ...state, zoneConfirmAction: null, zoneConfirmError: null };
+    case "set_zone_confirm_error":
+      return { ...state, zoneConfirmError: action.error };
+    case "zone_removed":
+      return {
+        ...state,
+        inspectingZoneId:
+          state.inspectingZoneId === action.zoneId
+            ? null
+            : state.inspectingZoneId,
+        zoneConfirmAction:
+          state.zoneConfirmAction?.zone.zoneId === action.zoneId
+            ? null
+            : state.zoneConfirmAction,
+        zoneConfirmError:
+          state.zoneConfirmAction?.zone.zoneId === action.zoneId
+            ? null
+            : state.zoneConfirmError,
+        zoneInspectorError:
+          state.inspectingZoneId === action.zoneId
+            ? null
+            : state.zoneInspectorError,
       };
   }
 }
@@ -404,6 +588,21 @@ function OpsCanvasWorkspace({
   const approveHandoffMutation = useApproveOpsCanvasHandoffWire(tenantId);
   const rejectHandoffMutation = useRejectOpsCanvasHandoffWire(tenantId);
 
+  const hasServerZonesSupport = Array.isArray(snapshotQuery.data?.zones);
+  const mobileOutlineQuery = useOpsCanvasMobileOutline(
+    tenantId,
+    isMobile && !readOnly && hasServerZonesSupport,
+    visible,
+  );
+  const createZoneMutation = useCreateOpsCanvasZone(tenantId);
+  const updateZoneMutation = useUpdateOpsCanvasZone(tenantId);
+  const deleteZoneMutation = useDeleteOpsCanvasZone(tenantId);
+  const addZoneMemberMutation = useAddOpsCanvasZoneMember(tenantId);
+  const removeZoneMemberMutation = useRemoveOpsCanvasZoneMember(tenantId);
+  const pauseZoneMutation = usePauseOpsCanvasZone(tenantId);
+  const resumeZoneMutation = useResumeOpsCanvasZone(tenantId);
+  const archiveZoneMutation = useArchiveOpsCanvasZone(tenantId);
+
   const [lens, setLens] = useState<OpsCanvasLens>("topology");
   const [viewport, setViewport] = useState<OpsCanvasViewport>(
     OPS_CANVAS_DEFAULT_VIEWPORT,
@@ -425,6 +624,12 @@ function OpsCanvasWorkspace({
   );
   const [togglingWireId, setTogglingWireId] = useState<string | null>(null);
   const [savingWireId, setSavingWireId] = useState<string | null>(null);
+  const [savingZoneId, setSavingZoneId] = useState<string | null>(null);
+  const [pausingZoneId, setPausingZoneId] = useState<string | null>(null);
+  const [resumingZoneId, setResumingZoneId] = useState<string | null>(null);
+  const [zoneMemberBusyKey, setZoneMemberBusyKey] = useState<string | null>(
+    null,
+  );
   const [actionError, setActionError] = useState<OpsCanvasActionError | null>(
     null,
   );
@@ -449,6 +654,13 @@ function OpsCanvasWorkspace({
   const saveWireInFlightRef = useRef(new Set<string>());
   const cutWireInFlightRef = useRef(false);
   const decisionWireInFlightRef = useRef(false);
+  const createZoneInFlightRef = useRef(false);
+  const zoneMemberInFlightRef = useRef(new Set<string>());
+  const zoneLifecycleInFlightRef = useRef(false);
+  const saveZoneInFlightRef = useRef(new Set<string>());
+  const pendingDragCoordsRef = useRef(
+    new Map<string, { readonly x: number; readonly y: number }>(),
+  );
   const observedPendingDecisionIdsRef = useRef(new Set<string>());
   const stageSizeRef = useRef(stageSize);
   const geometriesRef = useRef(geometries);
@@ -539,34 +751,7 @@ function OpsCanvasWorkspace({
     [snapshot?.queueRules],
   );
   const handoffWires = useMemo(
-    () =>
-      Array.isArray(snapshot?.handoffWires)
-        ? snapshot.handoffWires
-            .filter((item): item is OpsCanvasHandoffWire =>
-              Boolean(
-                item &&
-                typeof item === "object" &&
-                typeof item.wireId === "string" &&
-                item.source &&
-                typeof item.source === "object" &&
-                item.target &&
-                typeof item.target === "object",
-              ),
-            )
-            .map((item) => ({
-              ...item,
-              pendingRuns: Array.isArray(item.pendingRuns)
-                ? item.pendingRuns.filter(
-                    (run): run is OpsCanvasHandoffRunReceipt =>
-                      Boolean(
-                        run &&
-                        typeof run === "object" &&
-                        typeof run.operationId === "string",
-                      ),
-                  )
-                : [],
-            }))
-        : [],
+    () => safeValidHandoffWires(snapshot?.handoffWires),
     [snapshot?.handoffWires],
   );
   const handoffWiresById = useMemo(() => {
@@ -577,6 +762,26 @@ function OpsCanvasWorkspace({
     return map;
   }, [handoffWires]);
 
+  const activeZones = useMemo(
+    () => safeActiveZones(snapshot?.zones),
+    [snapshot?.zones],
+  );
+  const activeZonesById = useMemo(() => {
+    const map = new Map<string, OpsCanvasProjectZone>();
+    for (const zone of activeZones) {
+      map.set(zone.zoneId, zone);
+    }
+    return map;
+  }, [activeZones]);
+
+  const effectiveMobileOutline = useMemo(
+    () =>
+      !readOnly && mobileOutlineQuery.data
+        ? mobileOutlineQuery.data
+        : buildFallbackMobileOutline(snapshot),
+    [mobileOutlineQuery.data, readOnly, snapshot],
+  );
+
   const pendingWire = readOnly ? null : overlay.pendingWire;
   const handoffDraft = readOnly ? null : overlay.handoffDraft;
   const handoffConfigError = readOnly ? null : overlay.handoffConfigError;
@@ -584,6 +789,17 @@ function OpsCanvasWorkspace({
   const cutConfirmError = readOnly ? null : overlay.cutConfirmError;
   const approvalTarget = overlay.approvalTarget;
   const handoffApprovalError = overlay.handoffApprovalError;
+  const zoneCreateOpen = readOnly ? false : overlay.zoneCreateOpen;
+  const zoneCreateError = readOnly ? null : overlay.zoneCreateError;
+  const contextInspectTarget = overlay.contextInspectTarget;
+  const zoneConfirmAction = readOnly ? null : overlay.zoneConfirmAction;
+  const zoneConfirmError = readOnly ? null : overlay.zoneConfirmError;
+
+  const inspectingZone = overlay.inspectingZoneId
+    ? (activeZonesById.get(overlay.inspectingZoneId) ?? null)
+    : null;
+  const inspectingZoneId = inspectingZone ? inspectingZone.zoneId : null;
+  const zoneInspectorError = inspectingZone ? overlay.zoneInspectorError : null;
 
   const inspectingWire = overlay.inspectingWireId
     ? (handoffWiresById.get(overlay.inspectingWireId) ?? null)
@@ -672,6 +888,15 @@ function OpsCanvasWorkspace({
         snapshot.layout?.nodes,
         nextLens,
       );
+      if (pendingDragCoordsRef.current.size > 0) {
+        for (const [dragId, pos] of pendingDragCoordsRef.current.entries()) {
+          const existing = merged.get(dragId);
+          if (existing) {
+            merged.set(dragId, { ...existing, x: pos.x, y: pos.y });
+          }
+        }
+      }
+      geometriesRef.current = merged;
       setGeometries(merged);
       const safeGroups = Array.isArray(snapshot.layout?.groups)
         ? snapshot.layout.groups
@@ -687,20 +912,40 @@ function OpsCanvasWorkspace({
               label: typeof group.label === "string" ? group.label : "",
             }))
         : [];
-      groupsRef.current = safeGroups;
-      setGroups(safeGroups);
+      const nextViewportForReconcile = forceInit
+        ? snapshot.layout?.viewport
+          ? clampViewportForUi(snapshot.layout.viewport)
+          : merged.size > 0
+            ? computeFitViewport(
+                [...merged.values()],
+                stageSizeRef.current,
+                128,
+              )
+            : viewportRef.current
+        : viewportRef.current;
+
+      const reconciledGroups = reconcileZoneCanvasFrames(
+        activeZones,
+        nodes,
+        safeGroups,
+        merged,
+        nextViewportForReconcile,
+        stageSizeRef.current,
+      );
+      groupsRef.current = reconciledGroups;
+      setGroups(reconciledGroups);
       if (forceInit) {
         setLens(nextLens);
         if (snapshot.layout?.viewport) {
           setViewport(clampViewportForUi(snapshot.layout.viewport));
         } else if (merged.size > 0) {
           setViewport(
-            computeFitViewport([...merged.values()], stageSizeRef.current, 104),
+            computeFitViewport([...merged.values()], stageSizeRef.current, 128),
           );
         }
       }
     },
-    [conflicts, edges, nodes, snapshot],
+    [activeZones, conflicts, edges, nodes, snapshot],
   );
 
   useEffect(() => {
@@ -810,14 +1055,28 @@ function OpsCanvasWorkspace({
   }, []);
 
   const handleMoveNodeEnd = useCallback(
-    (nodeId: string) => {
+    (
+      nodeId: string,
+      previousGeometry?: { readonly x: number; readonly y: number },
+    ) => {
       const latestGeom = geometriesRef.current.get(nodeId);
+      const compact = isCompactZoom(viewportRef.current.zoom);
+      const cardW = compact
+        ? OPS_CANVAS_COMPACT_WIDTH
+        : OPS_CANVAS_DETAIL_WIDTH;
+      const cardH = compact
+        ? OPS_CANVAS_COMPACT_HEIGHT
+        : OPS_CANVAS_DETAIL_HEIGHT;
+
       let nextGroups = groupsRef.current;
       if (latestGeom && groupsRef.current.length > 0) {
-        const centerX = latestGeom.x + OPS_CANVAS_DETAIL_WIDTH / 2;
-        const centerY = latestGeom.y + OPS_CANVAS_DETAIL_HEIGHT / 2;
+        const centerX = latestGeom.x + cardW / 2;
+        const centerY = latestGeom.y + cardH / 2;
         let changed = false;
         nextGroups = groupsRef.current.map((group) => {
+          if (activeZonesById.has(group.id) || isProjectZoneGroupId(group.id)) {
+            return group;
+          }
           const members = new Set(group.nodeIds ?? []);
           const inside = isPointInsideGroup(centerX, centerY, group);
           if (inside && !members.has(nodeId)) {
@@ -837,6 +1096,167 @@ function OpsCanvasWorkspace({
           setGroups(nextGroups);
         }
       }
+
+      const draggedNode = projectedById.get(nodeId)?.node;
+      const memberRef = nodeToZoneMember(draggedNode);
+      if (latestGeom && draggedNode && memberRef && activeZones.length > 0) {
+        const diff = computeNodeZoneMembershipDiff(
+          draggedNode,
+          { x: latestGeom.x + cardW / 2, y: latestGeom.y + cardH / 2 },
+          activeZones,
+          nextGroups,
+        );
+        if (
+          !readOnly &&
+          (diff.enteredZoneIds.length > 0 || diff.leftZoneIds.length > 0)
+        ) {
+          const requestedTenantId = tenantId;
+          const droppedPos = { x: latestGeom.x, y: latestGeom.y };
+          const isStillCurrent = () =>
+            mountedRef.current && activeTenantRef.current === requestedTenantId;
+          const rollbackNodePosition = () => {
+            if (!previousGeometry) return;
+            const prev = geometriesRef.current.get(nodeId);
+            if (!prev) return;
+            const next = new Map(geometriesRef.current);
+            next.set(nodeId, {
+              ...prev,
+              x: previousGeometry.x,
+              y: previousGeometry.y,
+            });
+            geometriesRef.current = next;
+            setGeometries(next);
+          };
+
+          const enteredToRun: string[] = [];
+          const leftToRun: string[] = [];
+          const lockedKeys: string[] = [];
+
+          for (const zoneId of diff.enteredZoneIds) {
+            const lockKey = `${zoneId}:${memberRef.kind}:${memberRef.id}`;
+            if (zoneMemberInFlightRef.current.has(lockKey)) continue;
+            zoneMemberInFlightRef.current.add(lockKey);
+            lockedKeys.push(lockKey);
+            enteredToRun.push(zoneId);
+          }
+
+          for (const zoneId of diff.leftZoneIds) {
+            const lockKey = `${zoneId}:${memberRef.kind}:${memberRef.id}`;
+            if (zoneMemberInFlightRef.current.has(lockKey)) continue;
+            zoneMemberInFlightRef.current.add(lockKey);
+            lockedKeys.push(lockKey);
+            leftToRun.push(zoneId);
+          }
+
+          if (enteredToRun.length > 0 || leftToRun.length > 0) {
+            pendingDragCoordsRef.current.set(nodeId, droppedPos);
+            reportActionError(null);
+            void (async () => {
+              const succeededEnteredZoneIds: string[] = [];
+              let totalMounted = 0;
+              let totalRevoked = 0;
+              const rollbackOnFailure = async (err: unknown) => {
+                // Best-effort rollback of any newly-entered mount before reverting position.
+                if (succeededEnteredZoneIds.length > 0) {
+                  await Promise.allSettled(
+                    succeededEnteredZoneIds.map((enteredId) =>
+                      removeZoneMemberMutation.mutateAsync({
+                        member: memberRef,
+                        tenantId: requestedTenantId,
+                        zoneId: enteredId,
+                      }),
+                    ),
+                  );
+                }
+                pendingDragCoordsRef.current.delete(nodeId);
+                if (!isStillCurrent()) return;
+                rollbackNodePosition();
+                reportActionError(extractOpsCanvasError(err));
+              };
+              try {
+                // Phase 1: Mount newly entered zones FIRST; abort before revoking
+                // any left zone if a target zone rejects (e.g. HTTP 409).
+                const enterResults = await Promise.allSettled(
+                  enteredToRun.map(async (zoneId) => {
+                    const res = await addZoneMemberMutation.mutateAsync({
+                      member: memberRef,
+                      tenantId: requestedTenantId,
+                      zoneId,
+                    });
+                    return { res, zoneId };
+                  }),
+                );
+                let firstEnterError: unknown = null;
+                for (const outcome of enterResults) {
+                  if (outcome.status === "fulfilled") {
+                    succeededEnteredZoneIds.push(outcome.value.zoneId);
+                    totalMounted += outcome.value.res?.mountedRefCount ?? 0;
+                    totalRevoked += outcome.value.res?.revokedRefCount ?? 0;
+                  } else if (firstEnterError === null) {
+                    firstEnterError = outcome.reason;
+                  }
+                }
+                if (firstEnterError !== null) {
+                  await rollbackOnFailure(firstEnterError);
+                  return;
+                }
+
+                // Phase 2: Only after ALL enters succeed, revoke left zones.
+                const leaveResults = await Promise.all(
+                  leftToRun.map((zoneId) =>
+                    removeZoneMemberMutation.mutateAsync({
+                      member: memberRef,
+                      tenantId: requestedTenantId,
+                      zoneId,
+                    }),
+                  ),
+                );
+                for (const res of leaveResults) {
+                  totalMounted += res?.mountedRefCount ?? 0;
+                  totalRevoked += res?.revokedRefCount ?? 0;
+                }
+
+                pendingDragCoordsRef.current.delete(nodeId);
+                if (!isStillCurrent()) return;
+                if (totalMounted > 0) {
+                  setStatusNotice(
+                    t(m.zoneNoticeMemberMounted, { count: totalMounted }),
+                  );
+                } else if (totalRevoked > 0) {
+                  setStatusNotice(
+                    t(m.zoneNoticeMemberRevoked, { count: totalRevoked }),
+                  );
+                }
+                const nextGeoms = new Map(geometriesRef.current);
+                const existing = nextGeoms.get(nodeId);
+                if (existing) {
+                  nextGeoms.set(nodeId, {
+                    ...existing,
+                    x: droppedPos.x,
+                    y: droppedPos.y,
+                  });
+                  geometriesRef.current = nextGeoms;
+                  setGeometries(nextGeoms);
+                }
+                persistLayout(
+                  geometriesRef.current,
+                  groupsRef.current,
+                  viewportRef.current,
+                  lensRef.current,
+                );
+              } catch (err: unknown) {
+                await rollbackOnFailure(err);
+              } finally {
+                for (const lockKey of lockedKeys) {
+                  zoneMemberInFlightRef.current.delete(lockKey);
+                }
+              }
+            })();
+            return;
+          }
+        }
+      }
+
       persistLayout(
         geometriesRef.current,
         nextGroups,
@@ -844,7 +1264,18 @@ function OpsCanvasWorkspace({
         lensRef.current,
       );
     },
-    [persistLayout],
+    [
+      activeZones,
+      activeZonesById,
+      addZoneMemberMutation,
+      persistLayout,
+      projectedById,
+      readOnly,
+      removeZoneMemberMutation,
+      reportActionError,
+      t,
+      tenantId,
+    ],
   );
 
   const handleMoveGroup = useCallback(
@@ -928,9 +1359,368 @@ function OpsCanvasWorkspace({
     );
   }, [persistLayout, readOnly, stageSize.height, stageSize.width, t]);
 
+  const handleSaveZone = useCallback(
+    (zoneId: string, patch: UpdateOpsCanvasProjectZoneRequest) => {
+      if (readOnly || saveZoneInFlightRef.current.has(zoneId)) return;
+      saveZoneInFlightRef.current.add(zoneId);
+      const requestedTenantId = tenantId;
+      const isStillCurrent = () =>
+        mountedRef.current && activeTenantRef.current === requestedTenantId;
+      setSavingZoneId(zoneId);
+      dispatchOverlay({ error: null, type: "set_zone_inspector_error" });
+      reportActionError(null);
+      updateZoneMutation.mutate(
+        { body: patch, tenantId: requestedTenantId, zoneId },
+        {
+          onError: (err) => {
+            if (!isStillCurrent()) return;
+            const parsed = extractOpsCanvasError(err);
+            if (inspectingZoneId === zoneId) {
+              dispatchOverlay({
+                error: parsed,
+                type: "set_zone_inspector_error",
+              });
+            } else {
+              reportActionError(parsed);
+            }
+          },
+          onSettled: () => {
+            saveZoneInFlightRef.current.delete(zoneId);
+            if (!isStillCurrent()) return;
+            setSavingZoneId((prev) => (prev === zoneId ? null : prev));
+          },
+          onSuccess: () => {
+            if (!isStillCurrent()) return;
+            setStatusNotice(t(m.zoneNoticeUpdated));
+          },
+        },
+      );
+    },
+    [
+      inspectingZoneId,
+      readOnly,
+      reportActionError,
+      t,
+      tenantId,
+      updateZoneMutation,
+    ],
+  );
+
+  const handleCreateZone = useCallback(
+    (body: CreateOpsCanvasProjectZoneRequest) => {
+      if (readOnly || createZoneInFlightRef.current) return;
+      createZoneInFlightRef.current = true;
+      const requestedTenantId = tenantId;
+      const isStillCurrent = () =>
+        mountedRef.current && activeTenantRef.current === requestedTenantId;
+      dispatchOverlay({ error: null, type: "set_zone_create_error" });
+      createZoneMutation.mutate(
+        { body, tenantId: requestedTenantId },
+        {
+          onError: (err) => {
+            if (!isStillCurrent()) return;
+            dispatchOverlay({
+              error: extractOpsCanvasError(err),
+              type: "set_zone_create_error",
+            });
+          },
+          onSettled: () => {
+            createZoneInFlightRef.current = false;
+          },
+          onSuccess: (res) => {
+            if (!isStillCurrent()) return;
+            if (res?.zone?.zoneId) {
+              dispatchOverlay({
+                type: "open_zone_inspector",
+                zoneId: res.zone.zoneId,
+              });
+            } else {
+              dispatchOverlay({ type: "close_zone_create" });
+            }
+            setStatusNotice(t(m.zoneNoticeCreated));
+          },
+        },
+      );
+    },
+    [createZoneMutation, readOnly, t, tenantId],
+  );
+
+  const handleAddZoneMember = useCallback(
+    (
+      zoneId: string,
+      member: { readonly kind: OpsCanvasZoneMemberKind; readonly id: string },
+    ) => {
+      const lockKey = `${zoneId}:${member.kind}:${member.id}`;
+      if (readOnly || zoneMemberInFlightRef.current.has(lockKey)) return;
+      zoneMemberInFlightRef.current.add(lockKey);
+      const requestedTenantId = tenantId;
+      const isStillCurrent = () =>
+        mountedRef.current && activeTenantRef.current === requestedTenantId;
+      setZoneMemberBusyKey(lockKey);
+      dispatchOverlay({ error: null, type: "set_zone_inspector_error" });
+      addZoneMemberMutation.mutate(
+        { member, tenantId: requestedTenantId, zoneId },
+        {
+          onError: (err) => {
+            if (!isStillCurrent()) return;
+            dispatchOverlay({
+              error: extractOpsCanvasError(err),
+              type: "set_zone_inspector_error",
+            });
+          },
+          onSettled: () => {
+            zoneMemberInFlightRef.current.delete(lockKey);
+            if (!isStillCurrent()) return;
+            setZoneMemberBusyKey((prev) => (prev === lockKey ? null : prev));
+          },
+          onSuccess: (res) => {
+            if (!isStillCurrent()) return;
+            setStatusNotice(
+              t(m.zoneNoticeMemberMounted, {
+                count: res?.mountedRefCount ?? 0,
+              }),
+            );
+          },
+        },
+      );
+    },
+    [addZoneMemberMutation, readOnly, t, tenantId],
+  );
+
+  const handleRemoveZoneMember = useCallback(
+    (
+      zoneId: string,
+      member: { readonly kind: OpsCanvasZoneMemberKind; readonly id: string },
+    ) => {
+      const lockKey = `${zoneId}:${member.kind}:${member.id}`;
+      if (readOnly || zoneMemberInFlightRef.current.has(lockKey)) return;
+      zoneMemberInFlightRef.current.add(lockKey);
+      const requestedTenantId = tenantId;
+      const isStillCurrent = () =>
+        mountedRef.current && activeTenantRef.current === requestedTenantId;
+      setZoneMemberBusyKey(lockKey);
+      dispatchOverlay({ error: null, type: "set_zone_inspector_error" });
+      removeZoneMemberMutation.mutate(
+        { member, tenantId: requestedTenantId, zoneId },
+        {
+          onError: (err) => {
+            if (!isStillCurrent()) return;
+            dispatchOverlay({
+              error: extractOpsCanvasError(err),
+              type: "set_zone_inspector_error",
+            });
+          },
+          onSettled: () => {
+            zoneMemberInFlightRef.current.delete(lockKey);
+            if (!isStillCurrent()) return;
+            setZoneMemberBusyKey((prev) => (prev === lockKey ? null : prev));
+          },
+          onSuccess: (res) => {
+            if (!isStillCurrent()) return;
+            setStatusNotice(
+              t(m.zoneNoticeMemberRevoked, {
+                count: res?.revokedRefCount ?? 0,
+              }),
+            );
+          },
+        },
+      );
+    },
+    [readOnly, removeZoneMemberMutation, t, tenantId],
+  );
+
+  const handleResumeZone = useCallback(
+    (zone: OpsCanvasProjectZone) => {
+      if (readOnly || zoneLifecycleInFlightRef.current) return;
+      zoneLifecycleInFlightRef.current = true;
+      const requestedTenantId = tenantId;
+      const isStillCurrent = () =>
+        mountedRef.current && activeTenantRef.current === requestedTenantId;
+      setResumingZoneId(zone.zoneId);
+      dispatchOverlay({ error: null, type: "set_zone_inspector_error" });
+      reportActionError(null);
+      resumeZoneMutation.mutate(
+        { tenantId: requestedTenantId, zoneId: zone.zoneId },
+        {
+          onError: (err) => {
+            if (!isStillCurrent()) return;
+            const parsed = extractOpsCanvasError(err);
+            if (inspectingZoneId === zone.zoneId) {
+              dispatchOverlay({
+                error: parsed,
+                type: "set_zone_inspector_error",
+              });
+            } else {
+              reportActionError(parsed);
+            }
+          },
+          onSettled: () => {
+            zoneLifecycleInFlightRef.current = false;
+            if (!isStillCurrent()) return;
+            setResumingZoneId((prev) => (prev === zone.zoneId ? null : prev));
+          },
+          onSuccess: (res) => {
+            if (!isStillCurrent()) return;
+            setStatusNotice(
+              t(m.zoneNoticeResumedHonest, {
+                routines: res?.resumedRoutineCount ?? 0,
+                wires: res?.resumedHandoffWireCount ?? 0,
+              }),
+            );
+          },
+        },
+      );
+    },
+    [
+      inspectingZoneId,
+      readOnly,
+      reportActionError,
+      resumeZoneMutation,
+      t,
+      tenantId,
+    ],
+  );
+
+  const handleConfirmZoneAction = useCallback(() => {
+    if (readOnly || !zoneConfirmAction || zoneLifecycleInFlightRef.current) {
+      return;
+    }
+    zoneLifecycleInFlightRef.current = true;
+    const { kind, zone } = zoneConfirmAction;
+    const requestedTenantId = tenantId;
+    const isStillCurrent = () =>
+      mountedRef.current && activeTenantRef.current === requestedTenantId;
+    dispatchOverlay({ error: null, type: "set_zone_confirm_error" });
+
+    if (kind === "pause") {
+      setPausingZoneId(zone.zoneId);
+      pauseZoneMutation.mutate(
+        { tenantId: requestedTenantId, zoneId: zone.zoneId },
+        {
+          onError: (err) => {
+            if (!isStillCurrent()) return;
+            dispatchOverlay({
+              error: formatOpsCanvasError(
+                extractOpsCanvasError(err),
+                t,
+                simple,
+              ),
+              type: "set_zone_confirm_error",
+            });
+          },
+          onSettled: () => {
+            zoneLifecycleInFlightRef.current = false;
+            if (!isStillCurrent()) return;
+            setPausingZoneId((prev) => (prev === zone.zoneId ? null : prev));
+          },
+          onSuccess: (res) => {
+            if (!isStillCurrent()) return;
+            dispatchOverlay({ type: "close_zone_confirm" });
+            setStatusNotice(
+              t(m.zoneNoticePausedHonest, {
+                cancelled: res?.cancelledPendingHandoffCount ?? 0,
+                routines: res?.pausedRoutineCount ?? 0,
+                running: res?.untouchedRunningCount ?? 0,
+                wires: res?.pausedHandoffWireCount ?? 0,
+              }),
+            );
+          },
+        },
+      );
+      return;
+    }
+
+    if (kind === "archive") {
+      archiveZoneMutation.mutate(
+        { tenantId: requestedTenantId, zoneId: zone.zoneId },
+        {
+          onError: (err) => {
+            if (!isStillCurrent()) return;
+            dispatchOverlay({
+              error: formatOpsCanvasError(
+                extractOpsCanvasError(err),
+                t,
+                simple,
+              ),
+              type: "set_zone_confirm_error",
+            });
+          },
+          onSettled: () => {
+            zoneLifecycleInFlightRef.current = false;
+          },
+          onSuccess: (res) => {
+            if (!isStillCurrent()) return;
+            dispatchOverlay({ type: "zone_removed", zoneId: zone.zoneId });
+            setStatusNotice(
+              t(m.zoneNoticeArchivedHonest, {
+                agents: res?.preservedAgentCount ?? 0,
+                members: res?.revokedMemberCount ?? 0,
+                rooms: res?.preservedRoomCount ?? 0,
+                slots: res?.revokedSlotCount ?? 0,
+              }),
+            );
+          },
+        },
+      );
+      return;
+    }
+
+    deleteZoneMutation.mutate(
+      { tenantId: requestedTenantId, zoneId: zone.zoneId },
+      {
+        onError: (err) => {
+          if (!isStillCurrent()) return;
+          dispatchOverlay({
+            error: formatOpsCanvasError(extractOpsCanvasError(err), t, simple),
+            type: "set_zone_confirm_error",
+          });
+        },
+        onSettled: () => {
+          zoneLifecycleInFlightRef.current = false;
+        },
+        onSuccess: (res) => {
+          if (!isStillCurrent()) return;
+          dispatchOverlay({ type: "zone_removed", zoneId: zone.zoneId });
+          setStatusNotice(
+            t(m.zoneNoticeDeletedHonest, {
+              members: res?.revokedMemberCount ?? 0,
+              slots: res?.revokedSlotCount ?? 0,
+            }),
+          );
+        },
+      },
+    );
+  }, [
+    archiveZoneMutation,
+    deleteZoneMutation,
+    pauseZoneMutation,
+    readOnly,
+    simple,
+    t,
+    tenantId,
+    zoneConfirmAction,
+  ]);
+
+  const handleInspectNodeContext = useCallback(
+    (nodeId: string) => {
+      const entry = projectedById.get(nodeId);
+      const member = nodeToZoneMember(entry?.node);
+      if (!entry || !member) return;
+      dispatchOverlay({
+        target: { id: member.id, kind: member.kind, title: entry.title },
+        type: "open_context_popover",
+      });
+    },
+    [projectedById],
+  );
+
   const handleRenameGroup = useCallback(
     (groupId: string, nextLabel: string) => {
       if (readOnly) return;
+      if (activeZonesById.has(groupId)) {
+        handleSaveZone(groupId, { title: nextLabel });
+        return;
+      }
       const nextGroups = groupsRef.current.map((group) =>
         group.id === groupId ? { ...group, label: nextLabel } : group,
       );
@@ -943,7 +1733,7 @@ function OpsCanvasWorkspace({
         lensRef.current,
       );
     },
-    [persistLayout, readOnly],
+    [activeZonesById, handleSaveZone, persistLayout, readOnly],
   );
 
   const handleDeleteEmptyGroup = useCallback(
@@ -1583,6 +2373,28 @@ function OpsCanvasWorkspace({
   // Never hijacks system modifiers (Cmd/Ctrl/Alt), form fields, or external modals.
   const handleWindowKeyDown = useEffectEvent((event: KeyboardEvent) => {
     if (isImeComposition(event) || event.defaultPrevented) return;
+
+    if (typeof document !== "undefined") {
+      const externalDialogs = document.querySelectorAll(
+        '[aria-modal="true"], [role="dialog"], dialog[open]',
+      );
+      for (const dialog of externalDialogs) {
+        if (!workspaceRef.current?.contains(dialog)) {
+          return;
+        }
+      }
+    }
+
+    if (cutConfirmWire || zoneConfirmAction) return;
+
+    if (event.key === "Escape" && zoneCreateOpen) {
+      event.preventDefault();
+      if (!createZoneMutation.isPending && !createZoneInFlightRef.current) {
+        dispatchOverlay({ type: "close_zone_create" });
+      }
+      return;
+    }
+
     const target = event.target;
     if (
       target instanceof Element &&
@@ -1597,19 +2409,6 @@ function OpsCanvasWorkspace({
       return;
     }
 
-    if (typeof document !== "undefined") {
-      const externalDialogs = document.querySelectorAll(
-        '[aria-modal="true"], [role="dialog"], dialog[open]',
-      );
-      for (const dialog of externalDialogs) {
-        if (!workspaceRef.current?.contains(dialog)) {
-          return;
-        }
-      }
-    }
-
-    if (cutConfirmWire) return;
-
     if (event.key === "Escape") {
       if (handoffDraft) {
         event.preventDefault();
@@ -1623,6 +2422,12 @@ function OpsCanvasWorkspace({
       } else if (approvalTarget) {
         event.preventDefault();
         dispatchOverlay({ type: "close_standard_approval" });
+      } else if (contextInspectTarget) {
+        event.preventDefault();
+        dispatchOverlay({ type: "close_context_popover" });
+      } else if (inspectingZoneId) {
+        event.preventDefault();
+        dispatchOverlay({ type: "close_zone_inspector" });
       } else if (inspectingWireId) {
         event.preventDefault();
         dispatchOverlay({ type: "close_inspector" });
@@ -1641,7 +2446,10 @@ function OpsCanvasWorkspace({
       approvalTarget ||
       handoffApprovalSession ||
       handoffDraft ||
-      inspectingWireId
+      inspectingWireId ||
+      inspectingZoneId ||
+      contextInspectTarget ||
+      zoneCreateOpen
     ) {
       return;
     }
@@ -1686,6 +2494,54 @@ function OpsCanvasWorkspace({
   const handleInspectWire = useCallback((wireId: string) => {
     dispatchOverlay({ type: "open_inspector", wireId });
   }, []);
+
+  const handleInspectZone = useCallback((zoneId: string) => {
+    dispatchOverlay({ type: "open_zone_inspector", zoneId });
+  }, []);
+
+  const handleRequestPauseZone = useCallback((zone: OpsCanvasProjectZone) => {
+    dispatchOverlay({
+      confirm: { kind: "pause", zone },
+      type: "open_zone_confirm",
+    });
+  }, []);
+
+  const handleRequestArchiveZone = useCallback((zone: OpsCanvasProjectZone) => {
+    dispatchOverlay({
+      confirm: { kind: "archive", zone },
+      type: "open_zone_confirm",
+    });
+  }, []);
+
+  const handleRequestDeleteZone = useCallback((zone: OpsCanvasProjectZone) => {
+    dispatchOverlay({
+      confirm: { kind: "delete", zone },
+      type: "open_zone_confirm",
+    });
+  }, []);
+
+  const stageGroupContextExtension = useMemo<OpsCanvasGroupContextExtension>(
+    () => ({
+      ...groupContextExtension,
+      activeZonesById,
+      onInspectZone: handleInspectZone,
+      onRequestArchiveZone: handleRequestArchiveZone,
+      onRequestPauseZone: handleRequestPauseZone,
+      onResumeZone: handleResumeZone,
+      pausingZoneId,
+      resumingZoneId,
+    }),
+    [
+      activeZonesById,
+      groupContextExtension,
+      handleInspectZone,
+      handleRequestArchiveZone,
+      handleRequestPauseZone,
+      handleResumeZone,
+      pausingZoneId,
+      resumingZoneId,
+    ],
+  );
 
   const stageHandoffWireExtension = useMemo<OpsCanvasHandoffWireExtension>(
     () => ({
@@ -1783,9 +2639,13 @@ function OpsCanvasWorkspace({
 
       {statusNotice ? (
         <div
-          className="pointer-events-auto absolute left-1/2 top-16 z-30 flex max-w-2xl max-w-[calc(100%-2rem)] -translate-x-1/2 items-center gap-2 rounded-2xl border border-(--app-status-success-border) bg-app-status-success-surface px-3.5 py-1.5 text-xs font-medium text-app-status-success-text shadow-md"
+          className="pointer-events-auto absolute left-1/2 top-16 z-30 flex -translate-x-1/2 items-center gap-2 rounded-2xl border border-(--app-status-success-border) bg-app-status-success-surface px-4 py-1.5 text-xs font-medium text-app-status-success-text shadow-lg backdrop-blur-md"
           data-testid="ops-canvas-status-notice"
           role="status"
+          style={{
+            maxWidth: "min(52rem, calc(100% - 2rem))",
+            width: "max-content",
+          }}
         >
           <Icon className="shrink-0" icon={CheckmarkCircle02Icon} size={14} />
           <span className="whitespace-normal break-words text-center">
@@ -1816,26 +2676,32 @@ function OpsCanvasWorkspace({
         <OpsCanvasMobileOutline
           actionError={actionError}
           activeQueueRules={activeQueueRules}
+          activeZonesById={activeZonesById}
           cancellingRuleId={cancellingRuleId}
           conflicts={conflicts}
           geometries={geometries}
           handoffWires={handoffWires}
           isExporting={isExporting}
+          mobileOutline={effectiveMobileOutline}
           nodes={nodes}
           onCancelQueueRule={handleCancelQueueRule}
           onDismissError={() => setActionError(null)}
           onExportCanvas={() => void handleExportCanvas()}
+          onInspectZone={handleInspectZone}
           onOpenApproval={handleOpenApproval}
           onOpenHandoffApproval={(wire, run, targetNodeId) =>
             handleOpenHandoffApproval(wire, run, targetNodeId)
           }
           onQueueAfter={submitQueueAfter}
           onRequestCutHandoffWire={handleRequestCutWire}
+          onRequestPauseZone={handleRequestPauseZone}
+          onResumeZone={handleResumeZone}
           onToggleHandoffWireEnabled={handleToggleHandoffWireEnabled}
+          pausingZoneId={pausingZoneId}
           projectedById={projectedById}
-          projectedNodes={projectedNodes}
           queuingPairKey={queuingPairKey}
           readOnly={readOnly}
+          resumingZoneId={resumingZoneId}
           simple={simple}
           tenantId={tenantId}
           togglingWireId={togglingWireId}
@@ -1843,17 +2709,19 @@ function OpsCanvasWorkspace({
       ) : (
         <div className="relative hidden min-h-0 flex-1 overflow-hidden md:flex">
           <OpsCanvasStage
+            activeZones={activeZones}
             cancellingRuleId={cancellingRuleId}
             edges={edges}
             expandedRoomNodeId={expandedRoomNodeId}
             geometries={geometries}
-            groupContextExtension={groupContextExtension}
+            groupContextExtension={stageGroupContextExtension}
             groups={groups}
             handoffWireExtension={stageHandoffWireExtension}
             onCancelQueueRule={handleCancelQueueRule}
             onCompleteWire={handleCompleteWire}
             onDeleteEmptyGroup={handleDeleteEmptyGroup}
             onDragStateChange={handleDragStateChange}
+            onInspectNodeContext={handleInspectNodeContext}
             onMoveGroup={handleMoveGroup}
             onMoveGroupEnd={handleMoveGroupEnd}
             onMoveNode={handleMoveNode}
@@ -1887,6 +2755,7 @@ function OpsCanvasWorkspace({
             onAutoArrange={() => handleAutoArrange()}
             onCenterZoom={handleCenterZoom}
             onCreateGroup={handleCreateGroup}
+            onCreateZone={() => dispatchOverlay({ type: "open_zone_create" })}
             onExportCanvas={() => void handleExportCanvas()}
             onFitAll={handleFitAll}
             onLensChange={handleLensChange}
@@ -1902,7 +2771,11 @@ function OpsCanvasWorkspace({
           <OpsCanvasConflictBar
             actionError={actionError}
             approvalDrawerOpen={Boolean(
-              approvalTarget || handoffApprovalSession || inspectingWire,
+              approvalTarget ||
+              handoffApprovalSession ||
+              inspectingWire ||
+              inspectingZone ||
+              contextInspectTarget,
             )}
             conflicts={conflicts}
             onCancelPendingWire={() =>
@@ -2084,6 +2957,74 @@ function OpsCanvasWorkspace({
         </div>
       ) : null}
 
+      {zoneCreateOpen ? (
+        <OpsCanvasZoneDialog
+          onCancel={() => {
+            if (createZoneMutation.isPending || createZoneInFlightRef.current) {
+              return;
+            }
+            dispatchOverlay({ type: "close_zone_create" });
+          }}
+          onClearServerError={() =>
+            dispatchOverlay({ error: null, type: "set_zone_create_error" })
+          }
+          onSubmit={handleCreateZone}
+          projectedNodes={projectedNodes}
+          readOnly={readOnly}
+          serverError={zoneCreateError}
+          simple={simple}
+          submitting={createZoneMutation.isPending}
+          tenantId={tenantId}
+        />
+      ) : null}
+
+      {inspectingZone &&
+      !handoffApprovalSession &&
+      !approvalTarget &&
+      !contextInspectTarget ? (
+        <OpsCanvasZoneInspector
+          key={inspectingZone.zoneId}
+          memberBusyKey={zoneMemberBusyKey}
+          onAddMember={handleAddZoneMember}
+          onClearServerError={() =>
+            dispatchOverlay({ error: null, type: "set_zone_inspector_error" })
+          }
+          onClose={() => dispatchOverlay({ type: "close_zone_inspector" })}
+          onInspectMemberContext={(member, title) =>
+            dispatchOverlay({
+              target: { id: member.id, kind: member.kind, title },
+              type: "open_context_popover",
+            })
+          }
+          onRemoveMember={handleRemoveZoneMember}
+          onRequestArchiveZone={handleRequestArchiveZone}
+          onRequestDeleteZone={handleRequestDeleteZone}
+          onRequestPauseZone={handleRequestPauseZone}
+          onResumeZone={handleResumeZone}
+          onSaveZone={handleSaveZone}
+          pausing={pausingZoneId === inspectingZone.zoneId}
+          projectedNodes={projectedNodes}
+          readOnly={readOnly}
+          resuming={resumingZoneId === inspectingZone.zoneId}
+          saving={savingZoneId === inspectingZone.zoneId}
+          serverError={zoneInspectorError}
+          simple={simple}
+          tenantId={tenantId}
+          zone={inspectingZone}
+        />
+      ) : null}
+
+      {contextInspectTarget && !handoffApprovalSession && !approvalTarget ? (
+        <OpsCanvasZoneContextPopover
+          key={`${tenantId}:${contextInspectTarget.kind}:${contextInspectTarget.id}`}
+          onClose={() => dispatchOverlay({ type: "close_context_popover" })}
+          onOpenZoneSettings={handleInspectZone}
+          simple={simple}
+          target={contextInspectTarget}
+          tenantId={tenantId}
+        />
+      ) : null}
+
       {cutConfirmWire ? (
         <ConfirmDialog
           confirmLabel={t(m.handoffCutConfirmAction)}
@@ -2094,6 +3035,42 @@ function OpsCanvasWorkspace({
           onConfirm={handleConfirmCutHandoffWire}
           pending={deleteHandoffMutation.isPending}
           title={t(m.handoffCutConfirmTitle)}
+          voiceRisk="never"
+        />
+      ) : null}
+
+      {zoneConfirmAction ? (
+        <ConfirmDialog
+          confirmLabel={t(
+            zoneConfirmAction.kind === "pause"
+              ? m.zonePauseConfirmAction
+              : zoneConfirmAction.kind === "archive"
+                ? m.zoneArchiveConfirmAction
+                : m.zoneDeleteConfirmAction,
+          )}
+          confirmTone="danger"
+          description={t(
+            zoneConfirmAction.kind === "pause"
+              ? m.zonePauseConfirmDescription
+              : zoneConfirmAction.kind === "archive"
+                ? m.zoneArchiveConfirmDescription
+                : m.zoneDeleteConfirmDescription,
+          )}
+          error={zoneConfirmError}
+          onCancel={() => dispatchOverlay({ type: "close_zone_confirm" })}
+          onConfirm={handleConfirmZoneAction}
+          pending={
+            pauseZoneMutation.isPending ||
+            archiveZoneMutation.isPending ||
+            deleteZoneMutation.isPending
+          }
+          title={t(
+            zoneConfirmAction.kind === "pause"
+              ? m.zonePauseConfirmTitle
+              : zoneConfirmAction.kind === "archive"
+                ? m.zoneArchiveConfirmTitle
+                : m.zoneDeleteConfirmTitle,
+          )}
           voiceRisk="never"
         />
       ) : null}

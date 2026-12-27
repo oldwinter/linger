@@ -9,7 +9,11 @@ import {
 import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { ComposerContextGauge } from "@/features/rooms/chat/composer-context-gauge";
+import {
+  ComposerContextGauge,
+  OPEN_COMPOSER_CONTEXT_GAUGE_EVENT,
+} from "@/features/rooms/chat/composer-context-gauge";
+import { roomContextTelemetryQueryKey } from "@/features/rooms/room-queries";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type {
   TeamHubRoomContextTelemetryList,
@@ -135,11 +139,33 @@ function renderGaugeWithTelemetry(
   const result = render(renderElement());
   return {
     ...result,
+    queryClient,
     rerenderWithOptions: (nextOptions?: {
       readonly agentWorking?: boolean;
       readonly liveUsage?: TeamHubUsageUpdatedEvent;
     }) => result.rerender(renderElement(nextOptions)),
   };
+}
+
+function openGaugePopover(roomId = "room-1") {
+  fireEvent(
+    window,
+    new CustomEvent(OPEN_COMPOSER_CONTEXT_GAUGE_EVENT, {
+      detail: { roomId },
+    }),
+  );
+}
+
+async function waitForTelemetryLoaded(
+  queryClient: QueryClient,
+  tenantId = "tenant-1",
+  roomId = "room-1",
+) {
+  await waitFor(() => {
+    expect(
+      queryClient.getQueryData(roomContextTelemetryQueryKey(tenantId, roomId)),
+    ).toBeDefined();
+  });
 }
 
 describe("Usage Insights & Prompt Cache Telemetry (K7b)", () => {
@@ -152,7 +178,7 @@ describe("Usage Insights & Prompt Cache Telemetry (K7b)", () => {
   describe("ComposerContextGauge prompt cache countdown", () => {
     it("hides warning pill outside final 60s for 5m TTL and shows exact remaining time + re-read cost in popover", async () => {
       const expiresAt = new Date(Date.now() + 220_000).toISOString();
-      renderGaugeWithTelemetry({
+      const { queryClient } = renderGaugeWithTelemetry({
         room_id: "room-1",
         items: [
           {
@@ -181,14 +207,17 @@ describe("Usage Insights & Prompt Cache Telemetry (K7b)", () => {
         ],
       });
 
-      const trigger = await screen.findByTestId(
-        "composer-context-gauge-trigger",
-      );
+      await waitForTelemetryLoaded(queryClient);
       expect(
         screen.queryByTestId("composer-cache-expiry-pill"),
       ).not.toBeInTheDocument();
 
-      fireEvent.click(trigger);
+      openGaugePopover();
+      await screen.findByTestId("composer-context-gauge-trigger");
+      expect(
+        screen.queryByTestId("composer-cache-expiry-pill"),
+      ).not.toBeInTheDocument();
+
       const card = screen.getByTestId("composer-context-prompt-cache-card");
       expect(card).toHaveAttribute("data-estimated", "false");
       expect(card).toHaveTextContent(/Cache 3m \d{2}s left/u);
@@ -201,7 +230,7 @@ describe("Usage Insights & Prompt Cache Telemetry (K7b)", () => {
 
     it("distinguishes estimated cache window and omits cost for unknown pricing", async () => {
       const expiresAt = new Date(Date.now() + 180_000).toISOString();
-      renderGaugeWithTelemetry({
+      const { queryClient } = renderGaugeWithTelemetry({
         room_id: "room-1",
         items: [
           {
@@ -230,10 +259,9 @@ describe("Usage Insights & Prompt Cache Telemetry (K7b)", () => {
         ],
       });
 
-      const trigger = await screen.findByTestId(
-        "composer-context-gauge-trigger",
-      );
-      fireEvent.click(trigger);
+      await waitForTelemetryLoaded(queryClient);
+      openGaugePopover();
+      await screen.findByTestId("composer-context-gauge-trigger");
       const card = screen.getByTestId("composer-context-prompt-cache-card");
       expect(card).toHaveAttribute("data-estimated", "true");
       expect(card).toHaveTextContent(/Cache ~[23]m/u);
@@ -332,7 +360,7 @@ describe("Usage Insights & Prompt Cache Telemetry (K7b)", () => {
 
     it("omits prompt cache countdown completely for local models", async () => {
       const expiresAt = new Date(Date.now() + 45_000).toISOString();
-      renderGaugeWithTelemetry({
+      const { queryClient } = renderGaugeWithTelemetry({
         room_id: "room-1",
         items: [
           {
@@ -361,13 +389,16 @@ describe("Usage Insights & Prompt Cache Telemetry (K7b)", () => {
         ],
       });
 
-      const trigger = await screen.findByTestId(
-        "composer-context-gauge-trigger",
-      );
+      await waitForTelemetryLoaded(queryClient);
+      expect(screen.queryByTestId("composer-context-gauge")).toBeNull();
       expect(
         screen.queryByTestId("composer-cache-expiry-pill"),
       ).not.toBeInTheDocument();
-      fireEvent.click(trigger);
+      openGaugePopover();
+      await screen.findByTestId("composer-context-gauge-trigger");
+      expect(
+        screen.queryByTestId("composer-cache-expiry-pill"),
+      ).not.toBeInTheDocument();
       expect(
         screen.queryByTestId("composer-context-prompt-cache-card"),
       ).not.toBeInTheDocument();

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"path"
 	"slices"
 	"strings"
@@ -43,31 +44,89 @@ var internalFrontmatterKeys = map[string]struct{}{
 	"recorded_at":        {},
 }
 
+// The first path preserves the lookup key. Privacy checks inspect every form.
+func canonicalizeGardenPath(raw string) (cleaned []string, segments []string, unsafe bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return []string{""}, nil, false
+	}
+	candidates := []string{trimmed}
+	const maxDecodes = 4
+	for depth := 0; strings.Contains(trimmed, "%"); depth++ {
+		if depth >= maxDecodes {
+			unsafe = true
+			break
+		}
+		next, err := url.PathUnescape(trimmed)
+		if err != nil {
+			unsafe = true
+			break
+		}
+		trimmed = next
+		candidates = append(candidates, next)
+	}
+
+	seen := make(map[string]struct{})
+	addSeg := func(seg string) {
+		if seg == "" {
+			return
+		}
+		if seg == ".." {
+			unsafe = true
+		}
+		if _, dup := seen[seg]; !dup {
+			seen[seg] = struct{}{}
+			segments = append(segments, seg)
+		}
+	}
+
+	for idx, cand := range candidates {
+		if strings.ContainsAny(cand, "\x00\\") {
+			unsafe = true
+		}
+		norm := strings.ToLower(strings.ReplaceAll(cand, "\\", "/"))
+		parts := strings.Split(norm, "/")
+		for i, seg := range parts {
+			if strings.TrimRight(seg, " ") != ".." {
+				parts[i] = strings.TrimRight(seg, ". ")
+			} else {
+				parts[i] = ".."
+			}
+			// Keep even the segments that Clean would remove.
+			addSeg(parts[i])
+		}
+		candidates[idx] = strings.TrimPrefix(path.Clean("/"+strings.Join(parts, "/")), "/")
+	}
+	return candidates, segments, unsafe
+}
+
 // IsPermanentlyPrivateGardenPage reports whether a Wiki page belongs to a
 // permanently private collection or an index navigation file and must NEVER
 // be exported or published to a Public Garden, even if frontmatter has
 // publish: true or publish_approved = true.
 func IsPermanentlyPrivateGardenPage(pageKey, collection string) bool {
-	normKey := strings.ToLower(strings.Trim(strings.TrimSpace(pageKey), "/"))
-	if normKey == "index.md" || normKey == "index" ||
-		strings.HasSuffix(normKey, "/index.md") || strings.HasSuffix(normKey, "/index") {
+	keys, keySegments, unsafe := canonicalizeGardenPath(pageKey)
+	if unsafe {
 		return true
 	}
-	normCol := strings.ToLower(strings.Trim(strings.TrimSpace(collection), "/"))
-	if _, blocked := privateGardenCollections[normCol]; blocked {
-		return true
-	}
-	if normKey != "" {
-		segments := strings.Split(normKey, "/")
-		if len(segments) > 0 {
-			if _, blocked := privateGardenCollections[segments[0]]; blocked {
-				return true
-			}
+	for _, key := range keys {
+		switch path.Base(key) {
+		case "index.md", "index":
+			return true
 		}
-		for _, seg := range segments {
-			if seg == "private" {
-				return true
-			}
+	}
+	for _, seg := range keySegments {
+		if _, blocked := privateGardenCollections[seg]; blocked {
+			return true
+		}
+	}
+	_, colSegments, unsafe := canonicalizeGardenPath(collection)
+	if unsafe {
+		return true
+	}
+	for _, seg := range colSegments {
+		if _, blocked := privateGardenCollections[seg]; blocked {
+			return true
 		}
 	}
 	return false
@@ -230,7 +289,8 @@ func countInternalFrontmatterKeys(header string) int {
 }
 
 // IsGardenPagePublishable implements the strict Fail-Closed allowlist gate:
-//  1. Permanently private collections and index files are ALWAYS blocked.
+//  1. Permanently private collections, index files, and non-canonical traversal
+//     or backslash paths are ALWAYS blocked.
 //  2. Otherwise, the page must have explicit owner DB approval (publishApproved)
 //     OR explicit strict boolean YAML frontmatter `publish: true`.
 func IsGardenPagePublishable(pageKey, collection, rawMarkdown string, publishApproved bool) bool {
@@ -241,12 +301,12 @@ func IsGardenPagePublishable(pageKey, collection, rawMarkdown string, publishApp
 }
 
 // NormalizeGardenPageLookupKey normalizes a Wiki page key for allowlist lookup
-// (lowercased, no leading slash, no trailing .md).
+// (lowercased, canonical slashes, no leading slash, no trailing .md).
 func NormalizeGardenPageLookupKey(pageKey string) string {
-	trimmed := strings.ToLower(strings.Trim(strings.TrimSpace(pageKey), "/"))
-	trimmed = strings.TrimSuffix(trimmed, ".md")
-	trimmed = strings.TrimSuffix(trimmed, "/index")
-	return strings.TrimRight(trimmed, "/")
+	keys, _, _ := canonicalizeGardenPath(pageKey)
+	cleaned := strings.TrimSuffix(keys[0], ".md")
+	cleaned = strings.TrimSuffix(cleaned, "/index")
+	return strings.TrimRight(cleaned, "/")
 }
 
 // GardenSlugCandidate describes one publishable page participating in

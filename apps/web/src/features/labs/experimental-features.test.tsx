@@ -23,6 +23,9 @@ import { TearOffHandle } from "@/features/rooms/chat/message-action-button";
 import { OwnMessageReceipts } from "@/features/rooms/chat/own-message-receipts";
 import { InterfaceContext } from "@/features/rooms/interface-mode/workspace-context";
 import { LayoutLauncher } from "@/features/rooms/living-ui/launcher";
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import uxA11yW1ZhCN from "@/i18n/locales/lingerx/ux-a11y-w1.zh-CN.json";
+import zhCN from "@/i18n/locales/zh-CN.json";
 import type { TeamHubMessage } from "@/features/teamhub/teamhub-types";
 
 import {
@@ -106,6 +109,7 @@ describe("Experimental features (Labs)", () => {
   });
 
   afterEach(() => {
+    resetLanguageForTest();
     vi.restoreAllMocks();
     window.localStorage.clear();
     resetExperimentalFeaturesSessionFallback();
@@ -701,4 +705,68 @@ describe("Experimental features (Labs)", () => {
     });
     expect(screen.getByTestId("fallback-flag").textContent).toBe("false");
   });
+
+  it.each(["en", "zh-CN"] as const)(
+    "gives every enabled experimental Open link a unique target-scoped accessible name while keeping compact visible text (%s)",
+    async (language) => {
+      await setLanguage(language);
+      const routeFeatures = EXPERIMENTAL_FEATURES.filter((feature) =>
+        Boolean(feature.routeSuffix),
+      );
+      expect(routeFeatures).toHaveLength(4);
+      for (const feature of routeFeatures) {
+        setExperimentalFeatureEnabled("acct_a11y", feature.id, true);
+      }
+
+      render(
+        <MemoryRouter initialEntries={["/t/tenant_1/settings/labs"]}>
+          <InterfaceContext value={createInterfaceContextValue(false)}>
+            <ExperimentalFeaturesProvider accountId="acct_a11y">
+              <Routes>
+                <Route
+                  element={<LabsSettingsPage />}
+                  path="/t/:tenantId/settings/labs"
+                />
+              </Routes>
+            </ExperimentalFeaturesProvider>
+          </InterfaceContext>
+        </MemoryRouter>,
+      );
+
+      const expectedVisibleLabel =
+        language === "zh-CN" ? zhCN.labs.openFeature : "Open";
+      const expectedFeatureTitles =
+        language === "zh-CN"
+          ? [
+              zhCN.labs.featureLifeAlchemyTitle,
+              zhCN.labs.featureTearOffPinnedCardsTitle,
+              zhCN.labs.featureLiveStudioTitle,
+              zhCN.labs.featureVoiceCompanionBotFmTitle,
+            ]
+          : [
+              "Monthly receipts & Sunday Zine",
+              "Commute briefing tear-off & Pinned live cards",
+              "Live Studio & Supervisor Whip",
+              "Soundscape & World Radio (Bot FM)",
+            ];
+      const expectedAriaNames = expectedFeatureTitles.map((featureTitle) =>
+        language === "zh-CN"
+          ? uxA11yW1ZhCN.uxA11yW1.openLabFeatureTarget.replace(
+              "{feature}",
+              featureTitle,
+            )
+          : `Open ${featureTitle}`,
+      );
+
+      const links = screen.getAllByRole("link");
+      expect(links).toHaveLength(4);
+      const ariaNames = links.map((link) => link.getAttribute("aria-label"));
+      expect(ariaNames).toEqual(expectedAriaNames);
+      expect(new Set(ariaNames).size).toBe(4);
+      for (const link of links) {
+        expect(link.textContent?.trim()).toBe(expectedVisibleLabel);
+        expect(link.getAttribute("aria-label")).not.toMatch(/undefined|:\s*$/);
+      }
+    },
+  );
 });

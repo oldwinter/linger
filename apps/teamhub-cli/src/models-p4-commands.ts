@@ -813,7 +813,7 @@ export const modelsP4CommandDefinitions: readonly CommandDefinition[] = [
       },
     },
     examples: [
-      "teamhub models custom import /Users/demo/models/my-onnx --category embedding --json",
+      "teamhub models custom import /opt/models/my-onnx --category embedding --json",
     ],
     notes: [
       "Non-destructive reference import: removing this model only deletes its registry entry and never touches your directory.",

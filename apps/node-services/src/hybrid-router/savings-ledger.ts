@@ -13,6 +13,7 @@ import { isNodeError, isRecord } from "@linger/service-kit";
 import { createJsonLogger, type JsonLogger } from "@linger/service-kit/node";
 
 import {
+  assertOptionalBooleanField,
   assertOptionalRecordModelId,
   assertSafeLedgerPaths,
   assertValidMonthYear,
@@ -906,16 +907,27 @@ export class SavingsLedger {
     if (entry.executedOn !== "local" && entry.executedOn !== "cloud") {
       throw new Error("executedOn must be local or cloud");
     }
-    if (
-      !Number.isFinite(entry.inputTokens) ||
-      !Number.isFinite(entry.outputTokens) ||
-      (entry.cachedInputTokens !== undefined &&
-        !Number.isFinite(entry.cachedInputTokens)) ||
-      (entry.cacheWriteTokens !== undefined &&
-        !Number.isFinite(entry.cacheWriteTokens))
-    ) {
-      throw new Error("Token usage counts must be finite numbers");
+    const {
+      inputTokens,
+      outputTokens,
+      cachedInputTokens: cached = 0,
+      cacheWriteTokens: written = 0,
+    } = entry;
+    for (const count of [inputTokens, outputTokens, cached, written]) {
+      if (!Number.isFinite(count)) {
+        throw new Error("Token usage counts must be finite numbers");
+      }
+      if (!Number.isSafeInteger(count) || count < 0 || Object.is(count, -0)) {
+        throw new Error(
+          "Token usage counts must be non-negative safe integers",
+        );
+      }
     }
+    const escalatedFromLocal =
+      assertOptionalBooleanField(
+        entry.escalatedFromLocal,
+        "escalatedFromLocal",
+      ) ?? false;
     assertOptionalRecordModelId(
       entry.referenceCloudModelId,
       "referenceCloudModelId",
@@ -931,22 +943,8 @@ export class SavingsLedger {
     const monthKey = monthKeyFromTimestamp(ts);
     const isoNow = new Date(ts).toISOString();
 
-    const inputTokens = Math.min(
-      Number.MAX_SAFE_INTEGER,
-      Math.max(0, Math.floor(entry.inputTokens)),
-    );
-    const outputTokens = Math.min(
-      Number.MAX_SAFE_INTEGER,
-      Math.max(0, Math.floor(entry.outputTokens)),
-    );
-    const cachedInputTokens = Math.min(
-      inputTokens,
-      Math.max(0, Math.floor(entry.cachedInputTokens ?? 0)),
-    );
-    const cacheWriteTokens = Math.min(
-      Math.max(0, inputTokens - cachedInputTokens),
-      Math.max(0, Math.floor(entry.cacheWriteTokens ?? 0)),
-    );
+    const cachedInputTokens = Math.min(inputTokens, cached);
+    const cacheWriteTokens = Math.min(inputTokens - cachedInputTokens, written);
 
     return this.#enqueueOperation(async () => {
       const rate = this.#resolveRate(entry.referenceCloudModelId);
@@ -984,7 +982,7 @@ export class SavingsLedger {
           counters.savedUsd = roundUsd(counters.savedUsd + equivUsd);
         } else {
           counters.cloudCalls = saturatingAddSafeInt(counters.cloudCalls, 1);
-          if (entry.escalatedFromLocal) {
+          if (escalatedFromLocal) {
             counters.escalatedCalls = saturatingAddSafeInt(
               counters.escalatedCalls,
               1,
@@ -1023,7 +1021,7 @@ export class SavingsLedger {
         output_tokens: outputTokens,
         reference_model: rate.modelId,
         equivalent_usd: equivUsd,
-        escalated: entry.escalatedFromLocal === true,
+        escalated: escalatedFromLocal,
       });
 
       return this.getSnapshot(monthKey);

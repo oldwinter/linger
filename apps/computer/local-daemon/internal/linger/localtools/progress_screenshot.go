@@ -77,13 +77,14 @@ type progressScreenshotPublisher struct {
 	maxCount            int
 	maxAttempts         int
 
-	ctx        context.Context
-	cancel     context.CancelFunc
-	wg         sync.WaitGroup
-	creds      CLICredentialLookup
-	target     progressScreenshotTarget
-	httpClient *http.Client
-	now        func() time.Time
+	ctx            context.Context
+	cancel         context.CancelFunc
+	wg             sync.WaitGroup
+	creds          CLICredentialLookup
+	target         progressScreenshotTarget
+	httpClient     *http.Client
+	now            func() time.Time
+	shouldSuppress func() bool
 }
 
 func (m *Manager) newProgressScreenshotPublisher(ctx context.Context, spec provider.OperationSpec) *progressScreenshotPublisher {
@@ -123,7 +124,19 @@ func (m *Manager) newProgressScreenshotPublisher(ctx context.Context, spec provi
 			},
 		},
 		now: time.Now,
+		shouldSuppress: func() bool {
+			return m.isForegroundOrTargetBlocked(pubCtx, nil)
+		},
 	}
+}
+
+func (p *progressScreenshotPublisher) setSuppressCheck(fn func() bool) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.shouldSuppress = fn
+	p.mu.Unlock()
 }
 
 // parseProgressScreenshotScope decodes a trusted ExecutionContextKey JSON array:
@@ -234,6 +247,12 @@ func lastImageContentPart(parts []json.RawMessage) json.RawMessage {
 // content block when adaptive throttle, dedup, and per-operation cap checks pass.
 func (p *progressScreenshotPublisher) MaybePublish(part json.RawMessage, summary string) {
 	if p == nil || len(part) == 0 {
+		return
+	}
+	p.mu.Lock()
+	suppressFn := p.shouldSuppress
+	p.mu.Unlock()
+	if suppressFn != nil && suppressFn() {
 		return
 	}
 	now := p.now()

@@ -220,6 +220,12 @@ export class WikiRefreshCandidateService {
         meetingDate: input.meetingDate ?? input.date,
         ...(input.durationLabel ? { durationLabel: input.durationLabel } : {}),
         ...(input.attendees ? { attendees: input.attendees } : {}),
+        ...(input.customVocabulary && input.customVocabulary.length > 0
+          ? { customVocabulary: input.customVocabulary }
+          : {}),
+        ...(input.summaryOutputLanguage !== undefined
+          ? { summaryOutputLanguage: input.summaryOutputLanguage }
+          : {}),
         ...(input.outputLanguage
           ? { outputLanguage: input.outputLanguage }
           : {}),

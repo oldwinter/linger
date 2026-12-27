@@ -402,13 +402,18 @@ func TestPropertyValidateStdioServerAndSanitizeEnvc8126360c(t *testing.T) {
 				args = []string{propMixCase(t, b.String(), "cluster")}
 				wantOK = false
 			case 3:
-				// deno/bun index-0 "eval" must be rejected; index > 0 is allowed.
+				// deno/bun "eval"/"repl" before "--" must be rejected even after leading flags;
+				// after "--" (or for non-deno/bun interpreters) it is allowed.
 				idx := rapid.IntRange(0, 2).Draw(t, "eval_idx")
-				if idx == 0 {
+				switch idx {
+				case 0:
 					args = []string{propMixCase(t, "eval", "ev"), "1+1"}
 					wantOK = !(cmd == "deno" || cmd == "bun")
-				} else {
-					args = []string{"run", propMixCase(t, "eval", "ev")}
+				case 1:
+					args = []string{"--quiet", propMixCase(t, "eval", "ev"), "1+1"}
+					wantOK = !(cmd == "deno" || cmd == "bun")
+				default:
+					args = []string{"run", "--", propMixCase(t, "eval", "ev")}
 					wantOK = true
 				}
 			case 4:

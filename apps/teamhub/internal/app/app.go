@@ -248,6 +248,8 @@ type App struct {
 	agentPlacementResolver            func(ctx context.Context, tenantID, agentActorID string) (computerID, ownerActorID string, err error)
 	agentLocalPlacementStatusLookup   func(ctx context.Context, tenantID, agentActorID string) (agentregistry.AgentLocalPlacementStatus, error)
 	agentConfirmationStatusLookup     func(ctx context.Context, lookup typedcard.AgentConfirmationLookup) (typedcard.AgentConfirmationStatus, error)
+	agentPendingConfirmationsReader   agentPendingConfirmationsReader
+	agentCompositeViewReader          agentCompositeViewReader
 	agentEventStreamReader            agentEventStreamReader
 	agentEventStreamHeartbeatOverride time.Duration
 	agentEventStreamTimeoutOverride   time.Duration
@@ -1067,6 +1069,23 @@ func (a *App) startRealtimeListener(ctx context.Context) error {
 	}
 	a.realtimeListener = realtimeListener
 	return nil
+}
+
+// SetRealtimeReconnectGate installs an optional gate on the App's realtime
+// Listener reconnect loop for deterministic disconnect/reconcile tests.
+func (a *App) SetRealtimeReconnectGate(gate func(context.Context)) {
+	if a != nil && a.realtimeListener != nil {
+		a.realtimeListener.SetReconnectGate(gate)
+	}
+}
+
+// RealtimeListenerStatus reports the current status of the App's realtime
+// Listener for tests and diagnostics.
+func (a *App) RealtimeListenerStatus() realtime.ListenerStatus {
+	if a == nil || a.realtimeListener == nil {
+		return realtime.ListenerStatus{}
+	}
+	return a.realtimeListener.Status()
 }
 
 // retentionRules are the core rules plus voice's when voice media is on.

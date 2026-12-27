@@ -296,3 +296,218 @@ func TestGetAgentConfirmationStatusCallerIsolationFailsClosed(t *testing.T) {
 		})
 	}
 }
+
+type fakePendingConfirmationRows struct {
+	pgx.Rows
+	data [][]any
+	idx  int
+	err  error
+}
+
+func (r *fakePendingConfirmationRows) Close()     {}
+func (r *fakePendingConfirmationRows) Err() error { return r.err }
+func (r *fakePendingConfirmationRows) Next() bool {
+	if r.idx >= len(r.data) {
+		return false
+	}
+	r.idx++
+	return true
+}
+func (r *fakePendingConfirmationRows) Scan(dest ...any) error {
+	row := r.data[r.idx-1]
+	for i := range dest {
+		switch d := dest[i].(type) {
+		case *string:
+			*d = row[i].(string)
+		case *[]byte:
+			*d = row[i].([]byte)
+		case *pgtype.Timestamptz:
+			*d = row[i].(pgtype.Timestamptz)
+		case *int:
+			*d = row[i].(int)
+		}
+	}
+	return nil
+}
+
+type fakePendingConfirmationsQuerier struct {
+	rows pgx.Rows
+	err  error
+	sql  string
+	args []any
+}
+
+func (q *fakePendingConfirmationsQuerier) Query(_ context.Context, sql string, args ...any) (pgx.Rows, error) {
+	q.sql = sql
+	q.args = args
+	if q.err != nil {
+		return nil, q.err
+	}
+	return q.rows, nil
+}
+
+func TestListAgentPendingConfirmationsFiltersAndSanitizes(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 27, 8, 0, 0, 0, time.UTC)
+	future := now.Add(10 * time.Minute)
+	past := now.Add(-1 * time.Minute)
+	ownReq, _ := json.Marshal(CliActionConfirmationRequest{
+		ActionCode:     "room.delete",
+		Domain:         "room",
+		SponsorActorID: "actor_sponsor_1",
+		Params:         json.RawMessage(`{"token":"th_agent_secret_raw"}`),
+	})
+	otherSponsorReq, _ := json.Marshal(CliActionConfirmationRequest{
+		ActionCode:     "room.delete",
+		Domain:         "room",
+		SponsorActorID: "actor_sponsor_other",
+		Params:         json.RawMessage(`{}`),
+	})
+	viewJSON, _ := json.Marshal(CliActionConfirmationView{
+		ActionCode:    "room.delete",
+		Domain:        "room",
+		RiskLevel:     "high",
+		TargetSummary: "Delete /Users/alice/secret-room",
+	})
+
+	// Missing sponsor fails closed without querying.
+	emptyPage, err := listAgentPendingConfirmations(context.Background(), &fakePendingConfirmationsQuerier{}, now, AgentPendingConfirmationsFilter{
+		TenantID:     "tenant_1",
+		AgentActorID: "actor_agent_1",
+	})
+	if err != nil || len(emptyPage.Items) != 0 || emptyPage.TotalCount != 0 {
+		t.Fatalf("missing sponsor expected empty fail-closed page, got %+v err=%v", emptyPage, err)
+	}
+
+	q := &fakePendingConfirmationsQuerier{
+		rows: &fakePendingConfirmationRows{
+			data: [][]any{
+				{"dec_own_1", "room_1", DecisionKindCliActionConfirmation, "pending", ownReq, viewJSON, []byte(nil), pgtype.Timestamptz{Time: now, Valid: true}, pgtype.Timestamptz{Time: future, Valid: true}, 4},
+				{"dec_wrong_sponsor", "room_1", DecisionKindCliActionConfirmation, "pending", otherSponsorReq, viewJSON, []byte(nil), pgtype.Timestamptz{Time: now, Valid: true}, pgtype.Timestamptz{Time: future, Valid: true}, 4},
+				{"dec_expired", "room_1", DecisionKindCliActionConfirmation, "pending", ownReq, viewJSON, []byte(nil), pgtype.Timestamptz{Time: now, Valid: true}, pgtype.Timestamptz{Time: past, Valid: true}, 4},
+			},
+		},
+	}
+
+	page, err := listAgentPendingConfirmations(context.Background(), q, now, AgentPendingConfirmationsFilter{
+		TenantID:       "tenant_1",
+		AgentActorID:   "actor_agent_1",
+		SponsorActorID: "actor_sponsor_1",
+		RoomID:         "room_1",
+		Limit:          10,
+	})
+	if err != nil {
+		t.Fatalf("listAgentPendingConfirmations error = %v", err)
+	}
+	if len(page.Items) != 1 || page.Items[0].RequestID != "dec_own_1" {
+		t.Fatalf("expected only dec_own_1, got %+v", page.Items)
+	}
+	if page.TotalCount != 4 || !page.Truncated {
+		t.Fatalf("expected total=4 truncated=true, got %+v", page)
+	}
+	if strings.Contains(page.Items[0].Summary, "/Users/alice") || strings.Contains(page.Items[0].Summary, "th_agent_secret_raw") {
+		t.Fatalf("leaked sensitive text in summary: %q", page.Items[0].Summary)
+	}
+}
+
+type sqlFilteringDecisionStore struct {
+	rows    [][]any
+	lastSQL string
+}
+
+func (s *sqlFilteringDecisionStore) Query(_ context.Context, sql string, args ...any) (pgx.Rows, error) {
+	s.lastSQL = sql
+	limit := args[6].(int)
+	filterByConfirmationKind := strings.Contains(sql, "kind IN ('cli_action_confirmation', 'connector_write', 'agent_change')")
+	var matched [][]any
+	for _, row := range s.rows {
+		kind := row[2].(string)
+		if filterByConfirmationKind && !decisionRuns(kind) {
+			continue
+		}
+		matched = append(matched, row)
+	}
+	total := len(matched)
+	if len(matched) > limit {
+		matched = matched[:limit]
+	}
+	out := make([][]any, 0, len(matched))
+	for _, row := range matched {
+		cloned := append([]any(nil), row...)
+		cloned[9] = total
+		out = append(out, cloned)
+	}
+	return &fakePendingConfirmationRows{data: out}, nil
+}
+
+func TestListAgentPendingConfirmationsExcludesQuestionCardsBeforeCountAndLimit(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 27, 9, 0, 0, 0, time.UTC)
+	future := now.Add(10 * time.Minute)
+	confirmReq, _ := json.Marshal(CliActionConfirmationRequest{
+		ActionCode:     "room.delete",
+		Domain:         "room",
+		SponsorActorID: "actor_sponsor_1",
+		Params:         json.RawMessage(`{}`),
+	})
+	confirmView, _ := json.Marshal(CliActionConfirmationView{
+		ActionCode:    "room.delete",
+		Domain:        "room",
+		RiskLevel:     "high",
+		TargetSummary: "Delete room_1",
+	})
+
+	// Seed a newer regular human question card ahead of the Tier C confirmation
+	// card with Limit=1. The SQL WHERE clause must exclude question cards BEFORE
+	// COUNT(*) OVER() and LIMIT so the confirmation card is neither shadowed nor
+	// overcounted.
+	store := &sqlFilteringDecisionStore{
+		rows: [][]any{
+			{"dec_question_1", "room_1", DecisionKindQuestion, "pending", []byte(`{}`), []byte(`{"prompt":"Which branch?"}`), []byte(nil), pgtype.Timestamptz{Time: now.Add(-10 * time.Second), Valid: true}, pgtype.Timestamptz{Time: future, Valid: true}, 0},
+			{"dec_tier_c_1", "room_1", DecisionKindCliActionConfirmation, "pending", confirmReq, confirmView, []byte(nil), pgtype.Timestamptz{Time: now.Add(-30 * time.Second), Valid: true}, pgtype.Timestamptz{Time: future, Valid: true}, 0},
+		},
+	}
+
+	page, err := listAgentPendingConfirmations(context.Background(), store, now, AgentPendingConfirmationsFilter{
+		TenantID:       "tenant_1",
+		AgentActorID:   "actor_agent_1",
+		SponsorActorID: "actor_sponsor_1",
+		RoomID:         "room_1",
+		Limit:          1,
+	})
+	if err != nil {
+		t.Fatalf("listAgentPendingConfirmations error = %v", err)
+	}
+	if !strings.Contains(store.lastSQL, "kind IN ('cli_action_confirmation', 'connector_write', 'agent_change')") {
+		t.Fatalf("SQL must filter confirmation kinds before COUNT/LIMIT: %s", store.lastSQL)
+	}
+	if page.TotalCount != 1 || page.Truncated {
+		t.Fatalf("expected TotalCount=1 Truncated=false (excluding question card), got %+v", page)
+	}
+	if len(page.Items) != 1 || page.Items[0].RequestID != "dec_tier_c_1" {
+		t.Fatalf("expected only Tier C confirmation dec_tier_c_1, got %+v", page.Items)
+	}
+
+	// Go post-scan guard must also drop non-confirmation kinds fail-closed.
+	rawQ := &fakePendingConfirmationsQuerier{
+		rows: &fakePendingConfirmationRows{
+			data: [][]any{
+				{"dec_question_raw", "room_1", DecisionKindQuestion, "pending", []byte(`{}`), []byte(`{"prompt":"Ignore me"}`), []byte(nil), pgtype.Timestamptz{Time: now, Valid: true}, pgtype.Timestamptz{Time: future, Valid: true}, 1},
+			},
+		},
+	}
+	rawPage, err := listAgentPendingConfirmations(context.Background(), rawQ, now, AgentPendingConfirmationsFilter{
+		TenantID:       "tenant_1",
+		AgentActorID:   "actor_agent_1",
+		SponsorActorID: "actor_sponsor_1",
+		Limit:          5,
+	})
+	if err != nil {
+		t.Fatalf("post-scan guard error = %v", err)
+	}
+	if len(rawPage.Items) != 0 {
+		t.Fatalf("expected Go post-scan guard to drop question card, got %+v", rawPage.Items)
+	}
+}

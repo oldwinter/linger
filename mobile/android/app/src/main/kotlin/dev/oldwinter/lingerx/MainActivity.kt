@@ -7,14 +7,27 @@ import dev.oldwinter.lingerx.core.canStartRoutine
 import dev.oldwinter.lingerx.core.canViewRoomStopControl
 import dev.oldwinter.lingerx.core.source
 import android.Manifest
+import android.app.Activity
+import android.app.KeyguardManager
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.res.AssetManager
 import android.content.res.Configuration
 import android.content.res.Resources
 import android.graphics.Color as AndroidColor
+import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.view.Choreographer
+import android.view.View
+import android.view.ViewTreeObserver
+import android.view.WindowManager
+import androidx.biometric.BiometricPrompt
 import androidx.core.view.WindowCompat
 import android.provider.Settings
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
@@ -72,6 +85,7 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -83,19 +97,30 @@ import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.launch
 import dev.oldwinter.lingerx.core.AppRoute
 import dev.oldwinter.lingerx.core.connectBackDestination
+import dev.oldwinter.lingerx.core.BiometricDeferredLaunchController
 import dev.oldwinter.lingerx.core.BiometricLock
+import dev.oldwinter.lingerx.core.DeferredBiometricLaunchStep
 import dev.oldwinter.lingerx.core.LingerAppViewModel
 import dev.oldwinter.lingerx.core.LingerUiState
+import dev.oldwinter.lingerx.core.LockScreenVoicePolicy
 import dev.oldwinter.lingerx.core.PushBridgeHost
 import dev.oldwinter.lingerx.core.RoomDetailScopeDto
 import dev.oldwinter.lingerx.core.RoomOrganizationEngine
 import dev.oldwinter.lingerx.core.RootTab
+import dev.oldwinter.lingerx.core.SafeLockFrameCommitGate
+import dev.oldwinter.lingerx.core.VoiceCallForegroundService
+import dev.oldwinter.lingerx.core.VoiceCallServicePolicy
 import dev.oldwinter.lingerx.core.botWorkspace
 import dev.oldwinter.lingerx.core.canWriteRoom
 import dev.oldwinter.lingerx.core.restricted
 import dev.oldwinter.lingerx.ui.screens.AccountCheck
+import dev.oldwinter.lingerx.ui.screens.LockScreenVoiceControlsOverlay
 import dev.oldwinter.lingerx.core.roomForAccess
 import dev.oldwinter.lingerx.core.identityKey
 import dev.oldwinter.lingerx.ui.screens.BotHome
@@ -185,6 +210,8 @@ internal data class ActiveToastPayload(
     val onDismiss: () -> Unit,
 )
 
+private const val BIOMETRIC_FRAGMENT_TAG = "androidx.biometric.BiometricFragment"
+
 class MainActivity : FragmentActivity() {
 
     private val viewModel: LingerAppViewModel by viewModels()
@@ -192,11 +219,241 @@ class MainActivity : FragmentActivity() {
     private var biometricAvailable by mutableStateOf(false)
     private var biometricError by mutableStateOf<String?>(null)
     private var unlocking = false
+    private var activeBiometricPrompt: BiometricPrompt? = null
+    private var activeCredentialAttemptId: Long = 0L
+    private val mainLooperHandler = Handler(Looper.getMainLooper())
+    private val deferredBiometricLaunch = BiometricDeferredLaunchController()
+    private var deferredBiometricRunnable: Runnable? = null
+    private val biometricTerminalDrainedListener: (Boolean) -> Unit = { useCredential ->
+        if (!isFinishing && !isDestroyed && !activityStopped && viewModel.uiState.value.core.biometricLocked) {
+            val retryTitle = viewModel.pendingBiometricRetryTitle
+            val retrySubtitle = viewModel.pendingBiometricRetrySubtitle
+            if (retryTitle.isNotEmpty()) {
+                scheduleDeferredBiometricLaunch(
+                    title = retryTitle,
+                    subtitle = retrySubtitle,
+                    useCredential = useCredential,
+                )
+            }
+        }
+    }
+    private var activityStopped = false
+    private var windowShowWhenLockedActive = false
+    private var windowTurnScreenOnActive = false
+    private val safeLockFrameGate = SafeLockFrameCommitGate()
+    private var pendingDrawListener: ViewTreeObserver.OnDrawListener? = null
+    private var lockFrameEpoch by mutableIntStateOf(0)
+    private var deviceKeyguardLocked by mutableStateOf(true)
+    private var keyguardReceiverRegistered = false
+    private var decorAttachListenerRegistered = false
+
+    private val decorAttachStateListener = object : View.OnAttachStateChangeListener {
+        override fun onViewAttachedToWindow(v: View) {
+            if (viewModel.uiState.value.route is AppRoute.Voice && !safeLockFrameGate.isSafeFrameCommitted) {
+                lockFrameEpoch += 1
+            }
+        }
+
+        override fun onViewDetachedFromWindow(v: View) {
+            invalidateSafeLockFrameGate()
+        }
+    }
+
+    private val keyguardStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val forceLocked = intent?.action == Intent.ACTION_SCREEN_OFF
+            refreshKeyguardLockedState(forceLocked = forceLocked)
+        }
+    }
+
+    private fun clearPendingDrawListener() {
+        val listener = pendingDrawListener ?: return
+        pendingDrawListener = null
+        val decor = window?.decorView ?: return
+        decor.post {
+            runCatching {
+                val vto = decor.viewTreeObserver
+                if (vto.isAlive) vto.removeOnDrawListener(listener)
+            }
+        }
+    }
+
+    private fun invalidateSafeLockFrameGate() {
+        clearPendingDrawListener()
+        safeLockFrameGate.invalidate()
+        syncLockScreenVoiceWindowFlags()
+    }
+
+    private fun scheduleSafeLockFrameCommit(
+        requiresRedacted: Boolean,
+        activeSessionId: String?,
+    ) {
+        if (safeLockFrameGate.invalidateIfContextChanged(
+                requiresRedacted = requiresRedacted,
+                activeSessionId = activeSessionId,
+            )
+        ) {
+            clearPendingDrawListener()
+            syncLockScreenVoiceWindowFlags()
+        }
+        if (safeLockFrameGate.isCommittedFor(
+                requiresRedacted = requiresRedacted,
+                activeSessionId = activeSessionId,
+            )
+        ) {
+            syncLockScreenVoiceWindowFlags()
+            return
+        }
+        safeLockFrameGate.requestSafeFrameCommit(
+            requiresRedacted = requiresRedacted,
+            activeSessionId = activeSessionId,
+            registerCommitCallback = { token -> registerNextSafeFrameCommit(token) },
+        )
+        // Always sync immediately after registration or failure so showWhenLocked/turnScreenOn
+        // are forced false until the new session/redaction frame draw-commit callback fires.
+        syncLockScreenVoiceWindowFlags()
+    }
+
+    private fun registerNextSafeFrameCommit(token: Long): Boolean {
+        val decor = window?.decorView ?: return false
+        if (!decor.isAttachedToWindow || isFinishing || isDestroyed) return false
+        val vto = decor.viewTreeObserver
+        if (!vto.isAlive) return false
+        val complete = { drawObserved: Boolean ->
+            val ui = viewModel.uiState.value
+            val voice = viewModel.voiceController.state.value
+            val liveAttached = !isFinishing && !isDestroyed && (window?.decorView?.isAttachedToWindow == true)
+            val stillAllowed = !activityStopped && LockScreenVoicePolicy.shouldShowOverLockScreen(
+                hasActiveVoiceCall = viewModel.isVoiceCallActive(ui, voice),
+                isVoiceScreenVisible = ui.route is AppRoute.Voice,
+                isBiometricLocked = ui.core.biometricLocked,
+                isRestricted = ui.restricted,
+            )
+            val liveKeyguardLocked = LockScreenVoicePolicy.resolveKeyguardLocked {
+                (getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager)?.isKeyguardLocked
+            }
+            val liveSessionId = viewModel.activeVoiceSessionId(ui, voice).ifBlank { null }
+            if (safeLockFrameGate.completeCommit(
+                    token = token,
+                    stillAllowed = stillAllowed,
+                    currentlyKeyguardLocked = deviceKeyguardLocked || liveKeyguardLocked,
+                    activeSessionId = liveSessionId,
+                    viewAttached = liveAttached,
+                    drawObserved = drawObserved,
+                )
+            ) {
+                syncLockScreenVoiceWindowFlags()
+            }
+        }
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            runCatching {
+                vto.registerFrameCommitCallback(Runnable { complete(true) })
+                decor.postInvalidateOnAnimation()
+                true
+            }.getOrDefault(false)
+        } else {
+            runCatching {
+                clearPendingDrawListener()
+                var drew = false
+                lateinit var drawListener: ViewTreeObserver.OnDrawListener
+                drawListener = ViewTreeObserver.OnDrawListener {
+                    if (drew) return@OnDrawListener
+                    drew = true
+                    decor.post {
+                        runCatching {
+                            val curVto = decor.viewTreeObserver
+                            if (curVto.isAlive) curVto.removeOnDrawListener(drawListener)
+                        }
+                        if (pendingDrawListener === drawListener) {
+                            pendingDrawListener = null
+                        }
+                        if (token != safeLockFrameGate.activeToken) return@post
+                        runCatching {
+                            Choreographer.getInstance().postFrameCallback {
+                                complete(drew)
+                            }
+                        }.onFailure {
+                            invalidateSafeLockFrameGate()
+                        }
+                    }
+                }
+                pendingDrawListener = drawListener
+                vto.addOnDrawListener(drawListener)
+                decor.postInvalidateOnAnimation()
+                true
+            }.getOrElse {
+                clearPendingDrawListener()
+                false
+            }
+        }
+    }
+
+    private fun refreshKeyguardLockedState(forceLocked: Boolean = false) {
+        val nextLocked = if (forceLocked) {
+            true
+        } else {
+            LockScreenVoicePolicy.resolveKeyguardLocked {
+                (getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager)?.isKeyguardLocked
+            }
+        }
+        val changed = nextLocked != deviceKeyguardLocked
+        deviceKeyguardLocked = nextLocked
+        if (changed || forceLocked) {
+            // Invalidate any previously committed frame on redaction transition so
+            // showWhenLocked always waits for a freshly drawn frame in the new mode.
+            invalidateSafeLockFrameGate()
+            lockFrameEpoch += 1
+        }
+    }
+
+    private fun requestUnlockKeyguard() {
+        val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager ?: return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            runCatching {
+                km.requestDismissKeyguard(
+                    this,
+                    object : KeyguardManager.KeyguardDismissCallback() {
+                        override fun onDismissSucceeded() {
+                            refreshKeyguardLockedState()
+                        }
+
+                        override fun onDismissCancelled() {
+                            refreshKeyguardLockedState()
+                        }
+
+                        override fun onDismissError() {
+                            refreshKeyguardLockedState()
+                        }
+                    },
+                )
+            }
+        }
+    }
 
     private val cameraPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
         cameraGranted = granted
+    }
+
+    private val deviceCredentialLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        val attemptId = activeCredentialAttemptId
+        activeCredentialAttemptId = 0L
+        val succeeded = result.resultCode == Activity.RESULT_OK
+        val outcome = viewModel.biometricPromptTracker.onPromptTerminalCallback(
+            attemptId = attemptId,
+            succeeded = succeeded,
+        )
+        if (!outcome.launchAttemptWasActive) return@registerForActivityResult
+        unlocking = false
+        if (outcome.verifiedGeneration != null) {
+            biometricError = null
+            viewModel.settings.reportBiometricUnlocked(promptGeneration = outcome.verifiedGeneration)
+        } else if (!succeeded) {
+            viewModel.invalidateBiometricPromptGeneration()
+        }
     }
 
     private fun refreshCameraPermission() {
@@ -208,10 +465,71 @@ class MainActivity : FragmentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        viewModel.onBiometricTerminalDrained = biometricTerminalDrainedListener
+        if (savedInstanceState != null && !viewModel.biometricPromptTracker.isAwaitingBiometricTerminalCallback()) {
+            removeOrphanedBiometricFragmentIfSafe()
+        }
         refreshCameraPermission()
+        refreshKeyguardLockedState()
+        val kgFilter = IntentFilter().apply {
+            addAction(Intent.ACTION_USER_PRESENT)
+            addAction(Intent.ACTION_SCREEN_OFF)
+        }
+        keyguardReceiverRegistered = runCatching {
+            ContextCompat.registerReceiver(
+                this,
+                keyguardStateReceiver,
+                kgFilter,
+                ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
+            true
+        }.getOrDefault(false)
         enableEdgeToEdge()
+        decorAttachListenerRegistered = runCatching {
+            window.decorView.addOnAttachStateChangeListener(decorAttachStateListener)
+            true
+        }.getOrDefault(false)
         PushBridgeHost.ensureChannels(this)
         handleIncomingIntent(intent)
+        syncLockScreenVoiceWindowFlags()
+
+        // Observe voice/route/lock changes continuously (even while stopped / screen-off)
+        // so showWhenLocked / turnScreenOn clear immediately if a call ends, switches, or locks.
+        // Do NOT apply distinctUntilChanged() here: frame-commit callbacks enable showWhenLocked
+        // directly via syncLockScreenVoiceWindowFlags(), so repeating false after a call switch
+        // must still reach applyLockScreenVoiceWindowFlags() (which caches real applied flags).
+        lifecycleScope.launch(Dispatchers.Main.immediate) {
+            combine(viewModel.uiState, viewModel.voiceController.state) { ui, voice ->
+                val sessionId = viewModel.activeVoiceSessionId(ui, voice).ifBlank { null }
+                if (ui.route !is AppRoute.Voice || ui.core.biometricLocked || ui.restricted) {
+                    clearPendingDrawListener()
+                    safeLockFrameGate.invalidate()
+                } else if (safeLockFrameGate.invalidateIfContextChanged(
+                        requiresRedacted = deviceKeyguardLocked,
+                        activeSessionId = sessionId,
+                    )
+                ) {
+                    clearPendingDrawListener()
+                }
+                LockScreenVoicePolicy.resolveWindowFlags(
+                    hasActiveVoiceCall = viewModel.isVoiceCallActive(ui, voice),
+                    isVoiceScreenVisible = ui.route is AppRoute.Voice,
+                    isBiometricLocked = ui.core.biometricLocked,
+                    isRestricted = ui.restricted,
+                    activityStopped = activityStopped,
+                    safeVoiceLockFrameCommitted = safeLockFrameGate.isCommittedFor(
+                        requiresRedacted = deviceKeyguardLocked,
+                        activeSessionId = sessionId,
+                    ),
+                )
+            }
+                .collect { flags ->
+                    applyLockScreenVoiceWindowFlags(
+                        allowOverLockScreen = flags.showWhenLocked,
+                        allowTurnScreenOn = flags.turnScreenOn,
+                    )
+                }
+        }
 
         setContent {
             val osDark = isSystemInDarkTheme()
@@ -221,6 +539,42 @@ class MainActivity : FragmentActivity() {
             val uxPrefs by viewModel.uxPrefs.state.collectAsState()
             val isDark = state.resolveDarkTheme(osDark)
             val isConnectCamera = !state.core.biometricLocked && !state.restricted && state.route is AppRoute.Connect
+            val allowOverLockScreen = LockScreenVoicePolicy.shouldShowOverLockScreen(
+                hasActiveVoiceCall = viewModel.isVoiceCallActive(state, voiceState),
+                isVoiceScreenVisible = state.route is AppRoute.Voice,
+                isBiometricLocked = state.core.biometricLocked,
+                isRestricted = state.restricted,
+            )
+            val redactVoiceOverKeyguard = LockScreenVoicePolicy.shouldRedactCaptionsOverKeyguard(
+                isKeyguardLocked = deviceKeyguardLocked,
+                allowOverLockScreen = allowOverLockScreen,
+            ) || LockScreenVoicePolicy.shouldBypassRouteCrossfadeOverKeyguard(
+                isKeyguardLocked = deviceKeyguardLocked,
+                allowOverLockScreen = allowOverLockScreen,
+            )
+            val flipMutedHint by viewModel.flipMutedHintActive.collectAsState()
+            // Read lockFrameEpoch so returning from onStop/screen-off re-runs SideEffect and
+            // schedules a fresh post-draw frame commit before re-enabling showWhenLocked.
+            @Suppress("UNUSED_VARIABLE")
+            val frameCommitEpoch = lockFrameEpoch
+
+            // Compositor frame-commit gate: NEVER enable showWhenLocked synchronously inside
+            // SideEffect before Android actually draws & commits the redacted buffer. Synchronously
+            // clear showWhenLocked=false on any non-Voice/locked frame, and register a single-shot
+            // frame commit callback when composing a safe Voice frame.
+            SideEffect {
+                val activeSessionId = viewModel.activeVoiceSessionId(state, voiceState).ifBlank { null }
+                val safeToSchedule = !activityStopped && allowOverLockScreen &&
+                    (redactVoiceOverKeyguard || !deviceKeyguardLocked)
+                if (!safeToSchedule) {
+                    invalidateSafeLockFrameGate()
+                } else {
+                    scheduleSafeLockFrameCommit(
+                        requiresRedacted = deviceKeyguardLocked,
+                        activeSessionId = activeSessionId,
+                    )
+                }
+            }
 
             LaunchedEffect(osDark) {
                 // Never fall into demo on cold start (#620): an unpaired device
@@ -250,7 +604,11 @@ class MainActivity : FragmentActivity() {
                 is AppRoute.Connect -> state.connectBackDestination() != null
                 else -> true
             }
-            BackHandler(enabled = (interceptBack || state.restricted) && !state.core.biometricLocked) {
+            BackHandler(
+                enabled = (interceptBack || state.restricted) &&
+                    !state.core.biometricLocked &&
+                    !redactVoiceOverKeyguard,
+            ) {
                 if (state.restricted) viewModel.returnToOriginalAccount(state) else viewModel.navigateBack()
             }
 
@@ -322,12 +680,39 @@ class MainActivity : FragmentActivity() {
                                     viewModel.settings.setBiometricLock(false)
                                     viewModel.settings.reportBiometricLocked(false)
                                 },
+                                onUseDevicePasscode = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q &&
+                                    BiometricLock.isDeviceSecure(this@MainActivity) &&
+                                    BiometricLock.canUseBiometricOnly(this@MainActivity)
+                                ) {
+                                    { promptUnlock(lockTitle, lockSubtitle, preferDeviceCredential = true) }
+                                } else {
+                                    null
+                                },
                             )
                         }
                         return@TownTheme
                     }
                     if (state.restricted) {
                         AccountCheck(state) { viewModel.returnToOriginalAccount(state) }
+                        return@TownTheme
+                    }
+                    if (redactVoiceOverKeyguard) {
+                        // Bypass AnimatedContent/Crossfade completely over device Keyguard so no
+                        // prior Chat/Workspace route can show for 160ms and zero live captions leak.
+                        val voiceRoute = state.route as? AppRoute.Voice
+                        val sanitizedCaller = VoiceCallServicePolicy.sanitizeCallerName(
+                            rawName = voiceRoute?.roomName,
+                            fallback = stringResource(R.string.voice_call_notif_fallback_caller),
+                        )
+                        LockScreenVoiceControlsOverlay(
+                            callerLabel = sanitizedCaller,
+                            liveState = voiceState,
+                            flipMutedHint = flipMutedHint,
+                            onToggleMute = { viewModel.voiceController.setMuted(!voiceState.muted) },
+                            onToggleSpeaker = { viewModel.voiceController.setSpeakerOn(!voiceState.speakerOn) },
+                            onEndCall = { viewModel.endVoice(state) },
+                            onUnlockForCaptions = ::requestUnlockKeyguard,
+                        )
                         return@TownTheme
                     }
                     val showNavRail = adaptive.useNavRail &&
@@ -511,11 +896,91 @@ class MainActivity : FragmentActivity() {
     }
 
     private fun handleIncomingIntent(intent: Intent?) {
+        val openVoiceTap = VoiceCallForegroundService.extractValidOpenVoiceTap(intent)
+        if (openVoiceTap != null) {
+            viewModel.handleOpenVoiceNotificationTap(
+                serviceToken = openVoiceTap.serviceToken,
+                sessionId = openVoiceTap.sessionId,
+            )
+            if (intent != null) {
+                VoiceCallForegroundService.clearOpenVoiceIntent(intent)
+                setIntent(intent)
+            }
+            return
+        }
+        if (VoiceCallForegroundService.isVoiceCallInternalUri(intent)) {
+            if (intent != null) {
+                VoiceCallForegroundService.clearOpenVoiceIntent(intent)
+                setIntent(intent)
+            }
+            return
+        }
         val resumeVoiceRoomId = VoicePackInstallReceiver.consumeResumeRoomId(intent)
         val tap = PushBridgeHost.extractNotificationTap(intent)
         if (tap.pushPayloadJson != null) viewModel.notifyPushOpened(tap.pushPayloadJson)
         else tap.deepLinkUri?.let(viewModel::handleDeepLink)
         resumeVoiceRoomId?.let(viewModel::handleVoicePackResume)
+    }
+
+    private fun syncLockScreenVoiceWindowFlags() {
+        val state = viewModel.uiState.value
+        val voiceState = viewModel.voiceController.state.value
+        val sessionId = viewModel.activeVoiceSessionId(state, voiceState).ifBlank { null }
+        if (state.route !is AppRoute.Voice || state.core.biometricLocked || state.restricted) {
+            clearPendingDrawListener()
+            safeLockFrameGate.invalidate()
+        } else if (safeLockFrameGate.invalidateIfContextChanged(
+                requiresRedacted = deviceKeyguardLocked,
+                activeSessionId = sessionId,
+            )
+        ) {
+            clearPendingDrawListener()
+        }
+        val flags = LockScreenVoicePolicy.resolveWindowFlags(
+            hasActiveVoiceCall = viewModel.isVoiceCallActive(state, voiceState),
+            isVoiceScreenVisible = state.route is AppRoute.Voice,
+            isBiometricLocked = state.core.biometricLocked,
+            isRestricted = state.restricted,
+            activityStopped = activityStopped,
+            safeVoiceLockFrameCommitted = safeLockFrameGate.isCommittedFor(
+                requiresRedacted = deviceKeyguardLocked,
+                activeSessionId = sessionId,
+            ),
+        )
+        applyLockScreenVoiceWindowFlags(
+            allowOverLockScreen = flags.showWhenLocked,
+            allowTurnScreenOn = flags.turnScreenOn,
+        )
+    }
+
+    private fun applyLockScreenVoiceWindowFlags(
+        allowOverLockScreen: Boolean,
+        allowTurnScreenOn: Boolean = allowOverLockScreen,
+    ) {
+        if (windowShowWhenLockedActive == allowOverLockScreen &&
+            windowTurnScreenOnActive == allowTurnScreenOn
+        ) {
+            return
+        }
+        windowShowWhenLockedActive = allowOverLockScreen
+        windowTurnScreenOnActive = allowTurnScreenOn
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(allowOverLockScreen)
+            setTurnScreenOn(allowTurnScreenOn)
+        } else {
+            @Suppress("DEPRECATION")
+            if (allowOverLockScreen) {
+                window.addFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED)
+            } else {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED)
+            }
+            @Suppress("DEPRECATION")
+            if (allowTurnScreenOn) {
+                window.addFlags(WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON)
+            } else {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON)
+            }
+        }
     }
 
     override fun onUserInteraction() {
@@ -525,33 +990,279 @@ class MainActivity : FragmentActivity() {
 
     override fun onStart() {
         super.onStart()
+        activityStopped = false
+        refreshKeyguardLockedState()
         biometricAvailable = BiometricLock.isAvailable(this)
         viewModel.setSuspended(false)
+        if (viewModel.uiState.value.route is AppRoute.Voice && !safeLockFrameGate.isSafeFrameCommitted) {
+            lockFrameEpoch += 1
+        }
+        syncLockScreenVoiceWindowFlags()
     }
 
-    private fun promptUnlock(title: String, subtitle: String) {
+    private fun isBiometricFragmentPresent(): Boolean = runCatching {
+        if (!supportFragmentManager.isStateSaved && !supportFragmentManager.isDestroyed) {
+            supportFragmentManager.executePendingTransactions()
+        }
+        supportFragmentManager.findFragmentByTag(BIOMETRIC_FRAGMENT_TAG) != null
+    }.getOrDefault(true)
+
+    private fun removeOrphanedBiometricFragmentIfSafe(): Boolean {
+        if (isFinishing || isDestroyed || supportFragmentManager.isDestroyed || supportFragmentManager.isStateSaved) {
+            return false
+        }
+        val orphan = runCatching {
+            supportFragmentManager.findFragmentByTag(BIOMETRIC_FRAGMENT_TAG)
+        }.getOrNull() ?: return false
+        return runCatching {
+            supportFragmentManager.beginTransaction()
+                .remove(orphan)
+                .commitAllowingStateLoss()
+            supportFragmentManager.executePendingTransactions()
+            true
+        }.getOrDefault(false)
+    }
+
+    private fun cancelDeferredBiometricLaunch() {
+        deferredBiometricRunnable?.let { mainLooperHandler.removeCallbacks(it) }
+        deferredBiometricRunnable = null
+        deferredBiometricLaunch.cancel()
+    }
+
+    /**
+     * Always posts onto the Main Looper so a retry `BiometricPrompt` B is NEVER constructed
+     * synchronously inside A's callback OR while AndroidX 1.1.0's old `BiometricFragment` A
+     * is still attached to `supportFragmentManager`.
+     */
+    private fun scheduleDeferredBiometricLaunch(
+        title: String,
+        subtitle: String,
+        useCredential: Boolean,
+    ) {
+        viewModel.pendingBiometricRetryTitle = title
+        viewModel.pendingBiometricRetrySubtitle = subtitle
+        deferredBiometricRunnable?.let { mainLooperHandler.removeCallbacks(it) }
+        val token = deferredBiometricLaunch.schedule(useCredential = useCredential)
+        lateinit var stepRunnable: Runnable
+        stepRunnable = Runnable {
+            if (deferredBiometricRunnable !== stepRunnable) return@Runnable
+            val canLaunch = !isFinishing && !isDestroyed && !activityStopped &&
+                viewModel.uiState.value.core.biometricLocked && BiometricLock.isAvailable(this)
+            val fragmentPresent = if (canLaunch && !useCredential) isBiometricFragmentPresent() else false
+            when (
+                deferredBiometricLaunch.onTick(
+                    token = token,
+                    canLaunchNow = canLaunch,
+                    tracker = viewModel.biometricPromptTracker,
+                    fragmentPresent = fragmentPresent,
+                )
+            ) {
+                DeferredBiometricLaunchStep.CLEANUP_ORPHAN_FRAGMENT_AND_WAIT -> {
+                    removeOrphanedBiometricFragmentIfSafe()
+                    mainLooperHandler.postDelayed(
+                        stepRunnable,
+                        BiometricDeferredLaunchController.POLL_INTERVAL_MS,
+                    )
+                }
+
+                DeferredBiometricLaunchStep.WAIT -> {
+                    mainLooperHandler.postDelayed(
+                        stepRunnable,
+                        BiometricDeferredLaunchController.POLL_INTERVAL_MS,
+                    )
+                }
+
+                DeferredBiometricLaunchStep.LAUNCH -> {
+                    deferredBiometricRunnable = null
+                    val retryTitle = viewModel.pendingBiometricRetryTitle
+                    val retrySubtitle = viewModel.pendingBiometricRetrySubtitle
+                    if (retryTitle.isNotEmpty() && !unlocking) {
+                        launchBiometricPromptNow(
+                            title = retryTitle,
+                            subtitle = retrySubtitle,
+                            preferDeviceCredential = useCredential,
+                        )
+                    }
+                }
+
+                DeferredBiometricLaunchStep.ABORT -> {
+                    deferredBiometricRunnable = null
+                    // Fail safe: never leave unlocking=true stuck if old BiometricFragment
+                    // failed to remove within bounded timeout or Activity stopped.
+                    unlocking = false
+                }
+            }
+        }
+        deferredBiometricRunnable = stepRunnable
+        mainLooperHandler.post(stepRunnable)
+    }
+
+    private fun cancelActiveBiometricPrompt() {
+        val existing = activeBiometricPrompt
+        activeBiometricPrompt = null
+        if (existing != null) {
+            runCatching { existing.cancelAuthentication() }
+        }
+    }
+
+    private fun promptUnlock(
+        title: String,
+        subtitle: String,
+        preferDeviceCredential: Boolean = false,
+    ) {
         if (unlocking) return
         if (!BiometricLock.isAvailable(this)) {
             biometricAvailable = false
             return
         }
+        val useOwnedCredentialActivity = Build.VERSION.SDK_INT < Build.VERSION_CODES.Q &&
+            (preferDeviceCredential || !BiometricLock.canUseBiometricOnly(this))
+        // Explicit ConfirmDeviceCredential launches a separate system Activity via
+        // ActivityResultLauncher and NEVER touches BiometricFragment/BiometricViewModel,
+        // so launch it immediately without waiting on any BiometricFragment state.
+        if (useOwnedCredentialActivity) {
+            launchBiometricPromptNow(
+                title = title,
+                subtitle = subtitle,
+                preferDeviceCredential = true,
+            )
+            return
+        }
+        // If an earlier BiometricPrompt terminal callback is still draining (including across
+        // configuration recreation via ViewModel-hosted tracker) OR an old/orphaned BiometricFragment
+        // is still present in supportFragmentManager, NEVER construct B synchronously; defer
+        // cleanly on the Main Looper (cleaning up any orphan when awaiting == 0).
+        if (viewModel.biometricPromptTracker.isAwaitingBiometricTerminalCallback() ||
+            isBiometricFragmentPresent()
+        ) {
+            if (viewModel.biometricPromptTracker.isAwaitingBiometricTerminalCallback()) {
+                viewModel.biometricPromptTracker.requestPromptLaunch(
+                    generation = viewModel.currentBiometricPromptGeneration(),
+                    ownedCredentialActivityLaunch = false,
+                )
+            }
+            scheduleDeferredBiometricLaunch(
+                title = title,
+                subtitle = subtitle,
+                useCredential = false,
+            )
+            return
+        }
+        launchBiometricPromptNow(
+            title = title,
+            subtitle = subtitle,
+            preferDeviceCredential = false,
+        )
+    }
+
+    private fun launchBiometricPromptNow(
+        title: String,
+        subtitle: String,
+        preferDeviceCredential: Boolean,
+    ) {
+        if (unlocking || isFinishing || isDestroyed || activityStopped) return
+        if (!BiometricLock.isAvailable(this)) {
+            biometricAvailable = false
+            return
+        }
+        val useOwnedCredentialActivity = Build.VERSION.SDK_INT < Build.VERSION_CODES.Q &&
+            (preferDeviceCredential || !BiometricLock.canUseBiometricOnly(this))
+        if (!useOwnedCredentialActivity && isBiometricFragmentPresent()) {
+            scheduleDeferredBiometricLaunch(
+                title = title,
+                subtitle = subtitle,
+                useCredential = false,
+            )
+            return
+        }
+        val launch = viewModel.biometricPromptTracker.requestPromptLaunch(
+            generation = viewModel.currentBiometricPromptGeneration(),
+            ownedCredentialActivityLaunch = useOwnedCredentialActivity,
+        )
+        if (launch == null) {
+            scheduleDeferredBiometricLaunch(
+                title = title,
+                subtitle = subtitle,
+                useCredential = useOwnedCredentialActivity,
+            )
+            return
+        }
         biometricAvailable = true
         biometricError = null
         unlocking = true
-        BiometricLock.prompt(
+        if (useOwnedCredentialActivity) {
+            val credIntent = BiometricLock.createDeviceCredentialIntent(this, title, subtitle)
+            if (credIntent == null) {
+                unlocking = false
+                viewModel.biometricPromptTracker.onPromptTerminalCallback(launch.attemptId, succeeded = false)
+                biometricError = getString(R.string.settings_lock_unavailable_error)
+                biometricAvailable = BiometricLock.isAvailable(this)
+                viewModel.invalidateBiometricPromptGeneration()
+                return
+            }
+            activeCredentialAttemptId = launch.attemptId
+            runCatching {
+                deviceCredentialLauncher.launch(credIntent)
+            }.onFailure { err ->
+                activeCredentialAttemptId = 0L
+                unlocking = false
+                viewModel.biometricPromptTracker.onPromptTerminalCallback(launch.attemptId, succeeded = false)
+                biometricError = err.message?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: getString(R.string.settings_lock_unavailable_error)
+                viewModel.invalidateBiometricPromptGeneration()
+            }
+            return
+        }
+        val allowDeviceCredential = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+        val canFallbackToPasscode = !allowDeviceCredential && BiometricLock.isDeviceSecure(this)
+        val negativeLabel = if (canFallbackToPasscode) {
+            getString(R.string.settings_lock_use_passcode)
+        } else {
+            getString(android.R.string.cancel)
+        }
+        val created = BiometricLock.prompt(
             activity = this,
             title = title,
             subtitle = subtitle,
+            allowDeviceCredential = allowDeviceCredential,
+            negativeButtonText = negativeLabel,
             onError = { msg ->
+                if (!viewModel.biometricPromptTracker.isAttemptActive(launch.attemptId)) return@prompt
                 biometricError = msg
                 biometricAvailable = BiometricLock.isAvailable(this)
             },
-        ) { success ->
-            unlocking = false
-            if (success) {
-                biometricError = null
-                viewModel.settings.reportBiometricLocked(false)
+        ) { success, negativeButtonPressed ->
+            val outcome = viewModel.biometricPromptTracker.onPromptTerminalCallback(
+                attemptId = launch.attemptId,
+                succeeded = success,
+            )
+            if (outcome.launchAttemptWasActive) {
+                unlocking = false
+                activeBiometricPrompt = null
+                if (outcome.verifiedGeneration != null) {
+                    biometricError = null
+                    viewModel.settings.reportBiometricUnlocked(promptGeneration = outcome.verifiedGeneration)
+                } else if (negativeButtonPressed && canFallbackToPasscode &&
+                    !isFinishing && !isDestroyed && !activityStopped && viewModel.uiState.value.core.biometricLocked
+                ) {
+                    // Defer strictly onto Main Looper so old BiometricFragment A finishes removing first.
+                    scheduleDeferredBiometricLaunch(
+                        title = title,
+                        subtitle = subtitle,
+                        useCredential = true,
+                    )
+                } else if (!success) {
+                    viewModel.invalidateBiometricPromptGeneration()
+                }
+            } else if (outcome.shouldLaunchPendingRetry) {
+                // Notify the CURRENT live Activity (critical when A was launched before a config
+                // change so destroyed Activity #1 delegates to recreated Activity #2) and NEVER
+                // construct B synchronously inside A's callback!
+                viewModel.onBiometricTerminalDrained?.invoke(outcome.pendingRetryUseCredential)
             }
+        }
+        if (created != null && viewModel.biometricPromptTracker.isAttemptActive(launch.attemptId)) {
+            activeBiometricPrompt = created
         }
     }
 
@@ -564,9 +1275,31 @@ class MainActivity : FragmentActivity() {
 
     override fun onResume() {
         refreshCameraPermission(); biometricAvailable = BiometricLock.isAvailable(this)
+        refreshKeyguardLockedState()
         viewModel.setVoiceForeground(true)
+        if (viewModel.biometricPromptTracker.isAwaitingCredentialReturn()) {
+            val awaitingAttemptId = viewModel.biometricPromptTracker.activeAttemptId
+            // ConfirmDeviceCredential delivers onActivityResult -> MainExecutor before this
+            // posted runnable runs; if the user left without authenticating, expire & bump.
+            window?.decorView?.post {
+                if (viewModel.biometricPromptTracker.expireUnresolvedCredentialReturn(awaitingAttemptId)) {
+                    unlocking = false
+                    cancelActiveBiometricPrompt()
+                    viewModel.invalidateBiometricPromptGeneration()
+                }
+            }
+        }
+        if (viewModel.uiState.value.route is AppRoute.Voice && !safeLockFrameGate.isSafeFrameCommitted) {
+            lockFrameEpoch += 1
+        }
+        syncLockScreenVoiceWindowFlags()
         if (!viewModel.uiState.value.core.biometricLocked) viewModel.handleVoicePackResume()
         super.onResume()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        refreshKeyguardLockedState()
     }
 
     override fun onPause() {
@@ -575,8 +1308,46 @@ class MainActivity : FragmentActivity() {
     }
 
     override fun onStop() {
-        viewModel.setSuspended(true)
+        activityStopped = true
+        cancelDeferredBiometricLaunch()
+        invalidateSafeLockFrameGate()
+        refreshKeyguardLockedState()
+        val bumpPromptGeneration = viewModel.biometricPromptTracker.onActivityStop(
+            isChangingConfigurations = isChangingConfigurations,
+        )
+        if (bumpPromptGeneration) {
+            unlocking = false
+            cancelActiveBiometricPrompt()
+        }
+        viewModel.setSuspended(
+            suspended = true,
+            preserveBiometricPromptGeneration = !bumpPromptGeneration,
+        )
+        syncLockScreenVoiceWindowFlags()
         super.onStop()
+    }
+
+    override fun onDestroy() {
+        clearPendingDrawListener()
+        cancelDeferredBiometricLaunch()
+        cancelActiveBiometricPrompt()
+        if (viewModel.onBiometricTerminalDrained === biometricTerminalDrainedListener) {
+            viewModel.onBiometricTerminalDrained = null
+        }
+        // Preserve ViewModel-hosted biometricPromptTracker across configuration changes so
+        // awaitingBiometricTerminalAttemptId stays in sync with AndroidX BiometricViewModel!
+        if (!isChangingConfigurations) {
+            viewModel.biometricPromptTracker.reset()
+        }
+        if (decorAttachListenerRegistered) {
+            decorAttachListenerRegistered = false
+            runCatching { window?.decorView?.removeOnAttachStateChangeListener(decorAttachStateListener) }
+        }
+        if (keyguardReceiverRegistered) {
+            keyguardReceiverRegistered = false
+            runCatching { unregisterReceiver(keyguardStateReceiver) }
+        }
+        super.onDestroy()
     }
 
     override fun onTrimMemory(level: Int) {

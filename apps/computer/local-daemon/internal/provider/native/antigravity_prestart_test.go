@@ -59,6 +59,7 @@ func newAgyResidentHarness(t *testing.T, mode string, extra map[string]string) *
 	for k, v := range extra {
 		env[k] = v
 	}
+	env = withFakeGoRace(env)
 	h := &agyResidentHarness{
 		t:       t,
 		dir:     dir,
@@ -604,6 +605,7 @@ func TestAntigravityPrestartSandboxParityAndUnsandboxedPromotionGuard(t *testing
 }
 
 func TestResidentSandboxFingerprintCrossRuntimeInvariants(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	tempBase := filepath.Join(root, "tmp")
 	ws := filepath.Join(root, "ws")
