@@ -88,6 +88,42 @@ describe("Returning to a live desk", () => {
     expect(seats).toMatchObject([{ task: "two", decision: "d" }]);
   });
 
+  it("prefers explicit task links over duplicate snapshot and waiting item copies", () => {
+    const a = { ...task, work: "same" };
+    const b = { ...a, task: "two" };
+    const card: Signal = { ...b, state: "needs_you", decision: "d" };
+    const copy = { ...card, task: undefined };
+    const signals: Signal[] = [
+      { ...a, state: "needs_you" },
+      b,
+      card,
+      copy,
+      { ...copy, active: true },
+    ];
+    for (const order of [signals, [...signals].reverse()]) {
+      const seats = build(...order).slots.filter((s) => s.decision);
+      expect(seats).toMatchObject([{ task: "two", decision: "d" }]);
+    }
+  });
+
+  it("keeps a work-only decision separate if two tasks share its work item", () => {
+    const a = { ...task, work: "same" };
+    const card: Signal = {
+      ...a,
+      task: undefined,
+      decision: "d",
+      state: "needs_you",
+    };
+    const ambiguous = build(a, { ...a, task: "two" }, card);
+    expect(
+      ambiguous.slots.find((s) => s.decision === "d")?.task,
+    ).toBeUndefined();
+    expect(ambiguous.slots.filter((s) => s.task && s.decision)).toHaveLength(0);
+    expect(build(a, card).slots.find((s) => s.decision === "d")?.task).toBe(
+      "one",
+    );
+  });
+
   it("keeps a gallery desk bound to its target and rejects ambiguous decisions", () => {
     const agent = { ...single, room: homeId, target: "offsite", decision: "d" };
     const card = {

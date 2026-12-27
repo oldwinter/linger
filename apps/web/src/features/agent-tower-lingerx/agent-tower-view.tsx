@@ -3,13 +3,24 @@ import {
   RefreshIcon,
   Maximize01Icon,
   Minimize01Icon,
+  Moon02Icon,
+  MusicNote03Icon,
+  Sun01Icon,
+  Shirt01Icon,
 } from "@hugeicons/core-free-icons";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import {
+  useEffect,
+  useEffectEvent,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { Link, useLocation, useParams } from "react-router";
 import { useTheme } from "@/app/theme";
 import { Icon } from "@/components/ui/icon";
 import { opsCanvasEntryMessages as cm } from "@/features/agent-ops-canvas-lingerx/ops-canvas-entry.messages";
 import { useT } from "@/i18n/use-translation";
+import { hasOpenModalDialog } from "@/lib/modal-presence";
 import { useInterfaceMode } from "../rooms/interface-mode/workspace-context";
 import type { StudioApprovalDrawer as ApprovalDrawer } from "../live-studio/studio-approval-drawer";
 import { usePrefersReducedMotion } from "../live-studio/queries";
@@ -25,7 +36,22 @@ import {
 } from "./environment";
 import { perks, type Perk } from "./fx";
 import { homeId, type Layout, type Slot } from "./plan";
-import { readOutfits, saveOutfits } from "./preferences";
+import {
+  readOutfits,
+  saveOutfits,
+  readStowed,
+  saveStowed,
+} from "./preferences";
+import { deskIdentity, findDesk, pendingFor, type Desk } from "./pocket/return";
+import PocketDialog from "./pocket/dialog";
+import {
+  CabinetButtons,
+  DeskButtons,
+  EnsembleButton,
+  Portrait,
+  type Destination,
+  type Stop,
+} from "./pocket/controls";
 import { outfits, type Outfit } from "./wardrobe";
 import { statusColor } from "./tower-builder";
 import { m } from "./tower.messages";
@@ -42,10 +68,18 @@ type Panel =
   | "theme"
   | "perks"
   | "outfit"
-  | { decisionId: string }
+  | { decisionId: string; roomId: string }
   | "energy"
   | "layout"
   | null;
+interface Visit {
+  stop: Stop | "checking" | "unavailable";
+  guest: string;
+  seen: Set<string>;
+}
+function soloist(id?: string) {
+  return id === "band_01" || id === "note_01" ? id : "beat_12";
+}
 const roomPath = (tenant: string, id: string) =>
   "/t/" +
   encodeURIComponent(tenant) +
@@ -85,13 +119,20 @@ function Headquarters({
   const [fallback, setFallback] = useState(false);
   const [focus, setFocus] = useState<Focus>(overview);
   const [panel, setPanel] = useState<Panel>(null);
-  const [selected, setSelected] = useState<string | null>(null);
-  const { building, inbox, metrics, routines, online, quota } = useTower(
-    tenant,
-    layout,
-    clothes,
-    simple,
-  );
+  const [desk, setDesk] = useState<Desk | null>(null);
+  const [zoom, setZoom] = useState(false);
+  const [stowed, setStowed] = useState(() => readStowed(tenant));
+  const [visit, setVisit] = useState<Visit | null>(null);
+  const {
+    building,
+    inbox,
+    metrics,
+    routines,
+    online,
+    quota,
+    canReview,
+    refreshDesks,
+  } = useTower(tenant, layout, clothes, simple);
   const reduce = usePrefersReducedMotion(),
     now = useTime();
   const theme =
@@ -101,51 +142,155 @@ function Headquarters({
   const weather = season === "auto" ? localSeason(now) : season;
   const host = useRef<HTMLDivElement>(null),
     stage = useRef<AgentTowerStageController | null>(null);
+  const surface = useRef<HTMLElement>(null);
   const pins = useRef(new Map<string, HTMLElement>());
-  const actor = building.slots.find((s) => s.key === selected);
+  const owner = desk ? findDesk(building, desk) : undefined;
+  const actor = visit ? undefined : owner;
+  const selected = actor?.key ?? null;
+  const closeDesk = !!actor && zoom;
+  const cabinet = visit?.stop === "cabinet";
+  const modal = visit?.stop === "album" || visit?.stop === "theatre";
+  const closeup: "cabinet" | "desk" | undefined = cabinet
+    ? "cabinet"
+    : closeDesk
+      ? "desk"
+      : undefined;
+  const physical = actor?.state === "conference" ? undefined : actor?.figure;
+  const figure = actor && !stowed.has(actor.id) ? physical : undefined;
   const suite = building.suites.find((s) => s.id === focus.room);
-  const current = focus.room
-    ? suite
-      ? { room: suite.id, floor: suite.floor }
-      : overview
-    : focus.floor !== null && focus.floor > building.roof
-      ? overview
-      : focus;
-  const decision = actor?.decision
-    ? inbox.decisions.find(
-        (d) =>
-          d?.decision_id === actor.decision &&
-          d.card?.status === "pending" &&
-          (!d.card.requester?.id || d.card.requester.id === actor.id),
-      )
-    : undefined;
+  const current = visit
+    ? { floor: 1, room: null }
+    : focus.room
+      ? suite
+        ? { room: suite.id, floor: suite.floor }
+        : overview
+      : focus.floor !== null && focus.floor > building.roof
+        ? overview
+        : focus;
+  const decision =
+    actor && canReview !== false
+      ? pendingFor(actor, inbox.decisions)
+      : undefined;
   const approving = panel !== null && typeof panel === "object";
   const approveOpen =
     approving &&
     !!actor &&
     !!decision &&
-    panel.decisionId === decision.decision_id;
+    panel.decisionId === decision.decision_id &&
+    panel.roomId === decision.room_id;
   // An inbox refresh can remove this approval or replace it with a different one.
   if (approving && !approveOpen) setPanel(null);
+  if (visit?.stop === "unavailable") {
+    setVisit(null);
+    setDesk(null);
+    setFocus(overview);
+  }
+  if (!visit && desk && !owner) {
+    setDesk(null);
+    setZoom(false);
+    setPanel(null);
+    if (!suite) setFocus(overview);
+  }
   const popover = panel === "theme" || panel === "layout" || panel === "perks";
   const open = (next: Focus) => {
+    if (next.floor === 1) {
+      travel("cafe");
+      return;
+    }
+    setVisit(null);
+    setZoom(false);
     setFocus(next);
     setPanel(next.floor === 0 ? "energy" : null);
-    setSelected(null);
+    setDesk(null);
   };
   const select = (key: string | null) => {
-    setSelected(key);
+    const slot = key ? building.slots.find((s) => s.key === key) : undefined;
+    if (visit && !slot) return;
+    setVisit(null);
+    setZoom(false);
+    setDesk(slot ? deskIdentity(slot) : null);
     setPanel(null);
   };
+  function travel(target: Destination, guest?: string) {
+    if (approveOpen) return;
+    setPanel(null);
+    if (target === "desk") {
+      if (actor) {
+        setFocus({ floor: actor.floor, room: actor.room });
+        setZoom(true);
+      }
+      return;
+    }
+    if (actor) {
+      setFocus({ floor: actor.floor, room: actor.room });
+      setDesk(deskIdentity(actor));
+    }
+    setZoom(false);
+    setVisit({
+      stop: target,
+      guest: soloist(guest ?? visit?.guest ?? actor?.figure),
+      seen: visit?.seen ?? new Set(inbox.decisions.map((d) => d.decision_id)),
+    });
+  }
+  function leave() {
+    if (!visit || visit.stop === "checking") return;
+    if ((!desk && !focus.room) || fallback) {
+      setVisit(null);
+      return;
+    }
+    // Unmount audio immediately. Never reopen a drawer on return. Ignore a
+    // late response if the user navigated elsewhere during the refresh.
+    const pending = { ...visit, stop: "checking" as const };
+    setVisit(pending);
+    void refreshDesks()
+      .catch(() => false)
+      .then((ok) => {
+        setVisit((value) =>
+          value !== pending
+            ? value
+            : ok
+              ? null
+              : { ...pending, stop: "unavailable" },
+        );
+      });
+  }
+  function toggleStowed() {
+    if (!actor || !physical) return;
+    const next = new Set(stowed);
+    if (next.has(actor.id)) next.delete(actor.id);
+    else next.add(actor.id);
+    saveStowed(tenant, next);
+    setStowed(next);
+  }
+  const onFocus = useEffectEvent(open);
+  const onSelect = useEffectEvent(select);
+  const onPocket = useEffectEvent(travel);
+  // Travelling unmounts the launching button. Restore its replacement in
+  // the current view, even when the return seat acquired a different key.
+  const destination = visit?.stop ?? closeup;
+  const previous = useRef(destination);
+  useLayoutEffect(() => {
+    const from = previous.current;
+    previous.current = destination;
+    if (from === destination || modal || destination === "checking") return;
+    const button = surface.current?.querySelector<HTMLElement>(
+      from === "desk" || destination === "desk"
+        ? "[data-pocket-zoom]"
+        : "[data-pocket-entry]",
+    );
+    button?.focus({ preventScroll: true });
+  }, [destination, modal]);
   useLayoutEffect(() => {
     if (!host.current) return;
     const fail = () => setFallback(true);
     try {
-      const controller = new AgentTowerStageController(host.current, {
-        focus: open,
-        select,
+      const events = {
+        focus: (next: Focus) => onFocus(next),
+        select: (key: string | null) => onSelect(key),
+        pocket: (target: Destination) => onPocket(target),
         fail,
-      });
+      };
+      const controller = new AgentTowerStageController(host.current, events);
       stage.current = controller;
       pins.current.forEach((el, key) => controller.bind(key, el));
       return () => {
@@ -157,7 +302,7 @@ function Headquarters({
     }
   }, []);
   useLayoutEffect(() => {
-    stage.current?.updateScene({
+    const scene = {
       plan: building,
       theme,
       day: daylight,
@@ -169,7 +314,9 @@ function Headquarters({
       focus: { floor: current.floor, room: current.room },
       reduce,
       selected,
-    });
+      pocket: { figure, closeup, suspended: modal || fallback },
+    };
+    stage.current?.updateScene(scene);
   }, [
     building,
     theme,
@@ -183,20 +330,37 @@ function Headquarters({
     current.room,
     reduce,
     selected,
+    figure,
+    closeup,
+    modal,
+    fallback,
   ]);
+  const escapeAction = useEffectEvent(() => {
+    if (panel) setPanel(null);
+    else if (closeDesk) setZoom(false);
+    else if (visit) leave();
+    else if (selected) select(null);
+    else if (zen) setZen(false);
+    else if (current.floor !== null) setFocus(overview);
+    else return false;
+    return true;
+  });
   useEffect(() => {
     function escape(e: KeyboardEvent) {
-      if (e.key !== "Escape" || e.defaultPrevented || approveOpen) return;
-      if (panel) setPanel(null);
-      else if (selected) setSelected(null);
-      else if (zen) setZen(false);
-      else if (current.floor !== null) setFocus(overview);
-      else return;
-      e.preventDefault();
+      if (
+        e.key !== "Escape" ||
+        e.defaultPrevented ||
+        e.isComposing ||
+        approveOpen ||
+        modal ||
+        hasOpenModalDialog()
+      )
+        return;
+      if (escapeAction()) e.preventDefault();
     }
     window.addEventListener("keydown", escape);
     return () => window.removeEventListener("keydown", escape);
-  }, [approveOpen, panel, selected, zen, current.floor]);
+  }, [approveOpen, modal]);
   function changeOutfit(id: string, outfit?: Outfit) {
     const next = { ...clothes };
     if (outfit) next[id] = outfit;
@@ -211,7 +375,7 @@ function Headquarters({
   }
   const toggle = (next: Panel) => {
     setPanel(panel === next ? null : next);
-    setSelected(null);
+    if (!visit) setDesk(null);
   };
   const close = (
     <button
@@ -224,16 +388,50 @@ function Headquarters({
       <Icon icon={Cancel01Icon} size={16} />
     </button>
   );
+  const sceneDialog = visit &&
+    (visit.stop === "album" || visit.stop === "theatre") && (
+      <PocketDialog
+        view={visit.stop}
+        guest={visit.guest}
+        figure={owner?.figure}
+        season={weather}
+        reduce={reduce}
+        notify={
+          canReview !== false &&
+          inbox.decisions.some(
+            (d) =>
+              d?.card?.status === "pending" &&
+              !d.snoozed &&
+              !visit.seen.has(d.decision_id),
+          )
+        }
+        hasDesk={!!desk}
+        onClose={leave}
+        onPlay={(id) => travel("theatre", id)}
+      />
+    );
+  const buttons = (
+    <CabinetButtons
+      near={fallback || cabinet}
+      desk={!!desk}
+      back={fallback ? undefined : leave}
+      go={travel}
+    />
+  );
   if (fallback)
     return (
       <section
+        ref={surface}
         data-testid="agent-tower-webgl-fallback"
-        className="m-auto flex flex-col items-center gap-4 rounded-2xl bg-app-surface p-6 text-app-ink"
+        className="m-auto flex max-h-full min-w-0 flex-col items-center gap-4 overflow-auto rounded-2xl bg-app-surface p-6 text-center text-app-ink"
       >
         <p>{t(m.fallback)}</p>
+        <h2 className="font-semibold">{t(m.ensemble)}</h2>
+        {buttons}
         <Link className={pill} to={location.pathname}>
           {t(m.back)}
         </Link>
+        {sceneDialog}
       </section>
     );
   const optionLabel = (key: Theme | Season | Day | Layout) => t(m[key]);
@@ -268,9 +466,20 @@ function Headquarters({
   );
   const energyName = t(simple ? m.energy : m.compute);
   const metric = metrics?.inference;
-  const activeCard = actor && !approveOpen && (!panel || panel === "outfit");
+  const activeCard =
+    actor && !closeDesk && !approveOpen && (!panel || panel === "outfit");
+  const deskButtons = (
+    <DeskButtons
+      closeup={closeDesk}
+      stowed={physical ? !figure : undefined}
+      zoom={() => (closeDesk ? setZoom(false) : travel("desk"))}
+      toggle={toggleStowed}
+      visit={() => travel("cafe")}
+    />
+  );
   return (
     <section
+      ref={surface}
       aria-label={t(m.title)}
       data-testid="agent-tower"
       className={
@@ -281,111 +490,131 @@ function Headquarters({
       onPointerDownCapture={() => stage.current?.interact()}
       onKeyDownCapture={() => stage.current?.interact()}
     >
-      <div ref={host} className="absolute inset-0" />
-      {building.slots.map((s) => (
-        <button
-          key={s.key}
-          type="button"
-          className="absolute left-0 top-0 flex max-w-32 items-center gap-1 truncate rounded-full border border-white/20 bg-black/70 px-2 py-0.5 text-xs font-medium text-white shadow-sm hover:bg-black/85"
-          hidden
-          ref={(el) => {
-            if (el) pins.current.set(s.key, el);
-            else pins.current.delete(s.key);
-            stage.current?.bind(s.key, el);
-          }}
-          onPointerEnter={() => stage.current?.highlight(s.key)}
-          onPointerLeave={() => stage.current?.highlight(null)}
-          onClick={() => select(s.key)}
-          aria-pressed={selected === s.key}
-          title={t(m[s.state])}
-        >
-          <span
-            className="size-1.5 shrink-0 rounded-full"
-            style={{ backgroundColor: statusColor(s.state) }}
-          />
-          <span className="truncate">{s.label}</span>
-        </button>
-      ))}
-      <div className="pointer-events-none absolute inset-x-0 top-0 flex flex-wrap items-start justify-between gap-2 p-2 sm:p-4">
-        <div
-          className={glass + " pointer-events-auto flex items-center gap-1 p-1"}
-          aria-label={t(m.switchView)}
-        >
-          <span className={choice(true)}>3D</span>
-          <Link className={pill} to={location.pathname}>
-            2D
-          </Link>
-          <Link className={pill} to="#canvas">
-            {t(cm.canvasViewTab)}
-          </Link>
-          <div className="hidden items-center border-l border-border pl-1 md:flex">
-            {(["auto", "loft", "tower"] as const).map((k) => (
-              <button
-                type="button"
-                key={k}
-                aria-pressed={layout === k}
-                className={choice(layout === k)}
-                onClick={() => setLayout(k)}
-              >
-                {t(m[k])}
-              </button>
-            ))}
+      <div
+        ref={host}
+        className="absolute inset-0"
+        inert={approveOpen || modal}
+      />
+      {!closeup &&
+        !approveOpen &&
+        !visit &&
+        building.slots.map((s) => (
+          <button
+            key={s.key}
+            type="button"
+            className="absolute left-0 top-0 flex max-w-32 items-center gap-1 truncate rounded-full border border-white/30 bg-black/75 py-0.5 pr-2 pl-0.5 text-xs font-medium text-white shadow-sm hover:bg-black/85"
+            hidden
+            ref={(el) => {
+              if (el) pins.current.set(s.key, el);
+              else pins.current.delete(s.key);
+              stage.current?.bind(s.key, el);
+            }}
+            onPointerEnter={() => stage.current?.highlight(s.key)}
+            onPointerLeave={() => stage.current?.highlight(null)}
+            onClick={() => select(s.key)}
+            aria-pressed={selected === s.key}
+            title={t(m[s.state])}
+          >
+            <Portrait actor={s} small />
+            <span
+              className="size-1.5 shrink-0 rounded-full"
+              style={{ backgroundColor: statusColor(s.state) }}
+            />
+            <span className="truncate">{s.label}</span>
+          </button>
+        ))}
+      {!closeup && !approveOpen && (
+        <div className="pointer-events-none absolute inset-x-0 top-0 flex flex-wrap items-start justify-between gap-2 p-2 sm:p-4">
+          <div
+            className={
+              glass + " pointer-events-auto flex items-center gap-1 p-1"
+            }
+            aria-label={t(m.switchView)}
+          >
+            <span className={choice(true)}>3D</span>
+            <Link className={pill} to={location.pathname}>
+              2D
+            </Link>
+            <Link className={pill} to="#canvas">
+              {t(cm.canvasViewTab)}
+            </Link>
+            <div className="hidden items-center border-l border-border pl-1 md:flex">
+              {(["auto", "loft", "tower"] as const).map((k) => (
+                <button
+                  type="button"
+                  key={k}
+                  aria-pressed={layout === k}
+                  className={choice(layout === k)}
+                  onClick={() => setLayout(k)}
+                >
+                  {t(m[k])}
+                </button>
+              ))}
+            </div>
+            <button
+              type="button"
+              className={pill + " md:hidden"}
+              aria-label={t(m.building)}
+              aria-expanded={panel === "layout"}
+              onClick={() => toggle("layout")}
+            >
+              {t(m[layout])}
+            </button>
           </div>
-          <button
-            type="button"
-            className={pill + " md:hidden"}
-            aria-label={t(m.building)}
-            aria-expanded={panel === "layout"}
-            onClick={() => toggle("layout")}
-          >
-            {t(m[layout])}
-          </button>
+          <div className={glass + " pointer-events-auto flex items-center p-1"}>
+            <button
+              type="button"
+              className={choice(panel === "theme")}
+              aria-expanded={panel === "theme"}
+              onClick={() => toggle("theme")}
+            >
+              <Icon
+                icon={
+                  daylight === "night" || daylight === "dusk"
+                    ? Moon02Icon
+                    : Sun01Icon
+                }
+                size={15}
+              />
+              {t(m.theme)}
+            </button>
+            <button
+              type="button"
+              className={choice(panel === "perks")}
+              aria-expanded={panel === "perks"}
+              onClick={() => toggle("perks")}
+            >
+              {t(m.perks)}
+            </button>
+            <button
+              type="button"
+              title={t(m.camera)}
+              className={pill}
+              aria-pressed={perspective}
+              onClick={() => setPerspective(!perspective)}
+            >
+              {t(perspective ? m.cinema : m.iso)}
+            </button>
+            <button
+              type="button"
+              aria-label={t(m.reset)}
+              className={pill}
+              onClick={() => stage.current?.reset()}
+            >
+              <Icon icon={RefreshIcon} size={15} />
+            </button>
+            <button
+              type="button"
+              aria-label={t(zen ? m.exit : m.zen)}
+              className={pill}
+              onClick={() => setZen(!zen)}
+            >
+              <Icon icon={zen ? Minimize01Icon : Maximize01Icon} size={15} />
+            </button>
+          </div>
         </div>
-        <div className={glass + " pointer-events-auto flex items-center p-1"}>
-          <button
-            type="button"
-            className={choice(panel === "theme")}
-            aria-expanded={panel === "theme"}
-            onClick={() => toggle("theme")}
-          >
-            {t(m.theme)}
-          </button>
-          <button
-            type="button"
-            className={choice(panel === "perks")}
-            aria-expanded={panel === "perks"}
-            onClick={() => toggle("perks")}
-          >
-            {t(m.perks)}
-          </button>
-          <button
-            type="button"
-            title={t(m.camera)}
-            className={pill}
-            aria-pressed={perspective}
-            onClick={() => setPerspective(!perspective)}
-          >
-            {t(perspective ? m.cinema : m.iso)}
-          </button>
-          <button
-            type="button"
-            aria-label={t(m.reset)}
-            className={pill}
-            onClick={() => stage.current?.reset()}
-          >
-            <Icon icon={RefreshIcon} size={15} />
-          </button>
-          <button
-            type="button"
-            aria-label={t(zen ? m.exit : m.zen)}
-            className={pill}
-            onClick={() => setZen(!zen)}
-          >
-            <Icon icon={zen ? Minimize01Icon : Maximize01Icon} size={15} />
-          </button>
-        </div>
-      </div>
-      {!approveOpen && !popover && (
+      )}
+      {!approveOpen && !popover && !closeup && (
         <nav
           aria-label={t(m.directory)}
           className={
@@ -426,6 +655,7 @@ function Headquarters({
                   className={choice(current.floor === floor && !current.room)}
                   onClick={() => open({ floor, room: null })}
                 >
+                  {floor === 1 && <Icon icon={MusicNote03Icon} size={14} />}
                   {floor === building.roof ? "RT" : floor ? floor + "F" : "B1"}
                 </button>
                 {building.suites
@@ -565,15 +795,11 @@ function Headquarters({
           data-testid="tower-card"
           className={
             glass +
-            " absolute bottom-3 left-3 z-10 flex max-h-[75%] w-72 max-w-[75%] flex-col gap-3 overflow-y-auto p-3"
+            " absolute bottom-3 left-3 z-10 flex max-h-[46%] w-72 max-w-[75%] flex-col gap-2 overflow-y-auto overscroll-contain p-3 sm:max-h-[78%]"
           }
         >
           <header className="flex items-center gap-2">
-            <img
-              src={outfits[actor.outfit].portrait}
-              className="size-12 rounded-full"
-              alt=""
-            />
+            <Portrait actor={actor} />
             <div className="min-w-0 flex-1">
               <h2 className="truncate font-semibold">{actor.label}</h2>
               <p className="text-xs text-app-muted">{t(m[actor.state])}</p>
@@ -613,6 +839,7 @@ function Headquarters({
             </>
           ) : (
             <>
+              {deskButtons}
               <canvas
                 aria-label={t(m.peek)}
                 ref={(el) => stage.current?.preview(el)}
@@ -654,7 +881,12 @@ function Headquarters({
                   type="button"
                   data-voice-risk="confirm"
                   className={choice(true)}
-                  onClick={() => setPanel({ decisionId: decision.decision_id })}
+                  onClick={() =>
+                    setPanel({
+                      decisionId: decision.decision_id,
+                      roomId: decision.room_id,
+                    })
+                  }
                 >
                   {t(m.handle)}
                 </button>
@@ -669,6 +901,7 @@ function Headquarters({
                 className={pill}
                 onClick={() => setPanel("outfit")}
               >
+                <Icon icon={Shirt01Icon} size={16} />
                 {t(m.outfit)}
               </button>
               <div className="flex justify-center" aria-label={t(m.personal)}>
@@ -696,7 +929,7 @@ function Headquarters({
             tenantId={tenant}
             agent={{
               actor_id: actor.id,
-              avatar_key: "",
+              avatar_key: actor.avatarKey ?? "",
               display_name: actor.label,
               state: "needs_you",
               decision_id: decision.decision_id,
@@ -710,22 +943,68 @@ function Headquarters({
           />
         </div>
       )}
-      {!selected && !panel && (
-        <div className="pointer-events-none absolute inset-x-0 bottom-4 flex justify-center">
+      {closeDesk && actor && (
+        <div className="pointer-events-none absolute inset-x-0 top-3 flex justify-center">
+          <div
+            className={
+              glass + " flex max-w-[85%] items-center gap-2 px-3 py-1.5 text-xs"
+            }
+          >
+            <Portrait actor={actor} small />
+            <strong className="truncate">{actor.label}</strong>
+            <span className="shrink-0">{t(m[actor.state])}</span>
+          </div>
+        </div>
+      )}
+      {(closeDesk || (visit && !modal && !panel)) && (
+        <div className="pointer-events-none absolute inset-x-0 bottom-3 flex justify-center px-2">
+          {closeDesk ? (
+            deskButtons
+          ) : visit?.stop === "checking" ? (
+            <div
+              className={
+                glass +
+                " pointer-events-auto flex items-center gap-2 px-3 py-1 text-xs"
+              }
+            >
+              <span role="status">{t(m.checking)}</span>
+              <button
+                className={pill}
+                type="button"
+                onClick={() => open(overview)}
+              >
+                {t(m.returnTower)}
+              </button>
+            </div>
+          ) : (
+            buttons
+          )}
+        </div>
+      )}
+      {!selected && !panel && !visit && (
+        <div className="pointer-events-none absolute inset-x-2 bottom-3 flex flex-wrap items-center justify-center gap-2">
           {suite && suite.id !== homeId ? (
             <Link
-              className={glass + " " + pill + " pointer-events-auto"}
+              className={
+                glass + " " + pill + " pointer-events-auto max-w-[52%]"
+              }
               to={roomPath(tenant, suite.id)}
             >
-              {suite.title} · {t(m.chats)}
+              <span className="truncate">
+                {suite.title} · {t(m.chats)}
+              </span>
             </Link>
           ) : (
             <span className={glass + " hidden px-4 py-2 text-xs sm:block"}>
               {t(quota ? m.lightRest : m.cameraHint)}
             </span>
           )}
+          <div className="pointer-events-auto">
+            <EnsembleButton onClick={() => travel("cafe")} />
+          </div>
         </div>
       )}
+      {sceneDialog}
     </section>
   );
 }

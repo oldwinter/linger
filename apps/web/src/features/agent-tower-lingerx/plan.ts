@@ -90,24 +90,36 @@ function priority(a: Signal, b: Signal) {
 // A membership and a snapshot describe the same seat. Distinct simultaneous
 // task or decision identities within that seat still need their own bodies.
 function instances(signals: Signal[]): Signal[] {
-  const jobs = [
-    ...new Map(
-      signals
-        .filter((s) => s.task)
-        .sort(priority)
-        .reverse()
-        .map((s) => [s.task, s]),
-    ).values(),
-  ].sort(priority);
-  const pending = signals.filter((s) => s.decision).sort(priority);
+  const tasks = new Map<string, Signal>();
+  for (const s of signals.filter((s) => s.task).sort(priority)) {
+    const old = tasks.get(s.task!);
+    if (!old) tasks.set(s.task!, s);
+    else if (s.work && !old.work) tasks.set(s.task!, { ...old, work: s.work });
+  }
+  const jobs = [...tasks.values()];
+  // The inbox can identify a task even when the same snapshot or waiting
+  // item only names a shared work item. Resolve those copies before seating.
+  const cards = new Map<string, Signal>();
+  for (const s of signals.filter((s) => s.decision).sort(priority)) {
+    const old = cards.get(s.decision!);
+    if (!old || (!old.task && (s.task || (!old.work && s.work))))
+      cards.set(s.decision!, s);
+  }
+  const pending = [...cards.values()].sort(
+    (a, b) => Number(!!b.task) - Number(!!a.task) || priority(a, b),
+  );
   const assigned = new Set<string>();
-  const result = jobs.map((job) => {
+  const result = jobs.map<Signal>((job) => {
     const card = pending.find(
       (s) =>
         !assigned.has(s.decision!) &&
-        (s.task ? s.task === job.task : s.work && s.work === job.work),
+        (s.task
+          ? s.task === job.task
+          : s.work &&
+            s.work === job.work &&
+            jobs.filter((other) => other.work === s.work).length === 1),
     );
-    if (!card) return job;
+    if (!card) return { ...job, decision: undefined };
     assigned.add(card.decision!);
     return { ...job, ...card, work: card.work ?? job.work, task: job.task };
   });
@@ -163,7 +175,7 @@ export function plan(input: Input, layout: Layout): Plan {
         person.id,
         room,
         all.filter((a) => a.room === room).length > 1
-          ? (signal.task ?? signal.decision)
+          ? [signal.task, signal.decision]
           : "",
       ]),
     );

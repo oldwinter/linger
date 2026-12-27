@@ -17,6 +17,7 @@ import {
 import { isCliActionConfirmationCard } from "@/features/rooms/cards/cli-action-confirmation";
 import { diffStats } from "@/features/rooms/cards/decision-runtime-permission-view";
 import { resolveAgentAvatarKey } from "@/features/rooms/members/agent-avatar";
+import { useAgentAvatarRecord } from "@/features/rooms/members/actor-avatar-image";
 import { AgentAvatarPortrait } from "@/features/rooms/members/agent-avatar-portrait";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
@@ -311,9 +312,11 @@ export function StudioApprovalDrawer({
     ? diffStats(matchedDecision.card.runtime_permission.patch)
     : null;
 
+  const avatar = useAgentAvatarRecord(agent.actor_id);
   const avatarKey = resolveAgentAvatarKey({
     actorId: agent.actor_id,
     avatarKey: agent.avatar_key,
+    storedKey: avatar?.avatarKey,
     name: agent.display_name,
   });
 
@@ -485,7 +488,11 @@ export function StudioApprovalDrawer({
         <div className="flex items-start justify-between gap-3">
           <div className="flex min-w-0 items-center gap-3">
             <div className="size-10 shrink-0">
-              <AgentAvatarPortrait animate={false} avatarKey={avatarKey} />
+              <AgentAvatarPortrait
+                avatarKey={avatarKey}
+                fallbackSeed={agent.actor_id}
+                image={avatar?.image}
+              />
             </div>
             <div className="min-w-0">
               <h2 className="truncate text-sm font-semibold text-app-ink">
