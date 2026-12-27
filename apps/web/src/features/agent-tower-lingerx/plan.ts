@@ -35,6 +35,7 @@ export interface Input {
   signals: Signal[];
   home: string;
   snapshotAt?: string;
+  multiDecisionWorkIds?: ReadonlySet<string>;
 }
 export type Slot = Person & {
   key: string;
@@ -68,6 +69,7 @@ export interface Plan {
   roof: number;
   structureSignature: string;
   snapshotAt?: string;
+  multiDecisionWorkIds?: ReadonlySet<string>;
 }
 export const rise = 4.65;
 export const homeId = "@studio";
@@ -286,6 +288,7 @@ export function plan(input: Input, layout: Layout): Plan {
     // Live inputs explicitly carry an empty clock before their first poll.
     // A legacy projection lacks the field altogether.
     ...("snapshotAt" in input ? { snapshotAt: input.snapshotAt } : {}),
+    multiDecisionWorkIds: input.multiDecisionWorkIds,
     structureSignature: JSON.stringify([
       width,
       depth,

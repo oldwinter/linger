@@ -120,6 +120,16 @@ export function adapt(src: Source): Input {
   // may live in a different Room. Keep the inbox row intact for review.
   const waiting = new Map<string, TeamHubWorkItem>();
   const workByDecision = new Map<string, string>();
+  // The waiting item can name pending decisions beyond the inbox page.
+  // Only the first distinct pair matters. Neither ID creates a seat here.
+  const firstDecision = new Map<string, string>();
+  const multiDecisionWorkIds = new Set<string>();
+  function notePending(work: string, decision: string) {
+    if (!decision) return;
+    const first = firstDecision.get(work);
+    if (!first) firstDecision.set(work, decision);
+    else if (first !== decision) multiDecisionWorkIds.add(work);
+  }
   function origin(actor: string, work?: string) {
     if (!work) return;
     const job = tasks.get(work);
@@ -133,8 +143,10 @@ export function adapt(src: Source): Input {
     if (!item?.id) continue;
     waiting.set(item.id, item);
     // IDs can outnumber hydrated cards. They link evidence, not extra seats.
-    for (const id of entry.pending_decision_ids ?? [])
+    for (const id of entry.pending_decision_ids ?? []) {
+      notePending(item.id, id);
       workByDecision.set(id, item.id);
+    }
     const job = tasks.get(item.id);
     for (const assignment of item.assignees ?? []) {
       const a = assignment?.actor;
@@ -214,6 +226,8 @@ export function adapt(src: Source): Input {
     });
   }
   for (const copies of snapshots.values()) signals.push(...copies);
+  for (const s of signals)
+    if (s.work && s.decision) notePending(s.work, s.decision);
   for (const f of src.activity.failedRooms) {
     person(f.agent_actor_id, f.agent_display_name);
     signals.push({ actor: f.agent_actor_id, room: f.room_id, state: "error" });
@@ -251,5 +265,6 @@ export function adapt(src: Source): Input {
     signals: signals.filter((s) => !archived.has(s.room ?? "")),
     home: src.home,
     snapshotAt: src.snapshot?.generated_at,
+    multiDecisionWorkIds,
   };
 }

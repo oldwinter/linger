@@ -18,7 +18,14 @@ export function findDesk(plan: Plan, origin: Desk) {
       (!origin.decision || origin.decision === s.decision) &&
       (!origin.work || origin.work === s.work),
   );
-  return matches.length === 1 ? matches[0] : undefined;
+  const match = matches.length === 1 ? matches[0] : undefined;
+  if (
+    !origin.decision &&
+    match?.work &&
+    plan.multiDecisionWorkIds?.has(match.work)
+  )
+    return;
+  return match;
 }
 
 export function pendingFor(
