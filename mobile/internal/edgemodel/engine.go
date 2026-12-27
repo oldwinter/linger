@@ -95,8 +95,8 @@ type unloadBarrierKey struct {
 }
 
 type unloadBarrier struct {
-	count int
-	done  chan struct{}
+	done      chan struct{}
+	succeeded bool
 }
 
 type unloadHandle struct {
@@ -106,27 +106,25 @@ type unloadHandle struct {
 	once sync.Once
 }
 
-func (h *unloadHandle) finishLocked() {
+func (h *unloadHandle) finishLocked(succeeded bool) {
 	if h == nil || h.b == nil {
 		return
 	}
 	h.once.Do(func() {
+		h.b.succeeded = succeeded
 		if cur, ok := h.m.inFlightUnloads[h.key]; ok && cur == h.b {
-			cur.count--
-			if cur.count <= 0 {
-				delete(h.m.inFlightUnloads, h.key)
-				close(cur.done)
-			}
+			delete(h.m.inFlightUnloads, h.key)
 		}
+		close(h.b.done)
 	})
 }
 
-func (h *unloadHandle) finish() {
+func (h *unloadHandle) finish(succeeded bool) {
 	if h == nil || h.b == nil {
 		return
 	}
 	h.m.mu.Lock()
-	h.finishLocked()
+	h.finishLocked(succeeded)
 	h.m.mu.Unlock()
 }
 
@@ -1138,12 +1136,8 @@ func (m *EdgeModel) beginUnloadLocked(eng Engine, id ModelID) *unloadHandle {
 	if m.inFlightUnloads == nil {
 		m.inFlightUnloads = make(map[unloadBarrierKey]*unloadBarrier)
 	}
-	b := m.inFlightUnloads[key]
-	if b == nil {
-		b = &unloadBarrier{done: make(chan struct{})}
-		m.inFlightUnloads[key] = b
-	}
-	b.count++
+	b := &unloadBarrier{done: make(chan struct{})}
+	m.inFlightUnloads[key] = b
 	return &unloadHandle{
 		m:   m,
 		key: key,
@@ -1151,12 +1145,16 @@ func (m *EdgeModel) beginUnloadLocked(eng Engine, id ModelID) *unloadHandle {
 	}
 }
 
-func (m *EdgeModel) activeUnloadDoneLocked(eng Engine, id ModelID) <-chan struct{} {
+func (m *EdgeModel) activeUnloadBarrierLocked(eng Engine, id ModelID) *unloadBarrier {
 	ek := bridgeEngineKey(eng)
 	if ek == nil || len(m.inFlightUnloads) == 0 {
 		return nil
 	}
-	if b := m.inFlightUnloads[unloadBarrierKey{engine: ek, modelID: id}]; b != nil {
+	return m.inFlightUnloads[unloadBarrierKey{engine: ek, modelID: id}]
+}
+
+func (m *EdgeModel) activeUnloadDoneLocked(eng Engine, id ModelID) <-chan struct{} {
+	if b := m.activeUnloadBarrierLocked(eng, id); b != nil {
 		return b.done
 	}
 	return nil
@@ -1164,6 +1162,11 @@ func (m *EdgeModel) activeUnloadDoneLocked(eng Engine, id ModelID) <-chan struct
 
 func (m *EdgeModel) canRollbackUnloadLocked(eng Engine, gen uint64, id ModelID, ownLeaseID uint64) bool {
 	if eng == nil {
+		return false
+	}
+	// Never start a duplicate concurrent UnloadModel when an unload barrier
+	// owner is already active for (eng, id).
+	if m.activeUnloadDoneLocked(eng, id) != nil {
 		return false
 	}
 	if m.bridgeGen != gen {
@@ -1385,6 +1388,7 @@ func (m *EdgeModel) LoadModelContext(ctx context.Context, id ModelID) error {
 				m.mu.Unlock()
 
 				if shouldUnload {
+					unloadOK := false
 					defer func() {
 						// Release lease before closing the unload barrier under one lock
 						// so waiters waking on the barrier immediately observe freed budget.
@@ -1392,11 +1396,11 @@ func (m *EdgeModel) LoadModelContext(ctx context.Context, id ModelID) error {
 						releaseOnce.Do(func() {
 							m.releaseInFlightLocked(leaseID)
 						})
-						unloadH.finishLocked()
+						unloadH.finishLocked(unloadOK)
 						m.mu.Unlock()
 					}()
 					unloadCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-					_ = loader.UnloadModel(unloadCtx, id)
+					unloadOK = loader.UnloadModel(unloadCtx, id) == nil
 					cancel()
 				}
 				return rollbackErr
@@ -1409,6 +1413,90 @@ func (m *EdgeModel) LoadModelContext(ctx context.Context, id ModelID) error {
 		m.mu.Unlock()
 		return nil
 	}
+}
+
+func (m *EdgeModel) clearBridgeResidentIfUnloadedLocked(gen uint64, eng Engine, id ModelID) bool {
+	if m.bridgeGen != gen || !sameBridgeEngine(m.bridge, eng) {
+		return true
+	}
+	for _, prof := range m.models {
+		if prof.ID == id && prof.State == ModelStateLoaded {
+			return false
+		}
+	}
+	delete(m.bridgeResident, string(id))
+	return false
+}
+
+// evictModelForGen ensures at most one loader.UnloadModel call executes at a
+// time for (eng, id), waits outside m.mu if another unload already owns the
+// barrier, skips invoking loader.UnloadModel if the generation or engine changed
+// (ABA), and reports stale=true when generation/engine changed.
+func (m *EdgeModel) evictModelForGen(
+	ctx context.Context,
+	eng Engine,
+	loader ModelLifecycleEngine,
+	gen uint64,
+	id ModelID,
+	unloadH *unloadHandle,
+	waitB *unloadBarrier,
+) (bool, error) {
+	if eng == nil || loader == nil {
+		unloadH.finish(false)
+		return true, nil
+	}
+	if err := ctx.Err(); err != nil {
+		unloadH.finish(false)
+		return false, err
+	}
+	for unloadH == nil {
+		if waitB != nil {
+			select {
+			case <-waitB.done:
+				succeeded := waitB.succeeded
+				waitB = nil
+				if succeeded {
+					m.mu.Lock()
+					stale := m.clearBridgeResidentIfUnloadedLocked(gen, eng, id)
+					m.mu.Unlock()
+					return stale, nil
+				}
+			case <-ctx.Done():
+				return false, ctx.Err()
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		m.mu.Lock()
+		if m.bridgeGen != gen || !sameBridgeEngine(m.bridge, eng) {
+			m.mu.Unlock()
+			return true, nil
+		}
+		if b := m.activeUnloadBarrierLocked(eng, id); b != nil {
+			waitB = b
+			m.mu.Unlock()
+			continue
+		}
+		unloadH = m.beginUnloadLocked(eng, id)
+		m.mu.Unlock()
+	}
+
+	defer unloadH.finish(false)
+	m.mu.RLock()
+	stillCurrent := m.bridgeGen == gen && sameBridgeEngine(m.bridge, eng)
+	m.mu.RUnlock()
+	if !stillCurrent {
+		return true, nil
+	}
+	if err := loader.UnloadModel(ctx, id); err != nil {
+		return false, err
+	}
+	m.mu.Lock()
+	stale := m.clearBridgeResidentIfUnloadedLocked(gen, eng, id)
+	unloadH.finishLocked(true)
+	m.mu.Unlock()
+	return stale, nil
 }
 
 // UnloadModel releases a loaded model profile back to Ready state.
@@ -1446,6 +1534,7 @@ func (m *EdgeModel) UnloadModelContext(ctx context.Context, id ModelID) error {
 		eng     Engine
 		loader  ModelLifecycleEngine
 		unloadH *unloadHandle
+		waitB   *unloadBarrier
 	)
 	gen := m.bridgeGen
 	if m.bridgeReachable && m.bridge != nil {
@@ -1453,35 +1542,21 @@ func (m *EdgeModel) UnloadModelContext(ctx context.Context, id ModelID) error {
 			eng = m.bridge
 			loader = l
 			if ctx.Err() == nil {
-				unloadH = m.beginUnloadLocked(eng, id)
+				if b := m.activeUnloadBarrierLocked(eng, id); b != nil {
+					waitB = b
+				} else {
+					unloadH = m.beginUnloadLocked(eng, id)
+				}
 			}
 		}
 	}
 	m.mu.Unlock()
 
-	if loader != nil {
-		if err := ctx.Err(); err != nil {
-			unloadH.finish()
-			return err
-		}
-		defer unloadH.finish()
-		m.mu.RLock()
-		stillCurrent := m.bridgeGen == gen && sameBridgeEngine(m.bridge, eng)
-		m.mu.RUnlock()
-		if !stillCurrent {
-			return nil
-		}
-		if err := loader.UnloadModel(ctx, id); err != nil {
-			return err
-		}
-		m.mu.Lock()
-		if m.bridgeGen == gen && sameBridgeEngine(m.bridge, eng) {
-			delete(m.bridgeResident, string(id))
-		}
-		unloadH.finishLocked()
-		m.mu.Unlock()
+	if loader == nil {
+		return nil
 	}
-	return nil
+	_, err := m.evictModelForGen(ctx, eng, loader, gen, id, unloadH, waitB)
+	return err
 }
 
 // UnloadAll releases every loaded or paused model in the catalog back to Ready state.
@@ -1506,7 +1581,8 @@ func (m *EdgeModel) UnloadAllContext(ctx context.Context) error {
 		m.unloadGen[id]++
 		wasActive := m.models[i].State == ModelStateLoaded || m.models[i].State == ModelStatePaused
 		_, bridgeRes := m.bridgeResident[string(id)]
-		if wasActive || bridgeRes {
+		activeUnload := m.bridgeReachable && m.bridge != nil && m.activeUnloadBarrierLocked(m.bridge, id) != nil
+		if (wasActive && m.isBridgeBackedModelLocked(m.models[i])) || bridgeRes || activeUnload {
 			toEvict = append(toEvict, id)
 		}
 		if wasActive {
@@ -1532,33 +1608,15 @@ func (m *EdgeModel) UnloadAllContext(ctx context.Context) error {
 	}
 	var errs []error
 	for _, id := range toEvict {
-		if err := ctx.Err(); err != nil {
+		stale, err := m.evictModelForGen(ctx, eng, loader, gen, id, nil, nil)
+		if err != nil {
 			errs = append(errs, err)
-			break
-		}
-		m.mu.Lock()
-		if m.bridgeGen != gen || !sameBridgeEngine(m.bridge, eng) {
-			m.mu.Unlock()
-			break
-		}
-		unloadH := m.beginUnloadLocked(eng, id)
-		m.mu.Unlock()
-
-		evictErr := func() error {
-			defer unloadH.finish()
-			if err := loader.UnloadModel(ctx, id); err != nil {
-				return err
+			if ctx.Err() != nil {
+				break
 			}
-			m.mu.Lock()
-			if m.bridgeGen == gen && sameBridgeEngine(m.bridge, eng) {
-				delete(m.bridgeResident, string(id))
-			}
-			unloadH.finishLocked()
-			m.mu.Unlock()
-			return nil
-		}()
-		if evictErr != nil {
-			errs = append(errs, evictErr)
+		}
+		if stale {
+			break
 		}
 	}
 	return errors.Join(errs...)

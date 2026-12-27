@@ -2662,3 +2662,327 @@ func TestABAUnloadModelAndUnloadAllNeverEvictOrRaceReattachedGen3(t *testing.T) 
 		}
 	})
 }
+
+func TestLoadRollbackAndConcurrentUnloadsNeverInvokeDuplicateUnloadModel(t *testing.T) {
+	t.Parallel()
+
+	t.Run("SameGenLoadRollbackRespectsActiveUnloadBarrier", func(t *testing.T) {
+		t.Parallel()
+		load1Entered := make(chan struct{})
+		releaseLoad1 := make(chan struct{})
+		unloadEntered := make(chan struct{})
+		releaseUnload := make(chan struct{})
+
+		var (
+			loadSeq              atomic.Int64
+			activeUnloads        atomic.Int64
+			maxConcurrentUnloads atomic.Int64
+			totalUnloadCalls     atomic.Int64
+			unloadFinished       atomic.Bool
+			load2AfterUnload     atomic.Bool
+		)
+
+		bridge := newLifecycleTestBridge(1000, []edgemodel.BridgeModelInfo{
+			{ID: string(edgemodel.ModelTinyText05B), MemoryMB: 600, Status: edgemodel.ModelStateReady},
+		})
+		bridge.kind = edgemodel.BackendAppleFM
+		bridge.loadFn = func(ctx context.Context, _ edgemodel.ModelID) error {
+			n := loadSeq.Add(1)
+			if n == 1 {
+				close(load1Entered)
+				select {
+				case <-releaseLoad1:
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			load2AfterUnload.Store(unloadFinished.Load())
+			return nil
+		}
+		bridge.unloadFn = func(ctx context.Context, _ edgemodel.ModelID) error {
+			totalUnloadCalls.Add(1)
+			cur := activeUnloads.Add(1)
+			for {
+				prev := maxConcurrentUnloads.Load()
+				if cur <= prev || maxConcurrentUnloads.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			defer activeUnloads.Add(-1)
+
+			if totalUnloadCalls.Load() == 1 {
+				close(unloadEntered)
+				select {
+				case <-releaseUnload:
+					unloadFinished.Store(true)
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			return nil
+		}
+
+		em := edgemodel.New(config.EdgeAIPreferences{
+			Enabled:           true,
+			Backend:           "auto",
+			MaxMemoryMB:       1000,
+			MinBatteryPercent: 20,
+			ThermalGuard:      "balanced",
+		})
+		em.SetTelemetryProvider(&dynamicTelemetry{tel: edgemodel.DeviceTelemetry{
+			BatteryPercent:    95,
+			AvailableMemoryMB: 4096,
+			Thermal:           edgemodel.ThermalNominal,
+		}})
+		em.SetBridgeEngine(bridge)
+		_ = em.ProbeBridge(context.Background())
+
+		// 1. Start blocked gen-A LoadModelContext(ModelTinyText05B).
+		load1ErrCh := make(chan error, 1)
+		go func() {
+			load1ErrCh <- em.LoadModelContext(context.Background(), edgemodel.ModelTinyText05B)
+		}()
+		<-load1Entered
+
+		// 2. Concurrently start UnloadModelContext(ModelTinyText05B) in the same generation
+		// and hold it inside bridge.UnloadModel.
+		unloadErrCh := make(chan error, 1)
+		go func() {
+			unloadErrCh <- em.UnloadModelContext(context.Background(), edgemodel.ModelTinyText05B)
+		}()
+		<-unloadEntered
+
+		// 3. Unblock load1: rollback must observe the active unload barrier, release its
+		// lease cleanly, and NEVER invoke a duplicate concurrent UnloadModel.
+		close(releaseLoad1)
+		if err := <-load1ErrCh; !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected load1 superseded with context.Canceled, got %v", err)
+		}
+		if got := maxConcurrentUnloads.Load(); got != 1 {
+			t.Fatalf("expected maxConcurrentUnloads == 1, got %d", got)
+		}
+		if got := totalUnloadCalls.Load(); got != 1 {
+			t.Fatalf("rollback must not invoke a duplicate UnloadModel, totalUnloadCalls=%d", got)
+		}
+		if got := em.ReservedMemoryBytes(); got != 0 {
+			t.Fatalf("expected rollback lease released cleanly (ReservedMemoryBytes == 0), got %d", got)
+		}
+
+		// 4. Subsequent LoadModelContext must still wait on the existing UnloadModelContext barrier.
+		load2ErrCh := make(chan error, 1)
+		go func() {
+			load2ErrCh <- em.LoadModelContext(context.Background(), edgemodel.ModelTinyText05B)
+		}()
+		time.Sleep(25 * time.Millisecond)
+		if loadSeq.Load() != 1 {
+			t.Fatalf("subsequent LoadModelContext entered LoadModel before active UnloadModel finished (loadSeq=%d)", loadSeq.Load())
+		}
+
+		// 5. Release the existing UnloadModel: subsequent LoadModelContext runs strictly after it.
+		close(releaseUnload)
+		if err := <-unloadErrCh; err != nil {
+			t.Fatalf("UnloadModelContext: %v", err)
+		}
+		if err := <-load2ErrCh; err != nil {
+			t.Fatalf("subsequent LoadModelContext: %v", err)
+		}
+		if !load2AfterUnload.Load() {
+			t.Fatal("strict happens-before violated: load2 ran before active UnloadModel completed")
+		}
+		if got := maxConcurrentUnloads.Load(); got != 1 || totalUnloadCalls.Load() != 1 {
+			t.Fatalf("unexpected unload counts: maxConcurrent=%d total=%d", maxConcurrentUnloads.Load(), totalUnloadCalls.Load())
+		}
+		if got := em.ResidentMemoryBytes(); got != 600*mb {
+			t.Fatalf("expected ResidentMemoryBytes() == 600 MB after load2, got %d", got)
+		}
+		if got := em.ReservedMemoryBytes(); got != 0 {
+			t.Fatalf("expected ReservedMemoryBytes() == 0, got %d", got)
+		}
+	})
+
+	t.Run("ConcurrentUnloadModelAndUnloadAllSerializeWithoutDuplicateCalls", func(t *testing.T) {
+		t.Parallel()
+
+		// Subcase A: First unload succeeds -> concurrent UnloadModelContext & UnloadAllContext
+		// wait on the active barrier and complete without firing duplicate UnloadModel calls.
+		unloadEntered := make(chan struct{})
+		releaseUnload := make(chan struct{})
+		var (
+			activeUnloads        atomic.Int64
+			maxConcurrentUnloads atomic.Int64
+			totalUnloadCalls     atomic.Int64
+		)
+
+		bridge := newLifecycleTestBridge(1000, []edgemodel.BridgeModelInfo{
+			{ID: string(edgemodel.ModelTinyText05B), MemoryMB: 600, Status: edgemodel.ModelStateReady},
+		})
+		bridge.kind = edgemodel.BackendAppleFM
+		bridge.unloadFn = func(ctx context.Context, _ edgemodel.ModelID) error {
+			totalUnloadCalls.Add(1)
+			cur := activeUnloads.Add(1)
+			for {
+				prev := maxConcurrentUnloads.Load()
+				if cur <= prev || maxConcurrentUnloads.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			defer activeUnloads.Add(-1)
+
+			if totalUnloadCalls.Load() == 1 {
+				close(unloadEntered)
+				select {
+				case <-releaseUnload:
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			return nil
+		}
+
+		em := edgemodel.New(config.EdgeAIPreferences{
+			Enabled:           true,
+			Backend:           "auto",
+			MaxMemoryMB:       1000,
+			MinBatteryPercent: 20,
+			ThermalGuard:      "balanced",
+		})
+		em.SetTelemetryProvider(&dynamicTelemetry{tel: edgemodel.DeviceTelemetry{
+			BatteryPercent:    95,
+			AvailableMemoryMB: 4096,
+			Thermal:           edgemodel.ThermalNominal,
+		}})
+		em.SetBridgeEngine(bridge)
+		_ = em.ProbeBridge(context.Background())
+
+		if err := em.LoadModel(edgemodel.ModelTinyText05B); err != nil {
+			t.Fatalf("LoadModel: %v", err)
+		}
+
+		u1ErrCh := make(chan error, 1)
+		go func() {
+			u1ErrCh <- em.UnloadModelContext(context.Background(), edgemodel.ModelTinyText05B)
+		}()
+		<-unloadEntered
+
+		// Waiter with tight timeout cancels cleanly while barrier is active.
+		shortCtx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+		if err := em.UnloadModelContext(shortCtx, edgemodel.ModelTinyText05B); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected DeadlineExceeded for cancelled concurrent UnloadModelContext, got %v", err)
+		}
+
+		// Launch concurrent second UnloadModelContext and UnloadAllContext.
+		u2ErrCh := make(chan error, 1)
+		uAllErrCh := make(chan error, 1)
+		go func() {
+			u2ErrCh <- em.UnloadModelContext(context.Background(), edgemodel.ModelTinyText05B)
+		}()
+		go func() {
+			uAllErrCh <- em.UnloadAllContext(context.Background())
+		}()
+
+		time.Sleep(20 * time.Millisecond)
+		if got := maxConcurrentUnloads.Load(); got != 1 {
+			t.Fatalf("concurrent UnloadModel calls detected: maxConcurrent=%d", got)
+		}
+		select {
+		case err := <-u2ErrCh:
+			t.Fatalf("u2 UnloadModelContext returned before active unload completed (err=%v)", err)
+		case err := <-uAllErrCh:
+			t.Fatalf("uAll UnloadAllContext returned before active unload completed (err=%v)", err)
+		default:
+		}
+
+		close(releaseUnload)
+		if err := <-u1ErrCh; err != nil {
+			t.Fatalf("u1 UnloadModelContext: %v", err)
+		}
+		if err := <-u2ErrCh; err != nil {
+			t.Fatalf("u2 UnloadModelContext: %v", err)
+		}
+		if err := <-uAllErrCh; err != nil {
+			t.Fatalf("uAll UnloadAllContext: %v", err)
+		}
+		if got := maxConcurrentUnloads.Load(); got != 1 || totalUnloadCalls.Load() != 1 {
+			t.Fatalf("expected single serialized unload, maxConcurrent=%d total=%d", maxConcurrentUnloads.Load(), totalUnloadCalls.Load())
+		}
+
+		// Subcase B: First unload fails -> waiting second unload retries strictly sequentially
+		// after the first finishes (maxConcurrentUnloads still == 1, total calls == 2).
+		failEntered := make(chan struct{})
+		releaseFail := make(chan struct{})
+		var (
+			failActive atomic.Int64
+			failMax    atomic.Int64
+			failTotal  atomic.Int64
+		)
+		bridge2 := newLifecycleTestBridge(1000, []edgemodel.BridgeModelInfo{
+			{ID: string(edgemodel.ModelTinyText05B), MemoryMB: 600, Status: edgemodel.ModelStateReady},
+		})
+		bridge2.unloadFn = func(_ context.Context, _ edgemodel.ModelID) error {
+			n := failTotal.Add(1)
+			cur := failActive.Add(1)
+			for {
+				prev := failMax.Load()
+				if cur <= prev || failMax.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			defer failActive.Add(-1)
+
+			if n == 1 {
+				close(failEntered)
+				<-releaseFail
+				return errors.New("transient unload error")
+			}
+			return nil
+		}
+
+		em2 := edgemodel.New(config.EdgeAIPreferences{
+			Enabled:           true,
+			Backend:           "auto",
+			MaxMemoryMB:       1000,
+			MinBatteryPercent: 20,
+			ThermalGuard:      "balanced",
+		})
+		em2.SetTelemetryProvider(&dynamicTelemetry{tel: edgemodel.DeviceTelemetry{
+			BatteryPercent:    95,
+			AvailableMemoryMB: 4096,
+			Thermal:           edgemodel.ThermalNominal,
+		}})
+		em2.SetBridgeEngine(bridge2)
+		_ = em2.ProbeBridge(context.Background())
+		if err := em2.LoadModel(edgemodel.ModelTinyText05B); err != nil {
+			t.Fatalf("em2 LoadModel: %v", err)
+		}
+
+		firstErrCh := make(chan error, 1)
+		go func() {
+			firstErrCh <- em2.UnloadModelContext(context.Background(), edgemodel.ModelTinyText05B)
+		}()
+		<-failEntered
+
+		secondErrCh := make(chan error, 1)
+		go func() {
+			secondErrCh <- em2.UnloadModelContext(context.Background(), edgemodel.ModelTinyText05B)
+		}()
+		time.Sleep(20 * time.Millisecond)
+		if failMax.Load() != 1 || failTotal.Load() != 1 {
+			t.Fatalf("second unload ran concurrently with failing first unload: max=%d total=%d", failMax.Load(), failTotal.Load())
+		}
+
+		close(releaseFail)
+		if err := <-firstErrCh; err == nil {
+			t.Fatal("expected first unload to return transient error")
+		}
+		if err := <-secondErrCh; err != nil {
+			t.Fatalf("expected second unload retry to succeed sequentially, got %v", err)
+		}
+		if failMax.Load() != 1 || failTotal.Load() != 2 {
+			t.Fatalf("expected sequential retry (max=1, total=2), got max=%d total=%d", failMax.Load(), failTotal.Load())
+		}
+	})
+}
