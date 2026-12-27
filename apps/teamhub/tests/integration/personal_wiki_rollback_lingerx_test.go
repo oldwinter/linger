@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -542,6 +543,94 @@ func TestPersonalWikiVersionRollbackIntegration(t *testing.T) {
 		}
 		if got := countRows(t, env, `SELECT count(*) FROM document_versions WHERE document_id=$1`, prunedDocID); got != 2 {
 			t.Fatalf("pruned object rollback mutated version count=%d want 2", got)
+		}
+	})
+
+	// 8. Rolling-upgrade dual-read: persisted legacy NUL-joined request_hash replays cleanly while mutated payloads return 409.
+	t.Run("replays persisted legacy NUL-joined request_hash row cleanly and rejects mutated payloads with 409", func(t *testing.T) {
+		legacyDocID := "doc_wiki_rb_legacy_" + suffix
+		legacyVersions, _ := seedWikiPageWithVersions(legacyDocID, "architecture/legacy.md", []string{
+			"# Legacy Rollback v1\n\nBaseline content.\n",
+			"# Legacy Rollback v2\n\nUpdated content.\n",
+		})
+		legacyV1, legacyV2 := legacyVersions[0], legacyVersions[1]
+		idemKey := "rb-legacy-hash-" + suffix
+
+		status, body := postRollback(alice, acmeTenant, legacyDocID, legacyV1, legacyV2, idemKey)
+		if status != http.StatusCreated {
+			t.Fatalf("initial rollback status=%d want 201 body=%s", status, body)
+		}
+		var first wikiRollbackHTTPResponse
+		decode(t, body, &first)
+
+		legacyDigest := sha256.Sum256([]byte(strings.Join([]string{
+			acmeTenant,
+			legacyDocID,
+			legacyV1,
+			legacyV2,
+		}, "\x00")))
+
+		var storedScope string
+		var storedHash []byte
+		if err := env.pool.QueryRow(ctx, `SELECT scope, request_hash
+			FROM command_replays
+			WHERE operation='document.wiki.version.rollback' AND key=$1`,
+			idemKey).Scan(&storedScope, &storedHash); err != nil {
+			t.Fatalf("query persisted command_replays row: %v", err)
+		}
+		if bytes.Equal(storedHash, legacyDigest[:]) {
+			t.Fatalf("new command_replays write unexpectedly stored legacy NUL-joined hash instead of canonical length-prefixed hash")
+		}
+
+		tag, err := env.pool.Exec(ctx, `UPDATE command_replays
+			SET request_hash=$1
+			WHERE scope=$2 AND operation='document.wiki.version.rollback' AND key=$3`,
+			legacyDigest[:], storedScope, idemKey)
+		if err != nil {
+			t.Fatalf("rewrite command_replays row to legacy request_hash: %v", err)
+		}
+		if tag.RowsAffected() != 1 {
+			t.Fatalf("rewrote %d command_replays rows, want 1", tag.RowsAffected())
+		}
+
+		// Identical validated retry must replay the committed receipt without appending a duplicate version.
+		replayStatus, replayBody := postRollback(alice, acmeTenant, legacyDocID, legacyV1, legacyV2, idemKey)
+		if replayStatus != http.StatusCreated {
+			t.Fatalf("legacy-hash replay status=%d want 201 body=%s", replayStatus, replayBody)
+		}
+		var replayed wikiRollbackHTTPResponse
+		decode(t, replayBody, &replayed)
+		if replayed.Version.ID != first.Version.ID || replayed.WikiRevisionID != first.WikiRevisionID ||
+			replayed.RestoredFromVersionID != legacyV1 || replayed.Status != "restored" {
+			t.Fatalf("legacy-hash replay mismatch got=%+v want=%+v", replayed, first)
+		}
+		if got := countRows(t, env, `SELECT count(*) FROM document_versions WHERE document_id=$1`, legacyDocID); got != 3 {
+			t.Fatalf("version count after legacy-hash replay=%d want 3", got)
+		}
+
+		// Same Idempotency-Key with different target_version_id must still fail with 409 IDEMPOTENCY_KEY_REUSED.
+		diffTargetStatus, diffTargetBody := postRollback(alice, acmeTenant, legacyDocID, legacyV2, legacyV2, idemKey)
+		if diffTargetStatus != http.StatusConflict {
+			t.Fatalf("legacy-hash different target status=%d want 409 body=%s", diffTargetStatus, diffTargetBody)
+		}
+		var errResp wikiRollbackErrorResponse
+		decode(t, diffTargetBody, &errResp)
+		if errResp.Error.Code != "IDEMPOTENCY_KEY_REUSED" {
+			t.Fatalf("legacy-hash different target error code=%q want IDEMPOTENCY_KEY_REUSED", errResp.Error.Code)
+		}
+
+		// Same Idempotency-Key with different expected_current_version_id must still fail with 409 IDEMPOTENCY_KEY_REUSED.
+		diffExpectedStatus, diffExpectedBody := postRollback(alice, acmeTenant, legacyDocID, legacyV1, legacyV1, idemKey)
+		if diffExpectedStatus != http.StatusConflict {
+			t.Fatalf("legacy-hash different expected version status=%d want 409 body=%s", diffExpectedStatus, diffExpectedBody)
+		}
+		errResp = wikiRollbackErrorResponse{}
+		decode(t, diffExpectedBody, &errResp)
+		if errResp.Error.Code != "IDEMPOTENCY_KEY_REUSED" {
+			t.Fatalf("legacy-hash different expected version error code=%q want IDEMPOTENCY_KEY_REUSED", errResp.Error.Code)
+		}
+		if got := countRows(t, env, `SELECT count(*) FROM document_versions WHERE document_id=$1`, legacyDocID); got != 3 {
+			t.Fatalf("version count after legacy-hash conflict checks=%d want 3", got)
 		}
 	})
 }

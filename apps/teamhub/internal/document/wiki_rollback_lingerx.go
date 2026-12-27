@@ -191,6 +191,34 @@ func writeWikiRollbackHashField(w io.Writer, value string) {
 	_, _ = io.WriteString(w, value)
 }
 
+func legacyWikiRollbackRequestHash(input RollbackWikiDocumentVersionInput) [sha256.Size]byte {
+	parts := []string{
+		input.TenantID,
+		input.DocumentID,
+		input.TargetVersionID,
+		input.ExpectedCurrentVersionID,
+	}
+	return sha256.Sum256([]byte(strings.Join(parts, "\x00")))
+}
+
+func wikiRollbackRequestHashMatches(
+	storedHash []byte,
+	input RollbackWikiDocumentVersionInput,
+	canonicalHash [sha256.Size]byte,
+) bool {
+	if bytes.Equal(storedHash, canonicalHash[:]) {
+		return true
+	}
+	// Accept the legacy NUL-joined digest only for validated NUL-free inputs so
+	// rolling-upgrade retries replay cleanly without reintroducing delimiter
+	// collisions.
+	if validateRollbackWikiInput(input) != nil {
+		return false
+	}
+	legacyHash := legacyWikiRollbackRequestHash(input)
+	return bytes.Equal(storedHash, legacyHash[:])
+}
+
 type lockedWikiForRollback struct {
 	ID                  string
 	CurrentRevisionID   string
@@ -223,7 +251,7 @@ func (s *Service) rollbackWikiDocumentVersionOnce(
 	if err := idempotency.Lock(ctx, tx, idemKey); err != nil {
 		return RollbackWikiDocumentVersionResult{}, err
 	}
-	if replay, found, replayErr := lookupWikiRollbackReplayTx(ctx, tx, input, requestHash); replayErr != nil || found {
+	if replay, found, replayErr := lookupWikiRollbackReplayTx(ctx, tx, idemKey, input, requestHash); replayErr != nil || found {
 		if replayErr != nil {
 			return RollbackWikiDocumentVersionResult{}, replayErr
 		}
@@ -497,14 +525,16 @@ func commitWikiRollbackAppendTx(
 func lookupWikiRollbackReplayTx(
 	ctx context.Context,
 	tx pgx.Tx,
+	idemKey idempotency.Key,
 	input RollbackWikiDocumentVersionInput,
 	requestHash [sha256.Size]byte,
 ) (RollbackWikiDocumentVersionResult, bool, error) {
-	record, found, err := lookupCommandRecord(
-		ctx, tx, input.AccountID, wikiRollbackOperation, input.IdempotencyKey, requestHash[:],
-	)
+	record, storedHash, found, err := idempotency.Stored(ctx, tx, idemKey)
 	if err != nil || !found {
 		return RollbackWikiDocumentVersionResult{}, false, err
+	}
+	if !wikiRollbackRequestHashMatches(storedHash, input, requestHash) {
+		return RollbackWikiDocumentVersionResult{}, false, ErrIdempotencyConflict
 	}
 	// Verify caller still has an active human actor in the tenant without
 	// re-requiring the document or wiki binding to remain active, so retries

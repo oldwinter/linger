@@ -294,6 +294,73 @@ func TestWikiRollbackRequestHashPreventsDelimiterCollisions(t *testing.T) {
 	}
 }
 
+func TestWikiRollbackRequestHashMatchesDualRead(t *testing.T) {
+	base := RollbackWikiDocumentVersionInput{
+		AccountID:                "acct_1",
+		TenantID:                 "tenant_1",
+		DocumentID:               "doc_1",
+		TargetVersionID:          "ver_1",
+		ExpectedCurrentVersionID: "ver_3",
+		IdempotencyKey:           "rollback-key-0004",
+	}
+	canonicalHash := wikiRollbackRequestHash(base)
+	legacyHash := legacyWikiRollbackRequestHash(base)
+	wantLegacy := sha256.Sum256([]byte("tenant_1\x00doc_1\x00ver_1\x00ver_3"))
+	if legacyHash != wantLegacy {
+		t.Fatalf("legacy hash = %x, want %x", legacyHash, wantLegacy)
+	}
+	if canonicalHash == legacyHash {
+		t.Fatalf("canonical length-prefixed hash unexpectedly matched legacy NUL-joined hash")
+	}
+
+	if !wikiRollbackRequestHashMatches(canonicalHash[:], base, canonicalHash) {
+		t.Fatalf("canonical stored hash should match identical input")
+	}
+	if !wikiRollbackRequestHashMatches(legacyHash[:], base, canonicalHash) {
+		t.Fatalf("legacy stored hash should match identical validated input")
+	}
+
+	mutations := []struct {
+		name   string
+		mutate func(*RollbackWikiDocumentVersionInput)
+	}{
+		{name: "different tenant", mutate: func(in *RollbackWikiDocumentVersionInput) { in.TenantID = "tenant_2" }},
+		{name: "different document", mutate: func(in *RollbackWikiDocumentVersionInput) { in.DocumentID = "doc_2" }},
+		{name: "different target version", mutate: func(in *RollbackWikiDocumentVersionInput) { in.TargetVersionID = "ver_2" }},
+		{name: "different expected version", mutate: func(in *RollbackWikiDocumentVersionInput) { in.ExpectedCurrentVersionID = "ver_4" }},
+	}
+	for _, tc := range mutations {
+		t.Run(tc.name, func(t *testing.T) {
+			mutated := base
+			tc.mutate(&mutated)
+			mutatedCanonical := wikiRollbackRequestHash(mutated)
+			if wikiRollbackRequestHashMatches(canonicalHash[:], mutated, mutatedCanonical) {
+				t.Fatalf("canonical stored hash matched mutated input (%s)", tc.name)
+			}
+			if wikiRollbackRequestHashMatches(legacyHash[:], mutated, mutatedCanonical) {
+				t.Fatalf("legacy stored hash matched mutated input (%s)", tc.name)
+			}
+		})
+	}
+
+	t.Run("legacy fallback refuses unvalidated NUL-bearing collision inputs", func(t *testing.T) {
+		left := base
+		left.TargetVersionID = "ver_1\x00ver_2"
+		left.ExpectedCurrentVersionID = "ver_3"
+		right := base
+		right.TargetVersionID = "ver_1"
+		right.ExpectedCurrentVersionID = "ver_2\x00ver_3"
+
+		storedLegacyCollision := legacyWikiRollbackRequestHash(left)
+		if wikiRollbackRequestHashMatches(storedLegacyCollision[:], right, wikiRollbackRequestHash(right)) {
+			t.Fatalf("legacy fallback matched unvalidated NUL-bearing colliding input")
+		}
+		if wikiRollbackRequestHashMatches(storedLegacyCollision[:], left, wikiRollbackRequestHash(left)) {
+			t.Fatalf("legacy fallback matched unvalidated NUL-bearing input")
+		}
+	})
+}
+
 func TestWikiVersionConflictErrorUnwrapsToErrVersionConflict(t *testing.T) {
 	err := &WikiVersionConflictError{
 		CurrentVersionID:     "ver_9",
