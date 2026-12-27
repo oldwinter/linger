@@ -2411,7 +2411,12 @@ type GetRoutineLatestOccurrenceStateRow struct {
 func (q *Queries) GetRoutineLatestOccurrenceState(ctx context.Context, arg GetRoutineLatestOccurrenceStateParams) (GetRoutineLatestOccurrenceStateRow, error) {
 	row := q.db.QueryRow(ctx, getRoutineLatestOccurrenceState, arg.RoomID, arg.RoutineID)
 	var i GetRoutineLatestOccurrenceStateRow
-	err := row.Scan(&i.LatestUndeliveredWakeAt, &i.LatestMessageCreatedAt, &i.LatestMessageTerminal, &i.HasPendingHumanDecision)
+	err := row.Scan(
+		&i.LatestUndeliveredWakeAt,
+		&i.LatestMessageCreatedAt,
+		&i.LatestMessageTerminal,
+		&i.HasPendingHumanDecision,
+	)
 	return i, err
 }
 
