@@ -938,7 +938,7 @@ func claudeSelfHealProfile(t *testing.T, mode, spawnDir, sessionRoot string, log
 	if sessionRoot != "" {
 		env[claudeSessionRoot] = sessionRoot
 	}
-	return Profile{Program: program, Env: env, Logger: logger}
+	return Profile{Program: program, Env: withFakeGoRace(env), Logger: logger}
 }
 
 func claudeReadSpawnArgvs(t *testing.T, spawnDir string) [][]string {

@@ -2,6 +2,8 @@ package selfupdate
 
 import (
 	"archive/tar"
+	"bufio"
+	"bytes"
 	"compress/gzip"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -168,6 +170,11 @@ func (b *boundedDecompressReader) Read(p []byte) (int, error) {
 }
 
 func extractArchiveEntryBounded(archive, targetEntry string, maxLen int64) ([]byte, error) {
+	return scanReleaseArchive(archive, targetEntry, maxLen, maxDecompressedArchiveBytes)
+}
+
+// An empty targetEntry verifies a dependency archive without extracting a file.
+func scanReleaseArchive(archive, targetEntry string, maxLen, budget int64) ([]byte, error) {
 	if maxLen < 0 {
 		return nil, fmt.Errorf("%w: negative size limit", errArchiveEntryInvalid)
 	}
@@ -176,31 +183,66 @@ func extractArchiveEntryBounded(archive, targetEntry string, maxLen int64) ([]by
 		return nil, err
 	}
 	defer func() { _ = file.Close() }()
-	compressed, err := gzip.NewReader(file)
+	source := bufio.NewReader(file)
+	compressed, err := gzip.NewReader(source)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = compressed.Close() }()
+	compressed.Multistream(false)
 	bounded := &boundedDecompressReader{
 		reader:    compressed,
-		remaining: maxDecompressedArchiveBytes,
+		remaining: budget,
 	}
 	reader := tar.NewReader(bounded)
+	var extracted []byte
+	nextHeader := budget
 	for entries := 0; ; entries++ {
 		if entries >= maxArchiveEntries {
 			return nil, fmt.Errorf("%w: app archive exceeds maximum entry count", errArchiveEntryInvalid)
 		}
 		header, err := reader.Next()
 		if errors.Is(err, io.EOF) {
-			return nil, fmt.Errorf("%w: app archive has no %s", errArchiveEntryNotFound, targetEntry)
+			// archive/tar also returns EOF for missing end blocks. Require both
+			// zero blocks, then drain through the gzip checksum before success.
+			if nextHeader-bounded.remaining != 1024 || entries == 0 {
+				return nil, fmt.Errorf("%w: incomplete tar archive", errArchiveEntryInvalid)
+			}
+			var padding, zeros [512]byte
+			for {
+				_, drainErr := io.ReadFull(bounded, padding[:])
+				if drainErr == io.EOF {
+					break
+				}
+				if drainErr != nil {
+					return nil, drainErr
+				}
+				if !bytes.Equal(padding[:], zeros[:]) {
+					return nil, fmt.Errorf("%w: trailing tar content", errArchiveEntryInvalid)
+				}
+			}
+			if closeErr := compressed.Close(); closeErr != nil {
+				return nil, closeErr
+			}
+			if _, err := source.Peek(1); err != io.EOF {
+				return nil, fmt.Errorf("%w: trailing gzip content", errArchiveEntryInvalid)
+			}
+			if targetEntry != "" && extracted == nil {
+				return nil, fmt.Errorf("%w: app archive has no %s", errArchiveEntryNotFound, targetEntry)
+			}
+			return extracted, nil
 		}
 		if err != nil {
 			return nil, err
 		}
+		nextHeader = bounded.remaining - (header.Size+511)/512*512
+		if targetEntry == "" {
+			continue
+		}
 		if strings.TrimPrefix(header.Name, "./") != targetEntry {
 			continue
 		}
-		if header.Typeflag != tar.TypeReg || header.Size < 0 || header.Size > maxLen {
+		if extracted != nil || header.Typeflag != tar.TypeReg || header.Size < 0 || header.Size > maxLen {
 			return nil, fmt.Errorf("%w: %s is not a regular file within the size limit", errArchiveEntryInvalid, targetEntry)
 		}
 		data, err := io.ReadAll(io.LimitReader(reader, maxLen+1))
@@ -210,7 +252,7 @@ func extractArchiveEntryBounded(archive, targetEntry string, maxLen int64) ([]by
 		if int64(len(data)) > maxLen {
 			return nil, fmt.Errorf("%w: %s exceeds size limit", errArchiveEntryInvalid, targetEntry)
 		}
-		return data, nil
+		extracted = data
 	}
 }
 

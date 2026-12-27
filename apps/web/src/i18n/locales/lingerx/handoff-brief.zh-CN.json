@@ -7,6 +7,7 @@
     "readOnly": "只读草稿",
     "chooseStart": "选择起始时间",
     "startHint": "未处理事项即使早于起始时间也会保留。",
+    "emptyPrompt": "选择起始时间后点击「生成交班单」，只读汇总你离开期间的完成事项、待拍板请求与失败运行。",
     "generate": "生成交班单",
     "building": "正在生成…",
     "generatedFrom": "活动起点：{time}",

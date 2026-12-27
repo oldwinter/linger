@@ -49,6 +49,9 @@ type Reviewer struct {
 	// ApprovedComputerApps seeds bundle IDs already granted for this Run.
 	// Runtime approvals in this Run are added live under mu.
 	ApprovedComputerApps map[string]bool
+	// BlockedComputerApps enforces host-local user-blocked app privacy rules
+	// unconditionally ahead of any per-app approval grant or TeamHub review.
+	BlockedComputerApps *CuaBlockedAppsStore
 	// Now is the clock of verdict reuse; nil means time.Now.
 	Now func() time.Time
 	// ScriptScope is the ScriptScope of the Run's Agent and Context; a Skill
@@ -145,22 +148,32 @@ func (r *Reviewer) Review(ctx context.Context, request Request) Verdict {
 			return Verdict{Decision: Allow}
 		}
 		if r.ResolveComputerTarget != nil {
-			perAppComputerGate = true
 			computerTarget = r.ResolveComputerTarget(ctx, request.Action.Tool, request.Action.Input)
+			perAppComputerGate = computerTarget == nil || !computerTarget.SkipPerAppGate
 			if computerTarget != nil && computerTarget.DenyReason != "" {
 				return Verdict{Decision: Deny, Code: computerTarget.DenyCode, Message: computerTarget.DenyReason}
 			}
-			if computerTarget != nil && strings.TrimSpace(computerTarget.BundleID) != "" {
-				if IsProtectedMacApp(computerTarget.BundleID) {
-					name := computerTarget.App
-					if name == "" {
-						name = computerTarget.BundleID
-					}
+			if computerTarget != nil && strings.TrimSpace(computerTarget.BundleID) != "" && IsProtectedMacApp(computerTarget.BundleID) {
+				name := computerTarget.App
+				if name == "" {
+					name = computerTarget.BundleID
+				}
+				return Verdict{
+					Decision: Deny,
+					Code:     CodeCuaAppBlockedByUser,
+					Message:  fmt.Sprintf("Access to %s (%s) is blocked by system privacy policy. Ask the user to perform this step directly.", name, computerTarget.BundleID),
+				}
+			}
+			if r.BlockedComputerApps != nil {
+				if blocked, label, failClosed, _ := r.BlockedComputerApps.MatchDesktop(computerTarget); blocked {
 					return Verdict{
 						Decision: Deny,
-						Message:  fmt.Sprintf("Access to %s (%s) is blocked by system privacy policy. Ask the user to perform this step directly.", name, computerTarget.BundleID),
+						Code:     CodeCuaAppBlockedByUser,
+						Message:  FormatCuaAppBlockedMessage(label, failClosed),
 					}
 				}
+			}
+			if computerTarget != nil && !computerTarget.SkipPerAppGate && strings.TrimSpace(computerTarget.BundleID) != "" {
 				if r.ComputerAppApproved(computerTarget.BundleID) {
 					if strings.HasSuffix(request.Action.Tool, "run_script") {
 						if request.Evidence == nil {
@@ -176,6 +189,12 @@ func (r *Reviewer) Review(ctx context.Context, request Request) Verdict {
 					}
 					return Verdict{Decision: Allow}
 				}
+			}
+		} else if r.BlockedComputerApps != nil && r.BlockedComputerApps.IsFailClosed() {
+			return Verdict{
+				Decision: Deny,
+				Code:     CodeCuaAppBlockedByUser,
+				Message:  FormatCuaAppBlockedMessage("", true),
 			}
 		}
 	}

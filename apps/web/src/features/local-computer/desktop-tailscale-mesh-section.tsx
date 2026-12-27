@@ -67,11 +67,15 @@ export function DesktopTailscaleMeshSection({
   const draftInitializedRef = useRef(false);
   const mountedRef = useRef(true);
   const copiedTimerRef = useRef<number | null>(null);
+  const runInFlightRef = useRef(false);
+  const retryingLoadRef = useRef(false);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      runInFlightRef.current = false;
+      retryingLoadRef.current = false;
       if (copiedTimerRef.current !== null) {
         window.clearTimeout(copiedTimerRef.current);
         copiedTimerRef.current = null;
@@ -162,6 +166,8 @@ export function DesktopTailscaleMeshSection({
   );
 
   async function handleRetryLoad(): Promise<void> {
+    if (retryingLoadRef.current) return;
+    retryingLoadRef.current = true;
     setRetryingLoad(true);
     try {
       const initial = await bridge.getState();
@@ -186,6 +192,7 @@ export function DesktopTailscaleMeshSection({
           : { kind: "default" },
       );
     } finally {
+      retryingLoadRef.current = false;
       if (mountedRef.current) setRetryingLoad(false);
     }
   }
@@ -230,6 +237,8 @@ export function DesktopTailscaleMeshSection({
   }
 
   async function run(command: DesktopTailscaleMeshCommand): Promise<boolean> {
+    if (runInFlightRef.current) return false;
+    runInFlightRef.current = true;
     setBusy(true);
     setErrorMessage(null);
     try {
@@ -253,6 +262,7 @@ export function DesktopTailscaleMeshSection({
       }
       return false;
     } finally {
+      runInFlightRef.current = false;
       if (mountedRef.current) setBusy(false);
     }
   }
@@ -274,6 +284,7 @@ export function DesktopTailscaleMeshSection({
   }
 
   async function handleSaveConfig(): Promise<void> {
+    if (runInFlightRef.current) return;
     const parsedPort = Number(draftPort.trim());
     if (
       !Number.isInteger(parsedPort) ||
@@ -294,6 +305,7 @@ export function DesktopTailscaleMeshSection({
   }
 
   async function handleJoinHub(): Promise<void> {
+    if (runInFlightRef.current) return;
     const trimmed = joinTarget.trim();
     if (!trimmed) {
       setErrorMessage(t(m.joinTargetRequired));
@@ -311,6 +323,7 @@ export function DesktopTailscaleMeshSection({
   }
 
   async function handleLeaveToLocal(): Promise<void> {
+    if (runInFlightRef.current) return;
     setLeaving(true);
     try {
       await run({ op: "hub.leaveToLocal" });

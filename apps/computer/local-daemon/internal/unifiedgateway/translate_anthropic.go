@@ -181,6 +181,8 @@ func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 		return
 	}
 	defer resp.Body.Close()
+	stopOMLXAbort := armOMLXStreamAbort(upCtx, s.httpClient, model, resp)
+	defer stopOMLXAbort()
 
 	idleReader := newIdleTimeoutReader(resp.Body, s.upstreamIdleTimeout, cancelUpstream)
 	defer idleReader.Stop()
@@ -243,12 +245,18 @@ func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 			s.recordRequestMetric(started, "messages", model.ID, boundary, http.StatusBadGateway, 0, 0, 0, int64(len(rawBody)), cw.written, "failed")
 			return
 		}
+		encoded, encErr := marshalJSONResponse(outObj)
+		if encErr != nil {
+			writeProtocolError(cw, protoAnthropic, http.StatusInternalServerError, "api_error", "encode_failed", "Failed to encode Anthropic message response.")
+			s.recordRequestMetric(started, "messages", model.ID, boundary, http.StatusInternalServerError, s.now().Sub(started).Milliseconds(), promptTok, compTok, int64(len(rawBody)), cw.written, "failed")
+			return
+		}
 		cw.Header().Set("Content-Type", "application/json")
 		cw.WriteHeader(http.StatusOK)
-		encErr := json.NewEncoder(cw).Encode(outObj)
+		_, writeErr := cw.Write(encoded)
 		status := http.StatusOK
 		state := "complete"
-		if encErr != nil || cw.writeErr != nil {
+		if writeErr != nil || cw.writeErr != nil {
 			if r.Context().Err() != nil {
 				status = 499
 				state = "cancelled"
@@ -323,12 +331,18 @@ func (s *Service) handleAnthropicCountTokens(w http.ResponseWriter, r *http.Requ
 	}
 	estimated := estimateAnthropicInputTokens(messages, req.Tools)
 	cw := newCountingResponseWriter(w, s.clientWriteTimeout, nil)
+	encoded, encErr := marshalJSONResponse(map[string]any{"input_tokens": estimated})
+	if encErr != nil {
+		writeProtocolError(cw, protoAnthropic, http.StatusInternalServerError, "api_error", "encode_failed", "Failed to encode token count response.")
+		s.recordRequestMetric(started, "count_tokens", metricTarget, boundary, http.StatusInternalServerError, s.now().Sub(started).Milliseconds(), 0, 0, int64(len(rawBody)), cw.written, "failed")
+		return
+	}
 	cw.Header().Set("Content-Type", "application/json")
 	cw.WriteHeader(http.StatusOK)
-	encErr := json.NewEncoder(cw).Encode(map[string]any{"input_tokens": estimated})
+	_, writeErr := cw.Write(encoded)
 	status := http.StatusOK
 	state := "complete"
-	if encErr != nil || cw.writeErr != nil {
+	if writeErr != nil || cw.writeErr != nil {
 		if r.Context().Err() != nil {
 			status = 499
 			state = "cancelled"

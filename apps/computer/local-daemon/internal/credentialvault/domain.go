@@ -194,11 +194,41 @@ func MatchExpectedPageURL(liveURL, expectedURL string) error {
 	if effectiveURLPort(liveScheme, liveParsed.Port()) != effectiveURLPort(expectedScheme, expectedParsed.Port()) {
 		return fmt.Errorf("%w: active page port does not match expected page URL", ErrDomainMismatch)
 	}
+	if err := validateSafeExpectedURLPath(liveParsed); err != nil {
+		return err
+	}
+	if err := validateSafeExpectedURLPath(expectedParsed); err != nil {
+		return err
+	}
 	expectedPath := normalizeExpectedURLPath(expectedParsed.Path)
 	if expectedPath != "" {
 		livePath := normalizeExpectedURLPath(liveParsed.Path)
 		if livePath != expectedPath {
 			return fmt.Errorf("%w: active page path does not match expected page URL", ErrDomainMismatch)
+		}
+	}
+	return nil
+}
+
+func validateSafeExpectedURLPath(u *url.URL) error {
+	escaped := u.EscapedPath()
+	lowerEscaped := strings.ToLower(escaped)
+	if strings.Contains(lowerEscaped, "%2f") || strings.Contains(lowerEscaped, "%5c") ||
+		strings.ContainsRune(escaped, '\\') || strings.ContainsRune(u.Path, '\\') {
+		return fmt.Errorf("%w: page URL path contains forbidden separator encoding", ErrDomainMismatch)
+	}
+	for _, seg := range strings.Split(escaped, "/") {
+		if seg == "." || seg == ".." {
+			return fmt.Errorf("%w: page URL path contains forbidden dot segment", ErrDomainMismatch)
+		}
+		unescaped, err := url.PathUnescape(seg)
+		if err != nil || unescaped == "." || unescaped == ".." || strings.ContainsAny(unescaped, `/\`) {
+			return fmt.Errorf("%w: page URL path contains forbidden encoded traversal segment", ErrDomainMismatch)
+		}
+	}
+	for _, seg := range strings.Split(u.Path, "/") {
+		if seg == "." || seg == ".." {
+			return fmt.Errorf("%w: page URL path contains forbidden dot segment", ErrDomainMismatch)
 		}
 	}
 	return nil

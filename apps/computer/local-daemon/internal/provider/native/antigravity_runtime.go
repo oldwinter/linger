@@ -278,7 +278,7 @@ func (r *antigravityRuntime) Start(ctx context.Context, prompt string, spec RunS
 	}
 	releaseAllTemp := chainAntigravityCleanup(launchEnv.cleanup, releaseTemp)
 	runCtx, cancel := pauseAwareBudgetContext(ctx, spec.Budget, 0, antigravityWaitingForHumanCheck(spec))
-	proc, err := startACP(profileInvocation(program, nil, r.profile.Env).WithSandbox(launchEnv.sandboxPolicy, r.profile.SandboxApplyOptions, r.profile.OnSandboxCleanup), spec.Dir, r.profile.Logger, nil, launchEnv.launchArgs...)
+	proc, err := startACP(antigravityInvocation(program, r.profile, launchEnv), spec.Dir, r.profile.Logger, nil, launchEnv.launchArgs...)
 	if err != nil {
 		cancel()
 		front.Close()

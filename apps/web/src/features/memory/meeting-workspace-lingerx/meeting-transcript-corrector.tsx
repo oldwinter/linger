@@ -31,8 +31,12 @@ import {
 import {
   buildSpeakerMap,
   canMergeAdjacentSegments,
+  coerceWorkspaceString,
+  filterWorkspaceObjects,
   formatOffsetTimestamp,
   MAX_TRANSCRIPT_SEGMENT_TEXT_LENGTH,
+  type MeetingOriginalTranscriptSegment,
+  type MeetingSpeakerBinding,
   type MeetingTranscriptSegment,
 } from "./meeting-workspace-contract";
 import {
@@ -90,6 +94,8 @@ export function MeetingTranscriptCorrector({
 
   const mountedRef = useRef(true);
   const scopeKeyRef = useRef(scopeKey);
+  const editInFlightTokenRef = useRef<number | null>(null);
+  const editLockSeqRef = useRef(0);
   const speakerTriggerRefs = useRef<Map<string, HTMLButtonElement | null>>(
     new Map(),
   );
@@ -112,16 +118,30 @@ export function MeetingTranscriptCorrector({
   useEffect(() => {
     mountedRef.current = true;
     scopeKeyRef.current = scopeKey;
+    editInFlightTokenRef.current = null;
     return () => {
       mountedRef.current = false;
+      editInFlightTokenRef.current = null;
     };
   }, [scopeKey]);
 
   const workspace = transcriptQuery.data;
-  const speakerMap = useMemo(
-    () => buildSpeakerMap(workspace?.speakers ?? []),
+  const segments = useMemo(
+    () => filterWorkspaceObjects<MeetingTranscriptSegment>(workspace?.segments),
+    [workspace?.segments],
+  );
+  const originalSegments = useMemo(
+    () =>
+      filterWorkspaceObjects<MeetingOriginalTranscriptSegment>(
+        workspace?.original_segments,
+      ),
+    [workspace?.original_segments],
+  );
+  const speakers = useMemo(
+    () => filterWorkspaceObjects<MeetingSpeakerBinding>(workspace?.speakers),
     [workspace?.speakers],
   );
+  const speakerMap = useMemo(() => buildSpeakerMap(speakers), [speakers]);
 
   // Degrade calmly when the backend does not expose Wave 1 transcript APIs yet.
   if (transcriptQuery.workspaceUnsupported) {
@@ -137,6 +157,9 @@ export function MeetingTranscriptCorrector({
     action: () => Promise<unknown>,
     onSuccess?: () => void,
   ): Promise<string | null> {
+    if (editInFlightTokenRef.current !== null) return null;
+    const token = ++editLockSeqRef.current;
+    editInFlightTokenRef.current = token;
     const boundScope = scopeKey;
     setErrorMessage(null);
     try {
@@ -158,6 +181,10 @@ export function MeetingTranscriptCorrector({
       const formatted = formatMeetingWorkspaceError(error, t);
       setErrorMessage(formatted);
       return formatted;
+    } finally {
+      if (editInFlightTokenRef.current === token) {
+        editInFlightTokenRef.current = null;
+      }
     }
   }
 
@@ -165,7 +192,7 @@ export function MeetingTranscriptCorrector({
     setSplittingSegmentId(null);
     setSpeakerPopoverSegmentId(null);
     setEditingSegmentId(segment.id);
-    setEditDraft(segment.text);
+    setEditDraft(coerceWorkspaceString(segment.text));
     setErrorMessage(null);
   }
 
@@ -173,7 +200,7 @@ export function MeetingTranscriptCorrector({
     setEditingSegmentId(null);
     setSpeakerPopoverSegmentId(null);
     setSplittingSegmentId(segment.id);
-    const trimmed = segment.text.trim();
+    const trimmed = coerceWorkspaceString(segment.text).trim();
     const midpoint = Math.max(1, Math.floor(trimmed.length / 2));
     const spaceAfter = trimmed.indexOf(" ", midpoint);
     const splitAt = spaceAfter > 0 ? spaceAfter : midpoint;
@@ -307,7 +334,7 @@ export function MeetingTranscriptCorrector({
             <p className="text-xs text-app-muted" role="status">
               {t(commonMessages.loading)}
             </p>
-          ) : !workspace || workspace.segments.length === 0 ? (
+          ) : !workspace || segments.length === 0 ? (
             <p className="text-xs text-app-muted">
               {t(m.transcriptEmptySegments)}
             </p>
@@ -320,8 +347,8 @@ export function MeetingTranscriptCorrector({
               }
             >
               <div className="space-y-2.5">
-                {workspace.segments.map((segment, index) => {
-                  const nextSegment = workspace.segments[index + 1];
+                {segments.map((segment, index) => {
+                  const nextSegment = segments[index + 1];
                   const mergeAllowed = canMergeAdjacentSegments(
                     segment,
                     nextSegment,
@@ -335,8 +362,20 @@ export function MeetingTranscriptCorrector({
                     binding?.fallback_label ||
                     segment.speaker_id ||
                     t(m.transcriptDefaultSpeaker);
-                  const startSec = segment.start_offset_ms / 1000;
-                  const endSec = segment.end_offset_ms / 1000;
+                  const startMs =
+                    typeof segment.start_offset_ms === "number" &&
+                    Number.isFinite(segment.start_offset_ms) &&
+                    segment.start_offset_ms >= 0
+                      ? segment.start_offset_ms
+                      : 0;
+                  const endMs =
+                    typeof segment.end_offset_ms === "number" &&
+                    Number.isFinite(segment.end_offset_ms) &&
+                    segment.end_offset_ms >= 0
+                      ? segment.end_offset_ms
+                      : startMs;
+                  const startSec = startMs / 1000;
+                  const endSec = endMs / 1000;
                   const isActiveSpoken =
                     spokenSeconds !== undefined &&
                     spokenSeconds >= startSec &&
@@ -664,7 +703,7 @@ export function MeetingTranscriptCorrector({
                             speakerTriggerRefs.current.get(segment.id) ?? null
                           }
                           segment={segment}
-                          speakers={workspace.speakers}
+                          speakers={speakers}
                           tenantId={tenantId}
                         />
                       ) : null}
@@ -681,32 +720,40 @@ export function MeetingTranscriptCorrector({
                   <h3 className="text-xs font-medium text-app-muted">
                     {t(m.transcriptOriginalColumnTitle)}
                   </h3>
-                  <div className="space-y-2">
-                    {workspace.original_segments.map((orig) => {
-                      const origSpeakerLabel = orig.speaker_id
-                        ? (speakerMap.get(orig.speaker_id)?.fallback_label ??
-                          orig.speaker_id)
-                        : undefined;
-                      return (
-                        <div
-                          className="rounded-md bg-app-surface px-2.5 py-2 text-xs leading-5 text-app-muted"
-                          key={orig.id}
-                        >
-                          <div className="mb-0.5 flex items-center gap-2 font-mono text-[11px] tabular-nums">
-                            <span>
-                              [{formatOffsetTimestamp(orig.start_offset_ms)}]
-                            </span>
-                            {origSpeakerLabel ? (
-                              <span className="font-sans font-medium">
-                                {origSpeakerLabel}
+                  {originalSegments.length === 0 ? (
+                    <p className="text-xs text-app-muted">
+                      {t(m.transcriptEmptySegments)}
+                    </p>
+                  ) : (
+                    <div className="space-y-2">
+                      {originalSegments.map((orig, index) => {
+                        const origSpeakerLabel = orig.speaker_id
+                          ? (speakerMap.get(orig.speaker_id)?.fallback_label ??
+                            orig.speaker_id)
+                          : undefined;
+                        return (
+                          <div
+                            className="rounded-md bg-app-surface px-2.5 py-2 text-xs leading-5 text-app-muted"
+                            key={orig.id || `orig-${index}`}
+                          >
+                            <div className="mb-0.5 flex items-center gap-2 font-mono text-[11px] tabular-nums">
+                              <span>
+                                [{formatOffsetTimestamp(orig.start_offset_ms)}]
                               </span>
-                            ) : null}
+                              {origSpeakerLabel ? (
+                                <span className="font-sans font-medium">
+                                  {origSpeakerLabel}
+                                </span>
+                              ) : null}
+                            </div>
+                            <p className="text-app-ink">
+                              {coerceWorkspaceString(orig.text)}
+                            </p>
                           </div>
-                          <p className="text-app-ink">{orig.text}</p>
-                        </div>
-                      );
-                    })}
-                  </div>
+                        );
+                      })}
+                    </div>
+                  )}
                 </aside>
               ) : null}
             </div>

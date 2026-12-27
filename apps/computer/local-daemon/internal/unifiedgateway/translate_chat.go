@@ -138,6 +138,8 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	defer resp.Body.Close()
+	stopOMLXAbort := armOMLXStreamAbort(upCtx, s.httpClient, model, resp)
+	defer stopOMLXAbort()
 
 	idleReader := newIdleTimeoutReader(resp.Body, s.upstreamIdleTimeout, cancelUpstream)
 	defer idleReader.Stop()

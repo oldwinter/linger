@@ -398,7 +398,9 @@ function Expand-LingerBootstrap([string]$Archive, [string]$Destination, [string[
             }
             $cliAsset = $name -cmatch '^cli/(linger-computer\.exe|teamhub|teamhub\.cmd|teamhub\.exe|teamhub\.js|teamhub-assets\.json|teamhub-commands\.json|teamhub-chunks/[A-Za-z0-9_-]+\.js)$'
             $toolAsset = $name.StartsWith('cli/computer-tools/') -and (Test-LingerToolPath $name)
-            if (($name -notin $required -and $name -notin $LingerManagedToolEntries -and -not $cliAsset -and -not $toolAsset) -or $found.ContainsKey($name) -or ($prefix -and -not $toolAsset) -or
+            # Only the daemon reads the self-update template. Never extract it here.
+            $installerTemplate = $name -ceq 'installer/linger-computer.ps1'
+            if ((-not $installerTemplate -and $name -notin $required -and $name -notin $LingerManagedToolEntries -and -not $cliAsset -and -not $toolAsset) -or $found.ContainsKey($name) -or ($prefix -and -not $toolAsset) -or
                 $header[156] -notin @(0, 48) -or $sizeText -notmatch '^[0-7]+$' -or
                 $checksumText -notmatch '^[0-7]+$' -or [Convert]::ToInt64($checksumText, 8) -ne $headerChecksum) {
                 throw 'Release archive contains an invalid or unexpected entry.'

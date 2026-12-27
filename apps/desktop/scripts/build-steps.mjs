@@ -149,6 +149,12 @@ export function desktopEsbuildConfigs({
       outfile: "dist/preload/watch-pip-lingerx.cjs",
       format: "cjs",
     },
+    {
+      ...common,
+      entryPoints: ["src/preload/global-dictation-capsule-lingerx.ts"],
+      outfile: "dist/preload/global-dictation-capsule-lingerx.cjs",
+      format: "cjs",
+    },
   ];
 }
 

@@ -1,4 +1,8 @@
 import {
+  clearArtifactLastViewedHistory,
+  hasArtifactLastViewedHistory,
+} from "@/features/artifacts/artifact-last-viewed";
+import {
   clearBatchRows,
   hasBatchRows,
 } from "@/features/agents/batch-rows/batch-storage";
@@ -331,5 +335,11 @@ export const browserPreferences: readonly BrowserPreference[] = [
     hasAnything: hasRememberedAgentModelReasoningEfforts,
     label: "Remembered thinking depth per Agent and model",
     module: "features/rooms/members/model-reasoning-effort-memory.ts",
+  },
+  {
+    clear: clearArtifactLastViewedHistory,
+    hasAnything: hasArtifactLastViewedHistory,
+    label: "Last-viewed artifact versions",
+    module: "features/artifacts/artifact-last-viewed.ts",
   },
 ];

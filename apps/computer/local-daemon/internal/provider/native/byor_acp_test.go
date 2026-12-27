@@ -93,10 +93,10 @@ func runBYORFake(mode string) int {
 		}
 		pidFile := os.Getenv("BYOR_FAKE_GRANDCHILD_PID_FILE")
 		child := exec.Command(exe)
-		child.Env = byorReplaceEnv(os.Environ(), map[string]string{
+		child.Env = withFakeGoRaceSlice(byorReplaceEnv(os.Environ(), map[string]string{
 			byorFakeEnv:                     "grandchild",
 			"BYOR_FAKE_GRANDCHILD_PID_FILE": pidFile,
-		})
+		}))
 		child.Stdout = os.Stdout
 		child.Stderr = os.Stderr
 		if err := child.Start(); err != nil {
@@ -1106,7 +1106,7 @@ func byorHelperInvocation(t *testing.T, extraEnv map[string]string) Invocation {
 	for k, v := range extraEnv {
 		env[k] = v
 	}
-	return NewInvocation(exe, []string{"-test.run=^TestBYORACPHelperProcess$", "--"}).WithEnvironment(env)
+	return NewInvocation(exe, []string{"-test.run=^TestBYORACPHelperProcess$", "--"}).WithEnvironment(withFakeGoRace(env))
 }
 
 func TestBYORLaunchArgsAndVersionPolicy(t *testing.T) {
@@ -1286,7 +1286,7 @@ func byorFakeRuntime(t *testing.T, kind, mode string, extraEnv map[string]string
 	}
 	rt, err := Open(kind, Profile{
 		Program:           exe,
-		Env:               env,
+		Env:               withFakeGoRace(env),
 		RetainProcessTemp: retainTemp,
 	})
 	if err != nil {
@@ -1460,11 +1460,11 @@ func TestBYORACPStopWaitsForConnClosed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("resolve test executable: %v", err)
 	}
-	inv := NewInvocation(exe, nil).WithEnvironment(map[string]string{
+	inv := NewInvocation(exe, nil).WithEnvironment(withFakeGoRace(map[string]string{
 		byorFakeEnv:                "stream-flood",
 		"BYOR_FAKE_TRAILING_BURST": "1",
 		"HOME":                     t.TempDir(),
-	})
+	}))
 	byor, _ := LookupBYORSpec("opencode")
 	var handled atomic.Int64
 	proc, err := startBYORACPProcess(inv, byor, t.TempDir(), func(_ *acpConn, frame acpFrame) {
