@@ -1157,10 +1157,10 @@ func TestWarmupPiPrefixWithResult(t *testing.T) {
 				clampProfile := Profile{
 					Program:             program,
 					ManagedMCPExtension: extPath,
-					Env: map[string]string{
+					Env: withFakeGoRace(map[string]string{
 						piFakeEnv:       tc.mode,
 						piFakeRecordEnv: recPath,
-					},
+					}),
 				}
 				gotTokens, gotErr := WarmupPiPrefixWithResult(
 					t.Context(),

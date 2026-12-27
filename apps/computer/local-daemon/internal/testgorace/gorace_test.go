@@ -1,6 +1,7 @@
 package testgorace
 
 import (
+	"runtime"
 	"slices"
 	"testing"
 )
@@ -21,7 +22,16 @@ func TestEnvValue(t *testing.T) {
 		{name: "preserves_comma_delimited_atexit", base: "history_size=2,atexit_sleep_ms=100", want: "history_size=2,atexit_sleep_ms=100"},
 		{name: "preserves_colon_delimited_atexit", base: "history_size=2:atexit_sleep_ms=100", want: "history_size=2:atexit_sleep_ms=100"},
 		{name: "does_not_match_substring_in_log_path", base: "log_path=/tmp/atexit_sleep_ms=1/race.log", want: "log_path=/tmp/atexit_sleep_ms=1/race.log atexit_sleep_ms=0"},
+		{name: "does_not_match_inside_double_quoted_log_path_space", base: `log_path="/tmp/race atexit_sleep_ms=1.log"`, want: `log_path="/tmp/race atexit_sleep_ms=1.log" atexit_sleep_ms=0`},
+		{name: "does_not_match_inside_double_quoted_log_path_comma", base: `log_path="/tmp/race,atexit_sleep_ms=1.log"`, want: `log_path="/tmp/race,atexit_sleep_ms=1.log" atexit_sleep_ms=0`},
+		{name: "does_not_match_inside_single_quoted_log_path_colon", base: `log_path='/tmp/race:atexit_sleep_ms=1.log'`, want: `log_path='/tmp/race:atexit_sleep_ms=1.log' atexit_sleep_ms=0`},
+		{name: "does_not_match_mixed_quotes_in_log_path", base: `log_path="/tmp/a'b atexit_sleep_ms=1.log"`, want: `log_path="/tmp/a'b atexit_sleep_ms=1.log" atexit_sleep_ms=0`},
+		{name: "quoted_log_path_followed_by_real_atexit_override", base: `log_path="/tmp/race atexit_sleep_ms=1.log" atexit_sleep_ms=250`, want: `log_path="/tmp/race atexit_sleep_ms=1.log" atexit_sleep_ms=250`},
+		{name: "quoted_log_path_comma_followed_by_real_atexit_override", base: `log_path="/tmp/race,atexit_sleep_ms=1.log",atexit_sleep_ms=250`, want: `log_path="/tmp/race,atexit_sleep_ms=1.log",atexit_sleep_ms=250`},
+		{name: "does_not_match_prefixed_option_name", base: "foo_atexit_sleep_ms=1", want: "foo_atexit_sleep_ms=1 atexit_sleep_ms=0"},
 		{name: "empty_atexit_value_appends_default", base: "atexit_sleep_ms=", want: "atexit_sleep_ms= atexit_sleep_ms=0"},
+		{name: "empty_quoted_atexit_value_appends_default", base: `atexit_sleep_ms=""`, want: `atexit_sleep_ms="" atexit_sleep_ms=0`},
+		{name: "quoted_non_empty_atexit_preserved", base: `atexit_sleep_ms="250"`, want: `atexit_sleep_ms="250"`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -65,14 +75,73 @@ func TestWithMapInheritsPreservesAndDoesNotMutate(t *testing.T) {
 		}
 	})
 
-	t.Run("canonicalizes_explicit_child_entry_and_overrides_parent", func(t *testing.T) {
+	t.Run("unix_preserves_non_exact_keys_byte_for_byte", func(t *testing.T) {
 		t.Setenv(EnvKey, "history_size=7")
-		got := WithMap(map[string]string{"gorace": "exitcode=66", "A": "1"})
-		if _, hasLower := got["gorace"]; hasLower {
-			t.Fatalf("lowercase gorace key leaked: %+v", got)
+		got := withMap(map[string]string{
+			"gorace":   "unrelated",
+			"GoRace":   "also-unrelated",
+			" GORACE ": "padded",
+			"A":        "1",
+		}, false)
+		if got["gorace"] != "unrelated" || got["GoRace"] != "also-unrelated" || got[" GORACE "] != "padded" || got["A"] != "1" {
+			t.Fatalf("Unix withMap altered non-exact keys: %+v", got)
+		}
+		if got[EnvKey] != "history_size=7 atexit_sleep_ms=0" {
+			t.Fatalf("GORACE = %q, want %q", got[EnvKey], "history_size=7 atexit_sleep_ms=0")
+		}
+	})
+
+	t.Run("unix_exact_child_entry_overrides_parent", func(t *testing.T) {
+		t.Setenv(EnvKey, "history_size=7")
+		got := withMap(map[string]string{EnvKey: "exitcode=66", "gorace": "unrelated"}, false)
+		if got["gorace"] != "unrelated" {
+			t.Fatalf("lowercase gorace altered on Unix: %+v", got)
 		}
 		if got[EnvKey] != "exitcode=66 atexit_sleep_ms=0" {
 			t.Fatalf("GORACE = %q, want %q", got[EnvKey], "exitcode=66 atexit_sleep_ms=0")
+		}
+	})
+
+	t.Run("windows_canonicalizes_aliases_deterministically_and_preserves_whitespace_keys", func(t *testing.T) {
+		t.Setenv(EnvKey, "history_size=7")
+		// Without canonical GORACE, sorted alias keys ["GoRace", "gorace"] pick
+		// the lexicographically last non-empty alias ("gorace") deterministically.
+		in := map[string]string{
+			"GoRace":   "history_size=1",
+			"gorace":   "exitcode=66",
+			" GORACE ": "padded",
+			"A":        "1",
+		}
+		for range 100 {
+			got := withMap(in, true)
+			if _, hasLower := got["gorace"]; hasLower {
+				t.Fatalf("lowercase gorace key leaked on Windows: %+v", got)
+			}
+			if _, hasMixed := got["GoRace"]; hasMixed {
+				t.Fatalf("mixed-case GoRace key leaked on Windows: %+v", got)
+			}
+			if got[" GORACE "] != "padded" {
+				t.Fatalf("whitespace-padded key altered on Windows: %+v", got)
+			}
+			if got[EnvKey] != "exitcode=66 atexit_sleep_ms=0" {
+				t.Fatalf("GORACE = %q, want deterministic %q", got[EnvKey], "exitcode=66 atexit_sleep_ms=0")
+			}
+		}
+
+		// Canonical non-empty GORACE takes precedence over any alias.
+		withCanonical := map[string]string{
+			EnvKey:   "halt_on_error=1",
+			"gorace": "exitcode=66",
+			"GoRace": "history_size=1",
+		}
+		for range 100 {
+			got := withMap(withCanonical, true)
+			if _, hasLower := got["gorace"]; hasLower {
+				t.Fatalf("lowercase gorace key leaked when canonical present: %+v", got)
+			}
+			if got[EnvKey] != "halt_on_error=1 atexit_sleep_ms=0" {
+				t.Fatalf("GORACE = %q, want canonical %q", got[EnvKey], "halt_on_error=1 atexit_sleep_ms=0")
+			}
 		}
 	})
 
@@ -81,6 +150,20 @@ func TestWithMapInheritsPreservesAndDoesNotMutate(t *testing.T) {
 		got := WithMap(map[string]string{EnvKey: "  "})
 		if got[EnvKey] != "history_size=4 atexit_sleep_ms=0" {
 			t.Fatalf("GORACE = %q, want %q", got[EnvKey], "history_size=4 atexit_sleep_ms=0")
+		}
+	})
+
+	t.Run("host_platform_matches_runtime_case_sensitivity", func(t *testing.T) {
+		t.Setenv(EnvKey, "")
+		got := WithMap(map[string]string{"gorace": "exitcode=66"})
+		if runtime.GOOS == "windows" {
+			if _, leaked := got["gorace"]; leaked || got[EnvKey] != "exitcode=66 atexit_sleep_ms=0" {
+				t.Fatalf("Windows host WithMap = %+v", got)
+			}
+			return
+		}
+		if got["gorace"] != "exitcode=66" || got[EnvKey] != DefaultOption {
+			t.Fatalf("Unix host WithMap = %+v, want gorace preserved and GORACE=%q", got, DefaultOption)
 		}
 	})
 }
@@ -99,12 +182,31 @@ func TestWithSliceInheritsPreservesAndDoesNotMutate(t *testing.T) {
 		}
 	})
 
-	t.Run("folds_case_insensitive_duplicates_last_non_empty_wins", func(t *testing.T) {
-		t.Setenv(EnvKey, "history_size=9")
-		got := WithSlice([]string{"A=1", "gorace=history_size=1", "B=2", "GORACE=halt_on_error=1", "GORACE="})
-		want := []string{"A=1", "B=2", "GORACE=halt_on_error=1 atexit_sleep_ms=0"}
+	t.Run("unix_preserves_unrelated_case_and_whitespace_keys", func(t *testing.T) {
+		t.Setenv(EnvKey, "")
+		orig := []string{"A=1", "gorace=unrelated", " GORACE =padded", "B=2"}
+		got := withSlice(orig, false)
+		want := []string{"A=1", "gorace=unrelated", " GORACE =padded", "B=2", "GORACE=atexit_sleep_ms=0"}
 		if !slices.Equal(got, want) {
-			t.Fatalf("WithSlice = %v, want %v", got, want)
+			t.Fatalf("Unix withSlice = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("unix_folds_exact_GORACE_duplicates_last_non_empty_wins", func(t *testing.T) {
+		t.Setenv(EnvKey, "history_size=9")
+		got := withSlice([]string{"A=1", "gorace=unrelated", "GORACE=history_size=1", "B=2", "GORACE=halt_on_error=1", "GORACE="}, false)
+		want := []string{"A=1", "gorace=unrelated", "B=2", "GORACE=halt_on_error=1 atexit_sleep_ms=0"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("Unix withSlice = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("windows_folds_case_insensitive_duplicates_and_preserves_whitespace_keys", func(t *testing.T) {
+		t.Setenv(EnvKey, "history_size=9")
+		got := withSlice([]string{"A=1", "gorace=history_size=1", " GORACE =padded", "B=2", "GORACE=halt_on_error=1", "GoRace="}, true)
+		want := []string{"A=1", " GORACE =padded", "B=2", "GORACE=halt_on_error=1 atexit_sleep_ms=0"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("Windows withSlice = %v, want %v", got, want)
 		}
 	})
 
