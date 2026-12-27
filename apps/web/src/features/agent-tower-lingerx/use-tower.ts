@@ -44,6 +44,19 @@ export function useTower(
   const inboxKey = needsYouInboxQueryKey(tenantId);
   const agentOptions = tenantAgentsQueryOptions(client, tenantId);
   const roomOptions = tenantRoomsQueryOptions(client, tenantId);
+  const deskKeys = [
+    roomOptions.queryKey,
+    agentOptions.queryKey,
+    tenantRoomActivityQueryKey(tenantId),
+    inboxKey,
+    liveStudioSnapshotQueryKey(tenantId),
+  ];
+  function refreshed(since: number) {
+    return deskKeys.every((key) => {
+      const state = cache.getQueryState(key);
+      return state?.status === "success" && state.dataUpdatedAt >= since;
+    });
+  }
   const { data: agents, isError: agentError } = useQuery(agentOptions);
   const { data: another } = useQuery(anotherMeQueryOptions(client, tenantId));
   const { data: rooms, isError: roomError } = useQuery(roomOptions);
@@ -120,26 +133,16 @@ export function useTower(
       !roomError &&
       !inboxError &&
       visible &&
-      (cache.getQueryState(inboxKey)?.dataUpdatedAt ?? 0) >= reviewAfter,
+      (!reviewAfter || refreshed(reviewAfter)),
     // On return the directory and the snapshot may have different ages. Use
     // the original queries, including their scope checks, without a new poll.
     async refreshDesks() {
       const since = Date.now();
       setReviewAfter(since);
       if (!visible || !connected()) return false;
-      const keys = [
-        roomOptions.queryKey,
-        agentOptions.queryKey,
-        tenantRoomActivityQueryKey(tenantId),
-        inboxKey,
-        liveStudioSnapshotQueryKey(tenantId),
-      ];
       const refreshing = Promise.all(
-        keys.map((queryKey) =>
-          cache.refetchQueries(
-            { queryKey, exact: true, type: "active" },
-            { cancelRefetch: false },
-          ),
+        deskKeys.map((queryKey) =>
+          cache.refetchQueries({ queryKey, exact: true, type: "active" }),
         ),
       );
       // Let shared queries finish even if the user has left. A paused or
@@ -152,13 +155,7 @@ export function useTower(
             timer = window.setTimeout(resolve, 4000);
           }),
         ]);
-        return (
-          connected() &&
-          keys.every((key) => {
-            const state = cache.getQueryState(key);
-            return state?.status === "success" && state.dataUpdatedAt >= since;
-          })
-        );
+        return connected() && refreshed(since);
       } finally {
         window.clearTimeout(timer);
       }

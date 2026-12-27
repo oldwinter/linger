@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from "vitest";
+import { clearLocalAuthenticatedStorage } from "../../auth/local-authenticated-state";
 import { AGENT_AVATAR_KEYS } from "../../rooms/members/agent-avatar";
 import { adapt } from "../tower-data-adapter";
 import { homeId, plan, type Input, type Signal } from "../plan";
@@ -134,6 +135,7 @@ describe("Returning to a live desk", () => {
     const match = (...entries: unknown[]) =>
       pendingFor(agent, entries as Parameters<typeof pendingFor>[1]);
     expect(match(card)).toBe(card);
+    expect(match({ ...card, alter_ego_task_id: "two" })).toBeUndefined();
     expect(match({ ...card, room_id: "other" })).toBeUndefined();
     expect(
       match({ ...card, card: { ...card.card, requester: { id: "b" } } }),
@@ -202,5 +204,12 @@ describe("Actor appearance", () => {
     } finally {
       saveStowed("north", new Set());
     }
+  });
+  it("clears stowed figures for every tenant on sign-out", () => {
+    saveStowed("north", new Set(["a"]));
+    saveStowed("south", new Set(["b"]));
+    clearLocalAuthenticatedStorage();
+    expect(readStowed("north").size).toBe(0);
+    expect(readStowed("south").size).toBe(0);
   });
 });

@@ -37,11 +37,13 @@ class SceneBoundary extends Component<{
   }
 }
 
-// A retry needs a fresh lazy wrapper because React caches rejected imports.
 function FocusScene({ children }: { children: ReactNode }) {
   const container = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
-    container.current?.focus({ preventScroll: true });
+    const root = container.current;
+    if (!root || root.contains(document.activeElement)) return;
+    const photo = root.querySelector<HTMLElement>('[role="slider"]');
+    (photo ?? root).focus({ preventScroll: true });
   }, []);
   return (
     <div
@@ -63,6 +65,7 @@ function Scene({
   onClose,
   onPlay,
 }: Props) {
+  // A retry needs a fresh lazy wrapper because React caches rejected imports.
   const [Album] = useState(() => lazy(() => import("./album/album")));
   const [Theatre] = useState(() => lazy(() => import("./theatre/theatre")));
   return (
@@ -138,11 +141,19 @@ export default function PocketDialog(props: Props) {
     >
       <div className="flex size-full min-h-0 flex-col">
         {notify && (
-          <div className="flex shrink-0 items-center justify-center gap-2 bg-app-surface px-2 py-1 text-xs text-app-ink">
+          <div
+            className="flex shrink-0 flex-wrap items-center justify-center gap-2 px-3 pb-1 text-xs"
+            style={{
+              background: "#163835",
+              color: "#f8e5c0",
+              paddingTop: "max(4px, env(safe-area-inset-top))",
+            }}
+          >
             <span role="status">{t(m.newDecision)}</span>
             <button
               type="button"
-              className="rounded-full bg-app-ink px-3 py-2 text-app-surface"
+              className="min-h-9 rounded-full px-3 font-medium hover:underline"
+              style={{ background: "#f4d295", color: "#183836" }}
               onClick={onClose}
             >
               {t(hasDesk ? m.returnDesk : m.returnTower)}

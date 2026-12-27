@@ -34,11 +34,6 @@ export function pendingFor(
   const requester = item.card.requester;
   if (requester?.id && requester.id !== slot.id) return;
   if (slot.room === homeId && item.room_id !== slot.target) return;
-  if (
-    item.alter_ego_task_id &&
-    slot.task &&
-    item.alter_ego_task_id !== slot.task
-  )
-    return;
+  if (item.alter_ego_task_id && item.alter_ego_task_id !== slot.task) return;
   return item;
 }

@@ -502,7 +502,7 @@ function Headquarters({
           <button
             key={s.key}
             type="button"
-            className="absolute left-0 top-0 flex max-w-32 items-center gap-1 truncate rounded-full border border-white/30 bg-black/75 py-0.5 pr-2 pl-0.5 text-xs font-medium text-white shadow-sm hover:bg-black/85"
+            className="absolute left-0 top-0 flex max-w-32 items-center gap-1 truncate rounded-full border border-white/20 bg-black/70 py-0.5 pr-2 pl-0.5 text-xs font-medium text-white shadow-sm hover:bg-black/85"
             hidden
             ref={(el) => {
               if (el) pins.current.set(s.key, el);
@@ -667,16 +667,16 @@ function Headquarters({
                       aria-label={r.title}
                       aria-pressed={current.room === r.id}
                       title={r.title}
-                      className={choice(current.room === r.id) + " max-w-28"}
+                      className={
+                        choice(current.room === r.id) + " min-h-9 max-w-28"
+                      }
                       onClick={() => open({ floor, room: r.id })}
                     >
                       <span
                         className="size-1.5 shrink-0 rounded-full"
                         style={{ backgroundColor: statusColor(r.state) }}
                       />
-                      <span className="hidden truncate sm:block">
-                        {r.title}
-                      </span>
+                      <span className="w-6 truncate sm:w-auto">{r.title}</span>
                     </button>
                   ))}
               </div>
@@ -795,7 +795,7 @@ function Headquarters({
           data-testid="tower-card"
           className={
             glass +
-            " absolute bottom-3 left-3 z-10 flex max-h-[46%] w-72 max-w-[75%] flex-col gap-2 overflow-y-auto overscroll-contain p-3 sm:max-h-[78%]"
+            " absolute bottom-3 left-3 z-10 flex max-h-[46%] w-72 max-w-[75%] flex-col gap-2 overflow-y-auto overscroll-contain p-3 sm:max-h-[75%]"
           }
         >
           <header className="flex items-center gap-2">
@@ -985,9 +985,8 @@ function Headquarters({
         <div className="pointer-events-none absolute inset-x-2 bottom-3 flex flex-wrap items-center justify-center gap-2">
           {suite && suite.id !== homeId ? (
             <Link
-              className={
-                glass + " " + pill + " pointer-events-auto max-w-[52%]"
-              }
+              className={glass + " " + pill + " pointer-events-auto"}
+              style={{ maxWidth: "52%" }}
               to={roomPath(tenant, suite.id)}
             >
               <span className="truncate">
