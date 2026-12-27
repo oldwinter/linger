@@ -409,13 +409,15 @@ func decodeStrictOptionalSince(c Call) (string, error) {
 	return sinceVal, nil
 }
 
-// windowReadPrefixGuard validates every emitted get_window_state call
-// synchronously against strict non-null JSON object arguments, strict optional
-// "since" typing, and either an exact ordered "since" sequence prefix or a
-// uniform expected "since" value for multi-read flows. Any argument decode
-// error, unexpected "since" value, or extra read beyond the expected sequence
-// latches a violation checked BEFORE transient QuickJS preemption retries can
-// ever reset counters or re-attempt execution.
+// windowReadPrefixGuard validates every emitted read call synchronously as
+// strictly computer.get_window_state with non-null JSON object arguments,
+// strict optional "since" typing, and either an exact ordered "since" sequence
+// prefix or a uniform expected "since" value for multi-read flows. Any
+// non-computer.get_window_state dispatch, forbidden side-effect call, argument
+// decode error, unexpected "since" value, or extra read beyond the expected
+// sequence latches a sticky violation that is never cleared by retry resets
+// and is checked BEFORE transient QuickJS preemption retries can ever
+// re-attempt execution.
 type windowReadPrefixGuard struct {
 	mu           sync.Mutex
 	label        string
@@ -434,7 +436,6 @@ func (g *windowReadPrefixGuard) reset(label string, wantSince ...string) {
 	g.uniformSince = ""
 	g.wantSince = append([]string(nil), wantSince...)
 	g.gotSince = g.gotSince[:0]
-	g.violation = ""
 }
 
 func (g *windowReadPrefixGuard) resetAnyCount(label, wantSince string) {
@@ -445,7 +446,6 @@ func (g *windowReadPrefixGuard) resetAnyCount(label, wantSince string) {
 	g.uniformSince = wantSince
 	g.wantSince = nil
 	g.gotSince = g.gotSince[:0]
-	g.violation = ""
 }
 
 func (g *windowReadPrefixGuard) clearAttempt(t *testing.T) {
@@ -459,7 +459,26 @@ func (g *windowReadPrefixGuard) clearAttempt(t *testing.T) {
 	}
 }
 
+func (g *windowReadPrefixGuard) recordForbiddenCall(c Call, reason string) error {
+	err := fmt.Errorf("%s: forbidden call %s.%s", reason, c.Namespace, c.Method)
+	g.mu.Lock()
+	if g.violation == "" {
+		g.violation = fmt.Sprintf("%s %s: dispatched forbidden call %s.%s (args=%s)", g.label, reason, c.Namespace, c.Method, string(c.Arguments))
+	}
+	g.mu.Unlock()
+	return err
+}
+
 func (g *windowReadPrefixGuard) recordRead(c Call) (string, error) {
+	if c.Namespace != "computer" || c.Method != "get_window_state" {
+		err := fmt.Errorf("expected computer.get_window_state call, got %s.%s", c.Namespace, c.Method)
+		g.mu.Lock()
+		if g.violation == "" {
+			g.violation = fmt.Sprintf("%s dispatched forbidden non-read call %s.%s (args=%s)", g.label, c.Namespace, c.Method, string(c.Arguments))
+		}
+		g.mu.Unlock()
+		return "", err
+	}
 	sinceVal, err := decodeStrictOptionalSince(c)
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -9170,10 +9189,14 @@ try {
 	winTree300 := strings.TrimRight(winDesktop300.String(), "\n")
 	var winCompactGuard windowReadPrefixGuard
 	rWindows := nodeRuntimeForPlatform(t, "windows", func(_ context.Context, c Call) (json.RawMessage, error) {
-		if c.Method == "get_window_state" {
+		switch c.Namespace + "." + c.Method {
+		case "computer.get_window_state":
 			if _, decodeErr := winCompactGuard.recordRead(c); decodeErr != nil {
 				return nil, decodeErr
 			}
+		case "computer.click":
+		default:
+			return nil, winCompactGuard.recordForbiddenCall(c, "Windows compact:false chain")
 		}
 		return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": winTree300}}})
 	}, Limits{})
@@ -9201,22 +9224,30 @@ try {
 	}
 	linuxTree300 := strings.TrimRight(linux300.String(), "\n")
 	var linCompactGuard windowReadPrefixGuard
+	linAllowClick := false
 	rLinux := nodeRuntimeForPlatform(t, "linux", func(_ context.Context, c Call) (json.RawMessage, error) {
-		if c.Method == "launch_app" {
+		switch c.Namespace + "." + c.Method {
+		case "computer.launch_app":
 			return json.Marshal(map[string]any{
 				"structuredContent": map[string]any{"linux_active_window": true, "channel": "isolated_chrome", "isolated": true},
 				"content":           []map[string]string{{"type": "text", "text": "launched"}},
 			})
-		}
-		if c.Method == "get_window_state" {
+		case "computer.get_window_state":
 			if _, decodeErr := linCompactGuard.recordRead(c); decodeErr != nil {
 				return nil, decodeErr
 			}
+		case "computer.click_element", "computer.click":
+			if !linAllowClick {
+				return nil, linCompactGuard.recordForbiddenCall(c, "Linux humanPage read-only phase")
+			}
+		default:
+			return nil, linCompactGuard.recordForbiddenCall(c, "Linux humanPage")
 		}
 		return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": linuxTree300}}})
 	}, Limits{})
 
 	// Default compact on Linux must NOT be fooled by [12] label "since_status=diff".
+	linAllowClick = false
 	linCompactGuard.resetAnyCount("Linux humanPage compact", "")
 	linCompact := execWithTransientPreemptionRetry(t, rLinux, `return await ui.humanPage("https://example.com/");`, nil, &linCompactGuard)
 	var linCompactVal struct {
@@ -9230,8 +9261,10 @@ try {
 	}
 
 	// Explicit compact:false on Linux humanPage must persist across chained click.
+	linAllowClick = true
 	linCompactGuard.resetAnyCount("Linux humanPage compact:false chain", "")
 	linFullChain := execWithTransientPreemptionRetry(t, rLinux, `let hp = await ui.humanPage("https://example.com/", { reopen: true, compact: false }); hp = await hp.click(1); return hp;`, nil, &linCompactGuard)
+	linAllowClick = false
 	var linFullVal struct {
 		Text string `json:"text"`
 	}
@@ -9255,6 +9288,7 @@ try {
 	}
 
 	// 7. Direct-path humanPage on a dense 300-button window preserves BOTH compaction and the direct-path advisory note.
+	linAllowClick = false
 	linCompactGuard.resetAnyCount("Linux direct-path humanPage", "")
 	linDirectCompact := execWithTransientPreemptionRetry(t, rLinux, `return await ui.humanPage("https://example.com/pricing", { reopen: true });`, nil, &linCompactGuard)
 	var linDirectVal struct {
@@ -9612,6 +9646,9 @@ return "ok";
 	var hugeFullCalls, hugeNoChangeHits int
 	rFiveHuge := nodeRuntime(t, func(_ context.Context, c Call) (json.RawMessage, error) {
 		if !hugeWarmDone {
+			if c.Namespace != "computer" || c.Method != "get_window_state" {
+				return nil, hugeFiveGuard.recordForbiddenCall(c, "475KB warmup must be read-only")
+			}
 			return warmWrapperJSON, nil
 		}
 		sinceVal, decodeErr := hugeFiveGuard.recordRead(c)
@@ -9698,10 +9735,8 @@ return lens;
 	winPoll := 0
 	var winWaitGuard windowReadPrefixGuard
 	rWinWait := nodeRuntimeForPlatform(t, "windows", func(_ context.Context, c Call) (json.RawMessage, error) {
-		if c.Method == "get_window_state" {
-			if _, decodeErr := winWaitGuard.recordRead(c); decodeErr != nil {
-				return nil, decodeErr
-			}
+		if _, decodeErr := winWaitGuard.recordRead(c); decodeErr != nil {
+			return nil, decodeErr
 		}
 		winPoll++
 		var sb strings.Builder
@@ -12311,9 +12346,10 @@ func TestDesktopLongListMiddleFoldingCrossOSAndPumpBudget(t *testing.T) {
 
 	var clickedMiddleToken string
 	var macFoldGuard windowReadPrefixGuard
+	macFoldAllowClick := false
 	rMac := nodeRuntimeForPlatform(t, "darwin", func(_ context.Context, c Call) (json.RawMessage, error) {
-		switch c.Method {
-		case "get_window_state":
+		switch c.Namespace + "." + c.Method {
+		case "computer.get_window_state":
 			if _, decodeErr := macFoldGuard.recordRead(c); decodeErr != nil {
 				return nil, decodeErr
 			}
@@ -12331,18 +12367,24 @@ func TestDesktopLongListMiddleFoldingCrossOSAndPumpBudget(t *testing.T) {
 			case 16:
 				return json.Marshal(map[string]any{"structuredContent": map[string]any{"snapshot_id": "s6"}, "content": []map[string]string{{"type": "text", "text": hugeListText}}})
 			}
-		case "click":
+		case "computer.click":
+			if !macFoldAllowClick {
+				return nil, macFoldGuard.recordForbiddenCall(c, "macOS folding read-only observe")
+			}
 			var args struct {
 				Token string `json:"element_token"`
 			}
 			_ = json.Unmarshal(c.Arguments, &args)
 			clickedMiddleToken = args.Token
 			return json.Marshal(map[string]any{"structuredContent": map[string]any{"snapshot_id": "s1"}, "content": []map[string]string{{"type": "text", "text": savePanelText}}})
+		default:
+			return nil, macFoldGuard.recordForbiddenCall(c, "macOS folding")
 		}
 		return json.RawMessage(`{}`), nil
 	}, Limits{PumpTimeout: 250 * time.Millisecond})
 
 	// Verify macOS SavePanel folding, pinned rows, bottom button preservation, and full guest v.text.
+	macFoldAllowClick = false
 	macFoldGuard.reset("macOS SavePanel observe", "")
 	spOut := execWithTransientPreemptionRetry(t, rMac, `return await ui.window(42, 11).observe();`, nil, &macFoldGuard)
 	macFoldGuard.assertExact(t)
@@ -12380,6 +12422,7 @@ func TestDesktopLongListMiddleFoldingCrossOSAndPumpBudget(t *testing.T) {
 	}
 	// Inside QuickJS, v.text remains untruncated and v.click can target folded middle rows by original [N].
 	midIdx := firstFileIdx + 179
+	macFoldAllowClick = true
 	macFoldGuard.reset("macOS SavePanel folded-row click", "")
 	guestCheck := execWithTransientPreemptionRetry(t, rMac, fmt.Sprintf(`
 const w = await ui.window(42, 11).observe();
@@ -12390,6 +12433,7 @@ return { hasMiddle };
 		clickedMiddleToken = ""
 		return nil
 	}, &macFoldGuard)
+	macFoldAllowClick = false
 	macFoldGuard.assertExact(t)
 	if string(guestCheck.Value) != `{"hasMiddle":true}` || clickedMiddleToken != fmt.Sprintf("s1:%d", midIdx) {
 		t.Fatalf("guest full v.text or folded-row click failed: val=%s token=%q", guestCheck.Value, clickedMiddleToken)
@@ -12487,10 +12531,8 @@ return w;
 	// Verify Windows UIA Tree + multi-cell ListItem folding (atomic row units, no orphaned Edit cells).
 	var winFoldGuard windowReadPrefixGuard
 	rWin := nodeRuntimeForPlatform(t, "windows", func(_ context.Context, c Call) (json.RawMessage, error) {
-		if c.Method == "get_window_state" {
-			if _, decodeErr := winFoldGuard.recordRead(c); decodeErr != nil {
-				return nil, decodeErr
-			}
+		if _, decodeErr := winFoldGuard.recordRead(c); decodeErr != nil {
+			return nil, decodeErr
 		}
 		return json.Marshal(map[string]any{"structuredContent": map[string]any{"snapshot_id": "s3"}, "content": []map[string]string{{"type": "text", "text": winSaveText}}})
 	}, Limits{})
@@ -12680,8 +12722,12 @@ func TestFinderOpenItemAndMoveItemSemanticsAndGuards(t *testing.T) {
 	}
 
 	var macReadGuard windowReadPrefixGuard
+	var macReadOnlyPhase bool
 	rMac := nodeRuntimeForPlatform(t, "darwin", func(_ context.Context, c Call) (json.RawMessage, error) {
 		args := recordCall(c)
+		if c.Namespace != "computer" || (macReadOnlyPhase && c.Method != "get_window_state") {
+			return nil, macReadGuard.recordForbiddenCall(c, "Finder read-only phase")
+		}
 		wid := 77
 		if v, ok := args["window_id"].(float64); ok && v > 0 {
 			wid = int(v)
@@ -13061,6 +13107,7 @@ return { hasReplace: v.text.includes('AXButton "Replace"') };
 	}
 
 	// 8a. Missing item, ambiguous duplicate, inline rename, non-Finder, invalid destinations -> 0 mutating calls.
+	macReadOnlyPhase = true
 	_, err := execAllowErrorWithTransientPreemptionRetry(t, rMac, `const v = await ui.window(42, 77).observe(); return await v.openItem("dup.txt");`, func() error {
 		mode = "ambiguous"
 		curFolder = "Inbox"
@@ -13161,6 +13208,7 @@ return { hasReplace: v.text.includes('AXButton "Replace"') };
 			t.Fatalf("guard script %s expected %d get_window_state call(s), got %d: %+v", tc.script, tc.wantCalls, len(gotCalls), gotCalls)
 		}
 	}
+	macReadOnlyPhase = false
 
 	// 8b. Failed navigation (stuck Cmd+Up, failed Cmd+O, unopened GoToWindow, wrong title) -> 0 Option+Cmd+V.
 	_, err = execAllowErrorWithTransientPreemptionRetry(t, rMac, `const v = await ui.window(42, 77).observe(); return await v.moveItem("final_report.txt", "../Archive");`, func() error {
@@ -13240,10 +13288,14 @@ return "bad";
 	var linReadGuard windowReadPrefixGuard
 	rLin := nodeRuntimeForPlatform(t, "linux", func(_ context.Context, c Call) (json.RawMessage, error) {
 		linuxCalls = append(linuxCalls, c.Method)
-		if c.Method == "get_window_state" {
+		switch c.Namespace + "." + c.Method {
+		case "computer.get_window_state":
 			if _, decodeErr := linReadGuard.recordRead(c); decodeErr != nil {
 				return nil, decodeErr
 			}
+		case "computer.click_element", "computer.press_key":
+		default:
+			return nil, linReadGuard.recordForbiddenCall(c, "Linux openItem")
 		}
 		return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": "Window \"Files\" (nautilus). Act on an element with click_element or set_value and its number.\n[1] table cell \"ProjectAlpha\"\n[2] push button \"Open\""}}})
 	}, Limits{})
@@ -13260,10 +13312,8 @@ return "bad";
 	var winRefusalGuard windowReadPrefixGuard
 	rWin := nodeRuntimeForPlatform(t, "windows", func(_ context.Context, c Call) (json.RawMessage, error) {
 		winCalls = append(winCalls, c.Method)
-		if c.Method == "get_window_state" {
-			if _, decodeErr := winRefusalGuard.recordRead(c); decodeErr != nil {
-				return nil, decodeErr
-			}
+		if _, decodeErr := winRefusalGuard.recordRead(c); decodeErr != nil {
+			return nil, decodeErr
 		}
 		return json.Marshal(map[string]any{"structuredContent": map[string]any{"snapshot_id": "sw1"}, "content": []map[string]string{{"type": "text", "text": "window_id=9 pid=42 snapshot_id=sw1\n- [1] ListItem \"Report.txt\""}}})
 	}, Limits{})
@@ -13364,10 +13414,8 @@ func TestDesktopLongListFoldingEdgeCasesRedactionAndBudget(t *testing.T) {
 	}
 	rSens := nodeRuntimeForPlatform(t, "darwin", func(_ context.Context, c Call) (json.RawMessage, error) {
 		sensCalls = append(sensCalls, c.Method)
-		if c.Method == "get_window_state" {
-			if _, decodeErr := sensReadGuard.recordRead(c); decodeErr != nil {
-				return nil, decodeErr
-			}
+		if _, decodeErr := sensReadGuard.recordRead(c); decodeErr != nil {
+			return nil, decodeErr
 		}
 		return json.Marshal(map[string]any{
 			"structuredContent": map[string]any{"snapshot_id": "s1", "pid": 42, "window_id": 88},
@@ -13471,10 +13519,8 @@ func TestDesktopLongListFoldingEdgeCasesRedactionAndBudget(t *testing.T) {
 	winWideRaw := winWide.String()
 	var winWideGuard windowReadPrefixGuard
 	rWinWide := nodeRuntimeForPlatform(t, "windows", func(_ context.Context, c Call) (json.RawMessage, error) {
-		if c.Method == "get_window_state" {
-			if _, decodeErr := winWideGuard.recordRead(c); decodeErr != nil {
-				return nil, decodeErr
-			}
+		if _, decodeErr := winWideGuard.recordRead(c); decodeErr != nil {
+			return nil, decodeErr
 		}
 		return json.Marshal(map[string]any{
 			"structuredContent": map[string]any{"snapshot_id": "sw1", "pid": 42, "window_id": 10},
@@ -13509,10 +13555,8 @@ func TestDesktopLongListFoldingEdgeCasesRedactionAndBudget(t *testing.T) {
 	tailOnlyRaw := tailOnlyBudget.String()
 	var tailOnlyGuard windowReadPrefixGuard
 	rTailOnly := nodeRuntimeForPlatform(t, "windows", func(_ context.Context, c Call) (json.RawMessage, error) {
-		if c.Method == "get_window_state" {
-			if _, decodeErr := tailOnlyGuard.recordRead(c); decodeErr != nil {
-				return nil, decodeErr
-			}
+		if _, decodeErr := tailOnlyGuard.recordRead(c); decodeErr != nil {
+			return nil, decodeErr
 		}
 		return json.Marshal(map[string]any{
 			"structuredContent": map[string]any{"snapshot_id": "sw2", "pid": 42, "window_id": 10},
@@ -13555,10 +13599,8 @@ func TestDesktopLongListFoldingEdgeCasesRedactionAndBudget(t *testing.T) {
 	linTableRaw := linTable.String()
 	var linTableGuard windowReadPrefixGuard
 	rLinTable := nodeRuntimeForPlatform(t, "linux", func(_ context.Context, c Call) (json.RawMessage, error) {
-		if c.Method == "get_window_state" {
-			if _, decodeErr := linTableGuard.recordRead(c); decodeErr != nil {
-				return nil, decodeErr
-			}
+		if _, decodeErr := linTableGuard.recordRead(c); decodeErr != nil {
+			return nil, decodeErr
 		}
 		return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": linTableRaw}}})
 	}, Limits{})
@@ -13603,10 +13645,8 @@ func TestDesktopLongListFoldingEdgeCasesRedactionAndBudget(t *testing.T) {
 	macDiffCall := 0
 	var macAttrGuard windowReadPrefixGuard
 	rMacAttr := nodeRuntimeForPlatform(t, "darwin", func(_ context.Context, c Call) (json.RawMessage, error) {
-		if c.Method == "get_window_state" {
-			if _, decodeErr := macAttrGuard.recordRead(c); decodeErr != nil {
-				return nil, decodeErr
-			}
+		if _, decodeErr := macAttrGuard.recordRead(c); decodeErr != nil {
+			return nil, decodeErr
 		}
 		macDiffCall++
 		if macDiffCall == 1 {
@@ -13675,10 +13715,8 @@ return { hasRow1InDiff: v2.text.includes('RowName_01.txt'), hasRow14InDiff: v2.t
 	dlgRaw := dlgTree.String()
 	var dlgGuard windowReadPrefixGuard
 	rDlg := nodeRuntimeForPlatform(t, "darwin", func(_ context.Context, c Call) (json.RawMessage, error) {
-		if c.Method == "get_window_state" {
-			if _, decodeErr := dlgGuard.recordRead(c); decodeErr != nil {
-				return nil, decodeErr
-			}
+		if _, decodeErr := dlgGuard.recordRead(c); decodeErr != nil {
+			return nil, decodeErr
 		}
 		return json.Marshal(map[string]any{
 			"structuredContent": map[string]any{"snapshot_id": "sd1", "pid": 42, "window_id": 50},
@@ -13771,18 +13809,19 @@ return { hasRow1InDiff: v2.text.includes('RowName_01.txt'), hasRow14InDiff: v2.t
 			return warmStateJSON, nil
 		}
 		hugeCalls = append(hugeCalls, c.Method)
-		if c.Method == "get_window_state" {
+		switch c.Namespace + "." + c.Method {
+		case "computer.get_window_state":
 			if _, decodeErr := hugeReadGuard.recordRead(c); decodeErr != nil {
 				return nil, decodeErr
 			}
-		}
-		if c.Method == "hotkey" {
+			return hugeStateJSON, nil
+		case "computer.hotkey":
 			return hugeHotkeyJSON, nil
-		}
-		if c.Method == "click" {
+		case "computer.click":
 			return hugeClickJSON, nil
+		default:
+			return nil, hugeReadGuard.recordForbiddenCall(c, "480KB Finder openItem")
 		}
-		return hugeStateJSON, nil
 	}, Limits{PumpTimeout: 250 * time.Millisecond})
 	// Pre-grow QuickJS WASM linear memory and warm observe/openItem/compaction
 	// across 3 cycles on a separate scratch window (window_id=999, leaving
@@ -15193,11 +15232,16 @@ func TestWindowAutoDiffAcrossActionsAndKeyframeBudgetWHI1637(t *testing.T) {
 	var obsGuard windowReadPrefixGuard
 	snapSeq := 0
 	lastSnap := ""
+	turnActions := 0
+	maxTurnActions := 0
 
 	// Daemon-shaped mock: withoutStructured strips structuredContent and actions
 	// append the window state after the action receipt text part (cua.go:4305).
 	newMockDispatch := func() func(context.Context, Call) (json.RawMessage, error) {
 		return func(_ context.Context, c Call) (json.RawMessage, error) {
+			if c.Namespace != "computer" {
+				return nil, obsGuard.recordForbiddenCall(c, "WHI-1637 non-computer call")
+			}
 			var args map[string]any
 			_ = json.Unmarshal(c.Arguments, &args)
 			switch c.Method {
@@ -15227,6 +15271,10 @@ func TestWindowAutoDiffAcrossActionsAndKeyframeBudgetWHI1637(t *testing.T) {
 					"content": []map[string]string{{"type": "text", "text": txt}},
 				})
 			case "click", "press_key", "type_text":
+				turnActions++
+				if turnActions > maxTurnActions {
+					return nil, obsGuard.recordForbiddenCall(c, fmt.Sprintf("WHI-1637 exceeded max %d action(s)", maxTurnActions))
+				}
 				snapSeq++
 				snap := fmt.Sprintf("s%04d", snapSeq)
 				prev := lastSnap
@@ -15242,7 +15290,7 @@ func TestWindowAutoDiffAcrossActionsAndKeyframeBudgetWHI1637(t *testing.T) {
 					},
 				})
 			default:
-				return nil, errors.New("unexpected call: " + c.Method)
+				return nil, obsGuard.recordForbiddenCall(c, "WHI-1637 unexpected method")
 			}
 		}
 	}
@@ -15273,6 +15321,9 @@ func TestWindowAutoDiffAcrossActionsAndKeyframeBudgetWHI1637(t *testing.T) {
 	assertObsBounded := func(label string, startIdx, maxCount int, wantSince string) {
 		t.Helper()
 		obsGuard.assertPrefixCount(t, startIdx+maxCount)
+		if turnActions > maxTurnActions {
+			t.Fatalf("%s dispatched %d action(s) before retry (max %d)", label, turnActions, maxTurnActions)
+		}
 		got := obsCalls[startIdx:]
 		if len(got) > maxCount {
 			t.Fatalf("%s issued %d get_window_state call(s) before retry (max %d): %+v", label, len(got), maxCount, got)
@@ -15326,6 +15377,7 @@ func TestWindowAutoDiffAcrossActionsAndKeyframeBudgetWHI1637(t *testing.T) {
 		lastSnap = ""
 
 		// Turn 1: full observe delivers slimmed keyframe while preserving grounding semantics.
+		turnActions, maxTurnActions = 0, 0
 		res1, err := r.Exec(t.Context(), t.Context(), `return await ui.window(55, 10).observe();`)
 		assertObsBounded("Turn 1", 0, 1, "")
 		if err != nil {
@@ -15386,6 +15438,7 @@ func TestWindowAutoDiffAcrossActionsAndKeyframeBudgetWHI1637(t *testing.T) {
 		prevVisibleSnap := "s0001"
 		for turn := 2; turn <= 8; turn++ {
 			beforeObs := len(obsCalls)
+			turnActions, maxTurnActions = 0, 1
 			res, execErr := r.Exec(t.Context(), t.Context(), `
 let v = await ui.window(55, 10).observe();
 if (!v.text.includes("System_Anchor_Label")) throw new Error("observe lost merged full text");
@@ -15438,6 +15491,7 @@ return v;
 		// Turn 9 (8th consecutive delta): hits MAX_CONSECUTIVE_WINDOW_DELTAS=8 -> emits fresh
 		// compact keyframe with clean header (no since_status=diff) and resets chain depth.
 		beforeTurn9 := len(obsCalls)
+		turnActions, maxTurnActions = 0, 1
 		res9, err := r.Exec(t.Context(), t.Context(), `let v = await ui.window(55, 10).observe(); return await v.click(5);`)
 		assertObsBounded("Turn 9", beforeTurn9, 1, "latest")
 		if err != nil {
@@ -15470,6 +15524,7 @@ return v;
 		// Turn 10: resumes since:"latest" diff immediately after the Turn 9 keyframe refresh,
 		// including through a successful soft expectation envelope ({ok, view, expected}).
 		beforeTurn10 := len(obsCalls)
+		turnActions, maxTurnActions = 0, 1
 		res10, err := r.Exec(t.Context(), t.Context(), `
 let v = await ui.window(55, 10).observe();
 v = await v.click(5);
@@ -15509,6 +15564,7 @@ return await v.expect("System_Anchor_Label", { timeout: 0, soft: true });
 		// Turn 11: chained 2-action script must NOT return an orphaned diff against unseen
 		// intermediate snapshot; instead emits a compact keyframe so Turn 12 resumes since:"latest".
 		beforeTurn11 := len(obsCalls)
+		turnActions, maxTurnActions = 0, 2
 		res11, err := r.Exec(t.Context(), t.Context(), `let v = await ui.window(55, 10).observe(); v = await v.click(5); v = await v.click(6); return v;`)
 		assertObsBounded("Turn 11", beforeTurn11, 1, "latest")
 		if err != nil {
@@ -15527,6 +15583,7 @@ return await v.expect("System_Anchor_Label", { timeout: 0, soft: true });
 			t.Fatalf("Turn 11 chained actions must emit compact keyframe, got:\n%s", view11.Text)
 		}
 		beforeTurn12 := len(obsCalls)
+		turnActions, maxTurnActions = 0, 1
 		_, err = r.Exec(t.Context(), t.Context(), `let v = await ui.window(55, 10).observe(); return await v.click(5);`)
 		assertObsBounded("Turn 12", beforeTurn12, 1, "latest")
 		if err != nil {
@@ -15540,6 +15597,7 @@ return await v.expect("System_Anchor_Label", { timeout: 0, soft: true });
 		// immediately clears deliveredToModel for 55:10 so the next observe() does a full read,
 		// and mixed pure-observe no_change + action diff turns share the unified 8-delta budget.
 		beforeInv := len(obsCalls)
+		turnActions, maxTurnActions = 0, 0
 		invRes, invErr := r.ExecWithInvalidatedWindows(t.Context(), t.Context(), `return await ui.window(55, 10).observe();`, []string{"55:10"})
 		assertObsBounded("ExecWithInvalidatedWindows", beforeInv, 1, "")
 		if invErr != nil {
@@ -15561,8 +15619,10 @@ return await v.expect("System_Anchor_Label", { timeout: 0, soft: true });
 			var mixedRes Result
 			var mixedErr error
 			if stepIdx%2 == 1 {
+				turnActions, maxTurnActions = 0, 0
 				mixedRes, mixedErr = r.Exec(t.Context(), t.Context(), `return await ui.window(55, 10).observe();`)
 			} else {
+				turnActions, maxTurnActions = 0, 1
 				mixedRes, mixedErr = r.Exec(t.Context(), t.Context(), `let v = await ui.window(55, 10).observe(); return await v.click(5);`)
 			}
 			assertObsBounded(fmt.Sprintf("mixed delta step %d", stepIdx), beforeMixed, 1, "latest")
@@ -15580,6 +15640,7 @@ return await v.expect("System_Anchor_Label", { timeout: 0, soft: true });
 		}
 		// 8th mixed delta (a pure observe() no_change) must trigger unified keyframe refresh.
 		beforeRefresh := len(obsCalls)
+		turnActions, maxTurnActions = 0, 0
 		mixedRefreshRes, err := r.Exec(t.Context(), t.Context(), `return await ui.window(55, 10).observe();`)
 		assertObsBounded("8th mixed refresh", beforeRefresh, 1, "latest")
 		if err != nil {
@@ -15598,8 +15659,12 @@ return await v.expect("System_Anchor_Label", { timeout: 0, soft: true });
 
 		// Explicit v.full() and observe({compact: false}) bypass auto-diff and return raw attributes.
 		beforeFull := len(obsCalls)
+		turnActions, maxTurnActions = 0, 0
 		resFull, err := r.Exec(t.Context(), t.Context(), `const v = await ui.window(55, 10).observe(); return await v.full();`)
 		obsGuard.assertPrefixCount(t, beforeFull+2)
+		if turnActions != 0 {
+			t.Fatalf("v.full() dispatched %d forbidden action(s) before retry", turnActions)
+		}
 		fullObs := obsCalls[beforeFull:]
 		if len(fullObs) > 2 {
 			t.Fatalf("v.full() issued %d get_window_state calls before retry (max 2): %+v", len(fullObs), fullObs)
@@ -15620,6 +15685,7 @@ return await v.expect("System_Anchor_Label", { timeout: 0, soft: true });
 			t.Fatalf("v.full() must keep raw uncompacted attributes: %s", resFull.Value)
 		}
 		beforeNoCompact := len(obsCalls)
+		turnActions, maxTurnActions = 0, 0
 		resNoCompact, err := r.Exec(t.Context(), t.Context(), `return await ui.window(55, 10).observe({ compact: false });`)
 		assertObsBounded("observe({compact:false})", beforeNoCompact, 1, "")
 		if err != nil {
@@ -15634,6 +15700,7 @@ return await v.expect("System_Anchor_Label", { timeout: 0, soft: true });
 
 		// Raw ui.computer.get_window_state() is wire-slimmed under mask=true unless full_output:true is set.
 		beforeRawSlim := len(obsCalls)
+		turnActions, maxTurnActions = 0, 0
 		rawSlimRes, err := r.Exec(t.Context(), t.Context(), `return await ui.computer.get_window_state({pid: 55, window_id: 10});`)
 		assertObsBounded("raw get_window_state", beforeRawSlim, 1, "")
 		if err != nil {
@@ -15643,6 +15710,7 @@ return await v.expect("System_Anchor_Label", { timeout: 0, soft: true });
 			t.Fatalf("raw ui.computer.get_window_state should be wire-slimmed under mask=true: %s", rawSlimRes.Value)
 		}
 		beforeRawFull := len(obsCalls)
+		turnActions, maxTurnActions = 0, 0
 		rawFullRes, err := r.Exec(t.Context(), t.Context(), `return await ui.computer.get_window_state({pid: 55, window_id: 10, full_output: true});`)
 		assertObsBounded("raw get_window_state full_output", beforeRawFull, 1, "")
 		if err != nil {
@@ -15671,6 +15739,7 @@ return await v.expect("System_Anchor_Label", { timeout: 0, soft: true });
 		obsGuard.reset("WHI-1637 legacy rollback", "", "latest", "")
 		snapSeq = 0
 		lastSnap = ""
+		turnActions, maxTurnActions = 0, 0
 		legacyTurn1, err := rLegacy.Exec(t.Context(), t.Context(), `return await ui.window(55, 10).observe();`)
 		assertObsBounded("legacy Turn 1", 0, 1, "")
 		if err != nil {
@@ -15683,6 +15752,7 @@ return await v.expect("System_Anchor_Label", { timeout: 0, soft: true });
 			t.Fatalf("mask=false rollback must retain raw attributes: %s", legacyTurn1.Value)
 		}
 		beforeLegacy2 := len(obsCalls)
+		turnActions, maxTurnActions = 0, 1
 		legacyTurn2, err := rLegacy.Exec(t.Context(), t.Context(), `let v = await ui.window(55, 10).observe(); v = await v.click(5); ui.emit(v); return v.text;`)
 		assertObsBounded("legacy Turn 2", beforeLegacy2, 1, "latest")
 		if err != nil {
@@ -15695,6 +15765,7 @@ return await v.expect("System_Anchor_Label", { timeout: 0, soft: true });
 			t.Fatalf("mask=false rollback must keep legacy full expansion on action: %s", legacyTurn2.Value)
 		}
 		beforeLegacy3 := len(obsCalls)
+		turnActions, maxTurnActions = 0, 0
 		_, err = rLegacy.Exec(t.Context(), t.Context(), `return await ui.window(55, 10).observe();`)
 		assertObsBounded("legacy Turn 3", beforeLegacy3, 1, "")
 		if err != nil {
@@ -15715,6 +15786,8 @@ func TestWindowSessionVolumeBenchmarkWHI1637(t *testing.T) {
 	runSession := func(maskEnabled bool) (totalChars int, totalWireJSONBytes int, medianChars int, maxChars int, sinceHits int, totalObsAfterFirst int) {
 		snapSeq := 0
 		lastSnap := ""
+		curTurn := 0
+		actionCalls := 0
 		wantSince := make([]string, totalTurns)
 		if maskEnabled {
 			for i := 1; i < totalTurns; i++ {
@@ -15729,6 +15802,9 @@ func TestWindowSessionVolumeBenchmarkWHI1637(t *testing.T) {
 			"windows",
 			map[string]bool{"mask": maskEnabled},
 			func(_ context.Context, c Call) (json.RawMessage, error) {
+				if c.Namespace != "computer" {
+					return nil, benchGuard.recordForbiddenCall(c, fmt.Sprintf("benchmark Turn %d non-computer call", curTurn))
+				}
 				switch c.Method {
 				case "get_window_state":
 					sinceVal, decodeErr := benchGuard.recordRead(c)
@@ -15759,6 +15835,16 @@ func TestWindowSessionVolumeBenchmarkWHI1637(t *testing.T) {
 						"content": []map[string]string{{"type": "text", "text": buildRealisticWindowsUIATree(snap, snapSeq)}},
 					})
 				case "click", "press_key", "type_text":
+					if curTurn == 1 {
+						return nil, benchGuard.recordForbiddenCall(c, "benchmark Turn 1 must be read-only")
+					}
+					if curTurn%3 == 0 && c.Method != "press_key" {
+						return nil, benchGuard.recordForbiddenCall(c, fmt.Sprintf("benchmark Turn %d expected press_key", curTurn))
+					}
+					if curTurn%3 != 0 && c.Method != "click" {
+						return nil, benchGuard.recordForbiddenCall(c, fmt.Sprintf("benchmark Turn %d expected click", curTurn))
+					}
+					actionCalls++
 					snapSeq++
 					snap := fmt.Sprintf("s%04d", snapSeq)
 					prev := lastSnap
@@ -15774,7 +15860,7 @@ func TestWindowSessionVolumeBenchmarkWHI1637(t *testing.T) {
 						},
 					})
 				default:
-					return nil, errors.New("unexpected call: " + c.Method)
+					return nil, benchGuard.recordForbiddenCall(c, fmt.Sprintf("benchmark Turn %d unexpected method", curTurn))
 				}
 			},
 			Limits{},
@@ -15787,6 +15873,8 @@ func TestWindowSessionVolumeBenchmarkWHI1637(t *testing.T) {
 			benchGuard.reset(fmt.Sprintf("WHI-1637 benchmark (mask=%v)", maskEnabled), wantSince...)
 			snapSeq = 0
 			lastSnap = ""
+			curTurn = 0
+			actionCalls = 0
 			totalChars = 0
 			totalWireJSONBytes = 0
 			medianChars = 0
@@ -15795,6 +15883,11 @@ func TestWindowSessionVolumeBenchmarkWHI1637(t *testing.T) {
 			totalObsAfterFirst = 0
 			perTurn := make([]int, 0, totalTurns)
 			for turn := 1; turn <= totalTurns; turn++ {
+				curTurn = turn
+				beforeSnap := snapSeq
+				beforeActions := actionCalls
+				beforeObs := totalObsAfterFirst
+				beforeSince := sinceHits
 				var code string
 				if turn == 1 {
 					code = `return await ui.window(55, 10).observe();`
@@ -15805,10 +15898,30 @@ func TestWindowSessionVolumeBenchmarkWHI1637(t *testing.T) {
 				}
 				res, err := r.Exec(t.Context(), t.Context(), code)
 				benchGuard.assertPrefixCount(t, turn)
+				snapDelta := snapSeq - beforeSnap
+				actionDelta := actionCalls - beforeActions
+				if turn == 1 {
+					if snapDelta > 1 || actionDelta != 0 || totalObsAfterFirst != 0 || sinceHits != 0 {
+						t.Fatalf("benchmark Turn 1 (mask=%v) violated read-only bounds before retry: snapDelta=%d actions=%d obsAfter=%d since=%d", maskEnabled, snapDelta, actionDelta, totalObsAfterFirst, sinceHits)
+					}
+				} else {
+					if snapDelta > 2 || actionDelta > 1 || totalObsAfterFirst-beforeObs > 1 || sinceHits-beforeSince > 1 {
+						t.Fatalf("benchmark Turn %d (mask=%v) violated turn bounds before retry: snapDelta=%d actions=%d obsDelta=%d sinceDelta=%d", turn, maskEnabled, snapDelta, actionDelta, totalObsAfterFirst-beforeObs, sinceHits-beforeSince)
+					}
+				}
 				if err != nil {
 					return err
 				}
 				benchGuard.assertCount(t, turn)
+				if turn == 1 {
+					if snapDelta != 1 || actionDelta != 0 {
+						t.Fatalf("benchmark Turn 1 (mask=%v) expected 1 read and 0 actions, got snapDelta=%d actions=%d", maskEnabled, snapDelta, actionDelta)
+					}
+				} else {
+					if snapDelta != 2 || actionDelta != 1 {
+						t.Fatalf("benchmark Turn %d (mask=%v) expected 1 read and 1 action, got snapDelta=%d actions=%d", turn, maskEnabled, snapDelta, actionDelta)
+					}
+				}
 				totalWireJSONBytes += len(res.Value)
 				var out struct {
 					Text string `json:"text"`
