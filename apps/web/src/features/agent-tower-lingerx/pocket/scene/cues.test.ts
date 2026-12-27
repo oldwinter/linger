@@ -110,6 +110,69 @@ describe("Studio completion versions", () => {
     second.cues.observe(snapshot(11, running), snapshot(12, stale), 2400);
     expect(second.tick(2740)).toBe(0);
   });
+  it("keeps the original nod phase when metadata advances the same done work", () => {
+    const { cues, tick } = actor();
+    const first = snapshot(2, { ...done, task: "t1", completedAt: stamp(2) });
+    const edited = snapshot(4, {
+      ...done,
+      key: twin.key,
+      label: "Nova'2",
+      completedAt: stamp(4),
+    });
+    cues.observe(snapshot(1, running), first, 0);
+    expect(tick(340)).toBeCloseTo(0.32);
+    cues.observe(first, edited, 350);
+    expect(tick(620)).toBeCloseTo(0.32 * Math.sin((Math.PI * 620) / 680) ** 2);
+    expect(tick(690)).toBe(0);
+  });
+  it("records done edits without replaying them across a task refresh, then permits a real rerun", () => {
+    const { cues, tick } = actor();
+    const first = snapshot(2, { ...done, completedAt: stamp(2) });
+    const edit = { ...done, completedAt: stamp(4) };
+    const edited = snapshot(4, edit);
+    cues.observe(snapshot(1, running), first, 0);
+    expect(tick(340)).toBeCloseTo(0.32);
+    cues.observe(first, edited, 1200);
+    expect(tick(1540)).toBe(0);
+    const again = snapshot(5, running);
+    cues.observe(edited, again, 2400);
+    cues.observe(again, snapshot(5, edit), 3600);
+    expect(tick(3940)).toBe(0);
+    const active = snapshot(6, running);
+    cues.observe(snapshot(5, edit), active, 4800);
+    cues.observe(active, snapshot(7, { ...done, completedAt: stamp(7) }), 6000);
+    expect(tick(6340)).toBeCloseTo(0.32);
+  });
+  it("does not rearm a historical done seat on reentry, resume or a stale working poll", () => {
+    for (const flags of [
+      {},
+      { reduce: true },
+      { pocket: { suspended: true } },
+    ]) {
+      const { cues, tick } = actor();
+      const first = snapshot(2, { ...done, completedAt: stamp(2) });
+      const muted = { ...first, ...flags };
+      cues.observe(undefined, muted, 0);
+      cues.observe(muted, first, 50);
+      const edited = snapshot(4, { ...done, completedAt: stamp(4) });
+      cues.observe(first, edited, 1200);
+      expect(tick(1540)).toBe(0);
+      const late = snapshot(3, running);
+      cues.observe(edited, late, 2400);
+      cues.observe(late, snapshot(6, { ...done, completedAt: stamp(6) }), 3600);
+      expect(tick(3940)).toBe(0);
+    }
+  });
+  it("does not let an out-of-order done poll hide an observed rerun", () => {
+    const { cues, tick } = actor();
+    const first = snapshot(2, { ...done, completedAt: stamp(2) });
+    const active = snapshot(4, running);
+    cues.observe(undefined, first, 0);
+    cues.observe(first, active, 1200);
+    cues.observe(active, first, 2400);
+    cues.observe(first, snapshot(5, { ...done, completedAt: stamp(5) }), 3600);
+    expect(tick(3940)).toBeCloseTo(0.32);
+  });
   it("plays a completion once across stale running polls but allows a newer completion of the same work", () => {
     const { cues, tick } = actor();
     const start = snapshot(1, running);
