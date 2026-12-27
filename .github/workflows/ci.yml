@@ -219,9 +219,9 @@ jobs:
       - uses: actions/cache/restore@v6
         with:
           path: .cache/web-eslintcache
-          key: web-eslint-${{ runner.os }}-${{ hashFiles('eslint.config.mjs', 'pnpm-lock.yaml', 'apps/web/tsconfig.json', 'tsconfig.base.json') }}-${{ github.sha }}
+          key: web-eslint-${{ runner.os }}-v2-${{ hashFiles('eslint.config.mjs', 'pnpm-lock.yaml', 'apps/web/tsconfig.json', 'tsconfig.base.json', 'scripts/lint-web.mjs') }}-${{ github.sha }}
           restore-keys: |
-            web-eslint-${{ runner.os }}-${{ hashFiles('eslint.config.mjs', 'pnpm-lock.yaml', 'apps/web/tsconfig.json', 'tsconfig.base.json') }}-
+            web-eslint-${{ runner.os }}-v2-${{ hashFiles('eslint.config.mjs', 'pnpm-lock.yaml', 'apps/web/tsconfig.json', 'tsconfig.base.json', 'scripts/lint-web.mjs') }}-
       - name: Lint @linger/web
         shell: bash
         run: |
@@ -233,12 +233,12 @@ jobs:
             *) export NODE_OPTIONS="${NODE_OPTIONS:+${NODE_OPTIONS} }--max-old-space-size=6144" ;;
           esac
           mkdir -p .cache
-          make check-web-lint WEB_ESLINT_ARGS="--cache --cache-location ../../.cache/web-eslintcache --cache-strategy content"
+          WEB_LINT_CONCURRENCY=2 make check-web-lint WEB_ESLINT_ARGS="--cache --cache-location ../../.cache/web-eslintcache --cache-strategy content"
       - uses: actions/cache/save@v6
         if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
         with:
           path: .cache/web-eslintcache
-          key: web-eslint-${{ runner.os }}-${{ hashFiles('eslint.config.mjs', 'pnpm-lock.yaml', 'apps/web/tsconfig.json', 'tsconfig.base.json') }}-${{ github.sha }}
+          key: web-eslint-${{ runner.os }}-v2-${{ hashFiles('eslint.config.mjs', 'pnpm-lock.yaml', 'apps/web/tsconfig.json', 'tsconfig.base.json', 'scripts/lint-web.mjs') }}-${{ github.sha }}
 
   web-typecheck-doctor:
     name: web typecheck & doctor
