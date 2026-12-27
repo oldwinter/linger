@@ -43,9 +43,17 @@ class LingerFastEngineManager(
     private val localNotesProvider: () -> List<LocalSearchSnippet> = { emptyList() },
     private val bridge: LingerInferNativeBridge = AndroidLingerInferNativeBridge(),
     private val sdkIntProvider: () -> Int = { Build.VERSION.SDK_INT },
+    private val htpRuntimeDirProvider: () -> String? = { null },
+    private val nowMsProvider: () -> Long = { System.nanoTime() / 1_000_000L },
+    private val thermalProbeTtlMs: Long = ThermalProbeCache.DEFAULT_TTL_MS,
 ) : OnDeviceInferenceEngine {
 
     private val json = Json { ignoreUnknownKeys = true }
+    private val thermalProbeCache = ThermalProbeCache(
+        ttlMs = thermalProbeTtlMs,
+        nowMs = nowMsProvider,
+        probe = { hardwareProvider().thermalStatus },
+    )
     private val executor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "linger-fast-ggml").apply {
             isDaemon = true
@@ -62,6 +70,9 @@ class LingerFastEngineManager(
 
     @Volatile
     private var nativeHandle: Long = 0L
+
+    @Volatile
+    private var handleHtpRuntimeDir: String? = null
 
     @Volatile
     private var loadedSpec: OnDeviceModelSpec? = null
@@ -135,9 +146,16 @@ class LingerFastEngineManager(
     private val handleLifecycleLock = Any()
     private val closed = AtomicBoolean(false)
     private val generating = AtomicBoolean(false)
+    private val loadGeneration = AtomicLong(0L)
     private val requestSeqGen = AtomicLong(0L)
     private val activeRequestSeq = AtomicLong(0L)
     private val cancelledRequestSeq = AtomicLong(0L)
+
+    private enum class NonElasticTrimAction {
+        SKIP,
+        ELASTIC_TRIM,
+        EMIT_HUD,
+    }
 
     override val engineFamily: OnDeviceEngineFamily
         get() = OnDeviceEngineFamily.LINGER_FAST_GGML
@@ -179,16 +197,33 @@ class LingerFastEngineManager(
             "GGUF model file does not exist: ${modelFile.name}"
         }
         val mmprojPath = bundle.mmprojFile?.takeIf { it.isFile && it.length() > 0L }?.absolutePath
+        val detectedAbiVersion = runCatching { bridge.abiVersion() }
+            .getOrDefault(LingerInferNative.MIN_SUPPORTED_ABI_VERSION)
         val rawEngramFile = bundle.engramPleFile?.takeIf { it.isFile && it.length() > 0L }
-        val verifiedEngramPlePath = rawEngramFile
-            ?.takeIf { GgufEngramHeaderGuard.inspect(it).supported }
-            ?.absolutePath
+        val verifiedEngramPlePath = when {
+            rawEngramFile != null -> rawEngramFile
+                .takeIf { GgufEngramHeaderGuard.inspect(it, engineAbiVersion = detectedAbiVersion).supported }
+                ?.absolutePath
+            detectedAbiVersion >= LingerInferNative.ABI_VERSION_V3 && bundle.shardFiles.isNotEmpty() ->
+                bundle.shardFiles
+                    .firstOrNull { shard ->
+                        shard.isFile && shard.length() > 0L &&
+                            GgufEngramHeaderGuard.inspect(
+                                file = shard,
+                                engineAbiVersion = detectedAbiVersion,
+                                requireExplicitPleTensor = true,
+                            ).supported
+                    }
+                    ?.absolutePath
+            else -> null
+        }
         val draftPath = bundle.draftFile?.takeIf { it.isFile && it.length() > 0L }?.absolutePath
         val expertsDirFile = bundle.expertsDir?.takeIf { it.isDirectory }
         val expertsDirPath = expertsDirFile?.absolutePath
         val expertsPackActive = expertsDirFile != null && File(expertsDirFile, "experts_manifest.json").isFile
         val engramOffloadActive = verifiedEngramPlePath != null
         val htpDirPath = options.htpRuntimeDir?.trim()?.takeIf { it.isNotEmpty() }
+            ?: runCatching { htpRuntimeDirProvider() }.getOrNull()?.trim()?.takeIf { it.isNotEmpty() }
         val safeContext = options.maxContextTokens.coerceIn(MIN_CONTEXT_TOKENS, MAX_CONTEXT_TOKENS)
         val safeThreads = options.cpuThreads.coerceIn(1, 16)
         val safeVision = options.normalizedVisionResolution()
@@ -238,10 +273,13 @@ class LingerFastEngineManager(
         kvCacheDir.mkdirs()
         blacklistSentinelFile.parentFile?.mkdirs()
 
-        val handle = ensureHandleLocked()
-        if (loadedSpec != null) {
-            runCatching { bridge.unload(handle) }
-            clearLoadedStateLocked()
+        val handle = ensureHandleLocked(htpDirPath)
+        synchronized(handleLifecycleLock) {
+            loadGeneration.incrementAndGet()
+            if (loadedSpec != null) {
+                runCatching { bridge.unload(handle) }
+                clearLoadedStateLocked()
+            }
         }
 
         val nativeAccel = mapAccelerator(options.accelerator)
@@ -267,36 +305,48 @@ class LingerFastEngineManager(
                 throw IllegalStateException("Linger Fast GGML failed to load ${spec.displayName} (code=$rc)")
             }
         } catch (err: Throwable) {
-            clearLoadedStateLocked()
+            synchronized(handleLifecycleLock) {
+                clearLoadedStateLocked()
+            }
             throw err
         }
 
         val probe = runCatching {
-            DeviceHardwareInspector.parseNativeHardwareProbe(bridge.probeHardware(blacklistSentinelFile.absolutePath))
+            DeviceHardwareInspector.parseNativeHardwareProbe(
+                bridge.probeHardwareV3(blacklistSentinelFile.absolutePath, htpDirPath),
+            )
         }.getOrNull()
         val resolvedLabel = resolveBackendLabel(options.accelerator, probe)
 
-        loadedSpec = spec
-        loadedPrimaryPath = modelFile.absolutePath
-        loadedMmprojPath = mmprojPath
-        loadedEngramPlePath = verifiedEngramPlePath
-        loadedDraftPath = draftPath
-        loadedExpertsDirPath = expertsDirPath
-        hasActiveExpertsPack = expertsPackActive
-        hasActiveEngramOffload = engramOffloadActive
-        loadedFlashMoeRamBudgetMb = effectiveRamBudgetMb
-        loadedUseMmap = options.useMmap
-        loadedSpeculativeMode = effectiveSpecMode
-        loadedHtpRuntimeDir = htpDirPath
-        loadedContextTokens = safeContext
-        loadedAccelerator = options.accelerator
-        loadedKvQuant = options.kvCacheQuant
-        loadedVisionResolution = safeVision
-        backendLabel = resolvedLabel
-        lastResidentExpertsMb = 0
-        lastParkedExpertsMb = 0
-        lastParkElapsedMs = 0L
-        currentMemoryTrimState = MEMORY_TRIM_STATE_NORMAL
+        synchronized(handleLifecycleLock) {
+            if (closed.get() || nativeHandle != handle) {
+                runCatching { bridge.unload(handle) }
+                clearLoadedStateLocked()
+                throw IllegalStateException("Linger Fast GGML engine was closed during model load")
+            }
+            hasActiveExpertsPack = expertsPackActive
+            hasActiveEngramOffload = engramOffloadActive
+            loadedPrimaryPath = modelFile.absolutePath
+            loadedMmprojPath = mmprojPath
+            loadedEngramPlePath = verifiedEngramPlePath
+            loadedDraftPath = draftPath
+            loadedExpertsDirPath = expertsDirPath
+            loadedFlashMoeRamBudgetMb = effectiveRamBudgetMb
+            loadedUseMmap = options.useMmap
+            loadedSpeculativeMode = effectiveSpecMode
+            loadedHtpRuntimeDir = htpDirPath
+            loadedContextTokens = safeContext
+            loadedAccelerator = options.accelerator
+            loadedKvQuant = options.kvCacheQuant
+            loadedVisionResolution = safeVision
+            backendLabel = resolvedLabel
+            lastResidentExpertsMb = 0
+            lastParkedExpertsMb = 0
+            lastParkElapsedMs = 0L
+            currentMemoryTrimState = MEMORY_TRIM_STATE_NORMAL
+            loadedSpec = spec
+            loadGeneration.incrementAndGet()
+        }
 
         EngineLoadResult(
             modelId = spec.id,
@@ -476,17 +526,32 @@ class LingerFastEngineManager(
         cancelActiveGeneration()
         if (closed.get()) return
         withContext(dispatcher) {
-            if (closed.get()) return@withContext
-            val handle = nativeHandle
-            if (handle != 0L) {
-                runCatching { bridge.unload(handle) }
+            synchronized(handleLifecycleLock) {
+                if (closed.get()) return@synchronized
+                val handle = nativeHandle
+                if (handle != 0L) {
+                    runCatching { bridge.unload(handle) }
+                }
+                clearLoadedStateLocked()
             }
-            clearLoadedStateLocked()
         }
     }
 
     override fun setHudTelemetryListener(listener: ((LiveInferenceHudSample) -> Unit)?) {
         hudTelemetryListener.set(listener)
+    }
+
+    override fun resetHtpSafeMode(): Boolean = resetHtpSafeMode(
+        runCatching { htpRuntimeDirProvider() }.getOrNull(),
+    )
+
+    fun resetHtpSafeMode(htpRuntimeDir: String?): Boolean {
+        if (closed.get() || !isSupportedOnDevice()) return false
+        val loadRes = runCatching { bridge.ensureAvailable() }.getOrNull() ?: return false
+        if (!loadRes.loaded) return false
+        val cleanDir = htpRuntimeDir?.trim()?.takeIf { it.isNotEmpty() }
+            ?: loadedHtpRuntimeDir
+        return runCatching { bridge.resetHtpSafeMode(cleanDir) == 0 }.getOrDefault(false)
     }
 
     override fun parkExpertMemory(targetBudgetBytes: Long): ExpertMemoryParkResult {
@@ -528,6 +593,8 @@ class LingerFastEngineManager(
         val safeLevel = level.coerceAtLeast(0)
         if (safeLevel == 0) return
 
+        val scheduledGen = loadGeneration.get()
+        val wasLoadedWhenScheduled = loadedSpec != null
         val elasticMoe = isElasticMoeLoaded()
         val trimStateLabel = overrideTrimStateLabel ?: classifyTrimStateLabel(safeLevel)
 
@@ -551,23 +618,43 @@ class LingerFastEngineManager(
 
         // Dense / single-GGUF / non-elastic model safety net: preserve safe cancel + unload on
         // critical trim / onLowMemory to prevent OOM (and never emit a false "parked" HUD state).
-        val shouldUnload = safeLevel >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
-            (!generating.get() && safeLevel >= ComponentCallbacks2.TRIM_MEMORY_MODERATE)
-        if (safeLevel >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL) {
+        // Re-check live elastic policy & loadGeneration inside handleLifecycleLock so a trim
+        // arriving mid-load never unloads a newly loaded elastic or next-generation model.
+        if (wasLoadedWhenScheduled && safeLevel >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL) {
             cancelActiveGeneration()
         }
         runCatching {
             executor.execute {
-                if (closed.get()) return@execute
-                val h = nativeHandle
-                if (h == 0L || loadedSpec == null) return@execute
-                runCatching { bridge.trimMemory(h, safeLevel) }
-                if (shouldUnload) {
-                    runCatching { bridge.unload(h) }
-                    clearLoadedStateLocked()
-                } else {
-                    currentMemoryTrimState = trimStateLabel
-                    emitMemoryProtectionHudUpdate(trimStateLabel)
+                val action = synchronized(handleLifecycleLock) {
+                    if (closed.get()) return@synchronized NonElasticTrimAction.SKIP
+                    val h = nativeHandle
+                    if (h == 0L || loadedSpec == null) return@synchronized NonElasticTrimAction.SKIP
+                    val currentGen = loadGeneration.get()
+                    val stalePreLoad = !wasLoadedWhenScheduled || scheduledGen != currentGen
+                    if (isElasticMoeLoaded()) {
+                        return@synchronized NonElasticTrimAction.ELASTIC_TRIM
+                    }
+                    if (stalePreLoad) {
+                        return@synchronized NonElasticTrimAction.SKIP
+                    }
+                    val shouldUnload = safeLevel >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
+                        (!generating.get() && safeLevel >= ComponentCallbacks2.TRIM_MEMORY_MODERATE)
+                    runCatching { bridge.trimMemory(h, safeLevel) }
+                    if (shouldUnload) {
+                        runCatching { bridge.unload(h) }
+                        clearLoadedStateLocked()
+                        NonElasticTrimAction.SKIP
+                    } else {
+                        currentMemoryTrimState = trimStateLabel
+                        NonElasticTrimAction.EMIT_HUD
+                    }
+                }
+                when (action) {
+                    NonElasticTrimAction.ELASTIC_TRIM ->
+                        executeElasticTrimSinglePassSafe(safeLevel, trimStateLabel)
+                    NonElasticTrimAction.EMIT_HUD ->
+                        emitMemoryProtectionHudUpdate(trimStateLabel)
+                    NonElasticTrimAction.SKIP -> Unit
                 }
             }
         }
@@ -655,7 +742,7 @@ class LingerFastEngineManager(
 
     private fun emitMemoryProtectionHudUpdate(trimStateLabel: String) {
         val listener = hudTelemetryListener.get() ?: return
-        val thermal = runCatching { hardwareProvider().thermalStatus }.getOrDefault("nominal")
+        val thermal = thermalProbeCache.get()
         val base = lastEmittedHud.get() ?: LiveInferenceHudSample(
             phase = if (generating.get()) HudSamplePhase.DECODE else HudSamplePhase.IDLE,
             contextCapacityTokens = loadedContextTokens,
@@ -687,8 +774,8 @@ class LingerFastEngineManager(
                         runCatching { bridge.destroy(h) }
                         nativeHandle = 0L
                     }
+                    clearLoadedStateLocked()
                 }
-                clearLoadedStateLocked()
             }.get()
         }
         closed.set(true)
@@ -728,6 +815,8 @@ class LingerFastEngineManager(
         lastParkElapsedMs = 0L
         currentMemoryTrimState = MEMORY_TRIM_STATE_NORMAL
         lastEmittedHud.set(null)
+        pendingElasticTrimLevel.set(0)
+        pendingElasticTrimLabel.set(null)
     }
 
     private fun ensureApiAndNativeLoaded() {
@@ -745,21 +834,37 @@ class LingerFastEngineManager(
         }
     }
 
-    private fun ensureHandleLocked(): Long {
+    private fun ensureHandleLocked(htpRuntimeDir: String? = null): Long {
         if (closed.get()) {
             throw IllegalStateException("Linger Fast GGML engine has been closed")
         }
+        val normalizedHtp = htpRuntimeDir?.trim()?.takeIf { it.isNotEmpty() }
         val existing = nativeHandle
-        if (existing != 0L) return existing
-        val created = bridge.create(
+        if (existing != 0L) {
+            if (handleHtpRuntimeDir == normalizedHtp) {
+                return existing
+            }
+            synchronized(handleLifecycleLock) {
+                if (loadedSpec != null) {
+                    runCatching { bridge.unload(existing) }
+                    clearLoadedStateLocked()
+                }
+                runCatching { bridge.destroy(existing) }
+                nativeHandle = 0L
+                handleHtpRuntimeDir = null
+            }
+        }
+        val created = bridge.createV3(
             kvCacheDir = kvCacheDir.absolutePath,
             blacklistPath = blacklistSentinelFile.absolutePath,
+            htpRuntimeDir = normalizedHtp,
         )
         if (created == 0L) {
             throw IllegalStateException("Failed to create Linger Fast GGML native engine handle")
         }
         synchronized(handleLifecycleLock) {
             nativeHandle = created
+            handleHtpRuntimeDir = normalizedHtp
         }
         return created
     }
@@ -798,7 +903,7 @@ class LingerFastEngineManager(
             }
 
             override fun onHudSample(sampleJson: String) {
-                val thermal = runCatching { hardwareProvider().thermalStatus }.getOrDefault("nominal")
+                val thermal = thermalProbeCache.get()
                 val parsed = parseHudSample(sampleJson, thermal) ?: return
                 lastHud = parsed
                 lastEmittedHud.set(parsed)
@@ -994,8 +1099,10 @@ class LingerFastEngineManager(
             configuredBudgetMb: Int,
         ): Int {
             if (targetBudgetBytes <= 0L) return 0
-            val targetBudgetMb = (targetBudgetBytes / BYTES_PER_MIB).toInt().coerceAtLeast(0)
-            if (targetBudgetMb == 0) return 0
+            val wholeMib = targetBudgetBytes / BYTES_PER_MIB
+            val hasRemainder = (targetBudgetBytes % BYTES_PER_MIB) != 0L
+            val ceilingMibLong = if (hasRemainder && wholeMib < Long.MAX_VALUE) wholeMib + 1L else wholeMib
+            val targetBudgetMb = ceilingMibLong.coerceIn(1L, Int.MAX_VALUE.toLong()).toInt()
             val baselineMb = if (currentResidentMb > 0) currentResidentMb else configuredBudgetMb
             if (baselineMb <= 0) return targetBudgetMb
             if (baselineMb <= targetBudgetMb) return -1
@@ -1060,19 +1167,31 @@ class LingerFastEngineManager(
         internal fun resolveBackendLabel(
             requested: AcceleratorPreference,
             probe: NativeHardwareProbeInfo?,
-        ): String = when (requested) {
-            AcceleratorPreference.CPU -> "CPU (GGML)"
-            AcceleratorPreference.NPU -> "Hexagon HTP"
-            AcceleratorPreference.GPU -> {
-                val gpu = probe?.vulkanDeviceName?.takeIf { it.isNotBlank() }
-                if (gpu != null) "Vulkan ($gpu)" else "Vulkan GPU"
-            }
-            AcceleratorPreference.AUTO -> {
-                if (probe != null && probe.vulkanAvailable && !probe.vulkanBlacklisted) {
-                    val gpu = probe.vulkanDeviceName.takeIf { it.isNotBlank() }
-                    if (gpu != null) "Vulkan ($gpu)" else "Vulkan GPU"
-                } else {
-                    "CPU (GGML)"
+        ): String {
+            val htpActive = probe != null && probe.htpAvailable && !probe.htpSafeModeTripped &&
+                probe.activeBackend.equals("hexagon-htp", ignoreCase = true)
+            val htpArch = probe?.htpArchDetected?.trim().orEmpty()
+                .takeUnless { it.equals("none", ignoreCase = true) }
+                .orEmpty()
+            val vulkanLabel = probe?.vulkanDeviceName?.takeIf { it.isNotBlank() }
+                ?.let { "Vulkan ($it)" }
+                ?: "Vulkan GPU"
+            return when (requested) {
+                AcceleratorPreference.CPU -> "CPU (GGML)"
+                AcceleratorPreference.NPU -> when {
+                    probe?.htpSafeModeTripped == true -> "CPU (HTP safe mode)"
+                    htpActive && htpArch.isNotEmpty() -> "Hexagon HTP ($htpArch)"
+                    htpActive -> "Hexagon HTP"
+                    probe != null && probe.vulkanAvailable && !probe.vulkanBlacklisted -> vulkanLabel
+                    probe != null -> "CPU (GGML)"
+                    else -> "Hexagon HTP"
+                }
+                AcceleratorPreference.GPU -> vulkanLabel
+                AcceleratorPreference.AUTO -> when {
+                    htpActive && htpArch.isNotEmpty() -> "Hexagon HTP ($htpArch)"
+                    htpActive -> "Hexagon HTP"
+                    probe != null && probe.vulkanAvailable && !probe.vulkanBlacklisted -> vulkanLabel
+                    else -> "CPU (GGML)"
                 }
             }
         }

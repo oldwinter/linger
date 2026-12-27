@@ -20,6 +20,7 @@ import (
 )
 
 func TestPrefixWarmupSelectionStateAndDedup(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	mPoly := model("poly-one", "loaded")
 	mPoly["engine"] = "polystrata"
@@ -41,7 +42,7 @@ func TestPrefixWarmupSelectionStateAndDedup(t *testing.T) {
 	record := &recorder{}
 	library := New(Options{
 		Tool:             &fake.tool,
-		Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "PYTHONHOME": "/elsewhere", "PATH": os.Getenv("PATH")},
+		Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PYTHONHOME": "/elsewhere", "PATH": os.Getenv("PATH")},
 		JobDirectory:     filepath.Join(t.TempDir(), "jobs"),
 		Publish:          record.publish,
 		RuntimeChanged:   record.runtimeChanged,
@@ -125,6 +126,7 @@ func TestPrefixWarmupSelectionStateAndDedup(t *testing.T) {
 }
 
 func TestPrefixWarmupRetriesUnreadyOnRefresh(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	mPoly := model("poly-one", "loaded")
 	mPoly["engine"] = "polystrata"
@@ -136,7 +138,7 @@ func TestPrefixWarmupRetriesUnreadyOnRefresh(t *testing.T) {
 	record := &recorder{}
 	library := New(Options{
 		Tool:             &fake.tool,
-		Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "PYTHONHOME": "/elsewhere", "PATH": os.Getenv("PATH")},
+		Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PYTHONHOME": "/elsewhere", "PATH": os.Getenv("PATH")},
 		JobDirectory:     filepath.Join(t.TempDir(), "jobs"),
 		Publish:          record.publish,
 		RuntimeChanged:   record.runtimeChanged,
@@ -171,6 +173,7 @@ func TestPrefixWarmupRetriesUnreadyOnRefresh(t *testing.T) {
 }
 
 func TestPrefixWarmupCancelsOnLifecycleEvents(t *testing.T) {
+	t.Parallel()
 	newLoadedLibrary := func(t *testing.T) (*fakeTool, *Library, <-chan struct{}, <-chan struct{}) {
 		t.Helper()
 		fake := newFakeTool(t)
@@ -183,7 +186,7 @@ func TestPrefixWarmupCancelsOnLifecycleEvents(t *testing.T) {
 		record := &recorder{}
 		library := New(Options{
 			Tool:             &fake.tool,
-			Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "PYTHONHOME": "/elsewhere", "PATH": os.Getenv("PATH")},
+			Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PYTHONHOME": "/elsewhere", "PATH": os.Getenv("PATH")},
 			JobDirectory:     filepath.Join(t.TempDir(), "jobs"),
 			Publish:          record.publish,
 			RuntimeChanged:   record.runtimeChanged,
@@ -270,6 +273,7 @@ func TestPrefixWarmupCancelsOnLifecycleEvents(t *testing.T) {
 }
 
 func TestPrefixWarmupWaitsForConcurrencyProbeOverlay(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	probeGate := make(chan struct{})
 	probeEntered := make(chan struct{}, 1)
@@ -305,7 +309,7 @@ func TestPrefixWarmupWaitsForConcurrencyProbeOverlay(t *testing.T) {
 	record := &recorder{}
 	library := New(Options{
 		Tool:                &fake.tool,
-		Environment:         map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "PYTHONHOME": "/elsewhere", "PATH": os.Getenv("PATH")},
+		Environment:         map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PYTHONHOME": "/elsewhere", "PATH": os.Getenv("PATH")},
 		JobDirectory:        filepath.Join(t.TempDir(), "jobs"),
 		ProbeCacheDirectory: t.TempDir(),
 		Publish:             record.publish,
@@ -339,19 +343,34 @@ func TestPrefixWarmupWaitsForConcurrencyProbeOverlay(t *testing.T) {
 }
 
 func TestPrefixWarmupDoesNotSpinAfterErrorUntilReload(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	mPoly := model("poly-err", "loaded")
 	mPoly["engine"] = "polystrata"
 	fake.write("status.json", status(mPoly))
 
+	var nowMu sync.Mutex
+	currentTime := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return currentTime
+	}
+	advance := func(d time.Duration) {
+		nowMu.Lock()
+		currentTime = currentTime.Add(d)
+		nowMu.Unlock()
+	}
+
 	var calls atomic.Int32
 	record := &recorder{}
 	library := New(Options{
 		Tool:             &fake.tool,
-		Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "PYTHONHOME": "/elsewhere", "PATH": os.Getenv("PATH")},
+		Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PYTHONHOME": "/elsewhere", "PATH": os.Getenv("PATH")},
 		JobDirectory:     filepath.Join(t.TempDir(), "jobs"),
 		Publish:          record.publish,
 		ProgressInterval: time.Second,
+		Now:              nowFn,
 		WarmupPrefix: func(context.Context, PrefixWarmupTarget) (bool, error) {
 			calls.Add(1)
 			return false, errors.New("boom")
@@ -360,26 +379,188 @@ func TestPrefixWarmupDoesNotSpinAfterErrorUntilReload(t *testing.T) {
 	t.Cleanup(library.Close)
 
 	library.Refresh(context.Background())
-	waitFor(t, "initial failing warmup", func() bool {
+	waitFor(t, "initial failing warmup records retry state without poisoning prefixWarmed", func() bool {
 		library.mu.Lock()
 		defer library.mu.Unlock()
+		retry, hasRetry := library.prefixWarmupRetries["poly-err"]
 		_, warmed := library.prefixWarmed["poly-err"]
-		return calls.Load() == 1 && len(library.prefixWarmups) == 0 && warmed
+		return calls.Load() == 1 && len(library.prefixWarmups) == 0 && !warmed && hasRetry && retry.attempts == 1
 	})
+
+	// Immediate Refresh during the 15s backoff cooldown must NOT spin.
 	library.Refresh(context.Background())
 	library.mu.Lock()
 	inFlight := len(library.prefixWarmups)
 	_, warmed := library.prefixWarmed["poly-err"]
+	retry := library.prefixWarmupRetries["poly-err"]
 	library.mu.Unlock()
-	if inFlight != 0 || !warmed {
-		t.Fatalf("error dedup state = (inFlight=%d, warmed=%t), want (0, true)", inFlight, warmed)
+	if inFlight != 0 || warmed {
+		t.Fatalf("backoff state = (inFlight=%d, warmed=%t), want (0, false)", inFlight, warmed)
 	}
 	if calls.Load() != 1 {
-		t.Fatalf("calls = %d, want 1 after error dedup", calls.Load())
+		t.Fatalf("calls = %d, want 1 during 15s cooldown", calls.Load())
 	}
+	if !retry.nextRetryAt.Equal(currentTime.Add(15 * time.Second)) {
+		t.Fatalf("nextRetryAt = %v, want +15s (%v)", retry.nextRetryAt, currentTime.Add(15*time.Second))
+	}
+
+	// Advance through all 3 bounded retries (15s -> 30s -> 60s), proving no hot loop before cooldowns.
+	for i, wait := range []time.Duration{15 * time.Second, 30 * time.Second, 60 * time.Second} {
+		wantCallsBefore := int32(i + 1)
+		advance(wait - time.Second)
+		library.Refresh(context.Background())
+		if calls.Load() != wantCallsBefore {
+			t.Fatalf("retry %d fired early: calls=%d, want %d", i+1, calls.Load(), wantCallsBefore)
+		}
+
+		advance(time.Second)
+		library.Refresh(context.Background())
+		wantCallsAfter := int32(i + 2)
+		waitFor(t, "bounded retry completes", func() bool {
+			library.mu.Lock()
+			defer library.mu.Unlock()
+			r := library.prefixWarmupRetries["poly-err"]
+			_, w := library.prefixWarmed["poly-err"]
+			return calls.Load() == wantCallsAfter && len(library.prefixWarmups) == 0 && !w && r.attempts == int(wantCallsAfter)
+		})
+	}
+
+	// After 3 retries (4 total attempts), same fingerprint stops retrying even hours later.
+	advance(2 * time.Hour)
+	library.Refresh(context.Background())
+	library.mu.Lock()
+	inFlightAfter := len(library.prefixWarmups)
+	_, warmedAfter := library.prefixWarmed["poly-err"]
+	library.mu.Unlock()
+	if inFlightAfter != 0 || warmedAfter || calls.Load() != 4 {
+		t.Fatalf("exhausted state = (inFlight=%d, warmed=%t, calls=%d), want (0, false, 4)", inFlightAfter, warmedAfter, calls.Load())
+	}
+
+	// Changing the fingerprint (e.g. context tokens) resets retry state immediately.
+	mPoly["context_tokens"] = 65536
+	fake.write("status.json", status(mPoly))
+	library.Refresh(context.Background())
+	waitFor(t, "fingerprint change resets retry state", func() bool {
+		library.mu.Lock()
+		defer library.mu.Unlock()
+		r := library.prefixWarmupRetries["poly-err"]
+		return calls.Load() == 5 && len(library.prefixWarmups) == 0 && r.attempts == 1
+	})
+}
+
+func TestPrefixWarmupTransientErrorRecoversAndMarksWarmed(t *testing.T) {
+	t.Run("recovers_on_retry_and_marks_prefixWarmed", func(t *testing.T) {
+		fake := newFakeTool(t)
+		mOMLX := model("qwen3.5-9b", "loaded")
+		mOMLX["engine"] = EngineOMLX
+		fake.write("status.json", status(mOMLX))
+
+		var nowMu sync.Mutex
+		currentTime := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+		nowFn := func() time.Time {
+			nowMu.Lock()
+			defer nowMu.Unlock()
+			return currentTime
+		}
+		advance := func(d time.Duration) {
+			nowMu.Lock()
+			currentTime = currentTime.Add(d)
+			nowMu.Unlock()
+		}
+
+		var calls atomic.Int32
+		record := &recorder{}
+		library := New(Options{
+			Tool:             &fake.tool,
+			Environment:      withFakeGoRace(map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "PYTHONHOME": "/elsewhere", "PATH": os.Getenv("PATH")}),
+			JobDirectory:     filepath.Join(t.TempDir(), "jobs"),
+			Publish:          record.publish,
+			ProgressInterval: time.Second,
+			Now:              nowFn,
+			WarmupOMLXPrefix: func(context.Context, PrefixWarmupTarget) (bool, error) {
+				if calls.Add(1) <= 2 {
+					return false, errors.New("transient startup fetch failure")
+				}
+				return true, nil
+			},
+		})
+		t.Cleanup(library.Close)
+
+		library.Refresh(context.Background())
+		waitFor(t, "attempt 1 fails", func() bool {
+			library.mu.Lock()
+			defer library.mu.Unlock()
+			_, warmed := library.prefixWarmed["qwen3.5-9b"]
+			return calls.Load() == 1 && len(library.prefixWarmups) == 0 && !warmed
+		})
+
+		// Retry 1 after 15s also fails -> next backoff is 30s.
+		advance(15 * time.Second)
+		library.Refresh(context.Background())
+		waitFor(t, "retry 1 fails", func() bool {
+			library.mu.Lock()
+			defer library.mu.Unlock()
+			_, warmed := library.prefixWarmed["qwen3.5-9b"]
+			return calls.Load() == 2 && len(library.prefixWarmups) == 0 && !warmed &&
+				library.prefixWarmupRetries["qwen3.5-9b"].attempts == 2
+		})
+
+		// Retry 2 after 30s succeeds -> marks prefixWarmed and clears retry state.
+		advance(30 * time.Second)
+		library.Refresh(context.Background())
+		waitFor(t, "retry 2 succeeds and marks prefixWarmed", func() bool {
+			library.mu.Lock()
+			defer library.mu.Unlock()
+			_, warmed := library.prefixWarmed["qwen3.5-9b"]
+			_, hasRetry := library.prefixWarmupRetries["qwen3.5-9b"]
+			return calls.Load() == 3 && len(library.prefixWarmups) == 0 && warmed && !hasRetry
+		})
+
+		// Further refreshes stay deduped once warmed.
+		advance(10 * time.Minute)
+		library.Refresh(context.Background())
+		if calls.Load() != 3 {
+			t.Fatalf("calls after recovery = %d, want 3", calls.Load())
+		}
+	})
+
+	t.Run("automatic_backoff_timer_self_heals_without_extra_refresh", func(t *testing.T) {
+		fake := newFakeTool(t)
+		mOMLX := model("omlx-auto-heal", "loaded")
+		mOMLX["engine"] = EngineOMLX
+		fake.write("status.json", status(mOMLX))
+
+		var calls atomic.Int32
+		record := &recorder{}
+		library := New(Options{
+			Tool:             &fake.tool,
+			Environment:      withFakeGoRace(map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "PYTHONHOME": "/elsewhere", "PATH": os.Getenv("PATH")}),
+			JobDirectory:     filepath.Join(t.TempDir(), "jobs"),
+			Publish:          record.publish,
+			ProgressInterval: time.Second,
+			WarmupOMLXPrefix: func(context.Context, PrefixWarmupTarget) (bool, error) {
+				if calls.Add(1) == 1 {
+					return false, errors.New("temporary 503")
+				}
+				return true, nil
+			},
+		})
+		library.prefixWarmupRetryBaseDelay = 25 * time.Millisecond
+		t.Cleanup(library.Close)
+
+		library.Refresh(context.Background())
+		waitFor(t, "automatic timer retry recovers without extra Refresh", func() bool {
+			library.mu.Lock()
+			defer library.mu.Unlock()
+			_, warmed := library.prefixWarmed["omlx-auto-heal"]
+			_, hasRetry := library.prefixWarmupRetries["omlx-auto-heal"]
+			return calls.Load() == 2 && len(library.prefixWarmups) == 0 && warmed && !hasRetry
+		})
+	})
 }
 
 func TestPrefixWarmupUsesEffectivePostureContextTokens(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	mPoly := model("poly-posture", "loaded")
 	mPoly["engine"] = "polystrata"
@@ -395,7 +576,7 @@ func TestPrefixWarmupUsesEffectivePostureContextTokens(t *testing.T) {
 	record := &recorder{}
 	library := New(Options{
 		Tool:             &fake.tool,
-		Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "PYTHONHOME": "/elsewhere", "PATH": os.Getenv("PATH")},
+		Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PYTHONHOME": "/elsewhere", "PATH": os.Getenv("PATH")},
 		JobDirectory:     filepath.Join(t.TempDir(), "jobs"),
 		Publish:          record.publish,
 		ProgressInterval: time.Second,
@@ -418,6 +599,7 @@ func TestPrefixWarmupUsesEffectivePostureContextTokens(t *testing.T) {
 }
 
 func TestPrefixWarmupMacOSUnifiedDualEngine(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 
 	mPoly := model("inkling-2-mini-q4-poly:UD-Q4_K_XL", "loaded")
@@ -452,7 +634,7 @@ func TestPrefixWarmupMacOSUnifiedDualEngine(t *testing.T) {
 	record := &recorder{}
 	library := New(Options{
 		Tool:             &fake.tool,
-		Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "PYTHONHOME": "/elsewhere", "PATH": os.Getenv("PATH")},
+		Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PYTHONHOME": "/elsewhere", "PATH": os.Getenv("PATH")},
 		JobDirectory:     filepath.Join(t.TempDir(), "jobs"),
 		Publish:          record.publish,
 		ProgressInterval: time.Second,
@@ -483,6 +665,7 @@ func TestPrefixWarmupMacOSUnifiedDualEngine(t *testing.T) {
 }
 
 func TestOMLXPrefixWarmupDefersAndPreemptsOnAcquireUse(t *testing.T) {
+	t.Parallel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
@@ -577,6 +760,7 @@ func TestOMLXPrefixWarmupDefersAndPreemptsOnAcquireUse(t *testing.T) {
 }
 
 func TestProbePolyStrataReasoningEffortAndTargetBeginIdleStep(t *testing.T) {
+	t.Parallel()
 	// Non-loopback URL is rejected fail-closed without issuing HTTP traffic.
 	if got := ProbePolyStrataReasoningEffort(t.Context(), nil, "https://example.com/v1", "secret"); got.EffortPosition != "" {
 		t.Fatalf("non-loopback probe = %+v, want empty", got)
@@ -741,7 +925,7 @@ func TestProbePolyStrataReasoningEffortAndTargetBeginIdleStep(t *testing.T) {
 	record := &recorder{}
 	library := New(Options{
 		Tool:             &fake.tool,
-		Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "PYTHONHOME": "/elsewhere", "PATH": os.Getenv("PATH")},
+		Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PYTHONHOME": "/elsewhere", "PATH": os.Getenv("PATH")},
 		JobDirectory:     filepath.Join(t.TempDir(), "jobs"),
 		Publish:          record.publish,
 		ProgressInterval: time.Second,
@@ -836,6 +1020,7 @@ func TestProbePolyStrataReasoningEffortAndTargetBeginIdleStep(t *testing.T) {
 }
 
 func TestProbePolyStrataWarmupCapabilities(t *testing.T) {
+	t.Parallel()
 	t.Run("parses PolyStrata status payload with machine.ram.total_gib and bearer auth", func(t *testing.T) {
 		var gotAuth string
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1038,6 +1223,7 @@ func TestProbePolyStrataWarmupCapabilities(t *testing.T) {
 }
 
 func TestShouldRunRoomPrefixWarmup(t *testing.T) {
+	t.Parallel()
 	boolPtr := func(v bool) *bool { return &v }
 	const gib = uint64(1024 * 1024 * 1024)
 
@@ -1192,6 +1378,7 @@ func TestShouldRunRoomPrefixWarmup(t *testing.T) {
 }
 
 func TestLibraryPolyStrataWarmupEndpointAndHostRAM(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	mPoly := model("poly-room", "loaded")
 	mPoly["engine"] = "polystrata"
@@ -1203,7 +1390,7 @@ func TestLibraryPolyStrataWarmupEndpointAndHostRAM(t *testing.T) {
 	record := &recorder{}
 	library := New(Options{
 		Tool:             &fake.tool,
-		Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "PYTHONHOME": "/elsewhere", "PATH": os.Getenv("PATH")},
+		Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PYTHONHOME": "/elsewhere", "PATH": os.Getenv("PATH")},
 		JobDirectory:     filepath.Join(t.TempDir(), "jobs"),
 		Publish:          record.publish,
 		ProgressInterval: time.Second,
@@ -1228,6 +1415,7 @@ func TestLibraryPolyStrataWarmupEndpointAndHostRAM(t *testing.T) {
 }
 
 func TestLibraryBeforeModelTeardownCalledBeforeUnloadAndClose(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	mPoly := model("poly-teardown", "loaded")
 	mPoly["engine"] = "polystrata"
@@ -1242,7 +1430,7 @@ func TestLibraryBeforeModelTeardownCalledBeforeUnloadAndClose(t *testing.T) {
 	record := &recorder{}
 	library = New(Options{
 		Tool:             &fake.tool,
-		Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "PYTHONHOME": "/elsewhere", "PATH": os.Getenv("PATH")},
+		Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PYTHONHOME": "/elsewhere", "PATH": os.Getenv("PATH")},
 		JobDirectory:     filepath.Join(t.TempDir(), "jobs"),
 		Publish:          record.publish,
 		RuntimeChanged:   record.runtimeChanged,
@@ -1285,6 +1473,7 @@ func TestLibraryBeforeModelTeardownCalledBeforeUnloadAndClose(t *testing.T) {
 }
 
 func TestPrefixWarmupInvalidationCallbacks(t *testing.T) {
+	t.Parallel()
 	t.Run("library reload, offline unload, cancel, and cancelAll notify after unlocking while Close preserves pins", func(t *testing.T) {
 		var mu sync.Mutex
 		var invalidated []string
@@ -1511,6 +1700,7 @@ func TestPrefixWarmupInvalidationCallbacks(t *testing.T) {
 }
 
 func TestPrefixWarmupSerializesSupersededGoroutines(t *testing.T) {
+	t.Parallel()
 	const (
 		modelA = "qwen4-24k"
 		piA    = "localmodels-lib-qwen4/Qwen4-24K"
@@ -1642,6 +1832,7 @@ func TestPrefixWarmupSerializesSupersededGoroutines(t *testing.T) {
 }
 
 func TestPrefixWarmupCancelFailsClosedBeforeFirstRefresh(t *testing.T) {
+	t.Parallel()
 	var mu sync.Mutex
 	var invalidated []string
 	lib := New(Options{
@@ -1684,4 +1875,163 @@ func TestPrefixWarmupCancelFailsClosedBeforeFirstRefresh(t *testing.T) {
 	if got := take(); !reflect.DeepEqual(got, []string{piModel}) {
 		t.Fatalf("post-refresh cancelPrefixWarmup invalidated = %q, want [%q]", got, piModel)
 	}
+}
+
+func TestPrefixWarmupRetryDeferredByActiveOMLXLeaseResumesOnRelease(t *testing.T) {
+	newOMLXServer := func(t *testing.T) *OMLXBackend {
+		t.Helper()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/health":
+				_, _ = w.Write([]byte(`{"status":"ok"}`))
+			case "/v1/models":
+				_, _ = w.Write([]byte(`{"data":[{"id":"Qwen3.5-9B-oQ4e","context_length":65536,"memory_bytes":6442450944}]}`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		t.Cleanup(srv.Close)
+		backend, err := NewOMLXBackend(OMLXConfig{BaseURL: srv.URL, TotalMemoryBytes: 24 << 30})
+		if err != nil {
+			t.Fatalf("NewOMLXBackend: %v", err)
+		}
+		t.Cleanup(func() { _ = backend.Close(context.Background()) })
+		return backend
+	}
+
+	t.Run("due_retry_timer_fires_during_active_lease_then_executes_on_release", func(t *testing.T) {
+		backend := newOMLXServer(t)
+		var calls atomic.Int32
+		firstFailed := make(chan struct{}, 1)
+
+		library := New(Options{
+			StateDirectory: t.TempDir(),
+			Backends:       []LocalModelBackend{backend},
+			WarmupOMLXPrefix: func(context.Context, PrefixWarmupTarget) (bool, error) {
+				if calls.Add(1) == 1 {
+					select {
+					case firstFailed <- struct{}{}:
+					default:
+					}
+					return false, errors.New("transient startup 503")
+				}
+				return true, nil
+			},
+		})
+		library.prefixWarmupRetryBaseDelay = 40 * time.Millisecond
+		t.Cleanup(library.Close)
+
+		snap := library.Refresh(context.Background())
+		if !snap.Available || len(snap.Models) != 1 {
+			t.Fatalf("unexpected oMLX snapshot: %+v", snap)
+		}
+		piModel := snap.Models[0].PiModel
+		modelID := snap.Models[0].ID
+
+		select {
+		case <-firstFailed:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for initial warmup failure")
+		}
+		waitFor(t, "initial failure arms retry timer", func() bool {
+			library.mu.Lock()
+			defer library.mu.Unlock()
+			r, ok := library.prefixWarmupRetries[modelID]
+			return ok && r.attempts == 1 && r.timer != nil && len(library.prefixWarmups) == 0
+		})
+
+		// Acquire a live lease before the 40ms retry timer fires.
+		release := library.AcquireUse(piModel)
+
+		// Wait until the due retry timer fires during the active lease and marks awaitingIdle.
+		waitFor(t, "due retry timer defers cleanly while lease active", func() bool {
+			library.mu.Lock()
+			defer library.mu.Unlock()
+			r, ok := library.prefixWarmupRetries[modelID]
+			return ok && r.attempts == 1 && r.timer == nil && r.awaitingIdle
+		})
+		if calls.Load() != 1 {
+			t.Fatalf("calls while lease active = %d, want 1", calls.Load())
+		}
+
+		// Releasing the lease resumes the deferred retry automatically without any Refresh().
+		release()
+		waitFor(t, "deferred retry executes and succeeds after lease release", func() bool {
+			library.mu.Lock()
+			defer library.mu.Unlock()
+			_, warmed := library.prefixWarmed[modelID]
+			_, hasRetry := library.prefixWarmupRetries[modelID]
+			return calls.Load() == 2 && len(library.prefixWarmups) == 0 && warmed && !hasRetry
+		})
+	})
+
+	t.Run("in_flight_retry_preempted_by_lease_resumes_on_release", func(t *testing.T) {
+		backend := newOMLXServer(t)
+		var calls atomic.Int32
+		retryStarted := make(chan struct{}, 1)
+		retryCanceled := make(chan struct{}, 1)
+
+		library := New(Options{
+			StateDirectory: t.TempDir(),
+			Backends:       []LocalModelBackend{backend},
+			WarmupOMLXPrefix: func(ctx context.Context, _ PrefixWarmupTarget) (bool, error) {
+				switch calls.Add(1) {
+				case 1:
+					return false, errors.New("initial transient failure")
+				case 2:
+					select {
+					case retryStarted <- struct{}{}:
+					default:
+					}
+					<-ctx.Done()
+					select {
+					case retryCanceled <- struct{}{}:
+					default:
+					}
+					return false, ctx.Err()
+				default:
+					return true, nil
+				}
+			},
+		})
+		library.prefixWarmupRetryBaseDelay = 25 * time.Millisecond
+		t.Cleanup(library.Close)
+
+		snap := library.Refresh(context.Background())
+		if !snap.Available || len(snap.Models) != 1 {
+			t.Fatalf("unexpected oMLX snapshot: %+v", snap)
+		}
+		piModel := snap.Models[0].PiModel
+		modelID := snap.Models[0].ID
+
+		select {
+		case <-retryStarted:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for retry attempt 2 to start")
+		}
+
+		// Preempting the in-flight retry marks awaitingIdle so releasing the lease resumes it.
+		release := library.AcquireUse(piModel)
+		select {
+		case <-retryCanceled:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for AcquireUse to cancel in-flight retry")
+		}
+		library.mu.Lock()
+		r, ok := library.prefixWarmupRetries[modelID]
+		library.mu.Unlock()
+		if !ok || !r.awaitingIdle || r.timer != nil {
+			t.Fatalf("retry state after preemption = (ok=%t, %+v), want awaitingIdle=true timer=nil", ok, r)
+		}
+
+		release()
+		waitFor(t, "preempted retry resumes and succeeds after lease release", func() bool {
+			library.mu.Lock()
+			defer library.mu.Unlock()
+			_, warmed := library.prefixWarmed[modelID]
+			_, hasRetry := library.prefixWarmupRetries[modelID]
+			return calls.Load() == 3 && len(library.prefixWarmups) == 0 && warmed && !hasRetry
+		})
+	})
 }

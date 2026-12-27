@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageInstaller
 import android.os.Build
+import dev.oldwinter.lingerx.ondevice.HexagonHtpRuntimeExtractor
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 
@@ -55,6 +56,9 @@ class NativePackInstallReceiver : BroadcastReceiver() {
                 if (operation == OP_REMOVE) {
                     NativePackPrefs.clearInstalledMetadata(context, splitName)
                     NativePackPrefs.clearStagedMetadata(context, splitName)
+                    if (splitName == INFER_PACK_HEXAGON_SPLIT_NAME) {
+                        HexagonHtpRuntimeExtractor.clearExtractedCacheForApp(context)
+                    }
                 } else {
                     NativePackPrefs.promoteStagedToInstalled(context, splitName, nowMs)
                 }

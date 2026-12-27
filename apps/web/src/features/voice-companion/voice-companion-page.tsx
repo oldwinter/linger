@@ -1137,12 +1137,6 @@ function VoiceCompanionPageContent({
         </div>
       </header>
 
-      {tenantId ? (
-        <Suspense fallback={null}>
-          <LazyBriefingActionHomeBar tenantId={tenantId} />
-        </Suspense>
-      ) : null}
-
       <div
         className={
           showMeetingCoach
@@ -1169,146 +1163,153 @@ function VoiceCompanionPageContent({
               <LazyWorldRadioStage embedded tenantId={tenantId} />
             </Suspense>
           ) : effectiveTab === "briefing" ? (
-            briefingQuery.isLoading ? (
-              <Skeleton
-                className="h-80 w-full rounded-xl"
-                data-testid="briefing-loading-skeleton"
-              />
-            ) : briefingErrored ? (
-              isBriefingOptionalVoicePackUnavailable ? (
-                <section
-                  className="flex flex-col gap-3 rounded-xl border border-app-border bg-card p-5"
-                  data-testid="voice-pack-guidance-card"
-                  role="status"
-                >
-                  <div className="space-y-1">
-                    <h2 className="text-sm font-semibold text-app-ink">
-                      {t(m.voicePackGuidanceTitle)}
-                    </h2>
-                    <p className="text-xs leading-relaxed text-app-muted">
-                      {t(m.voicePackGuidanceBody)}
-                    </p>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    {tenantId && inRouter ? (
-                      <>
-                        <Link
-                          className={buttonClassName({
-                            size: "compact",
-                            tone: "primary",
-                          })}
-                          data-testid="voice-pack-open-voice-settings"
-                          to={`/t/${encodeURIComponent(tenantId)}/settings/voice`}
-                        >
-                          {t(m.openVoiceSettingsLink)}
-                        </Link>
-                        <Link
-                          className={buttonClassName({
-                            size: "compact",
-                            tone: "secondary",
-                          })}
-                          data-testid="voice-pack-open-core-modules"
-                          to={`/t/${encodeURIComponent(tenantId)}/settings/modules`}
-                        >
-                          {t(m.openCoreModulesLink)}
-                        </Link>
-                      </>
-                    ) : null}
-                    <Button
-                      data-testid="voice-pack-switch-bot-fm"
-                      onClick={() => onSelectTab("bot-fm")}
-                      size="compact"
-                      tone="secondary"
-                      type="button"
-                    >
-                      <Icon icon={AudioWave01Icon} size={13} />
-                      {t(m.switchToBotFmAction)}
-                    </Button>
-                    {worldRadioEnabled ? (
+            <div className="flex min-w-0 flex-col gap-4">
+              {briefingQuery.isLoading ? (
+                <Skeleton
+                  className="h-80 w-full rounded-xl"
+                  data-testid="briefing-loading-skeleton"
+                />
+              ) : briefingErrored ? (
+                isBriefingOptionalVoicePackUnavailable ? (
+                  <section
+                    className="flex flex-col gap-3 rounded-xl border border-app-border bg-card p-5"
+                    data-testid="voice-pack-guidance-card"
+                    role="status"
+                  >
+                    <div className="space-y-1">
+                      <h2 className="text-sm font-semibold text-app-ink">
+                        {t(m.voicePackGuidanceTitle)}
+                      </h2>
+                      <p className="text-xs leading-relaxed text-app-muted">
+                        {t(m.voicePackGuidanceBody)}
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {tenantId && inRouter ? (
+                        <>
+                          <Link
+                            className={buttonClassName({
+                              size: "compact",
+                              tone: "primary",
+                            })}
+                            data-testid="voice-pack-open-voice-settings"
+                            to={`/t/${encodeURIComponent(tenantId)}/settings/voice`}
+                          >
+                            {t(m.openVoiceSettingsLink)}
+                          </Link>
+                          <Link
+                            className={buttonClassName({
+                              size: "compact",
+                              tone: "secondary",
+                            })}
+                            data-testid="voice-pack-open-core-modules"
+                            to={`/t/${encodeURIComponent(tenantId)}/settings/modules`}
+                          >
+                            {t(m.openCoreModulesLink)}
+                          </Link>
+                        </>
+                      ) : null}
                       <Button
-                        data-testid="voice-pack-switch-world-radio"
-                        onClick={() => onSelectTab("world-radio")}
+                        data-testid="voice-pack-switch-bot-fm"
+                        onClick={() => onSelectTab("bot-fm")}
                         size="compact"
                         tone="secondary"
                         type="button"
                       >
-                        <Icon icon={Globe02Icon} size={13} />
-                        {t(m.switchToWorldRadioAction)}
+                        <Icon icon={AudioWave01Icon} size={13} />
+                        {t(m.switchToBotFmAction)}
                       </Button>
-                    ) : null}
+                      {worldRadioEnabled ? (
+                        <Button
+                          data-testid="voice-pack-switch-world-radio"
+                          onClick={() => onSelectTab("world-radio")}
+                          size="compact"
+                          tone="secondary"
+                          type="button"
+                        >
+                          <Icon icon={Globe02Icon} size={13} />
+                          {t(m.switchToWorldRadioAction)}
+                        </Button>
+                      ) : null}
+                      <Button
+                        data-voice-risk="confirm"
+                        onClick={() => {
+                          void briefingQuery.refetch();
+                          void voiceRegistryQuery.refetch();
+                          if (showMeetingCoach) {
+                            void coachQuery.refetch();
+                          }
+                        }}
+                        size="compact"
+                        tone="ghost"
+                        type="button"
+                      >
+                        {t(m.retryButton)}
+                      </Button>
+                    </div>
+                  </section>
+                ) : (
+                  <div className="flex flex-col items-start gap-3">
+                    <FormFeedback tone="danger">
+                      {briefingLoadError || t(m.errorLoadingState)}
+                    </FormFeedback>
                     <Button
                       data-voice-risk="confirm"
                       onClick={() => {
                         void briefingQuery.refetch();
-                        void voiceRegistryQuery.refetch();
                         if (showMeetingCoach) {
                           void coachQuery.refetch();
                         }
                       }}
-                      size="compact"
-                      tone="ghost"
-                      type="button"
+                      tone="secondary"
                     >
                       {t(m.retryButton)}
                     </Button>
                   </div>
-                </section>
+                )
               ) : (
-                <div className="flex flex-col items-start gap-3">
-                  <FormFeedback tone="danger">
-                    {briefingLoadError || t(m.errorLoadingState)}
-                  </FormFeedback>
-                  <Button
-                    data-voice-risk="confirm"
-                    onClick={() => {
-                      void briefingQuery.refetch();
-                      if (showMeetingCoach) {
-                        void coachQuery.refetch();
-                      }
-                    }}
-                    tone="secondary"
-                  >
-                    {t(m.retryButton)}
-                  </Button>
-                </div>
-              )
-            ) : (
-              <CommutePodcastPlayer
-                bargeInReceipt={bargeInReceipt}
-                chapterAudioUrl={chapterAudioUrl}
-                contextCounts={contextCounts}
-                errorMessage={
-                  handoffError ??
-                  formatVoiceCompanionError(generateBriefing.error, t) ??
-                  formatVoiceCompanionError(controlPlayback.error, t) ??
-                  formatVoiceCompanionError(briefingQuery.error, t)
-                }
-                isControlling={controlPlayback.isPending}
-                isGenerating={generateBriefing.isPending}
-                isHydratingContext={
-                  shouldLoadBriefingContext && briefingContextQuery.isPending
-                }
-                key={receiptScopeKey}
-                morningRoutine={morningRoutineState}
-                onBargeInHandoff={resolvedBargeInHandoff}
-                onClearBargeInReceipt={() => {
-                  setScopedHandoff({
-                    key: receiptScopeKey,
-                    error: null,
-                    receipt: null,
-                  });
-                }}
-                onControlPlayback={handleControlPlayback}
-                onGenerateBriefing={handleGenerateBriefing}
-                onScheduleMorningRoutine={
-                  anotherMeRoomId ? handleScheduleMorningRoutine : undefined
-                }
-                onTranscribeAudio={handleTranscribeAudio}
-                session={briefingQuery.data?.briefing ?? null}
-                simpleMode={labs.isSimpleMode}
-                tenantId={tenantId}
-              />
-            )
+                <CommutePodcastPlayer
+                  bargeInReceipt={bargeInReceipt}
+                  chapterAudioUrl={chapterAudioUrl}
+                  contextCounts={contextCounts}
+                  errorMessage={
+                    handoffError ??
+                    formatVoiceCompanionError(generateBriefing.error, t) ??
+                    formatVoiceCompanionError(controlPlayback.error, t) ??
+                    formatVoiceCompanionError(briefingQuery.error, t)
+                  }
+                  isControlling={controlPlayback.isPending}
+                  isGenerating={generateBriefing.isPending}
+                  isHydratingContext={
+                    shouldLoadBriefingContext && briefingContextQuery.isPending
+                  }
+                  key={receiptScopeKey}
+                  morningRoutine={morningRoutineState}
+                  onBargeInHandoff={resolvedBargeInHandoff}
+                  onClearBargeInReceipt={() => {
+                    setScopedHandoff({
+                      key: receiptScopeKey,
+                      error: null,
+                      receipt: null,
+                    });
+                  }}
+                  onControlPlayback={handleControlPlayback}
+                  onGenerateBriefing={handleGenerateBriefing}
+                  onScheduleMorningRoutine={
+                    anotherMeRoomId ? handleScheduleMorningRoutine : undefined
+                  }
+                  onTranscribeAudio={handleTranscribeAudio}
+                  session={briefingQuery.data?.briefing ?? null}
+                  simpleMode={labs.isSimpleMode}
+                  tenantId={tenantId}
+                />
+              )}
+              {tenantId ? (
+                <Suspense fallback={null}>
+                  <LazyBriefingActionHomeBar tenantId={tenantId} />
+                </Suspense>
+              ) : null}
+            </div>
           ) : voiceRegistryQuery.isLoading ? (
             <Skeleton
               className="h-72 w-full rounded-xl"

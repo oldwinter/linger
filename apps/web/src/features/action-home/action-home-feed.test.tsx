@@ -15,6 +15,7 @@ import {
   resetLanguageForTest,
   setLanguage,
 } from "@/i18n/language";
+import uxA11yW2ZhCN from "@/i18n/locales/lingerx/ux-a11y-w2.zh-CN.json";
 import zhCN from "@/i18n/locales/zh-CN.json";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { teamHubErrorResponse } from "@/test/teamhub-test-server";
@@ -393,6 +394,9 @@ describe("Action Home feed, in-place verb actions, and mute learning", () => {
         ? zhCN.workItems.itemCount.other.replace("{count}", "1")
         : "1 item";
       const badge = await screen.findByTestId("action-home-count");
+      // Briefing Action Home defaults to a compact 1-line strip; expand to inspect cards.
+      expect(screen.queryAllByRole("article")).toHaveLength(0);
+      fireEvent.click(screen.getByTestId("action-home-strip-toggle"));
       expect(screen.getAllByRole("article")).toHaveLength(4);
       expect(
         screen.getByTestId(`action-home-primary-${decision.id}`),
@@ -421,7 +425,9 @@ describe("Action Home feed, in-place verb actions, and mute learning", () => {
 
       harness.setItems([]);
       fireEvent.click(screen.getByTestId("action-home-refresh"));
-      await screen.findByTestId("action-home-calm-empty");
+      await waitFor(() =>
+        expect(screen.queryByTestId("action-home-section")).toBeNull(),
+      );
       expect(screen.queryByTestId("action-home-count")).toBeNull();
       expect(screen.queryByText(oneItem)).toBeNull();
       expect(screen.queryByRole("status")).toBeNull();
@@ -478,6 +484,8 @@ describe("Action Home feed, in-place verb actions, and mute learning", () => {
     const harness = createHarness(items);
     harness.renderWithProviders(<SimpleChatActionStrip tenantId="tenant_1" />);
     const section = await screen.findByTestId("action-home-section");
+    expect(screen.queryByTestId("action-home-card-list")).toBeNull();
+    fireEvent.click(screen.getByTestId("action-home-strip-toggle"));
     const list = await screen.findByTestId("action-home-card-list");
     const scroller = list.parentElement!;
     const toggle = screen.getByTestId("action-home-expand-toggle");
@@ -614,6 +622,10 @@ describe("Action Home feed, in-place verb actions, and mute learning", () => {
       </>,
     );
 
+    const briefingToggle = await screen.findByTestId(
+      "action-home-strip-toggle",
+    );
+    fireEvent.click(briefingToggle);
     expect(
       await screen.findByTestId("action-home-card-look_around:sug_1"),
     ).toBeInTheDocument();
@@ -663,26 +675,30 @@ describe("Action Home feed, in-place verb actions, and mute learning", () => {
     ).toBeInTheDocument();
   });
 
-  it("shows a serene calm empty state with zero noise when no actions are pending", async () => {
+  it("stays quiet with zero empty noise across home, briefing, chat-strip, and live-center when no actions are pending", async () => {
     const harness = createHarness([]);
     harness.renderWithProviders(
       <>
         <SimpleHomeActionDesk tenantId="tenant_1" />
         <BriefingActionHomeBar tenantId="tenant_1" />
+        <SimpleChatActionStrip tenantId="tenant_1" />
         <LiveCenterActionHomeStrip tenantId="tenant_1" />
       </>,
     );
 
-    expect(
-      await screen.findByTestId("action-home-calm-empty"),
-    ).toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.queryByTestId("action-home-section")).toBeNull();
+    });
+    expect(screen.queryByTestId("action-home-calm-empty")).toBeNull();
     expect(
       document.querySelector('[data-action-home-variant="home"]'),
     ).toBeNull();
     expect(
+      document.querySelector('[data-action-home-variant="briefing"]'),
+    ).toBeNull();
+    expect(
       document.querySelector('[data-action-home-variant="live-center"]'),
     ).toBeNull();
-    expect(screen.getAllByText(/All clear for today/i)).toHaveLength(1);
   });
 
   it("keeps live-center quiet when empty (or muted-only / receipt-only) so it never renders a contradictory calm banner (#1716)", async () => {
@@ -1175,7 +1191,7 @@ describe("Action Home feed, in-place verb actions, and mute learning", () => {
     );
   });
 
-  it("renders non-urgent items immediately instead of an empty grid and reacts to viewport resize across 640px", async () => {
+  it("renders non-urgent items on home desk, defaults chat-strip collapsed on desktop and mobile, and demotes live-center CTAs to calm secondary tone", async () => {
     const nonUrgentOnly = sampleItems().filter(
       (item) => item.source === "look_around" || item.source === "due_followup",
     );
@@ -1195,39 +1211,222 @@ describe("Action Home feed, in-place verb actions, and mute learning", () => {
     ).toBeVisible();
     homeView.unmount();
 
-    // Verify chat-strip reacts to resize across 640px.
-    const previousWidth = window.innerWidth;
-    Object.defineProperty(window, "innerWidth", {
-      configurable: true,
-      value: 1024,
-      writable: true,
-    });
-    try {
-      const stripHarness = createHarness(nonUrgentOnly);
-      stripHarness.renderWithProviders(
-        <SimpleChatActionStrip tenantId="tenant_resize" />,
-      );
-      expect(
-        await screen.findByTestId("action-home-card-look_around:sug_1"),
-      ).toBeVisible();
+    // Verify chat-strip defaults to a slim 1-line collapsed strip on desktop
+    // too and expands on demand to reveal cards.
+    const stripHarness = createHarness(nonUrgentOnly);
+    const stripView = stripHarness.renderWithProviders(
+      <SimpleChatActionStrip tenantId="tenant_desktop_collapsed" />,
+    );
+    expect(await screen.findByTestId("action-home-count")).toHaveTextContent(
+      "2",
+    );
+    expect(
+      screen.queryByTestId("action-home-card-look_around:sug_1"),
+    ).toBeNull();
+    const stripToggle = screen.getByTestId("action-home-strip-toggle");
+    expect(stripToggle).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(stripToggle);
+    expect(stripToggle).toHaveAttribute("aria-expanded", "true");
+    expect(
+      await screen.findByTestId("action-home-card-look_around:sug_1"),
+    ).toBeVisible();
+    stripView.unmount();
 
-      Object.defineProperty(window, "innerWidth", {
-        configurable: true,
-        value: 390,
-        writable: true,
-      });
-      fireEvent(window, new Event("resize"));
-      await waitFor(() =>
-        expect(
-          screen.queryByTestId("action-home-card-look_around:sug_1"),
-        ).toBeNull(),
-      );
-    } finally {
-      Object.defineProperty(window, "innerWidth", {
-        configurable: true,
-        value: previousWidth,
-        writable: true,
-      });
-    }
+    // Verify Live Center demotes competing primary CTAs to calm secondary tone.
+    const liveHarness = createHarness(nonUrgentOnly);
+    liveHarness.renderWithProviders(
+      <LiveCenterActionHomeStrip tenantId="tenant_live_calm" />,
+    );
+    const liveList = await screen.findByTestId("action-home-card-list");
+    expect(liveList).toHaveAttribute("data-action-home-cta-tone", "secondary");
   });
+
+  it.each(["en", "zh-CN"] as const)(
+    "gives repeated ActionHomeCard actions and ActionHomeMuteSettingsSection restore buttons unique target-scoped aria-labels with safe blank-title fallbacks (%s)",
+    async (language) => {
+      await setLanguage(language);
+      const zh = language === "zh-CN";
+      const items: ActionHomeItem[] = [
+        {
+          can_mute: true,
+          category: "decision_review",
+          context_label: "Ops",
+          created_at: "2026-12-15T09:10:00Z",
+          fact: "Approve Q4 release checklist",
+          id: "decision:dec_a",
+          mute_key: "needs_you.release",
+          priority: "urgent",
+          secondary_verb_kind: "review",
+          source: "needs_you",
+          verb_kind: "approve",
+        },
+        {
+          can_mute: true,
+          category: "decision_review",
+          context_label: "Billing",
+          created_at: "2026-12-15T09:05:00Z",
+          fact: "Verify vendor wire invoice",
+          id: "decision:dec_b",
+          mute_key: "needs_you.billing",
+          priority: "urgent",
+          secondary_verb_kind: "review",
+          source: "needs_you",
+          verb_kind: "approve",
+        },
+        {
+          can_mute: true,
+          category: "decision_review",
+          created_at: "2026-12-15T09:00:00Z",
+          fact: "   ",
+          id: "decision:dec_blank",
+          mute_key: "needs_you.blank",
+          priority: "high",
+          secondary_verb_kind: "review",
+          source: "needs_you",
+          verb_kind: "approve",
+        },
+      ];
+      const mutedRules: ActionHomeMuteRule[] = [
+        {
+          category: "code_health",
+          label: "Cleanup tips",
+          muted_at: "2026-12-15T09:00:00Z",
+          rule_key: "look_around.code_health",
+          source: "look_around",
+        },
+        {
+          category: "connector_expired",
+          label: "Gmail",
+          muted_at: "2026-12-15T08:50:00Z",
+          rule_key: "connector_alert.gmail",
+          source: "connector_alert",
+        },
+        {
+          category: "custom_empty",
+          label: "   ",
+          muted_at: "2026-12-15T08:40:00Z",
+          rule_key: "custom.empty",
+          source: "unknown_source" as ActionHomeMuteRule["source"],
+        },
+      ];
+
+      const harness = createHarness(items, mutedRules);
+      harness.renderWithProviders(
+        <>
+          <BriefingActionHomeBar tenantId="tenant_a11y" />
+          <ActionHomeMuteSettingsSection tenantId="tenant_a11y" />
+        </>,
+      );
+
+      // Briefing Action Home defaults to a compact 1-line strip; expand to inspect cards.
+      fireEvent.click(await screen.findByTestId("action-home-strip-toggle"));
+
+      const cardA = await screen.findByTestId(
+        "action-home-card-decision:dec_a",
+      );
+      const cardB = screen.getByTestId("action-home-card-decision:dec_b");
+      const cardBlank = screen.getByTestId(
+        "action-home-card-decision:dec_blank",
+      );
+
+      const visibleApprove = zh ? zhCN.actionHome.verbApprove : "Approve & run";
+      const visibleReview = zh ? zhCN.actionHome.verbReview : "Review details";
+      const visibleIgnore = zh ? zhCN.actionHome.ignoreOnce : "Ignore once";
+      const visibleMute = zh
+        ? zhCN.actionHome.muteSimilar
+        : "Don't remind me about this";
+      const baseMoreActions = zh
+        ? zhCN.actionHome.moreCardActions
+        : "More options for this card";
+
+      const expectedTargetA = "Approve Q4 release checklist";
+      const expectedTargetB = "Verify vendor wire invoice";
+      const formatActionTarget = (action: string, target: string) =>
+        zh
+          ? uxA11yW2ZhCN.uxA11yW2.actionOnTarget
+              .replace("{action}", action)
+              .replace("{target}", target)
+          : `${action}: ${target}`;
+      const formatMoreTarget = (target: string) =>
+        zh
+          ? uxA11yW2ZhCN.uxA11yW2.moreActionsTarget.replace("{target}", target)
+          : `More actions for ${target}`;
+
+      // Repeated cards keep compact visible labels while exposing unique aria-labels.
+      for (const [card, id, target] of [
+        [cardA, "decision:dec_a", expectedTargetA],
+        [cardB, "decision:dec_b", expectedTargetB],
+      ] as const) {
+        const primary = within(card).getByTestId(`action-home-primary-${id}`);
+        const secondary = within(card).getByTestId(
+          `action-home-secondary-${id}`,
+        );
+        const ignore = within(card).getByTestId(`action-home-ignore-${id}`);
+        const mute = within(card).getByTestId(`action-home-mute-${id}`);
+        const moreMenu = within(card).getByRole("button", {
+          name: formatMoreTarget(target),
+        });
+
+        expect(primary.textContent?.trim()).toBe(visibleApprove);
+        expect(primary).toHaveAttribute(
+          "aria-label",
+          formatActionTarget(visibleApprove, target),
+        );
+        expect(secondary.textContent?.trim()).toBe(visibleReview);
+        expect(secondary).toHaveAttribute(
+          "aria-label",
+          formatActionTarget(visibleReview, target),
+        );
+        expect(ignore.textContent?.trim()).toBe(visibleIgnore);
+        expect(ignore.getAttribute("aria-label")).toContain(target);
+        expect(mute.textContent?.trim()).toBe(visibleMute);
+        expect(mute.getAttribute("aria-label")).toContain(target);
+        expect(moreMenu).toHaveAttribute(
+          "aria-label",
+          formatMoreTarget(target),
+        );
+      }
+
+      // Blank fact falls back cleanly to base labels without dangling punctuation or undefined.
+      const blankPrimary = within(cardBlank).getByTestId(
+        "action-home-primary-decision:dec_blank",
+      );
+      const blankSecondary = within(cardBlank).getByTestId(
+        "action-home-secondary-decision:dec_blank",
+      );
+      const blankIgnore = within(cardBlank).getByTestId(
+        "action-home-ignore-decision:dec_blank",
+      );
+      const blankMute = within(cardBlank).getByTestId(
+        "action-home-mute-decision:dec_blank",
+      );
+      const blankMore = within(cardBlank).getByRole("button", {
+        name: baseMoreActions,
+      });
+      expect(blankPrimary.getAttribute("aria-label")).toBeNull();
+      expect(blankPrimary.textContent?.trim()).toBe(visibleApprove);
+      expect(blankSecondary.getAttribute("aria-label")).toBeNull();
+      expect(blankSecondary.textContent?.trim()).toBe(visibleReview);
+      expect(blankIgnore).toHaveAttribute("aria-label", visibleIgnore);
+      expect(blankMute).toHaveAttribute("aria-label", visibleMute);
+      expect(blankMore).toHaveAttribute("aria-label", baseMoreActions);
+
+      // Mute settings rows keep compact Restore copy and unique target-scoped aria-labels.
+      const visibleRestore = zh
+        ? zhCN.actionHome.settingsRestoreOne
+        : "Restore";
+      const unmuteCleanup = await screen.findByTestId(
+        "action-home-unmute-look_around.code_health",
+      );
+      const unmuteGmail = screen.getByTestId(
+        "action-home-unmute-connector_alert.gmail",
+      );
+      expect(unmuteCleanup.textContent?.trim()).toBe(visibleRestore);
+      expect(unmuteGmail.textContent?.trim()).toBe(visibleRestore);
+      expect(unmuteCleanup.getAttribute("aria-label")).not.toBe(
+        unmuteGmail.getAttribute("aria-label"),
+      );
+      expect(unmuteGmail.getAttribute("aria-label")).toContain("Gmail");
+    },
+  );
 });

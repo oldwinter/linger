@@ -6,7 +6,6 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.net.wifi.WifiManager
 import android.os.SystemClock
-import android.provider.Settings
 import android.util.Log
 import android.util.Size as AndroidSize
 import androidx.camera.core.CameraSelector
@@ -194,6 +193,7 @@ fun ConnectScreen(
     onOpenLocalChat: (() -> Unit)? = null,
     onRequestCameraPermission: () -> Unit = {},
     onDecodeQrFrame: ((width: Int, height: Int, luma: ByteArray) -> QrDecodeResultDto?)? = null,
+    onDiscoveryActiveChange: ((Boolean) -> Unit)? = null,
     icebreakerDelayMs: Long = CONNECT_ICEBREAKER_DELAY_MS,
     modifier: Modifier = Modifier,
 ) {
@@ -221,10 +221,44 @@ fun ConnectScreen(
         }
     }
 
-    // Hold a reference-counted Wi-Fi multicast lock while ConnectScreen is active
-    // so Android devices receive LAN mDNS _linger._tcp broadcasts (#AUDIT-07).
-    DisposableEffect(context, isActiveDestination) {
-        val lock = if (isActiveDestination) {
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var osCameraGranted by remember(context) {
+        mutableStateOf(hasCameraPermission(context))
+    }
+    var resumedRevoked by remember(cameraPermissionGranted) {
+        mutableStateOf(false)
+    }
+    var isResumed by remember(lifecycleOwner) {
+        mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+    }
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> {
+                    isResumed = true
+                    val grantedNow = hasCameraPermission(context)
+                    osCameraGranted = grantedNow
+                    resumedRevoked = !grantedNow
+                }
+                Lifecycle.Event.ON_PAUSE -> {
+                    isResumed = false
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
+    val discoveryShouldBeActive = isActiveDestination && isResumed
+    val latestDiscoveryChange by rememberUpdatedState(onDiscoveryActiveChange)
+
+    // Hold a reference-counted Wi-Fi multicast lock and keep LAN mDNS discovery running
+    // strictly while ConnectScreen is active and resumed (#AUDIT-07).
+    DisposableEffect(context, discoveryShouldBeActive) {
+        val lock = if (discoveryShouldBeActive) {
             runCatching {
                 val wifi = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
                 wifi?.createMulticastLock("lingerx_mdns_connect")?.apply {
@@ -235,7 +269,9 @@ fun ConnectScreen(
         } else {
             null
         }
+        latestDiscoveryChange?.invoke(discoveryShouldBeActive)
         onDispose {
+            latestDiscoveryChange?.invoke(false)
             runCatching {
                 if (lock != null && lock.isHeld) {
                     lock.release()
@@ -274,26 +310,6 @@ fun ConnectScreen(
         activeRouteBadge.tier != RouteTierKind.UNKNOWN &&
             (phase == "connected" || phase == "connecting" || phase == "reconnecting" || !online)
     }
-    val lifecycleOwner = LocalLifecycleOwner.current
-    var osCameraGranted by remember(context) {
-        mutableStateOf(hasCameraPermission(context))
-    }
-    var resumedRevoked by remember(cameraPermissionGranted) {
-        mutableStateOf(false)
-    }
-    DisposableEffect(lifecycleOwner, context) {
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                val grantedNow = hasCameraPermission(context)
-                osCameraGranted = grantedNow
-                resumedRevoked = !grantedNow
-            }
-        }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose {
-            lifecycleOwner.lifecycle.removeObserver(observer)
-        }
-    }
     val isCameraGranted = resolveEffectiveCameraPermission(
         hostGranted = cameraPermissionGranted,
         osGranted = osCameraGranted,
@@ -302,16 +318,7 @@ fun ConnectScreen(
     LaunchedEffect(isCameraGranted) {
         if (!isCameraGranted) flashOn = false
     }
-    val animatorScale = remember(context) {
-        runCatching {
-            Settings.Global.getFloat(
-                context.contentResolver,
-                Settings.Global.ANIMATOR_DURATION_SCALE,
-                1f,
-            )
-        }.getOrDefault(1f)
-    }
-    val runReticleSweep = isCameraGranted && relayPendingCode.isBlank() && animatorScale > 0f
+    val runReticleSweep = isCameraGranted && relayPendingCode.isBlank() && !TownTheme.powerState.reduceMotion
 
     val viewfinderPane: @Composable (Modifier, Boolean) -> Unit = { paneMod, compactVertical ->
         Box(
@@ -335,7 +342,7 @@ fun ConnectScreen(
                 onDecodeQrFrame = onDecodeQrFrame,
                 onQrResult = { decoded ->
                     if (decoded.isPairingUri && decoded.text.isNotBlank()) {
-                        haptics?.confirm()
+                        haptics?.qrSuccess()
                         scanNotice = QrScanNotice.DETECTED
                         scanNoticeSeq += 1
                         if (decoded.isRelayPairing()) {
@@ -344,7 +351,7 @@ fun ConnectScreen(
                             onPairWithUri(decoded.text, false)
                         }
                     } else if (decoded.found) {
-                        haptics?.tick()
+                        haptics?.errorBump()
                         scanNotice = QrScanNotice.UNRECOGNIZED
                         scanNoticeSeq += 1
                     }
@@ -1031,7 +1038,7 @@ private fun QrViewfinderReticle(
     modifier: Modifier = Modifier,
 ) {
     val colors = TownTheme.colors
-    val sweepFraction = if (runSweep) {
+    val sweepFraction = if (runSweep && !TownTheme.powerState.reduceMotion) {
         val transition = rememberInfiniteTransition(label = "qr_sweep")
         transition.animateFloat(
             initialValue = 0.20f,

@@ -2471,4 +2471,243 @@ describe("point-chat-card.html composer, chat stage, privacy badges, safe Markdo
       (document.getElementById("btn-send") as HTMLButtonElement).disabled,
     ).toBe(true);
   });
+
+  it("catches IPC rejections with optimistic pin rollback, locks double openInMain, and filters null messages/agents", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      let stateCb: ((next: unknown) => void) | undefined;
+      let resolveOpenMain: ((res: { ok: boolean }) => void) | undefined;
+      const openInMain = vi.fn(
+        () =>
+          new Promise<{ ok: boolean }>((resolve) => {
+            resolveOpenMain = resolve;
+          }),
+      );
+      const setPinned = vi.fn(async () => {
+        throw new Error("pin failed");
+      });
+      const cancelRun = vi.fn(async () => {
+        throw new Error("cancel failed");
+      });
+      const toggleOption = vi.fn(async () => {
+        throw new Error("toggle failed");
+      });
+      const repoint = vi.fn(async () => {
+        throw new Error("repoint failed");
+      });
+      const selectAgent = vi.fn(async () => {
+        throw new Error("select failed");
+      });
+
+      const initialState = {
+        stage: "chat",
+        theme: "dark",
+        platform: "darwin",
+        surface: "vibrant",
+        connected: true,
+        signedIn: true,
+        airgapEnabled: false,
+        pinned: true,
+        includeScreenshot: true,
+        includeSurrounding: true,
+        agentsLoaded: true,
+        agents: [
+          null,
+          {
+            actorId: "actor-1",
+            displayName: "Another Me",
+            isAnotherMe: true,
+            isLocal: true,
+          },
+          {
+            actorId: "actor-2",
+            displayName: "Reviewer",
+            isAnotherMe: false,
+            isLocal: false,
+          },
+        ],
+        selectedAgentActorId: "actor-1",
+        sideChatId: "sc-1",
+        messages: [
+          null,
+          { id: "m1", role: "human", body: "Hello" },
+          null,
+          { id: "m2", role: "agent", body: "World" },
+        ],
+        activeRun: { status: "working", activityLabel: "Working..." },
+        error: null,
+      };
+
+      Object.defineProperty(window, "lingerPointChatCard", {
+        configurable: true,
+        value: {
+          platform: "darwin",
+          surface: "vibrant",
+          shadowInset: 0,
+          getState: vi.fn(async () => initialState),
+          onState: vi.fn((cb: (next: unknown) => void) => {
+            stateCb = cb;
+            return () => {
+              stateCb = undefined;
+            };
+          }),
+          onLanguageChanged: vi.fn(() => () => undefined),
+          onQueryInteractionState: vi.fn(() => () => undefined),
+          setInteractionState: vi.fn(),
+          resize: vi.fn(),
+          close: vi.fn(),
+          setPinned,
+          cancelRun,
+          toggleOption,
+          repoint,
+          selectAgent,
+          openInMain,
+        },
+      });
+
+      mountShellHtml(rawCard, "en");
+      await Promise.resolve();
+      await Promise.resolve();
+
+      // Null messages & null agents were filtered cleanly without throwing.
+      expect(document.getElementById("chat-stream")?.textContent).toContain(
+        "Hello",
+      );
+      expect(document.getElementById("chat-stream")?.textContent).toContain(
+        "World",
+      );
+
+      // Pin toggle rolls back optimistic pinned state when setPinned rejects.
+      const pinBtn = document.getElementById(
+        "btn-chat-pin",
+      ) as HTMLButtonElement;
+      expect(pinBtn.getAttribute("aria-pressed")).toBe("true");
+      pinBtn.click();
+      expect(pinBtn.getAttribute("aria-pressed")).toBe("false");
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(setPinned).toHaveBeenCalledWith(false);
+      expect(pinBtn.getAttribute("aria-pressed")).toBe("true");
+      expect(document.getElementById("guard-banner")?.hidden).toBe(false);
+
+      // Double-clicking #btn-open-main invokes openInMain strictly once while in flight.
+      const openMainBtn = document.getElementById(
+        "btn-open-main",
+      ) as HTMLButtonElement;
+      openMainBtn.click();
+      openMainBtn.click();
+      expect(openInMain).toHaveBeenCalledTimes(1);
+      expect(openMainBtn.disabled).toBe(true);
+      resolveOpenMain?.({ ok: true });
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(openMainBtn.disabled).toBe(false);
+
+      // Rejecting cancelRun, repoint, toggleOption, and selectAgent leave zero unhandled rejections.
+      document.getElementById("btn-stop")!.click();
+      document.getElementById("btn-repoint")!.click();
+      document.getElementById("btn-toggle-context")!.click();
+      document.getElementById("btn-chat-agent")!.click();
+      const agentItems = document.querySelectorAll(
+        "#agent-popover .popover-item",
+      );
+      expect(agentItems.length).toBe(2);
+      (agentItems[1] as HTMLButtonElement).click();
+
+      // Pushing malformed messages:[null] via onState also does not throw.
+      expect(() =>
+        stateCb?.({
+          ...initialState,
+          messages: [null],
+        }),
+      ).not.toThrow();
+
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      expect(cancelRun).toHaveBeenCalled();
+      expect(repoint).toHaveBeenCalled();
+      expect(toggleOption).toHaveBeenCalled();
+      expect(selectAgent).toHaveBeenCalledWith("actor-2");
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  it("catches overlay openPermission and commitRegion IPC rejections without unhandled rejections", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const openPermission = vi.fn(async () => {
+        throw new Error("permission ipc failed");
+      });
+      const commitRegion = vi.fn(async () => {
+        throw new Error("commit region failed");
+      });
+      Object.defineProperty(window, "lingerPointChatOverlay", {
+        configurable: true,
+        value: {
+          platform: "darwin",
+          getState: vi.fn(async () => ({
+            stage: "picking",
+            theme: "dark",
+            accessibilityGranted: false,
+            screenRecordingGranted: true,
+            displayBounds: { x: 0, y: 0, width: 1280, height: 800 },
+            lockedBounds: null,
+          })),
+          onState: vi.fn(() => () => undefined),
+          onLanguageChanged: vi.fn(() => () => undefined),
+          hoverAt: vi.fn(async () => null),
+          adjustScope: vi.fn(async () => null),
+          commitElement: vi.fn(async () => ({ ok: true })),
+          commitRegion,
+          openPermission,
+          cancel: vi.fn(),
+        },
+      });
+
+      mountShellHtml(rawOverlay, "en");
+      await Promise.resolve();
+      await Promise.resolve();
+
+      document.getElementById("a11y-open-btn")!.click();
+      const stage = document.getElementById("overlay-stage")!;
+      stage.dispatchEvent(
+        new MouseEvent("pointerdown", {
+          button: 0,
+          clientX: 20,
+          clientY: 20,
+          bubbles: true,
+        }),
+      );
+      stage.dispatchEvent(
+        new MouseEvent("pointermove", {
+          button: 0,
+          clientX: 120,
+          clientY: 120,
+          bubbles: true,
+        }),
+      );
+      stage.dispatchEvent(
+        new MouseEvent("pointerup", {
+          button: 0,
+          clientX: 120,
+          clientY: 120,
+          bubbles: true,
+        }),
+      );
+
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      expect(openPermission).toHaveBeenCalledWith("accessibility");
+      expect(commitRegion).toHaveBeenCalledTimes(1);
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
 });

@@ -3,11 +3,21 @@ import type { Translate } from "@/i18n/language";
 
 import { appNames } from "./runtime-app-names";
 import { localRuntimeMessageMessages as m } from "./local-runtime-message.messages";
-import { formatEmptyCatalogDiagnostic } from "./runtime-diagnostics-lingerx";
+import {
+  formatCatalogDiagnostic,
+  type StructuredCatalogDiagnosticCode,
+} from "./runtime-diagnostics-lingerx";
 
 export type ResolvedLocalRuntimeMessage =
   | {
       readonly kind: "coded";
+      readonly text: string;
+    }
+  | {
+      readonly code: StructuredCatalogDiagnosticCode;
+      readonly kind: "catalog_diagnostic";
+      readonly rawDiagnostic: string | undefined;
+      readonly stale: boolean;
       readonly text: string;
     }
   | {
@@ -22,8 +32,8 @@ export type ResolvedLocalRuntimeMessage =
 
 /**
  * Resolves the user-facing sentence for a local Runtime status along with any
- * preserved raw diagnostic text when a generic diagnostic code (such as an
- * empty model catalog) is localized on the client.
+ * preserved raw diagnostic text when a catalog diagnostic code (or legacy
+ * empty-catalog diagnostic) is localized on the client.
  */
 export function resolveLocalRuntimeMessage(
   status: {
@@ -57,7 +67,7 @@ export function resolveLocalRuntimeMessage(
     case "LOCAL_COMPUTER_OFFLINE":
       return { kind: "coded", text: t(m.computerOffline, { computer }) };
     default: {
-      const emptyCatalog = formatEmptyCatalogDiagnostic(
+      const catalogDiagnostic = formatCatalogDiagnostic(
         {
           errorCode: status.error_code,
           message: status.message,
@@ -66,11 +76,20 @@ export function resolveLocalRuntimeMessage(
         },
         t,
       );
-      if (emptyCatalog) {
+      if (catalogDiagnostic) {
+        if (catalogDiagnostic.code) {
+          return {
+            code: catalogDiagnostic.code,
+            kind: "catalog_diagnostic",
+            rawDiagnostic: catalogDiagnostic.rawDiagnostic,
+            stale: catalogDiagnostic.stale,
+            text: catalogDiagnostic.message,
+          };
+        }
         return {
           kind: "empty_model_catalog",
-          rawDiagnostic: emptyCatalog.rawDiagnostic,
-          text: emptyCatalog.message,
+          rawDiagnostic: catalogDiagnostic.rawDiagnostic,
+          text: catalogDiagnostic.message,
         };
       }
       return status.message ? { kind: "raw", text: status.message } : undefined;

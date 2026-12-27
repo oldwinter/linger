@@ -23,6 +23,7 @@ import { GatewayModeController } from "../main/gateway-mode-controller.js";
 import { EventBus, type ModuleContext } from "../main/modules.js";
 import { ResourceManagerBridge } from "../main/resource-manager.js";
 import { IPC } from "../shared/api.js";
+import { UnifiedGatewayBridge } from "../main/unified-gateway.js";
 import { gatewayMessages } from "./gateway.messages.js";
 
 const shellDir = import.meta.dirname;
@@ -36,6 +37,8 @@ interface FakeElement {
   textContent: string;
   value: string;
   disabled: boolean;
+  isConnected: boolean;
+  parentElement: FakeElement | null;
   role: string;
   dataset: Record<string, string>;
   style: Record<string, string>;
@@ -50,6 +53,8 @@ interface FakeElement {
   };
   setAttribute: (name: string, value: string) => void;
   getAttribute: (name: string) => string | null;
+  removeAttribute: (name: string) => void;
+  focus: () => void;
   appendChild: (child: FakeElement) => FakeElement;
   append: (...nodes: Array<FakeElement | string>) => void;
   replaceChildren: (...nodes: FakeElement[]) => void;
@@ -57,7 +62,19 @@ interface FakeElement {
   dispatch: (event: string, payload?: unknown) => Promise<void>;
 }
 
-function createFakeElement(tagName: string, id = ""): FakeElement {
+function setSubtreeConnected(node: FakeElement, connected: boolean): void {
+  node.isConnected = connected;
+  for (const child of node.children) {
+    setSubtreeConnected(child, connected);
+  }
+}
+
+function createFakeElement(
+  tagName: string,
+  id = "",
+  onFocus?: (el: FakeElement) => void,
+  connected = false,
+): FakeElement {
   const classes = new Set<string>();
   const attrs = new Map<string, string>();
   const listeners = new Map<string, Array<(e?: unknown) => unknown>>();
@@ -76,6 +93,8 @@ function createFakeElement(tagName: string, id = ""): FakeElement {
     textContent: "",
     value: "",
     disabled: false,
+    isConnected: connected,
+    parentElement: null,
     role: "",
     dataset: {},
     style: {},
@@ -103,8 +122,22 @@ function createFakeElement(tagName: string, id = ""): FakeElement {
     getAttribute(name) {
       return attrs.get(name) ?? null;
     },
+    removeAttribute(name) {
+      attrs.delete(name);
+    },
+    focus() {
+      if (!this.disabled && this.isConnected) {
+        onFocus?.(this);
+      }
+    },
     appendChild(child) {
+      if (child.parentElement) {
+        const idx = child.parentElement.children.indexOf(child);
+        if (idx >= 0) child.parentElement.children.splice(idx, 1);
+      }
+      child.parentElement = this;
       this.children.push(child);
+      setSubtreeConnected(child, this.isConnected);
       return child;
     },
     append(...nodes) {
@@ -112,13 +145,19 @@ function createFakeElement(tagName: string, id = ""): FakeElement {
         if (typeof n === "string") {
           this.textContent += n;
         } else {
-          this.children.push(n);
+          this.appendChild(n);
         }
       }
     },
     replaceChildren(...nodes) {
+      for (const prev of this.children) {
+        prev.parentElement = null;
+        setSubtreeConnected(prev, false);
+      }
       this.children.length = 0;
-      for (const n of nodes) this.children.push(n);
+      for (const n of nodes) {
+        this.appendChild(n);
+      }
     },
     addEventListener(event, fn) {
       const list = listeners.get(event) ?? [];
@@ -143,10 +182,30 @@ function collectText(el: FakeElement): string {
 async function mountGatewayConsoleScript(options: {
   language?: "en" | "zh-CN";
   gatewayModeState?: Record<string, unknown>;
+  gatewayModeGetState?: () => Promise<unknown>;
   networkSnapshot?: () => Promise<unknown[]>;
   resourcesSnapshot?: () => Promise<unknown>;
   exitGateway?: () => Promise<unknown>;
+  upgradeStandaloneToFull?: () => Promise<unknown>;
+  catalogSnapshot?: () => Promise<unknown>;
+  downloadModel?: (modelId: string) => Promise<unknown>;
+  cancelModelDownload?: (modelId: string) => Promise<unknown>;
+  removeModel?: (modelId: string) => Promise<unknown>;
   powerAwakeState?: Record<string, unknown>;
+  powerAwakeSetTemporaryPause?: (paused: boolean) => Promise<unknown>;
+  unifiedGatewayOverrides?: Partial<{
+    getStatus: () => Promise<unknown>;
+    listModels: () => Promise<unknown>;
+    getMetrics: () => Promise<unknown>;
+    start: () => Promise<unknown>;
+    stop: () => Promise<unknown>;
+    updateConfig: (patch: unknown) => Promise<unknown>;
+    getSecret: () => Promise<unknown>;
+    rotateKey: () => Promise<unknown>;
+  }>;
+  airgapGetState?: () => Promise<unknown>;
+  airgapSetEnabled?: (enabled: boolean, source?: string) => Promise<unknown>;
+  settingsGet?: () => Promise<unknown>;
 }) {
   const lang = options.language ?? "en";
   const localizedHtml = localizePage(
@@ -159,16 +218,28 @@ async function mountGatewayConsoleScript(options: {
     ...localizedHtml.matchAll(/<script([^>]*)>([\s\S]*?)<\/script>/g),
   ];
   const byId = new Map<string, FakeElement>();
+  let activeElement: FakeElement | null = null;
+  const setActiveElement = (el: FakeElement) => {
+    activeElement = el;
+  };
   const getOrCreate = (id: string): FakeElement => {
     let el = byId.get(id);
     if (!el) {
-      el = createFakeElement("div", id);
+      el = createFakeElement("div", id, setActiveElement, true);
       byId.set(id, el);
     }
     return el;
   };
   for (const m of localizedHtml.matchAll(/\bid="([^"]+)"/g)) {
     if (m[1]) getOrCreate(m[1]);
+  }
+  for (const modalId of [
+    "docs-modal",
+    "reset-key-modal",
+    "upgrade-full-modal",
+    "remove-model-modal",
+  ]) {
+    getOrCreate(modalId).classList.add("hidden");
   }
   const executableScripts: string[] = [];
   for (const match of scriptMatches) {
@@ -190,7 +261,12 @@ async function mountGatewayConsoleScript(options: {
     "resources",
     "settings",
   ].map((tab) => {
-    const btn = createFakeElement("button", `nav-${tab}`);
+    const btn = createFakeElement(
+      "button",
+      `nav-${tab}`,
+      setActiveElement,
+      true,
+    );
     btn.classList.add("nav-item");
     btn.setAttribute("data-tab", tab);
     return btn;
@@ -204,6 +280,7 @@ async function mountGatewayConsoleScript(options: {
   ].map((tab) => {
     const panel = getOrCreate(`panel-${tab}`);
     panel.classList.add("section-panel");
+    if (tab === "gateway") panel.classList.add("active");
     return panel;
   });
   const powerAwakeModeButtons: FakeElement[] = [
@@ -211,15 +288,52 @@ async function mountGatewayConsoleScript(options: {
     "prevent-display-sleep",
     "off",
   ].map((mode) => {
-    const btn = createFakeElement("button", `power-awake-mode-${mode}`);
+    const btn = createFakeElement(
+      "button",
+      `power-awake-mode-${mode}`,
+      setActiveElement,
+      true,
+    );
     btn.classList.add("seg-btn");
     btn.setAttribute("role", "radio");
     btn.setAttribute("data-power-awake-mode", mode);
     return btn;
   });
-  const documentElement = createFakeElement("html");
+  const presetButtons: FakeElement[] = [
+    "claude-code",
+    "codex",
+    "cursor",
+    "sdk",
+    "curl",
+  ].map((preset) => {
+    const btn = createFakeElement(
+      "button",
+      `docs-preset-${preset}`,
+      setActiveElement,
+      true,
+    );
+    btn.classList.add("seg-btn");
+    btn.setAttribute("data-preset", preset);
+    return btn;
+  });
+  const documentElement = createFakeElement("html", "", setActiveElement, true);
+  const bodyElement = createFakeElement("body", "", setActiveElement, true);
+  const documentListeners = new Map<string, Array<(e?: unknown) => unknown>>();
   const document = {
     documentElement,
+    body: bodyElement,
+    visibilityState: "visible",
+    get activeElement() {
+      return activeElement;
+    },
+    set activeElement(el: FakeElement | null) {
+      activeElement = el;
+    },
+    addEventListener: (event: string, fn: (e?: unknown) => unknown) => {
+      const list = documentListeners.get(event) ?? [];
+      list.push(fn);
+      documentListeners.set(event, list);
+    },
     getElementById: (id: string) => getOrCreate(id),
     querySelector: (selector: string) => {
       if (selector === '[data-power-awake-mode][aria-checked="true"]') {
@@ -238,9 +352,11 @@ async function mountGatewayConsoleScript(options: {
       if (selector === ".nav-item") return navItems;
       if (selector === ".section-panel") return sectionPanels;
       if (selector === "[data-power-awake-mode]") return powerAwakeModeButtons;
+      if (selector === "[data-preset]") return presetButtons;
       return [];
     },
-    createElement: (tag: string) => createFakeElement(tag),
+    createElement: (tag: string) =>
+      createFakeElement(tag, "", setActiveElement),
   };
 
   let onGatewayModeStateListener:
@@ -248,27 +364,37 @@ async function mountGatewayConsoleScript(options: {
     | undefined;
   const api = {
     gatewayMode: {
-      getState: vi.fn(async () => ({
-        appMode: "gateway",
-        phase: "gateway",
-        stoppedServicesCount: 6,
-        stoppedServices: [
-          "postgres",
-          "teamhub",
-          "node-services",
-          "web",
-          "livekit",
-          "rustxng",
-        ],
-        estimatedSavedBytes: 720 * 1024 * 1024,
-        updatedAt: "2026-12-21T00:00:00Z",
-        ...options.gatewayModeState,
-      })),
+      getState: vi.fn(
+        options.gatewayModeGetState ??
+          (async () => ({
+            appMode: "gateway",
+            phase: "gateway",
+            stoppedServicesCount: 6,
+            stoppedServices: [
+              "postgres",
+              "teamhub",
+              "node-services",
+              "web",
+              "livekit",
+              "rustxng",
+            ],
+            estimatedSavedBytes: 720 * 1024 * 1024,
+            updatedAt: "2026-12-21T00:00:00Z",
+            ...options.gatewayModeState,
+          })),
+      ),
       exit: vi.fn(
         options.exitGateway ??
           (async () => ({
             ok: true,
             state: { appMode: "full", phase: "full" },
+          })),
+      ),
+      upgradeStandaloneToFull: vi.fn(
+        options.upgradeStandaloneToFull ??
+          (async () => ({
+            ok: true,
+            state: { appMode: "gateway", phase: "gateway" },
           })),
       ),
       onState: vi.fn((cb: (next: Record<string, unknown>) => void) => {
@@ -277,58 +403,79 @@ async function mountGatewayConsoleScript(options: {
       }),
     },
     unifiedGateway: {
-      getStatus: vi.fn(async () => ({
-        daemonReachable: true,
-        running: true,
-        enabled: true,
-        port: 23333,
-        boundPort: 23333,
-        baseUrl: "http://127.0.0.1:23333/v1",
-        endpoints: {
-          base: "http://127.0.0.1:23333/v1",
-          openaiChat: "http://127.0.0.1:23333/v1/chat/completions",
-          openaiResponses: "http://127.0.0.1:23333/v1/responses",
-          anthropicMessages: "http://127.0.0.1:23333/v1/messages",
-          openaiEmbeddings: "http://127.0.0.1:23333/v1/embeddings",
-          audioTranscriptions: "http://127.0.0.1:23333/v1/audio/transcriptions",
-          audioSpeech: "http://127.0.0.1:23333/v1/audio/speech",
-          models: "http://127.0.0.1:23333/v1/models",
-        },
-        lanEnabled: false,
-        lanEffective: false,
-        lanAddresses: [],
-        lanBaseUrls: [],
-        airgapEnabled: false,
-        airgapLanSuspended: false,
-        allowUnauthenticatedLocalhost: false,
-        authRequiredEffective: true,
-        autoLoadIdle: true,
-        idleUnloadTtlSec: 0,
-        activeRequests: 0,
-        hasApiKey: true,
-        maskedApiKey: "sk-lx-****1234",
-        modelCount: 0,
-        exposedModelCount: 0,
-        loadedModelCount: 0,
-        modelExposure: {},
-      })),
-      listModels: vi.fn(async () => []),
-      getMetrics: vi.fn(async () => ({
-        totalRequests: 0,
-        errorRequests: 0,
-        blockedRequests: 0,
-        activeRequests: 0,
-        totalPromptTokens: 0,
-        totalCompletionTokens: 0,
-        recent: [],
-      })),
-      start: vi.fn(),
-      stop: vi.fn(),
-      updateConfig: vi.fn(),
-      getSecret: vi.fn(),
-      rotateKey: vi.fn(),
+      getStatus: vi.fn(
+        options.unifiedGatewayOverrides?.getStatus ??
+          (async () => ({
+            daemonReachable: true,
+            running: true,
+            enabled: true,
+            port: 23333,
+            boundPort: 23333,
+            baseUrl: "http://127.0.0.1:23333/v1",
+            endpoints: {
+              base: "http://127.0.0.1:23333/v1",
+              openaiChat: "http://127.0.0.1:23333/v1/chat/completions",
+              openaiResponses: "http://127.0.0.1:23333/v1/responses",
+              anthropicMessages: "http://127.0.0.1:23333/v1/messages",
+              openaiEmbeddings: "http://127.0.0.1:23333/v1/embeddings",
+              audioTranscriptions:
+                "http://127.0.0.1:23333/v1/audio/transcriptions",
+              audioSpeech: "http://127.0.0.1:23333/v1/audio/speech",
+              models: "http://127.0.0.1:23333/v1/models",
+            },
+            lanEnabled: false,
+            lanEffective: false,
+            lanAddresses: [],
+            lanBaseUrls: [],
+            airgapEnabled: false,
+            airgapLanSuspended: false,
+            allowUnauthenticatedLocalhost: false,
+            authRequiredEffective: true,
+            autoLoadIdle: true,
+            idleUnloadTtlSec: 0,
+            activeRequests: 0,
+            hasApiKey: true,
+            maskedApiKey: "sk-lx-****1234",
+            modelCount: 0,
+            exposedModelCount: 0,
+            loadedModelCount: 0,
+            modelExposure: {},
+          })),
+      ),
+      listModels: vi.fn(
+        options.unifiedGatewayOverrides?.listModels ?? (async () => []),
+      ),
+      getMetrics: vi.fn(
+        options.unifiedGatewayOverrides?.getMetrics ??
+          (async () => ({
+            totalRequests: 0,
+            errorRequests: 0,
+            blockedRequests: 0,
+            activeRequests: 0,
+            totalPromptTokens: 0,
+            totalCompletionTokens: 0,
+            recent: [],
+          })),
+      ),
+      start: vi.fn(options.unifiedGatewayOverrides?.start),
+      stop: vi.fn(options.unifiedGatewayOverrides?.stop),
+      updateConfig: vi.fn(options.unifiedGatewayOverrides?.updateConfig),
+      getSecret: vi.fn(options.unifiedGatewayOverrides?.getSecret),
+      rotateKey: vi.fn(options.unifiedGatewayOverrides?.rotateKey),
       loadModel: vi.fn(),
       unloadModel: vi.fn(),
+      ...(options.catalogSnapshot
+        ? { getCatalog: vi.fn(options.catalogSnapshot) }
+        : {}),
+      ...(options.downloadModel
+        ? { downloadModel: vi.fn(options.downloadModel) }
+        : {}),
+      ...(options.cancelModelDownload
+        ? { cancelModelDownload: vi.fn(options.cancelModelDownload) }
+        : {}),
+      ...(options.removeModel
+        ? { removeModel: vi.fn(options.removeModel) }
+        : {}),
     },
     networkActivity: {
       getSnapshot: vi.fn(options.networkSnapshot ?? (async () => [])),
@@ -363,24 +510,33 @@ async function mountGatewayConsoleScript(options: {
       exportDiagnostics: vi.fn(async () => ({ ok: true })),
     },
     airgap: {
-      getState: vi.fn(async () => ({ enabled: false, blockedCount: 0 })),
-      setEnabled: vi.fn(async (enabled: boolean) => ({
-        enabled,
-        blockedCount: 0,
-      })),
+      getState: vi.fn(
+        options.airgapGetState ??
+          (async () => ({ enabled: false, blockedCount: 0 })),
+      ),
+      setEnabled: vi.fn(
+        options.airgapSetEnabled ??
+          (async (enabled: boolean) => ({
+            enabled,
+            blockedCount: 0,
+          })),
+      ),
       onState: vi.fn(() => () => {}),
     },
     settings: {
-      get: vi.fn(async () => ({
-        theme: "system",
-        language: lang,
-        autoStartGateway: true,
-        idleUnloadTtlSec: 0,
-        airgapEnabled: false,
-        airgapBlockedCount: 0,
-        appVersion: "1.0.0",
-        platform: "darwin",
-      })),
+      get: vi.fn(
+        options.settingsGet ??
+          (async () => ({
+            theme: "system",
+            language: lang,
+            autoStartGateway: true,
+            idleUnloadTtlSec: 0,
+            airgapEnabled: false,
+            airgapBlockedCount: 0,
+            appVersion: "1.0.0",
+            platform: "darwin",
+          })),
+      ),
       update: vi.fn(),
       saveDiagnostics: vi.fn(),
     },
@@ -401,15 +557,18 @@ async function mountGatewayConsoleScript(options: {
                 current = { ...current, ...patch };
                 return current;
               }),
-              setTemporaryPause: vi.fn(async (paused: boolean) => {
-                current = {
-                  ...current,
-                  temporarilyPaused: paused,
-                  effectiveState: paused ? "paused_manual" : "blocking",
-                  blocking: !paused,
-                };
-                return current;
-              }),
+              setTemporaryPause: vi.fn(
+                options.powerAwakeSetTemporaryPause ??
+                  (async (paused: boolean) => {
+                    current = {
+                      ...current,
+                      temporarilyPaused: paused,
+                      effectiveState: paused ? "paused_manual" : "blocking",
+                      blocking: !paused,
+                    };
+                    return current;
+                  }),
+              ),
               onState: vi.fn((cb: (s: Record<string, unknown>) => void) => {
                 stateListener = cb;
                 return () => {
@@ -443,16 +602,25 @@ async function mountGatewayConsoleScript(options: {
   const sandboxWindow: Record<string, unknown> = {
     lingerGatewayConsole: api,
   };
+  const intervalCallbacks = new Map<number, () => unknown>();
+  let nextIntervalId = 1;
   const context = vm.createContext({
     window: sandboxWindow,
     document,
     console,
     setTimeout,
     clearTimeout,
-    setInterval: () => 0,
-    clearInterval: () => undefined,
+    setInterval: (fn: () => unknown) => {
+      const id = nextIntervalId++;
+      intervalCallbacks.set(id, fn);
+      return id;
+    },
+    clearInterval: (id: number) => {
+      intervalCallbacks.delete(id);
+    },
     Map,
     Set,
+    WeakSet,
     Array,
     Number,
     String,
@@ -468,9 +636,22 @@ async function mountGatewayConsoleScript(options: {
   await new Promise((r) => setTimeout(r, 20));
   return {
     byId,
+    document,
+    presetButtons,
     navItems: new Map(navItems.map((el) => [el.getAttribute("data-tab")!, el])),
     powerAwakeModeButtons,
     api,
+    dispatchDocumentEvent: async (event: string, payload?: unknown) => {
+      for (const fn of documentListeners.get(event) ?? []) {
+        await fn(payload);
+      }
+    },
+    triggerPollTick: async () => {
+      for (const cb of [...intervalCallbacks.values()]) {
+        cb();
+      }
+      await new Promise((r) => setTimeout(r, 20));
+    },
     emitGatewayModeState: (next: Record<string, unknown>) =>
       onGatewayModeStateListener?.(next),
   };
@@ -1233,7 +1414,9 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
       });
 
       // 1. Healthy startup: 6/6 stopped, 720 MB saved in both resources page & topbar pill.
-      expect(mounted.byId.get("res-saved-mem")!.textContent).toBe("720 MB");
+      await vi.waitFor(() => {
+        expect(mounted.byId.get("res-saved-mem")!.textContent).toBe("720 MB");
+      });
       expect(mounted.byId.get("res-stopped-sub")!.textContent).toBe(
         zhCN.gatewayConsole.resourcesStoppedSummary.replace("{count}", "6"),
       );
@@ -2109,5 +2292,1221 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
     expect(
       mounted.byId.get("panel-settings")!.classList.contains("active"),
     ).toBe(true);
+  });
+
+  it("renders gracefully without throwing when resources snapshot fields and model list are null or bootstrap/poll IPCs reject", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const mounted = await mountGatewayConsoleScript({
+        resourcesSnapshot: async () => ({
+          host: null,
+          summary: null,
+          processes: null,
+          coreServices: null,
+        }),
+        unifiedGatewayOverrides: {
+          listModels: async () => null,
+          getMetrics: async () => {
+            throw new Error("metrics unavailable");
+          },
+        },
+        catalogSnapshot: async () => ({
+          available: true,
+          airgapBlocked: false,
+          models: null,
+        }),
+        airgapGetState: async () => null,
+      });
+
+      await mounted.navItems.get("resources")!.dispatch("click");
+      await mounted.navItems.get("models")!.dispatch("click");
+      await mounted.triggerPollTick();
+
+      expect(mounted.byId.get("res-host-ram")!.textContent).toBe("—");
+      expect(mounted.byId.get("res-host-cpu")!.textContent).toBe("—");
+      expect(mounted.byId.get("res-app-rss")!.textContent).toBe("—");
+      expect(mounted.byId.get("res-proc-count")!.textContent).toBe(
+        "0 processes",
+      );
+      expect(mounted.byId.get("res-stopped-sub")!.textContent).toBe(
+        "Service status unavailable",
+      );
+      expect(mounted.byId.get("stopped-services-grid")!.children).toHaveLength(
+        6,
+      );
+      expect(collectText(mounted.byId.get("stopped-services-grid")!)).toContain(
+        "Status unknown",
+      );
+      expect(mounted.byId.get("gw-models-heading")!.textContent).toBe(
+        "Exposed Models (0)",
+      );
+      expect(mounted.byId.get("local-models-summary")!.textContent).toBe(
+        "0 loaded · 0 installed",
+      );
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  it("serializes concurrent double-clicks on rotateKey, LAN switch, gateway toggle, airgap, and powerAwake pause to exactly one IPC call", async () => {
+    let releaseRotate!: (value: unknown) => void;
+    let releaseLan!: (value: unknown) => void;
+    let releasePause!: (value: unknown) => void;
+    let releaseStop!: (value: unknown) => void;
+    let releaseAirgap!: (value: unknown) => void;
+
+    const mounted = await mountGatewayConsoleScript({
+      unifiedGatewayOverrides: {
+        rotateKey: () =>
+          new Promise((resolve) => {
+            releaseRotate = resolve;
+          }),
+        updateConfig: () =>
+          new Promise((resolve) => {
+            releaseLan = resolve;
+          }),
+        stop: () =>
+          new Promise((resolve) => {
+            releaseStop = resolve;
+          }),
+      },
+      airgapSetEnabled: () =>
+        new Promise((resolve) => {
+          releaseAirgap = resolve;
+        }),
+      powerAwakeState: {
+        mode: "prevent-app-suspension",
+        pauseOnLowBattery: true,
+        lowBatteryThresholdPercent: 20,
+        effectiveState: "blocking",
+        blocking: true,
+        blockingMode: "prevent-app-suspension",
+        activeRunCount: 1,
+        temporarilyPaused: false,
+        battery: {
+          supported: true,
+          onBattery: false,
+          percent: 80,
+          isLow: false,
+        },
+        debouncingRelease: false,
+        keepOnlineActive: false,
+      },
+      powerAwakeSetTemporaryPause: () =>
+        new Promise((resolve) => {
+          releasePause = resolve;
+        }),
+    });
+
+    // 1. Concurrent double-click on rotateKey confirm button
+    await mounted.byId.get("btn-reset-key")!.dispatch("click");
+    const confirmBtn = mounted.byId.get("btn-confirm-reset-key")!;
+    const rotateClicks = Promise.all([
+      confirmBtn.dispatch("click"),
+      confirmBtn.dispatch("click"),
+    ]);
+    expect(mounted.api.unifiedGateway.rotateKey).toHaveBeenCalledTimes(1);
+    expect(confirmBtn.disabled).toBe(true);
+    expect(mounted.byId.get("btn-reset-key")!.disabled).toBe(true);
+    releaseRotate({ ok: true, data: { apiKey: "sk-lx-rotated-once" } });
+    await rotateClicks;
+    expect(mounted.api.unifiedGateway.rotateKey).toHaveBeenCalledTimes(1);
+    expect(confirmBtn.disabled).toBe(false);
+    expect(mounted.byId.get("btn-reset-key")!.disabled).toBe(false);
+    expect(mounted.byId.get("api-key-display")!.textContent).toBe(
+      "sk-lx-rotated-once",
+    );
+
+    // 2. Concurrent double-click on LAN switch
+    const lanSwitch = mounted.byId.get("switch-lan")!;
+    const lanClicks = Promise.all([
+      lanSwitch.dispatch("click"),
+      lanSwitch.dispatch("click"),
+    ]);
+    expect(mounted.api.unifiedGateway.updateConfig).toHaveBeenCalledTimes(1);
+    expect(lanSwitch.disabled).toBe(true);
+    releaseLan({ ok: true, data: { lanEnabled: true, running: true } });
+    await lanClicks;
+    expect(mounted.api.unifiedGateway.updateConfig).toHaveBeenCalledTimes(1);
+    expect(lanSwitch.disabled).toBe(false);
+
+    // 3. Concurrent double-click on topbar powerAwake pause pill
+    const awakeTopBtn = mounted.byId.get("btn-power-awake-top")!;
+    const pauseClicks = Promise.all([
+      awakeTopBtn.dispatch("click"),
+      awakeTopBtn.dispatch("click"),
+    ]);
+    expect(mounted.api.powerAwake!.setTemporaryPause).toHaveBeenCalledTimes(1);
+    releasePause({
+      mode: "prevent-app-suspension",
+      pauseOnLowBattery: true,
+      effectiveState: "paused_manual",
+      blocking: false,
+      temporarilyPaused: true,
+    });
+    await pauseClicks;
+    expect(mounted.api.powerAwake!.setTemporaryPause).toHaveBeenCalledTimes(1);
+
+    // 4. Concurrent double-click on gateway start/stop button
+    const gwToggle = mounted.byId.get("btn-gw-toggle")!;
+    const toggleClicks = Promise.all([
+      gwToggle.dispatch("click"),
+      gwToggle.dispatch("click"),
+    ]);
+    expect(mounted.api.unifiedGateway.stop).toHaveBeenCalledTimes(1);
+    expect(gwToggle.disabled).toBe(true);
+    releaseStop({ ok: true, data: { running: false, daemonReachable: true } });
+    await toggleClicks;
+    expect(mounted.api.unifiedGateway.stop).toHaveBeenCalledTimes(1);
+    expect(gwToggle.disabled).toBe(false);
+
+    // 5. Concurrent click on topbar airgap pill + settings airgap switch
+    const airgapClicks = Promise.all([
+      mounted.byId.get("btn-airgap-top")!.dispatch("click"),
+      mounted.byId.get("switch-settings-airgap")!.dispatch("click"),
+    ]);
+    expect(mounted.api.airgap.setEnabled).toHaveBeenCalledTimes(1);
+    releaseAirgap({ enabled: true, blockedCount: 0 });
+    await airgapClicks;
+    expect(mounted.api.airgap.setEnabled).toHaveBeenCalledTimes(1);
+  });
+
+  it("catches rejected IPC calls on gateway toggle, rotateKey, LAN switch, and powerAwake pause, surfaces error toast, and releases locks", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const mounted = await mountGatewayConsoleScript({
+        unifiedGatewayOverrides: {
+          stop: async () => {
+            throw new Error("IPC stop timeout");
+          },
+          rotateKey: async () => {
+            throw new Error("Keystore write failed");
+          },
+          updateConfig: async () => {
+            throw new Error("LAN bind rejected");
+          },
+        },
+        powerAwakeState: {
+          mode: "prevent-app-suspension",
+          pauseOnLowBattery: true,
+          lowBatteryThresholdPercent: 20,
+          effectiveState: "blocking",
+          blocking: true,
+          blockingMode: "prevent-app-suspension",
+          activeRunCount: 1,
+          temporarilyPaused: false,
+          battery: {
+            supported: true,
+            onBattery: false,
+            percent: 80,
+            isLow: false,
+          },
+          debouncingRelease: false,
+          keepOnlineActive: false,
+        },
+        powerAwakeSetTemporaryPause: async () => {
+          throw new Error("Power guard IPC timeout");
+        },
+      });
+      const toast = mounted.byId.get("toast")!;
+
+      const gwToggle = mounted.byId.get("btn-gw-toggle")!;
+      await gwToggle.dispatch("click");
+      expect(toast.textContent).toBe("IPC stop timeout");
+      expect(toast.classList.contains("danger")).toBe(true);
+      expect(gwToggle.disabled).toBe(false);
+
+      await mounted.byId.get("btn-reset-key")!.dispatch("click");
+      await mounted.byId.get("btn-confirm-reset-key")!.dispatch("click");
+      expect(toast.textContent).toBe("Keystore write failed");
+      expect(toast.classList.contains("danger")).toBe(true);
+      expect(mounted.byId.get("btn-reset-key")!.disabled).toBe(false);
+
+      await mounted.byId.get("switch-lan")!.dispatch("click");
+      expect(toast.textContent).toBe("LAN bind rejected");
+      expect(mounted.byId.get("switch-lan")!.disabled).toBe(false);
+
+      await mounted.byId.get("btn-power-awake-top")!.dispatch("click");
+      expect(toast.textContent).toBe("Power guard IPC timeout");
+      expect(mounted.byId.get("btn-power-awake-top")!.disabled).toBe(false);
+
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  it("closes #docs-modal and #reset-key-modal on Escape and backdrop click while restoring focus to the opener", async () => {
+    const mounted = await mountGatewayConsoleScript({
+      unifiedGatewayOverrides: {
+        getSecret: async () => ({
+          ok: true,
+          data: { apiKey: "sk-lx-live-secret" },
+        }),
+      },
+    });
+
+    const openDocsBtn = mounted.byId.get("btn-open-docs")!;
+    const closeDocsBtn = mounted.byId.get("btn-close-docs")!;
+    const docsModal = mounted.byId.get("docs-modal")!;
+    openDocsBtn.focus();
+    await openDocsBtn.dispatch("click");
+    expect(docsModal.classList.contains("hidden")).toBe(false);
+    expect(mounted.document.activeElement).toBe(closeDocsBtn);
+
+    await mounted.byId.get("btn-docs-reveal-key")!.dispatch("click");
+    expect(mounted.byId.get("docs-code")!.textContent).toContain(
+      "sk-lx-live-secret",
+    );
+
+    const preventDefault = vi.fn();
+    await mounted.dispatchDocumentEvent("keydown", {
+      key: "Escape",
+      preventDefault,
+    });
+    expect(preventDefault).toHaveBeenCalledTimes(1);
+    expect(docsModal.classList.contains("hidden")).toBe(true);
+    expect(mounted.document.activeElement).toBe(openDocsBtn);
+
+    // Reopening docs modal must not retain previously revealed secret
+    await openDocsBtn.dispatch("click");
+    expect(mounted.byId.get("docs-code")!.textContent).not.toContain(
+      "sk-lx-live-secret",
+    );
+    await docsModal.dispatch("pointerdown", { target: docsModal });
+    await docsModal.dispatch("click", { target: docsModal });
+    expect(docsModal.classList.contains("hidden")).toBe(true);
+    expect(mounted.document.activeElement).toBe(openDocsBtn);
+
+    // Reset key modal Escape closes dialog without calling rotateKey and restores focus
+    const openResetBtn = mounted.byId.get("btn-reset-key")!;
+    const cancelResetBtn = mounted.byId.get("btn-cancel-reset-key")!;
+    const resetModal = mounted.byId.get("reset-key-modal")!;
+    openResetBtn.focus();
+    await openResetBtn.dispatch("click");
+    expect(resetModal.classList.contains("hidden")).toBe(false);
+    expect(mounted.document.activeElement).toBe(cancelResetBtn);
+
+    await mounted.dispatchDocumentEvent("keydown", {
+      key: "Escape",
+      preventDefault: vi.fn(),
+    });
+    expect(resetModal.classList.contains("hidden")).toBe(true);
+    expect(mounted.document.activeElement).toBe(openResetBtn);
+    expect(mounted.api.unifiedGateway.rotateKey).not.toHaveBeenCalled();
+  });
+
+  it("hardens Phase 3 standalone upgrade and catalog controls with synchronous IPC locks, Escape/backdrop modal focus restore, and reject error toasts", async () => {
+    let releaseUpgrade!: (value: unknown) => void;
+    let releaseDownload!: (value: unknown) => void;
+    let releaseRemove!: (value: unknown) => void;
+
+    const upgradeStandaloneToFull = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          releaseUpgrade = resolve;
+        }),
+    );
+    const downloadModel = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          releaseDownload = resolve;
+        }),
+    );
+    const removeModel = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          releaseRemove = resolve;
+        }),
+    );
+
+    const mounted = await mountGatewayConsoleScript({
+      gatewayModeState: {
+        appMode: "gateway",
+        installKind: "standalone",
+        phase: "gateway",
+        stoppedServicesCount: 0,
+        stoppedServices: [],
+        estimatedSavedBytes: 0,
+      },
+      upgradeStandaloneToFull,
+      unifiedGatewayOverrides: {
+        listModels: async () => [
+          {
+            id: "qwen3.5-9b:4bit",
+            name: "Qwen 3.5 9B",
+            kind: "chat",
+            capabilities: ["chat"],
+            state: "idle",
+            exposed: true,
+          },
+        ],
+      },
+      catalogSnapshot: async () => ({
+        available: true,
+        airgapBlocked: false,
+        models: [
+          {
+            id: "llama3.2-3b:4bit",
+            name: "Llama 3.2 3B",
+            engine: "omlx",
+            quant: "4bit",
+            fits: true,
+            installed: false,
+            state: "available",
+          },
+        ],
+      }),
+      downloadModel,
+      removeModel,
+    });
+
+    // 1. Escape closes #upgrade-full-modal and restores focus without invoking IPC
+    const returnBtn = mounted.byId.get("btn-return-full")!;
+    const upgradeModal = mounted.byId.get("upgrade-full-modal")!;
+    returnBtn.focus();
+    await returnBtn.dispatch("click");
+    expect(upgradeModal.classList.contains("hidden")).toBe(false);
+    expect(mounted.document.activeElement).toBe(
+      mounted.byId.get("btn-cancel-upgrade-full"),
+    );
+    await mounted.dispatchDocumentEvent("keydown", {
+      key: "Escape",
+      preventDefault: vi.fn(),
+    });
+    expect(upgradeModal.classList.contains("hidden")).toBe(true);
+    expect(mounted.document.activeElement).toBe(returnBtn);
+    expect(upgradeStandaloneToFull).not.toHaveBeenCalled();
+
+    // 2. Concurrent double-click on upgrade confirm invokes upgradeStandaloneToFull exactly once
+    await returnBtn.dispatch("click");
+    const confirmUpgradeBtn = mounted.byId.get("btn-confirm-upgrade-full")!;
+    const upgradeClicks = Promise.all([
+      confirmUpgradeBtn.dispatch("click"),
+      confirmUpgradeBtn.dispatch("click"),
+    ]);
+    expect(upgradeStandaloneToFull).toHaveBeenCalledTimes(1);
+    expect(confirmUpgradeBtn.disabled).toBe(true);
+    expect(returnBtn.disabled).toBe(true);
+    releaseUpgrade({
+      ok: true,
+      state: { appMode: "gateway", phase: "gateway" },
+    });
+    await upgradeClicks;
+    expect(upgradeStandaloneToFull).toHaveBeenCalledTimes(1);
+    expect(confirmUpgradeBtn.disabled).toBe(false);
+    expect(returnBtn.disabled).toBe(false);
+
+    // 3. Concurrent double-click on catalog install invokes downloadModel once
+    await mounted.navItems.get("models")!.dispatch("click");
+    const findByTestId = (
+      root: FakeElement,
+      target: string,
+    ): FakeElement | undefined => {
+      if (root.dataset.testid === target) return root;
+      for (const child of root.children) {
+        const found = findByTestId(child, target);
+        if (found) return found;
+      }
+      return undefined;
+    };
+    const installBtn = findByTestId(
+      mounted.byId.get("catalog-models-list")!,
+      "install-catalog-model-llama3.2-3b:4bit",
+    )!;
+    const downloadClicks = Promise.all([
+      installBtn.dispatch("click"),
+      installBtn.dispatch("click"),
+    ]);
+    expect(downloadModel).toHaveBeenCalledTimes(1);
+    releaseDownload({ ok: false, message: "Mirror busy" });
+    await downloadClicks;
+    expect(downloadModel).toHaveBeenCalledTimes(1);
+    expect(mounted.byId.get("toast")!.textContent).toBe("Mirror busy");
+
+    // 4. Remove-model modal Escape restores focus; confirm double-click invokes removeModel once
+    const findButtonByText = (
+      root: FakeElement,
+      label: string,
+    ): FakeElement | undefined => {
+      if (root.tagName === "BUTTON" && root.textContent === label) return root;
+      for (const child of root.children) {
+        const found = findButtonByText(child, label);
+        if (found) return found;
+      }
+      return undefined;
+    };
+    const removeBtn = findButtonByText(
+      mounted.byId.get("local-models-card")!,
+      "Remove",
+    )!;
+    expect(removeBtn).toBeDefined();
+    removeBtn.focus();
+    await removeBtn.dispatch("click");
+    const removeModal = mounted.byId.get("remove-model-modal")!;
+    expect(removeModal.classList.contains("hidden")).toBe(false);
+    expect(mounted.document.activeElement).toBe(
+      mounted.byId.get("btn-cancel-remove-model"),
+    );
+    await mounted.dispatchDocumentEvent("keydown", {
+      key: "Escape",
+      preventDefault: vi.fn(),
+    });
+    expect(removeModal.classList.contains("hidden")).toBe(true);
+    expect(mounted.document.activeElement).toBe(removeBtn);
+    expect(removeModel).not.toHaveBeenCalled();
+
+    await removeBtn.dispatch("click");
+    const confirmRemoveBtn = mounted.byId.get("btn-confirm-remove-model")!;
+    const removeClicks = Promise.all([
+      confirmRemoveBtn.dispatch("click"),
+      confirmRemoveBtn.dispatch("click"),
+    ]);
+    expect(removeModel).toHaveBeenCalledTimes(1);
+    releaseRemove({
+      ok: true,
+      data: {
+        catalog: { available: true, airgapBlocked: false, models: [] },
+        models: [],
+        status: { running: true, port: 23333 },
+      },
+    });
+    await removeClicks;
+    expect(removeModel).toHaveBeenCalledTimes(1);
+  });
+
+  it("renders honest Zero-DB standalone mode UI, direct catalog downloads, upgrade modal, and /v1/images/generations docs", async () => {
+    const upgradeStandaloneToFull = vi.fn(async () => ({
+      ok: true,
+      state: {
+        appMode: "gateway",
+        installKind: "standalone",
+        phase: "gateway",
+        stoppedServicesCount: 0,
+        stoppedServices: [],
+        estimatedSavedBytes: 0,
+        updatedAt: "2026-12-27T01:00:00Z",
+      },
+    }));
+    const downloadModel = vi.fn(async () => ({
+      ok: true,
+      data: {
+        available: true,
+        airgapBlocked: false,
+        models: [
+          {
+            id: "qwen3.5-9b:4bit",
+            name: "Qwen 3.5 9B",
+            engine: "omlx",
+            quant: "4bit",
+            downloadBytes: 5_800_000_000,
+            memoryBytes: 7_400_000_000,
+            fits: true,
+            recommended: true,
+            installed: false,
+            state: "downloading",
+            downloadPercent: 42,
+            speedBps: 52_000_000,
+          },
+        ],
+      },
+    }));
+    const cancelModelDownload = vi.fn(async () => ({
+      ok: true,
+      data: {
+        available: true,
+        airgapBlocked: false,
+        models: [
+          {
+            id: "qwen3.5-9b:4bit",
+            name: "Qwen 3.5 9B",
+            engine: "omlx",
+            quant: "4bit",
+            downloadBytes: 5_800_000_000,
+            memoryBytes: 7_400_000_000,
+            fits: true,
+            recommended: true,
+            installed: false,
+            state: "available",
+          },
+        ],
+      },
+    }));
+
+    const mounted = await mountGatewayConsoleScript({
+      language: "zh-CN",
+      gatewayModeState: {
+        appMode: "gateway",
+        installKind: "standalone",
+        phase: "gateway",
+        stoppedServicesCount: 0,
+        stoppedServices: [],
+        estimatedSavedBytes: 0,
+      },
+      upgradeStandaloneToFull,
+      catalogSnapshot: async () => ({
+        available: true,
+        airgapBlocked: false,
+        models: [
+          {
+            id: "qwen3.5-9b:4bit",
+            name: "Qwen 3.5 9B",
+            engine: "omlx",
+            quant: "4bit",
+            downloadBytes: 5_800_000_000,
+            memoryBytes: 7_400_000_000,
+            fits: true,
+            recommended: true,
+            installed: false,
+            state: "available",
+          },
+        ],
+      }),
+      downloadModel,
+      cancelModelDownload,
+      removeModel: async () => ({ ok: true }),
+      resourcesSnapshot: async () => ({
+        host: {
+          ramUsedBytes: 12 * 1024 ** 3,
+          ramTotalBytes: 64 * 1024 ** 3,
+          loadAvg: [0.85],
+          cpuCores: 16,
+          memoryPressure: "normal",
+        },
+        summary: {
+          totalLingerXMemoryBytes: 145 * 1024 ** 2,
+          totalProcessCount: 3,
+        },
+        coreServices: [],
+        processes: [],
+      }),
+    });
+
+    // Honest Zero-DB topbar & resources (no fake "6 services stopped" or "720 MB saved").
+    expect(mounted.byId.get("brand-badge-label")!.textContent).toBe(
+      zhCN.gatewayConsole.brandBadgeStandalone,
+    );
+    expect(mounted.byId.get("memory-capsule-text")!.textContent).toBe(
+      zhCN.gatewayConsole.memoryCapsuleStandalone.replace("{used}", "145 MB"),
+    );
+    expect(mounted.byId.get("memory-capsule-text")!.textContent).not.toBe(
+      zhCN.gatewayConsole.memoryCapsule
+        .replace("{used}", "145 MB")
+        .replace("{saved}", "720 MB")
+        .replace("{count}", "6"),
+    );
+    expect(mounted.byId.get("btn-return-full-label")!.textContent).toBe(
+      zhCN.gatewayConsole.upgradeToFull,
+    );
+    expect(
+      mounted.byId.get("stopped-services-card")!.classList.contains("hidden"),
+    ).toBe(true);
+    expect(
+      mounted.byId.get("standalone-runtime-card")!.classList.contains("hidden"),
+    ).toBe(false);
+    expect(mounted.byId.get("res-saved-mem")!.textContent).toBe(
+      zhCN.gatewayConsole.resourcesStandaloneModeValue,
+    );
+
+    // Endpoints list includes /v1/images/generations.
+    const endpointsText = collectText(mounted.byId.get("endpoint-list")!);
+    expect(endpointsText).toContain("/v1/images/generations");
+
+    // Docs modal includes previous_response_id and /v1/images/generations in curl preset.
+    await mounted.byId.get("btn-open-docs")!.dispatch("click");
+    const curlTab = mounted.presetButtons.find(
+      (el) => el.getAttribute("data-preset") === "curl",
+    )!;
+    await curlTab.dispatch("click");
+    const docsCode = mounted.byId.get("docs-code")!.textContent;
+    expect(docsCode).toContain("previous_response_id");
+    expect(docsCode).toContain("/images/generations");
+    await mounted.byId.get("btn-close-docs")!.dispatch("click");
+
+    // Local Models tab fetches installable catalog and starts download.
+    const modelsNav = mounted.navItems.get("models")!;
+    await modelsNav.dispatch("click");
+    await new Promise((r) => setTimeout(r, 10));
+    const catalogList = mounted.byId.get("catalog-models-list")!;
+    const catalogText = collectText(catalogList);
+    expect(catalogText).toContain("Qwen 3.5 9B");
+    expect(catalogText).toContain(zhCN.gatewayConsole.catalogRecommended);
+    const findByTestId = (
+      root: FakeElement,
+      target: string,
+    ): FakeElement | undefined => {
+      if (root.dataset.testid === target) return root;
+      for (const child of root.children) {
+        const found = findByTestId(child, target);
+        if (found) return found;
+      }
+      return undefined;
+    };
+    const installBtn = findByTestId(
+      catalogList,
+      "install-catalog-model-qwen3.5-9b:4bit",
+    )!;
+    expect(installBtn).toBeDefined();
+    await installBtn.dispatch("click");
+    await new Promise((r) => setTimeout(r, 10));
+    expect(downloadModel).toHaveBeenCalledWith("qwen3.5-9b:4bit");
+    // Catalog must remain populated with downloading progress after clicking Install (P1-1).
+    const afterInstallText = collectText(catalogList);
+    expect(afterInstallText).toContain("Qwen 3.5 9B");
+    expect(afterInstallText).toContain("42%");
+    expect(afterInstallText).toContain(zhCN.gatewayConsole.catalogFits);
+    expect(afterInstallText).not.toContain(
+      zhCN.gatewayConsole.catalogUnavailable,
+    );
+
+    // Topbar button opens upgrade confirmation modal; confirming invokes upgradeStandaloneToFull.
+    await mounted.byId.get("btn-return-full")!.dispatch("click");
+    expect(
+      mounted.byId.get("upgrade-full-modal")!.classList.contains("hidden"),
+    ).toBe(false);
+    await mounted.byId.get("btn-confirm-upgrade-full")!.dispatch("click");
+    expect(upgradeStandaloneToFull).toHaveBeenCalledTimes(1);
+    expect(
+      mounted.byId.get("upgrade-full-modal")!.classList.contains("hidden"),
+    ).toBe(true);
+  });
+
+  it("renders real Go control.sock catalog JSON through UnifiedGatewayBridge across install and cancel without clearing catalog (P1-1)", async () => {
+    const goCatalogIdle = {
+      available: true,
+      airgap_blocked: false,
+      models: [
+        {
+          id: "qwen3.5-9b:4bit",
+          name: "Qwen 3.5 9B",
+          kind: "llm",
+          capabilities: ["chat", "reasoning"],
+          state: "absent",
+          installed: false,
+          engine: "omlx",
+          quant: "4bit",
+          context_tokens: 32768,
+          download_bytes: 5_800_000_000,
+          memory_bytes: 7_400_000_000,
+          fit: "unified",
+          downloadable: true,
+          recommended: true,
+          best_for_host: true,
+          exposed: true,
+        },
+        {
+          id: "giant-72b:4bit",
+          name: "Giant 72B",
+          kind: "llm",
+          capabilities: ["chat"],
+          state: "failed",
+          installed: false,
+          engine: "omlx",
+          quant: "4bit",
+          fit: "none",
+          downloadable: true,
+          recommended: false,
+          best_for_host: false,
+          exposed: true,
+          error: {
+            code: "DOWNLOAD_FAILED",
+            detail: "Mirror timeout during weight download",
+          },
+        },
+      ],
+    };
+    const goCatalogDownloading = {
+      available: true,
+      airgap_blocked: false,
+      models: [
+        {
+          ...goCatalogIdle.models[0],
+          state: "downloading",
+          download: {
+            step: "downloading",
+            done_bytes: 2_900_000_000,
+            total_bytes: 5_800_000_000,
+            bytes_per_second: 84_000_000,
+            percent: 50,
+          },
+        },
+        goCatalogIdle.models[1],
+      ],
+    };
+
+    const bridge = new UnifiedGatewayBridge({
+      requestDaemon: async (method, reqPath) => {
+        if (
+          method === "GET" &&
+          reqPath.startsWith("/v1/unified-gateway/catalog")
+        ) {
+          return { status: 200, body: { ok: true, data: goCatalogIdle } };
+        }
+        if (
+          method === "POST" &&
+          reqPath === "/v1/unified-gateway/models/download"
+        ) {
+          return {
+            status: 200,
+            body: {
+              ok: true,
+              data: {
+                catalog: goCatalogDownloading,
+                models: [],
+                status: { running: true, port: 23333 },
+              },
+            },
+          };
+        }
+        if (
+          method === "POST" &&
+          reqPath === "/v1/unified-gateway/models/cancel-download"
+        ) {
+          return {
+            status: 200,
+            body: {
+              ok: true,
+              data: {
+                catalog: goCatalogIdle,
+                models: [],
+                status: { running: true, port: 23333 },
+              },
+            },
+          };
+        }
+        throw new Error(`unexpected daemon request ${method} ${reqPath}`);
+      },
+    });
+
+    const mounted = await mountGatewayConsoleScript({
+      language: "zh-CN",
+      gatewayModeState: {
+        appMode: "gateway",
+        installKind: "standalone",
+        phase: "gateway",
+        stoppedServicesCount: 0,
+        stoppedServices: [],
+        estimatedSavedBytes: 0,
+      },
+      catalogSnapshot: () => bridge.getCatalog(false),
+      downloadModel: (id) => bridge.downloadModel(id),
+      cancelModelDownload: (id) => bridge.cancelModelDownload(id),
+    });
+
+    await mounted.navItems.get("models")!.dispatch("click");
+    await new Promise((r) => setTimeout(r, 15));
+
+    const catalogList = mounted.byId.get("catalog-models-list")!;
+    const initialText = collectText(catalogList);
+    expect(initialText).toContain("Qwen 3.5 9B");
+    expect(initialText).toContain(zhCN.gatewayConsole.catalogFits);
+    expect(initialText).toContain("Giant 72B");
+    expect(initialText).toContain(zhCN.gatewayConsole.catalogTight);
+    expect(initialText).toContain("Mirror timeout during weight download");
+    expect(initialText).not.toContain("[object Object]");
+
+    const findByTestId = (
+      root: FakeElement,
+      target: string,
+    ): FakeElement | undefined => {
+      if (root.dataset.testid === target) return root;
+      for (const child of root.children) {
+        const found = findByTestId(child, target);
+        if (found) return found;
+      }
+      return undefined;
+    };
+    const findButtonByText = (
+      root: FakeElement,
+      label: string,
+    ): FakeElement | undefined => {
+      if (root.tagName === "BUTTON" && root.textContent === label) return root;
+      for (const child of root.children) {
+        const found = findButtonByText(child, label);
+        if (found) return found;
+      }
+      return undefined;
+    };
+
+    const installBtn = findByTestId(
+      catalogList,
+      "install-catalog-model-qwen3.5-9b:4bit",
+    )!;
+    await installBtn.dispatch("click");
+    await new Promise((r) => setTimeout(r, 15));
+
+    const downloadingText = collectText(catalogList);
+    expect(downloadingText).toContain("Qwen 3.5 9B");
+    expect(downloadingText).toContain("50%");
+    expect(downloadingText).toContain(zhCN.gatewayConsole.actionCancelDownload);
+    expect(downloadingText).not.toContain(
+      zhCN.gatewayConsole.catalogUnavailable,
+    );
+
+    const cancelBtn = findButtonByText(
+      catalogList,
+      zhCN.gatewayConsole.actionCancelDownload,
+    )!;
+    expect(cancelBtn).toBeDefined();
+    await cancelBtn.dispatch("click");
+    await new Promise((r) => setTimeout(r, 15));
+
+    const cancelledText = collectText(catalogList);
+    expect(cancelledText).toContain("Qwen 3.5 9B");
+    expect(cancelledText).toContain(zhCN.gatewayConsole.actionInstallModel);
+    expect(cancelledText).not.toContain(zhCN.gatewayConsole.catalogUnavailable);
+  });
+
+  it("restores modal focus to a connected control when replaceChildren() detaches the opener on Confirm Remove or background poll re-render (P2-1)", async () => {
+    let modelsList = [
+      {
+        id: "qwen3.5-9b:4bit",
+        name: "Qwen 3.5 9B",
+        kind: "chat",
+        capabilities: ["chat"],
+        state: "idle",
+        exposed: true,
+      },
+    ];
+    const removeModel = vi.fn(async () => {
+      modelsList = [];
+      return {
+        ok: true,
+        data: {
+          catalog: { available: true, airgapBlocked: false, models: [] },
+          models: [],
+          status: { running: true, port: 23333 },
+        },
+      };
+    });
+
+    const mounted = await mountGatewayConsoleScript({
+      unifiedGatewayOverrides: {
+        listModels: async () => modelsList,
+      },
+      catalogSnapshot: async () => ({
+        available: true,
+        airgapBlocked: false,
+        models: [],
+      }),
+      removeModel,
+    });
+
+    const findButtonByText = (
+      root: FakeElement,
+      label: string,
+    ): FakeElement | undefined => {
+      if (root.tagName === "BUTTON" && root.textContent === label) return root;
+      for (const child of root.children) {
+        const found = findButtonByText(child, label);
+        if (found) return found;
+      }
+      return undefined;
+    };
+
+    const modelsCard = mounted.byId.get("local-models-card")!;
+    const removeModal = mounted.byId.get("remove-model-modal")!;
+    const refreshModelsBtn = mounted.byId.get("btn-refresh-models")!;
+
+    await mounted.navItems.get("models")!.dispatch("click");
+
+    // 1. Background 5s poll detaches original Remove button while modal is open -> Escape restores focus to refreshed connected Remove button
+    const initialRemoveBtn = findButtonByText(modelsCard, "Remove")!;
+    expect(initialRemoveBtn.isConnected).toBe(true);
+    initialRemoveBtn.focus();
+    await initialRemoveBtn.dispatch("click");
+    expect(removeModal.classList.contains("hidden")).toBe(false);
+
+    await mounted.triggerPollTick();
+    expect(initialRemoveBtn.isConnected).toBe(false);
+    const refreshedRemoveBtn = findButtonByText(modelsCard, "Remove")!;
+    expect(refreshedRemoveBtn).toBeDefined();
+    expect(refreshedRemoveBtn).not.toBe(initialRemoveBtn);
+    expect(refreshedRemoveBtn.isConnected).toBe(true);
+
+    await mounted.dispatchDocumentEvent("keydown", {
+      key: "Escape",
+      preventDefault: vi.fn(),
+    });
+    expect(removeModal.classList.contains("hidden")).toBe(true);
+    expect(mounted.document.activeElement).toBe(refreshedRemoveBtn);
+    expect(mounted.document.activeElement?.isConnected).toBe(true);
+
+    // 2. Background poll detaches original Remove button while modal is open -> Cancel also restores focus to connected Remove button
+    refreshedRemoveBtn.focus();
+    await refreshedRemoveBtn.dispatch("click");
+    await mounted.triggerPollTick();
+    expect(refreshedRemoveBtn.isConnected).toBe(false);
+    const thirdRemoveBtn = findButtonByText(modelsCard, "Remove")!;
+    expect(thirdRemoveBtn.isConnected).toBe(true);
+
+    await mounted.byId.get("btn-cancel-remove-model")!.dispatch("click");
+    expect(removeModal.classList.contains("hidden")).toBe(true);
+    expect(mounted.document.activeElement).toBe(thirdRemoveBtn);
+    expect(mounted.document.activeElement?.isConnected).toBe(true);
+
+    // 3. Confirm Remove deletes model and detaches trigger via replaceChildren() -> focus lands on connected fallback (#btn-refresh-models)
+    thirdRemoveBtn.focus();
+    await thirdRemoveBtn.dispatch("click");
+    expect(removeModal.classList.contains("hidden")).toBe(false);
+    await mounted.byId.get("btn-confirm-remove-model")!.dispatch("click");
+    expect(removeModel).toHaveBeenCalledWith("qwen3.5-9b:4bit");
+    expect(thirdRemoveBtn.isConnected).toBe(false);
+    expect(removeModal.classList.contains("hidden")).toBe(true);
+    expect(mounted.document.activeElement).toBe(refreshModelsBtn);
+    expect(mounted.document.activeElement?.isConnected).toBe(true);
+
+    // 4. Other modal close handlers (#docs-modal, #reset-key-modal, #upgrade-full-modal) guard detached triggers via isConnected
+    await mounted.navItems.get("gateway")!.dispatch("click");
+    const transientTrigger = mounted.document.createElement("button");
+    mounted.byId.get("panel-gateway")!.appendChild(transientTrigger);
+    expect(transientTrigger.isConnected).toBe(true);
+
+    transientTrigger.focus();
+    await mounted.byId.get("btn-open-docs")!.dispatch("click");
+    mounted.byId.get("panel-gateway")!.replaceChildren();
+    expect(transientTrigger.isConnected).toBe(false);
+    await mounted.byId.get("btn-close-docs")!.dispatch("click");
+    expect(mounted.document.activeElement).toBe(
+      mounted.byId.get("btn-open-docs"),
+    );
+    expect(mounted.document.activeElement?.isConnected).toBe(true);
+
+    const transientResetTrigger = mounted.document.createElement("button");
+    mounted.byId.get("panel-gateway")!.appendChild(transientResetTrigger);
+    transientResetTrigger.focus();
+    await mounted.byId.get("btn-reset-key")!.dispatch("click");
+    mounted.byId.get("panel-gateway")!.replaceChildren();
+    expect(transientResetTrigger.isConnected).toBe(false);
+    await mounted.byId.get("btn-cancel-reset-key")!.dispatch("click");
+    expect(mounted.document.activeElement).toBe(
+      mounted.byId.get("btn-reset-key"),
+    );
+    expect(mounted.document.activeElement?.isConnected).toBe(true);
+
+    await mounted.navItems.get("resources")!.dispatch("click");
+    const transientUpgradeTrigger = mounted.document.createElement("button");
+    mounted.byId.get("panel-resources")!.appendChild(transientUpgradeTrigger);
+    transientUpgradeTrigger.focus();
+    await mounted.byId.get("btn-resources-upgrade-full")!.dispatch("click");
+    mounted.byId.get("panel-resources")!.replaceChildren();
+    expect(transientUpgradeTrigger.isConnected).toBe(false);
+    await mounted.byId.get("btn-cancel-upgrade-full")!.dispatch("click");
+    expect(mounted.document.activeElement).toBe(
+      mounted.byId.get("btn-return-full"),
+    );
+    expect(mounted.document.activeElement?.isConnected).toBe(true);
+  });
+
+  it("handles self-cyclic and mutual-cyclic process trees in renderResourcesSection() without throwing RangeError (P2-2)", async () => {
+    const selfCycle: Record<string, unknown> = {
+      name: "linger-daemon",
+      role: "daemon",
+      pid: 101,
+      memoryBytes: 200 * 1024 * 1024,
+      cpuPct: 3.2,
+    };
+    selfCycle.children = [selfCycle];
+
+    const mutualA: Record<string, unknown> = {
+      name: "omlx-worker-a",
+      role: "inference",
+      pid: 202,
+      memoryBytes: 512 * 1024 * 1024,
+      cpuPct: 14.5,
+    };
+    const leafChild: Record<string, unknown> = {
+      name: "omlx-leaf",
+      role: "inference",
+      pid: 204,
+      memoryBytes: 64 * 1024 * 1024,
+      cpuPct: 1.0,
+      children: [],
+    };
+    const mutualB: Record<string, unknown> = {
+      name: "omlx-worker-b",
+      role: "inference",
+      pid: 203,
+      memoryBytes: 256 * 1024 * 1024,
+      cpuPct: 8.1,
+      children: [mutualA, leafChild],
+    };
+    mutualA.children = [mutualB];
+
+    const mounted = await mountGatewayConsoleScript({
+      resourcesSnapshot: async () => ({
+        host: {
+          ramUsedBytes: 12 * 1024 ** 3,
+          ramTotalBytes: 32 * 1024 ** 3,
+          loadAvg: [1.1],
+          cpuCores: 10,
+          memoryPressure: "normal",
+        },
+        summary: {
+          totalLingerXMemoryBytes: 1032 * 1024 * 1024,
+          totalProcessCount: 4,
+        },
+        coreServices: [],
+        processes: [selfCycle, mutualA],
+      }),
+    });
+
+    const tbody = mounted.byId.get("resources-tbody")!;
+    expect(tbody.children).toHaveLength(4);
+    const renderedText = collectText(tbody);
+    expect(renderedText).toContain("linger-daemon");
+    expect(renderedText).toContain("omlx-worker-a");
+    expect(renderedText).toContain("omlx-worker-b");
+    expect(renderedText).toContain("omlx-leaf");
+  });
+
+  it("ignores Escape keydown while IME composition is active (isComposing or keyCode 229) (P3-1)", async () => {
+    const mounted = await mountGatewayConsoleScript({});
+    const openDocsBtn = mounted.byId.get("btn-open-docs")!;
+    const docsModal = mounted.byId.get("docs-modal")!;
+
+    openDocsBtn.focus();
+    await openDocsBtn.dispatch("click");
+    expect(docsModal.classList.contains("hidden")).toBe(false);
+
+    const preventComposing = vi.fn();
+    await mounted.dispatchDocumentEvent("keydown", {
+      key: "Escape",
+      isComposing: true,
+      keyCode: 27,
+      preventDefault: preventComposing,
+    });
+    expect(docsModal.classList.contains("hidden")).toBe(false);
+    expect(preventComposing).not.toHaveBeenCalled();
+
+    const preventIme229 = vi.fn();
+    await mounted.dispatchDocumentEvent("keydown", {
+      key: "Escape",
+      isComposing: false,
+      keyCode: 229,
+      preventDefault: preventIme229,
+    });
+    expect(docsModal.classList.contains("hidden")).toBe(false);
+    expect(preventIme229).not.toHaveBeenCalled();
+
+    const preventNormal = vi.fn();
+    await mounted.dispatchDocumentEvent("keydown", {
+      key: "Escape",
+      isComposing: false,
+      keyCode: 27,
+      preventDefault: preventNormal,
+    });
+    expect(docsModal.classList.contains("hidden")).toBe(true);
+    expect(preventNormal).toHaveBeenCalledTimes(1);
+    expect(mounted.document.activeElement).toBe(openDocsBtn);
+  });
+
+  it("does not dismiss modals on drag-selection release onto backdrop, and closes only on genuine backdrop click (P3-2)", async () => {
+    const mounted = await mountGatewayConsoleScript({
+      gatewayModeState: {
+        appMode: "gateway",
+        installKind: "standalone",
+        phase: "gateway",
+        stoppedServicesCount: 0,
+        stoppedServices: [],
+        estimatedSavedBytes: 0,
+      },
+      unifiedGatewayOverrides: {
+        listModels: async () => [
+          {
+            id: "qwen3.5-9b:4bit",
+            name: "Qwen 3.5 9B",
+            kind: "chat",
+            capabilities: ["chat"],
+            state: "idle",
+            exposed: true,
+          },
+        ],
+      },
+      removeModel: async () => ({ ok: true }),
+    });
+
+    const findButtonByText = (
+      root: FakeElement,
+      label: string,
+    ): FakeElement | undefined => {
+      if (root.tagName === "BUTTON" && root.textContent === label) return root;
+      for (const child of root.children) {
+        const found = findButtonByText(child, label);
+        if (found) return found;
+      }
+      return undefined;
+    };
+
+    const modalCases: Array<{
+      modalId: string;
+      open: () => Promise<void>;
+      panelChild: FakeElement;
+    }> = [
+      {
+        modalId: "docs-modal",
+        open: async () => {
+          mounted.byId.get("btn-open-docs")!.focus();
+          await mounted.byId.get("btn-open-docs")!.dispatch("click");
+        },
+        panelChild: mounted.byId.get("docs-code")!,
+      },
+      {
+        modalId: "reset-key-modal",
+        open: async () => {
+          mounted.byId.get("btn-reset-key")!.focus();
+          await mounted.byId.get("btn-reset-key")!.dispatch("click");
+        },
+        panelChild: mounted.byId.get("reset-key-modal-title")!,
+      },
+      {
+        modalId: "upgrade-full-modal",
+        open: async () => {
+          mounted.byId.get("btn-return-full")!.focus();
+          await mounted.byId.get("btn-return-full")!.dispatch("click");
+        },
+        panelChild: mounted.byId.get("upgrade-full-modal-title")!,
+      },
+      {
+        modalId: "remove-model-modal",
+        open: async () => {
+          const rmBtn = findButtonByText(
+            mounted.byId.get("local-models-card")!,
+            "Remove",
+          )!;
+          rmBtn.focus();
+          await rmBtn.dispatch("click");
+        },
+        panelChild: mounted.byId.get("remove-model-body")!,
+      },
+    ];
+
+    for (const tc of modalCases) {
+      const modal = mounted.byId.get(tc.modalId)!;
+      await tc.open();
+      expect(modal.classList.contains("hidden")).toBe(false);
+
+      // Drag-selection release: press starts inside panel, mouse released on backdrop
+      await modal.dispatch("pointerdown", { target: tc.panelChild });
+      await modal.dispatch("mousedown", { target: tc.panelChild });
+      await modal.dispatch("click", { target: modal });
+      expect(modal.classList.contains("hidden")).toBe(false);
+
+      // Bare click without backdrop press also stays open
+      await modal.dispatch("click", { target: modal });
+      expect(modal.classList.contains("hidden")).toBe(false);
+
+      // Genuine backdrop click: press starts on backdrop and clicks backdrop
+      await modal.dispatch("pointerdown", { target: modal });
+      await modal.dispatch("mousedown", { target: modal });
+      await modal.dispatch("click", { target: modal });
+      expect(modal.classList.contains("hidden")).toBe(true);
+      expect(mounted.document.activeElement?.isConnected).toBe(true);
+    }
   });
 });

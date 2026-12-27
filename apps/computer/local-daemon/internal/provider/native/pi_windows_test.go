@@ -12,6 +12,7 @@ import (
 // A pi.ps1 launcher must pass the stdin/stdout protocol through unchanged
 // under every installed PowerShell host.
 func TestPiPowerShellLauncherKeepsPromptExact(t *testing.T) {
+	t.Parallel()
 	program, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -44,7 +45,7 @@ func TestPiPowerShellLauncherKeepsPromptExact(t *testing.T) {
 				// file through the shell, detached from the RPC pipes.
 				"PATH": filepath.Dir(path), "SystemRoot": os.Getenv("SystemRoot"), "PATHEXT": os.Getenv("PATHEXT"),
 			}
-			runtime, _ := Open("pi", Profile{Program: script, Env: env})
+			runtime, _ := Open("pi", Profile{Program: script, Env: withFakeGoRace(env)})
 			run, err := runtime.Start(t.Context(), prompt, RunSpec{Dir: contextDir})
 			if err != nil {
 				t.Fatal(err)

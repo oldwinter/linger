@@ -89,6 +89,37 @@ describe("TailscaleMeshGateway RFC 9112 request target hardening (#1762)", () =>
     expect(originLocal).toMatch(/^HTTP\/1\.1 403 /u);
     expect(originLocal).toContain("MESH_PATH_FORBIDDEN");
 
+    // Literal #, encoded delimiters and dot segments must fail closed on both transports (#2605).
+    for (const bypassPath of [
+      "/a#/../v0/local/account",
+      "/#/../v0/local/account",
+      "/a#/../v0/local/airgap",
+      "/__mesh/health?value=#",
+      "/v0%25252flocal",
+      "/v0%2525252Flocal/account",
+      "/v0/%25256cocal/account",
+      "/public/%2525252541",
+      "/public/%25ZZ",
+      "/a%23/../v0/local/account",
+      "/a%3f/../v0/local/account",
+      "/a%3F/../v0/local/account",
+      "/a/%2e%2e/v0/local/account",
+      "/v0%2flocal/account",
+      "/v0%5clocal/account",
+      "/v0//local/account",
+    ]) {
+      const response = await sendRawSocket(
+        `GET ${bypassPath} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n`,
+      );
+      expect(response, bypassPath).toMatch(/^HTTP\/1\.1 403 /u);
+      expect(response, bypassPath).toContain("MESH_PATH_FORBIDDEN");
+
+      const wsResponse = await sendRawSocket(
+        `GET ${bypassPath} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n`,
+      );
+      expect(wsResponse, bypassPath).toMatch(/^HTTP\/1\.1 403 /u);
+    }
+
     // Absolute-form, protocol-relative, and origin-form /v0/local/* WebSocket upgrades must all fail closed.
     for (const upgradeReq of [
       `GET http://127.0.0.1:${port}/v0/local/airgap HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n`,

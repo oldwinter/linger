@@ -33,6 +33,11 @@ import {
   WATCH_PIP_MIN_WIDTH,
 } from "../shared/watch-pip-api.js";
 import {
+  DEFAULT_GLOBAL_DICTATION_ACCELERATOR,
+  DEFAULT_GLOBAL_DICTATION_MODE,
+  GLOBAL_DICTATION_MODES,
+} from "../shared/global-dictation-api.js";
+import {
   DEFAULT_POINT_CHAT_ACCELERATOR,
   DEFAULT_POINT_CHAT_QUICK_ACTIONS,
   POINT_CHAT_AUTO_CLOSE_MODES,
@@ -608,6 +613,7 @@ export const developerModeConfigSchema = z
 const desktopLanguageField = z.enum(LANGUAGES).optional();
 const desktopThemeField = z.enum(THEME_PREFERENCES).optional();
 const desktopAppModeField = z.enum(APP_MODES).default("full");
+const desktopStandaloneGatewaySetupField = z.boolean().default(false);
 const desktopGatewayConsoleStrictField = z
   .object({
     autoStartGateway: z.boolean().default(true),
@@ -761,6 +767,37 @@ export type CompanionConfig = z.infer<typeof companionConfigStrict>;
 const desktopHideDockOnCloseField = z.boolean().default(false);
 const desktopHapticsModeField = z.enum(HAPTICS_MODES).optional();
 
+const globalDictationConfigStrict = z.object({
+  enabled: z.boolean().default(false),
+  mode: z.enum(GLOBAL_DICTATION_MODES).default(DEFAULT_GLOBAL_DICTATION_MODE),
+  shortcut: z
+    .string()
+    .trim()
+    .min(1)
+    .max(64)
+    .default(DEFAULT_GLOBAL_DICTATION_ACCELERATOR),
+  livePreviewEnabled: z.boolean().default(true),
+  autoInject: z.boolean().default(true),
+});
+
+const globalDictationConfigTolerant = z.object({
+  enabled: z.boolean().default(false).catch(false),
+  mode: z
+    .enum(GLOBAL_DICTATION_MODES)
+    .default(DEFAULT_GLOBAL_DICTATION_MODE)
+    .catch(DEFAULT_GLOBAL_DICTATION_MODE),
+  shortcut: z
+    .string()
+    .trim()
+    .min(1)
+    .max(64)
+    .default(DEFAULT_GLOBAL_DICTATION_ACCELERATOR)
+    .catch(DEFAULT_GLOBAL_DICTATION_ACCELERATOR),
+  livePreviewEnabled: z.boolean().default(true).catch(true),
+  autoInject: z.boolean().default(true).catch(true),
+});
+export type GlobalDictationConfig = z.infer<typeof globalDictationConfigStrict>;
+
 const desktopConfigSharedStrictFields = {
   serverUrl: z.string().url().optional(),
   // Whether serverUrl points to a local server installed by this app, used to
@@ -800,6 +837,7 @@ export const strictDesktopConfig = z.object({
   ...desktopConfigSharedStrictFields,
   language: desktopLanguageField,
   appMode: desktopAppModeField,
+  standaloneGatewaySetup: desktopStandaloneGatewaySetupField,
   gatewayConsole: desktopGatewayConsoleStrictField,
   theme: desktopThemeField,
   imessage: imessageSettingsStrict.default({
@@ -830,6 +868,7 @@ export const strictDesktopConfig = z.object({
   hudIsland: hudIslandConfig.optional(),
   watchPip: watchPipConfigStrict.optional(),
   pointChat: pointChatConfigStrict.optional(),
+  globalDictation: globalDictationConfigStrict.optional(),
   shortcuts: desktopShortcutsStrictField,
   companionEndpoint: desktopCompanionEndpointField,
   companionAutoSync: desktopCompanionAutoSyncField,
@@ -854,6 +893,11 @@ export const desktopConfig = z.object({
   // "gateway" runs LingerX as a lightweight local model manager + unified API
   // gateway without starting PostgreSQL, TeamHub, Node Services, or Web SPA.
   appMode: desktopAppModeField.catch("full"),
+  // Explicitly marks a cold-installed zero-database Standalone Gateway setup
+  // (no Postgres/TeamHub/account initialized yet). Always false for managed
+  // full installations so missing/corrupt local-server.json fail-closed guards
+  // can never be bypassed.
+  standaloneGatewaySetup: desktopStandaloneGatewaySetupField.catch(false),
   // Standalone Gateway Console preferences (theme variant including pure black
   // and whether entering Gateway Mode auto-starts Unified Gateway).
   gatewayConsole: desktopGatewayConsoleTolerantField,
@@ -928,6 +972,9 @@ export const desktopConfig = z.object({
   hudIsland: hudIslandConfig.optional().catch(undefined),
   watchPip: watchPipConfigTolerant.optional().catch(undefined),
   pointChat: pointChatConfig.optional().catch(undefined),
+  // System-wide offline global dictation preferences (default disabled; never
+  // stores dictated text or custom vocabulary on disk).
+  globalDictation: globalDictationConfigTolerant.optional().catch(undefined),
   // Global keyboard shortcut preferences; omitted on older configs so the
   // non-conflicting default applies cleanly.
   shortcuts: desktopShortcutsTolerantField,
@@ -951,6 +998,27 @@ export const desktopConfig = z.object({
   powerAwake: powerAwakeConfigTolerantField,
 });
 export type DesktopConfig = z.infer<typeof desktopConfig>;
+
+/**
+ * True only when this machine was intentionally cold-installed as a zero-DB
+ * Standalone Local Model Gateway and has never been enrolled or configured
+ * with a managed local server. Managed full installs (`computerId` or
+ * `localServer === true`) always return false so Phase 2 fail-closed guards
+ * on missing/corrupt `local-server.json` or `teamhub.json` can never be
+ * bypassed.
+ */
+export function isStandaloneGatewayInstall(
+  config: Pick<
+    DesktopConfig,
+    "standaloneGatewaySetup" | "computerId" | "localServer"
+  >,
+): boolean {
+  return (
+    config.standaloneGatewaySetup === true &&
+    !config.computerId &&
+    config.localServer !== true
+  );
+}
 
 /**
  * Effective custom V2 update feed URL from environment override or config.

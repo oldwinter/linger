@@ -1138,6 +1138,7 @@ export interface DesktopUnifiedGatewayEndpoints {
   readonly openaiEmbeddings?: string;
   readonly audioTranscriptions?: string;
   readonly audioSpeech?: string;
+  readonly imagesGenerations?: string;
   readonly models: string;
 }
 
@@ -1187,7 +1188,7 @@ export interface DesktopUnifiedGatewayModelEntry {
   readonly piModel: string;
   readonly state: string;
   readonly engine?: string;
-  readonly kind?: "llm" | "embedding" | "asr" | "tts";
+  readonly kind?: "llm" | "embedding" | "asr" | "tts" | "image_generation";
   readonly capabilities?: readonly string[];
   readonly sizeBytes?: number;
   readonly vramBytes?: number;

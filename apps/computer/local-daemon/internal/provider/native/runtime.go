@@ -42,15 +42,22 @@ func Open(kind string, profile Profile) (Runtime, error) {
 	}
 	switch kind {
 	case "claude":
-		return newClaudeRuntime(profile), nil
+		return wrapRunCommunicationRuntime("claude", profile, newClaudeRuntime(profile)), nil
 	case "codex":
 		return newCodexRuntime(profile), nil
 	case "pi":
-		return newPiRuntime(profile), nil
+		return wrapRunCommunicationRuntime("pi", profile, newPiRuntime(profile)), nil
 	case "antigravity":
-		return newAntigravityRuntime(profile), nil
+		return wrapRunCommunicationRuntime("antigravity", profile, newAntigravityRuntime(profile)), nil
 	case "gemini", "cursor", "opencode", "hermes", "dsh":
-		return newBYORACPRuntime(kind, profile)
+		rt, err := newBYORACPRuntime(kind, profile)
+		if err != nil {
+			return nil, err
+		}
+		if kind == "dsh" {
+			return wrapRunCommunicationRuntime("dsh", profile, rt), nil
+		}
+		return rt, nil
 	}
 	return nil, fmt.Errorf("native runtime %q is unsupported", kind)
 }
@@ -123,6 +130,12 @@ type Profile struct {
 	// "llama.cpp") resolved from the local model catalog; empty leaves engine
 	// classification to strata_pin and provider/endpoint metadata.
 	LocalEngine string
+	// OMLXController bridges a managed loopback oMLX backend into Pi turns for
+	// per-request prefill progress polling and single-request abort.
+	OMLXController OMLXRequestController
+	// OMLXPrefillProgress opts foreground managed oMLX Pi Runs into throttled
+	// /admin/api/activity prefill progress polling when activity_progress is supported.
+	OMLXPrefillProgress bool
 	// LocalOnly enforces that Pi model invocations resolve strictly to an
 	// explicitly bound Linger-managed local model (never empty/default or BYOK),
 	// independent of LocalEngine (which may be non-empty for PolyStrata BYOK).
@@ -156,9 +169,10 @@ type RunSpec struct {
 	AntigravityQuotaBlocked func(apiKey bool) bool `json:"-"`
 	AntigravityKeyExpected  bool                   `json:"-"`
 
-	CodexVersion  string
-	Communication *runcommunication.Client `json:"-"`
-	Dir           string
+	CodexVersion         string
+	Communication        *runcommunication.Client                `json:"-"`
+	ObserveCommunication func(runcommunication.BridgeAuditEvent) `json:"-"`
+	Dir                  string
 	// SkillsDir optionally overrides where `.agents/skills` lives when Dir is
 	// an isolated Git worktree distinct from the Context View workspace.
 	SkillsDir    string
@@ -178,10 +192,13 @@ type RunSpec struct {
 	AssignSessionID string
 	ResumeRequired  bool
 	PrepareOnly     bool
-	WarmMCP         bool
-	MCPReady        func(context.Context) error
-	Title           string
-	SystemPrompt    string
+	// PrepareRunCommunicationShape allows a Room provider prepare to install
+	// the same resident MCP shape as its later run without starting a bridge.
+	PrepareRunCommunicationShape bool
+	WarmMCP                      bool
+	MCPReady                     func(context.Context) error
+	Title                        string
+	SystemPrompt                 string
 	// SkillsIndexed reports that SystemPrompt already embeds the minimal Pi
 	// skill index (aligned with a warmed prefix), so piEffectiveSystemPrompt
 	// must not append a duplicate <skills> block.
@@ -195,11 +212,15 @@ type RunSpec struct {
 	HumanInteraction      *HumanInteractionBridge
 	WaitingForHuman       func() bool
 	PermissionReviewer    *permission.Reviewer
-	StopHook              StopHookFunc
-	CodexPermissionHook   *permission.CodexHook
-	RuntimeHome           string
-	SharedTaskLink        permission.CodexTaskLink
-	ClaudePolicy          *ClaudeToolPolicy
+	// RunCommunicationBridgeActive marks the exact runtime spec that has an
+	// active loopback run-communication bridge. Runtime adapters use it to
+	// bypass their outer MCP review for the four bridge tools only.
+	RunCommunicationBridgeActive bool
+	StopHook                     StopHookFunc
+	CodexPermissionHook          *permission.CodexHook
+	RuntimeHome                  string
+	SharedTaskLink               permission.CodexTaskLink
+	ClaudePolicy                 *ClaudeToolPolicy
 	// ShellTextHook is the Daemon executable that Codex and the managed Pi
 	// extension run as shell-text-hook before a shell command, to refuse a
 	// TeamHub command whose text the shell would rewrite. Claude checks the

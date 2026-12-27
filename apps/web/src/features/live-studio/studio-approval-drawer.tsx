@@ -17,6 +17,7 @@ import {
 import { isCliActionConfirmationCard } from "@/features/rooms/cards/cli-action-confirmation";
 import { diffStats } from "@/features/rooms/cards/decision-runtime-permission-view";
 import { resolveAgentAvatarKey } from "@/features/rooms/members/agent-avatar";
+import { useAgentAvatarRecord } from "@/features/rooms/members/actor-avatar-image";
 import { AgentAvatarPortrait } from "@/features/rooms/members/agent-avatar-portrait";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
@@ -311,9 +312,11 @@ export function StudioApprovalDrawer({
     ? diffStats(matchedDecision.card.runtime_permission.patch)
     : null;
 
+  const avatar = useAgentAvatarRecord(agent.actor_id);
   const avatarKey = resolveAgentAvatarKey({
     actorId: agent.actor_id,
     avatarKey: agent.avatar_key,
+    storedKey: avatar?.avatarKey,
     name: agent.display_name,
   });
 
@@ -388,32 +391,38 @@ export function StudioApprovalDrawer({
       );
       resolvedDecisionIdsRef.current.add(targetDecisionId);
 
-      // Update Live Studio snapshot immediately so the Agent returns to
-      // working/idle in place without waiting for the next poll cycle.
+      // A poll can move this Agent to another job while the POST is in flight.
+      // Only settle the pending decision that is still on the original desk.
       queryClient.setQueryData<LiveStudioSnapshotResponse>(
         liveStudioSnapshotQueryKey(tenantId),
         (current) => {
           if (!current) return current;
-          return {
-            ...current,
-            agents: Array.isArray(current.agents)
-              ? current.agents
-                  .filter(
-                    (entry): entry is NonNullable<typeof entry> =>
-                      Boolean(entry) && typeof entry === "object",
-                  )
-                  .map((entry) =>
-                    entry.actor_id === targetActorId
-                      ? {
-                          ...entry,
-                          decision_id: undefined,
-                          state: decision === "approve" ? "working" : "idle",
-                          updated_at: new Date().toISOString(),
-                        }
-                      : entry,
-                  )
-              : [],
-          };
+          if (!Array.isArray(current.agents)) return { ...current, agents: [] };
+          const agents = current.agents.filter(
+            (entry): entry is NonNullable<typeof entry> =>
+              Boolean(entry) && typeof entry === "object",
+          );
+          let changed = agents.length !== current.agents.length;
+          for (const [index, entry] of agents.entries()) {
+            if (
+              entry.actor_id === targetActorId &&
+              entry.state === "needs_you" &&
+              entry.decision_id &&
+              entry.decision_id === targetDecisionId &&
+              entry.room_id === agent.room_id &&
+              entry.work_item_id === agent.work_item_id
+            ) {
+              agents[index] = {
+                ...entry,
+                decision_id: undefined,
+                state: decision === "approve" ? "working" : "idle",
+                updated_at: new Date().toISOString(),
+              };
+              changed = true;
+            }
+          }
+          // Skip the cache write (including its freshness timestamp) on a miss.
+          return changed ? { ...current, agents } : undefined;
         },
       );
 
@@ -466,9 +475,13 @@ export function StudioApprovalDrawer({
     >
       <div
         aria-hidden="true"
-        className="fixed inset-0 bg-(--app-overlay) backdrop-blur-[2px] xl:hidden"
+        className="fixed inset-0 bg-(--app-overlay) xl:hidden"
         data-testid="live-studio-approval-drawer-backdrop"
         onClick={onClose}
+        style={{
+          WebkitBackdropFilter: "blur(2px)",
+          backdropFilter: "blur(2px)",
+        }}
       />
       <aside
         aria-label={title}
@@ -481,7 +494,11 @@ export function StudioApprovalDrawer({
         <div className="flex items-start justify-between gap-3">
           <div className="flex min-w-0 items-center gap-3">
             <div className="size-10 shrink-0">
-              <AgentAvatarPortrait animate={false} avatarKey={avatarKey} />
+              <AgentAvatarPortrait
+                avatarKey={avatarKey}
+                fallbackSeed={agent.actor_id}
+                image={avatar?.image}
+              />
             </div>
             <div className="min-w-0">
               <h2 className="truncate text-sm font-semibold text-app-ink">

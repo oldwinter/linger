@@ -307,7 +307,9 @@ internal fun LingerUiState.withWorkspaceCore(incoming: CoreScopeDto): LingerUiSt
         // Keep discovery and pairing progress, never a previous workspace.
         return next.copy(
             roomsScope = RoomsScopeDto(), liveScope = LiveScopeDto(), libraryScope = LibraryScopeDto(),
-            activeRoomDetail = null, workItems = emptyList(), libraryDocs = emptyList(), cachedActorId = null,
+            activeRoomDetail = null, hydratedRoomIds = emptySet(),
+            roomsHydratedForAlerts = false, liveHydratedForAlerts = false,
+            workItems = emptyList(), libraryDocs = emptyList(), cachedActorId = null,
             activeVoiceSession = null, minimizedVoice = null,
         )
     }
@@ -315,7 +317,9 @@ internal fun LingerUiState.withWorkspaceCore(incoming: CoreScopeDto): LingerUiSt
         cachedActorId = null,
         roomsScope = RoomsScopeDto(), liveScope = LiveScopeDto(), libraryScope = LibraryScopeDto(),
         settingsScope = SettingsScopeDto(prefs = incoming.prefs, activeLocale = incoming.activeLocale),
-        workItems = emptyList(), libraryDocs = emptyList(), activeRoomDetail = null, discovered = emptyList(),
+        workItems = emptyList(), libraryDocs = emptyList(), activeRoomDetail = null, hydratedRoomIds = emptySet(),
+        roomsHydratedForAlerts = false, liveHydratedForAlerts = false,
+        discovered = emptyList(),
         pendingPairConfirmation = pendingPairConfirmation?.takeIf { sameVisitAfterHydration(next) },
         bannerError = null, lastCoreTransientError = null, pinProbe = null, pinProbeBusy = false,
         activeVoiceSession = null, minimizedVoice = null, connectReturnRoute = null, toast = null, profile = null,

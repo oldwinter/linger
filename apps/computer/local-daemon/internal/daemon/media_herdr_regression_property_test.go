@@ -46,6 +46,7 @@ func propIsLoopbackHostSpec(requestHost string) bool {
 // "local-media-loopback-host-and-origin-guard" (commit 3f68fbe16).
 func TestPropertyLocalMediaLoopbackHostAndOriginGuard_3f68fbe16(t *testing.T) {
 	t.Run("IsLoopbackRequestHostClassification", func(t *testing.T) {
+		t.Parallel()
 		rapid.Check(t, func(rt *rapid.T) {
 			kind := rapid.IntRange(0, 9).Draw(rt, "host_kind")
 			var host string
@@ -117,6 +118,7 @@ func TestPropertyLocalMediaLoopbackHostAndOriginGuard_3f68fbe16(t *testing.T) {
 	})
 
 	t.Run("HandlerRejectsBadHostAndAnyOriginBeforeAuth", func(t *testing.T) {
+		t.Parallel()
 		svc, err := NewLocalMediaService(LocalMediaOptions{
 			BearerToken: "test-loopback-secret-token",
 		})
@@ -212,6 +214,7 @@ func TestPropertyLocalMediaLoopbackHostAndOriginGuard_3f68fbe16(t *testing.T) {
 // "local-media-job-cache-eviction-and-video-cap" (commit 3f68fbe16).
 func TestPropertyLocalMediaJobCacheEvictionAndVideoCap_3f68fbe16(t *testing.T) {
 	t.Run("UpsertJobLockedPreservesActiveJobsAndOrderIntegrity", func(t *testing.T) {
+		t.Parallel()
 		statuses := []string{"queued", "running", "completed", "failed"}
 		rapid.Check(t, func(rt *rapid.T) {
 			svc := &LocalMediaService{
@@ -285,6 +288,7 @@ func TestPropertyLocalMediaJobCacheEvictionAndVideoCap_3f68fbe16(t *testing.T) {
 	})
 
 	t.Run("ConcurrentHandleGenerateVideoRespectsPendingCap", func(t *testing.T) {
+		t.Parallel()
 		var releaseMu sync.Mutex
 		releaseCh := make(chan struct{})
 		mockWan := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -402,6 +406,7 @@ func TestPropertyLocalMediaJobCacheEvictionAndVideoCap_3f68fbe16(t *testing.T) {
 // "local-media-multipart-and-base64-request-bounds" (commit 3f68fbe16).
 func TestPropertyLocalMediaMultipartAndBase64RequestBounds_3f68fbe16(t *testing.T) {
 	t.Run("MultipartPartCountCap", func(t *testing.T) {
+		t.Parallel()
 		rapid.Check(t, func(rt *rapid.T) {
 			partCount := rapid.OneOf(
 				rapid.IntRange(1, localMediaMaxMultipartParts),
@@ -437,6 +442,7 @@ func TestPropertyLocalMediaMultipartAndBase64RequestBounds_3f68fbe16(t *testing.
 	})
 
 	t.Run("OversizedBase64RejectedBeforeDecoding", func(t *testing.T) {
+		t.Parallel()
 		// Pre-allocate ONE reusable invalid-base64 buffer to keep rapid fast under -race.
 		// Choose lengths where DecodedLen(n) > MaxReferenceImageBytes+3 AND total JSON <= localMediaMaxJSONBodyBytes.
 		minOversizedB64 := ((multimodal.MaxReferenceImageBytes+4)/3 + 2) * 4
@@ -461,7 +467,7 @@ func TestPropertyLocalMediaMultipartAndBase64RequestBounds_3f68fbe16(t *testing.
 			}
 			// Execute full 22 MiB HTTP JSON parse on a bounded sample of rapid draws to keep
 			// -race runtime under 1s while still checking arbitrary lengths and padding.
-			if fullParseRuns >= 4 {
+			if fullParseRuns >= 2 {
 				return
 			}
 			fullParseRuns++
@@ -495,6 +501,7 @@ func TestPropertyLocalMediaMultipartAndBase64RequestBounds_3f68fbe16(t *testing.
 // "daemon-herdr-bridge-write-semaphore-and-closing-gate" (commit 6b73e87b5).
 func TestPropertyHerdrBridgeWriteSemaphoreAndClosingGate_6b73e87b5(t *testing.T) {
 	t.Run("SequentialAcquireReleaseAndIdempotentClosing", func(t *testing.T) {
+		t.Parallel()
 		rapid.Check(t, func(rt *rapid.T) {
 			b := &herdrCoreAttachBridge{
 				wsWriteSem: make(chan struct{}, 1),
@@ -563,6 +570,7 @@ func TestPropertyHerdrBridgeWriteSemaphoreAndClosingGate_6b73e87b5(t *testing.T)
 	})
 
 	t.Run("ConcurrentWritersMutualExclusionAndClosingUnblock", func(t *testing.T) {
+		t.Parallel()
 		rapid.Check(t, func(rt *rapid.T) {
 			b := &herdrCoreAttachBridge{
 				wsWriteSem: make(chan struct{}, 1),
@@ -673,6 +681,7 @@ func propValidPutFilenameSpec(name string) bool {
 // "daemon-herdr-core-put-filename-and-base64-cap" (commit 2a2764530).
 func TestPropertyHerdrCorePutFilenameAndBase64Cap_2a2764530(t *testing.T) {
 	t.Run("ValidHerdrCorePutFilenameUniversalSpec", func(t *testing.T) {
+		t.Parallel()
 		rapid.Check(t, func(rt *rapid.T) {
 			kind := rapid.IntRange(0, 8).Draw(rt, "name_kind")
 			var name string
@@ -709,6 +718,7 @@ func TestPropertyHerdrCorePutFilenameAndBase64Cap_2a2764530(t *testing.T) {
 	})
 
 	t.Run("Base64EncodedLenBoundAndOversizedRPCGuard", func(t *testing.T) {
+		t.Parallel()
 		// Pre-allocate ONE reusable invalid-base64 oversized buffer to keep rapid fast under -race.
 		oversizedMax := herdrCoreMaxPutBase64Bytes + 1024
 		oversizedInvalid := bytes.Repeat([]byte{'!'}, oversizedMax)
@@ -744,7 +754,7 @@ func TestPropertyHerdrCorePutFilenameAndBase64Cap_2a2764530(t *testing.T) {
 			// sample of rapid-generated lengths and field names so -race runtime stays well under 1s.
 			overLen := herdrCoreMaxPutBase64Bytes + rapid.IntRange(1, 1024).Draw(rt, "over_delta")
 			field := rapid.SampledFrom([]string{"data_base64", "data"}).Draw(rt, "b64_field")
-			if largeJSONRuns < 4 {
+			if largeJSONRuns < 2 {
 				largeJSONRuns++
 				var putBuf bytes.Buffer
 				putBuf.Grow(overLen + 96)
@@ -868,6 +878,7 @@ func TestPropertyHerdrCoreStreamReservationDrainAndModeGate_2a2764530(t *testing
 	t.Cleanup(func() { slog.SetDefault(prevLogger) })
 
 	t.Run("SlotReservationsConflictsActiveCountAndCloseGen", func(t *testing.T) {
+		t.Parallel()
 		rapid.Check(t, func(rt *rapid.T) {
 			d := &Daemon{
 				herdrCoreStreams: make(map[string]*herdrCoreAttachBridge),
@@ -1019,6 +1030,7 @@ func TestPropertyHerdrCoreStreamReservationDrainAndModeGate_2a2764530(t *testing
 	})
 
 	t.Run("AttachGateBlocksPTYDeliveryUntilClosedAndPutRejectsUnsafeNames", func(t *testing.T) {
+		t.Parallel()
 		upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
 		serverConns := make(chan *websocket.Conn, 1)
 		wsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

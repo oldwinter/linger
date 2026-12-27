@@ -660,6 +660,19 @@ func TestRoutinePrecheckConfiguration(t *testing.T) {
 			t.Fatalf("TEAMHUB_ROUTINE_PRECHECK_TIMEOUT=%q got %s err=%v, want %s", tc.raw, cfg.RoutinePrecheck.Timeout, err, tc.want)
 		}
 	}
+	if cfg.RoutinePrecheck.QuotaGuardThresholdPercent != 90 {
+		t.Fatalf("default QuotaGuardThresholdPercent = %d, want 90", cfg.RoutinePrecheck.QuotaGuardThresholdPercent)
+	}
+	for _, bad := range []string{"0", "-5", "101", "ninety"} {
+		t.Setenv("TEAMHUB_ROUTINE_QUOTA_GUARD_THRESHOLD_PERCENT", bad)
+		if _, err = Load(); err == nil || !strings.Contains(err.Error(), "between 1 and 100") {
+			t.Fatalf("TEAMHUB_ROUTINE_QUOTA_GUARD_THRESHOLD_PERCENT=%q must fail: %v", bad, err)
+		}
+	}
+	t.Setenv("TEAMHUB_ROUTINE_QUOTA_GUARD_THRESHOLD_PERCENT", "85")
+	if cfg, err = Load(); err != nil || cfg.RoutinePrecheck.QuotaGuardThresholdPercent != 85 {
+		t.Fatalf("TEAMHUB_ROUTINE_QUOTA_GUARD_THRESHOLD_PERCENT=85 got %d err=%v", cfg.RoutinePrecheck.QuotaGuardThresholdPercent, err)
+	}
 }
 
 func TestMobileRelayURLOffAndEmpty(t *testing.T) {

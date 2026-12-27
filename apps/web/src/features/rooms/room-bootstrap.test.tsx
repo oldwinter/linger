@@ -31,6 +31,9 @@ import {
   TeamHubRuntimeProvider,
   useTeamHubRuntime,
 } from "@/features/teamhub/teamhub-runtime";
+import { setRoomRealtimeSyncForTest } from "./chat/room-realtime-sync";
+import { setRoomChatComponentForTest } from "./room-chat-loader";
+import { setRoomShellComponentForTest } from "./room-shell-loader";
 import {
   roomMembersQueryOptions,
   roomMessagesInfiniteQueryOptions,
@@ -38,30 +41,27 @@ import {
   roomQueryKey,
 } from "./room-queries";
 
-const subscriptions = vi.hoisted(() => ({ starts: vi.fn(), stops: vi.fn() }));
-vi.mock("./room-shell", () => ({
-  RoomShell: () => (
+const subscriptions = { starts: vi.fn(), stops: vi.fn() };
+function MockRoomShell() {
+  return (
     <Suspense fallback={<p>Loading destination</p>}>
       <Outlet />
     </Suspense>
-  ),
-}));
-vi.mock("./chat/room-chat", () => ({ RoomChat: ChatProbe }));
-vi.mock("./chat/room-realtime-sync", () => ({
-  RoomRealtimeSync: ({
-    roomId,
-    initialRoomSeq,
-  }: {
-    roomId: string;
-    initialRoomSeq: number;
-  }) => {
-    useEffect(() => {
-      subscriptions.starts(roomId, initialRoomSeq);
-      return () => subscriptions.stops(roomId);
-    }, [roomId, initialRoomSeq]);
-    return null;
-  },
-}));
+  );
+}
+function MockRoomRealtimeSync({
+  roomId,
+  initialRoomSeq,
+}: {
+  roomId: string;
+  initialRoomSeq?: number;
+}) {
+  useEffect(() => {
+    subscriptions.starts(roomId, initialRoomSeq);
+    return () => subscriptions.stops(roomId);
+  }, [roomId, initialRoomSeq]);
+  return null;
+}
 
 function ChatProbe() {
   const { client } = useTeamHubRuntime();
@@ -175,6 +175,9 @@ async function setup({
 
 describe("Room cached presentation during bootstrap", () => {
   beforeEach(() => {
+    setRoomShellComponentForTest(MockRoomShell);
+    setRoomChatComponentForTest(ChatProbe);
+    setRoomRealtimeSyncForTest((props) => <MockRoomRealtimeSync {...props} />);
     subscriptions.starts.mockClear();
     subscriptions.stops.mockClear();
   });
@@ -455,4 +458,38 @@ describe("Room cached presentation during bootstrap", () => {
       subscriptions.starts.mock.calls.every(([id]) => id === "room-gtm-launch"),
     ).toBe(true);
   });
+
+  it.each([
+    [
+      "page: null and items: null",
+      { items: null, page: null, snapshot_room_seq: 2 },
+    ],
+    ["omitted page", { items: null, snapshot_room_seq: 2 }],
+  ])(
+    "renders the Room chat route without crashing when messages returns %s",
+    async (_label, payload) => {
+      const runtime = createTestTeamHubRuntime();
+      runtime.server.on("GET", "/v0/rooms/{roomId}/messages", () => payload);
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      const router = createMemoryRouter(createAppRoutes(queryClient, runtime), {
+        initialEntries: [`/t/${tenantId}/rooms/${roomId}/chat`],
+      });
+      render(
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <RouterProvider router={router} />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+
+      expect(
+        await screen.findByText("Chat room-all: 0 messages"),
+      ).toBeVisible();
+      await waitFor(() =>
+        expect(subscriptions.starts).toHaveBeenCalledWith(roomId, 2),
+      );
+    },
+  );
 });

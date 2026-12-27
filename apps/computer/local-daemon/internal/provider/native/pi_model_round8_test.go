@@ -9,6 +9,7 @@ import (
 )
 
 func TestPiModelSessionReusedTurnRejectsModelDriftWithoutPrompt(t *testing.T) {
+	t.Parallel()
 	program, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -41,12 +42,12 @@ func TestPiModelSessionReusedTurnRejectsModelDriftWithoutPrompt(t *testing.T) {
 				Model:      requestedModelA,
 				Dir:        t.TempDir(),
 				Root:       t.TempDir(),
-				Environment: map[string]string{
+				Environment: withFakeGoRace(map[string]string{
 					fixtureEnvKey:                     "pi-model-session",
 					piFakeLogEnv:                      commandsFile,
 					piSessionFixtureRecordEnv:         recordFile,
 					piSessionFixtureStateModelFileEnv: stateModelFile,
-				},
+				}),
 			}
 
 			// Turn 1: get_state returns A, prompt succeeds, session is retained.

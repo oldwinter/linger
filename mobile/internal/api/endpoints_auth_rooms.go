@@ -17,7 +17,10 @@ import (
 // Login authenticates in Direct TeamHub mode via POST /v0/auth/login and captures the session cookie.
 func (c *Client) Login(ctx context.Context, email, password string) (Session, error) {
 	c.mu.Lock()
-	c.mode = AuthModeDirect
+	if c.mode != AuthModeDirect {
+		c.mode = AuthModeDirect
+		c.routeSeq = c.routeSeqClock.Add(1)
+	}
 	c.mu.Unlock()
 	var out Session
 	err := c.DoJSON(ctx, http.MethodPost, "/v0/auth/login", LoginRequest{

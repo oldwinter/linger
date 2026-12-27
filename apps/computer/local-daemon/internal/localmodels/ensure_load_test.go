@@ -18,7 +18,7 @@ func newEnsureLibrary(t *testing.T, fake *fakeTool, ensureLoadTimeout time.Durat
 	t.Helper()
 	record := &recorder{}
 	library := New(Options{
-		Tool: &fake.tool, Environment: map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "PATH": os.Getenv("PATH")},
+		Tool: &fake.tool, Environment: map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PATH": os.Getenv("PATH")},
 		JobDirectory: filepath.Join(t.TempDir(), "jobs"), Publish: record.publish, RuntimeChanged: record.runtimeChanged,
 		ProgressInterval: 20 * time.Millisecond, EnsureLoadTimeout: ensureLoadTimeout,
 	})
@@ -280,10 +280,11 @@ func TestAQueuedRunKeepsWaitingAfterAnotherRunsBudgetRanOut(t *testing.T) {
 	fake := newFakeTool(t)
 	fake.write("status.json", status(model(testModel, "idle")))
 	release := holdLoad(t, fake)
-	library := newEnsureLibrary(t, fake, 5*time.Second)
+	library := newEnsureLibrary(t, fake, 600*time.Millisecond)
 	first := make(chan error, 1)
 	go func() { first <- library.EnsureLoaded(context.Background(), testPiModel) }()
 	waitFor(t, "the load call", func() bool { return len(callsWithPrefix(fake, "load ")) == 1 })
+	time.Sleep(250 * time.Millisecond)
 	second := make(chan error, 1)
 	go func() { second <- library.EnsureLoaded(context.Background(), testPiModel) }()
 	if code := loadCode(<-first); code != CodeLoadTimeout {
@@ -582,7 +583,7 @@ func TestActLoadUnloadsHealthCheckFailedModelFirst(t *testing.T) {
 	})
 	rec := &recorder{}
 	libLoadRefuse := New(Options{
-		Tool: &fakeLoadRefuse.tool, Environment: map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "PATH": os.Getenv("PATH")},
+		Tool: &fakeLoadRefuse.tool, Environment: map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PATH": os.Getenv("PATH")},
 		JobDirectory: filepath.Join(t.TempDir(), "jobs"), Publish: rec.publish, RuntimeChanged: rec.runtimeChanged,
 		ProgressInterval: 20 * time.Millisecond,
 	})

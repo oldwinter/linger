@@ -82,7 +82,11 @@ export type EnqueueRecordingOutcome = "enqueued" | "running" | "ready";
 
 export class SessionTriggerMonitor {
   readonly #pending = new Map<string, PendingSessionTrigger>();
-  readonly #running = new Map<string, Promise<void>>();
+  readonly #pendingGeneration = new Map<string, number>();
+  readonly #running = new Map<
+    string,
+    { target: SessionTriggerTarget; execution: Promise<void> }
+  >();
   readonly #checkFailures = new Map<
     string,
     {
@@ -94,6 +98,7 @@ export class SessionTriggerMonitor {
   >();
   readonly #keyLane = createSubjectLane();
   onRecordingTitleChanged?: (source: RawSource) => void;
+  #nextGeneration = 0;
   #loaded = false;
   #loading: Promise<void> | undefined;
   #activatedAt: string | undefined;
@@ -142,6 +147,18 @@ export class SessionTriggerMonitor {
         )
           return;
         const existing = this.#pending.get(key);
+        // A stale discovery can still report the prior transcript after an
+        // explicit enqueue. Equal source timestamps do not order versions.
+        if (
+          target.recordingId &&
+          existing &&
+          !existing.started &&
+          existing.attempts === 0 &&
+          existing.target.version !== target.version &&
+          Date.parse(existing.target.messageCreatedAt) >=
+            Date.parse(target.messageCreatedAt)
+        )
+          return;
         let processedVersion: string | undefined;
         try {
           if (recording)
@@ -207,14 +224,14 @@ export class SessionTriggerMonitor {
           ) {
             const migrated = { ...existing, target };
             await this.store.savePending(key, migrated);
-            this.#pending.set(key, migrated);
+            this.#setPending(key, migrated);
             return;
           }
         }
         if (processedVersion !== undefined) {
           if (existing) {
             await this.store.removePending(key);
-            this.#pending.delete(key);
+            this.#deletePending(key);
           }
           return;
         }
@@ -233,7 +250,7 @@ export class SessionTriggerMonitor {
           existing.nextAttemptAt !== pending.nextAttemptAt
         ) {
           await this.store.savePending(key, pending);
-          this.#pending.set(key, pending);
+          this.#setPending(key, pending);
         }
       });
     }
@@ -245,58 +262,80 @@ export class SessionTriggerMonitor {
     // slot for new work even when all four slots had been occupied.
     let collecting = this.#running.size;
     if (this.#pending.size > MAX_QUEUED_TARGETS) {
-      for (const key of [...this.#running.keys()]) {
-        const target = this.#pending.get(key)?.target;
+      for (const { target } of [...this.#running.values()]) {
         if (
-          target?.recordingId &&
+          target.recordingId &&
           (await isSessionTargetProcessed(this.dataRoot, target))
         )
           collecting--;
       }
     }
-    for (const [key, pending] of [...this.#pending.entries()]) {
-      if (pending.attempts >= MAX_SESSION_TRIGGER_ATTEMPTS) {
-        // Skipped: discovery no longer returns this version, so only new
-        // activity (a new version) could have reset it.
-        if (Date.parse(pending.target.messageCreatedAt) < Date.parse(since))
-          await this.#remove(key, pending);
-        continue;
-      }
-      if (
-        this.#pending.get(key) !== pending ||
-        this.#running.has(key) ||
-        Date.parse(pending.nextAttemptAt) > now.getTime()
-      )
-        continue;
-      if (
-        collecting >= MAX_QUEUED_TARGETS ||
-        this.#running.size >= MAX_INFLIGHT_TARGETS
-      )
-        break;
-      // Reserve the last collection slots for summaries. Once those commit,
-      // only the durable claims wait for capacity, without live Wiki pollers.
-      const stageOnly =
-        this.#running.size >= MAX_INFLIGHT_TARGETS - MAX_QUEUED_TARGETS;
-      if (
-        stageOnly &&
-        (!pending.target.recordingId ||
-          (pending.started &&
-            (await isSessionTargetProcessed(this.dataRoot, pending.target))))
-      )
-        continue;
-      collecting++;
-      const execution = this.#execute(key, pending, stageOnly)
-        .catch(() => {
-          writeMemoryLog(
-            "memory_session_trigger_state_write_failed",
-            { source: key },
-            "ERROR",
-          );
-        })
-        .finally(() => {
-          this.#running.delete(key);
-        });
-      this.#running.set(key, execution);
+    let capacityFull = false;
+    for (const key of [...this.#pending.keys()]) {
+      await this.#keyLane(key, async () => {
+        const pending = this.#pending.get(key);
+        if (!pending) return;
+        if (pending.attempts >= MAX_SESSION_TRIGGER_ATTEMPTS) {
+          // Skipped: discovery no longer returns this version, so only new
+          // activity (a new version) could have reset it.
+          if (Date.parse(pending.target.messageCreatedAt) < Date.parse(since)) {
+            await this.store.removePending(key);
+            this.#deletePending(key);
+          }
+          return;
+        }
+        if (
+          this.#running.has(key) ||
+          Date.parse(pending.nextAttemptAt) > now.getTime()
+        )
+          return;
+        if (
+          collecting >= MAX_QUEUED_TARGETS ||
+          this.#running.size >= MAX_INFLIGHT_TARGETS
+        ) {
+          capacityFull = true;
+          return;
+        }
+        // Reserve the last collection slots for summaries. Once those commit,
+        // only the durable claims wait for capacity, without live Wiki pollers.
+        const stageOnly =
+          this.#running.size >= MAX_INFLIGHT_TARGETS - MAX_QUEUED_TARGETS;
+        if (
+          stageOnly &&
+          (!pending.target.recordingId ||
+            (pending.started &&
+              (await isSessionTargetProcessed(this.dataRoot, pending.target))))
+        )
+          return;
+        if (
+          this.#pending.get(key) !== pending ||
+          this.#running.has(key) ||
+          collecting >= MAX_QUEUED_TARGETS ||
+          this.#running.size >= MAX_INFLIGHT_TARGETS
+        )
+          return;
+        const expectedGeneration = this.#pendingGeneration.get(key);
+        if (expectedGeneration === undefined) return;
+        collecting++;
+        const execution = this.#execute(
+          key,
+          pending,
+          expectedGeneration,
+          stageOnly,
+        )
+          .catch(() => {
+            writeMemoryLog(
+              "memory_session_trigger_state_write_failed",
+              { source: key },
+              "ERROR",
+            );
+          })
+          .finally(() => {
+            this.#running.delete(key);
+          });
+        this.#running.set(key, { target: pending.target, execution });
+      });
+      if (capacityFull) break;
     }
     this.#scannedAt = new Date(scannedThrough).toISOString();
     await this.store.saveCursor({
@@ -306,7 +345,9 @@ export class SessionTriggerMonitor {
   }
 
   async idle(): Promise<void> {
-    await Promise.all(this.#running.values());
+    await Promise.all(
+      [...this.#running.values()].map(({ execution }) => execution),
+    );
   }
 
   /**
@@ -327,15 +368,26 @@ export class SessionTriggerMonitor {
     }
     const key = sessionTriggerTargetKey(target);
     return this.#keyLane(key, async () => {
-      if (this.#running.has(key)) return "running";
-      if (prepare && (await prepare()) === "ready") return "ready";
+      const active = this.#running.get(key)?.target;
+      if (active) {
+        const queued = this.#pending.get(key)?.target ?? active;
+        if (
+          target.version === active.version ||
+          target.version === queued.version ||
+          Date.parse(target.messageCreatedAt) <
+            Date.parse(queued.messageCreatedAt)
+        )
+          return "running";
+        // Persist the replacement without touching the running checkpoint.
+        // Its fresh generation fences both completion and retry of the old run.
+      } else if (prepare && (await prepare()) === "ready") return "ready";
       const pending: PendingSessionTrigger = {
         target,
         attempts: 0,
         nextAttemptAt: now.toISOString(),
       };
       await this.store.savePending(key, pending);
-      this.#pending.set(key, pending);
+      this.#setPending(key, pending);
       this.#checkFailures.delete(key);
       return "enqueued";
     });
@@ -368,17 +420,26 @@ export class SessionTriggerMonitor {
   async #execute(
     key: string,
     pending: PendingSessionTrigger,
+    expectedGeneration: number,
     stageOnly: boolean,
   ): Promise<void> {
     const target = pending.target;
     const resume = Boolean(pending.started || pending.attempts > 0);
     const dispatched = { ...pending, started: true };
+    let dispatchedGeneration: number | undefined;
     // An hourly CRM success can clear the shared marker, but cannot
     // acknowledge this source's interrupted downstream Daily/Wiki work.
     await this.#keyLane(key, async () => {
+      if (
+        this.#pending.get(key) !== pending ||
+        this.#pendingGeneration.get(key) !== expectedGeneration
+      ) {
+        return;
+      }
       await this.store.savePending(key, dispatched);
-      this.#pending.set(key, dispatched);
+      dispatchedGeneration = this.#setPending(key, dispatched);
     });
+    if (dispatchedGeneration === undefined) return;
     try {
       await this.run(
         {
@@ -424,7 +485,7 @@ export class SessionTriggerMonitor {
           );
         },
       );
-      if (!stageOnly) await this.#remove(key, dispatched);
+      if (!stageOnly) await this.#remove(key, dispatched, dispatchedGeneration);
     } catch {
       const attempts = pending.attempts + 1;
       const next = {
@@ -435,10 +496,19 @@ export class SessionTriggerMonitor {
             Math.min(60_000 * 2 ** Math.min(attempts - 1, 6), 3_600_000),
         ).toISOString(),
       };
+      let persisted = false;
       await this.#keyLane(key, async () => {
-        this.#pending.set(key, next);
+        if (
+          this.#pending.get(key) !== dispatched ||
+          this.#pendingGeneration.get(key) !== dispatchedGeneration
+        ) {
+          return;
+        }
         await this.store.savePending(key, next);
+        this.#setPending(key, next);
+        persisted = true;
       });
+      if (!persisted) return;
       if (attempts >= MAX_SESSION_TRIGGER_ATTEMPTS)
         writeMemoryLog(
           "memory_session_trigger_skipped",
@@ -460,12 +530,33 @@ export class SessionTriggerMonitor {
     }
   }
 
-  async #remove(key: string, expected?: PendingSessionTrigger): Promise<void> {
+  async #remove(
+    key: string,
+    expected?: PendingSessionTrigger,
+    expectedGeneration?: number,
+  ): Promise<void> {
     await this.#keyLane(key, async () => {
       if (expected !== undefined && this.#pending.get(key) !== expected) return;
+      if (
+        expectedGeneration !== undefined &&
+        this.#pendingGeneration.get(key) !== expectedGeneration
+      )
+        return;
       await this.store.removePending(key);
-      this.#pending.delete(key);
+      this.#deletePending(key);
     });
+  }
+
+  #setPending(key: string, pending: PendingSessionTrigger): number {
+    const generation = ++this.#nextGeneration;
+    this.#pending.set(key, pending);
+    this.#pendingGeneration.set(key, generation);
+    return generation;
+  }
+
+  #deletePending(key: string): void {
+    this.#pending.delete(key);
+    this.#pendingGeneration.delete(key);
   }
   async #load(now: Date): Promise<void> {
     if (this.#loaded) return;
@@ -480,7 +571,7 @@ export class SessionTriggerMonitor {
           await this.store.saveCursor({ activatedAt: this.#activatedAt });
         }
         for (const pending of await this.store.loadPending())
-          this.#pending.set(sessionTriggerTargetKey(pending.target), pending);
+          this.#setPending(sessionTriggerTargetKey(pending.target), pending);
         this.#loaded = true;
       })().finally(() => {
         this.#loading = undefined;

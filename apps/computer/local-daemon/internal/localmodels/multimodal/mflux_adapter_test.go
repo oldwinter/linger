@@ -21,7 +21,12 @@ import (
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/testgorace"
 )
+
+func withFakeGoRaceSlice(env []string) []string {
+	return testgorace.WithSlice(env)
+}
 
 // tinyPNG is a valid 1x1 PNG image used across mock CLI and attached sidecar tests.
 var tinyPNG = []byte{
@@ -42,7 +47,7 @@ func spawnMockGrandchild() {
 	if grandchildFile := os.Getenv("LINGER_TEST_SPAWN_GRANDCHILD_FILE"); grandchildFile != "" {
 		if selfExe, exeErr := os.Executable(); exeErr == nil {
 			child := exec.Command(selfExe)
-			child.Env = []string{"LINGER_TEST_SLEEP_GRANDCHILD=" + filepath.Dir(grandchildFile)}
+			child.Env = withFakeGoRaceSlice([]string{"LINGER_TEST_SLEEP_GRANDCHILD=" + filepath.Dir(grandchildFile)})
 			if startErr := child.Start(); startErr == nil {
 				_ = os.WriteFile(grandchildFile, []byte(strconv.Itoa(child.Process.Pid)), 0o600)
 			}
@@ -175,6 +180,7 @@ func runMockMFluxHelperProcess(args []string) {
 }
 
 func TestMFluxConfigRejectsNonLoopbackAndInjection(t *testing.T) {
+	t.Parallel()
 	badConfigs := []struct {
 		name string
 		cfg  MFluxConfig
@@ -198,6 +204,7 @@ func TestMFluxConfigRejectsNonLoopbackAndInjection(t *testing.T) {
 }
 
 func TestMFluxMissingBinaryReturnsActionableHintWithoutUnloadingLLM(t *testing.T) {
+	t.Parallel()
 	llm := &fakeLLMController{
 		models: []LoadedModelInfo{
 			{ID: "gpt-oss-20b-MXFP4-Q8", Engine: localmodels.EngineOMLX, MemoryBytes: giBFloat(13.7), State: "loaded"},
@@ -341,12 +348,12 @@ func TestMFluxOneShotCLILifecycleEditAndGuardrails(t *testing.T) {
 
 	adapter, err := NewMFluxAdapter(MFluxConfig{
 		BinaryPath: exe,
-		Env: []string{
+		Env: withFakeGoRaceSlice([]string{
 			"LINGER_TEST_MFLUX_HELPER=1",
 			"LINGER_TEST_ARGS_PROBE_FILE=" + argsFile,
 			"LINGER_TEST_REF_PATH_FILE=" + refPathFile,
 			"LINGER_TEST_OUTPUT_PATH_FILE=" + outPathFile,
-		},
+		}),
 		RequestTimeout: 5 * time.Second,
 		Arbiter:        arbiter,
 	})
@@ -474,6 +481,7 @@ func TestMFluxOneShotCLILifecycleEditAndGuardrails(t *testing.T) {
 }
 
 func TestMFluxCLITimeoutReapsGrandchildrenAndRejectsBadOutput(t *testing.T) {
+	t.Parallel()
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatalf("os.Executable: %v", err)
@@ -484,11 +492,11 @@ func TestMFluxCLITimeoutReapsGrandchildrenAndRejectsBadOutput(t *testing.T) {
 	grandchildFile := filepath.Join(tmpDir, "timeout_grandchild.pid")
 	slowAdapter, err := NewMFluxAdapter(MFluxConfig{
 		BinaryPath: exe,
-		Env: []string{
+		Env: withFakeGoRaceSlice([]string{
 			"LINGER_TEST_MFLUX_HELPER=1",
 			"LINGER_TEST_SLEEP_MS=10000",
 			"LINGER_TEST_SPAWN_GRANDCHILD_FILE=" + grandchildFile,
-		},
+		}),
 		RequestTimeout:      250 * time.Millisecond,
 		GracefulStopTimeout: 200 * time.Millisecond,
 	})
@@ -516,10 +524,10 @@ func TestMFluxCLITimeoutReapsGrandchildrenAndRejectsBadOutput(t *testing.T) {
 	// 2. Corrupt non-image output file is rejected cleanly.
 	badOutAdapter, err := NewMFluxAdapter(MFluxConfig{
 		BinaryPath: exe,
-		Env: []string{
+		Env: withFakeGoRaceSlice([]string{
 			"LINGER_TEST_MFLUX_HELPER=1",
 			"LINGER_TEST_BAD_OUTPUT=1",
-		},
+		}),
 		RequestTimeout: 5 * time.Second,
 	})
 	if err != nil {
@@ -534,6 +542,7 @@ func TestMFluxCLITimeoutReapsGrandchildrenAndRejectsBadOutput(t *testing.T) {
 }
 
 func TestMFluxAttachedMockServerAndValidation(t *testing.T) {
+	t.Parallel()
 	var hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
@@ -704,11 +713,11 @@ func TestMFluxSecurityHardening(t *testing.T) {
 
 	managed, err := NewMFluxAdapter(MFluxConfig{
 		BinaryPath: exe,
-		Env: []string{
+		Env: withFakeGoRaceSlice([]string{
 			"LINGER_TEST_MFLUX_HELPER=1",
 			"LINGER_TEST_SECRET_PROBE_FILE=" + probeFile,
 			"LINGER_TEST_SPAWN_GRANDCHILD_FILE=" + grandchildFile,
-		},
+		}),
 		RequestTimeout: 5 * time.Second,
 	})
 	if err != nil {
@@ -742,6 +751,7 @@ func TestMFluxSecurityHardening(t *testing.T) {
 }
 
 func TestMFluxLeadingHyphenPromptArgsSingleTokenAndOneShot(t *testing.T) {
+	t.Parallel()
 	prompts := []struct {
 		name           string
 		prompt         string
@@ -804,10 +814,10 @@ func TestMFluxLeadingHyphenPromptArgsSingleTokenAndOneShot(t *testing.T) {
 	argsFile := filepath.Join(probeDir, "mflux_hyphen_args.json")
 	adapter, err := NewMFluxAdapter(MFluxConfig{
 		BinaryPath: exe,
-		Env: []string{
+		Env: withFakeGoRaceSlice([]string{
 			"LINGER_TEST_MFLUX_HELPER=1",
 			"LINGER_TEST_ARGS_PROBE_FILE=" + argsFile,
-		},
+		}),
 		RequestTimeout: 5 * time.Second,
 	})
 	if err != nil {

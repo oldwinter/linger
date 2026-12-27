@@ -55,6 +55,7 @@ import {
 } from "./computer-daemon.js";
 import {
   configuredUpdateFeedUrl,
+  isStandaloneGatewayInstall,
   openConfig,
   type UnreadableConfig,
 } from "./config.js";
@@ -131,6 +132,10 @@ import {
   ensureLinuxDesktopEntry,
   LINUX_DESKTOP_ENTRY_NAME,
 } from "./linux-desktop-entry.js";
+import {
+  openObsidianPathWithXdg,
+  openSafeArtifactFileWithXdg,
+} from "./linux-desktop-open.js";
 import { fileLogger, type Logger } from "./log.js";
 import { macRelaunchEnv, scheduleMacAppRelaunch } from "./macos-relaunch.js";
 import { MacPermissions } from "./mac-permissions.js";
@@ -143,6 +148,7 @@ import { openWithXdg } from "./open-url.js";
 import { createDesktopOptionalPacksRuntime } from "./optional-packs/index.js";
 import { wirePointChat } from "./point-chat/wire.js";
 import { wireTeachTask } from "./teach-task/wire.js";
+import { wireGlobalDictation } from "./global-dictation-lingerx/wire.js";
 import { PinnedCardsModule } from "./pinned-cards.js";
 import { PocketHandoffModule, type ScreenLockApi } from "./pocket-handoff.js";
 import {
@@ -466,7 +472,8 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
   // Start resolving the active local home in parallel with module construction
   // so cold-start daemon lookup avoids an extra serial disk wait.
   const activeLocalHomePromise = localServer.activeHome();
-  const needsSetup = !config.get().computerId;
+  const needsSetup =
+    !config.get().computerId && !isStandaloneGatewayInstall(config.get());
   // The tray tooltip names the badge count the SPA sends over IPC.
   let requestQuit = (): Promise<void> => Promise.resolve();
   const tray = new TrayModule({
@@ -569,7 +576,10 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     preload: path.join(here, "../preload/setup.cjs"),
     version: VERSION,
     defaultDisplayName,
-    show: () => !background && !config.get().computerId,
+    show: () =>
+      !background &&
+      !config.get().computerId &&
+      !isStandaloneGatewayInstall(config.get()),
     loginItem: {
       get: () => app.getLoginItemSettings().openAtLogin,
       set: (on) =>
@@ -1455,9 +1465,20 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       };
     },
   });
+  const globalDictation = wireGlobalDictation({
+    here,
+    config,
+    daemonDirectory,
+    sessionCookie: webSessionCookie,
+    isMeetingRecordingActive: () => windows.hasActiveMeetingRecording(),
+    ...(desktopPermissions ? { permissions: desktopPermissions } : {}),
+    fetchImpl: outboundFetch,
+    log,
+  });
   process.once("exit", () => {
     powerAwake.forceRelease("process_exit");
     haptics.disposeSync();
+    globalDictation.zeroizeAndDispose();
   });
   const modules: Module[] = [
     {
@@ -1507,6 +1528,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       permissions: desktopPermissions,
     }),
     wireTeachTask({ here }),
+    globalDictation,
     pinnedCards,
     new PocketHandoffModule({
       screenLock: electronScreenLock(),
@@ -1573,7 +1595,9 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
         }),
       pinnedCards,
       optionalPacks: optionalPacks.manager,
-      ...storageHosts(daemon, localServer, shell, openWithXdg, openExternal),
+      ...storageHosts(daemon, localServer, shell, openWithXdg, openExternal, {
+        openObsidianWithXdg: openObsidianPathWithXdg,
+      }),
       artifactFiles: new ArtifactFiles({
         cacheRoot: path.join(userData, "artifact-files"),
         downloadsDir: app.getPath("downloads"),
@@ -1581,7 +1605,8 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
         fetchFile: fetchWithSession,
         openPath: (filePath) => shell.openPath(filePath),
         openExternal,
-        openWithXdg,
+        openFileWithXdg: openSafeArtifactFileWithXdg,
+        renderHtmlToPdf,
         showItemInFolder: (targetPath) => shell.showItemInFolder(targetPath),
       }),
       agentPackages: createWindowAgentPackages(
@@ -1693,6 +1718,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       // busy-quit confirmation, so cancelling quit preserves sleep blocking).
       dockVisibility.prepareQuit();
       haptics.prepareQuit();
+      globalDictation.zeroizeAndDispose();
       powerAwake.forceRelease("prepare_quit");
       const stopReason = lifecycle.beginQuit();
       host.abortStart();
@@ -1774,7 +1800,13 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
   });
   requestQuit = () => quitGuard.requestQuit();
   app.on("before-quit", (event) => {
+    // Immediately wipe any RAM-only dictation buffer on before-quit without
+    // permanently disposing the controller if busy-quit confirmation is cancelled.
+    globalDictation.clearLastDictation();
     quitGuard.handleBeforeQuit(event);
+  });
+  app.on("will-quit", () => {
+    globalDictation.zeroizeAndDispose();
   });
   try {
     await host.start();

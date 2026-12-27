@@ -120,7 +120,13 @@ func BuildSeatbeltProfile(policy Policy) (string, error) {
 	b.WriteString("(allow network-inbound (local tcp \"localhost:*\"))\n")
 	b.WriteString("(allow network-outbound (remote tcp \"localhost:*\"))\n")
 	b.WriteString("(allow sysctl-read)\n")
-	b.WriteString("(allow signal (target self))\n")
+	// Child runtimes (Antigravity, Claude, Codex, Pi, DeepSeek) and their
+	// shell/test tools fork subprocesses and process groups and must be able to
+	// cancel, time out, and reap their own descendants without EPERM orphan
+	// leaks. (target same-sandbox) mirrors Apple's application.sb and permits
+	// signaling only self and descendants inside this exact sandbox instance
+	// while keeping signals to host processes outside the sandbox EPERM-denied.
+	b.WriteString("(allow signal (target same-sandbox))\n")
 	if policy.AllowNetworkOutbound {
 		b.WriteString("(allow network-outbound)\n")
 	}

@@ -313,14 +313,11 @@ func newSafeNodeHTTPClient(timeout time.Duration, resolver IPResolver, tlsCfg *t
 		Transport: &safeNodeRoundTripper{
 			base: transport,
 		},
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) > 2 {
-				return fmt.Errorf("%w: redirect limit exceeded", ErrSSRFBlocked)
-			}
+		CheckRedirect: func(req *http.Request, _ []*http.Request) error {
 			if _, err := ValidateNodeURL(req.URL.String()); err != nil {
 				return err
 			}
-			return nil
+			return fmt.Errorf("%w: HTTP redirects are forbidden for inference pool requests", ErrSSRFBlocked)
 		},
 	}
 }

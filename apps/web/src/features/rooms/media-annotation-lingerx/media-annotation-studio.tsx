@@ -77,6 +77,34 @@ import {
   VideoMomentPicker,
 } from "./media-annotation-video-strip";
 
+function useIsMobileAnnotationViewport(): boolean {
+  const [isMobile, setIsMobile] = useState<boolean>(() => {
+    if (
+      typeof window === "undefined" ||
+      typeof window.matchMedia !== "function"
+    ) {
+      return false;
+    }
+    return window.matchMedia("(max-width: 639.98px)").matches;
+  });
+
+  useEffect(() => {
+    if (
+      typeof window === "undefined" ||
+      typeof window.matchMedia !== "function"
+    ) {
+      return undefined;
+    }
+    const media = window.matchMedia("(max-width: 639.98px)");
+    const sync = () => setIsMobile(media.matches);
+    sync();
+    media.addEventListener?.("change", sync);
+    return () => media.removeEventListener?.("change", sync);
+  }, []);
+
+  return isMobile;
+}
+
 export interface MediaAnnotationStudioProps {
   readonly computerId?: string;
   readonly localAsrRunner?: (
@@ -145,7 +173,9 @@ export function MediaAnnotationStudio({
   const t = useT();
   const runtime = useOptionalTeamHubRuntime();
   const resolvedTenantId = useMemo(
-    () => tenantIdProp?.trim() || resolveTenantIdFromLocation(),
+    () =>
+      (typeof tenantIdProp === "string" ? tenantIdProp.trim() : "") ||
+      resolveTenantIdFromLocation(),
     [tenantIdProp],
   );
   const localModelsHref = useMemo(
@@ -363,6 +393,11 @@ export function MediaAnnotationStudio({
         }
         setOcrBusyBoxId(null);
 
+        if (!result || typeof result !== "object") {
+          setOcrBanner({ kind: "notice", text: t(m.ocrFailed) });
+          return;
+        }
+
         if (!result.ok) {
           if (result.reason === "aborted") {
             setOcrBanner(null);
@@ -390,7 +425,8 @@ export function MediaAnnotationStudio({
           return;
         }
 
-        const recognized = result.text.trim();
+        const recognized =
+          typeof result.text === "string" ? result.text.trim() : "";
         if (!recognized) {
           setOcrBanner({ kind: "notice", text: t(m.ocrEmptyNotice) });
           return;
@@ -427,9 +463,14 @@ export function MediaAnnotationStudio({
         const draft = { id: boxId, note: clipped };
         editingDraftRef.current = draft;
         setEditingDraft(draft);
+        const safeLatencyMs =
+          typeof result.latencyMs === "number" &&
+          Number.isFinite(result.latencyMs)
+            ? Math.max(0, Math.round(result.latencyMs))
+            : 0;
         setOcrBanner({
           kind: "done",
-          text: t(m.ocrDoneSummary, { ms: result.latencyMs }),
+          text: t(m.ocrDoneSummary, { ms: safeLatencyMs }),
         });
       } catch {
         if (isStale()) return;
@@ -769,6 +810,75 @@ export function MediaAnnotationStudio({
       ? t(m.dialogAriaImage, { name: request.filename })
       : t(m.dialogAriaVideo, { name: request.filename });
 
+  const isMobileViewport = useIsMobileAnnotationViewport();
+
+  const clearActionButton = (
+    <Button
+      aria-label={t(m.clearAllAria)}
+      data-testid="media-annotation-clear"
+      data-voice-risk="never"
+      disabled={activeAnnotations.length === 0 || submitting || showVideoPicker}
+      onClick={() => {
+        if (submittingRef.current) return;
+        cancelPendingOcr();
+        setConfirmingDiscard(false);
+        clearEditingDraft();
+        dispatch({ type: "clear_active_frame" });
+      }}
+      size="compact"
+      tone="ghost"
+    >
+      <Icon icon={Delete02Icon} size={14} />
+      <span className="hidden sm:inline">{t(m.clearAll)}</span>
+    </Button>
+  );
+
+  const undoActionButton = (
+    <Button
+      aria-label={t(m.undoShortcut, { shortcut: undoShortcut })}
+      data-testid="media-annotation-undo"
+      disabled={!canUndo || submitting}
+      onClick={handleUndo}
+      size="compact"
+      title={t(m.undoShortcut, { shortcut: undoShortcut })}
+      tone="ghost"
+    >
+      <Icon icon={Undo02Icon} size={14} />
+      <span className="hidden sm:inline">{t(m.undo)}</span>
+    </Button>
+  );
+
+  const submitActionButton = (
+    <Button
+      data-testid="media-annotation-submit"
+      disabled={!canSubmit}
+      loading={submitting}
+      onClick={() => void handleSubmit()}
+      size="compact"
+      title={t(m.putInComposerHint, { shortcut: submitShortcut })}
+      tone="primary"
+    >
+      <span>{submitting ? t(m.exporting) : t(m.putInComposer)}</span>
+      <kbd className="hidden rounded bg-primary-foreground/15 px-1 py-0.5 font-mono text-[10px] leading-none sm:inline-block">
+        {submitShortcut}
+      </kbd>
+    </Button>
+  );
+
+  const closeActionButton = (
+    <Button
+      aria-label={t(commonMessages.close)}
+      data-testid="media-annotation-close"
+      data-voice-close
+      onClick={handleRequestClose}
+      size="compactIcon"
+      title={t(commonMessages.close)}
+      tone="ghost"
+    >
+      <Icon icon={Cancel01Icon} size={16} />
+    </Button>
+  );
+
   return (
     <ModalDialog
       ariaLabel={dialogAriaLabel}
@@ -779,58 +889,61 @@ export function MediaAnnotationStudio({
     >
       {/* Top Toolbar */}
       <header
-        className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-app-border bg-app-surface px-3 py-2.5 sm:px-4"
+        className="flex shrink-0 flex-col gap-2 border-b border-app-border bg-app-surface px-3 py-2.5 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between sm:px-4"
         data-testid="media-annotation-header"
       >
-        <div className="flex min-w-0 items-center gap-2">
-          {request.kind === "video" ? (
-            <span
-              className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-app-border bg-app-surface-soft px-2.5 py-1 font-mono text-xs font-semibold tabular-nums text-app-ink"
-              data-testid="media-annotation-header-timestamp"
-            >
-              <span style={{ color: ANNOTATION_MARKER_FILL }}>
-                <Icon icon={Film01Icon} size={14} />
+        <div className="flex min-w-0 items-center justify-between gap-2 sm:justify-start">
+          <div className="flex min-w-0 items-center gap-2">
+            {request.kind === "video" ? (
+              <span
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-app-border bg-app-surface-soft px-2.5 py-1 font-mono text-xs font-semibold tabular-nums text-app-ink"
+                data-testid="media-annotation-header-timestamp"
+              >
+                <span style={{ color: ANNOTATION_MARKER_FILL }}>
+                  <Icon icon={Film01Icon} size={14} />
+                </span>
+                <span>
+                  {activeTimestampLabel ??
+                    formatTimestamp(request.initialTimestampSec)}
+                </span>
               </span>
-              <span>
-                {activeTimestampLabel ??
-                  formatTimestamp(request.initialTimestampSec)}
-              </span>
+            ) : null}
+            <span className="max-w-[14rem] truncate text-sm font-semibold text-app-ink sm:max-w-[16rem]">
+              {request.filename}
             </span>
-          ) : null}
-          <span className="max-w-[10rem] truncate text-sm font-semibold text-app-ink sm:max-w-[16rem]">
-            {request.filename}
-          </span>
-          {totalAnnotations > 0 ? (
-            <span
-              className="hidden rounded-full bg-app-surface-soft px-2 py-0.5 text-xs font-medium text-app-muted sm:inline-flex"
-              data-testid="media-annotation-count"
-            >
-              {request.kind === "video"
-                ? t(m.videoSummaryCount, {
-                    annotations: totalAnnotations,
-                    frames: annotatedFrameCount,
-                  })
-                : totalRedactions > 0 && totalCallouts > 0
-                  ? t(m.annotationAndMaskCount, {
-                      annotations: totalCallouts,
-                      masks: totalRedactions,
+            {totalAnnotations > 0 ? (
+              <span
+                className="hidden rounded-full bg-app-surface-soft px-2 py-0.5 text-xs font-medium text-app-muted sm:inline-flex"
+                data-testid="media-annotation-count"
+              >
+                {request.kind === "video"
+                  ? t(m.videoSummaryCount, {
+                      annotations: totalAnnotations,
+                      frames: annotatedFrameCount,
                     })
-                  : totalRedactions > 0
-                    ? t(m.redactionCount, { count: totalRedactions })
-                    : t(m.annotationCount, { count: totalCallouts })}
-            </span>
-          ) : null}
+                  : totalRedactions > 0 && totalCallouts > 0
+                    ? t(m.annotationAndMaskCount, {
+                        annotations: totalCallouts,
+                        masks: totalRedactions,
+                      })
+                    : totalRedactions > 0
+                      ? t(m.redactionCount, { count: totalRedactions })
+                      : t(m.annotationCount, { count: totalCallouts })}
+              </span>
+            ) : null}
+          </div>
+          {isMobileViewport ? closeActionButton : null}
         </div>
 
         {/* Restrained Pin / Box / Mosaic / Local OCR Tool Switcher */}
         <div
           aria-label={t(m.toolGroupAria)}
-          className="inline-flex items-center gap-1 rounded-lg border border-app-border bg-app-surface-soft p-0.5"
+          className="inline-flex max-w-full items-center gap-1 overflow-x-auto rounded-lg border border-app-border bg-app-surface-soft p-0.5"
           role="group"
         >
           <button
             aria-pressed={state.tool === "pin"}
-            className={`inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:px-2.5 ${
+            className={`inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 text-xs font-medium whitespace-nowrap transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:px-2.5 ${
               state.tool === "pin"
                 ? "bg-app-surface text-app-ink shadow-sm"
                 : "text-app-muted hover:text-app-ink"
@@ -846,7 +959,7 @@ export function MediaAnnotationStudio({
           </button>
           <button
             aria-pressed={state.tool === "box"}
-            className={`inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:px-2.5 ${
+            className={`inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 text-xs font-medium whitespace-nowrap transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:px-2.5 ${
               state.tool === "box"
                 ? "bg-app-surface text-app-ink shadow-sm"
                 : "text-app-muted hover:text-app-ink"
@@ -862,7 +975,7 @@ export function MediaAnnotationStudio({
           </button>
           <button
             aria-pressed={state.tool === "redact"}
-            className={`inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:px-2.5 ${
+            className={`inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 text-xs font-medium whitespace-nowrap transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:px-2.5 ${
               state.tool === "redact"
                 ? "bg-app-surface text-app-ink shadow-sm"
                 : "text-app-muted hover:text-app-ink"
@@ -878,7 +991,7 @@ export function MediaAnnotationStudio({
           </button>
           <button
             aria-pressed={state.tool === "ocr"}
-            className={`inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:px-2.5 ${
+            className={`inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 text-xs font-medium whitespace-nowrap transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:px-2.5 ${
               state.tool === "ocr"
                 ? "bg-app-surface text-app-ink shadow-sm"
                 : "text-app-muted hover:text-app-ink"
@@ -894,66 +1007,15 @@ export function MediaAnnotationStudio({
           </button>
         </div>
 
-        {/* Actions: Undo, Clear, Put in Composer, Close */}
-        <div className="flex shrink-0 items-center gap-1.5">
-          <Button
-            aria-label={t(m.undoShortcut, { shortcut: undoShortcut })}
-            data-testid="media-annotation-undo"
-            disabled={!canUndo || submitting}
-            onClick={handleUndo}
-            size="compact"
-            title={t(m.undoShortcut, { shortcut: undoShortcut })}
-            tone="ghost"
-          >
-            <Icon icon={Undo02Icon} size={14} />
-            <span className="hidden sm:inline">{t(m.undo)}</span>
-          </Button>
-          <Button
-            aria-label={t(m.clearAllAria)}
-            data-testid="media-annotation-clear"
-            data-voice-risk="never"
-            disabled={
-              activeAnnotations.length === 0 || submitting || showVideoPicker
-            }
-            onClick={() => {
-              if (submittingRef.current) return;
-              cancelPendingOcr();
-              setConfirmingDiscard(false);
-              clearEditingDraft();
-              dispatch({ type: "clear_active_frame" });
-            }}
-            size="compact"
-            tone="ghost"
-          >
-            <Icon icon={Delete02Icon} size={14} />
-            <span className="hidden sm:inline">{t(m.clearAll)}</span>
-          </Button>
-          <Button
-            data-testid="media-annotation-submit"
-            disabled={!canSubmit}
-            loading={submitting}
-            onClick={() => void handleSubmit()}
-            size="compact"
-            title={t(m.putInComposerHint, { shortcut: submitShortcut })}
-            tone="primary"
-          >
-            <span>{submitting ? t(m.exporting) : t(m.putInComposer)}</span>
-            <kbd className="hidden rounded bg-primary-foreground/15 px-1 py-0.5 font-mono text-[10px] leading-none sm:inline-block">
-              {submitShortcut}
-            </kbd>
-          </Button>
-          <Button
-            aria-label={t(commonMessages.close)}
-            data-testid="media-annotation-close"
-            data-voice-close
-            onClick={handleRequestClose}
-            size="compactIcon"
-            title={t(commonMessages.close)}
-            tone="ghost"
-          >
-            <Icon icon={Cancel01Icon} size={16} />
-          </Button>
-        </div>
+        {/* Desktop Actions: Undo, Clear, Put in Composer, Close */}
+        {!isMobileViewport ? (
+          <div className="flex shrink-0 items-center gap-1.5">
+            {undoActionButton}
+            {clearActionButton}
+            {submitActionButton}
+            {closeActionButton}
+          </div>
+        ) : null}
       </header>
 
       {/* Inline Discard Confirmation Strip */}
@@ -1235,6 +1297,20 @@ export function MediaAnnotationStudio({
           </Button>
         </div>
       )}
+
+      {/* Mobile Bottom Action Bar */}
+      {isMobileViewport ? (
+        <footer
+          className="flex shrink-0 items-center justify-between gap-2 border-t border-app-border bg-app-surface px-3 py-2.5"
+          data-testid="media-annotation-mobile-footer"
+        >
+          <div className="flex items-center gap-1">
+            {undoActionButton}
+            {clearActionButton}
+          </div>
+          {submitActionButton}
+        </footer>
+      ) : null}
 
       {/* Bottom Video Filmstrip */}
       {request.kind === "video" && state.frames.length > 0 ? (

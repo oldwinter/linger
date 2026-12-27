@@ -66,6 +66,7 @@ func dispatchChatJSON(t *testing.T, rt *Runtime, typ string, payload any) (Actio
 }
 
 func TestChatActionsUploadCancelAndSendWithUploads(t *testing.T) {
+	t.Parallel()
 	rt, srv, _, cacheDir := startAuthenticatedChatActionsRuntime(t)
 
 	// Stage a valid file inside cacheDir/uploads.
@@ -130,6 +131,7 @@ func TestChatActionsUploadCancelAndSendWithUploads(t *testing.T) {
 }
 
 func TestChatActionsUploadPathAndSizeGuards(t *testing.T) {
+	t.Parallel()
 	rt, _, _, cacheDir := startAuthenticatedChatActionsRuntime(t)
 
 	// 1. File outside cacheDir/dataDir is rejected with INVALID_PATH.
@@ -202,6 +204,7 @@ func TestChatActionsUploadPathAndSizeGuards(t *testing.T) {
 }
 
 func TestChatActionsReactionsPinsForwardAndThreads(t *testing.T) {
+	t.Parallel()
 	rt, srv, _, _ := startAuthenticatedChatActionsRuntime(t)
 
 	// React and unreact.
@@ -306,6 +309,7 @@ func TestChatActionsReactionsPinsForwardAndThreads(t *testing.T) {
 }
 
 func TestChatActionsValidationAndDemoMode(t *testing.T) {
+	t.Parallel()
 	cacheDir := t.TempDir()
 	cfg, _ := json.Marshal(StartConfig{
 		DataDir:  t.TempDir(),
@@ -404,6 +408,7 @@ func TestChatActionsValidationAndDemoMode(t *testing.T) {
 }
 
 func TestRoomHistoryErrorCode(t *testing.T) {
+	t.Parallel()
 	for status, want := range map[int]string{
 		http.StatusUnauthorized: "FORBIDDEN",
 		http.StatusForbidden:    "FORBIDDEN",
@@ -413,5 +418,63 @@ func TestRoomHistoryErrorCode(t *testing.T) {
 		if got := roomHistoryErrorCode(&api.APIError{StatusCode: status}); got != want {
 			t.Errorf("room history HTTP %d returned %s, want %s", status, got, want)
 		}
+	}
+}
+
+func TestRoomsSendMessagePreserveDraftAndClientMessageID(t *testing.T) {
+	rt, _, _, _ := startAuthenticatedChatActionsRuntime(t)
+
+	// Set a persisted room draft in Go state.
+	env, raw, err := dispatchChatJSON(t, rt, "rooms.setDraft", map[string]any{
+		"room_id": "room_1",
+		"text":    "composer draft in progress",
+	})
+	if err != nil || !env.OK {
+		t.Fatalf("rooms.setDraft failed: %v (%s)", err, string(raw))
+	}
+
+	// Send notification inline reply with preserveDraft=true and stable clientMessageId.
+	env, raw, err = dispatchChatJSON(t, rt, "rooms.sendMessage", map[string]any{
+		"room_id":         "room_1",
+		"text":            "inline notification reply",
+		"preserveDraft":   true,
+		"clientMessageId": "notif_stable_key_42",
+	})
+	if err != nil || !env.OK {
+		t.Fatalf("rooms.sendMessage preserveDraft failed: %v (%s)", err, string(raw))
+	}
+	if got := rt.store.GetDraft("room_1"); got != "composer draft in progress" {
+		t.Fatalf("expected Go room draft preserved, got %q", got)
+	}
+
+	// Conflicting or invalid clientMessageId is rejected with INVALID_PAYLOAD.
+	env, raw, err = dispatchChatJSON(t, rt, "rooms.sendMessage", map[string]any{
+		"room_id":           "room_1",
+		"text":              "bad key",
+		"clientMessageId":   "notif_a",
+		"client_message_id": "notif_b",
+	})
+	if err == nil || env.Code != "INVALID_PAYLOAD" {
+		t.Fatalf("expected INVALID_PAYLOAD for conflicting clientMessageId, got code=%q raw=%s err=%v", env.Code, string(raw), err)
+	}
+	env, raw, err = dispatchChatJSON(t, rt, "rooms.sendMessage", map[string]any{
+		"room_id":         "room_1",
+		"text":            "bad header",
+		"clientMessageId": "notif\r\ninject",
+	})
+	if err == nil || env.Code != "INVALID_PAYLOAD" {
+		t.Fatalf("expected INVALID_PAYLOAD for CRLF clientMessageId, got code=%q raw=%s err=%v", env.Code, string(raw), err)
+	}
+
+	// Normal composer send (preserveDraft omitted/false) clears Go room draft.
+	env, raw, err = dispatchChatJSON(t, rt, "rooms.sendMessage", map[string]any{
+		"room_id": "room_1",
+		"text":    "composer final message",
+	})
+	if err != nil || !env.OK {
+		t.Fatalf("standard rooms.sendMessage failed: %v (%s)", err, string(raw))
+	}
+	if got := rt.store.GetDraft("room_1"); got != "" {
+		t.Fatalf("expected standard send to clear Go room draft, got %q", got)
 	}
 }

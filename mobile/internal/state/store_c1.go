@@ -264,21 +264,64 @@ func (s *AppStore) LoadRoomMessages(ctx context.Context, roomID string, older bo
 	return nil
 }
 
+// SendMessageOptions configures optional draft-preservation and stable idempotency behavior
+// for SendMessageWithOptions (e.g. Android inline Direct Reply notifications).
+type SendMessageOptions struct {
+	PreserveDraft   bool
+	ClientMessageID string
+}
+
+// IsValidClientMessageID reports whether raw is a safe ASCII token (1..128 chars,
+// [A-Za-z0-9._:-]) suitable for HTTP Idempotency-Key propagation and SQLite outbox dedup.
+func IsValidClientMessageID(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if len(trimmed) == 0 || len(trimmed) > 128 {
+		return false
+	}
+	for i := 0; i < len(trimmed); i++ {
+		c := trimmed[i]
+		ok := (c >= 'A' && c <= 'Z') ||
+			(c >= 'a' && c <= 'z') ||
+			(c >= '0' && c <= '9') ||
+			c == '_' || c == '-' || c == '.' || c == ':'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
 // SendMessage posts a new message (with optional reply and attachment uploads) to roomID.
 // When offline, queues into the SQLite outbox so it never loses user input.
 func (s *AppStore) SendMessage(ctx context.Context, roomID, text string, replyToID *string, uploadIDs []string) (api.Message, error) {
-	return s.SendMessageForDraftSeq(ctx, roomID, text, replyToID, uploadIDs, s.DraftSeq(roomID))
+	return s.sendMessageInternal(ctx, roomID, text, replyToID, uploadIDs, s.DraftSeq(roomID), SendMessageOptions{})
+}
+
+// SendMessageWithOptions posts a new message honoring optional draft preservation and a
+// caller-provided stable client idempotency key.
+func (s *AppStore) SendMessageWithOptions(ctx context.Context, roomID, text string, replyToID *string, uploadIDs []string, opts SendMessageOptions) (api.Message, error) {
+	return s.sendMessageInternal(ctx, roomID, text, replyToID, uploadIDs, s.DraftSeq(roomID), opts)
 }
 
 // SendMessageForDraftSeq posts a new message and clears roomID's draft on success
 // only if its revision still matches expectedDraftSeq (never clobbering edits made
 // while the send request was in flight).
 func (s *AppStore) SendMessageForDraftSeq(ctx context.Context, roomID, text string, replyToID *string, uploadIDs []string, expectedDraftSeq uint64) (api.Message, error) {
+	return s.sendMessageInternal(ctx, roomID, text, replyToID, uploadIDs, expectedDraftSeq, SendMessageOptions{})
+}
+
+func (s *AppStore) sendMessageInternal(ctx context.Context, roomID, text string, replyToID *string, uploadIDs []string, expectedDraftSeq uint64, opts SendMessageOptions) (api.Message, error) {
 	text = strings.TrimSpace(text)
 	if text == "" && len(uploadIDs) == 0 {
 		return api.Message{}, errors.New(i18n.T("state.err.empty_message"))
 	}
 	ikey := fmt.Sprintf("mob_%d", time.Now().UnixNano())
+	if customKey := strings.TrimSpace(opts.ClientMessageID); customKey != "" {
+		if !IsValidClientMessageID(customKey) {
+			return api.Message{}, errors.New("state: invalid client_message_id")
+		}
+		ikey = customKey
+	}
 	segments := []api.MessageSegment{}
 	if text != "" {
 		segments = append(segments, api.MessageSegment{Type: "text", Content: text})
@@ -321,7 +364,7 @@ func (s *AppStore) SendMessageForDraftSeq(ctx context.Context, roomID, text stri
 				s.mu.Unlock()
 				return api.Message{}, context.Canceled
 			}
-			if s.roomDraftSeq[roomID] == expectedDraftSeq {
+			if !opts.PreserveDraft && s.roomDraftSeq[roomID] == expectedDraftSeq {
 				delete(s.roomDrafts, roomID)
 				s.roomDraftSeq[roomID]++
 			}
@@ -352,7 +395,7 @@ func (s *AppStore) SendMessageForDraftSeq(ctx context.Context, roomID, text stri
 		return api.Message{}, context.Canceled
 	}
 	s.upsertRoomMessageLocked(roomID, msg)
-	if s.roomDraftSeq[roomID] == expectedDraftSeq {
+	if !opts.PreserveDraft && s.roomDraftSeq[roomID] == expectedDraftSeq {
 		delete(s.roomDrafts, roomID)
 		s.roomDraftSeq[roomID]++
 	}

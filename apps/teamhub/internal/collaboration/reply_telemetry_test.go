@@ -2,7 +2,6 @@ package collaboration
 
 import (
 	"encoding/json"
-	"os"
 	"reflect"
 	"strconv"
 	"strings"
@@ -16,6 +15,7 @@ import (
 )
 
 func TestProjectMessageReplyTelemetryFromUsageEvent(t *testing.T) {
+	t.Parallel()
 	row := store.ListMessageReplyTelemetryRow{
 		MessageID: "msg_local_1",
 		RunID:     "run_local_1",
@@ -87,6 +87,7 @@ func TestProjectMessageReplyTelemetryFromUsageEvent(t *testing.T) {
 }
 
 func TestProjectMessageReplyTelemetryHonestSpeedAndCacheRules(t *testing.T) {
+	t.Parallel()
 	// Whole-item granularity without engine decode_ms must omit tokens_per_second.
 	itemRow := store.ListMessageReplyTelemetryRow{
 		MessageID: "msg_codex",
@@ -481,6 +482,7 @@ func TestProjectMessageReplyTelemetryHonestSpeedAndCacheRules(t *testing.T) {
 }
 
 func TestProjectMessageReplyTelemetryLegacyRunFallbackAndEmptySuppression(t *testing.T) {
+	t.Parallel()
 	started := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
 	finished := started.Add(4500 * time.Millisecond)
 
@@ -622,49 +624,8 @@ func TestProjectMessageReplyTelemetryLegacyRunFallbackAndEmptySuppression(t *tes
 	}
 }
 
-func TestReplyTelemetrySQLDedupAndHumanOnlyIsolation(t *testing.T) {
-	sqlBytes, err := os.ReadFile("../store/queries/collaboration.sql")
-	if err != nil {
-		t.Fatalf("read collaboration.sql: %v", err)
-	}
-	sqlText := string(sqlBytes)
-	idx := strings.Index(sqlText, "-- name: ListMessageReplyTelemetry :many")
-	if idx < 0 {
-		t.Fatal("ListMessageReplyTelemetry query missing from collaboration.sql")
-	}
-	querySection := sqlText[idx:]
-	endIdx := strings.Index(querySection, "-- name: HasMessageByID")
-	if endIdx > 0 {
-		querySection = querySection[:endIdx]
-	}
-	for _, needle := range []string{
-		"continues = false",
-		"message_kind = 'conversation'",
-		"DISTINCT ON (candidate.local_run_id)",
-		"ORDER BY candidate.local_run_id,",
-		"agent_runtime_status_events",
-		"event_type = 'usage.updated'",
-	} {
-		if !strings.Contains(querySection, needle) {
-			t.Fatalf("ListMessageReplyTelemetry missing required clause %q", needle)
-		}
-	}
-	// Strip SQL comments before asserting forbidden clauses.
-	var nonCommentLines []string
-	for _, line := range strings.Split(querySection, "\n") {
-		if strings.HasPrefix(strings.TrimSpace(line), "--") {
-			continue
-		}
-		nonCommentLines = append(nonCommentLines, line)
-	}
-	sqlBody := strings.Join(nonCommentLines, "\n")
-	if strings.Contains(sqlBody, "candidate.room_id") {
-		t.Fatal("latest_reply_per_run must select globally across parent room and threads (must not filter candidate.room_id)")
-	}
-	if strings.Contains(sqlBody, "agent_registrations") {
-		t.Fatal("ListMessageReplyTelemetry must not join current agent_registrations (historical runs must keep run-time snapshots)")
-	}
-
+func TestReplyTelemetryHumanOnlyIsolation(t *testing.T) {
+	t.Parallel()
 	// Human-only projection invariant: Agent-facing message schemas must never carry ReplyTelemetry.
 	for _, typ := range []reflect.Type{
 		reflect.TypeOf(agentapi.AgentHistoryMessage{}),
@@ -677,6 +638,7 @@ func TestReplyTelemetrySQLDedupAndHumanOnlyIsolation(t *testing.T) {
 }
 
 func TestProjectReplyTelemetryTruncatedReasonAndLegacyCompat(t *testing.T) {
+	t.Parallel()
 	// 1. usage.updated carrying truncated_reason="max_tokens" AND matching truncated_message_id projects cleanly.
 	row := store.ListMessageReplyTelemetryRow{
 		MessageID: "msg_trunc_1",

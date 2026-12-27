@@ -77,8 +77,8 @@ export function ReadAloudBar({
       className={cn(
         "flex max-w-full min-w-0 flex-wrap items-center gap-x-2 gap-y-1.5 rounded-xl border border-app-border bg-app-surface px-2.5 py-1.5 text-xs text-app-ink",
         variant === "inline"
-          ? "mt-1.5 w-fit shadow-[var(--town-shadow-outline)]"
-          : "mx-auto w-full max-w-[min(100%,var(--room-readable-width,48rem))] shadow-[var(--town-shadow-sm)]",
+          ? "mt-1.5 w-fit shadow-outline"
+          : "mx-auto w-full max-w-[min(100%,var(--room-readable-width,48rem))] shadow-sm",
         className,
       )}
       data-engine={session.engine ?? "pending"}

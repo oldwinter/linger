@@ -2,6 +2,162 @@
   "schema": 1,
   "releases": [
     {
+      "version": "0.16.0",
+      "publishedAt": "2026-12-27",
+      "zh": {
+        "headline": "产物版本对比与本地多格式导出、电脑操控隐私黑名单、项目上下文结界、极简输入区与 Android 芯片加速升级",
+        "summary": "本次更新聚焦日常创作掌控力、隐私边界与多端流畅体验。文档产物现已支持改前改后对比、无损版本恢复与本地多格式导出（无需云端转换），电脑操控上线「禁止助手访问的应用」隐私黑名单，Live Studio 推出项目上下文结界，聊天输入区与折叠动态也更清爽聚焦。Android 离线模型新增高通 Hexagon HTP 加速包与异常一键恢复，语音通话补齐贴耳听筒、翻转静音与锁屏隐私保护，同时带来 Apple Silicon Mac 上本地 oMLX 实时读取进度与单次请求停止、定时自动化保护、命令行每日简报与房间速览以及全站流畅度与隐私安全加固。",
+        "highlights": [
+          {
+            "icon": "sparkles",
+            "module": "rooms",
+            "actionPath": "rooms",
+            "title": "产物版本对比与本地多格式导出、极简输入区与折叠动态摘要",
+            "summary": "文本、Markdown 与 HTML 产物新增改前 / 改后版本对比（支持统一与左右视图、大文件摘要降级）、上次查看后变更提示条及保留完整历史的无损恢复，并支持在本地导出（无需云端转换服务）为纯净 Markdown（.md）、Word（.docx）、PDF（桌面端直接保存、Web 端通过浏览器打印保存）与 PNG 预览图，桌面端保存后可一键在文件管理器中定位；聊天空输入区精简为附件、模型选择与发送 3 项核心控件并将助手背景资料卡迁入详情面板，已完成的折叠活动组自动生成一句话人类摘要，定时自动化同步新增在线 Antigravity 账号实时额度保护、等待审批限时免计超时（累计上限 24 小时）与不可选对话原因提示。"
+          },
+          {
+            "icon": "shield",
+            "module": "computers",
+            "actionPath": "settings/tools/computer-use",
+            "title": "电脑操控「禁止助手访问的应用」隐私黑名单与协作画布项目上下文结界",
+            "summary": "在「设置 › 工具 › 电脑操控」中为在线的 macOS、Windows 或 Linux 电脑配置禁止助手访问的应用清单（单台最多 200 项，优先级高于已允许记录），支持 macOS 系统内置敏感应用保护、密码管理器与聊天软件一键预设、从运行中应用无标题选取、手动添加，以及在本机桌面端从隐私护盾导入；清单变更会即时清除缓存画面并停止命中被拦应用的 macOS 悬浮预览，清单文件无法读取时自动暂停桌面访问以保安全。Live Studio 协作画布同步上线「项目上下文结界」，将 Room 或助手拖入即可动态挂载多份个人 Wiki 只读引用，拖出或归档立即彻底撤销，暂停结界仅影响本人账号的接力与自动化且不打断运行中任务。"
+          },
+          {
+            "icon": "cpu",
+            "module": "models",
+            "actionPath": "settings/models",
+            "title": "Android 高通芯片加速与锁屏通话保护、Mac 本地模型实时进度中止及命令行速览",
+            "summary": "Android 端侧推理新增高通骁龙专属 Hexagon HTP 加速包安装管理、异常自动切回稳定模式并支持一键重探的安全模式恢复、v0.3.0 推理扩展包升级引导与低内存闪存加速状态提示；Android 实时语音通话新增贴耳听筒切换、翻转静音、常驻通知控制及锁屏隐藏实时字幕保护。在 Apple Silicon macOS 上，托管 oMLX 接入聊天实时上下文读取进度与单条请求精准中止（无需卸载已加载模型）。命令行新增 teamhub brief today、teamhub room catchup 与可离线运行的 teamhub skills preflight，本地 MCP 开放 linger://brief/today 资源，并在通过 MCP 调用命令行能力时返回不含敏感信息的统一执行结果摘要。"
+          }
+        ],
+        "fixes": [
+          "聊天与协作交互：日常模式下隐藏易冲突的发送快捷键键帽，仅在运行中且输入框包含草稿或附件时显示追发排队切换，上下文用量提示仅在达到显示比例或出现提醒时展示；宽屏下从远方电波返回原对话时自动恢复文档侧栏展开状态，修复桌面端交班简报顶部安全区留白并去除空状态重复引导文案",
+          "自动化与会议工作区：在线 Antigravity 账号实时额度临近上限（默认 90%）时自动暂缓或跳过定时自动化，等待审批期间限时免计超时（累计上限 24 小时）并跳过重复触发；加固会议工作区模板、发言人、转写修订、纪要与分享的重复写入和空数据保护，云端语音自动语种不再附带过时默认提示",
+          "本地模型与桌面端：Apple Silicon macOS 上仅在受支持的芯片硬件启用对应 oMLX 长输入读取加速；清理失效的本机代理残留并加固 Antigravity 模型列表缓存恢复、清晰诊断与一键重试，修复 macOS 受限环境下单账号 Antigravity 登录凭据读取；加固桌面端网关控制台异常数据防护、防重复点击与弹窗按 Esc 及输入法选词保护",
+          "多模态标注与电脑授权：加固语音设置与本地模型页对异常或缺失状态的容错、去重与下载校验，修复媒体标注本地识字与视频转写中的空条目及越界时间范围处理；为本机电脑应用授权、连接弹窗与组网操作添加防重复提交保护",
+          "移动端与通话稳定性：Android 与 iOS 移动客户端优化后台挂起恢复与局域网直连稳定性，在同一工作区下锁屏或切至后台时保持并恢复语音通话，切换工作区时安全断开；Android 补齐旧版系统应用锁设备密码回退与设备温控状态缓存，进一步加固模型与扩展包下载校验、引擎切换保护及端侧内存预算守卫",
+          "命令行、MCP 与统一网关：命令行精简长输出时优先保留关键编号与时间，并更稳妥地处理超长列表与多层数据；实时订阅流按时收尾，在同一订阅流内自动补齐单个房间短时乱序或漏序的运行事件（30 秒内且跨度不超过 2048 条）；本地统一网关优化结果返回完整度、语音与识字输入校验，并对未知模型给出清晰未找到提示",
+          "性能、隐私与权限隔离：优化侧栏对话、旁聊未读统计与资料库图片画廊的加载速度，并按需加载聊天次要功能以缩减首屏体积；全面加固飞行模式离线边界（涵盖微信渠道与本机外联），强化 Live Studio 结界跨账号隔离与删除时取消待发接力，并收紧桌面链接打开限制、助手导入脱敏、只读本地仓库检查、本地文件权限与云端订阅状态校验",
+          "无障碍、时间格式与进化星图：补齐实验功能、今日行动、凭据金库、Webhook 与本地技能等页面的精准无障碍标签；将聊天分隔线、隐私护盾反馈、示范任务预演、事件时间线与审计记录 5 处时间升级为自适应跨日与跨年本地化格式，并本地化外部站点频控冷却时间提示；进化星图新增 v0.15.0 演进里程碑并上架 v0.15.0 版本演示影片"
+        ]
+      },
+      "en": {
+        "headline": "Artifact Diff & Local Multi-Format Export, Computer Use Privacy Blocklist, Project Context Zones, Calm Composer & Android Hexagon Acceleration",
+        "summary": "This release sharpens everyday creative control, privacy boundaries, and cross-platform polish. Artifacts now support Before/After version diffing, lossless restore, and local multi-format export without cloud conversion; Computer Use adds an app privacy blocklist; Live Studio introduces Project Context Zones; and chat gets a calmer composer alongside one-line activity summaries. Android offline models gain a Qualcomm Hexagon HTP accelerator pack and one-tap recovery, live voice calls add proximity earpiece, flip-to-mute, and lock-screen privacy protection, paired with Apple Silicon Mac local oMLX live reading progress and single-request stop, automation safeguards, CLI daily briefs and room catchups, and broad speed and privacy hardening.",
+        "highlights": [
+          {
+            "icon": "sparkles",
+            "module": "rooms",
+            "actionPath": "rooms",
+            "title": "Artifact diff & local multi-format export, 3-control calm composer & one-line activity summaries",
+            "summary": "Text, Markdown, and HTML artifacts gain Before/After version diffs (Unified and Side-by-side layouts with large-file summary fallback), a since-last-viewed change banner, lossless restore that appends a new latest version without erasing history, and local export without cloud conversion to clean Markdown (.md), Word (.docx), PDF (direct save on Desktop, browser print view on Web), and PNG preview images, with one-click file reveal on Desktop. The idle chat composer streamlines down to 3 controls (attach, model picker, send) while moving the assistant background card into Details; settled collapsed activity groups display one-line human summaries; and scheduled automations add live quota protection for online Antigravity accounts, bounded approval-wait timeout extensions (up to 24 hours total), and clear reasons for unavailable conversations."
+          },
+          {
+            "icon": "shield",
+            "module": "computers",
+            "actionPath": "settings/tools/computer-use",
+            "title": "Computer Use app privacy blocklist & Live Studio Project Context Zones",
+            "summary": "Configure per-computer app blocklists for online macOS, Windows, and Linux computers in Settings › Tools › Computer Use (up to 200 entries per computer, overriding prior grants), with built-in macOS system app protection, one-click password-manager and chat presets, title-free running-app selection, manual entry, and local Desktop import from Privacy Shield. Updates immediately clear cached frames and stop macOS floating previews for newly blocked apps, while unreadable list files automatically pause desktop access for safety. In Live Studio, Project Context Zones let you drag Rooms or assistants into a zone to mount shared read-only Personal Wiki references and cleanly revoke them on drag-out or archive, with account-isolated pauses covering only your own handoffs and automations while leaving running tasks untouched."
+          },
+          {
+            "icon": "cpu",
+            "module": "models",
+            "actionPath": "settings/models",
+            "title": "Android Hexagon HTP & lock-screen call controls, Mac oMLX live progress/stop & CLI composite views",
+            "summary": "On Android, on-device AI adds Qualcomm Snapdragon Hexagon HTP accelerator pack installation, automatic fallback to stable mode with one-tap safe-mode recovery, v0.3.0 inference pack upgrade guidance, and low-memory flash acceleration status; Android live voice calls gain proximity earpiece switching, flip-to-mute, persistent call notification controls, and hidden lock-screen captions. On Apple Silicon Mac, managed oMLX streams real-time context-reading progress into chat and supports stopping a single in-flight request without unloading the model. The CLI adds teamhub brief today, teamhub room catchup, and offline-capable teamhub skills preflight, while local MCP exposes linger://brief/today and returns a consistent secret-free outcome summary when invoking CLI capabilities."
+          }
+        ],
+        "fixes": [
+          "Chat & Collaboration: Hid potentially conflicting send-shortcut keycaps in Everyday Mode, showed the follow-up queue toggle only when the composer has a draft or attachment during an active run, and displayed the context usage indicator only at threshold or warning states; automatically restored the expanded room document sidebar on wide screens when returning from World Radio, kept Desktop handoff brief safe-area headers intact, and removed duplicate empty-state prompts",
+          "Automations & Meetings: Deferred or skipped scheduled automations when online Antigravity accounts with live usage near their limit (90% default), bounded approval-wait timeout extensions to 24 hours total while skipping duplicates, hardened meeting workspace templates, speakers, transcript edits, memos, and sharing against duplicate writes and missing data, and dropped stale default language hints in automatic cloud speech",
+          "Local Models & Desktop: Limited managed oMLX long-input reading acceleration to supported Apple Silicon Mac hardware; removed stale local proxy leftovers and hardened cached Antigravity model list recovery with clearer diagnostics, one-click retry, and macOS isolated single-account Antigravity sign-in credential access; hardened the Desktop gateway console against malformed data, rapid double actions, and Escape or input-method dismissal in dialogs",
+          "Media & Computer Grants: Hardened Voice settings and Local Models against missing or malformed status entries, duplicates, and download edge cases; guarded local OCR and video speech annotation against empty entries and out-of-range timestamps; and added duplicate-click protection for computer app grants, connection dialogs, and mesh actions",
+          "Mobile App & Voice Stability: Improved background suspend/resume and local-network route stability across the Android and iOS Mobile App, preserving active voice calls across lock-screen or background switches within the same workspace and disconnecting cleanly on workspace switches; added legacy Android passcode lock fallback, cached thermal checks, and firmer model and pack download checks, engine safeguards, and on-device memory guards",
+          "CLI & Unified Gateway: Prioritized key IDs and timestamps when trimming long CLI output and handled very large lists and deeply nested data more reliably; enforced clean timeouts on live CLI event streams and automatically filled short single-room out-of-order or missed event gaps within the same active stream (up to 30 seconds and 2,048 events); improved Unified Gateway response completeness, speech and OCR input checks, and clear not-found notices for unknown models",
+          "Performance & Isolation: Sped up sidebar conversation, side-chat unread, and Library gallery loading and deferred secondary chat code to trim initial page loads; strictly enforced Air-Gap offline boundaries across WeChat and local outbound requests, isolated Live Studio zones per account while canceling pending handoffs on delete, and tightened Desktop link safety, assistant import redaction, read-only local repository checks, local file permissions, and cloud billing state validation",
+          "Accessibility & Evolution Atlas: Added target-scoped accessible labels across Labs, Action Home, Local Credential Vault, Webhooks, and Local Skills; upgraded timestamps in five panels (chat dividers, Privacy Shield notices, Teach-a-Task previews, incident timelines, and audit logs) to adaptive cross-day and cross-year localized formats and localized rate-limit cooldown timestamps; and added v0.15.0 milestones and the published v0.15.0 release film to Evolution Atlas"
+        ]
+      }
+    },
+    {
+      "version": "0.15.0",
+      "publishedAt": "2026-12-27",
+      "zh": {
+        "headline": "多智能体协作画布、Android 多引擎端侧模型中心、桌面悬浮操控升级、三视图会议工作区与工具链跃升",
+        "summary": "本次里程碑更新聚焦多智能体可视化协作、端侧推理体验与日常流畅度。Live Studio 上线 2D 协作画布与 3D 房间视图，桌面端统一 macOS 悬浮操控小窗与跨平台画面预览，并推出全新三视图会议工作区。Android 迎来多引擎端侧推理架构、断点续传下载与签名 ARM64 推理扩展包，并与 iOS 补齐日常与工程双模式；同时带来轻量独立统一网关、命令行变更预演与审批等待、知识库无损回退，以及日常模式、临时对话、隐私护盾与后台内存回收的全面打磨。",
+        "highlights": [
+          {
+            "icon": "sparkles",
+            "module": "studio",
+            "actionPath": "studio",
+            "title": "多智能体协作画布、桌面悬浮操控小窗与三视图会议工作区",
+            "summary": "Live Studio 推出 2D 智能体协作画布，支持拓扑快照、语义缩放、冲突雷达、队列编排、连线实时交接（确认剪断连线后取消待处理交接，已运行的任务继续执行）、可拖拽分组框、原地审批以及 JSON Canvas 1.0 导出，并同步上线 3D 房间视图；桌面端统一 macOS 悬浮画中画控制与跨平台电脑操控预览画面，支持人类接管示范提示与多环境彩色隔离浏览器；新增三视图会议工作区，支持转写文本修订、双语纪要模板与融合总结。"
+          },
+          {
+            "icon": "cpu",
+            "module": "models",
+            "actionPath": "settings/models",
+            "title": "Android 多引擎端侧模型中心、独立统一网关与本地视觉标注",
+            "summary": "Android 端侧推理升级多引擎架构、支持断点续传的模型包下载与签名 ARM64 推理扩展包，上线全新端侧 MoE 模型中心、硬件健康卡、实时状态 HUD、细腻触感反馈与温控省电保护，并与 iOS 同步补齐日常与工程双模式；本地统一网关新增免数据库独立冷装与平滑升级，开放本地文字识别、带时间戳的语音转写、本地生图与多轮对话续接；对话内原生支持可缩放离线导出的信息图，媒体标注新增本地马赛克打码、框选识字与视频语音跳转。"
+          },
+          {
+            "icon": "plug",
+            "module": "computers",
+            "actionPath": "settings/tools/cli-tools",
+            "title": "命令行变更预演与审批等待、活水收件箱、知识库回退与日常模式减负",
+            "summary": "命令行与智能体工具新增 whoami 能力自检、可离线运行的 doctor 诊断、结构化排障建议、输出篇幅控制、统一 --dry-run 变更预演、原子版本防冲突守卫、事件驱动的审批等待与 NDJSON 实时事件流；同步上线活水收件箱文件夹自动整理规则与个人知识库无损版本回退，并完成日常模式全站界面减负，让核心聊天、命令面板、设置与实时中心更清爽聚焦。"
+          }
+        ],
+        "fixes": [
+          "日常对话与交互：精简日常模式下的聊天、命令面板、引导、设置与实时中心布局，新增固定提问上下文条、当前目标栏、两段式取消引导、审批防误触冷却、模型能力详情卡与思考深度记忆、节能模式、旁聊导出 Markdown，以及图片画廊 5 秒撤销恢复与 PNG 剪贴板复制",
+          "临时对话与写作：完善临时对话的停止生成、滚动锁定、复制与清空二次确认保护，修复重试历史与弹窗焦点回归，升级分层斜杠命令菜单、连缀前缀输入与表格复制公式保留",
+          "桌面操控与浏览器：统一 macOS 悬浮画中画控制与跨平台画面预览，解锁后自动恢复并清理过期画面；新增 macOS 本地终端助手运行防休眠、Linux 产物与 Obsidian 知识库打开支持，并加固悬浮窗与恢复界面的稳定性",
+          "本地模型与后台内存：后台本地服务新增自适应内存调优与空闲归还系统内存机制，降低长驻占用；修复本地模型预热、显存预算边界、推理子进程回收与卷剩余空间检测，并优化语音和本地文档解析稳定性",
+          "移动端与手机配对：iOS 与 Android 移动客户端同步补齐日常与工程双模式，Android 优化触感反馈与电量控制；多个任务同时运行时，停止操作能更准确地选中目标任务；改版手机配对设置页，加固连接锁、二维码回退、网络监听与端侧内存保护",
+          "隐私护盾与权限隔离：隐私护盾待确认横幅按房间严格隔离并要求结构化决策回执，在护栏弹窗与操作回执中以只读方式呈现系统沙箱边界，进一步收紧文档与只读巡检令牌作用域及助手导入脱敏边界",
+          "渠道、终端与自动化：集成终端新增定时任务、权限与模型胶囊、总结快捷回复与落地标记；加固 IM 渠道指令游标、卡片并发状态、代码块安全分段、Webhook 解析与系统代理端口例外处理",
+          "本地化、手册与无障碍：补齐六处界面残留的英文文案中文化，同步最新使用手册并上架 v0.14.0 进化星图版本影片与年度回顾「地平线故事」风格；优化触屏快捷操作、键盘焦点回归、长文本防溢出与首屏资源体积"
+        ]
+      },
+      "en": {
+        "headline": "Agent Ops Canvas, Android Multi-Engine On-Device Hub, Unified Desktop CUA PiP, 3-View Meeting Workspace & CLI Upgrades",
+        "summary": "This milestone release advances visual multi-agent collaboration, on-device mobile AI, and everyday calm across every surface. Live Studio adds a 2D Agent Ops Canvas and 3D room suites, Desktop unifies floating macOS picture-in-picture Computer Use controls with a cross-platform live feed, and meetings gain a 3-view workspace with editable transcripts and bilingual templates. Android introduces a multi-engine on-device inference architecture, resumable bundle downloads, a signed ARM64 inference pack, and tactile power-aware polish alongside iOS and Android Everyday and Engineering dual-mode parity, plus a standalone Unified Gateway, upgraded agent CLI preview and approval workflows, lossless Wiki rollback, and broad privacy, memory, and UI refinements.",
+        "highlights": [
+          {
+            "icon": "sparkles",
+            "module": "studio",
+            "actionPath": "studio",
+            "title": "Agent Ops Canvas, unified Desktop CUA PiP & 3-view Meeting Workspace",
+            "summary": "Live Studio introduces a 2D Agent Ops Canvas with live topology snapshots, semantic zoom, conflict radar, drag-wire queue-after scheduling, live handoff wires (confirm a wire cut to cancel pending handoffs while running tasks continue), draggable groups, in-place approvals, and JSON Canvas 1.0 export, paired with 3D Live Studio room suites. Desktop unifies macOS floating picture-in-picture controls with a cross-platform Computer Use preview feed, human-takeover guidance hints, and color-tagged isolated browser containers. Meetings gain a 3-view workspace featuring editable transcript revisions, bilingual summary templates, and fused memos."
+          },
+          {
+            "icon": "cpu",
+            "module": "models",
+            "actionPath": "settings/models",
+            "title": "Android multi-engine on-device AI, standalone Unified Gateway & local visual tools",
+            "summary": "Android upgrades on-device AI with a multi-engine architecture, resumable bundle downloads, and a signed ARM64 inference Split APK, paired with a refreshed MoE model center, hardware health card, live HUD, tactile haptics, thermal and battery motion guards, and Everyday and Engineering dual-mode parity across the iOS and Android Mobile App. The local Unified Gateway adds zero-database standalone installs and seamless upgrades alongside local OCR, timestamped speech transcription, local image generation, and response continuation. Chat adds native zoomable offline-export infographics, while Media Annotation adds local mosaic redaction, box OCR, and video speech jump."
+          },
+          {
+            "icon": "plug",
+            "module": "computers",
+            "actionPath": "settings/tools/cli-tools",
+            "title": "CLI preview & approval workflows, Drop-Folder Inbox, Wiki rollback & Everyday Mode declutter",
+            "summary": "Agent and CLI tooling gains whoami capability introspection, offline-ready doctor diagnostics, structured recovery hints, output token budgets, unified --dry-run preview plans, atomic version-conflict guards, event-driven approval waiting, and live NDJSON event streaming. Living Drop-Folder Inbox rules and lossless Personal Wiki version rollback keep local notes and files safer to iterate on, while Everyday Mode receives a calm, focused declutter across chat, the command palette, Settings, Briefing, and Live Center."
+          }
+        ],
+        "fixes": [
+          "Chat & Everyday Polish: Decluttered Everyday Mode across chat, command palette, onboarding, Settings, Briefing, and Live Center; added a sticky question strip, Active Goal Bar, two-tier cancel steering, anti-misclick approval cooldowns, a model capability card with remembered effort, power saving mode, side-chat Markdown export, and Gallery 5-second undo and PNG copy",
+          "Temporary Chat & Composer: Polished Temporary Chat with stop, scroll-lock, copy, and clear guards while preserving retry history and dialog focus; upgraded layered slash menus, chained prefixes, and formula preservation when copying rendered tables",
+          "Desktop CUA & Browser: Unified macOS floating picture-in-picture controls and cross-platform live preview feeds that resume cleanly after screen unlock; added Mac keep-awake for local terminal agents, dedicated Linux openers for artifacts and Obsidian vaults, and steadier floating and recovery windows",
+          "Local Models & Daemon Memory: Added adaptive memory pacing and idle OS memory return to the local daemon for steadier long-running footprints; improved local model warmup, memory budgeting, worker cleanup, volume free-space reporting, and local document and voice processing boundaries",
+          "Mobile App & Pairing: Both Android and iOS Mobile Apps gain Everyday and Engineering modes, while Android improves haptics and battery use; stopping overlapping runs selects the intended run more reliably, alongside refined Paired Phone settings, hardened Pairing locks, QR fallback, network listeners, and mobile memory guards",
+          "Privacy & Isolation: Scoped Privacy Shield pending banners per room with structured decision receipts, surfaced read-only OS sandbox boundaries in guardrails and action receipts, and tightened token scoping, read-only sweep routes, and assistant import redaction",
+          "Channels & Terminal: Added scheduled tasks, permission and model pills, recap quick replies, and landed indicators to the built-in terminal; hardened IM channel command cursors, card updates, safe message chunking, webhook handling, and port-specific proxy exceptions",
+          "Localization & Accessibility: Localized remaining English labels across six surfaces, refreshed the user manual, and published the v0.14.0 Evolution Atlas film alongside the Horizon Story annual summary style; improved touch quick actions in Live Center, keyboard focus recovery, overflow containment, and initial web bundle weight"
+        ]
+      }
+    },
+    {
       "version": "0.14.0",
       "publishedAt": "2026-12-26",
       "zh": {

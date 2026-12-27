@@ -113,6 +113,7 @@ export type ServiceFeature =
   | "runtime_identity_diagnostics"
   | "runtime_health"
   | "runtime_commands"
+  | "sandbox_passport"
   | "host_memory_pressure_policy"
   | "compaction_token_details"
   | "dsh_runtime"
@@ -120,7 +121,9 @@ export type ServiceFeature =
   | "cli_tools"
   | "dsh_extensions"
   | "model_response_truncation"
-  | "system_telemetry_pinned_source";
+  | "system_telemetry_pinned_source"
+  | "runtime_catalog_diagnostic_codes"
+  | "runtime_diagnostics_pending";
 export type JsonValue =
   | null
   | boolean
@@ -305,6 +308,58 @@ export type CapabilityLocalAsrTranscribeExecute = LocalSkillCommandIdentity & {
   kind: "local_asr_transcribe";
   model_id?: LocalSpeechModelId;
   language?: LocalSpeechLanguage;
+  /**
+   * @maxItems 8
+   */
+  spoken_languages?:
+    | []
+    | [LocalSpokenLanguage]
+    | [LocalSpokenLanguage, LocalSpokenLanguage]
+    | [LocalSpokenLanguage, LocalSpokenLanguage, LocalSpokenLanguage]
+    | [
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+      ]
+    | [
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+      ]
+    | [
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+      ]
+    | [
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+      ]
+    | [
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+      ];
+  /**
+   * @maxItems 200
+   */
+  custom_vocabulary?: string[];
   use_gpu?: boolean;
   keep_loaded_seconds?: number;
   /**
@@ -313,6 +368,7 @@ export type CapabilityLocalAsrTranscribeExecute = LocalSkillCommandIdentity & {
   is_final?: boolean;
   audio_wav_base64: string;
 };
+export type LocalSpokenLanguage = string;
 /**
  * Ask the Computer to act on its localmodels tts library or runtime configuration.
  */
@@ -454,6 +510,9 @@ export type LocalAiControlAction =
   | "dsh_extensions_uninstall"
   | "dsh_extensions_probe"
   | "dsh_extensions_refresh_market"
+  | "cua_blocked_apps_get"
+  | "cua_blocked_apps_set"
+  | "cua_blocked_apps_list_running"
   | "local_benchmark_start"
   | "local_benchmark_status"
   | "local_benchmark_cancel"
@@ -996,6 +1055,7 @@ export type RuntimeDiagnostics =
  * @maxItems 100
  */
 export type ManagedServices = ManagedService[];
+export type SandboxPassportSymbol = string;
 /**
  * A host feature the Computer has. Every other v2 behavior is part of protocol 2 itself.
  */
@@ -2897,7 +2957,12 @@ export interface RuntimeDiagnostic {
       | "RUNTIME_NOT_INSTALLED"
       | "RUNTIME_AUTHENTICATION_REQUIRED"
       | "RUNTIME_INCOMPATIBLE"
-      | "RUNTIME_DIAGNOSTIC_FAILED";
+      | "RUNTIME_DIAGNOSTIC_FAILED"
+      | "RUNTIME_PROXY_UNREACHABLE"
+      | "RUNTIME_CATALOG_UPSTREAM_FAILED"
+      | "RUNTIME_CATALOG_TIMEOUT"
+      | "RUNTIME_CATALOG_EMPTY"
+      | "RUNTIME_CATALOG_STALE";
     message: string;
   };
   managed_services?: ManagedServices;
@@ -2964,6 +3029,7 @@ export interface RuntimeHealth {
   execution: RuntimeHealthObservation;
   files: RuntimeHealthObservation;
   permissions: RuntimeHealthObservation;
+  sandbox_passport?: SandboxPassport;
 }
 export interface RuntimeHealthObservation {
   state: "healthy" | "failed" | "unknown";
@@ -3017,6 +3083,199 @@ export interface RuntimeHealthObservation {
     | "retry_file_boundary_probe"
     | "verify_permission_isolation"
     | "refresh_runtime_diagnostics";
+}
+/**
+ * Read-only sandbox summary sent only after runner.welcome advertises both runtime_health and sandbox_passport.
+ */
+export interface SandboxPassport {
+  backend: "none" | "seatbelt" | "landlock" | "bubblewrap" | "windows-dacl-job";
+  /**
+   * Backend availability alone does not establish enforcement.
+   */
+  enforced: boolean;
+  read_only_sweep: boolean;
+  network_mode: "outbound_allowed" | "loopback_only" | "airgap_blocked";
+  /**
+   * @maxItems 16
+   */
+  writable_scope_labels:
+    | []
+    | [SandboxPassportSymbol]
+    | [SandboxPassportSymbol, SandboxPassportSymbol]
+    | [SandboxPassportSymbol, SandboxPassportSymbol, SandboxPassportSymbol]
+    | [
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+      ]
+    | [
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+      ]
+    | [
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+      ]
+    | [
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+      ]
+    | [
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+      ]
+    | [
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+      ]
+    | [
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+      ]
+    | [
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+      ]
+    | [
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+      ]
+    | [
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+      ]
+    | [
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+      ]
+    | [
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+      ]
+    | [
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+        SandboxPassportSymbol,
+      ];
+  /**
+   * @maxItems 32
+   */
+  denied_categories: SandboxPassportSymbol[];
+  /**
+   * Effective host policy allowlist. Inclusion does not imply an active operation lease.
+   *
+   * @maxItems 32
+   */
+  git_gateway_repos: string[];
+  degraded_reason?:
+    | "enforcement_unverified"
+    | "sandbox_unavailable"
+    | "nested_sandbox"
+    | "helper_missing"
+    | "unsupported_kernel"
+    | "unsupported_os";
 }
 export interface RuntimeCommand {
   name: string;
@@ -3123,6 +3382,10 @@ export interface RunnerRuntimeDiagnostics {
   sent_at: Timestamp;
   revision: PositiveInteger;
   runtime_diagnostics: RuntimeDiagnostics;
+  /**
+   * Sent only when runner.welcome service_features advertises runtime_diagnostics_pending.
+   */
+  runtime_diagnostics_pending?: boolean;
   /**
    * Whether this Windows Computer has a usable non-WSL Git Bash runtime for dual-shell Pi runs. Sent only when runner.welcome service_features advertises windows_git_bash.
    */

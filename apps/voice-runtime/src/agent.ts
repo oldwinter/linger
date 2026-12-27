@@ -28,6 +28,7 @@ import {
   voiceTrackFailureCode,
 } from "./livekit-worker.js";
 import { createAuthorizedMeetingCoachForwarder } from "./meeting-coach-forwarder.js";
+import { resolveSonioxLanguageHints } from "./voice-dispatch-metadata.js";
 import type { ASRRecovery } from "./recovering-asr.js";
 import { SileroSpeechActivityDetector } from "./voice-activity.js";
 
@@ -76,6 +77,8 @@ export default defineAgent({
         mode: dictation ? "chat_dictation" : "hardware_control",
         modelId: speech.modelId,
         language: speech.language,
+        spokenLanguages: speech.spokenLanguages,
+        customVocabulary: speech.customVocabulary,
         useGpu: speech.useGpu,
         keepLoadedSeconds: speech.keepLoadedSeconds,
         turnEndMs: config.localAsrTurnEndMs,
@@ -89,14 +92,15 @@ export default defineAgent({
     } else {
       if (!config.sonioxApiKey)
         throw new Error("Voice transcription requires SONIOX_API_KEY");
-      const languageHints =
-        speech?.language && speech.language !== "auto"
-          ? [speech.language]
-          : sonioxLanguageHints;
+      const languageHints = resolveSonioxLanguageHints(
+        speech,
+        sonioxLanguageHints,
+      );
       asr = new SonioxASRProvider({
         apiKey: config.sonioxApiKey,
         model: sonioxRealtimeModel,
         languageHints,
+        customVocabulary: speech?.customVocabulary,
         diarization,
         dictation,
         proxy: config.providerProxy,

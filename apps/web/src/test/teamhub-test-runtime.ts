@@ -24,7 +24,10 @@ import type {
   TeamHubVoiceTranscriptEventPage,
 } from "@/features/teamhub/teamhub-types";
 import type { VoiceEventTransport } from "@/features/teamhub/voice-event-transport";
-import { VoiceRequestScope } from "@/features/teamhub/voice-request-scope";
+import {
+  resolveVoiceDelayMs,
+  VoiceRequestScope,
+} from "@/features/teamhub/voice-request-scope";
 import { voicePollRetryDelay } from "@/features/rooms/voice-control/voice-poll-retry";
 
 import { installLocalVaultSeedRoutes } from "./local-vault-test-routes";
@@ -39,6 +42,7 @@ import {
   type TestTenantAgent,
 } from "./teamhub-seed";
 import { installActionHomeSeedRoutes } from "./teamhub-test-action-home";
+import { installMeetingWorkspaceSeedRoutes } from "./teamhub-test-meeting-workspace";
 import { installLocalAiTestSeedRoutes } from "./teamhub-test-companion-health";
 import { installAnotherMeCrewSeedRoutes } from "./teamhub-test-crew";
 import { teamHubErrorResponse, TeamHubTestServer } from "./teamhub-test-server";
@@ -71,6 +75,7 @@ export function createTestTeamHubRuntime(
   installUsageTelemetrySeedRoutes(server);
   installWikiProposalSeedRoutes(server);
   installActionHomeSeedRoutes(server);
+  installMeetingWorkspaceSeedRoutes(server);
   const client = createHttpTeamHubClient({
     fetchRequest: server.fetch,
     onAuthenticationRequired: () => undefined,
@@ -641,12 +646,18 @@ function createPollingVoiceEventTransport(
           (page) => {
             if (controller.signal.aborted) return;
             failures = 0;
-            timer = setTimeout(poll, page.items.length === 100 ? 0 : 500);
+            timer = setTimeout(
+              poll,
+              page.items.length === 100 ? 0 : resolveVoiceDelayMs(500),
+            );
           },
           () => {
             if (controller.signal.aborted) return;
             input.onMode("recovering");
-            timer = setTimeout(poll, voicePollRetryDelay(++failures));
+            timer = setTimeout(
+              poll,
+              resolveVoiceDelayMs(voicePollRetryDelay(++failures)),
+            );
           },
         );
       };
@@ -2226,6 +2237,41 @@ function installSeedRoutes(server: TeamHubTestServer, seed: TeamHubTestSeed) {
       "GET",
       "/v0/tenants/{tenantId}/local-computers/{computerId}/app-grants",
       () => ({ items: [] }),
+    )
+    .on(
+      "GET",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/cua-blocked-apps",
+      ({ params }) => ({
+        computer_id: params.computerId!,
+        online: true,
+        fail_closed: false,
+        system_entries: [],
+        entries: [],
+      }),
+    )
+    .on(
+      "PUT",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/cua-blocked-apps",
+      ({ body, params }) => ({
+        computer_id: params.computerId!,
+        online: true,
+        fail_closed: false,
+        system_entries: [],
+        entries: Array.isArray(
+          (body as { entries?: unknown[] } | null)?.entries,
+        )
+          ? (body as { entries: unknown[] }).entries
+          : [],
+      }),
+    )
+    .on(
+      "GET",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/cua-blocked-apps/running",
+      ({ params }) => ({
+        computer_id: params.computerId!,
+        platform: "darwin",
+        apps: [],
+      }),
     )
     .on(
       "GET",

@@ -1,4 +1,7 @@
-import { formatEmptyCatalogDiagnostic } from "@/features/local-computer/runtime-diagnostics-lingerx";
+import {
+  formatCatalogDiagnostic,
+  type StructuredCatalogDiagnosticCode,
+} from "@/features/local-computer/runtime-diagnostics-lingerx";
 import type {
   TeamHubLocalRuntimeType,
   TeamHubTenantAgentAvailabilitySnapshot,
@@ -20,6 +23,13 @@ export interface AvailabilityDiagnosticContext {
 }
 
 export type ResolvedAvailabilitySummary =
+  | {
+      readonly code: StructuredCatalogDiagnosticCode;
+      readonly kind: "catalog_diagnostic";
+      readonly rawDiagnostic: string | undefined;
+      readonly stale: boolean;
+      readonly text: string;
+    }
   | {
       readonly kind: "empty_model_catalog";
       readonly rawDiagnostic: string | undefined;
@@ -102,8 +112,11 @@ export function resolveAvailabilitySummary(
     reason === "online" ||
     reason === "reconnecting" ||
     reason === "status_unavailable";
-  if (!isHealthyOrTransient) {
-    const emptyCatalog = formatEmptyCatalogDiagnostic(
+  const isCatalogStale =
+    localRuntime?.status === "ready" &&
+    localRuntime.error_code === "RUNTIME_CATALOG_STALE";
+  if (!isHealthyOrTransient || isCatalogStale) {
+    const catalogDiagnostic = formatCatalogDiagnostic(
       {
         availabilityReason: availability.reason,
         errorCode: localRuntime?.error_code,
@@ -115,11 +128,20 @@ export function resolveAvailabilitySummary(
       },
       t,
     );
-    if (emptyCatalog) {
+    if (catalogDiagnostic) {
+      if (catalogDiagnostic.code) {
+        return {
+          code: catalogDiagnostic.code,
+          kind: "catalog_diagnostic",
+          rawDiagnostic: catalogDiagnostic.rawDiagnostic,
+          stale: catalogDiagnostic.stale,
+          text: catalogDiagnostic.message,
+        };
+      }
       return {
         kind: "empty_model_catalog",
-        rawDiagnostic: emptyCatalog.rawDiagnostic,
-        text: emptyCatalog.message,
+        rawDiagnostic: catalogDiagnostic.rawDiagnostic,
+        text: catalogDiagnostic.message,
       };
     }
   }

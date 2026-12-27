@@ -1,6 +1,12 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { createMemoryRouter, RouterProvider, useLocation } from "react-router";
 import { describe, expect, it, vi } from "vitest";
 
@@ -316,6 +322,190 @@ describe("WikiLivingActions", () => {
     expect(postedMessages[0]?.body.raw_message).toContain(
       "Work Item ID: workitem-wiki-99",
     );
+    await waitFor(() => {
+      expect(screen.getByTestId("current-location").textContent).toBe(
+        `/t/${TENANT}/rooms/${SPECIALIST_ROOM}/chat`,
+      );
+    });
+  });
+
+  it("blocks same-tick double-submit in WikiAskDialog and releases the ref lock after failure", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let resolveFirst!: (response: Response) => void;
+    let messageCalls = 0;
+
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/another-me", () => ({
+      agent_actor_id: "actor-anotherme",
+      room_id: ANOTHER_ME_ROOM,
+    }));
+    runtime.server.on("POST", "/v0/rooms/{roomId}/messages", ({ params }) => {
+      messageCalls += 1;
+      if (messageCalls === 1) {
+        return new Promise<Response>((resolve) => {
+          resolveFirst = resolve;
+        });
+      }
+      return Response.json(sentMessage(params.roomId!), { status: 201 });
+    });
+    vi.spyOn(runtime.client, "downloadLatestDocument").mockResolvedValue(
+      artifact("# LingerX\n\nLocal-first architecture."),
+    );
+
+    renderLivingActions(runtime);
+
+    fireEvent.click(
+      screen.getByRole("button", { name: translate(m.askAboutPage) }),
+    );
+    const textarea = await screen.findByLabelText(
+      translate(m.askQuestionLabel),
+    );
+    fireEvent.change(textarea, {
+      target: { value: "Verify single-flight submission." },
+    });
+
+    const submitButton = screen.getByRole("button", {
+      name: translate(m.askSendAndOpen),
+    });
+    act(() => {
+      submitButton.click();
+      submitButton.click();
+    });
+
+    await waitFor(() => expect(messageCalls).toBe(1));
+    expect(messageCalls).toBe(1);
+
+    await act(async () => {
+      resolveFirst(
+        Response.json(
+          { error: { code: "INTERNAL", message: "Temporary failure" } },
+          { status: 500 },
+        ),
+      );
+    });
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Temporary failure",
+    );
+
+    // Once settled on error, the ref lock is released and a retry succeeds.
+    fireEvent.click(
+      screen.getByRole("button", { name: translate(m.askSendAndOpen) }),
+    );
+    await waitFor(() => expect(messageCalls).toBe(2));
+    await waitFor(() => {
+      expect(screen.getByTestId("current-location").textContent).toBe(
+        `/t/${TENANT}/rooms/${ANOTHER_ME_ROOM}/chat`,
+      );
+    });
+  });
+
+  it("blocks same-tick double-submit in WikiDispatchDialog and releases the ref lock after failure", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let resolveFirstDirectRoom!: (response: Response) => void;
+    let directRoomCalls = 0;
+    let workItemCalls = 0;
+    let messageCalls = 0;
+
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/agents", () => ({
+      items: [specialistAgent()],
+      page: { has_more: false },
+    }));
+    runtime.server.on("POST", "/v0/tenants/{tenantId}/direct-rooms", () => {
+      directRoomCalls += 1;
+      if (directRoomCalls === 1) {
+        return new Promise<Response>((resolve) => {
+          resolveFirstDirectRoom = resolve;
+        });
+      }
+      return Response.json(
+        {
+          created_at: "2026-12-06T12:00:00Z",
+          id: SPECIALIST_ROOM,
+          kind: "direct",
+          name: "Architecture Evolver",
+          status: "active",
+          tenant_id: TENANT,
+          updated_at: "2026-12-06T12:00:00Z",
+        },
+        { status: 201 },
+      );
+    });
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/work-items",
+      ({ body }) => {
+        workItemCalls += 1;
+        return Response.json(
+          {
+            id: "workitem-wiki-retry",
+            kind: "issue",
+            title: (body as { title: string }).title,
+          },
+          { status: 201 },
+        );
+      },
+    );
+    runtime.server.on("POST", "/v0/rooms/{roomId}/messages", ({ params }) => {
+      messageCalls += 1;
+      return Response.json(sentMessage(params.roomId!), { status: 201 });
+    });
+    vi.spyOn(runtime.client, "downloadLatestDocument").mockResolvedValue(
+      artifact("# LingerX\n\nArchitecture summary."),
+    );
+
+    renderLivingActions(runtime);
+
+    fireEvent.click(
+      screen.getByRole("button", { name: translate(m.dispatchToAgent) }),
+    );
+    const input = await screen.findByLabelText(
+      translate(m.dispatchInstructionLabel),
+    );
+    fireEvent.change(input, {
+      target: { value: "Audit single-flight dispatch" },
+    });
+    fireEvent.click(
+      screen.getByRole("button", { name: /Work item \+ Direct chat/i }),
+    );
+
+    const submitButton = screen.getByRole("button", {
+      name: translate(m.dispatchSubmit),
+    });
+    act(() => {
+      submitButton.click();
+      submitButton.click();
+    });
+
+    await waitFor(() => expect(directRoomCalls).toBe(1));
+    expect(directRoomCalls).toBe(1);
+    expect(workItemCalls).toBe(0);
+    expect(messageCalls).toBe(0);
+
+    await act(async () => {
+      resolveFirstDirectRoom(
+        Response.json(
+          { error: { code: "INTERNAL", message: "Direct room failed" } },
+          { status: 500 },
+        ),
+      );
+    });
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Direct room failed",
+    );
+
+    // After failure settles, retry succeeds once without duplicating requests.
+    act(() => {
+      const retryButton = screen.getByRole("button", {
+        name: translate(m.dispatchSubmit),
+      });
+      retryButton.click();
+      retryButton.click();
+    });
+
+    await waitFor(() => expect(directRoomCalls).toBe(2));
+    await waitFor(() => expect(workItemCalls).toBe(1));
+    await waitFor(() => expect(messageCalls).toBe(1));
     await waitFor(() => {
       expect(screen.getByTestId("current-location").textContent).toBe(
         `/t/${TENANT}/rooms/${SPECIALIST_ROOM}/chat`,

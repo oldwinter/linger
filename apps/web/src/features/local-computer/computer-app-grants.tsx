@@ -1,6 +1,6 @@
 import { LaptopIcon } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
@@ -29,6 +29,7 @@ export function ComputerAppGrants({
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const revokePendingRef = useRef(false);
   const [revokingId, setRevokingId] = useState<string | null>(null);
   const grants = useQuery(
     computerAppGrantsQueryOptions(client, tenantId, computerId),
@@ -36,6 +37,13 @@ export function ComputerAppGrants({
   type AppGrantItem = NonNullable<typeof grants.data>["items"][number];
   const [pendingRevokeGrant, setPendingRevokeGrant] =
     useState<AppGrantItem | null>(null);
+
+  useEffect(() => {
+    return () => {
+      revokePendingRef.current = false;
+    };
+  }, []);
+
   const revokeMutation = useMutation({
     mutationFn: (grantId: string) =>
       revokeComputerAppGrant(client, tenantId, computerId, grantId),
@@ -46,6 +54,7 @@ export function ComputerAppGrants({
       setPendingRevokeGrant(null);
     },
     onSettled: async () => {
+      revokePendingRef.current = false;
       setRevokingId(null);
       await queryClient.invalidateQueries({
         queryKey: computerAppGrantsQueryKey(tenantId, computerId),
@@ -101,6 +110,9 @@ export function ComputerAppGrants({
                 data-voice-risk="confirm"
                 disabled={pending}
                 onClick={() => {
+                  if (revokePendingRef.current || revokeMutation.isPending) {
+                    return;
+                  }
                   revokeMutation.reset();
                   setPendingRevokeGrant(grant);
                 }}
@@ -143,11 +155,19 @@ export function ComputerAppGrants({
               : null
           }
           onCancel={() => {
+            if (revokePendingRef.current || revokeMutation.isPending) return;
             revokeMutation.reset();
             setPendingRevokeGrant(null);
           }}
           onConfirm={() => {
-            revokeMutation.mutate(pendingRevokeGrant.id);
+            if (revokePendingRef.current || revokeMutation.isPending) return;
+            revokePendingRef.current = true;
+            try {
+              revokeMutation.mutate(pendingRevokeGrant.id);
+            } catch (error) {
+              revokePendingRef.current = false;
+              throw error;
+            }
           }}
           pending={revokeMutation.isPending}
           returnFocusTo={() =>

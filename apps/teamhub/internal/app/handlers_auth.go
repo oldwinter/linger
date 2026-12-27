@@ -219,6 +219,10 @@ func decodeJSON(c *gin.Context, target any) error {
 	return decodeStrictJSON(http.MaxBytesReader(c.Writer, c.Request.Body, 1<<20), target, "request body must contain one JSON object")
 }
 
+func decodeJSONWithNumbers(c *gin.Context, target any) error {
+	return decodeStrictJSONWithNumbers(http.MaxBytesReader(c.Writer, c.Request.Body, 1<<20), target, "request body must contain one JSON object")
+}
+
 // hasDedicatedNULValidation reports request targets whose handlers perform
 // recursive NUL/UTF-8 validation to emit a domain-specific 400 error code
 // (such as INVALID_CARD for typed-card decision responses).
@@ -232,6 +236,14 @@ func hasDedicatedNULValidation(target any) bool {
 }
 
 func decodeStrictJSON(reader io.Reader, target any, multipleValueMessage string) error {
+	return decodeStrictJSONOptions(reader, target, multipleValueMessage, false)
+}
+
+func decodeStrictJSONWithNumbers(reader io.Reader, target any, multipleValueMessage string) error {
+	return decodeStrictJSONOptions(reader, target, multipleValueMessage, true)
+}
+
+func decodeStrictJSONOptions(reader io.Reader, target any, multipleValueMessage string, useNumber bool) error {
 	if reader == nil {
 		return io.EOF
 	}
@@ -241,6 +253,9 @@ func decodeStrictJSON(reader io.Reader, target any, multipleValueMessage string)
 	}
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
+	if useNumber {
+		decoder.UseNumber()
+	}
 	if err := decoder.Decode(target); err != nil {
 		if key := agentExecutionClaimFromDecodeError(err); key != "" {
 			return agentExecutionClaimError{Key: key}

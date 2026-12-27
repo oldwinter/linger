@@ -137,6 +137,12 @@ func (p *piProcess) answerDialog(frame []byte) {
 		}
 		return
 	}
+	if request.Method == "setStatus" && request.StatusKey == piOMLXRequestStatusKey {
+		if turn := p.boundTurn(); turn != nil {
+			turn.observeOMLXRequest(request.StatusText)
+		}
+		return
+	}
 	switch request.Method {
 	case "select", "confirm", "input", "editor":
 	default:
@@ -218,6 +224,11 @@ func (t *piTurn) review(payload string) piVerdict {
 	}
 	if json.Unmarshal([]byte(payload), &call) != nil || call.ToolName == "" {
 		return piVerdict{Message: "The tool call could not be read for permission review"}
+	}
+	if t.runCommunicationBridgeActive && isQualifiedRunCommunicationTool(call.ToolName) {
+		// The bridge performs the only permission review for its exact MCP
+		// names, preserving its denied latch and typed receipt.
+		return piVerdict{Allow: true}
 	}
 	if call.ToolName == "write" || call.ToolName == "edit" {
 		if t.reviewer.PolicyMode() != permission.PolicyModeReadOnlySweep &&

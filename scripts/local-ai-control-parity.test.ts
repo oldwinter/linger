@@ -66,18 +66,17 @@ describe("local_ai_control action registration parity (#1755)", () => {
       path.join(daemonDir, "local_ai_control_p2.go"),
       "utf8",
     );
-    const localAiControlAutoReviewGo = readFileSync(
-      path.join(daemonDir, "local_ai_control_autoreview_lingerx.go"),
-      "utf8",
-    );
 
     const constTable = new Map<string, string>();
-    for (const source of [
-      localAiControlGo,
-      localAiControlEnterpriseGo,
-      localAiControlP2Go,
-      localAiControlAutoReviewGo,
-    ]) {
+    for (const entry of readdirSync(daemonDir)) {
+      if (
+        !entry.startsWith("local_ai_control") ||
+        !entry.endsWith(".go") ||
+        entry.endsWith("_test.go")
+      ) {
+        continue;
+      }
+      const source = readFileSync(path.join(daemonDir, entry), "utf8");
       for (const match of source.matchAll(
         /\b(action[A-Za-z0-9_]+)\s*=\s*"([^"]+)"/g,
       )) {
@@ -122,6 +121,9 @@ describe("local_ai_control action registration parity (#1755)", () => {
       "update_org_policy",
       "org_policy_status",
       "flush_enterprise_audit",
+      "cua_blocked_apps_get",
+      "cua_blocked_apps_set",
+      "cua_blocked_apps_list_running",
     ]) {
       expect(daemonActions.has(required)).toBe(true);
     }

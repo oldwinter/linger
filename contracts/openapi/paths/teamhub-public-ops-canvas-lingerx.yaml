@@ -438,3 +438,438 @@ tenantOpsCanvasHandoffWireReject:
         $ref: "../components/common.yaml#/components/responses/Conflict"
       "503":
         $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+tenantOpsCanvasZones:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [OpsCanvas]
+    operationId: listOpsCanvasZones
+    summary: List Project Context Zones owned by the signed-in Human in this Tenant.
+    description: >-
+      Returns Project Context Zones owned by the authenticated Human inside the
+      Tenant. By default returns active (non-archived) zones; pass
+      includeArchived=true to include archived zones whose shared context slots
+      have been revoked.
+    parameters:
+      - name: includeArchived
+        in: query
+        required: false
+        schema:
+          type: boolean
+          default: false
+    responses:
+      "200":
+        description: Owner-scoped list of Project Context Zones.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/ops-canvas-lingerx.yaml#/components/schemas/OpsCanvasProjectZoneListResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+  post:
+    tags: [OpsCanvas]
+    operationId: createOpsCanvasZone
+    summary: Create a Project Context Zone with validated read-only shared Wiki references and members.
+    description: >-
+      Validates caller visibility of all memberRoomIds and memberAgentIds and
+      verifies same-tenant read/ownership authorization for every sharedWikiRefs
+      entry before persisting the zone locally and dynamically mounting its
+      read-only context slots onto initial members.
+    parameters:
+      - name: Idempotency-Key
+        in: header
+        required: false
+        description: Optional client-generated idempotency key equivalent to request body operationId.
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 128
+          pattern: "^[A-Za-z0-9][A-Za-z0-9._:-]*$"
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/ops-canvas-lingerx.yaml#/components/schemas/CreateOpsCanvasProjectZoneRequest"
+    responses:
+      "200":
+        description: Idempotent replay of an already created Project Context Zone.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/ops-canvas-lingerx.yaml#/components/schemas/OpsCanvasProjectZoneMutationResponse"
+      "201":
+        description: Newly created Project Context Zone.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/ops-canvas-lingerx.yaml#/components/schemas/OpsCanvasProjectZoneMutationResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+tenantOpsCanvasZone:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: zoneId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  patch:
+    tags: [OpsCanvas]
+    operationId: updateOpsCanvasZone
+    summary: Update an active Project Context Zone's metadata, shared Wiki references, or membership.
+    description: >-
+      Atomically updates title, color, sharedWikiRefs, memberRoomIds, or
+      memberAgentIds for an active non-archived zone owned by the caller. Any
+      removed member or removed reference loses its mounted context immediately
+      with zero residue.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/ops-canvas-lingerx.yaml#/components/schemas/UpdateOpsCanvasProjectZoneRequest"
+    responses:
+      "200":
+        description: Updated Project Context Zone.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/ops-canvas-lingerx.yaml#/components/schemas/OpsCanvasProjectZoneResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+  delete:
+    tags: [OpsCanvas]
+    operationId: deleteOpsCanvasZone
+    summary: Delete a Project Context Zone and immediately revoke all mounted context slots.
+    description: >-
+      Deletes the zone owned by the caller and immediately revokes all shared
+      Wiki context slots mounted from this zone while preserving underlying
+      rooms, conversations, agents, and memory records.
+    responses:
+      "200":
+        description: Deleted Project Context Zone confirmation and revocation counts.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/ops-canvas-lingerx.yaml#/components/schemas/DeleteOpsCanvasProjectZoneResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+tenantOpsCanvasZoneMembers:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: zoneId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [OpsCanvas]
+    operationId: addOpsCanvasZoneMember
+    summary: Drag a Room or Agent into a Project Context Zone and dynamically mount shared Wiki context.
+    description: >-
+      Verifies caller visibility of the target Room or Agent, adds it to an
+      active non-archived zone, and dynamically mounts the zone's read-only
+      sharedWikiRefs for subsequent context assembly.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/ops-canvas-lingerx.yaml#/components/schemas/OpsCanvasZoneMemberMutationRequest"
+    responses:
+      "200":
+        description: Updated Project Context Zone with mounted reference count.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/ops-canvas-lingerx.yaml#/components/schemas/OpsCanvasZoneMemberMutationResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+tenantOpsCanvasZoneMember:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: zoneId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: memberKind
+      in: path
+      required: true
+      schema:
+        $ref: "../components/ops-canvas-lingerx.yaml#/components/schemas/OpsCanvasZoneMemberKind"
+    - name: memberId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  delete:
+    tags: [OpsCanvas]
+    operationId: removeOpsCanvasZoneMember
+    summary: Drag a Room or Agent out of a Project Context Zone and immediately revoke shared context.
+    description: >-
+      Removes the Room or Agent from the zone and immediately unmounts all
+      context slots contributed by this zone with zero residue while preserving
+      context slots mounted from any other active zones.
+    responses:
+      "200":
+        description: Updated Project Context Zone with revoked reference count.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/ops-canvas-lingerx.yaml#/components/schemas/OpsCanvasZoneMemberMutationResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+tenantOpsCanvasZonePause:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: zoneId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [OpsCanvas]
+    operationId: pauseOpsCanvasZone
+    summary: Pause all pending handoff wires and scheduled routines inside a Project Context Zone.
+    description: >-
+      Marks the zone paused, cancels pending queued and awaiting_approval
+      handoff wire runs touching the zone with reasonCode zone_paused, halts
+      future handoff wire dispatches and scheduled routines inside the zone, and
+      leaves currently running executions untouched and truthfully counted.
+    responses:
+      "200":
+        description: Paused Project Context Zone state and honest pause counts.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/ops-canvas-lingerx.yaml#/components/schemas/OpsCanvasProjectZonePauseResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+tenantOpsCanvasZoneResume:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: zoneId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [OpsCanvas]
+    operationId: resumeOpsCanvasZone
+    summary: Resume handoff wires and scheduled routines inside a paused Project Context Zone.
+    description: >-
+      Clears paused state on an active non-archived zone so eligible handoff
+      wires and scheduled routines inside the zone can execute again.
+    responses:
+      "200":
+        description: Resumed Project Context Zone state and eligible counts.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/ops-canvas-lingerx.yaml#/components/schemas/OpsCanvasProjectZoneResumeResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+tenantOpsCanvasZoneArchive:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: zoneId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [OpsCanvas]
+    operationId: archiveOpsCanvasZone
+    summary: Archive a Project Context Zone, revoking shared context while preserving all underlying history.
+    description: >-
+      Sets archivedAt and clears active pause state (paused=false) so archived
+      zones never trap routines or handoff wires in an unresumable paused state,
+      immediately revokes 100% of mounted shared context slots and cancels
+      pending zone handoff runs, while preserving 100% of underlying rooms,
+      messages, agents, work items, and memory records without destructive
+      deletion.
+    responses:
+      "200":
+        description: Archived Project Context Zone confirmation and preservation counts.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/ops-canvas-lingerx.yaml#/components/schemas/OpsCanvasProjectZoneArchiveResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+tenantOpsCanvasMountedContext:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [OpsCanvas]
+    operationId: getOpsCanvasMountedContext
+    summary: Inspect live read-only Project Context Zone slots currently mounted on a visible Room or Agent.
+    description: >-
+      Dynamically resolves read-only shared Wiki context slots currently mounted
+      on the specified visible Room or Agent from active non-archived zones.
+      Returns an empty slots array and zero-byte renderedContextBlock once the
+      entity is removed from zones or its zones are archived or deleted.
+    parameters:
+      - name: kind
+        in: query
+        required: true
+        schema:
+          $ref: "../components/ops-canvas-lingerx.yaml#/components/schemas/OpsCanvasZoneMemberKind"
+      - name: id
+        in: query
+        required: true
+        schema:
+          $ref: "../components/common.yaml#/components/schemas/Id"
+    responses:
+      "200":
+        description: Live assembled read-only mounted context slots for the target entity.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/ops-canvas-lingerx.yaml#/components/schemas/OpsCanvasMountedContextResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+tenantOpsCanvasMobileOutline:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [OpsCanvas]
+    operationId: getOpsCanvasMobileOutline
+    summary: Read a lightweight, read-only, priority-ordered grouped Ops Canvas outline for mobile cards.
+    description: >-
+      Returns a strictly bounded, credential-and-path redacted mobile outline
+      ordered strictly as: (1) needsYouApprovals (red-light pending approvals
+      and blocked alerts first), (2) active Project Context Zones with member
+      and red-light counts, and (3) ungrouped active rooms, tasks, and agents.
+    responses:
+      "200":
+        description: Lightweight mobile-friendly grouped Ops Canvas outline payload.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/ops-canvas-lingerx.yaml#/components/schemas/OpsCanvasMobileOutlineResponse"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"

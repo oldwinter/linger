@@ -75,7 +75,7 @@ export const evolutionReleaseVideoMessages = defineMessages(
     fallbackSummaryExpand: "Show full summary",
     fallbackSummaryCollapse: "Show less",
 
-    // 13 Version Metadata Sets (Title / Visual Motif / Summary)
+    // 15 Version Metadata Sets (Title / Visual Motif / Summary)
     release_v0_1_0_title: "Birth of the Fork · Local Roots",
     release_v0_1_0_motif: "Embossed Dossier & Cross-Screen Seal",
     release_v0_1_0_summary:
@@ -142,6 +142,19 @@ export const evolutionReleaseVideoMessages = defineMessages(
     release_v0_13_0_motif: "The Yielding Halo: Shared-Desk Choreography",
     release_v0_13_0_summary:
       "Pairs local multimodal power with calm human control: custom models, Silero VAD, hardware-fit filters, inline quantization, redacted engine logs, and gateway timings; isolated DeepSeek Extensions with streaming bridge and read-only Look Around; 3-second human yield in Computer Use; WYSIWYG Markdown editing; local-first read aloud; and one-click continue.",
+
+    release_v0_14_0_title:
+      "Dual-Mode Hot-Switch, Pre-Load Model Guardrails, Image Gallery, Watch PiP & One-Line Install",
+    release_v0_14_0_motif: "The Fluted Shutter: Calm Surface, Deep Workbench",
+    release_v0_14_0_summary:
+      "371 commits unifying calm daily clarity with deep engineering power: zero-restart Everyday and Engineering dual-mode hot-switching, in-memory ephemeral chat, focus writing, single-block quotes, and a cross-conversation image gallery with annotate-and-follow-up; pre-load local model presets with oMLX memory and KV cache caps, honest >10s reading progress, and lightweight desktop Soul Growth that never alters hard rules; floating Watch PiP with automatic privacy frost on login and CAPTCHA pages, upgraded herdr-core streaming terminal with subagent drawer and shadow checkpoints, zero-credential Shared CLI tools, and one-line desktop installers.",
+
+    release_v0_15_0_title:
+      "2D-to-3D Ops Canvas, Android FlashMoE, Zero-DB Gateway, CLI Dry-Run & Everyday Calm",
+    release_v0_15_0_motif:
+      "The Elevation Wire: Live Handoffs, Edge Silicon, Everyday Calm",
+    release_v0_15_0_summary:
+      "241 commits connecting live multi-agent collaboration with edge autonomy and everyday clarity: Live Studio 2D Agent Ops Canvas with persistent handoff wires (cut pending wires while active downstream tasks continue), conflict radar, Project Context Zones, JSON Canvas 1.0 export, and 3D room suites; unified macOS Floating Watch PiP with hard privacy fuse, color-tagged isolated browser containers, and Anarlog 3-view meetings; Android multi-engine SPI v2 with signed ARM64/Hexagon Split APK, FlashMoE model center, live HUD, Everyday/Engineering mobile parity, zero-DB standalone Unified Gateway (/v1/ocr, ASR verbose_json, local images, Responses), local mosaic redaction, box OCR, and zoomable offline infographics; CLI whoami/doctor, unified --dry-run plans, atomic --expected-version guards, event-driven approval wait, local teamhub mcp serve (linger://), os.Root Drop-Folder Inbox, lossless Wiki rollback, and site-wide Everyday Mode declutter.",
   },
 );
 

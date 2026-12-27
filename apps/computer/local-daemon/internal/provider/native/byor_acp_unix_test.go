@@ -16,6 +16,7 @@ import (
 )
 
 func TestBYORACPStopKillsGrandchildProcessTree(t *testing.T) {
+	t.Parallel()
 	pidFile := filepath.Join(t.TempDir(), "grandchild.pid")
 	tempDir := filepath.Join(t.TempDir(), "byor-temp")
 	if err := os.MkdirAll(tempDir, 0o700); err != nil {

@@ -197,6 +197,15 @@ type Manager struct {
 	// checkpoints, emergency stop, and isolated profile session management.
 	openKitchen        *openKitchenHub
 	openKitchenSitesMu sync.Mutex
+	browserEnvMu       sync.Mutex
+	// browserEnvLockMu guards browserEnvLocks; per-env RWMutexes serialize
+	// environment deletion against concurrent launches, cookie imports, and
+	// visited-site writes. Lock order:
+	//   browserEnvLocks[id] -> mu / openKitchen.mu -> browserEnvMu -> openKitchenSitesMu
+	browserEnvLockMu    sync.Mutex
+	browserEnvLocks     map[string]*sync.RWMutex
+	deletingBrowserEnvs map[string]bool           // guarded by browserEnvMu
+	launchingBrowsers   map[*nativeBrowser]string // guarded by mu
 	// cuaPip unifies Watch PiP policy sync for macOS native FloatingPIP and
 	// hosts the cross-platform throttled CUA Watch PiP feed.
 	cuaPip *cuaPipController
@@ -216,6 +225,7 @@ type Manager struct {
 	// outboundBreaker enforces per-domain rate limits and 429/403 circuit
 	// breaking across browser calls (LingerX Track T07).
 	outboundBreaker OutboundBreaker
+	cuaBlockedApps  *permission.CuaBlockedAppsStore
 	// credentialVault holds the optional Local Fill-Not-Reveal Vault service.
 	credentialVault *vault.Service
 	// vaultInjectionInFlight counts active credential injections across this
@@ -234,6 +244,7 @@ func New(options Options) (*Manager, error) {
 		features = *options.UIFeatures
 	}
 	m := &Manager{options: options, uiFeatures: features, operations: map[*operation]bool{}, browsers: map[string]*nativeBrowser{}, chromeProfiles: map[string]chan struct{}{}, noEverydayChrome: runtime.GOOS == "linux", credentialVault: options.CredentialVault}
+	m.initCuaBlockedApps(options.StateDirectory)
 	m.cuaPip = newCuaPipController(m)
 	m.openKitchen = newOpenKitchenHub(m)
 	prefsStore := uiruntime.NewHumanTakeoverPrefsStore(filepath.Join(options.StateDirectory, "computer-tools", "cua-human-takeover-prefs.json"))
@@ -402,6 +413,7 @@ type operation struct {
 	preview       *workspacePreview
 	nativeBrowser *nativeBrowser
 	nativeProxy   *nativeCDPProxy
+	browserEnvID  string
 	cua           *cuaSession
 	// computerErr reports a missing desktop driver. Browser and file tools
 	// stay available without it.
@@ -568,10 +580,7 @@ func (m *Manager) Bind(ctx context.Context, spec provider.OperationSpec, identit
 		browserTools = append(browserTools, vaultBrowserTools()...)
 	}
 	computerCall, browserCall := op.computerCall, op.browserCall
-	var computerResolveTarget func(context.Context, string, json.RawMessage) *permission.Desktop
-	if runtime.GOOS == "darwin" && !m.localLinux() {
-		computerResolveTarget = op.guardTarget(op.resolveAppTarget)
-	}
+	computerResolveTarget := op.guardTarget(op.resolveCrossOSAppTarget)
 	type localToolBinding struct {
 		name          string
 		tools         []tool
@@ -1343,13 +1352,13 @@ func describeBrowserMode(tools []tool, userChrome, chromeRequired, connectable b
 	}
 	for index := range tools {
 		if tools[index].Name == "browser_navigate" || tools[index].Name == "browser_tabs" {
-			tools[index].Description += note
+			tools[index].Description += note + browserEnvToolNote
 		}
 		if tools[index].Name == "browser_navigate" {
 			tools[index].Description += siteSkillNote
 		}
 	}
-	return tools
+	return attachBrowserEnvToToolSchemas(tools)
 }
 
 // siteSkillNote leaves the choice of tools on a site to a Skill written for

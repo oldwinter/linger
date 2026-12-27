@@ -19,6 +19,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
 	"github.com/simplexai-labs/linger/secguard-go/netaddr"
 )
 
@@ -276,31 +277,48 @@ const (
 	protoAnthropic       apiProtocol = "anthropic"
 )
 
-func writeProtocolError(w http.ResponseWriter, proto apiProtocol, status int, errType, code, msg string) {
-	w.Header().Set("Content-Type", "application/json")
-	if status == http.StatusTooManyRequests || status == http.StatusServiceUnavailable {
-		w.Header().Set("Retry-After", "2")
+// marshalJSONResponse encodes v to a newline-terminated JSON byte slice before
+// HTTP headers are committed so encoding failures (such as non-finite floats)
+// never leave clients with a truncated or empty 200 OK response.
+func marshalJSONResponse(v any) ([]byte, error) {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return nil, err
 	}
-	w.WriteHeader(status)
+	return append(raw, '\n'), nil
+}
+
+func writeProtocolError(w http.ResponseWriter, proto apiProtocol, status int, errType, code, msg string) {
+	var payload any
 	if proto == protoAnthropic {
 		anthType := mapAnthropicErrorType(status, errType)
-		_ = json.NewEncoder(w).Encode(map[string]any{
+		payload = map[string]any{
 			"type": "error",
 			"error": map[string]any{
 				"type":    anthType,
 				"message": msg,
 			},
-		})
-		return
+		}
+	} else {
+		errObj := map[string]any{
+			"message": msg,
+			"type":    errType,
+		}
+		if code != "" {
+			errObj["code"] = code
+		}
+		payload = map[string]any{"error": errObj}
 	}
-	errObj := map[string]any{
-		"message": msg,
-		"type":    errType,
+	raw, err := marshalJSONResponse(payload)
+	if err != nil {
+		raw = []byte(`{"error":{"type":"api_error","code":"encode_failed","message":"Failed to encode error response."}}` + "\n")
 	}
-	if code != "" {
-		errObj["code"] = code
+	w.Header().Set("Content-Type", "application/json")
+	if status == http.StatusTooManyRequests || status == http.StatusServiceUnavailable {
+		w.Header().Set("Retry-After", "2")
 	}
-	_ = json.NewEncoder(w).Encode(map[string]any{"error": errObj})
+	w.WriteHeader(status)
+	_, _ = w.Write(raw)
 }
 
 // writeSSEErrorEvent writes a protocol-appropriate SSE error frame after HTTP
@@ -1338,6 +1356,34 @@ func forwardUpstreamJSONRequestWithTimeout(
 		timer.Stop()
 	}
 	return resp, timedOut.Load(), doErr
+}
+
+// armOMLXStreamAbort registers a cancellation callback on upCtx when the
+// upstream response belongs to a local oMLX server and returned
+// X-oMLX-Request-ID. On normal completion, callers invoke the returned stop
+// function before canceling upCtx so no abort request or goroutine is spawned.
+func armOMLXStreamAbort(
+	upCtx context.Context,
+	client *http.Client,
+	model ModelInfo,
+	resp *http.Response,
+) func() {
+	if resp == nil || upCtx == nil {
+		return func() {}
+	}
+	if !strings.EqualFold(strings.TrimSpace(model.Engine), localmodels.EngineOMLX) {
+		return func() {}
+	}
+	reqID := strings.TrimSpace(resp.Header.Get(localmodels.OMLXRequestIDHeader))
+	if reqID == "" {
+		return func() {}
+	}
+	stop := context.AfterFunc(upCtx, func() {
+		_ = localmodels.AbortOMLXRequest(upCtx, client, model.BaseURL, model.APIKey, model.ServedModel, reqID)
+	})
+	return func() {
+		stop()
+	}
 }
 
 func readUpstreamErrorMessage(statusCode int, body io.Reader) (string, error) {

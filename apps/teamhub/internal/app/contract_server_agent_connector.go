@@ -49,6 +49,16 @@ func (a *App) resolveConnectorAccount(c *gin.Context) {
 	if !ok {
 		return
 	}
+	if a.agentAuth != nil {
+		auth, err := a.agentAuth.Authorize(c.Request.Context(), token, "list_connected_apps")
+		if a.writeAgentAuthError(c, "resolve connector account", err) {
+			return
+		}
+		if auth.IsReadOnlySweep() {
+			a.writeReadOnlySweepForbidden(c)
+			return
+		}
+	}
 	var input struct {
 		AppKey  string  `json:"app_key"`
 		Account *string `json:"account,omitempty"`
@@ -300,8 +310,12 @@ func (a *App) prepareConnectorMailBody(c *gin.Context) {
 	if !ok {
 		return
 	}
-	_, err := a.agentAuth.Authorize(c.Request.Context(), token, "list_connected_apps")
+	auth, err := a.agentAuth.Authorize(c.Request.Context(), token, "list_connected_apps")
 	if a.writeAgentAuthError(c, "prepare mail body", err) {
+		return
+	}
+	if auth.IsReadOnlySweep() {
+		a.writeReadOnlySweepForbidden(c)
 		return
 	}
 	var input struct {
@@ -356,8 +370,12 @@ func (a *App) prepareConnectorNotionBody(c *gin.Context) {
 	if !ok {
 		return
 	}
-	_, err := a.agentAuth.Authorize(c.Request.Context(), token, "list_connected_apps")
+	auth, err := a.agentAuth.Authorize(c.Request.Context(), token, "list_connected_apps")
 	if a.writeAgentAuthError(c, "prepare Notion body", err) {
+		return
+	}
+	if auth.IsReadOnlySweep() {
+		a.writeReadOnlySweepForbidden(c)
 		return
 	}
 	var input struct {

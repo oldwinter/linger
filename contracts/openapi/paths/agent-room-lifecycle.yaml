@@ -48,11 +48,11 @@ update:
             $ref: "../components/agent-room-lifecycle.yaml#/components/schemas/AgentRoomUpdateRequest"
     responses:
       "200":
-        description: Updated Room detail projection.
+        description: Updated Room detail projection or canonical dry-run plan when dry_run is true.
         content:
           application/json:
             schema:
-              $ref: "../components/agent-room-lifecycle.yaml#/components/schemas/AgentRoomDetail"
+              $ref: "../components/agent-room-lifecycle.yaml#/components/schemas/AgentRoomUpdateResponse"
       "400":
         $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
       "401":
@@ -84,11 +84,11 @@ archive:
             $ref: "../components/agent-room-lifecycle.yaml#/components/schemas/AgentRoomArchiveRequest"
     responses:
       "200":
-        description: Room detail with updated archive status.
+        description: Room detail with updated archive status or canonical dry-run plan when dry_run is true.
         content:
           application/json:
             schema:
-              $ref: "../components/agent-room-lifecycle.yaml#/components/schemas/AgentRoomDetail"
+              $ref: "../components/agent-room-lifecycle.yaml#/components/schemas/AgentRoomArchiveResponse"
       "400":
         $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
       "401":
@@ -120,11 +120,11 @@ delete:
             $ref: "../components/agent-room-lifecycle.yaml#/components/schemas/AgentRoomDeleteRequest"
     responses:
       "200":
-        description: Sponsor confirmation card created or reused; CLI exits with code 6.
+        description: Sponsor confirmation card created or reused (CLI exits with code 6), or canonical dry-run plan when dry_run is true.
         content:
           application/json:
             schema:
-              $ref: "../components/agent-cli-confirmation.yaml#/components/schemas/AgentCliPendingConfirmationResponse"
+              $ref: "../components/agent-room-lifecycle.yaml#/components/schemas/AgentRoomDeleteResponse"
       "400":
         $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
       "401":

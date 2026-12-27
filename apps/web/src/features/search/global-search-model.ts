@@ -51,6 +51,7 @@ import { helperUiMsg } from "@/features/helpers/ui.messages";
 import { crewEntryMessages } from "@/features/crew/crew-entry.messages";
 import { onboardingLxEntryMessages } from "../onboarding-lx/onboarding-lx-entry.messages";
 import { interfaceLayoutMessages } from "@/features/rooms/interface-mode/interface-layout.messages";
+import { EVERYDAY_SETTINGS_PRIMARY_SEGMENTS } from "@/features/rooms/interface-mode/layout-policy";
 import { modeMessages } from "@/features/rooms/interface-mode/mode.messages";
 import { searchMessages as m } from "./global-search.messages";
 import type {
@@ -179,22 +180,41 @@ export type SearchResult =
   | { id: string; kind: "query"; text: string }
   | { id: string; kind: "scope"; tab: GroupTab };
 
-const SIMPLE_MODE_HIDDEN_PLACE_IDS: ReadonlySet<string> = new Set([
-  "connectors",
-  "mcp",
-  "services",
-  "skills",
-  "tools",
+const EVERYDAY_SETTINGS_PLACE_IDS: ReadonlySet<string> = new Set([
+  "settings",
+  ...EVERYDAY_SETTINGS_PRIMARY_SEGMENTS,
+  ...EVERYDAY_SETTINGS_PRIMARY_SEGMENTS.map((segment) => `settings-${segment}`),
+]);
+
+const EVERYDAY_PRODUCT_PLACE_IDS: ReadonlySet<string> = new Set([
+  "messages",
+  "library",
+  "routines",
+  "meetings",
+  "wiki",
+  "daily-review",
+  "catch-up",
+  "studio",
+  "briefing",
+  "dashboard",
+  "moments",
 ]);
 
 /**
- * Expert-only extension places stay hidden in Simple Mode global search so
- * collapsed Simple Mode never exposes developer-oriented surfaces.
+ * Canonical Everyday Mode place allowlist aligned with
+ * `EVERYDAY_SETTINGS_PRIMARY_SEGMENTS` and Everyday navigation surfaces so
+ * Everyday global search and `/jump` never leak Engineering-only settings or
+ * developer tools (e.g. Background Models, Privacy Airlock, Labs, Computers,
+ * Local Mirror, Unified Gateway, MCP, Skills, Connectors, Tools).
  */
 export function isSearchPlaceVisibleInSimpleMode(placeId: string): boolean {
-  if (SIMPLE_MODE_HIDDEN_PLACE_IDS.has(placeId)) return false;
-  if (placeId.startsWith("tools-")) return false;
-  return true;
+  if (placeId.startsWith("room-") || placeId.startsWith("meeting-")) {
+    return true;
+  }
+  return (
+    EVERYDAY_SETTINGS_PLACE_IDS.has(placeId) ||
+    EVERYDAY_PRODUCT_PLACE_IDS.has(placeId)
+  );
 }
 
 /** Navigable product pages, Settings sections, and already-loaded meetings. */
@@ -794,6 +814,7 @@ export function buildSearchCommands(
       }
     }
   }
+  const isEveryday = Boolean(interfaceMode?.simple);
   return [
     ...interfaceCommands,
     temporaryChatCommand(encodedTenant, t),
@@ -831,23 +852,27 @@ export function buildSearchCommands(
       ],
       title: t(m.actionNewRoom),
     },
-    {
-      detail: t(m.actionNewWorkItemDetail),
-      id: "new-work-item",
-      keywords: [
-        "new",
-        "create",
-        "issue",
-        "task",
-        "work item",
-        "todo",
-        "\u65b0\u5efa\u5de5\u4f5c\u9879",
-        "\u65b0\u5efa\u4efb\u52a1",
-        "\u5f85\u529e",
-      ],
-      path: `/t/${encodedTenant}/dashboard?new=1`,
-      title: t(m.actionNewWorkItem),
-    },
+    ...(isEveryday
+      ? []
+      : [
+          {
+            detail: t(m.actionNewWorkItemDetail),
+            id: "new-work-item",
+            keywords: [
+              "new",
+              "create",
+              "issue",
+              "task",
+              "work item",
+              "todo",
+              "\u65b0\u5efa\u5de5\u4f5c\u9879",
+              "\u65b0\u5efa\u4efb\u52a1",
+              "\u5f85\u529e",
+            ],
+            path: `/t/${encodedTenant}/dashboard?new=1`,
+            title: t(m.actionNewWorkItem),
+          },
+        ]),
     {
       detail: t(m.actionNewDocumentDetail),
       id: "new-document",
@@ -864,34 +889,38 @@ export function buildSearchCommands(
       path: `/t/${encodedTenant}/library`,
       title: t(m.actionNewDocument),
     },
-    {
-      detail: t(m.actionCaptureSparkDetail),
-      id: "capture-spark",
-      keywords: [
-        "spark",
-        "idea",
-        "capture",
-        "jot",
-        "\u901f\u8bb0",
-        "\u70b9\u5b50",
-        "\u7075\u611f",
-      ],
-      path: `/t/${encodedTenant}/ideas`,
-      title: t(m.actionCaptureSpark),
-    },
-    {
-      detail: t(m.actionNewGoalDetail),
-      id: "new-goal",
-      keywords: [
-        "goal",
-        "brief",
-        "objective",
-        "\u521b\u5efa\u76ee\u6807",
-        "\u65b0\u5efa\u76ee\u6807",
-      ],
-      path: `/t/${encodedTenant}/goals`,
-      title: t(m.actionNewGoal),
-    },
+    ...(isEveryday
+      ? []
+      : [
+          {
+            detail: t(m.actionCaptureSparkDetail),
+            id: "capture-spark",
+            keywords: [
+              "spark",
+              "idea",
+              "capture",
+              "jot",
+              "\u901f\u8bb0",
+              "\u70b9\u5b50",
+              "\u7075\u611f",
+            ],
+            path: `/t/${encodedTenant}/ideas`,
+            title: t(m.actionCaptureSpark),
+          },
+          {
+            detail: t(m.actionNewGoalDetail),
+            id: "new-goal",
+            keywords: [
+              "goal",
+              "brief",
+              "objective",
+              "\u521b\u5efa\u76ee\u6807",
+              "\u65b0\u5efa\u76ee\u6807",
+            ],
+            path: `/t/${encodedTenant}/goals`,
+            title: t(m.actionNewGoal),
+          },
+        ]),
     {
       action: "open-action-center",
       detail: t(m.actionOpenActionCenterDetail),
@@ -1042,25 +1071,29 @@ export function buildSearchCommands(
           },
         ]
       : []),
-    {
-      detail: `${t(settingsMessages.title)} · ${t(settingsMessages.modules)}`,
-      id: "core-modules",
-      keywords: [
-        "modules",
-        "core modules",
-        "plugins",
-        "features",
-        "capabilities",
-        "disable",
-        "enable",
-        "\u6a21\u5757",
-        "\u6838\u5fc3\u6a21\u5757",
-        "\u80fd\u529b\u6a21\u5757",
-        "\u63d2\u4ef6",
-      ],
-      path: `/t/${encodedTenant}/settings/modules`,
-      title: t(settingsMessages.modules),
-    },
+    ...(isEveryday
+      ? []
+      : [
+          {
+            detail: `${t(settingsMessages.title)} · ${t(settingsMessages.modules)}`,
+            id: "core-modules",
+            keywords: [
+              "modules",
+              "core modules",
+              "plugins",
+              "features",
+              "capabilities",
+              "disable",
+              "enable",
+              "\u6a21\u5757",
+              "\u6838\u5fc3\u6a21\u5757",
+              "\u80fd\u529b\u6a21\u5757",
+              "\u63d2\u4ef6",
+            ],
+            path: `/t/${encodedTenant}/settings/modules`,
+            title: t(settingsMessages.modules),
+          },
+        ]),
   ];
 }
 
@@ -1075,24 +1108,44 @@ export function buildStartViewQuickCommands(
 } {
   const encodedTenant = encodeURIComponent(tenantId);
   const interfaceMode = options?.interfaceMode;
+  if (interfaceMode?.simple) {
+    // Everyday Mode keeps the empty start view calm (<= 8 total options
+    // including the 4 scope cards: 2 quick-nav chips + 2 quick actions).
+    return {
+      actions: [
+        temporaryChatCommand(encodedTenant, t),
+        {
+          action: "cycle-theme",
+          detail: t(m.actionToggleAppearanceDetail),
+          id: "cycle-theme",
+          title: t(m.actionToggleAppearance),
+        },
+      ],
+      navigation: [
+        {
+          detail: t(jumpMessages.placeLibraryDetail),
+          id: "library",
+          path: `/t/${encodedTenant}/library`,
+          title: t(m.quickNavLibrary),
+        },
+        {
+          detail: t(jumpMessages.placeSettingsTitle),
+          id: "models",
+          path: `/t/${encodedTenant}/settings/models`,
+          title: t(m.quickNavSettingsModels),
+        },
+      ],
+    };
+  }
   const modeQuickActions: SearchCommand[] = interfaceMode
-    ? interfaceMode.simple
-      ? [
-          {
-            action: "interface-mode-expert",
-            detail: t(interfaceLayoutMessages.sectionTitle),
-            id: "interface-mode-expert",
-            title: t(interfaceLayoutMessages.switchToEngineeringFull),
-          },
-        ]
-      : [
-          {
-            action: "interface-mode-simple",
-            detail: t(interfaceLayoutMessages.sectionTitle),
-            id: "interface-mode-simple",
-            title: t(interfaceLayoutMessages.switchToEverydayFull),
-          },
-        ]
+    ? [
+        {
+          action: "interface-mode-simple",
+          detail: t(interfaceLayoutMessages.sectionTitle),
+          id: "interface-mode-simple",
+          title: t(interfaceLayoutMessages.switchToEverydayFull),
+        },
+      ]
     : [];
   return {
     actions: [

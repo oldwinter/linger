@@ -11,6 +11,7 @@ import (
 // while the aggregate snapshot is unavailable, so persistent 503 counts
 // advance and recovery schedules instead of exiting early every tick.
 func TestR3RealSweeper(t *testing.T) {
+	t.Parallel()
 	backend := startFakeManagedOMLXBackend(t)
 	clock := newTestClock(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC))
 	timers := newFakeCrashTimerFactory()
@@ -50,6 +51,7 @@ func TestR3RealSweeper(t *testing.T) {
 // P1-7: a deliberate Stop during the readiness barrier aborts the wait
 // without marking the exit unexpected and without spawning a new child.
 func TestR3DeliberateDuringBarrier(t *testing.T) {
+	t.Parallel()
 	backend := startFakeManagedOMLXBackend(t)
 	snap, _, err := backend.Snapshot(context.Background(), time.Now())
 	if err != nil || len(snap.Models) != 1 {

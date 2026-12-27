@@ -171,6 +171,80 @@ func (s *Service) ControlHTTPHandler() http.Handler {
 				"status": s.Status(r.Context()),
 			})
 
+		case "/v1/unified-gateway/catalog":
+			if r.Method != http.MethodGet {
+				writeControlError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Method not allowed")
+				return
+			}
+			refresh := r.URL.Query().Get("refresh") == "1" || strings.EqualFold(r.URL.Query().Get("refresh"), "true")
+			writeControlOK(w, s.Catalog(r.Context(), refresh))
+
+		case "/v1/unified-gateway/models/download":
+			if r.Method != http.MethodPost {
+				writeControlError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Method not allowed")
+				return
+			}
+			var payload struct {
+				ModelID string `json:"model_id"`
+			}
+			if err := decodeStrictControlJSON(r, &payload); err != nil || strings.TrimSpace(payload.ModelID) == "" {
+				writeControlError(w, http.StatusBadRequest, ErrCodeInvalidConfig, "Field 'model_id' is required")
+				return
+			}
+			if err := s.DownloadModel(r.Context(), payload.ModelID); err != nil {
+				writeControlGatewayErr(w, err, s.Status(r.Context()))
+				return
+			}
+			writeControlOK(w, map[string]any{
+				"catalog": s.Catalog(r.Context(), false),
+				"models":  s.Models(r.Context()),
+				"status":  s.Status(r.Context()),
+			})
+
+		case "/v1/unified-gateway/models/cancel-download":
+			if r.Method != http.MethodPost {
+				writeControlError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Method not allowed")
+				return
+			}
+			var payload struct {
+				ModelID string `json:"model_id"`
+			}
+			if err := decodeStrictControlJSON(r, &payload); err != nil || strings.TrimSpace(payload.ModelID) == "" {
+				writeControlError(w, http.StatusBadRequest, ErrCodeInvalidConfig, "Field 'model_id' is required")
+				return
+			}
+			if err := s.CancelModelDownload(r.Context(), payload.ModelID); err != nil {
+				writeControlGatewayErr(w, err, s.Status(r.Context()))
+				return
+			}
+			writeControlOK(w, map[string]any{
+				"catalog": s.Catalog(r.Context(), false),
+				"models":  s.Models(r.Context()),
+				"status":  s.Status(r.Context()),
+			})
+
+		case "/v1/unified-gateway/models/remove":
+			if r.Method != http.MethodPost {
+				writeControlError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Method not allowed")
+				return
+			}
+			var payload struct {
+				ModelID string `json:"model_id"`
+			}
+			if err := decodeStrictControlJSON(r, &payload); err != nil || strings.TrimSpace(payload.ModelID) == "" {
+				writeControlError(w, http.StatusBadRequest, ErrCodeInvalidConfig, "Field 'model_id' is required")
+				return
+			}
+			if err := s.RemoveModel(r.Context(), payload.ModelID); err != nil {
+				writeControlGatewayErr(w, err, s.Status(r.Context()))
+				return
+			}
+			writeControlOK(w, map[string]any{
+				"catalog": s.Catalog(r.Context(), false),
+				"models":  s.Models(r.Context()),
+				"status":  s.Status(r.Context()),
+			})
+
 		case "/v1/unified-gateway/network-activity":
 			if r.Method != http.MethodGet {
 				writeControlError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Method not allowed")
@@ -221,19 +295,22 @@ func (s *Service) ControlHTTPHandler() http.Handler {
 }
 
 func writeControlOK(w http.ResponseWriter, data any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	encoded, err := marshalJSONResponse(map[string]any{
 		"version": 1,
 		"ok":      true,
 		"data":    data,
 	})
+	if err != nil {
+		writeControlError(w, http.StatusInternalServerError, "encode_failed", "Failed to encode control response")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(encoded)
 }
 
 func writeControlError(w http.ResponseWriter, status int, code, message string) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	encoded, err := marshalJSONResponse(map[string]any{
 		"version": 1,
 		"ok":      false,
 		"error": map[string]any{
@@ -241,6 +318,12 @@ func writeControlError(w http.ResponseWriter, status int, code, message string) 
 			"message": message,
 		},
 	})
+	if err != nil {
+		encoded = []byte(`{"version":1,"ok":false,"error":{"code":"encode_failed","message":"Failed to encode control error"}}` + "\n")
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_, _ = w.Write(encoded)
 }
 
 func writeControlGatewayErr(w http.ResponseWriter, err error, snap StatusSnapshot) {
@@ -259,9 +342,7 @@ func writeControlGatewayErr(w http.ResponseWriter, err error, snap StatusSnapsho
 			msg = gErr.Message
 		}
 	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	encoded, encErr := marshalJSONResponse(map[string]any{
 		"version": 1,
 		"ok":      false,
 		"data":    snap,
@@ -270,4 +351,11 @@ func writeControlGatewayErr(w http.ResponseWriter, err error, snap StatusSnapsho
 			"message": msg,
 		},
 	})
+	if encErr != nil {
+		writeControlError(w, status, code, msg)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_, _ = w.Write(encoded)
 }

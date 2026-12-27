@@ -445,6 +445,72 @@ func (w *windowShareWatcher) stopApp(bundleID string, pid int) {
 	}
 }
 
+func (w *windowShareWatcher) stopMatchingIdentity(match func(pid int, bundleID, appName string, windowID uint32) bool) bool {
+	if w == nil || match == nil {
+		return false
+	}
+	var unpauseCB func(bool)
+	var boundsCB func(NativeCuaPipBounds)
+	matched := false
+	w.mu.Lock()
+	if !w.closed && len(w.watched) > 0 {
+		removedWindows := map[uint32]bool{}
+		emptiedTasks := make([]string, 0)
+		for tid, windows := range w.watchedByTask {
+			taskMatched := false
+			for id, entry := range windows {
+				if match(entry.pid, entry.bundleID, entry.appName, entry.windowID) {
+					delete(windows, id)
+					removedWindows[id] = true
+					taskMatched = true
+					matched = true
+				}
+			}
+			if taskMatched && len(windows) == 0 {
+				delete(w.watchedByTask, tid)
+				delete(w.lastTaskWindow, tid)
+				if tid != "" {
+					emptiedTasks = append(emptiedTasks, tid)
+				}
+			}
+		}
+		if matched {
+			w.rebuildWatchedLocked()
+			if w.stdin != nil {
+				slices.Sort(emptiedTasks)
+				for _, tid := range emptiedTasks {
+					w.sendLocked(map[string]any{"stop_task": tid})
+				}
+				unshared := make([]uint32, 0, len(removedWindows))
+				for id := range removedWindows {
+					if _, stillWatched := w.watched[id]; !stillWatched {
+						unshared = append(unshared, id)
+					}
+				}
+				slices.Sort(unshared)
+				for _, id := range unshared {
+					w.sendLocked(map[string]any{"stop": id})
+				}
+			}
+			if len(w.watched) == 0 {
+				if w.nativeBounds.Visible {
+					w.nativeBounds = NativeCuaPipBounds{}
+					boundsCB = w.onBoundsChanged
+				}
+				unpauseCB = w.onPauseToggled
+			}
+		}
+	}
+	w.mu.Unlock()
+	if boundsCB != nil {
+		boundsCB(NativeCuaPipBounds{})
+	}
+	if unpauseCB != nil {
+		unpauseCB(false)
+	}
+	return matched
+}
+
 func (w *windowShareWatcher) stopAll() {
 	if w == nil {
 		return

@@ -27,18 +27,19 @@ func antigravityResidentKey(profile Profile) string {
 // antigravityShape is what a running `agy acp` process has baked in. Only a
 // process with a non-nil shape can park.
 type antigravityShape struct {
-	execPath    string
-	cwd         string
-	env         string
-	auth        string
-	fileWrapper bool
-	skills      string
-	agentID     string
-	hookDir     string
-	runtimeHome string
-	sandbox     string
-	mcp         string
-	mcpEligible bool
+	execPath          string
+	cwd               string
+	env               string
+	auth              string
+	fileWrapper       bool
+	keychainProjected bool
+	skills            string
+	agentID           string
+	hookDir           string
+	runtimeHome       string
+	sandbox           string
+	mcp               string
+	mcpEligible       bool
 }
 
 func cleanAntigravityRuntimeHome(home string) string {
@@ -56,7 +57,7 @@ func antigravityShapeEnv(env []string) []string {
 	for _, entry := range env {
 		name, _, _ := strings.Cut(entry, "=")
 		switch strings.ToUpper(name) {
-		case "TMPDIR", "TMP", "TEMP", "GOTMPDIR":
+		case "TMPDIR", "TMP", "TEMP", "GOTMPDIR", "TMPPREFIX":
 			continue
 		}
 		if process.IsLineageEnvKey(name) {
@@ -68,19 +69,22 @@ func antigravityShapeEnv(env []string) []string {
 }
 
 func antigravityShapeFor(program string, profile Profile, spec RunSpec, hookDir, mcpShape string, mcpEligible bool) *antigravityShape {
+	cleanHome := cleanAntigravityRuntimeHome(spec.RuntimeHome)
+	useHostKeychain := !profile.AntigravityFileWrapper && (profile.AntigravityUseHostKeychain == nil || *profile.AntigravityUseHostKeychain)
 	return &antigravityShape{
-		execPath:    program,
-		cwd:         spec.Dir,
-		env:         strings.Join(antigravityShapeEnv(childEnvironment(profile.Env)), "\x00"),
-		auth:        localworkspace.AntigravityAuthFingerprint(profile.Env),
-		fileWrapper: profile.AntigravityFileWrapper,
-		skills:      profile.ResidentSkillDigest,
-		agentID:     profile.AgentID,
-		hookDir:     hookDir,
-		runtimeHome: cleanAntigravityRuntimeHome(spec.RuntimeHome),
-		sandbox:     residentSandboxFingerprint(profile),
-		mcp:         mcpShape,
-		mcpEligible: mcpEligible,
+		execPath:          program,
+		cwd:               spec.Dir,
+		env:               strings.Join(antigravityShapeEnv(childEnvironment(profile.Env)), "\x00"),
+		auth:              localworkspace.AntigravityAuthFingerprintForMode(profile.Env, useHostKeychain),
+		fileWrapper:       profile.AntigravityFileWrapper,
+		keychainProjected: cleanHome != "" && localworkspace.AntigravityRuntimeHomeKeychainProjected(cleanHome),
+		skills:            profile.ResidentSkillDigest,
+		agentID:           profile.AgentID,
+		hookDir:           hookDir,
+		runtimeHome:       cleanHome,
+		sandbox:           residentSandboxFingerprint(profile),
+		mcp:               mcpShape,
+		mcpEligible:       mcpEligible,
 	}
 }
 
@@ -96,7 +100,7 @@ func (s *antigravityShape) differsBase(want *antigravityShape) []string {
 	add(s.execPath != want.execPath, "exec_path")
 	add(s.cwd != want.cwd, "cwd")
 	add(s.env != want.env, "env")
-	add(s.auth != want.auth || s.fileWrapper != want.fileWrapper, "auth")
+	add(s.auth != want.auth || s.fileWrapper != want.fileWrapper || s.keychainProjected != want.keychainProjected, "auth")
 	add(s.skills != want.skills, "skills")
 	add(s.agentID != want.agentID, "agent_id")
 	add(s.hookDir != want.hookDir, "hook_dir")

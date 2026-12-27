@@ -120,6 +120,8 @@ func (a *App) buildVoiceMedia(cfg config.Config, injected voicemedia.Plane, obje
 				ComputerID:        speech.ComputerID,
 				ModelID:           speech.ModelID,
 				Language:          speech.Language,
+				SpokenLanguages:   speech.SpokenLanguages,
+				CustomVocabulary:  speech.CustomVocabulary,
 				UseGPU:            speech.UseGPU,
 				KeepLoadedSeconds: speech.KeepLoadedSeconds,
 			})

@@ -44,6 +44,7 @@ func piByokConcurrency(t *testing.T, raw json.RawMessage) int {
 }
 
 func TestByokConcurrencyWelcomeGatingAndDisconnectReset(t *testing.T) {
+	t.Parallel()
 	diagWithConcurrency4 := json.RawMessage(`[{"type":"pi","status":"ready","protocol":"rpc","checked_at":"2026-11-25T00:00:00Z","models":[{"id":"localmodels-byok/demo","label":"demo","link":"api","is_default":true,"concurrency":4}]}]`)
 	diagWithConcurrency6 := json.RawMessage(`[{"type":"pi","status":"ready","protocol":"rpc","checked_at":"2026-11-25T00:00:00Z","models":[{"id":"localmodels-byok/demo","label":"demo","link":"api","is_default":true,"concurrency":6}]}]`)
 

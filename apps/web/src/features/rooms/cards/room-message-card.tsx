@@ -1,12 +1,23 @@
-import { lazy, Suspense } from "react";
+import { lazy, Suspense, useCallback } from "react";
 
+import {
+  makeApprovalUxScopeKey,
+  recordApprovalRejectionHint,
+  triggerRoomApprovalCooldown,
+} from "./approval-ux-lingerx/approval-ux-store";
 import {
   decisionFields,
   knownRoomMessageCard,
+  type RoomCardDecision,
   type RoomMessageCardProps,
 } from "./room-message-card-contract";
 
 export { knownRoomMessageCard } from "./room-message-card-contract";
+
+const LazyApprovalUxCardProvider = lazy(async () => ({
+  default: (await import("./approval-ux-lingerx/approval-ux-card-context"))
+    .ApprovalUxCardProvider,
+}));
 const GuardedDecision = lazy(async () => ({
   default: (await import("./decision-card")).DecisionCard,
 }));
@@ -63,6 +74,20 @@ const views = {
 };
 
 export function RoomMessageCard(props: RoomMessageCardProps) {
+  const { onDecision, roomId, tenantId } = props;
+  const handleDecision = useCallback(
+    async (decision: RoomCardDecision) => {
+      await onDecision(decision);
+      const scopeKey = makeApprovalUxScopeKey(tenantId, roomId);
+      if (decision.decision === "approve" || decision.decision === "deny") {
+        triggerRoomApprovalCooldown(scopeKey);
+      }
+      if (decision.decision === "deny") {
+        recordApprovalRejectionHint(scopeKey, decision.requestId);
+      }
+    },
+    [onDecision, roomId, tenantId],
+  );
   const card = knownRoomMessageCard(props.card);
   if (!card) return null;
   // Only the extended approval flow binds the digest and supports edited
@@ -84,6 +109,10 @@ export function RoomMessageCard(props: RoomMessageCardProps) {
       card.runtime_permission?.autonomy ||
       card.runtime_permission?.computer_app,
     );
+  const guardedSurface =
+    guarded ||
+    card.kind === "cli_action_confirmation" ||
+    card.kind === "external_access_request";
   const View = guarded ? GuardedDecision : views[decisionFields[card.kind]];
   // Search key requests can bump version on the same decision_id to switch
   // providers; isolate search_key state per version without disturbing other
@@ -94,7 +123,16 @@ export function RoomMessageCard(props: RoomMessageCardProps) {
       : card.decision_id;
   return (
     <Suspense key={viewKey} fallback={null}>
-      <View {...props} card={card} />
+      <LazyApprovalUxCardProvider
+        card={card}
+        currentActorId={props.currentActorId}
+        guardedSurface={guardedSurface}
+        roomId={props.roomId}
+        roomMemberDecisionAllowed={props.roomMemberDecisionAllowed}
+        tenantId={props.tenantId}
+      >
+        <View {...props} card={card} onDecision={handleDecision} />
+      </LazyApprovalUxCardProvider>
     </Suspense>
   );
 }

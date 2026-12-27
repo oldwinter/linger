@@ -320,6 +320,21 @@ const fixture = async (
       path: "/tmp/downloads/report.xlsx",
       redownloaded: false,
     })),
+    saveExportedFile: vi.fn(async () => ({
+      ok: true as const,
+      path: "/tmp/downloads/report.docx",
+      sizeBytes: 64,
+    })),
+    exportHtmlToPdf: vi.fn(async () => ({
+      ok: true as const,
+      path: "/tmp/downloads/report.pdf",
+      sizeBytes: 128,
+    })),
+    revealExportedFile: vi.fn(async () => ({
+      ok: true as const,
+      path: "/tmp/downloads/report.docx",
+      redownloaded: false,
+    })),
     dispose: vi.fn(),
   };
   const artifactFolders = {
@@ -1363,6 +1378,38 @@ describe("DesktopIpcModule artifactFolders", () => {
       path: "/tmp/downloads/report.xlsx",
       redownloaded: false,
     });
+    expect(
+      await f.invoke(IPC.artifactFilesSaveExport, SERVER, {
+        bytes: new Uint8Array([1, 2, 3]),
+        filename: "report.docx",
+        format: "docx",
+      }),
+    ).toEqual({
+      ok: true,
+      path: "/tmp/downloads/report.docx",
+      sizeBytes: 64,
+    });
+    expect(
+      await f.invoke(IPC.artifactFilesExportPdf, SERVER, {
+        filename: "report.pdf",
+        html: "<h1>Report</h1>",
+      }),
+    ).toEqual({
+      ok: true,
+      path: "/tmp/downloads/report.pdf",
+      sizeBytes: 128,
+    });
+    expect(
+      await f.invoke(
+        IPC.artifactFilesRevealExport,
+        SERVER,
+        "/tmp/downloads/report.docx",
+      ),
+    ).toEqual({
+      ok: true,
+      path: "/tmp/downloads/report.docx",
+      redownloaded: false,
+    });
 
     // Reject traversal IDs and unknown properties.
     expect(
@@ -1384,6 +1431,9 @@ describe("DesktopIpcModule artifactFolders", () => {
       IPC.artifactFilesOpenDefault,
       IPC.artifactFilesDownload,
       IPC.artifactFilesReveal,
+      IPC.artifactFilesSaveExport,
+      IPC.artifactFilesExportPdf,
+      IPC.artifactFilesRevealExport,
       IPC.artifactFoldersDownloadZip,
       IPC.artifactFoldersRevealZip,
     ]) {

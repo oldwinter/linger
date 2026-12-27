@@ -7,7 +7,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import type { ReactNode } from "react";
+import { StrictMode, type ContextType, type ReactNode } from "react";
 import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { starterAgentMessages } from "@/features/teamhub/starter-agent.messages";
@@ -19,6 +19,7 @@ import {
 } from "@/test/teamhub-test-runtime";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import { InterfaceContext } from "../interface-mode/workspace-context";
 import { AgentInfoContent } from "./agent-info-content";
 import { translate } from "@/i18n/language";
 import { agentInfoMessages } from "./agent-info.messages";
@@ -597,6 +598,124 @@ describe("Agent Info", () => {
     });
     const footer = screen.getByRole("group", { name: "Agent actions" });
     expect(detailsPanel.lastElementChild).toBe(footer);
+  });
+
+  it("consolidates to 4 calm tabs in Everyday Mode and keeps BackgroundCard accessible in Details", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const registration = (await readTenantAgents(runtime)).items.find(
+      (item) => item.actor.display_name === "Codex",
+    )!;
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <InterfaceContext.Provider
+              value={
+                { simple: true } as unknown as ContextType<
+                  typeof InterfaceContext
+                >
+              }
+            >
+              <AgentInfoContent
+                actor={registration.actor}
+                details={<p>Everyday details</p>}
+                tenantId="tenant-northstar"
+              />
+            </InterfaceContext.Provider>
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const tablist = await screen.findByRole("tablist", {
+      name: "Agent settings",
+    });
+    const allTabs = within(tablist).getAllByRole("tab");
+    expect(allTabs.map((tab) => tab.textContent)).toEqual([
+      "Details",
+      "Tasks",
+      "Skills",
+      "Memory",
+    ]);
+
+    // ArrowRight wraps cleanly within the 4 Everyday tabs.
+    fireEvent.keyDown(allTabs[0]!, { key: "End" });
+    expect(allTabs[3]).toHaveAttribute("aria-selected", "true");
+    fireEvent.keyDown(allTabs[3]!, { key: "ArrowRight" });
+    expect(allTabs[0]).toHaveAttribute("aria-selected", "true");
+
+    // Background card stays accessible inside Everyday Agent Info Details.
+    expect(
+      await screen.findByRole("button", { name: /Background card/ }),
+    ).toBeVisible();
+  });
+
+  it("mounts embedded BackgroundCard inside Details tab under StrictMode and preserves full edit/save flow", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server
+      .on(
+        "GET",
+        "/v0/tenants/{tenantId}/agents/{agentId}/background-card",
+        () => ({
+          content: "Drawer brief",
+          source_id: "drawer-src-1",
+          can_edit: true,
+        }),
+      )
+      .on(
+        "PUT",
+        "/v0/tenants/{tenantId}/agents/{agentId}/background-card",
+        ({ body }) => ({
+          content: (body as { content: string }).content,
+          source_id: "drawer-src-2",
+          can_edit: true,
+        }),
+      );
+    const registration = (await readTenantAgents(runtime)).items.find(
+      (item) => item.actor.display_name === "Codex",
+    )!;
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MemoryRouter>
+              <AgentInfoContent
+                accountId="account-1"
+                actor={registration.actor}
+                canEditBackgroundCard
+                details={<p>Agent instructions</p>}
+                tenantId="tenant-northstar"
+              />
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    const toggle = await screen.findByRole("button", {
+      name: "Background card",
+    });
+    expect(toggle.closest("section")).toHaveAttribute(
+      "data-background-card-embedded",
+      "true",
+    );
+    fireEvent.click(toggle);
+    expect(await screen.findByText("Drawer brief")).toBeVisible();
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Edit background" }),
+    );
+    const area = screen.getByRole("textbox");
+    fireEvent.change(area, { target: { value: "Saved from Agent Info" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save background" }));
+    expect(
+      await screen.findByText("Saved from Agent Info", { selector: "p" }),
+    ).toBeVisible();
   });
 });
 

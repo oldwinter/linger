@@ -9,11 +9,11 @@ import { createDocumentRuntimeApp } from "../../src/document/app.js";
 import { DocumentChangeCoordinator } from "../../src/document/document-changes.js";
 import { DocumentOrderingQueue } from "../../src/document/realtime-ordering.js";
 import { installDocumentRuntimeDOM } from "../../src/document/server-dom.js";
-import { useDocumentComputation } from "./computation-test-support.js";
+import { useInlineDocumentComputation } from "./computation-test-support.js";
 import { documentDurability } from "./document-state-test-support.js";
 import { MemoryDocumentBodies } from "./realtime-test-support.js";
 
-const computation = useDocumentComputation();
+const computation = useInlineDocumentComputation();
 const teamHubToken = "teamhub-to-runtime-apply-token";
 const documentId = "document_apply_01";
 
@@ -216,6 +216,27 @@ describe("Document Runtime apply contract", () => {
     expect((await post(valid)).status).toBe(404);
     expect(bodies.saves).toHaveLength(0);
   });
+
+  it.each(["constructor", "toString", "valueOf", "__proto__"])(
+    "returns 422 validation_failed for edit_document prototype key command=%s",
+    async (command) => {
+      const { post } = await applyFixture("Body");
+      const response = await post(
+        semantic([
+          {
+            kind: "edit_document",
+            parser_version: "markdown-v1",
+            command,
+          },
+        ]),
+      );
+      expect(response.status).toBe(422);
+      await expect(response.json()).resolves.toMatchObject({
+        code: "validation_failed",
+        retryable: false,
+      });
+    },
+  );
 });
 
 function request() {

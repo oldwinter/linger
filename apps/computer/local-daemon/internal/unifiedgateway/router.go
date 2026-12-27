@@ -1,7 +1,6 @@
 package unifiedgateway
 
 import (
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
@@ -126,6 +125,12 @@ func (s *Service) buildGatewayHandler() http.Handler {
 				return
 			}
 			s.handleAudioSpeech(w, r, boundary)
+		case r.URL.Path == "/v1/images/generations":
+			if r.Method != http.MethodPost {
+				writeProtocolError(w, protoOpenAIChat, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed.")
+				return
+			}
+			s.handleImagesGenerations(w, r, boundary)
 		case r.URL.Path == "/v1/ocr":
 			if r.Method != http.MethodPost {
 				writeProtocolError(w, protoOpenAIChat, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed.")
@@ -162,15 +167,21 @@ func (s *Service) handleListModels(w http.ResponseWriter, r *http.Request, bound
 		data = append(data, openAIModelObject(m, created))
 	}
 	cw := newCountingResponseWriter(w, s.clientWriteTimeout, nil)
-	cw.Header().Set("Content-Type", "application/json")
-	cw.WriteHeader(http.StatusOK)
-	encErr := json.NewEncoder(cw).Encode(map[string]any{
+	encoded, encErr := marshalJSONResponse(map[string]any{
 		"object": "list",
 		"data":   data,
 	})
+	if encErr != nil {
+		writeProtocolError(cw, protoOpenAIChat, http.StatusInternalServerError, "api_error", "encode_failed", "Failed to encode model list response.")
+		s.recordRequestMetric(started, "models", "models", boundary, http.StatusInternalServerError, s.now().Sub(started).Milliseconds(), 0, 0, 0, cw.written, "failed")
+		return
+	}
+	cw.Header().Set("Content-Type", "application/json")
+	cw.WriteHeader(http.StatusOK)
+	_, writeErr := cw.Write(encoded)
 	status := http.StatusOK
 	state := "complete"
-	if encErr != nil || cw.writeErr != nil {
+	if writeErr != nil || cw.writeErr != nil {
 		if r.Context().Err() != nil {
 			status = 499
 			state = "cancelled"
@@ -192,7 +203,7 @@ func (s *Service) handleGetModel(w http.ResponseWriter, r *http.Request, request
 	}
 	cfg := s.Config()
 	all := s.listAllModels(r.Context())
-	if len(all) == 0 && s.catalog == nil && s.speech == nil && s.tts == nil && s.ocr == nil {
+	if len(all) == 0 && s.catalog == nil && s.speech == nil && s.tts == nil && s.images == nil && s.ocr == nil {
 		writeProtocolError(cw, protoOpenAIChat, http.StatusNotFound, "invalid_request_error", "model_not_found", "Model not found.")
 		s.recordRequestMetric(started, "models", "unknown", boundary, http.StatusNotFound, 0, 0, 0, 0, cw.written, "failed")
 		return
@@ -213,12 +224,18 @@ func (s *Service) handleGetModel(w http.ResponseWriter, r *http.Request, request
 		s.recordRequestMetric(started, "models", "unexposed", boundary, http.StatusNotFound, 0, 0, 0, 0, cw.written, "failed")
 		return
 	}
+	encoded, encErr := marshalJSONResponse(openAIModelObject(model, s.now().Unix()))
+	if encErr != nil {
+		writeProtocolError(cw, protoOpenAIChat, http.StatusInternalServerError, "api_error", "encode_failed", "Failed to encode model response.")
+		s.recordRequestMetric(started, "models", model.ID, boundary, http.StatusInternalServerError, s.now().Sub(started).Milliseconds(), 0, 0, 0, cw.written, "failed")
+		return
+	}
 	cw.Header().Set("Content-Type", "application/json")
 	cw.WriteHeader(http.StatusOK)
-	encErr := json.NewEncoder(cw).Encode(openAIModelObject(model, s.now().Unix()))
+	_, writeErr := cw.Write(encoded)
 	status := http.StatusOK
 	state := "complete"
-	if encErr != nil || cw.writeErr != nil {
+	if writeErr != nil || cw.writeErr != nil {
 		if r.Context().Err() != nil {
 			status = 499
 			state = "cancelled"
@@ -245,6 +262,7 @@ func openAIModelObject(m ModelInfo, created int64) map[string]any {
 		"embedding":           m.HasCapability(CapabilityEmbedding),
 		"audio_transcription": m.HasCapability(CapabilityAudioTranscription),
 		"audio_speech":        m.HasCapability(CapabilityAudioSpeech),
+		"image_generation":    m.HasCapability(CapabilityImageGeneration),
 		"ocr":                 m.HasCapability(CapabilityOCR),
 	}
 	if m.ContextTokens > 0 {

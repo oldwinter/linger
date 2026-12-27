@@ -49,6 +49,7 @@ func (s *stubArbiterLLM) UnloadModel(_ context.Context, modelID string) error {
 }
 
 func TestAudioProviderSnapshotMergeAndPlatformNotes(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	prov, err := NewAudioProvider(AudioProviderConfig{
 		StateDirectory: stateDir,
@@ -123,6 +124,8 @@ func TestAudioProviderAirgapBlocksDownloadAndInferenceUsesLoopbackAuthAndArbiter
 	stateDir := t.TempDir()
 	const expectedToken = "secret-audio-worker-token-1234567890"
 	var gotAuth atomic.Value
+	var gotASRLang atomic.Value
+	var gotASRQuery atomic.Value
 	var workerStarts atomic.Int32
 	var workerStops atomic.Int32
 
@@ -135,6 +138,8 @@ func TestAudioProviderAirgapBlocksDownloadAndInferenceUsesLoopbackAuthAndArbiter
 		}
 		switch r.URL.Path {
 		case "/v1/asr/transcribe":
+			gotASRLang.Store(r.URL.Query().Get("language"))
+			gotASRQuery.Store(r.URL.RawQuery)
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"text":             "Hello LingerX",
@@ -245,6 +250,32 @@ func TestAudioProviderAirgapBlocksDownloadAndInferenceUsesLoopbackAuthAndArbiter
 	}
 	if gotAuth.Load() != "Bearer "+expectedToken {
 		t.Fatalf("expected Bearer auth header, got %v", gotAuth.Load())
+	}
+	// 2b. Single/multi SpokenLanguages and CustomVocabulary (graceful no-op on AudioProvider).
+	if _, err := prov.Transcribe(context.Background(), localmodels.SpeechTranscribeRequest{
+		ModelID:          ModelIDQwen3ASR8Bit,
+		SpokenLanguages:  []string{"ja"},
+		CustomVocabulary: []string{"SECRET_VOCAB_NOOP"},
+		AudioWavBase64:   base64.StdEncoding.EncodeToString([]byte("RIFF\x24\x00\x00\x00WAVEfmt ")),
+	}); err != nil {
+		t.Fatalf("Transcribe single spoken language + vocab no-op failed: %v", err)
+	}
+	if gotASRLang.Load() != "ja" {
+		t.Fatalf("expected language=ja for single spoken language, got %v", gotASRLang.Load())
+	}
+	if gotQuery, _ := gotASRQuery.Load().(string); strings.Contains(gotQuery, "SECRET_VOCAB_NOOP") {
+		t.Fatalf("AudioProvider must not leak unsupported custom_vocabulary into query: %q", gotQuery)
+	}
+	if _, err := prov.Transcribe(context.Background(), localmodels.SpeechTranscribeRequest{
+		ModelID:          ModelIDQwen3ASR8Bit,
+		SpokenLanguages:  []string{"zh", "en"},
+		CustomVocabulary: []string{"oMLX", "LingerX"},
+		AudioWavBase64:   base64.StdEncoding.EncodeToString([]byte("RIFF\x24\x00\x00\x00WAVEfmt ")),
+	}); err != nil {
+		t.Fatalf("Transcribe multi spoken languages + vocab no-op failed: %v", err)
+	}
+	if gotASRLang.Load() != "auto" {
+		t.Fatalf("expected language=auto for multi spoken languages on AudioProvider, got %v", gotASRLang.Load())
 	}
 	llm.mu.Lock()
 	unloadedCount := len(llm.unloaded)
@@ -704,6 +735,7 @@ echo '{"schema":"linger.localmodels.multimodal.action.v1","ok":true}'
 }
 
 func TestP1_3_SharedArbiterBlocksMLXAudioDuringVideoExclusiveLeaseAndEvictsResidentMLX(t *testing.T) {
+	t.Parallel()
 	var unloadCalls atomic.Int32
 	var workerStops atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -811,6 +843,7 @@ func TestP1_3_SharedArbiterBlocksMLXAudioDuringVideoExclusiveLeaseAndEvictsResid
 }
 
 func TestP1_5_UnloadSpeechNeverInterruptsActiveTtsStreamAndRemoveValidatesFirst(t *testing.T) {
+	t.Parallel()
 	firstChunkSent := make(chan struct{})
 	releaseSecondChunk := make(chan struct{})
 	var workerStops atomic.Int32
@@ -846,6 +879,9 @@ func TestP1_5_UnloadSpeechNeverInterruptsActiveTtsStreamAndRemoveValidatesFirst(
 		}
 	}))
 	defer srv.Close()
+	var releaseOnce sync.Once
+	releaseSecond := func() { releaseOnce.Do(func() { close(releaseSecondChunk) }) }
+	defer releaseSecond()
 
 	prov, err := NewAudioProvider(AudioProviderConfig{
 		StateDirectory: t.TempDir(),
@@ -898,7 +934,7 @@ func TestP1_5_UnloadSpeechNeverInterruptsActiveTtsStreamAndRemoveValidatesFirst(
 		t.Fatalf("expected active shared Sherpa worker NOT stopped during TTS stream, stops=%d", workerStops.Load())
 	}
 
-	close(releaseSecondChunk)
+	releaseSecond()
 	if sErr := <-streamDone; sErr != nil {
 		t.Fatalf("expected TTS stream to finish cleanly without unexpected EOF, got %v", sErr)
 	}
@@ -908,6 +944,7 @@ func TestP1_5_UnloadSpeechNeverInterruptsActiveTtsStreamAndRemoveValidatesFirst(
 }
 
 func TestP1_6_ColdStartRechecksHardwareAccelGenAndDiscardsStaleWorker(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	if _, err := SetHardwareAccel(stateDir, true); err != nil {
 		t.Fatal(err)
@@ -1416,6 +1453,7 @@ echo '{"schema":"linger.localmodels.multimodal.status.v1","version":"1","engines
 }
 
 func TestRound2_P1_3_MLXInterruptedSwitchAfterUnloadSpeechStillEvictedByVideoExclusiveLease(t *testing.T) {
+	t.Parallel()
 	for _, healthAvailable := range []bool{true, false} {
 		name := "with_health"
 		if !healthAvailable {

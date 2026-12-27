@@ -49,6 +49,7 @@ func newWrappedTestContext(targetURL, pathTenantID, sessionTenantID, humanActorI
 }
 
 func TestGetTenantWrappedSummaryEnforcesTenantIsolation(t *testing.T) {
+	t.Parallel()
 	stub := &stubWrappedLingerXService{}
 	a := &App{wrappedLingerX: stub}
 
@@ -64,6 +65,7 @@ func TestGetTenantWrappedSummaryEnforcesTenantIsolation(t *testing.T) {
 }
 
 func TestGetTenantWrappedSummarySuccessAndHeaders(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
 	period := httpapi.WrappedPeriod30d
 	year := 2026
@@ -154,6 +156,7 @@ func TestGetTenantWrappedSummarySuccessAndHeaders(t *testing.T) {
 }
 
 func TestGetTenantWrappedSummaryInvalidInputMapsTo400(t *testing.T) {
+	t.Parallel()
 	stub := &stubWrappedLingerXService{
 		err: fmt.Errorf("%w: bad year", wrappedlingerx.ErrInvalidInput),
 	}

@@ -25,6 +25,8 @@ import { logicalMemoryPath, memoryFilePath } from "./paths.js";
 import { weeklyLlmOutputPath, writeWeeklyPrompt } from "./prompt.js";
 import {
   collectRecordingSession,
+  getTransientCustomVocabulary,
+  getTransientOwnerMemo,
   loadRecordingCandidates,
   recordingSourceVersion,
 } from "./recording-collector.js";
@@ -250,6 +252,9 @@ export async function stageSessionRawForWiki(
               ])
             ).pages[0]?.content
           : undefined);
+      const transientOwnerMemo = getTransientOwnerMemo(collection);
+      const transientCustomVocabulary =
+        getTransientCustomVocabulary(collection);
       const markdown = await generateMeetingSummary({
         generator: { tenantId, agentActorId },
         representedHumanActorId,
@@ -263,6 +268,51 @@ export async function stageSessionRawForWiki(
         transcriptDocumentId: recording.documentId,
         transcriptDocumentVersionId: recording.documentVersionId,
         outputLanguage: recording.outputLanguage,
+        ...(recording.summaryOutputLanguage
+          ? { summaryOutputLanguage: recording.summaryOutputLanguage }
+          : {}),
+        ...(transientCustomVocabulary && transientCustomVocabulary.length > 0
+          ? { customVocabulary: transientCustomVocabulary }
+          : {}),
+        ...(recording.durationLabel
+          ? { durationLabel: recording.durationLabel }
+          : {}),
+        ...(recording.attendees && recording.attendees.length > 0
+          ? { attendees: recording.attendees }
+          : {}),
+        ...(transientOwnerMemo
+          ? { ownerMemoMarkdown: transientOwnerMemo }
+          : {}),
+        ...(recording.summaryTemplateId
+          ? { summaryTemplateId: recording.summaryTemplateId }
+          : {}),
+        ...(recording.summaryTemplateName
+          ? { summaryTemplateName: recording.summaryTemplateName }
+          : {}),
+        ...(recording.summaryTemplateSections
+          ? { summaryTemplateSections: recording.summaryTemplateSections }
+          : {}),
+        ...(recording.summaryTemplatePromptInstructions
+          ? {
+              summaryTemplatePromptInstructions:
+                recording.summaryTemplatePromptInstructions,
+            }
+          : {}),
+        ...(recording.summaryTemplateAllowedVariables
+          ? {
+              summaryTemplateAllowedVariables:
+                recording.summaryTemplateAllowedVariables,
+            }
+          : {}),
+        ...(recording.summaryLengthMode
+          ? { summaryLengthMode: recording.summaryLengthMode }
+          : {}),
+        ...(recording.autoFormatInstructions
+          ? { autoFormatInstructions: recording.autoFormatInstructions }
+          : {}),
+        ...(recording.autoFormatVariables
+          ? { autoFormatVariables: recording.autoFormatVariables }
+          : {}),
       });
       summary = { markdown, rawSha256 };
     }

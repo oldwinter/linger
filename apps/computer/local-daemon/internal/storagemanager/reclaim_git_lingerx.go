@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/readonlygit"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 )
 
@@ -267,6 +268,47 @@ func isStrictPathWithin(parent, child string) bool {
 	return true
 }
 
+var strippedReclaimGitEnvKeys = map[string]struct{}{
+	"GIT_EXTERNAL_DIFF":     {},
+	"GIT_CONFIG_PARAMETERS": {},
+	"GIT_CONFIG":            {},
+	"GIT_CONFIG_COUNT":      {},
+	"GIT_CONFIG_GLOBAL":     {},
+	"GIT_CONFIG_SYSTEM":     {},
+	"GIT_CONFIG_NOSYSTEM":   {},
+	"GIT_DIR":               {},
+	"GIT_WORK_TREE":         {},
+	"GIT_COMMON_DIR":        {},
+	"GIT_INDEX_FILE":        {},
+	"GIT_SSH_COMMAND":       {},
+	"GIT_PAGER":             {},
+	"GIT_ASKPASS":           {},
+	"GIT_EXEC_PATH":         {},
+	"GIT_TEMPLATE_DIR":      {},
+}
+
+func sanitizedReclaimGitEnv() []string {
+	raw := os.Environ()
+	env := make([]string, 0, len(raw)+8)
+	for _, entry := range raw {
+		key, _, _ := strings.Cut(entry, "=")
+		if _, strip := strippedReclaimGitEnvKeys[strings.ToUpper(key)]; strip {
+			continue
+		}
+		env = append(env, entry)
+	}
+	return append(env,
+		"GIT_TERMINAL_PROMPT=0",
+		"GIT_OPTIONAL_LOCKS=0",
+		"GIT_PAGER=cat",
+		"GIT_ASKPASS=",
+		"GCM_INTERACTIVE=never",
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL="+os.DevNull,
+		"LC_ALL=C",
+	)
+}
+
 func runBoundedGit(ctx context.Context, dir string, args ...string) (string, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -274,17 +316,15 @@ func runBoundedGit(ctx context.Context, dir string, args ...string) (string, err
 	cmdCtx, cancel := context.WithTimeout(ctx, gitInspectTimeout)
 	defer cancel()
 
-	// Pass --no-optional-locks so read-only inspection never acquires
-	// .git/index.lock or refreshes .git/index mtime during preview/cleanup.
-	fullArgs := append([]string{"--no-optional-locks", "-C", dir}, args...)
+	env := sanitizedReclaimGitEnv()
+	fullArgs, err := readonlygit.Args(cmdCtx, dir, env, args)
+	if err != nil {
+		return "", err
+	}
 	cmd := exec.CommandContext(cmdCtx, "git", fullArgs...)
+	cmd.Dir = dir
 	process.Prepare(cmd)
-	cmd.Env = append(os.Environ(),
-		"GIT_TERMINAL_PROMPT=0",
-		"GIT_ASKPASS=",
-		"GCM_INTERACTIVE=never",
-		"LC_ALL=C",
-	)
+	cmd.Env = env
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr

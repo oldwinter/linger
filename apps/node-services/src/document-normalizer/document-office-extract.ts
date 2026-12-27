@@ -112,6 +112,13 @@ export async function extractSpreadsheetMarkdown(
         remainingCells,
       );
       if (!effective) return "";
+      if (
+        !Number.isSafeInteger(effective.cellCount) ||
+        effective.cellCount < 0 ||
+        effective.cellCount > remainingCells
+      ) {
+        throw new DocumentNormalizationError("DOCUMENT_SOURCE_TOO_LARGE");
+      }
       remainingCells -= effective.cellCount;
       const rows = XLSX.utils.sheet_to_json<string[]>(sheet, {
         header: 1,

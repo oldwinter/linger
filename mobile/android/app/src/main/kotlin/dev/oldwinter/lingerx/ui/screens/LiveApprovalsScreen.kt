@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
@@ -54,6 +55,9 @@ import dev.oldwinter.lingerx.core.DecisionKind
 import dev.oldwinter.lingerx.core.DecisionSubmission
 import dev.oldwinter.lingerx.core.DecisionVerb
 import dev.oldwinter.lingerx.core.DecodedDecisionCard
+import dev.oldwinter.lingerx.core.LiveApprovalFocusAction
+import dev.oldwinter.lingerx.core.LiveApprovalFocusRequest
+import dev.oldwinter.lingerx.core.LiveApprovalFocusResolver
 import dev.oldwinter.lingerx.core.LiveOpsController
 import dev.oldwinter.lingerx.core.LiveRunsOrdering
 import dev.oldwinter.lingerx.core.LiveScopeDto
@@ -68,6 +72,7 @@ import dev.oldwinter.lingerx.core.opsCoreGateway
 import dev.oldwinter.lingerx.core.runCoreGateway
 import dev.oldwinter.lingerx.core.sanitizeCliActionSingleLine
 import dev.oldwinter.lingerx.ui.components.DecisionCardView
+import dev.oldwinter.lingerx.ui.components.PullToRefreshThresholdHaptic
 import dev.oldwinter.lingerx.ui.components.TownAgentAvatar
 import dev.oldwinter.lingerx.ui.components.TownBadge
 import dev.oldwinter.lingerx.ui.components.TownCompactIconButton
@@ -167,6 +172,11 @@ fun LiveApprovalsScreen(
     dirtyScopes: SharedFlow<List<String>>? = null,
     online: Boolean = true,
     errorMessage: String? = null,
+    liveHydrated: Boolean = true,
+    liveHydrationRevision: Long = Long.MAX_VALUE,
+    focusRequest: LiveApprovalFocusRequest? = null,
+    onFocusConsumed: (Long) -> Unit = {},
+    onActiveFilterChanged: (String) -> Unit = {},
 ) {
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
@@ -174,6 +184,12 @@ fun LiveApprovalsScreen(
     val resolvedFilter = when (activeFilter) {
         "overview", "runs", "agents", "compute" -> activeFilter
         else -> "needs_you"
+    }
+    val needsYouListState = rememberLazyListState()
+    var highlightedDecisionId by remember { mutableStateOf<String?>(null) }
+    var highlightedRoomId by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(resolvedFilter) {
+        onActiveFilterChanged(resolvedFilter)
     }
     val coroutineScope = rememberCoroutineScope()
     val ops = remember(nativeCoreActive) { LiveOpsController(coroutineScope, runCoreGateway(nativeCoreActive)) }
@@ -236,6 +252,49 @@ fun LiveApprovalsScreen(
     val totalPending = visibleDecisions.size + visibleTerminals.size
     val isEmpty = visibleDecisions.isEmpty() && visibleTerminals.isEmpty() &&
         snoozedDecisions.isEmpty() && snoozedTerminals.isEmpty()
+
+    // P2-G & #11: Honor targeted approval notification / shortcut focus requests by switching
+    // straight to Needs You, waiting until live approvals hydrate (never consuming on empty offline
+    // state), matching BOTH roomId and decisionId, and keying by exact item IDs (never `.size`).
+    val visibleDecisionKeys = remember(visibleDecisions) {
+        visibleDecisions.map { "${it.roomId}:${it.card.decisionId}" }
+    }
+    LaunchedEffect(
+        focusRequest?.requestToken,
+        focusRequest?.roomId,
+        focusRequest?.decisionId,
+        focusRequest?.requestedAtLiveRev,
+        liveHydrated,
+        liveHydrationRevision,
+        isRefreshing,
+        visibleDecisionKeys,
+    ) {
+        val req = focusRequest ?: return@LaunchedEffect
+        val resolved = LiveApprovalFocusResolver.resolve(
+            request = req,
+            visibleDecisions = visibleDecisions,
+            liveHydrated = liveHydrated,
+            isRefreshing = isRefreshing,
+            liveHydrationRevision = liveHydrationRevision,
+        )
+        if (resolved.switchToNeedsYou) {
+            activeFilter = "needs_you"
+        }
+        when (resolved.action) {
+            LiveApprovalFocusAction.WAIT_FOR_HYDRATION -> Unit
+            LiveApprovalFocusAction.FOCUS_ITEM -> {
+                highlightedDecisionId = req.decisionId
+                highlightedRoomId = req.roomId
+                val hasHeader = visibleDecisions.isNotEmpty() && visibleTerminals.isNotEmpty()
+                val scrollIdx = resolved.targetIndex + if (hasHeader) 1 else 0
+                needsYouListState.animateScrollToItem(scrollIdx)
+                onFocusConsumed(req.requestToken)
+            }
+            LiveApprovalFocusAction.CONSUME_NO_MATCH -> {
+                onFocusConsumed(req.requestToken)
+            }
+        }
+    }
     val emptyActions = resolveLiveApprovalsEmptyActions(
         showTerminals = showTerminals,
         isEmpty = isEmpty,
@@ -300,6 +359,7 @@ fun LiveApprovalsScreen(
     )
 
     val pullState = rememberPullToRefreshState()
+    PullToRefreshThresholdHaptic(pullState)
 
     Column(
         modifier = modifier
@@ -470,6 +530,7 @@ fun LiveApprovalsScreen(
             } else {
                 val showSectionHeaders = visibleDecisions.isNotEmpty() && visibleTerminals.isNotEmpty()
                 LazyColumn(
+                    state = needsYouListState,
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(vertical = 8.dp),
                 ) {
@@ -518,7 +579,7 @@ fun LiveApprovalsScreen(
                     }
                     itemsIndexed(
                         items = visibleDecisions,
-                        key = { _, item -> "dec_${item.card.decisionId}" },
+                        key = { _, item -> "dec_${item.roomId}:${item.card.decisionId}" },
                     ) { index, item ->
                         val decoded = remember(item.card) { item.card.decodeTyped() }
                         val headerLabels = remember(decoded, item.roomName) {
@@ -593,7 +654,8 @@ fun LiveApprovalsScreen(
                                 roomId = item.roomId,
                                 card = item.card,
                                 currentActorId = currentActorId,
-                                defaultExpanded = false,
+                                defaultExpanded = item.card.decisionId == highlightedDecisionId &&
+                                    (highlightedRoomId == null || item.roomId == highlightedRoomId),
                                 onOpenConfigureHint = { onShowToast(it) },
                                 onSubmit = { submission, onDone ->
                                     val submitHandler = onSubmitDecision

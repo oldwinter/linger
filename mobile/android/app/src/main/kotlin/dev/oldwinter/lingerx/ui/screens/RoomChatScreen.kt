@@ -82,6 +82,7 @@ import dev.oldwinter.lingerx.core.DecisionCardDto
 import dev.oldwinter.lingerx.core.DecisionKind
 import dev.oldwinter.lingerx.core.DecisionSubmission
 import dev.oldwinter.lingerx.core.DecisionVerb
+import dev.oldwinter.lingerx.core.DirectReplyRecoveryStatus
 import dev.oldwinter.lingerx.core.ExperimentalFeatureId
 import dev.oldwinter.lingerx.core.JuryRunnerController
 import dev.oldwinter.lingerx.core.LingerAppViewModel
@@ -92,6 +93,7 @@ import dev.oldwinter.lingerx.core.ActionResponseDto
 import dev.oldwinter.lingerx.core.CoreScopeDto
 import dev.oldwinter.lingerx.core.MessageDto
 import dev.oldwinter.lingerx.core.MessageReactionDto
+import dev.oldwinter.lingerx.core.PendingDirectReplyConfirmation
 import dev.oldwinter.lingerx.core.ResolvedAvatarDto
 import dev.oldwinter.lingerx.core.RoomDetailScopeDto
 import dev.oldwinter.lingerx.core.RoomListItemDto
@@ -122,6 +124,8 @@ import dev.oldwinter.lingerx.ui.components.ModeMenuRow
 import dev.oldwinter.lingerx.ui.components.RoomContextSheet
 import dev.oldwinter.lingerx.ui.components.SkillPickerSheet
 import dev.oldwinter.lingerx.ui.components.StatusAction
+import dev.oldwinter.lingerx.ui.components.StreamTransitionHapticEffect
+import dev.oldwinter.lingerx.ui.components.SwipeToReplyMessageContainer
 import dev.oldwinter.lingerx.ui.components.TownActorAvatar
 import dev.oldwinter.lingerx.ui.components.TownAgentAvatar
 import dev.oldwinter.lingerx.ui.components.TownCompactIconButton
@@ -137,6 +141,7 @@ import dev.oldwinter.lingerx.ui.components.TownRoomAvatar
 import dev.oldwinter.lingerx.ui.components.TownSheetActionRow
 import dev.oldwinter.lingerx.ui.components.TownTabletopLayout
 import dev.oldwinter.lingerx.ui.components.formatCompactTimestamp
+import dev.oldwinter.lingerx.ui.components.isRoomDetailSettledForStreamHaptics
 import dev.oldwinter.lingerx.ui.components.rememberComposerAttachmentPickers
 import dev.oldwinter.lingerx.ui.components.rememberRoomContextTelemetry
 import dev.oldwinter.lingerx.ui.theme.TownAdaptiveLayout
@@ -235,6 +240,7 @@ fun RoomChatScreen(
     onSendMessageWithUploads: ((text: String, uploadIds: List<String>, observe: ((ActionResponseDto) -> Unit)?) -> Unit)? = null,
     onSubmitDecision: ((decisionId: String, submission: DecisionSubmission, onDone: (Boolean, String?) -> Unit) -> Unit)? = null,
     nativeCoreActive: Boolean = false,
+    detailHydrated: Boolean = true,
     skillManifests: List<SkillManifestDto> = emptyList(),
     focusMessageId: String? = null,
     focusRequest: Long = 0L,
@@ -249,6 +255,9 @@ fun RoomChatScreen(
     header: (@Composable (options: () -> Unit) -> Unit)? = null,
     onStopRun: (() -> Unit)? = null,
     stopControl: dev.oldwinter.lingerx.ui.components.RoomStopControlState? = null,
+    pendingDirectReply: PendingDirectReplyConfirmation? = null,
+    onConfirmDirectReply: (String) -> Unit = {},
+    onDiscardDirectReply: (String) -> Unit = {},
 ) {
     val modes = LocalModes.current
     val layoutPolicy = modes?.session?.policy ?: dev.oldwinter.lingerx.core.InterfaceLayoutPolicy.ENGINEERING
@@ -261,7 +270,19 @@ fun RoomChatScreen(
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
     val adaptive = TownTheme.adaptive
+    val uxPrefs = TownTheme.uxPrefs
     val context = LocalContext.current
+
+    val hasActiveRun = remember(detail.runStatuses) { detail.runStatuses.any { it.isActive } }
+    val isDetailSettled = isRoomDetailSettledForStreamHaptics(
+        nativeCoreActive = nativeCoreActive,
+        detailHydrated = detailHydrated,
+    )
+    StreamTransitionHapticEffect(
+        scopeKey = detail.roomId,
+        isStreaming = hasActiveRun,
+        ready = isDetailSettled,
+    )
     val coroutineScope = rememberCoroutineScope()
     @Suppress("DEPRECATION")
     val clipboard = LocalClipboardManager.current
@@ -500,6 +521,31 @@ fun RoomChatScreen(
         showAttachSheet = false
     }
 
+    fun replyToMessage(target: MessageDto) {
+        if (readOnly) return
+        val existingThreadId = target.thread?.threadRoomId?.takeIf { it.isNotBlank() }
+        if (!isThreadView && (existingThreadId != null || chatActions != null)) {
+            if (existingThreadId != null) {
+                onOpenThread(existingThreadId)
+            } else {
+                chatActions?.openThread(
+                    roomId = detail.roomId,
+                    messageId = target.id,
+                    onOpened = onOpenThread,
+                    onError = { err -> onShowToast(err.ifBlank { actionFailedToast }, null, null) },
+                )
+            }
+            return
+        }
+        val authorName = target.author.displayName.trim()
+        if (authorName.isNotEmpty()) {
+            insertDraftToken("@$authorName")
+        }
+        runCatching { composerFocusRequester.requestFocus() }
+    }
+
+    val swipeReplyEnabled = !readOnly && uxPrefs.swipeToReplyEnabled
+
     val chatHeaderAndStream: @Composable (Modifier) -> Unit = { containerMod ->
         Column(modifier = containerMod.fillMaxWidth()) {
             if (header != null) {
@@ -515,6 +561,14 @@ fun RoomChatScreen(
             if (layoutPolicy.showChatStatusTelemetry) ChatStatus(contextTelemetryItems) { showContextSheet = true }
             BotRunSummary(detail.runStatuses, onOpenRunWatch)
             if (!readOnly) topBanner?.invoke()
+            val roomScopedPendingReply = pendingDirectReply?.takeIf { !readOnly && it.roomId == detail.roomId }
+            if (roomScopedPendingReply != null) {
+                DirectReplyRecoveryBanner(
+                    pending = roomScopedPendingReply,
+                    onConfirmSend = { onConfirmDirectReply(roomScopedPendingReply.replyId) },
+                    onDiscard = { onDiscardDirectReply(roomScopedPendingReply.replyId) },
+                )
+            }
             if (isThreadView && !effectiveParentId.isNullOrBlank() && !resolvedParentName.isNullOrBlank()) {
                 ThreadParentBanner(
                     parentRoomName = resolvedParentName,
@@ -658,66 +712,76 @@ fun RoomChatScreen(
                                             nextStartsNewDivider ||
                                             next.author.id != msg.author.id ||
                                             next.card != null
-                                        OwnMessageBubble(
-                                            message = msg,
-                                            bubbleMaxWidth = bubbleMaxWidth,
-                                            reactions = chatActionsState.effectiveReactions(msg),
-                                            isThreadView = isThreadView,
-                                            currentActorId = currentActorId,
-                                            showTimestamp = showOwnTimestamp,
-                                            justNowLabel = justNowLabel,
-                                            longPressHint = longPressHint,
-                                            onLongPress = {
-                                                haptics?.confirm()
-                                                if (!readOnly) actionTargetMessage = msg
-                                            },
-                                            onToggleReaction = { reactionId ->
-                                                if (!readOnly) chatActions?.toggleReaction(
-                                                    roomId = detail.roomId,
-                                                    message = msg,
-                                                    reactionId = reactionId,
-                                                    currentActorId = currentActorId,
-                                                    onError = { err -> onShowToast(err.ifBlank { actionFailedToast }, null, null) },
-                                                )
-                                            },
-                                            onOpenThread = onOpenThread,
-                                            onShareAttachment = { att -> shareAttachment(att) },
-                                            sharingAttachmentIds = chatActionsState.sharingAttachmentIds,
-                                            onOpenMailCanvas = { mailController.open(it) },
-                                            onOpenHtmlPreview = { htmlPreviewTarget = it },
-                                        )
+                                        SwipeToReplyMessageContainer(
+                                            enabled = swipeReplyEnabled,
+                                            onReply = { replyToMessage(msg) },
+                                        ) {
+                                            OwnMessageBubble(
+                                                message = msg,
+                                                bubbleMaxWidth = bubbleMaxWidth,
+                                                reactions = chatActionsState.effectiveReactions(msg),
+                                                isThreadView = isThreadView,
+                                                currentActorId = currentActorId,
+                                                showTimestamp = showOwnTimestamp,
+                                                justNowLabel = justNowLabel,
+                                                longPressHint = longPressHint,
+                                                onLongPress = {
+                                                    haptics?.confirm()
+                                                    if (!readOnly) actionTargetMessage = msg
+                                                },
+                                                onToggleReaction = { reactionId ->
+                                                    if (!readOnly) chatActions?.toggleReaction(
+                                                        roomId = detail.roomId,
+                                                        message = msg,
+                                                        reactionId = reactionId,
+                                                        currentActorId = currentActorId,
+                                                        onError = { err -> onShowToast(err.ifBlank { actionFailedToast }, null, null) },
+                                                    )
+                                                },
+                                                onOpenThread = onOpenThread,
+                                                onShareAttachment = { att -> shareAttachment(att) },
+                                                sharingAttachmentIds = chatActionsState.sharingAttachmentIds,
+                                                onOpenMailCanvas = { mailController.open(it) },
+                                                onOpenHtmlPreview = { htmlPreviewTarget = it },
+                                            )
+                                        }
                                     }
 
                                     else -> {
-                                        PeerMessageRow(
-                                            message = msg,
-                                            bubbleMaxWidth = bubbleMaxWidth,
-                                            reactions = chatActionsState.effectiveReactions(msg),
-                                            isThreadView = isThreadView,
-                                            currentActorId = currentActorId,
-                                            actorAvatars = detail.actorAvatars,
-                                            groupedWithPrevious = sameAuthor,
-                                            justNowLabel = justNowLabel,
-                                            longPressHint = longPressHint,
-                                            onLongPress = {
-                                                haptics?.confirm()
-                                                if (!readOnly) actionTargetMessage = msg
-                                            },
-                                            onToggleReaction = { reactionId ->
-                                                if (!readOnly) chatActions?.toggleReaction(
-                                                    roomId = detail.roomId,
-                                                    message = msg,
-                                                    reactionId = reactionId,
-                                                    currentActorId = currentActorId,
-                                                    onError = { err -> onShowToast(err.ifBlank { actionFailedToast }, null, null) },
-                                                )
-                                            },
-                                            onOpenThread = onOpenThread,
-                                            onShareAttachment = { att -> shareAttachment(att) },
-                                            sharingAttachmentIds = chatActionsState.sharingAttachmentIds,
-                                            onOpenMailCanvas = { mailController.open(it) },
-                                            onOpenHtmlPreview = { htmlPreviewTarget = it },
-                                        )
+                                        SwipeToReplyMessageContainer(
+                                            enabled = swipeReplyEnabled,
+                                            onReply = { replyToMessage(msg) },
+                                        ) {
+                                            PeerMessageRow(
+                                                message = msg,
+                                                bubbleMaxWidth = bubbleMaxWidth,
+                                                reactions = chatActionsState.effectiveReactions(msg),
+                                                isThreadView = isThreadView,
+                                                currentActorId = currentActorId,
+                                                actorAvatars = detail.actorAvatars,
+                                                groupedWithPrevious = sameAuthor,
+                                                justNowLabel = justNowLabel,
+                                                longPressHint = longPressHint,
+                                                onLongPress = {
+                                                    haptics?.confirm()
+                                                    if (!readOnly) actionTargetMessage = msg
+                                                },
+                                                onToggleReaction = { reactionId ->
+                                                    if (!readOnly) chatActions?.toggleReaction(
+                                                        roomId = detail.roomId,
+                                                        message = msg,
+                                                        reactionId = reactionId,
+                                                        currentActorId = currentActorId,
+                                                        onError = { err -> onShowToast(err.ifBlank { actionFailedToast }, null, null) },
+                                                    )
+                                                },
+                                                onOpenThread = onOpenThread,
+                                                onShareAttachment = { att -> shareAttachment(att) },
+                                                sharingAttachmentIds = chatActionsState.sharingAttachmentIds,
+                                                onOpenMailCanvas = { mailController.open(it) },
+                                                onOpenHtmlPreview = { htmlPreviewTarget = it },
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -1990,6 +2054,145 @@ private fun parseClockMinutesOrNull(stamp: String): Int? {
     val minute = parts[1].toIntOrNull() ?: return null
     if (hour !in 0..23 || minute !in 0..59) return null
     return hour * 60 + minute
+}
+
+@Composable
+private fun DirectReplyRecoveryBanner(
+    pending: PendingDirectReplyConfirmation,
+    onConfirmSend: () -> Unit,
+    onDiscard: () -> Unit,
+) {
+    val colors = TownTheme.colors
+    @Suppress("DEPRECATION")
+    val clipboard = LocalClipboardManager.current
+    val shape = RoundedCornerShape(12.dp)
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 8.dp)
+            .clip(shape)
+            .background(colors.attentionSurface)
+            .border(1.dp, colors.borderHairline, shape)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Text(
+            text = stringResource(R.string.notif_reply_banner_title, pending.roomTitle),
+            style = TownTheme.typography.meta.copy(fontWeight = FontWeight.SemiBold),
+            color = colors.ink,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Text(
+            text = pending.replyText,
+            style = TownTheme.typography.body,
+            color = colors.inkSecondary,
+            maxLines = 3,
+            overflow = TextOverflow.Ellipsis,
+        )
+        when (pending.status) {
+            DirectReplyRecoveryStatus.SENDING,
+            DirectReplyRecoveryStatus.DELIVERY_UNCERTAIN,
+            -> {
+                val isSending = pending.status == DirectReplyRecoveryStatus.SENDING
+                Text(
+                    text = stringResource(
+                        if (isSending) R.string.notif_reply_sending_status else R.string.notif_reply_uncertain_banner,
+                    ),
+                    style = TownTheme.typography.meta,
+                    color = if (isSending) colors.info else colors.danger,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .heightIn(min = 36.dp)
+                            .clip(TownTheme.shapes.control)
+                            .border(1.dp, colors.borderHairline, TownTheme.shapes.control)
+                            .clickable(role = Role.Button) {
+                                clipboard.setText(AnnotatedString(pending.replyText))
+                            }
+                            .padding(horizontal = 14.dp, vertical = 8.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = stringResource(R.string.notif_reply_copy_action),
+                            style = TownTheme.typography.meta.copy(fontWeight = FontWeight.Medium),
+                            color = colors.inkSecondary,
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .heightIn(min = 36.dp)
+                            .clip(TownTheme.shapes.control)
+                            .border(1.dp, colors.borderHairline, TownTheme.shapes.control)
+                            .clickable(role = Role.Button, onClick = onDiscard)
+                            .padding(horizontal = 14.dp, vertical = 8.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = stringResource(R.string.notif_reply_dismiss_action),
+                            style = TownTheme.typography.meta.copy(fontWeight = FontWeight.SemiBold),
+                            color = colors.ink,
+                        )
+                    }
+                }
+            }
+
+            DirectReplyRecoveryStatus.READY_TO_SEND -> {
+                pending.errorMessage?.takeIf { it.isNotBlank() }?.let { err ->
+                    Text(
+                        text = err,
+                        style = TownTheme.typography.meta,
+                        color = colors.danger,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .heightIn(min = 36.dp)
+                            .clip(TownTheme.shapes.control)
+                            .border(1.dp, colors.borderHairline, TownTheme.shapes.control)
+                            .clickable(role = Role.Button, onClick = onDiscard)
+                            .padding(horizontal = 14.dp, vertical = 8.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = stringResource(R.string.notif_reply_discard_action),
+                            style = TownTheme.typography.meta.copy(fontWeight = FontWeight.Medium),
+                            color = colors.inkSecondary,
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .heightIn(min = 36.dp)
+                            .clip(TownTheme.shapes.control)
+                            .background(colors.bubbleOwn)
+                            .clickable(role = Role.Button, onClick = onConfirmSend)
+                            .padding(horizontal = 14.dp, vertical = 8.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = stringResource(R.string.notif_reply_send_action),
+                            style = TownTheme.typography.meta.copy(fontWeight = FontWeight.SemiBold),
+                            color = colors.bubbleOwnInk,
+                        )
+                    }
+                }
+            }
+        }
+    }
 }
 
 @Preview(showBackground = true, widthDp = 390, heightDp = 844)

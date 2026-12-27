@@ -32,7 +32,7 @@ type agyResidentHarness struct {
 
 func newAgyResidentHarness(t *testing.T, mode string, extra map[string]string) *agyResidentHarness {
 	t.Helper()
-	withResidentCap(t, antigravityResidents, DefaultResidentCap)
+	ensureResidentCapAtLeast(t, antigravityResidents, DefaultResidentCap)
 	program, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -59,6 +59,7 @@ func newAgyResidentHarness(t *testing.T, mode string, extra map[string]string) *
 	for k, v := range extra {
 		env[k] = v
 	}
+	env = withFakeGoRace(env)
 	h := &agyResidentHarness{
 		t:       t,
 		dir:     dir,
@@ -160,6 +161,40 @@ func agyMCPConfig(servers map[string]string) json.RawMessage {
 	}
 	raw, _ := json.Marshal(map[string]any{"mcpServers": entries})
 	return raw
+}
+
+func TestAntigravityPrestartRunCommunicationPlaceholderRebindsWithoutRespawn(t *testing.T) {
+	target, _ := agyMCPServer(t)
+	h := newAgyResidentHarness(t, "turn", nil)
+	placeholderRun, err := h.runtime().Start(t.Context(), "", RunSpec{
+		Dir: h.dir, PrepareOnly: true, MCPServers: agyMCPConfig(map[string]string{"linger_run_comm": "http://127.0.0.1:0"}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, out := drainAgy(t, placeholderRun); !out.Parked {
+		t.Fatalf("prestart=%+v", out)
+	}
+	run, err := h.runtime().Start(t.Context(), "hello", RunSpec{
+		Dir: h.dir, MCPServers: agyMCPConfig(map[string]string{"linger_run_comm": target.URL}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, out := drainAgy(t, run); out.Status != statusCompleted {
+		t.Fatalf("adopted run=%+v", out)
+	}
+	if len(h.pids()) != 1 {
+		t.Fatalf("spawns=%d, want 1", len(h.pids()))
+	}
+	requests := h.requests()["session/new"]
+	if len(requests) != 1 {
+		t.Fatalf("session/new requests=%v", requests)
+	}
+	servers, _ := json.Marshal(requests[0]["params"].(map[string]any)["mcpServers"])
+	if strings.Contains(string(servers), "127.0.0.1:0") || !strings.Contains(string(servers), "/mcp/") {
+		t.Fatalf("adopted MCP servers=%s", servers)
+	}
 }
 
 func TestAntigravityPrestartBlankRoomAndRepeatedPrepare(t *testing.T) {
@@ -394,7 +429,7 @@ func TestAntigravityPrestartAuthenticatesWithAPIKeyWhenSignedOut(t *testing.T) {
 }
 
 func TestAntigravityPrestartIdleReclaim(t *testing.T) {
-	previous := antigravityResidents.setIdle(80 * time.Millisecond)
+	previous := antigravityResidents.setIdle(40 * time.Millisecond)
 	t.Cleanup(func() { antigravityResidents.setIdle(previous) })
 
 	// Unused prestart is reclaimed after idle delay.
@@ -427,7 +462,7 @@ func TestAntigravityPrestartIdleReclaim(t *testing.T) {
 	if _, out := drainAgy(t, run); out.Status != statusCompleted || out.ExitConfirmed {
 		t.Fatalf("adopted run=%+v", out)
 	}
-	time.Sleep(200 * time.Millisecond)
+	time.Sleep(90 * time.Millisecond)
 	proc, retiring, ok := residentEntryOf(antigravityResidents, adopted.profile.ContextKey)
 	if !ok || retiring || !proc.alive() {
 		t.Fatalf("Run-adopted process was reclaimed: ok=%v retiring=%v", ok, retiring)
@@ -570,6 +605,7 @@ func TestAntigravityPrestartSandboxParityAndUnsandboxedPromotionGuard(t *testing
 }
 
 func TestResidentSandboxFingerprintCrossRuntimeInvariants(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	tempBase := filepath.Join(root, "tmp")
 	ws := filepath.Join(root, "ws")

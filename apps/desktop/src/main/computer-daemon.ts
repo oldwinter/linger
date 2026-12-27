@@ -50,6 +50,7 @@ import {
   type AttachDesktopSocketOptions,
   type DaemonChild,
   type DaemonRestartResult,
+  type DesktopBridgeRuntimeProxy,
   type DesktopBridgeSocketPathOptions,
   type ParsedDaemonStatus,
   type PrivateSocketValidation,
@@ -82,6 +83,7 @@ export {
   type AttachDesktopSocket,
   type AttachDesktopSocketOptions,
   type DaemonChild,
+  type DesktopBridgeRuntimeProxy,
   type DesktopBridgeSocketPathOptions,
   type PrivateSocketValidation,
 };
@@ -110,7 +112,7 @@ import type {
   ComputerCredential,
   CredentialStore,
 } from "./computer-credential.js";
-import type { DesktopConfig } from "./config.js";
+import { isStandaloneGatewayInstall, type DesktopConfig } from "./config.js";
 import { applyAirgapChildEnv, isDesktopAirgapEnabled } from "./airgap-guard.js";
 import { NetworkActivityBridge } from "./network-activity.js";
 import {
@@ -156,6 +158,7 @@ export interface SpawnDaemonLaunchOptions {
   readonly desktopSocket?: string;
   readonly desktopTokenPath?: string;
   readonly gatewayOnly?: boolean;
+  readonly standaloneGateway?: boolean;
 }
 export type SpawnDaemon = (
   configFile: string,
@@ -558,6 +561,46 @@ function readExistingLocalModelsBaseDir(
   }
 }
 
+// Runner ID persisted for zero-DB Standalone Local Model Gateway boots.
+export const STANDALONE_GATEWAY_RUNNER_ID = "standalone-gateway";
+
+// The Go daemon config for zero-DB Standalone Gateway mode (no TeamHub gateway
+// URL or token required; shares the same state_directory and local_models paths
+// as full mode so upgrading preserves downloaded weights, port, and 0600 key).
+export const standaloneDaemonConfig = (
+  config: DesktopConfig,
+  options: {
+    readonly directory: string;
+    readonly defaultDisplayName?: string;
+    readonly env?: Readonly<Record<string, string>>;
+    readonly platformPath?: typeof path;
+    readonly existingLocalModelsBaseDir?: string;
+  },
+) => {
+  const platformPath = options.platformPath ?? path;
+  const envLocalModels = localmodelsToolFromEnvironment(
+    options.env,
+    platformPath,
+  );
+  const persistedBaseDir = options.existingLocalModelsBaseDir;
+  const localModels =
+    envLocalModels &&
+    persistedBaseDir &&
+    platformPath.isAbsolute(persistedBaseDir) &&
+    persistedBaseDir !== envLocalModels.baseDirectory
+      ? { ...envLocalModels, baseDirectory: persistedBaseDir }
+      : envLocalModels;
+  return {
+    runner_id: STANDALONE_GATEWAY_RUNNER_ID,
+    display_name:
+      config.displayName || options.defaultDisplayName || "LingerX Gateway",
+    standalone_gateway_only: true,
+    state_directory: platformPath.join(options.directory, "state"),
+    desktop: {},
+    ...(localModels ? { local_models: localModelsConfig(localModels) } : {}),
+  };
+};
+
 // The Go daemon config (computerconfig.Load). Owners come from the
 // credential's claims.
 export const daemonConfig = (
@@ -839,6 +882,47 @@ export const daemonConfig = (
   };
 };
 
+function lookupCaseInsensitiveEnv(
+  env: Readonly<Record<string, string | undefined>> | undefined,
+  upperKey: string,
+): string | undefined {
+  if (!env) return undefined;
+  const direct = env[upperKey]?.trim();
+  if (direct) return direct;
+  for (const [key, value] of Object.entries(env)) {
+    if (key.toUpperCase() === upperKey && value?.trim()) {
+      return value.trim();
+    }
+  }
+  return undefined;
+}
+
+function extractDesktopRuntimeProxy(
+  proxyEnv: Readonly<Record<string, string | undefined>>,
+  fallbackEnv?: Readonly<Record<string, string | undefined>>,
+): DesktopBridgeRuntimeProxy {
+  const httpsProxy =
+    lookupCaseInsensitiveEnv(proxyEnv, "LINGER_RUNTIME_HTTPS_PROXY") ??
+    lookupCaseInsensitiveEnv(proxyEnv, "HTTPS_PROXY") ??
+    lookupCaseInsensitiveEnv(fallbackEnv, "HTTPS_PROXY");
+  const httpProxy =
+    lookupCaseInsensitiveEnv(proxyEnv, "LINGER_RUNTIME_HTTP_PROXY") ??
+    lookupCaseInsensitiveEnv(proxyEnv, "HTTP_PROXY") ??
+    lookupCaseInsensitiveEnv(fallbackEnv, "HTTP_PROXY");
+  const noProxy =
+    lookupCaseInsensitiveEnv(proxyEnv, "LINGER_RUNTIME_NO_PROXY") ??
+    lookupCaseInsensitiveEnv(proxyEnv, "NO_PROXY") ??
+    lookupCaseInsensitiveEnv(fallbackEnv, "NO_PROXY");
+  return {
+    ...(httpsProxy ? { https_proxy: httpsProxy } : {}),
+    ...(httpProxy ? { http_proxy: httpProxy } : {}),
+    ...(noProxy ? { no_proxy: noProxy } : {}),
+  };
+}
+
+const DESKTOP_BRIDGE_CONNECT_TIMEOUT_REASON =
+  "desktop bridge socket connect timeout";
+
 // Runs the Go daemon as a child while this computer is enrolled, restarts it
 // with exponential backoff after a crash, and restarts it when the Computer,
 // its name or its workspace grants change. It exits with the app.
@@ -917,6 +1001,15 @@ export class ComputerDaemonModule implements Module {
   #attachedAppVersion: string | undefined;
   #attachedExecutablePath: string | undefined;
   #attachedBridgeProtocolVersion: number | undefined;
+  #attachedPid: number | undefined;
+  #activeProxy:
+    | {
+        readonly close: () => void;
+        readonly payload: DesktopBridgeRuntimeProxy;
+        readonly pid?: number;
+      }
+    | undefined;
+  #proxySyncGeneration = 0;
   #observedExecutablePath: string | undefined;
   #observedBridgeProtocolVersion: number | undefined;
   #observedAppVersion: string | undefined;
@@ -1553,6 +1646,15 @@ export class ComputerDaemonModule implements Module {
           }
           if (
             outcome === "attached" &&
+            this.#child &&
+            !this.#stopping &&
+            this.#options.resolveProxy &&
+            !this.#activeProxy
+          ) {
+            void this.#syncRuntimeProxyForChild(this.#child, this.#attachedPid);
+          }
+          if (
+            outcome === "attached" &&
             this.#pendingBinaryRotation &&
             !this.#options.deferBinaryRotationToCoordinator &&
             !this.#restartPending &&
@@ -1577,6 +1679,83 @@ export class ComputerDaemonModule implements Module {
     });
   }
 
+  #isStandaloneGatewayMode(config: DesktopConfig): boolean {
+    return isStandaloneGatewayInstall(config) && config.appMode === "gateway";
+  }
+
+  /**
+   * Stops and terminates an un-enrolled standalone gateway daemon process so a
+   * failed or timed-out standalone startup never leaves an orphan process
+   * holding the state instance lease.
+   */
+  async stopStandaloneGateway(reason = "standalone_rollback"): Promise<void> {
+    clearTimeout(this.#retry);
+    this.#restartPending = false;
+    const config = this.#ctx?.config.get();
+    if (config?.computerId) {
+      return;
+    }
+    this.#launchGeneration += 1;
+    if (this.#child) {
+      await this.#terminate({ shutdownReason: reason });
+    }
+    this.#setState("stopped");
+  }
+
+  /**
+   * Ensures the Go daemon is running in zero-DB standalone gateway mode and
+   * waits boundedly for the bridge to become ready. Used when entering
+   * Standalone Gateway from Setup or cold-booting standalone mode.
+   */
+  async ensureStandaloneGatewayStarted(timeoutMs = 12_000): Promise<boolean> {
+    if (this.#stopping || !this.#ctx) return false;
+    const config = this.#ctx.config.get();
+    if (!this.#isStandaloneGatewayMode(config)) return false;
+    if (!this.#env && this.#envReady) {
+      const resolvedEnv = await this.#envReady;
+      if (!this.#env) this.#env = resolvedEnv;
+      if (this.#stopping) return false;
+    }
+    if (!this.#env) {
+      this.#env = {};
+    }
+    if (this.#child && this.#state === "ready") {
+      return true;
+    }
+    clearTimeout(this.#retry);
+    this.#failures = 0;
+    this.#startFailures = 0;
+    this.#setFailure(undefined);
+    let launchedHere = false;
+    try {
+      if (!this.#child) {
+        launchedHere = true;
+        await this.#launch({ allowAttach: true, throwOnFailure: true });
+      }
+      if (this.#state === "ready" && this.#child) return true;
+      const ready = await this.waitUntilReady(timeoutMs);
+      if (!ready) {
+        if (
+          launchedHere ||
+          (this.#child && !this.#ctx.config.get().computerId)
+        ) {
+          await this.stopStandaloneGateway("standalone_start_timeout").catch(
+            () => undefined,
+          );
+        }
+        return false;
+      }
+      return true;
+    } catch (error) {
+      if (launchedHere || (this.#child && !this.#ctx.config.get().computerId)) {
+        await this.stopStandaloneGateway("standalone_start_failed").catch(
+          () => undefined,
+        );
+      }
+      throw error;
+    }
+  }
+
   async #tryEarlyStartupAttach(
     socketPath: string,
     generation: number,
@@ -1585,6 +1764,15 @@ export class ComputerDaemonModule implements Module {
     const ctx = this.#ctx;
     if (!ctx || this.#stopping || this.#child) return "aborted";
     const config = ctx.config.get();
+    if (this.#isStandaloneGatewayMode(config)) {
+      const result = await this.#tryAttachExistingDaemon(
+        socketPath,
+        STANDALONE_GATEWAY_RUNNER_ID,
+        generation,
+        onStatusAttached,
+      );
+      return result.outcome;
+    }
     if (!config.computerId || !config.tenantId) return "fallback";
     const credential = this.#options.credentials.read();
     if (credential?.computerId !== config.computerId) return "fallback";
@@ -1668,6 +1856,7 @@ export class ComputerDaemonModule implements Module {
       this.#restartPending = false;
     }
     const child = this.#child;
+    this.#closeActiveProxy();
     if (!child) {
       await this.#waitDriver(this.#closeDriver());
       this.#setState("stopped");
@@ -1738,7 +1927,13 @@ export class ComputerDaemonModule implements Module {
       return { acked: false, blockedCount: 0 };
     }
     const id = randomBytes(8).toString("hex");
-    return new Promise((resolve) => {
+    if (enabled) {
+      this.#closeActiveProxy();
+    }
+    const result = await new Promise<{
+      readonly acked: boolean;
+      readonly blockedCount: number;
+    }>((resolve) => {
       const timer = setTimeout(() => {
         this.#pendingAirgapAcks.delete(id);
         resolve({ acked: false, blockedCount: 0 });
@@ -1764,6 +1959,10 @@ export class ComputerDaemonModule implements Module {
         resolve({ acked: false, blockedCount: 0 });
       }
     });
+    if (!enabled && result.acked && this.#child && !this.#stopping) {
+      void this.syncRuntimeProxy();
+    }
+    return result;
   }
 
   async setRuntimeModule(
@@ -2060,6 +2259,109 @@ export class ComputerDaemonModule implements Module {
     return false;
   }
 
+  #closeActiveProxy(): void {
+    const active = this.#activeProxy;
+    this.#activeProxy = undefined;
+    this.#proxySyncGeneration += 1;
+    active?.close();
+  }
+
+  /**
+   * Opens or refreshes Desktop's loopback runtime proxy relay and pushes the
+   * active proxy settings to the connected Daemon over Desktop Bridge.
+   */
+  async syncRuntimeProxy(): Promise<void> {
+    const child = this.#child;
+    if (!child || this.#stopping) return;
+    await this.#syncRuntimeProxyForChild(
+      child,
+      this.#attachedPid ?? positiveChildPid(child.pid),
+    );
+  }
+
+  async #syncRuntimeProxyForChild(
+    child: DaemonChild,
+    observedPid?: number,
+  ): Promise<void> {
+    if (
+      this.#stopping ||
+      this.#child !== child ||
+      !this.#options.resolveProxy ||
+      isDesktopAirgapEnabled()
+    ) {
+      return;
+    }
+    const ctx = this.#ctx;
+    if (!ctx) return;
+    const config = ctx.config.get();
+    const credential = this.#options.credentials.read();
+    if (!config.computerId || !credential) return;
+
+    // If Desktop kept the spawn proxy alive across a bridge connect timeout
+    // and then attached to that exact live child PID, preserve that listener
+    // without interruption and push its live coordinates over Desktop Bridge.
+    if (
+      this.#activeProxy &&
+      observedPid !== undefined &&
+      this.#activeProxy.pid === observedPid
+    ) {
+      this.#send(child, {
+        type: "update_runtime_proxy",
+        ...this.#activeProxy.payload,
+      });
+      return;
+    }
+
+    const syncGeneration = ++this.#proxySyncGeneration;
+    const baseEnv = this.#launchEnvironment(this.#env ?? {}, config);
+    const directUrls = [
+      credential.gatewayUrl,
+      ...(config.serverUrl ? [config.serverUrl] : []),
+    ];
+    let proxy: Awaited<ReturnType<typeof openDaemonProxy>>;
+    try {
+      proxy = await openDaemonProxy(
+        baseEnv,
+        this.#options.resolveProxy,
+        directUrls,
+      );
+    } catch (error) {
+      ctx.log.warn("computer_daemon.runtime_proxy_sync_failed", {
+        error: String(error),
+      });
+      return;
+    }
+    if (
+      this.#stopping ||
+      this.#child !== child ||
+      syncGeneration !== this.#proxySyncGeneration ||
+      isDesktopAirgapEnabled()
+    ) {
+      proxy.close?.();
+      return;
+    }
+    const payload = extractDesktopRuntimeProxy(proxy.env, baseEnv);
+    const previousProxy = this.#activeProxy;
+    this.#activeProxy = proxy.close
+      ? {
+          close: proxy.close,
+          payload,
+          ...(observedPid !== undefined ? { pid: observedPid } : {}),
+        }
+      : undefined;
+    this.#send(child, {
+      type: "update_runtime_proxy",
+      ...payload,
+    });
+    if (previousProxy && previousProxy.close !== proxy.close) {
+      previousProxy.close();
+    }
+    ctx.log.info("computer_daemon.runtime_proxy_synced", {
+      source: proxy.source,
+      has_https_proxy: Boolean(payload.https_proxy),
+    });
+  }
+
   async #tryAttachExistingDaemon(
     socketPath: string,
     computerId: string,
@@ -2078,6 +2380,9 @@ export class ComputerDaemonModule implements Module {
         features: this.#options.permissions ? DAEMON_FEATURES : [],
         ...(tokenPath ? { tokenPath } : {}),
         platform: this.#platform(),
+        ...(this.#activeProxy
+          ? { runtimeProxy: this.#activeProxy.payload }
+          : {}),
       });
     } catch (error) {
       this.#ctx?.log.warn("computer_daemon.attach_failed", {
@@ -2200,6 +2505,7 @@ export class ComputerDaemonModule implements Module {
       ? firstStatus.executable_path
       : undefined;
     this.#attachedBridgeProtocolVersion = reportedProtocol;
+    this.#attachedPid = firstStatus.pid;
     this.#wireChildExit(attached);
     this.#ctx?.bus.emit("computer.bridge_connected");
     liveForward = true;
@@ -2237,6 +2543,24 @@ export class ComputerDaemonModule implements Module {
     // Notify startup callers (LocalServer / BundleStore) immediately once
     // live active work counts are known, before hashing the ~80MB binary.
     onStatusAttached?.();
+
+    // Push a live runtime proxy relay over Desktop Bridge immediately so an
+    // attached daemon surviving a Desktop restart or connect-timeout never
+    // remains pinned to a closed loopback proxy port.
+    if (
+      this.#env !== undefined &&
+      this.#options.resolveProxy &&
+      !isDesktopAirgapEnabled()
+    ) {
+      await this.#syncRuntimeProxyForChild(attached, firstStatus.pid);
+      if (
+        this.#child !== attached ||
+        this.#stopping ||
+        generation !== this.#launchGeneration
+      ) {
+        return { outcome: "aborted" };
+      }
+    }
 
     const outdated = await this.#isAttachedBinaryOutdated(firstStatus);
     if (
@@ -2294,35 +2618,45 @@ export class ComputerDaemonModule implements Module {
     let child: DaemonChild;
     let startingDriver: HostDriver | undefined;
     let closeProxy: (() => void) | undefined;
+    let proxyPayload: DesktopBridgeRuntimeProxy | undefined;
     try {
       let config = ctx.config.get();
-      if (!config.computerId || !config.tenantId) {
-        this.#setConnection("disconnected");
-        this.#setState("stopped");
-        if (options?.throwOnFailure)
-          throw new Error("Local Computer Daemon is not enrolled");
-        return;
-      }
-      const credential = this.#options.credentials.read();
-      if (credential?.computerId !== config.computerId) {
-        // Reconnecting this computer stores a new credential.
-        ctx.log.warn("computer_daemon.no_credential");
-        this.#setConnection("auth_failed");
-        this.#setState("stopped");
-        if (options?.throwOnFailure)
-          throw new Error("Local Computer Daemon credentials are unavailable");
-        return;
+      const standalone = this.#isStandaloneGatewayMode(config);
+      let credential: ComputerCredential | undefined;
+      if (!standalone) {
+        if (!config.computerId || !config.tenantId) {
+          this.#setConnection("disconnected");
+          this.#setState("stopped");
+          if (options?.throwOnFailure)
+            throw new Error("Local Computer Daemon is not enrolled");
+          return;
+        }
+        credential = this.#options.credentials.read();
+        if (credential?.computerId !== config.computerId) {
+          // Reconnecting this computer stores a new credential.
+          ctx.log.warn("computer_daemon.no_credential");
+          this.#setConnection("auth_failed");
+          this.#setState("stopped");
+          if (options?.throwOnFailure)
+            throw new Error(
+              "Local Computer Daemon credentials are unavailable",
+            );
+          return;
+        }
       }
       const socketPath = this.desktopSocketPath();
       if (socketPath && options?.allowAttach !== false) {
+        const attachId = standalone
+          ? STANDALONE_GATEWAY_RUNNER_ID
+          : config.computerId!;
         const attached = await this.#tryAttachExistingDaemon(
           socketPath,
-          config.computerId,
+          attachId,
           generation,
         );
         if (attached.outcome !== "fallback") return;
       }
-      if (this.#options.reconcileLocalmodelsRuntime) {
+      if (!standalone && this.#options.reconcileLocalmodelsRuntime) {
         const rawEnv = { ...this.#env, ...(this.#extraEnv ?? {}) };
         try {
           await this.#options.reconcileLocalmodelsRuntime(ctx, rawEnv);
@@ -2352,7 +2686,7 @@ export class ComputerDaemonModule implements Module {
       );
       if (isDesktopAirgapEnabled()) {
         env = applyAirgapChildEnv(env, true) as Record<string, string>;
-      } else if (this.#options.resolveProxy) {
+      } else if (!standalone && this.#options.resolveProxy && credential) {
         const startedAt = Date.now();
         const directUrls = [
           credential.gatewayUrl,
@@ -2364,6 +2698,7 @@ export class ComputerDaemonModule implements Module {
           directUrls,
         );
         closeProxy = proxy.close;
+        proxyPayload = extractDesktopRuntimeProxy(proxy.env, env);
         if (
           this.#stopping ||
           this.#child ||
@@ -2387,67 +2722,66 @@ export class ComputerDaemonModule implements Module {
         )
           return;
       }
-      // Resolve activeLingerHome BEFORE starting any embedded driver or writing
-      // config.json, and re-verify launch validity immediately after awaiting
-      // so a stop()/restart arriving during async home resolution never writes
-      // config.json or spawns a stale child (P1-10). Keep sync/undefined fast
-      // path free of extra microtask ticks for synchronous fake-timer callers.
-      const maybeActiveHome = this.#options.resolveLingerHome?.();
       let activeLingerHome: string | undefined;
-      if (
-        typeof maybeActiveHome === "string" ||
-        maybeActiveHome === undefined
-      ) {
-        activeLingerHome = maybeActiveHome;
-      } else {
-        activeLingerHome = await maybeActiveHome;
+      if (!standalone) {
+        // Resolve activeLingerHome BEFORE starting any embedded driver or writing
+        // config.json, and re-verify launch validity immediately after awaiting
+        // so a stop()/restart arriving during async home resolution never writes
+        // config.json or spawns a stale child (P1-10). Keep sync/undefined fast
+        // path free of extra microtask ticks for synchronous fake-timer callers.
+        const maybeActiveHome = this.#options.resolveLingerHome?.();
         if (
-          this.#stopping ||
-          this.#child ||
-          this.#driver ||
-          generation !== this.#launchGeneration
+          typeof maybeActiveHome === "string" ||
+          maybeActiveHome === undefined
         ) {
-          return;
+          activeLingerHome = maybeActiveHome;
+        } else {
+          activeLingerHome = await maybeActiveHome;
+          if (
+            this.#stopping ||
+            this.#child ||
+            this.#driver ||
+            generation !== this.#launchGeneration
+          ) {
+            return;
+          }
+          config = ctx.config.get();
+          if (
+            !config.computerId ||
+            !config.tenantId ||
+            this.#options.credentials.read()?.token !== credential!.token
+          ) {
+            return;
+          }
         }
-        config = ctx.config.get();
-        if (
-          !config.computerId ||
-          !config.tenantId ||
-          this.#options.credentials.read()?.token !== credential.token
-        ) {
-          return;
+        if (this.#options.createEmbeddedDriver) {
+          const selected = (): boolean => {
+            const current = ctx.config.get();
+            return (
+              this.#driver === driver &&
+              !this.#stopping &&
+              current.computerId === config.computerId &&
+              current.tenantId === config.tenantId
+            );
+          };
+          const driver = this.#options.createEmbeddedDriver(selected);
+          startingDriver = driver;
+          this.#driver = driver;
+          await driver.start(ctx);
+          if (this.#driver !== driver) return;
+          if (
+            !selected() ||
+            generation !== this.#launchGeneration ||
+            this.#options.credentials.read()?.token !== credential!.token
+          ) {
+            await this.#closeDriver();
+            return;
+          }
         }
       }
-      if (this.#options.createEmbeddedDriver) {
-        const selected = (): boolean => {
-          const current = ctx.config.get();
-          return (
-            this.#driver === driver &&
-            !this.#stopping &&
-            current.computerId === config.computerId &&
-            current.tenantId === config.tenantId
-          );
-        };
-        const driver = this.#options.createEmbeddedDriver(selected);
-        startingDriver = driver;
-        this.#driver = driver;
-        await driver.start(ctx);
-        if (this.#driver !== driver) return;
-        if (
-          !selected() ||
-          generation !== this.#launchGeneration ||
-          this.#options.credentials.read()?.token !== credential.token
-        ) {
-          await this.#closeDriver();
-          return;
-        }
-      }
-      const configFile = this.#writeConfig(
-        config,
-        credential,
-        env,
-        activeLingerHome,
-      );
+      const configFile = standalone
+        ? this.#writeStandaloneConfig(config, env)
+        : this.#writeConfig(config, credential!, env, activeLingerHome);
       this.#setState("starting");
       this.#setConnection("connecting");
       this.#startedAt = Date.now();
@@ -2455,34 +2789,74 @@ export class ComputerDaemonModule implements Module {
       this.#attachedAppVersion = undefined;
       this.#attachedExecutablePath = undefined;
       this.#attachedBridgeProtocolVersion = undefined;
+      this.#attachedPid = undefined;
       this.#observedExecutablePath = undefined;
       this.#observedBridgeProtocolVersion = undefined;
       this.#observedAppVersion = undefined;
       this.#resolvePendingDrainAcksUnconfirmed();
       const spawnFn = this.#spawnOverride ?? this.#options.spawn;
-      const launchEnv = {
-        ...env,
-        [TOKEN_ENV]: credential.token,
-      };
+      const launchEnv = standalone
+        ? { ...env }
+        : {
+            ...env,
+            [TOKEN_ENV]: credential!.token,
+          };
       const tokenPath = socketPath
         ? this.desktopTokenPath(socketPath)
         : undefined;
-      const gatewayOnly = Boolean(
-        this.#options.initialGatewayOnly?.() ||
-        ctx.config.get().appMode === "gateway",
-      );
+      const gatewayOnly =
+        standalone ||
+        Boolean(
+          this.#options.initialGatewayOnly?.() ||
+          ctx.config.get().appMode === "gateway",
+        );
       child = socketPath
         ? spawnFn(configFile, launchEnv, {
             desktopSocket: socketPath,
             ...(tokenPath ? { desktopTokenPath: tokenPath } : {}),
             ...(gatewayOnly ? { gatewayOnly: true } : {}),
+            ...(standalone ? { standaloneGateway: true } : {}),
           })
         : spawnFn(
             configFile,
             launchEnv,
-            gatewayOnly ? { gatewayOnly: true } : undefined,
+            gatewayOnly || standalone
+              ? {
+                  ...(gatewayOnly ? { gatewayOnly: true } : {}),
+                  ...(standalone ? { standaloneGateway: true } : {}),
+                }
+              : undefined,
           );
-      if (closeProxy) child.onExit(closeProxy);
+      const childPid = positiveChildPid(child.pid);
+      if (closeProxy) {
+        if (child.onProcessExit) {
+          const ownedClose = closeProxy;
+          const previousProxy = this.#activeProxy;
+          this.#activeProxy = {
+            close: ownedClose,
+            payload: proxyPayload ?? {},
+            ...(childPid !== undefined ? { pid: childPid } : {}),
+          };
+          previousProxy?.close();
+          child.onProcessExit(() => {
+            if (
+              this.#activeProxy &&
+              (this.#activeProxy.close === ownedClose ||
+                (childPid !== undefined && this.#activeProxy.pid === childPid))
+            ) {
+              this.#closeActiveProxy();
+            }
+          });
+        } else {
+          child.onExit(closeProxy);
+        }
+      } else if (child.onProcessExit && childPid !== undefined) {
+        child.onProcessExit(() => {
+          if (this.#activeProxy?.pid === childPid) {
+            this.#closeActiveProxy();
+          }
+        });
+      }
       closeProxy = undefined;
     } catch (error) {
       if (startingDriver && this.#driver !== startingDriver) return;
@@ -2742,6 +3116,10 @@ export class ComputerDaemonModule implements Module {
       this.#attachedAppVersion = undefined;
       this.#attachedExecutablePath = undefined;
       this.#attachedBridgeProtocolVersion = undefined;
+      this.#attachedPid = undefined;
+      if (reason !== DESKTOP_BRIDGE_CONNECT_TIMEOUT_REASON) {
+        this.#closeActiveProxy();
+      }
       this.#observedExecutablePath = undefined;
       this.#observedBridgeProtocolVersion = undefined;
       this.#observedAppVersion = undefined;
@@ -2937,14 +3315,59 @@ export class ComputerDaemonModule implements Module {
     );
     const closingDriver = this.#closeDriver();
     const child = this.#child;
-    if (!child) return this.#waitDriver(closingDriver);
+    if (!child) {
+      this.#closeActiveProxy();
+      return this.#waitDriver(closingDriver);
+    }
     this.#child = undefined;
+    this.#attachedPid = undefined;
     this.#resolvePendingDrainAcksUnconfirmed();
     this.#resetAllActivity();
     this.#setComputerUseApps([]);
     this.#setConnection("disconnected");
     await this.#terminateHandle(child, options);
+    this.#closeActiveProxy();
     await this.#waitDriver(closingDriver);
+  }
+
+  #writeStandaloneConfig(
+    config: DesktopConfig,
+    env: Readonly<Record<string, string>>,
+  ): string {
+    const directory = this.#options.directory;
+    mkdirSync(path.join(directory, "state"), { recursive: true, mode: 0o700 });
+    const file = path.join(directory, "standalone-config.json");
+    const existingLocalModelsBaseDir =
+      readExistingLocalModelsBaseDir(file) ??
+      readExistingLocalModelsBaseDir(path.join(directory, "config.json"));
+    const payload = standaloneDaemonConfig(config, {
+      directory,
+      ...(this.#options.defaultDisplayName
+        ? { defaultDisplayName: this.#options.defaultDisplayName }
+        : {}),
+      ...(existingLocalModelsBaseDir ? { existingLocalModelsBaseDir } : {}),
+      env,
+    });
+    const serialized = `${JSON.stringify(payload, null, 2)}\n`;
+    const byteLength = Buffer.byteLength(serialized, "utf8");
+    if (byteLength > MAX_COMPUTER_CONFIG_BYTES) {
+      throw new Error(
+        `Standalone gateway config exceeds maximum size (${byteLength} > ${MAX_COMPUTER_CONFIG_BYTES} bytes)`,
+      );
+    }
+    const staged = `${file}.${randomBytes(4).toString("hex")}.tmp`;
+    try {
+      writeFileSync(staged, serialized, { mode: 0o600 });
+      renameSync(staged, file);
+    } catch (err) {
+      try {
+        unlinkSync(staged);
+      } catch {
+        // Ignore cleanup errors for staged file.
+      }
+      throw err;
+    }
+    return file;
   }
 
   #writeConfig(
@@ -2957,7 +3380,11 @@ export class ComputerDaemonModule implements Module {
     mkdirSync(path.join(directory, "state"), { recursive: true, mode: 0o700 });
     const file = path.join(directory, "config.json");
     const existingMirror = readExistingAssistantWorkspacesMirror(file);
-    const existingLocalModelsBaseDir = readExistingLocalModelsBaseDir(file);
+    const existingLocalModelsBaseDir =
+      readExistingLocalModelsBaseDir(file) ??
+      readExistingLocalModelsBaseDir(
+        path.join(directory, "standalone-config.json"),
+      );
     const payload = daemonConfig(config, credential, {
       directory,
       cuaSocket: this.#driver?.socket,
@@ -3189,6 +3616,7 @@ function spawnDetachedSocketDaemon(
   logOptions?: SpawnDaemonOptions,
   desktopTokenPath?: string,
   gatewayOnly = false,
+  standaloneGateway = false,
 ): DaemonChild {
   const platform = logOptions?.platform ?? process.platform;
   const spawnProcess = logOptions?.spawnProcess ?? spawn;
@@ -3235,6 +3663,7 @@ function spawnDetachedSocketDaemon(
   try {
     const argv = ["--config", configFile, "--desktop-socket", desktopSocket];
     if (gatewayOnly) argv.push("--gateway-only");
+    if (standaloneGateway) argv.push("--standalone-gateway");
     child = spawnProcess(executable, argv, {
       cwd: path.dirname(configFile),
       env,
@@ -3253,6 +3682,7 @@ function spawnDetachedSocketDaemon(
   const lines: ((line: string) => void)[] = [];
   const queuedLines: string[] = [];
   const exits: ((code: number | null, reason?: string) => void)[] = [];
+  const processExits: ((code: number | null) => void)[] = [];
   const pendingWrites: string[] = [];
   let helloFeatures: string[] = [];
   let socket: Socket | undefined;
@@ -3265,6 +3695,7 @@ function spawnDetachedSocketDaemon(
   let hasConnected = false;
   let reconnectAttempts = 0;
   let exited: { code: number | null; reason?: string } | undefined;
+  let processExited: { code: number | null } | undefined;
   let spawnError: string | undefined;
 
   const clearTimers = (): void => {
@@ -3278,6 +3709,12 @@ function spawnDetachedSocketDaemon(
     }
   };
 
+  const notifyProcessExit = (code: number | null): void => {
+    if (processExited) return;
+    processExited = { code };
+    for (const listener of processExits.splice(0)) listener(code);
+  };
+
   const notifyExit = (code: number | null, reason?: string): void => {
     if (exited || detached) return;
     clearTimers();
@@ -3285,6 +3722,16 @@ function spawnDetachedSocketDaemon(
     rl = undefined;
     if (socket && !socket.destroyed) socket.destroy();
     socket = undefined;
+    if (
+      reason === DESKTOP_BRIDGE_CONNECT_TIMEOUT_REASON &&
+      child.exitCode === null &&
+      child.signalCode === null
+    ) {
+      // Child is still starting up: do not kill its process or fire
+      // processExits; unref so Desktop can still exit cleanly while keeping
+      // the OS exit listener attached for proxy lifecycle tracking.
+      child.unref?.();
+    }
     const effectiveReason = reason ?? readDetachedLogReason(logFile, logOffset);
     exited = { code, ...(effectiveReason ? { reason: effectiveReason } : {}) };
     for (const listener of exits.splice(0))
@@ -3292,11 +3739,13 @@ function spawnDetachedSocketDaemon(
   };
 
   const onChildError = (error: Error): void => {
+    notifyProcessExit(null);
     if (detached) return;
     spawnError = `spawn failed: ${String(error)}`;
     notifyExit(null, spawnError);
   };
   const onChildExit = (code: number | null): void => {
+    notifyProcessExit(code);
     if (detached) return;
     notifyExit(code, spawnError);
   };
@@ -3428,6 +3877,10 @@ function spawnDetachedSocketDaemon(
       if (exited) listener(exited.code, exited.reason);
       else exits.push(listener);
     },
+    onProcessExit: (listener) => {
+      if (processExited) listener(processExited.code);
+      else processExits.push(listener);
+    },
     onLine: (listener) => {
       lines.push(listener);
       if (lines.length === 1 && queuedLines.length > 0) {
@@ -3528,6 +3981,7 @@ function spawnDetachedSocketDaemon(
       detached = true;
       clearTimers();
       exits.length = 0;
+      processExits.length = 0;
       pendingWrites.length = 0;
       rl?.close();
       rl = undefined;
@@ -3561,6 +4015,7 @@ export const spawnDaemon =
         logOptions,
         launchOptions.desktopTokenPath,
         Boolean(launchOptions.gatewayOnly),
+        Boolean(launchOptions.standaloneGateway),
       );
     }
     const spawnProcess = logOptions?.spawnProcess ?? spawn;
@@ -3568,6 +4023,7 @@ export const spawnDaemon =
     mkdirSync(path.dirname(logFile), { recursive: true, mode: 0o700 });
     const argv = ["--config", configFile];
     if (launchOptions?.gatewayOnly) argv.push("--gateway-only");
+    if (launchOptions?.standaloneGateway) argv.push("--standalone-gateway");
     const child = spawnProcess(executable, argv, {
       cwd: path.dirname(configFile),
       env,

@@ -1,0 +1,20 @@
+{
+  "questionFolderUxLingerx": {
+    "expandQuestion": "展开全文",
+    "collapseQuestion": "收起",
+    "backToDraft": "回到草稿",
+    "stickyQuestionAria": "第 {current} / {total} 题：{question}。{action}",
+    "stickySingleQuestionAria": "当前问题：{question}。{action}",
+    "questionPreviewLabel": "完整问题",
+    "submitShortcutHint": "按 {shortcut} 提交",
+    "folderNeedsYouAria": {
+      "other": "查看分组「{folder}」中 {count} 项待你处理请求"
+    },
+    "folderNeedsYouTooltipHeader": {
+      "other": "{count} 项正在等待你回复"
+    },
+    "folderNeedsYouTooltipHelperWaiting": "{name} 正在等待你回复",
+    "folderNeedsYouTooltipMoreHelpers": "另有 {count} 项等待处理",
+    "folderNeedsYouTooltipJumpHint": "点击直接跳转，不展开分组"
+  }
+}

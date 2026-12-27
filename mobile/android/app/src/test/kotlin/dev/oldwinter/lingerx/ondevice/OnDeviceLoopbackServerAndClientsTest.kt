@@ -311,6 +311,7 @@ class OnDeviceLoopbackServerAndClientsTest {
                 val storage = OnDeviceModelStorage(
                     tempDir,
                     availableStorageProvider = { Long.MAX_VALUE },
+                    allowLoopbackHttpForTest = true,
                 )
                 val spec = OnDeviceModelSpec(
                     id = "test-model",

@@ -1,4 +1,8 @@
 import {
+  clearArtifactLastViewedHistory,
+  hasArtifactLastViewedHistory,
+} from "@/features/artifacts/artifact-last-viewed";
+import {
   clearBatchRows,
   hasBatchRows,
 } from "@/features/agents/batch-rows/batch-storage";
@@ -114,6 +118,10 @@ import {
   clearSidebarStreamPreferences,
   hasSidebarStreamPreferences,
 } from "@/features/rooms/sidebar-stream-lingerx/sidebar-stream-storage";
+import {
+  clearRememberedAgentModelReasoningEfforts,
+  hasRememberedAgentModelReasoningEfforts,
+} from "@/features/rooms/members/model-reasoning-effort-memory";
 
 export type BrowserActors = readonly TeamHubActor[] | undefined;
 
@@ -321,5 +329,17 @@ export const browserPreferences: readonly BrowserPreference[] = [
     hasAnything: hasSidebarStreamPreferences,
     label: "Sidebar view mode and visible sections",
     module: "features/rooms/sidebar-stream-lingerx/sidebar-stream-storage.ts",
+  },
+  {
+    clear: clearRememberedAgentModelReasoningEfforts,
+    hasAnything: hasRememberedAgentModelReasoningEfforts,
+    label: "Remembered thinking depth per Agent and model",
+    module: "features/rooms/members/model-reasoning-effort-memory.ts",
+  },
+  {
+    clear: clearArtifactLastViewedHistory,
+    hasAnything: hasArtifactLastViewedHistory,
+    label: "Last-viewed artifact versions",
+    module: "features/artifacts/artifact-last-viewed.ts",
   },
 ];

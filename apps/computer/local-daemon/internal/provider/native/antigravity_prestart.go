@@ -38,7 +38,8 @@ func (r *antigravityRuntime) prestart(ctx context.Context, spec RunSpec, program
 	if hookEP != nil {
 		hookDir = hookEP.Dir()
 	}
-	wantShape := antigravityShapeFor(program, r.profile, spec, hookDir, "", false)
+	mcpShape, _, mcpEligible := residentMCPShape(spec.MCPServers)
+	wantShape := antigravityShapeFor(program, r.profile, spec, hookDir, mcpShape, mcpEligible)
 
 	live, fields := antigravityResidents.peek(key, antigravityMismatch(wantShape, spec))
 	if live && len(fields) == 0 {
@@ -71,7 +72,7 @@ func (r *antigravityRuntime) prestart(ctx context.Context, spec RunSpec, program
 		return nil, err
 	}
 	releaseAllTemp := chainAntigravityCleanup(launchEnv.cleanup, releaseTemp)
-	proc, err := startACP(profileInvocation(program, nil, r.profile.Env).WithSandbox(launchEnv.sandboxPolicy, r.profile.SandboxApplyOptions, r.profile.OnSandboxCleanup), spec.Dir, r.profile.Logger, nil, launchEnv.launchArgs...)
+	proc, err := startACP(antigravityInvocation(program, r.profile, launchEnv), spec.Dir, r.profile.Logger, nil, launchEnv.launchArgs...)
 	if err != nil {
 		if releaseAllTemp != nil {
 			_ = releaseAllTemp()

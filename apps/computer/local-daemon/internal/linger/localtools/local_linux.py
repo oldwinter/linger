@@ -2381,7 +2381,6 @@ def _enumerate_x11_windows():
 
 
 def list_x11_windows():
-    """List open X11 desktop windows with pid, title, app_name, bounds, and active flag."""
     active_win = active_window()
     wids = _enumerate_x11_windows()
     if active_win.isdigit() and int(active_win) > 0 and int(active_win) not in wids:
@@ -2393,27 +2392,23 @@ def list_x11_windows():
             continue
         geom = _window_geometry(wid)
         if geom is None and not _window_exists(wid):
-            # Transient window disappeared after enumeration; skip cleanly.
             continue
-        pid = _window_pid(wid)
-        title = _window_title(wid)
-        res_name, res_class = _window_wm_class(wid)
-        app_name = atspi_names.get(pid) or res_class or res_name or _proc_comm(pid)
+        pid, title = _window_pid(wid), _window_title(wid)
+        rn, rc = _window_wm_class(wid)
+        cls = rc or rn or ""
         is_active = active_win == str(wid)
         entry = {
-            "window_id": wid,
-            "pid": pid,
-            "title": title,
-            "app_name": app_name,
-            "is_on_screen": not _window_is_hidden(wid),
-            "active": is_active,
+            "window_id": wid, "pid": pid, "title": title,
+            "app_name": atspi_names.get(pid) or cls or _proc_comm(pid),
+            "class": cls, "wm_class": f"{rn}.{rc}" if rn and rc else cls,
+            "is_on_screen": not _window_is_hidden(wid), "active": is_active,
             "z_index": len(wids) + 1 if is_active else idx + 1,
         }
         if geom is not None:
             gx, gy, gw, gh = geom
             entry["bounds"] = {"x": gx, "y": gy, "width": gw, "height": gh}
         windows.append(entry)
-    windows.sort(key=lambda item: (1 if item["active"] else 0, item["z_index"], item["window_id"]), reverse=True)
+    windows.sort(key=lambda w: (1 if w["active"] else 0, w["z_index"], w["window_id"]), reverse=True)
     return windows
 
 

@@ -64,6 +64,7 @@ import dev.oldwinter.lingerx.core.TerminalMachineOption
 import dev.oldwinter.lingerx.core.TerminalStatusFilter
 import dev.oldwinter.lingerx.core.TerminalsController
 import dev.oldwinter.lingerx.core.TerminalsLogic
+import dev.oldwinter.lingerx.ui.components.PullToRefreshThresholdHaptic
 import dev.oldwinter.lingerx.ui.components.TownBadge
 import dev.oldwinter.lingerx.ui.components.TownCompactButton
 import dev.oldwinter.lingerx.ui.components.TownCompactIconButton
@@ -107,6 +108,7 @@ fun TerminalsScreen(
     val filtered = listState.filteredTerminals
     val machineOptions = listState.machineOptions
     val pullState = rememberPullToRefreshState()
+    PullToRefreshThresholdHaptic(pullState)
 
     val statusTabs = listOf(
         TownTabItem(

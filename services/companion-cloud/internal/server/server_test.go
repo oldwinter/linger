@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -19,6 +20,7 @@ import (
 )
 
 func TestFullHTTPFlowCloudMode(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	root := t.TempDir()
 
@@ -31,6 +33,7 @@ func TestFullHTTPFlowCloudMode(t *testing.T) {
 	if err != nil {
 		t.Fatalf("new app: %v", err)
 	}
+	app.Auth.SetScryptCostForTest(128)
 	defer app.Close()
 
 	srv := httptest.NewServer(app.Handler())
@@ -207,6 +210,7 @@ func TestFullHTTPFlowCloudMode(t *testing.T) {
 }
 
 func TestSyncHTTPQuota402AndBlobTooLarge413(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	root := t.TempDir()
 
@@ -223,6 +227,7 @@ func TestSyncHTTPQuota402AndBlobTooLarge413(t *testing.T) {
 	if err != nil {
 		t.Fatalf("new app: %v", err)
 	}
+	app.Auth.SetScryptCostForTest(128)
 	defer app.Close()
 
 	srv := httptest.NewServer(app.Handler())
@@ -270,6 +275,7 @@ func TestSyncHTTPQuota402AndBlobTooLarge413(t *testing.T) {
 }
 
 func TestSecurityRegressionsIssue1093EndToEndHTTP(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	root := t.TempDir()
 
@@ -285,6 +291,7 @@ func TestSecurityRegressionsIssue1093EndToEndHTTP(t *testing.T) {
 	if err != nil {
 		t.Fatalf("new app: %v", err)
 	}
+	app.Auth.SetScryptCostForTest(128)
 	defer app.Close()
 
 	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
@@ -313,8 +320,21 @@ func TestSecurityRegressionsIssue1093EndToEndHTTP(t *testing.T) {
 		return out.User.ID, out.AccessToken
 	}
 
-	userAID, tokenA := registerUser("user-a@example.com")
-	userBID, tokenB := registerUser("user-b@example.com")
+	var (
+		userAID, tokenA string
+		userBID, tokenB string
+		regWG           sync.WaitGroup
+	)
+	regWG.Add(2)
+	go func() {
+		defer regWG.Done()
+		userAID, tokenA = registerUser("user-a@example.com")
+	}()
+	go func() {
+		defer regWG.Done()
+		userBID, tokenB = registerUser("user-b@example.com")
+	}()
+	regWG.Wait()
 
 	// 1. Cross-tenant / unknown relay host revoke IDOR must fail with 404 (not 200).
 	const victimHostID = "0123456789abcdef0123456789abcdef"

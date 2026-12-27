@@ -62,6 +62,14 @@ var antigravityOAuthFiles = [...]string{
 
 var antigravitySeedFiles = append(antigravityOAuthFiles[:], antigravitySettingsFile)
 
+// AntigravityOAuthFileNames returns the Antigravity OAuth token filenames in
+// precedence order. Each caller gets a fresh slice.
+func AntigravityOAuthFileNames() []string {
+	files := make([]string, len(antigravityOAuthFiles))
+	copy(files, antigravityOAuthFiles[:])
+	return files
+}
+
 // AntigravityOAuthFilesAndMarkers returns the app data filenames for file
 // logins and their per-file source digests. Each caller gets a fresh slice.
 func AntigravityOAuthFilesAndMarkers() []string {
@@ -164,6 +172,10 @@ type AntigravityRuntimeHomeOptions struct {
 	// UseHostKeychain pins the native CLI to the same credential store used
 	// for quota attribution. A leftover file can belong to a previous login.
 	UseHostKeychain bool
+	// SkipKeychainProjection skips writing Keychain-projected OAuth files into
+	// the persistent Runtime home (used by read_only_sweep, which projects
+	// directly into its ephemeral opTemp sweep directory and burns it on exit).
+	SkipKeychainProjection bool
 	// ExpectedAccountKeyHash holds the effective Antigravity account hash last
 	// observed for the active executable (such as a locked wrapper account).
 	// When an isolated home's token holds a different parseable account from
@@ -288,9 +300,22 @@ func PrepareAntigravityRuntimeHomeWithOptions(
 		}
 	}
 
+	retired := false
+	retireOnce := func() error {
+		if retired || retireResident == nil {
+			return nil
+		}
+		if err := retireResident(home.Path); err != nil {
+			return err
+		}
+		retired = true
+		return nil
+	}
+
 	var tokenSource, unifiedTokenSource, unifiedSessionSource []byte
+	keychainProjected := false
 	retain := options.IndependentWrapper
-	if options.PreserveLogin || retain {
+	if !options.UseHostKeychain && (options.PreserveLogin || retain) {
 		for _, name := range antigravityOAuthFiles {
 			info, err := homeRoot.Lstat(filepath.Join(appDataRel, name))
 			if errors.Is(err, os.ErrNotExist) {
@@ -302,10 +327,44 @@ func PrepareAntigravityRuntimeHomeWithOptions(
 			retain = true
 		}
 	}
+	skipOAuthReconcile := options.UseHostKeychain && options.SkipKeychainProjection
 	if options.UseHostKeychain {
 		// A native binary can replace a script at the same path. Its old
 		// wrapper identity must not keep an isolated file login alive.
+		retain = false
 		options.AdoptedAccountKeyHash = ""
+		if !options.SkipKeychainProjection && shouldProjectAntigravityHostKeychain(environment) {
+			keychainProjected = true
+			rawSecret, secretErr := readAntigravityKeychainSecretForLaunch(ctx)
+			switch {
+			case errors.Is(secretErr, ErrAntigravityKeychainItemNotFound):
+				// User signed out of host Keychain (exit 44): clear all 3
+				// projected OAuth files with zero fallback to host files.
+			case secretErr != nil:
+				// Fail closed on locked keychain, timeout, or denied ACL: wipe
+				// any stale projected OAuth files first and return only a
+				// static sanitized error.
+				sanitized := sanitizeAntigravityKeychainLaunchError(secretErr)
+				if purgeErr := purgeProjectedAntigravityOAuthFiles(homeRoot, appDataRel, retireOnce); purgeErr != nil {
+					return nil, fmt.Errorf("%w: %w", sanitized, ErrAntigravityKeychainPurgeFailed)
+				}
+				return nil, sanitized
+			default:
+				projected, decodeErr := decodeAntigravityKeychainSecretPayload(rawSecret)
+				if decodeErr != nil {
+					if purgeErr := purgeProjectedAntigravityOAuthFiles(homeRoot, appDataRel, retireOnce); purgeErr != nil {
+						return nil, fmt.Errorf("%w: %w", ErrAntigravityKeychainSecretMalformed, ErrAntigravityKeychainPurgeFailed)
+					}
+					return nil, ErrAntigravityKeychainSecretMalformed
+				}
+				if projected.Unified {
+					unifiedTokenSource = projected.RawJSON
+					unifiedSessionSource = []byte(antigravityUnifiedSessionMarkerValue)
+				} else {
+					tokenSource = projected.RawJSON
+				}
+			}
+		}
 	} else if !retain {
 		tokenSource, err = readAntigravitySeedFileFromRoot(sourceRoot, antigravityOAuthTokenFile)
 		if err != nil {
@@ -333,18 +392,6 @@ func PrepareAntigravityRuntimeHomeWithOptions(
 	}
 	isolatedHome := AntigravityIsIsolatedHome(environment)
 
-	retired := false
-	retireOnce := func() error {
-		if retired || retireResident == nil {
-			return nil
-		}
-		if err := retireResident(home.Path); err != nil {
-			return err
-		}
-		retired = true
-		return nil
-	}
-
 	// Keep a wrapper's login as one unit. In particular, never attach a
 	// different host's unified session to a retained legacy token.
 	if !retain && options.AdoptedAccountKeyHash != "" {
@@ -353,29 +400,38 @@ func PrepareAntigravityRuntimeHomeWithOptions(
 			return nil, err
 		}
 	}
-	if options.IndependentWrapper && options.ConfirmedIndependent != nil && !options.PreserveLogin {
+	if !options.UseHostKeychain && options.IndependentWrapper && options.ConfirmedIndependent != nil && !options.PreserveLogin {
 		retain, err = options.retainIndependentLogin(homeRoot, appDataRel, retireOnce)
 		if err != nil {
 			return nil, err
 		}
 	}
-	if !retain {
+	if !retain && !skipOAuthReconcile {
 		repair := antigravityTokenDriftedToDifferentAccount(homeRoot, filepath.Join(appDataRel, antigravityOAuthTokenFile), tokenSource, options.ExpectedAccountKeyHash) ||
 			antigravityTokenDriftedToDifferentAccount(homeRoot, filepath.Join(appDataRel, antigravityUnifiedOAuthTokenFile), unifiedTokenSource, options.ExpectedAccountKeyHash)
 		// A child-created unified login is a refresh of the current grant
 		// only while its host source is unchanged. Its own absent marker
 		// alone cannot distinguish a refresh from logout or replacement.
-		replace := options.UseHostKeychain || options.IndependentWrapper || repair
-		for _, file := range []struct {
-			name string
-			data []byte
-		}{
-			{antigravityOAuthTokenFile, tokenSource},
-			{antigravityUnifiedOAuthTokenFile, unifiedTokenSource},
-			{antigravityUnifiedOAuthSessionFile, unifiedSessionSource},
-		} {
-			if err := reconcileAntigravityLoginFile(homeRoot, appDataRel, file.name, file.data, &replace, retireOnce); err != nil {
+		replace := (options.UseHostKeychain && !keychainProjected) || options.IndependentWrapper || repair
+		if keychainProjected && tokenSource == nil && unifiedTokenSource == nil && unifiedSessionSource == nil {
+			if err := purgeProjectedAntigravityOAuthFiles(homeRoot, appDataRel, retireOnce); err != nil {
 				return nil, err
+			}
+		} else {
+			for _, file := range []struct {
+				name string
+				data []byte
+			}{
+				{antigravityOAuthTokenFile, tokenSource},
+				{antigravityUnifiedOAuthTokenFile, unifiedTokenSource},
+				{antigravityUnifiedOAuthSessionFile, unifiedSessionSource},
+			} {
+				if err := reconcileAntigravityLoginFileWithMode(homeRoot, appDataRel, file.name, file.data, keychainProjected, &replace, retireOnce); err != nil {
+					if keychainProjected && file.data == nil {
+						return nil, ErrAntigravityKeychainPurgeFailed
+					}
+					return nil, err
+				}
 			}
 		}
 	}
@@ -771,9 +827,29 @@ func AntigravityAuthFingerprint(environment map[string]string) string {
 	return auth
 }
 
+// AntigravityAuthFingerprintForMode hashes the active Antigravity resident
+// auth identity for an explicit credential storage mode. When useHostKeychain
+// is true and macOS Keychain is active, host antigravity-oauth-token* files
+// are never read; when Keychain metadata reports exit 44 (not found), it
+// falls back to file-store hashing. When useHostKeychain is false (custom
+// file-mode wrapper or mode-agnostic monitor), host file-store OAuth tokens
+// remain tracked.
+func AntigravityAuthFingerprintForMode(environment map[string]string, useHostKeychain bool) string {
+	auth, _ := AntigravitySessionFingerprintsForMode(environment, useHostKeychain)
+	return auth
+}
+
 // AntigravitySessionFingerprints derives the launch signature and the
 // monitor's account fingerprint from the very same host observation.
 func AntigravitySessionFingerprints(environment map[string]string) (string, string) {
+	return AntigravitySessionFingerprintsForMode(environment, false)
+}
+
+// AntigravitySessionFingerprintsForMode derives the launch signature and the
+// account fingerprint for an explicit credential storage mode. When
+// useHostKeychain is true and macOS Keychain is active, host
+// antigravity-oauth-token* files are never read.
+func AntigravitySessionFingerprintsForMode(environment map[string]string, useHostKeychain bool) (string, string) {
 	sourceDir := AntigravityUserAppDataDir(environment)
 	if sourceDir == "" {
 		return "", ""
@@ -783,13 +859,18 @@ func AntigravitySessionFingerprints(environment map[string]string) (string, stri
 	both := io.MultiWriter(sum, account)
 	keychain, _ := writeAntigravityStableKeychainIdentityHash(both, environment, sourceDir, false)
 	writeAntigravityKeyringMarkerHash(both, environment, sourceDir)
-	data, err := readAntigravityOAuthTokenSeed(environment, sourceDir)
-	// A wrapper may consume the file, so resident reuse must still track
-	// its grant. An unused file cannot invalidate a Keychain cooldown.
-	if !keychain {
-		writeStableTokenHash(account, data, err)
+	// When native macOS Keychain mode is selected (useHostKeychain=true) and
+	// Keychain is active, never read host antigravity-oauth-token* files.
+	// File-mode fallback (keychain=false, e.g. exit 44) and custom file
+	// wrappers / mode-agnostic callers (useHostKeychain=false) still track
+	// the host file while never letting an unused file alter Keychain cooldowns.
+	if !keychain || !useHostKeychain {
+		data, err := readAntigravityOAuthTokenSeed(environment, sourceDir)
+		if !keychain {
+			writeStableTokenHash(account, data, err)
+		}
+		writeAntigravityResidentTokenIdentityHash(sum, data, err)
 	}
-	writeAntigravityResidentTokenIdentityHash(sum, data, err)
 	writeAntigravitySanitizedSettingsHash(sum, environment, sourceDir)
 	return hex.EncodeToString(sum.Sum(nil)), hex.EncodeToString(account.Sum(nil))
 }
@@ -1318,6 +1399,139 @@ func antigravityAuthSourceDigest(source []byte) string {
 	return hex.EncodeToString(sum.Sum(nil))
 }
 
+func antigravityKeychainProjectedSourceDigest(source []byte) string {
+	sum := sha256.New()
+	if source == nil {
+		_, _ = sum.Write([]byte("keychain-absent\x00"))
+	} else if digest, ok := antigravityTokenSessionDigest(source); ok {
+		_, _ = fmt.Fprintf(sum, "keychain-session\x00%s", digest)
+	} else {
+		_, _ = sum.Write([]byte("keychain-present\x00"))
+		_, _ = sum.Write(source)
+	}
+	return antigravityKeychainProjectedPrefix + hex.EncodeToString(sum.Sum(nil))
+}
+
+// AntigravityRuntimeHomeKeychainProjected reports whether runtimeHome was
+// reconciled via active-launch host-Keychain projection (indicated by the
+// domain-prefixed `keychain-projected:` source marker).
+func AntigravityRuntimeHomeKeychainProjected(runtimeHome string) bool {
+	trimmed := strings.TrimSpace(runtimeHome)
+	if trimmed == "" {
+		return false
+	}
+	root, err := openRealDirRoot(AntigravityAppDataDir(trimmed))
+	if err != nil || root == nil {
+		return false
+	}
+	defer root.Close()
+	for _, name := range antigravityOAuthFiles {
+		markerName := antigravityLoginMarker("", name)
+		info, lstatErr := root.Lstat(markerName)
+		if lstatErr != nil || !info.Mode().IsRegular() || info.Size() > 256 {
+			continue
+		}
+		data, readErr := root.ReadFile(markerName)
+		if readErr == nil && strings.HasPrefix(strings.TrimSpace(string(data)), antigravityKeychainProjectedPrefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// ProjectAntigravityKeychainTokenIntoAppDataDir projects the single active
+// `gemini/antigravity` macOS Keychain OAuth token into an isolated appDataDir
+// during active launch (such as a read_only_sweep). It never reads host
+// `antigravity-oauth-token*` files.
+func ProjectAntigravityKeychainTokenIntoAppDataDir(
+	ctx context.Context,
+	appDataDir string,
+	environment map[string]string,
+) (bool, error) {
+	if !shouldProjectAntigravityHostKeychain(environment) {
+		return false, nil
+	}
+	if err := privatefs.EnsureDir(appDataDir); err != nil {
+		return false, wrapRuntimeHomeUnwritable("prepare Antigravity app data directory", err)
+	}
+	appDataRoot, err := openProjectionRoot(appDataDir)
+	if err != nil {
+		return false, wrapRuntimeHomeUnwritable("open Antigravity app data directory", err)
+	}
+	defer appDataRoot.Close()
+
+	var tokenSource, unifiedTokenSource, unifiedSessionSource []byte
+	rawSecret, secretErr := readAntigravityKeychainSecretForLaunch(ctx)
+	switch {
+	case errors.Is(secretErr, ErrAntigravityKeychainItemNotFound):
+	case secretErr != nil:
+		sanitized := sanitizeAntigravityKeychainLaunchError(secretErr)
+		if purgeErr := purgeProjectedAntigravityOAuthFiles(appDataRoot, ".", func() error { return nil }); purgeErr != nil {
+			return false, fmt.Errorf("%w: %w", sanitized, ErrAntigravityKeychainPurgeFailed)
+		}
+		return false, sanitized
+	default:
+		projected, decodeErr := decodeAntigravityKeychainSecretPayload(rawSecret)
+		if decodeErr != nil {
+			if purgeErr := purgeProjectedAntigravityOAuthFiles(appDataRoot, ".", func() error { return nil }); purgeErr != nil {
+				return false, fmt.Errorf("%w: %w", ErrAntigravityKeychainSecretMalformed, ErrAntigravityKeychainPurgeFailed)
+			}
+			return false, ErrAntigravityKeychainSecretMalformed
+		}
+		if projected.Unified {
+			unifiedTokenSource = projected.RawJSON
+			unifiedSessionSource = []byte(antigravityUnifiedSessionMarkerValue)
+		} else {
+			tokenSource = projected.RawJSON
+		}
+	}
+	replace := true
+	noopRetire := func() error { return nil }
+	if tokenSource == nil && unifiedTokenSource == nil && unifiedSessionSource == nil {
+		if err := purgeProjectedAntigravityOAuthFiles(appDataRoot, ".", noopRetire); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	for _, file := range []struct {
+		name string
+		data []byte
+	}{
+		{antigravityOAuthTokenFile, tokenSource},
+		{antigravityUnifiedOAuthTokenFile, unifiedTokenSource},
+		{antigravityUnifiedOAuthSessionFile, unifiedSessionSource},
+	} {
+		if err := reconcileAntigravityLoginFileWithMode(appDataRoot, ".", file.name, file.data, true, &replace, noopRetire); err != nil {
+			if file.data == nil {
+				return false, ErrAntigravityKeychainPurgeFailed
+			}
+			return false, wrapRuntimeHomeUnwritable("project Antigravity Keychain file "+file.name, err)
+		}
+	}
+	return true, nil
+}
+
+func sanitizeAntigravityKeychainLaunchError(err error) error {
+	if errors.Is(err, ErrAntigravityKeychainSecretMalformed) {
+		return ErrAntigravityKeychainSecretMalformed
+	}
+	return ErrAntigravityKeychainSecretUnavailable
+}
+
+func purgeProjectedAntigravityOAuthFiles(homeRoot *os.Root, appDataRel string, retireOnce func() error) error {
+	replace := true
+	var firstErr error
+	for _, name := range antigravityOAuthFiles {
+		if err := reconcileAntigravityLoginFileWithMode(homeRoot, appDataRel, name, nil, true, &replace, retireOnce); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if firstErr != nil {
+		return ErrAntigravityKeychainPurgeFailed
+	}
+	return nil
+}
+
 func antigravityLoginMarker(dir, name string) string {
 	marker := antigravityAuthSourceFile
 	if name != antigravityOAuthTokenFile {
@@ -1327,9 +1541,16 @@ func antigravityLoginMarker(dir, name string) string {
 }
 
 func reconcileAntigravityLoginFile(homeRoot *os.Root, appDataRel, name string, source []byte, replace *bool, retireOnce func() error) error {
+	return reconcileAntigravityLoginFileWithMode(homeRoot, appDataRel, name, source, false, replace, retireOnce)
+}
+
+func reconcileAntigravityLoginFileWithMode(homeRoot *os.Root, appDataRel, name string, source []byte, keychainProjected bool, replace *bool, retireOnce func() error) error {
 	fileRel := filepath.Join(appDataRel, name)
 	markerRel := antigravityLoginMarker(appDataRel, name)
 	sourceDigest := antigravityAuthSourceDigest(source)
+	if keychainProjected {
+		sourceDigest = antigravityKeychainProjectedSourceDigest(source)
+	}
 	var previousMarker string
 	if markerInfo, err := homeRoot.Lstat(markerRel); err == nil {
 		if markerInfo.Mode().IsRegular() && markerInfo.Size() <= 256 {
@@ -1350,8 +1571,17 @@ func reconcileAntigravityLoginFile(homeRoot *os.Root, appDataRel, name string, s
 	if previousMarker != "" && previousMarker != sourceDigest {
 		*replace = true
 	}
+	if keychainProjected && source == nil {
+		return reconcileAbsentAntigravityLogin(homeRoot, fileRel, markerRel, previousMarker, sourceDigest, destExists, retireOnce)
+	}
 	if !*replace && previousMarker == sourceDigest && destExists && destInfo.Mode().IsRegular() &&
-		(name != antigravityOAuthTokenFile || source != nil && (destInfo.Size() > 0 || len(source) == 0)) {
+		(keychainProjected && destInfo.Size() > 0 ||
+			!keychainProjected && (name != antigravityOAuthTokenFile || source != nil && (destInfo.Size() > 0 || len(source) == 0))) {
+		if runtime.GOOS != "windows" && destInfo.Mode().Perm() != 0o600 {
+			if err := homeRoot.Chmod(fileRel, 0o600); err != nil {
+				return err
+			}
+		}
 		return nil
 	}
 	if source == nil {
@@ -1470,8 +1700,13 @@ func antigravityWrapperOwnsLogin(homeRoot *os.Root, appDataRel, accountKeyHash s
 			return false, nil
 		}
 		// An unchanged copy still follows its source, including on deletion.
+		// A Keychain-projected login belongs to the host Keychain, never a wrapper.
 		marker, err := readAntigravitySeedFileFromRoot(homeRoot, antigravityLoginMarker(appDataRel, name))
-		return antigravityAuthSourceDigest(data) != strings.TrimSpace(string(marker)), err
+		trimmedMarker := strings.TrimSpace(string(marker))
+		if strings.HasPrefix(trimmedMarker, antigravityKeychainProjectedPrefix) {
+			return false, err
+		}
+		return antigravityAuthSourceDigest(data) != trimmedMarker, err
 	}
 	return false, nil
 }

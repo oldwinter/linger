@@ -22,6 +22,43 @@ func NewKeyedSonioxTranscriber(key func(context.Context) (string, error), cfg So
 	return &KeyedSonioxTranscriber{key: key, cfg: cfg}
 }
 
+// WithSpeechOptions returns a derived transcriber sharing the same key source
+// and transport configuration with per-session language hints and personal
+// vocabulary terms applied. Passing empty languageHints explicitly clears any
+// base hints so Soniox auto-detects language instead of falling back to defaults.
+func (t *KeyedSonioxTranscriber) WithSpeechOptions(languageHints, customVocabulary []string) *KeyedSonioxTranscriber {
+	if t == nil {
+		return nil
+	}
+	if slicesEqual(t.cfg.LanguageHints, languageHints) && slicesEqual(t.cfg.CustomVocabulary, customVocabulary) {
+		return t
+	}
+	cfg := t.cfg
+	if len(languageHints) > 0 {
+		cfg.LanguageHints = append([]string(nil), languageHints...)
+	} else {
+		cfg.LanguageHints = nil
+	}
+	if len(customVocabulary) > 0 {
+		cfg.CustomVocabulary = append([]string(nil), customVocabulary...)
+	} else {
+		cfg.CustomVocabulary = nil
+	}
+	return &KeyedSonioxTranscriber{key: t.key, cfg: cfg}
+}
+
+func slicesEqual(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
 // Ready reports whether a Soniox key is in effect now. A failed key read is
 // an error, not "no key", so the caller retries instead of giving up on
 // archive recovery.
