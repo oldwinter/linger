@@ -233,7 +233,7 @@ function HandoffWirePillsOverlay({
           return (
             <div
               className={cn(
-                "group pointer-events-auto absolute flex items-center gap-1 rounded-full border px-2 py-0.5 text-2xs font-medium text-app-ink shadow-sm backdrop-blur-sm transition-shadow hover:shadow-md",
+                "group pointer-events-auto absolute flex items-center gap-1 whitespace-nowrap rounded-full border px-2 py-0.5 text-2xs font-medium text-app-ink shadow-sm backdrop-blur-sm transition-shadow hover:shadow-md",
                 pillBorderClass,
               )}
               data-ops-wire-id={wire.wireId}
@@ -271,7 +271,7 @@ function HandoffWirePillsOverlay({
 
               {visualState === "awaiting_approval" && pendingApprovalRun ? (
                 <button
-                  className="inline-flex h-5 items-center rounded-full bg-primary px-2 text-2xs font-medium text-primary-foreground transition-colors hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  className="inline-flex h-5 shrink-0 items-center whitespace-nowrap rounded-full bg-primary px-2.5 text-2xs font-medium text-primary-foreground transition-colors hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   data-testid={`ops-canvas-handoff-review-${wire.wireId}`}
                   data-voice-readonly=""
                   onClick={(event) => {

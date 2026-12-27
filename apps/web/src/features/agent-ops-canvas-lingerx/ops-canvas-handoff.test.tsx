@@ -35,6 +35,7 @@ import {
   nodeToHandoffSource,
   nodeToHandoffTarget,
   resolveWireEndpointNodeId,
+  safeValidHandoffWires,
   validateHandoffPrompt,
 } from "./ops-canvas-handoff-model";
 import type {
@@ -1764,5 +1765,237 @@ describe("Agent Ops Canvas Live Handoff Wire UI (Wave A2a)", () => {
       );
     });
     expect(cutNotice.className).not.toContain("truncate");
+  });
+
+  it("defends resolveWireEndpointNodeId, countCodePoints, validateHandoffPrompt, and safeValidHandoffWires against null/malformed chaos inputs (#2695)", () => {
+    const geomMap = new Map([
+      ["room:room-1", { height: 152, width: 296, x: 0, y: 0 }],
+      ["agent:agent-1", { height: 152, width: 296, x: 400, y: 0 }],
+    ]);
+    const nodes = makeHandoffSnapshot().nodes;
+
+    expect(resolveWireEndpointNodeId(null, geomMap, nodes)).toBeNull();
+    expect(resolveWireEndpointNodeId(undefined, geomMap, nodes)).toBeNull();
+    expect(
+      resolveWireEndpointNodeId(
+        { kind: "room" } as unknown as OpsCanvasHandoffWire["source"],
+        geomMap,
+        nodes,
+      ),
+    ).toBeNull();
+    expect(
+      resolveWireEndpointNodeId(
+        {
+          id: null,
+          kind: "room",
+        } as unknown as OpsCanvasHandoffWire["source"],
+        geomMap,
+        nodes,
+      ),
+    ).toBeNull();
+    expect(
+      resolveWireEndpointNodeId(
+        { id: 123, kind: "agent" } as unknown as OpsCanvasHandoffWire["target"],
+        geomMap,
+        nodes,
+      ),
+    ).toBeNull();
+    expect(
+      resolveWireEndpointNodeId({ id: "   ", kind: "room" }, geomMap, nodes),
+    ).toBeNull();
+
+    expect(countCodePoints(null)).toBe(0);
+    expect(countCodePoints(undefined)).toBe(0);
+    expect(countCodePoints(42)).toBe(0);
+    expect(countCodePoints({ text: "x" })).toBe(0);
+    expect(validateHandoffPrompt(null)).toEqual({
+      codePoints: 0,
+      error: "empty",
+      ok: false,
+      trimmed: "",
+    });
+    expect(validateHandoffPrompt(undefined)).toEqual({
+      codePoints: 0,
+      error: "empty",
+      ok: false,
+      trimmed: "",
+    });
+
+    const sanitized = safeValidHandoffWires([
+      null,
+      undefined,
+      {
+        source: { kind: "room" },
+        target: { id: "agent-1", kind: "agent" },
+        wireId: "hw-missing-source-id",
+      },
+      {
+        source: { id: null, kind: "room" },
+        target: { id: "agent-1", kind: "agent" },
+        wireId: "hw-null-source-id",
+      },
+      {
+        source: { id: "room-1", kind: "room" },
+        target: { kind: "agent" },
+        wireId: "hw-missing-target-id",
+      },
+      {
+        source: { id: "room-1", kind: "room" },
+        target: null,
+        wireId: "hw-null-target",
+      },
+      {
+        ...makeWire({ wireId: "hw-null-prompt" }),
+        handoffPromptTemplate: null,
+      },
+    ]);
+    expect(sanitized).toHaveLength(1);
+    expect(sanitized[0]?.wireId).toBe("hw-null-prompt");
+    expect(sanitized[0]?.handoffPromptTemplate).toBe("");
+  });
+
+  it("renders desktop and mobile cleanly with malformed wires missing source.id/target.id and opens/edits handoffPromptTemplate:null wire in Inspector (#2695)", async () => {
+    let savedPrompts: string[] = [];
+    let currentNullPromptWire: Record<string, unknown> = {
+      ...makeWire({ wireId: "hw-null-prompt" }),
+      handoffPromptTemplate: null,
+    };
+    const buildChaosWires = () => [
+      null,
+      {
+        enabled: true,
+        handoffPromptTemplate: "Broken missing source.id",
+        maxHops: 5,
+        pendingRuns: [],
+        requireOwnerApproval: false,
+        source: { kind: "room" },
+        target: { id: "agent-1", kind: "agent" },
+        trigger: "on_complete",
+        wireId: "hw-missing-source-id",
+      },
+      {
+        enabled: true,
+        handoffPromptTemplate: "Broken null source.id",
+        maxHops: 5,
+        pendingRuns: [],
+        requireOwnerApproval: false,
+        source: { id: null, kind: "room" },
+        target: { id: "agent-1", kind: "agent" },
+        trigger: "on_complete",
+        wireId: "hw-null-source-id",
+      },
+      {
+        enabled: true,
+        handoffPromptTemplate: "Broken missing target.id",
+        maxHops: 5,
+        pendingRuns: [],
+        requireOwnerApproval: false,
+        source: { id: "room-1", kind: "room" },
+        target: { kind: "agent" },
+        trigger: "on_complete",
+        wireId: "hw-missing-target-id",
+      },
+      {
+        enabled: true,
+        handoffPromptTemplate: "Broken null target",
+        maxHops: 5,
+        pendingRuns: [],
+        requireOwnerApproval: false,
+        source: { id: "room-1", kind: "room" },
+        target: null,
+        trigger: "on_complete",
+        wireId: "hw-null-target",
+      },
+      currentNullPromptWire,
+      {
+        ...makeWire({ wireId: "hw-undef-prompt" }),
+        handoffPromptTemplate: undefined,
+      },
+    ];
+
+    // 1. Desktop canvas under StrictMode: malformed wires dropped, valid hw-null-prompt renders & opens Inspector cleanly
+    const desktopRuntime = createTestTeamHubRuntime();
+    desktopRuntime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/ops-canvas/snapshot",
+      () => ({
+        ...makeHandoffSnapshot(),
+        handoffWires: buildChaosWires(),
+      }),
+    );
+    desktopRuntime.server.on(
+      "PATCH",
+      "/v0/tenants/{tenantId}/ops-canvas/handoff-wires/{wireId}",
+      ({ body }) => {
+        const req = body as { handoffPromptTemplate?: string };
+        if (typeof req.handoffPromptTemplate === "string") {
+          savedPrompts = [...savedPrompts, req.handoffPromptTemplate];
+          currentNullPromptWire = {
+            ...currentNullPromptWire,
+            handoffPromptTemplate: req.handoffPromptTemplate,
+            updatedAt: "2026-12-26T10:30:00Z",
+          };
+        }
+        return {
+          cancelledPendingCount: 0,
+          untouchedRunningDownstreamCount: 0,
+          wire: currentNullPromptWire,
+        };
+      },
+    );
+
+    const desktopView = renderStrictCanvas({ runtime: desktopRuntime });
+    const nullPromptPill = await screen.findByTestId(
+      "ops-canvas-handoff-pill-body-hw-null-prompt",
+    );
+    expect(
+      screen.queryByTestId("ops-canvas-handoff-pill-body-hw-missing-source-id"),
+    ).toBeNull();
+    expect(
+      screen.queryByTestId("ops-canvas-handoff-pill-body-hw-null-source-id"),
+    ).toBeNull();
+    expect(
+      screen.queryByTestId("ops-canvas-handoff-pill-body-hw-missing-target-id"),
+    ).toBeNull();
+
+    // Clicking the null-prompt wire opens Handoff Inspector with 0 codepoints and allows editing + saving
+    fireEvent.click(nullPromptPill);
+    const inspector = await screen.findByTestId("ops-canvas-handoff-inspector");
+    expect(inspector).toHaveTextContent("0 / 2,000");
+    const promptInput = screen.getByTestId(
+      "ops-canvas-handoff-inspector-prompt",
+    );
+    expect(promptInput).toHaveValue("");
+
+    fireEvent.change(promptInput, {
+      target: { value: "Recovered prompt template after null snapshot." },
+    });
+    fireEvent.click(screen.getByTestId("ops-canvas-handoff-inspector-save"));
+    await waitFor(() => {
+      expect(savedPrompts).toEqual([
+        "Recovered prompt template after null snapshot.",
+      ]);
+    });
+    desktopView.view.unmount();
+
+    // 2. Mobile outline (<768px) under StrictMode: renders cleanly with zero crash
+    mobileMatchMedia = true;
+    const mobileRuntime = createTestTeamHubRuntime();
+    mobileRuntime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/ops-canvas/snapshot",
+      () => ({
+        ...makeHandoffSnapshot(),
+        handoffWires: buildChaosWires(),
+      }),
+    );
+
+    renderStrictCanvas({ runtime: mobileRuntime });
+    expect(
+      await screen.findByTestId("ops-canvas-mobile-handoff-hw-null-prompt"),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByTestId("ops-canvas-mobile-handoff-hw-missing-source-id"),
+    ).toBeNull();
   });
 });

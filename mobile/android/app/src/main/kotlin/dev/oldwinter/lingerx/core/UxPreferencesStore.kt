@@ -13,6 +13,8 @@ data class UxPreferencesState(
     val richHapticsEnabled: Boolean = true,
     val powerSaveMotionGuard: Boolean = true,
     val swipeToReplyEnabled: Boolean = true,
+    val proximityEarpieceEnabled: Boolean = true,
+    val flipToMuteEnabled: Boolean = true,
 )
 
 /**
@@ -43,6 +45,8 @@ class UxPreferencesStore internal constructor(
             richHapticsEnabled = readBool(KEY_RICH_HAPTICS, true),
             powerSaveMotionGuard = readBool(KEY_POWER_SAVE_MOTION_GUARD, true),
             swipeToReplyEnabled = readBool(KEY_SWIPE_TO_REPLY, true),
+            proximityEarpieceEnabled = readBool(KEY_PROXIMITY_EARPIECE, true),
+            flipToMuteEnabled = readBool(KEY_FLIP_TO_MUTE, true),
         ),
     )
     val state: StateFlow<UxPreferencesState> = _state.asStateFlow()
@@ -65,10 +69,24 @@ class UxPreferencesStore internal constructor(
         _state.update { it.copy(swipeToReplyEnabled = enabled) }
     }
 
+    fun setProximityEarpieceEnabled(enabled: Boolean) {
+        if (_state.value.proximityEarpieceEnabled == enabled) return
+        writeBool(KEY_PROXIMITY_EARPIECE, enabled)
+        _state.update { it.copy(proximityEarpieceEnabled = enabled) }
+    }
+
+    fun setFlipToMuteEnabled(enabled: Boolean) {
+        if (_state.value.flipToMuteEnabled == enabled) return
+        writeBool(KEY_FLIP_TO_MUTE, enabled)
+        _state.update { it.copy(flipToMuteEnabled = enabled) }
+    }
+
     companion object {
         const val PREFS_NAME: String = "linger_ux_prefs_v1"
         const val KEY_RICH_HAPTICS: String = "rich_haptics_enabled"
         const val KEY_POWER_SAVE_MOTION_GUARD: String = "power_save_motion_guard"
         const val KEY_SWIPE_TO_REPLY: String = "swipe_to_reply_enabled"
+        const val KEY_PROXIMITY_EARPIECE: String = "proximity_earpiece_enabled"
+        const val KEY_FLIP_TO_MUTE: String = "flip_to_mute_enabled"
     }
 }

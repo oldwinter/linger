@@ -3,8 +3,11 @@ package localmodels
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/redact"
 )
 
 // PresetStore returns the Library's shared ModelPresetStore rooted at its
@@ -561,6 +564,29 @@ func (l *Library) applyModelPresetBeforeBackendLoad(
 	return l.validateAndResolvePresetForToolLoad(modelID)
 }
 
+func (l *Library) isModelVLM(modelID string) bool {
+	if l == nil {
+		return false
+	}
+	id := strings.TrimSpace(modelID)
+	if id == "" {
+		return false
+	}
+	if snap := l.Snapshot(); snap != nil {
+		for i := range snap.Models {
+			if snap.Models[i].ID == id {
+				return isLocalModelRowVLM(&snap.Models[i])
+			}
+		}
+	}
+	for _, spec := range l.Specs() {
+		if spec.ModelID == id || spec.Model == id {
+			return spec.Vision
+		}
+	}
+	return false
+}
+
 // applyExplicitPresetBeforeBackendLoad applies an immutable caller-bound
 // candidate preset (or nil for clean defaults) directly without re-reading
 // disk, ensuring queued immediate operations cannot silently load a later
@@ -584,13 +610,13 @@ func (l *Library) applyExplicitPresetBeforeBackendLoad(
 			return nil, nil, OMLXTuningApplyResult{}, nil
 		}
 		if candidate != nil && !candidate.IsEmpty() {
-			directCaps := ResolveModelPresetCapabilities(
+			directCaps := ApplyModelVisionCapability(ResolveModelPresetCapabilities(
 				EngineOMLX,
 				true,
 				omlx.Config().TotalMemoryBytes,
 				omlx.NativeContextTokens(modelID),
 				modelID,
-			)
+			), l.isModelVLM(modelID))
 			normalized, _, clampErr := ClampAndValidateModelPreset(*candidate, directCaps)
 			if clampErr != nil {
 				return nil, omlx, OMLXTuningApplyResult{}, fmt.Errorf("validate model preset for %s: %w", modelID, clampErr)
@@ -617,6 +643,43 @@ func (l *Library) applyExplicitPresetBeforeBackendLoad(
 		applyRes, err := omlx.ApplyEffectivePresetBeforeLoadWithToken(ctx, l.environment, modelID, clamped, allowRestart, OMLXRestartTuningOptions{})
 		if err != nil {
 			return nil, omlx, OMLXTuningApplyResult{}, err
+		}
+		var prevTrackedPtr *ModelPreset
+		if tracked, ok := omlx.trackedAppliedV2Preset(modelID); ok {
+			copied := cloneModelPreset(tracked)
+			prevTrackedPtr = &copied
+		}
+		if v2Report, v2Err := omlx.ApplyModelPresetV2SettingsWithDegradation(ctx, modelID, clamped, nil, OMLXV2ExplicitClears{}); v2Err != nil {
+			if omlx.Running() {
+				slog.Warn("local_models.omlx_preset_v2_preload_failed", "model", modelID, "error", redact.Text(v2Err.Error()))
+			}
+		} else if v2Report.Degraded {
+			slog.Warn("local_models.omlx_preset_v2_degraded", "model", modelID, "unsupported_fields", v2Report.UnsupportedFields)
+			if clamped != nil {
+				stripped := StripUnsupportedPresetFields(*clamped, nil, v2Report.UnsupportedFields)
+				if stripped.IsEmpty() {
+					clamped = nil
+				} else {
+					clamped = &stripped
+				}
+			}
+			if store := l.PresetStore(); store != nil {
+				persistCaps := ApplyModelVisionCapability(ResolveModelPresetCapabilities(
+					EngineOMLX,
+					true,
+					omlx.Config().TotalMemoryBytes,
+					omlx.NativeContextTokens(modelID),
+					modelID,
+				), l.isModelVLM(modelID))
+				if _, _, stripErr := store.StripUnsupportedFieldsForModel(modelID, v2Report.UnsupportedFields, persistCaps); stripErr != nil {
+					if len(v2Report.AppliedGroups) > 0 {
+						if _, compErr := omlx.CompensateModelPresetV2Groups(ctx, modelID, prevTrackedPtr, v2Report.AppliedGroups); compErr != nil {
+							return nil, omlx, applyRes, fmt.Errorf("persist degraded preset for %s: %w (v2 rollback failed: %w)", modelID, stripErr, compErr)
+						}
+					}
+					return nil, omlx, applyRes, fmt.Errorf("persist degraded preset for %s: %w", modelID, stripErr)
+				}
+			}
 		}
 		return clamped, omlx, applyRes, nil
 	}
@@ -649,13 +712,13 @@ func (l *Library) applyModelPresetBeforeOMLXLoad(
 			return nil, fmt.Errorf("read/clamp model preset for %s: %w", modelID, readErr)
 		}
 		if found && !raw.IsEmpty() {
-			directCaps := ResolveModelPresetCapabilities(
+			directCaps := ApplyModelVisionCapability(ResolveModelPresetCapabilities(
 				EngineOMLX,
 				true,
 				omlx.Config().TotalMemoryBytes,
 				omlx.NativeContextTokens(modelID),
 				modelID,
-			)
+			), l.isModelVLM(modelID))
 			normalized, _, clampErr := ClampAndValidateModelPreset(raw, directCaps)
 			if clampErr != nil {
 				return nil, fmt.Errorf("read/clamp model preset for %s: %w", modelID, clampErr)
@@ -667,6 +730,43 @@ func (l *Library) applyModelPresetBeforeOMLXLoad(
 	}
 	if err := omlx.ApplyEffectivePresetBeforeLoad(ctx, l.environment, modelID, clamped, allowRestart, OMLXRestartTuningOptions{}); err != nil {
 		return nil, err
+	}
+	var prevTrackedPtr *ModelPreset
+	if tracked, ok := omlx.trackedAppliedV2Preset(modelID); ok {
+		copied := cloneModelPreset(tracked)
+		prevTrackedPtr = &copied
+	}
+	if v2Report, v2Err := omlx.ApplyModelPresetV2SettingsWithDegradation(ctx, modelID, clamped, nil, OMLXV2ExplicitClears{}); v2Err != nil {
+		if omlx.Running() {
+			slog.Warn("local_models.omlx_preset_v2_preload_failed", "model", modelID, "error", redact.Text(v2Err.Error()))
+		}
+	} else if v2Report.Degraded {
+		slog.Warn("local_models.omlx_preset_v2_degraded", "model", modelID, "unsupported_fields", v2Report.UnsupportedFields)
+		if clamped != nil {
+			stripped := StripUnsupportedPresetFields(*clamped, nil, v2Report.UnsupportedFields)
+			if stripped.IsEmpty() {
+				clamped = nil
+			} else {
+				clamped = &stripped
+			}
+		}
+		if store != nil {
+			persistCaps := ApplyModelVisionCapability(ResolveModelPresetCapabilities(
+				EngineOMLX,
+				true,
+				omlx.Config().TotalMemoryBytes,
+				omlx.NativeContextTokens(modelID),
+				modelID,
+			), l.isModelVLM(modelID))
+			if _, _, stripErr := store.StripUnsupportedFieldsForModel(modelID, v2Report.UnsupportedFields, persistCaps); stripErr != nil {
+				if len(v2Report.AppliedGroups) > 0 {
+					if _, compErr := omlx.CompensateModelPresetV2Groups(ctx, modelID, prevTrackedPtr, v2Report.AppliedGroups); compErr != nil {
+						return nil, fmt.Errorf("persist degraded preset for %s: %w (v2 rollback failed: %w)", modelID, stripErr, compErr)
+					}
+				}
+				return nil, fmt.Errorf("persist degraded preset for %s: %w", modelID, stripErr)
+			}
+		}
 	}
 	return clamped, nil
 }

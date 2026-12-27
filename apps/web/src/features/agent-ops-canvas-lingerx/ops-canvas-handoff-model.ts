@@ -126,16 +126,137 @@ export function nodeToHandoffTarget(
   }
 }
 
+const VALID_HANDOFF_SOURCE_KINDS = new Set<OpsCanvasHandoffSource["kind"]>([
+  "room",
+  "agent",
+  "task",
+]);
+const VALID_HANDOFF_TARGET_KINDS = new Set<OpsCanvasHandoffTarget["kind"]>([
+  "room",
+  "agent",
+]);
+
+/**
+ * Validates and normalizes a single Track B2 handoff wire entry at the snapshot/query
+ * boundary. Drops wires missing valid non-empty string `wireId`, `source.id`, or
+ * `target.id` (or unknown endpoint kinds) and coerces nullable `handoffPromptTemplate`
+ * to `""` so neither desktop nor mobile views ever crash on malformed payloads.
+ */
+export function normalizeHandoffWire(
+  raw: unknown,
+): OpsCanvasHandoffWire | null {
+  if (!raw || typeof raw !== "object") return null;
+  const item = raw as Partial<OpsCanvasHandoffWire>;
+  if (typeof item.wireId !== "string" || !item.wireId.trim()) {
+    return null;
+  }
+  const source = item.source as
+    | { readonly kind?: unknown; readonly id?: unknown }
+    | null
+    | undefined;
+  if (
+    !source ||
+    typeof source !== "object" ||
+    typeof source.id !== "string" ||
+    !source.id.trim() ||
+    typeof source.kind !== "string" ||
+    !VALID_HANDOFF_SOURCE_KINDS.has(
+      source.kind as OpsCanvasHandoffSource["kind"],
+    )
+  ) {
+    return null;
+  }
+  const target = item.target as
+    | { readonly kind?: unknown; readonly id?: unknown }
+    | null
+    | undefined;
+  if (
+    !target ||
+    typeof target !== "object" ||
+    typeof target.id !== "string" ||
+    !target.id.trim() ||
+    typeof target.kind !== "string" ||
+    !VALID_HANDOFF_TARGET_KINDS.has(
+      target.kind as OpsCanvasHandoffTarget["kind"],
+    )
+  ) {
+    return null;
+  }
+  const pendingRuns = Array.isArray(item.pendingRuns)
+    ? item.pendingRuns.filter((run): run is OpsCanvasHandoffRunReceipt =>
+        Boolean(
+          run && typeof run === "object" && typeof run.operationId === "string",
+        ),
+      )
+    : [];
+  const lastRunReceipt =
+    item.lastRunReceipt && typeof item.lastRunReceipt === "object"
+      ? item.lastRunReceipt
+      : null;
+
+  return {
+    ...item,
+    createdAt: typeof item.createdAt === "string" ? item.createdAt : "",
+    enabled: item.enabled !== false,
+    handoffPromptTemplate:
+      typeof item.handoffPromptTemplate === "string"
+        ? item.handoffPromptTemplate
+        : "",
+    lastRunReceipt,
+    maxHops: clampMaxHops(
+      typeof item.maxHops === "number"
+        ? item.maxHops
+        : OPS_CANVAS_HANDOFF_DEFAULT_MAX_HOPS,
+    ),
+    pendingRuns,
+    requireOwnerApproval: Boolean(item.requireOwnerApproval),
+    source: {
+      id: source.id.trim(),
+      kind: source.kind as OpsCanvasHandoffSource["kind"],
+    },
+    target: {
+      id: target.id.trim(),
+      kind: target.kind as OpsCanvasHandoffTarget["kind"],
+    },
+    trigger:
+      item.trigger === "on_complete" || item.trigger === "on_approval"
+        ? item.trigger
+        : "on_complete",
+    updatedAt: typeof item.updatedAt === "string" ? item.updatedAt : "",
+    wireId: item.wireId.trim(),
+  };
+}
+
+/** Filters and normalizes an arbitrary handoffWires array from snapshot or cache. */
+export function safeValidHandoffWires(raw: unknown): OpsCanvasHandoffWire[] {
+  if (!Array.isArray(raw)) return [];
+  const out: OpsCanvasHandoffWire[] = [];
+  for (const item of raw) {
+    const normalized = normalizeHandoffWire(item);
+    if (normalized) {
+      out.push(normalized);
+    }
+  }
+  return out;
+}
+
 /**
  * Resolves a Track B2 wire endpoint (`{ kind, id }`) back to a live canvas node ID.
  * For `kind === "room"`, checks `room:<id>`, then `side_chat:<id>`, then falls back
  * to matching `node.roomId === id` so Side Chat endpoints render accurately.
  */
 export function resolveWireEndpointNodeId(
-  endpoint: OpsCanvasHandoffSource | OpsCanvasHandoffTarget,
+  endpoint: OpsCanvasHandoffSource | OpsCanvasHandoffTarget | null | undefined,
   geometries: ReadonlyMap<string, OpsCanvasNodeGeometry>,
   nodes: readonly OpsCanvasNode[],
 ): string | null {
+  if (
+    !endpoint ||
+    typeof endpoint !== "object" ||
+    typeof endpoint.id !== "string"
+  ) {
+    return null;
+  }
   const id = endpoint.id.trim();
   if (!id) return null;
 
@@ -219,8 +340,15 @@ export function classifyWireDropPair(
 }
 
 function canonicalEndpointKey(
-  endpoint: OpsCanvasHandoffSource | OpsCanvasHandoffTarget,
+  endpoint: OpsCanvasHandoffSource | OpsCanvasHandoffTarget | null | undefined,
 ): string {
+  if (
+    !endpoint ||
+    typeof endpoint !== "object" ||
+    typeof endpoint.id !== "string"
+  ) {
+    return "";
+  }
   const id = endpoint.id.trim();
   return id ? `${endpoint.kind}:${id}` : "";
 }
@@ -540,7 +668,12 @@ export function findPendingHandoffForNode(
   const target = nodeToHandoffTarget(node);
   if (target) {
     for (const wire of wires) {
-      if (wire.target.kind === target.kind && wire.target.id === target.id) {
+      if (
+        wire?.target &&
+        typeof wire.target === "object" &&
+        wire.target.kind === target.kind &&
+        wire.target.id === target.id
+      ) {
         const pending = safeWirePendingRuns(wire).find(
           (run) =>
             run.status === "awaiting_approval" &&
@@ -556,7 +689,8 @@ export function findPendingHandoffForNode(
 }
 
 /** Single-pass O(n) UTF-16 surrogate-pair-safe Unicode codepoint counter. */
-export function countCodePoints(raw: string): number {
+export function countCodePoints(raw: unknown): number {
+  if (typeof raw !== "string") return 0;
   let count = 0;
   for (const _ch of raw) {
     count += 1;
@@ -566,9 +700,9 @@ export function countCodePoints(raw: string): number {
 
 /** Validates a handoff prompt template against Track B2's `1..2000` Unicode codepoint bounds. */
 export function validateHandoffPrompt(
-  raw: string,
+  raw: unknown,
 ): HandoffPromptValidationResult {
-  const trimmed = raw.trim();
+  const trimmed = typeof raw === "string" ? raw.trim() : "";
   const codePoints = countCodePoints(trimmed);
   if (codePoints < OPS_CANVAS_HANDOFF_PROMPT_MIN) {
     return { codePoints, error: "empty", ok: false, trimmed };
@@ -651,6 +785,16 @@ export function formatOpsCanvasError(
       return t(m.errTargetUnauthorized);
     case "OPS_CANVAS_TARGET_UNAVAILABLE":
       return t(m.errTargetUnavailable);
+    case "OPS_CANVAS_ZONE_NOT_FOUND":
+      return t(m.errZoneNotFound);
+    case "OPS_CANVAS_ZONE_ARCHIVED":
+      return t(m.errZoneArchived);
+    case "OPS_CANVAS_ZONE_PAUSED":
+      return t(m.errZonePaused);
+    case "OPS_CANVAS_ZONE_LIMIT_EXCEEDED":
+      return t(m.errZoneLimitExceeded);
+    case "OPS_CANVAS_WIKI_REF_NOT_FOUND":
+      return t(m.errWikiRefNotFound);
     case "IDEMPOTENCY_KEY_REUSED":
       return t(m.errIdempotencyKeyReused);
     case "OPS_CANVAS_DUPLICATE_QUEUE_RULE":
@@ -741,6 +885,8 @@ export function formatHandoffReasonCode(
       return t(m.handoffReasonOwnerRejected);
     case "wire_cut":
       return t(m.handoffReasonWireCut);
+    case "zone_paused":
+      return t(m.handoffReasonZonePaused);
     case "max_hops_exceeded":
       return t(m.handoffReasonMaxHopsExceeded);
     case "runtime_cycle_detected":

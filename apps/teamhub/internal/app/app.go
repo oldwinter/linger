@@ -248,6 +248,8 @@ type App struct {
 	agentPlacementResolver            func(ctx context.Context, tenantID, agentActorID string) (computerID, ownerActorID string, err error)
 	agentLocalPlacementStatusLookup   func(ctx context.Context, tenantID, agentActorID string) (agentregistry.AgentLocalPlacementStatus, error)
 	agentConfirmationStatusLookup     func(ctx context.Context, lookup typedcard.AgentConfirmationLookup) (typedcard.AgentConfirmationStatus, error)
+	agentPendingConfirmationsReader   agentPendingConfirmationsReader
+	agentCompositeViewReader          agentCompositeViewReader
 	agentEventStreamReader            agentEventStreamReader
 	agentEventStreamHeartbeatOverride time.Duration
 	agentEventStreamTimeoutOverride   time.Duration

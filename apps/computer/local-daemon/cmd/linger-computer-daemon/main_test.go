@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"maps"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -198,7 +199,14 @@ func TestPausedRunnerResultUsesLifecycleState(t *testing.T) {
 }
 
 func TestDesktopProxyIsScopedToRuntimeChildren(t *testing.T) {
-	const relay = "http://linger:test@127.0.0.1:1234"
+	computerconfig.ClearRuntimeProxyOverride()
+	t.Cleanup(computerconfig.ClearRuntimeProxyOverride)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = listener.Close() }()
+	relay := "http://linger:test@" + listener.Addr().String()
 	t.Setenv("LINGER_RUNTIME_HTTPS_PROXY", relay)
 	t.Setenv("LINGER_RUNTIME_HTTP_PROXY", "")
 	t.Setenv("HTTPS_PROXY", "")
@@ -219,10 +227,25 @@ func TestDesktopProxyIsScopedToRuntimeChildren(t *testing.T) {
 	if base["HTTPS_PROXY"] != "" || host["HTTPS_PROXY"] != "" || host["LINGER_RUNTIME_HTTPS_PROXY"] != "" {
 		t.Fatal("runtime relay leaked to detached jobs or managed services")
 	}
+	// Closing the loopback relay must auto-strip HTTPS_PROXY so dead relays
+	// are never injected into runtime subprocesses.
+	_ = listener.Close()
+	computerconfig.InvalidateLoopbackProxyCache()
+	afterClose := agentRuntimeEnvironment(base, state)
+	if afterClose["HTTPS_PROXY"] != "" {
+		t.Fatalf("expected dead loopback HTTPS_PROXY to be stripped, got %q", afterClose["HTTPS_PROXY"])
+	}
 }
 
 func TestRuntimeProxyReplacesEmptyLowercaseAliases(t *testing.T) {
-	const relay = "http://linger:test@127.0.0.1:1234"
+	computerconfig.ClearRuntimeProxyOverride()
+	t.Cleanup(computerconfig.ClearRuntimeProxyOverride)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = listener.Close() }()
+	relay := "http://linger:test@" + listener.Addr().String()
 	t.Setenv("LINGER_RUNTIME_HTTPS_PROXY", relay)
 	t.Setenv("LINGER_RUNTIME_HTTP_PROXY", relay)
 	base := map[string]string{"https_proxy": "", "http_proxy": ""}

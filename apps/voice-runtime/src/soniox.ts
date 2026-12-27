@@ -24,6 +24,7 @@ export interface SonioxASRConfig {
   apiKey: string;
   model: string;
   languageHints?: string[];
+  customVocabulary?: readonly string[];
   identifyLanguage?: boolean;
   webSocketUrl?: string;
   diarization?: boolean;
@@ -79,15 +80,30 @@ export class SonioxASRProvider implements ASRProvider {
   }
 }
 
+// Matches ASCII/C1 controls (\p{Cc}), Unicode format/bidi controls (\p{Cf},
+// including U+202A-U+202E, U+2066-U+2069, U+200E, U+200F, U+061C), and
+// Unicode line/paragraph separators (U+2028, U+2029).
+const SONIOX_VOCAB_CONTROL_PATTERN = /[\p{Cc}\p{Cf}\u2028\u2029]/u;
+
 // The key is not in this start request: it goes with the connection, the
 // only way Soniox accepts from 2027-01-15.
+function containsControlCharacter(text: string): boolean {
+  return SONIOX_VOCAB_CONTROL_PATTERN.test(text);
+}
+
 export function sonioxRealtimeSessionConfig(config: {
   model: string;
   languageHints?: string[];
+  customVocabulary?: readonly string[];
   identifyLanguage?: boolean;
   diarization?: boolean;
   dictation?: boolean;
 }) {
+  const terms = config.customVocabulary
+    ?.filter((term) => !containsControlCharacter(term))
+    .map((term) => term.trim())
+    .filter((term) => term.length > 0)
+    .slice(0, 200);
   return {
     model: config.model,
     audio_format: "pcm_s16le",
@@ -116,6 +132,7 @@ export function sonioxRealtimeSessionConfig(config: {
     ...(config.languageHints?.length
       ? { language_hints: config.languageHints }
       : {}),
+    ...(terms?.length ? { context: { terms } } : {}),
   };
 }
 
@@ -240,6 +257,7 @@ export class SonioxASRStream implements ASRStream {
         sonioxRealtimeSessionConfig({
           model: config.model,
           languageHints: config.languageHints,
+          customVocabulary: config.customVocabulary,
           identifyLanguage: config.identifyLanguage,
           diarization: config.diarization,
           dictation: config.dictation,

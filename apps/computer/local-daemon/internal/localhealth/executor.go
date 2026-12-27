@@ -201,7 +201,8 @@ func (e *Executor) PrepareApply(req PrepareApplyRequest) (PrepareApplyResponse, 
 		liveVal, hasLive := e.readLiveOrOverride(st.KnobKey, overrides)
 		if hasLive {
 			daemonBefore[st.KnobKey] = liveVal
-			if st.BeforeValue != "" && !equivalentKnobValue(liveVal, st.BeforeValue) {
+			checkDrift := st.BeforeValue != "" || strings.HasPrefix(st.KnobKey, KnobOMLXKVCacheCompressionPrefix)
+			if checkDrift && !equivalentKnobValue(liveVal, st.BeforeValue) {
 				if !slices.Contains(drifted, st.KnobKey) {
 					drifted = append(drifted, st.KnobKey)
 				}
@@ -384,13 +385,18 @@ func (e *Executor) ApplyDaemon(ctx context.Context, req ApplyDaemonRequest) (App
 		if st.Layer != LayerDaemon {
 			continue
 		}
-		switch st.KnobKey {
-		case KnobOMLXMaxConcurrentReqs, KnobOMLXMemoryGuardGB:
+		switch {
+		case st.KnobKey == KnobOMLXMaxConcurrentReqs, st.KnobKey == KnobOMLXMemoryGuardGB:
 			reloadReq = true
 			if estReload < 10 {
 				estReload = 10
 			}
-		case KnobLocalModelActive:
+		case strings.HasPrefix(st.KnobKey, KnobOMLXKVCacheCompressionPrefix):
+			reloadReq = true
+			if estReload < 12 {
+				estReload = 12
+			}
+		case st.KnobKey == KnobLocalModelActive:
 			reloadReq = true
 			if estReload < 15 {
 				estReload = 15
@@ -679,8 +685,8 @@ func (e *Executor) RollbackDaemon(ctx context.Context, req RollbackDaemonRequest
 				skipped = append(skipped, st.KnobKey)
 				continue
 			}
-			beforeVal := beforeEnv.Daemon[st.KnobKey]
-			if beforeVal == "" {
+			beforeVal, hasBefore := beforeEnv.Daemon[st.KnobKey]
+			if !hasBefore {
 				beforeVal = st.BeforeValue
 			}
 			if e.applier != nil {
@@ -865,8 +871,8 @@ func (e *Executor) recoverUnfinishedSnapshotLocked(ctx context.Context, rec Snap
 		var restoreErr error
 		for i := len(daemonIdx) - 1; i >= 0; i-- {
 			st := &rec.DiffSteps[daemonIdx[i]]
-			beforeVal := beforeEnv.Daemon[st.KnobKey]
-			if beforeVal == "" {
+			beforeVal, hasBefore := beforeEnv.Daemon[st.KnobKey]
+			if !hasBefore {
 				beforeVal = st.BeforeValue
 			}
 			if e.applier != nil {
@@ -978,8 +984,8 @@ func (e *Executor) compensateDaemonStepsLocked(ctx context.Context, rec *Snapsho
 	var restoreErr error
 	for i := len(completedIdx) - 1; i >= 0; i-- {
 		st := &rec.DiffSteps[completedIdx[i]]
-		beforeVal := daemonBefore[st.KnobKey]
-		if beforeVal == "" {
+		beforeVal, hasBefore := daemonBefore[st.KnobKey]
+		if !hasBefore {
 			beforeVal = st.BeforeValue
 		}
 		if e.applier != nil {

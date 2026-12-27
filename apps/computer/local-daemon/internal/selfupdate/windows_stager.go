@@ -31,14 +31,15 @@ const (
 	windowsUpgradePrefix    = ".upgrade-"
 	windowsInstallerName    = "linger-computer.ps1"
 	windowsInstallerEntry   = "installer/linger-computer.ps1"
+	windowsMetadataMarker   = "__LINGER_RELEASE_METADATA_BASE64__"
 	windowsMetadataStart    = "FromBase64String('"
 	maxSameOriginRedirects  = 5
 )
 
 var releaseTargetPattern = regexp.MustCompile(`^[a-z0-9]+-[a-z0-9]+$`)
 
-// WindowsStager downloads both archives and the PowerShell installer the Web
-// origin renders, and checks that the installer names the welcome's digests.
+// WindowsStager downloads both verified archives and renders the embedded
+// PowerShell installer with the welcome's target and the deployment origin.
 // Once the daemon is idle it runs that installer against the downloaded
 // files: the installer stops this daemon, switches bundles, starts the new
 // daemon, and when that daemon does not become ready it rolls back and
@@ -55,11 +56,15 @@ type windowsArchive struct {
 	Size   int64  `json:"size"`
 }
 
+type windowsTargetFiles struct {
+	App  windowsArchive `json:"app"`
+	Deps windowsArchive `json:"deps"`
+}
+
 type windowsInstallerRelease struct {
-	Targets map[string]struct {
-		App  windowsArchive `json:"app"`
-		Deps windowsArchive `json:"deps"`
-	} `json:"targets"`
+	WebOrigin       string                        `json:"webOrigin"`
+	DownloadBaseURL string                        `json:"downloadBaseUrl"`
+	Targets         map[string]windowsTargetFiles `json:"targets"`
 }
 
 // Prepare downloads the installer and both archives into a new directory in
@@ -124,26 +129,49 @@ func (s WindowsStager) prepare(ctx context.Context, request StageRequest, direct
 		}
 		if strings.HasPrefix(archive.file.File, "app-") {
 			appArchivePath = destination
+		} else if _, err := scanReleaseArchive(destination, "", 0, maxDepsArchiveLen); err != nil {
+			return nil, &StageError{Stage: "verify", Err: err}
 		}
 	}
 
 	// Prefer extracting the PowerShell installer from the SHA-256-verified app
-	// archive (matching Unix ScriptStager) when the archive embeds one; fall
-	// back to the deployment's HTTPS-enforced /install/linger-computer.ps1
-	// endpoint when upgrading from releases that ship the script separately.
+	// archive (matching Unix ScriptStager) when the archive embeds one. Only
+	// fall back to /install/linger-computer.ps1 when the complete tar.gz parsed
+	// cleanly with errArchiveEntryNotFound AND request.InstallerSHA256 pins the
+	// expected script digest. Any corrupt/truncated archive, I/O error, or
+	// unpinned fallback fails closed at the verify stage.
 	script := filepath.Join(directory, windowsInstallerName)
 	var content []byte
 	if embedded, extractErr := extractArchiveEntry(appArchivePath, windowsInstallerEntry, maxInstallerLen); extractErr == nil {
-		if request.InstallerSHA256 != "" && sha256Hex(embedded) != request.InstallerSHA256 {
+		if request.InstallerSHA256 != "" && subtle.ConstantTimeCompare([]byte(sha256Hex(embedded)), []byte(request.InstallerSHA256)) != 1 {
 			return nil, &StageError{Stage: "verify", Err: errors.New("embedded installer sha256 does not match target_release")}
+		}
+		// Embedding the final app digest into its own archive would be circular.
+		// Bind the same metadata as node-services only after verifying the template.
+		if bytes.Contains(embedded, []byte(windowsMetadataMarker)) {
+			if bytes.Count(embedded, []byte(windowsMetadataMarker)) != 1 {
+				return nil, &StageError{Stage: "verify", Err: errors.New("ambiguous installer metadata")}
+			}
+			metadata, err := json.Marshal(windowsInstallerRelease{
+				WebOrigin: request.WebOrigin, DownloadBaseURL: request.WebOrigin + "/install",
+				Targets: map[string]windowsTargetFiles{request.Target: {Deps: archives[0].file, App: archives[1].file}},
+			})
+			if err != nil {
+				return nil, &StageError{Stage: "verify", Err: err}
+			}
+			embedded = bytes.Replace(embedded, []byte(windowsMetadataMarker), []byte(base64.StdEncoding.EncodeToString(metadata)), 1)
+			if len(embedded) > maxInstallerLen {
+				return nil, &StageError{Stage: "verify", Err: errors.New("rendered installer exceeds size limit")}
+			}
 		}
 		if err := writeExclusivePrivateFile(script, embedded); err != nil {
 			return nil, &StageError{Stage: "install", Err: err}
 		}
 		content = embedded
-	} else if errors.Is(extractErr, errArchiveEntryInvalid) {
-		return nil, &StageError{Stage: "verify", Err: extractErr}
-	} else {
+	} else if errors.Is(extractErr, errArchiveEntryNotFound) {
+		if !digestPattern.MatchString(request.InstallerSHA256) {
+			return nil, &StageError{Stage: "verify", Err: errors.New("windows installer network fallback requires a pinned installer sha256")}
+		}
 		if err := download(ctx, s.client(), request.WebOrigin+"/install/"+windowsInstallerName, script, maxInstallerLen, request.InstallerSHA256); err != nil {
 			return nil, err
 		}
@@ -152,6 +180,8 @@ func (s WindowsStager) prepare(ctx context.Context, request StageRequest, direct
 		if readErr != nil {
 			return nil, &StageError{Stage: "verify", Err: readErr}
 		}
+	} else {
+		return nil, &StageError{Stage: "verify", Err: extractErr}
 	}
 
 	if len(content) == 0 || bytes.IndexByte(content, 0) >= 0 || !utf8.Valid(content) {

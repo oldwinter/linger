@@ -23,5 +23,8 @@ func (*windowShareWatcher) stopTask(string)                                     
 func (*windowShareWatcher) sendActivityForTask(string, uint32, string, float64, float64, float64, float64, bool) {
 }
 func (*windowShareWatcher) stopApp(string, int) {}
-func (*windowShareWatcher) stopAll()            {}
-func (*windowShareWatcher) close()              {}
+func (*windowShareWatcher) stopMatchingIdentity(func(int, string, string, uint32) bool) bool {
+	return false
+}
+func (*windowShareWatcher) stopAll() {}
+func (*windowShareWatcher) close()   {}

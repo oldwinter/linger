@@ -227,6 +227,7 @@ func (b *batch) apply(root *os.Root, undo bool, save func() error) error {
 			}
 			it.Issue = issue(err)
 			if !undo && errors.Is(err, errChanged) {
+				b.retireCreating()
 				b.Stale = true
 			}
 		}

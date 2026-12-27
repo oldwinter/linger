@@ -212,6 +212,98 @@ func TestAuthenticateAndLoginDowngradeExpiredProSubscription(t *testing.T) {
 	}
 }
 
+func TestActiveSubscriptionWithoutPeriodEndFailsClosedToFree(t *testing.T) {
+	ctx := context.Background()
+	svc, db := newTestAuthService(t, config.ModeCloud)
+
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	svc.SetClock(func() time.Time { return now })
+
+	reg, err := svc.Register(ctx, RegisterRequest{
+		Email:      "unbounded-sub@example.com",
+		Password:   "correct-horse-battery",
+		DeviceName: "Device-1",
+		Platform:   "darwin",
+	})
+	if err != nil {
+		t.Fatalf("register: %v", err)
+	}
+
+	nowStr := now.Format(time.RFC3339Nano)
+	if _, err := db.Exec(ctx, `UPDATE users SET plan = ? WHERE id = ?`, config.PlanCompanionSync, reg.User.ID); err != nil {
+		t.Fatalf("update user plan: %v", err)
+	}
+	if _, err := db.Exec(ctx,
+		`INSERT INTO subscriptions (id, user_id, provider, external_id, plan, status, current_period_end, grace_until, created_at, updated_at)
+		 VALUES ('sub_unbounded', ?, 'stripe', 'ext_unbounded', ?, 'active', NULL, NULL, ?, ?)`,
+		reg.User.ID, config.PlanCompanionSync, nowStr, nowStr,
+	); err != nil {
+		t.Fatalf("insert unbounded sub: %v", err)
+	}
+
+	principal, err := svc.Authenticate(ctx, reg.AccessToken)
+	if err != nil {
+		t.Fatalf("authenticate: %v", err)
+	}
+	if principal.Plan != config.PlanFree {
+		t.Fatalf("Authenticate plan = %q for active sub missing current_period_end, want %q", principal.Plan, config.PlanFree)
+	}
+
+	svc.SetClock(func() time.Time { return now.AddDate(10, 0, 0) })
+	futurePrincipal, err := svc.Authenticate(ctx, reg.AccessToken)
+	if err != nil {
+		t.Fatalf("authenticate +10y: %v", err)
+	}
+	if futurePrincipal.Plan != config.PlanFree {
+		t.Fatalf("Authenticate(+10y) plan = %q for active sub missing current_period_end, want %q", futurePrincipal.Plan, config.PlanFree)
+	}
+}
+
+func TestOutOfHorizonPeriodEndAndGraceCappedAtAuth(t *testing.T) {
+	ctx := context.Background()
+	svc, db := newTestAuthService(t, config.ModeCloud)
+
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	svc.SetClock(func() time.Time { return now })
+
+	reg, err := svc.Register(ctx, RegisterRequest{
+		Email:      "horizon-auth@example.com",
+		Password:   "correct-horse-battery",
+		DeviceName: "Device-1",
+		Platform:   "darwin",
+	})
+	if err != nil {
+		t.Fatalf("register: %v", err)
+	}
+
+	nowStr := now.Format(time.RFC3339Nano)
+	if _, err := db.Exec(ctx,
+		`INSERT INTO subscriptions (id, user_id, provider, external_id, plan, status, current_period_end, grace_until, created_at, updated_at)
+		 VALUES ('sub_auth_2999', ?, 'stripe', 'ext_auth_2999', ?, 'active', '2999-01-01T00:00:00Z', '2999-02-01T00:00:00Z', ?, ?)`,
+		reg.User.ID, config.PlanCompanionPro, nowStr, nowStr,
+	); err != nil {
+		t.Fatalf("insert 2999 sub: %v", err)
+	}
+
+	principal, err := svc.Authenticate(ctx, reg.AccessToken)
+	if err != nil || principal.Plan != config.PlanFree {
+		t.Fatalf("year 2999 period must fail closed to free: principal=%+v err=%v", principal, err)
+	}
+
+	// Past period with absurd grace_until=2999-01-01 must cap at 30 days.
+	if _, err := db.Exec(ctx,
+		`UPDATE subscriptions SET current_period_end = ?, grace_until = '2999-01-01T00:00:00Z', updated_at = ? WHERE id = 'sub_auth_2999'`,
+		now.Add(-24*time.Hour).Format(time.RFC3339Nano), nowStr,
+	); err != nil {
+		t.Fatalf("update grace: %v", err)
+	}
+	svc.SetClock(func() time.Time { return now.Add(31 * 24 * time.Hour) })
+	afterCap, err := svc.Authenticate(ctx, reg.AccessToken)
+	if err != nil || afterCap.Plan != config.PlanFree {
+		t.Fatalf("grace past 30d cap must fail closed to free: principal=%+v err=%v", afterCap, err)
+	}
+}
+
 func TestDefaultScryptWorkFactor(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()

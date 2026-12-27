@@ -2,6 +2,7 @@ package unifiedgateway
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"regexp"
@@ -86,10 +87,44 @@ func (s *Service) listModelsForID(ctx context.Context, requestedID string) ([]Mo
 		var ocrModels []ModelInfo
 		ocrModels, ocrErr = s.ocr.ListOCRModels(ctx)
 		if ocrErr == nil {
+			s.recordKnownOCRModels(ocrModels)
 			appendUnique(ocrModels)
 		}
 	}
 	return out, ocrErr
+}
+
+func (s *Service) recordKnownOCRModels(models []ModelInfo) {
+	next := make(map[string]struct{}, len(models))
+	for _, m := range models {
+		if !isValidCatalogModel(m) {
+			continue
+		}
+		for _, candidate := range []string{m.ID, m.PiModel, m.ServedModel} {
+			if norm := strings.ToLower(strings.TrimSpace(candidate)); norm != "" {
+				next[norm] = struct{}{}
+			}
+		}
+	}
+	s.ocrModelMu.Lock()
+	s.knownOCRModels = next
+	s.ocrSnapshotObserved = true
+	s.ocrModelMu.Unlock()
+}
+
+func (s *Service) isRecognizedOCRModelID(modelID string) bool {
+	norm := strings.ToLower(strings.TrimSpace(modelID))
+	if norm == "" {
+		return false
+	}
+	s.ocrModelMu.RLock()
+	observed := s.ocrSnapshotObserved
+	_, ok := s.knownOCRModels[norm]
+	s.ocrModelMu.RUnlock()
+	if observed {
+		return ok
+	}
+	return norm == defaultOCRModelID
 }
 
 // Models returns valid installed models (canonical ID <= 160 bytes) with
@@ -238,7 +273,15 @@ func (s *Service) LoadModel(ctx context.Context, modelID string) error {
 		return &GatewayError{Code: "AMBIGUOUS_MODEL", Message: "Model ID matches multiple installed models.", Status: 400}
 	}
 	if !found && probeErr != nil {
-		return normalizeOCRProbeError(ctx, probeErr)
+		if errors.Is(probeErr, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+			return context.Canceled
+		}
+		if s.isRecognizedOCRModelID(id) {
+			return normalizeOCRProbeError(ctx, probeErr)
+		}
+	}
+	if !found && s.ocr == nil && s.isRecognizedOCRModelID(id) {
+		return &GatewayError{Code: "ocr_unavailable", Message: "Local OCR runtime is unavailable on this computer.", Status: http.StatusServiceUnavailable}
 	}
 	if !found || !model.Installed {
 		return &GatewayError{Code: "MODEL_NOT_FOUND", Message: fmt.Sprintf("Model %q is not installed.", id), Status: 404}
@@ -296,7 +339,15 @@ func (s *Service) UnloadModel(ctx context.Context, modelID string) error {
 		return &GatewayError{Code: "AMBIGUOUS_MODEL", Message: "Model ID matches multiple installed models.", Status: 400}
 	}
 	if !found && probeErr != nil {
-		return normalizeOCRProbeError(ctx, probeErr)
+		if errors.Is(probeErr, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+			return context.Canceled
+		}
+		if s.isRecognizedOCRModelID(id) {
+			return normalizeOCRProbeError(ctx, probeErr)
+		}
+	}
+	if !found && s.ocr == nil && s.isRecognizedOCRModelID(id) {
+		return &GatewayError{Code: "ocr_unavailable", Message: "Local OCR runtime is unavailable on this computer.", Status: http.StatusServiceUnavailable}
 	}
 	if !found || !model.Installed {
 		return &GatewayError{Code: "MODEL_NOT_FOUND", Message: fmt.Sprintf("Model %q is not installed.", id), Status: 404}

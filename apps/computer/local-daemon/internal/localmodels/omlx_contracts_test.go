@@ -287,6 +287,8 @@ func TestOMLXLoadableBackendUnload202And400AndModelSourceWithoutKit(t *testing.T
 					{"id": "Gemma-4-9B-4bit", "model_type": "llm", "loaded": gLoaded, "max_model_len": 32768, "actual_size": 5200000000, "estimated_size": 5200000000},
 				},
 			})
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/settings"):
+			_, _ = w.Write([]byte(`{"qwen35_ane_prefill_enabled":false}`))
 		case r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/settings"):
 			var patch map[string]any
 			_ = json.NewDecoder(r.Body).Decode(&patch)
@@ -365,6 +367,7 @@ func TestOMLXLoadableBackendUnload202And400AndModelSourceWithoutKit(t *testing.T
 		TotalMemoryBytes:   24 << 30,
 		UnloadPollInterval: 10 * time.Millisecond,
 		UnloadDrainTimeout: 120 * time.Millisecond,
+		HostCPUBrandString: "Apple M5 Max",
 	})
 	if err != nil {
 		t.Fatal(err)

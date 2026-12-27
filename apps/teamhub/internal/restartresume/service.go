@@ -66,6 +66,10 @@ type Service struct {
 	pendingCompSweeps    map[string]struct{}
 	lastCompSweepAt      map[string]time.Time
 	pendingWorkSweep     bool
+	workSweepDirty       bool
+	workSweepFallback    time.Duration
+	workSweepTenantID    string
+	workSweepActorID     string
 	activeTaskDispatches map[string]taskDispatchLease
 	taskSweep            func(ctx context.Context) error
 }
@@ -304,37 +308,104 @@ func (s *Service) OnAgentWorkSettled(ctx context.Context, tenantID, agentActorID
 }
 
 func (s *Service) scheduleWorkSettledSweep(tenantID, agentActorID string) {
+	s.scheduleWorkSweep(tenantID, agentActorID, 0)
+}
+
+func (s *Service) scheduleWorkSweep(tenantID, agentActorID string, fallbackDelay time.Duration) {
 	if s == nil || (s.pool == nil && s.getTaskSweep() == nil) {
 		return
 	}
 	s.mu.Lock()
-	if s.closed || s.isShuttingDown() || s.pendingWorkSweep {
+	if s.closed || s.isShuttingDown() || s.ctx.Err() != nil {
+		s.mu.Unlock()
+		return
+	}
+	if s.pendingWorkSweep {
+		s.workSweepDirty = true
+		if fallbackDelay > s.workSweepFallback {
+			s.workSweepFallback = fallbackDelay
+		}
+		if tenantID != "" {
+			s.workSweepTenantID = tenantID
+		}
+		if agentActorID != "" {
+			s.workSweepActorID = agentActorID
+		}
 		s.mu.Unlock()
 		return
 	}
 	s.pendingWorkSweep = true
+	s.workSweepDirty = false
+	s.workSweepFallback = fallbackDelay
+	s.workSweepTenantID = tenantID
+	s.workSweepActorID = agentActorID
 	s.wg.Add(1)
 	s.mu.Unlock()
 
-	delay := s.nextStaggerDelay()
 	go func() {
+		defer s.wg.Done()
+		cleared := false
 		defer func() {
+			// Once ownership is released, a new sweep may already be pending.
+			if cleared {
+				return
+			}
 			s.mu.Lock()
-			s.pendingWorkSweep = false
+			s.clearWorkSweepLocked()
 			s.mu.Unlock()
-			s.wg.Done()
 		}()
-		if delay > 0 && !s.sleepCtx(delay) {
-			return
+		for {
+			s.mu.Lock()
+			if s.closed || s.isShuttingDown() || s.ctx.Err() != nil {
+				s.mu.Unlock()
+				return
+			}
+			curFallback := s.workSweepFallback
+			curTenant := s.workSweepTenantID
+			curActor := s.workSweepActorID
+			s.workSweepFallback = 0
+			s.mu.Unlock()
+
+			delay := s.nextStaggerDelay()
+			if delay <= 0 && curFallback > 0 {
+				delay = curFallback
+			}
+			if delay > 0 && !s.sleepCtx(delay) {
+				return
+			}
+
+			s.mu.Lock()
+			if s.closed || s.isShuttingDown() || s.ctx.Err() != nil {
+				s.mu.Unlock()
+				return
+			}
+			s.workSweepDirty = false
+			s.mu.Unlock()
+
+			runCtx, cancel := context.WithTimeout(s.ctx, 30*time.Second)
+			if _, err := s.Sweep(runCtx); err != nil && s.ctx.Err() == nil {
+				s.logger.WarnContext(runCtx, "restart_resume.work_settled_sweep_failed",
+					"tenant_id", curTenant, "agent_actor_id", curActor, "error", err)
+			}
+			s.runTaskSweep(runCtx)
+			cancel()
+
+			s.mu.Lock()
+			if !s.workSweepDirty || s.closed || s.isShuttingDown() || s.ctx.Err() != nil {
+				s.clearWorkSweepLocked()
+				cleared = true
+				s.mu.Unlock()
+				return
+			}
+			s.mu.Unlock()
 		}
-		runCtx, cancel := context.WithTimeout(s.ctx, 30*time.Second)
-		defer cancel()
-		if _, err := s.Sweep(runCtx); err != nil && s.ctx.Err() == nil {
-			s.logger.WarnContext(runCtx, "restart_resume.work_settled_sweep_failed",
-				"tenant_id", tenantID, "agent_actor_id", agentActorID, "error", err)
-		}
-		s.runTaskSweep(runCtx)
 	}()
+}
+
+func (s *Service) clearWorkSweepLocked() {
+	s.pendingWorkSweep = false
+	s.workSweepDirty = false
+	s.workSweepFallback = 0
 }
 
 func (s *Service) remainingSettleDelay(computerID string, now time.Time) time.Duration {

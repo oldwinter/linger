@@ -22,7 +22,7 @@ import {
   AgentActivityGroup,
   AgentActivitySingleRow,
 } from "./activity-group/agent-activity-group";
-import { isActivityGroupSettled } from "./activity-group/summary-lingerx/payload-builder";
+import { isActivityGroupSettled } from "./activity-group/summary-lingerx/activity-group-settled";
 import type { TenantRunningTask } from "../use-room-activity";
 import { Icon } from "@/components/ui/icon";
 import { runtimeStatusMessages as m } from "../runtime-status/runtime-status.messages";

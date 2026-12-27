@@ -19,6 +19,7 @@ import (
 	"time"
 
 	perm "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/readonlygit"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/precheck"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 )
@@ -508,21 +509,68 @@ func probeGitHubDigests(ctx context.Context, slugs []string) []ghRepoDigest {
 	return digests
 }
 
+var strippedReadOnlyGitEnvKeys = map[string]struct{}{
+	"GIT_EXTERNAL_DIFF":     {},
+	"GIT_CONFIG_PARAMETERS": {},
+	"GIT_CONFIG":            {},
+	"GIT_CONFIG_COUNT":      {},
+	"GIT_CONFIG_GLOBAL":     {},
+	"GIT_CONFIG_SYSTEM":     {},
+	"GIT_CONFIG_NOSYSTEM":   {},
+	"GIT_DIR":               {},
+	"GIT_WORK_TREE":         {},
+	"GIT_COMMON_DIR":        {},
+	"GIT_INDEX_FILE":        {},
+	"GIT_SSH_COMMAND":       {},
+	"GIT_PAGER":             {},
+	"GIT_ASKPASS":           {},
+	"GIT_EXEC_PATH":         {},
+	"GIT_TEMPLATE_DIR":      {},
+}
+
+func sanitizedReadOnlyCommandEnv() []string {
+	raw := os.Environ()
+	env := make([]string, 0, len(raw)+9)
+	for _, entry := range raw {
+		key, _, _ := strings.Cut(entry, "=")
+		if _, strip := strippedReadOnlyGitEnvKeys[strings.ToUpper(key)]; strip {
+			continue
+		}
+		env = append(env, entry)
+	}
+	return append(env,
+		"GIT_TERMINAL_PROMPT=0",
+		"GIT_OPTIONAL_LOCKS=0",
+		"GIT_PAGER=cat",
+		"GIT_ASKPASS=",
+		"GCM_INTERACTIVE=never",
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL="+os.DevNull,
+		"GH_PROMPT_DISABLED=1",
+		"LC_ALL=C",
+	)
+}
+
 func runReadOnlyCommand(ctx context.Context, timeout time.Duration, dir, bin string, args ...string) ([]byte, error) {
 	cmdCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
+	env := sanitizedReadOnlyCommandEnv()
+	cmdArgs := args
+	if bin == "git" {
+		var err error
+		cmdArgs, err = readonlygit.Args(cmdCtx, dir, env, args)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	// #nosec G204 -- Fixed allowlisted binaries ("git", "gh") with validated arguments, no shell.
-	cmd := exec.CommandContext(cmdCtx, bin, args...)
+	cmd := exec.CommandContext(cmdCtx, bin, cmdArgs...)
 	if dir != "" {
 		cmd.Dir = dir
 	}
-	cmd.Env = append(os.Environ(),
-		"GIT_TERMINAL_PROMPT=0",
-		"GIT_OPTIONAL_LOCKS=0",
-		"GH_PROMPT_DISABLED=1",
-		"LC_ALL=C",
-	)
+	cmd.Env = env
 	var stdout limitedBuffer
 	stdout.max = maxCmdOutputBytes
 	cmd.Stdout = &stdout

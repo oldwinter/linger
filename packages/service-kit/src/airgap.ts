@@ -69,6 +69,7 @@ const KNOWN_DISPLAY_HOSTS = new Set([
   "release-assets.githubusercontent.com",
   "huggingface.co",
   "ilinkai.weixin.qq.com",
+  "novac2c.cdn.weixin.qq.com",
   "api.telegram.org",
   "discord.com",
   "gateway.discord.gg",

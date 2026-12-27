@@ -25,6 +25,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/transport"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels/multimodal"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/privacy"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
@@ -199,6 +200,8 @@ type LocalAiController struct {
 	p2                    *localAiControlP2
 	enterprise            *localAiControlEnterprise
 	autoReview            *autoreview.Gate
+	cuaBlockedApps        *permission.CuaBlockedAppsStore
+	listRunningCuaApps    func(context.Context) ([]permission.RunningCuaApp, error)
 	ollamaProbeMu         sync.Mutex
 	ollamaProbeCached     bool
 	ollamaProbeAt         time.Time
@@ -256,6 +259,7 @@ func NewLocalAiController(computerID string) *LocalAiController {
 		pendingWaiters:    map[string]chan privacy.DecisionChoice{},
 		decisionsLog:      map[string]string{},
 		p2:                newLocalAiControlP2(nowFn),
+		cuaBlockedApps:    permission.NewCuaBlockedAppsStore(""),
 		classifierTimeout: hotOMLXClassifierTimeout,
 		now:               nowFn,
 	}
@@ -443,6 +447,9 @@ func (c *LocalAiController) SetStateDir(stateDir string) {
 	c.loadPersistedAirlockConfig(trimmed)
 	c.loadPersistedOrgPolicy(trimmed)
 	c.reloadAutoReviewStateDir(trimmed)
+	if c.cuaBlockedApps != nil {
+		c.cuaBlockedApps.SetStateDir(trimmed)
+	}
 }
 
 func (c *LocalAiController) loadPersistedAirlockConfig(stateDir string) {
@@ -1545,6 +1552,12 @@ func (c *LocalAiController) ExecuteContext(ctx context.Context, action string, r
 		return c.dshExtensionsProbe(ctx, rawPayload)
 	case "dsh_extensions_refresh_market":
 		return c.dshExtensionsRefreshMarket(ctx, rawPayload)
+	case actionCuaBlockedAppsGet:
+		return c.cuaBlockedAppsGet()
+	case actionCuaBlockedAppsSet:
+		return c.cuaBlockedAppsSet(rawPayload)
+	case actionCuaBlockedAppsListRunning:
+		return c.cuaBlockedAppsListRunning(ctx)
 	case "local_gateway_status":
 		c.mu.RLock()
 		svc := c.externalGateway

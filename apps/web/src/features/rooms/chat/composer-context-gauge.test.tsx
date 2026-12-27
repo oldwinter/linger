@@ -1,8 +1,9 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
+import { StrictMode } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
 import { describe, expect, it } from "vitest";
 
@@ -12,11 +13,21 @@ import type {
   TeamHubUsageUpdatedEvent,
 } from "@/features/teamhub/teamhub-types";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
+import { roomContextTelemetryQueryKey } from "../room-queries";
 
 import {
   ComposerContextGauge,
   OPEN_COMPOSER_CONTEXT_GAUGE_EVENT,
 } from "./composer-context-gauge";
+
+function openGaugePopover(roomId = "room-1") {
+  fireEvent(
+    window,
+    new CustomEvent(OPEN_COMPOSER_CONTEXT_GAUGE_EVENT, {
+      detail: { roomId },
+    }),
+  );
+}
 
 function renderGauge(
   response: TeamHubRoomContextTelemetryList,
@@ -31,25 +42,40 @@ function renderGauge(
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
-  return render(
-    <QueryClientProvider client={queryClient}>
-      <MemoryRouter>
-        <ComposerContextGauge
-          agentActorId="actor-agent-1"
-          client={runtime.client}
-          computerId="comp-mac"
-          roomId="room-1"
-          tenantId="tenant-1"
-          {...props}
-        />
-      </MemoryRouter>
-    </QueryClientProvider>,
+  const view = render(
+    <StrictMode>
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter>
+          <ComposerContextGauge
+            agentActorId="actor-agent-1"
+            client={runtime.client}
+            computerId="comp-mac"
+            roomId="room-1"
+            tenantId="tenant-1"
+            {...props}
+          />
+        </MemoryRouter>
+      </QueryClientProvider>
+    </StrictMode>,
   );
+  return { ...view, queryClient };
+}
+
+async function waitForTelemetryLoaded(
+  queryClient: QueryClient,
+  tenantId = "tenant-1",
+  roomId = "room-1",
+) {
+  await waitFor(() => {
+    expect(
+      queryClient.getQueryData(roomContextTelemetryQueryKey(tenantId, roomId)),
+    ).toBeDefined();
+  });
 }
 
 describe("ComposerContextGauge", () => {
-  it("hides numeric percent below 60% at glance and opens breakdown popover with local hardware link", async () => {
-    renderGauge({
+  it("hides gauge below 60% when closed and opens breakdown popover with local hardware link on demand", async () => {
+    const { queryClient } = renderGauge({
       room_id: "room-1",
       items: [
         {
@@ -86,14 +112,14 @@ describe("ComposerContextGauge", () => {
       ],
     });
 
+    await waitForTelemetryLoaded(queryClient);
+    // Below 60% threshold in Engineering mode: stays silent (null) when closed.
+    expect(screen.queryByTestId("composer-context-gauge")).toBeNull();
+
+    // Opening via event reveals the trigger and breakdown popover on demand.
+    openGaugePopover();
     const trigger = await screen.findByTestId("composer-context-gauge-trigger");
     expect(trigger).toHaveAttribute("data-availability", "exact");
-    // Whisper-quiet below 60%: numeric percent stays hidden at glance.
-    expect(
-      screen.queryByTestId("composer-context-gauge-pct"),
-    ).not.toBeInTheDocument();
-
-    fireEvent.click(trigger);
     expect(screen.getByTestId("composer-context-gauge-pct")).toHaveTextContent(
       "44%",
     );
@@ -114,6 +140,7 @@ describe("ComposerContextGauge", () => {
     expect(
       screen.queryByTestId("composer-context-popover"),
     ).not.toBeInTheDocument();
+    expect(screen.queryByTestId("composer-context-gauge")).toBeNull();
   });
 
   it("shows percent at glance when occupancy is at or above 60%", async () => {
@@ -148,8 +175,8 @@ describe("ComposerContextGauge", () => {
     ).toHaveTextContent("86%");
   });
 
-  it("renders honest dashed ring for BYOR unavailable and stale post-compaction states", async () => {
-    const { unmount } = renderGauge({
+  it("hides idle dashed ring for BYOR unavailable and stale post-compaction states until opened on demand", async () => {
+    const first = renderGauge({
       room_id: "room-1",
       items: [
         {
@@ -164,19 +191,21 @@ describe("ComposerContextGauge", () => {
       ],
     });
 
+    await waitForTelemetryLoaded(first.queryClient);
+    expect(screen.queryByTestId("composer-context-gauge")).toBeNull();
+
+    openGaugePopover();
     const trigger = await screen.findByTestId("composer-context-gauge-trigger");
     expect(trigger).toHaveAttribute("data-availability", "unavailable");
     expect(
       screen.queryByTestId("composer-context-gauge-pct"),
     ).not.toBeInTheDocument();
-
-    fireEvent.click(trigger);
     expect(screen.getByTestId("composer-context-popover")).toHaveTextContent(
       "Context unavailable (BYOR)",
     );
-    unmount();
+    first.unmount();
 
-    renderGauge({
+    const second = renderGauge({
       room_id: "room-1",
       items: [
         {
@@ -192,6 +221,10 @@ describe("ComposerContextGauge", () => {
       ],
     });
 
+    await waitForTelemetryLoaded(second.queryClient);
+    expect(screen.queryByTestId("composer-context-gauge")).toBeNull();
+
+    openGaugePopover();
     const staleTrigger = await screen.findByTestId(
       "composer-context-gauge-trigger",
     );
@@ -199,7 +232,6 @@ describe("ComposerContextGauge", () => {
       "data-availability",
       "stale_post_compaction",
     );
-    fireEvent.click(staleTrigger);
     expect(screen.getByTestId("composer-context-popover")).toHaveTextContent(
       "Compacted · awaiting next turn",
     );
@@ -285,7 +317,7 @@ describe("ComposerContextGauge", () => {
   });
 
   it("renders collapsible dotted Estimated Context Sources bar without corrupting BYOR unavailable occupancy", async () => {
-    renderGauge({
+    const { queryClient } = renderGauge({
       room_id: "room-1",
       items: [
         {
@@ -310,6 +342,9 @@ describe("ComposerContextGauge", () => {
       ],
     });
 
+    await waitForTelemetryLoaded(queryClient);
+    expect(screen.queryByTestId("composer-context-gauge")).toBeNull();
+    openGaugePopover();
     const trigger = await screen.findByTestId("composer-context-gauge-trigger");
     // Strict honesty: estimated breakdown never turns unavailable into exact or shows fake %.
     expect(trigger).toHaveAttribute("data-availability", "unavailable");
@@ -317,7 +352,6 @@ describe("ComposerContextGauge", () => {
       screen.queryByTestId("composer-context-gauge-pct"),
     ).not.toBeInTheDocument();
 
-    fireEvent.click(trigger);
     const popover = screen.getByTestId("composer-context-popover");
     expect(popover).toHaveTextContent("Context unavailable (BYOR)");
 
@@ -342,7 +376,7 @@ describe("ComposerContextGauge", () => {
   });
 
   it("degrades over-window 13M/1M legacy telemetry and ignores over-window liveUsage without losing session totals", async () => {
-    renderGauge(
+    const { queryClient } = renderGauge(
       {
         room_id: "room-1",
         items: [
@@ -415,13 +449,15 @@ describe("ComposerContextGauge", () => {
       },
     );
 
+    await waitForTelemetryLoaded(queryClient);
+    expect(screen.queryByTestId("composer-context-gauge")).toBeNull();
+    openGaugePopover();
     const trigger = await screen.findByTestId("composer-context-gauge-trigger");
     expect(trigger).toHaveAttribute("data-availability", "unavailable");
     expect(
       screen.queryByTestId("composer-context-gauge-pct"),
     ).not.toBeInTheDocument();
 
-    fireEvent.click(trigger);
     const popover = screen.getByTestId("composer-context-popover");
     expect(popover).toHaveTextContent("Context occupancy unavailable");
     expect(popover).not.toHaveTextContent("13M / 1M");
@@ -433,7 +469,7 @@ describe("ComposerContextGauge", () => {
   });
 
   it("ignores legacy aggregate liveUsage when TeamHub reports unavailable occupancy with session totals", async () => {
-    renderGauge(
+    const { queryClient } = renderGauge(
       {
         room_id: "room-1",
         items: [
@@ -483,20 +519,22 @@ describe("ComposerContextGauge", () => {
       },
     );
 
+    await waitForTelemetryLoaded(queryClient);
+    expect(screen.queryByTestId("composer-context-gauge")).toBeNull();
+    openGaugePopover();
     const trigger = await screen.findByTestId("composer-context-gauge-trigger");
     expect(trigger).toHaveAttribute("data-availability", "unavailable");
     expect(
       screen.queryByTestId("composer-context-gauge-pct"),
     ).not.toBeInTheDocument();
 
-    fireEvent.click(trigger);
     const popover = screen.getByTestId("composer-context-popover");
     expect(popover).toHaveTextContent("Context occupancy unavailable");
     expect(popover).toHaveTextContent("804K tok");
   });
 
   it("filters legacy multi-tool 804K aggregate liveUsage even while agentWorking is true", async () => {
-    renderGauge(
+    const { queryClient } = renderGauge(
       {
         room_id: "room-1",
         items: [
@@ -546,6 +584,9 @@ describe("ComposerContextGauge", () => {
       },
     );
 
+    await waitForTelemetryLoaded(queryClient);
+    expect(screen.queryByTestId("composer-context-gauge")).toBeNull();
+    openGaugePopover();
     const trigger = await screen.findByTestId("composer-context-gauge-trigger");
     expect(trigger).toHaveAttribute("data-availability", "unavailable");
     expect(trigger).not.toHaveAttribute("data-live-mid-turn", "true");
@@ -553,7 +594,6 @@ describe("ComposerContextGauge", () => {
       screen.queryByTestId("composer-context-gauge-pct"),
     ).not.toBeInTheDocument();
 
-    fireEvent.click(trigger);
     const popover = screen.getByTestId("composer-context-popover");
     expect(popover).toHaveTextContent("Context occupancy unavailable");
     expect(popover).not.toHaveTextContent("80%");
@@ -638,7 +678,7 @@ describe("ComposerContextGauge", () => {
     ] as const;
 
     for (const scenario of scenarios) {
-      const { unmount } = renderGauge(
+      const rendered = renderGauge(
         {
           room_id: "room-1",
           items: [
@@ -674,6 +714,9 @@ describe("ComposerContextGauge", () => {
         },
       );
 
+      await waitForTelemetryLoaded(rendered.queryClient);
+      expect(screen.queryByTestId("composer-context-gauge")).toBeNull();
+      openGaugePopover();
       const trigger = await screen.findByTestId(
         "composer-context-gauge-trigger",
       );
@@ -683,7 +726,6 @@ describe("ComposerContextGauge", () => {
         screen.queryByTestId("composer-context-gauge-pct"),
       ).not.toBeInTheDocument();
 
-      fireEvent.click(trigger);
       const popover = screen.getByTestId("composer-context-popover");
       expect(popover).toHaveTextContent(
         scenario.withSessionUsage
@@ -692,7 +734,7 @@ describe("ComposerContextGauge", () => {
       );
       expect(popover).not.toHaveTextContent("80%");
       expect(popover).not.toHaveTextContent("80.4%");
-      unmount();
+      rendered.unmount();
     }
   });
 
@@ -790,6 +832,9 @@ describe("ComposerContextGauge", () => {
         },
       },
     );
+    await waitForTelemetryLoaded(foreign.queryClient);
+    expect(screen.queryByTestId("composer-context-gauge")).toBeNull();
+    openGaugePopover();
     expect(
       await screen.findByTestId("composer-context-gauge-trigger"),
     ).toHaveAttribute("data-availability", "unavailable");
@@ -799,7 +844,7 @@ describe("ComposerContextGauge", () => {
     foreign.unmount();
 
     // Idle server unavailable with persisted session_usage must not be overridden by cached liveUsage.
-    renderGauge(
+    const idleUnavailable = renderGauge(
       {
         room_id: "room-1",
         items: [
@@ -849,6 +894,9 @@ describe("ComposerContextGauge", () => {
         },
       },
     );
+    await waitForTelemetryLoaded(idleUnavailable.queryClient);
+    expect(screen.queryByTestId("composer-context-gauge")).toBeNull();
+    openGaugePopover();
     expect(
       await screen.findByTestId("composer-context-gauge-trigger"),
     ).toHaveAttribute("data-availability", "unavailable");
@@ -906,6 +954,8 @@ describe("ComposerContextGauge", () => {
           liveUsage: vector.wireUsageUpdated,
         },
       );
+      await waitForTelemetryLoaded(activeRender.queryClient);
+      openGaugePopover();
       const activeTrigger = await screen.findByTestId(
         "composer-context-gauge-trigger",
       );
@@ -915,7 +965,6 @@ describe("ComposerContextGauge", () => {
       ).toHaveAttribute("data-availability", vector.expectedAvailability);
       if (vector.expectedAvailability === "exact") {
         expect(activeTrigger).toHaveAttribute("data-live-mid-turn", "true");
-        fireEvent.click(activeTrigger);
         expect(
           screen.getByTestId("composer-context-gauge-pct"),
         ).toHaveTextContent(`${vector.expectedRoundedPct}%`);
@@ -972,6 +1021,8 @@ describe("ComposerContextGauge", () => {
           liveUsage: vector.wireUsageUpdated,
         },
       );
+      await waitForTelemetryLoaded(idleRender.queryClient);
+      openGaugePopover();
       const idleTrigger = await screen.findByTestId(
         "composer-context-gauge-trigger",
       );
@@ -980,7 +1031,6 @@ describe("ComposerContextGauge", () => {
         vector.expectedAvailability,
       );
       if (vector.expectedAvailability === "exact") {
-        fireEvent.click(idleTrigger);
         expect(
           screen.getByTestId("composer-context-gauge-pct"),
         ).toHaveTextContent(`${vector.expectedRoundedPct}%`);
@@ -1039,6 +1089,9 @@ describe("ComposerContextGauge", () => {
                 liveUsage: livePayload,
               },
             );
+            await waitForTelemetryLoaded(legacyServerRender.queryClient);
+            expect(screen.queryByTestId("composer-context-gauge")).toBeNull();
+            openGaugePopover();
             const trigger = await screen.findByTestId(
               "composer-context-gauge-trigger",
             );
@@ -1046,7 +1099,6 @@ describe("ComposerContextGauge", () => {
             expect(
               screen.queryByTestId("composer-context-gauge-pct"),
             ).not.toBeInTheDocument();
-            fireEvent.click(trigger);
             const popover = screen.getByTestId("composer-context-popover");
             expect(popover).not.toHaveTextContent("80%");
             expect(popover).not.toHaveTextContent("80.4%");

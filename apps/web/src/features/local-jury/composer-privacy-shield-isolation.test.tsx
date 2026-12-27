@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { StrictMode } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   cleanup,
@@ -357,5 +358,52 @@ describe("ComposerPrivacyShield & PrivacyAirlockControls Enterprise org locks an
     await waitFor(() => {
       expect(document.querySelector("[data-privacy-glossary-undo]")).toBeNull();
     });
+  });
+
+  it("returns null under StrictMode when idle with policy off or no sensitive match and no pending decision", async () => {
+    const clientOverride: PrivacyRouterClient = {
+      getOverview: vi.fn(async () =>
+        sampleOverview({
+          pending_decisions: [],
+          policy: {
+            mode: "off",
+            block_categories: [],
+            max_high_risk_before_block: 0,
+            local_classifier_enabled: false,
+            classifier_engine: "l1_only",
+          },
+        }),
+      ),
+      updatePrivacyPolicy: vi.fn(),
+      updateGlossary: vi.fn(),
+      purgeSessionVault: vi.fn(),
+      submitDecision: vi.fn(),
+      setReferenceModel: vi.fn(),
+    };
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    const { container } = render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <ComposerPrivacyShield
+              channelOverride={{ kind: "protected", via: "byok" }}
+              client={clientOverride}
+              computerId="comp-1"
+              draftBody=""
+              roomId="room-idle-off"
+              tenantId="ten-1"
+            />
+          </MemoryRouter>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    await waitFor(() => {
+      expect(clientOverride.getOverview).toHaveBeenCalled();
+    });
+    expect(container).toBeEmptyDOMElement();
   });
 });

@@ -16,38 +16,111 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 )
 
-var errUnsafePathPermissions = errors.New("path permissions are unsafe")
+// unlinkedOpenRetryDelays bounds retries when an O_NOFOLLOW open observes
+// stat.Nlink == 0 on a live path during an in-flight atomic rename (on Linux
+// ext4, drop_nlink runs before d_move updates the dentry cache). The first
+// retry yields immediately so genuine deletions observe ENOENT without delay;
+// subsequent progressive delays span typical filesystem rename latency.
+var unlinkedOpenRetryDelays = []time.Duration{
+	0,
+	100 * time.Microsecond,
+	200 * time.Microsecond,
+	500 * time.Microsecond,
+	1 * time.Millisecond,
+	2 * time.Millisecond,
+	4 * time.Millisecond,
+	8 * time.Millisecond,
+	10 * time.Millisecond,
+	15 * time.Millisecond,
+	20 * time.Millisecond,
+	25 * time.Millisecond,
+}
+
+var (
+	errUnsafePathPermissions = errors.New("path permissions are unsafe")
+	errUnlinkedRegularFile   = errors.New("private file was unlinked during validation")
+	errPrivateFileReplaced   = errors.New("private file was concurrently replaced")
+)
+
+func waitUnlinkedRetry(delay time.Duration, sleep func(time.Duration)) {
+	if delay <= 0 {
+		runtime.Gosched()
+		return
+	}
+	if sleep != nil {
+		sleep(delay)
+		return
+	}
+	time.Sleep(delay)
+}
+
+func openNoFollowReadOnly(path string) (*os.File, error) {
+	return os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+}
 
 func safe(file *os.File, kind string, ownerOnly bool) error {
+	_, err := safeStat(file, kind, ownerOnly)
+	return err
+}
+
+func safeStat(file *os.File, kind string, ownerOnly bool) (os.FileInfo, error) {
 	info, err := file.Stat()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	stat, ok := info.Sys().(*syscall.Stat_t)
 	if !ok || uint64(stat.Uid) != uint64(os.Getuid()) {
-		return errors.New("path is not owned by the current user")
+		return nil, errors.New("path is not owned by the current user")
 	}
 	if kind == "directory" {
 		if !info.IsDir() {
-			return errors.New("path is not a directory")
+			return nil, errors.New("path is not a directory")
 		}
 	} else if !info.Mode().IsRegular() {
-		return errors.New("path is not a single regular file")
+		return nil, errors.New("path is not a single regular file")
 	} else if stat.Nlink == 0 {
-		return fs.ErrNotExist
+		return nil, errUnlinkedRegularFile
 	} else if stat.Nlink != 1 {
-		return errors.New("path is not a single regular file")
+		return nil, errors.New("path is not a single regular file")
+	}
+	if info.Mode()&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) != 0 {
+		return nil, errUnsafePathPermissions
 	}
 	mask := os.FileMode(0o022)
 	if ownerOnly {
 		mask = 0o077
 	}
 	if info.Mode().Perm()&mask != 0 {
-		return errUnsafePathPermissions
+		return nil, errUnsafePathPermissions
 	}
-	return nil
+	return info, nil
+}
+
+// IsPrivateWriteMode rejects special bits and writes by other users. The
+// caller verifies ownership separately. Group write is safe only for a
+// verified Linux User Private Group matching the effective UID and GID.
+func IsPrivateWriteMode(
+	mode fs.FileMode,
+	fileUID, fileGID, currentUID, currentGID uint32,
+	isUPG func(uid, gid uint32) bool,
+) bool {
+	if mode&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) != 0 {
+		return false
+	}
+	perm := mode.Perm()
+	if perm&0o002 != 0 {
+		return false
+	}
+	if perm&0o020 == 0 {
+		return true
+	}
+	if fileUID != currentUID || fileGID != currentGID || isUPG == nil {
+		return false
+	}
+	return isUPG(fileUID, fileGID)
 }
 
 // isTightenableUPGDir reports whether an existing directory that failed the
@@ -92,12 +165,31 @@ func isTightenableUPGDir(
 // Group (group name equals username when NSS lookup succeeds, or gid == uid in
 // minimal containers without /etc/passwd and /etc/group).
 func isPrimaryGroupNamedForUser(uid, gid uint32) (string, bool) {
-	u, uErr := user.LookupId(strconv.FormatUint(uint64(uid), 10))
-	g, gErr := user.LookupGroupId(strconv.FormatUint(uint64(gid), 10))
-	if uErr == nil && gErr == nil {
-		return u.Username, u.Username != "" && g.Name == u.Username
+	return resolvePrimaryGroup(uid, gid, "/etc/passwd", "/etc/group", user.LookupId, user.LookupGroupId)
+}
+
+func resolvePrimaryGroup(uid, gid uint32, passwdPath, groupPath string, lookupUser func(string) (*user.User, error), lookupGroup func(string) (*user.Group, error)) (string, bool) {
+	_, passwdErr := os.Stat(passwdPath)
+	_, groupErr := os.Stat(groupPath)
+	if errors.Is(passwdErr, os.ErrNotExist) && errors.Is(groupErr, os.ErrNotExist) {
+		return "", uid == gid
 	}
-	return "", gid == uid
+	if passwdErr != nil || groupErr != nil {
+		return "", false
+	}
+	u, err := lookupUser(strconv.FormatUint(uint64(uid), 10))
+	if err != nil || u.Username == "" {
+		return "", false
+	}
+	groupID := strconv.FormatUint(uint64(gid), 10)
+	g, err := lookupGroup(groupID)
+	return u.Username, err == nil && u.Gid == groupID && g.Name == u.Username
+}
+
+// IsLinuxUserPrivateGroup reports whether group write access is confined to
+// this Linux user. Callers must also check the effective UID and primary GID.
+func IsLinuxUserPrivateGroup(uid, gid uint32) bool {
+	return runtime.GOOS == "linux" && IsUserPrivateGroup(uid, gid)
 }
 
 // IsUserPrivateGroup verifies that (uid, gid) is a strict single-user Linux
@@ -129,7 +221,7 @@ func IsUserPrivateGroup(uid, gid uint32) bool {
 func groupHasOtherMembersInFile(path string, gid uint32, username string) bool {
 	file, err := os.Open(path)
 	if err != nil {
-		return false
+		return true
 	}
 	defer file.Close()
 	return groupHasOtherMembers(file, gid, username)
@@ -157,13 +249,13 @@ func groupHasOtherMembers(r io.Reader, gid uint32, username string) bool {
 			}
 		}
 	}
-	return false
+	return scanner.Err() != nil
 }
 
 func passwdHasOtherPrimaryGIDInFile(path string, gid uint32, username string) bool {
 	file, err := os.Open(path)
 	if err != nil {
-		return false
+		return true
 	}
 	defer file.Close()
 	return passwdHasOtherPrimaryGID(file, gid, username)
@@ -185,7 +277,7 @@ func passwdHasOtherPrimaryGID(r io.Reader, gid uint32, username string) bool {
 			return true
 		}
 	}
-	return false
+	return scanner.Err() != nil
 }
 
 // hasOwnerOnlyAncestor reports whether parent is strictly enclosed inside a
@@ -195,11 +287,10 @@ func passwdHasOtherPrimaryGID(r io.Reader, gid uint32, username string) bool {
 // even if another account was added to the user's primary group (e.g. a shared
 // dev host running Go t.TempDir() whose outer mkdtemp dir is 0700).
 func hasOwnerOnlyAncestor(parent string, currentUID uint32) bool {
-	absParent, err := filepath.Abs(parent)
-	if err != nil {
+	if parent == "" || !filepath.IsAbs(parent) {
 		return false
 	}
-	cur := filepath.Dir(filepath.Clean(absParent))
+	cur := filepath.Dir(filepath.Clean(parent))
 	for {
 		f, openErr := os.OpenFile(cur, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 		if openErr != nil {
@@ -245,20 +336,38 @@ func isCurrentUserHomeDir(parent string, dirInfo os.FileInfo) bool {
 }
 
 func canTightenUPGParentDir(parent string, mode fs.FileMode, dirUID, dirGID, currentUID, currentGID uint32) bool {
-	if isTightenableUPGDir(mode, dirUID, dirGID, currentUID, currentGID, IsUserPrivateGroup) {
+	return canTightenUPGParentDirWith(
+		parent,
+		mode,
+		dirUID,
+		dirGID,
+		currentUID,
+		currentGID,
+		IsUserPrivateGroup,
+		hasOwnerOnlyAncestor,
+	)
+}
+
+func canTightenUPGParentDirWith(
+	parent string,
+	mode fs.FileMode,
+	dirUID, dirGID, currentUID, currentGID uint32,
+	isUPG func(uid, gid uint32) bool,
+	hasPrivateAncestor func(path string, currentUID uint32) bool,
+) bool {
+	if isUPG != nil && isTightenableUPGDir(mode, dirUID, dirGID, currentUID, currentGID, isUPG) {
 		return true
 	}
-	// If the directory uses the user's own named primary group but another user
-	// belongs to that group in /etc/group, still allow tightening ONLY when a
-	// symlink-free self-owned 0700 ancestor makes the directory unreachable to
-	// every other non-root user.
-	if !isTightenableUPGDir(mode, dirUID, dirGID, currentUID, currentGID, func(uid, gid uint32) bool {
-		_, ok := isPrimaryGroupNamedForUser(uid, gid)
-		return ok
+	// When the directory uses the current user's primary group (including
+	// non-UPG primary groups such as macOS staff or multi-member Linux groups),
+	// allow tightening only when a symlink-free self-owned 0700 ancestor makes
+	// the directory unreachable to every other non-root local user.
+	if !isTightenableUPGDir(mode, dirUID, dirGID, currentUID, currentGID, func(uint32, uint32) bool {
+		return true
 	}) {
 		return false
 	}
-	return hasOwnerOnlyAncestor(parent, currentUID)
+	return hasPrivateAncestor != nil && hasPrivateAncestor(parent, currentUID)
 }
 
 // HasTrustedUnixWritePermissions reports whether info (obtained from os.Lstat
@@ -380,50 +489,190 @@ func isTrustedUnixWriteMode(
 	return hasPrivateAncestor != nil && hasPrivateAncestor(path, currentUID)
 }
 
-// openValidatedParentDir opens parent via O_NOFOLLOW and validates or tightens
-// it for WriteFileContext / RemoveFileContext. When createIfMissing is true and
-// parent does not exist, EnsureDir creates it as 0700. When createIfMissing is
-// false and parent does not exist, it returns (nil, os.ErrNotExist).
-func openValidatedParentDir(parent string, createIfMissing bool) (*os.File, error) {
-	file, err := os.OpenFile(parent, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) && createIfMissing {
-			if ensureErr := EnsureDir(parent); ensureErr != nil {
-				return nil, ensureErr
-			}
-			return os.OpenFile(parent, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+// validateOrTightenDirHandle enforces the shared fail-closed directory
+// permission policy for both openValidatedParentDir and EnsureDir on an
+// already-opened O_NOFOLLOW handle. World-writable directories, special mode
+// bits (setuid, setgid, sticky), foreign owners, and non-UPG group-writable
+// directories are rejected without calling Chmod.
+func validateOrTightenDirHandle(path string, file *os.File, targetOwnerOnly bool) error {
+	info, err := safeStat(file, "directory", false)
+	if err == nil {
+		if !targetOwnerOnly {
+			return nil
 		}
-		return nil, err
+		if info.Mode().Perm() == 0o700 {
+			return nil
+		}
+		if err := file.Chmod(0o700); err != nil {
+			return err
+		}
+		return safe(file, "directory", true)
+	}
+	if !errors.Is(err, errUnsafePathPermissions) {
+		return err
 	}
 
-	if err := safe(file, "directory", false); err == nil {
-		return file, nil
-	} else if !errors.Is(err, errUnsafePathPermissions) {
-		_ = file.Close()
-		return nil, err
-	}
-
-	info, err := file.Stat()
+	info, err = file.Stat()
 	if err != nil {
-		_ = file.Close()
-		return nil, err
+		return err
 	}
 	stat, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || !canTightenUPGParentDir(parent, info.Mode(), stat.Uid, stat.Gid, uint32(os.Getuid()), uint32(os.Getgid())) {
-		_ = file.Close()
-		return nil, errUnsafePathPermissions
+	if !ok || !canTightenUPGParentDir(path, info.Mode(), stat.Uid, stat.Gid, uint32(os.Getuid()), uint32(os.Getgid())) {
+		return errUnsafePathPermissions
 	}
 	targetMode := os.FileMode(0o700)
 	ownerOnlyCheck := true
-	if isCurrentUserHomeDir(parent, info) {
+	if !targetOwnerOnly && isCurrentUserHomeDir(path, info) {
 		targetMode = info.Mode().Perm() &^ 0o020
 		ownerOnlyCheck = false
 	}
 	if err := file.Chmod(targetMode); err != nil {
-		_ = file.Close()
+		return err
+	}
+	return safe(file, "directory", ownerOnlyCheck)
+}
+
+// isTrustedSystemTempRoot reports whether path names a canonical root-owned
+// sticky temporary root (such as /tmp or /private/tmp) where creating a new
+// owner-only 0700 subdirectory is safe.
+func isTrustedSystemTempRoot(path string) bool {
+	switch filepath.Clean(path) {
+	case "/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp":
+	default:
+		return false
+	}
+	linfo, err := os.Lstat(path)
+	if err != nil {
+		return false
+	}
+	lstat, ok := linfo.Sys().(*syscall.Stat_t)
+	if !ok || lstat.Uid != 0 {
+		return false
+	}
+	info := linfo
+	if linfo.Mode()&os.ModeSymlink != 0 {
+		info, err = os.Stat(path)
+		if err != nil {
+			return false
+		}
+	}
+	if !info.IsDir() {
+		return false
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || stat.Uid != 0 {
+		return false
+	}
+	mode := info.Mode()
+	return mode&os.ModeSticky != 0 && mode&(os.ModeSetuid|os.ModeSetgid) == 0
+}
+
+// validateExistingAncestorDir verifies that the nearest pre-existing ancestor
+// directory is safe before EnsureDir creates missing child directories beneath
+// it, without mutating the ancestor's own permissions.
+func validateExistingAncestorDir(path string) error {
+	if isTrustedSystemTempRoot(path) {
+		return nil
+	}
+	file, err := openNoFollowReadOnly(path)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	_, err = safeStat(file, "directory", false)
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, errUnsafePathPermissions) {
+		return err
+	}
+	info, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || !canTightenUPGParentDir(path, info.Mode(), stat.Uid, stat.Gid, uint32(os.Getuid()), uint32(os.Getgid())) {
+		return errUnsafePathPermissions
+	}
+	return nil
+}
+
+func ensureDirHandle(path string) (*os.File, error) {
+	if path == "" {
+		return nil, &os.PathError{Op: "mkdir", Path: "", Err: syscall.ENOENT}
+	}
+	cleanPath := filepath.Clean(path)
+
+	file, err := openNoFollowReadOnly(cleanPath)
+	if err == nil {
+		if valErr := validateOrTightenDirHandle(cleanPath, file, true); valErr != nil {
+			_ = file.Close()
+			return nil, valErr
+		}
+		return file, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
-	if err := safe(file, "directory", ownerOnlyCheck); err != nil {
+
+	var missing []string
+	cur := cleanPath
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return nil, err
+		}
+		missing = append(missing, cur)
+		cur = parent
+		_, lstatErr := os.Lstat(cur)
+		if lstatErr == nil {
+			break
+		}
+		if !errors.Is(lstatErr, os.ErrNotExist) {
+			return nil, lstatErr
+		}
+	}
+
+	if err := validateExistingAncestorDir(cur); err != nil {
+		return nil, err
+	}
+
+	for i := len(missing) - 1; i >= 0; i-- {
+		target := missing[i]
+		mkErr := os.Mkdir(target, 0o700)
+		if mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
+			return nil, mkErr
+		}
+		dirFile, openErr := openNoFollowReadOnly(target)
+		if openErr != nil {
+			return nil, openErr
+		}
+		if valErr := validateOrTightenDirHandle(target, dirFile, true); valErr != nil {
+			_ = dirFile.Close()
+			return nil, valErr
+		}
+		if i == 0 {
+			return dirFile, nil
+		}
+		_ = dirFile.Close()
+	}
+
+	return nil, errors.New("private directory could not be created")
+}
+
+// openValidatedParentDir opens parent via O_NOFOLLOW and validates or tightens
+// it for WriteFileContext / RemoveFileContext. When createIfMissing is true and
+// parent does not exist, ensureDirHandle creates it as 0700. When
+// createIfMissing is false and parent does not exist, it returns (nil, os.ErrNotExist).
+func openValidatedParentDir(parent string, createIfMissing bool) (*os.File, error) {
+	file, err := openNoFollowReadOnly(parent)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) && createIfMissing {
+			return ensureDirHandle(parent)
+		}
+		return nil, err
+	}
+	if err := validateOrTightenDirHandle(parent, file, false); err != nil {
 		_ = file.Close()
 		return nil, err
 	}
@@ -520,8 +769,54 @@ func RemoveFileContext(ctx context.Context, path string) error {
 	}
 	return nil
 }
+
+// openValidatedRegularFile opens path without following symlinks and validates
+// the opened inode. When concurrent atomic replacement unlinks the opened inode
+// between open and fstat (Nlink == 0), it closes the stale handle and retries
+// across retryDelays so live files are never misreported as fs.ErrNotExist.
+func openValidatedRegularFile(
+	path string,
+	ownerOnly bool,
+	retryDelays []time.Duration,
+	openFile func(string) (*os.File, error),
+	validate func(*os.File, string, bool) error,
+	sleep func(time.Duration),
+) (*os.File, error) {
+	maxAttempts := len(retryDelays) + 1
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		file, err := openFile(path)
+		if err != nil {
+			return nil, err
+		}
+		err = validate(file, "file", ownerOnly)
+		if err == nil {
+			return file, nil
+		}
+		_ = file.Close()
+		if !errors.Is(err, errUnlinkedRegularFile) {
+			return nil, err
+		}
+		if attempt < len(retryDelays) {
+			waitUnlinkedRetry(retryDelays[attempt], sleep)
+		}
+	}
+	if _, lstatErr := os.Lstat(path); errors.Is(lstatErr, fs.ErrNotExist) {
+		return nil, lstatErr
+	}
+	return nil, &os.PathError{Op: "open", Path: path, Err: errPrivateFileReplaced}
+}
+
+// CheckPath validates that path refers to a safe directory or single regular
+// file owned by the current user without following a symlink.
 func CheckPath(path, kind string, ownerOnly bool) error {
-	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if kind != "directory" {
+		file, err := openValidatedRegularFile(path, ownerOnly, unlinkedOpenRetryDelays, openNoFollowReadOnly, safe, time.Sleep)
+		if err != nil {
+			return err
+		}
+		return file.Close()
+	}
+	file, err := openNoFollowReadOnly(path)
 	if err != nil {
 		return err
 	}
@@ -531,51 +826,60 @@ func CheckPath(path, kind string, ownerOnly bool) error {
 
 // CheckFile validates the identity and permissions of an already opened object.
 func CheckFile(file *os.File, kind string, ownerOnly bool) error {
-	return safe(file, kind, ownerOnly)
+	err := safe(file, kind, ownerOnly)
+	if errors.Is(err, errUnlinkedRegularFile) {
+		return fs.ErrNotExist
+	}
+	return err
 }
+
+// OpenRead opens an existing regular file owned by the current user without
+// following a symlink, retrying boundedly across concurrent atomic renames.
 func OpenRead(path string, ownerOnly bool) (*os.File, error) {
-	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return nil, err
-	}
-	if err := safe(file, "file", ownerOnly); err != nil {
-		_ = file.Close()
-		return nil, err
-	}
-	return file, nil
+	return openValidatedRegularFile(path, ownerOnly, unlinkedOpenRetryDelays, openNoFollowReadOnly, safe, time.Sleep)
 }
+
+// EnsureDir ensures path exists as an owner-only (0700) directory owned by the
+// current user. Pre-existing directories with world-writable permissions,
+// special mode bits (setuid, setgid, sticky), non-UPG group-writable modes,
+// foreign ownership, or symlink targets fail closed without mutating mode.
 func EnsureDir(path string) error {
-	if err := os.MkdirAll(path, 0o700); err != nil {
-		return err
-	}
-	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	file, err := ensureDirHandle(path)
 	if err != nil {
 		return err
 	}
-	defer file.Close()
-	info, err := file.Stat()
-	if err != nil {
-		return err
-	}
-	stat, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || !info.IsDir() || uint64(stat.Uid) != uint64(os.Getuid()) {
-		return errors.New("private directory is unsafe")
-	}
-	if err := file.Chmod(0o700); err != nil {
-		return err
-	}
-	return safe(file, "directory", true)
+	return file.Close()
 }
 
 // ProtectFile tightens an existing regular file owned by the current user to
 // owner-only permissions (0o600). Symlinks, directories, hard-linked files,
 // and files owned by another user are refused without modification.
 func ProtectFile(path string) error {
-	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return err
+	maxAttempts := len(unlinkedOpenRetryDelays) + 1
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		file, err := openNoFollowReadOnly(path)
+		if err != nil {
+			return err
+		}
+		err = protectOpenedFile(file)
+		_ = file.Close()
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, errUnlinkedRegularFile) {
+			return err
+		}
+		if attempt < len(unlinkedOpenRetryDelays) {
+			waitUnlinkedRetry(unlinkedOpenRetryDelays[attempt], time.Sleep)
+		}
 	}
-	defer file.Close()
+	if _, lstatErr := os.Lstat(path); errors.Is(lstatErr, fs.ErrNotExist) {
+		return lstatErr
+	}
+	return &os.PathError{Op: "protect", Path: path, Err: errPrivateFileReplaced}
+}
+
+func protectOpenedFile(file *os.File) error {
 	info, err := file.Stat()
 	if err != nil {
 		return err
@@ -588,12 +892,12 @@ func ProtectFile(path string) error {
 		return errors.New("path is not a single regular file")
 	}
 	if stat.Nlink == 0 {
-		return fs.ErrNotExist
+		return errUnlinkedRegularFile
 	}
 	if stat.Nlink != 1 {
 		return errors.New("path is not a single regular file")
 	}
-	if info.Mode().Perm()&0o077 == 0 {
+	if info.Mode()&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) == 0 && info.Mode().Perm()&0o077 == 0 {
 		return nil
 	}
 	if err := file.Chmod(0o600); err != nil {
@@ -601,23 +905,38 @@ func ProtectFile(path string) error {
 	}
 	return safe(file, "file", true)
 }
+
 func openWrite(path string, exclusive bool) (*os.File, error) {
 	flags := os.O_WRONLY | os.O_CREATE | syscall.O_NOFOLLOW | syscall.O_NONBLOCK
+	var retryDelays []time.Duration
 	if exclusive {
 		flags |= os.O_EXCL
 	} else {
 		flags |= os.O_APPEND
+		retryDelays = unlinkedOpenRetryDelays
 	}
-	file, err := os.OpenFile(path, flags, 0o600)
-	if err != nil {
-		return nil, err
-	}
-	if err := safe(file, "file", true); err != nil {
+	maxAttempts := len(retryDelays) + 1
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		file, err := os.OpenFile(path, flags, 0o600)
+		if err != nil {
+			return nil, err
+		}
+		err = safe(file, "file", true)
+		if err == nil {
+			return file, nil
+		}
 		_ = file.Close()
-		return nil, err
+		if !errors.Is(err, errUnlinkedRegularFile) {
+			return nil, err
+		}
+		if attempt < len(retryDelays) {
+			waitUnlinkedRetry(retryDelays[attempt], time.Sleep)
+		}
 	}
-	return file, nil
+	return nil, &os.PathError{Op: "open", Path: path, Err: errPrivateFileReplaced}
 }
+
+// OpenLog opens or creates an owner-only append log file without following symlinks.
 func OpenLog(path string) (*os.File, error) { return openWrite(path, false) }
 
 // ReplaceFile atomically moves source onto destination.

@@ -1,13 +1,22 @@
 package app
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/document"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/voice"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
+)
+
+const (
+	maxRawVocabularyInputItems = 2000
+	maxWikiSuggestionTitleRune = 240
 )
 
 type voiceSettingsPatchBody struct {
@@ -26,6 +35,9 @@ type voiceSettingsPatchBody struct {
 	TtsSpeed              *float64        `json:"tts_speed"`
 	TtsVolume             *int            `json:"tts_volume"`
 	TtsCoexistPolicy      *string         `json:"tts_coexist_policy"`
+	CustomVocabulary      json.RawMessage `json:"custom_vocabulary"`
+	SpokenLanguages       json.RawMessage `json:"spoken_languages"`
+	SummaryOutputLanguage *string         `json:"summary_output_language"`
 }
 
 // getVoiceSettings returns the caller's voice transcription settings in one Tenant.
@@ -70,6 +82,9 @@ func (a *App) updateVoiceSettings(c *gin.Context) {
 		"tts_speed":               true,
 		"tts_volume":              true,
 		"tts_coexist_policy":      true,
+		"custom_vocabulary":       true,
+		"spoken_languages":        true,
+		"summary_output_language": true,
 	}
 	for key := range raw {
 		if !allowed[key] {
@@ -99,6 +114,7 @@ func (a *App) updateVoiceSettings(c *gin.Context) {
 		TtsSpeed:              body.TtsSpeed,
 		TtsVolume:             body.TtsVolume,
 		TtsCoexistPolicy:      body.TtsCoexistPolicy,
+		SummaryOutputLanguage: body.SummaryOutputLanguage,
 	}
 	if _, hasComputer := raw["local_computer_id"]; hasComputer {
 		update.SetLocalComputerID = true
@@ -136,6 +152,31 @@ func (a *App) updateVoiceSettings(c *gin.Context) {
 		}
 		update.TtsVoice = value
 	}
+	if _, hasVocab := raw["custom_vocabulary"]; hasVocab {
+		update.SetCustomVocabulary = true
+		values, ok := decodeNullableStringArray(body.CustomVocabulary)
+		if !ok {
+			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "custom_vocabulary must be an array of strings or null")
+			return
+		}
+		update.CustomVocabulary = values
+	}
+	if _, hasSpoken := raw["spoken_languages"]; hasSpoken {
+		update.SetSpokenLanguages = true
+		values, ok := decodeNullableStringArray(body.SpokenLanguages)
+		if !ok {
+			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "spoken_languages must be an array of strings or null")
+			return
+		}
+		update.SpokenLanguages = values
+	}
+	if rawOutLang, hasOutLang := raw["summary_output_language"]; hasOutLang {
+		trimmed := bytes.TrimSpace(rawOutLang)
+		if len(trimmed) == 0 || trimmed[0] != '"' {
+			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "summary_output_language must be a string")
+			return
+		}
+	}
 
 	accountID := currentPrincipal(c).Session.AccountID
 	before, err := a.voice.VoiceSettings(c.Request.Context(), accountID, tenantID)
@@ -152,8 +193,9 @@ func (a *App) updateVoiceSettings(c *gin.Context) {
 	}
 	sttChanged := body.SpeechProvider != nil || update.SetLocalComputerID || update.SetLocalModelID ||
 		body.Language != nil || body.UseGPU != nil || body.SilenceTimeoutSeconds != nil || body.KeepLoadedSeconds != nil
-	// Only local speech changes start ASR workers; TTS-only updates never wait
-	// on LiveKit ASR workers.
+	// Only local speech transport/model changes start ASR workers; TTS-only,
+	// custom vocabulary, spoken language hint, and summary-output-language
+	// updates never block waiting on LiveKit ASR workers.
 	if sttChanged && a.voiceLocalSpeech && (before.SpeechProvider != updated.SpeechProvider ||
 		updated.SpeechProvider == voice.SpeechProviderLocal ||
 		updated.SpeechProvider == voice.SpeechProviderAuto) {
@@ -163,15 +205,122 @@ func (a *App) updateVoiceSettings(c *gin.Context) {
 	c.JSON(http.StatusOK, voiceSettingsModel(updated))
 }
 
+// listVoiceVocabularyWikiSuggestions returns a read-only, bounded, deterministic
+// list of personal vocabulary term suggestions extracted from the caller's own
+// Personal Wiki entities inside tenantID. It never mutates voice_settings or
+// Personal Wiki state.
+func (a *App) listVoiceVocabularyWikiSuggestions(c *gin.Context) {
+	tenantID := c.Param("tenantId")
+	if _, ok := a.spaceHuman(c, tenantID); !ok {
+		return
+	}
+	accountID := currentPrincipal(c).Session.AccountID
+	settings, err := a.voice.VoiceSettings(c.Request.Context(), accountID, tenantID)
+	if a.writeVoiceMediaError(c, "read voice settings for vocabulary suggestions", err) {
+		return
+	}
+	existing := make(map[string]struct{}, len(settings.CustomVocabulary))
+	for _, term := range settings.CustomVocabulary {
+		if key := voice.NormalizeVocabularyKey(term); key != "" {
+			existing[key] = struct{}{}
+		}
+	}
+
+	var candidates []document.WikiVocabularyCandidate
+	if a.documents != nil {
+		candidates, err = a.documents.ListPersonalWikiVocabularyCandidates(c.Request.Context(), accountID, tenantID)
+		if err != nil && !errors.Is(err, document.ErrNotFound) {
+			if a.writePersonalWikiError(c, "read Personal Wiki vocabulary suggestions", err) {
+				return
+			}
+		}
+	}
+
+	seen := make(map[string]struct{}, min(len(candidates), voice.MaxCustomVocabularyTerms))
+	suggestions := make([]httpapi.VoiceVocabularyWikiSuggestion, 0, min(len(candidates), voice.MaxCustomVocabularyTerms))
+	for _, cand := range candidates {
+		term, termErr := voice.ValidateCustomVocabularyTerm(cand.Term)
+		if termErr != nil {
+			continue
+		}
+		key := voice.NormalizeVocabularyKey(term)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		_, alreadyIn := existing[key]
+		pageTitle := clipRunes(strings.TrimSpace(cand.PageTitle), maxWikiSuggestionTitleRune)
+		if pageTitle == "" {
+			pageTitle = term
+		}
+		suggestions = append(suggestions, httpapi.VoiceVocabularyWikiSuggestion{
+			Term:                term,
+			SourceKind:          httpapi.VoiceVocabularyWikiSuggestionSourceKind(cand.SourceKind),
+			PageId:              cand.PageID,
+			PageTitle:           pageTitle,
+			AlreadyInVocabulary: alreadyIn,
+		})
+		if len(suggestions) >= voice.MaxCustomVocabularyTerms {
+			break
+		}
+	}
+
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, httpapi.VoiceVocabularyWikiSuggestionsResponse{
+		Suggestions: suggestions,
+	})
+}
+
 func decodeNullableString(raw json.RawMessage) (*string, bool) {
-	if string(raw) == "null" {
+	trimmed := bytes.TrimSpace(raw)
+	if string(trimmed) == "null" {
 		return nil, true
 	}
+	if len(trimmed) == 0 || trimmed[0] != '"' {
+		return nil, false
+	}
 	var value string
-	if err := json.Unmarshal(raw, &value); err != nil {
+	if err := json.Unmarshal(trimmed, &value); err != nil {
 		return nil, false
 	}
 	return &value, true
+}
+
+func decodeNullableStringArray(raw json.RawMessage) ([]string, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if string(trimmed) == "null" {
+		return []string{}, true
+	}
+	if len(trimmed) == 0 || trimmed[0] != '[' {
+		return nil, false
+	}
+	var elems []json.RawMessage
+	if err := json.Unmarshal(trimmed, &elems); err != nil {
+		return nil, false
+	}
+	if len(elems) > maxRawVocabularyInputItems {
+		return nil, false
+	}
+	out := make([]string, 0, len(elems))
+	for _, elem := range elems {
+		t := bytes.TrimSpace(elem)
+		if len(t) == 0 || t[0] != '"' {
+			return nil, false
+		}
+		var item string
+		if err := json.Unmarshal(t, &item); err != nil {
+			return nil, false
+		}
+		out = append(out, item)
+	}
+	return out, true
+}
+
+func clipRunes(text string, maxRunes int) string {
+	if utf8.RuneCountInString(text) <= maxRunes {
+		return text
+	}
+	return string([]rune(text)[:maxRunes])
 }
 
 func voiceSettingsModel(settings voice.Settings) httpapi.VoiceSettings {
@@ -181,6 +330,18 @@ func voiceSettingsModel(settings voice.Settings) httpapi.VoiceSettings {
 	ttsSpeed := float32(settings.TtsSpeed)
 	ttsVolume := settings.TtsVolume
 	ttsCoexist := httpapi.VoiceTtsCoexistPolicy(settings.TtsCoexistPolicy)
+	customVocab := settings.CustomVocabulary
+	if customVocab == nil {
+		customVocab = []string{}
+	}
+	spokenLangs := settings.SpokenLanguages
+	if spokenLangs == nil {
+		spokenLangs = []string{}
+	}
+	summaryOutLang := settings.SummaryOutputLanguage
+	if summaryOutLang == "" {
+		summaryOutLang = voice.DefaultSummaryOutputLanguage
+	}
 	return httpapi.VoiceSettings{
 		SpeechProvider:        httpapi.VoiceSpeechProvider(settings.SpeechProvider),
 		LocalComputerId:       settings.LocalComputerID,
@@ -197,6 +358,9 @@ func voiceSettingsModel(settings voice.Settings) httpapi.VoiceSettings {
 		TtsSpeed:              &ttsSpeed,
 		TtsVolume:             &ttsVolume,
 		TtsCoexistPolicy:      &ttsCoexist,
+		CustomVocabulary:      &customVocab,
+		SpokenLanguages:       &spokenLangs,
+		SummaryOutputLanguage: &summaryOutLang,
 		UpdatedAt:             settings.UpdatedAt,
 	}
 }

@@ -253,6 +253,8 @@ func (a *App) agentAPIRoutes() []contractRoute {
 		route(http.MethodGet, "/api/agent/v1/whoami/capabilities", nil, a.getAgentWhoamiCapabilities),
 		route(http.MethodGet, "/api/agent/v1/confirmations/:requestId", nil, a.getAgentConfirmationStatus),
 		route(http.MethodGet, "/api/agent/v1/events/stream", teamhubagentapi.StreamAgentEventsParams{}, a.streamAgentEvents),
+		route(http.MethodGet, "/api/agent/v1/brief/today", teamhubagentapi.GetAgentTodayBriefParams{}, a.getAgentTodayBrief),
+		route(http.MethodGet, "/api/agent/v1/rooms/:roomId/catchup", teamhubagentapi.GetAgentRoomCatchupParams{}, a.getAgentRoomCatchup),
 	}
 }
 
