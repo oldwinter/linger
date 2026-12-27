@@ -74,6 +74,7 @@ import { ChangePasswordDialog } from "./change-password-dialog";
 import { DesktopDockVisibilitySettingsLingerx } from "./desktop-dock-visibility-settings-lingerx";
 import { DesktopHapticsSettingsLingerx } from "./desktop-haptics-settings-lingerx";
 import { DesktopNotificationsSettings } from "./desktop-notifications-settings";
+import { PowerSavingSettingRow } from "./power-saving-setting-row";
 import { RestartRecoverySettings } from "./restart-recovery-settings";
 import { settingsMessages } from "./settings.messages";
 import {
@@ -217,6 +218,7 @@ function GeneralPreferencesSection({ accountId }: { accountId?: string }) {
         ) : null}
         <AppearanceSettingRow />
         <LiveAtmosphereSettingRow />
+        <PowerSavingSettingRow />
         {layoutPolicy.showSettingsEngineeringTelemetry ? (
           <ReplyTelemetrySettingsRow />
         ) : null}

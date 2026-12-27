@@ -53,6 +53,7 @@ import dev.oldwinter.lingerx.core.HelpersController
 import dev.oldwinter.lingerx.core.HelpersOrganizer
 import dev.oldwinter.lingerx.core.ResolvedAvatarDto
 import dev.oldwinter.lingerx.ui.components.AvatarPresence
+import dev.oldwinter.lingerx.ui.components.PullToRefreshThresholdHaptic
 import dev.oldwinter.lingerx.ui.components.TownAgentAvatar
 import dev.oldwinter.lingerx.ui.components.TownBadge
 import dev.oldwinter.lingerx.ui.components.TownCompactButton
@@ -107,6 +108,7 @@ fun HelpersScreen(
         ui.scope.helpers.count { it.isArchived }
     }
     val pullState = rememberPullToRefreshState()
+    PullToRefreshThresholdHaptic(pullState)
 
     Column(
         modifier = modifier

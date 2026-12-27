@@ -1223,4 +1223,73 @@ describe("DebugPanelDrawer", () => {
       vi.useRealTimers();
     }
   });
+
+  it("renders a single centered empty state when there are zero traces instead of duplicating copy across both panes", async () => {
+    function EmptyDrawerOpener() {
+      const dev = useDeveloperMode();
+      return (
+        <div>
+          <button
+            onClick={() => {
+              void dev.setEnabled(true);
+            }}
+            type="button"
+          >
+            Enable dev mode
+          </button>
+          <button
+            disabled={!dev.state.enabled}
+            onClick={() => dev.openDebugPanel("traces")}
+            type="button"
+          >
+            Open empty drawer
+          </button>
+        </div>
+      );
+    }
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider
+          runtime={
+            {
+              client: {
+                api: { GET: vi.fn(async () => ({ data: { items: [] } })) },
+                listRoomRunStatuses: vi.fn(async () => ({ items: [] })),
+                listRoomRuntimePresentationRuns: vi.fn(async () => ({
+                  items: [],
+                })),
+              },
+            } as unknown as never
+          }
+        >
+          <MemoryRouter initialEntries={["/t/tenant-1/settings/general"]}>
+            <Routes>
+              <Route
+                element={
+                  <DeveloperModeProvider>
+                    <EmptyDrawerOpener />
+                    <DebugPanelDrawer />
+                  </DeveloperModeProvider>
+                }
+                path="/t/:tenantId/settings/general"
+              />
+            </Routes>
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Enable dev mode" }));
+    const openBtn = screen.getByRole("button", { name: "Open empty drawer" });
+    await waitFor(() => expect(openBtn).toBeEnabled());
+    fireEvent.click(openBtn);
+    expect(
+      await screen.findByTestId("developer-debug-traces-empty"),
+    ).toBeVisible();
+    expect(screen.getAllByText("No traces captured yet")).toHaveLength(1);
+  });
 });

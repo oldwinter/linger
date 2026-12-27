@@ -13,6 +13,7 @@ import { setReadOnlyBlockNoteDocumentForTest } from "@/components/read-only-bloc
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { setExperimentalFeatureEnabled } from "@/features/labs/experimental-features-store";
+import { InterfaceContext } from "@/features/rooms/interface-mode/workspace-context";
 import { localCalendarDay } from "@/features/memory/on-this-day";
 import type { TeamHubMemoryEntry } from "@/features/teamhub/teamhub-types";
 import {
@@ -933,4 +934,85 @@ it("defaults an empty Wiki with pending Agent proposals to the Wiki tab with a c
   });
   expect(wikiTab).toHaveTextContent("1");
   expect(await screen.findByText("Adopt River on PostgreSQL")).toBeVisible();
+});
+
+it("hides empty ADRs, Runbooks, and Dev sources in Everyday Mode while keeping them in Engineering Mode", async () => {
+  const makeModeValue = (simple: boolean) => ({
+    ComposerTools: () => null,
+    Invitation: () => null,
+    busy: false,
+    choose: vi.fn(),
+    completed: vi.fn(),
+    createRoom: vi.fn(),
+    direct: true,
+    explore: vi.fn(),
+    inChat: false,
+    invitation: undefined,
+    invite: vi.fn(),
+    markExplored: vi.fn(),
+    openActions: vi.fn(),
+    openSearch: vi.fn(),
+    openSettings: vi.fn(),
+    pending: 0,
+    preview: false,
+    reason: undefined,
+    request: undefined,
+    returnToChat: vi.fn(),
+    rooms: [],
+    setRequest: vi.fn(),
+    showExplore: false,
+    simple,
+  });
+
+  const runtime = createTestTeamHubRuntime();
+  const project = wikiDocument("project-one", "Launch.md", "wiki_page");
+  project.from[0]!.page_key = "projects/launch.md";
+  serveWikiDocuments(runtime).mockResolvedValue({
+    items: [project],
+    page: { has_more: false },
+  });
+
+  const renderWithMode = (simple: boolean) => {
+    const router = createMemoryRouter(
+      [{ path: "/t/:tenantId/library/wiki", element: <WikiHomePage /> }],
+      { initialEntries: ["/t/tenant-northstar/library/wiki?tab=wiki"] },
+    );
+    return render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <InterfaceContext value={makeModeValue(simple)}>
+            <RouterProvider router={router} />
+          </InterfaceContext>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+  };
+
+  const everyday = renderWithMode(true);
+  expect(await screen.findByRole("link", { name: /Launch/ })).toBeVisible();
+  expect(screen.queryByRole("heading", { name: translate(m.adrs) })).toBeNull();
+  expect(
+    screen.queryByRole("heading", { name: translate(m.runbooks) }),
+  ).toBeNull();
+  expect(
+    screen.queryByRole("button", { name: translate(m.devSourcesAction) }),
+  ).toBeNull();
+  everyday.unmount();
+
+  const engineering = renderWithMode(false);
+  expect(await screen.findByRole("link", { name: /Launch/ })).toBeVisible();
+  expect(
+    screen.getByRole("heading", { name: translate(m.adrs) }),
+  ).toBeVisible();
+  expect(
+    screen.getByRole("heading", { name: translate(m.runbooks) }),
+  ).toBeVisible();
+  expect(
+    screen.getByRole("button", { name: translate(m.devSourcesAction) }),
+  ).toBeVisible();
+  engineering.unmount();
 });

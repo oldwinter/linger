@@ -948,17 +948,28 @@ describe("UX Polish Wave 8B — Core Chat P1 & P2 regressions", () => {
       ].join("\n");
       expect(extractFollowupChips(bareUrlList)).toEqual([]);
 
-      const realActions = [
+      const numberedProse = [
         "Here is what we can tackle next:",
         "",
         "1. Run the typecheck and lint gates",
         "2. Verify mobile 390px screenshot contrast",
         "3. Open the pull request for gate review",
       ].join("\n");
-      expect(extractFollowupChips(realActions).map((c) => c.label)).toEqual([
-        "Run the typecheck and lint gates",
-        "Verify mobile 390px screenshot contrast",
-        "Open the pull request for gate review",
+      expect(extractFollowupChips(numberedProse)).toEqual([]);
+
+      const explicitChecklist = [
+        "Next steps:",
+        "",
+        "- [ ] Run typecheck and lint",
+        "- [ ] Verify mobile 390px layout",
+        "- [ ] Open pull request",
+      ].join("\n");
+      expect(
+        extractFollowupChips(explicitChecklist).map((c) => c.label),
+      ).toEqual([
+        "Run typecheck and lint",
+        "Verify mobile 390px layout",
+        "Open pull request",
       ]);
     });
 

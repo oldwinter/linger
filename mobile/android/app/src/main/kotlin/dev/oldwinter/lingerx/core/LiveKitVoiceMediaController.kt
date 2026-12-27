@@ -522,6 +522,7 @@ class LiveKitVoiceMediaController(
     private var meterJob: Job? = null
     private var refreshJob: Job? = null
     private var microphoneJob: Job? = null
+    private var meterActive: Boolean = true
 
     private var savedAudioMode: Int? = null
     private var savedSpeakerphoneOn: Boolean? = null
@@ -715,6 +716,7 @@ class LiveKitVoiceMediaController(
                 audioLevel = if (muted && !st.agentSpeaking) 0f else st.audioLevel,
             )
         }
+        syncAudioLevelMeter()
         val room = activeRoom ?: return
         val gen = generationCounter.get()
         microphoneJob?.cancel()
@@ -743,6 +745,13 @@ class LiveKitVoiceMediaController(
         if (usingDemo) {
             demoController.setCaptionsVisible(visible)
         }
+    }
+
+    override fun setMeterActive(active: Boolean) {
+        checkMediaThread()
+        if (meterActive == active) return
+        meterActive = active
+        syncAudioLevelMeter()
     }
 
     override fun disconnect() {
@@ -911,7 +920,7 @@ class LiveKitVoiceMediaController(
                 }
 
                 startElapsedTimer(gen)
-                startAudioLevelMeter(gen, room)
+                syncAudioLevelMeter()
                 startCredentialRefresher(gen, session, expiresAtForAttempt)
 
                 val shouldReconnect = endSignal.await()
@@ -1004,6 +1013,7 @@ class LiveKitVoiceMediaController(
                         audioLevel = 0f,
                     )
                 }
+                syncAudioLevelMeter()
             }
 
             is RoomEvent.Reconnected -> {
@@ -1016,6 +1026,7 @@ class LiveKitVoiceMediaController(
                         errorMessage = null,
                     )
                 }
+                syncAudioLevelMeter()
             }
 
             is RoomEvent.TrackPublished -> {
@@ -1230,16 +1241,38 @@ class LiveKitVoiceMediaController(
         }
     }
 
+    private fun syncAudioLevelMeter() {
+        val room = activeRoom
+        val st = _state.value
+        val shouldRun = room != null && shouldRunAudioMeter(
+            meterActive = meterActive,
+            muted = st.muted,
+            phase = st.phase,
+        )
+        if (!shouldRun) {
+            meterJob?.cancel()
+            meterJob = null
+            if (st.muted && !st.agentSpeaking && st.audioLevel != 0f) {
+                _state.update { it.copy(audioLevel = 0f) }
+            }
+        } else if (meterJob?.isActive != true) {
+            startAudioLevelMeter(generationCounter.get(), room)
+        }
+    }
+
     private fun startAudioLevelMeter(gen: Long, room: Room) {
         meterJob?.cancel()
         meterJob = scope.launch {
-            while (isActive && generationCounter.get() == gen) {
+            while (isActive && generationCounter.get() == gen &&
+                shouldRunAudioMeter(meterActive, _state.value.muted, _state.value.phase)
+            ) {
                 delay(AUDIO_METER_INTERVAL_MS)
-                val muted = _state.value.muted
-                val localLvl = if (muted) 0f else room.localParticipant.audioLevel
+                val current = _state.value
+                if (!shouldRunAudioMeter(meterActive, current.muted, current.phase)) break
+                val localLvl = room.localParticipant.audioLevel
                 val remoteLvl = room.remoteParticipants.values.maxOfOrNull { it.audioLevel } ?: 0f
                 val peak = maxOf(localLvl, remoteLvl)
-                val localSpeaking = !muted && (room.localParticipant.isSpeaking || localLvl >= LOCAL_SPEAKING_THRESHOLD)
+                val localSpeaking = room.localParticipant.isSpeaking || localLvl >= LOCAL_SPEAKING_THRESHOLD
                 val remoteSpeaking = room.remoteParticipants.values.any { it.isSpeaking } ||
                     remoteLvl >= REMOTE_SPEAKING_THRESHOLD
                 _state.update { st ->
@@ -1255,6 +1288,7 @@ class LiveKitVoiceMediaController(
                     }
                 }
             }
+            meterJob = null
         }
     }
 
@@ -1480,6 +1514,12 @@ class LiveKitVoiceMediaController(
             DisconnectReason.STATE_MISMATCH,
             DisconnectReason.MIGRATION,
         )
+
+        internal fun shouldRunAudioMeter(
+            meterActive: Boolean,
+            muted: Boolean,
+            phase: VoiceSessionPhase,
+        ): Boolean = meterActive && !muted && phase == VoiceSessionPhase.CONNECTED
 
         internal fun dispatchRefreshVoiceToken(session: VoicePreparedSessionDto): VoiceConnectionCredentialDto? {
             val resp = CoreBridge.dispatch(

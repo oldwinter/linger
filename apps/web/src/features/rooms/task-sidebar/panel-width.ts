@@ -5,7 +5,7 @@ export const PANEL_SIDEBAR_MIN_CHAT_WIDTH = 380;
 /** Matches the 70rem (1120px) overlay breakpoint in globals.css. */
 export const PANEL_SIDEBAR_OVERLAY_BREAKPOINT = 1120;
 /** Viewports narrower than this auto-collapse the Room list when the docked right sidebar opens. */
-export const PANEL_SIDEBAR_AUTO_COLLAPSE_VIEWPORT = 1360;
+export const PANEL_SIDEBAR_AUTO_COLLAPSE_VIEWPORT = 1520;
 
 /**
  * Standard laptop viewports where the right sidebar docks beside chat benefit

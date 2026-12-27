@@ -751,6 +751,30 @@ describe("Alma A3 composer prompt optimization", () => {
     expect(screen.queryByRole("status")).toBeNull();
   });
 
+  it("hides the inline optimize button when the draft is empty and reveals it once the user types", () => {
+    renderComposer(
+      <MessageComposer
+        historyScope={defaultScope}
+        onSend={vi.fn()}
+        promptOptimizeRunner={vi.fn()}
+      />,
+    );
+
+    expect(screen.queryByTestId("composer-prompt-optimize-button")).toBeNull();
+
+    const textarea = screen.getByRole<HTMLTextAreaElement>("textbox", {
+      name: "Message Room",
+    });
+    fireEvent.change(textarea, { target: { value: "   " } });
+    expect(screen.queryByTestId("composer-prompt-optimize-button")).toBeNull();
+
+    fireEvent.change(textarea, { target: { value: "Draft a release update" } });
+    expect(screen.getByTestId("composer-prompt-optimize-button")).toBeVisible();
+
+    fireEvent.change(textarea, { target: { value: "" } });
+    expect(screen.queryByTestId("composer-prompt-optimize-button")).toBeNull();
+  });
+
   it("shares optimize and undo controls inside Focus Writing Sheet", async () => {
     const runner: PromptOptimizeRunner = vi.fn(async () => ({
       model: "m",
@@ -766,7 +790,15 @@ describe("Alma A3 composer prompt optimization", () => {
       />,
     );
 
-    fireEvent.click(screen.getByTestId("composer-expand-writing-button"));
+    const inlineTextarea = screen.getByRole<HTMLTextAreaElement>("textbox", {
+      name: "Message Room",
+    });
+    inlineTextarea.focus();
+    fireEvent.keyDown(inlineTextarea, {
+      key: "E",
+      metaKey: true,
+      shiftKey: true,
+    });
     const dialog = await screen.findByTestId("composer-focus-sheet");
     const sheetTextarea = within(dialog).getByTestId<HTMLTextAreaElement>(
       "composer-focus-sheet-textarea",

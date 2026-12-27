@@ -189,6 +189,7 @@
 "chat_options_unpin" = "Unpin room";
 "chat_options_voice" = "Start live voice";
 "chat_send_a11y" = "Send message";
+"chat_swipe_reply_a11y" = "Reply";
 "chat_voice_a11y" = "Start live voice";
 "chat_web_a11y" = "Toggle web access";
 "chat_web_off_toast" = "Web access off";
@@ -343,6 +344,8 @@
 "companion_quicktalk_err_transcribe" = "Could not transcribe voice recording.";
 "companion_quicktalk_flush_now" = "Send now";
 "companion_quicktalk_flushed_toast" = "Sent %1$lld queued quick asks";
+"companion_quicktalk_hold_to_talk_hint" = "Hold to talk and release to send, or tap for hands-free.";
+"companion_quicktalk_locked_recording" = "Hands-free recording locked";
 "companion_quicktalk_open_a11y" = "Open QuickTalk";
 "companion_quicktalk_open_room" = "Open in room";
 "companion_quicktalk_open_settings" = "Open settings";
@@ -354,6 +357,7 @@
 "companion_quicktalk_recording_review_hint" = "Listening... tap Stop & transcribe to review before sending (max 60s)";
 "companion_quicktalk_review_before_send" = "Review before sending";
 "companion_quicktalk_send_a11y" = "Send quick question";
+"companion_quicktalk_slide_up_lock" = "Slide up to lock · Release to send";
 "companion_quicktalk_stop_reply" = "Stop audio";
 "companion_quicktalk_submitting_hint" = "Sending your question to Another Me...";
 "companion_quicktalk_subtitle" = "Tap the mic or type a quick question for Another Me";
@@ -3676,6 +3680,12 @@
 "update_banner_permission" = "Allow install to finish v%1$@";
 "update_banner_ready" = "LingerX v%1$@ is ready to install";
 "update_banner_verifying" = "Verifying v%1$@...";
+"ux_pref_power_save_motion_label" = "Power-save motion guard";
+"ux_pref_power_save_motion_subtitle" = "Pause ambient animations and non-critical haptics while Battery Saver is active.";
+"ux_pref_rich_haptics_label" = "Rich haptics";
+"ux_pref_rich_haptics_subtitle" = "Use layered tactile cues for approvals, streaming, and gestures. Turn off for subtle ticks only.";
+"ux_pref_swipe_to_reply_label" = "Swipe to reply";
+"ux_pref_swipe_to_reply_subtitle" = "Swipe right on chat messages to quickly start or jump into a reply.";
 "voice_captions" = "Captions";
 "voice_demo_agent_caption" = "Checks are green. Ready to merge whenever you say.";
 "voice_demo_agent_caption_2" = "Stripped liblingercore.so holds at 8.3 MB with 16 KB page alignment verified.";

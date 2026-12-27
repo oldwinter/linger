@@ -1356,3 +1356,113 @@ func TestExecutionResolverStaticPrefixBytes(t *testing.T) {
 			metaSpec.StaticPrefixBytes, metaSpec.SystemPrompt, metaSpecAgain.StaticPrefixBytes, metaSpecAgain.SystemPrompt)
 	}
 }
+
+func TestAssembleOMLXWarmupSystemPromptMatchesLiveStaticSlice(t *testing.T) {
+	serviceCommand := []string{"/opt/linger/bin/linger-computer", "--config", "/etc/linger/config.json"}
+	const toolGuide = "StaticToolGuide"
+	const teamHubBin = "/opt/linger/cli"
+	const skillBlock = "<skills>\nRead .agents/skills/<name>/SKILL.md when a task matches:\nalpha: Alpha hint\n</skills>"
+
+	resolver := ExecutionResolver{
+		ServiceCommand: serviceCommand,
+		TeamHubCLIBin:  teamHubBin,
+		ToolGuide:      toolGuide,
+		Providers: map[string]ProviderInstallation{
+			"pi": {Type: "pi", ExecutablePath: "/local/bin/pi", ModelGateway: true, APILink: true},
+		},
+		WorkspaceGrants: map[string]WorkspaceGrant{
+			"grant-local": {GrantID: "grant-local", TenantID: "tenant-acme", Path: "/local/workspace"},
+		},
+		Views: testContextViews{root: "/local/workspace"},
+		Registrations: map[string]RegistrationBinding{
+			"registration-pi": {RegistrationID: "registration-pi", TenantID: "tenant-acme", OwnerActorID: "actor-alice", ProviderType: "pi", Status: registration.StatusOnline},
+		},
+		CLICredentials: fakeCLICredentialLookup{installed: true},
+	}
+	cmd := protocol.Command{
+		TenantID: "tenant-acme", AgentID: "agent-1", RegistrationID: "registration-pi", AssignmentRevision: 1,
+		WorkspaceGrantID: "grant-local", RuntimeType: "pi", HostAccess: "trusted",
+		ContextViewRef: json.RawMessage(`{"receipt_ref":"receipt-1"}`),
+	}
+
+	for _, goos := range []string{"darwin", "linux", "windows"} {
+		hostGuide := ""
+		if goos == "windows" {
+			hostGuide = WindowsHostEnvironmentGuide
+		}
+		for _, windowsGitBash := range []bool{false, true} {
+			if goos != "windows" && windowsGitBash {
+				continue
+			}
+			resolver.goos = goos
+			resolver.HostEnvironmentGuide = hostGuide
+			resolver.WindowsGitBash = windowsGitBash
+			guides := daemonStaticGuidesFor("trusted", "pi", goos, serviceCommand, toolGuide, hostGuide, true, true, true, windowsGitBash)
+
+			for _, kind := range []string{"meta", "alter_ego"} {
+				staticPart := fmt.Sprintf("StaticCore:%s:%t:%s", goos, windowsGitBash, kind)
+				var req json.RawMessage
+				if kind == "meta" {
+					req = json.RawMessage(`{
+						"kind":"run.start",
+						"runtime":{"type":"pi","model":"localmodels-lib-omlx-qwen/Qwen3.5-9B-oQ4e"},
+						"session_options":{"thread_name":"Meta","base_instructions":"Agent Persona","developer_instructions":"` + staticPart + `\n\n` + StaticPrefixEndMarker + `\n\nDynamicTail"},
+						"session":{},
+						"input":{"type":"text","text":"Hi"}
+					}`)
+				} else {
+					req = json.RawMessage(`{
+						"kind":"run.start",
+						"runtime":{"type":"pi","model":"localmodels-lib-omlx-qwen/Qwen3.5-9B-oQ4e"},
+						"session_options":{"thread_name":"AlterEgo","base_instructions":"` + staticPart + `\n\n` + StaticPrefixEndMarker + `\n\nDynamicTail"},
+						"session":{},
+						"input":{"type":"text","text":"Hi"}
+					}`)
+				}
+				spec, err := resolver.Resolve(context.Background(), cmd, req)
+				if err != nil {
+					t.Fatalf("Resolve(%s, gitBash=%t, %s): %v", goos, windowsGitBash, kind, err)
+				}
+				liveStatic := spec.SystemPrompt[:spec.StaticPrefixBytes]
+
+				omlxWarmup := AssembleOMLXWarmupSystemPrompt(staticPart, guides)
+				if strings.Contains(omlxWarmup, StaticPrefixEndMarker) {
+					t.Fatalf("AssembleOMLXWarmupSystemPrompt leaked StaticPrefixEndMarker: %q", omlxWarmup)
+				}
+				if omlxWarmup != liveStatic {
+					t.Fatalf("AssembleOMLXWarmupSystemPrompt mismatch (%s, gitBash=%t, %s):\ngot =%q\nwant=%q",
+						goos, windowsGitBash, kind, omlxWarmup, liveStatic)
+				}
+
+				// With pinned <skills> appended, oMLX warmup matches liveStatic + "\n\n" + skillBlock byte-for-byte.
+				guidesWithSkills := append(append([]string(nil), guides...), skillBlock)
+				omlxWithSkills := AssembleOMLXWarmupSystemPrompt(staticPart, guidesWithSkills)
+				if strings.Contains(omlxWithSkills, StaticPrefixEndMarker) {
+					t.Fatalf("AssembleOMLXWarmupSystemPrompt with skills leaked StaticPrefixEndMarker: %q", omlxWithSkills)
+				}
+				wantWithSkills := liveStatic + "\n\n" + skillBlock
+				if omlxWithSkills != wantWithSkills {
+					t.Fatalf("AssembleOMLXWarmupSystemPrompt with skills mismatch:\ngot =%q\nwant=%q", omlxWithSkills, wantWithSkills)
+				}
+
+				// PolyStrata AssembleWarmupSystemPrompt preserves its trailing marker.
+				polyWarmup := AssembleWarmupSystemPrompt(staticPart, guides)
+				if polyWarmup != liveStatic+"\n\n"+StaticPrefixEndMarker {
+					t.Fatalf("AssembleWarmupSystemPrompt mismatch:\ngot =%q\nwant=%q", polyWarmup, liveStatic+"\n\n"+StaticPrefixEndMarker)
+				}
+			}
+		}
+	}
+
+	// Defensive check: if staticPart ever contains StaticPrefixEndMarker, strip it.
+	stripped := AssembleOMLXWarmupSystemPrompt("StaticBefore\n\n"+StaticPrefixEndMarker+"\n\nDynamicShouldBeStripped", []string{"GuideA"})
+	if strings.Contains(stripped, StaticPrefixEndMarker) || strings.Contains(stripped, "DynamicShouldBeStripped") {
+		t.Fatalf("AssembleOMLXWarmupSystemPrompt did not strip marker/tail: %q", stripped)
+	}
+	if stripped != "StaticBefore\n\nGuideA" {
+		t.Fatalf("AssembleOMLXWarmupSystemPrompt stripped = %q, want %q", stripped, "StaticBefore\n\nGuideA")
+	}
+	if empty := AssembleOMLXWarmupSystemPrompt("", nil); empty != "" {
+		t.Fatalf("AssembleOMLXWarmupSystemPrompt empty = %q, want empty", empty)
+	}
+}

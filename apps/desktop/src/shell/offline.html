@@ -1638,6 +1638,7 @@
       let reconnectTimer;
       let toastTimer;
       let retrying = false;
+      let isComposing = false;
 
       const stopReconnectCountdown = () => {
         if (reconnectTimer !== undefined) {
@@ -1756,7 +1757,9 @@
         if (restoreFocus) $("reset").focus();
       };
 
-      const setUpdateProgress = ({ title, detail, percent, tone } = {}) => {
+      const setUpdateProgress = (payload) => {
+        const { title, detail, percent, tone } =
+          payload && typeof payload === "object" ? payload : {};
         if (shellProgressTimer) {
           clearInterval(shellProgressTimer);
           shellProgressTimer = undefined;
@@ -1961,8 +1964,15 @@
         );
       };
 
+      window.addEventListener("compositionstart", () => {
+        isComposing = true;
+      });
+      window.addEventListener("compositionend", () => {
+        isComposing = false;
+      });
+
       window.addEventListener("keydown", (event) => {
-        if (event.isComposing) return;
+        if (event.isComposing || event.keyCode === 229 || isComposing) return;
         const modalOpen = $("reset-backdrop").classList.contains("open");
         if (modalOpen) {
           if (event.key === "Escape") {

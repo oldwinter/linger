@@ -10,6 +10,7 @@ import {
 import { createMemoryRouter, RouterProvider } from "react-router";
 import { describe, expect, it, vi } from "vitest";
 
+import { InterfaceContext } from "@/features/rooms/interface-mode/workspace-context";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type {
   TeamHubProactiveRule,
@@ -707,13 +708,14 @@ describe("My Rules", () => {
     );
   });
 
-  it("renders empty states instead of crashing when rule-book arrays are omitted", async () => {
+  it("renders empty states instead of crashing when rule-book arrays are omitted and hides empty Clues boilerplate", async () => {
     renderPage((runtime) => {
       runtime.server.on("GET", rulesPath, () => ({}));
     });
 
     expect(await screen.findByText(/No rules yet\./u)).toBeVisible();
-    expect(screen.getByText("No clues right now.")).toBeVisible();
+    expect(screen.queryByRole("heading", { name: "Clues" })).toBeNull();
+    expect(screen.queryByText("No clues right now.")).toBeNull();
   });
 
   it("degrades unknown clue/divergence enums and missing mandate event_source safely", async () => {
@@ -854,5 +856,58 @@ describe("My Rules", () => {
       ).toBeNull(),
     );
     expect(deleteSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("hides CrewMyRulesSection in Everyday Mode while keeping personal reminders and rules", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", rulesPath, () => ({ ...book, clues: [] }));
+    const everydayValue = {
+      simple: true,
+      mode: "simple" as const,
+      choose: vi.fn(),
+      ComposerTools: () => null,
+      rooms: [],
+      pending: 0,
+      busy: false,
+      openSearch: vi.fn(),
+      openActions: vi.fn(),
+      openSettings: vi.fn(),
+      createRoom: vi.fn(),
+      direct: false,
+      inChat: false,
+    } as unknown as NonNullable<React.ContextType<typeof InterfaceContext>>;
+
+    render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <InterfaceContext.Provider value={everydayValue}>
+            <RouterProvider
+              router={createMemoryRouter(
+                [
+                  {
+                    element: <MyRulesPage />,
+                    path: "/t/:tenantId/settings/my-rules",
+                  },
+                ],
+                { initialEntries: ["/t/tenant-northstar/settings/my-rules"] },
+              )}
+            />
+          </InterfaceContext.Provider>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(
+      await screen.findByRole("heading", {
+        name: "Reminders on this computer",
+      }),
+    ).toBeVisible();
+    expect(await row("Client replies → remind directly")).toBeTruthy();
+    expect(screen.queryByText(/Crew suggestions/i)).toBeNull();
+    expect(screen.queryByRole("heading", { name: "Clues" })).toBeNull();
   });
 });

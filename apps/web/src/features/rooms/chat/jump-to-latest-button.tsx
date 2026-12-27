@@ -20,18 +20,22 @@ export function JumpToLatestButton({
 }) {
   const t = useT();
   return (
-    <button
-      aria-label={t(chatMessages.jumpToLatest)}
-      className="app-floating-enter absolute bottom-3 left-1/2 z-10 inline-flex size-9 -translate-x-1/2 items-center justify-center rounded-full border border-border bg-background text-muted-foreground shadow-md transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-      data-agent-working={agentWorking}
-      onClick={onClick}
-      type="button"
-    >
-      {agentWorking ? (
-        <RunningDots size={5} />
-      ) : (
-        <Icon icon={ArrowDown02Icon} size={16} />
-      )}
-    </button>
+    <div className="pointer-events-none absolute inset-x-0 bottom-3 z-10 px-4">
+      <div className="room-readable flex justify-end">
+        <button
+          aria-label={t(chatMessages.jumpToLatest)}
+          className="app-floating-enter pointer-events-auto inline-flex size-9 items-center justify-center rounded-full border border-border bg-background text-muted-foreground shadow-md transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          data-agent-working={agentWorking}
+          onClick={onClick}
+          type="button"
+        >
+          {agentWorking ? (
+            <RunningDots size={5} />
+          ) : (
+            <Icon icon={ArrowDown02Icon} size={16} />
+          )}
+        </button>
+      </div>
+    </div>
   );
 }

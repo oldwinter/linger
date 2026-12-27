@@ -1609,4 +1609,56 @@ describe("async export cancellation, session isolation, and chat media integrati
       screen.queryByTestId("media-annotation-stage"),
     ).not.toBeInTheDocument();
   });
+  it("pins close to top-right header row and moves Undo, Clear, and Put in composer into a bottom bar on mobile viewports (<640px)", () => {
+    stubStageBounds();
+    const originalMatchMedia = window.matchMedia;
+    Object.defineProperty(window, "matchMedia", {
+      configurable: true,
+      value: vi.fn((query: string) => ({
+        addEventListener: () => undefined,
+        addListener: () => undefined,
+        dispatchEvent: () => false,
+        matches: query.includes("639.98px"),
+        media: query,
+        onchange: null,
+        removeEventListener: () => undefined,
+        removeListener: () => undefined,
+      })),
+      writable: true,
+    });
+    try {
+      render(
+        <MediaAnnotationStudio
+          onClose={vi.fn()}
+          onSubmit={vi.fn(() => ({ ok: true as const }))}
+          request={{
+            filename: "mobile-shot.png",
+            kind: "image",
+            src: "blob:mobile-shot",
+          }}
+          sessionId={1}
+        />,
+      );
+
+      const header = screen.getByTestId("media-annotation-header");
+      const footer = screen.getByTestId("media-annotation-mobile-footer");
+      const closeBtn = screen.getByTestId("media-annotation-close");
+      const undoBtn = screen.getByTestId("media-annotation-undo");
+      const clearBtn = screen.getByTestId("media-annotation-clear");
+      const submitBtn = screen.getByTestId("media-annotation-submit");
+
+      expect(header.contains(closeBtn)).toBe(true);
+      expect(header.contains(submitBtn)).toBe(false);
+      expect(footer.contains(undoBtn)).toBe(true);
+      expect(footer.contains(clearBtn)).toBe(true);
+      expect(footer.contains(submitBtn)).toBe(true);
+      expect(footer.contains(closeBtn)).toBe(false);
+    } finally {
+      Object.defineProperty(window, "matchMedia", {
+        configurable: true,
+        value: originalMatchMedia,
+        writable: true,
+      });
+    }
+  });
 });

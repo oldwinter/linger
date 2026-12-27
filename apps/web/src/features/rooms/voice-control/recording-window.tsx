@@ -1,4 +1,6 @@
 import {
+  lazy,
+  Suspense,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -43,6 +45,12 @@ import {
   type VoiceControlContextValue,
 } from "./voice-control-context";
 import { VoiceFocusSurface, type RecordingView } from "./voice-focus-surface";
+
+const LazyRecordingMemoPanel = lazy(async () => {
+  const { RecordingMemoPanel } =
+    await import("@/features/memory/meeting-workspace-lingerx/recording-memo-panel");
+  return { default: RecordingMemoPanel };
+});
 
 // Inner height that keeps the docked title bar and recording controls visible.
 const collapsedPipHeight = 104;
@@ -503,6 +511,15 @@ function RecordingPanel({
                   tenantId={tenantId ?? livekit?.tenantId}
                   transcriptItems={livekit?.transcriptItems ?? []}
                 />
+              ),
+              memo: (
+                <Suspense fallback={null}>
+                  <LazyRecordingMemoPanel
+                    captureId={recording.id}
+                    key={`memo:${recording.id}`}
+                    tenantId={tenantId ?? livekit?.tenantId}
+                  />
+                </Suspense>
               ),
             }
           : undefined

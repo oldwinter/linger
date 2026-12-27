@@ -17,7 +17,10 @@ import { bumpLocalQueueAuthEpoch } from "../room-drafts";
 import type { MessageComposerHandle } from "../chat/message-composer";
 import { usePrivacyHold } from "./use-privacy-hold";
 import { notifyMembershipChange } from "./membership";
-import RoomSharing, { ShareReview } from "./share-review";
+import RoomSharing, {
+  ROOM_CONTACT_SHARE_EVENT,
+  ShareReview,
+} from "./share-review";
 import {
   InviteStatus,
   useInlineInvite,
@@ -327,6 +330,46 @@ describe("Private sharing", () => {
       );
     },
   );
+  it("does not render a permanent idle share button above the composer until explicitly requested", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/trust-network/peers",
+      () => ({ items: [{ id: "p", display_name: "Sam", status: "active" }] }),
+    );
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/trust-network/exchanges",
+      () => ({ items: [] }),
+    );
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <RoomSharing
+          accountId="owner"
+          tenantId="space"
+          roomId="room"
+          text="Finished the release summary."
+          client={runtime.client}
+        />
+      </QueryClientProvider>,
+    );
+    expect(
+      screen.queryByRole("button", { name: "Share text with a contact" }),
+    ).toBeNull();
+
+    // Explicit trigger from Room header overflow menu opens the inline selector on demand.
+    act(() => {
+      window.dispatchEvent(
+        new CustomEvent(ROOM_CONTACT_SHARE_EVENT, {
+          detail: { roomId: "room" },
+        }),
+      );
+    });
+    expect(await screen.findByLabelText("Choose a contact")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByLabelText("Choose a contact")).toBeNull();
+  });
+
   it("requests a fresh review on mismatched content without resending", async () => {
     const refresh = vi.fn();
     const decide = vi.fn().mockRejectedValue(
