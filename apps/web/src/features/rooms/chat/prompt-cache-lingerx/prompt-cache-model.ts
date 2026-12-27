@@ -277,7 +277,7 @@ export interface PromptCacheTelemetryPatch {
   readonly prompt_cache_ttl_seconds: number | undefined;
 }
 
-const CLEARED_PROMPT_CACHE_FIELDS: PromptCacheTelemetryPatch = {
+export const CLEARED_PROMPT_CACHE_FIELDS: PromptCacheTelemetryPatch = {
   prompt_cache_expires_at: undefined,
   prompt_cache_estimated: undefined,
   prompt_cache_tokens: undefined,

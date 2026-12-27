@@ -32,6 +32,7 @@ function formatPartitionShares(
     readonly remainder: number;
   }> = [];
   let sumFloors = 0;
+  let subOneCount = 0;
   let subOneExactTotal = 0;
 
   for (let i = 0; i < values.length; i++) {
@@ -43,10 +44,14 @@ function formatPartitionShares(
     const exactPct = (value / total) * 100;
     if (exactPct < 1) {
       labels[i] = "<1%";
+      subOneCount += 1;
       subOneExactTotal += exactPct;
       continue;
     }
-    const floor = Math.floor(exactPct);
+    // Clamp floor to <= 99 whenever other non-zero buckets exist so IEEE-754
+    // rounding can never produce 100% alongside another active bucket.
+    const floor =
+      value < total ? Math.min(99, Math.floor(exactPct)) : Math.floor(exactPct);
     sumFloors += floor;
     roundedIndices.push({
       index: i,
@@ -56,9 +61,13 @@ function formatPartitionShares(
   }
 
   // Distribute remaining percentage points by largest remainder so displayed
-  // integer shares stay strictly <= 100% and sum to 100% when all active
-  // buckets are >= 1%.
-  const targetSum = Math.min(100, Math.round(100 - subOneExactTotal));
+  // integer shares stay strictly <= 100%, sum to 100% when all active buckets
+  // are >= 1%, and sum to <= 99% whenever any non-zero "<1%" bucket is present
+  // (never rendering "100%" alongside "<1%").
+  const targetSum =
+    subOneCount > 0
+      ? Math.min(99, 100 - Math.max(1, Math.ceil(subOneExactTotal)))
+      : 100;
   const extra = Math.max(0, targetSum - sumFloors);
   const byRemainder = [...roundedIndices].sort(
     (a, b) => b.remainder - a.remainder || a.index - b.index,

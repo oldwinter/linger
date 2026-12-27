@@ -500,6 +500,190 @@ describe("Usage Insights & Prompt Cache Telemetry (K7b)", () => {
         screen.queryByTestId("composer-context-prompt-cache-card"),
       ).not.toBeInTheDocument();
     });
+
+    it("clears stale warm-cache countdown on active zero-context, over-window, and untrusted live events", async () => {
+      const expiresAt = new Date(Date.now() + 45_000).toISOString();
+      const warmTelemetry: TeamHubRoomContextTelemetryList = {
+        room_id: "room-1",
+        items: [
+          {
+            agent_actor_id: "actor-agent-1",
+            runtime_type: "claude",
+            model: "claude-sonnet-4-5",
+            availability: "exact",
+            context_window: 200_000,
+            compaction_count: 0,
+            instruction_tier: "full",
+            is_local: false,
+            prompt_cache_expires_at: expiresAt,
+            prompt_cache_estimated: false,
+            prompt_cache_tokens: 90_000,
+            prompt_cache_ttl_seconds: 300,
+            last_usage: {
+              input: 5_000,
+              cache_read: 90_000,
+              cache_write: 0,
+              output: 1_500,
+              context_used_tokens: 96_500,
+              occupancy_pct: 48.25,
+              cache_hit_pct: 94.7,
+            },
+          },
+        ],
+      };
+
+      const { rerenderWithOptions, unmount } =
+        renderGaugeWithTelemetry(warmTelemetry);
+      const trigger = await screen.findByTestId(
+        "composer-context-gauge-trigger",
+      );
+      expect(
+        screen.getByTestId("composer-cache-expiry-pill"),
+      ).toBeInTheDocument();
+      fireEvent.click(trigger);
+      expect(
+        screen.getByTestId("composer-context-prompt-cache-card"),
+      ).toBeInTheDocument();
+
+      // 1. Active zero-context live event clears warm countdown immediately.
+      rerenderWithOptions({
+        agentWorking: true,
+        liveUsage: {
+          type: "usage.updated",
+          model: "claude-sonnet-4-5",
+          is_local: false,
+          request_count: 1,
+          tool_count: 0,
+          tool_error_count: 0,
+          tool_total_ms: 0,
+          responded_at_unix_ms: Date.now(),
+          last_usage: { input: 0, cache_read: 0, cache_write: 0, output: 0 },
+          cumulative_usage: {
+            input: 5_000,
+            cache_read: 90_000,
+            cache_write: 0,
+            output: 1_500,
+          },
+        },
+      });
+      expect(
+        screen.queryByTestId("composer-cache-expiry-pill"),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.queryByTestId("composer-context-prompt-cache-card"),
+      ).not.toBeInTheDocument();
+
+      // Restore warm state, then send an over-window live event (> 200k window).
+      rerenderWithOptions({});
+      expect(
+        screen.getByTestId("composer-cache-expiry-pill"),
+      ).toBeInTheDocument();
+      rerenderWithOptions({
+        agentWorking: true,
+        liveUsage: {
+          type: "usage.updated",
+          model: "claude-sonnet-4-5",
+          is_local: false,
+          request_count: 1,
+          tool_count: 0,
+          tool_error_count: 0,
+          tool_total_ms: 0,
+          responded_at_unix_ms: Date.now(),
+          last_usage: {
+            input: 160_000,
+            cache_read: 90_000,
+            cache_write: 0,
+            output: 5_000,
+          },
+          cumulative_usage: {
+            input: 165_000,
+            cache_read: 180_000,
+            cache_write: 0,
+            output: 6_500,
+          },
+        },
+      });
+      expect(
+        screen.queryByTestId("composer-cache-expiry-pill"),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.queryByTestId("composer-context-prompt-cache-card"),
+      ).not.toBeInTheDocument();
+      unmount();
+
+      // 3. Untrusted ACP multi-tool live event clears warm countdown immediately.
+      const warmAcpTelemetry: TeamHubRoomContextTelemetryList = {
+        room_id: "room-1",
+        items: [
+          {
+            agent_actor_id: "actor-agent-1",
+            runtime_type: "antigravity",
+            model: "claude-sonnet-4-5",
+            availability: "exact",
+            context_window: 200_000,
+            compaction_count: 0,
+            instruction_tier: "full",
+            is_local: false,
+            prompt_cache_expires_at: expiresAt,
+            prompt_cache_estimated: true,
+            prompt_cache_tokens: 70_000,
+            prompt_cache_ttl_seconds: 300,
+            last_usage: {
+              input: 5_000,
+              cache_read: 70_000,
+              cache_write: 0,
+              output: 1_500,
+              context_used_tokens: 76_500,
+              occupancy_pct: 38.25,
+              cache_hit_pct: 93.3,
+            },
+          },
+        ],
+      };
+      const acpRender = renderGaugeWithTelemetry(warmAcpTelemetry);
+      const acpTrigger = await screen.findByTestId(
+        "composer-context-gauge-trigger",
+      );
+      expect(
+        screen.getByTestId("composer-cache-expiry-pill"),
+      ).toBeInTheDocument();
+      fireEvent.click(acpTrigger);
+      expect(
+        screen.getByTestId("composer-context-prompt-cache-card"),
+      ).toBeInTheDocument();
+
+      acpRender.rerenderWithOptions({
+        agentWorking: true,
+        liveUsage: {
+          type: "usage.updated",
+          model: "claude-sonnet-4-5",
+          is_local: false,
+          request_count: 2,
+          tool_count: 4,
+          tool_error_count: 0,
+          tool_total_ms: 250,
+          responded_at_unix_ms: Date.now(),
+          last_usage: {
+            input: 12_000,
+            cache_read: 80_000,
+            cache_write: 0,
+            output: 2_000,
+          },
+          cumulative_usage: {
+            input: 17_000,
+            cache_read: 150_000,
+            cache_write: 0,
+            output: 3_500,
+          },
+        },
+      });
+      expect(
+        screen.queryByTestId("composer-cache-expiry-pill"),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.queryByTestId("composer-context-prompt-cache-card"),
+      ).not.toBeInTheDocument();
+    });
   });
 
   describe("UsageTelemetryView 53-week heatmap, 5-way composition & null guards", () => {
@@ -603,6 +787,72 @@ describe("Usage Insights & Prompt Cache Telemetry (K7b)", () => {
       });
       const totalShare = shares.reduce((a, b) => a + b, 0);
       expect(totalShare).toBe(100);
+    });
+
+    it("never displays 100% alongside non-zero <1% buckets in 5-way composition shares", () => {
+      const shareIds = [
+        "usage-composition-share-input",
+        "usage-composition-share-output",
+        "usage-composition-share-reasoning",
+        "usage-composition-share-cache_read",
+        "usage-composition-share-cache_write",
+      ] as const;
+
+      const cases = [
+        {
+          input_tokens: 9_999,
+          output_tokens: 1,
+          reasoning_tokens: 1,
+          cache_read_tokens: 0,
+          cache_write_tokens: 0,
+          cache_savings_usd: null,
+          expected: ["99%", "0%", "<1%", "0%", "0%"],
+        },
+        {
+          input_tokens: 9_998,
+          output_tokens: 1,
+          reasoning_tokens: 1,
+          cache_read_tokens: 1,
+          cache_write_tokens: 0,
+          cache_savings_usd: null,
+          expected: ["99%", "0%", "<1%", "<1%", "0%"],
+        },
+        {
+          input_tokens: 5_000,
+          output_tokens: 5_000,
+          reasoning_tokens: 1,
+          cache_read_tokens: 0,
+          cache_write_tokens: 0,
+          cache_savings_usd: null,
+          expected: ["50%", "49%", "<1%", "0%", "0%"],
+        },
+      ] as const;
+
+      for (const tc of cases) {
+        const { unmount } = render(
+          <TokenCompositionCard
+            composition={{
+              input_tokens: tc.input_tokens,
+              output_tokens: tc.output_tokens,
+              reasoning_tokens: tc.reasoning_tokens,
+              cache_read_tokens: tc.cache_read_tokens,
+              cache_write_tokens: tc.cache_write_tokens,
+              cache_savings_usd: tc.cache_savings_usd,
+            }}
+          />,
+        );
+        const displayed = shareIds.map(
+          (id) => screen.getByTestId(id).textContent?.trim() ?? "",
+        );
+        expect(displayed).toEqual(tc.expected);
+        expect(displayed).not.toContain("100%");
+        const integerSum = displayed.reduce((acc, label) => {
+          const match = /^(\d+)%$/u.exec(label);
+          return acc + (match ? Number(match[1]) : 0);
+        }, 0);
+        expect(integerSum).toBeLessThanOrEqual(99);
+        unmount();
+      }
     });
 
     it("renders honest unavailable savings when cache_savings_usd is null and guards malformed payloads", async () => {

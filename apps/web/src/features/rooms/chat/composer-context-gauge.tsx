@@ -31,6 +31,7 @@ import {
   PromptCacheExpiryPill,
 } from "./prompt-cache-lingerx/prompt-cache-countdown";
 import {
+  CLEARED_PROMPT_CACHE_FIELDS,
   resolveLivePromptCacheFields,
   resolvePromptCacheStateFromEntry,
   type ResolvedPromptCacheState,
@@ -596,6 +597,23 @@ function entryMatchesUntrustedACPLiveUsage(
   return false;
 }
 
+function clearPromptCacheFields(
+  entry: TeamHubRoomAgentContextTelemetry,
+): TeamHubRoomAgentContextTelemetry {
+  if (
+    entry.prompt_cache_expires_at === undefined &&
+    entry.prompt_cache_estimated === undefined &&
+    entry.prompt_cache_tokens === undefined &&
+    entry.prompt_cache_ttl_seconds === undefined
+  ) {
+    return entry;
+  }
+  return {
+    ...entry,
+    ...CLEARED_PROMPT_CACHE_FIELDS,
+  };
+}
+
 function applyLiveUsageToEntry(
   entry: TeamHubRoomAgentContextTelemetry,
   liveUsage: TeamHubUsageUpdatedEvent | undefined,
@@ -617,6 +635,7 @@ function applyLiveUsageToEntry(
   )
     ? {
         ...entry,
+        ...CLEARED_PROMPT_CACHE_FIELDS,
         availability: "unavailable" as const,
         last_usage: undefined,
       }
@@ -640,7 +659,10 @@ function applyLiveUsageToEntry(
       sanitizedEntry.context_window,
     )
   ) {
-    return { entry: sanitizedEntry, liveOverlayApplied: false };
+    return {
+      entry: clearPromptCacheFields(sanitizedEntry),
+      liveOverlayApplied: false,
+    };
   }
   const kvHitRatio =
     liveUsage.kv_hit_ratio ?? sanitizedEntry.last_usage?.kv_hit_ratio;
@@ -721,7 +743,10 @@ function applyLiveUsageToEntry(
     contextUsedTokens === 0 ||
     isUntrustedACPLiveUsage(liveUsage, sanitizedEntry.runtime_type)
   ) {
-    return { entry: sanitizedEntry, liveOverlayApplied: false };
+    return {
+      entry: clearPromptCacheFields(sanitizedEntry),
+      liveOverlayApplied: false,
+    };
   }
 
   const contextWindow = sanitizedEntry.context_window;
