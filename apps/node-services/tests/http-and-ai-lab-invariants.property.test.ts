@@ -182,6 +182,7 @@ describe("Hybrid Router invariants (0f0d9fdb3)", () => {
             logger: silentLogger(),
             maxRetainedMonths,
             maxPricingModels,
+            now: () => Date.UTC(2026, 0, 1),
           });
 
           const observedMonths = new Set<string>();
@@ -190,6 +191,29 @@ describe("Hybrid Router invariants (0f0d9fdb3)", () => {
             const monthKey = monthKeyFromTimestamp(ts);
             expect(monthKey).toMatch(/^\d{4}-(0[1-9]|1[0-2])$/);
             observedMonths.add(monthKey);
+            const hasNegativeTokens =
+              rec.inputTokens < 0 ||
+              rec.outputTokens < 0 ||
+              rec.cachedInputTokens < 0;
+            if (hasNegativeTokens) {
+              const snapshotsBefore = [...observedMonths].map((m) =>
+                ledger.getSnapshot(m),
+              );
+              await expect(
+                ledger.record({
+                  taskKind: rec.taskKind,
+                  executedOn: rec.executedOn,
+                  inputTokens: rec.inputTokens,
+                  outputTokens: rec.outputTokens,
+                  cachedInputTokens: rec.cachedInputTokens,
+                  timestamp: ts,
+                }),
+              ).rejects.toThrow("Token usage counts must be non-negative");
+              expect(
+                [...observedMonths].map((m) => ledger.getSnapshot(m)),
+              ).toEqual(snapshotsBefore);
+              continue;
+            }
             const snap = await ledger.record({
               taskKind: rec.taskKind,
               executedOn: rec.executedOn,
@@ -237,7 +261,10 @@ describe("Hybrid Router invariants (0f0d9fdb3)", () => {
       { numRuns: 25 },
     );
 
-    const ledger = new SavingsLedger({ logger: silentLogger() });
+    const ledger = new SavingsLedger({
+      logger: silentLogger(),
+      now: () => Date.UTC(2026, 0, 1),
+    });
     fc.assert(
       fc.property(
         fc.oneof(
@@ -254,6 +281,68 @@ describe("Hybrid Router invariants (0f0d9fdb3)", () => {
               outputUsdPerMillion: 2,
             }),
           ).toThrow();
+        },
+      ),
+      { numRuns: 20 },
+    );
+
+    await fc.assert(
+      fc.asyncProperty(
+        fc.constantFrom<HybridTaskKind>(...HYBRID_TASK_KINDS),
+        fc.constantFrom<"local" | "cloud">("local", "cloud"),
+        fc.integer({ min: -500, max: -1 }),
+        fc.constantFrom("false", "true", 0, 1, null, {}),
+        async (taskKind, executedOn, negativeCount, badEscalated) => {
+          const ts = Date.UTC(2026, 11, 27);
+          const monthKey = monthKeyFromTimestamp(ts);
+          const before = ledger.getSnapshot(monthKey);
+          for (const badEntry of [
+            {
+              taskKind,
+              executedOn,
+              inputTokens: negativeCount,
+              outputTokens: 10,
+              timestamp: ts,
+            },
+            {
+              taskKind,
+              executedOn,
+              inputTokens: 10,
+              outputTokens: negativeCount,
+              timestamp: ts,
+            },
+            {
+              taskKind,
+              executedOn,
+              inputTokens: 10,
+              outputTokens: 10,
+              cachedInputTokens: negativeCount,
+              timestamp: ts,
+            },
+            {
+              taskKind,
+              executedOn,
+              inputTokens: 10,
+              outputTokens: 10,
+              cacheWriteTokens: negativeCount,
+              timestamp: ts,
+            },
+          ]) {
+            await expect(ledger.record(badEntry)).rejects.toThrow(
+              "Token usage counts must be non-negative",
+            );
+          }
+          await expect(
+            ledger.record({
+              taskKind,
+              executedOn: "cloud",
+              inputTokens: 10,
+              outputTokens: 10,
+              escalatedFromLocal: badEscalated as unknown as boolean,
+              timestamp: ts,
+            }),
+          ).rejects.toThrow("escalatedFromLocal must be a boolean");
+          expect(ledger.getSnapshot(monthKey)).toEqual(before);
         },
       ),
       { numRuns: 20 },
