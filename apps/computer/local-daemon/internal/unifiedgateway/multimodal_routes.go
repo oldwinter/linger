@@ -172,7 +172,7 @@ func (s *Service) handleEmbeddings(w http.ResponseWriter, r *http.Request, bound
 		s.recordRequestMetric(started, "embeddings", model.ID, boundary, http.StatusBadGateway, 0, 0, 0, reqBytes, cw.written, "failed")
 		return
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	ttftMs := s.now().Sub(started).Milliseconds()
 	idleReader := newIdleTimeoutReader(resp.Body, s.upstreamIdleTimeout, upCancel)
@@ -745,7 +745,9 @@ func (s *Service) handleAudioTranscriptions(w http.ResponseWriter, r *http.Reque
 // and both buffered WAV/PCM and low-latency streaming PCM support.
 func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request, boundary string) {
 	started := s.now()
-	cw := newCountingResponseWriter(w, s.clientWriteTimeout, nil)
+	ttsCtx, ttsCancel := context.WithCancel(r.Context())
+	defer ttsCancel()
+	cw := newCountingResponseWriter(w, s.clientWriteTimeout, ttsCancel)
 
 	rawBody, err := readBoundedJSONObjectBodyWithDeadline(cw, r, maxAudioSpeechRequestBytes, s.clientReadTimeout)
 	if err != nil {
@@ -822,7 +824,7 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request, boun
 		return
 	}
 
-	prepared, prepErr := s.prepareAuxiliaryModel(r.Context(), req.Model, CapabilityAudioSpeech)
+	prepared, prepErr := s.prepareAuxiliaryModel(ttsCtx, req.Model, CapabilityAudioSpeech)
 	if prepErr != nil {
 		var rErr *resolutionError
 		if errors.As(prepErr, &rErr) {
@@ -853,7 +855,10 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request, boun
 	if req.Stream && format == "pcm" {
 		headersSent := false
 		var ttftMs int64
-		_, streamErr := s.tts.SynthesizeStream(r.Context(), synthInput, func(meta TTSStreamChunkMeta, pcm []byte) error {
+		_, streamErr := s.tts.SynthesizeStream(ttsCtx, synthInput, func(meta TTSStreamChunkMeta, pcm []byte) error {
+			if err := ttsCtx.Err(); err != nil {
+				return err
+			}
 			if len(pcm) == 0 {
 				return nil
 			}
@@ -879,7 +884,7 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request, boun
 			}
 			status := http.StatusBadGateway
 			state := "failed"
-			if r.Context().Err() != nil {
+			if r.Context().Err() != nil || cw.writeErr != nil {
 				status = 499
 				state = "cancelled"
 			}
@@ -899,7 +904,10 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request, boun
 	if format == "pcm" {
 		var buf bytes.Buffer
 		var sampleRate uint64
-		_, streamErr := s.tts.SynthesizeStream(r.Context(), synthInput, func(meta TTSStreamChunkMeta, pcm []byte) error {
+		_, streamErr := s.tts.SynthesizeStream(ttsCtx, synthInput, func(meta TTSStreamChunkMeta, pcm []byte) error {
+			if err := ttsCtx.Err(); err != nil {
+				return err
+			}
 			if meta.SampleRate > 0 && sampleRate == 0 {
 				sampleRate = meta.SampleRate
 			}
@@ -942,7 +950,7 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request, boun
 	}
 
 	// WAV synthesis (full or chunked stream).
-	out, synthErr := s.tts.Synthesize(r.Context(), synthInput)
+	out, synthErr := s.tts.Synthesize(ttsCtx, synthInput)
 	ttftMs := s.now().Sub(started).Milliseconds()
 	if synthErr != nil {
 		s.writeTTSError(cw, r, started, model.ID, boundary, ttftMs, reqBytes, synthErr)
@@ -967,6 +975,10 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request, boun
 	var writeErr error
 	if req.Stream {
 		for offset := 0; offset < len(out.Audio); offset += audioSpeechStreamChunkSize {
+			if err := ttsCtx.Err(); err != nil {
+				writeErr = err
+				break
+			}
 			end := min(offset+audioSpeechStreamChunkSize, len(out.Audio))
 			if _, writeErr = cw.Write(out.Audio[offset:end]); writeErr != nil {
 				break

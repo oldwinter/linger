@@ -10,7 +10,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from ..catalog_audio import (
     MODEL_ID_QWEN3_ASR_8BIT,
@@ -20,6 +20,7 @@ from ..catalog_audio import (
 )
 from ..state import assert_no_symlink_in_tree
 from ._audio_http import (
+    ClientDisconnectedError,
     LoopbackAudioServer,
     decode_wav_to_mono_float32,
     emit_ready_line,
@@ -314,6 +315,7 @@ class MlxAudioBackend:
         speed: float = 1.0,
         instruct: str = "",
         language: str = "auto",
+        cancel_check: Optional[Callable[[], bool]] = None,
     ) -> Dict[str, Any]:
         import numpy as np
 
@@ -322,6 +324,8 @@ class MlxAudioBackend:
             raise ValueError(f"Unsupported MLX Audio TTS model: {target_model}")
         speaker = resolve_qwen3_tts_speaker(voice)
         qwen_lang = _map_qwen_language(language, for_tts=True) or "auto"
+        if cancel_check is not None and cancel_check():
+            raise ClientDisconnectedError("client disconnected before TTS synthesis")
 
         started = time.monotonic()
         first_chunk_ms: Optional[int] = None
@@ -339,14 +343,24 @@ class MlxAudioBackend:
                 verbose=False,
                 stream=False,
             )
-            for res in gen:
-                if first_chunk_ms is None:
-                    first_chunk_ms = int(round((time.monotonic() - started) * 1000.0))
-                if getattr(res, "sample_rate", None):
-                    sample_rate = int(res.sample_rate)
-                arr = _to_numpy_audio(getattr(res, "audio", None))
-                if arr.size > 0:
-                    chunks.append(arr)
+            try:
+                for res in gen:
+                    if cancel_check is not None and cancel_check():
+                        raise ClientDisconnectedError("client disconnected during TTS synthesis")
+                    if first_chunk_ms is None:
+                        first_chunk_ms = int(round((time.monotonic() - started) * 1000.0))
+                    if getattr(res, "sample_rate", None):
+                        sample_rate = int(res.sample_rate)
+                    arr = _to_numpy_audio(getattr(res, "audio", None))
+                    if arr.size > 0:
+                        chunks.append(arr)
+            finally:
+                close_fn = getattr(gen, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
 
         if not chunks:
             raise RuntimeError("Qwen3-TTS produced empty audio")
@@ -377,12 +391,15 @@ class MlxAudioBackend:
         speed: float = 1.0,
         instruct: str = "",
         language: str = "auto",
+        cancel_check: Optional[Callable[[], bool]] = None,
     ) -> Iterator[Tuple[Dict[str, Any], bytes]]:
         target_model = model or MODEL_ID_QWEN3_TTS_CUSTOMVOICE
         if target_model != MODEL_ID_QWEN3_TTS_CUSTOMVOICE:
             raise ValueError(f"Unsupported MLX Audio TTS model: {target_model}")
         speaker = resolve_qwen3_tts_speaker(voice)
         qwen_lang = _map_qwen_language(language, for_tts=True) or "auto"
+        if cancel_check is not None and cancel_check():
+            return
 
         started = time.monotonic()
         first_chunk_ms: Optional[int] = None
@@ -399,29 +416,39 @@ class MlxAudioBackend:
                 stream=True,
                 streaming_interval=1.5,
             )
-            for res in gen:
-                if getattr(res, "sample_rate", None):
-                    sample_rate = int(res.sample_rate)
-                arr = _to_numpy_audio(getattr(res, "audio", None))
-                if arr.size == 0:
-                    continue
-                if abs(speed - 1.0) >= 1e-3:
-                    arr = _apply_linear_speed(arr, speed)
-                pcm = float32_to_pcm16_bytes(arr)
-                if not pcm:
-                    continue
-                if first_chunk_ms is None:
-                    first_chunk_ms = int(round((time.monotonic() - started) * 1000.0))
-                meta = {
-                    "sample_rate": sample_rate,
-                    "first_chunk_ms": first_chunk_ms,
-                    "model": MODEL_ID_QWEN3_TTS_CUSTOMVOICE,
-                    "voice": speaker,
-                    "provider": "metal",
-                    "effective_device": "metal",
-                    "fallback_reason": "",
-                }
-                yield meta, pcm
+            try:
+                for res in gen:
+                    if cancel_check is not None and cancel_check():
+                        return
+                    if getattr(res, "sample_rate", None):
+                        sample_rate = int(res.sample_rate)
+                    arr = _to_numpy_audio(getattr(res, "audio", None))
+                    if arr.size == 0:
+                        continue
+                    if abs(speed - 1.0) >= 1e-3:
+                        arr = _apply_linear_speed(arr, speed)
+                    pcm = float32_to_pcm16_bytes(arr)
+                    if not pcm:
+                        continue
+                    if first_chunk_ms is None:
+                        first_chunk_ms = int(round((time.monotonic() - started) * 1000.0))
+                    meta = {
+                        "sample_rate": sample_rate,
+                        "first_chunk_ms": first_chunk_ms,
+                        "model": MODEL_ID_QWEN3_TTS_CUSTOMVOICE,
+                        "voice": speaker,
+                        "provider": "metal",
+                        "effective_device": "metal",
+                        "fallback_reason": "",
+                    }
+                    yield meta, pcm
+            finally:
+                close_fn = getattr(gen, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
 
 
 def build_parser() -> argparse.ArgumentParser:

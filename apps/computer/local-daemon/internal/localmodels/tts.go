@@ -1532,7 +1532,7 @@ func (t *TtsLibrary) synthesizeOnSidecar(ctx context.Context, req TtsSynthesizeR
 		return TtsSynthesizeResult{}, err
 	}
 	result, err := t.postSynthesis(ctx, baseURL, keyFile, req)
-	if err != nil && isRetryableSidecarDialError(err) {
+	if err != nil && ctx.Err() == nil && isRetryableSidecarDialError(err) {
 		baseURL, keyFile, startErr := t.ensureSidecar(ctx, true)
 		if startErr != nil {
 			return TtsSynthesizeResult{}, startErr
@@ -1606,7 +1606,7 @@ func (t *TtsLibrary) synthesizeStreamOnSidecar(
 		return onChunk(meta, pcm)
 	}
 	result, err := t.postSynthesisStream(ctx, baseURL, keyFile, req, wrapped)
-	if err != nil && !emitted && isRetryableSidecarDialError(err) {
+	if err != nil && !emitted && ctx.Err() == nil && isRetryableSidecarDialError(err) {
 		baseURL, keyFile, startErr := t.ensureSidecar(ctx, true)
 		if startErr != nil {
 			return TtsStreamResult{}, startErr
@@ -2432,19 +2432,16 @@ func (t *TtsLibrary) postSynthesisStream(
 	if err != nil {
 		return TtsStreamResult{}, err
 	}
-	readDone := make(chan struct{})
-	defer func() {
-		close(readDone)
-		_ = resp.Body.Close()
-	}()
-	// Unblock resp.Body.Read promptly when a client cancels playback mid-stream.
-	go func() {
-		select {
-		case <-ctx.Done():
+	var bodyCloseOnce sync.Once
+	closeRespBody := func() {
+		bodyCloseOnce.Do(func() {
 			_ = resp.Body.Close()
-		case <-readDone:
-		}
-	}()
+		})
+	}
+	defer closeRespBody()
+	// Unblock resp.Body.Read promptly when a client cancels playback mid-stream.
+	stopBodyClose := context.AfterFunc(ctx, closeRespBody)
+	defer stopBodyClose()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		errBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 16*1024))
@@ -2493,6 +2490,9 @@ func (t *TtsLibrary) postSynthesisStream(
 	var chunkCount uint64
 
 	for {
+		if ctx.Err() != nil {
+			return TtsStreamResult{}, ctx.Err()
+		}
 		n, readErr := resp.Body.Read(buf)
 		if n > 0 {
 			var frame []byte
@@ -2517,6 +2517,9 @@ func (t *TtsLibrary) postSynthesisStream(
 						Retryable: false,
 					}
 				}
+				if ctx.Err() != nil {
+					return TtsStreamResult{}, ctx.Err()
+				}
 				chunkCopy := append([]byte(nil), frame...)
 				if cbErr := onChunk(meta, chunkCopy); cbErr != nil {
 					return TtsStreamResult{}, cbErr
@@ -2526,11 +2529,11 @@ func (t *TtsLibrary) postSynthesisStream(
 			}
 		}
 		if readErr != nil {
-			if errors.Is(readErr, io.EOF) {
-				break
-			}
 			if ctx.Err() != nil {
 				return TtsStreamResult{}, ctx.Err()
+			}
+			if errors.Is(readErr, io.EOF) {
+				break
 			}
 			return TtsStreamResult{}, &TtsSynthesizeError{
 				Code:      "SYNTHESIZE_READ_FAILED",

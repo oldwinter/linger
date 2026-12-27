@@ -1119,6 +1119,9 @@ func readOpenAISSE(ctx context.Context, body io.Reader, onData func(data []byte)
 		if uErr := extractUpstreamErrorFromPayload(payload); uErr != nil {
 			return false, uErr
 		}
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
 		return false, onData(payload)
 	}
 	for {
@@ -1127,6 +1130,9 @@ func readOpenAISSE(ctx context.Context, body io.Reader, onData func(data []byte)
 		}
 		line, err := readBoundedLine(reader, maxSSELineBytes)
 		if len(line) > 0 {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			trimmed := bytes.TrimRight(line, "\r\n")
 			if len(trimmed) == 0 {
 				done, cbErr := flushEvent()
@@ -1153,6 +1159,9 @@ func readOpenAISSE(ctx context.Context, body io.Reader, onData func(data []byte)
 			}
 		}
 		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			if errors.Is(err, io.EOF) {
 				done, cbErr := flushEvent()
 				if cbErr != nil {
@@ -1317,6 +1326,9 @@ func forwardUpstreamJSONRequestWithTimeout(
 	bodyBytes []byte,
 	headerTimeout time.Duration,
 ) (*http.Response, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(bodyBytes))
 	if err != nil {
 		return nil, false, err
@@ -1337,7 +1349,56 @@ func forwardUpstreamJSONRequestWithTimeout(
 	if timer != nil {
 		timer.Stop()
 	}
+	if doErr == nil && resp != nil && resp.Body != nil {
+		resp.Body = newCancelClosingReadCloser(ctx, resp.Body)
+	}
 	return resp, timedOut.Load(), doErr
+}
+
+type cancelClosingReadCloser struct {
+	ctx       context.Context
+	body      io.ReadCloser
+	closeOnce sync.Once
+	closeErr  error
+	stop      func() bool
+}
+
+func newCancelClosingReadCloser(ctx context.Context, body io.ReadCloser) io.ReadCloser {
+	if ctx == nil || body == nil {
+		return body
+	}
+	c := &cancelClosingReadCloser{ctx: ctx, body: body}
+	c.stop = context.AfterFunc(ctx, func() {
+		_ = c.closeUnderlying()
+	})
+	return c
+}
+
+func (c *cancelClosingReadCloser) closeUnderlying() error {
+	c.closeOnce.Do(func() {
+		c.closeErr = c.body.Close()
+	})
+	return c.closeErr
+}
+
+func (c *cancelClosingReadCloser) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		_ = c.closeUnderlying()
+		return 0, err
+	}
+	n, err := c.body.Read(p)
+	if err != nil && c.ctx.Err() != nil {
+		_ = c.closeUnderlying()
+		return n, c.ctx.Err()
+	}
+	return n, err
+}
+
+func (c *cancelClosingReadCloser) Close() error {
+	if c.stop != nil {
+		_ = c.stop()
+	}
+	return c.closeUnderlying()
 }
 
 func readUpstreamErrorMessage(statusCode int, body io.Reader) (string, error) {

@@ -27,7 +27,7 @@ const (
 	piModelSessionMaxBuffer    = modelSessionMaxBuffer
 	piModelSessionPartialBytes = modelSessionPartialBytes
 	piModelSessionBlankRun     = modelSessionBlankRun
-	piModelSessionAbortWait    = 300 * time.Millisecond
+	piModelSessionAbortWait    = 150 * time.Millisecond
 	piWarmupResetBudget        = 5 * time.Second
 )
 
@@ -378,7 +378,7 @@ func startPiModelSession(
 		requestedThinking: thinking,
 	}
 
-	watcher := watchSessionCancel(ctx, sess.stop)
+	watcher := watchSessionCancel(ctx, sess.stopAfterAbort)
 	probeCtx, cancelProbe := context.WithTimeout(ctx, piStartupBudget)
 	state, err := proc.call(probeCtx, "get_state", nil, nil)
 	var catalog piCatalogState
@@ -525,16 +525,29 @@ func (s *piModelSession) abortAndStop() {
 			cancel()
 		}
 	})
-	s.stop()
+	s.stopAfterAbort()
 }
 
 func (s *piModelSession) stop() {
+	s.stopWith(false)
+}
+
+func (s *piModelSession) stopAfterAbort() {
+	s.stopWith(true)
+}
+
+func (s *piModelSession) stopWith(urgent bool) {
 	if s == nil {
 		return
 	}
 	s.stopOnce.Do(func() {
 		if s.proc != nil {
-			confirmed := s.proc.stop()
+			var confirmed bool
+			if urgent {
+				confirmed = s.proc.stopAfterAbort()
+			} else {
+				confirmed = s.proc.stop()
+			}
 			if confirmed {
 				piResidents.forget(s.proc)
 			} else {

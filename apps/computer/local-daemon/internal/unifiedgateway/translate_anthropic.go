@@ -180,13 +180,17 @@ func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 		s.recordRequestMetric(started, "messages", model.ID, boundary, status, 0, 0, 0, int64(len(rawBody)), cw.written, state)
 		return
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	idleReader := newIdleTimeoutReader(resp.Body, s.upstreamIdleTimeout, cancelUpstream)
 	defer idleReader.Stop()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		errMsg, readErr := readUpstreamErrorMessage(resp.StatusCode, idleReader)
+		if readErr != nil && !idleReader.TimedOut() && (errors.Is(readErr, context.Canceled) || r.Context().Err() != nil || cw.writeErr != nil) {
+			s.recordRequestMetric(started, "messages", model.ID, boundary, 499, 0, 0, 0, int64(len(rawBody)), cw.written, "cancelled")
+			return
+		}
 		status := resp.StatusCode
 		code := "upstream_error"
 		if readErr != nil && idleReader.TimedOut() {
@@ -206,6 +210,10 @@ func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 	if !req.Stream {
 		respBytes, readErr := readBoundedUpstreamBody(idleReader, maxInferenceBodyBytes)
 		if readErr != nil {
+			if !idleReader.TimedOut() && (errors.Is(readErr, context.Canceled) || r.Context().Err() != nil || cw.writeErr != nil) {
+				s.recordRequestMetric(started, "messages", model.ID, boundary, 499, 0, 0, 0, int64(len(rawBody)), cw.written, "cancelled")
+				return
+			}
 			status := http.StatusBadGateway
 			code := "upstream_read_failed"
 			msg := "Failed to read local model response."

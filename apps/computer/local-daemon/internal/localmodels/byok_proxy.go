@@ -5,12 +5,15 @@ import (
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/privacy"
@@ -130,6 +133,7 @@ func startByokPathProxyWithAirlock(
 		ownedTransport = t
 		transport = t
 	}
+	transport = cancelClosingRoundTripper{base: transport}
 	transport = networkactivity.DeviceTransport(transport, "model", "unknown", true)
 	airlockActive := airlock != nil
 	if airlock != nil {
@@ -189,6 +193,12 @@ func startByokPathProxyWithAirlock(
 				return fmt.Errorf("upstream redirect (%d) is not allowed", resp.StatusCode)
 			}
 			return nil
+		},
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			if errors.Is(err, context.Canceled) || r.Context().Err() != nil {
+				return
+			}
+			w.WriteHeader(http.StatusBadGateway)
 		},
 	}
 
@@ -407,4 +417,75 @@ func (p *byokPathProxy) Close() {
 	if p.transport != nil {
 		p.transport.CloseIdleConnections()
 	}
+}
+
+// cancelClosingRoundTripper wraps an upstream RoundTripper so that whenever
+// the request context is canceled, the upstream response body is closed
+// immediately rather than waiting for a blocked Read or ReverseProxy copy loop
+// to wake up. It wraps inside DeviceTransport and AirlockRoundTripper so
+// higher layers observe cancellation sequentially on their own goroutines.
+type cancelClosingRoundTripper struct {
+	base http.RoundTripper
+}
+
+func (t cancelClosingRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if err := req.Context().Err(); err != nil {
+		return nil, err
+	}
+	base := t.base
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	resp, err := base.RoundTrip(req)
+	if err != nil || resp == nil || resp.Body == nil || resp.Body == http.NoBody {
+		return resp, err
+	}
+	resp.Body = newCancelClosingBody(req.Context(), resp.Body)
+	return resp, nil
+}
+
+type cancelClosingBody struct {
+	ctx       context.Context
+	body      io.ReadCloser
+	closeOnce sync.Once
+	closeErr  error
+	stopWatch func() bool
+}
+
+func newCancelClosingBody(ctx context.Context, body io.ReadCloser) *cancelClosingBody {
+	b := &cancelClosingBody{
+		ctx:  ctx,
+		body: body,
+	}
+	b.stopWatch = context.AfterFunc(ctx, func() {
+		_ = b.closeUnderlying()
+	})
+	return b
+}
+
+func (b *cancelClosingBody) closeUnderlying() error {
+	b.closeOnce.Do(func() {
+		b.closeErr = b.body.Close()
+	})
+	return b.closeErr
+}
+
+func (b *cancelClosingBody) Read(p []byte) (int, error) {
+	if err := b.ctx.Err(); err != nil {
+		_ = b.closeUnderlying()
+		return 0, err
+	}
+	n, err := b.body.Read(p)
+	if err != nil && b.ctx.Err() != nil {
+		_ = b.closeUnderlying()
+		return n, b.ctx.Err()
+	}
+	return n, err
+}
+
+func (b *cancelClosingBody) Close() error {
+	if b.stopWatch != nil {
+		b.stopWatch()
+	}
+	return b.closeUnderlying()
 }

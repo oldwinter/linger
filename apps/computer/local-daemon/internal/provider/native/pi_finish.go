@@ -7,7 +7,10 @@ import (
 	"fmt"
 	"maps"
 	"strings"
+	"syscall"
 	"time"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 )
 
 const (
@@ -15,6 +18,10 @@ const (
 	piStartupBudget             = 30 * time.Second
 	piCompactionBudget          = 10 * time.Minute
 	piProbeBudget               = 2 * time.Second
+	piUserStopAbortBudget       = 150 * time.Millisecond
+	piAbortProbeBudget          = 500 * time.Millisecond
+	piAbortExitWait             = 50 * time.Millisecond
+	piAbortTermWait             = 50 * time.Millisecond
 	piMaxInvalidToolCallRetries = 2
 	piInvalidToolCallRetryText  = "Your previous tool call failed validation (invalid_tool_call). Retry using only a declared tool name and strictly valid JSON arguments matching its schema, or answer directly without calling a tool."
 )
@@ -349,7 +356,11 @@ func (t *piTurn) park(began time.Time, status, failure string) bool {
 		return false
 	}
 	// Steer admission is closed, so no new input can overtake the probe.
-	probeCtx, cancel := context.WithTimeout(context.Background(), piProbeBudget)
+	probeBudget := piProbeBudget
+	if cancelled && probeBudget > piAbortProbeBudget {
+		probeBudget = piAbortProbeBudget
+	}
+	probeCtx, cancel := context.WithTimeout(context.Background(), probeBudget)
 	err := p.probeIdle(probeCtx)
 	cancel()
 	if err != nil {
@@ -391,7 +402,15 @@ func (t *piTurn) finish(began time.Time, status, failure, startupFailureCode str
 	}
 	// Closing stdin during stop can make Pi exit cleanly without emitting agent_settled.
 	endedBeforeStop := piDone(p.closed) || piDone(p.exited)
-	confirmed := p.stop()
+	t.mu.Lock()
+	settledCleanly := t.settledClosed && !t.settleAborted && !t.aborted && t.failure == ""
+	t.mu.Unlock()
+	var confirmed bool
+	if interrupted && !settledCleanly && !endedBeforeStop {
+		confirmed = p.stopAfterAbort()
+	} else {
+		confirmed = p.stop()
+	}
 	if confirmed && status == piStatusCancelled {
 		t.mu.Lock()
 		hasResult, running := t.settledClosed || t.aborted, t.running
@@ -471,7 +490,11 @@ func (t *piTurn) outcomeFor(began time.Time, status, failure string) Outcome {
 // abortQueue clears queued steering before aborting and reports whether Pi
 // accepted the abort while the turn was pending and whether the queue was empty.
 func (t *piTurn) abortQueue() (accepted, empty bool) {
-	deadline := time.Now().Add(piAbortBudget)
+	abortBudget := piAbortBudget
+	if errors.Is(context.Cause(t.runCtx), ErrUserStop) && abortBudget > piUserStopAbortBudget {
+		abortBudget = piUserStopAbortBudget
+	}
+	deadline := time.Now().Add(abortBudget)
 	budget, endBudget := context.WithDeadline(context.Background(), deadline)
 	defer endBudget()
 	reply, clearErr := t.proc.call(budget, "clear_queue", nil, nil)
@@ -504,6 +527,56 @@ func (t *piTurn) abortQueue() (accepted, empty bool) {
 		return !t.aborted && !t.settledClosed
 	})
 	return err == nil, empty
+}
+
+// stopAfterAbort retires a process after an explicit cancellation or timeout
+// using tighter stdin-EOF and SIGTERM grace windows so a stalled child releases
+// active upstream HTTP streams promptly instead of blocking for the full idle
+// exit budget.
+func (p *piProcess) stopAfterAbort() bool {
+	return p.res.stop(p.stopTreeUrgent)
+}
+
+func (p *piProcess) stopTreeUrgent() bool {
+	go func() { _ = p.stdin.Close() }()
+	exitWait := min(piExitWait, piAbortExitWait)
+	termWait := min(piTermWait, piAbortTermWait)
+	exited := false
+	if !isFastShutdown() && exitWait > 0 {
+		exited = piWaitClosed(p.exited, exitWait)
+	}
+	if !exited {
+		p.terminated.Store(true)
+		_ = process.Signal(p.cmd, syscall.SIGTERM)
+		if !piWaitClosed(p.exited, termWait) {
+			_ = process.Signal(p.cmd, syscall.SIGKILL)
+			go func() { _ = p.stdout.Close() }()
+			<-p.exited
+		}
+	}
+	if !piTreeGone(p.cmd, piGroupGrace) {
+		_ = process.Signal(p.cmd, syscall.SIGKILL)
+	}
+	confirmed := piTreeGone(p.cmd, piGroupConfirmWait)
+	if p.lineageOpID != "" {
+		_ = process.ReapOperationLineage(p.lineageOpID, p.workDir)
+	}
+	if !piWaitClosed(p.closed, piChildPipeDrain) {
+		go func() { _ = p.stdout.Close() }()
+	}
+	if p.stderrDone != nil && !piWaitClosed(p.stderrDone, piChildPipeDrain) {
+		go func() {
+			if p.stderrR != nil {
+				_ = p.stderrR.Close()
+			}
+		}()
+	}
+	if !confirmed {
+		p.front.Close()
+		return false
+	}
+	p.release()
+	return true
 }
 
 // settledStatus decides a turn that settled normally, after the stop.

@@ -245,7 +245,12 @@ func invokePiModelStreaming(ctx context.Context, profile Profile, dir, scratchDi
 	proc.res.bindLive(residencyKey, profile, "", proc.pid, "pi", proc.alive)
 	proc.run()
 	defer func() {
-		confirmed := proc.stop()
+		var confirmed bool
+		if ctx.Err() != nil {
+			confirmed = proc.stopAfterAbort()
+		} else {
+			confirmed = proc.stop()
+		}
 		if confirmed {
 			piResidents.forget(proc)
 		} else {

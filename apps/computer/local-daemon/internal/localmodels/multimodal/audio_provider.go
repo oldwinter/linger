@@ -2910,7 +2910,15 @@ func (p *AudioProvider) Transcribe(ctx context.Context, req localmodels.SpeechTr
 		if doErr != nil {
 			return doErr
 		}
-		defer resp.Body.Close()
+		var bodyCloseOnce sync.Once
+		closeRespBody := func() {
+			bodyCloseOnce.Do(func() {
+				_ = resp.Body.Close()
+			})
+		}
+		defer closeRespBody()
+		stopBodyClose := context.AfterFunc(leaseCtx, closeRespBody)
+		defer stopBodyClose()
 		body, readErr := io.ReadAll(io.LimitReader(resp.Body, audioMaxJSONResponseBytes))
 		if readErr != nil {
 			return readErr
@@ -3086,7 +3094,15 @@ func (p *AudioProvider) Synthesize(ctx context.Context, req localmodels.TtsSynth
 		if doErr != nil {
 			return doErr
 		}
-		defer resp.Body.Close()
+		var bodyCloseOnce sync.Once
+		closeRespBody := func() {
+			bodyCloseOnce.Do(func() {
+				_ = resp.Body.Close()
+			})
+		}
+		defer closeRespBody()
+		stopBodyClose := context.AfterFunc(leaseCtx, closeRespBody)
+		defer stopBodyClose()
 
 		if resp.StatusCode != http.StatusOK {
 			raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
@@ -3258,7 +3274,15 @@ func (p *AudioProvider) SynthesizeStream(
 		if doErr != nil {
 			return doErr
 		}
-		defer resp.Body.Close()
+		var bodyCloseOnce sync.Once
+		closeRespBody := func() {
+			bodyCloseOnce.Do(func() {
+				_ = resp.Body.Close()
+			})
+		}
+		defer closeRespBody()
+		stopBodyClose := context.AfterFunc(leaseCtx, closeRespBody)
+		defer stopBodyClose()
 
 		if resp.StatusCode != http.StatusOK {
 			raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
@@ -3312,6 +3336,9 @@ func (p *AudioProvider) SynthesizeStream(
 		var totalBytes uint64
 		var chunkCount uint64
 		for {
+			if leaseCtx.Err() != nil {
+				return leaseCtx.Err()
+			}
 			n, rErr := resp.Body.Read(buf)
 			if n > 0 {
 				chunk := buf[:n]
@@ -3329,6 +3356,9 @@ func (p *AudioProvider) SynthesizeStream(
 					if totalBytes > audioMaxStreamTotalBytes {
 						return &localmodels.TtsSynthesizeError{Code: "AUDIO_TOO_LARGE", Message: "Streamed PCM exceeded maximum byte cap.", Retryable: false}
 					}
+					if leaseCtx.Err() != nil {
+						return leaseCtx.Err()
+					}
 					chunkCount++
 					emitCopy := append([]byte(nil), chunk...)
 					if cbErr := onChunk(meta, emitCopy); cbErr != nil {
@@ -3337,6 +3367,9 @@ func (p *AudioProvider) SynthesizeStream(
 				}
 			}
 			if rErr != nil {
+				if leaseCtx.Err() != nil {
+					return leaseCtx.Err()
+				}
 				if errors.Is(rErr, io.EOF) {
 					break
 				}

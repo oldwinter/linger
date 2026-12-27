@@ -1,0 +1,527 @@
+package unifiedgateway
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+type slowGatewayUpstream struct {
+	server         *httptest.Server
+	activeRequests atomic.Int64
+	totalRequests  atomic.Int64
+	cancelledCh    chan time.Time
+}
+
+func newSlowGatewayUpstream(t *testing.T) *slowGatewayUpstream {
+	t.Helper()
+	u := &slowGatewayUpstream{
+		cancelledCh: make(chan time.Time, 8),
+	}
+	u.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		bodyBytes, _ := io.ReadAll(r.Body)
+		bodyText := string(bodyBytes)
+
+		u.activeRequests.Add(1)
+		u.totalRequests.Add(1)
+		defer func() {
+			u.activeRequests.Add(-1)
+		}()
+
+		if strings.HasSuffix(r.URL.Path, "/embeddings") {
+			if strings.Contains(bodyText, "healthy-embed") {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"object":"list","model":"embed-1","data":[{"object":"embedding","index":0,"embedding":[0.25,0.75]}],"usage":{"prompt_tokens":3,"total_tokens":3}}`)
+				return
+			}
+			<-r.Context().Done()
+			select {
+			case u.cancelledCh <- time.Now():
+			default:
+			}
+			return
+		}
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.WriteHeader(http.StatusOK)
+		flusher, _ := w.(http.Flusher)
+
+		if strings.Contains(bodyText, "healthy-check") {
+			_, _ = io.WriteString(w, "data: {\"id\":\"chatcmpl-ok\",\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":\"qwen-local\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"recovered-ok\"},\"finish_reason\":null}]}\n\n")
+			_, _ = io.WriteString(w, "data: {\"id\":\"chatcmpl-ok\",\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":\"qwen-local\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":2,\"total_tokens\":6}}\n\n")
+			_, _ = io.WriteString(w, "data: [DONE]\n\n")
+			if flusher != nil {
+				flusher.Flush()
+			}
+			return
+		}
+
+		_, _ = io.WriteString(w, "data: {\"id\":\"chatcmpl-slow\",\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":\"qwen-local\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"partial-1\"},\"finish_reason\":null}]}\n\n")
+		if flusher != nil {
+			flusher.Flush()
+		}
+		<-r.Context().Done()
+		select {
+		case u.cancelledCh <- time.Now():
+		default:
+		}
+	}))
+	t.Cleanup(u.server.Close)
+	return u
+}
+
+func waitUntilZero(t *testing.T, timeout time.Duration, check func() bool, label string) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if check() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", label)
+}
+
+func readFirstGatewaySSEChunk(t *testing.T, body io.Reader) string {
+	t.Helper()
+	reader := bufio.NewReader(body)
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read first gateway SSE line: %v", err)
+		}
+		if strings.HasPrefix(line, "data:") {
+			return strings.TrimSpace(line)
+		}
+	}
+}
+
+func TestUnifiedGatewayStreamingAbortPropagation(t *testing.T) {
+	cases := []struct {
+		name           string
+		path           string
+		slowBody       string
+		healthyBody    string
+		expectedMarker string
+	}{
+		{
+			name:           "openai_chat",
+			path:           "/v1/chat/completions",
+			slowBody:       `{"model":"qwen-local","stream":true,"messages":[{"role":"user","content":"slow-chat"}]}`,
+			healthyBody:    `{"model":"qwen-local","stream":true,"messages":[{"role":"user","content":"healthy-check"}]}`,
+			expectedMarker: "recovered-ok",
+		},
+		{
+			name:           "openai_responses",
+			path:           "/v1/responses",
+			slowBody:       `{"model":"qwen-local","stream":true,"input":"slow-responses"}`,
+			healthyBody:    `{"model":"qwen-local","stream":true,"input":"healthy-check"}`,
+			expectedMarker: "recovered-ok",
+		},
+		{
+			name:           "anthropic_messages",
+			path:           "/v1/messages",
+			slowBody:       `{"model":"qwen-local","stream":true,"max_tokens":64,"messages":[{"role":"user","content":"slow-anthropic"}]}`,
+			healthyBody:    `{"model":"qwen-local","stream":true,"max_tokens":64,"messages":[{"role":"user","content":"healthy-check"}]}`,
+			expectedMarker: "recovered-ok",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			up := newSlowGatewayUpstream(t)
+			cat := &fakeCatalog{
+				models: []ModelInfo{{
+					ID:             "qwen-local",
+					Name:           "Qwen Local",
+					Kind:           ModelKindLLM,
+					Capabilities:   []string{CapabilityChat},
+					PiModel:        "localmodels-lib/qwen-local",
+					State:          "loaded",
+					BaseURL:        up.server.URL,
+					ServedModel:    "qwen-local",
+					Installed:      true,
+					MaxConcurrency: 1,
+				}},
+			}
+			port := freeLoopbackPort(t)
+			svc, err := NewService(Options{
+				StateDirectory: t.TempDir(),
+				Catalog:        cat,
+				HTTPClient:     up.server.Client(),
+			})
+			if err != nil {
+				t.Fatalf("NewService: %v", err)
+			}
+			defer svc.Close(context.Background())
+
+			if _, err := svc.UpdateConfig(context.Background(), ConfigPatch{Port: &port}); err != nil {
+				t.Fatalf("UpdateConfig: %v", err)
+			}
+			if _, err := svc.Start(); err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			apiKey, _ := svc.SecretAPIKey()
+			baseURL := fmt.Sprintf("http://127.0.0.1:%d", port)
+			client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+
+			ctx, cancel := context.WithCancel(t.Context())
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+tc.path, strings.NewReader(tc.slowBody))
+			if err != nil {
+				t.Fatalf("new request: %v", err)
+			}
+			req.Header.Set("Authorization", "Bearer "+apiKey)
+			req.Header.Set("Content-Type", "application/json")
+
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatalf("POST %s: %v", tc.path, err)
+			}
+			defer func() { _ = resp.Body.Close() }()
+			if resp.StatusCode != http.StatusOK {
+				raw, _ := io.ReadAll(resp.Body)
+				t.Fatalf("status=%d body=%s", resp.StatusCode, string(raw))
+			}
+
+			_ = readFirstGatewaySSEChunk(t, resp.Body)
+			if got := up.activeRequests.Load(); got != 1 {
+				t.Fatalf("expected 1 active upstream request, got %d", got)
+			}
+
+			cancelAt := time.Now()
+			cancel()
+
+			var cancelledAt time.Time
+			select {
+			case cancelledAt = <-up.cancelledCh:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("%s: upstream r.Context().Done() did not fire after client cancel", tc.name)
+			}
+			latency := cancelledAt.Sub(cancelAt)
+			t.Logf("UnifiedGateway %s cancel -> upstream ctx.Done() latency: %v", tc.name, latency)
+			if latency >= 200*time.Millisecond {
+				t.Fatalf("%s: expected upstream cancel latency < 200ms, got %v", tc.name, latency)
+			}
+			if got := up.totalRequests.Load(); got != 1 {
+				t.Fatalf("%s: expected zero retries (1 upstream hit), got %d", tc.name, got)
+			}
+
+			waitUntilZero(t, 500*time.Millisecond, func() bool {
+				return up.activeRequests.Load() == 0 && svc.ActiveRequestCount() == 0 && cat.activeLeases.Load() == 0
+			}, "active requests and leases to drain to 0")
+
+			metrics := svc.Metrics()
+			foundCancelled := false
+			for _, rec := range metrics.Recent {
+				if rec.Status == 499 && rec.State == "cancelled" {
+					foundCancelled = true
+					break
+				}
+			}
+			if !foundCancelled {
+				t.Fatalf("%s: expected 499/cancelled metric record, got %+v", tc.name, metrics.Recent)
+			}
+
+			// Next healthy streaming request must succeed cleanly with MaxConcurrency==1.
+			okReq, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, baseURL+tc.path, strings.NewReader(tc.healthyBody))
+			okReq.Header.Set("Authorization", "Bearer "+apiKey)
+			okReq.Header.Set("Content-Type", "application/json")
+			okResp, err := client.Do(okReq)
+			if err != nil {
+				t.Fatalf("%s: subsequent healthy request: %v", tc.name, err)
+			}
+			defer func() { _ = okResp.Body.Close() }()
+			raw, err := io.ReadAll(okResp.Body)
+			if err != nil {
+				t.Fatalf("%s: read healthy response: %v", tc.name, err)
+			}
+			if okResp.StatusCode != http.StatusOK || !strings.Contains(string(raw), tc.expectedMarker) {
+				t.Fatalf("%s: unexpected healthy response status=%d body=%s", tc.name, okResp.StatusCode, string(raw))
+			}
+		})
+	}
+}
+
+func TestUnifiedGatewayEmbeddingsAndTTSAbortPropagation(t *testing.T) {
+	t.Run("embeddings", func(t *testing.T) {
+		up := newSlowGatewayUpstream(t)
+		cat := &fakeCatalog{
+			models: []ModelInfo{{
+				ID:             "embed-1",
+				Name:           "Embed Local",
+				Kind:           ModelKindEmbedding,
+				Capabilities:   []string{CapabilityEmbedding},
+				PiModel:        "localmodels-lib/embed-1",
+				State:          "loaded",
+				BaseURL:        up.server.URL,
+				ServedModel:    "embed-1",
+				Installed:      true,
+				MaxConcurrency: 1,
+			}},
+		}
+		port := freeLoopbackPort(t)
+		svc, err := NewService(Options{
+			StateDirectory: t.TempDir(),
+			Catalog:        cat,
+			HTTPClient:     up.server.Client(),
+		})
+		if err != nil {
+			t.Fatalf("NewService: %v", err)
+		}
+		defer svc.Close(context.Background())
+
+		if _, err := svc.UpdateConfig(context.Background(), ConfigPatch{Port: &port}); err != nil {
+			t.Fatalf("UpdateConfig: %v", err)
+		}
+		if _, err := svc.Start(); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		apiKey, _ := svc.SecretAPIKey()
+		baseURL := fmt.Sprintf("http://127.0.0.1:%d", port)
+		client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/v1/embeddings", strings.NewReader(`{"model":"embed-1","input":["slow-item-1","slow-item-2"]}`))
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+		req.Header.Set("Content-Type", "application/json")
+
+		errCh := make(chan error, 1)
+		go func() {
+			resp, doErr := client.Do(req)
+			if resp != nil && resp.Body != nil {
+				_ = resp.Body.Close()
+			}
+			errCh <- doErr
+		}()
+
+		waitUntilZero(t, time.Second, func() bool {
+			return up.activeRequests.Load() == 1
+		}, "upstream embeddings request to become active")
+
+		cancelAt := time.Now()
+		cancel()
+
+		var cancelledAt time.Time
+		select {
+		case cancelledAt = <-up.cancelledCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("upstream embeddings r.Context().Done() did not fire")
+		}
+		latency := cancelledAt.Sub(cancelAt)
+		t.Logf("UnifiedGateway /v1/embeddings cancel -> upstream ctx.Done() latency: %v", latency)
+		if latency >= 200*time.Millisecond {
+			t.Fatalf("expected embeddings cancel latency < 200ms, got %v", latency)
+		}
+		<-errCh
+
+		waitUntilZero(t, 500*time.Millisecond, func() bool {
+			return up.activeRequests.Load() == 0 && svc.ActiveRequestCount() == 0 && cat.activeLeases.Load() == 0
+		}, "embeddings active count and lease drain")
+
+		// Subsequent healthy embeddings request succeeds.
+		okReq, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, baseURL+"/v1/embeddings", strings.NewReader(`{"model":"embed-1","input":["healthy-embed"]}`))
+		okReq.Header.Set("Authorization", "Bearer "+apiKey)
+		okReq.Header.Set("Content-Type", "application/json")
+		okResp, err := client.Do(okReq)
+		if err != nil {
+			t.Fatalf("healthy embeddings: %v", err)
+		}
+		defer func() { _ = okResp.Body.Close() }()
+		if okResp.StatusCode != http.StatusOK {
+			raw, _ := io.ReadAll(okResp.Body)
+			t.Fatalf("healthy embeddings status=%d body=%s", okResp.StatusCode, string(raw))
+		}
+	})
+
+	t.Run("audio_speech_stream", func(t *testing.T) {
+		ttsCancelCh := make(chan time.Time, 4)
+		var activeTTS atomic.Int64
+		ttsProv := &fakeTTSProvider{
+			models: []ModelInfo{{
+				ID:             "kokoro-local",
+				Name:           "Kokoro Local",
+				Kind:           ModelKindAudioSpeech,
+				Capabilities:   []string{CapabilityAudioSpeech},
+				State:          "loaded",
+				Installed:      true,
+				Voices:         []string{"alloy"},
+				DefaultVoice:   "alloy",
+				MaxConcurrency: 1,
+			}},
+			streamFn: func(ctx context.Context, req TTSSynthesizeInput, onChunk func(TTSStreamChunkMeta, []byte) error) (uint64, error) {
+				activeTTS.Add(1)
+				defer activeTTS.Add(-1)
+				meta := TTSStreamChunkMeta{SampleRate: 24000, Model: req.ModelID, Voice: req.Voice}
+				if strings.Contains(req.Input, "healthy-tts") {
+					chunk := []byte("pcm-recovered-ok")
+					if err := onChunk(meta, chunk); err != nil {
+						return 0, err
+					}
+					return uint64(len(chunk)), nil
+				}
+				first := []byte("pcm-chunk-0123456789")
+				if err := onChunk(meta, first); err != nil {
+					return 0, err
+				}
+				<-ctx.Done()
+				select {
+				case ttsCancelCh <- time.Now():
+				default:
+				}
+				return uint64(len(first)), ctx.Err()
+			},
+		}
+
+		port := freeLoopbackPort(t)
+		svc, err := NewService(Options{
+			StateDirectory: t.TempDir(),
+			TTS:            ttsProv,
+		})
+		if err != nil {
+			t.Fatalf("NewService: %v", err)
+		}
+		defer svc.Close(context.Background())
+
+		if _, err := svc.UpdateConfig(context.Background(), ConfigPatch{Port: &port}); err != nil {
+			t.Fatalf("UpdateConfig: %v", err)
+		}
+		if _, err := svc.Start(); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		apiKey, _ := svc.SecretAPIKey()
+		baseURL := fmt.Sprintf("http://127.0.0.1:%d", port)
+		client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		bodyBytes, _ := json.Marshal(map[string]any{
+			"model":           "kokoro-local",
+			"input":           "slow-tts-stream",
+			"voice":           "alloy",
+			"response_format": "pcm",
+			"stream":          true,
+		})
+		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/v1/audio/speech", strings.NewReader(string(bodyBytes)))
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+		req.Header.Set("Content-Type", "application/json")
+
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("POST /v1/audio/speech: %v", err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		if resp.StatusCode != http.StatusOK {
+			raw, _ := io.ReadAll(resp.Body)
+			t.Fatalf("status=%d body=%s", resp.StatusCode, string(raw))
+		}
+
+		firstBuf := make([]byte, 8)
+		if _, err := io.ReadFull(resp.Body, firstBuf); err != nil {
+			t.Fatalf("read first PCM chunk: %v", err)
+		}
+
+		cancelAt := time.Now()
+		cancel()
+
+		var cancelledAt time.Time
+		select {
+		case cancelledAt = <-ttsCancelCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("TTS provider ctx.Done() did not fire after client cancel")
+		}
+		latency := cancelledAt.Sub(cancelAt)
+		t.Logf("UnifiedGateway /v1/audio/speech stream cancel -> TTS ctx.Done() latency: %v", latency)
+		if latency >= 200*time.Millisecond {
+			t.Fatalf("expected TTS cancel latency < 200ms, got %v", latency)
+		}
+
+		waitUntilZero(t, 500*time.Millisecond, func() bool {
+			return activeTTS.Load() == 0 && svc.ActiveRequestCount() == 0
+		}, "TTS active request drain")
+
+		// Subsequent healthy TTS stream succeeds.
+		okBody, _ := json.Marshal(map[string]any{
+			"model":           "kokoro-local",
+			"input":           "healthy-tts",
+			"voice":           "alloy",
+			"response_format": "pcm",
+			"stream":          true,
+		})
+		okReq, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, baseURL+"/v1/audio/speech", strings.NewReader(string(okBody)))
+		okReq.Header.Set("Authorization", "Bearer "+apiKey)
+		okReq.Header.Set("Content-Type", "application/json")
+		okResp, err := client.Do(okReq)
+		if err != nil {
+			t.Fatalf("healthy TTS: %v", err)
+		}
+		defer func() { _ = okResp.Body.Close() }()
+		raw, err := io.ReadAll(okResp.Body)
+		if err != nil {
+			t.Fatalf("read healthy TTS: %v", err)
+		}
+		if okResp.StatusCode != http.StatusOK || string(raw) != "pcm-recovered-ok" {
+			t.Fatalf("unexpected healthy TTS response status=%d body=%q", okResp.StatusCode, string(raw))
+		}
+	})
+}
+
+type blockingSSEReader struct {
+	closedCh   chan struct{}
+	closeOnce  sync.Once
+	closeCount atomic.Int32
+}
+
+func (b *blockingSSEReader) Read(_ []byte) (int, error) {
+	<-b.closedCh
+	return 0, io.EOF
+}
+
+func (b *blockingSSEReader) Close() error {
+	b.closeOnce.Do(func() {
+		b.closeCount.Add(1)
+		close(b.closedCh)
+	})
+	return nil
+}
+
+func TestCancelClosingReadCloserUnblocksBlockedSSERead(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	rawBody := &blockingSSEReader{closedCh: make(chan struct{})}
+	body := newCancelClosingReadCloser(ctx, rawBody)
+	defer func() { _ = body.Close() }()
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- readOpenAISSE(ctx, body, func([]byte) error { return nil })
+	}()
+
+	cancelAt := time.Now()
+	cancel()
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("readOpenAISSE err=%v, want context.Canceled (not premature EOF)", err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("readOpenAISSE did not unblock when ctx was cancelled")
+	}
+	latency := time.Since(cancelAt)
+	t.Logf("newCancelClosingReadCloser + readOpenAISSE unblock latency: %v", latency)
+	if latency >= 100*time.Millisecond {
+		t.Fatalf("expected unblock latency < 100ms, got %v", latency)
+	}
+	if got := rawBody.closeCount.Load(); got != 1 {
+		t.Fatalf("expected rawBody.Close() called once, got %d", got)
+	}
+}

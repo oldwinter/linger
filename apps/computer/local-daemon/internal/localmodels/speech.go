@@ -1526,7 +1526,7 @@ func (s *SpeechLibrary) transcribeOnSidecar(ctx context.Context, audioBytes []by
 		return SpeechTranscribeResult{}, err
 	}
 	result, err := s.postTranscription(ctx, baseURL, keyFile, audioBytes, req)
-	if err != nil && isRetryableSidecarDialError(err) {
+	if err != nil && ctx.Err() == nil && isRetryableSidecarDialError(err) {
 		// Sidecar may have exited after idle stop; restart once and retry.
 		baseURL, keyFile, startErr := s.ensureSidecar(ctx, true)
 		if startErr != nil {
@@ -2803,6 +2803,9 @@ func decodeSpeechFallbackDetail(raw json.RawMessage) string {
 }
 
 func isRetryableSidecarDialError(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
 	var netErr net.Error
 	if errors.As(err, &netErr) {
 		return true

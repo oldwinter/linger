@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import base64
+import errno
 import hmac
+import inspect
 import io
 import json
 import os
+import select
+import socket
 import stat
 import struct
 import sys
@@ -24,6 +28,71 @@ MAX_TTS_TEXT_CHARS = 4096
 MAX_TTS_INSTRUCT_CHARS = 1000
 MAX_JSON_BODY_BYTES = 48 * 1024 * 1024  # covers up to 32 MiB base64 WAV JSON payloads
 MAX_TOKEN_FILE_BYTES = 4096
+
+
+class ClientDisconnectedError(Exception):
+    """Raised when an HTTP audio client closes its connection mid-synthesis."""
+
+
+def is_client_socket_disconnected(sock: Any) -> bool:
+    """Return True if the HTTP peer closed or reset the client TCP socket."""
+    if sock is None:
+        return False
+    try:
+        if hasattr(sock, "fileno") and sock.fileno() < 0:
+            return True
+    except OSError:
+        return True
+    if hasattr(socket, "MSG_PEEK") and hasattr(socket, "MSG_DONTWAIT"):
+        try:
+            data = sock.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT)
+            return data == b""
+        except (BlockingIOError, InterruptedError):
+            return False
+        except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
+            return True
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
+                return False
+            return True
+    try:
+        rlist, _, xlist = select.select([sock], [], [sock], 0.0)
+    except (ValueError, OSError):
+        return True
+    if not rlist and not xlist:
+        return False
+    prev_timeout = None
+    try:
+        prev_timeout = sock.gettimeout()
+        sock.settimeout(0.0)
+        data = sock.recv(1, socket.MSG_PEEK)
+        return data == b""
+    except (BlockingIOError, TimeoutError, InterruptedError):
+        return False
+    except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
+        return True
+    except OSError as exc:
+        if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
+            return False
+        return True
+    finally:
+        try:
+            sock.settimeout(prev_timeout)
+        except OSError:
+            pass
+
+
+def _accepts_kwarg(fn: Callable[..., Any], name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    if name in sig.parameters:
+        return True
+    return any(
+        param.kind == inspect.Parameter.VAR_KEYWORD
+        for param in sig.parameters.values()
+    )
 
 
 def enforce_offline_env() -> None:
@@ -381,15 +450,33 @@ class _AudioRequestHandler(BaseHTTPRequestHandler):
         expected = self.server.bearer_token  # type: ignore[attr-defined]
         return bool(provided) and hmac.compare_digest(provided, expected)
 
+    def _make_cancel_check(self) -> Callable[[], bool]:
+        disconnected = False
+
+        def _check() -> bool:
+            nonlocal disconnected
+            if disconnected:
+                return True
+            if is_client_socket_disconnected(self.connection):
+                disconnected = True
+                return True
+            return False
+
+        return _check
+
     def _send_json(self, status: int, payload: Dict[str, Any]) -> None:
         data = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Connection", "close")
-        self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
+            return
 
     def _read_bounded_body(self, limit: int) -> bytes:
         raw_len = self.headers.get("Content-Length")
@@ -425,6 +512,9 @@ class _AudioRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(200, srv.backend.list_voices(model))
                 return
             self._send_json(404, {"error": "not found", "code": "NOT_FOUND"})
+        except (ClientDisconnectedError, BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
+            return
         except ValueError as exc:
             self._send_json(400, {"error": str(exc), "code": "INVALID_REQUEST"})
         except Exception as exc:
@@ -507,28 +597,38 @@ class _AudioRequestHandler(BaseHTTPRequestHandler):
                 text, voice, speed, instruct, stream = validate_tts_request(payload)
                 model = str(payload.get("model") or qs.get("model") or "").strip()
                 language = str(payload.get("language") or "auto").strip()
+                cancel_check = self._make_cancel_check()
 
                 if stream:
+                    stream_kwargs: Dict[str, Any] = {
+                        "text": text,
+                        "model": model,
+                        "voice": voice,
+                        "speed": speed,
+                        "instruct": instruct,
+                        "language": language,
+                    }
+                    if _accepts_kwarg(srv.backend.synthesize_stream, "cancel_check"):
+                        stream_kwargs["cancel_check"] = cancel_check
                     self._handle_tts_stream(
-                        srv.backend.synthesize_stream(
-                            text=text,
-                            model=model,
-                            voice=voice,
-                            speed=speed,
-                            instruct=instruct,
-                            language=language,
-                        )
+                        srv.backend.synthesize_stream(**stream_kwargs),
+                        cancel_check=cancel_check,
                     )
                     return
 
-                synth = srv.backend.synthesize_wav(
-                    text=text,
-                    model=model,
-                    voice=voice,
-                    speed=speed,
-                    instruct=instruct,
-                    language=language,
-                )
+                wav_kwargs: Dict[str, Any] = {
+                    "text": text,
+                    "model": model,
+                    "voice": voice,
+                    "speed": speed,
+                    "instruct": instruct,
+                    "language": language,
+                }
+                if _accepts_kwarg(srv.backend.synthesize_wav, "cancel_check"):
+                    wav_kwargs["cancel_check"] = cancel_check
+                synth = srv.backend.synthesize_wav(**wav_kwargs)
+                if cancel_check():
+                    raise ClientDisconnectedError("client disconnected before TTS WAV write")
                 wav_bytes: bytes = synth["wav_bytes"]
                 self.send_response(200)
                 self.send_header("Content-Type", "audio/wav")
@@ -550,6 +650,9 @@ class _AudioRequestHandler(BaseHTTPRequestHandler):
                 return
 
             self._send_json(404, {"error": "not found", "code": "NOT_FOUND"})
+        except (ClientDisconnectedError, BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
+            return
         except ValueError as exc:
             self._send_json(400, {"error": str(exc), "code": "INVALID_REQUEST"})
         except FileNotFoundError as exc:
@@ -561,10 +664,18 @@ class _AudioRequestHandler(BaseHTTPRequestHandler):
         finally:
             srv.end_request()
 
-    def _handle_tts_stream(self, stream_iter: Iterable[Tuple[Dict[str, Any], bytes]]) -> None:
+    def _handle_tts_stream(
+        self,
+        stream_iter: Iterable[Tuple[Dict[str, Any], bytes]],
+        *,
+        cancel_check: Optional[Callable[[], bool]] = None,
+    ) -> None:
         headers_sent = False
         try:
             for meta, pcm_chunk in stream_iter:
+                if cancel_check is not None and cancel_check():
+                    self.close_connection = True
+                    return
                 if not headers_sent:
                     self.send_response(200)
                     self.send_header("Content-Type", "audio/pcm")
@@ -591,7 +702,7 @@ class _AudioRequestHandler(BaseHTTPRequestHandler):
                 self.wfile.flush()
             else:
                 self._send_json(500, {"error": "TTS synthesis produced empty audio", "code": "EMPTY_AUDIO"})
-        except (BrokenPipeError, ConnectionResetError):
+        except (ClientDisconnectedError, BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             self.close_connection = True
             return
         except Exception:

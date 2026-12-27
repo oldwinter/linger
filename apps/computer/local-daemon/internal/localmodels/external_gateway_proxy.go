@@ -365,7 +365,7 @@ func StartExternalGatewayProxy(opts ExternalGatewayProxyOptions) (*ExternalGatew
 	p.upstreamPort.Store(int32(port))
 
 	rt := &dynamicExternalGatewayTransport{
-		base:    networkactivity.DeviceTransport(baseTransport, "gateway", "unknown", true),
+		base:    networkactivity.DeviceTransport(cancelClosingRoundTripper{base: baseTransport}, "gateway", "unknown", true),
 		airlock: opts.Airlock,
 	}
 
@@ -421,7 +421,10 @@ func StartExternalGatewayProxy(opts ExternalGatewayProxyOptions) (*ExternalGatew
 			}
 			return nil
 		},
-		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) {
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			if errors.Is(err, context.Canceled) || r.Context().Err() != nil {
+				return
+			}
 			// Secret-free, port-free fail-fast error so Magpie's real port and
 			// raw upstream transport errors never leak to sandboxed clients.
 			writeExternalGatewayJSONError(
