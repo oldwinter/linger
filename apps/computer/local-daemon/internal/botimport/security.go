@@ -28,6 +28,9 @@ var (
 	// ErrSymlinkEscapeBlocked reports that a symlink resolved outside the
 	// discovered Bot root directory.
 	ErrSymlinkEscapeBlocked = errors.New("symlink resolves outside bot root")
+	// ErrHardlinkBlocked reports that a regular file has multiple hard links
+	// (nlink > 1) and could alias a file outside the bot root or a sensitive path.
+	ErrHardlinkBlocked = errors.New("hard-linked file is blocked from import")
 	// ErrFileTooLarge reports that a file exceeded MaxImportedFileBytes.
 	ErrFileTooLarge = errors.New("file exceeds maximum import size")
 	// ErrBinaryFile reports that a file contains binary NUL bytes.
@@ -236,7 +239,7 @@ var secretDetectors = []secretDetector{
 	},
 	{
 		kind:    "stripe_key",
-		pattern: regexp.MustCompile(`\b(?:sk_live_|rk_live_|whsec_)[A-Za-z0-9_]{12,}`),
+		pattern: regexp.MustCompile(`\b(?:(?:sk_live_|rk_live_)[A-Za-z0-9_]{12,}|whsec_(?:[A-Za-z0-9_+/-]{12,}=*|[A-Za-z0-9_+/-]{10,11}={1,2}))`),
 	},
 	{
 		kind:    "github_token",
@@ -276,7 +279,7 @@ var secretDetectors = []secretDetector{
 	},
 	{
 		kind:    "inline_secret_assignment",
-		pattern: regexp.MustCompile(`(?i)["']?(?:(?:[A-Za-z0-9_-]*?[_-])?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|bot[_-]?token|session[_-]?token|client[_-]?secret|app[_-]?secret|webhook[_-]?secret|signing[_-]?secret|private[_-]?key|secret[_-]?key|secret[_-]?access[_-]?key|password|passwd)|pgpassword)["']?\s*[:=]\s*(?:"[^"\r\n]{8,}"|'[^'\r\n]{8,}'|` + "`[^`\\r\\n]{8,}`" + `|[^\s"'\x60,;]{8,})`),
+		pattern: regexp.MustCompile(`(?i)["']?(?:(?:[A-Za-z0-9_-]*?[_-])?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|bot[_-]?token|session[_-]?token|client[_-]?secret|app[_-]?secret|webhook[_-]?secret|signing[_-]?secret|private[_-]?key|secret[_-]?key|secret[_-]?access[_-]?key|password|passwd)|pgpassword)["']?\s*[:=]\s*(?:"[^"\r\n]{8,}"|'[^'\r\n]{8,}'|` + "`[^`\\r\\n]{8,}`" + `|` + bracketedSecretValuePattern + `|[^\s"'\x60,;]{8,})`),
 	},
 }
 
@@ -295,7 +298,7 @@ type RedactionResult struct {
 func RedactSecrets(input string) RedactionResult {
 	current := input
 	total := 0
-	kindSet := map[string]bool{}
+	var kindSet map[string]bool
 	maxPasses := len(combinedSecretDetectors) + 1
 	for range maxPasses {
 		passMatches := 0
@@ -306,12 +309,18 @@ func RedactSecrets(input string) RedactionResult {
 			}
 			passMatches += count
 			total += count
+			if kindSet == nil {
+				kindSet = make(map[string]bool, 4)
+			}
 			kindSet[detector.kind] = true
 			current = next
 		}
 		if passMatches == 0 {
 			break
 		}
+	}
+	if total == 0 {
+		return RedactionResult{Text: current, Kinds: []string{}}
 	}
 	kinds := make([]string, 0, len(kindSet))
 	for kind := range kindSet {
