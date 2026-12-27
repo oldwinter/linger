@@ -2190,3 +2190,540 @@ func TestOMLXStallDetectorPrefillProgressHarmonization(t *testing.T) {
 		}
 	})
 }
+
+func TestOMLXStallDetectorBoundedFlappingPrefillDoesNotPreventStall(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 27, 9, 0, 0, 0, time.UTC)
+
+	t.Run("flapping_generated_and_prefill_cycle_stalls_promptly_and_never_recovers", func(t *testing.T) {
+		t.Parallel()
+		detector := NewOMLXStallDetector(30 * time.Second)
+		cycle := []OMLXActivitySnapshot{
+			{
+				ActiveRequests:       1,
+				GeneratingRequests:   1,
+				TotalGeneratedTokens: 500,
+			},
+			{
+				ActiveRequests:       1,
+				PrefillingRequests:   1,
+				TotalGeneratedTokens: 0,
+				PrefillEntries: []OMLXPrefillEntry{{
+					RequestID: "p",
+					Processed: 1000,
+					Total:     8192,
+				}},
+			},
+			{
+				ActiveRequests:       2,
+				PrefillingRequests:   1,
+				GeneratingRequests:   1,
+				TotalGeneratedTokens: 100,
+				PrefillEntries: []OMLXPrefillEntry{{
+					RequestID: "p",
+					Processed: 1000,
+					Total:     8192,
+				}},
+			},
+			{
+				ActiveRequests:       1,
+				PrefillingRequests:   1,
+				TotalGeneratedTokens: 0,
+				PrefillEntries: []OMLXPrefillEntry{{
+					RequestID: "p",
+					Processed: 2000,
+					Total:     8192,
+				}},
+			},
+		}
+
+		firstStall := time.Duration(-1)
+		for step := 0; step <= 400; step++ {
+			elapsed := time.Duration(step*10) * time.Second
+			stalled, _ := detector.Observe(cycle[step%len(cycle)], now.Add(elapsed))
+
+			switch step {
+			case 3:
+				if detector.postRolloverMonotoneIncreases != 0 {
+					t.Fatalf("step 3 (+30s): postRolloverMonotoneIncreases = %d, want 0 after token drop", detector.postRolloverMonotoneIncreases)
+				}
+				if detector.rolloverArmed {
+					t.Fatal("step 3 (+30s): rolloverArmed = true, want false")
+				}
+				if detector.lastGeneratedTokens != 0 {
+					t.Fatalf("step 3 (+30s): lastGeneratedTokens = %d, want 0", detector.lastGeneratedTokens)
+				}
+				if got := detector.lastPrefillProcessed["p"].maxProcessed; got != 2000 {
+					t.Fatalf("step 3 (+30s): tracked prefill peak = %d, want 2000", got)
+				}
+			case 4:
+				if detector.rolloverArmed {
+					t.Fatal("step 4 (+40s): rolloverArmed = true, want false (streak must not carry across drop)")
+				}
+				if detector.postRolloverMonotoneIncreases != 1 {
+					t.Fatalf("step 4 (+40s): postRolloverMonotoneIncreases = %d, want 1", detector.postRolloverMonotoneIncreases)
+				}
+				if got := detector.lastPrefillProcessed["p"].maxProcessed; got != 2000 {
+					t.Fatalf("step 4 (+40s): absent prefill peak forgotten, got %d, want 2000", got)
+				}
+			}
+
+			if stalled && firstStall < 0 {
+				firstStall = elapsed
+			}
+			if firstStall >= 0 && !stalled {
+				t.Fatalf("step %d (+%v): flapping cycle cleared stall after stalling at %v", step, elapsed, firstStall)
+			}
+		}
+		if firstStall != 70*time.Second {
+			t.Fatalf("flapping generated/prefill cycle first stalled at %v, want 70s", firstStall)
+		}
+	})
+
+	t.Run("bounded_bounce_400_100_200_400_in_prefill_and_disarmed_generated_stalls", func(t *testing.T) {
+		t.Parallel()
+		// Prefill bouncing 400 -> 100 -> 200 -> 400 without exceeding peak 400 stalls at 30s.
+		prefillDet := NewOMLXStallDetector(30 * time.Second)
+		prefillSeq := []int64{400, 100, 200, 400, 100, 200, 400}
+		prefillFirstStall := time.Duration(-1)
+		for i, proc := range prefillSeq {
+			elapsed := time.Duration(i*10) * time.Second
+			stalled, _ := prefillDet.Observe(OMLXActivitySnapshot{
+				ActiveRequests:     1,
+				PrefillingRequests: 1,
+				PrefillEntries: []OMLXPrefillEntry{{
+					RequestID: "req-bounce",
+					Processed: proc,
+					Total:     4096,
+				}},
+			}, now.Add(elapsed))
+			if stalled && prefillFirstStall < 0 {
+				prefillFirstStall = elapsed
+			}
+			if prefillFirstStall >= 0 && !stalled {
+				t.Fatalf("prefill bounce step %d (+%v, proc=%d) cleared stall after %v", i, elapsed, proc, prefillFirstStall)
+			}
+		}
+		if prefillFirstStall != 30*time.Second {
+			t.Fatalf("prefill bounce first stalled at %v, want 30s", prefillFirstStall)
+		}
+
+		// Once rollover is disarmed at peak 400 (400 -> 100 -> 400), subsequent
+		// 100 -> 200 -> 400 bounces never exceed peak 400 and stall cleanly.
+		genDet := NewOMLXStallDetector(30 * time.Second)
+		genSeq := []uint64{400, 100, 400, 100, 200, 400, 100, 200, 400}
+		genFirstStall := time.Duration(-1)
+		for i, tokens := range genSeq {
+			elapsed := time.Duration(i*10) * time.Second
+			stalled, _ := genDet.Observe(OMLXActivitySnapshot{
+				ActiveRequests:       1,
+				GeneratingRequests:   1,
+				TotalGeneratedTokens: tokens,
+			}, now.Add(elapsed))
+			if stalled && genFirstStall < 0 {
+				genFirstStall = elapsed
+			}
+			if genFirstStall >= 0 && !stalled {
+				t.Fatalf("generated bounce step %d (+%v, tokens=%d) cleared stall after %v", i, elapsed, tokens, genFirstStall)
+			}
+		}
+		if genFirstStall != 50*time.Second {
+			t.Fatalf("disarmed generated bounce first stalled at %v, want 50s", genFirstStall)
+		}
+	})
+}
+
+func TestOMLXStallDetectorConsecutiveSiblingFinishesDuringPrefillThenGenerates(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 27, 9, 15, 0, 0, time.UTC)
+
+	for _, timeout := range []time.Duration{30 * time.Second, defaultOMLXStallTimeout} {
+		t.Run(fmt.Sprintf("timeout_%s", timeout), func(t *testing.T) {
+			t.Parallel()
+			detector := NewOMLXStallDetector(timeout)
+			steps := []struct {
+				offset time.Duration
+				act    OMLXActivitySnapshot
+			}{
+				// t=0: Siblings A and B generating (1000 total tokens), C prefilling at 1000.
+				{0 * time.Second, OMLXActivitySnapshot{
+					ActiveRequests:       3,
+					PrefillingRequests:   1,
+					GeneratingRequests:   2,
+					TotalGeneratedTokens: 1000,
+					PrefillEntries:       []OMLXPrefillEntry{{RequestID: "req-c", Processed: 1000, Total: 16384}},
+				}},
+				// t=10: Sibling A finishes (1000 -> 100), consuming the single rollover arm.
+				{10 * time.Second, OMLXActivitySnapshot{
+					ActiveRequests:       2,
+					PrefillingRequests:   1,
+					GeneratingRequests:   1,
+					TotalGeneratedTokens: 100,
+					PrefillEntries:       []OMLXPrefillEntry{{RequestID: "req-c", Processed: 1000, Total: 16384}},
+				}},
+				// t=20: Sibling B generates (100 -> 110), streak=1 while rollover remains disarmed.
+				{20 * time.Second, OMLXActivitySnapshot{
+					ActiveRequests:       2,
+					PrefillingRequests:   1,
+					GeneratingRequests:   1,
+					TotalGeneratedTokens: 110,
+					PrefillEntries:       []OMLXPrefillEntry{{RequestID: "req-c", Processed: 1000, Total: 16384}},
+				}},
+				// t=30: Sibling B finishes (110 -> 0) while C makes confirmed prefill progress.
+				{30 * time.Second, OMLXActivitySnapshot{
+					ActiveRequests:       1,
+					PrefillingRequests:   1,
+					GeneratingRequests:   0,
+					TotalGeneratedTokens: 0,
+					PrefillEntries:       []OMLXPrefillEntry{{RequestID: "req-c", Processed: 2000, Total: 16384}},
+				}},
+				// t=40: C continues prefilling.
+				{40 * time.Second, OMLXActivitySnapshot{
+					ActiveRequests:       1,
+					PrefillingRequests:   1,
+					GeneratingRequests:   0,
+					TotalGeneratedTokens: 0,
+					PrefillEntries:       []OMLXPrefillEntry{{RequestID: "req-c", Processed: 4000, Total: 16384}},
+				}},
+			}
+
+			for i, step := range steps {
+				stalled, dur := detector.Observe(step.act, now.Add(step.offset))
+				if stalled || dur != 0 {
+					t.Fatalf("setup step %d (+%v) = (%v, %v), want (false, 0)", i, step.offset, stalled, dur)
+				}
+				if i == 3 {
+					if detector.lastGeneratedTokens != 0 {
+						t.Fatalf("after sibling B exit during C prefill: lastGeneratedTokens = %d, want 0", detector.lastGeneratedTokens)
+					}
+					if detector.rolloverArmed {
+						t.Fatal("after sibling B exit during C prefill: rolloverArmed = true, want false")
+					}
+					if detector.postRolloverMonotoneIncreases != 0 {
+						t.Fatalf("after sibling B exit during C prefill: postRolloverMonotoneIncreases = %d, want 0", detector.postRolloverMonotoneIncreases)
+					}
+				}
+			}
+
+			// t=50..170: C transitions from prefill into live generation (1 -> 11 -> 21 -> ... -> 121).
+			for i := range 13 {
+				offset := time.Duration(50+i*10) * time.Second
+				tokens := uint64(1 + i*10)
+				stalled, dur := detector.Observe(OMLXActivitySnapshot{
+					ActiveRequests:       1,
+					GeneratingRequests:   1,
+					TotalGeneratedTokens: tokens,
+				}, now.Add(offset))
+				if stalled || dur != 0 {
+					t.Fatalf("C generation step %d (+%v, tokens=%d) false-stalled: (%v, %v)", i, offset, tokens, stalled, dur)
+				}
+			}
+		})
+	}
+
+	t.Run("rebase_does_not_rearm_rollover_for_subsequent_non_advancing_drop", func(t *testing.T) {
+		t.Parallel()
+		detector := NewOMLXStallDetector(30 * time.Second)
+		setup := []OMLXActivitySnapshot{
+			{
+				ActiveRequests: 3, PrefillingRequests: 1, GeneratingRequests: 2, TotalGeneratedTokens: 1000,
+				PrefillEntries: []OMLXPrefillEntry{{RequestID: "req-c", Processed: 1000, Total: 16384}},
+			},
+			{
+				ActiveRequests: 2, PrefillingRequests: 1, GeneratingRequests: 1, TotalGeneratedTokens: 100,
+				PrefillEntries: []OMLXPrefillEntry{{RequestID: "req-c", Processed: 1000, Total: 16384}},
+			},
+			{
+				ActiveRequests: 2, PrefillingRequests: 1, GeneratingRequests: 1, TotalGeneratedTokens: 110,
+				PrefillEntries: []OMLXPrefillEntry{{RequestID: "req-c", Processed: 1000, Total: 16384}},
+			},
+			{
+				ActiveRequests: 1, PrefillingRequests: 1, GeneratingRequests: 0, TotalGeneratedTokens: 0,
+				PrefillEntries: []OMLXPrefillEntry{{RequestID: "req-c", Processed: 2000, Total: 16384}},
+			},
+			// t=40: C emits a single increase (0 -> 50); rollover must still be disarmed.
+			{
+				ActiveRequests: 1, GeneratingRequests: 1, TotalGeneratedTokens: 50,
+			},
+		}
+		for i, snap := range setup {
+			stalled, dur := detector.Observe(snap, now.Add(time.Duration(i*10)*time.Second))
+			if stalled || dur != 0 {
+				t.Fatalf("setup step %d = (%v, %v), want (false, 0)", i, stalled, dur)
+			}
+		}
+		if detector.rolloverArmed {
+			t.Fatal("after single token increase following prefill rebase: rolloverArmed = true, want false")
+		}
+
+		// Subsequent non-advancing drop/oscillation 10 -> 50 -> 10 -> 50 must be rejected and stall at +70s.
+		osc := []uint64{10, 50, 10, 50}
+		for i, tokens := range osc {
+			offset := time.Duration(50+i*10) * time.Second
+			stalled, dur := detector.Observe(OMLXActivitySnapshot{
+				ActiveRequests:       1,
+				GeneratingRequests:   1,
+				TotalGeneratedTokens: tokens,
+			}, now.Add(offset))
+			wantElapsed := time.Duration((i+1)*10) * time.Second
+			wantStalled := wantElapsed >= 30*time.Second
+			if stalled != wantStalled || dur != wantElapsed {
+				t.Fatalf("osc step %d (+%v, tokens=%d) = (%v, %v), want (%v, %v)", i, offset, tokens, stalled, dur, wantStalled, wantElapsed)
+			}
+		}
+	})
+
+	t.Run("delayed_prefill_advance_after_rejected_sibling_drop_recovers_cleanly", func(t *testing.T) {
+		t.Parallel()
+		detector := NewOMLXStallDetector(30 * time.Second)
+		// t=0..20: A finishes (1000->100), B generates (100->110).
+		for i, tok := range []uint64{1000, 100, 110} {
+			if stalled, dur := detector.Observe(OMLXActivitySnapshot{
+				ActiveRequests: 2, PrefillingRequests: 1, GeneratingRequests: 1, TotalGeneratedTokens: tok,
+				PrefillEntries: []OMLXPrefillEntry{{RequestID: "req-c", Processed: 1000, Total: 16384}},
+			}, now.Add(time.Duration(i*10)*time.Second)); stalled || dur != 0 {
+				t.Fatalf("step %d = (%v, %v), want (false, 0)", i, stalled, dur)
+			}
+		}
+		// t=30: B finishes (110 -> 0) before C's prefill reports a new chunk -> rejected drop (+10s).
+		if stalled, dur := detector.Observe(OMLXActivitySnapshot{
+			ActiveRequests: 1, PrefillingRequests: 1, TotalGeneratedTokens: 0,
+			PrefillEntries: []OMLXPrefillEntry{{RequestID: "req-c", Processed: 1000, Total: 16384}},
+		}, now.Add(30*time.Second)); stalled || dur != 10*time.Second {
+			t.Fatalf("t=30 rejected drop = (%v, %v), want (false, 10s)", stalled, dur)
+		}
+		// t=40: C reports prefill progress (1000 -> 2000) -> rebases lastGeneratedTokens to 0.
+		if stalled, dur := detector.Observe(OMLXActivitySnapshot{
+			ActiveRequests: 1, PrefillingRequests: 1, TotalGeneratedTokens: 0,
+			PrefillEntries: []OMLXPrefillEntry{{RequestID: "req-c", Processed: 2000, Total: 16384}},
+		}, now.Add(40*time.Second)); stalled || dur != 0 {
+			t.Fatalf("t=40 delayed prefill advance = (%v, %v), want (false, 0)", stalled, dur)
+		}
+		// t=50..110: C enters generation and emits tokens cleanly.
+		for i := range 7 {
+			offset := time.Duration(50+i*10) * time.Second
+			if stalled, dur := detector.Observe(OMLXActivitySnapshot{
+				ActiveRequests: 1, GeneratingRequests: 1, TotalGeneratedTokens: uint64(1 + i*10),
+			}, now.Add(offset)); stalled || dur != 0 {
+				t.Fatalf("t=%v C generation = (%v, %v), want (false, 0)", offset, stalled, dur)
+			}
+		}
+	})
+}
+
+func TestOMLXStallDetectorPrefillChurnBeyond256StillTracksActiveRequest(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 27, 9, 30, 0, 0, time.UTC)
+
+	t.Run("257th_active_prefill_evicts_oldest_absent_and_stays_healthy_end_to_end", func(t *testing.T) {
+		t.Parallel()
+		var (
+			mu         sync.Mutex
+			activeReq  = 2
+			genTokens  uint64
+			prefillReq string
+			prefillPos int64
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/health":
+				_, _ = w.Write([]byte(`{"status":"ok"}`))
+			case "/admin/api/activity":
+				mu.Lock()
+				act := activeReq
+				tok := genTokens
+				pid := prefillReq
+				pos := prefillPos
+				mu.Unlock()
+				model := map[string]any{
+					"id":              "Qwen3.5-9B-MLX-4bit",
+					"active_requests": act,
+					"prefilling": []map[string]any{{
+						"request_id": pid,
+						"processed":  pos,
+						"total":      8192,
+						"phase":      "prefill",
+					}},
+				}
+				if tok > 0 {
+					model["generating"] = []map[string]any{{
+						"generated_tokens": tok,
+					}}
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"active_models": map[string]any{
+						"models":                []map[string]any{model},
+						"total_active_requests": act,
+					},
+				})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		curNow := now
+		client, err := NewOMLXTelemetryClient(OMLXTelemetryOptions{
+			BaseURL:      srv.URL,
+			StallTimeout: 30 * time.Second,
+			Now:          func() time.Time { return curNow },
+		})
+		if err != nil {
+			t.Fatalf("NewOMLXTelemetryClient: %v", err)
+		}
+
+		// 256 distinct prefill request IDs (p0..p255) enter and leave over time without
+		// a full server idle gap while concurrent generation advances.
+		for i := range maxOMLXTrackedPrefillEntries {
+			mu.Lock()
+			activeReq = 2
+			genTokens = uint64((i + 1) * 10)
+			prefillReq = fmt.Sprintf("p%d", i)
+			prefillPos = 512
+			mu.Unlock()
+			curNow = curNow.Add(5 * time.Second)
+			a := client.AssessHealth(context.Background())
+			if !a.Healthy || a.Stalled {
+				t.Fatalf("churn step %d (p%d) unexpected stall: %+v", i, i, a)
+			}
+		}
+
+		client.detector.mu.Lock()
+		mapLenBefore := len(client.detector.lastPrefillProcessed)
+		client.detector.mu.Unlock()
+		if mapLenBefore != maxOMLXTrackedPrefillEntries {
+			t.Fatalf("tracked prefill map len after 256 churn IDs = %d, want %d", mapLenBefore, maxOMLXTrackedPrefillEntries)
+		}
+
+		// Now the 257th active prefill request (p256) arrives alone (gen=0) and
+		// legitimately advances every 5s (0 -> 256 -> ... -> 1792) past the 30s timeout.
+		for step := 0; step <= 7; step++ {
+			mu.Lock()
+			activeReq = 1
+			genTokens = 0
+			prefillReq = "p256"
+			prefillPos = int64(step * 256)
+			mu.Unlock()
+			curNow = curNow.Add(5 * time.Second)
+			a := client.AssessHealth(context.Background())
+			if !a.Healthy || a.Stalled || a.Reason != OMLXHealthReasonOK {
+				t.Fatalf("p256 step %d (processed=%d) falsely killed: %+v", step, step*256, a)
+			}
+			client.detector.mu.Lock()
+			_, tracked := client.detector.lastPrefillProcessed["p256"]
+			_, oldestEvicted := client.detector.lastPrefillProcessed["p0"]
+			mapLen := len(client.detector.lastPrefillProcessed)
+			client.detector.mu.Unlock()
+			if !tracked {
+				t.Fatalf("p256 step %d: p256 not tracked in lastPrefillProcessed", step)
+			}
+			if oldestEvicted {
+				t.Fatalf("p256 step %d: oldest absent ID p0 should have been evicted", step)
+			}
+			if mapLen > maxOMLXTrackedPrefillEntries {
+				t.Fatalf("p256 step %d: map len %d exceeded cap %d", step, mapLen, maxOMLXTrackedPrefillEntries)
+			}
+		}
+	})
+
+	t.Run("long_running_active_prefill_protected_from_eviction_during_churn", func(t *testing.T) {
+		t.Parallel()
+		detector := NewOMLXStallDetector(30 * time.Second)
+		for i := range maxOMLXTrackedPrefillEntries + 64 {
+			stalled, dur := detector.Observe(OMLXActivitySnapshot{
+				ActiveRequests:       3,
+				PrefillingRequests:   2,
+				GeneratingRequests:   1,
+				TotalGeneratedTokens: uint64(i + 1),
+				PrefillEntries: []OMLXPrefillEntry{
+					{RequestID: "p-long", Processed: 1024, Total: 32768},
+					{RequestID: fmt.Sprintf("p-churn-%d", i), Processed: 256, Total: 4096},
+				},
+			}, now.Add(time.Duration(i*5)*time.Second))
+			if stalled || dur != 0 {
+				t.Fatalf("churn poll %d = (%v, %v), want (false, 0)", i, stalled, dur)
+			}
+		}
+		if _, ok := detector.lastPrefillProcessed["p-long"]; !ok {
+			t.Fatal("continuously active p-long was evicted during sibling churn")
+		}
+		if len(detector.lastPrefillProcessed) > maxOMLXTrackedPrefillEntries {
+			t.Fatalf("map len %d exceeded cap %d", len(detector.lastPrefillProcessed), maxOMLXTrackedPrefillEntries)
+		}
+
+		// Once generation stops, p-long's monotonic prefill advances keep it healthy.
+		baseOffset := time.Duration((maxOMLXTrackedPrefillEntries+64)*5) * time.Second
+		for step := 1; step <= 8; step++ {
+			offset := baseOffset + time.Duration(step*5)*time.Second
+			stalled, dur := detector.Observe(OMLXActivitySnapshot{
+				ActiveRequests:       1,
+				PrefillingRequests:   1,
+				TotalGeneratedTokens: 0,
+				PrefillEntries: []OMLXPrefillEntry{
+					{RequestID: "p-long", Processed: int64(1024 + step*512), Total: 32768},
+				},
+			}, now.Add(offset))
+			if stalled || dur != 0 {
+				t.Fatalf("p-long advance step %d = (%v, %v), want (false, 0)", step, stalled, dur)
+			}
+		}
+	})
+
+	t.Run("ten_thousand_unique_prefill_ids_cap_memory_at_256_and_clear_on_idle_or_reset", func(t *testing.T) {
+		t.Parallel()
+		detector := NewOMLXStallDetector(30 * time.Second)
+		peakLen := 0
+		firstStall := time.Duration(-1)
+
+		for i := range 10000 {
+			elapsed := time.Duration(i) * time.Second
+			stalled, _ := detector.Observe(OMLXActivitySnapshot{
+				ActiveRequests:     1,
+				PrefillingRequests: 1,
+				PrefillEntries: []OMLXPrefillEntry{{
+					RequestID: fmt.Sprintf("uniq-%d", i),
+					Processed: 512,
+					Total:     4096,
+				}},
+			}, now.Add(elapsed))
+			if n := len(detector.lastPrefillProcessed); n > peakLen {
+				peakLen = n
+			}
+			if stalled && firstStall < 0 {
+				firstStall = elapsed
+			}
+			if firstStall >= 0 && !stalled {
+				t.Fatalf("step %d (+%v): unseen unique ID cleared stall after %v", i, elapsed, firstStall)
+			}
+		}
+		if peakLen != maxOMLXTrackedPrefillEntries {
+			t.Fatalf("peak tracked prefill map len across 10,000 IDs = %d, want %d", peakLen, maxOMLXTrackedPrefillEntries)
+		}
+		if firstStall != 30*time.Second {
+			t.Fatalf("10,000 non-advancing unique IDs first stalled at %v, want 30s", firstStall)
+		}
+
+		// Full idle clears the entire tracked prefill map.
+		if stalled, dur := detector.Observe(OMLXActivitySnapshot{ActiveRequests: 0}, now.Add(10001*time.Second)); stalled || dur != 0 {
+			t.Fatalf("idle poll = (%v, %v), want (false, 0)", stalled, dur)
+		}
+		if len(detector.lastPrefillProcessed) != 0 {
+			t.Fatalf("tracked prefill map len after idle = %d, want 0", len(detector.lastPrefillProcessed))
+		}
+
+		// Explicit Reset also clears the entire tracked prefill map.
+		detector.Observe(OMLXActivitySnapshot{
+			ActiveRequests:     1,
+			PrefillingRequests: 1,
+			PrefillEntries:     []OMLXPrefillEntry{{RequestID: "after-idle", Processed: 100, Total: 1000}},
+		}, now.Add(10002*time.Second))
+		if len(detector.lastPrefillProcessed) != 1 {
+			t.Fatalf("tracked prefill map len before Reset = %d, want 1", len(detector.lastPrefillProcessed))
+		}
+		detector.Reset()
+		if len(detector.lastPrefillProcessed) != 0 {
+			t.Fatalf("tracked prefill map len after Reset = %d, want 0", len(detector.lastPrefillProcessed))
+		}
+	})
+}

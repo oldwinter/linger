@@ -148,6 +148,11 @@ type OMLXTelemetryOptions struct {
 
 const omlxRolloverOldestDropThresholdSeconds = 1.0
 
+type omlxPrefillTrackEntry struct {
+	maxProcessed int64
+	lastSeenSeq  uint64
+}
+
 // OMLXStallDetector tracks consecutive /admin/api/activity polls to detect
 // wedged inference loops where /health still returns HTTP 200.
 type OMLXStallDetector struct {
@@ -163,7 +168,8 @@ type OMLXStallDetector struct {
 	rolloverArmed                 bool
 	preRolloverTokens             uint64
 	postRolloverMonotoneIncreases int
-	lastPrefillProcessed          map[string]int64
+	prefillObserveSeq             uint64
+	lastPrefillProcessed          map[string]omlxPrefillTrackEntry
 }
 
 // NewOMLXStallDetector returns a detector that flags an inference loop as
@@ -325,44 +331,60 @@ func (d *OMLXStallDetector) observePrefillProgressLocked(current map[string]int6
 		return false
 	}
 	if d.lastPrefillProcessed == nil {
-		d.lastPrefillProcessed = make(map[string]int64, len(current))
+		d.lastPrefillProcessed = make(map[string]omlxPrefillTrackEntry, len(current))
 	}
+	d.prefillObserveSeq++
+	seq := d.prefillObserveSeq
 	advanced := false
+
+	// Pass 1: refresh recency and high-water marks for already-tracked active IDs
+	// before admission so Pass 2 never evicts an entry present in this snapshot.
 	for reqID, processed := range current {
-		if prev, existed := d.lastPrefillProcessed[reqID]; existed {
-			if processed > prev {
-				d.lastPrefillProcessed[reqID] = processed
-				if allowProgress {
-					advanced = true
-				}
-			}
+		entry, existed := d.lastPrefillProcessed[reqID]
+		if !existed {
 			continue
 		}
-		if len(d.lastPrefillProcessed) < maxOMLXTrackedPrefillEntries {
-			d.lastPrefillProcessed[reqID] = processed
+		entry.lastSeenSeq = seq
+		if processed > entry.maxProcessed {
+			entry.maxProcessed = processed
+			if allowProgress {
+				advanced = true
+			}
+		}
+		d.lastPrefillProcessed[reqID] = entry
+	}
+
+	// Pass 2: admit newly active prefill IDs while keeping the map bounded.
+	// Retain absent entries below capacity so brief flicker cannot replay old
+	// peaks; when full, evict the oldest absent entry (lastSeenSeq < seq).
+	for reqID, processed := range current {
+		if _, existed := d.lastPrefillProcessed[reqID]; existed {
+			continue
+		}
+		if len(d.lastPrefillProcessed) >= maxOMLXTrackedPrefillEntries {
+			evictID := ""
+			var oldestSeq uint64
+			for trackedID, entry := range d.lastPrefillProcessed {
+				if entry.lastSeenSeq == seq {
+					continue
+				}
+				if evictID == "" || entry.lastSeenSeq < oldestSeq ||
+					(entry.lastSeenSeq == oldestSeq && trackedID < evictID) {
+					evictID = trackedID
+					oldestSeq = entry.lastSeenSeq
+				}
+			}
+			if evictID == "" {
+				break
+			}
+			delete(d.lastPrefillProcessed, evictID)
+		}
+		d.lastPrefillProcessed[reqID] = omlxPrefillTrackEntry{
+			maxProcessed: processed,
+			lastSeenSeq:  seq,
 		}
 	}
 	return advanced
-}
-
-func (d *OMLXStallDetector) prunePrefillProgressLocked(current map[string]int64) {
-	if len(current) == 0 {
-		d.lastPrefillProcessed = nil
-		return
-	}
-	for reqID := range d.lastPrefillProcessed {
-		if _, active := current[reqID]; !active {
-			delete(d.lastPrefillProcessed, reqID)
-		}
-	}
-	if d.lastPrefillProcessed == nil {
-		d.lastPrefillProcessed = make(map[string]int64, len(current))
-	}
-	for reqID, processed := range current {
-		if prev, existed := d.lastPrefillProcessed[reqID]; !existed || processed > prev {
-			d.lastPrefillProcessed[reqID] = processed
-		}
-	}
 }
 
 func (d *OMLXStallDetector) resetLocked() {
@@ -376,6 +398,7 @@ func (d *OMLXStallDetector) resetLocked() {
 	d.rolloverArmed = true
 	d.preRolloverTokens = 0
 	d.postRolloverMonotoneIncreases = 0
+	d.prefillObserveSeq = 0
 	d.lastPrefillProcessed = nil
 }
 
@@ -417,6 +440,7 @@ func (d *OMLXStallDetector) Observe(activity OMLXActivitySnapshot, now time.Time
 		d.lastOldestActiveSeconds = curExecOldest
 		d.highestPhaseStage = stage
 		d.lastObserved = now
+		d.prefillObserveSeq = 0
 		d.lastPrefillProcessed = nil
 		if !waitingOnly {
 			d.observePrefillProgressLocked(currentPrefill, false)
@@ -463,7 +487,6 @@ func (d *OMLXStallDetector) Observe(activity OMLXActivitySnapshot, now time.Time
 		d.rolloverArmed = true
 		d.preRolloverTokens = 0
 		d.postRolloverMonotoneIncreases = 0
-		d.prunePrefillProgressLocked(currentPrefill)
 		progressReset = true
 
 	case tokensIncreased:
@@ -480,7 +503,6 @@ func (d *OMLXStallDetector) Observe(activity OMLXActivitySnapshot, now time.Time
 			if curExecOldest > 0 {
 				d.lastOldestActiveSeconds = curExecOldest
 			}
-			d.prunePrefillProgressLocked(currentPrefill)
 		} else if curExecOldest > d.lastOldestActiveSeconds {
 			d.lastOldestActiveSeconds = curExecOldest
 		}
@@ -488,9 +510,17 @@ func (d *OMLXStallDetector) Observe(activity OMLXActivitySnapshot, now time.Time
 		progressReset = true
 
 	case prefillAdvanced:
-		if tokensDropped && d.rolloverArmed {
-			d.rolloverArmed = false
-			d.preRolloverTokens = d.lastGeneratedTokens
+		if tokensDropped {
+			if d.rolloverArmed {
+				d.rolloverArmed = false
+				d.preRolloverTokens = d.lastGeneratedTokens
+			} else if d.lastGeneratedTokens > d.preRolloverTokens {
+				d.preRolloverTokens = d.lastGeneratedTokens
+			}
+			// Never carry a prior monotone increase streak across a token drop,
+			// and rebase lastGeneratedTokens to the current count without
+			// granting a fresh rollover arm so a prefilling request entering
+			// generation after consecutive sibling exits is tracked cleanly.
 			d.postRolloverMonotoneIncreases = 0
 			d.lastGeneratedTokens = activity.TotalGeneratedTokens
 		}
@@ -512,9 +542,10 @@ func (d *OMLXStallDetector) Observe(activity OMLXActivitySnapshot, now time.Time
 		progressReset = true
 
 	default:
-		if rawRollover {
-			// Rejected drop while disarmed: preserve token and age high-water
-			// marks so jumping back up cannot trigger a spurious increase.
+		if rawRollover || activity.TotalGeneratedTokens < d.lastGeneratedTokens {
+			// Rejected drop while disarmed (or waiting-only token regression):
+			// preserve token and age high-water marks so jumping back up cannot
+			// trigger a spurious increase, and clear any monotone streak.
 			d.postRolloverMonotoneIncreases = 0
 		}
 		if curExecOldest > d.lastOldestActiveSeconds {
