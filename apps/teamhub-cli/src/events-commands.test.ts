@@ -256,6 +256,7 @@ describe("teamhub events tail", () => {
     expect(parsed64.seq).toBe(1);
     expect(parsed64.type).toBe("message.created");
     expect(parsed64.occurred_at).toBe("2026-12-27T06:00:01Z");
+    expect(parsed64.room_id).toBe("room_abc123456789");
     expect(parsed64.actor_id).toBeUndefined();
     expect(parsed64.resource_id).toBeUndefined();
     expect(parsed64._budget.truncated).toBe(true);

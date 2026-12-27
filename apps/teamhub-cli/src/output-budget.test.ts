@@ -6,6 +6,7 @@ import { runCli } from "./cli.js";
 import {
   applyMaxTokens,
   BUDGET_NARROWING_HINT,
+  COMPACT_BUDGET_NARROWING_HINT,
   compactJsonValue,
   estimateJsonTokens,
   estimateTokens,
@@ -497,7 +498,8 @@ describe("output budget flags (--fields, --compact, --max-tokens)", () => {
         expect(parsed._budget.estimated_tokens).toBeLessThanOrEqual(budget);
       }
 
-      // Tight 64-token floor preserves required envelope fields, never corrupts IDs, and reports dropped fields.
+      // Tight 64-token floor shortens narrowing_hint before dropping core fields,
+      // retaining seq, type, occurred_at, and room_id without corrupting any ID.
       const tightOut = applyMaxTokens(eventPayload, 64);
       const tightParsed = JSON.parse(tightOut.serialized) as Record<
         string,
@@ -508,17 +510,21 @@ describe("output budget flags (--fields, --compact, --max-tokens)", () => {
           max_tokens: number;
           estimated_tokens: number;
           omitted_items: number;
+          narrowing_hint: string;
         };
       };
       expect(tightParsed.seq).toBe(1);
       expect(tightParsed.type).toBe("message.created");
       expect(tightParsed.occurred_at).toBe("2026-12-27T06:00:01Z");
+      expect(tightParsed.room_id).toBe("room_abc123456789");
       expect(tightParsed.actor_id).toBeUndefined();
       expect(tightParsed.resource_id).toBeUndefined();
-      expect(tightParsed.room_id).toBeUndefined();
       expect(tightParsed.excerpt).toBeUndefined();
       expect(tightParsed._budget.truncated).toBe(true);
-      expect(tightParsed._budget.omitted_items).toBe(4);
+      expect(tightParsed._budget.omitted_items).toBe(3);
+      expect(tightParsed._budget.narrowing_hint).toBe(
+        COMPACT_BUDGET_NARROWING_HINT,
+      );
       expect(tightParsed._budget.estimated_tokens).toBe(
         estimateTokens(tightOut.serialized),
       );
@@ -755,6 +761,305 @@ describe("output budget flags (--fields, --compact, --max-tokens)", () => {
       expect(parsedUndef.id).toBe("doc_undef");
       expect(parsedUndef._budget.truncated).toBe(true);
       expect(parsedUndef._budget.estimated_tokens).toBeLessThanOrEqual(64);
+    });
+
+    it("ranks room_id above status and shortens narrowing_hint before dropping microsecond occurred_at (P2-1)", () => {
+      const statusEvent = {
+        seq: 1,
+        type: "message.created",
+        occurred_at: "2026-12-27T06:00:01Z",
+        room_id: "room_abc123456789",
+        actor_id: "actor_1234567890abcdef",
+        resource_id: "msg_1234567890abcdef",
+        status: "conversation",
+        excerpt: "\u4e2d".repeat(100),
+      };
+      const out72 = applyMaxTokens(statusEvent, 72);
+      const parsed72 = JSON.parse(out72.serialized) as Record<
+        string,
+        unknown
+      > & {
+        _budget: { estimated_tokens: number; omitted_items: number };
+      };
+      expect(parsed72.seq).toBe(1);
+      expect(parsed72.type).toBe("message.created");
+      expect(parsed72.occurred_at).toBe("2026-12-27T06:00:01Z");
+      expect(parsed72.room_id).toBe("room_abc123456789");
+      expect(parsed72.status).toBeUndefined();
+      expect(parsed72._budget.estimated_tokens).toBe(
+        estimateTokens(out72.serialized),
+      );
+      expect(parsed72._budget.estimated_tokens).toBeLessThanOrEqual(72);
+
+      const microEvent = {
+        seq: 2,
+        type: "confirmation.updated",
+        occurred_at: "2026-12-27T06:00:03.123456Z",
+        room_id: "room_abc123456789",
+        resource_id: "dec_1234567890",
+        status: "approved",
+        excerpt: "\u4e2d".repeat(100),
+      };
+      const out64 = applyMaxTokens(microEvent, 64);
+      const parsed64 = JSON.parse(out64.serialized) as Record<
+        string,
+        unknown
+      > & {
+        _budget: {
+          estimated_tokens: number;
+          omitted_items: number;
+          narrowing_hint: string;
+        };
+      };
+      expect(parsed64.seq).toBe(2);
+      expect(parsed64.type).toBe("confirmation.updated");
+      expect(parsed64.occurred_at).toBe("2026-12-27T06:00:03.123456Z");
+      expect(parsed64.room_id).toBe("room_abc123456789");
+      expect(parsed64._budget.narrowing_hint).toBe(
+        COMPACT_BUDGET_NARROWING_HINT,
+      );
+      expect(parsed64._budget.estimated_tokens).toBe(
+        estimateTokens(out64.serialized),
+      );
+      expect(parsed64._budget.estimated_tokens).toBeLessThanOrEqual(64);
+    });
+
+    it("protects camelCase identifier and pagination keys (*Id, *Ids, *Cursor, hasMore) from Pass 2 corruption (P2-2)", () => {
+      const slackPayload = {
+        messages: [
+          {
+            messageId: "1798370301.123456",
+            channelId: "C0123456789",
+            text: "\u4e2d".repeat(100),
+          },
+        ],
+        hasMore: false,
+      };
+
+      const out67 = applyMaxTokens(slackPayload, 67);
+      const parsed67 = JSON.parse(out67.serialized) as {
+        messages?: Array<{ messageId?: string; channelId?: string }>;
+        hasMore?: boolean;
+        _budget: { estimated_tokens: number; omitted_items: number };
+      };
+      expect(parsed67._budget.estimated_tokens).toBe(
+        estimateTokens(out67.serialized),
+      );
+      expect(parsed67._budget.estimated_tokens).toBeLessThanOrEqual(67);
+      expect(parsed67.hasMore).toBe(false);
+      for (const msg of parsed67.messages ?? []) {
+        if (msg.messageId !== undefined) {
+          expect(msg.messageId).toBe("1798370301.123456");
+        }
+        if (msg.channelId !== undefined) {
+          expect(msg.channelId).toBe("C0123456789");
+        }
+      }
+
+      const out70 = applyMaxTokens(slackPayload, 70);
+      const parsed70 = JSON.parse(out70.serialized) as {
+        messages: Array<{
+          messageId: string;
+          channelId: string;
+          text: string;
+        }>;
+        hasMore: boolean;
+        _budget: { estimated_tokens: number };
+      };
+      expect(parsed70.messages[0]?.messageId).toBe("1798370301.123456");
+      expect(parsed70.messages[0]?.channelId).toBe("C0123456789");
+      expect(parsed70.hasMore).toBe(false);
+      expect(parsed70._budget.estimated_tokens).toBeLessThanOrEqual(70);
+
+      const cursorPayload = {
+        items: [{ threadIds: ["thr_1234567890abcdef"] }],
+        nextCursor: "cursor_abcdefghijklmnopqrstuvwxyz_123456",
+        summary: "S".repeat(400),
+      };
+      const cursorOut = applyMaxTokens(cursorPayload, 96);
+      const cursorParsed = JSON.parse(cursorOut.serialized) as {
+        items: Array<{ threadIds: string[] }>;
+        nextCursor: string;
+        _budget: { estimated_tokens: number };
+      };
+      expect(cursorParsed.items[0]?.threadIds).toEqual([
+        "thr_1234567890abcdef",
+      ]);
+      expect(cursorParsed.nextCursor).toBe(
+        "cursor_abcdefghijklmnopqrstuvwxyz_123456",
+      );
+      expect(cursorParsed._budget.estimated_tokens).toBeLessThanOrEqual(96);
+    });
+
+    it("counts both dropped array elements and dropped object properties in _budget.omitted_items (P2-3)", () => {
+      const payload = { id: "x".repeat(70), items: ["x".repeat(300)] };
+      const out = applyMaxTokens(payload, 64);
+      const parsed = JSON.parse(out.serialized) as {
+        id: string;
+        items?: unknown;
+        _budget: {
+          truncated: boolean;
+          estimated_tokens: number;
+          omitted_items: number;
+        };
+      };
+      expect(parsed.id).toBe("x".repeat(70));
+      expect(parsed.items).toBeUndefined();
+      expect(parsed._budget.truncated).toBe(true);
+      expect(parsed._budget.omitted_items).toBe(2);
+      expect(parsed._budget.estimated_tokens).toBe(
+        estimateTokens(out.serialized),
+      );
+      expect(parsed._budget.estimated_tokens).toBeLessThanOrEqual(64);
+    });
+
+    it("handles huge 300k-element arrays and 4000-level nested objects without stack overflow (P2-4)", () => {
+      const huge = Array<number>(300_000).fill(0);
+      const hugeOut = applyMaxTokens(huge, 64);
+      const hugeParsed = JSON.parse(hugeOut.serialized) as {
+        items: number[];
+        _budget: {
+          truncated: boolean;
+          estimated_tokens: number;
+          omitted_items: number;
+        };
+      };
+      expect(hugeParsed._budget.truncated).toBe(true);
+      expect(hugeParsed._budget.estimated_tokens).toBe(
+        estimateTokens(hugeOut.serialized),
+      );
+      expect(hugeParsed._budget.estimated_tokens).toBeLessThanOrEqual(64);
+      expect(hugeParsed._budget.omitted_items).toBe(
+        300_000 - hugeParsed.items.length,
+      );
+
+      let deep: Record<string, unknown> = { leaf: "hello" };
+      for (let i = 0; i < 4_000; i += 1) {
+        deep = { child: deep };
+      }
+      expect(() => compactJsonValue(deep)).not.toThrow();
+      const deepOut = applyMaxTokens(deep, 64);
+      const deepParsed = JSON.parse(deepOut.serialized) as {
+        _budget: {
+          truncated: boolean;
+          estimated_tokens: number;
+          omitted_items: number;
+        };
+      };
+      expect(deepParsed._budget.truncated).toBe(true);
+      expect(deepParsed._budget.omitted_items).toBeGreaterThanOrEqual(1);
+      expect(deepParsed._budget.estimated_tokens).toBe(
+        estimateTokens(deepOut.serialized),
+      );
+      expect(deepParsed._budget.estimated_tokens).toBeLessThanOrEqual(64);
+    });
+
+    it("scales near-linearly on 2000 sibling arrays and safely handles lone surrogates and non-JSON primitives (P2-5)", () => {
+      const siblings: Record<string, number[]> = {};
+      for (let i = 0; i < 2_000; i += 1) {
+        siblings[`k_${i}`] = [1, 2];
+      }
+      const startedAt = performance.now();
+      const siblingsOut = applyMaxTokens(siblings, 64);
+      const elapsedMs = performance.now() - startedAt;
+      const siblingsParsed = JSON.parse(siblingsOut.serialized) as Record<
+        string,
+        unknown
+      > & {
+        _budget: {
+          truncated: boolean;
+          estimated_tokens: number;
+          omitted_items: number;
+        };
+      };
+      const survivingKeys = Object.keys(siblingsParsed).filter(
+        (key) => key !== "_budget",
+      ).length;
+      expect(siblingsParsed._budget.truncated).toBe(true);
+      expect(siblingsParsed._budget.estimated_tokens).toBe(
+        estimateTokens(siblingsOut.serialized),
+      );
+      expect(siblingsParsed._budget.estimated_tokens).toBeLessThanOrEqual(64);
+      // 2000 elements trimmed in Pass 1 + 2000 in Pass 3 + dropped keys in Pass 4.
+      expect(siblingsParsed._budget.omitted_items).toBe(
+        4_000 + (2_000 - survivingKeys),
+      );
+      expect(elapsedMs).toBeLessThan(250);
+
+      // Lone UTF-16 surrogates normalize to U+FFFD while literal \ud800 text and valid emoji remain intact.
+      const loneHighShort = applyMaxTokens({ text: "a\uD800b" }, 64);
+      expect(JSON.parse(loneHighShort.serialized)).toEqual({
+        text: "a\uFFFDb",
+      });
+      const loneLowShort = applyMaxTokens({ text: "a\uDC00b" }, 64);
+      expect(JSON.parse(loneLowShort.serialized)).toEqual({
+        text: "a\uFFFDb",
+      });
+      const loneHighLong = applyMaxTokens(
+        { text: `a\uD800b${"X".repeat(400)}` },
+        64,
+      );
+      const loneHighLongParsed = JSON.parse(loneHighLong.serialized) as {
+        text: string;
+        _budget: { estimated_tokens: number };
+      };
+      expect(loneHighLongParsed.text.startsWith("a\uFFFDb")).toBe(true);
+      expect(loneHighLongParsed.text.isWellFormed()).toBe(true);
+      expect(loneHighLongParsed._budget.estimated_tokens).toBeLessThanOrEqual(
+        64,
+      );
+
+      const literalEscape = applyMaxTokens({ text: "\\ud800" }, 64);
+      expect(JSON.parse(literalEscape.serialized)).toEqual({
+        text: "\\ud800",
+      });
+      const validEmoji = applyMaxTokens({ text: "a\u{1F680}b" }, 64);
+      expect(JSON.parse(validEmoji.serialized)).toEqual({
+        text: "a\u{1F680}b",
+      });
+
+      // Non-JSON primitives (symbol, function, bigint) and circular objects never throw.
+      expect(applyMaxTokens(Symbol("s"), 64)).toEqual({
+        value: null,
+        serialized: "null",
+      });
+      expect(applyMaxTokens(() => "fn", 64)).toEqual({
+        value: null,
+        serialized: "null",
+      });
+      expect(applyMaxTokens(123456789012345678901234567890n, 64)).toEqual({
+        value: "123456789012345678901234567890",
+        serialized: '"123456789012345678901234567890"',
+      });
+      const bigIntObjOut = applyMaxTokens(
+        {
+          n: 42n,
+          fn: () => undefined,
+          sym: Symbol("k"),
+          text: "A".repeat(400),
+        },
+        64,
+      );
+      const bigIntObjParsed = JSON.parse(bigIntObjOut.serialized) as {
+        n: string;
+        _budget: { estimated_tokens: number };
+      };
+      expect(bigIntObjParsed.n).toBe("42");
+      expect(bigIntObjParsed._budget.estimated_tokens).toBeLessThanOrEqual(64);
+      expect(estimateJsonTokens(42n)).toBe(1);
+      expect(formatJsonWithBudget(Symbol("x"))).toBe("null");
+      expect(formatJsonWithBudget(() => undefined)).toBe("null");
+
+      const circular: Record<string, unknown> = { id: "c1" };
+      circular.self = circular;
+      expect(JSON.parse(applyMaxTokens(circular, 64).serialized)).toEqual({
+        id: "c1",
+        self: "[Circular]",
+      });
+      expect(compactJsonValue(circular)).toEqual({
+        id: "c1",
+        self: "[Circular]",
+      });
     });
   });
 });

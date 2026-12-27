@@ -31,6 +31,11 @@ export interface BudgetTruncationMeta {
 export const MIN_MAX_TOKENS = 64;
 export const BUDGET_NARROWING_HINT =
   "Use --fields, --compact, or pagination/filters to stay within budget.";
+export const COMPACT_BUDGET_NARROWING_HINT = "Use --fields/--compact.";
+
+const FAST_PATH_BYTE_MARGIN = 16;
+const CAMEL_PROTECTED_KEY_RE =
+  /^[a-z][a-zA-Z0-9]*(?:Id|Ids|Cursor|At|Version)$/u;
 
 const MAX_FIELD_PATHS = 64;
 const MAX_FIELD_DEPTH = 8;
@@ -48,6 +53,7 @@ const FREE_TEXT_KEYS = new Set([
   "message",
   "payload",
   "error_summary",
+  "errorSummary",
   "details",
   "notes",
   "markdown",
@@ -82,20 +88,31 @@ const PROTECTED_STRING_KEYS = new Set([
   "next_cursor",
   "cursor",
   "next_page_token",
+  "nextPageToken",
   "has_more",
+  "hasMore",
   "version",
   "revision",
 ]);
 
-const CORE_ENVELOPE_KEYS = new Set(["id", "seq", "type", "occurred_at"]);
+const CORE_ENVELOPE_KEYS = new Set([
+  "id",
+  "seq",
+  "type",
+  "occurred_at",
+  "occurredAt",
+]);
+const CORE_SCOPE_KEYS = new Set(["room_id", "roomId"]);
 const PRIMARY_METADATA_KEYS = new Set([
-  "room_id",
   "status",
   "error",
   "next_cursor",
+  "nextCursor",
   "cursor",
   "has_more",
+  "hasMore",
   "next_page_token",
+  "nextPageToken",
 ]);
 
 const SOFT_TRUNCATE_PREFIX_CHARS = 9;
@@ -167,14 +184,259 @@ export function hasOutputBudgetOptions(
   );
 }
 
-function safeJsonStringify(value: unknown): string {
-  const serialized = JSON.stringify(value);
-  return serialized === undefined ? "null" : serialized;
+function sanitizeMalformedSurrogatesInJson(json: string): string {
+  // V8 JSON.stringify emits \ud800..\udfff only for unpaired UTF-16 surrogates;
+  // valid surrogate pairs serialize directly as UTF-8 characters.
+  if (!json.includes("\\ud") && !json.includes("\\uD")) return json;
+  return json.replace(
+    /(\\*)\\u[dD][89a-fA-F][0-9a-fA-F]{2}/gu,
+    (match, slashes: string) =>
+      slashes.length % 2 === 1 ? match : `${slashes}\uFFFD`,
+  );
 }
 
-function safeJsonByteLength(value: unknown): number {
-  const serialized = JSON.stringify(value);
-  return serialized === undefined ? 0 : Buffer.byteLength(serialized, "utf8");
+function normalizeStringWellFormed(text: string): string {
+  return text.isWellFormed() ? text : text.toWellFormed();
+}
+
+function unwrapToJson(obj: object): unknown {
+  if ("toJSON" in obj && typeof obj.toJSON === "function") {
+    const fn = obj.toJSON as (this: object) => unknown;
+    return fn.call(obj);
+  }
+  return obj;
+}
+
+function normalizeForJsonIterative(value: unknown): unknown {
+  if (typeof value === "bigint") return value.toString();
+  if (
+    value === undefined ||
+    typeof value === "function" ||
+    typeof value === "symbol"
+  ) {
+    return null;
+  }
+  if (typeof value === "string") return normalizeStringWellFormed(value);
+  if (value === null || typeof value !== "object") return value;
+
+  let rootObject: object = value;
+  const initialUnwrapped = unwrapToJson(value);
+  if (initialUnwrapped !== value) {
+    if (typeof initialUnwrapped === "bigint") {
+      return initialUnwrapped.toString();
+    }
+    if (
+      initialUnwrapped === undefined ||
+      typeof initialUnwrapped === "function" ||
+      typeof initialUnwrapped === "symbol"
+    ) {
+      return null;
+    }
+    if (typeof initialUnwrapped === "string") {
+      return normalizeStringWellFormed(initialUnwrapped);
+    }
+    if (initialUnwrapped === null || typeof initialUnwrapped !== "object") {
+      return initialUnwrapped;
+    }
+    rootObject = initialUnwrapped;
+  }
+
+  type NormFrame =
+    | {
+        readonly kind: "array";
+        readonly source: readonly unknown[];
+        readonly target: unknown[];
+        index: number;
+      }
+    | {
+        readonly kind: "object";
+        readonly source: Record<string, unknown>;
+        readonly keys: readonly string[];
+        readonly target: Record<string, unknown>;
+        index: number;
+      };
+
+  const ancestors = new Set<object>([rootObject]);
+  const rootOut: unknown[] | Record<string, unknown> = Array.isArray(rootObject)
+    ? []
+    : {};
+  const stack: NormFrame[] = [
+    Array.isArray(rootObject)
+      ? {
+          kind: "array",
+          source: rootObject,
+          target: rootOut as unknown[],
+          index: 0,
+        }
+      : {
+          kind: "object",
+          source: rootObject as Record<string, unknown>,
+          keys: Object.keys(rootObject),
+          target: rootOut as Record<string, unknown>,
+          index: 0,
+        },
+  ];
+
+  const resolveLeafOrChild = (
+    raw: unknown,
+  ):
+    | { readonly done: true; readonly value: unknown; readonly omit?: boolean }
+    | {
+        readonly done: false;
+        readonly source: object;
+        readonly childOut: unknown[] | Record<string, unknown>;
+      } => {
+    let curr = raw;
+    if (curr !== null && typeof curr === "object") {
+      if (ancestors.has(curr)) {
+        return { done: true, value: "[Circular]" };
+      }
+      const unwrapped = unwrapToJson(curr);
+      if (unwrapped !== curr) {
+        curr = unwrapped;
+      }
+    }
+    if (typeof curr === "bigint") {
+      return { done: true, value: curr.toString() };
+    }
+    if (
+      curr === undefined ||
+      typeof curr === "function" ||
+      typeof curr === "symbol"
+    ) {
+      return { done: true, value: null, omit: true };
+    }
+    if (typeof curr === "string") {
+      return { done: true, value: normalizeStringWellFormed(curr) };
+    }
+    if (curr === null || typeof curr !== "object") {
+      return { done: true, value: curr };
+    }
+    if (ancestors.has(curr)) {
+      return { done: true, value: "[Circular]" };
+    }
+    return {
+      done: false,
+      source: curr,
+      childOut: Array.isArray(curr) ? [] : {},
+    };
+  };
+
+  while (stack.length > 0) {
+    const frame = stack[stack.length - 1]!;
+    if (frame.kind === "array") {
+      if (frame.index >= frame.source.length) {
+        ancestors.delete(frame.source);
+        stack.pop();
+        continue;
+      }
+      const idx = frame.index;
+      frame.index += 1;
+      const resolved = resolveLeafOrChild(frame.source[idx]);
+      if (resolved.done) {
+        frame.target[idx] = resolved.value;
+      } else {
+        frame.target[idx] = resolved.childOut;
+        ancestors.add(resolved.source);
+        stack.push(
+          Array.isArray(resolved.source)
+            ? {
+                kind: "array",
+                source: resolved.source,
+                target: resolved.childOut as unknown[],
+                index: 0,
+              }
+            : {
+                kind: "object",
+                source: resolved.source as Record<string, unknown>,
+                keys: Object.keys(resolved.source),
+                target: resolved.childOut as Record<string, unknown>,
+                index: 0,
+              },
+        );
+      }
+    } else {
+      if (frame.index >= frame.keys.length) {
+        ancestors.delete(frame.source);
+        stack.pop();
+        continue;
+      }
+      const key = frame.keys[frame.index]!;
+      frame.index += 1;
+      const resolved = resolveLeafOrChild(frame.source[key]);
+      if (resolved.done) {
+        if (!resolved.omit) {
+          safeSetProperty(
+            frame.target,
+            normalizeStringWellFormed(key),
+            resolved.value,
+          );
+        }
+      } else {
+        safeSetProperty(
+          frame.target,
+          normalizeStringWellFormed(key),
+          resolved.childOut,
+        );
+        ancestors.add(resolved.source);
+        stack.push(
+          Array.isArray(resolved.source)
+            ? {
+                kind: "array",
+                source: resolved.source,
+                target: resolved.childOut as unknown[],
+                index: 0,
+              }
+            : {
+                kind: "object",
+                source: resolved.source as Record<string, unknown>,
+                keys: Object.keys(resolved.source),
+                target: resolved.childOut as Record<string, unknown>,
+                index: 0,
+              },
+        );
+      }
+    }
+  }
+  return rootOut;
+}
+
+function serializeJsonInput(value: unknown): {
+  readonly serialized: string;
+  readonly normalized: boolean;
+} {
+  if (typeof value === "bigint") {
+    return { serialized: JSON.stringify(value.toString()), normalized: true };
+  }
+  if (
+    value === undefined ||
+    typeof value === "function" ||
+    typeof value === "symbol"
+  ) {
+    return { serialized: "null", normalized: true };
+  }
+  try {
+    const raw = JSON.stringify(value);
+    if (raw === undefined) {
+      return { serialized: "null", normalized: true };
+    }
+    const sanitized = sanitizeMalformedSurrogatesInJson(raw);
+    return { serialized: sanitized, normalized: sanitized !== raw };
+  } catch {
+    const safe = normalizeForJsonIterative(value);
+    const raw = JSON.stringify(safe);
+    if (raw === undefined) {
+      return { serialized: "null", normalized: true };
+    }
+    return {
+      serialized: sanitizeMalformedSurrogatesInJson(raw),
+      normalized: true,
+    };
+  }
+}
+
+function safeJsonStringify(value: unknown): string {
+  return serializeJsonInput(value).serialized;
 }
 
 function isProtectedKey(key: string): boolean {
@@ -184,12 +446,14 @@ function isProtectedKey(key: string): boolean {
     key.endsWith("_ids") ||
     key.endsWith("_at") ||
     key.endsWith("_cursor") ||
-    key.endsWith("_version")
+    key.endsWith("_version") ||
+    CAMEL_PROTECTED_KEY_RE.test(key)
   );
 }
 
 function getPass4DropTier(key: string): number {
-  if (CORE_ENVELOPE_KEYS.has(key)) return 3;
+  if (CORE_ENVELOPE_KEYS.has(key)) return 4;
+  if (CORE_SCOPE_KEYS.has(key)) return 3;
   if (PRIMARY_METADATA_KEYS.has(key)) return 2;
   if (isProtectedKey(key)) return 1;
   return 0;
@@ -432,61 +696,122 @@ export function projectFields(
   return {};
 }
 
-function compactArray(items: readonly unknown[]): unknown[] {
-  const out: unknown[] = [];
-  for (const item of items) {
-    if (item === null || item === undefined || item === "") continue;
-    if (Array.isArray(item)) {
-      out.push(compactArray(item));
-      continue;
-    }
-    if (isPlainObject(item)) {
-      const compacted = compactObject(item);
-      if (Object.keys(compacted).length > 0) {
-        out.push(compacted);
-      }
-      continue;
-    }
-    out.push(item);
-  }
-  return out;
-}
-
-function compactObject(obj: Record<string, unknown>): Record<string, unknown> {
-  const out: Record<string, unknown> = {};
-  for (const [key, val] of Object.entries(obj)) {
-    if (val === undefined) continue;
-    if (COMPACT_PRESERVED_KEYS.has(key)) {
-      if (Array.isArray(val)) {
-        safeSetProperty(out, key, compactArray(val));
-      } else if (isPlainObject(val)) {
-        safeSetProperty(out, key, compactObject(val));
-      } else {
-        safeSetProperty(out, key, val);
-      }
-      continue;
-    }
-    if (val === null || val === "") continue;
-    if (Array.isArray(val)) {
-      safeSetProperty(out, key, compactArray(val));
-      continue;
-    }
-    if (isPlainObject(val)) {
-      const nested = compactObject(val);
-      if (Object.keys(nested).length > 0) {
-        safeSetProperty(out, key, nested);
-      }
-      continue;
-    }
-    safeSetProperty(out, key, val);
-  }
-  return out;
-}
-
 export function compactJsonValue(value: unknown): unknown {
-  if (Array.isArray(value)) return compactArray(value);
-  if (isPlainObject(value)) return compactObject(value);
-  return value;
+  if (!Array.isArray(value) && !isPlainObject(value)) return value;
+
+  type CompactFrame =
+    | {
+        readonly kind: "array";
+        readonly source: readonly unknown[];
+        readonly out: unknown[];
+        index: number;
+        readonly attach: (compacted: unknown) => void;
+      }
+    | {
+        readonly kind: "object";
+        readonly source: Record<string, unknown>;
+        readonly keys: readonly string[];
+        readonly out: Record<string, unknown>;
+        index: number;
+        readonly attach: (compacted: unknown) => void;
+      };
+
+  let rootResult: unknown;
+  const ancestors = new Set<object>();
+  const stack: CompactFrame[] = [];
+  const pushNode = (
+    node: unknown[] | Record<string, unknown>,
+    attach: (compacted: unknown) => void,
+  ): void => {
+    if (ancestors.has(node)) {
+      attach("[Circular]");
+      return;
+    }
+    ancestors.add(node);
+    if (Array.isArray(node)) {
+      stack.push({ kind: "array", source: node, out: [], index: 0, attach });
+    } else {
+      stack.push({
+        kind: "object",
+        source: node,
+        keys: Object.keys(node),
+        out: {},
+        index: 0,
+        attach,
+      });
+    }
+  };
+
+  pushNode(value, (compacted) => {
+    rootResult = compacted;
+  });
+
+  while (stack.length > 0) {
+    const frame = stack[stack.length - 1]!;
+    if (frame.kind === "array") {
+      if (frame.index >= frame.source.length) {
+        ancestors.delete(frame.source);
+        stack.pop();
+        frame.attach(frame.out);
+        continue;
+      }
+      const item = frame.source[frame.index];
+      frame.index += 1;
+      if (item === null || item === undefined || item === "") continue;
+      if (Array.isArray(item)) {
+        pushNode(item, (compacted) => {
+          frame.out.push(compacted);
+        });
+        continue;
+      }
+      if (isPlainObject(item)) {
+        pushNode(item, (compacted) => {
+          if (
+            typeof compacted === "string" ||
+            (isPlainObject(compacted) && Object.keys(compacted).length > 0)
+          ) {
+            frame.out.push(compacted);
+          }
+        });
+        continue;
+      }
+      frame.out.push(item);
+    } else {
+      if (frame.index >= frame.keys.length) {
+        ancestors.delete(frame.source);
+        stack.pop();
+        frame.attach(frame.out);
+        continue;
+      }
+      const key = frame.keys[frame.index]!;
+      frame.index += 1;
+      const val = frame.source[key];
+      if (val === undefined) continue;
+      const preserved = COMPACT_PRESERVED_KEYS.has(key);
+      if (!preserved && (val === null || val === "")) continue;
+      if (Array.isArray(val)) {
+        pushNode(val, (compacted) => {
+          safeSetProperty(frame.out, key, compacted);
+        });
+        continue;
+      }
+      if (isPlainObject(val)) {
+        pushNode(val, (compacted) => {
+          if (
+            typeof compacted === "string" ||
+            preserved ||
+            (isPlainObject(compacted) && Object.keys(compacted).length > 0)
+          ) {
+            safeSetProperty(frame.out, key, compacted);
+          }
+        });
+        continue;
+      }
+      safeSetProperty(frame.out, key, val);
+    }
+  }
+
+  return rootResult;
 }
 
 function truncateCharsToPrefix(
@@ -498,29 +823,183 @@ function truncateCharsToPrefix(
   return chars.slice(0, prefixLen).join("") + "...";
 }
 
-function collectMutableArrays(root: Record<string, unknown>): unknown[][] {
-  const arrays: unknown[][] = [];
-  const queue: unknown[] = [];
-  for (const [key, val] of Object.entries(root)) {
-    if (key === "_budget") continue;
-    queue.push(val);
+function setArrayPrefix(
+  arr: unknown[],
+  source: readonly unknown[],
+  length: number,
+): void {
+  const prev = arr.length;
+  arr.length = length;
+  for (let i = prev; i < length; i += 1) {
+    arr[i] = source[i];
   }
-  while (queue.length > 0) {
-    const curr = queue.shift();
-    if (Array.isArray(curr)) {
-      arrays.push(curr);
-      for (const item of curr) {
-        if (isPlainObject(item) || Array.isArray(item)) queue.push(item);
+}
+
+function primitiveJsonByteLength(value: unknown): number {
+  if (value === null) return 4;
+  if (typeof value === "boolean") return value ? 4 : 5;
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? String(value).length : 4;
+  }
+  if (typeof value === "string") {
+    return Buffer.byteLength(JSON.stringify(value), "utf8");
+  }
+  return 4;
+}
+
+interface ArrayNode {
+  readonly arr: unknown[];
+  readonly parentArray: ArrayNode | null;
+  readonly parentIndex: number;
+  byteLength: number;
+  readonly elemByteLengths: number[];
+  detached: boolean;
+}
+
+interface MeasuredTree {
+  readonly arrays: ArrayNode[];
+  readonly containerBytes: WeakMap<object, number>;
+  readonly rootEntryBytes: Map<string, number>;
+}
+
+function measureJsonTree(
+  root: Record<string, unknown>,
+  collectArrays: boolean,
+): MeasuredTree {
+  const arrays: ArrayNode[] = [];
+  const containerBytes = new WeakMap<object, number>();
+  const rootEntryBytes = new Map<string, number>();
+
+  type MeasureFrame =
+    | {
+        readonly kind: "object";
+        readonly node: Record<string, unknown>;
+        readonly isRoot: boolean;
+        readonly keys: readonly string[];
+        readonly enclosingArray: ArrayNode | null;
+        readonly enclosingIndex: number;
+        index: number;
+        innerBytes: number;
+        entryCount: number;
+        readonly onComplete: (bytes: number) => void;
       }
-    } else if (isPlainObject(curr)) {
-      for (const [key, val] of Object.entries(curr)) {
-        if (key === "_budget") continue;
-        if (isPlainObject(val) || Array.isArray(val)) queue.push(val);
+    | {
+        readonly kind: "array";
+        readonly arrayNode: ArrayNode;
+        index: number;
+        innerBytes: number;
+        readonly onComplete: (bytes: number) => void;
+      };
+
+  const stack: MeasureFrame[] = [];
+  const pushContainer = (
+    node: unknown[] | Record<string, unknown>,
+    isRoot: boolean,
+    enclosingArray: ArrayNode | null,
+    enclosingIndex: number,
+    onComplete: (bytes: number) => void,
+  ): void => {
+    if (Array.isArray(node)) {
+      const arrayNode: ArrayNode = {
+        arr: node,
+        parentArray: enclosingArray,
+        parentIndex: enclosingIndex,
+        byteLength: 2,
+        elemByteLengths: collectArrays ? new Array<number>(node.length) : [],
+        detached: false,
+      };
+      if (collectArrays) arrays.push(arrayNode);
+      stack.push({
+        kind: "array",
+        arrayNode,
+        index: 0,
+        innerBytes: 0,
+        onComplete,
+      });
+    } else {
+      stack.push({
+        kind: "object",
+        node,
+        isRoot,
+        keys: Object.keys(node),
+        enclosingArray,
+        enclosingIndex,
+        index: 0,
+        innerBytes: 0,
+        entryCount: 0,
+        onComplete,
+      });
+    }
+  };
+
+  pushContainer(root, true, null, -1, (bytes) => {
+    containerBytes.set(root, bytes);
+  });
+
+  while (stack.length > 0) {
+    const frame = stack[stack.length - 1]!;
+    if (frame.kind === "array") {
+      const { arr, elemByteLengths } = frame.arrayNode;
+      if (frame.index >= arr.length) {
+        const total = 2 + frame.innerBytes + Math.max(0, arr.length - 1);
+        frame.arrayNode.byteLength = total;
+        containerBytes.set(arr, total);
+        stack.pop();
+        frame.onComplete(total);
+        continue;
+      }
+      const idx = frame.index;
+      frame.index += 1;
+      const item = arr[idx];
+      if (Array.isArray(item) || isPlainObject(item)) {
+        pushContainer(item, false, frame.arrayNode, idx, (childBytes) => {
+          if (collectArrays) elemByteLengths[idx] = childBytes;
+          frame.innerBytes += childBytes;
+        });
+      } else {
+        const primBytes = primitiveJsonByteLength(item);
+        if (collectArrays) elemByteLengths[idx] = primBytes;
+        frame.innerBytes += primBytes;
+      }
+    } else {
+      if (frame.index >= frame.keys.length) {
+        const total = 2 + frame.innerBytes + Math.max(0, frame.entryCount - 1);
+        containerBytes.set(frame.node, total);
+        stack.pop();
+        frame.onComplete(total);
+        continue;
+      }
+      const key = frame.keys[frame.index]!;
+      frame.index += 1;
+      if (frame.isRoot && key === "_budget") continue;
+      const val = frame.node[key];
+      const keyBytes = Buffer.byteLength(JSON.stringify(key), "utf8");
+      if (Array.isArray(val) || isPlainObject(val)) {
+        pushContainer(
+          val,
+          false,
+          frame.enclosingArray,
+          frame.enclosingIndex,
+          (childBytes) => {
+            const entry = keyBytes + 1 + childBytes;
+            frame.innerBytes += entry;
+            frame.entryCount += 1;
+            if (frame.isRoot) rootEntryBytes.set(key, entry + 1);
+          },
+        );
+      } else {
+        const entry = keyBytes + 1 + primitiveJsonByteLength(val);
+        frame.innerBytes += entry;
+        frame.entryCount += 1;
+        if (frame.isRoot) rootEntryBytes.set(key, entry + 1);
       }
     }
   }
-  arrays.sort((a, b) => safeJsonByteLength(b) - safeJsonByteLength(a));
-  return arrays;
+
+  if (collectArrays) {
+    arrays.sort((a, b) => b.byteLength - a.byteLength);
+  }
+  return { arrays, containerBytes, rootEntryBytes };
 }
 
 type StringRef =
@@ -529,8 +1008,9 @@ type StringRef =
       readonly container: Record<string, unknown>;
       readonly key: string;
       readonly tier: 0 | 1;
-      readonly originalChars: readonly string[];
       readonly byteLength: number;
+      currentJsonBytes: number;
+      originalChars?: readonly string[];
       truncatedPrefix?: number;
     }
   | {
@@ -538,59 +1018,16 @@ type StringRef =
       readonly container: unknown[];
       readonly index: number;
       readonly tier: 0 | 1;
-      readonly originalChars: readonly string[];
       readonly byteLength: number;
+      currentJsonBytes: number;
+      originalChars?: readonly string[];
       truncatedPrefix?: number;
     };
 
-function collectMutableStrings(root: Record<string, unknown>): StringRef[] {
-  const refs: StringRef[] = [];
-  const visit = (node: unknown, parentKey?: string): void => {
-    if (Array.isArray(node)) {
-      const arrayProtected =
-        parentKey !== undefined && isProtectedKey(parentKey);
-      const arrayTier: 0 | 1 =
-        parentKey !== undefined && FREE_TEXT_KEYS.has(parentKey) ? 0 : 1;
-      for (let i = 0; i < node.length; i += 1) {
-        const val = node[i];
-        if (typeof val === "string") {
-          if (!arrayProtected && val.length > 0) {
-            refs.push({
-              kind: "array",
-              container: node,
-              index: i,
-              tier: arrayTier,
-              originalChars: Array.from(val),
-              byteLength: Buffer.byteLength(val, "utf8"),
-            });
-          }
-        } else if (isPlainObject(val) || Array.isArray(val)) {
-          visit(val, parentKey);
-        }
-      }
-    } else if (isPlainObject(node)) {
-      for (const [key, val] of Object.entries(node)) {
-        if (key === "_budget") continue;
-        if (typeof val === "string") {
-          if (!isProtectedKey(key) && val.length > 0) {
-            refs.push({
-              kind: "object",
-              container: node,
-              key,
-              tier: FREE_TEXT_KEYS.has(key) ? 0 : 1,
-              originalChars: Array.from(val),
-              byteLength: Buffer.byteLength(val, "utf8"),
-            });
-          }
-        } else if (isPlainObject(val) || Array.isArray(val)) {
-          visit(val, key);
-        }
-      }
-    }
-  };
-  visit(root);
-  refs.sort((a, b) => a.tier - b.tier || b.byteLength - a.byteLength);
-  return refs;
+function readStringRef(ref: StringRef): string {
+  const val =
+    ref.kind === "array" ? ref.container[ref.index] : ref.container[ref.key];
+  return typeof val === "string" ? val : "";
 }
 
 function writeStringRef(ref: StringRef, value: string): void {
@@ -601,34 +1038,175 @@ function writeStringRef(ref: StringRef, value: string): void {
   }
 }
 
+function getOriginalChars(ref: StringRef): readonly string[] {
+  ref.originalChars ??= Array.from(readStringRef(ref));
+  return ref.originalChars;
+}
+
+function collectMutableStrings(root: Record<string, unknown>): StringRef[] {
+  const refs: StringRef[] = [];
+  const stack: Array<{ readonly node: unknown; readonly parentKey?: string }> =
+    [{ node: root }];
+
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    const { node, parentKey } = current;
+    if (Array.isArray(node)) {
+      const arrayProtected =
+        parentKey !== undefined && isProtectedKey(parentKey);
+      const arrayTier: 0 | 1 =
+        parentKey !== undefined && FREE_TEXT_KEYS.has(parentKey) ? 0 : 1;
+      for (let i = node.length - 1; i >= 0; i -= 1) {
+        const val = node[i];
+        if (isPlainObject(val) || Array.isArray(val)) {
+          stack.push({ node: val, parentKey });
+        }
+      }
+      if (!arrayProtected) {
+        for (let i = 0; i < node.length; i += 1) {
+          const val = node[i];
+          if (typeof val === "string" && val.length > 0) {
+            refs.push({
+              kind: "array",
+              container: node,
+              index: i,
+              tier: arrayTier,
+              byteLength: Buffer.byteLength(val, "utf8"),
+              currentJsonBytes: Buffer.byteLength(JSON.stringify(val), "utf8"),
+            });
+          }
+        }
+      }
+    } else if (isPlainObject(node)) {
+      const keys = Object.keys(node);
+      for (let i = keys.length - 1; i >= 0; i -= 1) {
+        const key = keys[i]!;
+        if (key === "_budget") continue;
+        const val = node[key];
+        if (isPlainObject(val) || Array.isArray(val)) {
+          stack.push({ node: val, parentKey: key });
+        }
+      }
+      for (const key of keys) {
+        if (key === "_budget") continue;
+        const val = node[key];
+        if (typeof val === "string" && val.length > 0 && !isProtectedKey(key)) {
+          refs.push({
+            kind: "object",
+            container: node,
+            key,
+            tier: FREE_TEXT_KEYS.has(key) ? 0 : 1,
+            byteLength: Buffer.byteLength(val, "utf8"),
+            currentJsonBytes: Buffer.byteLength(JSON.stringify(val), "utf8"),
+          });
+        }
+      }
+    }
+  }
+
+  refs.sort((a, b) => a.tier - b.tier || b.byteLength - a.byteLength);
+  return refs;
+}
+
+interface BudgetSerializationState {
+  serialized: string;
+  estimatedTokens: number;
+  byteLength: number;
+}
+
+function serializeWithBudgetMeta(
+  root: Record<string, unknown>,
+  maxTokens: number,
+  omittedItems: number,
+  narrowingHint: string = BUDGET_NARROWING_HINT,
+): BudgetSerializationState {
+  let est = 0;
+  let serialized = "";
+  let byteLength = 0;
+  for (let pass = 0; pass < 4; pass += 1) {
+    const meta: BudgetTruncationMeta = {
+      truncated: true,
+      max_tokens: maxTokens,
+      estimated_tokens: est,
+      omitted_items: omittedItems,
+      narrowing_hint: narrowingHint,
+    };
+    safeSetProperty(root, "_budget", meta);
+    serialized = JSON.stringify(root);
+    byteLength = Buffer.byteLength(serialized, "utf8");
+    const nextEst = Math.ceil(byteLength / 4);
+    if (nextEst === est) break;
+    est = nextEst;
+  }
+  return { serialized, estimatedTokens: est, byteLength };
+}
+
 function truncateStringRefs(
   root: Record<string, unknown>,
   refs: readonly StringRef[],
   maxTokens: number,
+  maxBytes: number,
   omittedItems: number,
-  initialState: { serialized: string; estimatedTokens: number },
+  narrowingHint: string,
+  initialState: BudgetSerializationState,
   minPrefix: number,
-): { serialized: string; estimatedTokens: number } {
+): { state: BudgetSerializationState; modified: boolean } {
   let state = initialState;
+  let currentTotalBytes = state.byteLength;
+  let dirty = false;
+  let modified = false;
+
   for (const ref of refs) {
-    if (state.estimatedTokens <= maxTokens) break;
+    if (!dirty && state.estimatedTokens <= maxTokens) break;
     if (minPrefix >= 0) {
-      if (ref.originalChars.length < SOFT_TRUNCATE_MIN_LENGTH) continue;
+      if (ref.byteLength < SOFT_TRUNCATE_MIN_LENGTH) {
+        const chars = getOriginalChars(ref);
+        if (chars.length < SOFT_TRUNCATE_MIN_LENGTH) continue;
+      } else if (getOriginalChars(ref).length < SOFT_TRUNCATE_MIN_LENGTH) {
+        continue;
+      }
     } else if (ref.truncatedPrefix === -1) {
       continue;
     }
 
+    const originalChars = getOriginalChars(ref);
     const hi =
       ref.truncatedPrefix !== undefined
         ? ref.truncatedPrefix - 1
-        : ref.originalChars.length - 1;
+        : originalChars.length - 1;
     if (hi < minPrefix) continue;
 
-    writeStringRef(ref, truncateCharsToPrefix(ref.originalChars, minPrefix));
-    const floorProbe = serializeWithBudgetMeta(root, maxTokens, omittedItems);
+    const floorStr = truncateCharsToPrefix(originalChars, minPrefix);
+    const floorJsonBytes = Buffer.byteLength(JSON.stringify(floorStr), "utf8");
+    const maxSaved = ref.currentJsonBytes - floorJsonBytes;
+    if (maxSaved <= 0) continue;
+
+    // Fast path: if even the floor still exceeds maxBytes with margin, skip
+    // full-root JSON.stringify and decrement tracked bytes in O(1).
+    if (currentTotalBytes - maxSaved > maxBytes + FAST_PATH_BYTE_MARGIN) {
+      writeStringRef(ref, floorStr);
+      ref.truncatedPrefix = minPrefix;
+      ref.currentJsonBytes = floorJsonBytes;
+      currentTotalBytes -= maxSaved;
+      dirty = true;
+      modified = true;
+      continue;
+    }
+
+    writeStringRef(ref, floorStr);
+    const floorProbe = serializeWithBudgetMeta(
+      root,
+      maxTokens,
+      omittedItems,
+      narrowingHint,
+    );
+    dirty = false;
+    modified = true;
     if (floorProbe.estimatedTokens > maxTokens) {
       ref.truncatedPrefix = minPrefix;
+      ref.currentJsonBytes = floorJsonBytes;
       state = floorProbe;
+      currentTotalBytes = floorProbe.byteLength;
       continue;
     }
 
@@ -637,8 +1215,13 @@ function truncateStringRefs(
     let best = minPrefix;
     while (lo <= upper) {
       const mid = Math.floor((lo + upper) / 2);
-      writeStringRef(ref, truncateCharsToPrefix(ref.originalChars, mid));
-      const probe = serializeWithBudgetMeta(root, maxTokens, omittedItems);
+      writeStringRef(ref, truncateCharsToPrefix(originalChars, mid));
+      const probe = serializeWithBudgetMeta(
+        root,
+        maxTokens,
+        omittedItems,
+        narrowingHint,
+      );
       if (probe.estimatedTokens <= maxTokens) {
         best = mid;
         lo = mid + 1;
@@ -646,51 +1229,40 @@ function truncateStringRefs(
         upper = mid - 1;
       }
     }
-    writeStringRef(ref, truncateCharsToPrefix(ref.originalChars, best));
+    const chosen = truncateCharsToPrefix(originalChars, best);
+    writeStringRef(ref, chosen);
     ref.truncatedPrefix = best;
-    state = serializeWithBudgetMeta(root, maxTokens, omittedItems);
+    ref.currentJsonBytes = Buffer.byteLength(JSON.stringify(chosen), "utf8");
+    state = serializeWithBudgetMeta(
+      root,
+      maxTokens,
+      omittedItems,
+      narrowingHint,
+    );
     break;
   }
-  return state;
-}
 
-function serializeWithBudgetMeta(
-  root: Record<string, unknown>,
-  maxTokens: number,
-  omittedItems: number,
-): { serialized: string; estimatedTokens: number } {
-  let est = 0;
-  let serialized = "";
-  for (let pass = 0; pass < 4; pass += 1) {
-    const meta: BudgetTruncationMeta = {
-      truncated: true,
-      max_tokens: maxTokens,
-      estimated_tokens: est,
-      omitted_items: omittedItems,
-      narrowing_hint: BUDGET_NARROWING_HINT,
-    };
-    safeSetProperty(root, "_budget", meta);
-    serialized = JSON.stringify(root);
-    const nextEst = estimateTokens(serialized);
-    if (nextEst === est) break;
-    est = nextEst;
+  if (dirty) {
+    state = serializeWithBudgetMeta(
+      root,
+      maxTokens,
+      omittedItems,
+      narrowingHint,
+    );
   }
-  return { serialized, estimatedTokens: est };
+  return { state, modified };
 }
 
 export function applyMaxTokens(
   value: unknown,
   maxTokens: number,
 ): { value: unknown; serialized: string } {
-  if (value === undefined) {
-    return { value: null, serialized: "null" };
-  }
-  const initial = JSON.stringify(value);
-  if (initial === undefined) {
-    return { value: null, serialized: "null" };
-  }
+  const { serialized: initial, normalized } = serializeJsonInput(value);
   if (estimateTokens(initial) <= maxTokens) {
-    return { value, serialized: initial };
+    return {
+      value: normalized ? JSON.parse(initial) : value,
+      serialized: initial,
+    };
   }
 
   const cloned: unknown = JSON.parse(initial);
@@ -703,37 +1275,103 @@ export function applyMaxTokens(
     root = { value: cloned };
   }
 
+  const maxBytes = maxTokens * 4;
   let omittedItems = 0;
-  let state = serializeWithBudgetMeta(root, maxTokens, omittedItems);
+  let narrowingHint = BUDGET_NARROWING_HINT;
+  let state = serializeWithBudgetMeta(
+    root,
+    maxTokens,
+    omittedItems,
+    narrowingHint,
+  );
+  let currentTotalBytes = state.byteLength;
+
+  // Measure the tree once iteratively in O(N). Because parent arrays always
+  // have strictly larger serialized byte length than descendant arrays, sorting
+  // by byteLength descending is a strict topological order (parents first).
+  const initialMeasured = measureJsonTree(root, true);
+  const arrayNodes = initialMeasured.arrays;
 
   // Pass 1: Deterministically trim live array tails while keeping head items.
-  // Re-collect live arrays each step so detaching parent elements never mutates
-  // or counts descendant arrays that are no longer reachable from root.
-  while (state.estimatedTokens > maxTokens) {
-    const arr = collectMutableArrays(root).find(
-      (candidate) => candidate.length > 1,
-    );
-    if (!arr) break;
-    const original = arr.slice();
-    arr.length = 0;
-    arr.push(original[0]);
-    const minOmitted = omittedItems + (original.length - 1);
-    const minProbe = serializeWithBudgetMeta(root, maxTokens, minOmitted);
-    if (minProbe.estimatedTokens > maxTokens) {
-      omittedItems = minOmitted;
-      state = minProbe;
+  let pass1Dirty = false;
+  let pass1Modified = false;
+  for (const node of arrayNodes) {
+    if (!pass1Dirty && state.estimatedTokens <= maxTokens) break;
+    if (
+      node.parentArray !== null &&
+      (node.parentArray.detached ||
+        node.parentIndex >= node.parentArray.arr.length)
+    ) {
+      node.detached = true;
+      continue;
+    }
+    const { arr, elemByteLengths } = node;
+    const originalLen = arr.length;
+    if (originalLen <= 1) continue;
+
+    const firstElemBytes = elemByteLengths[0] ?? 0;
+    const maxSaved = node.byteLength - (2 + firstElemBytes);
+
+    // Fast path: even keeping 1 element still exceeds maxBytes with margin.
+    if (currentTotalBytes - maxSaved > maxBytes + FAST_PATH_BYTE_MARGIN) {
+      arr.length = 1;
+      omittedItems += originalLen - 1;
+      currentTotalBytes -= maxSaved;
+      pass1Dirty = true;
+      pass1Modified = true;
       continue;
     }
 
-    let lo = 2;
-    let hi = original.length - 1;
+    const original = arr.slice();
+    arr.length = 1;
+    pass1Modified = true;
+    const minOmitted = omittedItems + (originalLen - 1);
+    const minProbe = serializeWithBudgetMeta(
+      root,
+      maxTokens,
+      minOmitted,
+      narrowingHint,
+    );
+    pass1Dirty = false;
+    if (minProbe.estimatedTokens > maxTokens) {
+      omittedItems = minOmitted;
+      state = minProbe;
+      currentTotalBytes = minProbe.byteLength;
+      continue;
+    }
+
+    // Use exact element byte lengths to narrow the binary-search interval to
+    // the few candidate lengths around maxBytes before calling JSON.stringify.
+    const baseWithoutArr = minProbe.byteLength - (2 + firstElemBytes);
+    let prefixElemSum = firstElemBytes;
+    let loBound = 1;
+    let hiBound = 1;
+    for (let k = 2; k < originalLen; k += 1) {
+      prefixElemSum += elemByteLengths[k - 1] ?? 0;
+      const estimatedTotal = baseWithoutArr + 2 + prefixElemSum + (k - 1);
+      if (estimatedTotal <= maxBytes - FAST_PATH_BYTE_MARGIN) {
+        loBound = k;
+      }
+      if (estimatedTotal <= maxBytes + FAST_PATH_BYTE_MARGIN) {
+        hiBound = k;
+      } else {
+        break;
+      }
+    }
+
+    let lo = Math.max(1, loBound);
+    let hi = Math.min(originalLen - 1, hiBound);
     let best = 1;
     while (lo <= hi) {
       const mid = Math.floor((lo + hi) / 2);
-      arr.length = 0;
-      arr.push(...original.slice(0, mid));
-      const candidateOmitted = omittedItems + (original.length - mid);
-      const probe = serializeWithBudgetMeta(root, maxTokens, candidateOmitted);
+      setArrayPrefix(arr, original, mid);
+      const candidateOmitted = omittedItems + (originalLen - mid);
+      const probe = serializeWithBudgetMeta(
+        root,
+        maxTokens,
+        candidateOmitted,
+        narrowingHint,
+      );
       if (probe.estimatedTokens <= maxTokens) {
         best = mid;
         lo = mid + 1;
@@ -741,99 +1379,188 @@ export function applyMaxTokens(
         hi = mid - 1;
       }
     }
-    arr.length = 0;
-    arr.push(...original.slice(0, best));
-    omittedItems += original.length - best;
-    state = serializeWithBudgetMeta(root, maxTokens, omittedItems);
+    setArrayPrefix(arr, original, best);
+    omittedItems += originalLen - best;
+    state = serializeWithBudgetMeta(
+      root,
+      maxTokens,
+      omittedItems,
+      narrowingHint,
+    );
+    break;
+  }
+  if (pass1Dirty) {
+    state = serializeWithBudgetMeta(
+      root,
+      maxTokens,
+      omittedItems,
+      narrowingHint,
+    );
+    currentTotalBytes = state.byteLength;
   }
 
   // Pass 2: Deterministically truncate non-protected string fields (free-text
   // fields first, then other non-protected strings), never corrupting protected
-  // identifiers, timestamps, cursors, or core schema fields.
+  // identifiers, timestamps, cursors, versions, or core schema fields.
+  let pass2Modified = false;
   if (state.estimatedTokens > maxTokens) {
     const allRefs = collectMutableStrings(root);
     const freeTextRefs = allRefs.filter((ref) => ref.tier === 0);
     const otherRefs = allRefs.filter((ref) => ref.tier === 1);
 
-    state = truncateStringRefs(
-      root,
-      freeTextRefs,
-      maxTokens,
-      omittedItems,
-      state,
-      SOFT_TRUNCATE_PREFIX_CHARS,
-    );
-    if (state.estimatedTokens > maxTokens) {
-      state = truncateStringRefs(
+    for (const [refs, minPrefix] of [
+      [freeTextRefs, SOFT_TRUNCATE_PREFIX_CHARS],
+      [freeTextRefs, -1],
+      [otherRefs, SOFT_TRUNCATE_PREFIX_CHARS],
+      [otherRefs, -1],
+    ] as const) {
+      if (state.estimatedTokens <= maxTokens) break;
+      const res = truncateStringRefs(
         root,
-        freeTextRefs,
+        refs,
         maxTokens,
+        maxBytes,
         omittedItems,
+        narrowingHint,
         state,
-        -1,
+        minPrefix,
       );
-    }
-    if (state.estimatedTokens > maxTokens) {
-      state = truncateStringRefs(
-        root,
-        otherRefs,
-        maxTokens,
-        omittedItems,
-        state,
-        SOFT_TRUNCATE_PREFIX_CHARS,
-      );
-    }
-    if (state.estimatedTokens > maxTokens) {
-      state = truncateStringRefs(
-        root,
-        otherRefs,
-        maxTokens,
-        omittedItems,
-        state,
-        -1,
-      );
+      state = res.state;
+      currentTotalBytes = state.byteLength;
+      if (res.modified) pass2Modified = true;
     }
   }
 
   // Pass 3: If still over budget, trim remaining live 1-element arrays to 0.
-  const emptiedArrays = new WeakSet<unknown[]>();
-  while (state.estimatedTokens > maxTokens) {
-    const arr = collectMutableArrays(root).find(
-      (candidate) => candidate.length > 0,
-    );
-    if (!arr) break;
-    omittedItems += arr.length;
-    arr.length = 0;
-    emptiedArrays.add(arr);
-    state = serializeWithBudgetMeta(root, maxTokens, omittedItems);
+  let pass3Modified = false;
+  if (state.estimatedTokens > maxTokens) {
+    const postPass2Bytes =
+      pass1Modified || pass2Modified
+        ? measureJsonTree(root, false).containerBytes
+        : null;
+    let pass3Dirty = false;
+    for (const node of arrayNodes) {
+      if (!pass3Dirty && state.estimatedTokens <= maxTokens) break;
+      if (node.detached) continue;
+      if (
+        node.parentArray !== null &&
+        (node.parentArray.detached ||
+          node.parentIndex >= node.parentArray.arr.length)
+      ) {
+        node.detached = true;
+        continue;
+      }
+      if (node.arr.length === 0) continue;
+
+      const currentArrBytes =
+        postPass2Bytes?.get(node.arr) ??
+        (node.arr.length === 1
+          ? 2 + (node.elemByteLengths[0] ?? 0)
+          : node.byteLength);
+      const savedBytes = Math.max(0, currentArrBytes - 2);
+      omittedItems += node.arr.length;
+      node.arr.length = 0;
+      pass3Modified = true;
+
+      if (currentTotalBytes - savedBytes > maxBytes + FAST_PATH_BYTE_MARGIN) {
+        currentTotalBytes -= savedBytes;
+        pass3Dirty = true;
+        continue;
+      }
+
+      state = serializeWithBudgetMeta(
+        root,
+        maxTokens,
+        omittedItems,
+        narrowingHint,
+      );
+      currentTotalBytes = state.byteLength;
+      pass3Dirty = false;
+    }
+    if (pass3Dirty) {
+      state = serializeWithBudgetMeta(
+        root,
+        maxTokens,
+        omittedItems,
+        narrowingHint,
+      );
+      currentTotalBytes = state.byteLength;
+    }
   }
 
   // Pass 4: Last-resort shed top-level fields in strict priority order so core
-  // envelope fields survive whenever possible while keeping JSON within budget.
+  // envelope and room_id fields survive whenever possible while keeping JSON
+  // strictly within budget.
   if (state.estimatedTokens > maxTokens) {
+    const entryBytes =
+      pass1Modified || pass2Modified || pass3Modified
+        ? measureJsonTree(root, false).rootEntryBytes
+        : initialMeasured.rootEntryBytes;
     const droppableKeys = Object.keys(root)
       .filter((key) => key !== "_budget")
       .sort((a, b) => {
         const tierDiff = getPass4DropTier(a) - getPass4DropTier(b);
         if (tierDiff !== 0) return tierDiff;
-        const sizeA =
-          Buffer.byteLength(JSON.stringify(a), "utf8") +
-          1 +
-          safeJsonByteLength(root[a]);
-        const sizeB =
-          Buffer.byteLength(JSON.stringify(b), "utf8") +
-          1 +
-          safeJsonByteLength(root[b]);
-        return sizeB - sizeA;
+        return (entryBytes.get(b) ?? 0) - (entryBytes.get(a) ?? 0);
       });
+
+    let pass4Dirty = false;
     for (const key of droppableKeys) {
-      if (state.estimatedTokens <= maxTokens) break;
-      const droppedValue = root[key];
-      delete root[key];
-      if (!(Array.isArray(droppedValue) && emptiedArrays.has(droppedValue))) {
-        omittedItems += 1;
+      if (!pass4Dirty && state.estimatedTokens <= maxTokens) break;
+
+      // Before dropping core scope/envelope keys (room_id, id, seq, type,
+      // occurred_at), shorten narrowing_hint so core fields fit tight budgets.
+      if (
+        getPass4DropTier(key) >= 3 &&
+        narrowingHint !== COMPACT_BUDGET_NARROWING_HINT
+      ) {
+        if (pass4Dirty) {
+          state = serializeWithBudgetMeta(
+            root,
+            maxTokens,
+            omittedItems,
+            narrowingHint,
+          );
+          pass4Dirty = false;
+          if (state.estimatedTokens <= maxTokens) break;
+        }
+        narrowingHint = COMPACT_BUDGET_NARROWING_HINT;
+        state = serializeWithBudgetMeta(
+          root,
+          maxTokens,
+          omittedItems,
+          narrowingHint,
+        );
+        currentTotalBytes = state.byteLength;
+        if (state.estimatedTokens <= maxTokens) break;
       }
-      state = serializeWithBudgetMeta(root, maxTokens, omittedItems);
+
+      const saved = entryBytes.get(key) ?? 0;
+      delete root[key];
+      omittedItems += 1;
+
+      if (currentTotalBytes - saved > maxBytes + FAST_PATH_BYTE_MARGIN) {
+        currentTotalBytes -= saved;
+        pass4Dirty = true;
+        continue;
+      }
+
+      state = serializeWithBudgetMeta(
+        root,
+        maxTokens,
+        omittedItems,
+        narrowingHint,
+      );
+      currentTotalBytes = state.byteLength;
+      pass4Dirty = false;
+    }
+    if (pass4Dirty) {
+      state = serializeWithBudgetMeta(
+        root,
+        maxTokens,
+        omittedItems,
+        narrowingHint,
+      );
     }
   }
 
