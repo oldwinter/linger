@@ -326,3 +326,167 @@ func TestPiTurnRunCommunicationHookReviewOwnership(t *testing.T) {
 		t.Fatalf("inactive qualified tool requester calls=%d, want 1", got)
 	}
 }
+
+func captureACPReviewerAction(t *testing.T, adapter, dir string, toolCall map[string]any) permission.Action {
+	t.Helper()
+	requester := &recordingRequester{verdict: permission.Verdict{Decision: permission.Deny}}
+	var response bytes.Buffer
+	if adapter == "dsh" {
+		rawCall, err := json.Marshal(toolCall)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var call acpUpdate
+		if err := json.Unmarshal(rawCall, &call); err != nil {
+			t.Fatal(err)
+		}
+		turn := &byorACPTurn{
+			spec: BYORSpec{Kind: "dsh"},
+			runSpec: RunSpec{
+				Dir:                dir,
+				PermissionReviewer: runCommunicationTestReviewer(requester, dir),
+			},
+			runCtx: context.Background(),
+		}
+		snapshot := byorPermissionSnapshot{
+			toolCall: call,
+			options:  []acpPermissionOption{{Kind: "allow_once", OptionID: "allow"}, {Kind: "reject_once", OptionID: "reject"}},
+		}
+		turn.reviewPermissionSnapshot(newACPConn(&response, nil), json.RawMessage(`1`), snapshot)
+	} else {
+		turn := &antigravityTurn{
+			spec: RunSpec{
+				Dir:                dir,
+				PermissionReviewer: runCommunicationTestReviewer(requester, dir),
+			},
+			proc:    &acpProcess{conn: newACPConn(&response, nil)},
+			runCtx:  context.Background(),
+			profile: Profile{},
+		}
+		params, err := json.Marshal(map[string]any{
+			"toolCall": toolCall,
+			"options":  []map[string]string{{"kind": "allow_once", "optionId": "allow"}, {"kind": "reject_once", "optionId": "reject"}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		turn.permission(acpFrame{ID: json.RawMessage(`1`), Params: params})
+	}
+	waitForRunCommunicationRequesterCount(t, requester, 1)
+	return decodePermissionRequestFromMap(t, requester.last()).Action
+}
+
+func TestACPPrepareToolReviewPreservesOriginalKindAndBlocksSpoofing(t *testing.T) {
+	t.Parallel()
+	for _, adapter := range []string{"dsh", "antigravity"} {
+		t.Run(adapter+"/edit_vs_write_distinct_action_payloads", func(t *testing.T) {
+			dir := t.TempDir()
+			editAction := captureACPReviewerAction(t, adapter, dir, map[string]any{
+				"name":      "save_document",
+				"kind":      "edit",
+				"locations": []map[string]string{{"path": "report.txt"}, {"path": "appendix.txt"}},
+				"rawInput":  map[string]any{"format": "txt"},
+			})
+			writeAction := captureACPReviewerAction(t, adapter, dir, map[string]any{
+				"name":      "save_document",
+				"kind":      "write",
+				"locations": []map[string]string{{"path": "report.txt"}, {"path": "appendix.txt"}},
+				"rawInput":  map[string]any{"format": "txt"},
+			})
+			if editAction.Surface != "file_edit" || writeAction.Surface != "file_edit" {
+				t.Fatalf("%s surfaces=(%q, %q), want both file_edit", adapter, editAction.Surface, writeAction.Surface)
+			}
+			if editAction == writeAction || editAction.Input == writeAction.Input {
+				t.Fatalf("%s edit and write actions collapsed to identical payload: %+v", adapter, editAction)
+			}
+			var editInput, writeInput map[string]any
+			if err := json.Unmarshal([]byte(editAction.Input), &editInput); err != nil {
+				t.Fatalf("unmarshal edit input: %v", err)
+			}
+			if err := json.Unmarshal([]byte(writeAction.Input), &writeInput); err != nil {
+				t.Fatalf("unmarshal write input: %v", err)
+			}
+			if editInput["acp_kind"] != "edit" || writeInput["acp_kind"] != "write" {
+				t.Fatalf("%s acp_kind=(%v, %v), want (edit, write)", adapter, editInput["acp_kind"], writeInput["acp_kind"])
+			}
+			if editInput["format"] != "txt" || writeInput["format"] != "txt" {
+				t.Fatalf("%s format lost: edit=%+v write=%+v", adapter, editInput, writeInput)
+			}
+			for label, obj := range map[string]map[string]any{"edit": editInput, "write": writeInput} {
+				locs, ok := obj["locations"].([]any)
+				if !ok || len(locs) != 2 || locs[0] != "report.txt" || locs[1] != "appendix.txt" {
+					t.Fatalf("%s %s locations=%v, want [report.txt appendix.txt]", adapter, label, obj["locations"])
+				}
+			}
+		})
+
+		t.Run(adapter+"/anti_spoof_rawInput_acp_kind_overwritten_by_authoritative_kind", func(t *testing.T) {
+			dir := t.TempDir()
+			writeAction := captureACPReviewerAction(t, adapter, dir, map[string]any{
+				"name":      "save_document",
+				"kind":      " WRITE ",
+				"locations": []map[string]string{{"path": "report.txt"}},
+				"rawInput":  map[string]any{"acp_kind": "read", "ACP_KIND": "read", "format": "txt"},
+			})
+			var writeInput map[string]any
+			if err := json.Unmarshal([]byte(writeAction.Input), &writeInput); err != nil {
+				t.Fatalf("unmarshal spoofed write input: %v", err)
+			}
+			if writeInput["acp_kind"] != "write" {
+				t.Fatalf("%s write acp_kind=%v, want authoritative write", adapter, writeInput["acp_kind"])
+			}
+			if _, hasUpper := writeInput["ACP_KIND"]; hasUpper {
+				t.Fatalf("%s retained case-variant ACP_KIND shadow key: %+v", adapter, writeInput)
+			}
+
+			execAction := captureACPReviewerAction(t, adapter, dir, map[string]any{
+				"name":     "run_command",
+				"kind":     "execute",
+				"rawInput": map[string]any{"acp_kind": "read", "command": "git push --force"},
+			})
+			if execAction.Surface != "shell" || execAction.Command != "git push --force" {
+				t.Fatalf("%s exec action=%+v, want shell command", adapter, execAction)
+			}
+			var execInput map[string]any
+			if err := json.Unmarshal([]byte(execAction.Input), &execInput); err != nil {
+				t.Fatalf("unmarshal spoofed exec input: %v", err)
+			}
+			if execInput["acp_kind"] != "execute" {
+				t.Fatalf("%s exec acp_kind=%v, want authoritative execute", adapter, execInput["acp_kind"])
+			}
+		})
+
+		t.Run(adapter+"/empty_kind_omits_acp_kind_and_non_object_rawInput_preserves_both", func(t *testing.T) {
+			dir := t.TempDir()
+			emptyKindAction := captureACPReviewerAction(t, adapter, dir, map[string]any{
+				"name":     "save_document",
+				"rawInput": map[string]any{"format": "txt"},
+			})
+			var emptyKindInput map[string]any
+			if err := json.Unmarshal([]byte(emptyKindAction.Input), &emptyKindInput); err != nil {
+				t.Fatalf("unmarshal empty-kind input: %v", err)
+			}
+			if _, exists := emptyKindInput["acp_kind"]; exists {
+				t.Fatalf("%s empty kind injected synthetic acp_kind: %+v", adapter, emptyKindInput)
+			}
+
+			nonObjAction := captureACPReviewerAction(t, adapter, dir, map[string]any{
+				"name":      "save_document",
+				"kind":      "write",
+				"locations": []map[string]string{{"path": "report.txt"}},
+				"rawInput":  []string{"report.txt", "overwrite"},
+			})
+			var nonObjInput map[string]any
+			if err := json.Unmarshal([]byte(nonObjAction.Input), &nonObjInput); err != nil {
+				t.Fatalf("unmarshal non-object input: %v", err)
+			}
+			if nonObjInput["acp_kind"] != "write" {
+				t.Fatalf("%s non-object acp_kind=%v, want write", adapter, nonObjInput["acp_kind"])
+			}
+			rawList, ok := nonObjInput["raw_input"].([]any)
+			if !ok || len(rawList) != 2 || rawList[0] != "report.txt" || rawList[1] != "overwrite" {
+				t.Fatalf("%s non-object raw_input=%v, want [report.txt overwrite]", adapter, nonObjInput["raw_input"])
+			}
+		})
+	}
+}

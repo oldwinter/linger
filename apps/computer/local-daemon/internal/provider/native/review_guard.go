@@ -614,6 +614,28 @@ func prepareToolReview(
 			input["locations"] = locationPaths
 		}
 	}
+	if len(rawInput) == 0 {
+		if trimmedRaw := strings.TrimSpace(string(call.RawInput)); trimmedRaw != "" {
+			var decodedRaw any
+			if json.Unmarshal(call.RawInput, &decodedRaw) != nil {
+				input["raw_input"] = trimmedRaw
+			} else if decodedRaw != nil {
+				if obj, isObj := decodedRaw.(map[string]any); !isObj || len(obj) > 0 {
+					input["raw_input"] = decodedRaw
+				}
+			}
+		}
+	}
+	if acpKind := strings.ToLower(strings.TrimSpace(call.Kind)); acpKind != "" {
+		// Always overwrite any caller-supplied acp_kind (and remove case-variant
+		// keys) so rawInput can never spoof or shadow the authoritative ACP kind.
+		for key := range input {
+			if strings.EqualFold(key, "acp_kind") && key != "acp_kind" {
+				delete(input, key)
+			}
+		}
+		input["acp_kind"] = acpKind
+	}
 	encoded, _ := json.Marshal(input)
 	trimmedTranscript := permission.Trim(transcript)
 
