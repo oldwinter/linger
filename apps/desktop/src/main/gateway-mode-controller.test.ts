@@ -2074,6 +2074,21 @@ describe("GatewayModeController", () => {
     expect(config.get().standaloneGatewaySetup).toBe(true);
     expect(config.get().appMode).toBe("gateway");
 
+    // Calling completeStandaloneUpgrade before enrollment completes MUST fail closed.
+    const unenrolledUpgrade = await ctrl.completeStandaloneUpgrade();
+    expect(unenrolledUpgrade.ok).toBe(false);
+    if (!unenrolledUpgrade.ok) {
+      expect(unenrolledUpgrade.code).toBe("INVALID_REQUEST");
+    }
+    expect(config.get().standaloneGatewaySetup).toBe(true);
+    expect(config.get().appMode).toBe("gateway");
+    expect(ctrl.getState().installKind).toBe("standalone");
+    expect(ctrl.getState().phase).toBe("gateway");
+
+    // Simulate completed enrollment before finalizing standalone upgrade.
+    config.update({ computerId: "cmp_enrolled", localServer: true });
+    stopStandalone.mockClear();
+
     // P2-4: If restoring coreModules fails during completeStandaloneUpgrade,
     // config and state MUST stay cleanly in standalone gateway (no premature commit).
     vi.mocked(
@@ -2081,20 +2096,183 @@ describe("GatewayModeController", () => {
     ).mockRejectedValueOnce(new Error("core module resume failed"));
     const failedUpgrade = await ctrl.completeStandaloneUpgrade();
     expect(failedUpgrade.ok).toBe(false);
+    expect(stopStandalone).toHaveBeenCalledWith("standalone_upgrade_complete");
     expect(config.get().standaloneGatewaySetup).toBe(true);
     expect(config.get().appMode).toBe("gateway");
     expect(ctrl.getState().installKind).toBe("standalone");
     expect(ctrl.getState().phase).toBe("gateway");
 
-    // completeStandaloneUpgrade restores modules and exits console BEFORE committing config.
+    // completeStandaloneUpgrade stops standalone daemon, restores modules, and exits console BEFORE committing config.
     const completed = await ctrl.completeStandaloneUpgrade();
     expect(completed.ok).toBe(true);
+    expect(stopStandalone).toHaveBeenCalledTimes(2);
     expect(config.get().standaloneGatewaySetup).toBe(false);
     expect(config.get().appMode).toBe("full");
+    expect(ctrl.getState().appMode).toBe("full");
+    expect(ctrl.getState().installKind).toBe("managed");
     expect(ctrl.getState().phase).toBe("full");
     expect(fake.targets.windows!.exitGatewayConsole).toHaveBeenCalledTimes(1);
     expect(
       fake.targets.coreModules!.setGatewayModeSuspended,
     ).toHaveBeenLastCalledWith(false);
+  });
+
+  it("fails closed in completeStandaloneUpgrade when unenrolled, when stopping standalone daemon fails, or when enrollment clears mid-upgrade (#2686)", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "linger-gw-upgrade-2686-"));
+    tempDirs.push(dir);
+    const config = new ConfigStore(path.join(dir, "config.json"), {
+      appMode: "gateway",
+      standaloneGatewaySetup: true,
+    });
+    const bus = new EventBus();
+    const ctx: ModuleContext = {
+      config,
+      bus,
+      log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      get: () => {
+        throw new Error("not used");
+      },
+    };
+    const fake = createFakeTargets();
+    const callOrder: string[] = [];
+    let stopImpl: (reason?: string) => Promise<void> = async () => {
+      callOrder.push(
+        `stop:${config.get().appMode}:${String(config.get().standaloneGatewaySetup)}`,
+      );
+    };
+    const stopStandalone = vi.fn((reason?: string) => stopImpl(reason));
+    const ensureStandalone = vi.fn(async () => true);
+
+    vi.mocked(
+      fake.targets.coreModules!.setGatewayModeSuspended,
+    ).mockImplementation(async (suspended) => {
+      callOrder.push(`modules:${suspended ? "suspend" : "restore"}`);
+    });
+    vi.mocked(fake.targets.windows!.exitGatewayConsole).mockImplementation(
+      () => {
+        callOrder.push(
+          `exitConsole:${config.get().appMode}:${String(config.get().standaloneGatewaySetup)}`,
+        );
+      },
+    );
+
+    const ctrl = new GatewayModeController({
+      resolveTargets: () => ({
+        ...fake.targets,
+        daemon: {
+          ...fake.targets.daemon!,
+          ensureStandaloneGatewayStarted: ensureStandalone,
+          stopStandaloneGateway: stopStandalone,
+        },
+      }),
+      now: () => "2026-12-27T02:00:00.000Z",
+    });
+    await ctrl.start(ctx);
+    expect(ctrl.getState()).toMatchObject({
+      appMode: "gateway",
+      installKind: "standalone",
+      phase: "gateway",
+    });
+    callOrder.length = 0;
+
+    // 1. Unenrolled (computerId & localServer undefined) -> fail closed, no mutations, no daemon stop.
+    const unenrolled = await ctrl.completeStandaloneUpgrade();
+    expect(unenrolled.ok).toBe(false);
+    if (!unenrolled.ok) expect(unenrolled.code).toBe("INVALID_REQUEST");
+    expect(config.get().appMode).toBe("gateway");
+    expect(config.get().standaloneGatewaySetup).toBe(true);
+    expect(ctrl.getState().appMode).toBe("gateway");
+    expect(ctrl.getState().installKind).toBe("standalone");
+    expect(ctrl.getState().phase).toBe("gateway");
+    expect(stopStandalone).not.toHaveBeenCalled();
+    expect(fake.targets.windows!.exitGatewayConsole).not.toHaveBeenCalled();
+
+    // 2. Partial setup (localServer=true, blank computerId) -> STILL fail closed.
+    config.update({ localServer: true, computerId: "   " });
+    const blankComputer = await ctrl.completeStandaloneUpgrade();
+    expect(blankComputer.ok).toBe(false);
+    if (!blankComputer.ok) expect(blankComputer.code).toBe("INVALID_REQUEST");
+    expect(config.get().appMode).toBe("gateway");
+    expect(config.get().standaloneGatewaySetup).toBe(true);
+    expect(ctrl.getState().installKind).toBe("standalone");
+    expect(stopStandalone).not.toHaveBeenCalled();
+
+    // 3. Enrolled, but stopping standalone daemon fails -> fail closed (no split-brain full commit).
+    config.update({ computerId: "cmp_2686_enrolled", localServer: true });
+    stopImpl = async () => {
+      throw new Error("standalone daemon refused shutdown");
+    };
+    const stopFailed = await ctrl.completeStandaloneUpgrade();
+    expect(stopFailed.ok).toBe(false);
+    if (!stopFailed.ok) {
+      expect(stopFailed.code).toBe("TRANSITION_FAILED");
+      expect(stopFailed.message).toContain(
+        "standalone daemon refused shutdown",
+      );
+    }
+    expect(stopStandalone).toHaveBeenCalledTimes(1);
+    expect(stopStandalone).toHaveBeenCalledWith("standalone_upgrade_complete");
+    expect(config.get().appMode).toBe("gateway");
+    expect(config.get().standaloneGatewaySetup).toBe(true);
+    expect(ctrl.getState().appMode).toBe("gateway");
+    expect(ctrl.getState().installKind).toBe("standalone");
+    expect(ctrl.getState().phase).toBe("gateway");
+    expect(callOrder).toEqual([]);
+
+    // 4. Enrolled when called, but enrollment is cleared while stopStandaloneGateway is awaiting -> abort!
+    stopImpl = async () => {
+      callOrder.push("stop:before-unenroll");
+      config.update({ computerId: undefined });
+    };
+    const clearedMidStop = await ctrl.completeStandaloneUpgrade();
+    expect(clearedMidStop.ok).toBe(false);
+    if (!clearedMidStop.ok) expect(clearedMidStop.code).toBe("INVALID_REQUEST");
+    expect(config.get().appMode).toBe("gateway");
+    expect(config.get().standaloneGatewaySetup).toBe(true);
+    expect(ctrl.getState().appMode).toBe("gateway");
+    expect(ctrl.getState().installKind).toBe("standalone");
+    expect(ctrl.getState().phase).toBe("gateway");
+    expect(callOrder).toEqual(["stop:before-unenroll"]);
+    expect(fake.targets.windows!.exitGatewayConsole).not.toHaveBeenCalled();
+
+    // 5. Enrolled (including remote server where localServer=false) + concurrent duplicate calls:
+    //    stops standalone daemon FIRST (once!), restores modules, exits console, then commits full/managed.
+    config.update({ computerId: "cmp_2686_remote", localServer: false });
+    callOrder.length = 0;
+    stopStandalone.mockClear();
+    let suspended = true;
+    fake.targets.coreModules!.isGatewayModeSuspended = () => suspended;
+    vi.mocked(
+      fake.targets.coreModules!.setGatewayModeSuspended,
+    ).mockImplementation(async (nextSuspended) => {
+      suspended = nextSuspended;
+      callOrder.push(`modules:${nextSuspended ? "suspend" : "restore"}`);
+    });
+    stopImpl = async () => {
+      callOrder.push(
+        `stop:${config.get().appMode}:${String(config.get().standaloneGatewaySetup)}`,
+      );
+    };
+
+    const [firstRes, secondRes] = await Promise.all([
+      ctrl.completeStandaloneUpgrade(),
+      ctrl.completeStandaloneUpgrade(),
+    ]);
+    expect(firstRes.ok).toBe(true);
+    expect(secondRes.ok).toBe(true);
+    expect(stopStandalone).toHaveBeenCalledTimes(1);
+    expect(stopStandalone).toHaveBeenCalledWith("standalone_upgrade_complete");
+    expect(callOrder).toEqual([
+      "stop:gateway:true",
+      "modules:restore",
+      "exitConsole:gateway:true",
+    ]);
+    expect(config.get().appMode).toBe("full");
+    expect(config.get().standaloneGatewaySetup).toBe(false);
+    expect(ctrl.getState()).toMatchObject({
+      appMode: "full",
+      installKind: "managed",
+      phase: "full",
+    });
   });
 });

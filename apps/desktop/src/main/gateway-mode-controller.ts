@@ -10,7 +10,7 @@ import type {
   DesktopUnifiedGatewayResult,
   DesktopUnifiedGatewayStatus,
 } from "../shared/unified-gateway-api.js";
-import { isStandaloneGatewayInstall } from "./config.js";
+import { isStandaloneGatewayInstall, type DesktopConfig } from "./config.js";
 import type { Module, ModuleContext } from "./modules.js";
 
 export const GATEWAY_STOPPED_SERVICES = [
@@ -30,6 +30,14 @@ const DEFAULT_PER_SERVICE_SAVED_BYTES = Math.round(
 );
 const SPA_RENDERER_SAVED_BYTES = 180 * 1024 * 1024;
 const BASELINE_PROBE_TIMEOUT_MS = 1_500;
+
+function hasEnrolledComputerId(
+  config: Pick<DesktopConfig, "computerId">,
+): boolean {
+  return (
+    typeof config.computerId === "string" && config.computerId.trim().length > 0
+  );
+}
 
 export interface GatewayModeResourceSnapshot {
   readonly summary?: {
@@ -1063,17 +1071,21 @@ export class GatewayModeController implements Module {
       };
     }
     const targets = this.#resolveTargets();
-    if (
-      this.#state.installKind === "standalone" &&
-      isStandaloneGatewayInstall(ctx.config.get())
-    ) {
-      return {
-        ok: false,
-        code: "INVALID_REQUEST",
-        message:
-          "Initialize full LingerX before switching out of standalone gateway mode.",
-        state: this.#state,
-      };
+    if (this.#state.installKind === "standalone") {
+      const currentConfig = ctx.config.get();
+      if (
+        isStandaloneGatewayInstall(currentConfig) ||
+        !hasEnrolledComputerId(currentConfig)
+      ) {
+        return {
+          ok: false,
+          code: "INVALID_REQUEST",
+          message:
+            "Initialize full LingerX before switching out of standalone gateway mode.",
+          state: this.#state,
+        };
+      }
+      return this.#completeStandaloneUpgradeSerialized();
     }
     const modulesStillSuspended = Boolean(
       targets.coreModules?.isGatewayModeSuspended?.(),
@@ -1636,8 +1648,15 @@ export class GatewayModeController implements Module {
       };
     }
     const targets = this.#resolveTargets();
-    if (!isStandaloneGatewayInstall(ctx.config.get())) {
-      return this.#exitSerialized();
+    const currentConfig = ctx.config.get();
+    if (!isStandaloneGatewayInstall(currentConfig)) {
+      if (this.#state.installKind === "standalone") {
+        if (hasEnrolledComputerId(currentConfig)) {
+          return this.#completeStandaloneUpgradeSerialized();
+        }
+      } else {
+        return this.#exitSerialized();
+      }
     }
     if (!targets.setupWindow) {
       return {
@@ -1665,16 +1684,133 @@ export class GatewayModeController implements Module {
     const targets = this.#resolveTargets();
     const prevConfig = ctx.config.get();
     const prevState = this.#state;
+
+    // Fail closed if full enrollment has not completed yet so we never switch
+    // to full/managed mode or clear standaloneGatewaySetup without an enrolled computerId.
+    if (!hasEnrolledComputerId(prevConfig)) {
+      ctx.log.warn("gateway_mode.standalone_upgrade_rejected_unenrolled", {
+        has_local_server: prevConfig.localServer === true,
+        standalone_gateway_setup: prevConfig.standaloneGatewaySetup === true,
+      });
+      return {
+        ok: false,
+        code: "INVALID_REQUEST",
+        message:
+          "Complete full LingerX enrollment before finishing standalone gateway upgrade.",
+        state: this.#state,
+      };
+    }
+
     const wasModulesSuspended =
       targets.coreModules?.isGatewayModeSuspended?.() ?? true;
+    const isStandaloneActive =
+      prevState.installKind === "standalone" ||
+      prevConfig.standaloneGatewaySetup === true;
+
+    if (!isStandaloneActive) {
+      if (
+        prevState.phase === "full" &&
+        prevConfig.appMode === "full" &&
+        !wasModulesSuspended
+      ) {
+        return { ok: true, state: this.#state };
+      }
+      return {
+        ok: false,
+        code: "INVALID_REQUEST",
+        message: "Standalone gateway upgrade is not active.",
+        state: this.#state,
+      };
+    }
+
     let restoredModules = false;
     let exitedConsole = false;
     let configCommitted = false;
     try {
+      // Stop any standalone_gateway_only daemon BEFORE restoring modules,
+      // exiting Gateway Console, or committing appMode="full". Fail closed if
+      // stopping fails so a standalone daemon never split-brains alongside full mode.
+      if (targets.daemon) {
+        if (typeof targets.daemon.stopStandaloneGateway !== "function") {
+          throw new Error(
+            "Standalone gateway daemon stop handler is unavailable.",
+          );
+        }
+        await targets.daemon.stopStandaloneGateway(
+          "standalone_upgrade_complete",
+        );
+      }
+
+      if (this.#stopping || !this.#ctx) {
+        return {
+          ok: false,
+          code: "UNAVAILABLE",
+          message: "Gateway Mode controller is stopping.",
+          state: this.#state,
+        };
+      }
+      if (
+        this.#state.phase !== prevState.phase ||
+        this.#state.installKind !== prevState.installKind
+      ) {
+        return {
+          ok: false,
+          code: "INVALID_REQUEST",
+          message:
+            "Gateway Mode state changed before standalone upgrade completed.",
+          state: this.#state,
+        };
+      }
+      if (!hasEnrolledComputerId(ctx.config.get())) {
+        ctx.log.warn(
+          "gateway_mode.standalone_upgrade_aborted_enrollment_cleared",
+        );
+        return {
+          ok: false,
+          code: "INVALID_REQUEST",
+          message:
+            "Enrollment was cleared before standalone gateway upgrade completed.",
+          state: this.#state,
+        };
+      }
+
       if (targets.coreModules) {
         await targets.coreModules.setGatewayModeSuspended(false);
         restoredModules = true;
       }
+
+      if (this.#stopping || !this.#ctx) {
+        if (restoredModules && wasModulesSuspended && targets.coreModules) {
+          await targets.coreModules
+            .setGatewayModeSuspended(true)
+            .catch(() => undefined);
+        }
+        return {
+          ok: false,
+          code: "UNAVAILABLE",
+          message: "Gateway Mode controller is stopping.",
+          state: this.#state,
+        };
+      }
+      if (
+        this.#state.phase !== prevState.phase ||
+        this.#state.installKind !== prevState.installKind ||
+        !hasEnrolledComputerId(ctx.config.get())
+      ) {
+        if (restoredModules && wasModulesSuspended && targets.coreModules) {
+          await targets.coreModules
+            .setGatewayModeSuspended(true)
+            .catch(() => undefined);
+        }
+        return {
+          ok: false,
+          code: "INVALID_REQUEST",
+          message:
+            "Enrollment or gateway state changed before standalone gateway upgrade completed.",
+          state: this.#state,
+        };
+      }
+
       targets.windows?.exitGatewayConsole();
       exitedConsole = true;
 
