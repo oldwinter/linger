@@ -8,6 +8,7 @@ import type {
   DaemonToAgentEnvelope,
   RunnerHello,
   RuntimeConfig,
+  RuntimeHealth,
 } from "@linger/wire-contracts/runner-gateway/types";
 
 import {
@@ -912,6 +913,409 @@ describe("RunnerGateway Agent Runner lifecycle", () => {
       LocalAgentRunnerReadinessError,
     );
     expect(disconnectRemoveSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ["touch", "retain"],
+    ["touch", "revoke"],
+    ["snapshot_send", "retain"],
+    ["snapshot_send", "revoke"],
+  ] as const)(
+    "prevents stale connection diagnostics continuations from polluting a replacement connection during welcome (%s, %s antigravity)",
+    async (pauseAt, antigravityMode) => {
+      const healthyCheck = {
+        state: "healthy",
+        evidence: "terminal_evidence",
+        failure_reason: "none",
+        next: "none",
+      } as const;
+      const makeHealth = (
+        trigger: RuntimeHealth["trigger"],
+      ): RuntimeHealth => ({
+        overall_state: "healthy",
+        trigger,
+        model: healthyCheck,
+        communication: healthyCheck,
+        execution: healthyCheck,
+        files: healthyCheck,
+        permissions: healthyCheck,
+      });
+      const diagnosticsWithCodexHealth = (
+        ready: readonly ("codex" | "antigravity")[],
+        trigger: RuntimeHealth["trigger"],
+      ): RunnerHello["runtime_diagnostics"] =>
+        runtimeDiagnostics({ ready }).map((diag) =>
+          diag.type === "codex"
+            ? { ...diag, health: makeHealth(trigger) }
+            : diag,
+        ) as unknown as RunnerHello["runtime_diagnostics"];
+
+      const gateway = createTestRunnerGateway({
+        heartbeatIntervalMs: 1_000,
+        initialRuntimeDiagnosticsSyncTimeoutMs: 10_000,
+      });
+      placeAgent(
+        gateway,
+        placement({ agentId: "agent-codex", runtime: { type: "codex" } }),
+      );
+      placeAgent(
+        gateway,
+        placement({ agentId: "agent-agy", runtime: { type: "antigravity" } }),
+      );
+      const peer1 = new RecordingPeer();
+      const conn1 = await gateway.acceptConnection(
+        principal(),
+        {
+          ...hello(),
+          daemon_version: "dev",
+          runtimes: ["codex"],
+          runtime_diagnostics: diagnosticsWithCodexHealth(["codex"], "startup"),
+        },
+        peer1,
+      );
+      const initialCodexEnsure = requireCommand(peer1, "agent_runner.ensure");
+      expect(initialCodexEnsure.agent_id).toBe("agent-codex");
+      await acknowledgeReady(conn1, initialCodexEnsure);
+
+      // Advance diagnostics revision to 1 so a health.trigger-only update on
+      // revision 2 exercises the touch-only continuation path cleanly.
+      await conn1.receive({
+        type: "runner.runtime_diagnostics",
+        protocol_version: "2",
+        runner_id: "computer-local",
+        sent_at: "2026-07-30T00:00:01.000Z",
+        revision: 1,
+        runtime_diagnostics: diagnosticsWithCodexHealth(["codex"], "startup"),
+        runtime_diagnostics_pending: true,
+      });
+
+      let markPaused!: () => void;
+      const paused = new Promise<void>((resolve) => {
+        markPaused = resolve;
+      });
+      let releasePaused!: () => void;
+      const pauseGate = new Promise<void>((resolve) => {
+        releasePaused = resolve;
+      });
+
+      if (pauseAt === "touch") {
+        const registry = testRegistryOf(gateway);
+        const originalTouch = registry.touch.bind(registry);
+        vi.spyOn(registry, "touch").mockImplementationOnce(
+          async (computerId, update) => {
+            markPaused();
+            await pauseGate;
+            return originalTouch(computerId, update);
+          },
+        );
+      } else {
+        const originalSend = peer1.send.bind(peer1);
+        vi.spyOn(peer1, "send").mockImplementation(async (envelope) => {
+          if (envelope.type === "runtime.registration.snapshot") {
+            markPaused();
+            await pauseGate;
+          }
+          return originalSend(envelope);
+        });
+      }
+
+      const staleReceive = conn1.receive({
+        type: "runner.runtime_diagnostics",
+        protocol_version: "2",
+        runner_id: "computer-local",
+        sent_at: "2026-07-30T00:00:02.000Z",
+        revision: 2,
+        runtime_diagnostics:
+          pauseAt === "touch"
+            ? diagnosticsWithCodexHealth(["codex"], "manual")
+            : diagnosticsWithCodexHealth(["codex", "antigravity"], "startup"),
+        runtime_diagnostics_pending: pauseAt === "touch",
+      });
+      await paused;
+
+      if (antigravityMode === "revoke") {
+        testRegistryOf(gateway).unplace("agent-agy");
+      }
+
+      // Connect replacement epoch 2 and pause mid-welcome before welcome write completes.
+      let markWelcomePaused!: () => void;
+      const welcomePaused = new Promise<void>((resolve) => {
+        markWelcomePaused = resolve;
+      });
+      let releaseWelcome!: () => void;
+      const welcomeGate = new Promise<void>((resolve) => {
+        releaseWelcome = resolve;
+      });
+      const peer2 = new RecordingPeer();
+      const originalPeer2Send = peer2.send.bind(peer2);
+      vi.spyOn(peer2, "send").mockImplementation(async (envelope) => {
+        await originalPeer2Send(envelope);
+        if (envelope.type === "runner.welcome") {
+          markWelcomePaused();
+          await welcomeGate;
+        }
+      });
+
+      const acceptingConn2 = gateway.acceptConnection(
+        principal(),
+        {
+          ...hello(),
+          daemon_version: "dev",
+          runtimes: ["codex", "antigravity"],
+          runtime_diagnostics: diagnosticsWithCodexHealth(
+            ["codex", "antigravity"],
+            "startup",
+          ),
+        },
+        peer2,
+      );
+      await welcomePaused;
+
+      // Resume epoch 1's paused continuation while epoch 2 is still mid-welcome.
+      releasePaused();
+      await staleReceive.catch(() => undefined);
+      await new Promise((resolve) => setTimeout(resolve, 15));
+
+      // Epoch 2 must NEVER receive agent_runner.ensure (or any other command)
+      // before its own welcome completes.
+      expect(peer2.allSent.map((frame) => frame.type)).toEqual([
+        "runner.welcome",
+      ]);
+
+      // Completing epoch 2's welcome must succeed cleanly without throwing
+      // "Agent Runner desired-state reconciliation is already active".
+      releaseWelcome();
+      const conn2 = await acceptingConn2;
+      const expectedAgentIds =
+        antigravityMode === "retain"
+          ? ["agent-agy", "agent-codex"]
+          : ["agent-codex"];
+      expect(peer2.allSent.map((frame) => frame.type)).toEqual([
+        "runner.welcome",
+        "runtime.registration.snapshot",
+        ...expectedAgentIds.map(() => "agent_runner.ensure"),
+      ]);
+      const epoch2Ensures = commands(peer2, "agent_runner.ensure");
+      expect(epoch2Ensures.map((cmd) => cmd.agent_id)).toEqual(
+        expectedAgentIds,
+      );
+      for (const cmd of epoch2Ensures) {
+        await acknowledgeReady(conn2, cmd);
+      }
+      conn2.disconnect();
+    },
+  );
+
+  it("resolves initial diagnostics waiters promptly with zero dangling abort listeners even when an outbound ensure write stalls", async () => {
+    const trackAbortSignal = () => {
+      const controller = new AbortController();
+      const addSpy = vi.spyOn(controller.signal, "addEventListener");
+      const removeSpy = vi.spyOn(controller.signal, "removeEventListener");
+      return {
+        controller,
+        activeListeners: () =>
+          addSpy.mock.calls.filter(([type]) => type === "abort").length -
+          removeSpy.mock.calls.filter(([type]) => type === "abort").length,
+      };
+    };
+
+    // Sub-case A: pending=false resolves claude, antigravity, and unscoped waiters
+    // immediately even when antigravity's outbound ensure write callback stalls.
+    {
+      const gateway = createTestRunnerGateway({
+        heartbeatIntervalMs: 1_000,
+        initialRuntimeDiagnosticsSyncTimeoutMs: 10_000,
+      });
+      placeAgent(
+        gateway,
+        placement({ agentId: "agent-agy", runtime: { type: "antigravity" } }),
+      );
+      placeAgent(
+        gateway,
+        placement({ agentId: "agent-claude", runtime: { type: "claude" } }),
+      );
+      const peer = new RecordingPeer();
+      const connection = await gateway.acceptConnection(
+        principal(),
+        {
+          ...hello(),
+          daemon_version: "dev",
+          runtimes: ["codex"],
+          runtime_diagnostics: runtimeDiagnostics({ ready: ["codex"] }),
+        },
+        peer,
+      );
+
+      const claudeSignal = trackAbortSignal();
+      const agySignal = trackAbortSignal();
+      const unscopedSignal = trackAbortSignal();
+      const claudeWaiter = gateway.awaitInitialRuntimeDiagnostics(
+        "computer-local",
+        claudeSignal.controller.signal,
+        "claude",
+      );
+      const agyWaiter = gateway.awaitInitialRuntimeDiagnostics(
+        "computer-local",
+        agySignal.controller.signal,
+        "antigravity",
+      );
+      const unscopedWaiter = gateway.awaitInitialRuntimeDiagnostics(
+        "computer-local",
+        unscopedSignal.controller.signal,
+      );
+
+      let markEnsureBlocked!: () => void;
+      const ensureBlocked = new Promise<void>((resolve) => {
+        markEnsureBlocked = resolve;
+      });
+      let releaseEnsure!: () => void;
+      const ensureGate = new Promise<void>((resolve) => {
+        releaseEnsure = resolve;
+      });
+      const origSend = peer.send.bind(peer);
+      vi.spyOn(peer, "send").mockImplementation(async (envelope) => {
+        if (envelope.type === "agent_runner.ensure") {
+          markEnsureBlocked();
+          await ensureGate;
+        }
+        return origSend(envelope);
+      });
+
+      const receivePromise = connection.receive({
+        type: "runner.runtime_diagnostics",
+        protocol_version: "2",
+        runner_id: "computer-local",
+        sent_at: "2026-07-30T00:00:01.000Z",
+        revision: 1,
+        runtime_diagnostics: runtimeDiagnostics({
+          ready: ["codex", "antigravity", "claude"],
+        }),
+        runtime_diagnostics_pending: false,
+      });
+      await ensureBlocked;
+
+      const started = Date.now();
+      await Promise.all([claudeWaiter, agyWaiter, unscopedWaiter]);
+      expect(Date.now() - started).toBeLessThan(200);
+      expect(claudeSignal.activeListeners()).toBe(0);
+      expect(agySignal.activeListeners()).toBe(0);
+      expect(unscopedSignal.activeListeners()).toBe(0);
+
+      releaseEnsure();
+      await receivePromise;
+      connection.disconnect();
+    }
+
+    // Sub-case B: partial pending=true frame resolves newly ready claude and
+    // antigravity waiters promptly while keeping pi and unscoped waiters governed
+    // by the active barrier timer even when outbound ensure write stalls.
+    {
+      const gateway = createTestRunnerGateway({
+        heartbeatIntervalMs: 1_000,
+        initialRuntimeDiagnosticsSyncTimeoutMs: 80,
+      });
+      placeAgent(
+        gateway,
+        placement({ agentId: "agent-agy", runtime: { type: "antigravity" } }),
+      );
+      placeAgent(
+        gateway,
+        placement({ agentId: "agent-claude", runtime: { type: "claude" } }),
+      );
+      const peer = new RecordingPeer();
+      const connection = await gateway.acceptConnection(
+        principal(),
+        {
+          ...hello(),
+          daemon_version: "dev",
+          runtimes: ["codex"],
+          runtime_diagnostics: runtimeDiagnostics({ ready: ["codex"] }),
+        },
+        peer,
+      );
+
+      const claudeSignal = trackAbortSignal();
+      const agySignal = trackAbortSignal();
+      const piSignal = trackAbortSignal();
+      const unscopedSignal = trackAbortSignal();
+      const claudeWaiter = gateway.awaitInitialRuntimeDiagnostics(
+        "computer-local",
+        claudeSignal.controller.signal,
+        "claude",
+      );
+      const agyWaiter = gateway.awaitInitialRuntimeDiagnostics(
+        "computer-local",
+        agySignal.controller.signal,
+        "antigravity",
+      );
+      let piSettled = false;
+      const piWaiter = gateway
+        .awaitInitialRuntimeDiagnostics(
+          "computer-local",
+          piSignal.controller.signal,
+          "pi",
+        )
+        .finally(() => {
+          piSettled = true;
+        });
+      let unscopedSettled = false;
+      const unscopedWaiter = gateway
+        .awaitInitialRuntimeDiagnostics(
+          "computer-local",
+          unscopedSignal.controller.signal,
+        )
+        .finally(() => {
+          unscopedSettled = true;
+        });
+
+      let markEnsureBlocked!: () => void;
+      const ensureBlocked = new Promise<void>((resolve) => {
+        markEnsureBlocked = resolve;
+      });
+      let releaseEnsure!: () => void;
+      const ensureGate = new Promise<void>((resolve) => {
+        releaseEnsure = resolve;
+      });
+      const origSend = peer.send.bind(peer);
+      vi.spyOn(peer, "send").mockImplementation(async (envelope) => {
+        if (envelope.type === "agent_runner.ensure") {
+          markEnsureBlocked();
+          await ensureGate;
+        }
+        return origSend(envelope);
+      });
+
+      const receivePromise = connection.receive({
+        type: "runner.runtime_diagnostics",
+        protocol_version: "2",
+        runner_id: "computer-local",
+        sent_at: "2026-07-30T00:00:01.000Z",
+        revision: 1,
+        runtime_diagnostics: runtimeDiagnostics({
+          ready: ["codex", "antigravity", "claude"],
+        }),
+        runtime_diagnostics_pending: true,
+      });
+      await ensureBlocked;
+
+      const started = Date.now();
+      await Promise.all([claudeWaiter, agyWaiter]);
+      expect(Date.now() - started).toBeLessThan(60);
+      expect(claudeSignal.activeListeners()).toBe(0);
+      expect(agySignal.activeListeners()).toBe(0);
+      expect(piSettled).toBe(false);
+      expect(unscopedSettled).toBe(false);
+
+      // The 80ms barrier timer must remain armed and resolve the remaining
+      // pi and unscoped waiters cleanly even while ensure write is still blocked.
+      await Promise.all([piWaiter, unscopedWaiter]);
+      expect(piSignal.activeListeners()).toBe(0);
+      expect(unscopedSignal.activeListeners()).toBe(0);
+
+      releaseEnsure();
+      await receivePromise;
+      connection.disconnect();
+    }
   });
 
   it("does not arm the initial diagnostics barrier for the previous release", async () => {

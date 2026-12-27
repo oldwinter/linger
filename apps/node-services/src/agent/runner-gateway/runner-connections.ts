@@ -146,6 +146,8 @@ export class RunnerConnections {
     }
   >();
 
+  readonly #initialHandshakeComplete = new WeakSet<ConnectedRunner>();
+
   // Strictly monotonic across the lifetime of this RunnerConnections instance
   // (O(1) memory, never evicted or reset on TTL/LRU/remove/close) so a
   // reconnecting or restarted Daemon can never receive a previously issued
@@ -258,6 +260,13 @@ export class RunnerConnections {
       ({ type }) => type === runtimeType,
     );
     return isRuntimeDiagnosticExecutionReady(diagnostic);
+  }
+
+  isInitialHandshakeComplete(connection: ConnectedRunner): boolean {
+    return (
+      this.#isActiveConnection(connection) &&
+      this.#initialHandshakeComplete.has(connection)
+    );
   }
 
   isInitialRuntimeDiagnosticsReady(
@@ -652,6 +661,7 @@ export class RunnerConnections {
         connection_epoch: connection.connectionEpoch,
         registrations,
       });
+      this.assertCurrentConnection(connection);
       await connection.agentRunnerReconciliation.start(
         this.owners
           .lifecycle()
@@ -659,6 +669,7 @@ export class RunnerConnections {
         hello.agent_runners,
       );
       this.assertCurrentConnection(connection);
+      this.#initialHandshakeComplete.add(connection);
       this.#finishAgentRunnerHandshake(connection);
       if (
         connection.connected &&
@@ -1166,6 +1177,7 @@ export class RunnerConnections {
           runtimes: connection.hello.runtimes,
           runtimeDiagnostics: envelope.runtime_diagnostics,
         });
+        if (!this.#isActiveConnection(connection)) return;
         for (const diagnostic of envelope.runtime_diagnostics) {
           this.owners.queue().refreshEndpoint({
             computerId: connection.runnerId,
@@ -1195,6 +1207,7 @@ export class RunnerConnections {
               connection.hello,
             ),
           });
+          if (!this.#isActiveConnection(connection)) return;
         }
         this.#recordPublishedReadyRuntimeTypes(
           connection,
@@ -1219,18 +1232,23 @@ export class RunnerConnections {
               ),
             );
             releasedInitialRuntimeDiagnostics = true;
+            if (!this.#isActiveConnection(connection)) return;
           }
           if (
             connection.awaitingInitialRuntimeDiagnosticsSync &&
             !connection.awaitingPostWelcomeDshSync
           ) {
+            // Wake matching runtime-scoped waiters before awaiting outbound
+            // ensure writes so a stalled socket write cannot delay ready runtimes.
+            this.#wakeInitialRuntimeDiagnosticsWaiters(connection);
             await this.owners
               .lifecycle()
               .refreshComputerPlacements(
                 connection.runnerId,
                 envelope.agent_runners,
+                connection,
               );
-            this.#wakeInitialRuntimeDiagnosticsWaiters(connection);
+            if (!this.#isActiveConnection(connection)) return;
           }
         }
         if (
@@ -1242,7 +1260,9 @@ export class RunnerConnections {
             .refreshComputerPlacements(
               connection.runnerId,
               envelope.agent_runners,
+              connection,
             );
+          if (!this.#isActiveConnection(connection)) return;
           if (connection.agentRunnerHandshake) {
             this.#finishAgentRunnerHandshake(connection);
           }
@@ -1261,15 +1281,25 @@ export class RunnerConnections {
               connection,
               addedActiveOperations,
             );
-          await this.owners
-            .lifecycle()
-            .refreshComputerPlacements(connection.runnerId, dshSnapshots);
+          if (!this.#isActiveConnection(connection)) return;
           this.#wakeInitialRuntimeDiagnosticsWaiters(connection);
-          this.#finishAgentRunnerHandshake(connection);
+          try {
+            await this.owners
+              .lifecycle()
+              .refreshComputerPlacements(
+                connection.runnerId,
+                dshSnapshots,
+                connection,
+              );
+          } finally {
+            this.#finishAgentRunnerHandshake(connection);
+          }
+          if (!this.#isActiveConnection(connection)) return;
         } else if (addedActiveOperations.length > 0) {
           await this.owners
             .operations()
             .cancelOrphanActiveOperations(connection, addedActiveOperations);
+          if (!this.#isActiveConnection(connection)) return;
         }
       } finally {
         connection.pendingDiagnosticsRefreshes = Math.max(
@@ -1906,11 +1936,20 @@ export class RunnerConnections {
     return model;
   }
 
+  #isActiveConnection(connection: ConnectedRunner): boolean {
+    const current = this.#connections.get(connection.runnerId);
+    return (
+      connection.connected &&
+      current === connection &&
+      current.connectionEpoch === connection.connectionEpoch
+    );
+  }
+
   #isConnectionInitialRuntimeDiagnosticsReady(
     connection: ConnectedRunner,
     runtimeType?: LocalRuntimeType,
   ): boolean {
-    if (!connection.connected) return true;
+    if (!this.#isActiveConnection(connection)) return true;
     if (!connection.awaitingInitialRuntimeDiagnosticsSync) return true;
     if (runtimeType === undefined) return false;
     if (runtimeType === "dsh" && connection.awaitingPostWelcomeDshSync) {
@@ -1955,35 +1994,35 @@ export class RunnerConnections {
     if (!connection.awaitingInitialRuntimeDiagnosticsSync) return;
     connection.awaitingInitialRuntimeDiagnosticsSync = false;
     connection.initialRuntimeDiagnosticsPendingSeenTrue = false;
+    // Resolve every governed waiter and drop its abort listener BEFORE clearing
+    // the barrier timer or awaiting outbound agent_runner.ensure writes.
+    this.#wakeInitialRuntimeDiagnosticsWaiters(connection);
+    delete connection.initialRuntimeDiagnosticsWaiters;
     if (connection.initialRuntimeDiagnosticsSyncTimer) {
       clearTimeout(connection.initialRuntimeDiagnosticsSyncTimer);
       delete connection.initialRuntimeDiagnosticsSyncTimer;
     }
+    if (!this.#isActiveConnection(connection)) {
+      this.#finishAgentRunnerHandshake(connection);
+      return;
+    }
+    const snapshots = mergeAgentRunnerSnapshots(
+      connection.hello.agent_runners,
+      connection.pendingPlacementSnapshots,
+      reportedSnapshots,
+    );
+    if (connection.awaitingPostWelcomeDshSync) {
+      connection.pendingPlacementRefresh = true;
+      connection.pendingPlacementSnapshots = snapshots;
+    } else {
+      connection.pendingPlacementRefresh = false;
+      delete connection.pendingPlacementSnapshots;
+    }
     try {
-      if (
-        !connection.connected ||
-        this.#connections.get(connection.runnerId) !== connection
-      ) {
-        return;
-      }
-      const snapshots = mergeAgentRunnerSnapshots(
-        connection.hello.agent_runners,
-        connection.pendingPlacementSnapshots,
-        reportedSnapshots,
-      );
-      if (connection.awaitingPostWelcomeDshSync) {
-        connection.pendingPlacementRefresh = true;
-        connection.pendingPlacementSnapshots = snapshots;
-      } else {
-        connection.pendingPlacementRefresh = false;
-        delete connection.pendingPlacementSnapshots;
-      }
       await this.owners
         .lifecycle()
-        .refreshComputerPlacements(connection.runnerId, snapshots);
+        .refreshComputerPlacements(connection.runnerId, snapshots, connection);
     } finally {
-      this.#wakeInitialRuntimeDiagnosticsWaiters(connection);
-      delete connection.initialRuntimeDiagnosticsWaiters;
       this.#finishAgentRunnerHandshake(connection);
     }
   }
@@ -2003,15 +2042,16 @@ export class RunnerConnections {
     }
     connection.awaitingPostWelcomeDshSync = false;
     delete connection.deferredDshReconcileOperations;
-    if (connection.initialRuntimeDiagnosticsSyncTimer) {
-      clearTimeout(connection.initialRuntimeDiagnosticsSyncTimer);
-      delete connection.initialRuntimeDiagnosticsSyncTimer;
-    }
+    this.#initialHandshakeComplete.delete(connection);
     connection.awaitingInitialRuntimeDiagnosticsSync = false;
     connection.initialRuntimeDiagnosticsPendingSeenTrue = false;
     this.#publishedReadyRuntimeTypes.delete(connection);
     this.#wakeInitialRuntimeDiagnosticsWaiters(connection);
     delete connection.initialRuntimeDiagnosticsWaiters;
+    if (connection.initialRuntimeDiagnosticsSyncTimer) {
+      clearTimeout(connection.initialRuntimeDiagnosticsSyncTimer);
+      delete connection.initialRuntimeDiagnosticsSyncTimer;
+    }
     delete connection.pendingPlacementSnapshots;
     connection.pendingPlacementRefresh = false;
     this.#finishAgentRunnerHandshake(connection);

@@ -16,7 +16,15 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 
 import {
   cleanupP0DaemonBuild,
@@ -3605,83 +3613,137 @@ describe.skipIf(!runGoLocalDaemonE2E)(
 
       await stack.restartTeamHubAndNodeServices();
 
-      // Boot upgraded daemon with Codex ready and Antigravity strictly gated.
-      const daemon = await spawnRealDaemon({
-        binaries,
-        root,
-        binarySubdir: "daemon-s4-live",
-        stateDir,
-        homeDir,
-        workspaceDir,
-        computerId: enrolled.computerId,
-        tenantId: stack.tenantId,
-        ownerActorId: stack.ownerActorId,
-        grantId,
-        gatewayWsUrl: stack.gatewayWsUrl,
-        gatewayToken: enrolled.gatewayToken,
-        runtimePaths: {
-          codex: fakeCodexPath,
-          antigravity: fakeAgyGatedPath,
-        },
-        enabledRuntimes: ["codex", "antigravity"],
-        preferredRuntime: "codex",
-        assistantWorkspacesInstanceId: activeInstanceId,
-      });
+      const assertBarrierPending = async (
+        runtimeType?: "antigravity",
+      ): Promise<void> => {
+        const probe = new AbortController();
+        const marker = new Error("initial-diagnostics-barrier-still-pending");
+        const timer = setTimeout(() => probe.abort(marker), 50);
+        try {
+          await expect(
+            stack.gateway.awaitInitialRuntimeDiagnostics(
+              enrolled.computerId,
+              probe.signal,
+              runtimeType,
+            ),
+          ).rejects.toBe(marker);
+        } finally {
+          clearTimeout(timer);
+        }
+      };
 
-      // Step 1: Wait until Codex is ready while Antigravity is STILL gated & unready!
-      await waitForDaemonReady({
-        stack,
-        computerId: enrolled.computerId,
-        runtimes: ["codex"],
-        daemon,
-      });
-      expect(
-        stack.gateway.runtimeModels(enrolled.computerId, "antigravity") ?? [],
-      ).toEqual([]);
+      const observedWarnings: string[] = [];
+      vi.stubEnv("AGENT_LOG_LEVEL", "warn");
+      const warnSpy = vi
+        .spyOn(console, "warn")
+        .mockImplementation((...args) => {
+          observedWarnings.push(args.map((arg) => String(arg)).join(" "));
+        });
 
-      // Step 2: Verify ready Codex resumes immediately with ZERO blocking from gated Antigravity!
-      // Regression guard (#2836): runtime-scoped diagnostics barrier must let
-      // already-ready Codex bypass gated Antigravity's 10s backfill barrier.
-      const codexBarrierStartedAtMs = Date.now();
-      await stack.gateway.awaitInitialRuntimeDiagnostics(
-        enrolled.computerId,
-        AbortSignal.timeout(1_000),
-        "codex",
-      );
-      expect(
-        Date.now() - codexBarrierStartedAtMs,
-        "ready Codex must not wait behind gated Antigravity's initial diagnostics barrier",
-      ).toBeLessThan(1_000);
+      let daemon!: SpawnedDaemon;
+      try {
+        // Boot upgraded daemon with Codex ready and Antigravity strictly gated.
+        daemon = await spawnRealDaemon({
+          binaries,
+          root,
+          binarySubdir: "daemon-s4-live",
+          stateDir,
+          homeDir,
+          workspaceDir,
+          computerId: enrolled.computerId,
+          tenantId: stack.tenantId,
+          ownerActorId: stack.ownerActorId,
+          grantId,
+          gatewayWsUrl: stack.gatewayWsUrl,
+          gatewayToken: enrolled.gatewayToken,
+          runtimePaths: {
+            codex: fakeCodexPath,
+            antigravity: fakeAgyGatedPath,
+          },
+          enabledRuntimes: ["codex", "antigravity"],
+          preferredRuntime: "codex",
+          assistantWorkspacesInstanceId: activeInstanceId,
+        });
 
-      const codexTurnStartedAtMs = Date.now();
-      const codexMsg = await stack.postHumanRoomMessage({
-        roomId: codexRoomId,
-        text: "TURN_TOKEN=s4_codex_unblocked Resume Codex while Antigravity probe gate is closed",
-      });
-      const codexRun = await stack.waitForRunForSourceMessage({
-        contextKey: codexCtxKey,
-        sourceMessageId: codexMsg.messageId,
-        daemonStderr: daemon.getStderr,
-      });
-      const codexTurnElapsedMs = Date.now() - codexTurnStartedAtMs;
-      expect(codexRun.status, JSON.stringify(codexRun.terminal)).toBe(
-        "succeeded",
-      );
-      expect(
-        codexTurnElapsedMs,
-        `ready Codex turn stalled (${codexTurnElapsedMs}ms) behind the 10s initial diagnostics sync barrier`,
-      ).toBeLessThan(8_000);
-      expect(codexRun.replyMessageIds).toHaveLength(1);
-      const codexReply = await stack.getMessageViaApi(
-        codexRoomId,
-        codexRun.replyMessageIds[0]!,
-      );
-      expect(codexReply.body).toContain("token=s4_codex_unblocked");
-      expect(codexReply.body).toContain(`thread=${codexThreadId}`);
-      // Confirm Antigravity was STILL unready when Codex finished!
-      expect(
-        stack.gateway.runtimeModels(enrolled.computerId, "antigravity") ?? [],
-      ).toEqual([]);
+        // Step 1: Wait until Codex is ready while Antigravity is STILL gated & unready!
+        await waitForDaemonReady({
+          stack,
+          computerId: enrolled.computerId,
+          runtimes: ["codex"],
+          daemon,
+        });
+        expect(
+          stack.gateway.runtimeModels(enrolled.computerId, "antigravity") ?? [],
+        ).toEqual([]);
+
+        // Step 2: Verify ready Codex resumes immediately with ZERO blocking from gated Antigravity!
+        // Regression guard (#2836): deterministically verify the initial
+        // diagnostics barrier is genuinely active for unscoped and Antigravity
+        // waits while already-ready Codex bypasses it without hitting the 10s
+        // runtime_diagnostics_sync_timeout barrier.
+        const codexBarrierStartedAtMs = Date.now();
+        await stack.gateway.awaitInitialRuntimeDiagnostics(
+          enrolled.computerId,
+          AbortSignal.timeout(1_000),
+          "codex",
+        );
+        expect(
+          Date.now() - codexBarrierStartedAtMs,
+          "ready Codex must not wait behind gated Antigravity's initial diagnostics barrier",
+        ).toBeLessThan(1_000);
+        await assertBarrierPending();
+        await assertBarrierPending("antigravity");
+
+        const codexTurnStartedAtMs = Date.now();
+        const codexMsg = await stack.postHumanRoomMessage({
+          roomId: codexRoomId,
+          text: "TURN_TOKEN=s4_codex_unblocked Resume Codex while Antigravity probe gate is closed",
+        });
+        const codexRun = await stack.waitForRunForSourceMessage({
+          contextKey: codexCtxKey,
+          sourceMessageId: codexMsg.messageId,
+          daemonStderr: daemon.getStderr,
+        });
+        const codexTurnElapsedMs = Date.now() - codexTurnStartedAtMs;
+        expect(codexRun.status, JSON.stringify(codexRun.terminal)).toBe(
+          "succeeded",
+        );
+        expect(
+          codexTurnElapsedMs,
+          `ready Codex turn stalled (${codexTurnElapsedMs}ms) behind the 10s initial diagnostics sync barrier`,
+        ).toBeLessThan(8_000);
+        expect(
+          observedWarnings.some((line) =>
+            line.includes("runner.connection.runtime_diagnostics_sync_timeout"),
+          ),
+          `Codex must complete without triggering runtime_diagnostics_sync_timeout: ${observedWarnings.join("\n")}`,
+        ).toBe(false);
+        expect(
+          observedWarnings.some((line) =>
+            line.includes("runner.placement.unavailable"),
+          ),
+          `backfilling Antigravity must not emit false runner.placement.unavailable warnings: ${observedWarnings.join("\n")}`,
+        ).toBe(false);
+        // Deterministically confirm the barrier remained active throughout
+        // Codex's turn (impossible under a computer-wide barrier regardless of
+        // wall-clock timing).
+        await assertBarrierPending();
+        await assertBarrierPending("antigravity");
+        expect(codexRun.replyMessageIds).toHaveLength(1);
+        const codexReply = await stack.getMessageViaApi(
+          codexRoomId,
+          codexRun.replyMessageIds[0]!,
+        );
+        expect(codexReply.body).toContain("token=s4_codex_unblocked");
+        expect(codexReply.body).toContain(`thread=${codexThreadId}`);
+        // Confirm Antigravity was STILL unready when Codex finished!
+        expect(
+          stack.gateway.runtimeModels(enrolled.computerId, "antigravity") ?? [],
+        ).toEqual([]);
+      } finally {
+        warnSpy.mockRestore();
+        vi.unstubAllEnvs();
+      }
 
       // Step 3: While Antigravity gate is STILL CLOSED, send 2 sequential messages
       // and deterministically verify via PostgreSQL that BOTH are queued/pending

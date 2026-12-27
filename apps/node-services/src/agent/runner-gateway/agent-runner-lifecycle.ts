@@ -295,9 +295,30 @@ export class AgentRunnerLifecycle {
   async refreshComputerPlacements(
     computerId: string,
     reportedSnapshots?: readonly AgentRunnerSnapshot[],
+    expectedConnection?: ConnectedRunner,
   ): Promise<void> {
-    const connection = this.owners.connections().getConnection(computerId);
-    if (connection?.awaitingPostWelcomeDshSync) {
+    const connections = this.owners.connections();
+    const resolveActiveConnection = (): ConnectedRunner | undefined => {
+      const live = connections.getConnection(computerId);
+      if (!live?.connected) return undefined;
+      if (
+        expectedConnection !== undefined &&
+        (live !== expectedConnection ||
+          live.connectionEpoch !== expectedConnection.connectionEpoch)
+      ) {
+        return undefined;
+      }
+      if (
+        typeof connections.isInitialHandshakeComplete === "function" &&
+        !connections.isInitialHandshakeComplete(live)
+      ) {
+        return undefined;
+      }
+      return live;
+    };
+    const connection = resolveActiveConnection();
+    if (!connection) return;
+    if (connection.awaitingPostWelcomeDshSync) {
       connection.pendingPlacementRefresh = true;
       if (reportedSnapshots !== undefined && reportedSnapshots.length > 0) {
         connection.pendingPlacementSnapshots = mergeAgentRunnerSnapshots(
@@ -308,9 +329,9 @@ export class AgentRunnerLifecycle {
       return;
     }
     const awaitingInitialDiagnostics = Boolean(
-      connection?.awaitingInitialRuntimeDiagnosticsSync,
+      connection.awaitingInitialRuntimeDiagnosticsSync,
     );
-    if (awaitingInitialDiagnostics && connection) {
+    if (awaitingInitialDiagnostics) {
       connection.pendingPlacementRefresh = true;
       if (reportedSnapshots !== undefined && reportedSnapshots.length > 0) {
         connection.pendingPlacementSnapshots = mergeAgentRunnerSnapshots(
@@ -329,13 +350,14 @@ export class AgentRunnerLifecycle {
         snapshot,
       ]),
     );
+    const toApply: AgentRunnerDesiredRecord[] = [];
     const tracked = this.#rawPlacements.get(computerId);
     if (tracked && tracked.size > 0) {
       for (const [agentId, placement] of [...tracked.entries()]) {
         if (this.#rawPlacements.get(computerId)?.get(agentId) !== placement) {
           continue;
         }
-        if (!this.owners.connections().getConnection(computerId)?.connected) {
+        if (resolveActiveConnection() !== connection) {
           return;
         }
         const key = agentRunnerKey({
@@ -347,9 +369,10 @@ export class AgentRunnerLifecycle {
         reportedByKey.delete(key);
         if (
           awaitingInitialDiagnostics &&
-          !this.owners
-            .connections()
-            .isInitialRuntimeDiagnosticsReady(computerId, placement.runtimeType)
+          !connections.isInitialRuntimeDiagnosticsReady(
+            computerId,
+            placement.runtimeType,
+          )
         ) {
           if (reported) {
             this.#agentRunners.rememberReportedSnapshot(computerId, reported);
@@ -387,15 +410,21 @@ export class AgentRunnerLifecycle {
               ),
             );
           }
-          await this.#apply(record);
+          toApply.push(record);
         }
       }
+    }
+    for (const record of toApply) {
+      if (resolveActiveConnection() !== connection) {
+        return;
+      }
+      await this.#apply(record, connection);
     }
     if (awaitingInitialDiagnostics) {
       return;
     }
     for (const snapshot of reportedByKey.values()) {
-      if (!this.owners.connections().getConnection(computerId)?.connected) {
+      if (resolveActiveConnection() !== connection) {
         return;
       }
       if (
@@ -410,7 +439,7 @@ export class AgentRunnerLifecycle {
       }
       const removal = this.#agentRunners.removeReported(computerId, snapshot);
       if (removal) {
-        await this.#apply(removal);
+        await this.#apply(removal, connection);
       }
     }
   }
@@ -495,11 +524,21 @@ export class AgentRunnerLifecycle {
     };
   }
 
-  async #apply(record: AgentRunnerDesiredRecord): Promise<void> {
+  async #apply(
+    record: AgentRunnerDesiredRecord,
+    expectedConnection?: ConnectedRunner,
+  ): Promise<void> {
     const connection = this.owners
       .connections()
       .getConnection(record.computerId);
     if (!connection?.connected) return;
+    if (
+      expectedConnection !== undefined &&
+      (connection !== expectedConnection ||
+        connection.connectionEpoch !== expectedConnection.connectionEpoch)
+    ) {
+      return;
+    }
     try {
       await connection.agentRunnerReconciliation.apply(record);
     } catch (error) {
