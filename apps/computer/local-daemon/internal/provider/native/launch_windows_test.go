@@ -8,8 +8,10 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
+	"unsafe"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
@@ -79,7 +81,20 @@ func copyTestExecutable(t *testing.T, dst string) {
 	}
 }
 
-func isWindowsDACLProtected(t *testing.T, path string) bool {
+type windowsTestACE struct {
+	AceType  uint8
+	AceFlags uint8
+	Mask     uint32
+	SID      string
+}
+
+type windowsTestDACL struct {
+	Protected bool
+	SDDL      string
+	ACEs      []windowsTestACE
+}
+
+func captureWindowsDACL(t *testing.T, path string) windowsTestDACL {
 	t.Helper()
 	sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
 	if err != nil {
@@ -89,7 +104,46 @@ func isWindowsDACLProtected(t *testing.T, path string) bool {
 	if err != nil {
 		t.Fatalf("sd.Control(%s): %v", path, err)
 	}
-	return control&windows.SE_DACL_PROTECTED != 0
+	dacl, _, err := sd.DACL()
+	if err != nil {
+		t.Fatalf("sd.DACL(%s): %v", path, err)
+	}
+	var aces []windowsTestACE
+	if dacl != nil {
+		aces = make([]windowsTestACE, 0, dacl.AceCount)
+		for i := uint32(0); i < uint32(dacl.AceCount); i++ {
+			var ace *windows.ACCESS_ALLOWED_ACE
+			if err := windows.GetAce(dacl, i, &ace); err != nil {
+				t.Fatalf("GetAce(%s, %d): %v", path, i, err)
+			}
+			aceSID := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
+			aces = append(aces, windowsTestACE{
+				AceType:  ace.Header.AceType,
+				AceFlags: ace.Header.AceFlags,
+				Mask:     uint32(ace.Mask),
+				SID:      aceSID.String(),
+			})
+		}
+	}
+	return windowsTestDACL{
+		Protected: control&windows.SE_DACL_PROTECTED != 0,
+		SDDL:      sd.String(),
+		ACEs:      aces,
+	}
+}
+
+func canonicalWindowsSDDL(sddl string) string {
+	sddl = strings.Replace(sddl, "D:PAI", "D:P", 1)
+	sddl = strings.Replace(sddl, "D:AI", "D:", 1)
+	return sddl
+}
+
+func assertWindowsDACLEqual(t *testing.T, label string, want, got windowsTestDACL) {
+	t.Helper()
+	if got.Protected != want.Protected || canonicalWindowsSDDL(got.SDDL) != canonicalWindowsSDDL(want.SDDL) || !slices.Equal(got.ACEs, want.ACEs) {
+		t.Fatalf("%s DACL mismatch:\n  want: protected=%v sddl=%s aces=%+v\n  got:  protected=%v sddl=%s aces=%+v",
+			label, want.Protected, want.SDDL, want.ACEs, got.Protected, got.SDDL, got.ACEs)
+	}
 }
 
 func runSandboxCleanups(cleanups *[]func()) {
@@ -108,7 +162,7 @@ func TestOwnedCommandWithSandboxStartsExecutableInReadOnlyPaths(t *testing.T) {
 	t.Run("inherited_acl_exe", func(t *testing.T) {
 		runtimeExe := filepath.Join(root, "bin", "fake-runtime.exe")
 		copyTestExecutable(t, runtimeExe)
-		origProtected := isWindowsDACLProtected(t, runtimeExe)
+		origDACL := captureWindowsDACL(t, runtimeExe)
 
 		var cleanups []func()
 		policy := &sandbox.Policy{
@@ -139,9 +193,7 @@ func TestOwnedCommandWithSandboxStartsExecutableInReadOnlyPaths(t *testing.T) {
 		process.Release(cmd)
 
 		runSandboxCleanups(&cleanups)
-		if got := isWindowsDACLProtected(t, runtimeExe); got != origProtected {
-			t.Fatalf("runtimeExe protected=%v after cleanup, want %v", got, origProtected)
-		}
+		assertWindowsDACLEqual(t, "runtimeExe after cleanup", origDACL, captureWindowsDACL(t, runtimeExe))
 		if err := os.WriteFile(runtimeExe, []byte("unlocked"), 0o600); err != nil {
 			t.Fatalf("expected executable %q to be writable after cleanup: %v", runtimeExe, err)
 		}
@@ -171,7 +223,7 @@ func TestOwnedCommandWithSandboxStartsExecutableInReadOnlyPaths(t *testing.T) {
 		); err != nil {
 			t.Fatalf("SetNamedSecurityInfo: %v", err)
 		}
-		origProtected := isWindowsDACLProtected(t, ownerOnlyExe)
+		origDACL := captureWindowsDACL(t, ownerOnlyExe)
 
 		var cleanups []func()
 		policy := &sandbox.Policy{
@@ -202,9 +254,7 @@ func TestOwnedCommandWithSandboxStartsExecutableInReadOnlyPaths(t *testing.T) {
 		process.Release(cmd)
 
 		runSandboxCleanups(&cleanups)
-		if got := isWindowsDACLProtected(t, ownerOnlyExe); got != origProtected {
-			t.Fatalf("ownerOnlyExe protected=%v after cleanup, want %v", got, origProtected)
-		}
+		assertWindowsDACLEqual(t, "ownerOnlyExe after cleanup", origDACL, captureWindowsDACL(t, ownerOnlyExe))
 		if err := os.WriteFile(ownerOnlyExe, []byte("unlocked"), 0o600); err != nil {
 			t.Fatalf("expected owner-only executable %q to be writable after cleanup: %v", ownerOnlyExe, err)
 		}
@@ -215,7 +265,8 @@ func TestOwnedCommandWithSandboxStartsExecutableInReadOnlyPaths(t *testing.T) {
 		cliDir := filepath.Join(root, "teamhub-cli")
 		cliExe := filepath.Join(cliDir, "teamhub.exe")
 		copyTestExecutable(t, cliExe)
-		origDirProtected := isWindowsDACLProtected(t, cliDir)
+		origDirDACL := captureWindowsDACL(t, cliDir)
+		origExeDACL := captureWindowsDACL(t, cliExe)
 
 		var cleanups []func()
 		policy := &sandbox.Policy{
@@ -249,9 +300,8 @@ func TestOwnedCommandWithSandboxStartsExecutableInReadOnlyPaths(t *testing.T) {
 		process.Release(cmd)
 
 		runSandboxCleanups(&cleanups)
-		if got := isWindowsDACLProtected(t, cliDir); got != origDirProtected {
-			t.Fatalf("cliDir protected=%v after cleanup, want %v", got, origDirProtected)
-		}
+		assertWindowsDACLEqual(t, "cliDir after cleanup", origDirDACL, captureWindowsDACL(t, cliDir))
+		assertWindowsDACLEqual(t, "cliExe after cleanup", origExeDACL, captureWindowsDACL(t, cliExe))
 		if err := os.WriteFile(filepath.Join(cliDir, "ok.txt"), []byte("ok"), 0o600); err != nil {
 			t.Fatalf("expected directory %q to be writable after cleanup: %v", cliDir, err)
 		}
@@ -266,7 +316,7 @@ func TestOwnedCommandWithSandboxStartsExecutableInReadOnlyPaths(t *testing.T) {
 		if err := os.WriteFile(wrapperPath, []byte("@echo off\r\nexit /b 0\r\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		origProtected := isWindowsDACLProtected(t, wrapperPath)
+		origDACL := captureWindowsDACL(t, wrapperPath)
 
 		var cleanups []func()
 		policy := &sandbox.Policy{
@@ -297,9 +347,7 @@ func TestOwnedCommandWithSandboxStartsExecutableInReadOnlyPaths(t *testing.T) {
 		process.Release(cmd)
 
 		runSandboxCleanups(&cleanups)
-		if got := isWindowsDACLProtected(t, wrapperPath); got != origProtected {
-			t.Fatalf("wrapperPath protected=%v after cleanup, want %v", got, origProtected)
-		}
+		assertWindowsDACLEqual(t, "wrapperPath after cleanup", origDACL, captureWindowsDACL(t, wrapperPath))
 		if err := os.WriteFile(wrapperPath, []byte("@echo off\r\nexit /b 0\r\n"), 0o600); err != nil {
 			t.Fatalf("expected wrapper %q to be writable after cleanup: %v", wrapperPath, err)
 		}
