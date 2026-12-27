@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -60,18 +61,28 @@ func (f *fakeAgentInboxService) Unsnooze(ctx context.Context, accountID, tenantI
 }
 
 type fakeAgentRoomLifecycleService struct {
-	rooms       map[string]httpapi.Room
-	memberRooms map[string]bool
-	updateErr   error
-	archiveErr  error
-	preflightFn func(ctx context.Context, accountID, tenantID, roomID string) (httpapi.Room, error)
-	deleteErr   error
-	updateCalls int
-	archiveCall int
-	deleteCalls int
+	mu                          sync.Mutex
+	rooms                       map[string]httpapi.Room
+	memberRooms                 map[string]bool
+	nonOwnerRooms               map[string]bool
+	workRooms                   map[string]bool
+	updateErr                   error
+	archiveErr                  error
+	preflightUpdateFn           func(ctx context.Context, accountID, tenantID, roomID string) (httpapi.Room, error)
+	preflightArchiveFn          func(ctx context.Context, accountID, tenantID, roomID string) (httpapi.Room, error)
+	preflightFn                 func(ctx context.Context, accountID, tenantID, roomID string) (httpapi.Room, error)
+	beforeUpdateVersionCheckFn  func(room *httpapi.Room)
+	beforeArchiveVersionCheckFn func(room *httpapi.Room)
+	deleteErr                   error
+	getCalls                    int
+	updateCalls                 int
+	archiveCall                 int
+	deleteCalls                 int
 }
 
 func (f *fakeAgentRoomLifecycleService) IsAgentActiveRoomMember(_ context.Context, _, _, roomID string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.memberRooms != nil {
 		return f.memberRooms[roomID], nil
 	}
@@ -80,6 +91,9 @@ func (f *fakeAgentRoomLifecycleService) IsAgentActiveRoomMember(_ context.Contex
 }
 
 func (f *fakeAgentRoomLifecycleService) GetRoom(_ context.Context, _, roomID string) (httpapi.Room, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.getCalls++
 	room, ok := f.rooms[roomID]
 	if !ok {
 		return httpapi.Room{}, pgx.ErrNoRows
@@ -87,15 +101,89 @@ func (f *fakeAgentRoomLifecycleService) GetRoom(_ context.Context, _, roomID str
 	return room, nil
 }
 
-func (f *fakeAgentRoomLifecycleService) UpdateRoom(_ context.Context, _, roomID string, req httpapi.RoomUpdateRequest) (httpapi.Room, error) {
-	f.updateCalls++
+func (f *fakeAgentRoomLifecycleService) checkUpdatePreconditionsLocked(tenantID, roomID string) (httpapi.Room, error) {
+	room, ok := f.rooms[roomID]
+	if !ok || (tenantID != "" && room.TenantId != tenantID) {
+		return httpapi.Room{}, pgx.ErrNoRows
+	}
+	if room.Kind == httpapi.RoomKindDirect || room.SideChatOfRoomId != nil || room.Channel != nil {
+		return httpapi.Room{}, collaboration.ErrDirectRoomImmutable
+	}
+	if room.Kind == httpapi.RoomKindThread {
+		return httpapi.Room{}, collaboration.ErrThreadImmutable
+	}
+	if f.nonOwnerRooms[roomID] {
+		return httpapi.Room{}, collaboration.ErrRoomOwnerRequired
+	}
+	return room, nil
+}
+
+func (f *fakeAgentRoomLifecycleService) checkArchivePreconditionsLocked(tenantID, roomID string) (httpapi.Room, error) {
+	room, ok := f.rooms[roomID]
+	if !ok || (tenantID != "" && room.TenantId != tenantID) {
+		return httpapi.Room{}, pgx.ErrNoRows
+	}
+	if room.Kind == httpapi.RoomKindThread {
+		return httpapi.Room{}, collaboration.ErrThreadImmutable
+	}
+	if f.nonOwnerRooms[roomID] {
+		return httpapi.Room{}, collaboration.ErrRoomOwnerRequired
+	}
+	if room.Kind == httpapi.RoomKindDirect {
+		peerRevoked := room.DirectPeerActive != nil && !*room.DirectPeerActive &&
+			(room.DirectPeerArchived == nil || !*room.DirectPeerArchived)
+		if !peerRevoked {
+			return httpapi.Room{}, collaboration.ErrDirectRoomImmutable
+		}
+	} else if room.SideChatOfRoomId != nil {
+		return httpapi.Room{}, collaboration.ErrDirectRoomImmutable
+	} else if room.Channel != nil {
+		peerRevoked := room.DirectPeerActive != nil && !*room.DirectPeerActive &&
+			(room.DirectPeerArchived == nil || !*room.DirectPeerArchived)
+		if !peerRevoked {
+			return httpapi.Room{}, collaboration.ErrDirectRoomImmutable
+		}
+	}
+	if f.workRooms[roomID] {
+		return httpapi.Room{}, collaboration.ErrRoomIsWorkRoom
+	}
+	return room, nil
+}
+
+func (f *fakeAgentRoomLifecycleService) PreflightUpdateRoom(ctx context.Context, accountID, tenantID, roomID string) (httpapi.Room, error) {
+	if f.preflightUpdateFn != nil {
+		return f.preflightUpdateFn(ctx, accountID, tenantID, roomID)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.updateErr != nil {
 		return httpapi.Room{}, f.updateErr
 	}
-	room, ok := f.rooms[roomID]
-	if !ok {
-		return httpapi.Room{}, pgx.ErrNoRows
+	return f.checkUpdatePreconditionsLocked(tenantID, roomID)
+}
+
+func (f *fakeAgentRoomLifecycleService) UpdateRoom(ctx context.Context, accountID, roomID string, req httpapi.RoomUpdateRequest) (httpapi.Room, error) {
+	return f.UpdateRoomWithExpectedVersion(ctx, accountID, "", roomID, req, "")
+}
+
+func (f *fakeAgentRoomLifecycleService) UpdateRoomWithExpectedVersion(_ context.Context, _, tenantID, roomID string, req httpapi.RoomUpdateRequest, expectedStateVersion string) (httpapi.Room, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.updateErr != nil {
+		return httpapi.Room{}, f.updateErr
 	}
+	room, err := f.checkUpdatePreconditionsLocked(tenantID, roomID)
+	if err != nil {
+		return httpapi.Room{}, err
+	}
+	if f.beforeUpdateVersionCheckFn != nil {
+		f.beforeUpdateVersionCheckFn(&room)
+		f.rooms[roomID] = room
+	}
+	if expectedStateVersion != "" && collaboration.RoomUpdateStateVersion(room) != expectedStateVersion {
+		return httpapi.Room{}, collaboration.ErrRoomVersionConflict
+	}
+	f.updateCalls++
 	if req.Name != nil {
 		room.Name = strings.TrimSpace(*req.Name)
 	}
@@ -108,15 +196,40 @@ func (f *fakeAgentRoomLifecycleService) UpdateRoom(_ context.Context, _, roomID 
 	return room, nil
 }
 
-func (f *fakeAgentRoomLifecycleService) SetRoomArchive(_ context.Context, _, roomID string, archived, _ bool) (httpapi.Room, error) {
-	f.archiveCall++
+func (f *fakeAgentRoomLifecycleService) PreflightSetRoomArchive(ctx context.Context, accountID, tenantID, roomID string) (httpapi.Room, error) {
+	if f.preflightArchiveFn != nil {
+		return f.preflightArchiveFn(ctx, accountID, tenantID, roomID)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.archiveErr != nil {
 		return httpapi.Room{}, f.archiveErr
 	}
-	room, ok := f.rooms[roomID]
-	if !ok {
-		return httpapi.Room{}, pgx.ErrNoRows
+	return f.checkArchivePreconditionsLocked(tenantID, roomID)
+}
+
+func (f *fakeAgentRoomLifecycleService) SetRoomArchive(ctx context.Context, accountID, roomID string, archived, keepChildSideChats bool) (httpapi.Room, error) {
+	return f.SetRoomArchiveWithExpectedVersion(ctx, accountID, "", roomID, archived, keepChildSideChats, "")
+}
+
+func (f *fakeAgentRoomLifecycleService) SetRoomArchiveWithExpectedVersion(_ context.Context, _, tenantID, roomID string, archived, _ bool, expectedStateVersion string) (httpapi.Room, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.archiveErr != nil {
+		return httpapi.Room{}, f.archiveErr
 	}
+	room, err := f.checkArchivePreconditionsLocked(tenantID, roomID)
+	if err != nil {
+		return httpapi.Room{}, err
+	}
+	if f.beforeArchiveVersionCheckFn != nil {
+		f.beforeArchiveVersionCheckFn(&room)
+		f.rooms[roomID] = room
+	}
+	if expectedStateVersion != "" && collaboration.RoomArchiveStateVersion(room) != expectedStateVersion {
+		return httpapi.Room{}, collaboration.ErrRoomVersionConflict
+	}
+	f.archiveCall++
 	if archived {
 		now := time.Date(2026, 12, 14, 11, 0, 0, 0, time.UTC)
 		room.ArchivedAt = &now
@@ -131,6 +244,8 @@ func (f *fakeAgentRoomLifecycleService) PreflightDeleteRoom(ctx context.Context,
 	if f.preflightFn != nil {
 		return f.preflightFn(ctx, accountID, tenantID, roomID)
 	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	room, ok := f.rooms[roomID]
 	if !ok || room.TenantId != tenantID {
 		return httpapi.Room{}, pgx.ErrNoRows
@@ -139,6 +254,8 @@ func (f *fakeAgentRoomLifecycleService) PreflightDeleteRoom(ctx context.Context,
 }
 
 func (f *fakeAgentRoomLifecycleService) DeleteRoom(_ context.Context, _, roomID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.deleteCalls++
 	if f.deleteErr != nil {
 		return f.deleteErr

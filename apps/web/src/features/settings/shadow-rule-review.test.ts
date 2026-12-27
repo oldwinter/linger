@@ -151,6 +151,27 @@ describe("shadow rule review", () => {
         taken_action: null as unknown as "track",
         created_at: "2026-11-04T08:00:00Z",
       }),
-    ).toBe("Blank notice: would unknown, Another Me chose to unknown");
+    ).toBe("Blank notice");
+  });
+
+  it("maps leaning-style action aliases cleanly in English and zh-CN without emitting unknown", async () => {
+    const aliasDivergence = {
+      id: "psd_alias",
+      rule_id: "rule_1",
+      guideline_version: 2,
+      matter: "Weekly digest",
+      shadow_action: "stay_silent" as "silent",
+      taken_action: "remind_directly" as "notify",
+      created_at: "2026-11-04T08:00:00Z",
+    };
+    expect(shadowDivergenceLine(aliasDivergence)).toBe(
+      "Weekly digest: would stay silent, Another Me chose to tell now",
+    );
+
+    await setLanguage("zh-CN");
+    const zhLine = shadowDivergenceLine(aliasDivergence);
+    expect(zhLine).toContain(zhCN.myRules.actionSilent);
+    expect(zhLine).toContain(zhCN.myRules.actionNotify);
+    expect(zhLine).not.toContain(zhCN.myRules.actionUnknown);
   });
 });

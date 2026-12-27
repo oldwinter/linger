@@ -210,6 +210,7 @@ export interface LocalContextRuntimeGateway
   readonly localComputerPublicOrigin?: RunnerGateway["localComputerPublicOrigin"];
   readonly contextViewContent?: ContextViewContent;
   readonly awaitLocalComputerReconnect?: RunnerGateway["awaitLocalComputerReconnect"];
+  readonly awaitInitialRuntimeDiagnostics?: RunnerGateway["awaitInitialRuntimeDiagnostics"];
   readonly inspectDetachedLocalHistory?: RunnerContextDebugInspector["inspectDetachedLocalHistory"];
   readonly inspectLocalContext?: RunnerContextDebugInspector["inspectLocalContext"];
   readonly ensureAgentCliCredential?: RunnerAgentCliCredentialController["ensureAgentCliCredential"];
@@ -256,6 +257,11 @@ export function createLocalContextRuntimeBackend(
       const modelId = requireLocalRuntimeModel(request.runtime);
       request.signal.throwIfAborted();
       await options.gateway.awaitLocalComputerReconnect?.(
+        request.runtime.placement.computerId,
+        request.signal,
+      );
+      request.signal.throwIfAborted();
+      await options.gateway.awaitInitialRuntimeDiagnostics?.(
         request.runtime.placement.computerId,
         request.signal,
       );
@@ -309,6 +315,11 @@ async function resolveLocalBackendInstructionTier(options: {
   readonly recoveryBudget?: AntigravityModelRecoveryBudget;
   readonly onLoadingLocalModel?: () => void;
 }): Promise<InstructionTier> {
+  await options.gateway.awaitInitialRuntimeDiagnostics?.(
+    options.runtime.placement.computerId,
+    options.signal,
+  );
+  options.signal.throwIfAborted();
   let model: LocalRuntimeModelDefinition;
   try {
     model = options.gateway.requireLocalPlacement(
@@ -708,6 +719,11 @@ async function activateLocalContextRuntime(
       request.ref.kind === "alter_ego" &&
       request.taskThinkingEffort !== undefined
     ) {
+      await options.gateway.awaitInitialRuntimeDiagnostics?.(
+        request.runtime.placement.computerId,
+        request.signal,
+      );
+      request.signal.throwIfAborted();
       const model = options.gateway.requireLocalPlacement(
         request.runtime.placement,
         modelId,

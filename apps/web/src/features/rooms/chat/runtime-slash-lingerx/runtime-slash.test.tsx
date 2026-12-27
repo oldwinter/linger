@@ -6,6 +6,7 @@ import {
   renderHook,
   screen,
 } from "@testing-library/react";
+import { StrictMode } from "react";
 import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -356,6 +357,68 @@ describe("buildLayer1RuntimeCatalog (dynamic fusion, exclusions, Everyday vs Eng
     expect(byCmd.get("/effort")?.voiceRisk).toBeUndefined();
     expect(byCmd.get("/usage")?.voiceRisk).toBeUndefined();
     expect(byCmd.get("/diff")?.voiceRisk).toBeUndefined();
+  });
+
+  it("ignores malformed non-string available_commands entries without crashing under StrictMode (#2620)", async () => {
+    const malformedCommands = [
+      null,
+      42,
+      { name: 123 },
+      { name: "custom-cmd", description: 12345, input: { hint: 999 } },
+      {
+        name: "bad-input-shape",
+        description: "  Valid description  ",
+        input: "not-an-object",
+      },
+    ] as unknown as TeamHubLocalComputerPage["items"][number]["runtimes"][number]["available_commands"];
+
+    const catalog = buildLayer1RuntimeCatalog({
+      availableCommands: malformedCommands,
+      runtimeType: "antigravity",
+      simpleMode: false,
+      t: translate,
+    });
+
+    expect([...catalog.allowedNames]).toEqual([
+      "custom-cmd",
+      "bad-input-shape",
+    ]);
+    expect(catalog.menuCommands.map((cmd) => cmd.command)).toEqual([
+      "/custom-cmd",
+      "/bad-input-shape",
+    ]);
+    expect(catalog.menuCommands[0]?.description).toBe(
+      translate(runtimeSlashMessages.dynamicCommandFallbackDescription, {
+        name: "custom-cmd",
+      }),
+    );
+    expect(catalog.menuCommands[0]?.hint).toBe(
+      translate(runtimeSlashMessages.dynamicCommandFallbackHint, {
+        name: "custom-cmd",
+      }),
+    );
+    expect(catalog.menuCommands[1]?.description).toBe("Valid description");
+    expect(catalog.menuCommands[1]?.hint).toBe(
+      translate(runtimeSlashMessages.dynamicCommandFallbackHint, {
+        name: "bad-input-shape",
+      }),
+    );
+
+    render(
+      <StrictMode>
+        <MessageComposer
+          onSend={vi.fn()}
+          slashCommands={catalog.menuCommands}
+        />
+      </StrictMode>,
+    );
+    const editor = screen.getByRole<HTMLTextAreaElement>("textbox");
+    fireEvent.change(editor, {
+      target: { value: "/custom", selectionStart: 7 },
+    });
+    expect(
+      await screen.findByRole("option", { name: /\/custom-cmd/i }),
+    ).toBeVisible();
   });
 });
 

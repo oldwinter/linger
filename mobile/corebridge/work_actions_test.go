@@ -58,6 +58,7 @@ func (f *fakeWorkDetailClient) ListTaskRuntimePresentationRuns(_ context.Context
 }
 
 func TestFetchWorkDetailConcurrentlyReportsPartialErrorsAndIgnoresTask404(t *testing.T) {
+	t.Parallel()
 	client := &fakeWorkDetailClient{
 		item: api.WorkItem{
 			ID:       "wi_task_1",
@@ -113,6 +114,7 @@ func TestFetchWorkDetailConcurrentlyReportsPartialErrorsAndIgnoresTask404(t *tes
 }
 
 func TestFetchWorkDetailSkipsTaskEndpointsForIssues(t *testing.T) {
+	t.Parallel()
 	client := &fakeWorkDetailClient{
 		item: api.WorkItem{
 			ID:       "wi_issue_1",
@@ -195,6 +197,7 @@ func dispatchWorkTestAction[T any](t *testing.T, rt *Runtime, actionType string,
 }
 
 func TestWorkItemActionsAgainstFakeServer(t *testing.T) {
+	t.Parallel()
 	rt, srv := startConnectedWorkFakeRuntime(t)
 	c2 := srv.C2State()
 	if c2 == nil || len(c2.WorkItems) == 0 {
@@ -365,6 +368,7 @@ func TestWorkItemActionsAgainstFakeServer(t *testing.T) {
 }
 
 func TestWorkRoutineActionsAgainstFakeServer(t *testing.T) {
+	t.Parallel()
 	rt, srv := startConnectedWorkFakeRuntime(t)
 	roomID := srv.Rooms[0].ID
 
@@ -481,6 +485,7 @@ func dispatchWorkTestActionExpectError(t *testing.T, rt *Runtime, actionType str
 }
 
 func TestWorkRoutineP1FieldsRunsCancelAndAntiDowngrade(t *testing.T) {
+	t.Parallel()
 	rt, srv := startConnectedWorkFakeRuntime(t)
 	roomID := srv.Rooms[0].ID
 
@@ -660,6 +665,7 @@ func TestWorkRoutineP1FieldsRunsCancelAndAntiDowngrade(t *testing.T) {
 }
 
 func TestWorkPocketActionsConflictOutboxStructureAndAnotherMe(t *testing.T) {
+	t.Parallel()
 	rt, srv := startConnectedWorkFakeRuntime(t)
 	c2 := srv.C2State()
 	if c2 == nil {
@@ -811,6 +817,7 @@ func TestWorkPocketActionsConflictOutboxStructureAndAnotherMe(t *testing.T) {
 }
 
 func TestWorkActionsDemoMode(t *testing.T) {
+	t.Parallel()
 	cfg, _ := json.Marshal(StartConfig{
 		DataDir:  t.TempDir(),
 		CacheDir: t.TempDir(),
@@ -947,6 +954,7 @@ func TestWorkActionsDemoMode(t *testing.T) {
 }
 
 func TestWorkPocketSaveRejectsExpectedTenantMismatch(t *testing.T) {
+	t.Parallel()
 	rt, srv := startConnectedWorkFakeRuntime(t)
 	c2 := srv.C2State()
 	if c2 == nil {

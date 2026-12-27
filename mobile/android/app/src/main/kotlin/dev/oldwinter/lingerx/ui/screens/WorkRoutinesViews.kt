@@ -32,6 +32,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -65,6 +66,7 @@ import dev.oldwinter.lingerx.core.RoutineWaitEventSource
 import dev.oldwinter.lingerx.core.WorkController
 import dev.oldwinter.lingerx.core.WorkItemRecordDto
 import dev.oldwinter.lingerx.core.WorkUiState
+import dev.oldwinter.lingerx.ui.components.PullToRefreshThresholdHaptic
 import dev.oldwinter.lingerx.ui.components.TownBadge
 import dev.oldwinter.lingerx.ui.components.TownCompactButton
 import dev.oldwinter.lingerx.ui.components.TownConfirmSheet
@@ -241,9 +243,12 @@ internal fun WorkRoutinesSegment(
 
         TownHairline(color = colors.borderHairline)
 
+        val routinesPullState = rememberPullToRefreshState()
+        PullToRefreshThresholdHaptic(routinesPullState)
         PullToRefreshBox(
             isRefreshing = ui.routinesLoading && ui.routinesLoaded,
             onRefresh = { controller.refreshRoutines(refresh = true) },
+            state = routinesPullState,
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth(),

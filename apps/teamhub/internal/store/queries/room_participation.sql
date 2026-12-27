@@ -5,6 +5,14 @@ JOIN actors caller ON caller.tenant_id=room.tenant_id AND caller.account_id=$2 A
 JOIN active_room_members membership ON membership.room_id=collaboration_membership_room_id(room.id) AND membership.actor_id=caller.id
 WHERE room.id=$1;
 
+-- name: ListParticipatingRoomsForAccount :many
+SELECT room.id
+FROM rooms room
+JOIN actors caller ON caller.tenant_id=room.tenant_id AND caller.account_id=sqlc.arg(account_id) AND caller.kind='human'
+JOIN active_room_members membership ON membership.room_id=collaboration_membership_room_id(room.id) AND membership.actor_id=caller.id
+WHERE room.id=ANY(sqlc.arg(room_ids)::text[])
+  AND room_actor_participating(room.id,caller.id) IS TRUE;
+
 -- name: SetRoomParticipation :exec
 INSERT INTO room_member_states(room_id,actor_id,read_through_room_seq,left_at,left_room_seq,participation_epoch_id)
 VALUES(sqlc.arg(room_id),sqlc.arg(actor_id),sqlc.arg(room_seq),CASE WHEN sqlc.arg(has_left)::boolean THEN clock_timestamp() ELSE NULL END,sqlc.arg(room_seq),(SELECT membership_epoch_id FROM room_members WHERE room_id=sqlc.arg(room_id) AND actor_id=sqlc.arg(actor_id)))

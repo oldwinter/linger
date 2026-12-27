@@ -159,10 +159,7 @@ import {
   hasOpenForegroundModal,
   useSendShortcutMode,
 } from "./composer-writing-ux-lingerx/send-shortcut-preference";
-import {
-  ComposerExpandWritingButton,
-  SendShortcutToolbarToggle,
-} from "./composer-writing-ux-lingerx/send-shortcut-selector";
+import { ComposerExpandWritingButton } from "./composer-writing-ux-lingerx/send-shortcut-selector";
 import type { PromptOptimizeRunner } from "./prompt-optimize-lingerx/prompt-optimize-client";
 import { PromptOptimizeControls } from "./prompt-optimize-lingerx/prompt-optimize-controls";
 import { usePromptOptimize } from "./prompt-optimize-lingerx/use-prompt-optimize";
@@ -1706,6 +1703,8 @@ function ComposerCommandHints({
   );
 }
 
+const COMPOSER_EXPAND_WRITING_MIN_CHARS = 120;
+
 /** The toolbar with send, attachments, and the lazy Voice Mode controls. */
 function ComposerSendControls({
   controller: {
@@ -1719,6 +1718,7 @@ function ComposerSendControls({
     unresolvedDocuments,
     fileInputRef,
     focusSheetEnabled,
+    focusSheetState,
     handleFiles,
     onCancel,
     openFocusSheet,
@@ -1766,13 +1766,25 @@ function ComposerSendControls({
   );
   const slimVoicePackInstallable =
     voiceOff && voicePackAvailability.installableOnSlim;
+  const showExpandWritingButton = Boolean(
+    focusSheetEnabled &&
+    (focusSheetState !== null ||
+      body.includes("\n") ||
+      body.length >= COMPOSER_EXPAND_WRITING_MIN_CHARS),
+  );
+  const showPromptOptimizeControls = Boolean(
+    promptOptimize.available &&
+    (body.trim().length > 0 ||
+      promptOptimize.optimizing ||
+      promptOptimize.canUndo),
+  );
   return (
     <ComposerToolbar
       attachmentEnabled={attachmentEnabled}
       deliveryMode={deliveryMode}
       disabled={disabled || submitting || voiceMode.entered}
       fileInputRef={fileInputRef}
-      focusSheetEnabled={focusSheetEnabled}
+      focusSheetEnabled={showExpandWritingButton}
       onDeliveryModeChange={setDeliveryMode}
       onExpandWriting={openFocusSheet}
       onFilesChange={handleFiles}
@@ -1786,7 +1798,7 @@ function ComposerSendControls({
         void send(queueClick ? "queue" : undefined);
       }}
       promptOptimizeControls={
-        promptOptimize.available ? (
+        showPromptOptimizeControls ? (
           <PromptOptimizeControls
             canUndo={promptOptimize.canUndo}
             disabled={promptOptimize.disabled}
@@ -2477,13 +2489,10 @@ function ComposerToolbar({
         ) : (
           <>
             {focusSheetEnabled && onExpandWriting ? (
-              <>
-                <SendShortcutToolbarToggle disabled={disabled} />
-                <ComposerExpandWritingButton
-                  disabled={disabled}
-                  onExpand={onExpandWriting}
-                />
-              </>
+              <ComposerExpandWritingButton
+                disabled={disabled}
+                onExpand={onExpandWriting}
+              />
             ) : null}
             {promptOptimizeControls}
             <ComposerDeliveryControls

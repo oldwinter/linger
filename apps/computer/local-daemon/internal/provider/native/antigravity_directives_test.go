@@ -11,6 +11,7 @@ import (
 )
 
 func TestApplyAntigravityDirectives(t *testing.T) {
+	t.Parallel()
 	basePrompt := "<system-reminder>Inbox updates: 1 unread</system-reminder>\n\n<agent_profile_update>role=engineer</agent_profile_update>\n\nPrevious context: .linger/prev.md\n\nShip the feature."
 
 	t.Run("single_goal_with_body_at_byte_0_and_trailing_note", func(t *testing.T) {
@@ -197,6 +198,7 @@ func TestApplyAntigravityDirectives(t *testing.T) {
 }
 
 func TestAntigravityStopHookActiveCoordination(t *testing.T) {
+	t.Parallel()
 	t.Run("goal_active_ignores_execution_num_and_continuation_until_blocked_once", func(t *testing.T) {
 		req := AntigravityHookRequest{ExecutionNum: 3, ContinuationActive: false}
 		if antigravityStopHookActive(req, true, false) {

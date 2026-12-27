@@ -1,0 +1,198 @@
+components:
+  schemas:
+    AgentWhoamiActorKind:
+      type: string
+      enum:
+        - anotherme
+        - general
+      x-enum-varnames:
+        - AgentWhoamiActorKindAnotherme
+        - AgentWhoamiActorKindGeneral
+    AgentWhoamiPolicyMode:
+      type: string
+      enum:
+        - default
+        - read_only_sweep
+      x-enum-varnames:
+        - AgentWhoamiPolicyModeDefault
+        - AgentWhoamiPolicyModeReadOnlySweep
+    AgentWhoamiActionTier:
+      type: string
+      enum:
+        - tier_a
+        - tier_b
+        - tier_c
+        - legacy
+      x-enum-varnames:
+        - AgentWhoamiActionTierA
+        - AgentWhoamiActionTierB
+        - AgentWhoamiActionTierC
+        - AgentWhoamiActionTierLegacy
+    AgentWhoamiRestrictedReason:
+      type: string
+      enum:
+        - read_only_sweep
+        - external_taint
+        - task_context
+        - general_agent
+        - unbound_sponsor
+        - unbound_human_owner
+        - document_context
+      x-enum-varnames:
+        - AgentWhoamiRestrictedReasonReadOnlySweep
+        - AgentWhoamiRestrictedReasonExternalTaint
+        - AgentWhoamiRestrictedReasonTaskContext
+        - AgentWhoamiRestrictedReasonGeneralAgent
+        - AgentWhoamiRestrictedReasonUnboundSponsor
+        - AgentWhoamiRestrictedReasonUnboundHumanOwner
+        - AgentWhoamiRestrictedReasonDocumentContext
+    AgentWhoamiOutputControlFlag:
+      type: string
+      enum:
+        - fields
+        - compact
+        - max_tokens
+      x-enum-varnames:
+        - AgentWhoamiOutputControlFlagFields
+        - AgentWhoamiOutputControlFlagCompact
+        - AgentWhoamiOutputControlFlagMaxTokens
+    AgentWhoamiActor:
+      type: object
+      additionalProperties: false
+      required:
+        - kind
+        - agent_id
+        - tenant_id
+        - task_context
+        - sponsor_bound
+      properties:
+        kind:
+          $ref: "#/components/schemas/AgentWhoamiActorKind"
+        agent_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        tenant_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        room_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        task_context:
+          type: boolean
+        sponsor_bound:
+          type: boolean
+    AgentWhoamiPolicy:
+      type: object
+      additionalProperties: false
+      required:
+        - mode
+        - read_only_sweep
+        - external_taint
+        - allowed_tiers
+        - allowed_action_count
+        - restricted_reasons
+      properties:
+        mode:
+          $ref: "#/components/schemas/AgentWhoamiPolicyMode"
+        read_only_sweep:
+          type: boolean
+        external_taint:
+          type: boolean
+        allowed_tiers:
+          type: array
+          maxItems: 4
+          uniqueItems: true
+          items:
+            $ref: "#/components/schemas/AgentWhoamiActionTier"
+        allowed_action_count:
+          type: integer
+          minimum: 0
+        restricted_reasons:
+          type: array
+          maxItems: 16
+          uniqueItems: true
+          items:
+            $ref: "#/components/schemas/AgentWhoamiRestrictedReason"
+    AgentWhoamiOutputControls:
+      type: object
+      additionalProperties: false
+      required:
+        - supported_flags
+      properties:
+        supported_flags:
+          type: array
+          maxItems: 8
+          uniqueItems: true
+          items:
+            $ref: "#/components/schemas/AgentWhoamiOutputControlFlag"
+    AgentWhoamiCapabilitiesResponse:
+      type: object
+      additionalProperties: false
+      description: >-
+        Sanitized self-introspection snapshot for the authenticated Agent identity,
+        dynamically derived from current server authorization policy and local
+        SandboxPassport state.
+      required:
+        - actor
+        - policy
+        - sandbox_passport
+        - output_controls
+      properties:
+        actor:
+          $ref: "#/components/schemas/AgentWhoamiActor"
+        policy:
+          $ref: "#/components/schemas/AgentWhoamiPolicy"
+        sandbox_passport:
+          description: >-
+            Sanitized LocalSandboxPassport when the authenticated Agent has an
+            active local placement on an online/ready Local Computer; fails closed
+            to null otherwise.
+          type: object
+          nullable: true
+          x-go-type-name: AgentWhoamiSandboxPassport
+          additionalProperties: false
+          required:
+            - backend
+            - enforced
+            - read_only_sweep
+            - network_mode
+            - writable_scope_labels
+            - denied_categories
+            - git_gateway_repos
+          properties:
+            backend:
+              $ref: "./domain.yaml#/components/schemas/LocalSandboxPassportBackend"
+            enforced:
+              type: boolean
+            read_only_sweep:
+              type: boolean
+            network_mode:
+              $ref: "./domain.yaml#/components/schemas/LocalSandboxPassportNetworkMode"
+            writable_scope_labels:
+              type: array
+              maxItems: 16
+              uniqueItems: true
+              items:
+                $ref: "./domain.yaml#/components/schemas/LocalSandboxPassportSymbol"
+            denied_categories:
+              type: array
+              maxItems: 32
+              uniqueItems: true
+              items:
+                $ref: "./domain.yaml#/components/schemas/LocalSandboxPassportSymbol"
+            git_gateway_repos:
+              type: array
+              maxItems: 32
+              uniqueItems: true
+              items:
+                type: string
+                minLength: 3
+                maxLength: 128
+                pattern: "^[A-Za-z0-9._-]{1,64}/[A-Za-z0-9._-]{1,64}$"
+            degraded_reason:
+              $ref: "./domain.yaml#/components/schemas/LocalSandboxPassportDegradedReason"
+        output_controls:
+          $ref: "#/components/schemas/AgentWhoamiOutputControls"

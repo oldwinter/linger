@@ -307,6 +307,9 @@ type AppStore struct {
 	orgPutCancel         context.CancelFunc
 	orgGetCancel         context.CancelFunc
 	orgSyncWG            sync.WaitGroup
+	bgWG                 sync.WaitGroup
+	closeCtx             context.Context
+	closeCancel          context.CancelFunc
 
 	studioRefreshDebounce      time.Duration
 	studioRefreshTimer         *time.Timer
@@ -364,8 +367,11 @@ func NewAppStore(opts Options) *AppStore {
 	if studioDebounce <= 0 {
 		studioDebounce = DefaultStudioRefreshDebounce
 	}
+	closeCtx, closeCancel := context.WithCancel(context.Background())
 	s := &AppStore{
 		cfg:                   cfgStore,
+		closeCtx:              closeCtx,
+		closeCancel:           closeCancel,
 		dataDir:               opts.DataDir,
 		deviceName:            sanitizeDeviceName(opts.DeviceName),
 		onNotify:              opts.OnNotify,
@@ -956,7 +962,7 @@ func (s *AppStore) SetBiometricLocked(locked bool) {
 	ctx := s.connSessionCtx
 	s.mu.Unlock()
 	if resume && ctx != nil {
-		go s.resumeWorkspace(ctx)
+		s.bgWG.Go(func() { s.resumeWorkspace(ctx) })
 	}
 	s.notify()
 }
@@ -1099,9 +1105,9 @@ func (s *AppStore) SetOnline(online bool) {
 	}
 	if recover {
 		if ctx == nil {
-			ctx = context.Background()
+			ctx = s.closeContext()
 		}
-		go func() {
+		s.bgWG.Go(func() {
 			s.TryLANUpgrade(ctx)
 			if ready != nil {
 				err := s.refreshHost(ctx, nil, ready)
@@ -1123,7 +1129,7 @@ func (s *AppStore) SetOnline(online bool) {
 			} else if ready == nil {
 				s.resumeWorkspace(ctx)
 			}
-		}()
+		})
 	}
 	s.notify()
 }
@@ -1144,7 +1150,7 @@ func (s *AppStore) SetSuspended(suspended bool) {
 	}
 	if !suspended && client != nil {
 		if sessCtx == nil {
-			sessCtx = context.Background()
+			sessCtx = s.closeContext()
 		}
 		s.onRoomOrgOnlineRecovered()
 		go s.TryLANUpgrade(sessCtx)
@@ -1456,8 +1462,9 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 		s.notify()
 
 		refreshDone := make(chan struct{})
-		go func(bgCtx context.Context, prof config.HostProfile) {
+		s.bgWG.Go(func() {
 			defer close(refreshDone)
+			bgCtx, prof := sessCtx, profile
 			if err := s.RefreshActiveHost(bgCtx); err != nil {
 				if isSuperseded() || bgCtx.Err() != nil {
 					return
@@ -1497,7 +1504,7 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 			if prof.PushEnabled {
 				_, _ = s.SyncPushGrant(bgCtx)
 			}
-		}(sessCtx, profile)
+		})
 
 		timer := time.NewTimer(pairInitialRefreshWait)
 		defer timer.Stop()
@@ -1584,12 +1591,12 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 	// immediate StateConnected callback does not trigger a redundant full refresh,
 	// then drain any queued offline messages & edge handoffs.
 	s.startRealtime(client, myGen)
-	go func(ctx context.Context) {
-		s.drainOutboxes(ctx)
+	s.bgWG.Go(func() {
+		s.drainOutboxes(sessCtx)
 		if profile.PushEnabled {
-			_, _ = s.SyncPushGrant(ctx)
+			_, _ = s.SyncPushGrant(sessCtx)
 		}
-	}(sessCtx)
+	})
 	return nil
 }
 
@@ -1952,9 +1959,9 @@ func (s *AppStore) startRealtime(client *api.Client, gen uint64) {
 
 	mgr.SetOnline(online)
 	mgr.SetSuspended(suspended)
-	go func() {
+	s.bgWG.Go(func() {
 		_ = mgr.Run(ctx)
-	}()
+	})
 }
 
 // applyRealtimeState updates connection state from an SSE lifecycle transition
@@ -2002,7 +2009,7 @@ func (s *AppStore) applyRealtimeState(ctx context.Context, gen uint64, st realti
 		if needHydrate {
 			s.scheduleCoalescedRefresh(ctx, gen)
 		} else {
-			go s.drainOutboxes(ctx)
+			s.bgWG.Go(func() { s.drainOutboxes(ctx) })
 		}
 	}
 	if changed {

@@ -2,6 +2,9 @@ package document
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
 	"errors"
 	"strings"
 	"time"
@@ -102,9 +105,62 @@ type CreateWikiPageAnnotationInput struct {
 
 // UpdateWikiPageAnnotationInput updates one or more mutable fields of an annotation.
 type UpdateWikiPageAnnotationInput struct {
-	Kind          *WikiPageAnnotationKind
-	TargetSection *string
-	Content       *string
+	Kind                 *WikiPageAnnotationKind
+	TargetSection        *string
+	Content              *string
+	ExpectedStateVersion string
+}
+
+// WikiAnnotationStateVersion computes the deterministic state version token
+// for one Personal Wiki curation annotation (used for TOCTOU protection on
+// update and Tier C delete confirmation execution).
+func WikiAnnotationStateVersion(item WikiPageAnnotation) string {
+	payload := strings.Join([]string{
+		item.ID,
+		item.TenantID,
+		item.OwnerActorID,
+		item.PageKey,
+		string(item.Kind),
+		item.TargetSection,
+		item.Content,
+		item.UpdatedAt.UTC().Format(time.RFC3339Nano),
+	}, "|")
+	sum := sha256.Sum256([]byte(payload))
+	return "wannov1:" + hex.EncodeToString(sum[:16])
+}
+
+// NormalizeUpdateWikiPageAnnotationInput validates and normalizes all mutable
+// fields of a Wiki annotation update so dry-run planning and transactional
+// writes enforce identical constraints and values.
+func NormalizeUpdateWikiPageAnnotationInput(input UpdateWikiPageAnnotationInput) (UpdateWikiPageAnnotationInput, error) {
+	if input.Kind == nil && input.TargetSection == nil && input.Content == nil {
+		return UpdateWikiPageAnnotationInput{}, ErrInvalidInput
+	}
+	normalized := UpdateWikiPageAnnotationInput{
+		ExpectedStateVersion: input.ExpectedStateVersion,
+	}
+	if input.Kind != nil {
+		if !input.Kind.Valid() {
+			return UpdateWikiPageAnnotationInput{}, ErrInvalidInput
+		}
+		k := *input.Kind
+		normalized.Kind = &k
+	}
+	if input.TargetSection != nil {
+		section, err := normalizeAnnotationTargetSection(*input.TargetSection)
+		if err != nil {
+			return UpdateWikiPageAnnotationInput{}, ErrInvalidInput
+		}
+		normalized.TargetSection = &section
+	}
+	if input.Content != nil {
+		content, err := normalizeAnnotationContent(*input.Content)
+		if err != nil {
+			return UpdateWikiPageAnnotationInput{}, ErrInvalidInput
+		}
+		normalized.Content = &content
+	}
+	return normalized, nil
 }
 
 // WikiCandidateAnnotation carries one curation constraint into LLM Wiki
@@ -401,7 +457,8 @@ func (s *Service) CreateWikiPageAnnotation(
 }
 
 // UpdateWikiPageAnnotation updates an existing curation annotation owned by
-// the signed-in Human.
+// the signed-in Human, optionally enforcing ExpectedStateVersion atomically
+// under a row-level FOR UPDATE lock inside the write transaction.
 func (s *Service) UpdateWikiPageAnnotation(
 	ctx context.Context,
 	accountID, tenantID, annotationID string,
@@ -410,54 +467,76 @@ func (s *Service) UpdateWikiPageAnnotation(
 	if !wikiCandidateIDPattern.MatchString(annotationID) {
 		return WikiPageAnnotation{}, ErrInvalidInput
 	}
-	if input.Kind == nil && input.TargetSection == nil && input.Content == nil {
-		return WikiPageAnnotation{}, ErrInvalidInput
+	normalized, err := NormalizeUpdateWikiPageAnnotationInput(input)
+	if err != nil {
+		return WikiPageAnnotation{}, err
 	}
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
 		return WikiPageAnnotation{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	updated, err := updateWikiPageAnnotationInTx(ctx, tx, accountID, tenantID, annotationID, normalized)
+	if err != nil {
+		return WikiPageAnnotation{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return WikiPageAnnotation{}, err
+	}
+	return updated, nil
+}
+
+func updateWikiPageAnnotationInTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	accountID, tenantID, annotationID string,
+	normalized UpdateWikiPageAnnotationInput,
+) (WikiPageAnnotation, error) {
 	ownerActorID, err := resolveActiveHumanActorTx(ctx, tx, accountID, tenantID)
 	if err != nil {
 		return WikiPageAnnotation{}, err
 	}
-	queries := store.New(tx)
-	existing, err := queries.GetWikiPageAnnotation(ctx, store.GetWikiPageAnnotationParams{
-		ID:           annotationID,
-		TenantID:     tenantID,
-		OwnerActorID: ownerActorID,
-	})
+	var existing store.WikiPageAnnotation
+	err = tx.QueryRow(ctx, `SELECT id, tenant_id, owner_actor_id, page_key, kind, target_section, content, created_by_actor_id, created_at, updated_at
+		FROM wiki_page_annotations
+		WHERE id=$1 AND tenant_id=$2 AND owner_actor_id=$3
+		FOR UPDATE`, annotationID, tenantID, ownerActorID).Scan(
+		&existing.ID,
+		&existing.TenantID,
+		&existing.OwnerActorID,
+		&existing.PageKey,
+		&existing.Kind,
+		&existing.TargetSection,
+		&existing.Content,
+		&existing.CreatedByActorID,
+		&existing.CreatedAt,
+		&existing.UpdatedAt,
+	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return WikiPageAnnotation{}, ErrNotFound
 	}
 	if err != nil {
 		return WikiPageAnnotation{}, err
 	}
-	nextKind := WikiPageAnnotationKind(existing.Kind)
-	if input.Kind != nil {
-		if !input.Kind.Valid() {
-			return WikiPageAnnotation{}, ErrInvalidInput
+	if normalized.ExpectedStateVersion != "" {
+		currentVersion := WikiAnnotationStateVersion(wikiPageAnnotationFromStore(existing))
+		if subtle.ConstantTimeCompare([]byte(normalized.ExpectedStateVersion), []byte(currentVersion)) != 1 {
+			return WikiPageAnnotation{}, ErrVersionConflict
 		}
-		nextKind = *input.Kind
+	}
+	nextKind := WikiPageAnnotationKind(existing.Kind)
+	if normalized.Kind != nil {
+		nextKind = *normalized.Kind
 	}
 	nextSection := existing.TargetSection
-	if input.TargetSection != nil {
-		normalized, err := normalizeAnnotationTargetSection(*input.TargetSection)
-		if err != nil {
-			return WikiPageAnnotation{}, ErrInvalidInput
-		}
-		nextSection = normalized
+	if normalized.TargetSection != nil {
+		nextSection = *normalized.TargetSection
 	}
 	nextContent := existing.Content
-	if input.Content != nil {
-		normalized, err := normalizeAnnotationContent(*input.Content)
-		if err != nil {
-			return WikiPageAnnotation{}, ErrInvalidInput
-		}
-		nextContent = normalized
+	if normalized.Content != nil {
+		nextContent = *normalized.Content
 	}
-	updated, err := queries.UpdateWikiPageAnnotation(ctx, store.UpdateWikiPageAnnotationParams{
+	updated, err := store.New(tx).UpdateWikiPageAnnotation(ctx, store.UpdateWikiPageAnnotationParams{
 		ID:            annotationID,
 		TenantID:      tenantID,
 		OwnerActorID:  ownerActorID,
@@ -469,9 +548,6 @@ func (s *Service) UpdateWikiPageAnnotation(
 		return WikiPageAnnotation{}, ErrNotFound
 	}
 	if err != nil {
-		return WikiPageAnnotation{}, err
-	}
-	if err := tx.Commit(ctx); err != nil {
 		return WikiPageAnnotation{}, err
 	}
 	return wikiPageAnnotationFromStore(updated), nil

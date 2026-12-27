@@ -1069,4 +1069,16 @@ describe("Settings › Phones", () => {
     await within(refreshedDialog).findByRole("img", { name: "Pairing code" });
     expect(create).toHaveBeenCalledTimes(2);
   });
+
+  it("omits noisy hex pairing pill from unique phone rows while preserving accessible target and title tooltip", async () => {
+    renderPage(() => [pixel]);
+    const list = await screen.findByRole("list", { name: "Paired phones" });
+    const row = within(list).getByRole("listitem", {
+      name: "Ana's Pixel · Pairing E1E2-FA32",
+    });
+    expect(within(row).queryByText("Pairing E1E2-FA32")).toBeNull();
+    expect(within(row).getByTitle("Pairing E1E2-FA32")).toHaveTextContent(
+      "Ana's Pixel",
+    );
+  });
 });

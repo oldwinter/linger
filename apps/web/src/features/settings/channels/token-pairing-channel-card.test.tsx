@@ -1,0 +1,419 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
+import { MemoryRouter } from "react-router";
+import { describe, expect, it, vi } from "vitest";
+
+import {
+  TeamHubRuntimeProvider,
+  type TeamHubRuntime,
+} from "@/features/teamhub/teamhub-runtime";
+
+import { TelegramChannelCard } from "./providers/telegram-channel-card";
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+async function flushMicrotasks() {
+  await act(async () => {
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+}
+
+function renderCard(
+  api: Record<string, ReturnType<typeof vi.fn>>,
+  binding?: Record<string, unknown>,
+) {
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  const runtime = {
+    client: { api },
+  } as unknown as TeamHubRuntime;
+  return render(
+    <MemoryRouter>
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <TelegramChannelCard
+            available
+            binding={binding as never}
+            defaultOpen
+            loading={false}
+          />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>
+    </MemoryRouter>,
+  );
+}
+
+describe("TokenPairingChannelCard synchronous in-flight mutation locks", () => {
+  it("sends strictly one Test connection request with the valid token on rapid same-tick double-click and unlocks after settlement", async () => {
+    const first = deferred<{ data: Record<string, unknown> }>();
+    const second = deferred<{ data: Record<string, unknown> }>();
+    const api = {
+      POST: vi
+        .fn()
+        .mockReturnValueOnce(first.promise)
+        .mockReturnValueOnce(second.promise),
+      PUT: vi.fn(),
+      PATCH: vi.fn(),
+      DELETE: vi.fn(),
+    };
+
+    renderCard(api);
+
+    const tokenInput = screen.getByLabelText("Bot Token");
+    fireEvent.change(tokenInput, {
+      target: { value: "123456:SYNTHETIC-TOKEN-PLACEHOLDER" },
+    });
+
+    const testButton = screen.getByRole("button", { name: "Test connection" });
+    // Same-tick double-click before React commits disabled/isPending state.
+    act(() => {
+      testButton.click();
+      testButton.click();
+    });
+    await flushMicrotasks();
+
+    expect(api.POST).toHaveBeenCalledTimes(1);
+    expect(api.POST).toHaveBeenCalledWith("/v0/channels/{provider}/test", {
+      params: { path: { provider: "telegram" } },
+      body: {
+        credentials: { bot_token: "123456:SYNTHETIC-TOKEN-PLACEHOLDER" },
+      },
+    });
+
+    first.resolve({
+      data: {
+        ok: true,
+        bot_id: "123456",
+        bot_username: "my_lingerx_bot",
+        display_label: "My LingerX Bot",
+      },
+    });
+    expect(
+      await screen.findByText("Verified bot @my_lingerx_bot"),
+    ).toBeVisible();
+
+    // After settlement, a subsequent click succeeds with the valid token.
+    fireEvent.click(testButton);
+    await flushMicrotasks();
+    expect(api.POST).toHaveBeenCalledTimes(2);
+    expect(api.POST).toHaveBeenLastCalledWith("/v0/channels/{provider}/test", {
+      params: { path: { provider: "telegram" } },
+      body: {
+        credentials: { bot_token: "123456:SYNTHETIC-TOKEN-PLACEHOLDER" },
+      },
+    });
+    second.resolve({
+      data: {
+        ok: true,
+        bot_id: "123456",
+        bot_username: "my_lingerx_bot",
+        display_label: "My LingerX Bot",
+      },
+    });
+    await waitFor(() => expect(testButton).toBeEnabled());
+  });
+
+  it("sends strictly one Save request with the valid token on rapid double-submit and prevents concurrent Test + Save races", async () => {
+    const testDeferred = deferred<{ data: Record<string, unknown> }>();
+    const saveFirst = deferred<{ data: Record<string, unknown> }>();
+    const saveSecond = deferred<{ data: Record<string, unknown> }>();
+    const api = {
+      POST: vi.fn().mockReturnValueOnce(testDeferred.promise),
+      PUT: vi
+        .fn()
+        .mockReturnValueOnce(saveFirst.promise)
+        .mockReturnValueOnce(saveSecond.promise),
+      PATCH: vi.fn(),
+      DELETE: vi.fn(),
+    };
+
+    renderCard(api);
+
+    const tokenInput = screen.getByLabelText("Bot Token");
+    fireEvent.change(tokenInput, {
+      target: { value: "123456:SYNTHETIC-TOKEN-PLACEHOLDER" },
+    });
+
+    const testButton = screen.getByRole("button", { name: "Test connection" });
+    const form = screen.getByTestId("telegram-token-form");
+
+    // Same-tick Test click followed immediately by form submit must not race pendingTokenRef.
+    act(() => {
+      testButton.click();
+      form.dispatchEvent(
+        new Event("submit", { bubbles: true, cancelable: true }),
+      );
+    });
+    await flushMicrotasks();
+
+    expect(api.POST).toHaveBeenCalledTimes(1);
+    expect(api.PUT).not.toHaveBeenCalled();
+
+    testDeferred.resolve({
+      data: {
+        ok: true,
+        bot_id: "123456",
+        bot_username: "my_lingerx_bot",
+        display_label: "My LingerX Bot",
+      },
+    });
+    await waitFor(() => expect(testButton).toBeEnabled());
+
+    // Rapid same-tick double-submit on Save must send strictly one PUT with the token.
+    act(() => {
+      form.dispatchEvent(
+        new Event("submit", { bubbles: true, cancelable: true }),
+      );
+      form.dispatchEvent(
+        new Event("submit", { bubbles: true, cancelable: true }),
+      );
+    });
+    await flushMicrotasks();
+
+    expect(api.PUT).toHaveBeenCalledTimes(1);
+    expect(api.PUT).toHaveBeenCalledWith("/v0/channels/{provider}/config", {
+      params: { path: { provider: "telegram" } },
+      body: {
+        credentials: { bot_token: "123456:SYNTHETIC-TOKEN-PLACEHOLDER" },
+      },
+    });
+
+    // Reject first save -> lock must release so retry works.
+    saveFirst.reject(new Error("transient failure"));
+    await waitFor(() => expect(screen.getByRole("alert")).toBeVisible());
+
+    fireEvent.submit(form);
+    await flushMicrotasks();
+    expect(api.PUT).toHaveBeenCalledTimes(2);
+    expect(api.PUT).toHaveBeenLastCalledWith("/v0/channels/{provider}/config", {
+      params: { path: { provider: "telegram" } },
+      body: {
+        credentials: { bot_token: "123456:SYNTHETIC-TOKEN-PLACEHOLDER" },
+      },
+    });
+
+    const expiresAt = new Date(Date.now() + 600_000).toISOString();
+    saveSecond.resolve({
+      data: {
+        binding: {
+          id: "imc_tg_1",
+          provider: "telegram",
+          enabled: true,
+          bot_username: "my_lingerx_bot",
+          pairing_active: true,
+          pairing_expires_at: expiresAt,
+          runtime_status: "connected",
+        },
+        pairing_code: "ABC123",
+        pairing_expires_at: expiresAt,
+      },
+    });
+    await waitFor(() => expect(tokenInput).toHaveValue(""));
+
+    // Verify configureMutation.reset() in onSuccess did not leak configureInFlightRef.
+    const postSaveTest = deferred<{ data: Record<string, unknown> }>();
+    api.POST.mockReturnValueOnce(postSaveTest.promise);
+    fireEvent.change(tokenInput, {
+      target: { value: "987654:FOLLOWUP-TOKEN" },
+    });
+    fireEvent.click(testButton);
+    await flushMicrotasks();
+    expect(api.POST).toHaveBeenCalledTimes(2);
+    expect(api.POST).toHaveBeenLastCalledWith("/v0/channels/{provider}/test", {
+      params: { path: { provider: "telegram" } },
+      body: { credentials: { bot_token: "987654:FOLLOWUP-TOKEN" } },
+    });
+    postSaveTest.resolve({
+      data: {
+        ok: true,
+        bot_id: "987654",
+        bot_username: "my_lingerx_bot",
+        display_label: "My LingerX Bot",
+      },
+    });
+    await waitFor(() => expect(testButton).toBeEnabled());
+  });
+
+  it("deduplicates rapid same-tick double-clicks on Generate new code and Re-pair", async () => {
+    const first = deferred<{ data: Record<string, unknown> }>();
+    const second = deferred<{ data: Record<string, unknown> }>();
+    const third = deferred<{ data: Record<string, unknown> }>();
+    const expiresAt = new Date(Date.now() + 600_000).toISOString();
+    const api = {
+      POST: vi
+        .fn()
+        .mockReturnValueOnce(first.promise)
+        .mockReturnValueOnce(second.promise)
+        .mockReturnValueOnce(third.promise),
+      PUT: vi.fn(),
+      PATCH: vi.fn(),
+      DELETE: vi.fn(),
+    };
+
+    const view = renderCard(api, {
+      id: "imc_tg_unpaired",
+      provider: "telegram",
+      enabled: true,
+      bot_username: "my_lingerx_bot",
+      pairing_active: true,
+      pairing_expires_at: expiresAt,
+      runtime_status: "connected",
+    });
+
+    const refreshButton = screen.getByRole("button", {
+      name: "Generate new code",
+    });
+    act(() => {
+      refreshButton.click();
+      refreshButton.click();
+    });
+    await flushMicrotasks();
+
+    expect(api.POST).toHaveBeenCalledTimes(1);
+    expect(api.POST).toHaveBeenCalledWith(
+      "/v0/channels/{provider}/pairing-code",
+      {
+        params: { path: { provider: "telegram" } },
+      },
+    );
+
+    first.resolve({
+      data: {
+        binding: {
+          id: "imc_tg_unpaired",
+          provider: "telegram",
+          enabled: true,
+          bot_username: "my_lingerx_bot",
+          pairing_active: true,
+          pairing_expires_at: expiresAt,
+          runtime_status: "connected",
+        },
+        pairing_code: "XYZ789",
+        pairing_expires_at: expiresAt,
+      },
+    });
+    expect(
+      await screen.findByTestId("telegram-pairing-code"),
+    ).toHaveTextContent("XYZ 789");
+
+    // Lock released after settlement -> second click works.
+    fireEvent.click(refreshButton);
+    await flushMicrotasks();
+    expect(api.POST).toHaveBeenCalledTimes(2);
+    second.resolve({
+      data: {
+        binding: {
+          id: "imc_tg_unpaired",
+          provider: "telegram",
+          enabled: true,
+          bot_username: "my_lingerx_bot",
+          pairing_active: true,
+          pairing_expires_at: expiresAt,
+          runtime_status: "connected",
+        },
+        pairing_code: "LMN456",
+        pairing_expires_at: expiresAt,
+      },
+    });
+    expect(
+      await screen.findByTestId("telegram-pairing-code"),
+    ).toHaveTextContent("LMN 456");
+
+    view.unmount();
+
+    // Paired binding: rapid same-tick double-click on Re-pair sends strictly one request.
+    renderCard(api, {
+      id: "imc_tg_paired",
+      provider: "telegram",
+      enabled: true,
+      bot_username: "my_lingerx_bot",
+      remote_user_id: "777001",
+      runtime_status: "connected",
+    });
+    const repairButton = screen.getByRole("button", { name: "Re-pair" });
+    act(() => {
+      repairButton.click();
+      repairButton.click();
+    });
+    await flushMicrotasks();
+
+    expect(api.POST).toHaveBeenCalledTimes(3);
+    third.resolve({
+      data: {
+        binding: {
+          id: "imc_tg_paired",
+          provider: "telegram",
+          enabled: true,
+          bot_username: "my_lingerx_bot",
+          pairing_active: true,
+          pairing_expires_at: expiresAt,
+          runtime_status: "connected",
+        },
+        pairing_code: "RST123",
+        pairing_expires_at: expiresAt,
+      },
+    });
+    await waitFor(() => expect(repairButton).toBeEnabled());
+  });
+
+  it("deduplicates rapid same-tick double-toggles on the channel switch", async () => {
+    const first = deferred<{ data: Record<string, unknown> }>();
+    const second = deferred<{ data: Record<string, unknown> }>();
+    const binding = {
+      id: "imc_tg_paired",
+      provider: "telegram",
+      enabled: true,
+      bot_username: "my_lingerx_bot",
+      remote_user_id: "777001",
+      runtime_status: "connected",
+    };
+    const api = {
+      POST: vi.fn(),
+      PUT: vi.fn(),
+      PATCH: vi
+        .fn()
+        .mockReturnValueOnce(first.promise)
+        .mockReturnValueOnce(second.promise),
+      DELETE: vi.fn(),
+    };
+
+    renderCard(api, binding);
+
+    const toggle = screen.getByRole("switch", { name: "Use Telegram" });
+    fireEvent.click(toggle);
+    fireEvent.click(toggle);
+    await flushMicrotasks();
+
+    expect(api.PATCH).toHaveBeenCalledTimes(1);
+    expect(api.PATCH).toHaveBeenCalledWith("/v0/channels/{provider}", {
+      params: { path: { provider: "telegram" } },
+      body: { enabled: false },
+    });
+
+    first.resolve({ data: { ...binding, enabled: false } });
+    await waitFor(() => expect(toggle).toBeEnabled());
+
+    // After settlement, toggling again works.
+    fireEvent.click(toggle);
+    await flushMicrotasks();
+    expect(api.PATCH).toHaveBeenCalledTimes(2);
+    second.resolve({ data: { ...binding, enabled: false } });
+    await waitFor(() => expect(toggle).toBeEnabled());
+  });
+});

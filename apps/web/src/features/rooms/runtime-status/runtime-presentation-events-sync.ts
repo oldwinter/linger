@@ -21,6 +21,28 @@ const RETRY_MAX_DELAY_MS = 5_000;
 const MAX_REBUILD_ATTEMPTS = 3;
 const REBUILD_COOLDOWN_MS = 30_000;
 
+let syncTimingsForTest: {
+  wakeCoalesceMs?: number;
+  retryBaseDelayMs?: number;
+} | null = null;
+
+export function setRuntimePresentationSyncTimingsForTest(
+  timings: {
+    wakeCoalesceMs?: number;
+    retryBaseDelayMs?: number;
+  } | null,
+): void {
+  syncTimingsForTest = timings;
+}
+
+if (import.meta.env.MODE === "test") {
+  (globalThis as { [key: symbol]: Set<() => void> | undefined })[
+    Symbol.for("linger.test.resetRegistry")
+  ]?.add(() => {
+    syncTimingsForTest = null;
+  });
+}
+
 type RuntimePresentationSyncClient = Pick<TeamHubClient, "api">;
 
 interface LimitedSyncJob {
@@ -180,10 +202,15 @@ function schedule(state: RunStatusSyncState) {
     enqueue(state);
     return;
   }
+  const wakeDelay =
+    import.meta.env.MODE === "test" &&
+    syncTimingsForTest?.wakeCoalesceMs !== undefined
+      ? syncTimingsForTest.wakeCoalesceMs
+      : WAKE_COALESCE_MS;
   state.timer = setTimeout(() => {
     state.timer = undefined;
     enqueue(state);
-  }, WAKE_COALESCE_MS);
+  }, wakeDelay);
 }
 
 function enqueue(state: RunStatusSyncState) {
@@ -287,10 +314,12 @@ function scheduleRetry(
   attempt: number,
   error: unknown,
 ) {
-  const backoff = Math.min(
-    RETRY_BASE_DELAY_MS * 2 ** (attempt - 1),
-    RETRY_MAX_DELAY_MS,
-  );
+  const retryBase =
+    import.meta.env.MODE === "test" &&
+    syncTimingsForTest?.retryBaseDelayMs !== undefined
+      ? syncTimingsForTest.retryBaseDelayMs
+      : RETRY_BASE_DELAY_MS;
+  const backoff = Math.min(retryBase * 2 ** (attempt - 1), RETRY_MAX_DELAY_MS);
   const retryAfter =
     error instanceof TeamHubError ? (error.retryAfterSeconds ?? 0) * 1_000 : 0;
   state.timer = setTimeout(

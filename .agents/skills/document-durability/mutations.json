@@ -1,0 +1,56 @@
+{
+  "schemaVersion": 1,
+  "module": "DocumentDurability",
+  "mutations": [
+    {
+      "id": "stale-cold-open",
+      "description": "Remove ~openWatchStale guard in SessionOpenColdRegister so a stale cold open overwrites resident state after a concurrent server change",
+      "expectedViolation": "ResidentHasAppliedChange",
+      "defaultCounterexample": true,
+      "expectedTraceActions": [
+        "SessionOpenLoad",
+        "ChangeSaveCommit",
+        "SessionOpenColdRegister"
+      ],
+      "replacements": [
+        {
+          "find": "  /\\ ~openWatchStale\n",
+          "replace": ""
+        }
+      ]
+    },
+    {
+      "id": "skip-reconcile-applied",
+      "description": "Skip reconciling_applied in ChangeStartFindOp when an earlier server operation is found while resident lags opSavedSeq",
+      "expectedViolation": "ResidentHasAppliedChange",
+      "replacements": [
+        {
+          "find": "         IF resOpen /\\ (drainPhase = \"saving\" \\/ resSeq < opSavedSeq)\n",
+          "replace": "         IF FALSE\n"
+        }
+      ]
+    },
+    {
+      "id": "drop-cas-guard",
+      "description": "Remove the dbSeq = batchBaseSeq CAS guard in DrainSaveSuccess so a stale client drain overwrites an applied server edit",
+      "expectedViolation": "CommittedEditsPreserved",
+      "replacements": [
+        {
+          "find": "  /\\ (dbSeq = batchBaseSeq \\/ (dbSeq = batchBaseSeq + 1 /\\ dbEdits = batchEdits))\n",
+          "replace": ""
+        }
+      ]
+    },
+    {
+      "id": "disable-cold-reload-register",
+      "description": "Guard SessionOpenColdReloadRegister with FALSE so a cold reload stalls permanently while holding orderingLocked",
+      "expectedViolation": "NoDeadlock",
+      "replacements": [
+        {
+          "find": "SessionOpenColdReloadRegister ==\n  /\\ openingState = \"reloaded\"\n",
+          "replace": "SessionOpenColdReloadRegister ==\n  /\\ FALSE\n  /\\ openingState = \"reloaded\"\n"
+        }
+      ]
+    }
+  ]
+}

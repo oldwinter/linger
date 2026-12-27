@@ -40,6 +40,8 @@ type agentWikiPersonalService interface {
 	DeleteWikiPageAnnotation(context.Context, string, string, string) error
 }
 
+var _ agentWikiPersonalService = (*document.Service)(nil)
+
 type agentWikiMemoryService interface {
 	GetPersonalKnowledgeGraphVisualization(ctx context.Context, tenantID, ownerActorID string) ([]byte, error)
 	GetRelatedPersonalWikiPages(
@@ -523,6 +525,14 @@ func (a *App) writeAgentWikiPersonalError(c *gin.Context, action string, err err
 		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Personal Wiki request is invalid")
 	case errors.Is(err, document.ErrNotFound):
 		a.writeAgentAPIError(c, http.StatusNotFound, teamhubagentapi.AgentApiErrorCodeNotFound, "Personal Wiki resource was not found")
+	case errors.Is(err, document.ErrVersionConflict):
+		a.log().WarnContext(
+			c.Request.Context(),
+			"agent_api.version_conflict",
+			"request_id", requestIDOrNew(c),
+			"resource", "Personal Wiki annotation",
+		)
+		a.writeAgentAPIError(c, http.StatusConflict, teamhubagentapi.AgentApiErrorCodeVersionConflict, "Personal Wiki annotation state changed since the plan was computed; rerun with --dry-run to inspect the current state")
 	default:
 		if a.logger != nil {
 			a.logger.Error(action, "request_id", c.GetString("request_id"), "error", err)

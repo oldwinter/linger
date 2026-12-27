@@ -238,6 +238,24 @@ export function parseRunCommand(
   );
 }
 
+// RFC 3339 4-digit-year millisecond bounds (strictly within ECMAScript Date ±8.64e15 ms).
+const MIN_RFC3339_TIMESTAMP_MS = -62_167_219_200_000;
+const MAX_RFC3339_TIMESTAMP_MS = 253_402_300_799_999;
+
+function formatSafeCommandSentAt(rawTs: number | undefined): string {
+  const safeTs =
+    typeof rawTs === "number" &&
+    Number.isFinite(rawTs) &&
+    rawTs >= MIN_RFC3339_TIMESTAMP_MS &&
+    rawTs <= MAX_RFC3339_TIMESTAMP_MS
+      ? rawTs
+      : Date.now();
+  const date = new Date(safeTs);
+  return Number.isFinite(date.getTime())
+    ? date.toISOString()
+    : new Date().toISOString();
+}
+
 // An adapter may advance its cursor, never replace the owner or intent ledger.
 function commandCursor(msg: InboundChannelMessage): Record<string, unknown> {
   const patch = { ...msg.adapterStatePatch };
@@ -301,26 +319,33 @@ export async function handleRunCommand(
   let conflict = false;
   let notice = "Could not save the command. Please try again.";
   try {
-    saved = await persist(commandCursor(msg));
+    // Prepare and validate command arguments before persisting the dedupe
+    // cursor so argument construction can never fail after cursor commit.
+    const cursor = commandCursor(msg);
+    const runCommandBody =
+      command === "help"
+        ? undefined
+        : {
+            command,
+            sender_external_id: sender,
+            ...(room ? { expected_room_id: room } : {}),
+            sent_at: formatSafeCommandSentAt(
+              msg.providerTimestampMs ?? msg.receivedAtMs,
+            ),
+          };
+    saved = await persist(cursor);
     if (saved) {
       if (!current()) return true;
-      if (command === "help") {
+      if (command === "help" || !runCommandBody) {
         notice = CHANNEL_HELP_TEXT;
       } else {
         notice =
           command === "stop"
             ? "Could not confirm the stop request. Check /status before retrying."
             : "Could not check the current status right now. Please try again in a moment.";
-        const rawTs = msg.providerTimestampMs ?? msg.receivedAtMs;
-        const safeTs = Number.isFinite(rawTs) ? rawTs : Date.now();
         const result = await ctx.teamHub.runCommand?.(
           runner.bindingId,
-          {
-            command,
-            sender_external_id: sender,
-            ...(room ? { expected_room_id: room } : {}),
-            sent_at: new Date(safeTs).toISOString(),
-          },
+          runCommandBody,
           signal,
         );
         if (result?.ok) {

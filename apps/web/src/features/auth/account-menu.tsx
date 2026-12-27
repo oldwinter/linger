@@ -52,10 +52,6 @@ import {
 } from "@/features/auth/use-logout";
 import { useCoreModuleEnabled } from "@/features/core-modules";
 import { openDesktopUpdatePanel } from "@/features/desktop-update/desktop-update-panel-trigger";
-import {
-  hasUnseenEvolutionPulse,
-  subscribeEvolutionAtlasChange,
-} from "@/features/evolution-atlas/evolution-atlas-storage";
 import { resolveDesktopUpdateFailurePhase } from "@/features/desktop-update/update-error-copy";
 import { useOptionalOnboardingLx } from "@/features/onboarding-lx/bridge";
 import { onboardingLxEntryMessages } from "@/features/onboarding-lx/onboarding-lx-entry.messages";
@@ -233,11 +229,7 @@ export function AccountMenu({
     (isLocalWorkspace ? t(m.localWorkspace) : accountEmail);
   const identifier = isLocalWorkspace ? t(m.localWorkspace) : accountEmail;
   const desktop = useDesktopUpdate();
-  const unseenEvolutionPulse = useSyncExternalStore(
-    subscribeEvolutionAtlasChange,
-    () => hasUnseenEvolutionPulse({ desktopVersion: desktop?.version }),
-    () => false,
-  );
+  const isEveryday = Boolean(interfaceMode?.simple);
   const [diagnostics] = useState(desktopDiagnostics);
   const [gatewayMode] = useState(desktopGatewayMode);
   const [gatewayBusyCount, setGatewayBusyCount] = useState<number | null>(null);
@@ -365,7 +357,7 @@ export function AccountMenu({
         interfaceMode.choose(targetMode);
       },
     });
-    if (gatewayMode) {
+    if (!isEveryday && gatewayMode) {
       items.push({
         id: "account-interface-mode:gateway",
         label: t(interfaceLayoutMessages.gatewayMode),
@@ -380,13 +372,14 @@ export function AccountMenu({
   }
 
   if (onboarding) {
-    if (
+    const showActiveChecklist = Boolean(
       onboarding.state &&
       !onboarding.state.checklistDismissed &&
       typeof onboarding.completedCount === "number" &&
       typeof onboarding.totalCount === "number" &&
-      onboarding.completedCount < onboarding.totalCount
-    ) {
+      onboarding.completedCount < onboarding.totalCount,
+    );
+    if (showActiveChecklist) {
       items.push({
         id: "account-onboarding-checklist",
         label: t(interfaceLayoutMessages.onboardingChecklistMenu, {
@@ -411,28 +404,25 @@ export function AccountMenu({
         },
       });
     }
-    items.push({
-      id: "account-onboarding-guide",
-      label: t(onboardingLxEntryMessages.guideLabel),
-      icon: <Icon icon={BookOpen01Icon} size={14} />,
-      onSelect: () => {
-        onNavigate();
-        onboarding.openGuide({ mode: "revisit" });
-      },
-    });
+    // In Everyday Mode, avoid duplicating Checklist and Guide simultaneously;
+    // the Checklist drawer already includes the reopen-guide action in its footer.
+    if (!isEveryday || !showActiveChecklist) {
+      items.push({
+        id: "account-onboarding-guide",
+        label: t(onboardingLxEntryMessages.guideLabel),
+        icon: <Icon icon={BookOpen01Icon} size={14} />,
+        onSelect: () => {
+          onNavigate();
+          onboarding.openGuide({ mode: "revisit" });
+        },
+      });
+    }
   }
 
-  if (onOpenEvolutionAtlas) {
+  if (!isEveryday && onOpenEvolutionAtlas) {
     items.push({
       label: t(m.evolutionAtlas),
       icon: <Icon icon={Orbit01Icon} size={14} />,
-      trailing: unseenEvolutionPulse ? (
-        <span
-          aria-hidden="true"
-          className="block size-1.5 rounded-full bg-(--app-unread)"
-          data-testid="account-menu-evolution-dot"
-        />
-      ) : undefined,
       onSelect: () => {
         onNavigate();
         onOpenEvolutionAtlas();
@@ -440,7 +430,7 @@ export function AccountMenu({
     });
   }
 
-  if (onOpenWrapped) {
+  if (!isEveryday && onOpenWrapped) {
     items.push({
       label: t(m.wrapped),
       icon: <Icon icon={SparklesIcon} size={14} />,
@@ -451,7 +441,7 @@ export function AccountMenu({
     });
   }
 
-  if (diagnostics) {
+  if (!isEveryday && diagnostics) {
     items.push({
       label: t(m.saveDiagnostics),
       icon: <Icon icon={FileDownloadIcon} size={14} />,
@@ -781,63 +771,65 @@ export function AccountMenu({
                   );
                 })}
               </div>
-              <button
-                aria-pressed={
-                  atmosphere.suppressedByBlackTheme
-                    ? false
-                    : atmosphere.preferences.enabled
-                }
-                className={cn(
-                  "mt-1 flex min-h-7 w-full items-center justify-between gap-2 rounded-md px-2 py-1 text-left text-xs font-medium text-app-muted transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none motion-reduce:transition-none",
-                  atmosphere.suppressedByBlackTheme
-                    ? "cursor-not-allowed opacity-60"
-                    : "hover:bg-app-hover hover:text-app-ink",
-                )}
-                data-atmosphere-state={
-                  atmosphere.suppressedByBlackTheme
-                    ? "paused-black"
-                    : atmosphere.preferences.enabled
-                      ? "active"
-                      : "off"
-                }
-                data-testid="account-menu-atmosphere-toggle"
-                disabled={atmosphere.suppressedByBlackTheme}
-                onClick={(event) => {
-                  event.stopPropagation();
-                  if (atmosphere.suppressedByBlackTheme) return;
-                  atmosphere.setEnabled(!atmosphere.preferences.enabled);
-                }}
-                type="button"
-              >
-                <span className="inline-flex min-w-0 items-center gap-1.5 truncate">
-                  <span
-                    aria-hidden="true"
-                    className="size-2 shrink-0 rounded-full"
-                    style={{
-                      backgroundColor: atmosphere.effectiveEnabled
-                        ? "var(--app-atmosphere-dot)"
-                        : "hsl(var(--town-muted-foreground) / 0.35)",
-                    }}
-                  />
-                  <span className="truncate">
-                    {atmosphere.suppressedByBlackTheme
-                      ? t(liveAtmosphereMessages.suppressedByBlack)
+              {!isEveryday ? (
+                <button
+                  aria-pressed={
+                    atmosphere.suppressedByBlackTheme
+                      ? false
                       : atmosphere.preferences.enabled
-                        ? t(liveAtmosphereMessages.menuToggleOn, {
-                            phase: t(
-                              atmosphere.phase === "dawn"
-                                ? liveAtmosphereMessages.phaseDawn
-                                : atmosphere.phase === "noon"
-                                  ? liveAtmosphereMessages.phaseNoon
-                                  : atmosphere.phase === "dusk"
-                                    ? liveAtmosphereMessages.phaseDusk
-                                    : liveAtmosphereMessages.phaseNight,
-                            ),
-                          })
-                        : t(liveAtmosphereMessages.menuToggleOff)}
+                  }
+                  className={cn(
+                    "mt-1 flex min-h-7 w-full items-center justify-between gap-2 rounded-md px-2 py-1 text-left text-xs font-medium text-app-muted transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none motion-reduce:transition-none",
+                    atmosphere.suppressedByBlackTheme
+                      ? "cursor-not-allowed opacity-60"
+                      : "hover:bg-app-hover hover:text-app-ink",
+                  )}
+                  data-atmosphere-state={
+                    atmosphere.suppressedByBlackTheme
+                      ? "paused-black"
+                      : atmosphere.preferences.enabled
+                        ? "active"
+                        : "off"
+                  }
+                  data-testid="account-menu-atmosphere-toggle"
+                  disabled={atmosphere.suppressedByBlackTheme}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    if (atmosphere.suppressedByBlackTheme) return;
+                    atmosphere.setEnabled(!atmosphere.preferences.enabled);
+                  }}
+                  type="button"
+                >
+                  <span className="inline-flex min-w-0 items-center gap-1.5 truncate">
+                    <span
+                      aria-hidden="true"
+                      className="size-2 shrink-0 rounded-full"
+                      style={{
+                        backgroundColor: atmosphere.effectiveEnabled
+                          ? "var(--app-atmosphere-dot)"
+                          : "hsl(var(--town-muted-foreground) / 0.35)",
+                      }}
+                    />
+                    <span className="truncate">
+                      {atmosphere.suppressedByBlackTheme
+                        ? t(liveAtmosphereMessages.suppressedByBlack)
+                        : atmosphere.preferences.enabled
+                          ? t(liveAtmosphereMessages.menuToggleOn, {
+                              phase: t(
+                                atmosphere.phase === "dawn"
+                                  ? liveAtmosphereMessages.phaseDawn
+                                  : atmosphere.phase === "noon"
+                                    ? liveAtmosphereMessages.phaseNoon
+                                    : atmosphere.phase === "dusk"
+                                      ? liveAtmosphereMessages.phaseDusk
+                                      : liveAtmosphereMessages.phaseNight,
+                              ),
+                            })
+                          : t(liveAtmosphereMessages.menuToggleOff)}
+                    </span>
                   </span>
-                </span>
-              </button>
+                </button>
+              ) : null}
             </div>
           </>
         )}

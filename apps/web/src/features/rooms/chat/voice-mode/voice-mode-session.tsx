@@ -21,6 +21,7 @@ import {
   closeRecordingWindow,
   isRecordingWindowOpen,
 } from "@/features/rooms/voice-control/recording-window-store";
+import { loadLivekitClient } from "@/features/rooms/voice-control/livekit-loader";
 import type { VoiceLiveLine } from "./live/voice-live-arbiter";
 import type { VoiceModeState } from "./voice-mode-controller";
 import type { VoiceModePresentation } from "./voice-mode-presentation";
@@ -209,7 +210,7 @@ export function VoiceModeSessionProvider({
       setSoundOff: (soundOff: boolean) => engine.current?.setSoundOff(soundOff),
       prepare() {
         void load().catch(() => undefined);
-        void import("livekit-client").catch(() => undefined);
+        void loadLivekitClient().catch(() => undefined);
       },
       start(
         target: VoiceModeSessionTarget,
@@ -263,8 +264,63 @@ export function VoiceModeSessionProvider({
   );
 }
 
+type VoiceModeSessionOverride =
+  | Partial<VoiceModeSessionApi>
+  | (() => Partial<VoiceModeSessionApi> | undefined);
+type VoiceModeLevelOverride = number | (() => number);
+
+let voiceModeSessionOverrideForTest: VoiceModeSessionOverride | null = null;
+let voiceModeLevelOverrideForTest: VoiceModeLevelOverride | null = null;
+
+function resolveVoiceModeSessionOverride(
+  raw: Partial<VoiceModeSessionApi> | undefined,
+): VoiceModeSessionApi | undefined {
+  if (!raw) return undefined;
+  return {
+    session: undefined,
+    level: silentLevel,
+    bind: () => () => undefined,
+    exit: () => undefined,
+    retry: () => undefined,
+    setMuted: async () => undefined,
+    setSoundOff: () => undefined,
+    prepare: () => undefined,
+    start: async () => undefined,
+    startMeeting: async () => undefined,
+    ...raw,
+  };
+}
+
+export function setVoiceModeSessionForTest(
+  override: VoiceModeSessionOverride | null,
+  level?: VoiceModeLevelOverride | null,
+) {
+  voiceModeSessionOverrideForTest = override;
+  voiceModeLevelOverrideForTest = level ?? null;
+}
+
+if (import.meta.env.MODE === "test") {
+  const key = Symbol.for("linger.test.resetRegistry");
+  const g = globalThis as Record<symbol, Set<() => void> | undefined>;
+  (g[key] ??= new Set()).add(() => {
+    voiceModeSessionOverrideForTest = null;
+    voiceModeLevelOverrideForTest = null;
+  });
+}
+
 export function useOptionalVoiceModeSession() {
-  return useContext(VoiceModeSessionContext);
+  const context = useContext(VoiceModeSessionContext);
+  if (
+    import.meta.env.MODE === "test" &&
+    voiceModeSessionOverrideForTest !== null
+  ) {
+    const raw =
+      typeof voiceModeSessionOverrideForTest === "function"
+        ? voiceModeSessionOverrideForTest()
+        : voiceModeSessionOverrideForTest;
+    return resolveVoiceModeSessionOverride(raw);
+  }
+  return context;
 }
 
 const silentLevel: VoiceModeLevelStore = {
@@ -275,5 +331,14 @@ const silentLevel: VoiceModeLevelStore = {
 /** The live microphone level; only the components that draw it rerender. */
 export function useVoiceModeLevel() {
   const store = useContext(VoiceModeSessionContext)?.level ?? silentLevel;
-  return useSyncExternalStore(store.subscribe, store.get, store.get);
+  const level = useSyncExternalStore(store.subscribe, store.get, store.get);
+  if (
+    import.meta.env.MODE === "test" &&
+    voiceModeLevelOverrideForTest !== null
+  ) {
+    return typeof voiceModeLevelOverrideForTest === "function"
+      ? voiceModeLevelOverrideForTest()
+      : voiceModeLevelOverrideForTest;
+  }
+  return level;
 }

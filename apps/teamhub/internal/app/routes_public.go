@@ -184,6 +184,7 @@ func (a *App) publicRoutes() []contractRoute {
 		route(http.MethodPost, "/v0/rooms/:roomId/runs/:runId/cancel", nil, session, a.cancelRoomRun),
 		route(http.MethodPost, "/v0/rooms/:roomId/runs/:runId/redeliver-unconfirmed-inputs", nil, session, a.redeliverRoomRunUnconfirmedInputs),
 		route(http.MethodGet, "/v0/rooms/:roomId/runs/:runId/runtime-presentation-events", httpapi.ListRoomRuntimePresentationEventsParams{}, session, a.listRoomRuntimePresentationEvents),
+		route(http.MethodPost, "/v0/rooms/:roomId/activity-group-summaries/batch", nil, session, a.batchActivityGroupSummaries),
 		route(http.MethodGet, "/v0/rooms/:roomId/runtime-presentation-runs", httpapi.ListRoomRuntimePresentationRunsParams{}, session, a.listRoomRuntimePresentationRuns),
 		route(http.MethodGet, "/v0/rooms/:roomId/team-md", nil, session, a.getRoomTeamMd),
 		route(http.MethodGet, "/v0/rooms/:roomId/voice-sessions", nil, session, a.getActiveVoiceSession),

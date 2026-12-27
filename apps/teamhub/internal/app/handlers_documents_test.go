@@ -20,6 +20,7 @@ import (
 )
 
 func TestDocumentModelProjectsWikiPageKey(t *testing.T) {
+	t.Parallel()
 	model := documentModel(document.Document{From: []document.Source{
 		{BindingKind: "wiki_page", ContextID: "wiki-personal", Label: "Personal Wiki", PageKey: "projects/lev8.md"},
 		{BindingKind: "room", ContextID: "room-1", Label: "Room"},
@@ -33,6 +34,7 @@ func TestDocumentModelProjectsWikiPageKey(t *testing.T) {
 }
 
 func TestParseDocumentUploadRejectsUnknownOrRepeatedMultipartFields(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name        string
 		fields      map[string][]string
@@ -52,6 +54,7 @@ func TestParseDocumentUploadRejectsUnknownOrRepeatedMultipartFields(t *testing.T
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			context := documentUploadMultipartContext(t, test.fields, test.contentName)
 			upload, err := (&App{cfg: config.ForTest(func(c *config.Config) {
 				c.ArtifactMaxBytes = 1 << 20
@@ -77,6 +80,7 @@ func TestParseDocumentUploadRejectsUnknownOrRepeatedMultipartFields(t *testing.T
 }
 
 func TestUploadParsersExtendServerReadDeadline(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name      string
 		fields    map[string][]string
@@ -128,6 +132,7 @@ func TestUploadParsersExtendServerReadDeadline(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			reader, writer := io.Pipe()
 			defer reader.Close()
 			form := multipart.NewWriter(writer)
@@ -270,6 +275,7 @@ func documentUploadMultipartContext(t *testing.T, fields map[string][]string, co
 }
 
 func TestWikiOversizedRefreshErrorAsksToRemoveSources(t *testing.T) {
+	t.Parallel()
 	for _, testCase := range []struct {
 		err  *document.WikiRefreshTooLargeError
 		want []string
@@ -289,6 +295,7 @@ func TestWikiOversizedRefreshErrorAsksToRemoveSources(t *testing.T) {
 }
 
 func TestWriteLatestDownloadContentSetsProjectionHeader(t *testing.T) {
+	t.Parallel()
 	body := []byte("# Notes\n")
 	for _, tc := range []struct {
 		name         string
@@ -321,6 +328,7 @@ func TestWriteLatestDownloadContentSetsProjectionHeader(t *testing.T) {
 }
 
 func TestReplaceDocumentMarkdownRejectsMissingMarkdownField(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name string
 		body string

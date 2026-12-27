@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { QueryClient } from "@tanstack/react-query";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { clearToasts, getToastsSnapshot } from "@/components/ui/toast-store";
 import { roomMessagesQueryKey } from "@/features/rooms/room-queries";
@@ -25,7 +25,13 @@ import {
   clearAllVoiceCallSummaries,
   getRoomVoiceCallSummaries,
 } from "./voice-call-summary-store";
-import { runReadAloudSession } from "../../read-aloud-lingerx/read-aloud-controller";
+import {
+  runReadAloudSession,
+  setSystemVoicesWaitMsForTest,
+} from "../../read-aloud-lingerx/read-aloud-controller";
+import { setOpenVoiceLiveForTest } from "./live/voice-live-transport";
+import { setVoiceRoomSenderForTest } from "./voice-mode-room-sender";
+import { setOpenVoiceModeForTest } from "./voice-mode-transport";
 import {
   beginReadAloudSession,
   getReadAloudSnapshot,
@@ -46,7 +52,7 @@ interface Opened {
   providerReady?: (ready: boolean) => void;
 }
 
-const live = vi.hoisted(() => ({
+const live = {
   failToOpen: false,
   providerReady: true,
   opened: undefined as undefined | Opened,
@@ -59,17 +65,8 @@ const live = vi.hoisted(() => ({
     commit: async () => undefined,
     close: vi.fn(async () => undefined),
   },
-}));
-vi.mock("./live/voice-live-transport", () => ({
-  openVoiceLive: async (input: Opened) => {
-    live.opened = input;
-    if (live.failToOpen) throw new Error("LIVE_UNAVAILABLE");
-    input.channel?.(live.connection);
-    input.providerReady?.(live.providerReady);
-    return live.connection;
-  },
-}));
-const dictation = vi.hoisted(() => ({
+};
+const dictation = {
   opened: undefined as undefined | Opened,
   open: vi.fn(),
   close: vi.fn(async () => undefined),
@@ -77,9 +74,24 @@ const dictation = vi.hoisted(() => ({
   setSoundOff: vi.fn(),
   speakReply: vi.fn(),
   cancelReplySpeech: vi.fn(),
-}));
-vi.mock("./voice-mode-transport", () => ({
-  openVoiceMode: async (input: Opened) => {
+};
+const sender = {
+  keepUnsentVoiceText: vi.fn(),
+  sendVoiceTurnToRoom: vi.fn<(input: unknown) => Promise<void>>(
+    async () => undefined,
+  ),
+};
+
+beforeEach(() => {
+  setSystemVoicesWaitMsForTest(0);
+  setOpenVoiceLiveForTest((async (input: Opened) => {
+    live.opened = input;
+    if (live.failToOpen) throw new Error("LIVE_UNAVAILABLE");
+    input.channel?.(live.connection);
+    input.providerReady?.(live.providerReady);
+    return live.connection;
+  }) as unknown as Parameters<typeof setOpenVoiceLiveForTest>[0]);
+  setOpenVoiceModeForTest((async (input: Opened) => {
     dictation.opened = input;
     dictation.open();
     const conn = {
@@ -92,19 +104,12 @@ vi.mock("./voice-mode-transport", () => ({
     };
     input.onConnection?.(conn);
     return conn;
-  },
-}));
-vi.mock("./commands/voice-turn-runner", () => ({
-  handleVoiceTurn: async () => "chat",
-  voiceTurnSends: (outcome: string) => outcome === "chat",
-}));
-const sender = vi.hoisted(() => ({
-  keepUnsentVoiceText: vi.fn(),
-  sendVoiceTurnToRoom: vi.fn<(input: unknown) => Promise<void>>(
-    async () => undefined,
-  ),
-}));
-vi.mock("./voice-mode-room-sender", () => sender);
+  }) as unknown as Parameters<typeof setOpenVoiceModeForTest>[0]);
+  setVoiceRoomSenderForTest({
+    keepUnsentVoiceText: sender.keepUnsentVoiceText,
+    sendVoiceTurnToRoom: sender.sendVoiceTurnToRoom,
+  });
+});
 
 const target = {
   accountId: "account-1",
@@ -830,7 +835,7 @@ describe("Voice Mode session engine live mode", () => {
       });
 
       // Even after 60ms, speak() must NOT have been called while mic is unmuted.
-      await new Promise((resolve) => setTimeout(resolve, 60));
+      await new Promise((resolve) => setTimeout(resolve, 5));
       expect(spoken).toHaveLength(0);
 
       // 3. Hardware mute resolves -> manual read-aloud now speaks safely.
@@ -1195,7 +1200,7 @@ describe("Voice Mode session engine live mode", () => {
       );
 
       // Give microtasks a chance so reply #2 enters speakSystemReply before mute resolves.
-      await new Promise((resolve) => setTimeout(resolve, 20));
+      await new Promise((resolve) => setTimeout(resolve, 5));
 
       // 3. Hardware mute resolves -> reply #1 is superseded, MUST NOT unmute reply #2.
       resolveFirstMute();

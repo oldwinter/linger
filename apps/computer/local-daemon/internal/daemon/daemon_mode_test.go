@@ -97,6 +97,7 @@ func (noopOperationResolver) Resolve(context.Context, protocol.Command, json.Raw
 }
 
 func TestDaemonColdStartGatewayOnlySkipsWebSocketDials(t *testing.T) {
+	t.Parallel()
 	cp := newCountingControlPlane()
 	tools := &fakeAutomationToolBinder{enabled: true}
 	var modeEvents []string
@@ -165,6 +166,7 @@ func TestDaemonColdStartGatewayOnlySkipsWebSocketDials(t *testing.T) {
 }
 
 func TestDaemonHotSwitchFullGatewayOnlyRoundTripIdempotent(t *testing.T) {
+	t.Parallel()
 	cp := newCountingControlPlane()
 	tools := &fakeAutomationToolBinder{enabled: true}
 
@@ -238,6 +240,7 @@ func TestDaemonHotSwitchFullGatewayOnlyRoundTripIdempotent(t *testing.T) {
 }
 
 func TestDaemonModeConcurrentWorldRadioAtlasVideosAndAirgapRace(t *testing.T) {
+	t.Parallel()
 	cp := newCountingControlPlane()
 	d, err := New(Options{
 		ControlPlane:      cp,
@@ -320,6 +323,7 @@ func TestDaemonModeConcurrentWorldRadioAtlasVideosAndAirgapRace(t *testing.T) {
 }
 
 func TestDaemonEarlySetModeBeforeRunDoesNotStartFullSubsystems(t *testing.T) {
+	t.Parallel()
 	cp := newCountingControlPlane()
 	d, err := New(Options{
 		ControlPlane:      cp,
