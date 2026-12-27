@@ -124,6 +124,7 @@ func TestOwnerOwnershipDecisionsWithDeniedAndHiddenPIDs(t *testing.T) {
 	expected := processRecord{PID: 100, ParentPID: 1, ProcessGroupID: 100, State: "S", StartTime: "gen-1"}
 	owner := Owner{PID: 100, ProcessGroupID: 100, StartTime: "gen-1", Nonce: "nonce-1"}
 	absentProbe := func(int) error { return syscall.ESRCH }
+	absentLookupPGID := func(int) (int, error) { return 0, syscall.ESRCH }
 
 	t.Run("denied owner PID fails closed with no signals", func(t *testing.T) {
 		t.Parallel()
@@ -139,6 +140,7 @@ func TestOwnerOwnershipDecisionsWithDeniedAndHiddenPIDs(t *testing.T) {
 			func(context.Context) (processTable, error) { return table, nil },
 			absentProbe,
 			absentProbe,
+			absentLookupPGID,
 			func(target int, sig syscall.Signal) { signals = append(signals, recordedSignal{target, sig}) },
 		)
 		if err == nil {
@@ -178,6 +180,7 @@ func TestOwnerOwnershipDecisionsWithDeniedAndHiddenPIDs(t *testing.T) {
 			func(context.Context) (processTable, error) { return table, nil },
 			probePID,
 			absentProbe,
+			absentLookupPGID,
 			func(target int, sig syscall.Signal) { signals = append(signals, recordedSignal{target, sig}) },
 		)
 		if err == nil {
@@ -233,6 +236,7 @@ func TestOwnerOwnershipDecisionsWithDeniedAndHiddenPIDs(t *testing.T) {
 					func(context.Context) (processTable, error) { return table, nil },
 					probePID,
 					tc.probeGroup,
+					absentLookupPGID,
 					func(target int, sig syscall.Signal) { signals = append(signals, recordedSignal{target, sig}) },
 				)
 				if err == nil {
@@ -285,6 +289,7 @@ func TestOwnerOwnershipDecisionsWithDeniedAndHiddenPIDs(t *testing.T) {
 			readTable,
 			probePID,
 			probeGroup,
+			absentLookupPGID,
 			func(target int, sig syscall.Signal) { signals = append(signals, recordedSignal{target, sig}) },
 		)
 		if err == nil {
@@ -330,6 +335,7 @@ func TestOwnerOwnershipDecisionsWithDeniedAndHiddenPIDs(t *testing.T) {
 				return syscall.ESRCH
 			},
 			func(int) error { return nil },
+			absentLookupPGID,
 			func(target int, sig syscall.Signal) { signals = append(signals, recordedSignal{target, sig}) },
 		)
 		if err == nil {
@@ -382,6 +388,12 @@ func TestOwnerOwnershipDecisionsWithDeniedAndHiddenPIDs(t *testing.T) {
 					readTable,
 					absentProbe,
 					probeGroup,
+					func(pid int) (int, error) {
+						if pid == 101 {
+							return 100, nil
+						}
+						return 0, syscall.ESRCH
+					},
 					func(target int, sig syscall.Signal) { signals = append(signals, recordedSignal{target, sig}) },
 				)
 				if err == nil {
@@ -446,6 +458,12 @@ func TestOwnerOwnershipDecisionsWithDeniedAndHiddenPIDs(t *testing.T) {
 					readTable,
 					absentProbe,
 					func(int) error { return tc.groupErr },
+					func(pid int) (int, error) {
+						if pid == 101 {
+							return 100, nil
+						}
+						return 0, syscall.ESRCH
+					},
 					func(target int, sig syscall.Signal) { signals = append(signals, recordedSignal{target, sig}) },
 				)
 				if err == nil {
@@ -456,6 +474,204 @@ func TestOwnerOwnershipDecisionsWithDeniedAndHiddenPIDs(t *testing.T) {
 				}
 			})
 		}
+	})
+
+	t.Run("mixed zombie and always-denied live member fails closed at initial and post-TERM exits", func(t *testing.T) {
+		t.Parallel()
+		statErrors := []struct {
+			name string
+			err  error
+		}{
+			{name: "EACCES", err: syscall.EACCES},
+			{name: "EPERM", err: syscall.EPERM},
+		}
+		lookupModes := []struct {
+			name   string
+			lookup func(int) (int, error)
+		}{
+			{
+				name: "lookupPGID matches recorded group",
+				lookup: func(pid int) (int, error) {
+					if pid == 101 {
+						return 100, nil
+					}
+					return 0, syscall.ESRCH
+				},
+			},
+			{
+				name: "lookupPGID returns EPERM",
+				lookup: func(pid int) (int, error) {
+					if pid == 101 {
+						return 0, syscall.EPERM
+					}
+					return 0, syscall.ESRCH
+				},
+			},
+		}
+
+		for _, statTC := range statErrors {
+			for _, lookupTC := range lookupModes {
+				t.Run("initial_"+statTC.name+"_"+lookupTC.name, func(t *testing.T) {
+					t.Parallel()
+					readTable := func(ctx context.Context) (processTable, error) {
+						return readLinuxProcessTableWith(
+							ctx,
+							func() ([]os.DirEntry, error) {
+								return []os.DirEntry{
+									fakeProcDirEntry{name: "100"},
+									fakeProcDirEntry{name: "101"},
+									fakeProcDirEntry{name: "102"},
+								}, nil
+							},
+							func(path string) ([]byte, error) {
+								switch path {
+								case "/proc/100/stat":
+									return nil, &os.PathError{Op: "read", Path: path, Err: syscall.ESRCH}
+								case "/proc/101/stat":
+									return nil, &os.PathError{Op: "open", Path: path, Err: statTC.err}
+								case "/proc/102/stat":
+									return validLinuxProcStat(102, "defunct-child", "Z", 1, 100, "zombie-1"), nil
+								default:
+									return nil, syscall.ENOENT
+								}
+							},
+						)
+					}
+					probeGroup := func(int) error { return nil }
+					var signals []recordedSignal
+					err := terminateProcessGroupWith(
+						context.Background(),
+						expected,
+						60*time.Millisecond,
+						60*time.Millisecond,
+						readTable,
+						absentProbe,
+						probeGroup,
+						lookupTC.lookup,
+						func(target int, sig syscall.Signal) { signals = append(signals, recordedSignal{target, sig}) },
+					)
+					if err == nil {
+						t.Fatal("expected error when zombie shares group with always-denied survivor, got nil")
+					}
+					if len(signals) != 0 {
+						t.Fatalf("expected zero signals on unverified mixed group, got %+v", signals)
+					}
+
+					stopped, err := ownerStoppedWith(context.Background(), owner, readTable, absentProbe, probeGroup)
+					if err != nil || stopped {
+						t.Fatalf("ownerStoppedWith(mixed zombie + denied) = (%v, %v), want (false, nil)", stopped, err)
+					}
+				})
+
+				t.Run("post_TERM_"+statTC.name+"_"+lookupTC.name, func(t *testing.T) {
+					t.Parallel()
+					scanIdx := 0
+					readTable := func(ctx context.Context) (processTable, error) {
+						idx := scanIdx
+						scanIdx++
+						return readLinuxProcessTableWith(
+							ctx,
+							func() ([]os.DirEntry, error) {
+								return []os.DirEntry{
+									fakeProcDirEntry{name: "100"},
+									fakeProcDirEntry{name: "101"},
+									fakeProcDirEntry{name: "102"},
+								}, nil
+							},
+							func(path string) ([]byte, error) {
+								switch path {
+								case "/proc/100/stat":
+									if idx < 2 {
+										return validLinuxProcStat(100, "daemon", "S", 1, 100, "gen-1"), nil
+									}
+									return nil, &os.PathError{Op: "read", Path: path, Err: syscall.ESRCH}
+								case "/proc/101/stat":
+									return nil, &os.PathError{Op: "open", Path: path, Err: statTC.err}
+								case "/proc/102/stat":
+									return validLinuxProcStat(102, "defunct-child", "Z", 1, 100, "zombie-1"), nil
+								default:
+									return nil, syscall.ENOENT
+								}
+							},
+						)
+					}
+					probeGroup := func(int) error { return nil }
+					var signals []recordedSignal
+					err := terminateProcessGroupWith(
+						context.Background(),
+						expected,
+						60*time.Millisecond,
+						60*time.Millisecond,
+						readTable,
+						absentProbe,
+						probeGroup,
+						lookupTC.lookup,
+						func(target int, sig syscall.Signal) { signals = append(signals, recordedSignal{target, sig}) },
+					)
+					if err == nil {
+						t.Fatal("expected error when zombie + denied survivor remain after TERM, got nil")
+					}
+					if len(signals) != 1 || signals[0] != (recordedSignal{target: -100, signal: syscall.SIGTERM}) {
+						t.Fatalf("expected only initial SIGTERM to -100 and zero unverified signals, got %+v", signals)
+					}
+
+					stopped, err := ownerStoppedWith(context.Background(), owner, readTable, absentProbe, probeGroup)
+					if err != nil || stopped {
+						t.Fatalf("ownerStoppedWith(post-TERM mixed zombie + denied) = (%v, %v), want (false, nil)", stopped, err)
+					}
+				})
+			}
+		}
+
+		t.Run("transient denied survivor exits during post-TERM rescan with zombie remaining", func(t *testing.T) {
+			t.Parallel()
+			zombie := processRecord{PID: 102, ParentPID: 1, ProcessGroupID: 100, State: "Z", StartTime: "zombie-1"}
+			scans := []processTable{
+				{processes: []processRecord{expected, zombie}, deniedPIDs: map[int]struct{}{101: {}}},
+				{processes: []processRecord{expected, zombie}, deniedPIDs: map[int]struct{}{101: {}}},
+				{processes: []processRecord{zombie}, deniedPIDs: map[int]struct{}{101: {}}},
+				{processes: []processRecord{zombie}, deniedPIDs: map[int]struct{}{101: {}}},
+			}
+			scanIdx := 0
+			lookups := 0
+			var signals []recordedSignal
+			err := terminateProcessGroupWith(
+				context.Background(),
+				expected,
+				300*time.Millisecond,
+				100*time.Millisecond,
+				func(context.Context) (processTable, error) {
+					if scanIdx >= len(scans) {
+						return scans[len(scans)-1], nil
+					}
+					table := scans[scanIdx]
+					scanIdx++
+					return table, nil
+				},
+				absentProbe,
+				func(int) error { return nil },
+				func(pid int) (int, error) {
+					if pid == 101 {
+						lookups++
+						if lookups == 1 {
+							return 100, nil
+						}
+						return 0, syscall.ESRCH
+					}
+					return 0, syscall.ESRCH
+				},
+				func(target int, sig syscall.Signal) { signals = append(signals, recordedSignal{target, sig}) },
+			)
+			if err != nil {
+				t.Fatalf("expected transient denied survivor settling to ESRCH to succeed, got %v", err)
+			}
+			if lookups != 2 {
+				t.Fatalf("expected 2 lookupPGID calls (match then ESRCH), got %d", lookups)
+			}
+			if len(signals) != 1 || signals[0] != (recordedSignal{target: -100, signal: syscall.SIGTERM}) {
+				t.Fatalf("expected single SIGTERM to -100, got %+v", signals)
+			}
+		})
 	})
 
 	t.Run("transient unverified group after TERM succeeds once group probe reports ESRCH", func(t *testing.T) {
@@ -490,6 +706,7 @@ func TestOwnerOwnershipDecisionsWithDeniedAndHiddenPIDs(t *testing.T) {
 				}
 				return syscall.ESRCH
 			},
+			absentLookupPGID,
 			func(target int, sig syscall.Signal) { signals = append(signals, recordedSignal{target, sig}) },
 		)
 		if err != nil {
@@ -535,6 +752,7 @@ func TestOwnerOwnershipDecisionsWithDeniedAndHiddenPIDs(t *testing.T) {
 			readTable,
 			absentProbe,
 			absentProbe,
+			func(int) (int, error) { return 0, syscall.EPERM },
 			func(target int, sig syscall.Signal) { signals = append(signals, recordedSignal{target, sig}) },
 		)
 		if err != nil {
@@ -563,6 +781,7 @@ func TestOwnerOwnershipDecisionsWithDeniedAndHiddenPIDs(t *testing.T) {
 				func(context.Context) (processTable, error) { return table, nil },
 				func(int) error { return unexpectedErr },
 				absentProbe,
+				absentLookupPGID,
 				func(target int, sig syscall.Signal) { signals = append(signals, recordedSignal{target, sig}) },
 			); err == nil || len(signals) != 0 {
 				t.Fatalf("probePID=%v: expected error with 0 signals, got err=%v signals=%+v", unexpectedErr, err, signals)
@@ -585,6 +804,7 @@ func TestOwnerOwnershipDecisionsWithDeniedAndHiddenPIDs(t *testing.T) {
 				func(context.Context) (processTable, error) { return table, nil },
 				absentProbe,
 				func(int) error { return unexpectedErr },
+				absentLookupPGID,
 				func(target int, sig syscall.Signal) { signals = append(signals, recordedSignal{target, sig}) },
 			); err == nil || len(signals) != 0 {
 				t.Fatalf("probeGroup=%v: expected error with 0 signals, got err=%v signals=%+v", unexpectedErr, err, signals)
@@ -601,13 +821,25 @@ func TestOwnerOwnershipDecisionsWithDeniedAndHiddenPIDs(t *testing.T) {
 		}
 	})
 
-	t.Run("known terminal-only zombie record explains nil group probe without hiding EPERM", func(t *testing.T) {
+	t.Run("known terminal-only zombie record explains nil group probe only when denied PIDs are ruled out", func(t *testing.T) {
 		t.Parallel()
 		unrelatedDenied := map[int]struct{}{999: {}}
 		zombieLeader := processRecord{PID: 100, ParentPID: 1, ProcessGroupID: 100, State: "Z", StartTime: "gen-1"}
 		zombieChild := processRecord{PID: 101, ParentPID: 1, ProcessGroupID: 100, State: "Z", StartTime: "child-1"}
+		otherGroupLookup := func(pid int) (int, error) {
+			if pid == 999 {
+				return 999, nil
+			}
+			return 0, syscall.ESRCH
+		}
+		epermLookup := func(pid int) (int, error) {
+			if pid == 999 {
+				return 0, syscall.EPERM
+			}
+			return 0, syscall.ESRCH
+		}
 
-		// Initial scan with zombie leader (reaches Exit 2 inside stopWithin).
+		// Initial scan with zombie leader (Exit 2) and denied PID 999 proven in another group.
 		var signals []recordedSignal
 		if err := terminateProcessGroupWith(
 			context.Background(),
@@ -619,12 +851,38 @@ func TestOwnerOwnershipDecisionsWithDeniedAndHiddenPIDs(t *testing.T) {
 			},
 			absentProbe,
 			func(int) error { return nil },
+			otherGroupLookup,
 			func(target int, sig syscall.Signal) { signals = append(signals, recordedSignal{target, sig}) },
 		); err != nil || len(signals) != 0 {
-			t.Fatalf("zombie leader with nil group probe: err=%v signals=%+v, want nil with 0 signals", err, signals)
+			t.Fatalf("zombie leader with ruled-out denied PID (other PGID): err=%v signals=%+v, want nil with 0 signals", err, signals)
 		}
 
-		// Initial scan with zombie child only (reaches Exit 1).
+		// Initial scan with zombie child only (Exit 1) and denied PID 999 proven in another group or vanished (ESRCH).
+		for _, tc := range []struct {
+			name   string
+			lookup func(int) (int, error)
+		}{
+			{name: "different PGID", lookup: otherGroupLookup},
+			{name: "vanished ESRCH", lookup: absentLookupPGID},
+		} {
+			if err := terminateProcessGroupWith(
+				context.Background(),
+				expected,
+				100*time.Millisecond,
+				100*time.Millisecond,
+				func(context.Context) (processTable, error) {
+					return processTable{processes: []processRecord{zombieChild}, deniedPIDs: unrelatedDenied}, nil
+				},
+				absentProbe,
+				func(int) error { return nil },
+				tc.lookup,
+				func(target int, sig syscall.Signal) { signals = append(signals, recordedSignal{target, sig}) },
+			); err != nil || len(signals) != 0 {
+				t.Fatalf("zombie child with ruled-out denied PID (%s): err=%v signals=%+v, want nil with 0 signals", tc.name, err, signals)
+			}
+		}
+
+		// Indeterminate lookupPGID (EPERM) on denied PID 999 must fail closed even with a visible zombie.
 		if err := terminateProcessGroupWith(
 			context.Background(),
 			expected,
@@ -635,9 +893,10 @@ func TestOwnerOwnershipDecisionsWithDeniedAndHiddenPIDs(t *testing.T) {
 			},
 			absentProbe,
 			func(int) error { return nil },
+			epermLookup,
 			func(target int, sig syscall.Signal) { signals = append(signals, recordedSignal{target, sig}) },
-		); err != nil || len(signals) != 0 {
-			t.Fatalf("zombie child with nil group probe: err=%v signals=%+v, want nil with 0 signals", err, signals)
+		); err == nil || len(signals) != 0 {
+			t.Fatalf("zombie child with EPERM lookupPGID: err=%v signals=%+v, want non-nil error with 0 signals", err, signals)
 		}
 
 		// EPERM group probe is never explained by a same-UID zombie and must fail closed.
@@ -651,6 +910,7 @@ func TestOwnerOwnershipDecisionsWithDeniedAndHiddenPIDs(t *testing.T) {
 			},
 			absentProbe,
 			func(int) error { return syscall.EPERM },
+			otherGroupLookup,
 			func(target int, sig syscall.Signal) { signals = append(signals, recordedSignal{target, sig}) },
 		); err == nil || len(signals) != 0 {
 			t.Fatalf("zombie child with EPERM group probe: err=%v signals=%+v, want non-nil error with 0 signals", err, signals)
@@ -674,6 +934,7 @@ func TestOwnerOwnershipDecisionsWithDeniedAndHiddenPIDs(t *testing.T) {
 			func(context.Context) (processTable, error) { return table, nil },
 			absentProbe,
 			func(int) error { return nil },
+			absentLookupPGID,
 			func(target int, sig syscall.Signal) { signals = append(signals, recordedSignal{target, sig}) },
 		)
 		if err == nil {
@@ -706,6 +967,7 @@ func TestOwnerOwnershipDecisionsWithDeniedAndHiddenPIDs(t *testing.T) {
 					return syscall.ESRCH
 				},
 				func(int) error { return nil },
+				absentLookupPGID,
 				func(target int, sig syscall.Signal) { signals = append(signals, recordedSignal{target, sig}) },
 			)
 			if err == nil {
@@ -745,6 +1007,7 @@ func TestOwnerOwnershipDecisionsWithDeniedAndHiddenPIDs(t *testing.T) {
 			},
 			absentProbe,
 			absentProbe,
+			absentLookupPGID,
 			func(target int, sig syscall.Signal) { signals = append(signals, recordedSignal{target, sig}) },
 		)
 		if err == nil {
@@ -781,6 +1044,7 @@ func TestOwnerOwnershipDecisionsWithDeniedAndHiddenPIDs(t *testing.T) {
 			},
 			absentProbe,
 			absentProbe,
+			absentLookupPGID,
 			func(target int, sig syscall.Signal) { signals = append(signals, recordedSignal{target, sig}) },
 		)
 		if err != nil {
@@ -842,6 +1106,7 @@ func TestOwnerOwnershipDecisionsWithDeniedAndHiddenPIDs(t *testing.T) {
 			},
 			absentProbe,
 			absentProbe,
+			absentLookupPGID,
 			func(target int, sig syscall.Signal) { signals = append(signals, recordedSignal{target, sig}) },
 		)
 		if err != nil {

@@ -93,6 +93,13 @@ func probeProcessGroup(group int) error {
 	return syscall.Kill(-group, 0)
 }
 
+func lookupProcessGroupID(pid int) (int, error) {
+	if pid <= 0 {
+		return 0, syscall.ESRCH
+	}
+	return syscall.Getpgid(pid)
+}
+
 // checkIndeterminatePID fails closed when pid could not be inspected due to a
 // /proc permission denial or when pid is omitted from the snapshot and probing
 // it does not affirmatively confirm absence with ESRCH.
@@ -123,11 +130,14 @@ const (
 // verifyRecordedGroupAbsence confirms that no unidentified live process keeps
 // expected.ProcessGroupID alive before terminateProcessGroup reports success.
 // A visible different-generation leader means expected no longer owns the
-// numeric PGID, and a visible terminal-only member explains a nil group probe.
+// numeric PGID. A visible terminal-only member explains a nil group probe only
+// when every denied PID in the snapshot is affirmatively ruled out (vanished
+// with ESRCH or proven to belong to a different process group via lookupPGID).
 func verifyRecordedGroupAbsence(
 	table processTable,
 	expected processRecord,
 	probeGroup func(int) error,
+	lookupPGID func(int) (int, error),
 ) groupAbsenceStatus {
 	if expected.ProcessGroupID <= 0 {
 		return groupVerifiedGone
@@ -142,12 +152,42 @@ func verifyRecordedGroupAbsence(
 		return groupVerifiedGone
 	}
 	if err == nil {
-		if hasTerminalGroupMember(table, expected.ProcessGroupID) {
-			return groupVerifiedGone
+		if !hasTerminalGroupMember(table, expected.ProcessGroupID) {
+			return groupAliveUnverified
 		}
-		return groupAliveUnverified
+		return verifyDeniedPIDsOutsideGroup(table, expected.ProcessGroupID, lookupPGID)
 	}
 	return groupProbeError
+}
+
+func verifyDeniedPIDsOutsideGroup(
+	table processTable,
+	group int,
+	lookupPGID func(int) (int, error),
+) groupAbsenceStatus {
+	if len(table.deniedPIDs) == 0 {
+		return groupVerifiedGone
+	}
+	if lookupPGID == nil {
+		return groupProbeError
+	}
+	matchedGroup := false
+	for pid := range table.deniedPIDs {
+		pgid, err := lookupPGID(pid)
+		if errors.Is(err, syscall.ESRCH) {
+			continue
+		}
+		if err != nil || pgid <= 0 {
+			return groupProbeError
+		}
+		if pgid == group {
+			matchedGroup = true
+		}
+	}
+	if matchedGroup {
+		return groupAliveUnverified
+	}
+	return groupVerifiedGone
 }
 
 func hasTerminalGroupMember(table processTable, group int) bool {
@@ -165,13 +205,14 @@ type trackedGroup struct {
 	readTable  func(context.Context) (processTable, error)
 	probePID   func(int) error
 	probeGroup func(int) error
+	lookupPGID func(int) (int, error)
 	signalFn   func(int, syscall.Signal)
 }
 
 // terminateProcessGroup never signals a reused PID or a process group whose
 // live leader is a different generation.
 func terminateProcessGroup(ctx context.Context, expected processRecord, grace, force time.Duration) error {
-	return terminateProcessGroupWith(ctx, expected, grace, force, readProcessTable, probeProcess, probeProcessGroup, sendSignal)
+	return terminateProcessGroupWith(ctx, expected, grace, force, readProcessTable, probeProcess, probeProcessGroup, lookupProcessGroupID, sendSignal)
 }
 
 func terminateProcessGroupWith(
@@ -181,6 +222,7 @@ func terminateProcessGroupWith(
 	readTable func(context.Context) (processTable, error),
 	probePID func(int) error,
 	probeGroup func(int) error,
+	lookupPGID func(int) (int, error),
 	signalFn func(int, syscall.Signal),
 ) error {
 	table, err := readTable(ctx)
@@ -205,7 +247,7 @@ func terminateProcessGroupWith(
 		return err
 	}
 	if !rootFound && len(group) == 0 {
-		if verifyRecordedGroupAbsence(table, expected, probeGroup) != groupVerifiedGone {
+		if verifyRecordedGroupAbsence(table, expected, probeGroup, lookupPGID) != groupVerifiedGone {
 			return errors.New("unable to inspect Computer processes")
 		}
 		return nil
@@ -216,6 +258,7 @@ func terminateProcessGroupWith(
 		readTable:  readTable,
 		probePID:   probePID,
 		probeGroup: probeGroup,
+		lookupPGID: lookupPGID,
 		signalFn:   signalFn,
 	}
 	tracked.add(table, group)
@@ -288,7 +331,7 @@ func (t *trackedGroup) stopWithin(ctx context.Context, signal syscall.Signal, bu
 			}
 		}
 		if len(group) == 0 && len(live) == 0 {
-			switch verifyRecordedGroupAbsence(table, t.expected, t.probeGroup) {
+			switch verifyRecordedGroupAbsence(table, t.expected, t.probeGroup, t.lookupPGID) {
 			case groupVerifiedGone:
 				return true, nil
 			case groupProbeError:
