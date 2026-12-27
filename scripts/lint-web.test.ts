@@ -1,16 +1,23 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 
 import { afterEach, describe, expect, it } from "vitest";
 
 import {
-  DEFAULT_MAX_ARGV_CHARS,
+  DEFAULT_MAX_COMMAND_LINE_CHARS,
   DEFAULT_MAX_SHARD_FILES,
+  DEFAULT_SHARD_CACHE_DIR_NAME,
   DEFAULT_TARGETS,
   MIN_PARALLEL_RAM_BYTES,
+  SHARD_CACHE_MARKER,
+  assertTargetsExist,
   collectLintableFiles,
+  estimateBaseCommandLineChars,
+  estimateCommandLineChars,
+  isLegacyEslintCacheFile,
   parseLintArgs,
   planShards,
   prepareShardCacheDir,
@@ -38,6 +45,25 @@ function writeFiles(rootDir: string, relPaths: string[]): void {
   }
 }
 
+function collectBufferWriter(): {
+  chunks: Buffer[];
+  writer: NodeJS.WriteStream;
+  toBuffer: () => Buffer;
+} {
+  const chunks: Buffer[] = [];
+  const writer = {
+    write(chunk: Uint8Array | string): boolean {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      return true;
+    },
+  } as unknown as NodeJS.WriteStream;
+  return {
+    chunks,
+    writer,
+    toBuffer: () => Buffer.concat(chunks),
+  };
+}
+
 afterEach(() => {
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
@@ -45,164 +71,238 @@ afterEach(() => {
   }
 });
 
-describe("parseLintArgs", () => {
-  it("does not mistake value-taking flags for positional file targets", () => {
-    const parsed = parseLintArgs([
+describe("parseLintArgs (strict safe-flag allowlist)", () => {
+  it("enters sharded mode for exact local and CI allowlisted invocations", () => {
+    const local = parseLintArgs(["--max-warnings=0"]);
+    expect(local.delegateDirect).toBe(false);
+    expect(local.cacheEnabled).toBe(false);
+    expect(local.forwardedFlags).toEqual(["--max-warnings=0"]);
+
+    const ci = parseLintArgs([
       "--max-warnings=0",
       "--cache",
       "--cache-location",
       "../../.cache/web-eslintcache",
       "--cache-strategy",
       "content",
+    ]);
+    expect(ci.delegateDirect).toBe(false);
+    expect(ci.cacheEnabled).toBe(true);
+    expect(ci.cacheLocation).toBe("../../.cache/web-eslintcache");
+    expect(ci.forwardedFlags).toEqual([
+      "--max-warnings=0",
+      "--cache",
+      "--cache-strategy",
+      "content",
+    ]);
+
+    const inlineForm = parseLintArgs([
       "--max-warnings",
       "0",
-      "--format",
-      "stylish",
-      "--rule",
-      "no-console: off",
-      "--ignore-pattern",
-      "dist/**",
-      "--ext",
-      ".ts,.tsx",
-      "--concurrency",
-      "off",
-    ]);
-
-    expect(parsed.delegateDirect).toBe(false);
-    expect(parsed.positionalTargets).toEqual([]);
-    expect(parsed.cacheEnabled).toBe(true);
-    expect(parsed.cacheLocation).toBe("../../.cache/web-eslintcache");
-    expect(parsed.forwardedFlags).not.toContain("--cache-location");
-    expect(parsed.forwardedFlags).not.toContain("../../.cache/web-eslintcache");
-    expect(parsed.forwardedFlags).toContain("--cache");
-    expect(parsed.forwardedFlags).toContain("--cache-strategy");
-    expect(parsed.forwardedFlags).toContain("content");
-  });
-
-  it("handles inline --cache-location=<path> and --no-cache overrides", () => {
-    const parsed = parseLintArgs([
+      "--quiet",
+      "--fix-dry-run",
+      "--no-color",
       "--cache",
       "--cache-location=../../.cache/custom",
-      "--no-cache",
+      "--cache-strategy=metadata",
     ]);
-
-    expect(parsed.delegateDirect).toBe(false);
-    expect(parsed.cacheEnabled).toBe(false);
-    expect(parsed.cacheLocation).toBe("../../.cache/custom");
-    expect(parsed.forwardedFlags).toEqual(["--cache", "--no-cache"]);
+    expect(inlineForm.delegateDirect).toBe(false);
+    expect(inlineForm.cacheEnabled).toBe(true);
+    expect(inlineForm.cacheLocation).toBe("../../.cache/custom");
   });
 
-  it("delegates directly when explicit positional targets or -- targets are provided", () => {
-    const explicit = parseLintArgs([
-      "--max-warnings=0",
-      "--cache-location",
-      "../../.cache/web-eslintcache",
-      "src/main.tsx",
-    ]);
-    expect(explicit.delegateDirect).toBe(true);
-    expect(explicit.positionalTargets).toEqual(["src/main.tsx"]);
-
-    const afterSeparator = parseLintArgs([
-      "--max-warnings=0",
-      "--",
-      "--weird-file.ts",
-    ]);
-    expect(afterSeparator.delegateDirect).toBe(true);
-    expect(afterSeparator.positionalTargets).toEqual(["--weird-file.ts"]);
+  it("delegates to single-process ESLint for --cache=false, --no-cache, --cache-file, and --cache-location without --cache", () => {
+    for (const argv of [
+      ["--max-warnings=0", "--cache=false", "--cache-location", "foo"],
+      ["--max-warnings=0", "--no-cache", "--cache-location", "foo"],
+      ["--max-warnings=0", "--cache", "--cache-file", "foo"],
+      ["--max-warnings=0", "--cache-location", "foo"],
+      ["--max-warnings=0", "--cache", "--no-cache"],
+    ]) {
+      const parsed = parseLintArgs(argv);
+      expect(parsed.delegateDirect, argv.join(" ")).toBe(true);
+      expect(parsed.appendDefaultTargets, argv.join(" ")).toBe(true);
+      expect(parsed.cacheEnabled, argv.join(" ")).toBe(false);
+    }
   });
 
-  it("delegates directly for --stdin and single-invocation info/output flags", () => {
-    const stdinParsed = parseLintArgs(["--stdin", "--stdin-filename", "a.ts"]);
-    expect(stdinParsed.delegateDirect).toBe(true);
-    expect(stdinParsed.appendDefaultTargets).toBe(false);
+  it("delegates to single-process ESLint for non-zero --max-warnings and all non-allowlisted flags", () => {
+    for (const argv of [
+      ["--max-warnings=1"],
+      ["--max-warnings", "1"],
+      ["--max-warnings=-1"],
+      ["--max-warnings=0", "--suppress-all"],
+      ["--max-warnings=0", "--format", "json"],
+      ["--max-warnings=0", "-f", "compact"],
+      ["--max-warnings=0", "--ext", ".ts"],
+      ["--max-warnings=0", "--ignore-pattern", "e2e/**"],
+      ["--max-warnings=0", "--rule", "no-console: off"],
+      ["--max-warnings=0", "-c", "eslint.config.mjs"],
+      ["--max-warnings=0", "-o", "report.json"],
+      ["--max-warnings=0", "--unknown-flag"],
+    ]) {
+      const parsed = parseLintArgs(argv);
+      expect(parsed.delegateDirect, argv.join(" ")).toBe(true);
+      expect(parsed.appendDefaultTargets, argv.join(" ")).toBe(true);
+    }
+  });
 
-    const printCfg = parseLintArgs(["--print-config", "src/main.tsx"]);
-    expect(printCfg.delegateDirect).toBe(true);
-    expect(printCfg.appendDefaultTargets).toBe(false);
-
-    const outputOnly = parseLintArgs(["-o", "report.json"]);
-    expect(outputOnly.delegateDirect).toBe(true);
-    expect(outputOnly.appendDefaultTargets).toBe(true);
-
-    const helpParsed = parseLintArgs(["--help"]);
-    expect(helpParsed.delegateDirect).toBe(true);
-    expect(helpParsed.appendDefaultTargets).toBe(false);
+  it("delegates verbatim without appending default targets for explicit targets, --, and meta flags", () => {
+    for (const argv of [
+      ["--max-warnings=0", "src/main.tsx"],
+      ["--max-warnings=0", "--format", "json", "src/main.tsx"],
+      ["--max-warnings=0", "--", "--weird-file.ts"],
+      ["--stdin", "--stdin-filename", "a.ts"],
+      ["--print-config", "src/main.tsx"],
+      ["--help"],
+      ["--version"],
+    ]) {
+      const parsed = parseLintArgs(argv);
+      expect(parsed.delegateDirect, argv.join(" ")).toBe(true);
+      expect(parsed.appendDefaultTargets, argv.join(" ")).toBe(false);
+    }
   });
 });
 
-describe("planShards", () => {
-  it("produces a complete, pairwise-disjoint partition respecting file and argv caps", () => {
-    const root = makeTempDir("lint-web-shards-");
-    const created: string[] = [];
-    for (let i = 0; i < 25; i += 1) {
-      created.push(
-        `src/features/alpha/very-long-component-name-${String(i).padStart(2, "0")}.tsx`,
-      );
-    }
-    for (let i = 0; i < 15; i += 1) {
-      created.push(
-        `src/features/beta/sub/file-${String(i).padStart(2, "0")}.ts`,
-      );
-    }
-    created.push(
-      "src/main.tsx",
-      "e2e/smoke.spec.ts",
-      "scripts/tool.mjs",
-      "vite.config.ts",
+describe("planShards & target parity", () => {
+  it("fails closed when any default target is missing", () => {
+    const root = makeTempDir("lint-web-missing-");
+    writeFiles(root, ["src/main.tsx"]);
+
+    expect(() => assertTargetsExist(root, ["src", "vite.config.ts"])).toThrow(
+      /Missing default @linger\/web lint target.*vite\.config\.ts/,
     );
-    // Ignored / non-lintable files must not be counted or emitted.
+    expect(() =>
+      planShards(root, { targets: ["src", "vite.config.ts"] }),
+    ).toThrow(/vite\.config\.ts/);
+  });
+
+  it("includes nested coverage/ directories while skipping recursive dist/ and node_modules/", () => {
+    const root = makeTempDir("lint-web-coverage-");
+    const expected = [
+      "src/features/demo/coverage/sample.ts",
+      "src/features/demo/coverage/nested/helper.tsx",
+      "src/main.tsx",
+    ];
     writeFiles(root, [
-      ...created,
-      "src/features/alpha/styles.css",
+      ...expected,
+      "src/features/demo/styles.css",
       "src/dist/generated.js",
       "src/node_modules/pkg/index.js",
     ]);
 
-    const targets = ["src", "e2e", "scripts", "vite.config.ts"];
-    const allExpected = collectLintableFiles(root, targets).sort();
-    expect(allExpected).toEqual([...created].sort());
+    const discovered = collectLintableFiles(root, ["src"]).sort();
+    expect(discovered).toEqual([...expected].sort());
+
+    const shards = planShards(root, { targets: ["src"], maxShardFiles: 2 });
+    const covered = shards.flatMap((shard) =>
+      collectLintableFiles(root, shard.paths),
+    );
+    expect(covered.sort()).toEqual([...expected].sort());
+  });
+
+  it("enforces full Windows CreateProcess command-line budget <= 24,000 chars across deep paths", () => {
+    const root = makeTempDir("lint-web-argv-");
+    const created: string[] = [];
+    for (let i = 0; i < 180; i += 1) {
+      created.push(
+        `src/features/deep-feature-name/sub-module/very-long-component-filename-for-windows-argv-budget-${String(i).padStart(3, "0")}.tsx`,
+      );
+    }
+    writeFiles(root, created);
+
+    const winExecPath =
+      "C:\\hostedtoolcache\\windows\\node\\26.5.0\\x64\\node.exe";
+    const winEslintBin =
+      "C:\\Users\\runneradmin\\actions-runner\\_work\\linger\\linger\\node_modules\\.pnpm\\eslint@10.5.0_jiti@2.7.0\\node_modules\\eslint\\bin\\eslint.js";
+    const winCacheDir =
+      "C:\\Users\\runneradmin\\actions-runner\\_work\\linger\\linger\\.cache\\web-eslintcache";
+    const forwardedFlags = [
+      "--max-warnings=0",
+      "--cache",
+      "--cache-strategy",
+      "content",
+    ];
+    const baseCommandLineChars = estimateBaseCommandLineChars({
+      execPath: winExecPath,
+      eslintBin: winEslintBin,
+      forwardedFlags,
+      cacheDir: winCacheDir,
+    });
 
     const shards = planShards(root, {
-      targets,
-      maxShardFiles: 12,
-      maxArgvChars: 320,
+      targets: ["src"],
+      maxShardFiles: 120,
+      maxCommandLineChars: 4_000,
+      baseCommandLineChars,
     });
-    expect(shards.length).toBeGreaterThan(3);
+    expect(shards.length).toBeGreaterThan(2);
 
     const seen = new Set<string>();
-    let totalCount = 0;
-    for (const shard of shards) {
-      expect(shard.fileCount).toBeLessThanOrEqual(12);
-      expect(shard.argvChars).toBeLessThanOrEqual(320);
-      const covered = collectLintableFiles(root, shard.paths);
-      expect(covered.length).toBe(shard.fileCount);
-      totalCount += covered.length;
-      for (const file of covered) {
-        expect(seen.has(file), `duplicate file ${file}`).toBe(false);
+    for (let i = 0; i < shards.length; i += 1) {
+      const shard = shards[i];
+      const fullArgs = [
+        winEslintBin,
+        ...forwardedFlags,
+        "--cache-location",
+        path.join(winCacheDir, shardCacheFileName(i)),
+        ...shard.paths,
+      ];
+      const fullCmdLen = estimateCommandLineChars(winExecPath, fullArgs);
+      expect(fullCmdLen).toBeLessThanOrEqual(4_000);
+      expect(fullCmdLen).toBeLessThanOrEqual(DEFAULT_MAX_COMMAND_LINE_CHARS);
+
+      for (const file of collectLintableFiles(root, shard.paths)) {
+        expect(seen.has(file)).toBe(false);
         seen.add(file);
       }
     }
-
-    expect(totalCount).toBe(allExpected.length);
-    expect([...seen].sort()).toEqual(allExpected);
+    expect([...seen].sort()).toEqual([...created].sort());
   });
 
-  it("covers 100% of real apps/web lint targets with zero duplicates and safe argv lengths", () => {
+  it("covers 100% of real apps/web lint targets with zero duplicates and full command line <= 24,000 chars", () => {
     const allWebFiles = collectLintableFiles(webRoot, DEFAULT_TARGETS).sort();
     expect(allWebFiles.length).toBeGreaterThan(1000);
+
+    const eslintBin = resolveEslintBin();
+    const forwardedFlags = [
+      "--max-warnings=0",
+      "--cache",
+      "--cache-strategy",
+      "content",
+    ];
+    const cacheDir = path.resolve(webRoot, "../../.cache/web-eslintcache");
+    const baseCommandLineChars = estimateBaseCommandLineChars({
+      execPath: process.execPath,
+      eslintBin,
+      forwardedFlags,
+      cacheDir,
+    });
 
     const shards = planShards(webRoot, {
       targets: DEFAULT_TARGETS,
       maxShardFiles: DEFAULT_MAX_SHARD_FILES,
-      maxArgvChars: DEFAULT_MAX_ARGV_CHARS,
+      maxCommandLineChars: DEFAULT_MAX_COMMAND_LINE_CHARS,
+      baseCommandLineChars,
     });
     expect(shards.length).toBeGreaterThanOrEqual(2);
 
     const covered = new Set<string>();
-    for (const shard of shards) {
+    for (let i = 0; i < shards.length; i += 1) {
+      const shard = shards[i];
       expect(shard.fileCount).toBeGreaterThan(0);
       expect(shard.fileCount).toBeLessThanOrEqual(DEFAULT_MAX_SHARD_FILES);
-      expect(shard.argvChars).toBeLessThanOrEqual(DEFAULT_MAX_ARGV_CHARS);
+      const fullArgs = [
+        eslintBin,
+        ...forwardedFlags,
+        "--cache-location",
+        path.join(cacheDir, shardCacheFileName(i)),
+        ...shard.paths,
+      ];
+      expect(
+        estimateCommandLineChars(process.execPath, fullArgs),
+      ).toBeLessThanOrEqual(DEFAULT_MAX_COMMAND_LINE_CHARS);
+
       for (const file of collectLintableFiles(webRoot, shard.paths)) {
         expect(covered.has(file), `duplicate coverage for ${file}`).toBe(false);
         covered.add(file);
@@ -213,49 +313,77 @@ describe("planShards", () => {
   });
 });
 
-describe("prepareShardCacheDir", () => {
-  it("migrates a legacy single-file cache to a directory and prunes stale shard caches", () => {
+describe("prepareShardCacheDir & legacy cache validation", () => {
+  it("migrates verified legacy ESLint cache files and refuses unrelated files", () => {
     const root = makeTempDir("lint-web-cache-");
-    const legacyFile = path.join(root, ".cache/web-eslintcache");
-    fs.mkdirSync(path.dirname(legacyFile), { recursive: true });
-    fs.writeFileSync(legacyFile, '{"legacy":true}', "utf8");
 
-    const cacheDir = prepareShardCacheDir(root, ".cache/web-eslintcache", 3);
-    expect(cacheDir).toBe(legacyFile);
+    // Valid flatted ESLint cache array migrates cleanly to a managed directory.
+    const legacyPath = path.join(root, ".cache/web-eslintcache");
+    fs.mkdirSync(path.dirname(legacyPath), { recursive: true });
+    fs.writeFileSync(
+      legacyPath,
+      JSON.stringify([{ "/repo/apps/web/src/main.tsx": "1" }, { hash: "abc" }]),
+      "utf8",
+    );
+    expect(isLegacyEslintCacheFile(legacyPath)).toBe(true);
+
+    const cacheDir = prepareShardCacheDir(root, ".cache/web-eslintcache", 2);
     expect(fs.statSync(cacheDir).isDirectory()).toBe(true);
+    expect(fs.existsSync(path.join(cacheDir, SHARD_CACHE_MARKER))).toBe(true);
 
-    // Seed current + stale shard cache files plus an unrelated file.
+    // Managed directory prunes stale shard-*.eslintcache files only.
     fs.writeFileSync(path.join(cacheDir, shardCacheFileName(0)), "ok", "utf8");
     fs.writeFileSync(path.join(cacheDir, shardCacheFileName(1)), "ok", "utf8");
     fs.writeFileSync(
-      path.join(cacheDir, shardCacheFileName(2)),
+      path.join(cacheDir, shardCacheFileName(4)),
       "stale",
       "utf8",
     );
-    fs.writeFileSync(
-      path.join(cacheDir, shardCacheFileName(5)),
-      "stale",
-      "utf8",
-    );
-    fs.writeFileSync(path.join(cacheDir, "README.txt"), "keep", "utf8");
-
+    fs.writeFileSync(path.join(cacheDir, "shard-123"), "keep", "utf8");
     prepareShardCacheDir(root, ".cache/web-eslintcache", 2);
     expect(fs.readdirSync(cacheDir).sort()).toEqual([
-      "README.txt",
+      SHARD_CACHE_MARKER,
       "shard-00.eslintcache",
       "shard-01.eslintcache",
+      "shard-123",
     ]);
+
+    // Unrelated file is NEVER deleted or replaced.
+    const unrelatedFile = path.join(root, "important.txt");
+    fs.writeFileSync(unrelatedFile, "do not delete me\n", "utf8");
+    expect(isLegacyEslintCacheFile(unrelatedFile)).toBe(false);
+    expect(() => prepareShardCacheDir(root, "important.txt", 2)).toThrow(
+      /Refusing to replace non-ESLint file/,
+    );
+    expect(fs.readFileSync(unrelatedFile, "utf8")).toBe("do not delete me\n");
+
+    // Unmanaged non-empty directory without marker NEVER gets pruned.
+    const userDir = path.join(root, "user-dir");
+    fs.mkdirSync(userDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(userDir, "shard-99.eslintcache"),
+      "user",
+      "utf8",
+    );
+    fs.writeFileSync(path.join(userDir, "shard-123"), "user", "utf8");
+    prepareShardCacheDir(root, "user-dir", 1);
+    expect(fs.readdirSync(userDir).sort()).toEqual([
+      "shard-123",
+      "shard-99.eslintcache",
+    ]);
+    expect(fs.existsSync(path.join(userDir, SHARD_CACHE_MARKER))).toBe(false);
   });
 
-  it("defaults to an isolated .eslintcache-shards directory when --cache-location is omitted", () => {
+  it("defaults to an isolated shard cache directory when --cache-location is omitted", () => {
     const root = makeTempDir("lint-web-cache-default-");
     const cacheDir = prepareShardCacheDir(root, undefined, 2);
-    expect(cacheDir).toBe(path.join(root, ".eslintcache-shards"));
+    expect(cacheDir).toBe(path.join(root, DEFAULT_SHARD_CACHE_DIR_NAME));
     expect(fs.statSync(cacheDir).isDirectory()).toBe(true);
+    expect(fs.existsSync(path.join(cacheDir, SHARD_CACHE_MARKER))).toBe(true);
   });
 });
 
-describe("resolveConcurrency", () => {
+describe("resolveConcurrency & resolveEslintBin", () => {
   it("defaults to 1, allows parallel runs on >=12 GiB hosts, and clamps to 1 on <12 GiB hosts", () => {
     expect(resolveConcurrency({}, 32 * 1024 ** 3)).toBe(1);
     expect(
@@ -277,9 +405,7 @@ describe("resolveConcurrency", () => {
       resolveConcurrency({ WEB_LINT_CONCURRENCY: "auto" }, 32 * 1024 ** 3),
     ).toThrow(/WEB_LINT_CONCURRENCY/);
   });
-});
 
-describe("resolveEslintBin", () => {
   it("resolves an existing eslint CLI entrypoint under ESLint v10 package exports", () => {
     const binPath = resolveEslintBin();
     expect(binPath.endsWith(".js")).toBe(true);
@@ -287,9 +413,60 @@ describe("resolveEslintBin", () => {
   });
 });
 
-describe("runWebLint execution & failure propagation", () => {
-  it("isolates per-shard cache paths and propagates non-zero exit when any shard fails", async () => {
-    const root = makeTempDir("lint-web-run-");
+describe("runWebLint end-to-end hardening", () => {
+  it("never modifies or deletes unrelated cache files when delegated (--cache=false / --no-cache / --cache-file)", async () => {
+    const root = makeTempDir("lint-web-no-touch-");
+    writeFiles(root, ["src/main.tsx"]);
+
+    const unrelatedFile = path.join(root, "keep-me.txt");
+    fs.writeFileSync(unrelatedFile, "precious user file\n", "utf8");
+    const existingDir = path.join(root, "existing-dir");
+    fs.mkdirSync(existingDir, { recursive: true });
+    fs.writeFileSync(path.join(existingDir, "shard-123"), "keep", "utf8");
+
+    const callsLog = path.join(root, "calls.jsonl");
+    const fakeEslint = path.join(root, "fake-eslint.mjs");
+    fs.writeFileSync(
+      fakeEslint,
+      `
+import fs from "node:fs";
+fs.appendFileSync(${JSON.stringify(callsLog)}, JSON.stringify(process.argv.slice(2)) + "\\n");
+process.exit(0);
+`,
+      "utf8",
+    );
+
+    for (const argv of [
+      ["--max-warnings=0", "--cache=false", "--cache-location", "keep-me.txt"],
+      ["--max-warnings=0", "--no-cache", "--cache-location", "existing-dir"],
+      ["--max-warnings=0", "--cache", "--cache-file", "keep-me.txt"],
+    ]) {
+      const code = await runWebLint({
+        argv,
+        cwd: root,
+        eslintBin: fakeEslint,
+        targets: ["src"],
+      });
+      expect(code).toBe(0);
+    }
+
+    expect(fs.statSync(unrelatedFile).isFile()).toBe(true);
+    expect(fs.readFileSync(unrelatedFile, "utf8")).toBe("precious user file\n");
+    expect(fs.readdirSync(existingDir)).toEqual(["shard-123"]);
+
+    const calls = fs
+      .readFileSync(callsLog, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as string[]);
+    expect(calls.length).toBe(3);
+    for (const call of calls) {
+      expect(call.at(-1)).toBe("src");
+    }
+  });
+
+  it("isolates per-shard cache paths, propagates non-zero exit, and preserves 1MB+ multibyte UTF-8 output verbatim", async () => {
+    const root = makeTempDir("lint-web-utf8-");
     writeFiles(root, [
       "src/a/one.ts",
       "src/a/two.ts",
@@ -299,6 +476,21 @@ describe("runWebLint execution & failure propagation", () => {
       "src/c/six.ts",
     ]);
 
+    // Build a >1 MiB multibyte UTF-8 payload (4-byte emoji + 3-byte symbols)
+    // written in deliberately misaligned odd-byte chunks across pipe boundaries.
+    const unitText = "\u{1F680}\u2603\u2713-shard-payload-";
+    const bigStdout = unitText.repeat(60_000);
+    const bigStderr = "\u{1F525}\u26A0-err-payload-".repeat(60_000);
+    expect(Buffer.byteLength(bigStdout, "utf8")).toBeGreaterThan(1_048_576);
+    expect(Buffer.byteLength(bigStderr, "utf8")).toBeGreaterThan(1_048_576);
+
+    const payloadPath = path.join(root, "payloads.json");
+    fs.writeFileSync(
+      payloadPath,
+      JSON.stringify({ bigStdout, bigStderr }),
+      "utf8",
+    );
+
     const invocationsLog = path.join(root, "invocations.jsonl");
     const fakeEslint = path.join(root, "fake-eslint.mjs");
     fs.writeFileSync(
@@ -307,35 +499,29 @@ describe("runWebLint execution & failure propagation", () => {
 import fs from "node:fs";
 const args = process.argv.slice(2);
 fs.appendFileSync(${JSON.stringify(invocationsLog)}, JSON.stringify(args) + "\\n");
-const failTarget = process.env.FAKE_ESLINT_FAIL_ON || "";
-if (failTarget && args.some((arg) => arg.includes(failTarget))) {
-  process.stderr.write("lint error in " + failTarget + "\\n");
-  process.exit(1);
+const { bigStdout, bigStderr } = JSON.parse(fs.readFileSync(${JSON.stringify(payloadPath)}, "utf8"));
+if (args.some((a) => a.includes("src/a"))) {
+  const buf = Buffer.from(bigStdout, "utf8");
+  // Split mid-UTF-8-sequence (odd chunk size) to catch per-chunk string decoding bugs.
+  for (let off = 0; off < buf.length; off += 65537) {
+    process.stdout.write(buf.subarray(off, off + 65537));
+  }
 }
-process.exit(0);
+if (args.some((a) => a.includes("src/b"))) {
+  const buf = Buffer.from(bigStderr, "utf8");
+  for (let off = 0; off < buf.length; off += 65537) {
+    process.stderr.write(buf.subarray(off, off + 65537));
+  }
+  process.exitCode = 1;
+} else {
+  process.exitCode = 0;
+}
 `,
       "utf8",
     );
 
-    const outChunks: string[] = [];
-    const errChunks: string[] = [];
-    const fakeStdout = {
-      write: (s: string) => {
-        outChunks.push(s);
-        return true;
-      },
-    };
-    const fakeStderr = {
-      write: (s: string) => {
-        errChunks.push(s);
-        return true;
-      },
-    };
-
-    // Legacy file at cache location should be migrated cleanly to a directory.
-    const cacheLoc = path.join(root, ".cache/web-eslintcache");
-    fs.mkdirSync(path.dirname(cacheLoc), { recursive: true });
-    fs.writeFileSync(cacheLoc, "legacy", "utf8");
+    const outCap = collectBufferWriter();
+    const errCap = collectBufferWriter();
 
     const code = await runWebLint({
       argv: [
@@ -347,21 +533,20 @@ process.exit(0);
         "content",
       ],
       cwd: root,
-      env: {
-        ...process.env,
-        WEB_LINT_CONCURRENCY: "2",
-        FAKE_ESLINT_FAIL_ON: "src/b",
-      },
+      env: { ...process.env, WEB_LINT_CONCURRENCY: "2" },
       totalMemBytes: 32 * 1024 ** 3,
       eslintBin: fakeEslint,
       targets: ["src"],
       maxShardFiles: 2,
-      stdout: fakeStdout as unknown as NodeJS.WriteStream,
-      stderr: fakeStderr as unknown as NodeJS.WriteStream,
+      stdout: outCap.writer,
+      stderr: errCap.writer,
     });
 
     expect(code).toBe(1);
-    expect(errChunks.join("")).toContain("lint error in src/b");
+    expect(outCap.toBuffer().toString("utf8")).toBe(bigStdout);
+    expect(errCap.toBuffer().toString("utf8")).toBe(bigStderr);
+    expect(outCap.toBuffer().toString("utf8")).not.toContain("\uFFFD");
+    expect(errCap.toBuffer().toString("utf8")).not.toContain("\uFFFD");
 
     const calls = fs
       .readFileSync(invocationsLog, "utf8")
@@ -370,6 +555,7 @@ process.exit(0);
       .map((line) => JSON.parse(line) as string[]);
     expect(calls.length).toBe(3);
 
+    const cacheLoc = path.join(root, ".cache/web-eslintcache");
     const cachePaths = calls.map((call) => {
       const idx = call.indexOf("--cache-location");
       expect(idx).toBeGreaterThan(-1);
@@ -381,7 +567,82 @@ process.exit(0);
     }
   });
 
-  it("delegates verbatim to a single ESLint invocation when given an explicit file path", () => {
+  it("terminates and awaits sibling child processes when another shard hits spawn ENOENT", async () => {
+    const root = makeTempDir("lint-web-enoent-");
+    writeFiles(root, [
+      "src/a/one.ts",
+      "src/a/two.ts",
+      "src/b/three.ts",
+      "src/b/four.ts",
+    ]);
+
+    const pidFile = path.join(root, "sibling.pid");
+    const sleeper = path.join(root, "sleeper.mjs");
+    fs.writeFileSync(
+      sleeper,
+      `
+import fs from "node:fs";
+fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid), "utf8");
+setTimeout(() => {}, 30_000);
+`,
+      "utf8",
+    );
+
+    let spawnCount = 0;
+    const waitBuf = new Int32Array(new SharedArrayBuffer(4));
+    const controlledSpawn: typeof spawn = (command, args, options) => {
+      spawnCount += 1;
+      if (spawnCount === 1) {
+        return spawn(command, args, options);
+      }
+      // Wait until the real sibling OS child has booted and written its PID so
+      // we deterministically prove live sibling termination on ENOENT.
+      const deadline = Date.now() + 5_000;
+      while (!fs.existsSync(pidFile) && Date.now() < deadline) {
+        Atomics.wait(waitBuf, 0, 0, 20);
+      }
+      // Trigger a genuine OS ENOENT spawn error on the second concurrent shard.
+      return spawn(
+        path.join(root, "definitely-nonexistent-binary-for-enoent-test"),
+        args,
+        options,
+      );
+    };
+
+    const outCap = collectBufferWriter();
+    const errCap = collectBufferWriter();
+
+    await expect(
+      runWebLint({
+        argv: ["--max-warnings=0"],
+        cwd: root,
+        env: { ...process.env, WEB_LINT_CONCURRENCY: "2" },
+        totalMemBytes: 32 * 1024 ** 3,
+        eslintBin: sleeper,
+        targets: ["src"],
+        maxShardFiles: 2,
+        stdout: outCap.writer,
+        stderr: errCap.writer,
+        spawnFn: controlledSpawn,
+      }),
+    ).rejects.toMatchObject({ code: "ENOENT" });
+
+    // The sibling OS child must have booted and already be terminated & reaped.
+    expect(fs.existsSync(pidFile)).toBe(true);
+    const siblingPid = Number.parseInt(
+      fs.readFileSync(pidFile, "utf8").trim(),
+      10,
+    );
+    let alive = true;
+    try {
+      process.kill(siblingPid, 0);
+    } catch {
+      alive = false;
+    }
+    expect(alive).toBe(false);
+  });
+
+  it("delegates verbatim via pathToFileURL ESM import when given an explicit file path", () => {
     const root = makeTempDir("lint-web-direct-");
     writeFiles(root, ["src/main.tsx"]);
     const invocationsLog = path.join(root, "direct.jsonl");
@@ -396,18 +657,20 @@ process.exit(0);
       "utf8",
     );
 
-    // Exercise CLI entrypoint end-to-end with an explicit file target via helper.
+    const lintWebUrl = pathToFileURL(
+      path.join(repoRoot, "scripts/lint-web.mjs"),
+    ).href;
     const wrapper = path.join(root, "run.mjs");
     fs.writeFileSync(
       wrapper,
       `
-import { runWebLint } from ${JSON.stringify(path.join(repoRoot, "scripts/lint-web.mjs"))};
+import { runWebLint } from ${JSON.stringify(lintWebUrl)};
 const code = await runWebLint({
   argv: ["--max-warnings=0", "src/main.tsx"],
   cwd: ${JSON.stringify(root)},
   eslintBin: ${JSON.stringify(fakeEslint)},
 });
-process.exit(code);
+process.exitCode = code;
 `,
       "utf8",
     );

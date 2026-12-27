@@ -2,8 +2,11 @@
 // Runs ESLint for @linger/web across balanced, disjoint file shards so each
 // child process resets TypeScript's TypeChecker cache instead of accumulating
 // >6 GiB of V8 heap across thousands of TSX/TS files in a single process.
-// Explicit file/directory targets and single-invocation ESLint flags delegate
-// directly to a single ESLint invocation with verbatim arguments.
+//
+// Sharded mode activates ONLY when zero positional targets are passed and
+// every CLI flag belongs to the small verified safe allowlist. Any other flag,
+// value, or explicit target delegates directly to a single ESLint invocation
+// without modifying any cache files or directories.
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import { createRequire } from "node:module";
@@ -26,8 +29,10 @@ export const DEFAULT_TARGETS = [
 ];
 
 export const DEFAULT_MAX_SHARD_FILES = 900;
-export const DEFAULT_MAX_ARGV_CHARS = 20_000;
+export const DEFAULT_MAX_COMMAND_LINE_CHARS = 24_000;
 export const MIN_PARALLEL_RAM_BYTES = 12 * 1024 ** 3;
+export const SHARD_CACHE_MARKER = ".lint-web-shards.json";
+export const DEFAULT_SHARD_CACHE_DIR_NAME = ".eslintcache-web-shards";
 
 export const LINTABLE_EXTENSIONS = new Set([
   ".js",
@@ -40,19 +45,15 @@ export const LINTABLE_EXTENSIONS = new Set([
   ".cts",
 ]);
 
-export const IGNORED_DIRS = new Set([
-  "node_modules",
-  "coverage",
-  "dist",
-  ".worktrees",
-  ".linger-runtime",
-  "playwright-report",
-  "test-results",
-  ".claude",
-  ".cache",
-]);
+// Only directories ignored recursively across the repository (`**/dist/**` in
+// eslint.config.mjs plus ESLint's built-in `**/node_modules/**` and
+// `**/.git/**`). Root-anchored ignores in eslint.config.mjs (such as
+// `coverage/**`) must NOT skip nested subdirectories inside apps/web.
+export const RECURSIVE_IGNORED_DIRS = new Set(["node_modules", "dist", ".git"]);
 
-const VALUE_TAKING_FLAGS = new Set([
+// Used solely to distinguish flag values from positional file targets when
+// delegating directly to single-process ESLint.
+const ESLINT_VALUE_TAKING_FLAGS = new Set([
   "-c",
   "--config",
   "--ext",
@@ -84,7 +85,9 @@ const VALUE_TAKING_FLAGS = new Set([
   "--rulesdir",
 ]);
 
-const VERBATIM_DELEGATION_FLAGS = new Set([
+// Flags for which appending default targets would alter or break ESLint CLI
+// behavior even when no positional file targets are present.
+const NO_DEFAULT_TARGETS_FLAGS = new Set([
   "--stdin",
   "--print-config",
   "--inspect-config",
@@ -97,9 +100,18 @@ const VERBATIM_DELEGATION_FLAGS = new Set([
   "--version",
 ]);
 
-const SINGLE_PROCESS_OUTPUT_FLAGS = new Set(["-o", "--output-file"]);
+const SAFE_SHARD_BOOLEAN_FLAGS = new Set([
+  "--quiet",
+  "--fix",
+  "--fix-dry-run",
+  "--color",
+  "--no-color",
+]);
+
+const SAFE_CACHE_STRATEGIES = new Set(["content", "metadata"]);
 
 const SHARD_CACHE_FILE_PATTERN = /^shard-\d+\.eslintcache$/;
+const CHILD_KILL_GRACE_MS = 2_000;
 
 function splitFlagToken(token) {
   const equalsIndex = token.indexOf("=");
@@ -112,18 +124,9 @@ function splitFlagToken(token) {
   };
 }
 
-/**
- * Parses ESLint CLI arguments without mistaking flag values for positional
- * targets. Preserves forwarded flags (minus cache location flags, which are
- * assigned per shard) and determines whether sharding applies.
- */
-export function parseLintArgs(argv) {
-  const forwardedFlags = [];
+function scanForDirectDelegation(argv) {
   const positionalTargets = [];
-  let cacheEnabled = false;
-  let cacheLocation;
-  let verbatimDelegation = false;
-  let singleProcessWithDefaults = false;
+  let hasNoTargetsMetaFlag = false;
   let afterDoubleDash = false;
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -142,62 +145,146 @@ export function parseLintArgs(argv) {
     }
 
     const { name, inlineValue } = splitFlagToken(token);
-    if (VERBATIM_DELEGATION_FLAGS.has(name)) {
-      verbatimDelegation = true;
+    if (NO_DEFAULT_TARGETS_FLAGS.has(name)) {
+      hasNoTargetsMetaFlag = true;
     }
-    if (SINGLE_PROCESS_OUTPUT_FLAGS.has(name)) {
-      singleProcessWithDefaults = true;
+    if (
+      ESLINT_VALUE_TAKING_FLAGS.has(name) &&
+      inlineValue === undefined &&
+      i + 1 < argv.length
+    ) {
+      i += 1;
+    }
+  }
+
+  return {
+    positionalTargets,
+    appendDefaultTargets:
+      positionalTargets.length === 0 && !hasNoTargetsMetaFlag,
+  };
+}
+
+/**
+ * Parses ESLint CLI arguments with a strict allowlist for sharded mode.
+ * Any positional target, `--` separator, non-zero `--max-warnings`, disabled
+ * cache flag (`--no-cache`, `--cache=false`), `--cache-file`, `--cache-location`
+ * without `--cache`, or any non-allowlisted flag forces verbatim single-process
+ * delegation without touching any cache paths.
+ */
+export function parseLintArgs(argv) {
+  const directInfo = scanForDirectDelegation(argv);
+  const forwardedFlags = [];
+  let cacheEnabled = false;
+  let cacheLocation;
+  let allowlisted = true;
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const token = argv[i];
+    if (token === "--" || !token.startsWith("-") || token === "-") {
+      allowlisted = false;
+      break;
+    }
+
+    const { name, inlineValue } = splitFlagToken(token);
+
+    if (SAFE_SHARD_BOOLEAN_FLAGS.has(name)) {
+      if (inlineValue !== undefined) {
+        allowlisted = false;
+        break;
+      }
+      forwardedFlags.push(token);
+      continue;
+    }
+
+    if (name === "--max-warnings") {
+      let rawValue;
+      if (inlineValue !== undefined) {
+        rawValue = inlineValue;
+      } else if (i + 1 < argv.length) {
+        rawValue = argv[i + 1];
+        i += 1;
+      } else {
+        allowlisted = false;
+        break;
+      }
+      if (rawValue !== "0") {
+        allowlisted = false;
+        break;
+      }
+      forwardedFlags.push("--max-warnings=0");
+      continue;
     }
 
     if (name === "--cache") {
-      cacheEnabled = true;
-      forwardedFlags.push(token);
-      continue;
-    }
-    if (name === "--no-cache") {
-      cacheEnabled = false;
-      forwardedFlags.push(token);
-      continue;
-    }
-
-    if (name === "--cache-location" || name === "--cache-file") {
       if (inlineValue !== undefined) {
-        cacheLocation = inlineValue;
+        allowlisted = false;
+        break;
+      }
+      cacheEnabled = true;
+      forwardedFlags.push("--cache");
+      continue;
+    }
+
+    if (name === "--cache-location") {
+      let rawLoc;
+      if (inlineValue !== undefined) {
+        rawLoc = inlineValue;
       } else if (i + 1 < argv.length) {
-        cacheLocation = argv[i + 1];
+        rawLoc = argv[i + 1];
         i += 1;
+      } else {
+        allowlisted = false;
+        break;
       }
+      if (rawLoc.length === 0) {
+        allowlisted = false;
+        break;
+      }
+      cacheLocation = rawLoc;
       continue;
     }
 
-    if (VALUE_TAKING_FLAGS.has(name)) {
-      forwardedFlags.push(token);
-      if (inlineValue === undefined && i + 1 < argv.length) {
-        forwardedFlags.push(argv[i + 1]);
+    if (name === "--cache-strategy") {
+      let rawStrategy;
+      if (inlineValue !== undefined) {
+        rawStrategy = inlineValue;
+      } else if (i + 1 < argv.length) {
+        rawStrategy = argv[i + 1];
         i += 1;
+      } else {
+        allowlisted = false;
+        break;
       }
+      if (!SAFE_CACHE_STRATEGIES.has(rawStrategy)) {
+        allowlisted = false;
+        break;
+      }
+      forwardedFlags.push("--cache-strategy", rawStrategy);
       continue;
     }
 
-    forwardedFlags.push(token);
+    // Any other flag (including --no-cache, --cache-file, --ext,
+    // --ignore-pattern, --suppress-all, --format/-f, --output-file/-o, --rule,
+    // --config/-c, --stdin, --help, unknown flags, etc.) delegates directly.
+    allowlisted = false;
+    break;
+  }
+
+  // Never allow --cache-location in sharded mode unless --cache is also set.
+  if (cacheLocation !== undefined && !cacheEnabled) {
+    allowlisted = false;
   }
 
   const delegateDirect =
-    verbatimDelegation ||
-    singleProcessWithDefaults ||
-    positionalTargets.length > 0;
-  const appendDefaultTargets =
-    singleProcessWithDefaults &&
-    !verbatimDelegation &&
-    positionalTargets.length === 0;
+    !allowlisted || directInfo.positionalTargets.length > 0;
 
   return {
     delegateDirect,
-    appendDefaultTargets,
-    positionalTargets,
-    forwardedFlags,
-    cacheEnabled,
-    cacheLocation,
+    appendDefaultTargets: delegateDirect && directInfo.appendDefaultTargets,
+    positionalTargets: directInfo.positionalTargets,
+    forwardedFlags: delegateDirect ? [] : forwardedFlags,
+    cacheEnabled: delegateDirect ? false : cacheEnabled,
+    cacheLocation: delegateDirect ? undefined : cacheLocation,
   };
 }
 
@@ -206,7 +293,27 @@ function toPosixPath(filePath) {
 }
 
 /**
- * Counts lintable files inside a file or directory, excluding ignored dirs.
+ * Verifies every configured target exists on disk before sharding.
+ * Fails closed instead of silently skipping missing default targets.
+ */
+export function assertTargetsExist(cwd, targets = DEFAULT_TARGETS) {
+  const missing = [];
+  for (const target of targets) {
+    const absPath = path.join(cwd, target);
+    if (!fs.existsSync(absPath)) {
+      missing.push(target);
+    }
+  }
+  if (missing.length > 0) {
+    throw new Error(
+      `Missing default @linger/web lint target(s) in ${cwd}: ${missing.join(", ")}`,
+    );
+  }
+}
+
+/**
+ * Counts lintable files inside a file or directory, excluding only
+ * recursively ignored directories (`node_modules`, `dist`, `.git`).
  */
 export function countLintableFiles(absPath) {
   const stat = fs.statSync(absPath);
@@ -218,7 +325,7 @@ export function countLintableFiles(absPath) {
   let total = 0;
   for (const entry of fs.readdirSync(absPath, { withFileTypes: true })) {
     if (entry.isDirectory()) {
-      if (IGNORED_DIRS.has(entry.name)) continue;
+      if (RECURSIVE_IGNORED_DIRS.has(entry.name)) continue;
       total += countLintableFiles(path.join(absPath, entry.name));
     } else if (
       entry.isFile() &&
@@ -238,7 +345,6 @@ export function collectLintableFiles(cwd, targets = DEFAULT_TARGETS) {
 
   function walk(relPath) {
     const absPath = path.join(cwd, relPath);
-    if (!fs.existsSync(absPath)) return;
     const stat = fs.statSync(absPath);
     if (stat.isFile()) {
       if (LINTABLE_EXTENSIONS.has(path.extname(absPath))) {
@@ -252,7 +358,9 @@ export function collectLintableFiles(cwd, targets = DEFAULT_TARGETS) {
       .readdirSync(absPath, { withFileTypes: true })
       .sort((a, b) => a.name.localeCompare(b.name));
     for (const entry of entries) {
-      if (entry.isDirectory() && IGNORED_DIRS.has(entry.name)) continue;
+      if (entry.isDirectory() && RECURSIVE_IGNORED_DIRS.has(entry.name)) {
+        continue;
+      }
       walk(path.posix.join(toPosixPath(relPath), entry.name));
     }
   }
@@ -265,7 +373,6 @@ export function collectLintableFiles(cwd, targets = DEFAULT_TARGETS) {
 
 function collectPathUnits(cwd, relPath, maxUnitFiles, out) {
   const absPath = path.join(cwd, relPath);
-  if (!fs.existsSync(absPath)) return;
   const stat = fs.statSync(absPath);
   if (stat.isFile()) {
     if (LINTABLE_EXTENSIONS.has(path.extname(absPath))) {
@@ -286,7 +393,9 @@ function collectPathUnits(cwd, relPath, maxUnitFiles, out) {
     .readdirSync(absPath, { withFileTypes: true })
     .sort((a, b) => a.name.localeCompare(b.name));
   for (const entry of entries) {
-    if (entry.isDirectory() && IGNORED_DIRS.has(entry.name)) continue;
+    if (entry.isDirectory() && RECURSIVE_IGNORED_DIRS.has(entry.name)) {
+      continue;
+    }
     collectPathUnits(
       cwd,
       path.posix.join(toPosixPath(relPath), entry.name),
@@ -297,17 +406,69 @@ function collectPathUnits(cwd, relPath, maxUnitFiles, out) {
 }
 
 /**
+ * Conservative per-argument character cost under Windows CreateProcess quoting
+ * (quotes + separator + escaping slack).
+ */
+export function estimateArgChars(arg) {
+  return arg.length + 3;
+}
+
+/**
+ * Conservative full child command-line length estimate across executable path
+ * and every argv token (used to stay safely under Windows's 32,767-char limit).
+ */
+export function estimateCommandLineChars(execPath, args) {
+  let total = estimateArgChars(execPath);
+  for (const arg of args) {
+    total += estimateArgChars(arg);
+  }
+  return total;
+}
+
+/**
+ * Computes fixed per-shard command-line overhead before path arguments are
+ * appended (`execPath`, `eslintBin`, forwarded flags, and worst-case
+ * `--cache-location` path).
+ */
+export function estimateBaseCommandLineChars({
+  execPath = process.execPath,
+  eslintBin = "",
+  forwardedFlags = [],
+  cacheDir,
+} = {}) {
+  const baseArgs = [eslintBin, ...forwardedFlags];
+  if (cacheDir) {
+    baseArgs.push(
+      "--cache-location",
+      path.join(cacheDir, shardCacheFileName(999)),
+    );
+  }
+  return estimateCommandLineChars(execPath, baseArgs);
+}
+
+/**
  * Partitions `targets` into deterministic, pairwise-disjoint, directory-packed
- * shards bounded by both `maxShardFiles` and `maxArgvChars` (Windows-safe).
+ * shards bounded by both `maxShardFiles` and full child command-line budget
+ * `maxCommandLineChars` (safely below Windows's 32,767-char CreateProcess cap).
  */
 export function planShards(
   cwd,
   {
     targets = DEFAULT_TARGETS,
     maxShardFiles = DEFAULT_MAX_SHARD_FILES,
-    maxArgvChars = DEFAULT_MAX_ARGV_CHARS,
+    maxCommandLineChars = DEFAULT_MAX_COMMAND_LINE_CHARS,
+    baseCommandLineChars = 0,
   } = {},
 ) {
+  assertTargetsExist(cwd, targets);
+
+  const maxPathChars = maxCommandLineChars - baseCommandLineChars;
+  if (maxPathChars <= 0) {
+    throw new Error(
+      `Base ESLint command line (${baseCommandLineChars} chars) already exceeds maxCommandLineChars (${maxCommandLineChars}).`,
+    );
+  }
+
   const maxUnitFiles = Math.max(
     1,
     Math.min(300, Math.floor(maxShardFiles / 2) || 1),
@@ -324,12 +485,25 @@ export function planShards(
   const shards = [];
   let remainingFiles = totalFiles;
   let remainingShards = targetShardCount;
-  let current = { paths: [], fileCount: 0, argvChars: 0 };
+  let current = {
+    paths: [],
+    fileCount: 0,
+    pathChars: 0,
+    estimatedCommandLineChars: baseCommandLineChars,
+  };
 
   for (const unit of units) {
-    const unitArgChars = unit.path.length + 1;
+    const unitArgChars = estimateArgChars(unit.path);
+    if (unitArgChars > maxPathChars) {
+      throw new Error(
+        `Single lint target "${unit.path}" (${unitArgChars} chars) exceeds remaining command-line budget (${maxPathChars} chars).`,
+      );
+    }
+
     const wouldExceedFiles = current.fileCount + unit.fileCount > maxShardFiles;
-    const wouldExceedArgv = current.argvChars + unitArgChars > maxArgvChars;
+    const wouldExceedCmdLine =
+      baseCommandLineChars + current.pathChars + unitArgChars >
+      maxCommandLineChars;
 
     let shouldBalanceFlush = false;
     if (current.fileCount > 0 && remainingShards > 1) {
@@ -349,17 +523,24 @@ export function planShards(
 
     if (
       current.fileCount > 0 &&
-      (wouldExceedFiles || wouldExceedArgv || shouldBalanceFlush)
+      (wouldExceedFiles || wouldExceedCmdLine || shouldBalanceFlush)
     ) {
       shards.push(current);
       remainingFiles -= current.fileCount;
       remainingShards = Math.max(1, remainingShards - 1);
-      current = { paths: [], fileCount: 0, argvChars: 0 };
+      current = {
+        paths: [],
+        fileCount: 0,
+        pathChars: 0,
+        estimatedCommandLineChars: baseCommandLineChars,
+      };
     }
 
     current.paths.push(unit.path);
     current.fileCount += unit.fileCount;
-    current.argvChars += unitArgChars;
+    current.pathChars += unitArgChars;
+    current.estimatedCommandLineChars =
+      baseCommandLineChars + current.pathChars;
   }
 
   if (current.fileCount > 0) {
@@ -395,15 +576,66 @@ export function shardCacheFileName(shardIndex) {
   return `shard-${String(shardIndex).padStart(2, "0")}.eslintcache`;
 }
 
+export function resolveShardCacheDir(cwd, cacheLocation) {
+  return cacheLocation
+    ? path.resolve(cwd, cacheLocation)
+    : path.resolve(cwd, DEFAULT_SHARD_CACHE_DIR_NAME);
+}
+
 /**
- * Ensures the shard cache location exists as a directory (migrating any legacy
- * single-file ESLint cache cleanly) and prunes stale shard cache files beyond
- * the current shard count.
+ * Checks whether an existing file is a valid legacy ESLint / file-entry-cache
+ * file (or empty file) before migrating it to a shard cache directory.
+ * Refuses arbitrary unrelated files to fail closed against data loss.
+ */
+export function isLegacyEslintCacheFile(filePath) {
+  const content = fs.readFileSync(filePath, "utf8").trim();
+  if (content.length === 0) return true;
+
+  let parsed;
+  try {
+    parsed = JSON.parse(content);
+  } catch {
+    return false;
+  }
+
+  // ESLint flat-cache/flatted JSON array: [{ "<path>": "<index>", ... }, ...]
+  if (Array.isArray(parsed) && parsed.length >= 1) {
+    const root = parsed[0];
+    if (!root || typeof root !== "object" || Array.isArray(root)) {
+      return false;
+    }
+    const entries = Object.entries(root);
+    return entries.every(
+      ([key, value]) => typeof key === "string" && typeof value === "string",
+    );
+  }
+
+  // Older plain-object file-entry-cache format
+  if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+    const entries = Object.entries(parsed);
+    return (
+      entries.length > 0 &&
+      entries.every(
+        ([key, value]) =>
+          typeof key === "string" &&
+          value !== null &&
+          typeof value === "object" &&
+          !Array.isArray(value) &&
+          ("hash" in value || "mtime" in value || "meta" in value),
+      )
+    );
+  }
+
+  return false;
+}
+
+/**
+ * Ensures the shard cache location exists as a directory (safely migrating
+ * only verified legacy ESLint cache files) and prunes stale `shard-*.eslintcache`
+ * files ONLY when the directory carries our ownership marker file.
  */
 export function prepareShardCacheDir(cwd, cacheLocation, shardCount) {
-  const resolvedDir = cacheLocation
-    ? path.resolve(cwd, cacheLocation)
-    : path.resolve(cwd, ".eslintcache-shards");
+  const resolvedDir = resolveShardCacheDir(cwd, cacheLocation);
 
   let stat;
   try {
@@ -412,22 +644,56 @@ export function prepareShardCacheDir(cwd, cacheLocation, shardCount) {
     if (error && error.code !== "ENOENT") throw error;
   }
 
-  if (stat && !stat.isDirectory()) {
-    fs.rmSync(resolvedDir, { force: true });
+  let createdOrMigrated = false;
+  if (stat) {
+    if (stat.isSymbolicLink() || (!stat.isFile() && !stat.isDirectory())) {
+      throw new Error(
+        `Refusing to use non-directory cache path "${resolvedDir}" as a shard cache directory.`,
+      );
+    }
+    if (stat.isFile()) {
+      if (!isLegacyEslintCacheFile(resolvedDir)) {
+        throw new Error(
+          `Refusing to replace non-ESLint file "${resolvedDir}" with a shard cache directory.`,
+        );
+      }
+      fs.rmSync(resolvedDir, { force: true });
+      fs.mkdirSync(resolvedDir, { recursive: true });
+      createdOrMigrated = true;
+    }
+  } else {
+    fs.mkdirSync(resolvedDir, { recursive: true });
+    createdOrMigrated = true;
   }
-  fs.mkdirSync(resolvedDir, { recursive: true });
 
-  const expected = new Set();
-  for (let i = 0; i < shardCount; i += 1) {
-    expected.add(shardCacheFileName(i));
+  const markerPath = path.join(resolvedDir, SHARD_CACHE_MARKER);
+  let hasMarker = fs.existsSync(markerPath);
+
+  if (
+    !hasMarker &&
+    (createdOrMigrated || fs.readdirSync(resolvedDir).length === 0)
+  ) {
+    fs.writeFileSync(
+      markerPath,
+      `${JSON.stringify({ version: 1, managedBy: "scripts/lint-web.mjs" })}\n`,
+      "utf8",
+    );
+    hasMarker = true;
   }
-  for (const entry of fs.readdirSync(resolvedDir, { withFileTypes: true })) {
-    if (
-      entry.isFile() &&
-      SHARD_CACHE_FILE_PATTERN.test(entry.name) &&
-      !expected.has(entry.name)
-    ) {
-      fs.rmSync(path.join(resolvedDir, entry.name), { force: true });
+
+  if (hasMarker) {
+    const expected = new Set();
+    for (let i = 0; i < shardCount; i += 1) {
+      expected.add(shardCacheFileName(i));
+    }
+    for (const entry of fs.readdirSync(resolvedDir, { withFileTypes: true })) {
+      if (
+        entry.isFile() &&
+        SHARD_CACHE_FILE_PATTERN.test(entry.name) &&
+        !expected.has(entry.name)
+      ) {
+        fs.rmSync(path.join(resolvedDir, entry.name), { force: true });
+      }
     }
   }
 
@@ -450,9 +716,9 @@ function signalExitCode(signal) {
   return typeof num === "number" ? 128 + num : 1;
 }
 
-function runDirectEslint(eslintBin, cwd, argv, env) {
+function runDirectEslint({ execPath, eslintBin, cwd, argv, env, spawnFn }) {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [eslintBin, ...argv], {
+    const child = spawnFn(execPath, [eslintBin, ...argv], {
       cwd,
       env,
       stdio: "inherit",
@@ -481,44 +747,98 @@ function runDirectEslint(eslintBin, cwd, argv, env) {
   });
 }
 
+async function terminateAndAwaitChildren(activeChildren, signal = "SIGTERM") {
+  const entries = [...activeChildren.entries()];
+  if (entries.length === 0) return;
+
+  for (const [child] of entries) {
+    try {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill(signal);
+      }
+    } catch {
+      // Child already exited.
+    }
+  }
+
+  const allSettled = Promise.allSettled(entries.map(([, settled]) => settled));
+  let killTimer;
+  const timedOut = await Promise.race([
+    allSettled.then(() => false),
+    new Promise((resolve) => {
+      killTimer = setTimeout(() => resolve(true), CHILD_KILL_GRACE_MS);
+      killTimer.unref();
+    }),
+  ]);
+  clearTimeout(killTimer);
+
+  if (timedOut) {
+    for (const [child] of entries) {
+      try {
+        if (child.exitCode === null && child.signalCode === null) {
+          child.kill("SIGKILL");
+        }
+      } catch {
+        // Child already exited.
+      }
+    }
+    await allSettled;
+  }
+}
+
 function runShardProcess({
+  execPath,
   eslintBin,
   cwd,
   args,
   env,
   inheritStdio,
   activeChildren,
+  spawnFn,
 }) {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [eslintBin, ...args], {
+    const child = spawnFn(execPath, [eslintBin, ...args], {
       cwd,
       env,
       stdio: inheritStdio ? "inherit" : ["ignore", "pipe", "pipe"],
     });
-    activeChildren.add(child);
 
-    let stdout = "";
-    let stderr = "";
+    let resolveSettled;
+    const settled = new Promise((res) => {
+      resolveSettled = res;
+    });
+    activeChildren.set(child, settled);
+
+    const stdoutChunks = [];
+    const stderrChunks = [];
     if (!inheritStdio) {
       child.stdout.on("data", (chunk) => {
-        stdout += chunk;
+        stdoutChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
       });
       child.stderr.on("data", (chunk) => {
-        stderr += chunk;
+        stderrChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
       });
     }
 
-    child.on("error", (error) => {
+    let finished = false;
+    const finish = () => {
+      if (finished) return;
+      finished = true;
       activeChildren.delete(child);
+      resolveSettled();
+    };
+
+    child.on("error", (error) => {
+      finish();
       reject(error);
     });
     child.on("close", (code, signal) => {
-      activeChildren.delete(child);
+      finish();
       resolve({
         code: signal ? signalExitCode(signal) : (code ?? 1),
         signal,
-        stdout,
-        stderr,
+        stdout: Buffer.concat(stdoutChunks),
+        stderr: Buffer.concat(stderrChunks),
       });
     });
   });
@@ -529,22 +849,46 @@ export async function runWebLint({
   cwd = process.cwd(),
   env = process.env,
   totalMemBytes = os.totalmem(),
+  execPath = process.execPath,
   eslintBin = resolveEslintBin(),
   targets = DEFAULT_TARGETS,
   maxShardFiles = DEFAULT_MAX_SHARD_FILES,
-  maxArgvChars = DEFAULT_MAX_ARGV_CHARS,
+  maxCommandLineChars = DEFAULT_MAX_COMMAND_LINE_CHARS,
   stdout = process.stdout,
   stderr = process.stderr,
+  spawnFn = spawn,
 } = {}) {
   const parsed = parseLintArgs(argv);
   if (parsed.delegateDirect) {
     const directArgs = parsed.appendDefaultTargets
       ? [...argv, ...targets]
       : argv;
-    return runDirectEslint(eslintBin, cwd, directArgs, env);
+    return runDirectEslint({
+      execPath,
+      eslintBin,
+      cwd,
+      argv: directArgs,
+      env,
+      spawnFn,
+    });
   }
 
-  const shards = planShards(cwd, { targets, maxShardFiles, maxArgvChars });
+  const plannedCacheDir = parsed.cacheEnabled
+    ? resolveShardCacheDir(cwd, parsed.cacheLocation)
+    : undefined;
+  const baseCommandLineChars = estimateBaseCommandLineChars({
+    execPath,
+    eslintBin,
+    forwardedFlags: parsed.forwardedFlags,
+    cacheDir: plannedCacheDir,
+  });
+
+  const shards = planShards(cwd, {
+    targets,
+    maxShardFiles,
+    maxCommandLineChars,
+    baseCommandLineChars,
+  });
   if (shards.length === 0) return 0;
 
   const requestedConcurrency = resolveConcurrency(env, totalMemBytes);
@@ -553,12 +897,19 @@ export async function runWebLint({
     ? prepareShardCacheDir(cwd, parsed.cacheLocation, shards.length)
     : undefined;
 
-  const activeChildren = new Set();
+  const activeChildren = new Map();
   let interruptedSignal;
+  let fatalError;
   const handleSignal = (signal) => {
     interruptedSignal = signal;
-    for (const child of activeChildren) {
-      if (!child.killed) child.kill(signal);
+    for (const [child] of activeChildren) {
+      try {
+        if (child.exitCode === null && child.signalCode === null) {
+          child.kill(signal);
+        }
+      } catch {
+        // Child already exited.
+      }
     }
   };
   process.on("SIGINT", handleSignal);
@@ -570,7 +921,7 @@ export async function runWebLint({
   let nextIndex = 0;
 
   async function worker() {
-    while (!interruptedSignal) {
+    while (!interruptedSignal && !fatalError) {
       const shardIndex = nextIndex;
       nextIndex += 1;
       if (shardIndex >= shards.length) break;
@@ -584,19 +935,34 @@ export async function runWebLint({
       }
       shardArgs.push(...shards[shardIndex].paths);
 
-      results[shardIndex] = await runShardProcess({
-        eslintBin,
-        cwd,
-        args: shardArgs,
-        env,
-        inheritStdio,
-        activeChildren,
-      });
+      try {
+        results[shardIndex] = await runShardProcess({
+          execPath,
+          eslintBin,
+          cwd,
+          args: shardArgs,
+          env,
+          inheritStdio,
+          activeChildren,
+          spawnFn,
+        });
+      } catch (error) {
+        if (!fatalError) fatalError = error;
+        await terminateAndAwaitChildren(activeChildren, "SIGTERM");
+        return;
+      }
     }
   }
 
   try {
     await Promise.all(Array.from({ length: concurrency }, () => worker()));
+    if (fatalError) {
+      await terminateAndAwaitChildren(activeChildren, "SIGTERM");
+      throw fatalError;
+    }
+    if (interruptedSignal) {
+      await terminateAndAwaitChildren(activeChildren, interruptedSignal);
+    }
   } finally {
     process.off("SIGINT", handleSignal);
     process.off("SIGTERM", handleSignal);
@@ -605,8 +971,8 @@ export async function runWebLint({
   if (!inheritStdio) {
     for (const result of results) {
       if (!result) continue;
-      if (result.stdout) stdout.write(result.stdout);
-      if (result.stderr) stderr.write(result.stderr);
+      if (result.stdout.length > 0) stdout.write(result.stdout);
+      if (result.stderr.length > 0) stderr.write(result.stderr);
     }
   }
 
@@ -629,12 +995,12 @@ const isMain =
 if (isMain) {
   runWebLint()
     .then((exitCode) => {
-      process.exit(exitCode);
+      process.exitCode = exitCode;
     })
     .catch((error) => {
       process.stderr.write(
         `${error instanceof Error ? error.message : String(error)}\n`,
       );
-      process.exit(1);
+      process.exitCode = 1;
     });
 }
