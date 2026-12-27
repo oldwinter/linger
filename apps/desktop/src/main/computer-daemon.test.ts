@@ -5366,4 +5366,415 @@ describe("ComputerDaemonModule detached Unix socket lifecycle", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("requires confirmed onProcessExit before stopStandaloneGateway resolves and fails closed when bridge drops while OS child stays alive (R2 P1-1)", async () => {
+    const dir = mkdtempSync(
+      path.join(os.tmpdir(), "linger-standalone-process-exit-"),
+    );
+    try {
+      const computerDir = path.join(dir, "computer");
+      const config = new ConfigStore(path.join(dir, "config.json"), {
+        appMode: "gateway",
+        standaloneGatewaySetup: true,
+      });
+      const credentials = new CredentialStore(path.join(dir, "cred.json"));
+
+      // Part A: Child exposing both onExit (bridge teardown) and onProcessExit (OS exit).
+      const bridgeExits: Array<(code: number | null, reason?: string) => void> =
+        [];
+      const osExits: Array<(code: number | null) => void> = [];
+      const lines: Array<(line: string) => void> = [];
+      let osExited = false;
+      let stoppedCount = 0;
+      let killedCount = 0;
+      const emitBridgeLoss = (reason: string): void => {
+        for (const listener of bridgeExits.splice(0)) listener(null, reason);
+      };
+      const emitOsExit = (code: number | null): void => {
+        if (osExited) return;
+        osExited = true;
+        for (const listener of osExits.splice(0)) listener(code);
+        for (const listener of bridgeExits.splice(0)) listener(code);
+      };
+
+      const daemon = new ComputerDaemonModule({
+        directory: computerDir,
+        credentials,
+        env: {},
+        stopGraceMs: 25,
+        killFallbackMs: 25,
+        spawn: () => ({
+          mode: "socket",
+          pid: 987_654,
+          onExit: (listener) => {
+            if (osExited) listener(0);
+            else bridgeExits.push(listener);
+          },
+          onProcessExit: (listener) => {
+            if (osExited) listener(0);
+            else osExits.push(listener);
+          },
+          onLine: (listener) => {
+            lines.push(listener);
+          },
+          write: () => {},
+          stop: () => {
+            stoppedCount += 1;
+            // Simulate bridge disconnecting while the OS process is still alive.
+            emitBridgeLoss("desktop bridge socket closed");
+          },
+          kill: () => {
+            killedCount += 1;
+            // Deliberately keep OS process alive until the test explicitly exits it.
+          },
+        }),
+      });
+
+      const bus = new EventBus();
+      const ctx: ModuleContext = {
+        config,
+        bus,
+        log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+        get: () => {
+          throw new Error("not used");
+        },
+      };
+
+      await daemon.start(ctx);
+      await vi.waitFor(() => expect(lines.length).toBeGreaterThan(0));
+      for (const listener of lines) {
+        listener(
+          JSON.stringify({
+            type: "status",
+            gateway_state: "gateway_only",
+            active_operations: 0,
+          }),
+        );
+      }
+      await vi.waitFor(() => expect(daemon.state()).toBe("ready"));
+
+      // Bridge drops while the real OS process is still alive (before upgrade even begins).
+      emitBridgeLoss("desktop bridge socket connect timeout");
+      expect(daemon.isBridgeConnected()).toBe(false);
+
+      // Enrollment populates computerId; stopStandaloneGateway MUST STILL find the
+      // live OS child, refuse to treat bridge loss as OS exit, and reject on timeout.
+      config.update({ computerId: "cmp_r2_p1_1", tenantId: "tenant_1" });
+      await expect(
+        daemon.stopStandaloneGateway("standalone_upgrade_complete"),
+      ).rejects.toThrow(/timed out/i);
+      expect(stoppedCount).toBe(1);
+      expect(killedCount).toBe(1);
+
+      // Once OS exit actually fires while stopStandaloneGateway is waiting, it resolves cleanly.
+      let secondResolved = false;
+      const secondStop = daemon
+        .stopStandaloneGateway("standalone_upgrade_complete")
+        .then(() => {
+          secondResolved = true;
+        });
+      await new Promise((r) => setTimeout(r, 10));
+      expect(secondResolved).toBe(false);
+      emitOsExit(0);
+      await secondStop;
+      expect(secondResolved).toBe(true);
+      await daemon.stop("quit");
+
+      // Part B: Real slow OS child spawned via spawnDaemon detached-socket mode (POSIX).
+      if (process.platform !== "win32") {
+        const realDir = mkdtempSync(
+          path.join(os.tmpdir(), "linger-real-slow-standalone-"),
+        );
+        let spawnedPid: number | undefined;
+        try {
+          const scriptPath = path.join(realDir, "slow-standalone.sh");
+          writeFileSync(scriptPath, "#!/bin/sh\ntrap '' TERM\nsleep 15\n");
+          chmodSync(scriptPath, 0o755);
+          const logFile = path.join(realDir, "daemon.log");
+          const realConfig = new ConfigStore(
+            path.join(realDir, "config.json"),
+            {
+              appMode: "gateway",
+              standaloneGatewaySetup: true,
+            },
+          );
+          const realCreds = new CredentialStore(
+            path.join(realDir, "cred.json"),
+          );
+          const realSocket = path.join(realDir, "bridge.sock");
+          const realSpawn = spawnDaemon(scriptPath, logFile, {
+            connectTimeoutMs: 60,
+          });
+          const realDaemon = new ComputerDaemonModule({
+            directory: path.join(realDir, "computer"),
+            credentials: realCreds,
+            env: {},
+            detachedSocket: true,
+            desktopSocketPath: realSocket,
+            attachSocket: async () => undefined,
+            stopGraceMs: 40,
+            killFallbackMs: 2_000,
+            spawn: (configFile, env, launchOptions) => {
+              const child = realSpawn(configFile, env, launchOptions);
+              spawnedPid = child.pid;
+              return child;
+            },
+          });
+          const realCtx: ModuleContext = {
+            config: realConfig,
+            bus: new EventBus(),
+            log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+            get: () => {
+              throw new Error("not used");
+            },
+          };
+
+          await realDaemon.start(realCtx);
+          await vi.waitFor(() => expect(spawnedPid).toBeGreaterThan(1));
+          // Wait for connectTimeoutMs so bridge onExit fires while the OS child is STILL alive.
+          await vi.waitFor(
+            () => expect(realDaemon.isBridgeConnected()).toBe(false),
+            { timeout: 2_000 },
+          );
+          expect(() => process.kill(spawnedPid!, 0)).not.toThrow();
+
+          realConfig.update({
+            computerId: "cmp_real_slow",
+            tenantId: "tenant_1",
+          });
+          await realDaemon.stopStandaloneGateway("standalone_upgrade_complete");
+          // Confirm the real OS process has actually exited before stopStandaloneGateway resolved.
+          expect(() => process.kill(spawnedPid!, 0)).toThrow();
+          await realDaemon.stop("quit");
+        } finally {
+          if (spawnedPid && spawnedPid > 1) {
+            try {
+              process.kill(-spawnedPid, "SIGKILL");
+            } catch {
+              try {
+                process.kill(spawnedPid, "SIGKILL");
+              } catch {
+                // Already exited.
+              }
+            }
+          }
+          rmSync(realDir, { recursive: true, force: true });
+        }
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("joins pending standalone attachments in stopStandaloneGateway and tears them down before resolving (R2 P1-2)", async () => {
+    const dir = mkdtempSync(
+      path.join(os.tmpdir(), "linger-standalone-pending-attach-"),
+    );
+    try {
+      // Phase 1: stopStandaloneGateway called while attachSocket() itself is still pending.
+      const socketPath1 = path.join(dir, "bridge-1.sock");
+      const config1 = new ConfigStore(path.join(dir, "config-1.json"), {
+        appMode: "gateway",
+        standaloneGatewaySetup: true,
+      });
+      const creds1 = new CredentialStore(path.join(dir, "cred-1.json"));
+      let resolveAttach1!: (child: DaemonChild | undefined) => void;
+      const attachPromise1 = new Promise<DaemonChild | undefined>((resolve) => {
+        resolveAttach1 = resolve;
+      });
+      const spawn1 = vi.fn(() => {
+        throw new Error("spawn should not be called for cancelled attach");
+      });
+      const daemon1 = new ComputerDaemonModule({
+        directory: path.join(dir, "computer-1"),
+        credentials: creds1,
+        env: {},
+        detachedSocket: true,
+        desktopSocketPath: socketPath1,
+        stopGraceMs: 5_000,
+        killFallbackMs: 5_000,
+        attachSocket: () => attachPromise1,
+        spawn: spawn1,
+      });
+      const ctx1: ModuleContext = {
+        config: config1,
+        bus: new EventBus(),
+        log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+        get: () => {
+          throw new Error("not used");
+        },
+      };
+
+      await daemon1.start(ctx1);
+      config1.update({ computerId: "cmp_pending_1", tenantId: "tenant_1" });
+
+      let stop1Resolved = false;
+      const stop1Promise = daemon1
+        .stopStandaloneGateway("standalone_upgrade_complete")
+        .then(() => {
+          stop1Resolved = true;
+        });
+
+      await new Promise((r) => setTimeout(r, 15));
+      expect(stop1Resolved).toBe(false);
+
+      // Now attachSocket resolves with a live standalone daemon child whose exit is held.
+      const attached1 = new FakeChild(
+        "standalone-config.json",
+        {},
+        {
+          desktopSocket: socketPath1,
+          standaloneGateway: true,
+        },
+      );
+      attached1.stop = () => {
+        attached1.stopped = true;
+      };
+      attached1.kill = () => {
+        attached1.killed = true;
+      };
+      resolveAttach1(attached1);
+
+      await vi.waitFor(() => expect(attached1.lines.length).toBeGreaterThan(0));
+      attached1.status("gateway_only", 0, undefined, {
+        computer_id: STANDALONE_GATEWAY_RUNNER_ID,
+        bridge_protocol_version: 1,
+      });
+
+      await vi.waitFor(() => expect(attached1.stopped).toBe(true));
+      expect(stop1Resolved).toBe(false);
+      expect(attached1.written).toContainEqual({
+        type: "shutdown",
+        reason: "standalone_upgrade_complete",
+      });
+
+      attached1.exit(0);
+      await stop1Promise;
+      expect(stop1Resolved).toBe(true);
+      expect(attached1.detached).toBe(false);
+      expect(spawn1).not.toHaveBeenCalled();
+      await daemon1.stop("quit");
+
+      // Phase 2: stopStandaloneGateway called while firstStatusPromise is pending,
+      // and the attached standalone daemon refuses to exit -> MUST reject (fail closed).
+      const socketPath2 = path.join(dir, "bridge-2.sock");
+      const config2 = new ConfigStore(path.join(dir, "config-2.json"), {
+        appMode: "gateway",
+        standaloneGatewaySetup: true,
+      });
+      const creds2 = new CredentialStore(path.join(dir, "cred-2.json"));
+      const attached2 = new FakeChild(
+        "standalone-config.json",
+        {},
+        {
+          desktopSocket: socketPath2,
+          standaloneGateway: true,
+        },
+      );
+      attached2.stop = () => {
+        attached2.stopped = true;
+      };
+      attached2.kill = () => {
+        attached2.killed = true;
+      };
+      const daemon2 = new ComputerDaemonModule({
+        directory: path.join(dir, "computer-2"),
+        credentials: creds2,
+        env: {},
+        detachedSocket: true,
+        desktopSocketPath: socketPath2,
+        stopGraceMs: 20,
+        killFallbackMs: 20,
+        attachSocket: async () => attached2,
+        spawn: () => {
+          throw new Error("spawn should not be called");
+        },
+      });
+      const ctx2: ModuleContext = {
+        config: config2,
+        bus: new EventBus(),
+        log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+        get: () => {
+          throw new Error("not used");
+        },
+      };
+
+      await daemon2.start(ctx2);
+      await vi.waitFor(() => expect(attached2.lines.length).toBeGreaterThan(0));
+      config2.update({ computerId: "cmp_pending_2", tenantId: "tenant_1" });
+
+      const stop2Promise = daemon2.stopStandaloneGateway(
+        "standalone_upgrade_complete",
+      );
+      attached2.status("gateway_only", 0, undefined, {
+        computer_id: STANDALONE_GATEWAY_RUNNER_ID,
+        bridge_protocol_version: 1,
+      });
+
+      await expect(stop2Promise).rejects.toThrow(/timed out/i);
+      expect(attached2.stopped).toBe(true);
+      expect(attached2.killed).toBe(true);
+
+      // Once it exits, retry resolves cleanly.
+      attached2.exit(0);
+      await expect(
+        daemon2.stopStandaloneGateway("standalone_upgrade_complete"),
+      ).resolves.toBeUndefined();
+      await daemon2.stop("quit");
+
+      // Phase 3: Pending attach resolves to a MANAGED daemon (different computer_id) ->
+      // detaches cleanly without stopping or killing it.
+      const socketPath3 = path.join(dir, "bridge-3.sock");
+      const config3 = new ConfigStore(path.join(dir, "config-3.json"), {
+        appMode: "gateway",
+        standaloneGatewaySetup: true,
+      });
+      const creds3 = new CredentialStore(path.join(dir, "cred-3.json"));
+      const managedAttached = new FakeSocketChild(
+        "config.json",
+        {},
+        {
+          desktopSocket: socketPath3,
+        },
+      );
+      const daemon3 = new ComputerDaemonModule({
+        directory: path.join(dir, "computer-3"),
+        credentials: creds3,
+        env: {},
+        detachedSocket: true,
+        desktopSocketPath: socketPath3,
+        attachSocket: async () => managedAttached,
+        spawn: () => {
+          throw new Error("spawn should not be called");
+        },
+      });
+      const ctx3: ModuleContext = {
+        config: config3,
+        bus: new EventBus(),
+        log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+        get: () => {
+          throw new Error("not used");
+        },
+      };
+
+      await daemon3.start(ctx3);
+      await vi.waitFor(() =>
+        expect(managedAttached.lines.length).toBeGreaterThan(0),
+      );
+      const stop3Promise = daemon3.stopStandaloneGateway(
+        "standalone_upgrade_complete",
+      );
+      managedAttached.status("connected", 0, undefined, {
+        computer_id: "cmp_managed_keep",
+        bridge_protocol_version: 1,
+      });
+      await stop3Promise;
+      expect(managedAttached.detached).toBe(true);
+      expect(managedAttached.stopped).toBe(false);
+      expect(managedAttached.killed).toBe(false);
+      await daemon3.stop("quit");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

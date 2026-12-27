@@ -31,7 +31,120 @@ const DEFAULT_PER_SERVICE_SAVED_BYTES = Math.round(
 const SPA_RENDERER_SAVED_BYTES = 180 * 1024 * 1024;
 const BASELINE_PROBE_TIMEOUT_MS = 1_500;
 
-const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
+function isIpv4Loopback(addr: string): boolean {
+  const parts = addr.split(".");
+  if (parts.length !== 4) return false;
+  for (let i = 0; i < 4; i++) {
+    const part = parts[i]!;
+    if (!/^\d{1,3}$/.test(part)) return false;
+    const value = Number(part);
+    if (value < 0 || value > 255) return false;
+    if (i === 0 && value !== 127) return false;
+  }
+  return true;
+}
+
+function parseIpv6Hextets(addr: string): number[] | undefined {
+  if (!addr.includes(":")) return undefined;
+  const zoneIdx = addr.indexOf("%");
+  const clean = zoneIdx === -1 ? addr : addr.slice(0, zoneIdx);
+  if (!clean) return undefined;
+
+  const doubleColonParts = clean.split("::");
+  if (doubleColonParts.length > 2) return undefined;
+
+  const expandGroup = (
+    group: string,
+    allowIpv4Tail: boolean,
+  ): number[] | undefined => {
+    if (group === "") return [];
+    const tokens = group.split(":");
+    const out: number[] = [];
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i]!;
+      if (allowIpv4Tail && i === tokens.length - 1 && tok.includes(".")) {
+        const octets = tok.split(".");
+        if (octets.length !== 4) return undefined;
+        const nums: number[] = [];
+        for (const oct of octets) {
+          if (!/^\d{1,3}$/.test(oct)) return undefined;
+          const n = Number(oct);
+          if (n < 0 || n > 255) return undefined;
+          nums.push(n);
+        }
+        out.push((nums[0]! << 8) | nums[1]!, (nums[2]! << 8) | nums[3]!);
+        continue;
+      }
+      if (!/^[0-9a-f]{1,4}$/.test(tok)) return undefined;
+      out.push(Number.parseInt(tok, 16));
+    }
+    return out;
+  };
+
+  if (doubleColonParts.length === 1) {
+    const all = expandGroup(doubleColonParts[0]!, true);
+    return all && all.length === 8 ? all : undefined;
+  }
+  const left = expandGroup(doubleColonParts[0]!, false);
+  const right = expandGroup(doubleColonParts[1]!, true);
+  if (!left || !right) return undefined;
+  const missing = 8 - (left.length + right.length);
+  if (missing < 1) return undefined;
+  return [...left, ...new Array<number>(missing).fill(0), ...right];
+}
+
+/**
+ * Returns true for every loopback hostname or IP alias: `localhost`,
+ * `localhost.`, `*.localhost` (with optional single trailing dot), IPv4
+ * `127.0.0.0/8`, IPv6 `::1` (canonical or expanded), and IPv4-mapped IPv6
+ * `::ffff:127.0.0.0/104` (both dotted-quad and hex-normalized forms).
+ */
+export function isLoopbackHostname(rawHostname: string): boolean {
+  let host = rawHostname.trim().toLowerCase();
+  if (!host) return false;
+  const bracketed = host.startsWith("[") && host.endsWith("]");
+  if (bracketed) {
+    host = host.slice(1, -1);
+  }
+  if (!bracketed && host.endsWith(".")) {
+    host = host.slice(0, -1);
+  }
+  if (!host) return false;
+
+  if (host === "localhost") return true;
+  if (
+    host.endsWith(".localhost") &&
+    host.length > ".localhost".length &&
+    !host.startsWith(".") &&
+    !host.includes("..")
+  ) {
+    return true;
+  }
+  if (isIpv4Loopback(host)) return true;
+
+  const hextets = parseIpv6Hextets(host);
+  if (!hextets) return false;
+  const isIpv6Loopback =
+    hextets[0] === 0 &&
+    hextets[1] === 0 &&
+    hextets[2] === 0 &&
+    hextets[3] === 0 &&
+    hextets[4] === 0 &&
+    hextets[5] === 0 &&
+    hextets[6] === 0 &&
+    hextets[7] === 1;
+  if (isIpv6Loopback) return true;
+
+  const isIpv4MappedLoopback =
+    hextets[0] === 0 &&
+    hextets[1] === 0 &&
+    hextets[2] === 0 &&
+    hextets[3] === 0 &&
+    hextets[4] === 0 &&
+    hextets[5] === 0xffff &&
+    hextets[6]! >> 8 === 127;
+  return isIpv4MappedLoopback;
+}
 
 function hasEnrolledComputerId(
   config: Pick<DesktopConfig, "computerId">,
@@ -54,8 +167,8 @@ function isExplicitRemoteServerConfig(
   if (config.localServer === true) return false;
   if (!config.serverUrl) return false;
   try {
-    const hostname = new URL(config.serverUrl).hostname.toLowerCase();
-    return !LOOPBACK_HOSTS.has(hostname);
+    const hostname = new URL(config.serverUrl).hostname;
+    return !isLoopbackHostname(hostname);
   } catch {
     return false;
   }
@@ -98,6 +211,9 @@ export interface GatewayModeTargets {
     getDaemonMode?(): Promise<"full" | "gateway_only" | undefined>;
     ensureStandaloneGatewayStarted?(timeoutMs?: number): Promise<boolean>;
     stopStandaloneGateway?(reason?: string): Promise<void>;
+    waitForManagedDaemonForUpgrade?(
+      timeoutMs?: number,
+    ): Promise<"ready" | "not_ready" | "not_configured">;
   };
   readonly localServer?: {
     suspendRecovery(reason?: string): Promise<() => void>;
@@ -217,8 +333,10 @@ export class GatewayModeController implements Module {
     const savedAppMode = currentConfig.appMode ?? "full";
     if (
       savedAppMode === "gateway" &&
-      isStandaloneGatewayInstall(currentConfig)
+      (isStandaloneGatewayInstall(currentConfig) ||
+        currentConfig.standaloneGatewaySetup === true)
     ) {
+      const pureStandaloneInstall = isStandaloneGatewayInstall(currentConfig);
       const targets = this.#resolveTargets();
       const coldBootErrors: string[] = [];
       targets.windows?.showGatewayConsole({ respectBackground: true });
@@ -231,12 +349,18 @@ export class GatewayModeController implements Module {
           error: msg,
         });
       }
-      if (targets.localServer?.prepareStandaloneLocalModelsRuntime) {
+      if (
+        pureStandaloneInstall &&
+        targets.localServer?.prepareStandaloneLocalModelsRuntime
+      ) {
         await targets.localServer
           .prepareStandaloneLocalModelsRuntime()
           .catch(() => undefined);
       }
-      if (targets.daemon?.ensureStandaloneGatewayStarted) {
+      if (
+        pureStandaloneInstall &&
+        targets.daemon?.ensureStandaloneGatewayStarted
+      ) {
         try {
           const started = await targets.daemon.ensureStandaloneGatewayStarted();
           if (!started) {
@@ -717,7 +841,20 @@ export class GatewayModeController implements Module {
   }> {
     if (!targets.daemon) return { ok: true, actualMode: desired };
     const res = await targets.daemon.setDaemonMode(desired);
-    if (res.ok) return { ok: true, actualMode: desired };
+    if (res.ok) {
+      if (!res.mode || res.mode === desired) {
+        return { ok: true, actualMode: desired };
+      }
+      const reportedMode =
+        res.mode === "full" || res.mode === "gateway_only"
+          ? res.mode
+          : undefined;
+      return {
+        ok: false,
+        ...(reportedMode ? { actualMode: reportedMode } : {}),
+        error: `Local Computer Daemon remained in ${res.mode} mode instead of ${desired}.`,
+      };
+    }
     // Never mask a command that was never transmitted (no active daemon child
     // or failed bridge write) by reading back an external control socket.
     if (
@@ -1103,8 +1240,11 @@ export class GatewayModeController implements Module {
       };
     }
     const targets = this.#resolveTargets();
-    if (this.#state.installKind === "standalone") {
-      const currentConfig = ctx.config.get();
+    const currentConfig = ctx.config.get();
+    if (
+      this.#state.installKind === "standalone" ||
+      currentConfig.standaloneGatewaySetup === true
+    ) {
       if (
         isStandaloneGatewayInstall(currentConfig) ||
         !hasEnrolledComputerId(currentConfig)
@@ -1698,8 +1838,11 @@ export class GatewayModeController implements Module {
     }
     const targets = this.#resolveTargets();
     const currentConfig = ctx.config.get();
+    const isStandalonePending =
+      this.#state.installKind === "standalone" ||
+      currentConfig.standaloneGatewaySetup === true;
     if (!isStandaloneGatewayInstall(currentConfig)) {
-      if (this.#state.installKind === "standalone") {
+      if (isStandalonePending) {
         if (hasEnrolledComputerId(currentConfig)) {
           return this.#completeStandaloneUpgradeSerialized();
         }
@@ -1800,59 +1943,108 @@ export class GatewayModeController implements Module {
       concurrentIdentityMutation = true;
     });
 
+    let attemptedDaemonFull = false;
+    let daemonSwitchedToFull = false;
+    let daemonConfirmedGatewayOnly = false;
     let attemptedModulesRestore = false;
-    let exitedConsole = false;
+    let attemptedWindowExit = false;
     let configCommitted = false;
 
-    const rollbackPartialUpgrade = async (): Promise<string[]> => {
-      const compensationErrors: string[] = [];
-      if (configCommitted) {
-        try {
-          ctx.config.update({
-            standaloneGatewaySetup: prevConfig.standaloneGatewaySetup,
-            appMode: prevConfig.appMode,
-          });
-        } catch (rollbackErr) {
-          compensationErrors.push(
-            `Failed to revert standalone config flags: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
-          );
-        }
-      }
-      if (exitedConsole) {
-        try {
-          targets.windows?.showGatewayConsole();
-        } catch (rollbackErr) {
-          compensationErrors.push(
-            `Failed to restore Gateway Console window: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
-          );
-        }
-      }
-      if (attemptedModulesRestore && targets.coreModules) {
-        try {
-          await targets.coreModules.setGatewayModeSuspended(true);
-        } catch (rollbackErr) {
-          compensationErrors.push(
-            `Failed to re-suspend desktop core modules: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
-          );
-        }
-      }
-      return compensationErrors;
-    };
+    interface UpgradeRollbackSummary {
+      readonly compensationErrors: string[];
+      readonly modulesRollbackFailed: boolean;
+      readonly daemonRollbackFailed: boolean;
+    }
 
-    const verifyUnchangedAfterAwait = async (
-      stage: string,
-    ): Promise<DesktopGatewayModeResult | undefined> => {
-      if (this.#stopping || !this.#ctx) {
-        await rollbackPartialUpgrade();
+    const rollbackPartialUpgrade =
+      async (): Promise<UpgradeRollbackSummary> => {
+        const compensationErrors: string[] = [];
+        let modulesRollbackFailed = false;
+        let daemonRollbackFailed = false;
+        if (configCommitted) {
+          try {
+            ctx.config.update({
+              standaloneGatewaySetup: prevConfig.standaloneGatewaySetup,
+              appMode: prevConfig.appMode,
+            });
+          } catch (rollbackErr) {
+            compensationErrors.push(
+              `Failed to revert standalone config flags: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
+            );
+          }
+        }
+        if (attemptedWindowExit && targets.windows) {
+          try {
+            targets.windows.showGatewayConsole();
+          } catch (rollbackErr) {
+            compensationErrors.push(
+              `Failed to restore Gateway Console window: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
+            );
+          }
+        }
+        if (attemptedModulesRestore && targets.coreModules) {
+          try {
+            await targets.coreModules.setGatewayModeSuspended(true);
+          } catch (rollbackErr) {
+            modulesRollbackFailed = true;
+            compensationErrors.push(
+              `Failed to re-suspend desktop core modules: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
+            );
+          }
+        }
+        if (
+          attemptedDaemonFull &&
+          !daemonConfirmedGatewayOnly &&
+          targets.daemon
+        ) {
+          const preRollback = daemonSwitchedToFull
+            ? { mode: "full" as const }
+            : await this.#readActualDaemonMode(targets);
+          if (preRollback.mode !== "gateway_only") {
+            try {
+              const restoreRes = await this.#setDaemonModeWithReadback(
+                targets,
+                "gateway_only",
+              );
+              if (!restoreRes.ok) {
+                daemonRollbackFailed = true;
+                compensationErrors.push(
+                  restoreRes.error ??
+                    "Failed to restore Local Computer Daemon to gateway_only mode.",
+                );
+              }
+            } catch (rollbackErr) {
+              daemonRollbackFailed = true;
+              compensationErrors.push(
+                `Failed to restore Local Computer Daemon to gateway_only mode: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
+              );
+            }
+          }
+        }
         return {
-          ok: false,
-          code: "UNAVAILABLE",
-          message: "Gateway Mode controller is stopping.",
-          state: this.#state,
+          compensationErrors,
+          modulesRollbackFailed,
+          daemonRollbackFailed,
         };
+      };
+
+    type PreCommitViolation =
+      | { readonly kind: "stopping" }
+      | { readonly kind: "enrollment_cleared" }
+      | {
+          readonly kind: "state_mutated";
+          readonly enrollmentDrifted: boolean;
+          readonly modeDrifted: boolean;
+        };
+
+    const checkUnchangedSync = (): PreCommitViolation | undefined => {
+      if (this.#stopping || !this.#ctx) {
+        return { kind: "stopping" };
       }
       const cur = ctx.config.get();
-      const enrollmentCleared = !hasEnrolledComputerId(cur);
+      if (!hasEnrolledComputerId(cur)) {
+        return { kind: "enrollment_cleared" };
+      }
       const enrollmentDrifted =
         concurrentIdentityMutation ||
         cur.computerId?.trim() !== expectedComputerId ||
@@ -1865,35 +2057,75 @@ export class GatewayModeController implements Module {
         this.#state.appMode !== prevState.appMode ||
         cur.appMode !== expectedAppMode ||
         cur.standaloneGatewaySetup !== expectedStandaloneSetup;
+      if (enrollmentDrifted || modeDrifted) {
+        return { kind: "state_mutated", enrollmentDrifted, modeDrifted };
+      }
+      return undefined;
+    };
 
-      if (!enrollmentCleared && !enrollmentDrifted && !modeDrifted) {
-        return undefined;
+    const abortOnViolation = async (
+      stage: string,
+      violation: PreCommitViolation,
+    ): Promise<DesktopGatewayModeResult> => {
+      const rollback = await rollbackPartialUpgrade();
+      let code: "UNAVAILABLE" | "INVALID_REQUEST";
+      let baseMessage: string;
+      switch (violation.kind) {
+        case "stopping":
+          code = "UNAVAILABLE";
+          baseMessage = "Gateway Mode controller is stopping.";
+          break;
+        case "enrollment_cleared":
+          code = "INVALID_REQUEST";
+          baseMessage =
+            "Enrollment was cleared before standalone gateway upgrade completed.";
+          ctx.log.warn(
+            "gateway_mode.standalone_upgrade_aborted_enrollment_cleared",
+            { stage },
+          );
+          break;
+        case "state_mutated":
+          code = "INVALID_REQUEST";
+          baseMessage =
+            "Enrollment or gateway state changed before standalone gateway upgrade completed.";
+          ctx.log.warn(
+            "gateway_mode.standalone_upgrade_aborted_state_mutated",
+            {
+              stage,
+              enrollment_drifted: violation.enrollmentDrifted,
+              mode_drifted: violation.modeDrifted,
+            },
+          );
+          break;
       }
 
-      await rollbackPartialUpgrade();
-      if (enrollmentCleared) {
-        ctx.log.warn(
-          "gateway_mode.standalone_upgrade_aborted_enrollment_cleared",
-          { stage },
-        );
+      if (rollback.compensationErrors.length > 0) {
+        const finalMessage = `${baseMessage} (Rollback incomplete: ${rollback.compensationErrors.join("; ")})`;
+        ctx.log.error("gateway_mode.standalone_upgrade_rollback_incomplete", {
+          stage,
+          error: finalMessage,
+          compensation_errors: rollback.compensationErrors,
+        });
+        if (rollback.modulesRollbackFailed || rollback.daemonRollbackFailed) {
+          this.#degradedFullRecoveryPending = true;
+        }
+        this.#setState({
+          ...this.#state,
+          lastError: finalMessage,
+          updatedAt: this.#now(),
+        });
         return {
           ok: false,
-          code: "INVALID_REQUEST",
-          message:
-            "Enrollment was cleared before standalone gateway upgrade completed.",
+          code,
+          message: finalMessage,
           state: this.#state,
         };
       }
-      ctx.log.warn("gateway_mode.standalone_upgrade_aborted_state_mutated", {
-        stage,
-        enrollment_drifted: enrollmentDrifted,
-        mode_drifted: modeDrifted,
-      });
+
       return {
         ok: false,
-        code: "INVALID_REQUEST",
-        message:
-          "Enrollment or gateway state changed before standalone gateway upgrade completed.",
+        code,
+        message: baseMessage,
         state: this.#state,
       };
     };
@@ -1924,8 +2156,10 @@ export class GatewayModeController implements Module {
       // alongside full mode.
       await targets.daemon.stopStandaloneGateway("standalone_upgrade_complete");
 
-      const postStopAbort = await verifyUnchangedAfterAwait("post_stop");
-      if (postStopAbort) return postStopAbort;
+      const postStopViolation = checkUnchangedSync();
+      if (postStopViolation) {
+        return abortOnViolation("post_stop", postStopViolation);
+      }
 
       // When local server mode is expected (not an explicit remote server),
       // verify local backend services are ready before restoring modules.
@@ -1941,10 +2175,58 @@ export class GatewayModeController implements Module {
               "Local backend services are not ready for standalone gateway upgrade.",
             );
           }
-          const postLocalAbort =
-            await verifyUnchangedAfterAwait("post_local_server");
-          if (postLocalAbort) return postLocalAbort;
+          const postLocalViolation = checkUnchangedSync();
+          if (postLocalViolation) {
+            return abortOnViolation("post_local_server", postLocalViolation);
+          }
         }
+      }
+
+      // Ensure any replacement managed daemon (which starts with --gateway-only
+      // while appMode is still "gateway") explicitly transitions to and confirms
+      // "full" mode before committing appMode="full" + standaloneGatewaySetup=false.
+      const managedDaemonReadiness =
+        typeof targets.daemon.waitForManagedDaemonForUpgrade === "function"
+          ? await targets.daemon.waitForManagedDaemonForUpgrade()
+          : "ready";
+
+      const postDaemonWaitViolation = checkUnchangedSync();
+      if (postDaemonWaitViolation) {
+        return abortOnViolation("post_daemon_wait", postDaemonWaitViolation);
+      }
+
+      if (managedDaemonReadiness === "not_ready") {
+        throw new Error(
+          "Managed Local Computer Daemon did not become ready for full mode.",
+        );
+      }
+      if (managedDaemonReadiness === "ready") {
+        attemptedDaemonFull = true;
+        const modeRes = await this.#setDaemonModeWithReadback(targets, "full");
+        if (!modeRes.ok) {
+          if (modeRes.notSent || modeRes.rejected) {
+            attemptedDaemonFull = false;
+          } else {
+            daemonConfirmedGatewayOnly = modeRes.actualMode === "gateway_only";
+          }
+          throw new Error(
+            modeRes.error ??
+              "Failed to switch Local Computer Daemon to full mode.",
+          );
+        }
+        daemonSwitchedToFull = true;
+      } else {
+        const readback = await this.#readActualDaemonMode(targets);
+        if (readback.mode === "gateway_only") {
+          throw new Error(
+            "Local Computer Daemon is still running in gateway_only mode.",
+          );
+        }
+      }
+
+      const postDaemonModeViolation = checkUnchangedSync();
+      if (postDaemonModeViolation) {
+        return abortOnViolation("post_daemon_mode", postDaemonModeViolation);
       }
 
       if (targets.coreModules) {
@@ -1952,18 +2234,27 @@ export class GatewayModeController implements Module {
         await targets.coreModules.setGatewayModeSuspended(false);
       }
 
-      const postModulesAbort = await verifyUnchangedAfterAwait("post_modules");
-      if (postModulesAbort) return postModulesAbort;
+      const postModulesViolation = checkUnchangedSync();
+      if (postModulesViolation) {
+        return abortOnViolation("post_modules", postModulesViolation);
+      }
 
-      targets.windows?.exitGatewayConsole(
-        options?.preferredInterfaceMode
-          ? { preferredInterfaceMode: options.preferredInterfaceMode }
-          : undefined,
-      );
-      exitedConsole = true;
+      if (targets.windows) {
+        attemptedWindowExit = true;
+        targets.windows.exitGatewayConsole(
+          options?.preferredInterfaceMode
+            ? { preferredInterfaceMode: options.preferredInterfaceMode }
+            : undefined,
+        );
+      }
 
-      const preCommitAbort = await verifyUnchangedAfterAwait("pre_commit");
-      if (preCommitAbort) return preCommitAbort;
+      // Perform final identity/mode/epoch validation synchronously with ZERO
+      // await before ctx.config.update so late concurrent mutations cannot be
+      // overwritten across a microtask yield.
+      const preCommitViolation = checkUnchangedSync();
+      if (preCommitViolation) {
+        return abortOnViolation("pre_commit", preCommitViolation);
+      }
 
       const cur = ctx.config.get();
       if (cur.standaloneGatewaySetup || cur.appMode !== "full") {
@@ -1999,13 +2290,23 @@ export class GatewayModeController implements Module {
       ctx.log.error("gateway_mode.standalone_upgrade_complete_failed", {
         error: message,
       });
-      const compensationErrors = await rollbackPartialUpgrade();
+      const rollback = await rollbackPartialUpgrade();
       const finalMessage =
-        compensationErrors.length > 0
-          ? `${message} (Rollback incomplete: ${compensationErrors.join("; ")})`
+        rollback.compensationErrors.length > 0
+          ? `${message} (Rollback incomplete: ${rollback.compensationErrors.join("; ")})`
           : message;
+      if (rollback.compensationErrors.length > 0) {
+        ctx.log.error("gateway_mode.standalone_upgrade_rollback_incomplete", {
+          stage: "catch",
+          error: finalMessage,
+          compensation_errors: rollback.compensationErrors,
+        });
+        if (rollback.modulesRollbackFailed || rollback.daemonRollbackFailed) {
+          this.#degradedFullRecoveryPending = true;
+        }
+      }
       this.#setState({
-        ...prevState,
+        ...(this.#transitionEpoch === expectedEpoch ? prevState : this.#state),
         lastError: finalMessage,
         updatedAt: this.#now(),
       });
