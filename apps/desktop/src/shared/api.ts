@@ -1185,7 +1185,7 @@ export interface LingerDesktopApi {
   };
   // Native local plugin `.zip` importer: opens a file picker in the main
   // process, validates the manifest, and writes owner-only (`0600`) metadata
-  // under `~/.linger/plugins/<id>/manifest.json`.
+  // under `~/.lingerx/plugins/<id>/manifest.json`.
   readonly plugins?: {
     importZip(computerId: string): Promise<DesktopPluginImportResult>;
   };

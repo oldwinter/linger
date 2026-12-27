@@ -20,11 +20,25 @@ const (
 	byokCredentialsFileName = "byok.json"
 	selfHostedStateFileName = "self-hosted.json"
 
-	defaultByokContextWindow = uint64(131072)
-	maxByokContextWindow     = uint64(2147483647)
-	minByokConcurrency       = uint64(1)
-	maxByokConcurrency       = uint64(32)
+	defaultByokContextWindow     = uint64(131072)
+	maxByokContextWindow         = uint64(2147483647)
+	minByokConcurrency           = uint64(1)
+	maxByokConcurrency           = uint64(32)
+	maxRuntimeModelSelectorBytes = 120
+	hostedProviderHashHexLen     = 24
 )
+
+func validByokSelectorLength(modelID string) bool {
+	return modelID != "" && len(byokPiProviderID)+1+len(modelID) <= maxRuntimeModelSelectorBytes
+}
+
+func validHostedSelectorLength(modelID string) bool {
+	return modelID != "" && len(byokPiProviderID)+1+hostedProviderHashHexLen+1+len(modelID) <= maxRuntimeModelSelectorBytes
+}
+
+func validRemoteKitSelectorLength(modelID string) bool {
+	return modelID != "" && len(remoteKitPrefix)+hostedProviderHashHexLen+1+len(modelID) <= maxRuntimeModelSelectorBytes
+}
 
 // ByokCredentials holds validated BYOK endpoint settings persisted in
 // <state_dir>/byok.json with owner-only permissions.

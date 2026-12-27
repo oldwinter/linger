@@ -3512,7 +3512,7 @@ export interface components {
     /** @description Stable identifier of a curated or locally registered plugin. */
     PluginId: string;
     /**
-     * @description Where the Computer loaded this executable plugin definition from: builtin (curated in the Daemon) or local (an owner-only manifest in ~/.linger/plugins/). Executable commands never come from the network.
+     * @description Where the Computer loaded this executable plugin definition from: builtin (curated in the Daemon) or local (an owner-only manifest in ~/.lingerx/plugins/). Executable commands never come from the network.
      * @enum {string}
      */
     PluginSource: "builtin" | "local";

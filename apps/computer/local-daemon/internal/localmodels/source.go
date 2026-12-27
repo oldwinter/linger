@@ -484,8 +484,9 @@ type ModelSource struct {
 	settingsSyncMissed         atomic.Bool
 	airlockMu                  sync.RWMutex
 	airlock                    AirlockProvider
-	byokProxy                  *byokPathProxy
-	hasByokProxy               atomic.Bool
+	byokProxies                map[string]*byokPathProxy
+	hasDirectByokProxy         atomic.Bool
+	hasHostedByokProxy         atomic.Bool
 	// waiting, when set, runs once a Run has noted when it started waiting
 	// for mu, so a test can release the lock after every Run waits on it.
 	waiting func()
@@ -598,11 +599,11 @@ func (m *ModelSource) Close() {
 	m.mu.Lock()
 	m.closed = true
 	m.resetByokProbeStateLocked()
-	proxy := m.byokProxy
-	m.byokProxy = nil
-	m.hasByokProxy.Store(false)
+	proxies := m.detachAllByokProxiesLocked()
 	m.mu.Unlock()
-	proxy.Close()
+	for _, proxy := range proxies {
+		proxy.Close()
+	}
 }
 
 func (m *ModelSource) resetByokProbeStateLocked() {
@@ -797,6 +798,9 @@ func (m *ModelSource) Apply(ctx context.Context, apply ModelSourceApply) (wire.M
 			endpoint, err := m.hostedEndpoint(*input, true)
 			if err != nil {
 				return wire.ModelSourceStatus{}, err
+			}
+			if !validRemoteKitSelectorLength(endpoint.ModelID) {
+				return wire.ModelSourceStatus{}, invalidHostedEndpoint()
 			}
 			client, err := NewKitClient(endpoint.BaseURL, endpoint.APIKey)
 			if err != nil {
@@ -1013,12 +1017,74 @@ func (m *ModelSource) verifyLocalModelTarget(requestedID, returnedModel string) 
 	return "", otherClaimsReturned
 }
 
-func (m *ModelSource) stopByokProxyLocked() {
-	if m.byokProxy != nil {
-		m.byokProxy.Close()
-		m.byokProxy = nil
+func (m *ModelSource) hasByokProxyForFast(selfHosted bool) bool {
+	if selfHosted {
+		return m.hasHostedByokProxy.Load()
 	}
-	m.hasByokProxy.Store(false)
+	return m.hasDirectByokProxy.Load()
+}
+
+func (m *ModelSource) syncByokProxyFlagsLocked() {
+	direct, hosted := false, false
+	for id, proxy := range m.byokProxies {
+		if proxy == nil {
+			continue
+		}
+		if isHostedPiProvider(id) {
+			hosted = true
+		} else {
+			direct = true
+		}
+	}
+	m.hasDirectByokProxy.Store(direct)
+	m.hasHostedByokProxy.Store(hosted)
+}
+
+func (m *ModelSource) detachAllByokProxiesLocked() []*byokPathProxy {
+	if len(m.byokProxies) == 0 {
+		m.byokProxies = nil
+		m.syncByokProxyFlagsLocked()
+		return nil
+	}
+	proxies := make([]*byokPathProxy, 0, len(m.byokProxies))
+	for _, proxy := range m.byokProxies {
+		if proxy != nil {
+			proxies = append(proxies, proxy)
+		}
+	}
+	m.byokProxies = nil
+	m.syncByokProxyFlagsLocked()
+	return proxies
+}
+
+func (m *ModelSource) stopByokProxyLocked() {
+	for _, proxy := range m.detachAllByokProxiesLocked() {
+		proxy.Close()
+	}
+}
+
+func (m *ModelSource) stopByokProxyForLocked(providerID string) {
+	if proxy, ok := m.byokProxies[providerID]; ok {
+		delete(m.byokProxies, providerID)
+		m.syncByokProxyFlagsLocked()
+		proxy.Close()
+	}
+}
+
+func (m *ModelSource) stopHostedByokProxiesExceptLocked(keepProviderID string) {
+	var stale []*byokPathProxy
+	for id, proxy := range m.byokProxies {
+		if isHostedPiProvider(id) && id != keepProviderID {
+			delete(m.byokProxies, id)
+			if proxy != nil {
+				stale = append(stale, proxy)
+			}
+		}
+	}
+	m.syncByokProxyFlagsLocked()
+	for _, proxy := range stale {
+		proxy.Close()
+	}
 }
 
 func (m *ModelSource) unloadLocalModelsLocked(ctx context.Context) {
@@ -1177,6 +1243,12 @@ func (m *ModelSource) prepareByokAliasUpdate(input *wire.ByokConfigInput, endpoi
 }
 
 func (m *ModelSource) applyByokLocked(creds ByokCredentials, aliasUpdate byokAliasUpdate, previousPaths map[string]string) (wire.ModelSourceStatus, error) {
+	if len(creds.selector()) > maxRuntimeModelSelectorBytes {
+		return wire.ModelSourceStatus{}, &ModelSourceError{
+			Code:    "BYOK_INVALID_CONFIG",
+			Message: "Model ID exceeds the supported length.",
+		}
+	}
 	if aliasUpdate.fastPath {
 		return m.withSettingsSyncWriteLocked(func() (wire.ModelSourceStatus, error) {
 			if err := SaveByokAlias(m.stateDir, creds, aliasUpdate.requested); err != nil {
@@ -1218,15 +1290,23 @@ func (m *ModelSource) applyByokLocked(creds ByokCredentials, aliasUpdate byokAli
 func (m *ModelSource) ensureByokTargetLocked(creds ByokCredentials) (piBaseURL, piAPI string, gatewayURL *string, err error) {
 	piBaseURL, piAPI, direct := DirectPiByokTarget(creds)
 	airlockActive := m.airlockActive()
+	providerID := creds.providerID()
 	if direct && !airlockActive {
-		if !creds.selfHosted {
-			m.stopByokProxyLocked()
+		if creds.selfHosted {
+			m.stopHostedByokProxiesExceptLocked("")
+		} else {
+			m.stopByokProxyForLocked(providerID)
 		}
 		return piBaseURL, piAPI, nil, nil
 	}
 	if !m.oneShot {
-		if m.byokProxy == nil || !m.byokProxy.Matches(creds, airlockActive) {
-			m.stopByokProxyLocked()
+		existing := m.byokProxies[providerID]
+		if existing == nil || !existing.Matches(creds, airlockActive) {
+			if creds.selfHosted {
+				m.stopHostedByokProxiesExceptLocked("")
+			} else {
+				m.stopByokProxyForLocked(providerID)
+			}
 			var transport http.RoundTripper
 			if m.httpClient != nil {
 				transport = m.httpClient.Transport
@@ -1239,11 +1319,15 @@ func (m *ModelSource) ensureByokTargetLocked(creds ByokCredentials) (piBaseURL, 
 			if startErr != nil {
 				return "", "", nil, startErr
 			}
-			m.byokProxy = proxy
-			m.hasByokProxy.Store(true)
+			if m.byokProxies == nil {
+				m.byokProxies = make(map[string]*byokPathProxy)
+			}
+			m.byokProxies[providerID] = proxy
+			m.syncByokProxyFlagsLocked()
+			existing = proxy
 		}
-		gw := m.byokProxy.GatewayURL()
-		return m.byokProxy.PiBaseURL(creds.Protocol), piAPI, &gw, nil
+		gw := existing.GatewayURL()
+		return existing.PiBaseURL(creds.Protocol), piAPI, &gw, nil
 	}
 	// One-shot CLI runs exit right after saving state; the resident Daemon
 	// binds its loopback path proxy on startup from saved byok.json.

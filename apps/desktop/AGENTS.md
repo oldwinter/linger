@@ -154,13 +154,13 @@ Gateway and runs Agents. The daemon exits with the app.
   Require a version-aware Computer parser and check that each channel command
   is bundled before provisioning. Reject files outside the bundle layout before provisioning. Desktop extracts bundled `bin/` executables and
   `skills/` trees or provisions runtime and `stdio` connector `npm_package`s into
-  `~/.linger/plugins/<id>/runtime/` with npm lifecycle scripts disabled
+  `~/.lingerx/plugins/<id>/runtime/` with npm lifecycle scripts disabled
   (`--ignore-scripts`). All npm declarations require an exact package
   version, even when the command is already installed. The installer accepts proxy URLs without embedded credentials.
   Use a hoisted pnpm layout so moving the package preserves dependencies.
   Ignore ancestor pnpm workspaces so dependencies stay
   inside the reviewed plugin directory. Write owner-only
-  `~/.linger/plugins/<id>/manifest.json` (`0600` in a `0700` directory, plus
+  `~/.lingerx/plugins/<id>/manifest.json` (`0600` in a `0700` directory, plus
   Windows private ACLs) without sending archive bytes or executable commands
   over TeamHub. Check the selected Computer before and after file selection and
   again before publishing. Stage the entire package in a hidden directory

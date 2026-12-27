@@ -277,3 +277,92 @@ read -r line
 		})
 	}
 }
+
+func TestStdioAuthorizationDisableAndCloseReapSIGTERMResistantDescendant(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires a POSIX shell")
+	}
+	for _, action := range []string{"disable", "close"} {
+		t.Run(action, func(t *testing.T) {
+			root := t.TempDir()
+			put := func(name, content string) {
+				t.Helper()
+				if err := os.WriteFile(filepath.Join(root, name), []byte(content), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			put("sample.json", `{"id":"sample","name":"Sample","connectors":[{"id":"chat","name":"Chat","transport":"stdio","command":"demo"}]}`)
+			// Helper traps SIGTERM and spawns a background child holding stdout open.
+			put("demo", `#!/bin/sh
+trap '' TERM
+while IFS= read -r line; do
+ case "$line" in
+  *'"initialize"'*)
+   echo '{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"experimental":{"io.linger/authorization":{"state":"required"}},"tools":{}}}}' ;;
+  *'"tools/list"'*)
+   echo '{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"locked","data":{"code":"authentication_required"}}}' ;;
+  *'"io.linger/authorize"'*)
+   /bin/sh -c 'trap "" TERM; /bin/sleep 30' &
+   echo $! > "$HOME/grandchild"
+   wait ;;
+ esac
+done
+`)
+			m := NewManager(Options{
+				ComputerID:       "test-computer",
+				StateDirectory:   filepath.Join(root, "state"),
+				PluginsDirectory: root,
+				Environment:      func() map[string]string { return map[string]string{"HOME": root, "PATH": root} },
+			})
+			defer m.Close()
+			ctx := t.Context()
+			if _, err := m.Configure(ctx, ConfigureInput{PluginID: LocalPolicyPluginID, AllowUnverified: boolPtrForTest(true)}); err != nil {
+				t.Fatal(err)
+			}
+			fp := consent(t, m, "sample")
+			if _, err := m.Configure(ctx, ConfigureInput{PluginID: "sample", Enabled: boolPtrForTest(true), Fingerprint: fp}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := m.Configure(ctx, ConfigureInput{PluginID: "sample", AuthorizeConnector: "chat", Fingerprint: fp}); err != nil {
+				t.Fatal(err)
+			}
+			var grandchild *os.Process
+			for deadline := time.Now().Add(3 * time.Second); ; {
+				data, _ := os.ReadFile(filepath.Join(root, "grandchild"))
+				if pid, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil && pid > 0 {
+					grandchild, err = os.FindProcess(pid)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer grandchild.Release()
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("authorization grandchild never started")
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			if action == "disable" {
+				if _, err := m.Configure(ctx, ConfigureInput{PluginID: "sample", Enabled: boolPtrForTest(false), Fingerprint: fp}); err != nil {
+					t.Fatalf("disable failed: %v", err)
+				}
+			} else {
+				m.Close()
+			}
+			// Because disable/Close now waits for verified reaping, the grandchild
+			// should already be dead (allow a brief scheduling grace for OS reap).
+			for deadline := time.Now().Add(time.Second); grandchild.Signal(syscall.Signal(0)) == nil; {
+				if time.Now().After(deadline) {
+					t.Fatalf("authorization grandchild survived %s", action)
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			m.writeMu.Lock()
+			draining := len(m.drainingAuths)
+			m.writeMu.Unlock()
+			if draining != 0 {
+				t.Fatalf("expected drainingAuths to clear after verified reap, got %d", draining)
+			}
+		})
+	}
+}

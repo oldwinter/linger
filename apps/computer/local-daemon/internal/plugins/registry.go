@@ -1,6 +1,6 @@
 // Package plugins manages local runtimes, channels, MCP connectors and Skills
 // (owner-only manifests in
-// `~/.linger/plugins/`) and persists owner-configured business credentials
+// `~/.lingerx/plugins/`) and persists owner-configured business credentials
 // in `<state_directory>/local-plugins.json` via `privatefs`. Executable
 // commands and arguments never arrive over the network.
 package plugins
@@ -183,6 +183,7 @@ type Manager struct {
 	pendingAccess      map[connectorKey]pendingAccess
 	refreshing         map[connectorKey]*tokenRefresh
 	authorizations     map[connectorKey]*browserAuthorization
+	drainingAuths      map[connectorKey]*browserAuthorization
 	mutationSeq        uint64
 	policySeq          uint64
 	lastScan           time.Time
@@ -223,7 +224,7 @@ func NewManager(opts Options) *Manager {
 			home = strings.TrimSpace(env["USERPROFILE"])
 		}
 		if filepath.IsAbs(home) {
-			pluginsDir = filepath.Join(home, ".linger", "plugins")
+			pluginsDir = filepath.Join(home, ".lingerx", "plugins")
 		}
 	}
 	m := &Manager{
@@ -241,6 +242,7 @@ func NewManager(opts Options) *Manager {
 		probes:         newProbeCache(),
 		refreshing:     make(map[connectorKey]*tokenRefresh),
 		authorizations: make(map[connectorKey]*browserAuthorization),
+		drainingAuths:  make(map[connectorKey]*browserAuthorization),
 		inventory:      unscannedSnapshot(),
 	}
 	m.openBrowser = func(target string) error { return browser.Open(target, runtime.GOOS, m.baseEnvironment()) }
@@ -451,8 +453,7 @@ func (m *Manager) configureLocked(ctx context.Context, input ConfigureInput, ref
 			return wire.PluginDiagnostic{}, err
 		}
 		if job := m.authorizations[key]; job != nil {
-			job.cancel()
-			delete(m.authorizations, key)
+			_ = m.stopAuthorizationLocked(key, job)
 		}
 		m.invalidateConnectorProbes(pluginID)
 		m.updateConnector(key, nil, state.AllowUnverified, func(c *resolvedConnector) {
@@ -562,6 +563,13 @@ func (m *Manager) configureLocked(ctx context.Context, input ConfigureInput, ref
 	maps.Copy(m.probes.runtimes, probes.runtimes)
 	maps.Copy(m.probes.connectors, probes.connectors)
 	m.publish(next, state.AllowUnverified)
+	if !refreshOnly && input.Enabled != nil && !*input.Enabled && m.hasAuthorizationProcess(pluginID) {
+		return wire.PluginDiagnostic{}, &PluginError{
+			Code:      CodeProbeFailed,
+			Message:   "Connector sign-in shutdown is pending. Retry disable.",
+			Retryable: true,
+		}
+	}
 	return m.ownerDiagnostic(next[pluginID]), nil
 }
 
@@ -577,6 +585,9 @@ func (m *Manager) uninstallLocked(ctx context.Context, target Spec, state stored
 	m.revokePlugin(pluginID, state.AllowUnverified)
 	if m.hasChannelProcess(pluginID) {
 		return wire.PluginDiagnostic{}, &PluginError{Code: CodeProbeFailed, Message: "Channel shutdown is pending. Retry uninstall.", Retryable: true}
+	}
+	if m.hasAuthorizationProcess(pluginID) {
+		return wire.PluginDiagnostic{}, &PluginError{Code: CodeProbeFailed, Message: "Connector sign-in shutdown is pending. Retry uninstall.", Retryable: true}
 	}
 	if err := os.RemoveAll(filepath.Join(m.stateDir, "channel-sessions", pluginID)); err != nil {
 		return wire.PluginDiagnostic{}, &PluginError{Code: CodeProbeFailed, Message: "Local channel data could not be removed. Retry uninstall.", Retryable: true}

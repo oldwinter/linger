@@ -380,7 +380,7 @@ func (a *App) switchLocalComputerModelSource(c *gin.Context) {
 			c.JSON(http.StatusOK, view)
 			return
 		}
-		if err != nil || status.RuntimeModel == "" || !modelSourceAppliedMatchesRequest(request, public) || !matchesHostedSelection(request, status) {
+		if err != nil || status.RuntimeModel == "" || len(status.RuntimeModel) > maxRuntimeModelSelectorLen || !modelSourceAppliedMatchesRequest(request, public) || !matchesHostedSelection(request, status) {
 			a.logger.Warn("model_source.status_invalid", "computer_id", computer.ComputerID, "requested_mode", request.Mode, "returned_mode", public.Mode, "runtime", status.Runtime)
 			a.writeModelSourceError(c, httpapi.ModelSourceErrorCodeModelSourceFailed)
 			return
@@ -409,6 +409,10 @@ func (a *App) switchLocalComputerModelSource(c *gin.Context) {
 				return
 			}
 			if resolvedModel != "" {
+				if len(resolvedModel) > maxRuntimeModelSelectorLen {
+					a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Selected model exceeds the supported length")
+					return
+				}
 				targetModel = resolvedModel
 			}
 			if request.ReasoningEffort != nil || resolvedEffort != "" {
@@ -975,7 +979,9 @@ func validModelSourceSwitch(request httpapi.ModelSourceSwitchRequest) bool {
 		return (kit || request.Mode == httpapi.ModelSourceModeByok) &&
 			request.Byok == nil && request.LocalModelId == nil && request.Model == nil && (kit || request.KitAudio == nil) &&
 			(request.Runtime == nil || *request.Runtime == httpapi.ModelSourceRuntimePi) &&
-			validByokInput(*hosted) && (!kit || localModelIDPattern.MatchString(hosted.ModelId))
+			validByokInput(*hosted) &&
+			validHostedModelSelectorLen(hosted.ModelId, kit) &&
+			(!kit || localModelIDPattern.MatchString(hosted.ModelId))
 	}
 	if request.KitAudio != nil {
 		return false
@@ -1015,9 +1021,31 @@ func validByokDisplayName(name *string) bool {
 	return utf8.RuneCountInString(strings.TrimSpace(*name)) <= 64
 }
 
+const (
+	// maxRuntimeModelSelectorLen matches agent_registrations.runtime_model and
+	// pending_runtime_model CHECK (length(...) <= 120).
+	maxRuntimeModelSelectorLen = 120
+	byokSelectorPrefixLen      = len("localmodels-byok/")
+	hostedSelectorPrefixLen    = len("localmodels-byok-") + 24 + 1
+	remoteKitSelectorPrefixLen = len("localmodels-lib-remote.") + 24 + 1
+)
+
+func validHostedModelSelectorLen(modelID string, kit bool) bool {
+	trimmed := strings.TrimSpace(modelID)
+	if trimmed == "" {
+		return false
+	}
+	prefixLen := hostedSelectorPrefixLen
+	if kit {
+		prefixLen = remoteKitSelectorPrefixLen
+	}
+	return prefixLen+len(trimmed) <= maxRuntimeModelSelectorLen
+}
+
 func validByokInput(input httpapi.ByokInput) bool {
+	trimmedModelID := strings.TrimSpace(input.ModelId)
 	return validByokAddress(input.BaseUrl, input.Path, input.Endpoint, input.Protocol) &&
-		strings.TrimSpace(input.ModelId) != "" && len(input.ModelId) <= 256 &&
+		trimmedModelID != "" && byokSelectorPrefixLen+len(trimmedModelID) <= maxRuntimeModelSelectorLen &&
 		validByokDisplayName(input.DisplayName) &&
 		(input.ApiKey == nil || len(*input.ApiKey) <= 4096) &&
 		(input.ContextWindow == nil || *input.ContextWindow >= 1)

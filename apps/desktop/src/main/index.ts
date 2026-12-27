@@ -1658,7 +1658,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
           });
           return result.canceled ? undefined : result.filePaths[0];
         },
-        pluginsDir: path.join(app.getPath("home"), ".linger", "plugins"),
+        pluginsDir: path.join(app.getPath("home"), ".lingerx", "plugins"),
         installNpmPackage: createDefaultNpmPackageProvisioner({
           resolveEnv: async () => ({
             ...process.env,

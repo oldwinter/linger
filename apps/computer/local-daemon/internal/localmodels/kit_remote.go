@@ -72,6 +72,9 @@ func (c *KitClient) offersChat(ctx context.Context, specs ...DirectPiModelSpec) 
 }
 
 func (c *KitClient) remoteSpec(ctx context.Context, id string, requireAudio, connecting bool) (DirectPiModelSpec, error) {
+	if !validRemoteKitSelectorLength(id) {
+		return DirectPiModelSpec{}, invalidHostedEndpoint()
+	}
 	r, legacy, err := c.runtimeFor(ctx, id, requireAudio)
 	if err != nil {
 		return DirectPiModelSpec{}, err
@@ -153,6 +156,9 @@ func readRemoteConnection(state, selector string) (remoteConnection, error) {
 }
 
 func (m *ModelSource) saveRemoteLocked(spec DirectPiModelSpec, paths map[string]string, audio bool) (wire.ModelSourceStatus, error) {
+	if len(spec.PiModel) > maxRuntimeModelSelectorBytes {
+		return wire.ModelSourceStatus{}, invalidHostedEndpoint()
+	}
 	path := connectionPath(m.stateDir, spec.Provider)
 	prior, err := privatefs.ReadFile(path, 8192)
 	missing := errors.Is(err, os.ErrNotExist)

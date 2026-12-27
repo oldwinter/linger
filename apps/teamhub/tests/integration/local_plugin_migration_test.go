@@ -32,10 +32,24 @@ func TestLocalPluginMigrationUpgrade(t *testing.T) {
 	if err := demodata.SeedIdentities(ctx, url); err != nil {
 		t.Fatal(err)
 	}
-	// Seed the previous schema without running the new Computer queries against it.
+	// Seed the previous schema without running the new Computer queries against it,
+	// including live non-revoked rows for all five fork-only runtimes so the test
+	// proves 01052..01056 upgrade cleanly on existing fork databases.
 	const id = "actor_acme_official"
 	if _, err := db.ExecContext(ctx, `INSERT INTO local_computers(computer_id,display_name,owner_tenant_id,owner_actor_id,runtime_diagnostics) VALUES('computer_acme_alice','Existing','tenant_acme','actor_acme_alice','[{"type":"codex","status":"ready"}]')`); err != nil {
 		t.Fatal(err)
+	}
+	forkRuntimes := []string{"gemini", "cursor", "opencode", "hermes", "dsh"}
+	for _, rt := range forkRuntimes {
+		actorID := "actor_acme_fork_" + rt
+		handle := "@fork_" + rt
+		mgmtID := "agent-management-acme-fork-" + rt
+		if _, err := db.ExecContext(ctx, `INSERT INTO actors(id,tenant_id,kind,display_name,account_id,handle) VALUES($1,'tenant_acme','agent',$2,null,$3)`, actorID, "Fork "+rt, handle); err != nil {
+			t.Fatalf("seed actor %s: %v", actorID, err)
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO agent_registrations(actor_id,tenant_id,agent_management_id,status,instructions,runtime_model,created_by_actor_id,computer_id,local_runtime_type,workspace_grant_id,visibility_scope) VALUES($1,'tenant_acme',$2,'active','test','default-model','actor_acme_alice','computer_acme_alice',$3,'grant_files','workspace')`, actorID, mgmtID, rt); err != nil {
+			t.Fatalf("seed fork runtime %s before upgrade: %v", rt, err)
+		}
 	}
 	const change = `UPDATE agent_registrations SET local_runtime_type='acp' WHERE actor_id=$1`
 	if _, err := db.ExecContext(ctx, change, id); err == nil {
@@ -47,6 +61,13 @@ func TestLocalPluginMigrationUpgrade(t *testing.T) {
 	var preserved bool
 	if err := db.QueryRowContext(ctx, `SELECT c.plugin_inventory IS NULL AND c.runtime_diagnostics->0->>'type'='codex' AND a.local_runtime_type='codex' FROM runtime_local_computers c JOIN agent_registrations a USING(computer_id) WHERE a.actor_id=$1`, id).Scan(&preserved); err != nil || !preserved {
 		t.Fatalf("previous placement or Computer changed: %v", err)
+	}
+	for _, rt := range forkRuntimes {
+		actorID := "actor_acme_fork_" + rt
+		var got string
+		if err := db.QueryRowContext(ctx, `SELECT local_runtime_type FROM agent_registrations WHERE actor_id=$1`, actorID).Scan(&got); err != nil || got != rt {
+			t.Fatalf("fork runtime %s lost across upgrade: got=%q err=%v", rt, got, err)
+		}
 	}
 	if _, err := db.ExecContext(ctx, change, id); err != nil {
 		t.Fatal(err)

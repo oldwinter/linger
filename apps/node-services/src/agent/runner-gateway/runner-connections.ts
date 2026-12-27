@@ -509,16 +509,36 @@ export class RunnerConnections {
       const dshInHello = hello.runtime_diagnostics.some(
         (diagnostic) => diagnostic.type === "dsh",
       );
-      const needsPostWelcomeDshSync =
+      const acpInHello = hello.runtime_diagnostics.some(
+        (diagnostic) => diagnostic.type === "acp",
+      );
+      const deferredPostWelcomeRuntimes = new Set<LocalRuntimeType>();
+      if (
         Boolean(welcome.service_features?.includes("dsh_runtime")) &&
         !dshInHello &&
         (pending.some(
           (operation) =>
             !operation.terminal && operation.start.runtime_type === "dsh",
         ) ||
-          placements.some((placement) => placement.runtimeType === "dsh"));
+          placements.some((placement) => placement.runtimeType === "dsh"))
+      ) {
+        deferredPostWelcomeRuntimes.add("dsh");
+      }
+      if (
+        Boolean(welcome.service_features?.includes("local_plugins")) &&
+        !acpInHello &&
+        (pending.some(
+          (operation) =>
+            !operation.terminal && operation.start.runtime_type === "acp",
+        ) ||
+          placements.some((placement) => placement.runtimeType === "acp"))
+      ) {
+        deferredPostWelcomeRuntimes.add("acp");
+      }
+      const needsPostWelcomeDshSync = deferredPostWelcomeRuntimes.size > 0;
       if (needsPostWelcomeDshSync) {
         connection.awaitingPostWelcomeDshSync = true;
+        connection.deferredPostWelcomeRuntimes = deferredPostWelcomeRuntimes;
       }
       const needsInitialRuntimeDiagnosticsSync =
         isComputerVersionAtLeast(
@@ -1203,6 +1223,7 @@ export class RunnerConnections {
         }
         if (connection.awaitingPostWelcomeDshSync) {
           connection.awaitingPostWelcomeDshSync = false;
+          delete connection.deferredPostWelcomeRuntimes;
           const dshSnapshots = mergeAgentRunnerSnapshots(
             connection.pendingPlacementSnapshots,
             envelope.agent_runners,
@@ -1928,6 +1949,7 @@ export class RunnerConnections {
       delete connection.postWelcomeDshSyncTimer;
     }
     connection.awaitingPostWelcomeDshSync = false;
+    delete connection.deferredPostWelcomeRuntimes;
     delete connection.deferredDshReconcileOperations;
     if (connection.initialRuntimeDiagnosticsSyncTimer) {
       clearTimeout(connection.initialRuntimeDiagnosticsSyncTimer);

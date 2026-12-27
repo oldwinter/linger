@@ -451,7 +451,7 @@ async function importPluginZipArchive(
     }
     if (existsSync(pluginDir)) {
       throw new Error(
-        `No plugin manifest found. Move ~/.linger/plugins/${manifest.id} aside before retrying.`,
+        `No plugin manifest found. Move ~/.lingerx/plugins/${manifest.id} aside before retrying.`,
       );
     }
   }

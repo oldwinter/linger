@@ -3,10 +3,13 @@ package plugins
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
 	"maps"
 	"slices"
+	"sync"
 	"time"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/mcpproxy"
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
 
@@ -34,10 +37,60 @@ func browserAuthorizationState(raw json.RawMessage) string {
 
 type connectorKey struct{ plugin, connector string }
 type browserAuthorization struct {
-	grant  uint64
-	cancel context.CancelFunc
-	failed bool
-	http   bool
+	grant      uint64
+	cancel     context.CancelFunc
+	failed     bool
+	http       bool
+	reaped     chan struct{}
+	mu         sync.Mutex
+	session    *stdioRPCSession
+	stopping   bool
+	cleanupErr error
+}
+
+func (j *browserAuthorization) attachSession(s *stdioRPCSession) {
+	j.mu.Lock()
+	j.session = s
+	stopping := j.stopping
+	j.mu.Unlock()
+	if stopping && s != nil {
+		s.stop()
+	}
+}
+
+func (j *browserAuthorization) stop() {
+	j.mu.Lock()
+	j.stopping = true
+	s := j.session
+	j.mu.Unlock()
+	j.cancel()
+	if s != nil {
+		s.stop()
+	}
+}
+
+func (j *browserAuthorization) isStopping() bool {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.stopping
+}
+
+func (j *browserAuthorization) setCleanupErr(err error) {
+	j.mu.Lock()
+	j.cleanupErr = err
+	j.mu.Unlock()
+}
+
+func (j *browserAuthorization) getCleanupErr() error {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.cleanupErr
+}
+
+func (j *browserAuthorization) getSession() *stdioRPCSession {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.session
 }
 
 // Close stops outstanding sign-ins when this Computer exits.
@@ -48,9 +101,79 @@ func (m *Manager) Close() {
 	m.wrappingKey = nil
 	m.oauthClient.CloseIdleConnections()
 	for key, job := range m.authorizations {
-		job.cancel()
+		_ = m.stopAuthorizationLocked(key, job)
+	}
+	for key, job := range m.drainingAuths {
+		job.stop()
+		if !job.http {
+			select {
+			case <-job.reaped:
+				if s := job.getSession(); s != nil {
+					select {
+					case <-s.reaped:
+						delete(m.drainingAuths, key)
+					case <-time.After(2 * time.Second):
+					}
+				} else if job.getCleanupErr() == nil {
+					delete(m.drainingAuths, key)
+				}
+			case <-time.After(2 * time.Second):
+			}
+		} else {
+			delete(m.drainingAuths, key)
+		}
+	}
+}
+
+func (m *Manager) hasAuthorizationProcess(pluginID string) bool {
+	for key := range m.drainingAuths {
+		if key.plugin == pluginID {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) stopAuthorizationLocked(key connectorKey, job *browserAuthorization) error {
+	if job == nil {
+		return nil
+	}
+	job.stop()
+	if m.authorizations[key] == job {
 		delete(m.authorizations, key)
 	}
+	if job.http {
+		return nil
+	}
+	m.drainingAuths[key] = job
+	select {
+	case <-job.reaped:
+		if err := job.getCleanupErr(); err != nil {
+			m.watchDrainingAuthorization(key, job)
+			return err
+		}
+		if m.drainingAuths[key] == job {
+			delete(m.drainingAuths, key)
+		}
+		return nil
+	case <-time.After(2 * time.Second):
+		m.watchDrainingAuthorization(key, job)
+		return mcpproxy.ErrCleanupUnconfirmed
+	}
+}
+
+func (m *Manager) watchDrainingAuthorization(key connectorKey, job *browserAuthorization) {
+	go func() {
+		<-job.reaped
+		if s := job.getSession(); s != nil {
+			<-s.reaped
+		}
+		m.writeMu.Lock()
+		if m.drainingAuths[key] == job {
+			delete(m.drainingAuths, key)
+		}
+		m.writeMu.Unlock()
+	}()
 }
 
 // Called under writeMu after matching the installed package fingerprint.
@@ -65,6 +188,13 @@ func (m *Manager) authorizeConnector(p resolvedPlugin, id string, allow bool) (w
 				continue
 			}
 			key := connectorKey{p.spec.ID, id}
+			if !isHTTP && m.drainingAuths[key] != nil {
+				return wire.PluginDiagnostic{}, &PluginError{
+					Code:      CodeProbeFailed,
+					Message:   "Previous connector sign-in cleanup is still pending. Retry shortly.",
+					Retryable: true,
+				}
+			}
 			if job := m.authorizations[key]; job == nil || job.failed {
 				// A first HTTP login will need to save a grant even when the
 				// connector has no credentials yet. Stdio handles its own login.
@@ -77,7 +207,7 @@ func (m *Manager) authorizeConnector(p resolvedPlugin, id string, allow bool) (w
 					}
 				}
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-				job = &browserAuthorization{grant: p.grant, cancel: cancel, http: isHTTP}
+				job = &browserAuthorization{grant: p.grant, cancel: cancel, http: isHTTP, reaped: make(chan struct{})}
 				m.authorizations[key] = job
 				m.mutationSeq++
 				go m.runAuthorization(ctx, key, job, c, p.localGrant)
@@ -91,6 +221,7 @@ func (m *Manager) authorizeConnector(p resolvedPlugin, id string, allow bool) (w
 
 func (m *Manager) runAuthorization(ctx context.Context, key connectorKey, job *browserAuthorization, c resolvedConnector, localGrant uint64) {
 	var grant oauthGrant
+	var closeErr error
 	ok := false
 	if job.http {
 		if c.diagnostic.Authorization == "ready" {
@@ -105,15 +236,28 @@ func (m *Manager) runAuthorization(ctx context.Context, key connectorKey, job *b
 	} else if m.canLaunch(key.plugin, localGrant) {
 		session, err := startStdioMCPSession(ctx, c.executablePath, c.spec.Args, c.env)
 		if err == nil {
-			if session.authorization != "" && ctx.Err() == nil {
+			job.attachSession(session)
+			if session.authorization != "" && ctx.Err() == nil && !job.isStopping() {
 				_, err = session.call(ctx, "io.linger/authorize", struct{}{})
 				ok = err == nil
 			}
-			_ = session.close()
+			closeErr = session.close()
+			if closeErr != nil {
+				ok = false
+				job.setCleanupErr(closeErr)
+				slog.Warn("local_plugin.authorization_cleanup_unconfirmed", "plugin_id", key.plugin, "connector_id", key.connector, "error", closeErr)
+			}
 		}
 	}
 	defer job.cancel()
+	// Signal cleanup completion before acquiring writeMu so stopAuthorizationLocked
+	// can wait on job.reaped without deadlocking.
+	close(job.reaped)
 	m.writeMu.Lock()
+	if closeErr != nil && !job.http && m.drainingAuths[key] == nil {
+		m.drainingAuths[key] = job
+		m.watchDrainingAuthorization(key, job)
+	}
 	if m.authorizations[key] != job {
 		m.writeMu.Unlock()
 		return
@@ -154,8 +298,7 @@ func (m *Manager) reconcileAuthorizations(next map[string]resolvedPlugin, allow 
 	for key, job := range m.authorizations {
 		p := next[key.plugin]
 		if (!allow && !job.http) || !p.diagnostic.Enabled || p.grant != job.grant {
-			job.cancel()
-			delete(m.authorizations, key)
+			_ = m.stopAuthorizationLocked(key, job)
 		}
 	}
 	for id, p := range next {

@@ -339,10 +339,12 @@ export interface ConnectedRunner {
   readonly connectionEpoch: number;
   readonly pendingOperations: readonly RunnerOperationState[];
   reportedActiveOperations: RunnerHello["active_operations"];
-  /** True while waiting for the Daemon's post-welcome dsh_runtime sync frame
-   * (carrying DSH diagnostics, active_operations, and agent_runners withheld
-   * from runner.hello) before declaring retained DSH operations lost. */
+  /** True while waiting for the Daemon's post-welcome sync frame (carrying
+   * dsh_runtime / local_plugins diagnostics, active_operations, and
+   * agent_runners withheld from runner.hello) before declaring retained
+   * operations lost. */
   awaitingPostWelcomeDshSync?: boolean;
+  deferredPostWelcomeRuntimes?: Set<LocalRuntimeType>;
   postWelcomeDshSyncTimer?: ReturnType<typeof setTimeout>;
   /** True while the Daemon completes deferred startup Runtime diagnostics. */
   awaitingInitialRuntimeDiagnosticsSync?: boolean;

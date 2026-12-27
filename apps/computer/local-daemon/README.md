@@ -50,7 +50,7 @@ MCP policy, or Artifact publication. Those remain in TeamHub and Agent Service.
 
 ## Local plugins
 
-Install an owner-private manifest in `~/.linger/plugins/<id>/manifest.json`
+Install an owner-private manifest in `~/.lingerx/plugins/<id>/manifest.json`
 (or YAML) or use a flat `*.json`, `*.yaml` or `*.yml` file. The offline
 `plugin-manifest` command validates Desktop import metadata on stdin with
 the same rules as discovery and returns the installable JSON. It does not
@@ -128,12 +128,12 @@ settings, leaving host installations alone. A damaged package with an invalid
 manifest appears under its directory ID without capabilities. Directories
 without a manifest stay outside discovery. When verification fails, only
 uninstall is available. It revokes the grant and moves the package intact to
-`~/.linger/plugins/.removed-<id>-<random>/package/` for manual data recovery.
+`~/.lingerx/plugins/.removed-<id>-<random>/package/` for manual data recovery.
 This directory is outside discovery and does not reserve the plugin ID.
 
 A stdio connector may declare `"data_file": {"env": "LEDGER_PATH", "name": "entries.db"}`.
 The Computer supplies a private path under
-`~/.linger/plugin-data/<plugin>/<connector>/` in that variable. Use one file
+`~/.lingerx/plugin-data/<plugin>/<connector>/` in that variable. Use one file
 name without directory segments and a non-reserved environment key outside
 `allowed_env`. The data survives uninstall and is available on reinstall under
 the same IDs. HTTP connectors cannot request a local file.

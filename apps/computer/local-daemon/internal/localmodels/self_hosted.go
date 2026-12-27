@@ -91,6 +91,9 @@ func (m *ModelSource) hostedEndpoint(input wire.ByokConfigInput, requireModel bo
 		endpoint.Path != "/v1" || endpoint.Endpoint != "/chat/completions" || endpoint.Protocol != "openai-chat" {
 		return ByokEndpoint{}, invalidHostedEndpoint()
 	}
+	if (requireModel || endpoint.ModelID != "") && !validHostedSelectorLength(endpoint.ModelID) {
+		return ByokEndpoint{}, invalidHostedEndpoint()
+	}
 	return endpoint, nil
 }
 
@@ -286,6 +289,7 @@ func (m *ModelSource) removeHostedCredentials(selector string, standard bool) er
 		return failure
 	}
 	if standard {
+		m.stopHostedByokProxiesExceptLocked("")
 		path := credentialsPath(m.stateDir, true)
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return failure

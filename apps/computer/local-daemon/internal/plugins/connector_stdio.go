@@ -4,8 +4,11 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os/exec"
 	"sync"
@@ -20,6 +23,7 @@ import (
 
 type stdioRPCSession struct {
 	authorization string
+	lineageOpID   string
 	cmd           *exec.Cmd
 	stdin         io.WriteCloser
 	nextID        atomic.Int64
@@ -30,6 +34,14 @@ type stdioRPCSession struct {
 	reaped        chan struct{}
 	stdout        io.ReadCloser
 	once          sync.Once
+}
+
+func newPluginLineageOpID(prefix string) string {
+	var raw [8]byte
+	if _, err := rand.Read(raw[:]); err == nil {
+		return prefix + "-" + hex.EncodeToString(raw[:])
+	}
+	return fmt.Sprintf("%s-%d", prefix, time.Now().UTC().UnixNano())
 }
 
 var errConnectorSignIn = errors.New("connector sign-in required")
@@ -61,7 +73,9 @@ func startStdioMCPSession(ctx context.Context, execPath string, args []string, e
 
 // startStdioRPC owns only framing and child process cleanup. Protocol handshakes belong to callers.
 func startStdioRPC(ctx context.Context, execPath string, args []string, env map[string]string) (*stdioRPCSession, error) {
-	inv := native.NewInvocation(execPath, nil).WithEnvironment(env)
+	lineageOpID := newPluginLineageOpID("plugin-stdio")
+	trackedEnv := process.InjectLineageEnv(env, process.LineageTags{OperationID: lineageOpID})
+	inv := native.NewInvocation(execPath, nil).WithEnvironment(trackedEnv)
 	cmd := exec.CommandContext(ctx, inv.Program, inv.Args(args...)...)
 	cmd.Env = inv.Env
 	cmd.Cancel = func() error { return process.Signal(cmd, syscall.SIGKILL) }
@@ -81,13 +95,14 @@ func startStdioRPC(ctx context.Context, execPath string, args []string, env map[
 		return nil, err
 	}
 	s := &stdioRPCSession{
-		cmd:     cmd,
-		frames:  make(process.FrameWriter, 1),
-		stdin:   stdin,
-		stdout:  stdout,
-		pending: map[int64]chan stdioRPCResult{},
-		closed:  make(chan struct{}),
-		reaped:  make(chan struct{}),
+		lineageOpID: lineageOpID,
+		cmd:         cmd,
+		frames:      make(process.FrameWriter, 1),
+		stdin:       stdin,
+		stdout:      stdout,
+		pending:     map[int64]chan stdioRPCResult{},
+		closed:      make(chan struct{}),
+		reaped:      make(chan struct{}),
 	}
 	go s.readLoop()
 
@@ -108,11 +123,21 @@ func (s *stdioRPCSession) readLoop() {
 		s.pendMu.Unlock()
 		// A server can close stdout before its caller drops the session.
 		// The sole reader owns Wait and releases the whole process group.
-		_ = s.cmd.Wait()
-		// A close deadline belongs to its caller. Retain the OS handles until
-		// the entire group exits so a later cleanup can observe completion.
+		_ = process.Wait(s.cmd)
+		// A close deadline belongs to its caller. Retain the OS handles and
+		// keep reaping verified descendants until the entire group exits.
 		for delay := 10 * time.Millisecond; !process.WaitEmpty(s.cmd, 0); delay = min(2*delay, time.Second) {
+			_ = process.Signal(s.cmd, syscall.SIGKILL)
+			if s.lineageOpID != "" {
+				process.ReapOperationLineage(s.lineageOpID, "")
+			}
+			if process.WaitEmpty(s.cmd, 0) {
+				break
+			}
 			time.Sleep(delay)
+		}
+		if s.lineageOpID != "" {
+			process.ReapOperationLineage(s.lineageOpID, "")
 		}
 		process.Release(s.cmd)
 		close(s.reaped)

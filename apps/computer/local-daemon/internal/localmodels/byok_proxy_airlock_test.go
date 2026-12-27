@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/privacy"
 )
@@ -20,7 +21,7 @@ func TestIsLocalPiProxyChecksBoundUpstream(t *testing.T) {
 		addr: "127.0.0.1:1234", capabilityToken: strings.Repeat("a", 64),
 		creds: ByokCredentials{BaseURL: "http://127.0.0.1:5678", Protocol: "openai", Path: "/v1", Endpoint: "/chat/completions"},
 	}
-	m := &ModelSource{byokProxy: p}
+	m := &ModelSource{byokProxies: map[string]*byokPathProxy{byokPiProviderID: p}}
 	base := p.PiBaseURL(p.creds.Protocol)
 	if !m.IsLocalPiProxy(base) || m.IsLocalPiProxy(base+"/another") {
 		t.Fatal("must match the currently bound proxy")
@@ -29,7 +30,7 @@ func TestIsLocalPiProxyChecksBoundUpstream(t *testing.T) {
 	if m.IsLocalPiProxy(base) {
 		t.Fatal("a local proxy for a remote model is not local inference")
 	}
-	m.byokProxy = nil
+	m.byokProxies = nil
 	if m.IsLocalPiProxy(base) {
 		t.Fatal("retired proxy accepted")
 	}
@@ -763,5 +764,199 @@ func TestByokPathProxyStripsInferenceQueryAndWhitelistsAnthropicBeta(t *testing.
 				t.Fatalf("dummy secret leaked into upstream query: %q", got)
 			}
 		})
+	}
+}
+
+func TestAirlockConcurrentByokAndSelfHostedProxiesDoNotEvictEachOther(t *testing.T) {
+	t.Parallel()
+
+	byokStarted := make(chan struct{}, 1)
+	releaseByok := make(chan struct{})
+	byokUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		flusher, ok := w.(http.Flusher)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"byok-part-1\"}}]}\n\n")
+		if ok {
+			flusher.Flush()
+		}
+		select {
+		case byokStarted <- struct{}{}:
+		default:
+		}
+		<-releaseByok
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"byok-part-2\"}}]}\n\ndata: [DONE]\n\n")
+		if ok {
+			flusher.Flush()
+		}
+	}))
+	defer byokUpstream.Close()
+
+	hostedStarted := make(chan struct{}, 1)
+	releaseHosted := make(chan struct{})
+	hostedUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		flusher, ok := w.(http.Flusher)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"hosted-part-1\"}}]}\n\n")
+		if ok {
+			flusher.Flush()
+		}
+		select {
+		case hostedStarted <- struct{}{}:
+		default:
+		}
+		<-releaseHosted
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"hosted-part-2\"}}]}\n\ndata: [DONE]\n\n")
+		if ok {
+			flusher.Flush()
+		}
+	}))
+	defer hostedUpstream.Close()
+
+	stateDir := t.TempDir()
+	byokCreds := ByokCredentials{
+		Schema:        byokCredentialsSchema,
+		Protocol:      "openai-chat",
+		BaseURL:       byokUpstream.URL,
+		Path:          "/v1",
+		Endpoint:      "/chat/completions",
+		APIKey:        "sk-byok-concurrent",
+		ModelID:       "gpt-5",
+		ContextWindow: 128000,
+		KeySaved:      true,
+	}
+	hostedCreds := ByokCredentials{
+		selfHosted:    true,
+		Schema:        byokCredentialsSchema,
+		Protocol:      "openai-chat",
+		BaseURL:       hostedUpstream.URL,
+		Path:          "/v1",
+		Endpoint:      "/chat/completions",
+		APIKey:        "sk-hosted-concurrent",
+		ModelID:       "qwen3-coder",
+		ContextWindow: 65536,
+		KeySaved:      true,
+	}
+	if err := SaveByokCredentials(stateDir, byokCreds); err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveByokCredentials(stateDir, hostedCreds); err != nil {
+		t.Fatal(err)
+	}
+	writeModelSourceJSON(t, stateDir, map[string]any{
+		"schema":        modelSourceSchema,
+		"mode":          "byok",
+		"runtime":       "pi",
+		"runtime_model": byokCreds.selector(),
+		"model_label":   "gpt-5",
+		"gateway_url":   nil,
+		"environment":   map[string]string{"PI_CODING_AGENT_DIR": ManagedPiDir(stateDir)},
+	})
+
+	airlock := &stubAirlockProvider{
+		cfg: &privacy.AirlockConfig{
+			Detector: privacy.NewHybridDetector(privacy.DetectorConfig{}),
+			Policy:   privacy.NewPolicyEngine(privacy.DefaultPolicyConfig()),
+			Vault:    privacy.NewVault(privacy.VaultConfig{}),
+			Logger:   slog.New(slog.NewJSONHandler(io.Discard, nil)),
+		},
+	}
+	airlock.active.Store(true)
+
+	ms := NewModelSource(ModelSourceOptions{
+		StateDirectory: stateDir,
+		HTTPClient:     byokUpstream.Client(),
+		Airlock:        airlock,
+	})
+	defer ms.Close()
+
+	if err := ms.EnsureGatewayForModel(t.Context(), "pi", byokCreds.selector()); err != nil {
+		t.Fatalf("EnsureGatewayForModel(byok): %v", err)
+	}
+	byokBaseURL := readManagedPiModels(ManagedPiDir(stateDir))[byokCreds.providerID()].BaseURL
+	if !strings.Contains(byokBaseURL, "/p/") {
+		t.Fatalf("expected Airlock proxy URL for BYOK, got %q", byokBaseURL)
+	}
+
+	type streamResult struct {
+		status int
+		body   string
+		err    error
+	}
+	startStream := func(baseURL, model string) <-chan streamResult {
+		ch := make(chan streamResult, 1)
+		go func() {
+			req, err := http.NewRequestWithContext(
+				t.Context(),
+				http.MethodPost,
+				baseURL+"/chat/completions",
+				strings.NewReader(`{"model":"`+model+`","stream":true,"messages":[{"role":"user","content":"hello"}]}`),
+			)
+			if err != nil {
+				ch <- streamResult{err: err}
+				return
+			}
+			req.Header.Set("Content-Type", "application/json")
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				ch <- streamResult{err: err}
+				return
+			}
+			defer func() { _ = resp.Body.Close() }()
+			raw, readErr := io.ReadAll(resp.Body)
+			ch <- streamResult{status: resp.StatusCode, body: string(raw), err: readErr}
+		}()
+		return ch
+	}
+
+	byokResCh := startStream(byokBaseURL, byokCreds.ModelID)
+	select {
+	case <-byokStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for BYOK stream to start")
+	}
+
+	// Starting the self-hosted Airlock proxy while BYOK is streaming must allocate
+	// an independent slot and never close or evict the BYOK proxy.
+	if err := ms.EnsureGatewayForModel(t.Context(), "pi", hostedCreds.selector()); err != nil {
+		close(releaseByok)
+		t.Fatalf("EnsureGatewayForModel(hosted): %v", err)
+	}
+	hostedBaseURL := readManagedPiModels(ManagedPiDir(stateDir))[hostedCreds.providerID()].BaseURL
+	if !strings.Contains(hostedBaseURL, "/p/") || hostedBaseURL == byokBaseURL {
+		close(releaseByok)
+		t.Fatalf("expected distinct Airlock proxy URL for self-hosted, got hosted=%q byok=%q", hostedBaseURL, byokBaseURL)
+	}
+	if !ms.IsLocalPiProxy(byokBaseURL) || !ms.IsLocalPiProxy(hostedBaseURL) {
+		close(releaseByok)
+		t.Fatalf("expected both loopback proxies recognized by IsLocalPiProxy")
+	}
+
+	hostedResCh := startStream(hostedBaseURL, hostedCreds.ModelID)
+	select {
+	case <-hostedStarted:
+	case <-time.After(3 * time.Second):
+		close(releaseByok)
+		t.Fatal("timed out waiting for self-hosted stream to start")
+	}
+
+	// Re-verifying BYOK while self-hosted is streaming must not evict self-hosted either.
+	if err := ms.EnsureGatewayForModel(t.Context(), "pi", byokCreds.selector()); err != nil {
+		close(releaseByok)
+		close(releaseHosted)
+		t.Fatalf("EnsureGatewayForModel(byok repeat): %v", err)
+	}
+
+	close(releaseByok)
+	close(releaseHosted)
+
+	byokRes := <-byokResCh
+	if byokRes.err != nil || byokRes.status != http.StatusOK || !strings.Contains(byokRes.body, "byok-part-2") {
+		t.Fatalf("BYOK stream interrupted: status=%d err=%v body=%q", byokRes.status, byokRes.err, byokRes.body)
+	}
+	hostedRes := <-hostedResCh
+	if hostedRes.err != nil || hostedRes.status != http.StatusOK || !strings.Contains(hostedRes.body, "hosted-part-2") {
+		t.Fatalf("self-hosted stream interrupted: status=%d err=%v body=%q", hostedRes.status, hostedRes.err, hostedRes.body)
 	}
 }

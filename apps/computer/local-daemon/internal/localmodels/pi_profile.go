@@ -1302,9 +1302,13 @@ func isLegacyLocalPiProvider(id string) bool {
 	}
 }
 
+func isManagedByokPiProvider(id string) bool {
+	return id == byokPiProviderID || isHostedPiProvider(id)
+}
+
 func isPreservableUserPiProvider(id string) bool {
 	trimmed := strings.TrimSpace(id)
-	if trimmed == "" || trimmed == byokPiProviderID || trimmed == ExternalGatewayProviderMagpie {
+	if trimmed == "" || isManagedByokPiProvider(trimmed) || trimmed == ExternalGatewayProviderMagpie {
 		return false
 	}
 	if strings.HasPrefix(trimmed, localPiProviderPrefix) || isLegacyLocalPiProvider(trimmed) {
@@ -2113,8 +2117,8 @@ func syncLocalPiProfileInternalWithPresets(stateDir, userHomeDir string, specs [
 			} else {
 				settingsDoc.DefaultThinkingLevel = existingLevel
 			}
-		} else if existingSettings.DefaultProvider == byokPiProviderID && strings.TrimSpace(settingsDoc.DefaultThinkingLevel) == "" {
-			settingsDoc.DefaultThinkingLevel = byokDefaultThinkingLevel(providers[byokPiProviderID].Models[0])
+		} else if isManagedByokPiProvider(existingSettings.DefaultProvider) && strings.TrimSpace(settingsDoc.DefaultThinkingLevel) == "" && len(providers[existingSettings.DefaultProvider].Models) > 0 {
+			settingsDoc.DefaultThinkingLevel = byokDefaultThinkingLevel(providers[existingSettings.DefaultProvider].Models[0])
 		}
 	case selected != nil:
 		defaultPiModel = selected.PiModel
@@ -2135,7 +2139,7 @@ func syncLocalPiProfileInternalWithPresets(stateDir, userHomeDir string, specs [
 	default:
 		if existingSettings.DefaultProvider != "" &&
 			!strings.HasPrefix(existingSettings.DefaultProvider, localPiProviderPrefix) &&
-			existingSettings.DefaultProvider != byokPiProviderID {
+			!isManagedByokPiProvider(existingSettings.DefaultProvider) {
 			return piDir, defaultPiModel, nil
 		}
 		settingsDoc = piSettingsFile{ModelThinkingLevels: localLevels}
@@ -2170,16 +2174,17 @@ func specAllowsThinkingLevel(efforts []string, level string) bool {
 	return false
 }
 
-// RemoveProxyByokPiProvider removes a loopback-proxy-backed localmodels-byok
-// entry from pi-home/.pi/agent/models.json once the in-process BYOK proxy has
-// stopped so Pi is never directed at a closed loopback port. Direct upstream
-// BYOK entries are left intact.
+// RemoveProxyByokPiProvider removes loopback-proxy-backed managed BYOK and
+// self-hosted entries from pi-home/.pi/agent/models.json once the in-process
+// proxies have stopped so Pi is never directed at a closed loopback port.
+// Direct upstream entries are left intact.
 func RemoveProxyByokPiProvider(stateDir string) error {
 	return removePiProviders(stateDir, func(id string, entry piProviderEntry) bool {
-		if id != byokPiProviderID {
+		if !isManagedByokPiProvider(id) {
 			return false
 		}
-		if creds, credErr := LoadByokCredentials(stateDir); credErr == nil && creds != nil {
+		hosted := isHostedPiProvider(id)
+		if creds, credErr := loadEndpointCredentials(stateDir, hosted); credErr == nil && creds != nil && creds.providerID() == id {
 			if directBase, _, direct := DirectPiByokTarget(*creds); direct && entry.BaseURL == directBase {
 				return false
 			}
@@ -2265,8 +2270,8 @@ func IsManagedPiDir(stateDir, candidate string) bool {
 
 // ManagedPiCatalogModels returns non-secret model catalog entries for active
 // Daemon-managed providers currently materialized in pi-home/.pi/agent/models.json
-// (loaded localmodels-lib-* models, active localmodels-byok entries, and
-// extgw-magpie external gateway entries).
+// (loaded localmodels-lib-* models, active localmodels-byok and saved
+// localmodels-byok-<hash> entries, and extgw-magpie external gateway entries).
 func ManagedPiCatalogModels(stateDir string, overlay *OverlayState) []provider.RuntimeModel {
 	piDir := ManagedPiDir(stateDir)
 	if piDir == "" {
@@ -2276,8 +2281,8 @@ func ManagedPiCatalogModels(stateDir string, overlay *OverlayState) []provider.R
 		if strings.HasPrefix(providerID, localPiProviderPrefix) {
 			return true
 		}
-		if providerID == byokPiProviderID {
-			return isActiveByokProvider(stateDir, baseURL, overlay)
+		if providerID == byokPiProviderID || hostedProviderID.MatchString(providerID) {
+			return isActiveByokProvider(stateDir, providerID, baseURL, overlay)
 		}
 		if providerID == ExternalGatewayProviderMagpie {
 			return true
@@ -2299,14 +2304,23 @@ func ManagedPiHasModel(stateDir, qualifiedModel string) bool {
 	return providerHasModel(readManagedPiModels(ManagedPiDir(stateDir)), providerID, modelID)
 }
 
-func isActiveByokProvider(stateDir, baseURL string, overlay *OverlayState) bool {
-	if creds, err := LoadByokCredentials(stateDir); err == nil && creds != nil {
+func isActiveByokProvider(stateDir, providerID, baseURL string, overlay *OverlayState) bool {
+	hosted := isHostedPiProvider(providerID)
+	if creds, err := loadEndpointCredentials(stateDir, hosted); err == nil && creds != nil {
+		if hosted && creds.providerID() != providerID {
+			return false
+		}
 		if directBase, _, direct := DirectPiByokTarget(*creds); !direct || baseURL != directBase {
 			if overlay == nil || overlay.GatewayURL == "" {
 				return false
 			}
 		}
-	} else if _, loopback := parseLoopbackHTTPURL(baseURL, true); loopback && (overlay == nil || overlay.GatewayURL == "") {
+		return true
+	}
+	if hosted {
+		return false
+	}
+	if _, loopback := parseLoopbackHTTPURL(baseURL, true); loopback && (overlay == nil || overlay.GatewayURL == "") {
 		return false
 	}
 	return true
@@ -2501,7 +2515,7 @@ func SyncExternalGatewayPiProfile(
 	existing := readManagedPiModels(piDir)
 	providers := make(map[string]piProviderEntry, len(existing)+2)
 	for id, entry := range existing {
-		if strings.HasPrefix(id, localPiProviderPrefix) || id == byokPiProviderID {
+		if strings.HasPrefix(id, localPiProviderPrefix) || id == byokPiProviderID || hostedProviderID.MatchString(id) {
 			providers[id] = entry
 		}
 	}

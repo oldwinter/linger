@@ -433,7 +433,7 @@ export function PluginDetails({
           <p className="px-5 py-3 text-sm text-muted-foreground [overflow-wrap:anywhere]">
             {plugin.error_code === "PLUGIN_PACKAGE_UNVERIFIED"
               ? t(pluginsMessages.uninstallRecoveryNotice, {
-                  path: `~/.linger/plugins/.removed-${plugin.id}-*/package`,
+                  path: `~/.lingerx/plugins/.removed-${plugin.id}-*/package`,
                 })
               : t(pluginsMessages.uninstallNotice)}
           </p>

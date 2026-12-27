@@ -275,7 +275,8 @@ func pluginModels(spec Spec, catalog []native.ModelOption) []provider.RuntimeMod
 func probeExecutableVersion(parent context.Context, execPath string, env map[string]string) string {
 	ctx, cancel := context.WithTimeout(parent, defaultVersionTimeout)
 	defer cancel()
-	inv := native.NewInvocation(execPath, nil).WithEnvironment(env)
+	trackedEnv := process.InjectLineageEnv(env, process.LineageTags{OperationID: newPluginLineageOpID("plugin-probe")})
+	inv := native.NewInvocation(execPath, nil).WithEnvironment(trackedEnv)
 	cmd := exec.CommandContext(ctx, inv.Program, inv.Args("--version")...)
 	cmd.Env = inv.Env
 	var out bytes.Buffer

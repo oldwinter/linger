@@ -225,10 +225,13 @@ func runOwned(ctx context.Context, cmd *exec.Cmd, pipeBudget time.Duration, opti
 	if cmd.Cancel != nil {
 		cmd.Cancel = func() error { return Signal(cmd, syscall.SIGKILL) }
 	}
+	var lineageOpID string
+	if tags, tracked := extractLineageTagsFromEnv(cmd.Env); tracked {
+		lineageOpID = tags.OperationID
+	}
 	if err := start(cmd, options); err != nil {
 		return err
 	}
-	defer Release(cmd)
 	finished := make(chan error, 1)
 	go func() {
 		finished <- Wait(cmd)
@@ -238,7 +241,11 @@ func runOwned(ctx context.Context, cmd *exec.Cmd, pipeBudget time.Duration, opti
 	case result = <-finished:
 	case <-ctx.Done():
 		_ = Signal(cmd, syscall.SIGTERM)
-		grace := time.NewTimer(time.Second)
+		graceWait := time.Second
+		if _, hasDeadline := ctx.Deadline(); hasDeadline && pipeBudget > 0 && pipeBudget < graceWait {
+			graceWait = max(pipeBudget, 200*time.Millisecond)
+		}
+		grace := time.NewTimer(graceWait)
 		select {
 		case <-finished:
 		case <-grace.C:
@@ -248,11 +255,51 @@ func runOwned(ctx context.Context, cmd *exec.Cmd, pipeBudget time.Duration, opti
 		grace.Stop()
 		result = context.Cause(ctx)
 	}
-	stopErr := Signal(cmd, syscall.SIGKILL)
-	if !WaitEmpty(cmd, 5*time.Second) {
-		return errors.Join(result, stopErr, errors.New("owned command cleanup could not be confirmed"))
+	cleanupBudget := 5 * time.Second
+	if deadline, hasDeadline := ctx.Deadline(); hasDeadline {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			cleanupBudget = 100 * time.Millisecond
+		} else if remaining < cleanupBudget {
+			cleanupBudget = remaining
+		}
 	}
-	return result
+	if errors.Is(result, exec.ErrWaitDelay) && pipeBudget > 0 {
+		waitCap := max(pipeBudget*2, 500*time.Millisecond)
+		if waitCap < cleanupBudget {
+			cleanupBudget = waitCap
+		}
+	}
+	stopErr := Signal(cmd, syscall.SIGKILL)
+	if WaitEmpty(cmd, cleanupBudget) {
+		Release(cmd)
+		return result
+	}
+	if lineageOpID != "" {
+		ReapOperationLineage(lineageOpID, "")
+		if WaitEmpty(cmd, 50*time.Millisecond) {
+			Release(cmd)
+			return result
+		}
+	}
+	// Retain OS ownership handles and continue verified reaping in the
+	// background until the owned process group actually drains.
+	go reapOwnedBackground(cmd, lineageOpID)
+	return errors.Join(result, stopErr, errors.New("owned command cleanup could not be confirmed"))
+}
+
+func reapOwnedBackground(cmd *exec.Cmd, opID string) {
+	for delay := 25 * time.Millisecond; ; delay = min(2*delay, time.Second) {
+		_ = Signal(cmd, syscall.SIGKILL)
+		if opID != "" {
+			ReapOperationLineage(opID, "")
+		}
+		if WaitEmpty(cmd, 0) {
+			Release(cmd)
+			return
+		}
+		time.Sleep(delay)
+	}
 }
 
 func CombinedOutput(ctx context.Context, cmd *exec.Cmd, pipeBudget time.Duration) ([]byte, error) {

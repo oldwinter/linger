@@ -611,3 +611,90 @@ func TestSelfHostedPrivateHTTPRequiresKey(t *testing.T) {
 		})
 	}
 }
+
+func TestQualifiedModelSelectorLengthBoundaries(t *testing.T) {
+	t.Parallel()
+
+	// 1. Standard self-hosted: "localmodels-byok-<24hex>/" is 42 chars -> 78 passes (120), 79 rejects (121) before mutation.
+	hostedOK := strings.Repeat("m", 78)
+	hostedTooLong := strings.Repeat("m", 79)
+	upstreamHits := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits++
+		switch r.URL.Path {
+		case "/v1/runtimes":
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"detail":"Not Found"}`))
+		case "/v1/chat/completions":
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"ok"}}]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	stateDir := t.TempDir()
+	source := NewModelSource(ModelSourceOptions{StateDirectory: stateDir, OneShot: true})
+	defer source.Close()
+
+	tooLongInput := hostedInput(srv.URL, "key")
+	tooLongInput.ModelID = hostedTooLong
+	if _, err := source.Apply(t.Context(), ModelSourceApply{Mode: "byok", SelfHosted: &tooLongInput}); err == nil {
+		t.Fatal("expected 79-char self-hosted model ID (121-char selector) to be rejected")
+	} else {
+		var msErr *ModelSourceError
+		if !errors.As(err, &msErr) || msErr.Code != "BYOK_INVALID_CONFIG" {
+			t.Fatalf("err = %v, want BYOK_INVALID_CONFIG", err)
+		}
+	}
+	if upstreamHits != 0 {
+		t.Fatalf("overlong self-hosted model ID probed upstream %d times before rejection", upstreamHits)
+	}
+	if ReadOverlay(stateDir) != nil {
+		t.Fatal("overlong self-hosted model ID mutated model-source.json")
+	}
+	if creds, _ := loadEndpointCredentials(stateDir, true); creds != nil {
+		t.Fatal("overlong self-hosted model ID wrote self-hosted.json")
+	}
+
+	okInput := hostedInput(srv.URL, "key")
+	okInput.ModelID = hostedOK
+	status, err := source.Apply(t.Context(), ModelSourceApply{Mode: "byok", SelfHosted: &okInput})
+	if err != nil {
+		t.Fatalf("78-char self-hosted model ID (120-char selector) failed: %v", err)
+	}
+	if len(status.RuntimeModel) != 120 {
+		t.Fatalf("len(RuntimeModel) = %d, want 120 (%q)", len(status.RuntimeModel), status.RuntimeModel)
+	}
+
+	// 2. Ordinary BYOK: "localmodels-byok/" is 17 chars -> 103 passes (120), 104 rejects (121).
+	byokOK := strings.Repeat("b", 103)
+	byokTooLong := strings.Repeat("b", 104)
+	if _, err := ResolveByokEndpoint(t.TempDir(), &wire.ByokConfigInput{
+		Protocol: "openai-chat", BaseURL: srv.URL, Path: "/v1", Endpoint: "/chat/completions", ModelID: byokOK,
+	}, true, true); err != nil {
+		t.Fatalf("103-char BYOK model ID failed: %v", err)
+	}
+	if _, err := ResolveByokEndpoint(t.TempDir(), &wire.ByokConfigInput{
+		Protocol: "openai-chat", BaseURL: srv.URL, Path: "/v1", Endpoint: "/chat/completions", ModelID: byokTooLong,
+	}, true, true); err == nil {
+		t.Fatal("expected 104-char BYOK model ID (121-char selector) to be rejected")
+	}
+
+	// 3. Remote Kit: "localmodels-lib-remote.<24hex>/" is 48 chars -> 72 passes (120), 73 rejects (121) before mutation.
+	kitStateDir := t.TempDir()
+	kitSource := NewModelSource(ModelSourceOptions{StateDirectory: kitStateDir, OneShot: true})
+	defer kitSource.Close()
+	kitTooLong := hostedInput(srv.URL, "kit-token")
+	kitTooLong.ModelID = strings.Repeat("k", 73)
+	beforeHits := upstreamHits
+	if _, err := kitSource.Apply(t.Context(), ModelSourceApply{Mode: "local", SelfHosted: &kitTooLong}); err == nil {
+		t.Fatal("expected 73-char remote Kit model ID (121-char selector) to be rejected")
+	}
+	if upstreamHits != beforeHits || ReadOverlay(kitStateDir) != nil {
+		t.Fatal("overlong remote Kit model ID probed or mutated state")
+	}
+	if !validRemoteKitSelectorLength(strings.Repeat("k", 72)) || validRemoteKitSelectorLength(strings.Repeat("k", 73)) {
+		t.Fatal("remote Kit selector boundary mismatch at 72/73")
+	}
+}

@@ -216,7 +216,14 @@ func ResolveByokEndpoint(stateDir string, input *wire.ByokConfigInput, requireIn
 		// and overwrite a corrupt or unreadable legacy byok.json file.
 		saved = nil
 	}
-	return resolveEndpoint(input, requireInput, requireModel, saved)
+	endpoint, err := resolveEndpoint(input, requireInput, requireModel, saved)
+	if err != nil {
+		return ByokEndpoint{}, err
+	}
+	if endpoint.ModelID != "" && !validByokSelectorLength(endpoint.ModelID) {
+		return ByokEndpoint{}, &ModelSourceError{Code: "BYOK_INVALID_CONFIG", Message: "Model ID exceeds the supported length."}
+	}
+	return endpoint, nil
 }
 
 func resolveEndpoint(input *wire.ByokConfigInput, requireInput, requireModel bool, saved *ByokCredentials) (ByokEndpoint, error) {

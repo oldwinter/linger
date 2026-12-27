@@ -26,7 +26,7 @@ components:
       description: >-
         Where the Computer loaded this executable plugin definition from:
         builtin (curated in the Daemon) or local (an owner-only manifest in
-        ~/.linger/plugins/). Executable commands never come from the network.
+        ~/.lingerx/plugins/). Executable commands never come from the network.
       type: string
       enum: [builtin, local]
       x-enum-varnames:

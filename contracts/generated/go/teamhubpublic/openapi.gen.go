@@ -29356,7 +29356,7 @@ type LocalComputerPlugin struct {
 	PluginVersion *string        `json:"plugin_version,omitempty"`
 	Skills        *[]PluginSkill `json:"skills,omitempty"`
 
-	// Source Where the Computer loaded this executable plugin definition from: builtin (curated in the Daemon) or local (an owner-only manifest in ~/.linger/plugins/). Executable commands never come from the network.
+	// Source Where the Computer loaded this executable plugin definition from: builtin (curated in the Daemon) or local (an owner-only manifest in ~/.lingerx/plugins/). Executable commands never come from the network.
 	Source PluginSource `json:"source"`
 
 	// Status A disabled package has not been probed. Discovered means an HTTP server advertised tools without authenticating an account. Ready reports a successful probe, not permission for every operation.
@@ -35525,7 +35525,7 @@ type PluginSkill struct {
 	Name        string `json:"name"`
 }
 
-// PluginSource Where the Computer loaded this executable plugin definition from: builtin (curated in the Daemon) or local (an owner-only manifest in ~/.linger/plugins/). Executable commands never come from the network.
+// PluginSource Where the Computer loaded this executable plugin definition from: builtin (curated in the Daemon) or local (an owner-only manifest in ~/.lingerx/plugins/). Executable commands never come from the network.
 type PluginSource string
 
 // PocketNote defines model for PocketNote.

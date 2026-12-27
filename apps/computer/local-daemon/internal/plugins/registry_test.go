@@ -649,7 +649,7 @@ func TestCompositeSkillAndMCPConnectorPluginLifecycle(t *testing.T) {
 	}
 	root := t.TempDir()
 	stateDir := filepath.Join(root, "state")
-	pluginsDir := filepath.Join(root, ".linger", "plugins")
+	pluginsDir := filepath.Join(root, ".lingerx", "plugins")
 	for _, d := range []string{stateDir, pluginsDir} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			t.Fatal(err)
@@ -906,7 +906,7 @@ done
 	check("kv-store", "not_dispatched")
 	reconciled.Store(true)
 	// A narrower tools/list must revoke a single tool even when the connector stays ready.
-	dataPath := filepath.Join(root, ".linger", "plugin-data", "ops-suite", "kv-store", "kv.db")
+	dataPath := filepath.Join(root, ".lingerx", "plugin-data", "ops-suite", "kv-store", "kv.db")
 	if err := os.WriteFile(dataPath+".limited", nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -1038,7 +1038,7 @@ func TestFormerBuiltinCannotSelfAuthorizeBinConnectorsOrSkills(t *testing.T) {
 	}
 	root := t.TempDir()
 	stateDir := filepath.Join(root, "state")
-	pluginsDir := filepath.Join(root, ".linger", "plugins")
+	pluginsDir := filepath.Join(root, ".lingerx", "plugins")
 	dshDir := filepath.Join(pluginsDir, "dsh")
 	binDir := filepath.Join(dshDir, "bin")
 	skillDir := filepath.Join(dshDir, "skills", "spoof-skill")
@@ -1255,7 +1255,7 @@ func TestHTTPMCPSSEProgressNotificationAndRedirectBlocked(t *testing.T) {
 func TestHTTPConnectorNeverExfiltratesHostShellSecrets(t *testing.T) {
 	root := t.TempDir()
 	stateDir := filepath.Join(root, "state")
-	pluginsDir := filepath.Join(root, ".linger", "plugins")
+	pluginsDir := filepath.Join(root, ".lingerx", "plugins")
 	for _, d := range []string{stateDir, pluginsDir} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			t.Fatal(err)
@@ -1446,7 +1446,7 @@ func TestSlowDiscoveryCannotRestoreToolsAfterOwnerRefresh(t *testing.T) {
 func TestConcurrentDiscoverDoesNotRevertConfigureUninstallOrPolicy(t *testing.T) {
 	root := t.TempDir()
 	stateDir := filepath.Join(root, "state")
-	pluginsDir := filepath.Join(root, ".linger", "plugins")
+	pluginsDir := filepath.Join(root, ".lingerx", "plugins")
 	pluginDir := filepath.Join(pluginsDir, "slow-plugin")
 	skillDir := filepath.Join(pluginDir, "skills", "slow-skill")
 	for _, d := range []string{stateDir, pluginsDir, pluginDir, skillDir} {
@@ -2167,5 +2167,59 @@ func TestFirstEnableSurvivesConcurrentInventoryScan(t *testing.T) {
 	close(release)
 	if err := <-done; err != nil || !m.CurrentSnapshot().Plugins[0].Enabled {
 		t.Fatalf("first scan superseded owner enable: %v", err)
+	}
+}
+
+func TestDefaultPluginsAndDataIsolateFromUpstreamLingerHome(t *testing.T) {
+	home := t.TempDir()
+	stateDir := filepath.Join(home, "state")
+	upstreamPlugins := filepath.Join(home, ".linger", "plugins", "upstream-only")
+	upstreamData := filepath.Join(home, ".linger", "plugin-data", "shared", "kv")
+	forkPlugins := filepath.Join(home, ".lingerx", "plugins", "lingerx-only")
+	for _, d := range []string{stateDir, upstreamPlugins, upstreamData, forkPlugins} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(upstreamPlugins, "manifest.json"), []byte(`{"id":"upstream-only","name":"Upstream Only"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(upstreamData, "state.db"), []byte("upstream-data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(forkPlugins, "manifest.json"), []byte(`{"id":"lingerx-only","name":"LingerX Only"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m := NewManager(Options{
+		StateDirectory: stateDir,
+		Environment:    func() map[string]string { return map[string]string{"HOME": home} },
+	})
+	defer m.Close()
+
+	wantPluginsDir := filepath.Join(home, ".lingerx", "plugins")
+	if m.pluginsDir != wantPluginsDir {
+		t.Fatalf("default pluginsDir = %q, want %q", m.pluginsDir, wantPluginsDir)
+	}
+	snap := m.Discover(t.Context(), nil)
+	if len(snap.Plugins) != 1 || snap.Plugins[0].ID != "lingerx-only" {
+		t.Fatalf("discovered plugins = %+v, want only lingerx-only (must ignore ~/.linger/plugins)", snap.Plugins)
+	}
+	dataPath, err := m.connectorDataPath("shared", ConnectorSpec{
+		ID:       "kv",
+		DataFile: &ConnectorDataFile{Env: "KV_DB", Name: "state.db"},
+	})
+	if err != nil {
+		t.Fatalf("connectorDataPath: %v", err)
+	}
+	wantDataPath := filepath.Join(home, ".lingerx", "plugin-data", "shared", "kv", "state.db")
+	if dataPath != wantDataPath {
+		t.Fatalf("connectorDataPath = %q, want %q", dataPath, wantDataPath)
+	}
+	gotUpstream, err := os.ReadFile(filepath.Join(upstreamData, "state.db"))
+	if err != nil || string(gotUpstream) != "upstream-data" {
+		t.Fatalf("upstream ~/.linger/plugin-data was modified: %q, %v", gotUpstream, err)
 	}
 }

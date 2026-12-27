@@ -354,12 +354,13 @@ func (p *byokPathProxy) PiBaseURL(protocol string) string {
 func (m *ModelSource) IsLocalPiProxy(baseURL string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	p := m.byokProxy
-	if p == nil || p.PiBaseURL(p.creds.Protocol) != baseURL {
-		return false
+	for _, p := range m.byokProxies {
+		if p != nil && p.PiBaseURL(p.creds.Protocol) == baseURL {
+			target, err := url.Parse(p.creds.RequestURL())
+			return err == nil && isLoopbackHostname(target.Hostname())
+		}
 	}
-	target, err := url.Parse(p.creds.RequestURL())
-	return err == nil && isLoopbackHostname(target.Hostname())
+	return false
 }
 
 // Matches reports whether this proxy serves the exact same BYOK target and

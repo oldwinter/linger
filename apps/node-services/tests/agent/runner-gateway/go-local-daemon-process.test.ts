@@ -4114,7 +4114,7 @@ processTest(
           ownerActorId,
           pluginId: "notes",
         };
-        const plugin = path.join(h.root, ".linger", "plugins", "notes");
+        const plugin = path.join(h.root, ".lingerx", "plugins", "notes");
         const skill = path.join(plugin, "skills", "notes", "SKILL.md");
         const mounted = path.join(
           h.root,

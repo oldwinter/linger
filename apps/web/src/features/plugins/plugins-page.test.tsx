@@ -160,7 +160,7 @@ describe("PluginsPage", () => {
     fireEvent.click(screen.getByRole("button", { name: "Uninstall damaged" }));
     const dialog = await screen.findByRole("dialog");
     expect(dialog).toHaveTextContent(
-      "~/.linger/plugins/.removed-damaged-*/package",
+      "~/.lingerx/plugins/.removed-damaged-*/package",
     );
     expect(dialog).not.toHaveTextContent("will be lost");
   });

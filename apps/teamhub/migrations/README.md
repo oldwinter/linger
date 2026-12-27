@@ -88,17 +88,23 @@ whitelist function that uses the resulting schema.
 | 00939            | 01054        | channel_plugin_identifiers                 |
 | 00940            | 01055        | computer_plugin_inventory                  |
 
-Migration `01056` restores the union of upstream (`acp`) and fork-only
-(`gemini`, `cursor`, `opencode`, `hermes`, `dsh`) local runtimes on
-`agent_registrations_placement_check` (which unmodified upstream `01052`
-narrows), adds `acp` to `agent_registrations_pending_runtime_switch_check`,
+Narrow fork live-upgrade exception to `docs/upstream-sync.md` §3.1: unpublished
+migration `01052_allow_acp_local_runtime.sql` retains the five fork-only local
+runtimes (`gemini`, `cursor`, `opencode`, `hermes`, `dsh`) already permitted by
+`01034_allow_dsh_local_runtime.sql` alongside upstream `acp` on
+`agent_registrations_placement_check`. Keeping upstream `00937`'s 5-runtime
+list verbatim would cause PostgreSQL's immediate `ADD CONSTRAINT ... CHECK`
+validation to fail live Goose upgrades on existing fork databases that already
+contain non-revoked fork runtime rows (and reject concurrent writes before
+`01056` runs).
+
+Migration `01056` (`preserve_fork_local_runtimes_and_channels`) adds `acp` to
+the fork-only constraints `agent_registrations_pending_runtime_switch_check`,
 `system_model_routes_runtime_type_check`, and
-`local_computer_subscription_accounts_runtime_check`, and widens
+`local_computer_subscription_accounts_runtime_check`, idempotently asserts the
+10-runtime `agent_registrations_placement_check`, and widens
 `im_channel_pending_revokes_provider_check` to accept `plugin.<pkg>.<channel>`
-identifiers. Because `01052` keeps exact upstream bytes, existing fork
-databases that already hold rows with fork-only `local_runtime_type` values
-must run `01052` and `01056` carefully or temporarily reconcile those rows
-before applying `01052`.
+identifiers.
 
 Migration `01042` combines the fork steering, external-trigger and Routine
 folding checks from `01016` with the retry isolation added by `01041`.

@@ -734,3 +734,65 @@ func TestModelSourceRejectsCloudSelectorForPrivateServer(t *testing.T) {
 		t.Fatal("accepted a different model")
 	}
 }
+
+func TestValidModelSourceSwitchQualifiedSelectorLengthBoundaries(t *testing.T) {
+	t.Parallel()
+	pi := httpapi.ModelSourceRuntimePi
+	mkInput := func(modelID string) *httpapi.ByokInput {
+		return &httpapi.ByokInput{
+			BaseUrl:  "http://192.168.1.20:8000",
+			Path:     "/v1",
+			Endpoint: "/chat/completions",
+			Protocol: httpapi.ByokProtocolOpenaiChat,
+			ModelId:  modelID,
+		}
+	}
+
+	// Self-hosted standard ("localmodels-byok-<24hex>/", 42 chars): 78 passes (120), 79 fails (121).
+	if !validModelSourceSwitch(httpapi.ModelSourceSwitchRequest{
+		Mode:       httpapi.ModelSourceModeByok,
+		Runtime:    &pi,
+		SelfHosted: mkInput(strings.Repeat("a", 78)),
+	}) {
+		t.Fatal("expected 78-char self-hosted model_id (120-char qualified selector) to be valid")
+	}
+	if validModelSourceSwitch(httpapi.ModelSourceSwitchRequest{
+		Mode:       httpapi.ModelSourceModeByok,
+		Runtime:    &pi,
+		SelfHosted: mkInput(strings.Repeat("a", 79)),
+	}) {
+		t.Fatal("expected 79-char self-hosted model_id (121-char qualified selector) to be rejected before Computer apply")
+	}
+
+	// Self-hosted remote Kit ("localmodels-lib-remote.<24hex>/", 48 chars): 72 passes (120), 73 fails (121).
+	if !validModelSourceSwitch(httpapi.ModelSourceSwitchRequest{
+		Mode:       httpapi.ModelSourceModeLocal,
+		Runtime:    &pi,
+		SelfHosted: mkInput(strings.Repeat("k", 72)),
+	}) {
+		t.Fatal("expected 72-char remote Kit model_id (120-char qualified selector) to be valid")
+	}
+	if validModelSourceSwitch(httpapi.ModelSourceSwitchRequest{
+		Mode:       httpapi.ModelSourceModeLocal,
+		Runtime:    &pi,
+		SelfHosted: mkInput(strings.Repeat("k", 73)),
+	}) {
+		t.Fatal("expected 73-char remote Kit model_id (121-char qualified selector) to be rejected before Computer apply")
+	}
+
+	// Ordinary BYOK ("localmodels-byok/", 17 chars): 103 passes (120), 104 fails (121).
+	if !validModelSourceSwitch(httpapi.ModelSourceSwitchRequest{
+		Mode:    httpapi.ModelSourceModeByok,
+		Runtime: &pi,
+		Byok:    mkInput(strings.Repeat("b", 103)),
+	}) {
+		t.Fatal("expected 103-char BYOK model_id (120-char qualified selector) to be valid")
+	}
+	if validModelSourceSwitch(httpapi.ModelSourceSwitchRequest{
+		Mode:    httpapi.ModelSourceModeByok,
+		Runtime: &pi,
+		Byok:    mkInput(strings.Repeat("b", 104)),
+	}) {
+		t.Fatal("expected 104-char BYOK model_id (121-char qualified selector) to be rejected before Computer apply")
+	}
+}
