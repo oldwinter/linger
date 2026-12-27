@@ -1211,7 +1211,11 @@ describe("soak probe error budget", () => {
       );
     };
     const pendingWrites = new Set<Promise<void>>();
-    const trackWrite = (fn: (done: () => void) => void) => {
+    const trackWrite = (
+      req: IncomingMessage,
+      res: ServerResponse,
+      fn: (done: () => void) => void,
+    ) => {
       const p = new Promise<void>((resolve) => {
         let settled = false;
         const done = () => {
@@ -1219,12 +1223,26 @@ describe("soak probe error budget", () => {
           settled = true;
           resolve();
         };
-        fn(done);
+        try {
+          fn(done);
+        } catch (err) {
+          if (!isExpectedClientDisconnect(err, req, res)) {
+            unexpectedServerErrors.push(err);
+          }
+          if (!res.destroyed) {
+            res.destroy();
+          }
+          done();
+        }
       });
       pendingWrites.add(p);
-      void p.finally(() => {
-        pendingWrites.delete(p);
-      });
+      void p
+        .finally(() => {
+          pendingWrites.delete(p);
+        })
+        .catch(() => {
+          // p always resolves; guard cleanup chain against detached rejections.
+        });
     };
     const srv = createServer(async (req, res) => {
       try {
@@ -1308,7 +1326,7 @@ describe("soak probe error budget", () => {
           active === "big-header"
             ? `HTTP/1.1 200 OK\r\nX-Big: ${"a".repeat(40_000)}\r\nContent-Length: 2\r\n\r\n{}`
             : `HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\nX-Big: ${"a".repeat(40_000)}\r\n\r\n`;
-        trackWrite((done) => {
+        trackWrite(req, res, (done) => {
           sock.once("close", done);
           sock.write(payload, (err) => {
             sock.off("close", done);
@@ -1330,7 +1348,7 @@ describe("soak probe error budget", () => {
         });
         return;
       }
-      trackWrite((done) => {
+      trackWrite(req, res, (done) => {
         let writeErrored = false;
         const onError = (err: Error) => {
           writeErrored = true;
