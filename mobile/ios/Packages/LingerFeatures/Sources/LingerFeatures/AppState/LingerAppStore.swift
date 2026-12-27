@@ -317,7 +317,7 @@ public final class LingerAppStore {
     public let audioFocusCoordinator: AudioFocusCoordinator
     public let voiceAudioSessionManager: any VoiceAudioSessionManaging
     public private(set) var voiceController: VoiceSessionController
-    internal var activeVoiceWorkspaceLease: (sessionId: String, lease: WorkspaceLease)?
+    internal var activeVoiceWorkspaceLease: ActiveVoiceWorkspaceLease?
     public private(set) var companionSurfacesController: CompanionSurfacesController
     public private(set) var worldRadioController: WorldRadioController
     public var commuteCreationTarget: (roomId: String, messageId: String)?
@@ -1233,10 +1233,18 @@ public final class LingerAppStore {
 
                 // Reconcile multi-host / multi-account isolation boundary
                 let scopeKey = decodedCore.identityScopeKey(nativeCoreActive: diagnostics.isNativeActive)
-                let purged = isolation.reconcile(with: scopeKey, biometricLocked: lockController.isLocked)
+                let lockedNow = lockController.isLocked || decodedCore.biometricLocked
+                let purged = isolation.reconcile(with: scopeKey, biometricLocked: lockedNow)
+                let keepActiveVoice = shouldPreserveActiveVoiceAcrossSnapshot(
+                    decodedCore: decodedCore,
+                    scopeKey: scopeKey,
+                    biometricLocked: lockedNow
+                )
                 if purged {
                     clearWave3TransientChatState()
-                    clearWave8VoiceAndCompanionState()
+                    clearWave8VoiceAndCompanionState(preserveActiveVoiceCall: keepActiveVoice)
+                } else if activeVoiceWorkspaceLease != nil && !keepActiveVoice {
+                    clearWave8VoiceAndCompanionState(preserveActiveVoiceCall: false)
                 }
                 if workspaceLease == nil,
                    !decodedCore.biometricLocked,

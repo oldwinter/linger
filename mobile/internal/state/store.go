@@ -970,7 +970,43 @@ func (s *AppStore) SetBiometricLocked(locked bool) {
 	s.setBiometricLockedLocked(locked)
 	resume := !locked && s.client != nil && s.online && s.identityHostID != ""
 	ctx := s.connSessionCtx
+	var (
+		reconcileClient *api.Client
+		reconcileGen    uint64
+		reconcileEpoch  uint64
+		reconcileCtx    context.Context
+	)
+	if !locked && !s.suspended && s.client != nil &&
+		s.phase != PhaseExpired && s.relayPendingCode == "" &&
+		s.activeRouteTier != "" && s.activeRouteTier != relaytransport.RouteLAN {
+		reconcileClient = s.client
+		reconcileGen = s.connGen
+		reconcileEpoch = s.resumeEpoch
+		if s.connSessionCtx != nil {
+			reconcileCtx = s.connSessionCtx
+		} else {
+			reconcileCtx = context.Background()
+		}
+	}
 	s.mu.Unlock()
+	if reconcileClient != nil && reconcileCtx.Err() == nil &&
+		reconcileClient.ActiveRouteTier() == relaytransport.RouteLAN {
+		diag := reconcileClient.RouteDiagnostics()
+		s.publishUpgradedRoute(
+			reconcileGen,
+			reconcileEpoch,
+			reconcileClient,
+			diag,
+			diag.LastTransition,
+			reconcileCtx,
+			reconcileCtx,
+			func() bool {
+				return reconcileCtx.Err() == nil &&
+					!s.suspendedAtomic.Load() &&
+					s.resumeEpochAtomic.Load() == reconcileEpoch
+			},
+		)
+	}
 	if resume && ctx != nil {
 		s.bgWG.Go(func() { s.resumeWorkspace(ctx) })
 	}

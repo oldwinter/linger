@@ -219,25 +219,46 @@ internal class SafeLockFrameCommitGate {
     }
 }
 
-/** Unique identity of one launched `BiometricPrompt` attempt. */
+/** Unique identity of one launched unlock prompt attempt. */
 internal data class BiometricPromptLaunch(
     val attemptId: Long,
     val generation: Long,
+    val ownedCredentialActivityLaunch: Boolean = false,
+)
+
+/** Outcome of a terminal callback delivered by AndroidX `BiometricPrompt` or `ConfirmDeviceCredential`. */
+internal data class BiometricPromptTerminalResult(
+    val verifiedGeneration: Long?,
+    val shouldLaunchPendingRetry: Boolean,
+    val pendingRetryUseCredential: Boolean,
+    val launchAttemptWasActive: Boolean,
 )
 
 /**
- * Tracks one in-flight AndroidX `BiometricPrompt` round trip keyed by a unique monotonic
- * `attemptId` so:
- * 1. API 26–28's separate `ConfirmDeviceCredential` Activity handoff (one legitimate
- *    `MainActivity.onStop()` before `onActivityResult`) preserves `launchedGeneration`;
- * 2. Any second stop, API 29+ stop, cancel, or unresolved resume invalidates the attempt;
- * 3. Delayed callbacks from an invalidated earlier attempt A (`attemptId != activeAttemptId`)
- *    are strict no-ops and NEVER consume or clobber a newer retry attempt B!
+ * Tracks one in-flight Android unlock round trip keyed by a unique monotonic `attemptId` so:
+ * 1. ONLY an explicitly launched API 26–28 `ConfirmDeviceCredential` Activity
+ *    (`ownedCredentialActivityLaunch == true`) exempts its single non-config `MainActivity.onStop()`;
+ *    in-process biometric prompts (`ownedCredentialActivityLaunch == false`, even on API 26–28)
+ *    ALWAYS cancel and bump `biometricPromptGeneration` on `onStop()`;
+ * 2. Any second stop, API 29+ stop, cancel, or unresolved credential return invalidates the attempt;
+ * 3. While an older AndroidX `BiometricPrompt` attempt A has not yet delivered its terminal
+ *    callback (`awaitingBiometricTerminalAttemptId != 0L`), `requestPromptLaunch` NEVER constructs
+ *    a new `BiometricPrompt` B (preventing AndroidX Biometric 1.1.0's shared `BiometricViewModel`
+ *    `clientCallback` rebind race), instead deferring retry B until A's terminal callback drains!
  */
 internal class BiometricPromptRoundTripTracker {
     private var nextAttemptId: Long = 0L
 
     var activeAttemptId: Long = 0L
+        private set
+
+    var awaitingBiometricTerminalAttemptId: Long = 0L
+        private set
+
+    var pendingRetryAfterTerminal: Boolean = false
+        private set
+
+    var pendingRetryUseCredential: Boolean = false
         private set
 
     var promptInFlight: Boolean = false
@@ -249,16 +270,41 @@ internal class BiometricPromptRoundTripTracker {
     var credentialStopConsumed: Boolean = false
         private set
 
-    private var allowOneCredentialStop: Boolean = false
+    var ownedCredentialActivityLaunch: Boolean = false
+        private set
 
-    fun onPromptLaunched(generation: Long, sdkInt: Int): BiometricPromptLaunch {
+    fun isAwaitingBiometricTerminalCallback(): Boolean = awaitingBiometricTerminalAttemptId != 0L
+
+    /**
+     * Attempts to allocate a fresh unlock launch. Returns `null` (and queues a pending retry)
+     * whenever an earlier AndroidX `BiometricPrompt` attempt has not yet delivered its terminal
+     * callback so callers NEVER rebind `BiometricViewModel.clientCallback` while A is terminating.
+     */
+    fun requestPromptLaunch(
+        generation: Long,
+        ownedCredentialActivityLaunch: Boolean = false,
+    ): BiometricPromptLaunch? {
+        if (awaitingBiometricTerminalAttemptId != 0L) {
+            pendingRetryAfterTerminal = true
+            pendingRetryUseCredential = ownedCredentialActivityLaunch
+            return null
+        }
         val attemptId = ++nextAttemptId
         activeAttemptId = attemptId
         promptInFlight = true
         launchedGeneration = generation
-        allowOneCredentialStop = sdkInt < ANDROID_Q_API_LEVEL
+        this.ownedCredentialActivityLaunch = ownedCredentialActivityLaunch
         credentialStopConsumed = false
-        return BiometricPromptLaunch(attemptId = attemptId, generation = generation)
+        pendingRetryAfterTerminal = false
+        pendingRetryUseCredential = false
+        if (!ownedCredentialActivityLaunch) {
+            awaitingBiometricTerminalAttemptId = attemptId
+        }
+        return BiometricPromptLaunch(
+            attemptId = attemptId,
+            generation = generation,
+            ownedCredentialActivityLaunch = ownedCredentialActivityLaunch,
+        )
     }
 
     fun isAttemptActive(attemptId: Long): Boolean =
@@ -266,52 +312,108 @@ internal class BiometricPromptRoundTripTracker {
 
     /**
      * Called from `MainActivity.onStop()`. Returns `true` when the caller MUST bump
-     * `biometricPromptGeneration` (normal backgrounding, API 29+, second stop, or config
-     * change), or `false` ONLY when absorbing the single legitimate API 26–28 credential stop.
+     * `biometricPromptGeneration` (normal backgrounding, any in-process biometric prompt
+     * including API 26–28 fingerprint dialogs, API 29+, second stop, or config change), or
+     * `false` ONLY when absorbing the single stop of an explicitly launched
+     * `ConfirmDeviceCredential` Activity (`ownedCredentialActivityLaunch == true`).
      */
     fun onActivityStop(isChangingConfigurations: Boolean): Boolean {
-        if (promptInFlight && allowOneCredentialStop && !credentialStopConsumed && !isChangingConfigurations) {
+        if (promptInFlight && ownedCredentialActivityLaunch && !credentialStopConsumed && !isChangingConfigurations) {
             credentialStopConsumed = true
             return false
         }
-        reset()
+        // Invalidate the active attempt and clear any pre-stop pending retry, while retaining
+        // awaitingBiometricTerminalAttemptId until AndroidX BiometricPrompt's terminal callback
+        // drains so a post-resume retry cannot overwrite BiometricViewModel.clientCallback.
+        activeAttemptId = 0L
+        promptInFlight = false
+        launchedGeneration = 0L
+        ownedCredentialActivityLaunch = false
+        credentialStopConsumed = false
+        pendingRetryAfterTerminal = false
+        pendingRetryUseCredential = false
         return true
     }
 
     /**
-     * Called when a `BiometricPrompt` instance bound to [attemptId] delivers a terminal result.
-     * Callbacks from superseded attempts (`attemptId != activeAttemptId`) return `null` as a
-     * strict no-op without mutating any newer active attempt.
+     * Called unconditionally when a `BiometricPrompt` or `ConfirmDeviceCredential` launch bound
+     * to [attemptId] delivers its terminal result (`onAuthenticationSucceeded`,
+     * `onAuthenticationError`, or `ActivityResult`).
+     *
+     * Superseded attempts (`attemptId != activeAttemptId`) always yield `verifiedGeneration = null`
+     * while clearing `awaitingBiometricTerminalAttemptId` and signaling any queued retry B.
      */
-    fun onPromptFinished(attemptId: Long, succeeded: Boolean): Long? {
-        if (!isAttemptActive(attemptId)) {
-            return null
+    fun onPromptTerminalCallback(attemptId: Long, succeeded: Boolean): BiometricPromptTerminalResult {
+        val wasActive = isAttemptActive(attemptId)
+        val validGen = if (wasActive && succeeded) launchedGeneration else null
+        if (wasActive) {
+            activeAttemptId = 0L
+            promptInFlight = false
+            launchedGeneration = 0L
+            ownedCredentialActivityLaunch = false
+            credentialStopConsumed = false
         }
-        val validGen = if (succeeded) launchedGeneration else null
-        reset()
-        return validGen
+        var launchRetry = false
+        var retryCredential = false
+        if (attemptId > 0L && attemptId == awaitingBiometricTerminalAttemptId) {
+            awaitingBiometricTerminalAttemptId = 0L
+            launchRetry = pendingRetryAfterTerminal
+            retryCredential = pendingRetryUseCredential
+            pendingRetryAfterTerminal = false
+            pendingRetryUseCredential = false
+        }
+        return BiometricPromptTerminalResult(
+            verifiedGeneration = validGen,
+            shouldLaunchPendingRetry = launchRetry,
+            pendingRetryUseCredential = retryCredential,
+            launchAttemptWasActive = wasActive,
+        )
     }
 
-    fun isAwaitingCredentialReturn(): Boolean = promptInFlight && credentialStopConsumed
+    /**
+     * Safe FIFO drain fallback invoked only after the Main Looper queue drains and
+     * `BiometricFragment` is confirmed absent for an already-invalidated attempt.
+     */
+    fun onBiometricTerminalDrainedWithoutCallback(attemptId: Long): Pair<Boolean, Boolean> {
+        if (attemptId <= 0L || attemptId != awaitingBiometricTerminalAttemptId || isAttemptActive(attemptId)) {
+            return false to false
+        }
+        awaitingBiometricTerminalAttemptId = 0L
+        val launchRetry = pendingRetryAfterTerminal
+        val retryCredential = pendingRetryUseCredential
+        pendingRetryAfterTerminal = false
+        pendingRetryUseCredential = false
+        return launchRetry to retryCredential
+    }
+
+    fun isAwaitingCredentialReturn(): Boolean =
+        promptInFlight && ownedCredentialActivityLaunch && credentialStopConsumed
 
     /**
-     * Expires an API 26–28 credential handoff for [attemptId] that returned to `onResume()`
-     * without delivering `onAuthenticationSucceeded`. Returns `true` if caller MUST bump
-     * `biometricPromptGeneration`.
+     * Expires an explicit `ConfirmDeviceCredential` Activity handoff for [attemptId] that
+     * returned to `onResume()` without delivering `Activity.RESULT_OK`. Returns `true` if caller
+     * MUST bump `biometricPromptGeneration`.
      */
     fun expireUnresolvedCredentialReturn(attemptId: Long = activeAttemptId): Boolean {
-        if (!isAttemptActive(attemptId) || !credentialStopConsumed) {
+        if (!isAttemptActive(attemptId) || !ownedCredentialActivityLaunch || !credentialStopConsumed) {
             return false
         }
-        reset()
+        activeAttemptId = 0L
+        promptInFlight = false
+        launchedGeneration = 0L
+        ownedCredentialActivityLaunch = false
+        credentialStopConsumed = false
         return true
     }
 
     fun reset() {
         activeAttemptId = 0L
+        awaitingBiometricTerminalAttemptId = 0L
+        pendingRetryAfterTerminal = false
+        pendingRetryUseCredential = false
         promptInFlight = false
         launchedGeneration = 0L
-        allowOneCredentialStop = false
+        ownedCredentialActivityLaunch = false
         credentialStopConsumed = false
     }
 
@@ -413,6 +515,37 @@ internal class NativeBiometricLockSyncTracker {
         if (reservedUnlockSeq > 0L && pendingUnlockSeq == reservedUnlockSeq) {
             pendingUnlockSeq = 0L
         }
+    }
+
+    /**
+     * Atomically cancels [rejectedUnlockSeq] (if still pending) and issues a sequence-protected
+     * compensating native lock token on Main after a stale unlock is rejected.
+     *
+     * - If a newer unlock B has already reserved a higher sequence (`pendingUnlockSeq != 0L` and
+     *   `!= rejectedUnlockSeq`) or already committed (`!desiredLocked`), returns `0L` so the
+     *   stale rejection NEVER re-locks UI or Go behind B's back.
+     * - If [rejectedUnlockSeq] was still the active reservation, clears it and advances
+     *   `latestSeq` under `desiredLocked = true`.
+     * - If a newer `beginSync(true)` already superseded [rejectedUnlockSeq], shares its live
+     *   `latestSeq` so any subsequent unlock B automatically retires this compensating lock
+     *   via `shouldDispatch(relockSeq)` inside `snapshotLock`.
+     */
+    @Synchronized
+    fun cancelUnlockAndRequestCompensatingLock(rejectedUnlockSeq: Long): Long {
+        if (rejectedUnlockSeq > 0L && pendingUnlockSeq == rejectedUnlockSeq) {
+            pendingUnlockSeq = 0L
+            desiredLocked = true
+            latestSeq += 1L
+            confirmedLockedSeq = 0L
+            return latestSeq
+        }
+        if (!desiredLocked || pendingUnlockSeq != 0L) {
+            return 0L
+        }
+        if (latestSeq == 0L) {
+            latestSeq += 1L
+        }
+        return latestSeq
     }
 
     @Synchronized

@@ -440,6 +440,23 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         cancelNativeUnlockReservation = { reservedSeq ->
             nativeBiometricLockTracker.cancelUnlockReservation(reservedSeq)
         },
+        requestCompensatingNativeLockSeq = { rejectedSeq ->
+            nativeBiometricLockTracker.cancelUnlockAndRequestCompensatingLock(rejectedSeq)
+        },
+        shouldDispatchCompensatingNativeLock = { lockSeq, uiLocked ->
+            nativeBiometricLockTracker.shouldDispatch(
+                seq = lockSeq,
+                locked = true,
+                currentUiLocked = uiLocked,
+            )
+        },
+        markCompensatingNativeLockDispatched = { lockSeq, ok ->
+            nativeBiometricLockTracker.markDispatched(
+                seq = lockSeq,
+                locked = true,
+                ok = ok,
+            )
+        },
         permitsHost = ::permitsHost,
         useClient = { block -> voiceClient.start(block) },
         changeClient = { block ->

@@ -3555,6 +3555,7 @@
 "settings_lock_unavailable_error" = "此设备的屏幕锁或生物识别当前不可用。";
 "settings_lock_unavailable_subtitle" = "此设备未再配置屏幕锁。";
 "settings_lock_unlock" = "解锁";
+"settings_lock_use_passcode" = "使用设备密码";
 "settings_return_sends_hint" = "关闭后，回车键换行，点击发送按钮发送。";
 "settings_return_sends_label" = "回车键发送";
 "settings_rotate_body" = "桌面端会为此设备签发新令牌，旧令牌将立即失效。";

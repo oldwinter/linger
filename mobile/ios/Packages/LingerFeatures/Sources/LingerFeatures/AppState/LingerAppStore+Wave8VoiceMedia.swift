@@ -5,6 +5,12 @@ import LingerDomain
 
 // MARK: - Wave 8 LiveKit Voice, QuickTalk, Briefing, World Radio & Pinned Cards Store Extension
 
+internal struct ActiveVoiceWorkspaceLease {
+    let sessionId: String
+    let lease: WorkspaceLease
+    let ownerScope: WorkIdentityScopeKey
+}
+
 extension LingerAppStore {
     // MARK: - Live Voice Entry Points
 
@@ -65,7 +71,8 @@ extension LingerAppStore {
                !sid.isEmpty,
                let voiceLease = WorkspaceLease(scope: workspace.scope, generation: workspace.generation)
             {
-                retainActiveVoiceWorkspaceLease(sessionId: sid, lease: voiceLease)
+                let ownerScope = core.identityScopeKey(nativeCoreActive: diagnostics.isNativeActive)
+                retainActiveVoiceWorkspaceLease(sessionId: sid, lease: voiceLease, ownerScope: ownerScope)
             } else {
                 clearActiveVoiceWorkspaceLease(for: nil)
             }
@@ -266,9 +273,17 @@ extension LingerAppStore {
         companionSurfacesController.syncScope(scopeKey)
     }
 
-    internal func retainActiveVoiceWorkspaceLease(sessionId: String, lease: WorkspaceLease) {
+    internal func retainActiveVoiceWorkspaceLease(
+        sessionId: String,
+        lease: WorkspaceLease,
+        ownerScope: WorkIdentityScopeKey
+    ) {
         activeVoiceWorkspaceLease?.lease.invalidate()
-        activeVoiceWorkspaceLease = (sessionId: sessionId, lease: lease)
+        activeVoiceWorkspaceLease = ActiveVoiceWorkspaceLease(
+            sessionId: sessionId,
+            lease: lease,
+            ownerScope: ownerScope
+        )
     }
 
     internal func voiceDispatchLease(for sessionId: String) -> WorkspaceLease? {
@@ -289,11 +304,79 @@ extension LingerAppStore {
         }
     }
 
-    public func clearWave8VoiceAndCompanionState() {
-        clearActiveVoiceWorkspaceLease(for: nil)
-        voiceController.endCall(notifyBackend: false)
+    /// Returns `true` ONLY when an active live voice call may safely retain its voice-only
+    /// workspace lease across a biometric-lock snapshot redaction, post-unlock identity
+    /// re-verification on the same host, or same-owner restoration. Any host switch, unpair,
+    /// disconnect, expiry, demo toggle, relay re-approval, or account/tenant/actor/workspace
+    /// mismatch returns `false` so the active voice lease and call are immediately torn down.
+    internal func shouldPreserveActiveVoiceAcrossSnapshot(
+        decodedCore: CoreScopeDTO,
+        scopeKey: WorkIdentityScopeKey,
+        biometricLocked: Bool
+    ) -> Bool {
+        guard let retained = activeVoiceWorkspaceLease, retained.lease.isCurrent else {
+            return false
+        }
+        let owner = retained.ownerScope
+        if decodedCore.demoMode || owner.demoMode {
+            return false
+        }
+        if decodedCore.phase == "disconnected" || decodedCore.phase == "expired" {
+            return false
+        }
+        if !decodedCore.relayPendingCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return false
+        }
+        guard let ownerHostId = owner.hostId, !ownerHostId.isEmpty,
+              let incomingHostId = decodedCore.activeHost?.id.trimmingCharacters(in: .whitespacesAndNewlines),
+              !incomingHostId.isEmpty,
+              incomingHostId == ownerHostId
+        else {
+            return false
+        }
+        if let incomingAcc = scopeKey.accountId, !incomingAcc.isEmpty,
+           let ownerAcc = owner.accountId, !ownerAcc.isEmpty,
+           incomingAcc != ownerAcc
+        {
+            return false
+        }
+        if let incomingTenant = scopeKey.tenantId, !incomingTenant.isEmpty,
+           let ownerTenant = owner.tenantId, !ownerTenant.isEmpty,
+           incomingTenant != ownerTenant
+        {
+            return false
+        }
+        if let incomingActor = scopeKey.actorId, !incomingActor.isEmpty,
+           let ownerActor = owner.actorId, !ownerActor.isEmpty,
+           incomingActor != ownerActor
+        {
+            return false
+        }
+        if let incomingWorkspace = scopeKey.workspaceScope, !incomingWorkspace.isEmpty,
+           let ownerWorkspace = owner.workspaceScope, !ownerWorkspace.isEmpty,
+           incomingWorkspace != ownerWorkspace
+        {
+            return false
+        }
+        if biometricLocked {
+            return true
+        }
+        if decodedCore.workspaceVerified != true,
+           (scopeKey.workspaceScope?.isEmpty ?? true)
+        {
+            return true
+        }
+        return scopeKey.boundaryKey == owner.boundaryKey
+            && (owner.actorId == nil || scopeKey.actorId == owner.actorId)
+    }
+
+    public func clearWave8VoiceAndCompanionState(preserveActiveVoiceCall: Bool = false) {
+        if !preserveActiveVoiceCall {
+            clearActiveVoiceWorkspaceLease(for: nil)
+            voiceController.endCall(notifyBackend: false)
+            audioFocusCoordinator.reset()
+        }
         companionSurfacesController.reset()
-        audioFocusCoordinator.reset()
         commuteCreationTarget = nil
         debugOpenPinnedCardEditor = false
         _ = worldRadioController.pauseForAudioFocus()

@@ -678,3 +678,126 @@ func TestR4SnapshotConsistency(t *testing.T) {
 		t.Fatalf("expected reconciled UpgradeCount >= 1 on resume, got %d", snapResumed.RouteDiagnostics.UpgradeCount)
 	}
 }
+
+func TestR5LockedResume(t *testing.T) {
+	var failPrimary atomic.Bool
+	failPrimary.Store(true)
+
+	lanSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if failPrimary.Load() {
+			if hj, ok := w.(http.Hijacker); ok {
+				if conn, _, hErr := hj.Hijack(); hErr == nil {
+					_ = conn.Close()
+					return
+				}
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"host_id":"host_locked_resume","host_name":"Studio","protocol_version":1}`))
+	}))
+	defer lanSrv.Close()
+
+	fallbackSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"host_id":"host_locked_resume","host_name":"Studio","protocol_version":1}`))
+	}))
+	defer fallbackSrv.Close()
+
+	cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+	prefs := cfgStore.Preferences()
+	prefs.BiometricLock = true
+	if err := cfgStore.SetPreferences(prefs); err != nil {
+		t.Fatalf("SetPreferences: %v", err)
+	}
+	host := config.HostProfile{
+		ID:             "host_locked_resume",
+		Name:           "Studio",
+		PrimaryURL:     lanSrv.URL,
+		TailscaleURL:   fallbackSrv.URL,
+		PreferredRoute: config.RoutePreferenceAuto,
+	}
+	if err := cfgStore.UpsertHost(host); err != nil {
+		t.Fatalf("UpsertHost: %v", err)
+	}
+	if err := cfgStore.SetActiveHost(host.ID); err != nil {
+		t.Fatalf("SetActiveHost: %v", err)
+	}
+
+	store := NewAppStore(Options{ConfigStore: cfgStore, DataDir: t.TempDir()})
+	defer store.Disconnect()
+	store.SetBiometricLocked(false)
+
+	const myGen = uint64(1)
+	client, err := api.NewClient(api.ClientConfig{
+		BaseURL:        lanSrv.URL,
+		FallbackURL:    fallbackSrv.URL,
+		AllowPlainHTTP: true,
+		PreferredRoute: relaytransport.RouteAuto,
+		Mode:           api.AuthModeCompanion,
+		Token:          "tok",
+		OnRouteChanged: func(via, ep string) { store.handleRouteChanged(myGen, via, ep) },
+		OnRouteEvent:   func(ev relaytransport.RouteEvent) { store.handleRouteEvent(myGen, ev) },
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	if _, err := client.ProbeAndSelectEndpoint(context.Background(), 500*time.Millisecond); err != nil {
+		t.Fatalf("initial failover ProbeAndSelectEndpoint: %v", err)
+	}
+	store.mu.Lock()
+	store.connGen = myGen
+	store.client = client
+	store.identityHostID = host.ID
+	store.phase = PhaseConnected
+	store.syncClientRouteLocked(client)
+	store.mu.Unlock()
+
+	// Bring LAN online and inject SetSuspended(true) (which also engages BiometricLock)
+	// right between client LAN commit and AppStore route publication.
+	failPrimary.Store(false)
+	store.testBeforeLANRoutePublish = func() {
+		store.SetSuspended(true)
+	}
+	if upgraded := store.TryLANUpgrade(context.Background()); upgraded {
+		t.Fatal("expected TryLANUpgrade == false when suspended+locked before publish")
+	}
+	store.testBeforeLANRoutePublish = nil
+
+	// Resume while STILL biometric-locked: LAN reconciliation must remain deferred while locked.
+	store.SetSuspended(false)
+	snapLockedResumed := store.Snapshot()
+	if snapLockedResumed.Suspended {
+		t.Fatal("expected snapLockedResumed.Suspended == false")
+	}
+	if !snapLockedResumed.BiometricLocked {
+		t.Fatal("expected snapLockedResumed.BiometricLocked == true")
+	}
+	if client.ActiveRouteTier() != relaytransport.RouteLAN {
+		t.Fatalf("expected underlying client already on lan, got %q", client.ActiveRouteTier())
+	}
+
+	// Unlock after 100ms: SetBiometricLocked(false) MUST reconcile the already-LAN client
+	// so both public ActiveRouteTier and committed RouteDiagnostics promote to lan!
+	time.Sleep(100 * time.Millisecond)
+	store.SetBiometricLocked(false)
+	snapUnlocked := store.Snapshot()
+	if snapUnlocked.Suspended {
+		t.Fatal("expected snapUnlocked.Suspended == false")
+	}
+	if snapUnlocked.BiometricLocked {
+		t.Fatal("expected snapUnlocked.BiometricLocked == false")
+	}
+	if snapUnlocked.ActiveRouteTier != relaytransport.RouteLAN {
+		t.Fatalf("expected reconciled ActiveRouteTier=lan after unlock, got %q", snapUnlocked.ActiveRouteTier)
+	}
+	if snapUnlocked.RouteDiagnostics.ActiveTier != relaytransport.RouteLAN {
+		t.Fatalf("expected reconciled RouteDiagnostics.ActiveTier=lan after unlock, got %q", snapUnlocked.RouteDiagnostics.ActiveTier)
+	}
+	if snapUnlocked.RouteDiagnostics.UpgradeCount < 1 {
+		t.Fatalf("expected reconciled UpgradeCount >= 1 after unlock, got %d", snapUnlocked.RouteDiagnostics.UpgradeCount)
+	}
+}

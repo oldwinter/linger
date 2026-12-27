@@ -965,7 +965,7 @@ func (s *AppStore) publishUpgradedRoute(
 	}
 	s.mu.Lock()
 	if s.connGen != connGen || s.client != client || s.phase == PhaseExpired ||
-		s.biometricLocked || s.suspended || s.resumeEpoch != targetEpoch ||
+		s.relayPendingCode != "" || s.biometricLocked || s.suspended || s.resumeEpoch != targetEpoch ||
 		ctx.Err() != nil || probeCtx.Err() != nil ||
 		(canInstall != nil && !canInstall()) {
 		s.mu.Unlock()

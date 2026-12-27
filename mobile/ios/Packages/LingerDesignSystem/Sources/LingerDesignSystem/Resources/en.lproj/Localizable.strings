@@ -3555,6 +3555,7 @@
 "settings_lock_unavailable_error" = "Screen lock or biometrics are unavailable on this device.";
 "settings_lock_unavailable_subtitle" = "Device screen lock is no longer configured.";
 "settings_lock_unlock" = "Unlock";
+"settings_lock_use_passcode" = "Use device passcode";
 "settings_return_sends_hint" = "When off, Return inserts a new line and the send button sends.";
 "settings_return_sends_label" = "Return key sends";
 "settings_rotate_body" = "The desktop issues a new token for this device and the old one stops working immediately.";
