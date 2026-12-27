@@ -2,11 +2,83 @@ package restartresume
 
 import (
 	"context"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 )
+
+func TestWorkSweepHandoffPreservesNextOwner(t *testing.T) {
+	t.Parallel()
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var active, calls atomic.Int32
+	svc := New(nil, Options{
+		StaggerMin: -1,
+		StaggerMax: -1,
+		TaskSweep: func(ctx context.Context) error {
+			if active.Add(1) != 1 {
+				t.Error("overlapping work sweeps")
+			}
+			defer active.Add(-1)
+			calls.Add(1)
+			select {
+			case entered <- struct{}{}:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			select {
+			case <-release:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		},
+	})
+	defer svc.Close()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	const rounds = 1000
+	for i := range rounds {
+		// Race the previous owner's return without waiting for its goroutine.
+		for {
+			svc.mu.Lock()
+			pending := svc.pendingWorkSweep
+			svc.mu.Unlock()
+			if !pending {
+				break
+			}
+			if ctx.Err() != nil {
+				t.Fatalf("round %d: owner did not release", i)
+			}
+			runtime.Gosched()
+		}
+		svc.scheduleWorkSettledSweep("tenant", "first")
+		for pass := range 2 {
+			select {
+			case <-entered:
+			case <-ctx.Done():
+				t.Fatalf("round %d, pass %d: dropped wakeup", i, pass)
+			}
+			if pass == 0 {
+				svc.scheduleWorkSettledSweep("tenant", "second")
+				svc.mu.Lock()
+				dirty := svc.pendingWorkSweep && svc.workSweepDirty
+				svc.mu.Unlock()
+				if !dirty {
+					t.Fatalf("round %d: lost next owner's queued sweep", i)
+				}
+			}
+			release <- struct{}{}
+		}
+	}
+	if got := calls.Load(); got != 2*rounds {
+		t.Fatalf("got %d sweeps, want %d", got, 2*rounds)
+	}
+}
 
 func TestOnAgentWorkSettledDoesNotDropWakeupDuringInFlightSweep(t *testing.T) {
 	t.Parallel()

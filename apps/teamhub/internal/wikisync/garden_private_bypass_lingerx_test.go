@@ -20,6 +20,10 @@ func TestPrivateGardenAllowlistBlocksPathNormalizationBypasses(t *testing.T) {
 		`topics\timeline\2026-12.md`,
 		"topics/../index.md",
 		"./index.md",
+		"%69ndex.md",
+		"topics/%69ndex",
+		"topics%2FIndex%2Emd",
+		"%63ontacts%2Fperson.md",
 	}
 
 	for _, p := range bypassPaths {

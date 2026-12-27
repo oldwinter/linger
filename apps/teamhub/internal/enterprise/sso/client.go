@@ -430,7 +430,7 @@ func (c *Client) fetchDiscovery(ctx context.Context) (*DiscoveryDocument, error)
 	}
 	req.Header.Set("Accept", "application/json")
 
-	resp, err := c.tokenHTTPClient.Do(req)
+	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrDiscoveryFailed, err)
 	}

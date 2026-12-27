@@ -44,10 +44,11 @@ var internalFrontmatterKeys = map[string]struct{}{
 	"recorded_at":        {},
 }
 
-func canonicalizeGardenPath(raw string) (cleaned string, segments []string, unsafe bool) {
+// The first path preserves the lookup key. Privacy checks inspect every form.
+func canonicalizeGardenPath(raw string) (cleaned []string, segments []string, unsafe bool) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
-		return "", nil, false
+		return []string{""}, nil, false
 	}
 	if strings.ContainsRune(trimmed, '\x00') || strings.ContainsRune(trimmed, '\\') {
 		unsafe = true
@@ -83,14 +84,12 @@ func canonicalizeGardenPath(raw string) (cleaned string, segments []string, unsa
 		if c == "." {
 			c = ""
 		}
-		if idx == 0 {
-			cleaned = c
-		}
+		candidates[idx] = c
 		for _, seg := range strings.Split(c, "/") {
 			addSeg(seg)
 		}
 	}
-	return cleaned, segments, unsafe
+	return candidates, segments, unsafe
 }
 
 // IsPermanentlyPrivateGardenPage reports whether a Wiki page belongs to a
@@ -101,10 +100,12 @@ func IsPermanentlyPrivateGardenPage(pageKey, collection string) bool {
 	if strings.ContainsRune(pageKey, '\x00') || strings.ContainsRune(collection, '\x00') {
 		return true
 	}
-	cleanedKey, keySegments, _ := canonicalizeGardenPath(pageKey)
-	if cleanedKey == "index.md" || cleanedKey == "index" ||
-		strings.HasSuffix(cleanedKey, "/index.md") || strings.HasSuffix(cleanedKey, "/index") {
-		return true
+	keys, keySegments, _ := canonicalizeGardenPath(pageKey)
+	for _, key := range keys {
+		switch path.Base(key) {
+		case "index.md", "index":
+			return true
+		}
 	}
 	for _, seg := range keySegments {
 		if _, blocked := privateGardenCollections[seg]; blocked {
@@ -294,8 +295,8 @@ func IsGardenPagePublishable(pageKey, collection, rawMarkdown string, publishApp
 // NormalizeGardenPageLookupKey normalizes a Wiki page key for allowlist lookup
 // (lowercased, canonical slashes, no leading slash, no trailing .md).
 func NormalizeGardenPageLookupKey(pageKey string) string {
-	cleaned, _, _ := canonicalizeGardenPath(pageKey)
-	cleaned = strings.TrimSuffix(cleaned, ".md")
+	keys, _, _ := canonicalizeGardenPath(pageKey)
+	cleaned := strings.TrimSuffix(keys[0], ".md")
 	cleaned = strings.TrimSuffix(cleaned, "/index")
 	return strings.TrimRight(cleaned, "/")
 }

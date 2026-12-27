@@ -343,13 +343,16 @@ func (s *Service) scheduleWorkSweep(tenantID, agentActorID string, fallbackDelay
 	s.mu.Unlock()
 
 	go func() {
+		defer s.wg.Done()
+		cleared := false
 		defer func() {
+			// Once ownership is released, a new sweep may already be pending.
+			if cleared {
+				return
+			}
 			s.mu.Lock()
-			s.pendingWorkSweep = false
-			s.workSweepDirty = false
-			s.workSweepFallback = 0
+			s.clearWorkSweepLocked()
 			s.mu.Unlock()
-			s.wg.Done()
 		}()
 		for {
 			s.mu.Lock()
@@ -389,15 +392,20 @@ func (s *Service) scheduleWorkSweep(tenantID, agentActorID string, fallbackDelay
 
 			s.mu.Lock()
 			if !s.workSweepDirty || s.closed || s.isShuttingDown() || s.ctx.Err() != nil {
-				s.pendingWorkSweep = false
-				s.workSweepDirty = false
-				s.workSweepFallback = 0
+				s.clearWorkSweepLocked()
+				cleared = true
 				s.mu.Unlock()
 				return
 			}
 			s.mu.Unlock()
 		}
 	}()
+}
+
+func (s *Service) clearWorkSweepLocked() {
+	s.pendingWorkSweep = false
+	s.workSweepDirty = false
+	s.workSweepFallback = 0
 }
 
 func (s *Service) remainingSettleDelay(computerID string, now time.Time) time.Duration {

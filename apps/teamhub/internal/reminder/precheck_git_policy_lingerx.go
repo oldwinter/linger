@@ -85,23 +85,7 @@ var bannedGitLongFlags = []string{
 	"--pager",
 	"--open-files-in-pager",
 	"--filters",
-}
-
-var abbreviatedBannedGitLongFlags = []struct {
-	full   string
-	minLen int
-}{
-	{"--open-files-in-pager", len("--open")},
-	{"--ext-diff", len("--ext-d")},
-	{"--ext-grep", len("--ext-g")},
-	{"--textconv", len("--textc")},
-	{"--paginate", len("--pagin")},
-	{"--contents", len("--con")},
-	{"--ignore-revs-file", len("--ignore-revs")},
-	{"--pathspec-from-file", len("--pathspec-fr")},
-	{"--exclude-from", len("--exclude-f")},
-	{"--exclude-per-directory", len("--exclude-p")},
-	{"--orderfile", len("--orderf")},
+	"--show-signature",
 }
 
 func buildValidatedPrecheckClause(op precheckChainOp, argv []string) (precheckClause, bool) {
@@ -202,12 +186,13 @@ func validateReadOnlyGitArgs(args []string) bool {
 		return false
 	}
 	subArgs := args[idx+1:]
+	checkPaths := slices.Contains([]string{"diff", "status", "ls-files", "ls-tree", "blame", "grep"}, subcommand)
 	afterDoubleDash := false
 	expectPathVal := false
 	for _, arg := range subArgs {
 		if expectPathVal {
 			expectPathVal = false
-			if isUnsafeGitPathOperand(arg) {
+			if strings.HasPrefix(arg, "-") || isUnsafeGitPathOperand(arg) {
 				return false
 			}
 			continue
@@ -229,11 +214,7 @@ func validateReadOnlyGitArgs(args []string) bool {
 			}
 			continue
 		}
-		if subcommand == "diff" || subcommand == "status" || subcommand == "ls-files" || subcommand == "ls-tree" || subcommand == "blame" {
-			if isUnsafeGitPathOperand(arg) {
-				return false
-			}
-		} else if afterDoubleDash && isUnsafeGitPathOperand(arg) {
+		if (checkPaths || afterDoubleDash) && isUnsafeGitPathOperand(arg) {
 			return false
 		}
 	}
@@ -241,15 +222,12 @@ func validateReadOnlyGitArgs(args []string) bool {
 }
 
 func isBannedReadOnlyGitFlag(subcommand, arg string) bool {
-	for _, prefix := range bannedGitLongFlags {
-		if arg == prefix || strings.HasPrefix(arg, prefix+"=") {
-			return true
-		}
-	}
 	flagName, _, _ := strings.Cut(arg, "=")
 	if strings.HasPrefix(flagName, "--") {
-		for _, abbr := range abbreviatedBannedGitLongFlags {
-			if len(flagName) >= abbr.minLen && strings.HasPrefix(abbr.full, flagName) {
+		// Git accepts unique prefixes. The shortest one depends on the
+		// subcommand and Git version, so reject every prefix of a banned name.
+		for _, banned := range bannedGitLongFlags {
+			if strings.HasPrefix(banned, flagName) {
 				return true
 			}
 		}
@@ -259,10 +237,7 @@ func isBannedReadOnlyGitFlag(subcommand, arg string) bool {
 	if len(arg) < 2 || arg[0] != '-' {
 		return false
 	}
-	if arg == "-c" || (strings.HasPrefix(arg, "-c") && len(arg) > 2 && arg != "-color") {
-		return true
-	}
-	if strings.HasPrefix(arg, "-o") || strings.HasPrefix(arg, "-O") || strings.HasPrefix(arg, "-X") {
+	if strings.HasPrefix(arg, "-O") || strings.HasPrefix(arg, "-X") {
 		return true
 	}
 	switch subcommand {
@@ -336,13 +311,17 @@ func isUnsafeGitPathOperand(arg string) bool {
 }
 
 func hardenGitPrecheckArgs(args []string) []string {
-	hardened := make([]string, 0, len(args)+10)
+	hardened := make([]string, 0, len(args)+17)
 	hardened = append(hardened,
 		"--no-pager",
 		"-c", "core.fsmonitor=false",
 		"-c", "diff.external=",
 		"-c", "core.pager=cat",
 		"-c", "pager.grep=false",
+		"-c", "log.showSignature=false",
+		"-c", "gpg.program=false",
+		"-c", "gpg.ssh.program=false",
+		"-c", "gpg.x509.program=false",
 	)
 	return append(hardened, args...)
 }
@@ -390,16 +369,10 @@ func extractEnvValue(vars []string, key string) string {
 }
 
 func hasUnsafeRawGitInvocation(command string) bool {
-	trimmed := strings.TrimSpace(command)
-	if trimmed == "" {
-		return false
-	}
-	// If the command is a standalone git invocation that failed read-only
-	// policy parsing, refuse execution rather than passing it to a shell.
-	if trimmed == "git" || strings.HasPrefix(trimmed, "git ") || strings.HasPrefix(trimmed, "git\t") {
-		return true
-	}
-	return false
+	// Only reached after policy parsing failed. Keep Git out of the legacy
+	// shell fallback even in chains, subshells and split quoted words.
+	unquoted := strings.NewReplacer("'", "", "\"", "", "\\", "").Replace(command)
+	return strings.Contains(strings.ToLower(unquoted), "git")
 }
 
 func runValidatedPrecheckClauses(

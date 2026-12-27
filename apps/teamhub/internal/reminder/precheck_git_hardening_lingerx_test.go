@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -25,6 +26,11 @@ func TestPrecheckPolicyRejectsDangerousGitFlags(t *testing.T) {
 		"git grep -f /etc/passwd needle",
 		"git grep --file=/etc/passwd needle",
 		"git grep --ext-grep needle",
+		"git grep root /etc/passwd",
+		"git grep root ../outside",
+		"git grep root C:/outside",
+		"git grep root -- ../outside",
+		"git grep --relative --open-files-in-pager=false needle",
 		"git diff --no-index --output=/tmp/out /etc/passwd /dev/null",
 		"git diff --no-index a.txt b.txt",
 		"git diff --output=/tmp/out",
@@ -39,6 +45,7 @@ func TestPrecheckPolicyRejectsDangerousGitFlags(t *testing.T) {
 		"git diff /etc/passwd /dev/null",
 		"git diff ../secret.txt README.md",
 		"git -c core.pager=sh status",
+		"git -c core.pager=cat diff",
 		"git --config=core.pager=sh status",
 		"git --git-dir=/tmp/repo status",
 		"git --work-tree=/tmp status",
@@ -46,6 +53,8 @@ func TestPrecheckPolicyRejectsDangerousGitFlags(t *testing.T) {
 		"git -C /tmp status",
 		"git status --paginate",
 		"git log --paginate",
+		"git log --show-signature",
+		"git log --show-sig",
 		"git blame -S /etc/passwd README.md",
 		"git blame -nS /etc/passwd README.md",
 		"git blame --contents=/etc/passwd README.md",
@@ -69,6 +78,11 @@ func TestPrecheckPolicyRejectsDangerousGitFlags(t *testing.T) {
 		"git diff --output-indicator-new=+ --quiet",
 		"git log -n 5 --oneline",
 		"git grep -n 'TODO'",
+		"git grep -c 'TODO'",
+		"git grep -o 'pattern'",
+		"git diff -c",
+		"git show -c",
+		"git log -c",
 		"git describe --contains HEAD",
 		"git -C subdir status --short",
 		"git show --stat HEAD",
@@ -77,6 +91,78 @@ func TestPrecheckPolicyRejectsDangerousGitFlags(t *testing.T) {
 		c := cmd
 		if _, err := normalizePrecheckCommand(&c); err != nil {
 			t.Errorf("normalizePrecheckCommand(%q) unexpected err=%v", cmd, err)
+		}
+	}
+}
+
+func TestPrecheckRejectsAbbreviatedAndChainedGitBeforeExecution(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a POSIX invocation marker")
+	}
+
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	env := []string{"HOME=" + dir, "PATH=" + dir + ":" + filepath.Dir(git)}
+	if err := os.WriteFile(filepath.Join(dir, "tracked.txt"), []byte("TODO\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"init", "-q"}, {"add", "tracked.txt"}} {
+		cmd := exec.CommandContext(t.Context(), git, args...)
+		cmd.Dir, cmd.Env = dir, env
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+	}
+
+	// Record any Git process start, even if the installed version rejects a flag.
+	marker := filepath.Join(dir, "invoked")
+	script := "#!/bin/sh\n: > invoked\nexec \"" + git + "\" \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(dir, "git"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	runner := NewPrecheckRunner(PrecheckRunnerConfig{
+		Enabled: true,
+		BaseEnv: func() []string { return env },
+	})
+	control := "git grep -c TODO tracked.txt"
+	if res, err := runner(t.Context(), Reminder{PrecheckCommand: &control}); err != nil || !res.Passed {
+		t.Fatalf("real Git control: %+v, %v", res, err)
+	}
+	if err := os.Remove(marker); err != nil {
+		t.Fatalf("control did not invoke Git: %v", err)
+	}
+
+	for _, raw := range []string{
+		"git grep --op=false TODO",
+		"git grep --ope=false TODO",
+		"git grep --no-ind TODO tracked.txt",
+		"git diff --ext-",
+		"git grep --no-ind root /etc/passwd",
+		"git grep --no-ind --op=false TODO tracked.txt",
+		"true && git grep --no-index --open-files-in-pager=false TODO tracked.txt",
+		"ls; git diff --no-index --output=copy tracked.txt tracked.txt",
+		"false || git diff --ext-diff",
+		"true | git diff --ext-diff",
+		"(git diff --ext-diff)",
+		"true && g'it' diff --ext-diff",
+	} {
+		if _, err := normalizePrecheckCommand(&raw); !errors.Is(err, ErrPrecheckInvalid) {
+			t.Errorf("normalize %q: %v", raw, err)
+		}
+		if err := validatePrecheckPolicy(raw); !errors.Is(err, ErrPrecheckInvalid) {
+			t.Errorf("validate %q: %v", raw, err)
+		}
+		// The stored-command runner calls runPrecheckCommand after syntax checks.
+		res, err := runner(t.Context(), Reminder{PrecheckCommand: &raw})
+		if err != nil || res.Passed || !res.RejectedByPolicy || res.ExitCode != -1 {
+			t.Errorf("runner accepted %q: %+v, %v", raw, res, err)
+		}
+		if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("Git started for %q: stat=%v", raw, err)
 		}
 	}
 }
@@ -189,6 +275,10 @@ func TestPrecheckRunnerHardensGitInvocationArgsAndEnv(t *testing.T) {
 		"--no-pager",
 		"-c core.fsmonitor=false",
 		"-c diff.external=",
+		"-c log.showSignature=false",
+		"-c gpg.program=false",
+		"-c gpg.ssh.program=false",
+		"-c gpg.x509.program=false",
 		"GIT_PAGER=cat",
 	} {
 		if !strings.Contains(logged, want) {

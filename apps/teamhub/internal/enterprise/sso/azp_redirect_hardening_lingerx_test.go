@@ -2,6 +2,9 @@ package sso
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -104,6 +107,70 @@ func TestVerifyIDTokenEnforcesOIDCAZPRequirements(t *testing.T) {
 			t.Fatalf("multi-aud token with matching azp failed: %v", err)
 		}
 	})
+}
+
+func TestDiscoveryAllowsOnlySafeRedirects(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name     string
+		location string
+		wantErr  error
+	}{
+		{"https", "/metadata", nil},
+		{"downgrade", "http://127.0.0.1/metadata", ErrSSRFBlocked},
+		{"blocked_host", "https://metadata.google.internal/metadata", ErrIMDSBlocked},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var hits atomic.Int32
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/.well-known/openid-configuration":
+					http.Redirect(w, r, tc.location, http.StatusFound)
+				case "/metadata":
+					hits.Add(1)
+					_ = json.NewEncoder(w).Encode(DiscoveryDocument{TokenEndpoint: "https://" + r.Host + "/token"})
+				case "/token":
+					http.Redirect(w, r, "/metadata", http.StatusTemporaryRedirect)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+
+			roots := x509.NewCertPool()
+			roots.AddCert(srv.Certificate())
+			client, err := NewClient(ProviderConfig{
+				IssuerURL:             srv.URL,
+				ClientID:              "test-client",
+				RedirectURL:           "https://example.com/callback",
+				AllowPrivateLANIssuer: true,
+				TLSConfig:             &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ep, err := client.Discover(t.Context())
+			if tc.wantErr != nil {
+				if !errors.Is(err, ErrDiscoveryFailed) || !errors.Is(err, tc.wantErr) || hits.Load() != 0 {
+					t.Fatalf("Discover: err=%v, hits=%d, want %v and no hits", err, hits.Load(), tc.wantErr)
+				}
+				return
+			}
+			if err != nil || ep.TokenEndpoint != srv.URL+"/token" || hits.Load() != 1 {
+				t.Fatalf("Discover: endpoints=%+v, err=%v, hits=%d", ep, err, hits.Load())
+			}
+			pkce, err := GeneratePKCE()
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = client.ExchangeCode(t.Context(), "test-code", pkce.CodeVerifier)
+			if !errors.Is(err, ErrTokenExchangeFailed) || !errors.Is(err, ErrSSRFBlocked) || hits.Load() != 1 {
+				t.Fatalf("ExchangeCode: err=%v, metadata hits=%d, want blocked and one hit", err, hits.Load())
+			}
+		})
+	}
 }
 
 func TestExchangeCodeRefusesRedirectsAndDoesNotLeakClientSecret(t *testing.T) {
