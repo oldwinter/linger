@@ -7,6 +7,7 @@ import {
   Cancel01Icon,
   GiftIcon,
 } from "@hugeicons/core-free-icons";
+import { isRecord } from "@linger/service-kit";
 import {
   lazy,
   Suspense,
@@ -99,6 +100,19 @@ function readDesktopHost(): DesktopShellUpdateHost | undefined {
 
 function normalizeVersion(version: unknown): string {
   return typeof version === "string" ? normalizeVersionString(version) : "";
+}
+
+function normalizeRollbackNotice(
+  raw: unknown,
+  fallbackVersion: string,
+): DesktopVersionInfo["rollbackNotice"] {
+  if (!isRecord(raw)) return undefined;
+  const fromVersion =
+    typeof raw.fromVersion === "string" ? raw.fromVersion.trim() : "";
+  const rawTo = typeof raw.toVersion === "string" ? raw.toVersion.trim() : "";
+  const toVersion = rawTo || fallbackVersion;
+  const reason = typeof raw.reason === "string" ? raw.reason.trim() : "";
+  return { fromVersion, toVersion, reason };
 }
 
 function computeProgressPercent(
@@ -290,13 +304,21 @@ export function DesktopUpdateRuntime() {
   );
   const [sheetCheckedAt, setSheetCheckedAt] = useState<string | null>(null);
   const [sheetActionBusy, setSheetActionBusy] = useState(false);
+  const [cancelDownloadBusy, setCancelDownloadBusy] = useState(false);
   const [sheetActionError, setSheetActionError] = useState<string | null>(null);
   const [deferredActionBusy, setDeferredActionBusy] = useState(false);
   const [deferredActionError, setDeferredActionError] = useState<string | null>(
     null,
   );
   const sheetActionInFlightRef = useRef(false);
+  const cancelDownloadInFlightRef = useRef(false);
+  const downloadCanceledDuringActionRef = useRef(false);
+  const sheetGenerationRef = useRef(0);
+  const sheetActionSeqRef = useRef(0);
+  const sheetTargetKeyRef = useRef("");
   const deferredActionInFlightRef = useRef(false);
+  const deferredGenerationRef = useRef(0);
+  const deferredActionSeqRef = useRef(0);
   const sheetCheckTrackingRef = useRef(false);
   const runtimeMountedRef = useRef(false);
   const consumePendingInFlightRef = useRef(false);
@@ -344,7 +366,10 @@ export function DesktopUpdateRuntime() {
         : typeof host?.version === "string"
           ? host.version
           : "";
-  const rollbackNotice = info?.rollbackNotice;
+  const rollbackNotice = useMemo(
+    () => normalizeRollbackNotice(info?.rollbackNotice, currentVersion),
+    [currentVersion, info?.rollbackNotice],
+  );
   const completedUpdate = info?.completedUpdate;
 
   useEffect(() => {
@@ -383,7 +408,9 @@ export function DesktopUpdateRuntime() {
   );
 
   const openPanel = useCallback(() => {
+    sheetGenerationRef.current += 1;
     setGiftCardOpen(false);
+    setSheetActionError(null);
     setOpen(true);
     setOpenCount((count) => count + 1);
   }, []);
@@ -483,10 +510,25 @@ export function DesktopUpdateRuntime() {
       void api
         .getInfo?.()
         .then((next) => {
-          if (!active || !next) return;
-          setInfo(next);
-          if (next.appVersion) currentVersionRef.current = next.appVersion;
-          rollbackNoticeRef.current = next.rollbackNotice;
+          if (!active || !isRecord(next)) return;
+          const nextAppVersion =
+            typeof next.appVersion === "string" && next.appVersion.trim()
+              ? next.appVersion.trim()
+              : currentVersionRef.current;
+          const normalizedRollback = normalizeRollbackNotice(
+            next.rollbackNotice,
+            nextAppVersion,
+          );
+          const normalizedInfo: Partial<DesktopVersionInfo> = {
+            ...next,
+            ...(typeof next.appVersion === "string"
+              ? { appVersion: next.appVersion }
+              : {}),
+            rollbackNotice: normalizedRollback,
+          };
+          setInfo(normalizedInfo);
+          if (nextAppVersion) currentVersionRef.current = nextAppVersion;
+          rollbackNoticeRef.current = normalizedRollback;
         })
         .catch(() => undefined);
       void api
@@ -511,7 +553,17 @@ export function DesktopUpdateRuntime() {
     refreshInfo();
     const off = api.onState((next) => {
       if (!active || !next || typeof next !== "object") return;
-      const previousKind = stateRef.current?.kind;
+      const previous = stateRef.current;
+      const previousKind = previous?.kind;
+      const previousVersion =
+        previous && "version" in previous
+          ? normalizeVersion(previous.version)
+          : "";
+      const nextVersion =
+        "version" in next ? normalizeVersion(next.version) : "";
+      if (nextVersion && previousVersion && nextVersion !== previousVersion) {
+        sheetGenerationRef.current += 1;
+      }
       stateRef.current = next;
       setState(next);
       setSheetActionError(null);
@@ -563,6 +615,7 @@ export function DesktopUpdateRuntime() {
     }
     const offDeferred = api.onDeferredBackgroundUpgrade?.((next) => {
       if (!active || !next || typeof next !== "object") return;
+      deferredGenerationRef.current += 1;
       setDeferredUpgrade(next);
       setDeferredActionError(null);
       if (next.phase === "idle" || next.phase === "switching") {
@@ -879,7 +932,18 @@ export function DesktopUpdateRuntime() {
   );
   const changelog = changelogResult?.feed ?? null;
 
+  const sheetTargetKey = `${normalizeVersion(targetVersion)}|${normalizeVersion(rollbackNotice?.fromVersion)}|${normalizeVersion(rollbackNotice?.toVersion)}`;
+
+  useEffect(() => {
+    if (sheetTargetKeyRef.current !== sheetTargetKey) {
+      sheetTargetKeyRef.current = sheetTargetKey;
+      sheetGenerationRef.current += 1;
+      setSheetActionError(null);
+    }
+  }, [sheetTargetKey]);
+
   const handleClose = useCallback(() => {
+    sheetGenerationRef.current += 1;
     setOpen(false);
     setJustUpdatedVersion(null);
     setSheetCheckedAt(null);
@@ -891,21 +955,37 @@ export function DesktopUpdateRuntime() {
       if (sheetActionInFlightRef.current || typeof action !== "function") {
         return false;
       }
+      const actionGen = sheetGenerationRef.current;
+      const actionTarget = sheetTargetKeyRef.current;
+      const actionSeq = ++sheetActionSeqRef.current;
+      downloadCanceledDuringActionRef.current = false;
       sheetActionInFlightRef.current = true;
       setSheetActionBusy(true);
       setSheetActionError(null);
       try {
         await action();
-        return true;
+        return (
+          runtimeMountedRef.current &&
+          sheetGenerationRef.current === actionGen &&
+          sheetTargetKeyRef.current === actionTarget
+        );
       } catch {
-        if (runtimeMountedRef.current) {
+        if (
+          runtimeMountedRef.current &&
+          !downloadCanceledDuringActionRef.current &&
+          sheetGenerationRef.current === actionGen &&
+          sheetTargetKeyRef.current === actionTarget
+        ) {
           setSheetActionError(t(m.actionFailed));
         }
         return false;
       } finally {
-        sheetActionInFlightRef.current = false;
-        if (runtimeMountedRef.current) {
-          setSheetActionBusy(false);
+        if (sheetActionSeqRef.current === actionSeq) {
+          sheetActionInFlightRef.current = false;
+          downloadCanceledDuringActionRef.current = false;
+          if (runtimeMountedRef.current) {
+            setSheetActionBusy(false);
+          }
         }
       }
     },
@@ -916,19 +996,26 @@ export function DesktopUpdateRuntime() {
       if (deferredActionInFlightRef.current || typeof action !== "function") {
         return;
       }
+      const actionGen = deferredGenerationRef.current;
+      const actionSeq = ++deferredActionSeqRef.current;
       deferredActionInFlightRef.current = true;
       setDeferredActionBusy(true);
       setDeferredActionError(null);
       try {
         await action();
       } catch {
-        if (runtimeMountedRef.current) {
+        if (
+          runtimeMountedRef.current &&
+          deferredGenerationRef.current === actionGen
+        ) {
           setDeferredActionError(t(m.deferredActionFailed));
         }
       } finally {
-        deferredActionInFlightRef.current = false;
-        if (runtimeMountedRef.current) {
-          setDeferredActionBusy(false);
+        if (deferredActionSeqRef.current === actionSeq) {
+          deferredActionInFlightRef.current = false;
+          if (runtimeMountedRef.current) {
+            setDeferredActionBusy(false);
+          }
         }
       }
     },
@@ -960,10 +1047,40 @@ export function DesktopUpdateRuntime() {
     () =>
       typeof api?.cancelDownload === "function"
         ? () => {
-            void runSheetAction(() => api.cancelDownload!());
+            if (cancelDownloadInFlightRef.current) return;
+            const actionGen = sheetGenerationRef.current;
+            const actionTarget = sheetTargetKeyRef.current;
+            const activeActionSeq = sheetActionSeqRef.current;
+            cancelDownloadInFlightRef.current = true;
+            setCancelDownloadBusy(true);
+            setSheetActionError(null);
+            void api.cancelDownload!()
+              .then(() => {
+                if (
+                  sheetActionInFlightRef.current &&
+                  sheetActionSeqRef.current === activeActionSeq
+                ) {
+                  downloadCanceledDuringActionRef.current = true;
+                }
+              })
+              .catch(() => {
+                if (
+                  runtimeMountedRef.current &&
+                  sheetGenerationRef.current === actionGen &&
+                  sheetTargetKeyRef.current === actionTarget
+                ) {
+                  setSheetActionError(t(m.actionFailed));
+                }
+              })
+              .finally(() => {
+                cancelDownloadInFlightRef.current = false;
+                if (runtimeMountedRef.current) {
+                  setCancelDownloadBusy(false);
+                }
+              });
           }
         : undefined,
-    [api, runSheetAction],
+    [api, t],
   );
   const handleOpenDownloadPage = useMemo(
     () =>
@@ -1143,7 +1260,7 @@ export function DesktopUpdateRuntime() {
           data-testid="desktop-update-orb"
           onClick={() => {
             if (open) {
-              setOpen(false);
+              handleClose();
             } else {
               // Promote an in-flight background download when the user inspects
               // its progress sheet so an interruption surfaces a retryable
@@ -1349,6 +1466,7 @@ export function DesktopUpdateRuntime() {
                         <button
                           className="linger-deferred-strip-btn linger-deferred-strip-btn-danger"
                           data-testid="desktop-deferred-confirm-force"
+                          data-voice-risk="never"
                           disabled={deferredActionBusy}
                           onClick={handleForceSwitchBackgroundEngine}
                           type="button"
@@ -1371,6 +1489,7 @@ export function DesktopUpdateRuntime() {
                           <button
                             className="linger-deferred-strip-btn"
                             data-testid="desktop-deferred-retry"
+                            data-voice-risk="never"
                             disabled={deferredActionBusy}
                             onClick={handleDrainBackgroundEngine}
                             type="button"
@@ -1381,6 +1500,7 @@ export function DesktopUpdateRuntime() {
                           <button
                             className="linger-deferred-strip-btn"
                             data-testid="desktop-deferred-cancel-drain"
+                            data-voice-risk="never"
                             disabled={deferredActionBusy}
                             onClick={handleCancelBackgroundEngineDrain}
                             type="button"
@@ -1391,6 +1511,7 @@ export function DesktopUpdateRuntime() {
                           <button
                             className="linger-deferred-strip-btn"
                             data-testid="desktop-deferred-drain"
+                            data-voice-risk="never"
                             disabled={deferredActionBusy}
                             onClick={handleDrainBackgroundEngine}
                             type="button"
@@ -1401,6 +1522,7 @@ export function DesktopUpdateRuntime() {
                         <button
                           className="linger-deferred-strip-btn linger-deferred-strip-btn-muted"
                           data-testid="desktop-deferred-force"
+                          data-voice-risk="never"
                           disabled={deferredActionBusy}
                           onClick={() => setConfirmForceSwitch(true)}
                           type="button"
@@ -1433,6 +1555,7 @@ export function DesktopUpdateRuntime() {
           <LazyDesktopUpdateSheet
             actionBusy={sheetActionBusy}
             actionError={sheetActionError}
+            cancelDownloadBusy={cancelDownloadBusy}
             changelogEntry={changelogEntry}
             changelogLoading={changelogLoading}
             checkedAt={sheetCheckedAt}

@@ -600,10 +600,15 @@ export function selectGuardReportSummary(
   report: DesktopUpdateGuardReport | null | undefined,
 ): GuardReportSummary {
   if (!report || typeof report !== "object") return { kind: "none" };
-  const telemetry = report.daemonTelemetry;
+  const telemetry =
+    report.daemonTelemetry &&
+    typeof report.daemonTelemetry === "object" &&
+    !Array.isArray(report.daemonTelemetry)
+      ? report.daemonTelemetry
+      : null;
   if (
     telemetry &&
-    telemetry.attached &&
+    telemetry.attached === true &&
     Number.isFinite(telemetry.keptActiveOperations) &&
     telemetry.keptActiveOperations > 0
   ) {
@@ -624,13 +629,25 @@ export function selectGuardReportSummary(
   }
   if (
     telemetry &&
-    telemetry.attached &&
+    telemetry.attached === true &&
     Number.isFinite(telemetry.detachedDaemonsKept) &&
     telemetry.detachedDaemonsKept > 0
   ) {
     return { kind: "daemon_kept" };
   }
-  if (report.lastInstall) {
+  const lastInstall =
+    report.lastInstall &&
+    typeof report.lastInstall === "object" &&
+    !Array.isArray(report.lastInstall)
+      ? report.lastInstall
+      : null;
+  if (
+    lastInstall &&
+    typeof lastInstall.version === "string" &&
+    lastInstall.version.trim().length > 0 &&
+    typeof lastInstall.installedAt === "string" &&
+    lastInstall.installedAt.trim().length > 0
+  ) {
     return { kind: "clean_upgrade" };
   }
   return { kind: "none" };

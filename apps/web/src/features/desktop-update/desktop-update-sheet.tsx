@@ -62,6 +62,7 @@ export interface DesktopUpdateSheetProps {
   readonly onRetryDownload?: () => void;
   readonly onCheck: () => void;
   readonly actionBusy?: boolean;
+  readonly cancelDownloadBusy?: boolean;
   readonly actionError?: string | null;
 }
 
@@ -214,6 +215,7 @@ export function DesktopUpdateSheet({
   onRetryDownload,
   onCheck,
   actionBusy = false,
+  cancelDownloadBusy = false,
   actionError = null,
 }: DesktopUpdateSheetProps) {
   const { language, t } = useTranslation();
@@ -222,11 +224,24 @@ export function DesktopUpdateSheet({
   const innerRef = useRef<HTMLDivElement>(null);
   const notesBodyRef = useRef<HTMLDivElement>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
+  const sheetMountedRef = useRef(true);
+  const latestTargetVersionRef = useRef(targetVersion);
   const [notesOverflowBottom, setNotesOverflowBottom] = useState(false);
   const kind = resolveSheetKind(state, rollbackNotice);
   const onInstall = useCallback(() => {
     void runInstall();
   }, [runInstall]);
+
+  useEffect(() => {
+    latestTargetVersionRef.current = targetVersion;
+  }, [targetVersion]);
+
+  useEffect(() => {
+    sheetMountedRef.current = true;
+    return () => {
+      sheetMountedRef.current = false;
+    };
+  }, []);
 
   const updateNotesOverflow = useCallback(() => {
     const el = notesBodyRef.current;
@@ -663,7 +678,12 @@ export function DesktopUpdateSheet({
           <div
             className="linger-upd-err-footnote"
             role="alert"
-            title={rollbackNotice.reason || undefined}
+            title={
+              typeof rollbackNotice.reason === "string" &&
+              rollbackNotice.reason.trim()
+                ? rollbackNotice.reason
+                : undefined
+            }
           >
             <span aria-hidden="true" className="linger-upd-err-dot" />
             <span>{t(m.rollbackBanner)}</span>
@@ -730,7 +750,7 @@ export function DesktopUpdateSheet({
                   <button
                     className="linger-upd-btn linger-upd-btn-white"
                     data-voice-risk="never"
-                    disabled={actionBusy}
+                    disabled={cancelDownloadBusy}
                     onClick={onCancelDownload}
                     type="button"
                   >
@@ -905,8 +925,14 @@ export function DesktopUpdateSheet({
                     const shouldClose = !(
                       state?.kind === "available" && state.downloadPending
                     );
+                    const capturedTarget = targetVersion;
                     void Promise.resolve(runInstall()).then((ok) => {
-                      if (ok !== false && shouldClose) {
+                      if (
+                        ok !== false &&
+                        shouldClose &&
+                        sheetMountedRef.current &&
+                        latestTargetVersionRef.current === capturedTarget
+                      ) {
                         onClose();
                       }
                     });

@@ -1378,4 +1378,381 @@ describe("AboutSettingsPage", () => {
     });
     expect(summary).toContain("LingerX Desktop 0.3.12");
   });
+
+  it("enforces bidirectional mutual exclusion between channel switching and check/download/install, guards stale getInfo against setPreferences, and re-checks cleanly after channel switch (P1-1)", async () => {
+    const baseInfo = sampleAboutInfo({ channel: "stable" });
+    let pushState: ((next: DesktopUpdateState) => void) | undefined;
+    let resolvePendingInfo!: (info: DesktopAboutInfo) => void;
+    let infoCallCount = 0;
+    const getInfo = vi.fn(() => {
+      infoCallCount += 1;
+      if (infoCallCount === 1) {
+        return Promise.resolve(baseInfo);
+      }
+      return new Promise<DesktopAboutInfo>((resolve) => {
+        resolvePendingInfo = resolve;
+      });
+    });
+
+    let resolvePrefs!: (info: DesktopAboutInfo) => void;
+    const setPreferences = vi.fn(
+      () =>
+        new Promise<DesktopAboutInfo>((resolve) => {
+          resolvePrefs = resolve;
+        }),
+    );
+    const check = vi.fn(async () => undefined);
+    const download = vi.fn(async () => undefined);
+    const install = vi.fn(async () => undefined);
+
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      version: "0.3.12",
+      platform: "darwin",
+      about: {
+        getInfo,
+        revealPath: vi.fn(async () => undefined),
+        openExternal: vi.fn(async () => undefined),
+        restartApp: vi.fn(async () => undefined),
+      },
+      update: {
+        getState: vi.fn(async () => ({ kind: "idle" as const })),
+        onState: (cb: (next: DesktopUpdateState) => void) => {
+          pushState = cb;
+          return () => {
+            pushState = undefined;
+          };
+        },
+        check,
+        download,
+        install,
+        setPreferences,
+      },
+    };
+
+    renderAboutPage();
+    const channelGroup = await screen.findByRole("radiogroup", {
+      name: "Update channel",
+    });
+    const dailyRadio = within(channelGroup).getByRole("radio", {
+      name: "Daily",
+    });
+    const heroActions = screen.getByTestId("about-hero-actions");
+
+    // (a) Channel switching is disabled & synchronously ref-guarded during checking, downloading, and installing.
+    for (const activeState of [
+      { kind: "checking" as const },
+      { kind: "downloading" as const, version: "0.4.0" },
+      { kind: "installing" as const, version: "0.4.0" },
+    ]) {
+      act(() => {
+        pushState?.(activeState);
+      });
+      expect(dailyRadio).toBeDisabled();
+      act(() => {
+        dailyRadio.click();
+      });
+      expect(setPreferences).not.toHaveBeenCalled();
+    }
+
+    // Trigger an available state so getInfo() #2 starts in flight, then switch channel while getInfo() #2 is pending.
+    act(() => {
+      pushState?.({
+        kind: "available",
+        version: "0.4.0",
+        downloadPending: true,
+      });
+    });
+    expect(getInfo).toHaveBeenCalledTimes(2);
+    expect(dailyRadio).toBeEnabled();
+
+    const downloadBtn = within(heroActions).getByRole("button", {
+      name: "Download update",
+    });
+    expect(downloadBtn).toHaveAttribute("data-voice-risk", "never");
+
+    // (b) Clicking Daily while download is idle starts setPreferences and immediately blocks download/check/install.
+    act(() => {
+      dailyRadio.click();
+      downloadBtn.click();
+    });
+    expect(setPreferences).toHaveBeenCalledExactlyOnceWith({
+      channel: "daily",
+    });
+    expect(download).not.toHaveBeenCalled();
+    expect(downloadBtn).toBeDisabled();
+
+    // (c) Stale getInfo() started before setPreferences resolves AFTER setPreferences and must NOT overwrite Daily.
+    await act(async () => {
+      resolvePrefs({ ...baseInfo, channel: "daily" });
+    });
+    expect(dailyRadio).toHaveAttribute("aria-checked", "true");
+    // (d) Channel switch triggers a clean re-check against the new channel.
+    expect(check).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolvePendingInfo({ ...baseInfo, channel: "stable" });
+    });
+    expect(dailyRadio).toHaveAttribute("aria-checked", "true");
+  });
+
+  it("allows Cancel download to preempt a hanging retry-download IPC with strictly 1 cancelDownload call (P2-1)", async () => {
+    const info = sampleAboutInfo();
+    let pushState: ((next: DesktopUpdateState) => void) | undefined;
+    const download = vi.fn(
+      () =>
+        new Promise<void>(() => {
+          // Intentionally hangs until transfer completes/aborts.
+        }),
+    );
+    let resolveCancel!: () => void;
+    const cancelDownload = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveCancel = resolve;
+        }),
+    );
+
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      version: "0.3.12",
+      platform: "darwin",
+      about: {
+        getInfo: vi.fn(async () => info),
+        revealPath: vi.fn(async () => undefined),
+        openExternal: vi.fn(async () => undefined),
+        restartApp: vi.fn(async () => undefined),
+      },
+      update: {
+        getState: vi.fn(async () => ({
+          kind: "failed" as const,
+          phase: "download" as const,
+          errorKind: "network" as const,
+          error: "Connection reset",
+        })),
+        onState: (cb: (next: DesktopUpdateState) => void) => {
+          pushState = cb;
+          return () => {
+            pushState = undefined;
+          };
+        },
+        check: vi.fn(async () => undefined),
+        download,
+        cancelDownload,
+        install: vi.fn(async () => undefined),
+        setPreferences: vi.fn(async () => info),
+      },
+    };
+
+    renderAboutPage();
+    const retryBtn = await screen.findByRole("button", {
+      name: "Retry download",
+    });
+    fireEvent.click(retryBtn);
+    expect(download).toHaveBeenCalledTimes(1);
+
+    // Updater transitions to downloading while download() promise stays pending.
+    act(() => {
+      pushState?.({ kind: "downloading", version: "0.4.0" });
+    });
+
+    const cancelBtn = await screen.findByRole("button", {
+      name: "Cancel download",
+    });
+    expect(cancelBtn).toBeEnabled();
+    expect(cancelBtn).toHaveAttribute("data-voice-risk", "never");
+
+    // Clicking Cancel download twice fires strictly 1 cancelDownload IPC call.
+    act(() => {
+      cancelBtn.click();
+      cancelBtn.click();
+    });
+    expect(cancelDownload).toHaveBeenCalledTimes(1);
+    expect(cancelBtn).toBeDisabled();
+
+    await act(async () => {
+      resolveCancel();
+    });
+  });
+
+  it("handles late idle state after checking settles without stranding subsequent Check for updates clicks (P2-2)", async () => {
+    const info = sampleAboutInfo();
+    let pushState: ((next: DesktopUpdateState) => void) | undefined;
+    const check = vi.fn(async () => {
+      pushState?.({ kind: "checking" });
+    });
+
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      version: "0.3.12",
+      platform: "darwin",
+      about: {
+        getInfo: vi.fn(async () => info),
+        revealPath: vi.fn(async () => undefined),
+        openExternal: vi.fn(async () => undefined),
+        restartApp: vi.fn(async () => undefined),
+      },
+      update: {
+        getState: vi.fn(async () => ({ kind: "idle" as const })),
+        onState: (cb: (next: DesktopUpdateState) => void) => {
+          pushState = cb;
+          return () => {
+            pushState = undefined;
+          };
+        },
+        check,
+        install: vi.fn(async () => undefined),
+        setPreferences: vi.fn(async () => info),
+      },
+    };
+
+    renderAboutPage();
+    const heroActions = await screen.findByTestId("about-hero-actions");
+    const checkBtn = within(heroActions).getByRole("button", {
+      name: "Check for updates",
+    });
+
+    // Click 1: check() + getInfo() settle while state is still "checking".
+    await act(async () => {
+      fireEvent.click(checkBtn);
+    });
+    expect(check).toHaveBeenCalledTimes(1);
+    expect(
+      within(heroActions).getByRole("button", {
+        name: "Checking for updates…",
+      }),
+    ).toBeDisabled();
+
+    // Late "idle" arrives via onState -> settles cleanly to up-to-date.
+    act(() => {
+      pushState?.({ kind: "idle" });
+    });
+    expect(screen.getByTestId("about-update-status")).toHaveAttribute(
+      "data-check-result",
+      "up-to-date",
+    );
+
+    // Subsequent Check for updates click fires cleanly (never deadlocked).
+    const nextCheckBtn = within(heroActions).getByRole("button", {
+      name: "Check for updates",
+    });
+    expect(nextCheckBtn).toBeEnabled();
+    await act(async () => {
+      fireEvent.click(nextCheckBtn);
+    });
+    expect(check).toHaveBeenCalledTimes(2);
+  });
+
+  it("handles malformed updateMirrorUrl and lastManifestUrl without crashing and reports failure when setPreferences returns empty/non-record (P2-4)", async () => {
+    const malformedInfo = {
+      ...sampleAboutInfo(),
+      updateMirrorUrl: 12345,
+      customUpdateFeedUrl: { bad: true },
+      updateDiagnostics: {
+        ...sampleAboutInfo().updateDiagnostics,
+        lastManifestUrl: { url: "https://example.test/manifest.json" },
+      },
+    } as unknown as DesktopAboutInfo;
+
+    const setPreferences = vi.fn(
+      async () => null as unknown as DesktopAboutInfo,
+    );
+
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      version: "0.3.12",
+      platform: "darwin",
+      about: {
+        getInfo: vi.fn(async () => malformedInfo),
+        revealPath: vi.fn(async () => undefined),
+        openExternal: vi.fn(async () => undefined),
+        restartApp: vi.fn(async () => undefined),
+      },
+      update: {
+        getState: vi.fn(async () => ({ kind: "idle" as const })),
+        onState: () => () => undefined,
+        check: vi.fn(async () => undefined),
+        install: vi.fn(async () => undefined),
+        setPreferences,
+      },
+    };
+
+    renderAboutPage();
+    expect(await screen.findByText("v0.3.12")).toBeVisible();
+
+    // Expanding technical details with object lastManifestUrl does not throw React #31.
+    fireEvent.click(screen.getByText("Technical & update diagnostics"));
+    expect(screen.getByText("Last manifest URL")).toBeVisible();
+
+    // Empty/null setPreferences response must show failure, NEVER "Update preferences saved."
+    const channelGroup = screen.getByRole("radiogroup", {
+      name: "Update channel",
+    });
+    fireEvent.click(within(channelGroup).getByRole("radio", { name: "Daily" }));
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(
+      "Could not save update preferences. Check the input and try again.",
+    );
+    expect(screen.queryByText("Update preferences saved.")).toBeNull();
+  });
+
+  it("surfaces localized actionFailed on raw IPC rejection without onState failure and avoids double alerts when onState already reported failure (P2-7)", async () => {
+    const info = sampleAboutInfo();
+    let pushState: ((next: DesktopUpdateState) => void) | undefined;
+    let rejectWithState = false;
+    const install = vi.fn(async () => {
+      if (rejectWithState) {
+        pushState?.({
+          kind: "failed",
+          phase: "install",
+          error: "Disk full",
+        });
+      }
+      throw new Error("IPC_RAW_FAILURE");
+    });
+
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      version: "0.3.12",
+      platform: "darwin",
+      about: {
+        getInfo: vi.fn(async () => info),
+        revealPath: vi.fn(async () => undefined),
+        openExternal: vi.fn(async () => undefined),
+        restartApp: vi.fn(async () => undefined),
+      },
+      update: {
+        getState: vi.fn(async () => ({
+          kind: "ready" as const,
+          version: "0.4.0",
+        })),
+        onState: (cb: (next: DesktopUpdateState) => void) => {
+          pushState = cb;
+          return () => {
+            pushState = undefined;
+          };
+        },
+        check: vi.fn(async () => undefined),
+        install,
+        setPreferences: vi.fn(async () => info),
+      },
+    };
+
+    renderAboutPage();
+    const heroActions = await screen.findByTestId("about-hero-actions");
+    const restartToUpdateBtn = within(heroActions).getByRole("button", {
+      name: "Restart to update",
+    });
+    expect(restartToUpdateBtn).toHaveAttribute("data-voice-risk", "never");
+
+    // 1. Raw IPC rejection without onState failure -> visible role="alert" with actionFailed.
+    fireEvent.click(restartToUpdateBtn);
+    const rawError = await screen.findByTestId("about-update-action-error");
+    expect(rawError).toHaveAttribute("role", "alert");
+    expect(rawError).toHaveTextContent(
+      "Could not complete this update action. Please try again.",
+    );
+
+    // 2. Rejection accompanied by structured onState failure -> only the structured alert renders.
+    rejectWithState = true;
+    fireEvent.click(restartToUpdateBtn);
+    await waitFor(() => expect(install).toHaveBeenCalledTimes(2));
+    expect(screen.queryByTestId("about-update-action-error")).toBeNull();
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
+  });
 });

@@ -7,6 +7,7 @@ import type {
   DesktopRollbackResult,
   DesktopUpdateGuardReport,
 } from "@/features/auth/desktop-update";
+import { desktopUpdateMessages } from "@/features/desktop-update/desktop-update.messages";
 import { useT } from "@/i18n/use-translation";
 
 import { desktopUpdatesSettingsMessages as m } from "./desktop-updates-settings.messages";
@@ -80,7 +81,8 @@ export function DesktopUpdatesSettings() {
   const [updateState, setUpdateState] = useState<DesktopUpdateSnapshot>();
   const [saving, setSaving] = useState(false);
   const [acting, setActing] = useState(false);
-  const [failed, setFailed] = useState(false);
+  const [prefFailed, setPrefFailed] = useState(false);
+  const [actionFailed, setActionFailed] = useState(false);
   const savingInFlightRef = useRef(false);
   const actionInFlightRef = useRef(false);
   const mountedRef = useRef(true);
@@ -114,6 +116,7 @@ export function DesktopUpdatesSettings() {
             if (typeof next?.autoInstallUpdatesWhenIdle === "boolean") {
               receivedSettings = true;
               setAutoInstall(next.autoInstallUpdatesWhenIdle);
+              setPrefFailed(false);
             }
           })
         : undefined;
@@ -135,6 +138,7 @@ export function DesktopUpdatesSettings() {
         ? updateApi.onState((next) => {
             receivedUpdate = true;
             setUpdateState(next);
+            setActionFailed(false);
           })
         : undefined;
 
@@ -156,7 +160,7 @@ export function DesktopUpdatesSettings() {
   const toggle = (next: boolean) => {
     if (savingInFlightRef.current) return;
     savingInFlightRef.current = true;
-    setFailed(false);
+    setPrefFailed(false);
     setSaving(true);
     bridges.settings
       ?.set({ autoInstallUpdatesWhenIdle: next })
@@ -169,7 +173,7 @@ export function DesktopUpdatesSettings() {
         }
       })
       .catch(() => {
-        if (mountedRef.current) setFailed(true);
+        if (mountedRef.current) setPrefFailed(true);
       })
       .finally(() => {
         savingInFlightRef.current = false;
@@ -180,11 +184,11 @@ export function DesktopUpdatesSettings() {
   const runUpdateAction = (action: (() => Promise<void>) | undefined) => {
     if (!action || actionInFlightRef.current) return;
     actionInFlightRef.current = true;
-    setFailed(false);
+    setActionFailed(false);
     setActing(true);
     void action()
       .catch(() => {
-        if (mountedRef.current) setFailed(true);
+        if (mountedRef.current) setActionFailed(true);
       })
       .finally(() => {
         actionInFlightRef.current = false;
@@ -238,6 +242,7 @@ export function DesktopUpdatesSettings() {
             <div className="flex flex-wrap items-center gap-2">
               {typeof bridges.update?.installNow === "function" ? (
                 <Button
+                  data-voice-risk="never"
                   disabled={acting}
                   onClick={() => runUpdateAction(bridges.update?.installNow)}
                   size="compact"
@@ -248,6 +253,7 @@ export function DesktopUpdatesSettings() {
               ) : null}
               {typeof bridges.update?.cancelWait === "function" ? (
                 <Button
+                  data-voice-risk="never"
                   disabled={acting}
                   onClick={() => runUpdateAction(bridges.update?.cancelWait)}
                   size="compact"
@@ -260,12 +266,22 @@ export function DesktopUpdatesSettings() {
           ) : null}
         </div>
       ) : null}
-      {failed ? (
+      {prefFailed ? (
         <p
           className="mt-3 text-xs text-(--app-status-danger-text)"
+          data-testid="desktop-updates-pref-error"
           role="alert"
         >
           {t(m.autoInstallFailed)}
+        </p>
+      ) : null}
+      {actionFailed ? (
+        <p
+          className="mt-3 text-xs text-(--app-status-danger-text)"
+          data-testid="desktop-updates-action-error"
+          role="alert"
+        >
+          {t(desktopUpdateMessages.actionFailed)}
         </p>
       ) : null}
       {typeof bridges.update?.getGuardReport === "function" ? (

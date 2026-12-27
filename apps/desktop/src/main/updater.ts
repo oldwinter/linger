@@ -2208,20 +2208,62 @@ export class UpdaterModule implements Module {
         this.#effectiveCheckIntervalMs(),
       );
     }
-    if (options.resetPending) {
+    if (options.resetPending && this.#state.kind !== "installing") {
       const current = this.#state;
+      const hasInFlightCheck = Boolean(
+        this.#checking ||
+        this.#activeCheckAbort ||
+        this.#prepareAbort ||
+        current.kind === "checking" ||
+        current.kind === "downloading",
+      );
       if (
+        hasInFlightCheck ||
         current.kind === "available" ||
         current.kind === "failed" ||
         current.kind === "ready" ||
         current.kind === "waiting"
       ) {
+        const generation = this.#generation;
+        const resetRunId = ++this.#checkRunId;
+        const partFile = this.#activePartFile;
+        const activeAbort = this.#activeCheckAbort;
+        const pending = this.#checking;
+        this.#activePartFile = undefined;
+        this.#activeCheckAbort = undefined;
+        this.#checking = undefined;
+        this.#activeCheckBackground = false;
         this.#clearWaitState();
         const hadStaged = this.#staged !== undefined;
         this.#staged = undefined;
         if (hadStaged) void this.#clearStagedMetadata();
         this.#announced.clear();
+        activeAbort?.abort(new DownloadCanceledError());
+        this.#prepareAbort?.abort();
         this.#setState({ kind: "idle" });
+        if (pending) {
+          void pending
+            .catch(() => undefined)
+            .finally(async () => {
+              if (
+                partFile &&
+                this.#checkRunId === resetRunId &&
+                this.#activePartFile !== partFile
+              ) {
+                await rm(partFile, this.#rmOptions()).catch(() => undefined);
+              }
+              if (
+                options.recheck &&
+                this.#options.install &&
+                !this.#stopped &&
+                this.#generation === generation &&
+                this.#checkRunId === resetRunId
+              ) {
+                void this.check();
+              }
+            });
+          return;
+        }
       }
     }
     if (options.recheck && this.#options.install) {

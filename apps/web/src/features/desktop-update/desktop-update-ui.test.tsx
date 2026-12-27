@@ -94,6 +94,8 @@ function installMockUpdater(options: {
   getChangelog?: () => Promise<DesktopChangelogFeed | null>;
   guardReport?: DesktopUpdateGuardReport;
   markChangelogSeen?: (version: string) => Promise<DesktopVersionInfo>;
+  install?: () => Promise<void>;
+  download?: () => Promise<void>;
   installNow?: () => Promise<void>;
   cancelWait?: () => Promise<void>;
   cancelDownload?: () => Promise<void>;
@@ -106,7 +108,7 @@ function installMockUpdater(options: {
     channel: "stable",
     ...options.info,
   };
-  const install = vi.fn(async () => {});
+  const install = vi.fn(options.install ?? (async () => {}));
   const check = vi.fn(async () => {});
   const dismissRollbackNotice = vi.fn(async () => {
     currentInfo = { ...currentInfo, rollbackNotice: undefined };
@@ -148,6 +150,7 @@ function installMockUpdater(options: {
       getInfo,
       onState,
       install,
+      ...(options.download ? { download: options.download } : {}),
       ...(options.installNow ? { installNow: options.installNow } : {}),
       ...(options.cancelWait ? { cancelWait: options.cancelWait } : {}),
       ...(options.cancelDownload
@@ -2313,5 +2316,168 @@ describe("DesktopUpdate v12 orb and macOS sheet", () => {
     expect(drainBtn).toBeEnabled();
     expect(forceBtn).toBeEnabled();
     expect(forceSwitch).not.toHaveBeenCalled();
+    expect(drainBtn).toHaveAttribute("data-voice-risk", "never");
+    expect(forceBtn).toHaveAttribute("data-voice-risk", "never");
+  });
+
+  it("allows Cancel Download during a hanging retry-download IPC and deduplicates rapid double-clicks to 1 IPC call (P2-1)", async () => {
+    const download = vi.fn(
+      () =>
+        new Promise<void>(() => {
+          // Intentionally pending while transfer runs.
+        }),
+    );
+    let resolveCancel!: () => void;
+    const cancelDownload = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveCancel = resolve;
+        }),
+    );
+
+    const mock = installMockUpdater({
+      initialState: {
+        kind: "failed",
+        phase: "download",
+        errorKind: "network",
+        version: "0.4.0",
+        error: "Connection reset",
+      },
+      changelog: SAMPLE_FEED,
+      download,
+      cancelDownload,
+    });
+
+    render(<DesktopUpdateEntry />);
+    fireEvent.click(await screen.findByTestId("desktop-update-orb"));
+    const dialog = await screen.findByRole("dialog", {
+      name: "LingerX 0.4.0",
+    });
+
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "Retry Download" }),
+    );
+    expect(download).toHaveBeenCalledTimes(1);
+
+    // Updater moves to downloading while retry-download promise is still pending.
+    mock.push({ kind: "downloading", version: "0.4.0" });
+
+    const cancelBtn = await within(dialog).findByRole("button", {
+      name: "Cancel Download",
+    });
+    expect(cancelBtn).toBeEnabled();
+
+    // Clicking Cancel Download twice fires strictly 1 cancelDownload IPC call.
+    act(() => {
+      cancelBtn.click();
+      cancelBtn.click();
+    });
+    expect(cancelDownload).toHaveBeenCalledTimes(1);
+    expect(cancelBtn).toBeDisabled();
+
+    await act(async () => {
+      resolveCancel();
+    });
+  });
+
+  it("ignores stale sheet install settlements from modal A so they never close or pollute newly opened modal B (P2-3)", async () => {
+    let resolveInstallA!: () => void;
+    let rejectInstallB!: (err: Error) => void;
+    let installCall = 0;
+    const install = vi.fn(() => {
+      installCall += 1;
+      if (installCall === 1) {
+        return new Promise<void>((resolve) => {
+          resolveInstallA = resolve;
+        });
+      }
+      return new Promise<void>((_resolve, reject) => {
+        rejectInstallB = reject;
+      });
+    });
+
+    const mock = installMockUpdater({
+      initialState: {
+        kind: "available",
+        version: "0.4.0",
+        downloadPending: false,
+      },
+      changelog: SAMPLE_FEED,
+      install,
+    });
+
+    render(<DesktopUpdateEntry />);
+
+    // 1. Open modal A -> start install A -> close modal A -> open modal B -> resolve install A.
+    fireEvent.click(await screen.findByTestId("desktop-update-orb"));
+    const dialogA = await screen.findByRole("dialog", {
+      name: "LingerX 0.4.0",
+    });
+    fireEvent.click(within(dialogA).getByRole("button", { name: "Download" }));
+    expect(install).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(within(dialogA).getByRole("button", { name: "Not Now" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    mock.push({ kind: "ready", version: "0.5.0" });
+    fireEvent.click(await screen.findByTestId("desktop-update-orb"));
+    const dialogB = await screen.findByRole("dialog", {
+      name: "LingerX 0.5.0",
+    });
+    expect(dialogB).toBeVisible();
+
+    await act(async () => {
+      resolveInstallA();
+    });
+    // Stale install A resolution MUST NOT close modal B.
+    expect(screen.getByRole("dialog", { name: "LingerX 0.5.0" })).toBeVisible();
+
+    // 2. Start action on modal B -> close modal B -> reopen modal C -> reject action from modal B.
+    fireEvent.click(
+      within(dialogB).getByRole("button", { name: "Update Now" }),
+    );
+    expect(install).toHaveBeenCalledTimes(2);
+    fireEvent.click(within(dialogB).getByRole("button", { name: "Not Now" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    fireEvent.click(await screen.findByTestId("desktop-update-orb"));
+    const dialogC = await screen.findByRole("dialog", {
+      name: "LingerX 0.5.0",
+    });
+
+    await act(async () => {
+      rejectInstallB(new Error("STALE_IPC_FAILURE"));
+    });
+    // Stale rejection MUST NOT pollute modal C's error banner.
+    expect(
+      within(dialogC).queryByTestId("desktop-update-action-error"),
+    ).toBeNull();
+  });
+
+  it("handles numeric, object, and null rollbackNotice.toVersion without crashing when opening rollback UI (P2-5)", async () => {
+    for (const malformedToVersion of [123, { version: "0.1.0" }, null]) {
+      installMockUpdater({
+        initialState: { kind: "idle" },
+        info: {
+          appVersion: "0.1.16",
+          shellVersion: "0.1.16",
+          rollbackNotice: {
+            fromVersion: "0.1.17",
+            toVersion: malformedToVersion as unknown as string,
+            reason: "Health check failed",
+          },
+        },
+        changelog: SAMPLE_FEED,
+      });
+
+      const { unmount } = render(<DesktopUpdateEntry />);
+      const orb = await screen.findByTestId("desktop-update-orb");
+      fireEvent.click(orb);
+      const dialog = await screen.findByRole("dialog");
+      expect(dialog).toHaveTextContent(
+        "Last update didn't finish; still on v0.1.16",
+      );
+      unmount();
+    }
   });
 });

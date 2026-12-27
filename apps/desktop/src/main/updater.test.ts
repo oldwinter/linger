@@ -5975,6 +5975,128 @@ describe("UpdaterModule legacy cleanup and staged bundle reuse", () => {
     await host.stop("quit");
   });
 
+  it("aborts an in-flight download on mid-download channel switch so the old-channel package never becomes ready and re-checks the new channel", async () => {
+    const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+    const sharedPublicKey = publicKey
+      .export({ type: "spki", format: "pem" })
+      .toString();
+    const buildChannelFiles = (
+      version: string,
+      channel: "daily" | "stable",
+      pkgBytes: Buffer,
+    ) => {
+      const file = `LingerX-${version}-macos-arm64.app.tar.gz`;
+      const manifest = Buffer.from(
+        JSON.stringify({
+          schema: 2,
+          version,
+          packages: {
+            "darwin-arm64": {
+              file,
+              sha256: createHash("sha256").update(pkgBytes).digest("hex"),
+              size: pkgBytes.length,
+            },
+          },
+        }),
+      );
+      const manifestDir = `${RELEASES}/download/desktop-channel-${channel}`;
+      return {
+        [`${manifestDir}/manifest.json`]: manifest,
+        [`${manifestDir}/manifest.json.sig`]: Buffer.from(
+          sign(null, manifest, privateKey).toString("base64"),
+        ),
+        [`${RELEASES}/download/v${version}/${file}`]: pkgBytes,
+      };
+    };
+
+    const dailyPayload = Buffer.from("daily-channel-package-content");
+    const stablePayload = Buffer.from("0.16.8");
+    const allFiles: Record<string, Buffer> = {
+      ...buildChannelFiles("0.17.0", "daily", dailyPayload),
+      ...buildChannelFiles("0.16.8", "stable", stablePayload),
+    };
+    const dailyFeed = release("0.17.0", { channel: "daily" });
+    let dailyDownloadAborted = false;
+    let chunkDelivered!: () => void;
+    const gotChunk = new Promise<void>((resolve) => {
+      chunkDelivered = resolve;
+    });
+    const observedManifestPaths: string[] = [];
+
+    const { updater, host, downloads, announced } = await setup(
+      dailyFeed,
+      {
+        publicKey: sharedPublicKey,
+        fetch: async (url, init) => {
+          if (url.pathname.endsWith("/manifest.json")) {
+            observedManifestPaths.push(url.pathname);
+          }
+          if (url.pathname.includes("/v0.17.0/")) {
+            const stream = new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.enqueue(dailyPayload.subarray(0, 10));
+                chunkDelivered();
+                init?.signal?.addEventListener("abort", () => {
+                  dailyDownloadAborted = true;
+                  controller.error(init.signal?.reason ?? new Error("aborted"));
+                });
+              },
+            });
+            return new Response(stream, {
+              status: 200,
+              headers: { "content-length": String(dailyPayload.length) },
+            });
+          }
+          const content = allFiles[url.toString()];
+          return content
+            ? new Response(new Uint8Array(content))
+            : new Response("missing", { status: 404 });
+        },
+      },
+      { updateChannel: "daily" },
+    );
+
+    try {
+      const firstCheck = updater.check();
+      await gotChunk;
+      expect(updater.state().kind).toBe("downloading");
+
+      // Switch channel mid-download from daily -> stable.
+      host.ctx.config.update({ updateChannel: "stable" });
+      updater.onUpdatePreferencesChanged({
+        recheck: true,
+        resetPending: true,
+      });
+
+      await firstCheck;
+      expect(dailyDownloadAborted).toBe(true);
+      await waitFor(
+        () =>
+          updater.state().kind === "ready" &&
+          (updater.state() as { version?: string }).version === "0.16.8",
+      );
+
+      // Old-channel 0.17.0 must NEVER be announced or staged as ready.
+      expect(
+        announced.some(
+          (entry) => entry.kind === "ready" && entry.version === "0.17.0",
+        ),
+      ).toBe(false);
+      expect(updater.state()).toEqual({ kind: "ready", version: "0.16.8" });
+      expect(
+        observedManifestPaths.some((p) => p.includes("desktop-channel-daily")),
+      ).toBe(true);
+      expect(
+        observedManifestPaths.some((p) => p.includes("desktop-channel-stable")),
+      ).toBe(true);
+      expect(
+        readdirSync(downloads).some((name) => name.includes("0.17.0")),
+      ).toBe(false);
+    } finally {
+      await host.stop("quit");
+    }
+  });
+
   it("auto-installs verified updates after running tasks finish and the quiet debounce window elapses", async () => {
     const feed = release("0.18.0");
     const { updater, host, setRunning, restarts, announced } = await setup(
