@@ -1,7 +1,12 @@
 import type { TeamHubHttpClient } from "./http-client.js";
-import type { OutputBudgetOptions } from "./output-budget.js";
 import type { CliTiming } from "./timing.js";
 import type { HostLookupFn } from "./web-signals.js";
+
+export interface OutputBudgetOptions {
+  readonly fields?: readonly (readonly string[])[];
+  readonly compact?: boolean;
+  readonly maxTokens?: number;
+}
 
 export interface CommandOption {
   readonly description: string;
