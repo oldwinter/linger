@@ -273,6 +273,7 @@ type Client struct {
 	lastEmittedRelayEventSeq uint64
 	relayTransitionPending   bool
 	pendingRelayEvent        *relaytransport.RouteEvent
+	pendingRelayRevGen       uint64
 	closed                   bool
 	routeSeqClock            *atomic.Uint64
 	routeSeq                 uint64
@@ -284,6 +285,7 @@ type Client struct {
 	onRouteChanged           func(via, endpoint string)
 	onRouteEvent             func(relaytransport.RouteEvent)
 	onRTTUpdated             func(time.Duration)
+	onRelayWelcome           func(relaytransport.WelcomePayload)
 	lastRTT                  time.Duration
 	lastRouteEvent           *relaytransport.RouteEvent
 	upgradeCount             int
@@ -390,6 +392,7 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		onRouteChanged: cfg.OnRouteChanged,
 		onRouteEvent:   cfg.OnRouteEvent,
 		onRTTUpdated:   cfg.OnRTTUpdated,
+		onRelayWelcome: cfg.OnRelayWelcome,
 		routeSeqClock:  &atomic.Uint64{},
 		transport:      transport,
 	}
@@ -424,6 +427,10 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 	c.relayURL = relayPrimaryURL
 	c.activeVia = activeVia
 	c.activeEndpoint = activeEndpoint
+	if activeVia == "primary" && primary != "" {
+		c.committedTier = relaytransport.RouteLAN
+		c.committedEndpoint = primary
+	}
 	c.routeSeq = c.routeSeqClock.Add(1)
 	c.mode = mode
 	c.relayTransport = relayTr
@@ -596,6 +603,7 @@ func (c *Client) Close() error {
 	c.closed = true
 	c.relayTransitionPending = false
 	c.pendingRelayEvent = nil
+	c.pendingRelayRevGen = 0
 	httpTr := c.transport
 	relayTr := c.relayTransport
 	c.mu.Unlock()

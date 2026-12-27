@@ -151,6 +151,7 @@ type Transport struct {
 	preferredRoute          string
 	session                 *Session
 	lastInstalledSessionSeq uint64
+	revocationGen           uint64
 	activeTier              string
 	activeEndpoint          string
 	routeInstallSeq         uint64
@@ -897,6 +898,7 @@ func (t *Transport) detachActiveSessionLocked(expected *Session) (detached *Sess
 	if !t.closed {
 		if err := sess.Err(); IsPhoneRevokedError(err) && sess.claimRevocationNotified() {
 			t.pendingUndeliveredEvent = nil
+			t.revocationGen++
 			revCb = t.onRevoked
 			revErr = err
 		}
@@ -950,12 +952,14 @@ func (t *Transport) handleSessionRevoked(sess *Session, err error) {
 				revCb = claimedCb
 			} else if sess.claimRevocationNotified() {
 				t.pendingUndeliveredEvent = nil
+				t.revocationGen++
 				revCb = t.onRevoked
 			}
 		} else {
 			seq := sess.installedSeq()
 			if seq != 0 && seq == t.lastInstalledSessionSeq && sess.claimRevocationNotified() {
 				t.pendingUndeliveredEvent = nil
+				t.revocationGen++
 				revCb = t.onRevoked
 			}
 		}
@@ -1038,6 +1042,7 @@ func (t *Transport) dialCandidates(ctx context.Context, hello HelloPayload, forc
 	var (
 		lastErr              error
 		hadHigherTierFailure bool
+		failedHigherTier     string
 	)
 	for _, cand := range candidates {
 		if t.isClosed() {
@@ -1079,7 +1084,7 @@ func (t *Transport) dialCandidates(ctx context.Context, hello HelloPayload, forc
 			if hadHigherTierFailure {
 				installReason = "auto_failover"
 			}
-			installed, _, installSeq, cbs, oldRevokedErr := t.installSessionForCtx(nil, sess, cand.Tier, cand.URL, installReason, hadHigherTierFailure, false, false, nil)
+			installed, _, installSeq, cbs, oldRevokedErr := t.installSessionForCtxWithFailedTier(nil, sess, cand.Tier, cand.URL, installReason, hadHigherTierFailure, failedHigherTier, false, false, nil)
 			if !installed {
 				if oldRevokedErr != nil {
 					pendingCbs = cbs
@@ -1095,6 +1100,9 @@ func (t *Transport) dialCandidates(ctx context.Context, hello HelloPayload, forc
 					lastErr = sessErr
 					if cand.Tier == RouteLAN || cand.Tier == RouteTailscale || cand.Tier == RouteVPN {
 						hadHigherTierFailure = true
+						if failedHigherTier == "" {
+							failedHigherTier = cand.Tier
+						}
 					}
 					if IsPhoneRevokedError(sessErr) {
 						revokedErr = sessErr
@@ -1113,6 +1121,9 @@ func (t *Transport) dialCandidates(ctx context.Context, hello HelloPayload, forc
 		lastErr = err
 		if cand.Tier == RouteLAN || cand.Tier == RouteTailscale || cand.Tier == RouteVPN {
 			hadHigherTierFailure = true
+			if failedHigherTier == "" {
+				failedHigherTier = cand.Tier
+			}
 		}
 		// A cryptographic refusal from the computer itself (e.g. PHONE_REMOVED,
 		// INVITE_INVALID) applies identically on every route; fail fast.
@@ -1144,6 +1155,19 @@ func routeTierRank(tier string) int {
 	default:
 		return 99
 	}
+}
+
+// RevocationGen returns the monotonic generation counter incremented whenever
+// an active session or the latest installed detached session claims a 4403
+// phone revocation. Older detached sessions never increment this counter.
+// Safe to call while holding api.Client.mu (strict lock order: c.mu -> t.mu).
+func (t *Transport) RevocationGen() uint64 {
+	if t == nil {
+		return 0
+	}
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.revocationGen
 }
 
 // ClaimPendingRouteEvent atomically claims and clears the pending undelivered
@@ -1247,7 +1271,7 @@ func (c *sessionInstallCallbacks) emit() {
 			}
 		}
 	}
-	if c.welcomeCb != nil {
+	if c.welcomeCb != nil && (c.transport == nil || !c.transport.isClosed()) {
 		c.welcomeCb(c.welcome)
 	}
 }
@@ -1269,6 +1293,19 @@ func (t *Transport) installSessionForCtx(
 	sess *Session,
 	tier, endpoint, reason string,
 	hadHigherTierFailure bool,
+	rejectIfSuspended bool,
+	suppressRouteCallbacks bool,
+	canInstall func() bool,
+) (bool, *RouteEvent, uint64, *sessionInstallCallbacks, error) {
+	return t.installSessionForCtxWithFailedTier(ctx, sess, tier, endpoint, reason, hadHigherTierFailure, "", rejectIfSuspended, suppressRouteCallbacks, canInstall)
+}
+
+func (t *Transport) installSessionForCtxWithFailedTier(
+	ctx context.Context,
+	sess *Session,
+	tier, endpoint, reason string,
+	hadHigherTierFailure bool,
+	failedHigherTier string,
 	rejectIfSuspended bool,
 	suppressRouteCallbacks bool,
 	canInstall func() bool,
@@ -1382,10 +1419,14 @@ func (t *Transport) installSessionForCtx(
 	t.relayStaticPublicKeys = MergeRelayStaticPublicKeys(t.relayStaticPublicKeys, nodes)
 
 	kind := RouteTransitionInitial
+	fromTier := prevTier
 	switch {
 	case prevTier == "":
 		if hadHigherTierFailure && routeTierRank(tier) > routeTierRank(RouteLAN) {
 			kind = RouteTransitionDowngrade
+			if failedHigherTier != "" {
+				fromTier = failedHigherTier
+			}
 			t.downgradeCount++
 		} else {
 			kind = RouteTransitionInitial
@@ -1411,7 +1452,7 @@ func (t *Transport) installSessionForCtx(
 	}
 	ev := RouteEvent{
 		Kind:                  kind,
-		FromTier:              prevTier,
+		FromTier:              fromTier,
 		ToTier:                tier,
 		FromEndpoint:          prevEndpoint,
 		ToEndpoint:            endpoint,

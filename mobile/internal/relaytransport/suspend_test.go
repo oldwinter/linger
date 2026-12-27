@@ -3088,11 +3088,15 @@ func TestR18RevocationClearsPendingEventWithoutReplayingOnNewerInstall(t *testin
 		}
 
 		// Release stale detached A -> A delivers late 4403 while B's pending event is still unclaimed!
+		revGenBeforeStale := tr.RevocationGen()
 		releaseAOnce.Do(func() { close(releaseAClose) })
 		select {
 		case <-sessA.Closed():
 		case <-time.After(5 * time.Second):
 			t.Fatal("timed out waiting for A to close")
+		}
+		if got := tr.RevocationGen(); got != revGenBeforeStale {
+			t.Fatalf("stale detached 4403 advanced RevocationGen: before=%d after=%d", revGenBeforeStale, got)
 		}
 
 		// Release B -> B's pending LAN RouteEvent MUST still be intact and delivered once!

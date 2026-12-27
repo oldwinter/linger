@@ -93,6 +93,7 @@ func buildRelayTransport(cfg ClientConfig, c *Client) (*relaytransport.Transport
 			c.lastEmittedRelayEventSeq = installSeq
 			c.relayTransitionPending = false
 			c.pendingRelayEvent = nil
+			c.pendingRelayRevGen = 0
 			c.activeEndpoint = endpoint
 			if ev.RTTMs > 0 {
 				c.lastRTT = time.Duration(ev.RTTMs) * time.Millisecond
@@ -103,6 +104,7 @@ func buildRelayTransport(cfg ClientConfig, c *Client) (*relaytransport.Transport
 				ev.Reason,
 				ev.Timestamp,
 				&ev,
+				true,
 				ev.RTTMs,
 				ev.RelayHost,
 				ev.StaticPublicKeyPinned,
@@ -133,15 +135,36 @@ func buildRelayTransport(cfg ClientConfig, c *Client) (*relaytransport.Transport
 			}
 		},
 		OnWelcome: func(welcome relaytransport.WelcomePayload) {
-			if c != nil && welcome.VPN != nil {
-				c.applyWelcomeVPNEndpoints(welcome.VPN)
+			if c == nil {
+				return
 			}
-			if cfg.OnRelayWelcome != nil {
-				cfg.OnRelayWelcome(welcome)
+			c.mu.Lock()
+			if c.closed {
+				c.mu.Unlock()
+				return
+			}
+			if welcome.VPN != nil {
+				c.applyWelcomeVPNEndpointsLocked(welcome.VPN)
+			}
+			cb := c.onRelayWelcome
+			c.mu.Unlock()
+			if cb != nil {
+				cb(welcome)
 			}
 		},
 		OnApproved: cfg.OnRelayApproved,
-		OnRevoked:  cfg.OnRelayRevoked,
+		OnRevoked: func(err error) {
+			if c != nil {
+				c.mu.Lock()
+				c.relayTransitionPending = false
+				c.pendingRelayEvent = nil
+				c.pendingRelayRevGen = 0
+				c.mu.Unlock()
+			}
+			if cfg.OnRelayRevoked != nil {
+				cfg.OnRelayRevoked(err)
+			}
+		},
 	})
 	if err != nil {
 		return nil, "", err
@@ -339,13 +362,16 @@ func directTierRank(tier string) int {
 
 // commitRouteTransitionLocked updates Client's single-source-of-truth committed
 // tier, endpoint, monotonic UpgradeCount/DowngradeCount, and LastTransition
-// strictly under c.mu.Lock(). Same-tier switches (e.g. Direct HTTP LAN <->
-// Noise LAN or Relay -> Relay) never increment upgrade/downgrade counters and
-// never fabricate a cross-tier LastTransition.
+// strictly under c.mu.Lock(). Same-tier switches never increment
+// upgrade/downgrade counters; genuine different-endpoint Noise switches
+// (allowSameTierSwitch == true with FromEndpoint != ToEndpoint) still emit a
+// switch RouteEvent while Direct HTTP LAN <-> Noise LAN and same-endpoint
+// retries emit nothing and never fabricate a cross-tier LastTransition.
 func (c *Client) commitRouteTransitionLocked(
 	newTier, newEndpoint, reason string,
 	now time.Time,
 	transportEv *relaytransport.RouteEvent,
+	allowSameTierSwitch bool,
 	rttMs int64,
 	relayHost string,
 	staticKeyPinned, spkiPinned bool,
@@ -372,17 +398,43 @@ func (c *Client) commitRouteTransitionLocked(
 	c.routeUpdatedAt = ts
 
 	if prevTier == newTier {
+		if allowSameTierSwitch &&
+			transportEv != nil &&
+			transportEv.FromEndpoint != "" &&
+			transportEv.ToEndpoint != "" &&
+			transportEv.FromEndpoint != transportEv.ToEndpoint {
+			ev := *transportEv
+			ev.Kind = relaytransport.RouteTransitionSwitch
+			ev.FromTier = prevTier
+			ev.ToTier = newTier
+			ev.ToEndpoint = newEndpoint
+			ev.Timestamp = ts
+			evCopy := ev
+			c.lastRouteEvent = &evCopy
+			return &ev, ts
+		}
 		return nil, ts
 	}
 
 	if prevTier == "" {
 		if transportEv != nil {
 			ev := *transportEv
-			ev.FromTier = ""
 			ev.ToTier = newTier
 			ev.ToEndpoint = newEndpoint
-			ev.Kind = relaytransport.RouteTransitionInitial
 			ev.Timestamp = ts
+			switch {
+			case ev.Kind == relaytransport.RouteTransitionDowngrade ||
+				(ev.FromTier != "" && ev.FromTier != newTier && directTierRank(newTier) > directTierRank(ev.FromTier)):
+				ev.Kind = relaytransport.RouteTransitionDowngrade
+				c.downgradeCount++
+			case ev.Kind == relaytransport.RouteTransitionUpgrade ||
+				(ev.FromTier != "" && ev.FromTier != newTier && directTierRank(newTier) < directTierRank(ev.FromTier)):
+				ev.Kind = relaytransport.RouteTransitionUpgrade
+				c.upgradeCount++
+			default:
+				ev.Kind = relaytransport.RouteTransitionInitial
+				ev.FromTier = ""
+			}
 			evCopy := ev
 			c.lastRouteEvent = &evCopy
 			return &ev, ts
@@ -656,6 +708,7 @@ func (c *Client) tryLANUpgrade(ctx context.Context, canInstall func() bool, supp
 					"try_lan_upgrade",
 					now,
 					ev,
+					true,
 					diag.RTTMs,
 					diag.RelayHost,
 					diag.StaticPublicKeyPinned,
@@ -715,6 +768,7 @@ func (c *Client) tryLANUpgrade(ctx context.Context, canInstall func() bool, supp
 	c.activeEndpoint = primary
 	c.relayTransitionPending = false
 	c.pendingRelayEvent = nil
+	c.pendingRelayRevGen = 0
 	c.lastRTT = rtt
 	committedEv, _ := c.commitRouteTransitionLocked(
 		relaytransport.RouteLAN,
@@ -722,6 +776,7 @@ func (c *Client) tryLANUpgrade(ctx context.Context, canInstall func() bool, supp
 		"try_lan_upgrade",
 		now,
 		nil,
+		false,
 		rtt.Milliseconds(),
 		"",
 		false,
@@ -796,6 +851,7 @@ func (c *Client) SetRelayRoutes(manual string, urls []string) bool {
 		c.lastRTT = 0
 		c.relayTransitionPending = false
 		c.pendingRelayEvent = nil
+		c.pendingRelayRevGen = 0
 		c.routeSeq = c.routeSeqClock.Add(1)
 	}
 	c.mu.Unlock()
@@ -860,6 +916,7 @@ func (c *Client) PairViaRelay(ctx context.Context, invite, deviceName, platform 
 			"pair",
 			time.Now().UTC(),
 			evPtr,
+			true,
 			rtt.Milliseconds(),
 			liveDiag.RelayHost,
 			liveDiag.StaticPublicKeyPinned,
@@ -944,9 +1001,16 @@ func (c *Client) SetVPNEndpoints(urls []string) {
 }
 
 func (c *Client) applyWelcomeVPNEndpoints(welcomeVPN []string) {
-	vpnOnly, _ := splitNoiseDirectURLs(welcomeVPN)
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.closed {
+		return
+	}
+	c.applyWelcomeVPNEndpointsLocked(welcomeVPN)
+}
+
+func (c *Client) applyWelcomeVPNEndpointsLocked(welcomeVPN []string) {
+	vpnOnly, _ := splitNoiseDirectURLs(welcomeVPN)
 	var preservedHTTP []string
 	for _, u := range c.vpnURLs {
 		if !isWebSocketEndpointURL(u) {
@@ -980,6 +1044,7 @@ func (c *Client) probeThreeTier(ctx context.Context, lanTimeout time.Duration) (
 		if relayTr == nil {
 			return discovery.ReachableResult{}, errors.New("api: relay transport is not configured")
 		}
+		startRevGen := relayTr.RevocationGen()
 		start := time.Now()
 		tier, ep, myInstallSeq, err := relayTr.ProbeAndSelectWithSeq(ctx)
 		if err != nil {
@@ -990,7 +1055,7 @@ func (c *Client) probeThreeTier(ctx context.Context, lanTimeout time.Duration) (
 		liveTier, liveEp, liveInstallSeq := relayTr.ActiveRouteWithSeq()
 		if c.closed || c.relayRoutesGen != routesGen || c.directRouteGen != startDirectGen ||
 			liveInstallSeq != myInstallSeq || liveTier != tier || liveEp != ep ||
-			(liveTier == "" && liveEp == "") {
+			(liveTier == "" && liveEp == "") || relayTr.RevocationGen() != startRevGen {
 			c.mu.Unlock()
 			return discovery.ReachableResult{}, context.Canceled
 		}
@@ -1011,6 +1076,7 @@ func (c *Client) probeThreeTier(ctx context.Context, lanTimeout time.Duration) (
 					"probe",
 					time.Now().UTC(),
 					evPtr,
+					true,
 					rtt.Milliseconds(),
 					liveDiag.RelayHost,
 					liveDiag.StaticPublicKeyPinned,
@@ -1094,9 +1160,10 @@ func (c *Client) probeThreeTier(ctx context.Context, lanTimeout time.Duration) (
 
 	directHTTP := &http.Client{Transport: c.transport, Timeout: c.http.Timeout, CheckRedirect: disallowRedirects}
 	var (
-		noiseTier       string
-		noiseEndpoint   string
-		noiseInstallSeq uint64
+		noiseTier        string
+		noiseEndpoint    string
+		noiseInstallSeq  uint64
+		probeStartRevGen uint64
 	)
 
 	res, err := discovery.ResolveFourTierEndpoint(
@@ -1108,6 +1175,7 @@ func (c *Client) probeThreeTier(ctx context.Context, lanTimeout time.Duration) (
 		pref,
 		func(pCtx context.Context, target discovery.EndpointTarget) error {
 			if target.Via == discovery.RouteRelay {
+				probeStartRevGen = relayTr.RevocationGen()
 				var probeErr error
 				noiseTier, noiseEndpoint, noiseInstallSeq, probeErr = relayTr.ProbeAndSelectWithSeq(pCtx)
 				return probeErr
@@ -1135,25 +1203,31 @@ func (c *Client) probeThreeTier(ctx context.Context, lanTimeout time.Duration) (
 		return discovery.ReachableResult{}, err
 	}
 
-	var shouldCheckPendingRelayEvent bool
+	var (
+		shouldCheckPendingRelayEvent bool
+		isRelayCommit                = res.Target.Via == discovery.RouteRelay
+		myRevGen                     uint64
+	)
 	now := time.Now().UTC()
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
 		return discovery.ReachableResult{}, context.Canceled
 	}
-	if res.Target.Via == discovery.RouteRelay {
+	if isRelayCommit {
 		if relayTr == nil {
 			c.mu.Unlock()
 			return discovery.ReachableResult{}, context.Canceled
 		}
 		liveTier, liveEp, liveInstallSeq := relayTr.ActiveRouteWithSeq()
+		commitRevGen := relayTr.RevocationGen()
 		if c.relayRoutesGen != routesGen || c.directRouteGen != startDirectGen ||
 			liveInstallSeq != noiseInstallSeq || liveTier != noiseTier || liveEp != noiseEndpoint ||
-			(liveTier == "" && liveEp == "") {
+			(liveTier == "" && liveEp == "") || commitRevGen != probeStartRevGen {
 			c.mu.Unlock()
 			return discovery.ReachableResult{}, context.Canceled
 		}
+		myRevGen = commitRevGen
 	} else {
 		if c.relayRoutesGen != routesGen || c.routeInstallGen != startInstallGen {
 			c.mu.Unlock()
@@ -1162,7 +1236,7 @@ func (c *Client) probeThreeTier(ctx context.Context, lanTimeout time.Duration) (
 		c.directRouteGen++
 	}
 	prevUseRelay := c.useRelayTransportLocked()
-	if res.Target.Via == discovery.RouteRelay {
+	if isRelayCommit {
 		if c.baseURL == "" {
 			c.baseURL = "https://mobile.invalid"
 		}
@@ -1196,6 +1270,7 @@ func (c *Client) probeThreeTier(ctx context.Context, lanTimeout time.Duration) (
 				"fallback_relay",
 				now,
 				nil,
+				false,
 				rttMs,
 				relayHost,
 				liveDiag.StaticPublicKeyPinned,
@@ -1205,15 +1280,19 @@ func (c *Client) probeThreeTier(ctx context.Context, lanTimeout time.Duration) (
 				evCopy := *ev
 				c.pendingRelayEvent = &evCopy
 				c.relayTransitionPending = true
+				c.pendingRelayRevGen = myRevGen
 				shouldCheckPendingRelayEvent = true
 			} else {
 				c.relayTransitionPending = false
 				c.pendingRelayEvent = nil
+				c.pendingRelayRevGen = 0
 			}
 			now = committedTs
 		} else {
 			if c.relayTransitionPending && c.pendingRelayEvent != nil {
-				if c.pendingRelayEvent.ToTier == newTier && c.pendingRelayEvent.ToEndpoint == noiseEndpoint {
+				if c.pendingRelayEvent.ToTier == newTier &&
+					c.pendingRelayEvent.ToEndpoint == noiseEndpoint &&
+					c.pendingRelayRevGen == myRevGen {
 					// A prior concurrent Direct->Relay commit has not yet delivered its
 					// transition event (e.g. paused in onRouteChanged); carry it forward
 					// so this superseding same-endpoint commit delivers it once.
@@ -1221,6 +1300,7 @@ func (c *Client) probeThreeTier(ctx context.Context, lanTimeout time.Duration) (
 				} else {
 					c.relayTransitionPending = false
 					c.pendingRelayEvent = nil
+					c.pendingRelayRevGen = 0
 				}
 			}
 			if c.lastCommittedRelaySeq < noiseInstallSeq {
@@ -1250,6 +1330,7 @@ func (c *Client) probeThreeTier(ctx context.Context, lanTimeout time.Duration) (
 						reason,
 						now,
 						evPtr,
+						true,
 						rttMs,
 						relayHost,
 						liveDiag.StaticPublicKeyPinned,
@@ -1259,6 +1340,7 @@ func (c *Client) probeThreeTier(ctx context.Context, lanTimeout time.Duration) (
 						evCopy := *ev
 						c.pendingRelayEvent = &evCopy
 						c.relayTransitionPending = true
+						c.pendingRelayRevGen = myRevGen
 						shouldCheckPendingRelayEvent = true
 					}
 					now = committedTs
@@ -1273,6 +1355,7 @@ func (c *Client) probeThreeTier(ctx context.Context, lanTimeout time.Duration) (
 		c.activeVia = res.Target.Via
 		c.relayTransitionPending = false
 		c.pendingRelayEvent = nil
+		c.pendingRelayRevGen = 0
 		newTier := tierForDirectVia(c.activeVia)
 		spkiPinned := strings.HasPrefix(strings.ToLower(c.activeEndpoint), "https://") && strings.TrimSpace(c.tlsFingerprint) != ""
 		_, committedTs := c.commitRouteTransitionLocked(
@@ -1281,6 +1364,7 @@ func (c *Client) probeThreeTier(ctx context.Context, lanTimeout time.Duration) (
 			"reprobe",
 			now,
 			nil,
+			false,
 			res.RTT.Milliseconds(),
 			"",
 			false,
@@ -1299,12 +1383,12 @@ func (c *Client) probeThreeTier(ctx context.Context, lanTimeout time.Duration) (
 		if c.closed || c.directRouteGen != myDirectGen || c.routeInstallGen != myInstallGen {
 			return false
 		}
-		if shouldCheckPendingRelayEvent {
+		if isRelayCommit {
 			if !c.useRelayTransportLocked() || relayTr == nil {
 				return false
 			}
 			_, _, liveSeq := relayTr.ActiveRouteWithSeq()
-			if liveSeq != noiseInstallSeq {
+			if liveSeq != noiseInstallSeq || relayTr.RevocationGen() != myRevGen {
 				return false
 			}
 		}
@@ -1323,11 +1407,18 @@ func (c *Client) probeThreeTier(ctx context.Context, lanTimeout time.Duration) (
 	if shouldCheckPendingRelayEvent {
 		var claimedEv *relaytransport.RouteEvent
 		c.mu.Lock()
-		if isCurrentProbeLocked() && c.relayTransitionPending && c.pendingRelayEvent != nil {
+		if isRelayCommit && relayTr != nil && relayTr.RevocationGen() != myRevGen {
+			if c.pendingRelayRevGen == myRevGen {
+				c.relayTransitionPending = false
+				c.pendingRelayEvent = nil
+				c.pendingRelayRevGen = 0
+			}
+		} else if isCurrentProbeLocked() && c.relayTransitionPending && c.pendingRelayEvent != nil && c.pendingRelayRevGen == myRevGen {
 			ev := *c.pendingRelayEvent
 			claimedEv = &ev
 			c.relayTransitionPending = false
 			c.pendingRelayEvent = nil
+			c.pendingRelayRevGen = 0
 			c.lastEmittedRelayEventSeq = noiseInstallSeq
 		}
 		c.mu.Unlock()
