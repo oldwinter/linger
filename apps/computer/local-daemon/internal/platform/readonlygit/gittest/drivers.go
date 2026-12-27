@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 )
 
 // InstallDrivers adds a syntactically signed commit, an unstaged change and
@@ -16,6 +18,7 @@ func InstallDrivers(t *testing.T, repo, file, script, marker string) {
 	git := func(input string, args ...string) string {
 		t.Helper()
 		cmd := exec.Command("git", args...)
+		process.Prepare(cmd)
 		cmd.Dir = repo
 		cmd.Stdin = strings.NewReader(input)
 		out, err := cmd.Output()
