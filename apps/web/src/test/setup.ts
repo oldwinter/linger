@@ -834,21 +834,33 @@ function isMotionFrameLoop(callback: FrameRequestCallback): boolean {
   );
 }
 
+const MAX_MOTION_FRAME_DRAIN_PASSES = 4;
+
 function cancelPendingAnimationFrames() {
   const tracker = globalRegistry[ANIMATION_FRAME_TRACKER];
   if (!tracker || tracker.pending.size === 0) return;
-  const motionCallbacks = new Set<FrameRequestCallback>();
-  for (const [handle, callback] of [...tracker.pending.entries()]) {
-    tracker.pending.delete(handle);
-    tracker.rawCancel(handle);
-    if (isMotionFrameLoop(callback)) {
-      motionCallbacks.add(callback);
+  // A Motion batch whose queued `update` callback triggers `frame.render(...)`
+  // (for example, `animateMotionValue`'s `skipAnimations` final-keyframe flush)
+  // sets `runNextFrame = true` inside `processBatch` and queues one follow-up
+  // empty `processBatch` frame. Cancelling that follow-up rAF without running
+  // it leaves `runNextFrame` stuck at `true` in motion-dom's singleton batcher,
+  // stalling every later animation in this shared worker. Drain Motion's loop
+  // in a strictly bounded loop until no follow-up `processBatch` remains.
+  for (let pass = 0; pass < MAX_MOTION_FRAME_DRAIN_PASSES; pass += 1) {
+    if (tracker.pending.size === 0) return;
+    const motionCallbacks = new Set<FrameRequestCallback>();
+    for (const [handle, callback] of [...tracker.pending.entries()]) {
+      tracker.pending.delete(handle);
+      tracker.rawCancel(handle);
+      if (isMotionFrameLoop(callback)) {
+        motionCallbacks.add(callback);
+      }
+    }
+    if (motionCallbacks.size === 0) return;
+    for (const callback of motionCallbacks) {
+      callback(performance.now());
     }
   }
-  for (const callback of motionCallbacks) {
-    callback(performance.now());
-  }
-  // Cancel any follow-up frame scheduled while draining Motion's empty batch.
   for (const handle of [...tracker.pending.keys()]) {
     tracker.pending.delete(handle);
     tracker.rawCancel(handle);
