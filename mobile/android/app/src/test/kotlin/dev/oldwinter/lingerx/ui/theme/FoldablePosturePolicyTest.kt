@@ -315,4 +315,133 @@ class FoldablePosturePolicyTest {
         assertTrue(workspace.state.value.filesSearchOpen)
         assertFalse(workspace.state.value.loadingWorkspaces)
     }
+
+    @Test
+    fun d7_workspaceInitialCwdConsumedStrictlyOncePerNavigationEntryAcrossBreakpointChanges() {
+        val dispatcher = Dispatchers.Unconfined
+        val testScope = CoroutineScope(dispatcher)
+        var listCalls = 0
+        val gateway = object : WorkspaceGateway {
+            override val isActive: Boolean = true
+            override fun dispatch(type: String, payload: JsonElement?): ActionResponseDto = when (type) {
+                "workspace.list" -> {
+                    listCalls += 1
+                    ActionResponseDto(
+                        ok = true,
+                        data = CoreBridgeJson.encodeToJsonElement(
+                            WorkspaceListResponseDto(
+                                workspaces = listOf(
+                                    WorkspaceSummaryDto(id = "ws_a", name = "Alpha", displayPath = "/repo/alpha"),
+                                    WorkspaceSummaryDto(id = "ws_b", name = "Beta", displayPath = "/repo/beta"),
+                                ),
+                            ),
+                        ),
+                    )
+                }
+                else -> ActionResponseDto(ok = true)
+            }
+        }
+        val controller = WorkspaceController(
+            scope = testScope,
+            gateway = gateway,
+            ioDispatcher = dispatcher,
+            mainDispatcher = dispatcher,
+        )
+
+        // 1. User opens Workspace from Terminal with initialCwd="/repo/alpha", entryToken=1.
+        controller.ensureWorkspacesLoaded(initialCwd = "/repo/alpha", entryToken = 1L)
+        assertEquals(1, listCalls)
+        assertEquals("ws_a", controller.state.value.selectedWorkspaceId)
+
+        // 2. User manually switches to Beta and opens a file + search.
+        controller.selectWorkspace("ws_b")
+        controller.openFile("src/Main.kt")
+        controller.setFilesSearchOpen(true)
+        assertEquals("ws_b", controller.state.value.selectedWorkspaceId)
+        assertEquals("src/Main.kt", controller.state.value.activeFilePath)
+
+        // 3. Crossing nav-rail / foldable breakpoint re-runs LaunchedEffect with SAME entryToken=1 & initialCwd="/repo/alpha":
+        //    MUST NOT re-apply "/repo/alpha" or clobber ws_b / activeFilePath!
+        controller.ensureWorkspacesLoaded(initialCwd = "/repo/alpha", entryToken = 1L)
+        assertEquals(1, listCalls)
+        assertEquals("ws_b", controller.state.value.selectedWorkspaceId)
+        assertEquals("src/Main.kt", controller.state.value.activeFilePath)
+        assertTrue(controller.state.value.filesSearchOpen)
+
+        // 4. A fresh explicit navigation from Terminal (entryToken=2, initialCwd="/repo/alpha") applies cwd cleanly.
+        controller.ensureWorkspacesLoaded(initialCwd = "/repo/alpha", entryToken = 2L)
+        assertEquals(2, listCalls)
+        assertEquals("ws_a", controller.state.value.selectedWorkspaceId)
+    }
+
+    @Test
+    fun d10_preservesPhysicalHingeBelow220dpAndConstrainsNarrowBookLayoutsToWiderHingeFreeSide() {
+        // Probe (a): 820dp window with 68dp nav rail and vertical hinge 210..222dp (< 220dp threshold).
+        val asymHinge = TownHingeSnapshot(
+            orientation = TownHingeOrientation.VERTICAL,
+            state = TownHingeState.HALF_OPENED,
+            isSeparating = true,
+            startDp = 210f,
+            sizeDp = 12f,
+        )
+        val asymAdaptive = computeTownAdaptiveLayout(windowWidthDp = 820f, windowHeightDp = 740f, hinge = asymHinge)
+        assertEquals(TownFoldPosture.BOOK, asymAdaptive.posture)
+        assertNotNull("Physical hinge < 220dp MUST NOT be discarded", asymAdaptive.fullWindowSplitStart)
+        assertEquals(210f, asymAdaptive.fullWindowSplitStart!!.value, 0.01f)
+        assertEquals(12f, asymAdaptive.fullWindowHingeGap.value, 0.01f)
+
+        val asymPosture = FoldablePosturePolicy.fromAdaptiveLayout(asymAdaptive)
+        assertTrue("Must remain BookPosture, never fall back to crease-crossing ExpandedDualPane", asymPosture is DisplayPostureState.BookPosture)
+        assertNull(
+            FoldablePosturePolicy.computeDualPaneSplit(
+                availableWidthDp = 820f - 68f,
+                posture = asymPosture,
+                leadingInsetDp = 68f,
+                minPaneDp = 240f,
+            ),
+        )
+        val asymSingle = FoldablePosturePolicy.computeSinglePaneHingePlacement(
+            availableWidthDp = 820f - 68f,
+            posture = asymPosture,
+            leadingInsetDp = 68f,
+        )
+        assertNotNull(asymSingle)
+        assertTrue(asymSingle!!.avoidsHingeOcclusion)
+        assertEquals(154f, asymSingle.startPaddingDp, 0.01f)
+        assertEquals(0f, asymSingle.endPaddingDp, 0.01f)
+        assertEquals(598f, asymSingle.paneWidthDp, 0.01f)
+
+        // Probe (b): Narrow 480dp Book window with vertical hinge 230..240dp (230dp left, 240dp right).
+        val narrowHinge = TownHingeSnapshot(
+            orientation = TownHingeOrientation.VERTICAL,
+            state = TownHingeState.HALF_OPENED,
+            isSeparating = true,
+            startDp = 230f,
+            sizeDp = 10f,
+        )
+        val narrowAdaptive = computeTownAdaptiveLayout(windowWidthDp = 480f, windowHeightDp = 740f, hinge = narrowHinge)
+        assertEquals(TownFoldPosture.BOOK, narrowAdaptive.posture)
+        assertEquals(230f, narrowAdaptive.fullWindowSplitStart!!.value, 0.01f)
+
+        val narrowPosture = FoldablePosturePolicy.fromAdaptiveLayout(narrowAdaptive)
+        assertTrue(narrowPosture is DisplayPostureState.BookPosture)
+        assertNull(
+            FoldablePosturePolicy.computeDualPaneSplit(
+                availableWidthDp = 480f,
+                posture = narrowPosture,
+                leadingInsetDp = 0f,
+                minPaneDp = 240f,
+            ),
+        )
+        val narrowSingle = FoldablePosturePolicy.computeSinglePaneHingePlacement(
+            availableWidthDp = 480f,
+            posture = narrowPosture,
+            leadingInsetDp = 0f,
+        )
+        assertNotNull(narrowSingle)
+        assertTrue(narrowSingle!!.avoidsHingeOcclusion)
+        assertEquals(240f, narrowSingle.startPaddingDp, 0.01f)
+        assertEquals(0f, narrowSingle.endPaddingDp, 0.01f)
+        assertEquals(240f, narrowSingle.paneWidthDp, 0.01f)
+    }
 }

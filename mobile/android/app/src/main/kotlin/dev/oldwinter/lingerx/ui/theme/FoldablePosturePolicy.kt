@@ -66,7 +66,7 @@ val LocalDisplayPosture = staticCompositionLocalOf<DisplayPostureState> { Displa
  */
 object FoldablePosturePolicy {
     const val MIN_BOOK_PANE_DP: Float = 200f
-    const val MIN_SINGLE_PANE_SIDE_DP: Float = 260f
+    const val MIN_SINGLE_PANE_SIDE_DP: Float = 180f
     const val MIN_TABLETOP_TOP_DP: Float = 160f
     const val MIN_TABLETOP_BOTTOM_DP: Float = 150f
     const val EXPANDED_DUAL_PANE_MIN_WIDTH_DP: Float = 660f
@@ -100,20 +100,21 @@ object FoldablePosturePolicy {
                 }
             }
 
+            // D10: Always preserve physical vertical fold bounds whenever inside the window so
+            // asymmetric/narrow Book postures NEVER fall through to crease-crossing ExpandedDualPane.
             if (hinge.orientation == TownHingeOrientation.VERTICAL &&
-                (hinge.state == TownHingeState.HALF_OPENED || hinge.isSeparating)
+                (hinge.state == TownHingeState.HALF_OPENED || hinge.isSeparating) &&
+                start > 0f &&
+                (start + gap) < safeW
             ) {
-                val rightRemaining = safeW - (start + gap)
-                if (start >= MIN_BOOK_PANE_DP && rightRemaining >= MIN_BOOK_PANE_DP) {
-                    return DisplayPostureState.BookPosture(
-                        hingeBoundsDp = HingeBoundsDp(
-                            leftDp = start,
-                            topDp = 0f,
-                            rightDp = start + gap,
-                            bottomDp = safeH,
-                        ),
-                    )
-                }
+                return DisplayPostureState.BookPosture(
+                    hingeBoundsDp = HingeBoundsDp(
+                        leftDp = start,
+                        topDp = 0f,
+                        rightDp = start + gap,
+                        bottomDp = safeH,
+                    ),
+                )
             }
         }
 
@@ -150,7 +151,8 @@ object FoldablePosturePolicy {
             TownFoldPosture.BOOK -> {
                 val start = adaptive.fullWindowSplitStart?.value
                 val gap = adaptive.fullWindowHingeGap.value.coerceAtLeast(0f)
-                if (start != null && start >= MIN_BOOK_PANE_DP && (w - (start + gap)) >= MIN_BOOK_PANE_DP) {
+                // D10: Preserve real physical Book hinge coordinates even below 220dp!
+                if (start != null && start > 0f && (start + gap) < w) {
                     DisplayPostureState.BookPosture(
                         hingeBoundsDp = HingeBoundsDp(
                             leftDp = start,
@@ -251,13 +253,11 @@ object FoldablePosturePolicy {
         if (posture !is DisplayPostureState.BookPosture) return null
         val safeAvail = availableWidthDp.coerceAtLeast(0f)
         val safeInset = leadingInsetDp.coerceAtLeast(0f)
-        val localLeft = (posture.hingeBoundsDp.leftDp - safeInset).coerceAtLeast(0f)
-        val gap = posture.hingeBoundsDp.widthDp.coerceAtLeast(1f)
-        val localRightStart = (localLeft + gap).coerceAtMost(safeAvail)
-        val localRight = (safeAvail - localRightStart).coerceAtLeast(0f)
+        val rawLocalLeft = posture.hingeBoundsDp.leftDp - safeInset
+        val rawLocalRight = maxOf(posture.hingeBoundsDp.rightDp - safeInset, rawLocalLeft + 1f)
 
         // Hinge lies completely outside our local content container: full width is hinge-free.
-        if (posture.hingeBoundsDp.rightDp <= safeInset || localLeft >= safeAvail) {
+        if (rawLocalRight <= 0f || rawLocalLeft >= safeAvail) {
             return SinglePaneHingePlacement(
                 startPaddingDp = 0f,
                 endPaddingDp = 0f,
@@ -265,6 +265,10 @@ object FoldablePosturePolicy {
                 avoidsHingeOcclusion = true,
             )
         }
+
+        val localLeft = rawLocalLeft.coerceIn(0f, safeAvail)
+        val localRightStart = rawLocalRight.coerceIn(0f, safeAvail)
+        val localRight = (safeAvail - localRightStart).coerceAtLeast(0f)
 
         return when {
             localRight >= localLeft && localRight >= minSinglePaneDp -> SinglePaneHingePlacement(

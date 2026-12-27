@@ -3,7 +3,9 @@ package dev.oldwinter.lingerx.core
 import android.content.Intent
 import android.net.Uri
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.MutableState
 import androidx.core.content.IntentCompat
+import java.lang.ref.WeakReference
 import java.net.URI
 import java.util.Locale
 import java.util.UUID
@@ -120,6 +122,38 @@ enum class SystemShareGateDecision {
 
     /** Signed out, restricted (outside startup reconnect), or workspace-blocked: reject and discard cleanly. */
     REJECT_SIGNED_OUT,
+}
+
+/**
+ * Tracks explicit user edits strictly by live [MutableState] editor instance identity (`===`)
+ * rather than string keys (D1). If [ScopedDrafts] evicts a room from its 64-entry LRU and a
+ * subsequent `open(key)` allocates a new editor instance, [isTouched] returns `false`, forcing
+ * persisted-draft hydration before merging a system share.
+ */
+class DraftEditorTouchRegistry {
+    private val lock = Any()
+    private val refs = HashMap<String, WeakReference<MutableState<String>>>()
+
+    fun markTouched(key: String, editorState: MutableState<String>) {
+        if (key.isBlank()) return
+        synchronized(lock) {
+            refs[key] = WeakReference(editorState)
+        }
+    }
+
+    fun isTouched(key: String, editorState: MutableState<String>): Boolean {
+        if (key.isBlank()) return false
+        synchronized(lock) {
+            val live = refs[key]?.get() ?: return false
+            return live === editorState
+        }
+    }
+
+    fun clear() {
+        synchronized(lock) {
+            refs.clear()
+        }
+    }
 }
 
 /**
@@ -473,6 +507,78 @@ object SystemShareIntentPolicy {
                 .thenBy { it.name.lowercase(Locale.ROOT) },
         )
         .toList()
+
+    /**
+     * Resolves writable share target rooms from live [LingerUiState], ensuring transient `busy`,
+     * `nativeCoreActive`, `restricted`, and `biometricLocked` transitions immediately update picker
+     * eligibility (D4).
+     */
+    internal fun selectWritableRoomsForState(state: LingerUiState): List<RoomListItemDto> {
+        if (state.busy || state.restricted || state.core.biometricLocked) return emptyList()
+        return selectWritableRooms(
+            rooms = state.roomsScope.rooms,
+            canWriteRoom = { rid -> state.canWriteRoom(rid) },
+        )
+    }
+
+    /**
+     * Resolves the canonical draft target directly from a verified live [CoreScopeDto] snapshot
+     * (matching [InterfaceModeStore.bind] byte-for-byte without depending on a potentially stale
+     * Compose `ModeHost` binding after a same-host native partition switch `alpha -> beta`, D2).
+     */
+    internal fun canonicalDraftTarget(core: CoreScopeDto): String? {
+        if (core.usesWorkspaceContract && !core.demoMode && core.workspaceScope.isNullOrBlank()) {
+            return null
+        }
+        val host = localKey("host", core.activeHost?.id.orEmpty())
+        val account = core.modeAccount()
+        val owner = account ?: host
+        return core.draftTarget(owner)
+    }
+
+    /**
+     * Resolves the canonical encrypted draft storage key directly from verified live [LingerUiState]
+     * (D2), returning `null` if the session is demo, not native, unverified, or cannot write [roomId].
+     */
+    internal fun canonicalDraftKey(state: LingerUiState, roomId: String): String? {
+        if (!state.nativeCoreActive || state.core.demoMode || !state.canWriteRoom(roomId)) return null
+        val target = canonicalDraftTarget(state.core) ?: return null
+        return draftKey(target, roomId, state.core.activeHost?.id.orEmpty())
+    }
+
+    /**
+     * Hydrates the target room's persisted draft before merging a system share whenever the live
+     * editor instance has NOT been explicitly touched in this session (including freshly reopened
+     * editors evicted from [ScopedDrafts]'s 64-entry LRU, D1). Re-checks live editor state after IO
+     * so concurrent user edits win cleanly.
+     */
+    suspend fun resolveHydratedShareDraft(
+        draftKey: String?,
+        editorState: MutableState<String>?,
+        touchRegistry: DraftEditorTouchRegistry,
+        cachedFallback: String = "",
+        readPersisted: suspend (String) -> String?,
+    ): String {
+        val beforeIoValue = editorState?.value.orEmpty()
+        val touchedBeforeIo = draftKey != null && editorState != null && touchRegistry.isTouched(draftKey, editorState)
+        if (beforeIoValue.isNotEmpty() || touchedBeforeIo) {
+            return beforeIoValue
+        }
+        if (draftKey == null) {
+            return cachedFallback
+        }
+        val persisted = runCatching { readPersisted(draftKey) }.getOrNull().orEmpty()
+        if (editorState != null) {
+            if (touchRegistry.isTouched(draftKey, editorState)) {
+                return editorState.value
+            }
+            val afterIoValue = editorState.value
+            if (afterIoValue != beforeIoValue && afterIoValue.isNotEmpty()) {
+                return afterIoValue
+            }
+        }
+        return persisted.ifEmpty { cachedFallback }
+    }
 
     /**
      * Merges confirmed shared text into a room's existing unsent draft without clobbering

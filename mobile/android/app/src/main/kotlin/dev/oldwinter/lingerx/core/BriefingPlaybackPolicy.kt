@@ -91,6 +91,7 @@ data class BriefingTrackSyncInput(
     val bargeInSubmitting: Boolean,
     val serviceActive: Boolean,
     val serviceAudioPath: String?,
+    val controllerEpoch: Long = 0L,
 )
 
 data class BriefingTrackSyncDecision(
@@ -113,8 +114,18 @@ class BriefingTrackSyncCoordinator {
         private set
     var lastAppliedRate: Float = 1.0f
         private set
+    var lastControllerEpoch: Long = 0L
+        private set
 
     fun plan(input: BriefingTrackSyncInput): BriefingTrackSyncDecision {
+        // D6: Automatically reset token watermark whenever CompanionSurfacesController resets.
+        if (input.controllerEpoch != lastControllerEpoch) {
+            lastConsumedReloadToken = 0L
+            lastDispatchedPath = null
+            lastDispatchedManifestId = null
+            lastAppliedRate = 1.0f
+            lastControllerEpoch = input.controllerEpoch
+        }
         val manifestId = input.manifestId?.trim().orEmpty()
         val path = input.audioPath?.trim().orEmpty()
 
@@ -338,6 +349,15 @@ object BriefingPlaybackPolicy {
         focusGranted &&
         requestedRate.isFinite() &&
         requestedRate > 0f
+
+    /**
+     * Fail-closed audio-focus grant gate for [BriefingPlaybackService] (D5):
+     * returns `true` ONLY when a focus guard is attached AND the request succeeded with `true`.
+     */
+    fun resolveAudioFocusGrant(
+        hasGuard: Boolean,
+        requestResult: Result<Boolean>,
+    ): Boolean = hasGuard && requestResult.getOrDefault(false)
 
     /**
      * Resolves lock-screen notification visibility and redacted public copy.

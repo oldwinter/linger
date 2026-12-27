@@ -496,9 +496,15 @@ class BriefingPlaybackService : Service() {
 
     private fun startMediaPlayerWithFocus(mp: MediaPlayer) {
         val fg = focusGuard
-        val granted = fg?.request {
-            applyCommand(BriefingPlaybackCommand.AUDIO_BECOMING_NOISY)
-        } ?: true
+        // D5: Fail-closed when focusGuard is absent or focus request throws/denies.
+        val granted = BriefingPlaybackPolicy.resolveAudioFocusGrant(
+            hasGuard = fg != null,
+            requestResult = runCatching {
+                fg?.request {
+                    applyCommand(BriefingPlaybackCommand.AUDIO_BECOMING_NOISY)
+                } ?: false
+            },
+        )
         if (!granted) {
             hasAudioFocus = false
             runCatching { if (mp.isPlaying) mp.pause() }

@@ -10,6 +10,7 @@ import android.provider.OpenableColumns
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -59,12 +60,52 @@ data class ChatActionsUiState(
         optimisticReactionsByMessage[message.id] ?: message.reactions
 }
 
+internal data class StagedUriCopyOutcome(
+    val filename: String,
+    val mediaType: String,
+    val sizeBytes: Long,
+    val stagedFile: File,
+)
+
+internal fun interface ChatUriStager {
+    fun stage(
+        appContext: Context,
+        localId: String,
+        uri: Uri,
+        defaultMediaType: String,
+        maxBytes: Long,
+    ): Result<StagedUriCopyOutcome>
+}
+
+private val DefaultChatUriStager = ChatUriStager { appContext, localId, uri, defaultMediaType, maxBytes ->
+    runCatching {
+        val meta = queryUriMetadata(appContext, uri, defaultMediaType)
+        if (meta.declaredSize > maxBytes) throw FileTooLargeException()
+        val uploadsDir = File(appContext.cacheDir, ChatActionsController.UPLOADS_CACHE_SUBDIR).apply { mkdirs() }
+        val stagedFile = File(uploadsDir, "${localId}_${meta.filename}")
+        val copiedBytes = copyUriBounded(appContext, uri, stagedFile, maxBytes).getOrElse { err ->
+            stagedFile.delete()
+            throw err
+        }
+        if (copiedBytes <= 0L) {
+            stagedFile.delete()
+            error("Empty attachment")
+        }
+        StagedUriCopyOutcome(
+            filename = meta.filename,
+            mediaType = meta.mediaType,
+            sizeBytes = copiedBytes,
+            stagedFile = stagedFile,
+        )
+    }
+}
+
 /**
  * Screen-scoped feature controller for Wave 2 chat actions:
  * composer photo/file uploads (stage, upload, cancel, retry, remove),
  * emoji reactions, message pins, forwarding, threads, and FileProvider attachment sharing.
  */
-class ChatActionsController(
+class ChatActionsController internal constructor(
     private val scope: CoroutineScope,
     private val isNativeCoreActive: () -> Boolean,
     private val refreshScopes: (List<String>) -> Unit,
@@ -73,6 +114,7 @@ class ChatActionsController(
     },
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val mainDispatcher: CoroutineDispatcher = Dispatchers.Main,
+    private val uriStager: ChatUriStager = DefaultChatUriStager,
 ) {
     private val _uiState = MutableStateFlow(ChatActionsUiState())
     val uiState: StateFlow<ChatActionsUiState> = _uiState.asStateFlow()
@@ -85,6 +127,9 @@ class ChatActionsController(
      * Synchronously registers a pending attachment chip (blocking premature Send while slow
      * cloud ContentResolver copies run, P2-2), copies [uri] into `<cacheDir>/linger-core/uploads/`,
      * enforces [MAX_ATTACHMENT_UPLOAD_BYTES], and uploads via `rooms.uploadAttachment`.
+     *
+     * Uses `CoroutineStart.LAZY` so `uploadJobs[localId]` is always registered BEFORE execution
+     * starts (preventing fast/inline IO cancellation races, D9).
      */
     fun stageAndUploadUri(
         context: Context,
@@ -96,7 +141,35 @@ class ChatActionsController(
         onError: (String) -> Unit,
         initialDisplayLabel: String? = null,
     ) {
-        val appContext = context.applicationContext
+        val appContext = context.applicationContext ?: context
+        stageAndUploadWithStager(
+            roomId = roomId,
+            defaultMediaType = defaultMediaType,
+            tooLargeMessage = tooLargeMessage,
+            readFailedMessage = readFailedMessage,
+            onError = onError,
+            initialDisplayLabel = initialDisplayLabel,
+            stageBlock = { localId ->
+                uriStager.stage(
+                    appContext = appContext,
+                    localId = localId,
+                    uri = uri,
+                    defaultMediaType = defaultMediaType,
+                    maxBytes = MAX_ATTACHMENT_UPLOAD_BYTES,
+                )
+            },
+        )
+    }
+
+    internal fun stageAndUploadWithStager(
+        roomId: String,
+        defaultMediaType: String,
+        tooLargeMessage: String,
+        readFailedMessage: String,
+        onError: (String) -> Unit,
+        initialDisplayLabel: String? = null,
+        stageBlock: (localId: String) -> Result<StagedUriCopyOutcome>,
+    ) {
         val localId = "local_${UUID.randomUUID().toString().replace("-", "").take(12)}"
         val idemKey = "up_${UUID.randomUUID().toString().replace("-", "")}"
 
@@ -114,50 +187,34 @@ class ChatActionsController(
         )
         appendUploadItem(placeholder)
 
-        val stageJob = scope.launch(ioDispatcher) {
-            val meta = queryUriMetadata(appContext, uri, defaultMediaType)
-            if (meta.declaredSize > MAX_ATTACHMENT_UPLOAD_BYTES) {
+        lateinit var stageJob: Job
+        stageJob = scope.launch(ioDispatcher, start = CoroutineStart.LAZY) {
+            val staged = stageBlock(localId).getOrElse { err ->
                 removeUploadItem(roomId, localId)
-                uploadJobs.remove(localId)
-                withContext(mainDispatcher) { onError(tooLargeMessage) }
-                return@launch
-            }
-            val uploadsDir = File(appContext.cacheDir, UPLOADS_CACHE_SUBDIR).apply { mkdirs() }
-            val stagedFile = File(uploadsDir, "${localId}_${meta.filename}")
-            val copyResult = copyUriBounded(appContext, uri, stagedFile, MAX_ATTACHMENT_UPLOAD_BYTES)
-            val copiedBytes = copyResult.getOrElse { err ->
-                stagedFile.delete()
-                removeUploadItem(roomId, localId)
-                uploadJobs.remove(localId)
+                uploadJobs.remove(localId, stageJob)
                 val msg = if (err is FileTooLargeException) tooLargeMessage else readFailedMessage
                 withContext(mainDispatcher) { onError(msg) }
                 return@launch
             }
-            if (copiedBytes <= 0L) {
-                stagedFile.delete()
-                removeUploadItem(roomId, localId)
-                uploadJobs.remove(localId)
-                withContext(mainDispatcher) { onError(readFailedMessage) }
-                return@launch
-            }
-            if (!uploadJobs.containsKey(localId)) {
-                stagedFile.delete()
+            if (uploadJobs[localId] !== stageJob) {
+                runCatching { staged.stagedFile.delete() }
                 return@launch
             }
             val item = ComposerUploadItem(
                 localId = localId,
                 roomId = roomId,
-                filename = meta.filename,
-                mediaType = meta.mediaType,
-                sizeBytes = copiedBytes,
-                stagedPath = stagedFile.absolutePath,
+                filename = staged.filename,
+                mediaType = staged.mediaType,
+                sizeBytes = staged.sizeBytes,
+                stagedPath = staged.stagedFile.absolutePath,
                 idempotencyKey = idemKey,
                 status = ComposerUploadStatus.UPLOADING,
             )
             replaceUploadItem(item)
-            startUploadJob(item)
+            startUploadJob(item, replacingStageJob = stageJob)
         }
         uploadJobs[localId] = stageJob
+        stageJob.start()
     }
 
     /** Directly queues an already-staged file path (used by tests and retry). */
@@ -259,63 +316,83 @@ class ChatActionsController(
         }
     }
 
-    private fun startUploadJob(item: ComposerUploadItem) {
-        uploadJobs.remove(item.localId)?.cancel()
-        val job = scope.launch(ioDispatcher) {
-            val gw = gateway()
-            if (!gw.isActive) {
-                replaceUploadItem(
-                    item.copy(
-                        status = ComposerUploadStatus.UPLOADED,
-                        uploadId = "up_preview_${item.localId}",
-                        errorMessage = null,
-                    ),
-                )
-                runCatching { File(item.stagedPath).delete() }
-                uploadJobs.remove(item.localId)
-                return@launch
-            }
-            val resp = gw.dispatch("rooms.uploadAttachment", buildJsonObject {
-                put("room_id", item.roomId)
-                put("path", item.stagedPath)
-                put("filename", item.filename)
-                put("media_type", item.mediaType)
-                put("idempotency_key", item.idempotencyKey)
-            })
-            if (resp.ok && resp.data != null) {
-                val decoded = runCatching {
-                    CoreBridgeJson.decodeFromJsonElement<UploadAttachmentResponseDto>(resp.data)
-                }.getOrNull()
-                val uploadId = decoded?.upload?.id.orEmpty()
-                if (uploadId.isNotBlank()) {
-                    replaceUploadItem(
-                        item.copy(
-                            status = ComposerUploadStatus.UPLOADED,
-                            uploadId = uploadId,
-                            sizeBytes = decoded?.upload?.sizeBytes?.takeIf { it > 0L } ?: item.sizeBytes,
-                            errorMessage = null,
-                        ),
-                    )
-                    runCatching { File(item.stagedPath).delete() }
+    private fun startUploadJob(item: ComposerUploadItem, replacingStageJob: Job? = null) {
+        lateinit var job: Job
+        job = scope.launch(ioDispatcher, start = CoroutineStart.LAZY) {
+            try {
+                if (uploadJobs[item.localId] !== job) {
+                    if (item.stagedPath.isNotBlank()) runCatching { File(item.stagedPath).delete() }
+                    return@launch
+                }
+                val gw = gateway()
+                if (!gw.isActive) {
+                    if (uploadJobs[item.localId] === job) {
+                        replaceUploadItem(
+                            item.copy(
+                                status = ComposerUploadStatus.UPLOADED,
+                                uploadId = "up_preview_${item.localId}",
+                                errorMessage = null,
+                            ),
+                        )
+                    }
+                    if (item.stagedPath.isNotBlank()) runCatching { File(item.stagedPath).delete() }
+                    return@launch
+                }
+                val resp = gw.dispatch("rooms.uploadAttachment", buildJsonObject {
+                    put("room_id", item.roomId)
+                    put("path", item.stagedPath)
+                    put("filename", item.filename)
+                    put("media_type", item.mediaType)
+                    put("idempotency_key", item.idempotencyKey)
+                })
+                if (uploadJobs[item.localId] !== job) {
+                    if (item.stagedPath.isNotBlank()) runCatching { File(item.stagedPath).delete() }
+                    return@launch
+                }
+                if (resp.ok && resp.data != null) {
+                    val decoded = runCatching {
+                        CoreBridgeJson.decodeFromJsonElement<UploadAttachmentResponseDto>(resp.data)
+                    }.getOrNull()
+                    val uploadId = decoded?.upload?.id.orEmpty()
+                    if (uploadId.isNotBlank()) {
+                        replaceUploadItem(
+                            item.copy(
+                                status = ComposerUploadStatus.UPLOADED,
+                                uploadId = uploadId,
+                                sizeBytes = decoded?.upload?.sizeBytes?.takeIf { it > 0L } ?: item.sizeBytes,
+                                errorMessage = null,
+                            ),
+                        )
+                        if (item.stagedPath.isNotBlank()) runCatching { File(item.stagedPath).delete() }
+                    } else {
+                        replaceUploadItem(
+                            item.copy(
+                                status = ComposerUploadStatus.FAILED,
+                                errorMessage = resp.message ?: "Upload response missing id",
+                            ),
+                        )
+                    }
                 } else {
                     replaceUploadItem(
                         item.copy(
                             status = ComposerUploadStatus.FAILED,
-                            errorMessage = resp.message ?: "Upload response missing id",
+                            errorMessage = resp.message?.takeIf { it.isNotBlank() } ?: resp.code,
                         ),
                     )
                 }
-            } else {
-                replaceUploadItem(
-                    item.copy(
-                        status = ComposerUploadStatus.FAILED,
-                        errorMessage = resp.message?.takeIf { it.isNotBlank() } ?: resp.code,
-                    ),
-                )
+            } finally {
+                uploadJobs.remove(item.localId, job)
             }
-            uploadJobs.remove(item.localId)
         }
-        uploadJobs[item.localId] = job
+        if (replacingStageJob != null) {
+            if (!uploadJobs.replace(item.localId, replacingStageJob, job)) {
+                if (item.stagedPath.isNotBlank()) runCatching { File(item.stagedPath).delete() }
+                return
+            }
+        } else {
+            uploadJobs.put(item.localId, job)?.cancel()
+        }
+        job.start()
     }
 
     // --- Reactions ---

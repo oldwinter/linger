@@ -1,11 +1,21 @@
 package dev.oldwinter.lingerx.core
 
 import android.content.Intent
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 
 class SystemShareIntentPolicyTest {
 
@@ -416,5 +426,312 @@ class SystemShareIntentPolicyTest {
             uploadId = "up_123",
         )
         assertTrue(isComposerSendEnabled("See attached report", listOf(uploaded)))
+    }
+
+    @Test
+    fun d1_evictedLruDraftEditor_hydratesPersistedDraftBeforeShareMergeAndChecksOverflow() = runBlocking {
+        // Real ScopedDrafts with 2-editor LRU: editing room A, then opening B & C evicts A from LRU.
+        val backingStore = LinkedHashMap<String, String>()
+        val scope = CoroutineScope(Dispatchers.Unconfined)
+        val drafts = ScopedDrafts(
+            scope = scope,
+            read = { key -> backingStore[key] },
+            write = { key, value ->
+                if (value.isEmpty()) backingStore.remove(key) else backingStore[key] = value
+            },
+            io = Dispatchers.Unconfined,
+            debounceMs = 0L,
+            maxEditors = 2,
+        )
+        val touchRegistry = DraftEditorTouchRegistry()
+
+        // 1. User types "unsent" in room A and it persists to the encrypted backing store.
+        val keyA = "draft.h.host1.roomA"
+        drafts.edit(keyA, "unsent")
+        val stateA1 = drafts.open(keyA)
+        touchRegistry.markTouched(keyA, stateA1)
+        assertEquals("unsent", backingStore[keyA])
+
+        // 2. Open two other rooms -> evicts room A from ScopedDrafts LRU.
+        drafts.open("draft.h.host1.roomB")
+        drafts.open("draft.h.host1.roomC")
+
+        // 3. Reopen room A with a suspended read simulation (simulating slow ScopedDrafts restore):
+        //    Create a fresh ScopedDrafts whose internal restore hasn't landed yet, showing a blank editor!
+        val delayedRestore = CompletableDeferred<String?>()
+        val reopenedDrafts = ScopedDrafts(
+            scope = scope,
+            read = { null }, // simulates async restore still pending when share confirm runs
+            write = { key, value -> backingStore[key] = value },
+            io = Dispatchers.Unconfined,
+            debounceMs = 0L,
+            maxEditors = 2,
+        )
+        val stateA2 = reopenedDrafts.open(keyA)
+        assertTrue("Reopened editor after LRU eviction must be a distinct instance", stateA2 !== stateA1)
+        assertFalse("Identity-based registry MUST treat evicted+reopened editor as untouched", touchRegistry.isTouched(keyA, stateA2))
+        assertEquals("", stateA2.value)
+
+        // 4. resolveHydratedShareDraft MUST hydrate "unsent" from persisted store before merging "share"!
+        val hydrated = SystemShareIntentPolicy.resolveHydratedShareDraft(
+            draftKey = keyA,
+            editorState = stateA2,
+            touchRegistry = touchRegistry,
+            readPersisted = { key -> backingStore[key] },
+        )
+        assertEquals("unsent", hydrated)
+        assertEquals("unsent\n\nshare", SystemShareIntentPolicy.mergeSharedTextIntoDraft(hydrated, "share"))
+
+        // 5. Near-cap persisted draft triggers 32,768 overflow detection rather than silently dropping share.
+        val nearCap = "U".repeat(SystemShareIntentPolicy.MAX_COMPOSER_DRAFT_CHARS - 2)
+        backingStore[keyA] = nearCap
+        val hydratedLarge = SystemShareIntentPolicy.resolveHydratedShareDraft(
+            draftKey = keyA,
+            editorState = stateA2,
+            touchRegistry = touchRegistry,
+            readPersisted = { key -> backingStore[key] },
+        )
+        val eval = SystemShareIntentPolicy.evaluateDraftMerge(hydratedLarge, "important share")
+        assertTrue(eval.wouldOverflow)
+        assertTrue(eval.overflowChars > 0)
+
+        // 6. Explicit live clear (same instance still touched) does NOT resurrect old disk draft.
+        reopenedDrafts.edit(keyA, "")
+        touchRegistry.markTouched(keyA, stateA2)
+        assertEquals(
+            "",
+            SystemShareIntentPolicy.resolveHydratedShareDraft(
+                draftKey = keyA,
+                editorState = stateA2,
+                touchRegistry = touchRegistry,
+                readPersisted = { "stale_disk" },
+            ),
+        )
+        delayedRestore.cancel()
+    }
+
+    @Test
+    fun d2_sameHostNativePartitionSwitchAlphaToBeta_resolvesDistinctCanonicalDraftKey() {
+        val host = HostProfileDto(id = "h1", name = "Studio", accountId = "acc_1", tenantId = "ten_1")
+        val identity = CurrentIdentityDto(
+            actors = listOf(ActorDto(id = "act_1", tenantId = "ten_1", kind = "human")),
+            account = AccountRefDto(id = "acc_1"),
+        )
+        val room = RoomListItemDto(id = "room_1", name = "General", tenantId = "ten_1")
+
+        val alphaCore = CoreScopeDto(
+            phase = "connected",
+            activeHost = host,
+            tenantId = "ten_1",
+            identity = identity,
+            workspaceVerified = true,
+            workspaceScope = "alpha",
+            workspaceGeneration = 1uL,
+        )
+        val betaCore = alphaCore.copy(
+            workspaceScope = "beta",
+            workspaceGeneration = 2uL,
+        )
+        val alphaState = LingerUiState(
+            nativeCoreActive = true,
+            core = alphaCore,
+            roomsScope = RoomsScopeDto(rooms = listOf(room)),
+        )
+        val betaState = alphaState.copy(core = betaCore)
+
+        val alphaKey = SystemShareIntentPolicy.canonicalDraftKey(alphaState, "room_1")
+        val betaKey = SystemShareIntentPolicy.canonicalDraftKey(betaState, "room_1")
+        assertNotNull(alphaKey)
+        assertNotNull(betaKey)
+        assertNotEquals("Same-host partition switch alpha -> beta MUST produce distinct draft keys", alphaKey, betaKey)
+
+        // Verify byte-for-byte parity with InterfaceMode.kt's draftTarget formula.
+        val expectedBetaTarget = betaCore.draftTarget(betaCore.modeAccount()!!)
+        assertEquals(draftKey(expectedBetaTarget, "room_1", "h1"), betaKey)
+
+        // Blank/unverified workspace scope fails closed to null.
+        val unverifiedState = betaState.copy(core = betaCore.copy(workspaceScope = null))
+        assertNull(SystemShareIntentPolicy.canonicalDraftKey(unverifiedState, "room_1"))
+    }
+
+    @Test
+    fun d4_selectWritableRoomsForState_reflectsBusyAndNativeCoreActiveChanges() {
+        val host = HostProfileDto(id = "h1", name = "Studio", accountId = "acc_1", tenantId = "ten_1")
+        val identity = CurrentIdentityDto(
+            actors = listOf(ActorDto(id = "act_1", tenantId = "ten_1", kind = "human")),
+            account = AccountRefDto(id = "acc_1"),
+        )
+        val room = RoomListItemDto(id = "room_1", name = "General", tenantId = "ten_1")
+        val readyState = LingerUiState(
+            nativeCoreActive = true,
+            busy = false,
+            core = CoreScopeDto(
+                phase = "connected",
+                activeHost = host,
+                tenantId = "ten_1",
+                identity = identity,
+                workspaceVerified = true,
+                workspaceScope = "alpha",
+                workspaceGeneration = 1uL,
+            ),
+            roomsScope = RoomsScopeDto(rooms = listOf(room)),
+        )
+
+        assertEquals(listOf("room_1"), SystemShareIntentPolicy.selectWritableRoomsForState(readyState).map { it.id })
+        assertTrue(SystemShareIntentPolicy.selectWritableRoomsForState(readyState.copy(busy = true)).isEmpty())
+        assertTrue(SystemShareIntentPolicy.selectWritableRoomsForState(readyState.copy(nativeCoreActive = false)).isEmpty())
+    }
+
+    @Test
+    fun d8_biometricLockedSameHostColdStartVerifyingHost_holdsStashedShareInsteadOfRejecting() {
+        val savedHost = HostProfileDto(id = "h1", name = "Studio", accountId = "acc_1", tenantId = "ten_1")
+        val foreignHost = HostProfileDto(id = "h2", name = "Other", accountId = "acc_2", tenantId = "ten_2")
+
+        val lockedVerifying = LingerUiState(
+            nativeCoreActive = true,
+            verifyingHost = savedHost.copy(accountId = null),
+            core = CoreScopeDto(
+                phase = "connecting",
+                biometricLocked = true,
+                activeHost = null,
+                demoMode = false,
+            ),
+            settingsScope = SettingsScopeDto(hosts = emptyList()),
+        )
+        assertTrue(lockedVerifying.restricted)
+
+        // Same-host locked verifyingHost -> reconnect pending (even without reconnectInFlight or with it) -> HOLD_PENDING_LOCKED!
+        val pendingWithInFlight = LingerAppViewModel.isStartupReconnectPending(
+            state = lockedVerifying,
+            startupHostCandidate = savedHost,
+            reconnectInFlight = true,
+            reconnectTargetHost = savedHost,
+            allowWhileBiometricLocked = true,
+        )
+        assertTrue(pendingWithInFlight)
+        assertEquals(
+            SystemShareGateDecision.HOLD_PENDING_LOCKED,
+            SystemShareIntentPolicy.resolveGateDecision(
+                biometricLocked = true,
+                restricted = true,
+                workspaceBlocked = false,
+                isSignedIn = false,
+                isStartupPending = true,
+                isStartupReconnectPending = pendingWithInFlight,
+            ),
+        )
+
+        // Cold-start locked verifyingHost before startupHost was populated -> still HOLD_PENDING_LOCKED!
+        val pendingColdLocked = LingerAppViewModel.isStartupReconnectPending(
+            state = lockedVerifying,
+            startupHostCandidate = null,
+            reconnectInFlight = false,
+            reconnectTargetHost = null,
+            allowWhileBiometricLocked = true,
+        )
+        assertTrue(pendingColdLocked)
+
+        // Foreign host, expired, pairingEnded, unpaired, or workspaceBlocked MUST fail closed -> REJECT_SIGNED_OUT!
+        assertFalse(
+            LingerAppViewModel.isStartupReconnectPending(
+                state = lockedVerifying.copy(verifyingHost = foreignHost),
+                startupHostCandidate = savedHost,
+                reconnectInFlight = true,
+                reconnectTargetHost = savedHost,
+                allowWhileBiometricLocked = true,
+            ),
+        )
+        assertFalse(
+            LingerAppViewModel.isStartupReconnectPending(
+                state = lockedVerifying.copy(core = lockedVerifying.core.copy(phase = "expired")),
+                startupHostCandidate = savedHost,
+                reconnectInFlight = true,
+                reconnectTargetHost = savedHost,
+                allowWhileBiometricLocked = true,
+            ),
+        )
+        assertFalse(
+            LingerAppViewModel.isStartupReconnectPending(
+                state = lockedVerifying.copy(core = lockedVerifying.core.copy(phase = "disconnected")),
+                startupHostCandidate = savedHost,
+                reconnectInFlight = true,
+                reconnectTargetHost = savedHost,
+                allowWhileBiometricLocked = true,
+            ),
+        )
+        assertFalse(
+            LingerAppViewModel.isStartupReconnectPending(
+                state = lockedVerifying.copy(workspaceBlocked = true),
+                startupHostCandidate = savedHost,
+                reconnectInFlight = true,
+                reconnectTargetHost = savedHost,
+                allowWhileBiometricLocked = true,
+            ),
+        )
+    }
+
+    @Test
+    fun d9_stageAndUploadUri_withInlineUnconfinedDispatcherCompletesUploadedWithoutSelfCancelRace() {
+        val tempFile = File.createTempFile("share_inline_", ".pdf").apply {
+            writeText("PDF bytes")
+            deleteOnExit()
+        }
+        val fakeGateway = object : ChatActionsGateway {
+            override val isActive: Boolean = true
+            override fun dispatch(type: String, payload: JsonObject): ActionResponseDto {
+                assertEquals("rooms.uploadAttachment", type)
+                return ActionResponseDto(
+                    ok = true,
+                    data = buildJsonObject {
+                        put(
+                            "upload",
+                            buildJsonObject {
+                                put("id", "up_inline_1")
+                                put("room_id", "r1")
+                                put("filename", "brief.pdf")
+                                put("media_type", "application/pdf")
+                                put("size_bytes", 9L)
+                                put("status", "ready")
+                            },
+                        )
+                    },
+                )
+            }
+        }
+        val controller = ChatActionsController(
+            scope = CoroutineScope(Dispatchers.Unconfined),
+            isNativeCoreActive = { true },
+            refreshScopes = {},
+            gatewayProvider = { fakeGateway },
+            ioDispatcher = Dispatchers.Unconfined,
+            mainDispatcher = Dispatchers.Unconfined,
+        )
+        val errors = mutableListOf<String>()
+
+        controller.stageAndUploadWithStager(
+            roomId = "r1",
+            defaultMediaType = "application/pdf",
+            tooLargeMessage = "Too large",
+            readFailedMessage = "Read failed",
+            onError = { errors.add(it) },
+            initialDisplayLabel = "brief.pdf",
+            stageBlock = {
+                Result.success(
+                    StagedUriCopyOutcome(
+                        filename = "brief.pdf",
+                        mediaType = "application/pdf",
+                        sizeBytes = tempFile.length(),
+                        stagedFile = tempFile,
+                    ),
+                )
+            },
+        )
+
+        assertTrue("Expected zero upload errors, got $errors", errors.isEmpty())
+        val uploads = controller.uiState.value.uploadsFor("r1")
+        assertEquals(1, uploads.size)
+        assertEquals(ComposerUploadStatus.UPLOADED, uploads[0].status)
+        assertEquals("up_inline_1", uploads[0].uploadId)
+        assertTrue(isComposerSendEnabled("See attached", uploads))
     }
 }

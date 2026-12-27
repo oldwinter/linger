@@ -1,9 +1,18 @@
 package dev.oldwinter.lingerx.core
 
+import android.media.AudioManager
 import androidx.core.app.NotificationCompat
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.encodeToJsonElement
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -520,5 +529,214 @@ class BriefingPlaybackPolicyTest {
         assertEquals(BriefingPlaybackPolicy.DEFAULT_PUBLIC_TITLE, forced.publicTitle)
         assertFalse(forced.publicTitle.contains("Merger"))
         assertFalse(forced.publicBody.contains("Term Sheet"))
+    }
+
+    @Test
+    fun d3_atomicChapterSwitchAndPrefetch_neverEmitsStopServiceDuringValidLoadAndSupportsBackgroundCore() = runBlocking {
+        // 1. Background playback keeps core unsuspended while active, and suspends immediately on pause/stop.
+        assertFalse(
+            AppSuspendPolicy.shouldSuspendCore(
+                appInBackground = true,
+                hasActiveVoiceCall = false,
+                hasActiveBriefingPlayback = true,
+            ),
+        )
+        assertTrue(
+            AppSuspendPolicy.shouldSuspendCore(
+                appInBackground = true,
+                hasActiveVoiceCall = false,
+                hasActiveBriefingPlayback = false,
+            ),
+        )
+
+        // 2. Atomic chapter switch: verify ZERO intermediate (audioPath=null, audioLoading=false) emissions
+        //    and ZERO spurious STOP_SERVICE decisions while chapter 2 loads asynchronously, PLUS prefetch hit!
+        val manifest = BriefingManifestDto(
+            id = "brief_atomic_1",
+            title = "Morning Commute",
+            style = "duo",
+            audioFormat = "audio/wav",
+            chapters = listOf(
+                BriefingChapterDto(index = 0, title = "Intro"),
+                BriefingChapterDto(index = 1, title = "Markets"),
+                BriefingChapterDto(index = 2, title = "Wrap-up"),
+            ),
+        )
+        val audioRequests = mutableListOf<Int>()
+        val ch2Gate = CompletableDeferred<Unit>()
+        val dispatcher = Dispatchers.Unconfined
+        val scope = CoroutineScope(dispatcher)
+        val controller = CompanionSurfacesController(
+            scope = scope,
+            isNativeCoreActive = { true },
+            showToast = { _, _ -> },
+            strings = { "err" },
+            gateway = object : CompanionSurfacesGateway {
+                override fun dispatch(type: String, payload: JsonElement?): ActionResponseDto = when (type) {
+                    "briefing.latest" -> ActionResponseDto(
+                        ok = true,
+                        data = CoreBridgeJson.encodeToJsonElement(
+                            BriefingLatestResponseDto(
+                                session = BriefingSessionDto(manifest = manifest),
+                            ),
+                        ),
+                    )
+                    "briefing.chapterAudio" -> {
+                        val idx = (payload as? JsonObject)?.get("chapter_index")?.jsonPrimitive?.content?.toInt() ?: 0
+                        audioRequests.add(idx)
+                        ActionResponseDto(
+                            ok = true,
+                            data = CoreBridgeJson.encodeToJsonElement(
+                                BriefingChapterAudioDto(
+                                    path = "/cache/briefing/ch_$idx.wav",
+                                    mime = "audio/wav",
+                                ),
+                            ),
+                        )
+                    }
+                    else -> ActionResponseDto(ok = true)
+                }
+            },
+            ioDispatcher = dispatcher,
+            mainDispatcher = dispatcher,
+        )
+
+        controller.loadBriefingLatest()
+        val coordinator = BriefingTrackSyncCoordinator()
+        val observedCommands = mutableListOf<BriefingTrackSyncCommand>()
+        val observedGlitch = mutableListOf<BriefingUiState>()
+        var simulatedServiceActive = false
+        var simulatedServicePath: String? = null
+        val collectorJob = scope.launch {
+            controller.briefing.collect { b ->
+                if (b.manifest != null && b.audioPath == null && !b.audioLoading && b.audioError == null && b.autoPlayRequested) {
+                    observedGlitch.add(b)
+                }
+                val decision = coordinator.plan(
+                    BriefingTrackSyncInput(
+                        manifestId = b.manifest?.id,
+                        chapterIndex = b.chapterIndex,
+                        audioPath = b.audioPath,
+                        audioReloadToken = b.audioReloadToken,
+                        autoPlayRequested = b.autoPlayRequested,
+                        audioLoading = b.audioLoading,
+                        audioError = b.audioError,
+                        playbackRate = b.playbackRate,
+                        bargeInSubmitting = b.bargeInSubmitting,
+                        serviceActive = simulatedServiceActive,
+                        serviceAudioPath = simulatedServicePath,
+                        controllerEpoch = b.controllerEpoch,
+                    ),
+                )
+                observedCommands.add(decision.command)
+                when (decision.command) {
+                    BriefingTrackSyncCommand.START_OR_UPDATE_TRACK -> {
+                        simulatedServiceActive = true
+                        simulatedServicePath = b.audioPath
+                    }
+                    BriefingTrackSyncCommand.STOP_SERVICE -> {
+                        simulatedServiceActive = false
+                        simulatedServicePath = null
+                    }
+                    else -> Unit
+                }
+            }
+        }
+
+        // Load chapter 0 -> succeeds and opportunistically prefetches chapter 1!
+        controller.loadBriefingChapterAudio(chapterIndex = 0, autoPlay = true)
+        assertEquals("/cache/briefing/ch_0.wav", controller.briefing.value.audioPath)
+        assertTrue(simulatedServiceActive)
+        assertTrue("Expected chapter 1 opportunistic prefetch", 1 in audioRequests)
+        val requestsAfterCh0 = audioRequests.size
+
+        // Advance to chapter 1 -> hits prefetched cache immediately (0 extra ch1 requests, 0 STOP_SERVICE)!
+        controller.selectBriefingChapter(1, autoPlay = true)
+        assertEquals("/cache/briefing/ch_1.wav", controller.briefing.value.audioPath)
+        assertEquals(1, audioRequests.count { it == 1 })
+        assertTrue("Expected chapter 2 opportunistic prefetch", 2 in audioRequests)
+        assertTrue(requestsAfterCh0 <= audioRequests.size)
+        assertFalse("Valid chapter switch MUST NEVER emit STOP_SERVICE", BriefingTrackSyncCommand.STOP_SERVICE in observedCommands)
+        assertTrue("Must observe zero (audioPath=null, audioLoading=false) glitch frames", observedGlitch.isEmpty())
+
+        // Reset wipes prefetch cache and advances controllerEpoch.
+        controller.reset()
+        assertTrue(controller.briefing.value.controllerEpoch > 0L)
+        simulatedServiceActive = false
+        simulatedServicePath = null
+        observedCommands.clear()
+
+        // Also test uncached chapter jump (0 -> 2) with forceRefresh=false after reload:
+        // verify selectBriefingChapter(2) transitions atomically with audioLoading=true and zero STOP_SERVICE!
+        controller.loadBriefingLatest()
+        controller.loadBriefingChapterAudio(chapterIndex = 0, autoPlay = true)
+        assertTrue(simulatedServiceActive)
+        observedCommands.clear()
+        controller.selectBriefingChapter(2, autoPlay = true)
+        assertEquals("/cache/briefing/ch_2.wav", controller.briefing.value.audioPath)
+        assertFalse("Uncached chapter jump MUST NEVER emit STOP_SERVICE", BriefingTrackSyncCommand.STOP_SERVICE in observedCommands)
+        assertTrue("Uncached jump must observe zero (audioPath=null, audioLoading=false) frames", observedGlitch.isEmpty())
+        collectorJob.cancel()
+        ch2Gate.cancel()
+    }
+
+    @Test
+    fun d5_audioFocusGrant_isStrictlyFailClosedOnNullManagerNullGuardOrException() {
+        assertFalse(SpeechAudioFocusGuard.evaluateFocusRequest(audioManager = null) { AudioManager.AUDIOFOCUS_REQUEST_GRANTED })
+        assertFalse(BriefingPlaybackPolicy.resolveAudioFocusGrant(hasGuard = false, requestResult = Result.success(true)))
+        assertFalse(
+            BriefingPlaybackPolicy.resolveAudioFocusGrant(
+                hasGuard = true,
+                requestResult = Result.failure(SecurityException("Audio focus rejected")),
+            ),
+        )
+        assertFalse(BriefingPlaybackPolicy.resolveAudioFocusGrant(hasGuard = true, requestResult = Result.success(false)))
+        assertTrue(BriefingPlaybackPolicy.resolveAudioFocusGrant(hasGuard = true, requestResult = Result.success(true)))
+    }
+
+    @Test
+    fun d6_controllerResetResetsTrackSyncWatermarkSoNextToken1StartsPlayback() {
+        val coordinator = BriefingTrackSyncCoordinator()
+
+        // Consume token=2 in controllerEpoch=0 (e.g., workspace generation 7).
+        val first = coordinator.plan(
+            BriefingTrackSyncInput(
+                manifestId = "m1",
+                chapterIndex = 0,
+                audioPath = "/tmp/ch0.wav",
+                audioReloadToken = 2L,
+                autoPlayRequested = true,
+                audioLoading = false,
+                audioError = null,
+                playbackRate = 1.0f,
+                bargeInSubmitting = false,
+                serviceActive = false,
+                serviceAudioPath = null,
+                controllerEpoch = 0L,
+            ),
+        )
+        assertEquals(BriefingTrackSyncCommand.START_OR_UPDATE_TRACK, first.command)
+        assertEquals(2L, coordinator.lastConsumedReloadToken)
+
+        // Same-partition workspace generation change (7 -> 8) calls companion.reset(), bumping controllerEpoch=1
+        // and resetting audioReloadToken back to 1 (<= prior watermark 2). Coordinator MUST start track!
+        val afterReset = coordinator.plan(
+            BriefingTrackSyncInput(
+                manifestId = "m1",
+                chapterIndex = 0,
+                audioPath = "/tmp/ch0.wav",
+                audioReloadToken = 1L,
+                autoPlayRequested = true,
+                audioLoading = false,
+                audioError = null,
+                playbackRate = 1.0f,
+                bargeInSubmitting = false,
+                serviceActive = false,
+                serviceAudioPath = null,
+                controllerEpoch = 1L,
+            ),
+        )
+        assertEquals(BriefingTrackSyncCommand.START_OR_UPDATE_TRACK, afterReset.command)
+        assertEquals(1L, coordinator.lastConsumedReloadToken)
     }
 }

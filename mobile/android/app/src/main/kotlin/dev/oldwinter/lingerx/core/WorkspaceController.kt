@@ -105,18 +105,35 @@ class WorkspaceController(
     private val fileGen = AtomicLong(0L)
     private val gitGen = AtomicLong(0L)
     private val diffGen = AtomicLong(0L)
+    private var consumedEntryToken: Long = -1L
+    private var lastConsumedDefaultCwd: String? = null
 
     /**
-     * Loads workspaces only when not already hydrated (or when a different [initialCwd] is requested),
-     * preserving active file, diff, tree path, and search state across foldable posture switches (P1-7).
+     * Loads workspaces and consumes [initialCwd] strictly ONCE per navigation entry ([entryToken]),
+     * preserving manually switched workspaces, active file, diff, tree path, and search state
+     * across foldable posture and nav-rail breakpoint transitions (P1-7 + D7).
      */
-    fun ensureWorkspacesLoaded(initialCwd: String? = null) {
+    fun ensureWorkspacesLoaded(initialCwd: String? = null, entryToken: Long = 0L) {
         val cur = _state.value
         val cleanCwd = initialCwd?.trim().orEmpty()
+        if (entryToken > 0L) {
+            if (entryToken == consumedEntryToken && cur.workspacesLoaded) {
+                return
+            }
+            consumedEntryToken = entryToken
+            if (cleanCwd.isEmpty() && cur.workspacesLoaded && cur.activeWorkspace != null) {
+                return
+            }
+            loadWorkspaces(initialCwd)
+            return
+        }
         if (cur.workspacesLoaded && cur.activeWorkspace != null &&
-            (cleanCwd.isEmpty() || cleanCwd == cur.preferredCwd)
+            (cleanCwd.isEmpty() || cleanCwd == lastConsumedDefaultCwd)
         ) {
             return
+        }
+        if (cleanCwd.isNotEmpty()) {
+            lastConsumedDefaultCwd = cleanCwd
         }
         loadWorkspaces(initialCwd)
     }

@@ -48,6 +48,7 @@ sealed interface AppRoute {
     data class Workspace(
         val initialCwd: String? = null,
         val returnRoute: AppRoute? = null,
+        val entryToken: Long = 0L,
     ) : AppRoute
     data object Terminals : AppRoute
     data class TerminalDetail(

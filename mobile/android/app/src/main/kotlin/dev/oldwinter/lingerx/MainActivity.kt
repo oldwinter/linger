@@ -201,7 +201,7 @@ private sealed interface TopLevelDestination {
     data class RunWatch(val roomId: String, val runId: String) : TopLevelDestination
     data class Search(val initialQuery: String) : TopLevelDestination
     data class DocumentReader(val docId: String, val initialTitle: String) : TopLevelDestination
-    data class Workspace(val initialCwd: String? = null) : TopLevelDestination
+    data class Workspace(val initialCwd: String? = null, val entryToken: Long = 0L) : TopLevelDestination
     data object Terminals : TopLevelDestination
     data class TerminalDetail(val address: String, val computerId: String) : TopLevelDestination
     data object Briefing : TopLevelDestination
@@ -903,11 +903,15 @@ class MainActivity : FragmentActivity() {
 
                         val pendingShare = state.pendingSystemShare
                         if (pendingShare != null && !state.core.biometricLocked && !state.restricted) {
-                            val writableRooms = remember(state.roomsScope.rooms, state.roomAccess, state.core) {
-                                SystemShareIntentPolicy.selectWritableRooms(
-                                    rooms = state.roomsScope.rooms,
-                                    canWriteRoom = { rid -> state.canWriteRoom(rid) },
-                                )
+                            val writableRooms = remember(
+                                state.roomsScope.rooms,
+                                state.roomAccess,
+                                state.core,
+                                state.busy,
+                                state.nativeCoreActive,
+                                state.restricted,
+                            ) {
+                                SystemShareIntentPolicy.selectWritableRoomsForState(state)
                             }
                             @Suppress("DEPRECATION")
                             val shareClipboard = androidx.compose.ui.platform.LocalClipboardManager.current
@@ -1559,7 +1563,7 @@ private fun AppRoute.toTopLevelDestination(): TopLevelDestination = when (this) 
     is AppRoute.RunWatch -> TopLevelDestination.RunWatch(roomId = roomId, runId = runId)
     is AppRoute.Search -> TopLevelDestination.Search(initialQuery = initialQuery)
     is AppRoute.DocumentReader -> TopLevelDestination.DocumentReader(docId = docId, initialTitle = initialTitle)
-    is AppRoute.Workspace -> TopLevelDestination.Workspace(initialCwd = initialCwd)
+    is AppRoute.Workspace -> TopLevelDestination.Workspace(initialCwd = initialCwd, entryToken = entryToken)
     is AppRoute.Terminals -> TopLevelDestination.Terminals
     is AppRoute.TerminalDetail -> TopLevelDestination.TerminalDetail(address = address, computerId = computerId)
     is AppRoute.Briefing -> TopLevelDestination.Briefing
@@ -1896,6 +1900,7 @@ private fun WorkspaceRouter(
                     state = state,
                     viewModel = viewModel,
                     initialCwd = dest.initialCwd,
+                    entryToken = dest.entryToken,
                 )
             }
 
@@ -2352,6 +2357,7 @@ private fun FoldableWorkspaceRouter(
                                 state = state,
                                 viewModel = viewModel,
                                 initialCwd = route.initialCwd,
+                                entryToken = route.entryToken,
                             )
                             is AppRoute.Terminals -> RenderTerminalsDestination(
                                 viewModel = viewModel,
@@ -2846,11 +2852,13 @@ private fun RenderWorkspaceDestination(
     state: LingerUiState,
     viewModel: LingerAppViewModel,
     initialCwd: String?,
+    entryToken: Long = 0L,
 ) {
     val hostKey = "${state.core.activeHost?.id.orEmpty()}:${state.identityKey().workspaceScope.orEmpty()}:${state.core.demoMode}:${state.core.phase}"
     val controller = viewModel.workspaceController(hostKey, state.nativeCoreActive)
     WorkspaceScreen(
         initialCwd = initialCwd,
+        entryToken = entryToken,
         hostKey = hostKey,
         nativeCoreActive = state.nativeCoreActive,
         controller = controller,

@@ -81,6 +81,7 @@ import dev.oldwinter.lingerx.ui.theme.tabular
 @Composable
 fun WorkspaceScreen(
     initialCwd: String? = null,
+    entryToken: Long = 0L,
     hostKey: String = "",
     nativeCoreActive: Boolean = false,
     controller: WorkspaceController? = null,
@@ -98,9 +99,10 @@ fun WorkspaceScreen(
     }
     val ui by activeController.state.collectAsState()
 
-    // P1-7: Preserve loaded workspace, selected file/diff, and search state across foldable posture switches.
-    LaunchedEffect(activeController, initialCwd) {
-        activeController.ensureWorkspacesLoaded(initialCwd)
+    // P1-7 + D7: Consume initialCwd strictly once per navigation entryToken so crossing rail/fold
+    // breakpoints preserves manually selected workspace, active file/diff, and search state.
+    LaunchedEffect(activeController, entryToken, initialCwd) {
+        activeController.ensureWorkspacesLoaded(initialCwd = initialCwd, entryToken = entryToken)
     }
 
     val consumeBackLocally = ui.isViewingSubScreen ||
