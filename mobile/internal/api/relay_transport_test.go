@@ -3889,3 +3889,555 @@ func TestR20SameTierSwitchComparesCommittedEndpointNotUncommittedRelay(t *testin
 		})
 	}
 }
+
+func TestR21SameEndpointPendingEventRefreshesWinningDialFailedHigherTier(t *testing.T) {
+	t.Run("uncommitted_r_only_then_welcome_lan503_emits_lan_to_relay_downgrade", func(t *testing.T) {
+		hostKey, err := relaytransport.GenerateKeyPair()
+		if err != nil {
+			t.Fatal(err)
+		}
+		phoneKey, err := relaytransport.GenerateKeyPair()
+		if err != nil {
+			t.Fatal(err)
+		}
+		okHandler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		})
+
+		var lan503Hits atomic.Int32
+		lan503Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			lan503Hits.Add(1)
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}))
+		defer lan503Srv.Close()
+		lan503WS := "ws" + lan503Srv.URL[len("http"):]
+
+		relaySrv := startInlineNoiseServerWithWelcome(t, hostKey, func() relaytransport.WelcomePayload {
+			return relaytransport.WelcomePayload{
+				Type:    "welcome",
+				PhoneID: "phone_r21_a",
+				Name:    "R21 Relay A",
+				LAN:     []string{lan503WS},
+			}
+		}, okHandler)
+		defer relaySrv.Close()
+		relayWS := "ws" + relaySrv.URL[len("http"):]
+
+		var (
+			evMu        sync.Mutex
+			events      []relaytransport.RouteEvent
+			pause1      atomic.Bool
+			pausedOnce  sync.Once
+			releaseOnce sync.Once
+		)
+		paused1 := make(chan struct{})
+		release1 := make(chan struct{})
+		defer releaseOnce.Do(func() { close(release1) })
+		pause1.Store(true)
+
+		client, err := NewClient(ClientConfig{
+			Mode:            AuthModeRelay,
+			RelayURL:        relayWS,
+			RelayURLs:       []string{relayWS},
+			HostPublicKey:   relaytransport.EncodeKey(hostKey.Public),
+			PhonePrivateKey: phoneKey.Private,
+			PreferredRoute:  relaytransport.RouteAuto,
+			OnRouteChanged: func(_, endpoint string) {
+				if endpoint == relayWS && pause1.Load() {
+					pausedOnce.Do(func() {
+						close(paused1)
+						<-release1
+					})
+				}
+			},
+			OnRouteEvent: func(ev relaytransport.RouteEvent) {
+				evMu.Lock()
+				events = append(events, ev)
+				evMu.Unlock()
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		defer func() { _ = client.Close() }()
+
+		// Probe 1: R-only (no LAN configured yet) -> welcome advertises lan503WS
+		// -> pauses in OnRouteChanged before first client commit.
+		probe1Done := make(chan error, 1)
+		go func() {
+			_, pErr := client.ProbeAndSelectEndpoint(context.Background(), 200*time.Millisecond)
+			probe1Done <- pErr
+		}()
+		select {
+		case <-paused1:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for Probe 1 to pause in OnRouteChanged")
+		}
+		if got := lan503Hits.Load(); got != 0 {
+			t.Fatalf("expected 0 LAN 503 attempts during R-only Probe 1, got %d", got)
+		}
+
+		// Probe 2: now attempts advertised lan503WS (503) before winning same relayWS.
+		pause1.Store(false)
+		if _, err := client.ProbeAndSelectEndpoint(context.Background(), 200*time.Millisecond); err != nil {
+			t.Fatalf("Probe 2 failed: %v", err)
+		}
+		if got := lan503Hits.Load(); got < 1 {
+			t.Fatalf("expected Probe 2 to attempt welcome-advertised LAN 503, got %d hits", got)
+		}
+
+		releaseOnce.Do(func() { close(release1) })
+		if err1 := <-probe1Done; !errors.Is(err1, context.Canceled) {
+			t.Fatalf("expected superseded Probe 1 to return context.Canceled, got %v", err1)
+		}
+
+		snap := client.RouteStateSnapshot()
+		if snap.Tier != relaytransport.RouteRelay || snap.Endpoint != relayWS {
+			t.Fatalf("expected active Relay %q, got tier=%q ep=%q", relayWS, snap.Tier, snap.Endpoint)
+		}
+		if snap.Diag.DowngradeCount != 1 || snap.Diag.UpgradeCount != 0 {
+			t.Fatalf("expected D=1 U=0 (LAN->Relay failover from winning Probe 2), got D=%d U=%d",
+				snap.Diag.DowngradeCount, snap.Diag.UpgradeCount)
+		}
+		if snap.Diag.LastTransition == nil ||
+			snap.Diag.LastTransition.Kind != relaytransport.RouteTransitionDowngrade ||
+			snap.Diag.LastTransition.FromTier != relaytransport.RouteLAN ||
+			snap.Diag.LastTransition.FromEndpoint != "" ||
+			snap.Diag.LastTransition.ToTier != relaytransport.RouteRelay ||
+			snap.Diag.LastTransition.ToEndpoint != relayWS ||
+			snap.Diag.LastTransition.Reason != "auto_failover" {
+			t.Fatalf("expected LastTransition LAN->Relay auto_failover downgrade, got %+v", snap.Diag.LastTransition)
+		}
+
+		evMu.Lock()
+		gotEvents := append([]relaytransport.RouteEvent(nil), events...)
+		evMu.Unlock()
+		if len(gotEvents) != 1 {
+			t.Fatalf("expected 1 downgrade event, got %d: %+v", len(gotEvents), gotEvents)
+		}
+		ev := gotEvents[0]
+		if ev.Kind != relaytransport.RouteTransitionDowngrade ||
+			ev.FromTier != relaytransport.RouteLAN ||
+			ev.FromEndpoint != "" ||
+			ev.ToTier != relaytransport.RouteRelay ||
+			ev.ToEndpoint != relayWS ||
+			ev.Reason != "auto_failover" {
+			t.Fatalf("expected LAN->Relay auto_failover downgrade event, got %+v", ev)
+		}
+	})
+
+	t.Run("uncommitted_vpn503_then_welcome_withdraws_vpn_emits_initial", func(t *testing.T) {
+		hostKey, err := relaytransport.GenerateKeyPair()
+		if err != nil {
+			t.Fatal(err)
+		}
+		phoneKey, err := relaytransport.GenerateKeyPair()
+		if err != nil {
+			t.Fatal(err)
+		}
+		okHandler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		})
+
+		var vpn503Hits atomic.Int32
+		vpn503Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			vpn503Hits.Add(1)
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}))
+		defer vpn503Srv.Close()
+		vpn503WS := "ws" + vpn503Srv.URL[len("http"):]
+
+		relaySrv := startInlineNoiseServerWithWelcome(t, hostKey, func() relaytransport.WelcomePayload {
+			return relaytransport.WelcomePayload{
+				Type:    "welcome",
+				PhoneID: "phone_r21_b",
+				Name:    "R21 Relay B",
+				VPN:     []string{},
+			}
+		}, okHandler)
+		defer relaySrv.Close()
+		relayWS := "ws" + relaySrv.URL[len("http"):]
+
+		var (
+			evMu        sync.Mutex
+			events      []relaytransport.RouteEvent
+			pause1      atomic.Bool
+			pausedOnce  sync.Once
+			releaseOnce sync.Once
+		)
+		paused1 := make(chan struct{})
+		release1 := make(chan struct{})
+		defer releaseOnce.Do(func() { close(release1) })
+		pause1.Store(true)
+
+		client, err := NewClient(ClientConfig{
+			Mode:            AuthModeRelay,
+			VPNNoiseURLs:    []string{vpn503WS},
+			RelayURL:        relayWS,
+			RelayURLs:       []string{relayWS},
+			HostPublicKey:   relaytransport.EncodeKey(hostKey.Public),
+			PhonePrivateKey: phoneKey.Private,
+			PreferredRoute:  relaytransport.RouteAuto,
+			OnRouteChanged: func(_, endpoint string) {
+				if endpoint == relayWS && pause1.Load() {
+					pausedOnce.Do(func() {
+						close(paused1)
+						<-release1
+					})
+				}
+			},
+			OnRouteEvent: func(ev relaytransport.RouteEvent) {
+				evMu.Lock()
+				events = append(events, ev)
+				evMu.Unlock()
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		defer func() { _ = client.Close() }()
+
+		// Probe 1: VPN fails 503 -> wins relayWS -> welcome withdraws VPN -> pauses in OnRouteChanged.
+		probe1Done := make(chan error, 1)
+		go func() {
+			_, pErr := client.ProbeAndSelectEndpoint(context.Background(), 200*time.Millisecond)
+			probe1Done <- pErr
+		}()
+		select {
+		case <-paused1:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for Probe 1 to pause in OnRouteChanged")
+		}
+		hitsAfterProbe1 := vpn503Hits.Load()
+		if hitsAfterProbe1 < 1 {
+			t.Fatalf("expected Probe 1 to fail VPN 503, got %d hits", hitsAfterProbe1)
+		}
+
+		// Probe 2: VPN was withdrawn by welcome -> dials R-only and wins relayWS.
+		pause1.Store(false)
+		if _, err := client.ProbeAndSelectEndpoint(context.Background(), 200*time.Millisecond); err != nil {
+			t.Fatalf("Probe 2 failed: %v", err)
+		}
+		if got := vpn503Hits.Load(); got != hitsAfterProbe1 {
+			t.Fatalf("expected VPN to remain withdrawn during Probe 2 (hits %d -> %d)", hitsAfterProbe1, got)
+		}
+
+		releaseOnce.Do(func() { close(release1) })
+		if err1 := <-probe1Done; !errors.Is(err1, context.Canceled) {
+			t.Fatalf("expected superseded Probe 1 to return context.Canceled, got %v", err1)
+		}
+
+		snap := client.RouteStateSnapshot()
+		if snap.Tier != relaytransport.RouteRelay || snap.Endpoint != relayWS {
+			t.Fatalf("expected active Relay %q, got tier=%q ep=%q", relayWS, snap.Tier, snap.Endpoint)
+		}
+		if snap.Diag.DowngradeCount != 0 || snap.Diag.UpgradeCount != 0 {
+			t.Fatalf("expected D=0 U=0 (initial commit from R-only Probe 2), got D=%d U=%d",
+				snap.Diag.DowngradeCount, snap.Diag.UpgradeCount)
+		}
+		if snap.Diag.LastTransition == nil ||
+			snap.Diag.LastTransition.Kind != relaytransport.RouteTransitionInitial ||
+			snap.Diag.LastTransition.FromTier != "" ||
+			snap.Diag.LastTransition.FromEndpoint != "" ||
+			snap.Diag.LastTransition.ToTier != relaytransport.RouteRelay ||
+			snap.Diag.LastTransition.ToEndpoint != relayWS ||
+			snap.Diag.LastTransition.Reason != "probe" {
+			t.Fatalf("expected LastTransition initial probe on Relay, got %+v", snap.Diag.LastTransition)
+		}
+
+		evMu.Lock()
+		gotEvents := append([]relaytransport.RouteEvent(nil), events...)
+		evMu.Unlock()
+		if len(gotEvents) != 1 {
+			t.Fatalf("expected 1 initial event, got %d: %+v", len(gotEvents), gotEvents)
+		}
+		ev := gotEvents[0]
+		if ev.Kind != relaytransport.RouteTransitionInitial ||
+			ev.FromTier != "" ||
+			ev.FromEndpoint != "" ||
+			ev.ToTier != relaytransport.RouteRelay ||
+			ev.ToEndpoint != relayWS ||
+			ev.Reason != "probe" {
+			t.Fatalf("expected initial probe event on Relay, got %+v", ev)
+		}
+	})
+}
+
+func TestR21PairViaRelayHTTPToNoiseLANNoSpuriousSwitch(t *testing.T) {
+	hostKey, err := relaytransport.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	phoneKey, err := relaytransport.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	okHandler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+
+	httpLANSrv := httptest.NewServer(okHandler)
+	defer httpLANSrv.Close()
+
+	lanNoiseSrv := startInlineNoiseServer(t, hostKey, okHandler)
+	defer lanNoiseSrv.Close()
+	lanNoiseWS := "ws" + lanNoiseSrv.URL[len("http"):]
+
+	relaySrv := startInlineNoiseServer(t, hostKey, okHandler)
+	defer relaySrv.Close()
+	relayWS := "ws" + relaySrv.URL[len("http"):]
+
+	var (
+		evMu   sync.Mutex
+		events []relaytransport.RouteEvent
+	)
+	client, err := NewClient(ClientConfig{
+		Mode:            AuthModeCompanion,
+		BaseURL:         httpLANSrv.URL,
+		AllowPlainHTTP:  true,
+		Token:           "comp_tok_r21_pair_lan",
+		LANNoiseURLs:    []string{lanNoiseWS},
+		RelayURL:        relayWS,
+		RelayURLs:       []string{relayWS},
+		HostPublicKey:   relaytransport.EncodeKey(hostKey.Public),
+		PhonePrivateKey: phoneKey.Private,
+		PreferredRoute:  relaytransport.RouteAuto,
+		OnRouteEvent: func(ev relaytransport.RouteEvent) {
+			evMu.Lock()
+			events = append(events, ev)
+			evMu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	// Step 1: Commit Direct HTTP LAN.
+	if _, err := client.ProbeAndSelectEndpoint(context.Background(), 200*time.Millisecond); err != nil {
+		t.Fatalf("initial HTTP LAN probe: %v", err)
+	}
+	snap1 := client.RouteStateSnapshot()
+	if snap1.Tier != relaytransport.RouteLAN || snap1.Endpoint != httpLANSrv.URL || snap1.RelayEncrypted {
+		t.Fatalf("expected Direct HTTP LAN, got %+v", snap1)
+	}
+	if snap1.Diag.LastTransition != nil || snap1.Diag.UpgradeCount != 0 || snap1.Diag.DowngradeCount != 0 {
+		t.Fatalf("expected clean initial Direct HTTP LAN diagnostics, got %+v", snap1.Diag)
+	}
+
+	// Step 2: PairViaRelay selects Noise LAN on the same LAN tier.
+	sess, _, err := client.PairViaRelay(context.Background(), "invite_r21_lan", "Phone", "android")
+	if err != nil {
+		t.Fatalf("PairViaRelay: %v", err)
+	}
+	if sess.RouteLabel() != relaytransport.RouteLAN || sess.Endpoint() != lanNoiseWS {
+		t.Fatalf("expected PairViaRelay to select Noise LAN %q, got tier=%q ep=%q",
+			lanNoiseWS, sess.RouteLabel(), sess.Endpoint())
+	}
+	snap2 := client.RouteStateSnapshot()
+	if snap2.Tier != relaytransport.RouteLAN || snap2.Endpoint != lanNoiseWS || !snap2.RelayEncrypted {
+		t.Fatalf("expected active Noise LAN after PairViaRelay, got %+v", snap2)
+	}
+	if snap2.Diag.LastTransition != nil {
+		t.Fatalf("PairViaRelay Direct HTTP LAN -> Noise LAN fabricated LastTransition: %+v", snap2.Diag.LastTransition)
+	}
+	if snap2.Diag.UpgradeCount != 0 || snap2.Diag.DowngradeCount != 0 {
+		t.Fatalf("expected U=0 D=0 after PairViaRelay on Noise LAN, got U=%d D=%d",
+			snap2.Diag.UpgradeCount, snap2.Diag.DowngradeCount)
+	}
+
+	// Step 3: Direct HTTP LAN recovers.
+	if _, err := client.ProbeAndSelectEndpoint(context.Background(), 200*time.Millisecond); err != nil {
+		t.Fatalf("HTTP LAN recovery probe: %v", err)
+	}
+	snap3 := client.RouteStateSnapshot()
+	if snap3.Tier != relaytransport.RouteLAN || snap3.Endpoint != httpLANSrv.URL || snap3.RelayEncrypted {
+		t.Fatalf("expected Direct HTTP LAN recovery, got %+v", snap3)
+	}
+	if snap3.Diag.LastTransition != nil {
+		t.Fatalf("expected LastTransition nil after HTTP LAN recovery, got %+v", snap3.Diag.LastTransition)
+	}
+	if snap3.Diag.UpgradeCount != 0 || snap3.Diag.DowngradeCount != 0 {
+		t.Fatalf("expected U=0 D=0 after HTTP LAN recovery, got U=%d D=%d",
+			snap3.Diag.UpgradeCount, snap3.Diag.DowngradeCount)
+	}
+
+	evMu.Lock()
+	gotEvents := append([]relaytransport.RouteEvent(nil), events...)
+	evMu.Unlock()
+	if len(gotEvents) != 0 {
+		t.Fatalf("expected 0 OnRouteEvent callbacks across HTTP LAN <-> PairViaRelay Noise LAN <-> HTTP LAN, got %+v", gotEvents)
+	}
+}
+
+func TestR21TryLANUpgradeFencedReturnsNilWhenRestoringCommittedLANAndSwitchOnNewLAN(t *testing.T) {
+	for _, switchToNewLAN := range []bool{false, true} {
+		name := "restore_same_lan_A_returns_nil"
+		if switchToNewLAN {
+			name = "switch_to_new_lan_B_returns_A_to_B_switch"
+		}
+		t.Run(name, func(t *testing.T) {
+			hostKey, err := relaytransport.GenerateKeyPair()
+			if err != nil {
+				t.Fatal(err)
+			}
+			phoneKey, err := relaytransport.GenerateKeyPair()
+			if err != nil {
+				t.Fatal(err)
+			}
+			okHandler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"ok":true}`))
+			})
+
+			lanASrv := startInlineNoiseServer(t, hostKey, okHandler)
+			defer lanASrv.Close()
+			lanA := "ws" + lanASrv.URL[len("http"):]
+
+			lanBSrv := startInlineNoiseServer(t, hostKey, okHandler)
+			defer lanBSrv.Close()
+			lanB := "ws" + lanBSrv.URL[len("http"):]
+
+			deadLANSrv := httptest.NewServer(http.NotFoundHandler())
+			deadLANWS := "ws" + deadLANSrv.URL[len("http"):]
+			deadLANSrv.Close()
+
+			relayRSrv := startInlineNoiseServer(t, hostKey, okHandler)
+			defer relayRSrv.Close()
+			relayR := "ws" + relayRSrv.URL[len("http"):]
+
+			var (
+				evMu        sync.Mutex
+				events      []relaytransport.RouteEvent
+				pauseR      atomic.Bool
+				pausedOnce  sync.Once
+				releaseOnce sync.Once
+			)
+			pausedR := make(chan struct{})
+			releaseR := make(chan struct{})
+			defer releaseOnce.Do(func() { close(releaseR) })
+
+			client, err := NewClient(ClientConfig{
+				Mode:            AuthModeRelay,
+				LANNoiseURLs:    []string{lanA},
+				RelayURL:        relayR,
+				RelayURLs:       []string{relayR},
+				HostPublicKey:   relaytransport.EncodeKey(hostKey.Public),
+				PhonePrivateKey: phoneKey.Private,
+				PreferredRoute:  relaytransport.RouteAuto,
+				OnRouteChanged: func(_, endpoint string) {
+					if endpoint == relayR && pauseR.Load() {
+						pausedOnce.Do(func() {
+							close(pausedR)
+							<-releaseR
+						})
+					}
+				},
+				OnRouteEvent: func(ev relaytransport.RouteEvent) {
+					evMu.Lock()
+					events = append(events, ev)
+					evMu.Unlock()
+				},
+			})
+			if err != nil {
+				t.Fatalf("NewClient: %v", err)
+			}
+			defer func() { _ = client.Close() }()
+
+			// Step 1: Commit Noise LAN A.
+			if _, err := client.ProbeAndSelectEndpoint(context.Background(), 200*time.Millisecond); err != nil {
+				t.Fatalf("initial LAN A probe: %v", err)
+			}
+			beforeSnap := client.RouteStateSnapshot()
+			if beforeSnap.Tier != relaytransport.RouteLAN || beforeSnap.Endpoint != lanA || beforeSnap.Diag.LastTransition == nil {
+				t.Fatalf("expected committed LAN A with initial LastTransition, got %+v", beforeSnap)
+			}
+			beforeLastTransition := *beforeSnap.Diag.LastTransition
+
+			// Step 2: Fail LAN -> pause Relay R in OnRouteChanged (uncommitted on client).
+			evMu.Lock()
+			events = nil
+			evMu.Unlock()
+			client.RelayTransport().UpdateEndpoints([]string{deadLANWS}, nil, nil)
+			pauseR.Store(true)
+			probeRDone := make(chan error, 1)
+			go func() {
+				_, pErr := client.ProbeAndSelectEndpoint(context.Background(), 200*time.Millisecond)
+				probeRDone <- pErr
+			}()
+			select {
+			case <-pausedR:
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for Relay R to pause in OnRouteChanged")
+			}
+
+			// Step 3: Restore LAN A or switch to LAN B via TryLANUpgradeFenced before releasing R.
+			pauseR.Store(false)
+			targetLAN := lanA
+			if switchToNewLAN {
+				targetLAN = lanB
+			}
+			client.RelayTransport().UpdateEndpoints([]string{targetLAN}, nil, nil)
+			upgraded, diag, returnedEv, err := client.TryLANUpgradeFenced(context.Background(), nil)
+			if err != nil || !upgraded {
+				t.Fatalf("TryLANUpgradeFenced(%q) failed: upgraded=%v err=%v", targetLAN, upgraded, err)
+			}
+
+			// Step 4: Release paused Relay R -> context.Canceled.
+			releaseOnce.Do(func() { close(releaseR) })
+			if errR := <-probeRDone; !errors.Is(errR, context.Canceled) {
+				t.Fatalf("expected superseded Relay R probe to return context.Canceled, got %v", errR)
+			}
+
+			snap := client.RouteStateSnapshot()
+			if snap.Tier != relaytransport.RouteLAN || snap.Endpoint != targetLAN {
+				t.Fatalf("expected active LAN %q, got tier=%q ep=%q", targetLAN, snap.Tier, snap.Endpoint)
+			}
+			if diag.ActiveTier != relaytransport.RouteLAN || diag.ActiveEndpoint != targetLAN {
+				t.Fatalf("expected returned diag active LAN %q, got tier=%q ep=%q", targetLAN, diag.ActiveTier, diag.ActiveEndpoint)
+			}
+			if snap.Diag.UpgradeCount != 0 || snap.Diag.DowngradeCount != 0 || diag.UpgradeCount != 0 || diag.DowngradeCount != 0 {
+				t.Fatalf("expected U=0 D=0, got snap(U=%d D=%d) diag(U=%d D=%d)",
+					snap.Diag.UpgradeCount, snap.Diag.DowngradeCount, diag.UpgradeCount, diag.DowngradeCount)
+			}
+
+			evMu.Lock()
+			gotEvents := append([]relaytransport.RouteEvent(nil), events...)
+			evMu.Unlock()
+			if len(gotEvents) != 0 {
+				t.Fatalf("expected 0 OnRouteEvent callbacks for TryLANUpgradeFenced, got %+v", gotEvents)
+			}
+
+			if !switchToNewLAN {
+				if returnedEv != nil {
+					t.Fatalf("TryLANUpgradeFenced restoring committed LAN A returned stale event: %+v", returnedEv)
+				}
+				if snap.Diag.LastTransition == nil ||
+					!snap.Diag.LastTransition.Timestamp.Equal(beforeLastTransition.Timestamp) ||
+					snap.Diag.LastTransition.ToEndpoint != lanA {
+					t.Fatalf("expected LastTransition untouched (%+v), got %+v", beforeLastTransition, snap.Diag.LastTransition)
+				}
+			} else {
+				if returnedEv == nil {
+					t.Fatal("TryLANUpgradeFenced switching to new LAN B returned nil event")
+				}
+				if returnedEv.Kind != relaytransport.RouteTransitionSwitch ||
+					returnedEv.FromTier != relaytransport.RouteLAN ||
+					returnedEv.ToTier != relaytransport.RouteLAN ||
+					returnedEv.FromEndpoint != lanA ||
+					returnedEv.ToEndpoint != lanB {
+					t.Fatalf("expected returned switch LAN A (%q) -> LAN B (%q), got %+v", lanA, lanB, returnedEv)
+				}
+				if snap.Diag.LastTransition == nil ||
+					snap.Diag.LastTransition.Kind != relaytransport.RouteTransitionSwitch ||
+					snap.Diag.LastTransition.FromEndpoint != lanA ||
+					snap.Diag.LastTransition.ToEndpoint != lanB {
+					t.Fatalf("expected LastTransition switch A->B, got %+v", snap.Diag.LastTransition)
+				}
+			}
+		})
+	}
+}

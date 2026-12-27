@@ -709,7 +709,7 @@ func (c *Client) tryLANUpgrade(ctx context.Context, canInstall func() bool, supp
 				if ev != nil && !ev.Timestamp.IsZero() {
 					now = ev.Timestamp
 				}
-				if committedEv, _ := c.commitRouteTransitionLocked(
+				committedEv, _ := c.commitRouteTransitionLocked(
 					relaytransport.RouteLAN,
 					diag.ActiveEndpoint,
 					"try_lan_upgrade",
@@ -720,9 +720,8 @@ func (c *Client) tryLANUpgrade(ctx context.Context, canInstall func() bool, supp
 					diag.RelayHost,
 					diag.StaticPublicKeyPinned,
 					diag.SPKIPinned,
-				); committedEv != nil {
-					ev = committedEv
-				}
+				)
+				ev = committedEv
 			}
 			c.routeInstallGen++
 			c.routeSeq = c.routeSeqClock.Add(1)
@@ -904,6 +903,7 @@ func (c *Client) PairViaRelay(ctx context.Context, invite, deviceName, platform 
 		c.mu.Unlock()
 		return nil, relaytransport.WelcomePayload{}, context.Canceled
 	}
+	prevUseRelay := c.useRelayTransportLocked()
 	c.activeVia = "relay"
 	c.activeEndpoint = sess.Endpoint()
 	if c.baseURL == "" {
@@ -923,7 +923,7 @@ func (c *Client) PairViaRelay(ctx context.Context, invite, deviceName, platform 
 			"pair",
 			time.Now().UTC(),
 			evPtr,
-			true,
+			prevUseRelay,
 			rtt.Milliseconds(),
 			liveDiag.RelayHost,
 			liveDiag.StaticPublicKeyPinned,

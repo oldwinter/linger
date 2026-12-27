@@ -1499,6 +1499,12 @@ func (t *Transport) installSessionForCtxWithFailedTier(
 		// A prior concurrent install on this same route has not yet delivered
 		// its transition event (e.g. paused in OnRouteChanged). Carry it into
 		// this superseding install's callbacks so it is delivered exactly once.
+		// Refresh DialFailedHigherTier and Reason from the winning dial so an
+		// uncommitted client classifies its first commit from the winning dial
+		// (clearing stale failures when no higher tier failed), while still
+		// preserving FromTier/FromEndpoint for an already-committed client.
+		t.pendingUndeliveredEvent.DialFailedHigherTier = ev.DialFailedHigherTier
+		t.pendingUndeliveredEvent.Reason = ev.Reason
 		cbsShouldEmitEv = true
 		cbsEv = *t.pendingUndeliveredEvent
 	} else if t.pendingUndeliveredEvent != nil &&
