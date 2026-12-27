@@ -185,6 +185,56 @@ func (c *HumanTakeoverController) WaitCapsuleIdle(ctx context.Context) error {
 	}
 }
 
+var errRememberPrivacyInvalidated = errors.New("takeover capsule privacy state invalidated before commit")
+
+func (c *HumanTakeoverController) isCapsulePrivacyInvalidatedLocked(
+	rec *pendingCapsuleRecord,
+	liveExclusions []PrivacyExclusionRule,
+	liveDigest privacyExclusionDigest,
+) bool {
+	capsule := rec.capsule
+	return c.privacyFailClosed || rec.privacyPurged || capsule.SensitiveSkipped ||
+		rec.exclusionDigest != liveDigest ||
+		c.capsuleTripsPrivacyLocked(capsule, c.privacyExclusions) ||
+		c.capsuleTripsPrivacyLocked(capsule, liveExclusions)
+}
+
+func (c *HumanTakeoverController) retractPendingCapsulePrivacyLocked(
+	cid string,
+	rec *pendingCapsuleRecord,
+	recNow *pendingCapsuleRecord,
+) {
+	if recNow == nil || recNow != rec {
+		return
+	}
+	capsule := rec.capsule
+	rec.privacyPurged = true
+	rec.dismissed = true
+	if !c.clearPendingCapsuleLocked(cid, capsule.RoomID) {
+		return
+	}
+	c.sensitiveSkippedCount++
+	nowWall := c.clock.NowWall().UTC().Format(time.RFC3339)
+	outcome := &TakeoverCapsuleOutcome{
+		PauseID:          capsule.PauseID,
+		RoomID:           capsule.RoomID,
+		SensitiveSkipped: true,
+		HasCapsule:       false,
+		UpdatedAt:        nowWall,
+	}
+	if c.lastCapsuleOutcome != nil && c.lastCapsuleOutcome.PauseID == capsule.PauseID {
+		c.lastCapsuleOutcome = outcome
+	}
+	if capsule.RoomID != "" {
+		if c.roomCapsuleOutcomes == nil {
+			c.roomCapsuleOutcomes = map[string]*TakeoverCapsuleOutcome{}
+		}
+		c.roomCapsuleOutcomes[capsule.RoomID] = outcome
+	}
+	c.stateSeq++
+	c.enqueueNotifyLocked()
+}
+
 // RememberTakeoverCapsule explicitly persists an in-memory pending takeover
 // hint capsule to <workspace>/.linger-cua-hints.json (50-entry LRU) and clears
 // the pending banner capsule. Calling this is the ONLY path that writes hints
@@ -248,36 +298,8 @@ func (c *HumanTakeoverController) RememberTakeoverCapsule(
 	c.mu.Lock()
 	c.pruneExpiredCapsulesLocked(c.clock.NowMono())
 	recNow := c.findPendingCapsuleLocked(cid, rid)
-	if c.privacyFailClosed || rec.privacyPurged || capsule.SensitiveSkipped ||
-		rec.exclusionDigest != currentDigest ||
-		c.capsuleTripsPrivacyLocked(capsule, c.privacyExclusions) ||
-		c.capsuleTripsPrivacyLocked(capsule, exclusions) {
-		if recNow != nil && recNow == rec {
-			rec.privacyPurged = true
-			rec.dismissed = true
-			if c.clearPendingCapsuleLocked(cid, capsule.RoomID) {
-				c.sensitiveSkippedCount++
-				nowWall := c.clock.NowWall().UTC().Format(time.RFC3339)
-				outcome := &TakeoverCapsuleOutcome{
-					PauseID:          capsule.PauseID,
-					RoomID:           capsule.RoomID,
-					SensitiveSkipped: true,
-					HasCapsule:       false,
-					UpdatedAt:        nowWall,
-				}
-				if c.lastCapsuleOutcome != nil && c.lastCapsuleOutcome.PauseID == capsule.PauseID {
-					c.lastCapsuleOutcome = outcome
-				}
-				if capsule.RoomID != "" {
-					if c.roomCapsuleOutcomes == nil {
-						c.roomCapsuleOutcomes = map[string]*TakeoverCapsuleOutcome{}
-					}
-					c.roomCapsuleOutcomes[capsule.RoomID] = outcome
-				}
-				c.stateSeq++
-				c.enqueueNotifyLocked()
-			}
-		}
+	if c.isCapsulePrivacyInvalidatedLocked(rec, exclusions, currentDigest) {
+		c.retractPendingCapsulePrivacyLocked(cid, rec, recNow)
 		snap := c.snapshotLocked(c.clock.NowMono())
 		c.mu.Unlock()
 		c.capsulePersistMu.Unlock()
@@ -292,14 +314,48 @@ func (c *HumanTakeoverController) RememberTakeoverCapsule(
 	c.mu.Unlock()
 
 	store := NewCUAHintsStore(workspaceDir)
-	saved, err := store.Remember(CUAHintEntry{
+	// Lock order: capsulePersistMu -> workspace lock -> mu (never reversed).
+	// Re-validate live provider rules and controller privacy state inside the
+	// workspace-locked critical section immediately before writing to disk so
+	// provider updates arriving during a contended workspace-lock wait abort
+	// with zero disk writes and zero callbacks.
+	saved, err := store.RememberWithGuard(CUAHintEntry{
 		AppBundleID:        capsule.AppBundleID,
 		AppName:            capsule.AppName,
 		WindowTitlePattern: capsule.WindowTitlePattern,
 		ConciseHint:        capsule.Summary,
 		CreatedAt:          capsule.CreatedAt,
-	}, exclusions)
+	}, exclusions, func() error {
+		liveExclusions := c.EffectivePrivacyExclusions()
+		liveDigest := computePrivacyExclusionsDigest(liveExclusions)
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.isCapsulePrivacyInvalidatedLocked(rec, liveExclusions, liveDigest) {
+			return errRememberPrivacyInvalidated
+		}
+		c.pruneExpiredCapsulesLocked(c.clock.NowMono())
+		recNow := c.findPendingCapsuleLocked(cid, rid)
+		if c.closed || rec.dismissed || recNow == nil || recNow != rec {
+			return ErrCapsuleNotFound
+		}
+		return nil
+	})
 	if err != nil {
+		if errors.Is(err, errRememberPrivacyInvalidated) {
+			c.mu.Lock()
+			c.retractPendingCapsulePrivacyLocked(cid, rec, c.findPendingCapsuleLocked(cid, rid))
+			snap := c.snapshotLocked(c.clock.NowMono())
+			c.mu.Unlock()
+			c.capsulePersistMu.Unlock()
+			return CUAHintEntry{}, snap, ErrCapsuleSensitiveSkipped
+		}
+		if errors.Is(err, ErrCapsuleNotFound) {
+			c.mu.Lock()
+			snap := c.snapshotLocked(c.clock.NowMono())
+			c.mu.Unlock()
+			c.capsulePersistMu.Unlock()
+			return CUAHintEntry{}, snap, ErrCapsuleNotFound
+		}
 		if errors.Is(err, ErrCUAHintSensitive) {
 			c.mu.Lock()
 			rec.privacyPurged = true

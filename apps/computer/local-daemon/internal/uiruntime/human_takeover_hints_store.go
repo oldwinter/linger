@@ -268,6 +268,18 @@ func (s *CUAHintsStore) List() ([]CUAHintEntry, error) {
 // Remember persists an explicitly user-confirmed hint with privacy re-checks,
 // deduplication, and strict 50-entry LRU eviction.
 func (s *CUAHintsStore) Remember(entry CUAHintEntry, exclusions []PrivacyExclusionRule) (CUAHintEntry, error) {
+	return s.RememberWithGuard(entry, exclusions, nil)
+}
+
+// RememberWithGuard persists an explicitly user-confirmed hint like Remember,
+// invoking beforeCommit (when non-nil) inside the workspace-locked critical
+// section immediately before writing to disk. If beforeCommit returns a
+// non-nil error, RememberWithGuard aborts with zero disk writes.
+func (s *CUAHintsStore) RememberWithGuard(
+	entry CUAHintEntry,
+	exclusions []PrivacyExclusionRule,
+	beforeCommit func() error,
+) (CUAHintEntry, error) {
 	if s == nil || s.filePath == "" {
 		return CUAHintEntry{}, ErrCUAHintUnsafePath
 	}
@@ -367,6 +379,11 @@ func (s *CUAHintsStore) Remember(entry CUAHintEntry, exclusions []PrivacyExclusi
 	}
 
 	existing = evictCUAHintsLRU(existing, MaxCUAHintsPerWorkspace)
+	if beforeCommit != nil {
+		if err := beforeCommit(); err != nil {
+			return CUAHintEntry{}, err
+		}
+	}
 	if err := s.saveLocked(existing); err != nil {
 		return CUAHintEntry{}, err
 	}
