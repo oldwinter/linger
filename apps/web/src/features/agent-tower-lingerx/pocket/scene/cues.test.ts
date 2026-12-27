@@ -7,7 +7,7 @@ import { Resonance } from "../../resonance";
 import type { SceneInput } from "../../stage-controller";
 import { DeskCues } from "./cues";
 
-type Seat = Slot & { task?: string };
+type Seat = Slot & { task?: string; completedAt?: string };
 const building = plan(
   {
     home: "Studio",
@@ -61,6 +61,159 @@ function actor() {
   };
   return { cues, tick };
 }
+const stamp = (second: number) =>
+  new Date(1_760_000_000_000 + second * 1000).toISOString();
+function snapshot(second: number, ...seats: Seat[]) {
+  const input = frame(seats);
+  return { ...input, plan: { ...input.plan, snapshotAt: stamp(second) } };
+}
+
+describe("Studio completion versions", () => {
+  it("uses the first Studio snapshot as a baseline after membership and running activity", () => {
+    const idle = {
+      ...running,
+      state: "idle" as const,
+      task: undefined,
+      work: undefined,
+    };
+    const history = { ...done, work: undefined, completedAt: stamp(9) };
+    const { cues, tick } = actor();
+    cues.observe(frame([idle]), snapshot(10, history), 0);
+    expect(tick(340)).toBe(0);
+    const stale = { ...done, completedAt: stamp(9) };
+    const second = actor();
+    second.cues.observe(frame([running]), snapshot(10, stale), 0);
+    expect(second.tick(340)).toBe(0);
+    second.cues.observe(snapshot(10, stale), snapshot(11, running), 1200);
+    second.cues.observe(snapshot(11, running), snapshot(12, stale), 2400);
+    expect(second.tick(2740)).toBe(0);
+  });
+  it("plays a completion once across stale running polls but allows a newer completion of the same work", () => {
+    const { cues, tick } = actor();
+    const start = snapshot(1, running);
+    const finished = { ...done, completedAt: stamp(2) };
+    const end = snapshot(3, finished);
+    cues.observe(undefined, start, 0);
+    cues.observe(start, end, 1200);
+    expect(tick(1540)).toBeCloseTo(0.32);
+    cues.observe(end, start, 2400);
+    cues.observe(start, end, 3600);
+    expect(tick(3940)).toBe(0);
+    const again = snapshot(4, { ...running, task: "t2" });
+    cues.observe(end, again, 4800);
+    cues.observe(again, snapshot(6, { ...done, completedAt: stamp(5) }), 6000);
+    expect(tick(6340)).toBeCloseTo(0.32);
+  });
+  it("deduplicates independently of labels and seat keys without conflating same-name agents", () => {
+    const { cues, tick } = actor();
+    const version = { ...done, completedAt: stamp(2) };
+    const old = snapshot(3, version);
+    const moved = { key: twin.key, label: "Nova'2" };
+    const poll = snapshot(
+      4,
+      { ...running, ...moved },
+      { ...running, id: coworker.id, key: coworker.key },
+    );
+    cues.observe(snapshot(1, running), old, 0);
+    expect(tick(340)).toBeCloseTo(0.32);
+    cues.observe(old, poll, 1200);
+    cues.observe(poll, snapshot(5, { ...version, ...moved }), 2400);
+    expect(tick(2740)).toBe(0);
+    const other = { ...version, id: coworker.id, key: coworker.key };
+    cues.observe(
+      snapshot(5, { ...running, id: coworker.id, key: coworker.key }),
+      snapshot(6, other),
+      3600,
+    );
+    expect(tick(3940)).toBeCloseTo(0.32);
+  });
+  it("does not mistake a target change at the shared Studio seat for a completion", () => {
+    const { cues, tick } = actor();
+    const start = snapshot(1, { ...running, room: "@studio", target: "old" });
+    const end = snapshot(3, {
+      ...done,
+      room: "@studio",
+      target: "new",
+      completedAt: stamp(2),
+    });
+    cues.observe(start, end, 0);
+    expect(tick(340)).toBe(0);
+  });
+  it("acknowledges a fresh completion that was initially hidden by a running task", () => {
+    const { cues, tick } = actor();
+    const first = snapshot(1, running);
+    const covered = snapshot(3, running);
+    const revealed = snapshot(3, { ...done, completedAt: stamp(2) });
+    cues.observe(first, covered, 0);
+    cues.observe(covered, revealed, 1200);
+    expect(tick(1540)).toBeCloseTo(0.32);
+    const old = snapshot(6, { ...done, completedAt: stamp(1.5) });
+    cues.observe(revealed, snapshot(5, running), 2400);
+    cues.observe(snapshot(5, running), old, 3600);
+    expect(tick(3940)).toBe(0);
+  });
+  it("does not replay completions seen while muted, even after an intervening task refresh", () => {
+    for (const muted of [{ reduce: true }, { pocket: { suspended: true } }]) {
+      const { cues, tick } = actor();
+      const start = snapshot(1, running);
+      const end = snapshot(3, { ...done, completedAt: stamp(2) });
+      const silent = { ...end, ...muted };
+      cues.observe(start, silent, 0);
+      expect(tick(340)).toBe(0);
+      cues.observe(silent, snapshot(4, running), 1200);
+      cues.observe(
+        snapshot(4, running),
+        snapshot(5, { ...done, completedAt: stamp(2) }),
+        2400,
+      );
+      expect(tick(2740)).toBe(0);
+      cues.observe(
+        snapshot(6, running),
+        snapshot(8, { ...done, completedAt: stamp(7) }),
+        3600,
+      );
+      expect(tick(3940)).toBeCloseTo(0.32);
+    }
+  });
+  it("requires a known active target and fresh time for a completion without a work ID", () => {
+    const { cues, tick } = actor();
+    const unassigned = {
+      ...running,
+      task: undefined,
+      work: undefined,
+      room: "@studio",
+      target: "direct",
+    };
+    const finished = {
+      ...unassigned,
+      state: "done" as const,
+      completedAt: stamp(2),
+    };
+    cues.observe(snapshot(1, unassigned), snapshot(3, finished), 0);
+    expect(tick(340)).toBeCloseTo(0.32);
+    cues.observe(snapshot(18, unassigned), snapshot(19, finished), 1200);
+    expect(tick(1540)).toBe(0);
+  });
+  it("rejects missing, invalid, older and future completion clocks on a live plan", () => {
+    for (const completedAt of [undefined, "invalid", stamp(2), stamp(7)]) {
+      const { cues, tick } = actor();
+      cues.observe(
+        snapshot(3, running),
+        snapshot(6, { ...done, completedAt }),
+        0,
+      );
+      expect(tick(340)).toBe(0);
+    }
+    const { cues, tick } = actor();
+    cues.observe(
+      snapshot(4, running),
+      snapshot(3, { ...done, completedAt: stamp(2) }),
+      0,
+    );
+    expect(tick(340)).toBe(0);
+  });
+});
+
 describe("Desk acknowledgements", () => {
   it("routes both layers between the inward shoulders in a Room and restores the overview curve", () => {
     const arc = new Resonance(),
