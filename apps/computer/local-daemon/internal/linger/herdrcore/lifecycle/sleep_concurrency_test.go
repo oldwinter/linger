@@ -9,6 +9,8 @@ import (
 	"time"
 )
 
+const testWaitTimeout = 5 * time.Second
+
 type syncClock struct {
 	mu  sync.Mutex
 	now time.Time
@@ -30,12 +32,63 @@ func (c *syncClock) Advance(d time.Duration) {
 	c.mu.Unlock()
 }
 
+type testBarrier struct {
+	ch   chan struct{}
+	once sync.Once
+}
+
+func newTestBarrier(t *testing.T) *testBarrier {
+	t.Helper()
+	b := &testBarrier{ch: make(chan struct{})}
+	t.Cleanup(b.Release)
+	return b
+}
+
+func (b *testBarrier) Release() {
+	b.once.Do(func() { close(b.ch) })
+}
+
+func (b *testBarrier) Wait() {
+	<-b.ch
+}
+
+func (b *testBarrier) Signal() <-chan struct{} {
+	return b.ch
+}
+
+type sleepCallResult struct {
+	state SleepPaneState
+	slept bool
+	err   error
+}
+
 func waitForSignal(t *testing.T, ch <-chan struct{}, desc string) {
 	t.Helper()
 	select {
 	case <-ch:
-	case <-time.After(5 * time.Second):
+	case <-time.After(testWaitTimeout):
 		t.Fatalf("timed out waiting for %s", desc)
+	}
+}
+
+func waitForGroup(t *testing.T, wg *sync.WaitGroup, desc string) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	waitForSignal(t, done, desc)
+}
+
+func waitForSleepResult(t *testing.T, ch <-chan sleepCallResult, desc string) sleepCallResult {
+	t.Helper()
+	select {
+	case res := <-ch:
+		return res
+	case <-time.After(testWaitTimeout):
+		t.Fatalf("timed out waiting for %s", desc)
+		return sleepCallResult{}
 	}
 }
 
@@ -62,27 +115,25 @@ func newAutoSleepManager(t *testing.T, clock *syncClock, ops SleepOps) *SleepMan
 func TestSleepPaneConcurrentSameAddressSingleflight(t *testing.T) {
 	clock := newSyncClock(time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC))
 
-	enteredCheck := make(chan struct{})
-	releaseCheck := make(chan struct{})
-	enteredExit := make(chan struct{})
-	releaseExit := make(chan struct{})
+	enteredCheck := newTestBarrier(t)
+	releaseCheck := newTestBarrier(t)
+	enteredExit := newTestBarrier(t)
+	releaseExit := newTestBarrier(t)
 
 	var checkCalls atomic.Int32
 	var exitCalls atomic.Int32
-	var checkOnce sync.Once
-	var exitOnce sync.Once
 
 	mgr := newAutoSleepManager(t, clock, SleepOps{
 		HasActiveChildProcess: func(_ context.Context, _ string) (bool, error) {
 			checkCalls.Add(1)
-			checkOnce.Do(func() { close(enteredCheck) })
-			<-releaseCheck
+			enteredCheck.Release()
+			releaseCheck.Wait()
 			return false, nil
 		},
 		SendGracefulExit: func(_ context.Context, _, _ string) error {
 			exitCalls.Add(1)
-			exitOnce.Do(func() { close(enteredExit) })
-			<-releaseExit
+			enteredExit.Release()
+			releaseExit.Wait()
 			return nil
 		},
 	})
@@ -93,63 +144,53 @@ func TestSleepPaneConcurrentSameAddressSingleflight(t *testing.T) {
 		LastActivityAt: clock.Now().Add(-1 * time.Hour),
 	}
 
-	type callResult struct {
-		state SleepPaneState
-		slept bool
-		err   error
-	}
-
 	// Launch Wave A (8 concurrent callers) while HasActiveChildProcess blocks.
 	const waveACount = 8
-	startWaveA := make(chan struct{})
-	waveAResults := make(chan callResult, waveACount)
+	startWaveA := newTestBarrier(t)
+	waveAResults := make(chan sleepCallResult, waveACount)
 	var waveAWG sync.WaitGroup
 	for range waveACount {
 		waveAWG.Add(1)
 		go func() {
 			defer waveAWG.Done()
-			<-startWaveA
+			startWaveA.Wait()
 			st, slept, err := mgr.SleepPane(t.Context(), cand, false)
-			waveAResults <- callResult{state: st, slept: slept, err: err}
+			waveAResults <- sleepCallResult{state: st, slept: slept, err: err}
 		}()
 	}
 
-	close(startWaveA)
-	waitForSignal(t, enteredCheck, "winner to enter HasActiveChildProcess")
+	startWaveA.Release()
+	waitForSignal(t, enteredCheck.Signal(), "winner to enter HasActiveChildProcess")
 
 	// All waveACount-1 losers must return immediately without blocking on the winner.
 	for i := range waveACount - 1 {
-		select {
-		case res := <-waveAResults:
-			if res.err != nil || res.slept {
-				t.Fatalf("wave A loser %d unexpected result: slept=%v err=%v", i, res.slept, res.err)
-			}
-		case <-time.After(5 * time.Second):
-			t.Fatalf("timed out waiting for wave A loser %d to exit while winner is in HasActiveChildProcess", i)
+		res := waitForSleepResult(t, waveAResults, "wave A loser to exit while winner is in HasActiveChildProcess")
+		if res.err != nil || res.slept {
+			t.Fatalf("wave A loser %d unexpected result: slept=%v err=%v", i, res.slept, res.err)
 		}
 	}
 
 	// Let the winner proceed into SendGracefulExit and block there.
-	close(releaseCheck)
-	waitForSignal(t, enteredExit, "winner to enter SendGracefulExit")
+	releaseCheck.Release()
+	waitForSignal(t, enteredExit.Signal(), "winner to enter SendGracefulExit")
 
 	// Launch Wave B (8 more concurrent callers) while SendGracefulExit blocks.
 	const waveBCount = 8
-	startWaveB := make(chan struct{})
-	waveBResults := make(chan callResult, waveBCount)
+	startWaveB := newTestBarrier(t)
+	waveBResults := make(chan sleepCallResult, waveBCount)
 	var waveBWG sync.WaitGroup
 	for range waveBCount {
 		waveBWG.Add(1)
 		go func() {
 			defer waveBWG.Done()
-			<-startWaveB
+			startWaveB.Wait()
 			st, slept, err := mgr.SleepPane(t.Context(), cand, false)
-			waveBResults <- callResult{state: st, slept: slept, err: err}
+			waveBResults <- sleepCallResult{state: st, slept: slept, err: err}
 		}()
 	}
 
-	close(startWaveB)
-	waveBWG.Wait()
+	startWaveB.Release()
+	waitForGroup(t, &waveBWG, "wave B callers during SendGracefulExit")
 	close(waveBResults)
 	for res := range waveBResults {
 		if res.err != nil || res.slept {
@@ -158,8 +199,8 @@ func TestSleepPaneConcurrentSameAddressSingleflight(t *testing.T) {
 	}
 
 	// Release the winner and verify its result.
-	close(releaseExit)
-	waveAWG.Wait()
+	releaseExit.Release()
+	waitForGroup(t, &waveAWG, "wave A winner to complete")
 	close(waveAResults)
 
 	winnerCount := 0
@@ -193,16 +234,16 @@ func TestSleepPaneConcurrentSameAddressSingleflight(t *testing.T) {
 func TestSleepPaneConcurrentDifferentAddressesDoNotSerialize(t *testing.T) {
 	clock := newSyncClock(time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC))
 
-	enteredA := make(chan struct{})
-	releaseA := make(chan struct{})
+	enteredA := newTestBarrier(t)
+	releaseA := newTestBarrier(t)
 	var exitA atomic.Int32
 	var exitB atomic.Int32
 
 	mgr := newAutoSleepManager(t, clock, SleepOps{
 		HasActiveChildProcess: func(_ context.Context, address string) (bool, error) {
 			if address == "t-a" {
-				close(enteredA)
-				<-releaseA
+				enteredA.Release()
+				releaseA.Wait()
 			}
 			return false, nil
 		},
@@ -228,20 +269,24 @@ func TestSleepPaneConcurrentDifferentAddressesDoNotSerialize(t *testing.T) {
 		LastActivityAt: clock.Now().Add(-1 * time.Hour),
 	}
 
-	doneA := make(chan error, 1)
-	var sleptA atomic.Bool
+	doneA := make(chan sleepCallResult, 1)
 	go func() {
-		_, slept, err := mgr.SleepPane(t.Context(), candA, false)
-		sleptA.Store(slept)
-		doneA <- err
+		st, slept, err := mgr.SleepPane(t.Context(), candA, false)
+		doneA <- sleepCallResult{state: st, slept: slept, err: err}
 	}()
 
-	waitForSignal(t, enteredA, "t-a to block in HasActiveChildProcess")
+	waitForSignal(t, enteredA.Signal(), "t-a to block in HasActiveChildProcess")
 
-	// Pane B must complete end-to-end while Pane A is still blocked.
-	stB, sleptB, errB := mgr.SleepPane(t.Context(), candB, false)
-	if errB != nil || !sleptB || !stB.Sleeping {
-		t.Fatalf("expected pane B to sleep while pane A is blocked, st=%+v slept=%v err=%v", stB, sleptB, errB)
+	// Pane B must complete end-to-end while Pane A is still blocked; run under a
+	// bounded wait so accidental serialization fails fast instead of hanging.
+	doneB := make(chan sleepCallResult, 1)
+	go func() {
+		st, slept, err := mgr.SleepPane(t.Context(), candB, false)
+		doneB <- sleepCallResult{state: st, slept: slept, err: err}
+	}()
+	resB := waitForSleepResult(t, doneB, "pane B to sleep while pane A is blocked")
+	if resB.err != nil || !resB.slept || !resB.state.Sleeping {
+		t.Fatalf("expected pane B to sleep while pane A is blocked, res=%+v", resB)
 	}
 	if !mgr.IsSleeping("t-b") {
 		t.Fatal("expected IsSleeping(t-b) == true while pane A is blocked")
@@ -254,14 +299,10 @@ func TestSleepPaneConcurrentDifferentAddressesDoNotSerialize(t *testing.T) {
 	}
 
 	// Unblock Pane A and confirm it also sleeps cleanly.
-	close(releaseA)
-	select {
-	case errA := <-doneA:
-		if errA != nil || !sleptA.Load() {
-			t.Fatalf("expected pane A to finish sleeping, slept=%v err=%v", sleptA.Load(), errA)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for pane A to finish")
+	releaseA.Release()
+	resA := waitForSleepResult(t, doneA, "pane A to finish sleeping")
+	if resA.err != nil || !resA.slept {
+		t.Fatalf("expected pane A to finish sleeping, res=%+v", resA)
 	}
 	if !mgr.IsSleeping("t-a") || exitA.Load() != 1 {
 		t.Fatalf("expected pane A sleeping with exitA=1, sleeping=%v exitA=%d", mgr.IsSleeping("t-a"), exitA.Load())
@@ -274,16 +315,16 @@ func TestSleepPaneConcurrentDifferentAddressesDoNotSerialize(t *testing.T) {
 func TestSleepPaneTypingDuringChildCheckAbortsBeforeGracefulExit(t *testing.T) {
 	clock := newSyncClock(time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC))
 
-	enteredCheck := make(chan struct{})
-	releaseCheck := make(chan struct{})
+	enteredCheck := newTestBarrier(t)
+	releaseCheck := newTestBarrier(t)
 	var checkCalls atomic.Int32
 	var exitCalls atomic.Int32
 
 	mgr := newAutoSleepManager(t, clock, SleepOps{
 		HasActiveChildProcess: func(_ context.Context, _ string) (bool, error) {
 			if checkCalls.Add(1) == 1 {
-				close(enteredCheck)
-				<-releaseCheck
+				enteredCheck.Release()
+				releaseCheck.Wait()
 			}
 			return false, nil
 		},
@@ -299,28 +340,19 @@ func TestSleepPaneTypingDuringChildCheckAbortsBeforeGracefulExit(t *testing.T) {
 		LastActivityAt: clock.Now().Add(-1 * time.Hour),
 	}
 
-	type result struct {
-		state SleepPaneState
-		slept bool
-		err   error
-	}
-	done := make(chan result, 1)
+	done := make(chan sleepCallResult, 1)
 	go func() {
 		st, slept, err := mgr.SleepPane(t.Context(), cand, false)
-		done <- result{state: st, slept: slept, err: err}
+		done <- sleepCallResult{state: st, slept: slept, err: err}
 	}()
 
-	waitForSignal(t, enteredCheck, "HasActiveChildProcess entry")
+	waitForSignal(t, enteredCheck.Signal(), "HasActiveChildProcess entry")
 	mgr.RecordTypedInto("t1")
-	close(releaseCheck)
+	releaseCheck.Release()
 
-	select {
-	case res := <-done:
-		if res.err != nil || res.slept || res.state.Sleeping {
-			t.Fatalf("expected typing during child check to abort cleanly, res=%+v", res)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for SleepPane abort after typing")
+	res := waitForSleepResult(t, done, "SleepPane abort after typing")
+	if res.err != nil || res.slept || res.state.Sleeping {
+		t.Fatalf("expected typing during child check to abort cleanly, res=%+v", res)
 	}
 
 	if got := exitCalls.Load(); got != 0 {
@@ -355,16 +387,16 @@ func TestSleepPaneTypingDuringChildCheckAbortsBeforeGracefulExit(t *testing.T) {
 func TestSleepPaneAbortPathsDuringChildCheckReleaseInFlightLock(t *testing.T) {
 	t.Run("context_cancel_during_child_check", func(t *testing.T) {
 		clock := newSyncClock(time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC))
-		entered := make(chan struct{})
-		release := make(chan struct{})
+		entered := newTestBarrier(t)
+		release := newTestBarrier(t)
 		var checkCalls atomic.Int32
 		var exitCalls atomic.Int32
 
 		mgr := newAutoSleepManager(t, clock, SleepOps{
 			HasActiveChildProcess: func(_ context.Context, _ string) (bool, error) {
 				if checkCalls.Add(1) == 1 {
-					close(entered)
-					<-release
+					entered.Release()
+					release.Wait()
 				}
 				// Deliberately return (false, nil) even though ctx was cancelled to
 				// exercise SleepPane's pre-SendGracefulExit cancellation re-check.
@@ -378,25 +410,19 @@ func TestSleepPaneAbortPathsDuringChildCheckReleaseInFlightLock(t *testing.T) {
 
 		cand := SleepCandidate{Address: "t1", Agent: "claude", LastActivityAt: clock.Now().Add(-1 * time.Hour)}
 		ctx, cancel := context.WithCancel(t.Context())
-		done := make(chan error, 1)
-		var sleptFirst atomic.Bool
+		done := make(chan sleepCallResult, 1)
 		go func() {
-			_, slept, err := mgr.SleepPane(ctx, cand, false)
-			sleptFirst.Store(slept)
-			done <- err
+			st, slept, err := mgr.SleepPane(ctx, cand, false)
+			done <- sleepCallResult{state: st, slept: slept, err: err}
 		}()
 
-		waitForSignal(t, entered, "child check entry")
+		waitForSignal(t, entered.Signal(), "child check entry")
 		cancel()
-		close(release)
+		release.Release()
 
-		select {
-		case err := <-done:
-			if !errors.Is(err, context.Canceled) || sleptFirst.Load() {
-				t.Fatalf("expected context.Canceled abort, slept=%v err=%v", sleptFirst.Load(), err)
-			}
-		case <-time.After(5 * time.Second):
-			t.Fatal("timed out waiting for cancelled SleepPane")
+		res := waitForSleepResult(t, done, "cancelled SleepPane")
+		if !errors.Is(res.err, context.Canceled) || res.slept {
+			t.Fatalf("expected context.Canceled abort, res=%+v", res)
 		}
 		if exitCalls.Load() != 0 || mgr.IsSleeping("t1") {
 			t.Fatalf("expected no graceful exit on cancel, exitCalls=%d sleeping=%v", exitCalls.Load(), mgr.IsSleeping("t1"))
@@ -411,8 +437,8 @@ func TestSleepPaneAbortPathsDuringChildCheckReleaseInFlightLock(t *testing.T) {
 
 	t.Run("child_check_error", func(t *testing.T) {
 		clock := newSyncClock(time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC))
-		entered := make(chan struct{})
-		release := make(chan struct{})
+		entered := newTestBarrier(t)
+		release := newTestBarrier(t)
 		probeErr := errors.New("process table unavailable")
 		var checkCalls atomic.Int32
 		var exitCalls atomic.Int32
@@ -420,8 +446,8 @@ func TestSleepPaneAbortPathsDuringChildCheckReleaseInFlightLock(t *testing.T) {
 		mgr := newAutoSleepManager(t, clock, SleepOps{
 			HasActiveChildProcess: func(_ context.Context, _ string) (bool, error) {
 				if checkCalls.Add(1) == 1 {
-					close(entered)
-					<-release
+					entered.Release()
+					release.Wait()
 					return false, probeErr
 				}
 				return false, nil
@@ -433,24 +459,18 @@ func TestSleepPaneAbortPathsDuringChildCheckReleaseInFlightLock(t *testing.T) {
 		})
 
 		cand := SleepCandidate{Address: "t1", Agent: "claude", LastActivityAt: clock.Now().Add(-1 * time.Hour)}
-		done := make(chan error, 1)
-		var sleptFirst atomic.Bool
+		done := make(chan sleepCallResult, 1)
 		go func() {
-			_, slept, err := mgr.SleepPane(t.Context(), cand, false)
-			sleptFirst.Store(slept)
-			done <- err
+			st, slept, err := mgr.SleepPane(t.Context(), cand, false)
+			done <- sleepCallResult{state: st, slept: slept, err: err}
 		}()
 
-		waitForSignal(t, entered, "child check entry")
-		close(release)
+		waitForSignal(t, entered.Signal(), "child check entry")
+		release.Release()
 
-		select {
-		case err := <-done:
-			if !errors.Is(err, probeErr) || sleptFirst.Load() {
-				t.Fatalf("expected probeErr abort, slept=%v err=%v", sleptFirst.Load(), err)
-			}
-		case <-time.After(5 * time.Second):
-			t.Fatal("timed out waiting for errored SleepPane")
+		res := waitForSleepResult(t, done, "errored SleepPane")
+		if !errors.Is(res.err, probeErr) || res.slept {
+			t.Fatalf("expected probeErr abort, res=%+v", res)
 		}
 		if exitCalls.Load() != 0 || mgr.IsSleeping("t1") {
 			t.Fatalf("expected no graceful exit on probe error, exitCalls=%d sleeping=%v", exitCalls.Load(), mgr.IsSleeping("t1"))
@@ -465,8 +485,8 @@ func TestSleepPaneAbortPathsDuringChildCheckReleaseInFlightLock(t *testing.T) {
 
 	t.Run("wake_pane_during_child_check", func(t *testing.T) {
 		clock := newSyncClock(time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC))
-		entered := make(chan struct{})
-		release := make(chan struct{})
+		entered := newTestBarrier(t)
+		release := newTestBarrier(t)
 		var checkCalls atomic.Int32
 		var exitCalls atomic.Int32
 		var wakeTerminalCalls atomic.Int32
@@ -474,8 +494,8 @@ func TestSleepPaneAbortPathsDuringChildCheckReleaseInFlightLock(t *testing.T) {
 		mgr := newAutoSleepManager(t, clock, SleepOps{
 			HasActiveChildProcess: func(_ context.Context, _ string) (bool, error) {
 				if checkCalls.Add(1) == 1 {
-					close(entered)
-					<-release
+					entered.Release()
+					release.Wait()
 				}
 				return false, nil
 			},
@@ -490,28 +510,22 @@ func TestSleepPaneAbortPathsDuringChildCheckReleaseInFlightLock(t *testing.T) {
 		})
 
 		cand := SleepCandidate{Address: "t1", Agent: "claude", LastActivityAt: clock.Now().Add(-1 * time.Hour)}
-		done := make(chan error, 1)
-		var sleptFirst atomic.Bool
+		done := make(chan sleepCallResult, 1)
 		go func() {
-			_, slept, err := mgr.SleepPane(t.Context(), cand, false)
-			sleptFirst.Store(slept)
-			done <- err
+			st, slept, err := mgr.SleepPane(t.Context(), cand, false)
+			done <- sleepCallResult{state: st, slept: slept, err: err}
 		}()
 
-		waitForSignal(t, entered, "child check entry")
+		waitForSignal(t, entered.Signal(), "child check entry")
 		_, didWake, wakeErr := mgr.WakePane(t.Context(), "t1", "resume")
 		if wakeErr != nil || didWake {
 			t.Fatalf("expected WakePane during in-flight sleep to abort without WakeTerminal, didWake=%v err=%v", didWake, wakeErr)
 		}
-		close(release)
+		release.Release()
 
-		select {
-		case err := <-done:
-			if err != nil || sleptFirst.Load() {
-				t.Fatalf("expected WakePane to abort SleepPane cleanly, slept=%v err=%v", sleptFirst.Load(), err)
-			}
-		case <-time.After(5 * time.Second):
-			t.Fatal("timed out waiting for WakePane-aborted SleepPane")
+		res := waitForSleepResult(t, done, "WakePane-aborted SleepPane")
+		if res.err != nil || res.slept {
+			t.Fatalf("expected WakePane to abort SleepPane cleanly, res=%+v", res)
 		}
 		if exitCalls.Load() != 0 || wakeTerminalCalls.Load() != 0 || mgr.IsSleeping("t1") {
 			t.Fatalf("expected zero exit/wake RPCs and non-sleeping pane, exitCalls=%d wakeCalls=%d sleeping=%v",
@@ -532,16 +546,16 @@ func TestSleepPaneAbortPathsDuringChildCheckReleaseInFlightLock(t *testing.T) {
 
 	t.Run("prune_during_child_check", func(t *testing.T) {
 		clock := newSyncClock(time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC))
-		entered := make(chan struct{})
-		release := make(chan struct{})
+		entered := newTestBarrier(t)
+		release := newTestBarrier(t)
 		var checkCalls atomic.Int32
 		var exitCalls atomic.Int32
 
 		mgr := newAutoSleepManager(t, clock, SleepOps{
 			HasActiveChildProcess: func(_ context.Context, _ string) (bool, error) {
 				if checkCalls.Add(1) == 1 {
-					close(entered)
-					<-release
+					entered.Release()
+					release.Wait()
 				}
 				return false, nil
 			},
@@ -552,29 +566,23 @@ func TestSleepPaneAbortPathsDuringChildCheckReleaseInFlightLock(t *testing.T) {
 		})
 
 		cand := SleepCandidate{Address: "t1", Agent: "claude", LastActivityAt: clock.Now().Add(-1 * time.Hour)}
-		done := make(chan error, 1)
-		var sleptFirst atomic.Bool
+		done := make(chan sleepCallResult, 1)
 		go func() {
-			_, slept, err := mgr.SleepPane(t.Context(), cand, false)
-			sleptFirst.Store(slept)
-			done <- err
+			st, slept, err := mgr.SleepPane(t.Context(), cand, false)
+			done <- sleepCallResult{state: st, slept: slept, err: err}
 		}()
 
-		waitForSignal(t, entered, "child check entry")
+		waitForSignal(t, entered.Signal(), "child check entry")
 		// Prune drops t1 as no longer live; singleflight must still block a second concurrent caller.
 		mgr.Prune(map[string]struct{}{"t-other": {}})
 		if _, sleptDup, errDup := mgr.SleepPane(t.Context(), cand, false); errDup != nil || sleptDup {
 			t.Fatalf("expected concurrent SleepPane after Prune still blocked by singleflight, slept=%v err=%v", sleptDup, errDup)
 		}
-		close(release)
+		release.Release()
 
-		select {
-		case err := <-done:
-			if err != nil || sleptFirst.Load() {
-				t.Fatalf("expected Prune to abort SleepPane cleanly, slept=%v err=%v", sleptFirst.Load(), err)
-			}
-		case <-time.After(5 * time.Second):
-			t.Fatal("timed out waiting for pruned SleepPane")
+		res := waitForSleepResult(t, done, "pruned SleepPane")
+		if res.err != nil || res.slept {
+			t.Fatalf("expected Prune to abort SleepPane cleanly, res=%+v", res)
 		}
 		if exitCalls.Load() != 0 || mgr.IsSleeping("t1") {
 			t.Fatalf("expected no graceful exit after Prune, exitCalls=%d sleeping=%v", exitCalls.Load(), mgr.IsSleeping("t1"))
@@ -592,8 +600,8 @@ func TestSleepPaneAbortPathsDuringChildCheckReleaseInFlightLock(t *testing.T) {
 
 	t.Run("viewed_during_child_check", func(t *testing.T) {
 		clock := newSyncClock(time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC))
-		entered := make(chan struct{})
-		release := make(chan struct{})
+		entered := newTestBarrier(t)
+		release := newTestBarrier(t)
 		var viewed atomic.Bool
 		var checkCalls atomic.Int32
 		var exitCalls atomic.Int32
@@ -604,8 +612,8 @@ func TestSleepPaneAbortPathsDuringChildCheckReleaseInFlightLock(t *testing.T) {
 			},
 			HasActiveChildProcess: func(_ context.Context, _ string) (bool, error) {
 				if checkCalls.Add(1) == 1 {
-					close(entered)
-					<-release
+					entered.Release()
+					release.Wait()
 				}
 				return false, nil
 			},
@@ -616,25 +624,19 @@ func TestSleepPaneAbortPathsDuringChildCheckReleaseInFlightLock(t *testing.T) {
 		})
 
 		cand := SleepCandidate{Address: "t1", Agent: "claude", LastActivityAt: clock.Now().Add(-1 * time.Hour)}
-		done := make(chan error, 1)
-		var sleptFirst atomic.Bool
+		done := make(chan sleepCallResult, 1)
 		go func() {
-			_, slept, err := mgr.SleepPane(t.Context(), cand, false)
-			sleptFirst.Store(slept)
-			done <- err
+			st, slept, err := mgr.SleepPane(t.Context(), cand, false)
+			done <- sleepCallResult{state: st, slept: slept, err: err}
 		}()
 
-		waitForSignal(t, entered, "child check entry")
+		waitForSignal(t, entered.Signal(), "child check entry")
 		viewed.Store(true)
-		close(release)
+		release.Release()
 
-		select {
-		case err := <-done:
-			if err != nil || sleptFirst.Load() {
-				t.Fatalf("expected viewer attach during child check to abort cleanly, slept=%v err=%v", sleptFirst.Load(), err)
-			}
-		case <-time.After(5 * time.Second):
-			t.Fatal("timed out waiting for viewer-aborted SleepPane")
+		res := waitForSleepResult(t, done, "viewer-aborted SleepPane")
+		if res.err != nil || res.slept {
+			t.Fatalf("expected viewer attach during child check to abort cleanly, res=%+v", res)
 		}
 		if exitCalls.Load() != 0 || mgr.IsSleeping("t1") {
 			t.Fatalf("expected no graceful exit when viewed attached during child check, exitCalls=%d sleeping=%v", exitCalls.Load(), mgr.IsSleeping("t1"))
@@ -685,4 +687,217 @@ func TestSleepPaneAbortPathsDuringChildCheckReleaseInFlightLock(t *testing.T) {
 			t.Fatalf("expected future SleepPane to succeed after panic recovery, st=%+v slept=%v err=%v exitCalls=%d", st, slept, err, exitCalls.Load())
 		}
 	})
+}
+
+// TestSleepPaneCancelDuringIsViewedAbortsBeforeExitAndCommit verifies that
+// context cancellation observed while the pre-exit (2nd) or pre-commit (3rd)
+// IsViewed callback is blocked aborts with ctx.Err() without dispatching
+// SendGracefulExit or committing IsSleeping=true.
+func TestSleepPaneCancelDuringIsViewedAbortsBeforeExitAndCommit(t *testing.T) {
+	t.Run("cancel_during_second_is_viewed_skips_graceful_exit", func(t *testing.T) {
+		clock := newSyncClock(time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC))
+		enteredSecondView := newTestBarrier(t)
+		releaseSecondView := newTestBarrier(t)
+		var isViewedCalls atomic.Int32
+		var exitCalls atomic.Int32
+
+		mgr := newAutoSleepManager(t, clock, SleepOps{
+			IsViewed: func(_ string) bool {
+				if isViewedCalls.Add(1) == 2 {
+					enteredSecondView.Release()
+					releaseSecondView.Wait()
+				}
+				return false
+			},
+			HasActiveChildProcess: func(_ context.Context, _ string) (bool, error) {
+				return false, nil
+			},
+			SendGracefulExit: func(_ context.Context, _, _ string) error {
+				exitCalls.Add(1)
+				return nil
+			},
+		})
+
+		cand := SleepCandidate{Address: "t1", Agent: "claude", LastActivityAt: clock.Now().Add(-1 * time.Hour)}
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan sleepCallResult, 1)
+		go func() {
+			st, slept, err := mgr.SleepPane(ctx, cand, false)
+			done <- sleepCallResult{state: st, slept: slept, err: err}
+		}()
+
+		waitForSignal(t, enteredSecondView.Signal(), "2nd IsViewed entry before SendGracefulExit")
+		cancel()
+		releaseSecondView.Release()
+
+		res := waitForSleepResult(t, done, "SleepPane abort after cancel during 2nd IsViewed")
+		if !errors.Is(res.err, context.Canceled) || res.slept || res.state.Sleeping {
+			t.Fatalf("expected context.Canceled abort before SendGracefulExit, res=%+v", res)
+		}
+		if exitCalls.Load() != 0 || mgr.IsSleeping("t1") {
+			t.Fatalf("expected zero SendGracefulExit calls and non-sleeping pane, exitCalls=%d sleeping=%v",
+				exitCalls.Load(), mgr.IsSleeping("t1"))
+		}
+
+		// Subsequent SleepPane with a live context must succeed (in-flight lock released).
+		st, slept, err := mgr.SleepPane(t.Context(), cand, false)
+		if err != nil || !slept || !st.Sleeping || exitCalls.Load() != 1 {
+			t.Fatalf("expected future SleepPane to succeed, st=%+v slept=%v err=%v exitCalls=%d",
+				st, slept, err, exitCalls.Load())
+		}
+	})
+
+	t.Run("cancel_during_third_is_viewed_skips_commit", func(t *testing.T) {
+		clock := newSyncClock(time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC))
+		enteredThirdView := newTestBarrier(t)
+		releaseThirdView := newTestBarrier(t)
+		var isViewedCalls atomic.Int32
+		var exitCalls atomic.Int32
+
+		mgr := newAutoSleepManager(t, clock, SleepOps{
+			IsViewed: func(_ string) bool {
+				if isViewedCalls.Add(1) == 3 {
+					enteredThirdView.Release()
+					releaseThirdView.Wait()
+				}
+				return false
+			},
+			HasActiveChildProcess: func(_ context.Context, _ string) (bool, error) {
+				return false, nil
+			},
+			SendGracefulExit: func(_ context.Context, _, _ string) error {
+				exitCalls.Add(1)
+				return nil
+			},
+		})
+
+		cand := SleepCandidate{Address: "t1", Agent: "claude", LastActivityAt: clock.Now().Add(-1 * time.Hour)}
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan sleepCallResult, 1)
+		go func() {
+			st, slept, err := mgr.SleepPane(ctx, cand, false)
+			done <- sleepCallResult{state: st, slept: slept, err: err}
+		}()
+
+		waitForSignal(t, enteredThirdView.Signal(), "3rd IsViewed entry before commit")
+		if got := exitCalls.Load(); got != 1 {
+			t.Fatalf("expected SendGracefulExit called once before 3rd IsViewed, got %d", got)
+		}
+		cancel()
+		releaseThirdView.Release()
+
+		res := waitForSleepResult(t, done, "SleepPane abort after cancel during 3rd IsViewed")
+		if !errors.Is(res.err, context.Canceled) || res.slept || res.state.Sleeping {
+			t.Fatalf("expected context.Canceled abort before commit, res=%+v", res)
+		}
+		if mgr.IsSleeping("t1") {
+			t.Fatal("expected IsSleeping(t1) == false when cancelled during 3rd IsViewed")
+		}
+
+		// Subsequent SleepPane with a live context must succeed (in-flight lock released).
+		st, slept, err := mgr.SleepPane(t.Context(), cand, false)
+		if err != nil || !slept || !st.Sleeping || exitCalls.Load() != 2 {
+			t.Fatalf("expected future SleepPane to succeed, st=%+v slept=%v err=%v exitCalls=%d",
+				st, slept, err, exitCalls.Load())
+		}
+	})
+}
+
+// TestWakePaneNowPanicDoesNotDeadlockMutex verifies that recovering a panic
+// from an injected Now() callback during WakePane (while a sleep probe is in
+// flight) or RecordTypedInto never leaves SleepManager.mu locked.
+func TestWakePaneNowPanicDoesNotDeadlockMutex(t *testing.T) {
+	clock := newSyncClock(time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC))
+	enteredCheck := newTestBarrier(t)
+	releaseCheck := newTestBarrier(t)
+	var panicNextNow atomic.Bool
+	var checkCalls atomic.Int32
+	var exitCalls atomic.Int32
+
+	mgr := NewSleepManager(SleepManagerOptions{
+		StateDir: t.TempDir(),
+		Now: func() time.Time {
+			if panicNextNow.CompareAndSwap(true, false) {
+				panic("simulated clock panic")
+			}
+			return clock.Now()
+		},
+		Ops: SleepOps{
+			HasActiveChildProcess: func(_ context.Context, _ string) (bool, error) {
+				if checkCalls.Add(1) == 1 {
+					enteredCheck.Release()
+					releaseCheck.Wait()
+				}
+				return false, nil
+			},
+			SendGracefulExit: func(_ context.Context, _, _ string) error {
+				exitCalls.Add(1)
+				return nil
+			},
+		},
+	})
+	if _, err := mgr.UpdateSettings(SleepSettings{
+		AutoSleepEnabled:        true,
+		IdleTimeoutSeconds:      300,
+		RestShellTimeoutSeconds: 600,
+	}); err != nil {
+		t.Fatalf("UpdateSettings failed: %v", err)
+	}
+
+	cand := SleepCandidate{Address: "t1", Agent: "claude", LastActivityAt: clock.Now().Add(-1 * time.Hour)}
+	doneFirst := make(chan sleepCallResult, 1)
+	go func() {
+		st, slept, err := mgr.SleepPane(t.Context(), cand, false)
+		doneFirst <- sleepCallResult{state: st, slept: slept, err: err}
+	}()
+
+	waitForSignal(t, enteredCheck.Signal(), "HasActiveChildProcess entry before WakePane panic")
+
+	// Trigger a panic inside Now() while WakePane holds m.mu on the in-flight abort branch.
+	panicNextNow.Store(true)
+	var recoveredWake any
+	func() {
+		defer func() { recoveredWake = recover() }()
+		_, _, _ = mgr.WakePane(t.Context(), "t1", "resume")
+	}()
+	if recoveredWake == nil {
+		t.Fatal("expected panic from WakePane Now() callback to propagate")
+	}
+
+	// Unblock SleepPane; if m.mu had leaked, SleepPane's recheck and defer cleanup would deadlock.
+	releaseCheck.Release()
+	resFirst := waitForSleepResult(t, doneFirst, "SleepPane cleanup after recovered WakePane panic")
+	if resFirst.err != nil || resFirst.slept || resFirst.state.Sleeping {
+		t.Fatalf("expected in-flight SleepPane aborted cleanly after WakePane panic, res=%+v", resFirst)
+	}
+	if exitCalls.Load() != 0 || mgr.IsSleeping("t1") {
+		t.Fatalf("expected zero graceful exit calls after WakePane abort, exitCalls=%d sleeping=%v",
+			exitCalls.Load(), mgr.IsSleeping("t1"))
+	}
+
+	// Verify RecordTypedInto panic recovery also releases m.mu cleanly.
+	panicNextNow.Store(true)
+	var recoveredTyped any
+	func() {
+		defer func() { recoveredTyped = recover() }()
+		mgr.RecordTypedInto("t1")
+	}()
+	if recoveredTyped == nil {
+		t.Fatal("expected panic from RecordTypedInto Now() callback to propagate")
+	}
+
+	// Subsequent SleepPane must complete without deadlocking.
+	doneSecond := make(chan sleepCallResult, 1)
+	go func() {
+		st, slept, err := mgr.SleepPane(t.Context(), cand, false)
+		doneSecond <- sleepCallResult{state: st, slept: slept, err: err}
+	}()
+	resSecond := waitForSleepResult(t, doneSecond, "subsequent SleepPane after recovered panics")
+	if resSecond.err != nil || !resSecond.slept || !resSecond.state.Sleeping || !mgr.IsSleeping("t1") {
+		t.Fatalf("expected subsequent SleepPane to succeed without deadlock, res=%+v sleeping=%v",
+			resSecond, mgr.IsSleeping("t1"))
+	}
+	if got := exitCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 SendGracefulExit call after recovery, got %d", got)
+	}
 }

@@ -259,6 +259,7 @@ func (m *SleepManager) RecordTypedInto(address string) {
 		return
 	}
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	now := m.now()
 	m.lastTypedAt[address] = now
 	m.abortInFlightSleepLocked(address)
@@ -268,7 +269,6 @@ func (m *SleepManager) RecordTypedInto(address string) {
 		st.Tier = 0
 		st.WakeCarryEnds = now.Add(WakeCarryDuration)
 	}
-	m.mu.Unlock()
 }
 
 // ClassifyExit determines whether a pane exit is user-initiated (user typed
@@ -357,8 +357,14 @@ func (m *SleepManager) SleepPane(ctx context.Context, candidate SleepCandidate, 
 	}
 	defer m.finishSleepAttempt(addr, attempt)
 
-	if attempt.ops.IsViewed != nil && attempt.ops.IsViewed(addr) {
-		return SleepPaneState{}, false, nil
+	if attempt.ops.IsViewed != nil {
+		viewed := attempt.ops.IsViewed(addr)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return SleepPaneState{}, false, ctxErr
+		}
+		if viewed {
+			return SleepPaneState{}, false, nil
+		}
 	}
 	if attempt.ops.HasActiveChildProcess != nil {
 		busy, checkErr := attempt.ops.HasActiveChildProcess(ctx, addr)
@@ -436,10 +442,10 @@ func (m *SleepManager) beginSleepAttempt(
 
 func (m *SleepManager) finishSleepAttempt(addr string, attempt *sleepAttempt) {
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	if m.sleepingInFlight[addr] == attempt {
 		delete(m.sleepingInFlight, addr)
 	}
-	m.mu.Unlock()
 }
 
 func (m *SleepManager) canProceedSleep(
@@ -480,8 +486,14 @@ func (m *SleepManager) canProceedSleepLocked(
 	if existing != nil && !existing.WakeCarryEnds.IsZero() && now.Before(existing.WakeCarryEnds) {
 		return false, nil
 	}
-	if attempt.ops.IsViewed != nil && attempt.ops.IsViewed(addr) {
-		return false, nil
+	if attempt.ops.IsViewed != nil {
+		viewed := attempt.ops.IsViewed(addr)
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		if viewed {
+			return false, nil
+		}
 	}
 	return true, nil
 }
@@ -534,7 +546,24 @@ func (m *SleepManager) WakePane(ctx context.Context, address, initialMessage str
 	if addr == "" {
 		return SleepPaneState{}, false, nil
 	}
+	snapshot, wakeFn, shouldWake := m.beginWake(addr)
+	if !shouldWake {
+		return SleepPaneState{}, false, nil
+	}
+
+	if wakeFn != nil {
+		if err := wakeFn(ctx, snapshot, initialMessage); err != nil {
+			return snapshot, false, err
+		}
+	}
+
+	return m.commitWake(addr, snapshot), true, nil
+}
+
+func (m *SleepManager) beginWake(addr string) (SleepPaneState, func(context.Context, SleepPaneState, string) error, bool) {
 	m.mu.Lock()
+	defer m.mu.Unlock()
+
 	abortedInFlight := m.abortInFlightSleepLocked(addr)
 	existing, ok := m.panes[addr]
 	if !ok || (!existing.Sleeping && !existing.RestingShell) {
@@ -546,29 +575,22 @@ func (m *SleepManager) WakePane(ctx context.Context, address, initialMessage str
 			}
 			existing.WakeCarryEnds = now.Add(WakeCarryDuration)
 		}
-		m.mu.Unlock()
-		return SleepPaneState{}, false, nil
+		return SleepPaneState{}, nil, false
 	}
-	snapshot := *existing
-	wakeFn := m.ops.WakeTerminal
-	m.mu.Unlock()
+	return *existing, m.ops.WakeTerminal, true
+}
 
-	if wakeFn != nil {
-		if err := wakeFn(ctx, snapshot, initialMessage); err != nil {
-			return snapshot, false, err
-		}
-	}
+func (m *SleepManager) commitWake(addr string, snapshot SleepPaneState) SleepPaneState {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 
 	now := m.now()
 	snapshot.Sleeping = false
 	snapshot.RestingShell = false
 	snapshot.Tier = 0
 	snapshot.WakeCarryEnds = now.Add(WakeCarryDuration)
-
-	m.mu.Lock()
 	m.panes[addr] = &snapshot
-	m.mu.Unlock()
-	return snapshot, true, nil
+	return snapshot
 }
 
 // EvaluateIdleTick evaluates all live panes against the opt-in idle thresholds.
@@ -607,17 +629,29 @@ func (m *SleepManager) EvaluateIdleTick(ctx context.Context, candidates []SleepC
 			continue
 		}
 		if state.Sleeping && !state.RestingShell && idleFor >= restThreshold {
-			m.mu.Lock()
-			isViewed := m.ops.IsViewed
-			if st, ok := m.panes[c.Address]; ok && st.Sleeping && !st.RestingShell && (isViewed == nil || !isViewed(c.Address)) {
-				st.RestingShell = true
-				st.Tier = 2
+			if m.promoteToRestShell(c.Address) {
 				summary.RestAddresses = append(summary.RestAddresses, c.Address)
 			}
-			m.mu.Unlock()
 		}
 	}
 	return summary
+}
+
+func (m *SleepManager) promoteToRestShell(addr string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	isViewed := m.ops.IsViewed
+	st, ok := m.panes[addr]
+	if !ok || !st.Sleeping || st.RestingShell {
+		return false
+	}
+	if isViewed != nil && isViewed(addr) {
+		return false
+	}
+	st.RestingShell = true
+	st.Tier = 2
+	return true
 }
 
 // Prune removes sleep and typing state for terminals no longer live.
