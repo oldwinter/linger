@@ -61,7 +61,7 @@ const win32 = windows ? test : test.skip;
 vi.setConfig({
   testTimeout: windows ? 60_000 : 30_000,
   hookTimeout: 60_000,
-  maxConcurrency: windows ? 1 : 6,
+  maxConcurrency: windows ? 1 : 4,
   expect: { poll: { timeout: 15_000, interval: 10 } },
 });
 let suiteTmpDirPromise: Promise<string> | undefined;
@@ -1159,7 +1159,7 @@ test("gives up after the crash-loop limit and leaves the service stopped", async
   ]);
 });
 test.for([
-  ["startup", fastRestart],
+  ["startup", { ...fastRestart, armAfterMs: 10_000 }],
   ["not_supervised", undefined],
 ] as const)(
   "logs an exit it does not restart (%s)",
@@ -1195,7 +1195,7 @@ test("handles a service that exits immediately before identity verification and 
     args: ["-e", "process.exit(2)"],
     cwd: root,
     env: process.env,
-    restartOnExit: fastRestart,
+    restartOnExit: { ...fastRestart, armAfterMs: 10_000 },
   });
   await expect
     .poll(() => inspectNativeProcess(root, "web"))
@@ -1243,7 +1243,7 @@ test("does not throw ERR_IPC_DISCONNECTED when supervisor exits and disconnects 
       args: ["-e", "process.exit(2)"],
       cwd: root,
       env: process.env,
-      restartOnExit: fastRestart,
+      restartOnExit: { ...fastRestart, armAfterMs: 10_000 },
     });
     expect(hookRan).toBe(true);
     expect(started.running).toBe(true);
@@ -1906,7 +1906,7 @@ posix(
     const firstParentPid = await readPid(parentPidFile);
     const leakedGrandchildPid = await readPid(grandchildPidFile);
 
-    // Wait past fastRestart.armAfterMs (150ms), then abruptly SIGKILL only the direct child.
+    // Wait past fastRestart.armAfterMs (120ms), then abruptly SIGKILL only the direct child.
     await new Promise((resolve) => setTimeout(resolve, 250));
     process.kill(firstParentPid, "SIGKILL");
 
