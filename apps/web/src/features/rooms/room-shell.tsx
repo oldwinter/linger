@@ -1137,7 +1137,8 @@ function RoomShellContent({
         isEditableEventTarget(document.activeElement) ||
         hasOpenModalDialog() ||
         (tower &&
-          (document.querySelector('[data-activity-popover-open="true"]') ||
+          (simpleMode ||
+            document.querySelector('[data-activity-popover-open="true"]') ||
             !readExperimentalFeatures(identity.account.id)["live-studio"]))
       ) {
         return;
@@ -1167,6 +1168,7 @@ function RoomShellContent({
     location.pathname,
     navigate,
     onShortcutsSettings,
+    simpleMode,
     tenantId,
   ]);
   // Voice page actions wait while a route is loading: lazy routes commit
