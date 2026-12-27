@@ -583,21 +583,23 @@ func TestNewDaemonStorageManagerWiresDropWatcherLifecycleAndTriggerQueue(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
-	var queuedEntries []os.DirEntry
+	var rawTrigger []byte
+	var queuedCount int
 	deadline := time.Now().Add(8 * time.Second)
 	for time.Now().Before(deadline) {
-		if entries, readErr := os.ReadDir(queueDir); readErr == nil && len(entries) > 0 {
-			queuedEntries = entries
+		entries, data, readErr := readCommittedDropInboxQueueFiles(queueDir)
+		if readErr == nil && len(entries) > 0 {
+			queuedCount = len(entries)
+			rawTrigger = data[entries[0].Name()]
 			break
+		}
+		if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
+			t.Fatalf("readCommittedDropInboxQueueFiles(%q): %v", queueDir, readErr)
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	if len(queuedEntries) != 1 {
-		t.Fatalf("expected 1 queued drop batch trigger in %q, got %d", queueDir, len(queuedEntries))
-	}
-	rawTrigger, err := os.ReadFile(filepath.Join(queueDir, queuedEntries[0].Name()))
-	if err != nil {
-		t.Fatal(err)
+	if queuedCount != 1 {
+		t.Fatalf("expected 1 queued drop batch trigger in %q, got %d", queueDir, queuedCount)
 	}
 	var trigger dropInboxQueuedTrigger
 	if err := json.Unmarshal(rawTrigger, &trigger); err != nil {
