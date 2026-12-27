@@ -801,6 +801,9 @@ func snippetOf(text string) string {
 }
 
 func mergeSortedStrings(a, b []string) []string {
+	if len(a) == 0 && len(b) == 0 {
+		return []string{}
+	}
 	combined := append(slices.Clone(a), b...)
 	slices.Sort(combined)
 	return slices.Compact(combined)

@@ -320,7 +320,7 @@ func RedactSecrets(input string) RedactionResult {
 		}
 	}
 	if total == 0 {
-		return RedactionResult{Text: current}
+		return RedactionResult{Text: current, Kinds: []string{}}
 	}
 	kinds := make([]string, 0, len(kindSet))
 	for kind := range kindSet {

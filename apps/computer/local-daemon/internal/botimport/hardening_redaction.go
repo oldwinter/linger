@@ -178,9 +178,6 @@ func hasMarkdownLinkSuffix(tail string) bool {
 }
 
 func isMarkdownLinkMatch(s string, start, end int) bool {
-	if end > start && s[end-1] == ']' && hasMarkdownLinkSuffix(s[end:]) {
-		return true
-	}
 	match := s[start:end]
 	idx := strings.IndexAny(match, ":=")
 	if idx < 0 || idx+1 >= len(match) {
@@ -191,10 +188,19 @@ func isMarkdownLinkMatch(s string, start, end int) bool {
 		return false
 	}
 	closeIdx := findClosingBracket(rhs)
-	if closeIdx < 0 || closeIdx+1 >= len(rhs) {
+	if closeIdx < 0 {
 		return false
 	}
-	return hasMarkdownLinkSuffix(rhs[closeIdx+1:])
+	var suffix string
+	if closeIdx+1 < len(rhs) {
+		suffix = rhs[closeIdx+1:]
+	} else {
+		suffix = s[end:]
+	}
+	if !hasMarkdownLinkSuffix(suffix) {
+		return false
+	}
+	return isBenignMarkdownLinkLabel(rhs[1:closeIdx])
 }
 
 func isASCIIWordByte(c byte) bool {
@@ -437,7 +443,7 @@ func scanInlineBracketedTokenAssignments(current string) (string, int) {
 			pos = lbrack + 1
 			continue
 		}
-		if hasMarkdownLinkSuffix(current[matchEnd:]) {
+		if hasMarkdownLinkSuffix(current[matchEnd:]) && isBenignMarkdownLinkLabel(bracketVal[1:len(bracketVal)-1]) {
 			pos = matchEnd
 			continue
 		}
@@ -636,6 +642,7 @@ func buildCombinedSecretDetectors() []guardedSecretDetector {
 			out = append(out, guardedSecretDetector{
 				secretDetector:   det,
 				mayMatch:         detectorPrefilter(det.kind),
+				validate:         validateBaseInlineAssignmentMatch,
 				skipMarkdownLink: true,
 			})
 			out = append(out, guardedSecretDetector{

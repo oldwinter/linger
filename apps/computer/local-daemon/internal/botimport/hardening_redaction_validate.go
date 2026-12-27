@@ -579,3 +579,161 @@ func validateHighConfidenceAssignmentMatch(match string) bool {
 	}
 	return !isPlaceholderOrNonSecretValue(val, quoted)
 }
+
+func validateBaseInlineAssignmentMatch(match string) bool {
+	val, quoted, ok := extractAssignmentValue(match)
+	if !ok {
+		return false
+	}
+	if !quoted {
+		if nonSecret, isBracketed := isNonSecretBracketedValue(val, false); isBracketed {
+			return !nonSecret
+		}
+		if isCodeIndexExpression(val) {
+			return false
+		}
+	}
+	return true
+}
+
+func isASCIIDigits(s string, minLen, maxLen int) bool {
+	if len(s) < minLen || len(s) > maxLen {
+		return false
+	}
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isCodeIndexExpression(val string) bool {
+	if len(val) < 4 || len(val) >= 48 || val[len(val)-1] != ']' {
+		return false
+	}
+	lbrack := strings.IndexByte(val, '[')
+	if lbrack <= 0 || lbrack+1 >= len(val)-1 {
+		return false
+	}
+	base := val[:lbrack]
+	idx := val[lbrack+1 : len(val)-1]
+	if strings.ContainsAny(idx, "[]") {
+		return false
+	}
+	if !isLowerAlphaWord(base, 1, 20) && !isCodeIdentifierOrPropertyAccess(base) {
+		return false
+	}
+	return isASCIIDigits(idx, 1, 6) || isLowerAlphaWord(idx, 1, 20) || isCodeIdentifierOrPropertyAccess(idx)
+}
+
+func isTitleCaseWord(s string, minLen, maxLen int) bool {
+	if len(s) < minLen || len(s) > maxLen || s[0] < 'A' || s[0] > 'Z' {
+		return false
+	}
+	return isLowerAlphaWord(s[1:], minLen-1, maxLen-1)
+}
+
+func isShortAllCapsWord(s string, minLen, maxLen int) bool {
+	if len(s) < minLen || len(s) > maxLen {
+		return false
+	}
+	for i := range len(s) {
+		if s[i] < 'A' || s[i] > 'Z' {
+			return false
+		}
+	}
+	return true
+}
+
+func isShortVersionedWord(s string) bool {
+	if len(s) < 2 || len(s) > 14 {
+		return false
+	}
+	last := s[len(s)-1]
+	if last < '0' || last > '9' {
+		return false
+	}
+	return isLowerAlphaWord(s[:len(s)-1], 1, 13)
+}
+
+func isBenignMarkdownLinkSegment(seg string) bool {
+	return isLowerAlphaWord(seg, 1, 20) ||
+		isTitleCaseWord(seg, 2, 20) ||
+		isShortAllCapsWord(seg, 1, 6) ||
+		isShortVersionedWord(seg) ||
+		isCodeIdentifierOrPropertyAccess(seg)
+}
+
+func isBenignMarkdownLinkToken(tok string) bool {
+	if len(tok) == 0 {
+		return false
+	}
+	if isLowerAlphaWord(tok, 1, 24) || isTitleCaseWord(tok, 2, 24) || isShortAllCapsWord(tok, 1, 6) {
+		return true
+	}
+	if isCodeIdentifierOrPropertyAccess(tok) {
+		return true
+	}
+	if len(tok) >= 48 || !strings.ContainsAny(tok, "-/.") {
+		return false
+	}
+	seps := 0
+	start := 0
+	for i := range len(tok) {
+		if tok[i] == '-' || tok[i] == '/' || tok[i] == '.' {
+			if !isBenignMarkdownLinkSegment(tok[start:i]) {
+				return false
+			}
+			seps++
+			if seps > 5 {
+				return false
+			}
+			start = i + 1
+		}
+	}
+	return isBenignMarkdownLinkSegment(tok[start:])
+}
+
+// isBenignMarkdownLinkLabel reports whether the bracketed label of a Markdown
+// link looks like ordinary documentation prose, a placeholder, a clean URL, or
+// an identifier rather than a secret token disguised as a link label.
+func isBenignMarkdownLinkLabel(rawLabel string) bool {
+	label := strings.TrimSpace(rawLabel)
+	if len(label) < 8 || strings.Contains(label, "[REDACTED:") {
+		return true
+	}
+	if isQuotedScalar(label) {
+		return isPlaceholderOrNonSecretScalar(label, true)
+	}
+	if isPlaceholderOrNonSecretScalar(label, false) || lookupLowerASCII(yamlDocSchemaWords, label) {
+		return true
+	}
+	if (hasPrefixASCIIFold(label, "https://") || hasPrefixASCIIFold(label, "http://")) && strings.IndexByte(label, '@') < 0 {
+		return true
+	}
+	words := 0
+	for i := 0; i < len(label); {
+		for i < len(label) && (label[i] == ' ' || label[i] == '\t') {
+			i++
+		}
+		if i >= len(label) {
+			break
+		}
+		start := i
+		for i < len(label) && label[i] != ' ' && label[i] != '\t' {
+			i++
+		}
+		tok := label[start:i]
+		words++
+		if len(tok) < 8 {
+			continue
+		}
+		if !isPlaceholderOrNonSecretScalar(tok, false) &&
+			!lookupLowerASCII(yamlDocSchemaWords, tok) &&
+			!isBenignMarkdownLinkToken(tok) {
+			return false
+		}
+	}
+	return words > 0
+}
