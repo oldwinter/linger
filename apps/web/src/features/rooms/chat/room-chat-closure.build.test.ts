@@ -87,6 +87,19 @@ describe("room-chat static import closure", () => {
       "/src/features/rooms/interface-mode/mode-controls.tsx",
       "/src/features/rooms/documents/use-unified-document-page-model.ts",
       "/src/features/work-items/work-item-queries.ts",
+      "/src/features/rooms/read-aloud-lingerx/read-aloud-controller.ts",
+      "/src/features/rooms/read-aloud-lingerx/speech-text-cleaner.ts",
+      "/src/features/rooms/chat/activity-group/summary-lingerx/activity-summary-store.ts",
+      "/src/features/rooms/chat/activity-group/summary-lingerx/payload-builder.ts",
+      "/src/features/rooms/chat/activity-group/summary-lingerx/segment-key.ts",
+      "/src/features/rooms/chat/truncation-continue-lingerx/truncation-continue-bridge.tsx",
+      "/src/features/rooms/chat/truncation-continue-lingerx/truncation-continue-store.ts",
+      "/src/features/rooms/cards/approval-ux-lingerx/approval-ux-card-context.tsx",
+      "/src/features/rooms/cards/approval-ux-lingerx/payload-truncation.ts",
+      "/src/features/rooms/members/use-agent-model-selection.ts",
+      "/src/features/apps/connectors.messages.ts",
+      "/src/features/developer-mode/developer-mode.messages.ts",
+      "/src/features/rooms/side-chat/side-chat.messages.ts",
     ];
     const forbidden = staticModuleIds.filter((id) => {
       const normalized = id.split("\\").join("/");
