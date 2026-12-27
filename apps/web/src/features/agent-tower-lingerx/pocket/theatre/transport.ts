@@ -455,10 +455,23 @@ export function transport(
   window.addEventListener("focus", visibility, { signal });
   document.addEventListener("freeze", lose, { signal });
   document.addEventListener("visibilitychange", visibility, { signal });
-  audio?.mute(muted);
-  resize();
-  publish();
-  if (greeting !== undefined) schedule();
+  function detach() {
+    events.abort();
+    observer.disconnect();
+    intersection?.disconnect();
+    stop();
+    audio?.close();
+  }
+  try {
+    audio?.mute(muted);
+    resize();
+    publish();
+    if (greeting !== undefined) schedule();
+  } catch (error) {
+    // The venue owns the GL resources until the first paint succeeds.
+    detach();
+    throw error;
+  }
   return {
     act(action: Action, stamp = performance.now()) {
       if (signal.aborted) return;
@@ -498,11 +511,7 @@ export function transport(
     },
     dispose() {
       if (signal.aborted) return;
-      events.abort();
-      observer.disconnect();
-      intersection?.disconnect();
-      stop();
-      audio?.close();
+      detach();
       stage?.dispose();
       if (!stage) {
         film.removeAttribute("src");

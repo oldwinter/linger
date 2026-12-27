@@ -256,8 +256,9 @@ export function performanceStage(room, models, guest) {
     const aspect = cam.aspect;
     const home =
       fixed + (1 - fixed) * (1 - fade(t, 0.1, 1.02) + fade(t, 5.69, 6.7));
-    height += home * (cam.aspect > 2 ? 23 : 14);
-    y -= home * 4;
+    const short = fade(aspect, 2.1, 2.45);
+    height += home * ((aspect > 2 ? 23 : 14) + short * 11);
+    y -= home * (4 + short * 3);
     if (season) {
       height *= 1.07 + 0.09 * (1 - home);
       y += 3 * home - 1.8 * (1 - home);

@@ -42,8 +42,6 @@ export function openVenue(
     ready("film", player);
   }
   async function enter() {
-    // Defer allocation until React commits the mount, including in Strict Mode.
-    await Promise.resolve();
     if (signal.aborted) return;
     context = canvas.getContext("webgl2", {
       powerPreference: "high-performance",
@@ -81,8 +79,12 @@ export function openVenue(
     );
     ready("live", player);
   }
-  void enter().catch(fallback);
+  // A discarded mount must never allocate a context on a reused canvas.
+  const opening = window.setTimeout(() => {
+    void enter().catch(fallback);
+  }, 0);
   return () => {
+    window.clearTimeout(opening);
     scope.abort();
     release();
   };
