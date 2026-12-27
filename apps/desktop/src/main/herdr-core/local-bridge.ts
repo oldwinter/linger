@@ -983,6 +983,25 @@ export class HerdrCoreLocalBridge {
     });
   }
 
+  #detachResumeListener(target?: () => void): void {
+    const listener = target ?? this.#resumeListener;
+    if (target === undefined || this.#resumeListener === target) {
+      this.#resumeListener = undefined;
+    }
+    if (!listener || !this.#options.powerMonitor) return;
+    try {
+      if (typeof this.#options.powerMonitor.off === "function") {
+        this.#options.powerMonitor.off("resume", listener);
+      } else if (
+        typeof this.#options.powerMonitor.removeListener === "function"
+      ) {
+        this.#options.powerMonitor.removeListener("resume", listener);
+      }
+    } catch {
+      // Ignore powerMonitor unsubscribe errors during rollback or shutdown.
+    }
+  }
+
   async start(): Promise<number> {
     if (this.#startPromise) {
       return this.#startPromise;
@@ -1004,43 +1023,49 @@ export class HerdrCoreLocalBridge {
         return this.#listenPort;
       }
 
-      const server = http.createServer((req, res) => {
-        void this.#handleLoopbackHttp(req, res).catch((error: unknown) => {
-          this.#options.log?.warn("herdr_core.http_error", {
-            error: this.#redactSensitive(String(error)),
-          });
-          writeError(res, 500, "INTERNAL_ERROR", "Internal bridge error.");
-        });
-      });
-
-      server.headersTimeout = DEFAULT_HEADERS_TIMEOUT_MS;
-      server.requestTimeout = DEFAULT_REQUEST_TIMEOUT_MS;
-      server.keepAliveTimeout = DEFAULT_KEEP_ALIVE_TIMEOUT_MS;
-      server.maxHeadersCount = 100;
-      server.maxConnections = DEFAULT_MAX_HTTP_CONNECTIONS;
-
       const serverSockets = new Set<Duplex>();
-      server.on("connection", (socket) => {
-        serverSockets.add(socket);
-        this.#sockets.add(socket);
-        socket.once("close", () => {
-          serverSockets.delete(socket);
-          this.#sockets.delete(socket);
-        });
-      });
+      let server: http.Server | undefined;
+      let boundPort: number | undefined;
+      let recreatedUxV3: HerdrCoreUxV3Service | undefined;
+      let registeredResumeListener: (() => void) | undefined;
+      let uxTickTimer: ReturnType<typeof setInterval> | undefined;
 
-      server.on("upgrade", (req, socket, head) => {
-        this.#handleLoopbackUpgrade(req, socket, head);
-      });
-
-      const listenPort = this.#options.port ?? 0;
-      let boundPort: number;
       try {
+        const nextServer = http.createServer((req, res) => {
+          void this.#handleLoopbackHttp(req, res).catch((error: unknown) => {
+            this.#options.log?.warn("herdr_core.http_error", {
+              error: this.#redactSensitive(String(error)),
+            });
+            writeError(res, 500, "INTERNAL_ERROR", "Internal bridge error.");
+          });
+        });
+        server = nextServer;
+
+        nextServer.headersTimeout = DEFAULT_HEADERS_TIMEOUT_MS;
+        nextServer.requestTimeout = DEFAULT_REQUEST_TIMEOUT_MS;
+        nextServer.keepAliveTimeout = DEFAULT_KEEP_ALIVE_TIMEOUT_MS;
+        nextServer.maxHeadersCount = 100;
+        nextServer.maxConnections = DEFAULT_MAX_HTTP_CONNECTIONS;
+
+        nextServer.on("connection", (socket) => {
+          serverSockets.add(socket);
+          this.#sockets.add(socket);
+          socket.once("close", () => {
+            serverSockets.delete(socket);
+            this.#sockets.delete(socket);
+          });
+        });
+
+        nextServer.on("upgrade", (req, socket, head) => {
+          this.#handleLoopbackUpgrade(req, socket, head);
+        });
+
+        const listenPort = this.#options.port ?? 0;
         boundPort = await new Promise<number>((resolve, reject) => {
-          server.once("error", reject);
-          server.listen(listenPort, "127.0.0.1", () => {
-            server.off("error", reject);
-            const addr = server.address() as AddressInfo | null;
+          nextServer.once("error", reject);
+          nextServer.listen(listenPort, "127.0.0.1", () => {
+            nextServer.off("error", reject);
+            const addr = nextServer.address() as AddressInfo | null;
             if (!addr) {
               reject(new Error("HerdrCoreLocalBridge bound without address"));
               return;
@@ -1048,8 +1073,46 @@ export class HerdrCoreLocalBridge {
             resolve(addr.port);
           });
         });
+
+        if (this.#lifecycleEpoch !== startEpoch) {
+          throw new Error("HerdrCoreLocalBridge stopped during start");
+        }
+
+        if (this.#uxV3Disposed) {
+          recreatedUxV3 = this.#createUxV3Service();
+        }
+        if (this.#options.powerMonitor && !this.#resumeListener) {
+          const onResume = (): void => {
+            this.#handleOsResume();
+          };
+          registeredResumeListener = onResume;
+          this.#options.powerMonitor.on("resume", onResume);
+        }
+        const uxTickMs = Math.max(25, this.#options.uxTickIntervalMs ?? 3_000);
+        if (!this.#uxTickTimer) {
+          uxTickTimer = setInterval(() => {
+            void this.#runUxV3Tick(uxTickMs);
+          }, uxTickMs);
+          uxTickTimer.unref?.();
+        }
+        this.#options.log?.info("herdr_core.bridge_started", {
+          port: boundPort,
+        });
       } catch (error) {
-        if (server.listening) {
+        if (uxTickTimer) {
+          clearInterval(uxTickTimer);
+        }
+        if (registeredResumeListener) {
+          this.#detachResumeListener(registeredResumeListener);
+        }
+        if (recreatedUxV3) {
+          try {
+            recreatedUxV3.dispose();
+          } catch {
+            // Ignore dispose errors during rollback.
+          }
+        }
+        if (server && (boundPort !== undefined || server.listening)) {
           await this.#closeHttpServer(server, serverSockets);
         }
         for (const socket of serverSockets) {
@@ -1058,6 +1121,8 @@ export class HerdrCoreLocalBridge {
         }
         if (this.#lifecycleEpoch === startEpoch) {
           this.#running = false;
+          this.#server = undefined;
+          this.#listenPort = undefined;
           this.#lifecycleEpoch += 1;
           this.#closeAllSseStreams();
           this.#closeAllActiveSessions();
@@ -1065,38 +1130,19 @@ export class HerdrCoreLocalBridge {
         throw error;
       }
 
-      if (this.#lifecycleEpoch !== startEpoch) {
-        await this.#closeHttpServer(server, serverSockets);
-        for (const socket of serverSockets) {
-          this.#sockets.delete(socket);
-        }
-        throw new Error("HerdrCoreLocalBridge stopped during start");
-      }
-
-      if (this.#uxV3Disposed) {
-        this.#uxV3 = this.#createUxV3Service();
+      if (recreatedUxV3) {
+        this.#uxV3 = recreatedUxV3;
         this.#uxV3Disposed = false;
+      }
+      if (registeredResumeListener) {
+        this.#resumeListener = registeredResumeListener;
+      }
+      if (uxTickTimer) {
+        this.#uxTickTimer = uxTickTimer;
       }
       this.#server = server;
       this.#listenPort = boundPort;
       this.#running = true;
-      const uxTickMs = Math.max(25, this.#options.uxTickIntervalMs ?? 3_000);
-      if (!this.#uxTickTimer) {
-        this.#uxTickTimer = setInterval(() => {
-          void this.#runUxV3Tick(uxTickMs);
-        }, uxTickMs);
-        this.#uxTickTimer.unref?.();
-      }
-      if (this.#options.powerMonitor && !this.#resumeListener) {
-        const onResume = (): void => {
-          this.#handleOsResume();
-        };
-        this.#resumeListener = onResume;
-        this.#options.powerMonitor.on("resume", onResume);
-      }
-      this.#options.log?.info("herdr_core.bridge_started", {
-        port: boundPort,
-      });
       return boundPort;
     })();
 
@@ -1146,17 +1192,7 @@ export class HerdrCoreLocalBridge {
     const stopEpoch = ++this.#lifecycleEpoch;
     const pendingStart = this.#startPromise;
     this.#startPromise = undefined;
-    if (this.#resumeListener && this.#options.powerMonitor) {
-      const listener = this.#resumeListener;
-      this.#resumeListener = undefined;
-      if (typeof this.#options.powerMonitor.off === "function") {
-        this.#options.powerMonitor.off("resume", listener);
-      } else if (
-        typeof this.#options.powerMonitor.removeListener === "function"
-      ) {
-        this.#options.powerMonitor.removeListener("resume", listener);
-      }
-    }
+    this.#detachResumeListener();
     if (this.#uxTickTimer) {
       clearInterval(this.#uxTickTimer);
       this.#uxTickTimer = undefined;

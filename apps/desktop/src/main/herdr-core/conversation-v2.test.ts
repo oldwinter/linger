@@ -1496,4 +1496,71 @@ describe("HerdrCore conversation stream SSE lifecycle and caps", () => {
       await new Promise<void>((resolve) => blocker.close(() => resolve()));
     }
   });
+
+  it("rolls back bound server and state atomically when powerMonitor.on throws during start()", async () => {
+    const probe = net.createServer();
+    const fixedPort = await new Promise<number>((resolve, reject) => {
+      probe.once("error", reject);
+      probe.listen(0, "127.0.0.1", () => {
+        probe.off("error", reject);
+        resolve((probe.address() as AddressInfo).port);
+      });
+    });
+    await new Promise<void>((resolve) => probe.close(() => resolve()));
+
+    const offSpy = vi.fn();
+    const powerMonitor: HerdrCorePowerMonitor = {
+      on: () => {
+        throw new Error("powerMonitor subscription failed");
+      },
+      off: offSpy,
+    };
+    const requestDaemon = createStaticConversationDaemon("Should never stream");
+    const bridge = new HerdrCoreLocalBridge({
+      port: fixedPort,
+      powerMonitor,
+      requestDaemon,
+      conversationStreamIntervalMs: 50,
+      log: silentLog,
+    });
+
+    try {
+      await expect(bridge.start()).rejects.toThrow(
+        "powerMonitor subscription failed",
+      );
+      expect(bridge.running()).toBe(false);
+      expect(bridge.port()).toBeUndefined();
+      expect(offSpy).toHaveBeenCalledTimes(1);
+
+      // Verify the bound port was closed and released (no leaked listener).
+      const rebindCheck = net.createServer();
+      await new Promise<void>((resolve, reject) => {
+        rebindCheck.once("error", reject);
+        rebindCheck.listen(fixedPort, "127.0.0.1", () => {
+          rebindCheck.off("error", reject);
+          resolve();
+        });
+      });
+      await new Promise<void>((resolve) => rebindCheck.close(() => resolve()));
+
+      // Delegated /terminal/conversation/stream MUST return HTTP 503.
+      const convPair = createMockSsePair();
+      await bridge.handleDelegatedHttpRequest(
+        convPair.req as unknown as IncomingMessage,
+        convPair.res as unknown as ServerResponse,
+        "/terminal/conversation/stream",
+        "?address=t-rollback",
+      );
+      expect(convPair.res.statusCode).toBe(503);
+      expect(JSON.parse(convPair.res.chunks.join(""))).toEqual({
+        error: {
+          code: "HERDR_CORE_UNAVAILABLE",
+          message: "Local herdr-core bridge is stopped.",
+        },
+      });
+      expect(requestDaemon).not.toHaveBeenCalled();
+    } finally {
+      await bridge.stop();
+    }
+  });
 });
