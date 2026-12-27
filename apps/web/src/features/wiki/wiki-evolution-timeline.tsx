@@ -11,6 +11,7 @@ import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { Select, SelectItem } from "@/components/ui/select";
 import { Spinner } from "@/components/ui/spinner";
+import { documentCommentsMessages } from "@/features/rooms/documents/document-comments.messages";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubDocumentVersion } from "@/features/teamhub/teamhub-types";
@@ -25,26 +26,69 @@ import { extractWikiChangeLogEntries } from "./wiki-diff";
 import { WikiMarkdownDiffView, type WikiDiffViewMode } from "./wiki-diff-view";
 import { wikiLivingMessages as m } from "./wiki-living.messages";
 
-function formatTimestamp(iso: string): string {
-  const parsed = new Date(iso);
-  if (Number.isNaN(parsed.getTime())) return iso;
+function isValidDocumentVersion(
+  entry: unknown,
+): entry is TeamHubDocumentVersion {
+  if (entry === null || typeof entry !== "object" || Array.isArray(entry)) {
+    return false;
+  }
+  const id = (entry as { id?: unknown }).id;
+  return typeof id === "string" && id.trim().length > 0;
+}
+
+function safeVersionNumber(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : 0;
+}
+
+function formatTimestamp(iso: unknown): string {
+  if (typeof iso !== "string") return "";
+  const trimmed = iso.trim();
+  if (!trimmed) return "";
+  const parsed = new Date(trimmed);
+  if (Number.isNaN(parsed.getTime())) return trimmed;
   return new Intl.DateTimeFormat(undefined, {
     dateStyle: "medium",
     timeStyle: "short",
   }).format(parsed);
 }
 
-function formatSizeBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
+function formatSizeBytes(bytes: unknown): string | null {
+  if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes < 0) {
+    return null;
+  }
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
   const kb = bytes / 1024;
   return `${kb < 10 ? kb.toFixed(1) : Math.round(kb)} KB`;
+}
+
+function formatVersionAuthor(
+  createdBy: unknown,
+  fallbackLabel: string,
+): string {
+  if (
+    createdBy !== null &&
+    typeof createdBy === "object" &&
+    "display_name" in createdBy
+  ) {
+    const displayName = (createdBy as { display_name?: unknown }).display_name;
+    if (typeof displayName === "string" && displayName.trim().length > 0) {
+      return displayName.trim();
+    }
+  }
+  return fallbackLabel;
 }
 
 function versionLabel(
   version: TeamHubDocumentVersion,
   t: ReturnType<typeof useT>,
 ): string {
-  return t(m.versionNumber, { version: version.version_number });
+  if (
+    typeof version.version_number === "number" &&
+    Number.isFinite(version.version_number)
+  ) {
+    return t(m.versionNumber, { version: version.version_number });
+  }
+  return "\u2014";
 }
 
 /**
@@ -85,13 +129,22 @@ export function WikiEvolutionTimeline({
     staleTime: 30_000,
   });
 
-  const versions = useMemo(
-    () =>
-      (versionsQuery.data?.items ?? [])
-        .slice()
-        .sort((left, right) => right.version_number - left.version_number),
-    [versionsQuery.data?.items],
-  );
+  const versions = useMemo(() => {
+    const rawItems: unknown = versionsQuery.data?.items;
+    if (!Array.isArray(rawItems)) return [];
+    const seenIds = new Set<string>();
+    const sanitized: TeamHubDocumentVersion[] = [];
+    for (const entry of rawItems) {
+      if (!isValidDocumentVersion(entry) || seenIds.has(entry.id)) continue;
+      seenIds.add(entry.id);
+      sanitized.push(entry);
+    }
+    return sanitized.sort(
+      (left, right) =>
+        safeVersionNumber(right.version_number) -
+        safeVersionNumber(left.version_number),
+    );
+  }, [versionsQuery.data?.items]);
 
   const latestVersion = versions[0];
   const previousVersion = versions[1];
@@ -172,7 +225,10 @@ export function WikiEvolutionTimeline({
             role="alert"
           >
             <p className="text-sm text-app-danger">
-              {versionsQuery.error.message || t(m.versionsUnavailable)}
+              {versionsQuery.error instanceof Error &&
+              versionsQuery.error.message
+                ? versionsQuery.error.message
+                : t(m.versionsUnavailable)}
             </p>
             <Button
               onClick={() => void versionsQuery.refetch()}
@@ -204,6 +260,12 @@ export function WikiEvolutionTimeline({
                   const isLatest = index === 0;
                   const isBase = version.id === effectiveBaseId;
                   const isTarget = version.id === effectiveTargetId;
+                  const timestamp = formatTimestamp(version.created_at);
+                  const authorName = formatVersionAuthor(
+                    version.created_by,
+                    t(documentCommentsMessages.unknownAuthor),
+                  );
+                  const sizeLabel = formatSizeBytes(version.size_bytes);
                   return (
                     <li
                       className={`rounded-lg border transition-colors ${
@@ -250,12 +312,19 @@ export function WikiEvolutionTimeline({
                             />
                           </div>
                         </div>
+                        {timestamp ? (
+                          <span className="text-[11px] text-app-muted">
+                            {timestamp}
+                          </span>
+                        ) : null}
                         <span className="text-[11px] text-app-muted">
-                          {formatTimestamp(version.created_at)}
-                        </span>
-                        <span className="text-[11px] text-app-muted">
-                          {version.created_by.display_name} &middot;{" "}
-                          {formatSizeBytes(version.size_bytes)}
+                          {sizeLabel ? (
+                            <>
+                              {authorName} &middot; {sizeLabel}
+                            </>
+                          ) : (
+                            authorName
+                          )}
                         </span>
                       </button>
                       {canRestore && !isLatest ? (
@@ -339,11 +408,16 @@ export function WikiEvolutionTimeline({
                         value={effectiveBaseId}
                         variant="pill"
                       >
-                        {versions.map((version) => (
-                          <SelectItem key={version.id} value={version.id}>
-                            {`${versionLabel(version, t)} · ${formatTimestamp(version.created_at)}`}
-                          </SelectItem>
-                        ))}
+                        {versions.map((version) => {
+                          const timestamp = formatTimestamp(version.created_at);
+                          return (
+                            <SelectItem key={version.id} value={version.id}>
+                              {timestamp
+                                ? `${versionLabel(version, t)} · ${timestamp}`
+                                : versionLabel(version, t)}
+                            </SelectItem>
+                          );
+                        })}
                       </Select>
                     </div>
                     <div className="flex flex-col gap-1">
@@ -356,11 +430,16 @@ export function WikiEvolutionTimeline({
                         value={effectiveTargetId}
                         variant="pill"
                       >
-                        {versions.map((version) => (
-                          <SelectItem key={version.id} value={version.id}>
-                            {`${versionLabel(version, t)} · ${formatTimestamp(version.created_at)}`}
-                          </SelectItem>
-                        ))}
+                        {versions.map((version) => {
+                          const timestamp = formatTimestamp(version.created_at);
+                          return (
+                            <SelectItem key={version.id} value={version.id}>
+                              {timestamp
+                                ? `${versionLabel(version, t)} · ${timestamp}`
+                                : versionLabel(version, t)}
+                            </SelectItem>
+                          );
+                        })}
                       </Select>
                     </div>
                   </div>
