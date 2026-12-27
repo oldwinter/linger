@@ -105,6 +105,16 @@ func (g *pendingTestGateway) dropAllSockets() {
 	}
 }
 
+func (g *pendingTestGateway) approveOfflineAndDropSockets() {
+	g.mu.Lock()
+	g.approved = true
+	conns := append([]*pendingGatewayConn(nil), g.sessions...)
+	g.mu.Unlock()
+	for _, c := range conns {
+		c.wire.Close(websocket.CloseGoingAway, "network blip")
+	}
+}
+
 func (g *pendingTestGateway) rejectLive(code string) {
 	g.mu.Lock()
 	g.refusedCode = code
@@ -162,6 +172,8 @@ func (g *pendingTestGateway) start(t *testing.T) *httptest.Server {
 		var hello relaytransport.HelloPayload
 		_ = json.Unmarshal(helloBytes, &hello)
 
+		gc := &pendingGatewayConn{wire: wire, sendCipher: sendCipher}
+		gc.sendMu.Lock()
 		g.mu.Lock()
 		if hello.Type == "pair" {
 			g.pairCount++
@@ -171,7 +183,22 @@ func (g *pendingTestGateway) start(t *testing.T) *httptest.Server {
 		refused := g.refusedCode
 		approved := g.approved
 		code := g.code
+		if refused == "" {
+			g.sessions = append(g.sessions, gc)
+		}
 		g.mu.Unlock()
+		if refused == "" {
+			defer func() {
+				g.mu.Lock()
+				for i, s := range g.sessions {
+					if s == gc {
+						g.sessions = append(g.sessions[:i], g.sessions[i+1:]...)
+						break
+					}
+				}
+				g.mu.Unlock()
+			}()
+		}
 
 		var welcome relaytransport.WelcomePayload
 		switch {
@@ -184,28 +211,18 @@ func (g *pendingTestGateway) start(t *testing.T) *httptest.Server {
 		}
 		welcomeBytes, _ := json.Marshal(welcome)
 		welcomeCT, err := sendCipher.Encrypt(nil, nil, welcomeBytes)
-		if err != nil || wire.Write(r.Context(), welcomeCT) != nil {
+		var writeErr error
+		if err == nil {
+			writeErr = wire.Write(r.Context(), welcomeCT)
+		}
+		gc.sendMu.Unlock()
+		if err != nil || writeErr != nil {
 			return
 		}
 		if refused != "" {
 			wire.Close(relaytransport.CloseRefused, refused)
 			return
 		}
-
-		gc := &pendingGatewayConn{wire: wire, sendCipher: sendCipher}
-		g.mu.Lock()
-		g.sessions = append(g.sessions, gc)
-		g.mu.Unlock()
-		defer func() {
-			g.mu.Lock()
-			for i, s := range g.sessions {
-				if s == gc {
-					g.sessions = append(g.sessions[:i], g.sessions[i+1:]...)
-					break
-				}
-			}
-			g.mu.Unlock()
-		}()
 
 		for {
 			ct, err := wire.Read(r.Context())
@@ -428,7 +445,7 @@ func TestRelayPendingApprovalResumesAfterTransientDisconnect(t *testing.T) {
 		ConfigStore: cfgStore,
 		DataDir:     t.TempDir(),
 	})
-	defer store.Disconnect()
+	defer store.Close()
 
 	if _, err := store.PairWithRelayURI(context.Background(), pairURI); err != nil {
 		t.Fatalf("PairWithRelayURI: %v", err)
@@ -442,12 +459,9 @@ func TestRelayPendingApprovalResumesAfterTransientDisconnect(t *testing.T) {
 		t.Fatal("TryLANUpgrade must not run while awaiting relay confirmation code")
 	}
 
-	// Simulate transient socket drop, then desktop approves while phone is offline.
-	gw.dropAllSockets()
-	time.Sleep(10 * time.Millisecond)
-	gw.mu.Lock()
-	gw.approved = true
-	gw.mu.Unlock()
+	// Simulate transient socket drop while desktop approves offline so the next
+	// resume handshake observes the approved state without racing backoff.
+	gw.approveOfflineAndDropSockets()
 
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
@@ -498,7 +512,7 @@ func TestRelayPendingSurfacesRejectionAndExpiryWithoutHanging(t *testing.T) {
 		ConfigStore: cfgStore,
 		DataDir:     t.TempDir(),
 	})
-	defer store.Disconnect()
+	defer store.Close()
 
 	if _, err := store.PairWithRelayURI(context.Background(), pairURI); err != nil {
 		t.Fatalf("PairWithRelayURI: %v", err)
@@ -569,7 +583,7 @@ func TestConnectHostResumesPendingRelayPhoneIntoApprovalWait(t *testing.T) {
 		ConfigStore: cfgStore,
 		DataDir:     t.TempDir(),
 	})
-	defer store.Disconnect()
+	defer store.Close()
 
 	if err := store.ConnectHost(context.Background(), profile.ID); err != nil {
 		t.Fatalf("ConnectHost on pending relay host: %v", err)
@@ -796,7 +810,16 @@ func TestRelayRevocationDuringRefreshAndOutboxReplay(t *testing.T) {
 			gw.refusedCode = code
 			gw.mu.Unlock()
 			gw.dropAllSockets()
-			time.Sleep(25 * time.Millisecond)
+			dropDeadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(dropDeadline) {
+				store.mu.RLock()
+				c := store.client
+				store.mu.RUnlock()
+				if c == nil || c.RelayTransport() == nil || c.RelayTransport().Session() == nil {
+					break
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
 
 			err = store.RefreshActiveHost(context.Background())
 			if err == nil {
