@@ -28,26 +28,54 @@ export class AudioCaptureAbortedError extends Error {
   }
 }
 
+function writeWavHeader(
+  target: Buffer,
+  dataSize: number,
+  sampleRate: number,
+): void {
+  target.write("RIFF", 0, 4, "ascii");
+  target.writeUInt32LE(36 + dataSize, 4);
+  target.write("WAVE", 8, 4, "ascii");
+  target.write("fmt ", 12, 4, "ascii");
+  target.writeUInt32LE(16, 16);
+  target.writeUInt16LE(1, 20); // PCM
+  target.writeUInt16LE(CHANNELS, 22);
+  target.writeUInt32LE(sampleRate, 24);
+  target.writeUInt32LE(sampleRate * CHANNELS * (BITS_PER_SAMPLE / 8), 28);
+  target.writeUInt16LE(CHANNELS * (BITS_PER_SAMPLE / 8), 32);
+  target.writeUInt16LE(BITS_PER_SAMPLE, 34);
+  target.write("data", 36, 4, "ascii");
+  target.writeUInt32LE(dataSize, 40);
+}
+
+function encodePcmChunksToWav(
+  chunks: readonly Buffer[],
+  totalBytes: number,
+  sampleRate = SAMPLE_RATE,
+): Buffer {
+  const wav = Buffer.allocUnsafe(44 + totalBytes);
+  try {
+    writeWavHeader(wav, totalBytes, sampleRate);
+    let offset = 44;
+    for (const chunk of chunks) {
+      if (offset >= 44 + totalBytes) break;
+      const remaining = 44 + totalBytes - offset;
+      const bytesToCopy = Math.min(chunk.byteLength, remaining);
+      chunk.copy(wav, offset, 0, bytesToCopy);
+      offset += bytesToCopy;
+    }
+    return wav;
+  } catch (error) {
+    wav.fill(0);
+    throw error;
+  }
+}
+
 export function encodePcm16LeToWav(
   pcmBytes: Buffer,
   sampleRate = SAMPLE_RATE,
 ): Buffer {
-  const dataSize = pcmBytes.byteLength;
-  const header = Buffer.alloc(44);
-  header.write("RIFF", 0, 4, "ascii");
-  header.writeUInt32LE(36 + dataSize, 4);
-  header.write("WAVE", 8, 4, "ascii");
-  header.write("fmt ", 12, 4, "ascii");
-  header.writeUInt32LE(16, 16);
-  header.writeUInt16LE(1, 20); // PCM
-  header.writeUInt16LE(CHANNELS, 22);
-  header.writeUInt32LE(sampleRate, 24);
-  header.writeUInt32LE(sampleRate * CHANNELS * (BITS_PER_SAMPLE / 8), 28);
-  header.writeUInt16LE(CHANNELS * (BITS_PER_SAMPLE / 8), 32);
-  header.writeUInt16LE(BITS_PER_SAMPLE, 34);
-  header.write("data", 36, 4, "ascii");
-  header.writeUInt32LE(dataSize, 40);
-  return Buffer.concat([header, pcmBytes]);
+  return encodePcmChunksToWav([pcmBytes], pcmBytes.byteLength, sampleRate);
 }
 
 interface CaptureCommand {
@@ -441,6 +469,7 @@ export function createDefaultAudioCapture(
       const activeStdout = child.stdout;
       const chunks: Buffer[] = [];
       let totalBytes = 0;
+      let lastPartialSampledBytes = 0;
       let stopped = false;
       const startedAt = Date.now();
 
@@ -450,31 +479,18 @@ export function createDefaultAudioCapture(
         }
         chunks.length = 0;
         totalBytes = 0;
+        lastPartialSampledBytes = 0;
       };
 
-      const partialTimer = setInterval(() => {
-        if (stopped || totalBytes === 0 || !options.onPartialAudio) return;
-        const wav = encodePcm16LeToWav(Buffer.concat(chunks, totalBytes));
-        options.onPartialAudio(wav, Date.now() - startedAt);
-      }, PARTIAL_EMIT_INTERVAL_MS);
-
-      const lifecycle = attachChildLifecycle(activeChild, {
-        platform,
-        ...lifecycleOpts,
-        onBeforeTerminate: () => {
+      let partialTimer: ReturnType<typeof setInterval> | undefined;
+      const clearPartialTimer = (): void => {
+        if (partialTimer !== undefined) {
           clearInterval(partialTimer);
-        },
-      });
+          partialTimer = undefined;
+        }
+      };
 
-      // Handle an abort that landed right as trySpawnCapture settled.
-      if (options.signal.aborted) {
-        stopped = true;
-        clearBuffers();
-        await lifecycle.terminate();
-        throw new AudioCaptureAbortedError();
-      }
-
-      activeStdout.on("data", (data: Buffer) => {
+      const onStdoutData = (data: Buffer): void => {
         if (stopped || !Buffer.isBuffer(data) || data.byteLength === 0) return;
         const remaining = MAX_CAPTURE_PCM_BYTES - totalBytes;
         if (remaining <= 0) return;
@@ -482,22 +498,93 @@ export function createDefaultAudioCapture(
           data.byteLength <= remaining ? data : data.subarray(0, remaining);
         chunks.push(Buffer.from(slice));
         totalBytes += slice.byteLength;
-      });
+      };
+
+      const detachActiveListeners = (): void => {
+        clearPartialTimer();
+        options.signal.removeEventListener("abort", onAbort);
+        activeStdout.off("data", onStdoutData);
+        activeChild.off("exit", onUnexpectedExit);
+      };
 
       const onAbort = (): void => {
+        if (stopped) return;
         stopped = true;
+        detachActiveListeners();
         clearBuffers();
         void lifecycle.terminate();
       };
-      options.signal.addEventListener("abort", onAbort, { once: true });
 
-      activeChild.once("error", (err) => {
+      const onChildError = (err: Error): void => {
         if (stopped) return;
         stopped = true;
+        detachActiveListeners();
         clearBuffers();
         void lifecycle.terminate();
         options.onError?.(err);
+      };
+
+      const onUnexpectedExit = (
+        code: number | null,
+        signal: NodeJS.Signals | null,
+      ): void => {
+        if (stopped) return;
+        stopped = true;
+        detachActiveListeners();
+        clearBuffers();
+        options.onError?.(
+          new Error(
+            `Audio capture process exited unexpectedly (code: ${String(code)}, signal: ${String(signal)}).`,
+          ),
+        );
+      };
+
+      const lifecycle = attachChildLifecycle(activeChild, {
+        platform,
+        ...lifecycleOpts,
+        onBeforeTerminate: clearPartialTimer,
       });
+
+      // Handle an abort or premature exit that landed right as trySpawnCapture settled.
+      if (options.signal.aborted) {
+        stopped = true;
+        clearBuffers();
+        await lifecycle.terminate();
+        throw new AudioCaptureAbortedError();
+      }
+      if (activeChild.exitCode !== null || activeChild.signalCode !== null) {
+        stopped = true;
+        clearBuffers();
+        throw new Error(
+          `Audio capture process exited unexpectedly (code: ${String(activeChild.exitCode)}, signal: ${String(activeChild.signalCode)}).`,
+        );
+      }
+
+      if (options.onPartialAudio) {
+        const emitPartial = options.onPartialAudio;
+        partialTimer = setInterval(() => {
+          if (
+            stopped ||
+            totalBytes === 0 ||
+            totalBytes === lastPartialSampledBytes
+          ) {
+            return;
+          }
+          if (options.shouldSamplePartial && !options.shouldSamplePartial()) {
+            return;
+          }
+          lastPartialSampledBytes = totalBytes;
+          const wav = encodePcmChunksToWav(chunks, totalBytes);
+          emitPartial(wav, Date.now() - startedAt);
+        }, PARTIAL_EMIT_INTERVAL_MS);
+        partialTimer.unref?.();
+      }
+
+      activeStdout.on("data", onStdoutData);
+      options.signal.addEventListener("abort", onAbort, { once: true });
+      activeChild.once("exit", onUnexpectedExit);
+      // Keep error listener attached so late shutdown errors never crash EventEmitter.
+      activeChild.on("error", onChildError);
 
       return {
         async stop(): Promise<Buffer | null> {
@@ -506,19 +593,26 @@ export function createDefaultAudioCapture(
             return null;
           }
           stopped = true;
-          options.signal.removeEventListener("abort", onAbort);
-          const combined =
-            totalBytes > 0 ? Buffer.concat(chunks, totalBytes) : null;
-          clearBuffers();
-          await lifecycle.terminate();
-          if (!combined) return null;
-          const wav = encodePcm16LeToWav(combined);
-          combined.fill(0);
+          detachActiveListeners();
+          let wav: Buffer | null = null;
+          try {
+            if (totalBytes > 0) {
+              wav = encodePcmChunksToWav(chunks, totalBytes);
+            }
+          } finally {
+            clearBuffers();
+          }
+          try {
+            await lifecycle.terminate();
+          } catch (error) {
+            wav?.fill(0);
+            throw error;
+          }
           return wav;
         },
         cancel(): Promise<void> {
           stopped = true;
-          options.signal.removeEventListener("abort", onAbort);
+          detachActiveListeners();
           clearBuffers();
           return lifecycle.terminate();
         },

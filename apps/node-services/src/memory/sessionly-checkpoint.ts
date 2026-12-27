@@ -1,10 +1,13 @@
+import path from "node:path";
 import { assertDateString } from "./date.js";
 import {
   markMemoryChanged,
+  quarantineCorruptFile,
   readJsonFile,
   writeAtomicJsonFile,
 } from "./fs-utils.js";
 import { memoryFilePath } from "./paths.js";
+import { memoryLogger } from "./run-telemetry.js";
 import { sessionFileName } from "./session-source.js";
 import type {
   RoomMessage,
@@ -12,6 +15,30 @@ import type {
   SessionlyMessageCursor,
 } from "./types.js";
 import { isNodeError, isRecord } from "@linger/service-kit";
+
+async function quarantineCorruptCheckpoint(
+  filePath: string,
+  input: {
+    date: string;
+    memorySubjectKey: string;
+    roomId: string;
+    recordingId?: string;
+  },
+  reason: "invalid_json" | "invalid_schema",
+): Promise<void> {
+  const quarantinedPath = await quarantineCorruptFile(filePath);
+  memoryLogger().log("warn", "memory.sessionly_checkpoint_corrupt", {
+    memory_subject_key: input.memorySubjectKey,
+    date: input.date,
+    room_id: input.roomId,
+    ...(input.recordingId ? { recording_id: input.recordingId } : {}),
+    reason,
+    quarantined: quarantinedPath !== undefined,
+    ...(quarantinedPath
+      ? { quarantine_file: path.basename(quarantinedPath) }
+      : {}),
+  });
+}
 
 export async function readSessionlyCheckpoint(
   memoryRoot: string,
@@ -23,12 +50,23 @@ export async function readSessionlyCheckpoint(
   },
 ): Promise<SessionlyCheckpoint | undefined> {
   const filePath = sessionlyCheckpointPath(memoryRoot, input);
+  let raw: unknown;
   try {
-    return validateCheckpoint(await readJsonFile<unknown>(filePath), input);
+    raw = await readJsonFile<unknown>(filePath);
   } catch (error) {
     if (isNodeError(error, "ENOENT")) return undefined;
+    if (error instanceof SyntaxError) {
+      await quarantineCorruptCheckpoint(filePath, input, "invalid_json");
+      return undefined;
+    }
     throw error;
   }
+  const checkpoint = parseCheckpoint(raw, input);
+  if (!checkpoint) {
+    await quarantineCorruptCheckpoint(filePath, input, "invalid_schema");
+    return undefined;
+  }
+  return checkpoint;
 }
 
 export async function writeSessionlyCheckpoint(
@@ -121,7 +159,7 @@ export function messagesAfterCursor(
   );
 }
 
-function validateCheckpoint(
+function parseCheckpoint(
   value: unknown,
   expected: {
     date: string;
@@ -129,45 +167,53 @@ function validateCheckpoint(
     roomId: string;
     recordingId?: string;
   },
-): SessionlyCheckpoint {
+): SessionlyCheckpoint | undefined {
   if (!isRecord(value) || value.schemaVersion !== 1) {
-    throw new Error("Invalid sessionly checkpoint");
+    return undefined;
   }
   if (
     value.date !== expected.date ||
     value.memorySubjectKey !== expected.memorySubjectKey ||
     value.roomId !== expected.roomId ||
     value.recordingId !== expected.recordingId ||
-    (expected.recordingId !== undefined &&
-      typeof value.sourceVersion !== "string") ||
     !isRecord(value.lastMessage) ||
     typeof value.lastMessage.messageId !== "string" ||
     typeof value.lastMessage.createdAt !== "string" ||
     typeof value.updatedAt !== "string"
   ) {
-    throw new Error("Sessionly checkpoint does not match its session");
+    return undefined;
+  }
+  if (expected.recordingId !== undefined) {
+    if (typeof value.sourceVersion !== "string") return undefined;
+    return {
+      schemaVersion: 1,
+      recordingId: expected.recordingId,
+      sourceVersion: value.sourceVersion,
+      ...(typeof value.recordingTitle === "string"
+        ? { recordingTitle: value.recordingTitle }
+        : {}),
+      ...(isRecord(value.summary) &&
+      typeof value.summary.markdown === "string" &&
+      typeof value.summary.rawSha256 === "string"
+        ? {
+            summary: {
+              markdown: value.summary.markdown,
+              rawSha256: value.summary.rawSha256,
+            },
+          }
+        : {}),
+      date: value.date,
+      memorySubjectKey: value.memorySubjectKey,
+      roomId: value.roomId,
+      lastMessage: {
+        messageId: value.lastMessage.messageId,
+        createdAt: value.lastMessage.createdAt,
+      },
+      updatedAt: value.updatedAt,
+    };
   }
   return {
     schemaVersion: 1,
-    ...(expected.recordingId
-      ? {
-          recordingId: expected.recordingId,
-          sourceVersion: value.sourceVersion as string,
-          ...(typeof value.recordingTitle === "string"
-            ? { recordingTitle: value.recordingTitle }
-            : {}),
-          ...(isRecord(value.summary) &&
-          typeof value.summary.markdown === "string" &&
-          typeof value.summary.rawSha256 === "string"
-            ? {
-                summary: {
-                  markdown: value.summary.markdown,
-                  rawSha256: value.summary.rawSha256,
-                },
-              }
-            : {}),
-        }
-      : {}),
     date: value.date,
     memorySubjectKey: value.memorySubjectKey,
     roomId: value.roomId,

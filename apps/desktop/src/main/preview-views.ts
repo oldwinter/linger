@@ -467,6 +467,7 @@ function keepToWeb(contents: WebContents): () => void {
   contents.on("will-prevent-unload", onWillPreventUnload);
 
   return () => {
+    if (contents.isDestroyed()) return;
     contents.removeListener("will-navigate", onWillNavigate);
     contents.removeListener("will-redirect", onWillRedirect);
     contents.removeListener("will-frame-navigate", onWillFrameNavigate);
@@ -820,9 +821,11 @@ export class PreviewViews {
       );
     };
     contents.on("before-input-event", onInput);
-    preview.cleanup.push(() =>
-      contents.removeListener("before-input-event", onInput),
-    );
+    preview.cleanup.push(() => {
+      if (!contents.isDestroyed()) {
+        contents.removeListener("before-input-event", onInput);
+      }
+    });
     contents.setWindowOpenHandler((details) => {
       if (this.#previews.get(id) !== preview) return { action: "deny" };
       const url = previewUrl(details.url);
@@ -852,6 +855,7 @@ export class PreviewViews {
     // the same tick are closed immediately rather than leaking.
     contents.on("did-create-window", (popup) => {
       if (
+        popup.isDestroyed() ||
         this.#previews.get(id) !== preview ||
         preview.popups.size >= MAX_POPUPS
       ) {
@@ -859,30 +863,38 @@ export class PreviewViews {
         return;
       }
       preview.popups.add(popup);
+      // Capture WebContents before `closed` fires: Electron throws
+      // `TypeError: Object has been destroyed` if `popup.webContents` is read
+      // after the BrowserWindow closes.
+      const popupContents = popup.webContents;
       applyPreviewUserAgent(
-        popup.webContents,
+        popupContents,
         ensurePreviewSessionForEnv(preview.envId),
       );
-      const cleanupPopupWeb = keepToWeb(popup.webContents);
-      popup.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+      const cleanupPopupWeb = keepToWeb(popupContents);
+      popupContents.setWindowOpenHandler(() => ({ action: "deny" }));
       const titleWithHost = () => {
-        if (popup.isDestroyed() || popup.webContents.isDestroyed()) return;
-        const host = previewUrl(popup.webContents.getURL());
+        if (popup.isDestroyed() || popupContents.isDestroyed()) return;
+        const host = previewUrl(popupContents.getURL());
         if (host) popup.setTitle(new URL(host).host);
       };
       const preventTitle = (event: Electron.Event) => event.preventDefault();
       popup.on("page-title-updated", preventTitle);
-      popup.webContents.on("did-navigate", titleWithHost);
-      popup.webContents.on("did-redirect-navigation", titleWithHost);
+      popupContents.on("did-navigate", titleWithHost);
+      popupContents.on("did-redirect-navigation", titleWithHost);
       popup.once("closed", () => {
         preview.popups.delete(popup);
-        cleanupPopupWeb();
-        popup.removeListener("page-title-updated", preventTitle);
-        popup.webContents.removeListener("did-navigate", titleWithHost);
-        popup.webContents.removeListener(
-          "did-redirect-navigation",
-          titleWithHost,
-        );
+        if (!popup.isDestroyed()) {
+          popup.removeListener("page-title-updated", preventTitle);
+        }
+        if (!popupContents.isDestroyed()) {
+          cleanupPopupWeb();
+          popupContents.removeListener("did-navigate", titleWithHost);
+          popupContents.removeListener(
+            "did-redirect-navigation",
+            titleWithHost,
+          );
+        }
       });
     });
     const onDestroyed = () => {
@@ -984,6 +996,7 @@ export class PreviewViews {
     contents.on("did-fail-load", onDidFailLoad);
     contents.on("render-process-gone", onRenderProcessGone);
     preview.cleanup.push(() => {
+      if (contents.isDestroyed()) return;
       contents.removeListener("destroyed", onDestroyed);
       contents.removeListener("did-start-navigation", onDidStartNavigation);
       contents.removeListener("did-start-loading", onDidStartLoading);

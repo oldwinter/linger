@@ -236,4 +236,81 @@ describe("Global Dictation ASR client (local-first + honest cloud + zero vocab/t
     } satisfies Partial<GlobalDictationAsrError>);
     expect(fetchMock).not.toHaveBeenCalled();
   });
+
+  it("fetches /voice-settings at most once per transcribe() call (no duplicate route profile fetch)", async () => {
+    const requestedUrls: string[] = [];
+    const getSessionCookie = vi.fn(async () => "teamhub_session=xyz");
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      requestedUrls.push(url);
+      if (url.endsWith("/voice-settings")) {
+        return Response.json({
+          speech_provider: "auto",
+          local_model_id: "whisper-large-v3-turbo",
+          spoken_languages: ["en"],
+          custom_vocabulary: ["LingerX"],
+        });
+      }
+      return Response.json({ text: "single fetch transcript", language: "en" });
+    });
+
+    const fetchImpl = fetchMock as unknown as typeof fetch;
+
+    const localClient = new DefaultGlobalDictationAsrClient({
+      getServerUrl: () => "http://127.0.0.1:3000",
+      getTenantId: () => "tenant_1",
+      getSessionCookie,
+      isAirgapEnabled: () => false,
+      discoverLocalSidecar: () => ({
+        endpointUrl: "http://127.0.0.1:18771/v1/audio/transcriptions",
+        modelId: "whisper-large-v3-turbo",
+      }),
+      fetchImpl,
+    });
+
+    const localResult = await localClient.transcribe({
+      wav: Buffer.from("RIFF0000WAVE"),
+      partial: false,
+      signal: new AbortController().signal,
+    });
+
+    expect(localResult.text).toBe("single fetch transcript");
+    expect(
+      requestedUrls.filter((u) => u.endsWith("/voice-settings")),
+    ).toHaveLength(1);
+    expect(requestedUrls).toEqual([
+      "http://127.0.0.1:3000/v0/tenants/tenant_1/voice-settings",
+      "http://127.0.0.1:18771/v1/audio/transcriptions",
+    ]);
+    expect(getSessionCookie).toHaveBeenCalledTimes(1);
+
+    // Custom resolveVoiceProfile resolver is also called exactly once per transcribe().
+    const resolveVoiceProfile = vi.fn(async () => ({
+      speechProvider: "soniox",
+      spokenLanguages: ["en"],
+      customVocabulary: [],
+    }));
+    const cloudClient = new DefaultGlobalDictationAsrClient({
+      getServerUrl: () => "http://127.0.0.1:3000",
+      getTenantId: () => "tenant_1",
+      getSessionCookie,
+      isAirgapEnabled: () => false,
+      discoverLocalSidecar: () => null,
+      resolveVoiceProfile,
+      fetchImpl,
+    });
+
+    const cloudResult = await cloudClient.transcribe({
+      wav: Buffer.from("RIFF0000WAVE"),
+      partial: true,
+      signal: new AbortController().signal,
+    });
+    expect(cloudResult.text).toBe("single fetch transcript");
+    expect(resolveVoiceProfile).toHaveBeenCalledTimes(1);
+  });
 });

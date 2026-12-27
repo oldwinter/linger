@@ -314,4 +314,158 @@ describe("P1-3: Audio capture SIGTERM -> SIGKILL escalation & exit waiting", () 
 
     await expect(startPromise).rejects.toBeInstanceOf(AudioCaptureAbortedError);
   });
+
+  it("clears partialTimer, zeroizes PCM buffers, and notifies onError immediately on premature recorder exit", async () => {
+    vi.useFakeTimers();
+    const fake = createFakeChild({ pid: 9201 });
+    const onPartialAudio = vi.fn();
+    const onError = vi.fn();
+
+    const allocatedChunks: Buffer[] = [];
+    const origFrom = Buffer.from.bind(Buffer);
+    const fromSpy = vi.spyOn(Buffer, "from").mockImplementation((...args) => {
+      const buf = (origFrom as (...inner: unknown[]) => Buffer<ArrayBuffer>)(
+        ...args,
+      );
+      if (args[0] instanceof Uint8Array) {
+        allocatedChunks.push(buf);
+      }
+      return buf;
+    });
+
+    try {
+      const capture = createDefaultAudioCapture({
+        platform: "darwin",
+        spawnImpl: () => fake.child,
+      });
+
+      const session = await capture.start({
+        signal: new AbortController().signal,
+        onPartialAudio,
+        onError,
+      });
+
+      fake.stdout.write(origFrom([11, 22, 33, 44, 55, 66]));
+      expect(allocatedChunks.length).toBeGreaterThan(0);
+      expect(allocatedChunks.some((buf) => buf.some((b) => b !== 0))).toBe(
+        true,
+      );
+
+      // Recorder crashes prematurely without stop() or cancel().
+      fake.emitExit(1, null);
+
+      expect(onError).toHaveBeenCalledTimes(1);
+      expect(onError.mock.calls[0]?.[0]).toBeInstanceOf(Error);
+      // Every retained PCM chunk is zeroized immediately on exit.
+      expect(allocatedChunks.every((buf) => buf.every((b) => b === 0))).toBe(
+        true,
+      );
+
+      // Advancing timers across multiple partial intervals never invokes onPartialAudio.
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(onPartialAudio).not.toHaveBeenCalled();
+
+      // Late stop() returns null immediately without hanging.
+      await expect(session.stop()).resolves.toBeNull();
+    } finally {
+      fromSpy.mockRestore();
+    }
+  });
+
+  it("gates partial WAV encoding behind shouldSamplePartial and skips ticks with no new PCM bytes", async () => {
+    vi.useFakeTimers();
+    const fake = createFakeChild({ pid: 9202 });
+    const onPartialAudio = vi.fn();
+    const concatSpy = vi.spyOn(Buffer, "concat");
+    let allowSample = false;
+
+    try {
+      const capture = createDefaultAudioCapture({
+        platform: "linux",
+        spawnImpl: () => fake.child,
+      });
+
+      const session = await capture.start({
+        signal: new AbortController().signal,
+        shouldSamplePartial: () => allowSample,
+        onPartialAudio,
+      });
+
+      fake.stdout.write(Buffer.from([1, 2, 3, 4]));
+
+      // While shouldSamplePartial() is false, zero partial WAVs or Buffer.concat occur.
+      await vi.advanceTimersByTimeAsync(6_000);
+      expect(onPartialAudio).not.toHaveBeenCalled();
+      expect(concatSpy).not.toHaveBeenCalled();
+
+      // Enabling sampling emits once for the buffered bytes.
+      allowSample = true;
+      await vi.advanceTimersByTimeAsync(1_500);
+      expect(onPartialAudio).toHaveBeenCalledTimes(1);
+      expect(concatSpy).not.toHaveBeenCalled();
+      const firstWav = onPartialAudio.mock.calls[0]?.[0] as Buffer;
+      expect(firstWav.subarray(0, 4).toString("ascii")).toBe("RIFF");
+      expect(firstWav.subarray(44)).toEqual(Buffer.from([1, 2, 3, 4]));
+
+      // With no new PCM bytes arriving, subsequent ticks skip WAV encoding completely.
+      await vi.advanceTimersByTimeAsync(4_500);
+      expect(onPartialAudio).toHaveBeenCalledTimes(1);
+
+      // New PCM bytes trigger the next partial sample with cumulative audio.
+      fake.stdout.write(Buffer.from([5, 6, 7, 8]));
+      await vi.advanceTimersByTimeAsync(1_500);
+      expect(onPartialAudio).toHaveBeenCalledTimes(2);
+      const secondWav = onPartialAudio.mock.calls[1]?.[0] as Buffer;
+      expect(secondWav.subarray(44)).toEqual(
+        Buffer.from([1, 2, 3, 4, 5, 6, 7, 8]),
+      );
+
+      await session.cancel();
+    } finally {
+      concatSpy.mockRestore();
+    }
+  });
+
+  it("zeroizes accumulated PCM chunks after stop() encodes final WAV", async () => {
+    const fake = createFakeChild({ pid: 9203 });
+    const allocatedChunks: Buffer[] = [];
+    const origFrom = Buffer.from.bind(Buffer);
+    const fromSpy = vi.spyOn(Buffer, "from").mockImplementation((...args) => {
+      const buf = (origFrom as (...inner: unknown[]) => Buffer<ArrayBuffer>)(
+        ...args,
+      );
+      if (args[0] instanceof Uint8Array) {
+        allocatedChunks.push(buf);
+      }
+      return buf;
+    });
+
+    try {
+      const capture = createDefaultAudioCapture({
+        platform: "darwin",
+        spawnImpl: () => fake.child,
+        killProcessGroup: (_pid, signal) => {
+          fake.emitExit(null, signal);
+        },
+      });
+
+      const session = await capture.start({
+        signal: new AbortController().signal,
+      });
+
+      fake.stdout.write(origFrom([9, 8, 7, 6]));
+      expect(allocatedChunks.some((buf) => buf.some((b) => b !== 0))).toBe(
+        true,
+      );
+
+      const wav = await session.stop();
+      expect(wav).not.toBeNull();
+      expect(wav!.subarray(44)).toEqual(origFrom([9, 8, 7, 6]));
+      expect(allocatedChunks.every((buf) => buf.every((b) => b === 0))).toBe(
+        true,
+      );
+    } finally {
+      fromSpy.mockRestore();
+    }
+  });
 });

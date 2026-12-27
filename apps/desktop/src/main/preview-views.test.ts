@@ -717,4 +717,63 @@ describe("PreviewViews", () => {
     expect(page.send).not.toHaveBeenCalled();
     expect(contents.reload).not.toHaveBeenCalled();
   });
+
+  it("cleans up popup tracking on closed without touching popup.webContents after BrowserWindow destruction", async () => {
+    const { call } = setup();
+    await call(IPC.previewOpen, "a", "https://github.com/");
+    const contents = state.views[0]!.webContents;
+
+    // Simulate real Electron BrowserWindow where accessing `.webContents` after
+    // `closed` throws `TypeError: Object has been destroyed`.
+    const createElectronLikePopup = () => {
+      const popup = new state.MockPopup();
+      const capturedContents = popup.webContents;
+      Object.defineProperty(popup, "webContents", {
+        configurable: true,
+        get() {
+          if (this.destroyed) {
+            throw new TypeError("Object has been destroyed");
+          }
+          return capturedContents;
+        },
+      });
+      return { popup, capturedContents };
+    };
+
+    const first = createElectronLikePopup();
+    const second = createElectronLikePopup();
+    contents.emit("did-create-window", first.popup);
+    contents.emit("did-create-window", second.popup);
+
+    // At MAX_POPUPS (2), a third popup is denied.
+    expect(
+      contents.openHandler!({
+        url: "https://accounts.google.com/o/oauth2",
+        disposition: "new-window",
+      }),
+    ).toEqual({ action: "deny" });
+
+    // Case 1: Both popup BrowserWindow and its WebContents are destroyed before `closed` fires.
+    first.popup.destroyed = true;
+    first.capturedContents.destroyed = true;
+    expect(() => first.popup.emit("closed")).not.toThrow();
+
+    // Popup slot was released so a new popup is allowed again.
+    expect(
+      contents.openHandler!({
+        url: "https://accounts.google.com/o/oauth2",
+        disposition: "new-window",
+      }),
+    ).toMatchObject({ action: "allow" });
+
+    // Case 2: Popup BrowserWindow is destroyed (`popup.webContents` throws), while
+    // captured WebContents is not yet flagged destroyed -> captured listeners still detach cleanly.
+    second.popup.destroyed = true;
+    expect(() => second.popup.emit("closed")).not.toThrow();
+    expect(second.capturedContents.listenerCount("did-navigate")).toBe(0);
+    expect(
+      second.capturedContents.listenerCount("did-redirect-navigation"),
+    ).toBe(0);
+    expect(second.capturedContents.listenerCount("will-navigate")).toBe(0);
+  });
 });

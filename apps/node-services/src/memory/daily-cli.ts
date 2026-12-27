@@ -1,5 +1,5 @@
 import { parseOkfFrontmatter } from "@linger/knowledge-format";
-import { isNodeError } from "@linger/service-kit";
+import { isNodeError, isRecord } from "@linger/service-kit";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { isMainModule } from "../paths.js";
@@ -8,9 +8,10 @@ import { loadAnotherMeSubjects } from "./collector.js";
 import { closeMemoryDatabase } from "./database.js";
 import { localTimeZone, previousDate } from "./date.js";
 import {
+  quarantineCorruptFile,
   readJsonFile,
   walkFiles,
-  writeJsonFile,
+  writeAtomicJsonFile,
   writeTextFile,
 } from "./fs-utils.js";
 import { runValidatedMemoryModelUpdate } from "./llm.js";
@@ -33,6 +34,7 @@ import type { AnotherMeSubject, MemoryUpdateOutput } from "./types.js";
 import {
   DailyModelDeadlineError,
   describeSubjectFailure,
+  memoryLogger,
   writeMemoryLog,
 } from "./run-telemetry.js";
 import { runDayRead } from "./day-read.js";
@@ -290,30 +292,84 @@ async function resolveDailySubjectOptions(
   }));
 }
 
-async function ensureDailyCollection(
-  options: DailyOptions,
-): Promise<DailyCollection> {
-  try {
-    const collection = await readJsonFile<DailyCollection>(
-      dailyCollectionPath(options),
-    );
-    if (
-      collection.schemaVersion !== 4 ||
-      collection.memorySubjectKey !== options.memorySubjectKey ||
-      collection.date !== options.date
-    )
-      throw new Error(
-        "Daily collection does not match the current Session evidence contract; collect again",
-      );
-    return collection;
-  } catch (error) {
-    if (!isNodeError(error, "ENOENT")) throw error;
-    return collectAndPersistDaily(options);
-  }
+function isSessionSummaryFile(value: unknown): value is SessionSummaryFile {
+  return (
+    isRecord(value) &&
+    typeof value.path === "string" &&
+    typeof value.content === "string"
+  );
 }
 
-/** Collects the day's evidence; `stage` first fetches today's Pocket Note
- * from TeamHub, which a benchmark without TeamHub skips. */
+function isValidDailyCollection(
+  value: unknown,
+  options: DailyOptions,
+): value is DailyCollection {
+  return (
+    isRecord(value) &&
+    value.schemaVersion === 4 &&
+    value.date === options.date &&
+    typeof value.timeZone === "string" &&
+    typeof value.generatedAt === "string" &&
+    isRecord(value.source) &&
+    typeof value.source.memoryRoot === "string" &&
+    value.memorySubjectKey === options.subject.memorySubjectKey &&
+    Array.isArray(value.sessionFiles) &&
+    value.sessionFiles.every(isSessionSummaryFile) &&
+    Array.isArray(value.previousDailyFiles) &&
+    value.previousDailyFiles.every(isSessionSummaryFile) &&
+    isRecord(value.requiredOutputs) &&
+    typeof value.requiredOutputs.dailyMemoryPath === "string"
+  );
+}
+
+async function recoverCorruptDailyCollection(
+  collectionPath: string,
+  options: DailyOptions,
+  reason: "invalid_json" | "invalid_schema",
+): Promise<DailyCollection> {
+  const quarantinedPath = await quarantineCorruptFile(collectionPath);
+  memoryLogger().log("warn", "memory.daily_collection_corrupt", {
+    memory_subject_key: options.subject.memorySubjectKey,
+    date: options.date,
+    reason,
+    quarantined: quarantinedPath !== undefined,
+    ...(quarantinedPath
+      ? { quarantine_file: path.basename(quarantinedPath) }
+      : {}),
+  });
+  return collectAndPersistDaily(options);
+}
+
+export async function ensureDailyCollection(
+  options: DailyOptions,
+): Promise<DailyCollection> {
+  const collectionPath = dailyCollectionPath(options);
+  let raw: unknown;
+  try {
+    raw = await readJsonFile<unknown>(collectionPath);
+  } catch (error) {
+    if (isNodeError(error, "ENOENT")) {
+      return collectAndPersistDaily(options);
+    }
+    if (error instanceof SyntaxError) {
+      return recoverCorruptDailyCollection(
+        collectionPath,
+        options,
+        "invalid_json",
+      );
+    }
+    throw error;
+  }
+  if (!isValidDailyCollection(raw, options)) {
+    return recoverCorruptDailyCollection(
+      collectionPath,
+      options,
+      "invalid_schema",
+    );
+  }
+  return raw;
+}
+
 /** Collects and saves one day's Daily evidence; `stage` fetches today's Pocket Note first. */
 export async function collectAndPersistDaily(
   options: DailyOptions,
@@ -323,7 +379,7 @@ export async function collectAndPersistDaily(
     ? await stagePocketNote(options.memoryRoot, options.subject, options.date)
     : false;
   const collection = await collectDaily(options, pocketNote);
-  await writeJsonFile(dailyCollectionPath(options), collection);
+  await writeAtomicJsonFile(dailyCollectionPath(options), collection);
   return collection;
 }
 
@@ -440,7 +496,7 @@ async function writeDailyPrompt(
     collection,
   );
   await writeTextFile(artifacts.promptPath, prompt);
-  await writeJsonFile(artifacts.schemaPath, schema);
+  await writeAtomicJsonFile(artifacts.schemaPath, schema);
   return { instructions, input };
 }
 

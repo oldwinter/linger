@@ -10,9 +10,9 @@ import { assertDateString, localTimeZone } from "./date.js";
 import {
   ensureDir,
   markMemoryChanged,
+  quarantineCorruptFile,
   readJsonFile,
   writeAtomicJsonFile,
-  writeJsonFile,
 } from "./fs-utils.js";
 import { runValidatedMemoryModelUpdate } from "./llm.js";
 import {
@@ -66,9 +66,9 @@ import {
   weeklyReportSchema,
   type WeeklyReportOutput,
 } from "./weekly-report.js";
-import { isNodeError } from "@linger/service-kit";
+import { isNodeError, isRecord } from "@linger/service-kit";
 import { syncWeeklyMemory } from "./user-memory-sync.js";
-import { writeMemoryLog } from "./run-telemetry.js";
+import { memoryLogger, writeMemoryLog } from "./run-telemetry.js";
 import {
   isSessionTrackingCompleted,
   recordSessionTrackingCompleted,
@@ -570,8 +570,33 @@ async function collectWeeklyCommand(
 ): Promise<string> {
   const collection = await collectWeekly(options, memorySubjectKey);
   const collectionPath = weeklyCollectionPath(options, memorySubjectKey);
-  await writeJsonFile(collectionPath, collection);
+  await writeAtomicJsonFile(collectionPath, collection);
   return collectionPath;
+}
+
+function isValidWeeklyCollection(
+  value: unknown,
+  memorySubjectKey: string,
+  weekStart: string,
+): value is WeeklyCollection {
+  return (
+    isRecord(value) &&
+    value.schemaVersion === 1 &&
+    value.weekStart === weekStart &&
+    typeof value.weekEnd === "string" &&
+    typeof value.timeZone === "string" &&
+    typeof value.generatedAt === "string" &&
+    isRecord(value.source) &&
+    typeof value.source.memoryRoot === "string" &&
+    value.memorySubjectKey === memorySubjectKey &&
+    Array.isArray(value.existingMemoryFiles) &&
+    value.existingMemoryFiles.every(
+      (entry) =>
+        isRecord(entry) &&
+        typeof entry.path === "string" &&
+        typeof entry.content === "string",
+    )
+  );
 }
 
 async function ensureWeeklyCollection(
@@ -579,12 +604,35 @@ async function ensureWeeklyCollection(
   memorySubjectKey: string,
 ): Promise<WeeklyCollection> {
   const collectionPath = weeklyCollectionPath(options, memorySubjectKey);
+  let raw: unknown;
+  let corruptReason: "invalid_json" | "invalid_schema" | undefined;
   try {
-    const collection = await readJsonFile<WeeklyCollection>(collectionPath);
-    if (collection.memorySubjectKey === memorySubjectKey) return collection;
-  } catch {
-    // Fall through and replace an unavailable collection.
+    raw = await readJsonFile<unknown>(collectionPath);
+    if (isValidWeeklyCollection(raw, memorySubjectKey, options.weekStart)) {
+      return raw;
+    }
+    corruptReason = "invalid_schema";
+  } catch (error) {
+    if (isNodeError(error, "ENOENT")) {
+      await collectWeeklyCommand(options, memorySubjectKey);
+      return readJsonFile<WeeklyCollection>(collectionPath);
+    }
+    if (error instanceof SyntaxError) {
+      corruptReason = "invalid_json";
+    } else {
+      throw error;
+    }
   }
+  const quarantinedPath = await quarantineCorruptFile(collectionPath);
+  memoryLogger().log("warn", "memory.weekly_collection_corrupt", {
+    memory_subject_key: memorySubjectKey,
+    week_start: options.weekStart,
+    reason: corruptReason,
+    quarantined: quarantinedPath !== undefined,
+    ...(quarantinedPath
+      ? { quarantine_file: path.basename(quarantinedPath) }
+      : {}),
+  });
   await collectWeeklyCommand(options, memorySubjectKey);
   return readJsonFile<WeeklyCollection>(collectionPath);
 }

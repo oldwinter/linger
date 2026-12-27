@@ -2,7 +2,7 @@ import { constants } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
-import { isNodeError } from "@linger/service-kit";
+import { isNodeError, sleep } from "@linger/service-kit";
 import {
   assertDirectoryLock,
   canonicalRealDirectory,
@@ -13,6 +13,34 @@ import { agentWorkspaceRoot } from "./paths.js";
 
 /** Read by the Agent to version its Memory snapshot; sits outside memory/. */
 export const MEMORY_REVISION_FILE = "memory.revision";
+
+// Transient lock codes antivirus scanners and indexers raise on Windows during atomic replace.
+const WINDOWS_RENAME_RETRY_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
+const WINDOWS_RENAME_MAX_ATTEMPTS = 5;
+const WINDOWS_RENAME_INITIAL_DELAY_MS = 20;
+
+async function renameAtomic(from: string, to: string): Promise<void> {
+  let delayMs = WINDOWS_RENAME_INITIAL_DELAY_MS;
+  for (let attempt = 1; ; attempt += 1) {
+    assertDirectoryLock();
+    try {
+      await fs.rename(from, to);
+      return;
+    } catch (error) {
+      const code = isNodeError(error) ? error.code : undefined;
+      if (
+        process.platform !== "win32" ||
+        !code ||
+        !WINDOWS_RENAME_RETRY_CODES.has(code) ||
+        attempt >= WINDOWS_RENAME_MAX_ATTEMPTS
+      ) {
+        throw error;
+      }
+      await sleep(delayMs);
+      delayMs *= 2;
+    }
+  }
+}
 
 /**
  * Call after a batch of writes under an Agent's memory tree. The token is
@@ -49,20 +77,58 @@ export async function writeAtomicJsonFile(
   filePath: string,
   value: unknown,
 ): Promise<void> {
-  await ensureDir(path.dirname(filePath));
-  const temporary = `${filePath}.${randomUUID()}.tmp`;
+  const payload = `${JSON.stringify(value, null, 2)}\n`;
+  const directory = path.dirname(filePath);
+  await ensureDir(directory);
+  const temporary = path.join(
+    directory,
+    `.${path.basename(filePath)}.${process.pid}.${randomUUID()}.tmp`,
+  );
+  let created = false;
+  let renamed = false;
   try {
     assertDirectoryLock();
-    await fs.writeFile(temporary, `${JSON.stringify(value, null, 2)}\n`, {
-      flag: "wx",
-      mode: 0o600,
-    });
-    assertDirectoryLock();
-    await fs.rename(temporary, filePath);
+    const handle = await fs.open(
+      temporary,
+      constants.O_WRONLY |
+        constants.O_CREAT |
+        constants.O_EXCL |
+        (constants.O_NOFOLLOW ?? 0),
+      0o600,
+    );
+    created = true;
+    try {
+      await handle.writeFile(payload, "utf8");
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    await renameAtomic(temporary, filePath);
+    renamed = true;
   } finally {
-    await fs.unlink(temporary).catch((error: NodeJS.ErrnoException) => {
-      if (error.code !== "ENOENT") throw error;
-    });
+    if (created && !renamed) {
+      await fs.unlink(temporary).catch(() => undefined);
+    }
+  }
+}
+
+/**
+ * Moves a corrupted regular file aside so recovery can rebuild clean state
+ * without silently erasing the damaged payload. Best-effort on filesystem
+ * failures so quarantine issues never block recovery.
+ */
+export async function quarantineCorruptFile(
+  filePath: string,
+): Promise<string | undefined> {
+  assertDirectoryLock();
+  try {
+    const stat = await fs.lstat(filePath);
+    if (!stat.isFile() || stat.isSymbolicLink()) return undefined;
+    const quarantinePath = `${filePath}.corrupt.${Date.now()}.${randomUUID().slice(0, 8)}`;
+    await renameAtomic(filePath, quarantinePath);
+    return quarantinePath;
+  } catch {
+    return undefined;
   }
 }
 
@@ -81,15 +147,6 @@ export async function pathExists(target: string): Promise<boolean> {
 
 export async function readJsonFile<T>(filePath: string): Promise<T> {
   return JSON.parse(await fs.readFile(filePath, "utf8")) as T;
-}
-
-export async function writeJsonFile(
-  filePath: string,
-  value: unknown,
-): Promise<void> {
-  await ensureDir(path.dirname(filePath));
-  assertDirectoryLock();
-  await fs.writeFile(filePath, `${JSON.stringify(value, null, 2)}\n`);
 }
 
 // Resolve each entry against its verified parent. Never create through an
