@@ -31,6 +31,7 @@ const (
 	piAbortFakeEOFFileEnv         = "PI_ABORT_FAKE_EOF_FILE"
 	piAbortFakeHookEnteredFileEnv = "PI_ABORT_FAKE_HOOK_ENTERED_FILE"
 	piAbortFakeGroupDelayMsEnv    = "PI_ABORT_FAKE_GROUP_DELAY_MS"
+	piAbortFakeAckDelayMsEnv      = "PI_ABORT_FAKE_ACK_DELAY_MS"
 	piAbortFakeGrandchildPIDEnv   = "PI_ABORT_FAKE_GRANDCHILD_PID_FILE"
 	piAbortFakeGrandchildDoneEnv  = "PI_ABORT_FAKE_GRANDCHILD_DONE_FILE"
 )
@@ -344,6 +345,9 @@ func piAbortFakeMain(mode string, args []string) int {
 			if mode == "stalled-ignore-abort" || mode == "stalled-ignore-sigterm" || mode == "model-session-stalled" || mode == "settle-in-grace" {
 				continue
 			}
+			if delayMs, convErr := strconv.Atoi(os.Getenv(piAbortFakeAckDelayMsEnv)); convErr == nil && delayMs > 0 {
+				time.Sleep(time.Duration(delayMs) * time.Millisecond)
+			}
 			streamMu.Lock()
 			cancel := streamCancel
 			done := streamDone
@@ -359,7 +363,7 @@ func piAbortFakeMain(mode string, args []string) int {
 			turnCount++
 			reply(cmd.ID, cmd.Type, map[string]any{"disposition": "started"})
 			switch mode {
-			case "settle-in-grace", "ack-abort-settle-eof-hold-pipes":
+			case "settle-in-grace", "ack-abort-settle-eof-hold-pipes", "ack-abort-immediate-exit":
 				writeSessionHeader()
 				send(map[string]any{"type": "agent_start"})
 				send(map[string]any{"type": "message_start", "message": map[string]any{"role": "assistant"}})
@@ -3522,4 +3526,565 @@ func TestPiAbortRunAckAbortSettleEOFHeldPipesBounded(t *testing.T) {
 	if released.Load() != 1 {
 		t.Fatalf("releaseTemp called %d times after completion, want exactly 1", released.Load())
 	}
+}
+
+func TestInvokePiModelStreamingDelayedAckAbortBounded(t *testing.T) {
+	program, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name         string
+		mode         string
+		releaseDelay time.Duration
+		reapExtra    time.Duration
+	}{
+		{
+			name:         "delayed_110ms_ack_plus_900ms_held_pipes",
+			mode:         "ack-abort-settle-eof-hold-pipes",
+			releaseDelay: 0,
+			reapExtra:    900 * time.Millisecond,
+		},
+		{
+			name:         "delayed_110ms_ack_immediate_exit_plus_1s_slow_release_temp",
+			mode:         "ack-abort-immediate-exit",
+			releaseDelay: time.Second,
+			reapExtra:    time.Second,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			piEnableResidency(t, DefaultResidentCap)
+
+			workDir := t.TempDir()
+			scratchDir := t.TempDir()
+			pidFile := filepath.Join(t.TempDir(), "child.pid")
+			stopRelease := make(chan struct{})
+			t.Cleanup(func() {
+				close(stopRelease)
+				if rawPID, readErr := os.ReadFile(pidFile); readErr == nil {
+					if pid, convErr := strconv.Atoi(strings.TrimSpace(string(rawPID))); convErr == nil && pid > 0 {
+						if proc, findErr := os.FindProcess(pid); findErr == nil {
+							_ = proc.Kill()
+						}
+					}
+				}
+			})
+
+			var (
+				releaseStarted   atomic.Bool
+				released         atomic.Int32
+				heldWhenReleased atomic.Bool
+				cancelOnce       sync.Once
+				cancelAtNano     atomic.Int64
+			)
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+
+			outcome, _, invokeErr := InvokePiModelStreaming(ctx, Profile{
+				Program: program,
+				Env: map[string]string{
+					"GORACE":                 "atexit_sleep_ms=0",
+					piAbortFakeEnv:           tc.mode,
+					piAbortFakeAckDelayMsEnv: "110",
+					piAbortFakePIDFileEnv:    pidFile,
+				},
+				RetainProcessTemp: func() (func() error, error) {
+					return func() error {
+						releaseStarted.Store(true)
+						if tc.releaseDelay > 0 {
+							timer := time.NewTimer(tc.releaseDelay)
+							defer timer.Stop()
+							select {
+							case <-timer.C:
+							case <-stopRelease:
+							}
+						}
+						if _, retiring, ok := residentEntryOf(piResidents, scratchDir); ok && retiring {
+							heldWhenReleased.Store(true)
+						}
+						released.Add(1)
+						return nil
+					}, nil
+				},
+			}, workDir, scratchDir, "", "", "localmodels-byok/test-model", "delayed-ack-abort", "", func(delta string) {
+				if delta == "" {
+					return
+				}
+				cancelOnce.Do(func() {
+					cancelAtNano.Store(time.Now().UnixNano())
+					cancel(ErrUserStop)
+				})
+			})
+			returnedAt := time.Now()
+			if invokeErr != nil {
+				t.Fatalf("InvokePiModelStreaming err = %v", invokeErr)
+			}
+			cancelNano := cancelAtNano.Load()
+			if cancelNano == 0 {
+				t.Fatalf("expected onDelta to fire and cancel with ErrUserStop")
+			}
+			cancelLatency := returnedAt.Sub(time.Unix(0, cancelNano))
+			budget := piUnreapedTurnAbortBudget()
+			t.Logf("InvokePiModelStreaming %s latency: %v (budget=%v)", tc.name, cancelLatency, budget)
+			if cancelLatency >= budget {
+				t.Fatalf("caller blocked past single cancel deadline (%v >= %v)", cancelLatency, budget)
+			}
+			if outcome.Status == statusCompleted {
+				t.Fatalf("unconfirmed delayed-ack cancel must NEVER report completed (outcome=%+v)", outcome)
+			}
+			if outcome.Status != piStatusCancelled {
+				t.Fatalf("status = %q, want %q (outcome=%+v)", outcome.Status, piStatusCancelled, outcome)
+			}
+			if outcome.ExitConfirmed || !outcome.ExitUnconfirmed {
+				t.Fatalf("expected ExitConfirmed=false ExitUnconfirmed=true, got %+v", outcome)
+			}
+			if released.Load() != 0 {
+				t.Fatalf("releaseTemp completed prematurely before background cleanup finished: %d", released.Load())
+			}
+			if _, retiring, ok := residentEntryOf(piResidents, scratchDir); !ok || !retiring {
+				t.Fatalf("expected retiring entry while background cleanup is still pending, got retiring=%v ok=%v", retiring, ok)
+			}
+
+			reapDeadline := time.Now().Add(tc.reapExtra + 3*time.Second)
+			for time.Now().Before(reapDeadline) {
+				if released.Load() == 1 {
+					if _, _, ok := residentEntryOf(piResidents, scratchDir); !ok {
+						break
+					}
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			if !releaseStarted.Load() || released.Load() != 1 {
+				t.Fatalf("releaseTemp call count = %d (started=%v), want 1", released.Load(), releaseStarted.Load())
+			}
+			if !heldWhenReleased.Load() {
+				t.Fatalf("expected retiring entry to remain held until releaseTemp finished")
+			}
+			if gotProc, retiring, ok := residentEntryOf(piResidents, scratchDir); ok {
+				t.Fatalf("expected retiring entry evicted after cleanup finished, got proc=%v retiring=%v", gotProc, retiring)
+			}
+
+			time.Sleep(50 * time.Millisecond)
+			if released.Load() != 1 {
+				t.Fatalf("releaseTemp called %d times after completion, want exactly 1", released.Load())
+			}
+		})
+	}
+}
+
+func TestPiAbortRunDelayedAckAbortBounded(t *testing.T) {
+	program, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name         string
+		mode         string
+		releaseDelay time.Duration
+		reapExtra    time.Duration
+	}{
+		{
+			name:         "delayed_110ms_ack_plus_900ms_held_pipes",
+			mode:         "ack-abort-settle-eof-hold-pipes",
+			releaseDelay: 0,
+			reapExtra:    900 * time.Millisecond,
+		},
+		{
+			name:         "delayed_110ms_ack_immediate_exit_plus_1s_slow_release_temp",
+			mode:         "ack-abort-immediate-exit",
+			releaseDelay: time.Second,
+			reapExtra:    time.Second,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			piEnableResidency(t, DefaultResidentCap)
+
+			base := t.TempDir()
+			root := filepath.Join(base, "sessions")
+			dir := filepath.Join(base, "context")
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			pidFile := filepath.Join(base, "child.pid")
+			contextKey := "pi-abort-delayed-ack-ctx-" + piRandomHex(6)
+			stopRelease := make(chan struct{})
+
+			var (
+				sessionKeyMu     sync.Mutex
+				sessionKey       string
+				releaseStarted   atomic.Bool
+				released         atomic.Int32
+				heldWhenReleased atomic.Bool
+			)
+			profile := Profile{
+				Program:    program,
+				ContextKey: contextKey,
+				AgentID:    "pi-abort-delayed-ack-agent-" + piRandomHex(6),
+				Env: map[string]string{
+					"GORACE":                 "atexit_sleep_ms=0",
+					piAbortFakeEnv:           tc.mode,
+					piAbortFakeAckDelayMsEnv: "110",
+					piAbortFakePIDFileEnv:    pidFile,
+					piSessionRootKey:         root,
+				},
+				RetainProcessTemp: func() (func() error, error) {
+					return func() error {
+						releaseStarted.Store(true)
+						if tc.releaseDelay > 0 {
+							timer := time.NewTimer(tc.releaseDelay)
+							defer timer.Stop()
+							select {
+							case <-timer.C:
+							case <-stopRelease:
+							}
+						}
+						sessionKeyMu.Lock()
+						key := sessionKey
+						sessionKeyMu.Unlock()
+						if key != "" {
+							if _, retiring, ok := residentEntryOf(piResidents, key); ok && retiring {
+								heldWhenReleased.Store(true)
+							}
+						}
+						released.Add(1)
+						return nil
+					}, nil
+				},
+			}
+			t.Cleanup(func() {
+				close(stopRelease)
+				_, _ = StopParkedResidentsForContext(contextKey)
+				if rawPID, readErr := os.ReadFile(pidFile); readErr == nil {
+					if pid, convErr := strconv.Atoi(strings.TrimSpace(string(rawPID))); convErr == nil && pid > 0 {
+						if proc, findErr := os.FindProcess(pid); findErr == nil {
+							_ = proc.Kill()
+						}
+					}
+				}
+			})
+
+			rt, err := Open("pi", profile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sessionID, err := piSessionIdentity(RunSpec{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			sessionKeyMu.Lock()
+			sessionKey = filepath.Join(root, sessionID)
+			sessionKeyMu.Unlock()
+
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+
+			run, err := rt.Start(ctx, "run-delayed-ack-abort", RunSpec{
+				Dir:             dir,
+				AssignSessionID: sessionID,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			waitForFirstTextEvent(t, run)
+
+			cancelAt := time.Now()
+			cancel(ErrUserStop)
+
+			_, outcome := piCollect(t, run)
+			cancelLatency := time.Since(cancelAt)
+			budget := piUnreapedTurnAbortBudget()
+			t.Logf("Run %s latency: %v (budget=%v)", tc.name, cancelLatency, budget)
+			if cancelLatency >= budget {
+				t.Fatalf("Run caller blocked past single cancel deadline (%v >= %v)", cancelLatency, budget)
+			}
+			if outcome.Status == statusCompleted {
+				t.Fatalf("unconfirmed delayed-ack cancel must NEVER report completed (outcome=%+v)", outcome)
+			}
+			if outcome.Status != piStatusCancelled {
+				t.Fatalf("status = %q, want %q (outcome=%+v)", outcome.Status, piStatusCancelled, outcome)
+			}
+			if outcome.ExitConfirmed || !outcome.ExitUnconfirmed {
+				t.Fatalf("expected ExitConfirmed=false ExitUnconfirmed=true, got %+v", outcome)
+			}
+			if released.Load() != 0 {
+				t.Fatalf("releaseTemp completed prematurely before background cleanup finished: %d", released.Load())
+			}
+			if _, retiring, ok := residentEntryOf(piResidents, sessionKey); !ok || !retiring {
+				t.Fatalf("expected retiring entry while background cleanup is still pending, got retiring=%v ok=%v", retiring, ok)
+			}
+
+			reapDeadline := time.Now().Add(tc.reapExtra + 3*time.Second)
+			for time.Now().Before(reapDeadline) {
+				if released.Load() == 1 {
+					if _, _, ok := residentEntryOf(piResidents, sessionKey); !ok {
+						break
+					}
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			if !releaseStarted.Load() || released.Load() != 1 {
+				t.Fatalf("releaseTemp call count = %d (started=%v), want 1", released.Load(), releaseStarted.Load())
+			}
+			if !heldWhenReleased.Load() {
+				t.Fatalf("expected retiring entry to remain held until releaseTemp finished")
+			}
+			if gotProc, retiring, ok := residentEntryOf(piResidents, sessionKey); ok {
+				t.Fatalf("expected retiring entry evicted after cleanup finished, got proc=%v retiring=%v", gotProc, retiring)
+			}
+
+			time.Sleep(50 * time.Millisecond)
+			if released.Load() != 1 {
+				t.Fatalf("releaseTemp called %d times after completion, want exactly 1", released.Load())
+			}
+		})
+	}
+}
+
+func TestPiDetachedReaperEPERMRetiringFinalizationSingleWaitEmpty(t *testing.T) {
+	piEnableResidency(t, DefaultResidentCap)
+
+	t.Run("first_wait_empty_true_skips_redundant_second_probe", func(t *testing.T) {
+		cmd := &exec.Cmd{}
+		var (
+			budgetsMu sync.Mutex
+			budgets   []time.Duration
+		)
+		treeStub := func(target *exec.Cmd, budget time.Duration) bool {
+			if target != cmd {
+				return true
+			}
+			budgetsMu.Lock()
+			budgets = append(budgets, budget)
+			budgetsMu.Unlock()
+			return true
+		}
+		prevTree := piTreeCheck.Swap(&treeStub)
+		t.Cleanup(func() { piTreeCheck.Store(prevTree) })
+
+		signalStub := func(_ *exec.Cmd, _ syscall.Signal) error { return syscall.EPERM }
+		prevSig := piAbortSignal.Swap(&signalStub)
+		t.Cleanup(func() { piAbortSignal.Store(prevSig) })
+
+		stdinR, stdinW, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			_ = stdinR.Close()
+			_ = stdinW.Close()
+		}()
+		closed := make(chan struct{})
+		close(closed)
+		stderrDone := make(chan struct{})
+		close(stderrDone)
+		exited := make(chan struct{})
+		var exitOnce sync.Once
+		closeExited := func() { exitOnce.Do(func() { close(exited) }) }
+		t.Cleanup(closeExited)
+
+		sessionKey := filepath.Join(t.TempDir(), "eperm-single-wait-empty-session")
+		contextKey := "pi-eperm-single-wait-empty-ctx-" + piRandomHex(6)
+
+		var (
+			released         atomic.Int32
+			heldWhenReleased atomic.Bool
+			proc             *piProcess
+		)
+		proc = &piProcess{
+			cmd:        cmd,
+			sessionID:  "pi-eperm-single-wait-empty",
+			stdin:      stdinW,
+			closed:     closed,
+			stderrDone: stderrDone,
+			exited:     exited,
+			pending:    map[string]chan piReply{},
+			releaseTemp: func() error {
+				if gotProc, retiring, ok := residentEntryOf(piResidents, sessionKey); ok && retiring && gotProc == proc {
+					heldWhenReleased.Store(true)
+				}
+				released.Add(1)
+				return nil
+			},
+		}
+		proc.res.bind(sessionKey, Profile{ContextKey: contextKey, AgentID: "agent-eperm-single-wait"})
+		t.Cleanup(func() {
+			closeExited()
+			piResidents.forget(proc)
+		})
+
+		// First urgent stop fails with EPERM while exited is still open, so
+		// stopTreeUrgent returns false before calling piTreeGone and starts the
+		// detached reaper blocked on <-p.exited.
+		if confirmed := proc.stopAfterAbort(); confirmed {
+			t.Fatalf("expected stopAfterAbort to return unconfirmed while exited is open under EPERM")
+		}
+		piResidents.hold(proc)
+		if gotProc, retiring, ok := residentEntryOf(piResidents, sessionKey); !ok || !retiring || gotProc != proc {
+			t.Fatalf("expected proc held retiring, got proc=%v retiring=%v ok=%v", gotProc, retiring, ok)
+		}
+
+		// Close exited so the detached reaper invokes WaitEmpty once, sees true,
+		// and proceeds directly to serialized finalization without a second wait.
+		closeExited()
+
+		reapDeadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(reapDeadline) {
+			if proc.res.isConfirmedStopped() && released.Load() == 1 {
+				if _, _, ok := residentEntryOf(piResidents, sessionKey); !ok {
+					break
+				}
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if !proc.res.isConfirmedStopped() {
+			t.Fatalf("expected detached reaper to confirm stop after first WaitEmpty returned true")
+		}
+		if released.Load() != 1 {
+			t.Fatalf("releaseTemp call count = %d, want 1", released.Load())
+		}
+		if !heldWhenReleased.Load() {
+			t.Fatalf("expected retiring entry to remain held until releaseTemp ran")
+		}
+		if gotProc, retiring, ok := residentEntryOf(piResidents, sessionKey); ok {
+			t.Fatalf("expected retiring entry evicted after finalization, got proc=%v retiring=%v", gotProc, retiring)
+		}
+
+		budgetsMu.Lock()
+		gotBudgets := append([]time.Duration(nil), budgets...)
+		budgetsMu.Unlock()
+		if len(gotBudgets) != 1 || gotBudgets[0] != piGroupGrace {
+			t.Fatalf("WaitEmpty calls = %v, want exactly 1 call with budget %v (no redundant second wait)", gotBudgets, piGroupGrace)
+		}
+	})
+
+	t.Run("first_wait_empty_true_serializes_after_inflight_stop_without_second_probe", func(t *testing.T) {
+		cmd := &exec.Cmd{}
+		inFlightEntered := make(chan struct{})
+		releaseInFlight := make(chan struct{})
+		var (
+			budgetsMu sync.Mutex
+			budgets   []time.Duration
+		)
+		treeStub := func(target *exec.Cmd, budget time.Duration) bool {
+			if target != cmd {
+				return true
+			}
+			budgetsMu.Lock()
+			budgets = append(budgets, budget)
+			budgetsMu.Unlock()
+			return true
+		}
+		prevTree := piTreeCheck.Swap(&treeStub)
+		t.Cleanup(func() { piTreeCheck.Store(prevTree) })
+
+		signalStub := func(_ *exec.Cmd, _ syscall.Signal) error { return syscall.EPERM }
+		prevSig := piAbortSignal.Swap(&signalStub)
+		t.Cleanup(func() { piAbortSignal.Store(prevSig) })
+
+		closed := make(chan struct{})
+		close(closed)
+		stderrDone := make(chan struct{})
+		close(stderrDone)
+		exited := make(chan struct{})
+		close(exited)
+
+		sessionKey := filepath.Join(t.TempDir(), "eperm-inflight-single-wait-session")
+		contextKey := "pi-eperm-inflight-single-wait-ctx-" + piRandomHex(6)
+
+		var (
+			released         atomic.Int32
+			heldWhenReleased atomic.Bool
+			proc             *piProcess
+		)
+		proc = &piProcess{
+			cmd:        cmd,
+			sessionID:  "pi-eperm-inflight-single-wait",
+			closed:     closed,
+			stderrDone: stderrDone,
+			exited:     exited,
+			pending:    map[string]chan piReply{},
+			releaseTemp: func() error {
+				if gotProc, retiring, ok := residentEntryOf(piResidents, sessionKey); ok && retiring && gotProc == proc {
+					heldWhenReleased.Store(true)
+				}
+				released.Add(1)
+				return nil
+			},
+		}
+		proc.res.bind(sessionKey, Profile{ContextKey: contextKey, AgentID: "agent-eperm-inflight-wait"})
+		t.Cleanup(func() {
+			select {
+			case <-releaseInFlight:
+			default:
+				close(releaseInFlight)
+			}
+			piResidents.forget(proc)
+		})
+
+		inFlightDone := make(chan bool, 1)
+		go func() {
+			inFlightDone <- proc.res.stop(func() bool {
+				close(inFlightEntered)
+				<-releaseInFlight
+				return false
+			})
+		}()
+		<-inFlightEntered
+
+		// Hold proc retiring, which starts the detached reaper while an in-flight
+		// stop holds r.inFlight.
+		piResidents.hold(proc)
+
+		waitDeadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(waitDeadline) {
+			budgetsMu.Lock()
+			n := len(budgets)
+			budgetsMu.Unlock()
+			if n >= 1 {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+
+		// While the in-flight stop is still blocked, serialized finalization must
+		// NOT run releaseTemp or evict the retiring entry yet.
+		time.Sleep(30 * time.Millisecond)
+		if released.Load() != 0 {
+			t.Fatalf("releaseTemp ran while in-flight stop still held r.inFlight: %d", released.Load())
+		}
+		if _, retiring, ok := residentEntryOf(piResidents, sessionKey); !ok || !retiring {
+			t.Fatalf("expected retiring entry to remain held while in-flight stop runs, got retiring=%v ok=%v", retiring, ok)
+		}
+
+		// Finish the in-flight stop as unconfirmed; finalizeConfirmed must serialize
+		// releaseTemp, confirm stop, and evict the retiring entry with only 1 WaitEmpty.
+		close(releaseInFlight)
+		<-inFlightDone
+
+		reapDeadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(reapDeadline) {
+			if proc.res.isConfirmedStopped() && released.Load() == 1 {
+				if _, _, ok := residentEntryOf(piResidents, sessionKey); !ok {
+					break
+				}
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if !proc.res.isConfirmedStopped() || released.Load() != 1 || !heldWhenReleased.Load() {
+			t.Fatalf("serialized finalization incomplete: confirmed=%v released=%d heldWhenReleased=%v",
+				proc.res.isConfirmedStopped(), released.Load(), heldWhenReleased.Load())
+		}
+		if gotProc, retiring, ok := residentEntryOf(piResidents, sessionKey); ok {
+			t.Fatalf("expected retiring entry evicted after serialized finalization, got proc=%v retiring=%v", gotProc, retiring)
+		}
+
+		budgetsMu.Lock()
+		gotBudgets := append([]time.Duration(nil), budgets...)
+		budgetsMu.Unlock()
+		if len(gotBudgets) != 1 || gotBudgets[0] != piGroupGrace {
+			t.Fatalf("WaitEmpty calls = %v, want exactly 1 call with budget %v (no redundant second wait)", gotBudgets, piGroupGrace)
+		}
+	})
 }
