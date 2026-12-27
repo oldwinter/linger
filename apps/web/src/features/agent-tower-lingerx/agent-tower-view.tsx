@@ -35,7 +35,7 @@ import {
   type Season,
 } from "./environment";
 import { perks, type Perk } from "./fx";
-import { homeId, type Layout, type Slot } from "./plan";
+import { homeId, type Layout, type Slot, type Suite } from "./plan";
 import {
   readOutfits,
   saveOutfits,
@@ -80,6 +80,15 @@ interface Visit {
   guest: string;
   seen?: Set<string>;
 }
+interface TowerPosition {
+  focus: Focus;
+  desk?: Desk;
+  zoom?: boolean;
+  visit?: Visit;
+}
+function roomOf(slot: Slot) {
+  return { floor: slot.floor, room: slot.room };
+}
 function soloist(id?: string) {
   return id === "band_01" || id === "note_01" ? id : "beat_12";
 }
@@ -120,12 +129,10 @@ function Headquarters({
   const [perspective, setPerspective] = useState(false);
   const [zen, setZen] = useState(false);
   const [fallback, setFallback] = useState(false);
-  const [focus, setFocus] = useState<Focus>(overview);
+  const [position, setPosition] = useState<TowerPosition>({ focus: overview });
+  const { focus, desk, visit, zoom = false } = position;
   const [panel, setPanel] = useState<Panel>(null);
-  const [desk, setDesk] = useState<Desk | null>(null);
-  const [zoom, setZoom] = useState(false);
   const [stowed, setStowed] = useState(() => readStowed(tenant));
-  const [visit, setVisit] = useState<Visit | null>(null);
   const {
     building,
     inbox,
@@ -163,7 +170,13 @@ function Headquarters({
       : undefined;
   const physical = actor?.state === "conference" ? undefined : actor?.figure;
   const figure = actor && !stowed.has(actor.id) ? physical : undefined;
-  const suite = building.suites.find((s) => s.id === focus.room);
+  const floors: Suite[][] = [];
+  const rooms = new Map<string, Suite>();
+  for (const room of building.suites) {
+    (floors[room.floor] ??= []).push(room);
+    rooms.set(room.id, room);
+  }
+  const suite = focus.room ? rooms.get(focus.room) : undefined;
   const current =
     visit && !checking
       ? { floor: 1, room: null }
@@ -192,16 +205,14 @@ function Headquarters({
   // identity, not the disappearing projection, until we have a fresh read.
   if (!visible && desk && !visit && !fallback) {
     setPanel(null);
-    setVisit({ stop: "checking", guest: soloist() });
+    setPosition({ ...position, visit: { stop: "checking", guest: soloist() } });
   } else if (!visit && desk && !owner) {
-    setDesk(null);
-    setZoom(false);
+    setPosition({ focus: suite ? focus : overview });
     setPanel(null);
-    if (!suite) setFocus(overview);
   }
   const inboxIds = () => new Set(inbox.decisions.map((d) => d.decision_id));
   if (visit && !checking && !visit.seen && inboxReady) {
-    setVisit({ ...visit, seen: inboxIds() });
+    setPosition({ ...position, visit: { ...visit, seen: inboxIds() } });
   }
   const popover = panel === "theme" || panel === "layout" || panel === "perks";
   const open = (next: Focus) => {
@@ -209,68 +220,64 @@ function Headquarters({
       travel("cafe");
       return;
     }
-    setVisit(null);
-    setZoom(false);
-    setFocus(next);
+    setPosition({ focus: next });
     setPanel(next.floor === 0 ? "energy" : null);
-    setDesk(null);
   };
-  const select = (key: string | null) => {
+  const select = (key: string | null, next = focus) => {
     const slot = key ? building.slots.find((s) => s.key === key) : undefined;
     if (visit && !slot) return;
-    setVisit(null);
-    setZoom(false);
-    setDesk(slot ? deskIdentity(slot) : null);
+    setPosition({ focus: next, desk: slot ? deskIdentity(slot) : undefined });
     setPanel(null);
   };
   function travel(target: Destination, guest?: string) {
     if (approveOpen) return;
     setPanel(null);
     if (target === "desk") {
-      if (actor) {
-        setFocus({ floor: actor.floor, room: actor.room });
-        setZoom(true);
-      }
+      if (actor) setPosition({ focus: roomOf(actor), desk, zoom: true });
       return;
     }
-    if (actor) {
-      setFocus({ floor: actor.floor, room: actor.room });
-      setDesk(deskIdentity(actor));
-    }
-    setZoom(false);
-    setVisit({
-      stop: target,
-      guest: soloist(guest ?? visit?.guest ?? actor?.figure),
-      seen: visit?.seen ?? (inboxReady ? inboxIds() : undefined),
+    setPosition({
+      focus: actor ? roomOf(actor) : focus,
+      desk: actor ? deskIdentity(actor) : desk,
+      visit: {
+        stop: target,
+        guest: soloist(guest ?? visit?.guest ?? actor?.figure),
+        seen: visit?.seen ?? (inboxReady ? inboxIds() : undefined),
+      },
     });
   }
   function leave() {
     if (!visit || visit.stop === "checking") return;
-    if ((!desk && !focus.room) || fallback) {
-      setVisit(null);
-      return;
-    }
-    setVisit({ ...visit, stop: "checking" });
+    setPosition((current) => {
+      if (current.visit !== visit) return current;
+      return {
+        ...current,
+        visit:
+          (!current.desk && !current.focus.room) || fallback
+            ? undefined
+            : { ...visit, stop: "checking" },
+      };
+    });
   }
   const refresh = useEffectEvent(() => refreshDesks());
   useEffect(() => {
-    if (!checking || !visible || fallback) return;
+    if (visit?.stop !== "checking" || !visible || fallback) return;
     let active = true;
     void refresh()
       .catch(() => false)
       .then((ok) => {
         if (!active) return;
-        if (!ok) {
-          setDesk(null);
-          setZoom(false);
-          setFocus(overview);
-        }
-        setVisit(null);
+        // A late response belongs to one return, even if another desk
+        // entered the same checking state before React committed it.
+        setPosition((current) => {
+          if (current.visit !== visit) return current;
+          return ok ? { ...current, visit: undefined } : { focus: overview };
+        });
       });
     return () => {
       active = false;
     };
-  }, [checking, visible, fallback]);
+  }, [visit, visible, fallback]);
   function toggleStowed() {
     if (!actor || !physical) return;
     const next = new Set(stowed);
@@ -360,12 +367,12 @@ function Headquarters({
   ]);
   const escapeAction = useEffectEvent(() => {
     if (panel) setPanel(null);
-    else if (closeDesk) setZoom(false);
+    else if (closeDesk) setPosition({ focus, desk });
     else if (checking) open(overview);
     else if (visit) leave();
     else if (selected) select(null);
     else if (zen) setZen(false);
-    else if (current.floor !== null) setFocus(overview);
+    else if (current.floor !== null) setPosition({ focus: overview });
     else return false;
     return true;
   });
@@ -394,12 +401,11 @@ function Headquarters({
     setPanel(null);
   }
   function hop(slot: Slot) {
-    setFocus({ floor: slot.floor, room: slot.room });
-    select(slot.key);
+    select(slot.key, roomOf(slot));
   }
   const toggle = (next: Panel) => {
     setPanel(panel === next ? null : next);
-    if (!visit) setDesk(null);
+    if (!visit) setPosition({ focus });
   };
   const close = (
     <button
@@ -498,7 +504,7 @@ function Headquarters({
     <DeskButtons
       closeup={closeDesk}
       stowed={physical ? !figure : undefined}
-      zoom={() => (closeDesk ? setZoom(false) : travel("desk"))}
+      zoom={() => (closeDesk ? setPosition({ focus, desk }) : travel("desk"))}
       toggle={toggleStowed}
       visit={() => travel("cafe")}
     />
@@ -690,30 +696,26 @@ function Headquarters({
                   {floor === 1 && <Icon icon={MusicNote03Icon} size={14} />}
                   {floor === building.roof ? "RT" : floor ? floor + "F" : "B1"}
                 </button>
-                {building.suites
-                  .filter((r) => r.floor === floor)
-                  .map((r) => (
-                    <button
-                      type="button"
-                      key={r.id}
-                      aria-label={r.title}
-                      aria-pressed={current.room === r.id}
-                      title={r.title}
-                      className={
-                        choice(current.room === r.id) +
-                        " min-h-10 max-w-28 sm:min-h-9"
-                      }
-                      onClick={() => open({ floor, room: r.id })}
-                    >
-                      <span
-                        className="size-3 shrink-0 rounded-full ring-1 ring-border sm:size-2"
-                        style={{ backgroundColor: statusColor(r.state) }}
-                      />
-                      <span className="hidden truncate sm:block">
-                        {r.title}
-                      </span>
-                    </button>
-                  ))}
+                {floors[floor]?.map((r) => (
+                  <button
+                    type="button"
+                    key={r.id}
+                    aria-label={r.title}
+                    aria-pressed={current.room === r.id}
+                    title={r.title}
+                    className={
+                      choice(current.room === r.id) +
+                      " min-h-10 max-w-28 sm:min-h-9"
+                    }
+                    onClick={() => open({ floor, room: r.id })}
+                  >
+                    <span
+                      className="size-3 shrink-0 rounded-full ring-1 ring-border sm:size-2"
+                      style={{ backgroundColor: statusColor(r.state) }}
+                    />
+                    <span className="hidden truncate sm:block">{r.title}</span>
+                  </button>
+                ))}
               </div>
             );
           })}
@@ -924,9 +926,7 @@ function Headquarters({
                 >
                   {actor.siblings.map((key) => {
                     const sibling = building.slots.find((s) => s.key === key)!;
-                    const room = building.suites.find(
-                      (r) => r.id === sibling.room,
-                    )?.title;
+                    const room = rooms.get(sibling.room)?.title;
                     const label = sibling.label + " · " + room;
                     return (
                       <button

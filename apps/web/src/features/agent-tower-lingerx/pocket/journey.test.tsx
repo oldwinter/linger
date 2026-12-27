@@ -393,3 +393,42 @@ it("does not pull the visitor back after they cancel a slow return", async () =>
     unmount();
   }
 });
+
+it("keeps a second Room's pending return and review when the first refresh fails late", async () => {
+  const { state, refresh, refreshDesks, unmount } = mount();
+  const finish: ((ok: boolean) => void)[] = [];
+  refreshDesks.mockImplementation(
+    () =>
+      new Promise<boolean>((resolve) => {
+        finish.push(resolve);
+      }),
+  );
+  try {
+    click("Visit 1F");
+    click("Back to desk");
+    click("Back to tower");
+    state.pending = true;
+    state.signals = [
+      task,
+      { ...task, room: "design", task: "B", state: "needs_you", decision: "d" },
+    ];
+    refresh();
+    click("Nova'1");
+    expect(button("Nova'1 · design")).toHaveAttribute("aria-pressed", "true");
+    click("See the desk");
+    click("Visit 1F");
+    click("Back to desk");
+    expect(refreshDesks).toHaveBeenCalledTimes(2);
+    await act(async () => finish[0]!(false));
+    expect(button("Back to tower")).toBeVisible();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    await act(async () => finish[1]!(true));
+    expect(scene().focus.room).toBe("design");
+    expect(button("Nova'1 · design")).toHaveAttribute("aria-pressed", "true");
+    expect(screen.queryByRole("dialog")).toBeNull();
+    click("Handle now");
+    expect(screen.getByRole("dialog")).toHaveTextContent("design");
+  } finally {
+    unmount();
+  }
+});
