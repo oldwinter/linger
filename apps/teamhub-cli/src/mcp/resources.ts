@@ -65,6 +65,13 @@ export const STATIC_MCP_RESOURCES: readonly McpResourceDescriptor[] = [
       "Sponsor Personal Goals, host-locked acceptance checkpoints, and execution boundaries.",
     mimeType: "application/json",
   },
+  {
+    uri: "linger://brief/today",
+    name: "Today Brief",
+    description:
+      "Server-aggregated daily brief covering caller-owned confirmations, active work items, recent failed runs, and authorized goals.",
+    mimeType: "application/json",
+  },
 ];
 
 export const MCP_RESOURCE_TEMPLATES: readonly McpResourceTemplateDescriptor[] =
@@ -104,9 +111,46 @@ export type ParsedLingerUri =
   | { readonly kind: "models_status" }
   | { readonly kind: "rooms" }
   | { readonly kind: "pulse_goals" }
+  | { readonly kind: "brief_today" }
   | { readonly kind: "room_recent"; readonly roomId: string }
   | { readonly kind: "doc"; readonly docId: string }
   | { readonly kind: "wiki_memory"; readonly entryId: string };
+
+const MCP_RESOURCE_KIND_TO_COMMAND: Readonly<
+  Record<ParsedLingerUri["kind"], string>
+> = {
+  whoami_capabilities: "whoami",
+  models_status: "models status",
+  rooms: "sidebar show",
+  pulse_goals: "pulse goals",
+  brief_today: "brief today",
+  room_recent: "message read",
+  doc: "docs get",
+  wiki_memory: "wiki memory get",
+};
+
+const MCP_RESOURCE_TEMPLATE_TO_COMMAND: Readonly<Record<string, string>> = {
+  "linger://rooms/{roomId}/recent": "message read",
+  "linger://docs/{docId}": "docs get",
+  "linger://wiki/memory/{entryId}": "wiki memory get",
+};
+
+export function resolveMcpResourceBackingCommand(
+  rawUri: string,
+): string | undefined {
+  if (typeof rawUri !== "string") return undefined;
+  const trimmed = rawUri.trim();
+  if (!trimmed) return undefined;
+  if (Object.hasOwn(MCP_RESOURCE_TEMPLATE_TO_COMMAND, trimmed)) {
+    return MCP_RESOURCE_TEMPLATE_TO_COMMAND[trimmed];
+  }
+  try {
+    const parsed = parseLingerResourceUri(trimmed);
+    return MCP_RESOURCE_KIND_TO_COMMAND[parsed.kind];
+  } catch {
+    return undefined;
+  }
+}
 
 function decodeSegmentOnce(rawSegment: string): string {
   let decoded: string;
@@ -205,6 +249,13 @@ export function parseLingerResourceUri(rawUri: string): ParsedLingerUri {
     segments[1] === "goals"
   ) {
     return { kind: "pulse_goals" };
+  }
+  if (
+    segments.length === 2 &&
+    segments[0] === "brief" &&
+    segments[1] === "today"
+  ) {
+    return { kind: "brief_today" };
   }
   if (
     segments.length === 3 &&
@@ -440,6 +491,9 @@ export async function readMcpResource(
       break;
     case "pulse_goals":
       data = await runReadOnlyCliResource(["pulse", "goals"], uri, runtime);
+      break;
+    case "brief_today":
+      data = await runReadOnlyCliResource(["brief", "today"], uri, runtime);
       break;
     case "room_recent":
       data = await runReadOnlyCliResource(
