@@ -25,6 +25,8 @@ import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { translate } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
+import { uxA11yW2Messages as uxa } from "@/i18n/ux-a11y-w2.messages";
+import { compactAriaTarget } from "@/lib/aria-target";
 
 import { expiredOutcomeMeta } from "./card-expired-outcome";
 import {
@@ -309,6 +311,14 @@ export function ComputerPermissionDecision(
                 />
               ) : step ? (
                 <CardButton
+                  aria-label={
+                    compactAriaTarget(t(copy.label))
+                      ? t(uxa.actionOnTarget, {
+                          action: t(step.label),
+                          target: compactAriaTarget(t(copy.label)),
+                        })
+                      : undefined
+                  }
                   data-voice-risk="never"
                   disabled={busy}
                   onClick={() => {

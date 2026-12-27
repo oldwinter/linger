@@ -10,6 +10,7 @@ import {
   resetLanguageForTest,
   setLanguage,
 } from "@/i18n/language";
+import uxA11yW2Zh from "@/i18n/locales/lingerx/ux-a11y-w2.zh-CN.json";
 import zhCN from "@/i18n/locales/zh-CN.json";
 import { formatDateTime } from "@/lib/date-format";
 import {
@@ -96,8 +97,12 @@ describe("Room settings in the language on screen", () => {
     expect(
       await screen.findByText(words.messageCount.other.replace("{count}", "2")),
     ).toBeVisible();
-    expect(screen.getByRole("button", { name: words.revoke })).toBeVisible();
     const date = formatDateTime(createdAt, undefined, formatLocale("zh-CN"));
+    expect(
+      screen.getByRole("button", {
+        name: uxA11yW2Zh.uxA11yW2.revokeSnapshotTarget.replace("{date}", date),
+      }),
+    ).toBeVisible();
     expect(
       screen.getByRole("button", {
         name: words.openSharedLinkFrom.replace("{date}", date),

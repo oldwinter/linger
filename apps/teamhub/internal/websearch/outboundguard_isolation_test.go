@@ -103,3 +103,189 @@ func TestRunRustXNGEnforcesOutboundGuard(t *testing.T) {
 		t.Fatalf("expected tenant_B request to reach RustXNG (hits=%d)", hits.Load())
 	}
 }
+
+func TestWebSearchHalfOpenProbeReleasedOnCancelAndErrors(t *testing.T) {
+	t.Parallel()
+
+	newHalfOpenGuard := func(target string) (*outboundguard.Service, *time.Time) {
+		now := time.Date(2026, 12, 26, 22, 0, 0, 0, time.UTC)
+		guard := outboundguard.New(func() time.Time { return now })
+		// Three consecutive 429s open the websearch bucket with a 30s cooldown.
+		for range 3 {
+			_ = guard.RecordOutcome("tenant_ws", target, http.StatusTooManyRequests, 30*time.Second)
+		}
+		if peek := guard.Peek("tenant_ws", target); peek.Allowed {
+			t.Fatalf("expected %s open before cooldown", target)
+		}
+		now = now.Add(30 * time.Second)
+		return guard, &now
+	}
+
+	t.Run("runSingleBackend releases half_open probe on context.Canceled", func(t *testing.T) {
+		t.Parallel()
+		const target = outboundguard.WebSearchTargetPrefix + string(Tavily)
+		guard, _ := newHalfOpenGuard(target)
+
+		inFlight := make(chan struct{}, 1)
+		releaseHandler := make(chan struct{})
+		var firstHit atomic.Bool
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if firstHit.CompareAndSwap(false, true) {
+				inFlight <- struct{}{}
+				select {
+				case <-r.Context().Done():
+				case <-releaseHandler:
+				}
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"results": []map[string]any{
+					{"title": "Recovered", "url": "https://example.org/ok", "content": "ok"},
+				},
+			})
+		}))
+		defer srv.Close()
+		defer close(releaseHandler)
+
+		svc := New(nil, nil, Endpoints{Tavily: srv.URL, Client: srv.Client()}, nil)
+		svc.SetOutboundGuard(guard)
+		ring := keyring{Tavily: {key: "tvly-key", state: "verified"}}
+
+		cancelCtx, cancel := context.WithCancel(WithTenantID(context.Background(), "tenant_ws"))
+		go func() {
+			<-inFlight
+			cancel()
+		}()
+		if _, err := svc.runSingleBackend(cancelCtx, ring, Tavily, false, Request{Command: CommandSearch, Query: "canceled", Limit: 5}); err == nil {
+			t.Fatal("expected canceled search error")
+		}
+
+		// Probe MUST be released immediately (NOT wedged for 60s): immediate next call runs and closes circuit.
+		if peek := guard.Peek("tenant_ws", target); !peek.Allowed {
+			t.Fatalf("half_open probe leaked after context.Canceled: %+v", peek)
+		}
+		out, err := svc.runSingleBackend(WithTenantID(context.Background(), "tenant_ws"), ring, Tavily, false, Request{Command: CommandSearch, Query: "retry", Limit: 5})
+		if err != nil || len(out.Results) != 1 {
+			t.Fatalf("expected immediate retry to succeed and close circuit, out=%+v err=%v", out, err)
+		}
+		if states := guard.TargetStates("tenant_ws"); len(states) != 1 || states[0].State != "closed" {
+			t.Fatalf("expected circuit closed after successful recovery probe, got %+v", states)
+		}
+	})
+
+	t.Run("runSingleBackend releases half_open probe on CodeProviderUnavailable", func(t *testing.T) {
+		t.Parallel()
+		const target = outboundguard.WebSearchTargetPrefix + string(Tavily)
+		guard, _ := newHalfOpenGuard(target)
+
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if calls.Add(1) == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"results": []map[string]any{
+					{"title": "Recovered", "url": "https://example.org/ok", "content": "ok"},
+				},
+			})
+		}))
+		defer srv.Close()
+
+		svc := New(nil, nil, Endpoints{Tavily: srv.URL, Client: srv.Client()}, nil)
+		svc.SetOutboundGuard(guard)
+		ring := keyring{Tavily: {key: "tvly-key", state: "verified"}}
+
+		_, err := svc.runSingleBackend(WithTenantID(context.Background(), "tenant_ws"), ring, Tavily, false, Request{Command: CommandSearch, Query: "unavailable"})
+		var failure *Failure
+		if !errors.As(err, &failure) || failure.Code != CodeProviderUnavailable {
+			t.Fatalf("expected CodeProviderUnavailable, got %v", err)
+		}
+		if peek := guard.Peek("tenant_ws", target); !peek.Allowed {
+			t.Fatalf("half_open probe leaked after CodeProviderUnavailable: %+v", peek)
+		}
+		if _, err := svc.runSingleBackend(WithTenantID(context.Background(), "tenant_ws"), ring, Tavily, false, Request{Command: CommandSearch, Query: "retry", Limit: 5}); err != nil {
+			t.Fatalf("expected immediate re-probe after CodeProviderUnavailable to succeed, got %v", err)
+		}
+	})
+
+	t.Run("runSingleBackend releases half_open probe on non-Failure error", func(t *testing.T) {
+		t.Parallel()
+		const target = outboundguard.WebSearchTargetPrefix + string(Tavily)
+		guard, _ := newHalfOpenGuard(target)
+
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"results": []map[string]any{
+					{"title": "Recovered", "url": "https://example.org/ok", "content": "ok"},
+				},
+			})
+		}))
+		defer srv.Close()
+
+		client := &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if calls.Add(1) == 1 {
+					return nil, errors.New("simulated non-failure transport error")
+				}
+				return srv.Client().Transport.RoundTrip(req)
+			}),
+		}
+		svc := New(nil, nil, Endpoints{Tavily: srv.URL, Client: client}, nil)
+		svc.SetOutboundGuard(guard)
+		ring := keyring{Tavily: {key: "tvly-key", state: "verified"}}
+
+		_, err := svc.runSingleBackend(WithTenantID(context.Background(), "tenant_ws"), ring, Tavily, false, Request{Command: CommandSearch, Query: "nonfailure"})
+		if err == nil {
+			t.Fatal("expected error on first transport failure")
+		}
+		if peek := guard.Peek("tenant_ws", target); !peek.Allowed {
+			t.Fatalf("half_open probe leaked after non-Failure error: %+v", peek)
+		}
+		if _, err := svc.runSingleBackend(WithTenantID(context.Background(), "tenant_ws"), ring, Tavily, false, Request{Command: CommandSearch, Query: "retry", Limit: 5}); err != nil {
+			t.Fatalf("expected immediate re-probe after transport error to succeed, got %v", err)
+		}
+	})
+
+	t.Run("RunRustXNG releases half_open probe on context.Canceled", func(t *testing.T) {
+		t.Parallel()
+		const target = outboundguard.WebSearchTargetPrefix + string(RustXNG)
+		guard, _ := newHalfOpenGuard(target)
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			results := make([]map[string]any, 0, 6)
+			for i := range 6 {
+				results = append(results, map[string]any{
+					"title":   fmt.Sprintf("Result %d", i),
+					"url":     fmt.Sprintf("https://recover-%d.org/page", i),
+					"content": "Recovered RustXNG search result snippet.",
+					"engine":  "duckduckgo",
+				})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"results": results})
+		}))
+		defer srv.Close()
+
+		svc := New(nil, nil, Endpoints{RustXNG: srv.URL, Client: srv.Client()}, nil)
+		svc.SetOutboundGuard(guard)
+
+		cancelCtx, cancel := context.WithCancel(WithTenantID(context.Background(), "tenant_ws"))
+		cancel()
+		_, _, _ = svc.RunRustXNG(cancelCtx, Request{Command: CommandSearch, Query: "canceled rustxng", Limit: 6})
+
+		if peek := guard.Peek("tenant_ws", target); !peek.Allowed {
+			t.Fatalf("RunRustXNG half_open probe leaked after cancel: %+v", peek)
+		}
+		out, passed, err := svc.RunRustXNG(WithTenantID(context.Background(), "tenant_ws"), Request{Command: CommandSearch, Query: "retry rustxng", Limit: 6})
+		if err != nil || !passed || len(out.Results) < 5 {
+			t.Fatalf("expected immediate RunRustXNG re-probe to succeed, passed=%v len=%d err=%v", passed, len(out.Results), err)
+		}
+	})
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (fn roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return fn(req)
+}

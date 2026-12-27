@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import {
   mkdir,
   mkdtemp,
@@ -8,6 +9,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { atomicPrivate } from "@linger/local-installation/instance";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -440,4 +442,229 @@ it("uses the active desktop installation and its current service port", async ()
     resolveDesktopReflectionEndpoint(host, "http://127.0.0.1:4100");
   await expect(resolve()).rejects.toThrow("not ready");
   expect((await resolve())?.baseUrl).toBe("http://127.0.0.1:4104");
+});
+
+it("integrates end-to-end with a real cold-started node-services SoulGrowthService HTTP endpoint and stays fail-closed on cross-tenant or unknown agents", async () => {
+  const home = await makeTempDir();
+  const storageDir = path.join(home, "soul-growth");
+  const standaloneDir = path.join(home, "standalone-unused");
+  const instanceDir = path.join(home, "instances", "desktop");
+  await mkdir(instanceDir, { recursive: true, mode: 0o700 });
+
+  const secretSeed = "cold-start-ipc-integration-seed-0123456789abcdef";
+  await atomicPrivate(
+    path.join(instanceDir, "services.env"),
+    `LINGER_SECRET_SEED=${secretSeed}\n`,
+  );
+
+  const testFileDir = path.dirname(fileURLToPath(import.meta.url));
+  const nodeServicesDir = path.resolve(testFileDir, "../../../node-services");
+
+  const harnessScript = `
+import {
+  mountSoulGrowthRoutes,
+  SoulGrowthService,
+  SoulGrowthStore,
+} from "./src/agent/agent-features/soul-growth-lingerx/index.js";
+import { startHttpHost } from "./src/http-host.js";
+import { serviceCredential } from "@linger/service-kit/node";
+
+const storageDir = process.env.TEST_SOUL_DIR;
+const token = serviceCredential("node-services-internal", {
+  LINGER_SECRET_SEED: process.env.TEST_SECRET_SEED,
+});
+const silentLogger = { log: () => undefined };
+
+// Process phase 1: warm service registers anotherme + helper-alpha and writes traits.
+const warm = new SoulGrowthService({
+  storageDir,
+  logger: silentLogger,
+  isAirgapEnabled: () => false,
+});
+warm.registerAgent({
+  tenantId: "tenant-a",
+  agentId: "anotherme",
+  rawAgentId: "am-a",
+  agentType: "anotherme",
+});
+warm.registerAgent({
+  tenantId: "tenant-a",
+  agentId: "helper-alpha",
+  agentType: "general",
+});
+warm.registerAgent({
+  tenantId: "tenant-b",
+  agentId: "anotherme",
+  rawAgentId: "am-b",
+  agentType: "anotherme",
+});
+await warm.updateConfig("tenant-a", { enabled: true, everyDays: 7 });
+const store = new SoulGrowthStore(storageDir);
+await store.applyReflectionTrait("tenant-a", "anotherme", {
+  trait: "Starts replies with direct conclusions",
+  date: "2026-12-24",
+});
+await store.applyReflectionTrait("tenant-a", "helper-alpha", {
+  trait: "Lists affected files before proposing edits",
+  date: "2026-12-24",
+});
+await warm.stop();
+
+// Process phase 2: fresh cold-start service without any registerAgent calls.
+const cold = new SoulGrowthService({
+  storageDir,
+  logger: silentLogger,
+  isAirgapEnabled: () => false,
+});
+const host = await startHttpHost({ host: "127.0.0.1", port: 0 });
+const unmount = mountSoulGrowthRoutes({
+  http: host,
+  service: cold,
+  serviceToken: token,
+  logger: silentLogger,
+});
+host.finishStartup();
+process.stdout.write(JSON.stringify({ port: host.port }) + "\\n");
+
+const shutdown = async () => {
+  unmount();
+  await host.close().catch(() => undefined);
+  await cold.stop().catch(() => undefined);
+  process.exit(0);
+};
+process.once("SIGTERM", () => void shutdown());
+process.once("SIGINT", () => void shutdown());
+`;
+
+  const child = spawn(
+    process.execPath,
+    ["--import", "tsx", "-e", harnessScript],
+    {
+      cwd: nodeServicesDir,
+      env: {
+        ...process.env,
+        TEST_SOUL_DIR: storageDir,
+        TEST_SECRET_SEED: secretSeed,
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    },
+  );
+
+  try {
+    let stderrBuf = "";
+    child.stderr.on("data", (chunk: Buffer) => {
+      stderrBuf += chunk.toString("utf8");
+    });
+
+    const port = await new Promise<number>((resolve, reject) => {
+      let stdoutBuf = "";
+      const timer = setTimeout(() => {
+        reject(new Error(`Cold-start server timed out: ${stderrBuf}`));
+      }, 15_000);
+      child.stdout.on("data", (chunk: Buffer) => {
+        stdoutBuf += chunk.toString("utf8");
+        const newlineIdx = stdoutBuf.indexOf("\n");
+        if (newlineIdx !== -1) {
+          clearTimeout(timer);
+          const line = stdoutBuf.slice(0, newlineIdx);
+          try {
+            const parsed = JSON.parse(line) as { readonly port: number };
+            resolve(parsed.port);
+          } catch (err) {
+            reject(err);
+          }
+        }
+      });
+      child.once("exit", (code) => {
+        clearTimeout(timer);
+        reject(
+          new Error(
+            `Cold-start server exited early (${String(code)}): ${stderrBuf}`,
+          ),
+        );
+      });
+    });
+
+    const localHost = {
+      ownsWindow: async () => true,
+      servesWindow: async () => true,
+      activeHome: async () => home,
+      localPorts: async () => ({
+        web: 4100,
+        teamhub: 4101,
+        postgres: 4102,
+        document: 4103,
+        nodeServices: port,
+      }),
+    };
+
+    const controller = new DesktopSoulGrowthController({
+      storageDir: standaloneDir,
+      resolveNodeServicesEndpoint: () =>
+        resolveDesktopReflectionEndpoint(localHost, "http://127.0.0.1:4100"),
+      isAirgapEnabled: () => false,
+    });
+
+    // Cold-start anotherme and helper-alpha succeed via loopback node-services proxy.
+    const anotherMe = await controller.getStatus({
+      tenantId: "tenant-a",
+      agentId: "anotherme",
+    });
+    expect(anotherMe.config).toEqual({ enabled: true, everyDays: 7 });
+    expect(anotherMe.traits.map((t) => t.text)).toEqual([
+      "Starts replies with direct conclusions",
+    ]);
+
+    const helper = await controller.getStatus({
+      tenantId: "tenant-a",
+      agentId: "helper-alpha",
+    });
+    expect(helper.traits.map((t) => t.text)).toEqual([
+      "Lists affected files before proposing edits",
+    ]);
+
+    const updatedConfig = await controller.updateConfig({
+      tenantId: "tenant-a",
+      everyDays: 14,
+    });
+    expect(updatedConfig).toEqual({ enabled: true, everyDays: 14 });
+
+    const runResult = await controller.runNow({
+      tenantId: "tenant-a",
+      agentId: "helper-alpha",
+    });
+    expect(runResult.outcome).toBe("insufficient_messages");
+    expect(runResult.status.config.everyDays).toBe(14);
+
+    // Cross-tenant and unknown agents MUST fail closed without falling back to standalone files.
+    await expect(
+      controller.getStatus({
+        tenantId: "tenant-b",
+        agentId: "helper-alpha",
+      }),
+    ).rejects.toThrow(/Cross-tenant/i);
+    await expect(
+      controller.getStatus({
+        tenantId: "tenant-a",
+        agentId: "unknown-helper",
+      }),
+    ).rejects.toThrow(/not registered/i);
+    await expect(stat(standaloneDir)).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill("SIGTERM");
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(() => {
+          child.kill("SIGKILL");
+          resolve();
+        }, 3_000);
+        child.once("exit", () => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+    }
+  }
 });

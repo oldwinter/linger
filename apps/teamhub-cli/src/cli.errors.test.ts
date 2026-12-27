@@ -669,4 +669,96 @@ describe("command errors name what to fix", () => {
     expect(textResult.stderr).toContain("Existing message: message_prev_1");
     expect(textResult.stderr).not.toContain("Authorization card:");
   });
+
+  it("reports outbound_circuit_open on connected app writes as retryable dispatched=false instead of outcome_unknown", async () => {
+    const circuitOpenResponse = () =>
+      Response.json(
+        {
+          error: {
+            code: "outbound_circuit_open",
+            message:
+              "Outbound calls to connector:github:write are temporarily paused by the circuit breaker; retry after 45s",
+            request_id: "req_gh_open",
+            issues: [
+              {
+                path: "outbound_guard",
+                code: "outbound_circuit_open",
+                message:
+                  "Outbound calls to connector:github:write are temporarily paused (minute_quota_exceeded); retry after 45s",
+              },
+            ],
+          },
+        },
+        { status: 429, headers: { "Retry-After": "45" } },
+      );
+
+    const jsonResult = await run(
+      [
+        "apps",
+        "execute",
+        "--connectionId",
+        "connection_gh",
+        "--toolSlug",
+        "GITHUB_CREATE_A_PULL_REQUEST",
+        "--toolVersion",
+        "20261009_00",
+        "--arguments",
+        '{"owner":"acme","repo":"app"}',
+        "--operation-id",
+        "op-gh-write-1",
+        "--json",
+      ],
+      circuitOpenResponse,
+    );
+    expect(jsonResult.code).toBe(1);
+    const parsed = JSON.parse(jsonResult.stderr).error;
+    expect(parsed.code).toBe("outbound_circuit_open");
+    expect(parsed.code).not.toBe("outcome_unknown");
+    expect(parsed.details).toMatchObject({
+      http_status: 429,
+      request_id: "req_gh_open",
+      operation_id: "op-gh-write-1",
+      retryable: true,
+      dispatched: false,
+      retry_after_seconds: 45,
+    });
+
+    // Contrast: an opaque HTTP 500 on an external write still stays outcome_unknown (dispatched=true).
+    const unknownResult = await run(
+      [
+        "apps",
+        "execute",
+        "--connectionId",
+        "connection_gh",
+        "--toolSlug",
+        "GITHUB_CREATE_A_PULL_REQUEST",
+        "--toolVersion",
+        "20261009_00",
+        "--arguments",
+        '{"owner":"acme","repo":"app"}',
+        "--operation-id",
+        "op-gh-write-2",
+        "--json",
+      ],
+      () =>
+        Response.json(
+          {
+            error: {
+              code: "internal_error",
+              message: "unexpected server error",
+              request_id: "req_gh_500",
+            },
+          },
+          { status: 500 },
+        ),
+    );
+    expect(unknownResult.code).toBe(1);
+    const unknownError = JSON.parse(unknownResult.stderr).error;
+    expect(unknownError.code).toBe("outcome_unknown");
+    expect(unknownError.details).toMatchObject({
+      operation_id: "op-gh-write-2",
+      retryable: false,
+      dispatched: true,
+    });
+  });
 });

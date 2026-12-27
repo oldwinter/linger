@@ -52,29 +52,7 @@ const SkillRehearsal = lazy(() => import("./rehearsal/skill-rehearsal"));
 
 type ContentViewMode = "preview" | "source";
 
-/**
- * Displays verified `SKILL.md` content (rendered Markdown preview or raw source)
- * and immutable package file index for a Skill Manifest. When `editableAgentId`
- * is provided (and the Skill is not a built-in platform default), users can edit
- * `SKILL.md` inline and publish a new immutable SemVer version.
- */
-export function SkillContentViewer({
-  allowStandalonePublish = false,
-  editDisabledReason,
-  editRequestNonce,
-  editTargetAgentName,
-  editableAgentId,
-  initialEditing = false,
-  initialRehearsing = false,
-  rehearsal,
-  manifestVersion,
-  onCancelEdit,
-  onManifestPublished,
-  onPublished,
-  onRequestEditTarget,
-  skillId,
-  tenantId,
-}: {
+interface SkillContentViewerProps {
   readonly allowStandalonePublish?: boolean;
   readonly editDisabledReason?: string;
   readonly editRequestNonce?: number;
@@ -90,7 +68,44 @@ export function SkillContentViewer({
   readonly onRequestEditTarget?: () => void;
   readonly skillId: string;
   readonly tenantId: string;
-}) {
+}
+
+/**
+ * Displays verified `SKILL.md` content (rendered Markdown preview or raw source)
+ * and immutable package file index for a Skill Manifest. When `editableAgentId`
+ * is provided (and the Skill is not a built-in platform default), users can edit
+ * `SKILL.md` inline and publish a new immutable SemVer version.
+ */
+export function SkillContentViewer(props: SkillContentViewerProps) {
+  return (
+    <ScopedSkillContentViewer
+      key={JSON.stringify([
+        props.tenantId,
+        props.editableAgentId,
+        props.skillId,
+      ])}
+      {...props}
+    />
+  );
+}
+
+function ScopedSkillContentViewer({
+  allowStandalonePublish = false,
+  editDisabledReason,
+  editRequestNonce,
+  editTargetAgentName,
+  editableAgentId,
+  initialEditing = false,
+  initialRehearsing = false,
+  rehearsal,
+  manifestVersion,
+  onCancelEdit,
+  onManifestPublished,
+  onPublished,
+  onRequestEditTarget,
+  skillId,
+  tenantId,
+}: SkillContentViewerProps) {
   const t = useT();
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();

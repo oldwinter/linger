@@ -305,15 +305,19 @@ func (s *Service) AuthorizedRoom(ctx context.Context, accountID, roomID string) 
 // background Tasks currently running for visible Rooms; a running Room is not
 // also reported failed.
 func (s *Service) TenantRoomActivity(ctx context.Context, accountID, tenantID string) (httpapi.TenantRoomActivity, error) {
-	workingIDs, err := s.queries.ListRunningRoomIDsForTenantAccount(ctx, store.ListRunningRoomIDsForTenantAccountParams{TenantID: tenantID, AccountID: accountID})
+	return tenantRoomActivity(ctx, s.queries, accountID, tenantID)
+}
+
+func tenantRoomActivity(ctx context.Context, queries *store.Queries, accountID, tenantID string) (httpapi.TenantRoomActivity, error) {
+	workingIDs, err := queries.ListRunningRoomIDsForTenantAccount(ctx, store.ListRunningRoomIDsForTenantAccountParams{TenantID: tenantID, AccountID: accountID})
 	if err != nil {
 		return httpapi.TenantRoomActivity{}, internal("load Room activity", err)
 	}
-	failedRows, err := s.queries.ListFailedRoomRunsForTenantAccount(ctx, store.ListFailedRoomRunsForTenantAccountParams{TenantID: tenantID, AccountID: accountID})
+	failedRows, err := queries.ListFailedRoomRunsForTenantAccount(ctx, store.ListFailedRoomRunsForTenantAccountParams{TenantID: tenantID, AccountID: accountID})
 	if err != nil {
 		return httpapi.TenantRoomActivity{}, internal("load failed Room activity", err)
 	}
-	taskRows, err := s.queries.ListTenantRunningTasks(ctx, store.ListTenantRunningTasksParams{TenantID: tenantID, AccountID: accountID})
+	taskRows, err := queries.ListTenantRunningTasks(ctx, store.ListTenantRunningTasksParams{TenantID: tenantID, AccountID: accountID})
 	if err != nil {
 		return httpapi.TenantRoomActivity{}, internal("load running Tasks activity", err)
 	}

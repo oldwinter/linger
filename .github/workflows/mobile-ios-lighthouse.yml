@@ -1,0 +1,56 @@
+name: Mobile iOS macOS Lighthouse
+
+# Post-merge and nightly macOS verification lighthouse for native iOS SwiftPM
+# packages and LingerCore.xcframework simulator builds. Kept off pull_request
+# triggers so macOS runner queues never slow down PR merge velocity while
+# Linux PR gates in mobile-ci.yml enforce check-ios.sh and CoreBridge AST parity.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "mobile/ios/**"
+      - "mobile/native/ios/**"
+      - "mobile/corebridge/**"
+      - "mobile/cmd/liblingercore/**"
+      - "mobile/scripts/check-ios.sh"
+      - "mobile/scripts/build-ios-corebridge.sh"
+      - "mobile/scripts/check-corebridge-drift.sh"
+      - ".github/workflows/mobile-ios-lighthouse.yml"
+  schedule:
+    # 00:30 Asia/Shanghai (16:30 UTC) nightly lighthouse run.
+    - cron: "30 16 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mobile-ios-lighthouse-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  GOTOOLCHAIN: auto
+
+jobs:
+  ios-macos-lighthouse:
+    name: iOS SwiftPM & CoreBridge XCFramework Lighthouse (macOS)
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: mobile/go.mod
+          cache: false
+      - name: Verify CoreBridge AST parity and native iOS SwiftPM unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash mobile/scripts/check-corebridge-drift.sh
+          bash mobile/scripts/check-ios.sh
+      - name: Build iOS Simulator LingerCore.xcframework and verify slices
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash mobile/scripts/build-ios-corebridge.sh simulator
+          bash mobile/scripts/check-ios.sh --require-xcframework

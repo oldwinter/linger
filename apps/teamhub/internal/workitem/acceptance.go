@@ -193,7 +193,19 @@ func (s *Service) ChangeAcceptanceForHuman(ctx context.Context, accountID, itemI
 	if err := createReplay(ctx, cmd.tx, cmd.actor.ID, op, key, hash, itemID, http.StatusNoContent, result.Value); err != nil {
 		return result, err
 	}
-	return result, cmd.tx.Commit(ctx)
+	if err := cmd.tx.Commit(ctx); err != nil {
+		return result, err
+	}
+	if input.Action == "accept" {
+		completed := "completed"
+		s.notifyWorkItemSettled(ctx, Item{
+			ID:         itemID,
+			TenantID:   cmd.item.TenantID,
+			State:      "resolved",
+			Resolution: &completed,
+		})
+	}
+	return result, nil
 }
 
 func (review *Acceptance) record(action string, row acceptanceRow) {

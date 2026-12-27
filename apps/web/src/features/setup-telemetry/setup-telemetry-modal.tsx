@@ -10,6 +10,8 @@ import { setupTelemetryMessages as m } from "./setup-telemetry.messages";
 
 export interface SetupTelemetryModalProps {
   readonly closing?: boolean;
+  readonly errorMessage?: string | null;
+  readonly submitting?: boolean;
   readonly onDismiss: () => void;
   readonly onShare: () => void;
 }
@@ -22,6 +24,8 @@ export interface SetupTelemetryModalProps {
  */
 export function SetupTelemetryModal({
   closing = false,
+  errorMessage = null,
+  submitting = false,
   onDismiss,
   onShare,
 }: SetupTelemetryModalProps) {
@@ -62,7 +66,7 @@ export function SetupTelemetryModal({
           ? "linger-telemetry-dialog is-closing"
           : "linger-telemetry-dialog"
       }
-      closeOnBackdrop
+      closeOnBackdrop={!submitting}
       onClose={onDismiss}
     >
       <div
@@ -77,6 +81,7 @@ export function SetupTelemetryModal({
           aria-label={t(commonMessages.close)}
           className="linger-telemetry-close"
           data-voice-close=""
+          disabled={submitting}
           onClick={onDismiss}
           type="button"
         >
@@ -112,20 +117,34 @@ export function SetupTelemetryModal({
               />
             </span>
           </p>
+
+          {errorMessage ? (
+            <p
+              className="linger-telemetry-error"
+              data-testid="setup-telemetry-error"
+              role="alert"
+            >
+              <span aria-hidden="true" className="linger-telemetry-error-dot" />
+              <span>{errorMessage}</span>
+            </p>
+          ) : null}
         </div>
 
         <div className="linger-telemetry-footer">
           <button
             className="linger-telemetry-btn linger-telemetry-btn-secondary"
             data-voice-close=""
+            disabled={submitting}
             onClick={onDismiss}
             type="button"
           >
             {t(m.dismiss)}
           </button>
           <button
+            aria-busy={submitting || undefined}
             className="linger-telemetry-btn linger-telemetry-btn-primary"
             data-voice-risk="confirm"
+            disabled={submitting}
             onClick={onShare}
             type="button"
           >

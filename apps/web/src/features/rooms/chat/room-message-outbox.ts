@@ -1,6 +1,7 @@
 import type { Audience } from "../privacy-hold-lingerx/membership";
 import type {
   TeamHubMessageDeliveryMode,
+  TeamHubRuntimeDirectives,
   TeamHubVoiceLiveTurnMarker,
 } from "@/features/teamhub/teamhub-types";
 import type { TeamHubCompositionAttachmentInput } from "@/features/teamhub/teamhub-runtime";
@@ -37,6 +38,7 @@ export type PersistedRoomMessageIntent = PendingRoomMessage & {
   /** After a successful POST, only local cleanup is allowed. */
   confirmedMessageId?: string;
   deliveryMode?: TeamHubMessageDeliveryMode;
+  runtimeDirectives?: TeamHubRuntimeDirectives;
   voiceLiveTurn?: TeamHubVoiceLiveTurnMarker;
   attachmentInputs: TeamHubCompositionAttachmentInput[];
   contextDocumentVersionIds: string[];
@@ -91,6 +93,8 @@ export interface RoomMessageOutbox {
     scope: RoomMessageOutboxScope,
     clientId: string,
     expected?: Guard,
+    /** Synchronously accept a draft while the deletion can still be rolled back. */
+    takeDraft?: () => boolean,
   ): Promise<void>;
   renew?(intent: PersistedRoomMessageIntent, until: number): Promise<void>;
   onRemoval?(listener: () => void): () => void;
@@ -155,9 +159,10 @@ export function createMemoryRoomMessageOutbox(): RoomMessageOutbox {
         cloneIntent(intent),
       );
     },
-    async remove(scope, clientId, expected) {
-      if (expected)
+    async remove(scope, clientId, expected, takeDraft) {
+      if (expected || takeDraft)
         checkIntent(intents.get(intentKey(scope, clientId)), expected);
+      if (takeDraft && !takeDraft()) throw new StaleRoomMessageIntent();
       intents.delete(intentKey(scope, clientId));
     },
   };
@@ -254,10 +259,26 @@ export function createBrowserRoomMessageOutbox(): RoomMessageOutbox {
       }
       if (intent.status !== "sending") changes?.postMessage(null);
     },
-    async remove(scope, clientId, expected) {
+    async remove(scope, clientId, expected, takeDraft) {
       const key = intentKey(scope, clientId);
-      const remove = (store: IDBObjectStore) => store.delete(key);
-      if (expected) await changeExisting(transaction, key, expected, remove);
+      const remove = (store: IDBObjectStore) => {
+        const request = store.delete(key);
+        if (takeDraft) {
+          request.onsuccess = () => {
+            // A failed delete must never append text. A missing editor must
+            // roll back this delete without recreating a stale row later.
+            try {
+              if (takeDraft()) return;
+            } catch {
+              // The editor failed to accept the draft.
+            }
+            store.transaction.abort();
+          };
+        }
+        return request;
+      };
+      if (expected || takeDraft)
+        await changeExisting(transaction, key, expected, remove);
       else await runRequest(transaction("readwrite"), remove);
       changes?.postMessage(null);
     },

@@ -519,6 +519,8 @@ const optArr = (v: unknown, ok: (x: unknown) => boolean): boolean =>
   v == null || (Array.isArray(v) && v.every(ok));
 const isRejectHttp = (s: number): boolean =>
   s === 501 || (s >= 400 && s < 500 && s !== 429);
+const isTransientHttp = (s: number): boolean =>
+  s === 429 || (s >= 500 && s !== 501);
 
 const callSafely = <T>(fn: () => T | Promise<T>): Promise<T> => {
   try {
@@ -1681,22 +1683,41 @@ export class PocketHandoffModule implements Module {
   }
 
   async #readHerdrActivity(): Promise<HerdrCoreActivitySummary> {
-    if (this.#options.readHerdrActivity) {
-      try {
-        return await this.#options.readHerdrActivity();
-      } catch {
-        return { available: false, workingCount: 0, blockedCount: 0 };
-      }
-    }
-    if (!this.#ctx) {
-      return { available: false, workingCount: 0, blockedCount: 0 };
-    }
-    try {
-      const herdr = this.#ctx.get<HerdrCoreBridgeModule>("HerdrCoreBridge");
-      return await herdr.getActivitySummary();
-    } catch {
-      return { available: false, workingCount: 0, blockedCount: 0 };
-    }
+    if (this.#options.readHerdrActivity)
+      return this.#options.readHerdrActivity();
+    const herdr = this.#ctx?.get<HerdrCoreBridgeModule>("HerdrCoreBridge");
+    return herdr
+      ? herdr.getActivitySummary()
+      : { available: false, workingCount: 0, blockedCount: 0 };
+  }
+
+  async #sampleHerdr(
+    timeoutMs: number,
+    signal: AbortSignal,
+    lockOnly = false,
+  ): Promise<boolean> {
+    const seq = ++this.#herdrSampleSeq;
+    const result = await raceWithTimeout(this.#readHerdrActivity(), timeoutMs, [
+      signal,
+    ]);
+    if (
+      signal.aborted ||
+      seq !== this.#herdrSampleSeq ||
+      (lockOnly && !this.#screenLocked)
+    )
+      return false;
+    const herdr: HerdrCoreActivitySummary =
+      !result.aborted && result.ok
+        ? result.value
+        : { available: false, workingCount: 0, blockedCount: 0 };
+    this.#herdrAvailable = Boolean(herdr.available);
+    this.#herdrWorkingCount = Math.max(0, herdr.workingCount);
+    this.#herdrBlockedCount = Math.max(0, herdr.blockedCount);
+    this.#herdrPrimaryLabel = herdr.primaryLabel;
+    this.#herdrTerminals = herdr.terminals ?? [];
+    if (this.#herdrAvailable) this.#lastHerdrSyncAt = this.#now();
+    this.#updateBurstProgress();
+    return true;
   }
 
   #inBackoff(): boolean {
@@ -1835,24 +1856,10 @@ export class PocketHandoffModule implements Module {
       refreshSeq === this.#roomActivityRefreshSeq &&
       syncEpoch === this.#remoteSyncEpoch;
 
-    this.#herdrSampleSeq += 1;
-    const herdrSeq = this.#herdrSampleSeq;
-    const herdr = await this.#readHerdrActivity();
-    const isCurrentHerdr =
-      !this.#stopped &&
-      !refreshAbort.signal.aborted &&
-      herdrSeq === this.#herdrSampleSeq;
-    if (isCurrentHerdr) {
-      this.#herdrAvailable = Boolean(herdr.available);
-      this.#herdrWorkingCount = Math.max(0, herdr.workingCount);
-      this.#herdrBlockedCount = Math.max(0, herdr.blockedCount);
-      this.#herdrPrimaryLabel = herdr.primaryLabel;
-      this.#herdrTerminals = herdr.terminals ?? [];
-      if (this.#herdrAvailable) {
-        this.#lastHerdrSyncAt = this.#now();
-      }
-      this.#updateBurstProgress();
-    }
+    const isCurrentHerdr = await this.#sampleHerdr(
+      timeoutMs,
+      refreshAbort.signal,
+    );
 
     if (!isCurrentLocalRefresh()) {
       return;
@@ -1943,8 +1950,7 @@ export class PocketHandoffModule implements Module {
           ? { error_kind: r, timed_out: false }
           : r.kind === "error"
             ? { error_kind: r.errorKind, timed_out: r.timedOut }
-            : r.kind === "http_error" &&
-                (r.status === 429 || (r.status >= 500 && r.status !== 501))
+            : r.kind === "http_error" && isTransientHttp(r.status)
               ? { error_kind: "http_error", timed_out: false, status: r.status }
               : undefined;
       if (!f) return;
@@ -2028,29 +2034,17 @@ export class PocketHandoffModule implements Module {
         } else if (!this.#isPowerAwakeVerificationEnabled(isLocalServer)) {
           syncVerified(true);
         } else if (verifyEpoch === this.#powerAwakeVerifyEpoch) {
-          const fetchRoomJson = (
-            pathname: string,
-            batchSignal: AbortSignal,
-          ): Promise<Response> => {
-            const perRequestTimeout = AbortSignal.timeout(timeoutMs);
-            const signal =
-              typeof AbortSignal.any === "function"
-                ? AbortSignal.any([
-                    perRequestTimeout,
-                    batchSignal,
-                    refreshAbort.signal,
-                  ])
-                : batchSignal;
-            return this.#fetch(new URL(pathname, serverUrl), {
-              method: "GET",
-              headers,
-              redirect: "error",
-              signal,
-            });
-          };
           const outcome = await this.#verifyExecutingBackgroundTasks(
             parsed.runningTasks,
-            fetchRoomJson,
+            (pathname, batchSignal) =>
+              fetchJsonEndpoint(
+                this.#fetch,
+                serverUrl,
+                pathname,
+                headers,
+                timeoutMs,
+                [refreshAbort.signal, batchSignal],
+              ),
             syncEpoch,
             verifyEpoch,
             refreshSeq,
@@ -2106,7 +2100,7 @@ export class PocketHandoffModule implements Module {
     fetchRoomJson: (
       pathname: string,
       batchSignal: AbortSignal,
-    ) => Promise<Response>,
+    ) => Promise<EndpointResult>,
     syncEpoch: number,
     verifyEpoch: number,
     refreshSeq: number,
@@ -2216,94 +2210,29 @@ export class PocketHandoffModule implements Module {
           if (idx >= entries.length) return;
           const [roomId, candidates] = entries[idx]!;
 
-          const fetchResult = await raceWithAbort(
-            callSafely(() =>
-              fetchRoomJson(
-                `/v0/rooms/${encodeURIComponent(roomId)}/background-tasks`,
-                batchAbort.signal,
-              ),
-            ),
+          // Keep the worker slot until the response body settles or times out.
+          const result = await fetchRoomJson(
+            `/v0/rooms/${encodeURIComponent(roomId)}/background-tasks`,
             batchAbort.signal,
-            (lateRes) => {
-              void cancelResponseBody(lateRes);
-            },
           );
-          if (fetchResult.aborted) return;
-          if (!isCurrentBatch()) {
-            if (fetchResult.ok) {
-              await cancelResponseBody(fetchResult.value);
+          if (result.kind === "aborted" || !isCurrentBatch()) return;
+          if (result.kind === "http_error") {
+            if (result.status === 401 || result.status === 403) {
+              handleAuthLoss();
+              return;
             }
-            return;
+            if (isTransientHttp(result.status))
+              recordTransientRetention(roomId, candidates);
+            continue;
           }
-          if (!fetchResult.ok) {
-            // Network error or per-request timeout: retain unexpired prior
-            // verified entry for this room without renewing expiresAtMs.
+          if (result.kind === "error") {
+            // Network, timeout and truncated JSON never renew an existing lease.
             recordTransientRetention(roomId, candidates);
             continue;
           }
 
-          const res = fetchResult.value;
-          if (res.status === 401 || res.status === 403) {
-            await cancelResponseBody(res);
-            if (!isCurrentBatch()) return;
-            handleAuthLoss();
-            return;
-          }
-
-          // Check 404 / 501 / non-429 4xx BEFORE >= 500 so 501 clears
-          // immediately on batch commit instead of being retained as 5xx.
-          if (
-            res.status === 404 ||
-            res.status === 501 ||
-            (res.status >= 400 && res.status < 500 && res.status !== 429)
-          ) {
-            await cancelResponseBody(res);
-            if (!isCurrentBatch()) return;
-            continue;
-          }
-
-          if (res.status === 429 || res.status >= 500) {
-            await cancelResponseBody(res);
-            if (!isCurrentBatch()) return;
-            recordTransientRetention(roomId, candidates);
-            continue;
-          }
-
-          if (!res.ok) {
-            await cancelResponseBody(res);
-            if (!isCurrentBatch()) return;
-            continue;
-          }
-
-          // Read and parse the full response body BEFORE releasing this worker
-          // slot so concurrency stays strictly bounded and fast rooms publish
-          // immediately without waiting for slow siblings.
-          const jsonResult = await raceWithAbort(
-            callSafely(() => res.json()) as Promise<{
-              readonly items?: ReadonlyArray<{
-                readonly id?: unknown;
-                readonly status?: unknown;
-              }>;
-            }>,
-            batchAbort.signal,
-          );
-          if (jsonResult.aborted) {
-            await cancelResponseBody(res);
-            return;
-          }
-          if (!isCurrentBatch()) {
-            await cancelResponseBody(res);
-            return;
-          }
-          if (!jsonResult.ok) {
-            // Truncated/aborted JSON stream: treat as transient without renewing.
-            await cancelResponseBody(res);
-            recordTransientRetention(roomId, candidates);
-            continue;
-          }
-
-          const body = jsonResult.value;
-          if (!Array.isArray(body?.items)) {
+          const body = result.body;
+          if (!isObj(body) || !Array.isArray(body.items)) {
             // Malformed payload: omit from finalRooms (fail closed on commit).
             continue;
           }
@@ -2707,31 +2636,13 @@ export class PocketHandoffModule implements Module {
           this.#lifecycleAbort?.signal,
         ]);
       } else {
-        this.#herdrSampleSeq += 1;
-        const herdrSeq = this.#herdrSampleSeq;
-        const r = await raceWithAbort(
-          this.#readHerdrActivity(),
+        // A slow local RPC must not hold a fresh inbox past the lock deadline.
+        const sampled = await this.#sampleHerdr(
+          this.#lockRefreshTimeoutMs,
           this.#lifecycleAbort!.signal,
+          true,
         );
-        if (
-          r.aborted ||
-          !r.ok ||
-          this.#stopped ||
-          !this.#screenLocked ||
-          herdrSeq !== this.#herdrSampleSeq
-        ) {
-          return;
-        }
-        const herdr = r.value;
-        this.#herdrAvailable = Boolean(herdr.available);
-        this.#herdrWorkingCount = Math.max(0, herdr.workingCount);
-        this.#herdrBlockedCount = Math.max(0, herdr.blockedCount);
-        this.#herdrPrimaryLabel = herdr.primaryLabel;
-        this.#herdrTerminals = herdr.terminals ?? [];
-        if (this.#herdrAvailable) {
-          this.#lastHerdrSyncAt = this.#now();
-        }
-        this.#updateBurstProgress();
+        if (!sampled) return;
         this.#emitUpdated();
       }
 

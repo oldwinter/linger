@@ -139,15 +139,22 @@ func main() {
 }
 
 type daemonArgs struct {
-	configPath    string
-	desktopSocket string
-	gatewayOnly   bool
+	configPath        string
+	desktopSocket     string
+	gatewayOnly       bool
+	standaloneGateway bool
 }
 
 func parseDaemonArgs(args []string) (daemonArgs, error) {
 	var parsed daemonArgs
 	for rest := args; len(rest) > 0; {
 		if rest[0] == "--gateway-only" {
+			parsed.gatewayOnly = true
+			rest = rest[1:]
+			continue
+		}
+		if rest[0] == "--standalone-gateway" {
+			parsed.standaloneGateway = true
 			parsed.gatewayOnly = true
 			rest = rest[1:]
 			continue
@@ -214,6 +221,7 @@ func run(args []string) (resultErr error) {
 	if err != nil {
 		return err
 	}
+	defer startDaemonGCTune()()
 	environment := initDaemonAirgap(computerconfig.ProcessEnvironment())
 	executable, err := os.Executable()
 	if err != nil {
@@ -227,6 +235,8 @@ func run(args []string) (resultErr error) {
 	if err != nil {
 		return err
 	}
+	standaloneGateway := computer.StandaloneGatewayOnly || parsed.standaloneGateway
+	gatewayOnlyBoot := parsed.gatewayOnly || standaloneGateway
 	absoluteConfig, err := filepath.Abs(parsed.configPath)
 	if err != nil {
 		return err
@@ -469,14 +479,25 @@ func run(args []string) (resultErr error) {
 	if len(backfillRuntimes) > 0 {
 		initialOptions.Runtimes = initialRuntimes
 	}
-	// The monitor refreshes from what Discover found, not from the shaped
-	// result, so it gets the unshaped one.
-	rawDiscovered, err := terminalCache.Discover(context.Background(), initialOptions)
-	if err != nil {
-		return err
+	var rawDiscovered provider.DiscoveryResult
+	if standaloneGateway {
+		// Standalone zero-DB gateway mode skips external agent CLI runtime
+		// discovery probes at startup for instant cold boot.
+		rawDiscovered = provider.DiscoveryResult{
+			Installations: make(map[string]provider.RuntimeDiagnostic),
+		}
+	} else {
+		// The monitor refreshes from what Discover found, not from the shaped
+		// result, so it gets the unshaped one.
+		rawDiscovered, err = terminalCache.Discover(context.Background(), initialOptions)
+		if err != nil {
+			return err
+		}
 	}
 	discovered := shapeDiscovered(rawDiscovered)
-	discovered.Diagnostics = provider.EnrichRuntimeDiagnostics(context.Background(), discovered.Diagnostics, provider.HealthTriggerStartup)
+	if !standaloneGateway {
+		discovered.Diagnostics = provider.EnrichRuntimeDiagnostics(context.Background(), discovered.Diagnostics, provider.HealthTriggerStartup)
+	}
 	logRuntimeDiagnostics(discovered.Diagnostics)
 	diagnostics, err := provider.DiagnosticsJSON(provider.GatewayDiagnostics(discovered.Diagnostics))
 	if err != nil {
@@ -597,7 +618,7 @@ func run(args []string) (resultErr error) {
 		}
 		return b.Close()
 	}
-	if !parsed.gatewayOnly {
+	if !gatewayOnlyBoot {
 		if err := ensureWebAccessBridge(); err != nil {
 			return err
 		}
@@ -994,12 +1015,17 @@ func run(args []string) (resultErr error) {
 	}
 	desktopBridgeSocket := normalizeDesktopBridgeSocketArg(parsed.desktopSocket)
 	initialDaemonMode := daemon.DaemonModeFull
-	if parsed.gatewayOnly {
+	if gatewayOnlyBoot {
 		initialDaemonMode = daemon.DaemonModeGatewayOnly
+	}
+	var controlPlane transport.ControlPlane
+	if !standaloneGateway && strings.TrimSpace(computer.GatewayURL) != "" {
+		controlPlane = transport.GatewayControlPlane{URL: computer.GatewayURL, BearerToken: computer.GatewayToken}
 	}
 	var modeChangeHook atomic.Pointer[func(string)]
 	localDaemon, err = daemon.New(daemon.Options{
-		InitialMode: initialDaemonMode,
+		InitialMode:           initialDaemonMode,
+		StandaloneGatewayOnly: standaloneGateway,
 		OnModeChange: func(mode string) {
 			if fn := modeChangeHook.Load(); fn != nil {
 				(*fn)(mode)
@@ -1031,7 +1057,7 @@ func run(args []string) (resultErr error) {
 		ModelInvokeUnready: func(runtimeType string) bool {
 			return runtimeType == "pi" && piCatalog.LibraryOnly()
 		},
-		ControlPlane:  transport.GatewayControlPlane{URL: computer.GatewayURL, BearerToken: computer.GatewayToken},
+		ControlPlane:  controlPlane,
 		IdentityStore: transport.IdentityFileStore{Path: filepath.Join(computer.StateDirectory, "daemon-identity.json")},
 		Executor: provider.Executor{
 			TempBase: operationTempBase, RuntimeHomeRoot: filepath.Join(computer.StateDirectory, "runtime-homes"),
@@ -1114,6 +1140,7 @@ func run(args []string) (resultErr error) {
 	if err != nil {
 		return err
 	}
+	defer registerDaemonIdleMemorySweeper(localDaemon)()
 	localDaemon.ReconcileAntigravityDiscoveryBeforeCatalog(discovered.Diagnostics)
 	wireDaemonTelemetryIncidentSinks(telemetryCollector, localDaemon)
 	if localMediaSvc := localDaemon.LocalMedia(); localMediaSvc != nil {
@@ -1150,9 +1177,10 @@ func run(args []string) (resultErr error) {
 	defer kitUpdater.Close()
 	localDaemon.SetLocalModelsKitUpdater(kitUpdater)
 	// The Desktop app ships and updates its Daemon; an upgrade request only
-	// shows as the upgrade-required Gateway state.
+	// shows as the upgrade-required Gateway state. Standalone gateway mode has
+	// no TeamHub control plane to drive self-updates.
 	var updates *selfupdate.Manager
-	if computer.Desktop == nil {
+	if computer.Desktop == nil && !standaloneGateway {
 		var stager selfupdate.Stager = selfupdate.ScriptStager{}
 		if runtime.GOOS == "windows" {
 			stager = selfupdate.WindowsStager{}
@@ -1189,6 +1217,7 @@ func run(args []string) (resultErr error) {
 		localModelsDir,
 		localSpeech,
 		localTts,
+		localDaemon.LocalMedia(),
 	)
 	if unifiedGateway != nil {
 		defer func() {
@@ -1204,6 +1233,7 @@ func run(args []string) (resultErr error) {
 		monitorErrMu         sync.Mutex
 		lastMonitorErr       error
 	)
+	herdrAwake := newHerdrCoreAwakeTracker()
 	startFullSubsystemsLocked := func() {
 		if fullSubsystemsCancel != nil || ctx.Err() != nil {
 			return
@@ -1223,6 +1253,7 @@ func run(args []string) (resultErr error) {
 		fullSubsystemsWG.Add(1)
 		go func() {
 			defer fullSubsystemsWG.Done()
+			defer herdrAwake.Reset()
 			phoneAlertGate := proactive.NewPhoneAlertGate(proactive.PhoneAlertGateOptions{
 				IsMuted: localDaemon.IsHerdrCoreMuted,
 			})
@@ -1245,9 +1276,19 @@ func run(args []string) (resultErr error) {
 				herdrcore.WatchOptions{
 					EmitTerminalChanges: true,
 					ResolveClient:       resolveWatchClient,
-					OnSubscribeError:    localDaemon.InvalidateHerdrCoreWatchClient,
-					OnSnapshot:          phoneAlertGate.ResetSnapshot,
-					OnRemoved:           phoneAlertGate.Remove,
+					OnSubscribeError: func(failed *herdrcore.Client, err error) {
+						localDaemon.InvalidateHerdrCoreWatchClient(failed, err)
+						herdrAwake.MarkOffline()
+					},
+					OnSnapshot: func(terminals []herdrcore.Terminal) {
+						phoneAlertGate.ResetSnapshot(terminals)
+						herdrAwake.ResetSnapshot(terminals)
+					},
+					OnRemoved: func(address string) {
+						phoneAlertGate.Remove(address)
+						herdrAwake.Remove(address)
+					},
+					OnTerminalUpdated: herdrAwake.Upsert,
 				},
 				func(emitCtx context.Context, event herdrcore.Event) error {
 					allowed, reason := phoneAlertGate.Allow(event)
@@ -1325,6 +1366,7 @@ func run(args []string) (resultErr error) {
 			subCancel()
 		}
 		fullSubsystemsWG.Wait()
+		herdrAwake.Reset()
 		if err := stopWebAccessBridge(); err != nil {
 			slog.Warn("web_access.suspend_failed", "error", err)
 		}
@@ -1382,6 +1424,8 @@ func run(args []string) (resultErr error) {
 	}
 	defer closeControlServer()
 	storageManager.StartHistoryReclaimAutoHygiene(ctx)
+	storageManager.StartDropWatcher(ctx)
+	defer storageManager.StopDropWatcher()
 	if toolManager != nil {
 		unregisterNativeHost, regErr := toolManager.RegisterBrowserNativeHost()
 		if regErr != nil {
@@ -1395,13 +1439,23 @@ func run(args []string) (resultErr error) {
 		return snap.Draining, snap.ActiveOperations, snap.ActiveModelInvokes
 	}, controller.InterruptForUpdate)
 	wireDesktopAirgapHandlers(desktopBridgeServer, desktop, controller)
-	desktopStatusSrc := newDaemonDesktopStatusSource(localDaemon, unifiedGateway, localModels, localSpeech, localTts)
+	desktopStatusSrc := newDaemonDesktopStatusSource(localDaemon, unifiedGateway, localModels, localSpeech, localTts, herdrAwake)
 	if desktopBridgeServer != nil {
+		desktopBridgeServer.onPrepareShutdown = func(stopManagedServices bool) {
+			if stopManagedServices {
+				controller.stopManagedServices.Store(true)
+			}
+		}
 		if err := desktopBridgeServer.Start(ctx, desktopStatusSrc, controller.ShutdownWithReason); err != nil {
 			return err
 		}
 		defer func() { resultErr = errors.Join(resultErr, desktopBridgeServer.Close()) }()
 	} else if desktop != nil {
+		desktop.onPrepareShutdown = func(stopManagedServices bool) {
+			if stopManagedServices {
+				controller.stopManagedServices.Store(true)
+			}
+		}
 		go desktop.readWithShutdown(os.Stdin, controller.ShutdownWithReason)
 		go reportDesktopStatus(ctx, desktop.encode, desktopStatusSrc, desktopStatusInterval)
 	}
@@ -1414,6 +1468,13 @@ func run(args []string) (resultErr error) {
 	daemonErr := localDaemon.Run(ctx)
 	localDaemon.Drain()
 	localDaemon.WaitForOperations()
+	if controller.stopManagedServices.Load() && controller.services != nil {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		if err := controller.services.StopAll(stopCtx); err != nil {
+			slog.Warn("managed_services.shutdown_stop_failed", "error", err)
+		}
+		stopCancel()
+	}
 	if controller.stopLocalModels.Load() {
 		stopCtx, stopCancel := context.WithTimeout(context.Background(), localmodels.DefaultStopAllTimeout)
 		stopOpts := localmodels.StopOptions{
@@ -1497,6 +1558,7 @@ type controlController struct {
 	localModelsStateDir string
 	kitUpdater          *localmodels.KitUpdater
 	stopLocalModels     atomic.Bool
+	stopManagedServices atomic.Bool
 }
 
 func (c *controlController) Status(ctx context.Context) (map[string]any, error) {
@@ -1512,11 +1574,12 @@ func (c *controlController) Status(ctx context.Context) (map[string]any, error) 
 	}
 	result := map[string]any{
 		"pid": os.Getpid(), "computer_id": c.computerID, "state": "running", "daemon_version": transport.ReleaseVersion,
-		"daemon_mode":    c.daemon.DaemonMode(),
-		"gateway_state":  c.daemon.GatewayState(),
-		"reconciled":     c.daemon.Reconciled(),
-		"draining":       c.daemon.IsDraining(),
-		"active_runners": activeRunners, "active_operations": c.daemon.ActiveOperationCount(),
+		"daemon_mode":             c.daemon.DaemonMode(),
+		"standalone_gateway_only": c.daemon.StandaloneGatewayOnly(),
+		"gateway_state":           c.daemon.GatewayState(),
+		"reconciled":              c.daemon.Reconciled(),
+		"draining":                c.daemon.IsDraining(),
+		"active_runners":          activeRunners, "active_operations": c.daemon.ActiveOperationCount(),
 		"active_model_invokes": c.daemon.ActiveModelInvokeCount(),
 	}
 	if health := c.healthSnapshot(); len(health) > 0 {
@@ -1670,6 +1733,9 @@ func (c *controlController) ShutdownWithReason(reason string) {
 func (c *controlController) ShutdownWithOptions(opts lingercontrol.ShutdownOptions) {
 	if opts.StopLocalModels {
 		c.stopLocalModels.Store(true)
+	}
+	if opts.StopManagedServices {
+		c.stopManagedServices.Store(true)
 	}
 	c.Shutdown()
 }

@@ -1,5 +1,6 @@
 import type { RefObject } from "react";
 import type { MessageComposerHandle } from "../chat/message-composer";
+import { canRestoreFailedDraft } from "../chat/pending-message-failure";
 import type { useRoomMessageDelivery } from "../chat/use-room-message-delivery";
 import { PrivacyBanner } from "./privacy-banner";
 import type { usePrivacyHold } from "./use-privacy-hold";
@@ -25,20 +26,23 @@ export function OutboxReview({
   );
   if (!pending) return null;
   const busy = pending.status === "sending";
+  // This editor can restore text, mentions and files, but no reply target.
+  const canEdit =
+    canRestoreFailedDraft(pending) && !pending.contextMessages?.length;
   return (
     <PrivacyBanner
       name={privacy.name}
       preview={pending.body}
       disabled={busy || privacy.waiting}
-      editDisabled={privacy.waiting || pending.status !== "failed"}
+      editDisabled={privacy.waiting || !canEdit}
       onContinue={() => {
         if (privacy.ready()) delivery.retryReviewed(pending, audience);
       }}
       onEdit={() => {
-        if (privacy.ready())
+        if (canEdit && privacy.ready() && composer.current)
           void delivery.cancelMessage(pending.clientId, () => {
-            if (!privacy.ready()) return;
-            composer.current?.restoreDraft({
+            if (!privacy.ready() || !composer.current) return false;
+            composer.current.restoreDraft({
               body: pending.body,
               mentions: pending.mentions,
               mentionTokens: pending.mentionTokens,
@@ -48,6 +52,7 @@ export function OutboxReview({
                 pending.attachmentInputs.map((input) => input.file),
               );
             composer.current?.focus();
+            return true;
           });
       }}
       onCancel={() => {

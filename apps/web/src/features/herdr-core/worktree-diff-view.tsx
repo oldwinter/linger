@@ -24,7 +24,15 @@ import {
   SquareLock02Icon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import {
+  lazy,
+  Suspense,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+} from "react";
 
 import { desktopPlatform, type DesktopPlatform } from "@/app/desktop-shell";
 import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
@@ -39,6 +47,7 @@ import {
   type NewFileQuoteInput,
 } from "./alma-ux-lingerx/file-quote-tray";
 import { herdrCoreUxMessages as ux } from "./alma-ux-lingerx/herdr-core-ux.messages";
+import { hasWave3BFeature } from "./alma-ux-lingerx/wave-3b-helpers";
 import { HerdrCoreApiError, type HerdrCoreClient } from "./api";
 import { useHerdrFullscreenPortal } from "./fullscreen-portal-context";
 import { herdrCoreMessages as m } from "./herdr-core.messages";
@@ -46,6 +55,7 @@ import { terminalCurrentCwd, terminalDisplayName } from "./tree";
 import type {
   DesktopHerdrCoreApi,
   DesktopWorktreeOpenApp,
+  HerdrCoreStatusResponse,
   HerdrCoreTerminal,
   HerdrCoreWorktreeFileChange,
   HerdrCoreWorktreeStatusResponse,
@@ -58,7 +68,14 @@ import {
   type UnifiedDiffLine,
 } from "./unified-diff";
 import { useHerdrClipboard } from "./use-herdr-clipboard";
+import { useHerdrInterfaceMode } from "./use-herdr-interface-mode";
 import { WorktreeDiffNotice } from "./worktree-diff-view-notice";
+
+const LazyWorktreeLandedBadge = lazy(() =>
+  import("./alma-ux-lingerx/worktree-landed-badge").then((mod) => ({
+    default: mod.WorktreeLandedBadge,
+  })),
+);
 
 export interface WorktreeDiffFocusTarget {
   readonly filePath: string;
@@ -69,6 +86,7 @@ export interface WorktreeDiffFocusTarget {
 export interface WorktreeDiffStepInViewProps {
   readonly client: HerdrCoreClient;
   readonly terminal: HerdrCoreTerminal;
+  readonly status?: HerdrCoreStatusResponse | null;
   readonly isDesktopLocalComputer: boolean;
   readonly desktopApi?: DesktopHerdrCoreApi;
   readonly platformOverride?: DesktopPlatform;
@@ -190,6 +208,7 @@ function formatAnnotationLocation(anchor: AnnotationAnchor): string {
 export function WorktreeDiffStepInView({
   client,
   terminal,
+  status = null,
   isDesktopLocalComputer,
   desktopApi,
   platformOverride,
@@ -201,6 +220,7 @@ export function WorktreeDiffStepInView({
   onRefreshWorkbench,
 }: WorktreeDiffStepInViewProps) {
   const t = useT();
+  const simple = Boolean(useHerdrInterfaceMode()?.simple);
   const { active: portalActive, portalContainer } = useHerdrFullscreenPortal();
   const [openInMenuOpen, setOpenInMenuOpen] = useState(false);
   useEffect(() => {
@@ -931,6 +951,24 @@ export function WorktreeDiffStepInView({
                 {statusData.branch}
               </span>
             </span>
+          ) : null}
+
+          {statusData?.is_git &&
+          statusData.branch &&
+          worktreePath &&
+          typeof client.checkLanded === "function" &&
+          hasWave3BFeature(status) ? (
+            <Suspense fallback={null}>
+              <LazyWorktreeLandedBadge
+                address={terminal.address}
+                base={statusData.worktree?.base_ref}
+                branch={statusData.branch}
+                client={client}
+                cwd={worktreePath}
+                enabled
+                simple={simple}
+              />
+            </Suspense>
           ) : null}
 
           {statusData?.worktree.managed ? (

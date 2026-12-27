@@ -21,6 +21,8 @@ import type {
 } from "@/features/teamhub/teamhub-types";
 import { formatLocale, translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
+import { uxA11yW2Messages as uxa } from "@/i18n/ux-a11y-w2.messages";
+import { compactAriaTarget } from "@/lib/aria-target";
 
 import { normalizeWikiSearchKey } from "./wiki-page-search";
 import {
@@ -632,6 +634,19 @@ function WikiProposalsPanelContent({
                     {isPending ? (
                       <div className="pt-0.5">
                         <button
+                          aria-expanded={noteOpen}
+                          aria-label={
+                            compactAriaTarget(title || pageKey)
+                              ? t(
+                                  noteOpen
+                                    ? uxa.collapseProposalNoteTarget
+                                    : uxa.addProposalNoteTarget,
+                                  {
+                                    title: compactAriaTarget(title || pageKey),
+                                  },
+                                )
+                              : undefined
+                          }
                           className="text-[11px] text-app-muted underline-offset-2 hover:text-app-ink hover:underline"
                           disabled={busy}
                           onClick={() =>
@@ -669,6 +684,13 @@ function WikiProposalsPanelContent({
                   {isPending ? (
                     <div className="flex shrink-0 flex-wrap items-center gap-1.5 sm:flex-nowrap">
                       <Button
+                        aria-label={
+                          compactAriaTarget(title || pageKey)
+                            ? t(uxa.rejectProposalTarget, {
+                                title: compactAriaTarget(title || pageKey),
+                              })
+                            : undefined
+                        }
                         className="min-h-11 sm:min-h-8"
                         data-voice-risk="confirm"
                         disabled={busy}
@@ -683,6 +705,13 @@ function WikiProposalsPanelContent({
                           : t(m.proposalsRejectAction)}
                       </Button>
                       <Button
+                        aria-label={
+                          compactAriaTarget(title || pageKey)
+                            ? t(uxa.acceptProposalTarget, {
+                                title: compactAriaTarget(title || pageKey),
+                              })
+                            : undefined
+                        }
                         className="min-h-11 sm:min-h-8"
                         data-voice-risk="confirm"
                         disabled={busy}

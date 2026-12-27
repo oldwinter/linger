@@ -36,6 +36,10 @@ beforeEach(async () => {
     "<!doctype html><title>Mermaid runtime</title>",
   );
   await writeFile(
+    join(fixtureRoot, "infographic-preview-runtime.html"),
+    "<!doctype html><title>Infographic runtime</title>",
+  );
+  await writeFile(
     join(fixtureRoot, "assets", "app-abc123.js"),
     productionScript,
   );
@@ -558,17 +562,23 @@ describe("Web static host security policy", () => {
     },
   );
 
-  it("allows only the isolated Mermaid runtime to be framed by this origin", async () => {
-    const response = await fetch(`${baseUrl}/mermaid-preview-runtime.html`, {
-      headers: { accept: "text/html", connection: "close" },
-    });
+  it.each([
+    "/mermaid-preview-runtime.html",
+    "/infographic-preview-runtime.html",
+  ])(
+    "allows only the isolated preview runtime %s to be framed by this origin",
+    async (runtimePath) => {
+      const response = await fetch(`${baseUrl}${runtimePath}`, {
+        headers: { accept: "text/html", connection: "close" },
+      });
 
-    expect(response.status).toBe(200);
-    expect(response.headers.get("content-security-policy")).toBe(
-      "base-uri 'self'; frame-ancestors 'self'; object-src 'none'",
-    );
-    expect(response.headers.get("x-frame-options")).toBe("SAMEORIGIN");
-  });
+      expect(response.status).toBe(200);
+      expect(response.headers.get("content-security-policy")).toBe(
+        "base-uri 'self'; frame-ancestors 'self'; object-src 'none'",
+      );
+      expect(response.headers.get("x-frame-options")).toBe("SAMEORIGIN");
+    },
+  );
 });
 
 describe("Web service proxy", () => {
@@ -909,6 +919,21 @@ describe("Web service proxy", () => {
       socket.destroy();
       expect(text.startsWith("HTTP/1.1 101 ")).toBe(true);
       expect(text).toContain("echo:/v0/events:hello");
+
+      // Document preview paths proxied through /v0 rewrite Host to TeamHub's
+      // upstream authority; TeamHub's main listener keeps them sandboxed so
+      // proxied previews on the authenticated Web origin never run unsandboxed.
+      const proxiedPreview = await fetch(
+        `http://127.0.0.1:${port}/v0/document-previews/tok/index.html`,
+        { headers: { connection: "close" } },
+      );
+      expect(proxiedPreview.status).toBe(200);
+      expect(await proxiedPreview.json()).toEqual({
+        body: "",
+        host: `127.0.0.1:${upstreamPort}`,
+        method: "GET",
+        url: "/v0/document-previews/tok/index.html",
+      });
     } finally {
       host.closeAllConnections();
       upstream.closeAllConnections();

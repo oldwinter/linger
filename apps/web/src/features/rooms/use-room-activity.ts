@@ -3,6 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
 
 import { teamHubData } from "@/features/teamhub/teamhub-api";
+import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 
 import { tenantRoomActivityQueryKey } from "./room-queries";
@@ -86,6 +87,19 @@ export function groupRunningTasksByRoom(
   return grouped;
 }
 
+export function fetchRoomActivity(
+  client: TeamHubClient,
+  tenantId: string,
+  signal?: AbortSignal,
+) {
+  return teamHubData(
+    client.api.GET("/v0/tenants/{tenantId}/room-activity", {
+      params: { path: { tenantId } },
+      signal,
+    }),
+  );
+}
+
 export function useRoomActivity(
   tenantId: string,
   enabled: boolean,
@@ -95,13 +109,7 @@ export function useRoomActivity(
   const intervalMs = options?.intervalMs ?? 5_000;
   const activity = useQuery({
     queryKey: tenantRoomActivityQueryKey(tenantId),
-    queryFn: ({ signal }) =>
-      teamHubData(
-        client.api.GET("/v0/tenants/{tenantId}/room-activity", {
-          params: { path: { tenantId } },
-          signal,
-        }),
-      ),
+    queryFn: ({ signal }) => fetchRoomActivity(client, tenantId, signal),
     enabled,
     staleTime: 5_000,
     refetchOnMount: options?.refreshOnMount ? "always" : true,

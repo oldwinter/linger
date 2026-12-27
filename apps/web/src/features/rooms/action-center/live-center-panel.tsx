@@ -130,6 +130,19 @@ import {
   useDesktopComputer,
 } from "./live-center-ui";
 import {
+  buildLiveCenterUnreadsModel,
+  captureOptimisticRoomReadWatermark,
+  clearRetainedReadNotification,
+  clearRetainedReadNotificationForRoom,
+  reconcileOptimisticRoomReads,
+  selectUnreadNotificationItem,
+  type OptimisticRoomReadWatermark,
+  type RetainedReadNotification,
+  type UnreadNotificationItem,
+} from "./live-center-unreads";
+import { liveCenterUnreadsMessages as um } from "./live-center-unreads.messages";
+import { LiveCenterUnreadsView } from "./live-center-unreads-view";
+import {
   LiveCenterUpNextSection,
   MAX_COMPACT_SUGGESTIONS,
   useLiveCenterUpNextData,
@@ -184,6 +197,10 @@ const EMPTY_RUNNING_TASKS: readonly TenantRunningTask[] = [];
 const EMPTY_WORK_ITEMS: readonly TeamHubWorkItem[] = [];
 const EMPTY_AGENTS: readonly TeamHubTenantAgent[] = [];
 const EMPTY_ATTENTION_ENTRIES = [] as const;
+const EMPTY_OPTIMISTIC_READ_WATERMARKS: ReadonlyMap<
+  string,
+  OptimisticRoomReadWatermark
+> = new Map();
 const RELATIVE_TIME_TICK_MS = 30_000;
 const INITIAL_CLOSED_LIMIT = 6;
 const CLOSED_PAGE_STEP = 10;
@@ -272,10 +289,33 @@ export function LiveCenterPanel({
     initialTarget.filter,
   );
   const [appliedSeq, setAppliedSeq] = useState(requestedSeq);
+  const [appliedTenantId, setAppliedTenantId] = useState(tenantId);
   const [filterOpen, setFilterOpen] = useState(false);
   const [handoffOpen, setHandoffOpen] = useState(false);
   const [selectedTarget, setSelectedTarget] =
     useState<ActivityPopoverTarget | null>(null);
+  const [retainedReadState, setRetainedReadState] = useState<{
+    readonly notification: RetainedReadNotification | null;
+    readonly tenantId: string;
+  }>(() => ({ notification: null, tenantId }));
+  const retainedReadNotification =
+    retainedReadState.tenantId === tenantId
+      ? retainedReadState.notification
+      : null;
+  const [selectedUnreadState, setSelectedUnreadState] = useState<{
+    readonly id: string | null;
+    readonly tenantId: string;
+  }>(() => ({ id: null, tenantId }));
+  const selectedUnreadId =
+    selectedUnreadState.tenantId === tenantId ? selectedUnreadState.id : null;
+  const [optimisticReadState, setOptimisticReadState] = useState<{
+    readonly tenantId: string;
+    readonly watermarks: ReadonlyMap<string, OptimisticRoomReadWatermark>;
+  }>(() => ({ tenantId, watermarks: EMPTY_OPTIMISTIC_READ_WATERMARKS }));
+  const optimisticReadWatermarks =
+    optimisticReadState.tenantId === tenantId
+      ? optimisticReadState.watermarks
+      : EMPTY_OPTIMISTIC_READ_WATERMARKS;
   const [collapsedGroups, setCollapsedGroups] = useState<
     ReadonlySet<AgentSidebarGroupId>
   >(() => new Set<AgentSidebarGroupId>(["closed"]));
@@ -294,12 +334,31 @@ export function LiveCenterPanel({
   const lastOpenedItemIdRef = useRef<string | null>(null);
   const hasPopoverDraft = useActivityPopoverDraftLookup();
 
+  if (tenantId !== appliedTenantId) {
+    setAppliedTenantId(tenantId);
+    setSelectedTarget(null);
+    setRetainedReadState({
+      notification: clearRetainedReadNotification(),
+      tenantId,
+    });
+    setSelectedUnreadState({ id: null, tenantId });
+    setOptimisticReadState({
+      tenantId,
+      watermarks: EMPTY_OPTIMISTIC_READ_WATERMARKS,
+    });
+  }
+
   if (requestedSeq !== appliedSeq) {
     const next = resolveLiveCenterTargetForTab(requestedTab);
     setAppliedSeq(requestedSeq);
     setView(next.view);
     setFilter(next.filter);
     setSelectedTarget(null);
+    setRetainedReadState({
+      notification: clearRetainedReadNotification(),
+      tenantId,
+    });
+    setSelectedUnreadState({ id: null, tenantId });
   }
 
   useEffect(() => {
@@ -496,6 +555,73 @@ export function LiveCenterPanel({
   );
 
   const filterActive = isLiveCenterFilterActive(filter);
+  const activeOptimisticReadWatermarks = useMemo(
+    () => reconcileOptimisticRoomReads(optimisticReadWatermarks, rooms),
+    [optimisticReadWatermarks, rooms],
+  );
+  useEffect(() => {
+    if (activeOptimisticReadWatermarks !== optimisticReadWatermarks) {
+      setOptimisticReadState((current) =>
+        current.tenantId === tenantId
+          ? { tenantId, watermarks: activeOptimisticReadWatermarks }
+          : current,
+      );
+    }
+  }, [activeOptimisticReadWatermarks, optimisticReadWatermarks, tenantId]);
+  const unreadsModel = useMemo(
+    () =>
+      buildLiveCenterUnreadsModel({
+        model,
+        optimisticReadWatermarks: activeOptimisticReadWatermarks,
+        query: filter.query,
+        retainedRead: view === "unreads" ? retainedReadNotification : null,
+        rooms,
+        tenantId,
+      }),
+    [
+      activeOptimisticReadWatermarks,
+      filter.query,
+      model,
+      retainedReadNotification,
+      rooms,
+      tenantId,
+      view,
+    ],
+  );
+  useEffect(() => {
+    if (unreadsModel.retainedReadSuperseded && retainedReadNotification) {
+      setRetainedReadState((current) =>
+        current.tenantId === tenantId
+          ? { notification: clearRetainedReadNotification(), tenantId }
+          : current,
+      );
+    }
+  }, [retainedReadNotification, tenantId, unreadsModel.retainedReadSuperseded]);
+  const handleSelectView = useCallback(
+    (nextView: LiveCenterView) => {
+      setView(nextView);
+      if (nextView !== "unreads") {
+        setRetainedReadState({
+          notification: clearRetainedReadNotification(),
+          tenantId,
+        });
+        setSelectedUnreadState({ id: null, tenantId });
+      }
+    },
+    [tenantId],
+  );
+  const handleRefreshFeed = useCallback(async () => {
+    setRetainedReadState({
+      notification: clearRetainedReadNotification(),
+      tenantId,
+    });
+    setSelectedUnreadState({ id: null, tenantId });
+    setOptimisticReadState({
+      tenantId,
+      watermarks: EMPTY_OPTIMISTIC_READ_WATERMARKS,
+    });
+    await actions.handleRefreshAll();
+  }, [actions, tenantId]);
   const upNextAgentOptions = useMemo(() => {
     const registrationsById = new Map<string, TeamHubTenantAgent>();
     for (const registration of agentsQuery.data?.items ?? EMPTY_AGENTS) {
@@ -536,6 +662,78 @@ export function LiveCenterPanel({
       handleSelectTarget({ kind: "work_item", workItemId });
     },
     [handleSelectTarget],
+  );
+
+  const handleSelectUnreadItem = useCallback(
+    (item: UnreadNotificationItem) => {
+      const targetTenantId = tenantId;
+      const transition = selectUnreadNotificationItem(
+        retainedReadNotification,
+        item,
+      );
+      setRetainedReadState({
+        notification: transition.nextRetained,
+        tenantId: targetTenantId,
+      });
+      setSelectedUnreadState({ id: item.id, tenantId: targetTenantId });
+      if (item.popoverTarget && canFetch) {
+        handleSelectTarget(item.popoverTarget);
+      }
+      if (transition.shouldMarkRead && item.room) {
+        const roomToMark = item.room;
+        const watermark =
+          transition.nextRetained?.watermark ??
+          captureOptimisticRoomReadWatermark(roomToMark);
+        setOptimisticReadState((current) => {
+          const base =
+            current.tenantId === targetTenantId
+              ? current.watermarks
+              : EMPTY_OPTIMISTIC_READ_WATERMARKS;
+          const next = new Map(base);
+          next.set(roomToMark.id, watermark);
+          return { tenantId: targetTenantId, watermarks: next };
+        });
+        if (runtime) {
+          void actions.handleMarkRoomRead(roomToMark, {
+            onFailed: () => {
+              setOptimisticReadState((current) => {
+                if (
+                  current.tenantId !== targetTenantId ||
+                  current.watermarks.get(roomToMark.id) !== watermark
+                ) {
+                  return current;
+                }
+                const next = new Map(current.watermarks);
+                next.delete(roomToMark.id);
+                return { tenantId: targetTenantId, watermarks: next };
+              });
+              setRetainedReadState((current) => {
+                if (current.tenantId !== targetTenantId) return current;
+                const nextNotification = clearRetainedReadNotificationForRoom(
+                  current.notification,
+                  roomToMark.id,
+                  watermark,
+                );
+                return nextNotification === current.notification
+                  ? current
+                  : {
+                      notification: nextNotification,
+                      tenantId: targetTenantId,
+                    };
+              });
+            },
+          });
+        }
+      }
+    },
+    [
+      actions,
+      canFetch,
+      handleSelectTarget,
+      retainedReadNotification,
+      runtime,
+      tenantId,
+    ],
   );
 
   const handleClosePopover = useCallback(
@@ -880,6 +1078,15 @@ export function LiveCenterPanel({
       return collapsedGroups.has(groupId);
     };
 
+    if (view === "unreads") {
+      for (const item of unreadsModel.items) {
+        if (item.popoverTarget) {
+          push(item.popoverTarget);
+        }
+      }
+      return ordered;
+    }
+
     if (view === "schedule") {
       for (const entry of visibleAutomations) {
         push({
@@ -1030,6 +1237,7 @@ export function LiveCenterPanel({
     hideInProgressHeader,
     hideNeedsYouHeader,
     model,
+    unreadsModel.items,
     upNextData.suggestions,
     view,
     visibleAutomations,
@@ -1058,6 +1266,11 @@ export function LiveCenterPanel({
       label: t(m.viewAll),
     },
     { count: model.counts.needsYou, id: "needs-you", label: t(m.viewNeedsYou) },
+    {
+      count: unreadsModel.badgeCount,
+      id: "unreads",
+      label: t(um.viewUnreads),
+    },
     {
       count: model.counts.live,
       id: "live",
@@ -1190,7 +1403,7 @@ export function LiveCenterPanel({
         className={cn(LIVE_CENTER_TOOLBAR_ICON_BTN, "disabled:opacity-50")}
         data-testid="live-center-refresh-button"
         disabled={actions.refreshing || inbox.isRefreshing}
-        onClick={() => void actions.handleRefreshAll()}
+        onClick={() => void handleRefreshFeed()}
         title={t(m.refreshAll)}
         type="button"
       >
@@ -1620,7 +1833,7 @@ export function LiveCenterPanel({
           </div>
 
           <LiveCenterTabBar
-            onSelectView={setView}
+            onSelectView={handleSelectView}
             tabs={tabs}
             titleId={titleId}
             view={view}
@@ -1853,6 +2066,20 @@ export function LiveCenterPanel({
                 />
               ) : null}
               {historicalFailureDistribution}
+            </div>
+          ) : view === "unreads" ? (
+            <div className="flex flex-col gap-3.5">
+              <LiveCenterUnreadsView
+                filterActive={filterActive}
+                nowMs={nowMs}
+                onClearFilter={() => setFilter(DEFAULT_LIVE_CENTER_FILTER)}
+                onJumpToRoom={handleJumpToRoom}
+                onOpenTerminal={setActiveTerminal}
+                onSelectItem={handleSelectUnreadItem}
+                selectedTargetKey={selectedTargetKey}
+                selectedUnreadId={selectedUnreadId}
+                unreads={unreadsModel}
+              />
             </div>
           ) : view === "live" ? (
             <div className="flex flex-col gap-3.5">

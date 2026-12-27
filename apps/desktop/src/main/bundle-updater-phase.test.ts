@@ -155,6 +155,7 @@ describe("BundleUpdaterModule failure phases and shellVersion floor", () => {
         error: "Refusing direct update connection to restricted IP address",
         phase: "check",
         errorKind: "network",
+        errorCode: "unknown",
       });
 
       // Even without current.json, never downgrade below shellVersion 0.7.0.

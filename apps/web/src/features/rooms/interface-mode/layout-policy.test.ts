@@ -125,7 +125,7 @@ describe("interface layout policy", () => {
     );
   });
 
-  it("filters Everyday primary rail to 4 core items + Everyday More without Studio or Connectors", () => {
+  it("filters Everyday primary rail to 4 core items + Everyday More with Studio and without Connectors", () => {
     const everyday = resolveInterfaceLayoutPolicy("simple");
     const engineering = resolveInterfaceLayoutPolicy("expert");
     const customEngineeringZones = {
@@ -149,7 +149,8 @@ describe("interface layout policy", () => {
     expect(everydayResult.primaryItems).toEqual([...EVERYDAY_PRIMARY_NAV_IDS]);
     expect(everydayResult.hiddenItems).toEqual([...EVERYDAY_MORE_NAV_IDS]);
     expect(everydayResult.utilityItems).toEqual([]);
-    expect(everydayResult.temporaryActiveItem).toBeNull();
+    expect(everydayResult.temporaryActiveItem).toBe("studio");
+    expect(everydayResult.hiddenItems).toContain("studio");
     for (const engId of ENGINEERING_ONLY_NAV_IDS) {
       expect(everydayResult.primaryItems).not.toContain(engId);
       expect(everydayResult.hiddenItems).not.toContain(engId);
@@ -242,10 +243,12 @@ describe("interface layout policy", () => {
   });
 
   it("identifies Engineering-only routes for the direct-link banner", () => {
-    expect(isEngineeringOnlyRoute("/t/tenant-1/studio", "tenant-1")).toBe(true);
+    expect(isEngineeringOnlyRoute("/t/tenant-1/studio", "tenant-1")).toBe(
+      false,
+    );
     expect(
       isEngineeringOnlyRoute("/t/tenant-1/studio/session-2", "tenant-1"),
-    ).toBe(true);
+    ).toBe(false);
     expect(isEngineeringOnlyRoute("/t/tenant-1/apps", "tenant-1")).toBe(true);
     expect(
       isEngineeringOnlyRoute("/t/tenant-1/apps/webhooks", "tenant-1"),

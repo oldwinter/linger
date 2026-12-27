@@ -125,6 +125,23 @@ internal fun resolveApprovalHeaderLabels(
  * pull-to-refresh, neutral TownBadge counters, collapsed-by-default decision diffs,
  * and warm obsidian terminal plates with tactile quick keycaps.
  */
+internal data class LiveApprovalsEmptyActions(
+    val showEmptyOpenAllTerminalsAction: Boolean,
+    val showSnoozedClearOpenAllTerminalsAction: Boolean,
+)
+
+internal fun resolveLiveApprovalsEmptyActions(
+    showTerminals: Boolean,
+    isEmpty: Boolean,
+    visibleDecisionsCount: Int,
+    visibleTerminalsCount: Int,
+    snoozedCount: Int,
+): LiveApprovalsEmptyActions = LiveApprovalsEmptyActions(
+    showEmptyOpenAllTerminalsAction = showTerminals && isEmpty,
+    showSnoozedClearOpenAllTerminalsAction =
+        showTerminals && !isEmpty && visibleDecisionsCount == 0 && visibleTerminalsCount == 0 && snoozedCount > 0,
+)
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun LiveApprovalsScreen(
@@ -211,13 +228,21 @@ fun LiveApprovalsScreen(
         onRefresh()
     }
 
-    val totalPending = scope.pendingDecisions.size + scope.blockedTerminals.size
+    val showTerminals = dev.oldwinter.lingerx.ui.components.LocalModes.current?.session?.policy?.showTerminals != false
     val visibleDecisions = scope.pendingDecisions
-    val visibleTerminals = scope.blockedTerminals
+    val visibleTerminals = if (showTerminals) scope.blockedTerminals else emptyList()
     val snoozedDecisions = scope.snoozedDecisions
-    val snoozedTerminals = scope.snoozedTerminals
+    val snoozedTerminals = if (showTerminals) scope.snoozedTerminals else emptyList()
+    val totalPending = visibleDecisions.size + visibleTerminals.size
     val isEmpty = visibleDecisions.isEmpty() && visibleTerminals.isEmpty() &&
         snoozedDecisions.isEmpty() && snoozedTerminals.isEmpty()
+    val emptyActions = resolveLiveApprovalsEmptyActions(
+        showTerminals = showTerminals,
+        isEmpty = isEmpty,
+        visibleDecisionsCount = visibleDecisions.size,
+        visibleTerminalsCount = visibleTerminals.size,
+        snoozedCount = snoozedDecisions.size + snoozedTerminals.size,
+    )
 
     val justNowLabel = stringResource(R.string.common_just_now)
     val draftUnavailable = stringResource(R.string.graphite_draft_stale)
@@ -284,27 +309,29 @@ fun LiveApprovalsScreen(
             .then(if (TownTheme.adaptive.useNavRail) Modifier.navigationBarsPadding() else Modifier),
     ) {
         WorkspaceHeader(stringResource(R.string.live_title), onHost, actions = {
-            Box(contentAlignment = Alignment.Center) {
-                TownCompactIconButton(
-                    iconRes = R.drawable.ic_town_terminal,
-                    contentDescription = stringResource(R.string.terminals_nav_a11y),
-                    onClick = {
-                        haptics?.tick()
-                        onOpenTerminals()
-                    },
-                )
-                if (scope.blockedTerminals.isNotEmpty()) {
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.TopEnd)
-                            .padding(top = 10.dp, end = 9.dp)
-                            .size(9.5.dp)
-                            .clip(CircleShape)
-                            .background(colors.canvasFlush)
-                            .padding(1.25.dp)
-                            .clip(CircleShape)
-                            .background(colors.dangerDot),
+            if (showTerminals) {
+                Box(contentAlignment = Alignment.Center) {
+                    TownCompactIconButton(
+                        iconRes = R.drawable.ic_town_terminal,
+                        contentDescription = stringResource(R.string.terminals_nav_a11y),
+                        onClick = {
+                            haptics?.tick()
+                            onOpenTerminals()
+                        },
                     )
+                    if (scope.blockedTerminals.isNotEmpty()) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(top = 10.dp, end = 9.dp)
+                                .size(9.5.dp)
+                                .clip(CircleShape)
+                                .background(colors.canvasFlush)
+                                .padding(1.25.dp)
+                                .clip(CircleShape)
+                                .background(colors.dangerDot),
+                        )
+                    }
                 }
             }
             TownCompactIconButton(
@@ -425,8 +452,16 @@ fun LiveApprovalsScreen(
                                     iconRes = R.drawable.ic_town_check,
                                     title = stringResource(R.string.live_empty_title),
                                     subtitle = stringResource(R.string.live_empty_body),
-                                    actionLabel = stringResource(R.string.ops_live_open_all_terminals),
-                                    onAction = onOpenTerminals,
+                                    actionLabel = if (emptyActions.showEmptyOpenAllTerminalsAction) {
+                                        stringResource(R.string.ops_live_open_all_terminals)
+                                    } else {
+                                        null
+                                    },
+                                    onAction = if (emptyActions.showEmptyOpenAllTerminalsAction) {
+                                        onOpenTerminals
+                                    } else {
+                                        null
+                                    },
                                 )
                             }
                         }
@@ -453,10 +488,12 @@ fun LiveApprovalsScreen(
                                     color = colors.inkMuted,
                                     modifier = Modifier.weight(1f),
                                 )
-                                LiveTextAction(
-                                    label = stringResource(R.string.ops_live_open_all_terminals),
-                                    onClick = onOpenTerminals,
-                                )
+                                if (emptyActions.showSnoozedClearOpenAllTerminalsAction) {
+                                    LiveTextAction(
+                                        label = stringResource(R.string.ops_live_open_all_terminals),
+                                        onClick = onOpenTerminals,
+                                    )
+                                }
                             }
                         }
                     }

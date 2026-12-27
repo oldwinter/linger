@@ -13,6 +13,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/composio"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/directgoogle"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/externalsource"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/outboundguard"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/typedcard"
 )
 
@@ -157,6 +158,9 @@ func (s *Service) executeConfirmedWithConnection(ctx context.Context, decisionID
 	if err := decoder.Decode(&action); err != nil {
 		return "failed", "TeamHub could not read the stored call.", nil
 	}
+	if tenantID == "" {
+		tenantID = routeTenantID(ctx)
+	}
 	ctx = withRouteTenantID(ctx, tenantID)
 	defer func() {
 		s.logCall(ctx, "confirmation", connection, action.ToolSlug, action.ToolVersion, status, "decision_id", decisionID)
@@ -171,14 +175,36 @@ func (s *Service) executeConfirmedWithConnection(ctx context.Context, decisionID
 	if action.NativeAuthMode == "" && selection != nil {
 		return "failed", "The connected app authentication mode changed after the card was posted, so the call was not run.", nil
 	}
+	guardTarget := s.connectorGuardTargetPreCheck(connection, selection, action.ToolSlug, action.ToolVersion, action.Arguments)
+	var guardCheck outboundguard.CheckResult
+	guardSettled := false
+	defer func() {
+		if !guardSettled && s.outboundGuard != nil && guardTarget != "" && guardCheck.HalfOpenProbe {
+			s.outboundGuard.ReleaseProbe(tenantID, guardTarget, guardCheck.Epoch)
+		}
+	}()
+	if s.outboundGuard != nil && guardTarget != "" {
+		guardCheck = s.outboundGuard.CheckAndConsume(tenantID, guardTarget)
+		if !guardCheck.Allowed {
+			circuitErr := outboundCircuitOpenError(guardCheck)
+			return "failed", circuitErr.Code + ": " + circuitErr.Message + ".", nil
+		}
+	}
 	if err := s.checkConnectionActive(ctx, connection); err != nil {
+		if s.recordConnectorPreFlightFailure(tenantID, guardTarget, guardCheck, err) {
+			guardSettled = true
+		}
 		var domain *Error
 		if errors.As(err, &domain) && (domain.Code == "connection_not_active" || domain.Code == "provider_auth_failed") {
 			return "failed", "The connected account is not active.", nil
 		}
 		return "failed", "TeamHub could not reach the connected app to verify the account, so the call was not run.", nil
 	}
-	if _, err := s.pinnedTool(ctx, connection, action.ToolSlug, action.ToolVersion, "execute"); err != nil {
+	tool, err := s.pinnedTool(ctx, connection, action.ToolSlug, action.ToolVersion, "execute")
+	if err != nil {
+		if s.recordConnectorPreFlightFailure(tenantID, guardTarget, guardCheck, err) {
+			guardSettled = true
+		}
 		var domain *Error
 		if errors.As(err, &domain) && len(domain.Issues) > 0 {
 			// A pinned version that is gone names itself.
@@ -188,6 +214,27 @@ func (s *Service) executeConfirmedWithConnection(ctx context.Context, decisionID
 			return "failed", "The connected app tool is no longer available.", nil
 		}
 		return "failed", "TeamHub could not reach the connected app, so the call was not run.", nil
+	}
+	tier := classifyTool(tool, action.Arguments)
+	if selection != nil {
+		if nativeTier := selection.ClassifyTool(tool.Slug, action.Arguments); nativeTier < tier {
+			tier = nativeTier
+		}
+	}
+	refinedTarget := connectorGuardTargetForTier(connection.AppKey, connection.ToolkitSlug, action.ToolSlug, tier)
+	if s.outboundGuard != nil && refinedTarget != "" && refinedTarget != guardTarget {
+		if guardTarget != "" && guardCheck.HalfOpenProbe {
+			s.outboundGuard.ReleaseProbe(tenantID, guardTarget, guardCheck.Epoch)
+		}
+		guardTarget = ""
+		guardCheck = outboundguard.CheckResult{}
+		nextCheck := s.outboundGuard.CheckAndConsume(tenantID, refinedTarget)
+		if !nextCheck.Allowed {
+			circuitErr := outboundCircuitOpenError(nextCheck)
+			return "failed", circuitErr.Code + ": " + circuitErr.Message + ".", nil
+		}
+		guardTarget = refinedTarget
+		guardCheck = nextCheck
 	}
 	var currentDraftSnap *directgoogle.DraftSnapshot
 	if action.DraftDigest != "" {
@@ -219,6 +266,10 @@ func (s *Service) executeConfirmedWithConnection(ctx context.Context, decisionID
 			return "failed", "The confirmed action digest is missing, so the call was not run.", nil
 		}
 		execution, err = selection.ExecuteConfirmedTool(ctx, connection, action.ToolSlug, action.Arguments, action.NativeConfirmation, currentDraftSnap)
+		if s.outboundGuard != nil && guardTarget != "" {
+			s.recordConnectorOutboundStatus(tenantID, guardTarget, guardCheck, execution, err)
+			guardSettled = true
+		}
 		if err != nil {
 			switch {
 			case errors.Is(err, directgoogle.ErrDraftChanged):
@@ -249,6 +300,10 @@ func (s *Service) executeConfirmedWithConnection(ctx context.Context, decisionID
 		}
 		execution, err = s.provider.ExecuteTool(ctx, connection.UpstreamConnectionID, connection.UserID,
 			action.ToolSlug, action.ToolVersion, action.Arguments)
+		if s.outboundGuard != nil && guardTarget != "" {
+			s.recordConnectorOutboundStatus(tenantID, guardTarget, guardCheck, execution, err)
+			guardSettled = true
+		}
 		if err != nil {
 			status, outcome, value := failedOrUnknown(err)
 			if status == "unknown" {

@@ -1,5 +1,5 @@
 import * as agentLog from "../../../src/agent/observability/agent-log.js";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 
 import {
   createTeamHubContextRuntimeState,
@@ -10,15 +10,323 @@ import {
   type ExecutionContextRef,
 } from "../../../src/agent/executor/context-ref.js";
 import {
+  createTeamHubRuntimeStateClient,
   TeamHubRuntimeStateError,
   type RuntimeContext,
   type RuntimeSession,
   type TeamHubRuntimeStateClient,
 } from "../../../src/agent/executor/teamhub-runtime-state-client.js";
 import type { Message } from "../../../src/agent/executor/types.js";
+import { Deferred } from "../test-support/fake-activator.js";
 import { createTeamHubRuntimeStateClientFake } from "../test-support/teamhub-runtime-state-client.js";
 
 describe("TeamHub Context Runtime state", () => {
+  describe("unavailable settlement", () => {
+    type WorkState = Awaited<
+      ReturnType<TeamHubRuntimeStateClient["getWorkState"]>
+    >;
+    const queued = (runId: string): WorkState => ({
+      has_queued_runs: true,
+      has_pending_work: true,
+      next_queued_run: { run_id: runId, initial_source_ids: ["room:room-1"] },
+    });
+
+    const steering = (id: string): WorkState => ({
+      has_queued_runs: false,
+      has_pending_work: true,
+      message_steers: [
+        {
+          input_id: id,
+          sequence: "2",
+          source_kind: "inbox",
+          source_inbox_id: "room:room-1",
+          status: "steering",
+          steer_group_id: "group-" + id,
+          payload: { ...message(id) },
+        },
+      ],
+    });
+
+    async function startSettlement(
+      options: {
+        settledSteers?: number;
+        cachedSteer?: boolean;
+        sequenceOnly?: boolean;
+      } = {},
+    ) {
+      const receipt = new Deferred();
+      const getWorkState = vi
+        .fn<TeamHubRuntimeStateClient["getWorkState"]>()
+        .mockResolvedValue({ has_pending_work: false, has_queued_runs: false });
+      const { state } = await terminalFixture({
+        getWorkState,
+        submitTrustedTurn: vi
+          .fn<TeamHubRuntimeStateClient["submitTrustedTurn"]>()
+          .mockResolvedValueOnce({ run_id: "old", created: true })
+          .mockResolvedValueOnce({ run_id: "new", created: true }),
+        cancelRun: async () => ({ status: "already_terminal" }),
+        failUnavailableWaiting: async () => {
+          await receipt.promise;
+          return {
+            skipped_running: false,
+            failed_run_ids: ["old"],
+            settled_steer_count: options.settledSteers ?? 0,
+            remaining_waiting_count: 0,
+            suspended: false,
+          };
+        },
+      });
+      onTestFinished(() => state.close());
+      // Seed both the local acceptance and the server's queued preview.
+      await state.enqueueTrustedTurn([message("old-input")]);
+      expect(await state.peekQueuedRun!()).toEqual({
+        runId: "old",
+        sourceInboxIds: [],
+      });
+      getWorkState.mockResolvedValueOnce({
+        ...(options.cachedSteer || options.settledSteers
+          ? steering("old-steer")
+          : {}),
+        ...queued("old"),
+      });
+      await state.refreshWorkState!();
+      expect(await state.peekQueuedRun!()).toEqual({
+        runId: "old",
+        sourceInboxIds: ["room:room-1"],
+      });
+      expect(state.acceptedInputPending!()).toBe(true);
+      getWorkState.mockClear();
+      const pending = state.failUnavailableWaiting!({
+        minWaitMs: 0,
+        error: "Login required",
+        failure: { code: "authentication_required", runtime_type: "codex" },
+        ...(options.sequenceOnly
+          ? { maxInputSequence: "1" }
+          : { allowedInputIds: ["old-input", "old-steer"] }),
+        suspendIfEmpty: false,
+      });
+      onTestFinished(() => receipt.resolve());
+      return { state, getWorkState, receipt, pending };
+    }
+
+    it.each(["before", "after"] as const)(
+      "discards a pre-commit snapshot delivered %s the receipt",
+      async (order) => {
+        const { state, getWorkState, receipt, pending } =
+          await startSettlement();
+        const read = new Deferred<WorkState>();
+        getWorkState.mockReturnValueOnce(read.promise);
+        const refresh = state.refreshWorkState!();
+        expect(getWorkState).toHaveBeenCalledOnce();
+        if (order === "before") {
+          read.resolve(queued("old"));
+          await refresh;
+        }
+        receipt.resolve();
+        await pending;
+        if (order === "after") {
+          read.resolve(queued("old"));
+          await refresh;
+        }
+        // Read the flags before peek can fetch another snapshot.
+        expect.soft(state.hasQueuedRuns()).toBe(false);
+        expect.soft(state.hasPendingWork()).toBe(false);
+        expect(state.acceptedInputPending!()).toBe(false);
+        expect(state.earliestAcceptedInputMs!()).toBeUndefined();
+        expect(await state.peekQueuedRun!()).toBeNull();
+      },
+    );
+
+    it.each(["wake", "trusted", "refresh"] as const)(
+      "keeps a new %s visible when the previous unavailable settlement returns late",
+      async (source) => {
+        const clock = vi.spyOn(performance, "now").mockReturnValue(10);
+        onTestFinished(() => {
+          clock.mockRestore();
+        });
+        const { state, getWorkState, receipt, pending } =
+          await startSettlement();
+        expect(state.earliestAcceptedInputMs!()).toBe(10);
+        clock.mockReturnValue(20);
+        if (source === "trusted") {
+          await state.enqueueTrustedTurn([message("new-input")]);
+        } else {
+          getWorkState.mockResolvedValueOnce(queued("new"));
+          if (source === "wake") state.noteQueuedRun!();
+          else await state.refreshWorkState!();
+        }
+        receipt.resolve();
+        await pending;
+        expect(state.hasQueuedRuns()).toBe(true);
+        expect(state.hasPendingWork()).toBe(true);
+        expect(state.acceptedInputPending!()).toBe(source === "trusted");
+        expect(state.earliestAcceptedInputMs!()).toBe(
+          source === "trusted" ? 20 : undefined,
+        );
+        expect(await state.peekQueuedRun!()).toMatchObject({ runId: "new" });
+        expect(getWorkState).toHaveBeenCalledTimes(
+          source === "trusted" ? 0 : 1,
+        );
+      },
+    );
+
+    it("keeps acceptance and permits a pending read when settlement fails", async () => {
+      const { state, getWorkState, receipt, pending } = await startSettlement();
+      const read = new Deferred<WorkState>();
+      getWorkState.mockReturnValueOnce(read.promise);
+      const refresh = state.refreshWorkState!();
+      const error = new TeamHubRuntimeStateError(503, "Unavailable");
+      receipt.reject(error);
+      await expect(pending).rejects.toBe(error);
+      expect(state.acceptedInputPending!()).toBe(true);
+      expect(await state.peekQueuedRun!()).toMatchObject({ runId: "old" });
+      read.resolve(queued("new"));
+      await refresh;
+      expect(await state.peekQueuedRun!()).toMatchObject({ runId: "new" });
+    });
+
+    it("rechecks overlapping reads once when new work arrives before the receipt", async () => {
+      const { state, getWorkState, receipt, pending } = await startSettlement();
+      const read = new Deferred<WorkState>();
+      const committed = {
+        ...queued("new"),
+        waiting_input_ids: ["new-input"],
+        max_input_sequence: "3",
+      };
+      getWorkState
+        .mockReturnValueOnce(read.promise)
+        .mockReturnValueOnce(read.promise)
+        .mockResolvedValue(committed);
+      const first = state.refreshWorkState!();
+      const second = state.refreshWorkState!();
+      expect(getWorkState).toHaveBeenCalledTimes(2);
+      receipt.resolve();
+      await pending;
+      expect(state.hasPendingWork()).toBe(false);
+      read.resolve(committed);
+      await Promise.all([first, second]);
+      expect(state.hasQueuedRuns()).toBe(true);
+      expect(state.hasPendingWork()).toBe(true);
+      expect(state.acceptedInputPending!()).toBe(false);
+      expect(state.observedWaitingInputIds!()).toEqual(["new-input"]);
+      expect(await state.peekQueuedRun!()).toMatchObject({ runId: "new" });
+      expect(getWorkState).toHaveBeenCalledTimes(3);
+    });
+
+    it.each(["wake", "trusted", "refresh", "close"] as const)(
+      "does not recheck over a newer %s",
+      async (event) => {
+        const { state, getWorkState, receipt, pending } =
+          await startSettlement();
+        const read = new Deferred<WorkState>();
+        getWorkState.mockReturnValueOnce(read.promise);
+        const refresh = state.refreshWorkState!();
+        receipt.resolve();
+        await pending;
+        if (event === "wake") state.noteQueuedRun!();
+        if (event === "trusted")
+          await state.enqueueTrustedTurn([message("new-input")]);
+        if (event === "refresh") await state.refreshWorkState!();
+        if (event === "close") await state.close();
+        read.resolve(queued("old"));
+        await refresh;
+        expect(getWorkState).toHaveBeenCalledTimes(event === "refresh" ? 2 : 1);
+        expect(state.hasQueuedRuns()).toBe(
+          event === "wake" || event === "trusted",
+        );
+        expect(state.acceptedInputPending!()).toBe(event === "trusted");
+      },
+    );
+
+    it.each(["none", "wake", "trusted"] as const)(
+      "keeps newer work when the single recheck fails (arrival: %s)",
+      async (arrival) => {
+        const { state, getWorkState, receipt, pending } =
+          await startSettlement();
+        const read = new Deferred<WorkState>();
+        const checking = new Deferred();
+        const recheck = new Deferred<WorkState>();
+        getWorkState
+          .mockReturnValueOnce(read.promise)
+          .mockImplementationOnce(() => {
+            checking.resolve();
+            return recheck.promise;
+          });
+        const refresh = state.refreshWorkState!();
+        receipt.resolve();
+        await pending;
+        read.resolve(queued("old"));
+        await Promise.race([checking.promise, refresh]);
+        expect(getWorkState).toHaveBeenCalledTimes(2);
+        if (arrival === "wake") state.noteQueuedRun!();
+        if (arrival === "trusted")
+          await state.enqueueTrustedTurn([message("new-input")]);
+        const error = new TeamHubRuntimeStateError(503, "Unavailable");
+        recheck.reject(error);
+        await expect(refresh).rejects.toBe(error);
+        expect(state.hasPendingWork()).toBe(arrival !== "none");
+        expect(state.hasQueuedRuns()).toBe(arrival !== "none");
+        expect(state.acceptedInputPending!()).toBe(arrival === "trusted");
+        expect(getWorkState).toHaveBeenCalledTimes(2);
+        getWorkState.mockResolvedValueOnce(queued("new"));
+        if (arrival === "none") await state.refreshWorkState!();
+        expect(await state.peekQueuedRun!()).toMatchObject({ runId: "new" });
+        expect(getWorkState).toHaveBeenCalledTimes(
+          arrival === "trusted" ? 2 : 3,
+        );
+      },
+    );
+
+    it("drops cached steers on cancellation but accepts its late read of new work", async () => {
+      const { state, getWorkState, receipt, pending } = await startSettlement({
+        cachedSteer: true,
+      });
+      const reading = new Deferred();
+      const read = new Deferred<WorkState>();
+      getWorkState
+        .mockImplementationOnce(() => {
+          reading.resolve();
+          return read.promise;
+        })
+        .mockResolvedValue(queued("new"));
+      const cancel = state.cancelLocalRun("old");
+      await reading.promise;
+      receipt.resolve();
+      await pending;
+      expect.soft(state.hasPendingWork()).toBe(false);
+      expect.soft(state.takeMessageSteers!()).toEqual([]);
+      read.resolve(queued("new"));
+      await expect(cancel).resolves.toBe("already_terminal");
+      expect(state.hasQueuedRuns()).toBe(true);
+      expect(await state.peekQueuedRun!()).toMatchObject({ runId: "new" });
+      expect(getWorkState).toHaveBeenCalledTimes(2);
+    });
+
+    it.each([
+      [0, "new-steer", false, true],
+      [0, "new-steer", true, true],
+      [1, "new-steer", false, true],
+      [1, "old-steer", false, false],
+    ] as const)(
+      "reconciles %i settled steers when a read lists %s (sequence only: %s)",
+      async (count, id, sequenceOnly, keep) => {
+        const { state, getWorkState, receipt, pending } = await startSettlement(
+          { settledSteers: count, sequenceOnly },
+        );
+        getWorkState.mockResolvedValueOnce(steering(id));
+        await state.refreshWorkState!();
+        receipt.resolve();
+        await pending;
+        expect(state.hasPendingWork()).toBe(keep);
+        expect(state.hasQueuedRuns()).toBe(false);
+        expect(state.acceptedInputPending!()).toBe(false);
+        expect(state.takeMessageSteers!().map((s) => s.inputId)).toEqual(
+          keep ? [id] : [],
+        );
+      },
+    );
+  });
+
   it.each(["trusted", "steer"] as const)(
     "retains the %s acceptance baseline across refresh failure and retry, but not a restart",
     async (kind) => {
@@ -506,6 +814,154 @@ describe("TeamHub Context Runtime state", () => {
       }
     },
   );
+
+  describe("slash steer enqueue recovery", () => {
+    const messageSteer = {
+      input_id: "input-goal",
+      sequence: "9",
+      source_kind: "inbox" as const,
+      source_inbox_id: "room:one",
+      status: "steering" as const,
+      steer_group_id: "steer-goal",
+      payload: {
+        messageId: "input-goal",
+        rawMessage: "Ship it",
+        segments: [{ type: "text", content: "Ship it" }],
+        runtimeDirectives: { commands: ["goal"], prompt_body: "Ship it" },
+      },
+    };
+
+    it("waits for a read started after each failure before retrying the same group", async () => {
+      let pending: Promise<void> | undefined;
+      let attempts = 0;
+      const fetch = vi.fn<typeof globalThis.fetch>(async () => {
+        if (++attempts <= 3) return new Response(null, { status: 503 });
+        if (attempts <= 6) throw new DOMException("Timed out", "TimeoutError");
+        return Response.json({ run_id: "run-goal" });
+      });
+      const { enqueueSteer } = createTeamHubRuntimeStateClient({
+        baseUrl: "https://teamhub.invalid",
+        serviceToken: "test",
+        fetch,
+      });
+      const { state } = await terminalFixture({
+        enqueueSteer,
+        getWorkState: async () => {
+          await pending;
+          const queued = attempts === 7;
+          return {
+            has_pending_work: true,
+            has_queued_runs: queued,
+            message_steers: queued ? [] : [messageSteer],
+          };
+        },
+      });
+      try {
+        for (const status of [503, null]) {
+          const [steer] = state.takeMessageSteers!();
+          expect(steer?.message.runtimeDirectives).toEqual(
+            messageSteer.payload.runtimeDirectives,
+          );
+          let release!: () => void;
+          pending = new Promise<void>((resolve) => {
+            release = resolve;
+          });
+          const earlier = state.refreshWorkState!();
+          await expect(
+            state.enqueueSteer(steer!.groupId, [steer!.message]),
+          ).rejects.toMatchObject({ status });
+          expect(state.takeMessageSteers!()).toEqual([]);
+          release();
+          await earlier;
+          expect(state.takeMessageSteers!()).toEqual([]);
+          const invalidated = state.refreshWorkState!();
+          state.noteQueuedRun!();
+          await invalidated;
+          expect(state.hasQueuedRuns()).toBe(true);
+          expect(state.takeMessageSteers!()).toEqual([]);
+          await state.refreshWorkState!();
+        }
+        const [retry] = state.takeMessageSteers!();
+        expect(retry?.message.runtimeDirectives).toEqual(
+          messageSteer.payload.runtimeDirectives,
+        );
+        expect(state.takeMessageSteers!()).toEqual([]);
+        await state.enqueueSteer(retry!.groupId, [retry!.message]);
+        expect(state.takeMessageSteers!()).toEqual([]);
+        expect(fetch).toHaveBeenCalledTimes(7);
+        const bodies = fetch.mock.calls.map(([, init]) => init?.body);
+        expect(new Set(bodies).size).toBe(1);
+        expect(JSON.parse(bodies[0] as string)).toMatchObject({
+          group_id: messageSteer.steer_group_id,
+        });
+      } finally {
+        await state.close();
+      }
+    });
+
+    const unavailable = new TeamHubRuntimeStateError(503, "Unavailable");
+    const plain = { ...messageSteer.payload, runtimeDirectives: undefined };
+    const other = {
+      ...plain,
+      runtimeDirectives: { runtime: "antigravity", commands: ["goal"] },
+    };
+    it.each([
+      ["consumed", {}, null, unavailable],
+      ["assigned", {}, { local_run_id: "run-other" }, unavailable],
+      ["other inbox", {}, { source_inbox_id: "room:two" }, unavailable],
+      ["other input", {}, { input_id: "other" }, unavailable],
+      ["ordinary text", { payload: plain }, {}, unavailable],
+      ["other runtime", { payload: other }, {}, unavailable],
+      ["changed command owner", {}, { payload: other }, unavailable],
+      [
+        "already assigned",
+        { local_run_id: "prior-run" },
+        { local_run_id: undefined },
+        unavailable,
+      ],
+      [
+        "permanent",
+        {},
+        {},
+        new TeamHubRuntimeStateError(503, "Not retryable", undefined, false),
+      ],
+      ["aborted", {}, {}, new DOMException("Stopped", "AbortError")],
+    ] as const)(
+      "does not redispatch a failed enqueue (%s)",
+      async (_, before, after, error) => {
+        const initial = { ...messageSteer, ...before };
+        let changed = false;
+        const { state } = await terminalFixture({
+          getWorkState: async () => ({
+            has_pending_work: true,
+            has_queued_runs: changed && after === null,
+            message_steers: !changed
+              ? [initial]
+              : after
+                ? [{ ...initial, ...after }]
+                : [],
+          }),
+          enqueueSteer: async () => {
+            throw error;
+          },
+        });
+        try {
+          const steer = state.takeMessageSteers!()[0]!;
+          await expect(
+            state.enqueueSteer(steer.groupId, [steer.message]),
+          ).rejects.toBe(error);
+          // Another read can supersede an eligible retry before the executor takes it.
+          await state.refreshWorkState!();
+          changed = true;
+          await state.refreshWorkState!();
+          expect(state.takeMessageSteers!()).toEqual([]);
+          expect(state.hasQueuedRuns()).toBe(after === null);
+        } finally {
+          await state.close();
+        }
+      },
+    );
+  });
 
   it("hands each Message steer of a work-state read out once", async () => {
     const steer = (groupId: string, runId?: string) => ({

@@ -575,6 +575,9 @@ export function DesktopUpdateRuntime() {
     if (!api) return;
     const offUpdate = registerDesktopUpdatePanelOpener((options) => {
       if (options?.mode === "sheet") {
+        if (stateRef.current?.kind === "downloading") {
+          void api.check().catch(() => undefined);
+        }
         openPanelAndClearToast();
         return;
       }
@@ -1062,8 +1065,17 @@ export function DesktopUpdateRuntime() {
           data-state={orbKind}
           data-testid="desktop-update-orb"
           onClick={() => {
-            if (open) setOpen(false);
-            else openPanelAndClearToast();
+            if (open) {
+              setOpen(false);
+            } else {
+              // Promote an in-flight background download when the user inspects
+              // its progress sheet so an interruption surfaces a retryable
+              // failure instead of reverting to idle ("LingerX is up to date").
+              if (state?.kind === "downloading") {
+                void api.check().catch(() => undefined);
+              }
+              openPanelAndClearToast();
+            }
           }}
           type="button"
         >

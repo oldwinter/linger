@@ -10,6 +10,10 @@ import type { DesktopUnifiedGatewayStatus } from "@/app/desktop-shell";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
+import {
+  handleRovingKeyDown,
+  resolveRovingTabStopIndex,
+} from "@/components/ui/roving-focus";
 import { showToast } from "@/components/ui/toast-store";
 import { useT } from "@/i18n/use-translation";
 import { writeClipboardText } from "@/lib/clipboard";
@@ -108,6 +112,7 @@ export function ApiDocsDrawer({
             t(m.presetCherryManageHint, { url, model }),
           sdkChatComment: t(m.presetSdkChatComment),
           sdkResponsesComment: t(m.presetSdkResponsesComment),
+          sdkImagesComment: t(m.presetSdkImagesComment),
           curlListComment: t(m.presetCurlListComment),
           curlChatComment: t(m.presetCurlChatComment),
           curlResponsesComment: t(m.presetCurlResponsesComment),
@@ -115,6 +120,7 @@ export function ApiDocsDrawer({
           curlEmbeddingsComment: t(m.presetCurlEmbeddingsComment),
           curlTranscriptionsComment: t(m.presetCurlTranscriptionsComment),
           curlSpeechComment: t(m.presetCurlSpeechComment),
+          curlImagesComment: t(m.presetCurlImagesComment),
         },
       }),
     [effectivePort, defaultModelId, revealedKey, t],
@@ -190,6 +196,11 @@ export function ApiDocsDrawer({
       id: "speech",
       method: "POST",
       url: status.endpoints.audioSpeech ?? `${baseV1}/audio/speech`,
+    },
+    {
+      id: "images",
+      method: "POST",
+      url: status.endpoints.imagesGenerations ?? `${baseV1}/images/generations`,
     },
   ];
 
@@ -310,8 +321,15 @@ export function ApiDocsDrawer({
             className="flex flex-wrap gap-1.5"
             role="tablist"
           >
-            {presets.map((preset) => {
+            {presets.map((preset, index) => {
               const selected = preset.id === selectedPreset.id;
+              const selectedIndex = presets.findIndex(
+                (entry) => entry.id === selectedPreset.id,
+              );
+              const tabStopIndex = resolveRovingTabStopIndex(
+                presets,
+                selectedIndex,
+              );
               return (
                 <button
                   aria-selected={selected}
@@ -324,7 +342,17 @@ export function ApiDocsDrawer({
                   data-testid={`gateway-docs-tab-${preset.id}`}
                   key={preset.id}
                   onClick={() => setActivePreset(preset.id)}
+                  onKeyDown={(event) => {
+                    handleRovingKeyDown(event, {
+                      containerSelector: '[role="tablist"]',
+                      currentIndex: index,
+                      itemSelector: '[role="tab"]',
+                      items: presets,
+                      onSelect: (nextPreset) => setActivePreset(nextPreset.id),
+                    });
+                  }}
                   role="tab"
+                  tabIndex={index === tabStopIndex ? 0 : -1}
                   type="button"
                 >
                   {t(preset.label)}

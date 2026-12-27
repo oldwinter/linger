@@ -67,6 +67,7 @@ function isConnectedAppRejection(error: unknown): boolean {
         "provider_key_required",
         "tool_not_found",
         "provider_auth_failed",
+        "outbound_circuit_open",
         "operation_forbidden",
         "agent_credential_invalid",
         "forbidden",

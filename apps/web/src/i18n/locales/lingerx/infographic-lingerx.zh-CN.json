@@ -1,0 +1,31 @@
+{
+  "infographicLingerx": {
+    "badge": "信息图",
+    "canvasLabel": "已渲染的信息图",
+    "cardHint": "Ctrl/Cmd + 滚轮缩放 · 拖拽平移",
+    "closeFullscreen": "关闭全屏预览",
+    "copiedPng": "已复制 2 倍高清 PNG",
+    "copiedSource": "已复制信息图源码",
+    "copyPng": "复制 2 倍高清 PNG",
+    "copySource": "复制信息图源码",
+    "diagram": "图形",
+    "downloadedPngFallback": "剪贴板不可用，已下载 infographic@2x.png",
+    "downloadSvg": "下载信息图 SVG",
+    "exportFailed": "无法导出信息图",
+    "fitView": "重置缩放",
+    "fullscreenDialogLabel": "信息图全屏预览",
+    "fullscreenHint": "滚轮缩放 · 拖拽平移 · 按 Esc 关闭",
+    "incompleteFallback": "信息图语法未完整，已展示源码",
+    "openFullscreen": "全屏预览信息图",
+    "outputNotSanitized": "信息图输出无法完成安全清理。",
+    "outputTooLarge": "信息图输出结果过大，无法安全显示。",
+    "rendering": "正在渲染信息图…",
+    "runtimeDidNotLoad": "信息图预览运行时加载失败。",
+    "source": "源码",
+    "sourceTooLarge": "信息图源码过大，无法安全预览。",
+    "timedOut": "信息图预览渲染超时。",
+    "viewToggleGroup": "信息图视图模式",
+    "zoomIn": "放大信息图",
+    "zoomOut": "缩小信息图"
+  }
+}

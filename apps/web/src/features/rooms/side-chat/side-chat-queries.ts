@@ -83,13 +83,6 @@ export function roomSideChatsQueryOptions(
   includeArchived = false,
   kind?: SideChatQueryKind,
 ) {
-  const query =
-    includeArchived || kind
-      ? {
-          ...(includeArchived ? { include_archived: true } : {}),
-          ...(kind ? { kind } : {}),
-        }
-      : undefined;
   return queryOptions<TeamHubSideChatList>({
     queryKey: roomSideChatsQueryKey(
       tenantId,
@@ -98,19 +91,33 @@ export function roomSideChatsQueryOptions(
       kind,
     ),
     queryFn: ({ signal }) =>
-      teamHubData(
-        client.api.GET("/v0/rooms/{roomId}/side-chats", {
-          params: {
-            path: { roomId: directRoomId },
-            query,
-          },
-          signal,
-        }),
-      ),
+      fetchRoomSideChats(client, directRoomId, includeArchived, kind, signal),
     staleTime: 5_000,
     refetchInterval: 10_000,
     refetchIntervalInBackground: false,
   });
+}
+
+export function fetchRoomSideChats(
+  client: TeamHubClient,
+  directRoomId: string,
+  includeArchived = false,
+  kind?: SideChatQueryKind,
+  signal?: AbortSignal,
+) {
+  const query =
+    includeArchived || kind
+      ? {
+          ...(includeArchived ? { include_archived: true } : {}),
+          ...(kind ? { kind } : {}),
+        }
+      : undefined;
+  return teamHubData(
+    client.api.GET("/v0/rooms/{roomId}/side-chats", {
+      params: { path: { roomId: directRoomId }, query },
+      signal,
+    }),
+  );
 }
 
 export async function deleteRoomSideChat(

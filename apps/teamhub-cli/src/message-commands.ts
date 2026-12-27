@@ -46,6 +46,7 @@ import {
   messageCardInputSchema,
   messageSendInputSchema,
   messageSendOutputSchema,
+  messageSendTargetHelp,
   messageReadInputSchema,
   messageReadOutputSchema,
   messageSearchInputSchema,
@@ -704,8 +705,7 @@ export const messageCommandDefinitions: readonly CommandDefinition[] = [
     command: ["message", "send"],
     toolName: "send_message",
     unavailableInTask: reportInFinalReply,
-    description:
-      "Send one message and optional resources, or coordinate privately.",
+    description: "Send a message and optional resources to a Room or Thread.",
     readOnly: false,
     schema: true,
     defaultTarget: "room-or-task",
@@ -738,7 +738,7 @@ export const messageCommandDefinitions: readonly CommandDefinition[] = [
       },
     },
     notes: [
-      "Messages go to the configured Room or Task by default; use --thread <id> for a Thread inside that Room.",
+      messageSendTargetHelp,
       'Complete message: {"segments":[...]}; 1-1000 ordered segments.',
       "text: content. reference: content, target, target_type=user|agent.",
       "document: document_id + content, optional presentation=inline|card|canvas (canvas also opens it in the side panel of people viewing the Room); OR content-path + optional content/mode=document|file|tree.",

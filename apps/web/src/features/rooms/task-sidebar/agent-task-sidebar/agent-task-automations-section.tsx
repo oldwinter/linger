@@ -23,6 +23,8 @@ import type {
 } from "@/features/teamhub/teamhub-types";
 import { formatLocale } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
+import { uxA11yW2Messages as uxa } from "@/i18n/ux-a11y-w2.messages";
+import { compactAriaTarget } from "@/lib/aria-target";
 import { cn } from "@/lib/cn";
 
 import { agentMemoryQueryOptions } from "../../members/agent-memory-panel";
@@ -373,9 +375,20 @@ export function AgentTaskAutomationsSection({
                 <span className="pointer-events-none absolute inset-y-0 right-0 z-10 flex items-center rounded-r-sm bg-[linear-gradient(to_right,transparent,hsl(var(--town-accent))_18px)] pr-1 pl-6 opacity-0 transition-opacity duration-150 motion-reduce:transition-none group-hover/routine:pointer-events-auto group-hover/routine:opacity-100 group-focus-within/routine:pointer-events-auto group-focus-within/routine:opacity-100">
                   <span className="inline-flex items-center gap-0.5 rounded-md bg-popover p-px shadow-sm ring-1 ring-border">
                     <button
-                      aria-label={t(
-                        routine.enabled ? m.routinePause : m.routineResume,
-                      )}
+                      aria-label={
+                        compactAriaTarget(title)
+                          ? t(
+                              routine.enabled
+                                ? uxa.pauseRoutineTarget
+                                : uxa.resumeRoutineTarget,
+                              { name: compactAriaTarget(title) },
+                            )
+                          : t(
+                              routine.enabled
+                                ? m.routinePause
+                                : m.routineResume,
+                            )
+                      }
                       className="flex size-6 items-center justify-center rounded-[5px] text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground focus-visible:bg-secondary focus-visible:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-40"
                       disabled={togglingIds.has(routine.id)}
                       onClick={() => handleToggleRoutine(routine)}

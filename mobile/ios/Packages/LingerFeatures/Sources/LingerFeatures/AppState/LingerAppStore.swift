@@ -753,6 +753,10 @@ public final class LingerAppStore {
         modeSession.effectiveMode
     }
 
+    public var layoutPolicy: InterfaceLayoutPolicy {
+        modeSession.policy
+    }
+
     public var isSimpleMode: Bool {
         modeSession.isSimple
     }
@@ -908,18 +912,7 @@ public final class LingerAppStore {
     }
 
     public var canShowModeInvitation: Bool {
-        guard !dismissedModeInvitation, modeSession.isSimple, modeSession.invitation() != nil else {
-            return false
-        }
-        return InterfaceModeStore.canShowInvitation(
-            route: route,
-            core: core,
-            roomsScope: roomsScope,
-            liveScope: liveScope,
-            busy: isBusy,
-            isRefreshing: isRefreshing,
-            hasToastOrError: toastMessage != nil || bannerError != nil
-        )
+        false
     }
 
     public var totalPendingCount: Int {
@@ -1399,17 +1392,21 @@ public final class LingerAppStore {
         }
     }
 
-    public func previewExpertMode() {
-        modeSession.previewExpert()
-        dismissedModeInvitation = true
+    @discardableResult
+    public func toggleInterfaceMode() -> InterfaceMode {
+        let next = interfaceMode.toggled
+        setInterfaceMode(next)
+        return next
     }
 
+    @available(*, deprecated, message: "Temporary preview bar is retired; use setInterfaceMode(.expert) directly.")
+    public func previewExpertMode() {
+        setInterfaceMode(.expert)
+    }
+
+    @available(*, deprecated, message: "Temporary preview bar is retired; use setInterfaceMode(.simple) directly.")
     public func returnToSimpleMode() {
-        modeSession.returnToSimple()
-        let visible = RootTab.visibleBottomTabs(simpleMode: modeSession.isSimple, active: activeTab)
-        if !visible.contains(activeTab) {
-            activeTab = .rooms
-        }
+        setInterfaceMode(.simple)
     }
 
     private func rebindModeSession() {

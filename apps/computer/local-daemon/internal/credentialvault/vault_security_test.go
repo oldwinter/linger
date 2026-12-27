@@ -407,6 +407,7 @@ func TestEncryptedVaultAtRestAndDomainIsolation(t *testing.T) {
 		"backend":           BackendSafeStorage,
 	})
 	uReq := httptest.NewRequest(http.MethodPost, "/credential-vault/unlock", bytes.NewReader(unlockBody))
+	uReq.Header.Set("Content-Type", "application/json")
 	uRec := httptest.NewRecorder()
 	handler.ServeHTTP(uRec, uReq)
 	if uRec.Code != http.StatusOK {
@@ -414,6 +415,7 @@ func TestEncryptedVaultAtRestAndDomainIsolation(t *testing.T) {
 	}
 
 	clearReq := httptest.NewRequest(http.MethodPost, "/credential-vault/clear", bytes.NewReader([]byte(`{}`)))
+	clearReq.Header.Set("Content-Type", "application/json")
 	clearRec := httptest.NewRecorder()
 	handler.ServeHTTP(clearRec, clearReq)
 	if clearRec.Code != http.StatusOK {

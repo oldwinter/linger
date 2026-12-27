@@ -30,7 +30,11 @@ teamhub docs comment reply <thread-id> --content 'Checked.' --json
 teamhub room collaborate --file ./team.md --json
 ```
 
-Messages go to the configured Room or Task by default; `--thread <thread-id>` picks a Thread in that Room, and `--alterego <task-id>` and `--meta <task-id>` are for permitted private collaboration. `message read --inbox` accepts `room:`, `thread:`, `task:`, `meta:` and `taskmeta:` addresses, so another authorized Room is read with `--inbox room:<room-id>`; a Meta reads a Task's public messages with `--inbox task:<task-id>`. Publishing files and submitting the message are one atomic operation. For complex ordered resources use `--message` or `--message-file` with an object holding the full `segments` array; private targets accept no uploads, media or segments. A structured mention in a message is written `[@name](user:actor_id)` or `[@name](agent:actor_id)`; a plain `@name` mentions no one.
+`message send` defaults to the configured Room. To send to a Thread in that Room, pass its bare ID with `--thread <thread-id>`. The command takes no positional target or `--inbox` option. In a Task, `message send` is unavailable even with `--thread`. Use `message read` for history and report in your final reply.
+
+`message read` defaults to the configured Room or Task. Its `--inbox` option accepts `room:`, `thread:`, `task:`, `meta:` and `taskmeta:` addresses. Use `--inbox room:<room-id>` to read another authorized Room. A Meta can read a Task's public messages with `--inbox task:<task-id>`.
+
+Publishing files and submitting the message are one atomic operation. For complex ordered resources use `--message` or `--message-file` with an object holding the full `segments` array. A structured mention in a message is written `[@name](user:actor_id)` or `[@name](agent:actor_id)`. A plain `@name` mentions no one.
 
 `room collaborate` publishes the Room's `team.md` and `room protocol` reads the current one. A Room where none has been published yet, the normal state of a new Room, is not an error: `room protocol` prints that no protocol has been published, and `--json` returns `published: false` with `revision: 0`.
 

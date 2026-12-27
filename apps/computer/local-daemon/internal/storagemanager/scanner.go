@@ -958,7 +958,8 @@ func scanRuntimeHomesRoot(
 			var reclaimable int64
 			if isActive {
 				stat.ActiveCount++
-			} else if isManagedDigest {
+			} else if isManagedDigest && !sub.Incomplete && !sub.Truncated {
+				// A partial scan can miss session activity that protects the whole home.
 				reclaimable = sub.Bytes
 				stat.ReclaimableBytes += reclaimable
 			}

@@ -56,6 +56,12 @@ export interface MessageActionReceipt {
   readonly roomId: string;
   readonly runId: string;
   readonly totalSteps: number;
+  /** Read/write buckets count attempts. Only confirmed steps may be described as completed. */
+  readonly incompleteSteps?: readonly {
+    readonly status: "failed" | "declined" | "unconfirmed";
+    readonly count: number;
+    readonly samples: readonly string[];
+  }[];
   readonly readItems: readonly ActionReceiptReadItem[];
   readonly writeItems: readonly ActionReceiptWriteItem[];
   readonly externalAppActions: readonly ActionReceiptExternalAppAction[];
@@ -71,6 +77,8 @@ export interface MessageActionReceipt {
   readonly unknownDestination?: boolean;
   /** First-hop bytes only. Never add these to confirmed off-device totals. */
   readonly proxy?: { readonly sent: number; readonly estimated: boolean };
+  /** Stable identity only. Runtime capabilities belong to the current assignment. */
+  readonly runtimeActor?: { readonly id: string; readonly tenantId: string };
 }
 
 const receiptsByMessageId = new Map<string, MessageActionReceipt>();

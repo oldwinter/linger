@@ -114,6 +114,7 @@ export interface DownloadWeChatMediaOptions {
   readonly imageOrdinal: number;
   readonly logger: JsonLogger;
   readonly fetchImpl: typeof fetch;
+  readonly abortSignal?: AbortSignal;
 }
 
 /** Downloads, validates, and AES-ECB-decrypts one inbound WeChat media item. */
@@ -174,11 +175,21 @@ export async function downloadWeChatMediaItem(
     return undefined;
   }
 
+  if (options.abortSignal?.aborted) {
+    return undefined;
+  }
+
   try {
+    const fetchSignal = options.abortSignal
+      ? AbortSignal.any([
+          AbortSignal.timeout(DEFAULT_CDN_TIMEOUT_MS),
+          options.abortSignal,
+        ])
+      : AbortSignal.timeout(DEFAULT_CDN_TIMEOUT_MS);
     const res = await options.fetchImpl(downloadUrl, {
       method: "GET",
       redirect: "error",
-      signal: AbortSignal.timeout(DEFAULT_CDN_TIMEOUT_MS),
+      signal: fetchSignal,
     });
     if (!res.ok) {
       await res.body?.cancel().catch(() => undefined);
@@ -221,6 +232,7 @@ export interface UploadWeChatMediaOptions {
   readonly media: OutboundChannelMedia;
   readonly logger: JsonLogger;
   readonly fetchImpl: typeof fetch;
+  readonly abortSignal?: AbortSignal;
 }
 
 export interface WeChatUploadedMedia {
@@ -279,6 +291,7 @@ export async function uploadWeChatMediaToCdn(
     timeoutMs: DEFAULT_API_TIMEOUT_MS,
     label: "getUploadUrl",
     fetchImpl: options.fetchImpl,
+    ...(options.abortSignal ? { abortSignal: options.abortSignal } : {}),
   });
   const uploadResp = JSON.parse(uploadUrlRaw) as GetUploadUrlResp;
   if (
@@ -331,18 +344,23 @@ export async function uploadWeChatMediaToCdn(
   }
 
   const ciphertext = encryptAesEcb(media.bytes, aeskey);
+  const timeoutSignal = AbortSignal.timeout(DEFAULT_CDN_TIMEOUT_MS);
+  const cdnSignal = options.abortSignal
+    ? AbortSignal.any([timeoutSignal, options.abortSignal])
+    : timeoutSignal;
   const cdnRes = await options.fetchImpl(cdnUrl, {
     method: "POST",
     headers: { "Content-Type": "application/octet-stream" },
     body: new Uint8Array(ciphertext),
     redirect: "error",
-    signal: AbortSignal.timeout(DEFAULT_CDN_TIMEOUT_MS),
+    signal: cdnSignal,
   });
   if (!cdnRes.ok) {
     await cdnRes.body?.cancel().catch(() => undefined);
     return {
       ok: false,
-      retryable: cdnRes.status >= 500,
+      retryable:
+        cdnRes.status === 408 || cdnRes.status === 429 || cdnRes.status >= 500,
       errorCode: "WECHAT_CDN_UPLOAD_FAILED",
     };
   }

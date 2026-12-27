@@ -33,6 +33,7 @@ import { useT } from "@/i18n/use-translation";
 import { writeClipboardText } from "@/lib/clipboard";
 import { cn } from "@/lib/cn";
 import { isImeComposition } from "@/lib/ime";
+import { getOpenModalDialogs } from "@/lib/modal-presence";
 import {
   roomDiagnosticsEnabled,
   setRoomDiagnosticsEnabled,
@@ -156,13 +157,15 @@ export function DebugPanelDrawer() {
     if (!isDrawerVisible) return;
     const drawer = drawerRef.current;
     const active = document.activeElement;
-    openerRef.current =
-      active instanceof HTMLElement &&
-      active !== document.body &&
-      active !== document.documentElement &&
-      !drawer?.contains(active)
-        ? active
-        : null;
+    // Strict Mode may replay this effect while focus is already in the drawer.
+    if (!drawer?.contains(active)) {
+      openerRef.current =
+        active instanceof HTMLElement &&
+        active !== document.body &&
+        active !== document.documentElement
+          ? active
+          : null;
+    }
     if (closeButtonRef.current) {
       closeButtonRef.current.focus();
     } else if (drawer) {
@@ -171,10 +174,10 @@ export function DebugPanelDrawer() {
     }
     return () => {
       const opener = openerRef.current;
-      openerRef.current = null;
       if (!opener) return;
       queueMicrotask(() => {
         if (drawer?.isConnected) return;
+        if (openerRef.current === opener) openerRef.current = null;
         const currentActive = document.activeElement;
         if (
           currentActive !== null &&
@@ -195,15 +198,27 @@ export function DebugPanelDrawer() {
   useEffect(() => {
     if (!isDrawerVisible) return;
     function onKeyDown(event: KeyboardEvent) {
+      if (
+        event.defaultPrevented ||
+        (event.key !== "Escape" && event.key !== "Tab")
+      )
+        return;
+      const drawer = drawerRef.current;
+      if (!drawer) return;
+      const active = document.activeElement;
+      // Native dialogs handle Escape through cancel after keydown has bubbled.
+      if (
+        getOpenModalDialogs().some(
+          (modal) => !modal.contains(drawer) && modal.contains(active),
+        )
+      )
+        return;
       if (event.key === "Escape") {
-        if (event.defaultPrevented || isImeComposition(event)) return;
+        if (isImeComposition(event)) return;
         event.preventDefault();
         closeDebugPanel();
         return;
       }
-      if (event.key !== "Tab") return;
-      const drawer = drawerRef.current;
-      if (!drawer) return;
       const focusables = getDrawerFocusables(drawer);
       if (focusables.length === 0) {
         event.preventDefault();
@@ -212,7 +227,6 @@ export function DebugPanelDrawer() {
       }
       const first = focusables[0]!;
       const last = focusables[focusables.length - 1]!;
-      const active = document.activeElement;
       if (event.shiftKey) {
         if (active === first || active === drawer || !drawer.contains(active)) {
           event.preventDefault();

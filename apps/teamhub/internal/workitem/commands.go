@@ -181,7 +181,11 @@ func (s *Service) TransitionForHuman(ctx context.Context, accountID, workItemID,
 	if err := createReplay(ctx, command.tx, command.actor.ID, operation, key, hash, workItemID, http.StatusOK, result.Value); err != nil {
 		return Result[Item]{}, err
 	}
-	return result, commitResult(ctx, command.tx, result)
+	if err := commitResult(ctx, command.tx, result); err != nil {
+		return Result[Item]{}, err
+	}
+	s.notifyWorkItemSettled(ctx, result.Value)
+	return result, nil
 }
 
 func (s *Service) SetArchivedForHuman(ctx context.Context, accountID, workItemID, key string, input VersionInput, archived bool) (Result[Item], error) {
@@ -250,7 +254,11 @@ func (s *Service) SetArchivedForHuman(ctx context.Context, accountID, workItemID
 	if err := createReplay(ctx, command.tx, command.actor.ID, operation, key, hash, workItemID, http.StatusOK, result.Value); err != nil {
 		return Result[Item]{}, err
 	}
-	return result, commitResult(ctx, command.tx, result)
+	if err := commitResult(ctx, command.tx, result); err != nil {
+		return Result[Item]{}, err
+	}
+	s.notifyWorkItemSettled(ctx, result.Value)
+	return result, nil
 }
 
 func (s *Service) beginHumanItemCommand(ctx context.Context, accountID, workItemID string) (humanItemCommand, error) {

@@ -182,8 +182,8 @@ export type SearchResult =
 const SIMPLE_MODE_HIDDEN_PLACE_IDS: ReadonlySet<string> = new Set([
   "connectors",
   "mcp",
+  "services",
   "skills",
-  "studio",
   "tools",
 ]);
 

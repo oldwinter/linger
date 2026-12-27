@@ -35,10 +35,13 @@ export function MailCardHeader({
 }) {
   const t = useT();
   const badge = readOnly ? (
-    <span className="card-hero-badge">
-      <Icon icon={SquareLock02Icon} size={12} />
-      {t(cardsMessages.readOnly)}
-    </span>
+    <>
+      <span className="card-hero-badge">
+        <Icon icon={SquareLock02Icon} size={12} />
+        {t(cardsMessages.readOnly)}
+      </span>
+      {action}
+    </>
   ) : (
     action
   );

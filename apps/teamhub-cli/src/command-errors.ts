@@ -136,6 +136,8 @@ const templates: Record<RemoteCode, string> = {
     "The file operation could not be completed; run this command again later.",
   service_upgrading:
     "TeamHub is upgrading; nothing was written—retry this command shortly.",
+  outbound_circuit_open:
+    "TeamHub's outbound circuit breaker paused requests to this application; nothing was sent—wait for retry_after_seconds before running this command again.",
 };
 
 /**
@@ -218,6 +220,7 @@ const exitCodes: Record<ErrorCode, 1 | 2 | 3 | 4 | 5> = {
   asset_unavailable: 1,
   unavailable: 1,
   service_upgrading: 1,
+  outbound_circuit_open: 1,
 };
 
 const templatesWithoutIssues: Partial<Record<RemoteCode, string>> = {

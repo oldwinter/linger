@@ -1280,8 +1280,14 @@ describe("Release workflow & packaging static gates", () => {
     expect(linuxJob?.services?.postgres?.image).toContain(
       "pgvector/pgvector:0.8.6-pg17-bookworm",
     );
-    expect(String(linuxJob?.env?.LINGER_P0_POSTGRES_ADMIN_URL ?? "")).toContain(
-      "postgres://teamhub:teamhub@127.0.0.1:5432/postgres",
+    expect(linuxRuns).toContain(
+      "LINGER_P0_POSTGRES_ADMIN_URL=postgres://teamhub:teamhub@127.0.0.1:${POSTGRES_PORT}/postgres",
+    );
+    const pgUrlStep = (linuxJob?.steps ?? []).find((s) =>
+      String(s.run ?? "").includes("LINGER_P0_POSTGRES_ADMIN_URL="),
+    );
+    expect(pgUrlStep?.env?.POSTGRES_PORT).toBe(
+      "${{ job.services.postgres.ports['5432'] }}",
     );
     expect(linuxRuns).toContain("go mod download");
     expect(linuxRuns).toContain("LINGER_P0_DAEMON_BINARY=");
@@ -1381,5 +1387,70 @@ describe("Release workflow & packaging static gates", () => {
     expect(rootPkg.scripts?.["test:e2e:upgrade-resume:live"]).toBe(
       "node scripts/ci/test-upgrade-resume-live.mjs",
     );
+  });
+
+  it("wires formal:check and evolution/evaluator-guard.mjs as required Linux fast gates in ci.yml (C9-4)", () => {
+    const ciYml = readWorkflow(".github/workflows/ci.yml");
+
+    const formalJob = ciYml.jobs?.formal_check;
+    expect(formalJob).toBeDefined();
+    expect(formalJob?.name).toBe("check (formal)");
+    expect(formalJob?.["runs-on"]).toBe("ubuntu-latest");
+    expect(String(formalJob?.if ?? "")).toContain("draft != true");
+    const formalSteps = formalJob?.steps ?? [];
+    expect(
+      formalSteps.some((step) =>
+        String(step.uses ?? "").startsWith("actions/setup-java@"),
+      ),
+    ).toBe(true);
+    const formalRestore = formalSteps.find(
+      (step) =>
+        step.id === "formal-tlc-cache" &&
+        String(step.uses ?? "").startsWith("actions/cache/restore@"),
+    );
+    expect(formalRestore).toBeDefined();
+    expect(String(formalRestore?.with?.path ?? "")).toContain(
+      "linger-formal-verification",
+    );
+    const formalSave = formalSteps.find((step) =>
+      String(step.uses ?? "").startsWith("actions/cache/save@"),
+    );
+    expect(formalSave).toBeDefined();
+    expect(String(formalSave?.if ?? "")).toContain(
+      "github.event_name == 'push' && github.ref == 'refs/heads/main'",
+    );
+    const formalRuns = formalSteps.map((s) => s.run ?? "").join("\n");
+    expect(formalRuns).toContain("pnpm formal:check");
+
+    const pruneNeeds = ciYml.jobs?.["prune-caches"]?.needs;
+    const pruneNeedsList = Array.isArray(pruneNeeds)
+      ? pruneNeeds
+      : pruneNeeds
+        ? [pruneNeeds]
+        : [];
+    expect(pruneNeedsList).toContain("formal_check");
+
+    const evalGuardJob = ciYml.jobs?.evaluator_guard;
+    expect(evalGuardJob).toBeDefined();
+    expect(evalGuardJob?.name).toBe("check (evaluator-guard)");
+    expect(evalGuardJob?.["runs-on"]).toBe("ubuntu-latest");
+    expect(String(evalGuardJob?.if ?? "")).toContain("draft != true");
+    const evalSteps = evalGuardJob?.steps ?? [];
+    const evalCheckout = evalSteps.find((step) =>
+      String(step.uses ?? "").startsWith("actions/checkout@"),
+    );
+    expect(evalCheckout?.with?.["fetch-depth"]).toBe(0);
+    const evalStep = evalSteps.find((step) =>
+      String(step.run ?? "").includes("evolution/evaluator-guard.mjs"),
+    );
+    expect(evalStep).toBeDefined();
+    expect(evalStep?.run).toContain('--base "$BASE"');
+    expect(evalStep?.run).toContain('--approved-label "$pr_labels"');
+    expect(evalStep?.run).toContain("/pulls/${PR_NUMBER}");
+    expect(evalStep?.env).toMatchObject({
+      EVENT_NAME: "${{ github.event_name }}",
+      PR_NUMBER: "${{ github.event.pull_request.number || '' }}",
+      GH_TOKEN: "${{ github.token }}",
+    });
   });
 });

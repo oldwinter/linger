@@ -56,6 +56,7 @@ import {
   hasUnseenEvolutionPulse,
   subscribeEvolutionAtlasChange,
 } from "@/features/evolution-atlas/evolution-atlas-storage";
+import { resolveDesktopUpdateFailurePhase } from "@/features/desktop-update/update-error-copy";
 import { useOptionalOnboardingLx } from "@/features/onboarding-lx/bridge";
 import { onboardingLxEntryMessages } from "@/features/onboarding-lx/onboarding-lx-entry.messages";
 import { interfaceLayoutMessages } from "@/features/rooms/interface-mode/interface-layout.messages";
@@ -104,8 +105,6 @@ interface UpdatePresentation {
   // Target version shown on the right only while an update is available/in flight.
   readonly version?: string;
   readonly tone?: "danger";
-  // Full error text for the tooltip when truncated.
-  readonly detail?: string;
   // Action executed when clicking the Updates row (fallback when update sheet is unmounted).
   readonly action?: "install" | "check";
   // An update waits for the person: avatar and Updates row carry an amber dot.
@@ -162,11 +161,10 @@ function updatePresentation(
     case "failed":
       return {
         status:
-          state.phase === "check"
-            ? t(m.checkFailed, { error: state.error })
-            : t(m.failed, { error: state.error }),
+          resolveDesktopUpdateFailurePhase(state) === "check"
+            ? t(m.checkFailed)
+            : t(m.failed),
         tone: "danger",
-        detail: state.error,
         action: "check",
         attention: false,
       };
@@ -556,7 +554,7 @@ export function AccountMenu({
       keepOpen: true,
       description: effectiveDescription,
       descriptionTone: effectiveDescriptionTone,
-      title: update.detail ?? effectiveDescription,
+      title: effectiveDescription,
       trailing,
       onSelect: (close) => {
         if (!isInlineCheckable) {

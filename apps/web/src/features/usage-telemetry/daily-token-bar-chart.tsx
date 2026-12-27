@@ -1,6 +1,7 @@
 import { type KeyboardEvent, useMemo, useRef, useState } from "react";
 
 import { formatCompactTokens } from "@/components/ui/telemetry-viz";
+import { canHandleRovingKey } from "@/lib/roving-key";
 import type { TeamHubTenantUsageDailyBucket } from "@/features/teamhub/teamhub-types";
 import { useT } from "@/i18n/use-translation";
 import { uxA11yW1Messages as a11y } from "@/i18n/ux-a11y-w1.messages";
@@ -144,6 +145,7 @@ export function DailyTokenBarChart({
   }
 
   function handleBarKeyDown(event: KeyboardEvent<SVGGElement>, index: number) {
+    if (!canHandleRovingKey(event.nativeEvent)) return;
     if (safeBuckets.length === 0) return;
     if (event.key === "ArrowRight") {
       event.preventDefault();

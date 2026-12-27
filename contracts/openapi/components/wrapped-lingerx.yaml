@@ -469,6 +469,250 @@ components:
         recommendedPalette:
           $ref: "#/components/schemas/WrappedPaletteId"
 
+    WrappedModelFamily:
+      type: string
+      enum:
+        - local
+        - claude
+        - openai
+        - gemini
+        - other
+      x-enum-varnames:
+        - WrappedModelFamilyLocal
+        - WrappedModelFamilyClaude
+        - WrappedModelFamilyOpenai
+        - WrappedModelFamilyGemini
+        - WrappedModelFamilyOther
+      description: Canonical model family grouping for Story Deck charts.
+
+    WrappedDeviceKind:
+      type: string
+      enum:
+        - laptop
+        - desktop
+        - server
+        - mobile
+      x-enum-varnames:
+        - WrappedDeviceKindLaptop
+        - WrappedDeviceKindDesktop
+        - WrappedDeviceKindServer
+        - WrappedDeviceKindMobile
+      description: Hardware form factor for connected user devices.
+
+    WrappedDailyActivity:
+      type: object
+      additionalProperties: false
+      required: [day, totalEvents, userMessages, agentEvents]
+      properties:
+        day:
+          type: string
+          description: Local calendar date (YYYY-MM-DD).
+        totalEvents:
+          type: integer
+          minimum: 0
+        userMessages:
+          type: integer
+          minimum: 0
+        agentEvents:
+          type: integer
+          minimum: 0
+
+    WrappedFamilyShareBucket:
+      type: object
+      additionalProperties: false
+      required: [start, totalRuns, local, claude, openai, gemini, other]
+      properties:
+        start:
+          type: string
+          description: Period bucket key (YYYY-MM for year period or YYYY-MM-DD for 30d period).
+        totalRuns:
+          type: integer
+          minimum: 0
+        local:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 1
+        claude:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 1
+        openai:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 1
+        gemini:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 1
+        other:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 1
+
+    WrappedMainModelDay:
+      type: object
+      additionalProperties: false
+      required: [day, model, family]
+      properties:
+        day:
+          type: string
+        model:
+          type: string
+        family:
+          $ref: "#/components/schemas/WrappedModelFamily"
+
+    WrappedMainModelRank:
+      type: object
+      additionalProperties: false
+      required: [model, family, isLocal, days, runs, tokens]
+      properties:
+        model:
+          type: string
+        family:
+          $ref: "#/components/schemas/WrappedModelFamily"
+        isLocal:
+          type: boolean
+        days:
+          type: integer
+          minimum: 0
+        runs:
+          type: integer
+          minimum: 0
+        tokens:
+          type: integer
+          format: int64
+          minimum: 0
+
+    WrappedDevice:
+      type: object
+      additionalProperties: false
+      required: [id, label, kind, status]
+      properties:
+        id:
+          type: string
+        label:
+          type: string
+        kind:
+          $ref: "#/components/schemas/WrappedDeviceKind"
+        status:
+          type: string
+
+    WrappedAgentFlow:
+      type: object
+      additionalProperties: false
+      required: [fromName, toName, count]
+      properties:
+        fromName:
+          type: string
+        toName:
+          type: string
+        count:
+          type: integer
+          minimum: 0
+
+    WrappedHighlightRoomDay:
+      type: object
+      additionalProperties: false
+      required: [day, count]
+      properties:
+        day:
+          type: string
+        count:
+          type: integer
+          minimum: 0
+
+    WrappedPeakWorkdaySegment:
+      type: object
+      additionalProperties: false
+      required: [label, hours, count]
+      properties:
+        label:
+          type: string
+        hours:
+          type: number
+          format: double
+          minimum: 0
+        count:
+          type: integer
+          minimum: 0
+
+    WrappedPeakWorkday:
+      type: object
+      additionalProperties: false
+      required: [day, agentHours, totalEvents, segments]
+      properties:
+        day:
+          type: string
+        agentHours:
+          type: number
+          format: double
+          minimum: 0
+        totalEvents:
+          type: integer
+          minimum: 0
+        segments:
+          type: array
+          items:
+            $ref: "#/components/schemas/WrappedPeakWorkdaySegment"
+
+    WrappedStoryData:
+      type: object
+      additionalProperties: false
+      required:
+        - dailyActivity
+        - familyTimeline
+        - mainModelDays
+        - mainModelRanking
+        - devices
+        - agentFlows
+        - highlightRoomDaily
+        - totalTokens
+        - estimatedCostUsd
+      properties:
+        dailyActivity:
+          type: array
+          items:
+            $ref: "#/components/schemas/WrappedDailyActivity"
+        familyTimeline:
+          type: array
+          items:
+            $ref: "#/components/schemas/WrappedFamilyShareBucket"
+        mainModelDays:
+          type: array
+          items:
+            $ref: "#/components/schemas/WrappedMainModelDay"
+        mainModelRanking:
+          type: array
+          items:
+            $ref: "#/components/schemas/WrappedMainModelRank"
+        devices:
+          type: array
+          items:
+            $ref: "#/components/schemas/WrappedDevice"
+        agentFlows:
+          type: array
+          items:
+            $ref: "#/components/schemas/WrappedAgentFlow"
+        highlightRoomDaily:
+          type: array
+          items:
+            $ref: "#/components/schemas/WrappedHighlightRoomDay"
+        peakWorkday:
+          $ref: "#/components/schemas/WrappedPeakWorkday"
+        totalTokens:
+          type: integer
+          format: int64
+          minimum: 0
+        estimatedCostUsd:
+          type: number
+          format: double
+          minimum: 0
+
     WrappedSummaryResponse:
       type: object
       additionalProperties: false
@@ -484,3 +728,5 @@ components:
           $ref: "#/components/schemas/WrappedLocalAutonomy"
         fingerprint:
           $ref: "#/components/schemas/WrappedFingerprint"
+        story:
+          $ref: "#/components/schemas/WrappedStoryData"

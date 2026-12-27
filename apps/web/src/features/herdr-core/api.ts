@@ -33,23 +33,43 @@ import type {
   HerdrCoreInterruptRequest,
   HerdrCoreInterruptResponse,
   HerdrCoreKeysRequest,
+  HerdrCoreLandedQuery,
+  HerdrCoreLandedResponse,
   HerdrCoreLaunchRequest,
   HerdrCoreLoginSession,
   HerdrCoreMachine,
   HerdrCoreMachinesResponse,
+  HerdrCoreModelsQuery,
+  HerdrCoreModelsResponse,
   HerdrCoreMutesPinsResponse,
   HerdrCoreMutesUpdateRequest,
+  HerdrCorePermissionModeRequest,
+  HerdrCorePermissionModeResponse,
   HerdrCorePinsUpdateRequest,
   HerdrCorePtyUsage,
   HerdrCorePutRequest,
   HerdrCorePutResponse,
   HerdrCoreReadResponse,
+  HerdrCoreRecapQuery,
+  HerdrCoreRecapRequest,
+  HerdrCoreRecapResponse,
+  HerdrCoreRepliesRequest,
+  HerdrCoreRepliesResponse,
   HerdrCoreRewindPointsQuery,
   HerdrCoreRewindPointsResponse,
   HerdrCoreRewindPreviewQuery,
   HerdrCoreRewindPreviewResponse,
   HerdrCoreRewindRequest,
   HerdrCoreRewindResponse,
+  HerdrCoreScheduledSendDeleteQuery,
+  HerdrCoreScheduledSendDeleteResponse,
+  HerdrCoreScheduledSendListQuery,
+  HerdrCoreScheduledSendListResponse,
+  HerdrCoreScheduledSendPutRequest,
+  HerdrCoreScheduledSendPutResponse,
+  HerdrCoreScheduleResumeDeleteResponse,
+  HerdrCoreScheduleResumeRequest,
+  HerdrCoreScheduleResumeResponse,
   HerdrCoreSearchQuery,
   HerdrCoreSearchResponse,
   HerdrCoreSendRequest,
@@ -278,6 +298,50 @@ export interface HerdrCoreClient {
     input: HerdrCorePinsUpdateRequest,
     signal?: AbortSignal,
   ): Promise<HerdrCoreMutesPinsResponse>;
+  listScheduledSends?(
+    query?: HerdrCoreScheduledSendListQuery,
+    signal?: AbortSignal,
+  ): Promise<HerdrCoreScheduledSendListResponse>;
+  putScheduledSend?(
+    input: HerdrCoreScheduledSendPutRequest,
+    signal?: AbortSignal,
+  ): Promise<HerdrCoreScheduledSendPutResponse>;
+  deleteScheduledSend?(
+    query: HerdrCoreScheduledSendDeleteQuery,
+    signal?: AbortSignal,
+  ): Promise<HerdrCoreScheduledSendDeleteResponse>;
+  scheduleResume?(
+    input: HerdrCoreScheduleResumeRequest,
+    signal?: AbortSignal,
+  ): Promise<HerdrCoreScheduleResumeResponse>;
+  deleteScheduledResume?(
+    address: string,
+    signal?: AbortSignal,
+  ): Promise<HerdrCoreScheduleResumeDeleteResponse>;
+  setPermissionMode?(
+    input: HerdrCorePermissionModeRequest,
+    signal?: AbortSignal,
+  ): Promise<HerdrCorePermissionModeResponse>;
+  listModels?(
+    query?: HerdrCoreModelsQuery,
+    signal?: AbortSignal,
+  ): Promise<HerdrCoreModelsResponse>;
+  getRecap?(
+    query: HerdrCoreRecapQuery,
+    signal?: AbortSignal,
+  ): Promise<HerdrCoreRecapResponse>;
+  generateRecap?(
+    input: HerdrCoreRecapRequest,
+    signal?: AbortSignal,
+  ): Promise<HerdrCoreRecapResponse>;
+  suggestReplies?(
+    input: HerdrCoreRepliesRequest,
+    signal?: AbortSignal,
+  ): Promise<HerdrCoreRepliesResponse>;
+  checkLanded?(
+    query: HerdrCoreLandedQuery,
+    signal?: AbortSignal,
+  ): Promise<HerdrCoreLandedResponse>;
 }
 
 export function getDesktopHerdrCoreApi(): DesktopHerdrCoreApi | undefined {
@@ -1989,6 +2053,265 @@ export function createHerdrCoreClient(
             body: input,
             signal,
           }),
+    listScheduledSends: async (query, signal) => {
+      const address = query?.address?.trim() || undefined;
+      const raw = await (teamHubApi
+        ? runTeamHub<HerdrCoreScheduledSendListResponse>(() =>
+            teamHubApi.GET(
+              "/api/v1/computers/{computerId}/herdr-core/scheduled-send",
+              {
+                params: {
+                  path: { computerId },
+                  ...(address ? { query: { address } } : {}),
+                },
+                signal,
+              },
+            ),
+          )
+        : requestJson<HerdrCoreScheduledSendListResponse>("/scheduled-send", {
+            query: address ? { address } : undefined,
+            signal,
+          }));
+      return {
+        items: Array.isArray(raw?.items) ? raw.items : [],
+      };
+    },
+    putScheduledSend: (input, signal) =>
+      teamHubApi
+        ? runTeamHub<HerdrCoreScheduledSendPutResponse>(() =>
+            teamHubApi.PUT(
+              "/api/v1/computers/{computerId}/herdr-core/scheduled-send",
+              {
+                params: { path: { computerId } },
+                body: input,
+                signal,
+              },
+            ),
+          )
+        : requestJson<HerdrCoreScheduledSendPutResponse>("/scheduled-send", {
+            method: "PUT",
+            body: input,
+            signal,
+          }),
+    deleteScheduledSend: (query, signal) => {
+      const id = query.id?.trim() || undefined;
+      const address = query.address?.trim() || undefined;
+      return teamHubApi
+        ? runTeamHub<HerdrCoreScheduledSendDeleteResponse>(() =>
+            teamHubApi.DELETE(
+              "/api/v1/computers/{computerId}/herdr-core/scheduled-send",
+              {
+                params: {
+                  path: { computerId },
+                  query: {
+                    ...(id ? { id } : {}),
+                    ...(address ? { address } : {}),
+                  },
+                },
+                signal,
+              },
+            ),
+          )
+        : requestJson<HerdrCoreScheduledSendDeleteResponse>("/scheduled-send", {
+            method: "DELETE",
+            query: {
+              ...(id ? { id } : {}),
+              ...(address ? { address } : {}),
+            },
+            signal,
+          });
+    },
+    scheduleResume: (input, signal) =>
+      teamHubApi
+        ? runTeamHub<HerdrCoreScheduleResumeResponse>(() =>
+            teamHubApi.POST(
+              "/api/v1/computers/{computerId}/herdr-core/schedule-resume",
+              {
+                params: { path: { computerId } },
+                body: input,
+                signal,
+              },
+            ),
+          )
+        : requestJson<HerdrCoreScheduleResumeResponse>("/schedule-resume", {
+            method: "POST",
+            body: input,
+            signal,
+          }),
+    deleteScheduledResume: (address, signal) =>
+      teamHubApi
+        ? runTeamHub<HerdrCoreScheduleResumeDeleteResponse>(() =>
+            teamHubApi.DELETE(
+              "/api/v1/computers/{computerId}/herdr-core/schedule-resume",
+              {
+                params: {
+                  path: { computerId },
+                  query: { address: address.trim() },
+                },
+                signal,
+              },
+            ),
+          )
+        : requestJson<HerdrCoreScheduleResumeDeleteResponse>(
+            "/schedule-resume",
+            {
+              method: "DELETE",
+              query: { address: address.trim() },
+              signal,
+            },
+          ),
+    setPermissionMode: (input, signal) =>
+      teamHubApi
+        ? runTeamHub<HerdrCorePermissionModeResponse>(() =>
+            teamHubApi.POST(
+              "/api/v1/computers/{computerId}/herdr-core/permission-mode",
+              {
+                params: { path: { computerId } },
+                body: input,
+                signal,
+              },
+            ),
+          )
+        : requestJson<HerdrCorePermissionModeResponse>("/permission-mode", {
+            method: "POST",
+            body: input,
+            signal,
+          }),
+    listModels: async (query, signal) => {
+      const agent = query?.agent?.trim() || undefined;
+      const cwd = query?.cwd?.trim() || undefined;
+      const fast = query?.fast === true ? true : undefined;
+      const raw = await (teamHubApi
+        ? runTeamHub<HerdrCoreModelsResponse>(() =>
+            teamHubApi.GET("/api/v1/computers/{computerId}/herdr-core/models", {
+              params: {
+                path: { computerId },
+                query: {
+                  ...(agent ? { agent } : {}),
+                  ...(cwd ? { cwd } : {}),
+                  ...(fast !== undefined ? { fast } : {}),
+                },
+              },
+              signal,
+            }),
+          )
+        : requestJson<HerdrCoreModelsResponse>("/models", {
+            query: {
+              ...(agent ? { agent } : {}),
+              ...(cwd ? { cwd } : {}),
+              ...(fast ? { fast: "1" } : {}),
+            },
+            signal,
+          }));
+      return {
+        ...(raw?.agent ? { agent: raw.agent } : {}),
+        models: Array.isArray(raw?.models) ? raw.models : [],
+        cached: Boolean(raw?.cached),
+        stale: Boolean(raw?.stale),
+        fetched_at: typeof raw?.fetched_at === "string" ? raw.fetched_at : "",
+      };
+    },
+    getRecap: (query, signal) =>
+      teamHubApi
+        ? runTeamHub<HerdrCoreRecapResponse>(() =>
+            teamHubApi.GET("/api/v1/computers/{computerId}/herdr-core/recap", {
+              params: {
+                path: { computerId },
+                query: {
+                  address: query.address.trim(),
+                  ...(typeof query.away_seconds === "number" &&
+                  Number.isFinite(query.away_seconds) &&
+                  query.away_seconds >= 0
+                    ? { away_seconds: Math.floor(query.away_seconds) }
+                    : {}),
+                },
+              },
+              signal,
+            }),
+          )
+        : requestJson<HerdrCoreRecapResponse>("/recap", {
+            query: {
+              address: query.address.trim(),
+              ...(typeof query.away_seconds === "number" &&
+              Number.isFinite(query.away_seconds) &&
+              query.away_seconds >= 0
+                ? { away_seconds: Math.floor(query.away_seconds) }
+                : {}),
+            },
+            signal,
+          }),
+    generateRecap: (input, signal) =>
+      teamHubApi
+        ? runTeamHub<HerdrCoreRecapResponse>(() =>
+            teamHubApi.POST("/api/v1/computers/{computerId}/herdr-core/recap", {
+              params: { path: { computerId } },
+              body: input,
+              signal,
+            }),
+          )
+        : requestJson<HerdrCoreRecapResponse>("/recap", {
+            method: "POST",
+            body: input,
+            signal,
+          }),
+    suggestReplies: async (input, signal) => {
+      const raw = await (teamHubApi
+        ? runTeamHub<HerdrCoreRepliesResponse>(() =>
+            teamHubApi.POST(
+              "/api/v1/computers/{computerId}/herdr-core/replies",
+              {
+                params: { path: { computerId } },
+                body: input,
+                signal,
+              },
+            ),
+          )
+        : requestJson<HerdrCoreRepliesResponse>("/replies", {
+            method: "POST",
+            body: input,
+            signal,
+          }));
+      return {
+        address: raw?.address ?? input.address,
+        turn: typeof raw?.turn === "number" ? raw.turn : 0,
+        replies: Array.isArray(raw?.replies)
+          ? raw.replies.filter(
+              (item): item is string =>
+                typeof item === "string" && item.trim().length > 0,
+            )
+          : [],
+        ...(typeof raw?.deduped === "boolean" ? { deduped: raw.deduped } : {}),
+        generated_at:
+          typeof raw?.generated_at === "string" ? raw.generated_at : "",
+      };
+    },
+    checkLanded: (query, signal) => {
+      const cwd = query.cwd.trim();
+      const branch = query.branch?.trim() || undefined;
+      const base = query.base?.trim() || undefined;
+      return teamHubApi
+        ? runTeamHub<HerdrCoreLandedResponse>(() =>
+            teamHubApi.GET("/api/v1/computers/{computerId}/herdr-core/landed", {
+              params: {
+                path: { computerId },
+                query: {
+                  cwd,
+                  ...(branch ? { branch } : {}),
+                  ...(base ? { base } : {}),
+                },
+              },
+              signal,
+            }),
+          )
+        : requestJson<HerdrCoreLandedResponse>("/landed", {
+            query: {
+              cwd,
+              ...(branch ? { branch } : {}),
+              ...(base ? { base } : {}),
+            },
+            signal,
+          });
+    },
   };
 }
 

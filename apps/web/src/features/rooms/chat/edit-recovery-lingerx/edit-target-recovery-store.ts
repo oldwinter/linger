@@ -67,7 +67,11 @@ type Listener = () => void;
 
 let editRecoveryEpoch = 0;
 let hydratedFromStorage = false;
-const entriesByKey = new Map<string, RecoveredEditDraftEntry>();
+// Keep the first draft readable by v1 clients. Only overflow needs a queue.
+interface StoredRecovery extends RecoveredEditDraftEntry {
+  readonly queued?: readonly RecoveredEditDraftEntry[];
+}
+const entriesByKey = new Map<string, StoredRecovery>();
 const listenersByKey = new Map<string, Set<Listener>>();
 const globalListeners = new Set<Listener>();
 
@@ -122,13 +126,12 @@ export function appendRecoveredDraftText(
   recoveredText: string,
 ): string {
   if (!existingDraft.trim()) return recoveredText;
-  const trimmedRight = existingDraft.replace(/[ \t]+$/u, "");
-  const separator = trimmedRight.endsWith("\n\n")
+  const separator = existingDraft.endsWith("\n\n")
     ? ""
-    : trimmedRight.endsWith("\n")
+    : existingDraft.endsWith("\n")
       ? "\n"
       : "\n\n";
-  return `${trimmedRight}${separator}${recoveredText}`;
+  return `${existingDraft}${separator}${recoveredText}`;
 }
 
 export function getEditRecoveryEpoch(): number {
@@ -241,9 +244,21 @@ function ensureHydrated(): void {
       if (!entry) continue;
       const canonicalKey = editRecoveryScopeKey(entry.scope);
       if (canonicalKey !== key) continue;
-      if (!entriesByKey.has(canonicalKey)) {
-        entriesByKey.set(canonicalKey, entry);
+      if (entriesByKey.has(canonicalKey)) continue;
+      const queued: RecoveredEditDraftEntry[] = [];
+      const overflow = (value as Record<string, unknown>).queued;
+      if (Array.isArray(overflow)) {
+        for (const rawEntry of overflow) {
+          const next = parseEntry(rawEntry);
+          if (
+            next?.status === "needs_action" &&
+            editRecoveryScopeKey(next.scope) === key
+          ) {
+            queued.push(next);
+          }
+        }
       }
+      entriesByKey.set(key, queued.length ? { ...entry, queued } : entry);
     }
   } catch {
     // Storage may be disabled or throw SecurityError; keep operating in memory.
@@ -366,42 +381,48 @@ export function recordRecoveredEditDraft(
   ensureHydrated();
   const key = editRecoveryScopeKey(scope);
   const clippedEdited = truncateRecoveredTextSafe(input.editedText);
-  const existing = entriesByKey.get(key);
-
-  // Deduplicate identical consecutive loss triggers for the same target & text.
+  const current = entriesByKey.get(key);
+  const last = current?.queued?.at(-1) ?? current;
   if (
-    existing &&
-    existing.targetId === input.targetId &&
-    existing.editedText === clippedEdited &&
-    existing.reason === input.reason
+    last &&
+    last.targetKind === input.targetKind &&
+    last.targetId === input.targetId &&
+    last.editedText === clippedEdited &&
+    last.reason === input.reason
   ) {
-    return existing;
+    return last;
   }
 
-  // If a prior unconsumed Tier 2 draft is still waiting, preserve both drafts
-  // losslessly rather than overwriting the earlier unsaved edit.
-  const combinedText =
-    existing &&
-    existing.status === "needs_action" &&
-    existing.editedText.trim() !== clippedEdited.trim()
-      ? truncateRecoveredTextSafe(
-          appendRecoveredDraftText(existing.editedText, clippedEdited),
-        )
-      : clippedEdited;
-
-  const entry: RecoveredEditDraftEntry = {
+  const existing = current?.status === "auto_backfilled" ? undefined : current;
+  const draft: RecoveredEditDraftEntry = {
     createdAt: Date.now(),
-    editedText: combinedText,
+    editedText: clippedEdited,
     id: createEntryId(),
     reason: input.reason,
     scope,
-    status:
-      existing && existing.status === "needs_action"
-        ? "needs_action"
-        : "pending",
+    status: existing ? "needs_action" : "pending",
     targetId: input.targetId,
     targetKind: input.targetKind,
   };
+  let entry: StoredRecovery = draft;
+  if (existing) {
+    // Two editors can unmount before the composer consumes either loss.
+    // Never truncate a second draft just to fit the first draft's budget.
+    const combined = appendRecoveredDraftText(
+      existing.editedText,
+      clippedEdited,
+    );
+    entry =
+      !existing.queued &&
+      existing.targetKind === draft.targetKind &&
+      combined.length <= MAX_RECOVERED_TEXT_CHARS
+        ? { ...draft, editedText: combined }
+        : {
+            ...existing,
+            status: "needs_action",
+            queued: [...(existing.queued ?? []), draft],
+          };
+  }
   entriesByKey.set(key, entry);
   persistAllEntries();
   notifyScope(key);
@@ -420,6 +441,9 @@ export function setRecoveredEditDraftStatus(
   const current = entriesByKey.get(key);
   if (!current || current.id !== entryId) return null;
   if (current.status === status) return current;
+  // A later loss can promote a pending draft to a manual queue before its
+  // original composer effect acknowledges the first draft.
+  if (current.status !== "pending") return null;
   const next: RecoveredEditDraftEntry = {
     ...current,
     status,
@@ -437,7 +461,14 @@ export function dismissRecoveredEditDraft(
   if (!scope) return;
   ensureHydrated();
   const key = editRecoveryScopeKey(scope);
-  if (!entriesByKey.delete(key)) return;
+  const current = entriesByKey.get(key);
+  if (!current) return;
+  const [next, ...rest] = current.queued ?? [];
+  if (next) {
+    entriesByKey.set(key, rest.length ? { ...next, queued: rest } : next);
+  } else {
+    entriesByKey.delete(key);
+  }
   persistAllEntries();
   notifyScope(key);
 }
@@ -497,60 +528,6 @@ export function subscribeActiveEditComposerContext(
   return () => {
     activeComposerListeners.delete(listener);
   };
-}
-
-function fallbackExecCommandCopy(text: string): boolean {
-  if (typeof document === "undefined" || !document.body) return false;
-  const previousFocus =
-    document.activeElement instanceof HTMLElement
-      ? document.activeElement
-      : null;
-  const textarea = document.createElement("textarea");
-  textarea.value = text;
-  textarea.setAttribute("readonly", "");
-  textarea.style.position = "fixed";
-  textarea.style.top = "-9999px";
-  textarea.style.left = "-9999px";
-  textarea.style.opacity = "0";
-  document.body.appendChild(textarea);
-  try {
-    textarea.focus({ preventScroll: true });
-    textarea.select();
-    textarea.setSelectionRange(0, text.length);
-    return (
-      typeof document.execCommand === "function" && document.execCommand("copy")
-    );
-  } catch {
-    return false;
-  } finally {
-    textarea.remove();
-    try {
-      previousFocus?.focus({ preventScroll: true });
-    } catch {
-      // Ignore focus restoration failures in detached nodes.
-    }
-  }
-}
-
-/**
- * Triggers clipboard copy synchronously inside the user's click gesture before
- * any `await` or dynamic import so Safari/iOS and non-HTTPS LAN contexts
- * preserve user-activation privileges.
- */
-export function copyTextSynchronously(text: string): boolean {
-  try {
-    const clipboard =
-      typeof navigator !== "undefined" ? navigator.clipboard : undefined;
-    if (clipboard && typeof clipboard.writeText === "function") {
-      void Promise.resolve(clipboard.writeText(text)).catch(() => {
-        fallbackExecCommandCopy(text);
-      });
-      return true;
-    }
-  } catch {
-    // Fall through to synchronous execCommand fallback.
-  }
-  return fallbackExecCommandCopy(text);
 }
 
 /** Test-only helper to simulate a fresh tab reload from persisted storage. */

@@ -2,6 +2,10 @@
 
 import { afterEach, describe, expect, it } from "vitest";
 
+import {
+  buildSkillMarkdown,
+  parseSkillFrontmatterPreview,
+} from "@/features/skills/skill-frontmatter";
 import { setLanguage, translate } from "@/i18n/language";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
@@ -36,6 +40,34 @@ afterEach(async () => {
 });
 
 describe("Web Teach-a-Task privacy masking & Skill generation", () => {
+  it("fits whole graphemes into TeamHub's 1024-code-point description limit", () => {
+    const draft = buildSkillDraftFromTrajectory({
+      steps: [],
+      targetAgentActorId: "agent-example",
+      t: translate,
+    });
+    const near = "🚀".repeat(1023);
+    for (const cluster of ["e\u0301", "🇨🇦", "👩🏽‍💻"]) {
+      const exact = "a".repeat(1024 - Array.from(cluster).length) + cluster;
+      for (const [description, expected] of [
+        [exact + "!", exact],
+        [near + cluster, near],
+      ] as const) {
+        for (const markdown of [
+          buildSkillMarkdown({ name: "sample", description, body: "" }),
+          serializeDraftToSkillMarkdown(
+            { ...draft, summary: description },
+            translate,
+          ),
+        ]) {
+          expect(parseSkillFrontmatterPreview(markdown).description).toBe(
+            expected,
+          );
+        }
+      }
+    }
+  });
+
   it("hard-masks password fields, OTP fields, and inline secrets to {{vault_or_user_input}}", () => {
     const pw = sanitizeClientTeachStep({
       kind: "input",

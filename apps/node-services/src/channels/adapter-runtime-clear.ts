@@ -80,6 +80,18 @@ function isClearablePairedSlackNotPairedState(
   return true;
 }
 
+const DEFAULT_PROVIDER_RATE_LIMIT_ERROR_CODE: Readonly<Record<string, string>> =
+  {
+    discord: "DISCORD_RATE_LIMITED",
+    telegram: "TELEGRAM_RATE_LIMITED",
+    slack: "SLACK_RATE_LIMITED",
+    feishu: "FEISHU_RATE_LIMITED",
+    dingtalk: "DINGTALK_RATE_LIMITED",
+    matrix: "MATRIX_RATE_LIMITED",
+    mattermost: "MATTERMOST_RATE_LIMITED",
+    wechat: "WECHAT_SESSION_COOLDOWN",
+  };
+
 function adoptAuthoritativeFutureCooldown(
   runner: OutboundRunnerState,
   state: AuthoritativeChannelRuntimeState,
@@ -96,13 +108,8 @@ function adoptAuthoritativeFutureCooldown(
   }
   const code = isRateLimitErrorCode(state.errorCode)
     ? state.errorCode
-    : runner.adapter.provider === "discord"
-      ? "DISCORD_RATE_LIMITED"
-      : runner.adapter.provider === "telegram"
-        ? "TELEGRAM_RATE_LIMITED"
-        : runner.adapter.provider === "slack"
-          ? "SLACK_RATE_LIMITED"
-          : "WECHAT_SESSION_COOLDOWN";
+    : (DEFAULT_PROVIDER_RATE_LIMIT_ERROR_CODE[runner.adapter.provider] ??
+      "WECHAT_SESSION_COOLDOWN");
   recordRunnerSendFailureRateLimitState(
     runner,
     {

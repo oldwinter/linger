@@ -608,6 +608,7 @@ export const developerModeConfigSchema = z
 const desktopLanguageField = z.enum(LANGUAGES).optional();
 const desktopThemeField = z.enum(THEME_PREFERENCES).optional();
 const desktopAppModeField = z.enum(APP_MODES).default("full");
+const desktopStandaloneGatewaySetupField = z.boolean().default(false);
 const desktopGatewayConsoleStrictField = z
   .object({
     autoStartGateway: z.boolean().default(true),
@@ -800,6 +801,7 @@ export const strictDesktopConfig = z.object({
   ...desktopConfigSharedStrictFields,
   language: desktopLanguageField,
   appMode: desktopAppModeField,
+  standaloneGatewaySetup: desktopStandaloneGatewaySetupField,
   gatewayConsole: desktopGatewayConsoleStrictField,
   theme: desktopThemeField,
   imessage: imessageSettingsStrict.default({
@@ -854,6 +856,11 @@ export const desktopConfig = z.object({
   // "gateway" runs LingerX as a lightweight local model manager + unified API
   // gateway without starting PostgreSQL, TeamHub, Node Services, or Web SPA.
   appMode: desktopAppModeField.catch("full"),
+  // Explicitly marks a cold-installed zero-database Standalone Gateway setup
+  // (no Postgres/TeamHub/account initialized yet). Always false for managed
+  // full installations so missing/corrupt local-server.json fail-closed guards
+  // can never be bypassed.
+  standaloneGatewaySetup: desktopStandaloneGatewaySetupField.catch(false),
   // Standalone Gateway Console preferences (theme variant including pure black
   // and whether entering Gateway Mode auto-starts Unified Gateway).
   gatewayConsole: desktopGatewayConsoleTolerantField,
@@ -951,6 +958,27 @@ export const desktopConfig = z.object({
   powerAwake: powerAwakeConfigTolerantField,
 });
 export type DesktopConfig = z.infer<typeof desktopConfig>;
+
+/**
+ * True only when this machine was intentionally cold-installed as a zero-DB
+ * Standalone Local Model Gateway and has never been enrolled or configured
+ * with a managed local server. Managed full installs (`computerId` or
+ * `localServer === true`) always return false so Phase 2 fail-closed guards
+ * on missing/corrupt `local-server.json` or `teamhub.json` can never be
+ * bypassed.
+ */
+export function isStandaloneGatewayInstall(
+  config: Pick<
+    DesktopConfig,
+    "standaloneGatewaySetup" | "computerId" | "localServer"
+  >,
+): boolean {
+  return (
+    config.standaloneGatewaySetup === true &&
+    !config.computerId &&
+    config.localServer !== true
+  );
+}
 
 /**
  * Effective custom V2 update feed URL from environment override or config.

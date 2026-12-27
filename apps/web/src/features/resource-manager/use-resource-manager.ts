@@ -128,6 +128,9 @@ function syncSnoozeTimer(channel: SharedHealthChannel, nowMs: number): void {
     channel.alertNowMs = nowMs;
     return;
   }
+  // A pending sample can resolve after the last subscriber unmounts.
+  // The next subscription will rearm the remaining snooze period.
+  if (channel.subscribers.size === 0) return;
   const delay = Math.max(0, until - nowMs);
   channel.snoozeTimer = window.setTimeout(() => {
     channel.snoozeTimer = null;

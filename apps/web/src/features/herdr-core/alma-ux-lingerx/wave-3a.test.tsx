@@ -4,6 +4,7 @@ import {
   cleanup,
   fireEvent,
   render,
+  renderHook,
   screen,
   waitFor,
 } from "@testing-library/react";
@@ -41,6 +42,7 @@ import type {
   HerdrCoreTerminalsResponse,
 } from "../types";
 import { ArchiveSessionsDrawer } from "./archive-sessions-drawer";
+import { useCrossSessionSearch } from "./cross-session-search";
 import { areTerminalPaneFieldsEqual } from "./conversation-stability";
 import { herdrCoreUxMessages } from "./herdr-core-ux.messages";
 import {
@@ -2109,4 +2111,151 @@ describe("Wave 3A Gate Round 2 Regressions (P0, P1-1..P1-3, P2-1..P2-4)", () => 
     const settings = await relayClient.getSleepSettings?.();
     expect(settings?.rest_shell_timeout_seconds).toBe(3_600);
   });
+});
+
+it("drops old computer entries and confirmations before loading the next archive", async () => {
+  const next = deferred<HerdrCoreArchiveListResponse>();
+  const clientA = createMockClient({
+    computerId: "first",
+    listArchive: async () => ({
+      entries: [sampleArchiveEntry({ id: "arc-a", title: "First" })],
+    }),
+    getArchiveConversation: async () => sampleV2Page(),
+  });
+  const clientB = createMockClient({
+    computerId: "second",
+    listArchive: () => next.promise,
+    getArchiveConversation: vi.fn().mockResolvedValue(sampleV2Page()),
+    deleteArchive: vi.fn(),
+  });
+  const drawer = (client: HerdrCoreClient) => (
+    <ArchiveSessionsDrawer
+      client={client}
+      open
+      simple
+      onClose={vi.fn()}
+      onReopened={vi.fn()}
+    />
+  );
+  const { rerender } = render(drawer(clientA));
+  fireEvent.click(await screen.findByTestId("herdr-archive-delete-arc-a"));
+  expect(
+    screen.getByTestId("herdr-archive-delete-confirm"),
+  ).toBeInTheDocument();
+  rerender(drawer(clientB));
+  expect(screen.queryByTestId("herdr-archive-delete-confirm")).toBeNull();
+  expect(screen.queryByTestId("herdr-archive-reopen-btn")).toBeNull();
+  expect(clientB.getArchiveConversation).not.toHaveBeenCalled();
+  await act(async () => next.resolve({ entries: [] }));
+});
+
+it("keeps a reload from invalidating the result of an in-flight reopen", async () => {
+  const pending = deferred<HerdrCoreArchiveReopenResponse>();
+  const onReopened = vi.fn();
+  const client = createMockClient({
+    listArchive: vi
+      .fn()
+      .mockResolvedValue({ entries: [sampleArchiveEntry({ id: "arc-a" })] }),
+    getArchiveConversation: async () => sampleV2Page(),
+    reopenArchive: () => pending.promise,
+    deleteArchive: vi.fn(),
+  });
+  render(
+    <ArchiveSessionsDrawer
+      client={client}
+      open
+      simple
+      onClose={vi.fn()}
+      onReopened={onReopened}
+    />,
+  );
+  fireEvent.click(await screen.findByTestId("herdr-archive-reopen-btn"));
+  fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+  expect(screen.getByRole("button", { name: "Refresh" })).toBeDisabled();
+  expect(screen.getByTestId("herdr-archive-delete-arc-a")).toBeDisabled();
+  const terminal = sampleTerminal({ address: "reopened" });
+  await act(async () =>
+    pending.resolve({ reopened_id: "arc-a", cwd: "/demo", terminal }),
+  );
+  expect(client.listArchive).toHaveBeenCalledTimes(1);
+  expect(onReopened).toHaveBeenCalledWith(terminal);
+});
+
+it("rejects earlier archive items from another session", async () => {
+  const client = createMockClient({
+    listArchive: async () => ({
+      entries: [sampleArchiveEntry({ id: "arc-a" })],
+    }),
+    getArchiveConversation: async ({ before }) =>
+      before
+        ? sampleV2Page({
+            session_id: "foreign",
+            start: 0,
+            items: [
+              { kind: "user", text: "Different transcript", id: "foreign" },
+            ],
+          })
+        : sampleV2Page({ has_more: true }),
+  });
+  render(
+    <ArchiveSessionsDrawer
+      client={client}
+      open
+      simple
+      onClose={vi.fn()}
+      onReopened={vi.fn()}
+    />,
+  );
+  const load = await screen.findByTestId("herdr-archive-load-earlier");
+  await act(async () => {
+    fireEvent.click(load);
+  });
+  expect(screen.queryByText("Different transcript")).toBeNull();
+});
+
+it("clears the previous hit while a new query is debouncing", async () => {
+  const client = createMockClient({
+    searchSessions: vi.fn().mockResolvedValue({
+      query: "cache",
+      hits: [
+        {
+          session_key: "pane:t1",
+          address: "t1",
+          title: "Cache",
+          snippet: "cache",
+          score: 1,
+        },
+      ],
+    }),
+  });
+  const { result, rerender } = renderHook(
+    (query: string) =>
+      useCrossSessionSearch({ query, enabled: true, client, simple: true }),
+    { initialProps: "cache" },
+  );
+  await waitFor(() => expect(result.current.hits).toHaveLength(1));
+  rerender("orchard");
+  expect(result.current.hits).toEqual([]);
+});
+
+it("does not substitute an unrelated entry for a removed archive search hit", async () => {
+  const client = createMockClient({
+    listArchive: async () => ({
+      entries: [sampleArchiveEntry({ id: "other" })],
+    }),
+    getArchiveConversation: vi.fn().mockResolvedValue(sampleV2Page()),
+  });
+  render(
+    <ArchiveSessionsDrawer
+      initialEntryId="removed"
+      client={client}
+      open
+      simple
+      onClose={vi.fn()}
+      onReopened={vi.fn()}
+    />,
+  );
+  await screen.findByTestId("herdr-archive-entry-other");
+  expect(screen.queryByTestId("herdr-archive-reopen-btn")).toBeNull();
+  expect(client.getArchiveConversation).not.toHaveBeenCalled();
 });

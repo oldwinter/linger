@@ -62,6 +62,12 @@ components:
         bound_work_item_id:
           $ref: "./common.yaml#/components/schemas/Id"
           description: Optional Work Item ID explicitly bound to this Side Chat via work_item_room_links.
+        subsession_origin:
+          $ref: "./notification-preferences.yaml#/components/schemas/SubsessionOrigin"
+          description: >-
+            Optional provenance indicating whether this Side Chat was started by
+            an Agent (agent_spawned) or a Human (user_initiated). Omitted by
+            older servers, which clients treat as unknown (fail-open).
         created_at:
           $ref: "./common.yaml#/components/schemas/Timestamp"
         updated_at:
@@ -151,6 +157,13 @@ components:
           maxLength: 120
         archived:
           type: boolean
+        archive_if_idle:
+          type: boolean
+          description: >-
+            Send true on its own to archive an active standard Side Chat only
+            if it is still idle. Returns 409 SIDE_CHAT_NOT_IDLE for unread
+            messages, visible work, unresolved failures or an ineligible chat.
+            Do not retry as an unconditional archive on older servers.
         promote:
           type: boolean
           description: >-

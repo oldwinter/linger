@@ -164,10 +164,11 @@ func ParseSourceFilter(raw string) ([]SourceKind, error) {
 // enforces fail-closed sensitive file and symlink restrictions, redacts any
 // detected secrets, and returns a read-only ImportPreview.
 func DiscoverAndPreview(opts PreviewOptions) (ImportPreview, error) {
-	homeDir := strings.TrimSpace(opts.HomeDir)
-	if homeDir == "" {
-		return ImportPreview{}, errors.New("home directory is required")
+	realHome, err := validateHomeDirectory(opts.HomeDir)
+	if err != nil {
+		return ImportPreview{}, err
 	}
+	homeDir := strings.TrimSpace(opts.HomeDir)
 	sources := opts.Sources
 	if len(sources) == 0 {
 		sources = []SourceKind{SourceOpenClaw, SourceHermes, SourceOrca}
@@ -177,11 +178,7 @@ func DiscoverAndPreview(opts PreviewOptions) (ImportPreview, error) {
 			return ImportPreview{}, fmt.Errorf("%w: %q", ErrInvalidSource, src)
 		}
 	}
-	realHome, err := filepath.EvalSymlinks(homeDir)
-	if err != nil {
-		return ImportPreview{}, fmt.Errorf("resolve home directory: %w", err)
-	}
-	realHome = filepath.Clean(realHome)
+	sources = dedupeSourceKinds(sources)
 
 	preview := ImportPreview{
 		ScannedRoots: make([]ScannedRoot, 0),
@@ -190,6 +187,7 @@ func DiscoverAndPreview(opts PreviewOptions) (ImportPreview, error) {
 	}
 	seenRoots := map[string]bool{}
 	totalPreviewBytes := 0
+discoveryLoop:
 	for _, source := range sources {
 		for _, root := range frameworkRoots(homeDir, source) {
 			realRoot, confined := resolveConfinedDirectory(realHome, root)
@@ -200,22 +198,30 @@ func DiscoverAndPreview(opts PreviewOptions) (ImportPreview, error) {
 			})
 			if !confined {
 				if _, lerr := os.Lstat(root); lerr == nil {
-					preview.Warnings = append(preview.Warnings, fmt.Sprintf("Blocked unsafe framework root %s outside home directory", root))
+					preview.Warnings = appendUniqueBoundedWarning(
+						preview.Warnings,
+						fmt.Sprintf("Blocked unsafe %s framework root (%s) outside home directory", source, filepath.Base(root)),
+						maxWarningsPerBot,
+					)
 				}
 				continue
 			}
 			for _, botDir := range discoverBotDirectories(realHome, source, realRoot) {
 				if len(preview.Candidates) >= maxCandidatesPerRun {
-					preview.Warnings = append(preview.Warnings, "candidate limit reached; remaining bots omitted")
-					break
+					preview.Warnings = appendUniqueBoundedWarning(preview.Warnings, "candidate limit reached; remaining bots omitted", maxWarningsPerBot)
+					break discoveryLoop
 				}
 				if totalPreviewBytes >= maxTotalPreviewBytes {
-					preview.Warnings = append(preview.Warnings, "preview byte budget reached; remaining bots omitted")
-					break
+					preview.Warnings = appendUniqueBoundedWarning(preview.Warnings, "preview byte budget reached; remaining bots omitted", maxWarningsPerBot)
+					break discoveryLoop
 				}
 				realBotDir, okDir := resolveConfinedDirectory(realHome, botDir)
 				if !okDir {
-					preview.Warnings = append(preview.Warnings, fmt.Sprintf("Blocked unsafe bot directory %s", botDir))
+					preview.Warnings = appendUniqueBoundedWarning(
+						preview.Warnings,
+						fmt.Sprintf("Blocked unsafe %s bot directory (%s)", source, filepath.Base(botDir)),
+						maxWarningsPerBot,
+					)
 					continue
 				}
 				if seenRoots[realBotDir] {
@@ -254,7 +260,7 @@ func BuildImportPlan(candidate ImportCandidate, existing *ExistingAgentState) Im
 		Stays:   make([]string, 0),
 	}
 	if existing == nil {
-		plan.Comes = append(plan.Comes, "agent_profile:"+candidate.Name)
+		plan.Comes = append(plan.Comes, "agent_profile:"+sanitizeDisplayText(candidate.Name))
 		if candidate.CompiledInstructions != "" {
 			plan.Comes = append(plan.Comes, "instructions")
 		}
@@ -262,8 +268,8 @@ func BuildImportPlan(candidate ImportCandidate, existing *ExistingAgentState) Im
 			plan.Comes = append(plan.Comes, "memory")
 		}
 		for _, f := range candidate.Files {
-			if f.Kind == "skill" {
-				plan.Comes = append(plan.Comes, "skill:"+f.RelativePath)
+			if f.Kind == "skill" && isSafeImportedRelativePath(f.RelativePath) {
+				plan.Comes = append(plan.Comes, "skill:"+sanitizePathSegments(f.RelativePath))
 			}
 		}
 		return plan
@@ -298,6 +304,10 @@ func ApplyImport(opts ApplyOptions) (ApplyResult, error) {
 		return ApplyResult{}, ErrConfirmationRequired
 	}
 	candidateID := strings.TrimSpace(opts.CandidateID)
+	cleanLookupID := strings.TrimSpace(sanitizeDisplayText(candidateID))
+	if candidateID == "" || cleanLookupID == "" {
+		return ApplyResult{}, fmt.Errorf("%w: %q", ErrCandidateNotFound, cleanLookupID)
+	}
 	var selected *ImportCandidate
 	for i := range opts.Preview.Candidates {
 		if opts.Preview.Candidates[i].ID == candidateID {
@@ -306,13 +316,17 @@ func ApplyImport(opts ApplyOptions) (ApplyResult, error) {
 		}
 	}
 	if selected == nil {
-		return ApplyResult{}, fmt.Errorf("%w: %q", ErrCandidateNotFound, candidateID)
+		return ApplyResult{}, fmt.Errorf("%w: %q", ErrCandidateNotFound, cleanLookupID)
 	}
-	plan := BuildImportPlan(*selected, opts.Existing)
-	name := selected.Name
-	description := selected.Description
-	instructions := selected.CompiledInstructions
-	memory := selected.MemorySeed
+	sanitized := sanitizeCandidateForApply(*selected)
+	if strings.TrimSpace(sanitized.ID) == "" {
+		return ApplyResult{}, fmt.Errorf("%w: %q", ErrCandidateNotFound, cleanLookupID)
+	}
+	plan := BuildImportPlan(sanitized, opts.Existing)
+	name := sanitized.Name
+	description := sanitized.Description
+	instructions := sanitized.CompiledInstructions
+	memory := sanitized.MemorySeed
 	targetActorID := ""
 	if opts.Existing != nil {
 		targetActorID = opts.Existing.ActorID
@@ -325,20 +339,22 @@ func ApplyImport(opts ApplyOptions) (ApplyResult, error) {
 		if strings.TrimSpace(instructions) == "" {
 			instructions = opts.Existing.Instructions
 		}
-		memory, _, _ = mergeMemoryIncremental(opts.Existing.Memory, selected.MemorySeed)
+		memory, _, _ = mergeMemoryIncremental(opts.Existing.Memory, sanitized.MemorySeed)
+	} else if len(memory) > maxMergedMemoryBytes {
+		memory, _, _ = mergeMemoryIncremental("", memory)
 	}
 	return ApplyResult{
-		CandidateID:     selected.ID,
-		Source:          selected.Source,
+		CandidateID:     sanitized.ID,
+		Source:          sanitized.Source,
 		Action:          plan.Action,
 		TargetActorID:   targetActorID,
 		Name:            name,
 		Description:     description,
 		Instructions:    instructions,
 		Memory:          memory,
-		TotalRedactions: selected.TotalRedactions,
+		TotalRedactions: sanitized.TotalRedactions,
 		Plan:            plan,
-		Warnings:        slices.Clone(selected.Warnings),
+		Warnings:        sanitized.Warnings,
 	}, nil
 }
 
@@ -456,7 +472,7 @@ func inspectBotDirectory(source SourceKind, botDir string, byteBudget int) (Impo
 		byteBudget = maxBytesPerBot
 	}
 	baseName := filepath.Base(botDir)
-	defaultName := humanizeSlug(baseName)
+	defaultName := sanitizeDisplayText(humanizeSlug(baseName))
 	candidate := ImportCandidate{
 		ID:                    makeCandidateID(source, botDir),
 		Source:                source,
@@ -470,16 +486,17 @@ func inspectBotDirectory(source SourceKind, botDir string, byteBudget int) (Impo
 	var soulText string
 	var memoryParts []string
 	var skillSections []string
+	seenCanonicalPaths := map[string]string{}
 	bytesUsed := 0
 	visitedEntries := 0
 	appendWarning := func(msg string) {
 		if len(candidate.Warnings) < maxWarningsPerBot {
-			candidate.Warnings = append(candidate.Warnings, msg)
+			candidate.Warnings = append(candidate.Warnings, sanitizeDisplayText(msg))
 		}
 	}
 	appendSkipped := func(rel string) {
 		if len(candidate.SkippedSensitiveFiles) < maxSkippedPerBot {
-			candidate.SkippedSensitiveFiles = append(candidate.SkippedSensitiveFiles, rel)
+			candidate.SkippedSensitiveFiles = append(candidate.SkippedSensitiveFiles, sanitizePathSegments(rel))
 		}
 	}
 
@@ -521,6 +538,16 @@ func inspectBotDirectory(source SourceKind, botDir string, byteBudget int) (Impo
 		if !allowed {
 			return nil
 		}
+		if entryType := entry.Type(); entryType != 0 && entryType&os.ModeSymlink == 0 && !entryType.IsRegular() {
+			appendSkipped(slashRel)
+			appendWarning(fmt.Sprintf("Blocked unsafe non-regular file %s: %v", slashRel, ErrSensitivePathBlocked))
+			return nil
+		}
+		canonKey := canonicalCollisionKey(slashRel)
+		if prev, collides := seenCanonicalPaths[canonKey]; collides {
+			appendWarning(fmt.Sprintf("Skipped colliding file %s (conflicts with %s)", slashRel, prev))
+			return nil
+		}
 		if len(candidate.Files) >= maxFilesPerBot {
 			appendWarning("file limit reached; remaining files skipped")
 			return fs.SkipAll
@@ -533,12 +560,13 @@ func inspectBotDirectory(source SourceKind, botDir string, byteBudget int) (Impo
 		readCap := min(MaxImportedFileBytes, int64(remaining))
 		raw, readErr := SafeReadWithinRoot(botDir, current, readCap)
 		if readErr != nil {
+			cleanErr := sanitizeReadError(readErr)
 			switch {
 			case errors.Is(readErr, ErrSensitivePathBlocked), errors.Is(readErr, ErrSymlinkEscapeBlocked):
 				appendSkipped(slashRel)
-				appendWarning(fmt.Sprintf("Blocked unsafe file %s: %v", slashRel, readErr))
+				appendWarning(fmt.Sprintf("Blocked unsafe file %s: %v", slashRel, cleanErr))
 			default:
-				appendWarning(fmt.Sprintf("Skipped file %s: %v", slashRel, readErr))
+				appendWarning(fmt.Sprintf("Skipped file %s: %v", slashRel, cleanErr))
 			}
 			return nil
 		}
@@ -550,6 +578,7 @@ func inspectBotDirectory(source SourceKind, botDir string, byteBudget int) (Impo
 				appendWarning(fmt.Sprintf("Skipped unreadable metadata %s", slashRel))
 				return nil //nolint:nilerr // unreadable metadata is warned and skipped rather than aborting scan
 			}
+			seenCanonicalPaths[canonKey] = slashRel
 			redactedName := RedactSecrets(strings.TrimSpace(meta.Name))
 			redactedDesc := RedactSecrets(strings.TrimSpace(meta.Description))
 			redactions := redactedName.Count + redactedDesc.Count
@@ -560,9 +589,10 @@ func inspectBotDirectory(source SourceKind, botDir string, byteBudget int) (Impo
 			if redactedDesc.Text != "" {
 				candidate.Description = redactedDesc.Text
 			}
+			safeRel := sanitizePathSegments(slashRel)
 			summaryText := strings.TrimSpace(redactedName.Text + "\n" + redactedDesc.Text)
 			candidate.Files = append(candidate.Files, ImportedFilePreview{
-				RelativePath:   slashRel,
+				RelativePath:   safeRel,
 				Kind:           kind,
 				CharCount:      utf8.RuneCountInString(summaryText),
 				RedactionCount: redactions,
@@ -575,10 +605,12 @@ func inspectBotDirectory(source SourceKind, botDir string, byteBudget int) (Impo
 			return nil
 		}
 
+		seenCanonicalPaths[canonKey] = slashRel
+		safeRel := sanitizePathSegments(slashRel)
 		redacted := RedactSecrets(text)
 		chars := utf8.RuneCountInString(redacted.Text)
 		candidate.Files = append(candidate.Files, ImportedFilePreview{
-			RelativePath:   slashRel,
+			RelativePath:   safeRel,
 			Kind:           kind,
 			CharCount:      chars,
 			RedactionCount: redacted.Count,
@@ -602,7 +634,7 @@ func inspectBotDirectory(source SourceKind, botDir string, byteBudget int) (Impo
 			}
 		case "skill":
 			if trimmed := strings.TrimSpace(redacted.Text); trimmed != "" {
-				skillSections = append(skillSections, fmt.Sprintf("### Imported Skill (%s)\n\n%s", slashRel, trimmed))
+				skillSections = append(skillSections, fmt.Sprintf("### Imported Skill (%s)\n\n%s", safeRel, trimmed))
 			}
 		}
 		return nil

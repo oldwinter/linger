@@ -4,13 +4,126 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
+
+func TestRelocationRequiresManagedSource(t *testing.T) {
+	root := t.TempDir()
+	source := writeRelocationFixture(t, root)
+	t.Chdir(source)
+	target := filepath.Join(root, "new", "models")
+	for _, dir := range []string{"", ".", "../models"} {
+		if _, err := NewDirRelocator(dir, nil, nil).Preflight(t.Context(), target); !errors.Is(err, ErrRelocationInvalidPath) {
+			t.Errorf("preflight with source %q returned %v", dir, err)
+		}
+	}
+	lib := &Library{toolHandle: NewToolHandle(nil)}
+	handler := NewModelStorageHTTPHandler(ModelStorageOptions{Library: lib})
+	check := func(want int) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		payload := fmt.Sprintf(`{"target_dir":%q}`, target)
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/local-models/storage/preflight", strings.NewReader(payload)))
+		if rec.Code != want {
+			t.Errorf("preflight got %d, want %d: %s", rec.Code, want, rec.Body)
+		}
+	}
+	check(http.StatusBadRequest)
+	lib.current = &wire.LocalModelsSnapshot{Host: &wire.LocalModelHost{ModelsDir: source}}
+	check(http.StatusBadRequest)
+	lib.toolHandle.Swap(&Tool{BaseDirectory: filepath.Dir(source)})
+	check(http.StatusOK)
+	lib.toolHandle.Swap(&Tool{BaseDirectory: filepath.Join(root, "other")})
+	check(http.StatusBadRequest)
+}
+
+func TestRelocationRechecksPublishedCopyBeforeCleanup(t *testing.T) {
+	for _, mode := range []string{"unavailable", "changed", "rollback_failed"} {
+		t.Run(mode, func(t *testing.T) {
+			root := t.TempDir()
+			source := writeRelocationFixture(t, root)
+			target := filepath.Join(root, "drive", "models")
+			persisted, active := source, source
+			r := NewDirRelocator(source, nil, func(_ context.Context, dir string) error {
+				if dir == source && mode == "rollback_failed" {
+					return errors.New("config unavailable")
+				}
+				persisted = dir
+				return nil
+			})
+			r.OnSwitched = func(_ context.Context, dir string) {
+				active = dir
+				r.SetSourceDir(dir)
+				if dir != target {
+					return
+				}
+				if mode == "unavailable" {
+					if err := os.Rename(target, target+".offline"); err != nil {
+						t.Fatal(err)
+					}
+				} else if err := os.WriteFile(filepath.Join(target, "model-b.bin"), []byte("changed-b"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			r.job = &relocationJob{ctx: t.Context()}
+			r.runCrossFilesystem(t.Context(), source, target, RelocationPreflight{FilesTotal: 2})
+			status := r.Status()
+			if status.Phase != RelocationPhaseFailed {
+				t.Errorf("unexpected result: %+v", status)
+			}
+			want := source
+			if mode == "rollback_failed" {
+				want = target
+				if !strings.Contains(status.ErrorMessage, "config unavailable") {
+					t.Errorf("rollback failure was not reported: %+v", status)
+				}
+			}
+			if persisted != want || active != want || r.currentSourceDir() != want {
+				t.Errorf("persisted=%q active=%q source=%q, want %q", persisted, active, r.currentSourceDir(), want)
+			}
+			for rel, contents := range map[string]string{"model-a/model.gguf": "weights-a", "model-b.bin": "weights-b"} {
+				if body, err := os.ReadFile(filepath.Join(source, rel)); err != nil || string(body) != contents {
+					t.Errorf("lost original %s: %q, %v", rel, body, err)
+				}
+			}
+			if mode != "unavailable" {
+				if body, err := os.ReadFile(filepath.Join(target, "model-b.bin")); err != nil || string(body) != "changed-b" {
+					t.Errorf("changed destination lost: %q, %v", body, err)
+				}
+			}
+		})
+	}
+}
+
+func TestRelocationRollbackKeepsCopyWhenOriginalChanged(t *testing.T) {
+	root := t.TempDir()
+	source := writeRelocationFixture(t, root)
+	target := filepath.Join(root, "drive", "models")
+	r := NewDirRelocator(source, nil, func(_ context.Context, _ string) error {
+		if err := os.WriteFile(filepath.Join(source, "model-b.bin"), []byte("changed-b"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return errors.New("config write failed")
+	})
+	r.job = &relocationJob{ctx: t.Context()}
+	r.runCrossFilesystem(t.Context(), source, target, RelocationPreflight{FilesTotal: 2})
+	if body, err := os.ReadFile(filepath.Join(target, "model-b.bin")); err != nil || string(body) != "weights-b" {
+		t.Fatalf("rollback lost the only verified copy: %q, %v", body, err)
+	}
+	if status := r.Status(); status.Phase != RelocationPhaseFailed || !strings.Contains(status.ErrorMessage, "model-b.bin") {
+		t.Fatalf("retained copy not reported: %+v", status)
+	}
+}
 
 func TestPublishStagingDirNeverDeletesUnownedTarget(t *testing.T) {
 	root := t.TempDir()

@@ -15,6 +15,8 @@ import { Icon } from "@/components/ui/icon";
 import type { VoiceRisk } from "@/features/rooms/chat/voice-mode/voice-ui-bridge";
 import { formatLocale } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
+import { uxA11yW2Messages as uxa } from "@/i18n/ux-a11y-w2.messages";
+import { compactAriaTarget } from "@/lib/aria-target";
 import { cn } from "@/lib/cn";
 
 import { actionHomeMessages as m } from "./action-home.messages";
@@ -175,7 +177,13 @@ export function ActionHomeCard({
         <div className="flex shrink-0 items-center gap-0.5">
           {!compact ? (
             <button
-              aria-label={t(m.ignoreOnce)}
+              aria-label={
+                compactAriaTarget(factText)
+                  ? t(uxa.ignoreActionTarget, {
+                      target: compactAriaTarget(factText),
+                    })
+                  : t(m.ignoreOnce)
+              }
               className="inline-flex h-6 items-center rounded-md px-1.5 text-[11px] font-medium text-muted-foreground opacity-80 transition-colors hover:bg-accent hover:text-foreground focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40 max-sm:hidden"
               data-testid={`action-home-ignore-${item.id}`}
               data-voice-risk="never"
@@ -189,7 +197,13 @@ export function ActionHomeCard({
           <ActionMenu
             buttonClassName="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             items={quietMenuItems}
-            label={t(m.moreCardActions)}
+            label={
+              compactAriaTarget(factText)
+                ? t(uxa.moreActionsTarget, {
+                    target: compactAriaTarget(factText),
+                  })
+                : t(m.moreCardActions)
+            }
             placement="bottom-end"
             trigger={<Icon icon={MoreHorizontalIcon} size={14} />}
           />
@@ -204,6 +218,14 @@ export function ActionHomeCard({
       {/* One-click verb actions */}
       <div className="flex min-w-0 flex-wrap items-center gap-1.5 pt-0.5">
         <Button
+          aria-label={
+            compactAriaTarget(factText)
+              ? t(uxa.actionOnTarget, {
+                  action: primaryVerbLabel,
+                  target: compactAriaTarget(factText),
+                })
+              : undefined
+          }
           className="min-h-8 max-w-full"
           data-testid={`action-home-primary-${item.id}`}
           data-voice-risk={actionHomeVerbVoiceRisk(item.verb_kind)}
@@ -221,6 +243,14 @@ export function ActionHomeCard({
 
         {secondaryVerbLabel && item.secondary_verb_kind ? (
           <Button
+            aria-label={
+              compactAriaTarget(factText)
+                ? t(uxa.actionOnTarget, {
+                    action: secondaryVerbLabel,
+                    target: compactAriaTarget(factText),
+                  })
+                : undefined
+            }
             className="min-h-8 max-w-full"
             data-testid={`action-home-secondary-${item.id}`}
             data-voice-risk={actionHomeVerbVoiceRisk(item.secondary_verb_kind)}
@@ -235,6 +265,13 @@ export function ActionHomeCard({
 
         {item.can_mute && item.mute_key && !compact ? (
           <button
+            aria-label={
+              compactAriaTarget(factText)
+                ? t(uxa.muteSimilarTarget, {
+                    target: compactAriaTarget(factText),
+                  })
+                : t(m.muteSimilar)
+            }
             className="ml-auto inline-flex min-h-7 items-center gap-1 rounded-md px-1.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40 max-sm:ml-0"
             data-testid={`action-home-mute-${item.id}`}
             data-voice-risk="never"

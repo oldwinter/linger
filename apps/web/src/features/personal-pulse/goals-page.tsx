@@ -33,6 +33,8 @@ import { UnderlineTabs } from "@/components/ui/underline-tabs";
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
 import { TeamHubError } from "@/features/teamhub/teamhub-client";
 import { useTranslation } from "@/i18n/use-translation";
+import { uxA11yW2Messages as uxa } from "@/i18n/ux-a11y-w2.messages";
+import { compactAriaTarget } from "@/lib/aria-target";
 
 import { GoalProgressBar } from "./goal-progress";
 import { personalPulseMessages as m } from "./personal-pulse.messages";
@@ -1574,9 +1576,16 @@ function GoalInspectorPanel({
                     <div className="flex min-w-0 flex-1 items-start gap-2.5">
                       <button
                         aria-label={
-                          cp.verified
-                            ? t(m.checkpointUnverify)
-                            : t(m.checkpointVerify)
+                          compactAriaTarget(cp.title)
+                            ? t(
+                                cp.verified
+                                  ? uxa.unverifyCheckpointTarget
+                                  : uxa.verifyCheckpointTarget,
+                                { title: compactAriaTarget(cp.title) },
+                              )
+                            : cp.verified
+                              ? t(m.checkpointUnverify)
+                              : t(m.checkpointVerify)
                         }
                         className={`mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-md border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50 ${
                           cp.verified
@@ -1662,6 +1671,13 @@ function GoalInspectorPanel({
                     <div className="flex shrink-0 items-center gap-1.5">
                       {!cp.work_item_id ? (
                         <button
+                          aria-label={
+                            compactAriaTarget(cp.title)
+                              ? t(uxa.spawnCheckpointTaskTarget, {
+                                  title: compactAriaTarget(cp.title),
+                                })
+                              : undefined
+                          }
                           className="inline-flex items-center gap-1 rounded-md border border-border bg-card px-2 py-1 text-[11px] font-medium text-muted-foreground transition-colors hover:border-border-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
                           disabled={isSpawning || isDeleting}
                           onClick={() =>
@@ -1679,6 +1695,13 @@ function GoalInspectorPanel({
                       ) : null}
                       {!cp.verified && !isVerifying ? (
                         <button
+                          aria-label={
+                            compactAriaTarget(cp.title)
+                              ? t(uxa.verifyCheckpointTarget, {
+                                  title: compactAriaTarget(cp.title),
+                                })
+                              : undefined
+                          }
                           className={`rounded-md border px-2 py-1 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50 ${
                             cp.ready_to_verify
                               ? "border-foreground bg-foreground text-background hover:opacity-90"
@@ -1693,7 +1716,13 @@ function GoalInspectorPanel({
                       ) : null}
                       {!goal.contract_locked ? (
                         <button
-                          aria-label={t(m.goalCheckpointRemove)}
+                          aria-label={
+                            compactAriaTarget(cp.title)
+                              ? t(uxa.removeCheckpointTarget, {
+                                  title: compactAriaTarget(cp.title),
+                                })
+                              : t(m.goalCheckpointRemove)
+                          }
                           className="inline-flex size-6 items-center justify-center rounded-md border border-border bg-card text-muted-foreground transition-colors hover:border-destructive/40 hover:text-destructive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
                           data-voice-risk="never"
                           disabled={isMutating}
@@ -1867,7 +1896,15 @@ function GoalInspectorPanel({
                         </StatusPill>
                       </Link>
                       <button
-                        aria-label={t(m.goalUnlinkWorkItem)}
+                        aria-label={
+                          compactAriaTarget(wi.title || `#${wi.number}`)
+                            ? t(uxa.unlinkWorkItemTarget, {
+                                target: compactAriaTarget(
+                                  wi.title || `#${wi.number}`,
+                                ),
+                              })
+                            : t(m.goalUnlinkWorkItem)
+                        }
                         className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
                         data-voice-risk="never"
                         disabled={isMutating}
@@ -1901,7 +1938,13 @@ function GoalInspectorPanel({
                       />
                     </Link>
                     <button
-                      aria-label={t(m.goalUnlinkWorkItem)}
+                      aria-label={
+                        compactAriaTarget(wiId)
+                          ? t(uxa.unlinkWorkItemTarget, {
+                              target: compactAriaTarget(wiId),
+                            })
+                          : t(m.goalUnlinkWorkItem)
+                      }
                       className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
                       data-voice-risk="never"
                       disabled={isMutating}
@@ -2051,6 +2094,13 @@ function GoalRecommendationsSection({
               </div>
 
               <Button
+                aria-label={
+                  compactAriaTarget(rec.title)
+                    ? t(uxa.adoptGoalRecommendationTarget, {
+                        title: compactAriaTarget(rec.title),
+                      })
+                    : undefined
+                }
                 className="self-start rounded-lg"
                 onClick={() => onAdopt(rec)}
                 size="compact"

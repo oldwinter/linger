@@ -50,6 +50,7 @@ import { cn } from "@/lib/cn";
 
 import {
   fetchTodayPocketNote,
+  pocketNotePageItems,
   pocketNotesQueryKey,
   pocketNotesQueryOptions,
   removePocketNote,
@@ -274,9 +275,12 @@ export default function PocketNotePanel({
   }, [anchor, onClose]);
 
   const firstPage = notes.data?.pages[0];
-  const items = notes.data?.pages.flatMap((page) => page.items) ?? [];
+  const items =
+    notes.data?.pages.flatMap((page) => pocketNotePageItems(page)) ?? [];
   const today = firstPage?.today;
-  const todayNote = items.find((item) => item.date === today);
+  const todayNote = today
+    ? items.find((item) => item.date === today)
+    : undefined;
   const waitingForIdentity = !accountIdProp && identity.isPending;
   const offlineDate = localPocketNoteDate();
   const offlineDraft =
@@ -307,7 +311,8 @@ export default function PocketNotePanel({
         result = await notes.fetchNextPage();
       }
       if (result.isError) throw result.error;
-      const pages = result.data?.pages.flatMap((page) => page.items) ?? [];
+      const pages =
+        result.data?.pages.flatMap((page) => pocketNotePageItems(page)) ?? [];
       triggerArtifactDownload(
         new Blob([pocketNotesMarkdown(pages)], {
           type: "text/markdown;charset=utf-8",

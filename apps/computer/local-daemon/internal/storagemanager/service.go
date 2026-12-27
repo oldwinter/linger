@@ -48,6 +48,8 @@ type Dependencies struct {
 	MaxMigrationFiles                    int
 	// OnScanExecuted is an optional test hook called once per physical disk scan.
 	OnScanExecuted func()
+	// DropWatcher optionally connects a host-side Living Drop-Folder watcher.
+	DropWatcher *WorkspaceDropWatcher
 	// History reclaim optional ViewStore hooks (Tier 2 safe reclaim).
 	ActiveContextKeys      func() []string
 	SharedTaskBoundTargets func(context.Context) (map[string]int, error)
@@ -78,6 +80,7 @@ type Service struct {
 	awMu            sync.Mutex
 	migrateMu       sync.Mutex
 	historyPolicyMu sync.Mutex
+	dropWatcher     *WorkspaceDropWatcher
 
 	// Unexported test hooks for deterministic fault/race injection.
 	onBeforePublishMigrationFile   func(dstRoot *os.Root, cand string) error
@@ -117,7 +120,7 @@ func NewService(deps Dependencies) *Service {
 	if deps.MaxMigrationFiles <= 0 {
 		deps.MaxMigrationFiles = maxMigrationFiles
 	}
-	return &Service{deps: deps}
+	return &Service{deps: deps, dropWatcher: deps.DropWatcher}
 }
 
 // Summary returns a cached (30s TTL) or freshly scanned storage summary for
@@ -589,10 +592,11 @@ func (s *Service) cleanupRuntimeHomesIdle(ctx context.Context, stateDir string) 
 	res.FreedBytes = report.TotalFreedBytes
 	res.CleanedItems = report.TotalRemovedDirs
 	res.SkippedActiveItems = report.TotalActiveDirs
-	res.SkippedItems = report.TotalActiveDirs
+	// This cleanup has no retention quota. Remaining homes include active
+	// leases, uncertain session activity and failed removals, each counted once.
+	res.SkippedItems = report.TotalAfterDirs
 	for _, p := range report.Providers {
 		if p.FailedRemovals > 0 {
-			res.SkippedItems += p.FailedRemovals
 			res.Errors = append(res.Errors, fmt.Sprintf("failed to remove %d runtime home(s) for %s", p.FailedRemovals, p.Provider))
 		}
 	}

@@ -102,6 +102,9 @@ const trackingItems = {
     expected_revision: { type: "integer", minimum: 1 },
   }),
 };
+export const messageSendTargetHelp =
+  "Messages go to the configured Room by default. Use --thread <id> for a Thread in that Room. You cannot send messages from a Task. Use message read for history and report in your final reply.";
+
 export const messageSendInputSchema = {
   ...object(
     {
@@ -114,8 +117,7 @@ export const messageSendInputSchema = {
     },
     ["inbox_id", "message_segments"],
   ),
-  description:
-    "--content/--file parse ordered text and explicit Actor references; --attach appends local document segments. --message/--message-file accept only {segments:[...]}. The message goes to the configured Room or Task by default; --thread selects a Thread inside that Room. Resource preparation and message submission share one atomic operation.",
+  description: `--content/--file parse ordered text and explicit Actor references; --attach appends local document segments. --message/--message-file accept only {segments:[...]}. ${messageSendTargetHelp} Resource preparation and message submission share one atomic operation.`,
 };
 export const messageCardInputSchema = {
   ...object(

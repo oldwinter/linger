@@ -27,7 +27,9 @@ import {
   isComputerOffline,
   ModelCallError,
   ModelInvokeBlockedError,
+  untilAborted,
 } from "../runtime-model-call.js";
+import { runMemoryModelChain } from "./llm.js";
 import { memoryDatabase } from "./database.js";
 import { localDateWindow } from "./date.js";
 import { memoryLogger } from "./run-telemetry.js";
@@ -453,16 +455,27 @@ export class SessionFactIndex {
       const { tenant_id: tenantId, owner_id: ownerActorId } = batch[0]!.source;
       let extracted: Map<string, ExtractedFact[]>;
       try {
-        extracted = await this.#extract(
-          batch.map(({ item }) => ({
-            ...item,
-            messageHeader: headers.get(item.window.sha256),
-          })),
-          { tenantId, ownerActorId },
+        // Cancel the model chain on close. Stop waiting even for a provider
+        // that ignores cancellation, but always drain SQL already in progress.
+        const { signal } = this.#controller;
+        extracted = await untilAborted(
+          this.#extract(
+            batch.map(({ item }) => ({
+              ...item,
+              messageHeader: headers.get(item.window.sha256),
+            })),
+            { tenantId, ownerActorId },
+            (spec, body) => runMemoryModelChain({ ...spec, signal }, body),
+          ),
+          [signal],
         );
       } catch (error) {
         // Not recorded as done, so the next sync retries the windows.
         result.failed += batch.length;
+        if (this.#closed) {
+          lastErrorKind = "shutdown";
+          return;
+        }
         const outcome =
           error instanceof ModelCallError ? error.runtimeOutcome : undefined;
         if (

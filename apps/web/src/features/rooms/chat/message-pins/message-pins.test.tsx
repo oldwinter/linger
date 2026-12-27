@@ -1124,7 +1124,7 @@ describe("Pinned messages copy", () => {
 
     fireEvent.click(
       within(rows[0]!).getByRole("button", {
-        name: translate(chatMessages.copyLinkToThisMessage),
+        name: /^Copy link to pinned message:/,
       }),
     );
 
@@ -1158,7 +1158,7 @@ describe("Pinned messages copy", () => {
 
     fireEvent.click(
       within(rows[0]!).getByRole("button", {
-        name: translate(chatMessages.copyLinkToThisMessage),
+        name: /^Copy link to pinned message:/,
       }),
     );
 
@@ -1359,6 +1359,120 @@ describe("useMessagePinToggle", () => {
     );
     await waitFor(() => expect(getPins).toHaveBeenCalledTimes(2));
   });
+
+  it("deduplicates concurrent pin toggles per message while allowing independent messages", async () => {
+    const firstPin = deferred();
+    const secondPin = deferred();
+    const getPins = vi.fn<TestRouteHandler>(() => pinList([]));
+    const putPin = vi.fn<TestRouteHandler>(async ({ params }) => {
+      if (params.messageId === "message-1") {
+        await firstPin.promise;
+      } else if (params.messageId === "message-2") {
+        await secondPin.promise;
+      }
+      return undefined;
+    });
+    const deletePin = vi.fn<TestRouteHandler>(() => undefined);
+    const { client, queryClient } = setup((server) =>
+      server
+        .on("GET", pinsPath, getPins)
+        .on("PUT", messagePath, putPin)
+        .on("DELETE", messagePath, deletePin),
+    );
+    const { result } = renderHook(
+      () =>
+        useMessagePinToggle({
+          client,
+          queryClient,
+          roomId: "room-1",
+          tenantId: "tenant-1",
+        }),
+      { wrapper: wrapper(queryClient, client) },
+    );
+
+    const msg1 = message({ id: "message-1" });
+    const msg2 = message({ id: "message-2" });
+
+    let pending1!: Promise<void>;
+    let duplicate1!: Promise<void>;
+    let pending2!: Promise<void>;
+    act(() => {
+      pending1 = result.current(msg1, false);
+      duplicate1 = result.current(msg1, false);
+      pending2 = result.current(msg2, false);
+    });
+
+    await duplicate1;
+    await waitFor(() => expect(putPin).toHaveBeenCalledTimes(2));
+    expect(putPin.mock.calls.map(([ctx]) => ctx.params.messageId)).toEqual([
+      "message-1",
+      "message-2",
+    ]);
+
+    firstPin.resolve();
+    secondPin.resolve();
+    await act(async () => {
+      await Promise.all([pending1, pending2]);
+    });
+
+    // After settling, the same message can be toggled again.
+    await act(async () => {
+      await result.current(msg1, true);
+    });
+    expect(deletePin).toHaveBeenCalledTimes(1);
+    expect(deletePin).toHaveBeenCalledWith(
+      expect.objectContaining({
+        params: { roomId: "room-1", messageId: "message-1" },
+      }),
+    );
+  });
+
+  it("releases the per-message lock when a pin request fails so retries succeed", async () => {
+    const firstAttempt = deferred();
+    let attempts = 0;
+    const putPin = vi.fn<TestRouteHandler>(async () => {
+      attempts += 1;
+      if (attempts === 1) {
+        await firstAttempt.promise;
+        return teamHubErrorResponse(500, "INTERNAL", "Pin failed");
+      }
+      return undefined;
+    });
+    const { client, queryClient } = setup((server) =>
+      server
+        .on("GET", pinsPath, () => pinList([]))
+        .on("PUT", messagePath, putPin),
+    );
+    const { result } = renderHook(
+      () =>
+        useMessagePinToggle({
+          client,
+          queryClient,
+          roomId: "room-1",
+          tenantId: "tenant-1",
+        }),
+      { wrapper: wrapper(queryClient, client) },
+    );
+
+    const msg = message({ id: "message-retry" });
+    let firstPromise!: Promise<void>;
+    let duplicatePromise!: Promise<void>;
+    act(() => {
+      firstPromise = result.current(msg, false);
+      duplicatePromise = result.current(msg, false);
+    });
+
+    await duplicatePromise;
+    await waitFor(() => expect(putPin).toHaveBeenCalledTimes(1));
+
+    firstAttempt.resolve();
+    await expect(firstPromise).rejects.toThrow();
+
+    await act(async () => {
+      await result.current(msg, false);
+    });
+    expect(putPin).toHaveBeenCalledTimes(2);
+  });
 });
 
 describe("Message Pin action", () => {
@@ -1440,5 +1554,47 @@ describe("Message Pin action", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent(
       translate(chatMessages.couldNotPinMessage),
     );
+  });
+
+  it("deduplicates same-tick double-clicks on Pin message and releases after settling", async () => {
+    const gate = deferred();
+    let failFirst = true;
+    const onTogglePin = vi.fn(async () => {
+      if (failFirst) {
+        failFirst = false;
+        await gate.promise;
+        throw new Error("offline");
+      }
+    });
+    renderTimeline({ onTogglePin });
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "More message actions" }),
+    );
+    const pinItem = await screen.findByRole("menuitem", {
+      name: translate(chatMessages.pinMessage),
+    });
+
+    act(() => {
+      pinItem.click();
+      pinItem.click();
+    });
+    expect(onTogglePin).toHaveBeenCalledTimes(1);
+
+    gate.resolve();
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      translate(chatMessages.couldNotPinMessage),
+    );
+
+    // After the failed toggle settles, clicking Pin message again triggers a retry.
+    fireEvent.click(
+      screen.getByRole("button", { name: "More message actions" }),
+    );
+    fireEvent.click(
+      await screen.findByRole("menuitem", {
+        name: translate(chatMessages.pinMessage),
+      }),
+    );
+    expect(onTogglePin).toHaveBeenCalledTimes(2);
   });
 });

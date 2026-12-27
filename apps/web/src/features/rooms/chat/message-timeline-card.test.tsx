@@ -23,6 +23,7 @@ import { resetLanguageForTest, setLanguage, translate } from "@/i18n/language";
 import zhCN from "@/i18n/locales/zh-CN.json";
 
 import { agentOpeningMessages as opening } from "../cards/agent-opening.messages";
+import { RoomChromeProvider } from "../room-connectivity";
 import { RuntimeActivityPath } from "../runtime-status/runtime-activity-path-view";
 import { tenantAgentsQueryKey } from "../room-queries";
 import {
@@ -1887,6 +1888,104 @@ describe("Room Message timeline cards", () => {
     expect(create).not.toHaveBeenCalled();
     expect(onCardDecision).not.toHaveBeenCalled();
     expect(connect).not.toBeInTheDocument();
+  });
+
+  it("keeps adjacent expired receipts and draft recovery through server confirmation and reload", async () => {
+    const insertComposerDraft = vi.fn(() => true);
+    const onCardDecision = vi.fn();
+    const timeline = (status: "pending" | "expired") => {
+      const base = roomCreationCardMessage();
+      const common = {
+        card_type: "personal_notice" as const,
+        decision_owner: {
+          display_name: "Alice",
+          id: "human-1",
+          kind: "human" as const,
+        },
+        requester: base.author,
+        ...(status === "pending"
+          ? { expires_at: new Date(Date.now() - 60_000).toISOString() }
+          : {}),
+        intent: "decision_requested" as const,
+        status,
+        version: status === "pending" ? 1 : 2,
+      };
+      return (
+        <RoomChromeProvider
+          value={{
+            focusPanelMessageId: null,
+            lastAppliedRoomSeq: 0,
+            messagePresentations: {},
+            openPanelTab: vi.fn(),
+            openProfile: vi.fn(),
+            recordMessagePresentation: vi.fn(),
+            status: "connected",
+            insertComposerDraft,
+          }}
+        >
+          {timelineElement(
+            [
+              {
+                ...base,
+                id: "browser",
+                card: {
+                  ...common,
+                  decision_id: "connect",
+                  kind: "browser_connection",
+                  browser_connection: { computer_id: "computer-1" },
+                  title: "Connect Chrome to continue",
+                },
+              },
+              {
+                ...base,
+                id: "post",
+                card: {
+                  ...common,
+                  decision_id: "post",
+                  kind: "connector_write",
+                  title: "Post update",
+                  connector_write: {
+                    app: "slack",
+                    account: "workspace",
+                    input: "{}",
+                    kind: "change",
+                    title: "Post update",
+                    tool: "SLACK_POST_MESSAGE",
+                  },
+                },
+              },
+            ],
+            { onCardDecision },
+          )}
+        </RoomChromeProvider>
+      );
+    };
+    const view = render(timeline("pending"));
+    fireEvent.click(
+      await screen.findByRole("button", { name: /Expired Chrome/ }),
+    );
+    const collapse = await screen.findByRole("button", { name: "Collapse" });
+    expect(await screen.findByText("Request again")).toBeVisible();
+    view.rerender(timeline("expired"));
+    expect(collapse).toBeVisible();
+    expect(screen.getByText("Connect Chrome to continue")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Connect Chrome" })).toBeNull();
+    fireEvent.click(collapse);
+    expect(
+      screen.getByRole("button", { name: /Expired Chrome/ }),
+    ).toBeVisible();
+    view.unmount();
+    render(timeline("expired"));
+    expect(
+      await screen.findByRole("button", { name: /Expired Chrome/ }),
+    ).toBeVisible();
+    const action = await screen.findByText("Request again");
+    expect(insertComposerDraft).not.toHaveBeenCalled();
+    fireEvent.click(action);
+    expect(insertComposerDraft).toHaveBeenCalledExactlyOnceWith(
+      expect.stringContaining("Post update"),
+    );
+    expect(onCardDecision).not.toHaveBeenCalled();
   });
 
   it("auto-collapses a pending card into a 40px receipt when its local deadline expires", async () => {

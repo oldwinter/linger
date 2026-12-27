@@ -638,15 +638,6 @@ extension LingerAppStore {
         }
     }
 
-    private static func parseRunTimestamp(_ raw: String) -> Date? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        if let date = try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(trimmed) {
-            return date
-        }
-        return try? Date.ISO8601FormatStyle(includingFractionalSeconds: false).parse(trimmed)
-    }
-
     /// Chooses the fresher status for a single `runId` across `liveScope` and
     /// `roomDetailsById`: terminal status always beats `active`, higher positive
     /// `eventOrdinal` beats lower ordinal, and newer `updatedAt` breaks ties.
@@ -661,8 +652,8 @@ extension LingerAppStore {
                 return existing.eventOrdinal > incoming.eventOrdinal ? existing : incoming
             }
             if existing.eventOrdinal > 0 && incoming.eventOrdinal == 0 {
-                if let incDate = Self.parseRunTimestamp(incoming.updatedAt),
-                   let extDate = Self.parseRunTimestamp(existing.updatedAt),
+                if let incDate = incoming.runUpdatedDate,
+                   let extDate = existing.runUpdatedDate,
                    incDate > extDate
                 {
                     return incoming
@@ -670,8 +661,8 @@ extension LingerAppStore {
                 return existing
             }
             if existing.eventOrdinal == 0 && incoming.eventOrdinal > 0 {
-                if let incDate = Self.parseRunTimestamp(incoming.updatedAt),
-                   let extDate = Self.parseRunTimestamp(existing.updatedAt),
+                if let incDate = incoming.runUpdatedDate,
+                   let extDate = existing.runUpdatedDate,
                    incDate < extDate
                 {
                     return existing
@@ -679,8 +670,8 @@ extension LingerAppStore {
                 return incoming
             }
         }
-        if let extDate = Self.parseRunTimestamp(existing.updatedAt),
-           let incDate = Self.parseRunTimestamp(incoming.updatedAt),
+        if let extDate = existing.runUpdatedDate,
+           let incDate = incoming.runUpdatedDate,
            extDate != incDate
         {
             return extDate > incDate ? existing : incoming

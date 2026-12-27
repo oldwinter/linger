@@ -1,6 +1,11 @@
 import { z } from "zod";
 
 import { IPC } from "../shared/api.js";
+import {
+  FORBIDDEN_BROWSER_ENV_KEYS,
+  countUnicodeCodePoints,
+  isReservedBrowserEnvName,
+} from "./browser-environments-lingerx.js";
 import type { OpenKitchenBridge } from "./open-kitchen.js";
 
 const sessionIdSchema = z
@@ -190,6 +195,22 @@ const takeoverInputSchema = z
             }
           }
         }),
+      z
+        .object({
+          type: z.literal("human_takeover_hint_action"),
+          action: z.enum([
+            "remember",
+            "dismiss",
+            "list",
+            "delete",
+            "clear_all",
+          ]),
+          capsuleId: z.string().trim().min(1).max(160).optional(),
+          hintId: z.string().trim().min(1).max(160).optional(),
+          roomId: z.string().trim().min(1).max(160).optional(),
+          agentId: z.string().trim().min(1).max(160).optional(),
+        })
+        .strict(),
     ]),
   })
   .strict();
@@ -202,8 +223,92 @@ const domainSchema = z
   .trim()
   .min(1)
   .max(253)
-  .transform((v) => v.replace(/^\.+/, "").toLowerCase())
+  .transform((v) => v.replace(/^\./, "").toLowerCase())
   .refine((v) => RFC1123_DOMAIN_RE.test(v), "Invalid site domain");
+
+const browserEnvColorSchema = z.enum([
+  "blue",
+  "green",
+  "orange",
+  "red",
+  "purple",
+  "pink",
+  "teal",
+  "yellow",
+]);
+
+const browserEnvIdSchema = z
+  .string()
+  .trim()
+  .toLowerCase()
+  .min(1)
+  .max(40)
+  .regex(/^[a-z0-9][a-z0-9-]{0,39}$/, "Invalid browser environment ID")
+  .refine(
+    (v) => !FORBIDDEN_BROWSER_ENV_KEYS.has(v),
+    "Invalid browser environment ID",
+  );
+
+const customBrowserEnvIdSchema = browserEnvIdSchema.refine(
+  (v) => v !== "default",
+  "The default browser environment cannot be modified or deleted",
+);
+
+const browserEnvNameSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(160)
+  .refine(
+    (v) => countUnicodeCodePoints(v) <= 40,
+    "Browser environment name must be 40 characters or fewer",
+  )
+  .refine((v) => {
+    for (let i = 0; i < v.length; i += 1) {
+      const code = v.charCodeAt(i);
+      if (code < 0x20 || code === 0x7f) return false;
+    }
+    return true;
+  }, "Invalid browser environment name")
+  .refine((v) => {
+    const lower = v.toLowerCase();
+    return (
+      !FORBIDDEN_BROWSER_ENV_KEYS.has(lower) && !isReservedBrowserEnvName(lower)
+    );
+  }, "That browser environment name is reserved");
+
+const createBrowserEnvSchema = z
+  .object({
+    name: browserEnvNameSchema,
+    color: browserEnvColorSchema,
+  })
+  .strict();
+
+const updateBrowserEnvSchema = z
+  .object({
+    id: customBrowserEnvIdSchema,
+    name: browserEnvNameSchema,
+    color: browserEnvColorSchema,
+  })
+  .strict();
+
+const cookieImportSchema = z
+  .object({
+    envId: browserEnvIdSchema,
+    domain: z.string().trim().min(1).max(253),
+    rawText: z.string().max(64 * 1024),
+  })
+  .strict();
+
+const clearSiteRequestSchema = z.union([
+  domainSchema.transform((domain) => ({ domain, envId: undefined })),
+  z
+    .object({
+      domain: domainSchema,
+      envId: browserEnvIdSchema.optional(),
+    })
+    .strict(),
+]);
 
 interface ObservableWebContentsLike {
   on?: (event: string, listener: (...args: unknown[]) => void) => unknown;
@@ -226,8 +331,8 @@ export function registerOpenKitchenIpcHandlers(
   if (!bridge) return () => {};
 
   let subscriberCount = 0;
-  const observedContents = new WeakSet<object>();
-  const detachListeners: Array<() => void> = [];
+  let observedContents: ObservableWebContentsLike | undefined;
+  let detachListeners: (() => void) | undefined;
 
   const resetSubscriptions = () => {
     subscriberCount = 0;
@@ -242,11 +347,18 @@ export function registerOpenKitchenIpcHandlers(
       !contents ||
       typeof contents !== "object" ||
       typeof contents.on !== "function" ||
-      observedContents.has(contents)
+      observedContents === contents
     ) {
       return;
     }
-    observedContents.add(contents);
+    if (observedContents) {
+      detachListeners?.();
+      if (subscriberCount > 0) resetSubscriptions();
+    }
+    observedContents = contents;
+    const resetIfCurrent = () => {
+      if (observedContents === contents) resetSubscriptions();
+    };
     const onNavigate = (
       _event: unknown,
       _url: unknown,
@@ -254,23 +366,17 @@ export function registerOpenKitchenIpcHandlers(
       isMainFrame: unknown,
     ) => {
       if (isMainFrame !== false && isInPlace !== true) {
-        resetSubscriptions();
+        resetIfCurrent();
       }
     };
-    const onDestroyed = () => {
-      resetSubscriptions();
-    };
-    const onRenderProcessGone = () => {
-      resetSubscriptions();
-    };
     contents.on("did-start-navigation", onNavigate);
-    contents.on("destroyed", onDestroyed);
-    contents.on("render-process-gone", onRenderProcessGone);
-    detachListeners.push(() => {
+    contents.on("destroyed", resetIfCurrent);
+    contents.on("render-process-gone", resetIfCurrent);
+    detachListeners = () => {
       contents.removeListener?.("did-start-navigation", onNavigate);
-      contents.removeListener?.("destroyed", onDestroyed);
-      contents.removeListener?.("render-process-gone", onRenderProcessGone);
-    });
+      contents.removeListener?.("destroyed", resetIfCurrent);
+      contents.removeListener?.("render-process-gone", resetIfCurrent);
+    };
   };
   observeReset();
 
@@ -313,20 +419,59 @@ export function registerOpenKitchenIpcHandlers(
   handleMainFrame(IPC.openKitchenStopSession, (sessionId) =>
     bridge.stopSession(sessionIdSchema.parse(sessionId)),
   );
-  handleMainFrame(IPC.openKitchenListProfileSites, () =>
-    bridge.listProfileSites(),
+  handleMainFrame(IPC.openKitchenListProfileSites, (envId) =>
+    bridge.listProfileSites(
+      envId === undefined ? undefined : browserEnvIdSchema.parse(envId),
+    ),
   );
-  handleMainFrame(IPC.openKitchenClearSiteSession, (domain) =>
-    bridge.clearSiteSession(domainSchema.parse(domain)),
+  handleMainFrame(IPC.openKitchenClearSiteSession, (request, legacyEnvId) => {
+    if (typeof request === "string") {
+      return bridge.clearSiteSession(
+        domainSchema.parse(request),
+        legacyEnvId === undefined
+          ? undefined
+          : browserEnvIdSchema.parse(legacyEnvId),
+      );
+    }
+    const parsed = clearSiteRequestSchema.parse(rejectForbiddenKeys(request));
+    return bridge.clearSiteSession(parsed.domain, parsed.envId);
+  });
+  handleMainFrame(IPC.openKitchenClearAllSessions, (envId) =>
+    bridge.clearAllSessions(
+      envId === undefined ? undefined : browserEnvIdSchema.parse(envId),
+    ),
   );
-  handleMainFrame(IPC.openKitchenClearAllSessions, () =>
-    bridge.clearAllSessions(),
+  handleMainFrame(IPC.openKitchenListEnvironments, () =>
+    bridge.listEnvironments(),
+  );
+  handleMainFrame(IPC.openKitchenCreateEnvironment, (request) =>
+    bridge.createEnvironment(
+      createBrowserEnvSchema.parse(rejectForbiddenKeys(request)),
+    ),
+  );
+  handleMainFrame(IPC.openKitchenUpdateEnvironment, (request) =>
+    bridge.updateEnvironment(
+      updateBrowserEnvSchema.parse(rejectForbiddenKeys(request)),
+    ),
+  );
+  handleMainFrame(IPC.openKitchenDeleteEnvironment, (id) =>
+    bridge.deleteEnvironment(customBrowserEnvIdSchema.parse(id)),
+  );
+  handleMainFrame(IPC.openKitchenPreviewCookieImport, (request) =>
+    bridge.previewCookieImport(
+      cookieImportSchema.parse(rejectForbiddenKeys(request)),
+    ),
+  );
+  handleMainFrame(IPC.openKitchenImportCookies, (request) =>
+    bridge.importCookies(
+      cookieImportSchema.parse(rejectForbiddenKeys(request)),
+    ),
   );
 
   return () => {
-    for (const detach of detachListeners.splice(0)) {
-      detach();
-    }
+    observedContents = undefined;
+    detachListeners?.();
+    detachListeners = undefined;
     resetSubscriptions();
   };
 }

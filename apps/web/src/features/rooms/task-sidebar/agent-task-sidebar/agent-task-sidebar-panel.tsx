@@ -1339,6 +1339,7 @@ function WorkItemSidebarRow({
       <button
         aria-label={t(m.openItem, { number: item.number, title: item.title })}
         className="flex min-w-0 flex-1 cursor-pointer items-center text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+        data-voice-readonly=""
         onClick={onOpen}
         onKeyDown={onKeyDown}
         ref={registerRef}
@@ -1402,6 +1403,7 @@ function WorkItemSidebarRow({
             ) : null}
             <ActionMenu
               buttonClassName="flex size-6 items-center justify-center rounded-[5px] text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground focus-visible:bg-secondary focus-visible:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              data-voice-readonly=""
               items={snoozeItems}
               label={actionLabel(t(m.rowActionSnooze))}
               placement="bottom-end"

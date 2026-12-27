@@ -290,6 +290,12 @@ export function createSoulGrowthFeature(
             isValidSoulGrowthTenantId(view.tenantId) &&
             isValidSoulGrowthAgentId(canonicalId)
           ) {
+            deps.service.registerAgent({
+              tenantId: view.tenantId,
+              agentId: canonicalId,
+              rawAgentId: view.agentId,
+              agentType: view.agentType,
+            });
             await deps.service
               .refreshCache(view.tenantId, canonicalId)
               .catch(() => undefined);

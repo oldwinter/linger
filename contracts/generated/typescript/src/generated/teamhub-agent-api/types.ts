@@ -291,6 +291,40 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/agent/v1/meetings/list": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** List the Agent owner's personal meetings and summary statuses. */
+    post: operations["listAgentMeetings"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/meetings/regenerate": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Queue regeneration of an unavailable personal meeting summary. */
+    post: operations["regenerateAgentMeetingSummary"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/api/agent/v1/personal-profile/query": {
     parameters: {
       query?: never;
@@ -5037,6 +5071,34 @@ export interface components {
       status: components["schemas"]["AgentTidyMemoryStatus"];
       message: string;
       retry_after_seconds?: number;
+    };
+    AgentMeetingListRequest: {
+      cursor?: string;
+      limit?: number;
+    };
+    /** @enum {string} */
+    MeetingSummaryStatus: "ready" | "pending" | "unavailable";
+    AgentMeetingSummary: {
+      capture_id: string;
+      title: string;
+      /** Format: date */
+      date?: string;
+      /** Format: date-time */
+      started_at: string;
+      summary_ready: boolean;
+      summary_status: components["schemas"]["MeetingSummaryStatus"];
+      can_regenerate: boolean;
+    };
+    AgentMeetingListResponse: {
+      items: components["schemas"]["AgentMeetingSummary"][];
+      next_cursor?: string;
+    };
+    AgentMeetingRegenerateRequest: {
+      capture_id: string;
+    };
+    MeetingSummaryRegenerateResult: {
+      capture_id: string;
+      summary_status: components["schemas"]["MeetingSummaryStatus"];
     };
     /** @description Reads the Personal Profile of the Human who owns this Agent. */
     AgentPersonalProfileQueryRequest: Record<string, never>;
@@ -11610,6 +11672,66 @@ export interface operations {
       403: components["responses"]["Forbidden"];
       404: components["responses"]["NotFound"];
       429: components["responses"]["TooManyRequests"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  listAgentMeetings: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentMeetingListRequest"];
+      };
+    };
+    responses: {
+      /** @description Owner-scoped personal meetings, newest first. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentMeetingListResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  regenerateAgentMeetingSummary: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentMeetingRegenerateRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated summary lifecycle state for the requested meeting capture. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["MeetingSummaryRegenerateResult"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
       503: components["responses"]["ServiceUnavailable"];
       default: components["responses"]["InternalError"];
     };

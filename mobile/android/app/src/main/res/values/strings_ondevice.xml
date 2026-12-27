@@ -13,8 +13,9 @@
     <string name="ondevice_rooms_settings_a11y">On-device model settings</string>
     <string name="ondevice_more_entry_title">On-Device Models</string>
     <string name="ondevice_more_entry_subtitle">Offline phone chat, local models &amp; Phone Pi</string>
-    <string name="ondevice_edge_card_title">Phone On-Device LLM &amp; Offline Chat</string>
-    <string name="ondevice_edge_card_sub">Run Qwen3 / Gemma 4 directly on this phone, or connect Phone Pi alongside your paired computer.</string>
+    <string name="ondevice_edge_card_title">Phone On-Device Models &amp; Offline Chat</string>
+    <string name="ondevice_edge_card_sub">Standalone phone-local models and downloads live in On-Device Models. The switches below only control lightweight helper models for your paired workspace.</string>
+    <string name="ondevice_edge_boundary_badge">Standalone phone models</string>
     <string name="ondevice_edge_open_chat_btn">Open offline chat</string>
     <string name="ondevice_edge_manage_models_btn">Manage models</string>
 
@@ -92,10 +93,11 @@
     <string name="ondevice_catalog_title">On-device model catalog</string>
     <string name="ondevice_catalog_sub">Zero weights bundled in APK · Storage used: %1$s</string>
     <string name="ondevice_mirror_label">Download source</string>
-    <string name="ondevice_mirror_hf">Hugging Face</string>
-    <string name="ondevice_mirror_cn">CN Mirror (hf-mirror)</string>
+    <string name="ondevice_mirror_hf">HF</string>
+    <string name="ondevice_mirror_cn">HF-Mirror</string>
     <string name="ondevice_mirror_modelscope">ModelScope</string>
-    <string name="ondevice_import_btn">Import local .litertlm</string>
+    <string name="ondevice_import_btn">Import local file</string>
+    <string name="ondevice_import_folder_btn">Import bundle folder</string>
     <string name="ondevice_importing_btn">Importing…</string>
     <string name="ondevice_tier_flagship_rec">Recommended · 12 GB</string>
     <string name="ondevice_tier_fast_test">Fast first test</string>
@@ -177,4 +179,187 @@
     <string name="ondevice_download_notif_title">Downloading on-device model</string>
     <string name="ondevice_download_notif_preparing">Preparing download…</string>
     <string name="ondevice_download_notif_verifying">Verifying SHA-256…</string>
+
+    <!-- Phase 1 Track A: Hardware Health Card (Simple & Expert) -->
+    <string name="ondevice_hw_tier_flagship">Flagship ready</string>
+    <string name="ondevice_hw_tier_high_mem">High-memory ready</string>
+    <string name="ondevice_hw_tier_standard">Balanced phone</string>
+    <string name="ondevice_hw_tier_constrained">Compact tier</string>
+    <string name="ondevice_hw_simple_line1_flagship">Flagship phone performance ready for smooth offline conversations and high-fidelity local reasoning.</string>
+    <string name="ondevice_hw_simple_line1_high_mem">Strong phone memory ready for smooth everyday offline chats and local photo understanding.</string>
+    <string name="ondevice_hw_simple_line1_standard">Ready for fast, compact offline models that run privately right on this phone.</string>
+    <string name="ondevice_hw_simple_line1_constrained">Best suited for ultra-compact offline models to keep your phone cool and responsive.</string>
+    <string name="ondevice_hw_simple_line2_storage">Works completely offline · %1$s free storage available.</string>
+    <string name="ondevice_hw_simple_line2_thermal">Phone feels warm right now · Auto-pacing keeps replies steady.</string>
+    <string name="ondevice_hw_simple_pack_cta">Enable Phone Acceleration Engine</string>
+    <string name="ondevice_hw_simple_pack_ready">Phone acceleration engine active</string>
+    <string name="ondevice_hw_simple_pack_busy">Preparing acceleration engine…</string>
+    <string name="ondevice_hw_simple_pack_install_ready">Tap to finish enabling acceleration</string>
+    <string name="ondevice_hw_simple_pack_permission">Allow install permission to finish</string>
+    <string name="ondevice_hw_simple_pack_retry">Retry acceleration setup</string>
+
+    <string name="ondevice_hw_expert_expand">Hardware telemetry</string>
+    <string name="ondevice_hw_tile_soc">SoC &amp; Acceleration</string>
+    <string name="ondevice_hw_tile_soc_cpu_only">Standard CPU</string>
+    <string name="ondevice_hw_tile_ram">Memory</string>
+    <string name="ondevice_hw_tile_ram_val">%1$s free / %2$s</string>
+    <string name="ondevice_hw_tile_storage">Storage &amp; UFS</string>
+    <string name="ondevice_hw_tile_storage_free">%1$s free</string>
+    <string name="ondevice_hw_ufs_untested">Not tested</string>
+    <string name="ondevice_hw_ufs_speed_fmt">%1$d MB/s</string>
+    <string name="ondevice_hw_ufs_retest">Re-test</string>
+    <string name="ondevice_hw_ufs_testing">Testing…</string>
+    <string name="ondevice_hw_tile_pack">Engine Pack</string>
+    <string name="ondevice_hw_pack_ready_ver">Ready · v%1$s</string>
+    <string name="ondevice_hw_pack_not_installed">Not installed · %1$s</string>
+    <string name="ondevice_hw_pack_resolving">Resolving mirror…</string>
+    <string name="ondevice_hw_pack_downloading">Downloading %1$d%%</string>
+    <string name="ondevice_hw_pack_verifying">Verifying signature…</string>
+    <string name="ondevice_hw_pack_installing">Installing split…</string>
+    <string name="ondevice_hw_pack_removing">Removing…</string>
+    <string name="ondevice_hw_pack_install_btn">Install</string>
+    <string name="ondevice_hw_pack_finish_btn">Complete install</string>
+    <string name="ondevice_hw_pack_allow_btn">Allow install</string>
+    <string name="ondevice_hw_pack_cancel_btn">Cancel</string>
+    <string name="ondevice_hw_pack_remove_btn">Remove</string>
+    <string name="ondevice_hw_pack_retry_btn">Retry</string>
+    <string name="ondevice_hw_vulkan_fallback_notice">Vulkan driver safe-fallback is active on this device; inference uses CPU acceleration for stability.</string>
+    <string name="ondevice_hw_api_below_notice">Android 10+ (API 29) is required for the accelerated native engine pack; LiteRT-LM remains available.</string>
+    <string name="ondevice_hw_thermal_nominal">Cool</string>
+    <string name="ondevice_hw_thermal_warm">Warm</string>
+    <string name="ondevice_hw_thermal_throttled">Hot</string>
+
+    <!-- Phase 1 Track A: Model Center Filters, Scenarios, Fluency & Fidelity -->
+    <string name="ondevice_filter_fits">Fits this phone</string>
+    <string name="ondevice_filter_all">All</string>
+    <string name="ondevice_scenario_fast_light">Fast &amp; Light</string>
+    <string name="ondevice_scenario_vision_ocr">Vision &amp; OCR</string>
+    <string name="ondevice_scenario_flagship">Flagship Reasoning</string>
+    <string name="ondevice_scenario_ultra_35b">35B Ultra Reasoning</string>
+
+    <string name="ondevice_fluency_silky">Silky</string>
+    <string name="ondevice_fluency_smooth">Smooth</string>
+    <string name="ondevice_fluency_usable">Usable</string>
+    <string name="ondevice_fluency_slow">Slow</string>
+    <string name="ondevice_fluency_too_large">Too large</string>
+
+    <string name="ondevice_fidelity_high_pick">High-fidelity pick</string>
+    <string name="ondevice_fidelity_multimodal_pick">Photo &amp; reading pick</string>
+    <string name="ondevice_fidelity_ultra_preview">High-fidelity preview</string>
+    <string name="ondevice_fidelity_imported">Imported locally</string>
+    <string name="ondevice_more_versions_show">More versions (%1$d)</string>
+    <string name="ondevice_more_versions_hide">Hide extra versions</string>
+
+    <string name="ondevice_model_simple_meta_fmt">%1$s · Offline ready</string>
+    <string name="ondevice_model_simple_vision_meta_fmt">%1$s · Supports photos</string>
+    <string name="ondevice_model_expert_meta_fmt">%1$s · %2$s · %3$s · %4$s</string>
+    <string name="ondevice_model_manifest_files_fmt">%1$d files in bundle</string>
+    <string name="ondevice_model_35b_12gb_simple_note">Requires ~33–36 GB (40 GB+ free space recommended). On 12 GB phones it runs in a slower memory-saving window to keep full answer quality; MiniCPM5-15B is faster for daily chats.</string>
+    <string name="ondevice_model_35b_12gb_expert_note">Q4 full bundle (~33–36 GB, 40 GB+ free required). Runs in 12 GB elastic streaming window without silent Q2 downgrade; MiniCPM5-15B Q4 is faster for daily use.</string>
+    <string name="ondevice_model_35b_8gb_simple_note">Needs 12 GB+ phone memory and 40 GB+ free space. Try Spark-X2.6-4B for smooth offline replies on this phone.</string>
+    <string name="ondevice_model_35b_8gb_expert_note">Requires 12 GB+ RAM and >=40 GB free storage (Q4 only, no Q2 downgrade). Recommend Spark-X2.6-4B Q4_K_M on this phone.</string>
+    <string name="ondevice_model_phase2_simple_note">Coming in Phase 2 · High-fidelity offline release (~%1$s).</string>
+    <string name="ondevice_model_phase2_expert_note">Phase 2 Flash-MoE Q4 slot (~%1$s, >=%2$d GB free storage; strict Q4 quality policy).</string>
+    <string name="ondevice_model_phase2_badge">Phase 2</string>
+
+    <!-- Download Lifecycle & 3-Part Preflight Sheet -->
+    <string name="ondevice_dl_stage_weights">Downloading weights (%1$d/%2$d)</string>
+    <string name="ondevice_dl_stage_verifying">Verifying integrity…</string>
+    <string name="ondevice_dl_stage_ready">Ready</string>
+    <string name="ondevice_dl_simple_progress_fmt">%1$s / %2$s · %3$d%%</string>
+    <string name="ondevice_dl_simple_eta_fmt">%1$s left</string>
+    <string name="ondevice_dl_expert_progress_fmt">%1$s / %2$s · %3$s · ETA %4$s</string>
+    <string name="ondevice_dl_checksum_failed_simple">A downloaded file did not pass safety check and was cleared. Tap retry or switch download source.</string>
+    <string name="ondevice_dl_checksum_failed_expert">File checksum verification failed and the corrupt file was purged. Switch mirror or retry download.</string>
+    <string name="ondevice_dl_switch_mirror_label">Try another source:</string>
+    <string name="ondevice_dl_cancel_btn">Cancel</string>
+
+    <string name="ondevice_preflight_title">Download check · %1$s</string>
+    <string name="ondevice_preflight_subtitle">Confirm phone storage, speed, and network before downloading.</string>
+    <string name="ondevice_preflight_storage_title">Storage headroom</string>
+    <string name="ondevice_preflight_storage_ok_fmt">%1$s free (needs %2$s)</string>
+    <string name="ondevice_preflight_storage_low_fmt">Only %1$s free (needs %2$s)</string>
+    <string name="ondevice_preflight_speed_title_simple">Storage speed</string>
+    <string name="ondevice_preflight_speed_title_expert">UFS read speed</string>
+    <string name="ondevice_preflight_speed_fast_simple">Fast storage ready</string>
+    <string name="ondevice_preflight_speed_moderate_simple">Standard storage speed</string>
+    <string name="ondevice_preflight_speed_untested_simple">Not measured yet</string>
+    <string name="ondevice_preflight_speed_expert_fmt">%1$d MB/s sequential read</string>
+    <string name="ondevice_preflight_network_title">Network</string>
+    <string name="ondevice_preflight_network_wifi">Unmetered Wi-Fi detected</string>
+    <string name="ondevice_preflight_network_metered">Metered / cellular connection detected</string>
+    <string name="ondevice_preflight_network_blocked">Wi-Fi-only guard is on; switch to Wi-Fi or turn it off below.</string>
+    <string name="ondevice_preflight_start_btn">Start download</string>
+    <string name="ondevice_preflight_start_metered_btn">Download on cellular</string>
+    <string name="ondevice_preflight_cancel_btn">Cancel</string>
+
+    <!-- Inference Preferences, Guardrails & Boundary Note -->
+    <string name="ondevice_engine_pref_label">Inference engine</string>
+    <string name="ondevice_engine_auto">Auto</string>
+    <string name="ondevice_engine_fast">LingerFast</string>
+    <string name="ondevice_engine_litert">LiteRT-LM</string>
+    <string name="ondevice_kv_quant_label">KV Cache quantization</string>
+    <string name="ondevice_thinking_effort_label">Default thinking depth</string>
+    <string name="ondevice_thinking_off">Off</string>
+    <string name="ondevice_thinking_light">Light</string>
+    <string name="ondevice_thinking_standard">Standard</string>
+    <string name="ondevice_thinking_deep">Deep</string>
+    <string name="ondevice_guardrails_eyebrow">Download protection</string>
+    <string name="ondevice_guard_wifi_label">Download on Wi-Fi only</string>
+    <string name="ondevice_guard_wifi_sub">Wait for unmetered Wi-Fi before pulling large model files.</string>
+    <string name="ondevice_guard_battery_label">Pause on low battery</string>
+    <string name="ondevice_guard_battery_sub">Pause large downloads when battery is low (under 15%) unless charging.</string>
+    <string name="ondevice_guard_thermal_label">Pause when phone is hot</string>
+    <string name="ondevice_guard_thermal_sub">Protect thermal comfort during multi-gigabyte downloads.</string>
+    <string name="ondevice_boundary_note">Standalone phone models managed here are completely separate from your paired workspace\'s Edge AI helper toggles.</string>
+
+    <!-- Phase 1 Track A: Live Performance HUD & Staged Load -->
+    <string name="ondevice_hud_simple_offline">On-device · Works offline</string>
+    <string name="ondevice_hud_simple_thermal">Phone warm · Auto-pacing</string>
+    <string name="ondevice_hud_simple_loading">Preparing model on phone…</string>
+    <string name="ondevice_hud_simple_generating">Replying offline…</string>
+    <string name="ondevice_hud_simple_no_model">Download a model to chat offline</string>
+    <string name="ondevice_hud_expert_line_fmt">TTFT %1$s · P %2$s / D %3$s tok/s</string>
+    <string name="ondevice_hud_expert_idle_fmt">Ready · %1$s · Ctx %2$d</string>
+    <string name="ondevice_hud_expert_mem_fmt">RAM %1$d MB · KV %2$d MB</string>
+    <string name="ondevice_hud_expert_ctx_fmt">Context %1$d / %2$d</string>
+    <string name="ondevice_hud_expert_moe_hit_fmt">MoE cache %1$d%%</string>
+    <string name="ondevice_hud_expert_moe_reserved">MoE cache —</string>
+    <string name="ondevice_hud_expand_a11y">Toggle performance details</string>
+    <string name="ondevice_load_stage_reading">Reading weights</string>
+    <string name="ondevice_load_stage_accel">Initializing accelerator</string>
+    <string name="ondevice_load_stage_memory">Preparing conversation memory</string>
+    <string name="ondevice_chat_metrics_simple_done">Answered offline</string>
+    <string name="ondevice_chat_empty_simple_ready_tip">Private on-device chat · Ready offline</string>
+    <string name="ondevice_chat_empty_simple_import_btn">Import local model file</string>
+
+    <!-- Phase 1 Track A: Composer Thinking Depth & VLM Vision Controls -->
+    <string name="ondevice_thinking_capsule_prefix">Think</string>
+    <string name="ondevice_thinking_capsule_a11y">Thinking depth</string>
+    <string name="ondevice_vlm_pick_image_a11y">Attach image for vision model</string>
+    <string name="ondevice_vlm_remove_image_a11y">Remove image</string>
+    <string name="ondevice_vlm_res_256">Standard (256)</string>
+    <string name="ondevice_vlm_res_512">Balanced (512)</string>
+    <string name="ondevice_vlm_res_1024">HD OCR (1024)</string>
+    <string name="ondevice_vlm_res_label">Image clarity</string>
+    <string name="ondevice_vlm_image_copy_error">Could not read the selected image.</string>
+    <string name="ondevice_vlm_image_too_large">Image is too large (16 MB max). Pick a smaller photo.</string>
+    <string name="ondevice_vlm_image_invalid">This file is not a supported photo.</string>
+
+    <!-- Round 2 Rework Strings -->
+    <string name="ondevice_dl_failed_simple">Download could not finish. Check your connection or try another source.</string>
+    <string name="ondevice_dl_cancel_confirm_title">Cancel %1$s download?</string>
+    <string name="ondevice_dl_cancel_confirm_body">Stops downloading and deletes partially saved files so you can free up space.</string>
+    <string name="ondevice_dl_cancel_confirm_btn">Cancel &amp; discard</string>
+    <string name="ondevice_preflight_checking">Checking storage, power, and network…</string>
+    <string name="ondevice_preflight_power_title">Battery &amp; temperature</string>
+    <string name="ondevice_preflight_power_ok">Battery and temperature look good</string>
+    <string name="ondevice_preflight_battery_low_fmt">Battery is low (%1$d%%); plug in a charger to continue</string>
+    <string name="ondevice_preflight_thermal_hot">Phone is too warm right now; let it cool down first</string>
+    <string name="ondevice_preflight_ram_warn_title">Exceeds phone memory</string>
+    <string name="ondevice_preflight_ram_warn_simple">This model is larger than this phone\'s memory capacity and may run slowly or close unexpectedly.</string>
+    <string name="ondevice_preflight_ram_warn_expert_fmt">Needs ~%1$d MB RAM on a %2$s device; may hit memory pressure or fail to load.</string>
+    <string name="ondevice_engine_routing_value">Automatic by model format (GGUF routes to LingerFast, LiteRT packages route to LiteRT-LM)</string>
+    <string name="ondevice_status_notice_storage_simple">This phone\'s storage reads more slowly for very large models; compact picks will feel smoother.</string>
+    <string name="ondevice_chat_source_switch_stopped">Stopped the current reply before switching mode.</string>
 </resources>

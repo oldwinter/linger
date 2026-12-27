@@ -831,13 +831,28 @@ export async function sendDingTalkOutboundMedia(options: {
     );
     return { ok: true, ...(id ? { sentMessageId: id } : {}) };
   } catch (error) {
-    if (error instanceof DingTalkApiError)
+    if (error instanceof DingTalkApiError) {
+      const permanentRejection =
+        !error.intentCasConflict &&
+        !error.ambiguousDelivery &&
+        error.confirmedNotSent &&
+        error.httpStatus >= 400 &&
+        error.httpStatus < 500 &&
+        error.httpStatus !== 401 &&
+        error.httpStatus !== 403 &&
+        error.httpStatus !== 408 &&
+        error.httpStatus !== 409 &&
+        error.httpStatus !== 429;
       return {
         ok: false,
         retryable:
-          error.httpStatus === 429 ||
-          error.httpStatus >= 500 ||
-          error.httpStatus === 0,
+          !error.intentCasConflict &&
+          !error.ambiguousDelivery &&
+          (error.httpStatus === 408 ||
+            error.httpStatus === 429 ||
+            error.httpStatus >= 500 ||
+            error.httpStatus === 0),
+        ...(permanentRejection ? { permanentRejection: true } : {}),
         confirmedNotSent: error.intentCasConflict
           ? false
           : error.confirmedNotSent,
@@ -849,6 +864,7 @@ export async function sendDingTalkOutboundMedia(options: {
             ? "DINGTALK_RATE_LIMITED"
             : "DINGTALK_MEDIA_SEND_FAILED",
       };
+    }
     return {
       ok: false,
       retryable: false,

@@ -6,6 +6,8 @@
 import type {
   OpenKitchenBlocker,
   OpenKitchenCursor,
+  OpenKitchenFeedStatus,
+  OpenKitchenSessionSourceKind,
   OpenKitchenSessionState,
 } from "./open-kitchen-api.js";
 
@@ -57,6 +59,9 @@ export interface WatchPipItem {
   readonly sessionId: string;
   readonly roomId?: string;
   readonly agentId?: string;
+  readonly sourceKind?: OpenKitchenSessionSourceKind;
+  readonly appName?: string;
+  readonly bundleId?: string;
   readonly state: OpenKitchenSessionState;
   readonly domain?: string;
   readonly displayUrl?: string;
@@ -73,6 +78,9 @@ export interface WatchPipItem {
   readonly interactive: boolean;
   readonly privacyVeil: boolean;
   readonly privacyReason?: WatchPipPrivacyReason;
+  readonly feedStatus?: OpenKitchenFeedStatus;
+  readonly feedDegraded?: boolean;
+  readonly inputYieldActive?: boolean;
   readonly completing: boolean;
   readonly envColor?: string;
   readonly envLabel?: string;
@@ -102,6 +110,9 @@ export interface WatchPipDesktopState {
   readonly selectedSessionId?: string;
   readonly preferences: WatchPipPreferences;
   readonly hasCustomBounds: boolean;
+  readonly nativeCuaPipActive?: boolean;
+  readonly avoidanceActive?: boolean;
+  readonly cuaFeedCount?: number;
 }
 
 export interface WatchPipActionResult {

@@ -62,6 +62,7 @@ export function useComposerTextarea({
     selectedSkillsRef,
     setDocumentContexts,
     setMessageError,
+    sheetTextareaRef,
     textareaRef,
     updateBody,
     visibleBody,
@@ -173,6 +174,7 @@ export function useComposerTextarea({
   useComposerTextareaLayout(
     body,
     bodyRef,
+    sheetTextareaRef,
     textareaRef,
     pendingCaretRef,
     highlightContentRef,
@@ -194,6 +196,7 @@ export function syncComposerHighlightScroll(
 function useComposerTextareaLayout(
   body: string,
   bodyRef: RefObject<string>,
+  sheetTextareaRef: RefObject<HTMLTextAreaElement | null>,
   textareaRef: RefObject<HTMLTextAreaElement | null>,
   pendingCaretRef: RefObject<number | null>,
   highlightContentRef: RefObject<HTMLDivElement | null>,
@@ -228,11 +231,12 @@ function useComposerTextareaLayout(
     );
     // A mount-time insertion can already target the next render's draft.
     if (pendingCaretRef.current !== null && body === bodyRef.current) {
-      textareaRef.current?.setSelectionRange(
+      const editor = sheetTextareaRef.current ?? textareaRef.current;
+      editor?.setSelectionRange(
         pendingCaretRef.current,
         pendingCaretRef.current,
       );
-      textareaRef.current?.focus();
+      editor?.focus();
       pendingCaretRef.current = null;
     }
   }, [
@@ -241,6 +245,7 @@ function useComposerTextareaLayout(
     customHeight,
     highlightContentRef,
     pendingCaretRef,
+    sheetTextareaRef,
     textareaRef,
     voiceModeActive,
   ]);

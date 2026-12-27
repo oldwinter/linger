@@ -19,6 +19,6 @@ export const accountMenuMessages = defineMessages("accountMenu", {
   waiting: "Will update when tasks finish",
   installing: "Updating…",
   available: "New version available",
-  checkFailed: "Update check failed: {error}",
-  failed: "Update failed: {error}",
+  failed: "Update failed",
+  checkFailed: "Couldn't check for updates",
 });

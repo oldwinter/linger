@@ -95,6 +95,9 @@ type ExternalGatewayProxyOptions struct {
 // ExternalGatewayProxy.
 type ExternalGatewayOperationSpec struct {
 	Activity networkactivity.Scope
+	// TaskID is the admitted Daemon Operation/Task identifier for verified
+	// Privacy Airlock decision provenance.
+	TaskID string
 	// ShortAgentID must match ^[a-z0-9-]{1,48}$ (use NormalizeShortAgentID when
 	// converting raw actor IDs). Required.
 	ShortAgentID string
@@ -106,6 +109,8 @@ type ExternalGatewayOperationSpec struct {
 
 type externalGatewayLeaseRecord struct {
 	activity        networkactivity.Scope
+	taskID          string
+	originVerified  bool
 	token           string
 	vaultSessionID  string
 	magpieSessionID string
@@ -388,6 +393,10 @@ func StartExternalGatewayProxy(opts ExternalGatewayProxyOptions) (*ExternalGatew
 				ExternalGatewayHeaderSession,
 				privacy.HeaderSessionID,
 				privacy.HeaderDecisionChoice,
+				"X-Linger-Room-ID",
+				"X-Linger-Run-ID",
+				"X-Linger-Task-ID",
+				"X-Linger-Privacy-Origin",
 				"X-Forwarded-For",
 				"X-Forwarded-Host",
 				"X-Forwarded-Proto",
@@ -509,8 +518,14 @@ func (p *ExternalGatewayProxy) RegisterOperation(spec ExternalGatewayOperationSp
 	if err != nil {
 		return nil, err
 	}
+	activity := spec.Activity
+	activity.Room = strings.TrimSpace(activity.Room)
+	activity.Turn = strings.TrimSpace(activity.Turn)
+	taskID := strings.TrimSpace(spec.TaskID)
 	rec := &externalGatewayLeaseRecord{
-		activity:        spec.Activity,
+		activity:        activity,
+		taskID:          taskID,
+		originVerified:  activity.Room != "" || activity.Turn != "" || taskID != "",
 		token:           opToken,
 		vaultSessionID:  "extgw-op-" + vaultHex,
 		magpieSessionID: magpieSess,
@@ -813,6 +828,14 @@ func (p *ExternalGatewayProxy) serveHTTP(w http.ResponseWriter, r *http.Request,
 	reqCtx = context.WithValue(reqCtx, extgwCtxKeyLease, lease)
 	reqCtx = context.WithValue(reqCtx, extgwCtxKeyProtocolFamily, family)
 	reqCtx = privacy.WithAuditEndpoint(reqCtx, strippedPath)
+	if lease.originVerified {
+		reqCtx = privacy.WithRequestOrigin(reqCtx, privacy.RequestOrigin{
+			RoomID:   lease.activity.Room,
+			RunID:    lease.activity.Turn,
+			TaskID:   lease.taskID,
+			Verified: true,
+		})
+	}
 	if wireProto != "" {
 		reqCtx = privacy.WithWireProtocol(reqCtx, wireProto)
 	}

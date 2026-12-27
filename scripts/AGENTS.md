@@ -50,8 +50,10 @@ Scripts support existing build, generation, and verification entrypoints.
   `SCRIPT_TEST_INSTALLER_CONCURRENCY=1` when diagnosing a concurrency-sensitive
   failure. Do not add automatic retries.
 - Verify dependency-scope changes from a checkout without existing node_modules.
-- `SCRIPT_ISOLATED_PROCESS_TESTS` uses four workers and `SCRIPT_FAST_PROCESS_TESTS`
-  one by default. New process tests must use private temp directories and
+- `SCRIPT_ISOLATED_PROCESS_TESTS` defaults to at most two workers and
+  `SCRIPT_FAST_PROCESS_TESTS` to one. `SCRIPT_TEST_ISOLATED_WORKERS` and
+  `SCRIPT_TEST_PROCESS_WORKERS` override these limits, respectively.
+  New process tests must use private temp directories and
   `listen(0)` ports, never shared paths, fixed ports or global Git config.
   Audit private filesystem/process/port ownership before adding a process
   suite, and compare the new suite with one and four workers.

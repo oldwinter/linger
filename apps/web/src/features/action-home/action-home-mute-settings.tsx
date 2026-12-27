@@ -7,6 +7,8 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { formatLocale } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
+import { uxA11yW2Messages as uxa } from "@/i18n/ux-a11y-w2.messages";
+import { compactAriaTarget } from "@/lib/aria-target";
 
 import { actionHomeMessages as m } from "./action-home.messages";
 import {
@@ -203,6 +205,13 @@ function ActionHomeMuteSettingsConnected({
                   </div>
                 </div>
                 <Button
+                  aria-label={
+                    compactAriaTarget(label)
+                      ? t(uxa.restoreMutedRuleTarget, {
+                          target: compactAriaTarget(label),
+                        })
+                      : undefined
+                  }
                   data-testid={`action-home-unmute-${rule.rule_key}`}
                   disabled={restoringAll || busyKey !== null}
                   loading={busyKey === rule.rule_key}

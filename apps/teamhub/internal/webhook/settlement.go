@@ -27,11 +27,10 @@ func SettleEndpointsTx(
 	lockReceive bool,
 	summary, cancelReason string,
 ) error {
-	if len(hookIDs) == 0 {
+	sortedHookIDs := normalizeSettlementHookIDs(hookIDs)
+	if len(sortedHookIDs) == 0 {
 		return nil
 	}
-	sortedHookIDs := append([]string(nil), hookIDs...)
-	sort.Strings(sortedHookIDs)
 	if lockReceive {
 		for _, hookID := range sortedHookIDs {
 			if err := queries.LockWebhookReceive(ctx, hookID); err != nil {
@@ -131,26 +130,32 @@ func SettleEndpointsTx(
 			if lockErr == nil {
 				switch lockedLocal.Status {
 				case "queued":
-					_, _ = queries.CancelRoutineQueuedLocalRun(ctx, store.CancelRoutineQueuedLocalRunParams{
+					if _, cerr := queries.CancelRoutineQueuedLocalRun(ctx, store.CancelRoutineQueuedLocalRunParams{
 						Terminal:   canceledTerminal,
 						RunID:      lockedLocal.RunID,
 						ContextKey: lockedLocal.ContextKey,
-					})
-					_, _ = queries.CancelRoutineQueuedRunInputs(ctx, store.CancelRoutineQueuedRunInputsParams{
+					}); cerr != nil {
+						return cerr
+					}
+					if _, cerr := queries.CancelRoutineQueuedRunInputs(ctx, store.CancelRoutineQueuedRunInputsParams{
 						ContextKey: lockedLocal.ContextKey,
 						RunID:      lockedLocal.RunID,
-					})
+					}); cerr != nil {
+						return cerr
+					}
 				case "running":
 					if _, uerr := tx.Exec(ctx, `UPDATE agent_local_runs SET cancellation_requested = true, updated_at = clock_timestamp() WHERE run_id = $1 AND context_key = $2 AND status = 'running'`, lockedLocal.RunID, lockedLocal.ContextKey); uerr != nil {
 						return uerr
 					}
-					_, _ = queries.MarkRoutineRunCancellationRequested(ctx, store.MarkRoutineRunCancellationRequestedParams{
+					if _, merr := queries.MarkRoutineRunCancellationRequested(ctx, store.MarkRoutineRunCancellationRequestedParams{
 						RequestedAt: nowTS,
 						Summary:     summary,
 						ID:          run.ID,
 						RoutineID:   run.RoutineID,
 						TenantID:    run.TenantID,
-					})
+					}); merr != nil && !errors.Is(merr, pgx.ErrNoRows) {
+						return merr
+					}
 					continue
 				}
 			}
@@ -164,7 +169,9 @@ func SettleEndpointsTx(
 			RoutineID:    run.RoutineID,
 			TenantID:     run.TenantID,
 		}
-		_, _ = queries.UpdateRoutineRunTerminal(ctx, terminalParams)
+		if _, terr := queries.UpdateRoutineRunTerminal(ctx, terminalParams); terr != nil && !errors.Is(terr, pgx.ErrNoRows) {
+			return terr
+		}
 	}
 	return nil
 }

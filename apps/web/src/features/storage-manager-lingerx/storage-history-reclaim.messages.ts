@@ -18,15 +18,13 @@ export const storageHistoryReclaimMessages = defineMessages(
 
     // Receipt banner
     receiptTitle: "Historical cleanup complete",
-    receiptTitlePartial:
-      "Historical cleanup finished with protected items skipped",
+    receiptTitlePartial: "Historical cleanup needs attention",
     receiptDismiss: "Dismiss",
     receiptFreedCaches: "Freed {size} in temporary caches ({count} items)",
     receiptMovedToTrash: "Moved {count} items ({size}) to Trash",
     receiptMovedToQuarantine:
       "Moved {count} items ({size}) to 7-day safe recovery storage",
-    receiptSkippedProtected:
-      "Protected {count} items with unsaved changes or active locks",
+    receiptSkippedProtected: "Skipped {count} items to keep them safe",
     receiptUnlinkedHelpers: "Updated {count} assistant folder links",
 
     // Card 1: Temporary caches + opt-in auto-hygiene

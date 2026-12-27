@@ -69,7 +69,9 @@ describe("Document comment Markdown", () => {
       .mockRejectedValueOnce(new Error("Comment update failed"))
       .mockResolvedValue(undefined);
     renderComment("Published comment", updateComment);
-    fireEvent.click(screen.getByRole("button", { name: "Edit comment" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "Edit comment by Reviewer" }),
+    );
     const input = screen.getByRole("textbox", {
       name: "Edit comment by Reviewer",
     });

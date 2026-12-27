@@ -18,6 +18,7 @@ import {
 } from "@linger/wire-contracts/runner-gateway/validator";
 import { logAgentEvent } from "../observability/agent-log.js";
 import {
+  FIRST_ASR_PHASE_COMPUTER_VERSION,
   FIRST_LOCAL_VOICE_ASR_COMPUTER_VERSION,
   isComputerVersionAtLeast,
   LocalComputerCapabilityError,
@@ -74,12 +75,14 @@ export interface LocalAsrTranscribeCommand {
   readonly useGpu?: boolean;
   readonly keepLoadedSeconds?: number;
   readonly vadDetector?: LocalSpeechVadDetector;
+  readonly isFinal?: boolean;
   readonly audioWavBase64: string;
   readonly signal?: AbortSignal;
 }
 
 /** Transcription result returned from the Computer's local speech sidecar. */
 export interface LocalAsrTranscribeResult {
+  readonly loopDetected?: boolean;
   readonly text: string;
   readonly language?: string;
   readonly duration?: number;
@@ -350,6 +353,13 @@ export class RunnerLocalSpeech {
       ...(command.keepLoadedSeconds === undefined
         ? {}
         : { keep_loaded_seconds: command.keepLoadedSeconds }),
+      ...(command.isFinal !== undefined &&
+      isComputerVersionAtLeast(
+        connection.hello.daemon_version,
+        FIRST_ASR_PHASE_COMPUTER_VERSION,
+      )
+        ? { is_final: command.isFinal }
+        : {}),
       audio_wav_base64: command.audioWavBase64,
     });
     const signal = command.signal;
@@ -391,6 +401,7 @@ export class RunnerLocalSpeech {
     }
     return {
       text: result.text,
+      ...(result.loop_detected ? { loopDetected: true } : {}),
       ...(result.language === undefined ? {} : { language: result.language }),
       ...(result.duration === undefined ? {} : { duration: result.duration }),
       model: result.model,

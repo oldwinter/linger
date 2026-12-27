@@ -586,6 +586,7 @@ export async function resolveStartupDaemonContext(options: {
   readonly home: string;
   readonly stagedRuntime: StagedShellRuntimePaths;
   readonly shellVersion: string;
+  readonly isLocalMode?: boolean;
   readonly isPackaged: boolean;
   readonly resourcesPath: string;
   readonly execPath: string;
@@ -600,6 +601,9 @@ export async function resolveStartupDaemonContext(options: {
     shellDaemonPath: options.stagedRuntime.daemonPath,
     shellTeamhubCliDirectory: options.stagedRuntime.teamhubCliDir,
     shellVersion: options.shellVersion,
+    ...(options.isLocalMode !== undefined
+      ? { isLocalMode: options.isLocalMode }
+      : {}),
     ...(options.stagedRuntime.stagedNodePath
       ? { stagedNodePath: options.stagedRuntime.stagedNodePath }
       : {}),

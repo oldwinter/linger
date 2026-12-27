@@ -507,7 +507,8 @@ export function RoomChatTimelineSection({
       );
       if (!pending || !composerRef.current) return;
       await cancelMessage(clientId, () => {
-        composerRef.current?.restoreDraft({
+        if (!composerRef.current) return false;
+        composerRef.current.restoreDraft({
           body: pending.body,
           mentions: pending.mentions,
           mentionTokens: pending.mentionTokens,
@@ -515,6 +516,7 @@ export function RoomChatTimelineSection({
         if (pending.contextMessages.length) {
           holdReply(pending.contextMessages[0]!);
         }
+        return true;
       });
     },
     [cancelMessage, composerRef, conversation.pendingMessages, holdReply],

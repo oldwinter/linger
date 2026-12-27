@@ -213,6 +213,7 @@ export class WorkerDocumentNormalizer implements DocumentNormalizer {
     this.#admittedBytes += size;
     try {
       const core = await import("./document-normalizer-core.js");
+      if (signal?.aborted) throw unavailable();
       if (core.isInProcessDocumentSource(request)) {
         return await raceAbort(core.normalizeDocumentContent(request), signal);
       }
@@ -337,10 +338,16 @@ function raceAbort<T>(
   });
 }
 
+let previousWorkerTermination: Promise<unknown> = Promise.resolve();
+
 async function executeInWorker(
   input: DocumentNormalizationInput,
   signal: AbortSignal,
 ): Promise<Uint8Array> {
+  await previousWorkerTermination;
+  if (signal.aborted) {
+    throw new DocumentNormalizationError("DOCUMENT_NORMALIZATION_UNAVAILABLE");
+  }
   const worker = new Worker(
     serviceModule("document-normalizer/document-normalizer-worker"),
     {
@@ -360,8 +367,11 @@ async function executeInWorker(
       settled = true;
       signal.removeEventListener("abort", onAbort);
       worker.removeAllListeners();
+      // Keep a no-op error listener so late errors during termination cannot
+      // crash the host process.
+      worker.on("error", () => undefined);
       result();
-      void worker.terminate();
+      previousWorkerTermination = worker.terminate().catch(() => undefined);
     };
     const onAbort = (): void => {
       finish(() => {
@@ -403,14 +413,22 @@ async function executeInWorker(
       onAbort();
       return;
     }
-    worker.postMessage(
-      {
-        filename: input.filename,
-        mediaType: input.mediaType,
-        representationFormat: input.representationFormat,
-        source: source.buffer,
-      },
-      [source.buffer],
-    );
+    try {
+      worker.postMessage(
+        {
+          filename: input.filename,
+          mediaType: input.mediaType,
+          representationFormat: input.representationFormat,
+          source: source.buffer,
+        },
+        [source.buffer],
+      );
+    } catch {
+      finish(() => {
+        reject(
+          new DocumentNormalizationError("DOCUMENT_NORMALIZATION_UNAVAILABLE"),
+        );
+      });
+    }
   });
 }

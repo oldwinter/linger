@@ -76,6 +76,7 @@ const MEDIA_TYPE_KINDS: Record<string, DocumentSourceKind> = {
   "application/ld+json": "json",
   "application/msword": "doc",
   "application/pdf": "pdf",
+  "application/x-pdf": "pdf",
   "application/sql": "code",
   "application/toml": "code",
   "application/vnd.ms-word": "doc",
@@ -280,7 +281,7 @@ export function isInProcessDocumentSource(
 
 export function codeFenceLanguage(filename: string | undefined): string {
   const extension = fileExtension(filename);
-  return CODE_LANGUAGES[extension] ?? extension ?? "text";
+  return CODE_LANGUAGES[extension] || extension || "text";
 }
 
 function kindFromMediaType(essence: string): DocumentSourceKind | undefined {
@@ -357,7 +358,7 @@ function assertCompatibleCharset(
 
 function fileExtension(filename: string | undefined): string {
   if (!filename) return "";
-  const basename = filename.split(/[/\\]/u).at(-1) ?? "";
+  const basename = (filename.split(/[/\\]/u).at(-1) ?? "").trim();
   const separator = basename.lastIndexOf(".");
   if (separator <= 0 || separator === basename.length - 1) return "";
   return basename.slice(separator + 1).toLocaleLowerCase("en-US");

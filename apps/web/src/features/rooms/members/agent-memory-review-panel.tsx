@@ -8,6 +8,8 @@ import type {
 } from "@/features/teamhub/teamhub-types";
 import { formatLocale } from "@/i18n/language";
 import { useTranslation, useT } from "@/i18n/use-translation";
+import { uxA11yW2Messages as uxa } from "@/i18n/ux-a11y-w2.messages";
+import { compactAriaTarget } from "@/lib/aria-target";
 import { formatDateTime } from "@/lib/date-format";
 
 import { memoryConflicts, type Fact, type Review } from "./agent-memory-review";
@@ -113,6 +115,7 @@ function Comparison({
     setSelected("");
     setCorrection("");
   };
+  const safeTopic = compactAriaTarget(facts[0]?.topic || facts[0]?.text);
   return (
     <fieldset
       disabled={busy}
@@ -164,6 +167,11 @@ function Comparison({
             </p>
           ) : null}
           <Button
+            aria-label={
+              safeTopic
+                ? t(uxa.undoMemoryReviewTarget, { topic: safeTopic })
+                : undefined
+            }
             data-voice-risk="never"
             size="compact"
             disabled={busy}
@@ -182,18 +190,50 @@ function Comparison({
             <>
               <p>{t(m.decision)}</p>
               <div className="flex flex-wrap gap-1.5">
-                <Button size="compact" onClick={() => setAction("keep_one")}>
+                <Button
+                  aria-label={
+                    safeTopic
+                      ? t(uxa.keepMemoryConflictTarget, { topic: safeTopic })
+                      : undefined
+                  }
+                  size="compact"
+                  onClick={() => setAction("keep_one")}
+                >
                   {t(m.keep)}
                 </Button>
                 {facts.length === 2 && roomId ? (
-                  <Button size="compact" onClick={() => setAction("scope")}>
+                  <Button
+                    aria-label={
+                      safeTopic
+                        ? t(uxa.scopeMemoryConflictTarget, { topic: safeTopic })
+                        : undefined
+                    }
+                    size="compact"
+                    onClick={() => setAction("scope")}
+                  >
                     {t(m.scope)}
                   </Button>
                 ) : null}
-                <Button size="compact" onClick={() => setAction("correct")}>
+                <Button
+                  aria-label={
+                    safeTopic
+                      ? t(uxa.correctMemoryConflictTarget, { topic: safeTopic })
+                      : undefined
+                  }
+                  size="compact"
+                  onClick={() => setAction("correct")}
+                >
                   {t(m.correct)}
                 </Button>
-                <Button size="compact" onClick={() => setAction("defer")}>
+                <Button
+                  aria-label={
+                    safeTopic
+                      ? t(uxa.deferMemoryConflictTarget, { topic: safeTopic })
+                      : undefined
+                  }
+                  size="compact"
+                  onClick={() => setAction("defer")}
+                >
                   {t(m.defer)}
                 </Button>
               </div>

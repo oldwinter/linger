@@ -21,20 +21,27 @@ import {
   verifyPartAndPromoteSafe,
 } from "./update-part-file.js";
 
+import { wrapFetchError, type UpdateFailureCode } from "./update-error.js";
+
 export { DownloadLimitError, UpdateError, UpdateVerificationError };
 
 class FatalDownloadError extends UpdateVerificationError {}
 
-export class TruncatedDownloadError extends UpdateError {}
+export class TruncatedDownloadError extends UpdateError {
+  override readonly failureCode: UpdateFailureCode = "network";
+}
 
-export class DownloadTimeoutError extends UpdateError {}
+export class DownloadTimeoutError extends UpdateError {
+  override readonly failureCode: UpdateFailureCode = "network";
+}
 
 export class DownloadHttpStatusError extends UpdateError {
-  readonly status: number;
+  override readonly status: number;
+  override readonly failureCode: UpdateFailureCode = "server";
   readonly retryable: boolean;
 
   constructor(message: string, status: number, retryable?: boolean) {
-    super(message);
+    super(message, { status, failureCode: "server" });
     this.status = status;
     this.retryable = retryable ?? isRetryableHttpStatus(status);
   }
@@ -567,18 +574,23 @@ export async function downloadUpdatePackage(
       onProgress?.(offset, pkg.size, true);
       deadline.check();
 
-      const response = await fetcher(
-        url,
-        offset > 0
-          ? {
-              headers: {
-                range: `bytes=${offset}-`,
-                ...(etag ? { "if-range": etag } : {}),
-              },
-              signal: attemptSignal,
-            }
-          : { signal: attemptSignal },
-      );
+      let response: Response;
+      try {
+        response = await fetcher(
+          url,
+          offset > 0
+            ? {
+                headers: {
+                  range: `bytes=${offset}-`,
+                  ...(etag ? { "if-range": etag } : {}),
+                },
+                signal: attemptSignal,
+              }
+            : { signal: attemptSignal },
+        );
+      } catch (error) {
+        throw wrapFetchError(error);
+      }
 
       if (signal.aborted) {
         await response.body?.cancel().catch(() => undefined);

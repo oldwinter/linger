@@ -102,6 +102,7 @@ vi.mock("./tray-icon.js", () => ({
 
 import type { MenuItemConstructorOptions } from "electron";
 
+import { translator } from "../i18n/language.js";
 import zhCN from "../i18n/locales/zh-CN.json" with { type: "json" };
 import { LanguageModule } from "./language.js";
 import type { LinuxTrayHostStatus } from "./linux-tray-probe.js";
@@ -454,6 +455,32 @@ describe("TrayModule availability", () => {
   afterEach(() => {
     Object.defineProperty(process, "platform", originalPlatform);
   });
+
+  it.each(["headless", "destroyed", "late registration"])(
+    "polls only while a native tray exists (%s)",
+    async (scenario) => {
+      vi.useFakeTimers();
+      const { host, tray } = createTrayHost();
+      try {
+        const headless = scenario === "headless";
+        state.setHeadless(headless);
+        const getHealth = vi.fn(async () => undefined);
+        const bridge = { getCachedHealth: () => undefined, getHealth };
+        if (scenario !== "late registration")
+          tray.setResourceManager(bridge as never);
+        await host.start();
+        if (scenario === "late registration")
+          tray.setResourceManager(bridge as never);
+        expect(getHealth).toHaveBeenCalledTimes(headless ? 0 : 1);
+        if (!headless) state.trays.at(-1)!.destroy();
+        await vi.advanceTimersByTimeAsync(30_000);
+        expect(getHealth).toHaveBeenCalledTimes(headless ? 0 : 1);
+      } finally {
+        await host.stop("quit");
+        vi.useRealTimers();
+      }
+    },
+  );
 
   it("reports unavailable when Tray construction fails or ozone is headless", async () => {
     state.setHeadless(true);
@@ -2485,6 +2512,134 @@ describe("TrayModule availability", () => {
       expect(getHealth).toHaveBeenCalledTimes(countAfterStop);
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  it("hides stale local V2 updates and blocks orchestrator applyStaged after local -> remote server.changed", async () => {
+    let localMode = true;
+    const shellInstall = vi.fn(async () => {});
+    const shellCheck = vi.fn(async () => {});
+    const applyStaged = vi.fn(async () => true);
+    const bundleCheck = vi.fn(async () => {});
+    const bus = new EventBus();
+    const tray = new TrayModule({
+      quit: vi.fn(),
+      isLocalMode: async () => localMode,
+    });
+    const host = testHost(
+      [
+        {
+          ...stubModule("ComputerDaemon"),
+          computerUseApps: () => [],
+        } as never,
+        {
+          ...stubModule("Status"),
+          current: () => ({ tone: "ready", label: "Ready" }),
+        } as never,
+        {
+          ...stubModule("PowerGuard"),
+          alwaysOn: () => false,
+        } as never,
+        {
+          ...stubModule("WindowManager"),
+          show: vi.fn(),
+        } as never,
+        {
+          ...stubModule("Enrollment"),
+        },
+        stubModule("QuickNote"),
+        {
+          ...stubModule("SetupWindow"),
+          showApp: vi.fn(),
+        } as never,
+        {
+          ...stubModule("Updater"),
+          state: () => ({ kind: "idle" }),
+          install: shellInstall,
+          check: shellCheck,
+          openDownloadPage: vi.fn(async () => {}),
+        } as never,
+        {
+          ...stubModule("BundleUpdater"),
+          state: () => ({
+            kind: "staged",
+            version: "0.2.9",
+            changedModules: ["web"],
+          }),
+          lastCheckSucceeded: () => true,
+          shouldManageUpdates: () => localMode,
+          check: bundleCheck,
+        } as never,
+        {
+          ...stubModule("ReleaseOrchestrator"),
+          state: () => ({
+            kind: "ready",
+            version: "0.2.9",
+            diff: {
+              changedModules: ["web"],
+              nodeDepsChanged: false,
+              scope: "web",
+              action: "reload-page",
+              requiresDrain: false,
+            },
+          }),
+          applyStaged,
+        } as never,
+        {
+          ...stubModule("Diagnostics"),
+          uploadUrl: () => undefined,
+        } as never,
+        {
+          ...stubModule("Language"),
+          t: translator("en"),
+        } as never,
+        tray,
+      ],
+      {},
+      bus,
+    );
+    await host.start();
+    try {
+      const mockTray = state.trays.at(-1)!;
+      const latestTemplate = () =>
+        flattenElectronMenu(
+          (
+            mockTray.setContextMenu.mock.calls.at(-1)?.[0] as {
+              template: MenuItemConstructorOptions[];
+            }
+          )?.template ?? [],
+        );
+
+      await vi.waitFor(() => {
+        expect(
+          latestTemplate().some((item) => item.label === "Update Services"),
+        ).toBe(true);
+      });
+      const localInstallItem = latestTemplate().find(
+        (item) => item.label === "Update Services",
+      )!;
+
+      // Switch local -> remote in the same process.
+      localMode = false;
+      bus.emit("server.changed", "https://team.example.com");
+      await vi.waitFor(() => {
+        expect(
+          latestTemplate().some((item) => item.label === "Update Services"),
+        ).toBe(false);
+      });
+
+      // Even if a stale menu click fires after switching to remote, orchestrator.applyStaged must not run.
+      localInstallItem.click?.(
+        undefined as never,
+        undefined,
+        undefined as never,
+      );
+      await vi.waitFor(() => {
+        expect(shellInstall).toHaveBeenCalledOnce();
+      });
+      expect(applyStaged).not.toHaveBeenCalled();
+    } finally {
+      await host.stop("quit");
     }
   });
 });

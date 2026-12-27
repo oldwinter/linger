@@ -979,23 +979,27 @@ private fun LocalModelsCard(
             )
         },
     ) {
-        // Reconciled Hardware & Unified Memory / VRAM SegmentedBar
-        if (memoryLedger != null) {
-            HardwareMemoryLedgerSection(ledger = memoryLedger)
-            if (view.pools.size > 1) {
-                view.pools.drop(1).forEach { pool ->
+        val showHardwareTelemetry = dev.oldwinter.lingerx.ui.components.LocalModes.current?.session?.policy?.showHardwareTelemetry != false
+
+        // Reconciled Hardware & Unified Memory / VRAM SegmentedBar (Engineering Mode only)
+        if (showHardwareTelemetry) {
+            if (memoryLedger != null) {
+                HardwareMemoryLedgerSection(ledger = memoryLedger)
+                if (view.pools.size > 1) {
+                    view.pools.drop(1).forEach { pool ->
+                        MemoryPoolBar(pool = pool)
+                    }
+                }
+            } else {
+                view.pools.forEach { pool ->
                     MemoryPoolBar(pool = pool)
                 }
             }
-        } else {
-            view.pools.forEach { pool ->
-                MemoryPoolBar(pool = pool)
-            }
-        }
 
-        // Live oMLX Prefix Cache & Accelerator Telemetry
-        omlxModels.forEach { omlx ->
-            OmlxCacheStrip(model = omlx)
+            // Live oMLX Prefix Cache & Accelerator Telemetry
+            omlxModels.forEach { omlx ->
+                OmlxCacheStrip(model = omlx)
+            }
         }
 
         if (view.models.isEmpty()) {
@@ -1007,7 +1011,7 @@ private fun LocalModelsCard(
             return@OpsComputeCard
         }
 
-        if (memoryLedger != null || view.pools.isNotEmpty() || omlxModels.isNotEmpty()) {
+        if (showHardwareTelemetry && (memoryLedger != null || view.pools.isNotEmpty() || omlxModels.isNotEmpty())) {
             TownHairline(color = colors.borderHairline)
         }
 

@@ -62,6 +62,14 @@ type Options struct {
 	// HumanTakeoverMonitor optionally overrides the platform physical input
 	// monitor (used by tests to inject deterministic or no-op monitors).
 	HumanTakeoverMonitor uiruntime.InputMonitor
+	// HumanTakeoverBoundarySnapshotter optionally overrides read-only boundary
+	// AX snapshot capture for takeover demonstration capsules.
+	HumanTakeoverBoundarySnapshotter func(ctx context.Context, op uiruntime.HumanTakeoverOperation) (uiruntime.TakeoverBoundarySnapshot, error)
+	// HumanTakeoverCapsuleSummarizer optionally supplies a local background
+	// small-model summarizer for privacy-cleared AX diffs.
+	HumanTakeoverCapsuleSummarizer func(ctx context.Context, req uiruntime.TakeoverSummaryRequest) (string, error)
+	// HumanTakeoverPrivacyExclusions seeds #1952 Privacy Shield exclusions.
+	HumanTakeoverPrivacyExclusions []uiruntime.PrivacyExclusionRule
 }
 
 // defaultHumanTakeoverMonitorFn is nil in production binaries (using the real
@@ -189,10 +197,25 @@ type Manager struct {
 	// checkpoints, emergency stop, and isolated profile session management.
 	openKitchen        *openKitchenHub
 	openKitchenSitesMu sync.Mutex
+	browserEnvMu       sync.Mutex
+	// browserEnvLockMu guards browserEnvLocks; per-env RWMutexes serialize
+	// environment deletion against concurrent launches, cookie imports, and
+	// visited-site writes. Lock order:
+	//   browserEnvLocks[id] -> mu / openKitchen.mu -> browserEnvMu -> openKitchenSitesMu
+	browserEnvLockMu    sync.Mutex
+	browserEnvLocks     map[string]*sync.RWMutex
+	deletingBrowserEnvs map[string]bool           // guarded by browserEnvMu
+	launchingBrowsers   map[*nativeBrowser]string // guarded by mu
+	// cuaPip unifies Watch PiP policy sync for macOS native FloatingPIP and
+	// hosts the cross-platform throttled CUA Watch PiP feed.
+	cuaPip *cuaPipController
 	// humanTakeover coordinates passive physical mouse/keyboard auto-pause and
 	// monotonic countdown auto-resume across desktop CUA and Open Kitchen.
-	humanTakeover      *uiruntime.HumanTakeoverController
-	humanTakeoverUnsub func()
+	humanTakeover          *uiruntime.HumanTakeoverController
+	humanTakeoverUnsub     func()
+	takeoverBoundaryMu     sync.Mutex
+	takeoverBoundaries     map[string]uiruntime.TakeoverBoundarySnapshot
+	takeoverRoomWorkspaces map[string]string
 	// openCuaSession is a test seam; nil means openCua.
 	openCuaSession func(context.Context, *operation) (*cuaSession, []tool, error)
 	// verifyUserChromeFn is a test seam; nil means verifyUserChrome.
@@ -220,6 +243,7 @@ func New(options Options) (*Manager, error) {
 		features = *options.UIFeatures
 	}
 	m := &Manager{options: options, uiFeatures: features, operations: map[*operation]bool{}, browsers: map[string]*nativeBrowser{}, chromeProfiles: map[string]chan struct{}{}, noEverydayChrome: runtime.GOOS == "linux", credentialVault: options.CredentialVault}
+	m.cuaPip = newCuaPipController(m)
 	m.openKitchen = newOpenKitchenHub(m)
 	prefsStore := uiruntime.NewHumanTakeoverPrefsStore(filepath.Join(options.StateDirectory, "computer-tools", "cua-human-takeover-prefs.json"))
 	htMonitor := options.HumanTakeoverMonitor
@@ -232,6 +256,11 @@ func New(options Options) (*Manager, error) {
 		Monitor:             htMonitor,
 		OnStopControl:       m.handleHumanTakeoverStop,
 		OnStopControlTarget: m.handleHumanTakeoverStopTarget,
+		BoundarySnapshotter: m.captureTakeoverBoundarySnapshot,
+		CapsuleSummarizer:   options.HumanTakeoverCapsuleSummarizer,
+		PrivacyExclusions:   options.HumanTakeoverPrivacyExclusions,
+		WorkspaceResolver:   m.resolveTakeoverHintsWorkspaceDir,
+		OnHintRemembered:    m.recordRememberedTakeoverHintsWorkspace,
 	})
 	initSucceeded := false
 	defer func() {
@@ -247,6 +276,9 @@ func New(options Options) (*Manager, error) {
 		}
 		if m.openKitchen != nil {
 			m.openKitchen.Close()
+		}
+		if m.cuaPip != nil {
+			m.cuaPip.Close()
 		}
 	}()
 	if options.CredentialVault != nil {
@@ -268,6 +300,9 @@ func New(options Options) (*Manager, error) {
 		// record of that question is gone too.
 		if err := os.Remove(filepath.Join(options.StateDirectory, "computer-tools", "everyday-chrome-quit")); err != nil && !errors.Is(err, os.ErrNotExist) {
 			slog.Warn("agent_browser.retire_quit_record_failed", "error", err)
+		}
+		if runtime.GOOS == "darwin" && options.CuaPath != "" {
+			warmupMacCGQueryAsync()
 		}
 	}
 	bridge, err := startTakeover(options.TakeoverPath, options.TakeoverSecret)
@@ -376,6 +411,7 @@ type operation struct {
 	preview       *workspacePreview
 	nativeBrowser *nativeBrowser
 	nativeProxy   *nativeCDPProxy
+	browserEnvID  string
 	cua           *cuaSession
 	// computerErr reports a missing desktop driver. Browser and file tools
 	// stay available without it.
@@ -629,10 +665,11 @@ func (op *operation) ensureHumanTakeoverActive() string {
 			opID = strings.TrimSpace(op.label)
 		}
 		meta := uiruntime.HumanTakeoverOperation{
-			OperationID: opID,
-			RoomID:      strings.TrimSpace(op.spec.ScopeID),
-			RunRef:      strings.TrimSpace(op.spec.ExecutionRunRef),
-			AgentID:     strings.TrimSpace(op.spec.AgentID),
+			OperationID:  opID,
+			RoomID:       strings.TrimSpace(op.spec.ScopeID),
+			RunRef:       strings.TrimSpace(op.spec.ExecutionRunRef),
+			AgentID:      strings.TrimSpace(op.spec.AgentID),
+			WorkspaceDir: strings.TrimSpace(op.spec.ContextWorkspaceDir()),
 		}
 		op.mu.Unlock()
 
@@ -865,6 +902,9 @@ func (m *Manager) TryClaimTransientDirForCleanup(dir string) (func(), bool) {
 // tools gets only that one background launch. Failures are dropped here and
 // left to the first Bind, which retries discovery as before.
 func (m *Manager) Prewarm(ctx context.Context) {
+	if runtime.GOOS == "darwin" && m.options.CuaPath != "" {
+		warmupMacCGQueryAsync()
+	}
 	if m.journal == nil {
 		return
 	}
@@ -1313,13 +1353,13 @@ func describeBrowserMode(tools []tool, userChrome, chromeRequired, connectable b
 	}
 	for index := range tools {
 		if tools[index].Name == "browser_navigate" || tools[index].Name == "browser_tabs" {
-			tools[index].Description += note
+			tools[index].Description += note + browserEnvToolNote
 		}
 		if tools[index].Name == "browser_navigate" {
 			tools[index].Description += siteSkillNote
 		}
 	}
-	return tools
+	return attachBrowserEnvToToolSchemas(tools)
 }
 
 // siteSkillNote leaves the choice of tools on a site to a Skill written for
@@ -1413,18 +1453,32 @@ func (op *operation) close() error {
 		op.cuaMu.Lock()
 		cua := op.cua
 		op.cuaMu.Unlock()
+		cuaDrained := false
 		if cua != nil {
 			if cuaErr := cua.closeAndPool(); cuaErr != nil {
 				op.closeErr = errors.Join(op.closeErr, cuaErr)
-			} else if cua.isPooled() {
-				op.cuaMu.Lock()
-				if op.cua == cua {
-					op.cua = nil
+			} else {
+				cuaDrained = true
+				if cua.isPooled() {
+					op.cuaMu.Lock()
+					if op.cua == cua {
+						op.cua = nil
+					}
+					op.cuaMu.Unlock()
 				}
-				op.cuaMu.Unlock()
 			}
 		}
-		op.closeErr = errors.Join(op.closeErr, op.closeLinux())
+		op.cuaMu.Lock()
+		hadLinux := op.linux != nil
+		op.cuaMu.Unlock()
+		if !hadLinux {
+			op.mu.Lock()
+			hadLinux = op.linuxUnknown != nil
+			op.mu.Unlock()
+		}
+		linuxErr := op.closeLinux()
+		op.closeErr = errors.Join(op.closeErr, linuxErr)
+		linuxDrained := hadLinux && linuxErr == nil
 		if op.closeErr == nil {
 			op.closeErr = op.settleBrowserUnknown()
 		} else if op.browserUnknown != nil {
@@ -1433,10 +1487,7 @@ func (op *operation) close() error {
 		op.mu.Lock()
 		unknown := op.unknown
 		op.mu.Unlock()
-		op.cuaMu.Lock()
-		cuaNil := op.cua == nil
-		op.cuaMu.Unlock()
-		if unknown && (cuaNil && op.linux == nil || op.closeErr != nil) {
+		if unknown && ((!cuaDrained && !linuxDrained) || op.closeErr != nil) {
 			op.closeErr = errors.Join(op.closeErr, mcpproxy.ErrCleanupUnconfirmed)
 		}
 		if op.closeErr == nil {
@@ -1527,6 +1578,9 @@ func (m *Manager) Close() error {
 	}
 	if m.openKitchen != nil {
 		m.openKitchen.Close()
+	}
+	if m.cuaPip != nil {
+		m.cuaPip.Close()
 	}
 	m.closeSharedWindowShare()
 	closeMacQueryHelper()

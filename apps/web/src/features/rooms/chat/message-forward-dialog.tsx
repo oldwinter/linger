@@ -21,6 +21,8 @@ import type { TeamHubMessage } from "@/features/teamhub/teamhub-types";
 import { commonMessages } from "@/i18n/common.messages";
 import { translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
+import { uxA11yW2Messages as uxa } from "@/i18n/ux-a11y-w2.messages";
+import { compactAriaTarget } from "@/lib/aria-target";
 import { tenantActorsQueryOptions } from "../room-queries";
 import { roomSurfaceMessages } from "../room-surface.messages";
 import { chatMessages } from "./chat.messages";
@@ -239,6 +241,7 @@ export function MessageForwardDialog({
         <div className="mt-3 grid grid-cols-2 gap-2">
           {(["agent", "room"] as const).map((targetKind) => (
             <Button
+              aria-pressed={kind === targetKind}
               key={targetKind}
               disabled={sending}
               onClick={() => {
@@ -262,8 +265,14 @@ export function MessageForwardDialog({
           >
             {selected.map((target) => {
               const key = forwardTargetKey(target);
+              const safeLabel = compactAriaTarget(target.label);
               return (
                 <button
+                  aria-label={
+                    safeLabel
+                      ? t(uxa.removeForwardTarget, { target: safeLabel })
+                      : t(chatMessages.removeSelectedTarget)
+                  }
                   data-voice-risk="never"
                   aria-pressed="true"
                   className="inline-flex items-center gap-1 rounded-full bg-app-selected px-2.5 py-1 text-xs text-app-ink"
@@ -329,6 +338,7 @@ export function MessageForwardDialog({
               const confirmed = forwarded.includes(key);
               return (
                 <button
+                  aria-pressed={checked}
                   className="flex min-h-14 w-full items-center justify-between px-3 text-left hover:bg-app-hover disabled:cursor-default disabled:opacity-50"
                   disabled={sending || confirmed}
                   key={key}

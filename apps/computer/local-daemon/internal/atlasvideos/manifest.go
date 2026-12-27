@@ -117,7 +117,7 @@ func (m *Manifest) Validate() error {
 		r.SHA256 = strings.ToLower(strings.TrimSpace(r.SHA256))
 		r.PosterSHA256 = strings.ToLower(strings.TrimSpace(r.PosterSHA256))
 	}
-	return nil
+	return validateManifestHardening(m)
 }
 
 // Lookup returns the manifest entry matching version, if allowlisted.

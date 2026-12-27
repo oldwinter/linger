@@ -93,6 +93,14 @@ func TestDecodeInvalidationNotification(t *testing.T) {
 	if !ok || bgTasksHint != (Invalidation{TenantID: "tenant_1", Resource: InvalidateRoomBackgroundTasks, ID: "room_1"}) {
 		t.Fatalf("bgTasksHint=%+v ok=%t", bgTasksHint, ok)
 	}
+	opsCanvasNotice, err := DecodeNotification([]byte(`{"topic":"tenant:tenant_1","kind":"invalidate.ops-canvas","resource_id":"tenant_1","sequence":0,"revision":0}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	opsCanvasHint, ok := InvalidationFromEvent(opsCanvasNotice.Event())
+	if !ok || opsCanvasHint != (Invalidation{TenantID: "tenant_1", Resource: InvalidateOpsCanvas, ID: "tenant_1"}) {
+		t.Fatalf("opsCanvasHint=%+v ok=%t", opsCanvasHint, ok)
+	}
 	if _, err := DecodeNotification([]byte(`{"topic":"tenant:tenant_1","kind":"invalidate.room","resource_id":"room_1","sequence":4,"revision":0}`)); err != nil {
 		t.Fatalf("Room hint with room_seq rejected: %v", err)
 	}

@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { isNodeError } from "@linger/service-kit";
 import type postgres from "postgres";
 import { loadAnotherMeSubjects } from "./collector.js";
+import { createSubjectLane } from "./concurrency.js";
 import { memoryDatabase } from "./database.js";
 import { localDate, localTimeZone } from "./date.js";
 import {
@@ -29,6 +30,7 @@ import { writeMemoryLog } from "./run-telemetry.js";
 import type { AnotherMeSubject } from "./types.js";
 
 export const ROOM_IDLE_MS = 10 * 60_000;
+const DISCOVERY_WINDOW_MS = 48 * 3_600_000;
 const MAX_QUEUED_TARGETS = 4;
 const MAX_INFLIGHT_TARGETS = 16;
 /** A version that fails this many runs is skipped until new activity. */
@@ -75,11 +77,25 @@ export interface SessionTriggerStore {
   removePending(key: string): Promise<void>;
 }
 
+/** Outcome of an explicit recording summary enqueue request. */
+export type EnqueueRecordingOutcome = "enqueued" | "running" | "ready";
+
 export class SessionTriggerMonitor {
   readonly #pending = new Map<string, PendingSessionTrigger>();
   readonly #running = new Map<string, Promise<void>>();
+  readonly #checkFailures = new Map<
+    string,
+    {
+      version: string;
+      attempts: number;
+      firstFailedAt: number;
+      exhausted: boolean;
+    }
+  >();
+  readonly #keyLane = createSubjectLane();
   onRecordingTitleChanged?: (source: RawSource) => void;
   #loaded = false;
+  #loading: Promise<void> | undefined;
   #activatedAt: string | undefined;
   #scannedAt: string | undefined;
 
@@ -101,78 +117,128 @@ export class SessionTriggerMonitor {
 
   async poll(now: Date): Promise<void> {
     await this.#load(now);
-    const since = new Date(
-      Math.max(
-        Date.parse(this.#activatedAt!),
-        Math.min(
-          now.getTime() - 48 * 3_600_000,
-          Date.parse(this.#scannedAt ?? this.#activatedAt!),
-        ),
-      ),
-    ).toISOString();
+    const sinceMs = sessionTriggerScanSince(
+      {
+        activatedAt: this.#activatedAt!,
+        ...(this.#scannedAt ? { scannedAt: this.#scannedAt } : {}),
+      },
+      now,
+    );
+    const since = new Date(sinceMs).toISOString();
     const candidates = await this.loadTargets(now, since);
+    let scannedThrough = now.getTime();
+    const seenKeys = new Set<string>();
     for (const { recording, ...target } of candidates) {
       validateTarget(target);
-      const key = targetKey(target);
-      if (this.#running.has(key)) continue;
-      const existing = this.#pending.get(key);
-      let processedVersion: string | undefined;
-      try {
-        if (recording)
-          processedVersion = await this.#processedRecording(target, recording);
-        else if (await isSessionTargetProcessed(this.dataRoot, target))
-          processedVersion = target.version;
-      } catch (error) {
-        writeMemoryLog(
-          "memory.session_trigger_check_failed",
-          { source: key, error },
-          "ERROR",
-        );
-        continue;
-      }
-
-      if (existing && (existing.attempts > 0 || existing.started)) {
-        if (existing.target.version === target.version) continue;
-        // A crash can leave the checkpoint upgraded but the durable retry
-        // on the old title-bearing version. Only carry it over after the
-        // checkpoint also matches the current private context.
+      const key = sessionTriggerTargetKey(target);
+      seenKeys.add(key);
+      await this.#keyLane(key, async () => {
+        if (this.#running.has(key)) return;
+        const failedCheck = this.#checkFailures.get(key);
         if (
-          existing.target.version === processedVersion ||
-          (recording &&
-            processedVersion === target.version &&
-            sourceVersionCoversTranscript(
-              existing.target.version,
-              recording.candidate.documentVersionId,
-              recording.candidate.sha256,
-            ))
-        ) {
-          const migrated = { ...existing, target };
-          await this.store.savePending(key, migrated);
-          this.#pending.set(key, migrated);
-          continue;
+          failedCheck &&
+          failedCheck.version === target.version &&
+          failedCheck.exhausted
+        )
+          return;
+        const existing = this.#pending.get(key);
+        let processedVersion: string | undefined;
+        try {
+          if (recording)
+            processedVersion = await this.#processedRecording(
+              target,
+              recording,
+            );
+          else if (await isSessionTargetProcessed(this.dataRoot, target))
+            processedVersion = target.version;
+          this.#checkFailures.delete(key);
+        } catch (error) {
+          const previous = this.#checkFailures.get(key);
+          const sameVersion = previous && previous.version === target.version;
+          const attempts = sameVersion ? previous.attempts + 1 : 1;
+          const firstFailedAt = sameVersion
+            ? previous.firstFailedAt
+            : now.getTime();
+          const exhausted =
+            attempts >= MAX_SESSION_TRIGGER_ATTEMPTS ||
+            now.getTime() - firstFailedAt >= DISCOVERY_WINDOW_MS;
+          this.#checkFailures.set(key, {
+            version: target.version,
+            attempts,
+            firstFailedAt,
+            exhausted,
+          });
+          if (!exhausted) {
+            // Both discovery queries include the lower bound. Revisit the earliest
+            // failed check without holding up other targets. A private question can
+            // surface a recording older than this scan, so never widen it past since.
+            scannedThrough = Math.min(
+              scannedThrough,
+              Math.max(sinceMs, Date.parse(target.messageCreatedAt)),
+            );
+          }
+          writeMemoryLog(
+            "memory.session_trigger_check_failed",
+            {
+              source: key,
+              attempts,
+              ...(exhausted ? { watermark_released: true } : {}),
+              error,
+            },
+            "ERROR",
+          );
+          return;
         }
-      }
-      if (processedVersion !== undefined) {
-        if (existing) await this.#remove(key);
-        continue;
-      }
-      const pending: PendingSessionTrigger = {
-        target,
-        attempts: 0,
-        nextAttemptAt: new Date(
-          target.recordingId
-            ? Date.parse(target.lastActivityAt)
-            : Date.parse(target.lastActivityAt) + ROOM_IDLE_MS,
-        ).toISOString(),
-      };
-      // Same version and untouched: only a later Room activity moves it.
-      if (
-        existing?.target.version !== pending.target.version ||
-        existing.nextAttemptAt !== pending.nextAttemptAt
-      ) {
-        await this.store.savePending(key, pending);
-        this.#pending.set(key, pending);
-      }
+
+        if (existing && (existing.attempts > 0 || existing.started)) {
+          if (existing.target.version === target.version) return;
+          // A crash can leave the checkpoint upgraded but the durable retry
+          // on the old title-bearing version. Only carry it over after the
+          // checkpoint also matches the current private context.
+          if (
+            existing.target.version === processedVersion ||
+            (recording &&
+              processedVersion === target.version &&
+              sourceVersionCoversTranscript(
+                existing.target.version,
+                recording.candidate.documentVersionId,
+                recording.candidate.sha256,
+              ))
+          ) {
+            const migrated = { ...existing, target };
+            await this.store.savePending(key, migrated);
+            this.#pending.set(key, migrated);
+            return;
+          }
+        }
+        if (processedVersion !== undefined) {
+          if (existing) {
+            await this.store.removePending(key);
+            this.#pending.delete(key);
+          }
+          return;
+        }
+        const pending: PendingSessionTrigger = {
+          target,
+          attempts: 0,
+          nextAttemptAt: new Date(
+            target.recordingId
+              ? Date.parse(target.lastActivityAt)
+              : Date.parse(target.lastActivityAt) + ROOM_IDLE_MS,
+          ).toISOString(),
+        };
+        // Same version and untouched: only a later Room activity moves it.
+        if (
+          existing?.target.version !== pending.target.version ||
+          existing.nextAttemptAt !== pending.nextAttemptAt
+        ) {
+          await this.store.savePending(key, pending);
+          this.#pending.set(key, pending);
+        }
+      });
+    }
+    for (const key of this.#checkFailures.keys()) {
+      if (!seenKeys.has(key)) this.#checkFailures.delete(key);
     }
     // A committed recording can remain in flight for the whole duration of
     // an older Wiki refresh. Keep its durable claim, but free the collection
@@ -188,15 +254,16 @@ export class SessionTriggerMonitor {
           collecting--;
       }
     }
-    for (const [key, pending] of this.#pending) {
+    for (const [key, pending] of [...this.#pending.entries()]) {
       if (pending.attempts >= MAX_SESSION_TRIGGER_ATTEMPTS) {
         // Skipped: discovery no longer returns this version, so only new
         // activity (a new version) could have reset it.
         if (Date.parse(pending.target.messageCreatedAt) < Date.parse(since))
-          await this.#remove(key);
+          await this.#remove(key, pending);
         continue;
       }
       if (
+        this.#pending.get(key) !== pending ||
         this.#running.has(key) ||
         Date.parse(pending.nextAttemptAt) > now.getTime()
       )
@@ -231,7 +298,7 @@ export class SessionTriggerMonitor {
         });
       this.#running.set(key, execution);
     }
-    this.#scannedAt = now.toISOString();
+    this.#scannedAt = new Date(scannedThrough).toISOString();
     await this.store.saveCursor({
       activatedAt: this.#activatedAt!,
       scannedAt: this.#scannedAt,
@@ -240,6 +307,38 @@ export class SessionTriggerMonitor {
 
   async idle(): Promise<void> {
     await Promise.all(this.#running.values());
+  }
+
+  /**
+   * Queues an explicit recording summary run immediately with fresh attempts.
+   * Serializes per target key against poll() and #execute(), and runs optional
+   * `prepare` only when the key is not currently running so callers never
+   * delete a checkpoint produced by an in-flight or just-completed run.
+   */
+  async enqueueRecording(
+    target: SessionTriggerTarget,
+    now: Date = this.clock(),
+    prepare?: () => Promise<"enqueue" | "ready">,
+  ): Promise<EnqueueRecordingOutcome> {
+    await this.#load(now);
+    validateTarget(target);
+    if (!target.recordingId) {
+      throw new TypeError("Recording trigger requires recordingId");
+    }
+    const key = sessionTriggerTargetKey(target);
+    return this.#keyLane(key, async () => {
+      if (this.#running.has(key)) return "running";
+      if (prepare && (await prepare()) === "ready") return "ready";
+      const pending: PendingSessionTrigger = {
+        target,
+        attempts: 0,
+        nextAttemptAt: now.toISOString(),
+      };
+      await this.store.savePending(key, pending);
+      this.#pending.set(key, pending);
+      this.#checkFailures.delete(key);
+      return "enqueued";
+    });
   }
 
   /** Return the matched checkpoint version, including a legacy version on
@@ -276,8 +375,10 @@ export class SessionTriggerMonitor {
     const dispatched = { ...pending, started: true };
     // An hourly CRM success can clear the shared marker, but cannot
     // acknowledge this source's interrupted downstream Daily/Wiki work.
-    await this.store.savePending(key, dispatched);
-    this.#pending.set(key, dispatched);
+    await this.#keyLane(key, async () => {
+      await this.store.savePending(key, dispatched);
+      this.#pending.set(key, dispatched);
+    });
     try {
       await this.run(
         {
@@ -323,7 +424,7 @@ export class SessionTriggerMonitor {
           );
         },
       );
-      if (!stageOnly) await this.#remove(key);
+      if (!stageOnly) await this.#remove(key, dispatched);
     } catch {
       const attempts = pending.attempts + 1;
       const next = {
@@ -334,8 +435,10 @@ export class SessionTriggerMonitor {
             Math.min(60_000 * 2 ** Math.min(attempts - 1, 6), 3_600_000),
         ).toISOString(),
       };
-      this.#pending.set(key, next);
-      await this.store.savePending(key, next);
+      await this.#keyLane(key, async () => {
+        this.#pending.set(key, next);
+        await this.store.savePending(key, next);
+      });
       if (attempts >= MAX_SESSION_TRIGGER_ATTEMPTS)
         writeMemoryLog(
           "memory_session_trigger_skipped",
@@ -357,23 +460,33 @@ export class SessionTriggerMonitor {
     }
   }
 
-  async #remove(key: string): Promise<void> {
-    await this.store.removePending(key);
-    this.#pending.delete(key);
+  async #remove(key: string, expected?: PendingSessionTrigger): Promise<void> {
+    await this.#keyLane(key, async () => {
+      if (expected !== undefined && this.#pending.get(key) !== expected) return;
+      await this.store.removePending(key);
+      this.#pending.delete(key);
+    });
   }
   async #load(now: Date): Promise<void> {
     if (this.#loaded) return;
-    const cursor = await this.store.loadCursor();
-    if (cursor) {
-      this.#activatedAt = cursor.activatedAt;
-      this.#scannedAt = cursor.scannedAt;
-    } else {
-      this.#activatedAt = now.toISOString();
-      await this.store.saveCursor({ activatedAt: this.#activatedAt });
+    if (!this.#loading) {
+      this.#loading = (async () => {
+        const cursor = await this.store.loadCursor();
+        if (cursor) {
+          this.#activatedAt = cursor.activatedAt;
+          this.#scannedAt = cursor.scannedAt;
+        } else {
+          this.#activatedAt = now.toISOString();
+          await this.store.saveCursor({ activatedAt: this.#activatedAt });
+        }
+        for (const pending of await this.store.loadPending())
+          this.#pending.set(sessionTriggerTargetKey(pending.target), pending);
+        this.#loaded = true;
+      })().finally(() => {
+        this.#loading = undefined;
+      });
     }
-    for (const pending of await this.store.loadPending())
-      this.#pending.set(targetKey(pending.target), pending);
-    this.#loaded = true;
+    await this.#loading;
   }
 }
 
@@ -394,12 +507,31 @@ function validateTarget(target: SessionTriggerTarget): void {
   sessionPath(target.date, target.roomId, target.recordingId);
 }
 
-function targetKey(target: SessionTriggerTarget): string {
+/** Stable primary key shared by SessionTriggerMonitor and meeting status reads. */
+export function sessionTriggerTargetKey(
+  target: Pick<
+    SessionTriggerTarget,
+    "tenantId" | "memorySubjectKey" | "date" | "roomId" | "recordingId"
+  >,
+): string {
   return createHash("sha256")
     .update(
       `${target.tenantId}:${target.memorySubjectKey}:${sessionPath(target.date, target.roomId, target.recordingId)}`,
     )
     .digest("hex");
+}
+
+/** Earliest activity timestamp that SessionTriggerMonitor will still discover. */
+export function sessionTriggerScanSince(
+  cursor: SessionTriggerCursor,
+  now: Date,
+): number {
+  const activated = Date.parse(cursor.activatedAt);
+  const scanned = Date.parse(cursor.scannedAt ?? cursor.activatedAt);
+  return Math.max(
+    activated,
+    Math.min(now.getTime() - DISCOVERY_WINDOW_MS, scanned),
+  );
 }
 
 export async function isSessionTargetProcessed(

@@ -25,6 +25,10 @@ import { formatLocale } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
 
 import { desktopUpdateMessages as m } from "./desktop-update.messages";
+import {
+  resolveDesktopUpdateFailureCode,
+  resolveDesktopUpdateFailurePhase,
+} from "./update-error-copy";
 
 export type ResolvedSheetKind =
   | "ready"
@@ -280,6 +284,14 @@ export function DesktopUpdateSheet({
   const isRetryingDownload = Boolean(dlProgress?.retrying);
   const failedErrorKind =
     state?.kind === "failed" ? state.errorKind : undefined;
+  const failedPhase =
+    state?.kind === "failed"
+      ? resolveDesktopUpdateFailurePhase(state)
+      : undefined;
+  const failedCode =
+    state?.kind === "failed"
+      ? resolveDesktopUpdateFailureCode(state)
+      : undefined;
   const hasStructuredDownloadError =
     kind === "failed" &&
     (failedErrorKind === "network" ||
@@ -373,6 +385,23 @@ export function DesktopUpdateSheet({
     }
   })();
 
+  const failedBannerText = (() => {
+    if (
+      (kind !== "failed" && kind !== "check-failed") ||
+      !failedPhase ||
+      !failedCode
+    ) {
+      return null;
+    }
+    if (kind === "check-failed" || failedPhase === "check") {
+      return failedCode === "network"
+        ? t(m.checkFailedNetworkBanner)
+        : t(m.checkFailedGenericBanner);
+    }
+    return failedCode === "network"
+      ? t(m.installFailedNetworkBanner)
+      : t(m.installFailedGenericBanner);
+  })();
   const pct = progressPercent(dlProgress);
   const safeDownloadedBytes =
     dlProgress && Number.isFinite(dlProgress.bytesDownloaded)
@@ -444,10 +473,6 @@ export function DesktopUpdateSheet({
     state !== undefined &&
     "scope" in state &&
     (state.scope === "web" || state.scope === "backend");
-  const failedError =
-    state?.kind === "failed" && typeof state.error === "string"
-      ? state.error
-      : "";
 
   useLayoutEffect(() => {
     updateNotesOverflow();
@@ -665,29 +690,13 @@ export function DesktopUpdateSheet({
                       )
                     : t(m.failedNetworkHint)}
               </p>
-              {failedError ? (
-                <p className="linger-upd-err-card-detail" title={failedError}>
-                  {t(m.failedBanner, { error: failedError })}
-                </p>
-              ) : null}
             </div>
-          ) : (
-            <div
-              className="linger-upd-err-footnote"
-              role="alert"
-              title={failedError || undefined}
-            >
+          ) : failedBannerText ? (
+            <div className="linger-upd-err-footnote" role="alert">
               <span aria-hidden="true" className="linger-upd-err-dot" />
-              <span>
-                {t(
-                  kind === "check-failed"
-                    ? m.checkFailedBanner
-                    : m.failedBanner,
-                  { error: failedError },
-                )}
-              </span>
+              <span>{failedBannerText}</span>
             </div>
-          )
+          ) : null
         ) : null}
 
         <div className="linger-upd-footer">

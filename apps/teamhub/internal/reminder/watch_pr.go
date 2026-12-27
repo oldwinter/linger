@@ -662,6 +662,7 @@ func (s *Service) fireWatchPRByEvent(
 	)
 	runSummary := formatFireDetail(transition.Reason)
 	payloadSummary := projectWatchPRTriggerPayloadSummary(watchEv, transition)
+	var finalRunStatus string
 	if transition.WakeAgent {
 		runRecord, runErr := recordRoutineRunTx(ctx, queries, routineRunInsert{
 			Record:                updated,
@@ -687,7 +688,9 @@ func (s *Service) fireWatchPRByEvent(
 		if delivery.FallbackNote != "" {
 			runSummary = formatFireDetail(runSummary + "; " + delivery.FallbackNote)
 		}
-		if finErr := finalizeRoutineRunDeliveryTx(ctx, queries, runRecord, delivery, now, runSummary); finErr != nil {
+		var finErr error
+		finalRunStatus, finErr = finalizeRoutineRunDeliveryTx(ctx, queries, runRecord, delivery, now, runSummary)
+		if finErr != nil {
 			return OnceWaitTriggerResult{}, false, false, finErr
 		}
 	} else if !transition.KeepWatching {
@@ -703,9 +706,13 @@ func (s *Service) fireWatchPRByEvent(
 		}); runErr != nil {
 			return OnceWaitTriggerResult{}, false, false, runErr
 		}
+		finalRunStatus = RunStatusSkippedClosed
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return OnceWaitTriggerResult{}, false, false, err
+	}
+	if finalRunStatus != "" && finalRunStatus != RunStatusRunning {
+		s.notifyRoutineRunSettled(ctx, updated.TenantID, updated.ID, finalRunStatus)
 	}
 	result := OnceWaitTriggerResult{
 		RoutineID:            updated.ID,

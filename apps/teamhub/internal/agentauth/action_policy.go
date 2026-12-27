@@ -774,6 +774,20 @@ var actionPolicyTable = map[string]ActionPolicy{
 		ExternalNonOwnerAllowed: false,
 		GeneralAgentAllowed:     true,
 	},
+	"list_meetings": {
+		Tier:                    ActionTierLegacy,
+		ReadOnlySweepAllowed:    true,
+		TaskContextAllowed:      true,
+		ExternalNonOwnerAllowed: false,
+		GeneralAgentAllowed:     true,
+	},
+	"regenerate_meeting_summary": {
+		Tier:                    ActionTierLegacy,
+		TaskContextAllowed:      true,
+		ExternalNonOwnerAllowed: false,
+		GeneralAgentAllowed:     true,
+		Stage1SensitiveWrite:    true,
+	},
 	"list_tracking_items": {
 		Tier:                    ActionTierLegacy,
 		ReadOnlySweepAllowed:    true,

@@ -860,14 +860,7 @@ func (s *LocalMediaService) statusPayloadWithManagerStatus(ctx context.Context, 
 		"platform_supported":   runtime.GOOS == "darwin" || runtime.GOOS == "linux" || runtime.GOOS == "windows",
 		"hardware_accel":       s.HardwareAccelStatus(),
 		"onnx":                 ox,
-		"ocr": map[string]any{
-			"installed":       ox.Installed && ox.OCRInstalled,
-			"engine_ready":    ox.Installed,
-			"model_installed": ox.OCRInstalled,
-			"running":         ox.Running,
-			"active_provider": ox.ActiveProvider,
-			"model":           ox.OCRModel,
-		},
+		"ocr":                  localMediaOCRStatus(ox, onnxBreakdown),
 		"video": map[string]any{
 			"installed":    wv.Installed,
 			"install_hint": wv.InstallHint,
@@ -1213,6 +1206,29 @@ func (s *LocalMediaService) Close(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
+// ImageStatus reports mflux availability and per-preset readiness for
+// local image generation consumers such as Unified Gateway.
+func (s *LocalMediaService) ImageStatus() multimodal.MFluxStatus {
+	if s == nil || s.mflux == nil {
+		return multimodal.MFluxStatus{
+			Installed:      false,
+			InstallHint:    multimodal.MFluxInstallHint,
+			IdleTTLSeconds: int(multimodal.DefaultMFluxIdleTTL.Seconds()),
+			Presets:        multimodal.BuiltinImagePresets(),
+		}
+	}
+	return s.mflux.Status()
+}
+
+// GenerateImage runs a local mflux image generation request under MemoryArbiter
+// coordination without going through the loopback HTTP descriptor.
+func (s *LocalMediaService) GenerateImage(ctx context.Context, req multimodal.ImageGenerateRequest) (multimodal.ImageGenerateResult, error) {
+	if s == nil || s.mflux == nil {
+		return multimodal.ImageGenerateResult{}, &multimodal.MFluxNotInstalledError{Hint: multimodal.MFluxInstallHint}
+	}
+	return s.mflux.Generate(ctx, req)
+}
+
 // Handler returns the authenticated HTTP handler serving the local media API.
 func (s *LocalMediaService) Handler() http.Handler {
 	mux := http.NewServeMux()
@@ -1252,9 +1268,32 @@ func (s *LocalMediaService) authorizeRequest(r *http.Request) bool {
 	return subtle.ConstantTimeCompare([]byte(got), []byte(s.bearerToken)) == 1
 }
 
+func localMediaOCRStatus(ox multimodal.ONNXStatus, breakdown multimodal.ONNXResidentMemoryBreakdown) map[string]any {
+	ocrModelID := strings.TrimSpace(ox.OCRModel)
+	if ocrModelID == "" {
+		ocrModelID = multimodal.ONNXModelOCRID
+	}
+	ocrLoaded := slices.Contains(breakdown.ActiveModels, ocrModelID)
+	return map[string]any{
+		"installed":       ox.Installed && ox.OCRInstalled,
+		"engine_ready":    ox.Installed,
+		"model_installed": ox.OCRInstalled,
+		"running":         ocrLoaded,
+		"loaded":          ocrLoaded,
+		"active_provider": ox.ActiveProvider,
+		"model":           ox.OCRModel,
+	}
+}
+
 func (s *LocalMediaService) handleModels(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeLocalMediaError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "Use GET for local media models.")
+		return
+	}
+	// Gateway catalog lookups only need ONNX availability. Full status
+	// also starts a manager command and probes unrelated engines.
+	if r.URL.Path == "/v1/local-media/status" && r.URL.Query().Get("scope") == "ocr" {
+		writeLocalMediaJSON(w, http.StatusOK, map[string]any{"ocr": localMediaOCRStatus(s.onnx.Status(), s.ONNXResidentMemoryBreakdown())})
 		return
 	}
 	writeLocalMediaJSON(w, http.StatusOK, s.StatusPayload())
@@ -1365,7 +1404,14 @@ func decodeBase64OCRImage(raw string) ([]byte, error) {
 			trimmed = strings.TrimSpace(trimmed[idx+1:])
 		}
 	}
-	if base64.StdEncoding.DecodedLen(len(trimmed)) > multimodal.MaxOCRImageBytes+4 {
+	effectiveLen := len(trimmed)
+	if strings.ContainsAny(trimmed, "\r\n") {
+		effectiveLen -= strings.Count(trimmed, "\r") + strings.Count(trimmed, "\n")
+	}
+	if effectiveLen == 0 {
+		return nil, fmt.Errorf("%w: image_base64 is required", multimodal.ErrInvalidOCRRequest)
+	}
+	if base64.StdEncoding.DecodedLen(effectiveLen) > multimodal.MaxOCRImageBytes+4 {
 		return nil, fmt.Errorf("%w: image exceeds %d byte limit", multimodal.ErrOCRPayloadTooLarge, multimodal.MaxOCRImageBytes)
 	}
 	decoded, err := base64.StdEncoding.DecodeString(trimmed)

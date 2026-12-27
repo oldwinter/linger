@@ -31,6 +31,13 @@ func AllowsOwnerAction(auth agentauth.Authorization) bool {
 // GuidelineSource returns a Human's current reminder guideline.
 type GuidelineSource func(context.Context, Owner) (Guideline, error)
 
+// SubsessionPreferenceReader reads per-Account sub-session notification
+// preferences so proactive herdr-core completion/error wakes stay consistent
+// with mobile push and desktop/web notification gates.
+type SubsessionPreferenceReader interface {
+	SubsessionCompletionNotificationsEnabled(accountID string) bool
+}
+
 // Service judges proactive events, rules, windows, and herdr-core terminal alerts.
 type Service struct {
 	mu                          sync.RWMutex
@@ -40,6 +47,7 @@ type Service struct {
 	guideline                   GuidelineSource
 	reminders                   *reminder.Service
 	tracking                    *reminder.TrackingService
+	notificationPrefs           SubsessionPreferenceReader
 	logger                      *slog.Logger
 	blockedTerminalPushEnqueuer BlockedTerminalPushEnqueuer
 	maxRunningTasks             int64
@@ -93,6 +101,28 @@ func (s *Service) maxRunningTasksLimit() int64 {
 		return taskdelegation.DefaultMaxRunningTasks
 	}
 	return limit
+}
+
+// SetNotificationPreferences connects the per-Account notification preferences
+// store used to suppress ordinary completions/errors from agent-spawned
+// background sub-sessions while always letting blocked/approval events through.
+func (s *Service) SetNotificationPreferences(prefs SubsessionPreferenceReader) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.notificationPrefs = prefs
+	s.mu.Unlock()
+}
+
+func (s *Service) subsessionNotificationPrefs() SubsessionPreferenceReader {
+	if s == nil {
+		return nil
+	}
+	s.mu.RLock()
+	prefs := s.notificationPrefs
+	s.mu.RUnlock()
+	return prefs
 }
 
 // SetEventTriage connects the cheap Stage-1 structured JSON triage gate
@@ -229,6 +259,7 @@ func (s *Service) WithClock(now func() time.Time) *Service {
 		guideline:                   s.guideline,
 		reminders:                   s.reminders,
 		tracking:                    s.tracking,
+		notificationPrefs:           s.notificationPrefs,
 		logger:                      s.logger,
 		blockedTerminalPushEnqueuer: s.blockedTerminalPushEnqueuer,
 		maxRunningTasks:             s.maxRunningTasks,

@@ -195,10 +195,11 @@ var mobileRoutes = []struct {
 	{"PATCH", "/v0/work-items/:/comments/:"},
 	{"DELETE", "/v0/work-items/:/comments/:"},
 	{"GET", "/v0/work-items/:/timeline"},
-	// Native Markdown editing, Feishu Mail setup check, and meeting hiding.
+	// Native Markdown editing, Feishu Mail setup check, and meeting hiding/regeneration.
 	{"PUT", "/v0/documents/:/markdown"},
 	{"GET", "/v0/external-apps/feishu-mail/setup"},
 	{"DELETE", "/v0/tenants/:/me/meetings/:"},
+	{"POST", "/v0/tenants/:/me/meetings/:/summary/regenerate"},
 	// Needs You inbox: pending decision cards, waiting work items, and blocked herdr-core terminals.
 	{"GET", "/v0/tenants/:/inbox/needs-you"},
 	{"POST", "/v0/tenants/:/inbox/needs-you/snooze"},

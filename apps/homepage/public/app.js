@@ -31,9 +31,11 @@
         "Zero sudo \u00b7 Mandatory SHA-256 verification \u00b7 Preserves ~/.lingerx on upgrade",
       installNoteWin:
         "No UAC prompt \u00b7 Mandatory SHA-256 verification \u00b7 Registers lingerx CLI & Start Menu",
-      detectedMac: "Detected: macOS (Apple Silicon)",
-      detectedWin: "Detected: Windows x64",
-      detectedLinux: "Detected: Linux x86_64",
+      detectedMac: "Detected: macOS",
+      detectedWin: "Detected: Windows",
+      detectedLinux: "Detected: Linux",
+      primaryCtaMobile: "Get the Mobile App",
+      primaryCtaChoose: "Choose a package",
       primaryCtaMac: "Download for macOS (Apple Silicon)",
       primaryCtaWin: "Download for Windows (x64)",
       primaryCtaLinux: "Download for Linux (x86_64)",
@@ -158,9 +160,11 @@
         "\u65e0\u9700 sudo \u00b7 \u5f3a\u5236 SHA-256 \u6821\u9a8c \u00b7 \u5347\u7ea7\u4fdd\u7559 ~/.lingerx \u7528\u6237\u6570\u636e",
       installNoteWin:
         "\u65e0\u9700 UAC \u63d0\u6743 \u00b7 \u5f3a\u5236 SHA-256 \u6821\u9a8c \u00b7 \u81ea\u52a8\u6ce8\u518c lingerx \u547d\u4ee4\u4e0e\u5f00\u59cb\u83dc\u5355",
-      detectedMac: "\u5df2\u8bc6\u522b\uff1amacOS (Apple Silicon)",
-      detectedWin: "\u5df2\u8bc6\u522b\uff1aWindows x64",
-      detectedLinux: "\u5df2\u8bc6\u522b\uff1aLinux x86_64",
+      detectedMac: "\u5df2\u8bc6\u522b\uff1amacOS",
+      detectedWin: "\u5df2\u8bc6\u522b\uff1aWindows",
+      detectedLinux: "\u5df2\u8bc6\u522b\uff1aLinux",
+      primaryCtaMobile: "\u4e0b\u8f7d\u79fb\u52a8\u7aef\u4f34\u4fa3",
+      primaryCtaChoose: "\u9009\u62e9\u5b89\u88c5\u5305",
       primaryCtaMac: "\u4e0b\u8f7d macOS \u7248 (Apple Silicon)",
       primaryCtaWin: "\u4e0b\u8f7d Windows \u5b89\u88c5\u5305 (x64)",
       primaryCtaLinux: "\u4e0b\u8f7d Linux \u684c\u9762\u7248 (x86_64)",
@@ -316,7 +320,7 @@
   var state = {
     lang: "en",
     theme: "light",
-    detectedPlatform: "macos",
+    detectedPlatform: "unknown",
     osTab: "unix",
     showcase: "agents",
     version: "0.13.0",
@@ -344,22 +348,38 @@
   }
 
   function detectPlatform() {
-    var ua = (navigator.userAgent || "").toLowerCase();
-    var plat = (
-      (navigator.userAgentData && navigator.userAgentData.platform) ||
-      navigator.platform ||
-      ""
-    ).toLowerCase();
-    if (plat.indexOf("win") !== -1 || ua.indexOf("windows") !== -1) {
-      return "windows";
-    }
+    var hints = navigator.userAgentData;
+    var signals = [
+      hints && hints.platform,
+      navigator.platform,
+      navigator.userAgent,
+    ]
+      .join(" ")
+      .toLowerCase();
+    var windows = /\b(?:windows|win32|win64)\b/.test(signals);
+    var apple =
+      /\b(?:macos|mac os|macintel|macintosh|iphone|ipad|ipod|ios)\b/.test(
+        signals,
+      );
+    var linux = /\b(?:linux|android)\b/.test(signals);
+
+    // Mobile UAs often include a desktop OS. Conflicting families are ambiguous.
+    if ([windows, apple, linux].filter(Boolean).length !== 1) return "unknown";
     if (
-      plat.indexOf("linux") !== -1 ||
-      (ua.indexOf("linux") !== -1 && ua.indexOf("android") === -1)
+      /\b(?:android|iphone|ipad|ipod|ios)\b/.test(signals) ||
+      (apple && navigator.maxTouchPoints > 1)
     ) {
-      return "linux";
+      return "mobile";
     }
-    return "macos";
+    if (hints && hints.mobile) return "unknown";
+    if (linux) {
+      return /\b(?:arm\w*|aarch64|i[3-6]86|x86(?!-64)|x86_32|riscv\w*|ppc\w*|powerpc\w*|s390x?|mips\w*|loongarch\w*|sparc\w*|cros|chrome os)\b/.test(
+        signals,
+      )
+        ? "unknown"
+        : "linux";
+    }
+    return windows ? "windows" : "macos";
   }
 
   function detectInitialLang() {
@@ -427,7 +447,25 @@
       );
     });
 
-    if (state.detectedPlatform === "windows") {
+    if (
+      state.detectedPlatform === "mobile" ||
+      state.detectedPlatform === "unknown"
+    ) {
+      var mobile = state.detectedPlatform === "mobile";
+      if (primaryBtn)
+        primaryBtn.setAttribute(
+          "href",
+          mobile ? "#mobile-downloads" : "#downloads",
+        );
+      if (primaryLabel)
+        primaryLabel.textContent = t(
+          mobile ? "primaryCtaMobile" : "primaryCtaChoose",
+        );
+      var version = document.getElementById("primary-download-ver");
+      if (version) version.hidden = true;
+      var allDownloads = document.getElementById("all-downloads-btn");
+      if (allDownloads) allDownloads.hidden = !mobile;
+    } else if (state.detectedPlatform === "windows") {
       if (primaryBtn)
         primaryBtn.setAttribute("href", "/download/windows-x64-setup.exe");
       if (primaryLabel) primaryLabel.textContent = t("primaryCtaWin");

@@ -41,6 +41,7 @@ import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 
 import {
+  formatLocalSkillSourceLabel,
   LocalSkillsPanel,
   useLocalInheritedSkillsSummary,
 } from "./local-skills-panel";
@@ -65,6 +66,7 @@ import {
   putAgentSkillBinding,
   skillManifestsQueryOptions,
 } from "./skills-queries";
+import { localSkillsA11yMessages as lx } from "./local-skills-a11y.messages";
 import { skillsMessages as m } from "./skills.messages";
 import { rehearsalMessages as r } from "./rehearsal/rehearsal.messages";
 
@@ -182,23 +184,34 @@ interface EditingConfigState {
   readonly skillId: string;
 }
 
+interface AgentSkillsManagerProps {
+  readonly agentId: string;
+  readonly compact?: boolean;
+  readonly showHubLink?: boolean;
+  readonly tenantId: string;
+}
+
 /**
  * Town-aligned Skills manager for one Agent: single-row filter + Add menu + Skills Hub
  * deep link, SettingsGroup sections for Custom, Inherited Local, and collapsed Built-in
  * Skills, plus wide ModalDialog detail/preview/editor, searchable Library picker, and
  * ConfirmDialog removal guard.
  */
-export function AgentSkillsManager({
+export function AgentSkillsManager(props: AgentSkillsManagerProps) {
+  return (
+    <ScopedAgentSkillsManager
+      key={JSON.stringify([props.tenantId, props.agentId])}
+      {...props}
+    />
+  );
+}
+
+function ScopedAgentSkillsManager({
   agentId,
   compact: _compact = false,
   showHubLink = true,
   tenantId,
-}: {
-  readonly agentId: string;
-  readonly compact?: boolean;
-  readonly showHubLink?: boolean;
-  readonly tenantId: string;
-}) {
+}: AgentSkillsManagerProps) {
   const t = useT();
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
@@ -434,13 +447,14 @@ export function AgentSkillsManager({
         fields: [
           candidate.description,
           candidate.native_source,
+          formatLocalSkillSourceLabel(candidate.native_source, t),
           localPlacement?.runtimeType,
           runtimeLabel,
         ],
         slashNames: [candidate.name],
       }),
     ).length;
-  }, [isFiltering, localPlacement, localScannedItems, parsedFilter]);
+  }, [isFiltering, localPlacement, localScannedItems, parsedFilter, t]);
 
   const builtinDomainSummary = useMemo(
     () => summarizeBuiltinDomains(defaultSkills, t),
@@ -1282,6 +1296,7 @@ export function AgentSkillsManager({
                       : manifest.access_scope === "tenant"
                         ? t(m.scopeWorkspace)
                         : t(m.scopePersonal);
+                  const displayName = manifest.package_name || manifest.name;
                   return (
                     <li
                       className="flex items-center justify-between gap-3 px-3.5 py-2.5"
@@ -1290,7 +1305,7 @@ export function AgentSkillsManager({
                       <div className="min-w-0 flex-1">
                         <div className="flex flex-wrap items-center gap-1.5">
                           <span className="truncate font-mono text-xs font-medium text-app-ink">
-                            /{manifest.package_name}
+                            /{displayName}
                           </span>
                           <span className="text-[11px] tabular-nums text-app-subtle">
                             {scopeLabel} · v{manifest.manifest_version}
@@ -1303,6 +1318,9 @@ export function AgentSkillsManager({
                         ) : null}
                       </div>
                       <Button
+                        aria-label={t(lx.bindSkillAction, {
+                          name: displayName,
+                        })}
                         disabled={isBusy}
                         onClick={() => {
                           if (!acquireMutationLock()) return;

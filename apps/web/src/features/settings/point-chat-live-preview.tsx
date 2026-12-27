@@ -6,6 +6,7 @@ import {
 import { type KeyboardEvent, useMemo, useRef, useState } from "react";
 
 import { Icon } from "@/components/ui/icon";
+import { canHandleRovingKey } from "@/lib/roving-key";
 import { useT } from "@/i18n/use-translation";
 import { uxA11yW1Messages as a11y } from "@/i18n/ux-a11y-w1.messages";
 import { cn } from "@/lib/cn";
@@ -90,6 +91,7 @@ export function PointChatLivePreview({
     event: KeyboardEvent<HTMLButtonElement>,
     index: number,
   ) {
+    if (!canHandleRovingKey(event.nativeEvent)) return;
     let nextIndex: number | null = null;
     if (event.key === "ArrowRight") {
       nextIndex = (index + 1) % scenarioItems.length;
@@ -112,6 +114,7 @@ export function PointChatLivePreview({
     event: KeyboardEvent<HTMLButtonElement>,
     index: number,
   ) {
+    if (!canHandleRovingKey(event.nativeEvent)) return;
     let nextIndex: number | null = null;
     if (event.key === "ArrowRight") {
       nextIndex = (index + 1) % stageItems.length;

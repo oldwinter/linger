@@ -4,6 +4,7 @@ import {
   MAX_DOCUMENT_SOURCE_BYTES,
   type DocumentNormalizationInput,
 } from "./document-normalizer.js";
+import { sanitizeNormalizedText } from "./document-normalizer-lingerx.js";
 import {
   archiveEntryHeading,
   inflateGzip,
@@ -157,7 +158,7 @@ export function canonicalizeMarkdown(
   markdown: string,
   maxOutputBytes = MAX_DOCUMENT_MARKDOWN_BYTES,
 ): Uint8Array {
-  const normalized = markdown
+  const normalized = sanitizeNormalizedText(markdown)
     .replace(/^\uFEFF/u, "")
     .replace(/\r\n?/gu, "\n")
     .normalize("NFC")
@@ -177,7 +178,9 @@ async function extractZipMarkdown(
   maxOutputBytes: number,
 ): Promise<string> {
   const nestedDepth = nextArchiveDepth(input.archiveDepth);
-  const entries = await listSafeZipFiles(input.source);
+  const entries = await listSafeZipFiles(input.source, {
+    tolerantCorruptEntries: true,
+  });
   const sections: string[] = [];
   let usedBytes = 0;
   for (const entry of entries) {
@@ -409,6 +412,9 @@ function scanDelimitedRows(
     }
     if (code === 0x0d) {
       flushSegment(index);
+      if (text.charCodeAt(index + 1) !== 0x0a) {
+        finishRow();
+      }
       segmentStart = index + 1;
     }
   }

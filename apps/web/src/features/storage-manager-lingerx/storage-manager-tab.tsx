@@ -14,7 +14,10 @@ import {
 } from "@/features/library/library-queries";
 import { ModelStorageRelocateCard } from "@/features/local-models/locmodel-ux-lingerx/model-storage-relocate-panel";
 import { useInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
-import { tenantAgentsQueryOptions } from "@/features/rooms/bootstrap-queries";
+import {
+  teamHubIdentityQueryOptions,
+  tenantAgentsQueryOptions,
+} from "@/features/rooms/bootstrap-queries";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useT } from "@/i18n/use-translation";
@@ -132,6 +135,11 @@ export function StorageManagerTab({
   const queryClient = useQueryClient();
   const { client } = useTeamHubRuntime();
   const interfaceMode = useInterfaceMode();
+  const moveViewer = useQuery({
+    ...teamHubIdentityQueryOptions(client),
+    enabled: false,
+    select: (identity) => identity.account.id,
+  });
 
   const resolvedDesktopApi =
     desktopClient === undefined
@@ -1650,7 +1658,19 @@ export function StorageManagerTab({
           onClearOverride={(id, name) =>
             void handleClearAssistantOverride(id, name)
           }
+          onConfigureDropInbox={
+            resolvedAssistantWorkspacesApi?.configureDropInbox
+              ? (request) =>
+                  resolvedAssistantWorkspacesApi.configureDropInbox!(request)
+              : undefined
+          }
           onDismissMigrationReceipt={() => setMigrationReceipt(null)}
+          onGetDropInbox={
+            resolvedAssistantWorkspacesApi?.getDropInbox
+              ? (request) =>
+                  resolvedAssistantWorkspacesApi.getDropInbox!(request)
+              : undefined
+          }
           onMigrateLegacy={handleMigrateAssistantLegacy}
           onOpenFolder={(target, id, name, migrationId) =>
             void handleOpenAssistantFolder(target, id, name, migrationId)
@@ -1695,7 +1715,17 @@ export function StorageManagerTab({
             openingTarget={openingTarget}
             tenantId={tenantId}
           />
-          <ModelStorageRelocateCard />
+          <ModelStorageRelocateCard
+            detailsScope={{
+              id: JSON.stringify([tenantId, moveViewer.data, mode]),
+              allowed: Boolean(
+                mode === "expert" &&
+                isDesktopAvailable &&
+                moveViewer.isSuccess &&
+                moveViewer.data,
+              ),
+            }}
+          />
         </div>
       )}
     </div>

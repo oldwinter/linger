@@ -5,7 +5,22 @@ import type { TeamHubTestServer } from "./teamhub-test-server";
  * Simple Mode Home, Briefing, Live Center, or Account Settings.
  */
 export function installActionHomeSeedRoutes(server: TeamHubTestServer): void {
+  let subsessionCompletionNotifications = false;
   server
+    .on("GET", "/v0/account/notification-preferences", () => ({
+      subsession_completion_notifications: subsessionCompletionNotifications,
+    }))
+    .on("PUT", "/v0/account/notification-preferences", ({ body }) => {
+      const payload = (body ?? {}) as {
+        subsession_completion_notifications?: boolean;
+      };
+      subsessionCompletionNotifications = Boolean(
+        payload.subsession_completion_notifications,
+      );
+      return {
+        subsession_completion_notifications: subsessionCompletionNotifications,
+      };
+    })
     .on("GET", "/v0/tenants/{tenantId}/action-home", () => ({
       counts: {
         connector_alert: 0,

@@ -30,7 +30,11 @@ import {
   nextRecordingSameDay,
 } from "./meeting-day-recording";
 import { meetingPath } from "./meeting-routes";
-import { meetingsQueryKey, useMeetings } from "./memory-queries";
+import {
+  meetingSummaryStatus,
+  meetingsQueryKey,
+  useMeetings,
+} from "./memory-queries";
 import { meetingStartAt } from "./meeting-copied-line";
 import { MeetingReader } from "./meeting-reader";
 import { meetingsTabPath } from "./meetings-panel";
@@ -88,9 +92,13 @@ export function MeetingPage() {
       ),
     queryKey: [...meetingsQueryKey(tenantId), listed?.id],
     // The personal SSE hint refreshes the open reader even after completion.
-    // Keep recovery polling for pending notes on older servers.
-    refetchInterval: (query) =>
-      query.state.data?.meeting?.summary_ready ? false : 15_000,
+    // Poll only while Memory still expects to write the summary.
+    refetchInterval: (query) => {
+      const meeting = query.state.data?.meeting;
+      return meeting && meetingSummaryStatus(meeting) === "pending"
+        ? 15_000
+        : false;
+    },
   });
   const readable = listed && selected.data && !selected.error;
   const anchorLinks = useDocumentAnchorLinks(
@@ -214,6 +222,7 @@ export function MeetingPage() {
               continueRecording={continuesRecording(location.state)}
               entry={selected.data}
               file={searchParams.get("file")}
+              key={selected.data.id}
               onRecordingEnded={() => {
                 if (!listed) return;
                 const next = nextRecordingSameDay(

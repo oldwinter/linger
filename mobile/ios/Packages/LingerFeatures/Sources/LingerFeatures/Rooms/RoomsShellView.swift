@@ -17,12 +17,17 @@ public struct RoomsShellView: View {
                 switch store.homeTab {
                 case .feed:
                     header {
-                        Button {
-                            store.selectHome(.more)
-                            store.moreSubPage = .settings
-                        } label: {
-                            Image(systemName: "gearshape").frame(width: 44, height: 44)
-                        }.accessibilityLabel(TownL10n.string("graphite_settings", language: language))
+                        HStack(spacing: 2) {
+                            InterfaceLayoutModePill(mode: store.interfaceMode) {
+                                store.toggleInterfaceMode()
+                            }
+                            Button {
+                                store.selectHome(.more)
+                                store.moreSubPage = .settings
+                            } label: {
+                                Image(systemName: "gearshape").frame(width: 44, height: 44)
+                            }.accessibilityLabel(TownL10n.string("graphite_settings", language: language))
+                        }
                     }
                     FeedView(store: store, hub: store.hub)
                 case .bots:
@@ -250,7 +255,7 @@ private struct SessionsView: View {
             HStack {
                 Text(store.hubText("sessions")).font(.title3.bold()).accessibilityAddTraits(.isHeader)
                 Spacer()
-                if !workspaces && !store.isSimpleMode { overflowMenu(workspace: currentWorkspace) }
+                if !workspaces && store.layoutPolicy.showRoomOrganizeMenu { overflowMenu(workspace: currentWorkspace) }
             }.padding(.leading, 16).padding(.trailing, 6).frame(minHeight: 44)
             sessions(workspace: currentWorkspace)
         }
@@ -333,7 +338,7 @@ private struct SessionsView: View {
 
     private func overflowMenu(workspace: WorkspaceLease?) -> some View {
         Menu {
-            if !store.isSimpleMode {
+            if store.layoutPolicy.showRoomOrganizeMenu {
                 Section {
                     Button {
                         guard let workspace, workspace === store.currentWorkspace else { return }
@@ -390,7 +395,7 @@ private struct SessionsView: View {
             HStack(spacing: 8) {
                 if !workspaces {
                     Menu {
-                        ForEach(RoomsFilter.allCases.filter { !store.isSimpleMode || [.all, .unread, .working].contains($0) }) { filter in
+                        ForEach(RoomsFilter.allCases.filter { store.layoutPolicy.showAdvancedRoomFilters || [.all, .unread, .working].contains($0) }) { filter in
                             Button {
                                 selectedFilter = filter
                             } label: {

@@ -6,6 +6,8 @@ import {
   ALLOWED_ASSISTANT_WORKSPACE_OPEN_TARGETS,
   type AssistantWorkspaceMigrationStatus,
   type AssistantWorkspaceSyncErrorCode,
+  type DesktopAssistantDropInboxStatus,
+  type DesktopAssistantDropInboxUpdateRequest,
   type DesktopAssistantWorkspaceActionResult,
   type DesktopAssistantWorkspaceClearOverrideRequest,
   type DesktopAssistantWorkspaceItem,
@@ -18,6 +20,7 @@ import {
   type DesktopAssistantWorkspacesGetSummaryRequest,
   type DesktopAssistantWorkspacesSummary,
 } from "../shared/assistant-workspaces-api.js";
+import { requestDropInbox } from "./assistant-drop-inbox.js";
 import {
   ASSISTANT_WORKSPACES_MAX_PENDING_OPS,
   ASSISTANT_WORKSPACES_MAX_RETAINED_GRANTS,
@@ -5389,6 +5392,47 @@ export class AssistantWorkspacesBridge {
         message: msg,
       };
     }
+  }
+
+  async getDropInbox(request: { readonly agentId: string }) {
+    const instanceId = await this.#computeInstanceId();
+    await this.#getScope(instanceId).mutationChain;
+    return this.#dropInboxRequest(instanceId, request.agentId);
+  }
+
+  async configureDropInbox(request: DesktopAssistantDropInboxUpdateRequest) {
+    const instanceId = await this.#computeInstanceId();
+    return this.#enqueueInstanceMutation(instanceId, () =>
+      this.#dropInboxRequest(instanceId, request.agentId, request),
+    );
+  }
+
+  async #dropInboxRequest(
+    instanceId: string,
+    agentId: string,
+    update?: DesktopAssistantDropInboxUpdateRequest,
+  ): Promise<DesktopAssistantDropInboxStatus> {
+    if (
+      !isValidOpaqueAgentId(agentId) ||
+      !this.#options.requestDaemon ||
+      !(await this.#isStillActiveInstance(instanceId))
+    ) {
+      throw new Error("Assistant Inbox unavailable");
+    }
+    const status = await requestDropInbox(
+      this.#options.requestDaemon,
+      this.#daemonHeaders(instanceId),
+      agentId,
+      update,
+    );
+    if (
+      !(await this.#isStillActiveInstance(instanceId)) ||
+      (status.instance_id !== undefined &&
+        !this.#responseMatchesInstance(status, instanceId))
+    ) {
+      throw new Error("Assistant Inbox instance changed");
+    }
+    return status;
   }
 
   async migrateLegacyOutputs(

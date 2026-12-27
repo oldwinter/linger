@@ -222,19 +222,21 @@ public struct LiveShellView: View {
                 statusDot: status.dot,
                 onHostTap: { store.showHostSwitcher = true },
                 actions: {
-                    ZStack(alignment: .topTrailing) {
-                        TownCompactIconButton(
-                            icon: .townTerminal,
-                            accessibilityLabel: TownL10n.string("terminals_nav_a11y", language: language)
-                        ) {
-                            store.selectLiveSubTab(.needsYou)
-                        }
-                        if !store.liveScope.blockedTerminals.isEmpty {
-                            Circle()
-                                .fill(colors.dangerDot)
-                                .frame(width: 8, height: 8)
-                                .overlay(Circle().stroke(colors.canvasFlush, lineWidth: 1.5))
-                                .offset(x: -9, y: 10)
+                    if store.layoutPolicy.showTerminals {
+                        ZStack(alignment: .topTrailing) {
+                            TownCompactIconButton(
+                                icon: .townTerminal,
+                                accessibilityLabel: TownL10n.string("terminals_nav_a11y", language: language)
+                            ) {
+                                store.selectLiveSubTab(.needsYou)
+                            }
+                            if !store.liveScope.blockedTerminals.isEmpty {
+                                Circle()
+                                    .fill(colors.dangerDot)
+                                    .frame(width: 8, height: 8)
+                                    .overlay(Circle().stroke(colors.canvasFlush, lineWidth: 1.5))
+                                    .offset(x: -9, y: 10)
+                            }
                         }
                     }
 

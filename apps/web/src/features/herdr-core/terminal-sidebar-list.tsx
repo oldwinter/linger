@@ -28,6 +28,8 @@ import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
+import { uxA11yW2Messages as uxa } from "@/i18n/ux-a11y-w2.messages";
+import { compactAriaTarget } from "@/lib/aria-target";
 import { cn } from "@/lib/cn";
 
 import {
@@ -1248,6 +1250,9 @@ function TerminalRowItem({
   const spaceDisplay = resolveSpaceDisplay(terminal, herdrAppDoc);
   const workItem = terminal.labels?.["linger.work_item"]?.trim();
   const boundRoom = terminal.labels?.["linger.room"]?.trim();
+  const safeTerminalName = compactAriaTarget(
+    terminalDisplayName(terminal) || terminal.address,
+  );
 
   return (
     <li
@@ -1375,6 +1380,13 @@ function TerminalRowItem({
               value={spaceInput}
             />
             <Button
+              aria-label={
+                safeTerminalName
+                  ? t(uxa.confirmTerminalSpaceTarget, {
+                      name: safeTerminalName,
+                    })
+                  : undefined
+              }
               loading={syncing}
               size="compact"
               tone="primary"
@@ -1383,6 +1395,13 @@ function TerminalRowItem({
               {t(m.syncSpaceConfirm)}
             </Button>
             <Button
+              aria-label={
+                safeTerminalName
+                  ? t(uxa.cancelTerminalSpaceTarget, {
+                      name: safeTerminalName,
+                    })
+                  : undefined
+              }
               data-voice-close
               onClick={onCancelAdopt}
               size="compact"
@@ -1394,6 +1413,16 @@ function TerminalRowItem({
         ) : (
           <div className="flex items-center justify-between gap-1 pt-0.5">
             <button
+              aria-label={
+                safeTerminalName
+                  ? t(
+                      spaceDisplay
+                        ? uxa.changeTerminalSpaceTarget
+                        : uxa.syncTerminalSpaceTarget,
+                      { name: safeTerminalName },
+                    )
+                  : undefined
+              }
               className="inline-flex min-w-0 max-w-full items-center gap-1 text-[10px] text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
               onClick={onOpenAdopt}
               title={spaceDisplay?.title}

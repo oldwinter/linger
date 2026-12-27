@@ -71,6 +71,7 @@ func ParseEvent(endpoint Endpoint, headers http.Header, rawBody []byte, doc map[
 // buildEvent converts a verified, filtered inbound webhook payload into a
 // structured proactive.Event with untrusted payload fencing.
 func buildEvent(endpoint Endpoint, headers http.Header, rawBody []byte, doc map[string]any, summaryMap map[string]any, deliveryID string) (parsedWebhook, error) {
+	headers = canonicalizeHeaders(headers)
 	subjectFromVal := extractSafeSubject(doc, endpoint.Filters.SubjectFrom, endpoint.ID)
 
 	var (
@@ -236,7 +237,7 @@ func parseGitHubWebhook(endpoint Endpoint, headers http.Header, rawBody []byte, 
 	reviewState := sanitizeLine(stringAt(doc, "review.state"), maxMetadataRunes)
 	mergeableState := sanitizeLine(stringAt(doc, "pull_request.mergeable_state"), maxMetadataRunes)
 	prMerged := boolAt(doc, "pull_request.merged")
-	commentBody := firstNonEmptyString(stringAt(doc, "comment.body"), stringAt(doc, "review.body"))
+	commentBody := sanitizeWebhookString(firstNonEmptyString(stringAt(doc, "comment.body"), stringAt(doc, "review.body")))
 	if utf8.RuneCountInString(commentBody) > maxExcerptRunes {
 		commentBody = string([]rune(commentBody)[:maxExcerptRunes])
 	}
@@ -502,7 +503,7 @@ func buildFallbackWebhookEvent(endpoint Endpoint, eventType, providerDelivery, f
 	stableDelivery := firstNonEmptyString(providerDelivery, dedupeKey, fallbackDeliveryID)
 	event, err := proactive.WebhookEvent(proactive.WebhookEventInput{
 		WebhookEndpointID: endpoint.ID,
-		EndpointName:      endpoint.Name,
+		EndpointName:      sanitizeLine(RedactAgentText(endpoint.Name, endpoint.ID), MaxNameRunes),
 		TenantID:          endpoint.TenantID,
 		OwnerActorID:      endpoint.OwnerActorID,
 		Adapter:           string(endpoint.Adapter),
@@ -883,6 +884,9 @@ func extractLinearLabels(doc map[string]any) []string {
 	var out []string
 	seen := make(map[string]struct{})
 	add := func(raw string) {
+		if len(out) >= maxLinearExtractedLabels {
+			return
+		}
 		cleaned := sanitizeLine(raw, 128)
 		if cleaned == "" {
 			return

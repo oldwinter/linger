@@ -416,11 +416,15 @@ func (s *Service) fireOnceWaitByEvent(ctx context.Context, routineID string, eve
 	if delivery.FallbackNote != "" {
 		runSummary = formatFireDetail(runSummary + "; " + delivery.FallbackNote)
 	}
-	if err := finalizeRoutineRunDeliveryTx(ctx, queries, runRecord, delivery, now, runSummary); err != nil {
+	finalRunStatus, err := finalizeRoutineRunDeliveryTx(ctx, queries, runRecord, delivery, now, runSummary)
+	if err != nil {
 		return OnceWaitTriggerResult{}, false, err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return OnceWaitTriggerResult{}, false, err
+	}
+	if finalRunStatus != RunStatusRunning {
+		s.notifyRoutineRunSettled(ctx, finished.TenantID, finished.ID, finalRunStatus)
 	}
 	return OnceWaitTriggerResult{
 		RoutineID: finished.ID,

@@ -1,5 +1,6 @@
 import { EventEmitter } from "node:events";
 import path from "node:path";
+import { queryObjects } from "node:v8";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -2378,6 +2379,95 @@ describe("DockVisibilityLingerxModule", () => {
         await h3.host.stop("quit");
       }
     }
+  });
+
+  it("releases timed-out restore requests while native Dock shows remain unsettled", async () => {
+    vi.useFakeTimers();
+    const h = createTestHost({
+      platform: "darwin",
+      dock: {
+        hide: () => {},
+        isVisible: () => false,
+        show: () => new Promise<void>(() => {}),
+      },
+      checkTrayAvailable: () => true,
+      isTrayAvailableSync: () => true,
+      isNoFocus: () => false,
+      trayHealthIntervalMs: 0,
+      dockShowTimeoutMs: 10,
+    });
+    await h.host.start();
+    // queryObjects collects before counting. Only the returned promise owns
+    // its marker, and the fake Dock retains neither the show nor its resolver.
+    class RestoreMarker {}
+    function startRestore() {
+      const pending = h.dockVisibility.restoreDock("window_show");
+      void Object.defineProperty(pending, "marker", {
+        value: new RestoreMarker(),
+      });
+    }
+    try {
+      startRestore();
+      expect(queryObjects(RestoreMarker, { format: "count" })).toBe(1);
+      vi.advanceTimersByTime(10);
+      for (let i = 1; i < 20; i++) {
+        startRestore();
+        vi.advanceTimersByTime(10);
+      }
+      expect(
+        h.logs.filter((entry) => entry.event === "dock_visibility.show_failed"),
+      ).toHaveLength(20);
+      expect(queryObjects(RestoreMarker, { format: "count" })).toBe(0);
+    } finally {
+      await h.host.stop("quit");
+    }
+  });
+
+  it("keeps one poll of grace until the final timed-out restore settles", async () => {
+    vi.useFakeTimers();
+    let visible = false;
+    const restores: Array<() => void> = [];
+    const h = createTestHost({
+      platform: "darwin",
+      dock: {
+        hide: () => {
+          visible = false;
+        },
+        isVisible: () => visible,
+        show: () =>
+          new Promise<void>((resolve) => {
+            restores.push(resolve);
+          }),
+      },
+      configPatch: { hideDockOnClose: true },
+      checkTrayAvailable: () => true,
+      isTrayAvailableSync: () => true,
+      isNoFocus: () => false,
+      trayHealthIntervalMs: 250,
+      dockShowTimeoutMs: 10,
+    });
+    await h.host.start();
+    for (let i = 0; i < 20; i++) {
+      const pending = h.dockVisibility.restoreDock("window_show");
+      await vi.advanceTimersByTimeAsync(10);
+      expect(await pending).toBe(false);
+    }
+    expect(restores).toHaveLength(20);
+    expect(await h.dockVisibility.handleMainWindowClosedToHide()).toBe(true);
+    const oldest = restores.shift()!;
+    for (const resolve of restores) resolve();
+    await Promise.resolve();
+    visible = true;
+    await vi.advanceTimersByTimeAsync(250);
+    expect(h.dockVisibility.snapshot().dockHidden).toBe(true);
+    oldest();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(visible).toBe(false);
+    visible = true;
+    await vi.advanceTimersByTimeAsync(250);
+    expect(h.dockVisibility.snapshot().dockHidden).toBe(false);
+    await h.host.stop("quit");
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it("[Round 5 P2] never re-hides an externally restored Dock when an earlier timed-out dock.show() settles (pure resolve, idempotent native show, or after-timeout close), while preserving late re-hide across a single poll tick", async () => {

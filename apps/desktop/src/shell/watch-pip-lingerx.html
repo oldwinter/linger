@@ -307,6 +307,76 @@
         flex: 1 1 auto;
       }
 
+      .pip-source-badge {
+        display: inline-flex;
+        align-items: center;
+        padding: 1px 6px;
+        border-radius: 999px;
+        background: rgba(124, 58, 237, 0.24);
+        border: 1px solid rgba(167, 139, 250, 0.45);
+        color: #ddd6fe;
+        font-size: 10px;
+        font-weight: 600;
+        flex: 0 0 auto;
+      }
+
+      [data-theme="light"] .pip-source-badge {
+        background: rgba(124, 58, 237, 0.12);
+        border-color: rgba(124, 58, 237, 0.3);
+        color: #5b21b6;
+      }
+
+      .pip-feed-notice {
+        position: absolute;
+        left: 8px;
+        top: 8px;
+        z-index: 15;
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        max-width: calc(100% - 140px);
+        padding: 4px 9px;
+        border-radius: 999px;
+        background: var(--pip-amber-bg);
+        border: 1px solid var(--pip-amber-border);
+        backdrop-filter: blur(10px);
+        -webkit-backdrop-filter: blur(10px);
+        color: var(--pip-amber-text);
+        font-size: 10.5px;
+        font-weight: 600;
+        pointer-events: none;
+      }
+
+      .pip-watchdog-banner {
+        position: absolute;
+        left: 8px;
+        right: 8px;
+        top: 38px;
+        z-index: 15;
+        display: flex;
+        flex-direction: column;
+        gap: 3px;
+        padding: 8px 10px;
+        border-radius: 9px;
+        background: var(--pip-surface-strong);
+        border: 1px solid var(--pip-amber-border);
+        backdrop-filter: blur(12px);
+        -webkit-backdrop-filter: blur(12px);
+        pointer-events: none;
+      }
+
+      .pip-watchdog-title {
+        font-size: 11.5px;
+        font-weight: 600;
+        color: var(--pip-amber-text);
+      }
+
+      .pip-watchdog-body {
+        font-size: 11px;
+        line-height: 1.4;
+        color: var(--pip-muted);
+      }
+
       /* Privacy veil + Take Over overlay (always visible when active) */
       .pip-privacy-veil {
         position: absolute;
@@ -494,6 +564,25 @@
         ></div>
 
         <div
+          class="pip-feed-notice"
+          id="pip-feed-notice"
+          data-testid="watch-pip-input-yield"
+          role="status"
+          hidden
+        ></div>
+
+        <div
+          class="pip-watchdog-banner"
+          id="pip-watchdog-banner"
+          data-testid="watch-pip-watchdog-banner"
+          role="status"
+          hidden
+        >
+          <p class="pip-watchdog-title" id="pip-watchdog-title"></p>
+          <p class="pip-watchdog-body" id="pip-watchdog-body"></p>
+        </div>
+
+        <div
           class="pip-privacy-veil"
           id="pip-privacy-veil"
           data-testid="watch-pip-privacy-veil"
@@ -641,6 +730,12 @@
           hidden
         >
           <span class="pip-dot" id="pip-status-dot"></span>
+          <span
+            class="pip-source-badge"
+            id="pip-source-badge"
+            data-testid="watch-pip-cua-badge"
+            hidden
+          ></span>
           <span class="pip-domain" id="pip-status-domain"></span>
           <span class="pip-sep" id="pip-status-sep">&middot;</span>
           <span class="pip-step" id="pip-status-step"></span>
@@ -683,9 +778,14 @@
         const btnClose = document.getElementById("pip-btn-close");
         const statusPill = document.getElementById("pip-status-pill");
         const statusDot = document.getElementById("pip-status-dot");
+        const sourceBadge = document.getElementById("pip-source-badge");
         const statusDomain = document.getElementById("pip-status-domain");
         const statusSep = document.getElementById("pip-status-sep");
         const statusStep = document.getElementById("pip-status-step");
+        const feedNoticeEl = document.getElementById("pip-feed-notice");
+        const watchdogBannerEl = document.getElementById("pip-watchdog-banner");
+        const watchdogTitleEl = document.getElementById("pip-watchdog-title");
+        const watchdogBodyEl = document.getElementById("pip-watchdog-body");
         const stackBar = document.getElementById("pip-stack-bar");
 
         let currentSnapshot = null;
@@ -741,6 +841,8 @@
             veilEl.hidden = true;
             statusPill.hidden = true;
             stackBar.hidden = true;
+            feedNoticeEl.hidden = true;
+            watchdogBannerEl.hidden = true;
             controlFogEl.hidden = true;
             flightCardEl.hidden = false;
             root.classList.remove(
@@ -761,6 +863,8 @@
             veilEl.hidden = true;
             statusPill.hidden = true;
             stackBar.hidden = true;
+            feedNoticeEl.hidden = true;
+            watchdogBannerEl.hidden = true;
             stage.classList.add("is-empty");
             root.classList.remove(
               "is-completing",
@@ -789,6 +893,8 @@
             clearFrameElement();
             emptyEl.hidden = true;
             cursorEl.hidden = true;
+            feedNoticeEl.hidden = true;
+            watchdogBannerEl.hidden = true;
             stage.classList.remove("is-empty");
             veilEl.hidden = false;
             veilTitleEl.textContent = t("privacyVeilTitle");
@@ -844,6 +950,23 @@
             } else {
               cursorEl.hidden = true;
             }
+
+            const isInputYield =
+              Boolean(item.inputYieldActive) ||
+              item.feedStatus === "input_yield";
+            const isWatchdogDegraded =
+              !isInputYield &&
+              (Boolean(item.feedDegraded) ||
+                item.feedStatus === "watchdog_timeout");
+            feedNoticeEl.hidden = !isInputYield;
+            if (isInputYield) {
+              feedNoticeEl.textContent = t("cuaInputYieldNotice");
+            }
+            watchdogBannerEl.hidden = !isWatchdogDegraded;
+            if (isWatchdogDegraded) {
+              watchdogTitleEl.textContent = t("cuaWatchdogTitle");
+              watchdogBodyEl.textContent = t("cuaWatchdogBody");
+            }
           }
 
           // Resting status pill (hidden during full privacy veil to keep card clean)
@@ -854,13 +977,21 @@
               SAFE_COLOR_RE.test(item.envColor)
                 ? item.envColor
                 : "";
+            const isCuaItem = item.sourceKind === "cua";
             statusDot.classList.toggle(
               "is-warning",
-              item.state === "needs_takeover",
+              item.state === "needs_takeover" || Boolean(item.feedDegraded),
             );
             statusDot.style.background = envColor;
+            sourceBadge.hidden = !isCuaItem;
+            if (isCuaItem) {
+              sourceBadge.textContent = t("cuaSourceBadge");
+            }
             const domainText =
-              item.domain || item.pageTitle || t("sessionFallbackLabel");
+              item.appName ||
+              item.domain ||
+              item.pageTitle ||
+              t(isCuaItem ? "cuaFallbackLabel" : "sessionFallbackLabel");
             const stepText = item.stepSummary || t("liveStatusDefault");
             statusDomain.textContent = domainText;
             statusSep.hidden = !stepText;
@@ -898,7 +1029,14 @@
               const label = document.createElement("span");
               label.className = "pip-chip-label";
               label.textContent =
-                entry.domain || entry.pageTitle || t("sessionFallbackLabel");
+                entry.appName ||
+                entry.domain ||
+                entry.pageTitle ||
+                t(
+                  entry.sourceKind === "cua"
+                    ? "cuaFallbackLabel"
+                    : "sessionFallbackLabel",
+                );
               chip.appendChild(dot);
               chip.appendChild(label);
               chip.addEventListener("click", () => {

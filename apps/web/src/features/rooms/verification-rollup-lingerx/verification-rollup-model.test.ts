@@ -99,6 +99,35 @@ beforeEach(() => {
 });
 
 describe("verification-rollup-model projection & scope isolation", () => {
+  it("pairs each delegated message with its own Room across cache states", () => {
+    const workItem = makeWorkItem({
+      id: "wi-1",
+      title: "Verify the contract",
+      work_room_id: "room-work",
+      origin_message_id: "msg-origin",
+    });
+    const cached = makeMessage({ id: "msg-work", room_id: "room-work" });
+    const project = (wi: TeamHubWorkItem, messages: TeamHubMessage[]) =>
+      buildVerificationRollupProjection({
+        accountId: "acc-1",
+        cachedMessagesByRoomId: new Map([["room-work", messages]]),
+        roomId: "room-work",
+        tenantId: "tenant-1",
+        workItems: [wi],
+      }).items[0]!;
+    expect(project(workItem, []).evidenceAnchor).toMatchObject({
+      href: "/t/tenant-1/rooms/room-main/chat?message=msg-origin",
+      message: { id: "msg-origin", room_id: "room-main" },
+    });
+    expect(project(workItem, [cached]).evidenceAnchor).toMatchObject({
+      href: "/t/tenant-1/rooms/room-work/chat?message=msg-work",
+      message: cached,
+    });
+    expect(
+      project({ ...workItem, origin_room_id: undefined }, []).canFollowUp,
+    ).toBe(false);
+  });
+
   it("sets shouldRender=false when fewer than 2 items exist and true at >= 2 with accurate counts", () => {
     const single = buildVerificationRollupProjection({
       accountId: "acc-1",

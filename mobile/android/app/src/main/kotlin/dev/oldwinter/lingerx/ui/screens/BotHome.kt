@@ -134,8 +134,11 @@ private fun BotListContent(
             }
             BotText(stringResource(title), Modifier.weight(1f).semantics { heading() }, 22, weight = FontWeight.Bold)
             when (tab) {
-                RootTab.FEED -> BotButton(R.drawable.ic_town_settings, R.string.graphite_settings) {
-                    vm.selectTab(RootTab.PREFERENCES)
+                RootTab.FEED -> {
+                    InterfaceLayoutModePill()
+                    BotButton(R.drawable.ic_town_settings, R.string.graphite_settings) {
+                        vm.selectTab(RootTab.PREFERENCES)
+                    }
                 }
                 RootTab.BOTS -> BotButton(R.drawable.ic_town_plus, R.string.bot_new_bot) {
                     if (online && state.nativeCoreActive) ops.openCreateAgent() else vm.showToast(offline)
@@ -180,7 +183,8 @@ private fun ColumnScope.BotFeed(
     var disconnected by rememberSaveable { mutableStateOf(false) }
     val others = state.switchableHosts()
     val list = rememberLazyListState()
-    ModeInvitation(canPrompt && !list.isScrollInProgress)
+    val showTerminals = LocalModes.current?.session?.policy?.showTerminals != false
+    val visibleRequestsCount = index.requests.size + if (showTerminals) index.terminals.size else 0
     LazyColumn(Modifier.weight(1f), state = list, contentPadding = PaddingValues(bottom = 12.dp)) {
         item("avatars") {
             if (index.bots.isEmpty()) BotEmpty(R.string.bot_no_bots)
@@ -195,21 +199,23 @@ private fun ColumnScope.BotFeed(
                 }
             }
         }
-        item("requests") { BotSection(stringResource(R.string.bot_waiting), index.needsYou, total = true) }
-        if (index.needsYou == 0) item { BotEmpty(R.string.bot_no_wait) }
-        val limit = if (showRequests) index.needsYou else 3
+        item("requests") { BotSection(stringResource(R.string.bot_waiting), visibleRequestsCount, total = true) }
+        if (visibleRequestsCount == 0) item { BotEmpty(R.string.bot_no_wait) }
+        val limit = if (showRequests) visibleRequestsCount else 3
         items(index.requests.take(limit), key = { "decision:${it.roomId}:${it.card.decisionId}" }) {
             RequestRow(it, state, vm)
         }
-        items(index.terminals.take((limit - index.requests.size).coerceAtLeast(0))) { item ->
-            BotRow(item.name.orEmpty().ifBlank { item.address }, item.blockReason ?: stringResource(R.string.bot_waiting_input),
-                leading = { Box(Modifier.size(42.dp).background(colors.muted, CircleShape), contentAlignment = Alignment.Center) {
-                    TownIcon(R.drawable.ic_town_terminal, null, 21.dp, requestOrange)
-                } }, trailing = { TownIcon(R.drawable.ic_town_chevron_right, null, 16.dp, colors.inkMuted) }) {
-                vm.openTerminalDetail(item.address, item.computerId, RootTab.FEED)
+        if (showTerminals) {
+            items(index.terminals.take((limit - index.requests.size).coerceAtLeast(0))) { item ->
+                BotRow(item.name.orEmpty().ifBlank { item.address }, item.blockReason ?: stringResource(R.string.bot_waiting_input),
+                    leading = { Box(Modifier.size(42.dp).background(colors.muted, CircleShape), contentAlignment = Alignment.Center) {
+                        TownIcon(R.drawable.ic_town_terminal, null, 21.dp, requestOrange)
+                    } }, trailing = { TownIcon(R.drawable.ic_town_chevron_right, null, 16.dp, colors.inkMuted) }) {
+                    vm.openTerminalDetail(item.address, item.computerId, RootTab.FEED)
+                }
             }
         }
-        item { BotExpand(index.needsYou, showRequests) { showRequests = !showRequests } }
+        item { BotExpand(visibleRequestsCount, showRequests) { showRequests = !showRequests } }
         item("progress") { BotSection(stringResource(R.string.bot_working), working.size) }
         if (working.isEmpty()) item { BotEmpty(R.string.bot_no_progress) }
         items(if (showRuns) working else working.take(3), key = { "run:${it.id}" }) { room ->

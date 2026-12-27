@@ -97,6 +97,11 @@ func TestEndpoints(ep Endpoints) (Endpoints, error) {
 		if err := validateEndpointURL(raw, true); err != nil {
 			return Endpoints{}, fmt.Errorf("%s endpoint: %w", name, err)
 		}
+		if name != "auth" {
+			if err := validateEndpointNoQuery(raw); err != nil {
+				return Endpoints{}, fmt.Errorf("%s endpoint: %w", name, err)
+			}
+		}
 	}
 	return resolved, nil
 }
@@ -119,6 +124,11 @@ func (e Endpoints) validate() error {
 	for name, raw := range urls {
 		if err := validateEndpointURL(raw, e.allowLoopbackTest); err != nil {
 			return fmt.Errorf("%s endpoint: %w", name, err)
+		}
+		if name != "auth" {
+			if err := validateEndpointNoQuery(raw); err != nil {
+				return fmt.Errorf("%s endpoint: %w", name, err)
+			}
 		}
 	}
 	return nil

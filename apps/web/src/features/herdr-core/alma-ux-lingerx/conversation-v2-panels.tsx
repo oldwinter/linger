@@ -314,6 +314,7 @@ export function SubagentDrillDownDrawer({
   const startRef = useRef(0);
   const itemsRef = useRef<readonly HerdrCoreConversationItem[]>([]);
   const loadingEarlierLockRef = useRef(false);
+  const sessionRef = useRef<string | undefined>(undefined);
   const earlierAbortRef = useRef<AbortController | null>(null);
   const asideRef = useRef<HTMLElement>(null);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
@@ -386,6 +387,8 @@ export function SubagentDrillDownDrawer({
     startRef.current = 0;
     itemsRef.current = [];
 
+    sessionRef.current = undefined;
+    setLoadingEarlier(false);
     setItems([]);
     setAgent(undefined);
     setStart(0);
@@ -412,6 +415,7 @@ export function SubagentDrillDownDrawer({
       )
       .then((page) => {
         if (epochRef.current !== epoch || controller.signal.aborted) return;
+        sessionRef.current = page.session_id;
         startRef.current = page.start;
         itemsRef.current = page.items ?? [];
         setAgent(page.agent);
@@ -487,6 +491,14 @@ export function SubagentDrillDownDrawer({
         controller.signal,
       );
       if (epochRef.current !== epoch || controller.signal.aborted) return;
+      if (
+        sessionRef.current &&
+        page.session_id &&
+        sessionRef.current !== page.session_id
+      ) {
+        setHasMore(false);
+        return;
+      }
       const merged = mergeConversationItemsPrepend(
         page.items ?? [],
         itemsRef.current,
@@ -765,6 +777,8 @@ export const QueuedMessagesStrip = memo(function QueuedMessagesStrip({
 export interface ConversationContextPillProps {
   readonly settings?: HerdrCoreConversationSettings;
   readonly simple: boolean;
+  readonly hideModel?: boolean;
+  readonly hidePermission?: boolean;
 }
 
 /**
@@ -776,11 +790,13 @@ export interface ConversationContextPillProps {
 export const ConversationContextPill = memo(function ConversationContextPill({
   settings,
   simple,
+  hideModel = false,
+  hidePermission = false,
 }: ConversationContextPillProps) {
   const t = useT();
   if (!settings) return null;
 
-  const model = settings.model?.trim() || "";
+  const model = hideModel ? "" : settings.model?.trim() || "";
   const hasTokens =
     typeof settings.context_tokens === "number" &&
     Number.isFinite(settings.context_tokens) &&
@@ -791,7 +807,8 @@ export const ConversationContextPill = memo(function ConversationContextPill({
 
   const effort = !simple ? settings.effort?.trim() || "" : "";
   const gitBranch = !simple ? settings.git_branch?.trim() || "" : "";
-  const permissionMode = !simple ? settings.permission_mode?.trim() || "" : "";
+  const permissionMode =
+    !simple && !hidePermission ? settings.permission_mode?.trim() || "" : "";
 
   if (!model && !formattedTokens && !effort && !gitBranch && !permissionMode) {
     return null;

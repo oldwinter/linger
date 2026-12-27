@@ -39,7 +39,10 @@ import {
   switchModelSource,
 } from "./model-source-queries";
 import { resolveByokDisplayLabel } from "./locmodel-ux-lingerx/byok-alias-helpers";
-import { ModelStorageRelocateShortcut } from "./locmodel-ux-lingerx/model-storage-relocate-panel";
+import {
+  ModelStorageRelocateShortcut,
+  type ModelMoveDetailsScope,
+} from "./locmodel-ux-lingerx/model-storage-relocate-panel";
 
 const modes: readonly ModelSourceMode[] = ["local", "subscription", "byok"];
 
@@ -581,6 +584,7 @@ export function ModelSourceTabs({
   active,
   activeSummary,
   computerId,
+  moveDetailsScope,
   isLocalDesktop,
   magpieActive = false,
   onChange,
@@ -592,6 +596,7 @@ export function ModelSourceTabs({
   activeSummary?: string;
   /** The computer being viewed; gates the local-only relocate shortcut. */
   computerId?: string;
+  moveDetailsScope?: ModelMoveDetailsScope;
   isLocalDesktop?: boolean;
   magpieActive?: boolean;
   onChange: (mode: ModelsPageTab) => void;
@@ -646,6 +651,7 @@ export function ModelSourceTabs({
       ) : null}
       <ModelStorageRelocateShortcut
         computerId={computerId}
+        detailsScope={moveDetailsScope}
         isLocalDesktop={isLocalDesktop}
       />
     </div>

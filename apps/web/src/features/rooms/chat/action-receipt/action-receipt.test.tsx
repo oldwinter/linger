@@ -355,6 +355,112 @@ describe("Semantic Action Receipt model", () => {
     ]);
   });
 
+  it("separates unsuccessful and unconfirmed attempts from completed steps across replays", async () => {
+    const input = {
+      messages: [agentMessage("mixed", "2026-12-15T10:00:08Z")],
+      networkEvents: [netEvent({ turn: "mixed", sent: 0, received: 512 })],
+      networkObserved: true,
+      roomId: "room_1",
+      runStatuses: [completedRun("mixed")],
+    };
+    const started = activityEvent(
+      "mixed",
+      1,
+      {
+        type: "activity.started",
+        activity_id: "edit",
+        kind: "file_change",
+        title: "Report draft",
+      },
+      "mixed",
+    );
+    const records = [
+      started,
+      activityEvent("mixed", 2, {
+        type: "activity.finished",
+        activity_id: "edit",
+        outcome: "failed",
+      }),
+      started,
+      activityEvent("mixed", 3, {
+        type: "activity.started",
+        activity_id: "send",
+        kind: "message",
+        title: "Share sample",
+      }),
+      activityEvent("mixed", 4, {
+        type: "activity.finished",
+        activity_id: "send",
+        outcome: "declined",
+      }),
+      activityEvent("mixed", 5, {
+        type: "activity.started",
+        activity_id: "preview",
+        kind: "command",
+        title: "Render preview",
+      }),
+      activityEvent("mixed", 6, {
+        type: "activity.started",
+        activity_id: "retry",
+        kind: "file_change",
+        title: "Retry edit",
+      }),
+      activityEvent("mixed", 7, {
+        type: "activity.finished",
+        activity_id: "retry",
+        outcome: "succeeded",
+      }),
+      activityEvent("mixed", 8, {
+        type: "activity.started",
+        activity_id: "recovery",
+        kind: "recovery",
+        title: "Recovery",
+      }),
+      activityEvent("mixed", 9, {
+        type: "activity.started",
+        activity_id: "cancel",
+        kind: "message",
+        title: "Canceled",
+      }),
+      activityEvent("mixed", 10, {
+        type: "activity.finished",
+        activity_id: "cancel",
+        outcome: "canceled",
+      }),
+    ];
+    const [receipt] = deriveRoomActionReceipts({
+      ...input,
+      runtimePresentationEventsByRunStatusId: { mixed: records },
+    });
+    expect(receipt?.totalSteps).toBe(4);
+    expect(receipt?.outboundBytes).toBe(0);
+    expect(receipt?.inboundBytes).toBe(512);
+    expect(shouldShowActionReceipt(receipt!, "egress_only")).toBe(false);
+    upsertMessageActionReceipts([receipt!]);
+    render(<ActionReceiptBar messageId="mixed" />);
+    const toggle = screen.getByTestId("action-receipt-toggle");
+    expect(toggle).not.toHaveTextContent("Wrote/Sent");
+    expect(toggle).toHaveTextContent(
+      "1 failed · 1 declined · 1 unconfirmed · 1 succeeded",
+    );
+    fireEvent.click(toggle);
+    const details = screen.getByTestId("action-receipt-details");
+    expect(details).toHaveTextContent("Write / send attempts");
+    expect(details).toHaveTextContent("1 failed · Report draft");
+    expect(details).toHaveTextContent("1 declined · Share sample");
+    expect(details).toHaveTextContent("1 unconfirmed · Render preview");
+    expect(details).toHaveTextContent("0 B sent · 512 B received");
+    await act(async () => {
+      await setLanguage("zh-CN");
+    });
+    expect(toggle).toHaveTextContent(
+      receiptZh.receiptOutcomes.failed.replace("{count}", "1"),
+    );
+    expect(details).toHaveTextContent(
+      receiptZh.receiptOutcomes.unconfirmed.replace("{count}", "1"),
+    );
+  });
+
   it("tracks repeated exec_command tool titles across command and message buckets cleanly", () => {
     const receipts = deriveRoomActionReceipts({
       messages: [agentMessage("msg_dup", "2026-12-15T10:00:08Z")],

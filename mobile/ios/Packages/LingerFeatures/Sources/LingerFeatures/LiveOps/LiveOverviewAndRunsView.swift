@@ -142,11 +142,13 @@ public struct LiveOverviewView: View {
                                 .id(anchor)
                                 TownHairline(startInset: 62)
                             }
-                            ForEach(snapshot.blockedTerminals) { term in
-                                let anchor = "term_\(term.id)"
-                                overviewTerminalRow(term: term)
-                                    .id(anchor)
-                                TownHairline(startInset: 62)
+                            if store.layoutPolicy.showTerminals {
+                                ForEach(snapshot.blockedTerminals) { term in
+                                    let anchor = "term_\(term.id)"
+                                    overviewTerminalRow(term: term)
+                                        .id(anchor)
+                                    TownHairline(startInset: 62)
+                                }
                             }
                         }
 
@@ -627,7 +629,7 @@ public struct LiveNeedsYouView: View {
         let workspace = store.currentWorkspace
         let visible = store.viewerLiveScope
         let pending = visible.pendingDecisions
-        let terminals = visible.blockedTerminals
+        let terminals = store.layoutPolicy.showTerminals ? visible.blockedTerminals : []
         let snoozed = visible.snoozedDecisions
         let hub = store.hub
         let scope = store.core.identityScopeKey(nativeCoreActive: store.diagnostics.isNativeActive)

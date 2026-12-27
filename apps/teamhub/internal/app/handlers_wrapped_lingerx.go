@@ -150,6 +150,111 @@ func toPublicWrappedSummary(s wrappedlingerx.Summary) httpapi.WrappedSummaryResp
 		timelineCounts = []int{}
 	}
 
+	var story *httpapi.WrappedStoryData
+	if s.Story != nil {
+		daily := make([]httpapi.WrappedDailyActivity, 0, len(s.Story.DailyActivity))
+		for _, item := range s.Story.DailyActivity {
+			daily = append(daily, httpapi.WrappedDailyActivity{
+				Day:          item.Day,
+				TotalEvents:  item.TotalEvents,
+				UserMessages: item.UserMessages,
+				AgentEvents:  item.AgentEvents,
+			})
+		}
+
+		families := make([]httpapi.WrappedFamilyShareBucket, 0, len(s.Story.FamilyTimeline))
+		for _, item := range s.Story.FamilyTimeline {
+			families = append(families, httpapi.WrappedFamilyShareBucket{
+				Start:     item.Start,
+				TotalRuns: item.TotalRuns,
+				Local:     item.Local,
+				Claude:    item.Claude,
+				Openai:    item.OpenAI,
+				Gemini:    item.Gemini,
+				Other:     item.Other,
+			})
+		}
+
+		modelDays := make([]httpapi.WrappedMainModelDay, 0, len(s.Story.MainModelDays))
+		for _, item := range s.Story.MainModelDays {
+			modelDays = append(modelDays, httpapi.WrappedMainModelDay{
+				Day:    item.Day,
+				Model:  item.Model,
+				Family: httpapi.WrappedModelFamily(item.Family),
+			})
+		}
+
+		modelRanks := make([]httpapi.WrappedMainModelRank, 0, len(s.Story.MainModelRanking))
+		for _, item := range s.Story.MainModelRanking {
+			modelRanks = append(modelRanks, httpapi.WrappedMainModelRank{
+				Model:   item.Model,
+				Family:  httpapi.WrappedModelFamily(item.Family),
+				IsLocal: item.IsLocal,
+				Days:    item.Days,
+				Runs:    item.Runs,
+				Tokens:  item.Tokens,
+			})
+		}
+
+		devices := make([]httpapi.WrappedDevice, 0, len(s.Story.Devices))
+		for _, item := range s.Story.Devices {
+			devices = append(devices, httpapi.WrappedDevice{
+				Id:     item.ID,
+				Label:  item.Label,
+				Kind:   httpapi.WrappedDeviceKind(item.Kind),
+				Status: item.Status,
+			})
+		}
+
+		flows := make([]httpapi.WrappedAgentFlow, 0, len(s.Story.AgentFlows))
+		for _, item := range s.Story.AgentFlows {
+			flows = append(flows, httpapi.WrappedAgentFlow{
+				FromName: item.FromName,
+				ToName:   item.ToName,
+				Count:    item.Count,
+			})
+		}
+
+		roomDaily := make([]httpapi.WrappedHighlightRoomDay, 0, len(s.Story.HighlightRoomDaily))
+		for _, item := range s.Story.HighlightRoomDaily {
+			roomDaily = append(roomDaily, httpapi.WrappedHighlightRoomDay{
+				Day:   item.Day,
+				Count: item.Count,
+			})
+		}
+
+		var peakWorkday *httpapi.WrappedPeakWorkday
+		if s.Story.PeakWorkday != nil {
+			segs := make([]httpapi.WrappedPeakWorkdaySegment, 0, len(s.Story.PeakWorkday.Segments))
+			for _, seg := range s.Story.PeakWorkday.Segments {
+				segs = append(segs, httpapi.WrappedPeakWorkdaySegment{
+					Label: seg.Label,
+					Hours: seg.Hours,
+					Count: seg.Count,
+				})
+			}
+			peakWorkday = &httpapi.WrappedPeakWorkday{
+				Day:         s.Story.PeakWorkday.Day,
+				AgentHours:  s.Story.PeakWorkday.AgentHours,
+				TotalEvents: s.Story.PeakWorkday.TotalEvents,
+				Segments:    segs,
+			}
+		}
+
+		story = &httpapi.WrappedStoryData{
+			DailyActivity:      daily,
+			FamilyTimeline:     families,
+			MainModelDays:      modelDays,
+			MainModelRanking:   modelRanks,
+			Devices:            devices,
+			AgentFlows:         flows,
+			HighlightRoomDaily: roomDaily,
+			PeakWorkday:        peakWorkday,
+			TotalTokens:        s.Story.TotalTokens,
+			EstimatedCostUsd:   s.Story.EstimatedCostUsd,
+		}
+	}
+
 	return httpapi.WrappedSummaryResponse{
 		Meta: httpapi.WrappedMeta{
 			Period:            httpapi.WrappedPeriod(s.Meta.Period),
@@ -231,5 +336,6 @@ func toPublicWrappedSummary(s wrappedlingerx.Summary) httpapi.WrappedSummaryResp
 			Seed:               s.Fingerprint.Seed,
 			RecommendedPalette: httpapi.WrappedPaletteId(s.Fingerprint.RecommendedPalette),
 		},
+		Story: story,
 	}
 }

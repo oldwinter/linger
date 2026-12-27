@@ -320,7 +320,7 @@ public enum SettingsPreferenceItem: String, CaseIterable, Identifiable, Hashable
     public var searchKeys: [String] {
         switch self {
         case .mode:
-            return ["mode_title", "mode_simple", "mode_expert"]
+            return ["mode_title", "mode_simple", "mode_expert", "mode_everyday_short", "mode_engineering_short"]
         case .appearance:
             return ["connect_theme_label", "connect_theme_light", "connect_theme_dark", "graphite_preference_system"]
         case .language:

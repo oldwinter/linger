@@ -14,6 +14,8 @@ const (
 	CapabilityEmbedding          = "embedding"
 	CapabilityAudioTranscription = "audio_transcription"
 	CapabilityAudioSpeech        = "audio_speech"
+	CapabilityImageGeneration    = "image_generation"
+	CapabilityOCR                = "ocr"
 )
 
 // Canonical model kinds grouped by serving protocol.
@@ -22,6 +24,8 @@ const (
 	ModelKindEmbedding          = "embedding"
 	ModelKindAudioTranscription = "audio_transcription"
 	ModelKindAudioSpeech        = "audio_speech"
+	ModelKindImageGeneration    = "image_generation"
+	ModelKindOCR                = "ocr"
 )
 
 // ModelInfo describes one locally installed model surfaced by the Daemon's
@@ -61,6 +65,10 @@ func (m ModelInfo) EffectiveKind() string {
 		return ModelKindAudioTranscription
 	case ModelKindAudioSpeech:
 		return ModelKindAudioSpeech
+	case ModelKindImageGeneration:
+		return ModelKindImageGeneration
+	case ModelKindOCR:
+		return ModelKindOCR
 	default:
 		if slices.Contains(m.Capabilities, CapabilityEmbedding) && !slices.Contains(m.Capabilities, CapabilityChat) {
 			return ModelKindEmbedding
@@ -70,6 +78,12 @@ func (m ModelInfo) EffectiveKind() string {
 		}
 		if slices.Contains(m.Capabilities, CapabilityAudioSpeech) && !slices.Contains(m.Capabilities, CapabilityChat) {
 			return ModelKindAudioSpeech
+		}
+		if slices.Contains(m.Capabilities, CapabilityImageGeneration) && !slices.Contains(m.Capabilities, CapabilityChat) {
+			return ModelKindImageGeneration
+		}
+		if slices.Contains(m.Capabilities, CapabilityOCR) && !slices.Contains(m.Capabilities, CapabilityChat) {
+			return ModelKindOCR
 		}
 		return ModelKindLLM
 	}
@@ -106,6 +120,10 @@ func (m ModelInfo) EffectiveCapabilities() []string {
 		add(CapabilityAudioTranscription)
 	case ModelKindAudioSpeech:
 		add(CapabilityAudioSpeech)
+	case ModelKindImageGeneration:
+		add(CapabilityImageGeneration)
+	case ModelKindOCR:
+		add(CapabilityOCR)
 	default:
 		add(CapabilityChat)
 		if m.Vision {
@@ -166,6 +184,14 @@ type SpeechTranscribeInput struct {
 	Filename string
 }
 
+// SpeechTranscribeSegment represents one timestamped speech segment returned
+// by local ASR engines (used by response_format=verbose_json).
+type SpeechTranscribeSegment struct {
+	Start float64 `json:"start"`
+	End   float64 `json:"end"`
+	Text  string  `json:"text"`
+}
+
 // SpeechTranscribeOutput holds the structured transcript returned by the local
 // speech sidecar.
 type SpeechTranscribeOutput struct {
@@ -173,6 +199,7 @@ type SpeechTranscribeOutput struct {
 	Language string
 	Duration *float64
 	Model    string
+	Segments []SpeechTranscribeSegment
 }
 
 // SpeechProvider is a narrow interface bridging local ASR models (SpeechLibrary)
@@ -220,6 +247,134 @@ type TTSProvider interface {
 	SynthesizeStream(ctx context.Context, req TTSSynthesizeInput, onChunk func(meta TTSStreamChunkMeta, pcm []byte) error) (uint64, error)
 	LoadModel(ctx context.Context, modelID string) error
 	UnloadModel(ctx context.Context, modelID string) error
+}
+
+// ImageGenerateInput holds validated local image generation parameters passed
+// to the Daemon's local image engine (mflux / LocalMediaService).
+type ImageGenerateInput struct {
+	ModelID        string
+	Prompt         string
+	Width          int
+	Height         int
+	N              int
+	ResponseFormat string // "b64_json"
+}
+
+// ImageGenerateItem holds one generated base64 image payload.
+type ImageGenerateItem struct {
+	B64JSON string
+}
+
+// ImageGenerateOutput holds generated images returned by the local image engine.
+type ImageGenerateOutput struct {
+	Created int64
+	Model   string
+	Data    []ImageGenerateItem
+}
+
+// ImageProvider is a narrow interface bridging local image generation engines
+// (LocalMediaService / MFluxAdapter) into Unified Gateway's
+// /v1/images/generations endpoint and model catalog.
+type ImageProvider interface {
+	ListImageModels(ctx context.Context) []ModelInfo
+	GenerateImages(ctx context.Context, req ImageGenerateInput) (ImageGenerateOutput, error)
+}
+
+// CatalogModelDownload reports live download progress for a catalog model.
+type CatalogModelDownload struct {
+	Step           string  `json:"step"`
+	DoneBytes      uint64  `json:"done_bytes"`
+	TotalBytes     uint64  `json:"total_bytes"`
+	BytesPerSecond *uint64 `json:"bytes_per_second,omitempty"`
+	Percent        int     `json:"percent"`
+}
+
+// CatalogModelError reports the last structured action failure for a catalog model.
+type CatalogModelError struct {
+	Code   string `json:"code"`
+	Detail string `json:"detail,omitempty"`
+}
+
+// CatalogModelEntry describes one model from the local library catalog
+// (installed, downloading, or available to download) for zero-DB standalone
+// Gateway Console management.
+type CatalogModelEntry struct {
+	ID            string                `json:"id"`
+	Name          string                `json:"name"`
+	Description   string                `json:"description,omitempty"`
+	Kind          string                `json:"kind,omitempty"`
+	Capabilities  []string              `json:"capabilities,omitempty"`
+	State         string                `json:"state"` // absent, downloading, idle, loading, loaded, failed
+	Installed     bool                  `json:"installed"`
+	Engine        string                `json:"engine,omitempty"`
+	Quant         string                `json:"quant,omitempty"`
+	QuantFidelity string                `json:"quant_fidelity,omitempty"`
+	ContextTokens uint64                `json:"context_tokens,omitempty"`
+	DownloadBytes uint64                `json:"download_bytes,omitempty"`
+	MemoryBytes   uint64                `json:"memory_bytes,omitempty"`
+	VRAMBytes     uint64                `json:"vram_bytes,omitempty"`
+	Fit           string                `json:"fit,omitempty"`
+	Downloadable  bool                  `json:"downloadable"`
+	Recommended   bool                  `json:"recommended,omitempty"`
+	BestForHost   bool                  `json:"best_for_host,omitempty"`
+	Vision        bool                  `json:"vision,omitempty"`
+	Reasoning     bool                  `json:"reasoning,omitempty"`
+	Exposed       bool                  `json:"exposed"`
+	Download      *CatalogModelDownload `json:"download,omitempty"`
+	Error         *CatalogModelError    `json:"error,omitempty"`
+}
+
+// CatalogSnapshot summarizes the full local model catalog available to the
+// standalone Gateway Console over control.sock with zero TeamHub dependency.
+type CatalogSnapshot struct {
+	Available         bool                `json:"available"`
+	AirgapBlocked     bool                `json:"airgap_blocked"`
+	UnavailableReason string              `json:"unavailable_reason,omitempty"`
+	Models            []CatalogModelEntry `json:"models"`
+}
+
+// ModelLibraryManager is an optional interface implemented by Daemon catalog
+// adapters that support browsing downloadable models, downloading (with Airgap
+// and networkactivity enforcement), cancelling downloads, and removing models
+// directly over control.sock without TeamHub.
+type ModelLibraryManager interface {
+	CatalogSnapshot(ctx context.Context, refresh bool) CatalogSnapshot
+	DownloadModel(ctx context.Context, modelID string) error
+	CancelModelDownload(ctx context.Context, modelID string) error
+	RemoveModel(ctx context.Context, modelID string) error
+}
+
+// OCRRecognizeInput holds validated image bytes and model routing parameters
+// passed to the Daemon's local ONNX PP-OCRv6 adapter.
+type OCRRecognizeInput struct {
+	ModelID  string
+	Image    []byte
+	MimeType string
+	Filename string
+}
+
+// OCRLine represents one recognized text line with confidence and polygon box.
+type OCRLine struct {
+	Text       string  `json:"text"`
+	Confidence float64 `json:"confidence"`
+	Box        [][]int `json:"box"`
+}
+
+// OCRRecognizeOutput holds the structured text and line detections returned by
+// the local OCR worker.
+type OCRRecognizeOutput struct {
+	Text      string    `json:"text"`
+	Lines     []OCRLine `json:"lines"`
+	LatencyMs int64     `json:"latency_ms"`
+	Provider  string    `json:"provider"`
+	Model     string    `json:"model"`
+}
+
+// OCRProvider is a narrow interface bridging local OCR models (ONNX PP-OCRv6)
+// into Unified Gateway's /v1/ocr endpoint and model catalog.
+type OCRProvider interface {
+	ListOCRModels(ctx context.Context) ([]ModelInfo, error)
+	Recognize(ctx context.Context, req OCRRecognizeInput) (OCRRecognizeOutput, error)
 }
 
 func isValidCatalogModel(m ModelInfo) bool {

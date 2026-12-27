@@ -4,6 +4,7 @@ import {
   EyeIcon,
   MoreHorizontalIcon,
   Shield01Icon,
+  ShieldCheckIcon,
   Tick02Icon,
   ViewOffSlashIcon,
 } from "@hugeicons/core-free-icons";
@@ -13,13 +14,20 @@ import { Link, useInRouterContext } from "react-router";
 import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
 import { Icon } from "@/components/ui/icon";
 import { showToast } from "@/components/ui/toast-store";
+import {
+  formatSandboxBackendName,
+  type SandboxPassportDegradedReason,
+  type SandboxPassportSummary,
+} from "@/features/helpers/guardrails-lingerx/sandbox-passport-model";
 import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import {
   actionReceiptMessages as m,
+  receiptOutcomeMessages as outcomes,
   receiptNetworkMessages as network,
+  receiptSandboxMessages as sandboxCopy,
 } from "./action-receipt.messages";
 import {
   collapseReceiptSamples,
@@ -42,6 +50,7 @@ import {
   type ActionReceiptWriteItem,
   type MessageActionReceipt,
 } from "./action-receipt-store";
+import { useReceiptSandboxPassport } from "./use-receipt-sandbox-passport";
 
 const RECOVERY_TOAST_DURATION_MS = 6_000;
 
@@ -93,6 +102,22 @@ function buildActionReceiptVisibilityMenuItems(
         <Icon className="text-app-ink" icon={Tick02Icon} size={13} />
       ) : undefined,
   }));
+}
+
+function formatOutcomes(receipt: MessageActionReceipt, t: Translate) {
+  if (!receipt.incompleteSteps?.length) return [];
+  let succeeded = receipt.totalSteps;
+  const rows = receipt.incompleteSteps.map(({ status, count, samples }) => {
+    succeeded -= count;
+    return { label: t(outcomes[status], { count }), samples };
+  });
+  if (succeeded > 0) {
+    rows.push({
+      label: t(outcomes.succeeded, { count: succeeded }),
+      samples: [],
+    });
+  }
+  return rows;
 }
 
 function formatReadItem(item: ActionReceiptReadItem, t: Translate): string {
@@ -150,13 +175,50 @@ function formatUntouchedItem(
   }
 }
 
+function formatShortDegradedReason(
+  reason: Exclude<SandboxPassportDegradedReason, "enforcement_unverified">,
+  t: Translate,
+): string {
+  switch (reason) {
+    case "helper_missing":
+      return t(sandboxCopy.reasonHelperMissing);
+    case "nested_sandbox":
+      return t(sandboxCopy.reasonNestedSandbox);
+    case "sandbox_unavailable":
+      return t(sandboxCopy.reasonUnavailable);
+    case "unsupported_kernel":
+      return t(sandboxCopy.reasonUnsupportedKernel);
+    case "unsupported_os":
+      return t(sandboxCopy.reasonUnsupportedOs);
+  }
+}
+
+function formatSandboxSealLine(
+  passport: SandboxPassportSummary,
+  t: Translate,
+): string {
+  if (passport.degradedReason === "enforcement_unverified")
+    return t(sandboxCopy.unverified);
+  if (!passport.enforced) {
+    return passport.degradedReason
+      ? t(sandboxCopy.degradedWithReason, {
+          reason: formatShortDegradedReason(passport.degradedReason, t),
+        })
+      : t(sandboxCopy.degraded);
+  }
+  const backend = formatSandboxBackendName(passport.backend, t);
+  return t(sandboxCopy.available, { backend });
+}
+
 interface ActionReceiptDetailsCardProps {
+  readonly tenantId?: string;
   readonly detailsId: string;
   readonly uncertain: boolean;
   readonly inRouter: boolean;
   readonly isLocal: boolean;
   readonly receiveOnly: boolean;
   readonly networkPath: string | undefined;
+  readonly outcomeRows: ReturnType<typeof formatOutcomes>;
   readonly readParts: readonly string[];
   readonly readSamples: readonly string[];
   readonly receipt: MessageActionReceipt;
@@ -171,12 +233,14 @@ interface ActionReceiptDetailsCardProps {
 }
 
 function ActionReceiptDetailsCard({
+  tenantId,
   detailsId,
   uncertain,
   inRouter,
   isLocal,
   receiveOnly,
   networkPath,
+  outcomeRows,
   readParts,
   readSamples,
   receipt,
@@ -188,6 +252,7 @@ function ActionReceiptDetailsCard({
   wroteSamples,
 }: ActionReceiptDetailsCardProps) {
   const t = useT();
+  const passport = useReceiptSandboxPassport(tenantId, receipt.runtimeActor);
   const hasHosts = receipt.outboundTargets.length > 0;
   const useHostsLabel =
     receipt.sentTargets.length < receipt.outboundTargets.length;
@@ -198,7 +263,25 @@ function ActionReceiptDetailsCard({
       id={detailsId}
     >
       <dl className="grid grid-cols-1 gap-x-4 gap-y-2 sm:grid-cols-[7.5rem_minmax(0,1fr)]">
-        <dt className="font-medium text-app-muted">{t(m.labelRead)}</dt>
+        {outcomeRows.length > 0 ? (
+          <>
+            <dt className="font-medium text-app-muted">
+              {t(outcomes.results)}
+            </dt>
+            <dd className="min-w-0 text-app-ink [overflow-wrap:anywhere]">
+              {outcomeRows.map(({ label, samples }) => (
+                <div key={label}>{[label, ...samples].join(" · ")}</div>
+              ))}
+            </dd>
+          </>
+        ) : null}
+        <dt className="font-medium text-app-muted">
+          {t(
+            outcomeRows.length && readParts.length
+              ? outcomes.readAttempts
+              : m.labelRead,
+          )}
+        </dt>
         <dd className="min-w-0 text-app-ink [overflow-wrap:anywhere]">
           <div>
             {readParts.length > 0 ? readParts.join(sep) : t(m.readSourceNone)}
@@ -210,7 +293,13 @@ function ActionReceiptDetailsCard({
           ) : null}
         </dd>
 
-        <dt className="font-medium text-app-muted">{t(m.labelWrote)}</dt>
+        <dt className="font-medium text-app-muted">
+          {t(
+            outcomeRows.length && wroteParts.length
+              ? outcomes.writeAttempts
+              : m.labelWrote,
+          )}
+        </dt>
         <dd className="min-w-0 text-app-ink [overflow-wrap:anywhere]">
           <div>
             {wroteParts.length > 0
@@ -228,7 +317,7 @@ function ActionReceiptDetailsCard({
         <dd className="min-w-0 text-app-ink [overflow-wrap:anywhere]">
           {untouchedParts.length > 0
             ? untouchedParts.join(sep)
-            : t(m.untouchedNone)}
+            : t(outcomeRows.length ? outcomes.noExclusions : m.untouchedNone)}
         </dd>
 
         <dt className="font-medium text-app-muted">
@@ -302,6 +391,32 @@ function ActionReceiptDetailsCard({
           ) : null}
         </dd>
       </dl>
+
+      {passport ? (
+        <div
+          className="mt-2.5 flex items-center gap-1.5 border-t border-app-border/60 pt-2 text-[11px]"
+          data-passport-backend={passport.backend}
+          data-passport-enforced={String(passport.enforced)}
+          data-testid="action-receipt-sandbox-seal"
+        >
+          <Icon
+            className={cn(
+              "shrink-0",
+              passport.enforced ? "text-app-success" : "text-app-muted",
+            )}
+            icon={passport.enforced ? ShieldCheckIcon : Shield01Icon}
+            size={12}
+          />
+          <span
+            className={cn(
+              "min-w-0 [overflow-wrap:anywhere]",
+              passport.enforced ? "font-medium text-app-ink" : "text-app-muted",
+            )}
+          >
+            {formatSandboxSealLine(passport, t)}
+          </span>
+        </div>
+      ) : null}
 
       <div className="mt-2.5 flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 border-t border-app-border/60 pt-2 text-[11px] text-app-muted">
         <span className="tabular-nums">
@@ -391,9 +506,13 @@ export function ActionReceiptBarView({
   const detailsId = useId();
   const sep = t(m.listSeparator);
 
+  const outcomeRows = formatOutcomes(receipt, t);
   const readParts = receipt.readItems.map((item) => formatReadItem(item, t));
+  const confirmedApps = receipt.externalAppActions.map((item) =>
+    formatExternalApp(item, t),
+  );
   const wroteParts = [
-    ...receipt.externalAppActions.map((item) => formatExternalApp(item, t)),
+    ...confirmedApps,
     ...receipt.writeItems.map((item) => formatWriteItem(item, t)),
   ];
   const untouchedParts = receipt.untouched.map((kind) =>
@@ -445,8 +564,15 @@ export function ActionReceiptBarView({
   const compactClauses = [readSummary, wroteSummary].filter(
     (clause): clause is string => Boolean(clause),
   );
-  const narrativeClauses =
-    compactClauses.length > 0
+  const narrativeClauses = outcomeRows.length
+    ? [
+        ...confirmedApps.slice(0, 2),
+        ...outcomeRows.map((row) => row.label),
+        ...(outcomeRows.length === 1 && !confirmedApps.length
+          ? [...readParts, ...wroteParts].slice(0, 2)
+          : []),
+      ]
+    : compactClauses.length > 0
       ? compactClauses
       : untouchedSummary
         ? [untouchedSummary]
@@ -578,12 +704,14 @@ export function ActionReceiptBarView({
 
       {expanded ? (
         <ActionReceiptDetailsCard
+          tenantId={tenantId}
           uncertain={uncertain}
           detailsId={detailsId}
           inRouter={inRouter}
           isLocal={isLocal}
           receiveOnly={receiveOnly}
           networkPath={networkPath}
+          outcomeRows={outcomeRows}
           readParts={readParts}
           readSamples={readSamples}
           receipt={receipt}

@@ -948,6 +948,13 @@ export function mapFeishuSendError(
         runtimeStatus: "auth_expired",
         errorCode: "FEISHU_UNAUTHORIZED",
       };
+    if (error.httpStatus === 408)
+      return {
+        ok: false,
+        retryable: true,
+        confirmedNotSent: error.confirmedNotSent,
+        errorCode: "FEISHU_NETWORK_ERROR",
+      };
     if (error.httpStatus >= 400 && error.httpStatus < 500)
       return {
         ok: false,

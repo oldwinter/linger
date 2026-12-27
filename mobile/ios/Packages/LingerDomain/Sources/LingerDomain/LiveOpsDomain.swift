@@ -159,12 +159,15 @@ public enum LiveOverviewEngine {
         scope: LiveScopeDTO,
         filters: LiveOpsFilterState,
         now: Date = Date(),
-        calendar: Calendar = .current
+        calendar: Calendar = .current,
+        includeTerminals: Bool = true
     ) -> LiveOverviewSnapshot {
         let dedupPending = deduplicate(scope.pendingDecisions.filter { $0.card.isPending && !$0.snoozed }) {
             "\($0.roomId):\($0.card.decisionId)"
         }
-        let dedupTerminals = deduplicate(scope.blockedTerminals.filter { !$0.snoozed }) { $0.id }
+        let dedupTerminals = includeTerminals
+            ? deduplicate(scope.blockedTerminals.filter { !$0.snoozed }) { $0.id }
+            : []
         let dedupRuns = deduplicate(LiveRunsOrdering.sorted(scope.activeRuns)) { "\($0.roomId):\($0.runId)" }
         let dedupTasks = deduplicate(scope.runningTasks) { "\($0.originRoomId):\($0.taskId)" }
 
@@ -234,7 +237,8 @@ public enum LiveOverviewEngine {
 
     public static func availableRooms(
         scope: LiveScopeDTO,
-        roomNames: [String: String]
+        roomNames: [String: String],
+        includeTerminals: Bool = true
     ) -> [LiveFilterFacetOption] {
         var seen = Set<String>()
         var options: [LiveFilterFacetOption] = []
@@ -248,7 +252,9 @@ public enum LiveOverviewEngine {
         for d in scope.pendingDecisions { add(d.roomId, fallbackName: d.roomName) }
         for r in scope.activeRuns { add(r.roomId) }
         for t in scope.runningTasks { add(t.originRoomId.isEmpty ? t.assigneeRoomId : t.originRoomId) }
-        for term in scope.blockedTerminals { add(term.roomId, fallbackName: term.roomName) }
+        if includeTerminals {
+            for term in scope.blockedTerminals { add(term.roomId, fallbackName: term.roomName) }
+        }
         return options.sorted { $0.label.localizedCaseInsensitiveCompare($1.label) == .orderedAscending }
     }
 
@@ -469,13 +475,20 @@ public enum LiveRunsOrdering {
         return activeRunCount + taskCount
     }
 
-    public static func needsYouCount(_ scope: LiveScopeDTO, blockedTerminalCount: Int = 0) -> Int {
+    public static func needsYouCount(
+        _ scope: LiveScopeDTO,
+        blockedTerminalCount: Int = 0,
+        includeTerminals: Bool = true
+    ) -> Int {
         var seenDecisions = Set<String>()
         var decisionCount = 0
         for dec in scope.pendingDecisions where dec.card.isPending && !dec.snoozed {
             if seenDecisions.insert("\(dec.roomId):\(dec.card.decisionId)").inserted {
                 decisionCount += 1
             }
+        }
+        guard includeTerminals else {
+            return decisionCount
         }
         var seenTerminals = Set<String>()
         var terminalCount = 0

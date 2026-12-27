@@ -1072,17 +1072,32 @@ export async function sendSlackOutboundMedia(options: {
         cooldownSec = Math.max(1, Math.ceil(remainingMs / 1000));
         cooldownUntil = new Date(untilMs).toISOString();
       }
+      const httpStatus = slackError?.httpStatus ?? 0;
+      const confirmedNotSent = intentCasConflict
+        ? false
+        : (slackError?.confirmedNotSent ?? false);
+      const permanentRejection =
+        !intentCasConflict &&
+        !ambiguous &&
+        confirmedNotSent &&
+        httpStatus >= 400 &&
+        httpStatus < 500 &&
+        httpStatus !== 401 &&
+        httpStatus !== 403 &&
+        httpStatus !== 408 &&
+        httpStatus !== 409 &&
+        httpStatus !== 429;
       return {
         ok: false,
         retryable:
           !intentCasConflict &&
           !ambiguous &&
-          (slackError?.httpStatus === 429 ||
-            (slackError?.httpStatus ?? 0) >= 500 ||
-            slackError?.httpStatus === 0),
-        confirmedNotSent: intentCasConflict
-          ? false
-          : (slackError?.confirmedNotSent ?? false),
+          (httpStatus === 408 ||
+            httpStatus === 429 ||
+            httpStatus >= 500 ||
+            httpStatus === 0),
+        ...(permanentRejection ? { permanentRejection: true } : {}),
+        confirmedNotSent,
         ambiguousDelivery: ambiguous,
         intentCasConflict: slackError?.intentCasConflict,
         ...(rateLimited ? { runtimeStatus: "cooldown" as const } : {}),

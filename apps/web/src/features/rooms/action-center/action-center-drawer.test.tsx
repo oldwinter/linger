@@ -213,6 +213,37 @@ function makeSeededInbox(
 }
 
 describe("ActionCenterDrawer", () => {
+  it("keeps keyboard focus in portaled filters until Escape restores the trigger", () => {
+    const onClose = vi.fn();
+    render(
+      <MemoryRouter>
+        <ActionCenterDrawer
+          failedRoomIds={[]}
+          onClose={onClose}
+          rooms={[]}
+          runningRoomIds={[]}
+          tenantId="tenant-northstar"
+        />
+      </MemoryRouter>,
+    );
+    const trigger = screen.getByTestId("live-center-filter-button");
+    trigger.focus();
+    fireEvent.click(trigger);
+    const popup = screen.getByTestId("live-center-filter-popover");
+    const buttons = popup.querySelectorAll("button");
+    const first = buttons[0]!;
+    const last = buttons[buttons.length - 1]!;
+    expect(first).toHaveFocus();
+    fireEvent.keyDown(first, { key: "Tab", shiftKey: true });
+    expect(last).toHaveFocus();
+    fireEvent.keyDown(last, { key: "Tab" });
+    expect(first).toHaveFocus();
+    fireEvent.keyDown(first, { key: "Escape" });
+    expect(popup).not.toBeInTheDocument();
+    expect(trigger).toHaveFocus();
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
   it("renders calm empty state when there are no active runs or alerts", () => {
     const onClose = vi.fn();
     render(
@@ -2000,12 +2031,13 @@ describe("ActionCenterDrawer", () => {
     const tabs = within(
       screen.getByRole("tablist", { name: "Inbox sections" }),
     ).getAllByRole("tab");
-    expect(tabs).toHaveLength(4);
+    expect(tabs).toHaveLength(5);
     expect(tabs[0]).toHaveAttribute("aria-selected", "true");
     expect(tabs[0]).toHaveAttribute("tabindex", "0");
     expect(tabs[1]).toHaveAttribute("tabindex", "-1");
     expect(tabs[2]).toHaveAttribute("tabindex", "-1");
     expect(tabs[3]).toHaveAttribute("tabindex", "-1");
+    expect(tabs[4]).toHaveAttribute("tabindex", "-1");
 
     tabs[0]!.focus();
     fireEvent.keyDown(tabs[0]!, { key: "ArrowRight" });
@@ -2015,18 +2047,18 @@ describe("ActionCenterDrawer", () => {
     expect(tabs[0]).toHaveAttribute("tabindex", "-1");
 
     fireEvent.keyDown(tabs[1]!, { key: "End" });
-    expect(tabs[3]).toHaveFocus();
-    expect(tabs[3]).toHaveAttribute("aria-selected", "true");
+    expect(tabs[4]).toHaveFocus();
+    expect(tabs[4]).toHaveAttribute("aria-selected", "true");
 
-    fireEvent.keyDown(tabs[3]!, { key: "ArrowRight" });
+    fireEvent.keyDown(tabs[4]!, { key: "ArrowRight" });
     expect(tabs[0]).toHaveFocus();
     expect(tabs[0]).toHaveAttribute("aria-selected", "true");
 
     fireEvent.keyDown(tabs[0]!, { key: "ArrowLeft" });
-    expect(tabs[3]).toHaveFocus();
-    expect(tabs[3]).toHaveAttribute("aria-selected", "true");
+    expect(tabs[4]).toHaveFocus();
+    expect(tabs[4]).toHaveAttribute("aria-selected", "true");
 
-    fireEvent.keyDown(tabs[3]!, { key: "Home" });
+    fireEvent.keyDown(tabs[4]!, { key: "Home" });
     expect(tabs[0]).toHaveFocus();
     expect(tabs[0]).toHaveAttribute("aria-selected", "true");
   });

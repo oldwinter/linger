@@ -53,8 +53,19 @@ interface PopoverCoords {
   readonly top: number;
 }
 
+// The shell swaps between compact and full triggers at the mobile breakpoint.
+function visibleTrigger(trigger: HTMLButtonElement | null) {
+  if (!trigger || trigger.offsetWidth) return trigger;
+  const buttons = trigger
+    .closest(".app-shell")
+    ?.querySelectorAll<HTMLButtonElement>("button[data-resource-pressure]");
+  return (
+    Array.from(buttons ?? []).find((button) => button.offsetWidth) ?? trigger
+  );
+}
+
 function computeCapsulePopoverCoords(
-  anchor: HTMLElement | null,
+  anchor: HTMLButtonElement | null,
   measuredWidth?: number,
 ): PopoverCoords {
   if (typeof window === "undefined") {
@@ -65,7 +76,7 @@ function computeCapsulePopoverCoords(
     measuredWidth && measuredWidth > 0 ? measuredWidth : POPOVER_MAX_WIDTH,
     viewportWidth - VIEWPORT_MARGIN * 2,
   );
-  const rect = anchor?.getBoundingClientRect();
+  const rect = visibleTrigger(anchor)?.getBoundingClientRect();
   const hasBox = Boolean(rect && (rect.width > 0 || rect.height > 0));
   const rawLeft = hasBox
     ? rect!.right - width
@@ -156,7 +167,7 @@ function ResourceCapsulePopover({
   popoverRef,
   tenantId,
 }: {
-  readonly anchorRef: RefObject<HTMLElement | null>;
+  readonly anchorRef: RefObject<HTMLButtonElement | null>;
   readonly client: WebDesktopResourcesApi;
   readonly health: ResourceHealth;
   readonly onClose: () => void;
@@ -206,8 +217,16 @@ function ResourceCapsulePopover({
       setCoords((prev) =>
         prev.left === next.left && prev.top === next.top ? prev : next,
       );
+      popoverRef.current
+        ?.querySelector(":focus")
+        ?.scrollIntoView({ block: "nearest" });
     };
     update();
+    // The dialog is portaled outside the trigger's tab order. Start on the
+    // scrollable surface so keyboard users can read it before the actions.
+    if (document.activeElement === anchorRef.current) {
+      popoverRef.current?.focus({ preventScroll: true });
+    }
     window.addEventListener("resize", update);
     return () => window.removeEventListener("resize", update);
   }, [anchorRef, popoverRef]);
@@ -245,13 +264,18 @@ function ResourceCapsulePopover({
   const content = (
     <div
       aria-labelledby={titleId}
-      className="fixed z-50 w-[332px] max-w-[calc(100vw-24px)] rounded-xl border border-border/90 bg-app-surface p-3.5 text-foreground shadow-xl"
+      className="workspace-scrollbar fixed z-50 w-[332px] max-w-[calc(100vw-24px)] scroll-py-2 overflow-y-auto overscroll-contain rounded-xl border border-border/90 bg-app-surface p-3.5 text-foreground shadow-xl"
       data-desktop-no-drag=""
       data-testid="resource-health-popover"
       id={popoverId}
       ref={popoverRef}
       role="dialog"
-      style={{ left: `${coords.left}px`, top: `${coords.top}px` }}
+      style={{
+        left: `${coords.left}px`,
+        top: `${coords.top}px`,
+        maxHeight: `calc(100dvh - ${coords.top + VIEWPORT_MARGIN}px)`,
+      }}
+      tabIndex={-1}
     >
       <div className="flex items-center justify-between gap-2 pb-1.5">
         <div className="flex min-w-0 items-center gap-1.5">
@@ -497,7 +521,7 @@ export function ResourceHealthCapsule({
       event.stopPropagation();
       setOpen(false);
       queueMicrotask(() => {
-        const opener = triggerRef.current;
+        const opener = visibleTrigger(triggerRef.current);
         if (opener?.isConnected && !opener.disabled) {
           opener.focus();
         }

@@ -125,9 +125,11 @@ run_batched_checks() {
   local -a command=("$@")
   local -a sizes=()
   if [[ "$batch_size" == auto ]]; then
-    # Git lists files in path order. Keep large workspace runs together to
-    # avoid rebuilding the same TypeScript program in each ESLint process.
-    # Mixed batches need a smaller cap because they load multiple programs.
+    # Git lists files in path order. Keep every apps/* and packages/* workspace
+    # in its own ESLint process so one process never loads multiple TypeScript
+    # projects into the same Node heap while still reusing the project within
+    # each workspace. Non-workspace files (outside typedFiles) share mixed
+    # batches.
     local -a grouped=() mixed=()
     local start=0 end prefix count parts size
     while ((start < ${#files[@]})); do
@@ -137,9 +139,7 @@ run_batched_checks() {
         while ((end < ${#files[@]})) && [[ "${files[end]}" == "$prefix"* ]]; do
           ((end += 1))
         done
-      fi
-      count=$((end - start))
-      if ((count >= 64)); then
+        count=$((end - start))
         grouped+=("${files[@]:start:count}")
         parts=$(((count + 159) / 160))
         while ((parts > 0)); do
@@ -149,7 +149,7 @@ run_batched_checks() {
           parts=$((parts - 1))
         done
       else
-        mixed+=("${files[@]:start:count}")
+        mixed+=("${files[start]}")
       fi
       start=$end
     done

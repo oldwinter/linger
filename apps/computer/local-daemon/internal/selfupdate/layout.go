@@ -203,8 +203,8 @@ func writePrivateFile(destination string, content []byte) error {
 }
 
 func isExecutableFile(path string) bool {
-	info, err := os.Stat(path)
-	return err == nil && info.Mode().IsRegular() && info.Mode().Perm()&0o111 != 0
+	info, err := os.Lstat(path)
+	return err == nil && info.Mode().IsRegular() && info.Mode().Perm()&0o111 != 0 && info.Mode().Perm()&0o002 == 0
 }
 
 // upgradePending is the marker the installer writes before switching bundles.

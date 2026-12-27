@@ -80,17 +80,16 @@ func (s WindowsStager) Prepare(ctx context.Context, request StageRequest) (*Prep
 	return prepared, nil
 }
 
+func (s WindowsStager) client() *http.Client {
+	if s.HTTPClient != nil {
+		return s.HTTPClient
+	}
+	return defaultUpdaterClient()
+}
+
 func (s WindowsStager) prepare(ctx context.Context, request StageRequest, directory string) (*Prepared, error) {
-	if err := validateWebOrigin(request.WebOrigin); err != nil {
+	if err := validateStageRequest(request, true); err != nil {
 		return nil, &StageError{Stage: "verify", Err: err}
-	}
-	if !releaseTargetPattern.MatchString(request.Target) ||
-		!digestPattern.MatchString(request.App.SHA256) || request.App.Size <= 0 ||
-		!digestPattern.MatchString(request.Deps.SHA256) || request.Deps.Size <= 0 {
-		return nil, &StageError{Stage: "verify", Err: errors.New("windows upgrade request is invalid")}
-	}
-	if request.InstallerSHA256 != "" && !digestPattern.MatchString(request.InstallerSHA256) {
-		return nil, &StageError{Stage: "verify", Err: errors.New("windows installer sha256 is invalid")}
 	}
 
 	// Download and verify both release archives against the welcome's SHA-256
@@ -120,7 +119,7 @@ func (s WindowsStager) prepare(ctx context.Context, request StageRequest, direct
 		if err := os.MkdirAll(filepath.Dir(destination), 0o700); err != nil {
 			return nil, &StageError{Stage: "install", Err: err}
 		}
-		if err := download(ctx, s.HTTPClient, request.WebOrigin+"/install/files/"+archive.file.File, destination, limit, archive.file.SHA256); err != nil {
+		if err := download(ctx, s.client(), request.WebOrigin+"/install/files/"+archive.file.File, destination, limit, archive.file.SHA256); err != nil {
 			return nil, err
 		}
 		if strings.HasPrefix(archive.file.File, "app-") {
@@ -142,8 +141,10 @@ func (s WindowsStager) prepare(ctx context.Context, request StageRequest, direct
 			return nil, &StageError{Stage: "install", Err: err}
 		}
 		content = embedded
+	} else if errors.Is(extractErr, errArchiveEntryInvalid) {
+		return nil, &StageError{Stage: "verify", Err: extractErr}
 	} else {
-		if err := download(ctx, s.HTTPClient, request.WebOrigin+"/install/"+windowsInstallerName, script, maxInstallerLen, request.InstallerSHA256); err != nil {
+		if err := download(ctx, s.client(), request.WebOrigin+"/install/"+windowsInstallerName, script, maxInstallerLen, request.InstallerSHA256); err != nil {
 			return nil, err
 		}
 		var readErr error
@@ -209,12 +210,14 @@ func windowsInstallerArchives(script string, request StageRequest) ([]windowsDow
 // to stop this daemon, which cancels ctx. The installer keeps running then.
 // An installer that exits while the daemon still runs did not switch.
 func (s WindowsStager) Activate(ctx context.Context, prepared *Prepared) error {
-	directory := prepared.directory
-	scriptPath := filepath.Join(directory, windowsInstallerName)
-	if err := verifyStagedWindowsInstaller(scriptPath, prepared.installerSHA256); err != nil {
-		_ = os.RemoveAll(directory)
+	if err := verifyStagedWindowsArtifacts(prepared); err != nil {
+		if prepared != nil && strings.TrimSpace(prepared.directory) != "" {
+			_ = os.RemoveAll(prepared.directory)
+		}
 		return &StageError{Stage: "verify", Err: err}
 	}
+	directory := prepared.directory
+	scriptPath := filepath.Join(directory, windowsInstallerName)
 	log, err := os.OpenFile(filepath.Join(directory, "installer.log"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return &StageError{Stage: "activate", Err: err}
@@ -284,11 +287,7 @@ func removeWindowsUpgrades(root string) {
 }
 
 func tailOf(path string) string {
-	content, err := os.ReadFile(path)
-	if err != nil {
-		return ""
-	}
-	return string(content[max(len(content)-outputTailBytes, 0):])
+	return readFileTailBounded(path, outputTailBytes)
 }
 
 func sha256Hex(content []byte) string {
@@ -342,19 +341,13 @@ func hardenedDownloadClient(base *http.Client, sourceURL *url.URL) *http.Client 
 	if base != nil {
 		client = *base
 	}
-	switch tr := client.Transport.(type) {
-	case nil:
-		baseTransport := http.DefaultTransport.(*http.Transport).Clone()
-		baseTransport.Proxy = nil
-		client.Transport = baseTransport
-	case *http.Transport:
-		cloned := tr.Clone()
-		cloned.Proxy = nil
-		client.Transport = cloned
-	}
+	client.Transport = cloneBaseTransport(client.Transport)
 	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if len(via) >= maxSameOriginRedirects {
 			return errors.New("too many redirects")
+		}
+		if req.URL == nil || req.URL.User != nil {
+			return errors.New("redirect URL must not contain credentials")
 		}
 		if strings.EqualFold(sourceURL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
 			return errors.New("redirect downgrade from https to http is not allowed")
@@ -371,6 +364,12 @@ func hardenedDownloadClient(base *http.Client, sourceURL *url.URL) *http.Client 
 // sha256 when one is given, fail verification. Ambient proxy env vars,
 // HTTPS->HTTP downgrades, and cross-origin redirects are always blocked.
 func download(ctx context.Context, client *http.Client, source, destination string, limit int64, digest string) error {
+	if limit < 0 {
+		return &StageError{Stage: "verify", Err: errors.New("download byte limit is negative")}
+	}
+	if digest != "" && !digestPattern.MatchString(digest) {
+		return &StageError{Stage: "verify", Err: errors.New("download expected sha256 is invalid")}
+	}
 	sourceURL, err := url.Parse(source)
 	if err != nil || sourceURL.Host == "" || sourceURL.User != nil {
 		return &StageError{Stage: "download", Err: errors.New("download URL is invalid")}
@@ -378,6 +377,9 @@ func download(ctx context.Context, client *http.Client, source, destination stri
 	originOnly := sourceURL.Scheme + "://" + sourceURL.Host
 	if err := validateWebOrigin(originOnly); err != nil {
 		return &StageError{Stage: "verify", Err: err}
+	}
+	if err := enforceDownloadAirgap(sourceURL); err != nil {
+		return &StageError{Stage: "download", Err: err}
 	}
 	httpClient := hardenedDownloadClient(client, sourceURL)
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, source, nil)
@@ -390,13 +392,22 @@ func download(ctx context.Context, client *http.Client, source, destination stri
 	}
 	defer func() { _ = response.Body.Close() }()
 	if response.StatusCode != http.StatusOK {
-		return &StageError{Stage: "download", Err: fmt.Errorf("%s returned HTTP %d", source, response.StatusCode)}
+		return &StageError{Stage: "download", Err: fmt.Errorf("%s returned HTTP %d", sanitizedURLErrorTarget(sourceURL), response.StatusCode)}
+	}
+	if response.ContentLength > limit {
+		return &StageError{Stage: "verify", Err: fmt.Errorf("%s exceeds %d bytes", filepath.Base(destination), limit)}
 	}
 	file, err := os.OpenFile(destination, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return &StageError{Stage: "download", Err: err}
 	}
-	defer func() { _ = file.Close() }()
+	cleanup := true
+	defer func() {
+		_ = file.Close()
+		if cleanup {
+			_ = os.Remove(destination)
+		}
+	}()
 	hash := sha256.New()
 	written, err := io.Copy(io.MultiWriter(file, hash), io.LimitReader(response.Body, limit+1))
 	if err != nil {
@@ -405,11 +416,15 @@ func download(ctx context.Context, client *http.Client, source, destination stri
 	if written > limit {
 		return &StageError{Stage: "verify", Err: fmt.Errorf("%s exceeds %d bytes", filepath.Base(destination), limit)}
 	}
-	if digest != "" && hex.EncodeToString(hash.Sum(nil)) != digest {
-		return &StageError{Stage: "verify", Err: fmt.Errorf("%s sha256 does not match target_release", filepath.Base(destination))}
+	if digest != "" {
+		actual := hex.EncodeToString(hash.Sum(nil))
+		if subtle.ConstantTimeCompare([]byte(actual), []byte(digest)) != 1 {
+			return &StageError{Stage: "verify", Err: fmt.Errorf("%s sha256 does not match target_release", filepath.Base(destination))}
+		}
 	}
 	if err := file.Close(); err != nil {
 		return &StageError{Stage: "download", Err: err}
 	}
+	cleanup = false
 	return nil
 }

@@ -130,6 +130,7 @@ export function useComposerDraft({
   );
   const highlightContentRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const sheetTextareaRef = useRef<HTMLTextAreaElement>(null);
   const pendingCaretRef = useRef<number | null>(null);
   const currentReferences = resolveReferences(body);
   const memberKey = roomMemberIds
@@ -142,7 +143,9 @@ export function useComposerDraft({
         ? new Set([...roomMemberIds, ...admittableAgentIds])
         : roomMemberIds;
     const current = bodyRef.current;
-    const caret = textareaRef.current?.selectionStart ?? current.length;
+    const caret =
+      (sheetTextareaRef.current ?? textareaRef.current)?.selectionStart ??
+      current.length;
     const next = omitDepartedMentions(
       current,
       selectedMentionsRef.current,
@@ -272,6 +275,7 @@ export function useComposerDraft({
     setResolvingDocumentLinks,
     setSubmitting,
     submitting,
+    sheetTextareaRef,
     textareaRef,
     updateBody,
     visibleBody,

@@ -675,7 +675,9 @@ describe("SkillsSettingsPage", () => {
     fireEvent.click(
       screen.getByRole("menuitem", { name: "Add from Skill Library" }),
     );
-    const bindButton = await screen.findByRole("button", { name: "Bind" });
+    const bindButton = await screen.findByRole("button", {
+      name: "Bind /release-notes",
+    });
     fireEvent.click(bindButton);
     fireEvent.click(bindButton);
     await waitFor(() => expect(putSpy).toHaveBeenCalledTimes(3));

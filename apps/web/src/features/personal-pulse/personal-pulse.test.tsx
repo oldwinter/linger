@@ -12,6 +12,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { clearToasts } from "@/components/ui/toast-store";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import uxA11yW2Zh from "@/i18n/locales/lingerx/ux-a11y-w2.zh-CN.json";
 import zhCN from "@/i18n/locales/zh-CN.json";
 import { dayKey } from "@/lib/date-format";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
@@ -430,7 +431,7 @@ describe("Personal Pulse (Moments, Ideas, Goals)", () => {
     ).toBeVisible();
 
     fireEvent.click(
-      screen.getByRole("button", { name: "Why now & local evidence" }),
+      screen.getByRole("button", { name: /^Show why now for idea:/ }),
     );
     expect(
       screen.getByText("Zero cloud token cost via PolyStrata idle queue."),
@@ -446,7 +447,7 @@ describe("Personal Pulse (Moments, Ideas, Goals)", () => {
     ).toBeVisible();
 
     const promoteButtons = screen.getAllByRole("button", {
-      name: "Promote to Goal",
+      name: /^Promote idea to goal:/,
     });
     fireEvent.click(promoteButtons[0]!);
     expect(await screen.findByText("Promote spark into a Goal")).toBeVisible();
@@ -525,7 +526,9 @@ describe("Personal Pulse (Moments, Ideas, Goals)", () => {
     expect(screen.getByText("Second local spark")).toBeVisible();
 
     // 1. Clicking delete opens ConfirmDialog without calling DELETE yet
-    const deleteButtons = screen.getAllByRole("button", { name: "Delete" });
+    const deleteButtons = screen.getAllByRole("button", {
+      name: /^Delete idea:/,
+    });
     fireEvent.click(deleteButtons[0]!);
     const dialog = await screen.findByRole("dialog");
     expect(within(dialog).getByText("Delete spark")).toBeVisible();
@@ -537,7 +540,7 @@ describe("Personal Pulse (Moments, Ideas, Goals)", () => {
 
     // 2. Scoped loading on "Run with Another Me" spins only the clicked card
     const runButtons = screen.getAllByRole("button", {
-      name: "Run with Another Me",
+      name: /^Run idea with Another Me:/,
     });
     fireEvent.click(runButtons[0]!);
     await waitFor(() =>
@@ -556,7 +559,9 @@ describe("Personal Pulse (Moments, Ideas, Goals)", () => {
     );
 
     // 3. Failed Incubate mutation surfaces dismissible role="alert" banner
-    const incubateButtons = screen.getAllByRole("button", { name: "Incubate" });
+    const incubateButtons = screen.getAllByRole("button", {
+      name: /^Incubate idea:/,
+    });
     fireEvent.click(incubateButtons[0]!);
     const alert = await screen.findByRole("alert");
     expect(alert).toHaveTextContent("Could not update spark.");
@@ -564,7 +569,9 @@ describe("Personal Pulse (Moments, Ideas, Goals)", () => {
     expect(screen.queryByRole("alert")).toBeNull();
 
     // 4. Confirming deletion in ConfirmDialog deletes the Idea
-    fireEvent.click(screen.getAllByRole("button", { name: "Delete" })[0]!);
+    fireEvent.click(
+      screen.getAllByRole("button", { name: /^Delete idea:/ })[0]!,
+    );
     const confirmDialog = await screen.findByRole("dialog");
     fireEvent.click(
       within(confirmDialog).getByRole("button", { name: "Delete" }),
@@ -635,7 +642,9 @@ describe("Personal Pulse (Moments, Ideas, Goals)", () => {
       "rounded-lg",
     );
 
-    fireEvent.click(screen.getAllByRole("button", { name: "Verify" })[0]!);
+    fireEvent.click(
+      screen.getAllByRole("button", { name: /^Verify checkpoint:/ })[0]!,
+    );
     const proofInput = screen.getByPlaceholderText(
       /Record concrete local proof/i,
     );
@@ -712,7 +721,9 @@ describe("Personal Pulse (Moments, Ideas, Goals)", () => {
     expect(checkpointInput).toHaveValue("Verify local backup restore");
 
     // 2. Failed checkpoint verification preserves open drawer and evidenceInput
-    fireEvent.click(screen.getAllByRole("button", { name: "Verify" })[0]!);
+    fireEvent.click(
+      screen.getAllByRole("button", { name: /^Verify checkpoint:/ })[0]!,
+    );
     const proofInput = screen.getByPlaceholderText(
       /Record concrete local proof/i,
     );
@@ -1076,7 +1087,9 @@ describe("Personal Pulse (Moments, Ideas, Goals)", () => {
     );
 
     // Clicking Verify pre-fills evidence input with completed task info
-    fireEvent.click(screen.getAllByRole("button", { name: "Verify" })[0]!);
+    fireEvent.click(
+      screen.getAllByRole("button", { name: /^Verify checkpoint:/ })[0]!,
+    );
     expect(
       screen.getByPlaceholderText(/Record concrete local proof/i),
     ).toHaveValue("Completed task #42: Ship telemetry alert");
@@ -1272,7 +1285,12 @@ describe("Personal Pulse (Moments, Ideas, Goals)", () => {
 
     // Expanding evidence shows clickable conversation room link.
     fireEvent.click(
-      screen.getByRole("button", { name: zhCN.personalPulse.whyNowToggle }),
+      screen.getByRole("button", {
+        name: uxA11yW2Zh.uxA11yW2.expandIdeaEvidenceTarget.replace(
+          "{title}",
+          zhIdeaTitle,
+        ),
+      }),
     );
     const evLink = screen.getByRole("link", { name: /2026-12-20/ });
     expect(evLink).toHaveAttribute(
@@ -1435,7 +1453,10 @@ describe("Personal Pulse (Moments, Ideas, Goals)", () => {
     // Adopting an Idea-backed recommendation opens modal pre-filled and calls promote with locale.
     fireEvent.click(
       screen.getByRole("button", {
-        name: zhCN.personalPulse.goalRecommendationAdoptButton,
+        name: uxA11yW2Zh.uxA11yW2.adoptGoalRecommendationTarget.replace(
+          "{title}",
+          zhRecTitle,
+        ),
       }),
     );
     expect(await screen.findByDisplayValue(zhRecTitle)).toBeVisible();

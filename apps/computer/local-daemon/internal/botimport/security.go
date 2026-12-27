@@ -104,46 +104,13 @@ var sensitiveFileExtensions = []string{
 // IsSensitiveDirectoryName reports whether a directory name must never be
 // entered or read during Bot import.
 func IsSensitiveDirectoryName(name string) bool {
-	lower := strings.ToLower(strings.TrimSpace(name))
-	if lower == "" {
-		return false
-	}
-	if sensitiveDirNames[lower] {
-		return true
-	}
-	return strings.Contains(lower, "secret") ||
-		strings.Contains(lower, "credential") ||
-		strings.Contains(lower, "token") ||
-		strings.Contains(lower, "keychain")
+	return isSensitiveDirectoryNameHardened(name)
 }
 
 // IsSensitivePath reports whether any path segment, filename, or extension in
 // relPath matches the fail-closed sensitive file and directory blacklist.
 func IsSensitivePath(relPath string) bool {
-	normalized := filepath.ToSlash(filepath.Clean(relPath))
-	if normalized == "." || normalized == "" {
-		return false
-	}
-	parts := strings.Split(normalized, "/")
-	for i, part := range parts {
-		lower := strings.ToLower(strings.TrimSpace(part))
-		if lower == "" || lower == "." {
-			continue
-		}
-		if lower == ".." {
-			return true
-		}
-		if i < len(parts)-1 {
-			if IsSensitiveDirectoryName(lower) {
-				return true
-			}
-			continue
-		}
-		if isSensitiveBaseName(lower) {
-			return true
-		}
-	}
-	return false
+	return isSensitivePathHardened(relPath)
 }
 
 func isSensitiveBaseName(lower string) bool {
@@ -171,9 +138,12 @@ func SafeReadWithinRoot(rootDir, targetPath string, maxBytes int64) ([]byte, err
 	if maxBytes <= 0 {
 		maxBytes = MaxImportedFileBytes
 	}
+	if hasControlOrNUL(rootDir) || hasControlOrNUL(targetPath) {
+		return nil, ErrSensitivePathBlocked
+	}
 	realRoot, err := filepath.EvalSymlinks(rootDir)
 	if err != nil {
-		return nil, err
+		return nil, sanitizeReadError(err)
 	}
 	realRoot = filepath.Clean(realRoot)
 
@@ -186,13 +156,20 @@ func SafeReadWithinRoot(rootDir, targetPath string, maxBytes int64) ([]byte, err
 		return nil, ErrSensitivePathBlocked
 	}
 
-	// Check lstat and resolve symlinks to block escapes and symlinked secrets.
-	if _, err := os.Lstat(targetPath); err != nil {
-		return nil, err
+	// Check lstat and resolve symlinks to block escapes, special files, and symlinked secrets.
+	lstatInfo, err := os.Lstat(targetPath)
+	if err != nil {
+		return nil, classifyFailedSymlinkRead(rootDir, realRoot, targetPath, err)
+	}
+	if logicalRel == "." {
+		return nil, ErrSymlinkEscapeBlocked
+	}
+	if lstatInfo.Mode()&os.ModeSymlink == 0 && !lstatInfo.Mode().IsRegular() {
+		return nil, ErrSensitivePathBlocked
 	}
 	realTarget, err := filepath.EvalSymlinks(targetPath)
 	if err != nil {
-		return nil, err
+		return nil, classifyFailedSymlinkRead(rootDir, realRoot, targetPath, err)
 	}
 	realTarget = filepath.Clean(realTarget)
 	realRel, err := filepath.Rel(realRoot, realTarget)
@@ -203,32 +180,16 @@ func SafeReadWithinRoot(rootDir, targetPath string, maxBytes int64) ([]byte, err
 		return nil, ErrSensitivePathBlocked
 	}
 
-	root, err := os.OpenRoot(realRoot)
+	root, file, _, err := openAndVerifyConfinedRegularFile(realRoot, realRel, maxBytes)
 	if err != nil {
 		return nil, err
 	}
 	defer root.Close()
-
-	file, err := root.Open(filepath.ToSlash(realRel))
-	if err != nil {
-		return nil, err
-	}
 	defer file.Close()
 
-	info, err := file.Stat()
+	data, err := io.ReadAll(io.LimitReader(file, boundedReadLimit(maxBytes)))
 	if err != nil {
-		return nil, err
-	}
-	if !info.Mode().IsRegular() {
-		return nil, ErrSensitivePathBlocked
-	}
-	if info.Size() > maxBytes {
-		return nil, ErrFileTooLarge
-	}
-
-	data, err := io.ReadAll(io.LimitReader(file, maxBytes+1))
-	if err != nil {
-		return nil, err
+		return nil, sanitizeReadError(err)
 	}
 	if int64(len(data)) > maxBytes {
 		return nil, ErrFileTooLarge
@@ -240,10 +201,7 @@ func SafeReadWithinRoot(rootDir, targetPath string, maxBytes int64) ([]byte, err
 }
 
 func escapesRoot(rel string) bool {
-	if rel == ".." || filepath.IsAbs(rel) {
-		return true
-	}
-	return strings.HasPrefix(rel, ".."+string(filepath.Separator))
+	return escapesRootHardened(rel)
 }
 
 type secretDetector struct {
@@ -258,7 +216,7 @@ var secretDetectors = []secretDetector{
 	},
 	{
 		kind:    "pem_private_key_unclosed",
-		pattern: regexp.MustCompile(`(?m)-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:\r?\n[A-Za-z0-9+/= \t:-]{8,}["']?\r?$)+`),
+		pattern: regexp.MustCompile(`(?m)-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:\r?\n[A-Za-z][A-Za-z0-9-]*:[ \t]*[A-Za-z0-9+/= \t:,.-]{2,}\r?$)*(?:\r?\n[ \t]*\r?$)?(?:\r?\n[A-Za-z0-9+/= \t:-]{8,}["']?\r?$)+`),
 	},
 	{
 		kind:    "pem_private_key_header",
@@ -266,7 +224,7 @@ var secretDetectors = []secretDetector{
 	},
 	{
 		kind:    "url_credentials",
-		pattern: regexp.MustCompile(`(?i)\b(?:postgres(?:ql)?|mysql|mariadb|redis|rediss|mongodb(?:\+srv)?|amqps?|https?)://[^/\s:@"'` + "`" + `]+:[^/\s@"'` + "`" + `]+@`),
+		pattern: regexp.MustCompile(`(?i)\b(?:postgres(?:ql)?|mysql|mariadb|redis|rediss|mongodb(?:\+srv)?|amqps?|https?|wss?|ftps?|sftp|ssh|smtps?|imaps?|nats|clickhouse|mssql|sqlserver|ldaps?)://[^/\s:@?#"'\x60]*:[^/\s@?#"'\x60]+@`),
 	},
 	{
 		kind:    "anthropic_key",
@@ -318,7 +276,7 @@ var secretDetectors = []secretDetector{
 	},
 	{
 		kind:    "inline_secret_assignment",
-		pattern: regexp.MustCompile(`(?i)["']?(?:(?:[A-Za-z0-9_-]*?_)?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|bot[_-]?token|session[_-]?token|client[_-]?secret|app[_-]?secret|webhook[_-]?secret|signing[_-]?secret|private[_-]?key|secret[_-]?key|secret[_-]?access[_-]?key|password|passwd)|pgpassword)["']?\s*[:=]\s*(?:"[^"\r\n]{8,}"|'[^'\r\n]{8,}'|[^\s"'\x60,;]{8,})`),
+		pattern: regexp.MustCompile(`(?i)["']?(?:(?:[A-Za-z0-9_-]*?[_-])?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|bot[_-]?token|session[_-]?token|client[_-]?secret|app[_-]?secret|webhook[_-]?secret|signing[_-]?secret|private[_-]?key|secret[_-]?key|secret[_-]?access[_-]?key|password|passwd)|pgpassword)["']?\s*[:=]\s*(?:"[^"\r\n]{8,}"|'[^'\r\n]{8,}'|` + "`[^`\\r\\n]{8,}`" + `|[^\s"'\x60,;]{8,})`),
 	},
 }
 
@@ -338,19 +296,18 @@ func RedactSecrets(input string) RedactionResult {
 	current := input
 	total := 0
 	kindSet := map[string]bool{}
-	maxPasses := len(secretDetectors) + 1
+	maxPasses := len(combinedSecretDetectors) + 1
 	for range maxPasses {
 		passMatches := 0
-		for _, detector := range secretDetectors {
-			matches := detector.pattern.FindAllStringIndex(current, -1)
-			if len(matches) == 0 {
+		for _, detector := range combinedSecretDetectors {
+			next, count := applySecretDetector(current, detector)
+			if count == 0 {
 				continue
 			}
-			passMatches += len(matches)
-			total += len(matches)
+			passMatches += count
+			total += count
 			kindSet[detector.kind] = true
-			replacement := "[REDACTED:" + detector.kind + "]"
-			current = detector.pattern.ReplaceAllString(current, replacement)
+			current = next
 		}
 		if passMatches == 0 {
 			break

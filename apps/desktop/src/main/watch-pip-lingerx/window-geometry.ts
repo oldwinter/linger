@@ -94,6 +94,146 @@ function rectsOverlap(a: WatchPipRect, b: WatchPipRect): boolean {
   );
 }
 
+function rectsOverlapWithGap(
+  a: WatchPipRect,
+  b: WatchPipRect,
+  gap = WATCH_PIP_AVOID_GAP,
+): boolean {
+  return (
+    a.x < b.x + b.width + gap &&
+    a.x + a.width + gap > b.x &&
+    a.y < b.y + b.height + gap &&
+    a.y + a.height + gap > b.y
+  );
+}
+
+export interface WatchPipAntiOverlapResult {
+  readonly bounds: WatchPipBounds;
+  readonly shifted: boolean;
+}
+
+/**
+ * Deterministically resolves non-overlapping Watch PiP bounds against one or
+ * more occupied rectangles (such as macOS native CUA FloatingPIP), clamped
+ * strictly inside `workArea`. Never moves `desired` if it already clears all
+ * occupied rects, guaranteeing zero ping-pong oscillation.
+ */
+export function resolveAntiOverlapWatchPipBounds(
+  desired: WatchPipRect,
+  workArea: WatchPipRect,
+  avoidRects: readonly WatchPipRect[],
+  gap = WATCH_PIP_AVOID_GAP,
+): WatchPipAntiOverlapResult {
+  const base = clampWatchPipBounds(desired, workArea);
+  const validAvoid = avoidRects.filter(
+    (rect) =>
+      Number.isFinite(rect.x) &&
+      Number.isFinite(rect.y) &&
+      Number.isFinite(rect.width) &&
+      Number.isFinite(rect.height) &&
+      rect.width > 0 &&
+      rect.height > 0,
+  );
+  if (validAvoid.length === 0) {
+    return { bounds: base, shifted: false };
+  }
+  const overlapsAny = (rect: WatchPipRect): boolean =>
+    validAvoid.some((avoid) => rectsOverlapWithGap(rect, avoid, gap));
+  if (!overlapsAny(base)) {
+    return { bounds: base, shifted: false };
+  }
+
+  const candidates: WatchPipBounds[] = [];
+  for (const avoid of validAvoid) {
+    // 1. Stack vertically above the occupied corner card.
+    candidates.push(
+      clampWatchPipBounds(
+        {
+          x: base.x,
+          y: avoid.y - base.height - gap,
+          width: base.width,
+          height: base.height,
+        },
+        workArea,
+      ),
+    );
+    // 2. Stack vertically below the occupied corner card.
+    candidates.push(
+      clampWatchPipBounds(
+        {
+          x: base.x,
+          y: avoid.y + avoid.height + gap,
+          width: base.width,
+          height: base.height,
+        },
+        workArea,
+      ),
+    );
+    // 3. Shift horizontally left.
+    candidates.push(
+      clampWatchPipBounds(
+        {
+          x: avoid.x - base.width - gap,
+          y: base.y,
+          width: base.width,
+          height: base.height,
+        },
+        workArea,
+      ),
+    );
+    // 4. Shift horizontally right.
+    candidates.push(
+      clampWatchPipBounds(
+        {
+          x: avoid.x + avoid.width + gap,
+          y: base.y,
+          width: base.width,
+          height: base.height,
+        },
+        workArea,
+      ),
+    );
+  }
+
+  // 5. Fallback corners on the active display's workArea.
+  candidates.push(
+    clampWatchPipBounds(
+      {
+        x: workArea.x + WATCH_PIP_EDGE_MARGIN,
+        y: workArea.y + workArea.height - base.height - WATCH_PIP_EDGE_MARGIN,
+        width: base.width,
+        height: base.height,
+      },
+      workArea,
+    ),
+    clampWatchPipBounds(
+      {
+        x: workArea.x + workArea.width - base.width - WATCH_PIP_EDGE_MARGIN,
+        y: workArea.y + WATCH_PIP_EDGE_MARGIN,
+        width: base.width,
+        height: base.height,
+      },
+      workArea,
+    ),
+    clampWatchPipBounds(
+      {
+        x: workArea.x + WATCH_PIP_EDGE_MARGIN,
+        y: workArea.y + WATCH_PIP_EDGE_MARGIN,
+        width: base.width,
+        height: base.height,
+      },
+      workArea,
+    ),
+  );
+
+  for (const candidate of candidates) {
+    if (!overlapsAny(candidate)) {
+      return { bounds: candidate, shifted: true };
+    }
+  }
+  return { bounds: base, shifted: false };
+}
+
 /**
  * Computes the default bottom-right placement for Watch PiP. When the main
  * window bounds are visible on the same workArea, anchors above its bottom
@@ -131,42 +271,16 @@ export function defaultWatchPipBounds(
     y = main.y + main.height - size.height - WATCH_PIP_COMPOSER_GAP;
   }
 
-  let candidate = clampWatchPipBounds(
+  const baseCandidate = clampWatchPipBounds(
     { x, y, width: size.width, height: size.height },
     workArea,
   );
-
   const avoid = options?.avoidRects ?? [];
-  for (const rect of avoid) {
-    if (!rectsOverlap(candidate, rect)) continue;
-    const shiftedAbove = clampWatchPipBounds(
-      {
-        x: candidate.x,
-        y: rect.y - candidate.height - WATCH_PIP_AVOID_GAP,
-        width: candidate.width,
-        height: candidate.height,
-      },
-      workArea,
-    );
-    if (!rectsOverlap(shiftedAbove, rect)) {
-      candidate = shiftedAbove;
-      continue;
-    }
-    const shiftedLeft = clampWatchPipBounds(
-      {
-        x: rect.x - candidate.width - WATCH_PIP_AVOID_GAP,
-        y: candidate.y,
-        width: candidate.width,
-        height: candidate.height,
-      },
-      workArea,
-    );
-    if (!rectsOverlap(shiftedLeft, rect)) {
-      candidate = shiftedLeft;
-    }
+  if (avoid.length === 0) {
+    return baseCandidate;
   }
-
-  return candidate;
+  return resolveAntiOverlapWatchPipBounds(baseCandidate, workArea, avoid)
+    .bounds;
 }
 
 /**
@@ -215,20 +329,47 @@ export function fitWatchPipHeightToFrame(
   );
 }
 
+export const WATCH_PIP_MAX_FRAME_BYTES = 192 * 1024;
+export const WATCH_PIP_MAX_FRAME_BASE64_LENGTH =
+  Math.ceil(WATCH_PIP_MAX_FRAME_BYTES / 3) * 4;
+export const WATCH_PIP_MAX_FRAME_DATA_URL_LENGTH =
+  "data:image/jpeg;base64,".length + WATCH_PIP_MAX_FRAME_BASE64_LENGTH;
+
 const SAFE_FRAME_DATA_URL_RE =
   /^data:image\/(?:png|jpeg|webp);base64,([A-Za-z0-9+/=]+)$/i;
 
+function decodedBase64ByteLength(payload: string): number {
+  let padding = 0;
+  if (payload.endsWith("==")) {
+    padding = 2;
+  } else if (payload.endsWith("=")) {
+    padding = 1;
+  }
+  return Math.floor((payload.length * 3) / 4) - padding;
+}
+
 /**
- * Validates that a captured frame is an inline PNG/JPEG/WebP base64 data URL
- * and rejects malformed or trivially empty payloads so the PiP window never
- * initiates network requests or flashes broken/blank frames.
+ * Validates that a captured frame is a bounded inline PNG/JPEG/WebP base64
+ * data URL and rejects malformed, trivially empty, or oversized payloads so
+ * the PiP window never initiates network requests, flashes broken frames, or
+ * incurs unbounded IPC memory pressure.
  */
 export function sanitizeWatchPipFrameDataUrl(raw: unknown): string | undefined {
   if (typeof raw !== "string") return undefined;
   const trimmed = raw.trim();
+  if (trimmed.length > WATCH_PIP_MAX_FRAME_DATA_URL_LENGTH) return undefined;
   const match = SAFE_FRAME_DATA_URL_RE.exec(trimmed);
   if (!match) return undefined;
+  const payload = match[1] ?? "";
   // Tiny payloads (< 16 base64 chars) cannot hold a valid encoded image frame.
-  if ((match[1]?.length ?? 0) < 16) return undefined;
+  if (
+    payload.length < 16 ||
+    payload.length > WATCH_PIP_MAX_FRAME_BASE64_LENGTH
+  ) {
+    return undefined;
+  }
+  if (decodedBase64ByteLength(payload) > WATCH_PIP_MAX_FRAME_BYTES) {
+    return undefined;
+  }
   return trimmed;
 }

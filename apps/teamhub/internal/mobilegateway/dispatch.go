@@ -104,7 +104,7 @@ func (s *session) dispatchRequest(st *stream, raw []byte) {
 			if err, ok := recovered.(error); !ok || !errors.Is(err, http.ErrAbortHandler) {
 				s.logger.Error("mobile.dispatch_panic", "stream_id", st.id, "panic", recovered)
 			}
-			_ = s.emitUrgentJSON(s.ctx, frameReset, st.id, resetPayload{Code: "ABORTED"})
+			writer.abort()
 		}
 	}()
 	s.gateway.handler.ServeHTTP(writer, request)
@@ -219,14 +219,19 @@ func (w *responseWriter) CloseNotify() <-chan bool {
 	return w.closeNotify
 }
 
+func (w *responseWriter) abort() {
+	// An urgent reset overtakes any unsent response frames.
+	w.session.outbound.purgeStream(w.stream.id)
+	_ = w.session.emitUrgentJSON(w.session.ctx, frameReset, w.stream.id, resetPayload{Code: "ABORTED"})
+}
+
 func (w *responseWriter) end() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.writeHeaderLocked(http.StatusOK)
 	if w.failed != nil {
 		if !errors.Is(w.failed, context.Canceled) && !errors.Is(w.failed, errStreamReset) {
-			w.session.outbound.purgeStream(w.stream.id)
-			_ = w.session.emitUrgentJSON(w.session.ctx, frameReset, w.stream.id, resetPayload{Code: "ABORTED"})
+			w.abort()
 		}
 		return
 	}

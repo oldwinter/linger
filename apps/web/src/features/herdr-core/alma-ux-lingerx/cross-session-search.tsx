@@ -92,6 +92,9 @@ export function useCrossSessionSearch({
       return;
     }
 
+    // Until this query resolves, Enter must not open the preceding query's hit.
+    setHits([]);
+    setActiveIndex(0);
     setLoading(true);
     setError(null);
 

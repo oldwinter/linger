@@ -563,6 +563,18 @@ describe("soul-growth-lingerx five-gate scheduler, concurrent edit protection, s
       isAirgapEnabled: () => false,
       now: () => currentNow,
     });
+    service.registerAgent({
+      tenantId: DEFAULT_TENANT_ID,
+      agentId: "helper-a",
+      agentInstructions: "",
+      agentType: "general",
+    });
+    service.registerAgent({
+      tenantId: DEFAULT_TENANT_ID,
+      agentId: "helper-b",
+      agentInstructions: "",
+      agentType: "general",
+    });
 
     // Gate 4: < 12 messages -> not due.
     await seedDirectMessages(
@@ -666,6 +678,12 @@ describe("soul-growth-lingerx five-gate scheduler, concurrent edit protection, s
       modelCall,
       isAirgapEnabled: () => false,
       now: () => nowMs,
+    });
+    service.registerAgent({
+      tenantId: DEFAULT_TENANT_ID,
+      agentId: "helper-edit",
+      agentInstructions: "",
+      agentType: "general",
     });
     await seedDirectMessages(
       service,
@@ -937,6 +955,12 @@ describe("soul-growth-lingerx five-gate scheduler, concurrent edit protection, s
       modelCall,
       isAirgapEnabled: () => false,
       now: () => nowMs,
+    });
+    service.registerAgent({
+      tenantId: DEFAULT_TENANT_ID,
+      agentId: "helper-r",
+      agentInstructions: "",
+      agentType: "general",
     });
     await seedDirectMessages(
       service,
@@ -1335,6 +1359,12 @@ describe("reflection lifecycle", () => {
       modelCall,
       logger: silentLogger,
       now: () => now,
+    });
+    service.registerAgent({
+      tenantId: DEFAULT_TENANT_ID,
+      agentId: "writer",
+      agentInstructions: "",
+      agentType: "general",
     });
     await seedDirectMessages(
       service,

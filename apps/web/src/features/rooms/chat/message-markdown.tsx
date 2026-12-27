@@ -81,6 +81,11 @@ const InlineMermaidBlock = lazy(async () => ({
   default: (await import("./inline-mermaid-block")).InlineMermaidBlock,
 }));
 
+const InlineInfographicBlock = lazy(async () => ({
+  default: (await import("./infographic-lingerx/inline-infographic-block"))
+    .InlineInfographicBlock,
+}));
+
 const CODE_COLLAPSE_THRESHOLD = 24;
 const CODE_COLLAPSE_PREVIEW_LINES = 16;
 const VAULT_CITE_PREFIX = "[vault:" + "lvlt_";
@@ -310,6 +315,7 @@ const MemoizedMarkdownContent = memo(function MarkdownContent({
     mentionsByUrl,
     documentsByUrl,
     skillsByUrl,
+    streaming: Boolean(streaming),
     quote:
       source && authorKind === "agent" && !streaming
         ? mapQuoteLines(source, body, renderedMarkdown, quoteSourceStart)
@@ -395,11 +401,13 @@ const MarkdownLinksContext = createContext<{
   mentionsByUrl: ReadonlyMap<string, MentionToken>;
   documentsByUrl: ReadonlyMap<string, TeamHubMessageDocumentSegment>;
   skillsByUrl: ReadonlyMap<string, SkillToken>;
+  streaming?: boolean;
 }>({
   authorKind: "human",
   mentionsByUrl: new Map(),
   documentsByUrl: new Map(),
   skillsByUrl: new Map(),
+  streaming: false,
 });
 
 // Renderer identities must stay stable: ReactMarkdown uses them as element
@@ -506,18 +514,58 @@ function MarkdownTable({
   position?: QuotePosition;
 }) {
   const tableRef = useRef<HTMLTableElement>(null);
+  const viewportRef = useRef<HTMLDivElement>(null);
+  const [canScrollRight, setCanScrollRight] = useState(false);
   const { quote } = useContext(MarkdownLinksContext);
   const hasQuoteAction = Boolean(
     quote && position && quote.resolve(position)?.block.kind === "table",
   );
+
+  useEffect(() => {
+    const viewport = viewportRef.current;
+    if (!viewport) return;
+    const updateCanScrollRight = () => {
+      const el = viewportRef.current;
+      if (!el) return;
+      const next = el.scrollWidth - el.clientWidth - el.scrollLeft > 2;
+      setCanScrollRight((prev) => (prev === next ? prev : next));
+    };
+    updateCanScrollRight();
+    viewport.addEventListener("scroll", updateCanScrollRight, {
+      passive: true,
+    });
+    let observer: ResizeObserver | undefined;
+    if (typeof ResizeObserver === "function") {
+      observer = new ResizeObserver(updateCanScrollRight);
+      observer.observe(viewport);
+      if (tableRef.current) {
+        observer.observe(tableRef.current);
+      }
+    }
+    return () => {
+      viewport.removeEventListener("scroll", updateCanScrollRight);
+      observer?.disconnect();
+    };
+  }, []);
+
   return (
     <div className="tiptap-table-scroll-wrapper group/table relative">
       <BlockQuoteButton kind="table" position={position} />
       <TableCopyToolbar hasQuoteAction={hasQuoteAction} tableRef={tableRef} />
-      <div
-        className={`tiptap-table-scroll-viewport${hasQuoteAction ? " col-span-full" : ""}`}
-      >
-        <table ref={tableRef}>{children}</table>
+      <div className={hasQuoteAction ? "relative col-span-full" : "relative"}>
+        <div
+          ref={viewportRef}
+          className={`tiptap-table-scroll-viewport${hasQuoteAction ? " col-span-full" : ""}`}
+        >
+          <table ref={tableRef}>{children}</table>
+        </div>
+        {canScrollRight ? (
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-y-0 right-0 z-[1] w-7 bg-linear-to-l from-card via-card/75 to-transparent sm:hidden"
+            data-testid="markdown-table-scroll-fade"
+          />
+        ) : null}
       </div>
     </div>
   );
@@ -1179,6 +1227,7 @@ function MarkdownCodeBlock({
 }) {
   const preRef = useRef<HTMLPreElement>(null);
   const mountedRef = useRef(true);
+  const { streaming } = useContext(MarkdownLinksContext);
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">(
     "idle",
   );
@@ -1214,14 +1263,18 @@ function MarkdownCodeBlock({
     [collapsed, lines, normalizedCode],
   );
   const isMermaid = language === "mermaid";
+  const isInfographic = language === "infographic";
   const quoteAction = (
     <BlockQuoteButton
-      kind={isMermaid ? "diagram" : "code"}
+      kind={isMermaid || isInfographic ? "diagram" : "code"}
       position={position}
     />
   );
   const canHighlight = Boolean(
-    !isMermaid && language && HIGHLIGHT_LANGUAGE_PATTERN.test(language),
+    !isMermaid &&
+    !isInfographic &&
+    language &&
+    HIGHLIGHT_LANGUAGE_PATTERN.test(language),
   );
 
   useEffect(() => {
@@ -1417,6 +1470,22 @@ function MarkdownCodeBlock({
           copyLabel={copyLabel}
           lineCount={lineCount}
           onCopy={copyCode}
+        />
+      </Suspense>
+    );
+  }
+
+  if (isInfographic) {
+    return (
+      <Suspense fallback={codeBlockElement}>
+        <InlineInfographicBlock
+          code={normalizedCode}
+          copied={copied}
+          copyLabel={copyLabel}
+          lineCount={lineCount}
+          onCopy={copyCode}
+          quoteAction={quoteAction}
+          streaming={Boolean(streaming)}
         />
       </Suspense>
     );

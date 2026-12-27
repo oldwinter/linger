@@ -85,7 +85,10 @@ page is written and rejects a write that breaks them.
   not mention are kept unchanged, so an entry missing from the new evidence is
   never dropped. Do not re-add an existing entry without its ID. Never invent an
   ID; the application assigns new ones. Write new or updated text with
-  `[[source:<raw_ref>]]` citations, without a leading `- `.
+  `[[source:<raw_ref>]]` citations, without a leading `- `. Keep the citations
+  of facts you carry forward when editing or merging items. If an item no
+  longer applies, retract it by ID with a reason and add its replacement
+  with the new evidence. Do not carry forward deleted sources.
 - An items section shown with `at most N entries` keeps at most N entries. When
   an update would exceed it, merge the oldest entries into one dated summary
   that keeps their key facts and citations:

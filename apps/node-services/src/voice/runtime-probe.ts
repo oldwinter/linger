@@ -1,7 +1,8 @@
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { hasAsciiControlChars } from "./voice-hardening-lingerx.js";
 
 export const VOICE_RUNTIME_PACKAGE = "@linger/voice-runtime";
 export const VOICE_RUNTIME_WORKER_SPECIFIER = "@linger/voice-runtime/worker";
@@ -50,21 +51,40 @@ const NON_RETRYABLE_MODULE_ERROR_CODES: ReadonlySet<string> = new Set([
 export function nonRetryableVoiceWorkerErrorCode(
   error: unknown,
 ): string | undefined {
-  let current: unknown = error;
-  for (
-    let depth = 0;
-    depth < 4 && current !== null && current !== undefined;
-    depth += 1
-  ) {
-    if (typeof current !== "object") break;
-    const record = current as { code?: unknown; cause?: unknown };
+  const queue: unknown[] = [error];
+  const visited = new Set<unknown>();
+  let inspected = 0;
+  while (queue.length > 0 && inspected < 16) {
+    const current = queue.shift();
+    if (
+      current === null ||
+      current === undefined ||
+      typeof current !== "object" ||
+      visited.has(current)
+    ) {
+      continue;
+    }
+    visited.add(current);
+    inspected += 1;
+    const record = current as {
+      code?: unknown;
+      cause?: unknown;
+      errors?: unknown;
+    };
     if (
       typeof record.code === "string" &&
       NON_RETRYABLE_MODULE_ERROR_CODES.has(record.code)
     ) {
       return record.code;
     }
-    current = record.cause;
+    if (record.cause !== undefined) {
+      queue.push(record.cause);
+    }
+    if (Array.isArray(record.errors)) {
+      for (const nested of record.errors) {
+        queue.push(nested);
+      }
+    }
   }
   return undefined;
 }
@@ -74,17 +94,25 @@ export function isNonRetryableVoiceWorkerError(error: unknown): boolean {
   return nonRetryableVoiceWorkerErrorCode(error) !== undefined;
 }
 
+function safeTrimmedEnvPath(value: string | undefined): string | undefined {
+  const trimmed = value?.trim();
+  if (!trimmed || hasAsciiControlChars(trimmed)) return undefined;
+  return trimmed;
+}
+
 function candidateOptionalVoicePackDirs(
   env: NodeJS.ProcessEnv,
-  homeDir: string,
+  resolveHomeDir: () => string | undefined,
 ): string[] {
   const dirs: string[] = [];
   const pushUnique = (dir: string) => {
     const resolved = path.resolve(dir);
     if (!dirs.includes(resolved)) dirs.push(resolved);
   };
-  const explicitPacksDir = env.LINGER_OPTIONAL_PACKS_DIR?.trim();
-  const installExtensionsDir = env.LINGER_INSTALL_EXTENSIONS_DIR?.trim();
+  const explicitPacksDir = safeTrimmedEnvPath(env.LINGER_OPTIONAL_PACKS_DIR);
+  const installExtensionsDir = safeTrimmedEnvPath(
+    env.LINGER_INSTALL_EXTENSIONS_DIR,
+  );
   if (explicitPacksDir) {
     pushUnique(path.join(explicitPacksDir, "voice"));
     if (installExtensionsDir) {
@@ -95,15 +123,36 @@ function candidateOptionalVoicePackDirs(
   if (installExtensionsDir) {
     pushUnique(path.join(installExtensionsDir, "voice"));
   }
-  const lingerHome = env.LINGER_HOME?.trim();
+  const lingerHome = safeTrimmedEnvPath(env.LINGER_HOME);
   if (lingerHome) {
     pushUnique(path.join(lingerHome, "optional-packs", "voice"));
     pushUnique(path.join(lingerHome, "extensions", "voice"));
     return dirs;
   }
-  pushUnique(path.join(homeDir, ".lingerx", "optional-packs", "voice"));
-  pushUnique(path.join(homeDir, ".lingerx", "extensions", "voice"));
+  const homeDir = resolveHomeDir();
+  if (homeDir) {
+    pushUnique(path.join(homeDir, ".lingerx", "optional-packs", "voice"));
+    pushUnique(path.join(homeDir, ".lingerx", "extensions", "voice"));
+  }
   return dirs;
+}
+
+function defaultIsRegularFile(filePath: string): boolean {
+  if (!filePath || hasAsciiControlChars(filePath)) return false;
+  try {
+    return statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function defaultPathExists(filePath: string): boolean {
+  if (!filePath || hasAsciiControlChars(filePath)) return false;
+  try {
+    return existsSync(filePath);
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -123,26 +172,56 @@ export function resolveVoiceRuntime(
 ): ResolvedVoiceRuntime | undefined {
   const resolveSpecifier =
     options.resolveSpecifier ?? ((spec: string) => import.meta.resolve(spec));
-  const fileExists = options.fileExists ?? existsSync;
-  const homeDir = options.homeDir ?? os.homedir();
+  const checkEntryFile = (filePath: string): boolean => {
+    if (!filePath || hasAsciiControlChars(filePath)) return false;
+    if (options.fileExists) {
+      try {
+        return options.fileExists(filePath);
+      } catch {
+        return false;
+      }
+    }
+    return defaultIsRegularFile(filePath);
+  };
+  const checkPathExists = (filePath: string): boolean => {
+    if (!filePath || hasAsciiControlChars(filePath)) return false;
+    if (options.fileExists) {
+      try {
+        return options.fileExists(filePath);
+      } catch {
+        return false;
+      }
+    }
+    return defaultPathExists(filePath);
+  };
+  const resolveHomeDir = (): string | undefined => {
+    if (options.homeDir !== undefined) {
+      return safeTrimmedEnvPath(options.homeDir);
+    }
+    try {
+      return safeTrimmedEnvPath(os.homedir());
+    } catch {
+      return undefined;
+    }
+  };
 
   try {
     const resolvedUrl = resolveSpecifier(VOICE_RUNTIME_WORKER_SPECIFIER);
     const candidate = resolvedUrl.startsWith("file:")
       ? fileURLToPath(resolvedUrl)
       : path.resolve(resolvedUrl);
-    if (fileExists(candidate)) {
+    if (checkEntryFile(candidate)) {
       return { workerEntry: candidate, source: "package" };
     }
   } catch {
     // Package is absent from the main node_modules / V2 loader; probe overlays.
   }
 
-  const explicitRuntimeDir = env.LINGER_VOICE_RUNTIME_DIR?.trim();
+  const explicitRuntimeDir = safeTrimmedEnvPath(env.LINGER_VOICE_RUNTIME_DIR);
   if (explicitRuntimeDir) {
     const resolvedDir = path.resolve(explicitRuntimeDir);
     const candidate = path.join(resolvedDir, "dist", "main.js");
-    if (fileExists(candidate)) {
+    if (checkEntryFile(candidate)) {
       return {
         workerEntry: candidate,
         source: "env_dir",
@@ -151,11 +230,11 @@ export function resolveVoiceRuntime(
     }
   }
 
-  for (const packDir of candidateOptionalVoicePackDirs(env, homeDir)) {
+  for (const packDir of candidateOptionalVoicePackDirs(env, resolveHomeDir)) {
     const packNodeModules = path.join(packDir, "node_modules");
     const packageDir = path.join(packNodeModules, "@linger", "voice-runtime");
     const packagedEntry = path.join(packageDir, "dist", "main.js");
-    if (fileExists(packagedEntry)) {
+    if (checkEntryFile(packagedEntry)) {
       return {
         workerEntry: packagedEntry,
         source: "optional_pack",
@@ -165,12 +244,12 @@ export function resolveVoiceRuntime(
     }
     const flatDir = path.join(packDir, "voice-runtime");
     const flatEntry = path.join(flatDir, "dist", "main.js");
-    if (fileExists(flatEntry)) {
+    if (checkEntryFile(flatEntry)) {
       return {
         workerEntry: flatEntry,
         source: "optional_pack",
         voiceRuntimeDir: flatDir,
-        ...(fileExists(packNodeModules)
+        ...(checkPathExists(packNodeModules)
           ? { extraNodePath: packNodeModules }
           : {}),
       };

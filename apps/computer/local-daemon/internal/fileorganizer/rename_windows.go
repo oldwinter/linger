@@ -1,8 +1,10 @@
 package fileorganizer
 
 import (
+	"errors"
 	"fmt"
 	"os"
+	"runtime"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -45,8 +47,9 @@ func rename(from *os.File, source string, to *os.File, target string) error {
 	err = windows.NtCreateFile(&h, windows.DELETE|windows.FILE_READ_ATTRIBUTES, &oa, &status, nil, 0,
 		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, windows.FILE_OPEN,
 		windows.FILE_NON_DIRECTORY_FILE|windows.FILE_OPEN_REPARSE_POINT, 0, 0)
+	runtime.KeepAlive(from)
 	if err != nil {
-		return err
+		return classifyWindowsRenameErr(err)
 	}
 	defer windows.CloseHandle(h)
 	if _, err := checkedHandleInfo(h); err == errInvalid {
@@ -66,5 +69,23 @@ func rename(from *os.File, source string, to *os.File, target string) error {
 	}
 	data.RootDirectory = windows.Handle(to.Fd())
 	data.FileNameLength = uint32(copy(data.FileName[:], encoded[:len(encoded)-1]) * 2)
-	return windows.NtSetInformationFile(h, &status, (*byte)(unsafe.Pointer(&data)), uint32(unsafe.Offsetof(data.FileName))+data.FileNameLength, windows.FileRenameInformation)
+	err = windows.NtSetInformationFile(h, &status, (*byte)(unsafe.Pointer(&data)), uint32(unsafe.Offsetof(data.FileName))+data.FileNameLength, windows.FileRenameInformation)
+	runtime.KeepAlive(to)
+	return classifyWindowsRenameErr(err)
+}
+
+func classifyWindowsRenameErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	var status windows.NTStatus
+	if errors.As(err, &status) {
+		switch status {
+		case windows.STATUS_OBJECT_NAME_COLLISION:
+			return fmt.Errorf("%w: %w", errOccupied, err)
+		case windows.STATUS_OBJECT_NAME_NOT_FOUND, windows.STATUS_OBJECT_PATH_NOT_FOUND, windows.STATUS_FILE_IS_A_DIRECTORY:
+			return fmt.Errorf("%w: %w", errChanged, err)
+		}
+	}
+	return classifyRenameErr(err)
 }

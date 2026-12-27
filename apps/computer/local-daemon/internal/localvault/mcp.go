@@ -1,6 +1,7 @@
 package localvault
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -9,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -225,6 +227,7 @@ func (m *vaultMCPServer) close() error {
 }
 
 func (m *vaultMCPServer) handle(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	if r.URL.EscapedPath() != m.path || r.Header.Get("Origin") != "" {
 		http.Error(w, "Invalid local vault tool authority", http.StatusForbidden)
 		return
@@ -237,9 +240,17 @@ func (m *vaultMCPServer) handle(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Operation is no longer active", http.StatusGone)
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, 1024*1024+1))
-	if err != nil || len(body) > 1024*1024 {
+	if r.Body == nil {
 		http.Error(w, "Invalid MCP request", http.StatusBadRequest)
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, 1024*1024+1))
+	if err != nil {
+		http.Error(w, "Invalid MCP request", http.StatusBadRequest)
+		return
+	}
+	if len(body) > 1024*1024 {
+		http.Error(w, "MCP request exceeds size limit", http.StatusRequestEntityTooLarge)
 		return
 	}
 	var req struct {
@@ -252,13 +263,18 @@ func (m *vaultMCPServer) handle(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Invalid MCP envelope", http.StatusBadRequest)
 		return
 	}
-	if len(req.ID) == 0 {
+	trimmedID := bytes.TrimSpace(req.ID)
+	// Per JSON-RPC 2.0 section 4, omitted "id" is always a notification (HTTP 202).
+	// Also tolerate MCP clients sending explicit "id": null strictly on notifications/* methods,
+	// while still dispatching regular requests (e.g. tools/list) with explicit "id": null normally.
+	if len(trimmedID) == 0 || (bytes.Equal(trimmedID, []byte("null")) && strings.HasPrefix(req.Method, "notifications/")) {
 		w.WriteHeader(http.StatusAccepted)
 		return
 	}
 
 	var result any
 	var rpcErr error
+	rpcErrCode := -32602
 	switch req.Method {
 	case "initialize":
 		result = map[string]any{
@@ -284,7 +300,7 @@ func (m *vaultMCPServer) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		payload, callErr := m.dispatchTool(r.Context(), params.Name, params.Arguments)
 		if callErr != nil {
-			errText := callErr.Error()
+			errText := "[" + ErrCodeInternal + "] Local vault operation failed."
 			var ve *VaultError
 			if errors.As(callErr, &ve) {
 				errText = fmt.Sprintf("[%s] %s", ve.Code, ve.Message)
@@ -300,6 +316,7 @@ func (m *vaultMCPServer) handle(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	default:
+		rpcErrCode = -32601
 		rpcErr = fmt.Errorf("unsupported MCP method: %s", req.Method)
 	}
 
@@ -308,7 +325,7 @@ func (m *vaultMCPServer) handle(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"jsonrpc": "2.0",
 			"id":      req.ID,
-			"error":   map[string]any{"code": -32602, "message": rpcErr.Error()},
+			"error":   map[string]any{"code": rpcErrCode, "message": rpcErr.Error()},
 		})
 		return
 	}
@@ -319,7 +336,27 @@ func (m *vaultMCPServer) handle(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func decodeStrictToolArgs(raw json.RawMessage, dst any) error {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return errors.New("unexpected trailing JSON data")
+	}
+	return nil
+}
+
 func (m *vaultMCPServer) dispatchTool(ctx context.Context, name string, rawArgs json.RawMessage) (any, error) {
+	if strings.TrimSpace(name) == "" {
+		return nil, newVaultError(ErrCodeInvalidInput, "Tool name is required.", http.StatusBadRequest)
+	}
 	allowedTool := false
 	for _, t := range m.tools {
 		if t.Name == name {
@@ -334,31 +371,31 @@ func (m *vaultMCPServer) dispatchTool(ctx context.Context, name string, rawArgs 
 	switch name {
 	case ToolVaultSearch:
 		var args SearchRequest
-		if err := json.Unmarshal(rawArgs, &args); err != nil {
+		if err := decodeStrictToolArgs(rawArgs, &args); err != nil {
 			return nil, newVaultError(ErrCodeInvalidInput, "Invalid vault_search arguments.", http.StatusBadRequest)
 		}
 		return m.service.Search(ctx, args, m.allowedIDs)
 	case ToolVaultRead:
 		var args ReadRequest
-		if err := json.Unmarshal(rawArgs, &args); err != nil {
+		if err := decodeStrictToolArgs(rawArgs, &args); err != nil {
 			return nil, newVaultError(ErrCodeInvalidInput, "Invalid vault_read arguments.", http.StatusBadRequest)
 		}
 		return m.service.Read(ctx, args, m.allowedIDs)
 	case ToolVaultBacklinks:
 		var args BacklinksRequest
-		if err := json.Unmarshal(rawArgs, &args); err != nil {
+		if err := decodeStrictToolArgs(rawArgs, &args); err != nil {
 			return nil, newVaultError(ErrCodeInvalidInput, "Invalid vault_backlinks arguments.", http.StatusBadRequest)
 		}
 		return m.service.Backlinks(ctx, args, m.allowedIDs)
 	case ToolVaultOutline:
 		var args OutlineRequest
-		if err := json.Unmarshal(rawArgs, &args); err != nil {
+		if err := decodeStrictToolArgs(rawArgs, &args); err != nil {
 			return nil, newVaultError(ErrCodeInvalidInput, "Invalid vault_outline arguments.", http.StatusBadRequest)
 		}
 		return m.service.Outline(ctx, args, m.allowedIDs)
 	case ToolVaultAppendInbox:
 		var args AppendInboxRequest
-		if err := json.Unmarshal(rawArgs, &args); err != nil {
+		if err := decodeStrictToolArgs(rawArgs, &args); err != nil {
 			return nil, newVaultError(ErrCodeInvalidInput, "Invalid vault_append_inbox arguments.", http.StatusBadRequest)
 		}
 		return m.service.AppendInbox(ctx, args, m.allowedIDs)

@@ -58,24 +58,31 @@ export function matchStaticMetricsForModel(
   model: Pick<LocalModel, "id" | "pi_model" | "name" | "display_name">,
   metricsView: LocalModelsStaticMetricsView | undefined,
 ): LocalModelStaticMetrics | undefined {
-  if (!metricsView?.available || metricsView.models.length === 0) {
+  const models = Array.isArray(metricsView?.models) ? metricsView.models : [];
+  if (!metricsView?.available || models.length === 0) {
     return undefined;
   }
-  const byId = metricsView.models.find(
-    (item) => item.id === model.id || item.catalog_id === model.id,
+  const byId = models.find(
+    (item) => item && (item.id === model.id || item.catalog_id === model.id),
   );
   if (byId) return byId;
   if (model.pi_model) {
-    const byPi = metricsView.models.find(
+    const byPi = models.find(
       (item) =>
-        item.pi_model && sameLocalPiModel(item.pi_model, model.pi_model),
+        item?.pi_model && sameLocalPiModel(item.pi_model, model.pi_model),
     );
     if (byPi) return byPi;
   }
   const targetName = (model.display_name || model.name).trim().toLowerCase();
   if (!targetName) return undefined;
-  return metricsView.models.find(
-    (item) => item.display_name.trim().toLowerCase() === targetName,
+  // Legacy rows can lack a catalog ID and a comparable Pi selector.
+  // A shared display name must not override an identity mismatch.
+  return models.find(
+    (item) =>
+      item &&
+      !item.catalog_id?.trim() &&
+      !(model.pi_model?.trim() && item.pi_model?.trim()) &&
+      (item.display_name ?? "").trim().toLowerCase() === targetName,
   );
 }
 
@@ -113,10 +120,11 @@ function SparkPointAvatar({
       ? agentIndex.byManagementId.get(point.agent_id)
       : undefined) ??
     (point.actor_id ? agentIndex.byActorId.get(point.actor_id) : undefined);
-  const resolvedActorId = matchedAgent?.actor.id ?? point.actor_id ?? undefined;
+  const resolvedActorId =
+    matchedAgent?.actor?.id ?? point.actor_id ?? undefined;
   const record = useAgentAvatarRecord(resolvedActorId);
   const displayName =
-    matchedAgent?.actor.display_name || point.agent_name || "Agent";
+    matchedAgent?.actor?.display_name || point.agent_name || "Agent";
   const avatarKey = resolveAgentAvatarKey({
     actorId: resolvedActorId ?? point.agent_id ?? undefined,
     avatarKey: matchedAgent?.avatar_key ?? record?.avatarKey,
@@ -231,9 +239,11 @@ function StaticSparkline({
 
   const validPoints = useMemo(
     () =>
-      points.filter(
+      (Array.isArray(points) ? points : []).filter(
         (point) =>
-          typeof point.value === "number" && Number.isFinite(point.value),
+          Boolean(point) &&
+          typeof point.value === "number" &&
+          Number.isFinite(point.value),
       ),
     [points],
   );
@@ -489,10 +499,11 @@ function SparklineMetricCell({
   average: number | null | undefined;
   cellIndex: 0 | 1 | 2;
   label: string;
-  points: readonly LocalModelMetricPoint[];
+  points: readonly LocalModelMetricPoint[] | null | undefined;
   unit: string;
   valueText: string;
 }) {
+  const safePoints = Array.isArray(points) ? points : [];
   return (
     <div className={cn(PERF_CELL_BASE, PERF_CELL_POSITION[cellIndex])}>
       <span className="text-xs leading-4 font-medium text-foreground">
@@ -512,11 +523,11 @@ function SparklineMetricCell({
           </span>
         </div>
         <div className="flex shrink-0 items-center justify-end">
-          {points.length > 0 ? (
+          {safePoints.length > 0 ? (
             <StaticSparkline
               agentIndex={agentIndex}
               average={average}
-              points={points}
+              points={safePoints}
               unit={unit}
             />
           ) : (
@@ -543,11 +554,13 @@ export function LocalModelPerformanceSection({
   const agentIndex = useMemo<AgentDirectoryIndex>(() => {
     const byManagementId = new Map<string, TeamHubTenantAgent>();
     const byActorId = new Map<string, TeamHubTenantAgent>();
-    for (const agent of agents) {
+    const safeAgents = Array.isArray(agents) ? agents : [];
+    for (const agent of safeAgents) {
+      if (!agent) continue;
       if (agent.agent_management_id) {
         byManagementId.set(agent.agent_management_id, agent);
       }
-      if (agent.actor.id) {
+      if (agent.actor?.id) {
         byActorId.set(agent.actor.id, agent);
       }
     }

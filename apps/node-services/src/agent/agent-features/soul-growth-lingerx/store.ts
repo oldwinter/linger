@@ -2,13 +2,21 @@
 
 import { randomUUID } from "node:crypto";
 import {
+  chmodSync,
   closeSync,
   constants as fsConstants,
   fstatSync,
+  fsyncSync,
   lstatSync,
+  mkdirSync,
   openSync,
+  readdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+  type Dirent,
 } from "node:fs";
 import {
   chmod,
@@ -19,7 +27,6 @@ import {
   realpath,
   rename,
   unlink,
-  writeFile,
 } from "node:fs/promises";
 import path from "node:path";
 
@@ -51,9 +58,13 @@ export const MAX_SOUL_GROWTH_EVERY_DAYS = 60;
 export const MAX_STORED_DIRECT_MESSAGES = 400;
 export const MAX_DIRECT_MESSAGE_CHARS = 500;
 export const MAX_CONVERSATION_TOTAL_CHARS = 24_000;
+export const MAX_PERSISTED_AGENT_INSTRUCTIONS_RUNES = 50_000;
 
 const TENANTS_DIRNAME = "tenants";
+const REGISTRY_FILENAME = "registry.json";
 const MAX_RENAME_RACE_RETRIES = 3;
+const OWNERSHIP_CACHE_TTL_MS = 5_000;
+const MAX_OWNERSHIP_SCAN_TENANTS = 256;
 const NOFOLLOW_FLAG =
   typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0;
 
@@ -97,6 +108,35 @@ export interface SoulGrowthStateFile {
   readonly version: 1;
   readonly config: SoulGrowthConfig;
   readonly agents: Readonly<Record<string, SoulGrowthAgentState>>;
+}
+
+export interface SoulGrowthPersistedAgentRegistration {
+  readonly rawAgentId?: string;
+  readonly agentName?: string;
+  readonly agentInstructions?: string;
+  readonly agentType?: "anotherme" | "general";
+  readonly ownerActorId?: string;
+  readonly computerId?: string;
+  readonly localModel?: string;
+  readonly registeredAt: string;
+}
+
+export interface SoulGrowthRegistryFile {
+  readonly version: 1;
+  readonly tenantId?: string;
+  readonly agents: Readonly<
+    Record<string, SoulGrowthPersistedAgentRegistration>
+  >;
+}
+
+export interface ParsedSoulGrowthRegistryResult {
+  readonly status: "missing" | "valid" | "corrupt";
+  readonly valid: boolean;
+  readonly file: SoulGrowthRegistryFile;
+}
+
+export interface UpsertRegisteredAgentOptions {
+  readonly onCorruptQuarantined?: (backupFilename: string) => void;
 }
 
 export interface SoulGrowthDirectMessage {
@@ -170,6 +210,14 @@ function sanitizeOptionalString(
   return truncateRunes(trimmed, maxLength);
 }
 
+function sanitizePersistedAgentInstructions(
+  value: unknown,
+): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const withoutNull = value.includes("\0") ? value.replaceAll("\0", "") : value;
+  return truncateRunes(withoutNull, MAX_PERSISTED_AGENT_INSTRUCTIONS_RUNES);
+}
+
 function sanitizeAgentState(raw: unknown): SoulGrowthAgentState {
   if (!isPlainRecord(raw)) return {};
   const outcome =
@@ -198,8 +246,8 @@ function sanitizeAgentState(raw: unknown): SoulGrowthAgentState {
   };
 }
 
-function parseStateFile(rawText: string): SoulGrowthStateFile {
-  const fallback: SoulGrowthStateFile = {
+function emptyStateFile(): SoulGrowthStateFile {
+  return {
     version: 1,
     config: {
       enabled: DEFAULT_SOUL_GROWTH_ENABLED,
@@ -207,13 +255,37 @@ function parseStateFile(rawText: string): SoulGrowthStateFile {
     },
     agents: Object.create(null) as Record<string, SoulGrowthAgentState>,
   };
+}
+
+function emptyRegistryFile(): SoulGrowthRegistryFile {
+  return {
+    version: 1,
+    agents: Object.create(null) as Record<
+      string,
+      SoulGrowthPersistedAgentRegistration
+    >,
+  };
+}
+
+function parseStateFileWithValidity(rawText: string): {
+  readonly valid: boolean;
+  readonly file: SoulGrowthStateFile;
+} {
+  const fallback = emptyStateFile();
   let parsed: unknown;
   try {
     parsed = JSON.parse(rawText);
   } catch {
-    return fallback;
+    return { valid: false, file: fallback };
   }
-  if (!isPlainRecord(parsed)) return fallback;
+  if (!isPlainRecord(parsed)) return { valid: false, file: fallback };
+  const hasRecognizedShape =
+    parsed.version === 1 ||
+    isPlainRecord(parsed.config) ||
+    isPlainRecord(parsed.agents);
+  if (!hasRecognizedShape) {
+    return { valid: false, file: fallback };
+  }
 
   const rawConfig = isPlainRecord(parsed.config) ? parsed.config : {};
   const config: SoulGrowthConfig = {
@@ -231,7 +303,119 @@ function parseStateFile(rawText: string): SoulGrowthStateFile {
       agents[key] = sanitizeAgentState(value);
     }
   }
-  return { version: 1, config, agents };
+  return { valid: true, file: { version: 1, config, agents } };
+}
+
+function parseStateFile(rawText: string): SoulGrowthStateFile {
+  return parseStateFileWithValidity(rawText).file;
+}
+
+function sanitizePersistedAgentRegistration(
+  raw: unknown,
+): SoulGrowthPersistedAgentRegistration | undefined {
+  if (!isPlainRecord(raw)) return undefined;
+  const registeredAt = sanitizeOptionalString(raw.registeredAt, 64);
+  if (!registeredAt) return undefined;
+  const rawAgentId =
+    typeof raw.rawAgentId === "string" &&
+    isValidSoulGrowthAgentId(raw.rawAgentId)
+      ? raw.rawAgentId
+      : undefined;
+  const agentName = sanitizeOptionalString(raw.agentName, 160);
+  const agentInstructions = sanitizePersistedAgentInstructions(
+    raw.agentInstructions,
+  );
+  const agentType =
+    raw.agentType === "anotherme" || raw.agentType === "general"
+      ? raw.agentType
+      : undefined;
+  const ownerActorId = sanitizeOptionalString(raw.ownerActorId, 160);
+  const computerId = sanitizeOptionalString(raw.computerId, 160);
+  const localModel = sanitizeOptionalString(raw.localModel, 200);
+  return {
+    ...(rawAgentId ? { rawAgentId } : {}),
+    ...(agentName ? { agentName } : {}),
+    ...(agentInstructions !== undefined ? { agentInstructions } : {}),
+    ...(agentType ? { agentType } : {}),
+    ...(ownerActorId ? { ownerActorId } : {}),
+    ...(computerId ? { computerId } : {}),
+    ...(localModel ? { localModel } : {}),
+    registeredAt,
+  };
+}
+
+function parseRegistryFile(
+  rawText: string,
+  expectedTenantId?: string,
+): ParsedSoulGrowthRegistryResult {
+  const fallback = emptyRegistryFile();
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    return { status: "corrupt", valid: false, file: fallback };
+  }
+  if (
+    !isPlainRecord(parsed) ||
+    parsed.version !== 1 ||
+    !isPlainRecord(parsed.agents)
+  ) {
+    return { status: "corrupt", valid: false, file: fallback };
+  }
+  if (parsed.tenantId !== undefined) {
+    if (
+      typeof parsed.tenantId !== "string" ||
+      !isValidSoulGrowthTenantId(parsed.tenantId) ||
+      (expectedTenantId !== undefined && parsed.tenantId !== expectedTenantId)
+    ) {
+      return { status: "corrupt", valid: false, file: fallback };
+    }
+  }
+
+  const agents = Object.create(null) as Record<
+    string,
+    SoulGrowthPersistedAgentRegistration
+  >;
+  for (const [key, value] of Object.entries(parsed.agents)) {
+    if (!isValidSoulGrowthAgentId(key)) continue;
+    const entry = sanitizePersistedAgentRegistration(value);
+    if (!entry) continue;
+    agents[key] = entry;
+  }
+  return {
+    status: "valid",
+    valid: true,
+    file: {
+      version: 1,
+      ...(typeof parsed.tenantId === "string"
+        ? { tenantId: parsed.tenantId }
+        : {}),
+      agents,
+    },
+  };
+}
+
+function isValidMessagesFile(rawText: string): boolean {
+  try {
+    return Array.isArray(JSON.parse(rawText));
+  } catch {
+    return false;
+  }
+}
+
+function samePersistedRegistrationMetadata(
+  left: SoulGrowthPersistedAgentRegistration,
+  right: SoulGrowthPersistedAgentRegistration,
+): boolean {
+  return (
+    left.rawAgentId === right.rawAgentId &&
+    left.agentName === right.agentName &&
+    left.agentInstructions === right.agentInstructions &&
+    left.agentType === right.agentType &&
+    left.ownerActorId === right.ownerActorId &&
+    left.computerId === right.computerId &&
+    left.localModel === right.localModel
+  );
 }
 
 function parseMessagesFile(rawText: string): SoulGrowthDirectMessage[] {
@@ -254,14 +438,18 @@ function parseMessagesFile(rawText: string): SoulGrowthDirectMessage[] {
   return items.slice(-MAX_STORED_DIRECT_MESSAGES);
 }
 
-function assertSafeFilename(filename: string): void {
-  if (
+function isSafeFilename(filename: string): boolean {
+  return !(
     !filename ||
     filename.includes("..") ||
     filename.includes("/") ||
     filename.includes("\\") ||
     filename.includes("\0")
-  ) {
+  );
+}
+
+function assertSafeFilename(filename: string): void {
+  if (!isSafeFilename(filename)) {
     throw new RangeError("Soul-growth filename escaped tenant directory");
   }
 }
@@ -289,6 +477,11 @@ export class SoulGrowthStore {
   readonly #rootDir: string;
   readonly #beforeAtomicRenameForTest?: (targetPath: string) => Promise<void>;
   #writeQueue: Promise<void> = Promise.resolve();
+  #ownershipCache?: {
+    readonly cachedAtMs: number;
+    readonly tenantsDirMtimeMs: number;
+    readonly ownersByAgent: ReadonlyMap<string, ReadonlySet<string>>;
+  };
 
   constructor(rootDir: string, options: SoulGrowthStoreOptions = {}) {
     if (!rootDir || !rootDir.trim()) {
@@ -296,6 +489,36 @@ export class SoulGrowthStore {
     }
     this.#rootDir = path.resolve(rootDir);
     this.#beforeAtomicRenameForTest = options.beforeAtomicRenameForTest;
+  }
+
+  #invalidateOwnershipCache(): void {
+    this.#ownershipCache = undefined;
+  }
+
+  #findExactDirEntrySync(
+    parentDir: string,
+    expectedName: string,
+  ): Dirent | undefined {
+    const entries = readdirSync(parentDir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (entry.name === expectedName) {
+        return entry;
+      }
+    }
+    return undefined;
+  }
+
+  async #findExactDirEntry(
+    parentDir: string,
+    expectedName: string,
+  ): Promise<Dirent | undefined> {
+    const entries = await readdir(parentDir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (entry.name === expectedName) {
+        return entry;
+      }
+    }
+    return undefined;
   }
 
   get rootDir(): string {
@@ -345,6 +568,160 @@ export class SoulGrowthStore {
     await chmod(dirPath, 0o700).catch(() => undefined);
   }
 
+  #ensureSafeDirSync(dirPath: string): void {
+    try {
+      this.#assertNonSymlinkDirSync(dirPath);
+    } catch (error) {
+      if (!isEnoent(error)) throw error;
+      mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+      this.#assertNonSymlinkDirSync(dirPath);
+    }
+    try {
+      chmodSync(dirPath, 0o700);
+    } catch {
+      // Ignore chmod errors on platforms without POSIX permission bits.
+    }
+  }
+
+  #ensureTenantDirSync(rawTenantId: string): string {
+    const tenantId = assertValidSoulGrowthTenantId(rawTenantId);
+    this.#ensureSafeDirSync(this.#rootDir);
+    const realRoot = realpathSync(this.#rootDir);
+
+    const tenantsDir = path.join(realRoot, TENANTS_DIRNAME);
+    this.#ensureSafeDirSync(tenantsDir);
+
+    const tenantDir = path.resolve(tenantsDir, tenantId);
+    const relTenant = path.relative(tenantsDir, tenantDir);
+    if (
+      !relTenant ||
+      relTenant.startsWith("..") ||
+      path.isAbsolute(relTenant) ||
+      relTenant.includes(path.sep)
+    ) {
+      throw new RangeError("Soul-growth tenant path escaped storage root");
+    }
+    const exactEntry = this.#findExactDirEntrySync(tenantsDir, tenantId);
+    if (exactEntry) {
+      if (exactEntry.isSymbolicLink() || !exactEntry.isDirectory()) {
+        throw new SoulGrowthSymlinkError(
+          "Refusing to traverse symlink or non-directory in soul-growth dir",
+        );
+      }
+      this.#ensureSafeDirSync(tenantDir);
+      return tenantDir;
+    }
+    // No exact case-sensitive entry exists: guard against case-insensitive FS alias collision.
+    try {
+      const collisionInfo = lstatSync(tenantDir);
+      if (collisionInfo.isSymbolicLink() || !collisionInfo.isDirectory()) {
+        throw new SoulGrowthSymlinkError(
+          "Refusing to traverse symlink or non-directory in soul-growth dir",
+        );
+      }
+      throw new RangeError("Case-insensitive tenant directory collision");
+    } catch (error) {
+      if (!isEnoent(error)) throw error;
+    }
+    this.#ensureSafeDirSync(tenantDir);
+    return tenantDir;
+  }
+
+  #writeAtomicFileSync(
+    rawTenantId: string,
+    filename: string,
+    content: string,
+  ): void {
+    assertSafeFilename(filename);
+    const tenantDir = this.#ensureTenantDirSync(rawTenantId);
+    const targetPath = path.resolve(tenantDir, filename);
+    const relative = path.relative(tenantDir, targetPath);
+    if (
+      !relative ||
+      relative.startsWith("..") ||
+      path.isAbsolute(relative) ||
+      relative.includes(path.sep)
+    ) {
+      throw new RangeError("Soul-growth path escaped tenant directory");
+    }
+    const assertTargetNotSymlink = (): void => {
+      const exactEntry = this.#findExactDirEntrySync(tenantDir, filename);
+      if (exactEntry) {
+        if (exactEntry.isSymbolicLink() || !exactEntry.isFile()) {
+          throw new SoulGrowthSymlinkError(
+            "Refusing to access non-regular file in soul-growth dir",
+          );
+        }
+      } else {
+        try {
+          const info = lstatSync(targetPath);
+          if (info.isSymbolicLink() || !info.isFile()) {
+            throw new SoulGrowthSymlinkError(
+              "Refusing to access non-regular file in soul-growth dir",
+            );
+          }
+          throw new RangeError("Case-insensitive filename collision");
+        } catch (error) {
+          if (!isEnoent(error)) {
+            throw error;
+          }
+        }
+      }
+      try {
+        const info = lstatSync(targetPath);
+        if (info.isSymbolicLink() || !info.isFile()) {
+          throw new SoulGrowthSymlinkError(
+            "Refusing to access non-regular file in soul-growth dir",
+          );
+        }
+      } catch (error) {
+        if (!isEnoent(error)) {
+          throw error;
+        }
+      }
+    };
+    assertTargetNotSymlink();
+
+    const tempPath = path.join(
+      tenantDir,
+      `.${filename}.${process.pid}.${randomUUID()}.tmp`,
+    );
+    let moved = false;
+    try {
+      const fd = openSync(
+        tempPath,
+        fsConstants.O_WRONLY |
+          fsConstants.O_CREAT |
+          fsConstants.O_EXCL |
+          NOFOLLOW_FLAG,
+        0o600,
+      );
+      try {
+        writeFileSync(fd, content, "utf8");
+        fsyncSync(fd);
+      } finally {
+        closeSync(fd);
+      }
+      try {
+        chmodSync(tempPath, 0o600);
+      } catch {
+        // Ignore chmod errors on platforms without POSIX permission bits.
+      }
+      assertTargetNotSymlink();
+      renameSync(tempPath, targetPath);
+      moved = true;
+      this.#invalidateOwnershipCache();
+    } finally {
+      if (!moved) {
+        try {
+          unlinkSync(tempPath);
+        } catch {
+          // Best-effort temp cleanup.
+        }
+      }
+    }
+  }
+
   async #ensureTenantDir(rawTenantId: string): Promise<string> {
     const tenantId = assertValidSoulGrowthTenantId(rawTenantId);
     await this.#ensureSafeDir(this.#rootDir);
@@ -362,6 +739,28 @@ export class SoulGrowthStore {
       relTenant.includes(path.sep)
     ) {
       throw new RangeError("Soul-growth tenant path escaped storage root");
+    }
+    const exactEntry = await this.#findExactDirEntry(tenantsDir, tenantId);
+    if (exactEntry) {
+      if (exactEntry.isSymbolicLink() || !exactEntry.isDirectory()) {
+        throw new SoulGrowthSymlinkError(
+          "Refusing to traverse symlink or non-directory in soul-growth dir",
+        );
+      }
+      await this.#ensureSafeDir(tenantDir);
+      return tenantDir;
+    }
+    // No exact case-sensitive entry exists: guard against case-insensitive FS alias collision.
+    try {
+      const collisionInfo = await lstat(tenantDir);
+      if (collisionInfo.isSymbolicLink() || !collisionInfo.isDirectory()) {
+        throw new SoulGrowthSymlinkError(
+          "Refusing to traverse symlink or non-directory in soul-growth dir",
+        );
+      }
+      throw new RangeError("Case-insensitive tenant directory collision");
+    } catch (error) {
+      if (!isEnoent(error)) throw error;
     }
     await this.#ensureSafeDir(tenantDir);
     return tenantDir;
@@ -385,6 +784,14 @@ export class SoulGrowthStore {
     } catch (error) {
       if (isEnoent(error)) return undefined;
       throw error;
+    }
+
+    const exactEntry = await this.#findExactDirEntry(tenantsDir, tenantId);
+    if (!exactEntry) return undefined;
+    if (exactEntry.isSymbolicLink() || !exactEntry.isDirectory()) {
+      throw new SoulGrowthSymlinkError(
+        "Refusing to traverse symlink or non-directory in soul-growth dir",
+      );
     }
 
     const tenantDir = path.resolve(tenantsDir, tenantId);
@@ -424,6 +831,14 @@ export class SoulGrowthStore {
       throw error;
     }
 
+    const exactEntry = this.#findExactDirEntrySync(tenantsDir, tenantId);
+    if (!exactEntry) return undefined;
+    if (exactEntry.isSymbolicLink() || !exactEntry.isDirectory()) {
+      throw new SoulGrowthSymlinkError(
+        "Refusing to traverse symlink or non-directory in soul-growth dir",
+      );
+    }
+
     const tenantDir = path.resolve(tenantsDir, tenantId);
     const relTenant = path.relative(tenantsDir, tenantDir);
     if (
@@ -459,6 +874,28 @@ export class SoulGrowthStore {
     ) {
       throw new RangeError("Soul-growth path escaped tenant directory");
     }
+    const exactEntry = await this.#findExactDirEntry(tenantDir, filename);
+    if (exactEntry) {
+      if (exactEntry.isSymbolicLink() || !exactEntry.isFile()) {
+        throw new SoulGrowthSymlinkError(
+          "Refusing to access non-regular file in soul-growth dir",
+        );
+      }
+    } else {
+      try {
+        const info = await lstat(targetPath);
+        if (info.isSymbolicLink() || !info.isFile()) {
+          throw new SoulGrowthSymlinkError(
+            "Refusing to access non-regular file in soul-growth dir",
+          );
+        }
+        throw new RangeError("Case-insensitive filename collision");
+      } catch (error) {
+        if (!isEnoent(error)) {
+          throw error;
+        }
+      }
+    }
     try {
       const info = await lstat(targetPath);
       if (info.isSymbolicLink() || !info.isFile()) {
@@ -481,6 +918,13 @@ export class SoulGrowthStore {
     assertSafeFilename(filename);
     const tenantDir = await this.#resolveExistingTenantDir(rawTenantId);
     if (!tenantDir) return undefined;
+    const exactEntry = await this.#findExactDirEntry(tenantDir, filename);
+    if (!exactEntry) return undefined;
+    if (exactEntry.isSymbolicLink() || !exactEntry.isFile()) {
+      throw new SoulGrowthSymlinkError(
+        "Refusing to read non-regular file in soul-growth dir",
+      );
+    }
     const targetPath = path.resolve(tenantDir, filename);
     const relative = path.relative(tenantDir, targetPath);
     if (
@@ -527,7 +971,8 @@ export class SoulGrowthStore {
   /**
    * Synchronous symlink-safe file reader for `prepareInput` cache hydration.
    * Verifies every path segment (`rootDir` -> `tenants` -> `<tenantId>` ->
-   * `<filename>`) via `lstatSync` and opens with `O_NOFOLLOW` + `fstatSync`.
+   * `<filename>`) via exact directory entry matching + `lstatSync` and opens
+   * with `O_NOFOLLOW` + `fstatSync`.
    */
   readTextIfExistsSync(
     rawTenantId: string,
@@ -536,6 +981,13 @@ export class SoulGrowthStore {
     assertSafeFilename(filename);
     const tenantDir = this.#resolveExistingTenantDirSync(rawTenantId);
     if (!tenantDir) return undefined;
+    const exactEntry = this.#findExactDirEntrySync(tenantDir, filename);
+    if (!exactEntry) return undefined;
+    if (exactEntry.isSymbolicLink() || !exactEntry.isFile()) {
+      throw new SoulGrowthSymlinkError(
+        "Refusing to read non-regular file in soul-growth dir",
+      );
+    }
     const targetPath = path.resolve(tenantDir, filename);
     const relative = path.relative(tenantDir, targetPath);
     if (
@@ -576,6 +1028,26 @@ export class SoulGrowthStore {
     }
   }
 
+  async #writeTempFileAndSync(
+    tempPath: string,
+    content: string,
+  ): Promise<void> {
+    const handle = await open(
+      tempPath,
+      fsConstants.O_WRONLY |
+        fsConstants.O_CREAT |
+        fsConstants.O_EXCL |
+        NOFOLLOW_FLAG,
+      0o600,
+    );
+    try {
+      await handle.writeFile(content, "utf8");
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+  }
+
   async #writeAtomicFile(
     rawTenantId: string,
     filename: string,
@@ -589,10 +1061,11 @@ export class SoulGrowthStore {
     );
     let moved = false;
     try {
-      await writeFile(tempPath, content, { encoding: "utf8", mode: 0o600 });
+      await this.#writeTempFileAndSync(tempPath, content);
       await chmod(tempPath, 0o600).catch(() => undefined);
       await rename(tempPath, targetPath);
       moved = true;
+      this.#invalidateOwnershipCache();
     } finally {
       if (!moved) {
         await unlink(tempPath).catch(() => undefined);
@@ -608,6 +1081,377 @@ export class SoulGrowthStore {
   readStateSync(rawTenantId: string): SoulGrowthStateFile {
     const raw = this.readTextIfExistsSync(rawTenantId, "state.json");
     return raw === undefined ? parseStateFile("") : parseStateFile(raw);
+  }
+
+  readRegistrySync(rawTenantId: string): ParsedSoulGrowthRegistryResult {
+    const tenantId = assertValidSoulGrowthTenantId(rawTenantId);
+    const raw = this.readTextIfExistsSync(tenantId, REGISTRY_FILENAME);
+    if (raw === undefined) {
+      return { status: "missing", valid: false, file: emptyRegistryFile() };
+    }
+    return parseRegistryFile(raw, tenantId);
+  }
+
+  hasRegistryFileSync(rawTenantId: string): boolean {
+    const tenantId = assertValidSoulGrowthTenantId(rawTenantId);
+    const tenantDir = this.#resolveExistingTenantDirSync(tenantId);
+    if (!tenantDir) return false;
+    const entry = this.#findExactDirEntrySync(tenantDir, REGISTRY_FILENAME);
+    if (!entry) return false;
+    if (entry.isSymbolicLink() || !entry.isFile()) {
+      throw new SoulGrowthSymlinkError(
+        "Refusing to access non-regular file in soul-growth dir",
+      );
+    }
+    return true;
+  }
+
+  readPersistedAgentSync(
+    rawTenantId: string,
+    rawAgentId: string,
+  ): SoulGrowthPersistedAgentRegistration | undefined {
+    const tenantId = assertValidSoulGrowthTenantId(rawTenantId);
+    const agentId = assertValidSoulGrowthAgentId(rawAgentId);
+    const registry = this.readRegistrySync(tenantId);
+    if (!registry.valid) return undefined;
+    if (!Object.prototype.hasOwnProperty.call(registry.file.agents, agentId)) {
+      return undefined;
+    }
+    return registry.file.agents[agentId];
+  }
+
+  /**
+   * Atomically persists one registered agent's ownership, guardrail
+   * instructions, and routing metadata into `<tenantId>/registry.json`.
+   * Returns `false` without touching disk when an identical record is already
+   * persisted. If an existing `registry.json` is corrupted, atomically
+   * quarantines it to `registry.json.corrupt-<ts>-<id>` instead of silently
+   * discarding its contents.
+   */
+  upsertRegisteredAgentSync(
+    rawTenantId: string,
+    rawAgentId: string,
+    metadata: Omit<SoulGrowthPersistedAgentRegistration, "registeredAt">,
+    nowIso: string = new Date().toISOString(),
+    options?: UpsertRegisteredAgentOptions,
+  ): boolean {
+    const tenantId = assertValidSoulGrowthTenantId(rawTenantId);
+    const agentId = assertValidSoulGrowthAgentId(rawAgentId);
+    const current = this.readRegistrySync(tenantId);
+    const existing = current.valid ? current.file.agents[agentId] : undefined;
+
+    const mergedRaw: Record<string, unknown> = {
+      ...(existing ?? {}),
+      ...(metadata.rawAgentId !== undefined
+        ? { rawAgentId: metadata.rawAgentId }
+        : {}),
+      ...(metadata.agentName !== undefined
+        ? { agentName: metadata.agentName }
+        : {}),
+      ...(metadata.agentInstructions !== undefined
+        ? { agentInstructions: metadata.agentInstructions }
+        : {}),
+      ...(metadata.agentType !== undefined
+        ? { agentType: metadata.agentType }
+        : {}),
+      ...(metadata.ownerActorId !== undefined
+        ? { ownerActorId: metadata.ownerActorId }
+        : {}),
+      ...(metadata.computerId !== undefined
+        ? { computerId: metadata.computerId }
+        : {}),
+      ...(metadata.localModel !== undefined
+        ? { localModel: metadata.localModel }
+        : {}),
+      registeredAt: existing?.registeredAt ?? nowIso,
+    };
+    const nextEntry = sanitizePersistedAgentRegistration(mergedRaw);
+    if (!nextEntry) return false;
+
+    if (
+      existing &&
+      samePersistedRegistrationMetadata(existing, nextEntry) &&
+      current.valid &&
+      current.file.tenantId === tenantId
+    ) {
+      return false;
+    }
+
+    if (current.status === "corrupt") {
+      const tenantDir = this.#resolveExistingTenantDirSync(tenantId);
+      if (tenantDir) {
+        const corruptEntry = this.#findExactDirEntrySync(
+          tenantDir,
+          REGISTRY_FILENAME,
+        );
+        if (
+          corruptEntry &&
+          !corruptEntry.isSymbolicLink() &&
+          corruptEntry.isFile()
+        ) {
+          const backupName = `${REGISTRY_FILENAME}.corrupt-${String(Date.now())}-${randomUUID().slice(0, 8)}`;
+          renameSync(
+            path.join(tenantDir, REGISTRY_FILENAME),
+            path.join(tenantDir, backupName),
+          );
+          this.#invalidateOwnershipCache();
+          options?.onCorruptQuarantined?.(backupName);
+        }
+      }
+    }
+
+    const nextAgents = Object.create(null) as Record<
+      string,
+      SoulGrowthPersistedAgentRegistration
+    >;
+    if (current.valid) {
+      for (const [key, value] of Object.entries(current.file.agents)) {
+        nextAgents[key] = value;
+      }
+    }
+    nextAgents[agentId] = nextEntry;
+
+    const nextFile: SoulGrowthRegistryFile = {
+      version: 1,
+      tenantId,
+      agents: nextAgents,
+    };
+    this.#writeAtomicFileSync(
+      tenantId,
+      REGISTRY_FILENAME,
+      `${JSON.stringify(nextFile, null, 2)}\n`,
+    );
+    return true;
+  }
+
+  /**
+   * Returns true when `tenantId` has valid persisted non-symlink soul-growth
+   * state on disk. Corrupted JSON files fail closed (return false), and stray
+   * invalid filenames (e.g. `foo..md`) are safely skipped without breaking
+   * valid siblings.
+   */
+  hasPersistedTenantSync(rawTenantId: string): boolean {
+    const tenantId = assertValidSoulGrowthTenantId(rawTenantId);
+    const tenantDir = this.#resolveExistingTenantDirSync(tenantId);
+    if (!tenantDir) return false;
+
+    const registry = this.readRegistrySync(tenantId);
+    if (registry.valid && Object.keys(registry.file.agents).length > 0) {
+      return true;
+    }
+
+    const rawState = this.readTextIfExistsSync(tenantId, "state.json");
+    if (rawState !== undefined && parseStateFileWithValidity(rawState).valid) {
+      return true;
+    }
+
+    const entries = readdirSync(tenantDir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (entry.isSymbolicLink() || !entry.isFile()) continue;
+      if (!entry.name.endsWith(".md")) continue;
+      if (!isSafeFilename(entry.name)) continue;
+      const base = entry.name.slice(0, -3);
+      if (!isValidSoulGrowthAgentId(base)) continue;
+      // Confirm regular non-symlink target before authorizing tenant scope.
+      try {
+        if (this.readTextIfExistsSync(tenantId, entry.name) !== undefined) {
+          return true;
+        }
+      } catch (error) {
+        if (error instanceof SoulGrowthSymlinkError) throw error;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Returns true when `(tenantId, agentId)` has a valid persisted ownership
+   * record or non-symlink sidecar file on disk under `tenants/<tenantId>/`.
+   */
+  hasPersistedAgentSync(rawTenantId: string, rawAgentId: string): boolean {
+    const tenantId = assertValidSoulGrowthTenantId(rawTenantId);
+    const agentId = assertValidSoulGrowthAgentId(rawAgentId);
+    const tenantDir = this.#resolveExistingTenantDirSync(tenantId);
+    if (!tenantDir) return false;
+
+    const registry = this.readRegistrySync(tenantId);
+    if (
+      registry.valid &&
+      Object.prototype.hasOwnProperty.call(registry.file.agents, agentId)
+    ) {
+      return true;
+    }
+
+    const rawState = this.readTextIfExistsSync(tenantId, "state.json");
+    if (rawState !== undefined) {
+      const parsedState = parseStateFileWithValidity(rawState);
+      if (
+        parsedState.valid &&
+        Object.prototype.hasOwnProperty.call(parsedState.file.agents, agentId)
+      ) {
+        return true;
+      }
+    }
+
+    if (this.readTextIfExistsSync(tenantId, `${agentId}.md`) !== undefined) {
+      return true;
+    }
+
+    const rawMessages = this.readTextIfExistsSync(
+      tenantId,
+      `${agentId}.messages.json`,
+    );
+    if (rawMessages !== undefined && isValidMessagesFile(rawMessages)) {
+      return true;
+    }
+
+    return false;
+  }
+
+  #buildOwnershipIndexSync(
+    tenantsDir: string,
+    tenantsDirMtimeMs: number,
+  ): ReadonlyMap<string, ReadonlySet<string>> {
+    const nowMs = Date.now();
+    if (
+      this.#ownershipCache &&
+      this.#ownershipCache.tenantsDirMtimeMs === tenantsDirMtimeMs &&
+      nowMs - this.#ownershipCache.cachedAtMs < OWNERSHIP_CACHE_TTL_MS
+    ) {
+      return this.#ownershipCache.ownersByAgent;
+    }
+
+    const ownersByAgent = new Map<string, Set<string>>();
+    const recordOwner = (agentKey: string, ownerTenantId: string): void => {
+      let owners = ownersByAgent.get(agentKey);
+      if (!owners) {
+        owners = new Set<string>();
+        ownersByAgent.set(agentKey, owners);
+      }
+      owners.add(ownerTenantId);
+    };
+
+    const entries = readdirSync(tenantsDir, { withFileTypes: true });
+    let scannedTenants = 0;
+    for (const entry of entries) {
+      if (scannedTenants >= MAX_OWNERSHIP_SCAN_TENANTS) break;
+      if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
+      if (!isValidSoulGrowthTenantId(entry.name)) continue;
+      scannedTenants += 1;
+      const otherTenantId = entry.name;
+      try {
+        const registry = this.readRegistrySync(otherTenantId);
+        if (registry.valid) {
+          for (const [otherAgentId, meta] of Object.entries(
+            registry.file.agents,
+          )) {
+            recordOwner(otherAgentId, otherTenantId);
+            if (meta.rawAgentId) {
+              recordOwner(meta.rawAgentId, otherTenantId);
+            }
+          }
+        }
+
+        const rawState = this.readTextIfExistsSync(otherTenantId, "state.json");
+        if (rawState !== undefined) {
+          const parsedState = parseStateFileWithValidity(rawState);
+          if (parsedState.valid) {
+            for (const stateAgentId of Object.keys(parsedState.file.agents)) {
+              recordOwner(stateAgentId, otherTenantId);
+            }
+          }
+        }
+
+        const otherTenantDir = path.join(tenantsDir, otherTenantId);
+        const childEntries = readdirSync(otherTenantDir, {
+          withFileTypes: true,
+        });
+        for (const child of childEntries) {
+          if (child.isSymbolicLink() || !child.isFile()) continue;
+          if (!isSafeFilename(child.name)) continue;
+          if (child.name.endsWith(".md")) {
+            const base = child.name.slice(0, -3);
+            if (
+              isValidSoulGrowthAgentId(base) &&
+              this.readTextIfExistsSync(otherTenantId, child.name) !== undefined
+            ) {
+              recordOwner(base, otherTenantId);
+            }
+          } else if (child.name.endsWith(".messages.json")) {
+            const base = child.name.slice(0, -".messages.json".length);
+            if (isValidSoulGrowthAgentId(base)) {
+              const rawMessages = this.readTextIfExistsSync(
+                otherTenantId,
+                child.name,
+              );
+              if (
+                rawMessages !== undefined &&
+                isValidMessagesFile(rawMessages)
+              ) {
+                recordOwner(base, otherTenantId);
+              }
+            }
+          }
+        }
+      } catch {
+        // Ignore corrupted or symlinked sibling tenant entries.
+      }
+    }
+
+    this.#ownershipCache = {
+      cachedAtMs: nowMs,
+      tenantsDirMtimeMs,
+      ownersByAgent,
+    };
+    return ownersByAgent;
+  }
+
+  /**
+   * Checks whether `agentId` (or any persisted `rawAgentId`) is already owned
+   * by a different valid tenant on disk so cross-tenant requests fail closed
+   * with 403 instead of silently leaking or claiming ownership. Uses a bounded
+   * short-lived ownership index invalidated on every store write so repeated
+   * unauthorized requests do not walk all tenant directories synchronously.
+   */
+  isAgentOwnedByOtherTenantSync(
+    rawTenantId: string,
+    rawAgentId: string,
+  ): boolean {
+    const tenantId = assertValidSoulGrowthTenantId(rawTenantId);
+    const agentId = assertValidSoulGrowthAgentId(rawAgentId);
+
+    try {
+      this.#assertNonSymlinkDirSync(this.#rootDir);
+    } catch (error) {
+      if (isEnoent(error)) return false;
+      throw error;
+    }
+    const realRoot = realpathSync(this.#rootDir);
+    const tenantsDir = path.join(realRoot, TENANTS_DIRNAME);
+    let tenantsDirInfo;
+    try {
+      tenantsDirInfo = lstatSync(tenantsDir);
+      if (tenantsDirInfo.isSymbolicLink() || !tenantsDirInfo.isDirectory()) {
+        throw new SoulGrowthSymlinkError(
+          "Refusing to traverse symlink or non-directory in soul-growth dir",
+        );
+      }
+    } catch (error) {
+      if (isEnoent(error)) return false;
+      throw error;
+    }
+
+    const owners = this.#buildOwnershipIndexSync(
+      tenantsDir,
+      tenantsDirInfo.mtimeMs,
+    ).get(agentId);
+    if (!owners) return false;
+    for (const ownerTenantId of owners) {
+      if (ownerTenantId !== tenantId) {
+        return true;
+      }
+    }
+    return false;
   }
 
   async #writeStateUnlocked(
@@ -750,10 +1594,10 @@ export class SoulGrowthStore {
         );
         let moved = false;
         try {
-          await writeFile(tempPath, renderTraitsMarkdown(result.doc), {
-            encoding: "utf8",
-            mode: 0o600,
-          });
+          await this.#writeTempFileAndSync(
+            tempPath,
+            renderTraitsMarkdown(result.doc),
+          );
           await chmod(tempPath, 0o600).catch(() => undefined);
 
           if (this.#beforeAtomicRenameForTest) {
@@ -770,6 +1614,7 @@ export class SoulGrowthStore {
 
           await rename(tempPath, targetPath);
           moved = true;
+          this.#invalidateOwnershipCache();
           if (result.status === "added" && sawPostReadRace) {
             return {
               ...result,
@@ -1041,10 +1886,21 @@ export class SoulGrowthStore {
       if (!isValidSoulGrowthTenantId(entry.name)) continue;
       const tenantId = entry.name;
       try {
+        const seen = new Set<string>();
         const stateFile = await this.readState(tenantId);
         for (const agentId of Object.keys(stateFile.agents)) {
-          if (isValidSoulGrowthAgentId(agentId)) {
+          if (isValidSoulGrowthAgentId(agentId) && !seen.has(agentId)) {
+            seen.add(agentId);
             scopes.push({ tenantId, agentId });
+          }
+        }
+        const registry = this.readRegistrySync(tenantId);
+        if (registry.valid) {
+          for (const agentId of Object.keys(registry.file.agents)) {
+            if (isValidSoulGrowthAgentId(agentId) && !seen.has(agentId)) {
+              seen.add(agentId);
+              scopes.push({ tenantId, agentId });
+            }
           }
         }
       } catch {

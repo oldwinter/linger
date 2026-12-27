@@ -23,6 +23,8 @@ const excluded: Readonly<Record<string, string>> = {
     "Resized sidebar widths, per-Tenant layout state.",
   "features/action-home/action-home-mute-store.ts":
     "Per-Tenant local mirror of Action Desk muted proactive reminder types (`lingerx.action-home.mutes.v1:*`), managed inline under Settings -> General -> Action Desk muted reminders and cleared on logout.",
+  "features/agent-tower-lingerx/preferences.ts":
+    "Per-tenant character outfits, managed in Studio and cleared on logout.",
   "features/auth/desktop-local-account.ts":
     "Persists the desktop explicit-logout marker across app restarts so automatic local sign-in stays paused after manual logout.",
   "features/core-modules/core-modules-store.ts":
@@ -97,6 +99,8 @@ const excluded: Readonly<Record<string, string>> = {
     "The task sidebar's width, layout state.",
   "features/rooms/voice-control/voice-control-storage.ts":
     "Voice control's device and session keys, owned by the microphone session and its own disconnect.",
+  "features/settings/notification-preferences.ts":
+    "Per-Account local mirror of server-persisted sub-session completion notification preference (`lingerx:subsession-completion-notifications:v1:*`), managed in Settings -> General -> Notifications and cleared on logout.",
   "features/teach-task/teach-task-storage.ts":
     "Per-Account and Tenant Local Teach-a-Task Skill drafts and safe dry-run pass counts (`lingerx.teach-task.drafts.v1:*`), cleared automatically on logout.",
   "features/voice-companion/meeting-coach-toggle.ts":

@@ -181,33 +181,41 @@ func htmlExcerptText(text string) string {
 		return ""
 	}
 	var out strings.Builder
-	var walk func(*html.Node)
-	walk = func(n *html.Node) {
+	var walk func(*html.Node, bool)
+	walk = func(n *html.Node, visibilityHidden bool) {
 		if n.Type == html.TextNode {
-			out.WriteString(n.Data)
+			if !visibilityHidden {
+				out.WriteString(n.Data)
+			}
 			return
 		}
 		if n.Type != html.ElementNode && n.Type != html.DocumentNode {
 			return
 		}
-		if htmltext.Hidden(n) {
-			return
-		}
-		switch n.Data {
-		// Fallback elements can expose raw markup as a single text node.
-		case "head", "script", "style", "template", "noscript", "iframe", "noembed", "noframes", "title":
-			return
-		case "p", "div", "br", "hr", "li", "ul", "ol", "dl", "dt", "dd", "table", "td", "th", "tr", "caption",
-			"h1", "h2", "h3", "h4", "h5", "h6", "section", "article", "main", "header", "footer", "blockquote", "pre",
-			"address", "aside", "figure", "figcaption", "nav", "details", "summary", "form", "fieldset", "legend":
-			out.WriteByte(' ')
-			defer out.WriteByte(' ')
+		if n.Type == html.ElementNode {
+			switch n.Data {
+			// Fallback elements can expose raw markup as a single text node.
+			case "head", "script", "style", "template", "noscript", "iframe", "noembed", "noframes", "title":
+				return
+			}
+			vis := htmltext.Inspect(n)
+			if vis.SkipSubtree {
+				return
+			}
+			visibilityHidden = vis.EffectiveHidden(visibilityHidden)
+			switch n.Data {
+			case "p", "div", "br", "hr", "li", "ul", "ol", "dl", "dt", "dd", "table", "td", "th", "tr", "caption",
+				"h1", "h2", "h3", "h4", "h5", "h6", "section", "article", "main", "header", "footer", "blockquote", "pre",
+				"address", "aside", "figure", "figcaption", "nav", "details", "summary", "form", "fieldset", "legend":
+				out.WriteByte(' ')
+				defer out.WriteByte(' ')
+			}
 		}
 		for child := n.FirstChild; child != nil; child = child.NextSibling {
-			walk(child)
+			walk(child, visibilityHidden)
 		}
 	}
-	walk(doc)
+	walk(doc, false)
 	return out.String()
 }
 

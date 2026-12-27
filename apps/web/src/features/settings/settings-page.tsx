@@ -17,6 +17,7 @@ import {
   useRef,
   useState,
   type KeyboardEventHandler,
+  type MouseEventHandler,
   type ReactNode,
 } from "react";
 import {
@@ -118,17 +119,26 @@ export function SettingsLayout() {
   const [highlightedIndex, setHighlightedIndex] = useState(0);
   const filterRef = useRef<HTMLInputElement>(null);
   const term = filter.trim().toLocaleLowerCase();
-  const focusAfterSearch = useRef(false);
+  const mode = useWorkspaceMode();
+  const isEverydaySettings =
+    resolveLayoutPolicyFromContext(mode).settingsLayout === "everyday";
+  const focusAfterNavigation = useRef<"switch" | "search" | null>(null);
+  const switchToEngineering: MouseEventHandler<HTMLButtonElement> = (event) => {
+    focusAfterNavigation.current = event.detail === 0 ? "switch" : null;
+    mode?.choose("expert");
+  };
   const pendingKeyboardNavRef = useRef(false);
   useEffect(() => {
     // Pointer clicks blur in SettingsLink. Only transfer keyboard focus when
     // the selected result is about to disappear from this navigation.
-    focusAfterSearch.current =
+    focusAfterNavigation.current =
       pendingKeyboardNavRef.current ||
       Boolean(
         filterRef.current?.value &&
         navRef.current?.contains(document.activeElement),
-      );
+      )
+        ? "search"
+        : null;
     pendingKeyboardNavRef.current = false;
     setFilter("");
     setHighlightedIndex(0);
@@ -140,6 +150,10 @@ export function SettingsLayout() {
   const { client } = useTeamHubRuntime();
   const t = useT();
   const sectionSegment = pathname.match(/\/settings\/([^/]+)/u)?.[1];
+  const systemTab =
+    sectionSegment === "system" || sectionSegment === "resources"
+      ? new URLSearchParams(search).get("tab")
+      : null;
   const isToolsRoute = sectionSegment === "tools";
   const childProvidesMain =
     sectionSegment !== undefined &&
@@ -165,7 +179,7 @@ export function SettingsLayout() {
     if (viewport) {
       viewport.scrollTop = 0;
     }
-  }, [pathname, hash]);
+  }, [pathname, hash, systemTab]);
 
   const syncNavScrollFade = useCallback(() => {
     const nav = navRef.current;
@@ -184,12 +198,19 @@ export function SettingsLayout() {
       }
     };
 
-    if (!term && focusAfterSearch.current) {
-      focusAfterSearch.current = false;
+    if (
+      (focusAfterNavigation.current === "search" && !term) ||
+      (focusAfterNavigation.current === "switch" && !isEverydaySettings)
+    ) {
+      focusAfterNavigation.current = null;
       const destination = navRef.current?.querySelector<HTMLElement>(
         '[aria-current="page"]',
       );
-      (destination ?? filterRef.current)?.focus({ preventScroll: true });
+      const target =
+        sidebarCollapsed && !compactNav
+          ? viewportElRef.current
+          : (destination ?? filterRef.current);
+      target?.focus({ preventScroll: true });
     }
     scrollTargetIntoView();
     if (typeof window === "undefined") return;
@@ -200,7 +221,15 @@ export function SettingsLayout() {
     return () => {
       window.cancelAnimationFrame(rafId);
     };
-  }, [pathname, search, term, syncNavScrollFade]);
+  }, [
+    pathname,
+    search,
+    term,
+    syncNavScrollFade,
+    isEverydaySettings,
+    sidebarCollapsed,
+    compactNav,
+  ]);
 
   useEffect(() => {
     const nav = navRef.current;
@@ -260,11 +289,9 @@ export function SettingsLayout() {
     enabled: Boolean(tenantId),
   });
 
-  const mode = useWorkspaceMode();
-  const layoutPolicy = resolveLayoutPolicyFromContext(mode);
-  const isEverydaySettings = layoutPolicy.settingsLayout === "everyday";
   const onEngineeringOnlySettingsRoute =
-    isEverydaySettings && isEngineeringOnlySettingsSegment(sectionSegment);
+    isEverydaySettings &&
+    isEngineeringOnlySettingsSegment(sectionSegment, systemTab);
 
   const enterpriseStatus = useQuery({
     ...enterpriseStatusQueryOptions(client, tenantId ?? ""),
@@ -644,7 +671,7 @@ export function SettingsLayout() {
                     <button
                       className="mt-1.5 inline-flex items-center gap-1.5 rounded-md px-1.5 py-1 text-xs font-medium text-foreground transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                       data-testid="everyday-settings-switch-engineering"
-                      onClick={() => mode.choose("expert")}
+                      onClick={switchToEngineering}
                       type="button"
                     >
                       <Icon icon={LayoutTwoColumnIcon} size={13} />
@@ -708,10 +735,14 @@ export function SettingsLayout() {
               </div>
             }
           >
-            <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+            <div
+              className="flex min-h-0 min-w-0 flex-1 flex-col"
+              ref={setViewportEl}
+              tabIndex={-1}
+            >
               {onEngineeringOnlySettingsRoute && mode ? (
                 <EngineeringSettingsRouteBanner
-                  onSwitch={() => mode.choose("expert")}
+                  onSwitch={switchToEngineering}
                 />
               ) : null}
               <Outlet />
@@ -724,11 +755,12 @@ export function SettingsLayout() {
             className="workspace-content-viewport workspace-scrollbar relative min-h-0 min-w-0 flex-1 overflow-y-auto bg-app-canvas px-4 py-4 [scrollbar-gutter:stable] md:px-8 md:py-6"
             data-testid="settings-content-viewport"
             ref={setViewportEl}
+            tabIndex={-1}
           >
             {onEngineeringOnlySettingsRoute && mode ? (
               <EngineeringSettingsRouteBanner
                 className="mx-auto mb-5 max-w-(--app-settings-width) rounded-xl border border-border/80"
-                onSwitch={() => mode.choose("expert")}
+                onSwitch={switchToEngineering}
               />
             ) : null}
             {isPhoneChannelsActive && companionMeshEnabled ? (
@@ -788,7 +820,7 @@ function EngineeringSettingsRouteBanner({
   onSwitch,
 }: {
   readonly className?: string;
-  readonly onSwitch: () => void;
+  readonly onSwitch: MouseEventHandler<HTMLButtonElement>;
 }) {
   const t = useT();
   return (

@@ -347,23 +347,19 @@ func (c *cuaSession) applyWindowsRefusalCircuitBreaker(pid, windowID int64, resu
 		return result
 	}
 	key := windowKey{pid: pid, window: windowID}
-	if !failed(result) {
-		c.mu.Lock()
-		delete(c.winRefusalStreak, key)
-		c.mu.Unlock()
-		return result
-	}
+	// Only failed inputs can be refusals. Success and unrelated errors
+	// both break the streak for this window.
 	var fields map[string]any
-	if json.Unmarshal(result, &fields) != nil {
+	if failed(result) && json.Unmarshal(result, &fields) != nil {
 		return result
 	}
 	sc, _ := fields["structuredContent"].(map[string]any)
-	if sc == nil {
-		return result
-	}
 	code, _ := sc["code"].(string)
 	subcode, _ := sc["driver_subcode"].(string)
 	if code != "COMPUTER_INPUT_NOT_SENT" && !windowsRefusedResultCodes[code] && !windowsRefusedResultCodes[subcode] {
+		c.mu.Lock()
+		delete(c.winRefusalStreak, key)
+		c.mu.Unlock()
 		return result
 	}
 	c.mu.Lock()

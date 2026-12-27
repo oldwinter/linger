@@ -147,21 +147,29 @@ type uiExecution struct {
 	noActionStreak   int
 	lastNoActionHash string
 	// Lazy first-call OS-scoped playbook state (reset by ui_reset).
-	guideInjected        bool
-	injectedAppHints     map[string]bool
-	lastAppHintKey       string
-	pendingAppHints      []string
-	appHintPIDLookup     func(context.Context, int) (string, string, bool)
-	features             computerconfig.UIFeatures
-	saveReceipts         saveReceiptTracker
-	ledger               uiStateLedger
-	pauseGate            *pauseGate
-	lastPauseRev         uint64
-	humanTakeover        *uiruntime.HumanTakeoverController
-	humanTakeoverOp      *operation
-	lastHumanTakeoverRev uint64
-	onPauseResumed       func()
-	progressPublisher    *progressScreenshotPublisher
+	guideInjected             bool
+	guideBrowserInjected      bool
+	guideComputerInjected     bool
+	injectedAppHints          map[string]bool
+	lastAppHintKey            string
+	pendingAppHints           []string
+	appHintPIDLookup          func(context.Context, int) (string, string, bool)
+	manager                   *Manager
+	takeoverHintsWorkspaceDir string
+	injectedTakeoverHints     map[string]bool
+	lastTakeoverHintBundle    string
+	lastTakeoverHintWindow    string
+	pendingTakeoverHints      []string
+	features                  computerconfig.UIFeatures
+	saveReceipts              saveReceiptTracker
+	ledger                    uiStateLedger
+	pauseGate                 *pauseGate
+	lastPauseRev              uint64
+	humanTakeover             *uiruntime.HumanTakeoverController
+	humanTakeoverOp           *operation
+	lastHumanTakeoverRev      uint64
+	onPauseResumed            func()
+	progressPublisher         *progressScreenshotPublisher
 	// goos overrides runtime.GOOS in tests.
 	goos string
 }
@@ -178,7 +186,14 @@ func (m *Manager) BindUI(ctx context.Context, spec provider.OperationSpec, ident
 		return err
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	u := &uiExecution{cancel: cancel, set: set, endpoints: map[string]mcpproxy.ToolEndpoint{}, catalogs: map[string][]tool{}, slot: make(chan struct{}, 1), blocked: map[string]bool{}, images: map[string]retainedImage{}, features: m.features(), humanTakeover: m.humanTakeover, progressPublisher: m.newProgressScreenshotPublisher(ctx, spec), goos: m.goos}
+	wsDir := m.resolveTakeoverHintsWorkspaceDir(uiruntime.HumanTakeoverOperation{
+		OperationID:  strings.TrimSpace(identity.OperationID),
+		RoomID:       strings.TrimSpace(spec.ScopeID),
+		RunRef:       strings.TrimSpace(spec.ExecutionRunRef),
+		AgentID:      strings.TrimSpace(spec.AgentID),
+		WorkspaceDir: strings.TrimSpace(spec.ContextWorkspaceDir()),
+	})
+	u := &uiExecution{cancel: cancel, set: set, endpoints: map[string]mcpproxy.ToolEndpoint{}, catalogs: map[string][]tool{}, slot: make(chan struct{}, 1), blocked: map[string]bool{}, images: map[string]retainedImage{}, features: m.features(), manager: m, takeoverHintsWorkspaceDir: wsDir, humanTakeover: m.humanTakeover, progressPublisher: m.newProgressScreenshotPublisher(ctx, spec), goos: m.goos}
 	if op := m.operationForIdentity(identity); op != nil {
 		u.humanTakeoverOp = op
 		u.phoneBrowser = m.takeover != nil && op.userChrome == nil && !op.live && op.spec.ExecutionRunRef != ""
@@ -218,10 +233,11 @@ func (m *Manager) BindUI(ctx context.Context, spec provider.OperationSpec, ident
 		Features:         flags,
 		HumanTakeover:    m.humanTakeover,
 		Operation: uiruntime.HumanTakeoverOperation{
-			OperationID: strings.TrimSpace(identity.OperationID),
-			RoomID:      strings.TrimSpace(spec.ScopeID),
-			RunRef:      strings.TrimSpace(spec.ExecutionRunRef),
-			AgentID:     strings.TrimSpace(spec.AgentID),
+			OperationID:  strings.TrimSpace(identity.OperationID),
+			RoomID:       strings.TrimSpace(spec.ScopeID),
+			RunRef:       strings.TrimSpace(spec.ExecutionRunRef),
+			AgentID:      strings.TrimSpace(spec.AgentID),
+			WorkspaceDir: wsDir,
 		},
 		Dispatch: u.dispatch,
 		ValidateHumanSession: func(ctx context.Context, session uiruntime.HumanSession) bool {
@@ -496,17 +512,18 @@ func (u *uiExecution) validateHumanSession(ctx context.Context, op *operation, s
 
 func uiFeatureFlagMap(f computerconfig.UIFeatures) map[string]bool {
 	return map[string]bool{
-		"guide_v2":      f.GuideV2,
-		"settle_v2":     f.SettleV2,
-		"save_v2":       f.SaveV2,
-		"ax_boost":      f.AXBoost,
-		"browser_fast":  f.BrowserFast,
-		"mask":          f.Mask,
-		"think_gears":   f.ThinkGears,
-		"micro_prefix":  f.MicroPrefix,
-		"app_hints":     f.AppHints,
-		"pip":           f.PiP,
-		"human_page_bg": f.HumanPageBG,
+		"guide_v2":       f.GuideV2,
+		"settle_v2":      f.SettleV2,
+		"save_v2":        f.SaveV2,
+		"ax_boost":       f.AXBoost,
+		"browser_fast":   f.BrowserFast,
+		"mask":           f.Mask,
+		"think_gears":    f.ThinkGears,
+		"micro_prefix":   f.MicroPrefix,
+		"app_hints":      f.AppHints,
+		"pip":            f.PiP,
+		"human_page_bg":  f.HumanPageBG,
+		"window_binding": f.WindowBinding,
 	}
 }
 
@@ -514,36 +531,56 @@ func (u *uiExecution) playbook() string {
 	_, hasBrowser := u.endpoints["browser"]
 	_, hasComputer := u.endpoints["computer"]
 	if u.features.GuideV2 {
-		return buildUIPlaybookV2WithAppHintsForSession(u.targetOS(), hasBrowser, hasComputer, u.features.AppHints, u.phoneBrowser)
+		return buildUIPlaybookV2ForSession(u.targetOS(), hasBrowser, hasComputer, u.features, u.phoneBrowser)
 	}
 	return buildUIPlaybookForSession(u.targetOS(), hasBrowser, hasComputer, u.phoneBrowser)
 }
 
-func (u *uiExecution) observeAppHint(ctx context.Context, callArgs, result json.RawMessage) {
-	if !u.features.AppHints {
-		return
+func (u *uiExecution) playbookForCall(receipts []uiDispatchReceipt) string {
+	_, hasBrowser := u.endpoints["browser"]
+	_, hasComputer := u.endpoints["computer"]
+	if !u.features.GuideV2 {
+		if u.guideInjected {
+			return ""
+		}
+		u.guideInjected = true
+		u.guideBrowserInjected = hasBrowser
+		u.guideComputerInjected = hasComputer
+		return u.playbook()
 	}
-	resolver := u.appHintPIDLookup
-	if resolver == nil {
-		resolver = pidAppIdentity
+	usedBrowser := false
+	usedComputer := false
+	for _, r := range receipts {
+		switch r.Server {
+		case "browser":
+			usedBrowser = true
+		case "computer":
+			usedComputer = true
+		}
 	}
-	canonicalID := extractCanonicalAppID(ctx, u.targetOS(), callArgs, result, resolver)
-	if canonicalID == "" {
-		return
+	if !u.guideInjected {
+		u.guideInjected = true
+		wantBrowser := hasBrowser
+		wantComputer := hasComputer
+		if usedBrowser && !usedComputer {
+			wantComputer = false
+		} else if usedComputer && !usedBrowser {
+			wantBrowser = false
+		}
+		u.guideBrowserInjected = wantBrowser
+		u.guideComputerInjected = wantComputer
+		return buildUIPlaybookV2ForSession(u.targetOS(), wantBrowser, wantComputer, u.features, u.phoneBrowser)
 	}
-	key, hint, ok := lookupAppHint(u.targetOS(), canonicalID)
-	if !ok {
-		return
+	var extra []string
+	if usedBrowser && hasBrowser && !u.guideBrowserInjected {
+		u.guideBrowserInjected = true
+		extra = append(extra, buildUIPlaybookSurfaceSection(u.targetOS(), "browser", u.features, u.phoneBrowser))
 	}
-	u.lastAppHintKey = key
-	if u.injectedAppHints == nil {
-		u.injectedAppHints = map[string]bool{}
+	if usedComputer && hasComputer && !u.guideComputerInjected {
+		u.guideComputerInjected = true
+		extra = append(extra, buildUIPlaybookSurfaceSection(u.targetOS(), "computer", u.features, u.phoneBrowser))
 	}
-	if u.injectedAppHints[key] {
-		return
-	}
-	u.injectedAppHints[key] = true
-	u.pendingAppHints = append(u.pendingAppHints, hint)
+	return strings.Join(extra, "\n\n")
 }
 
 func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessage) (json.RawMessage, error) {
@@ -569,9 +606,15 @@ func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessag
 		}
 		u.syncImageGeneration(u.engine.Generation(), false)
 		u.guideInjected = false
+		u.guideBrowserInjected = false
+		u.guideComputerInjected = false
 		u.injectedAppHints = nil
 		u.lastAppHintKey = ""
 		u.pendingAppHints = nil
+		u.injectedTakeoverHints = nil
+		u.lastTakeoverHintBundle = ""
+		u.lastTakeoverHintWindow = ""
+		u.pendingTakeoverHints = nil
 		u.saveReceipts.Reset()
 		u.ledger.Reset()
 		u.pendingInvalidateAllWindows = false
@@ -624,6 +667,7 @@ func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessag
 	defer stop()
 	u.receipts = nil
 	u.pendingAppHints = nil
+	u.pendingTakeoverHints = nil
 	u.helpCalled = false
 	u.driverFailed = false
 	u.lastDriverCallID = 0
@@ -687,14 +731,18 @@ func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessag
 	}
 	summary := map[string]any{"generation": result.Generation, "value": result.Value, "receipts": u.receipts}
 	if isZeroAction && err == nil {
-		summary["note"] = "This script ran 0 browser/desktop actions. ui_exec cannot send chat messages, ask-user cards, or run shell/teamhub commands; use bash/teamhub or reply directly in chat."
+		summary["note"] = "This script ran 0 browser/desktop actions. Call a ui.app/ui.window/ui.page action or reply directly in chat."
 	}
-	if !u.guideInjected && !(isZeroAction && err != nil) {
-		summary["ui_guide"] = u.playbook()
-		u.guideInjected = true
+	if !(isZeroAction && err != nil) {
+		if guide := u.playbookForCall(u.receipts); guide != "" {
+			summary["ui_guide"] = guide
+		}
 	}
 	if u.features.AppHints && len(u.pendingAppHints) > 0 {
 		summary["app_hint"] = strings.Join(u.pendingAppHints, "\n")
+	}
+	if len(u.pendingTakeoverHints) > 0 {
+		summary["cua_takeover_hints"] = strings.Join(u.pendingTakeoverHints, "\n")
 	}
 	if len(u.unknown) > 0 {
 		summary["unknown_actions"] = u.unknown
@@ -2839,13 +2887,43 @@ func (u *uiExecution) helpWithArgs(ctx context.Context, topic string, rawArgs js
 		// Reset injected hints so reloading the guide after compaction/masking
 		// re-emits the active canonical app hint once.
 		u.injectedAppHints = nil
+		u.injectedTakeoverHints = nil
 		if u.features.AppHints && u.lastAppHintKey != "" {
 			if hint, ok := lookupAppHintByKey(u.targetOS(), u.lastAppHintKey); ok {
 				resp["app_hint"] = hint
 				u.injectedAppHints = map[string]bool{u.lastAppHintKey: true}
 			}
 		}
+		if hints := u.reloadTakeoverWorkspaceHintsAfterGuide(); hints != "" {
+			resp["cua_takeover_hints"] = hints
+		}
 		return json.Marshal(resp)
+	}
+	if _, hasComputer := u.endpoints["computer"]; hasComputer && topic == "app" {
+		return json.Marshal(map[string]any{
+			"topic": topic,
+			"app_methods": []string{
+				"const app = await ui.app(nameOrBundle)",
+				"await app.observe({window_id?, screenshot?})",
+				"await app.bring_to_front() / app.bringToFront()",
+				"await app.saveSheet(fullPath, {openShortcut: ['cmd', 's']})",
+				"await app.openSheet(fullPath, {openShortcut: ['cmd', 'o']})",
+				"await app.invokeMenu(['Menu', 'Item'])",
+			},
+			"window_methods": []string{
+				"let v = await ui.window(pid, window_id).observe({screenshot?})",
+				"v = await v.click(idx | [role, name] | {x, y})",
+				"v = await v.clickMany([['AXButton', '1'], ...])",
+				"v = await v.type(text) / v.type(idx, text)",
+				"v = await v.paste(text)",
+				"v = await v.setValue(idx, value)",
+				"v = await v.press('cmd+s' | 'return' | ['cmd', 'n'])",
+				"v = await v.hotkey(['cmd', 'shift', 'n'])",
+				"v = await v.invokeMenu(['File', 'Save'])",
+				"v = await v.openItem(nameOrIdx) / v.moveItem(nameOrIdx, dest)",
+			},
+			"hint": "Chain multiple deterministic actions on v in one ui_exec script and return v at the end. Use ui.computer.list_windows({}) to list all windows.",
+		})
 	}
 	endpoint, ok := u.endpoints[topic]
 	if !ok {

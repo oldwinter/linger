@@ -451,9 +451,10 @@ type APKMatchResult struct {
 }
 
 // MatchAPKAsset selects the best Android base APK asset for supportedABIs,
-// excluding companion split APKs (such as on-demand voice-pack splits) and
-// preferring the default slim base APK over companion offline-full APKs.
-// When strictABI is true (Android runtime), APKs targeting an incompatible ABI are rejected.
+// excluding companion split APKs (such as on-demand voice-pack and infer-pack
+// splits) and preferring the default slim base APK over companion offline-full
+// APKs. When strictABI is true (Android runtime), APKs targeting an
+// incompatible ABI are rejected.
 func MatchAPKAsset(assets []ReleaseAsset, supportedABIs []string, strictABI bool) *ReleaseAsset {
 	return MatchAPKAssetForProfile(assets, supportedABIs, strictABI, false).Asset
 }
@@ -580,6 +581,8 @@ func isChecksumsAssetName(name string) bool {
 func isCompanionSplitAPKName(lowerName string) bool {
 	return hasToken(lowerName, "voice-pack") ||
 		hasToken(lowerName, "voice_pack") ||
+		hasToken(lowerName, "infer-pack") ||
+		hasToken(lowerName, "infer_pack") ||
 		hasToken(lowerName, "split")
 }
 

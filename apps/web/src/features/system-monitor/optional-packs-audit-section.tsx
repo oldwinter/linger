@@ -6,6 +6,7 @@ import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 import { byteLabel } from "./network-activity";
 import { networkMessages as m } from "./network-activity.messages";
+import { optionalPacksAuditUxMessages as ux } from "./optional-packs-audit-ux.messages";
 
 export interface OptionalPackPlanView {
   readonly packId: "voice" | "computer-use" | "windows-shell";
@@ -223,6 +224,39 @@ function localizedPackDescription(
     default:
       return fallback;
   }
+}
+
+export function formatOptionalPackDuration(
+  durationMs: number,
+  t: Translate,
+): string {
+  const safeDurationMs =
+    Number.isFinite(durationMs) && durationMs >= 0 ? durationMs : 0;
+  const roundedMs = Math.round(safeDurationMs);
+  if (roundedMs < 1000) {
+    return t(ux.durationMilliseconds, { ms: roundedMs });
+  }
+
+  const tenthsOfSeconds = Math.round(safeDurationMs / 100);
+  if (tenthsOfSeconds < 600) {
+    return t(ux.durationSeconds, { seconds: String(tenthsOfSeconds / 10) });
+  }
+
+  const roundedSeconds = Math.round(safeDurationMs / 1000);
+  if (roundedSeconds < 3_600) {
+    const minutes = Math.floor(roundedSeconds / 60);
+    const seconds = roundedSeconds % 60;
+    return seconds === 0
+      ? t(ux.durationMinutes, { minutes })
+      : t(ux.durationMinutesSeconds, { minutes, seconds });
+  }
+
+  const roundedMinutes = Math.round(roundedSeconds / 60);
+  const hours = Math.floor(roundedMinutes / 60);
+  const minutes = roundedMinutes % 60;
+  return minutes === 0
+    ? t(ux.durationHours, { hours })
+    : t(ux.durationHoursMinutes, { hours, minutes });
 }
 
 function localizedInstallMode(
@@ -472,6 +506,7 @@ export function OptionalPacksAuditSection({ local }: { local: boolean }) {
             pack.state === "downloading" ||
             pack.state === "verifying" ||
             pack.state === "extracting";
+          const packName = localizedPackLabel(pack.id, pack.label, t);
           return (
             <div
               key={pack.id}
@@ -480,9 +515,7 @@ export function OptionalPacksAuditSection({ local }: { local: boolean }) {
             >
               <div className="min-w-0 space-y-0.5">
                 <div className="flex flex-wrap items-center gap-2">
-                  <span className="font-medium">
-                    {localizedPackLabel(pack.id, pack.label, t)}
-                  </span>
+                  <span className="font-medium">{packName}</span>
                   <span className="rounded bg-muted px-1.5 py-0.5 text-[11px]">
                     {t(packStateLabel(pack.state))}
                   </span>
@@ -518,6 +551,7 @@ export function OptionalPacksAuditSection({ local }: { local: boolean }) {
                       size="compact"
                       tone="secondary"
                       data-voice-risk="never"
+                      aria-label={t(ux.reviewInstallAria, { packName })}
                       disabled={previewMutation.isPending}
                       onClick={() => previewMutation.mutate(pack.id)}
                     >
@@ -529,6 +563,7 @@ export function OptionalPacksAuditSection({ local }: { local: boolean }) {
                     size="compact"
                     tone="ghost"
                     data-voice-risk="never"
+                    aria-label={t(ux.cancelInstallAria, { packName })}
                     onClick={() => cancelMutation.mutate(pack.id)}
                   >
                     {t(m.packCancelAction)}
@@ -566,7 +601,9 @@ export function OptionalPacksAuditSection({ local }: { local: boolean }) {
                       ? t(m.packSha256Ok)
                       : t(m.packSha256Failed)}
                   </span>
-                  <span className="tabular-nums">{entry.durationMs} ms</span>
+                  <span className="tabular-nums">
+                    {formatOptionalPackDuration(entry.durationMs, t)}
+                  </span>
                 </div>
               </div>
             ))}

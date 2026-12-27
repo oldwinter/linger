@@ -147,6 +147,14 @@ export function useRoomDocumentSession({
         documentId: input.documentId,
         request,
       };
+      // A failed direct open did not record Recent. Keep retries in the
+      // foreground without disturbing a newer request or a failed renewal.
+      if (!background) {
+        void request.catch(() => {
+          if (openingRequestRef.current?.request === request)
+            openingRequestRef.current = undefined;
+        });
+      }
       return request;
     },
     mutationKey: ["teamhub", "document", documentId, "open"],

@@ -52,6 +52,10 @@ const PROTECTED_TERMINAL_SURFACE_SELECTOR = [
   '[data-testid="herdr-rewind-dialog"]',
   '[data-testid="herdr-branch-dialog"]',
   '[data-testid="herdr-sleep-settings-panel"]',
+  '[data-testid="herdr-scheduled-send-popover"]',
+  '[data-testid="herdr-permission-mode-menu"]',
+  '[data-testid="herdr-permission-bypass-modal"]',
+  '[data-testid="herdr-model-catalog-popover"]',
   '[data-testid="worktree-diff-stepin"]',
   "[data-pane-toolbar]",
 ].join(", ");

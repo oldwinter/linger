@@ -1211,6 +1211,11 @@
   outline-offset: 2px;
 }
 
+.linger-telemetry-close:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
 .linger-telemetry-main {
   padding: 20px 22px 16px;
   display: flex;
@@ -1287,6 +1292,29 @@
   font-weight: 580;
 }
 
+.linger-telemetry-error {
+  margin: 0;
+  padding: 8px 11px;
+  border-radius: 10px;
+  border: 1px solid var(--app-status-danger-border);
+  background: var(--app-status-danger-surface);
+  color: var(--app-status-danger-text);
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  font-size: 12px;
+  line-height: 17px;
+}
+
+.linger-telemetry-error-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: hsl(var(--town-destructive));
+  margin-top: 5.5px;
+  flex-shrink: 0;
+}
+
 .linger-telemetry-footer {
   background: #faf9f6;
   border-top: 1px solid rgba(23, 23, 21, 0.065);
@@ -1325,13 +1353,18 @@
     transform 120ms cubic-bezier(0.23, 1, 0.32, 1);
 }
 
-.linger-telemetry-btn-secondary:hover {
+.linger-telemetry-btn-secondary:hover:not(:disabled) {
   background: #f5f4f0;
   color: #171715;
 }
 
-.linger-telemetry-btn-secondary:active {
+.linger-telemetry-btn-secondary:active:not(:disabled) {
   transform: scale(0.97);
+}
+
+.linger-telemetry-btn-secondary:disabled {
+  opacity: 0.55;
+  cursor: default;
 }
 
 .linger-telemetry-btn-secondary:focus-visible {
@@ -1353,12 +1386,17 @@
     transform 120ms cubic-bezier(0.23, 1, 0.32, 1);
 }
 
-.linger-telemetry-btn-primary:hover {
+.linger-telemetry-btn-primary:hover:not(:disabled) {
   filter: brightness(1.08);
 }
 
-.linger-telemetry-btn-primary:active {
+.linger-telemetry-btn-primary:active:not(:disabled) {
   transform: scale(0.97);
+}
+
+.linger-telemetry-btn-primary:disabled {
+  opacity: 0.6;
+  cursor: default;
 }
 
 .linger-telemetry-btn-primary:focus-visible {
@@ -1397,6 +1435,10 @@
   border-radius: 999px;
   background: #365c3a;
   flex-shrink: 0;
+}
+
+.linger-telemetry-toast-dot[data-tone="error"] {
+  background: hsl(var(--town-destructive));
 }
 
 /* Dark theme adaptation */
@@ -1484,6 +1526,10 @@
 
 :root[data-theme="dark"] .linger-telemetry-toast-dot {
   background: #7cc986;
+}
+
+:root[data-theme="dark"] .linger-telemetry-toast-dot[data-tone="error"] {
+  background: hsl(var(--town-destructive));
 }
 
 @keyframes linger-telemetry-backdrop-in {

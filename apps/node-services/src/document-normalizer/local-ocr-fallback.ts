@@ -2,6 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { deflateSync } from "node:zlib";
 
+import { combineAbortSignals } from "./document-normalizer-lingerx.js";
+
 const MAX_GATEWAY_DESCRIPTOR_BYTES = 16 * 1024;
 const MAX_LOCAL_OCR_IMAGE_BYTES = 12 * 1024 * 1024;
 const MAX_PDF_IMAGE_DIMENSION = 4096;
@@ -213,8 +215,12 @@ export async function recognizeImageViaLocalOcrDetailed(
     readonly model?: string;
     readonly timeoutMs?: number;
     readonly env?: NodeJS.ProcessEnv;
+    readonly signal?: AbortSignal;
   },
 ): Promise<LocalOcrOutcome> {
+  if (options?.signal?.aborted) {
+    return { status: "unavailable", text: null };
+  }
   if (
     imageBytes.byteLength === 0 ||
     imageBytes.byteLength > MAX_LOCAL_OCR_IMAGE_BYTES
@@ -229,6 +235,9 @@ export async function recognizeImageViaLocalOcrDetailed(
   if (testOverrideRecognizer) {
     try {
       const text = await testOverrideRecognizer(imageBytes, mimeType);
+      if (options?.signal?.aborted) {
+        return { status: "unavailable", text: null };
+      }
       const trimmed = typeof text === "string" ? text.trim() : "";
       return trimmed.length > 0
         ? { status: "ok", text: trimmed }
@@ -259,13 +268,16 @@ export async function recognizeImageViaLocalOcrDetailed(
         mime_type: mimeType,
         ...(options?.model ? { model: options.model } : {}),
       }),
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: combineAbortSignals(timeoutMs, options?.signal),
     });
     if (!response.ok) {
       await response.body?.cancel().catch(() => undefined);
       return { status: "unavailable", text: null };
     }
     const parsed: unknown = await response.json();
+    if (options?.signal?.aborted) {
+      return { status: "unavailable", text: null };
+    }
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
       return { status: "unavailable", text: null };
     }
@@ -291,6 +303,7 @@ export async function recognizeImageViaLocalOcr(
     readonly model?: string;
     readonly timeoutMs?: number;
     readonly env?: NodeJS.ProcessEnv;
+    readonly signal?: AbortSignal;
   },
 ): Promise<string | null> {
   const outcome = await recognizeImageViaLocalOcrDetailed(imageBytes, options);
@@ -357,15 +370,29 @@ export function encodeRawPixelsAsPng(
   let bytesPerPixel: number;
   let pixels: Uint8Array;
 
-  if (kind === 3 || data.length === width * height * 4) {
+  if (
+    kind === 3 ||
+    (kind === undefined && data.length === width * height * 4)
+  ) {
+    const requiredBytes = width * height * 4;
+    if (data.byteLength < requiredBytes) return null;
     colorType = 6; // RGBA
     bytesPerPixel = 4;
-    pixels = new Uint8Array(data.buffer, data.byteOffset, width * height * 4);
-  } else if (kind === 2 || data.length === width * height * 3) {
+    pixels = new Uint8Array(data.buffer, data.byteOffset, requiredBytes);
+  } else if (
+    kind === 2 ||
+    (kind === undefined && data.length === width * height * 3)
+  ) {
+    const requiredBytes = width * height * 3;
+    if (data.byteLength < requiredBytes) return null;
     colorType = 2; // RGB
     bytesPerPixel = 3;
-    pixels = new Uint8Array(data.buffer, data.byteOffset, width * height * 3);
-  } else if (data.length === width * height) {
+    pixels = new Uint8Array(data.buffer, data.byteOffset, requiredBytes);
+  } else if (
+    kind !== 1 &&
+    data.length === width * height &&
+    data.byteLength >= width * height
+  ) {
     colorType = 0; // 8-bit Grayscale
     bytesPerPixel = 1;
     pixels = new Uint8Array(data.buffer, data.byteOffset, width * height);

@@ -159,6 +159,7 @@ export function SideChatVerificationRollup({
     !currentRoom.side_chat_of_room_id && Boolean(currentRoom.archived_at);
   const canComposeParent =
     !parentRoomArchived &&
+    !currentRoom.direct_peer_archived &&
     currentRoom.direct_peer_active !== false &&
     currentRoom.participation !== "left" &&
     !currentRoom.channel;

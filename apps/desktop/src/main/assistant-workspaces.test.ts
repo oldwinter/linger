@@ -561,7 +561,11 @@ describe("AssistantWorkspacesBridge", () => {
       (v) => v,
       fakeBridge,
     );
-    expect(handlers.size).toBe(7);
+    expect(handlers.size).toBe(9);
+    expect(handlers.has("assistant-workspaces.get-drop-inbox")).toBe(true);
+    expect(handlers.has("assistant-workspaces.configure-drop-inbox")).toBe(
+      true,
+    );
     expect(() =>
       handlers.get("assistant-workspaces.pick-and-set-default-root")!({
         path: "/tmp",

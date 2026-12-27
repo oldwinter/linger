@@ -90,6 +90,7 @@ export class LocalComputerHttpError extends Error {
     readonly status: LocalComputerHttpStatus,
     readonly errorCode: string,
     message: string,
+    readonly retryable = false,
   ) {
     super(message);
     this.name = "LocalComputerHttpError";
@@ -498,7 +499,9 @@ export const createLocalComputerRouteHandlers = (options: {
       await options.readJsonBody(context, LOCAL_ASR_MAX_BODY_BYTES),
     );
     try {
+      const phase = context.req.header("X-Linger-ASR-Final");
       const result = await management.transcribeLocalAsr({
+        ...(phase === "0" || phase === "1" ? { isFinal: phase === "1" } : {}),
         tenantId: body.tenant_id,
         ownerActorId: body.owner_actor_id,
         computerId: body.computer_id,
@@ -515,6 +518,9 @@ export const createLocalComputerRouteHandlers = (options: {
         signal: context.req.raw.signal,
       });
       return writeJson(context, 200, {
+        ...(phase === "0" && result.loopDetected
+          ? { loop_detected: true }
+          : {}),
         text: result.text,
         ...(result.language === undefined ? {} : { language: result.language }),
         ...(result.duration === undefined ? {} : { duration: result.duration }),
@@ -1882,6 +1888,7 @@ const localAiControlRequestError = (error: unknown): Error => {
       localAiControlErrorStatus(error.code),
       error.code,
       error.message,
+      error.retryable,
     );
   }
   return error instanceof Error
@@ -1914,7 +1921,8 @@ const localAiControlErrorStatus = (code: string): LocalComputerHttpStatus => {
   if (
     code === "HUB_SEARCH_RATE_LIMITED" ||
     code === "IDEMPOTENCY_STORE_FULL" ||
-    code === "LOCAL_MEDIA_NOT_INSTALLED"
+    code === "LOCAL_MEDIA_NOT_INSTALLED" ||
+    code === "AIRLOCK_PERSIST_FAILED"
   )
     return 503;
   if (code === "CLI_TOOL_JOB_NOT_FOUND") return 404;

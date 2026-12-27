@@ -16,6 +16,18 @@ export const receiptNetworkMessages = defineMessages("receiptNetwork", {
   confirmed: "Confirmed outbound {traffic}",
 });
 
+export const receiptSandboxMessages = defineMessages("receiptSandbox", {
+  available: "Current runtime sandbox: {backend} available",
+  degraded: "Current runtime sandbox: Unavailable",
+  degradedWithReason: "Current runtime sandbox: Unavailable ({reason})",
+  unverified: "Current runtime sandbox: Enforcement unverified",
+  reasonHelperMissing: "helper missing",
+  reasonNestedSandbox: "nested sandbox",
+  reasonUnavailable: "unavailable",
+  reasonUnsupportedKernel: "unsupported kernel",
+  reasonUnsupportedOs: "unsupported OS",
+});
+
 /**
  * Beginner-friendly copy for the tail-of-message Semantic Action Receipt
  * linked to LingerX Network Activity monitoring.
@@ -105,4 +117,15 @@ export const actionReceiptMessages = defineMessages("actionReceipt", {
   toastHidden:
     "Action receipts hidden in chat. Re-enable anytime in Settings → System → Network activity or composer Network activity.",
   toastUndo: "Undo",
+});
+
+export const receiptOutcomeMessages = defineMessages("receiptOutcomes", {
+  results: "Step results",
+  failed: "{count} failed",
+  declined: "{count} declined",
+  unconfirmed: "{count} unconfirmed",
+  succeeded: "{count} succeeded",
+  readAttempts: "Read attempts",
+  writeAttempts: "Write / send attempts",
+  noExclusions: "None confirmed",
 });

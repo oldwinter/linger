@@ -4,6 +4,7 @@ import {
 } from "@/features/teamhub/teamhub-error";
 import type { TeamHubTenantStorageSummary } from "@/features/teamhub/teamhub-types";
 
+import type { DropInboxRules } from "./drop-inbox-rules-codec";
 import { storageManagerMessages as m } from "./storage-manager.messages";
 
 export type StorageCleanupCategory =
@@ -289,6 +290,30 @@ export interface DesktopAssistantWorkspaceMigrateResult {
   readonly summary?: DesktopAssistantWorkspacesSummary;
 }
 
+export interface DesktopAssistantDropInboxStatus {
+  readonly agent_id: string;
+  readonly workspace_path: string;
+  readonly inbox_path: string;
+  readonly outbox_path: string;
+  readonly rules_path: string;
+  readonly rules_exists: boolean;
+  readonly enabled: boolean;
+  readonly rules: DropInboxRules;
+  readonly watcher_running: boolean;
+  readonly watcher_active?: boolean;
+  readonly last_batch_at_ms?: number;
+  readonly processed_count: number;
+  readonly rejected_count: number;
+  readonly rules_markdown?: string;
+}
+
+export interface DesktopAssistantDropInboxUpdateRequest {
+  readonly agentId: string;
+  readonly enabled?: boolean;
+  readonly scaffoldOnly?: boolean;
+  readonly rulesMarkdown?: string;
+}
+
 export interface WebDesktopAssistantWorkspacesApi {
   getSummary(request?: {
     readonly forceRefresh?: boolean;
@@ -314,6 +339,12 @@ export interface WebDesktopAssistantWorkspacesApi {
     readonly expectedConfigRevision?: number;
     readonly expectedTargetPath?: string;
   }): Promise<DesktopAssistantWorkspaceMigrateResult>;
+  getDropInbox?(request: {
+    readonly agentId: string;
+  }): Promise<DesktopAssistantDropInboxStatus>;
+  configureDropInbox?(
+    request: DesktopAssistantDropInboxUpdateRequest,
+  ): Promise<DesktopAssistantDropInboxStatus>;
 }
 
 export interface AssistantFolderAvailability {

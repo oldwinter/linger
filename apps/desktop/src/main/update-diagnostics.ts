@@ -1,4 +1,5 @@
 import { ManifestError } from "./update-manifest.js";
+import type { UpdateFailureCode } from "./update-error.js";
 
 export type UpdateCheckErrorCategory =
   | "timeout"
@@ -41,6 +42,8 @@ export class UpdateFetchError extends Error {
   readonly host?: string;
   readonly finalUrl?: string;
   readonly httpStatus?: number;
+  readonly status?: number;
+  readonly failureCode?: UpdateFailureCode;
   readonly errorCategory?: UpdateCheckErrorCategory;
 
   constructor(
@@ -61,9 +64,22 @@ export class UpdateFetchError extends Error {
     }
     if (context.httpStatus !== undefined) {
       this.httpStatus = context.httpStatus;
+      this.status = context.httpStatus;
+      if (context.httpStatus >= 400) {
+        this.failureCode = "server";
+      }
     }
     if (context.errorCategory !== undefined) {
       this.errorCategory = context.errorCategory;
+      if (
+        this.failureCode === undefined &&
+        (context.errorCategory === "timeout" ||
+          context.errorCategory === "dns" ||
+          context.errorCategory === "tls" ||
+          context.errorCategory === "network")
+      ) {
+        this.failureCode = "network";
+      }
     }
   }
 }

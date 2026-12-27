@@ -7,6 +7,11 @@ import { setLanguage } from "@/i18n/language";
 import zhCN from "@/i18n/locales/zh-CN.json";
 
 import {
+  collectVoiceElements,
+  resetVoiceUiForTest,
+  voiceRiskyTarget,
+} from "../chat/voice-mode/voice-ui-bridge";
+import {
   InboxDecisionCardRow,
   InboxHerdrTerminalRow,
   SnoozePresetBar,
@@ -143,6 +148,34 @@ it.each([
         expect(button.textContent).toBe(action);
       });
     } finally {
+      await setLanguage("en");
+    }
+  },
+);
+
+it.each(["en", "zh-CN"] as const)(
+  "offers the snooze menu even when the target describes sending a draft (%s)",
+  async (language) => {
+    try {
+      await setLanguage(language);
+      const target = "Send draft";
+      const action = language === "en" ? "Snooze" : zhCN.actionCenter.snooze;
+      const name = `${action} ${target}`;
+      const onSnooze = vi.fn();
+      render(<SnoozePresetBar onSnooze={onSnooze} targetLabel={target} />);
+      const trigger = screen.getByRole("button", { name });
+      trigger.getBoundingClientRect = () => new DOMRect(10, 10, 100, 30);
+      expect(collectVoiceElements().map((item) => item.name)).toEqual([name]);
+      expect(voiceRiskyTarget(trigger, name)).toBe(false);
+      fireEvent.click(trigger);
+      const first = screen.getAllByRole("button")[0]!;
+      expect(first).toHaveFocus();
+      expect(first).toHaveAttribute("data-voice-risk", "confirm");
+      fireEvent.keyDown(first, { key: "Escape" });
+      expect(screen.getByRole("button", { name })).toHaveFocus();
+      expect(onSnooze).not.toHaveBeenCalled();
+    } finally {
+      resetVoiceUiForTest();
       await setLanguage("en");
     }
   },

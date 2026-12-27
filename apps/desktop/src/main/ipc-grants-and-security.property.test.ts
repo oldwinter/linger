@@ -64,6 +64,7 @@ const mockElectron = vi.hoisted(() => {
       },
     );
     getURL = () => this.url;
+    getZoomFactor = () => 1;
     isDestroyed = () => this.destroyed;
   }
 

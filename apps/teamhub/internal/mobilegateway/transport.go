@@ -282,6 +282,9 @@ func (w *wsWire) readWithIdleTimeout(ctx context.Context, idle time.Duration) ([
 	if idle > 0 && idle < pongTimeout {
 		pongTimeout = idle
 	}
+	// The spare becomes an active wire after its first frame. Restore its
+	// asynchronous Ping handler when the idle read ends.
+	activePing := w.conn.PingHandler()
 	w.conn.SetPingHandler(func(data string) error {
 		if ctx.Err() != nil {
 			return context.Cause(ctx)
@@ -293,7 +296,7 @@ func (w *wsWire) readWithIdleTimeout(ctx context.Context, idle time.Duration) ([
 		}
 		return err
 	})
-	defer w.conn.SetPingHandler(nil)
+	defer w.conn.SetPingHandler(activePing)
 
 	afterDone := make(chan struct{})
 	stop := context.AfterFunc(ctx, func() {

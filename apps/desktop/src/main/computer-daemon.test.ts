@@ -46,11 +46,13 @@ import {
   ComputerDaemonModule,
   DAEMON_BINARY_ROTATION_SHUTDOWN_REASON,
   DAEMON_HOST_RESTART_SHUTDOWN_REASON,
+  DAEMON_STOP_GRACE_MS,
   DAEMON_STOP_TASKS_SHUTDOWN_REASON,
+  DAEMON_STOP_TIMEOUT_MS,
   DAEMON_UPDATE_INSTALL_SHUTDOWN_REASON,
   EXIT_DRAIN_MS,
   KILL_FALLBACK_MS,
-  STOP_GRACE_MS,
+  STANDALONE_GATEWAY_RUNNER_ID,
   TOKEN_ENV,
   attachDesktopBridgeSocket,
   connectionState,
@@ -61,6 +63,8 @@ import {
   readDesktopBridgeToken,
   restartDelay,
   spawnDaemon,
+  standaloneDaemonConfig,
+  terminateDaemonChild,
   validatePrivateSocketPath,
   type ComputerDaemonOptions,
   type DaemonChild,
@@ -586,6 +590,45 @@ describe("ComputerDaemonModule", () => {
     expect(modelActivity).toEqual([3, 0]);
   });
 
+  it("keeps herdr state across sparse status updates and clears it before disconnect", async () => {
+    const { daemon, ctx, bus, children } = setup();
+    await daemon.start(ctx);
+    const child = children[0]!;
+    child.send({
+      type: "status",
+      herdr_core_working_ids: ["local/worker"],
+      herdr_core_watch_online: true,
+    });
+    const frames = vi.fn();
+    const onDisconnect = vi.fn(() => daemon.herdrCoreWorkingIds());
+    bus.on("runtime.activity_frame", frames);
+    bus.on("computer.connection", onDisconnect);
+    child.send({ type: "status", active_operations: 1 });
+    expect(frames).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        herdrCoreWorkingIds: ["local/worker"],
+        herdrCoreWatchOnline: true,
+      }),
+    );
+    child.exit(1);
+    child.send({
+      type: "status",
+      herdr_core_working_ids: ["local/late"],
+      herdr_core_watch_online: true,
+    });
+    expect(daemon.herdrCoreWorkingIds()).toBeUndefined();
+    expect(onDisconnect).toHaveBeenCalledExactlyOnceWith("disconnected");
+    expect(onDisconnect).toHaveReturnedWith(undefined);
+    expect(frames).toHaveBeenCalledTimes(2);
+    expect(frames).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        herdrCoreWorkingIds: undefined,
+        herdrCoreWatchOnline: undefined,
+      }),
+    );
+    await daemon.stop();
+  });
+
   it("resets background model activity when the daemon exits or stops", async () => {
     const { daemon, ctx, bus, children } = setup();
     const modelActivity: number[] = [];
@@ -998,8 +1041,8 @@ describe("ComputerDaemonModule", () => {
       expect(hungChild.stopped).toBe(true);
       expect(hungChild.killed).toBe(false);
 
-      // After STOP_GRACE_MS (4 s), SIGKILL is sent.
-      await vi.advanceTimersByTimeAsync(STOP_GRACE_MS);
+      // After DAEMON_STOP_GRACE_MS (8 s), SIGKILL is sent.
+      await vi.advanceTimersByTimeAsync(DAEMON_STOP_GRACE_MS);
       expect(hungChild.killed).toBe(true);
       expect(children).toHaveLength(1);
 
@@ -1009,7 +1052,7 @@ describe("ComputerDaemonModule", () => {
       expect(ctx.log.warn).toHaveBeenCalledWith(
         "computer_daemon.kill_timeout",
         {
-          grace_ms: STOP_GRACE_MS,
+          grace_ms: DAEMON_STOP_GRACE_MS,
           kill_fallback_ms: KILL_FALLBACK_MS,
         },
       );
@@ -1602,6 +1645,140 @@ describe("spawnDaemon Windows tree termination", () => {
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }
+  });
+});
+
+describe("terminateDaemonChild and daemon shutdown options", () => {
+  it("aligns stop grace and module stop timeout above Pi stopTree budget", () => {
+    expect(DAEMON_STOP_GRACE_MS).toBeGreaterThanOrEqual(8_000);
+    expect(DAEMON_STOP_TIMEOUT_MS).toBeGreaterThan(DAEMON_STOP_GRACE_MS);
+  });
+
+  it("uses taskkill /PID /T /F on Windows and falls back to child.kill on spawn error", () => {
+    const handlers = new Map<string, () => void>();
+    const spawnFn = vi.fn(() => ({
+      once: (event: string, listener: () => void) => {
+        handlers.set(event, listener);
+      },
+    }));
+    const childKill = vi.fn(() => true);
+    terminateDaemonChild(
+      { pid: 4321, exitCode: null, signalCode: null, kill: childKill },
+      {
+        platform: "win32",
+        systemRoot: "C:\\Windows",
+        spawnFn: spawnFn as unknown as typeof childProcess.spawn,
+      },
+    );
+    expect(spawnFn).toHaveBeenCalledWith(
+      "C:\\Windows\\System32\\taskkill.exe",
+      ["/PID", "4321", "/T", "/F"],
+      { shell: false, windowsHide: true, stdio: "ignore" },
+    );
+    expect(childKill).not.toHaveBeenCalled();
+
+    // If taskkill fails to launch, fall back to direct SIGKILL.
+    handlers.get("error")?.();
+    expect(childKill).toHaveBeenCalledWith("SIGKILL");
+  });
+
+  it("kills the negative process group on POSIX", () => {
+    const processKill = vi.fn();
+    const childKill = vi.fn(() => true);
+    terminateDaemonChild(
+      { pid: 9876, exitCode: null, signalCode: null, kill: childKill },
+      { platform: "darwin", processKill },
+    );
+    expect(processKill).toHaveBeenCalledWith(-9876, "SIGKILL");
+    expect(childKill).not.toHaveBeenCalled();
+  });
+
+  it("signals stop_managed_services only on explicit quit and preserves them on update", async () => {
+    const writtenQuit: string[] = [];
+    const writtenUpdate: string[] = [];
+
+    const makeStubChild = (sink: string[]): DaemonChild => {
+      let exitListener: ((code: number | null) => void) | undefined;
+      return {
+        onExit: (listener) => {
+          exitListener = listener;
+        },
+        onLine: () => {},
+        write: (line) => {
+          sink.push(line);
+        },
+        stop: () => {
+          exitListener?.(0);
+        },
+        kill: () => {
+          exitListener?.(null);
+        },
+      };
+    };
+
+    const runWithReason = async (
+      reason: "quit" | "update",
+      sink: string[],
+    ): Promise<void> => {
+      const dir = mkdtempSync(path.join(os.tmpdir(), "daemon-stop-reason-"));
+      try {
+        const config = new ConfigStore(path.join(dir, "config.json"), {
+          computerId: "cmp-1",
+          tenantId: "t-1",
+          serverUrl: "http://127.0.0.1:3000",
+        });
+        const credentials = new CredentialStore(
+          path.join(dir, "credential.json"),
+        );
+        credentials.write({
+          computerId: "cmp-1",
+          token: "t".repeat(32),
+          gatewayUrl: "ws://127.0.0.1:4000",
+        });
+        const daemon = new ComputerDaemonModule({
+          spawn: () => makeStubChild(sink),
+          credentials,
+          directory: dir,
+        });
+        expect(daemon.stopTimeoutMs).toBe(DAEMON_STOP_TIMEOUT_MS);
+        const ctx: ModuleContext = {
+          config,
+          log: {
+            info: vi.fn(),
+            warn: vi.fn(),
+            error: vi.fn(),
+          },
+          bus: new EventBus(),
+          get: () => {
+            throw new Error("unused");
+          },
+        };
+        await daemon.start(ctx);
+        await daemon.stop(reason);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    };
+
+    await runWithReason("quit", writtenQuit);
+    await runWithReason("update", writtenUpdate);
+
+    expect(
+      writtenQuit.some((line) => {
+        const parsed = JSON.parse(line) as Record<string, unknown>;
+        return (
+          parsed.type === "shutdown" && parsed.stop_managed_services === true
+        );
+      }),
+    ).toBe(true);
+    expect(
+      writtenUpdate.some((line) => {
+        const parsed = JSON.parse(line) as Record<string, unknown>;
+        return (
+          parsed.type === "shutdown" && parsed.stop_managed_services === true
+        );
+      }),
+    ).toBe(false);
   });
 });
 
@@ -3058,7 +3235,10 @@ describe("ComputerDaemonModule detached Unix socket lifecycle", () => {
       await quitCase.daemon.stop("quit");
       expect(quitChild.detachCalls).toBe(0);
       expect(quitChild.stopped).toBe(true);
-      expect(quitChild.written).toContainEqual({ type: "shutdown" });
+      expect(quitChild.written).toContainEqual({
+        type: "shutdown",
+        stop_managed_services: true,
+      });
 
       // Busy Quit and Stop Tasks sends prepare_shutdown first, keeping daemon alive
       // for local-model stop, then stop("quit") sends structured shutdown.
@@ -3077,6 +3257,7 @@ describe("ComputerDaemonModule detached Unix socket lifecycle", () => {
       expect(busyChild.written).toContainEqual({
         type: "shutdown",
         reason: DAEMON_STOP_TASKS_SHUTDOWN_REASON,
+        stop_managed_services: true,
       });
       expect(busyChild.stopped).toBe(true);
 
@@ -4791,5 +4972,118 @@ describe("ComputerDaemonModule detached Unix socket lifecycle", () => {
     expect(rewritten.assistant_workspaces_config_revision).toBeUndefined();
     expect(rewritten.assistant_workspaces_mirror_placeholder).toBeUndefined();
     await inst.daemon.stop("quit");
+  });
+
+  it("launches standalone zero-DB gateway daemon without credentials or gateway URL and passes --standalone-gateway", async () => {
+    const dir = mkdtempSync(
+      path.join(os.tmpdir(), "linger-standalone-daemon-"),
+    );
+    const computerDir = path.join(dir, "computer");
+    const config = new ConfigStore(path.join(dir, "config.json"), {
+      appMode: "gateway",
+      standaloneGatewaySetup: true,
+    });
+    const credentials = new CredentialStore(path.join(dir, "cred.json"));
+    const spawns: Array<{
+      readonly configFile: string;
+      readonly env: Record<string, string>;
+      readonly launchOptions: SpawnDaemonLaunchOptions | undefined;
+    }> = [];
+    const children: FakeChild[] = [];
+    const daemon = new ComputerDaemonModule({
+      directory: computerDir,
+      credentials,
+      env: {},
+      spawn: (configFile, env, launchOptions) => {
+        spawns.push({ configFile, env, launchOptions });
+        const child = new FakeChild(configFile, env, launchOptions);
+        children.push(child);
+        return child;
+      },
+    });
+    const bus = new EventBus();
+    const ctx: ModuleContext = {
+      config,
+      bus,
+      log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      get: () => {
+        throw new Error("not used");
+      },
+    };
+
+    const standalonePayload = standaloneDaemonConfig(config.get(), {
+      directory: computerDir,
+    });
+    expect(standalonePayload.runner_id).toBe(STANDALONE_GATEWAY_RUNNER_ID);
+    expect(standalonePayload.standalone_gateway_only).toBe(true);
+    expect(standalonePayload.desktop).toEqual({});
+    expect("gateway" in standalonePayload).toBe(false);
+
+    await daemon.start(ctx);
+    await vi.waitFor(() => expect(spawns).toHaveLength(1));
+    expect(path.basename(spawns[0]!.configFile)).toBe("standalone-config.json");
+    expect(spawns[0]!.env[TOKEN_ENV]).toBeUndefined();
+    expect(spawns[0]!.launchOptions).toEqual({
+      gatewayOnly: true,
+      standaloneGateway: true,
+    });
+
+    const written = JSON.parse(
+      readFileSync(spawns[0]!.configFile, "utf8"),
+    ) as Record<string, unknown>;
+    expect(written.standalone_gateway_only).toBe(true);
+    expect(written.runner_id).toBe(STANDALONE_GATEWAY_RUNNER_ID);
+    expect(written.gateway).toBeUndefined();
+    expect(written.desktop).toEqual({});
+    expect(written.state_directory).toBe(path.join(computerDir, "state"));
+
+    children[0]!.status("gateway_only", 0);
+    await vi.waitFor(() => expect(daemon.state()).toBe("ready"));
+    await daemon.stop("quit");
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("terminates spawned standalone gateway child when ensureStandaloneGatewayStarted times out (P2-2)", async () => {
+    const dir = mkdtempSync(
+      path.join(os.tmpdir(), "linger-standalone-timeout-"),
+    );
+    const computerDir = path.join(dir, "computer");
+    const config = new ConfigStore(path.join(dir, "config.json"), {
+      appMode: "full",
+      standaloneGatewaySetup: false,
+    });
+    const credentials = new CredentialStore(path.join(dir, "cred.json"));
+    const children: FakeChild[] = [];
+    const daemon = new ComputerDaemonModule({
+      directory: computerDir,
+      credentials,
+      env: {},
+      spawn: (configFile, env, launchOptions) => {
+        const child = new FakeChild(configFile, env, launchOptions);
+        children.push(child);
+        return child;
+      },
+    });
+    const bus = new EventBus();
+    const ctx: ModuleContext = {
+      config,
+      bus,
+      log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      get: () => {
+        throw new Error("not used");
+      },
+    };
+    await daemon.start(ctx);
+    config.update({ appMode: "gateway", standaloneGatewaySetup: true });
+
+    // Child spawns but never emits a ready status before timeout.
+    const started = await daemon.ensureStandaloneGatewayStarted(40);
+    expect(started).toBe(false);
+    expect(children).toHaveLength(1);
+    expect(children[0]!.stopped).toBe(true);
+    expect(daemon.state()).toBe("stopped");
+
+    await daemon.stop("quit");
+    rmSync(dir, { recursive: true, force: true });
   });
 });

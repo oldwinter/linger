@@ -7,6 +7,12 @@ import {
   MAX_DOCUMENT_PAGES,
 } from "./document-normalizer.js";
 import {
+  isSubstantiveRasterImage,
+  mergePdfNativeAndOcrText,
+  resolvePdfImageObjectAsync,
+  shouldRunSparseTextPdfOcr,
+} from "./document-normalizer-lingerx.js";
+import {
   encodeRawPixelsAsPng,
   isLocalOcrFallbackConfigured,
   recognizeImageViaLocalOcr,
@@ -27,10 +33,18 @@ function resolvePdfjsAssetDirectory(relativeDirectory: string): string {
   );
 }
 
+function throwIfAborted(signal: AbortSignal | undefined): void {
+  if (signal?.aborted) {
+    throw new DocumentNormalizationError("DOCUMENT_NORMALIZATION_UNAVAILABLE");
+  }
+}
+
 export async function extractPdfMarkdown(
   source: Uint8Array,
-  options?: { readonly ocrBudgetMs?: number },
+  options?: { readonly ocrBudgetMs?: number; readonly signal?: AbortSignal },
 ): Promise<string> {
+  const signal = options?.signal;
+  throwIfAborted(signal);
   if (!Buffer.from(source.subarray(0, 1024)).includes(Buffer.from("%PDF-"))) {
     throw new DocumentNormalizationError("DOCUMENT_SOURCE_INVALID");
   }
@@ -46,6 +60,7 @@ export async function extractPdfMarkdown(
   });
   try {
     const document = await loading.promise;
+    throwIfAborted(signal);
     if (document.numPages > MAX_DOCUMENT_PAGES) {
       throw new DocumentNormalizationError("DOCUMENT_SOURCE_TOO_LARGE");
     }
@@ -57,9 +72,12 @@ export async function extractPdfMarkdown(
     const ocrDeadlineMs = ocrConfigured ? Date.now() + ocrBudgetMs : 0;
     const pages: string[] = [];
     for (let number = 1; number <= document.numPages; number++) {
+      throwIfAborted(signal);
       const page = await document.getPage(number);
       try {
+        throwIfAborted(signal);
         const content = await page.getTextContent();
+        throwIfAborted(signal);
         const native = content.items
           .flatMap((item) =>
             "str" in item ? [item.str, item.hasEOL ? "\n" : " "] : [],
@@ -67,21 +85,31 @@ export async function extractPdfMarkdown(
           .join("")
           .replace(/ +\n/g, "\n")
           .trim();
-        if (native) {
-          pages.push(native);
-        } else if (ocrConfigured && Date.now() < ocrDeadlineMs) {
-          const ocrText = await extractPdfPageOcrFallback(page, ocrDeadlineMs);
-          pages.push(ocrText);
+        if (
+          ocrConfigured &&
+          shouldRunSparseTextPdfOcr(native) &&
+          Date.now() < ocrDeadlineMs
+        ) {
+          const ocrText = await extractPdfPageOcrFallback(
+            page,
+            ocrDeadlineMs,
+            native.length > 0,
+            signal,
+          );
+          throwIfAborted(signal);
+          pages.push(mergePdfNativeAndOcrText(native, ocrText));
         } else {
-          pages.push("");
+          pages.push(native);
         }
       } finally {
         page.cleanup();
       }
     }
+    throwIfAborted(signal);
     return pages.join("\n\n");
   } catch (error) {
     if (error instanceof DocumentNormalizationError) throw error;
+    throwIfAborted(signal);
     throw new DocumentNormalizationError("DOCUMENT_SOURCE_INVALID");
   } finally {
     await loading.destroy().catch(() => undefined);
@@ -106,43 +134,31 @@ interface PdfPageLike {
   }>;
   readonly objs: {
     has(name: string): boolean;
-    get(name: string): unknown;
+    get(name: string, callback?: (data: unknown) => void): unknown;
   };
   readonly commonObjs: {
     has(name: string): boolean;
-    get(name: string): unknown;
+    get(name: string, callback?: (data: unknown) => void): unknown;
   };
-}
-
-function resolvePdfImageObject(
-  page: PdfPageLike,
-  name: string,
-): PdfImageObjectLike | null {
-  try {
-    if (page.objs.has(name)) {
-      return page.objs.get(name) as PdfImageObjectLike;
-    }
-    if (page.commonObjs.has(name)) {
-      return page.commonObjs.get(name) as PdfImageObjectLike;
-    }
-  } catch {
-    return null;
-  }
-  return null;
 }
 
 async function extractPdfPageOcrFallback(
   page: PdfPageLike,
   ocrDeadlineMs: number,
+  hasNativeText: boolean,
+  signal?: AbortSignal,
 ): Promise<string> {
   try {
+    throwIfAborted(signal);
     const { OPS } = await import("pdfjs-dist/legacy/build/pdf.mjs");
     const opList = await page.getOperatorList();
+    throwIfAborted(signal);
     const seen = new Set<string>();
     const snippets: string[] = [];
     let attempts = 0;
 
     for (let i = 0; i < opList.fnArray.length; i++) {
+      throwIfAborted(signal);
       if (attempts >= MAX_OCR_IMAGES_PER_PDF_PAGE) break;
       const remainingMs = ocrDeadlineMs - Date.now();
       if (remainingMs <= 0) break;
@@ -158,7 +174,13 @@ async function extractPdfPageOcrFallback(
         const objName = args[0];
         if (seen.has(objName)) continue;
         seen.add(objName);
-        imageObj = resolvePdfImageObject(page, objName);
+        imageObj = await resolvePdfImageObjectAsync<PdfImageObjectLike>(
+          page,
+          objName,
+          remainingMs,
+          signal,
+        );
+        throwIfAborted(signal);
       } else if (
         fn === OPS.paintInlineImageXObject &&
         Array.isArray(args) &&
@@ -172,6 +194,11 @@ async function extractPdfPageOcrFallback(
         !imageObj ||
         typeof imageObj.width !== "number" ||
         typeof imageObj.height !== "number" ||
+        !isSubstantiveRasterImage(
+          imageObj.width,
+          imageObj.height,
+          hasNativeText,
+        ) ||
         !(
           imageObj.data instanceof Uint8Array ||
           imageObj.data instanceof Uint8ClampedArray
@@ -188,18 +215,29 @@ async function extractPdfPageOcrFallback(
       );
       if (!pngBytes) continue;
 
+      throwIfAborted(signal);
+      const ocrRemainingMs = ocrDeadlineMs - Date.now();
+      if (ocrRemainingMs <= 0) break;
       attempts += 1;
       const text = await recognizeImageViaLocalOcr(pngBytes, {
         mimeType: "image/png",
-        timeoutMs: Math.min(MAX_SINGLE_PDF_IMAGE_OCR_TIMEOUT_MS, remainingMs),
+        timeoutMs: Math.min(
+          MAX_SINGLE_PDF_IMAGE_OCR_TIMEOUT_MS,
+          ocrRemainingMs,
+        ),
+        ...(signal ? { signal } : {}),
       });
+      throwIfAborted(signal);
       if (text) {
         snippets.push(text);
       }
     }
 
+    throwIfAborted(signal);
     return snippets.join("\n\n").trim();
-  } catch {
+  } catch (error) {
+    if (error instanceof DocumentNormalizationError) throw error;
+    throwIfAborted(signal);
     return "";
   }
 }

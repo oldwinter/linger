@@ -1692,23 +1692,6 @@ button.question-choice:focus-visible {
   line-height: var(--chat-quote-line-height);
 }
 
-.question-choice {
-  display: flex;
-  width: 100%;
-  min-height: var(--chat-row-min-height);
-  align-items: center;
-  gap: 10px;
-  border-radius: var(--chat-row-radius);
-  padding: var(--chat-row-padding);
-  color: var(--app-ink);
-  font-size: var(--chat-card-text-size);
-  line-height: var(--chat-card-text-leading);
-  text-align: left;
-  overflow-wrap: anywhere;
-  /* Town Thread row: hover muted/70 over 300ms. */
-  transition: background-color 300ms var(--ease-town);
-}
-
 button.question-choice {
   cursor: pointer;
   transition:

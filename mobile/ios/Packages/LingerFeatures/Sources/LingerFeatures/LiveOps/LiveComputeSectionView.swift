@@ -822,19 +822,21 @@ public struct LiveComputeSectionView: View {
                     }
                 }
 
-                // Hardware Chip / Thermal / Power / Live Slots & Throughput Strip
-                if let hw = hardware, !hw.chipName.isEmpty || (inference?.totalSlots ?? 0) > 0 {
-                    liveHardwareAndInferenceStrip(hardware: hw, inference: inference)
-                }
+                // Hardware Chip / Thermal / Power / Live Slots & Throughput Strip (Engineering Mode only)
+                if store.layoutPolicy.showHardwareTelemetry {
+                    if let hw = hardware, !hw.chipName.isEmpty || (inference?.totalSlots ?? 0) > 0 {
+                        liveHardwareAndInferenceStrip(hardware: hw, inference: inference)
+                    }
 
-                // 9-Segment Reconciled Unified Memory / VRAM Ledger
-                if let ledger {
-                    HardwareMemoryLedgerSectionView(ledger: ledger)
-                }
+                    // 9-Segment Reconciled Unified Memory / VRAM Ledger
+                    if let ledger {
+                        HardwareMemoryLedgerSectionView(ledger: ledger)
+                    }
 
-                // oMLX Prefix Cache Strip (for loaded oMLX models)
-                if let omlxModel = inference?.loadedModels.first(where: \.hasOmlxCacheTelemetry) {
-                    OmlxCacheStripView(model: omlxModel)
+                    // oMLX Prefix Cache Strip (for loaded oMLX models)
+                    if let omlxModel = inference?.loadedModels.first(where: \.hasOmlxCacheTelemetry) {
+                        OmlxCacheStripView(model: omlxModel)
+                    }
                 }
 
                 TownHairline()

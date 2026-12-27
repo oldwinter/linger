@@ -472,6 +472,26 @@ ROSETTA_OUT="$(PATH="${SHIM_ROSETTA}:${PATH}" HOME="$TEST_HOME" LINGERX_RELEASES
 printf '%s\n' "$ROSETTA_OUT" | grep -q 'Target:       macos-aarch64' || fail "Rosetta 2 failed to select macos-aarch64"
 pass "macOS Rosetta 2 selects macos-aarch64 accurately"
 
+# A bundle path from shell completion can have one or more trailing slashes.
+macos_plan() {
+  PATH="${SHIM_ROSETTA}:${PATH}" HOME="$TEST_HOME" LINGERX_RELEASES_URL="$BASE_URL" \
+    LINGERX_INSTALL_DIR="$1" LINGERX_DRY_RUN=1 sh "$INSTALL_SH"
+}
+
+for suffix in "" "/" "//"; do
+  normal_plan="$(macos_plan "$TEST_HOME/My Apps$suffix")"
+  printf '%s\n' "$normal_plan" | grep -Fxq "  Install path: $TEST_HOME/My Apps/LingerX.app" || fail "Incorrect macOS directory plan for suffix '$suffix'"
+  bundle_plan="$(macos_plan "$TEST_HOME/My Apps/Custom Name.app$suffix")"
+  printf '%s\n' "$bundle_plan" | grep -Fxq "  Install path: $TEST_HOME/My Apps/Custom Name.app" || fail "Nested macOS bundle for suffix '$suffix'"
+done
+for invalid_dir in / // . ./ .. ../; do
+  if rejected_plan="$(macos_plan "$invalid_dir" 2>&1)"; then
+    fail "Unexpectedly accepted macOS destination '$invalid_dir'"
+  fi
+  printf '%s\n' "$rejected_plan" | grep -Fq 'Refusing unsafe LINGERX_INSTALL_DIR' || fail "Wrong rejection for '$invalid_dir'"
+done
+pass "macOS directory and bundle plans normalize trailing slashes and reject root and dot paths"
+
 SHIM_INTEL="${WORK_DIR}/shim-intel"
 mkdir -p "$SHIM_INTEL"
 cp "${SHIM_ROSETTA}/uname" "${SHIM_INTEL}/uname"

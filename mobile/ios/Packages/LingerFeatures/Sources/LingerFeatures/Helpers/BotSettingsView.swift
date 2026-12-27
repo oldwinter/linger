@@ -145,7 +145,7 @@ struct BotSettingsView: View {
                             }
                         }
                     }
-                    if store.opsController.state.agentsLoading && !store.isSimpleMode { ProgressView() }
+                    if store.opsController.state.agentsLoading && store.layoutPolicy.showAgentOpsLoadingIndicators { ProgressView() }
                     if store.isEffectivelyOffline || (bot.helper == nil && agent == nil) {
                         Text(store.hubText("limited")).font(.footnote).foregroundStyle(colors.hubHint)
                     }
@@ -174,7 +174,7 @@ struct BotSettingsView: View {
                     editingWorkspace = nil
                 }
                 .task(id: "\(bot.id):\(store.currentWorkspace?.id.uuidString ?? "none")") {
-                    if !store.isSimpleMode && !store.isEffectivelyOffline,
+                    if store.layoutPolicy.showAgentOpsLoadingIndicators && !store.isEffectivelyOffline,
                        let workspace = store.currentWorkspace
                     {
                         await store.opsController.refreshAgents(workspace: workspace)
@@ -198,7 +198,7 @@ struct BotSettingsView: View {
     }
 
     private func agent(for bot: HubBot) -> OpsAgentDTO? {
-        guard !store.isSimpleMode, !bot.actor.id.isEmpty else { return nil }
+        guard store.layoutPolicy.showAgentOpsLoadingIndicators, !bot.actor.id.isEmpty else { return nil }
         let hub = store.hub
         return store.opsController.state.agents.first { agent in
             agent.actor.id == bot.actor.id && hub.acceptsAgent(agent.actor)

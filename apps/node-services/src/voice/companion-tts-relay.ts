@@ -9,13 +9,25 @@ import {
   type CompanionLocalTtsSpeakerRole,
   type CompanionLocalTtsSynthesizer,
 } from "../companion-local-tts.js";
-import { readBodyWithLimit } from "../http-host.js";
 import {
   isClonedVoiceProfileId,
   MAX_REFERENCE_AUDIO_PATH_LENGTH,
   verifyReadableReferenceAudioFile,
 } from "../companion-tts-reference.js";
 import { sanitizeErrorForLog } from "./sanitize-error.js";
+import {
+  awaitWithAbortSignal,
+  clampTimeoutMs,
+  decodeStrictBase64Bounded,
+  decodeStrictUtf8,
+  hasAsciiControlChars,
+  hasDisallowedTtsInputControlChars,
+  MAX_COMPANION_TTS_RESPONSE_BYTES,
+  readRequestBodyBounded,
+  sanitizeAsciiHeaderValue,
+  sanitizeAudioMimeType,
+  sanitizeHttpErrorMessage,
+} from "./voice-hardening-lingerx.js";
 
 /**
  * Internal loopback endpoint exposed by node-services so the supervised
@@ -29,6 +41,7 @@ export const COMPANION_LOCAL_TTS_PATH =
 /** Bounds JSON request size for a single spoken chapter or DJ drop. */
 export const MAX_COMPANION_TTS_REQUEST_BYTES = 64 * 1024;
 const MAX_TTS_INPUT_CHARS = 16_000;
+const DEFAULT_TTS_RELAY_TIMEOUT_MS = 120_000;
 const MIN_TTS_SPEED = 0.5;
 const MAX_TTS_SPEED = 2.0;
 
@@ -43,6 +56,7 @@ export interface CompanionLocalTtsRelayOptions {
   readonly token: string;
   readonly synthesize?: () => CompanionLocalTtsSynthesizer | undefined;
   readonly referenceAudioRootDir?: string;
+  readonly timeoutMs?: number;
   readonly logger: JsonLogger;
 }
 
@@ -70,12 +84,18 @@ function errorJson(
 function optionalTrimmedString(
   value: unknown,
   maxLength: number,
+  allowControlChars = false,
 ): string | undefined | null {
   if (value === undefined || value === null) return undefined;
   if (typeof value !== "string") return null;
   const trimmed = value.trim();
   if (!trimmed) return undefined;
-  if (trimmed.length > maxLength) return null;
+  if (
+    trimmed.length > maxLength ||
+    (!allowControlChars && hasAsciiControlChars(trimmed))
+  ) {
+    return null;
+  }
   return trimmed;
 }
 
@@ -104,31 +124,25 @@ export async function handleCompanionLocalTtsRequest(
     return new Response(null, { status: 405, headers: { allow: "POST" } });
   }
 
-  const contentLengthHeader = options.request.headers.get("content-length");
-  if (contentLengthHeader !== null) {
-    const declaredLength = Number(contentLengthHeader);
-    if (
-      Number.isFinite(declaredLength) &&
-      declaredLength > MAX_COMPANION_TTS_REQUEST_BYTES
-    ) {
-      await options.request.body?.cancel().catch(() => undefined);
-      return errorJson(
-        413,
-        "PAYLOAD_TOO_LARGE",
-        "Companion local TTS request body exceeds maximum size",
-      );
-    }
-  }
-
-  let bodyBuffer: Buffer | undefined;
-  try {
-    bodyBuffer = await readBodyWithLimit(
-      options.request,
-      MAX_COMPANION_TTS_REQUEST_BYTES,
+  const readResult = await readRequestBodyBounded(
+    options.request,
+    MAX_COMPANION_TTS_REQUEST_BYTES,
+  );
+  if (readResult.kind === "too_large") {
+    return errorJson(
+      413,
+      "PAYLOAD_TOO_LARGE",
+      "Companion local TTS request body exceeds maximum size",
     );
-  } catch (error) {
+  }
+  if (readResult.kind === "aborted") {
+    return errorJson(499, "request_cancelled", "Request was cancelled", {
+      "x-tts-error-code": "request_cancelled",
+    });
+  }
+  if (readResult.kind === "error") {
     options.logger.log("warn", "voice_companion.local_tts_body_read_failed", {
-      error: sanitizeErrorForLog(error, [options.token]),
+      error: sanitizeErrorForLog(readResult.error, [options.token]),
     });
     return errorJson(
       400,
@@ -136,17 +150,18 @@ export async function handleCompanionLocalTtsRequest(
       "Could not read local TTS request body",
     );
   }
-  if (bodyBuffer === undefined) {
+  const rawBodyText = decodeStrictUtf8(readResult.buffer);
+  if (rawBodyText === undefined) {
     return errorJson(
-      413,
-      "PAYLOAD_TOO_LARGE",
-      "Companion local TTS request body exceeds maximum size",
+      400,
+      "INVALID_JSON",
+      "Companion local TTS request body must be valid UTF-8 JSON",
     );
   }
 
   let parsed: unknown;
   try {
-    parsed = JSON.parse(bodyBuffer.toString("utf8"));
+    parsed = JSON.parse(rawBodyText);
   } catch {
     return errorJson(
       400,
@@ -167,11 +182,15 @@ export async function handleCompanionLocalTtsRequest(
     return errorJson(400, "INVALID_INPUT", "input must be a non-empty string");
   }
   const input = rawInput.trim();
-  if (!input || input.length > MAX_TTS_INPUT_CHARS) {
+  if (
+    !input ||
+    input.length > MAX_TTS_INPUT_CHARS ||
+    hasDisallowedTtsInputControlChars(input)
+  ) {
     return errorJson(
       400,
       "INVALID_INPUT",
-      `input must be 1 to ${MAX_TTS_INPUT_CHARS} characters`,
+      `input must be 1 to ${MAX_TTS_INPUT_CHARS} valid characters`,
     );
   }
 
@@ -190,6 +209,7 @@ export async function handleCompanionLocalTtsRequest(
   const rawReferenceAudioPath = optionalTrimmedString(
     parsed.reference_audio_path,
     MAX_REFERENCE_AUDIO_PATH_LENGTH,
+    true,
   );
   if (rawReferenceAudioPath === null) {
     return errorJson(
@@ -220,11 +240,27 @@ export async function handleCompanionLocalTtsRequest(
         return errorJson(
           error.statusCode,
           error.code.toUpperCase(),
-          error.message,
+          sanitizeHttpErrorMessage(
+            error.message,
+            "Reference audio path was rejected",
+            [options.token],
+          ),
           { "x-tts-error-code": error.code },
         );
       }
-      throw error;
+      options.logger.log(
+        "warn",
+        "voice_companion.local_tts_reference_check_failed",
+        {
+          error: sanitizeErrorForLog(error, [options.token]),
+        },
+      );
+      return errorJson(
+        422,
+        "REFERENCE_AUDIO_UNAVAILABLE",
+        "Reference audio file could not be verified",
+        { "x-tts-error-code": "reference_audio_unavailable" },
+      );
     }
   } else if (isClonedVoiceProfileId(voice)) {
     return errorJson(
@@ -277,36 +313,110 @@ export async function handleCompanionLocalTtsRequest(
     );
   }
 
-  try {
-    const result = await synthesize({
-      input,
-      ...(modelId ? { modelId } : {}),
-      ...(voice ? { voice } : {}),
-      ...(referenceAudioPath ? { referenceAudioPath } : {}),
-      ...(speakerRole ? { speakerRole } : {}),
-      ...(speed !== undefined ? { speed } : {}),
-      ...(language ? { language } : {}),
-      signal: options.request.signal,
+  if (options.request.signal?.aborted) {
+    return errorJson(499, "request_cancelled", "Request was cancelled", {
+      "x-tts-error-code": "request_cancelled",
     });
-    const wavBytes = Buffer.from(result.audioWavBase64, "base64");
-    if (wavBytes.byteLength === 0) {
+  }
+
+  const timeoutMs = clampTimeoutMs(
+    options.timeoutMs,
+    DEFAULT_TTS_RELAY_TIMEOUT_MS,
+    100,
+    300_000,
+  );
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  const signal = options.request.signal
+    ? AbortSignal.any([options.request.signal, timeoutSignal])
+    : timeoutSignal;
+
+  try {
+    const raced = await awaitWithAbortSignal(
+      () =>
+        synthesize({
+          input,
+          ...(modelId ? { modelId } : {}),
+          ...(voice ? { voice } : {}),
+          ...(referenceAudioPath ? { referenceAudioPath } : {}),
+          ...(speakerRole ? { speakerRole } : {}),
+          ...(speed !== undefined ? { speed } : {}),
+          ...(language ? { language } : {}),
+          signal,
+        }),
+      signal,
+    );
+    if (
+      raced.kind === "aborted" ||
+      options.request.signal?.aborted ||
+      timeoutSignal.aborted
+    ) {
+      if (options.request.signal?.aborted) {
+        return errorJson(499, "request_cancelled", "Request was cancelled", {
+          "x-tts-error-code": "request_cancelled",
+        });
+      }
+      options.logger.log("warn", "voice_companion.local_tts_timeout", {
+        reason: "synthesize_callback_timeout",
+      });
+      return errorJson(
+        504,
+        "local_tts_timeout",
+        "Local TTS synthesis timed out",
+        { "x-tts-error-code": "local_tts_timeout" },
+      );
+    }
+    const result = raced.value;
+    const wavBytes = decodeStrictBase64Bounded(
+      result.audioWavBase64,
+      MAX_COMPANION_TTS_RESPONSE_BYTES,
+    );
+    if (typeof wavBytes === "string") {
       return errorJson(
         502,
         "local_tts_failed",
-        "Local TTS synthesis returned empty audio",
+        wavBytes === "empty"
+          ? "Local TTS synthesis returned empty audio"
+          : wavBytes === "too_large"
+            ? "Local TTS synthesis audio exceeded maximum size"
+            : "Local TTS synthesis returned invalid audio encoding",
+        { "x-tts-error-code": "local_tts_failed" },
       );
     }
+    const responseHeaders = new Headers({
+      "content-type": sanitizeAudioMimeType(result.contentType),
+      "cache-control": "no-store",
+    });
+    if (Number.isFinite(result.sampleRate) && result.sampleRate > 0) {
+      responseHeaders.set(
+        "x-audio-sample-rate",
+        String(Math.trunc(result.sampleRate)),
+      );
+    }
+    const safeModel = sanitizeAsciiHeaderValue(result.model);
+    if (safeModel) responseHeaders.set("x-tts-model", safeModel);
+    const safeVoice = sanitizeAsciiHeaderValue(result.voice);
+    if (safeVoice) responseHeaders.set("x-tts-voice", safeVoice);
     return new Response(new Uint8Array(wavBytes), {
       status: 200,
-      headers: {
-        "content-type": result.contentType || "audio/wav",
-        "cache-control": "no-store",
-        "x-audio-sample-rate": String(result.sampleRate),
-        "x-tts-model": result.model,
-        "x-tts-voice": result.voice,
-      },
+      headers: responseHeaders,
     });
   } catch (error) {
+    if (options.request.signal?.aborted) {
+      return errorJson(499, "request_cancelled", "Request was cancelled", {
+        "x-tts-error-code": "request_cancelled",
+      });
+    }
+    if (timeoutSignal.aborted) {
+      options.logger.log("warn", "voice_companion.local_tts_timeout", {
+        error: sanitizeErrorForLog(error, [options.token]),
+      });
+      return errorJson(
+        504,
+        "local_tts_timeout",
+        "Local TTS synthesis timed out",
+        { "x-tts-error-code": "local_tts_timeout" },
+      );
+    }
     if (error instanceof CompanionLocalTtsReferenceError) {
       options.logger.log("warn", "voice_companion.local_tts_reference_error", {
         code: error.code,
@@ -316,7 +426,11 @@ export async function handleCompanionLocalTtsRequest(
       return errorJson(
         error.statusCode,
         error.code.toUpperCase(),
-        error.message,
+        sanitizeHttpErrorMessage(
+          error.message,
+          "Reference audio validation failed",
+          [options.token],
+        ),
         { "x-tts-error-code": error.code },
       );
     }
@@ -325,9 +439,16 @@ export async function handleCompanionLocalTtsRequest(
         code: error.code,
         error: sanitizeErrorForLog(error, [options.token]),
       });
-      return errorJson(503, "local_tts_not_ready", error.message, {
-        "x-tts-error-code": "local_tts_not_ready",
-      });
+      return errorJson(
+        503,
+        "local_tts_not_ready",
+        sanitizeHttpErrorMessage(error.message, "Local TTS is unavailable", [
+          options.token,
+        ]),
+        {
+          "x-tts-error-code": "local_tts_not_ready",
+        },
+      );
     }
     options.logger.log("warn", "voice_companion.local_tts_failed", {
       error: sanitizeErrorForLog(error, [options.token]),

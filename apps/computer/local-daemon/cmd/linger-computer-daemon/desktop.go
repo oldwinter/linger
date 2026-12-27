@@ -61,6 +61,8 @@ type desktopStatus struct {
 	ActiveModelInvokes    int                         `json:"active_model_invokes"`
 	ActiveGatewayRequests *int                        `json:"active_gateway_requests,omitempty"`
 	LocalModelBusyIDs     []string                    `json:"local_model_busy_ids,omitempty"`
+	HerdrCoreWorkingIDs   []string                    `json:"herdr_core_working_ids,omitempty"`
+	HerdrCoreWatchOnline  *bool                       `json:"herdr_core_watch_online,omitempty"`
 	ComputerUseApps       []localtools.ComputerUseApp `json:"computer_use_apps,omitempty"`
 	PID                   int                         `json:"pid,omitempty"`
 	ExecutablePath        string                      `json:"executable_path,omitempty"`
@@ -89,6 +91,11 @@ type executingOperationsStatusSource interface {
 type gatewayActivityStatusSource interface {
 	ActiveGatewayRequestCount() int
 	LocalModelBusyIDs() []string
+}
+
+type herdrCoreActivityStatusSource interface {
+	HerdrCoreWorkingIDs() []string
+	HerdrCoreWatchOnline() *bool
 }
 
 type statusChangeNotifier interface {
@@ -131,6 +138,7 @@ type desktopLine struct {
 	Module                string                        `json:"module,omitempty"`
 	Mode                  string                        `json:"mode,omitempty"`
 	Source                string                        `json:"source,omitempty"`
+	StopManagedServices   bool                          `json:"stop_managed_services"`
 }
 
 // desktopChannel is the stdio channel to the Desktop app that runs this
@@ -158,6 +166,7 @@ type desktopChannel struct {
 	onModuleSet              func(module string, enabled bool) error
 	onDaemonModeSet          func(mode string) (string, int, int, error)
 	onSetWorldRadioAirGapped func(enabled bool)
+	onPrepareShutdown        func(stopManagedServices bool)
 }
 
 func newDesktopChannel(stdout io.Writer) *desktopChannel {
@@ -221,7 +230,12 @@ func (c *desktopChannel) receive(line desktopLine) {
 		if line.Reason != "" {
 			c.shutdownReason = line.Reason
 		}
+		cb := c.onPrepareShutdown
+		stopManagedServices := line.StopManagedServices
 		c.mu.Unlock()
+		if cb != nil {
+			cb(stopManagedServices)
+		}
 	case "permission.response":
 		// A response after its request timed out has no waiter.
 		if reply, ok := c.pending[line.ID]; ok {
@@ -449,6 +463,17 @@ func buildDesktopStatus(source desktopStatusSource, identity desktopIdentity) de
 			localModelBusyIDs = slices.Compact(copied)
 		}
 	}
+	var herdrWorkingIDs []string
+	var herdrWatchOnline *bool
+	if hs, ok := source.(herdrCoreActivityStatusSource); ok {
+		raw := hs.HerdrCoreWorkingIDs()
+		if len(raw) > 0 {
+			herdrWorkingIDs = slices.Clone(raw)
+			slices.Sort(herdrWorkingIDs)
+			herdrWorkingIDs = slices.Compact(herdrWorkingIDs)
+		}
+		herdrWatchOnline = hs.HerdrCoreWatchOnline()
+	}
 	return desktopStatus{
 		Type:                  "status",
 		GatewayState:          source.GatewayState(),
@@ -458,6 +483,8 @@ func buildDesktopStatus(source desktopStatusSource, identity desktopIdentity) de
 		ActiveModelInvokes:    source.ActiveModelInvokeCount(),
 		ActiveGatewayRequests: activeGatewayReqs,
 		LocalModelBusyIDs:     localModelBusyIDs,
+		HerdrCoreWorkingIDs:   herdrWorkingIDs,
+		HerdrCoreWatchOnline:  herdrWatchOnline,
 		ComputerUseApps:       source.ActiveComputerUseApps(),
 		PID:                   identity.PID,
 		ExecutablePath:        identity.ExecutablePath,
@@ -482,6 +509,11 @@ func cloneDesktopStatus(current desktopStatus) desktopStatus {
 	snapshot.ExecutingOperations = cloneOptionalInt(current.ExecutingOperations)
 	snapshot.ActiveGatewayRequests = cloneOptionalInt(current.ActiveGatewayRequests)
 	snapshot.LocalModelBusyIDs = slices.Clone(current.LocalModelBusyIDs)
+	snapshot.HerdrCoreWorkingIDs = slices.Clone(current.HerdrCoreWorkingIDs)
+	if current.HerdrCoreWatchOnline != nil {
+		online := *current.HerdrCoreWatchOnline
+		snapshot.HerdrCoreWatchOnline = &online
+	}
 	snapshot.ComputerUseApps = cloneComputerUseApps(current.ComputerUseApps)
 	return snapshot
 }
@@ -550,6 +582,9 @@ func desktopStatusEqual(a, b desktopStatus) bool {
 		a.ActiveModelInvokes != b.ActiveModelInvokes ||
 		!optionalIntEqual(a.ActiveGatewayRequests, b.ActiveGatewayRequests) ||
 		!slices.Equal(a.LocalModelBusyIDs, b.LocalModelBusyIDs) ||
+		!slices.Equal(a.HerdrCoreWorkingIDs, b.HerdrCoreWorkingIDs) ||
+		(a.HerdrCoreWatchOnline == nil) != (b.HerdrCoreWatchOnline == nil) ||
+		(a.HerdrCoreWatchOnline != nil && b.HerdrCoreWatchOnline != nil && *a.HerdrCoreWatchOnline != *b.HerdrCoreWatchOnline) ||
 		a.PID != b.PID ||
 		a.ExecutablePath != b.ExecutablePath ||
 		a.BinarySHA256 != b.BinarySHA256 ||

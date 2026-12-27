@@ -35,6 +35,10 @@ type agentSideChatIdempotencyService interface {
 	RecapSideChatWithOperationID(ctx context.Context, accountID, roomID, sideChatID string, request httpapi.SideChatRecapRequest, operationID string) (httpapi.SideChatRecapResult, error)
 }
 
+type agentSideChatAgentCreatorService interface {
+	CreateSideChatByAgentWithOperationID(ctx context.Context, accountID, creatorAgentActorID, roomID string, request httpapi.SideChatCreateRequest, operationID string) (httpapi.SideChatSummary, error)
+}
+
 func resolveSideChatCreateOperationID(c *gin.Context, bodyOperationID *string) (string, bool) {
 	var operationID string
 	if bodyOperationID != nil {
@@ -173,7 +177,9 @@ func (a *App) createAgentSideChat(c *gin.Context) {
 	}
 	var created httpapi.SideChatSummary
 	var createErr error
-	if idempotent, ok := svc.(agentSideChatIdempotencyService); ok {
+	if agentCreator, ok := svc.(agentSideChatAgentCreatorService); ok {
+		created, createErr = agentCreator.CreateSideChatByAgentWithOperationID(c.Request.Context(), auth.SponsorAccountID, auth.AgentActorID, roomID, request, operationID)
+	} else if idempotent, ok := svc.(agentSideChatIdempotencyService); ok {
 		created, createErr = idempotent.CreateSideChatWithOperationID(c.Request.Context(), auth.SponsorAccountID, roomID, request, operationID)
 	} else {
 		created, createErr = svc.CreateSideChat(c.Request.Context(), auth.SponsorAccountID, roomID, request)

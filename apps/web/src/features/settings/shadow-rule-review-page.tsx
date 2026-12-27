@@ -322,6 +322,7 @@ export function ShadowRuleReviewPage() {
                   {t(commonMessages.edit)}
                 </Button>
                 <Button
+                  data-voice-readonly=""
                   disabled={command.isPending}
                   onClick={() => {
                     if (

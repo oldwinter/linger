@@ -233,7 +233,8 @@ export class DockVisibilityLingerxModule implements Module {
   #visibleWindowRestoreAttempts = 0;
   #visibleWindowRestoreNextAllowedAtMs = 0;
   #activeRestore: ActiveRestoreRequest | undefined;
-  readonly #unsettledTimedOutRestores = new Set<ActiveRestoreRequest>();
+  // A native show may never settle. Retain no request objects across retries.
+  #timedOutRestoreCount = 0;
   #lastEmitted: DockVisibilityStateSnapshot | undefined;
   readonly #closedToHideWindows = new WeakSet<object>();
   readonly #trackedWindows = new Map<TrackableWindowLike, TrackedWindowEntry>();
@@ -308,7 +309,7 @@ export class DockVisibilityLingerxModule implements Module {
     this.#visibleWindowRestoreAttempts = 0;
     this.#visibleWindowRestoreNextAllowedAtMs = 0;
     this.#activeRestore = undefined;
-    this.#unsettledTimedOutRestores.clear();
+    this.#timedOutRestoreCount = 0;
     this.#lastEmitted = undefined;
     this.#clearAllTimers();
 
@@ -352,7 +353,7 @@ export class DockVisibilityLingerxModule implements Module {
     this.#transitionSeq += 1;
     this.#lastHideIntentSeq = 0;
     this.#externalVisibleGraceObserved = false;
-    this.#unsettledTimedOutRestores.clear();
+    this.#timedOutRestoreCount = 0;
     this.#cancelActiveRestore("stop");
     this.#clearTrayRecoveryState();
     this.#clearVisibleWindowRecoveryState();
@@ -369,7 +370,7 @@ export class DockVisibilityLingerxModule implements Module {
     this.#transitionSeq += 1;
     this.#lastHideIntentSeq = 0;
     this.#externalVisibleGraceObserved = false;
-    this.#unsettledTimedOutRestores.clear();
+    this.#timedOutRestoreCount = 0;
     this.#cancelActiveRestore("quit");
     this.#clearTrayRecoveryState();
     this.#clearVisibleWindowRecoveryState();
@@ -751,7 +752,7 @@ export class DockVisibilityLingerxModule implements Module {
         }
         req.settled = true;
         req.timedOut = true;
-        this.#unsettledTimedOutRestores.add(req);
+        this.#timedOutRestoreCount += 1;
         releaseIfCurrent();
         this.#recordRestoreFailure(
           reason,
@@ -763,9 +764,14 @@ export class DockVisibilityLingerxModule implements Module {
       req.timeoutTimer.unref?.();
     }
 
+    const retireTimeout = (): void => {
+      if (req.timedOut && this.#isActiveGeneration(req.gen)) {
+        this.#timedOutRestoreCount -= 1;
+      }
+    };
     pending.then(
       () => {
-        this.#unsettledTimedOutRestores.delete(req);
+        retireTimeout();
         if (req.settled) {
           this.#handleLateRestoreResolution(req);
           return;
@@ -786,7 +792,7 @@ export class DockVisibilityLingerxModule implements Module {
         resolveOuter(this.#finalizeRestoreSuccess(reason));
       },
       (error: unknown) => {
-        this.#unsettledTimedOutRestores.delete(req);
+        retireTimeout();
         if (req.settled) return;
         if (this.#isNoFocus()) {
           finishOnce(false, { cancelReason: "no_focus" });
@@ -1336,18 +1342,11 @@ export class DockVisibilityLingerxModule implements Module {
 
   #shouldDeferExternalVisibleSyncForTimedOutRestore(): boolean {
     if (this.#activeRestore) return false;
-    if (this.#unsettledTimedOutRestores.size === 0) return false;
-    let hasSuperseded = false;
-    for (const req of this.#unsettledTimedOutRestores) {
-      if (
-        this.#isActiveGeneration(req.gen) &&
-        this.#lastHideIntentSeq > req.opSeq
-      ) {
-        hasSuperseded = true;
-        break;
-      }
+    // Starting a restore clears the hide intent. Any remaining intent
+    // therefore supersedes all timed-out requests in this generation.
+    if (this.#timedOutRestoreCount === 0 || this.#lastHideIntentSeq === 0) {
+      return false;
     }
-    if (!hasSuperseded) return false;
     return (
       this.#isEnabled() &&
       !this.#isAppHidden() &&

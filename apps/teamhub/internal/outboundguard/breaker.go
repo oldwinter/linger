@@ -1,12 +1,15 @@
 // Package outboundguard implements TeamHub's per-tenant, per-domain/service
 // Outbound Rate-Limit Circuit Breaker for external connectors and web search
-// calls (LingerX Track T07), preventing runaway agents from exhausting quotas
-// or triggering upstream account bans.
+// calls, preventing runaway agents from exhausting quotas or triggering
+// upstream account bans.
 package outboundguard
 
 import (
 	"fmt"
+	"log/slog"
+	"math"
 	"net"
+	"net/http"
 	"net/url"
 	"slices"
 	"sort"
@@ -18,15 +21,18 @@ import (
 )
 
 const (
-	defaultMaxPerMinute     = 15
-	defaultMaxPerHour       = 80
-	defaultConsecutiveLimit = 3
-	defaultBaseCooldownSecs = 900
-	defaultMaxCooldownSecs  = 7200
-	maxAllowedCooldownSecs  = 86400
-	maxTargetsPerTenant     = 256
-	minuteWindow            = time.Minute
-	hourWindow              = time.Hour
+	defaultMaxPerMinute          = 15
+	defaultMaxPerHour            = 80
+	defaultConsecutiveLimit      = 3
+	defaultBaseCooldownSecs      = 900
+	defaultMaxCooldownSecs       = 7200
+	maxAllowedCooldownSecs       = 86400
+	maxTargetsPerTenant          = 256
+	minuteWindow                 = time.Minute
+	hourWindow                   = time.Hour
+	halfOpenProbeTimeout         = 60 * time.Second
+	halfOpenBusyRetryAfter       = 5 * time.Second
+	healthyDecaySuccessThreshold = 5
 )
 
 // WebSearchTargetPrefix identifies search providers and per-host web opens. The individual
@@ -37,7 +43,7 @@ const WebSearchTargetPrefix = "service:websearch:"
 // breaker cooldown durations, preventing int64 time.Duration overflow.
 const MaxAllowedCooldownSeconds = maxAllowedCooldownSecs
 
-// TripReason classifies why an outbound target's circuit opened.
+// TripReason classifies why an outbound target's circuit opened or rejected a call.
 type TripReason string
 
 const (
@@ -49,6 +55,27 @@ const (
 	TripReasonConsecutiveHTTP TripReason = "consecutive_429_403"
 	// TripReasonUpstreamRateLimit reports an explicit upstream rate-limit response.
 	TripReasonUpstreamRateLimit TripReason = "upstream_rate_limited"
+	// TripReasonConsecutiveUpstreamError reports consecutive upstream 5xx or timeout failures.
+	TripReasonConsecutiveUpstreamError TripReason = "consecutive_upstream_error"
+	// TripReasonHalfOpenProbe reports that a single-flight half-open probe is already running.
+	TripReasonHalfOpenProbe TripReason = "half_open_probe_in_progress"
+)
+
+type circuitState string
+
+const (
+	stateClosed   circuitState = "closed"
+	stateOpen     circuitState = "open"
+	stateHalfOpen circuitState = "half_open"
+)
+
+type outcomeClass int
+
+const (
+	outcomeHealthy outcomeClass = iota
+	outcomeRateLimit
+	outcomeUpstreamFault
+	outcomeBusinessClientError
 )
 
 // Config controls per-tenant outbound rate-limit thresholds and backoff bounds.
@@ -61,7 +88,8 @@ type Config struct {
 	MaxCooldownSeconds        int  `json:"max_cooldown_seconds"`
 }
 
-// DefaultConfig returns conservative thresholds that prevent account bans.
+// DefaultConfig returns conservative anti-scrape defaults for unauthenticated
+// web hosts and web search targets.
 func DefaultConfig() Config {
 	return Config{
 		Enabled:                   true,
@@ -92,7 +120,7 @@ type Alert struct {
 // TargetState exposes live counters and circuit state for one external target.
 type TargetState struct {
 	Target            string     `json:"target"`
-	State             string     `json:"state"` // "closed" | "open"
+	State             string     `json:"state"` // "closed" | "open" | "half_open"
 	RequestsLastMin   int        `json:"requests_last_minute"`
 	RequestsLastHour  int        `json:"requests_last_hour"`
 	ConsecutiveErrors int        `json:"consecutive_errors"`
@@ -113,30 +141,62 @@ type CheckResult struct {
 	CooldownUntil time.Time
 	RetryAfter    time.Duration
 	Message       string
+	Epoch         uint64
+	HalfOpenProbe bool
+}
+
+// Outcome carries the structured result of a completed outbound request.
+type Outcome struct {
+	StatusCode   int
+	RetryAfter   time.Duration
+	RateLimited  bool
+	NetworkError bool
+	Epoch        uint64
+	HasEpoch     bool
 }
 
 type bucket struct {
-	target            string
-	timestamps        []time.Time
-	consecutiveErrors int
-	lastStatusCode    int
-	tripCount         int
-	tripReason        TripReason
-	trippedAt         time.Time
-	cooldownUntil     time.Time
-	lastRequestAt     time.Time
+	target              string
+	state               circuitState
+	timestamps          []time.Time
+	consecutiveErrors   int
+	lastStatusCode      int
+	tripCount           int
+	tripReason          TripReason
+	trippedAt           time.Time
+	cooldownUntil       time.Time
+	lastRequestAt       time.Time
+	epoch               uint64
+	halfOpenProbeActive bool
+	halfOpenProbeSince  time.Time
+	healthySuccesses    int
+	lastDecayAt         time.Time
 }
 
 type tenantState struct {
-	cfg     Config
-	buckets map[string]*bucket
+	cfg       Config
+	nextEpoch uint64
+	buckets   map[string]*bucket
+}
+
+func (st *tenantState) allocateEpoch() uint64 {
+	st.nextEpoch++
+	return st.nextEpoch
+}
+
+type logEvent struct {
+	level slog.Level
+	msg   string
+	attrs []slog.Attr
 }
 
 // Service tracks outbound rate-limit windows and circuit breakers per tenant.
 type Service struct {
-	mu      sync.Mutex
-	now     func() time.Time
-	tenants map[string]*tenantState
+	mu             sync.Mutex
+	now            func() time.Time
+	logger         *slog.Logger
+	bucketPolicies map[string]Config
+	tenants        map[string]*tenantState
 }
 
 // New constructs a new OutboundGuard Service.
@@ -150,6 +210,35 @@ func New(nowFn func() time.Time) *Service {
 	}
 }
 
+// SetLogger installs a structured logger for sanitized circuit-breaker events.
+// When unset, Service logs through slog.Default().
+func (s *Service) SetLogger(logger *slog.Logger) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.logger = logger
+	s.mu.Unlock()
+}
+
+// SetBucketPolicy installs a normalized per-target or prefix policy override
+// (for example "connector:github:search" or "connector:github:").
+func (s *Service) SetBucketPolicy(targetOrPrefix string, cfg Config) {
+	if s == nil {
+		return
+	}
+	key := NormalizeTarget(targetOrPrefix)
+	if key == "" {
+		return
+	}
+	s.mu.Lock()
+	if s.bucketPolicies == nil {
+		s.bucketPolicies = map[string]Config{}
+	}
+	s.bucketPolicies[key] = normalizeConfig(cfg)
+	s.mu.Unlock()
+}
+
 // NormalizeTarget normalizes URLs, hostnames, and service keys (connector:/service:).
 func NormalizeTarget(raw string) string {
 	trimmed := strings.TrimSpace(raw)
@@ -157,8 +246,11 @@ func NormalizeTarget(raw string) string {
 		return ""
 	}
 	lower := strings.ToLower(trimmed)
-	if strings.HasPrefix(lower, "connector:") ||
+	if strings.HasPrefix(lower, ConnectorTargetPrefix) ||
 		strings.HasPrefix(lower, "service:") {
+		if idx := strings.IndexAny(lower, "?#@ \t\r\n"); idx >= 0 {
+			lower = lower[:idx]
+		}
 		return lower
 	}
 	if strings.Contains(trimmed, "://") {
@@ -169,7 +261,7 @@ func NormalizeTarget(raw string) string {
 		return canonicalHost(strings.ToLower(strings.TrimSuffix(parsed.Hostname(), ".")))
 	}
 	host := lower
-	if idx := strings.IndexByte(host, '/'); idx >= 0 {
+	if idx := strings.IndexAny(host, "/?#"); idx >= 0 {
 		host = host[:idx]
 	}
 	if h, _, err := net.SplitHostPort(host); err == nil {
@@ -267,6 +359,61 @@ func (s *Service) ensureTenantLocked(tenantID string) *tenantState {
 	return st
 }
 
+func (s *Service) effectiveConfigLocked(st *tenantState, target string) Config {
+	var cfg Config
+	if isConnectorTarget(target) {
+		// Tenant-level circuit_breaker settings govern unauthenticated web/search
+		// anti-scrape caps and the global Enabled kill switch; authenticated
+		// connector buckets retain their higher defaults unless explicitly
+		// overridden via SetBucketPolicy.
+		cfg = DefaultConnectorConfig(connectorOperation(target))
+	} else {
+		cfg = normalizeConfig(st.cfg)
+	}
+	if len(s.bucketPolicies) > 0 {
+		if exact, ok := s.bucketPolicies[target]; ok {
+			cfg = normalizeConfig(exact)
+		} else {
+			bestPrefix := ""
+			var bestCfg Config
+			for prefix, policy := range s.bucketPolicies {
+				if strings.HasSuffix(prefix, ":") && strings.HasPrefix(target, prefix) && len(prefix) > len(bestPrefix) {
+					bestPrefix = prefix
+					bestCfg = policy
+				}
+			}
+			if bestPrefix != "" {
+				cfg = normalizeConfig(bestCfg)
+			}
+		}
+	}
+	cfg.Enabled = st.cfg.Enabled && cfg.Enabled
+	return cfg
+}
+
+func (s *Service) emitLogs(logger *slog.Logger, events []logEvent) {
+	if len(events) == 0 {
+		return
+	}
+	if logger == nil {
+		logger = slog.Default()
+	}
+	for _, ev := range events {
+		args := make([]any, 0, len(ev.attrs))
+		for _, attr := range ev.attrs {
+			args = append(args, attr)
+		}
+		switch ev.level {
+		case slog.LevelWarn:
+			logger.Warn(ev.msg, args...)
+		case slog.LevelError:
+			logger.Error(ev.msg, args...)
+		default:
+			logger.Info(ev.msg, args...)
+		}
+	}
+}
+
 // GetTenantConfig returns the active normalized configuration for tenantID.
 func (s *Service) GetTenantConfig(tenantID string) Config {
 	if s == nil {
@@ -297,8 +444,10 @@ func (s *Service) UpdateTenantConfig(tenantID string, cfg Config) Config {
 	return st.cfg
 }
 
-// CheckAndConsume verifies per-minute and per-hour windows and open cooldowns.
-func (s *Service) CheckAndConsume(tenantID, rawTarget string) CheckResult {
+// Peek checks whether rawTarget is currently blocked (open cooldown or active
+// half-open probe in flight) without consuming request quota or claiming the
+// single-flight probe slot.
+func (s *Service) Peek(tenantID, rawTarget string) CheckResult {
 	if s == nil {
 		return CheckResult{Allowed: true}
 	}
@@ -310,8 +459,60 @@ func (s *Service) CheckAndConsume(tenantID, rawTarget string) CheckResult {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	st, exists := s.tenants[normalizeTenant(tenantID)]
+	if !exists || !st.cfg.Enabled {
+		return CheckResult{Allowed: true, Target: target}
+	}
+	cfg := s.effectiveConfigLocked(st, target)
+	if !cfg.Enabled {
+		return CheckResult{Allowed: true, Target: target}
+	}
+	b, found := st.buckets[target]
+	if !found {
+		return CheckResult{Allowed: true, Target: target}
+	}
+
+	now := s.now()
+	switch bucketState(b) {
+	case stateOpen:
+		if b.cooldownUntil.After(now) {
+			return blockedResult(target, b.tripReason, b.cooldownUntil, now, b.epoch)
+		}
+	case stateHalfOpen:
+		if b.halfOpenProbeActive && now.Sub(b.halfOpenProbeSince) < halfOpenProbeTimeout {
+			return halfOpenBusyResult(target, b.halfOpenProbeSince, now, b.epoch)
+		}
+	}
+	return CheckResult{Allowed: true, Target: target, Epoch: b.epoch}
+}
+
+// CheckAndConsume verifies open cooldowns, single-flight half-open probes, and
+// per-minute/per-hour windows before admitting one outbound request.
+func (s *Service) CheckAndConsume(tenantID, rawTarget string) CheckResult {
+	if s == nil {
+		return CheckResult{Allowed: true}
+	}
+	target := NormalizeTarget(rawTarget)
+	if target == "" || isLoopback(target) {
+		return CheckResult{Allowed: true, Target: target}
+	}
+
+	var events []logEvent
+	s.mu.Lock()
+	logger := s.logger
+	res := s.checkAndConsumeLocked(tenantID, target, &events)
+	s.mu.Unlock()
+	s.emitLogs(logger, events)
+	return res
+}
+
+func (s *Service) checkAndConsumeLocked(tenantID, target string, events *[]logEvent) CheckResult {
 	st := s.ensureTenantLocked(tenantID)
 	if !st.cfg.Enabled {
+		return CheckResult{Allowed: true, Target: target}
+	}
+	cfg := s.effectiveConfigLocked(st, target)
+	if !cfg.Enabled {
 		return CheckResult{Allowed: true, Target: target}
 	}
 
@@ -319,27 +520,118 @@ func (s *Service) CheckAndConsume(tenantID, rawTarget string) CheckResult {
 	b := s.ensureBucketLocked(st, target, now)
 	pruneTimestamps(b, now)
 
-	if b.cooldownUntil.After(now) {
-		return blockedResult(target, b.tripReason, b.cooldownUntil, now)
+	switch bucketState(b) {
+	case stateOpen:
+		if b.cooldownUntil.After(now) {
+			return blockedResult(target, b.tripReason, b.cooldownUntil, now, b.epoch)
+		}
+		// Cooldown elapsed: transition open -> half_open and admit one probe.
+		b.state = stateHalfOpen
+		b.halfOpenProbeActive = true
+		b.halfOpenProbeSince = now
+		b.timestamps = append(b.timestamps, now)
+		b.lastRequestAt = now
+		*events = append(*events, transitionLogEvent(
+			slog.LevelInfo, b.target, stateOpen, stateHalfOpen, "cooldown_elapsed",
+			b.tripCount, 0, b.lastStatusCode, b.consecutiveErrors,
+		))
+		return CheckResult{
+			Allowed:       true,
+			Target:        target,
+			Epoch:         b.epoch,
+			HalfOpenProbe: true,
+		}
+
+	case stateHalfOpen:
+		if b.halfOpenProbeActive && now.Sub(b.halfOpenProbeSince) < halfOpenProbeTimeout {
+			return halfOpenBusyResult(target, b.halfOpenProbeSince, now, b.epoch)
+		}
+		// Previous probe lease expired or was released; admit one fresh probe.
+		b.halfOpenProbeActive = true
+		b.halfOpenProbeSince = now
+		b.timestamps = append(b.timestamps, now)
+		b.lastRequestAt = now
+		return CheckResult{
+			Allowed:       true,
+			Target:        target,
+			Epoch:         b.epoch,
+			HalfOpenProbe: true,
+		}
 	}
 
+	applyTimeDecayLocked(b, cfg, now, events)
+
 	reqMin, reqHour := countRequests(b.timestamps, now)
-	if reqMin >= st.cfg.MaxRequestsPerMinute {
-		tripBucket(b, st.cfg, TripReasonMinuteQuota, now, 0)
-		return blockedResult(target, TripReasonMinuteQuota, b.cooldownUntil, now)
+	if reqMin >= cfg.MaxRequestsPerMinute {
+		cooldown := tripBucket(st, b, cfg, TripReasonMinuteQuota, now, 0)
+		*events = append(*events, transitionLogEvent(
+			slog.LevelWarn, b.target, stateClosed, stateOpen, string(TripReasonMinuteQuota),
+			b.tripCount, cooldownSeconds(cooldown), b.lastStatusCode, b.consecutiveErrors,
+			slog.Int("requests_last_minute", reqMin),
+			slog.Int("requests_last_hour", reqHour),
+		))
+		return blockedResult(target, TripReasonMinuteQuota, b.cooldownUntil, now, b.epoch)
 	}
-	if reqHour >= st.cfg.MaxRequestsPerHour {
-		tripBucket(b, st.cfg, TripReasonHourQuota, now, 0)
-		return blockedResult(target, TripReasonHourQuota, b.cooldownUntil, now)
+	if reqHour >= cfg.MaxRequestsPerHour {
+		cooldown := tripBucket(st, b, cfg, TripReasonHourQuota, now, 0)
+		*events = append(*events, transitionLogEvent(
+			slog.LevelWarn, b.target, stateClosed, stateOpen, string(TripReasonHourQuota),
+			b.tripCount, cooldownSeconds(cooldown), b.lastStatusCode, b.consecutiveErrors,
+			slog.Int("requests_last_minute", reqMin),
+			slog.Int("requests_last_hour", reqHour),
+		))
+		return blockedResult(target, TripReasonHourQuota, b.cooldownUntil, now, b.epoch)
 	}
 
 	b.timestamps = append(b.timestamps, now)
 	b.lastRequestAt = now
-	return CheckResult{Allowed: true, Target: target}
+	return CheckResult{Allowed: true, Target: target, Epoch: b.epoch}
 }
 
-// RecordOutcome records an upstream HTTP status code (especially 429 / 403).
+// ReleaseProbe clears an active single-flight half-open probe reservation when
+// a caller aborts before sending the upstream request.
+func (s *Service) ReleaseProbe(tenantID, rawTarget string, epoch uint64) {
+	if s == nil {
+		return
+	}
+	target := NormalizeTarget(rawTarget)
+	if target == "" || isLoopback(target) {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st, exists := s.tenants[normalizeTenant(tenantID)]
+	if !exists {
+		return
+	}
+	b, found := st.buckets[target]
+	if !found || bucketState(b) != stateHalfOpen || !b.halfOpenProbeActive {
+		return
+	}
+	if epoch != 0 && epoch != b.epoch {
+		return
+	}
+	b.halfOpenProbeActive = false
+	b.halfOpenProbeSince = time.Time{}
+}
+
+// RecordOutcome records an upstream HTTP status code (such as 200, 429, 403, or 5xx).
+// For authenticated connector buckets, a plain 403 without Retry-After is
+// treated as a permission/business error rather than a rate limit; use Record
+// with Outcome{StatusCode: 403, RateLimited: true} when upstream signals rate limiting.
 func (s *Service) RecordOutcome(tenantID, rawTarget string, statusCode int, retryAfter time.Duration) *Alert {
+	target := NormalizeTarget(rawTarget)
+	rateLimited := statusCode == http.StatusTooManyRequests ||
+		(statusCode == http.StatusForbidden && (retryAfter > 0 || !isConnectorTarget(target)))
+	return s.Record(tenantID, rawTarget, Outcome{
+		StatusCode:  statusCode,
+		RetryAfter:  retryAfter,
+		RateLimited: rateLimited,
+	})
+}
+
+// Record updates circuit state from a structured outbound request Outcome.
+func (s *Service) Record(tenantID, rawTarget string, outcome Outcome) *Alert {
 	if s == nil {
 		return nil
 	}
@@ -348,40 +640,248 @@ func (s *Service) RecordOutcome(tenantID, rawTarget string, statusCode int, retr
 		return nil
 	}
 
+	var events []logEvent
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	logger := s.logger
+	alert := s.recordLocked(tenantID, target, outcome, &events)
+	s.mu.Unlock()
+	s.emitLogs(logger, events)
+	return alert
+}
 
+func (s *Service) recordLocked(tenantID, target string, outcome Outcome, events *[]logEvent) *Alert {
 	st := s.ensureTenantLocked(tenantID)
 	if !st.cfg.Enabled {
+		return nil
+	}
+	cfg := s.effectiveConfigLocked(st, target)
+	if !cfg.Enabled {
 		return nil
 	}
 	now := s.now()
 	b := s.ensureBucketLocked(st, target, now)
 	pruneTimestamps(b, now)
-	b.lastStatusCode = statusCode
+
+	state := bucketState(b)
+	class := classifyOutcome(target, outcome)
+
+	// Stale or mismatched-epoch outcomes (including in-flight responses from a
+	// bucket evicted and later recreated) never amplify trips or corrupt the
+	// current circuit instance.
+	if outcome.HasEpoch && outcome.Epoch != b.epoch {
+		if class == outcomeRateLimit || class == outcomeUpstreamFault {
+			*events = append(*events, upstreamFailureLogEvent(
+				b.target, state, "stale_epoch", outcome.StatusCode,
+				b.consecutiveErrors, b.tripCount, remainingCooldownSeconds(b, now), true,
+			))
+		}
+		return nil
+	}
+
+	b.lastStatusCode = outcome.StatusCode
 	b.lastRequestAt = now
 
-	if statusCode == 429 || statusCode == 403 {
-		b.consecutiveErrors++
-		reason := TripReasonConsecutiveHTTP
-		if b.consecutiveErrors < st.cfg.ConsecutiveErrorThreshold {
-			if statusCode != 429 || retryAfter <= 0 || strings.HasPrefix(target, WebSearchTargetPrefix) {
-				return nil
-			}
-			reason = TripReasonUpstreamRateLimit
+	switch class {
+	case outcomeRateLimit, outcomeUpstreamFault:
+		return s.recordFailureLocked(st, b, cfg, state, class, outcome, now, events)
+	case outcomeHealthy:
+		s.recordHealthyLocked(b, cfg, state, outcome.StatusCode, now, events)
+		return nil
+	default:
+		// Ordinary 4xx business errors (400/401/404/422/non-rate-limit 403) prove
+		// the upstream is reachable and not rate-limiting: never trip the circuit
+		// breaker, reset any transient/rate-limit error streak, and do not
+		// advance healthySuccesses.
+		if strings.HasPrefix(target, WebSearchTargetPrefix) || isConnectorTarget(target) {
+			b.consecutiveErrors = 0
 		}
-		tripBucket(b, st.cfg, reason, now, retryAfter)
-		alert := makeAlert(b, st.cfg, now)
-		return &alert
+		if state == stateHalfOpen {
+			// A business 4xx proves the upstream API is reachable and not rate-limiting.
+			b.state = stateClosed
+			b.halfOpenProbeActive = false
+			b.halfOpenProbeSince = time.Time{}
+			b.consecutiveErrors = 0
+			applyQuietDecayLocked(b, cfg, now, events)
+			b.cooldownUntil = time.Time{}
+			b.tripReason = ""
+			b.lastDecayAt = now
+			*events = append(*events, transitionLogEvent(
+				slog.LevelInfo, b.target, stateHalfOpen, stateClosed, "probe_reachable_client_error",
+				b.tripCount, 0, outcome.StatusCode, 0,
+			))
+		}
+		return nil
 	}
-	if statusCode >= 200 && (statusCode < 400 || strings.HasPrefix(target, WebSearchTargetPrefix)) {
-		b.consecutiveErrors = 0
-	}
-	return nil
 }
 
-// Reset manually recovers a single target or all targets (when rawTarget is "" or "*")
-// strictly within tenantID's isolated state.
+func (s *Service) recordFailureLocked(
+	st *tenantState,
+	b *bucket,
+	cfg Config,
+	state circuitState,
+	class outcomeClass,
+	outcome Outcome,
+	now time.Time,
+	events *[]logEvent,
+) *Alert {
+	// Concurrent in-flight failures arriving while the circuit is already open
+	// must not amplify tripCount or emit duplicate trip alerts.
+	if state == stateOpen && b.cooldownUntil.After(now) {
+		if outcome.RetryAfter > 0 {
+			maxCooldown := time.Duration(min(cfg.MaxCooldownSeconds, maxAllowedCooldownSecs)) * time.Second
+			candidateUntil := now.Add(min(outcome.RetryAfter, maxCooldown))
+			if candidateUntil.After(b.cooldownUntil) {
+				b.cooldownUntil = candidateUntil
+			}
+		}
+		*events = append(*events, upstreamFailureLogEvent(
+			b.target, stateOpen, "already_open_inflight", outcome.StatusCode,
+			b.consecutiveErrors, b.tripCount, remainingCooldownSeconds(b, now), true,
+		))
+		return nil
+	}
+
+	if state == stateHalfOpen {
+		b.consecutiveErrors++
+		reason := failureTripReason(b.target, class, outcome, true)
+		cooldown := tripBucket(st, b, cfg, reason, now, outcome.RetryAfter)
+		*events = append(*events, transitionLogEvent(
+			slog.LevelWarn, b.target, stateHalfOpen, stateOpen, string(reason),
+			b.tripCount, cooldownSeconds(cooldown), outcome.StatusCode, b.consecutiveErrors,
+		))
+		alert := makeAlert(b, cfg, now)
+		return &alert
+	}
+
+	if state == stateClosed {
+		applyTimeDecayLocked(b, cfg, now, events)
+	}
+
+	b.healthySuccesses = 0
+	b.consecutiveErrors++
+
+	immediateRateLimit := class == outcomeRateLimit &&
+		outcome.RetryAfter > 0 &&
+		!strings.HasPrefix(b.target, WebSearchTargetPrefix) &&
+		(outcome.StatusCode == http.StatusTooManyRequests || (outcome.StatusCode == http.StatusForbidden && isConnectorTarget(b.target)))
+
+	if b.consecutiveErrors < cfg.ConsecutiveErrorThreshold && !immediateRateLimit {
+		*events = append(*events, upstreamFailureLogEvent(
+			b.target, state, failureReasonLabel(class), outcome.StatusCode,
+			b.consecutiveErrors, b.tripCount, 0, false,
+		))
+		return nil
+	}
+
+	reason := failureTripReason(b.target, class, outcome, immediateRateLimit)
+	cooldown := tripBucket(st, b, cfg, reason, now, outcome.RetryAfter)
+	*events = append(*events, transitionLogEvent(
+		slog.LevelWarn, b.target, state, stateOpen, string(reason),
+		b.tripCount, cooldownSeconds(cooldown), outcome.StatusCode, b.consecutiveErrors,
+	))
+	alert := makeAlert(b, cfg, now)
+	return &alert
+}
+
+func (s *Service) recordHealthyLocked(
+	b *bucket,
+	cfg Config,
+	state circuitState,
+	statusCode int,
+	now time.Time,
+	events *[]logEvent,
+) {
+	b.consecutiveErrors = 0
+
+	switch state {
+	case stateHalfOpen:
+		b.state = stateClosed
+		b.halfOpenProbeActive = false
+		b.halfOpenProbeSince = time.Time{}
+		applyQuietDecayLocked(b, cfg, now, events)
+		b.cooldownUntil = time.Time{}
+		b.tripReason = ""
+		b.lastDecayAt = now
+		b.healthySuccesses = 1
+		*events = append(*events, transitionLogEvent(
+			slog.LevelInfo, b.target, stateHalfOpen, stateClosed, "probe_succeeded",
+			b.tripCount, 0, statusCode, 0,
+		))
+
+	case stateOpen:
+		if b.cooldownUntil.After(now) {
+			return
+		}
+		b.state = stateClosed
+		b.halfOpenProbeActive = false
+		b.halfOpenProbeSince = time.Time{}
+		applyQuietDecayLocked(b, cfg, now, events)
+		b.cooldownUntil = time.Time{}
+		b.tripReason = ""
+		b.lastDecayAt = now
+		b.healthySuccesses = 1
+		*events = append(*events, transitionLogEvent(
+			slog.LevelInfo, b.target, stateOpen, stateClosed, "cooldown_elapsed_healthy",
+			b.tripCount, 0, statusCode, 0,
+		))
+
+	case stateClosed:
+		applyTimeDecayLocked(b, cfg, now, events)
+		if b.tripCount > 0 {
+			b.healthySuccesses++
+			if b.healthySuccesses >= healthyDecaySuccessThreshold {
+				prev := b.tripCount
+				b.tripCount--
+				b.healthySuccesses = 0
+				b.lastDecayAt = now
+				*events = append(*events, decayLogEvent(b.target, "healthy_traffic", prev, b.tripCount))
+			}
+		}
+	}
+}
+
+func classifyOutcome(target string, outcome Outcome) outcomeClass {
+	if outcome.RateLimited || outcome.StatusCode == http.StatusTooManyRequests {
+		return outcomeRateLimit
+	}
+	if outcome.StatusCode == http.StatusForbidden && outcome.RetryAfter > 0 {
+		return outcomeRateLimit
+	}
+	if outcome.NetworkError || outcome.StatusCode == http.StatusRequestTimeout {
+		return outcomeUpstreamFault
+	}
+	if outcome.StatusCode >= 500 && outcome.StatusCode <= 599 {
+		if strings.HasPrefix(target, WebSearchTargetPrefix) {
+			return outcomeBusinessClientError
+		}
+		return outcomeUpstreamFault
+	}
+	if outcome.StatusCode >= 200 && outcome.StatusCode < 400 {
+		return outcomeHealthy
+	}
+	return outcomeBusinessClientError
+}
+
+func failureTripReason(target string, class outcomeClass, outcome Outcome, immediateRateLimit bool) TripReason {
+	if class == outcomeUpstreamFault {
+		return TripReasonConsecutiveUpstreamError
+	}
+	if immediateRateLimit && !strings.HasPrefix(target, WebSearchTargetPrefix) {
+		return TripReasonUpstreamRateLimit
+	}
+	return TripReasonConsecutiveHTTP
+}
+
+func failureReasonLabel(class outcomeClass) string {
+	if class == outcomeUpstreamFault {
+		return "upstream_error"
+	}
+	return "upstream_rate_limit"
+}
+
+// Reset manually recovers a single target (including sub-buckets when rawTarget
+// names a parent connector such as "connector:github") or all targets (when
+// rawTarget is "" or "*") strictly within tenantID's isolated state.
 func (s *Service) Reset(tenantID, rawTarget string) int {
 	if s == nil {
 		return 0
@@ -390,30 +890,55 @@ func (s *Service) Reset(tenantID, rawTarget string) int {
 	if !ok {
 		return 0
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 
+	var events []logEvent
+	s.mu.Lock()
+	logger := s.logger
 	now := s.now()
 	st, exists := s.tenants[tk]
 	if !exists {
+		s.mu.Unlock()
 		return 0
 	}
 	trimmed := strings.TrimSpace(rawTarget)
 	cleared := 0
 	if trimmed == "" || trimmed == "*" {
 		for _, b := range st.buckets {
-			if b.cooldownUntil.After(now) || b.consecutiveErrors > 0 || b.tripCount > 0 {
+			state := bucketState(b)
+			if state == stateOpen || state == stateHalfOpen || b.cooldownUntil.After(now) || b.consecutiveErrors > 0 || b.tripCount > 0 {
 				cleared++
+				if state == stateOpen || state == stateHalfOpen {
+					events = append(events, transitionLogEvent(
+						slog.LevelInfo, b.target, state, stateClosed, "manual_reset", 0, 0, b.lastStatusCode, 0,
+					))
+				}
 			}
-			resetBucket(b)
+			resetBucket(st, b)
 		}
+		s.mu.Unlock()
+		s.emitLogs(logger, events)
 		return cleared
 	}
 	target := NormalizeTarget(trimmed)
-	if b, found := st.buckets[target]; found {
-		resetBucket(b)
+	subPrefix := ""
+	if isConnectorTarget(target) && connectorOperation(target) == "" {
+		subPrefix = target + ":"
+	}
+	for key, b := range st.buckets {
+		if key != target && (subPrefix == "" || !strings.HasPrefix(key, subPrefix)) {
+			continue
+		}
+		state := bucketState(b)
+		if state == stateOpen || state == stateHalfOpen {
+			events = append(events, transitionLogEvent(
+				slog.LevelInfo, b.target, state, stateClosed, "manual_reset", 0, 0, b.lastStatusCode, 0,
+			))
+		}
+		resetBucket(st, b)
 		cleared++
 	}
+	s.mu.Unlock()
+	s.emitLogs(logger, events)
 	return cleared
 }
 
@@ -437,8 +962,8 @@ func (s *Service) ActiveAlerts(tenantID string) []Alert {
 	}
 	for _, b := range st.buckets {
 		pruneTimestamps(b, now)
-		if b.cooldownUntil.After(now) {
-			out = append(out, makeAlert(b, st.cfg, now))
+		if bucketState(b) == stateOpen && b.cooldownUntil.After(now) {
+			out = append(out, makeAlert(b, s.effectiveConfigLocked(st, b.target), now))
 		}
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -468,13 +993,22 @@ func (s *Service) TargetStates(tenantID string) []TargetState {
 	for _, b := range st.buckets {
 		pruneTimestamps(b, now)
 		reqMin, reqHour := countRequests(b.timestamps, now)
-		state := "closed"
+		state := string(stateClosed)
 		cooldownUntil := ""
 		trippedAt := ""
 		reason := TripReason("")
-		if b.cooldownUntil.After(now) {
-			state = "open"
-			cooldownUntil = b.cooldownUntil.UTC().Format(time.RFC3339)
+		switch bucketState(b) {
+		case stateOpen:
+			if b.cooldownUntil.After(now) {
+				state = string(stateOpen)
+				cooldownUntil = b.cooldownUntil.UTC().Format(time.RFC3339)
+				if !b.trippedAt.IsZero() {
+					trippedAt = b.trippedAt.UTC().Format(time.RFC3339)
+				}
+				reason = b.tripReason
+			}
+		case stateHalfOpen:
+			state = string(stateHalfOpen)
 			if !b.trippedAt.IsZero() {
 				trippedAt = b.trippedAt.UTC().Format(time.RFC3339)
 			}
@@ -500,12 +1034,24 @@ func (s *Service) TargetStates(tenantID string) []TargetState {
 		})
 	}
 	sort.Slice(out, func(i, j int) bool {
-		if out[i].State != out[j].State {
-			return out[i].State == "open"
+		ri, rj := stateSortRank(out[i].State), stateSortRank(out[j].State)
+		if ri != rj {
+			return ri < rj
 		}
 		return out[i].Target < out[j].Target
 	})
 	return out
+}
+
+func stateSortRank(state string) int {
+	switch state {
+	case string(stateOpen):
+		return 0
+	case string(stateHalfOpen):
+		return 1
+	default:
+		return 2
+	}
 }
 
 func (s *Service) ensureBucketLocked(st *tenantState, target string, now time.Time) *bucket {
@@ -543,16 +1089,75 @@ func (s *Service) ensureBucketLocked(st *tenantState, target string, now time.Ti
 			break
 		}
 	}
-	b := &bucket{target: target}
+	b := &bucket{target: target, state: stateClosed, epoch: st.allocateEpoch()}
 	st.buckets[target] = b
 	return b
 }
 
-func tripBucket(b *bucket, cfg Config, reason TripReason, now time.Time, retryAfter time.Duration) {
+func bucketState(b *bucket) circuitState {
+	if b == nil || b.state == "" {
+		return stateClosed
+	}
+	return b.state
+}
+
+func applyTimeDecayLocked(b *bucket, cfg Config, now time.Time, events *[]logEvent) {
+	if b.tripCount <= 0 || bucketState(b) != stateClosed || b.cooldownUntil.After(now) {
+		return
+	}
+	if b.lastDecayAt.IsZero() {
+		switch {
+		case !b.cooldownUntil.IsZero() && !now.Before(b.cooldownUntil):
+			b.lastDecayAt = b.cooldownUntil
+		case !b.trippedAt.IsZero() && !now.Before(b.trippedAt):
+			b.lastDecayAt = b.trippedAt
+		default:
+			b.lastDecayAt = now
+		}
+	}
+	interval := decayIntervalFor(b.target, cfg)
+	elapsed := now.Sub(b.lastDecayAt)
+	if elapsed < interval {
+		return
+	}
+	steps := int(elapsed / interval)
+	prev := b.tripCount
+	b.tripCount = max(0, b.tripCount-steps)
+	if b.tripCount == 0 {
+		b.lastDecayAt = now
+		b.healthySuccesses = 0
+	} else {
+		b.lastDecayAt = b.lastDecayAt.Add(time.Duration(steps) * interval)
+	}
+	*events = append(*events, decayLogEvent(b.target, "stability_window", prev, b.tripCount))
+}
+
+func applyQuietDecayLocked(b *bucket, cfg Config, now time.Time, events *[]logEvent) {
+	if b.tripCount <= 0 || b.cooldownUntil.IsZero() || !now.After(b.cooldownUntil) {
+		return
+	}
+	interval := decayIntervalFor(b.target, cfg)
+	elapsed := now.Sub(b.cooldownUntil)
+	if elapsed < interval {
+		return
+	}
+	steps := int(elapsed / interval)
+	prev := b.tripCount
+	b.tripCount = max(0, b.tripCount-steps)
+	*events = append(*events, decayLogEvent(b.target, "stability_window", prev, b.tripCount))
+}
+
+func tripBucket(st *tenantState, b *bucket, cfg Config, reason TripReason, now time.Time, retryAfter time.Duration) time.Duration {
 	cfg = normalizeConfig(cfg)
+	b.state = stateOpen
+	b.halfOpenProbeActive = false
+	b.halfOpenProbeSince = time.Time{}
+	b.healthySuccesses = 0
 	b.tripCount++
+	b.epoch = st.allocateEpoch()
 	b.tripReason = reason
 	b.trippedAt = now
+	b.lastDecayAt = time.Time{}
 
 	shift := min(b.tripCount-1, 4)
 	baseSecs := min(cfg.BaseCooldownSeconds, maxAllowedCooldownSecs)
@@ -563,18 +1168,25 @@ func tripBucket(b *bucket, cfg Config, reason TripReason, now time.Time, retryAf
 	}
 	cooldown := time.Duration(cooldownSecs) * time.Second
 	maxCooldown := time.Duration(maxSecs) * time.Second
-	if retryAfter > cooldown || (retryAfter > 0 && strings.HasPrefix(b.target, WebSearchTargetPrefix)) {
-		cooldown = min(retryAfter, maxCooldown)
+	if retryAfter > cooldown || (retryAfter > 0 && (strings.HasPrefix(b.target, WebSearchTargetPrefix) || isConnectorTarget(b.target))) {
+		cooldown = min(max(retryAfter, time.Second), maxCooldown)
 	}
 	b.cooldownUntil = now.Add(cooldown)
+	return cooldown
 }
 
-func resetBucket(b *bucket) {
+func resetBucket(st *tenantState, b *bucket) {
+	b.state = stateClosed
+	b.halfOpenProbeActive = false
+	b.halfOpenProbeSince = time.Time{}
+	b.healthySuccesses = 0
+	b.lastDecayAt = time.Time{}
 	b.cooldownUntil = time.Time{}
 	b.trippedAt = time.Time{}
 	b.tripReason = ""
 	b.consecutiveErrors = 0
 	b.tripCount = 0
+	b.epoch = st.allocateEpoch()
 	b.timestamps = nil
 }
 
@@ -617,19 +1229,118 @@ func makeAlert(b *bucket, cfg Config, now time.Time) Alert {
 	}
 }
 
-func blockedResult(target string, reason TripReason, until, now time.Time) CheckResult {
+func blockedResult(target string, reason TripReason, until, now time.Time, epoch uint64) CheckResult {
 	wait := max(until.Sub(now), time.Second)
+	safeTarget := sanitizeLogBucket(target)
 	return CheckResult{
 		Allowed:       false,
-		Target:        target,
+		Target:        safeTarget,
 		Reason:        reason,
 		CooldownUntil: until,
 		RetryAfter:    wait,
+		Epoch:         epoch,
 		Message: fmt.Sprintf(
 			"OUTBOUND_CIRCUIT_OPEN: outbound calls to %s are paused until %s (%s) to protect account standing; reset manually in Auto-review & Outbound Guard settings when ready.",
-			target,
+			safeTarget,
 			until.UTC().Format(time.RFC3339),
 			reason,
 		),
+	}
+}
+
+func halfOpenBusyResult(target string, probeSince, now time.Time, epoch uint64) CheckResult {
+	remaining := halfOpenProbeTimeout - now.Sub(probeSince)
+	wait := min(max(remaining, time.Second), halfOpenBusyRetryAfter)
+	until := now.Add(wait)
+	safeTarget := sanitizeLogBucket(target)
+	return CheckResult{
+		Allowed:       false,
+		Target:        safeTarget,
+		Reason:        TripReasonHalfOpenProbe,
+		CooldownUntil: until,
+		RetryAfter:    wait,
+		Epoch:         epoch,
+		Message: fmt.Sprintf(
+			"OUTBOUND_CIRCUIT_OPEN: recovery probe for %s is in progress; retry after %ds.",
+			safeTarget,
+			cooldownSeconds(wait),
+		),
+	}
+}
+
+func cooldownSeconds(d time.Duration) int {
+	if d <= 0 {
+		return 0
+	}
+	return max(1, int(math.Ceil(d.Seconds())))
+}
+
+func remainingCooldownSeconds(b *bucket, now time.Time) int {
+	if !b.cooldownUntil.After(now) {
+		return 0
+	}
+	return cooldownSeconds(b.cooldownUntil.Sub(now))
+}
+
+func transitionLogEvent(
+	level slog.Level,
+	target string,
+	fromState, toState circuitState,
+	reason string,
+	tripCount, cooldownSecs, statusCode, consecutiveErrors int,
+	extra ...slog.Attr,
+) logEvent {
+	attrs := []slog.Attr{
+		slog.String("bucket", sanitizeLogBucket(target)),
+		slog.String("from_state", string(fromState)),
+		slog.String("to_state", string(toState)),
+		slog.String("reason", reason),
+		slog.Int("trip_count", tripCount),
+		slog.Int("cooldown_seconds", cooldownSecs),
+		slog.Int("status_code", statusCode),
+		slog.Int("consecutive_errors", consecutiveErrors),
+	}
+	attrs = append(attrs, extra...)
+	return logEvent{
+		level: level,
+		msg:   "outboundguard.state_transition",
+		attrs: attrs,
+	}
+}
+
+func upstreamFailureLogEvent(
+	target string,
+	state circuitState,
+	reason string,
+	statusCode, consecutiveErrors, tripCount, cooldownSecs int,
+	suppressed bool,
+) logEvent {
+	return logEvent{
+		level: slog.LevelWarn,
+		msg:   "outboundguard.upstream_failure",
+		attrs: []slog.Attr{
+			slog.String("bucket", sanitizeLogBucket(target)),
+			slog.String("state", string(state)),
+			slog.String("reason", reason),
+			slog.Int("status_code", statusCode),
+			slog.Int("consecutive_errors", consecutiveErrors),
+			slog.Int("trip_count", tripCount),
+			slog.Int("cooldown_seconds", cooldownSecs),
+			slog.Bool("suppressed", suppressed),
+		},
+	}
+}
+
+func decayLogEvent(target, reason string, previousTripCount, tripCount int) logEvent {
+	return logEvent{
+		level: slog.LevelInfo,
+		msg:   "outboundguard.trip_count_decayed",
+		attrs: []slog.Attr{
+			slog.String("bucket", sanitizeLogBucket(target)),
+			slog.String("state", string(stateClosed)),
+			slog.String("reason", reason),
+			slog.Int("previous_trip_count", previousTripCount),
+			slog.Int("trip_count", tripCount),
+		},
 	}
 }

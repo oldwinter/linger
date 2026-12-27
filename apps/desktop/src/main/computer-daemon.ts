@@ -110,7 +110,7 @@ import type {
   ComputerCredential,
   CredentialStore,
 } from "./computer-credential.js";
-import type { DesktopConfig } from "./config.js";
+import { isStandaloneGatewayInstall, type DesktopConfig } from "./config.js";
 import { applyAirgapChildEnv, isDesktopAirgapEnabled } from "./airgap-guard.js";
 import { NetworkActivityBridge } from "./network-activity.js";
 import {
@@ -156,6 +156,7 @@ export interface SpawnDaemonLaunchOptions {
   readonly desktopSocket?: string;
   readonly desktopTokenPath?: string;
   readonly gatewayOnly?: boolean;
+  readonly standaloneGateway?: boolean;
 }
 export type SpawnDaemon = (
   configFile: string,
@@ -359,6 +360,11 @@ const HEALTHY_AFTER_MS = 60_000;
 // After this many consecutive attempts without a status line, setup stops
 // waiting for the daemon and shows the reason.
 export const FAILED_AFTER_EXITS = 3;
+// After stdin closes the daemon drains tasks and stops parked residents (each
+// Pi stopTree can take up to ~7.1 s on Windows), so give graceful shutdown 8 s
+// before escalating to a process-tree force kill, and bound ModuleHost above it.
+export const DAEMON_STOP_GRACE_MS = 8_000;
+export const DAEMON_STOP_TIMEOUT_MS = 12_000;
 // Hard fallback bound after SIGKILL / taskkill so a stuck process or inherited
 // stdio descriptor can never deadlock #terminate() or #restart().
 export const KILL_FALLBACK_MS = 2_000;
@@ -552,6 +558,46 @@ function readExistingLocalModelsBaseDir(
     return undefined;
   }
 }
+
+// Runner ID persisted for zero-DB Standalone Local Model Gateway boots.
+export const STANDALONE_GATEWAY_RUNNER_ID = "standalone-gateway";
+
+// The Go daemon config for zero-DB Standalone Gateway mode (no TeamHub gateway
+// URL or token required; shares the same state_directory and local_models paths
+// as full mode so upgrading preserves downloaded weights, port, and 0600 key).
+export const standaloneDaemonConfig = (
+  config: DesktopConfig,
+  options: {
+    readonly directory: string;
+    readonly defaultDisplayName?: string;
+    readonly env?: Readonly<Record<string, string>>;
+    readonly platformPath?: typeof path;
+    readonly existingLocalModelsBaseDir?: string;
+  },
+) => {
+  const platformPath = options.platformPath ?? path;
+  const envLocalModels = localmodelsToolFromEnvironment(
+    options.env,
+    platformPath,
+  );
+  const persistedBaseDir = options.existingLocalModelsBaseDir;
+  const localModels =
+    envLocalModels &&
+    persistedBaseDir &&
+    platformPath.isAbsolute(persistedBaseDir) &&
+    persistedBaseDir !== envLocalModels.baseDirectory
+      ? { ...envLocalModels, baseDirectory: persistedBaseDir }
+      : envLocalModels;
+  return {
+    runner_id: STANDALONE_GATEWAY_RUNNER_ID,
+    display_name:
+      config.displayName || options.defaultDisplayName || "LingerX Gateway",
+    standalone_gateway_only: true,
+    state_directory: platformPath.join(options.directory, "state"),
+    desktop: {},
+    ...(localModels ? { local_models: localModelsConfig(localModels) } : {}),
+  };
+};
 
 // The Go daemon config (computerconfig.Load). Owners come from the
 // credential's claims.
@@ -840,6 +886,7 @@ export const daemonConfig = (
 export class ComputerDaemonModule implements Module {
   readonly name = "ComputerDaemon";
   readonly dependsOn = ["Config", "WorkspaceGrants"];
+  readonly stopTimeoutMs = DAEMON_STOP_TIMEOUT_MS;
   readonly #options: ComputerDaemonOptions;
   #spawnOverride: SpawnDaemon | undefined;
   #teamhubCliOverride: string | undefined;
@@ -886,6 +933,8 @@ export class ComputerDaemonModule implements Module {
   #modelInvokes = 0;
   #gatewayActiveRequests: number | undefined;
   #localModelBusyIds: readonly string[] | undefined;
+  #herdrCoreWorkingIds: readonly string[] | undefined;
+  #herdrCoreWatchOnline: boolean | undefined;
   #computerUseApps: readonly ComputerUseApp[] = [];
   #failures = 0;
   #startedAt = 0;
@@ -1140,6 +1189,14 @@ export class ComputerDaemonModule implements Module {
   // daemon, or undefined when the daemon does not report them.
   localModelBusyIds(): readonly string[] | undefined {
     return this.#localModelBusyIds;
+  }
+
+  herdrCoreWorkingIds(): readonly string[] | undefined {
+    return this.#herdrCoreWorkingIds;
+  }
+
+  herdrCoreWatchOnline(): boolean | undefined {
+    return this.#herdrCoreWatchOnline;
   }
 
   // One-shot background model invocations the daemon is executing right now.
@@ -1561,6 +1618,83 @@ export class ComputerDaemonModule implements Module {
     });
   }
 
+  #isStandaloneGatewayMode(config: DesktopConfig): boolean {
+    return isStandaloneGatewayInstall(config) && config.appMode === "gateway";
+  }
+
+  /**
+   * Stops and terminates an un-enrolled standalone gateway daemon process so a
+   * failed or timed-out standalone startup never leaves an orphan process
+   * holding the state instance lease.
+   */
+  async stopStandaloneGateway(reason = "standalone_rollback"): Promise<void> {
+    clearTimeout(this.#retry);
+    this.#restartPending = false;
+    const config = this.#ctx?.config.get();
+    if (config?.computerId) {
+      return;
+    }
+    this.#launchGeneration += 1;
+    if (this.#child) {
+      await this.#terminate({ shutdownReason: reason });
+    }
+    this.#setState("stopped");
+  }
+
+  /**
+   * Ensures the Go daemon is running in zero-DB standalone gateway mode and
+   * waits boundedly for the bridge to become ready. Used when entering
+   * Standalone Gateway from Setup or cold-booting standalone mode.
+   */
+  async ensureStandaloneGatewayStarted(timeoutMs = 12_000): Promise<boolean> {
+    if (this.#stopping || !this.#ctx) return false;
+    const config = this.#ctx.config.get();
+    if (!this.#isStandaloneGatewayMode(config)) return false;
+    if (!this.#env && this.#envReady) {
+      const resolvedEnv = await this.#envReady;
+      if (!this.#env) this.#env = resolvedEnv;
+      if (this.#stopping) return false;
+    }
+    if (!this.#env) {
+      this.#env = {};
+    }
+    if (this.#child && this.#state === "ready") {
+      return true;
+    }
+    clearTimeout(this.#retry);
+    this.#failures = 0;
+    this.#startFailures = 0;
+    this.#setFailure(undefined);
+    let launchedHere = false;
+    try {
+      if (!this.#child) {
+        launchedHere = true;
+        await this.#launch({ allowAttach: true, throwOnFailure: true });
+      }
+      if (this.#state === "ready" && this.#child) return true;
+      const ready = await this.waitUntilReady(timeoutMs);
+      if (!ready) {
+        if (
+          launchedHere ||
+          (this.#child && !this.#ctx.config.get().computerId)
+        ) {
+          await this.stopStandaloneGateway("standalone_start_timeout").catch(
+            () => undefined,
+          );
+        }
+        return false;
+      }
+      return true;
+    } catch (error) {
+      if (launchedHere || (this.#child && !this.#ctx.config.get().computerId)) {
+        await this.stopStandaloneGateway("standalone_start_failed").catch(
+          () => undefined,
+        );
+      }
+      throw error;
+    }
+  }
+
   async #tryEarlyStartupAttach(
     socketPath: string,
     generation: number,
@@ -1569,6 +1703,15 @@ export class ComputerDaemonModule implements Module {
     const ctx = this.#ctx;
     if (!ctx || this.#stopping || this.#child) return "aborted";
     const config = ctx.config.get();
+    if (this.#isStandaloneGatewayMode(config)) {
+      const result = await this.#tryAttachExistingDaemon(
+        socketPath,
+        STANDALONE_GATEWAY_RUNNER_ID,
+        generation,
+        onStatusAttached,
+      );
+      return result.outcome;
+    }
     if (!config.computerId || !config.tenantId) return "fallback";
     const credential = this.#options.credentials.read();
     if (credential?.computerId !== config.computerId) return "fallback";
@@ -1679,7 +1822,7 @@ export class ComputerDaemonModule implements Module {
     this.#setState("stopped");
   }
 
-  async stop(reason?: StopReason): Promise<void> {
+  async stop(reason: StopReason = "quit"): Promise<void> {
     if (
       reason === "update" &&
       !this.#pendingShutdownReason &&
@@ -1706,7 +1849,10 @@ export class ComputerDaemonModule implements Module {
       (reason === "update" ? DAEMON_HOST_RESTART_SHUTDOWN_REASON : undefined);
     this.#pendingShutdownReason = undefined;
     this.#pendingReloadShutdownReason = undefined;
-    await this.#terminate(shutdownReason);
+    await this.#terminate({
+      ...(shutdownReason ? { shutdownReason } : {}),
+      stopManagedServices: reason === "quit",
+    });
     this.#setState("stopped");
   }
 
@@ -1852,7 +1998,7 @@ export class ComputerDaemonModule implements Module {
     }
     this.#pendingShutdownReason = undefined;
     this.#pendingReloadShutdownReason = undefined;
-    await this.#terminate(reason);
+    await this.#terminate({ shutdownReason: reason });
     this.#setState("stopped");
   }
 
@@ -2147,7 +2293,9 @@ export class ComputerDaemonModule implements Module {
         daemon_computer_id: reportedComputerId,
         expected_computer_id: computerId,
       });
-      await this.#terminateHandle(attached, "computer_changed");
+      await this.#terminateHandle(attached, {
+        shutdownReason: "computer_changed",
+      });
       if (this.#stopping || generation !== this.#launchGeneration) {
         return { outcome: "aborted" };
       }
@@ -2275,33 +2423,42 @@ export class ComputerDaemonModule implements Module {
     let closeProxy: (() => void) | undefined;
     try {
       let config = ctx.config.get();
-      if (!config.computerId || !config.tenantId) {
-        this.#setConnection("disconnected");
-        this.#setState("stopped");
-        if (options?.throwOnFailure)
-          throw new Error("Local Computer Daemon is not enrolled");
-        return;
-      }
-      const credential = this.#options.credentials.read();
-      if (credential?.computerId !== config.computerId) {
-        // Reconnecting this computer stores a new credential.
-        ctx.log.warn("computer_daemon.no_credential");
-        this.#setConnection("auth_failed");
-        this.#setState("stopped");
-        if (options?.throwOnFailure)
-          throw new Error("Local Computer Daemon credentials are unavailable");
-        return;
+      const standalone = this.#isStandaloneGatewayMode(config);
+      let credential: ComputerCredential | undefined;
+      if (!standalone) {
+        if (!config.computerId || !config.tenantId) {
+          this.#setConnection("disconnected");
+          this.#setState("stopped");
+          if (options?.throwOnFailure)
+            throw new Error("Local Computer Daemon is not enrolled");
+          return;
+        }
+        credential = this.#options.credentials.read();
+        if (credential?.computerId !== config.computerId) {
+          // Reconnecting this computer stores a new credential.
+          ctx.log.warn("computer_daemon.no_credential");
+          this.#setConnection("auth_failed");
+          this.#setState("stopped");
+          if (options?.throwOnFailure)
+            throw new Error(
+              "Local Computer Daemon credentials are unavailable",
+            );
+          return;
+        }
       }
       const socketPath = this.desktopSocketPath();
       if (socketPath && options?.allowAttach !== false) {
+        const attachId = standalone
+          ? STANDALONE_GATEWAY_RUNNER_ID
+          : config.computerId!;
         const attached = await this.#tryAttachExistingDaemon(
           socketPath,
-          config.computerId,
+          attachId,
           generation,
         );
         if (attached.outcome !== "fallback") return;
       }
-      if (this.#options.reconcileLocalmodelsRuntime) {
+      if (!standalone && this.#options.reconcileLocalmodelsRuntime) {
         const rawEnv = { ...this.#env, ...(this.#extraEnv ?? {}) };
         try {
           await this.#options.reconcileLocalmodelsRuntime(ctx, rawEnv);
@@ -2331,7 +2488,7 @@ export class ComputerDaemonModule implements Module {
       );
       if (isDesktopAirgapEnabled()) {
         env = applyAirgapChildEnv(env, true) as Record<string, string>;
-      } else if (this.#options.resolveProxy) {
+      } else if (!standalone && this.#options.resolveProxy && credential) {
         const startedAt = Date.now();
         const directUrls = [
           credential.gatewayUrl,
@@ -2366,67 +2523,66 @@ export class ComputerDaemonModule implements Module {
         )
           return;
       }
-      // Resolve activeLingerHome BEFORE starting any embedded driver or writing
-      // config.json, and re-verify launch validity immediately after awaiting
-      // so a stop()/restart arriving during async home resolution never writes
-      // config.json or spawns a stale child (P1-10). Keep sync/undefined fast
-      // path free of extra microtask ticks for synchronous fake-timer callers.
-      const maybeActiveHome = this.#options.resolveLingerHome?.();
       let activeLingerHome: string | undefined;
-      if (
-        typeof maybeActiveHome === "string" ||
-        maybeActiveHome === undefined
-      ) {
-        activeLingerHome = maybeActiveHome;
-      } else {
-        activeLingerHome = await maybeActiveHome;
+      if (!standalone) {
+        // Resolve activeLingerHome BEFORE starting any embedded driver or writing
+        // config.json, and re-verify launch validity immediately after awaiting
+        // so a stop()/restart arriving during async home resolution never writes
+        // config.json or spawns a stale child (P1-10). Keep sync/undefined fast
+        // path free of extra microtask ticks for synchronous fake-timer callers.
+        const maybeActiveHome = this.#options.resolveLingerHome?.();
         if (
-          this.#stopping ||
-          this.#child ||
-          this.#driver ||
-          generation !== this.#launchGeneration
+          typeof maybeActiveHome === "string" ||
+          maybeActiveHome === undefined
         ) {
-          return;
+          activeLingerHome = maybeActiveHome;
+        } else {
+          activeLingerHome = await maybeActiveHome;
+          if (
+            this.#stopping ||
+            this.#child ||
+            this.#driver ||
+            generation !== this.#launchGeneration
+          ) {
+            return;
+          }
+          config = ctx.config.get();
+          if (
+            !config.computerId ||
+            !config.tenantId ||
+            this.#options.credentials.read()?.token !== credential!.token
+          ) {
+            return;
+          }
         }
-        config = ctx.config.get();
-        if (
-          !config.computerId ||
-          !config.tenantId ||
-          this.#options.credentials.read()?.token !== credential.token
-        ) {
-          return;
+        if (this.#options.createEmbeddedDriver) {
+          const selected = (): boolean => {
+            const current = ctx.config.get();
+            return (
+              this.#driver === driver &&
+              !this.#stopping &&
+              current.computerId === config.computerId &&
+              current.tenantId === config.tenantId
+            );
+          };
+          const driver = this.#options.createEmbeddedDriver(selected);
+          startingDriver = driver;
+          this.#driver = driver;
+          await driver.start(ctx);
+          if (this.#driver !== driver) return;
+          if (
+            !selected() ||
+            generation !== this.#launchGeneration ||
+            this.#options.credentials.read()?.token !== credential!.token
+          ) {
+            await this.#closeDriver();
+            return;
+          }
         }
       }
-      if (this.#options.createEmbeddedDriver) {
-        const selected = (): boolean => {
-          const current = ctx.config.get();
-          return (
-            this.#driver === driver &&
-            !this.#stopping &&
-            current.computerId === config.computerId &&
-            current.tenantId === config.tenantId
-          );
-        };
-        const driver = this.#options.createEmbeddedDriver(selected);
-        startingDriver = driver;
-        this.#driver = driver;
-        await driver.start(ctx);
-        if (this.#driver !== driver) return;
-        if (
-          !selected() ||
-          generation !== this.#launchGeneration ||
-          this.#options.credentials.read()?.token !== credential.token
-        ) {
-          await this.#closeDriver();
-          return;
-        }
-      }
-      const configFile = this.#writeConfig(
-        config,
-        credential,
-        env,
-        activeLingerHome,
-      );
+      const configFile = standalone
+        ? this.#writeStandaloneConfig(config, env)
+        : this.#writeConfig(config, credential!, env, activeLingerHome);
       this.#setState("starting");
       this.#setConnection("connecting");
       this.#startedAt = Date.now();
@@ -2439,27 +2595,37 @@ export class ComputerDaemonModule implements Module {
       this.#observedAppVersion = undefined;
       this.#resolvePendingDrainAcksUnconfirmed();
       const spawnFn = this.#spawnOverride ?? this.#options.spawn;
-      const launchEnv = {
-        ...env,
-        [TOKEN_ENV]: credential.token,
-      };
+      const launchEnv = standalone
+        ? { ...env }
+        : {
+            ...env,
+            [TOKEN_ENV]: credential!.token,
+          };
       const tokenPath = socketPath
         ? this.desktopTokenPath(socketPath)
         : undefined;
-      const gatewayOnly = Boolean(
-        this.#options.initialGatewayOnly?.() ||
-        ctx.config.get().appMode === "gateway",
-      );
+      const gatewayOnly =
+        standalone ||
+        Boolean(
+          this.#options.initialGatewayOnly?.() ||
+          ctx.config.get().appMode === "gateway",
+        );
       child = socketPath
         ? spawnFn(configFile, launchEnv, {
             desktopSocket: socketPath,
             ...(tokenPath ? { desktopTokenPath: tokenPath } : {}),
             ...(gatewayOnly ? { gatewayOnly: true } : {}),
+            ...(standalone ? { standaloneGateway: true } : {}),
           })
         : spawnFn(
             configFile,
             launchEnv,
-            gatewayOnly ? { gatewayOnly: true } : undefined,
+            gatewayOnly || standalone
+              ? {
+                  ...(gatewayOnly ? { gatewayOnly: true } : {}),
+                  ...(standalone ? { standaloneGateway: true } : {}),
+                }
+              : undefined,
           );
       if (closeProxy) child.onExit(closeProxy);
       closeProxy = undefined;
@@ -2510,6 +2676,8 @@ export class ComputerDaemonModule implements Module {
       active_model_invokes?: unknown;
       active_gateway_requests?: unknown;
       local_model_busy_ids?: unknown;
+      herdr_core_working_ids?: unknown;
+      herdr_core_watch_online?: unknown;
       computer_use_apps?: unknown;
       executable_path?: unknown;
       app_version?: unknown;
@@ -2666,12 +2834,28 @@ export class ComputerDaemonModule implements Module {
       // Daemon supports gateway/model activity fields and omitted empty array via omitempty.
       nextLocalModelBusyIds = [];
     }
+    let nextHerdrCoreWorkingIds = this.#herdrCoreWorkingIds;
+    if (Array.isArray(status.herdr_core_working_ids)) {
+      nextHerdrCoreWorkingIds = status.herdr_core_working_ids
+        .filter(
+          (id): id is string => typeof id === "string" && id.trim().length > 0,
+        )
+        .map((id) => id.trim());
+    } else if (typeof status.herdr_core_watch_online === "boolean") {
+      nextHerdrCoreWorkingIds = [];
+    }
+    const nextHerdrCoreWatchOnline =
+      typeof status.herdr_core_watch_online === "boolean"
+        ? status.herdr_core_watch_online
+        : this.#herdrCoreWatchOnline;
     this.#applyActivityFrame({
       running: nextRunning,
       executing: nextExecuting,
       modelInvokes: nextModelInvokes,
       gatewayActiveRequests: nextGatewayActiveRequests,
       localModelBusyIds: nextLocalModelBusyIds,
+      herdrCoreWorkingIds: nextHerdrCoreWorkingIds,
+      herdrCoreWatchOnline: nextHerdrCoreWatchOnline,
     });
     if (
       typeof status.executable_path === "string" &&
@@ -2826,10 +3010,15 @@ export class ComputerDaemonModule implements Module {
 
   async #terminateHandle(
     child: DaemonChild,
-    shutdownReason?: string,
+    options?: {
+      readonly shutdownReason?: string;
+      readonly stopManagedServices?: boolean;
+    },
   ): Promise<void> {
-    const stopGraceMs = this.#options.stopGraceMs ?? STOP_GRACE_MS;
+    const stopGraceMs = this.#options.stopGraceMs ?? DAEMON_STOP_GRACE_MS;
     const killFallbackMs = this.#options.killFallbackMs ?? KILL_FALLBACK_MS;
+    const shutdownReason = options?.shutdownReason;
+    const stopManagedServices = options?.stopManagedServices === true;
     await new Promise<void>((resolve) => {
       let settled = false;
       let graceTimer: NodeJS.Timeout | undefined;
@@ -2863,16 +3052,29 @@ export class ComputerDaemonModule implements Module {
       }, stopGraceMs);
       graceTimer.unref?.();
       child.onExit(finish);
-      if (shutdownReason) {
-        this.#send(child, { type: "shutdown", reason: shutdownReason });
-      } else if (child.mode === "socket") {
-        this.#send(child, { type: "shutdown" });
+      if (shutdownReason || stopManagedServices || child.mode === "socket") {
+        this.#send(child, {
+          type: "shutdown",
+          ...(shutdownReason ? { reason: shutdownReason } : {}),
+          ...(stopManagedServices ? { stop_managed_services: true } : {}),
+        });
       }
       child.stop();
     });
   }
 
-  async #terminate(shutdownReason?: string): Promise<void> {
+  async #terminate(
+    reasonOrOptions?:
+      | string
+      | {
+          readonly shutdownReason?: string;
+          readonly stopManagedServices?: boolean;
+        },
+  ): Promise<void> {
+    const options =
+      typeof reasonOrOptions === "string"
+        ? { shutdownReason: reasonOrOptions }
+        : reasonOrOptions;
     this.#launchGeneration += 1;
     this.#failPendingLocalmodelsApplies(
       "daemon_restarting",
@@ -2886,8 +3088,48 @@ export class ComputerDaemonModule implements Module {
     this.#resetAllActivity();
     this.#setComputerUseApps([]);
     this.#setConnection("disconnected");
-    await this.#terminateHandle(child, shutdownReason);
+    await this.#terminateHandle(child, options);
     await this.#waitDriver(closingDriver);
+  }
+
+  #writeStandaloneConfig(
+    config: DesktopConfig,
+    env: Readonly<Record<string, string>>,
+  ): string {
+    const directory = this.#options.directory;
+    mkdirSync(path.join(directory, "state"), { recursive: true, mode: 0o700 });
+    const file = path.join(directory, "standalone-config.json");
+    const existingLocalModelsBaseDir =
+      readExistingLocalModelsBaseDir(file) ??
+      readExistingLocalModelsBaseDir(path.join(directory, "config.json"));
+    const payload = standaloneDaemonConfig(config, {
+      directory,
+      ...(this.#options.defaultDisplayName
+        ? { defaultDisplayName: this.#options.defaultDisplayName }
+        : {}),
+      ...(existingLocalModelsBaseDir ? { existingLocalModelsBaseDir } : {}),
+      env,
+    });
+    const serialized = `${JSON.stringify(payload, null, 2)}\n`;
+    const byteLength = Buffer.byteLength(serialized, "utf8");
+    if (byteLength > MAX_COMPUTER_CONFIG_BYTES) {
+      throw new Error(
+        `Standalone gateway config exceeds maximum size (${byteLength} > ${MAX_COMPUTER_CONFIG_BYTES} bytes)`,
+      );
+    }
+    const staged = `${file}.${randomBytes(4).toString("hex")}.tmp`;
+    try {
+      writeFileSync(staged, serialized, { mode: 0o600 });
+      renameSync(staged, file);
+    } catch (err) {
+      try {
+        unlinkSync(staged);
+      } catch {
+        // Ignore cleanup errors for staged file.
+      }
+      throw err;
+    }
+    return file;
   }
 
   #writeConfig(
@@ -2900,7 +3142,11 @@ export class ComputerDaemonModule implements Module {
     mkdirSync(path.join(directory, "state"), { recursive: true, mode: 0o700 });
     const file = path.join(directory, "config.json");
     const existingMirror = readExistingAssistantWorkspacesMirror(file);
-    const existingLocalModelsBaseDir = readExistingLocalModelsBaseDir(file);
+    const existingLocalModelsBaseDir =
+      readExistingLocalModelsBaseDir(file) ??
+      readExistingLocalModelsBaseDir(
+        path.join(directory, "standalone-config.json"),
+      );
     const payload = daemonConfig(config, credential, {
       directory,
       cuaSocket: this.#driver?.socket,
@@ -2959,6 +3205,8 @@ export class ComputerDaemonModule implements Module {
     readonly modelInvokes: number;
     readonly gatewayActiveRequests: number | undefined;
     readonly localModelBusyIds: readonly string[] | undefined;
+    readonly herdrCoreWorkingIds: readonly string[] | undefined;
+    readonly herdrCoreWatchOnline: boolean | undefined;
   }): void {
     const runningChanged = this.#running !== next.running;
     const executingChanged = this.#executing !== next.executing;
@@ -2972,13 +3220,24 @@ export class ComputerDaemonModule implements Module {
         ? prevModels !== nextModels
         : prevModels.length !== nextModels.length ||
           prevModels.some((v, i) => v !== nextModels[i]);
+    const prevHerdr = this.#herdrCoreWorkingIds;
+    const nextHerdr = next.herdrCoreWorkingIds;
+    const herdrChanged =
+      prevHerdr === undefined || nextHerdr === undefined
+        ? prevHerdr !== nextHerdr
+        : prevHerdr.length !== nextHerdr.length ||
+          prevHerdr.some((v, i) => v !== nextHerdr[i]);
+    const herdrOnlineChanged =
+      this.#herdrCoreWatchOnline !== next.herdrCoreWatchOnline;
 
     if (
       !runningChanged &&
       !executingChanged &&
       !modelInvokesChanged &&
       !gatewayChanged &&
-      !localModelsChanged
+      !localModelsChanged &&
+      !herdrChanged &&
+      !herdrOnlineChanged
     ) {
       return;
     }
@@ -2991,6 +3250,8 @@ export class ComputerDaemonModule implements Module {
     this.#modelInvokes = next.modelInvokes;
     this.#gatewayActiveRequests = next.gatewayActiveRequests;
     this.#localModelBusyIds = next.localModelBusyIds;
+    this.#herdrCoreWorkingIds = next.herdrCoreWorkingIds;
+    this.#herdrCoreWatchOnline = next.herdrCoreWatchOnline;
 
     this.#ctx?.bus.emit("runtime.activity_frame", {
       running: this.#running,
@@ -2998,6 +3259,8 @@ export class ComputerDaemonModule implements Module {
       modelInvokes: this.#modelInvokes,
       gatewayActiveRequests: this.#gatewayActiveRequests,
       localModelBusyIds: this.#localModelBusyIds,
+      herdrCoreWorkingIds: this.#herdrCoreWorkingIds,
+      herdrCoreWatchOnline: this.#herdrCoreWatchOnline,
     });
     if (runningChanged) {
       this.#ctx?.bus.emit("runtime.activity", this.#running);
@@ -3029,6 +3292,8 @@ export class ComputerDaemonModule implements Module {
       modelInvokes: 0,
       gatewayActiveRequests: undefined,
       localModelBusyIds: undefined,
+      herdrCoreWorkingIds: undefined,
+      herdrCoreWatchOnline: undefined,
     });
   }
 
@@ -3113,6 +3378,7 @@ function spawnDetachedSocketDaemon(
   logOptions?: SpawnDaemonOptions,
   desktopTokenPath?: string,
   gatewayOnly = false,
+  standaloneGateway = false,
 ): DaemonChild {
   const platform = logOptions?.platform ?? process.platform;
   const spawnProcess = logOptions?.spawnProcess ?? spawn;
@@ -3159,6 +3425,7 @@ function spawnDetachedSocketDaemon(
   try {
     const argv = ["--config", configFile, "--desktop-socket", desktopSocket];
     if (gatewayOnly) argv.push("--gateway-only");
+    if (standaloneGateway) argv.push("--standalone-gateway");
     child = spawnProcess(executable, argv, {
       cwd: path.dirname(configFile),
       env,
@@ -3485,6 +3752,7 @@ export const spawnDaemon =
         logOptions,
         launchOptions.desktopTokenPath,
         Boolean(launchOptions.gatewayOnly),
+        Boolean(launchOptions.standaloneGateway),
       );
     }
     const spawnProcess = logOptions?.spawnProcess ?? spawn;
@@ -3492,6 +3760,7 @@ export const spawnDaemon =
     mkdirSync(path.dirname(logFile), { recursive: true, mode: 0o700 });
     const argv = ["--config", configFile];
     if (launchOptions?.gatewayOnly) argv.push("--gateway-only");
+    if (launchOptions?.standaloneGateway) argv.push("--standalone-gateway");
     const child = spawnProcess(executable, argv, {
       cwd: path.dirname(configFile),
       env,
@@ -3606,65 +3875,87 @@ export const spawnDaemon =
         return true;
       },
       stop: () => child.stdin.end(),
-      // Its whole process group / Windows process tree, for a daemon that hangs.
-      kill: () => {
-        if (platform === "win32") {
-          let fallbackSent = false;
-          const fallbackKill = (): void => {
-            if (exiting || fallbackSent) return;
-            fallbackSent = true;
-            try {
-              child.kill("SIGKILL");
-            } catch {
-              // Already exited.
-            }
-          };
-          try {
-            const termination = windowsTreeTermination(
-              child,
-              windowsSystemRoot(env),
-            );
-            if (termination) {
-              const killer = spawnProcess(
-                termination.command,
-                termination.args,
-                {
-                  stdio: "ignore",
-                  windowsHide: true,
-                  shell: false,
-                },
-              );
-              killer.unref?.();
-              killer.once("error", fallbackKill);
-              killer.once("close", (code) => {
-                if (!exiting && code !== 0) fallbackKill();
-              });
-              return;
-            }
-          } catch {
-            // Fall back to direct termination if taskkill cannot be spawned.
-          }
-          if (child.exitCode === null && child.signalCode === null) {
-            fallbackKill();
-          }
-          return;
-        }
-        try {
-          if (isSafeKillableChildPid(child.pid)) {
-            process.kill(-child.pid, "SIGKILL");
-          } else {
-            child.kill("SIGKILL");
-          }
-        } catch {
-          try {
-            child.kill("SIGKILL");
-          } catch {
-            // Already exited.
-          }
-        }
-      },
+      // Its whole process tree (Windows) or process group (POSIX), for a daemon
+      // that hangs past graceful shutdown.
+      kill: () =>
+        terminateDaemonChild(child, {
+          platform,
+          systemRoot: windowsSystemRoot(env),
+          spawnFn: spawnProcess,
+          isExiting: () => exiting,
+        }),
     };
   };
+
+export interface KillableDaemonProcess {
+  readonly pid?: number;
+  readonly exitCode: number | null;
+  readonly signalCode: NodeJS.Signals | null;
+  kill(signal?: NodeJS.Signals | number): boolean;
+}
+
+export function terminateDaemonChild(
+  child: KillableDaemonProcess,
+  deps: {
+    readonly platform?: NodeJS.Platform;
+    readonly systemRoot?: string;
+    readonly spawnFn?: typeof spawn;
+    readonly processKill?: (pid: number, signal?: NodeJS.Signals) => void;
+    readonly isExiting?: () => boolean;
+  } = {},
+): void {
+  const platform = deps.platform ?? process.platform;
+  const spawnFn = deps.spawnFn ?? spawn;
+  const processKill =
+    deps.processKill ??
+    ((pid: number, signal?: NodeJS.Signals) => {
+      process.kill(pid, signal);
+    });
+  const isExiting = deps.isExiting ?? (() => false);
+  try {
+    if (platform === "win32") {
+      let fallbackSent = false;
+      const fallbackKill = (): void => {
+        if (isExiting() || fallbackSent) return;
+        fallbackSent = true;
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // Already exited.
+        }
+      };
+      const invocation = windowsTreeTermination(child, deps.systemRoot);
+      if (invocation) {
+        const cleanup = spawnFn(invocation.command, invocation.args, {
+          shell: false,
+          windowsHide: true,
+          stdio: "ignore",
+        });
+        cleanup.unref?.();
+        cleanup.once("error", fallbackKill);
+        cleanup.once?.("close", (code: number | null) => {
+          if (!isExiting() && code !== 0) fallbackKill();
+        });
+        return;
+      }
+      if (child.exitCode === null && child.signalCode === null) {
+        fallbackKill();
+      }
+      return;
+    }
+    if (isSafeKillableChildPid(child.pid)) {
+      processKill(-child.pid, "SIGKILL");
+    } else {
+      child.kill("SIGKILL");
+    }
+  } catch {
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      // Already exited.
+    }
+  }
+}
 
 // Runs the daemon's Windows platform helper, which applies an owner-only ACL
 // to each directory and the files directly in it.

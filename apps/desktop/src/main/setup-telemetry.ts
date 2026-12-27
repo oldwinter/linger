@@ -14,6 +14,7 @@ import { isUploadUrl } from "./diagnostics-upload.js";
 import type { Logger } from "./log.js";
 import {
   compareVersions,
+  isValidVersion,
   resolveBundleUpdateChannel,
   type UpdateChannel,
 } from "./update-manifest.js";
@@ -161,6 +162,10 @@ export interface SetupTelemetryControllerOptions {
   readonly log?: Pick<Logger, "info" | "warn">;
 }
 
+function hasValidBaseline(value: string | undefined): value is string {
+  return value !== undefined && isValidVersion(value);
+}
+
 export class SetupTelemetryController implements SetupTelemetryHost {
   readonly #config: Pick<ConfigStore, "get" | "update">;
   readonly #currentVersion: () => Promise<string>;
@@ -208,8 +213,9 @@ export class SetupTelemetryController implements SetupTelemetryHost {
     return endpoint && isUploadUrl(endpoint) ? endpoint : undefined;
   }
 
-  async #readCurrentVersion(): Promise<string> {
-    return (await this.#currentVersion()).trim();
+  async #readCurrentVersion(): Promise<string | undefined> {
+    const version = (await this.#currentVersion()).trim();
+    return isValidVersion(version) ? version : undefined;
   }
 
   async recordBaselineIfMissing(): Promise<void> {
@@ -217,7 +223,7 @@ export class SetupTelemetryController implements SetupTelemetryHost {
     if (
       this.#responded ||
       initial.setupTelemetryPrompted ||
-      initial.setupTelemetryBaselineVersion
+      hasValidBaseline(initial.setupTelemetryBaselineVersion)
     ) {
       return;
     }
@@ -227,7 +233,7 @@ export class SetupTelemetryController implements SetupTelemetryHost {
     if (
       this.#responded ||
       latest.setupTelemetryPrompted ||
-      latest.setupTelemetryBaselineVersion
+      hasValidBaseline(latest.setupTelemetryBaselineVersion)
     ) {
       return;
     }
@@ -245,7 +251,7 @@ export class SetupTelemetryController implements SetupTelemetryHost {
     if (this.#responded || cfg.setupTelemetryPrompted) {
       return { eligible: false };
     }
-    if (!cfg.setupTelemetryBaselineVersion) {
+    if (!hasValidBaseline(cfg.setupTelemetryBaselineVersion)) {
       this.#config.update({ setupTelemetryBaselineVersion: currentVersion });
       return { eligible: false };
     }
@@ -267,7 +273,8 @@ export class SetupTelemetryController implements SetupTelemetryHost {
     // abrupt shutdown permanently prevents the prompt from showing again.
     this.#config.update({ setupTelemetryPrompted: true });
 
-    if (decision !== "share" || !endpoint || !baselineVersion) return;
+    if (decision !== "share" || !endpoint || !hasValidBaseline(baselineVersion))
+      return;
     const currentVersion = await this.#readCurrentVersion();
     if (
       !currentVersion ||

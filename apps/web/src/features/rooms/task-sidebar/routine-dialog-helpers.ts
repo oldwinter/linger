@@ -7,6 +7,7 @@ import type {
   TeamHubScheduledRoutine,
 } from "@/features/teamhub/teamhub-types";
 import { translate } from "@/i18n/language";
+import type { Message } from "@/i18n/messages";
 
 type Translate = typeof translate;
 
@@ -41,11 +42,17 @@ export interface RoutineDialogPrefill {
 
 export type PrimaryModeTab = "recurring" | "once" | "once_wait";
 
-export const GRACE_PRESETS: readonly (readonly [string, string])[] = [
-  ["", ""],
-  ["15", "15m"],
-  ["60", "1h"],
-  ["360", "6h"],
+export interface GracePreset {
+  readonly value: string;
+  readonly label: Message<"{count}m" | "{count}h"> | null;
+  readonly count?: number;
+}
+
+export const GRACE_PRESETS: readonly GracePreset[] = [
+  { value: "", label: null },
+  { value: "15", label: m.minutesShort, count: 15 },
+  { value: "60", label: m.hoursShort, count: 1 },
+  { value: "360", label: m.hoursShort, count: 6 },
 ];
 
 export const COMMON_TIMEZONES = [

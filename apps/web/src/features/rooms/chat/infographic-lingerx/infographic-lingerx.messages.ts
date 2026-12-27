@@ -1,0 +1,32 @@
+import { defineMessages } from "@/i18n/messages";
+
+export const infographicMessages = defineMessages("infographicLingerx", {
+  badge: "infographic",
+  canvasLabel: "Rendered infographic",
+  cardHint: "Ctrl/Cmd + scroll to zoom · Drag to pan",
+  closeFullscreen: "Close fullscreen infographic preview",
+  copiedPng: "2x PNG copied to clipboard",
+  copiedSource: "Infographic source copied",
+  copyPng: "Copy infographic as 2x PNG",
+  copySource: "Copy infographic source",
+  diagram: "Diagram",
+  downloadedPngFallback:
+    "Clipboard unavailable — downloaded infographic@2x.png",
+  downloadSvg: "Download infographic SVG",
+  exportFailed: "Could not export infographic",
+  fitView: "Fit infographic to 100%",
+  fullscreenDialogLabel: "Infographic fullscreen preview",
+  fullscreenHint: "Scroll to zoom · Drag to pan · Press Esc to close",
+  incompleteFallback: "Infographic syntax is incomplete — showing source",
+  openFullscreen: "Open fullscreen infographic preview",
+  outputNotSanitized: "Infographic output could not be sanitized.",
+  outputTooLarge: "Infographic output is too large to display safely.",
+  rendering: "Rendering infographic…",
+  runtimeDidNotLoad: "Infographic preview runtime could not load.",
+  source: "Source",
+  sourceTooLarge: "Infographic source is too large to preview safely.",
+  timedOut: "Infographic preview exceeded the execution time limit.",
+  viewToggleGroup: "Infographic view mode",
+  zoomIn: "Zoom in infographic",
+  zoomOut: "Zoom out infographic",
+});

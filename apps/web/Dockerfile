@@ -32,6 +32,7 @@ FROM dependencies AS release-dependencies
 
 FROM dependencies AS build
 COPY NOTICE ./
+COPY docs/changelog/releases.json ./docs/changelog/releases.json
 COPY third_party/licenses ./third_party/licenses
 COPY tsconfig.base.json ./
 COPY apps/web ./apps/web

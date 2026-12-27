@@ -3,7 +3,6 @@ package localmodels
 import (
 	"context"
 	"fmt"
-	"slices"
 	"strings"
 	"sync"
 )
@@ -450,38 +449,32 @@ func (l *Library) PresetForRuntimeModel(model string) (ModelPreset, bool) {
 		return ModelPreset{}, false
 	}
 	normalized := NormalizeLocalPiModel(trimmed)
-	candidateIDs := []string{trimmed}
+	target := DirectPiModelSpec{PiModel: normalized, Model: trimmed}
+	if _, served, ok := strings.Cut(normalized, "/"); ok && served != "" {
+		target.Model = served
+	}
 	var effectiveCtx uint64
 	l.mu.Lock()
 	if l.current != nil {
 		for _, row := range l.current.Models {
 			if row.ID == trimmed || sameLocalPiModel(row.PiModel, normalized) {
-				if !slices.Contains(candidateIDs, row.ID) {
-					candidateIDs = append(candidateIDs, row.ID)
-				}
-				if effectiveCtx == 0 && row.ContextTokens > 0 {
-					effectiveCtx = row.ContextTokens
-				}
+				target.ModelID = row.ID
+				effectiveCtx = row.ContextTokens
+				break
 			}
 		}
 	}
 	for _, spec := range l.specs {
-		if spec.Model == trimmed || sameLocalPiModel(spec.PiModel, normalized) {
-			if spec.ModelID != "" && !slices.Contains(candidateIDs, spec.ModelID) {
-				candidateIDs = append(candidateIDs, spec.ModelID)
-			}
-			if spec.Model != "" && !slices.Contains(candidateIDs, spec.Model) {
-				candidateIDs = append(candidateIDs, spec.Model)
-			}
-			if spec.ContextTokens > 0 {
-				effectiveCtx = spec.ContextTokens
-			}
+		if spec.ModelID != trimmed && !sameLocalPiModel(canonicalSpecPiModel(spec), normalized) {
+			continue
 		}
-	}
-	if _, served, ok := strings.Cut(normalized, "/"); ok && served != "" {
-		if !slices.Contains(candidateIDs, served) {
-			candidateIDs = append(candidateIDs, served)
+		if target.ModelID == "" {
+			target.ModelID = spec.ModelID
 		}
+		if spec.ContextTokens > 0 {
+			effectiveCtx = spec.ContextTokens
+		}
+		break
 	}
 	clampForRuntime := func(p ModelPreset) ModelPreset {
 		if p.MaxTokens != nil && *p.MaxTokens > 0 {
@@ -496,21 +489,17 @@ func (l *Library) PresetForRuntimeModel(model string) (ModelPreset, bool) {
 	}
 	// Check frozen active session snapshots first so apply_now=false edits
 	// never leak into an already-loaded model's next inference call.
-	for _, id := range candidateIDs {
-		if l.activeLoadedPresets != nil {
-			if frozen, tracked := l.activeLoadedPresets[id]; tracked {
-				out := cloneModelPresetPtr(frozen)
-				l.mu.Unlock()
-				if out == nil {
-					return ModelPreset{}, false
-				}
-				return clampForRuntime(*out), true
-			}
+	if frozen, tracked := lookupPresetForSpec(l.activeLoadedPresets, target); tracked {
+		out := cloneModelPresetPtr(frozen)
+		l.mu.Unlock()
+		if out == nil {
+			return ModelPreset{}, false
 		}
+		return clampForRuntime(*out), true
 	}
 	l.mu.Unlock()
 
-	for _, id := range candidateIDs {
+	for _, id := range presetKeysForSpec(target) {
 		if preset, ok := l.PresetForModel(id); ok {
 			return clampForRuntime(preset), true
 		}

@@ -83,6 +83,43 @@ func TestLocalComputerReadPreservesSupportedObservationFormats(t *testing.T) {
 	}
 }
 
+func TestLocalComputerHeartbeatPreservesAndDetectsSandboxPassportChanges(t *testing.T) {
+	diagWithout := []byte(`[{"type":"codex","status":"ready","health":{"overall_state":"healthy","trigger":"startup"}}]`)
+	diagEnforced := []byte(`[{"type":"codex","status":"ready","health":{"overall_state":"healthy","trigger":"startup","sandbox_passport":{"backend":"seatbelt","enforced":true,"read_only_sweep":false,"network_mode":"loopback_only","writable_scope_labels":["workspace"],"denied_categories":["ssh_keys"],"git_gateway_repos":["oldwinter/linger"]}}}]`)
+	diagDegraded := []byte(`[{"type":"codex","status":"ready","health":{"overall_state":"healthy","trigger":"startup","sandbox_passport":{"backend":"none","enforced":false,"read_only_sweep":false,"network_mode":"outbound_allowed","writable_scope_labels":[],"denied_categories":[],"git_gateway_repos":[],"degraded_reason":"unsupported_os"}}}]`)
+
+	baseRow := store.RuntimeLocalComputer{
+		ComputerID: "computer_passport", Status: "online",
+		RuntimeInventory: []byte(`["codex"]`), WorkspaceGrants: []byte(`[]`),
+		RuntimeDiagnostics: diagWithout,
+	}
+	enforcedRow := baseRow
+	enforcedRow.RuntimeDiagnostics = diagEnforced
+	degradedRow := baseRow
+	degradedRow.RuntimeDiagnostics = diagDegraded
+
+	got, err := localComputerFromRow(enforcedRow)
+	if err != nil {
+		t.Fatalf("localComputerFromRow(enforcedRow) err = %v", err)
+	}
+	if !strings.Contains(string(got.RuntimeDiagnostics), `"sandbox_passport"`) ||
+		!strings.Contains(string(got.RuntimeDiagnostics), `"oldwinter/linger"`) {
+		t.Fatalf("sandbox_passport lost during ActiveLocalRuntimeDiagnostics projection: %s", got.RuntimeDiagnostics)
+	}
+	changed, err := localComputerChanged(baseRow, enforcedRow)
+	if err != nil || !changed {
+		t.Fatalf("expected adding sandbox_passport to trigger change notification, changed=%v err=%v", changed, err)
+	}
+	changed, err = localComputerChanged(enforcedRow, degradedRow)
+	if err != nil || !changed {
+		t.Fatalf("expected sandbox_passport degradation to trigger change notification, changed=%v err=%v", changed, err)
+	}
+	changed, err = localComputerChanged(enforcedRow, enforcedRow)
+	if err != nil || changed {
+		t.Fatalf("expected identical sandbox_passport to not report spurious change, changed=%v err=%v", changed, err)
+	}
+}
+
 func TestDaemonIdentityInUseMatchesOnlyTheDaemonIDIndex(t *testing.T) {
 	held := fmt.Errorf("bind: %w", &pgconn.PgError{Code: "23505", ConstraintName: "local_computers_daemon_id_idx"})
 	if !isDaemonIdentityInUse(held) {

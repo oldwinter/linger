@@ -127,7 +127,11 @@ export function useWikiPageAnnotations(tenantId: string, pageKey: string) {
     onSuccess: invalidate,
   });
 
-  const items: readonly TeamHubWikiPageAnnotation[] = query.data?.items ?? [];
+  const items: readonly TeamHubWikiPageAnnotation[] = Array.isArray(
+    query.data?.items,
+  )
+    ? query.data.items
+    : [];
 
   return {
     items,

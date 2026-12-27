@@ -12,7 +12,7 @@ import {
 } from "@hugeicons/core-free-icons";
 import { errorMessage } from "@linger/service-kit";
 import { useQuery } from "@tanstack/react-query";
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useLayoutEffect, useRef, useState, type FormEvent } from "react";
 import { useParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
@@ -29,7 +29,9 @@ import { StatusPill } from "@/components/ui/status-pill";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useT } from "@/i18n/use-translation";
+import { uxA11yW2Messages as uxa } from "@/i18n/ux-a11y-w2.messages";
 import { uxStateIsolationMessages as uxm } from "@/i18n/ux-state-isolation.messages";
+import { compactAriaTarget } from "@/lib/aria-target";
 
 import {
   teamBotKnowledgeQueryOptions,
@@ -42,6 +44,9 @@ import {
 import { teamBotsMessages as m } from "./team-bots.messages";
 
 type BotWorkspaceTab = "private" | "knowledge" | "anti-leak";
+
+const CONTAINED_STATUS_PILL_CLASSES =
+  "[&>.town-badge]:min-w-0! [&>.town-badge]:max-w-full! [&>.town-badge]:shrink!";
 
 function splitCommaList(raw: string): string[] {
   return raw
@@ -160,11 +165,10 @@ function TeamBotsPanelBody({
   const effectiveBot =
     bots.find((b) => b.id === selectedBotId) ?? bots[0] ?? null;
   const effectiveBotId = effectiveBot?.id ?? "";
-  const previousBotIdRef = useRef(effectiveBotId);
+  const botVisitRef = useRef(0);
 
-  useEffect(() => {
-    if (previousBotIdRef.current === effectiveBotId) return;
-    previousBotIdRef.current = effectiveBotId;
+  useLayoutEffect(() => {
+    botVisitRef.current += 1;
     setPrivateInput("");
     setMemoryKey("");
     setMemoryContent("");
@@ -244,12 +248,16 @@ function TeamBotsPanelBody({
   ): Promise<{ ok: true; value: T } | { ok: false }> {
     if (pendingActionsRef.current.has(lockKey)) return { ok: false };
     pendingActionsRef.current.add(lockKey);
+    // Publishing belongs to the directory. All other actions belong to one visit.
+    const visit = botVisitRef.current;
+    const isCurrent = () =>
+      lockKey === "publishBot" || visit === botVisitRef.current;
     setFeedback(null);
     try {
       const value = await fn();
-      return { ok: true, value };
+      return isCurrent() ? { ok: true, value } : { ok: false };
     } catch (err) {
-      setFeedback({ tone: "danger", text: errorMessage(err) });
+      if (isCurrent()) setFeedback({ tone: "danger", text: errorMessage(err) });
       return { ok: false };
     } finally {
       pendingActionsRef.current.delete(lockKey);
@@ -411,18 +419,20 @@ function TeamBotsPanelBody({
   }
 
   return (
-    <div className="space-y-5" data-team-bots-panel="true">
+    <div className="min-w-0 space-y-5" data-team-bots-panel="true">
       {feedback ? (
         <FormFeedback tone={feedback.tone}>{feedback.text}</FormFeedback>
       ) : null}
 
-      <section className="space-y-3 rounded-2xl border border-border bg-card p-4">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <h2 className="flex items-center gap-2 text-sm font-semibold text-foreground">
-            <Icon icon={SparklesIcon} size={15} />
-            {t(m.directoryHeading)}
+      <section className="min-w-0 overflow-hidden space-y-3 rounded-2xl border border-border bg-card p-4">
+        <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+          <h2 className="flex min-w-0 items-center gap-2 text-sm font-semibold text-foreground">
+            <Icon className="shrink-0" icon={SparklesIcon} size={15} />
+            <span className="min-w-0 break-words [overflow-wrap:anywhere]">
+              {t(m.directoryHeading)}
+            </span>
           </h2>
-          <div className="flex items-center gap-2">
+          <div className="flex shrink-0 flex-wrap items-center gap-2">
             <Button
               onClick={() => void listQuery.refetch()}
               size="compact"
@@ -447,14 +457,14 @@ function TeamBotsPanelBody({
 
         {showPublishForm && canManage ? (
           <form
-            className="space-y-3 rounded-xl border border-border bg-muted/20 p-4"
+            className="min-w-0 space-y-3 rounded-xl border border-border bg-muted/20 p-4"
             data-team-bot-publish-form="true"
             onSubmit={(e) => void handlePublishBot(e)}
           >
             <h3 className="text-xs font-semibold text-foreground">
               {t(m.publishHeading)}
             </h3>
-            <div className="grid gap-3 sm:grid-cols-2">
+            <div className="grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-2">
               <label className="space-y-1">
                 <span className="text-xs font-medium text-foreground">
                   {t(m.slugLabel)}
@@ -600,12 +610,12 @@ function TeamBotsPanelBody({
         {bots.length === 0 ? (
           <p className="text-xs text-muted-foreground">{t(m.emptyBots)}</p>
         ) : (
-          <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+          <div className="grid min-w-0 grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
             {bots.map((bot) => {
               const selected = bot.id === effectiveBotId;
               return (
                 <button
-                  className={`flex flex-col gap-2 rounded-xl border p-3 text-left transition-colors ${
+                  className={`flex w-full min-w-0 flex-col gap-2 overflow-hidden rounded-xl border p-3 text-left transition-colors ${
                     selected
                       ? "border-primary bg-primary/5"
                       : "border-border bg-muted/15 hover:bg-accent/50"
@@ -613,54 +623,45 @@ function TeamBotsPanelBody({
                   data-team-bot-card={bot.slug}
                   key={bot.id}
                   onClick={() => {
-                    if (bot.id !== effectiveBotId) {
-                      setPrivateInput("");
-                      setMemoryKey("");
-                      setMemoryContent("");
-                      setConnectorId("");
-                      setConnectorLabel("");
-                      setConnectorScopes("");
-                      setContribTitle("");
-                      setContribSummary("");
-                      setContribContent("");
-                      setContribTags("");
-                      setRoomId("room_team_general");
-                      setCandidateBody("");
-                      setFeedback(null);
-                    }
                     setSelectedBotId(bot.id);
                     setLeakCheckResult(null);
                   }}
                   type="button"
                 >
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="min-w-0">
-                      <p className="truncate text-sm font-semibold text-foreground">
+                  <div className="flex w-full min-w-0 items-start justify-between gap-2 [&>.town-badge]:max-w-full!">
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate break-words [overflow-wrap:anywhere] text-sm font-semibold text-foreground">
                         {bot.display_name}
                       </p>
-                      <p className="truncate font-mono text-[11px] text-muted-foreground">
+                      <p className="truncate break-words [overflow-wrap:anywhere] font-mono text-[11px] text-muted-foreground">
                         @{bot.slug}
                       </p>
                     </div>
                     <StatusPill tone="info">
-                      {t(m.revisionBadge, { rev: bot.knowledge_revision })}
+                      <span className="min-w-0 max-w-full truncate">
+                        {t(m.revisionBadge, { rev: bot.knowledge_revision })}
+                      </span>
                     </StatusPill>
                   </div>
                   {bot.description ? (
-                    <p className="line-clamp-2 text-xs text-muted-foreground">
+                    <p className="line-clamp-2 min-w-0 max-w-full break-words [overflow-wrap:anywhere] text-xs text-muted-foreground">
                       {bot.description}
                     </p>
                   ) : null}
-                  <div className="flex flex-wrap gap-1.5">
+                  <div
+                    className={`flex w-full min-w-0 max-w-full flex-wrap gap-1.5 ${CONTAINED_STATUS_PILL_CLASSES}`}
+                  >
                     <StatusPill tone="neutral">
-                      {bot.visibility_scope === "organization"
-                        ? t(m.visibilityOrgBadge)
-                        : t(m.visibilityGroupsBadge, {
-                            groups: (Array.isArray(bot.allowed_groups)
-                              ? bot.allowed_groups
-                              : []
-                            ).join(", "),
-                          })}
+                      <span className="min-w-0 max-w-full truncate">
+                        {bot.visibility_scope === "organization"
+                          ? t(m.visibilityOrgBadge)
+                          : t(m.visibilityGroupsBadge, {
+                              groups: (Array.isArray(bot.allowed_groups)
+                                ? bot.allowed_groups
+                                : []
+                              ).join(", "),
+                            })}
+                      </span>
                     </StatusPill>
                     <StatusPill
                       tone={
@@ -669,15 +670,19 @@ function TeamBotsPanelBody({
                           : "warning"
                       }
                     >
-                      {bot.leak_guard_mode === "strict_block"
-                        ? t(m.leakGuardStrictBadge)
-                        : t(m.leakGuardRedactBadge)}
+                      <span className="min-w-0 max-w-full truncate">
+                        {bot.leak_guard_mode === "strict_block"
+                          ? t(m.leakGuardStrictBadge)
+                          : t(m.leakGuardRedactBadge)}
+                      </span>
                     </StatusPill>
                     {bot.pending_contribution_count > 0 ? (
                       <StatusPill tone="warning">
-                        {t(m.pendingCountBadge, {
-                          count: bot.pending_contribution_count,
-                        })}
+                        <span className="min-w-0 max-w-full truncate">
+                          {t(m.pendingCountBadge, {
+                            count: bot.pending_contribution_count,
+                          })}
+                        </span>
                       </StatusPill>
                     ) : null}
                   </div>
@@ -689,7 +694,7 @@ function TeamBotsPanelBody({
       </section>
 
       {effectiveBot ? (
-        <div className="space-y-4">
+        <div className="min-w-0 space-y-4">
           <SegmentedTabs
             items={tabs}
             label={t(m.tabsAria)}
@@ -703,13 +708,18 @@ function TeamBotsPanelBody({
                 {t(m.auditorPrivateBlocked)}
               </FormFeedback>
             ) : (
-              <div className="space-y-4" data-team-bot-private-layer="true">
+              <div
+                className="min-w-0 space-y-4"
+                data-team-bot-private-layer="true"
+              >
                 <div
-                  className="flex items-center gap-2 rounded-xl border border-border bg-muted/40 px-4 py-3 text-xs text-foreground"
+                  className="flex min-w-0 items-center gap-2 rounded-xl border border-border bg-muted/40 px-4 py-3 text-xs text-foreground"
                   role="status"
                 >
-                  <Icon icon={LockIcon} size={15} />
-                  <span>{t(m.privateIsolationBanner)}</span>
+                  <Icon className="shrink-0" icon={LockIcon} size={15} />
+                  <span className="min-w-0 break-words [overflow-wrap:anywhere]">
+                    {t(m.privateIsolationBanner)}
+                  </span>
                 </div>
 
                 {privateSessionQuery.isError ? (
@@ -743,13 +753,19 @@ function TeamBotsPanelBody({
                     <Skeleton className="h-56 w-full rounded-2xl" />
                   </div>
                 ) : (
-                  <div className="grid gap-4 lg:grid-cols-2">
-                    <section className="space-y-3 rounded-2xl border border-border bg-card p-4">
-                      <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
-                        <Icon icon={BubbleChatIcon} size={15} />
-                        {t(m.privateChatHeading)}
+                  <div className="grid min-w-0 grid-cols-1 gap-4 lg:grid-cols-2">
+                    <section className="min-w-0 overflow-hidden space-y-3 rounded-2xl border border-border bg-card p-4">
+                      <h3 className="flex min-w-0 items-center gap-2 text-sm font-semibold text-foreground">
+                        <Icon
+                          className="shrink-0"
+                          icon={BubbleChatIcon}
+                          size={15}
+                        />
+                        <span className="min-w-0 break-words [overflow-wrap:anywhere]">
+                          {t(m.privateChatHeading)}
+                        </span>
                       </h3>
-                      <div className="max-h-72 space-y-2 overflow-y-auto">
+                      <div className="max-h-72 min-w-0 space-y-2 overflow-y-auto">
                         {(privateSessionQuery.data?.messages ?? []).length ===
                         0 ? (
                           <p className="text-xs text-muted-foreground">
@@ -759,19 +775,19 @@ function TeamBotsPanelBody({
                           (privateSessionQuery.data?.messages ?? []).map(
                             (msg) => (
                               <div
-                                className={`rounded-xl border p-2.5 text-xs ${
+                                className={`min-w-0 overflow-hidden rounded-xl border p-2.5 text-xs ${
                                   msg.sender_role === "member"
                                     ? "border-primary/30 bg-primary/5"
                                     : "border-border bg-muted/30"
                                 }`}
                                 key={msg.id}
                               >
-                                <p className="mb-0.5 font-semibold text-foreground">
+                                <p className="mb-0.5 truncate font-semibold text-foreground">
                                   {msg.sender_role === "member"
                                     ? t(m.senderMemberLabel)
                                     : t(m.senderBotLabel)}
                                 </p>
-                                <p className="whitespace-pre-wrap text-foreground">
+                                <p className="whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-foreground">
                                   {msg.body}
                                 </p>
                               </div>
@@ -780,11 +796,11 @@ function TeamBotsPanelBody({
                         )}
                       </div>
                       <form
-                        className="flex gap-2"
+                        className="flex min-w-0 gap-2"
                         onSubmit={(e) => void handleSendPrivate(e)}
                       >
                         <input
-                          className={fieldControlClassName}
+                          className={`${fieldControlClassName} min-w-0 flex-1`}
                           onChange={(e) => setPrivateInput(e.target.value)}
                           placeholder={t(m.privateMessagePlaceholder)}
                           value={privateInput}
@@ -801,11 +817,17 @@ function TeamBotsPanelBody({
                       </form>
                     </section>
 
-                    <div className="space-y-4">
-                      <section className="space-y-3 rounded-2xl border border-border bg-card p-4">
-                        <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
-                          <Icon icon={AiBrain01Icon} size={15} />
-                          {t(m.privateMemoriesHeading)}
+                    <div className="min-w-0 space-y-4">
+                      <section className="min-w-0 overflow-hidden space-y-3 rounded-2xl border border-border bg-card p-4">
+                        <h3 className="flex min-w-0 items-center gap-2 text-sm font-semibold text-foreground">
+                          <Icon
+                            className="shrink-0"
+                            icon={AiBrain01Icon}
+                            size={15}
+                          />
+                          <span className="min-w-0 break-words [overflow-wrap:anywhere]">
+                            {t(m.privateMemoriesHeading)}
+                          </span>
                         </h3>
                         {(privateSessionQuery.data?.memories ?? []).length ===
                         0 ? (
@@ -813,22 +835,31 @@ function TeamBotsPanelBody({
                             {t(m.privateMemoriesEmpty)}
                           </p>
                         ) : (
-                          <ul className="space-y-2">
+                          <ul className="min-w-0 space-y-2">
                             {(privateSessionQuery.data?.memories ?? []).map(
                               (mem) => (
                                 <li
-                                  className="flex items-start justify-between gap-2 rounded-lg border border-border/70 px-3 py-2 text-xs"
+                                  className="flex min-w-0 items-start justify-between gap-2 overflow-hidden rounded-lg border border-border/70 px-3 py-2 text-xs"
                                   key={mem.id}
                                 >
-                                  <div className="min-w-0">
-                                    <p className="font-mono font-semibold text-foreground">
+                                  <div className="min-w-0 flex-1">
+                                    <p className="break-words [overflow-wrap:anywhere] font-mono font-semibold text-foreground">
                                       {mem.memory_key}
                                     </p>
-                                    <p className="text-muted-foreground">
+                                    <p className="break-words [overflow-wrap:anywhere] text-muted-foreground">
                                       {mem.content}
                                     </p>
                                   </div>
                                   <Button
+                                    aria-label={
+                                      compactAriaTarget(mem.memory_key)
+                                        ? t(uxa.deletePrivateMemoryTarget, {
+                                            key: compactAriaTarget(
+                                              mem.memory_key,
+                                            ),
+                                          })
+                                        : undefined
+                                    }
                                     data-voice-risk="never"
                                     disabled={
                                       mutations.deletePrivateMemory.isPending
@@ -876,7 +907,7 @@ function TeamBotsPanelBody({
                         </form>
                       </section>
 
-                      <section className="space-y-3 rounded-2xl border border-border bg-card p-4">
+                      <section className="min-w-0 overflow-hidden space-y-3 rounded-2xl border border-border bg-card p-4">
                         <h3 className="text-sm font-semibold text-foreground">
                           {t(m.privateConnectorsHeading)}
                         </h3>
@@ -886,22 +917,35 @@ function TeamBotsPanelBody({
                             {t(m.privateConnectorsEmpty)}
                           </p>
                         ) : (
-                          <ul className="space-y-2">
+                          <ul className="min-w-0 space-y-2">
                             {(privateSessionQuery.data?.connectors ?? []).map(
                               (conn) => (
                                 <li
-                                  className="flex items-center justify-between gap-2 rounded-lg border border-border/70 px-3 py-2 text-xs"
+                                  className="flex min-w-0 items-center justify-between gap-2 overflow-hidden rounded-lg border border-border/70 px-3 py-2 text-xs"
                                   key={conn.id}
                                 >
-                                  <div className="min-w-0">
-                                    <p className="font-medium text-foreground">
+                                  <div className="min-w-0 flex-1">
+                                    <p className="break-words [overflow-wrap:anywhere] font-medium text-foreground">
                                       {conn.connector_label}
                                     </p>
-                                    <p className="font-mono text-[11px] text-muted-foreground">
+                                    <p className="break-words [overflow-wrap:anywhere] font-mono text-[11px] text-muted-foreground">
                                       {conn.connector_id}
                                     </p>
                                   </div>
                                   <Button
+                                    aria-label={
+                                      compactAriaTarget(
+                                        conn.connector_label ||
+                                          conn.connector_id,
+                                      )
+                                        ? t(uxa.deletePrivateConnectorTarget, {
+                                            name: compactAriaTarget(
+                                              conn.connector_label ||
+                                                conn.connector_id,
+                                            ),
+                                          })
+                                        : undefined
+                                    }
                                     data-voice-risk="never"
                                     disabled={
                                       mutations.deletePrivateConnector.isPending
@@ -920,7 +964,7 @@ function TeamBotsPanelBody({
                           </ul>
                         )}
                         <form
-                          className="grid gap-2 sm:grid-cols-2"
+                          className="grid min-w-0 grid-cols-1 gap-2 sm:grid-cols-2"
                           onSubmit={(e) => void handleSaveConnector(e)}
                         >
                           <input
@@ -996,11 +1040,17 @@ function TeamBotsPanelBody({
                 <Skeleton className="h-56 w-full rounded-2xl" />
               </div>
             ) : (
-              <div className="grid gap-5 lg:grid-cols-2">
-                <section className="space-y-3 rounded-2xl border border-border bg-card p-4">
-                  <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
-                    <Icon icon={BookOpen01Icon} size={15} />
-                    {t(m.sharedKnowledgeHeading)}
+              <div className="grid min-w-0 grid-cols-1 gap-5 lg:grid-cols-2">
+                <section className="min-w-0 overflow-hidden space-y-3 rounded-2xl border border-border bg-card p-4">
+                  <h3 className="flex min-w-0 items-center gap-2 text-sm font-semibold text-foreground">
+                    <Icon
+                      className="shrink-0"
+                      icon={BookOpen01Icon}
+                      size={15}
+                    />
+                    <span className="min-w-0 break-words [overflow-wrap:anywhere]">
+                      {t(m.sharedKnowledgeHeading)}
+                    </span>
                   </h3>
                   {(knowledgeQuery.data?.shared_knowledge ?? []).length ===
                   0 ? (
@@ -1008,22 +1058,22 @@ function TeamBotsPanelBody({
                       {t(m.sharedKnowledgeEmpty)}
                     </p>
                   ) : (
-                    <ul className="space-y-2.5">
+                    <ul className="min-w-0 space-y-2.5">
                       {(knowledgeQuery.data?.shared_knowledge ?? []).map(
                         (entry) => (
                           <li
-                            className="space-y-1 rounded-xl border border-border/80 bg-muted/20 p-3 text-xs"
+                            className="min-w-0 overflow-hidden space-y-1 rounded-xl border border-border/80 bg-muted/20 p-3 text-xs"
                             key={entry.id}
                           >
-                            <p className="font-semibold text-foreground">
+                            <p className="break-words [overflow-wrap:anywhere] font-semibold text-foreground">
                               {entry.title}
                             </p>
                             {entry.summary ? (
-                              <p className="text-muted-foreground">
+                              <p className="break-words [overflow-wrap:anywhere] text-muted-foreground">
                                 {entry.summary}
                               </p>
                             ) : null}
-                            <p className="whitespace-pre-wrap text-foreground">
+                            <p className="whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-foreground">
                               {entry.content_markdown}
                             </p>
                           </li>
@@ -1083,7 +1133,7 @@ function TeamBotsPanelBody({
                   ) : null}
                 </section>
 
-                <section className="space-y-3 rounded-2xl border border-border bg-card p-4">
+                <section className="min-w-0 overflow-hidden space-y-3 rounded-2xl border border-border bg-card p-4">
                   <h3 className="text-sm font-semibold text-foreground">
                     {t(m.reviewQueueHeading)}
                   </h3>
@@ -1092,18 +1142,20 @@ function TeamBotsPanelBody({
                       {t(m.reviewQueueEmpty)}
                     </p>
                   ) : (
-                    <ul className="space-y-3">
+                    <ul className="min-w-0 space-y-3">
                       {(knowledgeQuery.data?.contributions ?? []).map(
                         (item) => (
                           <li
-                            className="space-y-2 rounded-xl border border-border/80 bg-muted/20 p-3 text-xs"
+                            className="min-w-0 overflow-hidden space-y-2 rounded-xl border border-border/80 bg-muted/20 p-3 text-xs"
                             key={item.id}
                           >
-                            <div className="flex flex-wrap items-center justify-between gap-2">
-                              <span className="font-semibold text-foreground">
+                            <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+                              <span className="min-w-0 break-words [overflow-wrap:anywhere] font-semibold text-foreground">
                                 {item.title}
                               </span>
-                              <div className="flex flex-wrap gap-1">
+                              <div
+                                className={`flex min-w-0 max-w-full flex-wrap gap-1 ${CONTAINED_STATUS_PILL_CLASSES}`}
+                              >
                                 <StatusPill
                                   tone={
                                     item.privacy_precheck_passed
@@ -1111,9 +1163,11 @@ function TeamBotsPanelBody({
                                       : "warning"
                                   }
                                 >
-                                  {item.privacy_precheck_passed
-                                    ? t(m.precheckPassedBadge)
-                                    : t(m.precheckWarnBadge)}
+                                  <span className="min-w-0 max-w-full truncate">
+                                    {item.privacy_precheck_passed
+                                      ? t(m.precheckPassedBadge)
+                                      : t(m.precheckWarnBadge)}
+                                  </span>
                                 </StatusPill>
                                 {(() => {
                                   const statusMeta = contributionStatusMeta(
@@ -1121,26 +1175,40 @@ function TeamBotsPanelBody({
                                   );
                                   return (
                                     <StatusPill tone={statusMeta.tone}>
-                                      {t(statusMeta.message)}
+                                      <span className="min-w-0 max-w-full truncate">
+                                        {t(statusMeta.message)}
+                                      </span>
                                     </StatusPill>
                                   );
                                 })()}
                               </div>
                             </div>
-                            <p className="whitespace-pre-wrap text-muted-foreground">
+                            <p className="whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-muted-foreground">
                               {item.content_markdown}
                             </p>
                             {Array.isArray(item.privacy_precheck_warnings) &&
                             item.privacy_precheck_warnings.length > 0 ? (
                               <ul className="list-disc pl-4 text-[11px] text-app-warning">
                                 {item.privacy_precheck_warnings.map((w) => (
-                                  <li key={w}>{w}</li>
+                                  <li
+                                    className="break-words [overflow-wrap:anywhere]"
+                                    key={w}
+                                  >
+                                    {w}
+                                  </li>
                                 ))}
                               </ul>
                             ) : null}
                             {canManage && item.status === "pending_approval" ? (
                               <div className="flex items-center gap-2 pt-1">
                                 <Button
+                                  aria-label={
+                                    compactAriaTarget(item.title)
+                                      ? t(uxa.approveContributionTarget, {
+                                          title: compactAriaTarget(item.title),
+                                        })
+                                      : undefined
+                                  }
                                   data-voice-risk="confirm"
                                   disabled={
                                     mutations.reviewContribution.isPending
@@ -1161,6 +1229,13 @@ function TeamBotsPanelBody({
                                   {t(m.approveContribAction)}
                                 </Button>
                                 <Button
+                                  aria-label={
+                                    compactAriaTarget(item.title)
+                                      ? t(uxa.rejectContributionTarget, {
+                                          title: compactAriaTarget(item.title),
+                                        })
+                                      : undefined
+                                  }
                                   data-voice-risk="confirm"
                                   disabled={
                                     mutations.reviewContribution.isPending
@@ -1189,14 +1264,20 @@ function TeamBotsPanelBody({
           ) : null}
 
           {activeTab === "anti-leak" ? (
-            <div className="grid gap-5 lg:grid-cols-2">
-              <section className="space-y-3 rounded-2xl border border-border bg-card p-4">
-                <div className="space-y-1">
-                  <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
-                    <Icon icon={ShieldCheckIcon} size={15} />
-                    {t(m.antiLeakHeading)}
+            <div className="grid min-w-0 grid-cols-1 gap-5 lg:grid-cols-2">
+              <section className="min-w-0 overflow-hidden space-y-3 rounded-2xl border border-border bg-card p-4">
+                <div className="min-w-0 space-y-1">
+                  <h3 className="flex min-w-0 items-center gap-2 text-sm font-semibold text-foreground">
+                    <Icon
+                      className="shrink-0"
+                      icon={ShieldCheckIcon}
+                      size={15}
+                    />
+                    <span className="min-w-0 break-words [overflow-wrap:anywhere]">
+                      {t(m.antiLeakHeading)}
+                    </span>
                   </h3>
-                  <p className="text-xs text-muted-foreground">
+                  <p className="break-words [overflow-wrap:anywhere] text-xs text-muted-foreground">
                     {t(m.antiLeakHint)}
                   </p>
                 </div>
@@ -1243,7 +1324,7 @@ function TeamBotsPanelBody({
 
                 {leakCheckResult ? (
                   <div
-                    className="space-y-2 rounded-xl border border-border bg-muted/30 p-3 text-xs"
+                    className={`min-w-0 overflow-hidden space-y-2 rounded-xl border border-border bg-muted/30 p-3 text-xs ${CONTAINED_STATUS_PILL_CLASSES}`}
                     data-team-bot-leak-result={leakCheckResult.action}
                   >
                     <StatusPill
@@ -1257,13 +1338,15 @@ function TeamBotsPanelBody({
                               : "neutral"
                       }
                     >
-                      {leakCheckResult.action === "allowed"
-                        ? t(m.leakResultAllowed)
-                        : leakCheckResult.action === "redacted"
-                          ? t(m.leakResultRedacted)
-                          : leakCheckResult.action === "blocked"
-                            ? t(m.leakResultBlocked)
-                            : t(m.statusUnknown)}
+                      <span className="min-w-0 max-w-full truncate">
+                        {leakCheckResult.action === "allowed"
+                          ? t(m.leakResultAllowed)
+                          : leakCheckResult.action === "redacted"
+                            ? t(m.leakResultRedacted)
+                            : leakCheckResult.action === "blocked"
+                              ? t(m.leakResultBlocked)
+                              : t(m.statusUnknown)}
+                      </span>
                     </StatusPill>
                     <p className="text-muted-foreground">
                       {t(m.protectedMembersMeta, {
@@ -1272,17 +1355,17 @@ function TeamBotsPanelBody({
                       })}
                     </p>
                     {leakCheckResult.guidance ? (
-                      <p className="text-foreground">
+                      <p className="break-words [overflow-wrap:anywhere] text-foreground">
                         {leakCheckResult.guidance}
                       </p>
                     ) : null}
                     {leakCheckResult.sanitized_body &&
                     leakCheckResult.action === "redacted" ? (
-                      <div className="rounded-lg border border-border bg-card p-2">
+                      <div className="min-w-0 overflow-hidden rounded-lg border border-border bg-card p-2">
                         <p className="text-[11px] font-semibold text-muted-foreground">
                           {t(m.sanitizedPreviewLabel)}
                         </p>
-                        <p className="text-foreground">
+                        <p className="break-words [overflow-wrap:anywhere] text-foreground">
                           {leakCheckResult.sanitized_body}
                         </p>
                       </div>
@@ -1291,10 +1374,12 @@ function TeamBotsPanelBody({
                 ) : null}
               </section>
 
-              <section className="space-y-3 rounded-2xl border border-border bg-card p-4">
-                <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
-                  <Icon icon={ShieldAlertIcon} size={15} />
-                  {t(m.leakAuditHeading)}
+              <section className="min-w-0 overflow-hidden space-y-3 rounded-2xl border border-border bg-card p-4">
+                <h3 className="flex min-w-0 items-center gap-2 text-sm font-semibold text-foreground">
+                  <Icon className="shrink-0" icon={ShieldAlertIcon} size={15} />
+                  <span className="min-w-0 break-words [overflow-wrap:anywhere]">
+                    {t(m.leakAuditHeading)}
+                  </span>
                 </h3>
                 {!canManage && !isAuditor ? (
                   <p className="text-xs text-muted-foreground">
@@ -1328,14 +1413,14 @@ function TeamBotsPanelBody({
                     {t(m.leakAuditEmpty)}
                   </p>
                 ) : (
-                  <ul className="space-y-2">
+                  <ul className="min-w-0 space-y-2">
                     {(leakAuditQuery.data?.items ?? []).map((ev) => (
                       <li
-                        className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/75 bg-muted/15 px-3 py-2 text-xs"
+                        className={`flex min-w-0 flex-wrap items-center justify-between gap-2 overflow-hidden rounded-lg border border-border/75 bg-muted/15 px-3 py-2 text-xs ${CONTAINED_STATUS_PILL_CLASSES}`}
                         key={ev.id}
                       >
-                        <div className="min-w-0">
-                          <p className="font-mono font-medium text-foreground">
+                        <div className="min-w-0 flex-1">
+                          <p className="break-words [overflow-wrap:anywhere] font-mono font-medium text-foreground">
                             {ev.room_id || "public_room"} ·{" "}
                             {(Array.isArray(ev.detector_kinds)
                               ? ev.detector_kinds
@@ -1353,7 +1438,9 @@ function TeamBotsPanelBody({
                           const actionMeta = leakAuditActionMeta(ev.action);
                           return (
                             <StatusPill tone={actionMeta.tone}>
-                              {t(actionMeta.message)}
+                              <span className="min-w-0 max-w-full truncate">
+                                {t(actionMeta.message)}
+                              </span>
                             </StatusPill>
                           );
                         })()}
@@ -1380,14 +1467,14 @@ export function TeamBotsSettingsPage() {
 
   return (
     <main
-      className="mx-auto flex w-full max-w-5xl flex-col gap-5 pb-8"
+      className="mx-auto flex w-full min-w-0 max-w-5xl flex-col gap-5 pb-8"
       data-team-bots-page="true"
     >
-      <header className="space-y-1">
-        <h1 className="text-xl font-semibold text-foreground">
+      <header className="min-w-0 space-y-1">
+        <h1 className="break-words [overflow-wrap:anywhere] text-xl font-semibold text-foreground">
           {t(m.pageTitle)}
         </h1>
-        <p className="max-w-3xl text-sm text-muted-foreground">
+        <p className="max-w-3xl break-words [overflow-wrap:anywhere] text-sm text-muted-foreground">
           {t(m.pageDescription)}
         </p>
       </header>

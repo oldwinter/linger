@@ -4,7 +4,7 @@ import {
   useSuspenseInfiniteQuery,
   useSuspenseQuery,
 } from "@tanstack/react-query";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo } from "react";
 import { useNavigate, useParams } from "react-router";
 
 import { loadAllManifestPages } from "../members/manifest-pages";
@@ -30,6 +30,7 @@ import {
 } from "../room-queries";
 import { useOptionalVoiceModeSession } from "./voice-mode/voice-mode-session";
 import { useComposerDocumentOptions } from "./use-composer-document-options";
+import { useRoomTransientState } from "./use-room-transient-state";
 import { useRoomChatNavigation } from "./use-room-chat-navigation";
 import { roomMessageSender } from "./room-message-sender";
 
@@ -45,34 +46,10 @@ export function useRoomChatData() {
   const queryClient = useQueryClient();
   const tenantId = requireRoomRouteParam(params.tenantId, "Tenant");
   const roomId = requireRoomRouteParam(params.roomId, "Room");
-  const [scopedForwardMessage, setScopedForwardMessage] = useState<{
-    message: TeamHubMessage;
-    roomId: string;
-  } | null>(null);
-  const [scopedCreateIssueMessage, setScopedCreateIssueMessage] = useState<{
-    message: TeamHubMessage;
-    roomId: string;
-  } | null>(null);
-  const forwardMessage =
-    scopedForwardMessage?.roomId === roomId
-      ? scopedForwardMessage.message
-      : null;
-  const createIssueMessage =
-    scopedCreateIssueMessage?.roomId === roomId
-      ? scopedCreateIssueMessage.message
-      : null;
-  const setForwardMessage = useCallback(
-    (next: TeamHubMessage | null) => {
-      setScopedForwardMessage(next ? { message: next, roomId } : null);
-    },
-    [roomId],
-  );
-  const setCreateIssueMessage = useCallback(
-    (next: TeamHubMessage | null) => {
-      setScopedCreateIssueMessage(next ? { message: next, roomId } : null);
-    },
-    [roomId],
-  );
+  const [forwardMessage, setForwardMessage] =
+    useRoomTransientState<TeamHubMessage | null>(tenantId, roomId, null);
+  const [createIssueMessage, setCreateIssueMessage] =
+    useRoomTransientState<TeamHubMessage | null>(tenantId, roomId, null);
   const navigation = useRoomChatNavigation(client, tenantId, roomId);
   const {
     lastAppliedRoomSeq,
@@ -99,7 +76,9 @@ export function useRoomChatData() {
             const page = await queryClient
               .fetchQuery(roomDocumentsQueryOptions(client, tenantId, roomId))
               .catch(() => undefined);
-            const document = page?.items.find((item) => item.id === documentId);
+            const document = Array.isArray(page?.items)
+              ? page.items.find((item) => item?.id === documentId)
+              : undefined;
             if (!document) return false;
             openDocument({
               documentId,
@@ -125,8 +104,10 @@ export function useRoomChatData() {
   const { data: room } = useSuspenseQuery(
     roomQueryOptions(client, tenantId, roomId),
   );
-  const linkedInTimeline = messages.data.pages.some((page) =>
-    page.items.some((message) => message.id === linkedMessageId),
+  const linkedInTimeline = messages.data.pages.some(
+    (page) =>
+      Array.isArray(page?.items) &&
+      page.items.some((message) => message?.id === linkedMessageId),
   );
   const linkedMessage = useQuery({
     ...roomMessageQueryOptions(client, tenantId, roomId, linkedMessageId ?? ""),
@@ -163,7 +144,9 @@ export function useRoomChatData() {
     roomId,
     client,
     draftDocumentIds,
-    roomDocuments: roomDocuments.data?.items ?? EMPTY_ROOM_DOCUMENTS,
+    roomDocuments: Array.isArray(roomDocuments.data?.items)
+      ? roomDocuments.data.items
+      : EMPTY_ROOM_DOCUMENTS,
     tenantId,
   });
   const skillManifests = useQuery({
@@ -181,7 +164,9 @@ export function useRoomChatData() {
   const { data: tenantActors } = useQuery(
     tenantActorsQueryOptions(client, tenantId),
   );
-  const actorItems = tenantActors?.items ?? EMPTY_TENANT_ACTORS;
+  const actorItems = Array.isArray(tenantActors?.items)
+    ? tenantActors.items
+    : EMPTY_TENANT_ACTORS;
   return {
     actorItems,
     client,

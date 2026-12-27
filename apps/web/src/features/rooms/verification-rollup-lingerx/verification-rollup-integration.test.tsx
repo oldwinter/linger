@@ -37,6 +37,7 @@ import {
   subscribePendingVerificationFollowUp,
 } from "./verification-rollup-followup-store";
 import { buildVerificationRollupProjection } from "./verification-rollup-model";
+import { SideChatVerificationRollup } from "./verification-rollup-mounts";
 
 const EMPTY_INBOX: TeamHubNeedsYouInbox = {
   counts: { needs_you: 0, snoozed: 0, waiting: 0 },
@@ -349,6 +350,40 @@ describe("VerificationRollupCard UI, a11y, scope reset, and degradation", () => 
 });
 
 describe("SideChatStrip F13 integration: zero N+1 fetches and lossless return-to-source follow-up", () => {
+  it("keeps follow-up read-only when the Direct Room peer is archived", () => {
+    const client = new QueryClient();
+    client.setQueryData(teamHubIdentityQueryKey, { account: { id: "acc-1" } });
+    const sideChats = ["sc-a", "sc-b"].map((id) =>
+      makeSideChat({
+        id,
+        latest_message: {
+          ...makeMessage({ id: `msg-${id}`, room_id: id }),
+          room_seq: 1,
+        },
+      }),
+    );
+    render(
+      <QueryClientProvider client={client}>
+        <MemoryRouter>
+          <SideChatVerificationRollup
+            currentRoom={makeRoom({ direct_peer_archived: true })}
+            defaultSideChatTitle="Side chat"
+            directRoomId="room-main"
+            runningRoomIds={[]}
+            sideChats={sideChats}
+            tenantId="tenant-1"
+          />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    fireEvent.click(screen.getByTestId("verification-rollup-toggle"));
+    const button = screen.getByTestId(
+      "verification-rollup-followup-side-chat:sc-a",
+    );
+    expect(button).toBeDisabled();
+    expect(button).toHaveAccessibleDescription(/Read-only conversation/);
+  });
+
   it("performs zero extra N+1 network fetches or POST calls, jumps with createSourceJumpState, and preserves existing draft text", async () => {
     const runtime = createTestTeamHubRuntime();
     const getSpy = vi.spyOn(runtime.client.api, "GET");
@@ -790,6 +825,7 @@ describe("SideChatStrip F13 integration: zero N+1 fetches and lossless return-to
         id: "wi-h2",
         origin_message_id: "msg-h2",
         origin_room_id: "room-h2",
+        work_room_id: "room-assignee",
         resolution: "failed",
         state: "resolved",
         tenant_id: "tenant-1",
@@ -833,6 +869,13 @@ describe("SideChatStrip F13 integration: zero N+1 fetches and lossless return-to
       expect(readSourceJumpNonce(latestLocation.state)).toBeGreaterThan(0);
     });
     expect(onClose).toHaveBeenCalledTimes(1);
+    expect(
+      readRoomComposerDraft({
+        accountId: "acc-handoff-1",
+        roomId: "room-assignee",
+        tenantId: "tenant-1",
+      }).contextMessages,
+    ).toBeUndefined();
 
     // Follow-up staged under real accountId from QueryClientContext, never leaking to another account.
     expect(

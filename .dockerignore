@@ -4,6 +4,7 @@
 !.dockerignore
 !LICENSE
 !NOTICE
+!docs/changelog/releases.json
 !third_party
 !third_party/licenses
 !third_party/licenses/**

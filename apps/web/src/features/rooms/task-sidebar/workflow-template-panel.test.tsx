@@ -118,7 +118,7 @@ describe("WorkflowTemplatesPanel", () => {
     });
     expect(screen.getByRole("button", { name: "Pause" })).toBeVisible();
     expect(
-      screen.getByRole("button", { name: "Confirm result and continue" }),
+      screen.getByRole("button", { name: /^Confirm result for step:/ }),
     ).toBeVisible();
     client.clear();
   });

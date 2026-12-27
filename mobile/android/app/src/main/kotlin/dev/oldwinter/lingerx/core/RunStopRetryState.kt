@@ -495,10 +495,8 @@ fun selectActiveStopTargetRun(runs: List<RoomRunStatusDto>, roomId: String): Roo
     return active.maxWithOrNull(
         compareBy<RoomRunStatusDto>(
             { !it.replied },
-            { parseDecisionInstant(it.createdAt)?.toEpochMilli() ?: Long.MIN_VALUE },
-            { it.createdAt },
-            { parseDecisionInstant(it.updatedAt)?.toEpochMilli() ?: Long.MIN_VALUE },
-            { it.updatedAt },
+            { parseDecisionInstant(it.createdAt) },
+            { parseDecisionInstant(it.updatedAt) },
             { it.eventOrdinal },
             { it.runId },
         ),

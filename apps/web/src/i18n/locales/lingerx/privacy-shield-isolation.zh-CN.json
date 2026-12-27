@@ -1,0 +1,15 @@
+{
+  "privacyShieldIsolation": {
+    "approveMaskOnlyAction": "仅批准脱敏放行",
+    "unverifiedOriginBlockedBody": "批准后将在本机脱敏，不会向云端发送原文。批准后请回到原会话核对并手动继续。",
+    "popoverUnverifiedOriginHint": "未确认来源会话，批准后请回到原会话手动继续。",
+    "manualContinueToast": "已批准脱敏放行，但未能确认原会话状态，请回到原会话核对后手动继续。",
+    "manualContinueBannerTitle": "已批准脱敏放行，请回到原会话手动继续",
+    "manualContinueBannerBody": "系统未自动发送任何消息。请先核对原会话进度，确认后再手动继续。",
+    "manualContinueBannerBodyOtherRoom": "系统未自动发送任何消息。请切回「{roomName}」核对并手动继续。",
+    "manualContinueGoToOriginRoom": "前往「{roomName}」",
+    "manualContinueGoToOriginRoomAria": "前往原会话「{roomName}」",
+    "manualContinueDismiss": "知道了",
+    "manualContinueDismissAria": "关闭手动续跑提示"
+  }
+}

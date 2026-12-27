@@ -804,7 +804,7 @@ function RoomSurfaceContent({
 
   const openRoomSearch = shell?.openRoomSearch;
   // A delivered preview can open on its own. Only record explicit user selections.
-  const recordPanelOpen = useRecordPanelDocumentOpen();
+  const recordPanelOpen = useRecordPanelDocumentOpen(tenantId);
   const openRequestedTab = useCallback<typeof openPanelTabFromRoom>(
     (input) => {
       openPanelTabFromRoom(input);

@@ -72,7 +72,7 @@ printf '%s\\n' "$@" > ".git/$tool-$1"
   }
 });
 
-it("keeps large ESLint workspaces separate and checks every mixed file exactly once", () => {
+it("isolates every ESLint workspace and batches non-workspace files without skipping any file", () => {
   const f = fixture(`[[ $2 == eslint ]] || exit 0
 shift 2
 printf '%s\\n' "$@" > ".git/lint-$$"
@@ -80,10 +80,14 @@ printf '%s\\n' "$@" > ".git/lint-$$"
   try {
     const files: string[] = [];
     for (const [dir, count] of [
-      ["apps/a", 51],
+      [".agents/skills/verify", 1],
+      ["apps/a", 49],
       ["apps/b", 161],
-      ["apps/c", 46],
+      ["apps/c", 34],
+      ["apps/e", 3],
       ["packages/d", 64],
+      ["packages/f", 11],
+      ["scripts", 97],
     ] as const) {
       mkdirSync(join(f.cwd, dir), { recursive: true });
       for (let i = 0; i < count; i++) {
@@ -110,9 +114,16 @@ printf '%s\\n' "$@" > ".git/lint-$$"
       );
     expect(batches.flat().sort()).toEqual(files.sort());
     expect(batches.map((batch) => batch.length).sort((a, b) => a - b)).toEqual([
-      1, 64, 80, 81, 96,
+      2, 3, 11, 34, 49, 64, 80, 81, 96,
     ]);
-    for (const dir of ["apps/b/", "packages/d/"]) {
+    for (const dir of [
+      "apps/a/",
+      "apps/b/",
+      "apps/c/",
+      "apps/e/",
+      "packages/d/",
+      "packages/f/",
+    ]) {
       for (const batch of batches) {
         if (batch.some((file) => file.startsWith(dir)))
           expect(batch.every((file) => file.startsWith(dir))).toBe(true);

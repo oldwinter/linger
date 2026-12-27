@@ -186,7 +186,7 @@ func parseACPAvailableCommands(raw json.RawMessage) []RuntimeCommand {
 	if trimmed[0] != '[' {
 		return nil
 	}
-	var entries []rawACPCommand
+	var entries []json.RawMessage
 	if err := json.Unmarshal(trimmed, &entries); err != nil {
 		return nil
 	}
@@ -196,9 +196,13 @@ func parseACPAvailableCommands(raw json.RawMessage) []RuntimeCommand {
 	limit := min(len(entries), MaxACPAvailableCommands)
 	seen := make(map[string]struct{}, limit)
 	commands := make([]RuntimeCommand, 0, limit)
-	for _, entry := range entries {
+	for _, rawEntry := range entries {
 		if len(commands) >= MaxACPAvailableCommands {
 			break
+		}
+		var entry rawACPCommand
+		if err := json.Unmarshal(rawEntry, &entry); err != nil {
+			continue
 		}
 		name, ok := normalizeACPCommandName(entry.Name)
 		if !ok {

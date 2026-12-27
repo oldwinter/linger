@@ -126,6 +126,13 @@ data class DownloadPreflightResult(
     val availableFreeBytes: Long,
     val blockReason: String? = null,
     val ufsAdvisory: String? = null,
+    val storageOk: Boolean = true,
+    val wifiBlocked: Boolean = false,
+    val batteryOk: Boolean = true,
+    val thermalOk: Boolean = true,
+    val ramOk: Boolean = true,
+    val ufsTier: UfsReadSpeedTier = UfsReadSpeedTier.UNTESTED,
+    val recommendedAlternativeModelId: String? = null,
 )
 
 @Serializable
@@ -402,75 +409,130 @@ class OnDeviceModelStorage(
         val remaining = remainingBytesFor(spec)
         val avail = availableStorageBytes()
         val minHeadroom = if (enforceTwoGiBHeadroom) policy.minAbsoluteHeadroomBytes else MIN_LEGACY_HEADROOM_BYTES
-        val requiredFree = if (remaining > 0L) {
-            maxOf(remaining * policy.remainingMultiplier, minHeadroom)
-        } else {
-            0L
+        val requiredFree = when {
+            remaining <= 0L -> 0L
+            spec.minRequiredFreeStorageBytes > 0L ->
+                maxOf(spec.minRequiredFreeStorageBytes, remaining + minHeadroom)
+            else ->
+                maxOf(remaining * policy.remainingMultiplier, minHeadroom)
         }
 
-        val ufsAdvisory = if (
-            spec.requiresFastUfs &&
-            hardware.ufsSequentialReadMbPerSec > 0.0 &&
-            hardware.ufsSequentialReadMbPerSec < RECOMMENDED_FAST_UFS_MB_PER_SEC
-        ) {
-            "Storage sequential read speed (${hardware.ufsSequentialReadMbPerSec.toInt()} MB/s) is below recommended ${RECOMMENDED_FAST_UFS_MB_PER_SEC.toInt()} MB/s for MoE streaming."
-        } else {
-            null
+        val forbiddenQuant = !spec.isImported && (
+            OnDeviceModelCatalog.isForbiddenSilentDowngradeQuant(spec.quantization) ||
+                OnDeviceModelCatalog.isForbiddenSilentDowngradeQuant(spec.fileName)
+            )
+        val ufsTier = hardware.ufsReadSpeedTier
+        val ufsAdvisory = buildUfsAdvisory(spec, hardware, ufsTier)
+        val isQwen435b = spec.modelFamilyHint.equals("qwen4", ignoreCase = true) ||
+            spec.id == OnDeviceModelCatalog.QWEN4_35B_Q4_ID ||
+            spec.id == OnDeviceModelCatalog.QWEN4_35B_Q3K_STORAGE_SAVER_ID
+        val ramBlocked = isQwen435b && hardware.isLowRam8GbClass
+        val recommendedAlt = if (ramBlocked) OnDeviceModelCatalog.SPARK_X2_6_4B_ID else null
+
+        val storageOk = avail == Long.MAX_VALUE || requiredFree <= 0L || avail >= requiredFree
+        val wifiBlocked = policy.wifiOnly && isMeteredNetwork
+        val batteryOk = !(policy.pauseOnLowBattery && !hardware.charging && hardware.batteryPercent < policy.minBatteryPercent)
+        val thermalOk = !(policy.pauseOnThermalThrottling &&
+            (hardware.thermalStatus == "serious" || hardware.thermalStatus == "critical"))
+
+        val blockReason = when {
+            spec.comingSoon ->
+                spec.comingSoonNote.ifBlank { "${spec.displayName} is not yet available for download." }
+            forbiddenQuant ->
+                "Quantization '${spec.quantization}' for ${spec.displayName} is blocked by LingerX quality policy (silent Q2/IQ2 downgrade is forbidden)."
+            ramBlocked ->
+                "${spec.displayName} requires at least 12 GB RAM (this device has ${String.format(Locale.US, "%.1f", hardware.totalRamGb)} GB). Use Spark-X2.6-4B (${OnDeviceModelCatalog.SPARK_X2_6_4B_ID}) instead."
+            !storageOk -> {
+                val neededGb = (requiredFree + (1024L * 1024L * 1024L - 1L)) / (1024L * 1024L * 1024L)
+                if (spec.minRequiredFreeStorageBytes >= OnDeviceModelCatalog.QWEN4_35B_MIN_FREE_STORAGE_BYTES) {
+                    "Not enough free storage on device for ${spec.displayName} (requires >= $neededGb GB free)."
+                } else {
+                    "Not enough free storage on device for ${spec.displayName} (need ${requiredFree / (1024L * 1024L)} MB free)."
+                }
+            }
+            !batteryOk ->
+                "Battery is low (${hardware.batteryPercent}%); connect a charger to download large models."
+            !thermalOk ->
+                "Device thermal state is ${hardware.thermalStatus}; pausing download until device cools down."
+            wifiBlocked ->
+                "Wi-Fi-only downloads enabled; connect to an unmetered Wi-Fi network to resume."
+            else -> null
         }
 
-        if (spec.comingSoon) {
-            return DownloadPreflightResult(
-                allowed = false,
-                requiredFreeBytes = requiredFree,
-                availableFreeBytes = avail,
-                blockReason = spec.comingSoonNote.ifBlank { "${spec.displayName} is not yet available for download." },
-                ufsAdvisory = ufsAdvisory,
-            )
-        }
-        if (avail != Long.MAX_VALUE && requiredFree > 0L && avail < requiredFree) {
-            return DownloadPreflightResult(
-                allowed = false,
-                requiredFreeBytes = requiredFree,
-                availableFreeBytes = avail,
-                blockReason = "Not enough free storage on device for ${spec.displayName} (need ${requiredFree / (1024L * 1024L)} MB free).",
-                ufsAdvisory = ufsAdvisory,
-            )
-        }
-        if (policy.wifiOnly && isMeteredNetwork) {
-            return DownloadPreflightResult(
-                allowed = false,
-                requiredFreeBytes = requiredFree,
-                availableFreeBytes = avail,
-                blockReason = "Wi-Fi-only downloads enabled; connect to an unmetered Wi-Fi network to resume.",
-                ufsAdvisory = ufsAdvisory,
-            )
-        }
-        if (policy.pauseOnLowBattery && !hardware.charging && hardware.batteryPercent < policy.minBatteryPercent) {
-            return DownloadPreflightResult(
-                allowed = false,
-                requiredFreeBytes = requiredFree,
-                availableFreeBytes = avail,
-                blockReason = "Battery is low (${hardware.batteryPercent}%); connect a charger to download large models.",
-                ufsAdvisory = ufsAdvisory,
-            )
-        }
-        if (policy.pauseOnThermalThrottling &&
-            (hardware.thermalStatus == "serious" || hardware.thermalStatus == "critical")
-        ) {
-            return DownloadPreflightResult(
-                allowed = false,
-                requiredFreeBytes = requiredFree,
-                availableFreeBytes = avail,
-                blockReason = "Device thermal state is ${hardware.thermalStatus}; pausing download until device cools down.",
-                ufsAdvisory = ufsAdvisory,
-            )
-        }
         return DownloadPreflightResult(
-            allowed = true,
+            allowed = blockReason == null,
             requiredFreeBytes = requiredFree,
             availableFreeBytes = avail,
+            blockReason = blockReason,
             ufsAdvisory = ufsAdvisory,
+            storageOk = storageOk,
+            wifiBlocked = wifiBlocked,
+            batteryOk = batteryOk,
+            thermalOk = thermalOk,
+            ramOk = !ramBlocked,
+            ufsTier = ufsTier,
+            recommendedAlternativeModelId = recommendedAlt,
         )
+    }
+
+    /**
+     * Evaluates runtime launch preflight for a downloaded model (RAM tier gate & UFS speed warning)
+     * without re-requiring download storage headroom that was already consumed by the downloaded files.
+     */
+    fun evaluateLaunchPreflight(
+        spec: OnDeviceModelSpec,
+        hardware: DeviceHardwareProfile,
+    ): DownloadPreflightResult {
+        val avail = availableStorageBytes()
+        val ufsTier = hardware.ufsReadSpeedTier
+        val ufsAdvisory = buildUfsAdvisory(spec, hardware, ufsTier)
+        val forbiddenQuant = !spec.isImported && (
+            OnDeviceModelCatalog.isForbiddenSilentDowngradeQuant(spec.quantization) ||
+                OnDeviceModelCatalog.isForbiddenSilentDowngradeQuant(spec.fileName)
+            )
+        val isQwen435b = spec.modelFamilyHint.equals("qwen4", ignoreCase = true) ||
+            spec.id == OnDeviceModelCatalog.QWEN4_35B_Q4_ID ||
+            spec.id == OnDeviceModelCatalog.QWEN4_35B_Q3K_STORAGE_SAVER_ID
+        val ramBlocked = isQwen435b && hardware.isLowRam8GbClass
+        val recommendedAlt = if (ramBlocked) OnDeviceModelCatalog.SPARK_X2_6_4B_ID else null
+        val blockReason = when {
+            forbiddenQuant ->
+                "Quantization '${spec.quantization}' for ${spec.displayName} is blocked by LingerX quality policy (silent Q2/IQ2 downgrade is forbidden)."
+            ramBlocked ->
+                "${spec.displayName} is blocked on 8 GB devices (${String.format(Locale.US, "%.1f", hardware.totalRamGb)} GB RAM). Recommended model: Spark-X2.6-4B (${OnDeviceModelCatalog.SPARK_X2_6_4B_ID})."
+            else -> null
+        }
+        return DownloadPreflightResult(
+            allowed = blockReason == null,
+            requiredFreeBytes = 0L,
+            availableFreeBytes = avail,
+            blockReason = blockReason,
+            ufsAdvisory = ufsAdvisory,
+            storageOk = true,
+            wifiBlocked = false,
+            batteryOk = true,
+            thermalOk = true,
+            ramOk = !ramBlocked,
+            ufsTier = ufsTier,
+            recommendedAlternativeModelId = recommendedAlt,
+        )
+    }
+
+    private fun buildUfsAdvisory(
+        spec: OnDeviceModelSpec,
+        hardware: DeviceHardwareProfile,
+        ufsTier: UfsReadSpeedTier,
+    ): String? {
+        if (!spec.requiresFastUfs) return null
+        return when (ufsTier) {
+            UfsReadSpeedTier.FAST_UFS4 -> null
+            UfsReadSpeedTier.GOOD_UFS3 ->
+                "Storage sequential read speed (${hardware.ufsSequentialReadMbPerSec.toInt()} MB/s, UFS 3.x tier) is below UFS 4.0 (${UfsReadSpeedTier.UFS4_MIN_MB_PER_SEC.toInt()} MB/s); MoE streaming throughput will be moderately reduced."
+            UfsReadSpeedTier.SLOW_UFS2 ->
+                "Storage sequential read speed (${hardware.ufsSequentialReadMbPerSec.toInt()} MB/s, slow UFS tier) is below recommended ${UfsReadSpeedTier.UFS3_MIN_MB_PER_SEC.toInt()} MB/s for MoE streaming."
+            UfsReadSpeedTier.UNTESTED ->
+                "Storage sequential read speed has not been benchmarked yet; run the UFS read benchmark before streaming large MoE models."
+        }
     }
 
     fun totalDiskUsageBytes(): Long {
@@ -486,6 +548,34 @@ class OnDeviceModelStorage(
     }
 
     fun availableStorageBytes(): Long = runCatching { availableStorageProvider() }.getOrDefault(Long.MAX_VALUE)
+
+    /**
+     * Discards an in-progress or paused download for [spec], removing all partial `.part`,
+     * `.meta.json`, `.sha256` markers, and incomplete bundle artifacts so state resets to
+     * [DownloadPhase.NOT_DOWNLOADED]. Does not delete an already-completed imported model.
+     */
+    fun discardPartialDownload(spec: OnDeviceModelSpec): Boolean {
+        if (spec.isImported) return false
+        if (isDownloaded(spec)) return false
+        var deleted = false
+        for (artifact in spec.resolvedArtifacts()) {
+            val part = artifactPartFile(spec, artifact)
+            val meta = artifactMetaFile(spec, artifact)
+            val verifiedMarker = artifactVerifiedMarkerFile(spec, artifact)
+            val finalFile = artifactFile(spec, artifact)
+            if (part.exists()) deleted = part.delete() || deleted
+            if (meta.exists()) deleted = meta.delete() || deleted
+            if (verifiedMarker.exists()) deleted = verifiedMarker.delete() || deleted
+            if (finalFile.exists()) deleted = finalFile.delete() || deleted
+        }
+        if (spec.isMultiFileBundle) {
+            val bDir = bundleDir(spec)
+            if (bDir.exists()) {
+                deleted = bDir.deleteRecursively() || deleted
+            }
+        }
+        return deleted
+    }
 
     fun deleteModel(spec: OnDeviceModelSpec): Boolean {
         var deleted = false

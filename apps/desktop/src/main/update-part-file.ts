@@ -6,8 +6,24 @@ import path from "node:path";
 import { renameRetrying } from "@linger/local-installation/fs-retry";
 
 import { redactDiagnostics } from "./diagnostics-redaction.js";
+import type { UpdateFailureCode } from "./update-error.js";
 
-export class UpdateError extends Error {}
+export class UpdateError extends Error {
+  readonly status?: number;
+  readonly failureCode?: UpdateFailureCode;
+
+  constructor(
+    message: string,
+    options?: ErrorOptions & {
+      readonly status?: number;
+      readonly failureCode?: UpdateFailureCode;
+    },
+  ) {
+    super(message, options);
+    this.status = options?.status;
+    this.failureCode = options?.failureCode;
+  }
+}
 
 export class UpdateVerificationError extends UpdateError {}
 

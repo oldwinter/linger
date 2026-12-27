@@ -232,6 +232,59 @@ afterEach(() => {
 });
 
 describe("StorageHistoryReclaimPanel", () => {
+  it("keeps the last preview threshold when a replacement preview is unavailable", async () => {
+    const executeReclaim = vi.fn(async () => ({}));
+    renderPanel(
+      {
+        fetchPreview: vi.fn(async () => undefined),
+        updatePolicy: vi.fn(async () => ({})),
+        executeReclaim,
+      },
+      makePreview(14),
+    );
+    fireEvent.click(screen.getByTestId("history-reclaim-threshold-7"));
+    await screen.findByTestId("history-reclaim-error");
+    fireEvent.click(
+      screen.getByTestId("history-archived-checkbox-workitem_alpha"),
+    );
+    fireEvent.click(screen.getByTestId("history-archived-move-trash-button"));
+    await waitFor(() =>
+      expect(executeReclaim).toHaveBeenCalledWith(
+        expect.objectContaining({ idleDays: 14 }),
+      ),
+    );
+  });
+
+  it("does not repeatedly poll a legacy bridge when there is no history route", async () => {
+    const original = Object.getOwnPropertyDescriptor(window, "lingerDesktop");
+    const getSummary = vi.fn(async () => ({}));
+    Object.defineProperty(window, "lingerDesktop", {
+      configurable: true,
+      value: {
+        storageManager: { getSummary, cleanup: vi.fn() },
+      },
+    });
+    try {
+      const queryClient = new QueryClient();
+      const panel = (busy: boolean) => (
+        <QueryClientProvider client={queryClient}>
+          <StorageHistoryReclaimPanel
+            tenantId="tenant-old"
+            isDesktopAvailable
+            busy={busy}
+          />
+        </QueryClientProvider>
+      );
+      const view = render(panel(false));
+      await waitFor(() => expect(getSummary).toHaveBeenCalled());
+      view.rerender(panel(true));
+      expect(getSummary).toHaveBeenCalledTimes(1);
+    } finally {
+      if (original) Object.defineProperty(window, "lingerDesktop", original);
+      else Reflect.deleteProperty(window, "lingerDesktop");
+    }
+  });
+
   it("renders default-OFF auto-hygiene toggle, switches idle thresholds, and disables protected items", async () => {
     const fetchPreview = vi.fn(async (days: HistoryReclaimIdleDays) =>
       makePreview(days),
@@ -348,6 +401,45 @@ describe("StorageHistoryReclaimPanel", () => {
 
     const receipt = await screen.findByTestId("history-reclaim-receipt");
     expect(receipt.textContent).toContain("Trash");
+    expect(
+      screen.getByTestId("history-reclaim-receipt-skipped").textContent,
+    ).toContain("1");
+  });
+
+  it("reports skipped items outside the active and dirty subsets", async () => {
+    renderPanel(
+      {
+        fetchPreview: vi.fn(async () => makePreview(14)),
+        updatePolicy: vi.fn(async () => ({})),
+        executeReclaim: vi.fn(async () => ({
+          result: {
+            mode: "trash" as const,
+            idleDays: 14 as const,
+            freedBytes: 0,
+            trashedBytes: 0,
+            quarantinedBytes: 0,
+            cleanedItems: 0,
+            trashedItems: 0,
+            quarantinedItems: 0,
+            skippedItems: 1,
+            skippedActiveItems: 0,
+            skippedDirtyWorktrees: 0,
+            unlinkedSymlinks: 0,
+            prunedLinkRows: 0,
+            incomplete: false,
+            errors: [],
+            results: [],
+          },
+        })),
+      },
+      makePreview(14),
+    );
+    fireEvent.click(
+      screen.getByTestId("history-archived-checkbox-workitem_alpha"),
+    );
+    fireEvent.click(screen.getByTestId("history-archived-move-trash-button"));
+    const receipt = await screen.findByTestId("history-reclaim-receipt");
+    expect(receipt.textContent).not.toContain("Historical cleanup complete");
     expect(
       screen.getByTestId("history-reclaim-receipt-skipped").textContent,
     ).toContain("1");

@@ -1,11 +1,13 @@
 package localvault
 
 import (
+	"encoding/json"
 	"fmt"
 	"path"
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 	"unicode"
 
 	"gopkg.in/yaml.v3"
@@ -46,6 +48,7 @@ var (
 	wikilinkRe   = regexp.MustCompile(`(!?)\[\[([^\]\r\n]+)\]\]`)
 	hexColorRe   = regexp.MustCompile(`^[0-9a-fA-F]{3}(?:[0-9a-fA-F]{3})?$`)
 	pureDigitsRe = regexp.MustCompile(`^[0-9]+$`)
+	linkRefDefRe = regexp.MustCompile(`^[ ]{0,3}\[[^\[\]\r\n]+\]:\s*\S`)
 )
 
 // ParseMarkdown extracts YAML frontmatter, heading hierarchy, inline tags,
@@ -66,10 +69,10 @@ func ParseMarkdown(relPath, content string) ParsedNote {
 	}
 
 	bodyStart := 0
-	if len(lines) > 0 && strings.TrimSpace(lines[0]) == "---" {
+	if len(lines) > 0 && strings.TrimRight(lines[0], " \t") == "---" {
 		endIdx := -1
 		for i := 1; i < len(lines); i++ {
-			t := strings.TrimSpace(lines[i])
+			t := strings.TrimRight(lines[i], " \t")
 			if t == "---" || t == "..." {
 				endIdx = i
 				break
@@ -77,8 +80,9 @@ func ParseMarkdown(relPath, content string) ParsedNote {
 		}
 		if endIdx > 0 {
 			fmText := strings.Join(lines[1:endIdx], "\n")
-			parseFrontmatter(fmText, &note)
-			bodyStart = endIdx + 1
+			if parseFrontmatter(fmText, &note) {
+				bodyStart = endIdx + 1
+			}
 		}
 	}
 
@@ -114,25 +118,15 @@ func ParseMarkdown(relPath, content string) ParsedNote {
 		chunkBuf = nil
 	}
 
-	inFence := false
-	fenceChar := byte(0)
-	fenceLen := 0
+	blockState := newMarkdownBlockState()
 
 	for idx := bodyStart; idx < len(lines); idx++ {
 		lineNo := idx + 1
 		line := lines[idx]
 		trimmed := strings.TrimSpace(line)
 
-		if fc, fl, ok := detectFence(trimmed); ok {
-			if !inFence {
-				inFence = true
-				fenceChar = fc
-				fenceLen = fl
-			} else if fc == fenceChar && fl >= fenceLen {
-				inFence = false
-				fenceChar = 0
-				fenceLen = 0
-			}
+		content, isCode := blockState.step(line)
+		if isCode {
 			if len(chunkBuf) == 0 {
 				chunkStartLine = lineNo
 			}
@@ -140,8 +134,8 @@ func ParseMarkdown(relPath, content string) ParsedNote {
 			continue
 		}
 
-		if !inFence {
-			if m := atxHeadingRe.FindStringSubmatch(trimmed); m != nil {
+		if content != "" {
+			if m := atxHeadingRe.FindStringSubmatch(content); m != nil {
 				level := len(m[1])
 				headingText := strings.TrimSpace(m[2])
 				if level == 1 && !firstH1Seen && !hasFrontmatterTitle && headingText != "" {
@@ -164,7 +158,7 @@ func ParseMarkdown(relPath, content string) ParsedNote {
 				}
 			}
 
-			cleanedLine := stripInlineCode(line)
+			cleanedLine := stripInlineCode(content)
 			for _, tag := range extractInlineTags(cleanedLine) {
 				tagSet[tag] = true
 			}
@@ -210,12 +204,22 @@ func defaultNoteTitle(relPath string) string {
 	return base
 }
 
-func parseFrontmatter(fmText string, note *ParsedNote) {
+func parseFrontmatter(fmText string, note *ParsedNote) bool {
+	if strings.TrimSpace(fmText) == "" {
+		return true
+	}
 	var raw map[string]any
 	if err := yaml.Unmarshal([]byte(fmText), &raw); err != nil || raw == nil {
-		return
+		return false
 	}
-	for k, v := range raw {
+	keys := make([]string, 0, len(raw))
+	for k := range raw {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	aliasSeen := map[string]bool{}
+	for _, k := range keys {
+		v := raw[k]
 		lk := strings.ToLower(strings.TrimSpace(k))
 		if lk == "" {
 			continue
@@ -232,9 +236,16 @@ func parseFrontmatter(fmText string, note *ParsedNote) {
 		case "tags", "tag":
 			note.Tags = append(note.Tags, extractStringSlice(sanitized)...)
 		case "aliases", "alias":
-			note.Aliases = append(note.Aliases, extractStringSlice(sanitized)...)
+			for _, alias := range extractAliasSlice(sanitized) {
+				dedupKey := strings.ToLower(alias)
+				if !aliasSeen[dedupKey] {
+					aliasSeen[dedupKey] = true
+					note.Aliases = append(note.Aliases, alias)
+				}
+			}
 		}
 	}
+	return true
 }
 
 func sanitizeFrontmatterValue(v any) any {
@@ -243,14 +254,57 @@ func sanitizeFrontmatterValue(v any) any {
 		return strings.TrimSpace(val)
 	case bool, int, int64, uint64, float64:
 		return val
+	case time.Time:
+		if val.Hour() == 0 && val.Minute() == 0 && val.Second() == 0 && val.Nanosecond() == 0 && val.Location() == time.UTC {
+			return val.Format("2006-01-02")
+		}
+		if val.Nanosecond() != 0 {
+			return val.Format(time.RFC3339Nano)
+		}
+		return val.Format(time.RFC3339)
+	case map[string]any:
+		keys := make([]string, 0, len(val))
+		for k := range val {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		out := make(map[string]any, len(val))
+		for _, k := range keys {
+			lk := strings.ToLower(strings.TrimSpace(k))
+			if lk == "" {
+				continue
+			}
+			if sanitized := sanitizeFrontmatterValue(val[k]); sanitized != nil {
+				out[lk] = sanitized
+			}
+		}
+		if len(out) == 0 {
+			return nil
+		}
+		return out
 	case []any:
 		out := make([]string, 0, len(val))
 		for _, item := range val {
 			if item == nil {
 				continue
 			}
-			s := strings.TrimSpace(fmt.Sprint(item))
-			if s != "" {
+			sanitized := sanitizeFrontmatterValue(item)
+			if sanitized == nil {
+				continue
+			}
+			if s, ok := sanitized.(string); ok {
+				if s != "" {
+					out = append(out, s)
+				}
+				continue
+			}
+			if encoded, err := json.Marshal(sanitized); err == nil {
+				if s := strings.TrimSpace(string(encoded)); s != "" {
+					out = append(out, s)
+				}
+				continue
+			}
+			if s := strings.TrimSpace(fmt.Sprint(sanitized)); s != "" {
 				out = append(out, s)
 			}
 		}
@@ -284,32 +338,275 @@ func extractStringSlice(v any) []string {
 	}
 }
 
+func extractAliasSlice(v any) []string {
+	switch val := v.(type) {
+	case string:
+		if strings.TrimSpace(val) == "" {
+			return nil
+		}
+		rawParts := strings.Split(val, ",")
+		out := make([]string, 0, len(rawParts))
+		for _, part := range rawParts {
+			if trimmed := strings.TrimSpace(part); trimmed != "" {
+				out = append(out, trimmed)
+			}
+		}
+		return out
+	case []string:
+		return val
+	default:
+		return nil
+	}
+}
+
 func normalizeTag(raw string) string {
 	t := strings.TrimSpace(raw)
 	t = strings.TrimPrefix(t, "#")
 	t = strings.Trim(t, `"'.,;:!?()[]{}`)
+	t = strings.Trim(t, "/")
 	if t == "" || pureDigitsRe.MatchString(t) || hexColorRe.MatchString(t) {
+		return ""
+	}
+	hasAlphaNum := false
+	for _, r := range t {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			hasAlphaNum = true
+			break
+		}
+	}
+	if !hasAlphaNum {
 		return ""
 	}
 	return strings.ToLower(t)
 }
 
-func detectFence(trimmed string) (byte, int, bool) {
-	if len(trimmed) < 3 {
-		return 0, 0, false
+// markdownBlockState tracks CommonMark blockquote/list container indentation,
+// fenced code blocks (section 4.5), and indented code blocks (section 4.4)
+// across both ParseMarkdown and findHeadingLineRange.
+type markdownBlockState struct {
+	inFence             bool
+	fenceChar           byte
+	fenceLen            int
+	fenceContainer      int
+	fenceQuoteDepth     int
+	inIndentedCode      bool
+	containerIndent     int
+	containerQuoteDepth int
+	inParagraph         bool
+}
+
+func newMarkdownBlockState() markdownBlockState {
+	return markdownBlockState{}
+}
+
+func stripBlockquoteAndMeasureIndent(line string) (afterIndent string, indent, quoteDepth int) {
+	i := 0
+	lineCol := 0
+	baseCol := 0
+	n := len(line)
+
+	// Strip zero or more CommonMark blockquote markers (`>` preceded by 0..3 spaces).
+	for i < n {
+		j := i
+		c := lineCol
+		for j < n {
+			if line[j] == ' ' {
+				c++
+				j++
+			} else if line[j] == '\t' {
+				c += 4 - (c % 4)
+				j++
+			} else {
+				break
+			}
+		}
+		if j < n && line[j] == '>' && c-baseCol <= 3 {
+			quoteDepth++
+			i = j + 1
+			lineCol = c + 1
+			if i < n && line[i] == ' ' {
+				i++
+				lineCol++
+				baseCol = lineCol
+			} else if i < n && line[i] == '\t' {
+				// Per CommonMark section 2.2, the optional space after '>' consumes
+				// one column from the tab stop and the remaining columns count as indent.
+				baseCol = lineCol + 1
+				lineCol += 4 - (lineCol % 4)
+				i++
+			} else {
+				baseCol = lineCol
+			}
+			continue
+		}
+		break
 	}
-	ch := trimmed[0]
+
+	for i < n {
+		if line[i] == ' ' {
+			lineCol++
+			i++
+		} else if line[i] == '\t' {
+			lineCol += 4 - (lineCol % 4)
+			i++
+		} else {
+			break
+		}
+	}
+	return line[i:], lineCol - baseCol, quoteDepth
+}
+
+func parseListMarkerWidth(afterIndent string, startCol int) (contentOffset int, ok bool) {
+	n := len(afterIndent)
+	if n == 0 {
+		return 0, false
+	}
+	markerEnd := 0
+	switch afterIndent[0] {
+	case '-', '*', '+':
+		markerEnd = 1
+	default:
+		for markerEnd < n && markerEnd < 9 && afterIndent[markerEnd] >= '0' && afterIndent[markerEnd] <= '9' {
+			markerEnd++
+		}
+		if markerEnd == 0 || markerEnd >= n || (afterIndent[markerEnd] != '.' && afterIndent[markerEnd] != ')') {
+			return 0, false
+		}
+		markerEnd++
+	}
+	if markerEnd == n {
+		return markerEnd + 1, true
+	}
+	if afterIndent[markerEnd] != ' ' && afterIndent[markerEnd] != '\t' {
+		return 0, false
+	}
+	wsCols := 0
+	col := startCol + markerEnd
+	j := markerEnd
+	for j < n {
+		if afterIndent[j] == ' ' {
+			wsCols++
+			col++
+			j++
+		} else if afterIndent[j] == '\t' {
+			step := 4 - (col % 4)
+			wsCols += step
+			col += step
+			j++
+		} else {
+			break
+		}
+	}
+	if j == n || wsCols >= 5 {
+		// Per CommonMark section 5.2, an empty list item or one starting with an indented
+		// code block uses a single space after the marker for its content column.
+		wsCols = 1
+	}
+	return markerEnd + wsCols, true
+}
+
+func matchFenceMarker(afterIndent string) (ch byte, count int, rest string, ok bool) {
+	if len(afterIndent) < 3 {
+		return 0, 0, "", false
+	}
+	ch = afterIndent[0]
 	if ch != '`' && ch != '~' {
-		return 0, 0, false
+		return 0, 0, "", false
 	}
-	count := 0
-	for count < len(trimmed) && trimmed[count] == ch {
+	for count < len(afterIndent) && afterIndent[count] == ch {
 		count++
 	}
 	if count < 3 {
-		return 0, 0, false
+		return 0, 0, "", false
 	}
-	return ch, count, true
+	return ch, count, afterIndent[count:], true
+}
+
+func (s *markdownBlockState) step(line string) (content string, isCode bool) {
+	afterIndent, indent, quoteDepth := stripBlockquoteAndMeasureIndent(line)
+
+	// Leaving a blockquote closes any fenced block opened inside it.
+	if s.inFence && quoteDepth < s.fenceQuoteDepth {
+		s.inFence = false
+		s.fenceChar = 0
+		s.fenceLen = 0
+		s.fenceContainer = 0
+		s.fenceQuoteDepth = 0
+	}
+
+	if afterIndent == "" {
+		if s.inFence {
+			return "", true
+		}
+		s.inParagraph = false
+		return "", false
+	}
+
+	if s.inFence {
+		if indent <= s.fenceContainer+3 {
+			if ch, count, rest, ok := matchFenceMarker(afterIndent); ok &&
+				ch == s.fenceChar && count >= s.fenceLen && strings.TrimSpace(rest) == "" {
+				s.inFence = false
+				s.fenceChar = 0
+				s.fenceLen = 0
+				s.fenceContainer = 0
+				s.fenceQuoteDepth = 0
+			}
+		}
+		return "", true
+	}
+
+	if quoteDepth != s.containerQuoteDepth {
+		s.containerIndent = 0
+		s.containerQuoteDepth = quoteDepth
+		s.inIndentedCode = false
+		s.inParagraph = false
+	}
+
+	// Dedenting below an active list container exits the list unless a new list marker starts here.
+	if indent < s.containerIndent {
+		s.containerIndent = 0
+	}
+
+	// CommonMark section 4.4: indented code blocks are >= containerIndent+4 and cannot
+	// interrupt an active paragraph.
+	if indent >= s.containerIndent+4 && (s.inIndentedCode || !s.inParagraph) {
+		s.inIndentedCode = true
+		return "", true
+	}
+	s.inIndentedCode = false
+
+	// CommonMark section 4.5: fenced code blocks may be indented up to containerIndent+3
+	// and can interrupt a paragraph.
+	if indent <= s.containerIndent+3 {
+		if ch, count, rest, ok := matchFenceMarker(afterIndent); ok {
+			if ch != '`' || strings.IndexByte(rest, '`') < 0 {
+				s.inFence = true
+				s.fenceChar = ch
+				s.fenceLen = count
+				s.fenceContainer = s.containerIndent
+				s.fenceQuoteDepth = quoteDepth
+				s.inParagraph = false
+				return "", true
+			}
+		}
+	}
+
+	// Track active bullet / ordered list container column for nested fenced or indented blocks.
+	if indent <= s.containerIndent+3 {
+		if width, ok := parseListMarkerWidth(afterIndent, indent); ok {
+			s.containerIndent = indent + width
+			s.containerQuoteDepth = quoteDepth
+		}
+	}
+
+	trimmed := strings.TrimSpace(afterIndent)
+	if atxHeadingRe.MatchString(trimmed) {
+		s.inParagraph = false
+	} else {
+		s.inParagraph = true
+	}
+	return trimmed, false
 }
 
 func stripInlineCode(line string) string {
@@ -318,36 +615,166 @@ func stripInlineCode(line string) string {
 	}
 	var out strings.Builder
 	out.Grow(len(line))
-	inCode := false
-	for i := 0; i < len(line); i++ {
-		if line[i] == '`' {
-			inCode = !inCode
+	n := len(line)
+	for i := 0; i < n; {
+		if line[i] != '`' {
+			out.WriteByte(line[i])
+			i++
 			continue
 		}
-		if !inCode {
-			out.WriteByte(line[i])
+		openEnd := i
+		for openEnd < n && line[openEnd] == '`' {
+			openEnd++
 		}
+		runLen := openEnd - i
+		closePos := -1
+		for j := openEnd; j < n; {
+			if line[j] != '`' {
+				j++
+				continue
+			}
+			cEnd := j
+			for cEnd < n && line[cEnd] == '`' {
+				cEnd++
+			}
+			if cEnd-j == runLen {
+				closePos = cEnd
+				break
+			}
+			j = cEnd
+		}
+		if closePos >= 0 {
+			i = closePos
+			continue
+		}
+		out.WriteString(line[i:openEnd])
+		i = openEnd
 	}
 	return out.String()
 }
 
+func isTagBoundaryRune(r rune) bool {
+	if unicode.IsSpace(r) {
+		return true
+	}
+	if !unicode.IsPunct(r) {
+		return false
+	}
+	switch r {
+	case '/', '-', '_', '#', '\\', '&', '"', '\'':
+		return false
+	default:
+		return true
+	}
+}
+
+func isTagStartRune(r rune) bool {
+	return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_'
+}
+
+func isASCIILetter(r rune) bool {
+	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')
+}
+
+func excludedTagMask(runes []rune) []bool {
+	n := len(runes)
+	var mask []bool
+	markRange := func(start, end int) {
+		if mask == nil {
+			mask = make([]bool, n)
+		}
+		for k := start; k < end; k++ {
+			mask[k] = true
+		}
+	}
+
+	// Mask Markdown inline link destinations `](...)` with nested/escaped paren support.
+	for i := 0; i < n-1; i++ {
+		if runes[i] != ']' || runes[i+1] != '(' {
+			continue
+		}
+		depth := 1
+		p := i + 2
+		for p < n && depth > 0 {
+			if runes[p] == '\\' && p+1 < n {
+				p += 2
+				continue
+			}
+			switch runes[p] {
+			case '(':
+				depth++
+			case ')':
+				depth--
+			}
+			p++
+		}
+		if depth == 0 {
+			markRange(i+2, p-1)
+			i = p - 1
+		}
+	}
+
+	// Mask HTML tags and attributes (e.g. `<a href="#secret-section">`) while
+	// leaving bare comparisons like `x < 5 #tag` untouched.
+	for i := 0; i < n-1; i++ {
+		if runes[i] != '<' {
+			continue
+		}
+		next := runes[i+1]
+		if !isASCIILetter(next) && next != '/' && next != '!' {
+			continue
+		}
+		var quote rune
+		p := i + 2
+		for p < n {
+			ch := runes[p]
+			if quote != 0 {
+				if ch == quote {
+					quote = 0
+				}
+			} else if ch == '"' || ch == '\'' {
+				quote = ch
+			} else if ch == '>' {
+				markRange(i, p+1)
+				i = p
+				break
+			}
+			p++
+		}
+	}
+
+	return mask
+}
+
 func extractInlineTags(line string) []string {
+	// Markdown link reference definitions (`[label]: #dest`) never carry inline tags.
+	if linkRefDefRe.MatchString(line) {
+		return nil
+	}
 	var tags []string
 	runes := []rune(line)
 	n := len(runes)
+	excluded := excludedTagMask(runes)
 	for i := 0; i < n; i++ {
 		if runes[i] != '#' {
 			continue
 		}
-		// Must be start of line or preceded by whitespace / opening bracket.
+		if excluded != nil && excluded[i] {
+			continue
+		}
+		// Must be start of line or preceded by whitespace / non-quote non-path punctuation,
+		// and never an Obsidian self-heading wikilink [[#Heading]].
 		if i > 0 {
 			prev := runes[i-1]
-			if !unicode.IsSpace(prev) && prev != '(' && prev != '[' && prev != ',' && prev != ';' {
+			if prev == '[' && i >= 2 && runes[i-2] == '[' {
+				continue
+			}
+			if !isTagBoundaryRune(prev) {
 				continue
 			}
 		}
-		// Ignore ATX headings (# followed by space or #).
-		if i+1 >= n || unicode.IsSpace(runes[i+1]) || runes[i+1] == '#' {
+		// Require a letter, digit, or underscore immediately after '#' (rejecting headings, #-, #/).
+		if i+1 >= n || !isTagStartRune(runes[i+1]) {
 			continue
 		}
 		j := i + 1
@@ -367,6 +794,30 @@ func isTagRune(r rune) bool {
 	return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' || r == '-' || r == '/'
 }
 
+func stripWikilinkBrackets(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	trimmed = strings.TrimPrefix(trimmed, "![[")
+	trimmed = strings.TrimPrefix(trimmed, "[[")
+	trimmed = strings.TrimSuffix(trimmed, "]]")
+	return strings.TrimSpace(trimmed)
+}
+
+func splitWikilinkInner(inner string) (targetPart, heading, alias string) {
+	targetPart = strings.TrimSpace(inner)
+	if idx := strings.IndexByte(targetPart, '|'); idx >= 0 {
+		left := targetPart[:idx]
+		// Obsidian escapes pipes inside Markdown tables as [[Note\|Alias]].
+		left = strings.TrimSuffix(left, `\`)
+		alias = strings.TrimSpace(targetPart[idx+1:])
+		targetPart = strings.TrimSpace(left)
+	}
+	if idx := strings.IndexByte(targetPart, '#'); idx >= 0 {
+		heading = strings.TrimSpace(targetPart[idx+1:])
+		targetPart = strings.TrimSpace(targetPart[:idx])
+	}
+	return targetPart, heading, alias
+}
+
 func extractWikilinks(line string, lineNo int, contextLine string) []ParsedLink {
 	matches := wikilinkRe.FindAllStringSubmatch(line, -1)
 	if len(matches) == 0 {
@@ -383,17 +834,7 @@ func extractWikilinks(line string, lineNo int, contextLine string) []ParsedLink 
 		if inner == "" {
 			continue
 		}
-		targetPart := inner
-		alias := ""
-		if idx := strings.IndexByte(inner, '|'); idx >= 0 {
-			targetPart = strings.TrimSpace(inner[:idx])
-			alias = strings.TrimSpace(inner[idx+1:])
-		}
-		heading := ""
-		if idx := strings.IndexByte(targetPart, '#'); idx >= 0 {
-			heading = strings.TrimSpace(targetPart[idx+1:])
-			targetPart = strings.TrimSpace(targetPart[:idx])
-		}
+		targetPart, heading, alias := splitWikilinkInner(inner)
 		if targetPart == "" && heading == "" {
 			continue
 		}

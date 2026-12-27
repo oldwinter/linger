@@ -249,6 +249,7 @@ func TestStyleUpdateTranslatesProtectedProseButKeepsVerifiedHistory(t *testing.T
 	}
 	for _, change := range []func(*Document){
 		func(d *Document) { d.Background.Timeline[0].Organization = "Other" },
+		func(d *Document) { d.Background.Timeline[0].Kind = TimelineKindEducation },
 		func(d *Document) { d.Background.Timeline[0].Period = "2010" },
 		func(d *Document) { d.Background.Timeline = nil },
 		func(d *Document) { d.Preferences.Overview = "" },
@@ -259,6 +260,39 @@ func TestStyleUpdateTranslatesProtectedProseButKeepsVerifiedHistory(t *testing.T
 		out = input.BaselineProfile
 		if err := applyReadOnlyTranslations(input, &out, invalid, modules); err == nil {
 			t.Fatal("accepted a structural or identity change as a translation")
+		}
+	}
+}
+
+func TestStyleUpdateTranslatesUntypedTimelineWithoutClassifyingIt(t *testing.T) {
+	base, err := ParseProfileMarkdown("## Background\n### Timeline\n- 2023 · Beta\n  Engineer\n", "Ada")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, kind := range []string{TimelineKindEmployment, TimelineKindEducation} {
+		candidate, err := NormalizeDocument(base)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The model schema requires a kind even for a human's unclassified entry.
+		candidate.Background.Timeline[0].Kind = kind
+		candidate.Background.Timeline[0].Role = "\u5de5\u7a0b\u5e08"
+		candidate.WritingStyle.Overview = "\u53e5\u5b50\u7b80\u77ed\u3002"
+		input := ActivitySyncRequest{
+			BaselineProfile: base, BaselineLanguage: "en", OutputLanguage: "zh-CN",
+			HumanMessages: []StyleSampleMessage{{Text: "Short sentences."}},
+		}
+		out, err := enforceActivitySyncPreservation(input, candidate)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := applyReadOnlyTranslations(input, &out, candidate, nil); err != nil {
+			t.Errorf("model kind %q: %v", kind, err)
+			continue
+		}
+		entry := out.Background.Timeline[0]
+		if entry.Kind != "" || entry.Role != candidate.Background.Timeline[0].Role || out.WritingStyle.Overview != candidate.WritingStyle.Overview {
+			t.Errorf("model kind %q: unexpected translated profile %+v", kind, out)
 		}
 	}
 }

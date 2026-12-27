@@ -2,7 +2,6 @@ package app
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -806,7 +805,7 @@ func (a *App) writeAgentRuntimeStateError(c *gin.Context, operation string, err 
 	}
 	// A canceled dependency on a live request (or a joined real failure) is
 	// still a fault. Only a request cancellation with no other cause is expected.
-	if c.Request.Context().Err() == context.Canceled && onlyRuntimeCancellation(err) {
+	if c.Request != nil && isRequestCanceledError(c.Request.Context(), err) {
 		if a.logger != nil {
 			a.logger.Info(operation, "request_id", c.GetString("request_id"),
 				"outcome", "request_canceled", "request_context", "canceled")
@@ -820,31 +819,31 @@ func (a *App) writeAgentRuntimeStateError(c *gin.Context, operation string, err 
 	message := "Agent Runtime State request could not be completed"
 	var details []httpapi.ErrorDetail
 	switch {
-	case errors.Is(err, agentruntimestate.ErrInvalid):
+	case safeErrorIs(err, agentruntimestate.ErrInvalid):
 		status, code, message = http.StatusBadRequest, "INVALID_REQUEST", "Agent Runtime State request is invalid"
-	case errors.Is(err, agentruntimestate.ErrNotFound):
+	case safeErrorIs(err, agentruntimestate.ErrNotFound):
 		status, code, message = http.StatusNotFound, "NOT_FOUND", "Agent Runtime State was not found"
-	case errors.Is(err, agentruntimestate.ErrIdempotencyConflict):
+	case safeErrorIs(err, agentruntimestate.ErrIdempotencyConflict):
 		status, code, message = http.StatusConflict, "IDEMPOTENCY_KEY_REUSED", "Agent Runtime command ID was reused with different input"
-	case errors.Is(err, agentruntimestate.ErrRunnerReceiptRunSettled):
+	case safeErrorIs(err, agentruntimestate.ErrRunnerReceiptRunSettled):
 		status, code, message = http.StatusConflict, "RUNNER_RECEIPT_RUN_SETTLED", "Runner receipt targets an already settled Local Run"
-	case errors.Is(err, agentruntimestate.ErrFenced):
+	case safeErrorIs(err, agentruntimestate.ErrFenced):
 		status, code, message = http.StatusConflict, "CONTEXT_FENCED", "Agent Runtime Context identity or Agent Service epoch is no longer authoritative"
-	case errors.Is(err, agentruntimestate.ErrInboxNotAuthorized):
+	case safeErrorIs(err, agentruntimestate.ErrInboxNotAuthorized):
 		status, code, message = http.StatusForbidden, "INBOX_NOT_AUTHORIZED", "Agent Runtime Context cannot receive this Inbox"
-	case errors.Is(err, agentruntimestate.ErrDaemonIdentityInUse):
+	case safeErrorIs(err, agentruntimestate.ErrDaemonIdentityInUse):
 		status, code, message = http.StatusConflict, "DAEMON_IDENTITY_IN_USE", "Daemon Identity is already bound to another Local Computer"
-	case errors.Is(err, agentruntimestate.ErrContextHasWaitingWork):
+	case safeErrorIs(err, agentruntimestate.ErrContextHasWaitingWork):
 		status, code, message = http.StatusConflict, "CONTEXT_HAS_WAITING_WORK", "Agent Runtime Context has waiting Runs or steering inputs"
-	case errors.Is(err, agentruntimestate.ErrConflict):
+	case safeErrorIs(err, agentruntimestate.ErrConflict):
 		status, code, message = http.StatusConflict, "AGENT_RUNTIME_CONFLICT", "Agent Runtime State conflicts with the request"
 		switch {
-		case errors.Is(err, agentruntimestate.ErrPresentationLogStopped):
+		case safeErrorIs(err, agentruntimestate.ErrPresentationLogStopped):
 			details = []httpapi.ErrorDetail{{
 				Field: "local_run_id", Code: new("presentation_log_stopped"),
 				Reason: "The Run's status log has stopped",
 			}}
-		case errors.Is(err, agentruntimestate.ErrPresentationActivityLifecycle):
+		case safeErrorIs(err, agentruntimestate.ErrPresentationActivityLifecycle):
 			details = []httpapi.ErrorDetail{{
 				Field: "events", Code: new("presentation_activity_lifecycle"),
 				Reason: "An event conflicts with its activity lifecycle",
@@ -852,35 +851,15 @@ func (a *App) writeAgentRuntimeStateError(c *gin.Context, operation string, err 
 		}
 	case a.writeDatabaseFailure(c, operation, err):
 		return true
-	case errors.Is(err, agentruntimestate.ErrDependency):
+	case safeErrorIs(err, agentruntimestate.ErrDependency):
 		status, code, message = http.StatusServiceUnavailable, "AGENT_RUNTIME_DEPENDENCY_FAILED", "Agent Runtime State dependency is unavailable"
 	default:
 		if a.logger != nil {
-			a.logger.Error(operation, "request_id", c.GetString("request_id"), "error", err)
+			a.logger.Error(operation, "request_id", c.GetString("request_id"), "error", safeErrorLogValue(err))
 		}
 	}
 	a.writeErrorWithDetails(c, status, code, message, details)
 	return true
-}
-
-// Walk joined errors as well as wrappers so cancellation cannot hide a fault.
-func onlyRuntimeCancellation(err error) bool {
-	if joined, ok := err.(interface{ Unwrap() []error }); ok {
-		children := joined.Unwrap()
-		if len(children) == 0 {
-			return false
-		}
-		for _, child := range children {
-			if !onlyRuntimeCancellation(child) {
-				return false
-			}
-		}
-		return true
-	}
-	if wrapped, ok := err.(interface{ Unwrap() error }); ok {
-		return onlyRuntimeCancellation(wrapped.Unwrap())
-	}
-	return errors.Is(err, context.Canceled)
 }
 
 func (a *App) writeAgentRuntimeStateProjectionError(c *gin.Context, operation string, err error) bool {

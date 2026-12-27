@@ -379,6 +379,24 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/account/notification-preferences": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Read the signed-in Account's notification preferences. */
+    get: operations["getAccountNotificationPreferences"];
+    /** Update the signed-in Account's notification preferences. */
+    put: operations["putAccountNotificationPreferences"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/account/password": {
     parameters: {
       query?: never;
@@ -6168,6 +6186,30 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/personal-wiki/documents/{documentId}/versions/{documentVersionId}/rollback": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        documentId: components["schemas"]["Id"];
+        documentVersionId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Losslessly roll back a Personal Wiki page Document to an earlier Version.
+     * @description Appends a new immutable Document Version reusing the target Version's stored Markdown content object when content differs, or returns already_current when the target Version is already current or has identical SHA-256 content. Protected by optimistic locking on expected_current_version_id, staging-refresh exclusion, and Idempotency-Key replay.
+     */
+    post: operations["rollbackPersonalWikiDocumentVersion"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/documents/batch-trash": {
     parameters: {
       query?: never;
@@ -7694,6 +7736,29 @@ export interface paths {
      * @description The meeting is hidden for the Space's Human on every device. The Capture, its recording and transcript Documents, and what Memory and Wiki already took in are kept. Hiding a meeting already hidden succeeds.
      */
     delete: operations["hideMeeting"];
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/me/meetings/{captureSessionId}/summary/regenerate": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        captureSessionId: components["parameters"]["CaptureSessionId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Queue regeneration of an unavailable meeting summary for the authenticated Human.
+     * @description Resets the durable summary trigger and any summary-less checkpoint for this recording so Memory regenerates the personal summary. Idempotent when the summary is already pending or ready.
+     */
+    post: operations["regenerateMeetingSummary"];
+    delete?: never;
     options?: never;
     head?: never;
     patch?: never;
@@ -10523,6 +10588,216 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/ops-canvas/snapshot": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /**
+     * Read the signed-in Human's tenant-scoped Agent Operations Canvas topology snapshot.
+     * @description Aggregates real observable Rooms, Side Chats, Agents, Tasks, Approvals, and Automations strictly scoped to the authenticated Human's Tenant and Room memberships, alongside honest concurrent occupancy conflicts (running executions and live herdr terminals only), account-scoped queue-after dependency rules, and persisted canvas layout. Realtime invalidations arrive over GET /v0/events as resource.invalidated with resource ops-canvas.
+     */
+    get: operations["getOpsCanvasSnapshot"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/ops-canvas/queue-after": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Create or idempotently replay a queue-after dependency rule on the Agent Operations Canvas.
+     * @description Queues queuedNodeId to wake once waitForNodeId enters terminal done state. Enforces caller visibility of both nodes first, restricts waitForNodeId to completable kinds (task, agent, automation), rejects self-dependencies (400 OPS_CANVAS_SELF_DEPENDENCY), multi-hop dependency cycles (409 OPS_CANVAS_DEPENDENCY_CYCLE), and active queue cap overflow (409 OPS_CANVAS_QUEUE_LIMIT_EXCEEDED), preserves per-account idempotency by (tenantId, accountId, operationId), and immediately dispatches once if waitForNodeId is already done.
+     */
+    post: operations["createOpsCanvasQueueAfter"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/ops-canvas/queue-after/{ruleId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        ruleId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    /**
+     * Cancel an existing queue-after dependency rule owned by the caller.
+     * @description Cancels a queued or ready rule owned by the signed-in account so the queued node will never be woken by this rule, returning terminal status cancelled. Re-cancelling an already cancelled rule owned by the same account is idempotent.
+     */
+    delete: operations["cancelOpsCanvasQueueAfter"];
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/ops-canvas/layout": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    /**
+     * Persist the signed-in Human's Agent Operations Canvas node and group geometry locally.
+     * @description Validates bounded node coordinates (rejecting missing nodes or duplicate trimmed node IDs), group geometries, viewport, and view mode preference and persists them atomically to tenant-and-account isolated 0600 local sidecar storage guarded by cross-process file locking.
+     */
+    put: operations["putOpsCanvasLayout"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/ops-canvas/export.canvas": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /**
+     * Export the Agent Operations Canvas as a strictly redacted Obsidian JSON Canvas 1.0 (.canvas) file.
+     * @description Builds a JSON Canvas 1.0 document using a strict field whitelist: only sanitized node kinds, status badges, short redacted titles (fixed templates for approval/question cards), fixed-template minimal summaries, canonical blocker IDs, group frames, and enum edge labels are emitted. Strips API keys, GitHub/GitLab/Slack tokens, Slack incoming webhooks, Google OAuth ya29 tokens, AWS SigV4 query signatures, JWT/Bearer tokens, Cookie headers, PEM private keys, credentialed URLs, and all local absolute or home-directory filesystem paths before emission.
+     */
+    get: operations["exportOpsCanvasDocument"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/ops-canvas/handoff-wires": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /**
+     * List directed live handoff wires owned by the signed-in Human in this Tenant.
+     * @description Returns all directed live handoff wires owned by the authenticated Human inside the Tenant, including their latest redacted execution receipt and active pending or awaiting-approval runs.
+     */
+    get: operations["listOpsCanvasHandoffWires"];
+    put?: never;
+    /**
+     * Create or idempotently replay a directed live handoff wire on the Agent Operations Canvas.
+     * @description Validates caller visibility of source and target first, rejects self-loops and multi-hop cycles across enabled wires in the Tenant under an atomic cross-process file lock (409 OPS_CANVAS_WIRE_CYCLE_DETECTED), clamps and validates maxHops (1..5, default 5), defaults requireOwnerApproval to true, and preserves per-account idempotency by operationId or Idempotency-Key.
+     */
+    post: operations["createOpsCanvasHandoffWire"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/ops-canvas/handoff-wires/{wireId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        wireId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    /**
+     * Cut-to-Cancel and delete a live handoff wire owned by the caller.
+     * @description Immediately cancels all queued and awaiting_approval pending handoff runs on the wire, leaves already-dispatched independent downstream executions untouched, removes the wire, and records a tombstone so stale approval attempts fail closed with 409 OPS_CANVAS_WIRE_CUT.
+     */
+    delete: operations["deleteOpsCanvasHandoffWire"];
+    options?: never;
+    head?: never;
+    /**
+     * Update a live handoff wire owned by the caller with atomic cycle validation and Cut-to-Cancel.
+     * @description Mutates enabled, trigger, handoffPromptTemplate, requireOwnerApproval, maxHops, source, or target under cross-process locking. Re-runs full DAG cycle detection whenever enabling or updating endpoints (409 OPS_CANVAS_WIRE_CYCLE_DETECTED). Transitioning enabled from true to false triggers Cut-to-Cancel: pending queued and awaiting_approval runs cancel immediately while already-dispatched downstream runs remain untouched.
+     */
+    patch: operations["updateOpsCanvasHandoffWire"];
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/ops-canvas/handoff-wires/{wireId}/approve": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        wireId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Approve a pending awaiting_approval handoff wire run and dispatch it with live re-checks.
+     * @description Human-owner-only approval gate. Rejects stale approvals on cut or disabled wires (409 OPS_CANVAS_WIRE_CUT / OPS_CANVAS_WIRE_DISABLED), re-checks hop limit (<= 5) and runtime cycle guards, and re-verifies live target room and agent participation before dispatching.
+     */
+    post: operations["approveOpsCanvasHandoffWire"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/ops-canvas/handoff-wires/{wireId}/reject": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        wireId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Reject a pending awaiting_approval handoff wire run and cancel it without dispatching.
+     * @description Human-owner-only rejection gate. Transitions the specified pending run to cancelled with reasonCode owner_rejected and emits an ops-canvas realtime invalidation event.
+     */
+    post: operations["rejectOpsCanvasHandoffWire"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/personal-pulse/moments": {
     parameters: {
       query?: never;
@@ -12904,6 +13179,8 @@ export interface components {
       draft_capability: "none" | "read" | "write";
       /** @description TeamHub-projected native format and available Draft capability, independent of the current Actor's write authorization. */
       can_edit_native_content: boolean;
+      /** @description True only when the current Human Actor owns the active Personal Wiki page and may roll it back to an earlier retained Version. */
+      can_rollback_wiki_version?: boolean;
       from: components["schemas"]["UnifiedDocumentFrom"][];
       capabilities: components["schemas"]["UnifiedDocumentCapabilities"];
       /** @description Additive V2 access projection. Legacy capabilities and from remain separate compatibility fields during the rolling window and are not duplicated as V2 aliases. */
@@ -12945,6 +13222,18 @@ export interface components {
       source_invocation_id?: components["schemas"]["Id"];
       exporter_schema_version?: number;
       created_at: components["schemas"]["Timestamp"];
+    };
+    PersonalWikiDocumentVersionRollbackRequest: {
+      expected_current_version_id: components["schemas"]["Id"];
+    };
+    /** @enum {string} */
+    PersonalWikiDocumentVersionRollbackStatus: "restored" | "already_current";
+    PersonalWikiDocumentVersionRollbackResult: {
+      status: components["schemas"]["PersonalWikiDocumentVersionRollbackStatus"];
+      version: components["schemas"]["DocumentVersion"];
+      restored_from_version_id: components["schemas"]["Id"];
+      restored_from_version_number: number;
+      wiki_revision_id: components["schemas"]["Id"];
     };
     DocumentRevisionInput: {
       id: components["schemas"]["Id"];
@@ -13249,6 +13538,17 @@ export interface components {
       language: "en" | "zh-CN";
       /** @description Restore a device's saved choice only if the Account has none. */
       only_if_unset?: boolean;
+    };
+    AccountNotificationPreferences: {
+      /**
+       * @description When false (default), ordinary completion and failure notices for agent-spawned background sub-sessions stay quiet so the main conversation reports back; approvals, Needs You decisions, and question cards always notify immediately across every channel.
+       * @default false
+       */
+      subsession_completion_notifications: boolean;
+    };
+    AccountNotificationPreferencesUpdateRequest: {
+      /** @description Whether ordinary completion and failure notices from agent-spawned background sub-sessions should trigger user notifications. */
+      subsession_completion_notifications: boolean;
     };
     PasswordChangeRequest: {
       current_password: string;
@@ -14841,6 +15141,39 @@ export interface components {
         | "verify_permission_isolation"
         | "refresh_runtime_diagnostics";
     };
+    /** @enum {string} */
+    LocalSandboxPassportBackend:
+      | "none"
+      | "seatbelt"
+      | "landlock"
+      | "bubblewrap"
+      | "windows-dacl-job";
+    /** @enum {string} */
+    LocalSandboxPassportNetworkMode:
+      | "outbound_allowed"
+      | "loopback_only"
+      | "airgap_blocked";
+    LocalSandboxPassportSymbol: string;
+    /** @enum {string} */
+    LocalSandboxPassportDegradedReason:
+      | "enforcement_unverified"
+      | "sandbox_unavailable"
+      | "nested_sandbox"
+      | "helper_missing"
+      | "unsupported_kernel"
+      | "unsupported_os";
+    LocalSandboxPassport: {
+      backend: components["schemas"]["LocalSandboxPassportBackend"];
+      /** @description Backend availability alone does not establish enforcement. */
+      enforced: boolean;
+      read_only_sweep: boolean;
+      network_mode: components["schemas"]["LocalSandboxPassportNetworkMode"];
+      writable_scope_labels: components["schemas"]["LocalSandboxPassportSymbol"][];
+      denied_categories: components["schemas"]["LocalSandboxPassportSymbol"][];
+      /** @description Effective host policy allowlist in owner/repo form. Inclusion does not imply an active operation lease. */
+      git_gateway_repos: string[];
+      degraded_reason?: components["schemas"]["LocalSandboxPassportDegradedReason"];
+    };
     LocalRuntimeHealth: {
       overall_state: components["schemas"]["LocalRuntimeHealthState"];
       /** @enum {string} */
@@ -14856,6 +15189,7 @@ export interface components {
       execution: components["schemas"]["LocalRuntimeHealthObservation"];
       files: components["schemas"]["LocalRuntimeHealthObservation"];
       permissions: components["schemas"]["LocalRuntimeHealthObservation"];
+      sandbox_passport?: components["schemas"]["LocalSandboxPassport"];
     };
     LocalComputerRuntime: {
       type: components["schemas"]["LocalRuntimeType"];
@@ -19101,6 +19435,11 @@ export interface components {
      * @enum {string}
      */
     SideChatRunState: "running" | "idle";
+    /**
+     * @description Structured provenance of a Side Chat or background sub-session. agent_spawned indicates creation by an Agent; user_initiated indicates creation by a Human; unknown fails open so alerts are never dropped.
+     * @enum {string}
+     */
+    SubsessionOrigin: "agent_spawned" | "user_initiated" | "unknown";
     /** @description Summary of a parallel Side Chat or stealth /btw Side Cabin attached to a Room. Each owns an independent Meta Execution Context so it runs concurrently with the parent Room. */
     SideChatSummary: {
       id: components["schemas"]["Id"];
@@ -19118,6 +19457,8 @@ export interface components {
       forked_from_message_id?: components["schemas"]["Id"];
       /** @description Optional Work Item ID explicitly bound to this Side Chat via work_item_room_links. */
       bound_work_item_id?: components["schemas"]["Id"];
+      /** @description Optional provenance indicating whether this Side Chat was started by an Agent (agent_spawned) or a Human (user_initiated). Omitted by older servers, which clients treat as unknown (fail-open). */
+      subsession_origin?: components["schemas"]["SubsessionOrigin"];
       created_at: components["schemas"]["Timestamp"];
       updated_at: components["schemas"]["Timestamp"];
       archived_at?: components["schemas"]["Timestamp"];
@@ -22767,6 +23108,8 @@ export interface components {
     };
     /** @enum {string} */
     MemoryEntryKind: "daily" | "weekly" | "meeting";
+    /** @enum {string} */
+    MeetingSummaryStatus: "ready" | "pending" | "unavailable";
     MeetingFiles: {
       capture_id: string;
       /** Format: date-time */
@@ -22777,6 +23120,10 @@ export interface components {
       transcript_document_id: string;
       transcript_version_id: string;
       summary_ready: boolean;
+      /** @description Lifecycle state of the personal meeting summary: ready once readable, pending while Memory still expects to write it, or unavailable when no active work will produce it. */
+      summary_status?: components["schemas"]["MeetingSummaryStatus"];
+      /** @description True when summary_status is unavailable and the authenticated Human has an eligible recording and active Another Me that can regenerate the summary. */
+      can_regenerate?: boolean;
       /** @description Reader-facing Markdown path under timeline/meetings in the personal memory tree. */
       summary_path?: string;
       /** @description Generated meeting title from ready quick notes when available. */
@@ -23967,6 +24314,8 @@ export interface components {
     SideChatUpdateRequest: {
       title?: string;
       archived?: boolean;
+      /** @description Send true on its own to archive an active standard Side Chat only if it is still idle. Returns 409 SIDE_CHAT_NOT_IDLE for unread messages, visible work, unresolved failures or an ineligible chat. Do not retry as an unconditional archive on older servers. */
+      archive_if_idle?: boolean;
       /** @description When true, promotes an ephemeral Quick Ask Side Chat into a regular visible Side Chat, clears any reasoning_effort_override so follow-up turns use the Agent's primary effort, and restores it if archived. */
       promote?: boolean;
       /** @description Sets a per-Side-Chat reasoning effort override. Cannot be combined with promote=true or clear_reasoning_effort_override=true. */
@@ -25167,6 +25516,10 @@ export interface components {
     };
     CommitmentPreviewResponse: {
       suggestions: components["schemas"]["CommitmentSuggestion"][];
+    };
+    MeetingSummaryRegenerateResult: {
+      capture_id: string;
+      summary_status: components["schemas"]["MeetingSummaryStatus"];
     };
     /** @description One topical point of a module; it needs non-empty text or at least one item. */
     PersonalProfilePoint: {
@@ -28556,12 +28909,444 @@ export interface components {
       seed: number;
       recommendedPalette: components["schemas"]["WrappedPaletteId"];
     };
+    WrappedDailyActivity: {
+      /** @description Local calendar date (YYYY-MM-DD). */
+      day: string;
+      totalEvents: number;
+      userMessages: number;
+      agentEvents: number;
+    };
+    WrappedFamilyShareBucket: {
+      /** @description Period bucket key (YYYY-MM for year period or YYYY-MM-DD for 30d period). */
+      start: string;
+      totalRuns: number;
+      /** Format: double */
+      local: number;
+      /** Format: double */
+      claude: number;
+      /** Format: double */
+      openai: number;
+      /** Format: double */
+      gemini: number;
+      /** Format: double */
+      other: number;
+    };
+    /**
+     * @description Canonical model family grouping for Story Deck charts.
+     * @enum {string}
+     */
+    WrappedModelFamily: "local" | "claude" | "openai" | "gemini" | "other";
+    WrappedMainModelDay: {
+      day: string;
+      model: string;
+      family: components["schemas"]["WrappedModelFamily"];
+    };
+    WrappedMainModelRank: {
+      model: string;
+      family: components["schemas"]["WrappedModelFamily"];
+      isLocal: boolean;
+      days: number;
+      runs: number;
+      /** Format: int64 */
+      tokens: number;
+    };
+    /**
+     * @description Hardware form factor for connected user devices.
+     * @enum {string}
+     */
+    WrappedDeviceKind: "laptop" | "desktop" | "server" | "mobile";
+    WrappedDevice: {
+      id: string;
+      label: string;
+      kind: components["schemas"]["WrappedDeviceKind"];
+      status: string;
+    };
+    WrappedAgentFlow: {
+      fromName: string;
+      toName: string;
+      count: number;
+    };
+    WrappedHighlightRoomDay: {
+      day: string;
+      count: number;
+    };
+    WrappedPeakWorkdaySegment: {
+      label: string;
+      /** Format: double */
+      hours: number;
+      count: number;
+    };
+    WrappedPeakWorkday: {
+      day: string;
+      /** Format: double */
+      agentHours: number;
+      totalEvents: number;
+      segments: components["schemas"]["WrappedPeakWorkdaySegment"][];
+    };
+    WrappedStoryData: {
+      dailyActivity: components["schemas"]["WrappedDailyActivity"][];
+      familyTimeline: components["schemas"]["WrappedFamilyShareBucket"][];
+      mainModelDays: components["schemas"]["WrappedMainModelDay"][];
+      mainModelRanking: components["schemas"]["WrappedMainModelRank"][];
+      devices: components["schemas"]["WrappedDevice"][];
+      agentFlows: components["schemas"]["WrappedAgentFlow"][];
+      highlightRoomDaily: components["schemas"]["WrappedHighlightRoomDay"][];
+      peakWorkday?: components["schemas"]["WrappedPeakWorkday"];
+      /** Format: int64 */
+      totalTokens: number;
+      /** Format: double */
+      estimatedCostUsd: number;
+    };
     WrappedSummaryResponse: {
       meta: components["schemas"]["WrappedMeta"];
       rhythm: components["schemas"]["WrappedRhythm"];
       crew: components["schemas"]["WrappedCrew"];
       localAutonomy: components["schemas"]["WrappedLocalAutonomy"];
       fingerprint: components["schemas"]["WrappedFingerprint"];
+      story?: components["schemas"]["WrappedStoryData"];
+    };
+    /**
+     * @description Topology node category represented on the Agent Operations Canvas.
+     * @enum {string}
+     */
+    OpsCanvasNodeKind:
+      | "room"
+      | "side_chat"
+      | "agent"
+      | "task"
+      | "automation"
+      | "approval";
+    /**
+     * @description Real observable lifecycle status of a topology node.
+     * @enum {string}
+     */
+    OpsCanvasNodeStatus: "working" | "needs_you" | "waiting" | "done" | "error";
+    OpsCanvasTrigger: {
+      /** @description Redacted trigger source descriptor (for example schedule:daily, event:webhook, handoff). */
+      source: string;
+      targetRoomId?: string;
+      targetAgentId?: string;
+      deliveryTarget?: string;
+    };
+    OpsCanvasNode: {
+      /** @description Canonical node identifier scoped within the tenant snapshot (for example room:<id>, task:<id>). */
+      id: string;
+      kind: components["schemas"]["OpsCanvasNodeKind"];
+      /** @description Redacted display title for the node. */
+      title: string;
+      status: components["schemas"]["OpsCanvasNodeStatus"];
+      /** @description Minimal-disclosure redacted single-line status summary. */
+      summary: string;
+      roomId?: string;
+      taskId?: string;
+      approvalId?: string;
+      agentId?: string;
+      parentRoomId?: string;
+      runId?: string;
+      automationId?: string;
+      blockedBy: string[];
+      triggers: components["schemas"]["OpsCanvasTrigger"][];
+      /** Format: date-time */
+      updatedAt: string;
+    };
+    /**
+     * @description Directed relationship kind connecting two topology nodes.
+     * @enum {string}
+     */
+    OpsCanvasEdgeKind:
+      | "contains"
+      | "side_chat_of"
+      | "assigned_to"
+      | "triggers"
+      | "blocks"
+      | "queued_after"
+      | "approval_for"
+      | "conflict"
+      | "handoff_wire";
+    OpsCanvasEdge: {
+      id: string;
+      fromNodeId: string;
+      toNodeId: string;
+      kind: components["schemas"]["OpsCanvasEdgeKind"];
+      label?: string;
+    };
+    /**
+     * @description Real observable concurrent resource occupancy conflict cause.
+     * @enum {string}
+     */
+    OpsCanvasConflictReasonKind:
+      | "workspace_overlap"
+      | "worktree_overlap"
+      | "branch_overlap"
+      | "resource_lock";
+    /**
+     * @description Severity of a detected concurrent occupancy conflict.
+     * @enum {string}
+     */
+    OpsCanvasConflictSeverity: "warning" | "critical";
+    OpsCanvasConflict: {
+      conflictId: string;
+      nodeA: string;
+      nodeB: string;
+      reasonKind: components["schemas"]["OpsCanvasConflictReasonKind"];
+      /** @description Redacted canonical resource identifier shared by both active nodes. */
+      resourceKey: string;
+      severity: components["schemas"]["OpsCanvasConflictSeverity"];
+    };
+    /**
+     * @description Lifecycle status of an idempotent queue-after dependency rule.
+     * @enum {string}
+     */
+    OpsCanvasQueueRuleStatus: "queued" | "ready" | "dispatched" | "cancelled";
+    OpsCanvasQueueRule: {
+      ruleId: string;
+      operationId: string;
+      waitForNodeId: string;
+      queuedNodeId: string;
+      status: components["schemas"]["OpsCanvasQueueRuleStatus"];
+      note?: string;
+      /** Format: date-time */
+      createdAt: string;
+      /** Format: date-time */
+      updatedAt: string;
+      /** Format: date-time */
+      triggeredAt?: string;
+      /** Format: date-time */
+      cancelledAt?: string;
+    };
+    /**
+     * @description Allowed source entity kinds for a directed live handoff wire.
+     * @enum {string}
+     */
+    OpsCanvasHandoffSourceKind: "room" | "agent" | "task";
+    OpsCanvasHandoffSource: {
+      kind: components["schemas"]["OpsCanvasHandoffSourceKind"];
+      id: string;
+    };
+    /**
+     * @description Allowed downstream target entity kinds for a directed live handoff wire.
+     * @enum {string}
+     */
+    OpsCanvasHandoffTargetKind: "room" | "agent";
+    OpsCanvasHandoffTarget: {
+      kind: components["schemas"]["OpsCanvasHandoffTargetKind"];
+      id: string;
+    };
+    /**
+     * @description Lifecycle event that triggers evaluation of a live handoff wire.
+     * @enum {string}
+     */
+    OpsCanvasHandoffTrigger: "on_complete" | "on_approval";
+    /**
+     * @description Execution lifecycle status of one handoff wire dispatch attempt.
+     * @enum {string}
+     */
+    OpsCanvasHandoffRunStatus:
+      | "queued"
+      | "awaiting_approval"
+      | "dispatched"
+      | "cancelled"
+      | "blocked_max_hops"
+      | "blocked_cycle"
+      | "failed";
+    OpsCanvasHandoffRunReceipt: {
+      operationId: string;
+      status: components["schemas"]["OpsCanvasHandoffRunStatus"];
+      hopCount: number;
+      chainId?: string;
+      reasonCode?: string;
+      message?: string;
+      /** Format: date-time */
+      updatedAt: string;
+      approvalRequestId?: string;
+    };
+    OpsCanvasNullableHandoffRunReceipt:
+      | components["schemas"]["OpsCanvasHandoffRunReceipt"]
+      | null;
+    OpsCanvasHandoffWire: {
+      wireId: string;
+      operationId?: string;
+      source: components["schemas"]["OpsCanvasHandoffSource"];
+      target: components["schemas"]["OpsCanvasHandoffTarget"];
+      trigger: components["schemas"]["OpsCanvasHandoffTrigger"];
+      handoffPromptTemplate: string;
+      requireOwnerApproval: boolean;
+      enabled: boolean;
+      maxHops: number;
+      lastRunReceipt: components["schemas"]["OpsCanvasNullableHandoffRunReceipt"];
+      pendingRuns: components["schemas"]["OpsCanvasHandoffRunReceipt"][];
+      /** Format: date-time */
+      createdAt: string;
+      /** Format: date-time */
+      updatedAt: string;
+    };
+    /**
+     * @description Persisted canvas view mode preference.
+     * @enum {string}
+     */
+    OpsCanvasViewMode: "topology" | "lanes" | "compact" | "focus";
+    OpsCanvasNodeGeometry: {
+      /** Format: double */
+      x: number;
+      /** Format: double */
+      y: number;
+      /** Format: double */
+      width: number;
+      /** Format: double */
+      height: number;
+    };
+    OpsCanvasGroupGeometry: {
+      id: string;
+      label: string;
+      /** Format: double */
+      x: number;
+      /** Format: double */
+      y: number;
+      /** Format: double */
+      width: number;
+      /** Format: double */
+      height: number;
+      color?: string;
+      nodeIds?: string[];
+    };
+    OpsCanvasViewport: {
+      /** Format: double */
+      x: number;
+      /** Format: double */
+      y: number;
+      /** Format: double */
+      zoom: number;
+    };
+    OpsCanvasLayout: {
+      version: number;
+      viewMode: components["schemas"]["OpsCanvasViewMode"];
+      nodes: {
+        [key: string]: components["schemas"]["OpsCanvasNodeGeometry"];
+      };
+      groups: components["schemas"]["OpsCanvasGroupGeometry"][];
+      viewport?: components["schemas"]["OpsCanvasViewport"];
+      /** Format: date-time */
+      updatedAt: string;
+    };
+    OpsCanvasSnapshotResponse: {
+      /** Format: date-time */
+      generatedAt: string;
+      revision: string;
+      nodes: components["schemas"]["OpsCanvasNode"][];
+      edges: components["schemas"]["OpsCanvasEdge"][];
+      conflicts: components["schemas"]["OpsCanvasConflict"][];
+      queueRules: components["schemas"]["OpsCanvasQueueRule"][];
+      handoffWires?: components["schemas"]["OpsCanvasHandoffWire"][];
+      layout: components["schemas"]["OpsCanvasLayout"];
+    };
+    CreateOpsCanvasQueueAfterRequest: {
+      operationId: string;
+      waitForNodeId: string;
+      queuedNodeId: string;
+      note?: string;
+    };
+    OpsCanvasQueueAfterMutationResponse: {
+      rule: components["schemas"]["OpsCanvasQueueRule"];
+      idempotentReplay: boolean;
+    };
+    OpsCanvasQueueAfterCancelResponse: {
+      ruleId: string;
+      status: components["schemas"]["OpsCanvasQueueRuleStatus"];
+      /** Format: date-time */
+      cancelledAt: string;
+      rule: components["schemas"]["OpsCanvasQueueRule"];
+    };
+    OpsCanvasLayoutUpdateRequest: {
+      version?: number;
+      viewMode?: components["schemas"]["OpsCanvasViewMode"];
+      nodes: {
+        [key: string]: components["schemas"]["OpsCanvasNodeGeometry"];
+      };
+      groups?: components["schemas"]["OpsCanvasGroupGeometry"][];
+      viewport?: components["schemas"]["OpsCanvasViewport"];
+    };
+    /** @enum {string} */
+    ObsidianJsonCanvasNodeType: "text" | "group";
+    ObsidianJsonCanvasNode: {
+      id: string;
+      type: components["schemas"]["ObsidianJsonCanvasNodeType"];
+      x: number;
+      y: number;
+      width: number;
+      height: number;
+      color?: string;
+      text?: string;
+      label?: string;
+    };
+    /** @enum {string} */
+    ObsidianJsonCanvasSide: "top" | "right" | "bottom" | "left";
+    /** @enum {string} */
+    ObsidianJsonCanvasEnd: "none" | "arrow";
+    ObsidianJsonCanvasEdge: {
+      id: string;
+      fromNode: string;
+      fromSide?: components["schemas"]["ObsidianJsonCanvasSide"];
+      fromEnd?: components["schemas"]["ObsidianJsonCanvasEnd"];
+      toNode: string;
+      toSide?: components["schemas"]["ObsidianJsonCanvasSide"];
+      toEnd?: components["schemas"]["ObsidianJsonCanvasEnd"];
+      color?: string;
+      label?: string;
+    };
+    /** @description JSON Canvas 1.0 specification document containing only redacted titles, minimal-disclosure status summaries, group frames, and safe edge labels. */
+    ObsidianJsonCanvasDocument: {
+      nodes: components["schemas"]["ObsidianJsonCanvasNode"][];
+      edges: components["schemas"]["ObsidianJsonCanvasEdge"][];
+    };
+    OpsCanvasHandoffWireListResponse: {
+      wires: components["schemas"]["OpsCanvasHandoffWire"][];
+    };
+    CreateOpsCanvasHandoffWireRequest: {
+      operationId?: string;
+      source: components["schemas"]["OpsCanvasHandoffSource"];
+      target: components["schemas"]["OpsCanvasHandoffTarget"];
+      trigger: components["schemas"]["OpsCanvasHandoffTrigger"];
+      handoffPromptTemplate: string;
+      /** @default true */
+      requireOwnerApproval: boolean;
+      /** @default true */
+      enabled: boolean;
+      /** @default 5 */
+      maxHops: number;
+    };
+    OpsCanvasHandoffWireMutationResponse: {
+      wire: components["schemas"]["OpsCanvasHandoffWire"];
+      idempotentReplay: boolean;
+    };
+    DeleteOpsCanvasHandoffWireResponse: {
+      wireId: string;
+      deleted: boolean;
+      cancelledPendingCount: number;
+      untouchedRunningDownstreamCount: number;
+      lastRunReceipt?: components["schemas"]["OpsCanvasNullableHandoffRunReceipt"];
+    };
+    UpdateOpsCanvasHandoffWireRequest: {
+      source?: components["schemas"]["OpsCanvasHandoffSource"];
+      target?: components["schemas"]["OpsCanvasHandoffTarget"];
+      trigger?: components["schemas"]["OpsCanvasHandoffTrigger"];
+      handoffPromptTemplate?: string;
+      requireOwnerApproval?: boolean;
+      enabled?: boolean;
+      maxHops?: number;
+    };
+    OpsCanvasHandoffWireUpdateResponse: {
+      wire: components["schemas"]["OpsCanvasHandoffWire"];
+      cancelledPendingCount: number;
+      untouchedRunningDownstreamCount: number;
+    };
+    OpsCanvasHandoffWireDecisionRequest: {
+      operationId: string;
+      reason?: string;
+    };
+    OpsCanvasHandoffWireDecisionResponse: {
+      wire: components["schemas"]["OpsCanvasHandoffWire"];
+      receipt: components["schemas"]["OpsCanvasHandoffRunReceipt"];
+      idempotentReplay: boolean;
     };
     /** @enum {string} */
     PersonalMomentsEditionSlot: "morning" | "midday" | "evening" | "late";
@@ -32086,6 +32871,55 @@ export interface operations {
       };
       400: components["responses"]["BadRequest"];
       401: components["responses"]["Unauthenticated"];
+    };
+  };
+  getAccountNotificationPreferences: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Effective notification preferences for the signed-in Account. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AccountNotificationPreferences"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      500: components["responses"]["InternalError"];
+    };
+  };
+  putAccountNotificationPreferences: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AccountNotificationPreferencesUpdateRequest"];
+      };
+    };
+    responses: {
+      /** @description Saved notification preferences for the signed-in Account. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AccountNotificationPreferences"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      500: components["responses"]["InternalError"];
     };
   };
   changePassword: {
@@ -41953,6 +42787,51 @@ export interface operations {
       503: components["responses"]["ServiceUnavailable"];
     };
   };
+  rollbackPersonalWikiDocumentVersion: {
+    parameters: {
+      query?: never;
+      header: {
+        /** @description Reusing the same key with the same canonical request returns the original result. Reusing it with different input returns 409 IDEMPOTENCY_KEY_REUSED. */
+        "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+      };
+      path: {
+        tenantId: components["schemas"]["Id"];
+        documentId: components["schemas"]["Id"];
+        documentVersionId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["PersonalWikiDocumentVersionRollbackRequest"];
+      };
+    };
+    responses: {
+      /** @description Target Version is already current or has identical content; no new Version was appended. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["PersonalWikiDocumentVersionRollbackResult"];
+        };
+      };
+      /** @description Lossless rollback appended a new current Document Version and advanced the Personal Wiki revision. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["PersonalWikiDocumentVersionRollbackResult"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
   batchTrashDocuments: {
     parameters: {
       query?: never;
@@ -44846,6 +45725,34 @@ export interface operations {
       };
       401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
+    };
+  };
+  regenerateMeetingSummary: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        captureSessionId: components["parameters"]["CaptureSessionId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Updated summary lifecycle state for this meeting. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["MeetingSummaryRegenerateResult"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
     };
   };
   getPersonalProfile: {
@@ -50201,6 +51108,349 @@ export interface operations {
       400: components["responses"]["BadRequest"];
       401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
+    };
+  };
+  getOpsCanvasSnapshot: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Tenant-scoped Agent Operations Canvas snapshot payload. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["OpsCanvasSnapshotResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  createOpsCanvasQueueAfter: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["CreateOpsCanvasQueueAfterRequest"];
+      };
+    };
+    responses: {
+      /** @description Idempotent replay of an already created queue-after rule. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["OpsCanvasQueueAfterMutationResponse"];
+        };
+      };
+      /** @description Newly created queue-after rule. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["OpsCanvasQueueAfterMutationResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  cancelOpsCanvasQueueAfter: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        ruleId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Cancelled queue-after rule confirmation. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["OpsCanvasQueueAfterCancelResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  putOpsCanvasLayout: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["OpsCanvasLayoutUpdateRequest"];
+      };
+    };
+    responses: {
+      /** @description Persisted normalized Agent Operations Canvas layout. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["OpsCanvasLayout"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      413: components["responses"]["PayloadTooLarge"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  exportOpsCanvasDocument: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Redacted JSON Canvas 1.0 document attachment. */
+      200: {
+        headers: {
+          /** @description Attachment filename lingerx-ops-canvas.canvas. */
+          "Content-Disposition"?: string;
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ObsidianJsonCanvasDocument"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  listOpsCanvasHandoffWires: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Owner-scoped list of live handoff wires. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["OpsCanvasHandoffWireListResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  createOpsCanvasHandoffWire: {
+    parameters: {
+      query?: never;
+      header?: {
+        /** @description Optional client-generated idempotency key equivalent to request body operationId. */
+        "Idempotency-Key"?: string;
+      };
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["CreateOpsCanvasHandoffWireRequest"];
+      };
+    };
+    responses: {
+      /** @description Idempotent replay of an already created handoff wire. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["OpsCanvasHandoffWireMutationResponse"];
+        };
+      };
+      /** @description Newly created live handoff wire. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["OpsCanvasHandoffWireMutationResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  deleteOpsCanvasHandoffWire: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        wireId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Deleted handoff wire confirmation and Cut-to-Cancel counts. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["DeleteOpsCanvasHandoffWireResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  updateOpsCanvasHandoffWire: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        wireId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["UpdateOpsCanvasHandoffWireRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated handoff wire and honest Cut-to-Cancel counts. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["OpsCanvasHandoffWireUpdateResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  approveOpsCanvasHandoffWire: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        wireId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["OpsCanvasHandoffWireDecisionRequest"];
+      };
+    };
+    responses: {
+      /** @description Approved and dispatched handoff run receipt (or idempotent replay). */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["OpsCanvasHandoffWireDecisionResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  rejectOpsCanvasHandoffWire: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        wireId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["OpsCanvasHandoffWireDecisionRequest"];
+      };
+    };
+    responses: {
+      /** @description Rejected and cancelled handoff run receipt (or idempotent replay). */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["OpsCanvasHandoffWireDecisionResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
     };
   };
   getPersonalMomentsEdition: {

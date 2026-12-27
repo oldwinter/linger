@@ -93,6 +93,12 @@ export interface ReleaseOrchestratorHooks {
   // waiting backend service update immediately instead of waiting for drain.
   readonly stopActiveOperations?: () => Promise<void>;
   /**
+   * Optional predicate indicating whether local server mode is active. When
+   * false (remote server), pending/waiting local bundle updates are cleared on
+   * `server.changed` and cannot be staged or applied.
+   */
+  readonly isLocalMode?: () => Promise<boolean> | boolean;
+  /**
    * Suspends automatic unreachable-server recovery (e.g. `LocalServer` watch /
    * load_failed / retry) for the full duration of a release transition or
    * rollback so background recovery cannot revive the previous release during
@@ -337,6 +343,7 @@ export class ReleaseOrchestratorModule implements Module {
     | Promise<{ readonly manualRecoveryBlocked: boolean }>
     | undefined;
   #shuttingDown = false;
+  #serverChangeSeq = 0;
   #shutdownController = new AbortController();
   #prepareShutdownPromise: Promise<void> | undefined;
   #rollbackNotice: RollbackNotice | undefined;
@@ -429,6 +436,33 @@ export class ReleaseOrchestratorModule implements Module {
       }),
       ctx.bus.on("runtime.activity", onRuntimeActivity),
       ctx.bus.on("runtime.model_activity", onRuntimeActivity),
+      ctx.bus.on("server.changed", () => {
+        if (!this.#hooks.isLocalMode) return;
+        const seq = ++this.#serverChangeSeq;
+        void Promise.resolve(this.#hooks.isLocalMode())
+          .then((localMode) => {
+            if (
+              this.#shuttingDown ||
+              seq !== this.#serverChangeSeq ||
+              localMode ||
+              this.isTransitioning()
+            ) {
+              return;
+            }
+            this.#stagedVersion = undefined;
+            this.#deferredStagedVersion = undefined;
+            this.#rollbackNotice = undefined;
+            this.#completedUpdate = undefined;
+            if (this.#state.kind !== "idle") {
+              this.#setState({ kind: "idle" });
+            }
+          })
+          .catch((error) => {
+            ctx.log.warn("release_orchestrator.server_changed_check_failed", {
+              error: error instanceof Error ? error.message : String(error),
+            });
+          });
+      }),
     );
     if (!this.#hooks.deferStartupRecovery) {
       await this.recoverInterruptedPending();
@@ -559,6 +593,8 @@ export class ReleaseOrchestratorModule implements Module {
 
   async onBundleStaged(appVersion: string): Promise<void> {
     if (!this.#ctx || this.#shuttingDown) return;
+    if (this.#hooks.isLocalMode && !(await this.#hooks.isLocalMode())) return;
+    if (!this.#ctx || this.#shuttingDown) return;
     if (this.#applyingPromise || this.#state.kind === "applying") {
       this.#deferredStagedVersion = appVersion;
       return;
@@ -575,7 +611,11 @@ export class ReleaseOrchestratorModule implements Module {
       if (!next) return;
       const current = await store.currentRelease();
       const diff = diffReleaseModules(current, next);
-      if (seq !== this.#stagingSeq || this.#shuttingDown) {
+      if (
+        seq !== this.#stagingSeq ||
+        this.#shuttingDown ||
+        (this.#hooks.isLocalMode && !(await this.#hooks.isLocalMode()))
+      ) {
         return;
       }
       if (this.#applyingPromise || this.#state.kind === "applying") {
@@ -930,6 +970,14 @@ export class ReleaseOrchestratorModule implements Module {
     if (this.#activeRollback) await this.#activeRollback;
     if (this.#stagingPromise) await this.#stagingPromise;
     if (this.#shuttingDown) return false;
+    if (this.#hooks.isLocalMode && !(await this.#hooks.isLocalMode())) {
+      this.#stagedVersion = undefined;
+      this.#deferredStagedVersion = undefined;
+      if (this.#state.kind === "ready" || this.#state.kind === "waiting") {
+        this.#setState({ kind: "idle" });
+      }
+      return false;
+    }
     const version = this.#stagedVersion;
     if (!version) return false;
     onVersionResolved?.(version);

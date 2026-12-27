@@ -384,4 +384,68 @@ describe("direct TeamHub HTTP client", () => {
     expect(rendered).toContain("teamhub: service_upgrading:");
     expect(rendered).toContain("Retry after: 5s");
   });
+
+  it.each([429, 503])(
+    "maps outbound_circuit_open (HTTP %i) with operationId to retryable dispatched=false and Retry-After",
+    async (status) => {
+      const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(
+        Response.json(
+          {
+            error: {
+              code: "outbound_circuit_open",
+              message:
+                "Outbound calls to connector:github:write are temporarily paused by the circuit breaker; retry after 45s",
+              request_id: "req_circuit_open",
+              issues: [
+                {
+                  path: "outbound_guard",
+                  code: "outbound_circuit_open",
+                  message:
+                    "Outbound calls to connector:github:write are temporarily paused; retry after 45s",
+                },
+              ],
+            },
+          },
+          { status, headers: { "Retry-After": "45" } },
+        ),
+      );
+      const client = createTeamHubClient(config, { fetch: fetcher });
+      let caught: unknown;
+      try {
+        await client.api.POST("/api/agent/v1/apps/tools/execute", {
+          body: {
+            connection_id: "conn_gh_1",
+            tool_slug: "GITHUB_CREATE_A_PULL_REQUEST",
+            tool_version: "20260817_01",
+            arguments: {},
+          },
+          headers: operationHeaders("op-gh-pr-1"),
+        });
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(CliError);
+      const cliErr = caught as CliError;
+      expect(cliErr.code).toBe("outbound_circuit_open");
+      expect(cliErr.details).toMatchObject({
+        http_status: status,
+        retryable: true,
+        dispatched: false,
+        retry_after_seconds: 45,
+        operation_id: "op-gh-pr-1",
+        request_id: "req_circuit_open",
+      });
+      expect(errorExitCode(cliErr)).toBe(1);
+      const formatted = formatCommandError(cliErr, {
+        command: "apps execute",
+      });
+      expect(formatted.code).toBe("outbound_circuit_open");
+      expect(formatted.details?.dispatched).toBe(false);
+      expect(formatted.details?.retryable).toBe(true);
+      expect(formatted.details?.retry_after_seconds).toBe(45);
+      const rendered = renderCommandError(formatted);
+      expect(rendered).toContain("teamhub: outbound_circuit_open:");
+      expect(rendered).toContain("Retry after: 45s");
+    },
+  );
 });

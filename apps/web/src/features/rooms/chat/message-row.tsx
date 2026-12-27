@@ -76,7 +76,6 @@ import type {
   TeamHubMessageFileSegment,
   TeamHubMessageReactionId,
   TeamHubMessageSegment,
-  TeamHubVoiceLiveTurnMarker,
 } from "@/features/teamhub/teamhub-types";
 import { resolvePointChatTextBlock } from "@/features/teamhub/point-chat-envelope";
 import { agentDisplayName } from "@/features/teamhub/starter-agent-text";
@@ -150,13 +149,15 @@ import {
 import { applySearchTermHighlight } from "./search-term-highlight";
 import {
   isDecisionCardSettled,
+  supportsApprovalRerequest,
   useEffectiveDecisionCard,
 } from "../cards/card-lifecycle";
 import { usePrefersReducedMotion } from "../use-prefers-reduced-motion";
-import { settledCardNotice } from "../cards/settled-card-notice";
+import { timelineCardNotice } from "../cards/settled-card-notice";
 import { SettledCardNotice } from "./decision-answer-receipt-bubble";
 import { SettledCardReceipt } from "../cards/card-receipt";
-import type { PendingMessageFailure } from "./pending-message-failure";
+import { canRestoreFailedDraft } from "./pending-message-failure";
+import type { PendingRoomMessage } from "./pending-room-message";
 import { ReplyContext } from "./reply-context";
 import {
   canQuoteBlocks,
@@ -188,39 +189,11 @@ import {
   SuspendedMessageReactionBar as MessageReactionBar,
 } from "./message-row-lazy";
 
+export type { PendingRoomMessage } from "./pending-room-message";
+
 const SENDING_NOTICE_DELAY_MS = 1000;
 const EMPTY_ACTOR_KINDS: Readonly<Record<string, "human" | "agent">> = {};
 const EMPTY_DOCUMENT_IDS: ReadonlySet<string> = new Set();
-
-export interface PendingRoomMessage {
-  attachments: Array<{
-    clientId: string;
-    error?: string;
-    file: File;
-    filename: string;
-    progress: number;
-    sizeBytes: number;
-    status: "failed" | "ready" | "staging";
-  }>;
-  body: string;
-  contextMessages: TeamHubMessage[];
-  contextDocumentVersionIds?: readonly string[];
-  documentReferences?: readonly unknown[];
-  skillReferences?: readonly unknown[];
-  clientId: string;
-  // Epoch milliseconds of the first send; retries keep it.
-  createdAt: number;
-  // TeamHub's own words for a refusal, or the sentence an older client stored.
-  error?: string;
-  // The person stopped this send. Coming back does not try it again.
-  heldByPerson?: true;
-  // Why this client could not finish the send; worded when it is shown.
-  failure?: PendingMessageFailure;
-  mentions: TeamHubActorRef[];
-  mentionTokens?: Record<string, string>;
-  status: "failed" | "sending" | "unknown";
-  voiceLiveTurn?: TeamHubVoiceLiveTurnMarker;
-}
 
 interface MessageRowProps {
   actorDisplayNames: Readonly<Record<string, string>>;
@@ -332,7 +305,7 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
   if (card) {
     return (
       <CardSettlementTransition
-        notice={settledCardNotice(card, props.currentActorId)}
+        notice={timelineCardNotice(card, props.currentActorId)}
         props={props}
       />
     );
@@ -353,7 +326,7 @@ function CardSettlementTransition({
   notice,
   props,
 }: {
-  notice: ReturnType<typeof settledCardNotice>;
+  notice: ReturnType<typeof timelineCardNotice>;
   props: MessageRowProps;
 }) {
   const reduceMotion = usePrefersReducedMotion();
@@ -581,13 +554,7 @@ function ConversationMessageRow({
     displayCard?.status === "expired" &&
     Boolean(currentActorId) &&
     currentActorId === displayCard.decision_owner?.id &&
-    [
-      "connector_write",
-      "runtime_permission",
-      "cli_action_confirmation",
-      "room_creation",
-      "agent_change",
-    ].includes(displayCard.kind);
+    supportsApprovalRerequest(displayCard);
   const settled =
     displayCard && isDecisionCardSettled(displayCard) && !canRequestAgain;
   const [initiallySettled] = useState(Boolean(settled));
@@ -618,6 +585,7 @@ function ConversationMessageRow({
   const readAloudEligible = readAloudText.length > 0;
   const [reactionError, setReactionError] = useState(false);
   const [pinError, setPinError] = useState<string | null>(null);
+  const pinInFlightIdsRef = useRef<Set<string>>(new Set());
   const { cheer, cheerOnAdd } = useReactionCheer();
   const toggleReaction =
     onToggleReaction && currentActorId && messageSupportsReactions(message)
@@ -689,14 +657,27 @@ function ConversationMessageRow({
   const reactionsUnderBubble = Boolean(reactionBar && hasReactions);
   const togglePin = onTogglePin
     ? () => {
+        const messageId = message.id;
+        if (pinInFlightIdsRef.current.has(messageId)) return;
+        pinInFlightIdsRef.current.add(messageId);
         setPinError(null);
-        void onTogglePin(message, isPinned).catch(() =>
-          setPinError(
-            isPinned
-              ? translate(chatMessages.couldNotUnpinMessage)
-              : translate(chatMessages.couldNotPinMessage),
-          ),
-        );
+        let request: Promise<void>;
+        try {
+          request = Promise.resolve(onTogglePin(message, isPinned));
+        } catch (error) {
+          request = Promise.reject(error);
+        }
+        void request
+          .catch(() =>
+            setPinError(
+              isPinned
+                ? translate(chatMessages.couldNotUnpinMessage)
+                : translate(chatMessages.couldNotPinMessage),
+            ),
+          )
+          .finally(() => {
+            pinInFlightIdsRef.current.delete(messageId);
+          });
       }
     : undefined;
   const [contextMenu, setContextMenu] = useState<{
@@ -1956,11 +1937,8 @@ export function PendingMessageRow({
     ? message.mentions.filter(Boolean)
     : EMPTY_MESSAGE_MENTIONS;
   const canRestore =
-    message.status === "failed" &&
+    canRestoreFailedDraft(message) &&
     !attachments.length &&
-    !message.contextDocumentVersionIds?.length &&
-    !message.documentReferences?.length &&
-    !message.skillReferences?.length &&
     contextMessages.length <= 1;
   const uncertain = t(composerMessages.deliveryUnconfirmed);
   const actionHint =

@@ -4,6 +4,10 @@ import { hasBearerToken, type JsonLogger } from "@linger/service-kit/node";
 import WebSocket, { WebSocketServer, type RawData } from "ws";
 import type { UpgradeHandler } from "../http-host.js";
 import { sanitizeErrorForLog } from "./sanitize-error.js";
+import {
+  isSafeBridgePhoneId,
+  isValidLoopbackPort,
+} from "./voice-hardening-lingerx.js";
 
 export const VOICE_BRIDGE_PATH = "/v1/voice-bridge";
 /** The Bridge refuses larger messages; one phone audio message is 4.8 KB. */
@@ -59,22 +63,40 @@ export function proxyVoiceBridge(
       reject(socket, 503, "Service Unavailable");
       return;
     }
+    if (!isValidLoopbackPort(target.port)) {
+      options.logger.log("warn", "voice.bridge_invalid_target", {
+        reason: "invalid_port",
+      });
+      reject(socket, 502, "Bad Gateway");
+      return;
+    }
     const secrets = [target.token, options.credential];
     const phoneId = request.headers["x-linger-phone-id"];
-    const upstream = new WebSocket(
-      `ws://127.0.0.1:${target.port}${VOICE_BRIDGE_PATH}`,
-      {
-        headers: {
-          authorization: `Bearer ${target.token}`,
-          ...(typeof phoneId === "string"
-            ? { "x-linger-phone-id": phoneId }
-            : {}),
+    if (phoneId !== undefined && !isSafeBridgePhoneId(phoneId)) {
+      reject(socket, 400, "Bad Request");
+      return;
+    }
+    let upstream: WebSocket;
+    try {
+      upstream = new WebSocket(
+        `ws://127.0.0.1:${target.port}${VOICE_BRIDGE_PATH}`,
+        {
+          headers: {
+            authorization: `Bearer ${target.token}`,
+            ...(phoneId !== undefined ? { "x-linger-phone-id": phoneId } : {}),
+          },
+          handshakeTimeout: connectTimeoutMs,
+          maxPayload: MAX_BRIDGE_MESSAGE_BYTES,
+          perMessageDeflate: false,
         },
-        handshakeTimeout: connectTimeoutMs,
-        maxPayload: MAX_BRIDGE_MESSAGE_BYTES,
-        perMessageDeflate: false,
-      },
-    );
+      );
+    } catch (error) {
+      options.logger.log("warn", "voice.bridge_unreachable", {
+        error: sanitizeErrorForLog(error, secrets),
+      });
+      reject(socket, 502, "Bad Gateway");
+      return;
+    }
 
     let settled = false;
     let upgraded = false;
@@ -131,6 +153,7 @@ export function proxyVoiceBridge(
       response: IncomingMessage,
     ) => {
       const status = response.statusCode ?? 502;
+      response.on("error", noop);
       response.resume();
       abortPending(
         status === 400 ? 400 : 502,
@@ -175,8 +198,12 @@ export function proxyVoiceBridge(
             secrets,
           });
         });
-        if (!upgraded && !settled && socket.destroyed) {
-          abortPending();
+        if (!upgraded && !settled) {
+          settled = true;
+          options.sockets.delete(pendingHandle);
+          detachPendingListeners();
+          upstream.on("error", noop);
+          upstream.terminate();
         }
       } catch (error) {
         options.logger.log("warn", "voice.bridge_upgrade_failed", {
@@ -382,6 +409,9 @@ function sendableCode(code: number) {
 
 function reject(socket: Duplex, status: number, reason: string, extra = "") {
   if (socket.destroyed) return;
+  if (socket.listenerCount("error") === 0) {
+    socket.on("error", () => socket.destroy());
+  }
   socket.end(
     `HTTP/1.1 ${status} ${reason}\r\nConnection: close\r\nContent-Length: 0\r\n${extra}\r\n`,
   );

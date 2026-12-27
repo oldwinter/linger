@@ -7,8 +7,16 @@ final class LocalizationAndDomainTests: XCTestCase {
         XCTAssertEqual(TownL10n.string("rooms_title", language: .en), "Messages")
         XCTAssertEqual(TownL10n.string("rooms_title", language: .zhHans), "\u{6D88}\u{606F}")
 
-        XCTAssertEqual(TownL10n.string("mode_expert", language: .en), "Expert")
-        XCTAssertEqual(TownL10n.string("mode_expert", language: .zhHans), "\u{4E13}\u{5BB6}\u{6A21}\u{5F0F}")
+        XCTAssertEqual(TownL10n.string("mode_title", language: .en), "Interface Layout")
+        XCTAssertEqual(TownL10n.string("mode_title", language: .zhHans), "\u{754C}\u{9762}\u{5E03}\u{5C40}")
+        XCTAssertEqual(TownL10n.string("mode_simple", language: .en), "Everyday Mode")
+        XCTAssertEqual(TownL10n.string("mode_simple", language: .zhHans), "\u{65E5}\u{5E38}\u{6A21}\u{5F0F}")
+        XCTAssertEqual(TownL10n.string("mode_expert", language: .en), "Engineering Mode")
+        XCTAssertEqual(TownL10n.string("mode_expert", language: .zhHans), "\u{5DE5}\u{7A0B}\u{6A21}\u{5F0F}")
+        XCTAssertEqual(TownL10n.string("mode_everyday_short", language: .en), "Everyday")
+        XCTAssertEqual(TownL10n.string("mode_everyday_short", language: .zhHans), "\u{65E5}\u{5E38}")
+        XCTAssertEqual(TownL10n.string("mode_engineering_short", language: .en), "Engineering")
+        XCTAssertEqual(TownL10n.string("mode_engineering_short", language: .zhHans), "\u{5DE5}\u{7A0B}")
 
         // Verify escaped Unicode autonym in en.lproj decodes cleanly.
         XCTAssertEqual(TownL10n.string("lang_zh", language: .en), "\u{4E2D}\u{6587}")

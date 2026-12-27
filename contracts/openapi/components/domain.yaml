@@ -313,6 +313,75 @@ components:
           $ref: "#/components/schemas/LocalRuntimeHealthObservation"
         permissions:
           $ref: "#/components/schemas/LocalRuntimeHealthObservation"
+        sandbox_passport:
+          $ref: "#/components/schemas/LocalSandboxPassport"
+    LocalSandboxPassport:
+      type: object
+      additionalProperties: false
+      required:
+        [
+          backend,
+          enforced,
+          read_only_sweep,
+          network_mode,
+          writable_scope_labels,
+          denied_categories,
+          git_gateway_repos,
+        ]
+      properties:
+        backend:
+          $ref: "#/components/schemas/LocalSandboxPassportBackend"
+        enforced:
+          type: boolean
+          description: Backend availability alone does not establish enforcement.
+        read_only_sweep:
+          type: boolean
+        network_mode:
+          $ref: "#/components/schemas/LocalSandboxPassportNetworkMode"
+        writable_scope_labels:
+          type: array
+          maxItems: 16
+          uniqueItems: true
+          items:
+            $ref: "#/components/schemas/LocalSandboxPassportSymbol"
+        denied_categories:
+          type: array
+          maxItems: 32
+          uniqueItems: true
+          items:
+            $ref: "#/components/schemas/LocalSandboxPassportSymbol"
+        git_gateway_repos:
+          type: array
+          maxItems: 32
+          uniqueItems: true
+          description: Effective host policy allowlist in owner/repo form. Inclusion does not imply an active operation lease.
+          items:
+            type: string
+            minLength: 3
+            maxLength: 128
+            pattern: "^[A-Za-z0-9._-]{1,64}/[A-Za-z0-9._-]{1,64}$"
+        degraded_reason:
+          $ref: "#/components/schemas/LocalSandboxPassportDegradedReason"
+    LocalSandboxPassportBackend:
+      type: string
+      enum: [none, seatbelt, landlock, bubblewrap, windows-dacl-job]
+    LocalSandboxPassportNetworkMode:
+      type: string
+      enum: [outbound_allowed, loopback_only, airgap_blocked]
+    LocalSandboxPassportDegradedReason:
+      type: string
+      enum:
+        [
+          enforcement_unverified,
+          sandbox_unavailable,
+          nested_sandbox,
+          helper_missing,
+          unsupported_kernel,
+          unsupported_os,
+        ]
+    LocalSandboxPassportSymbol:
+      type: string
+      pattern: "^[a-z][a-z0-9_-]{0,47}$"
     LocalRuntimeHealthObservation:
       type: object
       additionalProperties: false

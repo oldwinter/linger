@@ -203,6 +203,46 @@ it.each(["logout", "switch", "sent", "unknown"])(
 );
 
 describe("MessageMailCanvas", () => {
+  it.each([
+    { status: "draft", can_edit: false },
+    { status: "sent", can_edit: true },
+    { status: "declined", can_edit: true },
+  ] as const)(
+    "opens the side panel without offering edits for $status with can_edit=$can_edit",
+    async (state) => {
+      const runtime = createTestTeamHubRuntime();
+      runtime.server.on("GET", "/v0/documents/{documentId}/mail", () => ({
+        ...draft,
+        ...state,
+      }));
+      const onOpen = vi.fn();
+      render(
+        <QueryClientProvider client={new QueryClient()}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MessageMailCanvas
+              documentId="doc-mail-panel"
+              tenantId="tenant-northstar"
+              fallback={null}
+              onOpen={onOpen}
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+
+      const card = within(await screen.findByRole("region", { name: "Email" }));
+      if (!state.can_edit) expect(card.getByText("Read only")).toBeVisible();
+      expect(card.queryByText("Edit draft")).toBeNull();
+      expect(card.queryByRole("button", { name: "Send" })).toBeNull();
+      expect(card.queryByRole("button", { name: "Don't send" })).toBeNull();
+      fireEvent.click(card.getByRole("button", { name: "Open in side panel" }));
+      expect(onOpen).toHaveBeenCalledOnce();
+      expect(card.getByRole("button", { name: draft.subject })).toHaveAttribute(
+        "aria-expanded",
+        "false",
+      );
+    },
+  );
+
   it("uses one subject toggle button with trailing chevron and a sibling open-in-panel control", async () => {
     const runtime = createTestTeamHubRuntime();
     runtime.server.on("GET", "/v0/documents/{documentId}/mail", () => ({
@@ -248,6 +288,7 @@ describe("MessageMailCanvas", () => {
     const openInPanel = within(card).getByRole("button", {
       name: "Open in side panel",
     });
+    expect(openInPanel).toHaveTextContent("Edit draft");
     expect(toggle).not.toContainElement(openInPanel);
     expect(openInPanel.closest("h3")).toBeNull();
 

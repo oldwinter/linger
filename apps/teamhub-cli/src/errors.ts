@@ -17,6 +17,7 @@ export const undeclaredTeamHubCodes = [
   "asset_unavailable",
   "unavailable",
   "service_upgrading",
+  "outbound_circuit_open",
 ] as const;
 
 /**

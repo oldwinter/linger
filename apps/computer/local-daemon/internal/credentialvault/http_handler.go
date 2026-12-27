@@ -4,7 +4,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"strings"
 )
@@ -19,21 +18,20 @@ func (s *Service) HTTPHandler() http.Handler {
 }
 
 func (s *Service) serveHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.Header.Get("Origin") != "" {
-		writeJSONError(w, http.StatusForbidden, "FORBIDDEN_ORIGIN", "Cross-origin access to local credential vault is forbidden")
+	if !checkVaultRequestSecurity(w, r) {
 		return
 	}
 	switch r.URL.Path {
 	case "/credential-vault/status":
 		if r.Method != http.MethodGet {
-			writeMethodNotAllowed(w)
+			writeMethodNotAllowedWithAllow(w, http.MethodGet)
 			return
 		}
 		writeJSON(w, http.StatusOK, s.Status())
 
 	case "/credential-vault/unlock":
 		if r.Method != http.MethodPost {
-			writeMethodNotAllowed(w)
+			writeMethodNotAllowedWithAllow(w, http.MethodPost)
 			return
 		}
 		var req struct {
@@ -78,9 +76,14 @@ func (s *Service) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			if !decodeBody(w, r, &req) {
 				return
 			}
+			defer func() {
+				req.Username = ""
+				req.Password = ""
+				req.TOTPInput = ""
+				req.Notes = ""
+				req.ContactFields = nil
+			}()
 			meta, err := s.SaveEntry(req)
-			req.Password = ""
-			req.TOTPInput = ""
 			if err != nil {
 				writeVaultErr(w, err)
 				return
@@ -88,12 +91,12 @@ func (s *Service) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, meta)
 
 		default:
-			writeMethodNotAllowed(w)
+			writeMethodNotAllowedWithAllow(w, http.MethodGet+", "+http.MethodPost)
 		}
 
 	case "/credential-vault/entries/reveal":
 		if r.Method != http.MethodPost {
-			writeMethodNotAllowed(w)
+			writeMethodNotAllowedWithAllow(w, http.MethodPost)
 			return
 		}
 		var req struct {
@@ -111,7 +114,7 @@ func (s *Service) serveHTTP(w http.ResponseWriter, r *http.Request) {
 
 	case "/credential-vault/entries/delete":
 		if r.Method != http.MethodPost {
-			writeMethodNotAllowed(w)
+			writeMethodNotAllowedWithAllow(w, http.MethodPost)
 			return
 		}
 		var req struct {
@@ -128,7 +131,10 @@ func (s *Service) serveHTTP(w http.ResponseWriter, r *http.Request) {
 
 	case "/credential-vault/clear":
 		if r.Method != http.MethodPost {
-			writeMethodNotAllowed(w)
+			writeMethodNotAllowedWithAllow(w, http.MethodPost)
+			return
+		}
+		if !decodeOptionalEmptyObject(w, r) {
 			return
 		}
 		removed, err := s.ClearAll()
@@ -140,17 +146,19 @@ func (s *Service) serveHTTP(w http.ResponseWriter, r *http.Request) {
 
 	case "/credential-vault/secure-fill":
 		if r.Method != http.MethodPost {
-			writeMethodNotAllowed(w)
+			writeMethodNotAllowedWithAllow(w, http.MethodPost)
 			return
 		}
 		var req SecureFormFillRequest
 		if !decodeBody(w, r, &req) {
 			return
 		}
+		defer func() {
+			for i := range req.Fields {
+				req.Fields[i].Value = ""
+			}
+		}()
 		res, err := s.ExecuteSecureFormFill(req)
-		for i := range req.Fields {
-			req.Fields[i].Value = ""
-		}
 		if err != nil {
 			writeVaultErr(w, err)
 			return
@@ -163,21 +171,19 @@ func (s *Service) serveHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func decodeBody(w http.ResponseWriter, r *http.Request, dst any) bool {
+	if !checkJSONContentType(w, r) {
+		return false
+	}
 	if r.Body == nil {
 		writeJSONError(w, http.StatusBadRequest, "INVALID_REQUEST", "Request body is required")
 		return false
 	}
-	raw, err := io.ReadAll(io.LimitReader(r.Body, maxControlBodyBytes+1))
-	defer ZeroBytes(raw)
-	if err != nil || len(raw) > maxControlBodyBytes {
-		writeJSONError(w, http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "Credential vault request exceeds limit")
+	raw, ok := readBoundedSecretBody(w, r, maxControlBodyBytes)
+	if !ok {
 		return false
 	}
-	if err := json.Unmarshal(raw, dst); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "INVALID_REQUEST", "Invalid JSON payload")
-		return false
-	}
-	return true
+	defer zeroFullSliceCapacity(raw)
+	return decodeStrictJSONObject(w, raw, dst)
 }
 
 func writeVaultErr(w http.ResponseWriter, err error) {
@@ -205,6 +211,8 @@ func writeJSONError(w http.ResponseWriter, status int, code, message string) {
 func writeJSON(w http.ResponseWriter, status int, value any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Pragma", "no-cache")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(value)
 }

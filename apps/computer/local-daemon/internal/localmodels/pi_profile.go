@@ -2053,7 +2053,7 @@ func syncLocalPiProfileInternalWithPresets(stateDir, userHomeDir string, specs [
 			hasPreset bool
 		)
 		if !specCaps.ReadOnly {
-			if frozen, tracked := lookupActivePresetForSpec(activePresets, spec); tracked {
+			if frozen, tracked := lookupPresetForSpec(activePresets, spec); tracked {
 				if frozen != nil {
 					preset = *frozen
 					hasPreset = true

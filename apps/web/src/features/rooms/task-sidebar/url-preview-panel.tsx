@@ -25,6 +25,7 @@ import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 
+import { BrowserEnvSwitcher } from "@/features/open-kitchen/browser-env-lingerx/browser-env-switcher";
 import { shouldOpenUrlExternally } from "../url-preview-policy";
 import {
   teachTaskEntryMessages,
@@ -46,18 +47,34 @@ interface PreviewBounds {
   height: number;
 }
 
+type PreviewLoadErrorKind =
+  | "network"
+  | "dns"
+  | "certificate"
+  | "timeout"
+  | "unknown";
+
+interface PreviewLoadError {
+  code: number;
+  description: string;
+  kind: PreviewLoadErrorKind;
+  url: string;
+}
+
 interface PreviewViewState {
   zoomFactor?: number;
   url: string;
   canGoBack: boolean;
   canGoForward: boolean;
+  loading?: boolean;
+  error?: PreviewLoadError | null;
 }
 
 type PreviewCommand = "back" | "forward" | "reload";
 
 // The desktop app's native previews (see its PreviewViews).
 interface DesktopPreviewView {
-  open(id: string, url: string): Promise<void>;
+  open(id: string, url: string, envId?: string): Promise<void>;
   place(id: string, bounds: PreviewBounds): Promise<void>;
   hide(id: string): Promise<void>;
   command(id: string, command: PreviewCommand): Promise<void>;
@@ -120,11 +137,31 @@ function normalizePreviewUrl(value: string) {
   return url.href;
 }
 
+function previewHost(value: string): string | undefined {
+  try {
+    return new URL(value).host || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+const NET_ERROR_CODE_RE = /^(?:net::)?ERR_[A-Z0-9_]+$/;
+
+function formatPreviewErrorCode(error: PreviewLoadError): string | undefined {
+  const trimmed = error.description.trim();
+  if (NET_ERROR_CODE_RE.test(trimmed)) {
+    return trimmed.replace(/^net::/, "");
+  }
+  return undefined;
+}
+
 export function UrlPreviewPanel({
   hidden = false,
+  onNavigateUrl,
   url,
 }: {
   hidden?: boolean;
+  onNavigateUrl?: (url: string) => void;
   url?: string;
 }) {
   const view = desktopPreview()?.view;
@@ -136,12 +173,18 @@ export function UrlPreviewPanel({
     <NativeUrlPreview
       hidden={hidden}
       key={key}
+      onNavigateUrl={onNavigateUrl}
       onUnavailable={() => setNativeFailed(true)}
       url={url}
       view={view}
     />
   ) : (
-    <FramedUrlPreview hidden={hidden} key={key} url={url} />
+    <FramedUrlPreview
+      hidden={hidden}
+      key={key}
+      onNavigateUrl={onNavigateUrl}
+      url={url}
+    />
   );
 }
 
@@ -152,9 +195,12 @@ function PreviewToolbar({
   canGoForward,
   canReload,
   currentUrl,
+  envId,
   invalidAddress,
+  loading = false,
   onAddressChange,
   onBack,
+  onEnvChange,
   onForward,
   onReload,
   onSubmit,
@@ -166,9 +212,12 @@ function PreviewToolbar({
   canGoForward: boolean;
   canReload: boolean;
   currentUrl: string | undefined;
+  envId?: string;
   invalidAddress: boolean;
+  loading?: boolean;
   onAddressChange: (value: string) => void;
   onBack: () => void;
+  onEnvChange?: (envId: string) => void;
   onForward: () => void;
   onReload: () => void;
   onSubmit: () => void;
@@ -179,7 +228,7 @@ function PreviewToolbar({
   const teachTask = useOptionalTeachTask();
   return (
     <>
-      <div className="flex h-11 shrink-0 items-center gap-0.5 bg-card px-2">
+      <div className="relative flex h-11 shrink-0 items-center gap-0.5 bg-card px-2">
         <button
           aria-label={t(commonMessages.back)}
           className="flex size-8 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-50"
@@ -207,6 +256,9 @@ function PreviewToolbar({
         >
           <Icon icon={RotateClockwiseIcon} size={14} />
         </button>
+        {previewViewId && envId && onEnvChange ? (
+          <BrowserEnvSwitcher envId={envId} onChange={onEnvChange} />
+        ) : null}
         <form
           className="min-w-0 flex-1"
           onSubmit={(event) => {
@@ -265,6 +317,16 @@ function PreviewToolbar({
             <Icon icon={ArrowUpRight01Icon} size={16} />
           </a>
         ) : null}
+        {loading ? (
+          <div
+            aria-label={t(m.loadingPage)}
+            className="pointer-events-none absolute inset-x-0 bottom-0 h-[2px] overflow-hidden bg-muted/60"
+            data-preview-loading="true"
+            role="progressbar"
+          >
+            <div className="file-download-bar-indeterminate h-full rounded-full bg-foreground/55" />
+          </div>
+        ) : null}
       </div>
       {invalidAddress ? (
         <p
@@ -300,6 +362,79 @@ function RefusedPage({ url }: { url: string }) {
   );
 }
 
+function failedPageDescription(
+  kind: PreviewLoadErrorKind,
+  host: string,
+  t: ReturnType<typeof useT>,
+): string {
+  switch (kind) {
+    case "dns":
+      return t(m.loadFailedDns, { host });
+    case "network":
+      return t(m.loadFailedNetwork, { host });
+    case "certificate":
+      return t(m.loadFailedCertificate, { host });
+    case "timeout":
+      return t(m.loadFailedTimeout, { host });
+    default:
+      return t(m.loadFailedUnknown, { host });
+  }
+}
+
+/** Friendly fallback shown when a native preview fails to load (DNS/network/TLS). */
+function FailedPage({
+  error,
+  onRetry,
+}: {
+  error: PreviewLoadError;
+  onRetry: () => void;
+}) {
+  const t = useT();
+  const host = previewHost(error.url);
+  const description = host
+    ? failedPageDescription(error.kind, host, t)
+    : t(m.loadFailedGeneric);
+  const detail = formatPreviewErrorCode(error);
+  return (
+    <div
+      className="flex h-full flex-col items-center justify-center px-6 py-8 text-center"
+      data-preview-error-kind={error.kind}
+      role="alert"
+    >
+      <div className="flex max-w-sm flex-col items-center gap-2 text-sm">
+        <p className="font-medium text-foreground">{t(m.loadFailedTitle)}</p>
+        <p className="text-muted-foreground">{description}</p>
+        {detail ? (
+          <p className="font-mono text-[11px] text-muted-foreground/80">
+            {detail}
+          </p>
+        ) : null}
+        <div className="mt-2 flex flex-wrap items-center justify-center gap-2">
+          <button
+            className="inline-flex items-center gap-1.5 rounded-lg bg-foreground px-3 py-1.5 text-xs font-medium text-background transition-opacity hover:opacity-90"
+            onClick={onRetry}
+            type="button"
+          >
+            <Icon icon={RotateClockwiseIcon} size={13} />
+            {t(commonMessages.retry)}
+          </button>
+          {error.url ? (
+            <a
+              className="inline-flex items-center gap-1 rounded-lg border border-border px-3 py-1.5 text-xs font-medium text-foreground transition-colors hover:bg-accent"
+              href={error.url}
+              rel="noopener noreferrer"
+              target="_blank"
+            >
+              {t(m.openInNewTab)}
+              <Icon icon={ArrowUpRight01Icon} size={14} />
+            </a>
+          ) : null}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 /**
  * The page in a browser view the desktop app lays over the panel. A top-level
  * page is not subject to framing rules, so every site shows, signed in with
@@ -307,11 +442,13 @@ function RefusedPage({ url }: { url: string }) {
  */
 function NativeUrlPreview({
   hidden,
+  onNavigateUrl,
   onUnavailable,
   url,
   view,
 }: {
   hidden: boolean;
+  onNavigateUrl?: (url: string) => void;
   onUnavailable: () => void;
   url?: string;
   view: DesktopPreviewView;
@@ -325,10 +462,16 @@ function NativeUrlPreview({
   );
   const [state, setState] = useState<PreviewViewState | null>(null);
   const [address, setAddress] = useState(initialUrl ?? "");
+  const [envId, setEnvId] = useState("default");
   const [invalidAddress, setInvalidAddress] = useState(false);
   const shownUrl = useRef(initialUrl);
   const unavailable = useEffectEvent(onUnavailable);
+  const notifyNavigateUrl = useEffectEvent((nextUrl: string) => {
+    onNavigateUrl?.(nextUrl);
+  });
   const currentUrl = state?.url || request?.url;
+  const loadError = state?.error ?? null;
+  const loading = Boolean(state?.loading);
 
   useEffect(
     () =>
@@ -341,6 +484,7 @@ function NativeUrlPreview({
           shownUrl.current = next.url;
           setAddress(next.url);
           setInvalidAddress(false);
+          notifyNavigateUrl(next.url);
         }
       }),
     [id, view],
@@ -348,8 +492,23 @@ function NativeUrlPreview({
 
   useEffect(() => {
     if (!request) return;
-    view.open(id, request.url).catch(() => unavailable());
-  }, [id, request, view]);
+    let active = true;
+    const promise =
+      envId && envId !== "default"
+        ? view.open(id, request.url, envId)
+        : view.open(id, request.url);
+    promise
+      .then(() => {
+        if (!active || request.seq === 0) return;
+        setState((previous) =>
+          previous?.error ? { ...previous, error: null } : previous,
+        );
+      })
+      .catch(() => unavailable());
+    return () => {
+      active = false;
+    };
+  }, [envId, id, request, view]);
 
   useEffect(
     () => () => {
@@ -364,6 +523,7 @@ function NativeUrlPreview({
       shownUrl.current = next;
       setAddress(next);
       setInvalidAddress(false);
+      onNavigateUrl?.(next);
       setRequest((previous) => ({ url: next, seq: (previous?.seq ?? 0) + 1 }));
     } catch {
       setInvalidAddress(true);
@@ -371,6 +531,21 @@ function NativeUrlPreview({
   }
 
   function command(name: PreviewCommand) {
+    if (name === "reload") {
+      const failedBefore = state?.error ?? null;
+      void view
+        .command(id, "reload")
+        .then(() => {
+          if (!failedBefore) return;
+          setState((previous) =>
+            previous?.error === failedBefore
+              ? { ...previous, error: null, loading: true }
+              : previous,
+          );
+        })
+        .catch(() => undefined);
+      return;
+    }
     void view.command(id, name).catch(() => undefined);
   }
 
@@ -386,9 +561,21 @@ function NativeUrlPreview({
         canGoForward={state?.canGoForward ?? false}
         canReload={Boolean(request)}
         currentUrl={currentUrl}
+        envId={envId}
         invalidAddress={invalidAddress}
+        loading={loading}
         onAddressChange={setAddress}
         onBack={() => command("back")}
+        onEnvChange={(nextEnvId) => {
+          setEnvId(nextEnvId);
+          const targetUrl = currentUrl ?? request?.url;
+          if (targetUrl) {
+            setRequest((previous) => ({
+              url: targetUrl,
+              seq: (previous?.seq ?? 0) + 1,
+            }));
+          }
+        }}
         onForward={() => command("forward")}
         onReload={() => command("reload")}
         onSubmit={submit}
@@ -400,8 +587,10 @@ function NativeUrlPreview({
           <p className="p-4 text-sm text-muted-foreground">
             {t(m.enterUrlToPreview)}
           </p>
+        ) : loadError ? (
+          <FailedPage error={loadError} onRetry={() => command("reload")} />
         ) : (
-          <NativeViewSurface hidden={hidden} id={id} view={view} />
+          <NativeViewSurface hidden={hidden} id={id} key={envId} view={view} />
         )}
       </div>
     </section>
@@ -569,9 +758,11 @@ function NativeViewSurface({
  */
 function FramedUrlPreview({
   hidden = false,
+  onNavigateUrl,
   url,
 }: {
   hidden?: boolean;
+  onNavigateUrl?: (url: string) => void;
   url?: string;
 }) {
   const t = useT();
@@ -623,6 +814,7 @@ function FramedUrlPreview({
       setIndex(next.length - 1);
       setAddress(url);
       setInvalidAddress(false);
+      onNavigateUrl?.(url);
     } catch {
       setInvalidAddress(true);
     }
@@ -634,6 +826,7 @@ function FramedUrlPreview({
     setIndex(nextIndex);
     setAddress(url);
     setInvalidAddress(false);
+    onNavigateUrl?.(url);
   }
 
   return (

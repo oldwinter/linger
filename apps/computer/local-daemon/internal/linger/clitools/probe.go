@@ -32,20 +32,31 @@ func (m *Manager) Status(ctx context.Context, refresh bool) (Status, error) {
 	case <-ctx.Done():
 		return Status{}, ctx.Err()
 	}
+	// A successful job can finish while the version probes are running.
+	// Never pair pre-install binaries with post-install job IDs. Retries
+	// share the original scan budget, including when several jobs finish.
+	scanCtx, cancel := context.WithTimeout(ctx, 7*time.Second)
+	defer cancel()
 	m.mu.Lock()
-	cached, generation := m.cached, m.generation
-	m.mu.Unlock()
-	if refresh || cached == nil || time.Since(cached.CheckedAt) > 30*time.Second || cached.AirgapEnabled != airgap.Enabled() {
-		result := m.inspect(ctx)
-		cached = &result
+	for refresh || m.cached == nil || time.Since(m.cached.CheckedAt) > 30*time.Second || m.cached.AirgapEnabled != airgap.Enabled() {
+		generation := m.generation
+		m.mu.Unlock()
+		snapshot := m.inspect(scanCtx)
+		m.mu.Lock()
+		// Slow optional probes may time out without invalidating the
+		// installed-tool inventory. Only retry an obsolete snapshot.
+		if ctx.Err() == nil && generation == m.generation && snapshot.AirgapEnabled == airgap.Enabled() {
+			m.cached = &snapshot
+			break
+		}
+		if err := scanCtx.Err(); err != nil {
+			m.mu.Unlock()
+			return Status{}, err
+		}
 	}
-	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.generation == generation && ctx.Err() == nil {
-		m.cached = cached
-	}
-	result := *cached
-	result.Tools = slices.Clone(cached.Tools)
+	result := *m.cached
+	result.Tools = slices.Clone(result.Tools)
 	for i := range result.Tools {
 		e := &result.Tools[i]
 		e.ActiveJobID = m.active[e.ID]
@@ -53,9 +64,7 @@ func (m *Manager) Status(ctx context.Context, refresh bool) (Status, error) {
 	return result, ctx.Err()
 }
 
-func (m *Manager) inspect(parent context.Context) Status {
-	ctx, cancel := context.WithTimeout(parent, 7*time.Second)
-	defer cancel()
+func (m *Manager) inspect(ctx context.Context) Status {
 	path := m.opts.Path()
 	s := Status{CheckedAt: time.Now().UTC(), OS: runtime.GOOS, AirgapEnabled: airgap.Enabled(), Tools: make([]Entry, len(catalog))}
 	pre := &s.Prerequisites

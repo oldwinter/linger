@@ -17,6 +17,8 @@ components:
         local-tts: a Local Computer's TTS model status (id is the Computer ID).
         sidebar-organization: the Human's sidebar room ordering and custom sections changed
         (id is the Tenant ID).
+        ops-canvas: the Tenant's Agent Operations Canvas topology, queue-after rules, or
+        persisted layout changed (id is the Tenant ID).
         The meetings hint refreshes the authenticated Human's meeting list and open reader.
         Only that Human receives it and the id is the Tenant ID.
         Producers add a value here when they start publishing a new resource type.
@@ -39,6 +41,7 @@ components:
           local-speech,
           local-tts,
           sidebar-organization,
+          ops-canvas,
         ]
     ResourceInvalidatedSseEvent:
       type: object

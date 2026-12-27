@@ -1,10 +1,11 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { libraryDocumentsQueryKey } from "@/features/library/library-queries";
 import { teamHubDone } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 
 // Only explicit selections count. A panel can mount on delivery or be restored
 // from storage, and selecting an already mounted file needs no new session.
-export function useRecordPanelDocumentOpen() {
+export function useRecordPanelDocumentOpen(tenantId: string) {
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
   const { mutate } = useMutation({
@@ -14,10 +15,16 @@ export function useRecordPanelDocumentOpen() {
           params: { path: { documentId } },
         }),
       ),
+    // Both views read Recent. A first fetch started before the POST committed
+    // would otherwise be reused by invalidateQueries, even after navigation.
     onSuccess: () =>
-      queryClient.invalidateQueries({
-        queryKey: ["teamhub", "library-documents", "recent"],
-      }),
+      Promise.all(
+        ["recent", "week"].map(async (view) => {
+          const queryKey = libraryDocumentsQueryKey(tenantId, view);
+          await queryClient.cancelQueries({ queryKey });
+          await queryClient.invalidateQueries({ queryKey });
+        }),
+      ),
   });
   return mutate;
 }

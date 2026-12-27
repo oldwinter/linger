@@ -4,6 +4,10 @@ import type { ReactNode } from "react";
 
 import { Icon } from "@/components/ui/icon";
 import {
+  handleRovingKeyDown,
+  resolveRovingTabStopIndex,
+} from "@/components/ui/roving-focus";
+import {
   SettingRow,
   SettingsCard,
   SettingsSection,
@@ -166,10 +170,23 @@ export function CompanionSegmentedTabs<T extends string>({
 }: {
   ariaLabel: string;
   disabled?: boolean;
-  items: readonly { readonly id: T; readonly label: string }[];
+  items: readonly {
+    readonly disabled?: boolean;
+    readonly id: T;
+    readonly label: string;
+  }[];
   onChange: (next: T) => void;
   value: T;
 }) {
+  const isItemDisabled = (item: { readonly disabled?: boolean }) =>
+    disabled || Boolean(item.disabled);
+  const selectedIndex = items.findIndex((item) => item.id === value);
+  const tabStopIndex = resolveRovingTabStopIndex(
+    items,
+    selectedIndex,
+    isItemDisabled,
+  );
+
   return (
     <div
       aria-label={ariaLabel}
@@ -179,20 +196,35 @@ export function CompanionSegmentedTabs<T extends string>({
       )}
       role="tablist"
     >
-      {items.map((item) => {
+      {items.map((item, index) => {
         const selected = value === item.id;
+        const itemDisabled = isItemDisabled(item);
         return (
           <button
             aria-selected={selected}
             className={
               selected
-                ? "rounded-lg bg-background px-3 py-1.5 text-xs font-medium text-foreground shadow-xs"
-                : "rounded-lg px-3 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
+                ? "rounded-lg bg-background px-3 py-1.5 text-xs font-medium text-foreground shadow-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                : "rounded-lg px-3 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             }
-            disabled={disabled}
+            disabled={itemDisabled}
             key={item.id}
-            onClick={() => onChange(item.id)}
+            onClick={() => {
+              if (itemDisabled) return;
+              onChange(item.id);
+            }}
+            onKeyDown={(event) => {
+              handleRovingKeyDown(event, {
+                containerSelector: '[role="tablist"]',
+                currentIndex: index,
+                isDisabled: isItemDisabled,
+                itemSelector: '[role="tab"]',
+                items,
+                onSelect: (nextItem) => onChange(nextItem.id),
+              });
+            }}
             role="tab"
+            tabIndex={index === tabStopIndex ? 0 : -1}
             type="button"
           >
             {item.label}

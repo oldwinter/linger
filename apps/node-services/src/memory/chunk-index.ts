@@ -1,4 +1,5 @@
 import { ChunkSyncCoordinator } from "./chunk-sync-coordinator.js";
+import { sleep } from "@linger/service-kit";
 import { withDirectoryLock } from "./filesystem-lock.js";
 import path from "node:path";
 
@@ -80,6 +81,8 @@ export const DEFAULT_WIKI_EMBEDDING_BACKFILL_MAX_CHUNKS = 64;
 export const DEFAULT_HISTORY_EMBEDDING_BACKFILL_MAX_CHUNKS =
   DEFAULT_WIKI_EMBEDDING_BACKFILL_MAX_CHUNKS;
 const DEFAULT_SOURCE_CONCURRENCY = 4;
+// Leave time for Memory to cancel stalled fact calls and close its pool.
+const AFTER_SYNC_DRAIN_MS = 5_000;
 export const INDEX_PROFILE = "raw-md-v5";
 
 export interface EmbeddingBackfillOptions {
@@ -266,8 +269,16 @@ export class MemoryChunkIndex implements ChunkSearchProvider {
   async close(): Promise<void> {
     await this.#queue.catch(() => undefined);
     await this.#coordinator.idle();
-    while (this.#pendingAfterSync.size > 0) {
-      await Promise.all([...this.#pendingAfterSync]);
+    if (!this.#pendingAfterSync.size) return;
+    const deadline = new AbortController();
+    try {
+      await Promise.race([
+        Promise.all(this.#pendingAfterSync),
+        sleep(AFTER_SYNC_DRAIN_MS, deadline.signal),
+      ]);
+    } finally {
+      deadline.abort();
+      this.#pendingAfterSync.clear();
     }
   }
 
@@ -763,13 +774,19 @@ export class MemoryChunkIndex implements ChunkSearchProvider {
     // Session facts follow indexed Raw without delaying chunk indexing. A
     // source that failed keeps its last indexed version, so it must not hold
     // back the facts of every source that did index.
-    if (this.afterAgentSync)
-      void this.afterAgentSync(agentId).catch((error: unknown) => {
-        memoryLogger().log("error", "memory.session_fact_sync_failed", {
-          agent_id: agentId,
-          error,
-        });
-      });
+    const afterAgentSync = this.afterAgentSync;
+    if (afterAgentSync) {
+      const pending = Promise.resolve()
+        .then(() => afterAgentSync(agentId))
+        .catch((error: unknown) => {
+          memoryLogger().log("error", "memory.session_fact_sync_failed", {
+            agent_id: agentId,
+            error,
+          });
+        })
+        .finally(() => this.#pendingAfterSync.delete(pending));
+      this.#pendingAfterSync.add(pending);
+    }
     if (failures.length) {
       throw new AggregateError(
         failures,

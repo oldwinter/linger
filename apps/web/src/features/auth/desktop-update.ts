@@ -302,6 +302,8 @@ export interface DeferredBackgroundUpgradeState {
 
 export type DesktopUpdateFailurePhase = "check" | "download" | "install";
 
+export type DesktopUpdateFailureCode = "network" | "server" | "unknown";
+
 export type DesktopUpdateState =
   | { readonly kind: "idle" }
   | { readonly kind: "checking" }
@@ -324,6 +326,7 @@ export type DesktopUpdateState =
       readonly kind: "failed";
       readonly error: string;
       readonly phase?: DesktopUpdateFailurePhase;
+      readonly errorCode?: DesktopUpdateFailureCode;
       readonly version?: string;
       readonly errorKind?: DesktopUpdateErrorKind;
       readonly resumedBytes?: number;

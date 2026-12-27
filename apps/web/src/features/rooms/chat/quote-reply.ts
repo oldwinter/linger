@@ -72,7 +72,9 @@ export function sourceBlock(message: TeamHubMessage, start: number) {
             ![...closing].every((char) => char === fence[0])
           )
             continue;
-          kind = node.lang?.toLowerCase() === "mermaid" ? "diagram" : "code";
+          const lang = node.lang?.toLowerCase();
+          kind =
+            lang === "mermaid" || lang === "infographic" ? "diagram" : "code";
         } else continue;
         const start = run.sourceStart + lineStart;
         blocks.set(start, {
