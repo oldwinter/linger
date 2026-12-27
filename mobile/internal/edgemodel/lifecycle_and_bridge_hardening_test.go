@@ -5186,3 +5186,221 @@ func TestNestedRuntimeUncomparableAndNaNBridgeEnginesNeverPanicOrAlias(t *testin
 		})
 	}
 }
+
+func TestBridgeModelBytesFailClosedInCumulativeReservationsAndPreserveBaseline(t *testing.T) {
+	baselineCatalog := edgemodel.DefaultCatalog()
+	wantTinyBaseline := findProfile(t, baselineCatalog, edgemodel.ModelTinyText05B).MemoryBytes
+	wantChatBaseline := findProfile(t, baselineCatalog, edgemodel.ModelEdgeChat15B).MemoryBytes
+
+	newEngine := func(maxMemMB int) *edgemodel.EdgeModel {
+		em := edgemodel.New(config.EdgeAIPreferences{
+			Enabled:           true,
+			Backend:           "auto",
+			MaxMemoryMB:       maxMemMB,
+			MinBatteryPercent: 20,
+			ThermalGuard:      "balanced",
+		})
+		em.SetTelemetryProvider(&dynamicTelemetry{tel: edgemodel.DeviceTelemetry{
+			BatteryPercent:    90,
+			AvailableMemoryMB: 4096,
+			Thermal:           edgemodel.ThermalNominal,
+		}})
+		return em
+	}
+
+	t.Run("NegativeMemoryMBFailsClosedWithoutMutatingBaseline", func(t *testing.T) {
+		em := newEngine(1024)
+		bridge := newLifecycleTestBridge(1024, []edgemodel.BridgeModelInfo{
+			{ID: string(edgemodel.ModelTinyText05B), MemoryMB: -100, Status: edgemodel.ModelStateReady},
+		})
+		em.SetBridgeEngine(bridge)
+		st := em.ProbeBridge(context.Background())
+		if got := findProfile(t, st.Models, edgemodel.ModelTinyText05B).MemoryBytes; got != math.MaxInt64 {
+			t.Fatalf("expected active negative-footprint status to fail closed with MaxInt64, got %d", got)
+		}
+		if err := em.LoadModelContext(context.Background(), edgemodel.ModelTinyText05B); !errors.Is(err, edgemodel.ErrMemoryBudgetExceeded) {
+			t.Fatalf("expected LoadModelContext fail-closed with ErrMemoryBudgetExceeded, got %v", err)
+		}
+		if got := bridge.loadCallCount.Load(); got != 0 {
+			t.Fatalf("bridge.LoadModel must not be called on negative MemoryMB, got %d", got)
+		}
+		if got := em.ReservedMemoryBytes(); got != 0 {
+			t.Fatalf("expected 0 reserved bytes after rejected load, got %d", got)
+		}
+
+		// Close clears bridge memory overrides without mutating catalog baselines.
+		if err := em.Close(); err != nil {
+			t.Fatalf("Close(): %v", err)
+		}
+		stClosed := em.Status()
+		if got := findProfile(t, stClosed.Models, edgemodel.ModelTinyText05B).MemoryBytes; got != wantTinyBaseline {
+			t.Fatalf("catalog baseline mutated after Close: got %d, want %d", got, wantTinyBaseline)
+		}
+		if dec := em.EvaluateBudget(edgemodel.ModelTinyText05B); !dec.Allowed || dec.Degraded {
+			t.Fatalf("expected EvaluateBudget allowed on builtin fallback after Close, got %+v", dec)
+		}
+		if err := em.LoadModelContext(context.Background(), edgemodel.ModelTinyText05B); err != nil {
+			t.Fatalf("expected LoadModelContext builtin fallback to succeed after Close, got %v", err)
+		}
+	})
+
+	t.Run("OversizedBridgeFootprintEnforcedAcrossInFlightResidentAndFailedUnload", func(t *testing.T) {
+		em := newEngine(1024)
+		// Bridge reports 700 MB for 0.5B (catalog baseline is 480 MB) and 500 MB for 1.5B.
+		// Catalog baseline 480 + 500 = 980 MB would fit under 1024 MB, whereas the
+		// bridge-reported 700 + 500 = 1200 MB must fail closed.
+		bridge := newLifecycleTestBridge(1024, []edgemodel.BridgeModelInfo{
+			{ID: string(edgemodel.ModelTinyText05B), MemoryMB: 700, Status: edgemodel.ModelStateReady},
+			{ID: string(edgemodel.ModelEdgeChat15B), MemoryMB: 500, Status: edgemodel.ModelStateReady},
+		})
+
+		loadStarted := make(chan struct{})
+		releaseLoad := make(chan struct{})
+		bridge.loadFn = func(_ context.Context, id edgemodel.ModelID) error {
+			if id == edgemodel.ModelTinyText05B {
+				close(loadStarted)
+				<-releaseLoad
+			}
+			return nil
+		}
+		var failUnload atomic.Bool
+		bridge.unloadFn = func(_ context.Context, _ edgemodel.ModelID) error {
+			if failUnload.Load() {
+				return errors.New("eviction failed")
+			}
+			return nil
+		}
+
+		em.SetBridgeEngine(bridge)
+		st := em.ProbeBridge(context.Background())
+		if got := findProfile(t, st.Models, edgemodel.ModelTinyText05B).MemoryBytes; got != 700*mb {
+			t.Fatalf("expected 700 MB bridge footprint in Status, got %d", got)
+		}
+
+		loadErrCh := make(chan error, 1)
+		go func() {
+			loadErrCh <- em.LoadModelContext(context.Background(), edgemodel.ModelTinyText05B)
+		}()
+		<-loadStarted
+
+		if got := em.ReservedMemoryBytes(); got != 700*mb {
+			t.Fatalf("expected 700 MB in-flight reservation from bridge footprint, got %d", got)
+		}
+		if err := em.LoadModelContext(context.Background(), edgemodel.ModelEdgeChat15B); !errors.Is(err, edgemodel.ErrMemoryBudgetExceeded) {
+			t.Fatalf("expected concurrent 1.5B load blocked while 700 MB 0.5B is in-flight, got %v", err)
+		}
+		if got := bridge.loadCallCount.Load(); got != 1 {
+			t.Fatalf("expected only 0.5B LoadModel invoked, got %d calls", got)
+		}
+
+		close(releaseLoad)
+		if err := <-loadErrCh; err != nil {
+			t.Fatalf("LoadModelContext(0.5B): %v", err)
+		}
+		if got := em.ReservedMemoryBytes(); got != 0 {
+			t.Fatalf("expected 0 reserved bytes after load completion, got %d", got)
+		}
+		if got := em.ResidentMemoryBytes(); got != 700*mb {
+			t.Fatalf("expected 700 MB resident footprint after load completion, got %d", got)
+		}
+		if err := em.LoadModelContext(context.Background(), edgemodel.ModelEdgeChat15B); !errors.Is(err, edgemodel.ErrMemoryBudgetExceeded) {
+			t.Fatalf("expected 1.5B load blocked by 700 MB resident 0.5B footprint, got %v", err)
+		}
+
+		// Failed unload must retain the 700 MB bridge footprint, not the 480 MB catalog baseline.
+		failUnload.Store(true)
+		if err := em.UnloadModelContext(context.Background(), edgemodel.ModelTinyText05B); err == nil {
+			t.Fatal("expected UnloadModelContext(0.5B) to fail")
+		}
+		if got := em.ResidentMemoryBytes(); got != 700*mb {
+			t.Fatalf("expected failed unload to retain 700 MB bridge footprint, got %d", got)
+		}
+
+		// Clean eviction followed by disconnect must preserve untouched catalog baselines.
+		failUnload.Store(false)
+		if err := em.UnloadModelContext(context.Background(), edgemodel.ModelTinyText05B); err != nil {
+			t.Fatalf("recovery UnloadModelContext(0.5B): %v", err)
+		}
+		if got := em.ResidentMemoryBytes(); got != 0 {
+			t.Fatalf("expected 0 resident bytes after recovery unload, got %d", got)
+		}
+
+		em.SetBridgeEngine(nil)
+		stDisconnected := em.Status()
+		if got := findProfile(t, stDisconnected.Models, edgemodel.ModelTinyText05B).MemoryBytes; got != wantTinyBaseline {
+			t.Fatalf("0.5B catalog baseline mutated after disconnect: got %d, want %d", got, wantTinyBaseline)
+		}
+		if got := findProfile(t, stDisconnected.Models, edgemodel.ModelEdgeChat15B).MemoryBytes; got != wantChatBaseline {
+			t.Fatalf("1.5B catalog baseline mutated after disconnect: got %d, want %d", got, wantChatBaseline)
+		}
+		if err := em.LoadModelContext(context.Background(), edgemodel.ModelTinyText05B); err != nil {
+			t.Fatalf("expected builtin fallback LoadModelContext after disconnect, got %v", err)
+		}
+	})
+
+	t.Run("MidLoadNegativeMemoryMBProbeTriggersRollbackAndPreservesBaseline", func(t *testing.T) {
+		em := newEngine(1024)
+		var reportedMB atomic.Int64
+		reportedMB.Store(480)
+
+		bridge := newLifecycleTestBridge(1024, nil)
+		bridge.probeFn = func(_ context.Context) (edgemodel.ProbeResult, error) {
+			return edgemodel.ProbeResult{
+				Reachable: true,
+				Backend:   edgemodel.BackendLlamaCpp,
+				Models:    []string{string(edgemodel.ModelTinyText05B)},
+				ModelDetails: []edgemodel.BridgeModelInfo{
+					{ID: string(edgemodel.ModelTinyText05B), MemoryMB: int(reportedMB.Load()), Status: edgemodel.ModelStateReady},
+				},
+			}, nil
+		}
+
+		loadStarted := make(chan struct{})
+		releaseLoad := make(chan struct{})
+		bridge.loadFn = func(_ context.Context, _ edgemodel.ModelID) error {
+			close(loadStarted)
+			<-releaseLoad
+			return nil
+		}
+
+		em.SetBridgeEngine(bridge)
+		if st := em.ProbeBridge(context.Background()); !st.BridgeReachable {
+			t.Fatal("expected initial bridge probe reachable")
+		}
+
+		loadErrCh := make(chan error, 1)
+		go func() {
+			loadErrCh <- em.LoadModelContext(context.Background(), edgemodel.ModelTinyText05B)
+		}()
+		<-loadStarted
+
+		// Mid-load probe updates bridgeModelBytes to negative (fail-closed MaxInt64).
+		reportedMB.Store(-100)
+		_ = em.ProbeBridge(context.Background())
+
+		close(releaseLoad)
+		if err := <-loadErrCh; !errors.Is(err, edgemodel.ErrMemoryBudgetExceeded) {
+			t.Fatalf("expected mid-load negative MemoryMB to roll back with ErrMemoryBudgetExceeded, got %v", err)
+		}
+
+		bridge.mu.Lock()
+		unloads := bridge.unloadCalls
+		bridge.mu.Unlock()
+		if unloads != 1 {
+			t.Fatalf("expected rollback UnloadModel called once, got %d", unloads)
+		}
+		if em.ReservedMemoryBytes() != 0 || em.ResidentMemoryBytes() != 0 {
+			t.Fatalf("expected 0 reserved/resident bytes after rollback, got rsv=%d res=%d", em.ReservedMemoryBytes(), em.ResidentMemoryBytes())
+		}
+
+		if err := em.Close(); err != nil {
+			t.Fatalf("Close(): %v", err)
+		}
+		if got := findProfile(t, em.Status().Models, edgemodel.ModelTinyText05B).MemoryBytes; got != wantTinyBaseline {
+			t.Fatalf("catalog baseline mutated after mid-load rollback + Close: got %d, want %d", got, wantTinyBaseline)
+		}
+		if err := em.LoadModelContext(context.Background(), edgemodel.ModelTinyText05B); err != nil {
+			t.Fatalf("expected builtin fallback LoadModelContext after Close, got %v", err)
+		}
+	})
+}
