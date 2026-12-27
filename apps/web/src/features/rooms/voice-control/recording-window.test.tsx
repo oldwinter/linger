@@ -418,9 +418,10 @@ describe("Recording window", () => {
 
   it("opens on the full transcript with the question box below", () => {
     renderWindow(voiceValue());
-    // Transcript, Ask, and live Meeting Coach tabs are available during recording.
+    // Transcript, Memo, Ask, and live Meeting Coach tabs are available during recording.
     expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual([
       "Transcript",
+      "Memo",
       "Ask",
       "Coach",
     ]);

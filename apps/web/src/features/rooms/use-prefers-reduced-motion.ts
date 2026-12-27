@@ -1,5 +1,7 @@
 import { useSyncExternalStore } from "react";
 
+import { usePowerSavingMode } from "@/app/power-saving";
+
 const REDUCED_MOTION_QUERY = "(prefers-reduced-motion: reduce)";
 
 function subscribeReducedMotion(onChange: () => void): () => void {
@@ -28,11 +30,13 @@ function getReducedMotionSnapshot(): boolean {
   return window.matchMedia(REDUCED_MOTION_QUERY).matches;
 }
 
-/** Reactive wrapper around `(prefers-reduced-motion: reduce)`. */
+/** Reactive wrapper around `(prefers-reduced-motion: reduce)` and Power Saving mode. */
 export function usePrefersReducedMotion(): boolean {
-  return useSyncExternalStore(
+  const reduced = useSyncExternalStore(
     subscribeReducedMotion,
     getReducedMotionSnapshot,
     () => false,
   );
+  const powerSaving = usePowerSavingMode();
+  return reduced || powerSaving;
 }

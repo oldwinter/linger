@@ -440,6 +440,9 @@ describe("Room query scope", () => {
 
   it.each([
     ["missing", undefined, undefined, [undefined]],
+    ["null", null, undefined, [undefined]],
+    ["blank", "   ", undefined, [undefined]],
+    ["non-string", 123, undefined, [undefined]],
     ["repeated", "cursor-a", "cursor-a", [undefined, "cursor-a"]],
     ["cyclic", "cursor-a", "cursor-b", [undefined, "cursor-a"]],
   ])(
@@ -455,13 +458,89 @@ describe("Room query scope", () => {
         items: [],
         page: { has_more: true, next_cursor: nextCursor },
         snapshot_room_seq: 0,
-      };
+      } as unknown as TeamHubMessagePage;
 
       expect(() =>
         options.getNextPageParam(page, [page], requestedCursor, pageParams),
       ).toThrow(/invalid Room Message cursor/);
     },
   );
+
+  it.each([
+    [
+      "null page metadata with null items",
+      { items: null, page: null, snapshot_room_seq: 2 },
+    ],
+    ["omitted page metadata", { items: [], snapshot_room_seq: 2 }],
+    [
+      "non-object page metadata",
+      { items: [], page: "invalid", snapshot_room_seq: 2 },
+    ],
+    ["null lastPage", null],
+  ])(
+    "terminates Room Message pagination cleanly when %s is returned",
+    (_label, rawPage) => {
+      const runtime = createTestTeamHubRuntime();
+      const options = roomMessagesInfiniteQueryOptions(
+        runtime.client,
+        "tenant-northstar",
+        "room-all",
+      );
+      const page = rawPage as unknown as TeamHubMessagePage;
+
+      expect(
+        options.getNextPageParam(page, [page], undefined, [undefined]),
+      ).toBeUndefined();
+    },
+  );
+
+  it("normalizes null items and null or omitted page metadata for Room Message snapshots", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const responses = [
+      { items: null, page: null, snapshot_room_seq: 2 },
+      { items: [message("message-001")], snapshot_room_seq: 3 },
+    ];
+    let callIndex = 0;
+    runtime.server.on("GET", "/v0/rooms/{roomId}/messages", () => {
+      const response = responses[callIndex] ?? responses.at(-1)!;
+      callIndex += 1;
+      return response;
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const options = roomMessagesInfiniteQueryOptions(
+      runtime.client,
+      "tenant-northstar",
+      "room-all",
+    );
+    const observer = new InfiniteQueryObserver(queryClient, options);
+    const unsubscribe = observer.subscribe(() => undefined);
+    try {
+      await observer.refetch();
+      const first = observer.getCurrentResult();
+      expect(first.isError).toBe(false);
+      expect(first.data?.pages[0]).toEqual({
+        items: [],
+        page: { has_more: false },
+        snapshot_room_seq: 2,
+      });
+      expect(first.hasNextPage).toBe(false);
+
+      await observer.refetch();
+      const second = observer.getCurrentResult();
+      expect(second.isError).toBe(false);
+      expect(second.data?.pages[0]?.items.map((item) => item.id)).toEqual([
+        "message-001",
+      ]);
+      expect(second.data?.pages[0]?.page).toEqual({ has_more: false });
+      expect(second.hasNextPage).toBe(false);
+    } finally {
+      unsubscribe();
+      queryClient.clear();
+    }
+  });
 
   it("stops automatic Room history scans at a bounded page count", () => {
     const runtime = createTestTeamHubRuntime();

@@ -8,7 +8,7 @@ import {
   SparklesIcon,
 } from "@hugeicons/core-free-icons";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { type FormEvent, useId, useMemo, useState } from "react";
+import { type FormEvent, useId, useMemo, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -72,6 +72,7 @@ export function HelperNewGoalDialog({
   const formId = useId();
   const [title, setTitle] = useState("");
   const [criteria, setCriteria] = useState("");
+  const createGoalInFlightRef = useRef(false);
 
   const createGoal = useMutation({
     mutationFn: () =>
@@ -82,6 +83,9 @@ export function HelperNewGoalDialog({
         tenantId,
         title,
       }),
+    onSettled: () => {
+      createGoalInFlightRef.current = false;
+    },
     onSuccess: (created) => {
       onCreated?.(created);
       onClose();
@@ -90,14 +94,21 @@ export function HelperNewGoalDialog({
 
   function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!title.trim() || createGoal.isPending) return;
+    if (
+      !title.trim() ||
+      createGoalInFlightRef.current ||
+      createGoal.isPending
+    ) {
+      return;
+    }
+    createGoalInFlightRef.current = true;
     createGoal.mutate();
   }
 
   return (
     <ModalDialog
       onClose={() => {
-        if (!createGoal.isPending) onClose();
+        if (!createGoalInFlightRef.current && !createGoal.isPending) onClose();
       }}
       size="sm"
       title={t(m.newGoalDialogTitle, { name: helperName })}
@@ -222,6 +233,7 @@ export function HelperCompleteGoalDialog({
       ? selectedTargetOption.helper
       : undefined;
 
+  const completeInFlightRef = useRef(false);
   const completeMutation = useMutation({
     mutationFn: () =>
       completeHelperGoalWithHandoff(client, queryClient, {
@@ -241,6 +253,9 @@ export function HelperCompleteGoalDialog({
         tenantId,
         workItem,
       }),
+    onSettled: () => {
+      completeInFlightRef.current = false;
+    },
     onSuccess: () => {
       showToast({
         message:
@@ -257,10 +272,24 @@ export function HelperCompleteGoalDialog({
 
   const canSubmit = selectedEntries.length === 0 || Boolean(selectedTarget);
 
+  function handleConfirmComplete() {
+    if (
+      !canSubmit ||
+      completeInFlightRef.current ||
+      completeMutation.isPending
+    ) {
+      return;
+    }
+    completeInFlightRef.current = true;
+    completeMutation.mutate();
+  }
+
   return (
     <ModalDialog
       onClose={() => {
-        if (!completeMutation.isPending) onClose();
+        if (!completeInFlightRef.current && !completeMutation.isPending) {
+          onClose();
+        }
       }}
       size="md"
       title={t(m.completeGoalTitle)}
@@ -277,7 +306,7 @@ export function HelperCompleteGoalDialog({
           <Button
             disabled={!canSubmit}
             loading={completeMutation.isPending}
-            onClick={() => completeMutation.mutate()}
+            onClick={handleConfirmComplete}
             tone="primary"
             type="button"
           >

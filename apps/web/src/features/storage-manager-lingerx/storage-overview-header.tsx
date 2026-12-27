@@ -4,6 +4,7 @@ import { Link } from "react-router";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { CalmStatusDot } from "@/features/rooms/calm-status-lingerx/calm-status-dot";
+import { useInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
 import type { TeamHubTenantStorageSummary } from "@/features/teamhub/teamhub-types";
 import { useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
@@ -57,6 +58,9 @@ export function StorageOverviewHeader({
 }: StorageOverviewHeaderProps) {
   const translation = useTranslation();
   const { t } = translation;
+  const interfaceMode = useInterfaceMode();
+  const isEveryday = Boolean(interfaceMode?.simple);
+  const effectiveMode = isEveryday ? "simple" : mode;
 
   const {
     isPhysical,
@@ -80,7 +84,7 @@ export function StorageOverviewHeader({
       case "models":
         return t(m.bucketModels);
       case "database":
-        return mode === "simple"
+        return effectiveMode === "simple"
           ? t(m.bucketDatabaseSimple)
           : t(m.bucketDatabaseExpert);
       case "logs_previews":
@@ -168,40 +172,42 @@ export function StorageOverviewHeader({
             </span>
           ) : null}
 
-          <div
-            aria-label={t(m.modeToggleAria)}
-            className="inline-flex items-center rounded-md border border-border/80 bg-muted/40 p-0.5 text-xs"
-            role="group"
-          >
-            <button
-              aria-pressed={mode === "simple"}
-              className={cn(
-                "rounded px-2 py-0.5 font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                mode === "simple"
-                  ? "bg-app-surface text-foreground shadow-xs"
-                  : "text-muted-foreground hover:text-foreground",
-              )}
-              data-testid="storage-mode-simple"
-              onClick={() => onChangeMode("simple")}
-              type="button"
+          {!isEveryday ? (
+            <div
+              aria-label={t(m.modeToggleAria)}
+              className="inline-flex items-center rounded-md border border-border/80 bg-muted/40 p-0.5 text-xs"
+              role="group"
             >
-              {t(m.modeSimple)}
-            </button>
-            <button
-              aria-pressed={mode === "expert"}
-              className={cn(
-                "rounded px-2 py-0.5 font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                mode === "expert"
-                  ? "bg-app-surface text-foreground shadow-xs"
-                  : "text-muted-foreground hover:text-foreground",
-              )}
-              data-testid="storage-mode-expert"
-              onClick={() => onChangeMode("expert")}
-              type="button"
-            >
-              {t(m.modeExpert)}
-            </button>
-          </div>
+              <button
+                aria-pressed={mode === "simple"}
+                className={cn(
+                  "rounded px-2 py-0.5 font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                  mode === "simple"
+                    ? "bg-app-surface text-foreground shadow-xs"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+                data-testid="storage-mode-simple"
+                onClick={() => onChangeMode("simple")}
+                type="button"
+              >
+                {t(m.modeSimple)}
+              </button>
+              <button
+                aria-pressed={mode === "expert"}
+                className={cn(
+                  "rounded px-2 py-0.5 font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                  mode === "expert"
+                    ? "bg-app-surface text-foreground shadow-xs"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+                data-testid="storage-mode-expert"
+                onClick={() => onChangeMode("expert")}
+                type="button"
+              >
+                {t(m.modeExpert)}
+              </button>
+            </div>
+          ) : null}
 
           <Button
             aria-label={t(m.refresh)}
@@ -441,7 +447,7 @@ export function StorageOverviewHeader({
           className="mt-3 border-t border-border/50 pt-2 text-xs text-muted-foreground tabular-nums"
           data-testid="storage-web-standalone-database"
         >
-          {mode === "simple"
+          {effectiveMode === "simple"
             ? t(m.standaloneDatabaseSimple, {
                 size: formatStorageBytes(standaloneDatabaseBytes),
               })

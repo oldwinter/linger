@@ -309,3 +309,61 @@ describe("shared jsdom clipboard and execCommand descriptor isolation", () => {
     ).toBeUndefined();
   });
 });
+
+describe("shared jsdom window.matchMedia descriptor isolation", () => {
+  it("leaks a vi.fn() onto window.matchMedia via raw Object.defineProperty without restoring", () => {
+    Object.defineProperty(window, "matchMedia", {
+      configurable: true,
+      value: vi.fn((query: string) => ({
+        addEventListener: vi.fn(),
+        addListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+        matches: true,
+        media: query,
+        onchange: null,
+        removeEventListener: vi.fn(),
+        removeListener: vi.fn(),
+      })),
+    });
+    expect(vi.isMockFunction(window.matchMedia)).toBe(true);
+  });
+
+  it("restores the pristine non-mock window.matchMedia before the next test", () => {
+    expect(vi.isMockFunction(window.matchMedia)).toBe(false);
+    const list = window.matchMedia("(width < 40rem)");
+    expect(list.matches).toBe(false);
+    expect(list.media).toBe("(width < 40rem)");
+  });
+
+  it("leaks a raw Object.defineProperty window.matchMedia combined with vi.spyOn", () => {
+    Object.defineProperty(window, "matchMedia", {
+      configurable: true,
+      value: (query: string) => ({
+        addEventListener: () => undefined,
+        addListener: () => undefined,
+        dispatchEvent: () => false,
+        matches: true,
+        media: query,
+        onchange: null,
+        removeEventListener: () => undefined,
+        removeListener: () => undefined,
+      }),
+    });
+    vi.spyOn(window, "matchMedia").mockImplementation((query: string) => ({
+      addEventListener: () => undefined,
+      addListener: () => undefined,
+      dispatchEvent: () => false,
+      matches: true,
+      media: query,
+      onchange: null,
+      removeEventListener: () => undefined,
+      removeListener: () => undefined,
+    }));
+    expect(window.matchMedia("(width < 40rem)").matches).toBe(true);
+  });
+
+  it("restores the pristine window.matchMedia even after raw override plus vi.spyOn", () => {
+    expect(vi.isMockFunction(window.matchMedia)).toBe(false);
+    expect(window.matchMedia("(width < 40rem)").matches).toBe(false);
+  });
+});

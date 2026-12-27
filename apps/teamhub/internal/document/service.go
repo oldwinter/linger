@@ -116,6 +116,7 @@ type Document struct {
 	SearchMatch                                                                *SearchMatch
 	SizeBytes                                                                  int64
 	CanEditNativeContent                                                       bool
+	CanRollbackWikiVersion                                                     bool
 	CreatedAt, UpdatedAt                                                       time.Time
 }
 

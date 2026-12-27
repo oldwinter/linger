@@ -2,6 +2,7 @@ import { Select, SelectItem } from "@/components/ui/select";
 import { StatusPill } from "@/components/ui/status-pill";
 import { SegmentedBar } from "@/features/local-models/viz";
 import { formatLocale } from "@/i18n/language";
+import { settingsDeclutterMessages as dm } from "@/i18n/settings-declutter-lingerx.messages";
 import { useTranslation } from "@/i18n/use-translation";
 
 import type { Translate } from "@/i18n/language";
@@ -103,7 +104,29 @@ export function SavingsCockpitCard({
   const cloudPct = hasTrackedCalls ? Math.round((100 - localPct) * 10) / 10 : 0;
 
   const perTask = Array.isArray(snapshot?.per_task) ? snapshot.per_task : [];
-  const safePricingModels = Array.isArray(pricingModels) ? pricingModels : [];
+  const safePricingModels = Array.isArray(pricingModels)
+    ? pricingModels.filter((model): model is ModelPricingRate =>
+        Boolean(
+          model &&
+          typeof model.modelId === "string" &&
+          model.modelId.trim().length > 0 &&
+          typeof model.displayName === "string" &&
+          model.displayName.trim().length > 0,
+        ),
+      )
+    : [];
+  const requestedReferenceModelId =
+    typeof snapshot?.referenceModelId === "string"
+      ? snapshot.referenceModelId.trim()
+      : "";
+  const matchedReferenceModel = safePricingModels.find(
+    (model) => model.modelId === requestedReferenceModelId,
+  );
+  const selectedReferenceModelId = matchedReferenceModel?.modelId ?? "";
+  const referenceModelFallbackLabel =
+    requestedReferenceModelId ||
+    safePricingModels[0]?.displayName ||
+    t(dm.savingsSelectFallback);
   const activeRows = [...perTask]
     .filter(
       (row) =>
@@ -183,7 +206,8 @@ export function SavingsCockpitCard({
                 aria-label={t(m.savingsReferenceModelAria)}
                 disabled={isUpdatingReferenceModel}
                 onValueChange={onSelectReferenceModel}
-                value={snapshot?.referenceModelId ?? ""}
+                placeholder={referenceModelFallbackLabel}
+                value={selectedReferenceModelId}
                 variant="pill"
               >
                 {safePricingModels.map((model) => (

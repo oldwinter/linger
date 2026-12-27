@@ -321,4 +321,45 @@ describe("jump places", () => {
       filterJumpPlaces(localizedPlaces, "\u65b0 Agent").map((p) => p.title),
     ).toEqual(["\u65b0 Agent"]);
   });
+
+  it("prioritizes channel provider over direct_peer so WeChat/Feishu rooms never render duplicate Another Me rows (S1-06)", async () => {
+    const { t } = await loadTranslation("zh-CN");
+    const anotherMePeer = {
+      display_name: "Another Me",
+      id: "actor-another-me",
+      kind: "agent" as const,
+      tenant_id: "tenant-northstar",
+    };
+    const channelPlaces = buildJumpPlaces({
+      anotherMeRoomId: "room-another-me",
+      meetings: [],
+      rooms: [
+        {
+          ...room("room-another-me", "Another Me", "direct"),
+          direct_peer: anotherMePeer,
+        },
+        {
+          ...room("room-wechat-direct", "WeChat", "direct"),
+          channel: "wechat",
+          direct_peer: anotherMePeer,
+        },
+        {
+          ...room("room-feishu-direct", "Feishu / Lark", "direct"),
+          channel: "feishu",
+          direct_peer: anotherMePeer,
+        },
+      ],
+      t,
+      tenantId: "tenant-1",
+    });
+
+    const roomTitles = channelPlaces
+      .filter((place) => place.id.startsWith("room-"))
+      .map((place) => place.title);
+    expect(roomTitles.filter((title) => title === "Another Me")).toHaveLength(
+      1,
+    );
+    expect(roomTitles).toContain("\u5fae\u4fe1");
+    expect(roomTitles).toContain("\u98de\u4e66");
+  });
 });

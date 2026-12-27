@@ -198,19 +198,25 @@ README demo materials
       - b2511c5411ecae7a0f8262b4f86868805a6c8c7c (desktop floating Watch PiP stack,
         dismiss cooldown, non-focus-stealing display, and macOS workspace flags;
         cross-conversation image gallery, per-account soft-hide table, and
-        row-major masonry layout invariants; docs/rearview-design.md,
-        electron/rearview.ts, server-go/internal/rearview/: closed-vocabulary
-        waypoint classification, honest monotonic downgrade receipts, two-column
-        public/private ledger isolation, and zero-upload trail snapshot design;
-        in-chat infographic interaction spec and PM-009 pitfalls)
+        row-major masonry layout invariants; color-tagged multi-environment
+        isolated browser containers and single-domain manual cookie paste
+        workflow; docs/rearview-design.md, electron/rearview.ts,
+        server-go/internal/rearview/: closed-vocabulary waypoint classification,
+        honest monotonic downgrade receipts, two-column public/private ledger
+        isolation, and zero-upload trail snapshot design; in-chat infographic
+        interaction spec and PM-009 pitfalls)
     Reference scope: shared/lib/herdr/prompt.ts, terminal UX patterns
     (structured interactive prompt detection, double-check pre-send guards,
     per-turn change summaries, and conversation stability invariants), desktop
     floating Watch PiP stack, server-go/internal/gallery +
-    postmortem/020-gallery-masonry-layout.md patterns, Rearview trail ledger,
-    and in-chat infographic interaction specification (zoom/pan, fullscreen
-    preview, theme detection, streaming debounce, and SVG/PNG export).
+    postmortem/020-gallery-masonry-layout.md patterns, browser environment
+    model / manual cookie import UX, Rearview trail ledger, and in-chat
+    infographic interaction specification (zoom/pan, fullscreen preview, theme
+    detection, streaming debounce, and SVG/PNG export).
     Adapted / inspired files in this repository:
+      apps/computer/local-daemon/internal/linger/localtools/browser_environments_lingerx.go
+      apps/desktop/src/main/browser-environments-lingerx.ts
+      apps/web/src/features/open-kitchen/browser-env-lingerx/
       apps/web/src/features/herdr-core/alma-ux-lingerx/prompt-parser.ts
       apps/web/src/features/herdr-core/alma-ux-lingerx/interactive-prompt-card.tsx
       apps/web/src/features/herdr-core/alma-ux-lingerx/turn-changes-summary.tsx

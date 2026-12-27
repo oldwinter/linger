@@ -60,6 +60,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/mailcanvas"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/mcpcontext"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/mcpserver"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/meetingworkspace"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/memoryclient"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/mobilegateway"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/mobilepush"
@@ -94,6 +95,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/wikisync"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/workitem"
 	"github.com/simplexai-labs/linger/secguard-go/airgap"
+	"golang.org/x/sync/singleflight"
 )
 
 const presentationSequenceBatchSize = 100
@@ -137,6 +139,7 @@ type App struct {
 	streamSessionChecker            func(context.Context, []byte) (store.GetActiveSessionRow, error)
 	sessionLoaderOverride           func(context.Context, []byte) (store.GetActiveSessionRow, error)
 	roomTenantsLookup               func(context.Context, []string) (map[string]string, error)
+	roomParticipationLookup         func(context.Context, string, []string) map[string]bool
 	localComputerGetter             func(context.Context, string) (agentruntimestate.LocalComputer, error)
 	liveReplyRoomGetter             func(context.Context, string) (string, error)
 	workerContext                   context.Context
@@ -171,103 +174,107 @@ type App struct {
 	// Soniox alone and the local speech routes answer unavailable.
 	voiceLocalSpeech bool
 	// webSearch runs the Agents' web searches with the saved keys.
-	webSearch      *websearch.Service
-	activity       localActivity
-	runtimeModules localRuntimeModules
-	airgapSyncSeq  atomic.Uint64
+	webSearch                *websearch.Service
+	activity                 localActivity
+	runtimeModules           localRuntimeModules
+	airgapSyncSeq            atomic.Uint64
+	nodeServicesLoopbackOnce sync.Once
+	nodeServicesLoopbackHTTP atomic.Pointer[http.Client]
+	airgapGetFlight          singleflight.Group
 	// urlPreview reads sites' framing rules for the Web link preview panel.
 	urlPreview *urlpreview.Prober
 	// reconcileVoiceWorkers wakes the Node Services voice workers after a key
 	// is saved and reports whether they are ready; nil without a Node Services
 	// link.
-	reconcileVoiceWorkers          func(context.Context) (bool, error)
-	voiceRecordings                *voicemedia.LocalStagingStore
-	accounts                       *account.Lifecycle
-	passwordHashes                 *account.HashLimiter
-	verifyPassword                 func(password, encoded string) (bool, error)
-	loginFailures                  *loginFailures
-	localSessionNonces             *localidentity.NonceCache
-	workItems                      *workitem.Service
-	waitingWatchdog                *workitem.WaitingWatchdog
-	reminders                      *reminder.Service
-	antigravityAccountsCaller      antigravityaccounts.Caller
-	taskExecutions                 *taskexecution.Service
-	interruptReconnectTrigger      *taskexecution.InterruptReconnectTrigger
-	restartResume                  *restartresume.Service
-	readTaskProgress               func(context.Context, string) (taskexecution.CoordinatorProgress, error)
-	permissionReviews              *permissionreview.Service
-	outboundGuard                  *outboundguard.Service
-	proactive                      *proactive.Service
-	crew                           *crew.Service
-	webhooks                       *webhook.Service
-	externalChannels               *externalchannel.Service
-	externalAttribution            agentconnectedapps.ExternalAttributionResolver
-	externalChannelTunnel          *externalchannel.TunnelClient
-	voiceCaptureAnswerer           voicecaptureqa.Answerer
-	voiceQuickNotes                voicequicknotes.Writer
-	agentRuntimeState              *agentruntimestate.Service
-	memoryTidy                     *agentruntimestate.MemoryTidyCoordinator
-	localModelRuntimeReader        localModelRuntimeReader
-	localModelAgents               localModelAgentController
-	staticMetricsDeps              *staticMetricsHandlerDeps
-	recordLocalSpeech              func(context.Context, agentruntimestate.RecordLocalSpeechInput) (bool, error)
-	recordLocalTts                 func(context.Context, agentruntimestate.RecordLocalTtsInput) error
-	resolveRoomSpeech              func(context.Context, string, string, bool) (voice.SpeechResolution, error)
-	presentationSequences          *agentsendmessage.PresentationSequenceService
-	typedCards                     *typedcard.Service
-	needsYouInbox                  *needsyouinbox.Service
-	actionHome                     *actionhome.Service
-	mcpContexts                    mcpContextService
-	mcpServers                     *mcpserver.Service
-	agentMCPServerMutator          agentMCPServerMutationService
-	lookAround                     *lookaround.Service
-	agentAuth                      agentauth.Authorizer
-	agentDirectMessages            agentDirectMessageService
-	agentRoomHandoffs              *agentroomhandoff.Service
-	agentDocumentCreations         agentDocumentCreateService
-	agentDocumentComments          *agentdocument.CommentTool
-	agentDocumentSemanticMutations agentDocumentSemanticService
-	agentSendMessages              agentSendMessageService
-	runCommunication               *runcommunication.Service
-	agentCreationApprovals         agentCreationApprovalService
-	taskDelegation                 *taskdelegation.Service
-	agentConnectedApps             *agentconnectedapps.Service
-	connectorAccountList           func(ctx context.Context, token string) ([]agentconnectedapps.ConnectedApp, error)
-	connectorBindTools             func(ctx context.Context, token string, input agentconnectedapps.BindToolsInput) ([]agentconnectedapps.AppTool, error)
-	connectorCreateDecision        func(ctx context.Context, roomID, agentID, key string, digest []byte, command typedcard.DecisionCommand) (typedcard.CreateResult, error)
-	cliActions                     *CliActionRegistry
-	cliOwnershipVerifier           func(ctx context.Context, tenantID, agentActorID, sponsorActorID, computerID string) error
-	hostOwnerAccountResolver       func(ctx context.Context) (string, error)
-	agentPlacementResolver         func(ctx context.Context, tenantID, agentActorID string) (computerID, ownerActorID string, err error)
-	cliCreateDecision              func(ctx context.Context, roomID, agentID, key string, digest []byte, command typedcard.DecisionCommand) (typedcard.CreateResult, error)
-	cliConfirmationRoom            func(ctx context.Context, auth agentauth.Authorization) (string, error)
-	cliComputerRuntimeSwitcher     func(ctx context.Context, input agentregistry.ComputerRuntimeSwitch) (agentregistry.ComputerRuntimeSwitchResult, error)
-	memory                         *memoryclient.Client
-	documents                      *document.Service
-	collaboration                  *collaboration.Service
-	agentSidebar                   agentSidebarService
-	agentInbox                     agentInboxService
-	agentRoomLifecycle             agentRoomLifecycleService
-	agentMessagePins               agentMessagePinsService
-	agentSideChats                 agentSideChatService
-	agentWikiPersonal              agentWikiPersonalService
-	agentWikiMemory                agentWikiMemoryService
-	agentStudio                    agentStudioService
-	agentLifeAlchemy               agentLifeAlchemyService
-	agentPinnedWidgets             agentPinnedWidgetsService
-	sessions                       *account.Sessions
-	pairedPhones                   *pairedphone.Service
-	notificationPrefs              *notificationprefs.Service
-	benchmarkHandler               *benchmark.Handler
-	localAiLab                     *localailab.Service
-	localHealthOrchestrator        *localhealth.Orchestrator
-	localMedia                     *localmedia.Service
-	localMediaPlacement            func(ctx context.Context, tenantID, agentActorID string) (computerID, ownerID string, err error)
-	mobileGateway                  *mobilegateway.Gateway
-	mobileRelays                   mobileRelayStore
-	mobileRelayEnvironment         string
-	mobileRelayLinksOff            bool
-	mobilePushServiceURL           string
+	reconcileVoiceWorkers           func(context.Context) (bool, error)
+	voiceRecordings                 *voicemedia.LocalStagingStore
+	accounts                        *account.Lifecycle
+	passwordHashes                  *account.HashLimiter
+	verifyPassword                  func(password, encoded string) (bool, error)
+	loginFailures                   *loginFailures
+	localSessionNonces              *localidentity.NonceCache
+	workItems                       *workitem.Service
+	waitingWatchdog                 *workitem.WaitingWatchdog
+	reminders                       *reminder.Service
+	antigravityAccountsCaller       antigravityaccounts.Caller
+	taskExecutions                  *taskexecution.Service
+	interruptReconnectTrigger       *taskexecution.InterruptReconnectTrigger
+	restartResume                   *restartresume.Service
+	readTaskProgress                func(context.Context, string) (taskexecution.CoordinatorProgress, error)
+	permissionReviews               *permissionreview.Service
+	outboundGuard                   *outboundguard.Service
+	proactive                       *proactive.Service
+	crew                            *crew.Service
+	webhooks                        *webhook.Service
+	externalChannels                *externalchannel.Service
+	externalAttribution             agentconnectedapps.ExternalAttributionResolver
+	externalChannelTunnel           *externalchannel.TunnelClient
+	voiceCaptureAnswerer            voicecaptureqa.Answerer
+	voiceQuickNotes                 voicequicknotes.Writer
+	agentRuntimeState               *agentruntimestate.Service
+	memoryTidy                      *agentruntimestate.MemoryTidyCoordinator
+	localModelRuntimeReader         localModelRuntimeReader
+	localModelAgents                localModelAgentController
+	staticMetricsDeps               *staticMetricsHandlerDeps
+	recordLocalSpeech               func(context.Context, agentruntimestate.RecordLocalSpeechInput) (bool, error)
+	recordLocalTts                  func(context.Context, agentruntimestate.RecordLocalTtsInput) error
+	resolveRoomSpeech               func(context.Context, string, string, bool) (voice.SpeechResolution, error)
+	presentationSequences           *agentsendmessage.PresentationSequenceService
+	typedCards                      *typedcard.Service
+	needsYouInbox                   *needsyouinbox.Service
+	actionHome                      *actionhome.Service
+	mcpContexts                     mcpContextService
+	mcpServers                      *mcpserver.Service
+	agentMCPServerMutator           agentMCPServerMutationService
+	lookAround                      *lookaround.Service
+	agentAuth                       agentauth.Authorizer
+	agentDirectMessages             agentDirectMessageService
+	agentRoomHandoffs               *agentroomhandoff.Service
+	agentDocumentCreations          agentDocumentCreateService
+	agentDocumentComments           *agentdocument.CommentTool
+	agentDocumentSemanticMutations  agentDocumentSemanticService
+	agentSendMessages               agentSendMessageService
+	runCommunication                *runcommunication.Service
+	agentCreationApprovals          agentCreationApprovalService
+	taskDelegation                  *taskdelegation.Service
+	agentConnectedApps              *agentconnectedapps.Service
+	connectorAccountList            func(ctx context.Context, token string) ([]agentconnectedapps.ConnectedApp, error)
+	connectorBindTools              func(ctx context.Context, token string, input agentconnectedapps.BindToolsInput) ([]agentconnectedapps.AppTool, error)
+	connectorCreateDecision         func(ctx context.Context, roomID, agentID, key string, digest []byte, command typedcard.DecisionCommand) (typedcard.CreateResult, error)
+	cliActions                      *CliActionRegistry
+	cliOwnershipVerifier            func(ctx context.Context, tenantID, agentActorID, sponsorActorID, computerID string) error
+	hostOwnerAccountResolver        func(ctx context.Context) (string, error)
+	agentPlacementResolver          func(ctx context.Context, tenantID, agentActorID string) (computerID, ownerActorID string, err error)
+	agentLocalPlacementStatusLookup func(ctx context.Context, tenantID, agentActorID string) (agentregistry.AgentLocalPlacementStatus, error)
+	cliCreateDecision               func(ctx context.Context, roomID, agentID, key string, digest []byte, command typedcard.DecisionCommand) (typedcard.CreateResult, error)
+	cliConfirmationRoom             func(ctx context.Context, auth agentauth.Authorization) (string, error)
+	cliComputerRuntimeSwitcher      func(ctx context.Context, input agentregistry.ComputerRuntimeSwitch) (agentregistry.ComputerRuntimeSwitchResult, error)
+	memory                          *memoryclient.Client
+	documents                       *document.Service
+	collaboration                   *collaboration.Service
+	agentSidebar                    agentSidebarService
+	agentInbox                      agentInboxService
+	agentRoomLifecycle              agentRoomLifecycleService
+	agentMessagePins                agentMessagePinsService
+	agentSideChats                  agentSideChatService
+	agentWikiPersonal               agentWikiPersonalService
+	agentWikiMemory                 agentWikiMemoryService
+	agentStudio                     agentStudioService
+	agentLifeAlchemy                agentLifeAlchemyService
+	agentPinnedWidgets              agentPinnedWidgetsService
+	sessions                        *account.Sessions
+	pairedPhones                    *pairedphone.Service
+	notificationPrefs               *notificationprefs.Service
+	benchmarkHandler                *benchmark.Handler
+	localAiLab                      *localailab.Service
+	localHealthOrchestrator         *localhealth.Orchestrator
+	localMedia                      *localmedia.Service
+	localMediaPlacement             func(ctx context.Context, tenantID, agentActorID string) (computerID, ownerID string, err error)
+	mobileGateway                   *mobilegateway.Gateway
+	mobileRelays                    mobileRelayStore
+	mobileRelayEnvironment          string
+	mobileRelayLinksOff             bool
+	mobilePushServiceURL            string
 	// mobileRelaySync makes each read of the node list and its hand-over to
 	// the Gateway one step, so an older read never lands last.
 	mobileRelaySync            sync.Mutex
@@ -299,6 +306,7 @@ type App struct {
 	agentMessages              *agentmessages.Service
 	canvas                     *agentconnectedapps.Canvas
 	mailCanvas                 *mailcanvas.Service
+	meetingWorkspace           *meetingworkspace.Service
 	voice                      *voice.Service
 	agentCredentials           *agentcredential.Service
 	tracking                   *reminder.TrackingService
@@ -793,6 +801,7 @@ func (a *App) registerFeatures(ctx context.Context, cfg config.Config, deps Deps
 		return err
 	}
 	a.registerMobile(cfg.Mobile)
+	a.registerMeetingWorkspace()
 	a.registerVoiceService()
 	if err := a.registerIMChannels(cfg); err != nil {
 		return err
@@ -913,6 +922,7 @@ func (a *App) registerCollaboration(runtimeState *agentruntimestate.Service, mod
 	a.needsYouInbox = needsyouinbox.New(a.pool, a.typedCards)
 	a.collaboration = collaboration.New(a.pool, a.artifacts, a.documents, a.typedCards, a.signingKey, a.logger)
 	a.agents = agentregistry.New(a.pool, a.artifacts, a.collaboration, a.agentManagement, a.logger)
+	a.agentLocalPlacementStatusLookup = a.agents.LocalPlacementStatus
 	a.agents.SetWorkItemService(a.workItems)
 	a.registerAgentPackages()
 	a.registerPinnedWidgets()
@@ -996,7 +1006,7 @@ func (a *App) registerVoiceService() {
 	a.voice = voice.New(voice.Deps{
 		Pool: a.pool, Artifacts: a.artifacts, Documents: a.documents, DocumentComments: a.documentComments, Collaboration: a.collaboration,
 		Canvas: a.canvas, AgentConnectedApps: a.agentConnectedApps, Agents: a.agents, Reminders: a.reminders, WorkItems: a.workItems, TypedCards: a.typedCards,
-		Memory: a.memory, LocalComputers: a.localComputers, Answerer: a.voiceCaptureAnswerer, QuickNotes: a.voiceQuickNotes, VoiceMedia: a.voiceMedia, MaxRunningTasks: a.cfg.MaxRunningTasks, Logger: a.logger,
+		Memory: a.memory, LocalComputers: a.localComputers, Answerer: a.voiceCaptureAnswerer, QuickNotes: a.voiceQuickNotes, MeetingWorkspace: a.meetingWorkspace, VoiceMedia: a.voiceMedia, MaxRunningTasks: a.cfg.MaxRunningTasks, Logger: a.logger,
 	})
 }
 
@@ -1040,6 +1050,7 @@ func (a *App) closeBuilt() {
 	if a.enterprise != nil {
 		a.enterprise.Close()
 	}
+	a.closeNodeServicesLoopbackClient()
 	a.pool.Close()
 }
 
@@ -1440,6 +1451,7 @@ func (a *App) CloseContext(ctx context.Context) error {
 			if a.crew != nil {
 				a.crew.Close()
 			}
+			a.closeNodeServicesLoopbackClient()
 			if a.pool != nil {
 				a.pool.Close()
 			}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/assignment"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/clicredential"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/mcpproxy"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
@@ -710,5 +712,197 @@ func TestHeartbeatHostMemoryPressureSpikeCancelsInFlightProviderPrepare(t *testi
 	d.providerPrepareMu.Unlock()
 	if remaining != 0 {
 		t.Fatalf("remaining in-flight prepares = %d, want 0", remaining)
+	}
+}
+
+func TestResolveProviderPrepareRunCommunicationShapeNegotiation(t *testing.T) {
+	roomKey := string(mustJSON([]string{"meta", "agent-1", "room", "room-1"}))
+	for _, tc := range []struct {
+		runtime     string
+		grant       bool
+		want        bool
+		unsupported bool
+	}{
+		{runtime: "claude", grant: false, want: false},
+		{runtime: "claude", grant: true, want: true},
+		{runtime: "pi", grant: true, want: true},
+		{runtime: "antigravity", grant: true, want: true},
+		{runtime: "codex", grant: true, want: false},
+		{runtime: "alter_ego", grant: true, want: false, unsupported: true},
+		{runtime: "document", grant: true, want: false, unsupported: true},
+	} {
+		t.Run(tc.runtime+"/grant="+fmt.Sprint(tc.grant), func(t *testing.T) {
+			backend := &providerPrepareBackend{}
+			d, _ := providerPrepareFixture(t, backend)
+			resolved := provider.OperationSpec{
+				OperationKind: "run.start", Provider: tc.runtime, ExecutablePath: "/bin/" + tc.runtime,
+				WorkingDirectory: t.TempDir(), CodexVersion: "0.155.1",
+			}
+			switch tc.runtime {
+			case "claude", "pi":
+				resolved.ResumeSessionID = "12345678-1234-4234-8234-123456789012"
+			case "codex":
+				resolved.ResumeSessionID = "thread-1"
+			}
+			d.operationResolver = multiRuntimePrepareResolver{specs: map[string]provider.OperationSpec{tc.runtime: resolved}}
+			d.observeRunCommunicationWelcome(protocol.Command{ContextContentURL: "https://hub.example.test/context"})
+			if tc.grant {
+				d.observeRunCommunicationGrant(roomKey, true)
+			}
+			command := providerPrepareCommand("shape-" + tc.runtime)
+			command.RuntimeType = tc.runtime
+			command.ExecutionContextKey = roomKey
+			command.Payload = mustJSON(map[string]any{
+				"prepare_id": "shape-" + tc.runtime,
+				"runtime":    map[string]any{"type": tc.runtime},
+				"session":    map[string]any{"threadId": "thread-1"},
+			})
+			var request providerPrepareRequest
+			if err := json.Unmarshal(command.Payload, &request); err != nil {
+				t.Fatal(err)
+			}
+			got, outcome, reason := d.resolveProviderPrepareSpec(t.Context(), command, request, true)
+			if tc.unsupported {
+				if outcome == "" {
+					t.Fatalf("unsupported runtime resolved unexpectedly: spec=%+v", got)
+				}
+				return
+			}
+			if outcome != "" {
+				t.Fatalf("resolve outcome=%q reason=%q", outcome, reason)
+			}
+			if got.PrepareRunCommunicationShape != tc.want {
+				t.Fatalf("PrepareRunCommunicationShape=%v, want %v", got.PrepareRunCommunicationShape, tc.want)
+			}
+		})
+	}
+}
+
+func TestRunCommunicationNegotiationSurvivesSameServerAndResetsOnDifferentServer(t *testing.T) {
+	d := &Daemon{}
+	roomKey := string(mustJSON([]string{"meta", "agent-1", "room", "room-1"}))
+	d.observeRunCommunicationWelcome(protocol.Command{ContextContentURL: "https://hub-a.example.test/context"})
+	d.observeRunCommunicationGrant(roomKey, true)
+	d.setConnectionWelcome(7, time.Now())
+	d.observeRunCommunicationWelcome(protocol.Command{ContextContentURL: "https://hub-a.example.test/context"})
+	if !d.runCommunicationPrepareAllowed(roomKey) {
+		t.Fatal("run communication negotiation did not survive a same-server reconnect")
+	}
+	stream := &fakeStream{}
+	d.connectionMu.Lock()
+	d.diagnosticsStream = stream
+	d.connectionMu.Unlock()
+	d.clearDiagnosticsStream(stream)
+	d.observeRunCommunicationWelcome(protocol.Command{ContextContentURL: "https://hub-b.example.test/context"})
+	if d.runCommunicationPrepareAllowed(roomKey) {
+		t.Fatal("run communication negotiation survived a different server")
+	}
+}
+
+func TestRunCommunicationWelcomeFeatureAndNonRoomGates(t *testing.T) {
+	roomKey := string(mustJSON([]string{"meta", "agent-1", "room", "room-1"}))
+	alterEgoKey := string(mustJSON([]string{"alter_ego", "agent-1", "task-1"}))
+	documentKey := string(mustJSON([]string{"document", "agent-1", "doc-1"}))
+	for _, tc := range []struct {
+		name    string
+		runtime string
+		key     string
+		want    bool
+	}{
+		{name: "room_claude", runtime: "claude", key: roomKey, want: true},
+		{name: "alter_ego_context_claude", runtime: "claude", key: alterEgoKey},
+		{name: "alter_ego_context_pi", runtime: "pi", key: alterEgoKey},
+		{name: "alter_ego_context_antigravity", runtime: "antigravity", key: alterEgoKey},
+		{name: "document_context_claude", runtime: "claude", key: documentKey},
+		{name: "document_context_pi", runtime: "pi", key: documentKey},
+		{name: "document_context_antigravity", runtime: "antigravity", key: documentKey},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			backend := &providerPrepareBackend{}
+			d, _ := providerPrepareFixture(t, backend)
+			d.observeRunCommunicationWelcome(protocol.Command{
+				ContextContentURL: "https://hub.example.test/context",
+				ServiceFeatures:   []string{runCommunicationWelcomeFeature},
+			})
+			resolved := provider.OperationSpec{
+				OperationKind: "run.start", Provider: tc.runtime, ExecutablePath: "/bin/" + tc.runtime,
+				WorkingDirectory: t.TempDir(), CodexVersion: "0.155.1",
+			}
+			if tc.runtime == "claude" || tc.runtime == "pi" {
+				resolved.ResumeSessionID = "12345678-1234-4234-8234-123456789012"
+			}
+			d.operationResolver = multiRuntimePrepareResolver{specs: map[string]provider.OperationSpec{tc.runtime: resolved}}
+			command := providerPrepareCommand("welcome-" + tc.name)
+			command.RuntimeType = tc.runtime
+			command.ExecutionContextKey = tc.key
+			command.Payload = mustJSON(map[string]any{
+				"prepare_id": "welcome-" + tc.name,
+				"runtime":    map[string]any{"type": tc.runtime},
+				"session":    map[string]any{"threadId": "thread-1"},
+			})
+			var request providerPrepareRequest
+			if err := json.Unmarshal(command.Payload, &request); err != nil {
+				t.Fatal(err)
+			}
+			got, outcome, reason := d.resolveProviderPrepareSpec(t.Context(), command, request, true)
+			if outcome != "" {
+				t.Fatalf("resolve outcome=%q reason=%q", outcome, reason)
+			}
+			if got.PrepareRunCommunicationShape != tc.want {
+				t.Fatalf("PrepareRunCommunicationShape=%v, want %v", got.PrepareRunCommunicationShape, tc.want)
+			}
+		})
+	}
+}
+
+func TestRunCommunicationGrantExchangeTracksRoomContexts(t *testing.T) {
+	backend := &prepareBackend{}
+	d, stream, template := prepareDaemonFixture(t, backend, true)
+	store := seededCLICredentials(t)
+	grant := true
+	store.SetRunTokenExchanger(func(_ context.Context, profile clicredential.Profile, _ string, req clicredential.RunTokenRequest) (clicredential.IssuedRunToken, error) {
+		issued := clicredential.IssuedRunToken{
+			AccessToken: fakeDaemonRunToken(req.ContextID),
+			RunID:       req.RunID, ContextKind: req.ContextKind, ContextID: req.ContextID,
+			PolicyMode: req.PolicyMode, ExpiresAt: time.Now().Add(time.Minute), Profile: profile,
+		}
+		if grant {
+			issued.CommunicationGrant = "grant-" + req.ContextID
+			issued.CommunicationStandard = true
+		}
+		return issued, nil
+	})
+	d.cliCredentials = store
+	grantedRoomKey := string(mustJSON([]string{"meta", "agent-1", "room", "granted-room"}))
+	grantAbsentRoomKey := string(mustJSON([]string{"meta", "agent-1", "room", "absent-room"}))
+	startRoom := func(operationID, contextKey, roomID string) {
+		start := startFromPrepare(template)
+		start.OperationID = operationID
+		start.CommandID = "start-" + operationID
+		start.ExecutionContextKey = contextKey
+		start.RuntimeInstanceID = "runtime-" + operationID
+		start.Payload = mustJSON(map[string]any{
+			"kind": "run.start", "runtime": map[string]any{"type": "codex"},
+			"session":         map[string]any{"threadId": "thread-1"},
+			"input":           map[string]any{"type": "text", "text": "hello"},
+			"cli_run_context": map[string]any{"run_id": operationID, "scope": map[string]string{"kind": "room", "id": roomID}},
+		})
+		if err := d.handleOperationStart(t.Context(), stream, start); err != nil {
+			t.Fatal(err)
+		}
+		d.WaitForOperations()
+	}
+
+	startRoom("grant-room", grantedRoomKey, "granted-room")
+	if !d.runCommunicationPrepareAllowed(grantedRoomKey) {
+		t.Fatal("grant-bearing handleOperationStart did not enable Room shaping")
+	}
+	grant = false
+	startRoom("absent-room", grantAbsentRoomKey, "absent-room")
+	if d.runCommunicationPrepareAllowed(grantAbsentRoomKey) {
+		t.Fatal("grant-absent Room context was shaped")
+	}
+	if !d.runCommunicationPrepareAllowed(grantedRoomKey) {
+		t.Fatal("grant-bearing Room context lost shaping after another Room lacked a grant")
 	}
 }

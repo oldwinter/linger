@@ -3019,4 +3019,91 @@ describe("VoiceCompanionPage", () => {
       queryClient.clear();
     }
   });
+
+  it("never mounts BriefingActionHomeBar above workspace tabs or on non-briefing tabs", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/action-home", () => ({
+      counts: {
+        connector_alert: 0,
+        due_followup: 0,
+        look_around: 0,
+        muted: 0,
+        needs_you: 1,
+        total: 1,
+      },
+      generated_at: "2026-12-20T09:00:00Z",
+      items: [
+        {
+          can_mute: false,
+          category: "decision_email",
+          created_at: "2026-12-20T09:00:00Z",
+          fact: "Approve Q4 release summary",
+          id: "decision:dec-briefing-1",
+          priority: "urgent",
+          source: "needs_you",
+          verb_kind: "review",
+        },
+      ],
+      muted_rules: [],
+    }));
+
+    const okFetch = vi.fn<typeof fetch>(async (input) => {
+      const url = new URL(requestUrlText(input));
+      if (url.pathname.endsWith("/voices")) {
+        return Response.json({
+          profiles: [],
+          assignments: { another_me: null, podcast_host: null, co_host: null },
+        });
+      }
+      if (url.pathname.endsWith("/briefings/latest")) {
+        return Response.json({ briefing: null });
+      }
+      return Response.json({
+        privacy: {
+          localOnly: true,
+          cloudUploadBlocked: true,
+          asrEndpointHost: "127.0.0.1",
+          llmEndpointHost: null,
+        },
+        quietMode: false,
+        cards: [],
+        pinnedCardIds: [],
+        windowChunkCount: 0,
+      });
+    });
+
+    const client = createVoiceCompanionClient({
+      baseOrigin: "http://127.0.0.1:4100",
+      fetchImpl: okFetch,
+    });
+
+    render(
+      <QueryClientProvider client={createQueryClient()}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter initialEntries={["/t/tenant-northstar/briefing"]}>
+            <Routes>
+              <Route
+                element={<VoiceCompanionPage client={client} />}
+                path="/t/:tenantId/briefing"
+              />
+            </Routes>
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const tablist = await screen.findByRole("tablist");
+    const actionSection = await screen.findByTestId("action-home-section");
+    // Workspace tabs must precede the compact Action Home strip in DOM order.
+    expect(
+      tablist.compareDocumentPosition(actionSection) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+
+    // Switching to Bot FM or Voice Studio unmounts Action Home completely.
+    fireEvent.click(screen.getByRole("tab", { name: "Bot FM" }));
+    expect(screen.queryByTestId("action-home-section")).toBeNull();
+    fireEvent.click(screen.getByRole("tab", { name: "Voice Studio" }));
+    expect(screen.queryByTestId("action-home-section")).toBeNull();
+  });
 });

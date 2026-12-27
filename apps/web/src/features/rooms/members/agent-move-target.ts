@@ -99,6 +99,31 @@ export function findReadyRuntime(
   return runtime?.status === "ready" ? runtime : undefined;
 }
 
+/**
+ * Resolves the single authoritative default model for a ready Runtime.
+ * Strict precedence:
+ *   1. `is_default === true`
+ *   2. `id === "${runtimeType}-default"`
+ *   3. `id === "default"`
+ *   4. `null` (never falls back to `models[0]` or an empty string).
+ */
+export function resolveDefaultRuntimeModel<
+  T extends { readonly id: string; readonly is_default?: boolean },
+>(
+  models: readonly T[] | undefined,
+  runtimeType: TeamHubLocalRuntimeType | "",
+): T | null {
+  if (!models || models.length === 0 || !runtimeType) return null;
+  const explicit = models.find((item) => item.is_default === true);
+  if (explicit) return explicit;
+  const runtimeSentinel = `${runtimeType}-default`;
+  const byRuntimeSentinel = models.find((item) => item.id === runtimeSentinel);
+  if (byRuntimeSentinel) return byRuntimeSentinel;
+  const byGenericDefault = models.find((item) => item.id === "default");
+  if (byGenericDefault) return byGenericDefault;
+  return null;
+}
+
 /** Keeps the preferred effort when the model allows it, else the model's
  * default, else the first allowed effort. */
 export function resolveReasoningEffort(

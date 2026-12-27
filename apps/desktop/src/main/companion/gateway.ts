@@ -5,7 +5,6 @@ import http, {
   type ServerResponse,
 } from "node:http";
 import https from "node:https";
-import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import type { Duplex } from "node:stream";
@@ -31,8 +30,10 @@ import {
   discoverAddresses,
   isAllowedHostHeader,
   isLoopbackHost,
+  listenWithDualStackFallback,
   validateManualVirtualNetHost,
   type DiscoveredAddresses,
+  type ListenerAddressFamily,
 } from "./network.js";
 import { extractSessionFromSetCookie, type PairingManager } from "./pairing.js";
 import type { TlsMaterial } from "./tls.js";
@@ -751,6 +752,7 @@ export class CompanionGateway {
   #nextConnectionId = 1;
   #server: http.Server | https.Server | undefined;
   #listenPort: number | undefined;
+  #listenFamily: ListenerAddressFamily | undefined;
   #startedAt = 0;
   #livekitUpstreamUrl: string | undefined;
   #cachedAddresses:
@@ -776,6 +778,10 @@ export class CompanionGateway {
 
   port(): number | undefined {
     return this.#listenPort;
+  }
+
+  listenFamily(): ListenerAddressFamily | undefined {
+    return this.#listenFamily;
   }
 
   tlsEnabled(): boolean {
@@ -904,35 +910,37 @@ export class CompanionGateway {
       this.#handleUpgrade(req, socket, head);
     });
 
-    const bindHost = this.#options.bindHost ?? "0.0.0.0";
-    const boundPort = await new Promise<number>((resolve, reject) => {
-      server.once("error", reject);
-      server.listen(this.#options.port, bindHost, () => {
-        server.off("error", reject);
-        const addr = server.address() as AddressInfo | null;
-        if (!addr) {
-          reject(new Error("Gateway bound without address"));
-          return;
-        }
-        resolve(addr.port);
-      });
+    const bound = await listenWithDualStackFallback(server, {
+      port: this.#options.port,
+      ...(this.#options.bindHost !== undefined
+        ? { bindHost: this.#options.bindHost }
+        : {}),
+      onIpv6Fallback: (error) => {
+        this.#options.log?.warn("companion.ipv6_listen_fallback", {
+          port: this.#options.port,
+          error: error.message,
+        });
+      },
     });
 
     this.#server = server;
-    this.#listenPort = boundPort;
+    this.#listenPort = bound.port;
+    this.#listenFamily = bound.family;
     this.#startedAt = Date.now();
     this.#options.log?.info("companion.gateway_started", {
-      bind_host: bindHost,
-      port: boundPort,
+      bind_host: bound.bindHost,
+      listen_family: bound.family,
+      port: bound.port,
       tls: this.#options.tls,
     });
-    return boundPort;
+    return bound.port;
   }
 
   async stop(): Promise<void> {
     const server = this.#server;
     this.#server = undefined;
     this.#listenPort = undefined;
+    this.#listenFamily = undefined;
     this.#pairRateBuckets.clear();
     this.#livekitCredentials.clear();
 

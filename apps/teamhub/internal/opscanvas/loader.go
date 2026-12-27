@@ -723,6 +723,11 @@ func (r *postgresReader) loadAutomations(
 SELECT rem.id,
        rem.name,
        rem.room_id,
+       coalesce(
+           event_owner.account_id,
+           CASE WHEN creator.kind = 'human' THEN creator.account_id ELSE creator_sponsor.account_id END,
+           ''
+       )::text AS owner_account_id,
        rem.enabled,
        coalesce(rem.cadence_kind, '')::text AS cadence_kind,
        coalesce(rem.wait_event_source, '')::text AS wait_event_source,
@@ -736,6 +741,21 @@ SELECT rem.id,
        coalesce(latest.error_message, '')::text AS latest_error,
        greatest(rem.updated_at, coalesce(latest.updated_at, rem.updated_at)) AS effective_updated_at
 FROM room_reminders rem
+LEFT JOIN actors event_owner
+  ON event_owner.tenant_id = rem.tenant_id
+ AND event_owner.id = rem.event_owner_actor_id
+ AND event_owner.kind = 'human'
+LEFT JOIN actors creator
+  ON creator.tenant_id = rem.tenant_id
+ AND creator.id = rem.created_by_actor_id
+LEFT JOIN agent_registrations creator_reg
+  ON creator_reg.tenant_id = rem.tenant_id
+ AND creator_reg.actor_id = rem.created_by_actor_id
+ AND creator_reg.status = 'active'
+LEFT JOIN actors creator_sponsor
+  ON creator_sponsor.tenant_id = rem.tenant_id
+ AND creator_sponsor.id = creator_reg.created_by_actor_id
+ AND creator_sponsor.kind = 'human'
 LEFT JOIN LATERAL (
     SELECT rr.status, rr.summary, rr.error_message, rr.updated_at
     FROM routine_runs rr
@@ -762,6 +782,7 @@ LIMIT $3`
 			&rec.ID,
 			&rec.Name,
 			&rec.RoomID,
+			&rec.OwnerAccountID,
 			&rec.Enabled,
 			&rec.CadenceKind,
 			&rec.WaitEventSource,

@@ -2414,6 +2414,28 @@ Options:
 {"command":["docs","update"],"description":"Edit the title, text or selected blocks of a Native Document.","read_only":false,"input_schema":{"oneOf":[{"type":"object","additionalProperties":false,"required":["document_id","command","content"],"properties":{"document_id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"},"command":{"const":"append"},"content":{"type":"string","minLength":1,"maxLength":262144,"pattern":"\\\\S"}}},{"type":"object","additionalProperties":false,"required":["document_id","command","pattern","content"],"properties":{"document_id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"},"command":{"const":"str_replace"},"content":{"type":"string","minLength":0,"maxLength":262144,"pattern":"^[^\\\\r\\\\n]*$"},"pattern":{"type":"string","minLength":1,"maxLength":262144,"pattern":"^[^\\\\r\\\\n]+$"},"block_id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$","not":{"const":"0"}}}},{"type":"object","additionalProperties":false,"required":["document_id","command","content","block_id"],"properties":{"document_id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"},"command":{"const":"block_insert_before"},"content":{"type":"string","minLength":1,"maxLength":262144,"pattern":"\\\\S"},"block_id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$","not":{"const":"0"}}}},{"type":"object","additionalProperties":false,"required":["document_id","command","content","block_id"],"properties":{"document_id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"},"command":{"const":"block_insert_after"},"content":{"type":"string","minLength":1,"maxLength":262144,"pattern":"\\\\S"},"block_id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$","not":{"const":"0"}}}},{"type":"object","additionalProperties":false,"required":["document_id","command","block_id","content"],"properties":{"document_id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"},"command":{"const":"block_replace"},"block_id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$","not":{"const":"0"}},"content":{"type":"string","minLength":1,"maxLength":262144,"pattern":"\\\\S"}}},{"type":"object","additionalProperties":false,"required":["document_id","command","block_id"],"properties":{"document_id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"},"command":{"const":"block_delete"},"block_id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$","not":{"const":"0"}}}},{"type":"object","additionalProperties":false,"required":["document_id","command","start_block_id","end_block_id","content"],"properties":{"document_id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"},"command":{"const":"block_replace"},"start_block_id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$","not":{"const":"0"}},"end_block_id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$","not":{"const":"0"}},"content":{"type":"string","minLength":1,"maxLength":262144,"pattern":"\\\\S"}}},{"type":"object","additionalProperties":false,"required":["document_id","command","start_block_id","end_block_id"],"properties":{"document_id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"},"command":{"const":"block_delete"},"start_block_id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$","not":{"const":"0"}},"end_block_id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$","not":{"const":"0"}}}},{"type":"object","additionalProperties":false,"required":["document_id","command","title"],"properties":{"document_id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"},"command":{"const":"set_title"},"title":{"type":"string","minLength":1,"maxLength":255}}},{"type":"object","additionalProperties":false,"required":["document_id","command","block_id","asset_id"],"properties":{"document_id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"},"command":{"const":"image_insert_after"},"block_id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$","not":{"const":"0"}},"asset_id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$","not":{"const":"0"}},"caption":{"type":"string","maxLength":1000,"pattern":"^[^\\\\r\\\\n]*$"}}},{"type":"object","additionalProperties":false,"required":["document_id","command","block_id","asset_id"],"properties":{"document_id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"},"command":{"const":"image_replace"},"block_id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$","not":{"const":"0"}},"asset_id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$","not":{"const":"0"}},"caption":{"type":"string","maxLength":1000,"pattern":"^[^\\\\r\\\\n]*$"}}}],"description":"One action per operation. Body flags --content/--file are exclusive; --file reads bounded UTF-8 or stdin. Operation JSON and converted block batches are bounded to 256 KiB; converted content allows at most 2048 blocks."},"output_schema":{"type":"object","additionalProperties":false,"required":["semantic_mutation_id","status","duplicate_request"],"properties":{"semantic_mutation_id":{"type":"string"},"status":{"enum":["applied","conflicted"]},"revision_id":{"type":"string"},"history_entry_id":{"type":"string"},"conflict_reason":{"type":"string"},"duplicate_request":{"type":"boolean"},"reason":{"type":"string","minLength":1}},"allOf":[{"if":{"properties":{"duplicate_request":{"const":true}}},"then":{"required":["reason"]},"else":{"not":{"required":["reason"]}}}]},"cli":{"usage":["<document-id> --command <action> [flags]"],"arguments":["<document-id>  Remote Native Document ID."],"options":{"--command":{"description":"Required action: append, str_replace, block_insert_before, block_insert_after, block_replace, block_delete, set_title, image_insert_after, image_replace."},"--content":{"description":"Inline Markdown body; outside code, \\\\n, \\\\t and \\\\\\\\ are decoded. Exclusive with --file, which is never decoded."},"--file":{"description":"Read the UTF-8 body from a regular file or - for stdin."},"--pattern":{"description":"Exact nonempty single-line text for str_replace."},"--pattern-file":{"description":"Read the exact single-line str_replace pattern from a UTF-8 file or - for stdin. Exclusive with --pattern."},"--block-id":{"description":"One real block target or anchor."},"--start-block-id":{"description":"First block of a contiguous sibling range."},"--end-block-id":{"description":"Last block of the same sibling range."},"--title":{"description":"New title for set_title."},"--asset-id":{"description":"Image commands: an Asset of this Document (see docs image put)."},"--caption":{"description":"Image commands: optional one-line caption."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":[]}}
 ",
   },
+  "doctor": {
+    "help": "exit 0
+teamhub doctor [--offline] [flags]
+Run safe offline environment diagnostics and optional live TeamHub capability probing without exposing secrets.
+
+Options:
+  --offline  Run local offline diagnostics only without probing TeamHub.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Always works offline with zero credentials and never prints token values or secret file paths.
+When credentials and base URL are configured (unless --offline is passed), probes GET /api/agent/v1/whoami/capabilities with a short timeout.
+Examples:
+teamhub doctor --json
+teamhub doctor --offline --json
+teamhub doctor --compact --json
+",
+    "schema": "exit 0
+{"command":["doctor"],"description":"Run safe offline environment diagnostics and optional live TeamHub capability probing without exposing secrets.","read_only":true,"input_schema":{"type":"object","additionalProperties":false,"properties":{"offline":{"type":"boolean","description":"Skip live TeamHub API probing and run local diagnostics only."}}},"output_schema":{"type":"object","additionalProperties":false,"required":["status","cli_version","node_version","offline_mode","config","capabilities_index","live_probe","api_reachable","policy_mode","read_only_sweep","sandbox_passport_enforced","checks"],"properties":{"status":{"enum":["ok","warn","fail"]},"cli_version":{"type":"string","minLength":1},"node_version":{"type":"string","minLength":1},"offline_mode":{"type":"boolean"},"config":{"type":"object","additionalProperties":false,"required":["configured","source","auth_present","token_kind","base_url_configured","base_url_origin","scope_kind"],"properties":{"configured":{"type":"boolean"},"source":{"enum":["env","file","none"]},"auth_present":{"type":"boolean"},"token_kind":{"enum":["run_token","agent_token","none"]},"base_url_configured":{"type":"boolean"},"base_url_origin":{"anyOf":[{"type":"string"},{"type":"null"}]},"scope_kind":{"anyOf":[{"enum":["room","task","document","thread","look_around"]},{"type":"null"}]}}},"capabilities_index":{"type":"object","additionalProperties":false,"required":["healthy","command_count"],"properties":{"healthy":{"type":"boolean"},"command_count":{"type":"integer","minimum":0}}},"live_probe":{"type":"object","additionalProperties":false,"required":["attempted","api_reachable","policy_mode","read_only_sweep","external_taint","sandbox_passport_enforced","actor_kind","allowed_action_count","error_code"],"properties":{"attempted":{"type":"boolean"},"api_reachable":{"type":"boolean"},"policy_mode":{"anyOf":[{"enum":["default","read_only_sweep"]},{"type":"null"}]},"read_only_sweep":{"anyOf":[{"type":"boolean"},{"type":"null"}]},"external_taint":{"anyOf":[{"type":"boolean"},{"type":"null"}]},"sandbox_passport_enforced":{"anyOf":[{"type":"boolean"},{"type":"null"}]},"actor_kind":{"anyOf":[{"enum":["anotherme","general"]},{"type":"null"}]},"allowed_action_count":{"anyOf":[{"type":"integer","minimum":0},{"type":"null"}]},"error_code":{"anyOf":[{"type":"string"},{"type":"null"}]}}},"api_reachable":{"type":"boolean"},"policy_mode":{"anyOf":[{"enum":["default","read_only_sweep"]},{"type":"null"}]},"read_only_sweep":{"anyOf":[{"type":"boolean"},{"type":"null"}]},"sandbox_passport_enforced":{"anyOf":[{"type":"boolean"},{"type":"null"}]},"checks":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["name","status","summary"],"properties":{"name":{"type":"string","minLength":1},"status":{"enum":["ok","warn","fail"]},"summary":{"type":"string","minLength":1},"next_action":{"enum":["wait_for_approval","retry_with_operation_id","check_capabilities","narrow_scope","switch_context","reauthenticate","fix_arguments","retry_later","inspect_error"]},"suggested_command":{"type":"string"}}}}}},"cli":{"usage":["[--offline] [flags]"],"arguments":[],"options":{"--offline":{"description":"Run local offline diagnostics only without probing TeamHub.","boolean":true},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":["Always works offline with zero credentials and never prints token values or secret file paths.","When credentials and base URL are configured (unless --offline is passed), probes GET /api/agent/v1/whoami/capabilities with a short timeout."]}}
+",
+  },
   "feishu-mail archive": {
     "help": "exit 0
 Move a message out of the inbox and keep the message.
@@ -6325,6 +6347,27 @@ Options:
 {"command":["profile","skill","publish"],"description":"Publish a deterministic Skill package from an existing folder.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["folder_path"],"properties":{"folder_path":{"type":"string","minLength":1,"description":"Local skill folder containing SKILL.md."}}},"output_schema":{"type":"object","additionalProperties":true,"required":["status","skill_id","name","manifest_version","binding_version","replayed"],"properties":{"status":{"enum":["published","unchanged"]},"skill_id":{"type":"string","minLength":1},"name":{"type":"string","minLength":1},"manifest_version":{"type":"string","minLength":1},"binding_version":{"type":"integer","minimum":1},"replayed":{"type":"boolean"}}},"cli":{"usage":["teamhub profile skill publish [flags]"],"arguments":["<folder>"],"options":{"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":[]}}
 ",
   },
+  "pulse goals": {
+    "help": "exit 0
+teamhub pulse goals [--status <all|active|paused|achieved|archived>] [flags]
+Read your Sponsor's Personal Goals, host-locked acceptance checkpoints, and execution boundaries (read-only; AnotherMe only).
+
+Options:
+  --status <value>  Filter goals by status: all, active (default), paused, achieved, or archived.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Read-only AnotherMe query backed by POST /api/agent/v1/personal-pulse/goals/query (queryAgentPersonalGoals).
+Creating, editing, locking, or deleting Personal Goals remains strictly human-only in the UI.
+Examples:
+teamhub pulse goals --json
+teamhub pulse goals --status all --json
+",
+    "schema": "exit 0
+{"command":["pulse","goals"],"description":"Read your Sponsor's Personal Goals, host-locked acceptance checkpoints, and execution boundaries (read-only; AnotherMe only).","read_only":true,"input_schema":{"type":"object","additionalProperties":false,"properties":{"status":{"type":"string","enum":["all","active","paused","achieved","archived"]}}},"output_schema":{"type":"object","additionalProperties":false,"required":["goals"],"properties":{"goals":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["id","title","outcome","status","health","cadence","contract_locked","contract_revision","progress_percent","checkpoints","boundaries","linked_work_item_ids"],"properties":{"id":{"type":"string"},"title":{"type":"string"},"outcome":{"type":"string"},"status":{"type":"string"},"health":{"type":"string"},"health_reason":{"type":"string"},"cadence":{"type":"string"},"target_date":{"type":"string"},"contract_locked":{"type":"boolean"},"contract_revision":{"type":"integer"},"progress_percent":{"type":"integer"},"checkpoints":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["id","title","kind","verified"],"properties":{"id":{"type":"string"},"title":{"type":"string"},"kind":{"type":"string"},"verified":{"type":"boolean"},"ready_to_verify":{"type":"boolean"},"work_item_id":{"type":"string"},"evidence_note":{"type":"string"}}}},"boundaries":{"type":"object","additionalProperties":false,"properties":{"write_policy":{"type":"string"},"budget_cap":{"type":"string"},"quiet_hours":{"type":"string"},"notes":{"type":"string"}}},"linked_work_item_ids":{"type":"array","items":{"type":"string"}}}}}}},"cli":{"usage":["[--status <all|active|paused|achieved|archived>] [flags]"],"arguments":[],"options":{"--status":{"description":"Filter goals by status: all, active (default), paused, achieved, or archived."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":["Read-only AnotherMe query backed by POST /api/agent/v1/personal-pulse/goals/query (queryAgentPersonalGoals).","Creating, editing, locking, or deleting Personal Goals remains strictly human-only in the UI."]}}
+",
+  },
   "room archive": {
     "help": "exit 0
 teamhub room archive [<room-id>] [--room-id <room-id>] [flags]
@@ -8191,6 +8234,28 @@ JSON fields of --filters and --filters-file:
 {"command":["webhook","update"],"description":"Update name, target Room/Agent, filters, rate limit, or enabled state of a webhook endpoint.","read_only":false,"input_schema":{"type":"object","required":["webhook_id"],"properties":{"webhook_id":{"type":"string","pattern":"^wh_[a-f0-9]{16,32}$"},"name":{"type":"string","minLength":1,"maxLength":120},"target_room_id":{"type":["string","null"]},"target_agent_id":{"type":["string","null"]},"rate_limit_per_hour":{"type":"integer","minimum":1,"maximum":10000},"enabled":{"type":"boolean"},"filters":{"type":"object","properties":{"where":{"type":"array","maxItems":32,"items":{"type":"object","required":["path","op"],"properties":{"path":{"type":"string","minLength":1,"maxLength":256},"op":{"enum":["eq","neq","in","contains","exists","not_exists"]},"value":{},"values":{"type":"array","minItems":1,"maxItems":64}},"additionalProperties":false}},"pick":{"type":"array","maxItems":64,"items":{"type":"string","minLength":1,"maxLength":256}},"subject_from":{"type":"string","minLength":1,"maxLength":256},"contains":{"type":"string","minLength":1,"maxLength":512}},"additionalProperties":false},"filter_patch":{"type":"object","properties":{"where":{"type":["array","null"],"items":{"type":"object"}},"pick":{"type":["array","null"],"items":{"type":"string"}},"subject_from":{"type":["string","null"]},"contains":{"type":["string","null"]}},"additionalProperties":false}},"additionalProperties":false},"output_schema":{"type":"object","required":["id","name","ingest_path","adapter","secret_epoch","rate_limit_per_hour","enabled"],"properties":{"id":{"type":"string"},"tenant_id":{"type":"string"},"owner_actor_id":{"type":"string"},"name":{"type":"string"},"ingest_path":{"type":"string"},"target_room_id":{"type":"string"},"target_agent_id":{"type":"string"},"adapter":{"enum":["standard","github","sentry","linear","pagerduty","stripe"]},"secret_epoch":{"type":"integer"},"filters":{"type":"object","properties":{"where":{"type":"array","maxItems":32,"items":{"type":"object","required":["path","op"],"properties":{"path":{"type":"string","minLength":1,"maxLength":256},"op":{"enum":["eq","neq","in","contains","exists","not_exists"]},"value":{},"values":{"type":"array","minItems":1,"maxItems":64}},"additionalProperties":false}},"pick":{"type":"array","maxItems":64,"items":{"type":"string","minLength":1,"maxLength":256}},"subject_from":{"type":"string","minLength":1,"maxLength":256},"contains":{"type":"string","minLength":1,"maxLength":512}},"additionalProperties":false},"rate_limit_per_hour":{"type":"integer"},"enabled":{"type":"boolean"},"created_by_actor_id":{"type":"string"},"created_at":{"type":"string"},"updated_at":{"type":"string"}}},"cli":{"usage":["teamhub webhook update <hook-id> [flags]"],"arguments":["<hook-id>  Webhook endpoint ID (wh_...)."],"options":{"--name":{"description":"New endpoint name (1-120 characters)."},"--target-room":{"description":"Set target Room ID."},"--clear-target-room":{"description":"Clear the target Room binding.","boolean":true},"--target-agent":{"description":"Set target Agent Actor ID."},"--clear-target-agent":{"description":"Clear the target Agent binding.","boolean":true},"--rate-limit":{"description":"Hourly delivery quota (1-10000)."},"--on":{"description":"Enable the webhook endpoint.","boolean":true},"--off":{"description":"Disable the webhook endpoint.","boolean":true},"--where":{"description":"Filter predicate: path=value, path!=value, path~substr, path:in:a,b, path:exists, path:!exists, or \\"headers.x-github-event eq release\\". Repeatable.","repeatable":true},"--pick":{"description":"Dot-separated JSON path to keep in the delivery summary and fenced payload. Repeatable.","repeatable":true},"--subject-from":{"description":"Dot-separated JSON path used to derive a stable folding subject key."},"--contains":{"description":"Optional case-insensitive full-text substring matched against the serialized webhook body (1-512 chars)."},"--filters":{"description":"Declarative filter JSON object ({where, pick, subject_from, contains})."},"--filters-file":{"description":"Read filter JSON from a file or - for stdin."},"--no-contains":{"description":"Clear the full-text contains filter.","boolean":true},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":[]}}
 ",
   },
+  "whoami": {
+    "help": "exit 0
+teamhub whoami [--capabilities] [flags]
+Introspect the authenticated Agent identity, effective policy tiers, SandboxPassport, and supported output controls.
+
+Options:
+  --capabilities  Show detailed policy tiers, restriction reasons, SandboxPassport, and output controls.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Strictly scoped to the caller's own authenticated Agent credential; never accepts tenant or account overrides.
+Always responds with Cache-Control: no-store and fails closed to sandbox_passport: null when local enforcement cannot be verified.
+Examples:
+teamhub whoami --json
+teamhub whoami --capabilities --json
+teamhub whoami --capabilities --fields actor.kind,policy.mode --compact --json
+",
+    "schema": "exit 0
+{"command":["whoami"],"description":"Introspect the authenticated Agent identity, effective policy tiers, SandboxPassport, and supported output controls.","read_only":true,"input_schema":{"type":"object","additionalProperties":false,"properties":{"capabilities":{"type":"boolean","description":"Show detailed policy tiers, restriction reasons, SandboxPassport, and supported output controls."}}},"output_schema":{"type":"object","additionalProperties":false,"required":["actor","policy","sandbox_passport","output_controls"],"properties":{"actor":{"type":"object","additionalProperties":false,"required":["kind","agent_id","tenant_id","task_context","sponsor_bound"],"properties":{"kind":{"enum":["anotherme","general"]},"agent_id":{"type":"string","minLength":1,"maxLength":128},"tenant_id":{"type":"string","minLength":1,"maxLength":128},"room_id":{"type":"string","minLength":1,"maxLength":128},"task_context":{"type":"boolean"},"sponsor_bound":{"type":"boolean"}}},"policy":{"type":"object","additionalProperties":false,"required":["mode","read_only_sweep","external_taint","allowed_tiers","allowed_action_count","restricted_reasons"],"properties":{"mode":{"enum":["default","read_only_sweep"]},"read_only_sweep":{"type":"boolean"},"external_taint":{"type":"boolean"},"allowed_tiers":{"type":"array","items":{"enum":["tier_a","tier_b","tier_c","legacy"]}},"allowed_action_count":{"type":"integer","minimum":0},"restricted_reasons":{"type":"array","items":{"enum":["read_only_sweep","external_taint","task_context","general_agent","unbound_sponsor","unbound_human_owner","document_context"]}}}},"sandbox_passport":{"anyOf":[{"type":"null"},{"type":"object","additionalProperties":false,"required":["backend","enforced","read_only_sweep","network_mode","writable_scope_labels","denied_categories","git_gateway_repos"],"properties":{"backend":{"enum":["none","seatbelt","landlock","bubblewrap","windows-dacl-job"]},"enforced":{"type":"boolean"},"read_only_sweep":{"type":"boolean"},"network_mode":{"enum":["outbound_allowed","loopback_only","airgap_blocked"]},"writable_scope_labels":{"type":"array","items":{"type":"string"}},"denied_categories":{"type":"array","items":{"type":"string"}},"git_gateway_repos":{"type":"array","items":{"type":"string"}},"degraded_reason":{"enum":["enforcement_unverified","sandbox_unavailable","nested_sandbox","helper_missing","unsupported_kernel","unsupported_os"]}}}]},"output_controls":{"type":"object","additionalProperties":false,"required":["supported_flags"],"properties":{"supported_flags":{"type":"array","items":{"enum":["fields","compact","max_tokens"]}}}}}},"cli":{"usage":["[--capabilities] [flags]"],"arguments":[],"options":{"--capabilities":{"description":"Show detailed policy tiers, restriction reasons, SandboxPassport, and output controls.","boolean":true},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":["Strictly scoped to the caller's own authenticated Agent credential; never accepts tenant or account overrides.","Always responds with Cache-Control: no-store and fails closed to sandbox_passport: null when local enforcement cannot be verified."]}}
+",
+  },
   "widgets create": {
     "help": "exit 0
 teamhub widgets create --room-id <room-id> --message-id <message-id> --title <title> (--html <fragment> | --html-file <path>) [--size <compact|medium|wide>] [--desktop-pinned] [--summary-json <json>] [--rationale <reason>] [flags]
@@ -8755,6 +8820,7 @@ Commands:
   computer
   crew
   docs
+  doctor
   feishu-mail
   figma
   gcal
@@ -8778,6 +8844,7 @@ Commands:
   privacy
   proactive
   profile
+  pulse
   room
   routine
   side-chat
@@ -8790,6 +8857,7 @@ Commands:
   video-gen
   web
   webhook
+  whoami
   widgets
   wiki
   work-item
@@ -10417,6 +10485,23 @@ Options:
 Examples:
 teamhub docs file get document_example block_proposal -o ./proposal.pdf
 ",
+  "doctor": "exit 0
+teamhub doctor [--offline] [flags]
+Run safe offline environment diagnostics and optional live TeamHub capability probing without exposing secrets.
+
+Options:
+  --offline  Run local offline diagnostics only without probing TeamHub.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Always works offline with zero credentials and never prints token values or secret file paths.
+When credentials and base URL are configured (unless --offline is passed), probes GET /api/agent/v1/whoami/capabilities with a short timeout.
+Examples:
+teamhub doctor --json
+teamhub doctor --offline --json
+teamhub doctor --compact --json
+",
   "feishu-mail": "exit 0
 feishu-mail common operations.
 
@@ -11817,6 +11902,22 @@ Options:
   -h  Show help.
   --schema  Show offline input and output schemas.
 ",
+  "pulse": "exit 0
+teamhub pulse goals [--status <all|active|paused|achieved|archived>] [flags]
+Read your Sponsor's Personal Goals, host-locked acceptance checkpoints, and execution boundaries (read-only; AnotherMe only).
+
+Options:
+  --status <value>  Filter goals by status: all, active (default), paused, achieved, or archived.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Read-only AnotherMe query backed by POST /api/agent/v1/personal-pulse/goals/query (queryAgentPersonalGoals).
+Creating, editing, locking, or deleting Personal Goals remains strictly human-only in the UI.
+Examples:
+teamhub pulse goals --json
+teamhub pulse goals --status all --json
+",
   "room": "exit 0
 teamhub room create [flags]
 Create a collaboration Room with its members and first message; your sponsor owns it.
@@ -12847,6 +12948,23 @@ INHERITED FLAGS
 
 EXAMPLES
   teamhub webhook create --help
+",
+  "whoami": "exit 0
+teamhub whoami [--capabilities] [flags]
+Introspect the authenticated Agent identity, effective policy tiers, SandboxPassport, and supported output controls.
+
+Options:
+  --capabilities  Show detailed policy tiers, restriction reasons, SandboxPassport, and output controls.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Strictly scoped to the caller's own authenticated Agent credential; never accepts tenant or account overrides.
+Always responds with Cache-Control: no-store and fails closed to sandbox_passport: null when local enforcement cannot be verified.
+Examples:
+teamhub whoami --json
+teamhub whoami --capabilities --json
+teamhub whoami --capabilities --fields actor.kind,policy.mode --compact --json
 ",
   "widgets": "exit 0
 teamhub widgets list [--include-html] [flags]

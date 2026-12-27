@@ -14,6 +14,7 @@ import {
   Suspense,
   useContext,
   useEffect,
+  useRef,
   useState,
   type ReactNode,
 } from "react";
@@ -122,6 +123,7 @@ function SimpleModeCheckupNoticeConnected({
   const [openModalComputerId, setOpenModalComputerId] = useState<string | null>(
     null,
   );
+  const dismissInFlightRef = useRef(false);
 
   const summaryQuery = useQuery({
     ...tenantLocalHealthSummaryQueryOptions(client, tenantId),
@@ -196,6 +198,9 @@ function SimpleModeCheckupNoticeConnected({
         },
       );
     },
+    onSettled: () => {
+      dismissInFlightRef.current = false;
+    },
     onSuccess: (_res, input) => {
       showToast({
         message:
@@ -213,10 +218,18 @@ function SimpleModeCheckupNoticeConnected({
   });
 
   function hideAndPersist(action: "dismiss" | "snooze") {
-    if (!target) return;
+    if (!target || dismissInFlightRef.current || dismissMutation.isPending) {
+      return;
+    }
+    dismissInFlightRef.current = true;
     setHiddenFingerprints((prev) => new Set(prev).add(targetKey));
     setIdleReady(false);
-    dismissMutation.mutate({ action, target });
+    try {
+      dismissMutation.mutate({ action, target });
+    } catch (error) {
+      dismissInFlightRef.current = false;
+      throw error;
+    }
   }
 
   const showStrip = eligible && idleReady && target !== null;

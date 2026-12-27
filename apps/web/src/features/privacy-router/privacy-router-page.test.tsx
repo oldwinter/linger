@@ -10,6 +10,7 @@ import {
 import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { InterfaceContext } from "@/features/rooms/interface-mode/workspace-context";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 import privacyPausedBadgeZhCN from "@/i18n/locales/lingerx/privacy-paused-badge-lingerx.zh-CN.json";
 import zhCN from "@/i18n/locales/zh-CN.json";
@@ -212,7 +213,13 @@ describe("PrivacyRouterPage", () => {
     expect(document.querySelector("[data-privacy-compare-lab]")).toBeNull();
     expect(screen.queryByText(/uv run server\.py/)).toBeNull();
 
-    // Live dry-run redaction tester works end-to-end with sample preset + submit.
+    // Live dry-run redaction tester lives inside collapsible advanced tools in Engineering Mode.
+    const advancedTools = screen.getByTestId<HTMLDetailsElement>(
+      "privacy-advanced-tools",
+    );
+    expect(advancedTools.open).toBe(false);
+    fireEvent.click(advancedTools.querySelector("summary")!);
+    advancedTools.open = true;
     expect(
       document.querySelector("[data-airlock-dry-run-tester]"),
     ).not.toBeNull();
@@ -232,6 +239,11 @@ describe("PrivacyRouterPage", () => {
       ),
     ).toBeVisible();
     expect(screen.getByText("+1 semantic")).toBeVisible();
+
+    // Duplicate Rearview ledger is removed from Privacy Airlock.
+    expect(
+      document.querySelector('[data-testid="rearview-ledger-card"]'),
+    ).toBeNull();
 
     // Local Model Savings cockpit renders with accurate workload rows & reference model switch.
     expect(screen.getByText("$19.50")).toBeVisible();
@@ -677,4 +689,72 @@ describe("PrivacyRouterPage", () => {
       );
     },
   );
+
+  it("shows only calm Airlock controls and collapses coverage notice in Everyday Mode", async () => {
+    const overview = makeOverview();
+    const client: PrivacyRouterClient = {
+      getOverview: vi.fn().mockResolvedValue(overview),
+      updatePrivacyPolicy: vi.fn().mockResolvedValue(overview.policy),
+      updateGlossary: vi.fn().mockResolvedValue(overview.glossary),
+      purgeSessionVault: vi.fn().mockResolvedValue(undefined),
+      submitDecision: vi.fn().mockResolvedValue(undefined),
+      setReferenceModel: vi.fn().mockResolvedValue(overview.savings),
+    };
+    const everydayValue = {
+      simple: true,
+      mode: "simple" as const,
+      choose: vi.fn(),
+      ComposerTools: () => null,
+      rooms: [],
+      pending: 0,
+      busy: false,
+      openSearch: vi.fn(),
+      openActions: vi.fn(),
+      openSettings: vi.fn(),
+      createRoom: vi.fn(),
+      direct: false,
+      inChat: false,
+    } as unknown as NonNullable<React.ContextType<typeof InterfaceContext>>;
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <InterfaceContext.Provider value={everydayValue}>
+          <MemoryRouter
+            initialEntries={[
+              "/t/tenant-1/settings/privacy-router?computer=comp-macbook",
+            ]}
+          >
+            <Routes>
+              <Route
+                element={
+                  <PrivacyRouterPage
+                    client={client}
+                    computerId="comp-macbook"
+                    tenantId="tenant-1"
+                  />
+                }
+                path="/t/:tenantId/settings/privacy-router"
+              />
+            </Routes>
+          </MemoryRouter>
+        </InterfaceContext.Provider>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText("Acme Secret")).toBeVisible();
+    const coverage = document.querySelector<HTMLDetailsElement>(
+      "details[data-privacy-coverage-notice]",
+    );
+    expect(coverage).not.toBeNull();
+    expect(coverage!.open).toBe(false);
+    expect(document.querySelector("[data-airlock-dry-run-tester]")).toBeNull();
+    expect(document.querySelector("[data-savings-cockpit-card]")).toBeNull();
+    expect(document.querySelector("[data-privacy-hot-llm-toggle]")).toBeNull();
+    expect(
+      document.querySelector('[data-testid="privacy-advanced-tools"]'),
+    ).toBeNull();
+  });
 });
