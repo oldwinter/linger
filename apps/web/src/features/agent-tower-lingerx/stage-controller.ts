@@ -361,8 +361,11 @@ export class AgentTowerStageController {
     const old = this.state;
     this.state = input;
     if (!!input.pocket?.suspended !== !!old?.pocket?.suspended) this.measure();
-    if (this.power.state() !== "hidden")
-      this.cues.observe(old, input, performance.now());
+    this.cues.observe(
+      this.power.state() === "hidden" ? undefined : old,
+      input,
+      performance.now(),
+    );
     if (old?.pocket?.closeup !== input.pocket?.closeup) this.hover = null;
     const changed =
       old?.plan.structureSignature !== input.plan.structureSignature;

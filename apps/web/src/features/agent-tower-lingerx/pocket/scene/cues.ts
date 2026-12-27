@@ -1,15 +1,26 @@
 import * as T from "three";
 import type { Crew } from "../../crew-director";
-import type { Slot } from "../../plan";
+import { homeId, type Plan, type Slot } from "../../plan";
 import type { SceneInput } from "../../stage-controller";
 import { elevation } from "../../tower-builder";
 
-type Seat = Slot & { task?: string };
+type Seat = Slot & { task?: string; completedAt?: string };
+type Snapshot = Plan & { snapshotAt?: string };
+// Mirrors Studio's DoneTTL. Never compare a server instant with local time.
+const completionWindow = 15_000;
+
+function timestamp(value?: string) {
+  if (!value || !/^\d{4}-\d{2}-\d{2}T.*(?:Z|[+-]\d\d:\d\d)$/.test(value))
+    return;
+  const time = Date.parse(value);
+  return Number.isFinite(time) ? time : undefined;
+}
 
 // A completion snapshot can drop the task but keep the work item. Only match
 // that projection when it identifies exactly one seat in both snapshots.
 function previousSeat(s: Seat, before: Seat[], after: Seat[]) {
-  const same = (p: Seat) => p.id === s.id && p.room === s.room;
+  const same = (p: Seat) =>
+    p.id === s.id && p.room === s.room && p.target === s.target;
   const exact = before.find(
     (p) =>
       same(p) &&
@@ -17,7 +28,7 @@ function previousSeat(s: Seat, before: Seat[], after: Seat[]) {
         ? p.task === s.task
         : s.decision
           ? p.decision === s.decision
-          : !s.work && !p.work && !p.task && !p.decision && p.key === s.key),
+          : !s.work && !p.work && !p.task && !p.decision),
   );
   if (exact)
     return exact.work && s.work && exact.work !== s.work ? undefined : exact;
@@ -49,12 +60,78 @@ export class DeskCues {
   readonly rings = [pulse(), pulse()];
   private pair?: { keys: string[]; start: number };
   private bows = new Map<string, number>();
+  private latest?: number;
+  private baseline = -Infinity;
+  private completed = new Map<string, number>();
   private fallbacks = new Set<T.Group>();
   clear() {
     this.bows.clear();
     this.pair = undefined;
+    if (this.latest !== undefined) this.baseline = this.latest;
+  }
+  // A completion can first be masked by running activity, then appear
+  // within the same snapshot. Only initial or muted snapshots set a baseline.
+  private advance(previous: Snapshot | undefined, next: Snapshot, now: number) {
+    const before = timestamp(previous?.snapshotAt);
+    const current = timestamp(next.snapshotAt);
+    if (this.latest === undefined && before !== undefined) {
+      this.latest = before;
+      this.baseline = before;
+    }
+    if (current === undefined) {
+      if (this.latest !== undefined || "snapshotAt" in next) return false;
+    } else {
+      if (this.latest !== undefined && current < this.latest) return false;
+      if (before === undefined) this.baseline = current;
+      this.latest = current;
+    }
+    const oldest = (current ?? now) - completionWindow;
+    for (const [key, time] of this.completed)
+      if (time < oldest) this.completed.delete(key);
+    return current === undefined || before !== undefined;
+  }
+  private fresh(old: Seat, seat: Seat, now: number) {
+    const time = timestamp(seat.completedAt);
+    if (this.latest !== undefined) {
+      if (
+        time === undefined ||
+        time <= this.baseline ||
+        time > this.latest ||
+        this.latest - time > completionWindow
+      )
+        return false;
+      if (
+        !seat.work &&
+        !seat.task &&
+        !seat.decision &&
+        (old.state !== "working" || (seat.room === homeId && !seat.target))
+      )
+        return false;
+    } else {
+      // Older projections have no clock. Require an explicit active task
+      // and a matching job, never a transition from mere Room membership.
+      if (
+        seat.completedAt !== undefined ||
+        !old.task ||
+        old.state !== "working"
+      )
+        return false;
+    }
+    const job =
+      time === undefined
+        ? { task: old.task }
+        : seat.work
+          ? { work: seat.work }
+          : { task: seat.task, decision: seat.decision };
+    const key = JSON.stringify([seat.id, seat.target ?? seat.room, job]);
+    const last = this.completed.get(key);
+    if (last !== undefined && (time === undefined || time <= last))
+      return false;
+    this.completed.set(key, time ?? now);
+    return true;
   }
   observe(previous: SceneInput | undefined, next: SceneInput, now: number) {
+    const active = this.advance(previous?.plan, next.plan, now);
     if (
       !previous ||
       next.reduce ||
@@ -66,11 +143,17 @@ export class DeskCues {
     }
     if (previous.plan !== next.plan) {
       const pending = new Map<string, number>();
-      for (const s of next.plan.slots) {
+      const seats: Seat[] = next.plan.slots;
+      for (const s of seats) {
         if (s.state !== "done") continue;
-        const old = previousSeat(s, previous.plan.slots, next.plan.slots);
+        const old = previousSeat(s, previous.plan.slots, seats);
         if (!old) continue;
-        const start = old.state === "done" ? this.bows.get(old.key) : now;
+        const start =
+          old.state === "done" && old.completedAt === s.completedAt
+            ? this.bows.get(old.key)
+            : active && this.fresh(old, s, now)
+              ? now
+              : undefined;
         if (start !== undefined) pending.set(s.key, start);
       }
       this.bows = pending;
