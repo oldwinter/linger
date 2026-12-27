@@ -61,13 +61,13 @@ func (s *Service) ExportWorkflow(ctx context.Context, scope Scope) (WorkflowExpo
 	if err != nil {
 		return WorkflowExportResult{}, err
 	}
-	wires, err := s.handoff.ListWiresForAccount(scope)
+	wires, err := s.handoff.ListWiresForAccountContext(ctx, scope)
 	if err != nil {
 		return WorkflowExportResult{}, err
 	}
 
 	var stored persistedWorkflowState
-	if lockErr := s.store.withWorkflowLock(scope.TenantID, scope.AccountID, func() error {
+	if lockErr := s.store.withWorkflowLockCtx(ctx, scope.TenantID, scope.AccountID, func() error {
 		var readErr error
 		stored, readErr = s.store.readWorkflowStateUnlocked(scope.TenantID, scope.AccountID)
 		return readErr
@@ -207,7 +207,7 @@ func (s *Service) ImportWorkflow(ctx context.Context, scope Scope, input Workflo
 	}
 
 	var result WorkflowImportResult
-	err = s.store.withWorkflowLock(scope.TenantID, scope.AccountID, func() error {
+	err = s.store.withWorkflowLockCtx(ctx, scope.TenantID, scope.AccountID, func() error {
 		wfState, readWfErr := s.store.readWorkflowStateUnlocked(scope.TenantID, scope.AccountID)
 		if readWfErr != nil {
 			return readWfErr
@@ -222,7 +222,7 @@ func (s *Service) ImportWorkflow(ctx context.Context, scope Scope, input Workflo
 				if rec.RequestHash != reqHash {
 					return ErrIdempotencyConflict
 				}
-				ownedWires, listErr := s.handoff.ListWiresForAccount(scope)
+				ownedWires, listErr := s.handoff.ListWiresForAccountContext(ctx, scope)
 				if listErr != nil {
 					return listErr
 				}
@@ -242,7 +242,29 @@ func (s *Service) ImportWorkflow(ctx context.Context, scope Scope, input Workflo
 			}
 		}
 
-		return s.store.withWireLock(scope.TenantID, func() error {
+		return s.store.withWireLockCtx(ctx, scope.TenantID, func() error {
+			lookupCtx, cancelLookup := s.handoff.withInLockLookupTimeout(ctx)
+			defer cancelLookup()
+
+			boundEndpoints := make([]HandoffEndpoint, 0, len(bindings)+len(specs)*2)
+			for _, ep := range bindings {
+				boundEndpoints = append(boundEndpoints, ep)
+			}
+			for _, sp := range specs {
+				boundEndpoints = append(boundEndpoints, sp.source, sp.target)
+			}
+			if len(boundEndpoints) > 0 {
+				authMap, authErr := s.handoff.authorizeEndpointsForMutation(lookupCtx, scope, visibleNodes, boundEndpoints...)
+				if authErr != nil {
+					return authErr
+				}
+				for _, ep := range boundEndpoints {
+					if !authMap[ep.Normalize().CanonicalNodeID()] {
+						return fmt.Errorf("%w: %s", ErrNodeNotFound, ep.Normalize().CanonicalNodeID())
+					}
+				}
+			}
+
 			wireState, readWireErr := s.store.readHandoffStateUnlocked(scope.TenantID)
 			if readWireErr != nil {
 				return readWireErr
@@ -300,14 +322,23 @@ func (s *Service) ImportWorkflow(ctx context.Context, scope Scope, input Workflo
 					excludeID = nextWires[existingIdx].WireID
 				}
 				if cycle, selfLoop := findWireCyclePath(nextWires, excludeID, sp.source.CanonicalNodeID(), sp.target.CanonicalNodeID(), aliases); len(cycle) > 0 {
+					sanitizedPath, sanitizeErr := s.handoff.sanitizeCyclePath(lookupCtx, scope, cycle, visibleNodes)
+					if sanitizeErr != nil {
+						return sanitizeErr
+					}
 					return &WireCycleError{
 						SelfLoop: selfLoop,
-						Path:     sanitizeCyclePathForCaller(cycle, visibleNodes),
+						Path:     sanitizedPath,
 					}
 				}
 
 				if existingIdx >= 0 {
 					w := nextWires[existingIdx]
+					prevPrompt := w.HandoffPromptTemplate
+					if w.ConfigRevision == 0 {
+						w.ConfigRevision = 1
+					}
+					w.ConfigRevision++
 					w.HandoffPromptTemplate = sp.prompt
 					w.YouReview = sp.youReview
 					w.SendBackLimit = sp.sendBackLimit
@@ -318,6 +349,10 @@ func (s *Service) ImportWorkflow(ctx context.Context, scope Scope, input Workflo
 					w.TargetStepID = sp.handoff.To
 					w.HandIn = sp.handIn
 					w.Enabled = true
+					if prevPrompt != sp.prompt {
+						invalidateAwaitingApprovalRuns(&w, now)
+						w.Runs = trimPersistedHandoffRuns(w.Runs, MaxTerminalHandoffRunsRetained)
+					}
 					w.UpdatedAt = now
 					nextWires[existingIdx] = w
 					updatedCount++
@@ -330,6 +365,7 @@ func (s *Service) ImportWorkflow(ctx context.Context, scope Scope, input Workflo
 						WireID:                newRandomHexID("hwire"),
 						AccountID:             scope.AccountID,
 						HumanActorID:          scope.HumanActorID,
+						ConfigRevision:        1,
 						Source:                sp.source,
 						Target:                sp.target,
 						Trigger:               sp.handoff.Trigger,
