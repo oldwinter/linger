@@ -2,13 +2,17 @@ package state
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/flynn/noise"
+	"github.com/gorilla/websocket"
 	"github.com/oldwinter/linger/mobile/internal/api"
 	"github.com/oldwinter/linger/mobile/internal/config"
 	"github.com/oldwinter/linger/mobile/internal/relaytransport"
@@ -1009,5 +1013,395 @@ func TestR6PublishUpgradedRouteConcurrentFallbackToTailscale(t *testing.T) {
 		publicSnap2.RouteDiagnostics.ActiveTier != relaytransport.RouteTailscale {
 		t.Fatalf("expected all route tiers and diagnostics to agree on tailscale after unlock fallback race: live=%q committed=%q public=%q committedDiag=%q publicDiag=%q",
 			client.RouteStateSnapshot().Tier, committedTier2, publicSnap2.ActiveRouteTier, committedDiag2.ActiveTier, publicSnap2.RouteDiagnostics.ActiveTier)
+	}
+}
+
+func startTestNoiseRelayServer(t *testing.T, hostKey relaytransport.KeyPair) *httptest.Server {
+	t.Helper()
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/connect/", func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		wire := relaytransport.NewWSWire(conn)
+		defer wire.Close(relaytransport.CloseNormal, "")
+
+		hs, err := noise.NewHandshakeState(noise.Config{
+			CipherSuite: relaytransport.CipherSuite,
+			Pattern:     noise.HandshakeXK,
+			Initiator:   false,
+			Prologue:    relaytransport.Prologue(hostKey.Public),
+			StaticKeypair: noise.DHKey{
+				Private: hostKey.Private,
+				Public:  hostKey.Public,
+			},
+		})
+		if err != nil {
+			return
+		}
+		first, err := wire.Read(r.Context())
+		if err != nil {
+			return
+		}
+		if _, _, _, err := hs.ReadMessage(nil, first); err != nil {
+			return
+		}
+		second, _, _, err := hs.WriteMessage(nil, nil)
+		if err != nil {
+			return
+		}
+		if err := wire.Write(r.Context(), second); err != nil {
+			return
+		}
+		third, err := wire.Read(r.Context())
+		if err != nil {
+			return
+		}
+		_, _, sendCipher, err := hs.ReadMessage(nil, third)
+		if err != nil {
+			return
+		}
+		welcomeBytes, _ := json.Marshal(relaytransport.WelcomePayload{
+			Type:    "welcome",
+			PhoneID: "phone_mixed_seq",
+			Name:    "Companion Studio",
+		})
+		welcomeCT, err := sendCipher.Encrypt(nil, nil, welcomeBytes)
+		if err != nil {
+			return
+		}
+		if err := wire.Write(r.Context(), welcomeCT); err != nil {
+			return
+		}
+		// Keep socket open until client closes or disconnects.
+		for {
+			if _, err := wire.Read(r.Context()); err != nil {
+				return
+			}
+		}
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func TestR7SharedRouteSeqClockMixedCompanion(t *testing.T) {
+	hostKey, err := relaytransport.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	phoneKey, err := relaytransport.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var failLAN atomic.Bool
+	var failTailscale atomic.Bool
+	failLAN.Store(true)
+	failTailscale.Store(true)
+
+	okHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"host_id":"host_mixed_seq","host_name":"Studio","protocol_version":1}`))
+	})
+	lanSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if failLAN.Load() {
+			if hj, ok := w.(http.Hijacker); ok {
+				if conn, _, hErr := hj.Hijack(); hErr == nil {
+					_ = conn.Close()
+					return
+				}
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		okHandler(w, r)
+	}))
+	defer lanSrv.Close()
+
+	tsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if failTailscale.Load() {
+			if hj, ok := w.(http.Hijacker); ok {
+				if conn, _, hErr := hj.Hijack(); hErr == nil {
+					_ = conn.Close()
+					return
+				}
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		okHandler(w, r)
+	}))
+	defer tsSrv.Close()
+
+	relaySrv := startTestNoiseRelayServer(t, hostKey)
+	relayWS := "ws" + strings.TrimPrefix(relaySrv.URL, "http") + "/v1/connect/test"
+
+	cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+	host := config.HostProfile{
+		ID:             "host_mixed_seq",
+		Name:           "Studio",
+		PrimaryURL:     lanSrv.URL,
+		TailscaleURL:   tsSrv.URL,
+		RelayURL:       relayWS,
+		HostPublicKey:  relaytransport.EncodeKey(hostKey.Public),
+		PreferredRoute: config.RoutePreferenceAuto,
+	}
+	if err := cfgStore.UpsertHost(host); err != nil {
+		t.Fatalf("UpsertHost: %v", err)
+	}
+	if err := cfgStore.SetActiveHost(host.ID); err != nil {
+		t.Fatalf("SetActiveHost: %v", err)
+	}
+
+	var staleToLAN atomic.Int32
+	store := NewAppStore(Options{
+		ConfigStore: cfgStore,
+		DataDir:     t.TempDir(),
+		OnRouteEvent: func(ev relaytransport.RouteEvent) {
+			if ev.ToTier == relaytransport.RouteLAN {
+				staleToLAN.Add(1)
+			}
+		},
+	})
+	defer store.Disconnect()
+
+	const myGen = uint64(1)
+	client, err := api.NewClient(api.ClientConfig{
+		BaseURL:         lanSrv.URL,
+		FallbackURL:     tsSrv.URL,
+		RelayURL:        relayWS,
+		HostPublicKey:   relaytransport.EncodeKey(hostKey.Public),
+		PhonePrivateKey: phoneKey.Private,
+		AllowPlainHTTP:  true,
+		PreferredRoute:  relaytransport.RouteAuto,
+		Mode:            api.AuthModeCompanion,
+		Token:           "tok",
+		OnRouteChanged:  func(via, ep string) { store.handleRouteChanged(myGen, via, ep) },
+		OnRouteEvent:    func(ev relaytransport.RouteEvent) { store.handleRouteEvent(myGen, ev) },
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	store.mu.Lock()
+	store.connGen = myGen
+	store.client = client
+	store.identityHostID = host.ID
+	store.phase = PhaseConnected
+	store.syncClientRouteLocked(client)
+	store.mu.Unlock()
+
+	// Repro 1: Two Relay probes followed by TryLANUpgrade -> seq MUST strictly increase
+	// and TryLANUpgrade MUST return true with live == committed == public == lan!
+	var prevSeq uint64
+	for i := range 2 {
+		if _, err := client.ProbeAndSelectEndpoint(context.Background(), 300*time.Millisecond); err != nil {
+			t.Fatalf("relay probe %d: %v", i, err)
+		}
+		s := client.RouteStateSnapshot()
+		if s.Tier != relaytransport.RouteRelay {
+			t.Fatalf("relay probe %d expected tier=relay, got %q", i, s.Tier)
+		}
+		if s.Seq <= prevSeq {
+			t.Fatalf("routeSeq regressed on relay probe %d: prev=%d cur=%d", i, prevSeq, s.Seq)
+		}
+		prevSeq = s.Seq
+	}
+
+	failLAN.Store(false)
+	if upgraded := store.TryLANUpgrade(context.Background()); !upgraded {
+		t.Fatal("expected TryLANUpgrade == true after 2 relay probes (no routeSeq regression)")
+	}
+	lanSnap := client.RouteStateSnapshot()
+	if lanSnap.Seq <= prevSeq {
+		t.Fatalf("routeSeq regressed on Relay -> LAN upgrade: prev=%d cur=%d", prevSeq, lanSnap.Seq)
+	}
+	prevSeq = lanSnap.Seq
+	pub1 := store.Snapshot()
+	store.mu.RLock()
+	commTier1 := store.activeRouteTier
+	store.mu.RUnlock()
+	if lanSnap.Tier != relaytransport.RouteLAN || commTier1 != relaytransport.RouteLAN || pub1.ActiveRouteTier != relaytransport.RouteLAN {
+		t.Fatalf("expected live=committed=public=lan after upgrade, got live=%q committed=%q public=%q",
+			lanSnap.Tier, commTier1, pub1.ActiveRouteTier)
+	}
+
+	// Repro 2: Three Relay probes, then TryLANUpgrade with pre-publish Tailscale reprobe ->
+	// seq strictly monotonic across Relay -> LAN -> Tailscale, committed == public == diag == tailscale,
+	// publicRelayEncrypted == liveRelayEncrypted == false, 0 stale to=lan callbacks!
+	failLAN.Store(true)
+	failTailscale.Store(true)
+	for i := range 3 {
+		if _, err := client.ProbeAndSelectEndpoint(context.Background(), 300*time.Millisecond); err != nil {
+			t.Fatalf("second-phase relay probe %d: %v", i, err)
+		}
+		s := client.RouteStateSnapshot()
+		if s.Tier != relaytransport.RouteRelay {
+			t.Fatalf("second-phase relay probe %d expected tier=relay, got %q", i, s.Tier)
+		}
+		if s.Seq <= prevSeq {
+			t.Fatalf("routeSeq regressed on second-phase relay probe %d: prev=%d cur=%d", i, prevSeq, s.Seq)
+		}
+		prevSeq = s.Seq
+	}
+	staleToLAN.Store(0)
+
+	failLAN.Store(false)
+	failTailscale.Store(false)
+	var hookFired atomic.Bool
+	var hookErr atomic.Pointer[error]
+	var seqAtLAN uint64
+	store.mu.Lock()
+	store.testBeforeLANRoutePublish = func() {
+		if !hookFired.CompareAndSwap(false, true) {
+			return
+		}
+		seqAtLAN = client.RouteStateSnapshot().Seq
+		failLAN.Store(true)
+		if _, pErr := client.ProbeAndSelectEndpoint(context.Background(), 300*time.Millisecond); pErr != nil {
+			errCopy := pErr
+			hookErr.Store(&errCopy)
+		}
+	}
+	store.mu.Unlock()
+
+	if upgraded := store.TryLANUpgrade(context.Background()); upgraded {
+		t.Fatal("expected TryLANUpgrade == false when pre-publish reprobe fell back to Tailscale")
+	}
+	store.mu.Lock()
+	store.testBeforeLANRoutePublish = nil
+	store.mu.Unlock()
+	if errPtr := hookErr.Load(); errPtr != nil {
+		t.Fatalf("pre-publish Tailscale reprobe failed: %v", *errPtr)
+	}
+	if !hookFired.Load() {
+		t.Fatal("expected pre-publish hook to fire")
+	}
+	tsSnap := client.RouteStateSnapshot()
+	if seqAtLAN <= prevSeq || tsSnap.Seq <= seqAtLAN {
+		t.Fatalf("expected strictly monotonic seq Relay(%d) < LAN(%d) < Tailscale(%d)", prevSeq, seqAtLAN, tsSnap.Seq)
+	}
+	if staleToLAN.Load() != 0 {
+		t.Fatalf("expected 0 stale to=lan callbacks, got %d", staleToLAN.Load())
+	}
+	pub2 := store.Snapshot()
+	store.mu.RLock()
+	commTier2 := store.activeRouteTier
+	store.mu.RUnlock()
+	if tsSnap.Tier != relaytransport.RouteTailscale ||
+		commTier2 != relaytransport.RouteTailscale ||
+		pub2.ActiveRouteTier != relaytransport.RouteTailscale ||
+		pub2.RouteDiagnostics.ActiveTier != relaytransport.RouteTailscale {
+		t.Fatalf("expected live=committed=public=diag=tailscale, got live=%q committed=%q public=%q diag=%q",
+			tsSnap.Tier, commTier2, pub2.ActiveRouteTier, pub2.RouteDiagnostics.ActiveTier)
+	}
+	if tsSnap.RelayEncrypted || pub2.RelayEncrypted {
+		t.Fatalf("expected liveRelayEncrypted=publicRelayEncrypted=false, got live=%v public=%v",
+			tsSnap.RelayEncrypted, pub2.RelayEncrypted)
+	}
+}
+
+func TestR7SnapshotSameTierEndpointCoherence(t *testing.T) {
+	var failVPNA atomic.Bool
+	okHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"host_id":"host_vpn_coh","host_name":"Studio","protocol_version":1}`))
+	})
+	vpnASrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if failVPNA.Load() {
+			if hj, ok := w.(http.Hijacker); ok {
+				if conn, _, hErr := hj.Hijack(); hErr == nil {
+					_ = conn.Close()
+					return
+				}
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		okHandler(w, r)
+	}))
+	defer vpnASrv.Close()
+	vpnBSrv := httptest.NewServer(okHandler)
+	defer vpnBSrv.Close()
+
+	cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+	host := config.HostProfile{
+		ID:             "host_vpn_coh",
+		Name:           "Studio",
+		PrimaryURL:     vpnASrv.URL,
+		PreferredRoute: config.RoutePreferenceAuto,
+	}
+	if err := cfgStore.UpsertHost(host); err != nil {
+		t.Fatalf("UpsertHost: %v", err)
+	}
+	if err := cfgStore.SetActiveHost(host.ID); err != nil {
+		t.Fatalf("SetActiveHost: %v", err)
+	}
+
+	store := NewAppStore(Options{ConfigStore: cfgStore, DataDir: t.TempDir()})
+	defer store.Disconnect()
+
+	// Do NOT wire OnRouteChanged -> store.handleRouteChanged so VPN A -> VPN B
+	// simulates the exact window where client switched endpoints while OnRouteChanged is pending!
+	client, err := api.NewClient(api.ClientConfig{
+		BaseURL:        vpnASrv.URL,
+		VPNNoiseURLs:   []string{vpnASrv.URL, vpnBSrv.URL},
+		AllowPlainHTTP: true,
+		PreferredRoute: relaytransport.RouteVPN,
+		Mode:           api.AuthModeCompanion,
+		Token:          "tok",
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	if _, err := client.ProbeAndSelectEndpoint(context.Background(), 300*time.Millisecond); err != nil {
+		t.Fatalf("initial VPN A probe: %v", err)
+	}
+	store.mu.Lock()
+	store.connGen = 1
+	store.client = client
+	store.identityHostID = host.ID
+	store.phase = PhaseConnected
+	store.syncClientRouteLocked(client)
+	store.mu.Unlock()
+
+	snapA := store.Snapshot()
+	if snapA.ActiveEndpoint != vpnASrv.URL || snapA.RouteDiagnostics.ActiveEndpoint != vpnASrv.URL {
+		t.Fatalf("expected both public and diag endpoint on VPN A (%q), got public=%q diag=%q",
+			vpnASrv.URL, snapA.ActiveEndpoint, snapA.RouteDiagnostics.ActiveEndpoint)
+	}
+
+	// Switch client from VPN A -> VPN B while AppStore has NOT yet received OnRouteChanged!
+	failVPNA.Store(true)
+	if _, err := client.ProbeAndSelectEndpoint(context.Background(), 300*time.Millisecond); err != nil {
+		t.Fatalf("VPN B reprobe: %v", err)
+	}
+	if got := client.RouteStateSnapshot().Endpoint; got != vpnBSrv.URL {
+		t.Fatalf("expected live client on VPN B (%q), got %q", vpnBSrv.URL, got)
+	}
+
+	// Snapshot() MUST project matching public ActiveEndpoint and RouteDiagnostics.ActiveEndpoint
+	// together from the SAME snapshot (both B when unlocked/unsuspended, both A when suspended)!
+	snapPending := store.Snapshot()
+	if snapPending.ActiveEndpoint != snapPending.RouteDiagnostics.ActiveEndpoint {
+		t.Fatalf("Snapshot mixed public and diag endpoints: public=%q diag=%q",
+			snapPending.ActiveEndpoint, snapPending.RouteDiagnostics.ActiveEndpoint)
+	}
+	if snapPending.ActiveEndpoint != vpnBSrv.URL {
+		t.Fatalf("expected coherent live overlay VPN B (%q), got %q", vpnBSrv.URL, snapPending.ActiveEndpoint)
+	}
+
+	// While suspended (overlay disabled), both MUST agree on committed VPN A!
+	store.SetSuspended(true)
+	snapSusp := store.Snapshot()
+	if snapSusp.ActiveEndpoint != snapSusp.RouteDiagnostics.ActiveEndpoint || snapSusp.ActiveEndpoint != vpnASrv.URL {
+		t.Fatalf("expected coherent committed VPN A (%q) while suspended, got public=%q diag=%q",
+			vpnASrv.URL, snapSusp.ActiveEndpoint, snapSusp.RouteDiagnostics.ActiveEndpoint)
 	}
 }

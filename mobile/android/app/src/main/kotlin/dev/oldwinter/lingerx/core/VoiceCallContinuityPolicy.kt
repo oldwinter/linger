@@ -284,9 +284,12 @@ internal class BiometricPromptRoundTripTracker {
         generation: Long,
         ownedCredentialActivityLaunch: Boolean = false,
     ): BiometricPromptLaunch? {
-        if (awaitingBiometricTerminalAttemptId != 0L) {
+        // Only in-process BiometricPrompt touches AndroidX BiometricViewModel.clientCallback;
+        // explicit ConfirmDeviceCredential launches a separate Activity via ActivityResultLauncher
+        // and must NEVER be blocked by an older draining BiometricPrompt or orphaned fragment.
+        if (!ownedCredentialActivityLaunch && awaitingBiometricTerminalAttemptId != 0L) {
             pendingRetryAfterTerminal = true
-            pendingRetryUseCredential = ownedCredentialActivityLaunch
+            pendingRetryUseCredential = false
             return null
         }
         val attemptId = ++nextAttemptId
@@ -295,9 +298,9 @@ internal class BiometricPromptRoundTripTracker {
         launchedGeneration = generation
         this.ownedCredentialActivityLaunch = ownedCredentialActivityLaunch
         credentialStopConsumed = false
-        pendingRetryAfterTerminal = false
-        pendingRetryUseCredential = false
         if (!ownedCredentialActivityLaunch) {
+            pendingRetryAfterTerminal = false
+            pendingRetryUseCredential = false
             awaitingBiometricTerminalAttemptId = attemptId
         }
         return BiometricPromptLaunch(
@@ -432,7 +435,14 @@ internal enum class DeferredBiometricLaunchStep {
     /** Still waiting for prior terminal callback drain or old BiometricFragment removal. */
     WAIT,
 
-    /** Prior callback has drained and old BiometricFragment is gone; safe to construct B now. */
+    /**
+     * No prompt terminal callback is awaiting (`awaiting == 0`), yet an orphaned
+     * `BiometricFragment` (e.g. restored after process death) is still present in
+     * `FragmentManager`: remove the orphan cleanly and wait for the next tick.
+     */
+    CLEANUP_ORPHAN_FRAGMENT_AND_WAIT,
+
+    /** Prior callback has drained and old BiometricFragment is gone (or credential Activity); safe to launch now. */
     LAUNCH,
 
     /** Activity stopped/destroyed, unlocked, or bounded wait timed out; abort and unlock retry button. */
@@ -442,12 +452,14 @@ internal enum class DeferredBiometricLaunchStep {
 /**
  * Pure bounded deferral state machine ensuring a retry `BiometricPrompt` B is NEVER
  * constructed synchronously inside A's callback OR while AndroidX 1.1.0's old
- * `BiometricFragment` A is still present in `FragmentManager`.
- *
- * Requires two consecutive posted main-looper ticks observing `fragmentPresent == false`
- * before falling back to [BiometricPromptRoundTripTracker.onBiometricTerminalDrainedWithoutCallback],
- * guaranteeing any `BiometricFragment$9/$10` runnable posted before `dismiss()` executes
- * strictly ahead of the fallback in Main Looper FIFO order.
+ * `BiometricFragment` A is still present in `FragmentManager`, while:
+ * 1. Immediately launching explicit `ConfirmDeviceCredential` (`useCredential == true`)
+ *    without waiting on `BiometricFragment` or biometric terminal callbacks;
+ * 2. Detecting and cleaning up process-restored orphaned `BiometricFragment` instances
+ *    (`fragmentPresent == true && awaiting == 0`) instead of polling 25 times into ABORT;
+ * 3. Requiring two consecutive posted main-looper ticks observing `fragmentPresent == false`
+ *    before falling back to [BiometricPromptRoundTripTracker.onBiometricTerminalDrainedWithoutCallback]
+ *    when a live prompt A is draining (`awaiting != 0`).
  */
 internal class BiometricDeferredLaunchController(
     private val maxPolls: Int = DEFAULT_MAX_POLLS,
@@ -462,6 +474,7 @@ internal class BiometricDeferredLaunchController(
         private set
 
     private var fragmentAbsentPolls: Int = 0
+    private var orphanCleanupRequested: Boolean = false
 
     var activeScheduleToken: Long = 0L
         private set
@@ -471,6 +484,7 @@ internal class BiometricDeferredLaunchController(
         pendingUseCredential = useCredential
         pollsElapsed = 0
         fragmentAbsentPolls = 0
+        orphanCleanupRequested = false
         activeScheduleToken += 1L
         return activeScheduleToken
     }
@@ -480,6 +494,7 @@ internal class BiometricDeferredLaunchController(
         pendingUseCredential = false
         pollsElapsed = 0
         fragmentAbsentPolls = 0
+        orphanCleanupRequested = false
         activeScheduleToken += 1L
     }
 
@@ -496,8 +511,18 @@ internal class BiometricDeferredLaunchController(
             cancel()
             return DeferredBiometricLaunchStep.ABORT
         }
+        if (pendingUseCredential) {
+            // ConfirmDeviceCredential uses ActivityResultLauncher and does not touch
+            // AndroidX BiometricViewModel or BiometricFragment: launch immediately!
+            pending = false
+            pollsElapsed = 0
+            fragmentAbsentPolls = 0
+            orphanCleanupRequested = false
+            return DeferredBiometricLaunchStep.LAUNCH
+        }
         if (!fragmentPresent) {
             fragmentAbsentPolls += 1
+            orphanCleanupRequested = false
             if (tracker.isAwaitingBiometricTerminalCallback() && fragmentAbsentPolls >= FIFO_ABSENT_DRAIN_TICKS) {
                 val awaitingId = tracker.awaitingBiometricTerminalAttemptId
                 if (!tracker.isAttemptActive(awaitingId)) {
@@ -506,11 +531,22 @@ internal class BiometricDeferredLaunchController(
             }
         } else {
             fragmentAbsentPolls = 0
+            if (!tracker.isAwaitingBiometricTerminalCallback() && !orphanCleanupRequested) {
+                orphanCleanupRequested = true
+                pollsElapsed += 1
+                if (pollsElapsed >= maxPolls) {
+                    tracker.clearPendingRetry()
+                    cancel()
+                    return DeferredBiometricLaunchStep.ABORT
+                }
+                return DeferredBiometricLaunchStep.CLEANUP_ORPHAN_FRAGMENT_AND_WAIT
+            }
         }
         if (!tracker.isAwaitingBiometricTerminalCallback() && !fragmentPresent) {
             pending = false
             pollsElapsed = 0
             fragmentAbsentPolls = 0
+            orphanCleanupRequested = false
             return DeferredBiometricLaunchStep.LAUNCH
         }
         pollsElapsed += 1

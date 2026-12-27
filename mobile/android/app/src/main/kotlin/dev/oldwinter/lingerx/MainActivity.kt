@@ -466,6 +466,9 @@ class MainActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         viewModel.onBiometricTerminalDrained = biometricTerminalDrainedListener
+        if (savedInstanceState != null && !viewModel.biometricPromptTracker.isAwaitingBiometricTerminalCallback()) {
+            removeOrphanedBiometricFragmentIfSafe()
+        }
         refreshCameraPermission()
         refreshKeyguardLockedState()
         val kgFilter = IntentFilter().apply {
@@ -1004,6 +1007,22 @@ class MainActivity : FragmentActivity() {
         supportFragmentManager.findFragmentByTag(BIOMETRIC_FRAGMENT_TAG) != null
     }.getOrDefault(true)
 
+    private fun removeOrphanedBiometricFragmentIfSafe(): Boolean {
+        if (isFinishing || isDestroyed || supportFragmentManager.isDestroyed || supportFragmentManager.isStateSaved) {
+            return false
+        }
+        val orphan = runCatching {
+            supportFragmentManager.findFragmentByTag(BIOMETRIC_FRAGMENT_TAG)
+        }.getOrNull() ?: return false
+        return runCatching {
+            supportFragmentManager.beginTransaction()
+                .remove(orphan)
+                .commitAllowingStateLoss()
+            supportFragmentManager.executePendingTransactions()
+            true
+        }.getOrDefault(false)
+    }
+
     private fun cancelDeferredBiometricLaunch() {
         deferredBiometricRunnable?.let { mainLooperHandler.removeCallbacks(it) }
         deferredBiometricRunnable = null
@@ -1029,7 +1048,7 @@ class MainActivity : FragmentActivity() {
             if (deferredBiometricRunnable !== stepRunnable) return@Runnable
             val canLaunch = !isFinishing && !isDestroyed && !activityStopped &&
                 viewModel.uiState.value.core.biometricLocked && BiometricLock.isAvailable(this)
-            val fragmentPresent = if (canLaunch) isBiometricFragmentPresent() else true
+            val fragmentPresent = if (canLaunch && !useCredential) isBiometricFragmentPresent() else false
             when (
                 deferredBiometricLaunch.onTick(
                     token = token,
@@ -1038,6 +1057,14 @@ class MainActivity : FragmentActivity() {
                     fragmentPresent = fragmentPresent,
                 )
             ) {
+                DeferredBiometricLaunchStep.CLEANUP_ORPHAN_FRAGMENT_AND_WAIT -> {
+                    removeOrphanedBiometricFragmentIfSafe()
+                    mainLooperHandler.postDelayed(
+                        stepRunnable,
+                        BiometricDeferredLaunchController.POLL_INTERVAL_MS,
+                    )
+                }
+
                 DeferredBiometricLaunchStep.WAIT -> {
                     mainLooperHandler.postDelayed(
                         stepRunnable,
@@ -1090,30 +1117,41 @@ class MainActivity : FragmentActivity() {
         }
         val useOwnedCredentialActivity = Build.VERSION.SDK_INT < Build.VERSION_CODES.Q &&
             (preferDeviceCredential || !BiometricLock.canUseBiometricOnly(this))
+        // Explicit ConfirmDeviceCredential launches a separate system Activity via
+        // ActivityResultLauncher and NEVER touches BiometricFragment/BiometricViewModel,
+        // so launch it immediately without waiting on any BiometricFragment state.
+        if (useOwnedCredentialActivity) {
+            launchBiometricPromptNow(
+                title = title,
+                subtitle = subtitle,
+                preferDeviceCredential = true,
+            )
+            return
+        }
         // If an earlier BiometricPrompt terminal callback is still draining (including across
-        // configuration recreation via ViewModel-hosted tracker) OR the old BiometricFragment
-        // has not yet been removed from supportFragmentManager, NEVER construct B synchronously;
-        // defer cleanly on the Main Looper until both have settled.
+        // configuration recreation via ViewModel-hosted tracker) OR an old/orphaned BiometricFragment
+        // is still present in supportFragmentManager, NEVER construct B synchronously; defer
+        // cleanly on the Main Looper (cleaning up any orphan when awaiting == 0).
         if (viewModel.biometricPromptTracker.isAwaitingBiometricTerminalCallback() ||
             isBiometricFragmentPresent()
         ) {
             if (viewModel.biometricPromptTracker.isAwaitingBiometricTerminalCallback()) {
                 viewModel.biometricPromptTracker.requestPromptLaunch(
                     generation = viewModel.currentBiometricPromptGeneration(),
-                    ownedCredentialActivityLaunch = useOwnedCredentialActivity,
+                    ownedCredentialActivityLaunch = false,
                 )
             }
             scheduleDeferredBiometricLaunch(
                 title = title,
                 subtitle = subtitle,
-                useCredential = useOwnedCredentialActivity,
+                useCredential = false,
             )
             return
         }
         launchBiometricPromptNow(
             title = title,
             subtitle = subtitle,
-            preferDeviceCredential = preferDeviceCredential,
+            preferDeviceCredential = false,
         )
     }
 
@@ -1129,11 +1167,11 @@ class MainActivity : FragmentActivity() {
         }
         val useOwnedCredentialActivity = Build.VERSION.SDK_INT < Build.VERSION_CODES.Q &&
             (preferDeviceCredential || !BiometricLock.canUseBiometricOnly(this))
-        if (isBiometricFragmentPresent()) {
+        if (!useOwnedCredentialActivity && isBiometricFragmentPresent()) {
             scheduleDeferredBiometricLaunch(
                 title = title,
                 subtitle = subtitle,
-                useCredential = useOwnedCredentialActivity,
+                useCredential = false,
             )
             return
         }

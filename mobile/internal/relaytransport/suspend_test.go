@@ -898,3 +898,90 @@ func TestTransportTryLANUpgradeIfFencedAgainstSuspendAndEpochChange(t *testing.T
 		t.Fatalf("expected original Relay session to remain installed after aborted LAN upgrade")
 	}
 }
+
+func TestR7CallbacksRunOutsideDialMuAndMu(t *testing.T) {
+	hostKey, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	phoneKey, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	okHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	relaySrv := (&mockGatewayServer{key: hostKey, handler: okHandler}).start(t)
+	relayWS := "ws" + strings.TrimPrefix(relaySrv.URL, "http")
+	lanSrv := (&mockGatewayServer{key: hostKey, handler: okHandler}).start(t)
+	lanWS := "ws" + strings.TrimPrefix(lanSrv.URL, "http")
+
+	var tr *Transport
+	var (
+		routeCalls   atomic.Int32
+		eventCalls   atomic.Int32
+		welcomeCalls atomic.Int32
+		dialMuHeld   atomic.Bool
+		muHeld       atomic.Bool
+	)
+	checkUnlocked := func() {
+		if !tr.dialMu.TryLock() {
+			dialMuHeld.Store(true)
+		} else {
+			tr.dialMu.Unlock()
+		}
+		if !tr.mu.TryLock() {
+			muHeld.Store(true)
+		} else {
+			tr.mu.Unlock()
+		}
+	}
+
+	tr, err = NewTransport(TransportConfig{
+		HostPublicKey:     hostKey.Public,
+		PhoneKey:          phoneKey,
+		RelayEndpoints:    []string{relayWS},
+		PreferredRoute:    RouteAuto,
+		KeepaliveInterval: -1,
+		OnRouteChanged: func(tier, endpoint string) {
+			routeCalls.Add(1)
+			checkUnlocked()
+		},
+		OnRouteEvent: func(ev RouteEvent) {
+			eventCalls.Add(1)
+			checkUnlocked()
+		},
+		OnWelcome: func(w WelcomePayload) {
+			welcomeCalls.Add(1)
+			checkUnlocked()
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewTransport: %v", err)
+	}
+	defer func() { _ = tr.Close() }()
+
+	// 1. Initial dialCandidates path (EnsureConnected -> relay)
+	if _, err := tr.EnsureConnected(context.Background()); err != nil {
+		t.Fatalf("EnsureConnected: %v", err)
+	}
+	if routeCalls.Load() < 1 || eventCalls.Load() < 1 || welcomeCalls.Load() < 1 {
+		t.Fatalf("expected all callbacks on initial dial: route=%d event=%d welcome=%d",
+			routeCalls.Load(), eventCalls.Load(), welcomeCalls.Load())
+	}
+
+	// 2. TryLANUpgrade path (LAN upgrade)
+	tr.UpdateEndpoints([]string{lanWS}, nil, nil)
+	upgraded, _, err := tr.TryLANUpgrade(context.Background())
+	if err != nil || !upgraded {
+		t.Fatalf("TryLANUpgrade failed: upgraded=%v err=%v", upgraded, err)
+	}
+	if routeCalls.Load() < 2 || eventCalls.Load() < 2 || welcomeCalls.Load() < 2 {
+		t.Fatalf("expected all callbacks on LAN upgrade: route=%d event=%d welcome=%d",
+			routeCalls.Load(), eventCalls.Load(), welcomeCalls.Load())
+	}
+	if dialMuHeld.Load() || muHeld.Load() {
+		t.Fatalf("callbacks observed locked mutexes: dialMuHeld=%v muHeld=%v", dialMuHeld.Load(), muHeld.Load())
+	}
+}

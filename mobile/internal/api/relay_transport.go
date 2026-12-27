@@ -42,13 +42,14 @@ func buildRelayTransport(cfg ClientConfig, c *Client) (*relaytransport.Transport
 		RelaySPKIPins:         cfg.RelaySPKIPins,
 		RelayStaticPublicKeys: cfg.RelayStaticPublicKeys,
 		PreferredRoute:        cfg.PreferredRoute,
+		RouteSeqClock:         c.routeSeqClock,
 		OnRouteChanged: func(tier, endpoint string) {
 			if c != nil {
 				c.mu.Lock()
 				if c.useRelayTransportLocked() {
 					c.activeEndpoint = endpoint
 				}
-				c.routeSeq++
+				c.routeSeq = c.routeSeqClock.Add(1)
 				cb := c.onRouteChanged
 				c.mu.Unlock()
 				if cb != nil {
@@ -65,7 +66,7 @@ func buildRelayTransport(cfg ClientConfig, c *Client) (*relaytransport.Transport
 				if ev.RTTMs > 0 {
 					c.lastRTT = time.Duration(ev.RTTMs) * time.Millisecond
 				}
-				c.routeSeq++
+				c.routeSeq = c.routeSeqClock.Add(1)
 				cb := c.onRouteEvent
 				c.mu.Unlock()
 				if cb != nil {
@@ -336,12 +337,15 @@ func (c *Client) RouteStateSnapshot() ClientRouteSnapshot {
 		if activeEp == "" {
 			activeEp = base
 		}
+		if trSeq > seq {
+			seq = trSeq
+		}
 		return ClientRouteSnapshot{
 			Via:            via,
 			Tier:           tier,
 			Endpoint:       activeEp,
 			RelayEncrypted: true,
-			Seq:            seq + trSeq,
+			Seq:            seq,
 			Diag:           diag,
 		}
 	}
@@ -463,7 +467,7 @@ func (c *Client) tryLANUpgrade(ctx context.Context, canInstall func() bool, supp
 				c.lastRouteEvent = &evCopy
 				c.routeUpdatedAt = ev.Timestamp
 			}
-			c.routeSeq++
+			c.routeSeq = c.routeSeqClock.Add(1)
 			c.mu.Unlock()
 		}
 		return upgraded, diag, ev, err
@@ -518,7 +522,7 @@ func (c *Client) tryLANUpgrade(ctx context.Context, canInstall func() bool, supp
 	c.routeUpdatedAt = now
 	evCopy := ev
 	c.lastRouteEvent = &evCopy
-	c.routeSeq++
+	c.routeSeq = c.routeSeqClock.Add(1)
 	c.mu.Unlock()
 
 	if !suppressRouteCallbacks {
@@ -548,7 +552,7 @@ func (c *Client) SetRelayRoutes(manual string, urls []string) bool {
 	if _, ep := tr.ActiveRoute(); ep == "" && c.useRelayTransportLocked() {
 		c.activeEndpoint = ""
 		c.lastRTT = 0
-		c.routeSeq++
+		c.routeSeq = c.routeSeqClock.Add(1)
 	}
 	c.mu.Unlock()
 	return true
@@ -589,7 +593,7 @@ func (c *Client) PairViaRelay(ctx context.Context, invite, deviceName, platform 
 		c.baseURL = "https://mobile.invalid"
 	}
 	c.lastRTT = rtt
-	c.routeSeq++
+	c.routeSeq = c.routeSeqClock.Add(1)
 	cb := c.onRouteChanged
 	c.mu.Unlock()
 	if cb != nil {
@@ -707,7 +711,7 @@ func (c *Client) probeThreeTier(ctx context.Context, lanTimeout time.Duration) (
 		c.activeVia = "relay"
 		c.activeEndpoint = ep
 		c.lastRTT = rtt
-		c.routeSeq++
+		c.routeSeq = c.routeSeqClock.Add(1)
 		c.mu.Unlock()
 		if onRouteChanged != nil {
 			onRouteChanged(tier, ep)
@@ -863,7 +867,7 @@ func (c *Client) probeThreeTier(ctx context.Context, lanTimeout time.Duration) (
 		}
 		c.lastRouteEvent = &ev
 	}
-	c.routeSeq++
+	c.routeSeq = c.routeSeqClock.Add(1)
 	c.mu.Unlock()
 
 	if onRouteChanged != nil {

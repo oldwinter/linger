@@ -15,6 +15,7 @@ import kotlinx.serialization.json.encodeToJsonElement
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -2789,9 +2790,10 @@ class VoiceCallServiceAndLockScreenPolicyTest {
         assertTrue("Activity #2 deferred launch must be scheduled, NOT run synchronously", activity2DeferredScheduled)
         assertEquals("B must NOT be constructed synchronously inside A's callback", 1, biometricPromptConstructed)
 
-        // 5. Old BiometricFragment A is still attached on tick 1 -> WAIT; removes before tick 2 -> LAUNCH B!
+        // 5. Old BiometricFragment A is still attached on tick 1 (awaiting == 0) -> requests cleanup;
+        //    removes before tick 2 -> LAUNCH B!
         assertEquals(
-            DeferredBiometricLaunchStep.WAIT,
+            DeferredBiometricLaunchStep.CLEANUP_ORPHAN_FRAGMENT_AND_WAIT,
             activity2DeferController.onTick(
                 token = scheduleToken,
                 canLaunchNow = true,
@@ -2835,11 +2837,12 @@ class VoiceCallServiceAndLockScreenPolicyTest {
         assertFalse(tracker.isAwaitingBiometricTerminalCallback())
 
         val tok1 = controller.schedule(useCredential = false)
-        // Tick 1 & Tick 2: old BiometricFragment A still attached -> WAIT (never reuse A!)
+        // Tick 1: awaiting == 0 while old fragment still present -> CLEANUP_ORPHAN_FRAGMENT_AND_WAIT
         assertEquals(
-            DeferredBiometricLaunchStep.WAIT,
+            DeferredBiometricLaunchStep.CLEANUP_ORPHAN_FRAGMENT_AND_WAIT,
             controller.onTick(tok1, canLaunchNow = true, tracker = tracker, fragmentPresent = true),
         )
+        // Tick 2: still present while removal completes -> WAIT (never reuse A!)
         assertEquals(
             DeferredBiometricLaunchStep.WAIT,
             controller.onTick(tok1, canLaunchNow = true, tracker = tracker, fragmentPresent = true),
@@ -2854,7 +2857,11 @@ class VoiceCallServiceAndLockScreenPolicyTest {
         // Case 2: Old BiometricFragment fails to remove within bounded timeout -> ABORT safely (no stuck unlocking=true!)
         val tokTimeout = controller.schedule(useCredential = false)
         var unlocking = true
-        repeat(3) {
+        assertEquals(
+            DeferredBiometricLaunchStep.CLEANUP_ORPHAN_FRAGMENT_AND_WAIT,
+            controller.onTick(tokTimeout, canLaunchNow = true, tracker = tracker, fragmentPresent = true),
+        )
+        repeat(2) {
             assertEquals(
                 DeferredBiometricLaunchStep.WAIT,
                 controller.onTick(tokTimeout, canLaunchNow = true, tracker = tracker, fragmentPresent = true),
@@ -2888,5 +2895,90 @@ class VoiceCallServiceAndLockScreenPolicyTest {
             controller.onTick(tokFifo, canLaunchNow = true, tracker = tracker, fragmentPresent = false),
         )
         assertEquals(0L, tracker.awaitingBiometricTerminalAttemptId)
+    }
+
+    // --- Codex R7 Audit Regressions (P2-3) ---
+
+    @Test
+    fun `R8 P2-3 process-restored orphaned BiometricFragment cleans up cleanly ConfirmDeviceCredential never waits and live drain keeps full barrier`() {
+        // 1. Fresh ViewModel tracker after Android process death + restoration:
+        //    awaitingBiometricTerminalAttemptId == 0 while FragmentManager recreated an orphan BiometricFragment!
+        val restoredTracker = BiometricPromptRoundTripTracker()
+        val controller = BiometricDeferredLaunchController(maxPolls = 25)
+        var orphanPresent = true
+        var orphanCleanupCount = 0
+
+        val tokOrphan = controller.schedule(useCredential = false)
+        val step1 = controller.onTick(
+            token = tokOrphan,
+            canLaunchNow = true,
+            tracker = restoredTracker,
+            fragmentPresent = orphanPresent,
+        )
+        assertEquals(
+            "Orphaned BiometricFragment with awaiting==0 must trigger immediate cleanup (not 25 waits -> ABORT)",
+            DeferredBiometricLaunchStep.CLEANUP_ORPHAN_FRAGMENT_AND_WAIT,
+            step1,
+        )
+        orphanCleanupCount += 1
+        orphanPresent = false
+
+        val step2 = controller.onTick(
+            token = tokOrphan,
+            canLaunchNow = true,
+            tracker = restoredTracker,
+            fragmentPresent = orphanPresent,
+        )
+        assertEquals(DeferredBiometricLaunchStep.LAUNCH, step2)
+        assertEquals(1, orphanCleanupCount)
+        assertNotNull(restoredTracker.requestPromptLaunch(generation = 1L, ownedCredentialActivityLaunch = false))
+
+        // 2. ConfirmDeviceCredential (useCredential=true) MUST launch immediately even when an
+        //    orphaned BiometricFragment is present OR a previous biometric prompt A is draining!
+        val credTracker = BiometricPromptRoundTripTracker()
+        val liveA = checkNotNull(credTracker.requestPromptLaunch(generation = 5L, ownedCredentialActivityLaunch = false))
+        assertTrue(credTracker.onActivityStop(isChangingConfigurations = false))
+        assertTrue(credTracker.isAwaitingBiometricTerminalCallback())
+
+        val credLaunch = credTracker.requestPromptLaunch(generation = 6L, ownedCredentialActivityLaunch = true)
+        assertNotNull("ConfirmDeviceCredential must NEVER be blocked by awaiting biometric prompt A", credLaunch)
+        assertEquals(liveA.attemptId, credTracker.awaitingBiometricTerminalAttemptId)
+
+        val tokCred = controller.schedule(useCredential = true)
+        assertEquals(
+            "ConfirmDeviceCredential deferred tick must LAUNCH immediately even with orphan fragment present",
+            DeferredBiometricLaunchStep.LAUNCH,
+            controller.onTick(tokCred, canLaunchNow = true, tracker = credTracker, fragmentPresent = true),
+        )
+        // Delayed A callback still discards A without touching active ConfirmDeviceCredential launch!
+        val staleAOutcome = credTracker.onPromptTerminalCallback(attemptId = liveA.attemptId, succeeded = true)
+        assertNull(staleAOutcome.verifiedGeneration)
+        assertFalse(staleAOutcome.launchAttemptWasActive)
+        assertEquals(0L, credTracker.awaitingBiometricTerminalAttemptId)
+        assertTrue(credTracker.isAttemptActive(checkNotNull(credLaunch).attemptId))
+        assertEquals(
+            6L,
+            credTracker.onPromptTerminalCallback(attemptId = credLaunch.attemptId, succeeded = true).verifiedGeneration,
+        )
+
+        // 3. Live draining biometric prompt A (awaiting != 0) MUST NEVER trigger orphan cleanup
+        //    and MUST keep the full callback-drain + fragment-removal barrier before B launches!
+        val liveTracker = BiometricPromptRoundTripTracker()
+        val attemptA = checkNotNull(liveTracker.requestPromptLaunch(generation = 10L, ownedCredentialActivityLaunch = false))
+        assertTrue(liveTracker.onActivityStop(isChangingConfigurations = false))
+        assertNull(liveTracker.requestPromptLaunch(generation = 11L, ownedCredentialActivityLaunch = false))
+
+        val tokLive = controller.schedule(useCredential = false)
+        assertEquals(
+            "Live draining prompt A (awaiting != 0) MUST WAIT and never prematurely clean up fragment A",
+            DeferredBiometricLaunchStep.WAIT,
+            controller.onTick(tokLive, canLaunchNow = true, tracker = liveTracker, fragmentPresent = true),
+        )
+        // A's delayed success drains & is discarded -> fragment A removes -> B launches cleanly!
+        assertNull(liveTracker.onPromptTerminalCallback(attemptId = attemptA.attemptId, succeeded = true).verifiedGeneration)
+        assertEquals(
+            DeferredBiometricLaunchStep.LAUNCH,
+            controller.onTick(tokLive, canLaunchNow = true, tracker = liveTracker, fragmentPresent = false),
+        )
     }
 }

@@ -1351,12 +1351,38 @@ func snapshotClientRoute(clientRef *api.Client) *api.ClientRouteSnapshot {
 	return &snap
 }
 
-func (s *AppStore) snapshotRouteAndCompanionLocked(liveRoute *api.ClientRouteSnapshot) (relaytransport.RouteDiagnostics, *companion.ReadOnlySummary, int) {
-	routeDiagCopy := cloneRouteDiagnostics(s.routeDiag)
-	if !s.suspended && !s.biometricLocked && liveRoute != nil && liveRoute.Diag.ActiveTier != "" &&
-		liveRoute.Seq >= s.lastCommittedRouteSeq &&
-		(s.activeRouteTier == "" || liveRoute.Tier == s.activeRouteTier) {
-		routeDiagCopy = cloneRouteDiagnostics(liveRoute.Diag)
+type snapshotRouteFields struct {
+	activeVia       string
+	activeRouteTier string
+	activeEndpoint  string
+	relayEncrypted  bool
+	routeDiag       relaytransport.RouteDiagnostics
+}
+
+func (s *AppStore) snapshotRouteAndCompanionLocked(liveRoute *api.ClientRouteSnapshot) (snapshotRouteFields, *companion.ReadOnlySummary, int) {
+	rf := snapshotRouteFields{
+		activeVia:       s.activeVia,
+		activeRouteTier: s.activeRouteTier,
+		activeEndpoint:  s.activeEndpoint,
+		relayEncrypted:  s.relayEncrypted,
+		routeDiag:       cloneRouteDiagnostics(s.routeDiag),
+	}
+	if !s.suspended && !s.biometricLocked && s.relayPendingCode == "" &&
+		liveRoute != nil && liveRoute.Diag.ActiveTier != "" &&
+		liveRoute.Seq >= s.lastCommittedRouteSeq {
+		if liveRoute.Seq > s.lastCommittedRouteSeq {
+			// Project ALL route fields and diagnostics together from the exact
+			// same newer liveRoute snapshot so public fields and RouteDiagnostics
+			// can never mix endpoints or tiers (e.g. VPN A -> VPN B).
+			rf.activeVia = liveRoute.Via
+			rf.activeRouteTier = liveRoute.Tier
+			rf.activeEndpoint = liveRoute.Endpoint
+			rf.relayEncrypted = liveRoute.RelayEncrypted
+			rf.routeDiag = cloneRouteDiagnostics(liveRoute.Diag)
+		} else if (s.activeRouteTier == "" || liveRoute.Tier == s.activeRouteTier) &&
+			(s.activeEndpoint == "" || liveRoute.Endpoint == s.activeEndpoint) {
+			rf.routeDiag = cloneRouteDiagnostics(liveRoute.Diag)
+		}
 	}
 	var cloudStatusCopy *companion.ReadOnlySummary
 	if s.companionCloudStatus != nil {
@@ -1364,10 +1390,10 @@ func (s *AppStore) snapshotRouteAndCompanionLocked(liveRoute *api.ClientRouteSna
 		cloudStatusCopy = &cs
 	}
 	rttMs := s.rttMs
-	if !s.rttPinned && routeDiagCopy.RTTMs > 0 {
-		rttMs = int(routeDiagCopy.RTTMs)
+	if !s.rttPinned && rf.routeDiag.RTTMs > 0 {
+		rttMs = int(rf.routeDiag.RTTMs)
 	}
-	return routeDiagCopy, cloudStatusCopy, rttMs
+	return rf, cloudStatusCopy, rttMs
 }
 
 func (s *AppStore) applyClientRouteSnapshotLocked(snap api.ClientRouteSnapshot) bool {

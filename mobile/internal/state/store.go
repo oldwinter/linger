@@ -675,7 +675,7 @@ func (s *AppStore) Snapshot() Snapshot {
 		liveHandoffCopy = &lh
 	}
 
-	routeDiagCopy, cloudStatusCopy, rttMs := s.snapshotRouteAndCompanionLocked(liveRouteSnap)
+	routeFields, cloudStatusCopy, rttMs := s.snapshotRouteAndCompanionLocked(liveRouteSnap)
 	return Snapshot{
 		WorkspaceScope: session.Scope, WorkspaceGeneration: session.Generation, WorkspaceVerified: session.Verified,
 		ActiveTab:                  s.activeTab,
@@ -688,12 +688,12 @@ func (s *AppStore) Snapshot() Snapshot {
 		Suspended:                  s.suspended,
 		BiometricLocked:            s.biometricLocked,
 		RTTMs:                      rttMs,
-		ActiveVia:                  s.activeVia,
-		ActiveRouteTier:            s.activeRouteTier,
-		ActiveEndpoint:             s.activeEndpoint,
-		RelayEncrypted:             s.relayEncrypted,
+		ActiveVia:                  routeFields.activeVia,
+		ActiveRouteTier:            routeFields.activeRouteTier,
+		ActiveEndpoint:             routeFields.activeEndpoint,
+		RelayEncrypted:             routeFields.relayEncrypted,
 		RelayPendingCode:           s.relayPendingCode,
-		RouteDiagnostics:           routeDiagCopy,
+		RouteDiagnostics:           routeFields.routeDiag,
 		CompanionCloudStatus:       cloudStatusCopy,
 		PushStatus:                 s.pushStatus,
 		NeedsYouAvailable:          s.needsYouAvailable,

@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -263,6 +264,7 @@ type Client struct {
 	preferredRoute string
 	activeVia      string
 	activeEndpoint string
+	routeSeqClock  *atomic.Uint64
 	routeSeq       uint64
 	mode           AuthMode
 	token          string
@@ -378,6 +380,7 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		onRouteChanged: cfg.OnRouteChanged,
 		onRouteEvent:   cfg.OnRouteEvent,
 		onRTTUpdated:   cfg.OnRTTUpdated,
+		routeSeqClock:  &atomic.Uint64{},
 		transport:      transport,
 	}
 	relayTr, relayPrimaryURL, err := buildRelayTransport(cfg, c)
@@ -411,7 +414,7 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 	c.relayURL = relayPrimaryURL
 	c.activeVia = activeVia
 	c.activeEndpoint = activeEndpoint
-	c.routeSeq = 1
+	c.routeSeq = c.routeSeqClock.Add(1)
 	c.mode = mode
 	c.relayTransport = relayTr
 	rt := &clientRoundTripper{client: c}
