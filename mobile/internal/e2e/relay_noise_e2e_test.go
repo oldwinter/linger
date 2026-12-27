@@ -29,6 +29,23 @@ import (
 	"github.com/oldwinter/linger/mobile/internal/state"
 )
 
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
 type recordingTCPProxy struct {
 	ln     net.Listener
 	target string
@@ -185,7 +202,7 @@ func TestEndToEndRealRelayMobileGatewayNoiseFailoverAndPush(t *testing.T) {
 		"RELAY_PUSH_EXPO_ACCESS_TOKEN="+"expo_"+"e2e_access_tok",
 		"RELAY_PUSH_EXPO_URL="+fakeExpo.URL,
 	)
-	var relayLogs bytes.Buffer
+	var relayLogs syncBuffer
 	relayCmd.Stdout = &relayLogs
 	relayCmd.Stderr = &relayLogs
 	if err := relayCmd.Start(); err != nil {
@@ -217,7 +234,7 @@ func TestEndToEndRealRelayMobileGatewayNoiseFailoverAndPush(t *testing.T) {
 	if err != nil {
 		t.Fatalf("gw stdout pipe: %v", err)
 	}
-	var gwStderr bytes.Buffer
+	var gwStderr syncBuffer
 	gwCmd.Stderr = &gwStderr
 	if err := gwCmd.Start(); err != nil {
 		t.Fatalf("start mobilegateway testserver: %v", err)
@@ -258,7 +275,7 @@ func TestEndToEndRealRelayMobileGatewayNoiseFailoverAndPush(t *testing.T) {
 		DataDir:        t.TempDir(),
 		PushHTTPClient: tlsPushProxy.Client(),
 	})
-	defer store.Disconnect()
+	defer store.Close()
 
 	// === Scenario A: Noise_XK Pairing + Encrypted HTTP/SSE Tunnel + Relay Opacity ===
 	pairURI, err := discovery.FormatRelayPairingURI(discovery.RelayPairingPayload{
@@ -280,11 +297,18 @@ func TestEndToEndRealRelayMobileGatewayNoiseFailoverAndPush(t *testing.T) {
 		t.Fatalf("PairWithURI(relay): %v\nrelay logs:\n%s", err, relayLogs.String())
 	}
 
-	// Wait for testserver's 200ms simulated approval to transition store to PhaseConnected.
+	// Wait for post-approval activation and initial workspace hydration
+	// (identity verification, active API client, and SQLite workspace bind)
+	// before sending authenticated RPCs or configuring push grants.
 	waitCondition(t, 5*time.Second, func() bool {
 		snap := store.Snapshot()
-		return snap.Phase == state.PhaseConnected && snap.RelayEncrypted && snap.RelayPendingCode == ""
-	}, "AppStore to transition from pending to PhaseConnected over Noise_XK Relay")
+		return snap.Phase == state.PhaseConnected &&
+			snap.RelayEncrypted &&
+			snap.RelayPendingCode == "" &&
+			snap.WorkspaceVerified &&
+			store.Client() != nil &&
+			store.Cache() != nil
+	}, "AppStore to finish post-approval workspace hydration over Noise_XK Relay")
 
 	// Verify encrypted POST + Needs You GET + SSE roundtrip over REAL apps/relay.
 	const confidentialSecret = "E2EE_CONFIDENTIAL_PAYLOAD_778899"
