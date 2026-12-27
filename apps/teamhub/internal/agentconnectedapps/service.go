@@ -1448,9 +1448,6 @@ func mapToolErrorDetail(err error, operation string) *Error {
 			cause:      err,
 		}
 	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || isNetTimeoutError(err) {
-		return &Error{Code: "provider_unavailable", Message: "The connected app provider is unavailable", Retryable: true, cause: err}
-	}
 	if status, ok := composio.ErrorStatus(err); ok {
 		if retryAfter, rateLimited := structuredRateLimitDetails(err, status); rateLimited {
 			return &Error{
@@ -1480,6 +1477,9 @@ func mapToolErrorDetail(err error, operation string) *Error {
 		default:
 			return unavailableError(err)
 		}
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || isNetTimeoutError(err) {
+		return &Error{Code: "provider_unavailable", Message: "The connected app provider is unavailable", Retryable: true, cause: err}
 	}
 	return &Error{Code: "internal_error", Message: "TeamHub could not complete the connected app operation", Retryable: true, cause: err}
 }

@@ -509,6 +509,14 @@ func (cache *latestToolCache) ejectWaiter(flight *latestToolFlight, waiter *late
 	}
 }
 
+func (c *Client) withLatestToolTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	timeout := defaultSingleflightTimeout
+	if c != nil && c.httpClient != nil && c.httpClient.Timeout > 0 {
+		timeout = c.httpClient.Timeout
+	}
+	return context.WithTimeout(ctx, timeout)
+}
+
 // getLatestToolCached serves "latest" tool schemas from the epoch-scoped LRU
 // cache with waiter-tracked flight deduplication. Every caller (cache hit,
 // coalesced waiter, or flight leader) passes CheckRequestAuthorization at
@@ -538,10 +546,11 @@ func (c *Client) getLatestToolCached(ctx context.Context, toolSlug string) (Tool
 	}
 	authorize, _ := ctx.Value(requestAuthorizationKey{}).(func(context.Context) error)
 	if providerAttemptAuthorityFromContext(ctx) {
-		callCtx := ctx
+		callCtx, cancelCall := c.withLatestToolTimeout(ctx)
+		defer cancelCall()
 		if authorize != nil {
 			var skipped atomic.Bool
-			callCtx = WithRequestAuthorization(ctx, func(reqCtx context.Context) error {
+			callCtx = WithRequestAuthorization(callCtx, func(reqCtx context.Context) error {
 				if skipped.CompareAndSwap(false, true) {
 					return nil
 				}
@@ -562,10 +571,6 @@ func (c *Client) getLatestToolCached(ctx context.Context, toolSlug string) (Tool
 	flight := c.latestTools.flights[flightKey]
 	var waiter *latestToolFlightWaiter
 	if flight == nil {
-		timeout := defaultSingleflightTimeout
-		if c.httpClient != nil && c.httpClient.Timeout > 0 {
-			timeout = c.httpClient.Timeout
-		}
 		waiter = &latestToolFlightWaiter{
 			id:                1,
 			ctx:               ctx,
@@ -580,7 +585,7 @@ func (c *Client) getLatestToolCached(ctx context.Context, toolSlug string) (Tool
 			waiters:      []*latestToolFlightWaiter{waiter},
 		}
 		fetchBaseCtx := c.latestTools.withFlightRetryAuthorization(context.WithoutCancel(ctx), flight)
-		deadlineCtx, cancelDeadline := context.WithTimeout(fetchBaseCtx, timeout)
+		deadlineCtx, cancelDeadline := c.withLatestToolTimeout(fetchBaseCtx)
 		fetchCtx, cancelWaiters := context.WithCancel(deadlineCtx)
 		flight.deadlineCtx = deadlineCtx
 		flight.cancelWaiters = cancelWaiters
