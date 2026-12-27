@@ -1,0 +1,137 @@
+// @vitest-environment node
+import { describe, expect, it } from "vitest";
+
+import { buildOfflinePrintableHtml } from "./artifact-export-offline";
+import {
+  isSafeOfflineImageUrl,
+  sanitizeSvgForOfflineExport,
+  stripLingerPreviewScriptsFromHtml,
+  stripUnsafeCssUrls,
+} from "./artifact-export-sanitize";
+
+const SAFE_PNG_DATA_URI = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==";
+
+describe("offline artifact export sanitizer security hardening (node fallback)", () => {
+  it("runs without DOMParser in node environment", () => {
+    expect(typeof DOMParser).toBe("undefined");
+  });
+
+  it("strips CSS escapes, nested quotes, comments, @import, and image-set() in node environment", () => {
+    const dirtyCss = [
+      '.a { background: \\75rl("https://evil.test/escape.png"); }',
+      ".b { background: \\000075 rl('https://evil.test/pad.png'); }",
+      `.c { background: url("https://evil.test/a'b)c.png"); }`,
+      '.d { background: url(/* comment */ "https://evil.test/comment.png"); }',
+      '.d2 { background: u/*x*/rl("https://evil.test/comment-split.png"); }',
+      '@\\69mport "https://evil.test/esc-import.css";',
+      '@imp/*x*/ort "https://evil.test/comment-split-import.css";',
+      '@import "https://evil.test/semi;colon.css";',
+      '.e { background-image: image-set("https://evil.test/is.png" 1x); }',
+      '.e2 { background-image: im/*x*/age-set("https://evil.test/split-is.png" 1x); }',
+      '.f { background-image: -webkit-image-set(url("https://evil.test/wk.png") 1x); }',
+      '.g { background-image: \\69mage-set("https://evil.test/esc-is.png" 1x); }',
+      ".h { width: expr\\65ssion(alert(1)); }",
+      ".safe { fill: url(#localGrad); color: #111; }",
+    ].join("\n");
+
+    const cleanCss = stripUnsafeCssUrls(dirtyCss);
+    expect(cleanCss).not.toContain("evil.test");
+    expect(cleanCss).not.toContain("colon.css");
+    expect(cleanCss).not.toContain("alert(1)");
+    expect(cleanCss).toContain("url(#localGrad)");
+    expect(cleanCss).toContain("color: #111");
+
+    const html = `<html><head><style>${dirtyCss}</style></head><body><p style="background: &#x75;rl('https://evil.test/entity.png'); background-image: -webkit-image-set('https://evil.test/inline-wk.png' 1x)">Don't break prose</p></body></html>`;
+    const cleanHtml = stripLingerPreviewScriptsFromHtml(html);
+    expect(cleanHtml).toContain("Don't break prose");
+    expect(cleanHtml).not.toContain("evil.test");
+    expect(cleanHtml).not.toContain("colon.css");
+    expect(cleanHtml).not.toContain("alert(1)");
+
+    const printable = buildOfflinePrintableHtml({
+      content: html,
+      kind: "html",
+      title: "Node CSS Audit",
+    });
+    expect(printable).toContain("Don't break prose");
+    expect(printable).not.toContain("evil.test");
+  });
+
+  it("strips template subtrees, nested templates, and case-insensitive meta refresh in node environment", () => {
+    const dirtyHtml = [
+      "<p>Safe Body</p>",
+      '<meta charset="utf-8" />',
+      '<meta http-equiv="Refresh" content="0;url=https://evil.test/r1">',
+      '<meta http-equiv="  REFRESH  " content="0;url=https://evil.test/r2">',
+      '<meta http-equiv="&#x72;efresh" content="0;url=https://evil.test/r3">',
+      '<template><meta http-equiv="Refresh" content="0;url=https://evil.test/tpl"><script>evil()</script><img src="https://evil.test/tpl.png"></template>',
+      '<template><div><template><img src="https://evil.test/nested.png"><script>nested()</script></template></div></template>',
+      '<template shadowrootmode="open"><style>@import "https://evil.test/dsd.css";</style></template>',
+    ].join("");
+
+    const clean = stripLingerPreviewScriptsFromHtml(dirtyHtml);
+    expect(clean).toContain("Safe Body");
+    expect(clean).toContain('charset="utf-8"');
+    expect(clean).not.toContain("evil.test");
+    expect(clean).not.toMatch(/refresh/iu);
+    expect(clean).not.toMatch(/<script/iu);
+    expect(clean).not.toMatch(/shadowrootmode/iu);
+  });
+
+  it("strips SVG2 href, foreignObject, ping, and SVG animations in node fallback", () => {
+    const dirtySvg = `<svg xmlns="http://www.w3.org/2000/svg">
+      <rect width="10" height="10" fill="url(#localGrad)" />
+      <use href="#localIcon" />
+      <use href="https://evil.test/a.svg#x" />
+      <use href="//evil.test/proto.svg#x" />
+      <use href="relative-evil.svg#x" />
+      <image href="https://evil.test/px.png" />
+      <foreignObject width="100" height="40"><div xmlns="http://www.w3.org/1999/xhtml"><script>bad()</script></div></foreignObject>
+      <svg:foreignObject width="10" height="10">prefixedFo</svg:foreignObject>
+      <a href="#ok" ping="https://evil.test/ping"><set attributeName="href" to="javascript:alert(1)" /><animate attributeName="xlink:href" to="https://evil.test/anim" /><animateMotion onbegin="alert(2)" /><animateTransform type="scale" from="1" to="2" /></a>
+    </svg>`;
+
+    const cleanSvg = sanitizeSvgForOfflineExport(dirtySvg);
+    expect(cleanSvg).toContain("localGrad");
+    expect(cleanSvg).toContain("#localIcon");
+    expect(cleanSvg).not.toContain("evil.test");
+    expect(cleanSvg).not.toContain("relative-evil.svg");
+    expect(cleanSvg).not.toMatch(/foreignObject/iu);
+    expect(cleanSvg).not.toContain("prefixedFo");
+    expect(cleanSvg).not.toMatch(/\bping\s*=/iu);
+    expect(cleanSvg).not.toMatch(
+      /<(?:set|animate|animatemotion|animatetransform)\b/iu,
+    );
+    expect(cleanSvg).not.toMatch(/javascript:/iu);
+    expect(cleanSvg).not.toMatch(/onbegin/iu);
+  });
+
+  it("validates inlineImageDataUrl in node environment", () => {
+    for (const unsafe of [
+      "https://evil.test/track.png",
+      "javascript:alert(1)",
+      "data:image/svg+xml;base64,PHN2Zz4=",
+      "blob:javascript:alert(1)",
+    ]) {
+      expect(isSafeOfflineImageUrl(unsafe)).toBe(false);
+      const html = buildOfflinePrintableHtml({
+        content: "",
+        inlineImageDataUrl: unsafe,
+        kind: "image",
+        title: "Untrusted",
+      });
+      expect(html).not.toContain("<img");
+      expect(html).not.toContain("evil.test");
+      expect(html).not.toMatch(/javascript:/iu);
+      expect(html).not.toContain("data:image/svg+xml");
+    }
+
+    const safeHtml = buildOfflinePrintableHtml({
+      content: "",
+      inlineImageDataUrl: SAFE_PNG_DATA_URI,
+      kind: "image",
+      title: "Safe",
+    });
+    expect(safeHtml).toContain(`<img src="${SAFE_PNG_DATA_URI}"`);
+  });
+});
