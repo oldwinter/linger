@@ -157,6 +157,11 @@ import {
   type DesktopGlobalDictationApi,
 } from "./global-dictation-api.js";
 export * from "./global-dictation-api.js";
+import {
+  MEETING_CALL_DETECTOR_IPC,
+  type DesktopMeetingCallDetectorApi,
+} from "./meeting-call-detector-api.js";
+export * from "./meeting-call-detector-api.js";
 
 export type DesktopThemePreference = "system" | "light" | "dark";
 export type DesktopInterfaceMode = "simple" | "expert";
@@ -1188,6 +1193,7 @@ export interface LingerDesktopApi {
   readonly powerAwake?: DesktopPowerAwakeApi;
   readonly soulGrowth?: import("./soul-growth-lingerx.js").DesktopSoulGrowthApi;
   readonly globalDictation?: DesktopGlobalDictationApi;
+  readonly meetingCallDetector?: DesktopMeetingCallDetectorApi;
 }
 
 export interface DesktopLocalGatewayDisclosure {
@@ -1644,6 +1650,7 @@ export const IPC = {
   ...HAPTICS_IPC,
   ...POWER_AWAKE_IPC,
   ...GLOBAL_DICTATION_IPC,
+  ...MEETING_CALL_DETECTOR_IPC,
   setupTelemetryState: "setup-telemetry.state",
   setupTelemetryRespond: "setup-telemetry.respond",
 } as const;

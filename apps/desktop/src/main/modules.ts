@@ -8,6 +8,8 @@ import type {
   GlobalDictationStateSnapshot,
   HapticsStateSnapshot,
   IMessageStatus,
+  MeetingCallDetectorEvent,
+  MeetingCallDetectorStateSnapshot,
   PowerAwakeStateSnapshot,
   WatchPipDesktopState,
 } from "../shared/api.js";
@@ -161,6 +163,8 @@ export interface BusEvents {
   "world-radio.power": [event: WorldRadioPowerEvent];
   "watch-pip.changed": [state: WatchPipDesktopState];
   "global-dictation.changed": [state: GlobalDictationStateSnapshot];
+  "meeting-call-detector.changed": [state: MeetingCallDetectorStateSnapshot];
+  "meeting-call-detector.event": [event: MeetingCallDetectorEvent];
   "meeting-recording.changed": [active: boolean];
 }
 
