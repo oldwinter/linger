@@ -1,4 +1,3 @@
-import { spawn } from "node:child_process";
 import * as fs from "node:fs/promises";
 import { createHash } from "node:crypto";
 import {
@@ -20,6 +19,10 @@ import {
   createHostTeamHubWorkingCopyStateFiles,
   createHostTeamHubWorkspaceFiles,
 } from "./teamhub-workspace-files.js";
+import {
+  createWindowsFileLockRegistry,
+  runWithAttachedLockRelease,
+} from "./windows-file-lock.test-helper.js";
 
 const RECORD = `${"b".repeat(64)}.json`;
 
@@ -32,25 +35,37 @@ vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs/promises")>();
   return { ...actual, open: vi.fn(actual.open), rename: vi.fn(actual.rename) };
 });
+const actualHostFS = await vi.importActual<
+  typeof import("./host-file-system.js")
+>("./host-file-system.js");
 const actualFS =
   await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
 const platform = process.platform;
 const roots: string[] = [];
+const lockRegistry = createWindowsFileLockRegistry();
 const sha = (value: string) => createHash("sha256").update(value).digest("hex");
 afterEach(async () => {
   Object.defineProperty(process, "platform", { value: platform });
+  vi.useRealTimers();
+  vi.mocked(replaceHostFile)
+    .mockReset()
+    .mockImplementation(actualHostFS.replaceHostFile);
   vi.mocked(fs.open).mockReset().mockImplementation(actualFS.open);
   vi.mocked(fs.rename).mockReset().mockImplementation(actualFS.rename);
-  await Promise.all(
-    roots.splice(0).map((root) =>
-      rm(root, {
-        recursive: true,
-        force: true,
-        maxRetries: 10,
-        retryDelay: 50,
-      }),
-    ),
-  );
+  try {
+    await lockRegistry.releaseAll({ force: true });
+  } finally {
+    await Promise.all(
+      roots.splice(0).map((root) =>
+        rm(root, {
+          recursive: true,
+          force: true,
+          maxRetries: 10,
+          retryDelay: 50,
+        }),
+      ),
+    );
+  }
 });
 async function fixture(runtimeWorkspacePath?: string) {
   const root = await realpath(
@@ -229,9 +244,22 @@ describe("native TeamHub workspace paths", () => {
         throw Object.assign(new Error("sharing violation"), { code: "EBUSY" });
       return actualFS.open(...args);
     });
+    let clock = 0;
+    let retries = 0;
+    vi.mocked(replaceHostFile).mockImplementationOnce(
+      (source, destination, beforeReplace) =>
+        actualHostFS.replaceHostFile(source, destination, beforeReplace, {
+          sleep: async (ms) => {
+            retries += 1;
+            clock += ms;
+          },
+          now: () => clock,
+        }),
+    );
     await expect(
       f.files.install("book.xlsx", Buffer.from("second"), sha("first")),
     ).rejects.toMatchObject({ code: "file_in_use" });
+    expect(retries).toBeGreaterThan(2);
     expect(await readFile(target, "utf8")).toBe("first");
     expect(await readdir(f.workspace)).toEqual(["book.xlsx"]);
   });
@@ -273,31 +301,57 @@ describe("native TeamHub workspace paths", () => {
     expect(await readdir(f.workspace)).toEqual(["book.xlsx"]);
   });
 
-  it.runIf(process.platform === "win32").each([
-    { milliseconds: 1_000, expected: "second" },
-    { milliseconds: 6_000, expected: "first" },
-  ])(
-    "handles a real exclusive Windows lock for $milliseconds ms",
-    async ({ milliseconds, expected }) => {
+  it.runIf(process.platform === "win32")(
+    "recovers when a real exclusive Windows lock closes",
+    async () => {
       const f = await fixture();
       const target = path.join(f.workspace, "book.xlsx");
       await writeFile(target, "first");
-      const exited = await holdExclusiveWindowsFile(target, milliseconds);
-      try {
-        const installing = f.files.install(
-          "book.xlsx",
-          Buffer.from("second"),
-          sha("first"),
-        );
-        if (expected === "second") await installing;
-        else
-          await expect(installing).rejects.toMatchObject({
-            code: "file_in_use",
-          });
-      } finally {
-        await exited.wait;
-      }
-      expect(await readFile(target, "utf8")).toBe(expected);
+      let retries = 0;
+      const lock = await lockRegistry.holdWindowsFile(target);
+      const { exitCode } = await runWithAttachedLockRelease(
+        lock,
+        (triggerRelease) => {
+          vi.mocked(replaceHostFile).mockImplementationOnce(
+            (source, destination, beforeReplace) =>
+              actualHostFS.replaceHostFile(source, destination, beforeReplace, {
+                onRetry: () => {
+                  retries += 1;
+                  if (retries === 1) triggerRelease();
+                },
+              }),
+          );
+          return f.files.install(
+            "book.xlsx",
+            Buffer.from("second"),
+            sha("first"),
+          );
+        },
+      );
+      expect(retries).toBeGreaterThanOrEqual(1);
+      expect(exitCode).toBe(0);
+      expect(await readFile(target, "utf8")).toBe("second");
+      expect(await readdir(f.workspace)).toEqual(["book.xlsx"]);
+    },
+    20_000,
+  );
+
+  it.runIf(process.platform === "win32")(
+    "reports file_in_use while a real exclusive Windows lock stays open",
+    async () => {
+      const f = await fixture();
+      const target = path.join(f.workspace, "book.xlsx");
+      await writeFile(target, "first");
+      const lock = await lockRegistry.holdWindowsFile(target);
+      const { exitCode } = await runWithAttachedLockRelease(lock, () =>
+        expect(
+          f.files.install("book.xlsx", Buffer.from("second"), sha("first")),
+        ).rejects.toMatchObject({
+          code: "file_in_use",
+        }),
+      );
+      expect(exitCode).toBe(0);
+      expect(await readFile(target, "utf8")).toBe("first");
       expect(await readdir(f.workspace)).toEqual(["book.xlsx"]);
     },
     20_000,
@@ -327,38 +381,3 @@ describe("native TeamHub workspace paths", () => {
     );
   });
 });
-
-async function holdExclusiveWindowsFile(target: string, milliseconds: number) {
-  const child = spawn(
-    path.win32.join(
-      process.env.SystemRoot ?? "C:\\Windows",
-      "System32",
-      "WindowsPowerShell",
-      "v1.0",
-      "powershell.exe",
-    ),
-    [
-      "-NoLogo",
-      "-NoProfile",
-      "-NonInteractive",
-      "-Command",
-      `$ErrorActionPreference = 'Stop'; $f = [IO.File]::Open($env:HOLD_PATH, 'Open', 'Read', 'None'); try { [Console]::Out.WriteLine('held'); Start-Sleep -Milliseconds ${milliseconds} } finally { $f.Close() }`,
-    ],
-    { env: { ...process.env, HOLD_PATH: target }, windowsHide: true },
-  );
-  const wait = new Promise<void>((resolve, reject) => {
-    child.once("error", reject);
-    child.once("exit", (code) =>
-      code === 0
-        ? resolve()
-        : reject(new Error(`Lock holder exited with ${code}`)),
-    );
-  });
-  await Promise.race([
-    new Promise<void>((resolve) => child.stdout.once("data", () => resolve())),
-    wait.then(() => {
-      throw new Error("Lock holder exited before acquiring the file");
-    }),
-  ]);
-  return { wait };
-}

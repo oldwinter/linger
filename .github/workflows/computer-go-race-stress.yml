@@ -67,5 +67,5 @@ jobs:
             echo "::error::Invalid count '$STRESS_COUNT': expected an integer between 1 and 50."
             exit 1
           fi
-          echo "Running CGO_ENABLED=1 go test -race -trimpath -count=${STRESS_COUNT} -timeout 25m ${TARGET_PACKAGES}"
-          CGO_ENABLED=1 go test -race -trimpath -count="$STRESS_COUNT" -timeout 25m "$TARGET_PACKAGES"
+          echo "Running GORACE=\"\${GORACE:-atexit_sleep_ms=0}\" CGO_ENABLED=1 go test -race -trimpath -count=${STRESS_COUNT} -timeout 25m ${TARGET_PACKAGES}"
+          GORACE="${GORACE:-atexit_sleep_ms=0}" CGO_ENABLED=1 go test -race -trimpath -count="$STRESS_COUNT" -timeout 25m "$TARGET_PACKAGES"
