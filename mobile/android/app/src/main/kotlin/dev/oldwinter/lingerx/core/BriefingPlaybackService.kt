@@ -565,9 +565,13 @@ class BriefingPlaybackService : Service() {
             focusGuard?.abandon()
             hasAudioFocus = false
         }
+        // D3: Clear controller autoPlayRequested & isPlaying synchronously on Main BEFORE updating
+        // runtime to PAUSED so pausing during an uncached load immediately allows core suspension.
+        BriefingPlaybackBridge.currentCallbacks()?.let { cb ->
+            runCatching { cb.onBriefingPlayingChangedFromService(false) }
+        }
         currentSnapshot = currentSnapshot.copy(phase = BriefingPlaybackPhase.PAUSED)
         BriefingPlaybackBridge.updateRuntime { it.copy(snapshot = currentSnapshot) }
-        BriefingPlaybackBridge.dispatchOnMain { it.onBriefingPlayingChangedFromService(false) }
         if (!publishOrUpdateForegroundNotification()) {
             stopPlaybackService(notifyController = true)
         }
@@ -576,7 +580,16 @@ class BriefingPlaybackService : Service() {
     private fun applyCommand(command: BriefingPlaybackCommand, startId: Int? = null) {
         val transition = BriefingPlaybackPolicy.reduce(currentSnapshot, command)
         when (transition.effect) {
-            BriefingTransitionEffect.NONE -> Unit
+            BriefingTransitionEffect.NONE -> {
+                if (command == BriefingPlaybackCommand.PAUSE ||
+                    command == BriefingPlaybackCommand.AUDIO_BECOMING_NOISY ||
+                    command == BriefingPlaybackCommand.AUDIO_FOCUS_LOST
+                ) {
+                    BriefingPlaybackBridge.currentCallbacks()?.let { cb ->
+                        runCatching { cb.onBriefingPlayingChangedFromService(false) }
+                    }
+                }
+            }
 
             BriefingTransitionEffect.START_OR_RESUME_AUDIO -> {
                 val mp = mediaPlayer
@@ -590,19 +603,26 @@ class BriefingPlaybackService : Service() {
             }
 
             BriefingTransitionEffect.ADVANCE_NEXT_CHAPTER -> {
-                currentSnapshot = transition.next
-                BriefingPlaybackBridge.updateRuntime { it.copy(snapshot = currentSnapshot) }
+                // D3: Invoke controller chapter advance BEFORE transitioning runtime PLAYING -> LOADING
+                // so companion.briefing atomically publishes (audioLoading=true, autoPlayRequested=true)
+                // and background core suspension NEVER fires prematurely before the fetch starts!
                 val advanced = BriefingPlaybackBridge.currentCallbacks()?.onBriefingNextChapterFromService() ?: false
                 if (!advanced) {
                     pauseMediaPlayer(abandonFocus = true)
-                } else if (!publishOrUpdateForegroundNotification()) {
-                    stopPlaybackService(startId, notifyController = true)
+                } else {
+                    currentSnapshot = transition.next
+                    BriefingPlaybackBridge.updateRuntime { it.copy(snapshot = currentSnapshot) }
+                    if (!publishOrUpdateForegroundNotification()) {
+                        stopPlaybackService(startId, notifyController = true)
+                    }
                 }
             }
 
             BriefingTransitionEffect.REWIND_OR_PREVIOUS_CHAPTER -> {
                 val posMs = runCatching { mediaPlayer?.currentPosition?.toLong() ?: 0L }.getOrDefault(0L)
-                BriefingPlaybackBridge.dispatchOnMain { it.onBriefingPreviousChapterFromService(posMs) }
+                BriefingPlaybackBridge.currentCallbacks()?.let { cb ->
+                    runCatching { cb.onBriefingPreviousChapterFromService(posMs) }
+                }
             }
 
             BriefingTransitionEffect.STOP_AND_RELEASE -> {

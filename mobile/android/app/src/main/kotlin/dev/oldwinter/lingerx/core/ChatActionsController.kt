@@ -386,6 +386,8 @@ class ChatActionsController internal constructor(
         }
         if (replacingStageJob != null) {
             if (!uploadJobs.replace(item.localId, replacingStageJob, job)) {
+                // D9: Cancel unstarted lazy uploadJob immediately on handoff cancellation so 0 children leak.
+                job.cancel()
                 if (item.stagedPath.isNotBlank()) runCatching { File(item.stagedPath).delete() }
                 return
             }

@@ -4,12 +4,16 @@ import dev.oldwinter.lingerx.core.ActionResponseDto
 import dev.oldwinter.lingerx.core.CoreBridgeJson
 import dev.oldwinter.lingerx.core.DocsController
 import dev.oldwinter.lingerx.core.DocsGateway
+import dev.oldwinter.lingerx.core.WorkspaceAccessState
 import dev.oldwinter.lingerx.core.WorkspaceController
 import dev.oldwinter.lingerx.core.WorkspaceGateway
 import dev.oldwinter.lingerx.core.WorkspaceListResponseDto
 import dev.oldwinter.lingerx.core.WorkspaceSummaryDto
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.encodeToJsonElement
 import org.junit.Assert.assertEquals
@@ -443,5 +447,64 @@ class FoldablePosturePolicyTest {
         assertEquals(240f, narrowSingle.startPaddingDp, 0.01f)
         assertEquals(0f, narrowSingle.endPaddingDp, 0.01f)
         assertEquals(240f, narrowSingle.paneWidthDp, 0.01f)
+    }
+
+    @Test
+    fun d7_r4_inFlightEnsureWorkspacesLoadedDeduplicatesSameEntryTokenAndSettlesReady() = runBlocking {
+        val listCalls = AtomicInteger(0)
+        val firstListStarted = CompletableDeferred<Unit>()
+        val releaseFirstList = CompletableDeferred<Unit>()
+        val gateway = object : WorkspaceGateway {
+            override val isActive: Boolean = true
+            override fun dispatch(type: String, payload: JsonElement?): ActionResponseDto = when (type) {
+                "workspace.list" -> {
+                    val callNum = listCalls.incrementAndGet()
+                    if (callNum == 1) {
+                        firstListStarted.complete(Unit)
+                        runBlocking { releaseFirstList.await() }
+                        ActionResponseDto(
+                            ok = true,
+                            data = CoreBridgeJson.encodeToJsonElement(
+                                WorkspaceListResponseDto(
+                                    workspaces = listOf(
+                                        WorkspaceSummaryDto(id = "ws_a", name = "Alpha", displayPath = "/repo/alpha"),
+                                    ),
+                                ),
+                            ),
+                        )
+                    } else {
+                        ActionResponseDto(ok = false, code = "NOT_CONNECTED")
+                    }
+                }
+                else -> ActionResponseDto(ok = true)
+            }
+        }
+        val controller = WorkspaceController(
+            scope = CoroutineScope(Dispatchers.Unconfined),
+            gateway = gateway,
+            ioDispatcher = Dispatchers.Default,
+            mainDispatcher = Dispatchers.Unconfined,
+        )
+
+        // 1. Start load for entryToken=1
+        controller.ensureWorkspacesLoaded(initialCwd = "/repo/alpha", entryToken = 1L)
+        firstListStarted.await()
+        assertTrue(controller.state.value.loadingWorkspaces)
+        assertFalse(controller.state.value.workspacesLoaded)
+
+        // 2. Call ensureWorkspacesLoaded again with SAME entryToken=1 while first request is still in-flight!
+        controller.ensureWorkspacesLoaded(initialCwd = "/repo/alpha", entryToken = 1L)
+        assertEquals("In-flight ensureWorkspacesLoaded for same entryToken MUST be deduplicated", 1, listCalls.get())
+
+        // 3. Release first load and verify controller settles cleanly to READY with ws_a!
+        releaseFirstList.complete(Unit)
+        var attempts = 0
+        while (controller.state.value.loadingWorkspaces && attempts++ < 100) {
+            Thread.sleep(10)
+        }
+        assertEquals(1, listCalls.get())
+        assertEquals(WorkspaceAccessState.READY, controller.state.value.accessState)
+        assertTrue(controller.state.value.workspacesLoaded)
+        assertEquals("ws_a", controller.state.value.selectedWorkspaceId)
     }
 }

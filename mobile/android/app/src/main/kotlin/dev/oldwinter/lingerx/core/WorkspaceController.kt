@@ -110,14 +110,15 @@ class WorkspaceController(
 
     /**
      * Loads workspaces and consumes [initialCwd] strictly ONCE per navigation entry ([entryToken]),
-     * preserving manually switched workspaces, active file, diff, tree path, and search state
-     * across foldable posture and nav-rail breakpoint transitions (P1-7 + D7).
+     * deduplicating both in-flight (`loadingWorkspaces == true`) and completed loads for the same
+     * [entryToken] so crossing foldable/nav-rail breakpoints mid-load never cancels the active
+     * request or overwrites user selections (P1-7 + D7).
      */
     fun ensureWorkspacesLoaded(initialCwd: String? = null, entryToken: Long = 0L) {
         val cur = _state.value
         val cleanCwd = initialCwd?.trim().orEmpty()
         if (entryToken > 0L) {
-            if (entryToken == consumedEntryToken && cur.workspacesLoaded) {
+            if (entryToken == consumedEntryToken && (cur.workspacesLoaded || cur.loadingWorkspaces)) {
                 return
             }
             consumedEntryToken = entryToken
@@ -127,7 +128,7 @@ class WorkspaceController(
             loadWorkspaces(initialCwd)
             return
         }
-        if (cur.workspacesLoaded && cur.activeWorkspace != null &&
+        if (((cur.workspacesLoaded && cur.activeWorkspace != null) || cur.loadingWorkspaces) &&
             (cleanCwd.isEmpty() || cleanCwd == lastConsumedDefaultCwd)
         ) {
             return

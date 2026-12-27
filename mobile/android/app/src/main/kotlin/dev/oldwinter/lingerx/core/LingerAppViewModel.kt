@@ -738,6 +738,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                     forceVoiceCallReconcile()
                 }
             }
+            draftTouchRegistry.clearPrefix(hostDraftPrefix(hostId))
             drafts.clearPrefix(hostDraftPrefix(hostId))
         },
         onBiometricLocked = {
@@ -943,15 +944,26 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
 
         override fun onBriefingNextChapterFromService(): Boolean {
             val cur = companion.briefing.value
-            val servicePlaying = BriefingPlaybackBridge.runtime.value.snapshot.phase == BriefingPlaybackPhase.PLAYING
-            return companion.nextBriefingChapter(autoPlay = cur.isPlaying || cur.autoPlayRequested || servicePlaying)
+            val runtimePhase = BriefingPlaybackBridge.runtime.value.snapshot.phase
+            val shouldAutoPlay = BriefingPlaybackPolicy.shouldAutoPlayOnChapterNavigation(
+                runtimePhase = runtimePhase,
+                controllerPlaying = cur.isPlaying,
+                controllerAutoPlayRequested = cur.autoPlayRequested,
+            )
+            return companion.nextBriefingChapter(autoPlay = shouldAutoPlay)
         }
 
         override fun onBriefingPreviousChapterFromService(currentPositionMs: Long) {
             val cur = companion.briefing.value
+            val runtimePhase = BriefingPlaybackBridge.runtime.value.snapshot.phase
+            val shouldAutoPlay = BriefingPlaybackPolicy.shouldAutoPlayOnChapterNavigation(
+                runtimePhase = runtimePhase,
+                controllerPlaying = cur.isPlaying,
+                controllerAutoPlayRequested = cur.autoPlayRequested,
+            )
             companion.previousBriefingChapter(
                 currentChapterPosMs = currentPositionMs,
-                autoPlay = cur.isPlaying || cur.autoPlayRequested,
+                autoPlay = shouldAutoPlay,
             )
         }
 
@@ -985,11 +997,19 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 reconcileBriefingBackgroundPlayback(bState)
             }
         }
-        // D3: Keep core awake while foreground briefing playback is active in background, and
-        // suspend immediately once playback pauses/stops while backgrounded.
+        // D3: Drive core suspension from combined (BriefingPlaybackBridge.runtime, companion.briefing)
+        // so pausing mid-load suspends immediately and background NEXT/PREV fetches never suspend prematurely.
         viewModelScope.launch {
-            BriefingPlaybackBridge.runtime
-                .map { it.snapshot.phase }
+            combine(
+                BriefingPlaybackBridge.runtime.map { it.snapshot.phase }.distinctUntilChanged(),
+                companion.briefing.map { it.audioLoading to it.autoPlayRequested }.distinctUntilChanged(),
+            ) { phase, (loading, autoPlay) ->
+                BriefingPlaybackPolicy.shouldKeepCoreActiveForBriefing(
+                    runtimePhase = phase,
+                    audioLoading = loading,
+                    autoPlayRequested = autoPlay,
+                )
+            }
                 .distinctUntilChanged()
                 .collect {
                     reconcileCoreSuspension(fromLifecycleEdge = false)
@@ -2999,7 +3019,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         if (!origin.canWriteRoom(roomId)) return
         draftId(roomId, origin)?.let { key ->
             drafts.edit(key, text)
-            draftTouchRegistry.markTouched(key, drafts.open(key))
+            draftTouchRegistry.recordWrite(key, drafts.open(key), text)
         }
         roomDetailsCache[roomId]?.let { cached ->
             roomDetailsCache[roomId] = cached.copy(draft = text)
@@ -3115,9 +3135,11 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             return
         }
         val draftKeyForRoom = if (clearComposerDraft) draftId(roomId, origin) else null
+        val editorAtSend = draftKeyForRoom?.let(drafts::open)
         val onResult = draftKeyForRoom?.let { key ->
             val handler = drafts.sending(key)
-            draftTouchRegistry.markTouched(key, drafts.open(key))
+            val editor = editorAtSend ?: drafts.open(key)
+            draftTouchRegistry.recordWrite(key, editor, "")
             handler
         }
         val cleanClientMsgId = clientMessageId?.trim()?.takeIf { it.isNotEmpty() }
@@ -3134,6 +3156,11 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             it.identityKey() == origin.identityKey() && it.canWriteRoom(roomId)
         }, observe = { result ->
             onResult?.invoke(result)
+            if (!result.ok && draftKeyForRoom != null && editorAtSend != null &&
+                draftTouchRegistry.isTouched(draftKeyForRoom, editorAtSend)
+            ) {
+                draftTouchRegistry.recordWrite(draftKeyForRoom, editorAtSend, editorAtSend.value)
+            }
             observe?.invoke(result)
         }, observeAlways = { result, dispatchedToCore ->
             observeAlways?.invoke(result, dispatchedToCore)
@@ -4434,10 +4461,9 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         }
         if (!shareConfirmInFlight.compareAndSet(false, true)) return
 
-        // D1 + D2: Resolve draft key strictly from verified live core snapshot and bind hydration
-        // check to the live editor instance identity (so LRU-evicted rooms always hydrate from disk).
+        // D1 + D2: Resolve draft key strictly from verified live core snapshot, consult
+        // authoritative in-process latest writes before IO, and recheck current live editor after IO.
         val keyForDraft = draftId(roomId, origin)
-        val editorState = keyForDraft?.let(drafts::open)
         val cachedFallback = roomDetailsCache[roomId]?.draft
             ?: origin.activeRoomDetail?.takeIf { it.roomId == roomId }?.draft
             ?: ""
@@ -4445,10 +4471,11 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch {
             try {
                 // P1-1 + D1: Hydrate target room's persisted draft on IO whenever this live editor
-                // instance has not been explicitly edited yet (including reopened LRU-evicted rooms).
+                // instance has not been explicitly edited yet, beating ScopedDrafts LRU flush races
+                // and preserving concurrent typing on live or replaced editors after IO.
                 val existingDraft = SystemShareIntentPolicy.resolveHydratedShareDraft(
                     draftKey = keyForDraft,
-                    editorState = editorState,
+                    openCurrentEditor = { keyForDraft?.let(drafts::open) },
                     touchRegistry = draftTouchRegistry,
                     cachedFallback = cachedFallback,
                     readPersisted = { key ->
@@ -4613,28 +4640,13 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             accountId = state.core.identity?.account?.id ?: state.core.activeHost?.accountId,
         )
 
-    private fun evaluateSystemShareGate(state: LingerUiState): SystemShareGateDecision {
-        // D8: Preserve same-host cold-start verifyingHost shares even while biometricLocked == true!
-        val reconnectPending = !state.core.demoMode && isStartupReconnectPending(
+    private fun evaluateSystemShareGate(state: LingerUiState): SystemShareGateDecision =
+        evaluateSystemShareGate(
             state = state,
             startupHostCandidate = startupHost.get(),
             reconnectInFlight = startupReconnectInFlight.get(),
             reconnectTargetHost = startupReconnectHost.get(),
-            allowWhileBiometricLocked = true,
         )
-        val startupPending = !state.core.demoMode &&
-            (reconnectPending || (state.nativeCoreActive && state.core.activeHost != null && !state.roomsHydratedForAlerts))
-        val signedIn = state.core.demoMode ||
-            (state.core.activeHost != null && !state.core.pairingEnded && state.core.hasWorkspaceOwner())
-        return SystemShareIntentPolicy.resolveGateDecision(
-            biometricLocked = state.core.biometricLocked,
-            restricted = state.restricted,
-            workspaceBlocked = state.workspaceBlocked,
-            isSignedIn = signedIn,
-            isStartupPending = startupPending,
-            isStartupReconnectPending = reconnectPending,
-        )
-    }
 
     private fun reconcilePendingSystemShare(state: LingerUiState) {
         val held = stashedSystemShare
@@ -5397,10 +5409,11 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         if (state.workspaceBlocked || state.restricted || state.core.pairingEnded || state.core.biometricLocked) {
             return false
         }
-        val phase = runtime.snapshot.phase
-        return phase == BriefingPlaybackPhase.PLAYING ||
-            (phase == BriefingPlaybackPhase.LOADING && bState.autoPlayRequested) ||
-            (runtime.snapshot.isActive && bState.audioLoading && bState.autoPlayRequested)
+        return BriefingPlaybackPolicy.shouldKeepCoreActiveForBriefing(
+            runtimePhase = runtime.snapshot.phase,
+            audioLoading = bState.audioLoading,
+            autoPlayRequested = bState.autoPlayRequested,
+        )
     }
 
     private fun reconcileCoreSuspension(fromLifecycleEdge: Boolean) {
@@ -5753,9 +5766,9 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 val phaseAllowed = state.core.phase in setOf("connecting", "reconnecting", "connected")
                 return hostStillValid && verifyingSame && activeSame && phaseAllowed
             }
-            // D8: While biometricLocked == true on cold start, WorkspaceSnapshot.merge holds
-            // verifyingHost non-null until unlock even if connectSavedHostIfIdle hasn't launched yet.
-            if (allowWhileBiometricLocked && state.core.biometricLocked && state.verifyingHost != null) {
+            // D8: Preserve a valid non-expired same-host verifyingHost across BOTH biometric-locked
+            // cold start AND the immediate post-unlock window before workspace hydration settles.
+            if (allowWhileBiometricLocked && state.verifyingHost != null) {
                 val phaseAllowed = state.core.phase in setOf("connecting", "reconnecting", "connected")
                 if (!phaseAllowed) return false
                 if (targetHost != null) {
@@ -5805,6 +5818,52 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 state.verifyingHost == null &&
                 !state.core.biometricLocked &&
                 !state.busy
+        }
+
+        /**
+         * Pure share-gate evaluator (D8):
+         * - Preserves a valid same-host cold-start `verifyingHost` across lock (`HOLD_PENDING_LOCKED`)
+         *   AND immediately upon biometric unlock (`HOLD_PENDING_RECONNECT`) until hydration settles.
+         * - Immediately rejects locked `expired` or `unpaired` sessions without a valid `verifyingHost`
+         *   (`REJECT_SIGNED_OUT`) instead of holding stale shares behind the lock screen.
+         */
+        internal fun evaluateSystemShareGate(
+            state: LingerUiState,
+            startupHostCandidate: HostProfileDto?,
+            reconnectInFlight: Boolean,
+            reconnectTargetHost: HostProfileDto? = startupHostCandidate,
+        ): SystemShareGateDecision {
+            val reconnectPending = !state.core.demoMode && isStartupReconnectPending(
+                state = state,
+                startupHostCandidate = startupHostCandidate,
+                reconnectInFlight = reconnectInFlight,
+                reconnectTargetHost = reconnectTargetHost,
+                allowWhileBiometricLocked = true,
+            )
+            val activeNonExpiredHost = state.core.activeHost != null &&
+                !state.core.pairingEnded &&
+                state.core.phase != "expired"
+            val startupPending = !state.core.demoMode && (
+                reconnectPending || (
+                    state.nativeCoreActive &&
+                        activeNonExpiredHost &&
+                        !state.roomsHydratedForAlerts
+                    )
+                )
+            val signedIn = state.core.demoMode || (
+                activeNonExpiredHost && (
+                    state.core.hasWorkspaceOwner() ||
+                        state.core.biometricLocked
+                    )
+                )
+            return SystemShareIntentPolicy.resolveGateDecision(
+                biometricLocked = state.core.biometricLocked,
+                restricted = state.restricted,
+                workspaceBlocked = state.workspaceBlocked,
+                isSignedIn = signedIn,
+                isStartupPending = startupPending,
+                isStartupReconnectPending = reconnectPending,
+            )
         }
 
         /**

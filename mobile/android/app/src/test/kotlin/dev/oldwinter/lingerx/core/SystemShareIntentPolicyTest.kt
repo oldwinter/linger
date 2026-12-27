@@ -1,9 +1,13 @@
 package dev.oldwinter.lingerx.core
 
 import android.content.Intent
+import androidx.compose.runtime.mutableStateOf
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
@@ -475,7 +479,7 @@ class SystemShareIntentPolicyTest {
         // 4. resolveHydratedShareDraft MUST hydrate "unsent" from persisted store before merging "share"!
         val hydrated = SystemShareIntentPolicy.resolveHydratedShareDraft(
             draftKey = keyA,
-            editorState = stateA2,
+            openCurrentEditor = { stateA2 },
             touchRegistry = touchRegistry,
             readPersisted = { key -> backingStore[key] },
         )
@@ -487,7 +491,7 @@ class SystemShareIntentPolicyTest {
         backingStore[keyA] = nearCap
         val hydratedLarge = SystemShareIntentPolicy.resolveHydratedShareDraft(
             draftKey = keyA,
-            editorState = stateA2,
+            openCurrentEditor = { stateA2 },
             touchRegistry = touchRegistry,
             readPersisted = { key -> backingStore[key] },
         )
@@ -497,17 +501,95 @@ class SystemShareIntentPolicyTest {
 
         // 6. Explicit live clear (same instance still touched) does NOT resurrect old disk draft.
         reopenedDrafts.edit(keyA, "")
-        touchRegistry.markTouched(keyA, stateA2)
+        touchRegistry.recordWrite(keyA, stateA2, "")
         assertEquals(
             "",
             SystemShareIntentPolicy.resolveHydratedShareDraft(
                 draftKey = keyA,
-                editorState = stateA2,
+                openCurrentEditor = { stateA2 },
                 touchRegistry = touchRegistry,
                 readPersisted = { "stale_disk" },
             ),
         )
         delayedRestore.cancel()
+    }
+
+    @Test
+    fun d1_r4_lruEvictionBeatsStaleDiskFlushAndPostIoLiveEditorRecheckWins() = runBlocking {
+        // Probe (a): Edit room A to "unsent", evict with 64 other editors while disk still holds
+        // stale "previous" (queued LRU flush not yet written) -> share "share" MUST produce "unsent\n\nshare"!
+        val disk = LinkedHashMap<String, String>()
+        val keyA = "draft.h.host1.roomA"
+        disk[keyA] = "previous"
+
+        val scope = CoroutineScope(Dispatchers.Unconfined)
+        val drafts = ScopedDrafts(
+            scope = scope,
+            read = { null }, // simulates pending async restore
+            write = { _, _ -> /* simulates queued LRU flush that hasn't landed on disk yet */ },
+            io = Dispatchers.Unconfined,
+            debounceMs = 0L,
+            maxEditors = 64,
+        )
+        val registry = DraftEditorTouchRegistry()
+
+        // User edits room A to "unsent" (authoritative latest write recorded synchronously)
+        drafts.edit(keyA, "unsent")
+        val initialEditorA = drafts.open(keyA)
+        registry.recordWrite(keyA, initialEditorA, "unsent")
+
+        // Open 64 other rooms -> evicts room A from ScopedDrafts LRU while disk still holds "previous"
+        for (i in 1..64) {
+            drafts.open("draft.h.host1.room_$i")
+        }
+        val reopenedEditorA = drafts.open(keyA)
+        assertTrue("Reopened editor after 64-room eviction must be distinct", reopenedEditorA !== initialEditorA)
+        assertEquals("previous", disk[keyA])
+
+        val resolvedAfterEviction = SystemShareIntentPolicy.resolveHydratedShareDraft(
+            draftKey = keyA,
+            openCurrentEditor = { drafts.open(keyA) },
+            touchRegistry = registry,
+            readPersisted = { key -> disk[key] },
+        )
+        assertEquals("unsent", resolvedAfterEviction)
+        assertEquals(
+            "unsent\n\nshare",
+            SystemShareIntentPolicy.mergeSharedTextIntoDraft(resolvedAfterEviction, "share"),
+        )
+
+        // Probe (b): Cold-process IO read of "stored" in flight; live editor is replaced and typed into
+        // with "new typing" before IO returns -> final base MUST be "new typing" (NOT stale "stored")!
+        val coldRegistry = DraftEditorTouchRegistry()
+        val keyCold = "draft.h.host1.roomCold"
+        var currentLiveEditor = mutableStateOf("")
+        val ioStarted = CompletableDeferred<Unit>()
+        val allowIoReturn = CompletableDeferred<Unit>()
+
+        val deferredBase = async {
+            SystemShareIntentPolicy.resolveHydratedShareDraft(
+                draftKey = keyCold,
+                openCurrentEditor = { currentLiveEditor },
+                touchRegistry = coldRegistry,
+                readPersisted = {
+                    ioStarted.complete(Unit)
+                    allowIoReturn.await()
+                    "stored"
+                },
+            )
+        }
+        ioStarted.await()
+        // Replace live editor instance AND type "new typing" while IO is still in flight
+        val replacementEditor = mutableStateOf("new typing")
+        currentLiveEditor = replacementEditor
+        allowIoReturn.complete(Unit)
+
+        val resolvedAfterConcurrentEdit = deferredBase.await()
+        assertEquals("new typing", resolvedAfterConcurrentEdit)
+        assertEquals(
+            "new typing\n\nshare",
+            SystemShareIntentPolicy.mergeSharedTextIntoDraft(resolvedAfterConcurrentEdit, "share"),
+        )
     }
 
     @Test
@@ -733,5 +815,197 @@ class SystemShareIntentPolicyTest {
         assertEquals(ComposerUploadStatus.UPLOADED, uploads[0].status)
         assertEquals("up_inline_1", uploads[0].uploadId)
         assertTrue(isComposerSendEnabled("See attached", uploads))
+    }
+
+    @Test
+    fun d8_r4_lockedColdVerifyingHostUnlockContinuityAndLockedExpiredUnpairedImmediateReject() {
+        val savedHost = HostProfileDto(id = "h1", name = "Studio", accountId = "acc_1", tenantId = "ten_1")
+        val identity = CurrentIdentityDto(
+            actors = listOf(ActorDto(id = "act_1", tenantId = "ten_1", kind = "human")),
+            account = AccountRefDto(id = "acc_1"),
+        )
+
+        // 1. Cold-start locked verifyingHost (even with reconnectInFlight=false & startupHostCandidate=null)
+        val lockedColdVerifying = LingerUiState(
+            nativeCoreActive = true,
+            verifyingHost = savedHost.copy(accountId = null),
+            core = CoreScopeDto(
+                phase = "connecting",
+                biometricLocked = true,
+                activeHost = null,
+                demoMode = false,
+            ),
+            settingsScope = SettingsScopeDto(hosts = emptyList()),
+        )
+        assertEquals(
+            SystemShareGateDecision.HOLD_PENDING_LOCKED,
+            LingerAppViewModel.evaluateSystemShareGate(
+                state = lockedColdVerifying,
+                startupHostCandidate = null,
+                reconnectInFlight = false,
+                reconnectTargetHost = null,
+            ),
+        )
+
+        // 2. Immediate biometric unlock BEFORE post-unlock hydration clears verifyingHost -> MUST HOLD_PENDING_RECONNECT!
+        val unlockedBeforeHydration = lockedColdVerifying.copy(
+            core = lockedColdVerifying.core.copy(biometricLocked = false),
+        )
+        assertEquals(
+            SystemShareGateDecision.HOLD_PENDING_RECONNECT,
+            LingerAppViewModel.evaluateSystemShareGate(
+                state = unlockedBeforeHydration,
+                startupHostCandidate = null,
+                reconnectInFlight = false,
+                reconnectTargetHost = null,
+            ),
+        )
+
+        // 3. Hydrated same host settles -> SHOW_PICKER!
+        val hydratedSameHost = LingerUiState(
+            nativeCoreActive = true,
+            verifyingHost = null,
+            roomsHydratedForAlerts = true,
+            core = CoreScopeDto(
+                phase = "connected",
+                biometricLocked = false,
+                activeHost = savedHost,
+                tenantId = "ten_1",
+                identity = identity,
+                workspaceVerified = true,
+                workspaceScope = "scope_1",
+                workspaceGeneration = 1uL,
+            ),
+            settingsScope = SettingsScopeDto(hosts = listOf(savedHost), activeHost = savedHost),
+        )
+        assertEquals(
+            SystemShareGateDecision.SHOW_PICKER,
+            LingerAppViewModel.evaluateSystemShareGate(
+                state = hydratedSameHost,
+                startupHostCandidate = null,
+                reconnectInFlight = false,
+                reconnectTargetHost = null,
+            ),
+        )
+
+        // 4. Locked EXPIRED without verifyingHost (both with and without activeHost) -> REJECT_SIGNED_OUT immediately!
+        val lockedExpiredWithHost = LingerUiState(
+            nativeCoreActive = true,
+            verifyingHost = null,
+            core = CoreScopeDto(
+                phase = "expired",
+                biometricLocked = true,
+                activeHost = savedHost,
+                demoMode = false,
+            ),
+            settingsScope = SettingsScopeDto(hosts = listOf(savedHost), activeHost = savedHost),
+        )
+        assertEquals(
+            SystemShareGateDecision.REJECT_SIGNED_OUT,
+            LingerAppViewModel.evaluateSystemShareGate(
+                state = lockedExpiredWithHost,
+                startupHostCandidate = savedHost,
+                reconnectInFlight = false,
+                reconnectTargetHost = savedHost,
+            ),
+        )
+        assertEquals(
+            SystemShareGateDecision.REJECT_SIGNED_OUT,
+            LingerAppViewModel.evaluateSystemShareGate(
+                state = lockedExpiredWithHost.copy(core = lockedExpiredWithHost.core.copy(activeHost = null)),
+                startupHostCandidate = null,
+                reconnectInFlight = false,
+                reconnectTargetHost = null,
+            ),
+        )
+
+        // 5. Locked UNPAIRED without verifyingHost -> REJECT_SIGNED_OUT immediately!
+        val lockedUnpaired = LingerUiState(
+            nativeCoreActive = true,
+            verifyingHost = null,
+            core = CoreScopeDto(
+                phase = "disconnected",
+                biometricLocked = true,
+                activeHost = null,
+                demoMode = false,
+            ),
+            settingsScope = SettingsScopeDto(hosts = emptyList(), activeHost = null),
+        )
+        assertEquals(
+            SystemShareGateDecision.REJECT_SIGNED_OUT,
+            LingerAppViewModel.evaluateSystemShareGate(
+                state = lockedUnpaired,
+                startupHostCandidate = null,
+                reconnectInFlight = false,
+                reconnectTargetHost = null,
+            ),
+        )
+    }
+
+    @Test
+    fun d9_r4_cancelledLazyUploadHandoffCancelsUnstartedUploadJobWithZeroLeakedChildren() = runBlocking {
+        val parentJob = SupervisorJob()
+        val controllerScope = CoroutineScope(parentJob + Dispatchers.Unconfined)
+        val fakeGateway = object : ChatActionsGateway {
+            override val isActive: Boolean = true
+            override fun dispatch(type: String, payload: JsonObject): ActionResponseDto =
+                ActionResponseDto(ok = true)
+        }
+        val controller = ChatActionsController(
+            scope = controllerScope,
+            isNativeCoreActive = { true },
+            refreshScopes = {},
+            gatewayProvider = { fakeGateway },
+            ioDispatcher = Dispatchers.Unconfined,
+            mainDispatcher = Dispatchers.Unconfined,
+        )
+
+        // Intercept the exact replaceUploadItem transition (stagedPath non-blank) BEFORE startUploadJob
+        // calls uploadJobs.replace(id, stageJob, uploadJob), cancelling 3 uploads mid-handoff!
+        val observerScope = CoroutineScope(Dispatchers.Unconfined)
+        val observerJob = observerScope.launch {
+            controller.uiState.collect { ui ->
+                ui.uploadsFor("r1")
+                    .filter { it.stagedPath.isNotBlank() && it.status == ComposerUploadStatus.UPLOADING }
+                    .forEach { item ->
+                        controller.cancelOrRemoveUpload("r1", item.localId)
+                    }
+            }
+        }
+
+        repeat(3) { idx ->
+            val tmp = File.createTempFile("handoff_cancel_$idx", ".bin").apply {
+                writeText("payload_$idx")
+                deleteOnExit()
+            }
+            controller.stageAndUploadWithStager(
+                roomId = "r1",
+                defaultMediaType = "application/octet-stream",
+                tooLargeMessage = "Too large",
+                readFailedMessage = "Read failed",
+                onError = {},
+                initialDisplayLabel = "file_$idx.bin",
+                stageBlock = {
+                    Result.success(
+                        StagedUriCopyOutcome(
+                            filename = "file_$idx.bin",
+                            mediaType = "application/octet-stream",
+                            sizeBytes = tmp.length(),
+                            stagedFile = tmp,
+                        ),
+                    )
+                },
+            )
+        }
+
+        observerJob.cancel()
+        assertTrue("Expected 0 remaining upload chips", controller.uiState.value.uploadsFor("r1").isEmpty())
+        val remainingChildren = parentJob.children.toList()
+        assertEquals(
+            "Expected 0 leaked lazy/active child jobs after 3 cancelled handoffs, found $remainingChildren",
+            0,
+            remainingChildren.size,
+        )
+        parentJob.cancel()
     }
 }

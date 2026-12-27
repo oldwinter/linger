@@ -126,18 +126,34 @@ enum class SystemShareGateDecision {
 
 /**
  * Tracks explicit user edits strictly by live [MutableState] editor instance identity (`===`)
- * rather than string keys (D1). If [ScopedDrafts] evicts a room from its 64-entry LRU and a
- * subsequent `open(key)` allocates a new editor instance, [isTouched] returns `false`, forcing
- * persisted-draft hydration before merging a system share.
+ * AND maintains an authoritative in-process map of the latest written draft per canonical key
+ * (D1). If [ScopedDrafts] evicts a room from its 64-entry LRU before its queued IO flush hits
+ * disk, [latestKnownDraft] returns the authoritative in-process draft without racing the flush.
  */
 class DraftEditorTouchRegistry {
     private val lock = Any()
     private val refs = HashMap<String, WeakReference<MutableState<String>>>()
+    private val latestKnownDrafts = HashMap<String, String>()
 
     fun markTouched(key: String, editorState: MutableState<String>) {
         if (key.isBlank()) return
         synchronized(lock) {
             refs[key] = WeakReference(editorState)
+        }
+    }
+
+    fun recordWrite(key: String, editorState: MutableState<String>, text: String) {
+        if (key.isBlank()) return
+        synchronized(lock) {
+            refs[key] = WeakReference(editorState)
+            latestKnownDrafts[key] = text
+        }
+    }
+
+    fun latestKnownDraft(key: String): String? {
+        if (key.isBlank()) return null
+        synchronized(lock) {
+            return latestKnownDrafts[key]
         }
     }
 
@@ -149,9 +165,18 @@ class DraftEditorTouchRegistry {
         }
     }
 
+    fun clearPrefix(prefix: String) {
+        if (prefix.isBlank()) return
+        synchronized(lock) {
+            refs.keys.removeAll { it.startsWith(prefix) }
+            latestKnownDrafts.keys.removeAll { it.startsWith(prefix) }
+        }
+    }
+
     fun clear() {
         synchronized(lock) {
             refs.clear()
+            latestKnownDrafts.clear()
         }
     }
 }
@@ -406,14 +431,16 @@ object SystemShareIntentPolicy {
         if (restricted) {
             return SystemShareGateDecision.REJECT_SIGNED_OUT
         }
+        // D8: Reject expired or unpaired sessions immediately even while biometricLocked == true
+        // when there is neither a signed-in session nor a pending reconnect/startup hydration.
+        if (!isSignedIn && !isStartupPending) {
+            return SystemShareGateDecision.REJECT_SIGNED_OUT
+        }
         if (biometricLocked) {
             return SystemShareGateDecision.HOLD_PENDING_LOCKED
         }
         if (isStartupPending) {
             return SystemShareGateDecision.HOLD_PENDING_RECONNECT
-        }
-        if (!isSignedIn) {
-            return SystemShareGateDecision.REJECT_SIGNED_OUT
         }
         return SystemShareGateDecision.SHOW_PICKER
     }
@@ -549,31 +576,53 @@ object SystemShareIntentPolicy {
     /**
      * Hydrates the target room's persisted draft before merging a system share whenever the live
      * editor instance has NOT been explicitly touched in this session (including freshly reopened
-     * editors evicted from [ScopedDrafts]'s 64-entry LRU, D1). Re-checks live editor state after IO
-     * so concurrent user edits win cleanly.
+     * editors evicted from [ScopedDrafts]'s 64-entry LRU, D1):
+     * 1. First consults [touchRegistry]'s authoritative in-process latest-written map so an evicted
+     *    editor NEVER races [ScopedDrafts]'s queued LRU flush on disk.
+     * 2. Falls back to [readPersisted] on IO only for cold-process keys with no in-process write.
+     * 3. After IO completes, re-opens and re-checks the CURRENT live editor (`openCurrentEditor`)
+     *    and [touchRegistry] so concurrent edits or replaced editor instances always win over stale disk data.
      */
     suspend fun resolveHydratedShareDraft(
         draftKey: String?,
-        editorState: MutableState<String>?,
+        openCurrentEditor: () -> MutableState<String>?,
         touchRegistry: DraftEditorTouchRegistry,
         cachedFallback: String = "",
         readPersisted: suspend (String) -> String?,
     ): String {
-        val beforeIoValue = editorState?.value.orEmpty()
-        val touchedBeforeIo = draftKey != null && editorState != null && touchRegistry.isTouched(draftKey, editorState)
+        val initialEditor = openCurrentEditor()
+        val beforeIoValue = initialEditor?.value.orEmpty()
+        val touchedBeforeIo = draftKey != null && initialEditor != null && touchRegistry.isTouched(draftKey, initialEditor)
         if (beforeIoValue.isNotEmpty() || touchedBeforeIo) {
             return beforeIoValue
         }
         if (draftKey == null) {
             return cachedFallback
         }
+        // D1: Authoritative in-process latest-written draft beats queued ScopedDrafts LRU flush!
+        val knownBeforeIo = touchRegistry.latestKnownDraft(draftKey)
+        if (knownBeforeIo != null) {
+            return knownBeforeIo
+        }
+
         val persisted = runCatching { readPersisted(draftKey) }.getOrNull().orEmpty()
-        if (editorState != null) {
-            if (touchRegistry.isTouched(draftKey, editorState)) {
-                return editorState.value
+
+        // D1: Re-check authoritative writes AND current live editor instance after IO completes.
+        val knownAfterIo = touchRegistry.latestKnownDraft(draftKey)
+        if (knownAfterIo != null) {
+            return knownAfterIo
+        }
+        val currentEditor = openCurrentEditor()
+        if (currentEditor != null) {
+            if (touchRegistry.isTouched(draftKey, currentEditor)) {
+                return currentEditor.value
             }
-            val afterIoValue = editorState.value
-            if (afterIoValue != beforeIoValue && afterIoValue.isNotEmpty()) {
+            val afterIoValue = currentEditor.value
+            if (currentEditor !== initialEditor) {
+                if (afterIoValue.isNotEmpty()) {
+                    return afterIoValue
+                }
+            } else if (afterIoValue != beforeIoValue && afterIoValue.isNotEmpty()) {
                 return afterIoValue
             }
         }

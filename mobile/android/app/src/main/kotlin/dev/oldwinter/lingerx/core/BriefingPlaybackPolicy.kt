@@ -360,6 +360,36 @@ object BriefingPlaybackPolicy {
     ): Boolean = hasGuard && requestResult.getOrDefault(false)
 
     /**
+     * Pure background core-continuity predicate driven by combined
+     * `(BriefingPlaybackBridge.runtime.phase, companion.briefing.{audioLoading, autoPlayRequested})`
+     * (D3):
+     * - Returns `true` while audio is actively `PLAYING`, OR while a chapter intended to play
+     *   (`audioLoading && autoPlayRequested`) is being fetched (including background `NEXT`/`PREV`).
+     * - Immediately returns `false` on `PAUSED`/`STOPPED`/`IDLE` once `!(audioLoading && autoPlayRequested)`
+     *   so background suspension preserves idle battery hygiene even when pausing mid-load.
+     */
+    fun shouldKeepCoreActiveForBriefing(
+        runtimePhase: BriefingPlaybackPhase,
+        audioLoading: Boolean,
+        autoPlayRequested: Boolean,
+    ): Boolean = runtimePhase == BriefingPlaybackPhase.PLAYING ||
+        (audioLoading && autoPlayRequested)
+
+    /**
+     * Determines whether a background/notification chapter navigation (`NEXT`/`PREV`) should
+     * request auto-play on the target chapter so `autoPlayRequested = true` is set atomically
+     * alongside `audioLoading = true` BEFORE `runtime.phase` leaves `PLAYING` (D3).
+     */
+    fun shouldAutoPlayOnChapterNavigation(
+        runtimePhase: BriefingPlaybackPhase,
+        controllerPlaying: Boolean,
+        controllerAutoPlayRequested: Boolean,
+    ): Boolean = runtimePhase == BriefingPlaybackPhase.PLAYING ||
+        runtimePhase == BriefingPlaybackPhase.LOADING ||
+        controllerPlaying ||
+        controllerAutoPlayRequested
+
+    /**
      * Resolves lock-screen notification visibility and redacted public copy.
      *
      * Whenever [lockScreenHideSensitive], [biometricLocked], [biometricLockEnabled], or

@@ -739,4 +739,115 @@ class BriefingPlaybackPolicyTest {
         assertEquals(BriefingTrackSyncCommand.START_OR_UPDATE_TRACK, afterReset.command)
         assertEquals(1L, coordinator.lastConsumedReloadToken)
     }
+
+    @Test
+    fun d3_r4_combinedBriefingSuspensionPausesMidLoadImmediatelyAndNextNeverSuspendsBeforeFetch(): Unit = runBlocking {
+        // Schedule (a): PAUSED during an uncached chapter load (clearing autoPlayRequested=false) ->
+        // shouldKeepCoreActiveForBriefing MUST immediately flip to false so background core suspends!
+        val manifest = BriefingManifestDto(
+            id = "brief_suspend_1",
+            title = "Evening Brief",
+            style = "duo",
+            audioFormat = "audio/wav",
+            chapters = listOf(
+                BriefingChapterDto(index = 0, title = "Ch 1"),
+                BriefingChapterDto(index = 1, title = "Ch 2"),
+            ),
+        )
+        val ch1FetchStarted = CompletableDeferred<Unit>()
+        val ch1FetchRelease = CompletableDeferred<Unit>()
+        val scope = CoroutineScope(Dispatchers.Unconfined)
+        val controller = CompanionSurfacesController(
+            scope = scope,
+            isNativeCoreActive = { true },
+            showToast = { _, _ -> },
+            strings = { "err" },
+            gateway = object : CompanionSurfacesGateway {
+                override fun dispatch(type: String, payload: JsonElement?): ActionResponseDto = when (type) {
+                    "briefing.latest" -> ActionResponseDto(
+                        ok = true,
+                        data = CoreBridgeJson.encodeToJsonElement(
+                            BriefingLatestResponseDto(session = BriefingSessionDto(manifest = manifest)),
+                        ),
+                    )
+                    "briefing.chapterAudio" -> {
+                        val idx = (payload as? JsonObject)?.get("chapter_index")?.jsonPrimitive?.content?.toInt() ?: 0
+                        if (idx == 1) {
+                            ch1FetchStarted.complete(Unit)
+                            runBlocking { ch1FetchRelease.await() }
+                        }
+                        ActionResponseDto(
+                            ok = true,
+                            data = CoreBridgeJson.encodeToJsonElement(
+                                BriefingChapterAudioDto(path = "/cache/ch_$idx.wav", mime = "audio/wav"),
+                            ),
+                        )
+                    }
+                    else -> ActionResponseDto(ok = true)
+                }
+            },
+            ioDispatcher = Dispatchers.Default,
+            mainDispatcher = Dispatchers.Unconfined,
+        )
+
+        controller.loadBriefingLatest()
+        // Wait for briefing.latest on Dispatchers.Default
+        var attempts = 0
+        while (controller.briefing.value.manifest == null && attempts++ < 100) {
+            Thread.sleep(10)
+        }
+        assertEquals("brief_suspend_1", controller.briefing.value.manifest?.id)
+
+        // Schedule (b): Resumed NEXT while PLAYING (even if controller.autoPlayRequested was previously false after pause+resume):
+        // shouldAutoPlayOnChapterNavigation MUST return true, and invoking nextBriefingChapter BEFORE transitioning runtime
+        // to LOADING sets (audioLoading=true, autoPlayRequested=true) atomically so core NEVER suspends prematurely!
+        controller.setBriefingPlaying(false) // clears autoPlayRequested=false
+        val autoPlayForNext = BriefingPlaybackPolicy.shouldAutoPlayOnChapterNavigation(
+            runtimePhase = BriefingPlaybackPhase.PLAYING,
+            controllerPlaying = false,
+            controllerAutoPlayRequested = controller.briefing.value.autoPlayRequested,
+        )
+        assertTrue(autoPlayForNext)
+        assertTrue(controller.nextBriefingChapter(autoPlay = autoPlayForNext))
+        ch1FetchStarted.await()
+
+        val duringNextFetch = controller.briefing.value
+        assertTrue(duringNextFetch.audioLoading)
+        assertTrue(duringNextFetch.autoPlayRequested)
+        val keepActiveDuringNext = BriefingPlaybackPolicy.shouldKeepCoreActiveForBriefing(
+            runtimePhase = BriefingPlaybackPhase.LOADING,
+            audioLoading = duringNextFetch.audioLoading,
+            autoPlayRequested = duringNextFetch.autoPlayRequested,
+        )
+        assertTrue("Resumed NEXT entering LOADING MUST keep core active during fetch", keepActiveDuringNext)
+        assertFalse(
+            AppSuspendPolicy.shouldSuspendCore(
+                appInBackground = true,
+                hasActiveVoiceCall = false,
+                hasActiveBriefingPlayback = keepActiveDuringNext,
+            ),
+        )
+
+        // Now user taps PAUSE while uncached chapter 1 load is STILL in flight:
+        // clearing autoPlayRequested=false alongside runtime PAUSED MUST immediately flip shouldKeepCoreActiveForBriefing=false!
+        controller.setBriefingPlaying(false)
+        val afterMidLoadPause = controller.briefing.value
+        assertTrue(afterMidLoadPause.audioLoading)
+        assertFalse(afterMidLoadPause.autoPlayRequested)
+        val keepActiveAfterPause = BriefingPlaybackPolicy.shouldKeepCoreActiveForBriefing(
+            runtimePhase = BriefingPlaybackPhase.PAUSED,
+            audioLoading = afterMidLoadPause.audioLoading,
+            autoPlayRequested = afterMidLoadPause.autoPlayRequested,
+        )
+        assertFalse("PAUSED during uncached load MUST allow background core suspension", keepActiveAfterPause)
+        assertTrue(
+            AppSuspendPolicy.shouldSuspendCore(
+                appInBackground = true,
+                hasActiveVoiceCall = false,
+                hasActiveBriefingPlayback = keepActiveAfterPause,
+            ),
+        )
+
+        ch1FetchRelease.complete(Unit)
+    }
 }
