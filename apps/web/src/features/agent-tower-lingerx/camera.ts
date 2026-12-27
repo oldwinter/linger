@@ -6,6 +6,25 @@ export interface Focus {
   room: string | null;
 }
 export const overview: Focus = { floor: null, room: null };
+export interface Detail {
+  kind: "desk" | "cabinet";
+  center: T.Vector3;
+}
+
+export function detailFraming(
+  detail: Detail,
+  aspect: number,
+  perspective: boolean,
+) {
+  const desk = detail.kind === "desk";
+  const width = desk ? 3.13 : 3.83;
+  const height = desk ? 1.92 : 1.75;
+  return {
+    center: detail.center,
+    size: Math.max(height, width / aspect) * (perspective ? 1.09 : 1),
+    fov: 23,
+  };
+}
 export function framing(
   plan: Plan,
   focus: Focus,
@@ -50,10 +69,21 @@ export class Camera {
   private zoom = 1;
   private desiredYaw = 0.19;
   private desiredPitch = 0.19;
+  private detail?: {
+    kind: Detail["kind"];
+    yaw: number;
+    pitch: number;
+    zoom: number;
+  };
+  private crop = 0;
+  distance = 0;
   focus = overview;
   perspective = false;
   get current() {
     return this.perspective ? this.cinema : this.ortho;
+  }
+  get focused() {
+    return !!this.detail && this.crop > 0.97;
   }
   reset(focus: Focus) {
     this.focus = focus;
@@ -62,6 +92,19 @@ export class Camera {
     this.desiredYaw = focus.room ? 0.13 : 0.19;
   }
   orbit(dx: number, dy: number) {
+    if (this.detail) {
+      this.detail.yaw = T.MathUtils.clamp(
+        this.detail.yaw - dx * 0.003,
+        -0.2,
+        0.2,
+      );
+      this.detail.pitch = T.MathUtils.clamp(
+        this.detail.pitch + dy * 0.003,
+        0.11,
+        0.4,
+      );
+      return;
+    }
     this.desiredYaw = T.MathUtils.clamp(
       this.desiredYaw - dx * 0.006,
       -1.22,
@@ -74,26 +117,54 @@ export class Camera {
     );
   }
   dolly(delta: number) {
+    if (this.detail) {
+      this.detail.zoom = T.MathUtils.clamp(
+        this.detail.zoom * Math.exp(-delta * 0.001),
+        0.8,
+        1.13,
+      );
+      return;
+    }
     this.zoom = T.MathUtils.clamp(
       this.zoom * Math.exp(-delta * 0.001),
       0.72,
       3.6,
     );
   }
-  update(plan: Plan, aspect: number, dt: number, reduce: boolean) {
+  update(
+    plan: Plan,
+    aspect: number,
+    dt: number,
+    reduce: boolean,
+    detail?: Detail,
+  ) {
     const k = !this.size || reduce ? 1 : 1 - Math.exp(-dt * 7);
-    this.yaw += (this.desiredYaw - this.yaw) * k;
-    this.pitch += (this.desiredPitch - this.pitch) * k;
-    const { center, size, fov } = framing(
-      plan,
-      this.focus,
-      aspect,
-      this.yaw,
-      this.pitch,
-      this.perspective,
-    );
-    this.size += (size / this.zoom - this.size) * k;
+    if (this.detail?.kind !== detail?.kind) {
+      const desk = detail?.kind === "desk";
+      this.detail = detail
+        ? {
+            kind: detail.kind,
+            yaw: desk ? 0.095 : 0.061,
+            pitch: desk ? 0.27 : 0.202,
+            zoom: 1,
+          }
+        : undefined;
+    }
+    this.yaw += ((this.detail?.yaw ?? this.desiredYaw) - this.yaw) * k;
+    this.pitch += ((this.detail?.pitch ?? this.desiredPitch) - this.pitch) * k;
+    const { center, size, fov } = detail
+      ? detailFraming(detail, aspect, this.perspective)
+      : framing(
+          plan,
+          this.focus,
+          aspect,
+          this.yaw,
+          this.pitch,
+          this.perspective,
+        );
+    this.size += (size / (this.detail?.zoom ?? this.zoom) - this.size) * k;
     this.center.lerp(center, k);
+    this.crop += ((detail ? 1 : 0) - this.crop) * k;
     const half = this.size / 2;
     Object.assign(this.ortho, {
       top: half,
@@ -102,10 +173,23 @@ export class Camera {
       right: half * aspect,
     });
     this.cinema.aspect = aspect;
+    this.cinema.fov += (fov - this.cinema.fov) * k;
     const distance = this.perspective
-      ? half / Math.tan(T.MathUtils.degToRad(fov / 2))
+      ? half / Math.tan(T.MathUtils.degToRad(this.cinema.fov / 2))
       : Math.max(75, this.size);
+    this.distance = distance;
     const c = this.current;
+    // A camera-relative cutaway removes nearer desks, glazing and the meeting
+    // table even in orthographic mode, where the eye is outside the building.
+    const depth =
+      detail?.kind === "cabinet"
+        ? 1.54 + Math.abs(Math.sin(this.yaw)) * 2 + Math.sin(this.pitch) * 1.8
+        : 1.27;
+    c.near = Math.max(
+      0.05,
+      distance - depth - (1 - this.crop) * (distance + plan.depth),
+    );
+    c.far = this.crop > 0.97 ? distance + Math.max(25, plan.depth * 2) : 1000;
     c.position
       .setFromSphericalCoords(distance, Math.PI / 2 - this.pitch, this.yaw)
       .add(this.center);

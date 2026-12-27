@@ -1,0 +1,111 @@
+import * as T from "three";
+
+// Use the far half of the actual room as a softly focused background. Only
+// update this small buffer on camera changes. The foreground stays at native
+// resolution, including its original antialiasing and material tone mapping.
+export class Backdrop {
+  private buffer?: T.WebGLRenderTarget;
+  private softened?: T.WebGLRenderTarget;
+  private blur = new T.Mesh(
+    new T.PlaneGeometry(2, 2),
+    new T.ShaderMaterial({
+      depthTest: false,
+      depthWrite: false,
+      toneMapped: false,
+      uniforms: { room: { value: null }, stepUV: { value: new T.Vector2() } },
+      vertexShader: `varying vec2 st;
+      void main(){ st=uv; gl_Position=vec4(position.xy,0.,1.); }`,
+      fragmentShader: `uniform sampler2D room;
+      uniform vec2 stepUV;
+      varying vec2 st;
+      void main(){
+        vec3 c=vec3(0.);
+        for(int i=-1;i<=1;i++) for(int j=-1;j<=1;j++){
+          float weight=(i==0?2.:1.)*(j==0?2.:1.);
+          c+=weight*texture2D(room,st+stepUV*vec2(float(i),float(j))).rgb;
+        }
+        c*=0.0625;
+        gl_FragColor=vec4(mix(c,vec3(dot(c,vec3(.2126,.7152,.0722))),.16),1.);
+      }`,
+    }),
+  );
+  private view = new T.Matrix4();
+  private projection = new T.Matrix4();
+  render(
+    renderer: T.WebGLRenderer,
+    scene: T.Scene,
+    camera: T.PerspectiveCamera | T.OrthographicCamera,
+    distance: number,
+    cabinet: boolean,
+  ) {
+    const { near, far } = camera;
+    const { background, backgroundIntensity } = scene;
+    const split = distance + (cabinet ? 1.02 : 1.61);
+    const height = cabinet ? 136 : 256;
+    const width = Math.max(
+      1,
+      Math.min(
+        640,
+        Math.round(
+          (height * renderer.domElement.width) / renderer.domElement.height,
+        ),
+      ),
+    );
+    const changed = (m: T.Matrix4, old: T.Matrix4) =>
+      m.elements.some((v, i) => Math.abs(v - old.elements[i]!) > 0.0008);
+    try {
+      if (
+        !this.buffer ||
+        !this.softened ||
+        this.buffer.height !== height ||
+        changed(camera.matrixWorld, this.view) ||
+        changed(camera.projectionMatrix, this.projection)
+      ) {
+        this.view.copy(camera.matrixWorld);
+        this.projection.copy(camera.projectionMatrix);
+        this.buffer ??= new T.WebGLRenderTarget(width, height, { samples: 2 });
+        this.buffer.setSize(width, height);
+        camera.near = split;
+        camera.updateProjectionMatrix();
+        renderer.setRenderTarget(this.buffer);
+        renderer.render(scene, camera);
+        this.softened ??= new T.WebGLRenderTarget(width, height, {
+          depthBuffer: false,
+        });
+        this.softened.setSize(width, height);
+        this.blur.material.uniforms.room!.value = this.buffer.texture;
+        this.blur.material.uniforms.stepUV!.value.set(
+          1.23 / width,
+          1.23 / height,
+        );
+        this.blur.frustumCulled = false;
+        renderer.setRenderTarget(this.softened);
+        renderer.render(this.blur, camera);
+        renderer.setRenderTarget(null);
+      }
+      camera.near = near;
+      camera.far = split;
+      camera.updateProjectionMatrix();
+      scene.background = this.softened.texture;
+      scene.backgroundIntensity = cabinet ? 0.39 : 0.69;
+      renderer.render(scene, camera);
+    } finally {
+      renderer.setRenderTarget(null);
+      camera.near = near;
+      camera.far = far;
+      camera.updateProjectionMatrix();
+      scene.background = background;
+      scene.backgroundIntensity = backgroundIntensity;
+    }
+  }
+  dispose() {
+    if (!this.buffer) return;
+    this.buffer?.dispose();
+    this.softened?.dispose();
+    this.softened = undefined;
+    this.blur.material.uniforms.room!.value = null;
+    this.blur.material.dispose();
+    this.blur.geometry.dispose();
+    this.buffer = undefined;
+  }
+}
