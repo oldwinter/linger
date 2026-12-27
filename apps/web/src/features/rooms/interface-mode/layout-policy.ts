@@ -336,22 +336,41 @@ const ENGINEERING_ONLY_ROUTE_PREFIXES = [
   "/computers/",
 ] as const;
 
+function isEngineeringAppsSearch(search: string): boolean {
+  if (!search) return false;
+  const params = new URLSearchParams(search);
+  const tab = params.get("tab")?.trim().toLowerCase();
+  const category = params.get("category")?.trim().toLowerCase();
+  return tab === "webhooks" || category === "webhooks";
+}
+
 /**
  * Returns true when an Everyday user has landed directly on a non-Labs
- * Engineering-only route (such as developer webhooks or computers) via deep
- * link or bookmark. `/apps` is Everyday-accessible, and Labs routes
- * (`/studio`, `/briefing`, `/radio`, `/library/life-alchemy`) are already
- * handled by `ExperimentalRouteGate` so they stay excluded here to avoid
- * stacking duplicate top banners.
+ * Engineering-only route (such as developer webhooks — including `/apps/webhooks`
+ * and its redirect target `/apps?tab=webhooks` / `?category=webhooks` — or
+ * computers) via deep link or bookmark. Plain `/apps` is Everyday-accessible,
+ * and Labs routes (`/studio`, `/briefing`, `/radio`, `/library/life-alchemy`)
+ * are already handled by `ExperimentalRouteGate` so they stay excluded here to
+ * avoid stacking duplicate top banners.
  */
 export function isEngineeringOnlyRoute(
   pathname: string,
   tenantId: string,
+  search = "",
 ): boolean {
   const normalized = pathname.endsWith("/") ? pathname : `${pathname}/`;
-  return [tenantId, encodeURIComponent(tenantId)].some((id) =>
-    ENGINEERING_ONLY_ROUTE_PREFIXES.some((prefix) =>
-      normalized.startsWith(`/t/${id}${prefix}`),
-    ),
+  const tenantIds = [tenantId, encodeURIComponent(tenantId)];
+  if (
+    tenantIds.some((id) =>
+      ENGINEERING_ONLY_ROUTE_PREFIXES.some((prefix) =>
+        normalized.startsWith(`/t/${id}${prefix}`),
+      ),
+    )
+  ) {
+    return true;
+  }
+  return (
+    isEngineeringAppsSearch(search) &&
+    tenantIds.some((id) => normalized === `/t/${id}/apps/`)
   );
 }

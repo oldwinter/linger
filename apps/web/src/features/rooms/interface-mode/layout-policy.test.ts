@@ -256,11 +256,44 @@ describe("interface layout policy", () => {
     expect(isEngineeringOnlyRoute("/t/tenant-1/apps", "tenant-1")).toBe(false);
     expect(isEngineeringOnlyRoute("/t/tenant-1/apps/", "tenant-1")).toBe(false);
     expect(
+      isEngineeringOnlyRoute("/t/tenant-1/apps", "tenant-1", "?tab=connectors"),
+    ).toBe(false);
+    expect(
+      isEngineeringOnlyRoute(
+        "/t/tenant-1/apps",
+        "tenant-1",
+        "?category=productivity",
+      ),
+    ).toBe(false);
+    expect(
+      isEngineeringOnlyRoute("/t/tenant-1/apps", "tenant-1", "?tab=webhooks"),
+    ).toBe(true);
+    expect(
+      isEngineeringOnlyRoute("/t/tenant-1/apps/", "tenant-1", "?tab=Webhooks"),
+    ).toBe(true);
+    expect(
+      isEngineeringOnlyRoute(
+        "/t/tenant-1/apps",
+        "tenant-1",
+        "?category=%20webhooks%20",
+      ),
+    ).toBe(true);
+    expect(
+      isEngineeringOnlyRoute("/t/tenant%20a/apps", "tenant a", "?tab=webhooks"),
+    ).toBe(true);
+    expect(
       isEngineeringOnlyRoute("/t/tenant-1/apps/webhooks", "tenant-1"),
     ).toBe(true);
     expect(
       isEngineeringOnlyRoute("/t/tenant-1/apps/webhooks/logs", "tenant-1"),
     ).toBe(true);
+    expect(
+      isEngineeringOnlyRoute(
+        "/t/tenant-1/library",
+        "tenant-1",
+        "?tab=webhooks",
+      ),
+    ).toBe(false);
     expect(isEngineeringOnlyRoute("/t/tenant-1/computers", "tenant-1")).toBe(
       true,
     );

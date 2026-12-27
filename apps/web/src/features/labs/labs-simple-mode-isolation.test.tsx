@@ -8,16 +8,26 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { StrictMode, Suspense, type ContextType } from "react";
-import { createMemoryRouter, MemoryRouter, RouterProvider } from "react-router";
+import {
+  createMemoryRouter,
+  MemoryRouter,
+  Outlet,
+  redirect,
+  RouterProvider,
+} from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import type { BotFmAudioEngine } from "@/features/bot-fm/audio-engine";
 import { BotFmMiniBar } from "@/features/bot-fm/bot-fm-mini-bar";
 import {
+  enableBotFm,
   getBotFmState,
   notifyWorldRadioPlaybackActive,
   resetBotFmForTest,
+  setBotFmAudioEngineLoaderForTest,
 } from "@/features/bot-fm/store";
 import { modeKey, silence } from "@/features/rooms/interface-mode/discovery";
+import { EngineeringRouteBanner } from "@/features/rooms/interface-mode/engineering-route-banner";
 import { resolveInterfaceLayoutPolicy } from "@/features/rooms/interface-mode/layout-policy";
 import { InterfaceContext } from "@/features/rooms/interface-mode/workspace-context";
 import {
@@ -26,6 +36,14 @@ import {
 } from "@/features/rooms/room-queries";
 import { RoomShell } from "@/features/rooms/room-shell";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import {
+  getWorldRadioState,
+  initWorldRadioSession,
+  resetWorldRadioForTest,
+  setWorldRadioAudioEngineFactoryForTest,
+  toggleWorldRadioPlayback,
+} from "@/features/world-radio/store";
+import type { WorldRadioAudioEngine } from "@/features/world-radio/world-radio-audio-engine";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import {
@@ -176,10 +194,59 @@ async function renderRoomShellWithMode(mode: "simple" | "expert") {
   return { accountId, queryClient, router, tenantId, unmount: view.unmount };
 }
 
+function createSpyWorldRadioEngine() {
+  const playStream = vi.fn<WorldRadioAudioEngine["playStream"]>(
+    async () => true,
+  );
+  const stop = vi.fn<WorldRadioAudioEngine["stop"]>();
+  const pause = vi.fn<WorldRadioAudioEngine["pause"]>();
+  const engine: WorldRadioAudioEngine = {
+    captureRecentWavBase64: () => null,
+    clearVolatileBuffer: vi.fn(),
+    duck: vi.fn(),
+    fadeOutAndPause: vi.fn(async () => undefined),
+    getRecentBufferFillRatio: () => 0,
+    getSpectrum4: () => [0, 0, 0, 0],
+    getStatus: () => "playing",
+    pause,
+    playCalmChime: vi.fn(),
+    playDetentClick: vi.fn(),
+    playStream,
+    playTuningStatic: vi.fn(),
+    playVoiceDrop: vi.fn(async () => true),
+    resume: vi.fn(async () => true),
+    setDuckFactor: vi.fn(),
+    setMuted: vi.fn(),
+    setVolume: vi.fn(),
+    stop,
+    suspendSync: vi.fn(),
+    unduck: vi.fn(),
+  };
+  return { engine, pause, playStream, stop };
+}
+
+function createSpyBotFmEngine() {
+  const start = vi.fn<BotFmAudioEngine["start"]>(async () => "playing");
+  const stop = vi.fn<BotFmAudioEngine["stop"]>();
+  const engine: BotFmAudioEngine = {
+    getStatus: () => "playing",
+    playEarcon: vi.fn<BotFmAudioEngine["playEarcon"]>(async () => "playing"),
+    playVoiceDrop: vi.fn<BotFmAudioEngine["playVoiceDrop"]>(async () => true),
+    resume: vi.fn<BotFmAudioEngine["resume"]>(async () => "playing"),
+    start,
+    stop,
+    updateConfig: vi.fn(),
+  };
+  return { engine, start, stop };
+}
+
 describe("Strict Everyday Mode Labs isolation (Arch Cut 2, #965)", () => {
   beforeEach(() => {
     window.localStorage.clear();
     resetExperimentalFeaturesSessionFallback();
+    resetWorldRadioForTest();
+    setWorldRadioAudioEngineFactoryForTest(null);
+    setBotFmAudioEngineLoaderForTest(null);
     resetBotFmForTest();
   });
 
@@ -187,6 +254,9 @@ describe("Strict Everyday Mode Labs isolation (Arch Cut 2, #965)", () => {
     cleanup();
     window.localStorage.clear();
     resetExperimentalFeaturesSessionFallback();
+    resetWorldRadioForTest();
+    setWorldRadioAudioEngineFactoryForTest(null);
+    setBotFmAudioEngineLoaderForTest(null);
     resetBotFmForTest();
     vi.restoreAllMocks();
   });
@@ -357,5 +427,227 @@ describe("Strict Everyday Mode Labs isolation (Arch Cut 2, #965)", () => {
       engineering.unmount();
       engineering.queryClient.clear();
     }
+  });
+
+  it("resets active World Radio and Bot FM audio when leaving /radio or /briefing back to chat in Everyday Mode under StrictMode (P2-1)", async () => {
+    const accountId = "acct_p2_1_route_exit";
+    setExperimentalFeatureEnabled(accountId, "voice-companion-bot-fm", true);
+
+    // 1. Direct-linked /radio in Everyday Mode: StrictMode mount preserves playback while on /radio,
+    //    and navigating back to chat stops World Radio so zero invisible audio remains.
+    const radioSpy = createSpyWorldRadioEngine();
+    setWorldRadioAudioEngineFactoryForTest(() => radioSpy.engine);
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const radioRouter = createMemoryRouter(
+      [
+        {
+          element: (
+            <>
+              <Outlet />
+              <BotFmMiniBar tenantId="tenant-northstar" />
+            </>
+          ),
+          path: "/t/:tenantId",
+          children: [
+            {
+              element: <div data-testid="radio-page">Radio</div>,
+              path: "radio",
+            },
+            {
+              element: <div data-testid="briefing-page">Briefing</div>,
+              path: "briefing",
+            },
+            {
+              element: <div data-testid="chat-page">Chat</div>,
+              path: "rooms/:roomId/chat",
+            },
+          ],
+        },
+      ],
+      { initialEntries: ["/t/tenant-northstar/radio"] },
+    );
+
+    const view = render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <InterfaceContext value={createInterfaceContextValue(true)}>
+            <ExperimentalFeaturesProvider accountId={accountId}>
+              <RouterProvider router={radioRouter} />
+            </ExperimentalFeaturesProvider>
+          </InterfaceContext>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    expect(await screen.findByTestId("radio-page")).toBeVisible();
+    expect(screen.queryByTestId("bot-fm-mini-bar")).toBeNull();
+
+    // Start World Radio playback on /radio (mirrors WorldRadioPage mounting in Everyday Mode).
+    await act(async () => {
+      initWorldRadioSession({ accountId, labEnabled: true });
+      await toggleWorldRadioPlayback();
+    });
+    expect(radioSpy.playStream).toHaveBeenCalledTimes(1);
+    expect(radioSpy.stop).not.toHaveBeenCalled();
+    expect(getWorldRadioState().playbackStatus).toBe("playing");
+
+    // Navigate back to Everyday chat -> BotFmMiniBar resets session and stops audio engine.
+    await act(async () => {
+      await radioRouter.navigate("/t/tenant-northstar/rooms/room-all/chat");
+    });
+    expect(await screen.findByTestId("chat-page")).toBeVisible();
+    await waitFor(() => {
+      expect(radioSpy.stop).toHaveBeenCalled();
+      expect(getWorldRadioState().playbackStatus).toBe("off");
+      expect(getWorldRadioState().hasActiveSession).toBe(false);
+      expect(getBotFmState().worldRadioActive).toBe(false);
+    });
+    expect(screen.queryByTestId("bot-fm-mini-bar")).toBeNull();
+
+    // 2. Direct-linked /briefing in Everyday Mode: Bot FM plays on /briefing and stops upon returning to chat.
+    const botFmSpy = createSpyBotFmEngine();
+    setBotFmAudioEngineLoaderForTest(async () => ({
+      createBotFmAudioEngine: () => botFmSpy.engine,
+    }));
+
+    await act(async () => {
+      await radioRouter.navigate("/t/tenant-northstar/briefing");
+    });
+    expect(await screen.findByTestId("briefing-page")).toBeVisible();
+    await act(async () => {
+      await enableBotFm();
+    });
+    expect(botFmSpy.start).toHaveBeenCalledTimes(1);
+    expect(botFmSpy.stop).not.toHaveBeenCalled();
+    expect(getBotFmState().enabled).toBe(true);
+
+    await act(async () => {
+      await radioRouter.navigate("/t/tenant-northstar/rooms/room-all/chat");
+    });
+    expect(await screen.findByTestId("chat-page")).toBeVisible();
+    await waitFor(() => {
+      expect(botFmSpy.stop).toHaveBeenCalled();
+      expect(getBotFmState().enabled).toBe(false);
+      expect(getBotFmState().audioStatus).toBe("off");
+    });
+    expect(screen.queryByTestId("bot-fm-mini-bar")).toBeNull();
+
+    view.unmount();
+    queryClient.clear();
+  });
+
+  it("cancels in-flight linger:world-radio-toggle and linger:world-radio-roam imports when switching to Everyday Mode under StrictMode (P2-2)", async () => {
+    const accountId = "acct_p2_2_import_race";
+    setExperimentalFeatureEnabled(accountId, "voice-companion-bot-fm", true);
+
+    const radioSpy = createSpyWorldRadioEngine();
+    setWorldRadioAudioEngineFactoryForTest(() => radioSpy.engine);
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const renderTree = (simple: boolean) => (
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter
+            initialEntries={["/t/tenant-northstar/rooms/room-all/chat"]}
+          >
+            <InterfaceContext value={createInterfaceContextValue(simple)}>
+              <ExperimentalFeaturesProvider accountId={accountId}>
+                <BotFmMiniBar tenantId="tenant-northstar" />
+              </ExperimentalFeaturesProvider>
+            </InterfaceContext>
+          </MemoryRouter>
+        </QueryClientProvider>
+      </StrictMode>
+    );
+
+    const { rerender, unmount } = render(renderTree(false));
+    // Allow BotFmMiniBarActive's initial initWorldRadioSession dynamic import to settle.
+    await act(async () => {
+      await Promise.resolve();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    });
+    expect(radioSpy.playStream).not.toHaveBeenCalled();
+
+    // Dispatch both quick-command events synchronously and switch to Everyday Mode
+    // before the dynamic import("@/features/world-radio/store").then(...) microtasks resolve.
+    act(() => {
+      window.dispatchEvent(new CustomEvent("linger:world-radio-toggle"));
+      window.dispatchEvent(new CustomEvent("linger:world-radio-roam"));
+      rerender(renderTree(true));
+    });
+
+    // Flush microtasks and timers to ensure cancelled callbacks never start invisible playback.
+    await act(async () => {
+      await Promise.resolve();
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+
+    expect(radioSpy.playStream).not.toHaveBeenCalled();
+    expect(getWorldRadioState().playbackStatus).toBe("off");
+    expect(getBotFmState().worldRadioActive).toBe(false);
+    expect(screen.queryByTestId("bot-fm-mini-bar")).toBeNull();
+
+    unmount();
+    queryClient.clear();
+  });
+
+  it("shows EngineeringRouteBanner after real /apps/webhooks -> /apps?tab=webhooks redirect and for ?category=webhooks while keeping plain /apps clean under StrictMode (P2-3)", async () => {
+    const router = createMemoryRouter(
+      [
+        {
+          element: (
+            <>
+              <EngineeringRouteBanner tenantId="tenant-northstar" />
+              <Outlet />
+            </>
+          ),
+          path: "/t/:tenantId",
+          children: [
+            { element: <div data-testid="apps-body">Apps</div>, path: "apps" },
+            {
+              loader: ({ params }) =>
+                redirect(`/t/${params.tenantId}/apps?tab=webhooks`),
+              path: "apps/webhooks",
+            },
+          ],
+        },
+      ],
+      { initialEntries: ["/t/tenant-northstar/apps"] },
+    );
+
+    const view = render(
+      <StrictMode>
+        <InterfaceContext value={createInterfaceContextValue(true)}>
+          <RouterProvider router={router} />
+        </InterfaceContext>
+      </StrictMode>,
+    );
+
+    expect(await screen.findByTestId("apps-body")).toBeVisible();
+    expect(screen.queryByTestId("engineering-route-banner")).toBeNull();
+
+    await act(async () => {
+      await router.navigate("/t/tenant-northstar/apps?tab=connectors");
+    });
+    expect(screen.queryByTestId("engineering-route-banner")).toBeNull();
+
+    await act(async () => {
+      await router.navigate("/t/tenant-northstar/apps/webhooks");
+    });
+    expect(router.state.location.pathname).toBe("/t/tenant-northstar/apps");
+    expect(router.state.location.search).toBe("?tab=webhooks");
+    expect(await screen.findByTestId("engineering-route-banner")).toBeVisible();
+
+    await act(async () => {
+      await router.navigate("/t/tenant-northstar/apps?category=webhooks");
+    });
+    expect(await screen.findByTestId("engineering-route-banner")).toBeVisible();
+
+    view.unmount();
   });
 });

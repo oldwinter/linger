@@ -156,32 +156,46 @@ describe("Everyday / Engineering Dual-Mode Shell (Phase 1A)", () => {
   });
 
   it("shows restrained EngineeringRouteBanner on direct engineering routes in Everyday Mode and hot-switches in place", () => {
-    renderWithMode(<EngineeringRouteBanner tenantId="tenant-1" />, {
-      initialEntries: ["/t/tenant-1/apps/webhooks"],
-    });
+    for (const entry of [
+      "/t/tenant-1/apps/webhooks",
+      "/t/tenant-1/apps?tab=webhooks",
+      "/t/tenant-1/apps?category=webhooks",
+    ]) {
+      window.localStorage.clear();
+      const view = renderWithMode(
+        <EngineeringRouteBanner tenantId="tenant-1" />,
+        {
+          initialEntries: [entry],
+        },
+      );
 
-    const banner = screen.getByTestId("engineering-route-banner");
-    expect(banner).toBeVisible();
-    expect(banner).toHaveTextContent("This page belongs to Engineering Mode.");
+      const banner = screen.getByTestId("engineering-route-banner");
+      expect(banner).toBeVisible();
+      expect(banner).toHaveTextContent(
+        "This page belongs to Engineering Mode.",
+      );
 
-    fireEvent.click(screen.getByTestId("engineering-route-switch-btn"));
-    expect(screen.queryByTestId("engineering-route-banner")).toBeNull();
+      fireEvent.click(screen.getByTestId("engineering-route-switch-btn"));
+      expect(screen.queryByTestId("engineering-route-banner")).toBeNull();
+      view.unmount();
+    }
   });
 
-  it("does not render EngineeringRouteBanner on Everyday routes including /apps", () => {
-    const libraryView = renderWithMode(
-      <EngineeringRouteBanner tenantId="tenant-1" />,
-      {
-        initialEntries: ["/t/tenant-1/library"],
-      },
-    );
-    expect(screen.queryByTestId("engineering-route-banner")).toBeNull();
-    libraryView.unmount();
-
-    renderWithMode(<EngineeringRouteBanner tenantId="tenant-1" />, {
-      initialEntries: ["/t/tenant-1/apps"],
-    });
-    expect(screen.queryByTestId("engineering-route-banner")).toBeNull();
+  it("does not render EngineeringRouteBanner on Everyday routes including plain /apps", () => {
+    for (const entry of [
+      "/t/tenant-1/library",
+      "/t/tenant-1/apps",
+      "/t/tenant-1/apps?tab=connectors",
+    ]) {
+      const view = renderWithMode(
+        <EngineeringRouteBanner tenantId="tenant-1" />,
+        {
+          initialEntries: [entry],
+        },
+      );
+      expect(screen.queryByTestId("engineering-route-banner")).toBeNull();
+      view.unmount();
+    }
   });
 
   it("exposes friendly Everyday working folder controls in both header pill and Assistant Info card", async () => {

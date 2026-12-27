@@ -43,6 +43,17 @@ export interface BotFmMiniBarProps {
 
 const EMPTY_ROOMS: readonly TeamHubRoomListItem[] = [];
 
+function isOnBotFmDedicatedRoute(pathname: string, tenantId: string): boolean {
+  const normalized = pathname.replace(/\/+$/u, "");
+  const encodedTenant = encodeURIComponent(tenantId);
+  return (
+    normalized === `/t/${encodedTenant}/radio` ||
+    normalized === `/t/${tenantId}/radio` ||
+    normalized === `/t/${encodedTenant}/briefing` ||
+    normalized === `/t/${tenantId}/briefing`
+  );
+}
+
 /**
  * Lightweight cross-Room persistent Bot FM & World Radio mini audio bar mounted
  * in the authenticated Room shell. Keeps audio running smoothly while navigating
@@ -50,12 +61,23 @@ const EMPTY_ROOMS: readonly TeamHubRoomListItem[] = [];
  */
 export function BotFmMiniBar(props: BotFmMiniBarProps) {
   const labs = useExperimentalFeaturesControl();
+  const location = useLocation();
   const enabled = labs.isEffectiveEnabled("voice-companion-bot-fm");
+  const onDedicatedRoute = isOnBotFmDedicatedRoute(
+    location.pathname,
+    props.tenantId,
+  );
+  const prevTenantIdRef = useRef(props.tenantId);
   useEffect(() => {
-    if (!enabled) {
+    if (prevTenantIdRef.current !== props.tenantId) {
+      prevTenantIdRef.current = props.tenantId;
+      resetBotFmSession();
+      return;
+    }
+    if (!enabled && !onDedicatedRoute) {
       resetBotFmSession();
     }
-  }, [enabled]);
+  }, [enabled, onDedicatedRoute, props.tenantId]);
   if (!enabled) return null;
   return <BotFmMiniBarActive {...props} />;
 }
@@ -72,6 +94,14 @@ function BotFmMiniBarActive({
   const atmosphere = useLiveAtmosphere();
   const labs = useExperimentalFeaturesControl();
   const prevTenantIdRef = useRef(tenantId);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   // Lazily register World Radio Desktop IPC (shortcuts, tray submenu, power pause)
   // whenever Labs `voice-companion-bot-fm` is enabled, with 0 B initial-entry cost.
@@ -83,6 +113,7 @@ function BotFmMiniBarActive({
         accountId: labs.accountId,
         labEnabled: true,
         onOpenStageCommand: (breakMinutes) => {
+          if (cancelled) return;
           const suffix = breakMinutes ? `?break=${breakMinutes}` : "";
           void navigate(`/t/${encodeURIComponent(tenantId)}/radio${suffix}`);
         },
@@ -110,19 +141,23 @@ function BotFmMiniBarActive({
 
   // Wake World Radio lazily on Cmd+K quick commands even before the bar is shown.
   useEffect(() => {
+    let cancelled = false;
     const onToggle = () => {
-      void import("@/features/world-radio/store").then((mod) =>
-        mod.toggleWorldRadioPlayback(),
-      );
+      void import("@/features/world-radio/store").then((mod) => {
+        if (cancelled) return;
+        void mod.toggleWorldRadioPlayback();
+      });
     };
     const onRoam = () => {
-      void import("@/features/world-radio/store").then((mod) =>
-        mod.roamNextWorldRadioStation({ playStatic: true }),
-      );
+      void import("@/features/world-radio/store").then((mod) => {
+        if (cancelled) return;
+        void mod.roamNextWorldRadioStation({ playStatic: true });
+      });
     };
     window.addEventListener("linger:world-radio-toggle", onToggle);
     window.addEventListener("linger:world-radio-roam", onRoam);
     return () => {
+      cancelled = true;
       window.removeEventListener("linger:world-radio-toggle", onToggle);
       window.removeEventListener("linger:world-radio-roam", onRoam);
     };
@@ -184,9 +219,10 @@ function BotFmMiniBarActive({
 
   const handlePrimaryPlayPause = () => {
     if (radioBar) {
-      void import("@/features/world-radio/store").then((mod) =>
-        mod.toggleWorldRadioPlayback(),
-      );
+      void import("@/features/world-radio/store").then((mod) => {
+        if (!mountedRef.current) return;
+        void mod.toggleWorldRadioPlayback();
+      });
       return;
     }
     void toggleBotFm();

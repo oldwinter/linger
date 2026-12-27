@@ -8,7 +8,12 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { Suspense } from "react";
-import { createMemoryRouter, MemoryRouter, RouterProvider } from "react-router";
+import {
+  createMemoryRouter,
+  MemoryRouter,
+  redirect,
+  RouterProvider,
+} from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ActionMenu } from "@/components/ui/action-menu";
@@ -114,7 +119,8 @@ describe("Simple/Expert dual-mode and first-time directory onboarding UX (#941)"
               path: "apps",
             },
             {
-              element: <div data-testid="webhooks-page-body">Webhooks</div>,
+              loader: ({ params }) =>
+                redirect(`/t/${params.tenantId}/apps?tab=webhooks`),
               path: "apps/webhooks",
             },
             {
@@ -190,6 +196,8 @@ describe("Simple/Expert dual-mode and first-time directory onboarding UX (#941)"
     await act(async () => {
       await router.navigate("/t/tenant-northstar/apps/webhooks");
     });
+    expect(router.state.location.pathname).toBe("/t/tenant-northstar/apps");
+    expect(router.state.location.search).toBe("?tab=webhooks");
     expect(await screen.findByTestId("engineering-route-banner")).toBeVisible();
     fireEvent.click(screen.getByTestId("engineering-route-switch-btn"));
     await waitFor(() =>
