@@ -48,6 +48,7 @@ func buildRelayTransport(cfg ClientConfig, c *Client) (*relaytransport.Transport
 				if c.useRelayTransportLocked() {
 					c.activeEndpoint = endpoint
 				}
+				c.routeSeq++
 				cb := c.onRouteChanged
 				c.mu.Unlock()
 				if cb != nil {
@@ -64,6 +65,7 @@ func buildRelayTransport(cfg ClientConfig, c *Client) (*relaytransport.Transport
 				if ev.RTTMs > 0 {
 					c.lastRTT = time.Duration(ev.RTTMs) * time.Millisecond
 				}
+				c.routeSeq++
 				cb := c.onRouteEvent
 				c.mu.Unlock()
 				if cb != nil {
@@ -250,10 +252,51 @@ func (c *Client) RelayPendingCode() string {
 	return tr.PendingCode()
 }
 
-// RouteDiagnostics returns a unified 3-tier route diagnostic snapshot across
-// Noise_XK Relay, Tailscale, and LAN transports.
-func (c *Client) RouteDiagnostics() relaytransport.RouteDiagnostics {
+// ClientRouteSnapshot captures the client's live route tier, endpoint,
+// encryption state, monotonic sequence counter, and diagnostics atomically
+// under a single c.mu.RLock().
+type ClientRouteSnapshot struct {
+	Via            string
+	Tier           string
+	Endpoint       string
+	RelayEncrypted bool
+	Seq            uint64
+	Diag           relaytransport.RouteDiagnostics
+}
+
+func tierForDirectVia(via string) string {
+	switch via {
+	case "fallback", "tailscale":
+		return relaytransport.RouteTailscale
+	case "vpn":
+		return relaytransport.RouteVPN
+	case "relay":
+		return relaytransport.RouteRelay
+	default:
+		return relaytransport.RouteLAN
+	}
+}
+
+func directTierRank(tier string) int {
+	switch tier {
+	case relaytransport.RouteLAN:
+		return 1
+	case relaytransport.RouteTailscale:
+		return 2
+	case relaytransport.RouteVPN:
+		return 3
+	default:
+		return 4
+	}
+}
+
+// RouteStateSnapshot reads (Via, Tier, Endpoint, RelayEncrypted, Seq, Diag)
+// atomically under a single c.mu.RLock(). Strict lock order is preserved:
+// AppStore.mu -> api.Client.mu -> relaytransport.Transport.mu (never inverted).
+func (c *Client) RouteStateSnapshot() ClientRouteSnapshot {
 	c.mu.RLock()
+	defer c.mu.RUnlock()
+
 	useRelay := c.useRelayTransportLocked()
 	relayTr := c.relayTransport
 	via := c.activeVia
@@ -266,10 +309,10 @@ func (c *Client) RouteDiagnostics() relaytransport.RouteDiagnostics {
 	downgrades := c.downgradeCount
 	updatedAt := c.routeUpdatedAt
 	tlsPinned := strings.TrimSpace(c.tlsFingerprint) != ""
-	c.mu.RUnlock()
+	seq := c.routeSeq
 
 	if useRelay && relayTr != nil {
-		diag := relayTr.Diagnostics()
+		diag, trSeq := relayTr.DiagnosticsWithSeq()
 		if diag.RTTMs <= 0 && lastRTT > 0 {
 			diag.RTTMs = lastRTT.Milliseconds()
 		}
@@ -282,21 +325,31 @@ func (c *Client) RouteDiagnostics() relaytransport.RouteDiagnostics {
 				diag.RelayHost = relaytransport.ExtractEndpointHost(ep)
 			}
 		}
-		return diag
+		tier := diag.ActiveTier
+		if tier == "" {
+			tier = relaytransport.RouteRelay
+		}
+		activeEp := diag.ActiveEndpoint
+		if activeEp == "" {
+			activeEp = ep
+		}
+		if activeEp == "" {
+			activeEp = base
+		}
+		return ClientRouteSnapshot{
+			Via:            via,
+			Tier:           tier,
+			Endpoint:       activeEp,
+			RelayEncrypted: true,
+			Seq:            seq + trSeq,
+			Diag:           diag,
+		}
 	}
 
 	if ep == "" {
 		ep = base
 	}
-	tier := relaytransport.RouteLAN
-	switch via {
-	case "fallback", "tailscale":
-		tier = relaytransport.RouteTailscale
-	case "vpn":
-		tier = relaytransport.RouteVPN
-	case "relay":
-		tier = relaytransport.RouteRelay
-	}
+	tier := tierForDirectVia(via)
 	encrypted := strings.HasPrefix(strings.ToLower(ep), "https://") || strings.HasPrefix(strings.ToLower(ep), "wss://")
 	diag := relaytransport.RouteDiagnostics{
 		ActiveTier:        tier,
@@ -319,7 +372,20 @@ func (c *Client) RouteDiagnostics() relaytransport.RouteDiagnostics {
 		ev := *lastEv
 		diag.LastTransition = &ev
 	}
-	return diag
+	return ClientRouteSnapshot{
+		Via:            via,
+		Tier:           tier,
+		Endpoint:       ep,
+		RelayEncrypted: false,
+		Seq:            seq,
+		Diag:           diag,
+	}
+}
+
+// RouteDiagnostics returns a unified 3-tier route diagnostic snapshot across
+// Noise_XK Relay, Tailscale, and LAN transports.
+func (c *Client) RouteDiagnostics() relaytransport.RouteDiagnostics {
+	return c.RouteStateSnapshot().Diag
 }
 
 // TryLANUpgrade probes Tier-1 LAN when the client is currently operating on
@@ -397,6 +463,7 @@ func (c *Client) tryLANUpgrade(ctx context.Context, canInstall func() bool, supp
 				c.lastRouteEvent = &evCopy
 				c.routeUpdatedAt = ev.Timestamp
 			}
+			c.routeSeq++
 			c.mu.Unlock()
 		}
 		return upgraded, diag, ev, err
@@ -451,6 +518,7 @@ func (c *Client) tryLANUpgrade(ctx context.Context, canInstall func() bool, supp
 	c.routeUpdatedAt = now
 	evCopy := ev
 	c.lastRouteEvent = &evCopy
+	c.routeSeq++
 	c.mu.Unlock()
 
 	if !suppressRouteCallbacks {
@@ -480,6 +548,7 @@ func (c *Client) SetRelayRoutes(manual string, urls []string) bool {
 	if _, ep := tr.ActiveRoute(); ep == "" && c.useRelayTransportLocked() {
 		c.activeEndpoint = ""
 		c.lastRTT = 0
+		c.routeSeq++
 	}
 	c.mu.Unlock()
 	return true
@@ -520,6 +589,7 @@ func (c *Client) PairViaRelay(ctx context.Context, invite, deviceName, platform 
 		c.baseURL = "https://mobile.invalid"
 	}
 	c.lastRTT = rtt
+	c.routeSeq++
 	cb := c.onRouteChanged
 	c.mu.Unlock()
 	if cb != nil {
@@ -637,6 +707,7 @@ func (c *Client) probeThreeTier(ctx context.Context, lanTimeout time.Duration) (
 		c.activeVia = "relay"
 		c.activeEndpoint = ep
 		c.lastRTT = rtt
+		c.routeSeq++
 		c.mu.Unlock()
 		if onRouteChanged != nil {
 			onRouteChanged(tier, ep)
@@ -747,7 +818,10 @@ func (c *Client) probeThreeTier(ctx context.Context, lanTimeout time.Duration) (
 		return discovery.ReachableResult{}, err
 	}
 
+	now := time.Now().UTC()
 	c.mu.Lock()
+	prevTier := tierForDirectVia(c.activeVia)
+	prevEp := c.activeEndpoint
 	if res.Target.Via == discovery.RouteRelay {
 		if c.baseURL == "" {
 			c.baseURL = "https://mobile.invalid"
@@ -761,7 +835,35 @@ func (c *Client) probeThreeTier(ctx context.Context, lanTimeout time.Duration) (
 		c.activeEndpoint = res.Target.URL
 		c.activeVia = res.Target.Via
 	}
+	newTier := tierForDirectVia(c.activeVia)
+	if res.Target.Via == noiseTier && c.activeVia == "relay" && noiseTier != "" {
+		newTier = noiseTier
+	}
 	c.lastRTT = res.RTT
+	c.routeUpdatedAt = now
+	if prevTier != newTier || prevEp != c.activeEndpoint {
+		kind := relaytransport.RouteTransitionSwitch
+		if directTierRank(newTier) > directTierRank(prevTier) {
+			kind = relaytransport.RouteTransitionDowngrade
+			c.downgradeCount++
+		} else if directTierRank(newTier) < directTierRank(prevTier) {
+			kind = relaytransport.RouteTransitionUpgrade
+			c.upgradeCount++
+		}
+		ev := relaytransport.RouteEvent{
+			Kind:         kind,
+			FromTier:     prevTier,
+			ToTier:       newTier,
+			FromEndpoint: prevEp,
+			ToEndpoint:   c.activeEndpoint,
+			RTTMs:        res.RTT.Milliseconds(),
+			SPKIPinned:   strings.HasPrefix(strings.ToLower(c.activeEndpoint), "https://") && strings.TrimSpace(c.tlsFingerprint) != "",
+			Reason:       "reprobe",
+			Timestamp:    now,
+		}
+		c.lastRouteEvent = &ev
+	}
+	c.routeSeq++
 	c.mu.Unlock()
 
 	if onRouteChanged != nil {

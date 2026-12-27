@@ -158,6 +158,7 @@ func (s *AppStore) PairWithRelayURI(ctx context.Context, rawURI string) (config.
 	s.stream = nil
 	prevClient := s.client
 	s.client = nil
+	s.lastCommittedRouteSeq = 0
 	prevCache := s.cacheStore
 	s.cacheStore = nil
 	s.pendingRoutines = nil
@@ -293,11 +294,7 @@ func (s *AppStore) PairWithRelayURI(ctx context.Context, rawURI string) (config.
 		return config.HostProfile{}, context.Canceled
 	}
 	s.client = client
-	s.activeVia = client.ActiveVia()
-	s.activeRouteTier = client.ActiveRouteTier()
-	s.activeEndpoint = client.ActiveEndpoint()
-	s.relayEncrypted = client.IsRelayEncrypted()
-	s.routeDiag = client.RouteDiagnostics()
+	s.syncClientRouteLocked(client)
 	if !s.rttPinned {
 		s.rttMs = int(client.LastRTT().Milliseconds())
 	}
@@ -483,11 +480,7 @@ func (s *AppStore) activateApprovedRelayHost(sessCtx context.Context, myGen uint
 	s.phase = PhaseConnected
 	s.offlineViewingCache = false
 	s.relayPendingCode = ""
-	s.activeVia = client.ActiveVia()
-	s.activeRouteTier = client.ActiveRouteTier()
-	s.activeEndpoint = client.ActiveEndpoint()
-	s.relayEncrypted = client.IsRelayEncrypted()
-	s.routeDiag = client.RouteDiagnostics()
+	s.syncClientRouteLocked(client)
 	if !s.rttPinned {
 		s.rttMs = profile.LastRTTMs
 	}
@@ -551,11 +544,7 @@ func (s *AppStore) finishRelayActivation(reqCtx, sessCtx context.Context, myGen 
 	s.phase = PhaseConnected
 	s.offlineViewingCache = false
 	s.relayPendingCode = ""
-	s.activeVia = client.ActiveVia()
-	s.activeRouteTier = client.ActiveRouteTier()
-	s.activeEndpoint = client.ActiveEndpoint()
-	s.relayEncrypted = client.IsRelayEncrypted()
-	s.routeDiag = client.RouteDiagnostics()
+	s.syncClientRouteLocked(client)
 	if !s.rttPinned {
 		s.rttMs = profile.LastRTTMs
 	}
@@ -608,38 +597,16 @@ func (s *AppStore) handleRouteChanged(myGen uint64, via, endpoint string) {
 		s.mu.Unlock()
 		return
 	}
-	client := s.client
-	s.mu.Unlock()
-
-	var diag relaytransport.RouteDiagnostics
-	var activeVia, activeTier string
-	var encrypted bool
-	if client != nil {
-		activeVia = client.ActiveVia()
-		activeTier = client.ActiveRouteTier()
-		encrypted = client.IsRelayEncrypted()
-		diag = client.RouteDiagnostics()
+	if s.client != nil {
+		snap := s.client.RouteStateSnapshot()
+		if !s.applyClientRouteSnapshotLocked(snap) {
+			s.mu.Unlock()
+			return
+		}
 	} else {
-		activeVia = via
-	}
-
-	s.mu.Lock()
-	if s.connGen != myGen || s.phase == PhaseExpired {
-		s.mu.Unlock()
-		return
-	}
-	s.activeVia = activeVia
-	if activeTier != "" {
-		s.activeRouteTier = activeTier
-	}
-	s.relayEncrypted = encrypted
-	if endpoint != "" {
-		s.activeEndpoint = endpoint
-	}
-	if diag.ActiveTier != "" {
-		s.routeDiag = diag
-		if !s.rttPinned && diag.RTTMs > 0 {
-			s.rttMs = int(diag.RTTMs)
+		s.activeVia = via
+		if endpoint != "" {
+			s.activeEndpoint = endpoint
 		}
 	}
 	s.mu.Unlock()
@@ -652,30 +619,19 @@ func (s *AppStore) handleRouteEvent(myGen uint64, ev relaytransport.RouteEvent) 
 		s.mu.Unlock()
 		return
 	}
-	client := s.client
 	cb := s.onRouteEvent
-	s.mu.Unlock()
-
-	if client != nil {
-		diag := client.RouteDiagnostics()
-		s.mu.Lock()
-		if s.connGen != myGen || s.phase == PhaseExpired || (ev.Reason == "try_lan_upgrade" && s.suspended) {
-			s.mu.Unlock()
-			return
+	emit := true
+	if s.client != nil {
+		snap := s.client.RouteStateSnapshot()
+		applied := s.applyClientRouteSnapshotLocked(snap)
+		// Suppress stale callbacks whose target tier no longer matches the
+		// client's live route (e.g. concurrent fallback moved off LAN).
+		if !applied || (ev.ToTier != "" && snap.Tier != "" && ev.ToTier != snap.Tier) {
+			emit = false
 		}
-		s.activeVia = client.ActiveVia()
-		s.activeRouteTier = client.ActiveRouteTier()
-		if diag.ActiveEndpoint != "" {
-			s.activeEndpoint = diag.ActiveEndpoint
-		}
-		s.relayEncrypted = client.IsRelayEncrypted()
-		s.routeDiag = diag
-		if !s.rttPinned && diag.RTTMs > 0 {
-			s.rttMs = int(diag.RTTMs)
-		}
-		s.mu.Unlock()
 	}
-	if cb != nil {
+	s.mu.Unlock()
+	if emit && cb != nil {
 		cb(ev)
 	}
 	s.notify()
@@ -920,13 +876,12 @@ func (s *AppStore) tryLANUpgrade(ctx context.Context, expectedEpoch uint64) bool
 		if committedTier == relaytransport.RouteLAN {
 			return false
 		}
-		diag := client.RouteDiagnostics()
 		canReconcile := func() bool {
 			return ctx.Err() == nil &&
 				!s.suspendedAtomic.Load() &&
 				s.resumeEpochAtomic.Load() == targetEpoch
 		}
-		return s.publishUpgradedRoute(connGen, targetEpoch, client, diag, diag.LastTransition, ctx, ctx, canReconcile)
+		return s.publishUpgradedRoute(connGen, targetEpoch, client, ctx, ctx, canReconcile)
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
 	defer cancel()
@@ -935,7 +890,7 @@ func (s *AppStore) tryLANUpgrade(ctx context.Context, expectedEpoch uint64) bool
 			!s.suspendedAtomic.Load() &&
 			s.resumeEpochAtomic.Load() == targetEpoch
 	}
-	upgraded, diag, ev, err := client.TryLANUpgradeFenced(probeCtx, canInstall)
+	upgraded, _, _, err := client.TryLANUpgradeFenced(probeCtx, canInstall)
 	if err != nil {
 		if relaytransport.IsPhoneRevokedError(err) {
 			s.handleRelayRevoked(ah.ID, connGen, err)
@@ -945,22 +900,23 @@ func (s *AppStore) tryLANUpgrade(ctx context.Context, expectedEpoch uint64) bool
 	if !upgraded {
 		return false
 	}
-	return s.publishUpgradedRoute(connGen, targetEpoch, client, diag, ev, ctx, probeCtx, canInstall)
+	return s.publishUpgradedRoute(connGen, targetEpoch, client, ctx, probeCtx, canInstall)
 }
 
 // publishUpgradedRoute commits a fenced LAN upgrade into AppStore strictly under
-// s.mu checking !s.suspended, originating resumeEpoch, and live canInstall so a
-// suspension between client commit and route callback can never publish a stale
-// LAN route or emit UI notifications.
+// s.mu checking !s.suspended, originating resumeEpoch, and live canInstall, then
+// reading client.RouteStateSnapshot() ONCE inside s.mu so a concurrent reprobe or
+// failover off LAN can never commit stale LAN diagnostics or emit a to=lan event.
 func (s *AppStore) publishUpgradedRoute(
 	connGen, targetEpoch uint64,
 	client *api.Client,
-	diag relaytransport.RouteDiagnostics,
-	ev *relaytransport.RouteEvent,
 	ctx, probeCtx context.Context,
 	canInstall func() bool,
 ) bool {
-	if hook := s.testBeforeLANRoutePublish; hook != nil {
+	s.mu.RLock()
+	hook := s.testBeforeLANRoutePublish
+	s.mu.RUnlock()
+	if hook != nil {
 		hook()
 	}
 	s.mu.Lock()
@@ -971,18 +927,37 @@ func (s *AppStore) publishUpgradedRoute(
 		s.mu.Unlock()
 		return false
 	}
-	s.activeVia = client.ActiveVia()
-	s.activeRouteTier = client.ActiveRouteTier()
-	s.activeEndpoint = client.ActiveEndpoint()
-	s.relayEncrypted = client.IsRelayEncrypted()
-	s.routeDiag = diag
-	if !s.rttPinned && diag.RTTMs > 0 {
-		s.rttMs = int(diag.RTTMs)
+	snap := client.RouteStateSnapshot()
+	if snap.Tier != relaytransport.RouteLAN {
+		// Client already fell back from LAN before we acquired s.mu: align
+		// committed route/diagnostics monotonically if newer, and emit ZERO
+		// stale to=lan callbacks.
+		if snap.Seq > s.lastCommittedRouteSeq && s.applyClientRouteSnapshotLocked(snap) {
+			s.mu.Unlock()
+			s.notify()
+			return false
+		}
+		s.mu.Unlock()
+		return false
+	}
+	if snap.Seq > 0 && snap.Seq < s.lastCommittedRouteSeq {
+		s.mu.Unlock()
+		return false
+	}
+	if s.activeRouteTier == relaytransport.RouteLAN && snap.Seq <= s.lastCommittedRouteSeq {
+		s.mu.Unlock()
+		return false
+	}
+	s.applyClientRouteSnapshotLocked(snap)
+	var emitEv *relaytransport.RouteEvent
+	if snap.Diag.LastTransition != nil && snap.Diag.LastTransition.ToTier == relaytransport.RouteLAN {
+		evCopy := *snap.Diag.LastTransition
+		emitEv = &evCopy
 	}
 	cb := s.onRouteEvent
 	s.mu.Unlock()
-	if cb != nil && ev != nil {
-		cb(*ev)
+	if cb != nil && emitEv != nil {
+		cb(*emitEv)
 	}
 	s.notify()
 	return true
@@ -1368,19 +1343,20 @@ func (s *AppStore) syncPushGrantForSession(ctx context.Context, session OutboxSe
 	return st, err
 }
 
-func snapshotClientRouteDiagnostics(clientRef *api.Client) *relaytransport.RouteDiagnostics {
+func snapshotClientRoute(clientRef *api.Client) *api.ClientRouteSnapshot {
 	if clientRef == nil {
 		return nil
 	}
-	d := clientRef.RouteDiagnostics()
-	return &d
+	snap := clientRef.RouteStateSnapshot()
+	return &snap
 }
 
-func (s *AppStore) snapshotRouteAndCompanionLocked(liveDiag *relaytransport.RouteDiagnostics) (relaytransport.RouteDiagnostics, *companion.ReadOnlySummary, int) {
+func (s *AppStore) snapshotRouteAndCompanionLocked(liveRoute *api.ClientRouteSnapshot) (relaytransport.RouteDiagnostics, *companion.ReadOnlySummary, int) {
 	routeDiagCopy := cloneRouteDiagnostics(s.routeDiag)
-	if !s.suspended && liveDiag != nil && liveDiag.ActiveTier != "" &&
-		(s.activeRouteTier == "" || liveDiag.ActiveTier == s.activeRouteTier) {
-		routeDiagCopy = cloneRouteDiagnostics(*liveDiag)
+	if !s.suspended && !s.biometricLocked && liveRoute != nil && liveRoute.Diag.ActiveTier != "" &&
+		liveRoute.Seq >= s.lastCommittedRouteSeq &&
+		(s.activeRouteTier == "" || liveRoute.Tier == s.activeRouteTier) {
+		routeDiagCopy = cloneRouteDiagnostics(liveRoute.Diag)
 	}
 	var cloudStatusCopy *companion.ReadOnlySummary
 	if s.companionCloudStatus != nil {
@@ -1394,12 +1370,44 @@ func (s *AppStore) snapshotRouteAndCompanionLocked(liveDiag *relaytransport.Rout
 	return routeDiagCopy, cloudStatusCopy, rttMs
 }
 
+func (s *AppStore) applyClientRouteSnapshotLocked(snap api.ClientRouteSnapshot) bool {
+	if snap.Seq > 0 && snap.Seq < s.lastCommittedRouteSeq {
+		return false
+	}
+	s.activeVia = snap.Via
+	if snap.Tier != "" {
+		s.activeRouteTier = snap.Tier
+	}
+	if snap.Endpoint != "" {
+		s.activeEndpoint = snap.Endpoint
+	}
+	s.relayEncrypted = snap.RelayEncrypted
+	if snap.Diag.ActiveTier != "" {
+		s.routeDiag = cloneRouteDiagnostics(snap.Diag)
+		if !s.rttPinned && snap.Diag.RTTMs > 0 {
+			s.rttMs = int(snap.Diag.RTTMs)
+		}
+	}
+	if snap.Seq > s.lastCommittedRouteSeq {
+		s.lastCommittedRouteSeq = snap.Seq
+	}
+	return true
+}
+
 func (s *AppStore) syncClientRouteLocked(client *api.Client) {
-	s.activeVia = client.ActiveVia()
-	s.activeRouteTier = client.ActiveRouteTier()
-	s.activeEndpoint = client.ActiveEndpoint()
-	s.relayEncrypted = client.IsRelayEncrypted()
-	s.routeDiag = client.RouteDiagnostics()
+	if client == nil {
+		return
+	}
+	snap := client.RouteStateSnapshot()
+	s.activeVia = snap.Via
+	s.activeRouteTier = snap.Tier
+	s.activeEndpoint = snap.Endpoint
+	s.relayEncrypted = snap.RelayEncrypted
+	s.routeDiag = cloneRouteDiagnostics(snap.Diag)
+	if !s.rttPinned && snap.Diag.RTTMs > 0 {
+		s.rttMs = int(snap.Diag.RTTMs)
+	}
+	s.lastCommittedRouteSeq = snap.Seq
 }
 
 func appendRouteTransparencyDiagnostics(b *strings.Builder, diag relaytransport.RouteDiagnostics) {

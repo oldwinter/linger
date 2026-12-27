@@ -263,6 +263,7 @@ type Client struct {
 	preferredRoute string
 	activeVia      string
 	activeEndpoint string
+	routeSeq       uint64
 	mode           AuthMode
 	token          string
 	tlsFingerprint string
@@ -410,6 +411,7 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 	c.relayURL = relayPrimaryURL
 	c.activeVia = activeVia
 	c.activeEndpoint = activeEndpoint
+	c.routeSeq = 1
 	c.mode = mode
 	c.relayTransport = relayTr
 	rt := &clientRoundTripper{client: c}

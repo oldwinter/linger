@@ -2707,4 +2707,186 @@ class VoiceCallServiceAndLockScreenPolicyTest {
             }
         }
     }
+
+    // --- Codex R6 Audit Regressions (P1, P2-1) ---
+
+    @Test
+    fun `R7 P1 ViewModel-hosted BiometricPromptRoundTripTracker survives config recreation and prevents callback rebind`() {
+        // Shared across Activity #1 -> rotation -> Activity #2 (same ViewModelStore lifetime
+        // as AndroidX Biometric 1.1.0 BiometricViewModel).
+        val viewModelTracker = BiometricPromptRoundTripTracker()
+        var promptGeneration = 10L
+        var biometricPromptConstructed = 0
+        var sharedBiometricViewModelCallback: ((Boolean) -> Unit)? = null
+        val unlockedGenerations = mutableListOf<Long>()
+        var onTerminalDrainedListener: ((Boolean) -> Unit)? = null
+
+        var activity1Destroyed = false
+        var activity2DeferredScheduled = false
+        val activity2DeferController = BiometricDeferredLaunchController()
+        var biometricFragmentPresent = false
+
+        fun launchPromptOnActivity(isActivity2: Boolean) {
+            val launch = viewModelTracker.requestPromptLaunch(
+                generation = promptGeneration,
+                ownedCredentialActivityLaunch = false,
+            ) ?: return
+            biometricPromptConstructed += 1
+            biometricFragmentPresent = true
+            sharedBiometricViewModelCallback = { succeeded ->
+                val outcome = viewModelTracker.onPromptTerminalCallback(
+                    attemptId = launch.attemptId,
+                    succeeded = succeeded,
+                )
+                if (outcome.launchAttemptWasActive) {
+                    if (outcome.verifiedGeneration != null) {
+                        unlockedGenerations += outcome.verifiedGeneration
+                    }
+                } else if (outcome.shouldLaunchPendingRetry) {
+                    // Destroyed Activity #1 delegates strictly to live Activity #2 via ViewModel
+                    // listener and NEVER constructs B synchronously inside A's callback!
+                    onTerminalDrainedListener?.invoke(outcome.pendingRetryUseCredential)
+                }
+            }
+            if (isActivity2) {
+                activity2DeferredScheduled = false
+            }
+        }
+
+        // 1. Activity #1 launches attempt A (gen=10, attemptId=1)
+        launchPromptOnActivity(isActivity2 = false)
+        assertEquals(1, biometricPromptConstructed)
+        assertEquals(1L, viewModelTracker.awaitingBiometricTerminalAttemptId)
+
+        // 2. Configuration recreation (rotation): Activity #1 onStop invalidates A & bumps gen (10 -> 11),
+        //    preserving awaitingBiometricTerminalAttemptId=1; onDestroy(isChangingConfigurations=true)
+        //    does NOT reset viewModelTracker!
+        assertTrue(viewModelTracker.onActivityStop(isChangingConfigurations = true))
+        promptGeneration += 1L
+        activity1Destroyed = true
+        assertTrue(activity1Destroyed)
+        assertEquals(1L, viewModelTracker.awaitingBiometricTerminalAttemptId)
+
+        // 3. Activity #2 recreates, attaches live listener, and attempts to launch B (gen=11)
+        //    while A's delayed BiometricFragment$9 callback has not yet executed.
+        var scheduleToken = 0L
+        onTerminalDrainedListener = { useCredential ->
+            activity2DeferredScheduled = true
+            scheduleToken = activity2DeferController.schedule(useCredential = useCredential)
+        }
+        assertNull(
+            "Activity #2 MUST defer B while A's terminal callback is pending across config change",
+            viewModelTracker.requestPromptLaunch(generation = promptGeneration, ownedCredentialActivityLaunch = false),
+        )
+        assertEquals("B must NOT overwrite BiometricViewModel.clientCallback", 1, biometricPromptConstructed)
+        assertTrue(viewModelTracker.pendingRetryAfterTerminal)
+
+        // 4. Delayed BiometricFragment$9.run() delivers A's stale success=true:
+        //    A's callback discards stale success (0 unlocks!), clears awaiting=0, and schedules Activity #2 retry.
+        checkNotNull(sharedBiometricViewModelCallback).invoke(true)
+        assertTrue("Delayed A success after config change MUST be rejected", unlockedGenerations.isEmpty())
+        assertEquals(0L, viewModelTracker.awaitingBiometricTerminalAttemptId)
+        assertTrue("Activity #2 deferred launch must be scheduled, NOT run synchronously", activity2DeferredScheduled)
+        assertEquals("B must NOT be constructed synchronously inside A's callback", 1, biometricPromptConstructed)
+
+        // 5. Old BiometricFragment A is still attached on tick 1 -> WAIT; removes before tick 2 -> LAUNCH B!
+        assertEquals(
+            DeferredBiometricLaunchStep.WAIT,
+            activity2DeferController.onTick(
+                token = scheduleToken,
+                canLaunchNow = true,
+                tracker = viewModelTracker,
+                fragmentPresent = true,
+            ),
+        )
+        assertEquals(1, biometricPromptConstructed)
+
+        biometricFragmentPresent = false
+        assertEquals(
+            DeferredBiometricLaunchStep.LAUNCH,
+            activity2DeferController.onTick(
+                token = scheduleToken,
+                canLaunchNow = true,
+                tracker = viewModelTracker,
+                fragmentPresent = biometricFragmentPresent,
+            ),
+        )
+        launchPromptOnActivity(isActivity2 = true)
+        assertEquals(2, biometricPromptConstructed)
+        assertEquals(2L, viewModelTracker.activeAttemptId)
+        assertEquals(11L, viewModelTracker.launchedGeneration)
+
+        // 6. Real authentication on B succeeds with gen=11!
+        checkNotNull(sharedBiometricViewModelCallback).invoke(true)
+        assertEquals(listOf(11L), unlockedGenerations)
+    }
+
+    @Test
+    fun `R7 P2-1 BiometricDeferredLaunchController defers B until fragment removal enforces FIFO barrier and aborts cleanly on timeout`() {
+        val tracker = BiometricPromptRoundTripTracker()
+        val controller = BiometricDeferredLaunchController(maxPolls = 4)
+
+        // Case 1: Callback A drains while BiometricFragment A is still attached -> WAIT until removed -> LAUNCH
+        val launchA = checkNotNull(tracker.requestPromptLaunch(generation = 1L, ownedCredentialActivityLaunch = false))
+        assertTrue(tracker.onActivityStop(isChangingConfigurations = false))
+        assertNull(tracker.requestPromptLaunch(generation = 2L, ownedCredentialActivityLaunch = false))
+        val outcomeA = tracker.onPromptTerminalCallback(attemptId = launchA.attemptId, succeeded = false)
+        assertTrue(outcomeA.shouldLaunchPendingRetry)
+        assertFalse(tracker.isAwaitingBiometricTerminalCallback())
+
+        val tok1 = controller.schedule(useCredential = false)
+        // Tick 1 & Tick 2: old BiometricFragment A still attached -> WAIT (never reuse A!)
+        assertEquals(
+            DeferredBiometricLaunchStep.WAIT,
+            controller.onTick(tok1, canLaunchNow = true, tracker = tracker, fragmentPresent = true),
+        )
+        assertEquals(
+            DeferredBiometricLaunchStep.WAIT,
+            controller.onTick(tok1, canLaunchNow = true, tracker = tracker, fragmentPresent = true),
+        )
+        // Tick 3: BiometricFragment A removed -> LAUNCH B!
+        assertEquals(
+            DeferredBiometricLaunchStep.LAUNCH,
+            controller.onTick(tok1, canLaunchNow = true, tracker = tracker, fragmentPresent = false),
+        )
+        assertFalse(controller.pending)
+
+        // Case 2: Old BiometricFragment fails to remove within bounded timeout -> ABORT safely (no stuck unlocking=true!)
+        val tokTimeout = controller.schedule(useCredential = false)
+        var unlocking = true
+        repeat(3) {
+            assertEquals(
+                DeferredBiometricLaunchStep.WAIT,
+                controller.onTick(tokTimeout, canLaunchNow = true, tracker = tracker, fragmentPresent = true),
+            )
+        }
+        val finalStep = controller.onTick(tokTimeout, canLaunchNow = true, tracker = tracker, fragmentPresent = true)
+        assertEquals(DeferredBiometricLaunchStep.ABORT, finalStep)
+        if (finalStep == DeferredBiometricLaunchStep.ABORT) {
+            unlocking = false
+        }
+        assertFalse("Timed-out deferred launch must reset unlocking=false", unlocking)
+        assertFalse(controller.pending)
+
+        // Case 3: Cancelled prompt vanished without callback -> requires 2 consecutive fragment-absent
+        // FIFO ticks before draining awaitingBiometricTerminalAttemptId (so queued BiometricFragment$9 runs first)
+        val launchStuck = checkNotNull(tracker.requestPromptLaunch(generation = 3L, ownedCredentialActivityLaunch = false))
+        assertTrue(tracker.onActivityStop(isChangingConfigurations = false))
+        assertNull(tracker.requestPromptLaunch(generation = 4L, ownedCredentialActivityLaunch = false))
+        val tokFifo = controller.schedule(useCredential = false)
+        assertEquals(
+            DeferredBiometricLaunchStep.WAIT,
+            controller.onTick(tokFifo, canLaunchNow = true, tracker = tracker, fragmentPresent = false),
+        )
+        assertEquals(
+            "Must NOT clear awaiting attempt on 1st fragment-absent tick before FIFO drains",
+            launchStuck.attemptId,
+            tracker.awaitingBiometricTerminalAttemptId,
+        )
+        assertEquals(
+            DeferredBiometricLaunchStep.LAUNCH,
+            controller.onTick(tokFifo, canLaunchNow = true, tracker = tracker, fragmentPresent = false),
+        )
+        assertEquals(0L, tracker.awaitingBiometricTerminalAttemptId)
+    }
 }

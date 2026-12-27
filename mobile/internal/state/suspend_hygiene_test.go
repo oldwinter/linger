@@ -543,10 +543,12 @@ func TestAppStoreTryLANUpgradeSuspendBetweenClientCommitAndRoutePublishEmitsZero
 	// and AppStore route publication.
 	failPrimary.Store(false)
 	var notifiesAfterSuspend atomic.Int32
+	store.mu.Lock()
 	store.testBeforeLANRoutePublish = func() {
 		store.SetSuspended(true)
 		notifiesAfterSuspend.Store(notifies.Load())
 	}
+	store.mu.Unlock()
 
 	upgraded := store.TryLANUpgrade(context.Background())
 	if upgraded {
@@ -636,9 +638,11 @@ func TestR4SnapshotConsistency(t *testing.T) {
 
 	// Bring LAN online and inject SetSuspended(true) right between client LAN commit and publish.
 	failPrimary.Store(false)
+	store.mu.Lock()
 	store.testBeforeLANRoutePublish = func() {
 		store.SetSuspended(true)
 	}
+	store.mu.Unlock()
 	if upgraded := store.TryLANUpgrade(context.Background()); upgraded {
 		t.Fatal("expected TryLANUpgrade == false when suspended before publish")
 	}
@@ -662,7 +666,9 @@ func TestR4SnapshotConsistency(t *testing.T) {
 	}
 
 	// On resume, AppStore reconciles the already-LAN client cleanly so public tier and diagnostics match!
+	store.mu.Lock()
 	store.testBeforeLANRoutePublish = nil
+	store.mu.Unlock()
 	store.SetSuspended(false)
 	snapResumed := store.Snapshot()
 	if snapResumed.Suspended {
@@ -759,13 +765,17 @@ func TestR5LockedResume(t *testing.T) {
 	// Bring LAN online and inject SetSuspended(true) (which also engages BiometricLock)
 	// right between client LAN commit and AppStore route publication.
 	failPrimary.Store(false)
+	store.mu.Lock()
 	store.testBeforeLANRoutePublish = func() {
 		store.SetSuspended(true)
 	}
+	store.mu.Unlock()
 	if upgraded := store.TryLANUpgrade(context.Background()); upgraded {
 		t.Fatal("expected TryLANUpgrade == false when suspended+locked before publish")
 	}
+	store.mu.Lock()
 	store.testBeforeLANRoutePublish = nil
+	store.mu.Unlock()
 
 	// Resume while STILL biometric-locked: LAN reconciliation must remain deferred while locked.
 	store.SetSuspended(false)
@@ -799,5 +809,205 @@ func TestR5LockedResume(t *testing.T) {
 	}
 	if snapUnlocked.RouteDiagnostics.UpgradeCount < 1 {
 		t.Fatalf("expected reconciled UpgradeCount >= 1 after unlock, got %d", snapUnlocked.RouteDiagnostics.UpgradeCount)
+	}
+}
+
+func TestR6PublishUpgradedRouteConcurrentFallbackToTailscale(t *testing.T) {
+	var failPrimary atomic.Bool
+	failPrimary.Store(true)
+
+	lanSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if failPrimary.Load() {
+			if hj, ok := w.(http.Hijacker); ok {
+				if conn, _, hErr := hj.Hijack(); hErr == nil {
+					_ = conn.Close()
+					return
+				}
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"host_id":"host_fallback_race","host_name":"Studio","protocol_version":1}`))
+	}))
+	defer lanSrv.Close()
+
+	fallbackSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"host_id":"host_fallback_race","host_name":"Studio","protocol_version":1}`))
+	}))
+	defer fallbackSrv.Close()
+
+	cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+	prefs := cfgStore.Preferences()
+	prefs.BiometricLock = true
+	if err := cfgStore.SetPreferences(prefs); err != nil {
+		t.Fatalf("SetPreferences: %v", err)
+	}
+	host := config.HostProfile{
+		ID:             "host_fallback_race",
+		Name:           "Studio",
+		PrimaryURL:     lanSrv.URL,
+		TailscaleURL:   fallbackSrv.URL,
+		PreferredRoute: config.RoutePreferenceAuto,
+	}
+	if err := cfgStore.UpsertHost(host); err != nil {
+		t.Fatalf("UpsertHost: %v", err)
+	}
+	if err := cfgStore.SetActiveHost(host.ID); err != nil {
+		t.Fatalf("SetActiveHost: %v", err)
+	}
+
+	var staleToLANCallbacks atomic.Int32
+	store := NewAppStore(Options{
+		ConfigStore: cfgStore,
+		DataDir:     t.TempDir(),
+		OnRouteEvent: func(ev relaytransport.RouteEvent) {
+			if ev.ToTier == relaytransport.RouteLAN {
+				staleToLANCallbacks.Add(1)
+			}
+		},
+	})
+	defer store.Disconnect()
+	store.SetBiometricLocked(false)
+
+	const myGen = uint64(1)
+	client, err := api.NewClient(api.ClientConfig{
+		BaseURL:        lanSrv.URL,
+		FallbackURL:    fallbackSrv.URL,
+		AllowPlainHTTP: true,
+		PreferredRoute: relaytransport.RouteAuto,
+		Mode:           api.AuthModeCompanion,
+		Token:          "tok",
+		OnRouteChanged: func(via, ep string) { store.handleRouteChanged(myGen, via, ep) },
+		OnRouteEvent:   func(ev relaytransport.RouteEvent) { store.handleRouteEvent(myGen, ev) },
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	if _, err := client.ProbeAndSelectEndpoint(context.Background(), 500*time.Millisecond); err != nil {
+		t.Fatalf("initial failover ProbeAndSelectEndpoint: %v", err)
+	}
+	store.mu.Lock()
+	store.connGen = myGen
+	store.client = client
+	store.identityHostID = host.ID
+	store.phase = PhaseConnected
+	store.syncClientRouteLocked(client)
+	store.mu.Unlock()
+
+	setHook := func(fn func()) {
+		store.mu.Lock()
+		store.testBeforeLANRoutePublish = fn
+		store.mu.Unlock()
+	}
+
+	// Scenario A: TryLANUpgrade commits LAN on client, then right before
+	// publishUpgradedRoute acquires s.mu, LAN fails and a concurrent reprobe
+	// falls back to Tailscale!
+	failPrimary.Store(false)
+	var scenarioAFired atomic.Bool
+	var scenarioAErr atomic.Pointer[error]
+	setHook(func() {
+		if !scenarioAFired.CompareAndSwap(false, true) {
+			return
+		}
+		failPrimary.Store(true)
+		if _, pErr := client.ProbeAndSelectEndpoint(context.Background(), 500*time.Millisecond); pErr != nil {
+			errCopy := pErr
+			scenarioAErr.Store(&errCopy)
+		}
+	})
+	if upgraded := store.TryLANUpgrade(context.Background()); upgraded {
+		t.Fatal("expected TryLANUpgrade == false when concurrent reprobe fell back to Tailscale")
+	}
+	setHook(nil)
+	if errPtr := scenarioAErr.Load(); errPtr != nil {
+		t.Fatalf("concurrent reprobe fallback failed: %v", *errPtr)
+	}
+	if !scenarioAFired.Load() {
+		t.Fatal("expected Scenario A testBeforeLANRoutePublish hook to fire")
+	}
+
+	if got := staleToLANCallbacks.Load(); got != 0 {
+		t.Fatalf("expected 0 stale to=lan callbacks after concurrent Tailscale fallback, got %d", got)
+	}
+	liveSnap := client.RouteStateSnapshot()
+	if liveSnap.Tier != relaytransport.RouteTailscale {
+		t.Fatalf("expected liveTier=tailscale, got %q", liveSnap.Tier)
+	}
+	publicSnap := store.Snapshot()
+	store.mu.RLock()
+	committedTier := store.activeRouteTier
+	committedDiag := store.routeDiag
+	store.mu.RUnlock()
+	if committedTier != relaytransport.RouteTailscale || publicSnap.ActiveRouteTier != relaytransport.RouteTailscale {
+		t.Fatalf("expected committedTier=publicTier=tailscale, got committed=%q public=%q", committedTier, publicSnap.ActiveRouteTier)
+	}
+	if committedDiag.ActiveTier != relaytransport.RouteTailscale || publicSnap.RouteDiagnostics.ActiveTier != relaytransport.RouteTailscale {
+		t.Fatalf("expected committedDiag=publicDiag=tailscale, got committed=%q public=%q", committedDiag.ActiveTier, publicSnap.RouteDiagnostics.ActiveTier)
+	}
+	if committedDiag.LastTransition == nil || committedDiag.LastTransition.ToTier != relaytransport.RouteTailscale {
+		t.Fatalf("expected committedDiag.LastTransition.ToTier=tailscale (not stale lan), got %+v", committedDiag.LastTransition)
+	}
+	if publicSnap.RouteDiagnostics.LastTransition == nil || publicSnap.RouteDiagnostics.LastTransition.ToTier != relaytransport.RouteTailscale {
+		t.Fatalf("expected publicSnap.RouteDiagnostics.LastTransition.ToTier=tailscale, got %+v", publicSnap.RouteDiagnostics.LastTransition)
+	}
+
+	// Scenario B: Same race during SetBiometricLocked(false) unlock reconciliation:
+	// client upgraded to LAN while suspended+locked, resumed while locked, then
+	// right before SetBiometricLocked(false)'s publishUpgradedRoute acquires s.mu,
+	// reprobe falls back to Tailscale -> ZERO stale to=lan callback and consistent Tailscale!
+	failPrimary.Store(false)
+	var suspendHookFired atomic.Bool
+	setHook(func() {
+		if suspendHookFired.CompareAndSwap(false, true) {
+			store.SetSuspended(true)
+		}
+	})
+	if upgraded := store.TryLANUpgrade(context.Background()); upgraded {
+		t.Fatal("expected TryLANUpgrade == false when suspended+locked")
+	}
+	setHook(nil)
+	store.SetSuspended(false) // still biometric-locked; client holds RouteLAN
+
+	var scenarioBFired atomic.Bool
+	var scenarioBErr atomic.Pointer[error]
+	setHook(func() {
+		if !scenarioBFired.CompareAndSwap(false, true) {
+			return
+		}
+		failPrimary.Store(true)
+		if _, pErr := client.ProbeAndSelectEndpoint(context.Background(), 500*time.Millisecond); pErr != nil {
+			errCopy := pErr
+			scenarioBErr.Store(&errCopy)
+		}
+	})
+	store.SetBiometricLocked(false)
+	setHook(nil)
+	if errPtr := scenarioBErr.Load(); errPtr != nil {
+		t.Fatalf("concurrent unlock reprobe fallback failed: %v", *errPtr)
+	}
+	if !scenarioBFired.Load() {
+		t.Fatal("expected Scenario B testBeforeLANRoutePublish hook to fire")
+	}
+
+	if got := staleToLANCallbacks.Load(); got != 0 {
+		t.Fatalf("expected 0 stale to=lan callbacks on unlock fallback race, got %d", got)
+	}
+	publicSnap2 := store.Snapshot()
+	store.mu.RLock()
+	committedTier2 := store.activeRouteTier
+	committedDiag2 := store.routeDiag
+	store.mu.RUnlock()
+	if client.RouteStateSnapshot().Tier != relaytransport.RouteTailscale ||
+		committedTier2 != relaytransport.RouteTailscale ||
+		publicSnap2.ActiveRouteTier != relaytransport.RouteTailscale ||
+		committedDiag2.ActiveTier != relaytransport.RouteTailscale ||
+		publicSnap2.RouteDiagnostics.ActiveTier != relaytransport.RouteTailscale {
+		t.Fatalf("expected all route tiers and diagnostics to agree on tailscale after unlock fallback race: live=%q committed=%q public=%q committedDiag=%q publicDiag=%q",
+			client.RouteStateSnapshot().Tier, committedTier2, publicSnap2.ActiveRouteTier, committedDiag2.ActiveTier, publicSnap2.RouteDiagnostics.ActiveTier)
 	}
 }

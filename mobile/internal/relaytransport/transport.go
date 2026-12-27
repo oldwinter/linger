@@ -142,6 +142,7 @@ type Transport struct {
 	session               *Session
 	activeTier            string
 	activeEndpoint        string
+	routeSeq              uint64
 	lastRTT               time.Duration
 	lastTransition        *RouteEvent
 	upgradeCount          int
@@ -274,6 +275,14 @@ func (t *Transport) Diagnostics() RouteDiagnostics {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 	return t.diagnosticsLocked()
+}
+
+// DiagnosticsWithSeq returns Diagnostics together with the transport's monotonic
+// routeSeq under a single t.mu.RLock().
+func (t *Transport) DiagnosticsWithSeq() (RouteDiagnostics, uint64) {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.diagnosticsLocked(), t.routeSeq
 }
 
 func (t *Transport) diagnosticsLocked() RouteDiagnostics {
@@ -485,6 +494,7 @@ func (t *Transport) SetRelayRoutes(manual string, urls []string) bool {
 	removed := t.session
 	t.session = nil
 	t.activeTier, t.activeEndpoint = "", ""
+	t.routeSeq++
 	t.lastRTT = 0
 	t.mu.Unlock()
 	if removed != nil {
@@ -973,6 +983,7 @@ func (t *Transport) installSessionForCtx(
 	t.session = sess
 	t.activeTier = tier
 	t.activeEndpoint = endpoint
+	t.routeSeq++
 	if srtt := sess.RTT(); srtt > 0 {
 		t.lastRTT = srtt
 	}
@@ -1154,6 +1165,7 @@ func (t *Transport) Close() error {
 	t.session = nil
 	t.activeTier = ""
 	t.activeEndpoint = ""
+	t.routeSeq++
 	t.phoneKey.Zero()
 	t.mu.Unlock()
 	t.closeCancel()

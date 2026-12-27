@@ -288,6 +288,18 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     private val nativeBiometricLockTracker = NativeBiometricLockSyncTracker()
     private val biometricPromptGeneration = java.util.concurrent.atomic.AtomicLong(0L)
 
+    /**
+     * Hosted in ViewModelStore (matching AndroidX Biometric 1.1.0 `BiometricViewModel` lifetime)
+     * so pending prompt attempt & terminal-drain state survives configuration changes 1:1.
+     */
+    internal val biometricPromptTracker = BiometricPromptRoundTripTracker()
+
+    /** Active Activity listener notified when a superseded attempt's terminal callback drains. */
+    internal var onBiometricTerminalDrained: ((useCredential: Boolean) -> Unit)? = null
+
+    internal var pendingBiometricRetryTitle: String = ""
+    internal var pendingBiometricRetrySubtitle: String = ""
+
     fun currentBiometricPromptGeneration(): Long = biometricPromptGeneration.get()
 
     fun invalidateBiometricPromptGeneration() {
@@ -3486,6 +3498,8 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
 
     override fun onCleared() {
         _lockedVoiceContinuation.value = null
+        biometricPromptTracker.reset()
+        onBiometricTerminalDrained = null
         voiceNotifCoordinator.reset()
         runCatching { voiceSensorController.stop() }
         VoiceCallControlBridge.unregister(voiceCallServiceCallbacks)

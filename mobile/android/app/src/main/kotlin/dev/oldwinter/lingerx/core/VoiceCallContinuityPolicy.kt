@@ -406,6 +406,11 @@ internal class BiometricPromptRoundTripTracker {
         return true
     }
 
+    fun clearPendingRetry() {
+        pendingRetryAfterTerminal = false
+        pendingRetryUseCredential = false
+    }
+
     fun reset() {
         activeAttemptId = 0L
         awaitingBiometricTerminalAttemptId = 0L
@@ -419,6 +424,108 @@ internal class BiometricPromptRoundTripTracker {
 
     companion object {
         const val ANDROID_Q_API_LEVEL: Int = 29
+    }
+}
+
+/** Step decision for [BiometricDeferredLaunchController]. */
+internal enum class DeferredBiometricLaunchStep {
+    /** Still waiting for prior terminal callback drain or old BiometricFragment removal. */
+    WAIT,
+
+    /** Prior callback has drained and old BiometricFragment is gone; safe to construct B now. */
+    LAUNCH,
+
+    /** Activity stopped/destroyed, unlocked, or bounded wait timed out; abort and unlock retry button. */
+    ABORT,
+}
+
+/**
+ * Pure bounded deferral state machine ensuring a retry `BiometricPrompt` B is NEVER
+ * constructed synchronously inside A's callback OR while AndroidX 1.1.0's old
+ * `BiometricFragment` A is still present in `FragmentManager`.
+ *
+ * Requires two consecutive posted main-looper ticks observing `fragmentPresent == false`
+ * before falling back to [BiometricPromptRoundTripTracker.onBiometricTerminalDrainedWithoutCallback],
+ * guaranteeing any `BiometricFragment$9/$10` runnable posted before `dismiss()` executes
+ * strictly ahead of the fallback in Main Looper FIFO order.
+ */
+internal class BiometricDeferredLaunchController(
+    private val maxPolls: Int = DEFAULT_MAX_POLLS,
+) {
+    var pending: Boolean = false
+        private set
+
+    var pendingUseCredential: Boolean = false
+        private set
+
+    var pollsElapsed: Int = 0
+        private set
+
+    private var fragmentAbsentPolls: Int = 0
+
+    var activeScheduleToken: Long = 0L
+        private set
+
+    fun schedule(useCredential: Boolean): Long {
+        pending = true
+        pendingUseCredential = useCredential
+        pollsElapsed = 0
+        fragmentAbsentPolls = 0
+        activeScheduleToken += 1L
+        return activeScheduleToken
+    }
+
+    fun cancel() {
+        pending = false
+        pendingUseCredential = false
+        pollsElapsed = 0
+        fragmentAbsentPolls = 0
+        activeScheduleToken += 1L
+    }
+
+    fun onTick(
+        token: Long,
+        canLaunchNow: Boolean,
+        tracker: BiometricPromptRoundTripTracker,
+        fragmentPresent: Boolean,
+    ): DeferredBiometricLaunchStep {
+        if (!pending || token != activeScheduleToken) {
+            return DeferredBiometricLaunchStep.ABORT
+        }
+        if (!canLaunchNow) {
+            cancel()
+            return DeferredBiometricLaunchStep.ABORT
+        }
+        if (!fragmentPresent) {
+            fragmentAbsentPolls += 1
+            if (tracker.isAwaitingBiometricTerminalCallback() && fragmentAbsentPolls >= FIFO_ABSENT_DRAIN_TICKS) {
+                val awaitingId = tracker.awaitingBiometricTerminalAttemptId
+                if (!tracker.isAttemptActive(awaitingId)) {
+                    tracker.onBiometricTerminalDrainedWithoutCallback(awaitingId)
+                }
+            }
+        } else {
+            fragmentAbsentPolls = 0
+        }
+        if (!tracker.isAwaitingBiometricTerminalCallback() && !fragmentPresent) {
+            pending = false
+            pollsElapsed = 0
+            fragmentAbsentPolls = 0
+            return DeferredBiometricLaunchStep.LAUNCH
+        }
+        pollsElapsed += 1
+        if (pollsElapsed >= maxPolls) {
+            tracker.clearPendingRetry()
+            cancel()
+            return DeferredBiometricLaunchStep.ABORT
+        }
+        return DeferredBiometricLaunchStep.WAIT
+    }
+
+    companion object {
+        const val DEFAULT_MAX_POLLS: Int = 25
+        const val POLL_INTERVAL_MS: Long = 16L
+        const val FIFO_ABSENT_DRAIN_TICKS: Int = 2
     }
 }
 

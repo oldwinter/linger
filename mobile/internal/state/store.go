@@ -219,12 +219,13 @@ type AppStore struct {
 	biometricLocked      bool
 	rttMs                int
 	rttPinned            bool
-	activeVia            string
-	activeRouteTier      string
-	activeEndpoint       string
-	relayEncrypted       bool
-	relayPendingCode     string
-	routeDiag            relaytransport.RouteDiagnostics
+	activeVia             string
+	activeRouteTier       string
+	activeEndpoint        string
+	relayEncrypted        bool
+	relayPendingCode      string
+	routeDiag             relaytransport.RouteDiagnostics
+	lastCommittedRouteSeq uint64
 	companionCloudStatus *companion.ReadOnlySummary
 	pushStatus           pushbridge.Status
 	needsYouAvailable    bool
@@ -589,12 +590,12 @@ func (s *AppStore) Snapshot() Snapshot {
 	if upd != nil {
 		updateSnap = upd.Snapshot()
 	}
-	liveDiag := snapshotClientRouteDiagnostics(clientRef)
+	liveRouteSnap := snapshotClientRoute(clientRef)
 
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if s.client != clientRef {
-		liveDiag = nil
+		liveRouteSnap = nil
 	}
 	prefs := s.effectivePreferencesLocked()
 	hosts := s.cfg.Hosts()
@@ -674,7 +675,7 @@ func (s *AppStore) Snapshot() Snapshot {
 		liveHandoffCopy = &lh
 	}
 
-	routeDiagCopy, cloudStatusCopy, rttMs := s.snapshotRouteAndCompanionLocked(liveDiag)
+	routeDiagCopy, cloudStatusCopy, rttMs := s.snapshotRouteAndCompanionLocked(liveRouteSnap)
 	return Snapshot{
 		WorkspaceScope: session.Scope, WorkspaceGeneration: session.Generation, WorkspaceVerified: session.Verified,
 		ActiveTab:                  s.activeTab,
@@ -989,15 +990,11 @@ func (s *AppStore) SetBiometricLocked(locked bool) {
 		}
 	}
 	s.mu.Unlock()
-	if reconcileClient != nil && reconcileCtx.Err() == nil &&
-		reconcileClient.ActiveRouteTier() == relaytransport.RouteLAN {
-		diag := reconcileClient.RouteDiagnostics()
+	if reconcileClient != nil && reconcileCtx.Err() == nil {
 		s.publishUpgradedRoute(
 			reconcileGen,
 			reconcileEpoch,
 			reconcileClient,
-			diag,
-			diag.LastTransition,
 			reconcileCtx,
 			reconcileCtx,
 			func() bool {
@@ -1294,32 +1291,33 @@ func (s *AppStore) SetSuspended(suspended bool) {
 	if !suspended && resumeCtx != nil {
 		s.mu.RLock()
 		stillActive := !s.suspended && s.suspendSeq == seq && s.resumeEpoch == epoch && s.client == client && resumeCtx.Err() == nil
+		locked := s.biometricLocked
 		needsReconcileLAN := stillActive &&
-			!s.biometricLocked && s.phase != PhaseExpired && s.relayPendingCode == "" &&
-			s.activeRouteTier != "" && s.activeRouteTier != relaytransport.RouteLAN &&
-			client.ActiveRouteTier() == relaytransport.RouteLAN
+			!locked && s.phase != PhaseExpired && s.relayPendingCode == "" &&
+			s.activeRouteTier != "" && s.activeRouteTier != relaytransport.RouteLAN
 		connGen := s.connGen
 		s.mu.RUnlock()
 		if needsReconcileLAN {
-			diag := client.RouteDiagnostics()
-			s.publishUpgradedRoute(connGen, epoch, client, diag, diag.LastTransition, resumeCtx, resumeCtx, func() bool {
+			s.publishUpgradedRoute(connGen, epoch, client, resumeCtx, resumeCtx, func() bool {
 				return resumeCtx.Err() == nil && !s.suspendedAtomic.Load() && s.resumeEpochAtomic.Load() == epoch
 			})
 		}
 		if stillActive {
 			s.onRoomOrgOnlineRecovered()
-			go func() {
-				if resumeCtx.Err() != nil {
-					return
-				}
-				s.mu.RLock()
-				ok := !s.suspended && s.resumeEpoch == epoch && s.client == client
-				s.mu.RUnlock()
-				if !ok {
-					return
-				}
-				s.tryLANUpgrade(resumeCtx, epoch)
-			}()
+			if !locked {
+				go func() {
+					if resumeCtx.Err() != nil {
+						return
+					}
+					s.mu.RLock()
+					ok := !s.suspended && !s.biometricLocked && s.resumeEpoch == epoch && s.client == client
+					s.mu.RUnlock()
+					if !ok {
+						return
+					}
+					s.tryLANUpgrade(resumeCtx, epoch)
+				}()
+			}
 		}
 	}
 	s.notify()
@@ -1450,6 +1448,7 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 	s.transientError = ""
 	s.relayPendingCode = ""
 	s.routeDiag = relaytransport.RouteDiagnostics{}
+	s.lastCommittedRouteSeq = 0
 	s.mu.Unlock()
 
 	invokeCancelFuncs(orgCancels)
@@ -1857,6 +1856,7 @@ func (s *AppStore) disconnectLocked() {
 	s.sseState = realtime.StateDisconnected
 	s.activeVia, s.activeRouteTier, s.activeEndpoint = "", "", ""
 	s.routeDiag = relaytransport.RouteDiagnostics{}
+	s.lastCommittedRouteSeq = 0
 	s.relayEncrypted = false
 	s.relayPendingCode = ""
 	s.mu.Unlock()
