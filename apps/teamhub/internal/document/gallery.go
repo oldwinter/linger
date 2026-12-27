@@ -256,6 +256,7 @@ func (s *Service) ListGallery(ctx context.Context, input ListGalleryInput) (Gall
 		return GalleryPage{}, err
 	}
 
+	includeRooms := input.RoomID == "" && searchPattern == ""
 	listParams := store.ListLibraryGalleryImagesParams{
 		PageLimit:     int32(input.Limit + 1),
 		ActorID:       actorID,
@@ -265,6 +266,7 @@ func (s *Service) ListGallery(ctx context.Context, input ListGalleryInput) (Gall
 		RoomIDFilter:  input.RoomID,
 		OriginFilter:  string(origin),
 		SearchPattern: searchPattern,
+		IncludeRooms:  includeRooms,
 	}
 	if cursor != nil {
 		listParams.HasCursor = true
@@ -276,35 +278,56 @@ func (s *Service) ListGallery(ctx context.Context, input ListGalleryInput) (Gall
 	if err != nil {
 		return GalleryPage{}, err
 	}
-	totalCount, err := q.CountLibraryGalleryImages(ctx, store.CountLibraryGalleryImagesParams{
-		ActorID:       actorID,
-		AccountID:     input.AccountID,
-		TenantID:      input.TenantID,
-		HiddenOnly:    input.HiddenOnly,
-		RoomIDFilter:  input.RoomID,
-		OriginFilter:  string(origin),
-		SearchPattern: searchPattern,
-	})
-	if err != nil {
-		return GalleryPage{}, err
+
+	var totalCount int64
+	var roomRows []store.ListLibraryGalleryRoomsRow
+	if len(rows) > 0 {
+		totalCount = rows[0].TotalCount
+		if includeRooms {
+			if err := json.Unmarshal(rows[0].RoomsJson, &roomRows); err != nil {
+				return GalleryPage{}, fmt.Errorf("decode gallery rooms: %w", err)
+			}
+		}
+	} else if cursor != nil {
+		totalCount, err = q.CountLibraryGalleryImages(ctx, store.CountLibraryGalleryImagesParams{
+			ActorID:       actorID,
+			AccountID:     input.AccountID,
+			TenantID:      input.TenantID,
+			HiddenOnly:    input.HiddenOnly,
+			RoomIDFilter:  input.RoomID,
+			OriginFilter:  string(origin),
+			SearchPattern: searchPattern,
+		})
+		if err != nil {
+			return GalleryPage{}, err
+		}
 	}
-	hiddenCount, err := q.CountLibraryGalleryHiddenImages(ctx, store.CountLibraryGalleryHiddenImagesParams{
-		AccountID: input.AccountID,
-		TenantID:  input.TenantID,
-		ActorID:   actorID,
-	})
-	if err != nil {
-		return GalleryPage{}, err
+
+	if !includeRooms || (len(rows) == 0 && cursor != nil) {
+		roomRows, err = q.ListLibraryGalleryRooms(ctx, store.ListLibraryGalleryRoomsParams{
+			ActorID:      actorID,
+			AccountID:    input.AccountID,
+			TenantID:     input.TenantID,
+			HiddenOnly:   input.HiddenOnly,
+			OriginFilter: string(origin),
+		})
+		if err != nil {
+			return GalleryPage{}, err
+		}
 	}
-	roomRows, err := q.ListLibraryGalleryRooms(ctx, store.ListLibraryGalleryRoomsParams{
-		ActorID:      actorID,
-		AccountID:    input.AccountID,
-		TenantID:     input.TenantID,
-		HiddenOnly:   input.HiddenOnly,
-		OriginFilter: string(origin),
-	})
-	if err != nil {
-		return GalleryPage{}, err
+
+	var hiddenCount int64
+	if input.HiddenOnly && origin == GalleryOriginAll && input.RoomID == "" && searchPattern == "" {
+		hiddenCount = totalCount
+	} else {
+		hiddenCount, err = q.CountLibraryGalleryHiddenImages(ctx, store.CountLibraryGalleryHiddenImagesParams{
+			AccountID: input.AccountID,
+			TenantID:  input.TenantID,
+			ActorID:   actorID,
+		})
+		if err != nil {
+			return GalleryPage{}, err
+		}
 	}
 
 	page := GalleryPage{
