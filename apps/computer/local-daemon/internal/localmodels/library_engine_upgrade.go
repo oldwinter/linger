@@ -843,10 +843,6 @@ func (l *Library) launchPreparedDeferredEngineUpgrade(item deferredEngineUpgrade
 	}()
 }
 
-func (l *Library) launchDeferredEngineUpgrade(action Action, preclaimedOverlayID uint64) {
-	l.launchDeferredEngineUpgradeWithBarrier(action, preclaimedOverlayID, nil, nil)
-}
-
 // engineUpgradeAfterCmdPrepareHooks lets package tests synchronously run a
 // callback after exec.Cmd preparation and before the atomic final eligibility
 // check + cmd.Start() critical section, keyed by *Library so parallel tests
@@ -862,6 +858,10 @@ func (l *Library) invokeEngineUpgradeAfterCmdPrepareHook(action Action) {
 }
 
 func (l *Library) engineUpgradePreStartRefusalLocked(launchCtx context.Context, modelID string, gen uint64) (refusal *wire.LocalModelActionRefusal, blockedReason string, blocked bool) {
+	if l.closed {
+		r := closedRefusal
+		return &r, "", false
+	}
 	if r := l.launchRefusalLocked(gen); r != nil {
 		return r, "", false
 	}
@@ -1301,11 +1301,17 @@ func (l *Library) superviseEngineUpgrade(action Action, events <-chan upgradeEve
 			})
 		}
 	}
+	clearSwapUnloadLocked := func() {
+		if releaseSwapUnload != nil {
+			releaseSwapUnload = nil
+			l.clearUnloadingLocked(action.Model)
+		}
+	}
 	clearSwapUnload := func() {
 		if releaseSwapUnload != nil {
-			fn := releaseSwapUnload
-			releaseSwapUnload = nil
-			fn()
+			l.mu.Lock()
+			clearSwapUnloadLocked()
+			l.mu.Unlock()
 		}
 	}
 	clearOwnedJobLocked := func() {
@@ -1393,7 +1399,7 @@ func (l *Library) superviseEngineUpgrade(action Action, events <-chan upgradeEve
 		}
 		l.mu.Unlock()
 		if l.ctx.Err() == nil {
-			_, _ = l.commitAfterModelTransition(l.ctx, action.Model, "local_models.engine_upgrade_panic_refresh_panic")
+			_, _ = l.commitAfterModelTransitionWithReleaseLocked(l.ctx, action.Model, "local_models.engine_upgrade_panic_refresh_panic", clearSwapUnloadLocked)
 		}
 		panicRefusal = &wire.LocalModelActionRefusal{
 			Code:   CodeToolFailed,
@@ -1598,7 +1604,7 @@ func (l *Library) superviseEngineUpgrade(action Action, events <-chan upgradeEve
 				l.recordEngineUpgradeFailure(action.Model, code, detail)
 			})
 		} else if answer.missed() {
-			_, _ = l.commitAfterModelTransition(l.ctx, action.Model, "local_models.engine_upgrade_refresh_panic")
+			_, _ = l.commitAfterModelTransitionWithReleaseLocked(l.ctx, action.Model, "local_models.engine_upgrade_refresh_panic", clearSwapUnloadLocked)
 		}
 		clearSwapUnload()
 		return
@@ -1729,11 +1735,14 @@ func (l *Library) superviseEngineUpgrade(action Action, events <-chan upgradeEve
 	// Refresh so the new engine binary is probed and warmed immediately.
 	l.invalidateEngineUpgradeCaches(action.Model)
 
-	// Unconditionally refresh and verify live serving slots before releasing
-	// the swap lease barrier, then notify runtimeChanged because loadedKey
-	// tracks model ID + context tokens and does not detect an in-place engine
-	// binary swap on the same loaded model.
-	snap, _ := l.commitAfterModelTransition(l.ctx, action.Model, "local_models.engine_upgrade_refresh_panic")
+	// Unconditionally refresh and verify live serving slots while holding the
+	// swap lease barrier, releasing it atomically under l.mu right before
+	// publishing the committed post-swap snapshot so subscribers and
+	// ActiveJobCount observe zero pending swap barrier as soon as completion is
+	// visible. Then notify runtimeChanged because loadedKey tracks model ID +
+	// context tokens and does not detect an in-place engine binary swap on the
+	// same loaded model.
+	snap, _ := l.commitAfterModelTransitionWithReleaseLocked(l.ctx, action.Model, "local_models.engine_upgrade_refresh_panic", clearSwapUnloadLocked)
 	clearSwapUnload()
 	if snap.Available {
 		invokeHookSafely("local_models.engine_upgrade_warmup_panic", action.Model, func() {

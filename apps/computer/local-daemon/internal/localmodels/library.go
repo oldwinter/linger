@@ -186,12 +186,13 @@ type Library struct {
 	publishMu sync.Mutex
 	// wg counts the goroutines Close waits for. Every Add happens under mu
 	// after checking closed, so none races with Close's Wait.
-	wg      sync.WaitGroup
-	mu      sync.Mutex
-	closed  bool
-	current *wire.LocalModelsSnapshot
-	specs   []DirectPiModelSpec
-	specGen uint64
+	wg        sync.WaitGroup
+	mu        sync.Mutex
+	closed    bool
+	closeDone chan struct{}
+	current   *wire.LocalModelsSnapshot
+	specs     []DirectPiModelSpec
+	specGen   uint64
 	// loaded identifies the loaded models of the last status read; nil
 	// before the first one.
 	loaded *string
@@ -632,10 +633,21 @@ func (l *Library) ManagedPythonPath() string {
 // directory afterwards. Running jobs (the tool's download and load
 // processes) continue.
 func (l *Library) Close() {
-	invokeHookSafely("local_models.close_teardown_hook_panic", "", l.notifyBeforeModelTeardown)
-	l.stop()
+	if l == nil {
+		return
+	}
 	l.mu.Lock()
+	if l.closed {
+		done := l.closeDone
+		l.mu.Unlock()
+		if done != nil {
+			<-done
+		}
+		return
+	}
+	done := make(chan struct{})
 	l.closed = true
+	l.closeDone = done
 	l.notifyLifecycleWaitersLocked()
 	if l.progressTimer != nil {
 		l.progressTimer.Stop()
@@ -651,7 +663,12 @@ func (l *Library) Close() {
 		l.launchCancel()
 		l.launchCancel = nil
 	}
+	if l.stop != nil {
+		l.stop()
+	}
 	l.mu.Unlock()
+	defer close(done)
+	invokeHookSafely("local_models.close_teardown_hook_panic", "", l.notifyBeforeModelTeardown)
 	invokeHookSafely("local_models.close_cancel_panic", "", func() {
 		invokeCancelFuncs(warmupCancels)
 	})
@@ -1829,8 +1846,21 @@ func (l *Library) cancelProbeOutsideLock(modelID string) bool {
 // committing a fresh snapshot, it fails closed by clearing stale loaded state
 // for modelID and publishing the updated snapshot before leases can reopen.
 func (l *Library) commitAfterModelTransition(ctx context.Context, modelID, panicEvent string) (snap wire.LocalModelsSnapshot, panicked bool) {
+	return l.commitAfterModelTransitionWithReleaseLocked(ctx, modelID, panicEvent, nil)
+}
+
+// commitAfterModelTransitionWithReleaseLocked behaves like
+// commitAfterModelTransition and, when beforePublishLocked is non-nil, invokes
+// it under l.mu right after the post-transition snapshot commits to l.current
+// and right before releasing l.mu and publishing the snapshot so subscribers
+// and ActiveJobCount observe the released transition barrier consistently.
+func (l *Library) commitAfterModelTransitionWithReleaseLocked(
+	ctx context.Context,
+	modelID, panicEvent string,
+	beforePublishLocked func(),
+) (snap wire.LocalModelsSnapshot, panicked bool) {
 	panicked = invokeHookSafely(panicEvent, modelID, func() {
-		snap = l.refreshAfterModelTransition(ctx, modelID)
+		snap = l.refreshWithAllowedProbeAndHook(ctx, strings.TrimSpace(modelID), beforePublishLocked)
 	})
 	if !panicked {
 		return snap, false
@@ -1840,6 +1870,9 @@ func (l *Library) commitAfterModelTransition(ctx context.Context, modelID, panic
 		l.publishMu.Lock()
 		var toPublish *wire.LocalModelsSnapshot
 		l.mu.Lock()
+		if beforePublishLocked != nil {
+			beforePublishLocked()
+		}
 		if !l.closed && l.current != nil {
 			l.advanceObservedAtLocked()
 			l.applyEngineUpgradeOverlaysLocked(l.current)
@@ -1857,6 +1890,10 @@ func (l *Library) commitAfterModelTransition(ctx context.Context, modelID, panic
 }
 
 func (l *Library) refreshWithAllowedProbe(ctx context.Context, allowProbeModel string) wire.LocalModelsSnapshot {
+	return l.refreshWithAllowedProbeAndHook(ctx, allowProbeModel, nil)
+}
+
+func (l *Library) refreshWithAllowedProbeAndHook(ctx context.Context, allowProbeModel string, beforePublishLocked func()) wire.LocalModelsSnapshot {
 	l.refreshMu.Lock()
 	defer l.refreshMu.Unlock()
 	l.mu.Lock()
@@ -1872,7 +1909,7 @@ func (l *Library) refreshWithAllowedProbe(ctx context.Context, allowProbeModel s
 	l.mu.Unlock()
 	readAfterSettle := l.settled()
 	snapshot, parsedSpecs := l.read(ctx)
-	return l.finishRefreshLocked(ctx, l.currentTool(), snapshot, parsedSpecs, startStopGen, readAfterSettle, startedJobs, readCrashGen, true, unloadFence, allowProbeModel)
+	return l.finishRefreshLocked(ctx, l.currentTool(), snapshot, parsedSpecs, startStopGen, readAfterSettle, startedJobs, readCrashGen, true, unloadFence, allowProbeModel, beforePublishLocked)
 }
 
 // refreshForKitSwap runs a single live `library status` against candidate
@@ -1938,7 +1975,7 @@ func (l *Library) refreshForKitSwap(
 		onVerified()
 	}
 	newTool.CacheVersion(snapshot.ToolVersion)
-	l.finishRefreshLocked(verifyCtx, newTool, snapshot, parsedSpecs, stopGenBefore, readAfterSettle, startedJobs, readCrashGen, true, unloadFence, "")
+	l.finishRefreshLocked(verifyCtx, newTool, snapshot, parsedSpecs, stopGenBefore, readAfterSettle, startedJobs, readCrashGen, true, unloadFence, "", nil)
 	if stoppingAfter, stopGenAfter := l.stopState(); stoppingAfter || stopGenAfter != stopGenBefore {
 		return &liveVerifyAbortError{code: "library_stopping", err: errors.New("local models library is stopping")}
 	}
@@ -2149,6 +2186,7 @@ func (l *Library) finishRefreshLocked(
 	hasReadCrashGen bool,
 	unloadFence unloadFenceSnapshot,
 	allowProbeModel string,
+	beforePublishLocked func(),
 ) wire.LocalModelsSnapshot {
 	if ctx.Err() != nil {
 		// A read cut short by its caller says nothing about the library.
@@ -2326,7 +2364,7 @@ func (l *Library) finishRefreshLocked(
 	}
 	l.unreadable = !snapshot.Available
 	l.mu.Unlock()
-	committed := l.commitWithUnloadFenceAndPrior(snapshot, readAfterSettle, startedJobs, unloadFence, fencedBeforeCommit)
+	committed := l.commitWithUnloadFenceAndPriorHook(snapshot, readAfterSettle, startedJobs, unloadFence, fencedBeforeCommit, beforePublishLocked)
 	if committed.Available {
 		l.syncPiCompactionSettings(committed)
 	}
@@ -2768,14 +2806,6 @@ func (l *Library) SyncPiProfileStrict() error {
 	return l.syncLocalPiProfileStrict(stateDir, l.Specs(), l.activeLoadedPresetsSnapshot())
 }
 
-// finalizeUnloadedModels clears in-memory loaded/endpoint state, immediately
-// removes the unloaded provider(s) from pi-home/.pi/agent/models.json even
-// before or if a trailing Python status read fails, and invokes onModelUnloaded
-// so parked Pi residents and stale provider routing are cleared synchronously.
-func (l *Library) finalizeUnloadedModels(unloadedIDs map[string]struct{}) {
-	l.finalizeUnloadedModelsInternal(unloadedIDs, true, nil, nil)
-}
-
 func (l *Library) finalizeUnloadedModelsWithLoadEpoch(expectedLoadEpoch map[string]uint64) {
 	if len(expectedLoadEpoch) == 0 {
 		return
@@ -3210,6 +3240,10 @@ func (l *Library) commitWithUnloadFence(snapshot wire.LocalModelsSnapshot, postS
 }
 
 func (l *Library) commitWithUnloadFenceAndPrior(snapshot wire.LocalModelsSnapshot, postSettle bool, startedJobs map[string]*job, unloadFence unloadFenceSnapshot, priorFenced map[string]struct{}) wire.LocalModelsSnapshot {
+	return l.commitWithUnloadFenceAndPriorHook(snapshot, postSettle, startedJobs, unloadFence, priorFenced, nil)
+}
+
+func (l *Library) commitWithUnloadFenceAndPriorHook(snapshot wire.LocalModelsSnapshot, postSettle bool, startedJobs map[string]*job, unloadFence unloadFenceSnapshot, priorFenced map[string]struct{}, beforePublishLocked func()) wire.LocalModelsSnapshot {
 	l.publishMu.Lock()
 	defer l.publishMu.Unlock()
 	l.mu.Lock()
@@ -3279,6 +3313,9 @@ func (l *Library) commitWithUnloadFenceAndPrior(snapshot wire.LocalModelsSnapsho
 		l.diskEngines = nextEngines
 	} else {
 		l.diskEngines = make(map[string]string)
+	}
+	if beforePublishLocked != nil {
+		beforePublishLocked()
 	}
 	l.signalLocked()
 	retryTargets, retryStopGen, retryWGAdded := l.collectReadyIdlePrefixWarmupRetriesLocked()
@@ -5655,19 +5692,6 @@ func (l *Library) applyProgressEvent(event libraryEvent, immediate bool) {
 	if toPublish != nil {
 		l.publishSafely(*toPublish)
 	}
-}
-
-// publishThrottledLocked publishes a throttled progress snapshot while keeping
-// mu released across l.publish so gateway writes never block state reads.
-// Callers must hold publishMu and mu; mu is re-acquired before returning.
-func (l *Library) publishThrottledLocked() {
-	toPublish := l.prepareThrottledPublishLocked()
-	if toPublish == nil {
-		return
-	}
-	l.mu.Unlock()
-	defer l.mu.Lock()
-	l.publishSafely(*toPublish)
 }
 
 // prepareThrottledPublishLocked returns a cloned snapshot to publish now if
