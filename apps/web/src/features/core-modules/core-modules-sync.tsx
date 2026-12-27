@@ -50,12 +50,14 @@ export default function CoreModulesSyncController({
   disabledIds,
   disabledSet,
   onActions,
+  onDesktopHydrated,
   onDesktopState,
 }: {
   readonly accountId?: string;
   readonly disabledIds: readonly CoreModuleId[];
   readonly disabledSet: ReadonlySet<CoreModuleId>;
   readonly onActions: (actions: CoreModulesSyncActions) => void;
+  readonly onDesktopHydrated?: () => void;
   readonly onDesktopState: (state: DesktopCoreModulesStatePayload) => void;
 }) {
   const runtime = useOptionalTeamHubRuntime();
@@ -65,20 +67,26 @@ export default function CoreModulesSyncController({
   );
 
   useEffect(() => {
-    if (!desktopBridge) return;
+    if (!desktopBridge) {
+      onDesktopHydrated?.();
+      return;
+    }
     let active = true;
     void desktopBridge
       .getState()
       .then((next) => {
         if (active) onDesktopState(next);
       })
-      .catch(() => undefined);
+      .catch(() => undefined)
+      .finally(() => {
+        if (active) onDesktopHydrated?.();
+      });
     const off = desktopBridge.onState(onDesktopState);
     return () => {
       active = false;
       off();
     };
-  }, [desktopBridge, onDesktopState]);
+  }, [desktopBridge, onDesktopHydrated, onDesktopState]);
 
   const syncTeamHub = useCallback(
     async (nextDisabled: readonly CoreModuleId[]) => {

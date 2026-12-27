@@ -138,16 +138,16 @@ describe("command-palette-lingerx dynamic settings derivation", () => {
       expect(desktopPaths).not.toContain(cmdPath);
     }
 
-    // Must include all 11 previously missing settings pages & sub-routes.
+    // Must include consolidated settings pages & sub-routes.
     const expectedDerivedPaths = [
-      `/t/${TENANT}/settings/gateway`,
+      `/t/${TENANT}/settings/models?tab=gateway`,
       `/t/${TENANT}/settings/skills`,
       `/t/${TENANT}/settings/tools`,
       `/t/${TENANT}/settings/channels`,
       `/t/${TENANT}/settings/companion`,
       `/t/${TENANT}/settings/trust-network`,
       `/t/${TENANT}/settings/point-chat`,
-      `/t/${TENANT}/settings/team-bots`,
+      `/t/${TENANT}/settings/enterprise?tab=team-bots`,
       `/t/${TENANT}/settings/enterprise`,
       `/t/${TENANT}/settings/system?tab=network`,
       `/t/${TENANT}/settings/system?tab=network#action-receipts`,
@@ -156,18 +156,21 @@ describe("command-palette-lingerx dynamic settings derivation", () => {
       expect(desktopPaths).toContain(path);
     }
 
-    // Combined places include MCP and Tools sub-pages without duplicating them.
+    // Combined places include MCP and active Tools sub-pages without duplicating them.
     const combinedPaths = [
       ...existingPlaces.map((p) => p.path),
       ...desktopPaths,
     ];
     expect(combinedPaths).toContain(`/t/${TENANT}/settings/mcp`);
-    expect(combinedPaths).toContain(`/t/${TENANT}/settings/tools/browser`);
+    expect(combinedPaths).toContain(
+      `/t/${TENANT}/settings/tools/knowledge-vaults`,
+    );
+    expect(combinedPaths).not.toContain(`/t/${TENANT}/settings/tools/browser`);
     expect(
       combinedPaths.filter((p) => p === `/t/${TENANT}/settings/mcp`),
     ).toHaveLength(1);
 
-    // Web hides desktopOnly point-chat; non-enterprise hides enterprise.
+    // Web hides desktopOnly point-chat; non-enterprise hides enterprise and team-bots.
     const webExpert = buildDerivedSettingsPlaces({
       existingCommandPaths,
       existingPlaces,
@@ -182,8 +185,31 @@ describe("command-palette-lingerx dynamic settings derivation", () => {
     expect(webExpert.map((p) => p.path)).not.toContain(
       `/t/${TENANT}/settings/enterprise`,
     );
+    expect(webExpert.map((p) => p.path)).not.toContain(
+      `/t/${TENANT}/settings/enterprise?tab=team-bots`,
+    );
 
-    // Core Module gate hides tools/connectors when external-connectors is off.
+    // Active tools sub-pages remain derived cleanly and retired panels never appear.
+    const activeToolsOnly = buildDerivedSettingsPlaces({
+      existingPlaces: [],
+      isDesktop: true,
+      isSimpleMode: false,
+      tenantId: TENANT,
+    });
+    expect(activeToolsOnly.map((p) => p.path)).not.toContain(
+      `/t/${TENANT}/settings/tools/connectors`,
+    );
+    expect(activeToolsOnly.map((p) => p.path)).toContain(
+      `/t/${TENANT}/settings/tools/knowledge-vaults`,
+    );
+    expect(activeToolsOnly.map((p) => p.path)).toContain(
+      `/t/${TENANT}/settings/tools/cli-tools`,
+    );
+    expect(activeToolsOnly.map((p) => p.path)).toContain(
+      `/t/${TENANT}/apps?tab=web-search`,
+    );
+
+    // When external-connectors is disabled, Web Search falls back to /settings/tools/web-search.
     const connectorsDisabled = buildDerivedSettingsPlaces({
       existingPlaces: [],
       isCoreModuleEnabled: (id) => id !== "external-connectors",
@@ -191,11 +217,11 @@ describe("command-palette-lingerx dynamic settings derivation", () => {
       isSimpleMode: false,
       tenantId: TENANT,
     });
-    expect(connectorsDisabled.map((p) => p.path)).not.toContain(
-      `/t/${TENANT}/settings/tools/connectors`,
-    );
     expect(connectorsDisabled.map((p) => p.path)).toContain(
-      `/t/${TENANT}/settings/tools/browser`,
+      `/t/${TENANT}/settings/tools/web-search`,
+    );
+    expect(connectorsDisabled.map((p) => p.path)).not.toContain(
+      `/t/${TENANT}/apps?tab=web-search`,
     );
 
     // Simple Mode retains Channels essential and suppresses expert settings.
