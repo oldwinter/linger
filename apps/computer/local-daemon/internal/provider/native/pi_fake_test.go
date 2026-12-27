@@ -931,7 +931,7 @@ func piFakePrefixWarmup(mode string, args []string) int {
 		encoded, _ := json.Marshal(map[string]any{
 			"prompt":              prompt,
 			"cwd":                 cwd,
-			"strata_pin":          os.Getenv(piStrataPinEnvKey),
+			"warmup":              os.Getenv(piWarmupEnvKey),
 			"omlx_warmup":         os.Getenv(piOMLXWarmupEnvKey),
 			"defer_external_mcp":  os.Getenv(piDeferExternalMCPEnvKey),
 			"node_path":           os.Getenv(piNodePathKey),

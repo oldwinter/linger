@@ -1,9 +1,5 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
-import {
-  ensureStableBundledPi,
-  resolveBundledPi,
-} from "@linger/local-installation/bundled-pi";
 import type { LocalReleaseDescriptor } from "@linger/local-installation/release-descriptor";
 import type { BundleStoreModule } from "./bundle-store.js";
 import {
@@ -137,27 +133,6 @@ export async function prepareStagedShellRuntime(options: {
       options.log.warn("desktop.runtime_stage_failed", {
         error: error instanceof Error ? error.message : String(error),
       });
-    }
-    // Keep `<home>/runtime/bundled-pi/bin/pi(.exe)` pointing at the staged
-    // `computer-tools/bin/pi(.exe)` instead of inside `.app` or `<installDir>`.
-    if (existsSync(computerToolsDir)) {
-      const toolsNode = resolveToolsNodePath({
-        home: options.activeLocalHome,
-        stagedNodePath,
-        resourcesPath: options.resourcesPath,
-        isPackaged: options.isPackaged,
-        platform,
-      });
-      const resolvedPi = await resolveBundledPi({
-        computerToolsDir,
-        ...(toolsNode ? { toolsNodePath: toolsNode } : {}),
-        platform,
-      }).catch(() => undefined);
-      if (resolvedPi) {
-        await ensureStableBundledPi(options.activeLocalHome, resolvedPi, {
-          platform,
-        }).catch(() => undefined);
-      }
     }
   }
   return {

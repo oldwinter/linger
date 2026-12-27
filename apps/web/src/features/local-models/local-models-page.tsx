@@ -148,6 +148,7 @@ import {
   modelSourceReadErrorCopy,
   modelSourceRuntimeLabels,
 } from "./local-models-copy";
+import { independentKitModel } from "@/features/rooms/members/runtime-model-label";
 import { formatSubscriptionNotice } from "./subscription-notice";
 import { localModelsMessages as m } from "./local-models.messages";
 import {
@@ -231,6 +232,11 @@ import {
 import { ResetDefaultsActionButton } from "./locmodel-ux-lingerx/reset-defaults-action";
 
 const offlinePollIntervalMs = 5_000;
+
+function setupAction(view?: LocalModelsView) {
+  if (view?.reason?.code === "TOOL_INACTIVE") return m.libraryEnable;
+  if (view?.reason?.code === "TOOL_NOT_INSTALLED") return m.librarySetup;
+}
 
 function isModelSourceOffline(
   data: ModelSourceView | undefined,
@@ -778,7 +784,7 @@ function ComputerModels({
   const refresh = useMutation<
     LocalModelsRefreshAccepted,
     Error,
-    { automatic?: boolean; reconnected?: boolean } | undefined
+    { automatic?: boolean; reconnected?: boolean; setupAt?: string } | undefined
   >({
     mutationFn: () => refreshLocalComputerModels(client, tenantId, computerId),
     mutationKey: localModelsRefreshMutationKey(tenantId, computerId),
@@ -819,8 +825,18 @@ function ComputerModels({
   const { mutate: triggerRefresh } = refresh;
   function recheckMemory() {
     if (refresh.isPending) return;
-    triggerRefresh(undefined);
+    triggerRefresh(
+      view && setupAction(view) ? { setupAt: view.observed_at } : undefined,
+    );
   }
+  // Setup is acknowledged before download. Keep the action busy until the
+  // Computer reports a new snapshot, even if an immediate refetch is stale.
+  const settingUp =
+    refresh.isSuccess &&
+    refresh.variables?.setupAt !== undefined &&
+    refresh.variables.setupAt === view?.observed_at &&
+    Boolean(setupAction(view)) &&
+    !offline;
   const canRecheck = Boolean(
     view?.available && view.viewer_is_owner && !offline,
   );
@@ -1296,7 +1312,7 @@ function ComputerModels({
                 onRefresh={recheckMemory}
                 onSwitchToByok={status ? () => changeTab("byok") : undefined}
                 handoff={handoff}
-                rechecking={refresh.isPending}
+                rechecking={refresh.isPending || settingUp}
                 setDialog={setDialog}
                 status={status}
                 switching={switching}
@@ -2026,8 +2042,13 @@ function Library({
     : libraryUnavailableCopy(view.reason?.code, name, t, {
         modelSourceUnavailable,
       });
+  const independent =
+    status?.mode === "local"
+      ? independentKitModel(status.runtime_model)
+      : undefined;
+  const setup = setupAction(view);
   const canRetryUnavailable =
-    !offline && !readOnly && view.reason?.code === "TOOL_FAILED";
+    !offline && !readOnly && (view.reason?.code === "TOOL_FAILED" || setup);
   const pendingSwitchTarget = pendingSwitch
     ? find(pendingSwitch.modelId)
     : undefined;
@@ -2404,6 +2425,9 @@ function Library({
         <Notice>{t(m.readOnlyNotice, { name })}</Notice>
       ) : null}
 
+      {independent ? (
+        <Notice>{t(m.independentKit, { model: independent })}</Notice>
+      ) : null}
       {unavailable ? (
         <EmptyState
           action={
@@ -2426,7 +2450,7 @@ function Library({
                     onClick={onRefresh}
                     size="compact"
                   >
-                    {t(commonMessages.tryAgain)}
+                    {t(setup ?? commonMessages.tryAgain)}
                   </Button>
                 ) : null}
                 {modelSourceUnavailable && !readOnly ? (
@@ -2437,7 +2461,11 @@ function Library({
               </div>
             ) : undefined
           }
-          title={unavailable.title}
+          title={
+            independent && view.reason?.code === "TOOL_NOT_INSTALLED"
+              ? t(m.libraryOnDevice, { computer: name })
+              : unavailable.title
+          }
         >
           {unavailable.body}
         </EmptyState>

@@ -57,7 +57,7 @@ import {
   tenantAgentsQueryOptions,
   tenantRoutinesQueryKey,
 } from "../room-queries";
-import { openFailedRunActivityTab } from "../runtime-status/failure-diagnostics-card";
+import { openFailedRunActivityTab } from "../runtime-status/open-failed-run-activity-tab";
 import {
   AGENT_SIDEBAR_GROUP_ORDER,
   type AgentSidebarGroupId,

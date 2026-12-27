@@ -927,6 +927,7 @@ export const strictDesktopConfig = z.object({
     handles: [],
     automationAsked: false,
   }),
+  pendingKitRepairHome: z.string().min(1).optional(),
   preferredRuntime: desktopPreferredRuntimeField,
   updateFeedUrl: desktopUpdateFeedUrlField,
   updateMirrorUrl: desktopUpdateMirrorUrlField,
@@ -992,6 +993,8 @@ export const desktopConfig = z.object({
     handles: [],
     automationAsked: false,
   }),
+  // Retiring a Kit can remove both installation pointers before a replacement is available.
+  pendingKitRepairHome: z.string().min(1).optional().catch(undefined),
   // The runtime the person chose in that installation; the daemon marks it
   // so TeamHub places Another Me on it. A value this version does not offer
   // is dropped, not the whole file.
