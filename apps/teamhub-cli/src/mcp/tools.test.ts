@@ -8,8 +8,10 @@ import {
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { appKeys, connectorVersions } from "../connector-runtime.js";
+import connectorSchemas from "../test-support/connector-tool-inputs.json" with { type: "json" };
 import { writeCliConfig } from "../test-support/cli-config.js";
-import { requestUrlText } from "../test-support/fetch-text.js";
+import { requestBodyText, requestUrlText } from "../test-support/fetch-text.js";
 import { JSONRPC_ERROR, type JsonRpcResponse } from "./protocol.js";
 import { createMcpServer } from "./server.js";
 
@@ -1164,6 +1166,144 @@ describe("MCP progressive discovery and governed invocation", () => {
         args: badArgs,
       });
       expect(badRes.error?.code, JSON.stringify(badArgs)).toBe(-32602);
+    }
+  });
+
+  it("classifies nested connector confirmation envelopes (gmail send) as approval_required across raw, --fields + --compact, and --max-tokens 64 on mcp_stdio and mcp_http (Round 2 P1)", async () => {
+    for (const transport of ["mcp_stdio", "mcp_http"] as const) {
+      const cwd = mkdtempSync(
+        path.join(tmpdir(), `teamhub-mcp-gmail-${transport}-cwd-`),
+      );
+      const cfgDir = mkdtempSync(
+        path.join(tmpdir(), `teamhub-mcp-gmail-${transport}-cfg-`),
+      );
+      roots.push(cwd, cfgDir);
+      const env = writeCliConfig(cfgDir, {
+        url: "https://teamhub.test",
+        token: "th_agent_gmail_confirm_secret_123456",
+        scope: { kind: "room", id: "room_one" },
+      });
+
+      const server = createMcpServer({
+        cwd,
+        env,
+        readOnly: false,
+        transport,
+        fetch: async (url, init) => {
+          const endpoint = requestUrlText(url);
+          const body = JSON.parse(
+            init?.body == null ? "{}" : requestBodyText(init.body),
+          ) as Record<string, unknown>;
+          if (endpoint.endsWith("/api/agent/v1/apps/account")) {
+            return Response.json({
+              status: "ready",
+              account: {
+                connection_id: "connection_gmail",
+                app_key: appKeys.gmail,
+                display_name: "Work Gmail",
+                identity_label: "owner@example.com",
+              },
+            });
+          }
+          if (endpoint.endsWith("/api/agent/v1/apps/tools/bind")) {
+            const slugs = Array.isArray(body.tool_slugs)
+              ? (body.tool_slugs as string[])
+              : [];
+            return Response.json({
+              tools: slugs.map((slug) => ({
+                tool_slug: slug,
+                tool_version: connectorVersions.gmail,
+                app_key: appKeys.gmail,
+                input_schema: (connectorSchemas as Record<string, unknown>)[
+                  slug
+                ] ?? { type: "object" },
+              })),
+            });
+          }
+          if (endpoint.endsWith("/api/agent/v1/apps/tools/execute")) {
+            return Response.json({
+              status: "confirmation_pending",
+              room_id: "room_one",
+              message_id: "msg_gmail_confirm_1",
+              interaction_id: "inter_gmail_confirm_1",
+            });
+          }
+          throw new Error(`Unexpected URL: ${endpoint}`);
+        },
+      });
+
+      const invokeGmailSend = async (extra: Record<string, unknown> = {}) => {
+        const res = (await server.handleRawJson(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: {
+              name: "invoke_capability",
+              arguments: {
+                command: "gmail send",
+                args: {
+                  to: "bob@example.com",
+                  subject: "Release Plan",
+                  content: "Please review the launch checklist.",
+                },
+                ...extra,
+              },
+            },
+          }),
+        )) as {
+          result: {
+            content: Array<{ text: string }>;
+            isError?: boolean;
+            action_receipt?: Record<string, unknown>;
+            _meta?: { action_receipt?: Record<string, unknown> };
+          };
+        };
+        expect(res.result.isError, transport).not.toBe(true);
+        expect(res.result.action_receipt, transport).toMatchObject({
+          receipt_version: "v1",
+          transport,
+          command: "gmail send",
+          read_only_enforced: false,
+          dry_run: false,
+          outcome: "approval_required",
+          exit_code: 0,
+        });
+        expect(res.result._meta?.action_receipt, transport).toEqual(
+          res.result.action_receipt,
+        );
+        // Zero secret / raw arg leakage in action_receipt.
+        const receiptText = JSON.stringify(res.result.action_receipt);
+        expect(receiptText).not.toContain("bob@example.com");
+        expect(receiptText).not.toContain("th_agent_gmail_confirm_secret");
+        return JSON.parse(res.result.content[0]!.text) as Record<
+          string,
+          unknown
+        >;
+      };
+
+      // 1. Raw response keeps full nested connector confirmation envelope intact.
+      const rawBody = await invokeGmailSend();
+      expect(rawBody.result).toEqual({
+        action: "confirmation_requested",
+        confirmation: {
+          status: "pending",
+          interactionId: "inter_gmail_confirm_1",
+          messageId: "msg_gmail_confirm_1",
+          roomId: "room_one",
+        },
+      });
+
+      // 2. --fields + --compact stripping `result` completely still yields approval_required.
+      const trimmedBody = await invokeGmailSend({
+        fields: "account.name",
+        compact: true,
+      });
+      expect(trimmedBody).toEqual({ account: { name: "gmail" } });
+
+      // 3. --max-tokens 64 output budget still yields approval_required.
+      const budgetedBody = await invokeGmailSend({ max_tokens: 64 });
+      expect(budgetedBody).toBeTruthy();
     }
   });
 });

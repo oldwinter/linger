@@ -62,6 +62,7 @@ const MCP_META_TOOL_NAMES = new Set([
 ]);
 
 const TASK_CONTEXT_BLOCKED_COMMANDS = new Set([
+  "agent avatar list",
   "inbox list",
   "inbox snooze",
   "inbox unsnooze",
@@ -70,6 +71,39 @@ const TASK_CONTEXT_BLOCKED_COMMANDS = new Set([
   "wiki annotations list",
   "wiki memory list",
   "wiki memory get",
+]);
+
+/**
+ * Fail-closed allowlist of CLI commands permitted under server external
+ * non-Owner taint (`whoami.policy.external_taint === true`). Mirrors
+ * `ExternalNonOwnerAllowed: true` in
+ * `apps/teamhub/internal/agentauth/action_policy.go` plus pure-offline Tier A
+ * CLI commands that require no server authorization.
+ */
+const EXTERNAL_TAINT_ALLOWED_COMMANDS = new Set([
+  "whoami",
+  "agent avatar list",
+  "agent templates",
+  "apps search",
+  "apps execute",
+  "automation list",
+  "channel reply-prepare",
+  "computer permissions status",
+  "docs comment get",
+  "docs comment reply",
+  "docs comment replace",
+  "docs create",
+  "docs update",
+  "message card",
+  "message emoji",
+  "message send",
+  "message sequence",
+  "routine list",
+  "task create",
+  "web search",
+  "capabilities search",
+  "doctor",
+  "skills preflight",
 ]);
 
 const ANOTHERME_ONLY_COMMANDS = new Set([
@@ -1103,6 +1137,7 @@ export const skillsCommandDefinitions: readonly CommandDefinition[] = [
               whoami.policy?.allowed_tiers ?? [],
             );
             const readOnlySweep = whoami.policy?.read_only_sweep === true;
+            const externalTaint = whoami.policy?.external_taint === true;
             const actorKind = whoami.actor?.kind ?? "general";
             const taskContext = whoami.actor?.task_context === true;
 
@@ -1125,6 +1160,26 @@ export const skillsCommandDefinitions: readonly CommandDefinition[] = [
                     readOnlySweep
                       ? `Current policy mode read_only_sweep blocks Tier ${entry.tier} ${label.toLowerCase()}.`
                       : `Effective policy does not allow Tier ${entry.tier} ${label.toLowerCase()}.`,
+                    MAX_CHECK_REASON_LEN,
+                  ),
+                  next_action: "check_capabilities",
+                });
+                missingCapabilities.push(
+                  formatMissingCapability("policy", entry.target),
+                );
+                continue;
+              }
+              if (
+                externalTaint &&
+                !EXTERNAL_TAINT_ALLOWED_COMMANDS.has(entry.command)
+              ) {
+                policyBlockedCount += 1;
+                checks.push({
+                  category: "live_policy",
+                  target: entry.target,
+                  status: "fail",
+                  reason: sanitizeSingleLine(
+                    `${label} is blocked under external non-Owner taint (external_taint).`,
                     MAX_CHECK_REASON_LEN,
                   ),
                   next_action: "check_capabilities",
@@ -1180,6 +1235,7 @@ export const skillsCommandDefinitions: readonly CommandDefinition[] = [
               requiredMaxTier !== null &&
               policyBlockedCount === 0 &&
               ((readOnlySweep && requiredMaxTier !== "A") ||
+                (externalTaint && requiredMaxTier !== "A") ||
                 (allowedTiers.size > 0 &&
                   !allowedTiers.has(TIER_TO_POLICY_KEY[requiredMaxTier])))
             ) {
@@ -1190,7 +1246,9 @@ export const skillsCommandDefinitions: readonly CommandDefinition[] = [
                 status: "fail",
                 reason: readOnlySweep
                   ? `Current policy mode read_only_sweep blocks required Tier ${requiredMaxTier}.`
-                  : `Effective policy does not allow required Tier ${requiredMaxTier}.`,
+                  : externalTaint && requiredMaxTier !== "A"
+                    ? `External non-Owner taint (external_taint) blocks required Tier ${requiredMaxTier}.`
+                    : `Effective policy does not allow required Tier ${requiredMaxTier}.`,
                 next_action: "check_capabilities",
               });
               missingCapabilities.push(

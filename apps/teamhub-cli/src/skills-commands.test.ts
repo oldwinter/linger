@@ -788,4 +788,134 @@ describe("teamhub skills preflight governance command", () => {
     expect(body.missing_capabilities[0]!.length).toBeLessThanOrEqual(256);
     expect(body.missing_capabilities[0]).toMatch(/^mcp_resource:linger:\/\//u);
   });
+
+  it("blocks external-taint-denied commands and linger:// resources for AnotherMe while keeping taint-allowed Tier A capabilities ready (Round 2 P2)", async () => {
+    const taintedFixture = createOnlineFixture({
+      actor: {
+        kind: "anotherme",
+        agent_id: "agent_am_ext",
+        tenant_id: "tenant_1",
+        task_context: false,
+        sponsor_bound: true,
+      },
+      policy: {
+        mode: "default",
+        read_only_sweep: false,
+        external_taint: true,
+        allowed_tiers: ["tier_a"],
+        allowed_action_count: 10,
+        restricted_reasons: ["external_taint"],
+      },
+      sandbox_passport: {
+        backend: "seatbelt",
+        enforced: true,
+        read_only_sweep: false,
+        network_mode: "outbound_allowed",
+        writable_scope_labels: [],
+        denied_categories: [],
+        git_gateway_repos: [],
+      },
+      output_controls: { supported_flags: ["fields", "compact", "max_tokens"] },
+    });
+
+    // 1. brief today (command) -> blocked under external_taint
+    const briefCmdRes = await taintedFixture.run([
+      "skills",
+      "preflight",
+      "--commands",
+      "brief today",
+      "--json",
+    ]);
+    expect(briefCmdRes.code).toBe(0);
+    const briefCmdBody = JSON.parse(briefCmdRes.stdout) as {
+      preflight_status: string;
+      required_max_tier: string | null;
+      missing_capabilities: string[];
+      checks: Array<{
+        category: string;
+        target: string;
+        status: string;
+        reason?: string;
+        next_action?: string;
+      }>;
+    };
+    expect(briefCmdBody.preflight_status).toBe("blocked");
+    expect(briefCmdBody.required_max_tier).toBe("A");
+    expect(briefCmdBody.missing_capabilities).toEqual(["policy:brief today"]);
+    expect(
+      briefCmdBody.checks.some(
+        (c) =>
+          c.category === "live_policy" &&
+          c.target === "brief today" &&
+          c.status === "fail" &&
+          c.reason?.includes("external_taint") &&
+          c.next_action === "check_capabilities",
+      ),
+    ).toBe(true);
+
+    // 2. linger://brief/today (MCP resource) -> blocked under external_taint
+    const briefRes = await taintedFixture.run([
+      "skills",
+      "preflight",
+      "--mcp-tools",
+      "linger://brief/today",
+      "--json",
+    ]);
+    expect(briefRes.code).toBe(0);
+    const briefBody = JSON.parse(briefRes.stdout) as {
+      preflight_status: string;
+      required_max_tier: string | null;
+      missing_capabilities: string[];
+    };
+    expect(briefBody.preflight_status).toBe("blocked");
+    expect(briefBody.required_max_tier).toBe("A");
+    expect(briefBody.missing_capabilities).toEqual([
+      "policy:linger://brief/today",
+    ]);
+
+    // 3. room catchup + other taint-denied linger:// resources -> blocked under external_taint
+    const catchupAndResourcesRes = await taintedFixture.run([
+      "skills",
+      "preflight",
+      "--commands",
+      "room catchup",
+      "--mcp-tools",
+      "linger://rooms,linger://models/status,linger://pulse/goals",
+      "--json",
+    ]);
+    expect(catchupAndResourcesRes.code).toBe(0);
+    const catchupAndResourcesBody = JSON.parse(
+      catchupAndResourcesRes.stdout,
+    ) as {
+      preflight_status: string;
+      missing_capabilities: string[];
+    };
+    expect(catchupAndResourcesBody.preflight_status).toBe("blocked");
+    expect(catchupAndResourcesBody.missing_capabilities).toEqual([
+      "policy:room catchup",
+      "policy:linger://rooms",
+      "policy:linger://models/status",
+      "policy:linger://pulse/goals",
+    ]);
+
+    // 4. Taint-allowed Tier A commands & linger://whoami/capabilities -> ready!
+    const allowedRes = await taintedFixture.run([
+      "skills",
+      "preflight",
+      "--commands",
+      "whoami,web search,agent avatar list",
+      "--mcp-tools",
+      "linger://whoami/capabilities",
+      "--json",
+    ]);
+    expect(allowedRes.code).toBe(0);
+    const allowedBody = JSON.parse(allowedRes.stdout) as {
+      preflight_status: string;
+      required_max_tier: string | null;
+      missing_capabilities: string[];
+    };
+    expect(allowedBody.preflight_status).toBe("ready");
+    expect(allowedBody.required_max_tier).toBe("A");
+    expect(allowedBody.missing_capabilities).toEqual([]);
+  });
 });

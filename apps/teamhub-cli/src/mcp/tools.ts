@@ -192,17 +192,39 @@ const PENDING_APPROVAL_OUTCOME_STATUSES: ReadonlySet<string> = new Set([
   "approval_required",
 ]);
 
-function isPendingApprovalStructuredPayload(value: unknown): boolean {
-  if (!isPlainObject(value)) return false;
+const NESTED_CONFIRMATION_PENDING_STATUSES: ReadonlySet<string> = new Set([
+  "pending",
+  ...PENDING_APPROVAL_OUTCOME_STATUSES,
+]);
+
+function hasPendingConfirmationField(obj: Record<string, unknown>): boolean {
   if (
-    typeof value.status === "string" &&
-    PENDING_APPROVAL_OUTCOME_STATUSES.has(value.status)
+    typeof obj.status === "string" &&
+    PENDING_APPROVAL_OUTCOME_STATUSES.has(obj.status)
   ) {
     return true;
   }
+  if (obj.action === "confirmation_requested") {
+    return true;
+  }
   if (
-    isPlainObject(value.confirmation) &&
-    value.confirmation.status === "pending"
+    isPlainObject(obj.confirmation) &&
+    typeof obj.confirmation.status === "string" &&
+    NESTED_CONFIRMATION_PENDING_STATUSES.has(obj.confirmation.status)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function isPendingApprovalStructuredPayload(value: unknown): boolean {
+  if (!isPlainObject(value)) return false;
+  if (hasPendingConfirmationField(value)) {
+    return true;
+  }
+  if (
+    isPlainObject(value.result) &&
+    hasPendingConfirmationField(value.result)
   ) {
     return true;
   }
