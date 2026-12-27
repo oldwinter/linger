@@ -1,3 +1,6 @@
+// Package testgorace merges and injects GORACE options (defaulting to
+// atexit_sleep_ms=0) for sanitized fake test-binary subprocesses spawned under
+// `go test -race`.
 package testgorace
 
 import (
