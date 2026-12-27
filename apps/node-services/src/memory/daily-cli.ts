@@ -7,6 +7,7 @@ import { applyMemoryUpdate, validateMemoryUpdate } from "./apply.js";
 import { loadAnotherMeSubjects } from "./collector.js";
 import { closeMemoryDatabase } from "./database.js";
 import { localTimeZone, previousDate } from "./date.js";
+import { withDirectoryLock } from "./filesystem-lock.js";
 import {
   readRecoverableJsonFile,
   walkFiles,
@@ -342,30 +343,35 @@ export async function ensureDailyCollection(
   options: DailyOptions,
 ): Promise<DailyCollection> {
   const collectionPath = dailyCollectionPath(options);
-  const result = await readRecoverableJsonFile(collectionPath, (raw) =>
-    isValidDailyCollection(raw, options) ? raw : undefined,
-  );
-  if (result.status === "valid") {
-    return result.value;
+  const validate = (raw: unknown): DailyCollection | undefined =>
+    isValidDailyCollection(raw, options) ? raw : undefined;
+  const initial = await readRecoverableJsonFile(collectionPath, validate);
+  if (initial.status === "valid") {
+    return initial.value;
   }
-  if (result.status === "corrupt") {
-    memoryLogger().log("warn", "memory.daily_collection_corrupt", {
-      memory_subject_key: options.subject.memorySubjectKey,
-      date: options.date,
-      reason: result.reason,
-      quarantined: result.quarantinedPath !== undefined,
-      ...(result.quarantinedPath
-        ? { quarantine_file: path.basename(result.quarantinedPath) }
-        : {}),
-    });
-  }
-  return collectAndPersistDaily(options);
+  return withDirectoryLock(path.dirname(collectionPath), async () => {
+    const rechecked = await readRecoverableJsonFile(collectionPath, validate);
+    if (rechecked.status === "valid") {
+      return rechecked.value;
+    }
+    if (rechecked.status === "corrupt") {
+      memoryLogger().log("warn", "memory.daily_collection_corrupt", {
+        memory_subject_key: options.subject.memorySubjectKey,
+        date: options.date,
+        reason: rechecked.reason,
+        quarantined: rechecked.quarantinedPath !== undefined,
+        ...(rechecked.quarantinedPath
+          ? { quarantine_file: path.basename(rechecked.quarantinedPath) }
+          : {}),
+      });
+    }
+    return collectAndPersistDailyUnlocked(options, true);
+  });
 }
 
-/** Collects and saves one day's Daily evidence; `stage` fetches today's Pocket Note first. */
-export async function collectAndPersistDaily(
+async function collectAndPersistDailyUnlocked(
   options: DailyOptions,
-  stage = true,
+  stage: boolean,
 ): Promise<DailyCollection> {
   const pocketNote = stage
     ? await stagePocketNote(options.memoryRoot, options.subject, options.date)
@@ -373,6 +379,17 @@ export async function collectAndPersistDaily(
   const collection = await collectDaily(options, pocketNote);
   await writeAtomicJsonFile(dailyCollectionPath(options), collection);
   return collection;
+}
+
+/** Collects and saves one day's Daily evidence; `stage` fetches today's Pocket Note first. */
+export async function collectAndPersistDaily(
+  options: DailyOptions,
+  stage = true,
+): Promise<DailyCollection> {
+  const collectionPath = dailyCollectionPath(options);
+  return withDirectoryLock(path.dirname(collectionPath), () =>
+    collectAndPersistDailyUnlocked(options, stage),
+  );
 }
 
 /**

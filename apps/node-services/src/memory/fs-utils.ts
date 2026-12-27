@@ -1,5 +1,5 @@
-import { constants, type Stats } from "node:fs";
-import fs from "node:fs/promises";
+import { constants } from "node:fs";
+import fs, { type FileHandle } from "node:fs/promises";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { isNodeError, sleep } from "@linger/service-kit";
@@ -18,6 +18,7 @@ export const MEMORY_REVISION_FILE = "memory.revision";
 const WINDOWS_RENAME_RETRY_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
 const WINDOWS_RENAME_MAX_ATTEMPTS = 5;
 const WINDOWS_RENAME_INITIAL_DELAY_MS = 20;
+const HARDLINK_UNSUPPORTED_CODES = new Set(["EXDEV", "ENOTSUP", "ENOSYS"]);
 
 async function writeTempFileSynced(
   temporary: string,
@@ -130,10 +131,84 @@ export async function writeAtomicJsonFile(
   }
 }
 
+async function verifyMatchingRegularSnapshot(
+  snapshotPath: string,
+  rawBytes: Buffer,
+): Promise<boolean> {
+  // Check lstat first so Windows (where O_NOFOLLOW is unavailable) never opens a symlink.
+  try {
+    const linkStat = await fs.lstat(snapshotPath);
+    if (
+      !linkStat.isFile() ||
+      linkStat.isSymbolicLink() ||
+      linkStat.size !== rawBytes.byteLength
+    ) {
+      return false;
+    }
+  } catch {
+    return false;
+  }
+  let handle: FileHandle;
+  try {
+    handle = await fs.open(
+      snapshotPath,
+      constants.O_RDONLY |
+        (constants.O_NOFOLLOW ?? 0) |
+        (constants.O_NONBLOCK ?? 0),
+    );
+  } catch {
+    return false;
+  }
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile() || stat.size !== rawBytes.byteLength) {
+      return false;
+    }
+    const existing = await handle.readFile();
+    return existing.equals(rawBytes);
+  } catch {
+    return false;
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+}
+
+async function linkNonReplacing(
+  from: string,
+  to: string,
+): Promise<"linked" | "exists" | "unsupported"> {
+  let delayMs = WINDOWS_RENAME_INITIAL_DELAY_MS;
+  for (let attempt = 1; ; attempt += 1) {
+    assertDirectoryLock();
+    try {
+      await fs.link(from, to);
+      return "linked";
+    } catch (error) {
+      if (isNodeError(error, "EEXIST")) {
+        return "exists";
+      }
+      const code = isNodeError(error) ? error.code : undefined;
+      if (code && HARDLINK_UNSUPPORTED_CODES.has(code)) {
+        return "unsupported";
+      }
+      if (
+        process.platform !== "win32" ||
+        !code ||
+        !WINDOWS_RENAME_RETRY_CODES.has(code) ||
+        attempt >= WINDOWS_RENAME_MAX_ATTEMPTS
+      ) {
+        throw error;
+      }
+      await sleep(delayMs);
+      delayMs *= 2;
+    }
+  }
+}
+
 /**
  * Preserves the exact damaged bytes read from `filePath` as a content-addressed
- * sidecar snapshot without ever modifying, renaming, or unlinking `filePath`.
- * Concurrent atomic replacements of `filePath` therefore remain untouched.
+ * sidecar snapshot without ever modifying, renaming, or unlinking `filePath`,
+ * and without replacing any pre-existing entry at `snapshotPath`.
  */
 async function preserveCorruptSnapshot(
   filePath: string,
@@ -150,32 +225,46 @@ async function preserveCorruptSnapshot(
     `.${path.basename(filePath)}.corrupt.${digest}.${process.pid}.${randomUUID()}.tmp`,
   );
   let tempWritten = false;
-  let renamed = false;
   try {
-    let existing: Stats | undefined;
+    if (await verifyMatchingRegularSnapshot(snapshotPath, rawBytes)) {
+      return snapshotPath;
+    }
     try {
-      existing = await fs.lstat(snapshotPath);
+      await fs.lstat(snapshotPath);
+      // Occupied by a symlink, directory, FIFO, or non-matching file: leave untouched.
+      return undefined;
     } catch (error) {
       if (!isNodeError(error, "ENOENT")) throw error;
     }
-    if (existing !== undefined) {
-      return existing.isFile() &&
-        !existing.isSymbolicLink() &&
-        existing.size === rawBytes.byteLength
+    await writeTempFileSynced(temporary, rawBytes);
+    tempWritten = true;
+    const linked = await linkNonReplacing(temporary, snapshotPath);
+    if (linked === "linked") {
+      return snapshotPath;
+    }
+    if (linked === "exists") {
+      return (await verifyMatchingRegularSnapshot(snapshotPath, rawBytes))
         ? snapshotPath
         : undefined;
     }
-    await writeTempFileSynced(temporary, rawBytes);
-    tempWritten = true;
-    await renameAtomic(temporary, snapshotPath);
-    renamed = true;
-    return snapshotPath;
+    // Fallback for filesystems without hard links: exclusive non-replacing open.
+    try {
+      await writeTempFileSynced(snapshotPath, rawBytes);
+      return snapshotPath;
+    } catch (fallbackError) {
+      if (isNodeError(fallbackError, "EEXIST")) {
+        return (await verifyMatchingRegularSnapshot(snapshotPath, rawBytes))
+          ? snapshotPath
+          : undefined;
+      }
+      throw fallbackError;
+    }
   } catch (error) {
     assertDirectoryLock();
     if (error instanceof UnsafeDirectoryError) throw error;
     return undefined;
   } finally {
-    if (tempWritten && !renamed) {
+    if (tempWritten) {
       await fs.unlink(temporary).catch(() => undefined);
     }
   }

@@ -4,7 +4,17 @@ import os from "node:os";
 import path from "node:path";
 import { createJsonLogger } from "@linger/service-kit/node";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+const { stagePocketNoteMock } = vi.hoisted(() => ({
+  stagePocketNoteMock: vi.fn(async () => false),
+}));
+
+vi.mock("../../src/memory/pocket-note-source.js", () => ({
+  stagePocketNote: stagePocketNoteMock,
+}));
+
 import {
+  collectAndPersistDaily,
   ensureDailyCollection,
   type DailyOptions,
 } from "../../src/memory/daily-cli.js";
@@ -13,15 +23,21 @@ import {
   walkFiles,
   writeAtomicJsonFile,
 } from "../../src/memory/fs-utils.js";
+import { memoryFilePath } from "../../src/memory/paths.js";
 import {
   memoryLogger,
   setMemoryLogger,
 } from "../../src/memory/run-telemetry.js";
+import { pocketNoteSessionPath } from "../../src/memory/session-source.js";
 import {
   readSessionlyCheckpoint,
   sessionlyCheckpointPath,
   writeSessionlyCheckpoint,
 } from "../../src/memory/sessionly-checkpoint.js";
+import {
+  collectWeeklyCommand,
+  ensureWeeklyCollection,
+} from "../../src/memory/sync-runners.js";
 
 const DATE = "2026-10-18";
 const SUBJECT_KEY = "agent_alice";
@@ -82,6 +98,9 @@ describe("Memory atomic JSON durability and non-destructive corrupt snapshots", 
     );
     await fs.mkdir(sessionsDir, { recursive: true });
     await fs.writeFile(path.join(sessionsDir, "room_a.md"), ROOM_FILE, "utf8");
+
+    stagePocketNoteMock.mockReset();
+    stagePocketNoteMock.mockResolvedValue(false);
 
     logLines = [];
     previousLogger = memoryLogger();
@@ -270,7 +289,7 @@ describe("Memory atomic JSON durability and non-destructive corrupt snapshots", 
       ).toEqual([]);
       exhaustSpy.mockRestore();
 
-      // 3. Corrupt snapshot rename exhaustion degrades gracefully and cleans temp.
+      // 3. Corrupt snapshot hard-link exhaustion degrades gracefully and cleans temp.
       const cpInput = {
         date: DATE,
         memorySubjectKey: SUBJECT_KEY,
@@ -280,14 +299,12 @@ describe("Memory atomic JSON durability and non-destructive corrupt snapshots", 
       await fs.mkdir(path.dirname(cpPath), { recursive: true });
       await fs.writeFile(cpPath, "{corrupt", "utf8");
       let snapshotAttempts = 0;
-      const snapshotSpy = vi
-        .spyOn(fs, "rename")
-        .mockImplementation(async () => {
-          snapshotAttempts += 1;
-          throw Object.assign(new Error("snapshot rename denied"), {
-            code: "EPERM",
-          });
+      const snapshotSpy = vi.spyOn(fs, "link").mockImplementation(async () => {
+        snapshotAttempts += 1;
+        throw Object.assign(new Error("snapshot link denied"), {
+          code: "EPERM",
         });
+      });
       await expect(
         readSessionlyCheckpoint(root, cpInput),
       ).resolves.toBeUndefined();
@@ -326,7 +343,49 @@ describe("Memory atomic JSON durability and non-destructive corrupt snapshots", 
       readRecoverableJsonFile(path.join(root, "absent.json"), parseValid),
     ).resolves.toEqual({ status: "missing" });
 
-    // 2. Truncated multi-byte UTF-8 sequence (e.g. power loss mid-character) -> invalid_json with exact raw bytes.
+    // 2. Complete otherwise-valid JSON containing an invalid UTF-8 byte inside a quoted string
+    // (a non-fatal decoder would produce U+FFFD and pass parseAnyString, so ONLY fatal UTF-8 rejects it!).
+    const parseAnyString = (value: unknown): { ok: string } | undefined =>
+      typeof value === "object" &&
+      value !== null &&
+      "ok" in value &&
+      typeof (value as { ok?: unknown }).ok === "string"
+        ? { ok: (value as { ok: string }).ok }
+        : undefined;
+    const invalidUtf8JsonTarget = path.join(root, "invalid-utf8-string.json");
+    const invalidUtf8JsonBytes = Buffer.concat([
+      Buffer.from('{"ok":"', "utf8"),
+      Buffer.from([0xff]),
+      Buffer.from('"}', "utf8"),
+    ]);
+    await fs.writeFile(invalidUtf8JsonTarget, invalidUtf8JsonBytes);
+    const invalidUtf8JsonResult = await readRecoverableJsonFile(
+      invalidUtf8JsonTarget,
+      parseAnyString,
+    );
+    const expectedInvalidUtf8Snap = expectedSnapshotPath(
+      invalidUtf8JsonTarget,
+      invalidUtf8JsonBytes,
+    );
+    expect(invalidUtf8JsonResult).toEqual({
+      status: "corrupt",
+      reason: "invalid_json",
+      quarantinedPath: expectedInvalidUtf8Snap,
+    });
+    expect(
+      Buffer.compare(
+        await fs.readFile(expectedInvalidUtf8Snap),
+        invalidUtf8JsonBytes,
+      ),
+    ).toBe(0);
+    expect(
+      Buffer.compare(
+        await fs.readFile(invalidUtf8JsonTarget),
+        invalidUtf8JsonBytes,
+      ),
+    ).toBe(0);
+
+    // 3. Truncated multi-byte UTF-8 sequence (e.g. power loss mid-character) -> invalid_json with exact raw bytes.
     const utf8Target = path.join(root, "truncated-utf8.json");
     const badUtf8 = Buffer.from([
       0x7b, 0x22, 0x6b, 0x22, 0x3a, 0x22, 0xe4, 0xb8,
@@ -346,13 +405,20 @@ describe("Memory atomic JSON durability and non-destructive corrupt snapshots", 
     );
     expect(Buffer.compare(await fs.readFile(utf8Target), badUtf8)).toBe(0);
 
-    // 3. Repeated reads of the same corrupt file are idempotent (single snapshot, zero extra disk opens).
+    // 4. Repeated reads of the same corrupt file are idempotent (single snapshot, zero temp writes or links).
+    const linkSpy = vi.spyOn(fs, "link");
     const openSpy = vi.spyOn(fs, "open");
     const repeat1 = await readRecoverableJsonFile(utf8Target, parseValid);
     const repeat2 = await readRecoverableJsonFile(utf8Target, parseValid);
     expect(repeat1).toEqual(utf8Result);
     expect(repeat2).toEqual(utf8Result);
-    expect(openSpy).not.toHaveBeenCalled();
+    expect(linkSpy).not.toHaveBeenCalled();
+    expect(
+      openSpy.mock.calls.filter(
+        ([target]) => typeof target === "string" && target.endsWith(".tmp"),
+      ),
+    ).toEqual([]);
+    linkSpy.mockRestore();
     openSpy.mockRestore();
     expect(
       (await fs.readdir(root)).filter((name) =>
@@ -360,7 +426,7 @@ describe("Memory atomic JSON durability and non-destructive corrupt snapshots", 
       ),
     ).toEqual([path.basename(expectedUtf8Snap)]);
 
-    // 4. Schema mismatch preserves exact original bytes and returns invalid_schema.
+    // 5. Schema mismatch preserves exact original bytes and returns invalid_schema.
     const schemaTarget = path.join(root, "bad-schema.json");
     const schemaBytes = Buffer.from('{"ok":false}\n', "utf8");
     await fs.writeFile(schemaTarget, schemaBytes);
@@ -553,7 +619,99 @@ describe("Memory atomic JSON durability and non-destructive corrupt snapshots", 
     ).resolves.toEqual({ status: "corrupt", reason: "invalid_json" });
     expect(await fs.readFile(mismatchSnap, "utf8")).toBe("different-size");
 
-    // 4. Snapshot write errors (EACCES / ENOSPC / EROFS) degrade gracefully without blocking recovery.
+    // 4. Same-length mismatched regular file (P2-1: "xxxx" for "{bad") is rejected and untouched.
+    const sameLenTarget = path.join(root, "same-len-mismatch.json");
+    const sameLenBytes = Buffer.from("{bad", "utf8");
+    await fs.writeFile(sameLenTarget, sameLenBytes);
+    const sameLenSnap = expectedSnapshotPath(sameLenTarget, sameLenBytes);
+    await fs.writeFile(sameLenSnap, "xxxx", "utf8");
+    await expect(
+      readRecoverableJsonFile(sameLenTarget, parseValid),
+    ).resolves.toEqual({ status: "corrupt", reason: "invalid_json" });
+    expect(await fs.readFile(sameLenSnap, "utf8")).toBe("xxxx");
+
+    // 5. Competing occupant injected AFTER lstat and BEFORE fs.link (P2-2):
+    // 5a. Competing symlink is never replaced; temp is cleaned; quarantinedPath is undefined.
+    const raceSymTarget = path.join(root, "race-sym.json");
+    const raceSymBytes = Buffer.from("{race-sym", "utf8");
+    await fs.writeFile(raceSymTarget, raceSymBytes);
+    const raceSymSnap = expectedSnapshotPath(raceSymTarget, raceSymBytes);
+    const realLink = fs.link.bind(fs);
+    if (symlinkCreated) {
+      const symLinkSpy = vi
+        .spyOn(fs, "link")
+        .mockImplementationOnce(async (from, to) => {
+          await fs.symlink(victimFile, raceSymSnap);
+          return realLink(from, to);
+        });
+      await expect(
+        readRecoverableJsonFile(raceSymTarget, parseValid),
+      ).resolves.toEqual({ status: "corrupt", reason: "invalid_json" });
+      symLinkSpy.mockRestore();
+      expect((await fs.lstat(raceSymSnap)).isSymbolicLink()).toBe(true);
+      expect(await fs.readFile(victimFile, "utf8")).toBe("do-not-touch");
+    }
+
+    // 5b. Competing unrelated regular file injected right before fs.link is never overwritten.
+    const raceFileTarget = path.join(root, "race-file.json");
+    const raceFileBytes = Buffer.from("{race-file", "utf8");
+    await fs.writeFile(raceFileTarget, raceFileBytes);
+    const raceFileSnap = expectedSnapshotPath(raceFileTarget, raceFileBytes);
+    const fileLinkSpy = vi
+      .spyOn(fs, "link")
+      .mockImplementationOnce(async (from, to) => {
+        await fs.writeFile(raceFileSnap, "unrelated!", "utf8");
+        return realLink(from, to);
+      });
+    await expect(
+      readRecoverableJsonFile(raceFileTarget, parseValid),
+    ).resolves.toEqual({ status: "corrupt", reason: "invalid_json" });
+    fileLinkSpy.mockRestore();
+    expect(await fs.readFile(raceFileSnap, "utf8")).toBe("unrelated!");
+
+    // 5c. Competing peer writing byte-identical snapshot before fs.link returns snapshotPath cleanly.
+    const racePeerTarget = path.join(root, "race-peer.json");
+    const racePeerBytes = Buffer.from("{race-peer", "utf8");
+    await fs.writeFile(racePeerTarget, racePeerBytes);
+    const racePeerSnap = expectedSnapshotPath(racePeerTarget, racePeerBytes);
+    const peerLinkSpy = vi
+      .spyOn(fs, "link")
+      .mockImplementationOnce(async (from, to) => {
+        await fs.writeFile(racePeerSnap, racePeerBytes);
+        return realLink(from, to);
+      });
+    await expect(
+      readRecoverableJsonFile(racePeerTarget, parseValid),
+    ).resolves.toEqual({
+      status: "corrupt",
+      reason: "invalid_json",
+      quarantinedPath: racePeerSnap,
+    });
+    peerLinkSpy.mockRestore();
+    expect(Buffer.compare(await fs.readFile(racePeerSnap), racePeerBytes)).toBe(
+      0,
+    );
+
+    // 5d. ENOTSUP on fs.link falls back to non-replacing O_EXCL open without overwriting an occupant.
+    const fallbackTarget = path.join(root, "fallback-link.json");
+    const fallbackBytes = Buffer.from("{fallback-ok", "utf8");
+    await fs.writeFile(fallbackTarget, fallbackBytes);
+    const fallbackSnap = expectedSnapshotPath(fallbackTarget, fallbackBytes);
+    vi.spyOn(fs, "link").mockRejectedValueOnce(
+      Object.assign(new Error("hard links not supported"), { code: "ENOTSUP" }),
+    );
+    await expect(
+      readRecoverableJsonFile(fallbackTarget, parseValid),
+    ).resolves.toEqual({
+      status: "corrupt",
+      reason: "invalid_json",
+      quarantinedPath: fallbackSnap,
+    });
+    expect(Buffer.compare(await fs.readFile(fallbackSnap), fallbackBytes)).toBe(
+      0,
+    );
+
+    // 6. Snapshot write errors (EACCES / ENOSPC / EROFS) degrade gracefully without blocking recovery.
     const errTarget = path.join(root, "err-snap.json");
     await fs.writeFile(errTarget, "{bad-write", "utf8");
     for (const code of ["EACCES", "ENOSPC", "EROFS"] as const) {
@@ -901,9 +1059,10 @@ describe("Memory atomic JSON durability and non-destructive corrupt snapshots", 
       expect(locks.release).not.toHaveBeenCalled();
 
       // 2. readRecoverableJsonFile snapshot: outer lock compromises during snapshot temp sync ->
-      // snapshot rename NEVER runs, temp removed, and lock-lost error is PROPAGATED (not swallowed!).
+      // snapshot link/rename NEVER runs, temp removed, and lock-lost error is PROPAGATED (not swallowed!).
       const snapTarget = path.join(root, "fenced-snapshot.json");
       await fs.writeFile(snapTarget, "{corrupt-fenced", "utf8");
+      const linkSpy2 = vi.spyOn(fs, "link");
       const renameSpy2 = vi.spyOn(fs, "rename");
       const openSpy2 = vi
         .spyOn(fs, "open")
@@ -927,7 +1086,9 @@ describe("Memory atomic JSON durability and non-destructive corrupt snapshots", 
         ),
       ).rejects.toThrow("outer directory lock compromised during snapshot");
       openSpy2.mockRestore();
+      expect(linkSpy2).not.toHaveBeenCalled();
       expect(renameSpy2).not.toHaveBeenCalled();
+      linkSpy2.mockRestore();
       renameSpy2.mockRestore();
 
       expect(await fs.readFile(snapTarget, "utf8")).toBe("{corrupt-fenced");
@@ -943,5 +1104,165 @@ describe("Memory atomic JSON durability and non-destructive corrupt snapshots", 
       vi.doUnmock("proper-lockfile");
       vi.resetModules();
     }
+  });
+
+  it("P2-3: ensureDailyCollection and ensureWeeklyCollection reuse a concurrently published valid collection without overwriting it", async () => {
+    // 1. Daily: pause corrupt reader after initial unlocked read; concurrent collector publishes
+    // a valid collection with a Pocket Note; paused reader resumes with Pocket Note unavailable
+    // and MUST return the freshly published valid collection untouched!
+    const dailyPath = dailyCollectionFile(root);
+    const brokenDaily = Buffer.from('{"schemaVersion":4,"broken":', "utf8");
+    await fs.mkdir(path.dirname(dailyPath), { recursive: true });
+    await fs.writeFile(dailyPath, brokenDaily);
+
+    const pocketFile = memoryFilePath(
+      root,
+      SUBJECT_KEY,
+      ...pocketNoteSessionPath(DATE).split("/"),
+    );
+    await fs.mkdir(path.dirname(pocketFile), { recursive: true });
+    await fs.writeFile(
+      pocketFile,
+      "# Pocket Note\nCrucial decision.\n",
+      "utf8",
+    );
+
+    const options = createDailyOptions(root);
+    const expectedDailySnap = expectedSnapshotPath(dailyPath, brokenDaily);
+    const realLink = fs.link.bind(fs);
+    let dailyReaderPaused!: () => void;
+    const dailyReaderPausedPromise = new Promise<void>((resolve) => {
+      dailyReaderPaused = resolve;
+    });
+    let resumeDailyReader!: () => void;
+    const resumeDailyReaderGate = new Promise<void>((resolve) => {
+      resumeDailyReader = resolve;
+    });
+    let interceptedDailySnap = false;
+    const dailyLinkSpy = vi
+      .spyOn(fs, "link")
+      .mockImplementation(async (from, to) => {
+        const result = await realLink(from, to);
+        if (!interceptedDailySnap && String(to) === expectedDailySnap) {
+          interceptedDailySnap = true;
+          dailyReaderPaused();
+          await resumeDailyReaderGate;
+        }
+        return result;
+      });
+
+    const readerPromise = ensureDailyCollection(options);
+    await dailyReaderPausedPromise;
+
+    // Concurrent collector runs with Pocket Note available and publishes valid daily collection.
+    stagePocketNoteMock.mockResolvedValueOnce(true);
+    const published = await collectAndPersistDaily(options, true);
+    expect(
+      published.sessionFiles.some(
+        (entry) =>
+          entry.path === `teamhub://pocket-notes/${DATE}` &&
+          entry.content.includes("Crucial decision."),
+      ),
+    ).toBe(true);
+
+    // Pocket Note is now unavailable for the paused reader; resuming MUST reuse published collection!
+    stagePocketNoteMock.mockResolvedValue(false);
+    stagePocketNoteMock.mockClear();
+    resumeDailyReader();
+    const ensured = await readerPromise;
+    dailyLinkSpy.mockRestore();
+
+    expect(ensured).toEqual(published);
+    expect(stagePocketNoteMock).not.toHaveBeenCalled();
+    expect(JSON.parse(await fs.readFile(dailyPath, "utf8"))).toEqual(published);
+    expect(
+      logLines.filter((line) =>
+        line.includes("memory.daily_collection_corrupt"),
+      ),
+    ).toEqual([]);
+
+    // 2. Weekly: pause corrupt reader after initial unlocked read; concurrent collectWeeklyCommand
+    // publishes valid Weekly collection with Day 2 Daily; delete Day 2 Daily so a blind rebuild
+    // would lose it; resuming ensureWeeklyCollection MUST reuse the published Weekly collection!
+    const weekStart = "2026-10-12";
+    const dailyDir = memoryFilePath(root, SUBJECT_KEY, "timeline", "daily");
+    await fs.mkdir(dailyDir, { recursive: true });
+    const day1File = path.join(dailyDir, "2026-10-13.md");
+    const day2File = path.join(dailyDir, "2026-10-14.md");
+    await fs.writeFile(day1File, "# Day 1\nStarted.\n", "utf8");
+    await fs.writeFile(day2File, "# Day 2\nKey milestone.\n", "utf8");
+
+    const weeklyPath = path.join(
+      root,
+      "updates",
+      "weekly",
+      weekStart,
+      SUBJECT_KEY,
+      "collection.json",
+    );
+    const brokenWeekly = Buffer.from('{"schemaVersion":1,"broken":', "utf8");
+    await fs.mkdir(path.dirname(weeklyPath), { recursive: true });
+    await fs.writeFile(weeklyPath, brokenWeekly);
+
+    const expectedWeeklySnap = expectedSnapshotPath(weeklyPath, brokenWeekly);
+    let weeklyReaderPaused!: () => void;
+    const weeklyReaderPausedPromise = new Promise<void>((resolve) => {
+      weeklyReaderPaused = resolve;
+    });
+    let resumeWeeklyReader!: () => void;
+    const resumeWeeklyReaderGate = new Promise<void>((resolve) => {
+      resumeWeeklyReader = resolve;
+    });
+    let interceptedWeeklySnap = false;
+    const weeklyLinkSpy = vi
+      .spyOn(fs, "link")
+      .mockImplementation(async (from, to) => {
+        const result = await realLink(from, to);
+        if (!interceptedWeeklySnap && String(to) === expectedWeeklySnap) {
+          interceptedWeeklySnap = true;
+          weeklyReaderPaused();
+          await resumeWeeklyReaderGate;
+        }
+        return result;
+      });
+
+    const weeklyOptions = {
+      date: DATE,
+      weekStart,
+      memoryRoot: root,
+      memorySubjectKey: SUBJECT_KEY,
+      concurrency: 1,
+    };
+    const weeklyReaderPromise = ensureWeeklyCollection(
+      weeklyOptions,
+      SUBJECT_KEY,
+    );
+    await weeklyReaderPausedPromise;
+
+    const publishedWeekly = await collectWeeklyCommand(
+      weeklyOptions,
+      SUBJECT_KEY,
+    );
+    expect(
+      publishedWeekly.existingMemoryFiles.some((entry) =>
+        entry.content.includes("Key milestone."),
+      ),
+    ).toBe(true);
+
+    // Remove Day 2 Daily from disk so any blind rebuild would drop it.
+    await fs.unlink(day2File);
+    resumeWeeklyReader();
+    const ensuredWeekly = await weeklyReaderPromise;
+    weeklyLinkSpy.mockRestore();
+
+    expect(ensuredWeekly).toEqual(publishedWeekly);
+    expect(JSON.parse(await fs.readFile(weeklyPath, "utf8"))).toEqual(
+      publishedWeekly,
+    );
+    expect(
+      logLines.filter((line) =>
+        line.includes("memory.weekly_collection_corrupt"),
+      ),
+    ).toEqual([]);
   });
 });

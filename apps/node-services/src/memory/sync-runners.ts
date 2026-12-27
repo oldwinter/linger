@@ -7,6 +7,7 @@ import { applyMemoryUpdate, validateMemoryUpdate } from "./apply.js";
 import { collectDaily, loadAnotherMeSubjects } from "./collector.js";
 import { concurrencyLimit, createSubjectLane } from "./concurrency.js";
 import { assertDateString, localTimeZone } from "./date.js";
+import { withDirectoryLock } from "./filesystem-lock.js";
 import {
   ensureDir,
   markMemoryChanged,
@@ -561,7 +562,7 @@ async function collectSessionlyCommand(
   return collections;
 }
 
-async function collectWeeklyCommand(
+async function collectWeeklyUnlocked(
   options: CliOptions & { weekStart: string },
   memorySubjectKey: string,
 ): Promise<WeeklyCollection> {
@@ -569,6 +570,16 @@ async function collectWeeklyCommand(
   const collectionPath = weeklyCollectionPath(options, memorySubjectKey);
   await writeAtomicJsonFile(collectionPath, collection);
   return collection;
+}
+
+export async function collectWeeklyCommand(
+  options: CliOptions & { weekStart: string },
+  memorySubjectKey: string,
+): Promise<WeeklyCollection> {
+  const collectionPath = weeklyCollectionPath(options, memorySubjectKey);
+  return withDirectoryLock(path.dirname(collectionPath), () =>
+    collectWeeklyUnlocked(options, memorySubjectKey),
+  );
 }
 
 function allowedWeeklyEvidencePaths(
@@ -623,31 +634,37 @@ function isValidWeeklyCollection(
   return true;
 }
 
-async function ensureWeeklyCollection(
+export async function ensureWeeklyCollection(
   options: CliOptions & { weekStart: string },
   memorySubjectKey: string,
 ): Promise<WeeklyCollection> {
   const collectionPath = weeklyCollectionPath(options, memorySubjectKey);
-  const result = await readRecoverableJsonFile(collectionPath, (raw) =>
+  const validate = (raw: unknown): WeeklyCollection | undefined =>
     isValidWeeklyCollection(raw, memorySubjectKey, options.weekStart)
       ? raw
-      : undefined,
-  );
-  if (result.status === "valid") {
-    return result.value;
+      : undefined;
+  const initial = await readRecoverableJsonFile(collectionPath, validate);
+  if (initial.status === "valid") {
+    return initial.value;
   }
-  if (result.status === "corrupt") {
-    memoryLogger().log("warn", "memory.weekly_collection_corrupt", {
-      memory_subject_key: memorySubjectKey,
-      week_start: options.weekStart,
-      reason: result.reason,
-      quarantined: result.quarantinedPath !== undefined,
-      ...(result.quarantinedPath
-        ? { quarantine_file: path.basename(result.quarantinedPath) }
-        : {}),
-    });
-  }
-  return collectWeeklyCommand(options, memorySubjectKey);
+  return withDirectoryLock(path.dirname(collectionPath), async () => {
+    const rechecked = await readRecoverableJsonFile(collectionPath, validate);
+    if (rechecked.status === "valid") {
+      return rechecked.value;
+    }
+    if (rechecked.status === "corrupt") {
+      memoryLogger().log("warn", "memory.weekly_collection_corrupt", {
+        memory_subject_key: memorySubjectKey,
+        week_start: options.weekStart,
+        reason: rechecked.reason,
+        quarantined: rechecked.quarantinedPath !== undefined,
+        ...(rechecked.quarantinedPath
+          ? { quarantine_file: path.basename(rechecked.quarantinedPath) }
+          : {}),
+      });
+    }
+    return collectWeeklyUnlocked(options, memorySubjectKey);
+  });
 }
 
 async function toSessionlyCollections(
