@@ -222,8 +222,12 @@ export function parseArguments(
         continue;
       }
     }
+    const rejectsLeadingHyphen =
+      definition.rejectLeadingHyphen === true ||
+      name === "--fields" ||
+      name === "--expected-version";
     if (
-      name === "--fields" &&
+      rejectsLeadingHyphen &&
       !definition.boolean &&
       separator < 0 &&
       (args[index + 1] === undefined || args[index + 1]!.startsWith("-"))
@@ -232,7 +236,11 @@ export function parseArguments(
         inputIssue(
           name,
           "missing",
-          "required; give a comma-separated list of field paths after --fields.",
+          name === "--fields"
+            ? "required; give a comma-separated list of field paths after --fields."
+            : name === "--expected-version"
+              ? "required; give a state version token from --dry-run after --expected-version (values starting with '-' are rejected)."
+              : `required; give a value after ${name} (values starting with '-' are rejected).`,
         ),
       ]);
     }
@@ -245,6 +253,15 @@ export function parseArguments(
       throw usageError(`${name} needs a value.`, [
         inputIssue(name, "missing", "required; give a value after the flag."),
       ]);
+    if (rejectsLeadingHyphen && !definition.boolean && value.startsWith("-")) {
+      throw usageError(`${name} must not start with '-'.`, [
+        inputIssue(
+          name,
+          "invalid_value",
+          `values starting with '-' are rejected after ${name}.`,
+        ),
+      ]);
+    }
     if (value.includes("\0"))
       throw invalidFlag(
         name,

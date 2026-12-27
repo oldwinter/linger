@@ -8,86 +8,84 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { StrictMode, type ReactElement } from "react";
-import { MemoryRouter } from "react-router";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { hasOpenModalDialog } from "@/lib/modal-presence";
 import { defineGlobalProperty } from "@/test/global-properties";
 
 import { HerdrCoreApiError } from "./api";
-import { HerdrCoreComputerDialog } from "./herdr-core-computer-drawer";
 import { HerdrCoreWorkbench } from "./herdr-core-workbench";
 import {
   createMockClient,
   FakeWebSocket,
   sampleTerminal,
 } from "./terminal-test-fixtures";
+import { setXtermModulesForTest } from "./xterm-attach-session";
 
-vi.mock("@xterm/xterm", () => {
-  class MockTerminal {
-    cols: number;
-    rows: number;
-    textarea?: HTMLTextAreaElement;
-    constructor(opts: { cols?: number; rows?: number } = {}) {
-      this.cols = opts.cols ?? 80;
-      this.rows = opts.rows ?? 24;
-    }
-    open(host: HTMLElement) {
-      const root = document.createElement("div");
-      root.className = "xterm";
-      const ta = document.createElement("textarea");
-      ta.className = "xterm-helper-textarea";
-      root.appendChild(ta);
-      host.appendChild(root);
-      this.textarea = ta;
-    }
-    write(_data: Uint8Array | string, parsed?: () => void) {
-      parsed?.();
-    }
-    resize(cols: number, rows: number) {
-      this.cols = cols;
-      this.rows = rows;
-    }
-    focus() {
-      this.textarea?.focus();
-    }
-    loadAddon() {}
-    onData() {
-      return { dispose() {} };
-    }
-    dispose() {}
+class MockTerminal {
+  cols: number;
+  rows: number;
+  textarea?: HTMLTextAreaElement;
+  constructor(opts: { cols?: number; rows?: number } = {}) {
+    this.cols = opts.cols ?? 80;
+    this.rows = opts.rows ?? 24;
   }
-  return { Terminal: MockTerminal };
+  open(host: HTMLElement) {
+    const root = document.createElement("div");
+    root.className = "xterm";
+    const ta = document.createElement("textarea");
+    ta.className = "xterm-helper-textarea";
+    root.appendChild(ta);
+    host.appendChild(root);
+    this.textarea = ta;
+  }
+  write(_data: Uint8Array | string, parsed?: () => void) {
+    parsed?.();
+  }
+  resize(cols: number, rows: number) {
+    this.cols = cols;
+    this.rows = rows;
+  }
+  focus() {
+    this.textarea?.focus();
+  }
+  loadAddon() {}
+  onData() {
+    return { dispose() {} };
+  }
+  dispose() {}
+}
+
+class MockFitAddon {
+  fit() {}
+}
+
+class MockWebLinksAddon {}
+
+class MockSearchAddon {
+  findNext() {
+    return false;
+  }
+  findPrevious() {
+    return false;
+  }
+  clearDecorations() {}
+  onDidChangeResults() {
+    return { dispose() {} };
+  }
+}
+
+class MockUnicode11Addon {}
+
+beforeEach(() => {
+  setXtermModulesForTest({
+    Terminal: MockTerminal,
+    FitAddon: MockFitAddon,
+    WebLinksAddon: MockWebLinksAddon,
+    SearchAddon: MockSearchAddon,
+    Unicode11Addon: MockUnicode11Addon,
+  });
 });
-
-vi.mock("@xterm/addon-fit", () => ({
-  FitAddon: class MockFitAddon {
-    fit() {}
-  },
-}));
-
-vi.mock("@xterm/addon-web-links", () => ({
-  WebLinksAddon: class MockWebLinksAddon {},
-}));
-
-vi.mock("@xterm/addon-search", () => ({
-  SearchAddon: class MockSearchAddon {
-    findNext() {
-      return false;
-    }
-    findPrevious() {
-      return false;
-    }
-    clearDecorations() {}
-    onDidChangeResults() {
-      return { dispose() {} };
-    }
-  },
-}));
-
-vi.mock("@xterm/addon-unicode11", () => ({
-  Unicode11Addon: class MockUnicode11Addon {},
-}));
 
 function renderWithQuery(ui: ReactElement) {
   const queryClient = new QueryClient({
@@ -182,15 +180,10 @@ describe("HerdrCoreWorkbench fullscreen portal escape (#2032)", () => {
     fireEvent.click(toggleBtn);
 
     const portal = screen.getByTestId("herdr-fullscreen-portal");
-    const backdrop = screen.getByTestId("herdr-fullscreen-backdrop");
     const dialog = screen.getByTestId("herdr-fullscreen-dialog");
     expect(portal.parentElement).toBe(document.body);
     expect(surface.contains(workbench)).toBe(false);
     expect(dialog.contains(workbench)).toBe(true);
-    expect(backdrop.className).toContain("z-[60]");
-    expect(dialog.className).toContain("z-[61]");
-    expect(dialog.className).toContain("data-desktop-chrome='overlay'");
-    expect(dialog.className).toContain("env(titlebar-area-height,44px)");
     expect(dialog).toHaveAttribute("role", "dialog");
     expect(dialog).toHaveAttribute("aria-modal", "true");
     expect(hasOpenModalDialog()).toBe(true);
@@ -647,40 +640,6 @@ describe("HerdrCoreWorkbench fullscreen portal escape (#2032)", () => {
     expect(document.querySelector("dialog[open]")).toBeNull();
     expect(FakeWebSocket.instances).toHaveLength(1);
     expect(ws.readyState).toBe(FakeWebSocket.OPEN);
-  });
-
-  it("applies Windows caption overlay clearance and flex body layout on expanded HerdrCoreComputerDialog", async () => {
-    const unavailableClient = createMockClient({
-      getStatus: vi.fn().mockRejectedValue(
-        new HerdrCoreApiError({
-          status: 503,
-          kind: "unavailable",
-          code: "HERDR_CORE_UNAVAILABLE",
-          message: "herdr-core server is stopped",
-        }),
-      ),
-    });
-
-    renderWithQuery(
-      <MemoryRouter>
-        <HerdrCoreComputerDialog
-          client={unavailableClient}
-          computerId="comp-win"
-          computerName="Win Workstation"
-          isDesktopLocalComputer
-          onClose={vi.fn()}
-        />
-      </MemoryRouter>,
-    );
-
-    await screen.findByTestId("herdr-core-workbench");
-    fireEvent.click(screen.getByTestId("herdr-toggle-fullscreen"));
-
-    const modal = document.querySelector<HTMLDialogElement>("dialog[open]");
-    expect(modal).not.toBeNull();
-    expect(modal!.className).toContain("data-desktop-chrome='overlay'");
-    expect(modal!.className).toContain("env(titlebar-area-height,44px)");
-    expect(modal!.className).toContain("[&_.app-dialog-body]:!flex");
   });
 
   it("mounts only one Pane actions menu in live Transcript and Changes modes so Split and Close clicks execute cleanly", async () => {

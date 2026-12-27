@@ -425,6 +425,9 @@ func authorizeAgentPrincipalWithLookup(
 	if err := enforceActionPolicy(ctx, i, action, policy); err != nil {
 		return Authorization{}, err
 	}
+	if reqDocID, hasReqDoc := RequestedDocumentIDFromContext(ctx); hasReqDoc && !AllowsDocumentTarget(i, reqDocID) {
+		return Authorization{}, ErrDocumentScopeForbidden
+	}
 	// Delegated Tasks and specialist Agent dispatch belong to the caller's Room Context.
 	if (action == "create_task" || action == "check_task" || action == "send_task" || action == "stop_task" || action == "update_task" || action == "dispatch_agent") &&
 		(target.Kind != "room" || i.RoomID == "") {

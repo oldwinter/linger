@@ -15,6 +15,7 @@ import (
 )
 
 func TestUnifiedMemoryBudgetAndConcurrencyLimits(t *testing.T) {
+	t.Parallel()
 	// 16 GiB Mac must stay single-concurrency even for small models.
 	b16 := ComputeUnifiedMemoryBudget(16<<30, 12<<30)
 	if !b16.Constrained24GB {
@@ -52,6 +53,7 @@ func TestUnifiedMemoryBudgetAndConcurrencyLimits(t *testing.T) {
 }
 
 func TestOMLXConfigForbidsMCPConfig(t *testing.T) {
+	t.Parallel()
 	for _, extra := range [][]string{
 		{"--mcp-config", "/tmp/mcp.json"},
 		{"--mcp-config=/tmp/mcp.json"},
@@ -72,6 +74,7 @@ func TestOMLXConfigForbidsMCPConfig(t *testing.T) {
 }
 
 func TestOMLXIdleUnloadStallHealthAndNonBlockingConcurrency(t *testing.T) {
+	t.Parallel()
 	var mu sync.Mutex
 	modelsLoaded := true
 	stalled := false
@@ -246,6 +249,7 @@ func TestOMLXIdleUnloadStallHealthAndNonBlockingConcurrency(t *testing.T) {
 }
 
 func TestEngineSupportsNativeJSONSchemaCapability(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		engine string
 		want   bool

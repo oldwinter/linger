@@ -110,6 +110,10 @@ func (a *App) agentAPITarget(c *gin.Context) {
 	if !routeSweepAllowed {
 		c.Request = c.Request.WithContext(agentauth.WithReadOnlySweepRouteDenied(c.Request.Context()))
 	}
+	docID, hasDocParam := c.Params.Get("documentId")
+	if isAgentAPI && hasDocParam {
+		c.Request = c.Request.WithContext(agentauth.WithRequestedDocumentID(c.Request.Context(), docID))
+	}
 
 	if isAgentAPI && strings.HasPrefix(token, agentcredential.RunTokenPrefix) {
 		signingKey := a.signingKey
@@ -127,6 +131,11 @@ func (a *App) agentAPITarget(c *gin.Context) {
 		c.Request = c.Request.WithContext(ctx)
 		if claims.PolicyMode == agentcredential.PolicyModeReadOnlySweep && !routeSweepAllowed {
 			a.writeReadOnlySweepForbidden(c)
+			c.Abort()
+			return
+		}
+		if hasDocParam && !claims.AllowsDocumentTarget(docID) {
+			a.writeDocumentScopeForbidden(c)
 			c.Abort()
 			return
 		}
@@ -176,6 +185,10 @@ var _ legacyReadOnlySweepChecker = (*agentauth.Service)(nil)
 
 func (a *App) writeReadOnlySweepForbidden(c *gin.Context) {
 	a.writeAgentAPIError(c, http.StatusForbidden, teamhubagentapi.AgentApiErrorCodeOperationForbidden, "Operation is forbidden under read_only_sweep policy")
+}
+
+func (a *App) writeDocumentScopeForbidden(c *gin.Context) {
+	a.writeAgentAPIError(c, http.StatusForbidden, teamhubagentapi.AgentApiErrorCodeForbidden, "Document access is forbidden outside the Run Token Document scope")
 }
 
 // enforceLegacyReadOnlySweepRoute applies the same route-level read_only_sweep

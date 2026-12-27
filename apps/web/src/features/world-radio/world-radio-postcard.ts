@@ -341,10 +341,38 @@ function truncateCanvasText(
  * or Portrait 1080x1350) with live globe crop, astronomical terminator,
  * editorial typography, circular Exploration Specimen Seal, and 2.5% paper grain.
  */
+interface WorldRadioPostcardHandlersForTest {
+  readonly exportPostcardPngBlob?: typeof exportPostcardPngBlob;
+  readonly postcardFilename?: typeof postcardFilename;
+  readonly renderWorldRadioPostcard?: typeof renderWorldRadioPostcard;
+}
+
+let postcardHandlersForTest: WorldRadioPostcardHandlersForTest | null = null;
+
+export function setWorldRadioPostcardHandlersForTest(
+  handlers: WorldRadioPostcardHandlersForTest | null,
+): void {
+  postcardHandlersForTest = handlers;
+}
+
+if (import.meta.env.MODE === "test") {
+  const key = Symbol.for("linger.test.resetRegistry");
+  const g = globalThis as Record<symbol, Set<() => void> | undefined>;
+  (g[key] ??= new Set()).add(() => {
+    postcardHandlersForTest = null;
+  });
+}
+
 export async function renderWorldRadioPostcard(
   canvas: HTMLCanvasElement,
   options: WorldRadioPostcardOptions,
 ): Promise<void> {
+  if (
+    import.meta.env.MODE === "test" &&
+    postcardHandlersForTest?.renderWorldRadioPostcard
+  ) {
+    return postcardHandlersForTest.renderWorldRadioPostcard(canvas, options);
+  }
   const { width, height } = POSTCARD_DIMENSIONS[options.format];
   const dpr = 2;
   canvas.width = width * dpr;
@@ -648,6 +676,12 @@ export async function renderWorldRadioPostcard(
 export async function exportPostcardPngBlob(
   options: WorldRadioPostcardOptions,
 ): Promise<Blob | null> {
+  if (
+    import.meta.env.MODE === "test" &&
+    postcardHandlersForTest?.exportPostcardPngBlob
+  ) {
+    return postcardHandlersForTest.exportPostcardPngBlob(options);
+  }
   if (typeof document === "undefined") return null;
   const canvas = document.createElement("canvas");
   await renderWorldRadioPostcard(canvas, options);
@@ -664,6 +698,12 @@ export function postcardFilename(
   station: WorldRadioStation,
   format: WorldRadioPostcardFormat,
 ): string {
+  if (
+    import.meta.env.MODE === "test" &&
+    postcardHandlersForTest?.postcardFilename
+  ) {
+    return postcardHandlersForTest.postcardFilename(station, format);
+  }
   const safeCity =
     station.city
       .toLowerCase()

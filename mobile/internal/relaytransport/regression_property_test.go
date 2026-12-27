@@ -33,6 +33,7 @@ import (
 // - relaytransport-wswire-cancel-and-close-safety
 
 func TestProperty_TLSSPKIPinVerificationAndNormalization_d696855a7(t *testing.T) {
+	t.Parallel()
 	rapid.Check(t, func(t *rapid.T) {
 		spkiDER := rapid.SliceOfN(rapid.Byte(), 1, 128).Draw(t, "spkiDER")
 		otherDER := rapid.SliceOfN(rapid.Byte(), 1, 128).Draw(t, "otherDER")
@@ -203,6 +204,7 @@ func TestProperty_TLSSPKIPinVerificationAndNormalization_d696855a7(t *testing.T)
 }
 
 func TestProperty_TransportPinRegistryIsolationAndNormalization_d696855a7(t *testing.T) {
+	t.Parallel()
 	rapid.Check(t, func(t *rapid.T) {
 		hostKey := rapid.SliceOfN(rapid.Byte(), 32, 32).Draw(t, "hostKey")
 		phonePriv := rapid.SliceOfN(rapid.Byte(), 32, 32).Draw(t, "phonePriv")
@@ -271,6 +273,7 @@ func TestProperty_TransportPinRegistryIsolationAndNormalization_d696855a7(t *tes
 }
 
 func TestProperty_StreamWindowSaturationAndLifecycle_7b8da1b9e(t *testing.T) {
+	t.Parallel()
 	rapid.Check(t, func(t *rapid.T) {
 		sCtx, sCancel := context.WithCancelCause(context.Background())
 		defer sCancel(nil)
@@ -389,6 +392,7 @@ func TestProperty_StreamWindowSaturationAndLifecycle_7b8da1b9e(t *testing.T) {
 }
 
 func TestProperty_TransportCloseKeyZeroAndRoundTripNilGuards_7b8da1b9e(t *testing.T) {
+	t.Parallel()
 	rapid.Check(t, func(t *rapid.T) {
 		hostKey := rapid.SliceOfN(rapid.Byte(), 32, 32).Draw(t, "hostKey")
 		phonePriv := rapid.SliceOfN(rapid.Byte(), 32, 32).Draw(t, "phonePriv")
@@ -472,6 +476,7 @@ func (*noopWire) Write(ctx context.Context, _ []byte) error {
 func (*noopWire) Close(int, string) {}
 
 func TestProperty_WSWireCancelAndCloseSafety_7b8da1b9e(t *testing.T) {
+	t.Parallel()
 	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
 
 	rapid.Check(t, func(t *rapid.T) {

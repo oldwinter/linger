@@ -15,6 +15,7 @@ import (
 )
 
 func TestIsLocalPiProxyChecksBoundUpstream(t *testing.T) {
+	t.Parallel()
 	p := &byokPathProxy{
 		addr: "127.0.0.1:1234", capabilityToken: strings.Repeat("a", 64),
 		creds: ByokCredentials{BaseURL: "http://127.0.0.1:5678", Protocol: "openai", Path: "/v1", Endpoint: "/chat/completions"},
@@ -35,6 +36,7 @@ func TestIsLocalPiProxyChecksBoundUpstream(t *testing.T) {
 }
 
 func TestByokPathProxyWithAirlockReversiblyPseudonymizes(t *testing.T) {
+	t.Parallel()
 	var upstreamSeen string
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, err := io.ReadAll(r.Body)
@@ -127,6 +129,7 @@ func TestByokPathProxyWithAirlockReversiblyPseudonymizes(t *testing.T) {
 }
 
 func TestByokPathProxyCapabilityTokenSecurityAndZeroLeakage(t *testing.T) {
+	t.Parallel()
 	var upstreamURLSeen, upstreamPathSeen string
 	var upstreamHeaders http.Header
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -244,6 +247,7 @@ func TestByokPathProxyCapabilityTokenSecurityAndZeroLeakage(t *testing.T) {
 }
 
 func TestByokPathProxyAirlockCannotBypassCustomPathOrCountTokens(t *testing.T) {
+	t.Parallel()
 	pemKey := strings.Join([]string{
 		"-----BEGIN " + "PRIVATE KEY-----",
 		"CUSTOMBYOKSECRETKEY1234",
@@ -396,6 +400,7 @@ func (s *stubAirlockProvider) AirlockConfig() *privacy.AirlockConfig { return s.
 func (s *stubAirlockProvider) AirlockActive() bool                   { return s.active.Load() }
 
 func TestModelSourceRoutesDirectByokThroughAirlockAndReconcilesToggle(t *testing.T) {
+	t.Parallel()
 	var upstreamSeen string
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
@@ -508,6 +513,7 @@ func TestModelSourceRoutesDirectByokThroughAirlockAndReconcilesToggle(t *testing
 }
 
 func TestByokPathProxyRejectsNonPostInferenceAndStripsModelsQuery(t *testing.T) {
+	t.Parallel()
 	var upstreamCalls atomic.Int32
 	var lastModelsQuery atomic.Value
 	lastModelsQuery.Store("")
@@ -619,6 +625,7 @@ func TestByokPathProxyRejectsNonPostInferenceAndStripsModelsQuery(t *testing.T) 
 }
 
 func TestByokPathProxyStripsInferenceQueryAndWhitelistsAnthropicBeta(t *testing.T) {
+	t.Parallel()
 	dummySecret := "AKIA" + "0000TESTFAKE9999"
 
 	var lastQuery atomic.Value

@@ -6,6 +6,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -50,6 +51,15 @@ func TestClaudeCredentialChangeStopsParkedResidentBeforeWriting(t *testing.T) {
 	// Keychain access stays inside this test even on macOS.
 	if err := os.WriteFile(filepath.Join(root, "security"), []byte("#!/bin/sh\nexit 44\n"), 0o700); err != nil {
 		t.Fatal(err)
+	}
+	// On Linux, bwrap --die-with-parent exits immediately on SIGTERM and delivers
+	// PR_SET_PDEATHSIG=SIGKILL to the inner script before its shell TERM trap can
+	// finish recording the retired credential. Disable bwrap wrapping for this
+	// credential-retirement ordering fixture.
+	if runtime.GOOS == "linux" {
+		if err := os.WriteFile(filepath.Join(root, "bwrap"), []byte("#!/bin/sh\nexit 1\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := os.WriteFile(executable, []byte(claudeCredentialResidentScript), 0o700); err != nil {
 		t.Fatal(err)

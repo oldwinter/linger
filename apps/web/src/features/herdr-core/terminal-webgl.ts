@@ -5,10 +5,40 @@ const MAX_RENDERERS = 4;
 const waiting = new Set<() => void>();
 let active = 0;
 let webgl: Promise<typeof import("@xterm/addon-webgl")> | undefined;
+let webglLoaderForTest:
+  | (() => Promise<{ WebglAddon: new () => WebglAddon }>)
+  | null = null;
+
+export function setWebglAddonLoaderForTest(
+  override: (() => Promise<{ WebglAddon: new () => WebglAddon }>) | null,
+) {
+  webglLoaderForTest = override;
+  webgl = undefined;
+  accelerated = undefined;
+}
+
+if (import.meta.env.MODE === "test") {
+  const key = Symbol.for("linger.test.resetRegistry");
+  const g = globalThis as Record<symbol, Set<() => void> | undefined>;
+  (g[key] ??= new Set()).add(() => {
+    webglLoaderForTest = null;
+    webgl = undefined;
+    accelerated = undefined;
+  });
+}
 
 // Restoring a workspace mounts several panes in the same tick. Resolve one
 // lazy import for the entire pool, then instantiate one addon per live lease.
 function loadWebgl() {
+  if (import.meta.env.MODE === "test" && webglLoaderForTest !== null) {
+    webgl ??= (
+      webglLoaderForTest() as Promise<typeof import("@xterm/addon-webgl")>
+    ).catch((error: unknown) => {
+      webgl = undefined;
+      throw error;
+    });
+    return webgl;
+  }
   webgl ??= import("@xterm/addon-webgl").catch((error: unknown) => {
     webgl = undefined;
     throw error;

@@ -10,6 +10,7 @@ import (
 )
 
 func TestRejectedModelsHideRefusedModelsForTheCurrentLogin(t *testing.T) {
+	t.Parallel()
 	auth := filepath.Join(t.TempDir(), "auth.json")
 	if err := os.WriteFile(auth, []byte("login-a"), 0o600); err != nil {
 		t.Fatal(err)
@@ -64,6 +65,7 @@ func TestRejectedModelsHideRefusedModelsForTheCurrentLogin(t *testing.T) {
 }
 
 func TestRejectedModelsReconcileOfferedTimelineAndConcurrency(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(10_000, 0).UTC()
 	var clockMu sync.Mutex
 	rejected := NewRejectedModels(nil)

@@ -21,7 +21,8 @@ import java.util.zip.ZipOutputStream
 
 class NativePackManagerTest {
 
-    private val validSha = "b024bd7b28e134c764518b9eaac5b632c1cba1657cef8c140280f62bee53576e"
+    private val validSha = "9c791807fa4018ce7237871467650d55e2bab86b27d9a7a6c4bf4bca830b0c5a"
+    private val validHexSha = "1168cba5690f2b6c63c460210302328e06d3ddc939d7b50f2566978f7436cfd0"
     private val validCert = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     private val wrongCert = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 
@@ -160,7 +161,7 @@ class NativePackManagerTest {
               "version_code": 1000100,
               "abi": "arm64-v8a",
               "min_android_api": 29,
-              "engine_version": "0.2.0",
+              "engine_version": "0.3.0",
               "upstream_archive_sha256": "$validSha",
               "apk_filename": "infer-pack.apk",
               "apk_size_bytes": 1024,
@@ -299,7 +300,7 @@ class NativePackManagerTest {
               "version_code": 1000100,
               "abi": "arm64-v8a",
               "min_android_api": 29,
-              "engine_version": "0.2.0",
+              "engine_version": "0.3.0",
               "upstream_archive_sha256": "$validSha",
               "apk_filename": "infer-pack.apk",
               "apk_size_bytes": ${apkBytes.size},
@@ -397,18 +398,18 @@ class NativePackManagerTest {
     }
 
     @Test
-    fun `infer_pack_base_arm64 pins v0_2_0 engineVersion and upstreamArchiveSha256 fail-closed`() {
+    fun `infer_pack_base_arm64 pins v0_3_0 engineVersion and upstreamArchiveSha256 fail-closed`() {
         val spec = NativePackSpec.INFER_PACK_BASE_ARM64
-        assertEquals("0.2.0", spec.pinnedEngineVersion)
+        assertEquals("0.3.0", spec.pinnedEngineVersion)
         assertEquals(
-            "https://github.com/oldwinter/linger-infer-android/releases/download/v0.2.0/linger-infer-android-0.2.0-arm64-v8a.tar.gz",
+            "https://github.com/oldwinter/linger-infer-android/releases/download/v0.3.0/linger-infer-android-0.3.0-arm64-v8a.tar.gz",
             spec.pinnedUpstreamArchiveUrl,
         )
         assertEquals(
-            "b024bd7b28e134c764518b9eaac5b632c1cba1657cef8c140280f62bee53576e",
+            "9c791807fa4018ce7237871467650d55e2bab86b27d9a7a6c4bf4bca830b0c5a",
             spec.pinnedUpstreamArchiveSha256,
         )
-        assertEquals(69_128_726L, spec.estimatedBytes)
+        assertEquals(65_194_896L, spec.estimatedBytes)
 
         // Uppercase pinned upstream SHA is accepted and normalized.
         val normalized = NativePackCatalog.validateManifest(
@@ -422,8 +423,8 @@ class NativePackManagerTest {
         )
         assertEquals(validSha, normalized.upstreamArchiveSha256)
 
-        // Wrong or blank engineVersion (including stale v0.1.0) must be rejected with VERSION_MISMATCH.
-        for (badVer in listOf("", "0.1.0", "0.2.1", "0.3.0")) {
+        // Wrong or blank engineVersion (including stale v0.1.0 and v0.2.0) must be rejected with VERSION_MISMATCH.
+        for (badVer in listOf("", "0.1.0", "0.2.0", "0.3.1", "0.4.0")) {
             val err = runCatching {
                 NativePackCatalog.validateManifest(
                     spec = spec,
@@ -556,11 +557,117 @@ class NativePackManagerTest {
     }
 
     @Test
-    fun `Phase 2 Hexagon pack slot is cleanly reserved without blocking Phase 1`() {
+    fun `infer_pack_hexagon_arm64 pins v0_3_0, validates 16KB ELF plugin and signed assets_htp skels`() {
         val hex = NativePackSpec.INFER_PACK_HEXAGON_ARM64
         assertEquals(INFER_PACK_HEXAGON_SPLIT_NAME, hex.splitName)
-        assertFalse(hex.availableInCurrentPhase)
-        assertEquals(31, hex.minAndroidApi)
-        assertEquals(NativePackPhase.COMING_SOON, NativePackUiState.initial(hex).phase)
+        assertTrue(hex.availableInCurrentPhase)
+        assertTrue(hex.requiresQualcommSnapdragon)
+        assertEquals(29, hex.minAndroidApi)
+        assertEquals("0.3.0", hex.pinnedEngineVersion)
+        assertEquals(
+            "https://github.com/oldwinter/linger-infer-android/releases/download/v0.3.0/linger-infer-hexagon-0.3.0-arm64-v8a.tar.gz",
+            hex.pinnedUpstreamArchiveUrl,
+        )
+        assertEquals(validHexSha, hex.pinnedUpstreamArchiveSha256)
+        assertEquals(7_759_802L, hex.estimatedBytes)
+        assertEquals(listOf("ggml-hexagon"), hex.requiredLibraryNames)
+        assertEquals(NativePackPhase.NOT_INSTALLED, NativePackUiState.initial(hex).phase)
+
+        val manifest = sampleInferManifest(
+            splitName = INFER_PACK_HEXAGON_SPLIT_NAME,
+            engineVersion = INFER_PACK_HEXAGON_PINNED_ENGINE_VERSION,
+            upstreamArchiveSha = validHexSha,
+            apkFilename = "lingerx-android-infer-pack-hexagon-arm64-v8a-v0.3.0.apk",
+        )
+        val validated = NativePackCatalog.validateManifest(
+            spec = hex,
+            manifest = manifest,
+            expectedPackageName = "dev.oldwinter.lingerx.mobile",
+            expectedVersionCode = 1000100L,
+            expectedAbi = "arm64-v8a",
+            deviceSdkInt = 35,
+            installedCertSha256 = validCert,
+        )
+        assertEquals(INFER_PACK_HEXAGON_SPLIT_NAME, validated.splitName)
+        assertEquals(validHexSha, validated.upstreamArchiveSha256)
+
+        val dir = Files.createTempDirectory("linger-hex-split").toFile()
+        try {
+            val elf16k = synthElf64(16384L)
+            val skelPayload = "QDSP6-SKEL".toByteArray(StandardCharsets.UTF_8)
+            val validEntries = linkedMapOf(
+                "lib/arm64-v8a/libggml-hexagon.so" to elf16k,
+                "assets/htp/libggml-htp-v73.so" to skelPayload,
+                "assets/htp/libggml-htp-v75.so" to skelPayload,
+                "assets/htp/libggml-htp-v79.so" to skelPayload,
+                "assets/htp/libggml-htp-v81.so" to skelPayload,
+                "assets/htp/libggml-htp-v85.so" to skelPayload,
+                "assets/htp/manifest.json" to """{"abi_version":3}""".toByteArray(StandardCharsets.UTF_8),
+            )
+            val goodHexApk = File(dir, "hex-good.apk")
+            writeSplitApkZip(goodHexApk, validEntries)
+            NativePackCatalog.verifySplitApkElfAlignment(goodHexApk, hex, "arm64-v8a")
+
+            // Misplaced QDSP6 skel under lib/arm64-v8a/ MUST fail closed.
+            val misplacedApk = File(dir, "hex-misplaced.apk")
+            writeSplitApkZip(
+                misplacedApk,
+                validEntries + ("lib/arm64-v8a/libggml-htp-v79.so" to skelPayload),
+            )
+            val misplacedErr = runCatching {
+                NativePackCatalog.verifySplitApkElfAlignment(misplacedApk, hex, "arm64-v8a")
+            }.exceptionOrNull() as? NativePackException
+            assertEquals(NativePackErrorCode.INVALID_APK, misplacedErr?.code)
+
+            // Missing any required assets/htp/ skel MUST fail closed.
+            val missingSkelApk = File(dir, "hex-missing-skel.apk")
+            writeSplitApkZip(missingSkelApk, validEntries - "assets/htp/libggml-htp-v85.so")
+            val missingErr = runCatching {
+                NativePackCatalog.verifySplitApkElfAlignment(missingSkelApk, hex, "arm64-v8a")
+            }.exceptionOrNull() as? NativePackException
+            assertEquals(NativePackErrorCode.INVALID_APK, missingErr?.code)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `NativePackManager boundary enforces requiresQualcommSnapdragon for Hexagon pack and allows Base pack on non-Qualcomm`() {
+        val hex = NativePackSpec.INFER_PACK_HEXAGON_ARM64
+        val base = NativePackSpec.INFER_PACK_BASE_ARM64
+
+        // Non-Qualcomm (e.g. MediaTek Dimensity) rejects Hexagon pack with UNSUPPORTED_SOC.
+        val socErr = runCatching {
+            NativePackCatalog.requireDeviceEligibility(
+                spec = hex,
+                deviceSdkInt = 35,
+                isQualcommDevice = false,
+            )
+        }.exceptionOrNull() as? NativePackException
+        assertEquals(NativePackErrorCode.UNSUPPORTED_SOC, socErr?.code)
+
+        // Qualcomm Snapdragon API 29+ passes Hexagon pack eligibility.
+        NativePackCatalog.requireDeviceEligibility(
+            spec = hex,
+            deviceSdkInt = 29,
+            isQualcommDevice = true,
+        )
+
+        // Qualcomm API 28 fails with UNSUPPORTED_ANDROID_API.
+        val apiErr = runCatching {
+            NativePackCatalog.requireDeviceEligibility(
+                spec = hex,
+                deviceSdkInt = 28,
+                isQualcommDevice = true,
+            )
+        }.exceptionOrNull() as? NativePackException
+        assertEquals(NativePackErrorCode.UNSUPPORTED_ANDROID_API, apiErr?.code)
+
+        // Base inference pack does NOT require Qualcomm and passes on Dimensity API 29+.
+        NativePackCatalog.requireDeviceEligibility(
+            spec = base,
+            deviceSdkInt = 35,
+            isQualcommDevice = false,
+        )
     }
 }

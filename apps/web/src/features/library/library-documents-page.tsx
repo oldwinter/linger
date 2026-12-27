@@ -123,9 +123,39 @@ import {
 } from "./use-my-documents-tree-model";
 import { useWorkspaceTree } from "./workspace-tree";
 
-const DocumentTableDialog = lazy(
-  () => import("./document-table/document-table-dialog"),
-);
+type DocumentTableDialogModule =
+  typeof import("./document-table/document-table-dialog");
+let documentTableDialogLoaderForTest:
+  | (() => Promise<DocumentTableDialogModule>)
+  | null = null;
+
+function createLazyDocumentTableDialog() {
+  return lazy(() =>
+    import.meta.env.MODE === "test" && documentTableDialogLoaderForTest
+      ? documentTableDialogLoaderForTest()
+      : import("./document-table/document-table-dialog"),
+  );
+}
+
+let DocumentTableDialog = createLazyDocumentTableDialog();
+
+export function setDocumentTableDialogLoaderForTest(
+  loader: (() => Promise<DocumentTableDialogModule>) | null,
+): void {
+  documentTableDialogLoaderForTest = loader;
+  DocumentTableDialog = createLazyDocumentTableDialog();
+}
+
+if (import.meta.env.MODE === "test") {
+  const key = Symbol.for("linger.test.resetRegistry");
+  const g = globalThis as Record<symbol, Set<() => void> | undefined>;
+  (g[key] ??= new Set()).add(() => {
+    if (documentTableDialogLoaderForTest !== null) {
+      documentTableDialogLoaderForTest = null;
+      DocumentTableDialog = createLazyDocumentTableDialog();
+    }
+  });
+}
 
 const UnifiedDocumentTimelineDialog = lazy(() =>
   import("@/features/rooms/documents/unified-document-timeline-dialog").then(

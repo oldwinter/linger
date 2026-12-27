@@ -1239,200 +1239,195 @@ describe("Layer B: test-upgrade-resume-live.mjs", () => {
         }
       }
     }, 30_000);
-
-    it(`leaves zero orphan postgres process and zero pg.password residue when interrupted with ${signal} during PG startup window (P1-4)`, async () => {
-      // Detect local PostgreSQL binaries; skip cleanly only if host has no initdb/pg_ctl.
-      const pgCandidates = [
-        process.env.LINGER_P0_PG_BIN?.trim(),
-        process.env.E2E_REAL_PG_BIN?.trim(),
-        "/opt/homebrew/opt/postgresql@17/bin",
-        "/opt/homebrew/opt/postgresql@16/bin",
-        "/opt/homebrew/bin",
-        "/usr/local/opt/postgresql@17/bin",
-        "/usr/local/bin",
-        "/usr/lib/postgresql/17/bin",
-        "/usr/lib/postgresql/16/bin",
-      ].filter((item): item is string => Boolean(item));
-      const pgBin = pgCandidates.find(
-        (dir) =>
-          existsSync(path.join(dir, "initdb")) &&
-          existsSync(path.join(dir, "pg_ctl")) &&
-          existsSync(path.join(dir, "postgres")),
-      );
-      if (!pgBin) {
-        return;
-      }
-
-      const {
-        harnessRoot,
-        fakeHome,
-        isolatedTmp,
-        fakeBinDir,
-        fakeCliDir,
-        env,
-      } = makeSignalFixture("pg", signal);
-
-      writeFileSync(
-        path.join(fakeHome, ".codex", "auth.json"),
-        JSON.stringify({ api_key: ["sk", "-mock-pg-sig-1234567890"].join("") }),
-        { mode: 0o600 },
-      );
-
-      const fakeCodex = path.join(fakeBinDir, "fake-codex");
-      const fakeDaemon = path.join(fakeBinDir, "fake-daemon");
-      const fakeTeamhub = path.join(fakeBinDir, "fake-teamhub");
-      const fakeAccount = path.join(fakeBinDir, "fake-account");
-      // Slow fake migrate holds RealPostgresCluster.start() open AFTER
-      // pg.password + initdb + pg_ctl start (postgres running!), BEFORE ready!
-      const slowMigrate = path.join(fakeBinDir, "slow-migrate");
-      const migrateStartedFlag = path.join(harnessRoot, "migrate-started.flag");
-      writeFileSync(fakeCodex, "#!/bin/sh\necho codex-cli 0.179.0\n");
-      writeFileSync(fakeDaemon, "#!/bin/sh\nexit 0\n");
-      writeFileSync(fakeTeamhub, "#!/bin/sh\nexit 0\n");
-      writeFileSync(fakeAccount, "#!/bin/sh\nexit 0\n");
-      writeFileSync(
-        slowMigrate,
-        `#!/bin/sh\ntouch ${JSON.stringify(migrateStartedFlag)}\nsleep 60\n`,
-      );
-      writeFileSync(path.join(fakeCliDir, "teamhub.js"), "// stub\n");
-      for (const bin of [
-        fakeCodex,
-        fakeDaemon,
-        fakeTeamhub,
-        fakeAccount,
-        slowMigrate,
-      ]) {
-        chmodSync(bin, 0o755);
-      }
-
-      const child = spawn(
-        process.execPath,
-        [
-          scriptPath,
-          "--runtimes",
-          "codex",
-          "--codex-bin",
-          fakeCodex,
-          "--daemon-bin",
-          fakeDaemon,
-          "--cli-dir",
-          fakeCliDir,
-          "--teamhub-bin",
-          fakeTeamhub,
-          "--migrate-bin",
-          slowMigrate,
-          "--account-bin",
-          fakeAccount,
-        ],
-        {
-          cwd: repoRoot,
-          env: {
-            ...env,
-            LINGER_P0_PG_BIN: pgBin,
-            LINGER_P0_POSTGRES_ADMIN_URL: "",
-          },
-          stdio: ["ignore", "pipe", "pipe"],
-        },
-      );
-      let childStdout = "";
-      let childStderr = "";
-      child.stdout?.on("data", (chunk: Buffer) => {
-        childStdout += chunk.toString("utf8");
-      });
-      child.stderr?.on("data", (chunk: Buffer) => {
-        childStderr += chunk.toString("utf8");
-      });
-
-      const findFileRecursively = (
-        root: string,
-        filename: string,
-      ): string | null => {
-        if (!existsSync(root)) return null;
-        const entries = readdirSync(root, { withFileTypes: true });
-        for (const entry of entries) {
-          if (entry.isSymbolicLink()) continue;
-          const full = path.join(root, entry.name);
-          if (entry.isDirectory()) {
-            const hit = findFileRecursively(full, filename);
-            if (hit) return hit;
-          } else if (entry.isFile() && entry.name === filename) {
-            return full;
-          }
-        }
-        return null;
-      };
-
-      const isPidAlive = (pid: number): boolean => {
-        try {
-          process.kill(pid, 0);
-          return true;
-        } catch {
-          return false;
-        }
-      };
-
-      const exitPromise = new Promise<{
-        code: number | null;
-        sig: NodeJS.Signals | null;
-      }>((resolve) => {
-        child.once("exit", (code, sig) => resolve({ code, sig }));
-      });
-
-      let postmasterPid = 0;
-      try {
-        // Wait until PostgreSQL is live (postmaster.pid + pg.password exist)
-        // AND RealPostgresCluster.start() is still inside its startup/migrate
-        // window (NOT ready yet!).
-        await waitUntil(
-          () => {
-            if (child.exitCode !== null) {
-              throw new Error(
-                `Child exited early (${String(child.exitCode)}): stdout=${childStdout} stderr=${childStderr}`,
-              );
-            }
-            return (
-              existsSync(migrateStartedFlag) &&
-              Boolean(findFileRecursively(isolatedTmp, "postmaster.pid")) &&
-              Boolean(findFileRecursively(isolatedTmp, "pg.password"))
-            );
-          },
-          40_000,
-          `PG startup window (postmaster.pid + pg.password) in ${isolatedTmp}`,
-        );
-
-        const pidFile = findFileRecursively(isolatedTmp, "postmaster.pid")!;
-        const parsedPid = Number.parseInt(
-          readFileSync(pidFile, "utf8").split(/\r?\n/)[0]?.trim() ?? "",
-          10,
-        );
-        expect(parsedPid).toBeGreaterThan(1);
-        expect(isPidAlive(parsedPid)).toBe(true);
-        postmasterPid = parsedPid;
-
-        // Interrupt during PG startup window BEFORE cluster becomes ready!
-        child.kill(signal);
-        const result = await exitPromise;
-        expect(result.code).toBe(signal === "SIGINT" ? 130 : 143);
-
-        // Strictly assert: 0 orphan postgres process AND 0 pg.password / temp dir residue!
-        expect(isPidAlive(postmasterPid)).toBe(false);
-        expect(findFileRecursively(isolatedTmp, "pg.password")).toBeNull();
-        expect(findFileRecursively(isolatedTmp, "postmaster.pid")).toBeNull();
-        expect(
-          readdirSync(isolatedTmp).filter((e) => e !== "prebuilt-fixtures"),
-        ).toEqual([]);
-      } finally {
-        if (child.exitCode === null && child.signalCode === null) {
-          child.kill("SIGKILL");
-        }
-        if (postmasterPid > 1 && isPidAlive(postmasterPid)) {
-          try {
-            process.kill(postmasterPid, "SIGKILL");
-          } catch {
-            // Already dead.
-          }
-        }
-      }
-    }, 60_000);
   }
+
+  it("leaves zero orphan postgres process and zero pg.password residue when interrupted with SIGTERM during PG startup window (P1-4)", async () => {
+    const signal = "SIGTERM" as const;
+    // Detect local PostgreSQL binaries; skip cleanly only if host has no initdb/pg_ctl.
+    const pgCandidates = [
+      process.env.LINGER_P0_PG_BIN?.trim(),
+      process.env.E2E_REAL_PG_BIN?.trim(),
+      "/opt/homebrew/opt/postgresql@17/bin",
+      "/opt/homebrew/opt/postgresql@16/bin",
+      "/opt/homebrew/bin",
+      "/usr/local/opt/postgresql@17/bin",
+      "/usr/local/bin",
+      "/usr/lib/postgresql/17/bin",
+      "/usr/lib/postgresql/16/bin",
+    ].filter((item): item is string => Boolean(item));
+    const pgBin = pgCandidates.find(
+      (dir) =>
+        existsSync(path.join(dir, "initdb")) &&
+        existsSync(path.join(dir, "pg_ctl")) &&
+        existsSync(path.join(dir, "postgres")),
+    );
+    if (!pgBin) {
+      return;
+    }
+
+    const { harnessRoot, fakeHome, isolatedTmp, fakeBinDir, fakeCliDir, env } =
+      makeSignalFixture("pg", signal);
+
+    writeFileSync(
+      path.join(fakeHome, ".codex", "auth.json"),
+      JSON.stringify({ api_key: ["sk", "-mock-pg-sig-1234567890"].join("") }),
+      { mode: 0o600 },
+    );
+
+    const fakeCodex = path.join(fakeBinDir, "fake-codex");
+    const fakeDaemon = path.join(fakeBinDir, "fake-daemon");
+    const fakeTeamhub = path.join(fakeBinDir, "fake-teamhub");
+    const fakeAccount = path.join(fakeBinDir, "fake-account");
+    // Slow fake migrate holds RealPostgresCluster.start() open AFTER
+    // pg.password + initdb + pg_ctl start (postgres running!), BEFORE ready!
+    const slowMigrate = path.join(fakeBinDir, "slow-migrate");
+    const migrateStartedFlag = path.join(harnessRoot, "migrate-started.flag");
+    writeFileSync(fakeCodex, "#!/bin/sh\necho codex-cli 0.179.0\n");
+    writeFileSync(fakeDaemon, "#!/bin/sh\nexit 0\n");
+    writeFileSync(fakeTeamhub, "#!/bin/sh\nexit 0\n");
+    writeFileSync(fakeAccount, "#!/bin/sh\nexit 0\n");
+    writeFileSync(
+      slowMigrate,
+      `#!/bin/sh\ntouch ${JSON.stringify(migrateStartedFlag)}\nsleep 60\n`,
+    );
+    writeFileSync(path.join(fakeCliDir, "teamhub.js"), "// stub\n");
+    for (const bin of [
+      fakeCodex,
+      fakeDaemon,
+      fakeTeamhub,
+      fakeAccount,
+      slowMigrate,
+    ]) {
+      chmodSync(bin, 0o755);
+    }
+
+    const child = spawn(
+      process.execPath,
+      [
+        scriptPath,
+        "--runtimes",
+        "codex",
+        "--codex-bin",
+        fakeCodex,
+        "--daemon-bin",
+        fakeDaemon,
+        "--cli-dir",
+        fakeCliDir,
+        "--teamhub-bin",
+        fakeTeamhub,
+        "--migrate-bin",
+        slowMigrate,
+        "--account-bin",
+        fakeAccount,
+      ],
+      {
+        cwd: repoRoot,
+        env: {
+          ...env,
+          LINGER_P0_PG_BIN: pgBin,
+          LINGER_P0_POSTGRES_ADMIN_URL: "",
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    );
+    let childStdout = "";
+    let childStderr = "";
+    child.stdout?.on("data", (chunk: Buffer) => {
+      childStdout += chunk.toString("utf8");
+    });
+    child.stderr?.on("data", (chunk: Buffer) => {
+      childStderr += chunk.toString("utf8");
+    });
+
+    const findFileRecursively = (
+      root: string,
+      filename: string,
+    ): string | null => {
+      if (!existsSync(root)) return null;
+      const entries = readdirSync(root, { withFileTypes: true });
+      for (const entry of entries) {
+        if (entry.isSymbolicLink()) continue;
+        const full = path.join(root, entry.name);
+        if (entry.isDirectory()) {
+          const hit = findFileRecursively(full, filename);
+          if (hit) return hit;
+        } else if (entry.isFile() && entry.name === filename) {
+          return full;
+        }
+      }
+      return null;
+    };
+
+    const isPidAlive = (pid: number): boolean => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
+    const exitPromise = new Promise<{
+      code: number | null;
+      sig: NodeJS.Signals | null;
+    }>((resolve) => {
+      child.once("exit", (code, sig) => resolve({ code, sig }));
+    });
+
+    let postmasterPid = 0;
+    try {
+      // Wait until PostgreSQL is live (postmaster.pid + pg.password exist)
+      // AND RealPostgresCluster.start() is still inside its startup/migrate
+      // window (NOT ready yet!).
+      await waitUntil(
+        () => {
+          if (child.exitCode !== null) {
+            throw new Error(
+              `Child exited early (${String(child.exitCode)}): stdout=${childStdout} stderr=${childStderr}`,
+            );
+          }
+          return (
+            existsSync(migrateStartedFlag) &&
+            Boolean(findFileRecursively(isolatedTmp, "postmaster.pid")) &&
+            Boolean(findFileRecursively(isolatedTmp, "pg.password"))
+          );
+        },
+        40_000,
+        `PG startup window (postmaster.pid + pg.password) in ${isolatedTmp}`,
+      );
+
+      const pidFile = findFileRecursively(isolatedTmp, "postmaster.pid")!;
+      const parsedPid = Number.parseInt(
+        readFileSync(pidFile, "utf8").split(/\r?\n/)[0]?.trim() ?? "",
+        10,
+      );
+      expect(parsedPid).toBeGreaterThan(1);
+      expect(isPidAlive(parsedPid)).toBe(true);
+      postmasterPid = parsedPid;
+
+      // Interrupt during PG startup window BEFORE cluster becomes ready!
+      child.kill(signal);
+      const result = await exitPromise;
+      expect(result.code).toBe(signal === "SIGINT" ? 130 : 143);
+
+      // Strictly assert: 0 orphan postgres process AND 0 pg.password / temp dir residue!
+      expect(isPidAlive(postmasterPid)).toBe(false);
+      expect(findFileRecursively(isolatedTmp, "pg.password")).toBeNull();
+      expect(findFileRecursively(isolatedTmp, "postmaster.pid")).toBeNull();
+      expect(
+        readdirSync(isolatedTmp).filter((e) => e !== "prebuilt-fixtures"),
+      ).toEqual([]);
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill("SIGKILL");
+      }
+      if (postmasterPid > 1 && isPidAlive(postmasterPid)) {
+        try {
+          process.kill(postmasterPid, "SIGKILL");
+        } catch {
+          // Already dead.
+        }
+      }
+    }
+  }, 60_000);
 });

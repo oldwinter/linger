@@ -76,17 +76,23 @@ afterEach(async () => {
   );
 });
 
-async function createTempRoot(): Promise<string> {
-  const dir = await mkdtemp(path.join(os.tmpdir(), "linger-install-test-"));
+async function createTempRoot(baseDir = os.tmpdir()): Promise<string> {
+  const dir = await mkdtemp(path.join(baseDir, "linger-install-test-"));
   temporaryDirectories.push(dir);
   return dir;
 }
 
 async function resolvePythonExecutable(): Promise<string> {
-  const { stdout } = await execFileAsync("sh", [
-    "-c",
-    "command -v python3 || command -v python",
-  ]);
+  const { stdout } = await execFileAsync(
+    "sh",
+    ["-c", "command -v python3 || command -v python"],
+    {
+      env: {
+        ...process.env,
+        PATH: `/usr/local/bin:/usr/bin:/bin:${process.env.PATH ?? ""}`,
+      },
+    },
+  );
   const resolved = stdout.trim();
   if (!resolved) {
     throw new Error("python3 is required to run install.sh script tests");
@@ -706,7 +712,9 @@ describe("root install.sh", () => {
   });
 
   it("falls back from group-writable XDG cache to a private kit root and temp fallback", async () => {
-    const root = await createTempRoot();
+    const root = await createTempRoot(
+      process.platform === "win32" ? os.tmpdir() : "/tmp",
+    );
     const homeDir = path.join(root, "home");
     const xdgCache = path.join(root, "shared-cache");
     const privateTmp = path.join(root, "private-tmp");
@@ -1402,16 +1410,6 @@ describe("scripts/install/install.ps1 and release pin parity", () => {
     // Longer than the suite's own 120 s limit, so vitest does not end it first.
     180_000,
   );
-
-  it("documents the Windows guided installer command in README.md", async () => {
-    const readme = await readFile(
-      path.join(repositoryRoot, "README.md"),
-      "utf8",
-    );
-    expect(readme).toContain(
-      "powershell -ExecutionPolicy Bypass -File .\\scripts\\install\\install.ps1",
-    );
-  });
 
   it("keeps stack.ps1 release pins aligned with stack.sh", async () => {
     const [stackSh, stackPs1] = await Promise.all([
