@@ -405,11 +405,13 @@ describe("Air-Gapped Mode Web UI", () => {
           <AirgapProvider
             initialState={{
               available: true,
-              enabled: false,
+              enabled: true,
               blockedCount: 0,
               enforcement: {
-                teamhub: "inactive",
-                nodeServices: "inactive",
+                desktop: "active",
+                daemon: "active",
+                teamhub: "active",
+                nodeServices: "active",
               },
             }}
           >
@@ -430,11 +432,13 @@ describe("Air-Gapped Mode Web UI", () => {
 
     renderWithAirgap(<AirgapCapsule tenantId="tenant_1" />, {
       available: true,
-      enabled: false,
+      enabled: true,
       blockedCount: 0,
       enforcement: {
-        teamhub: "inactive",
-        nodeServices: "inactive",
+        desktop: "active",
+        daemon: "active",
+        teamhub: "active",
+        nodeServices: "active",
       },
     });
     fireEvent.click(screen.getByTestId("airgap-capsule-trigger"));

@@ -541,6 +541,9 @@ func businessCapabilityForPolicy(i Authorization, action string, policy ActionPo
 		return false
 	}
 	if policy.Tier != ActionTierLegacy {
+		if action == "whoami_capabilities" {
+			return true
+		}
 		if userArtifactOwnerAction(action) {
 			ownerActorID := strings.TrimSpace(i.UserArtifactOwnerActorID)
 			sponsorActorID := strings.TrimSpace(i.SponsorActorID)

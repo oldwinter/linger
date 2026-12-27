@@ -779,6 +779,8 @@ export const commandExamples: Record<string, string[]> = {
   ],
   widgets_delete: ["pwid_example_1", "--rationale", "Sprint finished"],
   get_personal_goals: ["--status", "active"],
+  whoami_capabilities: ["--capabilities"],
+  doctor_diagnostics: ["--offline"],
   ...briefingCommandExamples,
 };
 
@@ -933,6 +935,38 @@ export async function optionalAgentDomainMockResponse(
   endpoint: string,
   request: Request,
 ): Promise<Response | undefined> {
+  if (endpoint === "/api/agent/v1/whoami/capabilities") {
+    return Response.json({
+      actor: {
+        kind: "anotherme",
+        agent_id: "agent_example_1",
+        tenant_id: "tenant_example_1",
+        room_id: "room_one",
+        task_context: false,
+        sponsor_bound: true,
+      },
+      policy: {
+        mode: "default",
+        read_only_sweep: false,
+        external_taint: false,
+        allowed_tiers: ["tier_a", "tier_b", "tier_c", "legacy"],
+        allowed_action_count: 180,
+        restricted_reasons: [],
+      },
+      sandbox_passport: {
+        backend: "seatbelt",
+        enforced: true,
+        read_only_sweep: false,
+        network_mode: "loopback_only",
+        writable_scope_labels: ["workspace"],
+        denied_categories: ["ssh_keys"],
+        git_gateway_repos: ["oldwinter/linger"],
+      },
+      output_controls: {
+        supported_flags: ["fields", "compact", "max_tokens"],
+      },
+    });
+  }
   if (endpoint === "/api/agent/v1/personal-pulse/goals/query") {
     return Response.json({
       goals: [
