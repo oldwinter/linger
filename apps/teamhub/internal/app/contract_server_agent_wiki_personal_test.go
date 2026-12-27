@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -40,17 +41,20 @@ func invokeAgentGET(handler gin.HandlerFunc, target string) *httptest.ResponseRe
 }
 
 type fakeAgentWikiPersonalService struct {
-	wiki          document.PersonalWiki
-	wikiErr       error
-	lastAccountID string
-	previewPages  map[string]string
-	previewErr    error
-	refreshFn     func(ctx context.Context, input document.RequestMemoryWikiRefreshInput) (document.MemoryWikiRefreshResult, error)
-	annotations   map[string]document.WikiPageAnnotation
-	refreshCalls  int
-	createCalls   int
-	updateCalls   int
-	deleteCalls   int
+	mu                         sync.Mutex
+	wiki                       document.PersonalWiki
+	wikiErr                    error
+	lastAccountID              string
+	previewPages               map[string]string
+	previewErr                 error
+	refreshFn                  func(ctx context.Context, input document.RequestMemoryWikiRefreshInput) (document.MemoryWikiRefreshResult, error)
+	annotations                map[string]document.WikiPageAnnotation
+	beforeUpdateVersionCheckFn func(item *document.WikiPageAnnotation)
+	getAnnotationCalls         int
+	refreshCalls               int
+	createCalls                int
+	updateCalls                int
+	deleteCalls                int
 }
 
 func (f *fakeAgentWikiPersonalService) GetPersonalWiki(_ context.Context, accountID, _ string) (document.PersonalWiki, error) {
@@ -90,6 +94,8 @@ func (f *fakeAgentWikiPersonalService) ListWikiPageAnnotations(_ context.Context
 	if rawPageKey != "" && strings.Contains(rawPageKey, "..") {
 		return nil, document.ErrInvalidInput
 	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	out := make([]document.WikiPageAnnotation, 0, len(f.annotations))
 	for _, item := range f.annotations {
 		if item.TenantID != tenantID {
@@ -104,6 +110,9 @@ func (f *fakeAgentWikiPersonalService) ListWikiPageAnnotations(_ context.Context
 }
 
 func (f *fakeAgentWikiPersonalService) GetWikiPageAnnotation(_ context.Context, _, tenantID, annotationID string) (document.WikiPageAnnotation, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.getAnnotationCalls++
 	item, ok := f.annotations[annotationID]
 	if !ok || item.TenantID != tenantID {
 		return document.WikiPageAnnotation{}, document.ErrNotFound
@@ -112,6 +121,8 @@ func (f *fakeAgentWikiPersonalService) GetWikiPageAnnotation(_ context.Context, 
 }
 
 func (f *fakeAgentWikiPersonalService) CreateWikiPageAnnotation(_ context.Context, _, tenantID string, input document.CreateWikiPageAnnotationInput) (document.WikiPageAnnotation, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.createCalls++
 	now := time.Date(2026, 12, 14, 14, 0, 0, 0, time.UTC)
 	item := document.WikiPageAnnotation{
@@ -134,19 +145,32 @@ func (f *fakeAgentWikiPersonalService) CreateWikiPageAnnotation(_ context.Contex
 }
 
 func (f *fakeAgentWikiPersonalService) UpdateWikiPageAnnotation(_ context.Context, _, tenantID, annotationID string, input document.UpdateWikiPageAnnotationInput) (document.WikiPageAnnotation, error) {
-	f.updateCalls++
+	normalized, err := document.NormalizeUpdateWikiPageAnnotationInput(input)
+	if err != nil {
+		return document.WikiPageAnnotation{}, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	item, ok := f.annotations[annotationID]
 	if !ok || item.TenantID != tenantID {
 		return document.WikiPageAnnotation{}, document.ErrNotFound
 	}
-	if input.Kind != nil {
-		item.Kind = *input.Kind
+	if f.beforeUpdateVersionCheckFn != nil {
+		f.beforeUpdateVersionCheckFn(&item)
+		f.annotations[annotationID] = item
 	}
-	if input.TargetSection != nil {
-		item.TargetSection = *input.TargetSection
+	if normalized.ExpectedStateVersion != "" && document.WikiAnnotationStateVersion(item) != normalized.ExpectedStateVersion {
+		return document.WikiPageAnnotation{}, document.ErrVersionConflict
 	}
-	if input.Content != nil {
-		item.Content = *input.Content
+	f.updateCalls++
+	if normalized.Kind != nil {
+		item.Kind = *normalized.Kind
+	}
+	if normalized.TargetSection != nil {
+		item.TargetSection = *normalized.TargetSection
+	}
+	if normalized.Content != nil {
+		item.Content = *normalized.Content
 	}
 	item.UpdatedAt = item.UpdatedAt.Add(time.Minute)
 	f.annotations[annotationID] = item
@@ -154,6 +178,8 @@ func (f *fakeAgentWikiPersonalService) UpdateWikiPageAnnotation(_ context.Contex
 }
 
 func (f *fakeAgentWikiPersonalService) DeleteWikiPageAnnotation(_ context.Context, _, tenantID, annotationID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.deleteCalls++
 	item, ok := f.annotations[annotationID]
 	if !ok || item.TenantID != tenantID {

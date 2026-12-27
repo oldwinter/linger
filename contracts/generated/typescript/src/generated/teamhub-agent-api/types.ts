@@ -10048,18 +10048,89 @@ export interface components {
       room_id?: string;
       name?: string;
       description?: string;
+      /** @description When true, authorizes and returns a canonical dry-run plan without mutating the Room. */
+      dry_run?: boolean;
+      /** @description Optimistic-concurrency state version token from a prior dry-run plan; fails closed with HTTP 409 version_conflict on drift. */
+      expected_state_version?: string;
       operation_id?: string;
     };
+    /**
+     * @description Security tier of the planned write operation (Tier B bounded write or Tier C Sponsor-confirmed write).
+     * @enum {string}
+     */
+    AgentDryRunTier: "B" | "C";
+    /**
+     * @description Sanitized machine-readable risk flag attached to a dry-run execution plan.
+     * @enum {string}
+     */
+    AgentDryRunRiskFlag:
+      | "destructive"
+      | "irreversible"
+      | "confirmation_required"
+      | "multi_item"
+      | "archive_state_change"
+      | "security_downgrade"
+      | "external_side_effect"
+      | "metadata_change";
+    /** @description One sanitized field-level state transition in a dry-run plan. */
+    AgentDryRunDiffChange: {
+      field: string;
+      before?: string;
+      after?: string;
+    };
+    /** @description Sanitized snake_case summary of the target resource and state transition computed without mutating backend state. */
+    AgentDryRunFrozenDiff: {
+      resource_type: string;
+      target_id: string;
+      target_name?: string;
+      state_before?: string;
+      state_after?: string;
+      summary: string;
+      changes: components["schemas"]["AgentDryRunDiffChange"][];
+    };
+    /** @description Canonical Plan -> Verify -> Apply dry-run plan returned when dry_run is true on a supported Tier B or Tier C Agent API write endpoint. */
+    AgentDryRunPlan: {
+      /** @constant */
+      dry_run: true;
+      /** @description Authoritative server_action key from TeamHub actionPolicyTable. */
+      action: string;
+      tier: components["schemas"]["AgentDryRunTier"];
+      /** @description True when real execution requires a Sponsor cli_action_confirmation card. */
+      requires_confirmation: boolean;
+      /** @description Number of target records that would be mutated by real execution. */
+      affected_count: number;
+      /** @description Deterministic state version token enforced on apply via expected_state_version. */
+      expected_state_version: string;
+      risk_flags: components["schemas"]["AgentDryRunRiskFlag"][];
+      frozen_diff: components["schemas"]["AgentDryRunFrozenDiff"];
+    };
+    AgentRoomUpdateResponse:
+      | components["schemas"]["AgentRoomDetail"]
+      | components["schemas"]["AgentDryRunPlan"];
     AgentRoomArchiveRequest: {
       room_id?: string;
       archived: boolean;
+      /** @description When true, authorizes and returns a canonical dry-run plan without changing archive state. */
+      dry_run?: boolean;
+      /** @description Optimistic-concurrency state version token from a prior dry-run plan; fails closed with HTTP 409 version_conflict on drift. */
+      expected_state_version?: string;
       operation_id?: string;
     };
+    AgentRoomArchiveResponse:
+      | components["schemas"]["AgentRoomDetail"]
+      | components["schemas"]["AgentDryRunPlan"];
     AgentRoomDeleteRequest: {
       room_id: string;
       rationale?: string;
+      /** @description When true, runs full preflight authorization and returns a canonical dry-run plan without creating a confirmation card or deleting the Room. */
+      dry_run?: boolean;
+      /** @description Optimistic-concurrency state version token from a prior dry-run plan; fails closed with HTTP 409 version_conflict before creating a confirmation card. */
+      expected_state_version?: string;
       operation_id?: string;
     };
+    AgentRoomDeleteResponse:
+      | components["schemas"]["AgentCliPendingConfirmationResponse"]
+      | components["schemas"]["AgentDryRunPlan"];
     AgentMessagePinsListRequest: {
       room_id?: string;
     };
@@ -10307,13 +10378,27 @@ export interface components {
       kind?: components["schemas"]["AgentWikiAnnotationKind"];
       target_section?: string;
       content?: string;
+      /** @description When true, authorizes and returns a canonical dry-run plan without updating the annotation. */
+      dry_run?: boolean;
+      /** @description Optimistic-concurrency state version token from a prior dry-run plan; fails closed with HTTP 409 version_conflict on drift. */
+      expected_state_version?: string;
       operation_id?: string;
     };
+    AgentWikiAnnotationUpdateResponse:
+      | components["schemas"]["AgentWikiAnnotation"]
+      | components["schemas"]["AgentDryRunPlan"];
     AgentWikiAnnotationDeleteRequest: {
       annotation_id: string;
       rationale?: string;
+      /** @description When true, runs full preflight authorization and returns a canonical dry-run plan without creating a confirmation card or deleting the annotation. */
+      dry_run?: boolean;
+      /** @description Optimistic-concurrency state version token from a prior dry-run plan; fails closed with HTTP 409 version_conflict before creating a confirmation card. */
+      expected_state_version?: string;
       operation_id?: string;
     };
+    AgentWikiAnnotationDeleteResponse:
+      | components["schemas"]["AgentCliPendingConfirmationResponse"]
+      | components["schemas"]["AgentDryRunPlan"];
     /** @enum {string} */
     AgentWikiMemoryEntryKind: "daily" | "weekly" | "meeting";
     AgentWikiMemoryMeetingFiles: {
@@ -10652,8 +10737,15 @@ export interface components {
     AgentWidgetDeleteRequest: {
       widget_id: string;
       rationale?: string;
+      /** @description When true, runs full preflight authorization and returns a canonical dry-run plan without creating a confirmation card or deleting the widget. */
+      dry_run?: boolean;
+      /** @description Optimistic-concurrency state version token from a prior dry-run plan; fails closed with HTTP 409 version_conflict before creating a confirmation card. */
+      expected_state_version?: string;
       operation_id?: string;
     };
+    AgentWidgetDeleteResponse:
+      | components["schemas"]["AgentCliPendingConfirmationResponse"]
+      | components["schemas"]["AgentDryRunPlan"];
     AgentBriefingAsrModelSummary: {
       id: string;
       name: string;
@@ -17888,13 +17980,13 @@ export interface operations {
       };
     };
     responses: {
-      /** @description Updated Room detail projection. */
+      /** @description Updated Room detail projection or canonical dry-run plan when dry_run is true. */
       200: {
         headers: {
           [name: string]: unknown;
         };
         content: {
-          "application/json": components["schemas"]["AgentRoomDetail"];
+          "application/json": components["schemas"]["AgentRoomUpdateResponse"];
         };
       };
       400: components["responses"]["BadRequest"];
@@ -17919,13 +18011,13 @@ export interface operations {
       };
     };
     responses: {
-      /** @description Room detail with updated archive status. */
+      /** @description Room detail with updated archive status or canonical dry-run plan when dry_run is true. */
       200: {
         headers: {
           [name: string]: unknown;
         };
         content: {
-          "application/json": components["schemas"]["AgentRoomDetail"];
+          "application/json": components["schemas"]["AgentRoomArchiveResponse"];
         };
       };
       400: components["responses"]["BadRequest"];
@@ -17950,13 +18042,13 @@ export interface operations {
       };
     };
     responses: {
-      /** @description Sponsor confirmation card created or reused; CLI exits with code 6. */
+      /** @description Sponsor confirmation card created or reused (CLI exits with code 6), or canonical dry-run plan when dry_run is true. */
       200: {
         headers: {
           [name: string]: unknown;
         };
         content: {
-          "application/json": components["schemas"]["AgentCliPendingConfirmationResponse"];
+          "application/json": components["schemas"]["AgentRoomDeleteResponse"];
         };
       };
       400: components["responses"]["BadRequest"];
@@ -18280,19 +18372,20 @@ export interface operations {
       };
     };
     responses: {
-      /** @description Updated Personal Wiki annotation. */
+      /** @description Updated Personal Wiki annotation or canonical dry-run plan when dry_run is true. */
       200: {
         headers: {
           [name: string]: unknown;
         };
         content: {
-          "application/json": components["schemas"]["AgentWikiAnnotation"];
+          "application/json": components["schemas"]["AgentWikiAnnotationUpdateResponse"];
         };
       };
       400: components["responses"]["BadRequest"];
       401: components["responses"]["Unauthenticated"];
       403: components["responses"]["Forbidden"];
       404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
       503: components["responses"]["ServiceUnavailable"];
       default: components["responses"]["InternalError"];
     };
@@ -18310,13 +18403,13 @@ export interface operations {
       };
     };
     responses: {
-      /** @description Sponsor confirmation card created or reused; CLI exits with code 6. */
+      /** @description Sponsor confirmation card created or reused (CLI exits with code 6), or canonical dry-run plan when dry_run is true. */
       200: {
         headers: {
           [name: string]: unknown;
         };
         content: {
-          "application/json": components["schemas"]["AgentCliPendingConfirmationResponse"];
+          "application/json": components["schemas"]["AgentWikiAnnotationDeleteResponse"];
         };
       };
       400: components["responses"]["BadRequest"];
@@ -18699,13 +18792,13 @@ export interface operations {
       };
     };
     responses: {
-      /** @description Sponsor confirmation card created or reused; CLI exits with code 6. */
+      /** @description Sponsor confirmation card created or reused (CLI exits with code 6), or canonical dry-run plan when dry_run is true. */
       200: {
         headers: {
           [name: string]: unknown;
         };
         content: {
-          "application/json": components["schemas"]["AgentCliPendingConfirmationResponse"];
+          "application/json": components["schemas"]["AgentWidgetDeleteResponse"];
         };
       };
       400: components["responses"]["BadRequest"];

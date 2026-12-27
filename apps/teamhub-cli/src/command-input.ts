@@ -223,7 +223,7 @@ export function parseArguments(
       }
     }
     if (
-      name === "--fields" &&
+      (name === "--fields" || name === "--expected-version") &&
       !definition.boolean &&
       separator < 0 &&
       (args[index + 1] === undefined || args[index + 1]!.startsWith("-"))
@@ -232,7 +232,9 @@ export function parseArguments(
         inputIssue(
           name,
           "missing",
-          "required; give a comma-separated list of field paths after --fields.",
+          name === "--fields"
+            ? "required; give a comma-separated list of field paths after --fields."
+            : "required; give a state version token from --dry-run after --expected-version (values starting with '-' are rejected).",
         ),
       ]);
     }
