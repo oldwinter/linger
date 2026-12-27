@@ -88,6 +88,9 @@ func ValidateActionPolicy(action string, policy ActionPolicy) error {
 }
 
 func policyReadOnlySweepAllowed(ctx context.Context, action string, policy ActionPolicy) bool {
+	if ReadOnlySweepRouteDeniedFromContext(ctx) {
+		return false
+	}
 	if policy.Tier == ActionTierB || policy.Tier == ActionTierC {
 		return false
 	}

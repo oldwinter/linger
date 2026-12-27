@@ -1,9 +1,11 @@
 import { render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import type { TeamHubLocalComputerPage } from "@/features/teamhub/teamhub-types";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 import zhCN from "@/i18n/locales/zh-CN.json";
 
+import { AdvancedDialog } from "./local-model-details";
 import { ModelRow } from "./local-model-row";
 import type { LocalModel, LocalModelsView } from "./local-models-queries";
 import { modelStatus } from "./local-models-rules";
@@ -364,5 +366,102 @@ describe("ModelRow unavailable VRAM and reclaimable RAM copy", () => {
         .replace("{need}", "64 GB")
         .replace("{have}", "18 GB"),
     );
+  });
+
+  it("handles Go nil-slices in computer.runtimes, piRuntime.models, and AdvancedDialog pools/gpus without throwing", () => {
+    const loadedModel = makeModel({
+      pi_model: "localmodels-library/qwen3-8b",
+      state: "loaded",
+    });
+    const entry = {
+      model: loadedModel,
+      status: modelStatus(loadedModel),
+      used_by: [],
+    };
+    const computerWithNullPiModels = {
+      computer_id: "comp-1",
+      display_name: "Studio Mac",
+      runtimes: [
+        {
+          models: null,
+          status: "ready",
+          type: "pi",
+        },
+      ],
+      status: "online",
+    } as unknown as TeamHubLocalComputerPage["items"][number];
+
+    const { container, rerender } = render(
+      <ModelRow
+        computer={computerWithNullPiModels}
+        disabled={false}
+        entry={entry}
+        expanded={false}
+        onCancel={vi.fn()}
+        onDownload={vi.fn()}
+        onLoad={vi.fn()}
+        onRemove={vi.fn()}
+        onToggle={vi.fn()}
+        onUnload={vi.fn()}
+        view={makeView(loadedModel)}
+      />,
+    );
+    expect(container.querySelector("[data-issue]")).toHaveAttribute(
+      "data-issue",
+      "info",
+    );
+
+    const computerWithNullRuntimes = {
+      ...computerWithNullPiModels,
+      runtimes: null,
+    } as unknown as TeamHubLocalComputerPage["items"][number];
+    rerender(
+      <ModelRow
+        computer={computerWithNullRuntimes}
+        disabled={false}
+        entry={entry}
+        expanded={false}
+        onCancel={vi.fn()}
+        onDownload={vi.fn()}
+        onLoad={vi.fn()}
+        onRemove={vi.fn()}
+        onToggle={vi.fn()}
+        onUnload={vi.fn()}
+        view={makeView(loadedModel)}
+      />,
+    );
+    expect(container.querySelector("[data-issue]")).toHaveAttribute(
+      "data-issue",
+      "warning",
+    );
+
+    const nullSlicesView = {
+      ...makeView(loadedModel),
+      computer: {
+        computer_id: "comp-1",
+        display_name: "Studio Mac",
+        host: {
+          arch: "arm64",
+          disk_free_bytes: 100 * 1024 ** 3,
+          gpus: null,
+          os_label: "macOS",
+          platform: "darwin",
+          ram_total_bytes: 32 * 1024 ** 3,
+        },
+        status: "online",
+      },
+      pools: [
+        {
+          holders: null,
+          id: "unified",
+          kind: "unified",
+          total_bytes: 32 * 1024 ** 3,
+          used_bytes: 8 * 1024 ** 3,
+        },
+      ],
+    } as unknown as LocalModelsView;
+
+    render(<AdvancedDialog onClose={vi.fn()} view={nullSlicesView} />);
+    expect(screen.getByText(/Studio Mac/)).toBeInTheDocument();
   });
 });

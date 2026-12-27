@@ -270,6 +270,12 @@ describe("Live Studio 7-state micro-office and overnight timelapse", () => {
     expect(floor.className).toContain("live-studio-floor");
     expect(floor.className).not.toContain("live-studio-cinema-shell");
     expect(floor).toHaveAttribute("data-lighting", "night_quota_wait");
+    const statusSummary = screen.getByTestId("live-studio-status-summary");
+    expect(statusSummary).toHaveTextContent("1 working");
+    expect(statusSummary).toHaveTextContent("1 patrolling");
+    expect(statusSummary).toHaveTextContent("1 needs you");
+    expect(statusSummary).toHaveTextContent("2 error");
+    expect(statusSummary).toHaveTextContent("1 done");
     expect(
       screen.getAllByText("Quota cooldown · Night light").length,
     ).toBeGreaterThanOrEqual(1);

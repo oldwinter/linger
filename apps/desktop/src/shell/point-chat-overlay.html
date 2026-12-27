@@ -1132,7 +1132,9 @@
 
       a11yOpenBtn.addEventListener("click", (event) => {
         event.stopPropagation();
-        api()?.openPermission?.("accessibility");
+        void Promise.resolve(api()?.openPermission?.("accessibility")).catch(
+          () => undefined,
+        );
       });
 
       const resetDragState = (shouldRender = true) => {
@@ -1233,14 +1235,16 @@
           marqueeBox.hidden = true;
           if (width >= 8 && height >= 8) {
             const origin = getDisplayOrigin();
-            api()?.commitRegion?.({
-              bounds: {
-                x: Math.round(origin.x + left),
-                y: Math.round(origin.y + top),
-                width,
-                height,
-              },
-            });
+            void Promise.resolve(
+              api()?.commitRegion?.({
+                bounds: {
+                  x: Math.round(origin.x + left),
+                  y: Math.round(origin.y + top),
+                  width,
+                  height,
+                },
+              }),
+            ).catch(() => undefined);
           } else {
             renderStage();
           }

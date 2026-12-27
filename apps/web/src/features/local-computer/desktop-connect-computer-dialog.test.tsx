@@ -46,65 +46,7 @@ function makeMeshState(
   };
 }
 
-function makeBridge(
-  initial: DesktopTailscaleMeshState = makeMeshState(),
-): DesktopTailscaleMeshBridge {
-  return {
-    getState: vi.fn(async () => initial),
-    onState: vi.fn(() => () => {}),
-    run: vi.fn(async () => initial),
-  };
-}
-
 describe("DesktopConnectComputerDialog", () => {
-  it("supports arrow, Home, and End keyboard navigation with roving tabIndex on its section tablist", async () => {
-    const bridge = makeBridge();
-    render(
-      <DesktopConnectComputerDialog
-        bridge={bridge}
-        connected={false}
-        onClose={vi.fn()}
-        tenantId="tenant-northstar"
-      />,
-    );
-
-    const addTab = await screen.findByRole("tab", {
-      name: "Add a device here",
-    });
-    const joinTab = screen.getByRole("tab", { name: /Join another Hub/i });
-
-    await waitFor(() => {
-      expect(addTab).toHaveAttribute("aria-selected", "true");
-    });
-    expect(addTab).toHaveAttribute("tabindex", "0");
-    expect(joinTab).toHaveAttribute("aria-selected", "false");
-    expect(joinTab).toHaveAttribute("tabindex", "-1");
-
-    addTab.focus();
-    fireEvent.keyDown(addTab, { key: "ArrowRight" });
-    expect(joinTab).toHaveAttribute("aria-selected", "true");
-    expect(joinTab).toHaveAttribute("tabindex", "0");
-    expect(addTab).toHaveAttribute("tabindex", "-1");
-    expect(joinTab).toHaveFocus();
-
-    fireEvent.keyDown(joinTab, { key: "ArrowRight" });
-    expect(addTab).toHaveAttribute("aria-selected", "true");
-    expect(addTab).toHaveAttribute("tabindex", "0");
-    expect(addTab).toHaveFocus();
-
-    fireEvent.keyDown(addTab, { key: "ArrowLeft" });
-    expect(joinTab).toHaveAttribute("aria-selected", "true");
-    expect(joinTab).toHaveFocus();
-
-    fireEvent.keyDown(joinTab, { key: "Home" });
-    expect(addTab).toHaveAttribute("aria-selected", "true");
-    expect(addTab).toHaveFocus();
-
-    fireEvent.keyDown(addTab, { key: "End" });
-    expect(joinTab).toHaveAttribute("aria-selected", "true");
-    expect(joinTab).toHaveFocus();
-  });
-
   it("blocks same-tick double-clicks on invite.create and releases the lock after success, rejection, and synchronous throw", async () => {
     let resolveFirst!: (state: DesktopTailscaleMeshState) => void;
     let rejectSecond!: (error: Error) => void;

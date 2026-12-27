@@ -44,6 +44,7 @@ func decodeAgentEmojiErrorEnvelope(t *testing.T, body []byte) teamhubagentapi.Ag
 }
 
 func TestAgentSendEmojiErrorMapping(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name           string
 		err            error
@@ -145,6 +146,7 @@ func TestAgentSendEmojiErrorMapping(t *testing.T) {
 }
 
 func TestAgentSendEmojiRequestValidation(t *testing.T) {
+	t.Parallel()
 	engine := newAgentAPIContractTestEngine(&App{})
 
 	type expectedIssue struct {

@@ -371,6 +371,14 @@ function resolveSummaryStatus(input: {
   if (!activity.eligible_recording || !activity.ready_at) return "unavailable";
   // Held out of meeting_summary_inputs while quick notes are pending; completion wakes discovery.
   if (!activity.ready_for_trigger) return "pending";
+  // When auto_summarize_meetings is disabled and no manual request was made yet,
+  // report unavailable so listing exposes can_regenerate=true for manual trigger.
+  if (
+    activity.auto_summarize_meetings === false &&
+    !activity.manual_summary_requested_at
+  ) {
+    return "unavailable";
+  }
   if (!activity.triggers_activated_at) return "unavailable";
   const since = sessionTriggerScanSince(
     {
@@ -404,6 +412,9 @@ export async function regenerateMeetingSummary(input: {
   tenantId: string;
   ownerActorId: string;
   captureId: string;
+  templateId?: string;
+  lengthMode?: "concise" | "standard" | "detailed";
+  force?: boolean;
   enqueueRecording: (
     target: SessionTriggerTarget,
     now: Date,
@@ -444,8 +455,13 @@ export async function regenerateMeetingSummary(input: {
         ).pages.map((page) => [page.key, page.content])
       : [],
   );
-  if (source && meetingSummary(row, source, wikiPages)) {
-    return { capture_id: row.id, summary_status: "ready" };
+  if (!input.force && source && meetingSummary(row, source, wikiPages)) {
+    return {
+      capture_id: row.id,
+      summary_status: "ready",
+      ...(input.templateId ? { template_id: input.templateId } : {}),
+      ...(input.lengthMode ? { length_mode: input.lengthMode } : {}),
+    };
   }
   if (!SESSION_ID_PATTERN.test(row.room_id)) {
     throw new MeetingSummaryRegenerateUnavailableError(
@@ -526,7 +542,11 @@ export async function regenerateMeetingSummary(input: {
             ).pages.map((page) => [page.key, page.content])
           : [],
       );
-      if (latestSource && meetingSummary(row, latestSource, latestWikiPages)) {
+      if (
+        !input.force &&
+        latestSource &&
+        meetingSummary(row, latestSource, latestWikiPages)
+      ) {
         return "ready";
       }
       await fs.rm(
@@ -542,10 +562,20 @@ export async function regenerateMeetingSummary(input: {
     },
   );
   if (outcome === "ready") {
-    return { capture_id: row.id, summary_status: "ready" };
+    return {
+      capture_id: row.id,
+      summary_status: "ready",
+      ...(input.templateId ? { template_id: input.templateId } : {}),
+      ...(input.lengthMode ? { length_mode: input.lengthMode } : {}),
+    };
   }
   if (outcome === "enqueued") {
     input.wakeTriggers?.();
   }
-  return { capture_id: row.id, summary_status: "pending" };
+  return {
+    capture_id: row.id,
+    summary_status: "pending",
+    ...(input.templateId ? { template_id: input.templateId } : {}),
+    ...(input.lengthMode ? { length_mode: input.lengthMode } : {}),
+  };
 }

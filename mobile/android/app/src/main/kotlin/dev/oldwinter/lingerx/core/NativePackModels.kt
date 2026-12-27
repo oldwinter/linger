@@ -15,25 +15,46 @@ import java.security.MessageDigest
 import java.util.Locale
 import java.util.zip.ZipFile
 
-/** Canonical Android split name for the Phase 1 GGML/Vulkan native inference engine pack. */
+/** Canonical Android split name for the GGML/Vulkan native inference engine pack. */
 const val INFER_PACK_BASE_SPLIT_NAME: String = "infer_pack_base_arm64"
 
-/** Reserved Android split name for the Phase 2 Qualcomm Hexagon HTP native inference pack. */
+/** Canonical Android split name for the on-demand Qualcomm Snapdragon Hexagon HTP native pack. */
 const val INFER_PACK_HEXAGON_SPLIT_NAME: String = "infer_pack_hexagon_arm64"
 
 /** Minimum required ELF PT_LOAD page alignment in bytes (Android 15+ 16 KiB page requirement). */
 const val NATIVE_PACK_MIN_PAGE_ALIGN_BYTES: Int = 16_384
 
 /** Pinned upstream `oldwinter/linger-infer-android` engine version for `infer_pack_base_arm64`. */
-const val INFER_PACK_BASE_PINNED_ENGINE_VERSION: String = "0.1.0"
+const val INFER_PACK_BASE_PINNED_ENGINE_VERSION: String = "0.3.0"
 
 /** Pinned upstream `oldwinter/linger-infer-android` release tarball URL for `infer_pack_base_arm64`. */
 const val INFER_PACK_BASE_PINNED_UPSTREAM_ARCHIVE_URL: String =
-    "https://github.com/oldwinter/linger-infer-android/releases/download/v0.1.0/linger-infer-android-0.1.0-arm64-v8a.tar.gz"
+    "https://github.com/oldwinter/linger-infer-android/releases/download/v0.3.0/linger-infer-android-0.3.0-arm64-v8a.tar.gz"
 
 /** Pinned upstream `oldwinter/linger-infer-android` release tarball SHA-256 for `infer_pack_base_arm64`. */
 const val INFER_PACK_BASE_PINNED_UPSTREAM_ARCHIVE_SHA256: String =
-    "0c0ba94ec9b2b3bdd3ee74eadc608bcaf49583253c55c10db08e738b7a087a02"
+    "9c791807fa4018ce7237871467650d55e2bab86b27d9a7a6c4bf4bca830b0c5a"
+
+/** Pinned upstream `oldwinter/linger-infer-android` engine version for `infer_pack_hexagon_arm64`. */
+const val INFER_PACK_HEXAGON_PINNED_ENGINE_VERSION: String = "0.3.0"
+
+/** Pinned upstream `oldwinter/linger-infer-android` release tarball URL for `infer_pack_hexagon_arm64`. */
+const val INFER_PACK_HEXAGON_PINNED_UPSTREAM_ARCHIVE_URL: String =
+    "https://github.com/oldwinter/linger-infer-android/releases/download/v0.3.0/linger-infer-hexagon-0.3.0-arm64-v8a.tar.gz"
+
+/** Pinned upstream `oldwinter/linger-infer-android` release tarball SHA-256 for `infer_pack_hexagon_arm64`. */
+const val INFER_PACK_HEXAGON_PINNED_UPSTREAM_ARCHIVE_SHA256: String =
+    "1168cba5690f2b6c63c460210302328e06d3ddc939d7b50f2566978f7436cfd0"
+
+/** Required Hexagon QDSP6 skeleton entries cryptographically bound under `assets/htp/`. */
+val INFER_PACK_HEXAGON_REQUIRED_HTP_ASSETS: List<String> = listOf(
+    "assets/htp/libggml-htp-v73.so",
+    "assets/htp/libggml-htp-v75.so",
+    "assets/htp/libggml-htp-v79.so",
+    "assets/htp/libggml-htp-v81.so",
+    "assets/htp/libggml-htp-v85.so",
+    "assets/htp/manifest.json",
+)
 
 /** Maximum allowed download size for an inference native pack Split APK (128 MiB). */
 const val NATIVE_PACK_MAX_DOWNLOAD_BYTES: Long = 128L * 1024L * 1024L
@@ -72,6 +93,8 @@ data class NativePackSpec(
     val pinnedEngineVersion: String = "",
     val pinnedUpstreamArchiveUrl: String = "",
     val pinnedUpstreamArchiveSha256: String = "",
+    val requiredAssetEntries: List<String> = emptyList(),
+    val requiresQualcommSnapdragon: Boolean = false,
     val availableInCurrentPhase: Boolean = true,
 ) {
     fun manifestFilename(abi: String): String = "$manifestPrefix-${abi.trim().lowercase(Locale.ROOT)}.json"
@@ -97,7 +120,7 @@ data class NativePackSpec(
             requiredLibraryNames = listOf("linger_infer", "linger_infer_jni"),
             supportedAbis = listOf("arm64-v8a"),
             minAndroidApi = 29,
-            estimatedBytes = 66_073_082L,
+            estimatedBytes = 65_194_896L,
             maxDownloadBytes = NATIVE_PACK_MAX_DOWNLOAD_BYTES,
             engineVersion = INFER_PACK_BASE_PINNED_ENGINE_VERSION,
             pinnedEngineVersion = INFER_PACK_BASE_PINNED_ENGINE_VERSION,
@@ -110,13 +133,18 @@ data class NativePackSpec(
             id = NativePackId.INFER_PACK_HEXAGON_ARM64,
             splitName = INFER_PACK_HEXAGON_SPLIT_NAME,
             manifestPrefix = "infer-pack-hexagon-manifest",
-            requiredLibraryNames = listOf("linger_infer_htp"),
+            requiredLibraryNames = listOf("ggml-hexagon"),
             supportedAbis = listOf("arm64-v8a"),
-            minAndroidApi = 31,
-            estimatedBytes = 24L * 1024L * 1024L,
+            minAndroidApi = 29,
+            estimatedBytes = 7_759_802L,
             maxDownloadBytes = NATIVE_PACK_MAX_DOWNLOAD_BYTES,
-            engineVersion = "0.2.0",
-            availableInCurrentPhase = false,
+            engineVersion = INFER_PACK_HEXAGON_PINNED_ENGINE_VERSION,
+            pinnedEngineVersion = INFER_PACK_HEXAGON_PINNED_ENGINE_VERSION,
+            pinnedUpstreamArchiveUrl = INFER_PACK_HEXAGON_PINNED_UPSTREAM_ARCHIVE_URL,
+            pinnedUpstreamArchiveSha256 = INFER_PACK_HEXAGON_PINNED_UPSTREAM_ARCHIVE_SHA256,
+            requiredAssetEntries = INFER_PACK_HEXAGON_REQUIRED_HTP_ASSETS,
+            requiresQualcommSnapdragon = true,
+            availableInCurrentPhase = true,
         )
 
         val ALL: List<NativePackSpec> = listOf(
@@ -190,6 +218,7 @@ enum class NativePackErrorCode {
     INVALID_APK,
     UNSUPPORTED_ABI,
     UNSUPPORTED_ANDROID_API,
+    UNSUPPORTED_SOC,
     INSTALL_DECLINED,
     INSTALL_FAILED,
     REMOVE_FAILED,
@@ -307,6 +336,31 @@ object NativePackCatalog {
             if (clean in spec.supportedAbis) return clean
         }
         return null
+    }
+
+    /**
+     * Pure JVM-testable device eligibility gate enforced at the [NativePackManager] boundary:
+     * validates both minimum Android API level and SoC vendor requirements (e.g. Qualcomm
+     * Snapdragon-only `infer_pack_hexagon_arm64`) so non-Qualcomm devices never download,
+     * install, or resolve a Hexagon split APK.
+     */
+    fun requireDeviceEligibility(
+        spec: NativePackSpec,
+        deviceSdkInt: Int,
+        isQualcommDevice: Boolean,
+    ) {
+        if (deviceSdkInt < spec.minAndroidApi) {
+            throw NativePackException(
+                NativePackErrorCode.UNSUPPORTED_ANDROID_API,
+                "${spec.splitName} requires Android API ${spec.minAndroidApi}+ (current API $deviceSdkInt).",
+            )
+        }
+        if (spec.requiresQualcommSnapdragon && !isQualcommDevice) {
+            throw NativePackException(
+                NativePackErrorCode.UNSUPPORTED_SOC,
+                "${spec.splitName} is only supported on Qualcomm Snapdragon devices.",
+            )
+        }
     }
 
     fun resolveEndpointCandidates(
@@ -574,13 +628,33 @@ object NativePackCatalog {
                         )
                     }
                 }
-                if (spec.id == NativePackId.INFER_PACK_BASE_ARM64 &&
+                if ((spec.id == NativePackId.INFER_PACK_BASE_ARM64 || spec.id == NativePackId.INFER_PACK_HEXAGON_ARM64) &&
                     entriesByName.containsKey("${prefix}libomp.so")
                 ) {
                     throw NativePackException(
                         NativePackErrorCode.INVALID_APK,
                         "Infer pack Split APK must not contain forbidden libomp.so.",
                     )
+                }
+                if (spec.id == NativePackId.INFER_PACK_HEXAGON_ARM64) {
+                    val misplacedSkels = entriesByName.keys
+                        .filter { it.startsWith(prefix) && it.substringAfter(prefix).startsWith("libggml-htp-") }
+                        .sorted()
+                    if (misplacedSkels.isNotEmpty()) {
+                        throw NativePackException(
+                            NativePackErrorCode.INVALID_APK,
+                            "Hexagon QDSP6 skels must live in assets/htp/, never $prefix: ${misplacedSkels.joinToString()}",
+                        )
+                    }
+                }
+                for (reqAsset in spec.requiredAssetEntries) {
+                    val assetEntry = entriesByName[reqAsset]
+                    if (assetEntry == null || assetEntry.isDirectory || assetEntry.size <= 0L) {
+                        throw NativePackException(
+                            NativePackErrorCode.INVALID_APK,
+                            "Split APK is missing required signed asset entry: $reqAsset",
+                        )
+                    }
                 }
                 val soEntries = entriesByName.values
                     .filter { !it.isDirectory && it.name.startsWith(prefix) && it.name.endsWith(".so") }

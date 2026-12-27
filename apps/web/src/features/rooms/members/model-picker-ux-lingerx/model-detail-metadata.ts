@@ -99,8 +99,9 @@ function positiveFinite(value: number | undefined): number | undefined {
     : undefined;
 }
 
-function nonEmptyString(value: string | undefined): string | undefined {
-  const trimmed = value?.trim();
+function nonEmptyString(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
   return trimmed ? trimmed : undefined;
 }
 
@@ -130,7 +131,7 @@ export function resolveSimpleModelTitle(
     return cleaned;
   }
 
-  const candidate = fallbackName.trim();
+  const candidate = typeof fallbackName === "string" ? fallbackName.trim() : "";
   if (!candidate) return undefined;
 
   // Reuse formatSimpleModelName's stripping pipeline on a synthetic record so
@@ -233,8 +234,9 @@ function resolveCapabilities(
       Array.isArray(localModel.capabilities) &&
       localModel.capabilities.length > 0
     ) {
-      hasCapabilityInfo = true;
       for (const cap of localModel.capabilities) {
+        if (typeof cap !== "string") continue;
+        hasCapabilityInfo = true;
         set.add(cap);
       }
     }
@@ -249,9 +251,11 @@ function resolveCapabilities(
       Array.isArray(gatewayModel.modalities) &&
       gatewayModel.modalities.length > 0
     ) {
-      hasCapabilityInfo = true;
       for (const modality of gatewayModel.modalities) {
+        if (typeof modality !== "string") continue;
         const lower = modality.trim().toLowerCase();
+        if (!lower) continue;
+        hasCapabilityInfo = true;
         if (lower === "image" || lower === "vision" || lower === "video") {
           set.add("vision");
         }
@@ -263,7 +267,9 @@ function resolveCapabilities(
     }
     if (
       Array.isArray(gatewayModel.reasoning_levels) &&
-      gatewayModel.reasoning_levels.length > 0
+      gatewayModel.reasoning_levels.some(
+        (entry) => typeof entry === "string" && entry.trim().length > 0,
+      )
     ) {
       hasCapabilityInfo = true;
       set.add("reasoning");
@@ -372,20 +378,30 @@ export function resolveModelDetailMetadata({
     positiveFinite(agentModel?.context_window);
   const maxOutputTokens = positiveFinite(gatewayModel?.max_output_tokens);
 
+  const agentEfforts = Array.isArray(agentModel?.allowed_reasoning_effort)
+    ? agentModel.allowed_reasoning_effort.filter(
+        (entry): entry is string =>
+          typeof entry === "string" && entry.trim().length > 0,
+      )
+    : [];
+  const gatewayEfforts = Array.isArray(gatewayModel?.reasoning_levels)
+    ? gatewayModel.reasoning_levels.filter(
+        (entry): entry is string =>
+          typeof entry === "string" && entry.trim().length > 0,
+      )
+    : [];
   const rawEfforts =
-    Array.isArray(agentModel?.allowed_reasoning_effort) &&
-    agentModel.allowed_reasoning_effort.length > 0
-      ? agentModel.allowed_reasoning_effort
-      : Array.isArray(gatewayModel?.reasoning_levels) &&
-          gatewayModel.reasoning_levels.length > 0
-        ? gatewayModel.reasoning_levels
+    agentEfforts.length > 0
+      ? agentEfforts
+      : gatewayEfforts.length > 0
+        ? gatewayEfforts
         : undefined;
 
   const expertName =
     nonEmptyString(localModel?.display_name) ??
     nonEmptyString(gatewayModel?.display_name) ??
     nonEmptyString(fallbackName) ??
-    rawId;
+    (typeof rawId === "string" ? rawId : "");
   const simpleName = resolveSimpleModelTitle(fallbackName, localModel);
 
   return {
@@ -447,7 +463,10 @@ export function indexLocalGatewayModels(
   const byId = new Map<string, LocalGatewayModel>();
   if (!Array.isArray(models)) return byId;
   for (const entry of models) {
-    const key = entry?.id?.trim().toLowerCase();
+    if (!entry || typeof entry !== "object" || typeof entry.id !== "string") {
+      continue;
+    }
+    const key = entry.id.trim().toLowerCase();
     if (key) {
       byId.set(key, entry);
     }

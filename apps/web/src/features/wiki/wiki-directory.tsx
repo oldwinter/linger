@@ -42,6 +42,7 @@ import {
   workspaceNavRowIdleClass,
 } from "@/features/library/workspace-sidebar-styles";
 import { useLibraryTreeState } from "@/features/library/use-library-tree-state";
+import { useInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
 import { documentQueryOptions } from "@/features/rooms/room-queries";
 import {
   scrollAndHighlightRevealedElement,
@@ -125,6 +126,7 @@ export function WikiDirectory({
 }) {
   const { client } = useTeamHubRuntime();
   const t = useT();
+  const isSimpleMode = useInterfaceMode()?.simple ?? false;
   const location = useLocation();
   const workspaceTree = useWorkspaceTree();
   const navigate = useNavigate();
@@ -275,6 +277,27 @@ export function WikiDirectory({
     filterText,
     (page) => page.name,
   );
+  const hasEngineeringCollectionContent = (id: "adrs" | "runbooks") =>
+    allWikiPages.some(
+      (page) =>
+        wikiCollection(page) === id &&
+        !isWikiPageHidden(display.decisions, wikiPagePath(page)),
+    ) ||
+    previews.some(
+      (page) =>
+        page.collection === id &&
+        !isWikiPageHidden(display.decisions, page.key),
+    );
+  const visibleDirectoryEntries = !isSimpleMode
+    ? entries
+    : entries.filter((entry) => {
+        if (entry.id === "adrs" || entry.id === "runbooks") {
+          return (
+            routed === entry.id || hasEngineeringCollectionContent(entry.id)
+          );
+        }
+        return true;
+      });
   const filtering = filterText.trim() !== "";
   return (
     <>
@@ -350,7 +373,7 @@ export function WikiDirectory({
                 </span>
               </Link>
             ) : null}
-            {entries.map((entry) => {
+            {visibleDirectoryEntries.map((entry) => {
               const current =
                 location.pathname ===
                 (entry.id === "profile" ? base : `${base}/${entry.id}`);

@@ -24,6 +24,7 @@ import { Button, buttonClassName } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { Select, SelectItem } from "@/components/ui/select";
+import { useInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
 import { ActorAvatar } from "@/features/rooms/members/actor-avatar";
 import { createTeamHubIdempotencyKey } from "@/features/teamhub/teamhub-client";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
@@ -540,6 +541,7 @@ export function WorkItemDetailDrawer({
     return () => window.removeEventListener("keydown", handleDrawerKeyDown);
   }, []);
 
+  const isSimpleMode = useInterfaceMode()?.simple ?? false;
   const originRoom = item.origin_room_id
     ? rooms.find((room) => room.id === item.origin_room_id)
     : undefined;
@@ -610,7 +612,7 @@ export function WorkItemDetailDrawer({
             </div>
           </div>
           <WorkItemSpecialistBadge item={item} />
-          <TaskTerminalButton item={item} />
+          {!isSimpleMode ? <TaskTerminalButton item={item} /> : null}
         </header>
 
         <div className="workspace-scrollbar min-h-0 flex-1 space-y-5 overflow-y-auto px-5 pt-4 pb-6">

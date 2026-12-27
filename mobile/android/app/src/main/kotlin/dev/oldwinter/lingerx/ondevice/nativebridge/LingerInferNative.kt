@@ -13,8 +13,8 @@ data class NativeLibraryLoadResult(
 )
 
 /**
- * Exact JNI binding matching `oldwinter/linger-infer-android` v0.1.0 (`docs/ABI_AND_JNI.md`
- * and `jni/linger_infer_jni.cpp`).
+ * Exact JNI binding matching `oldwinter/linger-infer-android` v0.3.0 (ABI v3, backward-compatible
+ * with v0.2.0 / ABI v2 and v0.1.0 / ABI v1; see `docs/ABI_AND_JNI.md` and `jni/linger_infer_jni.cpp`).
  *
  * The native artifact targets `min_android_api = 29` (Vulkan 1.1 `libvulkan.so`). All entrypoints
  * MUST go through [ensureLoaded] which gates `System.loadLibrary` behind
@@ -23,7 +23,10 @@ data class NativeLibraryLoadResult(
  */
 object LingerInferNative {
     const val MIN_ANDROID_API: Int = 29 // Build.VERSION_CODES.Q
-    const val EXPECTED_ABI_VERSION: Int = 1
+    const val MIN_SUPPORTED_ABI_VERSION: Int = 1
+    const val ABI_VERSION_V2: Int = 2
+    const val ABI_VERSION_V3: Int = 3
+    const val EXPECTED_ABI_VERSION: Int = ABI_VERSION_V3
 
     const val ACCELERATOR_AUTO: Int = 0
     const val ACCELERATOR_GPU_VULKAN: Int = 1
@@ -38,6 +41,13 @@ object LingerInferNative {
     const val THINKING_LOW: Int = 1
     const val THINKING_MEDIUM: Int = 2
     const val THINKING_HIGH: Int = 3
+
+    const val SPECULATIVE_NONE: Int = 0
+    const val SPECULATIVE_AUTO: Int = 1
+    const val SPECULATIVE_NGRAM: Int = 2
+    const val SPECULATIVE_DRAFT: Int = 3
+    const val SPECULATIVE_MTP: Int = 4
+    const val SPECULATIVE_DFLASH2: Int = 5
 
     @Volatile
     private var loaded: Boolean = false
@@ -118,10 +128,19 @@ object LingerInferNative {
     external fun engineVersion(): String
 
     @JvmStatic
-    external fun probeHardware(blacklistPath: String?): String
+    external fun probeHardware(blacklistPath: String?): String?
+
+    @JvmStatic
+    external fun probeHardwareV3(blacklistPath: String?, htpRuntimeDir: String?): String?
+
+    @JvmStatic
+    external fun resetHtpSafeMode(htpRuntimeDir: String?): Int
 
     @JvmStatic
     external fun create(kvCacheDir: String?, blacklistPath: String?): Long
+
+    @JvmStatic
+    external fun createV3(kvCacheDir: String?, blacklistPath: String?, htpRuntimeDir: String?): Long
 
     @JvmStatic
     external fun loadModel(
@@ -134,6 +153,28 @@ object LingerInferNative {
         kvQuant: Int,
         visionResolution: Int,
     ): Int
+
+    @JvmStatic
+    external fun loadModelV2(
+        handle: Long,
+        model: String,
+        mmproj: String?,
+        engramPle: String?,
+        draftModel: String?,
+        expertsDir: String?,
+        context: Int,
+        threads: Int,
+        accelerator: Int,
+        kvQuant: Int,
+        flashMoeRamBudgetMb: Int,
+        useMmap: Boolean,
+        speculativeMode: Int,
+        htpRuntimeDir: String?,
+        visionResolution: Int,
+    ): Int
+
+    @JvmStatic
+    external fun parkExpertMemory(handle: Long, targetFreeMb: Int): String
 
     @JvmStatic
     external fun generateTurn(
@@ -180,8 +221,13 @@ interface LingerInferNativeBridge {
     fun ensureAvailable(): NativeLibraryLoadResult
     fun abiVersion(): Int
     fun engineVersion(): String
-    fun probeHardware(blacklistPath: String?): String
+    fun probeHardware(blacklistPath: String?): String?
+    fun probeHardwareV3(blacklistPath: String?, htpRuntimeDir: String?): String? =
+        probeHardware(blacklistPath)
+    fun resetHtpSafeMode(htpRuntimeDir: String?): Int = -1
     fun create(kvCacheDir: String?, blacklistPath: String?): Long
+    fun createV3(kvCacheDir: String?, blacklistPath: String?, htpRuntimeDir: String?): Long =
+        create(kvCacheDir, blacklistPath)
     fun loadModel(
         handle: Long,
         model: String,
@@ -192,6 +238,36 @@ interface LingerInferNativeBridge {
         kvQuant: Int,
         visionResolution: Int,
     ): Int
+
+    fun loadModelV2(
+        handle: Long,
+        model: String,
+        mmproj: String?,
+        engramPle: String?,
+        draftModel: String?,
+        expertsDir: String?,
+        context: Int,
+        threads: Int,
+        accelerator: Int,
+        kvQuant: Int,
+        flashMoeRamBudgetMb: Int,
+        useMmap: Boolean,
+        speculativeMode: Int,
+        htpRuntimeDir: String?,
+        visionResolution: Int,
+    ): Int = loadModel(
+        handle = handle,
+        model = model,
+        mmproj = mmproj,
+        context = context,
+        threads = threads,
+        accelerator = accelerator,
+        kvQuant = kvQuant,
+        visionResolution = visionResolution,
+    )
+
+    fun parkExpertMemory(handle: Long, targetFreeMb: Int): String =
+        """{"ok":true,"freed_mb":0,"remaining_resident_mb":0,"elapsed_ms":0,"evicted_slabs":0,"deferred_pinned_slabs":0}"""
 
     fun generateTurn(
         handle: Long,
@@ -244,14 +320,53 @@ class AndroidLingerInferNativeBridge(
         return LingerInferNative.engineVersion()
     }
 
-    override fun probeHardware(blacklistPath: String?): String {
+    override fun probeHardware(blacklistPath: String?): String? {
         requireLoaded()
         return LingerInferNative.probeHardware(blacklistPath)
+    }
+
+    override fun probeHardwareV3(blacklistPath: String?, htpRuntimeDir: String?): String? {
+        requireLoaded()
+        val abi = runCatching { LingerInferNative.abiVersion() }.getOrDefault(LingerInferNative.MIN_SUPPORTED_ABI_VERSION)
+        if (abi < LingerInferNative.ABI_VERSION_V3) {
+            return LingerInferNative.probeHardware(blacklistPath)
+        }
+        return try {
+            LingerInferNative.probeHardwareV3(blacklistPath, htpRuntimeDir)
+        } catch (_: UnsatisfiedLinkError) {
+            LingerInferNative.probeHardware(blacklistPath)
+        }
+    }
+
+    override fun resetHtpSafeMode(htpRuntimeDir: String?): Int {
+        if (!LingerInferNative.isSdkSupported(sdkIntProvider())) return -1
+        val loadRes = ensureAvailable()
+        if (!loadRes.loaded) return -1
+        val abi = runCatching { LingerInferNative.abiVersion() }.getOrDefault(LingerInferNative.MIN_SUPPORTED_ABI_VERSION)
+        if (abi < LingerInferNative.ABI_VERSION_V3) return -1
+        return try {
+            LingerInferNative.resetHtpSafeMode(htpRuntimeDir)
+        } catch (_: UnsatisfiedLinkError) {
+            -1
+        }
     }
 
     override fun create(kvCacheDir: String?, blacklistPath: String?): Long {
         requireLoaded()
         return LingerInferNative.create(kvCacheDir, blacklistPath)
+    }
+
+    override fun createV3(kvCacheDir: String?, blacklistPath: String?, htpRuntimeDir: String?): Long {
+        requireLoaded()
+        val abi = runCatching { LingerInferNative.abiVersion() }.getOrDefault(LingerInferNative.MIN_SUPPORTED_ABI_VERSION)
+        if (abi < LingerInferNative.ABI_VERSION_V3) {
+            return LingerInferNative.create(kvCacheDir, blacklistPath)
+        }
+        return try {
+            LingerInferNative.createV3(kvCacheDir, blacklistPath, htpRuntimeDir)
+        } catch (_: UnsatisfiedLinkError) {
+            LingerInferNative.create(kvCacheDir, blacklistPath)
+        }
     }
 
     override fun loadModel(
@@ -275,6 +390,77 @@ class AndroidLingerInferNativeBridge(
             kvQuant = kvQuant,
             visionResolution = visionResolution,
         )
+    }
+
+    override fun loadModelV2(
+        handle: Long,
+        model: String,
+        mmproj: String?,
+        engramPle: String?,
+        draftModel: String?,
+        expertsDir: String?,
+        context: Int,
+        threads: Int,
+        accelerator: Int,
+        kvQuant: Int,
+        flashMoeRamBudgetMb: Int,
+        useMmap: Boolean,
+        speculativeMode: Int,
+        htpRuntimeDir: String?,
+        visionResolution: Int,
+    ): Int {
+        requireLoaded()
+        return try {
+            LingerInferNative.loadModelV2(
+                handle = handle,
+                model = model,
+                mmproj = mmproj,
+                engramPle = engramPle,
+                draftModel = draftModel,
+                expertsDir = expertsDir,
+                context = context,
+                threads = threads,
+                accelerator = accelerator,
+                kvQuant = kvQuant,
+                flashMoeRamBudgetMb = flashMoeRamBudgetMb,
+                useMmap = useMmap,
+                speculativeMode = speculativeMode,
+                htpRuntimeDir = htpRuntimeDir,
+                visionResolution = visionResolution,
+            )
+        } catch (err: UnsatisfiedLinkError) {
+            val requiresV2Features = !engramPle.isNullOrBlank() ||
+                !expertsDir.isNullOrBlank() ||
+                !draftModel.isNullOrBlank()
+            if (requiresV2Features) {
+                throw IllegalStateException(
+                    "Installed infer_pack_base_arm64 predates v0.2.0 and lacks FlashMoE/Engram loadModelV2 support. Update the native inference pack to v0.3.0.",
+                    err,
+                )
+            }
+            LingerInferNative.loadModel(
+                handle = handle,
+                model = model,
+                mmproj = mmproj,
+                context = context,
+                threads = threads,
+                accelerator = accelerator,
+                kvQuant = kvQuant,
+                visionResolution = visionResolution,
+            )
+        }
+    }
+
+    override fun parkExpertMemory(handle: Long, targetFreeMb: Int): String {
+        if (!LingerInferNative.isSdkSupported(sdkIntProvider())) {
+            return """{"ok":false,"error":"android api below 29"}"""
+        }
+        return runCatching {
+            LingerInferNative.parkExpertMemory(handle, targetFreeMb.coerceAtLeast(0))
+        }.getOrElse { err ->
+            val escaped = (err.message ?: "parkExpertMemory unavailable").replace("\"", "'")
+            """{"ok":false,"error":"$escaped"}"""
+        }
     }
 
     override fun generateTurn(

@@ -22,6 +22,7 @@ import (
 )
 
 func TestCodexAppServerArgs(t *testing.T) {
+	t.Parallel()
 	want := []string{
 		"app-server", "--disable", "plugins", "--disable", "goals", "--listen", "stdio://",
 		"--config", "tool_output_token_limit=12000", "x",
@@ -38,6 +39,7 @@ func TestCodexAppServerArgs(t *testing.T) {
 // --config override, so the adapter strips the names rather than outvoting
 // them.
 func TestCodexExecutionArgsKeepSubAgentsOff(t *testing.T) {
+	t.Parallel()
 	spec := RunSpec{
 		ComputerArgs: []string{"--enable", "multi_agent_v2,other", "-c", "agents.enabled=true"},
 		AgentArgs:    []string{"--enable=multi_agent", "-c", "features.multi_agent_v2=true", "-c", "agents.max_threads=8"},
@@ -59,6 +61,7 @@ func TestCodexExecutionArgsKeepSubAgentsOff(t *testing.T) {
 }
 
 func TestCodexImmediateUnloadNeedsAnOwnedHome(t *testing.T) {
+	t.Parallel()
 	if !codexUnloadsImmediately("/home") || codexUnloadsImmediately(" ") {
 		t.Fatal("unload must follow the Daemon-owned home")
 	}
@@ -74,6 +77,7 @@ func TestCodexImmediateUnloadNeedsAnOwnedHome(t *testing.T) {
 }
 
 func TestCodexOverrideFiltering(t *testing.T) {
+	t.Parallel()
 	logger := slog.New(slog.DiscardHandler)
 	got := NormalizeCodexLaunchArgs(
 		[]string{"-c=mcp_servers.a.command=\"x\"", "-cmcp_servers.b.url=\"y\"", "-c", "mcp_oauth_credentials_store=\"keyring\"", "--listen", "ws://x", "--model", "kept"},
@@ -104,6 +108,7 @@ func TestCodexOverrideFiltering(t *testing.T) {
 }
 
 func TestCodexManagedProjection(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	config := filepath.Join(home, "config.toml")
 	if err := os.WriteFile(config, []byte("model = \"keep\"\nmcp_oauth_credentials_store = \"keyring\"\n[mcp_servers.old]\ncommand = \"old\"\n[profiles.work]\nmodel = \"p\"\n[profiles.work.mcp_servers.x]\ncommand = \"x\"\n"), 0o644); err != nil {
@@ -180,6 +185,7 @@ func TestCodexManagedProjection(t *testing.T) {
 }
 
 func TestCodexMemoryPolicy(t *testing.T) {
+	t.Parallel()
 	allowed := []string{
 		`{"config":{"features":{"memories":false,"memory_tool":false}}}`,
 		`{"config":{"features":{"memories":false,"memory_tool":false},"profile":null}}`,
@@ -212,6 +218,7 @@ func TestCodexMemoryPolicy(t *testing.T) {
 }
 
 func TestCodexReasoningTitles(t *testing.T) {
+	t.Parallel()
 	long := strings.Repeat("x", 250)
 	for text, want := range map[string]string{
 		"Reviewing the request\nDetails":      "Reviewing the request",
@@ -231,6 +238,7 @@ func TestCodexReasoningTitles(t *testing.T) {
 }
 
 func TestReasoningTitleBoundsLength(t *testing.T) {
+	t.Parallel()
 	overLimit := strings.Repeat("a", MaxReasoningTitleRunes+100)
 	if got, ok := ReasoningTitle(overLimit, false); !ok || got == "" {
 		t.Fatalf("over-limit incomplete line stayed buffered: ok=%v len=%d", ok, len(got))
@@ -306,6 +314,7 @@ func codexPipeTransport(t *testing.T) (*codexTransport, *io.PipeReader, *io.Pipe
 }
 
 func TestCodexTransportCorrelation(t *testing.T) {
+	t.Parallel()
 	transport, requests, replies := codexPipeTransport(t)
 	results := make(chan string, 2)
 	for _, method := range []string{"a", "b"} {
@@ -358,6 +367,7 @@ func jsonNumber(n int) string {
 }
 
 func TestCodexTransportBlockedWriteTimesOut(t *testing.T) {
+	t.Parallel()
 	// Nobody reads requests, so the write blocks.
 	transport, _, _ := codexPipeTransport(t)
 	started := time.Now()
@@ -368,6 +378,7 @@ func TestCodexTransportBlockedWriteTimesOut(t *testing.T) {
 }
 
 func TestCodexLateTurnStartAckFeedsCleanup(t *testing.T) {
+	t.Parallel()
 	transport, requests, replies := codexPipeTransport(t)
 	proc := &codexProcess{transport: transport}
 	proc.trackTurnStart("thread-1")
@@ -420,6 +431,7 @@ func TestCodexLateTurnStartAckFeedsCleanup(t *testing.T) {
 }
 
 func TestCodexCleanupTerminatesOnlyCurrentTurnTerminals(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name       string
 		rejection  *codexRPCError
@@ -483,7 +495,7 @@ func testCodexCleanupCurrentTurnTerminals(t *testing.T, rejection *codexRPCError
 	t.Helper()
 	// An expected failure runs the whole budget; a success returns early.
 	if wantError {
-		previous := codexCleanupBudget.set(500 * time.Millisecond)
+		previous := codexCleanupBudget.set(40 * time.Millisecond)
 		t.Cleanup(func() { codexCleanupBudget.set(previous) })
 	}
 	transport, requests, replies := codexPipeTransport(t)
@@ -573,6 +585,7 @@ func testCodexCleanupCurrentTurnTerminals(t *testing.T, rejection *codexRPCError
 }
 
 func TestCodexUnsentRequestLeavesNothingPending(t *testing.T) {
+	t.Parallel()
 	transport, _, _ := codexPipeTransport(t)
 	// Another write holds the slot, so a cancelled call cannot start its own.
 	transport.writeSlot <- struct{}{}
@@ -587,6 +600,7 @@ func TestCodexUnsentRequestLeavesNothingPending(t *testing.T) {
 }
 
 func TestCodexToolOutputTokenLimitFollowsContextWindow(t *testing.T) {
+	t.Parallel()
 	for window, want := range map[int]int{0: 12000, -1: 12000, 16384: 4000, 32768: 4915, 64896: 9734, 131072: 19660, 166667: 25000, 1048576: 25000} {
 		if got := toolOutputTokenLimit(window); got != want {
 			t.Fatalf("window %d: limit %d, want %d", window, got, want)
@@ -608,6 +622,7 @@ func TestCodexToolOutputTokenLimitFollowsContextWindow(t *testing.T) {
 // may have counted as its own exit, still lets a reaped, empty group confirm
 // the stop; any other cleanup failure does not.
 func TestCodexCleanupExcusedWhenTheProcessHadGone(t *testing.T) {
+	t.Parallel()
 	gone := fmt.Errorf("turn/start outcome unconfirmed: %w", errCodexChildGone)
 	for _, tc := range []struct {
 		err  error
@@ -624,6 +639,7 @@ func TestCodexCleanupExcusedWhenTheProcessHadGone(t *testing.T) {
 }
 
 func TestCodexExecutionArgsDisableWebSearchLast(t *testing.T) {
+	t.Parallel()
 	spec := RunSpec{AgentArgs: []string{"-c", `web_search="live"`}}
 	args := codexExecutionArgs(Profile{}, spec, "", slog.New(slog.DiscardHandler))
 	if slices.Contains(args, `web_search="disabled"`) {
@@ -641,6 +657,7 @@ func TestCodexExecutionArgsDisableWebSearchLast(t *testing.T) {
 }
 
 func TestCodexMismatchDetectsPathChange(t *testing.T) {
+	t.Parallel()
 	process := &codexProcess{pathEnv: `C:\Windows\system32`}
 	if fields := codexMismatch(Profile{Env: map[string]string{"PATH": `C:\Windows\system32;C:\Program Files\nodejs`}}, RunSpec{}, "")(process); !slices.Contains(fields, "path") {
 		t.Fatalf("expected path mismatch, got %v", fields)
@@ -651,6 +668,7 @@ func TestCodexMismatchDetectsPathChange(t *testing.T) {
 }
 
 func TestCodexDetachedNoticesFeedTracker(t *testing.T) {
+	t.Parallel()
 	proc := &codexProcess{}
 	proc.trackTurnStart("thread-1")
 	proc.dispatchNotice("turn/started", json.RawMessage(`{"threadId":"thread-1","turn":{"id":"turn-2"}}`))
@@ -676,6 +694,7 @@ func TestCodexDetachedNoticesFeedTracker(t *testing.T) {
 }
 
 func TestCodexDetachedStopRetrySeesCompletion(t *testing.T) {
+	t.Parallel()
 	transport, requests, replies := codexPipeTransport(t)
 	proc := &codexProcess{transport: transport}
 	proc.trackTurnStart("thread-1")
@@ -711,6 +730,7 @@ func TestCodexDetachedStopRetrySeesCompletion(t *testing.T) {
 }
 
 func TestCodexCollectUsageContextSkipsRolloutWithLiveUsageAndStopsOnCancel(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	// Write a rollout file claiming thread-a; collectUsageContext must ignore it when
 	// live usage already arrived, and abort scanning when ctx is already canceled.
@@ -739,6 +759,7 @@ func TestCodexCollectUsageContextSkipsRolloutWithLiveUsageAndStopsOnCancel(t *te
 }
 
 func TestCodexReadOnlySweepSandboxAndResidentIsolation(t *testing.T) {
+	t.Parallel()
 	spec := RunSpec{
 		Dir:       "/work",
 		Model:     "gpt-5",
@@ -778,6 +799,7 @@ func TestCodexReadOnlySweepSandboxAndResidentIsolation(t *testing.T) {
 }
 
 func TestCodexEffectiveAndDeclaredModelProvider(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name string
 		raw  string
@@ -851,6 +873,7 @@ func TestCodexEffectiveAndDeclaredModelProvider(t *testing.T) {
 
 // TestCodexUnhandledItemAfterRetryEmitsWorking checks the status transition on model progress.
 func TestCodexUnhandledItemAfterRetryEmitsWorking(t *testing.T) {
+	t.Parallel()
 	proc := &codexProcess{home: "/home"}
 	op := newCodexOperation(proc, Profile{}, RunSpec{}, "hi", 1, true, false, slog.New(slog.DiscardHandler))
 	op.startStream(t.Context())
@@ -868,6 +891,7 @@ func TestCodexUnhandledItemAfterRetryEmitsWorking(t *testing.T) {
 }
 
 func TestCodexCompletedTurnWinsOverTimeoutFailure(t *testing.T) {
+	t.Parallel()
 	proc := &codexProcess{home: "/home"}
 	op := newCodexOperation(proc, Profile{}, RunSpec{}, "hi", 1, true, false, slog.New(slog.DiscardHandler))
 	op.noteRetry(time.Now(), "rate limited", RuntimeFailureDiagnostics{Code: "rateLimitExceeded"})
@@ -889,6 +913,7 @@ func TestCodexCompletedTurnWinsOverTimeoutFailure(t *testing.T) {
 }
 
 func TestCodexWaitTurnRetryNeverResetsTimers(t *testing.T) {
+	t.Parallel()
 	newWaitOp := func(spec RunSpec) *codexOperation {
 		proc := &codexProcess{
 			home:      "/home",
@@ -1043,6 +1068,7 @@ func TestCodexWaitTurnRetryNeverResetsTimers(t *testing.T) {
 }
 
 func TestCodexMismatchDetectsEnvDigestChangeIgnoringTempVars(t *testing.T) {
+	t.Parallel()
 	baseEnv := map[string]string{
 		"PATH":                   "/usr/bin",
 		"LINGER_GATEWAY_API_KEY": "magpie-lingerx-bot-a",
@@ -1124,6 +1150,7 @@ func (s *codexDelayedFirstWriteStdin) Close() error {
 }
 
 func TestCodexWriteCancelGraceKeepsStdinOpenForCleanup(t *testing.T) {
+	t.Parallel()
 	stdin := &codexDelayedFirstWriteStdin{
 		firstStarted: make(chan struct{}),
 		release:      make(chan struct{}),
@@ -1219,6 +1246,7 @@ func TestCodexWriteCancelGraceKeepsStdinOpenForCleanup(t *testing.T) {
 }
 
 func TestCodexWritePreCanceledContextIsUnsentWithoutClosingStdin(t *testing.T) {
+	t.Parallel()
 	stdin := &codexDelayedFirstWriteStdin{
 		firstStarted: make(chan struct{}),
 		release:      make(chan struct{}),
@@ -1252,6 +1280,7 @@ func (s *codexBrokenPipeStdin) Write([]byte) (int, error) { return 0, s.writeErr
 func (s *codexBrokenPipeStdin) Close() error              { return nil }
 
 func TestCodexCleanupInterruptWriteErrorPreservesChildGone(t *testing.T) {
+	t.Parallel()
 	repliesR, repliesW := io.Pipe()
 	transport := newCodexTransport(&codexBrokenPipeStdin{writeErr: errors.New("broken pipe")})
 	go transport.readLoop(repliesR)
@@ -1273,6 +1302,7 @@ func TestCodexCleanupInterruptWriteErrorPreservesChildGone(t *testing.T) {
 }
 
 func TestCodexActiveToolNoticesRefreshSilence(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		proc := &codexProcess{threadID: "thread", transport: &codexTransport{dead: make(chan struct{})}}
 		op := newCodexOperation(proc, Profile{}, RunSpec{SilenceBudget: 2 * time.Second}, "", 1, true, false, slog.New(slog.DiscardHandler))
@@ -1343,6 +1373,7 @@ func TestCodexActiveToolNoticesRefreshSilence(t *testing.T) {
 
 // TestCodexEventStreamOverflowAndConcurrentClose checks count limits and safe producer shutdown.
 func TestCodexEventStreamOverflowAndConcurrentClose(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		op := newCodexOperation(&codexProcess{}, Profile{}, RunSpec{}, "", 1, true, false, slog.New(slog.DiscardHandler))
 		op.startStream(t.Context())
@@ -1368,6 +1399,7 @@ func TestCodexEventStreamOverflowAndConcurrentClose(t *testing.T) {
 
 // TestCodexEventStreamByteBudget checks credit release on delivery and failure on overflow.
 func TestCodexEventStreamByteBudget(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		op := newCodexOperation(&codexProcess{}, Profile{}, RunSpec{}, "", 1, true, false, slog.New(slog.DiscardHandler))
 		op.startStream(t.Context())
@@ -1393,6 +1425,7 @@ func TestCodexEventStreamByteBudget(t *testing.T) {
 
 // TestCodexCompletedToolProgressKeepsRetryDeadline checks open and closed items during a retry.
 func TestCodexCompletedToolProgressKeepsRetryDeadline(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		op := newCodexOperation(&codexProcess{}, Profile{}, RunSpec{}, "", 1, true, false, slog.New(slog.DiscardHandler))
 		item := codexItem{ID: "command", Type: "commandExecution"}
@@ -1418,6 +1451,7 @@ func TestCodexCompletedToolProgressKeepsRetryDeadline(t *testing.T) {
 }
 
 func TestCodexDelegationCompactionAndAnswerPhases(t *testing.T) {
+	t.Parallel()
 	op := newCodexOperation(&codexProcess{}, Profile{}, RunSpec{}, "", 1, true, false, slog.New(slog.DiscardHandler))
 	op.startStream(t.Context())
 	defer op.cancelStream(nil)
@@ -1450,6 +1484,7 @@ func TestCodexDelegationCompactionAndAnswerPhases(t *testing.T) {
 }
 
 func TestCodexTransportReadLoopRunsEOFHookBeforeFail(t *testing.T) {
+	t.Parallel()
 	repliesR, repliesW := io.Pipe()
 	transport := newCodexTransport(&codexBrokenPipeStdin{})
 	stdoutDone := make(chan struct{})

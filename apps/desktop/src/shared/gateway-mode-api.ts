@@ -3,6 +3,7 @@ export const GATEWAY_MODE_IPC = {
   checkBusy: "gateway-mode.check-busy",
   enter: "gateway-mode.enter",
   exit: "gateway-mode.exit",
+  upgradeStandaloneToFull: "gateway-mode.upgrade-standalone-to-full",
   changedEvent: "gateway-mode.changed",
   // Gateway Console–exclusive channels (served ONLY to app://shell/gateway.html).
   consoleGetSettings: "gateway-console.get-settings",
@@ -14,6 +15,8 @@ export const GATEWAY_MODE_IPC = {
 } as const;
 
 export type DesktopAppMode = "full" | "gateway";
+
+export type GatewayInstallKind = "managed" | "standalone";
 
 export type GatewayModePhase =
   | "full"
@@ -60,6 +63,7 @@ export function countGatewayModeBusyItems(
 
 export interface DesktopGatewayModeState {
   readonly appMode: DesktopAppMode;
+  readonly installKind?: GatewayInstallKind;
   readonly phase: GatewayModePhase;
   readonly step?: GatewayModeTransitionStep;
   readonly stoppedServicesCount: number;
@@ -104,6 +108,7 @@ export interface DesktopGatewayModeApi {
   exit(
     options?: DesktopGatewayModeExitOptions,
   ): Promise<DesktopGatewayModeResult>;
+  upgradeStandaloneToFull?(): Promise<DesktopGatewayModeResult>;
   onState(callback: (state: DesktopGatewayModeState) => void): () => void;
 }
 

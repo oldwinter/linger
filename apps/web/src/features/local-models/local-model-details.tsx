@@ -251,10 +251,12 @@ function agentAccessIssue(
 ): ModelIssue | undefined {
   if (entry.status !== "loaded" || !computer || !entry.model.pi_model?.trim())
     return undefined;
-  const piRuntime = computer.runtimes.find((runtime) => runtime.type === "pi");
+  const runtimes = Array.isArray(computer.runtimes) ? computer.runtimes : [];
+  const piRuntime = runtimes.find((runtime) => runtime?.type === "pi");
   if (piRuntime?.status === "ready") {
-    return piRuntime.models.some((item) =>
-      sameLocalPiModel(item.id, entry.model.pi_model),
+    const piModels = Array.isArray(piRuntime.models) ? piRuntime.models : [];
+    return piModels.some(
+      (item) => item && sameLocalPiModel(item.id, entry.model.pi_model),
     )
       ? undefined
       : { text: t(m.agentAccessPreparing), tone: "info" };
@@ -1555,8 +1557,8 @@ function PoolBar({
         className="flex h-2 min-w-0 flex-1 overflow-hidden rounded-full bg-muted"
         role="img"
       >
-        {pool.holders
-          .filter((holder) => holder.bytes > 0)
+        {(Array.isArray(pool.holders) ? pool.holders : [])
+          .filter((holder) => holder && holder.bytes > 0)
           .map((holder) => (
             <span
               className={cn(
@@ -1605,18 +1607,22 @@ export function AdvancedDialog({
   view: LocalModelsView;
 }) {
   const t = useT();
-  const host = view.computer.host;
+  const host = view.computer?.host;
+  const pools = Array.isArray(view.pools) ? view.pools : [];
+  const gpus = Array.isArray(host?.gpus) ? host.gpus : [];
   type PoolHolder = LocalModelPool["holders"][number];
   const seenHolderIds = new Set<string>();
   const models: PoolHolder[] = [];
   const components: PoolHolder[] = [];
   let hasOtherApps = false;
   let hasUnaccounted = false;
-  for (const pool of view.pools) {
+  for (const pool of pools) {
+    if (!pool) continue;
     if (poolOtherBytes(pool) > 0) hasOtherApps = true;
     if (poolUnaccountedBytes(pool) > 0) hasUnaccounted = true;
-    for (const holder of pool.holders) {
-      if (seenHolderIds.has(holder.id)) continue;
+    const holders = Array.isArray(pool.holders) ? pool.holders : [];
+    for (const holder of holders) {
+      if (!holder || seenHolderIds.has(holder.id)) continue;
       seenHolderIds.add(holder.id);
       if (holder.kind === "model") models.push(holder);
       else components.push(holder);
@@ -1637,13 +1643,13 @@ export function AdvancedDialog({
       title={t(m.detailsOf, { name: view.computer.display_name })}
     >
       <div className="space-y-5 px-5 py-4">
-        {view.pools.length ? (
+        {pools.length ? (
           <section>
             <h3 className="mb-2 text-xs font-medium text-muted-foreground">
               {t(m.factMemory)}
             </h3>
             <div className="divide-y divide-border/50 rounded-2xl bg-muted/35 px-3.5">
-              {view.pools.map((pool) => (
+              {pools.map((pool) => (
                 <PoolBar
                   colorOf={colorOf}
                   key={pool.id}
@@ -1702,7 +1708,7 @@ export function AdvancedDialog({
               <Fact bordered={Boolean(host.os_label)} label={t(m.factMemory)}>
                 {formatGigabytes(host.ram_total_bytes, t)}
               </Fact>
-              {host.gpus.map((gpu) => (
+              {gpus.map((gpu) => (
                 <Fact
                   key={gpu.index}
                   label={t(m.gpuIndex, { index: String(gpu.index) })}

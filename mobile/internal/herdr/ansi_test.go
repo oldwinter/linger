@@ -9,6 +9,7 @@ import (
 )
 
 func TestSanitizeTerminalTextCarriageReturnSemantics(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name string
 		raw  string
@@ -40,6 +41,7 @@ func TestSanitizeTerminalTextCarriageReturnSemantics(t *testing.T) {
 }
 
 func TestSanitizeTerminalTextProgressBarLinearAllocations(t *testing.T) {
+	t.Parallel()
 	// Regression test for #949: standalone CR spinners/progress bars must run in O(N)
 	// time and memory instead of O(N*R) quadratic reallocations.
 	scrollback := strings.Repeat("scrollback line with build output\n", 1500) // ~51 KiB

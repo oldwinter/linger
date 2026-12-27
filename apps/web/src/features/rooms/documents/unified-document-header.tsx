@@ -1,6 +1,11 @@
 import {
+  Clock04Icon,
   Comment01Icon,
+  Copy01Icon,
+  Delete02Icon,
+  Download04Icon,
   ArrowDown01Icon,
+  MoreHorizontalIcon,
   PencilEdit01Icon,
   SidebarLeftIcon,
   TableOfContentsIcon,
@@ -17,12 +22,17 @@ import {
   type MutableRefObject,
   type ReactNode,
 } from "react";
-import { Link } from "react-router";
+import { Link, useNavigate } from "react-router";
 
 import { extractRenderedDocumentHeadings } from "@/components/document-headings";
-import { ActionMenu } from "@/components/ui/action-menu";
+import {
+  ActionMenu,
+  type ActionMenuItem,
+  type MenuSection,
+} from "@/components/ui/action-menu";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import { Spinner } from "@/components/ui/spinner";
 import {
   documentFileName,
   documentLogicalTitle,
@@ -64,6 +74,34 @@ import { isMailCanvasTarget } from "./canvas/canvas-targets";
 import { RoomDocumentSaveIndicator } from "./unified-document-body";
 
 const LINK_COPIED_MS = 1200;
+
+function useIsCompactDocumentHeader(): boolean {
+  const [compact, setCompact] = useState<boolean>(() => {
+    if (
+      typeof window === "undefined" ||
+      typeof window.matchMedia !== "function"
+    ) {
+      return false;
+    }
+    return window.matchMedia("(max-width: 639.98px)").matches;
+  });
+
+  useEffect(() => {
+    if (
+      typeof window === "undefined" ||
+      typeof window.matchMedia !== "function"
+    ) {
+      return undefined;
+    }
+    const media = window.matchMedia("(max-width: 639.98px)");
+    const sync = () => setCompact(media.matches);
+    sync();
+    media.addEventListener?.("change", sync);
+    return () => media.removeEventListener?.("change", sync);
+  }, []);
+
+  return compact;
+}
 
 interface UnifiedDocumentPageHeaderProps {
   /** Only the save status and actions, for the top-right bar above a page
@@ -273,13 +311,148 @@ function UnifiedDocumentHeader({
   tenantId: string;
 }) {
   const t = useT();
+  const navigate = useNavigate();
+  const isCompactHeader = useIsCompactDocumentHeader();
   const rename = useDocumentRename(tenantId);
   const [wikiTimelineOpen, setWikiTimelineOpen] = useState(false);
+  const compactMobileNonWiki =
+    isCompactHeader && !isWikiPage && !sidebar && !mailCanvas;
   const wikiPageKey = Array.isArray(document?.from)
     ? document.from.find(
         (source) => source?.binding_kind === "wiki_page" && source.page_key,
       )?.page_key
     : undefined;
+  const canShowCommentsButton =
+    !sidebar &&
+    !isWikiPage &&
+    document?.status === "active" &&
+    document.capabilities.read &&
+    document.capabilities.comment;
+  const canShowTocButton = !sidebar && !mailCanvas;
+  const canMarkMoment = Boolean(
+    document &&
+    !isWikiPage &&
+    document.status === "active" &&
+    document.format === "blocknote" &&
+    document.representation_format !== "html" &&
+    document.can_edit_native_content &&
+    document.capabilities.write &&
+    document.draft_capability === "write",
+  );
+  const compactActionsMenu =
+    compactMobileNonWiki && document ? (
+      <ActionMenu
+        buttonClassName="flex size-8 shrink-0 items-center justify-center rounded-sm text-app-muted hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
+        label={t(m.moreActions)}
+        menuClassName="app-popover-card fixed z-[100] w-[256px] p-1"
+        sections={((): MenuSection[] => {
+          const busy = duplicatePending || exportPending;
+          const viewItems: ActionMenuItem[] = [
+            ...(canShowCommentsButton
+              ? [
+                  {
+                    icon: <Icon icon={Comment01Icon} size={14} />,
+                    id: "doc-mobile-comments",
+                    label: t(m.comments),
+                    onSelect: onComments,
+                  },
+                ]
+              : []),
+            ...(canShowTocButton
+              ? [
+                  {
+                    icon: <Icon icon={TableOfContentsIcon} size={14} />,
+                    id: "doc-mobile-toc",
+                    label: t(commonMessages.tableOfContents),
+                    onSelect: onToc,
+                  },
+                ]
+              : []),
+            ...(canMarkMoment
+              ? [
+                  {
+                    icon: <Icon icon={Clock04Icon} size={14} />,
+                    id: "doc-mobile-mark-moment",
+                    label: t(m.markMomentTitle),
+                    onSelect: () => {
+                      void navigate(markMomentPath(tenantId, document.id));
+                    },
+                  },
+                ]
+              : []),
+          ];
+          const primaryItems: ActionMenuItem[] = [
+            {
+              disabled: busy,
+              icon: <Icon icon={Copy01Icon} size={14} />,
+              id: "doc-copy-link",
+              label: t(libraryMessages.copyLink),
+              onSelect: onCopyLink,
+            },
+            {
+              disabled: busy || !canRenameDocument(document),
+              icon: <Icon icon={PencilEdit01Icon} size={14} />,
+              id: "doc-rename",
+              label: t(libraryMessages.rename),
+              onSelect: () => {
+                if (document.can_edit_native_content) {
+                  onEditingChange(true);
+                }
+                rename.beginRename(document);
+              },
+            },
+            {
+              disabled: busy || !document.capabilities?.export,
+              icon: <Icon icon={Download04Icon} size={14} />,
+              id: "doc-download",
+              label: t(libraryMessages.download),
+              onSelect: onExport,
+            },
+          ];
+          const historyItems: ActionMenuItem[] = [
+            {
+              description: t(libraryMessages.duplicateDescription),
+              disabled: busy || !document.capabilities?.duplicate,
+              icon: <Icon icon={Copy01Icon} size={14} />,
+              id: "doc-duplicate",
+              label: t(libraryMessages.duplicate),
+              onSelect: onDuplicate,
+            },
+            {
+              disabled: busy,
+              icon: <Icon icon={Clock04Icon} size={14} />,
+              id: "doc-page-history",
+              label: t(m.pageHistory),
+              onSelect: onHistory,
+            },
+          ];
+          const dangerItems: ActionMenuItem[] = [
+            {
+              danger: true,
+              disabled: busy || !document.capabilities?.delete,
+              icon: <Icon icon={Delete02Icon} size={14} />,
+              id: "doc-delete",
+              label: t(commonMessages.delete),
+              onSelect: onDelete,
+              voiceRisk: "never" as const,
+            },
+          ];
+          return [
+            ...(viewItems.length > 0 ? [{ items: viewItems }] : []),
+            { items: primaryItems },
+            { items: historyItems },
+            { danger: true, items: dangerItems },
+          ];
+        })()}
+        trigger={
+          duplicatePending || exportPending ? (
+            <Spinner size={16} />
+          ) : (
+            <Icon icon={MoreHorizontalIcon} />
+          )
+        }
+      />
+    ) : null;
   const actionsMenu =
     document && !isWikiPage ? (
       <DocumentActionsMenu
@@ -309,14 +482,7 @@ function UnifiedDocumentHeader({
       <RoomDocumentShareAction document={document} tenantId={tenantId} />
     ) : null;
   const markMomentLink =
-    document &&
-    !isWikiPage &&
-    document.status === "active" &&
-    document.format === "blocknote" &&
-    document.representation_format !== "html" &&
-    document.can_edit_native_content &&
-    document.capabilities.write &&
-    document.draft_capability === "write" ? (
+    canMarkMoment && document && !compactMobileNonWiki ? (
       <Link
         className="shrink-0 text-xs text-app-muted underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
         to={markMomentPath(tenantId, document.id)}
@@ -383,11 +549,7 @@ function UnifiedDocumentHeader({
         </>
       ) : null}
 
-      {!sidebar &&
-      !isWikiPage &&
-      document?.status === "active" &&
-      document.capabilities.read &&
-      document.capabilities.comment ? (
+      {!compactMobileNonWiki && canShowCommentsButton ? (
         <Button
           aria-label={t(m.comments)}
           aria-pressed={commentsOpen}
@@ -399,7 +561,7 @@ function UnifiedDocumentHeader({
           <Icon icon={Comment01Icon} />
         </Button>
       ) : null}
-      {!sidebar && !mailCanvas ? (
+      {!compactMobileNonWiki && canShowTocButton ? (
         <Button
           aria-label={t(commonMessages.tableOfContents)}
           aria-pressed={tocOpen}
@@ -413,8 +575,12 @@ function UnifiedDocumentHeader({
       ) : null}
       {/* A Wiki page stays read-only: Living Actions, Copy link, and Send to
           Room stand beside the overflow menu so the action row stays compact. */}
-      {isWikiPage && document?.capabilities.export ? (
+      {isWikiPage && document?.capabilities.read ? (
         <WikiLivingActions
+          canRestore={
+            document.status === "active" &&
+            document.can_rollback_wiki_version === true
+          }
           documentId={document.id}
           onTimelineOpenExternalChange={setWikiTimelineOpen}
           pageKey={wikiPageKey}
@@ -447,7 +613,7 @@ function UnifiedDocumentHeader({
         />
       ) : null}
       {shareAction}
-      {!sidebar ? actionsMenu : null}
+      {!sidebar ? (compactActionsMenu ?? actionsMenu) : null}
       {!mailCanvas &&
       !isWikiPage &&
       session &&
@@ -497,10 +663,19 @@ function UnifiedDocumentHeader({
   }
   return (
     <header
-      className="room-document-header"
+      className={
+        compactMobileNonWiki
+          ? "room-document-header flex-nowrap gap-2"
+          : "room-document-header"
+      }
+      data-compact-mobile={compactMobileNonWiki ? "true" : undefined}
       data-mail-canvas={mailCanvas || undefined}
+      style={compactMobileNonWiki ? { flexWrap: "nowrap" } : undefined}
     >
-      <div className="room-document-header-identity">
+      <div
+        className="room-document-header-identity"
+        style={compactMobileNonWiki ? { flexBasis: "auto" } : undefined}
+      >
         {treeButton}
         {mailCanvas ? (
           <span className="flex items-center gap-2 text-sm font-medium text-app-ink">
@@ -521,7 +696,16 @@ function UnifiedDocumentHeader({
           </span>
         )}
       </div>
-      <div className="room-document-header-actions">{actions}</div>
+      <div
+        className="room-document-header-actions"
+        style={
+          compactMobileNonWiki
+            ? { flexBasis: "auto", flexWrap: "nowrap" }
+            : undefined
+        }
+      >
+        {actions}
+      </div>
       {rename.dialog}
     </header>
   );

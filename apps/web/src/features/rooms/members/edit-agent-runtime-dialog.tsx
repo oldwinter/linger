@@ -1,5 +1,9 @@
 import "@/app/library-surface.css";
-import { ClipboardCopyIcon, Tick02Icon } from "@hugeicons/core-free-icons";
+import {
+  ArrowTurnBackwardIcon,
+  ClipboardCopyIcon,
+  Tick02Icon,
+} from "@hugeicons/core-free-icons";
 import { sameLocalPiModel } from "@linger/service-kit/local-pi-model";
 import { useQuery } from "@tanstack/react-query";
 import {
@@ -55,6 +59,7 @@ import type {
   TeamHubTenantAgent,
   TeamHubTenantAgentUpdateInput,
 } from "@/features/teamhub/teamhub-types";
+import { b14aModelCalmExportMessages as b14a } from "@/i18n/b14a-model-calm-export.messages";
 import { commonMessages } from "@/i18n/common.messages";
 import { RichMessage, useT } from "@/i18n/use-translation";
 
@@ -141,9 +146,10 @@ export function EditAgentRuntimeDialog({
     !accessRevoked && Array.isArray(computers.data?.items)
       ? computers.data.items
       : undefined;
-  const selection = useAgentMoveTarget(registration, computerItems);
+  const selection = useAgentMoveTarget(registration, computerItems, tenantId);
   const {
     computer,
+    defaultModel,
     grant,
     localReady,
     model,
@@ -324,6 +330,20 @@ export function EditAgentRuntimeDialog({
   const noWritableGrant = Boolean(computer) && !grant;
   const unavailable =
     (computers.isError && !computers.data) || (!loading && !computer);
+  const modelLocked =
+    field === "reasoning" ||
+    accessRevoked ||
+    (chatAccountId !== undefined && noWritableGrant);
+  const defaultModelDisplayName = defaultModel
+    ? localPiModels?.get(normalizeLocalPiModel(defaultModel.id))
+        ?.display_name || formatRuntimeModel(defaultModel, t).name
+    : undefined;
+  const showResetToDefaultModel = Boolean(
+    defaultModel &&
+    localReady &&
+    !modelLocked &&
+    selection.selectedModel?.id !== defaultModel.id,
+  );
   const canSave = Boolean(modelIsAvailable && localReady && target);
 
   const modelsLink = (text: string) =>
@@ -459,6 +479,12 @@ export function EditAgentRuntimeDialog({
             ))}
           </SettingSelect>
           <ModelSettingSelect
+            defaultModelName={defaultModelDisplayName}
+            defaultModelValue={
+              defaultModel && localReady && !modelLocked
+                ? defaultModel.id
+                : undefined
+            }
             scope={
               chatAccountId && grant && localReady
                 ? [
@@ -471,10 +497,7 @@ export function EditAgentRuntimeDialog({
                 : undefined
             }
             disabled={
-              field === "reasoning" ||
-              accessRevoked ||
-              (chatAccountId !== undefined && noWritableGrant) ||
-              (selection.modelOptions.length === 0 && !model)
+              modelLocked || (selection.modelOptions.length === 0 && !model)
             }
             onValueChange={selection.selectModel}
             value={model}
@@ -533,6 +556,39 @@ export function EditAgentRuntimeDialog({
               };
             })}
           />
+          {showResetToDefaultModel && defaultModel ? (
+            <div className="pb-1 pl-[calc(7rem+1.5rem+1px)]">
+              <button
+                aria-label={
+                  defaultModelDisplayName
+                    ? t(b14a.resetToDefaultModelAria, {
+                        name: defaultModelDisplayName,
+                      })
+                    : t(b14a.resetToDefaultModel)
+                }
+                className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-xs font-medium text-muted-foreground transition-colors duration-150 hover:bg-muted/70 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none"
+                data-testid="agent-runtime-reset-default-model"
+                data-voice-risk="confirm"
+                disabled={isPending || loading}
+                onClick={() => selection.selectModel(defaultModel.id)}
+                type="button"
+              >
+                <Icon
+                  aria-hidden="true"
+                  className="shrink-0"
+                  icon={ArrowTurnBackwardIcon}
+                  size={12}
+                />
+                <span>
+                  {defaultModelDisplayName
+                    ? t(b14a.resetToDefaultModelWithName, {
+                        name: defaultModelDisplayName,
+                      })
+                    : t(b14a.resetToDefaultModel)}
+                </span>
+              </button>
+            </div>
+          ) : null}
           {selection.runtimeType === "pi" &&
           selection.computerId &&
           !loading &&

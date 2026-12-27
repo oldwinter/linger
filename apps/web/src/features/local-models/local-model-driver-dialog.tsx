@@ -97,9 +97,10 @@ export function UpdateDriverDialog({
   view: LocalModelsView;
 }) {
   const t = useT();
-  const host = view.computer.host;
+  const host = view.computer?.host;
   const platform = host?.platform ?? "windows";
-  const gpuName = host?.gpus[0]?.name;
+  const gpus = Array.isArray(host?.gpus) ? host.gpus : [];
+  const gpuName = gpus[0]?.name;
   const requiredDriver = minNvidiaDriverForCuda(reason.required_cuda);
   const desktopBridge = useDesktopDriverUpdate(isLocalDesktop);
   const nvidiaApp = desktopBridge?.capabilities?.nvidiaApp ?? "none";
@@ -157,8 +158,9 @@ export function UpdateDriverDialog({
     return () => window.clearTimeout(timer);
   }, [copiedTarget]);
 
+  const viewModels = Array.isArray(view.models) ? view.models : [];
   const liveModel = model
-    ? view.models.find((item) => item.model.id === model.id)?.model
+    ? viewModels.find((item) => item?.model?.id === model.id)?.model
     : undefined;
   const isInstalledModel =
     liveModel !== undefined && liveModel.state !== "absent";
@@ -171,10 +173,11 @@ export function UpdateDriverDialog({
       ? !engineDriverBlocked
       : Boolean(liveModel.availability?.downloadable) ||
         liveModel.availability?.reason?.code !== "DRIVER_UPDATE_REQUIRED"
-    : view.models.some(
+    : viewModels.some(
         (item) =>
-          modelStatus(item.model) === "available" ||
-          item.model.state !== "absent",
+          item?.model &&
+          (modelStatus(item.model) === "available" ||
+            item.model.state !== "absent"),
       );
 
   const currentVersion =

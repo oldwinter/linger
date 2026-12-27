@@ -776,6 +776,7 @@ func TestRoundTwoDesktopPIDOnlyObserveDoesNotAuthorizeWindowClick(t *testing.T) 
 }
 
 func TestRoundTwoBrowserPostJournalSendBlockedAndTabSwitchInvalidates(t *testing.T) {
+	t.Parallel()
 	m := laneManager(t, t.TempDir())
 	m.options = Options{NodePath: "/bin/sh", PlaywrightEntry: "/bin/sh", StateDirectory: t.TempDir()}
 	h := newTestHumanTakeoverManager(t).humanTakeover
@@ -933,6 +934,7 @@ func newR3BrowserOp(t *testing.T, h *uiruntime.HumanTakeoverController) *operati
 }
 
 func TestRoundThreeBrowserWriteSlotLeafGuardBlocksPauseAndStaleResume(t *testing.T) {
+	t.Parallel()
 	for _, resume := range []bool{false, true} {
 		t.Run(fmt.Sprintf("resume=%v", resume), func(t *testing.T) {
 			h := newTestHumanTakeoverManager(t).humanTakeover
@@ -1048,6 +1050,7 @@ func (b *r3BlockingStopMonitor) Stop() {
 }
 
 func TestRoundThreeBrowserWaitsDuringMonitorStopStartGap(t *testing.T) {
+	t.Parallel()
 	mon := &r3BlockingStopMonitor{started: make(chan struct{}), finish: make(chan struct{})}
 	h := uiruntime.NewHumanTakeoverController(uiruntime.HumanTakeoverOptions{
 		Monitor:               mon,
@@ -1188,6 +1191,7 @@ func (w *r3PageNavWriter) Write(data []byte) (int, error) {
 }
 
 func TestRoundThreeBrowserClickNavigationInvalidatesFreshObservation(t *testing.T) {
+	t.Parallel()
 	h := newTestHumanTakeoverManager(t).humanTakeover
 	op := newR3BrowserOp(t, h)
 	id := op.ensureHumanTakeoverActive()
@@ -1278,6 +1282,7 @@ func (f *r3SecureFormClient) request(ctx context.Context, method string, params 
 }
 
 func TestRoundThreeSecureFormFillAbortsWhenPausedDuringEvaluate(t *testing.T) {
+	t.Parallel()
 	for _, fieldCount := range []int{1, 2} {
 		t.Run(fmt.Sprintf("fields=%d", fieldCount), func(t *testing.T) {
 			m := newTestHumanTakeoverManager(t)
@@ -1420,6 +1425,7 @@ func (f *r4FastResumeFormClient) request(ctx context.Context, method string, par
 }
 
 func TestRoundFourSecureFormFillRejectsInitialZeroToOneResume(t *testing.T) {
+	t.Parallel()
 	for _, fieldCount := range []int{1, 2} {
 		t.Run(fmt.Sprintf("fields=%d", fieldCount), func(t *testing.T) {
 			m := newTestHumanTakeoverManager(t)
@@ -1464,6 +1470,7 @@ func TestRoundFourSecureFormFillRejectsInitialZeroToOneResume(t *testing.T) {
 }
 
 func TestRoundFourOpenKitchenDelayedStopPreservesReplacementLease(t *testing.T) {
+	t.Parallel()
 	m := &Manager{}
 	m.openKitchen = newOpenKitchenHub(m)
 	defer m.openKitchen.Close()
@@ -1551,6 +1558,7 @@ func TestRoundFourOpenKitchenDelayedStopPreservesReplacementLease(t *testing.T) 
 }
 
 func TestRoundFourCrossRoomQueuedClickUnaffectedByOtherRoomResume(t *testing.T) {
+	t.Parallel()
 	m := laneManager(t, t.TempDir())
 	m.options = Options{NodePath: "/bin/sh", PlaywrightEntry: "/bin/sh", StateDirectory: t.TempDir()}
 	h := newTestHumanTakeoverManager(t).humanTakeover
@@ -1613,6 +1621,7 @@ func (r4UnavailableMonitor) Start(func(uiruntime.InputSignal)) (bool, error) { r
 func (r4UnavailableMonitor) Stop()                                           {}
 
 func TestRoundFourDelayedFaultStopHTTPBothRoutesRejectOldOrMissingToken(t *testing.T) {
+	t.Parallel()
 	for _, path := range []string{"/open-kitchen/human-takeover/control", "/open-kitchen/sessions/cua:human-takeover/stop"} {
 		t.Run(path, func(t *testing.T) {
 			m := &Manager{}
@@ -1747,6 +1756,7 @@ func TestRoundFiveFocusRestoreAfterSendRespectsPreActionLeaseRevision(t *testing
 }
 
 func TestRoundFiveOpenKitchenReplacementSessionClearsStoppedByUserAndSupportsTakeoverResume(t *testing.T) {
+	t.Parallel()
 	m := &Manager{}
 	m.openKitchen = newOpenKitchenHub(m)
 	defer m.openKitchen.Close()
@@ -1847,6 +1857,7 @@ func TestRoundFiveOpenKitchenReplacementSessionClearsStoppedByUserAndSupportsTak
 }
 
 func TestRoundFiveRoomControlWithAdjacentBrowserSessionCardHTTP(t *testing.T) {
+	t.Parallel()
 	// 1) Stacked desktop manual (p1) + browser countdown (p2) with active browser
 	//    Open Kitchen card: resuming and stopping p1 MUST return 200 and affect
 	//    ONLY desktop, even if an older caller sends session_id="browser".
@@ -2112,6 +2123,7 @@ func TestRoundSixOldResultDoesNotResurrectOrStealReplacementSession(t *testing.T
 }
 
 func TestRoundSixLateFrameDroppedAfterReplacement(t *testing.T) {
+	t.Parallel()
 	t.Run("replacedBySameID", func(t *testing.T) {
 		m := newTestHumanTakeoverManager(t)
 		hub := m.openKitchen
@@ -2609,6 +2621,7 @@ func TestRoundSevenLateRealResultMatrix(t *testing.T) {
 }
 
 func TestRoundSevenAllWritersPreserveActiveReplacement(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"stop", "finish", "canceled", "close", "reentrant"} {
 		for _, writer := range []string{"result", "resume", "pack", "airgap", "blocker", "finish", "register"} {
 			t.Run(mode+"/"+writer, func(t *testing.T) {
@@ -2697,6 +2710,7 @@ func TestRoundSevenAllWritersPreserveActiveReplacement(t *testing.T) {
 }
 
 func TestRoundSevenLateBlockerFrameAfterHandbackDoesNotRepause(t *testing.T) {
+	t.Parallel()
 	executable, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -2787,6 +2801,7 @@ func TestRoundSevenLateBlockerFrameAfterHandbackDoesNotRepause(t *testing.T) {
 }
 
 func TestRoundEightSameRecordTakeoverSafety(t *testing.T) {
+	t.Parallel()
 	executable, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -2953,6 +2968,7 @@ func TestRoundEightSameRecordTakeoverSafety(t *testing.T) {
 }
 
 func TestRoundEightHTTPSameRecordTakeoverSafety(t *testing.T) {
+	t.Parallel()
 	executable, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)

@@ -16,6 +16,7 @@ import (
 )
 
 func TestLocalModelsKitUpdateViewProjection(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 6, 10, 0, 30, 0, time.UTC)
 	seen := now.Add(-15 * time.Second)
 	observed := now.Add(-10 * time.Second)
@@ -157,6 +158,7 @@ func TestLocalModelsKitUpdateViewProjection(t *testing.T) {
 }
 
 func TestValidLocalModelsKitActionRequest(t *testing.T) {
+	t.Parallel()
 	truth := true
 	falsy := false
 	stable := httpapi.LocalModelsKitChannelStable
@@ -193,6 +195,7 @@ func TestValidLocalModelsKitActionRequest(t *testing.T) {
 }
 
 func TestValidLocalModelsKitStatus(t *testing.T) {
+	t.Parallel()
 	neg := int64(-1)
 	origin := teamhubinternal.LocalModelsKitOriginActive
 	ver := "0.2.0"
@@ -305,6 +308,7 @@ func TestValidLocalModelsKitStatus(t *testing.T) {
 }
 
 func TestActOnLocalComputerModelsKitUpdateRejectsInvalidJSONBody(t *testing.T) {
+	t.Parallel()
 	app := &App{logger: slog.New(slog.DiscardHandler)}
 	for _, body := range []string{`{}`, `{"action":"invalid"}`, `{"action":"rollback","force_retry":true}`} {
 		recorder := httptest.NewRecorder()

@@ -1,45 +1,63 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Package the signed Android Inference Base Pack Split APK (split="infer_pack_base_arm64")
-# containing the pinned `oldwinter/linger-infer-android` v0.1.0 native runtime libraries:
-#   - liblinger_infer.so
-#   - liblinger_infer_jni.so
+# Package signed Android Inference Split APKs from pinned `oldwinter/linger-infer-android` v0.3.0:
+#   - base    (split="infer_pack_base_arm64"):    liblinger_infer.so, liblinger_infer_jni.so
+#   - hexagon (split="infer_pack_hexagon_arm64"): lib/arm64-v8a/libggml-hexagon.so +
+#                                                 assets/htp/libggml-htp-v{73,75,79,81,85}.so +
+#                                                 assets/htp/manifest.json
 #
 # Enforces:
-#   - Exact pinned upstream tarball URL + SHA-256 verification
+#   - Exact pinned upstream tarball URL + SHA-256 verification for both v0.3.0 artifacts
 #   - min_android_api = 29 (Android 10+ Vulkan 1.1)
-#   - 16 KB ELF PT_LOAD alignment, path-free DT_NEEDED, zero libomp.so linkage
+#   - 16 KB ELF PT_LOAD alignment, path-free DT_NEEDED, zero libomp.so linkage on ARM64 .so libs
+#   - QDSP6 skels strictly placed in assets/htp/ (NEVER in lib/arm64-v8a/)
 #   - zipalign -c -P 16 4 and apksigner certificate match against the base APK
 #
 # Usage:
-#   ./mobile/scripts/build-android-infer-pack.sh [--variant release|debug] [--abi arm64-v8a]
-#       [--base-apk <path>] [--tarball <path>] [--libs-dir <dir>] [--out-dir <dir>]
-#       [--apk-filename <name.apk>] [--uncompressed]
+#   ./mobile/scripts/build-android-infer-pack.sh [--pack base|hexagon|all]
+#       [--variant release|debug] [--abi arm64-v8a] [--base-apk <path>]
+#       [--tarball <path>] [--hexagon-tarball <path>] [--libs-dir <dir>] [--htp-dir <dir>]
+#       [--out-dir <dir>] [--apk-filename <name.apk>] [--hexagon-apk-filename <name.apk>]
+#       [--uncompressed]
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MOBILE_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 ANDROID_DIR="${MOBILE_DIR}/android"
 
-LINGER_INFER_ENGINE_VERSION="0.1.0"
-LINGER_INFER_ARCHIVE_NAME="linger-infer-android-0.1.0-arm64-v8a.tar.gz"
-LINGER_INFER_ARCHIVE_URL="https://github.com/oldwinter/linger-infer-android/releases/download/v0.1.0/${LINGER_INFER_ARCHIVE_NAME}"
-LINGER_INFER_ARCHIVE_SHA256="0c0ba94ec9b2b3bdd3ee74eadc608bcaf49583253c55c10db08e738b7a087a02"
-SPLIT_NAME="infer_pack_base_arm64"
+LINGER_INFER_ENGINE_VERSION="0.3.0"
+LINGER_INFER_ARCHIVE_NAME="linger-infer-android-0.3.0-arm64-v8a.tar.gz"
+LINGER_INFER_ARCHIVE_URL="https://github.com/oldwinter/linger-infer-android/releases/download/v0.3.0/${LINGER_INFER_ARCHIVE_NAME}"
+LINGER_INFER_ARCHIVE_SHA256="9c791807fa4018ce7237871467650d55e2bab86b27d9a7a6c4bf4bca830b0c5a"
+BASE_SPLIT_NAME="infer_pack_base_arm64"
+
+LINGER_INFER_HEXAGON_ARCHIVE_NAME="linger-infer-hexagon-0.3.0-arm64-v8a.tar.gz"
+LINGER_INFER_HEXAGON_ARCHIVE_URL="https://github.com/oldwinter/linger-infer-android/releases/download/v0.3.0/${LINGER_INFER_HEXAGON_ARCHIVE_NAME}"
+LINGER_INFER_HEXAGON_ARCHIVE_SHA256="1168cba5690f2b6c63c460210302328e06d3ddc939d7b50f2566978f7436cfd0"
+HEXAGON_SPLIT_NAME="infer_pack_hexagon_arm64"
+
 MIN_ANDROID_API="29"
 
+PACK_MODE="base"
 VARIANT="release"
 ABI="arm64-v8a"
 BASE_APK=""
 TARBALL_PATH=""
+HEXAGON_TARBALL_PATH=""
 LIBS_DIR=""
+HTP_DIR=""
 OUT_DIR=""
 APK_FILENAME_OVERRIDE=""
+HEXAGON_APK_FILENAME_OVERRIDE=""
 UNCOMPRESSED="false"
 RESOLVE_SDK_TOOLS_DIR=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --pack)
+      PACK_MODE="$2"
+      shift 2
+      ;;
     --variant)
       VARIANT="$2"
       shift 2
@@ -56,8 +74,16 @@ while [[ $# -gt 0 ]]; do
       TARBALL_PATH="$2"
       shift 2
       ;;
+    --hexagon-tarball)
+      HEXAGON_TARBALL_PATH="$2"
+      shift 2
+      ;;
     --libs-dir)
       LIBS_DIR="$2"
+      shift 2
+      ;;
+    --htp-dir)
+      HTP_DIR="$2"
       shift 2
       ;;
     --out-dir)
@@ -66,6 +92,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --apk-filename)
       APK_FILENAME_OVERRIDE="$2"
+      shift 2
+      ;;
+    --hexagon-apk-filename)
+      HEXAGON_APK_FILENAME_OVERRIDE="$2"
       shift 2
       ;;
     --uncompressed)
@@ -77,7 +107,7 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     -h|--help)
-      sed -n '3,20p' "$0"
+      sed -n '3,24p' "$0"
       exit 0
       ;;
     *)
@@ -173,6 +203,14 @@ if [[ -n "${RESOLVE_SDK_TOOLS_DIR}" ]]; then
   exit 0
 fi
 
+case "${PACK_MODE}" in
+  base|hexagon|all) ;;
+  *)
+    echo "Unsupported --pack: ${PACK_MODE} (expected base, hexagon, or all)" >&2
+    exit 2
+    ;;
+esac
+
 case "${VARIANT}" in
   release|debug) ;;
   *)
@@ -182,7 +220,7 @@ case "${VARIANT}" in
 esac
 
 if [[ "${ABI}" != "arm64-v8a" ]]; then
-  echo "Unsupported --abi: ${ABI} (${SPLIT_NAME} currently supports arm64-v8a only)" >&2
+  echo "Unsupported --abi: ${ABI} (infer packs currently support arm64-v8a only)" >&2
   exit 2
 fi
 
@@ -250,61 +288,44 @@ sha256_of() {
   fi
 }
 
-TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "${TMP_DIR}"' EXIT
+validate_apk_filename() {
+  local name="$1"
+  if [[ ! "${name}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*\.apk$ || "${name}" == *".."* ]]; then
+    echo "Error: invalid APK filename (must be a bare .apk filename): ${name}" >&2
+    exit 2
+  fi
+}
 
-if [[ -z "${LIBS_DIR}" ]]; then
-  if [[ -z "${TARBALL_PATH}" ]]; then
-    CACHE_DIR="${LINGER_INFER_CACHE_DIR:-${ANDROID_DIR}/app/build/intermediates/infer-pack-cache}"
-    mkdir -p "${CACHE_DIR}"
-    TARBALL_PATH="${CACHE_DIR}/${LINGER_INFER_ARCHIVE_NAME}"
-    if [[ ! -f "${TARBALL_PATH}" ]] || [[ "$(sha256_of "${TARBALL_PATH}")" != "${LINGER_INFER_ARCHIVE_SHA256}" ]]; then
-      echo "==> Downloading pinned ${LINGER_INFER_ARCHIVE_NAME} (v${LINGER_INFER_ENGINE_VERSION})..."
-      part="${TARBALL_PATH}.part.$$"
-      curl -fsSL --retry 3 --connect-timeout 30 --max-time 300 -o "${part}" "${LINGER_INFER_ARCHIVE_URL}"
-      mv "${part}" "${TARBALL_PATH}"
+ensure_verified_tarball() {
+  local archive_name="$1"
+  local archive_url="$2"
+  local expected_sha="$3"
+  local override_path="$4"
+  local resolved="${override_path}"
+
+  if [[ -z "${resolved}" ]]; then
+    local cache_dir="${LINGER_INFER_CACHE_DIR:-${ANDROID_DIR}/app/build/intermediates/infer-pack-cache}"
+    mkdir -p "${cache_dir}"
+    resolved="${cache_dir}/${archive_name}"
+    if [[ ! -f "${resolved}" ]] || [[ "$(sha256_of "${resolved}")" != "${expected_sha}" ]]; then
+      echo "==> Downloading pinned ${archive_name} (v${LINGER_INFER_ENGINE_VERSION})..." >&2
+      local part="${resolved}.part.$$"
+      curl -fsSL --retry 3 --connect-timeout 30 --max-time 300 -o "${part}" "${archive_url}"
+      mv "${part}" "${resolved}"
     fi
   fi
 
-  ACTUAL_SHA256="$(sha256_of "${TARBALL_PATH}")"
-  if [[ "${ACTUAL_SHA256}" != "${LINGER_INFER_ARCHIVE_SHA256}" ]]; then
-    echo "Error: SHA-256 mismatch for ${TARBALL_PATH}" >&2
-    echo "  expected: ${LINGER_INFER_ARCHIVE_SHA256}" >&2
-    echo "  actual:   ${ACTUAL_SHA256}" >&2
+  local actual_sha
+  actual_sha="$(sha256_of "${resolved}")"
+  if [[ "${actual_sha}" != "${expected_sha}" ]]; then
+    echo "Error: SHA-256 mismatch for ${resolved}" >&2
+    echo "  expected: ${expected_sha}" >&2
+    echo "  actual:   ${actual_sha}" >&2
     exit 1
   fi
-  echo "OK: Verified ${LINGER_INFER_ARCHIVE_NAME} SHA-256 (${ACTUAL_SHA256})"
-
-  EXTRACT_DIR="${TMP_DIR}/extracted"
-  mkdir -p "${EXTRACT_DIR}"
-  tar -xzf "${TARBALL_PATH}" -C "${EXTRACT_DIR}"
-
-  LIBS_DIR="${TMP_DIR}/libs/${ABI}"
-  mkdir -p "${LIBS_DIR}"
-  for lib in liblinger_infer.so liblinger_infer_jni.so; do
-    found="$(find "${EXTRACT_DIR}" -type f -name "${lib}" | head -n 1)"
-    if [[ -z "${found}" || ! -s "${found}" ]]; then
-      echo "Error: ${lib} not found inside ${TARBALL_PATH}" >&2
-      exit 1
-    fi
-    cp "${found}" "${LIBS_DIR}/${lib}"
-  done
-fi
-
-REQUIRED_LIBS=(
-  "liblinger_infer.so"
-  "liblinger_infer_jni.so"
-)
-
-echo "==> Verifying 16 KB ELF page alignment, path-free DT_NEEDED, and zero libomp.so..."
-for lib in "${REQUIRED_LIBS[@]}"; do
-  lib_path="${LIBS_DIR}/${lib}"
-  if [[ ! -s "${lib_path}" ]]; then
-    echo "Error: missing native library: ${lib_path}" >&2
-    exit 1
-  fi
-  bash "${SCRIPT_DIR}/check-hybrid-v2.sh" --verify-elf "${lib_path}"
-done
+  echo "OK: Verified ${archive_name} SHA-256 (${actual_sha})" >&2
+  printf '%s\n' "${resolved}"
+}
 
 BADGING="$("${AAPT2}" dump badging "${BASE_APK}")"
 read -r PKG_NAME VERSION_CODE VERSION_NAME TARGET_SDK < <(
@@ -330,70 +351,6 @@ if [[ -z "${BASE_CERT_SHA256}" ]]; then
   echo "Error: failed to read signing certificate SHA-256 from ${BASE_APK}" >&2
   exit 1
 fi
-
-EXTRACT_NATIVE_LIBS="true"
-if [[ "${UNCOMPRESSED}" == "true" ]]; then
-  EXTRACT_NATIVE_LIBS="false"
-fi
-
-cat >"${TMP_DIR}/AndroidManifest.xml" <<XML
-<?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="${PKG_NAME}"
-    android:versionCode="${VERSION_CODE}"
-    android:versionName="${VERSION_NAME}"
-    split="${SPLIT_NAME}">
-    <uses-sdk android:minSdkVersion="${MIN_ANDROID_API}" android:targetSdkVersion="${TARGET_SDK}" />
-    <application
-        android:hasCode="false"
-        android:extractNativeLibs="${EXTRACT_NATIVE_LIBS}" />
-</manifest>
-XML
-
-echo "==> Linking ${SPLIT_NAME} Split APK manifest (${PKG_NAME} v${VERSION_NAME} code=${VERSION_CODE} minSdk=${MIN_ANDROID_API})..."
-"${AAPT2}" link \
-  --manifest "${TMP_DIR}/AndroidManifest.xml" \
-  -I "${ANDROID_JAR}" \
-  -o "${TMP_DIR}/split_proto.apk"
-
-python3 - "${TMP_DIR}/split_proto.apk" "${LIBS_DIR}" "${ABI}" "${TMP_DIR}/split_unsigned.apk" "${UNCOMPRESSED}" <<'PY'
-import os, sys, zipfile
-
-proto_apk, libs_dir, abi, out_apk, uncomp_raw = sys.argv[1:6]
-uncompressed = uncomp_raw == "true"
-lib_names = [
-    "liblinger_infer.so",
-    "liblinger_infer_jni.so",
-]
-fixed_time = (2020, 1, 1, 0, 0, 0)
-
-with zipfile.ZipFile(proto_apk, "r") as zin, zipfile.ZipFile(out_apk, "w") as zout:
-    for info in zin.infolist():
-        zi = zipfile.ZipInfo(info.filename, date_time=fixed_time)
-        zi.compress_type = info.compress_type
-        zout.writestr(zi, zin.read(info.filename))
-    for name in lib_names:
-        src = os.path.join(libs_dir, name)
-        with open(src, "rb") as f:
-            data = f.read()
-        zi = zipfile.ZipInfo(f"lib/{abi}/{name}", date_time=fixed_time)
-        zi.compress_type = zipfile.ZIP_STORED if uncompressed else zipfile.ZIP_DEFLATED
-        zout.writestr(zi, data)
-PY
-
-"${ZIPALIGN}" -f -P 16 4 "${TMP_DIR}/split_unsigned.apk" "${TMP_DIR}/split_aligned.apk"
-
-mkdir -p "${OUT_DIR}"
-if [[ -n "${APK_FILENAME_OVERRIDE}" ]]; then
-  if [[ ! "${APK_FILENAME_OVERRIDE}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*\.apk$ || "${APK_FILENAME_OVERRIDE}" == *".."* ]]; then
-    echo "Error: invalid --apk-filename (must be a bare .apk filename): ${APK_FILENAME_OVERRIDE}" >&2
-    exit 2
-  fi
-  APK_FILENAME="${APK_FILENAME_OVERRIDE}"
-else
-  APK_FILENAME="lingerx-android-infer-pack-base-${ABI}-v${VERSION_NAME}.apk"
-fi
-OUT_APK="${OUT_DIR}/${APK_FILENAME}"
 
 resolve_debug_keystore() {
   local candidates=()
@@ -465,29 +422,141 @@ if [[ -z "${KEYSTORE_PATH}" || ! -f "${KEYSTORE_PATH}" ]]; then
   exit 1
 fi
 
-echo "==> Signing ${APK_FILENAME}..."
-"${APKSIGNER}" sign \
-  --ks "${KEYSTORE_PATH}" \
-  --ks-pass "pass:${KEYSTORE_PASS}" \
-  --ks-key-alias "${KEY_ALIAS}" \
-  --key-pass "pass:${KEY_PASS}" \
-  --out "${OUT_APK}" \
-  "${TMP_DIR}/split_aligned.apk"
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "${TMP_DIR}"' EXIT
+mkdir -p "${OUT_DIR}"
 
-"${ZIPALIGN}" -c -P 16 4 "${OUT_APK}"
-SPLIT_CERT_SHA256="$("${APKSIGNER}" verify --print-certs "${OUT_APK}" | awk '/certificate SHA-256 digest:/ {print tolower($NF); exit}')"
-if [[ "${SPLIT_CERT_SHA256}" != "${BASE_CERT_SHA256}" ]]; then
-  echo "Error: split APK certificate (${SPLIT_CERT_SHA256}) does not match base APK (${BASE_CERT_SHA256})" >&2
-  exit 1
+EXTRACT_NATIVE_LIBS="true"
+if [[ "${UNCOMPRESSED}" == "true" ]]; then
+  EXTRACT_NATIVE_LIBS="false"
 fi
 
-bash "${SCRIPT_DIR}/check-hybrid-v2.sh" --verify-infer-pack "${OUT_APK}" "${ABI}"
+BUILT_SUMS_ENTRIES=()
 
-MANIFEST_FILENAME="infer-pack-base-manifest-${ABI}.json"
-MANIFEST_PATH="${OUT_DIR}/${MANIFEST_FILENAME}"
-SUMS_PATH="${OUT_DIR}/SHA256SUMS.txt"
+sign_and_verify_split_apk() {
+  local aligned_apk="$1"
+  local out_apk="$2"
+  echo "==> Signing $(basename "${out_apk}")..."
+  "${APKSIGNER}" sign \
+    --ks "${KEYSTORE_PATH}" \
+    --ks-pass "pass:${KEYSTORE_PASS}" \
+    --ks-key-alias "${KEY_ALIAS}" \
+    --key-pass "pass:${KEY_PASS}" \
+    --out "${out_apk}" \
+    "${aligned_apk}"
 
-python3 - "${OUT_APK}" "${LIBS_DIR}" "${PKG_NAME}" "${VERSION_NAME}" "${VERSION_CODE}" "${ABI}" "${MIN_ANDROID_API}" "${LINGER_INFER_ENGINE_VERSION}" "${LINGER_INFER_ARCHIVE_SHA256}" "${SPLIT_CERT_SHA256}" "${MANIFEST_PATH}" "${SUMS_PATH}" <<'PY'
+  "${ZIPALIGN}" -c -P 16 4 "${out_apk}"
+  local split_cert_sha
+  split_cert_sha="$("${APKSIGNER}" verify --print-certs "${out_apk}" | awk '/certificate SHA-256 digest:/ {print tolower($NF); exit}')"
+  if [[ "${split_cert_sha}" != "${BASE_CERT_SHA256}" ]]; then
+    echo "Error: split APK certificate (${split_cert_sha}) does not match base APK (${BASE_CERT_SHA256})" >&2
+    exit 1
+  fi
+}
+
+build_base_pack() {
+  local work_dir="${TMP_DIR}/base"
+  mkdir -p "${work_dir}"
+  local base_libs_dir="${LIBS_DIR}"
+
+  if [[ -z "${base_libs_dir}" ]]; then
+    local resolved_tarball
+    resolved_tarball="$(ensure_verified_tarball \
+      "${LINGER_INFER_ARCHIVE_NAME}" \
+      "${LINGER_INFER_ARCHIVE_URL}" \
+      "${LINGER_INFER_ARCHIVE_SHA256}" \
+      "${TARBALL_PATH}")"
+
+    local extract_dir="${work_dir}/extracted"
+    mkdir -p "${extract_dir}"
+    tar -xzf "${resolved_tarball}" -C "${extract_dir}"
+
+    base_libs_dir="${work_dir}/libs/${ABI}"
+    mkdir -p "${base_libs_dir}"
+    for lib in liblinger_infer.so liblinger_infer_jni.so; do
+      local found
+      found="$(find "${extract_dir}" -type f -name "${lib}" | head -n 1)"
+      if [[ -z "${found}" || ! -s "${found}" ]]; then
+        echo "Error: ${lib} not found inside ${resolved_tarball}" >&2
+        exit 1
+      fi
+      cp "${found}" "${base_libs_dir}/${lib}"
+    done
+  fi
+
+  echo "==> Verifying 16 KB ELF page alignment, path-free DT_NEEDED, and zero libomp.so (${BASE_SPLIT_NAME})..."
+  for lib in liblinger_infer.so liblinger_infer_jni.so; do
+    local lib_path="${base_libs_dir}/${lib}"
+    if [[ ! -s "${lib_path}" ]]; then
+      echo "Error: missing native library: ${lib_path}" >&2
+      exit 1
+    fi
+    bash "${SCRIPT_DIR}/check-hybrid-v2.sh" --verify-elf "${lib_path}"
+  done
+
+  cat >"${work_dir}/AndroidManifest.xml" <<XML
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="${PKG_NAME}"
+    android:versionCode="${VERSION_CODE}"
+    android:versionName="${VERSION_NAME}"
+    split="${BASE_SPLIT_NAME}">
+    <uses-sdk android:minSdkVersion="${MIN_ANDROID_API}" android:targetSdkVersion="${TARGET_SDK}" />
+    <application
+        android:hasCode="false"
+        android:extractNativeLibs="${EXTRACT_NATIVE_LIBS}" />
+</manifest>
+XML
+
+  echo "==> Linking ${BASE_SPLIT_NAME} Split APK manifest (${PKG_NAME} v${VERSION_NAME} code=${VERSION_CODE} minSdk=${MIN_ANDROID_API})..."
+  "${AAPT2}" link \
+    --manifest "${work_dir}/AndroidManifest.xml" \
+    -I "${ANDROID_JAR}" \
+    -o "${work_dir}/split_proto.apk"
+
+  python3 - "${work_dir}/split_proto.apk" "${base_libs_dir}" "${ABI}" "${work_dir}/split_unsigned.apk" "${UNCOMPRESSED}" <<'PY'
+import os, sys, zipfile
+
+proto_apk, libs_dir, abi, out_apk, uncomp_raw = sys.argv[1:6]
+uncompressed = uncomp_raw == "true"
+lib_names = [
+    "liblinger_infer.so",
+    "liblinger_infer_jni.so",
+]
+fixed_time = (2020, 1, 1, 0, 0, 0)
+
+with zipfile.ZipFile(proto_apk, "r") as zin, zipfile.ZipFile(out_apk, "w") as zout:
+    for info in zin.infolist():
+        zi = zipfile.ZipInfo(info.filename, date_time=fixed_time)
+        zi.compress_type = info.compress_type
+        zout.writestr(zi, zin.read(info.filename))
+    for name in lib_names:
+        src = os.path.join(libs_dir, name)
+        with open(src, "rb") as f:
+            data = f.read()
+        zi = zipfile.ZipInfo(f"lib/{abi}/{name}", date_time=fixed_time)
+        zi.compress_type = zipfile.ZIP_STORED if uncompressed else zipfile.ZIP_DEFLATED
+        zout.writestr(zi, data)
+PY
+
+  "${ZIPALIGN}" -f -P 16 4 "${work_dir}/split_unsigned.apk" "${work_dir}/split_aligned.apk"
+
+  local apk_filename
+  if [[ -n "${APK_FILENAME_OVERRIDE}" ]]; then
+    validate_apk_filename "${APK_FILENAME_OVERRIDE}"
+    apk_filename="${APK_FILENAME_OVERRIDE}"
+  else
+    apk_filename="lingerx-android-infer-pack-base-${ABI}-v${VERSION_NAME}.apk"
+  fi
+  local out_apk="${OUT_DIR}/${apk_filename}"
+
+  sign_and_verify_split_apk "${work_dir}/split_aligned.apk" "${out_apk}"
+  bash "${SCRIPT_DIR}/check-hybrid-v2.sh" --verify-infer-pack "${out_apk}" "${ABI}"
+
+  local manifest_filename="infer-pack-base-manifest-${ABI}.json"
+  local manifest_path="${OUT_DIR}/${manifest_filename}"
+
+  python3 - "${out_apk}" "${base_libs_dir}" "${PKG_NAME}" "${VERSION_NAME}" "${VERSION_CODE}" "${ABI}" "${MIN_ANDROID_API}" "${LINGER_INFER_ENGINE_VERSION}" "${LINGER_INFER_ARCHIVE_SHA256}" "${BASE_CERT_SHA256}" "${manifest_path}" <<'PY'
 import hashlib, json, os, sys
 
 (
@@ -502,8 +571,7 @@ import hashlib, json, os, sys
     upstream_sha,
     cert_sha,
     manifest_path,
-    sums_path,
-) = sys.argv[1:13]
+) = sys.argv[1:12]
 
 def sha256_file(path):
     h = hashlib.sha256()
@@ -547,12 +615,271 @@ with open(manifest_path, "w", encoding="utf-8") as f:
     json.dump(manifest, f, indent=2)
     f.write("\n")
 
-manifest_sha = sha256_file(manifest_path)
-with open(sums_path, "w", encoding="utf-8") as f:
-    f.write(f"{apk_sha}  {apk_name}\n")
-    f.write(f"{manifest_sha}  {os.path.basename(manifest_path)}\n")
-
-print(f"OK: Infer Pack Split APK built: {apk_path} ({apk_size:,} bytes, sha256={apk_sha})")
+print(f"OK: Base Infer Pack Split APK built: {apk_path} ({apk_size:,} bytes, sha256={apk_sha})")
 print(f"OK: Manifest written: {manifest_path}")
-print(f"OK: Checksums written: {sums_path}")
+PY
+
+  BUILT_SUMS_ENTRIES+=("${apk_filename}" "${manifest_filename}")
+}
+
+build_hexagon_pack() {
+  local work_dir="${TMP_DIR}/hexagon"
+  mkdir -p "${work_dir}"
+  local hex_libs_dir=""
+  local hex_htp_dir=""
+  local hex_manifest_src=""
+
+  if [[ -n "${LIBS_DIR}" && -n "${HTP_DIR}" && "${PACK_MODE}" == "hexagon" ]]; then
+    hex_libs_dir="${LIBS_DIR}"
+    hex_htp_dir="${HTP_DIR}"
+    hex_manifest_src="${HTP_DIR}/manifest.json"
+  else
+    local override_hex_tarball="${HEXAGON_TARBALL_PATH}"
+    if [[ -z "${override_hex_tarball}" && "${PACK_MODE}" == "hexagon" ]]; then
+      override_hex_tarball="${TARBALL_PATH}"
+    fi
+    local resolved_tarball
+    resolved_tarball="$(ensure_verified_tarball \
+      "${LINGER_INFER_HEXAGON_ARCHIVE_NAME}" \
+      "${LINGER_INFER_HEXAGON_ARCHIVE_URL}" \
+      "${LINGER_INFER_HEXAGON_ARCHIVE_SHA256}" \
+      "${override_hex_tarball}")"
+
+    local extract_dir="${work_dir}/extracted"
+    mkdir -p "${extract_dir}"
+    tar -xzf "${resolved_tarball}" -C "${extract_dir}"
+
+    hex_libs_dir="${work_dir}/libs/${ABI}"
+    hex_htp_dir="${work_dir}/htp"
+    mkdir -p "${hex_libs_dir}" "${hex_htp_dir}"
+
+    local plugin_found
+    plugin_found="$(find "${extract_dir}" -type f -name "libggml-hexagon.so" | head -n 1)"
+    if [[ -z "${plugin_found}" || ! -s "${plugin_found}" ]]; then
+      echo "Error: libggml-hexagon.so not found inside ${resolved_tarball}" >&2
+      exit 1
+    fi
+    cp "${plugin_found}" "${hex_libs_dir}/libggml-hexagon.so"
+
+    for skel in libggml-htp-v73.so libggml-htp-v75.so libggml-htp-v79.so libggml-htp-v81.so libggml-htp-v85.so; do
+      local skel_found
+      skel_found="$(find "${extract_dir}" -type f -name "${skel}" | head -n 1)"
+      if [[ -z "${skel_found}" || ! -s "${skel_found}" ]]; then
+        echo "Error: ${skel} not found inside ${resolved_tarball}" >&2
+        exit 1
+      fi
+      cp "${skel_found}" "${hex_htp_dir}/${skel}"
+    done
+
+    hex_manifest_src="$(find "${extract_dir}" -maxdepth 2 -type f -name "manifest.json" | head -n 1)"
+    if [[ -z "${hex_manifest_src}" || ! -s "${hex_manifest_src}" ]]; then
+      echo "Error: manifest.json not found inside ${resolved_tarball}" >&2
+      exit 1
+    fi
+    cp "${hex_manifest_src}" "${hex_htp_dir}/manifest.json"
+  fi
+
+  echo "==> Verifying 16 KB ELF page alignment, path-free DT_NEEDED, and zero libomp.so (${HEXAGON_SPLIT_NAME})..."
+  local plugin_path="${hex_libs_dir}/libggml-hexagon.so"
+  if [[ ! -s "${plugin_path}" ]]; then
+    echo "Error: missing Hexagon plugin library: ${plugin_path}" >&2
+    exit 1
+  fi
+  bash "${SCRIPT_DIR}/check-hybrid-v2.sh" --verify-elf "${plugin_path}"
+
+  cat >"${work_dir}/AndroidManifest.xml" <<XML
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="${PKG_NAME}"
+    android:versionCode="${VERSION_CODE}"
+    android:versionName="${VERSION_NAME}"
+    split="${HEXAGON_SPLIT_NAME}">
+    <uses-sdk android:minSdkVersion="${MIN_ANDROID_API}" android:targetSdkVersion="${TARGET_SDK}" />
+    <application
+        android:hasCode="false"
+        android:extractNativeLibs="${EXTRACT_NATIVE_LIBS}" />
+</manifest>
+XML
+
+  echo "==> Linking ${HEXAGON_SPLIT_NAME} Split APK manifest (${PKG_NAME} v${VERSION_NAME} code=${VERSION_CODE} minSdk=${MIN_ANDROID_API})..."
+  "${AAPT2}" link \
+    --manifest "${work_dir}/AndroidManifest.xml" \
+    -I "${ANDROID_JAR}" \
+    -o "${work_dir}/split_proto.apk"
+
+  python3 - "${work_dir}/split_proto.apk" "${hex_libs_dir}" "${hex_htp_dir}" "${ABI}" "${work_dir}/split_unsigned.apk" "${UNCOMPRESSED}" <<'PY'
+import os, sys, zipfile
+
+proto_apk, libs_dir, htp_dir, abi, out_apk, uncomp_raw = sys.argv[1:7]
+uncompressed = uncomp_raw == "true"
+fixed_time = (2020, 1, 1, 0, 0, 0)
+htp_files = [
+    "libggml-htp-v73.so",
+    "libggml-htp-v75.so",
+    "libggml-htp-v79.so",
+    "libggml-htp-v81.so",
+    "libggml-htp-v85.so",
+    "manifest.json",
+]
+
+with zipfile.ZipFile(proto_apk, "r") as zin, zipfile.ZipFile(out_apk, "w") as zout:
+    for info in zin.infolist():
+        zi = zipfile.ZipInfo(info.filename, date_time=fixed_time)
+        zi.compress_type = info.compress_type
+        zout.writestr(zi, zin.read(info.filename))
+
+    # ARM64 FastRPC host plugin goes under lib/<abi>/
+    plugin_src = os.path.join(libs_dir, "libggml-hexagon.so")
+    with open(plugin_src, "rb") as f:
+        plugin_data = f.read()
+    zi_plugin = zipfile.ZipInfo(f"lib/{abi}/libggml-hexagon.so", date_time=fixed_time)
+    zi_plugin.compress_type = zipfile.ZIP_STORED if uncompressed else zipfile.ZIP_DEFLATED
+    zout.writestr(zi_plugin, plugin_data)
+
+    # Hexagon QDSP6 skels + manifest.json MUST go under assets/htp/ (NEVER lib/<abi>/)
+    for name in htp_files:
+        src = os.path.join(htp_dir, name)
+        with open(src, "rb") as f:
+            data = f.read()
+        zi = zipfile.ZipInfo(f"assets/htp/{name}", date_time=fixed_time)
+        zi.compress_type = zipfile.ZIP_DEFLATED
+        zout.writestr(zi, data)
+PY
+
+  "${ZIPALIGN}" -f -P 16 4 "${work_dir}/split_unsigned.apk" "${work_dir}/split_aligned.apk"
+
+  local apk_filename
+  if [[ -n "${HEXAGON_APK_FILENAME_OVERRIDE}" ]]; then
+    validate_apk_filename "${HEXAGON_APK_FILENAME_OVERRIDE}"
+    apk_filename="${HEXAGON_APK_FILENAME_OVERRIDE}"
+  elif [[ "${PACK_MODE}" == "hexagon" && -n "${APK_FILENAME_OVERRIDE}" ]]; then
+    validate_apk_filename "${APK_FILENAME_OVERRIDE}"
+    apk_filename="${APK_FILENAME_OVERRIDE}"
+  else
+    apk_filename="lingerx-android-infer-pack-hexagon-${ABI}-v${VERSION_NAME}.apk"
+  fi
+  local out_apk="${OUT_DIR}/${apk_filename}"
+
+  sign_and_verify_split_apk "${work_dir}/split_aligned.apk" "${out_apk}"
+  bash "${SCRIPT_DIR}/check-hybrid-v2.sh" --verify-hexagon-pack "${out_apk}" "${ABI}"
+
+  local manifest_filename="infer-pack-hexagon-manifest-${ABI}.json"
+  local manifest_path="${OUT_DIR}/${manifest_filename}"
+
+  python3 - "${out_apk}" "${hex_libs_dir}" "${hex_htp_dir}" "${PKG_NAME}" "${VERSION_NAME}" "${VERSION_CODE}" "${ABI}" "${MIN_ANDROID_API}" "${LINGER_INFER_ENGINE_VERSION}" "${LINGER_INFER_HEXAGON_ARCHIVE_SHA256}" "${BASE_CERT_SHA256}" "${manifest_path}" <<'PY'
+import hashlib, json, os, sys
+
+(
+    apk_path,
+    libs_dir,
+    htp_dir,
+    pkg_name,
+    version_name,
+    version_code,
+    abi,
+    min_api,
+    engine_version,
+    upstream_sha,
+    cert_sha,
+    manifest_path,
+) = sys.argv[1:13]
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+apk_sha = sha256_file(apk_path)
+apk_size = os.path.getsize(apk_path)
+apk_name = os.path.basename(apk_path)
+
+plugin_path = os.path.join(libs_dir, "libggml-hexagon.so")
+libraries = [{
+    "name": "libggml-hexagon.so",
+    "size_bytes": os.path.getsize(plugin_path),
+    "sha256": sha256_file(plugin_path),
+}]
+
+htp_assets = []
+for name in (
+    "libggml-htp-v73.so",
+    "libggml-htp-v75.so",
+    "libggml-htp-v79.so",
+    "libggml-htp-v81.so",
+    "libggml-htp-v85.so",
+    "manifest.json",
+):
+    p = os.path.join(htp_dir, name)
+    htp_assets.append({
+        "name": f"assets/htp/{name}",
+        "size_bytes": os.path.getsize(p),
+        "sha256": sha256_file(p),
+    })
+
+manifest = {
+    "schema_version": 1,
+    "split_name": "infer_pack_hexagon_arm64",
+    "package_name": pkg_name,
+    "version_name": version_name,
+    "version_code": int(version_code),
+    "abi": abi,
+    "min_android_api": int(min_api),
+    "engine_version": engine_version,
+    "upstream_archive_sha256": upstream_sha,
+    "apk_filename": apk_name,
+    "apk_size_bytes": apk_size,
+    "apk_sha256": apk_sha,
+    "cert_sha256": cert_sha,
+    "min_page_align_bytes": 16384,
+    "libraries": libraries,
+    "htp_assets": htp_assets,
+}
+
+with open(manifest_path, "w", encoding="utf-8") as f:
+    json.dump(manifest, f, indent=2)
+    f.write("\n")
+
+print(f"OK: Hexagon Infer Pack Split APK built: {apk_path} ({apk_size:,} bytes, sha256={apk_sha})")
+print(f"OK: Manifest written: {manifest_path}")
+PY
+
+  BUILT_SUMS_ENTRIES+=("${apk_filename}" "${manifest_filename}")
+}
+
+case "${PACK_MODE}" in
+  base)
+    build_base_pack
+    ;;
+  hexagon)
+    build_hexagon_pack
+    ;;
+  all)
+    build_base_pack
+    build_hexagon_pack
+    ;;
+esac
+
+SUMS_PATH="${OUT_DIR}/SHA256SUMS.txt"
+python3 - "${OUT_DIR}" "${SUMS_PATH}" "${BUILT_SUMS_ENTRIES[@]}" <<'PY'
+import hashlib, os, sys
+
+out_dir = sys.argv[1]
+sums_path = sys.argv[2]
+entries = sys.argv[3:]
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+with open(sums_path, "w", encoding="utf-8") as f:
+    for name in entries:
+        p = os.path.join(out_dir, name)
+        f.write(f"{sha256_file(p)}  {name}\n")
+
+print(f"OK: Checksums written: {sums_path} ({len(entries)} entries)")
 PY

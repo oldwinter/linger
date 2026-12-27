@@ -3,9 +3,17 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { performance } from "node:perf_hooks";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
+import {
+  MAX_REPRO_COMMAND_LENGTH,
+  MAX_SUMMARY_LENGTH,
+  MAX_TITLE_LENGTH,
+  sanitizeReproCommand,
+  sanitizeTextPaths,
+} from "../formal-report-parser.mjs";
 import {
   buildDispatchPlan,
   computePriorityScore,
@@ -24,8 +32,10 @@ import {
   validateFinding,
 } from "./finding-schema.mjs";
 import {
+  adaptFormalVerificationBatch,
   adaptFormalVerificationResult,
   ingestFindings,
+  parseArguments,
   parseFindingsInput,
 } from "./ingest-findings.mjs";
 
@@ -395,6 +405,909 @@ describe("ingest-findings", () => {
     });
     assert.equal(nonBug.adapted, false);
     assert.equal(nonBug.skipped, true);
+  });
+
+  it("adapts formal-gate (TLC, TLA-ts, PR #2631 fields) and Tear batches into deterministic p0 formal-verify findings", () => {
+    const now = "2026-12-27T00:00:00.000Z";
+    const passingFormalGate = {
+      schemaVersion: 1,
+      startedAt: "2026-12-27T00:00:00.000Z",
+      models: [
+        {
+          id: "document-durability",
+          skill: ".agents/skills/document-durability",
+          command: ["/opt/homebrew/bin/node", "/abs/path/check.mjs"],
+          states: { distinct: 438, generated: 1021 },
+          coverage: "complete",
+          errors: [],
+          exitCode: 0,
+        },
+        {
+          id: "runner-operation-lifecycle",
+          skill: ".agents/skills/runner-operation-lifecycle",
+          states: { distinct: 87114, generated: 601484 },
+          coverage: "complete",
+          errors: [],
+          exitCode: 0,
+        },
+      ],
+      tlaTsModels: [
+        {
+          id: "pressure-cooldown",
+          script: "scripts/formal/tla-ts/models/pressureCooldown.tla.ts",
+          states: { generated: 37, distinct: 26, left: 0 },
+          coverage: "complete",
+          errors: [],
+          exitCode: 0,
+        },
+      ],
+    };
+
+    const greenGateBatch = adaptFormalVerificationBatch(passingFormalGate, {
+      now,
+    });
+    assert.deepEqual(greenGateBatch.errors, []);
+    assert.equal(greenGateBatch.findings.length, 0);
+    assert.equal(greenGateBatch.skippedNonBugCount, 3);
+
+    // Mixed formal-gate failures including PR #2631 verdict, leftOnQueue, and mutationChecks (array + object)
+    const failingFormalGate = {
+      ...passingFormalGate,
+      models: [
+        {
+          ...passingFormalGate.models[0],
+          exitCode: 1,
+          coverage: "incomplete",
+          verdict: "COUNTEREXAMPLE",
+          leftOnQueue: 4,
+          errors: ["missing PASS results: CommittedEditsPreserved"],
+        },
+        passingFormalGate.models[1],
+      ],
+      tlaTsModels: [
+        {
+          ...passingFormalGate.tlaTsModels[0],
+          states: { generated: 37, distinct: 26, left: 3 },
+          errors: ["state queue is not empty: 3"],
+          exitCode: 1,
+          coverage: "incomplete",
+        },
+      ],
+      mutationChecks: [
+        {
+          id: "document-durability",
+          mutationsManifest:
+            ".agents/skills/document-durability/mutations.json",
+          expectedMutations: 3,
+          killedMutations: 2,
+          verdict: "FAIL",
+          errors: ["only 2/3 mutations were killed"],
+          exitCode: 1,
+        },
+        {
+          id: "runner-operation-lifecycle",
+          expectedMutations: 2,
+          killedMutations: 2,
+          verdict: "PASS",
+          errors: [],
+          exitCode: 0,
+        },
+      ],
+    };
+
+    const gateBatch = adaptFormalVerificationBatch(failingFormalGate, { now });
+    assert.deepEqual(gateBatch.errors, []);
+    assert.equal(gateBatch.findings.length, 3);
+    assert.equal(gateBatch.skippedNonBugCount, 2);
+
+    for (const finding of gateBatch.findings) {
+      assert.equal(validateFinding(finding, { now }).valid, true);
+      assert.equal(finding.schema_version, SCHEMA_VERSION);
+      assert.equal(finding.severity, "p0");
+      assert.equal(finding.source, "formal-verify");
+      assert.equal(finding.autonomy_tier, "green");
+      assert.match(finding.id, /^[a-f0-9]{16}$/);
+      assert.ok(
+        !finding.repro_command.includes("/opt/homebrew"),
+        "repro_command must stay repo-relative and machine-independent",
+      );
+      assert.deepEqual(findingLabels(finding), [
+        "evolution:intake",
+        "severity:p0",
+        "tier:green",
+        "owner:evolver",
+        "source:formal-verify",
+      ]);
+    }
+    assert.match(gateBatch.findings[0].title, /document-durability/);
+    assert.match(gateBatch.findings[0].summary, /COUNTEREXAMPLE/);
+    assert.match(gateBatch.findings[0].summary, /leftOnQueue=4/);
+    assert.match(gateBatch.findings[1].title, /pressure-cooldown/);
+    assert.match(gateBatch.findings[2].title, /mutation check failed/);
+
+    // Deterministic fingerprint: rerunning with different state counts/error prose produces the same finding ID
+    const gateBatchRepeat = adaptFormalVerificationBatch(
+      {
+        ...failingFormalGate,
+        models: [
+          {
+            ...failingFormalGate.models[0],
+            states: { distinct: 999, generated: 2000 },
+            errors: ["different trace detail"],
+          },
+          passingFormalGate.models[1],
+        ],
+      },
+      { now: "2026-12-28T00:00:00.000Z" },
+    );
+    assert.equal(gateBatchRepeat.findings[0].id, gateBatch.findings[0].id);
+
+    // Top-level ok: false fallback with zero failing entries
+    const okFalseFallback = adaptFormalVerificationBatch(
+      { ok: false, models: [], tlaTsModels: [] },
+      { now },
+    );
+    assert.deepEqual(okFalseFallback.errors, []);
+    assert.equal(okFalseFallback.findings.length, 1);
+    assert.equal(okFalseFallback.findings[0].severity, "p0");
+    assert.equal(okFalseFallback.findings[0].source, "formal-verify");
+
+    // Top-level object mutationChecks failure
+    const objMutationFail = adaptFormalVerificationBatch(
+      { ...passingFormalGate, mutationChecks: { ok: false, failed: 2 } },
+      { now },
+    );
+    assert.deepEqual(objMutationFail.errors, []);
+    assert.equal(objMutationFail.findings.length, 1);
+    assert.equal(objMutationFail.skippedNonBugCount, 3);
+    assert.match(objMutationFail.findings[0].summary, /failed=2/);
+
+    // Empty formal-gate without ok:false fails closed with an error
+    const emptyGate = adaptFormalVerificationBatch(
+      { models: [], tlaTsModels: [] },
+      { now },
+    );
+    assert.equal(emptyGate.findings.length, 0);
+    assert.ok(emptyGate.errors.length > 0);
+
+    // Tear --formal-out passing, failing, mixed, and single-entry payloads
+    const tearSuitePass = {
+      schema_version: 1,
+      runner: "evolution/guards/run-tear-suite.mjs",
+      discovered_models: 2,
+      executed_models: 2,
+      passed_models: 2,
+      failed_models: 0,
+      masked_models: 0,
+      tla_violations: 0,
+      results: [
+        {
+          id: "model-queue",
+          target:
+            "apps/node-services/src/agent/runner-gateway/model-queue.tear.ts",
+          status: "pass",
+          passed: true,
+          runs: 200,
+          failed_runs: 0,
+        },
+        {
+          id: "savings-ledger",
+          target: "apps/node-services/src/hybrid-router/savings-ledger.tear.ts",
+          status: "pass",
+          passed: true,
+          runs: 200,
+          failed_runs: 0,
+        },
+      ],
+    };
+    const tearGreen = adaptFormalVerificationBatch(tearSuitePass, { now });
+    assert.deepEqual(tearGreen.errors, []);
+    assert.equal(tearGreen.findings.length, 0);
+    assert.equal(tearGreen.skippedNonBugCount, 2);
+
+    const tearSuiteMixed = {
+      ...tearSuitePass,
+      passed_models: 1,
+      failed_models: 1,
+      tla_violations: 1,
+      results: [
+        tearSuitePass.results[0],
+        {
+          ...tearSuitePass.results[1],
+          status: "violated",
+          passed: false,
+          failed_runs: 1,
+          replay_token: "tpbt1_run_a",
+          failure_name: "disk-ref-model-matches-memory",
+          failure_message: "expected claude, observed gpt-5",
+        },
+      ],
+    };
+    const tearMixedBatch = adaptFormalVerificationBatch(tearSuiteMixed, {
+      now,
+    });
+    assert.deepEqual(tearMixedBatch.errors, []);
+    assert.equal(tearMixedBatch.findings.length, 1);
+    assert.equal(tearMixedBatch.skippedNonBugCount, 1);
+    assert.equal(tearMixedBatch.findings[0].severity, "p0");
+    assert.equal(tearMixedBatch.findings[0].source, "formal-verify");
+    assert.equal(tearMixedBatch.findings[0].autonomy_tier, "green");
+    assert.match(tearMixedBatch.findings[0].title, /tear\/savings-ledger/);
+    assert.match(
+      tearMixedBatch.findings[0].title,
+      /disk-ref-model-matches-memory/,
+    );
+    assert.deepEqual(tearMixedBatch.findings[0].evidence_paths, [
+      "apps/node-services/src/hybrid-router/savings-ledger.tear.ts",
+    ]);
+
+    // Same Tear model/assertion with a different replay_token produces identical dedupe ID
+    const singleTearFail = adaptFormalVerificationBatch(
+      {
+        id: "savings-ledger",
+        target: "apps/node-services/src/hybrid-router/savings-ledger.tear.ts",
+        status: "violated",
+        passed: false,
+        runs: 50,
+        failed_runs: 2,
+        replay_token: "tpbt1_run_b",
+        failure_name: "disk-ref-model-matches-memory",
+        failure_message: "different seed failure",
+      },
+      { now },
+    );
+    assert.deepEqual(singleTearFail.errors, []);
+    assert.equal(singleTearFail.findings.length, 1);
+    assert.equal(singleTearFail.findings[0].id, tearMixedBatch.findings[0].id);
+
+    // Mixed array containing formal-gate + Tear + legacy updated_bug + legacy pass
+    const combinedBatch = adaptFormalVerificationBatch(
+      [
+        passingFormalGate,
+        tearSuiteMixed,
+        {
+          suite: "document-durability",
+          status: "updated_bug",
+          invariant: "CommittedEditsPreserved",
+          repro_command:
+            "node .agents/skills/document-durability/scripts/check.mjs",
+        },
+        {
+          suite: "runner-operation-lifecycle",
+          status: "pass",
+          invariant: "ProbeIsolation",
+        },
+      ],
+      { now },
+    );
+    assert.deepEqual(combinedBatch.errors, []);
+    assert.equal(combinedBatch.findings.length, 2);
+    assert.equal(combinedBatch.skippedNonBugCount, 5);
+  });
+
+  it("supports repeatable --from-formal-result CLI flags for combined formal-gate and Tear reports", () => {
+    const parsed = parseArguments([
+      "--from-formal-result",
+      "gate.json",
+      "--from-formal-result",
+      "tear.json",
+      "--dry-run",
+      "--json",
+    ]);
+    assert.deepEqual(parsed.fromFormalResults, ["gate.json", "tear.json"]);
+
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "lingerx-formal-cli-"));
+    try {
+      const existingIssuesPath = path.join(tmpDir, "empty-issues.json");
+      const gatePath = path.join(tmpDir, "formal-gate.json");
+      const tearPath = path.join(tmpDir, "tear-formal.json");
+      writeFileSync(existingIssuesPath, "[]", "utf8");
+      writeFileSync(
+        gatePath,
+        JSON.stringify({
+          schemaVersion: 1,
+          startedAt: "2026-12-27T00:00:00.000Z",
+          models: [
+            {
+              id: "document-durability",
+              skill: ".agents/skills/document-durability",
+              coverage: "incomplete",
+              errors: ["CommittedEditsPreserved violated"],
+              exitCode: 1,
+            },
+          ],
+          tlaTsModels: [
+            {
+              id: "pressure-cooldown",
+              script: "scripts/formal/tla-ts/models/pressureCooldown.tla.ts",
+              states: { generated: 37, distinct: 26, left: 0 },
+              coverage: "complete",
+              errors: [],
+              exitCode: 0,
+            },
+          ],
+        }),
+        "utf8",
+      );
+      writeFileSync(
+        tearPath,
+        JSON.stringify({
+          schema_version: 1,
+          runner: "evolution/guards/run-tear-suite.mjs",
+          discovered_models: 2,
+          executed_models: 2,
+          passed_models: 1,
+          failed_models: 1,
+          tla_violations: 1,
+          results: [
+            {
+              id: "model-queue",
+              target:
+                "apps/node-services/src/agent/runner-gateway/model-queue.tear.ts",
+              status: "pass",
+              passed: true,
+              runs: 20,
+              failed_runs: 0,
+            },
+            {
+              id: "download",
+              target: "packages/local-installation/src/download.tear.ts",
+              status: "violated",
+              passed: false,
+              runs: 20,
+              failed_runs: 1,
+              failure_name: "checksum-invariant",
+              failure_message: "digest mismatch",
+            },
+          ],
+        }),
+        "utf8",
+      );
+
+      const stdout = execFileSync(
+        process.execPath,
+        [
+          INGEST_CLI,
+          "--from-formal-result",
+          gatePath,
+          "--from-formal-result",
+          tearPath,
+          "--existing-issues",
+          existingIssuesPath,
+          "--dry-run",
+          "--json",
+          "--now",
+          "2026-12-27T00:00:00.000Z",
+        ],
+        { encoding: "utf8" },
+      );
+      const report = JSON.parse(stdout);
+      assert.equal(report.counts.total, 2);
+      assert.equal(report.counts.planned_create, 2);
+      assert.equal(report.counts.skipped_non_bug, 2);
+      assert.equal(report.counts.invalid, 0);
+      assert.ok(
+        report.results.every(
+          (item) =>
+            item.severity === "p0" &&
+            item.source === "formal-verify" &&
+            item.autonomy_tier === "green",
+        ),
+      );
+
+      // P3-1 CLI compatibility: model_drift single items skip cleanly (exit 0) without aborting the batch.
+      const driftPath = path.join(tmpDir, "drift.json");
+      writeFileSync(
+        driftPath,
+        JSON.stringify([
+          { id: "m", status: "model_drift" },
+          { target: "apps/web/src/x.tear.ts", status: "model_drift" },
+        ]),
+        "utf8",
+      );
+      const driftStdout = execFileSync(
+        process.execPath,
+        [
+          INGEST_CLI,
+          "--from-formal-result",
+          driftPath,
+          "--existing-issues",
+          existingIssuesPath,
+          "--dry-run",
+          "--json",
+          "--now",
+          "2026-12-27T00:00:00.000Z",
+        ],
+        { encoding: "utf8" },
+      );
+      const driftReport = JSON.parse(driftStdout);
+      assert.equal(driftReport.counts.total, 0);
+      assert.equal(driftReport.counts.skipped_non_bug, 2);
+      assert.equal(driftReport.counts.invalid, 0);
+
+      // P3-2 CLI fail-closed: malformed mutationChecks exits 1 instead of silently skipping.
+      const badMutationPath = path.join(tmpDir, "bad-mutation.json");
+      writeFileSync(
+        badMutationPath,
+        JSON.stringify({
+          models: [
+            {
+              id: "document-durability",
+              coverage: "complete",
+              errors: [],
+              exitCode: 0,
+            },
+          ],
+          tlaTsModels: [],
+          mutationChecks: [{}],
+        }),
+        "utf8",
+      );
+      assert.throws(
+        () =>
+          execFileSync(
+            process.execPath,
+            [
+              INGEST_CLI,
+              "--from-formal-result",
+              badMutationPath,
+              "--existing-issues",
+              existingIssuesPath,
+              "--dry-run",
+              "--json",
+            ],
+            { encoding: "utf8", stdio: "pipe" },
+          ),
+        (err) => err.status === 1,
+      );
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("prevents fingerprint collisions for missing failure_name or unnamed models (P3-3) while staying deterministic", () => {
+    const now = "2026-12-27T07:00:00.000Z";
+    const tearSameModelDiffMsg = adaptFormalVerificationBatch(
+      {
+        results: [
+          {
+            id: "model-queue",
+            target:
+              "apps/node-services/src/agent/runner-gateway/model-queue.tear.ts",
+            status: "violated",
+            passed: false,
+            failed_runs: 1,
+            failure_message:
+              "expected leases >= 0 at 2026-12-27T07:00:01Z token tpbt1_abc123 in /Users/alice/secret/debug.log",
+          },
+          {
+            id: "model-queue",
+            target:
+              "apps/node-services/src/agent/runner-gateway/model-queue.tear.ts",
+            status: "violated",
+            passed: false,
+            failed_runs: 1,
+            failure_message:
+              "deadlock on waiter drain at 2026-12-27T07:00:02Z token tpbt1_xyz789",
+          },
+        ],
+      },
+      { now },
+    );
+    assert.deepEqual(tearSameModelDiffMsg.errors, []);
+    assert.equal(tearSameModelDiffMsg.findings.length, 2);
+    assert.notEqual(
+      tearSameModelDiffMsg.findings[0].id,
+      tearSameModelDiffMsg.findings[1].id,
+      "distinct failure_message violations without failure_name must not collide",
+    );
+
+    // Re-running the first failure with a new timestamp, replay token, and host path yields the exact same ID.
+    const rerunFirst = adaptFormalVerificationBatch(
+      {
+        id: "model-queue",
+        target:
+          "apps/node-services/src/agent/runner-gateway/model-queue.tear.ts",
+        status: "violated",
+        passed: false,
+        failed_runs: 3,
+        failure_message:
+          "expected leases >= 0 at 2026-12-28T11:22:33Z token tpbt1_different99 in /Users/bob/other/debug.log",
+      },
+      { now: "2026-12-28T11:22:33.000Z" },
+    );
+    assert.deepEqual(rerunFirst.errors, []);
+    assert.equal(rerunFirst.findings.length, 1);
+    assert.equal(
+      rerunFirst.findings[0].id,
+      tearSameModelDiffMsg.findings[0].id,
+    );
+
+    // Two unnamed formal-gate models must not collapse to the same finding ID.
+    const unnamedGate = {
+      models: [
+        { exitCode: 1, coverage: "incomplete", errors: ["invariant A broke"] },
+        { exitCode: 1, coverage: "incomplete", errors: ["invariant B broke"] },
+      ],
+      tlaTsModels: [],
+    };
+    const unnamedRun1 = adaptFormalVerificationBatch(unnamedGate, { now });
+    const unnamedRun2 = adaptFormalVerificationBatch(unnamedGate, { now });
+    assert.deepEqual(unnamedRun1.errors, []);
+    assert.equal(unnamedRun1.findings.length, 2);
+    assert.notEqual(unnamedRun1.findings[0].id, unnamedRun1.findings[1].id);
+    assert.equal(unnamedRun1.findings[0].id, unnamedRun2.findings[0].id);
+    assert.equal(unnamedRun1.findings[1].id, unnamedRun2.findings[1].id);
+  });
+
+  it("strips host absolute paths and enforces deterministic length caps on oversized inputs (P3-4)", () => {
+    const now = "2026-12-27T07:00:00.000Z";
+    const hugeTailA = `${"x".repeat(200_000)}-tail-alpha`;
+    const hugeTailB = `${"x".repeat(200_000)}-tail-beta`;
+
+    const hostileBatch = adaptFormalVerificationBatch(
+      [
+        {
+          schemaVersion: 1,
+          models: [
+            {
+              id: "/Users/alice/secret/custom-model",
+              skill: "/Users/alice/linger/.agents/skills/document-durability",
+              script: "/abs/host/run-check.mjs",
+              repro_command: "/opt/homebrew/bin/node /abs/host/run-check.mjs",
+              patch_path: "/Users/alice/secret/counterexample.patch",
+              evidence_paths: [
+                "C:\\Users\\bob\\secret\\dump.log",
+                "/Users/alice/linger/apps/web/src/room.tsx",
+                "\\\\fileserver\\share\\private.key",
+              ],
+              coverage: "incomplete",
+              exitCode: 1,
+              errors: [
+                "boom at /Users/alice/secret/trace.log and C:\\Users\\bob\\secret\\stack.txt",
+                hugeTailA,
+              ],
+            },
+          ],
+          tlaTsModels: [],
+        },
+        {
+          id: "tear-oversized",
+          target: "/abs/private/dir/leak.tear.ts",
+          status: "violated",
+          passed: false,
+          failed_runs: 1,
+          repro_command: `node /Users/alice/secret/runner.mjs ${"a".repeat(2000)}`,
+          failure_message: hugeTailA,
+          evidence_paths: [
+            "/Users/alice/secret/tear.log",
+            "C:\\Windows\\System32\\cmd.exe",
+          ],
+        },
+        {
+          id: "tear-oversized",
+          target: "/abs/private/dir/leak.tear.ts",
+          status: "violated",
+          passed: false,
+          failed_runs: 1,
+          failure_message: hugeTailB,
+        },
+      ],
+      { now },
+    );
+
+    assert.deepEqual(hostileBatch.errors, []);
+    assert.equal(hostileBatch.findings.length, 3);
+
+    const forbiddenPatterns = [
+      "/Users/",
+      "/abs/",
+      "/opt/homebrew",
+      "C:\\",
+      "\\\\fileserver",
+    ];
+    for (const finding of hostileBatch.findings) {
+      assert.equal(validateFinding(finding, { now }).valid, true);
+      assert.ok(
+        finding.title.length <= MAX_TITLE_LENGTH,
+        `title length ${finding.title.length} exceeds ${MAX_TITLE_LENGTH}`,
+      );
+      assert.ok(
+        finding.summary.length <= MAX_SUMMARY_LENGTH,
+        `summary length ${finding.summary.length} exceeds ${MAX_SUMMARY_LENGTH}`,
+      );
+      assert.ok(
+        finding.repro_command.length <= MAX_REPRO_COMMAND_LENGTH,
+        `repro_command length ${finding.repro_command.length} exceeds ${MAX_REPRO_COMMAND_LENGTH}`,
+      );
+      const rendered = renderFindingIssueBody(finding);
+      for (const pattern of forbiddenPatterns) {
+        assert.equal(
+          finding.title.includes(pattern),
+          false,
+          `title leaked host path ${pattern}: ${finding.title}`,
+        );
+        assert.equal(
+          finding.summary.includes(pattern),
+          false,
+          `summary leaked host path ${pattern}: ${finding.summary}`,
+        );
+        assert.equal(
+          finding.repro_command.includes(pattern),
+          false,
+          `repro_command leaked host path ${pattern}: ${finding.repro_command}`,
+        );
+        assert.equal(
+          finding.evidence_paths.some((p) => p.includes(pattern)),
+          false,
+          `evidence_paths leaked host path ${pattern}: ${JSON.stringify(finding.evidence_paths)}`,
+        );
+        assert.equal(
+          rendered.includes(pattern),
+          false,
+          `rendered issue body leaked host path ${pattern}`,
+        );
+      }
+    }
+
+    // Repo-scoped absolute path inside evidence_paths and skill normalized cleanly to repo-relative form.
+    assert.ok(
+      hostileBatch.findings[0].evidence_paths.includes("apps/web/src/room.tsx"),
+    );
+    assert.ok(
+      hostileBatch.findings[0].evidence_paths.includes(
+        ".agents/skills/document-durability/scripts/check.mjs",
+      ),
+    );
+    // Two 200k-char failure messages differing only at the tail still produce distinct fingerprints.
+    assert.notEqual(hostileBatch.findings[1].id, hostileBatch.findings[2].id);
+  });
+
+  it("preserves non-file URLs while stripping multi-slash, spaced, Unicode, quoted, UNC, and file: host paths without ReDoS (N-P3-1)", () => {
+    const cases = [
+      [
+        "url http://127.0.0.1:3000/a/b failed",
+        "url http://127.0.0.1:3000/a/b failed",
+      ],
+      [
+        "see https://github.com/oldwinter/linger/pull/2675 and ws://127.0.0.1:8080/rtc and wss://example.com/ws",
+        "see https://github.com/oldwinter/linger/pull/2675 and ws://127.0.0.1:8080/rtc and wss://example.com/ws",
+      ],
+      ["file:///Users/me/secret.txt", "secret.txt"],
+      ["file:///Users/John Doe/secret.txt", "secret.txt"],
+      ["file://localhost/Users/me/secret.txt", "secret.txt"],
+      ["file:/Users/me/secret.txt", "secret.txt"],
+      ["file:///C:/Users/John Doe/secret.txt", "secret.txt"],
+      [
+        "file:///Users/me/linger/apps/web/src/room.tsx",
+        "apps/web/src/room.tsx",
+      ],
+      [
+        "file://localhost/Users/me/linger/apps/web/src/room.tsx",
+        "apps/web/src/room.tsx",
+      ],
+      ["crash at ///Users/alice/secret/x.log", "crash at x.log"],
+      ["//server/share/secret.log", "secret.log"],
+      ["/srv/My Folder/secret.txt", "secret.txt"],
+      ["/Users/John Doe/secret/file.ts", "file.ts"],
+      ["/Users/John Doe/My Secret Dir/file.ts", "file.ts"],
+      ["/Users/a b c d e/file.ts", "file.ts"],
+      ["/data/a b c d e/f.log", "f.log"],
+      ["/Users/me/project+1/secret.tear.ts", "secret.tear.ts"],
+      ["/Users/café/secret.tear.ts", "secret.tear.ts"],
+      ["(see /Users/alice/app(1)/secret.log)", "(see secret.log)"],
+      ["C:\\Program Files (x86)\\My App\\secret\\app.exe", "app.exe"],
+      ["C:\\a b c d e\\x.txt", "x.txt"],
+      ["\\\\server\\My Share\\secret\\x.txt", "x.txt"],
+      ["/tmp/a/x.ts and /tmp/b/y.ts", "x.ts and y.ts"],
+      ["/tmp/a/x and /tmp/b/y", "x and y"],
+      ['see "/tmp/a/x.ts and /tmp/b/y.ts" now', 'see "x.ts and y.ts" now'],
+      [
+        "Failed at /srv/My Folder/secret.txt: boom",
+        "Failed at secret.txt: boom",
+      ],
+      [
+        "http://localhost:3000/a/b and file:///Users/John Doe/secret.txt",
+        "http://localhost:3000/a/b and secret.txt",
+      ],
+      ["path:/Users/alice/secret.txt", "path:secret.txt"],
+      ["user@/Users/alice/secret.txt", "user@secret.txt"],
+      ["failed\uff1a/Users/alice/secret.txt", "failed\uff1asecret.txt"],
+      ["failed\u2192/Users/alice/secret.txt", "failed\u2192secret.txt"],
+      ["caf\u00e9/sub/file.ts", "caf\u00e9/sub/file.ts"],
+    ];
+
+    for (const [input, expected] of cases) {
+      assert.equal(sanitizeTextPaths(input), expected);
+    }
+
+    // Quoted and unquoted spaced paths in repro_command never bypass sanitization.
+    assert.equal(
+      sanitizeReproCommand('cat "/Users/John Doe/secret/a.txt"', ""),
+      'cat "a.txt"',
+    );
+    assert.equal(
+      sanitizeReproCommand(
+        'cat "/Users/John Doe/secret/a.txt"',
+        "pnpm formal:check",
+      ),
+      "pnpm formal:check",
+    );
+    assert.equal(
+      sanitizeReproCommand("cat /srv/My Folder/secret.txt", ""),
+      "cat secret.txt",
+    );
+    assert.equal(
+      sanitizeReproCommand(
+        "cat /srv/My Folder/secret.txt",
+        "pnpm formal:check",
+      ),
+      "pnpm formal:check",
+    );
+    assert.equal(
+      sanitizeReproCommand("cat file:///Users/John Doe/secret.txt", ""),
+      "cat secret.txt",
+    );
+    assert.equal(
+      sanitizeReproCommand(
+        'node "/Users/John Doe/linger/scripts/formal/formal-gate.mjs"',
+        "pnpm formal:check",
+      ),
+      'node "scripts/formal/formal-gate.mjs"',
+    );
+    assert.equal(
+      sanitizeReproCommand(
+        "node /srv/My Folder/linger/scripts/formal/formal-gate.mjs",
+        "pnpm formal:check",
+      ),
+      "node scripts/formal/formal-gate.mjs",
+    );
+
+    // 300k-character adversarial stress inputs complete in linear time without ReDoS (< 500ms CI-safe bound).
+    sanitizeTextPaths("/tmp/warmup/file.txt");
+    const stressInputs = [
+      "x".repeat(300_000),
+      "/".repeat(300_000),
+      "\\".repeat(300_000),
+      `/a ${"word ".repeat(60_000)}`,
+      "/a ".repeat(100_000),
+      `\\\\s\\a ${"word ".repeat(60_000)}`,
+      `C:\\a ${"word ".repeat(60_000)}`,
+      `file:///a ${"word ".repeat(60_000)}`,
+      `/Users/${"a ".repeat(149_000)}a/x.ts`,
+      `/Users/${"a(1) ".repeat(60_000)}`,
+      "/tmp/a/b.ts ".repeat(25_000),
+      `"/a/b ${"x ".repeat(149_000)}"`,
+      "http://example.com/a ".repeat(14_500),
+    ];
+    for (const stress of stressInputs) {
+      const start = performance.now();
+      sanitizeTextPaths(stress);
+      const elapsedMs = performance.now() - start;
+      assert.ok(
+        elapsedMs < 500,
+        `sanitizeTextPaths took ${elapsedMs.toFixed(2)}ms (>= 500ms) on ${stress.length}-char stress input`,
+      );
+    }
+  });
+
+  it("routes top-level Tear wrappers carrying report through fail-closed normalization and resolves outer name (N-P2-3)", () => {
+    const now = "2026-12-27T07:45:00.000Z";
+    const failingWrappers = [
+      {
+        test: "m",
+        status: "pass",
+        report: { testId: "m", status: "pass", passed: false },
+      },
+      {
+        test: "m",
+        status: "pass",
+        report: { testId: "m", status: "fail" },
+      },
+      {
+        name: "m",
+        status: "pass",
+        report: { passed: false },
+      },
+      {
+        status: "pass",
+        report: {
+          testId: "m",
+          status: "fail",
+          passed: false,
+          failures: ["boom"],
+          verdict: "FAIL",
+          failedRuns: 2,
+          errors: ["boom"],
+        },
+      },
+      {
+        report: { testId: "m", status: "fail", passed: false },
+        ok: true,
+      },
+    ];
+
+    for (const payload of failingWrappers) {
+      const batch = adaptFormalVerificationBatch(payload, { now });
+      assert.deepEqual(batch.errors, []);
+      assert.equal(batch.skippedNonBugCount, 0);
+      assert.equal(batch.findings.length, 1);
+      assert.equal(batch.findings[0].severity, "p0");
+      assert.equal(batch.findings[0].source, "formal-verify");
+      assert.match(batch.findings[0].title, /tear\/m:/);
+      assert.equal(validateFinding(batch.findings[0], { now }).valid, true);
+    }
+
+    for (const badReport of ["bad", [], null]) {
+      const batch = adaptFormalVerificationBatch(
+        { test: "m", status: "pass", report: badReport },
+        { now },
+      );
+      assert.equal(batch.findings.length, 0);
+      assert.equal(batch.skippedNonBugCount, 0);
+      assert.ok(batch.errors.length > 0);
+    }
+
+    // Legacy updated_bug carrying a non-object report string or null remains compatible (R4 P3-2).
+    for (const legacyReport of ["artifacts/report.json", null]) {
+      const batch = adaptFormalVerificationBatch(
+        {
+          suite: "runner-operation-lifecycle",
+          status: "updated_bug",
+          invariant: "NoOrphanLease",
+          report: legacyReport,
+        },
+        { now },
+      );
+      assert.deepEqual(batch.errors, []);
+      assert.equal(batch.skippedNonBugCount, 0);
+      assert.equal(batch.findings.length, 1);
+      assert.equal(batch.findings[0].severity, "p0");
+      assert.equal(batch.findings[0].source, "formal-verify");
+      assert.equal(validateFinding(batch.findings[0], { now }).valid, true);
+    }
+  });
+
+  it("disambiguates unnamed models sharing a basename across distinct external absolute paths (N-P3-2)", () => {
+    const now = "2026-12-27T07:30:00.000Z";
+    const payload = {
+      results: [
+        {
+          target: "/tmp/a/model.tear.ts",
+          status: "violated",
+          passed: false,
+          failed_runs: 1,
+        },
+        {
+          target: "/tmp/b/model.tear.ts",
+          status: "violated",
+          passed: false,
+          failed_runs: 1,
+        },
+      ],
+    };
+    const firstRun = adaptFormalVerificationBatch(payload, { now });
+    const secondRun = adaptFormalVerificationBatch(payload, { now });
+
+    assert.deepEqual(firstRun.errors, []);
+    assert.equal(firstRun.findings.length, 2);
+    assert.notEqual(
+      firstRun.findings[0].id,
+      firstRun.findings[1].id,
+      "distinct external absolute paths with the same basename must not collide",
+    );
+    assert.equal(firstRun.findings[0].id, secondRun.findings[0].id);
+    assert.equal(firstRun.findings[1].id, secondRun.findings[1].id);
+    for (const finding of firstRun.findings) {
+      assert.match(finding.title, /model\.tear\.ts#[a-f0-9]{8}/);
+      assert.equal(finding.title.includes("/tmp/"), false);
+      assert.equal(finding.summary.includes("/tmp/"), false);
+      assert.equal(finding.repro_command.includes("/tmp/"), false);
+      assert.equal(
+        finding.evidence_paths.some((p) => p.includes("/tmp/")),
+        false,
+      );
+    }
   });
 
   it("ignores closed issues when deduplicating, supports Markdown-only bodies, and queries gh issue list when offline issues are omitted", () => {

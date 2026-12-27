@@ -211,4 +211,42 @@ describe("SavingsCockpitCard", () => {
     expect(firstRow?.className).toContain("grid-cols-2");
     expect(firstRow?.className).toContain("sm:table-row");
   });
+
+  it("renders a visible fallback label when referenceModelId does not match pricingModels and hides select for malformed options", () => {
+    const { rerender } = render(
+      <SavingsCockpitCard
+        onSelectReferenceModel={vi.fn()}
+        pricingModels={pricingModels}
+        snapshot={{
+          ...sampleSnapshot(),
+          referenceModelId: "claude-3-7-legacy",
+        }}
+      />,
+    );
+
+    const selector = screen.getByRole("combobox", {
+      name: "Select reference cloud pricing model",
+    });
+    expect(selector.textContent?.trim()).toBe("claude-3-7-legacy");
+
+    rerender(
+      <SavingsCockpitCard
+        onSelectReferenceModel={vi.fn()}
+        pricingModels={[
+          {
+            modelId: "",
+            displayName: "",
+            inputUsdPerMillion: 0,
+            outputUsdPerMillion: 0,
+          },
+        ]}
+        snapshot={sampleSnapshot()}
+      />,
+    );
+    expect(
+      screen.queryByRole("combobox", {
+        name: "Select reference cloud pricing model",
+      }),
+    ).toBeNull();
+  });
 });

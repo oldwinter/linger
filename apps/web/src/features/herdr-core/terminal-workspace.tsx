@@ -47,6 +47,8 @@ import { Button } from "@/components/ui/button";
 import { Icon, type IconSvgElement } from "@/components/ui/icon";
 import { Select, SelectItem } from "@/components/ui/select";
 import { useT } from "@/i18n/use-translation";
+import { uxCloseoutW9bMessages } from "@/i18n/ux-closeout-w9b.messages";
+import { compactAriaTarget } from "@/lib/aria-target";
 import { cn } from "@/lib/cn";
 import { isInsideXterm } from "@/lib/modal-presence";
 import { useStableTerminalLookup } from "./alma-ux-lingerx/conversation-stability";
@@ -1366,6 +1368,11 @@ export function TerminalWorkspace({
                 }
                 return sections;
               };
+              const paneTargetName = term
+                ? terminalDisplayName(term)
+                : pane.address;
+              const paneAriaTarget =
+                compactAriaTarget(paneTargetName, 60) || paneTargetName;
               const toolbarLeading = () => (
                 <div className="flex min-h-7 min-w-0 flex-1 items-center gap-1.5 overflow-hidden text-xs">
                   <button
@@ -1375,7 +1382,7 @@ export function TerminalWorkspace({
                     onClick={() => selectPane(pane.id)}
                     title={pane.cwd}
                   >
-                    {term ? terminalDisplayName(term) : pane.address}
+                    {paneTargetName}
                   </button>
                   {term ? (
                     <PaneMutePinBadges
@@ -1387,7 +1394,11 @@ export function TerminalWorkspace({
                   {term?.sleeping ? <SleepingPaneBadge /> : null}
                   {!isCompactPaneHeader && workItem && onOpenWorkItem ? (
                     <button
-                      className="max-w-24 truncate text-xs hover:underline"
+                      aria-label={t(
+                        uxCloseoutW9bMessages.paneOpenWorkItemTarget,
+                        { id: workItem, target: paneAriaTarget },
+                      )}
+                      className="max-w-24 truncate rounded text-xs hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                       type="button"
                       title={t(m.workItemBadge, { id: workItem })}
                       onClick={() => onOpenWorkItem(workItem)}
@@ -1407,9 +1418,13 @@ export function TerminalWorkspace({
                     >
                       {isLive ? (
                         <button
+                          aria-label={t(
+                            uxCloseoutW9bMessages.paneViewTerminalTarget,
+                            { target: paneAriaTarget },
+                          )}
                           aria-pressed={paneMode === "terminal"}
                           className={cn(
-                            "rounded text-[10px] font-medium transition-colors",
+                            "rounded text-[10px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
                             isCompactPaneHeader
                               ? "px-1 py-0.5"
                               : "px-1.5 py-0.5",
@@ -1425,9 +1440,13 @@ export function TerminalWorkspace({
                       ) : null}
                       {!isSimpleMode ? (
                         <button
+                          aria-label={t(
+                            uxCloseoutW9bMessages.paneViewChangesTarget,
+                            { target: paneAriaTarget },
+                          )}
                           aria-pressed={paneMode === "changes"}
                           className={cn(
-                            "inline-flex items-center gap-0.5 rounded text-[10px] font-medium transition-colors",
+                            "inline-flex items-center gap-0.5 rounded text-[10px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
                             isCompactPaneHeader
                               ? "px-1 py-0.5"
                               : "px-1.5 py-0.5",
@@ -1446,9 +1465,15 @@ export function TerminalWorkspace({
                         </button>
                       ) : null}
                       <button
+                        aria-label={t(
+                          supportsConversationView(term)
+                            ? uxCloseoutW9bMessages.paneViewConversationTarget
+                            : uxCloseoutW9bMessages.paneViewTranscriptTarget,
+                          { target: paneAriaTarget },
+                        )}
                         aria-pressed={paneMode === "transcript"}
                         className={cn(
-                          "rounded text-[10px] font-medium transition-colors",
+                          "rounded text-[10px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
                           isCompactPaneHeader ? "px-1 py-0.5" : "px-1.5 py-0.5",
                           paneMode === "transcript"
                             ? "bg-card text-foreground shadow-outline"
@@ -1467,9 +1492,6 @@ export function TerminalWorkspace({
                   ) : null}
                 </div>
               );
-              const paneTargetName = term
-                ? terminalDisplayName(term)
-                : pane.address;
               const toolbarTrailing = (
                 writable: boolean,
                 controls?: LazyXtermPaneControls,

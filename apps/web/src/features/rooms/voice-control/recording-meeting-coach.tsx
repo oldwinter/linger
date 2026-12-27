@@ -196,7 +196,8 @@ export function RecordingMeetingCoach({
       audioSourceMode: audioSource.sourceMode,
       transcript: transcriptItems.map((item) => ({
         id: item.id,
-        speaker: item.speakerLabel || item.speakerId || "Speaker",
+        speaker:
+          item.speakerLabel || item.speakerId || t(cm.livePageSpeakerFallback),
         text: item.text,
         timestampMs: item.createdAtMs,
       })),
@@ -342,7 +343,7 @@ export function RecordingMeetingCoach({
                     key={line.id}
                   >
                     <strong className="font-semibold text-app-ink">
-                      {`${line.speakerLabel || line.speakerId || "Speaker"}: `}
+                      {`${line.speakerLabel || line.speakerId || t(cm.livePageSpeakerFallback)}: `}
                     </strong>
                     <span>{line.text}</span>
                   </p>

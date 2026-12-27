@@ -61,7 +61,7 @@ describe("TeamHubLoginPage", () => {
       /allow cookies and site data/i,
     );
     const retry = screen.getByRole("button", { name: "Try again" });
-    expect(retry).toHaveFocus();
+    await waitFor(() => expect(retry).toHaveFocus());
     expect(retry).toHaveAccessibleDescription(/allow cookies and site data/i);
     expect(
       queryClient.getQueryState(enterpriseQueryKeys.publicSSOProviders()),

@@ -54,8 +54,19 @@ import { studioCommandDefinitions } from "./studio-commands.js";
 import { alchemyCommandDefinitions } from "./alchemy-commands.js";
 import { widgetsCommandDefinitions } from "./widgets-commands.js";
 import { briefingCommandDefinitions } from "./briefing-commands.js";
+import { pulseCommandDefinitions } from "./pulse-commands.js";
+import { whoamiCommandDefinitions } from "./whoami-commands.js";
+import { waitCommandDefinitions } from "./wait-commands.js";
+import { eventsCommandDefinitions } from "./events-commands.js";
 import { publicBusinessSchemas } from "./business-schemas.js";
 import { CliError } from "./errors.js";
+import {
+  GLOBAL_OUTPUT_OPTIONS,
+  hasOutputBudgetOptions,
+  parseFieldsFlag,
+  parseMaxTokensFlag,
+  type OutputBudgetOptions,
+} from "./output-budget.js";
 
 export const commandDefinitions: readonly CommandDefinition[] = [
   ...capabilitiesCommandDefinitions,
@@ -102,11 +113,16 @@ export const commandDefinitions: readonly CommandDefinition[] = [
   ...alchemyCommandDefinitions,
   ...widgetsCommandDefinitions,
   ...briefingCommandDefinitions,
+  ...pulseCommandDefinitions,
+  ...whoamiCommandDefinitions,
+  ...waitCommandDefinitions,
+  ...eventsCommandDefinitions,
 ];
 export interface DomainCommand {
   readonly route: "commands" | "schema" | "help";
   readonly body: Record<string, unknown>;
   readonly json: boolean;
+  readonly outputBudget?: OutputBudgetOptions;
   readonly descriptor: CommandDefinition;
   readonly arguments: CommandArguments;
   readonly target?: CommandTarget;
@@ -383,6 +399,7 @@ export async function parseDomainCommand(
   const parsed = parseArguments(
     args.slice(selected.command.length),
     commandOptions(selected),
+    GLOBAL_OUTPUT_OPTIONS,
   );
   const json = option(parsed, "--json") !== undefined;
   const base = { json, descriptor: selected, arguments: parsed };
@@ -399,19 +416,53 @@ export async function parseDomainCommand(
       );
     return { ...base, route: "schema", body: {} };
   }
+  const rawFields = option(parsed, "--fields");
+  const compact = option(parsed, "--compact") !== undefined;
+  const rawMaxTokens = option(parsed, "--max-tokens");
+  const outputBudget: OutputBudgetOptions = {
+    ...(rawFields !== undefined ? { fields: parseFieldsFlag(rawFields) } : {}),
+    ...(compact ? { compact: true } : {}),
+    ...(rawMaxTokens !== undefined
+      ? { maxTokens: parseMaxTokensFlag(rawMaxTokens) }
+      : {}),
+  };
+  const commandArgs: CommandArguments = hasOutputBudgetOptions(outputBudget)
+    ? {
+        positionals: parsed.positionals,
+        options: Object.fromEntries(
+          Object.entries(parsed.options).filter(
+            ([name]) => !Object.hasOwn(GLOBAL_OUTPUT_OPTIONS, name),
+          ),
+        ),
+        ordered: parsed.ordered.filter(
+          (item) => !Object.hasOwn(GLOBAL_OUTPUT_OPTIONS, item.name),
+        ),
+        ...(parsed.bareFlags ? { bareFlags: parsed.bareFlags } : {}),
+      }
+    : parsed;
   const selectedTarget = targetFromFlags(
-    parsed,
+    commandArgs,
     ["thread", "inbox"].filter(
       (type) => !selected.options[`--${type}`]?.repeatable,
     ),
   );
   const attempted = selectedTarget.target;
   dependencies.beforeNormalize?.(attempted);
+  const budgetField = hasOutputBudgetOptions(outputBudget)
+    ? { outputBudget }
+    : {};
   if (dependencies.syntaxOnly)
-    return { ...base, route: "commands", target: attempted, body: {} };
+    return {
+      ...base,
+      arguments: commandArgs,
+      ...budgetField,
+      route: "commands",
+      target: attempted,
+      body: {},
+    };
   const reader = createInputReader(dependencies);
-  const normalized = await selected.normalize(parsed, reader);
-  const operationId = option(parsed, "--operation-id");
+  const normalized = await selected.normalize(commandArgs, reader);
+  const operationId = option(commandArgs, "--operation-id");
   if (
     operationId !== undefined &&
     !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(operationId)
@@ -422,6 +473,8 @@ export async function parseDomainCommand(
     );
   return {
     ...base,
+    arguments: commandArgs,
+    ...budgetField,
     ...normalized,
     route: "commands",
     body: {
@@ -491,7 +544,7 @@ export async function commandSchema(
     cli: {
       usage: item.usage,
       arguments: item.arguments ?? [],
-      // `json` and `optionalValueMatches` are parser/help metadata only.
+      // `json`, `optionalValueMatches`, and `rejectLeadingHyphen` are parser/help metadata only.
       options: Object.fromEntries(
         Object.entries(
           commandOptions(item) as Record<string, CommandOption>,
@@ -501,6 +554,7 @@ export async function commandSchema(
             {
               json: _json,
               optionalValueMatches: _optionalValueMatches,
+              rejectLeadingHyphen: _rejectLeadingHyphen,
               ...option
             },
           ]) => [name, option],

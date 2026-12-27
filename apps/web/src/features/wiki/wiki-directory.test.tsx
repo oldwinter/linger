@@ -12,6 +12,7 @@ import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { ToastViewport } from "@/components/ui/toast";
 import { setLanguage } from "@/i18n/language";
 import { LibraryLayout } from "@/features/library/library-layout";
+import { InterfaceContext } from "@/features/rooms/interface-mode/workspace-context";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import {
   loggedInWikiRuntime,
@@ -1516,5 +1517,74 @@ describe("Wiki directory", () => {
     expect(
       screen.getByRole("navigation", { name: "Idea notes files" }),
     ).toBeVisible();
+  });
+
+  it("hides empty ADRs and Runbooks in Everyday Mode directory while keeping populated collections", async () => {
+    const runtime = await loggedInWikiRuntime();
+    const project = wikiDocument("alpha", "alpha", "wiki_page");
+    project.from[0]!.page_key = "projects/alpha.md";
+    serveWikiDocuments(runtime).mockResolvedValue({
+      items: [project],
+      page: { has_more: false },
+    });
+    const modeValue = {
+      ComposerTools: () => null,
+      Invitation: () => null,
+      busy: false,
+      choose: vi.fn(),
+      completed: vi.fn(),
+      createRoom: vi.fn(),
+      direct: true,
+      explore: vi.fn(),
+      inChat: false,
+      invitation: undefined,
+      invite: vi.fn(),
+      markExplored: vi.fn(),
+      openActions: vi.fn(),
+      openSearch: vi.fn(),
+      openSettings: vi.fn(),
+      pending: 0,
+      preview: false,
+      reason: undefined,
+      request: undefined,
+      returnToChat: vi.fn(),
+      rooms: [],
+      setRequest: vi.fn(),
+      showExplore: false,
+      simple: true,
+    };
+    const router = createMemoryRouter(
+      [
+        {
+          element: <LibraryLayout />,
+          children: [
+            {
+              path: "/t/:tenantId/library/wiki/:collection?",
+              element: <WikiCollectionPage />,
+            },
+          ],
+        },
+      ],
+      { initialEntries: ["/t/tenant-northstar/library/wiki"] },
+    );
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    queryClient.setQueryData(teamHubIdentityQueryKey, runtime.seed.identity);
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <InterfaceContext value={modeValue}>
+            <RouterProvider router={router} />
+          </InterfaceContext>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+    const nav = await screen.findByRole("navigation", {
+      name: "Wiki directory",
+    });
+    expect(within(nav).getByRole("link", { name: "Projects" })).toBeVisible();
+    expect(within(nav).queryByRole("link", { name: "ADRs" })).toBeNull();
+    expect(within(nav).queryByRole("link", { name: "Runbooks" })).toBeNull();
   });
 });

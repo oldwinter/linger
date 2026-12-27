@@ -1871,6 +1871,9 @@
       let isHovered = false;
       let isWindowFocused = true;
       let lastInteractionKey = "";
+      let openingInMain = false;
+      let pinRequestSeq = 0;
+      let isComposing = false;
       const cachedSummaryMedia = new Map();
 
       // Voice recording state
@@ -1892,6 +1895,35 @@
       let recordingStopTimer = 0;
 
       const api = () => window.lingerPointChatCard;
+
+      const runCardIpc = (call, showError = true) => {
+        try {
+          const pending = call?.();
+          if (pending && typeof pending.then === "function") {
+            void pending.catch(() => {
+              if (!showError) return;
+              localError = t("localActionFailed");
+              localErrorMicAction = false;
+              renderGuardBanner();
+              scheduleResize();
+            });
+          }
+        } catch {
+          if (!showError) return;
+          localError = t("localActionFailed");
+          localErrorMicAction = false;
+          renderGuardBanner();
+          scheduleResize();
+        }
+      };
+
+      const validObjectList = (items) =>
+        Array.isArray(items)
+          ? items.filter((item) => item !== null && typeof item === "object")
+          : [];
+
+      const validAgents = () => validObjectList(cardState.agents);
+      const validMessages = () => validObjectList(cardState.messages);
 
       const ICON_PATHS = {
         close: [
@@ -2101,7 +2133,7 @@
       };
 
       const selectedAgent = () => {
-        const list = Array.isArray(cardState.agents) ? cardState.agents : [];
+        const list = validAgents();
         if (cardState.selectedAgentActorId === "another-me") {
           return list.find((a) => a.isAnotherMe) || null;
         }
@@ -2111,7 +2143,7 @@
       };
 
       const availableLocalAgent = () => {
-        const list = Array.isArray(cardState.agents) ? cardState.agents : [];
+        const list = validAgents();
         return list.find((a) => a.isLocal && !a.blockedByAirgap) || null;
       };
 
@@ -2124,12 +2156,12 @@
         if (typeof cardState.agentsLoaded === "boolean") {
           return cardState.agentsLoaded;
         }
-        const list = Array.isArray(cardState.agents) ? cardState.agents : [];
+        const list = validAgents();
         return list.length > 0;
       };
 
       const resolveEffectiveTarget = (overrideTargetId) => {
-        const list = Array.isArray(cardState.agents) ? cardState.agents : [];
+        const list = validAgents();
         const loadingCatalog = isAgentsCatalogLoading();
         const rawOverride =
           overrideTargetId !== undefined
@@ -2329,9 +2361,7 @@
       };
 
       const latestAgentReplyText = () => {
-        const msgs = Array.isArray(cardState.messages)
-          ? cardState.messages
-          : [];
+        const msgs = validMessages();
         for (let i = msgs.length - 1; i >= 0; i -= 1) {
           if (msgs[i].role === "agent" || msgs[i].role === "assistant") {
             return String(msgs[i].body || "");
@@ -2379,7 +2409,7 @@
               if (href.startsWith("https://") || href.startsWith("http://")) {
                 a.addEventListener("click", (ev) => {
                   ev.preventDefault();
-                  void api()?.openExternalUrl?.(href);
+                  runCardIpc(() => api()?.openExternalUrl?.(href), false);
                 });
               }
               parent.appendChild(a);
@@ -2958,7 +2988,7 @@
             btn.className = "inline-cta";
             btn.textContent = t("enablePermission");
             btn.addEventListener("click", () => {
-              api()?.openPermission?.("screen_recording");
+              runCardIpc(() => api()?.openPermission?.("screen_recording"));
             });
             permBanner.appendChild(btn);
           }
@@ -3146,7 +3176,7 @@
             btn.addEventListener("click", () => {
               draftOverride = null;
               draftUndoSnapshot = null;
-              api()?.selectAgent?.(local.actorId);
+              runCardIpc(() => api()?.selectAgent?.(local.actorId));
             });
             guardBanner.appendChild(btn);
           }
@@ -3186,7 +3216,7 @@
             btn.className = "inline-cta";
             btn.textContent = t("openMicSettings");
             btn.addEventListener("click", () => {
-              api()?.openPermission?.("microphone");
+              runCardIpc(() => api()?.openPermission?.("microphone"));
             });
             guardBanner.appendChild(btn);
           }
@@ -3695,9 +3725,7 @@
           return;
         }
 
-        const msgs = Array.isArray(cardState.messages)
-          ? cardState.messages
-          : [];
+        const msgs = validMessages();
         const agent = selectedAgent();
         const agentName = agent?.displayName || t("agentLabel");
         const expandedKey = [...expandedMsgContextIds].sort().join(",");
@@ -3950,7 +3978,7 @@
         heading.textContent = t("selectAgentHeading");
         agentPopover.appendChild(heading);
 
-        const list = Array.isArray(cardState.agents) ? cardState.agents : [];
+        const list = validAgents();
         const currentId = selectedAgent()?.actorId;
         list.forEach((agent, idx) => {
           const item = document.createElement("button");
@@ -4002,7 +4030,7 @@
             ev.stopPropagation();
             draftOverride = null;
             closePopovers();
-            api()?.selectAgent?.(agent.actorId);
+            runCardIpc(() => api()?.selectAgent?.(agent.actorId));
           });
           agentPopover.appendChild(item);
         });
@@ -4025,7 +4053,7 @@
         const items = [
           {
             label: t("actionRepoint"),
-            run: () => api()?.repoint?.(),
+            run: () => runCardIpc(() => api()?.repoint?.()),
           },
           ...(latestAgentReplyText()
             ? [
@@ -4044,23 +4072,27 @@
               cardState.capture?.privacyExclusionPolicy === "no_screenshot" ||
               cardState.capture?.privacyExclusionPolicy === "block_all",
             run: () =>
-              api()?.toggleOption?.({
-                includeScreenshot: !cardState.includeScreenshot,
-              }),
+              runCardIpc(() =>
+                api()?.toggleOption?.({
+                  includeScreenshot: !cardState.includeScreenshot,
+                }),
+              ),
           },
           {
             label: t("actionToggleContext"),
             checked: Boolean(cardState.includeSurrounding),
             run: () =>
-              api()?.toggleOption?.({
-                includeSurrounding: !cardState.includeSurrounding,
-              }),
+              runCardIpc(() =>
+                api()?.toggleOption?.({
+                  includeSurrounding: !cardState.includeSurrounding,
+                }),
+              ),
           },
           { separator: true },
           {
             label: t("actionOpenSettings"),
             icon: "settings",
-            run: () => api()?.openSettings?.(),
+            run: () => runCardIpc(() => api()?.openSettings?.(), false),
           },
         ];
 
@@ -4315,10 +4347,33 @@
       });
 
       const handlePinToggle = () => {
-        const nextPinned = cardState.pinned === false;
+        const prevPinned = cardState.pinned !== false;
+        const nextPinned = !prevPinned;
+        const seq = ++pinRequestSeq;
         cardState = { ...cardState, pinned: nextPinned };
         renderTopStrip();
-        void api()?.setPinned?.(nextPinned);
+        try {
+          const pending = api()?.setPinned?.(nextPinned);
+          if (pending && typeof pending.then === "function") {
+            void pending.catch(() => {
+              if (seq !== pinRequestSeq) return;
+              cardState = { ...cardState, pinned: prevPinned };
+              localError = t("localActionFailed");
+              localErrorMicAction = false;
+              renderTopStrip();
+              renderGuardBanner();
+              scheduleResize();
+            });
+          }
+        } catch {
+          if (seq !== pinRequestSeq) return;
+          cardState = { ...cardState, pinned: prevPinned };
+          localError = t("localActionFailed");
+          localErrorMicAction = false;
+          renderTopStrip();
+          renderGuardBanner();
+          scheduleResize();
+        }
       };
       btnComposerPin?.addEventListener("click", handlePinToggle);
       btnChatPin?.addEventListener("click", handlePinToggle);
@@ -4336,18 +4391,25 @@
 
       btnToggleScreenshot.addEventListener("click", () => {
         if (btnToggleScreenshot.disabled) return;
-        api()?.toggleOption?.({
-          includeScreenshot: !cardState.includeScreenshot,
-        });
+        runCardIpc(() =>
+          api()?.toggleOption?.({
+            includeScreenshot: !cardState.includeScreenshot,
+          }),
+        );
       });
 
       btnToggleContext.addEventListener("click", () => {
-        api()?.toggleOption?.({
-          includeSurrounding: !cardState.includeSurrounding,
-        });
+        runCardIpc(() =>
+          api()?.toggleOption?.({
+            includeSurrounding: !cardState.includeSurrounding,
+          }),
+        );
       });
 
       const triggerOpenInMain = async () => {
+        if (openingInMain) return;
+        openingInMain = true;
+        btnOpenMain.disabled = true;
         localError = null;
         localErrorMicAction = false;
         try {
@@ -4361,14 +4423,21 @@
           localError = t("openInMainFailed");
           renderGuardBanner();
           scheduleResize();
+        } finally {
+          openingInMain = false;
+          btnOpenMain.disabled = false;
         }
       };
 
       btnComposerClose.addEventListener("click", () => api()?.close?.());
       btnChatClose.addEventListener("click", () => api()?.close?.());
       btnOpenMain.addEventListener("click", () => void triggerOpenInMain());
-      btnStop.addEventListener("click", () => api()?.cancelRun?.());
-      btnRepoint.addEventListener("click", () => api()?.repoint?.());
+      btnStop.addEventListener("click", () =>
+        runCardIpc(() => api()?.cancelRun?.()),
+      );
+      btnRepoint.addEventListener("click", () =>
+        runCardIpc(() => api()?.repoint?.()),
+      );
       btnMic.addEventListener("click", () => void toggleVoiceRecording());
       btnSend.addEventListener(
         "click",
@@ -4383,7 +4452,7 @@
           inspectorOpen = false;
           renderContextInspector();
         }
-        const currentIdx = (cardState.agents || []).findIndex(
+        const currentIdx = validAgents().findIndex(
           (a) => a.actorId === selectedAgent()?.actorId,
         );
         agentFocusIdx = currentIdx >= 0 ? currentIdx : 0;
@@ -4449,8 +4518,15 @@
         scheduleResize();
       });
 
+      document.addEventListener("compositionstart", () => {
+        isComposing = true;
+      });
+      document.addEventListener("compositionend", () => {
+        isComposing = false;
+      });
+
       document.addEventListener("keydown", (event) => {
-        if (event.isComposing || event.keyCode === 229) return;
+        if (event.isComposing || event.keyCode === 229 || isComposing) return;
         const mod = event.metaKey || event.ctrlKey;
         const lower = event.key.toLowerCase();
 
@@ -4470,7 +4546,7 @@
             return;
           }
           if (cardState.activeRun) {
-            api()?.cancelRun?.();
+            runCardIpc(() => api()?.cancelRun?.());
             return;
           }
           api()?.close?.();
@@ -4491,7 +4567,7 @@
 
         if (mod && event.shiftKey && lower === "p") {
           event.preventDefault();
-          api()?.repoint?.();
+          runCardIpc(() => api()?.repoint?.());
           return;
         }
 
@@ -4511,7 +4587,8 @@
         }
 
         if (agentPopoverOpen) {
-          const count = (cardState.agents || []).length;
+          const agentsList = validAgents();
+          const count = agentsList.length;
           if (count > 0 && event.key === "ArrowDown") {
             event.preventDefault();
             agentFocusIdx = (agentFocusIdx + 1) % count;
@@ -4526,10 +4603,10 @@
           }
           if (count > 0 && event.key === "Enter") {
             event.preventDefault();
-            const picked = cardState.agents[agentFocusIdx];
+            const picked = agentsList[agentFocusIdx];
             draftOverride = null;
             closePopovers();
-            if (picked) api()?.selectAgent?.(picked.actorId);
+            if (picked) runCardIpc(() => api()?.selectAgent?.(picked.actorId));
             promptInput.focus();
             return;
           }
@@ -4556,7 +4633,16 @@
         const prevSideChatId = cardState.sideChatId;
         const prevCaptureId = cardState.capture?.captureId ?? null;
         const prevPrivacyVersion = lastPrivacyRulesVersion;
-        cardState = { ...cardState, ...next };
+        cardState = {
+          ...cardState,
+          ...next,
+          agents: validObjectList(
+            "agents" in next ? next.agents : cardState.agents,
+          ),
+          messages: validObjectList(
+            "messages" in next ? next.messages : cardState.messages,
+          ),
+        };
         const nextCaptureId = cardState.capture?.captureId ?? null;
         const nextPrivacyVersion =
           typeof cardState.privacyRulesVersion === "number"

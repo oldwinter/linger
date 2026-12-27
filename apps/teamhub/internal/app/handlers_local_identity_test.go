@@ -54,6 +54,7 @@ func proveLocalIdentity(engine *gin.Engine, body string) *httptest.ResponseRecor
 }
 
 func TestLocalIdentityAnswersTheNonceForThisOrigin(t *testing.T) {
+	t.Parallel()
 	raw := make([]byte, 32)
 	raw[0] = 7
 	engine := localIdentityServer(base64.StdEncoding.EncodeToString(raw))
@@ -72,6 +73,7 @@ func TestLocalIdentityAnswersTheNonceForThisOrigin(t *testing.T) {
 }
 
 func TestLocalIdentityRejectsMalformedNonces(t *testing.T) {
+	t.Parallel()
 	engine := localIdentityServer(base64.StdEncoding.EncodeToString(make([]byte, 32)))
 	for _, body := range []string{`{}`, `{"nonce":"short"}`, `{"nonce":"` + strings.Repeat("A", 43) + `","extra":1}`, `not json`} {
 		if response := proveLocalIdentity(engine, body); response.Code != http.StatusBadRequest {
@@ -81,6 +83,7 @@ func TestLocalIdentityRejectsMalformedNonces(t *testing.T) {
 }
 
 func TestLocalIdentityIsAbsentWithoutAKey(t *testing.T) {
+	t.Parallel()
 	engine := localIdentityServer("")
 	response := proveLocalIdentity(engine, `{"nonce":"`+strings.Repeat("A", 43)+`"}`)
 	if response.Code != http.StatusNotFound {
@@ -89,6 +92,7 @@ func TestLocalIdentityIsAbsentWithoutAKey(t *testing.T) {
 }
 
 func TestLocalSessionIsAbsentWithoutAKey(t *testing.T) {
+	t.Parallel()
 	engine := localIdentityServer("")
 	now := time.Now().UTC().Unix()
 	body := fmt.Sprintf(`{"nonce":%q,"timestamp":%d,"proof":"abc"}`, strings.Repeat("A", 43), now)
@@ -98,6 +102,7 @@ func TestLocalSessionIsAbsentWithoutAKey(t *testing.T) {
 }
 
 func TestLocalSessionRejectsMalformedRequests(t *testing.T) {
+	t.Parallel()
 	engine := localIdentityServer(base64.StdEncoding.EncodeToString(make([]byte, 32)))
 	now := time.Now().UTC().Unix()
 	nonce := strings.Repeat("A", 43)
@@ -116,6 +121,7 @@ func TestLocalSessionRejectsMalformedRequests(t *testing.T) {
 }
 
 func TestLocalSessionRejectsWrongProofSkewAndReplay(t *testing.T) {
+	t.Parallel()
 	raw := make([]byte, 32)
 	raw[0] = 9
 	app, engine := localIdentityApp(base64.StdEncoding.EncodeToString(raw))
@@ -155,6 +161,7 @@ func TestLocalSessionRejectsWrongProofSkewAndReplay(t *testing.T) {
 }
 
 func TestLocalIdentityAndSessionRejectNonLocalDisplay(t *testing.T) {
+	t.Parallel()
 	raw := make([]byte, 32)
 	raw[0] = 11
 	engine := localIdentityServer(base64.StdEncoding.EncodeToString(raw))

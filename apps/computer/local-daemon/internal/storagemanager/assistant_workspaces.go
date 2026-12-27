@@ -2084,6 +2084,8 @@ func (s *Service) ResolveOrCreateAssistantWorkspaceForNewContext(agentID string)
 	}
 	knownIDs := s.knownContextAgentIDs(context.Background(), agentID)
 	var created string
+	var committedState persistedAssistantWorkspaces
+	var stateChanged bool
 	err := s.withAssistantStateLock(func() error {
 		state, loadErr := s.loadAssistantStateFromDiskLocked()
 		if loadErr != nil {
@@ -2121,15 +2123,21 @@ func (s *Service) ResolveOrCreateAssistantWorkspaceForNewContext(agentID string)
 			return mkErr
 		}
 		if changed {
-			if _, saveErr := s.saveAssistantStateAtomicLocked(prev, state); saveErr != nil {
+			saved, saveErr := s.saveAssistantStateAtomicLocked(prev, state)
+			if saveErr != nil {
 				return saveErr
 			}
+			committedState = saved
+			stateChanged = true
 		}
 		created = dir
 		return nil
 	})
 	if err != nil {
 		return "", err
+	}
+	if stateChanged {
+		s.syncDropWatchersFromState(committedState)
 	}
 	return created, nil
 }
@@ -2482,6 +2490,7 @@ func (s *Service) UpdateAssistantWorkspaceConfig(
 	if s.afterUpdateCommitBeforeSummary != nil {
 		s.afterUpdateCommitBeforeSummary()
 	}
+	s.syncDropWatchersFromState(committedState)
 
 	return s.postCommitSummary(ctx, committedState), nil
 }
@@ -2917,6 +2926,8 @@ func (s *Service) MigrateAssistantLegacyOutputs(
 		return AssistantWorkspaceMigrateResult{}, ErrAssistantActive
 	}
 	var cleanDestParent string
+	var committedMigrationState persistedAssistantWorkspaces
+	var migrationStateChanged bool
 	if err := s.withAssistantStateLock(func() error {
 		state, loadErr := s.loadAssistantStateFromDiskLocked()
 		if loadErr != nil {
@@ -2942,14 +2953,20 @@ func (s *Service) MigrateAssistantLegacyOutputs(
 			return mkErr
 		}
 		if changed {
-			if _, saveErr := s.saveAssistantStateAtomicLocked(prev, state); saveErr != nil {
+			saved, saveErr := s.saveAssistantStateAtomicLocked(prev, state)
+			if saveErr != nil {
 				return saveErr
 			}
+			committedMigrationState = saved
+			migrationStateChanged = true
 		}
 		cleanDestParent = dir
 		return nil
 	}); err != nil {
 		return AssistantWorkspaceMigrateResult{}, err
+	}
+	if migrationStateChanged {
+		s.syncDropWatchersFromState(committedMigrationState)
 	}
 
 	// Pin destination parent via os.Root and atomically create Migrated-<YYYYMMDD-HHMMSS>[-N].

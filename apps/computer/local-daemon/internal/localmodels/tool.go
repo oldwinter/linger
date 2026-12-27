@@ -145,6 +145,7 @@ type Action struct {
 	Model          string
 	UnloadFirst    []string
 	Force          bool
+	RespectLeases  bool
 	DeferUntilIdle bool
 	ForceTerminate bool
 	StageOnly      bool

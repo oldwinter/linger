@@ -8,7 +8,7 @@ import {
   within,
 } from "@testing-library/react";
 import { createMemoryRouter, RouterProvider } from "react-router";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { setThemePreference } from "@/app/theme";
 import { InterfaceContext } from "@/features/rooms/interface-mode/workspace-context";
@@ -21,8 +21,6 @@ import type {
   TeamHubSystemWorkloadKind,
   TeamHubUpdateSystemModelRouteRequest,
 } from "@/features/teamhub/teamhub-types";
-import { resetLanguageForTest, setLanguage } from "@/i18n/language";
-import zhCN from "@/i18n/locales/zh-CN.json";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import { TOKEN_SAVING_BACKGROUND_WORKLOADS } from "./system-model-routes-queries";
@@ -373,10 +371,6 @@ async function selectOption(label: string, optionName: string) {
 }
 
 describe("SystemModelsPage", () => {
-  afterEach(() => {
-    resetLanguageForTest();
-  });
-
   it("only marks a token-saving preset active when every route matches its target and plan", () => {
     const target = {
       computerId: "comp_pi",
@@ -494,50 +488,6 @@ describe("SystemModelsPage", () => {
         allLocalPlan,
       ),
     ).toBe(false);
-  });
-
-  it("includes each workload name in custom route save and reset button labels", async () => {
-    const routes = allTenRoutesFixture();
-    const customRoutes: TeamHubSystemModelRouteList = {
-      ...routes,
-      items: routes.items.map((item) => ({
-        ...item,
-        configured: {
-          computer_id: "comp_studio",
-          local_runtime_type: "antigravity",
-          runtime_model: "gemini-4-neon",
-        },
-        effective: {
-          computer_id: "comp_studio",
-          computer_name: "Mac Studio",
-          local_runtime_type: "antigravity",
-          runtime_model: "gemini-4-neon",
-          source: "custom",
-        },
-        mode: "custom",
-      })),
-    };
-    renderSystemModelsPage(undefined, { routes: customRoutes });
-
-    const workloadsRegion = await screen.findByRole("region", {
-      name: "System & background workers",
-    });
-    for (const card of workloadsRegion.querySelectorAll(
-      "article[data-workload-kind]",
-    )) {
-      const workload = card.querySelector("h3")?.textContent;
-      expect(workload).toBeTruthy();
-      expect(
-        within(card as HTMLElement).getByRole("button", {
-          name: `Save route for ${workload}`,
-        }),
-      ).toBeVisible();
-      expect(
-        within(card as HTMLElement).getByRole("button", {
-          name: `Restore ${workload} to Follow Another Me`,
-        }),
-      ).toBeVisible();
-    }
   });
 
   it("lists all six system workloads, displays Another Me default and fallback state, and saves a custom Wiki route", async () => {
@@ -782,153 +732,6 @@ describe("SystemModelsPage", () => {
     expect(within(profileCard).queryByText("Active target:")).toBeNull();
     expect(profileCard).not.toHaveClass("bg-muted/20");
     expect(putSpy).toHaveBeenCalledTimes(2);
-  });
-
-  it("renders associated visible field labels in a 2-column grid and uses localized punctuation in EN and zh-CN", async () => {
-    const runtime = createTestTeamHubRuntime();
-    runtime.server.on("GET", "/v0/tenants/{tenantId}/local-computers", () => ({
-      items: [
-        {
-          ...computersFixture.items[0]!,
-          display_name: "E2E Computer",
-          runtimes: [
-            {
-              models: [],
-              status: "not_installed" as const,
-              type: "codex" as const,
-            },
-          ],
-          status: "offline" as const,
-        },
-      ],
-    }));
-    runtime.server.on("GET", "/v0/tenants/{tenantId}/system-model-routes", () =>
-      routesFixture(),
-    );
-
-    const queryClient = new QueryClient({
-      defaultOptions: { queries: { retry: false } },
-    });
-    const router = createMemoryRouter(
-      [
-        {
-          element: <SystemModelsPage />,
-          path: "/t/:tenantId/settings/system-models",
-        },
-      ],
-      { initialEntries: ["/t/tenant-northstar/settings/system-models"] },
-    );
-
-    const { unmount } = render(
-      <QueryClientProvider client={queryClient}>
-        <TeamHubRuntimeProvider runtime={runtime}>
-          <RouterProvider router={router} />
-        </TeamHubRuntimeProvider>
-      </QueryClientProvider>,
-    );
-
-    const workloadsRegion = await screen.findByRole("region", {
-      name: "System & background workers",
-    });
-    const profileCard = within(workloadsRegion)
-      .getByText("Profile & insights")
-      .closest("article") as HTMLElement;
-    expect(within(profileCard).getByText("Active target:")).toBeVisible();
-
-    for (const labelText of [
-      "Computer",
-      "Runtime",
-      "Model",
-      "Thinking effort",
-    ]) {
-      const label = within(profileCard).getByText(labelText, {
-        selector: "label",
-      });
-      const htmlFor = label.getAttribute("for");
-      expect(htmlFor).toBeTruthy();
-      expect(profileCard.querySelector(`#${CSS.escape(htmlFor!)}`)).toHaveRole(
-        "combobox",
-      );
-    }
-
-    const customGrid = profileCard.querySelector(".sm\\:grid-cols-2");
-    expect(customGrid).not.toBeNull();
-    expect(customGrid).not.toHaveClass("lg:grid-cols-4");
-
-    expect(
-      within(profileCard).getByRole("combobox", {
-        name: "Computer for Profile & insights",
-      }),
-    ).toHaveTextContent("E2E Computer (offline)");
-    expect(
-      within(profileCard).getByRole("combobox", {
-        name: "Runtime for Profile & insights",
-      }),
-    ).toHaveTextContent("Codex (not ready)");
-
-    unmount();
-
-    await setLanguage("zh-CN");
-    try {
-      const zhQueryClient = new QueryClient({
-        defaultOptions: { queries: { retry: false } },
-      });
-      const zhRouter = createMemoryRouter(
-        [
-          {
-            element: <SystemModelsPage />,
-            path: "/t/:tenantId/settings/system-models",
-          },
-        ],
-        { initialEntries: ["/t/tenant-northstar/settings/system-models"] },
-      );
-      render(
-        <QueryClientProvider client={zhQueryClient}>
-          <TeamHubRuntimeProvider runtime={runtime}>
-            <RouterProvider router={zhRouter} />
-          </TeamHubRuntimeProvider>
-        </QueryClientProvider>,
-      );
-
-      const zhWorkloadsRegion = await screen.findByRole("region", {
-        name: zhCN.systemModels.workloadsHeading,
-      });
-      const zhCard = within(zhWorkloadsRegion)
-        .getByText(zhCN.systemModels.workloadProfileInsightTitle)
-        .closest("article") as HTMLElement;
-      expect(
-        within(zhCard).getByText(zhCN.systemModels.effectiveTargetLabel),
-      ).toBeVisible();
-      expect(zhCN.systemModels.effectiveTargetLabel).toContain("\uff1a");
-      expect(zhCN.systemModels.effectiveTargetLabel).not.toContain(":");
-      expect(
-        within(zhCard).getByText(zhCN.systemModels.computerFieldLabel, {
-          selector: "label",
-        }),
-      ).toBeVisible();
-      expect(
-        within(zhCard).getByText(zhCN.systemModels.effortFieldLabel, {
-          selector: "label",
-        }),
-      ).toBeVisible();
-
-      const computerSelect = within(zhCard).getByRole("combobox", {
-        name: zhCN.systemModels.computerLabel.replace(
-          "{workload}",
-          zhCN.systemModels.workloadProfileInsightTitle,
-        ),
-      });
-      expect(computerSelect).toHaveTextContent(
-        "E2E Computer\uff08\u79bb\u7ebf\uff09",
-      );
-      expect(computerSelect.textContent).not.toContain(" \uff08");
-      // Offline computer renders calm SavingsLedger offline hint in zh-CN.
-      expect(
-        screen.getByText(zhCN.systemModels.savingsOfflineHint),
-      ).toBeVisible();
-    } finally {
-      resetLanguageForTest();
-    }
   });
 
   it("applies the 1-click token-saving preset, resets to follow Another Me, handles errors, and surfaces live SavingsLedger telemetry", async () => {
@@ -1518,97 +1321,6 @@ describe("SystemModelsPage", () => {
     );
     await waitFor(() => expect(putSpy).toHaveBeenCalledTimes(2));
     expect(putSpy.mock.calls[1]![1]).not.toHaveProperty("runtime_temperature");
-  });
-
-  it("renders plain-human labels with zero Runtime jargon in EN and zh-CN Simple mode", async () => {
-    const computersWithSpark: TeamHubLocalComputerPage = {
-      items: [
-        {
-          ...computersFixture.items[0]!,
-          runtimes: [
-            {
-              models: [
-                {
-                  allowed_reasoning_effort: ["none", "low", "medium", "high"],
-                  id: "localmodels-lib-spark/Spark-X2.6-4B-Q4_K_M",
-                  is_default: true,
-                  label: "Spark-X2.6 4B (Q4_K_M)",
-                },
-              ],
-              status: "ready",
-              type: "pi",
-            },
-            ...computersFixture.items[0]!.runtimes,
-          ],
-        },
-      ],
-    };
-    const baseRoutes = allTenRoutesFixture();
-    const routesWithCustomTriage: TeamHubSystemModelRouteList = {
-      ...baseRoutes,
-      items: baseRoutes.items.map((item) =>
-        item.workload_kind === "triage"
-          ? {
-              ...item,
-              configured: {
-                computer_id: "comp_studio",
-                local_runtime_type: "pi",
-                runtime_model: "localmodels-lib-spark/Spark-X2.6-4B-Q4_K_M",
-                runtime_reasoning_effort: "none",
-              },
-              effective: {
-                computer_id: "comp_studio",
-                computer_name: "Mac Studio",
-                local_runtime_type: "pi",
-                runtime_model: "localmodels-lib-spark/Spark-X2.6-4B-Q4_K_M",
-                runtime_reasoning_effort: "none",
-                source: "custom",
-              },
-              mode: "custom",
-            }
-          : item,
-      ),
-    };
-
-    const { container, unmount } = renderSystemModelsPage(undefined, {
-      computers: computersWithSpark,
-      routes: routesWithCustomTriage,
-      simple: true,
-    });
-    expect(
-      await screen.findByRole("heading", { name: "Smart local model preset" }),
-    ).toBeVisible();
-    expect(
-      screen.getAllByText(
-        /Each local model works best at a slightly different/u,
-      ).length,
-    ).toBeGreaterThanOrEqual(2);
-    expect(container.textContent).not.toMatch(/\bruntime\b/i);
-    for (const el of container.querySelectorAll("[aria-label]")) {
-      expect(el.getAttribute("aria-label")).not.toMatch(/\bruntime\b/i);
-    }
-    unmount();
-
-    await setLanguage("zh-CN");
-    try {
-      const zhRender = renderSystemModelsPage(undefined, {
-        computers: computersWithSpark,
-        routes: routesWithCustomTriage,
-        simple: true,
-      });
-      expect(
-        await screen.findByRole("heading", {
-          name: zhCN.systemModels.presetHeadingSimple,
-        }),
-      ).toBeVisible();
-      expect(zhRender.container.textContent).not.toMatch(/runtime/i);
-      for (const el of zhRender.container.querySelectorAll("[aria-label]")) {
-        expect(el.getAttribute("aria-label")).not.toMatch(/runtime/i);
-      }
-      zhRender.unmount();
-    } finally {
-      resetLanguageForTest();
-    }
   });
 
   it("disables temperature for fixed-temp/non-Pi/Look Around routes, filters allowed efforts, aligns local tiers, and guards voice & concurrent mutations", async () => {

@@ -315,15 +315,9 @@ func renderHTMLText(value string, authored bool) string {
 			return
 		}
 		if node.Type == html.ElementNode {
-			switch node.Data {
-			case "head", "script", "style", "template":
+			if htmlNonRenderedElement(node) {
 				return
 			}
-			vis := htmltext.Inspect(node)
-			if vis.SkipSubtree {
-				return
-			}
-			visibilityHidden = vis.EffectiveHidden(visibilityHidden)
 			if authored {
 				if htmlReplyHistoryStart(node) {
 					stopped = true
@@ -333,6 +327,14 @@ func renderHTMLText(value string, authored bool) string {
 					return
 				}
 			}
+			vis := htmltext.Inspect(node)
+			if vis.SkipSubtree {
+				if authored && htmlHasReplyHistoryStart(node) {
+					stopped = true
+				}
+				return
+			}
+			visibilityHidden = vis.EffectiveHidden(visibilityHidden)
 		}
 		if node.Type == html.TextNode && !visibilityHidden {
 			output.WriteString(node.Data)
@@ -355,12 +357,42 @@ func renderHTMLText(value string, authored bool) string {
 	return strings.Join(lines, "\n")
 }
 
+// htmlNonRenderedElement reports elements whose rawtext fallback or metadata
+// must never leak into plain-text mail extraction.
+func htmlNonRenderedElement(node *html.Node) bool {
+	switch node.Data {
+	case "head", "script", "style", "template", "noscript", "iframe", "noembed", "noframes", "title":
+		return true
+	}
+	return false
+}
+
 // htmlReplyHistoryStart marks Outlook's reply/forward history; it and
 // everything after it in document order is not authored text.
 func htmlReplyHistoryStart(node *html.Node) bool {
-	switch htmlAttr(node, "id") {
-	case "divRplyFwdMsg", "appendonsend", "mail-editor-reference-message-container":
+	switch strings.ToLower(strings.TrimSpace(htmlAttr(node, "id"))) {
+	case "divrplyfwdmsg", "appendonsend", "mail-editor-reference-message-container":
 		return true
+	}
+	return false
+}
+
+// htmlHasReplyHistoryStart reports whether a skipped element subtree contains
+// an Outlook reply/forward history marker outside quoted or non-rendered nodes.
+func htmlHasReplyHistoryStart(node *html.Node) bool {
+	for child := node.FirstChild; child != nil; child = child.NextSibling {
+		if child.Type != html.ElementNode || htmlNonRenderedElement(child) {
+			continue
+		}
+		if htmlReplyHistoryStart(child) {
+			return true
+		}
+		if htmlQuotedContent(child) {
+			continue
+		}
+		if htmlHasReplyHistoryStart(child) {
+			return true
+		}
 	}
 	return false
 }
@@ -396,7 +428,7 @@ func htmlHasBlockquote(node *html.Node) bool {
 
 func htmlAttr(node *html.Node, key string) string {
 	for _, attr := range node.Attr {
-		if attr.Key == key {
+		if attr.Namespace == "" && attr.Key == key {
 			return attr.Val
 		}
 	}

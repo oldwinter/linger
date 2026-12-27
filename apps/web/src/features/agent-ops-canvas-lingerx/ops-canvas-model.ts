@@ -68,6 +68,8 @@ export function statusToCalmTone(status: OpsCanvasNodeStatus): CalmStatusTone {
       return "success";
     case "error":
       return "error";
+    default:
+      return "queued";
   }
 }
 
@@ -173,11 +175,13 @@ export function detectLocalCycle(
   };
 
   for (const edge of edges) {
+    if (!edge || typeof edge !== "object") continue;
     if (edge.kind === "queued_after" || edge.kind === "blocks") {
       addEdge(edge.fromNodeId, edge.toNodeId);
     }
   }
   for (const rule of queueRules) {
+    if (!rule || typeof rule !== "object") continue;
     if (rule.status === "queued" || rule.status === "ready") {
       addEdge(rule.waitForNodeId, rule.queuedNodeId);
     }
@@ -243,7 +247,8 @@ const STATUS_PRIORITY: Readonly<Record<OpsCanvasNodeStatus, number>> = {
 };
 
 function compareNodesForLayout(a: OpsCanvasNode, b: OpsCanvasNode): number {
-  const statusDiff = STATUS_PRIORITY[a.status] - STATUS_PRIORITY[b.status];
+  const statusDiff =
+    (STATUS_PRIORITY[a.status] ?? 3) - (STATUS_PRIORITY[b.status] ?? 3);
   if (statusDiff !== 0) return statusDiff;
   return a.id.localeCompare(b.id);
 }
@@ -263,7 +268,7 @@ export function computeAutoLayout(
   if (lens === "lanes") {
     const laneCounts = new Map<number, number>();
     for (const node of sorted) {
-      const row = LANE_ROW[node.kind];
+      const row = LANE_ROW[node.kind] ?? 2;
       const col = laneCounts.get(row) ?? 0;
       laneCounts.set(row, col + 1);
       result.set(
@@ -345,7 +350,7 @@ export function computeAutoLayout(
   // Default "topology" lens: left-to-right operational columns.
   const colCounts = new Map<number, number>();
   for (const node of sorted) {
-    const col = TOPOLOGY_COLUMN[node.kind];
+    const col = TOPOLOGY_COLUMN[node.kind] ?? 2;
     const row = colCounts.get(col) ?? 0;
     colCounts.set(col, row + 1);
     result.set(
@@ -447,12 +452,14 @@ export function projectNodes(
 ): OpsCanvasProjectedNode[] {
   const conflictNodeIds = new Set<string>();
   for (const conflict of conflicts) {
+    if (!conflict || typeof conflict !== "object") continue;
     conflictNodeIds.add(conflict.nodeA);
     conflictNodeIds.add(conflict.nodeB);
   }
 
   const activeRuleByQueuedId = new Map<string, OpsCanvasQueueRule>();
   for (const rule of queueRules) {
+    if (!rule || typeof rule !== "object") continue;
     if (
       (rule.status === "queued" || rule.status === "ready") &&
       !activeRuleByQueuedId.has(rule.queuedNodeId)
@@ -461,17 +468,26 @@ export function projectNodes(
     }
   }
 
+  const validNodes = nodes.filter((node): node is OpsCanvasNode =>
+    Boolean(node && typeof node === "object" && typeof node.id === "string"),
+  );
+
   const titleById = new Map<string, string>();
-  for (const node of nodes) {
-    const fallbackTitle = fallbacks.untitledByKind[node.kind];
+  for (const node of validNodes) {
+    const fallbackTitle =
+      fallbacks.untitledByKind[node.kind] ?? fallbacks.untitledByKind.task;
     const clean = safeTitle(node.title || "", fallbackTitle, simple);
     titleById.set(node.id, truncateCodePoints(clean, 56) || fallbackTitle);
   }
 
-  return nodes.map((node) => {
-    const title = titleById.get(node.id) ?? fallbacks.untitledByKind[node.kind];
+  return validNodes.map((node) => {
+    const fallbackTitle =
+      fallbacks.untitledByKind[node.kind] ?? fallbacks.untitledByKind.task;
+    const title = titleById.get(node.id) ?? fallbackTitle;
     const rawSummary = truncateCodePoints(node.summary, 110);
-    const everydayFallback = fallbacks.everydaySummaryByStatus[node.status];
+    const everydayFallback =
+      fallbacks.everydaySummaryByStatus[node.status] ??
+      fallbacks.everydaySummaryByStatus.waiting;
     const summary = simple
       ? safeTitle(rawSummary, everydayFallback, true)
       : rawSummary || everydayFallback;

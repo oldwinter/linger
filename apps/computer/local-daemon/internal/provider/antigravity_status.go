@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"math"
 	"runtime"
 	"strings"
 	"time"
@@ -555,7 +556,7 @@ func parseOrcaQuotaBuckets(src []orcaRateLimitBucket) []AntigravityQuotaBucketIn
 			continue
 		}
 		bucket, window := classifyOrcaQuotaBucket(id, item.WindowMinutes)
-		pct := int(*item.UsedPercent + 0.5)
+		pct := floorQuotaUsedPercent(*item.UsedPercent)
 		var resetsAt *time.Time
 		if item.ResetsAt != nil && *item.ResetsAt > 0 {
 			resetsAt = unixMillisPtr(*item.ResetsAt)
@@ -572,6 +573,27 @@ func parseOrcaQuotaBuckets(src []orcaRateLimitBucket) []AntigravityQuotaBucketIn
 		}
 	}
 	return out
+}
+
+// floorQuotaUsedPercent converts a floating-point usage percentage [0, 100] to
+// an integer without rounding fractional values like 89.5%-89.99% up into the
+// 90% quota-guard threshold, while tolerating IEEE-754 representation epsilon
+// (such as (1-0.9)*100 == 9.999999999999998 -> 10).
+func floorQuotaUsedPercent(raw float64) int {
+	if raw <= 0 {
+		return 0
+	}
+	if raw >= 100 {
+		return 100
+	}
+	pct := int(math.Floor(raw + 1e-9))
+	if pct < 0 {
+		return 0
+	}
+	if pct > 100 {
+		return 100
+	}
+	return pct
 }
 
 func classifyOrcaQuotaBucket(id string, windowMinutes int) (bucket, window string) {

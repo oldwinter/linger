@@ -35,6 +35,7 @@ func shortenForTest(t *testing.T, v *time.Duration, d time.Duration) {
 }
 
 func TestLocalToolOperationPropagatesChildCleanupFailure(t *testing.T) {
+	t.Parallel()
 	reader, writer := io.Pipe()
 	defer reader.Close()
 	exited := make(chan struct{})
@@ -52,6 +53,7 @@ func TestLocalToolOperationPropagatesChildCleanupFailure(t *testing.T) {
 }
 
 func TestMCPClientCloseAcceptsIntentionalNonZeroExit(t *testing.T) {
+	t.Parallel()
 	client := fixtureClient(t, "exit-on-eof", "")
 	// Close stdin first so the child exits with status 1 before close() cancels
 	// processCtx, exercising a real bare *exec.ExitError from cmd.Wait.
@@ -75,6 +77,7 @@ func TestMCPClientCloseAcceptsIntentionalNonZeroExit(t *testing.T) {
 }
 
 func TestMCPClientCloseAcceptsBareExitError(t *testing.T) {
+	t.Parallel()
 	reader, writer := io.Pipe()
 	defer reader.Close()
 	exited := make(chan struct{})
@@ -86,6 +89,7 @@ func TestMCPClientCloseAcceptsBareExitError(t *testing.T) {
 }
 
 func TestMCPClientCloseRejectsJoinedCleanupFailure(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name string
 		err  error
@@ -132,7 +136,10 @@ func TestMain(m *testing.M) {
 		}
 		os.Exit(0)
 	}
-	os.Exit(m.Run())
+	cleanupFakeLark := initSharedFakeLarkCLIScript()
+	code := m.Run()
+	cleanupFakeLark()
+	os.Exit(code)
 }
 
 func runToolFixture(mode string) {
@@ -578,6 +585,7 @@ func fixtureClient(t *testing.T, mode, marker string) *mcpClient {
 }
 
 func TestLocalToolClientPreservesNativeLargeImageAndConfirmsOwnedExit(t *testing.T) {
+	t.Parallel()
 	c := fixtureClient(t, "image", "")
 	catalog, err := c.tools(t.Context())
 	if err != nil || len(catalog) != 2 {
@@ -604,6 +612,7 @@ func TestLocalToolClientPreservesNativeLargeImageAndConfirmsOwnedExit(t *testing
 }
 
 func TestLocalToolJournalCrashRecoveryAndOriginalReceipt(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "action.json")
 	j, err := openJournal(path)
 	if err != nil {
@@ -644,6 +653,7 @@ func TestLocalToolJournalCrashRecoveryAndOriginalReceipt(t *testing.T) {
 }
 
 func TestLocalToolCuaCancelWaitsForOriginalOwnerCleanup(t *testing.T) {
+	t.Parallel()
 	marker := filepath.Join(t.TempDir(), "submitted")
 	client := fixtureClient(t, "delay", marker)
 	journal, err := openJournal(filepath.Join(t.TempDir(), "action.json"))
@@ -687,6 +697,7 @@ func TestLocalToolCuaCancelWaitsForOriginalOwnerCleanup(t *testing.T) {
 }
 
 func TestLocalToolCuaRejectsCallerPermissionAttribution(t *testing.T) {
+	t.Parallel()
 	client := fixtureClient(t, "wrong-permission-owner", "")
 	journal, _ := openJournal(filepath.Join(t.TempDir(), "action.json"))
 	m := &Manager{journal: journal, operations: map[*operation]bool{}}
@@ -701,6 +712,7 @@ func TestLocalToolCuaRejectsCallerPermissionAttribution(t *testing.T) {
 }
 
 func TestLocalToolServerPreparationRevocationAndImage(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	active, calls := false, 0
@@ -999,6 +1011,7 @@ func TestLocalToolCuaMacReadKeepsAWindowErrorWithoutItsCode(t *testing.T) {
 }
 
 func TestCuaAxRefusedReadsTheStructuredEffect(t *testing.T) {
+	t.Parallel()
 	text := `"content":[{"type":"text","text":"Background input refused (no_focused_text_input): no field"}]`
 	for _, test := range []struct {
 		result string
@@ -2133,6 +2146,7 @@ func TestLocalToolCuaMacReadsTextUnlessPixelsAreNeeded(t *testing.T) {
 }
 
 func TestLocalToolCuaDeltaCountFailureReadsFullWindowOnlyOnce(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		name, mode, tool, args string
 		calls                  int

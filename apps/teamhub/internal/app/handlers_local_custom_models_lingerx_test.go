@@ -946,6 +946,7 @@ func TestP1_9LostAckTimeoutDoesNotOverwriteNewerSettingAndVadSanitization(t *tes
 }
 
 func TestP1_9CapacityProtectionUncertainNotEvictedAndEpochsReclaimed(t *testing.T) {
+	t.Parallel()
 	// 1. Exact TestR3AtCapacity / TestR3HttpSequence reproduction:
 	// old(false) times out (504, uncertain), then 4095 other completed entries fill
 	// the 4096-entry store to exact capacity. Retrying old(false) MUST hit the

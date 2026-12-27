@@ -12,7 +12,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -1094,5 +1096,193 @@ print(json.dumps(report))
 	}
 	if !report.ROWriteDenied || !report.OutsideWriteDenied {
 		t.Fatalf("write confinement weakened after PTY grant: %+v", report)
+	}
+}
+
+func TestBuildSeatbeltProfileSameSandboxSignalAndOrdering(t *testing.T) {
+	root := t.TempDir()
+	stateDir := filepath.Join(root, "state")
+	sockPath := filepath.Join(stateDir, "desktop-bridge.sock")
+	policy := StandardPolicy(root, filepath.Join(root, "ws"), filepath.Join(root, "tmp"), filepath.Join(root, "ro")).
+		WithDesktopBridgeIsolation(stateDir, sockPath)
+
+	profile, err := BuildSeatbeltProfile(policy)
+	if err != nil {
+		t.Fatalf("BuildSeatbeltProfile: %v", err)
+	}
+
+	signalClause := "(allow signal (target same-sandbox))"
+	signalIdx := strings.Index(profile, signalClause)
+	if signalIdx < 0 {
+		t.Fatalf("Seatbelt profile missing %s\nfull profile:\n%s", signalClause, profile)
+	}
+	for _, forbidden := range []string{
+		"(allow signal)\n",
+		"(allow signal (target others))",
+		"(allow signal (target self))",
+	} {
+		if strings.Contains(profile, forbidden) {
+			t.Fatalf("Seatbelt profile must not contain %q\nfull profile:\n%s", forbidden, profile)
+		}
+	}
+
+	resolvedRO := resolvePathPreserveMissing(filepath.Join(root, "ro"))
+	resolvedSSH := resolvePathPreserveMissing(filepath.Join(root, ".ssh"))
+	resolvedSock := resolvePathPreserveMissing(sockPath)
+	for _, denyClause := range []string{
+		fmt.Sprintf("(deny file-write* (subpath %q) (literal %q))", resolvedRO, resolvedRO),
+		fmt.Sprintf("(deny file-read* file-write* (subpath %q))", resolvedSSH),
+		fmt.Sprintf("(deny network-outbound (remote unix-socket (literal %q)))", resolvedSock),
+	} {
+		denyIdx := strings.Index(profile, denyClause)
+		if denyIdx < 0 {
+			t.Fatalf("Seatbelt profile missing deny clause %s\nfull profile:\n%s", denyClause, profile)
+		}
+		if denyIdx <= signalIdx {
+			t.Fatalf("Seatbelt last-match-wins violated: %s (idx %d) appeared before signal rule (idx %d)", denyClause, denyIdx, signalIdx)
+		}
+	}
+
+	if _, statErr := os.Stat(macOSSandboxExecPath); statErr == nil {
+		out, runErr := exec.Command(macOSSandboxExecPath, "-p", profile, "/usr/bin/true").CombinedOutput()
+		if runErr != nil && !strings.Contains(string(out), "sandbox_apply: Operation not permitted") {
+			t.Fatalf("sandbox-exec rejected generated SBPL profile: %v\noutput:\n%s\nprofile:\n%s", runErr, out, profile)
+		}
+	}
+}
+
+func TestDarwinSeatbeltAllowsSameSandboxChildSignalAndDeniesExternalProcess(t *testing.T) {
+	caps := Probe()
+	if !caps.Available || caps.Backend != BackendSeatbelt {
+		t.Skipf("macOS Seatbelt unavailable in this environment: %+v", caps)
+	}
+	pythonBin, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 unavailable for Seatbelt signal probe")
+	}
+
+	root := t.TempDir()
+	hostHome := filepath.Join(root, "home")
+	ws := filepath.Join(root, "workspace")
+	opTemp := filepath.Join(root, "op-temp")
+	stateDir := filepath.Join(root, "state")
+	for _, dir := range []string{hostHome, ws, opTemp, stateDir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	decoyCmd := exec.Command("/bin/sh", "-c", "echo ready; exec /bin/sleep 30")
+	decoyStdout, err := decoyCmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := decoyCmd.Start(); err != nil {
+		t.Fatalf("start host decoy process: %v", err)
+	}
+	t.Cleanup(func() {
+		if decoyCmd.Process != nil {
+			_ = decoyCmd.Process.Kill()
+		}
+		_ = decoyCmd.Wait()
+	})
+	readyLine, err := bufio.NewReader(decoyStdout).ReadString('\n')
+	if err != nil || strings.TrimSpace(readyLine) != "ready" {
+		t.Fatalf("host decoy readiness failed: line=%q err=%v", readyLine, err)
+	}
+	externalPID := decoyCmd.Process.Pid
+
+	policy := StandardPolicy(hostHome, ws, opTemp).WithDesktopBridgeIsolation(stateDir, "")
+	probeScript := `
+import errno, json, os, signal, subprocess, sys, time
+
+ext_pid = int(sys.argv[1])
+out = {}
+
+try:
+    child = subprocess.Popen(
+        ["/bin/sh", "-c", "echo child-ready; exec /bin/sleep 30"],
+        stdout=subprocess.PIPE,
+    )
+    ready = child.stdout.readline().strip()
+    child.terminate()
+    rc = child.wait(timeout=5)
+    out["direct_child_ok"] = (ready == b"child-ready" and rc == -signal.SIGTERM)
+    out["direct_child_rc"] = rc
+except OSError as exc:
+    out["direct_child_ok"] = False
+    out["direct_child_err"] = f"{errno.errorcode.get(exc.errno, exc.errno)}: {exc.strerror}"
+
+try:
+    leader = subprocess.Popen(
+        ["/bin/sh", "-c", "/bin/sleep 30 & echo $!; wait"],
+        stdout=subprocess.PIPE,
+        start_new_session=True,
+    )
+    gc_pid = int(leader.stdout.readline().strip())
+    os.killpg(leader.pid, signal.SIGKILL)
+    rc = leader.wait(timeout=5)
+    gc_reaped = False
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        try:
+            os.kill(gc_pid, 0)
+        except ProcessLookupError:
+            gc_reaped = True
+            break
+        except PermissionError:
+            break
+        time.sleep(0.01)
+    out["pgroup_ok"] = (rc == -signal.SIGKILL and gc_reaped)
+    out["pgroup_rc"] = rc
+    out["pgroup_gc_reaped"] = gc_reaped
+except OSError as exc:
+    out["pgroup_ok"] = False
+    out["pgroup_err"] = f"{errno.errorcode.get(exc.errno, exc.errno)}: {exc.strerror}"
+
+for label, sig in [("ext_sig0_denied", 0), ("ext_sigterm_denied", signal.SIGTERM)]:
+    try:
+        os.kill(ext_pid, sig)
+        out[label] = False
+    except OSError as exc:
+        out[label] = (exc.errno == errno.EPERM)
+        out[label + "_errno"] = errno.errorcode.get(exc.errno, str(exc.errno))
+
+print(json.dumps(out))
+`
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	cmd, err := WrapCommand(ctx, policy, pythonBin, "-c", probeScript, strconv.Itoa(externalPID))
+	if err != nil {
+		t.Fatalf("WrapCommand: %v", err)
+	}
+	cmd.Dir = ws
+	raw, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("same-sandbox signal probe failed: %v\noutput:\n%s", err, raw)
+	}
+	var report struct {
+		DirectChildOK    bool   `json:"direct_child_ok"`
+		DirectChildErr   string `json:"direct_child_err"`
+		PGroupOK         bool   `json:"pgroup_ok"`
+		PGroupErr        string `json:"pgroup_err"`
+		PGroupGCReaped   bool   `json:"pgroup_gc_reaped"`
+		ExtSig0Denied    bool   `json:"ext_sig0_denied"`
+		ExtSigTermDenied bool   `json:"ext_sigterm_denied"`
+	}
+	if err := json.Unmarshal(raw, &report); err != nil {
+		t.Fatalf("parse signal probe report: %v\nraw:\n%s", err, raw)
+	}
+	if !report.DirectChildOK {
+		t.Fatalf("same-sandbox direct child SIGTERM failed: %+v", report)
+	}
+	if !report.PGroupOK {
+		t.Fatalf("same-sandbox process-group SIGKILL failed: %+v", report)
+	}
+	if !report.ExtSig0Denied || !report.ExtSigTermDenied {
+		t.Fatalf("sandbox unexpectedly signaled external host PID %d: %+v", externalPID, report)
+	}
+	if err := syscall.Kill(externalPID, 0); err != nil {
+		t.Fatalf("external host decoy PID %d died unexpectedly: %v", externalPID, err)
 	}
 }

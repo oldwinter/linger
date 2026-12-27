@@ -73,8 +73,9 @@ func TestShutdownProcess(t *testing.T) {
 	}
 	for _, mode := range []string{"success", "failure", "hang", "startup", "http-timeout"} {
 		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
 			command := exec.Command(os.Args[0], "-test.run=^TestShutdownProcessHelper$")
-			command.Env = append(os.Environ(), "TEAMHUB_SHUTDOWN_FIXTURE="+mode)
+			command.Env = append(os.Environ(), "GORACE=atexit_sleep_ms=0", "TEAMHUB_SHUTDOWN_FIXTURE="+mode)
 			reader, writer := io.Pipe()
 			command.Stdout = writer
 			command.Stderr = writer
@@ -161,8 +162,8 @@ func TestShutdownProcessHelper(t *testing.T) {
 	defer stop()
 	cfg := config.ForTest(func(c *config.Config) {
 		c.HTTPAddress = "127.0.0.1:0"
-		c.ShutdownTimeout = 2 * time.Second
-		c.ShutdownHTTPTimeout = 150 * time.Millisecond
+		c.ShutdownTimeout = 450 * time.Millisecond
+		c.ShutdownHTTPTimeout = 120 * time.Millisecond
 	})
 	var reserved net.Listener
 	if mode == "http-timeout" {

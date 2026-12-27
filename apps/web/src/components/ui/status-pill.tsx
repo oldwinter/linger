@@ -1,3 +1,5 @@
+import "@/app/room-chat-surface.css";
+
 import type { ReactNode } from "react";
 
 type StatusPillTone = "danger" | "info" | "neutral" | "success" | "warning";

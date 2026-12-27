@@ -1567,28 +1567,47 @@ test("macOS core (S1-S14) and daily (M1-M12) suites register de-hinted English p
   // De-hinting check: scoring prompts must NEVER name internal tools or runtime APIs
   const forbiddenApiHintRe =
     /\b(?:tool_search|ui_exec|ui_reset|ui\.page|ui\.app|ui\.window|ui\.computer|ui\.humanPage|v\.clickMany|browser_navigate|mcp__computer)\b/;
-  for (const sc of macCatalog.scenariosById.values()) {
-    const promptTexts = [];
-    if (typeof sc.prompt === "string") promptTexts.push(sc.prompt);
-    if (Array.isArray(sc.prompts)) promptTexts.push(...sc.prompts);
-    if (typeof sc.promptFor === "function") {
-      promptTexts.push(sc.promptFor("unit-check"));
+  const prevEvalOutDir = process.env.LINGER_EVAL_OUT_DIR;
+  let isolatedEvalOutDir = "";
+  if (!prevEvalOutDir) {
+    isolatedEvalOutDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), "linger-real-app-eval-macos-"),
+    );
+    process.env.LINGER_EVAL_OUT_DIR = isolatedEvalOutDir;
+  }
+  try {
+    for (const sc of macCatalog.scenariosById.values()) {
+      const promptTexts = [];
+      if (typeof sc.prompt === "string") promptTexts.push(sc.prompt);
+      if (Array.isArray(sc.prompts)) promptTexts.push(...sc.prompts);
+      if (typeof sc.promptFor === "function") {
+        promptTexts.push(sc.promptFor("unit-check"));
+      }
+      if (typeof sc.promptsFor === "function") {
+        promptTexts.push(...sc.promptsFor("unit-check"));
+      }
+      assert.ok(promptTexts.length > 0, `Scenario ${sc.id} has no prompt`);
+      for (const pt of promptTexts) {
+        assert.equal(
+          forbiddenApiHintRe.test(pt),
+          false,
+          `Scenario ${sc.id} prompt contains internal API/tool hint: ${pt}`,
+        );
+        assert.equal(
+          /\bundefined\b/.test(pt),
+          false,
+          `Scenario ${sc.id} prompt contains literal undefined: ${pt}`,
+        );
+      }
     }
-    if (typeof sc.promptsFor === "function") {
-      promptTexts.push(...sc.promptsFor("unit-check"));
-    }
-    assert.ok(promptTexts.length > 0, `Scenario ${sc.id} has no prompt`);
-    for (const pt of promptTexts) {
-      assert.equal(
-        forbiddenApiHintRe.test(pt),
-        false,
-        `Scenario ${sc.id} prompt contains internal API/tool hint: ${pt}`,
-      );
-      assert.equal(
-        /\bundefined\b/.test(pt),
-        false,
-        `Scenario ${sc.id} prompt contains literal undefined: ${pt}`,
-      );
+  } finally {
+    if (isolatedEvalOutDir) {
+      if (prevEvalOutDir === undefined) {
+        delete process.env.LINGER_EVAL_OUT_DIR;
+      } else {
+        process.env.LINGER_EVAL_OUT_DIR = prevEvalOutDir;
+      }
+      fs.rmSync(isolatedEvalOutDir, { recursive: true, force: true });
     }
   }
 

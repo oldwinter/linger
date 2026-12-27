@@ -294,6 +294,7 @@ func (p *piRuntime) reuse(ctx context.Context, proc *piProcess, plan piLaunchPla
 	turn.maxTokens = liveMaxTokens
 	turn.readiness = plan.spec.Readiness
 	turn.reviewer, turn.dir, turn.sharedTaskLink = plan.spec.PermissionReviewer, plan.spec.Dir, plan.spec.SharedTaskLink
+	turn.runCommunicationBridgeActive = plan.spec.RunCommunicationBridgeActive
 	turn.stopHook = plan.spec.StopHook
 	turn.profile = &p.profile
 	proc.resetStderr()
@@ -437,6 +438,7 @@ func (p *piRuntime) spawn(ctx context.Context, plan piLaunchPlan, lock *os.File)
 	turn.requestedThinking = plan.thinking
 	turn.readiness = plan.spec.Readiness
 	turn.reviewer, turn.dir, turn.sharedTaskLink = spec.PermissionReviewer, spec.Dir, spec.SharedTaskLink
+	turn.runCommunicationBridgeActive = spec.RunCommunicationBridgeActive
 	turn.stopHook = plan.spec.StopHook
 	turn.profile = &p.profile
 	spec.Readiness.spawned()
