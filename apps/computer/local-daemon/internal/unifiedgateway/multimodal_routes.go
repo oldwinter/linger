@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"mime"
 	"net"
@@ -686,7 +687,8 @@ func (s *Service) handleAudioTranscriptions(w http.ResponseWriter, r *http.Reque
 			s.recordRequestMetric(started, "audio_transcription", model.ID, boundary, gErr.Status, ttftMs, 0, 0, reqBytes, cw.written, "failed")
 			return
 		}
-		writeProtocolError(cw, protoOpenAIChat, http.StatusBadGateway, "api_error", "transcription_failed", transErr.Error())
+		slog.Warn("unified_gateway.audio_transcription_failed", "model", model.ID, "error", transErr)
+		writeProtocolError(cw, protoOpenAIChat, http.StatusBadGateway, "api_error", "transcription_failed", "Local speech transcription failed.")
 		s.recordRequestMetric(started, "audio_transcription", model.ID, boundary, http.StatusBadGateway, ttftMs, 0, 0, reqBytes, cw.written, "failed")
 		return
 	}
@@ -698,43 +700,16 @@ func (s *Service) handleAudioTranscriptions(w http.ResponseWriter, r *http.Reque
 	}
 
 	var writeErr error
-	switch responseFormat {
-	case "text":
+	if responseFormat == "text" {
 		cw.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		cw.WriteHeader(http.StatusOK)
 		_, writeErr = cw.WriteString(out.Text)
-	case "verbose_json":
-		segments := make([]map[string]any, 0, len(out.Segments))
-		for idx, seg := range out.Segments {
-			segments = append(segments, map[string]any{
-				"id":    idx,
-				"start": seg.Start,
-				"end":   seg.End,
-				"text":  seg.Text,
-			})
-		}
-		payload := map[string]any{
-			"task":     "transcribe",
-			"language": out.Language,
-			"text":     out.Text,
-			"segments": segments,
-		}
-		if out.Duration != nil {
-			payload["duration"] = *out.Duration
+	} else {
+		var payload any = map[string]any{"text": out.Text}
+		if responseFormat == "verbose_json" {
+			payload = buildVerboseTranscriptionPayload(out)
 		}
 		encoded, encErr := marshalJSONResponse(payload)
-		if encErr != nil {
-			writeProtocolError(cw, protoOpenAIChat, http.StatusInternalServerError, "api_error", "encode_failed", "Failed to encode transcription response.")
-			s.recordRequestMetric(started, "audio_transcription", model.ID, boundary, http.StatusInternalServerError, ttftMs, 0, 0, reqBytes, cw.written, "failed")
-			return
-		}
-		cw.Header().Set("Content-Type", "application/json")
-		cw.WriteHeader(http.StatusOK)
-		_, writeErr = cw.Write(encoded)
-	default:
-		encoded, encErr := marshalJSONResponse(map[string]any{
-			"text": out.Text,
-		})
 		if encErr != nil {
 			writeProtocolError(cw, protoOpenAIChat, http.StatusInternalServerError, "api_error", "encode_failed", "Failed to encode transcription response.")
 			s.recordRequestMetric(started, "audio_transcription", model.ID, boundary, http.StatusInternalServerError, ttftMs, 0, 0, reqBytes, cw.written, "failed")
@@ -756,29 +731,6 @@ func (s *Service) handleAudioTranscriptions(w http.ResponseWriter, r *http.Reque
 		}
 	}
 	s.recordRequestMetric(started, "audio_transcription", model.ID, boundary, status, ttftMs, 0, 0, reqBytes, cw.written, state)
-}
-
-func validateSpeechTranscribeOutput(out SpeechTranscribeOutput) error {
-	if out.Duration != nil {
-		d := *out.Duration
-		if math.IsNaN(d) || math.IsInf(d, 0) || d < 0 {
-			return errors.New("local speech transcription engine returned an invalid audio duration")
-		}
-	}
-	var prevStart float64
-	for i, seg := range out.Segments {
-		if math.IsNaN(seg.Start) || math.IsInf(seg.Start, 0) || seg.Start < 0 {
-			return errors.New("local speech transcription engine returned an invalid segment start timestamp")
-		}
-		if math.IsNaN(seg.End) || math.IsInf(seg.End, 0) || seg.End < seg.Start {
-			return errors.New("local speech transcription engine returned an invalid segment end timestamp")
-		}
-		if i > 0 && seg.Start < prevStart {
-			return errors.New("local speech transcription engine returned non-monotonic segment timestamps")
-		}
-		prevStart = seg.Start
-	}
-	return nil
 }
 
 // handleAudioSpeech implements POST /v1/audio/speech by bridging JSON TTS

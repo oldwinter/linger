@@ -95,21 +95,21 @@ func (s *Service) listModelsForID(ctx context.Context, requestedID string) ([]Mo
 }
 
 func (s *Service) recordKnownOCRModels(models []ModelInfo) {
-	if len(models) == 0 {
-		return
-	}
-	s.ocrModelMu.Lock()
-	defer s.ocrModelMu.Unlock()
-	if s.knownOCRModels == nil {
-		s.knownOCRModels = make(map[string]struct{}, len(models))
-	}
+	next := make(map[string]struct{}, len(models))
 	for _, m := range models {
+		if !isValidCatalogModel(m) {
+			continue
+		}
 		for _, candidate := range []string{m.ID, m.PiModel, m.ServedModel} {
 			if norm := strings.ToLower(strings.TrimSpace(candidate)); norm != "" {
-				s.knownOCRModels[norm] = struct{}{}
+				next[norm] = struct{}{}
 			}
 		}
 	}
+	s.ocrModelMu.Lock()
+	s.knownOCRModels = next
+	s.ocrSnapshotObserved = true
+	s.ocrModelMu.Unlock()
 }
 
 func (s *Service) isRecognizedOCRModelID(modelID string) bool {
@@ -117,14 +117,14 @@ func (s *Service) isRecognizedOCRModelID(modelID string) bool {
 	if norm == "" {
 		return false
 	}
-	switch norm {
-	case defaultOCRModelID, "pp-ocrv6", "pp-ocrv6-medium-onnx":
-		return true
-	}
 	s.ocrModelMu.RLock()
+	observed := s.ocrSnapshotObserved
 	_, ok := s.knownOCRModels[norm]
 	s.ocrModelMu.RUnlock()
-	return ok
+	if observed {
+		return ok
+	}
+	return norm == defaultOCRModelID
 }
 
 // Models returns valid installed models (canonical ID <= 160 bytes) with

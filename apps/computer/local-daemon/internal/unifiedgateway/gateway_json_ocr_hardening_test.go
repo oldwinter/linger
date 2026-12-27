@@ -234,6 +234,18 @@ func TestIssue2616ASRVerboseJSONRejectsNonFiniteAndInvalidTimestamps(t *testing.
 			wantStatus: http.StatusBadGateway,
 		},
 		{
+			name: "segments_regressive_end",
+			output: SpeechTranscribeOutput{
+				Text:     "hello world",
+				Language: "en",
+				Segments: []SpeechTranscribeSegment{
+					{Start: 0.0, End: 10.0, Text: "hello"},
+					{Start: 1.0, End: 5.0, Text: "world"},
+				},
+			},
+			wantStatus: http.StatusBadGateway,
+		},
+		{
 			name: "valid_zero_duration_and_segment",
 			output: SpeechTranscribeOutput{
 				Text:     "",
@@ -309,8 +321,12 @@ func TestIssue2616ASRVerboseJSONRejectsNonFiniteAndInvalidTimestamps(t *testing.
 				t.Fatalf("response is not valid JSON: %v (body=%q)", err, string(raw))
 			}
 			if tc.wantStatus != http.StatusOK {
-				if _, hasErr := decoded["error"]; !hasErr {
+				errObj, ok := decoded["error"].(map[string]any)
+				if !ok {
 					t.Fatalf("expected structured error object in JSON body=%s", raw)
+				}
+				if gotCode, _ := errObj["code"].(string); gotCode != "invalid_transcription_response" {
+					t.Fatalf("error.code=%q, want %q (body=%s)", gotCode, "invalid_transcription_response", raw)
 				}
 			}
 		})
@@ -385,8 +401,12 @@ func TestIssue2616OCRRejectsNonFiniteAndOutOfRangeConfidence(t *testing.T) {
 				t.Fatalf("response is not valid JSON: %v (body=%q)", err, string(raw))
 			}
 			if tc.wantStatus != http.StatusOK {
-				if _, hasErr := decoded["error"]; !hasErr {
+				errObj, ok := decoded["error"].(map[string]any)
+				if !ok {
 					t.Fatalf("expected structured error object in JSON body=%s", raw)
+				}
+				if gotCode, _ := errObj["code"].(string); gotCode != "ocr_failed" {
+					t.Fatalf("error.code=%q, want %q (body=%s)", gotCode, "ocr_failed", raw)
 				}
 			}
 		})
@@ -451,6 +471,34 @@ func TestIssue2616OCRRejectsTruncatedImageHeadersAndAcceptsValidFormats(t *testi
 			payload:     []byte("RIFF\x12\x00\x00\x00WEBPVP8 "),
 		},
 		{
+			name:        "webp_vp8_truncated_riff_size",
+			contentType: "image/webp",
+			payload: func() []byte {
+				p := buildValidWebPVP8Lossy1x1()
+				binary.LittleEndian.PutUint32(p[4:8], 512)
+				return p
+			}(),
+		},
+		{
+			name:        "webp_vp8l_truncated_chunk_size",
+			contentType: "image/webp",
+			payload: func() []byte {
+				p := buildValidWebPVP8L1x1()
+				binary.LittleEndian.PutUint32(p[16:20], 128)
+				return p
+			}(),
+		},
+		{
+			name:        "webp_vp8x_truncated_riff_and_chunk_size",
+			contentType: "image/webp",
+			payload: func() []byte {
+				p := buildValidWebPVP8X1x1()
+				binary.LittleEndian.PutUint32(p[4:8], 64)
+				binary.LittleEndian.PutUint32(p[16:20], 52)
+				return p
+			}(),
+		},
+		{
 			name:        "bmp_2byte_magic_only",
 			contentType: "image/bmp",
 			payload:     []byte("BM"),
@@ -464,6 +512,16 @@ func TestIssue2616OCRRejectsTruncatedImageHeadersAndAcceptsValidFormats(t *testi
 			name:        "tiff_8byte_bad_ifd_offset",
 			contentType: "image/tiff",
 			payload:     []byte{'I', 'I', '*', 0x00, 0x08, 0x00, 0x00, 0x00},
+		},
+		{
+			name:        "tiff_le_missing_next_ifd_terminator",
+			contentType: "image/tiff",
+			payload:     buildValidTIFF1x1(false)[:34],
+		},
+		{
+			name:        "tiff_be_truncated_inside_next_ifd_terminator",
+			contentType: "image/tiff",
+			payload:     buildValidTIFF1x1(true)[:37],
 		},
 	}
 
@@ -781,5 +839,12 @@ func TestIssue2616ControlJSONMarshalsBeforeWriteHeader(t *testing.T) {
 	}
 	if okVal, _ := doc["ok"].(bool); okVal {
 		t.Fatalf("writeControlOK(NaN) expected ok=false, got %+v", doc)
+	}
+	errObj, ok := doc["error"].(map[string]any)
+	if !ok {
+		t.Fatalf("writeControlOK(NaN) expected error object, got %+v", doc)
+	}
+	if gotCode, _ := errObj["code"].(string); gotCode != "encode_failed" {
+		t.Fatalf("writeControlOK(NaN) error.code=%q, want %q (doc=%+v)", gotCode, "encode_failed", doc)
 	}
 }

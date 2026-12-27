@@ -153,11 +153,16 @@ func hasValidWebPConfig(raw []byte) bool {
 	if len(raw) < 20 {
 		return false
 	}
-	if binary.LittleEndian.Uint32(raw[4:8]) < 12 {
+	rawLen := uint64(len(raw))
+	riffSize := uint64(binary.LittleEndian.Uint32(raw[4:8]))
+	if riffSize < 12 || riffSize+8 > rawLen {
 		return false
 	}
 	chunkType := string(raw[12:16])
-	chunkSize := binary.LittleEndian.Uint32(raw[16:20])
+	chunkSize := uint64(binary.LittleEndian.Uint32(raw[16:20]))
+	if 12+chunkSize > riffSize || 20+chunkSize > rawLen {
+		return false
+	}
 	switch chunkType {
 	case "VP8 ":
 		if chunkSize < 10 || len(raw) < 30 {
@@ -223,12 +228,17 @@ func hasValidTIFFConfig(raw []byte) bool {
 	default:
 		return false
 	}
+	rawLen := uint64(len(raw))
 	ifdOffset := uint64(bo.Uint32(raw[4:8]))
-	if ifdOffset < 8 || ifdOffset+2 > uint64(len(raw)) {
+	if ifdOffset < 8 || ifdOffset+2 > rawLen {
 		return false
 	}
 	entryCount := uint64(bo.Uint16(raw[ifdOffset : ifdOffset+2]))
-	if entryCount == 0 || entryCount > 4096 || ifdOffset+2+entryCount*12 > uint64(len(raw)) {
+	if entryCount == 0 || entryCount > 4096 {
+		return false
+	}
+	ifdEnd := ifdOffset + 2 + entryCount*12 + 4
+	if ifdEnd < ifdOffset || ifdEnd > rawLen {
 		return false
 	}
 	var width, height uint32
@@ -375,7 +385,13 @@ func (s *Service) handleOCR(w http.ResponseWriter, r *http.Request, boundary str
 		return
 	}
 
+	modelID := strings.TrimSpace(parsed.ModelID)
 	if s.ocr == nil {
+		if modelID != "" && !s.isRecognizedOCRModelID(modelID) {
+			writeProtocolError(cw, protoOpenAIChat, http.StatusNotFound, "invalid_request_error", "model_not_found", "Requested local model is not installed.")
+			s.recordRequestMetric(started, "ocr", "unknown", boundary, http.StatusNotFound, 0, 0, 0, parsed.RequestBytes, cw.written, "failed")
+			return
+		}
 		if s.isAirgapActive() {
 			writeProtocolError(cw, protoOpenAIChat, http.StatusConflict, "conflict_error", "airgap_blocked", "Air-Gapped Mode is active and the local OCR engine is unavailable locally.")
 			s.recordRequestMetric(started, "ocr", "unknown", boundary, http.StatusConflict, 0, 0, 0, parsed.RequestBytes, cw.written, "failed")
@@ -386,7 +402,6 @@ func (s *Service) handleOCR(w http.ResponseWriter, r *http.Request, boundary str
 		return
 	}
 
-	modelID := strings.TrimSpace(parsed.ModelID)
 	if modelID == "" {
 		resolved, resolveErr := s.resolveDefaultOCRModelID(r.Context())
 		if resolveErr != nil {
@@ -416,7 +431,7 @@ func (s *Service) handleOCR(w http.ResponseWriter, r *http.Request, boundary str
 		}
 		var rErr *resolutionError
 		if errors.As(prepErr, &rErr) {
-			if rErr.Code == "model_not_found" && s.isAirgapActive() {
+			if rErr.Code == "model_not_found" && s.isAirgapActive() && (s.isRecognizedOCRModelID(modelID) || strings.EqualFold(modelID, defaultOCRModelID)) {
 				writeProtocolError(cw, protoOpenAIChat, http.StatusConflict, "conflict_error", "airgap_blocked", "Air-Gapped Mode is active: requested local OCR model is not installed locally.")
 				s.recordRequestMetric(started, "ocr", "unknown", boundary, http.StatusConflict, 0, 0, 0, parsed.RequestBytes, cw.written, "failed")
 				return
