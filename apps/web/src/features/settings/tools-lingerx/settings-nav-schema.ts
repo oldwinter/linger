@@ -339,12 +339,18 @@ export const SETTINGS_NAV_GROUPS: readonly SettingsNavGroupSchema[] = [
         label: settingsMessages.dataMigration,
         to: "data",
         keywords: [
+          "data",
           "export",
           "import",
           "migration",
           "backup",
+          "transfer",
           "\u6570\u636e",
           "\u8fc1\u79fb",
+          "\u5bfc\u51fa",
+          "\u5bfc\u5165",
+          "\u5907\u4efd",
+          "\u6362\u673a",
         ],
       },
       {

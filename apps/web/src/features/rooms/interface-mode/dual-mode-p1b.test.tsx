@@ -42,6 +42,8 @@ import { ComposerContextGauge } from "@/features/rooms/chat/composer-context-gau
 import { roomContextTelemetryQueryKey } from "@/features/rooms/room-queries";
 import { buildDerivedSettingsPlaces } from "@/features/search/command-palette-lingerx/derived-settings-places";
 import { buildSearchPlaces } from "@/features/search/global-search-model";
+import { AboutSettingsPage } from "@/features/settings/about-settings-page";
+import { DataMigrationSettingsPage } from "@/features/settings/data-migration-settings-page";
 import { SettingsLayout } from "@/features/settings/settings-page";
 import ComposerNetwork from "@/features/system-monitor/composer-network";
 import { SystemMonitorPage } from "@/features/system-monitor/system-monitor-page";
@@ -333,6 +335,85 @@ describe("Phase 1B: Everyday 3-group 8-item Settings & complete bilingual search
       derived.some((p) => p.path.includes("/settings/system?tab=network")),
     ).toBe(false);
     expect(derived.some((p) => p.path.includes("/settings/mcp"))).toBe(false);
+  });
+
+  it("reaches Data & Migration from About & Updates and Everyday search without showing an Engineering banner", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const queryClient = createQueryClient();
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter initialEntries={["/t/tenant-northstar/settings/about"]}>
+            <InterfaceContext value={makeModeValue({ simple: true })}>
+              <Routes>
+                <Route
+                  element={<SettingsLayout />}
+                  path="/t/:tenantId/settings"
+                >
+                  <Route element={<AboutSettingsPage />} path="about" />
+                  <Route element={<DataMigrationSettingsPage />} path="data" />
+                </Route>
+              </Routes>
+            </InterfaceContext>
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const directoriesDisclosure = await screen.findByTestId(
+      "about-everyday-directories-disclosure",
+    );
+    expect(directoriesDisclosure).not.toHaveAttribute("open");
+    const disclosureSummary = directoriesDisclosure.querySelector("summary");
+    expect(disclosureSummary).not.toBeNull();
+    fireEvent.click(disclosureSummary!);
+    expect(directoriesDisclosure).toHaveAttribute("open");
+
+    const migrationLink = await screen.findByTestId(
+      "about-data-migration-link",
+    );
+    expect(migrationLink).toBeVisible();
+    fireEvent.click(migrationLink);
+
+    expect(
+      await screen.findByTestId("settings-data-migration-page"),
+    ).toBeVisible();
+    expect(
+      screen.queryByTestId("everyday-settings-engineering-banner"),
+    ).toBeNull();
+    expect(
+      screen.getByRole("link", { name: "About & Updates" }),
+    ).toHaveAttribute("aria-current", "page");
+
+    const searchBox = screen.getByRole("searchbox", { name: "Find settings" });
+    for (const query of ["data", "migration", "backup"]) {
+      fireEvent.change(searchBox, { target: { value: query } });
+      expect(
+        screen.getByRole("link", { name: "Data & Migration" }),
+      ).toBeVisible();
+    }
+
+    await setLanguage("zh-CN");
+    for (const zhQuery of [
+      "\u6570\u636e",
+      "\u8fc1\u79fb",
+      "\u5907\u4efd",
+      "\u6362\u673a",
+    ]) {
+      fireEvent.change(searchBox, { target: { value: zhQuery } });
+      await waitFor(() => {
+        expect(
+          screen.getByRole("link", {
+            name: "\u6570\u636e\u4e0e\u8fc1\u79fb",
+          }),
+        ).toBeVisible();
+      });
+    }
+
+    expect(
+      screen.queryByTestId("everyday-settings-engineering-banner"),
+    ).toBeNull();
   });
 
   it("renders plain-language Privacy & Storage in Everyday Mode and keeps 5 engineering tabs in Engineering Mode", async () => {
