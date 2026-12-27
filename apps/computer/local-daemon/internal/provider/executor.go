@@ -1529,15 +1529,15 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		emittedResponseText := false
 		nativeRunStarted := spec.OperationKind == "run.start" && (spec.Provider == "codex" || spec.Provider == "claude" || spec.Provider == "pi" || spec.Provider == "antigravity")
 		projection := eventProjection{
-			operationID:                     spec.TaskID,
-			canYield:                        spec.OperationKind == "run.start",
-			supportsBackgroundWait:          spec.SupportsBackgroundWait,
-			supportsPrestartRuntimeStages:   spec.SupportsPrestartRuntimeStages,
-			supportsActivityProgress:        spec.SupportsActivityProgress,
-			supportsModelResponseTelemetry:  spec.SupportsModelResponseTelemetry,
+			operationID:                      spec.TaskID,
+			canYield:                         spec.OperationKind == "run.start",
+			supportsBackgroundWait:           spec.SupportsBackgroundWait,
+			supportsPrestartRuntimeStages:    spec.SupportsPrestartRuntimeStages,
+			supportsActivityProgress:         spec.SupportsActivityProgress,
+			supportsModelResponseTelemetry:   spec.SupportsModelResponseTelemetry,
 			supportsModelResponseTruncation:  spec.SupportsModelResponseTruncation,
 			supportsModelResponsePromptCache: spec.SupportsModelResponsePromptCache,
-			requireRunStarted:               nativeRunStarted,
+			requireRunStarted:                nativeRunStarted,
 		}
 		openActivities := make(map[string]bool)
 		emitEvent := func(emitCtx context.Context, event map[string]any) error {

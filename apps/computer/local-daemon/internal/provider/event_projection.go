@@ -32,37 +32,37 @@ type eventProjection struct {
 	receipts map[string]bool
 	// pendingWebQuery holds web search tool calls that started before the
 	// Runtime reported their query so completion can publish the final query.
-	pendingWebQuery                 map[string]bool
-	thinking                        bool
-	thinkingTitle                   string
-	parts                           map[reasoningKey]*reasoningPart
-	compositions                    []composition
-	phaseSerial                     int
-	phases                          map[string]string
-	respondingDeadline              time.Time
-	respondingDelay                 time.Duration
-	pendingCompaction               bool
-	prestartCompactionOutcome       string
-	supportsPrestartRuntimeStages   bool
-	supportsActivityProgress        bool
-	prefillCanceled                 bool
-	prefill                         prefillEpisode
-	prestartStage                   string
-	pendingRetryCount               int
-	requireRunStarted               bool
-	runStarted                      bool
-	pendingRetry                    *native.Event
-	retryActive                     bool
-	retryEpisode                    int
-	retryActivityID                 string
-	retryCount                      int
-	retryLastReason                 string
-	retryLastEmitAt                 time.Time
-	supportsModelResponseKV         bool
-	supportsModelResponseTelemetry  bool
+	pendingWebQuery                  map[string]bool
+	thinking                         bool
+	thinkingTitle                    string
+	parts                            map[reasoningKey]*reasoningPart
+	compositions                     []composition
+	phaseSerial                      int
+	phases                           map[string]string
+	respondingDeadline               time.Time
+	respondingDelay                  time.Duration
+	pendingCompaction                bool
+	prestartCompactionOutcome        string
+	supportsPrestartRuntimeStages    bool
+	supportsActivityProgress         bool
+	prefillCanceled                  bool
+	prefill                          prefillEpisode
+	prestartStage                    string
+	pendingRetryCount                int
+	requireRunStarted                bool
+	runStarted                       bool
+	pendingRetry                     *native.Event
+	retryActive                      bool
+	retryEpisode                     int
+	retryActivityID                  string
+	retryCount                       int
+	retryLastReason                  string
+	retryLastEmitAt                  time.Time
+	supportsModelResponseKV          bool
+	supportsModelResponseTelemetry   bool
 	supportsModelResponseTruncation  bool
 	supportsModelResponsePromptCache bool
-	kvDegradedEpisode               int
+	kvDegradedEpisode                int
 }
 
 // project maps a provider Message to wire events. Thinking follows the Cloud
