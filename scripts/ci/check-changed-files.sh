@@ -30,13 +30,14 @@ if (($# == 3)); then
     if [[ -n "$prefix" ]]; then app_linted+=("$prefix"); fi
   done <"$3"
 fi
-# When GitHub Actions runs or reruns a pull_request job after the target branch
-# advances, refs/pull/<n>/merge is regenerated as a synthetic 2-parent merge
-# commit (parent1 = live target branch, parent2 = PR head), while the webhook's
-# pull_request.base.sha can stay frozen at an older commit. Advance a stale
-# base to parent1 ONLY when head is provably a synthetic PR merge commit so a
-# contributor's own `git merge main` commit (where parent1 is the PR branch)
-# or a multi-PR push/merge-group commit can never silently drop earlier commits.
+# When GitHub Actions runs or reruns a pull_request job, refs/pull/<n>/merge is
+# a synthetic 2-parent merge commit (parent1 = merged target branch commit,
+# parent2 = PR head). On reruns, pull_request.base.sha can stay frozen behind
+# parent1, while a moving branch ref such as origin/<base_ref> can move ahead
+# of parent1 (and select a newer merge-base if a PR commit was merged and later
+# reverted on main). When head is provably a verified synthetic 2-parent PR
+# merge commit, bind the effective base directly to parent1; otherwise fail
+# closed to raw_base.
 resolve_effective_base() {
   local raw_base=$1
   local target_head=$2
@@ -44,7 +45,7 @@ resolve_effective_base() {
   local base_commit head_commit parent1 parent2
   base_commit="$(git rev-parse --verify --quiet "${raw_base}^{commit}" 2>/dev/null || true)"
   head_commit="$(git rev-parse --verify --quiet "${target_head}^{commit}" 2>/dev/null || true)"
-  if [[ -z "$base_commit" || -z "$head_commit" ]]; then
+  if [[ -z "$base_commit" || -z "$head_commit" || "$base_commit" == "$head_commit" ]]; then
     printf '%s\n' "$raw_base"
     return 0
   fi
@@ -57,8 +58,8 @@ resolve_effective_base() {
     return 0
   fi
 
-  # Only advance when raw_base is a strict ancestor of parent1.
-  if [[ "$base_commit" == "$parent1" ]] || ! git merge-base --is-ancestor "$base_commit" "$parent1" 2>/dev/null; then
+  # Already aligned with parent1.
+  if [[ "$base_commit" == "$parent1" ]]; then
     printf '%s\n' "$raw_base"
     return 0
   fi
@@ -69,64 +70,94 @@ resolve_effective_base() {
     return 0
   fi
 
-  local proven_synthetic_merge=false
+  # If GITHUB_REF is set, it must be a synthetic PR merge ref; any other ref
+  # conflicts with a synthetic PR merge.
+  local github_ref="${GITHUB_REF:-}"
+  if [[ -n "$github_ref" ]] && [[ ! "$github_ref" =~ ^refs/pull/[0-9]+/merge$ ]]; then
+    printf '%s\n' "$raw_base"
+    return 0
+  fi
 
-  # Proof 1: caller provided PR_HEAD_SHA and it matches parent2 (and differs
-  # from parent1). By git DAG acyclicity, a contributor's merge commit at
-  # PR_HEAD_SHA can never have PR_HEAD_SHA as its own second parent.
+  # Proof 1: if PR_HEAD_SHA is provided, it MUST be a strict 40-hex commit OID
+  # (never a symbolic ref such as `main`) matching parent2 and distinct from
+  # parent1. Any malformed or mismatched PR_HEAD_SHA fails closed immediately.
+  local pr_head_matched=false
   if [[ -n "${PR_HEAD_SHA:-}" ]]; then
-    local pr_head_commit
-    pr_head_commit="$(git rev-parse --verify --quiet "${PR_HEAD_SHA}^{commit}" 2>/dev/null || true)"
-    if [[ -n "$pr_head_commit" && "$parent2" == "$pr_head_commit" && "$parent1" != "$pr_head_commit" ]]; then
-      proven_synthetic_merge=true
+    if [[ ! "${PR_HEAD_SHA}" =~ ^[0-9a-fA-F]{40}$ ]]; then
+      printf '%s\n' "$raw_base"
+      return 0
+    fi
+    local pr_head_lower
+    pr_head_lower="$(printf '%s' "${PR_HEAD_SHA}" | tr '[:upper:]' '[:lower:]')"
+    if [[ "$parent2" != "$pr_head_lower" || "$parent1" == "$pr_head_lower" ]]; then
+      printf '%s\n' "$raw_base"
+      return 0
+    fi
+    pr_head_matched=true
+  fi
+
+  # Verify all present head-binding signals (local/remote pull merge refs and
+  # strict 40-hex GITHUB_SHA). Any malformed value or mismatch conflicts and
+  # fails closed; Proof 2 (without PR_HEAD_SHA) requires at least one positive
+  # binding match.
+  local head_binding_matches=0
+  if [[ -n "$github_ref" ]]; then
+    local local_pull_sha remote_pull_sha remote_merge_ref
+    local_pull_sha="$(git rev-parse --verify --quiet "${github_ref}^{commit}" 2>/dev/null || true)"
+    if [[ -n "$local_pull_sha" ]]; then
+      if [[ "$local_pull_sha" != "$head_commit" ]]; then
+        printf '%s\n' "$raw_base"
+        return 0
+      fi
+      head_binding_matches=$((head_binding_matches + 1))
+    fi
+    remote_merge_ref="refs/remotes/${github_ref#refs/}"
+    remote_pull_sha="$(git rev-parse --verify --quiet "${remote_merge_ref}^{commit}" 2>/dev/null || true)"
+    if [[ -n "$remote_pull_sha" ]]; then
+      if [[ "$remote_pull_sha" != "$head_commit" ]]; then
+        printf '%s\n' "$raw_base"
+        return 0
+      fi
+      head_binding_matches=$((head_binding_matches + 1))
     fi
   fi
 
-  # Proof 2: GitHub Actions synthetic PR merge ref (`refs/pull/<n>/merge`),
-  # bound to the checked-out merge ref or GITHUB_SHA so inherited CI env vars
-  # cannot leak into nested test fixtures or non-HEAD commit arguments.
-  if [[ "$proven_synthetic_merge" == false && -z "${PR_HEAD_SHA:-}" ]] && [[ "${GITHUB_REF:-}" =~ ^refs/pull/[0-9]+/merge$ ]]; then
-    local ref_ok=true
-    local remote_merge_ref="refs/remotes/${GITHUB_REF#refs/}"
-    local local_merge_sha=""
-    local_merge_sha="$(git rev-parse --verify --quiet "${remote_merge_ref}^{commit}" 2>/dev/null || git rev-parse --verify --quiet "${GITHUB_REF}^{commit}" 2>/dev/null || true)"
-    if [[ -n "$local_merge_sha" ]]; then
-      if [[ "$head_commit" != "$local_merge_sha" ]]; then
-        ref_ok=false
-      fi
-    elif [[ -n "${GITHUB_SHA:-}" ]]; then
-      local gh_sha_commit
-      gh_sha_commit="$(git rev-parse --verify --quiet "${GITHUB_SHA}^{commit}" 2>/dev/null || true)"
-      if [[ -z "$gh_sha_commit" || "$head_commit" != "$gh_sha_commit" ]]; then
-        ref_ok=false
-      fi
+  if [[ -n "${GITHUB_SHA:-}" ]]; then
+    if [[ ! "${GITHUB_SHA}" =~ ^[0-9a-fA-F]{40}$ ]]; then
+      printf '%s\n' "$raw_base"
+      return 0
     fi
-    if [[ "$ref_ok" == true ]]; then
-      proven_synthetic_merge=true
+    local gh_sha_lower
+    gh_sha_lower="$(printf '%s' "${GITHUB_SHA}" | tr '[:upper:]' '[:lower:]')"
+    if [[ "$gh_sha_lower" != "$head_commit" ]]; then
+      printf '%s\n' "$raw_base"
+      return 0
     fi
+    head_binding_matches=$((head_binding_matches + 1))
   fi
 
-  if [[ "$proven_synthetic_merge" == true ]]; then
+  if [[ "$pr_head_matched" == true ]] || { [[ -z "${PR_HEAD_SHA:-}" && -n "$github_ref" ]] && ((head_binding_matches >= 1)); }; then
     printf '%s\n' "$parent1"
   else
     printf '%s\n' "$raw_base"
   fi
 }
 
+tmp_dir="${TMPDIR:-/tmp}"
+tmp_dir="${tmp_dir%/}"
+changed_list_file="$(mktemp "${tmp_dir}/check-changed-files.XXXXXX")"
+trap 'rm -f "${changed_list_file:-}"' EXIT
+
 if [[ "$2" == --worktree ]]; then
   head_commit="$(git rev-parse --verify --quiet "HEAD^{commit}" 2>/dev/null || true)"
   effective_base="$(resolve_effective_base "$base" "HEAD")"
-  list_changed() {
-    git -c core.quotePath=false diff -z --name-only --no-renames --diff-filter=ACMRT "$effective_base"
-    git -c core.quotePath=false ls-files -z --others --exclude-standard
-  }
+  git -c core.quotePath=false diff -z --name-only --no-renames --diff-filter=ACMRT "$effective_base" >"$changed_list_file"
+  git -c core.quotePath=false ls-files -z --others --exclude-standard >>"$changed_list_file"
 else
   head=$2
   head_commit="$(git rev-parse --verify --quiet "${head}^{commit}" 2>/dev/null || true)"
   effective_base="$(resolve_effective_base "$base" "$head")"
-  list_changed() {
-    git -c core.quotePath=false diff -z --name-only --no-renames --diff-filter=ACMRT "$effective_base" "$head"
-  }
+  git -c core.quotePath=false diff -z --name-only --no-renames --diff-filter=ACMRT "$effective_base" "$head" >"$changed_list_file"
 fi
 
 changed_file_count=0
@@ -159,7 +190,9 @@ while IFS= read -r -d '' file; do
     apps/web/src/i18n/locales/* | apps/desktop/src/i18n/locales/* | apps/teamhub-cli/src/i18n/locales/* | mobile/internal/i18n/locales/* | mobile/android/app/src/main/res/values-zh-rCN/* | mobile/ios/*/zh-Hans.lproj/* | docs/changelog/releases.json | docs/manual/*) ;;
     *) english_only_files+=("$file") ;;
   esac
-done < <(list_changed)
+done <"$changed_list_file"
+rm -f "$changed_list_file"
+changed_list_file=""
 
 if [[ "$2" == --worktree ]]; then
   head_label="${head_commit:-worktree}"

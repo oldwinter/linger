@@ -32,7 +32,7 @@ jobs:
       reason: ${{ steps.classify.outputs.reason }}
       files_count: ${{ steps.classify.outputs.files_count }}
     env:
-      BASE: ${{ github.event_name == 'pull_request' && github.base_ref != '' && format('origin/{0}', github.base_ref) || github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before || 'origin/main' }}
+      BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before || 'origin/main' }}
       PR_HEAD_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || '' }}
       GOMAXPROCS: "2"
       PLAYWRIGHT_SKIP_BROWSER_GC: "1"
@@ -167,7 +167,7 @@ jobs:
     runs-on: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_HEAVY_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 45
     env:
-      BASE: ${{ github.event_name == 'pull_request' && github.base_ref != '' && format('origin/{0}', github.base_ref) || github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before || 'origin/main' }}
+      BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before || 'origin/main' }}
       PR_HEAD_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || '' }}
       GOMAXPROCS: "2"
       PLAYWRIGHT_SKIP_BROWSER_GC: "1"

@@ -245,6 +245,7 @@ export function classifyVerificationRun({
 }
 
 const SYNTHETIC_PR_MERGE_REF_PATTERN = /^refs\/pull\/\d+\/merge$/;
+const STRICT_FULL_SHA_PATTERN = /^[0-9a-fA-F]{40}$/;
 
 function tryGit(git, args, cwd) {
   try {
@@ -255,11 +256,12 @@ function tryGit(git, args, cwd) {
 }
 
 // Resolves the effective diff base for git diff on a pull_request run.
-// When GitHub regenerates refs/pull/<n>/merge against a newer base tip while
-// pull_request.base.sha remains frozen at an older commit, advances a stale
-// base to HEAD^1 ONLY when head is provably a synthetic 2-parent PR merge
-// commit (parent1 = live base, parent2 = PR head). Contributor merge commits
-// (`git merge main` where parent1 is the PR branch) fail closed to raw base.
+// When GitHub runs or reruns on a synthetic 2-parent PR merge commit
+// (parent1 = merged target branch commit, parent2 = PR head), bind the
+// effective base directly to parent1 BEFORE computing any merge-base so
+// neither a frozen pull_request.base.sha nor a moving origin/<base_ref> can
+// distort the diff. Contributor merges (`git merge main`), missing/malformed
+// PR identity, conflicting metadata, and non-PR events fail closed to raw base.
 export function resolveEffectiveBaseForGit({
   base,
   head = "HEAD",
@@ -284,13 +286,14 @@ export function resolveEffectiveBaseForGit({
     ["rev-parse", "--verify", "--quiet", `${rawHead}^{commit}`],
     cwd,
   );
-  if (!baseCommit || !headCommit) {
-    return {
-      base: rawBase,
-      effectiveBase: rawBase,
-      head: rawHead,
-      adjusted: false,
-    };
+  const unadjusted = {
+    base: rawBase,
+    effectiveBase: rawBase,
+    head: headCommit || rawHead,
+    adjusted: false,
+  };
+  if (!baseCommit || !headCommit || baseCommit === headCommit) {
+    return unadjusted;
   }
 
   // Must be an exact 2-parent merge commit (never single-parent or octopus).
@@ -310,103 +313,92 @@ export function resolveEffectiveBaseForGit({
     cwd,
   );
   if (!parent1 || !parent2 || parent3) {
-    return {
-      base: rawBase,
-      effectiveBase: rawBase,
-      head: headCommit,
-      adjusted: false,
-    };
+    return unadjusted;
   }
 
-  // Check whether the current merge-base is strictly behind parent1.
-  const currentMergeBase = tryGit(
-    git,
-    ["merge-base", baseCommit, headCommit],
-    cwd,
-  );
-  if (
-    !currentMergeBase ||
-    currentMergeBase === parent1 ||
-    tryGit(
-      git,
-      ["merge-base", "--is-ancestor", currentMergeBase, parent1],
-      cwd,
-    ) === null
-  ) {
-    return {
-      base: rawBase,
-      effectiveBase: rawBase,
-      head: headCommit,
-      adjusted: false,
-    };
+  // Already aligned with parent1.
+  if (baseCommit === parent1) {
+    return unadjusted;
   }
 
   // Never rewrite base on non-pull_request CI events (e.g. push or merge_group).
   const githubEventName = String(env?.GITHUB_EVENT_NAME ?? "").trim();
   if (githubEventName && githubEventName !== "pull_request") {
-    return {
-      base: rawBase,
-      effectiveBase: rawBase,
-      head: headCommit,
-      adjusted: false,
-    };
+    return unadjusted;
   }
 
-  let provenSyntheticMerge = false;
-  const effectivePrHead = String(prHeadSha ?? env?.PR_HEAD_SHA ?? "").trim();
+  // If GITHUB_REF is set, it must be a synthetic PR merge ref; any other ref
+  // conflicts with a synthetic PR merge.
+  const githubRef = String(env?.GITHUB_REF ?? "");
+  if (githubRef && !SYNTHETIC_PR_MERGE_REF_PATTERN.test(githubRef)) {
+    return unadjusted;
+  }
 
-  // Proof 1: caller provided PR_HEAD_SHA and it matches parent2 (and differs
-  // from parent1). By DAG acyclicity, a contributor's merge commit at
-  // PR_HEAD_SHA can never have PR_HEAD_SHA as its own second parent.
-  if (effectivePrHead) {
-    const prHeadCommit = tryGit(
+  // Proof 1: if PR_HEAD_SHA is provided, it MUST be a strict 40-hex commit OID
+  // (never a symbolic ref such as `main`) matching parent2 and distinct from
+  // parent1. Any malformed or mismatched PR_HEAD_SHA fails closed immediately.
+  const rawPrHead =
+    prHeadSha !== undefined
+      ? String(prHeadSha)
+      : String(env?.PR_HEAD_SHA ?? "");
+  let prHeadMatched = false;
+  if (rawPrHead.length > 0) {
+    if (!STRICT_FULL_SHA_PATTERN.test(rawPrHead)) {
+      return unadjusted;
+    }
+    const prHeadLower = rawPrHead.toLowerCase();
+    if (parent2 !== prHeadLower || parent1 === prHeadLower) {
+      return unadjusted;
+    }
+    prHeadMatched = true;
+  }
+
+  // Verify all present head-binding signals (local/remote pull merge refs and
+  // strict 40-hex GITHUB_SHA). Any malformed value or mismatch conflicts and
+  // fails closed; Proof 2 (without PR_HEAD_SHA) requires at least one positive
+  // binding match.
+  let headBindingMatches = 0;
+  if (githubRef) {
+    const localPullSha = tryGit(
       git,
-      ["rev-parse", "--verify", "--quiet", `${effectivePrHead}^{commit}`],
+      ["rev-parse", "--verify", "--quiet", `${githubRef}^{commit}`],
       cwd,
     );
-    if (prHeadCommit && parent2 === prHeadCommit && parent1 !== prHeadCommit) {
-      provenSyntheticMerge = true;
+    if (localPullSha) {
+      if (localPullSha !== headCommit) {
+        return unadjusted;
+      }
+      headBindingMatches += 1;
     }
-  } else {
-    // Proof 2: GitHub Actions synthetic PR merge ref (`refs/pull/<n>/merge`),
-    // bound to the checked-out merge ref or GITHUB_SHA.
-    const githubRef = String(env?.GITHUB_REF ?? "").trim();
-    if (SYNTHETIC_PR_MERGE_REF_PATTERN.test(githubRef)) {
-      let refOk = true;
-      const remoteMergeRef = `refs/remotes/${githubRef.slice("refs/".length)}`;
-      const localMergeSha =
-        tryGit(
-          git,
-          ["rev-parse", "--verify", "--quiet", `${remoteMergeRef}^{commit}`],
-          cwd,
-        ) ||
-        tryGit(
-          git,
-          ["rev-parse", "--verify", "--quiet", `${githubRef}^{commit}`],
-          cwd,
-        );
-      const githubSha = String(env?.GITHUB_SHA ?? "").trim();
-      if (localMergeSha) {
-        if (headCommit !== localMergeSha) {
-          refOk = false;
-        }
-      } else if (githubSha) {
-        const ghShaCommit = tryGit(
-          git,
-          ["rev-parse", "--verify", "--quiet", `${githubSha}^{commit}`],
-          cwd,
-        );
-        if (!ghShaCommit || headCommit !== ghShaCommit) {
-          refOk = false;
-        }
+    const remoteMergeRef = `refs/remotes/${githubRef.slice("refs/".length)}`;
+    const remotePullSha = tryGit(
+      git,
+      ["rev-parse", "--verify", "--quiet", `${remoteMergeRef}^{commit}`],
+      cwd,
+    );
+    if (remotePullSha) {
+      if (remotePullSha !== headCommit) {
+        return unadjusted;
       }
-      if (refOk) {
-        provenSyntheticMerge = true;
-      }
+      headBindingMatches += 1;
     }
   }
 
-  if (provenSyntheticMerge) {
+  const rawGithubSha = String(env?.GITHUB_SHA ?? "");
+  if (rawGithubSha.length > 0) {
+    if (
+      !STRICT_FULL_SHA_PATTERN.test(rawGithubSha) ||
+      rawGithubSha.toLowerCase() !== headCommit
+    ) {
+      return unadjusted;
+    }
+    headBindingMatches += 1;
+  }
+
+  if (
+    prHeadMatched ||
+    (rawPrHead.length === 0 && Boolean(githubRef) && headBindingMatches >= 1)
+  ) {
     return {
       base: rawBase,
       effectiveBase: parent1,
@@ -415,12 +407,7 @@ export function resolveEffectiveBaseForGit({
     };
   }
 
-  return {
-    base: rawBase,
-    effectiveBase: rawBase,
-    head: headCommit,
-    adjusted: false,
-  };
+  return unadjusted;
 }
 
 export function listChangedFilesFromGit({

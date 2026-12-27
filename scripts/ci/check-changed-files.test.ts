@@ -461,6 +461,47 @@ it("fails closed on contributor `git merge main` commits, outer CI env leakage, 
         },
       },
       {
+        label:
+          "bare GITHUB_REF=refs/pull/123/merge without merge ref, GITHUB_SHA, or PR_HEAD_SHA",
+        extraEnv: {
+          GITHUB_REF: "refs/pull/123/merge",
+          GITHUB_EVENT_NAME: "pull_request",
+        },
+      },
+      {
+        label:
+          "symbolic PR_HEAD_SHA=main (must require strict 40-hex commit OID)",
+        extraEnv: {
+          GITHUB_REF: "refs/pull/123/merge",
+          GITHUB_EVENT_NAME: "pull_request",
+          GITHUB_SHA: contributorMergeHead,
+          PR_HEAD_SHA: "main",
+        },
+      },
+      {
+        label: "abbreviated PR_HEAD_SHA prefix of parent2",
+        extraEnv: {
+          PR_HEAD_SHA: mainNext.slice(0, 12),
+        },
+      },
+      {
+        label:
+          "conflicting GITHUB_REF=refs/heads/main alongside valid 40-hex PR_HEAD_SHA",
+        extraEnv: {
+          GITHUB_REF: "refs/heads/main",
+          PR_HEAD_SHA: mainNext,
+        },
+      },
+      {
+        label: "conflicting GITHUB_SHA alongside valid 40-hex PR_HEAD_SHA",
+        extraEnv: {
+          GITHUB_REF: "refs/pull/123/merge",
+          GITHUB_EVENT_NAME: "pull_request",
+          GITHUB_SHA: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+          PR_HEAD_SHA: mainNext,
+        },
+      },
+      {
         label: "coalesced push to main (refs/heads/main)",
         extraEnv: {
           GITHUB_REF: "refs/heads/main",
@@ -585,5 +626,152 @@ it("diffs single-parent commits and octopus merges normally without adjusting BA
     expect(octopus.stdout).not.toContain("EFFECTIVE_BASE=");
   } finally {
     f.dispose();
+  }
+});
+
+it(
+  "preserves runtime changes on a pinned rerun even when moving main merged and reverted an earlier PR commit (pinned-57)",
+  { timeout: 30_000 },
+  () => {
+    const f = commitFixture();
+    try {
+      const eventBase = f.writeAndCommit(
+        "README.md",
+        "initial\n",
+        "chore: initial",
+      );
+      const mergeParentA = f.writeAndCommit(
+        "scripts/a.ts",
+        "export const a = 1;\n",
+        "chore: main A",
+      );
+
+      // PR has runtime commit P followed by docs commit Q.
+      f.git("checkout", "-q", "-b", "feat/pinned-57", mergeParentA);
+      const runtimeCommitP = f.writeAndCommit(
+        "apps/web/src/example.ts",
+        "export const example = 1;\n",
+        "feat: runtime change P",
+      );
+      const prHeadQ = f.writeAndCommit(
+        "README.md",
+        "updated docs Q\n",
+        "docs: update readme Q",
+      );
+
+      // Build pinned synthetic PR merge M = merge(A, Q).
+      f.git("checkout", "-q", "--detach", mergeParentA);
+      f.git(
+        "merge",
+        "-q",
+        "--no-ff",
+        prHeadQ,
+        "-m",
+        `Merge ${prHeadQ} into ${mergeParentA}`,
+      );
+      const pinnedMergeM = f.git("rev-parse", "HEAD");
+      f.git("update-ref", "refs/remotes/pull/2499/merge", pinnedMergeM);
+
+      // Advance main by 55 unrelated commits, merge P, then revert P.
+      f.git("checkout", "-q", "main");
+      for (let i = 0; i < 55; i += 1) {
+        f.writeAndCommit(
+          `docs/unrelated-${String(i).padStart(2, "0")}.md`,
+          `note ${i}\n`,
+          `docs: unrelated ${i}`,
+        );
+      }
+      f.git("merge", "-q", "--no-ff", runtimeCommitP, "-m", "merge: P");
+      f.git("revert", "--no-edit", runtimeCommitP);
+      const movingMainTip = f.git("rev-parse", "HEAD");
+
+      // Confirm git merge-base(movingMainTip, pinnedMergeM) is P (not A).
+      expect(f.git("merge-base", movingMainTip, pinnedMergeM)).toBe(
+        runtimeCommitP,
+      );
+
+      // Check out pinned merge M as actions/checkout@v7 does on rerun.
+      f.git("checkout", "-q", "--detach", pinnedMergeM);
+
+      const rerunEnv = {
+        ...f.env,
+        GITHUB_REF: "refs/pull/2499/merge",
+        GITHUB_EVENT_NAME: "pull_request",
+        GITHUB_SHA: pinnedMergeM,
+        PR_HEAD_SHA: prHeadQ,
+      };
+
+      // Whether given pinned event base, moving main, or run.mjs's merge-base P,
+      // check-changed-files.sh must bind to M^1 (A) and check both PR files.
+      for (const baseInput of [eventBase, movingMainTip, runtimeCommitP]) {
+        for (const mode of ["HEAD", "--worktree"] as const) {
+          f.resetLogs();
+          const result = spawnSync("bash", [script, baseInput, mode], {
+            cwd: f.cwd,
+            env: rerunEnv,
+            encoding: "utf8",
+          });
+          expect(
+            result.status,
+            `base=${baseInput} mode=${mode}: ${result.stderr}`,
+          ).toBe(0);
+          expect(
+            f.readChecked("prettier"),
+            `base=${baseInput} mode=${mode}`,
+          ).toEqual(["README.md", "apps/web/src/example.ts"]);
+          expect(
+            f.readChecked("eslint"),
+            `base=${baseInput} mode=${mode}`,
+          ).toEqual(["apps/web/src/example.ts"]);
+          expect(result.stdout, `base=${baseInput} mode=${mode}`).toContain(
+            `BASE=${baseInput} EFFECTIVE_BASE=${mergeParentA} HEAD=${pinnedMergeM}`,
+          );
+          expect(result.stdout, `base=${baseInput} mode=${mode}`).toContain(
+            "changed_file_count=2",
+          );
+        }
+      }
+    } finally {
+      f.dispose();
+    }
+  },
+);
+
+it("fails closed with non-zero exit when BASE is missing in a depth-1 shallow clone", () => {
+  const f = commitFixture();
+  const shallowDir = mkdtempSync(join(tmpdir(), "changed-files-shallow-"));
+  try {
+    const missingBase = f.writeAndCommit(
+      "scripts/first.ts",
+      "export const first = 1;\n",
+      "chore: first",
+    );
+    f.writeAndCommit(
+      "scripts/second.ts",
+      "export const second = 2;\n",
+      "chore: second",
+    );
+
+    execFileSync(
+      "git",
+      ["clone", "-q", "--depth=1", `file://${f.cwd}`, shallowDir],
+      { env: gitIdentityEnv },
+    );
+
+    for (const mode of ["HEAD", "--worktree"] as const) {
+      const result = spawnSync("bash", [script, missingBase, mode], {
+        cwd: shallowDir,
+        env: f.env,
+        encoding: "utf8",
+      });
+      expect(result.status, `mode=${mode}`).not.toBe(0);
+      expect(result.stderr, `mode=${mode}`).toMatch(/fatal:|bad/i);
+      expect(result.stdout, `mode=${mode}`).not.toContain(
+        "changed_file_count=0",
+      );
+    }
+  } finally {
+    f.dispose();
+    rmSync(shallowDir, { recursive: true, force: true });
   }
 });
