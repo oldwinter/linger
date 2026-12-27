@@ -9,6 +9,7 @@ import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 
 import {
+  filterWorkspaceObjects,
   MAX_SPEAKER_NAME_LENGTH,
   type MeetingSpeakerBinding,
   type MeetingTranscriptSegment,
@@ -56,8 +57,9 @@ export function MeetingSpeakerPopover({
   const collections = useWikiCollectionPages(tenantId);
   const contactPages = collections.of("contacts");
 
+  const safeSpeakers = filterWorkspaceObjects<MeetingSpeakerBinding>(speakers);
   const currentSpeakerId = segment.speaker_id?.trim() || "spk_1";
-  const currentBinding = speakers.find(
+  const currentBinding = safeSpeakers.find(
     (item) => item.speaker_id === currentSpeakerId,
   );
   const meetingSegmentCount = currentBinding?.segment_count ?? 1;
@@ -80,12 +82,15 @@ export function MeetingSpeakerPopover({
 
   const containerRef = useRef<HTMLDivElement>(null);
   const mountedRef = useRef(true);
+  const actionInFlightRef = useRef(false);
   const isSelfId = useId();
 
   useEffect(() => {
     mountedRef.current = true;
+    actionInFlightRef.current = false;
     return () => {
       mountedRef.current = false;
+      actionInFlightRef.current = false;
     };
   }, []);
 
@@ -107,56 +112,68 @@ export function MeetingSpeakerPopover({
   }
 
   async function handleSubmit() {
-    setErrorMessage(null);
-    if (scope === "single") {
-      if (!assignSpeakerId.trim()) return;
-      const err = await onAssignSegmentSpeaker(
-        segment.id,
-        assignSpeakerId.trim(),
-      );
+    if (actionInFlightRef.current) return;
+    actionInFlightRef.current = true;
+    try {
+      setErrorMessage(null);
+      if (scope === "single") {
+        if (!assignSpeakerId.trim()) return;
+        const err = await onAssignSegmentSpeaker(
+          segment.id,
+          assignSpeakerId.trim(),
+        );
+        if (!mountedRef.current) return;
+        if (err) {
+          setErrorMessage(err);
+          return;
+        }
+        closeWithFocus();
+        return;
+      }
+      const trimmed = displayName.trim();
+      if (trimmed.length === 0 || trimmed.length > MAX_SPEAKER_NAME_LENGTH) {
+        setErrorMessage(t(m.speakerNameRequired));
+        return;
+      }
+      const linkedContact = contactPages.find((page) => {
+        const pageKey =
+          page.from?.find((source) => source.binding_kind === "wiki_page")
+            ?.page_key ?? page.id;
+        return pageKey === selectedContactId;
+      });
+      const err = await onUpsertSpeaker({
+        speakerId: currentSpeakerId,
+        displayName: trimmed,
+        isSelf,
+        ...(selectedContactId ? { wikiContactId: selectedContactId } : {}),
+        ...(linkedContact?.id ? { contactDocumentId: linkedContact.id } : {}),
+      });
       if (!mountedRef.current) return;
       if (err) {
         setErrorMessage(err);
         return;
       }
       closeWithFocus();
-      return;
+    } finally {
+      actionInFlightRef.current = false;
     }
-    const trimmed = displayName.trim();
-    if (trimmed.length === 0 || trimmed.length > MAX_SPEAKER_NAME_LENGTH) {
-      setErrorMessage(t(m.speakerNameRequired));
-      return;
-    }
-    const linkedContact = contactPages.find((page) => {
-      const pageKey =
-        page.from?.find((source) => source.binding_kind === "wiki_page")
-          ?.page_key ?? page.id;
-      return pageKey === selectedContactId;
-    });
-    const err = await onUpsertSpeaker({
-      speakerId: currentSpeakerId,
-      displayName: trimmed,
-      isSelf,
-      ...(selectedContactId ? { wikiContactId: selectedContactId } : {}),
-      ...(linkedContact?.id ? { contactDocumentId: linkedContact.id } : {}),
-    });
-    if (!mountedRef.current) return;
-    if (err) {
-      setErrorMessage(err);
-      return;
-    }
-    closeWithFocus();
   }
 
   async function handleReset() {
-    setErrorMessage(null);
-    const err = await onResetSpeaker(currentSpeakerId);
-    if (!mountedRef.current) return;
-    if (err) {
-      setErrorMessage(err);
-      return;
+    if (actionInFlightRef.current) return;
+    actionInFlightRef.current = true;
+    try {
+      setErrorMessage(null);
+      const err = await onResetSpeaker(currentSpeakerId);
+      if (!mountedRef.current) return;
+      if (err) {
+        setErrorMessage(err);
+        return;
+      }
+      closeWithFocus();
+    } finally {
+      actionInFlightRef.current = false;
     }
-    closeWithFocus();
   }
 
   return (
@@ -231,7 +248,7 @@ export function MeetingSpeakerPopover({
             onValueChange={setAssignSpeakerId}
             value={assignSpeakerId}
           >
-            {speakers.map((speaker) => (
+            {safeSpeakers.map((speaker) => (
               <SelectItem key={speaker.speaker_id} value={speaker.speaker_id}>
                 {speaker.display_name || speaker.fallback_label}
               </SelectItem>

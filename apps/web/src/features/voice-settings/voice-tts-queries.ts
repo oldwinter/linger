@@ -12,6 +12,7 @@ import type {
 import { voiceInventoryItems } from "./voice-inventory";
 import {
   DEFAULT_VOICE_SETTINGS,
+  isRemoteAudio,
   localTtsQueryKey,
   refreshVoiceMediaPolicy,
   updateVoiceSettings,
@@ -170,10 +171,12 @@ export async function activateLocalTtsModel(
     tts_voice: nextVoice,
   });
   queryClient?.setQueryData(voiceSettingsQueryKey(tenantId), settings);
-  await configureLocalComputerTts(client, tenantId, computerId, settings, {
-    modelId: model.id,
-    voice: nextVoice ?? undefined,
-  });
+  if (!isRemoteAudio(queryClient, localTtsQueryKey(tenantId, computerId))) {
+    await configureLocalComputerTts(client, tenantId, computerId, settings, {
+      modelId: model.id,
+      voice: nextVoice ?? undefined,
+    });
+  }
   const policy = await refreshVoiceMediaPolicy(client, tenantId);
   return { policy, settings };
 }

@@ -1,6 +1,8 @@
 import { useEffect, useId, useState } from "react";
 
 import { Button } from "@/components/ui/button";
+import { artifactDiffExportMessages } from "@/features/artifacts/artifact-diff-export.messages";
+import { subscribeArtifactLastViewed } from "@/features/artifacts/artifact-last-viewed";
 import { subscribeBatchRows } from "@/features/agents/batch-rows/batch-storage";
 import { subscribeCommitmentLedgers } from "@/features/commitments/ledger";
 import { subscribeHelperSidebarPreferences } from "@/features/helpers/profile";
@@ -95,6 +97,8 @@ const browserPreferenceLabels: Readonly<Record<string, Message<string>>> = {
     sidebarStreamMessages.browserPreferenceLabel,
   "features/rooms/members/model-reasoning-effort-memory.ts":
     b14aModelCalmExportMessages.browserPreferenceLabel,
+  "features/artifacts/artifact-last-viewed.ts":
+    artifactDiffExportMessages.browserPreferenceLabel,
 };
 
 /**
@@ -151,6 +155,7 @@ export function BrowserPreferencesSettings({
       subscribeCommandPalettePins(refresh),
       subscribeSidebarStreamPreferences(refresh),
       subscribeRememberedAgentModelReasoningEfforts(refresh),
+      subscribeArtifactLastViewed(refresh),
     ];
     refresh();
     return () => {

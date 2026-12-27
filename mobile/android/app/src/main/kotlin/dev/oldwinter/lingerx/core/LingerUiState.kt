@@ -48,6 +48,7 @@ sealed interface AppRoute {
     data class Workspace(
         val initialCwd: String? = null,
         val returnRoute: AppRoute? = null,
+        val entryToken: Long = 0L,
     ) : AppRoute
     data object Terminals : AppRoute
     data class TerminalDetail(
@@ -97,6 +98,9 @@ data class LingerUiState(
     val roomsScope: RoomsScopeDto = RoomsScopeDto(),
     val activeRoomDetail: RoomDetailScopeDto? = null,
     internal val hydratedRoomIds: Set<String> = emptySet(),
+    internal val roomsHydratedForAlerts: Boolean = false,
+    internal val liveHydratedForAlerts: Boolean = false,
+    internal val liveHydrationRevision: Long = 0L,
     internal val roomAccess: RoomAccess? = null,
     val liveScope: LiveScopeDto = LiveScopeDto(),
     val libraryScope: LibraryScopeDto = LibraryScopeDto(),
@@ -115,6 +119,9 @@ data class LingerUiState(
     val pinProbe: PairProbeDto? = null,
     val pinProbeBusy: Boolean = false,
     val pendingPairConfirmation: PendingPairConfirmation? = null,
+    val pendingDirectReplyConfirmation: PendingDirectReplyConfirmation? = null,
+    val pendingSystemShare: PendingSystemShare? = null,
+    val pendingShareOverflow: SystemShareOverflowPrompt? = null,
     val profile: Pair<RootTab, String>? = null,
 ) {
     fun resolveDarkTheme(osIsDark: Boolean): Boolean = when (core.prefs.theme) {

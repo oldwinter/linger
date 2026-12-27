@@ -118,6 +118,110 @@ export const voiceIslandBounds = (
   };
 };
 
+// Clamps an arbitrary window rectangle strictly inside the target display's
+// workArea so the floating voice bar never renders off-screen across multi-
+// monitor setups or display hotplugs and never overlaps the OS menubar, Dock,
+// or taskbar.
+export const clampVoiceWindowBounds = (
+  bounds: VoiceWindowArea,
+  workArea: VoiceWindowArea,
+): VoiceWindowArea => {
+  const safeWorkWidth = Math.max(1, Math.round(workArea.width));
+  const safeWorkHeight = Math.max(1, Math.round(workArea.height));
+  const width = Math.min(safeWorkWidth, Math.max(1, Math.round(bounds.width)));
+  const height = Math.min(
+    safeWorkHeight,
+    Math.max(1, Math.round(bounds.height)),
+  );
+  const maxX = workArea.x + Math.max(0, safeWorkWidth - width);
+  const maxY = workArea.y + Math.max(0, safeWorkHeight - height);
+  return {
+    x: Math.min(maxX, Math.max(workArea.x, Math.round(bounds.x))),
+    y: Math.min(maxY, Math.max(workArea.y, Math.round(bounds.y))),
+    width,
+    height,
+  };
+};
+
+// Rebounds a floating voice window back inside its active display's workArea
+// when off-screen, overlapping the menubar/taskbar, or oversized for the
+// target display (e.g. after monitor hotplug or resolution change). Returns
+// true when the window's position or size was adjusted.
+export function reboundVoiceWindowBounds(
+  child: BrowserWindow,
+  resolveWorkArea: (bounds: VoiceWindowArea) => VoiceWindowArea | undefined,
+): boolean {
+  if (child.isDestroyed() || typeof child.getBounds !== "function") {
+    return false;
+  }
+  const current = child.getBounds();
+  const workArea = resolveWorkArea(current);
+  if (!workArea || workArea.width <= 0 || workArea.height <= 0) {
+    return false;
+  }
+  const clamped = clampVoiceWindowBounds(current, workArea);
+  if (
+    clamped.x === current.x &&
+    clamped.y === current.y &&
+    clamped.width === current.width &&
+    clamped.height === current.height
+  ) {
+    return false;
+  }
+  const sizeChanged =
+    clamped.width !== current.width || clamped.height !== current.height;
+  if (!sizeChanged && typeof child.setPosition === "function") {
+    child.setPosition(clamped.x, clamped.y);
+    return true;
+  }
+  if (sizeChanged && typeof child.setMinimumSize === "function") {
+    child.setMinimumSize(
+      Math.min(VOICE_WINDOW_MIN.width, clamped.width),
+      Math.min(VOICE_WINDOW_MIN.height, clamped.height),
+    );
+  }
+  if (typeof child.setBounds === "function") {
+    child.setBounds(clamped);
+    return true;
+  }
+  if (typeof child.setPosition === "function") {
+    child.setPosition(clamped.x, clamped.y);
+    return true;
+  }
+  return false;
+}
+
+// Reveals, restores, or nudges the floating voice window WITHOUT stealing
+// focus from the main LingerX window or active call apps (Zoom, Teams, Lark,
+// etc.). Rebounds the window inside the active display's workArea first when
+// a workArea resolver is provided.
+export function showVoiceWindowInactive(
+  child: BrowserWindow,
+  platform: VoiceWindowPlatform,
+  options?: {
+    readonly resolveWorkArea?: (
+      bounds: VoiceWindowArea,
+    ) => VoiceWindowArea | undefined;
+  },
+): boolean {
+  if (child.isDestroyed()) return false;
+  if (options?.resolveWorkArea) {
+    reboundVoiceWindowBounds(child, options.resolveWorkArea);
+  }
+  child.setAlwaysOnTop(true, voiceWindowLevel(platform));
+  if (typeof child.showInactive === "function") {
+    child.showInactive();
+    return true;
+  }
+  if (platform === "linux" && typeof child.show === "function") {
+    const visible =
+      typeof child.isVisible === "function" ? child.isVisible() : false;
+    if (!visible) child.show();
+    return true;
+  }
+  return false;
+}
+
 // How high the window floats: over the main window and every ordinary window.
 // Windows and Linux know only on top or not, but on Windows Electron moves a
 // window at the levels up to "status" behind the taskbar each time it is
@@ -153,6 +257,10 @@ export const voiceWindowOptions = (
     title: "LingerX",
     // The page asks for the size of its content, as in a browser.
     useContentSize: true,
+    // Create hidden on macOS and Windows so `did-create-window` can position
+    // the floating bar inside the target display workArea and reveal it via
+    // `showInactive()` without stealing focus from active meeting apps.
+    ...(platform === "darwin" || platform === "win32" ? { show: false } : {}),
     movable: true,
     minimizable: false,
     maximizable: false,
@@ -205,6 +313,27 @@ export type VoiceWindowRaiseSource = readonly [
   readonly string[],
 ];
 
+export interface AdoptVoiceWindowOptions {
+  /**
+   * Resolves the active display's `workArea` for a given window bounds
+   * rectangle (typically `screen.getDisplayMatching(bounds).workArea`).
+   */
+  readonly resolveWorkArea?: (
+    bounds: VoiceWindowArea,
+  ) => VoiceWindowArea | undefined;
+  /**
+   * Additional event sources (e.g. `screen` display hotplug/metrics changes)
+   * that should clamp/rebound the floating window back into `workArea`.
+   */
+  readonly reboundOn?: readonly VoiceWindowRaiseSource[];
+  /**
+   * When true, reveals the window non-activatingly via `showInactive()`
+   * during adoption (used when the caller does not perform custom placement
+   * before revealing).
+   */
+  readonly revealOnAdopt?: boolean;
+}
+
 // Hiding or minimizing the main window would otherwise throttle the page's
 // timers, which keep the call and the recording going. A window is counted
 // from when it is adopted to when it closes, so a closing window cannot lift
@@ -247,13 +376,21 @@ export function acceptVoiceWindow(
   platform: VoiceWindowPlatform,
   raiseOn: readonly VoiceWindowRaiseSource[] = [],
   onUserClose?: () => void,
+  options?: AdoptVoiceWindowOptions,
 ): (() => void) | undefined {
   if (child.webContents.opener !== opener.mainFrame) {
     child.destroy();
     return undefined;
   }
   previous?.();
-  return adoptVoiceWindow(child, opener, platform, raiseOn, onUserClose);
+  return adoptVoiceWindow(
+    child,
+    opener,
+    platform,
+    raiseOn,
+    onUserClose,
+    options,
+  );
 }
 
 // Floats `child` over other apps and ties it to `opener`. Returns a function
@@ -267,8 +404,15 @@ export function adoptVoiceWindow(
   platform: VoiceWindowPlatform,
   raiseOn: readonly VoiceWindowRaiseSource[] = [],
   onUserClose?: () => void,
+  options?: AdoptVoiceWindowOptions,
 ): () => void {
   const level = voiceWindowLevel(platform);
+  const resolveWorkArea = options?.resolveWorkArea;
+  const rebound = (): void => {
+    if (resolveWorkArea) {
+      reboundVoiceWindowBounds(child, resolveWorkArea);
+    }
+  };
   const raise = (): void => {
     if (!child.isDestroyed()) child.setAlwaysOnTop(true, level);
   };
@@ -279,12 +423,22 @@ export function adoptVoiceWindow(
   ];
   for (const [source, events] of sources)
     for (const event of events) source.on(event, raise);
+  const reboundSources: VoiceWindowRaiseSource[] = resolveWorkArea
+    ? [[child, ["moved", "show", "restore"]], ...(options?.reboundOn ?? [])]
+    : [];
+  for (const [source, events] of reboundSources)
+    for (const event of events) source.on(event, rebound);
   if (platform === "darwin")
     child.setVisibleOnAllWorkspaces(true, {
       visibleOnFullScreen: true,
       skipTransformProcessType: true,
     });
   child.setMenuBarVisibility(false);
+  if (options?.revealOnAdopt) {
+    showVoiceWindowInactive(child, platform, {
+      ...(resolveWorkArea ? { resolveWorkArea } : {}),
+    });
+  }
   // The page names the window in the interface language (English "Meeting");
   // an empty or blank-page title keeps the window's own "Linger".
   child.on("page-title-updated", (event, title) => {
@@ -335,6 +489,8 @@ export function adoptVoiceWindow(
   child.once("closed", () => {
     for (const [source, events] of sources)
       for (const event of events) source.off(event, raise);
+    for (const [source, events] of reboundSources)
+      for (const event of events) source.off(event, rebound);
     opener.off("did-start-navigation", onNavigate);
     opener.off("render-process-gone", close);
     hold(opener, -1);

@@ -8,7 +8,14 @@ import {
   Upload01Icon,
 } from "@hugeicons/core-free-icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { Link } from "react-router";
 
 import { Button } from "@/components/ui/button";
@@ -37,6 +44,11 @@ import {
 } from "./agent-package-api";
 import { AgentPackageBlockedAlert } from "./agent-package-blocked-alert";
 import {
+  isPlainRecord,
+  safeString,
+  trimmedString,
+} from "./agent-package-guards";
+import {
   AgentPackageImportAgentCard,
   type PerAgentImportDraft,
 } from "./agent-package-import-agent-card";
@@ -60,57 +72,309 @@ import {
   type RestoredClientPreferenceKey,
 } from "./client-preferences";
 
-function normalizePreviewAgents(
-  response: AgentPackageImportResponse,
-): AgentPackageImportAgentItem[] {
-  if (Array.isArray(response.agents)) {
-    if (
-      response.agents.length > 0 ||
-      response.package_kind === "linger-agent-bundle"
-    ) {
-      return response.agents;
-    }
-  }
-  return [
-    {
-      slug:
-        (response.manifest?.name ?? "")
-          .toLowerCase()
-          .replace(/[^a-z0-9]+/gu, "-") || "agent",
-      agent_type: response.manifest?.agent_type ?? "general",
-      conflict_detected: false,
-      effective_conflict_policy:
-        response.manifest?.agent_type === "anotherme"
-          ? "merge_into_another_me"
-          : "rename",
-      runtime_resolution: {
-        status: "needs_setup",
-        match_kind: "needs_setup",
-        suggested: response.manifest?.suggested_runtime,
-      },
-      manifest: response.manifest,
-      plan: response.plan,
-      imported_agent: response.imported_agent,
-    },
-  ];
+interface NormalizedPreviewAgent {
+  readonly uiKey: string;
+  readonly submissionSlug: string | undefined;
+  readonly hasValidIdentity: boolean;
+  readonly item: AgentPackageImportAgentItem;
 }
 
-function hasWorkspacePreviewContent(
-  preview: AgentPackageWorkspacePreview | undefined,
-): boolean {
-  if (!preview) return false;
-  return Boolean(
-    preview.has_personal_profile ||
-    preview.has_user_memory ||
-    preview.has_my_rules ||
-    preview.my_rules_count > 0 ||
-    preview.has_account_profile ||
-    preview.has_voice_settings ||
-    preview.system_model_routes_count > 0 ||
-    preview.has_privacy_router ||
-    preview.has_client_preferences ||
-    preview.shared_mcps_count > 0,
+interface NormalizedPreviewAgentsResult {
+  readonly agents: NormalizedPreviewAgent[];
+  readonly hasInvalidAgentEntry: boolean;
+}
+
+interface AgentDraftEntry {
+  readonly draft: PerAgentImportDraft;
+  readonly uniqueSubmissionSlug?: string;
+}
+
+export interface NormalizedWorkspacePreview {
+  readonly hasPersonalProfile: boolean;
+  readonly hasUserMemory: boolean;
+  readonly hasMyRules: boolean;
+  readonly myRulesCount: number;
+  readonly hasAccountProfile: boolean;
+  readonly hasVoiceSettings: boolean;
+  readonly systemModelRoutesCount: number;
+  readonly hasPrivacyRouter: boolean;
+  readonly hasClientPreferences: boolean;
+  readonly sharedMcpsCount: number;
+  readonly hasPersonalSection: boolean;
+  readonly hasMyRulesSection: boolean;
+  readonly hasAccountSettingsSection: boolean;
+  readonly hasAnyContent: boolean;
+}
+
+const activeTenantImportLocks = new Set<string>();
+const tenantImportLockListeners = new Map<string, Set<() => void>>();
+
+function notifyTenantImportLockListeners(tenantId: string): void {
+  const listeners = tenantImportLockListeners.get(tenantId);
+  if (!listeners) return;
+  for (const listener of listeners) {
+    listener();
+  }
+}
+
+function isTenantImportLocked(tenantId: string): boolean {
+  return activeTenantImportLocks.has(tenantId);
+}
+
+function acquireTenantImportLock(tenantId: string): boolean {
+  if (activeTenantImportLocks.has(tenantId)) {
+    return false;
+  }
+  activeTenantImportLocks.add(tenantId);
+  notifyTenantImportLockListeners(tenantId);
+  return true;
+}
+
+function releaseTenantImportLock(tenantId: string): void {
+  if (!activeTenantImportLocks.delete(tenantId)) {
+    return;
+  }
+  notifyTenantImportLockListeners(tenantId);
+}
+
+function subscribeTenantImportLock(
+  tenantId: string,
+  listener: () => void,
+): () => void {
+  let listeners = tenantImportLockListeners.get(tenantId);
+  if (!listeners) {
+    listeners = new Set();
+    tenantImportLockListeners.set(tenantId, listeners);
+  }
+  listeners.add(listener);
+  return () => {
+    const current = tenantImportLockListeners.get(tenantId);
+    if (!current) return;
+    current.delete(listener);
+    if (current.size === 0) {
+      tenantImportLockListeners.delete(tenantId);
+    }
+  };
+}
+
+export function resetAgentPackageImportLocksForTest(): void {
+  const lockedTenants = Array.from(activeTenantImportLocks);
+  activeTenantImportLocks.clear();
+  for (const tenantId of lockedTenants) {
+    notifyTenantImportLockListeners(tenantId);
+  }
+}
+
+function strictBool(value: unknown): boolean {
+  return value === true;
+}
+
+function strictNonNegativeInt(value: unknown): number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0
+    ? value
+    : 0;
+}
+
+function allocateUniqueUiKey(
+  realSlug: string | undefined,
+  index: number,
+  usedKeys: Set<string>,
+  reservedRealSlugs: ReadonlySet<string>,
+): string {
+  if (realSlug && !usedKeys.has(realSlug)) {
+    usedKeys.add(realSlug);
+    return realSlug;
+  }
+  const base = realSlug ? `${realSlug}-${index + 1}` : `agent-${index + 1}`;
+  let candidate = base;
+  let suffix = 2;
+  while (usedKeys.has(candidate) || reservedRealSlugs.has(candidate)) {
+    candidate = `${base}-${suffix}`;
+    suffix += 1;
+  }
+  usedKeys.add(candidate);
+  return candidate;
+}
+
+function normalizeRawAgentArray(
+  entries: readonly unknown[],
+): NormalizedPreviewAgentsResult {
+  let hasInvalidAgentEntry = false;
+  const rawAgents: AgentPackageImportAgentItem[] = [];
+  for (const entry of entries) {
+    if (isPlainRecord(entry)) {
+      rawAgents.push(entry as AgentPackageImportAgentItem);
+    } else {
+      hasInvalidAgentEntry = true;
+    }
+  }
+  const reservedRealSlugs = new Set<string>();
+  for (const item of rawAgents) {
+    const slug = trimmedString(item.slug);
+    if (slug) {
+      reservedRealSlugs.add(slug);
+    }
+  }
+  const usedKeys = new Set<string>();
+  const validAgents: NormalizedPreviewAgent[] = rawAgents.map((item, idx) => {
+    const itemManifest = isPlainRecord(item.manifest)
+      ? item.manifest
+      : undefined;
+    const submissionSlug = trimmedString(item.slug) || undefined;
+    const uiKey = allocateUniqueUiKey(
+      submissionSlug,
+      idx,
+      usedKeys,
+      reservedRealSlugs,
+    );
+    const agentType = item.agent_type ?? itemManifest?.agent_type ?? "general";
+    return {
+      uiKey,
+      submissionSlug,
+      hasValidIdentity: Boolean(submissionSlug),
+      item: {
+        ...item,
+        slug: submissionSlug ?? "",
+        agent_type: agentType,
+        effective_conflict_policy:
+          item.effective_conflict_policy ??
+          (agentType === "anotherme" ? "merge_into_another_me" : "rename"),
+      },
+    };
+  });
+  return {
+    agents: validAgents,
+    hasInvalidAgentEntry,
+  };
+}
+
+function normalizePreviewAgents(
+  response: AgentPackageImportResponse | null | undefined,
+): NormalizedPreviewAgentsResult {
+  if (!isPlainRecord(response)) {
+    return { agents: [], hasInvalidAgentEntry: false };
+  }
+  if (response.package_kind === "linger-agent-bundle") {
+    if (response.agents === undefined || response.agents === null) {
+      return { agents: [], hasInvalidAgentEntry: false };
+    }
+    if (!Array.isArray(response.agents)) {
+      return { agents: [], hasInvalidAgentEntry: true };
+    }
+    return normalizeRawAgentArray(response.agents);
+  }
+  if (Array.isArray(response.agents)) {
+    const normalized = normalizeRawAgentArray(response.agents);
+    if (normalized.agents.length > 0 || normalized.hasInvalidAgentEntry) {
+      return normalized;
+    }
+  } else if (response.agents !== undefined && response.agents !== null) {
+    return { agents: [], hasInvalidAgentEntry: true };
+  }
+  if (!isPlainRecord(response.manifest)) {
+    return { agents: [], hasInvalidAgentEntry: false };
+  }
+  const manifestName = trimmedString(response.manifest.name);
+  if (!manifestName) {
+    return { agents: [], hasInvalidAgentEntry: false };
+  }
+  return {
+    agents: [
+      {
+        uiKey: "agent-1",
+        submissionSlug: undefined,
+        hasValidIdentity: true,
+        item: {
+          slug: "",
+          agent_type: response.manifest.agent_type ?? "general",
+          conflict_detected: false,
+          effective_conflict_policy:
+            response.manifest.agent_type === "anotherme"
+              ? "merge_into_another_me"
+              : "rename",
+          runtime_resolution: {
+            status: "needs_setup",
+            match_kind: "needs_setup",
+            suggested: response.manifest.suggested_runtime,
+          },
+          manifest: response.manifest,
+          plan: response.plan,
+          imported_agent: response.imported_agent,
+        },
+      },
+    ],
+    hasInvalidAgentEntry: false,
+  };
+}
+
+function uniqueSubmissionSlugsOf(
+  agents: readonly NormalizedPreviewAgent[],
+): Set<string> {
+  const counts = new Map<string, number>();
+  for (const entry of agents) {
+    if (entry.submissionSlug) {
+      counts.set(
+        entry.submissionSlug,
+        (counts.get(entry.submissionSlug) ?? 0) + 1,
+      );
+    }
+  }
+  const unique = new Set<string>();
+  for (const [slug, count] of counts) {
+    if (count === 1) {
+      unique.add(slug);
+    }
+  }
+  return unique;
+}
+
+export function normalizeWorkspacePreview(
+  preview: AgentPackageWorkspacePreview | null | undefined,
+): NormalizedWorkspacePreview | null {
+  if (!isPlainRecord(preview)) {
+    return null;
+  }
+  const hasPersonalProfile = strictBool(preview.has_personal_profile);
+  const hasUserMemory = strictBool(preview.has_user_memory);
+  const hasMyRules = strictBool(preview.has_my_rules);
+  const myRulesCount = strictNonNegativeInt(preview.my_rules_count);
+  const hasAccountProfile = strictBool(preview.has_account_profile);
+  const hasVoiceSettings = strictBool(preview.has_voice_settings);
+  const systemModelRoutesCount = strictNonNegativeInt(
+    preview.system_model_routes_count,
   );
+  const hasPrivacyRouter = strictBool(preview.has_privacy_router);
+  const hasClientPreferences = strictBool(preview.has_client_preferences);
+  const sharedMcpsCount = strictNonNegativeInt(preview.shared_mcps_count);
+
+  const hasPersonalSection = hasPersonalProfile || hasUserMemory;
+  const hasMyRulesSection = hasMyRules || myRulesCount > 0;
+  const hasAccountSettingsSection =
+    hasAccountProfile ||
+    hasVoiceSettings ||
+    systemModelRoutesCount > 0 ||
+    hasPrivacyRouter ||
+    hasClientPreferences ||
+    sharedMcpsCount > 0;
+  const hasAnyContent =
+    hasPersonalSection || hasMyRulesSection || hasAccountSettingsSection;
+
+  return {
+    hasPersonalProfile,
+    hasUserMemory,
+    hasMyRules,
+    myRulesCount,
+    hasAccountProfile,
+    hasVoiceSettings,
+    systemModelRoutesCount,
+    hasPrivacyRouter,
+    hasClientPreferences,
+    sharedMcpsCount,
+    hasPersonalSection,
+    hasMyRulesSection,
+    hasAccountSettingsSection,
+    hasAnyContent,
+  };
 }
 
 function resolveDefaultGlobalRuntime(
@@ -124,10 +388,10 @@ function resolveDefaultGlobalRuntime(
       return resolvedCurrent;
     }
   }
-  const agents = response ? normalizePreviewAgents(response) : [];
+  const agents = response ? normalizePreviewAgents(response).agents : [];
   const firstResolved = agents.find(
-    (item) => item.runtime_resolution?.status === "resolved",
-  )?.runtime_resolution;
+    (entry) => entry.item.runtime_resolution?.status === "resolved",
+  )?.item.runtime_resolution;
   return resolveDraftForComputer(computers, {
     computerId: current?.computerId || firstResolved?.computer_id,
     workspaceGrantId:
@@ -148,15 +412,27 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
   const accountId = identityQuery.data?.account?.id;
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const mountedRef = useRef(true);
   const requestEpochRef = useRef(0);
-  const importInFlightRef = useRef(false);
-  const importInFlightEpochRef = useRef<number | null>(null);
+
+  // Import write locks stay held at the tenant scope until the originating request
+  // finishes, so switching tabs and remounting cannot start a concurrent write.
+  const subscribeImportLock = useCallback(
+    (onStoreChange: () => void) =>
+      subscribeTenantImportLock(tenantId, onStoreChange),
+    [tenantId],
+  );
+  const importInFlight = useSyncExternalStore(
+    subscribeImportLock,
+    () => isTenantImportLocked(tenantId),
+    () => false,
+  );
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       requestEpochRef.current += 1;
-      importInFlightRef.current = false;
-      importInFlightEpochRef.current = null;
     };
   }, []);
 
@@ -167,7 +443,7 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
     null | "required" | "invalid"
   >(null);
 
-  const [busyMode, setBusyMode] = useState<"preview" | "import" | null>(null);
+  const [previewBusy, setPreviewBusy] = useState(false);
   const [preview, setPreview] = useState<AgentPackageImportResponse | null>(
     null,
   );
@@ -200,7 +476,7 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
   const [useGlobalRuntimeOverride, setUseGlobalRuntimeOverride] =
     useState(false);
   const [agentDrafts, setAgentDrafts] = useState<
-    Record<string, PerAgentImportDraft>
+    Record<string, AgentDraftEntry>
   >({});
 
   // Sandbox 3-turn trial modal state (single plaintext packages only)
@@ -212,48 +488,96 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
   const availableComputers = useMemo(
     () =>
       Array.isArray(preview?.available_computers)
-        ? preview.available_computers
+        ? preview.available_computers.filter(
+            (computer): computer is AgentPackageTargetComputer =>
+              isPlainRecord(computer) &&
+              trimmedString(computer.computer_id).length > 0,
+          )
         : [],
     [preview?.available_computers],
   );
 
-  const previewAgents = useMemo(
-    () => (preview ? normalizePreviewAgents(preview) : []),
+  const previewAgentsResult = useMemo(
+    () => normalizePreviewAgents(preview),
     [preview],
   );
+  const previewAgents = previewAgentsResult.agents;
 
+  const previewManifest = isPlainRecord(preview?.manifest)
+    ? preview.manifest
+    : undefined;
+  const previewPlan = isPlainRecord(preview?.plan) ? preview.plan : undefined;
+  const normalizedWorkspace = useMemo(
+    () => normalizeWorkspacePreview(preview?.workspace_preview),
+    [preview?.workspace_preview],
+  );
   const isMultiAgentBundle =
     preview?.package_kind === "linger-agent-bundle" || previewAgents.length > 1;
-  const hasWorkspaceModule = hasWorkspacePreviewContent(
-    preview?.workspace_preview,
-  );
-  const planStripped = Array.isArray(preview?.plan?.stripped)
-    ? preview.plan.stripped
+  const hasWorkspaceModule = Boolean(normalizedWorkspace?.hasAnyContent);
+  const hasInvalidAgentSlugs = useMemo(() => {
+    if (previewAgentsResult.hasInvalidAgentEntry) {
+      return true;
+    }
+    const seenSlugs = new Set<string>();
+    for (const entry of previewAgents) {
+      if (!entry.hasValidIdentity) {
+        return true;
+      }
+      if (entry.submissionSlug) {
+        if (seenSlugs.has(entry.submissionSlug)) {
+          return true;
+        }
+        seenSlugs.add(entry.submissionSlug);
+      }
+    }
+    return false;
+  }, [previewAgents, previewAgentsResult.hasInvalidAgentEntry]);
+  const previewSchemaVersion =
+    trimmedString(preview?.schema_version) ||
+    trimmedString(previewManifest?.schema_version);
+  const previewDemoPrompts = Array.isArray(previewManifest?.demo_prompts)
+    ? previewManifest.demo_prompts.filter(
+        (prompt): prompt is string =>
+          typeof prompt === "string" && prompt.trim().length > 0,
+      )
     : [];
-  const planWarnings = Array.isArray(preview?.plan?.warnings)
-    ? preview.plan.warnings
+  const planStripped = Array.isArray(previewPlan?.stripped)
+    ? previewPlan.stripped.filter((item) => isPlainRecord(item))
+    : [];
+  const planWarnings = Array.isArray(previewPlan?.warnings)
+    ? previewPlan.warnings.filter(
+        (warning): warning is string =>
+          typeof warning === "string" && warning.trim().length > 0,
+      )
     : [];
 
   function seedDraftsFromPreview(response: AgentPackageImportResponse) {
-    const agents = normalizePreviewAgents(response);
+    const { agents } = normalizePreviewAgents(response);
+    const uniqueSlugs = uniqueSubmissionSlugsOf(agents);
     const computers = Array.isArray(response.available_computers)
       ? response.available_computers
       : [];
-    const nextDrafts: Record<string, PerAgentImportDraft> = {};
-    for (const item of agents) {
-      const resolution = item.runtime_resolution;
-      nextDrafts[item.slug] = {
-        include: true,
-        name: "",
-        conflictPolicy: item.effective_conflict_policy,
-        useCustomRuntime: false,
-        runtime: resolveDraftForComputer(computers, {
-          computerId: resolution?.computer_id,
-          workspaceGrantId: resolution?.workspace_grant_id,
-          runtimeType: resolution?.runtime_type,
-          model: resolution?.model,
-          reasoningEffort: resolution?.reasoning_effort,
-        }),
+    const nextDrafts: Record<string, AgentDraftEntry> = {};
+    for (const entry of agents) {
+      const resolution = entry.item.runtime_resolution;
+      nextDrafts[entry.uiKey] = {
+        uniqueSubmissionSlug:
+          entry.submissionSlug && uniqueSlugs.has(entry.submissionSlug)
+            ? entry.submissionSlug
+            : undefined,
+        draft: {
+          include: true,
+          name: "",
+          conflictPolicy: entry.item.effective_conflict_policy,
+          useCustomRuntime: false,
+          runtime: resolveDraftForComputer(computers, {
+            computerId: resolution?.computer_id,
+            workspaceGrantId: resolution?.workspace_grant_id,
+            runtimeType: resolution?.runtime_type,
+            model: resolution?.model,
+            reasoningEffort: resolution?.reasoning_effort,
+          }),
+        },
       };
     }
     setAgentDrafts(nextDrafts);
@@ -262,15 +586,30 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
   }
 
   function hydrateDraftsFromPreview(response: AgentPackageImportResponse) {
-    const agents = normalizePreviewAgents(response);
+    const { agents } = normalizePreviewAgents(response);
+    const nextUniqueSlugs = uniqueSubmissionSlugsOf(agents);
     const computers = Array.isArray(response.available_computers)
       ? response.available_computers
       : [];
     setAgentDrafts((prev) => {
-      const nextDrafts: Record<string, PerAgentImportDraft> = {};
-      for (const item of agents) {
-        const existing = prev[item.slug];
-        const resolution = item.runtime_resolution;
+      // Only carry drafts across refreshes when both previews identify the agent
+      // by the same unique real slug, preventing synthetic uiKeys from colliding.
+      const prevByUniqueSlug = new Map<string, PerAgentImportDraft>();
+      for (const prevEntry of Object.values(prev)) {
+        if (prevEntry.uniqueSubmissionSlug) {
+          prevByUniqueSlug.set(prevEntry.uniqueSubmissionSlug, prevEntry.draft);
+        }
+      }
+      const nextDrafts: Record<string, AgentDraftEntry> = {};
+      for (const entry of agents) {
+        const nextUniqueSlug =
+          entry.submissionSlug && nextUniqueSlugs.has(entry.submissionSlug)
+            ? entry.submissionSlug
+            : undefined;
+        const existing = nextUniqueSlug
+          ? prevByUniqueSlug.get(nextUniqueSlug)
+          : undefined;
+        const resolution = entry.item.runtime_resolution;
         const resolutionSeed: TargetRuntimeDraft = {
           computerId: resolution?.computer_id,
           workspaceGrantId: resolution?.workspace_grant_id,
@@ -279,12 +618,15 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
           reasoningEffort: resolution?.reasoning_effort,
         };
         if (!existing) {
-          nextDrafts[item.slug] = {
-            include: true,
-            name: "",
-            conflictPolicy: item.effective_conflict_policy,
-            useCustomRuntime: false,
-            runtime: resolveDraftForComputer(computers, resolutionSeed),
+          nextDrafts[entry.uiKey] = {
+            uniqueSubmissionSlug: nextUniqueSlug,
+            draft: {
+              include: true,
+              name: "",
+              conflictPolicy: entry.item.effective_conflict_policy,
+              useCustomRuntime: false,
+              runtime: resolveDraftForComputer(computers, resolutionSeed),
+            },
           };
           continue;
         }
@@ -303,9 +645,12 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
                 existing.runtime.reasoningEffort ||
                 resolutionSeed.reasoningEffort,
             });
-        nextDrafts[item.slug] = {
-          ...existing,
-          runtime: nextRuntime,
+        nextDrafts[entry.uiKey] = {
+          uniqueSubmissionSlug: nextUniqueSlug,
+          draft: {
+            ...existing,
+            runtime: nextRuntime,
+          },
         };
       }
       return nextDrafts;
@@ -322,7 +667,7 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
   ) {
     const epoch = requestEpochRef.current + 1;
     requestEpochRef.current = epoch;
-    setBusyMode("preview");
+    setPreviewBusy(true);
     setBlocked(null);
     setErrorMessage(null);
     setCompleted(null);
@@ -348,6 +693,13 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
         return;
       }
 
+      if (!isPlainRecord(outcome.response)) {
+        setPreview(null);
+        setPassphrasePrompt(null);
+        setErrorMessage(t(m.genericError));
+        return;
+      }
+
       setPassphrasePrompt(null);
       setPreview(outcome.response);
       if (!preserveDrafts) {
@@ -364,17 +716,15 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
           : t(m.genericError),
       );
     } finally {
-      if (requestEpochRef.current === epoch) {
-        setBusyMode(null);
+      if (requestEpochRef.current === epoch && mountedRef.current) {
+        setPreviewBusy(false);
       }
     }
   }
 
   function handleSelectFile(picked: File | null) {
     requestEpochRef.current += 1;
-    importInFlightRef.current = false;
-    importInFlightEpochRef.current = null;
-    setBusyMode(null);
+    setPreviewBusy(false);
     setFile(picked);
     setPassphrase("");
     setPassphrasePrompt(null);
@@ -394,22 +744,29 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
   }
 
   function updateAgentDraft(
-    slug: string,
+    draftKey: string,
     updater: (current: PerAgentImportDraft) => PerAgentImportDraft,
   ) {
     setAgentDrafts((prev) => {
-      const existing = prev[slug];
+      const existing = prev[draftKey];
       if (!existing) return prev;
-      return { ...prev, [slug]: updater(existing) };
+      return {
+        ...prev,
+        [draftKey]: {
+          ...existing,
+          draft: updater(existing.draft),
+        },
+      };
     });
   }
 
   const includedAgents = previewAgents.filter(
-    (item) => agentDrafts[item.slug]?.include ?? true,
+    (entry) => agentDrafts[entry.uiKey]?.draft.include ?? true,
   );
 
-  const hasAnyNeedsSetupAgent = includedAgents.some((item) => {
-    const draft = agentDrafts[item.slug];
+  const hasAnyNeedsSetupAgent = includedAgents.some((entry) => {
+    const { item } = entry;
+    const draft = agentDrafts[entry.uiKey]?.draft;
     const effectivePolicy =
       draft?.conflictPolicy ?? item.effective_conflict_policy;
     if (effectivePolicy === "skip") return false;
@@ -419,10 +776,15 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
     if (useGlobalRuntimeOverride) {
       return !isCompleteRuntimeDraft(globalRuntimeOverride);
     }
+    const draftName = trimmedString(draft?.name);
+    const existingName =
+      trimmedString(item.existing_agent_name) ||
+      trimmedString(
+        isPlainRecord(item.manifest) ? item.manifest.name : undefined,
+      );
     const renamedAwayFromExisting =
-      Boolean(draft?.name.trim()) &&
-      draft!.name.trim().toLowerCase() !==
-        (item.existing_agent_name || item.manifest.name).trim().toLowerCase();
+      Boolean(draftName) &&
+      draftName.toLowerCase() !== existingName.toLowerCase();
     if (
       item.conflict_detected &&
       !renamedAwayFromExisting &&
@@ -431,32 +793,32 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
     ) {
       return false;
     }
-    return item.runtime_resolution?.status !== "resolved";
+    const resolution = isPlainRecord(item.runtime_resolution)
+      ? item.runtime_resolution
+      : undefined;
+    return resolution?.status !== "resolved";
   });
 
+  const effectiveImportPersonalProfile = Boolean(
+    normalizedWorkspace?.hasPersonalSection && importPersonalProfile,
+  );
+  const effectiveImportMyRules = Boolean(
+    normalizedWorkspace?.hasMyRulesSection && importMyRules,
+  );
+  const effectiveImportAccountSettings = Boolean(
+    normalizedWorkspace?.hasAccountSettingsSection && importAccountSettings,
+  );
+
   const anyWorkspaceSelected =
-    hasWorkspaceModule &&
-    Boolean(
-      ((preview?.workspace_preview?.has_personal_profile ||
-        preview?.workspace_preview?.has_user_memory) &&
-        importPersonalProfile) ||
-      ((preview?.workspace_preview?.has_my_rules ||
-        (preview?.workspace_preview?.my_rules_count ?? 0) > 0) &&
-        importMyRules) ||
-      ((preview?.workspace_preview?.has_account_profile ||
-        preview?.workspace_preview?.has_voice_settings ||
-        (preview?.workspace_preview?.system_model_routes_count ?? 0) > 0 ||
-        preview?.workspace_preview?.has_privacy_router ||
-        preview?.workspace_preview?.has_client_preferences ||
-        (preview?.workspace_preview?.shared_mcps_count ?? 0) > 0) &&
-        importAccountSettings),
-    );
+    effectiveImportPersonalProfile ||
+    effectiveImportMyRules ||
+    effectiveImportAccountSettings;
 
   const hasAnythingToImport =
     includedAgents.some(
-      (item) =>
-        (agentDrafts[item.slug]?.conflictPolicy ??
-          item.effective_conflict_policy) !== "skip",
+      (entry) =>
+        (agentDrafts[entry.uiKey]?.draft.conflictPolicy ??
+          entry.item.effective_conflict_policy) !== "skip",
     ) || anyWorkspaceSelected;
 
   const canConfirmImport =
@@ -464,38 +826,49 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
     Boolean(preview) &&
     !blocked &&
     !passphrasePrompt &&
-    busyMode === null &&
+    !previewBusy &&
+    !importInFlight &&
+    !hasInvalidAgentSlugs &&
     hasAnythingToImport &&
     !hasAnyNeedsSetupAgent;
 
   const canTrySandbox =
     Boolean(file) &&
     Boolean(preview) &&
+    Boolean(previewManifest) &&
     !preview?.encrypted &&
+    !hasInvalidAgentSlugs &&
     preview?.package_kind !== "linger-agent-bundle" &&
     previewAgents.length === 1;
 
   async function handleConfirmImport() {
-    if (importInFlightRef.current || !file || !preview || !canConfirmImport) {
+    if (
+      !file ||
+      !preview ||
+      !canConfirmImport ||
+      hasInvalidAgentSlugs ||
+      !acquireTenantImportLock(tenantId)
+    ) {
       return;
     }
+    const lockedTenantId = tenantId;
     const epoch = requestEpochRef.current + 1;
     requestEpochRef.current = epoch;
-    importInFlightRef.current = true;
-    importInFlightEpochRef.current = epoch;
-    setBusyMode("import");
     setBlocked(null);
     setErrorMessage(null);
 
     try {
-      const overrides: AgentPackageAgentOverride[] = previewAgents.map(
-        (item) => {
-          const draft = agentDrafts[item.slug];
+      const overrides: AgentPackageAgentOverride[] = previewAgents.flatMap(
+        (entry) => {
+          if (!entry.submissionSlug) {
+            return [];
+          }
+          const draft = agentDrafts[entry.uiKey]?.draft;
           const override: AgentPackageAgentOverride = {
-            slug: item.slug,
+            slug: entry.submissionSlug,
             include: draft?.include ?? true,
             conflict_policy:
-              draft?.conflictPolicy ?? item.effective_conflict_policy,
+              draft?.conflictPolicy ?? entry.item.effective_conflict_policy,
           };
           if (draft?.name.trim()) {
             override.name = draft.name.trim();
@@ -511,13 +884,13 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
             if (draft.runtime.reasoningEffort)
               override.reasoning_effort = draft.runtime.reasoningEffort;
           }
-          return override;
+          return [override];
         },
       );
 
       const singleAgent = !isMultiAgentBundle ? previewAgents[0] : undefined;
       const singleDraft = singleAgent
-        ? agentDrafts[singleAgent.slug]
+        ? agentDrafts[singleAgent.uiKey]?.draft
         : undefined;
       const effectiveGlobalRuntime = singleDraft?.useCustomRuntime
         ? singleDraft.runtime
@@ -525,7 +898,7 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
           ? globalRuntimeOverride
           : undefined;
 
-      const outcome = await importAgentPackage(client, tenantId, {
+      const outcome = await importAgentPackage(client, lockedTenantId, {
         file,
         dryRun: false,
         passphrase: passphrase || undefined,
@@ -546,9 +919,9 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
         importSchedules,
         importLookAround,
         importMcpServers: importMcp,
-        importPersonalProfile,
-        importMyRules,
-        importAccountSettings,
+        importPersonalProfile: effectiveImportPersonalProfile,
+        importMyRules: effectiveImportMyRules,
+        importAccountSettings: effectiveImportAccountSettings,
         agentOverrides: isMultiAgentBundle ? overrides : undefined,
       });
 
@@ -563,6 +936,11 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
         return;
       }
 
+      if (!isPlainRecord(outcome.response)) {
+        setErrorMessage(t(m.genericError));
+        return;
+      }
+
       const restoredPrefs = await applyImportedClientPreferences(
         outcome.response.workspace_import?.client_preferences,
         {
@@ -572,7 +950,7 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
       );
       if (requestEpochRef.current !== epoch) return;
 
-      await invalidatePostImportCaches(queryClient, tenantId);
+      await invalidatePostImportCaches(queryClient, lockedTenantId);
       if (requestEpochRef.current !== epoch) return;
 
       setAppliedPrefs(restoredPrefs);
@@ -585,21 +963,13 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
           : t(m.genericError),
       );
     } finally {
-      if (importInFlightEpochRef.current === epoch) {
-        importInFlightRef.current = false;
-        importInFlightEpochRef.current = null;
-      }
-      if (requestEpochRef.current === epoch) {
-        setBusyMode(null);
-      }
+      releaseTenantImportLock(lockedTenantId);
     }
   }
 
   function resetAll() {
     requestEpochRef.current += 1;
-    importInFlightRef.current = false;
-    importInFlightEpochRef.current = null;
-    setBusyMode(null);
+    setPreviewBusy(false);
     setFile(null);
     setPassphrase("");
     setPassphrasePrompt(null);
@@ -689,7 +1059,7 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
           </div>
           <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
             <Button
-              disabled={busyMode !== null}
+              disabled={previewBusy || importInFlight}
               onClick={() => fileInputRef.current?.click()}
               size="compact"
               tone={file ? "secondary" : "primary"}
@@ -699,7 +1069,7 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
             </Button>
             {file && !passphrasePrompt ? (
               <Button
-                disabled={busyMode !== null}
+                disabled={previewBusy || importInFlight}
                 onClick={() => void runDryRun(file, passphrase || undefined)}
                 size="compact"
                 tone="ghost"
@@ -725,7 +1095,7 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
       </div>
 
       {/* Auto Dry-run Loading Strip */}
-      {busyMode === "preview" ? (
+      {previewBusy ? (
         <div
           className="flex items-center gap-2.5 rounded-2xl bg-card px-4 py-3 text-xs text-muted-foreground shadow-outline"
           role="status"
@@ -790,16 +1160,14 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
             </label>
             <Button
               data-testid="import-unlock-submit"
-              disabled={!passphrase || busyMode !== null}
-              loading={busyMode === "preview"}
+              disabled={!passphrase || previewBusy}
+              loading={previewBusy}
               size="compact"
               tone="primary"
               type="submit"
             >
               {t(
-                busyMode === "preview"
-                  ? m.unlockingPreviewAction
-                  : m.unlockPreviewAction,
+                previewBusy ? m.unlockingPreviewAction : m.unlockPreviewAction,
               )}
             </Button>
           </div>
@@ -837,12 +1205,13 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
                     : m.packageKindSingle,
                 )}
               </span>
-              <span className="rounded-md border border-border bg-background px-2 py-0.5 font-mono text-[11px] text-muted-foreground">
-                {t(m.schemaVersionBadge, {
-                  version:
-                    preview.schema_version || preview.manifest.schema_version,
-                })}
-              </span>
+              {previewSchemaVersion ? (
+                <span className="rounded-md border border-border bg-background px-2 py-0.5 font-mono text-[11px] text-muted-foreground">
+                  {t(m.schemaVersionBadge, {
+                    version: previewSchemaVersion,
+                  })}
+                </span>
+              ) : null}
               {preview.encrypted ? (
                 <span className="inline-flex items-center gap-1 rounded-md border border-primary/25 bg-primary/10 px-2 py-0.5 text-[11px] font-medium text-primary">
                   <Icon icon={LockPasswordIcon} size={11} />
@@ -854,6 +1223,52 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
               </span>
             </div>
           </div>
+
+          {/* Empty / Malformed Preview Notice */}
+          {previewAgents.length === 0 && !hasWorkspaceModule ? (
+            <div
+              className="flex items-start gap-2.5 rounded-2xl border border-border bg-card p-4 text-xs shadow-outline"
+              data-testid="agent-package-empty-preview"
+              role="status"
+            >
+              <Icon
+                className="mt-0.5 shrink-0 text-muted-foreground"
+                icon={Alert02Icon}
+                size={15}
+              />
+              <div className="min-w-0 flex-1 space-y-1">
+                <p className="font-medium text-foreground">
+                  {t(m.importEmptyPreviewTitle)}
+                </p>
+                <p className="leading-relaxed text-muted-foreground">
+                  {t(m.importEmptyPreviewBody)}
+                </p>
+              </div>
+            </div>
+          ) : null}
+
+          {/* Invalid / Colliding Agent Identifiers Notice */}
+          {hasInvalidAgentSlugs ? (
+            <div
+              className="flex items-start gap-2.5 rounded-2xl border border-(--app-status-danger-border) bg-(--app-status-danger-surface) p-4 text-xs"
+              data-testid="agent-package-invalid-agents-notice"
+              role="alert"
+            >
+              <Icon
+                className="mt-0.5 shrink-0 text-(--app-status-danger-text)"
+                icon={Alert02Icon}
+                size={15}
+              />
+              <div className="min-w-0 flex-1 space-y-1">
+                <p className="font-medium text-(--app-status-danger-text)">
+                  {t(m.importInvalidAgentsTitle)}
+                </p>
+                <p className="leading-relaxed text-app-body">
+                  {t(m.importInvalidAgentsBody)}
+                </p>
+              </div>
+            </div>
+          ) : null}
 
           {/* Zero-Computer Recovery Banner */}
           {!hasReadyComputerRuntime(availableComputers) &&
@@ -888,7 +1303,7 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
                 </Link>
                 {file ? (
                   <Button
-                    disabled={busyMode !== null}
+                    disabled={previewBusy || importInFlight}
                     onClick={() =>
                       void runDryRun(file, passphrase || undefined, true)
                     }
@@ -953,11 +1368,12 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
           {previewAgents.length > 0 ? (
             <SettingsSection title={t(m.agentsPreviewHeading)}>
               <div className="space-y-3">
-                {previewAgents.map((item) => {
-                  const draft: PerAgentImportDraft = agentDrafts[item.slug] ?? {
+                {previewAgents.map((entry) => {
+                  const draft: PerAgentImportDraft = agentDrafts[entry.uiKey]
+                    ?.draft ?? {
                     include: true,
                     name: "",
-                    conflictPolicy: item.effective_conflict_policy,
+                    conflictPolicy: entry.item.effective_conflict_policy,
                     useCustomRuntime: false,
                     runtime: {},
                   };
@@ -965,10 +1381,11 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
                     <AgentPackageImportAgentCard
                       availableComputers={availableComputers}
                       draft={draft}
+                      draftKey={entry.uiKey}
                       globalRuntimeOverride={globalRuntimeOverride}
                       isMultiAgentBundle={isMultiAgentBundle}
-                      item={item}
-                      key={item.slug}
+                      item={entry.item}
+                      key={entry.uiKey}
                       onUpdateDraft={updateAgentDraft}
                       useGlobalRuntimeOverride={useGlobalRuntimeOverride}
                     />
@@ -995,10 +1412,16 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
                 </div>
                 <Button
                   data-testid="agent-package-open-trial-button"
-                  disabled={!file || busyMode !== null}
+                  disabled={!file || previewBusy || importInFlight}
                   onClick={() => {
-                    if (!file || busyMode !== null || importInFlightRef.current)
+                    if (
+                      !file ||
+                      previewBusy ||
+                      importInFlight ||
+                      isTenantImportLocked(tenantId)
+                    ) {
                       return;
+                    }
                     setTrialInitialPrompt(null);
                     setTrialOpen(true);
                   }}
@@ -1015,9 +1438,8 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
                   {t(m.blindBoxStarterHeading)}
                 </p>
                 <div className="flex flex-wrap gap-1.5">
-                  {(Array.isArray(preview.manifest?.demo_prompts) &&
-                  preview.manifest.demo_prompts.length > 0
-                    ? preview.manifest.demo_prompts.slice(
+                  {(previewDemoPrompts.length > 0
+                    ? previewDemoPrompts.slice(
                         0,
                         MAX_AGENT_PACKAGE_DEMO_PROMPTS,
                       )
@@ -1026,13 +1448,14 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
                     <button
                       className="max-w-full rounded-full border border-border bg-muted/35 px-2.5 py-1 text-left text-[11px] text-foreground transition-colors hover:border-border-hover hover:bg-muted/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50 [overflow-wrap:anywhere]"
                       data-testid={`agent-package-blind-box-starter-${idx}`}
-                      disabled={!file || busyMode !== null}
+                      disabled={!file || previewBusy || importInFlight}
                       key={`${prompt}-${idx}`}
                       onClick={() => {
                         if (
                           !file ||
-                          busyMode !== null ||
-                          importInFlightRef.current
+                          previewBusy ||
+                          importInFlight ||
+                          isTenantImportLocked(tenantId)
                         ) {
                           return;
                         }
@@ -1050,7 +1473,7 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
           ) : null}
 
           {/* Workspace Personal Settings Preview (when bundle includes workspace data) */}
-          {hasWorkspaceModule && preview.workspace_preview ? (
+          {hasWorkspaceModule && normalizedWorkspace ? (
             <SettingsSection title={t(m.workspacePreviewHeading)}>
               <SettingsCard divided={false}>
                 <div
@@ -1058,8 +1481,7 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
                   data-testid="agent-package-workspace-preview"
                 >
                   <div className="space-y-2">
-                    {preview.workspace_preview.has_personal_profile ||
-                    preview.workspace_preview.has_user_memory ? (
+                    {normalizedWorkspace.hasPersonalSection ? (
                       <label className="flex cursor-pointer items-center gap-2.5 text-foreground">
                         <input
                           checked={importPersonalProfile}
@@ -1076,8 +1498,7 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
                       </label>
                     ) : null}
 
-                    {preview.workspace_preview.has_my_rules ||
-                    preview.workspace_preview.my_rules_count > 0 ? (
+                    {normalizedWorkspace.hasMyRulesSection ? (
                       <label className="flex cursor-pointer items-center gap-2.5 text-foreground">
                         <input
                           checked={importMyRules}
@@ -1090,18 +1511,13 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
                         />
                         <span className="font-medium">
                           {t(m.workspaceItemRules, {
-                            count: preview.workspace_preview.my_rules_count,
+                            count: normalizedWorkspace.myRulesCount,
                           })}
                         </span>
                       </label>
                     ) : null}
 
-                    {preview.workspace_preview.has_account_profile ||
-                    preview.workspace_preview.has_voice_settings ||
-                    preview.workspace_preview.system_model_routes_count > 0 ||
-                    preview.workspace_preview.has_privacy_router ||
-                    preview.workspace_preview.has_client_preferences ||
-                    (preview.workspace_preview.shared_mcps_count ?? 0) > 0 ? (
+                    {normalizedWorkspace.hasAccountSettingsSection ? (
                       <div className="space-y-1.5">
                         <label className="flex cursor-pointer items-center gap-2.5 text-foreground">
                           <input
@@ -1118,42 +1534,38 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
                           </span>
                         </label>
                         <div className="flex flex-wrap gap-1.5 pl-6 text-[11px] text-muted-foreground">
-                          {preview.workspace_preview.has_account_profile ? (
+                          {normalizedWorkspace.hasAccountProfile ? (
                             <span className="rounded-md bg-muted/65 px-2 py-0.5">
                               {t(m.workspaceBadgeAccountProfile)}
                             </span>
                           ) : null}
-                          {preview.workspace_preview.has_voice_settings ? (
+                          {normalizedWorkspace.hasVoiceSettings ? (
                             <span className="rounded-md bg-muted/65 px-2 py-0.5">
                               {t(m.workspaceBadgeVoice)}
                             </span>
                           ) : null}
-                          {preview.workspace_preview.system_model_routes_count >
-                          0 ? (
+                          {normalizedWorkspace.systemModelRoutesCount > 0 ? (
                             <span className="rounded-md bg-muted/65 px-2 py-0.5 tabular-nums">
                               {t(m.workspaceBadgeSystemModels, {
                                 count:
-                                  preview.workspace_preview
-                                    .system_model_routes_count,
+                                  normalizedWorkspace.systemModelRoutesCount,
                               })}
                             </span>
                           ) : null}
-                          {preview.workspace_preview.has_privacy_router ? (
+                          {normalizedWorkspace.hasPrivacyRouter ? (
                             <span className="rounded-md bg-muted/65 px-2 py-0.5">
                               {t(m.workspaceBadgePrivacyRouter)}
                             </span>
                           ) : null}
-                          {preview.workspace_preview.has_client_preferences ? (
+                          {normalizedWorkspace.hasClientPreferences ? (
                             <span className="rounded-md bg-muted/65 px-2 py-0.5">
                               {t(m.workspaceBadgeClientPrefs)}
                             </span>
                           ) : null}
-                          {(preview.workspace_preview.shared_mcps_count ?? 0) >
-                          0 ? (
+                          {normalizedWorkspace.sharedMcpsCount > 0 ? (
                             <span className="rounded-md bg-muted/65 px-2 py-0.5 tabular-nums">
                               {t(m.workspaceBadgeSharedMcps, {
-                                count:
-                                  preview.workspace_preview.shared_mcps_count,
+                                count: normalizedWorkspace.sharedMcpsCount,
                               })}
                             </span>
                           ) : null}
@@ -1244,17 +1656,22 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
                     {t(m.planStrippedHeading)}
                   </p>
                   <ul className="mt-1 space-y-0.5 text-[11px] text-muted-foreground">
-                    {planStripped.map((item, idx) => (
-                      <li
-                        className="[overflow-wrap:anywhere]"
-                        key={`${item.kind}-${item.name}-${idx}`}
-                      >
-                        <span className="font-medium text-foreground">
-                          {item.name}
-                        </span>
-                        {` — ${item.reason}`}
-                      </li>
-                    ))}
+                    {planStripped.map((item, idx) => {
+                      const kind = safeString(item.kind);
+                      const name = safeString(item.name);
+                      const reason = safeString(item.reason);
+                      return (
+                        <li
+                          className="[overflow-wrap:anywhere]"
+                          key={`${kind}-${name}-${idx}`}
+                        >
+                          <span className="font-medium text-foreground">
+                            {name}
+                          </span>
+                          {reason ? ` — ${reason}` : null}
+                        </li>
+                      );
+                    })}
                   </ul>
                 </div>
               ) : null}
@@ -1282,7 +1699,11 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
 
           {/* Confirm Import Action Row */}
           <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-            {!hasAnythingToImport ? (
+            {hasInvalidAgentSlugs ? (
+              <p className="text-xs text-(--app-status-danger-text)">
+                {t(m.importInvalidAgentsTitle)}
+              </p>
+            ) : !hasAnythingToImport ? (
               <p className="text-xs text-muted-foreground">
                 {t(m.importNothingSelected)}
               </p>
@@ -1293,18 +1714,14 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
               data-testid="agent-package-confirm-import-button"
               data-voice-risk="never"
               disabled={!canConfirmImport}
-              loading={busyMode === "import"}
+              loading={importInFlight}
               onClick={() => void handleConfirmImport()}
               size="compact"
               tone="primary"
               type="button"
             >
               <Icon icon={Upload01Icon} size={13} />
-              {t(
-                busyMode === "import"
-                  ? m.importingAction
-                  : m.confirmImportAction,
-              )}
+              {t(importInFlight ? m.importingAction : m.confirmImportAction)}
             </Button>
           </div>
         </div>
@@ -1315,7 +1732,7 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
         <AgentPackageTrialModal
           canImport={canConfirmImport}
           file={file}
-          initialManifest={preview?.manifest ?? null}
+          initialManifest={previewManifest ?? null}
           initialPrompt={trialInitialPrompt}
           onClose={() => {
             setTrialOpen(false);

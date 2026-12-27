@@ -273,6 +273,7 @@ func piModelSessionFixture(args []string) int {
 				"priorMessages":    priorMessages,
 				"newSessionCount":  newSessionCount,
 				"setThinkingCount": setThinkingCount,
+				"readOnlyWarmup":   os.Getenv(piWarmupReadOnlyEnvKey) == "1",
 			})
 			emit(map[string]any{
 				"type":    "response",
@@ -409,6 +410,24 @@ func piModelSessionFixture(args []string) int {
 						"stopReason": "stop",
 						"content":    []any{map[string]any{"type": "text", "text": reply}},
 						"usage":      map[string]any{"input": 50, "cacheRead": 800, "output": 12},
+					},
+				})
+				emit(map[string]any{"type": "agent_end"})
+				emit(map[string]any{"type": "agent_settled"})
+			case "read-only-warmup":
+				text, reason, output := "{", "length", 1
+				if currentTurn > 1 {
+					text, reason, output = fmt.Sprintf(`{"speech":"turn %d","tool_calls":[]}`, currentTurn), "stop", 12
+				}
+				emit(map[string]any{"type": "agent_start"})
+				emit(map[string]any{"type": "message_start", "message": map[string]any{"role": "assistant"}})
+				emit(map[string]any{"type": "message_update", "assistantMessageEvent": map[string]any{"type": "text_delta", "delta": text}})
+				emit(map[string]any{
+					"type": "message_end",
+					"message": map[string]any{
+						"role": "assistant", "provider": providerName, "model": modelID, "stopReason": reason,
+						"content": []any{map[string]any{"type": "text", "text": text}},
+						"usage":   map[string]any{"input": 100, "output": output},
 					},
 				})
 				emit(map[string]any{"type": "agent_end"})
@@ -570,10 +589,10 @@ func TestPiModelSessionsReuseRotateAbortAndLimits(t *testing.T) {
 			defer sessions.Close()
 			rt := PiModelRuntime{
 				Executable: exe, Version: "1.5.2", Model: "localmodels-byok/model-a",
-				Environment: map[string]string{
+				Environment: withFakeGoRace(map[string]string{
 					fixtureEnvKey: "pi-model-session", piSessionFixtureModeEnv: reason,
 					piSessionFixtureRecordEnv: filepath.Join(t.TempDir(), "records.jsonl"),
-				},
+				}),
 				Dir: t.TempDir(), Root: t.TempDir(), ConfigDigest: "digest",
 				Logger: slog.New(slog.NewJSONHandler(logs, nil)),
 			}
@@ -600,10 +619,10 @@ func TestPiModelSessionsReuseRotateAbortAndLimits(t *testing.T) {
 			Executable: exe,
 			Version:    "1.5.2",
 			Model:      "localmodels-byok/model-a",
-			Environment: map[string]string{
+			Environment: withFakeGoRace(map[string]string{
 				fixtureEnvKey:             "pi-model-session",
 				piSessionFixtureRecordEnv: recordPath,
-			},
+			}),
 			Dir:          work,
 			Root:         root,
 			ConfigDigest: "digest-v1",
@@ -698,10 +717,10 @@ func TestPiModelSessionsReuseRotateAbortAndLimits(t *testing.T) {
 		defer sessions.Close()
 		rt := PiModelRuntime{
 			Executable: exe,
-			Environment: map[string]string{
+			Environment: withFakeGoRace(map[string]string{
 				fixtureEnvKey:           "pi-model-session",
 				piSessionFixtureModeEnv: "overflow",
-			},
+			}),
 			Dir:  t.TempDir(),
 			Root: filepath.Join(t.TempDir(), "pi-sessions"),
 		}
@@ -725,11 +744,11 @@ func TestPiModelSessionsReuseRotateAbortAndLimits(t *testing.T) {
 		defer sessions.Close()
 		rt := PiModelRuntime{
 			Executable: exe,
-			Environment: map[string]string{
+			Environment: withFakeGoRace(map[string]string{
 				fixtureEnvKey:             "pi-model-session",
 				piSessionFixtureModeEnv:   "slow-abort",
 				piSessionFixtureRecordEnv: recordPath,
-			},
+			}),
 			Dir:  t.TempDir(),
 			Root: filepath.Join(t.TempDir(), "pi-sessions"),
 		}
@@ -765,9 +784,9 @@ func TestPiModelSessionsReuseRotateAbortAndLimits(t *testing.T) {
 		defer sessions.Close()
 		rt := PiModelRuntime{
 			Executable: exe,
-			Environment: map[string]string{
+			Environment: withFakeGoRace(map[string]string{
 				fixtureEnvKey: "pi-model-session",
-			},
+			}),
 			Dir:  t.TempDir(),
 			Root: filepath.Join(t.TempDir(), "pi-sessions"),
 		}
@@ -804,10 +823,10 @@ func TestPiModelSessionsReuseRotateAbortAndLimits(t *testing.T) {
 		defer sessions.Close()
 		rt := PiModelRuntime{
 			Executable: exe,
-			Environment: map[string]string{
+			Environment: withFakeGoRace(map[string]string{
 				fixtureEnvKey:           "pi-model-session",
 				piSessionFixtureModeEnv: "empty-reply",
-			},
+			}),
 			Dir:  t.TempDir(),
 			Root: filepath.Join(t.TempDir(), "pi-sessions"),
 		}
@@ -826,9 +845,9 @@ func TestPiModelSessionsReuseRotateAbortAndLimits(t *testing.T) {
 		defer sessions.Close()
 		rt := PiModelRuntime{
 			Executable: exe,
-			Environment: map[string]string{
+			Environment: withFakeGoRace(map[string]string{
 				fixtureEnvKey: "pi-model-session",
-			},
+			}),
 			Dir:  t.TempDir(),
 			Root: filepath.Join(t.TempDir(), "pi-sessions"),
 		}
@@ -860,24 +879,20 @@ func TestPiModelSessionsReuseRotateAbortAndLimits(t *testing.T) {
 		}
 	})
 
-	t.Run("propagates_provider_endpoints_strata_pin_and_local_engine_telemetry", func(t *testing.T) {
+	t.Run("propagates_local_engine_telemetry", func(t *testing.T) {
 		agentDir := t.TempDir()
-		modelsJSON := `{"providers":{"localmodels":{"baseUrl":"http://127.0.0.1:18100/v1"}}}`
-		if err := os.WriteFile(filepath.Join(agentDir, "models.json"), []byte(modelsJSON), 0o600); err != nil {
-			t.Fatal(err)
-		}
 		sessions := &PiModelSessions{}
 		defer sessions.Close()
 		rt := PiModelRuntime{
 			Executable: exe,
-			Environment: map[string]string{
+			Environment: withFakeGoRace(map[string]string{
 				fixtureEnvKey:         "pi-model-session",
 				"PI_CODING_AGENT_DIR": agentDir,
-				piStrataPinEnvKey:     "1",
-			},
+				piWarmupEnvKey:        "1",
+			}),
 			Dir:         t.TempDir(),
 			Root:        filepath.Join(t.TempDir(), "pi-sessions"),
-			LocalEngine: "llamacpp",
+			LocalEngine: "llama.cpp",
 		}
 		ans, err := sessions.Run(t.Context(), rt, PiModelCall{
 			Session:      "live:telemetry",
@@ -894,11 +909,10 @@ func TestPiModelSessionsReuseRotateAbortAndLimits(t *testing.T) {
 		if sess.localEngine != "llama.cpp" {
 			t.Fatalf("localEngine = %q, want llama.cpp", sess.localEngine)
 		}
-		if !sess.proc.strataPinActive {
-			t.Fatal("expected strataPinActive to be true")
-		}
-		if got := sess.proc.providerEndpoints["localmodels"]; got.BaseURL != "http://127.0.0.1:18100/v1" {
-			t.Fatalf("providerEndpoints[localmodels] = %+v, want BaseURL http://127.0.0.1:18100/v1", got)
+		for _, entry := range childEnvironment(rt.Environment) {
+			if strings.HasPrefix(entry, piWarmupEnvKey+"=") {
+				t.Fatal("warm-up options leaked to a normal Pi process")
+			}
 		}
 	})
 
@@ -907,9 +921,9 @@ func TestPiModelSessionsReuseRotateAbortAndLimits(t *testing.T) {
 		defer sessions.Close()
 		rt := PiModelRuntime{
 			Executable: exe,
-			Environment: map[string]string{
+			Environment: withFakeGoRace(map[string]string{
 				fixtureEnvKey: "pi-model-session",
-			},
+			}),
 			Dir:  t.TempDir(),
 			Root: filepath.Join(t.TempDir(), "pi-sessions"),
 		}
@@ -985,12 +999,12 @@ func TestPiModelSessionsReuseRotateAbortAndLimits(t *testing.T) {
 				defer sessions.Close()
 				rt := PiModelRuntime{
 					Executable: exe,
-					Environment: map[string]string{
+					Environment: withFakeGoRace(map[string]string{
 						fixtureEnvKey:               "pi-model-session",
 						piSessionFixtureModeEnv:     tc.mode,
 						piSessionFixtureRecordEnv:   recordPath,
 						piSessionFixtureClampLowEnv: "1",
-					},
+					}),
 					Dir:  t.TempDir(),
 					Root: filepath.Join(t.TempDir(), "pi-sessions"),
 				}
@@ -1064,10 +1078,10 @@ func TestPiModelSessionsReuseRotateAbortAndLimits(t *testing.T) {
 			defer sessions.Close()
 			rt := PiModelRuntime{
 				Executable: exe,
-				Environment: map[string]string{
+				Environment: withFakeGoRace(map[string]string{
 					fixtureEnvKey:             "pi-model-session",
 					piSessionFixtureRecordEnv: recordPath,
-				},
+				}),
 				Dir:  t.TempDir(),
 				Root: filepath.Join(t.TempDir(), "pi-sessions"),
 			}
@@ -1126,10 +1140,10 @@ func TestPiModelSessionsReuseRotateAbortAndLimits(t *testing.T) {
 				defer sessions.Close()
 				ans, err := sessions.Run(t.Context(), PiModelRuntime{
 					Executable: exe,
-					Environment: map[string]string{
+					Environment: withFakeGoRace(map[string]string{
 						fixtureEnvKey:           "pi-model-session",
 						piSessionFixtureModeEnv: tc.mode,
-					},
+					}),
 					Dir:  t.TempDir(),
 					Root: filepath.Join(t.TempDir(), "pi-sessions"),
 				}, PiModelCall{
@@ -1157,10 +1171,10 @@ func TestPiModelSessionsReuseRotateAbortAndLimits(t *testing.T) {
 		defer busySessions.Close()
 		busyAns, busyErr := busySessions.Run(t.Context(), PiModelRuntime{
 			Executable: exe,
-			Environment: map[string]string{
+			Environment: withFakeGoRace(map[string]string{
 				fixtureEnvKey:           "pi-model-session",
 				piSessionFixtureModeEnv: "warmup-length-busy-state",
-			},
+			}),
 			Dir:  t.TempDir(),
 			Root: filepath.Join(t.TempDir(), "pi-sessions"),
 		}, PiModelCall{
@@ -1178,10 +1192,10 @@ func TestPiModelSessionsReuseRotateAbortAndLimits(t *testing.T) {
 		defer nonWarmupSessions.Close()
 		nonWarmupAns, nonWarmupErr := nonWarmupSessions.Run(t.Context(), PiModelRuntime{
 			Executable: exe,
-			Environment: map[string]string{
+			Environment: withFakeGoRace(map[string]string{
 				fixtureEnvKey:           "pi-model-session",
 				piSessionFixtureModeEnv: "warmup-empty-then-normal",
-			},
+			}),
 			Dir:  t.TempDir(),
 			Root: filepath.Join(t.TempDir(), "pi-sessions"),
 		}, PiModelCall{
@@ -1201,10 +1215,10 @@ func TestPiModelSessionsReuseRotateAbortAndLimits(t *testing.T) {
 		defer errSessions.Close()
 		errAns, errOut := errSessions.Run(t.Context(), PiModelRuntime{
 			Executable: exe,
-			Environment: map[string]string{
+			Environment: withFakeGoRace(map[string]string{
 				fixtureEnvKey:           "pi-model-session",
 				piSessionFixtureModeEnv: "warmup-error-secret",
-			},
+			}),
 			Dir:    t.TempDir(),
 			Root:   filepath.Join(t.TempDir(), "pi-sessions"),
 			Logger: logger,
@@ -1226,6 +1240,70 @@ func TestPiModelSessionsReuseRotateAbortAndLimits(t *testing.T) {
 			t.Fatalf("log leaked raw provider error prose: %s", logged)
 		}
 	})
+}
+
+func TestPiModelSessionWarmupOnKitModelOnlyReadsThePrompt(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := func(t *testing.T, model string) (warm PiModelAnswer, warmDeltas []string, turn PiModelAnswer, record, logs string, warmErr error) {
+		t.Helper()
+		recordPath := filepath.Join(t.TempDir(), "turns.jsonl")
+		var logBuf strings.Builder
+		sessions := &PiModelSessions{}
+		defer sessions.Close()
+		rt := PiModelRuntime{
+			Executable: exe,
+			Environment: withFakeGoRace(map[string]string{
+				fixtureEnvKey:             "pi-model-session",
+				piSessionFixtureModeEnv:   "read-only-warmup",
+				piSessionFixtureRecordEnv: recordPath,
+			}),
+			Dir: t.TempDir(), Root: filepath.Join(t.TempDir(), "pi-sessions"),
+			Model:  model,
+			Logger: slog.New(slog.NewJSONHandler(&logBuf, nil)),
+		}
+		call := PiModelCall{
+			Session: "live:read-only", Instructions: "Rules.", Input: "probe",
+			OutputSchema: json.RawMessage(`{"type":"object"}`), PiNativeJSONSchema: true,
+			Warmup: true, OnDelta: func(delta string) { warmDeltas = append(warmDeltas, delta) },
+		}
+		warm, warmErr = sessions.Run(t.Context(), rt, call)
+		if !warm.SessionRetained {
+			t.Fatalf("warm-up = (%+v, %v), want a retained session", warm, warmErr)
+		}
+		call.Warmup, call.Input, call.OnDelta = false, "USER: Hello", nil
+		call.ExpectedSessionInstanceID = warm.SessionInstanceID
+		turn, err := sessions.Run(t.Context(), rt, call)
+		if err != nil {
+			t.Fatalf("first turn = (%+v, %v)", turn, err)
+		}
+		raw, err := os.ReadFile(recordPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		FlushTimings()
+		return warm, warmDeltas, turn, string(raw), logBuf.String(), warmErr
+	}
+
+	for _, model := range []string{"localmodels-lib-fixture/demo", "localmodels-lib-remote.0123456789abcdef01234567/demo"} {
+		warm, deltas, turn, record, logs, warmErr := run(t, model)
+		if warmErr != nil || warm.Text != "" || len(deltas) != 0 || warm.Input != 100 {
+			t.Fatalf("%s: read-only warm-up = (%+v, %v, deltas %q), want no reply and no error", model, warm, warmErr, deltas)
+		}
+		if turn.SessionInstanceID != warm.SessionInstanceID || turn.Text != `{"speech":"turn 2","tool_calls":[]}` {
+			t.Fatalf("%s: first turn = %+v, want the warmed process to answer in full", model, turn)
+		}
+		if !strings.Contains(record, `"readOnlyWarmup":true`) || strings.Contains(logs, "turn_failed") {
+			t.Fatalf("%s: record = %s, logs = %s", model, record, logs)
+		}
+	}
+
+	// A cloud endpoint keeps the full output limit.
+	if _, _, _, record, _, _ := run(t, "localmodels-byok/demo"); strings.Contains(record, `"readOnlyWarmup":true`) {
+		t.Fatalf("a cloud endpoint got the one-token limit: %s", record)
+	}
 }
 
 func TestIsRecoverableWarmupOutcomeRequiresRecoverableReasonKind(t *testing.T) {

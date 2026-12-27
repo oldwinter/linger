@@ -115,6 +115,23 @@ VALUES (sqlc.arg(room_id)::text, sqlc.arg(actor_id)::text, now())
 ON CONFLICT (room_id, actor_id) DO UPDATE
 SET thread_opened_at=COALESCE(room_member_states.thread_opened_at, excluded.thread_opened_at);
 
+-- name: ListActiveChildThreadIDsByParentRooms :many
+SELECT id
+FROM rooms
+WHERE parent_room_id = ANY(sqlc.arg(parent_room_ids)::text[])
+  AND tenant_id = sqlc.arg(tenant_id)::text
+  AND deleted_at IS NULL
+  AND side_chat_kind <> 'btw'
+ORDER BY id;
+
+-- name: LockParentRoomForThreadCreation :one
+SELECT id
+FROM rooms
+WHERE id = sqlc.arg(id)::text
+  AND tenant_id = sqlc.arg(tenant_id)::text
+  AND deleted_at IS NULL
+FOR SHARE;
+
 -- name: InSameCollaborationRoom :one
 -- A Thread shares its parent Room's collaboration.
 SELECT (collaboration_membership_room_id(sqlc.arg(room_id)::text)

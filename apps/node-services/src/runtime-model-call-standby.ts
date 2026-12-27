@@ -38,6 +38,7 @@ const BACKGROUND_WORKLOAD_KINDS: ReadonlySet<SystemWorkloadKind> = new Set([
   "memory",
   "agent_memory",
   "profile_insight",
+  "personal_pulse",
   "triage",
 ]);
 

@@ -22,7 +22,10 @@ SELECT
     last_run_room_id,
     created_at,
     updated_at,
-    locale
+    locale,
+    suggestion_category,
+    run_prompt,
+    topic_signature
 FROM public.personal_ideas
 WHERE tenant_id = sqlc.arg(tenant_id)::text
   AND owner_actor_id = sqlc.arg(owner_actor_id)::text
@@ -57,7 +60,10 @@ SELECT
     last_run_room_id,
     created_at,
     updated_at,
-    locale
+    locale,
+    suggestion_category,
+    run_prompt,
+    topic_signature
 FROM public.personal_ideas
 WHERE id = sqlc.arg(id)::text
   AND tenant_id = sqlc.arg(tenant_id)::text
@@ -82,7 +88,10 @@ SELECT
     last_run_room_id,
     created_at,
     updated_at,
-    locale
+    locale,
+    suggestion_category,
+    run_prompt,
+    topic_signature
 FROM public.personal_ideas
 WHERE tenant_id = sqlc.arg(tenant_id)::text
   AND owner_actor_id = sqlc.arg(owner_actor_id)::text
@@ -103,7 +112,10 @@ INSERT INTO public.personal_ideas (
     evidence_json,
     tags_json,
     confidence,
-    locale
+    locale,
+    suggestion_category,
+    run_prompt,
+    topic_signature
 )
 VALUES (
     sqlc.arg(id)::text,
@@ -119,7 +131,10 @@ VALUES (
     sqlc.arg(evidence_json)::jsonb,
     sqlc.arg(tags_json)::jsonb,
     sqlc.arg(confidence)::integer,
-    sqlc.arg(locale)::text
+    sqlc.arg(locale)::text,
+    sqlc.arg(suggestion_category)::text,
+    sqlc.arg(run_prompt)::text,
+    sqlc.arg(topic_signature)::text
 )
 RETURNING
     id,
@@ -139,7 +154,10 @@ RETURNING
     last_run_room_id,
     created_at,
     updated_at,
-    locale;
+    locale,
+    suggestion_category,
+    run_prompt,
+    topic_signature;
 
 -- name: UpdatePersonalIdeaByIDForOwner :one
 UPDATE public.personal_ideas
@@ -151,6 +169,9 @@ SET status = sqlc.arg(status)::text,
     tags_json = sqlc.arg(tags_json)::jsonb,
     promoted_goal_id = sqlc.narg(promoted_goal_id)::text,
     last_run_room_id = sqlc.arg(last_run_room_id)::text,
+    suggestion_category = sqlc.arg(suggestion_category)::text,
+    run_prompt = sqlc.arg(run_prompt)::text,
+    topic_signature = sqlc.arg(topic_signature)::text,
     updated_at = sqlc.arg(now_at)::timestamptz
 WHERE id = sqlc.arg(id)::text
   AND tenant_id = sqlc.arg(tenant_id)::text
@@ -173,7 +194,10 @@ RETURNING
     last_run_room_id,
     created_at,
     updated_at,
-    locale;
+    locale,
+    suggestion_category,
+    run_prompt,
+    topic_signature;
 
 -- name: UpdateDistilledPersonalIdeaByIDForOwner :one
 UPDATE public.personal_ideas
@@ -186,6 +210,9 @@ SET origin_kind = sqlc.arg(origin_kind)::text,
     tags_json = sqlc.arg(tags_json)::jsonb,
     confidence = sqlc.arg(confidence)::integer,
     locale = sqlc.arg(locale)::text,
+    suggestion_category = sqlc.arg(suggestion_category)::text,
+    run_prompt = sqlc.arg(run_prompt)::text,
+    topic_signature = sqlc.arg(topic_signature)::text,
     updated_at = sqlc.arg(now_at)::timestamptz
 WHERE id = sqlc.arg(id)::text
   AND tenant_id = sqlc.arg(tenant_id)::text
@@ -210,7 +237,10 @@ RETURNING
     last_run_room_id,
     created_at,
     updated_at,
-    locale;
+    locale,
+    suggestion_category,
+    run_prompt,
+    topic_signature;
 
 -- name: DeletePersonalIdeaByIDForOwner :execrows
 DELETE FROM public.personal_ideas
@@ -469,7 +499,8 @@ SELECT
     updated_at,
     last_distilled_locale,
     last_moments_locale,
-    moments_synthesis_json
+    moments_synthesis_json,
+    synthesis_requested_at
 FROM public.personal_pulse_state
 WHERE tenant_id = sqlc.arg(tenant_id)::text
   AND owner_actor_id = sqlc.arg(owner_actor_id)::text;
@@ -498,7 +529,25 @@ RETURNING
     updated_at,
     last_distilled_locale,
     last_moments_locale,
-    moments_synthesis_json;
+    moments_synthesis_json,
+    synthesis_requested_at;
+
+-- name: SetPersonalPulseSynthesisRequested :exec
+INSERT INTO public.personal_pulse_state (
+    tenant_id,
+    owner_actor_id,
+    synthesis_requested_at,
+    updated_at
+)
+VALUES (
+    sqlc.arg(tenant_id)::text,
+    sqlc.arg(owner_actor_id)::text,
+    sqlc.narg(requested_at)::timestamptz,
+    sqlc.arg(now_at)::timestamptz
+)
+ON CONFLICT (tenant_id, owner_actor_id) DO UPDATE
+SET synthesis_requested_at = excluded.synthesis_requested_at,
+    updated_at = excluded.updated_at;
 
 -- name: UpsertPersonalPulseLastDistilled :exec
 INSERT INTO public.personal_pulse_state (
@@ -806,3 +855,567 @@ WHERE doc.tenant_id = sqlc.arg(tenant_id)::text
   AND doc.updated_at < sqlc.arg(end_at)::timestamptz
 ORDER BY doc.updated_at DESC, doc.id DESC
 LIMIT sqlc.arg(limit_rows)::integer;
+
+-- --- Personal Pulse v2 Engine Queries ---
+
+-- name: GetPersonalPulseEdition :one
+SELECT
+    tenant_id,
+    owner_actor_id,
+    edition_day,
+    locale,
+    edition_slot,
+    headline,
+    summary_narration,
+    highlights_json,
+    cards_json,
+    overflow_cards_json,
+    idea_suggestions_json,
+    goal_recommendations_json,
+    active_goal_nudges_json,
+    generation_source,
+    model_name,
+    input_fingerprint,
+    generated_at,
+    updated_at
+FROM public.personal_pulse_editions
+WHERE tenant_id = sqlc.arg(tenant_id)::text
+  AND owner_actor_id = sqlc.arg(owner_actor_id)::text
+  AND edition_day = sqlc.arg(edition_day)::date
+  AND locale = sqlc.arg(locale)::text;
+
+-- name: GetLatestPersonalPulseEditionForOwner :one
+SELECT
+    tenant_id,
+    owner_actor_id,
+    edition_day,
+    locale,
+    edition_slot,
+    headline,
+    summary_narration,
+    highlights_json,
+    cards_json,
+    overflow_cards_json,
+    idea_suggestions_json,
+    goal_recommendations_json,
+    active_goal_nudges_json,
+    generation_source,
+    model_name,
+    input_fingerprint,
+    generated_at,
+    updated_at
+FROM public.personal_pulse_editions
+WHERE tenant_id = sqlc.arg(tenant_id)::text
+  AND owner_actor_id = sqlc.arg(owner_actor_id)::text
+ORDER BY generated_at DESC, edition_day DESC
+LIMIT 1;
+
+-- name: UpsertPersonalPulseEdition :one
+INSERT INTO public.personal_pulse_editions (
+    tenant_id,
+    owner_actor_id,
+    edition_day,
+    locale,
+    edition_slot,
+    headline,
+    summary_narration,
+    highlights_json,
+    cards_json,
+    overflow_cards_json,
+    idea_suggestions_json,
+    goal_recommendations_json,
+    active_goal_nudges_json,
+    generation_source,
+    model_name,
+    input_fingerprint,
+    generated_at,
+    updated_at
+)
+VALUES (
+    sqlc.arg(tenant_id)::text,
+    sqlc.arg(owner_actor_id)::text,
+    sqlc.arg(edition_day)::date,
+    sqlc.arg(locale)::text,
+    sqlc.arg(edition_slot)::text,
+    sqlc.arg(headline)::text,
+    sqlc.arg(summary_narration)::text,
+    sqlc.arg(highlights_json)::jsonb,
+    sqlc.arg(cards_json)::jsonb,
+    sqlc.arg(overflow_cards_json)::jsonb,
+    sqlc.arg(idea_suggestions_json)::jsonb,
+    sqlc.arg(goal_recommendations_json)::jsonb,
+    sqlc.arg(active_goal_nudges_json)::jsonb,
+    sqlc.arg(generation_source)::text,
+    sqlc.arg(model_name)::text,
+    sqlc.arg(input_fingerprint)::text,
+    sqlc.arg(generated_at)::timestamptz,
+    sqlc.arg(now_at)::timestamptz
+)
+ON CONFLICT (tenant_id, owner_actor_id, edition_day, locale) DO UPDATE
+SET edition_slot = excluded.edition_slot,
+    headline = excluded.headline,
+    summary_narration = excluded.summary_narration,
+    highlights_json = excluded.highlights_json,
+    cards_json = excluded.cards_json,
+    overflow_cards_json = excluded.overflow_cards_json,
+    idea_suggestions_json = excluded.idea_suggestions_json,
+    goal_recommendations_json = excluded.goal_recommendations_json,
+    active_goal_nudges_json = excluded.active_goal_nudges_json,
+    generation_source = excluded.generation_source,
+    model_name = excluded.model_name,
+    input_fingerprint = excluded.input_fingerprint,
+    generated_at = excluded.generated_at,
+    updated_at = excluded.updated_at
+RETURNING
+    tenant_id,
+    owner_actor_id,
+    edition_day,
+    locale,
+    edition_slot,
+    headline,
+    summary_narration,
+    highlights_json,
+    cards_json,
+    overflow_cards_json,
+    idea_suggestions_json,
+    goal_recommendations_json,
+    active_goal_nudges_json,
+    generation_source,
+    model_name,
+    input_fingerprint,
+    generated_at,
+    updated_at;
+
+-- name: GetPersonalPulseCuration :one
+SELECT
+    tenant_id,
+    owner_actor_id,
+    focus_prompt,
+    muted_topics,
+    auto_nightly_enabled,
+    local_morning_hour,
+    timezone,
+    updated_at
+FROM public.personal_pulse_curation
+WHERE tenant_id = sqlc.arg(tenant_id)::text
+  AND owner_actor_id = sqlc.arg(owner_actor_id)::text;
+
+-- name: UpsertPersonalPulseCuration :one
+INSERT INTO public.personal_pulse_curation (
+    tenant_id,
+    owner_actor_id,
+    focus_prompt,
+    muted_topics,
+    auto_nightly_enabled,
+    local_morning_hour,
+    timezone,
+    updated_at
+)
+VALUES (
+    sqlc.arg(tenant_id)::text,
+    sqlc.arg(owner_actor_id)::text,
+    sqlc.arg(focus_prompt)::text,
+    sqlc.arg(muted_topics)::jsonb,
+    sqlc.arg(auto_nightly_enabled)::boolean,
+    sqlc.arg(local_morning_hour)::smallint,
+    sqlc.arg(timezone)::text,
+    sqlc.arg(now_at)::timestamptz
+)
+ON CONFLICT (tenant_id, owner_actor_id) DO UPDATE
+SET focus_prompt = excluded.focus_prompt,
+    muted_topics = excluded.muted_topics,
+    auto_nightly_enabled = excluded.auto_nightly_enabled,
+    local_morning_hour = excluded.local_morning_hour,
+    timezone = excluded.timezone,
+    updated_at = excluded.updated_at
+RETURNING
+    tenant_id,
+    owner_actor_id,
+    focus_prompt,
+    muted_topics,
+    auto_nightly_enabled,
+    local_morning_hour,
+    timezone,
+    updated_at;
+
+-- name: ListPersonalPulseSuppressionsByOwner :many
+SELECT
+    id,
+    tenant_id,
+    owner_actor_id,
+    topic_key,
+    entity_anchors,
+    reason,
+    exposure_count,
+    suppressed_until,
+    created_at,
+    updated_at
+FROM public.personal_pulse_suppressions
+WHERE tenant_id = sqlc.arg(tenant_id)::text
+  AND owner_actor_id = sqlc.arg(owner_actor_id)::text
+ORDER BY updated_at DESC
+LIMIT sqlc.arg(limit_rows)::integer;
+
+-- name: ListActivePersonalPulseSuppressions :many
+SELECT
+    id,
+    tenant_id,
+    owner_actor_id,
+    topic_key,
+    entity_anchors,
+    reason,
+    exposure_count,
+    suppressed_until,
+    created_at,
+    updated_at
+FROM public.personal_pulse_suppressions
+WHERE tenant_id = sqlc.arg(tenant_id)::text
+  AND owner_actor_id = sqlc.arg(owner_actor_id)::text
+  AND suppressed_until > sqlc.arg(now_at)::timestamptz
+ORDER BY suppressed_until DESC
+LIMIT sqlc.arg(limit_rows)::integer;
+
+-- name: UpsertPersonalPulseSuppression :one
+INSERT INTO public.personal_pulse_suppressions (
+    id,
+    tenant_id,
+    owner_actor_id,
+    topic_key,
+    entity_anchors,
+    reason,
+    exposure_count,
+    suppressed_until,
+    created_at,
+    updated_at
+)
+VALUES (
+    sqlc.arg(id)::text,
+    sqlc.arg(tenant_id)::text,
+    sqlc.arg(owner_actor_id)::text,
+    sqlc.arg(topic_key)::text,
+    sqlc.arg(entity_anchors)::jsonb,
+    sqlc.arg(reason)::text,
+    sqlc.arg(exposure_count)::integer,
+    sqlc.arg(suppressed_until)::timestamptz,
+    sqlc.arg(now_at)::timestamptz,
+    sqlc.arg(now_at)::timestamptz
+)
+ON CONFLICT (tenant_id, owner_actor_id, topic_key) DO UPDATE
+SET entity_anchors = CASE
+        WHEN excluded.reason = 'curation_mute'
+             AND personal_pulse_suppressions.reason IN ('dismissed', 'exposure_fatigue', 'muted', 'not_interested')
+        THEN personal_pulse_suppressions.entity_anchors
+        ELSE excluded.entity_anchors
+    END,
+    reason = CASE
+        WHEN excluded.reason = 'curation_mute'
+             AND personal_pulse_suppressions.reason IN ('dismissed', 'exposure_fatigue', 'muted', 'not_interested')
+        THEN personal_pulse_suppressions.reason
+        ELSE excluded.reason
+    END,
+    exposure_count = GREATEST(personal_pulse_suppressions.exposure_count, excluded.exposure_count),
+    suppressed_until = CASE
+        WHEN excluded.reason = 'curation_mute'
+             AND personal_pulse_suppressions.reason IN ('dismissed', 'exposure_fatigue', 'muted', 'not_interested')
+        THEN personal_pulse_suppressions.suppressed_until
+        ELSE GREATEST(personal_pulse_suppressions.suppressed_until, excluded.suppressed_until)
+    END,
+    updated_at = excluded.updated_at
+RETURNING
+    id,
+    tenant_id,
+    owner_actor_id,
+    topic_key,
+    entity_anchors,
+    reason,
+    exposure_count,
+    suppressed_until,
+    created_at,
+    updated_at;
+
+-- name: RecordPersonalPulseTopicExposure :one
+INSERT INTO public.personal_pulse_suppressions (
+    id,
+    tenant_id,
+    owner_actor_id,
+    topic_key,
+    entity_anchors,
+    reason,
+    exposure_count,
+    suppressed_until,
+    created_at,
+    updated_at
+)
+VALUES (
+    sqlc.arg(id)::text,
+    sqlc.arg(tenant_id)::text,
+    sqlc.arg(owner_actor_id)::text,
+    sqlc.arg(topic_key)::text,
+    sqlc.arg(entity_anchors)::jsonb,
+    'exposure_fatigue',
+    1,
+    sqlc.arg(initial_until)::timestamptz,
+    sqlc.arg(now_at)::timestamptz,
+    sqlc.arg(now_at)::timestamptz
+)
+ON CONFLICT (tenant_id, owner_actor_id, topic_key) DO UPDATE
+SET exposure_count = personal_pulse_suppressions.exposure_count + 1,
+    entity_anchors = CASE
+        WHEN jsonb_array_length(excluded.entity_anchors) > 0 THEN excluded.entity_anchors
+        ELSE personal_pulse_suppressions.entity_anchors
+    END,
+    suppressed_until = CASE
+        WHEN personal_pulse_suppressions.exposure_count + 1 >= 2
+             AND personal_pulse_suppressions.reason = 'exposure_fatigue'
+        THEN GREATEST(personal_pulse_suppressions.suppressed_until, sqlc.arg(fatigue_until)::timestamptz)
+        ELSE personal_pulse_suppressions.suppressed_until
+    END,
+    updated_at = excluded.updated_at
+RETURNING
+    id,
+    tenant_id,
+    owner_actor_id,
+    topic_key,
+    entity_anchors,
+    reason,
+    exposure_count,
+    suppressed_until,
+    created_at,
+    updated_at;
+
+-- name: DeletePersonalPulseSuppressionByTopic :exec
+DELETE FROM public.personal_pulse_suppressions
+WHERE tenant_id = sqlc.arg(tenant_id)::text
+  AND owner_actor_id = sqlc.arg(owner_actor_id)::text
+  AND topic_key = sqlc.arg(topic_key)::text;
+
+-- name: DeleteStalePersonalPulseCurationMutes :exec
+-- Reconciles curation-sourced muted topics on UpdateCuration without touching
+-- user-dismissed ideas, explicit moment mutes, or exposure-fatigue records.
+DELETE FROM public.personal_pulse_suppressions
+WHERE tenant_id = sqlc.arg(tenant_id)::text
+  AND owner_actor_id = sqlc.arg(owner_actor_id)::text
+  AND reason = 'curation_mute'
+  AND NOT (topic_key = ANY(sqlc.arg(keep_topic_keys)::text[]));
+
+-- name: GetOwnerPulseMemoryProfile :one
+SELECT
+    actor.display_name,
+    coalesce(account.generation_language, '')::text AS generation_language,
+    coalesce(mem.markdown, '')::text AS memory_markdown
+FROM public.actors actor
+LEFT JOIN public.accounts account
+  ON account.id = actor.account_id
+LEFT JOIN LATERAL (
+    SELECT revision.markdown
+    FROM public.user_memory_revisions revision
+    WHERE revision.tenant_id = actor.tenant_id
+      AND revision.owner_actor_id = actor.id
+    ORDER BY revision.version DESC
+    LIMIT 1
+) mem ON true
+WHERE actor.id = sqlc.arg(owner_actor_id)::text
+  AND actor.tenant_id = sqlc.arg(tenant_id)::text;
+
+-- name: ListPublishedPersonalWikiAllDirsForPulse :many
+SELECT
+    page.page_key,
+    doc.id AS document_id,
+    doc.title AS document_title,
+    coalesce(nullif(body.markdown, ''), body.search_text)::text AS content,
+    doc.updated_at
+FROM public.personal_wikis wiki
+JOIN public.document_wiki_pages page
+    ON page.wiki_id = wiki.id
+   AND page.tenant_id = wiki.tenant_id
+JOIN public.document_context_bindings binding
+    ON binding.document_id = page.document_id
+   AND binding.wiki_id = wiki.id
+   AND binding.tenant_id = wiki.tenant_id
+   AND binding.binding_kind = 'wiki_page'
+   AND binding.status = 'active'
+JOIN public.documents doc
+    ON doc.id = page.document_id
+   AND doc.tenant_id = wiki.tenant_id
+   AND doc.status = 'active'
+JOIN public.document_texts body
+    ON body.document_id = doc.id
+   AND body.source_id = doc.current_version_id
+   AND body.status = 'ready'
+   AND (body.markdown <> '' OR body.search_text <> '')
+LEFT JOIN public.wiki_page_display_states display
+    ON display.tenant_id = wiki.tenant_id
+   AND display.owner_actor_id = wiki.owner_actor_id
+   AND display.page_key = regexp_replace(regexp_replace(trim(leading '/' FROM page.page_key), '\.md$', '', 'i'), '/index$', '', 'i')
+WHERE wiki.tenant_id = sqlc.arg(tenant_id)::text
+  AND wiki.owner_actor_id = sqlc.arg(owner_actor_id)::text
+  AND wiki.deleted_at IS NULL
+  AND wiki.current_revision_id IS NOT NULL
+  AND coalesce(display.state, 'keep') NOT IN ('hidden', 'archived')
+  AND page.page_key NOT LIKE '%/index.md'
+ORDER BY doc.updated_at DESC, page.page_key COLLATE "C"
+LIMIT sqlc.arg(row_limit)::integer;
+
+-- name: ListOwnerTrackingItemsForPulse :many
+SELECT
+    id,
+    kind,
+    content,
+    due_at,
+    coalesce(due_text, '')::text AS due_text,
+    source_ref,
+    source_date,
+    status,
+    created_at,
+    updated_at
+FROM memory_index.tracking_items
+WHERE tenant_id = sqlc.arg(tenant_id)::text
+  AND owner_actor_id = sqlc.arg(owner_actor_id)::text
+  AND (
+      status = 'open'
+      OR updated_at >= sqlc.arg(done_since)::timestamptz
+  )
+ORDER BY
+    CASE WHEN status = 'open' THEN 0 ELSE 1 END,
+    due_at ASC NULLS LAST,
+    updated_at DESC,
+    id DESC
+LIMIT sqlc.arg(limit_rows)::integer;
+
+-- name: ListPulseOwnerMeetingMemos :many
+-- Strictly owner-private memos from Anarlog Wave 1 (01047): never joins across
+-- other owners even when capture_session_id is shared in a Room.
+SELECT
+    memo.capture_session_id,
+    memo.memo_markdown,
+    memo.updated_at
+FROM public.meeting_memos memo
+WHERE memo.tenant_id = sqlc.arg(tenant_id)::text
+  AND memo.owner_actor_id = sqlc.arg(owner_actor_id)::text
+  AND memo.capture_session_id = ANY(sqlc.arg(capture_session_ids)::text[])
+  AND char_length(btrim(memo.memo_markdown)) > 0
+ORDER BY memo.updated_at DESC;
+
+-- name: ListPulseOwnerMeetingSpeakerBindings :many
+SELECT
+    b.capture_session_id,
+    b.speaker_id,
+    b.display_name,
+    coalesce(b.wiki_contact_id, '')::text AS wiki_contact_id,
+    coalesce(b.contact_document_id, '')::text AS contact_document_id,
+    b.is_self
+FROM public.meeting_speaker_bindings b
+WHERE b.tenant_id = sqlc.arg(tenant_id)::text
+  AND b.owner_actor_id = sqlc.arg(owner_actor_id)::text
+  AND b.capture_session_id = ANY(sqlc.arg(capture_session_ids)::text[])
+ORDER BY b.capture_session_id, b.is_self DESC, b.speaker_id;
+
+-- name: ListRecentBidirectionalConversationsForPulse :many
+-- Reads both the owner's messages and peer/agent replies in active Rooms where
+-- the owner is a member so Pulse understands full conversational context.
+SELECT
+    msg.id,
+    msg.room_id,
+    coalesce(room.name, '')::text AS room_name,
+    msg.author_actor_id,
+    coalesce(author.display_name, '')::text AS author_display_name,
+    author.kind::text AS author_kind,
+    msg.body,
+    msg.created_at
+FROM public.messages msg
+JOIN public.rooms room
+  ON room.id = msg.room_id
+ AND room.tenant_id = msg.tenant_id
+ AND room.deleted_at IS NULL
+ AND room.archived_at IS NULL
+ AND NOT room.memory_excluded
+JOIN public.room_members membership
+  ON membership.tenant_id = msg.tenant_id
+ AND membership.room_id = public.collaboration_membership_room_id(msg.room_id)
+ AND membership.actor_id = sqlc.arg(owner_actor_id)::text
+JOIN public.actors author
+  ON author.id = msg.author_actor_id
+ AND author.tenant_id = msg.tenant_id
+WHERE msg.tenant_id = sqlc.arg(tenant_id)::text
+  AND msg.message_kind = 'conversation'
+  AND msg.card_context_message_id IS NULL
+  AND char_length(btrim(msg.body)) >= 6
+  AND NOT EXISTS (
+      SELECT 1 FROM public.work_item_room_links work_room
+      WHERE work_room.tenant_id = msg.tenant_id
+        AND work_room.room_id = msg.room_id
+        AND work_room.link_type = 'work'
+  )
+  AND msg.created_at >= sqlc.arg(start_at)::timestamptz
+  AND msg.created_at < sqlc.arg(end_at)::timestamptz
+ORDER BY msg.created_at DESC, msg.id DESC
+LIMIT sqlc.arg(limit_rows)::integer;
+
+-- name: ListPulseSynthesisCandidateOwners :many
+-- Active human actors that have Pulse state, curation, goals, or ideas and may
+-- be due for scheduled morning or incremental async synthesis.
+SELECT
+    actor.tenant_id,
+    actor.id AS owner_actor_id,
+    coalesce(account.generation_language, '')::text AS generation_language,
+    coalesce(cur.auto_nightly_enabled, true)::boolean AS auto_nightly_enabled,
+    coalesce(cur.local_morning_hour, 7)::smallint AS local_morning_hour,
+    coalesce(cur.timezone, 'UTC')::text AS timezone,
+    latest.generated_at AS last_generated_at,
+    latest.edition_day AS last_edition_day,
+    st.synthesis_requested_at
+FROM public.actors actor
+LEFT JOIN public.accounts account
+  ON account.id = actor.account_id
+LEFT JOIN public.personal_pulse_curation cur
+  ON cur.tenant_id = actor.tenant_id
+ AND cur.owner_actor_id = actor.id
+LEFT JOIN public.personal_pulse_state st
+  ON st.tenant_id = actor.tenant_id
+ AND st.owner_actor_id = actor.id
+LEFT JOIN LATERAL (
+    SELECT e.generated_at, e.edition_day
+    FROM public.personal_pulse_editions e
+    WHERE e.tenant_id = actor.tenant_id
+      AND e.owner_actor_id = actor.id
+    ORDER BY e.generated_at DESC
+    LIMIT 1
+) latest ON true
+WHERE actor.kind = 'human'
+  AND (
+      cur.owner_actor_id IS NOT NULL
+      OR st.owner_actor_id IS NOT NULL
+      OR EXISTS (
+          SELECT 1 FROM public.personal_goals g
+          WHERE g.tenant_id = actor.tenant_id AND g.owner_actor_id = actor.id AND g.status = 'active'
+      )
+      OR EXISTS (
+          SELECT 1 FROM public.personal_ideas i
+          WHERE i.tenant_id = actor.tenant_id AND i.owner_actor_id = actor.id AND i.status IN ('fresh', 'incubating')
+      )
+  )
+ORDER BY latest.generated_at ASC NULLS FIRST, actor.id ASC
+LIMIT sqlc.arg(limit_rows)::integer;
+
+-- name: CountOwnerPulseSignalsSince :one
+-- Lightweight count of significant new signals since last synthesis to drive
+-- the 6-hour throttled incremental refresh without scanning full payloads.
+SELECT (
+    (SELECT count(*) FROM public.meeting_memos m
+     WHERE m.tenant_id = sqlc.arg(tenant_id)::text
+       AND m.owner_actor_id = sqlc.arg(owner_actor_id)::text
+       AND m.updated_at > sqlc.arg(since_at)::timestamptz)
+    + (SELECT count(*) FROM memory_index.tracking_items ti
+       WHERE ti.tenant_id = sqlc.arg(tenant_id)::text
+         AND ti.owner_actor_id = sqlc.arg(owner_actor_id)::text
+         AND ti.updated_at > sqlc.arg(since_at)::timestamptz)
+    + (SELECT count(*) FROM public.work_items wi
+       WHERE wi.tenant_id = sqlc.arg(tenant_id)::text
+         AND wi.created_by_actor_id = sqlc.arg(owner_actor_id)::text
+         AND wi.archived_at IS NULL
+         AND wi.updated_at > sqlc.arg(since_at)::timestamptz)
+    + (SELECT count(*) FROM public.pocket_notes pn
+       WHERE pn.tenant_id = sqlc.arg(tenant_id)::text
+         AND pn.owner_actor_id = sqlc.arg(owner_actor_id)::text
+         AND pn.updated_at > sqlc.arg(since_at)::timestamptz)
+)::bigint AS signal_count;

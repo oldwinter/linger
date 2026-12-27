@@ -7,6 +7,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
+import { StrictMode } from "react";
 import { MemoryRouter } from "react-router";
 import { describe, expect, it, vi } from "vitest";
 
@@ -1920,6 +1921,73 @@ describe("EditAgentRuntimeDialog", () => {
     expect(
       screen.queryByRole("combobox", { name: "Agent thinking depth" }),
     ).toBeNull();
+  });
+
+  it("renders cleanly under React.StrictMode when models contain null elements, label is null, and allowed_reasoning_effort contains null (#2750)", async () => {
+    const onSave = vi.fn();
+    const computer = localComputer("computer-old", "Old Mac", "online", {
+      runtimes: [
+        {
+          models: [
+            null,
+            {
+              allowed_reasoning_effort: [null, "high"],
+              id: "claude-sonnet-4-5",
+              label: null,
+            },
+          ] as unknown as LocalComputer["runtimes"][number]["models"],
+          status: "ready",
+          type: "claude",
+        },
+      ],
+    });
+    const registration: TeamHubTenantAgent = {
+      ...localCodexAgent(),
+      runtime: {
+        model: "claude-sonnet-4-5",
+        placement: {
+          computer_id: "computer-old",
+          runtime_type: "claude",
+          type: "local",
+          workspace_grant_id: "grant-workspace",
+        },
+      },
+    };
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const client = {
+      listTenantLocalComputers: vi.fn().mockResolvedValue({
+        items: [computer],
+      }),
+    };
+
+    render(
+      <StrictMode>
+        <MemoryRouter>
+          <QueryClientProvider client={queryClient}>
+            <EditAgentRuntimeDialog
+              client={client}
+              isPending={false}
+              onClose={vi.fn()}
+              onSave={onSave}
+              registration={registration}
+              tenantId="tenant-northstar"
+            />
+          </QueryClientProvider>
+        </MemoryRouter>
+      </StrictMode>,
+    );
+
+    await waitFor(() =>
+      expect(setting("Model")).toHaveTextContent("Claude Sonnet 4.5"),
+    );
+    expect(setting("Thinking")).toHaveTextContent("High");
+
+    const thinkingList = await openSetting("Thinking");
+    const options = within(thinkingList).getAllByRole("option");
+    expect(options).toHaveLength(1);
+    expect(options[0]).toHaveTextContent("High");
   });
 });
 

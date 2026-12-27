@@ -131,6 +131,9 @@ describe("Global search Labs gating and Black theme copy", () => {
     ).toBeVisible();
     for (const removed of [
       "Connectors",
+      "Bot FM & Briefing",
+      "World Radio",
+      "Live Studio",
       "Moments",
       "Ideas",
       "Goals",

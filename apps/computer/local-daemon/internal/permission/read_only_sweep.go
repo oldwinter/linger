@@ -7,6 +7,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"unicode"
@@ -446,6 +447,11 @@ func isSweepSymlinkPath(target string) bool {
 	return err == nil && info.Mode()&os.ModeSymlink != 0
 }
 
+func hasWindowsGlobWildcard(p string) bool {
+	trimmed := strings.TrimPrefix(p, `\\?\`)
+	return strings.ContainsAny(trimmed, "*?")
+}
+
 func evalSweepSymlinksWithMissingTail(target string) (string, error) {
 	cleaned := filepath.Clean(target)
 	var missing []string
@@ -461,7 +467,11 @@ func evalSweepSymlinksWithMissingTail(target string) (string, error) {
 			return filepath.Clean(filepath.Join(parts...)), nil
 		}
 		if !errors.Is(err, os.ErrNotExist) {
-			return "", err
+			// On Windows, glob wildcards such as '*' and '?' in a non-existent
+			// tail segment fail with ERROR_INVALID_NAME instead of os.ErrNotExist.
+			if runtime.GOOS != "windows" || !hasWindowsGlobWildcard(cur) {
+				return "", err
+			}
 		}
 		if isSweepSymlinkPath(cur) {
 			return "", errors.New("dangling symlink cannot be resolved safely")
@@ -925,7 +935,7 @@ func confineGitOperand(arg, workspace, baseDir string) string {
 	if reason := checkSingle(arg); reason != "" {
 		return reason
 	}
-	for rest := arg; ; {
+	for rest := gitSpecColonRemainder(arg); ; {
 		_, pathPart, ok := strings.Cut(rest, ":")
 		if !ok || pathPart == "" {
 			break
@@ -1112,7 +1122,7 @@ func checkGitProtectedOperand(arg, workspace string) string {
 	}
 	// Guard rev:path, :stage:path, and -L range:path specs (for example
 	// HEAD:.env, :0:.env, :func:.env, or main:.ssh/id_rsa).
-	for rest := arg; ; {
+	for rest := gitSpecColonRemainder(arg); ; {
 		_, pathPart, ok := strings.Cut(rest, ":")
 		if !ok || pathPart == "" {
 			break
@@ -1153,11 +1163,21 @@ func isWindowsDrivePath(s string) bool {
 		(len(s) == 2 || s[2] == '/' || s[2] == '\\')
 }
 
+// gitSpecColonRemainder strips a leading Windows drive prefix (for example
+// "C:/" or "C:\") so the drive colon is not treated as a git rev:path
+// separator while any later colons remain checked.
+func gitSpecColonRemainder(arg string) string {
+	if isWindowsDrivePath(arg) && len(arg) >= 2 {
+		return arg[2:]
+	}
+	return arg
+}
+
 func isGitExternalPathOperand(arg, workspace string) bool {
 	if arg == "" {
 		return false
 	}
-	for rest := arg; ; {
+	for rest := gitSpecColonRemainder(arg); ; {
 		_, pathPart, ok := strings.Cut(rest, ":")
 		if !ok || pathPart == "" {
 			break

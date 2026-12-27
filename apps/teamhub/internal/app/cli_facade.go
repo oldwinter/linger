@@ -74,6 +74,13 @@ type CliPendingConfirmationResponse struct {
 // action through ActionPolicyTable, writes a structured audit record, and maps
 // failures strictly onto canonical teamhubagentapi error envelopes (401/403/400/503).
 func (a *App) authorizeCliFacadeAction(c *gin.Context, action string) (agentauth.Authorization, bool) {
+	return a.authorizeCliFacadeActionWithContext(c.Request.Context(), c, action)
+}
+
+func (a *App) authorizeCliFacadeActionWithContext(authCtx context.Context, c *gin.Context, action string) (agentauth.Authorization, bool) {
+	if authCtx == nil {
+		authCtx = c.Request.Context()
+	}
 	token, ok := strictAgentBearer(c)
 	if !ok {
 		a.log().WarnContext(c.Request.Context(), "cli_facade.auth_denied",
@@ -93,8 +100,11 @@ func (a *App) authorizeCliFacadeAction(c *gin.Context, action string) (agentauth
 		a.writeAgentAPIError(c, http.StatusServiceUnavailable, teamhubagentapi.AgentApiErrorCodeDependencyUnavailable, "Authorization service is temporarily unavailable")
 		return agentauth.Authorization{}, false
 	}
-	auth, err := a.agentAuth.Authorize(c.Request.Context(), token, action)
+	auth, err := a.agentAuth.Authorize(authCtx, token, action)
 	if err != nil {
+		if c.Request.Context().Err() != nil {
+			return agentauth.Authorization{}, false
+		}
 		a.writeCliFacadeAuthError(c, action, err)
 		return agentauth.Authorization{}, false
 	}
@@ -137,6 +147,9 @@ func (a *App) writeCliFacadeAuthError(c *gin.Context, action string, err error) 
 		a.log().WarnContext(ctx, "cli_facade.auth_denied", "request_id", reqID, "action", action, "error_code", string(teamhubagentapi.AgentApiErrorCodeOperationForbidden))
 		a.writeAgentAPIError(c, http.StatusForbidden, teamhubagentapi.AgentApiErrorCodeOperationForbidden, "Agent operation is not allowed")
 	default:
+		if ctx.Err() != nil {
+			return
+		}
 		a.log().ErrorContext(ctx, "cli_facade.auth_error", "request_id", reqID, "action", action, "error_type", fmt.Sprintf("%T", err))
 		a.writeAgentAPIError(c, http.StatusServiceUnavailable, teamhubagentapi.AgentApiErrorCodeDependencyUnavailable, "Authorization service is temporarily unavailable")
 	}

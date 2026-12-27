@@ -15,6 +15,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/kitpolicy"
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
 
@@ -22,6 +23,7 @@ const (
 	statusSchema                 = "localmodels.library-status/v1"
 	eventSchema                  = "localmodels.library-event/v1"
 	upgradeEventSchema           = "localmodels.library-upgrade-event/v1"
+	maxLocalModelConcurrency     = uint64(64)
 	maxLocalModelsPools          = 65
 	maxLocalModelsSnapshotModels = 1024
 )
@@ -29,6 +31,7 @@ const (
 // Unavailable reason codes of a LocalModelsSnapshot, and the refusal codes
 // the Daemon adds to the tool's own.
 const (
+	CodeToolInactive             = "TOOL_INACTIVE"
 	CodeToolNotInstalled         = "TOOL_NOT_INSTALLED"
 	CodeToolFailed               = "TOOL_FAILED"
 	CodeModelSourceUnsupported   = "MODEL_SOURCE_UNSUPPORTED"
@@ -51,7 +54,6 @@ var (
 	families           = []string{"qwen", "gemma", "llama", "openai", "deepseek", "mistral", "phi", "glm", "kimi", "claude", "grok", "other"}
 	architectures      = []string{"dense", "moe"}
 	capabilities       = []string{"vision", "tool_use", "reasoning", "coding", "multilingual"}
-	engines            = []string{"llama.cpp", "polystrata", "strata", "omlx", "mlx"}
 	kvCacheQuants      = []string{"f16", "q8_0", "q4_0"}
 	degradationReasons = []string{"reduced_slots", "reduced_context", "above_soft_budget", "oom_retry", "forced_overcommit"}
 	pressureLevels     = []string{"soft", "high"}
@@ -146,6 +148,11 @@ func mapStatus(encoded []byte, now time.Time) (wire.LocalModelsSnapshot, error) 
 // extensible display/diagnostic enums degrade forward-compatibly so a newer
 // localmodels catalog or diagnostic release never bricks the entire library.
 func mapStatusWithSpecs(encoded []byte, now time.Time) (wire.LocalModelsSnapshot, []DirectPiModelSpec, error) {
+	return mapStatusWithPolicy(encoded, now, kitpolicy.Current())
+}
+
+func mapStatusWithPolicy(encoded []byte, now time.Time, policy *kitpolicy.Policy) (wire.LocalModelsSnapshot, []DirectPiModelSpec, error) {
+	catalog := policy.Catalog
 	var status libraryStatus
 	if err := json.Unmarshal(encoded, &status); err != nil {
 		return wire.LocalModelsSnapshot{}, nil, fmt.Errorf("decode library status: %w", err)
@@ -253,8 +260,8 @@ func mapStatusWithSpecs(encoded []byte, now time.Time) (wire.LocalModelsSnapshot
 		}
 		model.Storage = sanitizeStorage(entry.Storage, model.State)
 		model.EngineUpdate = sanitizeEngineUpdate(entry.InstalledEngine, entry.TargetEngine, entry.EngineUpdate, model.State)
-		applyCatalogMeta(&model, entry)
-		sanitizeModel(&model)
+		applyCatalogMeta(&model, entry, catalog)
+		sanitizeModel(&model, catalog)
 		if err := checkModel(model); err != nil {
 			slog.Warn("local_models.row_skipped_incompatible", "model_id", clip(strings.TrimSpace(model.ID), 160), "reason", err.Error())
 			continue
@@ -271,21 +278,23 @@ func mapStatusWithSpecs(encoded []byte, now time.Time) (wire.LocalModelsSnapshot
 			model.Endpoint = nil
 		} else {
 			var extra struct {
-				PiSpec *DirectPiModelSpec `json:"pi_spec"`
+				PiSpec       *DirectPiModelSpec `json:"pi_spec"`
+				InstanceID   json.RawMessage    `json:"instance_id"`
+				Runtime      json.RawMessage    `json:"runtime"`
+				ModelRuntime json.RawMessage    `json:"model_runtime"`
 			}
 			if json.Unmarshal(rawModel, &extra) == nil && extra.PiSpec != nil {
-				spec := *extra.PiSpec
+				extra.PiSpec.applyServingRuntime(policy, &model, rawString(extra.InstanceID), extra.Runtime, extra.ModelRuntime)
 				if model.Engine != "" {
-					spec.Engine = model.Engine
+					extra.PiSpec.Engine = model.Engine
 				}
-				if strings.TrimSpace(spec.Family) == "" && model.Family != "" {
-					spec.Family = model.Family
+				if strings.TrimSpace(extra.PiSpec.Family) == "" && model.Family != "" {
+					extra.PiSpec.Family = model.Family
 				}
-				specs = append(specs, spec)
+				specs = append(specs, *extra.PiSpec)
 			}
 		}
-		// concurrency_probing is owned by the Daemon's post-load probe and
-		// never comes from localmodels directly.
+		// Ignore the legacy wire flag. A pending capacity check keeps the model usable.
 		model.ConcurrencyProbing = nil
 		if model.Error != nil {
 			model.Error.Detail = clip(model.Error.Detail, 4000)
@@ -435,7 +444,7 @@ func sanitizeReason(reason *wire.LocalModelAvailabilityReason) *wire.LocalModelA
 	return cleaned
 }
 
-func sanitizeModel(model *wire.LocalModel) {
+func sanitizeModel(model *wire.LocalModel, catalog kitpolicy.Catalog) {
 	model.Name = clip(strings.TrimSpace(model.Name), 200)
 	if model.Name == "" {
 		if model.DisplayName != "" {
@@ -458,12 +467,11 @@ func sanitizeModel(model *wire.LocalModel) {
 	model.License = clip(strings.TrimSpace(model.License), 120)
 	model.SourceURL = strings.TrimSpace(model.SourceURL)
 	rawEngine := strings.TrimSpace(model.Engine)
-	if normalized := normalizeEngineName(rawEngine); isPolyStrataEngine(normalized) {
-		rawEngine = normalized
-	}
 	canonicalEngine := canonicalWireEngine(rawEngine)
 	model.EngineLabel = clip(strings.TrimSpace(model.EngineLabel), 120)
-	if canonicalEngine != "" && slices.Contains(engines, canonicalEngine) {
+	if canonicalEngine == EngineOMLX || canonicalEngine == EngineMLX {
+		model.Engine = canonicalEngine
+	} else if canonicalEngine != "" && catalog.Engines[canonicalEngine] != "" {
 		model.Engine = canonicalEngine
 	} else {
 		if model.EngineLabel == "" {

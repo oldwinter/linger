@@ -67,7 +67,7 @@ func piNewResidentHome(t *testing.T, extra map[string]string) *piResidentHome {
 	for key, value := range extra {
 		env[key] = value
 	}
-	h.profile = Profile{Program: program, Env: env, ContextKey: "pi-ctx-" + piRandomHex(6), AgentID: "pi-agent-" + piRandomHex(6)}
+	h.profile = Profile{Program: program, Env: withFakeGoRace(env), ContextKey: "pi-ctx-" + piRandomHex(6), AgentID: "pi-agent-" + piRandomHex(6)}
 	t.Cleanup(func() { _, _ = StopParkedResidentsForContext(h.profile.ContextKey) })
 	return h
 }

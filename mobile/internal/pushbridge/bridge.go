@@ -394,14 +394,15 @@ type Manager struct {
 	exchanger      TokenExchanger
 	handoffTracker *HandoffProgressTracker
 
-	mu                     sync.RWMutex
-	started                bool
-	unsubs                 []func()
-	status                 Status
-	hostEpoch              uint64
-	supported              bool
-	onLiveActivityOpen     func(rawURI string)
-	liveActivityAuthorizer func(LiveActivityPushPayload) (generation uint64, allowed bool)
+	mu                            sync.RWMutex
+	started                       bool
+	unsubs                        []func()
+	status                        Status
+	hostEpoch                     uint64
+	supported                     bool
+	onLiveActivityOpen            func(rawURI string)
+	liveActivityAuthorizer        func(LiveActivityPushPayload) (generation uint64, allowed bool)
+	liveActivitySessionAuthorizer func(LiveActivityPushPayload) (stamp LiveActivitySessionStamp, allowed bool)
 }
 
 // Options configures a pushbridge Manager.
@@ -489,7 +490,42 @@ func (m *Manager) ResetHostStatus() Status {
 func (m *Manager) SetLiveActivityAuthorizer(fn func(LiveActivityPushPayload) (generation uint64, allowed bool)) {
 	m.mu.Lock()
 	m.liveActivityAuthorizer = fn
+	m.liveActivitySessionAuthorizer = nil
+	tracker := m.handoffTracker
 	m.mu.Unlock()
+	if tracker != nil {
+		if fn == nil {
+			tracker.SetSessionStampProvider(nil)
+		} else {
+			tracker.SetSessionStampProvider(func(hostID string) (LiveActivitySessionStamp, bool) {
+				gen, allowed := fn(LiveActivityPushPayload{HostID: hostID})
+				if !allowed || gen == 0 {
+					return LiveActivitySessionStamp{}, false
+				}
+				return LiveActivitySessionStamp{WorkspaceGeneration: gen}, true
+			})
+		}
+	}
+}
+
+// SetLiveActivitySessionAuthorizer registers a full workspace/session gate returning
+// a source-captured LiveActivitySessionStamp (generation, workspace_scope, host_profile_id,
+// privacy_epoch) propagated verbatim across Android progress IPC.
+func (m *Manager) SetLiveActivitySessionAuthorizer(fn func(LiveActivityPushPayload) (stamp LiveActivitySessionStamp, allowed bool)) {
+	m.mu.Lock()
+	m.liveActivitySessionAuthorizer = fn
+	m.liveActivityAuthorizer = nil
+	tracker := m.handoffTracker
+	m.mu.Unlock()
+	if tracker != nil {
+		if fn == nil {
+			tracker.SetSessionStampProvider(nil)
+		} else {
+			tracker.SetSessionStampProvider(func(hostID string) (LiveActivitySessionStamp, bool) {
+				return fn(LiveActivityPushPayload{HostID: hostID})
+			})
+		}
+	}
 }
 
 // FenceWorkspace advances the minimum workspace generation accepted for
@@ -505,8 +541,8 @@ func (m *Manager) FenceWorkspace(generation uint64) {
 // host push grant metadata or invoking AppStore callbacks.
 func (m *Manager) ResetLiveActivityState() {
 	if m.handoffTracker != nil {
-		cancelIDs, notifier := m.handoffTracker.ResetSilent()
-		m.handoffTracker.cancelAsync(cancelIDs, notifier)
+		cancelReqs, notifier := m.handoffTracker.ResetSilentStamped()
+		m.handoffTracker.cancelStampedAsync(cancelReqs, notifier)
 	}
 }
 
@@ -523,6 +559,7 @@ func (m *Manager) ResetWorkspaceState() Status {
 func (m *Manager) ApplyLiveActivity(payload LiveActivityPushPayload) (*LiveHandoffState, bool) {
 	m.mu.RLock()
 	auth := m.liveActivityAuthorizer
+	sessionAuth := m.liveActivitySessionAuthorizer
 	epoch := m.hostEpoch
 	tracker := m.handoffTracker
 	m.mu.RUnlock()
@@ -532,13 +569,20 @@ func (m *Manager) ApplyLiveActivity(payload LiveActivityPushPayload) (*LiveHando
 		trackerEpoch = tracker.ResetEpoch()
 	}
 
-	var workspaceGen uint64
-	if auth != nil {
+	var stamp LiveActivitySessionStamp
+	switch {
+	case sessionAuth != nil:
+		s, allowed := sessionAuth(payload)
+		if !allowed || s.WorkspaceGeneration == 0 {
+			return nil, false
+		}
+		stamp = s
+	case auth != nil:
 		gen, allowed := auth(payload)
 		if !allowed || gen == 0 {
 			return nil, false
 		}
-		workspaceGen = gen
+		stamp = LiveActivitySessionStamp{WorkspaceGeneration: gen}
 	}
 	if m.currentHostEpoch() != epoch {
 		return nil, false
@@ -551,15 +595,21 @@ func (m *Manager) ApplyLiveActivity(payload LiveActivityPushPayload) (*LiveHando
 		if m.currentHostEpoch() != epoch {
 			return false
 		}
-		if auth != nil {
+		switch {
+		case sessionAuth != nil:
+			s, allowed := sessionAuth(payload)
+			if !allowed || s.WorkspaceGeneration == 0 || s != stamp {
+				return false
+			}
+		case auth != nil:
 			gen, allowed := auth(payload)
-			if !allowed || gen == 0 || gen != workspaceGen {
+			if !allowed || gen == 0 || gen != stamp.WorkspaceGeneration {
 				return false
 			}
 		}
 		return true
 	}
-	return tracker.ApplyFenced(payload, trackerEpoch, workspaceGen, verify)
+	return tracker.ApplyFencedWithStamp(payload, trackerEpoch, stamp, verify)
 }
 
 // Start attaches OS token rotation, foreground message, and notification tap

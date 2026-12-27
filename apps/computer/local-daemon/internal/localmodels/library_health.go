@@ -10,6 +10,28 @@ import (
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
 
+func normalizeEndpointURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+		return strings.TrimRight(trimmed, "/")
+	}
+	parsed.Scheme = strings.ToLower(parsed.Scheme)
+	parsed.Host = strings.ToLower(parsed.Host)
+	parsed.Path = strings.TrimRight(parsed.Path, "/")
+	parsed.RawPath = ""
+	return parsed.String()
+}
+
+func sameEndpointRoot(a, b string) bool {
+	ra := strings.TrimSuffix(normalizeEndpointURL(a), "/v1")
+	rb := strings.TrimSuffix(normalizeEndpointURL(b), "/v1")
+	return ra != "" && ra == rb
+}
+
 // parseLoopbackHTTPURL accepts only direct HTTP loopback URLs so probes never
 // leave the Computer or resolve through proxies.
 func parseLoopbackHTTPURL(raw string, requirePort bool) (*url.URL, bool) {
@@ -112,7 +134,7 @@ func (l *Library) resolvedCachedHealthURL(row wire.LocalModel) string {
 	return fallback
 }
 
-// cachedLoadedHealthy probes a cached loaded model's loopback engine endpoint.
+// cachedLoadedHealthy validates the bound Kit load, or the legacy loopback endpoint.
 // Used only on the cached fast path to decide whether to run library status;
 // for pluggable oMLX backends it runs two-level /health + /admin/api/activity
 // stall detection rather than trusting /health alone.
@@ -129,6 +151,22 @@ func (l *Library) cachedLoadedHealthy(ctx context.Context, row wire.LocalModel) 
 				return backend.Healthy(ctx)
 			}
 		}
+	}
+	if l.currentTool().ownsLifecycle() {
+		l.mu.Lock()
+		var bound DirectPiModelSpec
+		for _, spec := range l.specs {
+			if spec.libraryID == row.ID && spec.kit != nil && !spec.kitExited() {
+				bound = spec
+				break
+			}
+		}
+		l.mu.Unlock()
+		if bound.kit == nil {
+			return false
+		}
+		matched, _ := bound.matchesLiveRuntime(ctx)
+		return matched
 	}
 	healthURL := l.resolvedCachedHealthURL(row)
 	if healthURL == "" {

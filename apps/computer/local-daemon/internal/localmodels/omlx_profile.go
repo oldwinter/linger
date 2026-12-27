@@ -6,6 +6,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/kitpolicy"
 )
 
 var appleSiliconGenPattern = regexp.MustCompile(`(?i)\bapple\s+m([1-9][0-9]*)\b`)
@@ -338,7 +340,7 @@ func OMLXThinkingLevelMap(efforts []string) map[string]*string {
 		}
 		withNone = append(withNone, normalized)
 	}
-	return piThinkingLevelMapForControl(withNone, "", false)
+	return standardPiAdapter("", "", kitpolicy.Current().Levels, withNone).Levels
 }
 
 // ParseOMLXProfileModelID splits an oMLX `<model>:<profile>` identifier into
@@ -450,16 +452,13 @@ func localProviderHeadersForOS(goos string) map[string]string {
 	return nil
 }
 
-func isOMLXSpec(spec DirectPiModelSpec) bool {
-	engine := strings.ToLower(strings.TrimSpace(spec.Engine))
-	return engine == EngineOMLX || engine == EngineMLX
+func isOMLXOrMLXEngine(engine string) bool {
+	normalized := strings.ToLower(strings.TrimSpace(engine))
+	return normalized == EngineOMLX || normalized == EngineMLX
 }
 
-func thinkingLevelMapForSpec(spec DirectPiModelSpec, thinkingControl string) map[string]*string {
-	if isOMLXSpec(spec) {
-		return OMLXThinkingLevelMap(spec.Efforts)
-	}
-	return piThinkingLevelMapForControl(spec.Efforts, thinkingControl, false)
+func isOMLXSpec(spec DirectPiModelSpec) bool {
+	return isOMLXOrMLXEngine(spec.Engine)
 }
 
 func maxTokensForSpec(spec DirectPiModelSpec, contextWindow uint64) uint64 {

@@ -336,13 +336,20 @@ describe("Room shell Account menu", () => {
     );
   });
 
-  it("leaves the tower shortcut to Labs, Action Center, dialogs and editors when appropriate", async () => {
+  it("leaves the tower shortcut to Engineering Mode Labs, Action Center, dialogs and editors when appropriate", async () => {
     const { router, identity } = await renderAccountShell({
+      configureRuntime: (runtime) => {
+        localStorage.setItem(
+          `linger.interface.v1:${encodeURIComponent(runtime.seed.identity.account.id)}`,
+          JSON.stringify({ mode: "expert" }),
+        );
+      },
       initialEntry: "/t/tenant-northstar/rooms/room-all/chat",
     });
     const shortcut = () =>
       fireEvent.keyDown(window, { key: "O", metaKey: true, shiftKey: true });
     const key = "linger.labs.v1:" + identity.account.id;
+    const modeStorageKey = `linger.interface.v1:${encodeURIComponent(identity.account.id)}`;
     const previous = localStorage.getItem(key);
     const layer = document.createElement("div");
     document.body.append(layer);
@@ -373,6 +380,7 @@ describe("Room shell Account menu", () => {
       await waitFor(() => expect(router.state.location.hash).toBe(""));
     } finally {
       layer.remove();
+      localStorage.removeItem(modeStorageKey);
       if (previous === null) localStorage.removeItem(key);
       else localStorage.setItem(key, previous);
     }

@@ -406,23 +406,206 @@ export function isValidTemplateSlug(slug: string): boolean {
   return true;
 }
 
+/** Coerces unknown runtime values (including Go nil/null) to a string. */
+export function coerceWorkspaceString(value: unknown, fallback = ""): string {
+  return typeof value === "string" ? value : fallback;
+}
+
+/** Filters Go nil slices (`null`), non-arrays, and `null` array elements. */
+export function filterWorkspaceObjects<T extends object>(value: unknown): T[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter(
+    (item): item is T => Boolean(item) && typeof item === "object",
+  );
+}
+
+/**
+ * Resolves a localized template field without throwing when `text`, `zh_cn`,
+ * or `en` is null, missing, or non-string.
+ */
+export function resolveLocalizedWorkspaceText(
+  text: Partial<MeetingLocalizedText> | null | undefined,
+  language: string,
+  fallback = "",
+): string {
+  const zh = typeof text?.zh_cn === "string" ? text.zh_cn : "";
+  const en = typeof text?.en === "string" ? text.en : "";
+  if (language.startsWith("zh")) {
+    if (zh.trim().length > 0) return zh;
+    if (en.trim().length > 0) return en;
+    return fallback;
+  }
+  if (en.trim().length > 0) return en;
+  if (zh.trim().length > 0) return zh;
+  return fallback;
+}
+
+function filterStringArray(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter((item): item is string => typeof item === "string");
+}
+
+function normalizeLengthMode(value: unknown): MeetingSummaryLengthMode {
+  if (value === "concise" || value === "detailed") return value;
+  return "standard";
+}
+
+function normalizeFiniteNumber(value: unknown, fallback = 0): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : fallback;
+}
+
+/** Normalizes a memo payload at the API boundary against Go nil/null fields. */
+export function normalizeMeetingMemo(raw: MeetingMemo): MeetingMemo {
+  return {
+    capture_session_id: coerceWorkspaceString(raw?.capture_session_id),
+    memo_markdown: coerceWorkspaceString(raw?.memo_markdown),
+    version: normalizeFiniteNumber(raw?.version, 0),
+    ...(typeof raw?.updated_at === "string"
+      ? { updated_at: raw.updated_at }
+      : {}),
+  };
+}
+
+/** Normalizes a transcript workspace payload against Go nil slices and null items. */
+export function normalizeMeetingTranscriptWorkspace(
+  raw: MeetingTranscriptWorkspace,
+): MeetingTranscriptWorkspace {
+  return {
+    capture_session_id: coerceWorkspaceString(raw?.capture_session_id),
+    revision_version: normalizeFiniteNumber(raw?.revision_version, 0),
+    ...(typeof raw?.updated_at === "string"
+      ? { updated_at: raw.updated_at }
+      : {}),
+    base_offset_ms: normalizeFiniteNumber(raw?.base_offset_ms, 0),
+    has_edits: Boolean(raw?.has_edits),
+    segments: filterWorkspaceObjects<MeetingTranscriptSegment>(
+      raw?.segments,
+    ).map((segment) => ({
+      ...segment,
+      id: coerceWorkspaceString(segment.id),
+      source_segment_ids: filterStringArray(segment.source_segment_ids),
+      text: coerceWorkspaceString(segment.text),
+      speaker_is_self: Boolean(segment.speaker_is_self),
+      edited: Boolean(segment.edited),
+    })),
+    original_segments: filterWorkspaceObjects<MeetingOriginalTranscriptSegment>(
+      raw?.original_segments,
+    ).map((segment) => ({
+      ...segment,
+      id: coerceWorkspaceString(segment.id),
+      text: coerceWorkspaceString(segment.text),
+    })),
+    speakers: filterWorkspaceObjects<MeetingSpeakerBinding>(raw?.speakers),
+    ...(raw?.self_speaker_profile &&
+    typeof raw.self_speaker_profile === "object"
+      ? { self_speaker_profile: raw.self_speaker_profile }
+      : {}),
+    rendered_markdown: coerceWorkspaceString(raw?.rendered_markdown),
+    original_markdown: coerceWorkspaceString(raw?.original_markdown),
+  };
+}
+
+/** Normalizes a single summary template against null localized strings or nil sections. */
+export function normalizeMeetingSummaryTemplate(
+  raw: MeetingSummaryTemplate,
+): MeetingSummaryTemplate {
+  return {
+    ...raw,
+    id: coerceWorkspaceString(raw?.id),
+    slug: coerceWorkspaceString(raw?.slug),
+    is_builtin: Boolean(raw?.is_builtin),
+    is_favorite: Boolean(raw?.is_favorite),
+    name: {
+      en: coerceWorkspaceString(raw?.name?.en),
+      zh_cn: coerceWorkspaceString(raw?.name?.zh_cn),
+    },
+    description: {
+      en: coerceWorkspaceString(raw?.description?.en),
+      zh_cn: coerceWorkspaceString(raw?.description?.zh_cn),
+    },
+    sections: filterWorkspaceObjects<MeetingSummaryTemplateSection>(
+      raw?.sections,
+    ),
+    prompt_instructions: coerceWorkspaceString(raw?.prompt_instructions),
+    allowed_variables: filterStringArray(raw?.allowed_variables),
+    default_length_mode: normalizeLengthMode(raw?.default_length_mode),
+  };
+}
+
+/** Normalizes template list responses against Go nil slices and null elements. */
+export function normalizeMeetingTemplateListResponse(
+  raw: MeetingSummaryTemplateListResponse,
+): MeetingSummaryTemplateListResponse {
+  const allowed = filterStringArray(raw?.allowed_template_variables);
+  return {
+    items: filterWorkspaceObjects<MeetingSummaryTemplate>(raw?.items).map(
+      normalizeMeetingSummaryTemplate,
+    ),
+    series_defaults: filterWorkspaceObjects<MeetingSeriesTemplateDefault>(
+      raw?.series_defaults,
+    ),
+    allowed_template_variables:
+      allowed.length > 0 ? allowed : [...ALLOWED_TEMPLATE_VARIABLES],
+  };
+}
+
+/** Normalizes workspace preferences against null auto_format_preference or nil slices. */
+export function normalizeMeetingWorkspacePreferences(
+  raw: MeetingWorkspacePreferences,
+): MeetingWorkspacePreferences {
+  const allowed = filterStringArray(raw?.allowed_template_variables);
+  const autoPref = raw?.auto_format_preference;
+  return {
+    auto_summarize_meetings: raw?.auto_summarize_meetings ?? true,
+    default_template_id:
+      coerceWorkspaceString(raw?.default_template_id, "auto") || "auto",
+    default_length_mode: normalizeLengthMode(raw?.default_length_mode),
+    auto_format_preference: {
+      instructions: coerceWorkspaceString(autoPref?.instructions),
+      variables: filterStringArray(autoPref?.variables),
+    },
+    ...(raw?.self_speaker_profile &&
+    typeof raw.self_speaker_profile === "object"
+      ? { self_speaker_profile: raw.self_speaker_profile }
+      : {}),
+    allowed_template_variables:
+      allowed.length > 0 ? allowed : [...ALLOWED_TEMPLATE_VARIABLES],
+    ...(typeof raw?.updated_at === "string"
+      ? { updated_at: raw.updated_at }
+      : {}),
+  };
+}
+
 /** True when two adjacent transcript segments share the same non-empty speaker_id. */
 export function canMergeAdjacentSegments(
-  first: MeetingTranscriptSegment | undefined,
-  second: MeetingTranscriptSegment | undefined,
+  first: MeetingTranscriptSegment | null | undefined,
+  second: MeetingTranscriptSegment | null | undefined,
 ): boolean {
   if (!first || !second) return false;
-  const s1 = first.speaker_id?.trim() ?? "";
-  const s2 = second.speaker_id?.trim() ?? "";
+  const s1 =
+    typeof first.speaker_id === "string" ? first.speaker_id.trim() : "";
+  const s2 =
+    typeof second.speaker_id === "string" ? second.speaker_id.trim() : "";
   return s1.length > 0 && s1 === s2;
 }
 
 /** Builds a prototype-safe speaker lookup map keyed by speaker_id. */
 export function buildSpeakerMap(
-  speakers: readonly MeetingSpeakerBinding[],
+  speakers:
+    | readonly (MeetingSpeakerBinding | null | undefined)[]
+    | null
+    | undefined,
 ): Map<string, MeetingSpeakerBinding> {
   const map = new Map<string, MeetingSpeakerBinding>();
+  if (!Array.isArray(speakers)) return map;
   for (const speaker of speakers) {
+    if (!speaker || typeof speaker !== "object") continue;
+    if (
+      typeof speaker.speaker_id !== "string" ||
+      speaker.speaker_id.length === 0
+    ) {
+      continue;
+    }
     map.set(speaker.speaker_id, speaker);
   }
   return map;
@@ -430,10 +613,18 @@ export function buildSpeakerMap(
 
 /** Builds a prototype-safe template lookup map keyed by template id. */
 export function buildTemplateMap(
-  templates: readonly MeetingSummaryTemplate[],
+  templates:
+    | readonly (MeetingSummaryTemplate | null | undefined)[]
+    | null
+    | undefined,
 ): Map<string, MeetingSummaryTemplate> {
   const map = new Map<string, MeetingSummaryTemplate>();
+  if (!Array.isArray(templates)) return map;
   for (const template of templates) {
+    if (!template || typeof template !== "object") continue;
+    if (typeof template.id !== "string" || template.id.length === 0) {
+      continue;
+    }
     map.set(template.id, template);
   }
   return map;
@@ -441,7 +632,8 @@ export function buildTemplateMap(
 
 /** Formats milliseconds into `[MM:SS]` or `[HH:MM:SS]` for tabular timestamp buttons. */
 export function formatOffsetTimestamp(offsetMs: number): string {
-  const totalSeconds = Math.max(0, Math.floor(offsetMs / 1000));
+  if (!Number.isFinite(offsetMs) || offsetMs < 0) return "00:00";
+  const totalSeconds = Math.floor(offsetMs / 1000);
   const hours = Math.floor(totalSeconds / 3600);
   const minutes = Math.floor((totalSeconds % 3600) / 60);
   const seconds = totalSeconds % 60;
