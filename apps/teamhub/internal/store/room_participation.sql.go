@@ -31,6 +31,40 @@ func (q *Queries) GetRoomParticipationForAccount(ctx context.Context, arg GetRoo
 	return has_left, err
 }
 
+const listParticipatingRoomsForAccount = `-- name: ListParticipatingRoomsForAccount :many
+SELECT room.id
+FROM rooms room
+JOIN actors caller ON caller.tenant_id=room.tenant_id AND caller.account_id=$1 AND caller.kind='human'
+JOIN active_room_members membership ON membership.room_id=collaboration_membership_room_id(room.id) AND membership.actor_id=caller.id
+WHERE room.id=ANY($2::text[])
+  AND room_actor_participating(room.id,caller.id) IS TRUE
+`
+
+type ListParticipatingRoomsForAccountParams struct {
+	AccountID pgtype.Text `json:"account_id"`
+	RoomIds   []string    `json:"room_ids"`
+}
+
+func (q *Queries) ListParticipatingRoomsForAccount(ctx context.Context, arg ListParticipatingRoomsForAccountParams) ([]string, error) {
+	rows, err := q.db.Query(ctx, listParticipatingRoomsForAccount, arg.AccountID, arg.RoomIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const setRoomParticipation = `-- name: SetRoomParticipation :exec
 INSERT INTO room_member_states(room_id,actor_id,read_through_room_seq,left_at,left_room_seq,participation_epoch_id)
 VALUES($1,$2,$3,CASE WHEN $4::boolean THEN clock_timestamp() ELSE NULL END,$3,(SELECT membership_epoch_id FROM room_members WHERE room_id=$1 AND actor_id=$2))

@@ -50,6 +50,8 @@ export function RailActionCenterButton({
       ? t(navigationMessages.actionCenterRunning, { count: runningCount })
       : label;
 
+  const suppressCollapsedTooltip = active && !expanded;
+
   return (
     <button
       aria-keyshortcuts="Control+. Meta+."
@@ -61,6 +63,7 @@ export function RailActionCenterButton({
       data-active={active || undefined}
       data-drop-position={dropPosition}
       data-rail-item="action-center"
+      data-tooltip-suppressed={suppressCollapsedTooltip ? "true" : undefined}
       draggable
       onClick={onClick}
       onContextMenu={onContextMenu}
@@ -71,11 +74,23 @@ export function RailActionCenterButton({
       onFocus={onPrefetch}
       onPointerEnter={onPrefetch}
       ref={ref}
-      title={ariaLabel}
+      style={
+        suppressCollapsedTooltip
+          ? {
+              background: "hsl(var(--town-sidebar-muted))",
+              color: "hsl(var(--town-sidebar-foreground))",
+              paddingRight: 0,
+              width: "32px",
+            }
+          : undefined
+      }
+      title={suppressCollapsedTooltip ? undefined : ariaLabel}
       type="button"
     >
       <RoomRailGlyph icon={PRIMARY_NAV_PRESENTATION["action-center"].icon} />
-      <span className="primary-navigation-label truncate">{label}</span>
+      {suppressCollapsedTooltip ? null : (
+        <span className="primary-navigation-label truncate">{label}</span>
+      )}
       {runningCount > 0 ? (
         <CalmStatusDot
           className={

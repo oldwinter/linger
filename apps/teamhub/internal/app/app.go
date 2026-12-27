@@ -95,6 +95,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/wikisync"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/workitem"
 	"github.com/simplexai-labs/linger/secguard-go/airgap"
+	"golang.org/x/sync/singleflight"
 )
 
 const presentationSequenceBatchSize = 100
@@ -138,6 +139,7 @@ type App struct {
 	streamSessionChecker            func(context.Context, []byte) (store.GetActiveSessionRow, error)
 	sessionLoaderOverride           func(context.Context, []byte) (store.GetActiveSessionRow, error)
 	roomTenantsLookup               func(context.Context, []string) (map[string]string, error)
+	roomParticipationLookup         func(context.Context, string, []string) map[string]bool
 	localComputerGetter             func(context.Context, string) (agentruntimestate.LocalComputer, error)
 	liveReplyRoomGetter             func(context.Context, string) (string, error)
 	workerContext                   context.Context
@@ -172,10 +174,13 @@ type App struct {
 	// Soniox alone and the local speech routes answer unavailable.
 	voiceLocalSpeech bool
 	// webSearch runs the Agents' web searches with the saved keys.
-	webSearch      *websearch.Service
-	activity       localActivity
-	runtimeModules localRuntimeModules
-	airgapSyncSeq  atomic.Uint64
+	webSearch                *websearch.Service
+	activity                 localActivity
+	runtimeModules           localRuntimeModules
+	airgapSyncSeq            atomic.Uint64
+	nodeServicesLoopbackOnce sync.Once
+	nodeServicesLoopbackHTTP atomic.Pointer[http.Client]
+	airgapGetFlight          singleflight.Group
 	// urlPreview reads sites' framing rules for the Web link preview panel.
 	urlPreview *urlpreview.Prober
 	// reconcileVoiceWorkers wakes the Node Services voice workers after a key
@@ -1043,6 +1048,7 @@ func (a *App) closeBuilt() {
 	if a.enterprise != nil {
 		a.enterprise.Close()
 	}
+	a.closeNodeServicesLoopbackClient()
 	a.pool.Close()
 }
 
@@ -1443,6 +1449,7 @@ func (a *App) CloseContext(ctx context.Context) error {
 			if a.crew != nil {
 				a.crew.Close()
 			}
+			a.closeNodeServicesLoopbackClient()
 			if a.pool != nil {
 				a.pool.Close()
 			}

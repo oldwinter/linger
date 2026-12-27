@@ -189,16 +189,28 @@ describe("Local Computer gate", () => {
     );
   });
 
-  it("waits for the CLI login while no Computer is connected", async () => {
+  it("defaults Web CLI setup steps to collapsed behind the explore card and expands them with neutral focus tokens (S1-13)", async () => {
     await renderShell();
 
     const gate = await screen.findByRole("dialog", {
       name: "Connect your computer",
     });
+    expect(within(gate).getByTestId("gate-web-explore-card")).toBeVisible();
+    const cliToggle = within(gate).getByTestId("gate-cli-toggle");
+    expect(cliToggle).toHaveAttribute("aria-expanded", "false");
+    expect(within(gate).queryByText(/Waiting for your computer/)).toBeNull();
+
+    // Expanding CLI steps shows the install flow and neutral focus-ring override on OS select.
+    fireEvent.click(cliToggle);
+    expect(cliToggle).toHaveAttribute("aria-expanded", "true");
     expect(within(gate).getByText(/Waiting for your computer/)).toBeVisible();
     expect(
       within(gate).getByText("Available once your computer is online."),
     ).toBeVisible();
+    const platformWrap = within(gate).getByTestId("gate-platform-selector");
+    expect(platformWrap.style.getPropertyValue("--app-field-focus")).toContain(
+      "--town-foreground",
+    );
     expect(
       within(gate).getByRole("button", { name: "Sign out" }),
     ).toBeEnabled();
