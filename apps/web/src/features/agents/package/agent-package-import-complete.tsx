@@ -50,8 +50,9 @@ function checklistActionLink(
     | "models";
 } {
   const base = `/t/${encodeURIComponent(tenantId)}`;
-  const agentRoomId = item.agent_actor_id
-    ? directRoomByActorId.get(item.agent_actor_id)
+  const agentActorId = safeString(item.agent_actor_id);
+  const agentRoomId = agentActorId
+    ? directRoomByActorId.get(agentActorId)
     : undefined;
 
   switch (item.category) {
@@ -119,14 +120,17 @@ export function AgentPackageImportCompleteView({
 
   const directRoomByActorId = new Map<string, string>();
   for (const imported of importedItems) {
-    if (imported.actor_id && imported.direct_room_id) {
-      directRoomByActorId.set(imported.actor_id, imported.direct_room_id);
+    const actorId = safeString(imported.actor_id);
+    const directRoomId = safeString(imported.direct_room_id);
+    if (actorId && directRoomId) {
+      directRoomByActorId.set(actorId, directRoomId);
     }
   }
 
   const firstStartable = importedItems.find(
-    (item) => item.direct_room_id && item.action !== "skipped",
+    (item) => safeString(item.direct_room_id) && item.action !== "skipped",
   );
+  const firstDirectRoomId = safeString(firstStartable?.direct_room_id);
 
   const checklist = Array.isArray(completed.post_import_checklist)
     ? completed.post_import_checklist.filter(
@@ -189,12 +193,12 @@ export function AgentPackageImportCompleteView({
             </div>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            {firstStartable?.direct_room_id ? (
+            {firstDirectRoomId ? (
               <Button
                 data-testid="agent-package-start-chatting-primary"
                 onClick={() =>
                   void navigate(
-                    `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(firstStartable.direct_room_id!)}/chat`,
+                    `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(firstDirectRoomId)}/chat`,
                   )
                 }
                 size="compact"

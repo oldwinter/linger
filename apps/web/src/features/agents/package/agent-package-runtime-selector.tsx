@@ -47,7 +47,9 @@ export interface TargetRuntimeDraft {
 
 export function runtimeDisplayLabel(runtimeType?: string): string {
   if (typeof runtimeType !== "string" || !runtimeType) return "";
-  return RUNTIME_LABELS[runtimeType] ?? runtimeType;
+  return Object.hasOwn(RUNTIME_LABELS, runtimeType)
+    ? RUNTIME_LABELS[runtimeType]!
+    : runtimeType;
 }
 
 export function effortDisplayLabel(
@@ -101,7 +103,9 @@ function isComputerReady(
     Array.isArray(computer.runtimes) &&
     computer.runtimes.some(
       (runtime) =>
-        isPlainRecord(runtime) && safeStringModels(runtime.models).length > 0,
+        isPlainRecord(runtime) &&
+        safeString(runtime.type).length > 0 &&
+        safeStringModels(runtime.models).length > 0,
     )
   );
 }
@@ -134,7 +138,9 @@ export function resolveDraftForComputer(
     ? computer.workspace_grants.filter((g) => isPlainRecord(g))
     : [];
   const runtimes = Array.isArray(computer.runtimes)
-    ? computer.runtimes.filter((r) => isPlainRecord(r))
+    ? computer.runtimes.filter(
+        (r) => isPlainRecord(r) && safeString(r.type).length > 0,
+      )
     : [];
   const grant =
     grants.find((g) => g.grant_id === draft.workspaceGrantId) ?? grants[0];
@@ -238,9 +244,13 @@ export function InlineRuntimeSelector({
     ? selectedComputer.workspace_grants.filter((g) => isPlainRecord(g))
     : [];
   const runtimes = Array.isArray(selectedComputer?.runtimes)
-    ? selectedComputer.runtimes.filter((r) => isPlainRecord(r))
+    ? selectedComputer.runtimes.filter(
+        (r) => isPlainRecord(r) && safeString(r.type).length > 0,
+      )
     : [];
-  const selectedRuntime = runtimes.find((r) => r.type === resolved.runtimeType);
+  const selectedRuntime = runtimes.find(
+    (r) => safeString(r.type) === resolved.runtimeType,
+  );
   const models = safeStringModels(selectedRuntime?.models);
 
   return (
@@ -311,31 +321,39 @@ export function InlineRuntimeSelector({
           className={PACKAGE_SELECT_FIELD_CLASS}
           disabled={runtimes.length === 0}
           onValueChange={(runtimeType) => {
-            const nextRuntime = runtimes.find((r) => r.type === runtimeType);
+            const normalizedRuntimeType = safeString(runtimeType);
+            if (!normalizedRuntimeType) return;
+            const nextRuntime = runtimes.find(
+              (r) => safeString(r.type) === normalizedRuntimeType,
+            );
             const nextModels = safeStringModels(nextRuntime?.models);
             const nextModel =
               trimmedString(nextRuntime?.default_model) || nextModels[0];
             onChange({
               ...resolved,
-              runtimeType,
+              runtimeType: normalizedRuntimeType,
               model: nextModel,
             });
           }}
           value={resolved.runtimeType ?? ""}
           variant="field"
         >
-          {runtimes.map((runtime) => (
-            <SelectItem key={runtime.type} value={runtime.type}>
-              <span className="inline-flex min-w-0 items-center gap-1.5">
-                {isLocalRuntimeType(runtime.type) ? (
-                  <RuntimeLogo size={15} type={runtime.type} />
-                ) : null}
-                <span className="truncate">
-                  {runtimeDisplayLabel(runtime.type)}
+          {runtimes.map((runtime) => {
+            const runtimeType = safeString(runtime.type);
+            if (!runtimeType) return null;
+            return (
+              <SelectItem key={runtimeType} value={runtimeType}>
+                <span className="inline-flex min-w-0 items-center gap-1.5">
+                  {isLocalRuntimeType(runtimeType) ? (
+                    <RuntimeLogo size={15} type={runtimeType} />
+                  ) : null}
+                  <span className="truncate">
+                    {runtimeDisplayLabel(runtimeType)}
+                  </span>
                 </span>
-              </span>
-            </SelectItem>
-          ))}
+              </SelectItem>
+            );
+          })}
         </Select>
       </div>
 
