@@ -35,7 +35,8 @@ export function framing(
 ) {
   const suite = plan.suites.find((r) => r.id === focus.room);
   const all = focus.floor === null;
-  const w = suite?.width ?? plan.width + 3,
+  const portrait = aspect < 0.83;
+  let w = suite?.width ?? plan.width + 3,
     d = plan.depth + 1;
   const height = all ? elevation(plan.roof) + 8.6 : 4.8;
   const center = new T.Vector3(
@@ -43,14 +44,38 @@ export function framing(
     all ? (elevation(plan.roof) - 1.2) / 2 : elevation(focus.floor!) + 1.86,
     0,
   );
+  if (suite?.slots.length && suite.floor === focus.floor) {
+    const wall = -plan.depth / 2;
+    let front = wall,
+      span = 0;
+    for (const slot of suite.slots) {
+      front = Math.max(front, slot.z);
+      span = Math.max(span, Math.abs(slot.x - suite.x));
+    }
+    // The busiest room sets the slab depth for every floor. Only crop when
+    // another single-row room could fit beyond this suite's last desk.
+    if (plan.depth / 2 - front > 8.4) {
+      const aisle = front + 2.7;
+      center.z = (wall + aisle) / 2;
+      d = aisle - wall + 1;
+      // Fit the plaque and desk edges. Wider rows need extra room for the
+      // agent card on the left or the directory on a narrow screen.
+      w = Math.max(7, span * 3 + 3.2);
+      center.x += (portrait ? span : -span) / 3;
+    }
+  }
   const horizontal = w * Math.abs(Math.cos(yaw)) + d * Math.abs(Math.sin(yaw));
   const depth = d * Math.abs(Math.cos(yaw)) + w * Math.abs(Math.sin(yaw));
   const vertical = height * Math.cos(pitch) + depth * Math.sin(pitch);
   const fov = 33;
   const fit = Math.max(
-    (horizontal / aspect) * (aspect < 0.83 ? 1.13 : 1.19),
+    (horizontal / aspect) * (portrait ? 1.13 : 1.19),
     vertical * (all ? 1.16 : 1.26),
   );
+  // Use spare portrait height to clear the bottom agent card without
+  // pushing the lintel out of view or aiming below the floor.
+  if (center.z !== 0 && portrait)
+    center.y -= Math.min(1.45, (fit - vertical) * 0.2);
   const nearExtent = (depth * Math.cos(pitch) + height * Math.sin(pitch)) * 0.5;
   const size =
     fit +
