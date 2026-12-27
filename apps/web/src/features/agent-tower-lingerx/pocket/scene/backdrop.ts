@@ -6,6 +6,7 @@ import * as T from "three";
 export class Backdrop {
   private buffer?: T.WebGLRenderTarget;
   private softened?: T.WebGLRenderTarget;
+  private walls = new T.Color();
   private blur = new T.Mesh(
     new T.PlaneGeometry(2, 2),
     new T.ShaderMaterial({
@@ -25,7 +26,10 @@ export class Backdrop {
           c+=weight*texture2D(room,st+stepUV*vec2(float(i),float(j))).rgb;
         }
         c*=0.0625;
-        gl_FragColor=vec4(mix(c,vec3(dot(c,vec3(.2126,.7152,.0722))),.16),1.);
+        float rim=smoothstep(.46,1.,abs(st.y*2.-1.));
+        float side=smoothstep(.68,1.,abs(st.x*2.-1.));
+        c=mix(c,vec3(dot(c,vec3(.2126,.7152,.0722))),.16);
+        gl_FragColor=vec4(c*(1.-.55*rim-.14*side),1.);
       }`,
     }),
   );
@@ -40,7 +44,9 @@ export class Backdrop {
   ) {
     const { near, far } = camera;
     const { background, backgroundIntensity } = scene;
-    const split = distance + (cabinet ? 1.02 : 1.61);
+    // At the shallow angle of a portrait desk view the top of the rear
+    // picture frame is almost half a unit closer than the centre of the wall.
+    const split = distance + (cabinet ? 1.02 : 1.18);
     const height = cabinet ? 136 : 256;
     const width = Math.max(
       1,
@@ -67,6 +73,12 @@ export class Backdrop {
         this.buffer.setSize(width, height);
         camera.near = split;
         camera.updateProjectionMatrix();
+        // The cutaway exposes the space below the floor on tall displays.
+        // Extend the room trim to the edge instead of showing the outdoor sky.
+        if (scene.fog)
+          scene.background = this.walls
+            .set("#926650")
+            .lerp(scene.fog.color, 0.68);
         renderer.setRenderTarget(this.buffer);
         renderer.render(scene, camera);
         this.softened ??= new T.WebGLRenderTarget(width, height, {

@@ -444,10 +444,15 @@ export class AgentTowerStageController {
       });
     if (this.detail) {
       if (this.detail.kind === "cabinet" && this.events.pocket) {
-        if (hitObject(cabinet.sleeve))
-          return { kind: "pocket", target: "album" };
-        if (hitObject(cabinet.box))
-          return { kind: "pocket", target: "theatre" };
+        // The record player can occlude the bottom of the sleeve.
+        let node = hitObject(cabinet.root)?.object;
+        while (node && node !== cabinet.root) {
+          if (node === cabinet.sleeve)
+            return { kind: "pocket", target: "album" };
+          if (node === cabinet.box)
+            return { kind: "pocket", target: "theatre" };
+          node = node.parent ?? undefined;
+        }
       }
       return;
     }
@@ -530,7 +535,11 @@ export class AgentTowerStageController {
       const end = people.get(id);
       arc.visible = !!end?.group.visible;
       if (end?.group.visible)
-        arc.update(selected.group.position, end.group.position);
+        arc.update(
+          selected.group.position,
+          end.group.position,
+          this.state?.focus.room ? this.camera.current : undefined,
+        );
     }
   }
   private clearLinks() {
