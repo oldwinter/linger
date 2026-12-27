@@ -796,16 +796,25 @@ func (l *Library) prepareDeferredEngineUpgradeLocked(id string, pending pendingE
 	return launch
 }
 
+func (l *Library) releasePreclaimedEngineUpgradeLocked(modelID string, overlayID uint64, jobPtr *job) {
+	if overlayID == 0 {
+		return
+	}
+	l.clearEngineUpgradeOverlayLocked(modelID, overlayID)
+	if jobPtr == nil || l.jobs[modelID] == jobPtr {
+		delete(l.jobs, modelID)
+	}
+	if l.jobEnded != nil {
+		l.jobEnded[modelID] = l.commits
+	}
+}
+
 func (l *Library) releasePreclaimedEngineUpgrade(modelID string, overlayID uint64, jobPtr *job) {
 	if overlayID == 0 {
 		return
 	}
 	l.mu.Lock()
-	l.clearEngineUpgradeOverlayLocked(modelID, overlayID)
-	if jobPtr == nil || l.jobs[modelID] == jobPtr {
-		delete(l.jobs, modelID)
-	}
-	l.jobEnded[modelID] = l.commits
+	l.releasePreclaimedEngineUpgradeLocked(modelID, overlayID, jobPtr)
 	l.mu.Unlock()
 }
 
@@ -854,10 +863,10 @@ func (l *Library) launchDeferredEngineUpgradeWithBarrier(action Action, preclaim
 			if refusal := engineUpgradeBlockedRefusal(row); refusal != nil {
 				blockedReason := row.EngineUpdate.BlockedReason
 				l.recordEngineUpgradeFailureLocked(action.Model, refusal.Code, refusal.Detail)
-				l.mu.Unlock()
 				if preclaimedOverlayID != 0 {
-					l.releasePreclaimedEngineUpgrade(action.Model, preclaimedOverlayID, preclaimedJob)
+					l.releasePreclaimedEngineUpgradeLocked(action.Model, preclaimedOverlayID, preclaimedJob)
 				}
+				l.mu.Unlock()
 				l.publishEngineUpgradeSnapshot(true)
 				if releaseSwapUnload != nil {
 					releaseSwapUnload()
@@ -976,6 +985,106 @@ func (l *Library) launchEngineUpgradeJob(launchCtx context.Context, action Actio
 		releaseSwapBarrier()
 	}()
 
+	abortIfBlockedBeforeStart := func(output *os.File) bool {
+		l.mu.Lock()
+		fenced := l.launchRefusalLocked(gen)
+		blocked := false
+		if fenced == nil && l.current != nil && l.current.Available {
+			if row := l.rowLocked(func(model wire.LocalModel) bool { return model.ID == action.Model }); row != nil {
+				blocked = engineUpgradeBlockedRefusal(row) != nil
+			}
+		}
+		l.mu.Unlock()
+		if fenced == nil && !blocked {
+			return false
+		}
+
+		var (
+			refusal       *wire.LocalModelActionRefusal
+			blockedReason string
+			isBlocked     bool
+		)
+		func() {
+			l.publishMu.Lock()
+			defer l.publishMu.Unlock()
+			var published *wire.LocalModelsSnapshot
+			func() {
+				l.mu.Lock()
+				defer l.mu.Unlock()
+				if f := l.launchRefusalLocked(gen); f != nil {
+					refusal = f
+				} else if l.current != nil && l.current.Available {
+					if row := l.rowLocked(func(model wire.LocalModel) bool { return model.ID == action.Model }); row != nil {
+						if r := engineUpgradeBlockedRefusal(row); r != nil {
+							refusal = r
+							blockedReason = row.EngineUpdate.BlockedReason
+							isBlocked = true
+							if opts.fromDeferred {
+								l.recordEngineUpgradeFailureLocked(action.Model, r.Code, r.Detail)
+							}
+						}
+					}
+				}
+				if refusal == nil {
+					return
+				}
+				if opts.preclaimedOverlayID != 0 {
+					overlayID := opts.preclaimedOverlayID
+					jobPtr := opts.preclaimedJob
+					opts.preclaimedOverlayID = 0
+					opts.preclaimedJob = nil
+					l.releasePreclaimedEngineUpgradeLocked(action.Model, overlayID, jobPtr)
+				}
+				if opts.holdsLaunchSlot {
+					l.releaseUpgradeLaunchLocked()
+					opts.holdsLaunchSlot = false
+				}
+				if opts.holdsModelSlot {
+					l.releaseUpgradeModelLocked(action.Model)
+					opts.holdsModelSlot = false
+				}
+				if opts.fromDeferred && !l.closed && l.current != nil && l.current.Available {
+					l.advanceObservedAtLocked()
+					l.applyEngineUpgradeOverlaysLocked(l.current)
+					l.signalLocked()
+					if l.progressTimer != nil {
+						l.progressTimer.Stop()
+						l.progressTimer = nil
+					}
+					l.lastProgress = l.now()
+					copied := cloneSnapshot(*l.current)
+					published = &copied
+				}
+			}()
+			if published != nil {
+				l.publishSafely(*published)
+			}
+		}()
+		if refusal == nil {
+			return false
+		}
+		if wgReserved {
+			wgReserved = false
+			l.wg.Add(-2)
+		}
+		if output != nil {
+			_ = output.Close()
+			_ = os.Remove(output.Name())
+		}
+		releaseSwapBarrier()
+		answer.give(refusal)
+		if isBlocked {
+			slog.Warn("local_models.engine_upgrade_blocked_before_launch",
+				"model", action.Model,
+				"code", refusal.Code,
+				"reason", blockedReason,
+				"deferred", opts.fromDeferred,
+				"stage_only", action.StageOnly,
+			)
+		}
+		return true
+	}
+
 	if fenced := l.checkLaunchAllowed(gen); fenced != nil {
 		releaseOverlayAndSlots()
 		if opts.fromDeferred {
@@ -983,6 +1092,9 @@ func (l *Library) launchEngineUpgradeJob(launchCtx context.Context, action Actio
 		}
 		releaseSwapBarrier()
 		answer.give(fenced)
+		return
+	}
+	if abortIfBlockedBeforeStart(nil) {
 		return
 	}
 	output, err := l.jobOutput()
@@ -1021,6 +1133,9 @@ func (l *Library) launchEngineUpgradeJob(launchCtx context.Context, action Actio
 		}
 		releaseSwapBarrier()
 		answer.give(&wire.LocalModelActionRefusal{Code: CodeToolNotInstalled})
+		return
+	}
+	if abortIfBlockedBeforeStart(output) {
 		return
 	}
 	cmd := tool.command(l.environment, action)

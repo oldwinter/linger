@@ -6289,3 +6289,590 @@ func TestDeferredEngineUpgradeRechecksEligibilityBeforeLaunch(t *testing.T) {
 		assertBlockedDiskInsufficient(t, lib, record, fake, modelID, piModel, 0)
 	})
 }
+
+func TestDeferredEngineUpgradeLateEligibilityBlockedDuringTeardown(t *testing.T) {
+	countSwapCalls := func(fake *fakeTool, modelID string) int {
+		count := 0
+		for _, call := range fake.calls() {
+			if strings.HasPrefix(call, "upgrade ") &&
+				strings.Contains(call, "--model "+modelID) &&
+				!strings.Contains(call, "--stage-only") {
+				count++
+			}
+		}
+		return count
+	}
+
+	assertLibraryClean := func(t *testing.T, lib *Library) {
+		t.Helper()
+		lib.mu.Lock()
+		pendingCount := len(lib.pendingEngineUpgrades)
+		waiterCount := len(lib.deferredUpgradeWaiters)
+		overlayCount := len(lib.engineUpgrades)
+		jobCount := len(lib.jobs)
+		modelSlotCount := len(lib.activeUpgradeModels)
+		launchSlots := lib.activeUpgradeLaunches
+		preLaunch := lib.activePreLaunch
+		lib.mu.Unlock()
+		if pendingCount != 0 || waiterCount != 0 || overlayCount != 0 || jobCount != 0 ||
+			modelSlotCount != 0 || launchSlots != 0 || preLaunch != 0 ||
+			lib.HasPendingUnload() || lib.ActiveJobCount() != 0 {
+			t.Fatalf("library occupancy not clean: pending=%d waiters=%d overlays=%d jobs=%d modelSlots=%d launchSlots=%d preLaunch=%d pendingUnload=%v activeJobs=%d",
+				pendingCount, waiterCount, overlayCount, jobCount, modelSlotCount, launchSlots, preLaunch, lib.HasPendingUnload(), lib.ActiveJobCount())
+		}
+	}
+
+	assertFailedDiskInsufficient := func(t *testing.T, lib *Library, record *recorder, modelID, piModel string) {
+		t.Helper()
+		lastRow := modelState(record.last(), modelID)
+		if lastRow == nil || lastRow.State != "loaded" || lastRow.EngineUpdate == nil ||
+			lastRow.EngineUpdate.UpgradeState != engineUpgradeStateFailed ||
+			lastRow.EngineUpdate.Deferred != nil ||
+			lastRow.EngineUpdate.Error == nil || lastRow.EngineUpdate.Error.Code != "DISK_INSUFFICIENT" {
+			t.Fatalf("published snapshot row for %s = %+v, want loaded + failed/DISK_INSUFFICIENT", modelID, lastRow)
+		}
+		curSnap := lib.Snapshot()
+		curRow := modelState(*curSnap, modelID)
+		if curRow == nil || curRow.State != "loaded" || curRow.EngineUpdate == nil ||
+			curRow.EngineUpdate.UpgradeState != engineUpgradeStateFailed ||
+			curRow.EngineUpdate.Deferred != nil ||
+			curRow.EngineUpdate.Error == nil || curRow.EngineUpdate.Error.Code != "DISK_INSUFFICIENT" {
+			t.Fatalf("current snapshot row for %s = %+v, want loaded + failed/DISK_INSUFFICIENT", modelID, curRow)
+		}
+		_, rel, granted := lib.AcquireUseChecked(piModel)
+		if !granted {
+			t.Fatalf("AcquireUseChecked(%q) failed after blocked deferred upgrade abort", piModel)
+		}
+		rel()
+	}
+
+	t.Run("staged_then_deferred_blocked_during_before_model_teardown", func(t *testing.T) {
+		const (
+			modelID = "m1-r6-staged-teardown-blocked"
+			piModel = "local/m1-r6-staged-teardown-blocked"
+		)
+		fake := newFakeTool(t)
+		writeEngineUpgradeCapableKit(t, fake)
+
+		beforeRow := modelWithEngineUpdate(modelID, "loaded", true, "")
+		beforeRow["pi_model"] = piModel
+		beforeRow["engine"] = "polystrata"
+		beforeRow["concurrency"] = 1
+		fake.write("status.json", status(beforeRow))
+
+		blockedRow := modelWithEngineUpdate(modelID, "loaded", false, "insufficient_disk")
+		blockedRow["pi_model"] = piModel
+		blockedRow["engine"] = "polystrata"
+		blockedRow["concurrency"] = 1
+
+		afterRow := model(modelID, "loaded")
+		afterRow["pi_model"] = piModel
+		afterRow["engine"] = "polystrata"
+		afterRow["concurrency"] = 1
+		afterRow["engine_update"] = map[string]any{"available": false, "upgradeable": false}
+		afterStatus, _ := json.Marshal(status(afterRow))
+
+		stageGate := filepath.Join(fake.state, "r6-staged-teardown-gate")
+		if err := os.WriteFile(stageGate, []byte("1"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		releaseStage := func() { _ = os.Remove(stageGate) }
+		t.Cleanup(releaseStage)
+
+		fake.script("upgrade-stage", fakeScript{
+			Lines: []fakeLine{
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"stage_start","engine_tag":"polystrata-0.2.22","total_bytes":100}`)},
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"stage_done","engine_tag":"polystrata-0.2.22","ok":true}`), WaitFile: "r6-staged-teardown-gate"},
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"result","ok":true,"upgraded":[],"failed":[],"rolled_back":[]}`)},
+			},
+		})
+		fake.script("upgrade", fakeScript{
+			Lines: []fakeLine{
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"model_swap_start","model_id":"` + modelID + `","was_loaded":true}`)},
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"model_done","model_id":"` + modelID + `","ok":true,"was_loaded":true,"rolled_back":false}`)},
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"result","ok":true,"upgraded":["` + modelID + `"],"failed":[],"rolled_back":[]}`)},
+			},
+			StatusAfter: afterStatus,
+		})
+
+		var (
+			armTeardown       atomic.Bool
+			teardownTriggered atomic.Bool
+			teardownSawFence  atomic.Bool
+			lib               *Library
+		)
+		waiterDone := make(chan error, 1)
+		record := &recorder{}
+		lib = New(Options{
+			Tool:             &fake.tool,
+			Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PATH": os.Getenv("PATH")},
+			JobDirectory:     filepath.Join(t.TempDir(), "jobs"),
+			Publish:          record.publish,
+			RuntimeChanged:   record.runtimeChanged,
+			ProgressInterval: 10 * time.Millisecond,
+			BeforeModelTeardown: func() {
+				if !armTeardown.Load() || !teardownTriggered.CompareAndSwap(false, true) {
+					return
+				}
+				teardownSawFence.Store(lib.HasPendingUnload())
+				go func() {
+					waitCtx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+					defer cancel()
+					waiterDone <- lib.WaitPendingUnloads(waitCtx)
+				}()
+				fake.write("status.json", status(blockedRow))
+				lib.Refresh(t.Context())
+			},
+		})
+		t.Cleanup(lib.Close)
+
+		lib.Refresh(t.Context())
+		if err := lib.awaitSettled(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+
+		refusal, answered := lib.Act(t.Context(), Action{
+			Name:  ActionUpgradeEngine,
+			Model: modelID,
+		}, soon())
+		if !answered || refusal != nil {
+			releaseStage()
+			t.Fatalf("Act(upgrade) = (%+v, %v), want accepted", refusal, answered)
+		}
+		waitFor(t, "stage-only started", func() bool {
+			return countStageOnlyCalls(fake, modelID) == 1
+		})
+
+		_, releaseLease, ok := lib.AcquireUseChecked(piModel)
+		if !ok {
+			releaseStage()
+			t.Fatal("AcquireUseChecked failed while staging")
+		}
+		releaseStage()
+
+		waitFor(t, "staged upgrade deferred to waiting_for_idle", func() bool {
+			lib.mu.Lock()
+			defer lib.mu.Unlock()
+			pending, exists := lib.pendingEngineUpgrades[modelID]
+			return exists && pending.staged && len(lib.engineUpgrades) == 0
+		})
+
+		armTeardown.Store(true)
+		releaseLease()
+
+		if !teardownTriggered.Load() {
+			t.Fatal("expected BeforeModelTeardown to fire during staged deferred upgrade handoff")
+		}
+		if !teardownSawFence.Load() {
+			t.Fatal("expected HasPendingUnload() == true during BeforeModelTeardown")
+		}
+		select {
+		case err := <-waiterDone:
+			if err != nil {
+				t.Fatalf("WaitPendingUnloads returned %v, want nil", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("WaitPendingUnloads remained blocked after late eligibility abort")
+		}
+
+		waitFor(t, "staged deferred upgrade aborts with DISK_INSUFFICIENT before swap", func() bool {
+			row := modelState(record.last(), modelID)
+			lib.mu.Lock()
+			clean := len(lib.pendingEngineUpgrades) == 0 &&
+				len(lib.deferredUpgradeWaiters) == 0 &&
+				len(lib.engineUpgrades) == 0 &&
+				len(lib.jobs) == 0 &&
+				len(lib.activeUpgradeModels) == 0 &&
+				lib.activeUpgradeLaunches == 0 &&
+				lib.activePreLaunch == 0
+			lib.mu.Unlock()
+			return clean &&
+				!lib.HasPendingUnload() &&
+				lib.ActiveJobCount() == 0 &&
+				row != nil &&
+				row.EngineUpdate != nil &&
+				row.EngineUpdate.UpgradeState == engineUpgradeStateFailed &&
+				row.EngineUpdate.Error != nil &&
+				row.EngineUpdate.Error.Code == "DISK_INSUFFICIENT"
+		})
+
+		if stages := countStageOnlyCalls(fake, modelID); stages != 1 {
+			t.Fatalf("--stage-only calls = %d, want 1; calls=%v", stages, fake.calls())
+		}
+		if swaps := countSwapCalls(fake, modelID); swaps != 0 {
+			t.Fatalf("swap calls when Refresh committed blocked=insufficient_disk during BeforeModelTeardown = %d, want 0; calls=%v", swaps, fake.calls())
+		}
+		assertLibraryClean(t, lib)
+		assertFailedDiskInsufficient(t, lib, record, modelID, piModel)
+	})
+
+	t.Run("batch_unstaged_peer_blocked_during_before_model_teardown", func(t *testing.T) {
+		const (
+			stagedID   = "m1-r6-batch-staged"
+			stagedPi   = "local/m1-r6-batch-staged"
+			unstagedID = "m2-r6-batch-unstaged"
+			unstagedPi = "local/m2-r6-batch-unstaged"
+		)
+		fake := newFakeTool(t)
+		writeEngineUpgradeCapableKit(t, fake)
+
+		stagedEligible := modelWithEngineUpdate(stagedID, "loaded", true, "")
+		stagedEligible["pi_model"] = stagedPi
+		stagedEligible["engine"] = "polystrata"
+		stagedEligible["concurrency"] = 1
+
+		unstagedEligible := modelWithEngineUpdate(unstagedID, "loaded", true, "")
+		unstagedEligible["pi_model"] = unstagedPi
+		unstagedEligible["engine"] = "polystrata"
+		unstagedEligible["concurrency"] = 1
+
+		fake.write("status.json", status(stagedEligible, unstagedEligible))
+
+		unstagedBlocked := modelWithEngineUpdate(unstagedID, "loaded", false, "insufficient_disk")
+		unstagedBlocked["pi_model"] = unstagedPi
+		unstagedBlocked["engine"] = "polystrata"
+		unstagedBlocked["concurrency"] = 1
+
+		stagedDone := model(stagedID, "loaded")
+		stagedDone["pi_model"] = stagedPi
+		stagedDone["engine"] = "polystrata"
+		stagedDone["concurrency"] = 1
+		stagedDone["engine_update"] = map[string]any{"available": false, "upgradeable": false}
+		afterSwapStatus, _ := json.Marshal(status(stagedDone, unstagedBlocked))
+
+		stageGate := filepath.Join(fake.state, "r6-batch-peer-stage-gate")
+		if err := os.WriteFile(stageGate, []byte("1"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		releaseStage := func() { _ = os.Remove(stageGate) }
+		t.Cleanup(releaseStage)
+
+		fake.script("upgrade-stage", fakeScript{
+			Lines: []fakeLine{
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"stage_start","engine_tag":"polystrata-0.2.22","total_bytes":100}`)},
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"stage_done","engine_tag":"polystrata-0.2.22","ok":true}`), WaitFile: "r6-batch-peer-stage-gate"},
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"result","ok":true,"upgraded":[],"failed":[],"rolled_back":[]}`)},
+			},
+		})
+		fake.script("upgrade", fakeScript{
+			Lines: []fakeLine{
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"model_swap_start","model_id":"` + stagedID + `","was_loaded":true}`)},
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"model_done","model_id":"` + stagedID + `","ok":true,"was_loaded":true,"rolled_back":false}`)},
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"result","ok":true,"upgraded":["` + stagedID + `"],"failed":[],"rolled_back":[]}`)},
+			},
+			StatusAfter: afterSwapStatus,
+		})
+
+		var (
+			armTeardown       atomic.Bool
+			teardownTriggered atomic.Bool
+			lib               *Library
+		)
+		waiterDone := make(chan error, 1)
+		record := &recorder{}
+		lib = New(Options{
+			Tool:             &fake.tool,
+			Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PATH": os.Getenv("PATH")},
+			JobDirectory:     filepath.Join(t.TempDir(), "jobs"),
+			Publish:          record.publish,
+			RuntimeChanged:   record.runtimeChanged,
+			ProgressInterval: 10 * time.Millisecond,
+			BeforeModelTeardown: func() {
+				if !armTeardown.Load() || !teardownTriggered.CompareAndSwap(false, true) {
+					return
+				}
+				go func() {
+					waitCtx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+					defer cancel()
+					waiterDone <- lib.WaitPendingUnloads(waitCtx)
+				}()
+				// Keep stagedID eligible while marking the unstaged deferred peer blocked.
+				fake.write("status.json", status(stagedEligible, unstagedBlocked))
+				lib.Refresh(t.Context())
+			},
+		})
+		t.Cleanup(lib.Close)
+
+		lib.Refresh(t.Context())
+		if err := lib.awaitSettled(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+
+		refusal, answered := lib.Act(t.Context(), Action{
+			Name:  ActionUpgradeEngine,
+			Model: stagedID,
+		}, soon())
+		if !answered || refusal != nil {
+			releaseStage()
+			t.Fatalf("Act(upgrade %s) = (%+v, %v), want accepted", stagedID, refusal, answered)
+		}
+		waitFor(t, "staged model stage-only started", func() bool {
+			return countStageOnlyCalls(fake, stagedID) == 1
+		})
+
+		// Acquire default lease across both loaded models so both become idle together.
+		_, releaseBatchLease, ok := lib.AcquireUseChecked("")
+		if !ok {
+			releaseStage()
+			t.Fatal("AcquireUseChecked(\"\") failed while staging")
+		}
+		releaseStage()
+
+		waitFor(t, "staged model deferred to waiting_for_idle", func() bool {
+			lib.mu.Lock()
+			defer lib.mu.Unlock()
+			pending, exists := lib.pendingEngineUpgrades[stagedID]
+			return exists && pending.staged && len(lib.engineUpgrades) == 0
+		})
+
+		refusal, answered = lib.Act(t.Context(), Action{
+			Name:           ActionUpgradeEngine,
+			Model:          unstagedID,
+			DeferUntilIdle: true,
+		}, soon())
+		if !answered || refusal != nil {
+			releaseBatchLease()
+			t.Fatalf("Act(deferred upgrade %s) = (%+v, %v), want accepted", unstagedID, refusal, answered)
+		}
+
+		armTeardown.Store(true)
+		releaseBatchLease()
+
+		if !teardownTriggered.Load() {
+			t.Fatal("expected BeforeModelTeardown to fire during batch deferred upgrade handoff")
+		}
+		select {
+		case err := <-waiterDone:
+			if err != nil {
+				t.Fatalf("WaitPendingUnloads returned %v, want nil", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("WaitPendingUnloads remained blocked after batch deferred handoff")
+		}
+
+		waitFor(t, "eligible staged peer completes swap and blocked unstaged peer fails without staging", func() bool {
+			snap := record.last()
+			rowStaged := modelState(snap, stagedID)
+			rowUnstaged := modelState(snap, unstagedID)
+			lib.mu.Lock()
+			clean := len(lib.pendingEngineUpgrades) == 0 &&
+				len(lib.deferredUpgradeWaiters) == 0 &&
+				len(lib.engineUpgrades) == 0 &&
+				len(lib.jobs) == 0 &&
+				len(lib.activeUpgradeModels) == 0 &&
+				lib.activeUpgradeLaunches == 0 &&
+				lib.activePreLaunch == 0
+			lib.mu.Unlock()
+			return clean &&
+				!lib.HasPendingUnload() &&
+				lib.ActiveJobCount() == 0 &&
+				rowStaged != nil && rowStaged.EngineUpdate != nil && !rowStaged.EngineUpdate.Available &&
+				rowUnstaged != nil && rowUnstaged.EngineUpdate != nil &&
+				rowUnstaged.EngineUpdate.UpgradeState == engineUpgradeStateFailed &&
+				rowUnstaged.EngineUpdate.Error != nil &&
+				rowUnstaged.EngineUpdate.Error.Code == "DISK_INSUFFICIENT"
+		})
+
+		if stages := countStageOnlyCalls(fake, stagedID); stages != 1 {
+			t.Fatalf("staged peer --stage-only calls = %d, want 1; calls=%v", stages, fake.calls())
+		}
+		if swaps := countSwapCalls(fake, stagedID); swaps != 1 {
+			t.Fatalf("staged peer swap calls = %d, want 1; calls=%v", swaps, fake.calls())
+		}
+		if stages := countStageOnlyCalls(fake, unstagedID); stages != 0 {
+			t.Fatalf("blocked unstaged peer --stage-only calls = %d, want 0; calls=%v", stages, fake.calls())
+		}
+		if swaps := countSwapCalls(fake, unstagedID); swaps != 0 {
+			t.Fatalf("blocked unstaged peer swap calls = %d, want 0; calls=%v", swaps, fake.calls())
+		}
+		assertLibraryClean(t, lib)
+		assertFailedDiskInsufficient(t, lib, record, unstagedID, unstagedPi)
+		_, relStaged, granted := lib.AcquireUseChecked(stagedPi)
+		if !granted {
+			t.Fatalf("AcquireUseChecked(%q) failed after batch handoff settled", stagedPi)
+		}
+		relStaged()
+	})
+
+	t.Run("batch_both_staged_and_unstaged_peers_blocked_during_before_model_teardown", func(t *testing.T) {
+		const (
+			stagedID   = "m1-r6-batch-both-staged"
+			stagedPi   = "local/m1-r6-batch-both-staged"
+			unstagedID = "m2-r6-batch-both-unstaged"
+			unstagedPi = "local/m2-r6-batch-both-unstaged"
+		)
+		fake := newFakeTool(t)
+		writeEngineUpgradeCapableKit(t, fake)
+
+		stagedEligible := modelWithEngineUpdate(stagedID, "loaded", true, "")
+		stagedEligible["pi_model"] = stagedPi
+		stagedEligible["engine"] = "polystrata"
+		stagedEligible["concurrency"] = 1
+
+		unstagedEligible := modelWithEngineUpdate(unstagedID, "loaded", true, "")
+		unstagedEligible["pi_model"] = unstagedPi
+		unstagedEligible["engine"] = "polystrata"
+		unstagedEligible["concurrency"] = 1
+
+		fake.write("status.json", status(stagedEligible, unstagedEligible))
+
+		stagedBlocked := modelWithEngineUpdate(stagedID, "loaded", false, "insufficient_disk")
+		stagedBlocked["pi_model"] = stagedPi
+		stagedBlocked["engine"] = "polystrata"
+		stagedBlocked["concurrency"] = 1
+
+		unstagedBlocked := modelWithEngineUpdate(unstagedID, "loaded", false, "insufficient_disk")
+		unstagedBlocked["pi_model"] = unstagedPi
+		unstagedBlocked["engine"] = "polystrata"
+		unstagedBlocked["concurrency"] = 1
+
+		stageGate := filepath.Join(fake.state, "r6-batch-both-stage-gate")
+		if err := os.WriteFile(stageGate, []byte("1"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		releaseStage := func() { _ = os.Remove(stageGate) }
+		t.Cleanup(releaseStage)
+
+		fake.script("upgrade-stage", fakeScript{
+			Lines: []fakeLine{
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"stage_start","engine_tag":"polystrata-0.2.22","total_bytes":100}`)},
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"stage_done","engine_tag":"polystrata-0.2.22","ok":true}`), WaitFile: "r6-batch-both-stage-gate"},
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"result","ok":true,"upgraded":[],"failed":[],"rolled_back":[]}`)},
+			},
+		})
+		fake.script("upgrade", fakeScript{
+			Lines: []fakeLine{
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"model_swap_start","model_id":"` + stagedID + `","was_loaded":true}`)},
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"model_done","model_id":"` + stagedID + `","ok":true,"was_loaded":true,"rolled_back":false}`)},
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"result","ok":true,"upgraded":["` + stagedID + `"],"failed":[],"rolled_back":[]}`)},
+			},
+		})
+
+		var (
+			armTeardown       atomic.Bool
+			teardownTriggered atomic.Bool
+			lib               *Library
+		)
+		waiterDone := make(chan error, 1)
+		record := &recorder{}
+		lib = New(Options{
+			Tool:             &fake.tool,
+			Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PATH": os.Getenv("PATH")},
+			JobDirectory:     filepath.Join(t.TempDir(), "jobs"),
+			Publish:          record.publish,
+			RuntimeChanged:   record.runtimeChanged,
+			ProgressInterval: 10 * time.Millisecond,
+			BeforeModelTeardown: func() {
+				if !armTeardown.Load() || !teardownTriggered.CompareAndSwap(false, true) {
+					return
+				}
+				go func() {
+					waitCtx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+					defer cancel()
+					waiterDone <- lib.WaitPendingUnloads(waitCtx)
+				}()
+				fake.write("status.json", status(stagedBlocked, unstagedBlocked))
+				lib.Refresh(t.Context())
+			},
+		})
+		t.Cleanup(lib.Close)
+
+		lib.Refresh(t.Context())
+		if err := lib.awaitSettled(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+
+		refusal, answered := lib.Act(t.Context(), Action{
+			Name:  ActionUpgradeEngine,
+			Model: stagedID,
+		}, soon())
+		if !answered || refusal != nil {
+			releaseStage()
+			t.Fatalf("Act(upgrade %s) = (%+v, %v), want accepted", stagedID, refusal, answered)
+		}
+		waitFor(t, "staged model stage-only started", func() bool {
+			return countStageOnlyCalls(fake, stagedID) == 1
+		})
+
+		_, releaseBatchLease, ok := lib.AcquireUseChecked("")
+		if !ok {
+			releaseStage()
+			t.Fatal("AcquireUseChecked(\"\") failed while staging")
+		}
+		releaseStage()
+
+		waitFor(t, "staged model deferred to waiting_for_idle", func() bool {
+			lib.mu.Lock()
+			defer lib.mu.Unlock()
+			pending, exists := lib.pendingEngineUpgrades[stagedID]
+			return exists && pending.staged && len(lib.engineUpgrades) == 0
+		})
+
+		refusal, answered = lib.Act(t.Context(), Action{
+			Name:           ActionUpgradeEngine,
+			Model:          unstagedID,
+			DeferUntilIdle: true,
+		}, soon())
+		if !answered || refusal != nil {
+			releaseBatchLease()
+			t.Fatalf("Act(deferred upgrade %s) = (%+v, %v), want accepted", unstagedID, refusal, answered)
+		}
+
+		armTeardown.Store(true)
+		releaseBatchLease()
+
+		if !teardownTriggered.Load() {
+			t.Fatal("expected BeforeModelTeardown to fire during batch deferred upgrade handoff")
+		}
+		select {
+		case err := <-waiterDone:
+			if err != nil {
+				t.Fatalf("WaitPendingUnloads returned %v, want nil", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("WaitPendingUnloads remained blocked after batch abort")
+		}
+
+		waitFor(t, "both staged and unstaged peers abort with DISK_INSUFFICIENT without spawning", func() bool {
+			snap := record.last()
+			rowStaged := modelState(snap, stagedID)
+			rowUnstaged := modelState(snap, unstagedID)
+			lib.mu.Lock()
+			clean := len(lib.pendingEngineUpgrades) == 0 &&
+				len(lib.deferredUpgradeWaiters) == 0 &&
+				len(lib.engineUpgrades) == 0 &&
+				len(lib.jobs) == 0 &&
+				len(lib.activeUpgradeModels) == 0 &&
+				lib.activeUpgradeLaunches == 0 &&
+				lib.activePreLaunch == 0
+			lib.mu.Unlock()
+			return clean &&
+				!lib.HasPendingUnload() &&
+				lib.ActiveJobCount() == 0 &&
+				rowStaged != nil && rowStaged.EngineUpdate != nil &&
+				rowStaged.EngineUpdate.UpgradeState == engineUpgradeStateFailed &&
+				rowStaged.EngineUpdate.Error != nil &&
+				rowStaged.EngineUpdate.Error.Code == "DISK_INSUFFICIENT" &&
+				rowUnstaged != nil && rowUnstaged.EngineUpdate != nil &&
+				rowUnstaged.EngineUpdate.UpgradeState == engineUpgradeStateFailed &&
+				rowUnstaged.EngineUpdate.Error != nil &&
+				rowUnstaged.EngineUpdate.Error.Code == "DISK_INSUFFICIENT"
+		})
+
+		if stages := countStageOnlyCalls(fake, stagedID); stages != 1 {
+			t.Fatalf("staged peer --stage-only calls = %d, want 1; calls=%v", stages, fake.calls())
+		}
+		if swaps := countSwapCalls(fake, stagedID); swaps != 0 {
+			t.Fatalf("staged peer swap calls = %d, want 0; calls=%v", swaps, fake.calls())
+		}
+		if stages := countStageOnlyCalls(fake, unstagedID); stages != 0 {
+			t.Fatalf("unstaged peer --stage-only calls = %d, want 0; calls=%v", stages, fake.calls())
+		}
+		if swaps := countSwapCalls(fake, unstagedID); swaps != 0 {
+			t.Fatalf("unstaged peer swap calls = %d, want 0; calls=%v", swaps, fake.calls())
+		}
+		assertLibraryClean(t, lib)
+		assertFailedDiskInsufficient(t, lib, record, stagedID, stagedPi)
+		assertFailedDiskInsufficient(t, lib, record, unstagedID, unstagedPi)
+	})
+}
