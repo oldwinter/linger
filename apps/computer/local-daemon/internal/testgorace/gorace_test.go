@@ -26,12 +26,19 @@ func TestEnvValue(t *testing.T) {
 		{name: "does_not_match_inside_double_quoted_log_path_comma", base: `log_path="/tmp/race,atexit_sleep_ms=1.log"`, want: `log_path="/tmp/race,atexit_sleep_ms=1.log" atexit_sleep_ms=0`},
 		{name: "does_not_match_inside_single_quoted_log_path_colon", base: `log_path='/tmp/race:atexit_sleep_ms=1.log'`, want: `log_path='/tmp/race:atexit_sleep_ms=1.log' atexit_sleep_ms=0`},
 		{name: "does_not_match_mixed_quotes_in_log_path", base: `log_path="/tmp/a'b atexit_sleep_ms=1.log"`, want: `log_path="/tmp/a'b atexit_sleep_ms=1.log" atexit_sleep_ms=0`},
+		{name: "unquoted_apostrophe_path_preserves_following_atexit", base: `log_path=/tmp/O'Neil.log atexit_sleep_ms=180`, want: `log_path=/tmp/O'Neil.log atexit_sleep_ms=180`},
+		{name: "unquoted_double_quote_path_preserves_following_atexit", base: `log_path=/tmp/a"b.log atexit_sleep_ms=180`, want: `log_path=/tmp/a"b.log atexit_sleep_ms=180`},
+		{name: "quoted_apostrophe_path_preserves_following_atexit", base: `log_path="/tmp/O'Neil.log" atexit_sleep_ms=180`, want: `log_path="/tmp/O'Neil.log" atexit_sleep_ms=180`},
 		{name: "quoted_log_path_followed_by_real_atexit_override", base: `log_path="/tmp/race atexit_sleep_ms=1.log" atexit_sleep_ms=250`, want: `log_path="/tmp/race atexit_sleep_ms=1.log" atexit_sleep_ms=250`},
 		{name: "quoted_log_path_comma_followed_by_real_atexit_override", base: `log_path="/tmp/race,atexit_sleep_ms=1.log",atexit_sleep_ms=250`, want: `log_path="/tmp/race,atexit_sleep_ms=1.log",atexit_sleep_ms=250`},
+		{name: "adjacent_atexit_after_closing_quote_without_separator", base: `log_path="race"atexit_sleep_ms=180`, want: `log_path="race"atexit_sleep_ms=180`},
+		{name: "adjacent_other_flag_after_closing_quote_appends_default", base: `log_path="race"history_size=3`, want: `log_path="race"history_size=3 atexit_sleep_ms=0`},
 		{name: "does_not_match_prefixed_option_name", base: "foo_atexit_sleep_ms=1", want: "foo_atexit_sleep_ms=1 atexit_sleep_ms=0"},
 		{name: "empty_atexit_value_appends_default", base: "atexit_sleep_ms=", want: "atexit_sleep_ms= atexit_sleep_ms=0"},
 		{name: "empty_quoted_atexit_value_appends_default", base: `atexit_sleep_ms=""`, want: `atexit_sleep_ms="" atexit_sleep_ms=0`},
-		{name: "quoted_non_empty_atexit_preserved", base: `atexit_sleep_ms="250"`, want: `atexit_sleep_ms="250"`},
+		{name: "quoted_non_empty_atexit_preserved", base: `atexit_sleep_ms="180"`, want: `atexit_sleep_ms="180"`},
+		{name: "last_empty_atexit_appends_default", base: "atexit_sleep_ms=180 atexit_sleep_ms=", want: "atexit_sleep_ms=180 atexit_sleep_ms= atexit_sleep_ms=0"},
+		{name: "last_non_empty_atexit_preserved", base: "atexit_sleep_ms= atexit_sleep_ms=180", want: "atexit_sleep_ms= atexit_sleep_ms=180"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

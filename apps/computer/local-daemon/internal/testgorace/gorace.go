@@ -32,52 +32,52 @@ func isTSanSeparator(c byte) bool {
 	return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == ',' || c == ':'
 }
 
-// splitTSanOptions splits a GORACE option string on ThreadSanitizer option
-// separators outside single- and double-quoted values.
-func splitTSanOptions(raw string) []string {
-	var tokens []string
-	var quote byte
-	start := -1
-	for i := 0; i < len(raw); i++ {
-		c := raw[i]
-		if quote != 0 {
-			if c == quote {
-				quote = 0
-			}
-			continue
-		}
-		if isTSanSeparator(c) {
-			if start >= 0 {
-				tokens = append(tokens, raw[start:i])
-				start = -1
-			}
-			continue
-		}
-		if start < 0 {
-			start = i
-		}
-		if c == '\'' || c == '"' {
-			quote = c
-		}
-	}
-	if start >= 0 {
-		tokens = append(tokens, raw[start:])
-	}
-	return tokens
-}
-
+// hasAtexitSleepOption scans raw using ThreadSanitizer's FlagParser key=value
+// grammar: separators (' ', '\t', '\n', '\r', ',', ':') delimit flags, and only
+// a quote ('\” or '"') immediately following '=' starts a quoted value. Quotes
+// inside unquoted values are literal characters, and a closing quote terminates
+// the value so an immediately adjacent flag starts on the next byte.
 func hasAtexitSleepOption(raw string) bool {
 	found := false
-	for _, field := range splitTSanOptions(raw) {
-		key, val, ok := strings.Cut(field, "=")
-		if !ok || key != "atexit_sleep_ms" {
+	n := len(raw)
+	for i := 0; i < n; {
+		for i < n && isTSanSeparator(raw[i]) {
+			i++
+		}
+		if i >= n {
+			break
+		}
+		keyStart := i
+		for i < n && raw[i] != '=' && !isTSanSeparator(raw[i]) {
+			i++
+		}
+		key := raw[keyStart:i]
+		if i >= n || raw[i] != '=' {
 			continue
 		}
-		val = strings.TrimSpace(val)
-		if len(val) >= 2 && ((val[0] == '"' && val[len(val)-1] == '"') || (val[0] == '\'' && val[len(val)-1] == '\'')) {
-			val = strings.TrimSpace(val[1 : len(val)-1])
+		i++ // consume '='
+		var val string
+		if i < n && (raw[i] == '\'' || raw[i] == '"') {
+			quote := raw[i]
+			i++ // consume opening quote
+			valStart := i
+			for i < n && raw[i] != quote {
+				i++
+			}
+			val = raw[valStart:i]
+			if i < n {
+				i++ // consume closing quote
+			}
+		} else {
+			valStart := i
+			for i < n && !isTSanSeparator(raw[i]) {
+				i++
+			}
+			val = raw[valStart:i]
 		}
-		found = val != ""
+		if key == "atexit_sleep_ms" {
+			found = strings.TrimSpace(val) != ""
+		}
 	}
 	return found
 }
