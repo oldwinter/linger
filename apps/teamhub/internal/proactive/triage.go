@@ -184,7 +184,7 @@ func renderEventTriageInput(req EventTriageRequest) string {
 	}
 	b.WriteString("</open_items>\n<event>\n")
 	eventBody := formatEventInner(req.Event, req.AccountLabel, req.ReceivedAt)
-	b.WriteString(truncateRunes(eventBody, maxTriageEventInputRunes))
+	b.WriteString(neutralizeAndTruncate(eventBody, maxTriageEventInputRunes, fence.NeutralizeTags))
 	b.WriteString("\n</event>")
 	return b.String()
 }
@@ -194,7 +194,7 @@ func formatTriageSummaryFence(summary string) string {
 	if cleaned == "" {
 		return ""
 	}
-	return "<triage_summary>\n" + fence.NeutralizeTags(cleaned) + "\n</triage_summary>"
+	return "<triage_summary>\n" + neutralizePlanDelimiterTags(cleaned) + "\n</triage_summary>"
 }
 
 func sanitizeTriageText(raw string, maxRunes int) string {
