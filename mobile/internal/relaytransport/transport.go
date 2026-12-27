@@ -106,6 +106,7 @@ type TransportConfig struct {
 	OnRouteChangedSeq     func(tier, endpoint string, installSeq uint64)
 	OnRouteEvent          func(RouteEvent)
 	OnRouteEventSeq       func(ev RouteEvent, installSeq uint64)
+	OnPendingRouteEvent   func(installSeq uint64, tier, endpoint string)
 	OnRTTUpdated          func(time.Duration)
 	OnWelcome             func(WelcomePayload)
 	OnApproved            func()
@@ -119,22 +120,23 @@ type TransportConfig struct {
 // over across LAN, Tailscale, and E2EE Relay endpoints. It implements
 // http.RoundTripper and is safe for concurrent use.
 type Transport struct {
-	hostPublicKey     []byte
-	phoneKey          KeyPair
-	dialTimeout       time.Duration
-	keepaliveInterval time.Duration
-	keepaliveTimeout  time.Duration
-	dialer            *websocket.Dialer
-	onRouteChanged    func(tier, endpoint string)
-	onRouteChangedSeq func(tier, endpoint string, installSeq uint64)
-	onRouteEvent      func(RouteEvent)
-	onRouteEventSeq   func(ev RouteEvent, installSeq uint64)
-	onRTTUpdated      func(time.Duration)
-	onWelcome         func(WelcomePayload)
-	onApproved        func()
-	onRevoked         func(error)
-	closeCtx          context.Context
-	closeCancel       context.CancelFunc
+	hostPublicKey       []byte
+	phoneKey            KeyPair
+	dialTimeout         time.Duration
+	keepaliveInterval   time.Duration
+	keepaliveTimeout    time.Duration
+	dialer              *websocket.Dialer
+	onRouteChanged      func(tier, endpoint string)
+	onRouteChangedSeq   func(tier, endpoint string, installSeq uint64)
+	onRouteEvent        func(RouteEvent)
+	onRouteEventSeq     func(ev RouteEvent, installSeq uint64)
+	onPendingRouteEvent func(installSeq uint64, tier, endpoint string)
+	onRTTUpdated        func(time.Duration)
+	onWelcome           func(WelcomePayload)
+	onApproved          func()
+	onRevoked           func(error)
+	closeCtx            context.Context
+	closeCancel         context.CancelFunc
 
 	dialMu sync.Mutex
 
@@ -221,6 +223,7 @@ func NewTransport(cfg TransportConfig) (*Transport, error) {
 		onRouteChangedSeq:     cfg.OnRouteChangedSeq,
 		onRouteEvent:          cfg.OnRouteEvent,
 		onRouteEventSeq:       cfg.OnRouteEventSeq,
+		onPendingRouteEvent:   cfg.OnPendingRouteEvent,
 		onRTTUpdated:          cfg.OnRTTUpdated,
 		onWelcome:             cfg.OnWelcome,
 		onApproved:            cfg.OnApproved,
@@ -893,6 +896,7 @@ func (t *Transport) detachActiveSessionLocked(expected *Session) (detached *Sess
 	t.routeSeq = t.routeSeqClock.Add(1)
 	if !t.closed {
 		if err := sess.Err(); IsPhoneRevokedError(err) && sess.claimRevocationNotified() {
+			t.pendingUndeliveredEvent = nil
 			revCb = t.onRevoked
 			revErr = err
 		}
@@ -942,13 +946,16 @@ func (t *Transport) handleSessionRevoked(sess *Session, err error) {
 		if t.session == sess {
 			_, claimedCb, _ := t.detachActiveSessionLocked(sess)
 			if claimedCb != nil {
+				t.pendingUndeliveredEvent = nil
 				revCb = claimedCb
 			} else if sess.claimRevocationNotified() {
+				t.pendingUndeliveredEvent = nil
 				revCb = t.onRevoked
 			}
 		} else {
 			seq := sess.installedSeq()
 			if seq != 0 && seq == t.lastInstalledSessionSeq && sess.claimRevocationNotified() {
+				t.pendingUndeliveredEvent = nil
 				revCb = t.onRevoked
 			}
 		}
@@ -1139,6 +1146,32 @@ func routeTierRank(tier string) int {
 	}
 }
 
+// ClaimPendingRouteEvent atomically claims and clears the pending undelivered
+// transition event if and only if the Transport is open and still actively
+// installed on (installSeq, tier, endpoint) with a matching pending event.
+// When stale or closed, pendingUndeliveredEvent is left untouched so a newer
+// install can inherit and claim it. Safe to call while holding api.Client.mu
+// (strict lock order: api.Client.mu -> Transport.mu).
+func (t *Transport) ClaimPendingRouteEvent(installSeq uint64, tier, endpoint string) (RouteEvent, bool) {
+	if t == nil {
+		return RouteEvent{}, false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closed ||
+		t.routeInstallSeq != installSeq ||
+		t.activeTier != tier ||
+		t.activeEndpoint != endpoint ||
+		t.pendingUndeliveredEvent == nil ||
+		t.pendingUndeliveredEvent.ToTier != tier ||
+		t.pendingUndeliveredEvent.ToEndpoint != endpoint {
+		return RouteEvent{}, false
+	}
+	ev := *t.pendingUndeliveredEvent
+	t.pendingUndeliveredEvent = nil
+	return ev, true
+}
+
 type sessionInstallCallbacks struct {
 	transport      *Transport
 	suppressRoute  bool
@@ -1149,6 +1182,7 @@ type sessionInstallCallbacks struct {
 	installSeq     uint64
 	eventCb        func(RouteEvent)
 	eventSeqCb     func(ev RouteEvent, installSeq uint64)
+	pendingEventCb func(installSeq uint64, tier, endpoint string)
 	shouldEmitEv   bool
 	ev             RouteEvent
 	welcomeCb      func(WelcomePayload)
@@ -1188,28 +1222,27 @@ func (c *sessionInstallCallbacks) emit() {
 			}
 		}
 		if c.shouldEmitEv {
-			var claimedEv *RouteEvent
-			if c.transport == nil {
-				evCopy := c.ev
-				claimedEv = &evCopy
-			} else {
-				c.transport.mu.Lock()
-				if !c.transport.closed &&
-					c.transport.activeTier == c.tier &&
-					c.transport.activeEndpoint == c.endpoint &&
-					c.transport.routeInstallSeq == c.installSeq &&
-					c.transport.pendingUndeliveredEvent != nil {
-					evCopy := *c.transport.pendingUndeliveredEvent
-					claimedEv = &evCopy
-					c.transport.pendingUndeliveredEvent = nil
+			if c.pendingEventCb != nil {
+				// Deferred-claim mode: keep pendingUndeliveredEvent intact on
+				// Transport until the receiver validates freshness under its
+				// own lock and calls ClaimPendingRouteEvent (c.mu -> t.mu).
+				if isCurrent() {
+					c.pendingEventCb(c.installSeq, c.tier, c.endpoint)
 				}
-				c.transport.mu.Unlock()
-			}
-			if claimedEv != nil {
-				if c.eventSeqCb != nil {
-					c.eventSeqCb(*claimedEv, c.installSeq)
-				} else if c.eventCb != nil {
-					c.eventCb(*claimedEv)
+			} else {
+				var claimedEv *RouteEvent
+				if c.transport == nil {
+					evCopy := c.ev
+					claimedEv = &evCopy
+				} else if ev, ok := c.transport.ClaimPendingRouteEvent(c.installSeq, c.tier, c.endpoint); ok {
+					claimedEv = &ev
+				}
+				if claimedEv != nil {
+					if c.eventSeqCb != nil {
+						c.eventSeqCb(*claimedEv, c.installSeq)
+					} else if c.eventCb != nil {
+						c.eventCb(*claimedEv)
+					}
 				}
 			}
 		}
@@ -1423,6 +1456,7 @@ func (t *Transport) installSessionForCtx(
 	routeSeqCb := t.onRouteChangedSeq
 	eventCb := t.onRouteEvent
 	eventSeqCb := t.onRouteEventSeq
+	pendingEventCb := t.onPendingRouteEvent
 	welcomeCb := t.onWelcome
 	t.mu.Unlock()
 
@@ -1435,19 +1469,20 @@ func (t *Transport) installSessionForCtx(
 		go func() { _ = old.Close() }()
 	}
 	cbs := &sessionInstallCallbacks{
-		transport:     t,
-		suppressRoute: suppressRouteCallbacks,
-		routeCb:       routeCb,
-		routeSeqCb:    routeSeqCb,
-		tier:          tier,
-		endpoint:      endpoint,
-		installSeq:    installSeq,
-		eventCb:       eventCb,
-		eventSeqCb:    eventSeqCb,
-		shouldEmitEv:  cbsShouldEmitEv,
-		ev:            cbsEv,
-		welcomeCb:     welcomeCb,
-		welcome:       welcome,
+		transport:      t,
+		suppressRoute:  suppressRouteCallbacks,
+		routeCb:        routeCb,
+		routeSeqCb:     routeSeqCb,
+		tier:           tier,
+		endpoint:       endpoint,
+		installSeq:     installSeq,
+		eventCb:        eventCb,
+		eventSeqCb:     eventSeqCb,
+		pendingEventCb: pendingEventCb,
+		shouldEmitEv:   cbsShouldEmitEv,
+		ev:             cbsEv,
+		welcomeCb:      welcomeCb,
+		welcome:        welcome,
 	}
 	return true, emittedEv, installSeq, cbs, nil
 }

@@ -264,12 +264,16 @@ type Client struct {
 	preferredRoute           string
 	activeVia                string
 	activeEndpoint           string
+	committedTier            string
+	committedEndpoint        string
 	relayRoutesGen           uint64
 	routeInstallGen          uint64
 	directRouteGen           uint64
+	lastCommittedRelaySeq    uint64
 	lastEmittedRelayEventSeq uint64
 	relayTransitionPending   bool
 	pendingRelayEvent        *relaytransport.RouteEvent
+	closed                   bool
 	routeSeqClock            *atomic.Uint64
 	routeSeq                 uint64
 	mode                     AuthMode
@@ -588,11 +592,18 @@ func (c *Client) Close() error {
 	if c == nil {
 		return nil
 	}
-	if c.transport != nil {
-		c.transport.CloseIdleConnections()
+	c.mu.Lock()
+	c.closed = true
+	c.relayTransitionPending = false
+	c.pendingRelayEvent = nil
+	httpTr := c.transport
+	relayTr := c.relayTransport
+	c.mu.Unlock()
+	if httpTr != nil {
+		httpTr.CloseIdleConnections()
 	}
-	if c.relayTransport != nil {
-		return c.relayTransport.Close()
+	if relayTr != nil {
+		return relayTr.Close()
 	}
 	return nil
 }

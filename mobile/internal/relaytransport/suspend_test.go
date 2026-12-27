@@ -2669,3 +2669,442 @@ func TestR16DetachedSessionLate4403IgnoredAfterNewerInstall(t *testing.T) {
 		})
 	}
 }
+
+func TestR18RevocationClearsPendingEventWithoutReplayingOnNewerInstall(t *testing.T) {
+	for _, code := range []string{"PHONE_REMOVED", "PHONE_UNKNOWN"} {
+		t.Run(code, func(t *testing.T) {
+			hostKey, err := GenerateKeyPair()
+			if err != nil {
+				t.Fatal(err)
+			}
+			phoneKey, err := GenerateKeyPair()
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			lanGW := &mockGatewayServer{key: hostKey, handler: http.NotFoundHandler()}
+			lanSrv := lanGW.start(t)
+			lanWS := "ws" + strings.TrimPrefix(lanSrv.URL, "http")
+
+			deadSrv := httptest.NewServer(http.NotFoundHandler())
+			deadWS := "ws" + strings.TrimPrefix(deadSrv.URL, "http")
+			deadSrv.Close()
+
+			rejectFirst := make(chan struct{})
+			serverDone := make(chan struct{})
+			var connNum atomic.Int32
+			upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+			relaySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				conn, err := upgrader.Upgrade(w, r, nil)
+				if err != nil {
+					return
+				}
+				defer conn.Close()
+				n := connNum.Add(1)
+				wire := NewWSWire(conn)
+				hs, err := noise.NewHandshakeState(noise.Config{
+					CipherSuite: CipherSuite,
+					Pattern:     noise.HandshakeXK,
+					Initiator:   false,
+					Prologue:    Prologue(hostKey.Public),
+					StaticKeypair: noise.DHKey{
+						Private: hostKey.Private,
+						Public:  hostKey.Public,
+					},
+				})
+				if err != nil {
+					return
+				}
+				m1, err := wire.Read(r.Context())
+				if err != nil {
+					return
+				}
+				if _, _, _, err := hs.ReadMessage(nil, m1); err != nil {
+					return
+				}
+				m2, _, _, err := hs.WriteMessage(nil, nil)
+				if err != nil {
+					return
+				}
+				if err := wire.Write(r.Context(), m2); err != nil {
+					return
+				}
+				m3, err := wire.Read(r.Context())
+				if err != nil {
+					return
+				}
+				_, _, sendCipher, err := hs.ReadMessage(nil, m3)
+				if err != nil {
+					return
+				}
+				welcomeRaw, _ := json.Marshal(WelcomePayload{Type: "welcome", PhoneID: "phone_r18_rev"})
+				welcomeCT, err := sendCipher.Encrypt(nil, nil, welcomeRaw)
+				if err != nil {
+					return
+				}
+				if err := wire.Write(r.Context(), welcomeCT); err != nil {
+					return
+				}
+				if n == 1 {
+					<-rejectFirst
+					_ = conn.WriteControl(
+						websocket.CloseMessage,
+						websocket.FormatCloseMessage(CloseRefused, code),
+						time.Now().Add(time.Second),
+					)
+				}
+				select {
+				case <-serverDone:
+				case <-r.Context().Done():
+				case <-time.After(5 * time.Second):
+				}
+			}))
+			defer relaySrv.Close()
+			defer close(serverDone)
+			relayWS := "ws" + strings.TrimPrefix(relaySrv.URL, "http")
+
+			var (
+				evMu          sync.Mutex
+				relayEvents   []RouteEvent
+				revokedCount  atomic.Int32
+				pauseRelayA   atomic.Bool
+				pausedOnce    sync.Once
+				releaseOnce   sync.Once
+				revokedSignal = make(chan struct{}, 4)
+			)
+			pausedA := make(chan struct{})
+			releaseA := make(chan struct{})
+			defer releaseOnce.Do(func() { close(releaseA) })
+
+			tr, err := NewTransport(TransportConfig{
+				HostPublicKey:     hostKey.Public,
+				PhoneKey:          phoneKey,
+				LANEndpoints:      []string{lanWS},
+				RelayEndpoints:    []string{relayWS},
+				PreferredRoute:    RouteAuto,
+				KeepaliveInterval: -1,
+				OnRouteChanged: func(tier, endpoint string) {
+					if tier == RouteRelay && endpoint == relayWS && pauseRelayA.Load() {
+						pausedOnce.Do(func() {
+							close(pausedA)
+							<-releaseA
+						})
+					}
+				},
+				OnRouteEvent: func(ev RouteEvent) {
+					if ev.ToTier == RouteRelay {
+						evMu.Lock()
+						relayEvents = append(relayEvents, ev)
+						evMu.Unlock()
+					}
+				},
+				OnRevoked: func(error) {
+					revokedCount.Add(1)
+					select {
+					case revokedSignal <- struct{}{}:
+					default:
+					}
+				},
+			})
+			if err != nil {
+				t.Fatalf("NewTransport: %v", err)
+			}
+			defer func() { _ = tr.Close() }()
+
+			// Step 1: Connect initially on LAN.
+			if _, err := tr.EnsureConnected(context.Background()); err != nil {
+				t.Fatalf("%s: initial LAN connect: %v", code, err)
+			}
+			if tier, _ := tr.ActiveRoute(); tier != RouteLAN {
+				t.Fatalf("%s: expected initial LAN tier, got %q", code, tier)
+			}
+
+			// Step 2: Fail LAN -> Relay A installs and pauses inside OnRouteChanged before OnRouteEvent.
+			tr.UpdateEndpoints([]string{deadWS}, nil, nil)
+			pauseRelayA.Store(true)
+			probeADone := make(chan error, 1)
+			go func() {
+				_, _, pErr := tr.ProbeAndSelect(context.Background())
+				probeADone <- pErr
+			}()
+			select {
+			case <-pausedA:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("%s: timed out waiting for Relay A to pause in OnRouteChanged", code)
+			}
+
+			// Step 3: Send real WS 4403 on active A; wait for OnRevoked == 1 and Session() == nil.
+			close(rejectFirst)
+			select {
+			case <-revokedSignal:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("%s: timed out waiting for OnRevoked", code)
+			}
+			deadline := time.Now().Add(5 * time.Second)
+			for tr.Session() != nil {
+				if time.Now().After(deadline) {
+					t.Fatalf("%s: timed out waiting for Session() == nil after 4403", code)
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+
+			// Step 4: Install same-endpoint Relay B -> MUST NOT inherit/replay pre-revocation event!
+			pauseRelayA.Store(false)
+			sessB, err := tr.EnsureConnected(context.Background())
+			if err != nil {
+				t.Fatalf("%s: EnsureConnected(B) after 4403 failed: %v", code, err)
+			}
+			if sessB == nil || sessB.RouteLabel() != RouteRelay {
+				t.Fatalf("%s: expected Relay session B, got %v", code, sessB)
+			}
+
+			// Step 5: Release paused A -> 0 pre-revocation events emitted!
+			releaseOnce.Do(func() { close(releaseA) })
+			<-probeADone
+
+			if got := revokedCount.Load(); got != 1 {
+				t.Fatalf("%s: expected OnRevoked == 1, got %d", code, got)
+			}
+			evMu.Lock()
+			gotRelayEvs := append([]RouteEvent(nil), relayEvents...)
+			evMu.Unlock()
+			if len(gotRelayEvs) != 0 {
+				t.Fatalf("%s: pre-revocation Relay event replayed onto post-revocation install B: %+v", code, gotRelayEvs)
+			}
+		})
+	}
+
+	t.Run("stale_detached_4403_preserves_newer_pending_event", func(t *testing.T) {
+		hostKey, err := GenerateKeyPair()
+		if err != nil {
+			t.Fatal(err)
+		}
+		phoneKey, err := GenerateKeyPair()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		rejectA := make(chan struct{})
+		serverDone := make(chan struct{})
+		upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+		relaySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			conn, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			wire := NewWSWire(conn)
+			hs, err := noise.NewHandshakeState(noise.Config{
+				CipherSuite: CipherSuite,
+				Pattern:     noise.HandshakeXK,
+				Initiator:   false,
+				Prologue:    Prologue(hostKey.Public),
+				StaticKeypair: noise.DHKey{
+					Private: hostKey.Private,
+					Public:  hostKey.Public,
+				},
+			})
+			if err != nil {
+				return
+			}
+			m1, err := wire.Read(r.Context())
+			if err != nil {
+				return
+			}
+			if _, _, _, err := hs.ReadMessage(nil, m1); err != nil {
+				return
+			}
+			m2, _, _, err := hs.WriteMessage(nil, nil)
+			if err != nil {
+				return
+			}
+			if err := wire.Write(r.Context(), m2); err != nil {
+				return
+			}
+			m3, err := wire.Read(r.Context())
+			if err != nil {
+				return
+			}
+			_, _, sendCipher, err := hs.ReadMessage(nil, m3)
+			if err != nil {
+				return
+			}
+			welcomeRaw, _ := json.Marshal(WelcomePayload{Type: "welcome", PhoneID: "phone_r18_stale_preserve"})
+			welcomeCT, err := sendCipher.Encrypt(nil, nil, welcomeRaw)
+			if err != nil {
+				return
+			}
+			if err := wire.Write(r.Context(), welcomeCT); err != nil {
+				return
+			}
+			<-rejectA
+			_ = conn.WriteControl(
+				websocket.CloseMessage,
+				websocket.FormatCloseMessage(CloseRefused, "PHONE_REMOVED"),
+				time.Now().Add(time.Second),
+			)
+			select {
+			case <-serverDone:
+			case <-r.Context().Done():
+			case <-time.After(5 * time.Second):
+			}
+		}))
+		defer relaySrv.Close()
+		defer close(serverDone)
+
+		lanGW := &mockGatewayServer{key: hostKey, handler: http.NotFoundHandler()}
+		lanSrv := lanGW.start(t)
+		lanWS := "ws" + strings.TrimPrefix(lanSrv.URL, "http")
+		relayWS := "ws" + strings.TrimPrefix(relaySrv.URL, "http")
+
+		var (
+			revokedCount atomic.Int32
+			lanEvents    atomic.Int32
+			pauseB       atomic.Bool
+			pausedBOnce  sync.Once
+			releaseBOnce sync.Once
+			releaseAOnce sync.Once
+		)
+		pausedB := make(chan struct{})
+		releaseB := make(chan struct{})
+		releaseAClose := make(chan struct{})
+		defer releaseBOnce.Do(func() { close(releaseB) })
+		defer releaseAOnce.Do(func() { close(releaseAClose) })
+
+		tr, err := NewTransport(TransportConfig{
+			HostPublicKey:     hostKey.Public,
+			PhoneKey:          phoneKey,
+			RelayEndpoints:    []string{relayWS},
+			PreferredRoute:    RouteAuto,
+			KeepaliveInterval: -1,
+			OnRouteChanged: func(tier, endpoint string) {
+				if tier == RouteLAN && endpoint == lanWS && pauseB.Load() {
+					pausedBOnce.Do(func() {
+						close(pausedB)
+						<-releaseB
+					})
+				}
+			},
+			OnRouteEvent: func(ev RouteEvent) {
+				if ev.ToTier == RouteLAN && ev.ToEndpoint == lanWS {
+					lanEvents.Add(1)
+				}
+			},
+			OnRevoked: func(error) {
+				revokedCount.Add(1)
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewTransport: %v", err)
+		}
+		defer func() { _ = tr.Close() }()
+
+		conn, resp, err := websocket.DefaultDialer.Dial(relayWS, nil)
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		if err != nil {
+			t.Fatalf("Dial ws: %v", err)
+		}
+		wire := NewWSWire(conn)
+		closeHandlerEntered := make(chan struct{})
+		var enteredOnce sync.Once
+		conn.SetCloseHandler(func(c int, text string) error {
+			_ = conn.WriteControl(
+				websocket.CloseMessage,
+				websocket.FormatCloseMessage(c, ""),
+				time.Now().Add(time.Second),
+			)
+			enteredOnce.Do(func() { close(closeHandlerEntered) })
+			select {
+			case <-releaseAClose:
+			case <-time.After(5 * time.Second):
+			}
+			return nil
+		})
+
+		var (
+			sessMu  sync.Mutex
+			sessRef *Session
+		)
+		sessA, err := Dial(context.Background(), DialConfig{
+			Wire:              wire,
+			HostPublicKey:     hostKey.Public,
+			PhoneKey:          phoneKey,
+			RouteLabel:        RouteRelay,
+			EndpointURL:       relayWS,
+			KeepaliveInterval: -1,
+			OnClosed: func(s *Session) {
+				sessMu.Lock()
+				if sessRef == nil {
+					sessRef = s
+				}
+				sessMu.Unlock()
+				tr.onSessionClosed(s)
+			},
+			OnRevoked: func(err error) {
+				sessMu.Lock()
+				s := sessRef
+				sessMu.Unlock()
+				tr.handleSessionRevoked(s, err)
+			},
+		})
+		if err != nil {
+			t.Fatalf("Dial A: %v", err)
+		}
+		sessMu.Lock()
+		sessRef = sessA
+		sessMu.Unlock()
+		if !tr.installSessionWithReason(sessA, RouteRelay, relayWS, "connect", false) {
+			t.Fatal("installSessionWithReason(A) failed")
+		}
+
+		// Detach A via write error while A is gated inside raw 4403 close handler.
+		close(rejectA)
+		select {
+		case <-closeHandlerEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for A close handler")
+		}
+		_ = sessA.Ping(context.Background())
+		select {
+		case <-sessA.ctx.Done():
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for A write-error detach")
+		}
+
+		// Install healthy LAN session B and pause B in OnRouteChanged BEFORE B emits its RouteEvent.
+		tr.UpdateEndpoints([]string{lanWS}, nil, nil)
+		pauseB.Store(true)
+		bDone := make(chan error, 1)
+		go func() {
+			_, bErr := tr.EnsureConnected(context.Background())
+			bDone <- bErr
+		}()
+		select {
+		case <-pausedB:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for B to pause in OnRouteChanged")
+		}
+
+		// Release stale detached A -> A delivers late 4403 while B's pending event is still unclaimed!
+		releaseAOnce.Do(func() { close(releaseAClose) })
+		select {
+		case <-sessA.Closed():
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for A to close")
+		}
+
+		// Release B -> B's pending LAN RouteEvent MUST still be intact and delivered once!
+		releaseBOnce.Do(func() { close(releaseB) })
+		if err := <-bDone; err != nil {
+			t.Fatalf("EnsureConnected(B) failed: %v", err)
+		}
+		if got := revokedCount.Load(); got != 0 {
+			t.Fatalf("expected stale detached 4403 to be ignored, got revokedCount=%d", got)
+		}
+		if got := lanEvents.Load(); got != 1 {
+			t.Fatalf("stale detached 4403 cleared newer session B's pending RouteEvent: lanEvents=%d, want 1", got)
+		}
+	})
+}
