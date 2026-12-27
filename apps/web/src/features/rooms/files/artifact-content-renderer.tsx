@@ -1,7 +1,8 @@
 import { PreviewZoom } from "./preview-zoom-lingerx";
 import { MinusSignIcon, PlusSignIcon } from "@hugeicons/core-free-icons";
 import { Icon } from "@/components/ui/icon";
-import { useEffect, useRef, useState } from "react";
+import { Spinner } from "@/components/ui/spinner";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 
 import { translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
@@ -11,7 +12,14 @@ import { renderMermaidSvg } from "../mermaid-preview-adapter";
 import { MermaidSvgPreview } from "../mermaid-svg-preview";
 import { filePreviewMessages as m } from "./file-preview.messages";
 
+const HtmlArtifactWorkbench = lazy(async () => {
+  const module =
+    await import("./html-artifact-workbench-lingerx/html-artifact-workbench");
+  return { default: module.HtmlArtifactWorkbench };
+});
+
 export interface ArtifactContentRendererProps {
+  documentId?: string;
   filename: string;
   kind: Exclude<
     ArtifactRendererKind,
@@ -22,9 +30,11 @@ export interface ArtifactContentRendererProps {
   previewRefreshKey?: number;
   previewUrl?: string;
   textContent?: string;
+  versionId?: string;
 }
 
 export function ArtifactContentRenderer({
+  documentId,
   filename,
   kind,
   objectUrl,
@@ -32,6 +42,7 @@ export function ArtifactContentRenderer({
   previewRefreshKey,
   previewUrl,
   textContent,
+  versionId,
 }: ArtifactContentRendererProps) {
   const t = useT();
   if (kind === "text") {
@@ -46,16 +57,40 @@ export function ArtifactContentRenderer({
   }
 
   if (kind === "html") {
-    if (previewUrl) {
+    if (previewUrl || versionId || documentId) {
       return (
-        <PreviewZoom key={`${previewUrl}:${previewRefreshKey ?? 0}`}>
-          <iframe
-            className="block h-full min-h-0 w-full border-0 bg-app-surface"
-            sandbox="allow-scripts"
-            src={previewUrl}
-            title={t(m.previewFile, { name: filename })}
+        <Suspense
+          fallback={
+            previewUrl ? (
+              <PreviewZoom key={`${previewUrl}:${previewRefreshKey ?? 0}`}>
+                <iframe
+                  className="block h-full min-h-0 w-full border-0 bg-app-surface"
+                  sandbox="allow-scripts"
+                  src={previewUrl}
+                  title={t(m.previewFile, { name: filename })}
+                />
+              </PreviewZoom>
+            ) : (
+              <div
+                className="flex h-full items-center justify-center gap-2 text-sm text-app-subtle"
+                role="status"
+              >
+                <Spinner size={16} />
+                {t(m.loadingRenderer)}
+              </div>
+            )
+          }
+        >
+          <HtmlArtifactWorkbench
+            documentId={documentId}
+            filename={filename}
+            key={`${documentId ?? filename}:${versionId ?? ""}:${previewUrl ?? ""}:${previewRefreshKey ?? 0}`}
+            previewRefreshKey={previewRefreshKey}
+            previewUrl={previewUrl}
+            textContent={textContent}
+            versionId={versionId}
           />
-        </PreviewZoom>
+        </Suspense>
       );
     }
     return (
