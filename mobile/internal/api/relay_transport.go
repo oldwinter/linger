@@ -399,6 +399,12 @@ func (c *Client) RouteStateSnapshot() ClientRouteSnapshot {
 	}
 	tier := tierForDirectVia(via)
 	encrypted := strings.HasPrefix(strings.ToLower(ep), "https://") || strings.HasPrefix(strings.ToLower(ep), "wss://")
+	totalUpgrades := upgrades
+	totalDowngrades := downgrades
+	if relayTr != nil && c.mode != AuthModeRelay {
+		totalUpgrades += relayDiag.UpgradeCount
+		totalDowngrades += relayDiag.DowngradeCount
+	}
 	diag := relaytransport.RouteDiagnostics{
 		ActiveTier:        tier,
 		ActiveEndpoint:    ep,
@@ -406,8 +412,8 @@ func (c *Client) RouteStateSnapshot() ClientRouteSnapshot {
 		EndToEndEncrypted: encrypted,
 		SPKIPinned:        encrypted && tlsPinned,
 		RTTMs:             lastRTT.Milliseconds(),
-		UpgradeCount:      upgrades,
-		DowngradeCount:    downgrades,
+		UpgradeCount:      totalUpgrades,
+		DowngradeCount:    totalDowngrades,
 		UpdatedAt:         updatedAt,
 	}
 	if diag.SPKIPinned {
@@ -884,6 +890,8 @@ func (c *Client) probeThreeTier(ctx context.Context, lanTimeout time.Duration) (
 		noiseTier       string
 		noiseEndpoint   string
 		noiseInstallSeq uint64
+		trDiagBefore    relaytransport.RouteDiagnostics
+		hasTrDiagBefore bool
 	)
 
 	res, err := discovery.ResolveFourTierEndpoint(
@@ -895,6 +903,8 @@ func (c *Client) probeThreeTier(ctx context.Context, lanTimeout time.Duration) (
 		pref,
 		func(pCtx context.Context, target discovery.EndpointTarget) error {
 			if target.Via == discovery.RouteRelay {
+				trDiagBefore, _ = relayTr.DiagnosticsWithSeq()
+				hasTrDiagBefore = true
 				var probeErr error
 				noiseTier, noiseEndpoint, noiseInstallSeq, probeErr = relayTr.ProbeAndSelectWithSeq(pCtx)
 				return probeErr
@@ -974,13 +984,23 @@ func (c *Client) probeThreeTier(ctx context.Context, lanTimeout time.Duration) (
 			if liveDiag.LastTransition != nil && !ts.After(liveDiag.LastTransition.Timestamp) {
 				ts = liveDiag.LastTransition.Timestamp.Add(time.Nanosecond)
 			}
+			trDowngradeDelta := 0
+			trUpgradeDelta := 0
+			if hasTrDiagBefore {
+				trDowngradeDelta = liveDiag.DowngradeCount - trDiagBefore.DowngradeCount
+				trUpgradeDelta = liveDiag.UpgradeCount - trDiagBefore.UpgradeCount
+			}
 			kind := relaytransport.RouteTransitionSwitch
 			if directTierRank(newTier) > directTierRank(prevTier) {
 				kind = relaytransport.RouteTransitionDowngrade
-				c.downgradeCount++
+				if trDowngradeDelta <= 0 {
+					c.downgradeCount++
+				}
 			} else if directTierRank(newTier) < directTierRank(prevTier) {
 				kind = relaytransport.RouteTransitionUpgrade
-				c.upgradeCount++
+				if trUpgradeDelta <= 0 {
+					c.upgradeCount++
+				}
 			}
 			rttMs := liveDiag.RTTMs
 			if rttMs <= 0 {
@@ -1010,10 +1030,15 @@ func (c *Client) probeThreeTier(ctx context.Context, lanTimeout time.Duration) (
 			shouldCheckPendingRelayEvent = true
 			now = ts
 		} else if c.relayTransitionPending && c.pendingRelayEvent != nil {
-			// A prior concurrent Direct->Relay commit has not yet delivered its
-			// transition event (e.g. paused in onRouteChanged); carry it forward
-			// so this superseding same-endpoint commit delivers it once.
-			shouldCheckPendingRelayEvent = true
+			if c.pendingRelayEvent.ToTier == newTier && c.pendingRelayEvent.ToEndpoint == noiseEndpoint {
+				// A prior concurrent Direct->Relay commit has not yet delivered its
+				// transition event (e.g. paused in onRouteChanged); carry it forward
+				// so this superseding same-endpoint commit delivers it once.
+				shouldCheckPendingRelayEvent = true
+			} else {
+				c.relayTransitionPending = false
+				c.pendingRelayEvent = nil
+			}
 		}
 		c.lastRTT = res.RTT
 		c.routeUpdatedAt = now

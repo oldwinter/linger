@@ -156,6 +156,7 @@ type Transport struct {
 	routeSeq                uint64
 	lastRTT                 time.Duration
 	lastTransition          *RouteEvent
+	pendingUndeliveredEvent *RouteEvent
 	upgradeCount            int
 	downgradeCount          int
 	updatedAt               time.Time
@@ -524,6 +525,7 @@ func (t *Transport) SetRelayRoutes(manual string, urls []string) bool {
 		t.routeSeq = t.routeSeqClock.Add(1)
 	}
 	t.activeTier, t.activeEndpoint = "", ""
+	t.pendingUndeliveredEvent = nil
 	t.routeInstallSeq = t.routeSeq
 	t.mu.Unlock()
 	if revCb != nil {
@@ -1185,11 +1187,30 @@ func (c *sessionInstallCallbacks) emit() {
 				c.routeCb(c.tier, c.endpoint)
 			}
 		}
-		if c.shouldEmitEv && isCurrent() {
-			if c.eventSeqCb != nil {
-				c.eventSeqCb(c.ev, c.installSeq)
-			} else if c.eventCb != nil {
-				c.eventCb(c.ev)
+		if c.shouldEmitEv {
+			var claimedEv *RouteEvent
+			if c.transport == nil {
+				evCopy := c.ev
+				claimedEv = &evCopy
+			} else {
+				c.transport.mu.Lock()
+				if !c.transport.closed &&
+					c.transport.activeTier == c.tier &&
+					c.transport.activeEndpoint == c.endpoint &&
+					c.transport.routeInstallSeq == c.installSeq &&
+					c.transport.pendingUndeliveredEvent != nil {
+					evCopy := *c.transport.pendingUndeliveredEvent
+					claimedEv = &evCopy
+					c.transport.pendingUndeliveredEvent = nil
+				}
+				c.transport.mu.Unlock()
+			}
+			if claimedEv != nil {
+				if c.eventSeqCb != nil {
+					c.eventSeqCb(*claimedEv, c.installSeq)
+				} else if c.eventCb != nil {
+					c.eventCb(*claimedEv)
+				}
 			}
 		}
 	}
@@ -1251,6 +1272,7 @@ func (t *Transport) installSessionForCtx(
 			_, revCb, revErr := t.detachActiveSessionLocked(old)
 			t.activeTier = ""
 			t.activeEndpoint = ""
+			t.pendingUndeliveredEvent = nil
 			t.routeInstallSeq = t.routeSeq
 			t.mu.Unlock()
 			revCbs := &sessionInstallCallbacks{
@@ -1368,9 +1390,29 @@ func (t *Transport) installSessionForCtx(
 		Timestamp:             now,
 	}
 	shouldEmitEvent := prevTier != tier || prevEndpoint != endpoint || reason == "try_lan_upgrade" || t.lastTransition == nil
+	cbsShouldEmitEv := shouldEmitEvent
+	cbsEv := ev
 	if shouldEmitEvent {
 		evCopy := ev
 		t.lastTransition = &evCopy
+		if !suppressRouteCallbacks {
+			pendingCopy := ev
+			t.pendingUndeliveredEvent = &pendingCopy
+		} else {
+			t.pendingUndeliveredEvent = nil
+		}
+	} else if !suppressRouteCallbacks &&
+		t.pendingUndeliveredEvent != nil &&
+		t.pendingUndeliveredEvent.ToTier == tier &&
+		t.pendingUndeliveredEvent.ToEndpoint == endpoint {
+		// A prior concurrent install on this same route has not yet delivered
+		// its transition event (e.g. paused in OnRouteChanged). Carry it into
+		// this superseding install's callbacks so it is delivered exactly once.
+		cbsShouldEmitEv = true
+		cbsEv = *t.pendingUndeliveredEvent
+	} else if t.pendingUndeliveredEvent != nil &&
+		(t.pendingUndeliveredEvent.ToTier != tier || t.pendingUndeliveredEvent.ToEndpoint != endpoint) {
+		t.pendingUndeliveredEvent = nil
 	}
 
 	// Apply current suspend state atomically under t.mu (Session.SetSuspended
@@ -1402,8 +1444,8 @@ func (t *Transport) installSessionForCtx(
 		installSeq:    installSeq,
 		eventCb:       eventCb,
 		eventSeqCb:    eventSeqCb,
-		shouldEmitEv:  shouldEmitEvent,
-		ev:            ev,
+		shouldEmitEv:  cbsShouldEmitEv,
+		ev:            cbsEv,
 		welcomeCb:     welcomeCb,
 		welcome:       welcome,
 	}
@@ -1465,6 +1507,7 @@ func (t *Transport) Close() error {
 	t.closed = true
 	t.activeTier = ""
 	t.activeEndpoint = ""
+	t.pendingUndeliveredEvent = nil
 	t.lastRTT = 0
 	if sess == nil {
 		t.routeSeq = t.routeSeqClock.Add(1)

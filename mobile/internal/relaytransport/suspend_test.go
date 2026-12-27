@@ -2468,6 +2468,7 @@ func TestR16DetachedSessionLate4403IgnoredAfterNewerInstall(t *testing.T) {
 			}
 
 			rejectCh := make(chan struct{})
+			serverDone := make(chan struct{})
 			upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
 			relaySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				conn, err := upgrader.Upgrade(w, r, nil)
@@ -2525,9 +2526,14 @@ func TestR16DetachedSessionLate4403IgnoredAfterNewerInstall(t *testing.T) {
 					websocket.FormatCloseMessage(CloseRefused, code),
 					time.Now().Add(time.Second),
 				)
-				time.Sleep(300 * time.Millisecond)
+				select {
+				case <-serverDone:
+				case <-r.Context().Done():
+				case <-time.After(5 * time.Second):
+				}
 			}))
 			defer relaySrv.Close()
+			defer close(serverDone)
 
 			lanGW := &mockGatewayServer{key: hostKey, handler: http.NotFoundHandler()}
 			lanSrv := lanGW.start(t)
@@ -2559,8 +2565,14 @@ func TestR16DetachedSessionLate4403IgnoredAfterNewerInstall(t *testing.T) {
 			}
 			wire := NewWSWire(conn)
 			closeHandlerEntered := make(chan struct{})
-			var enteredOnce sync.Once
-			// Raw conn.SetCloseHandler bypassing WSWire.SetCloseHandler sleeps 100ms.
+			bInstalled := make(chan struct{})
+			var (
+				enteredOnce    sync.Once
+				bInstalledOnce sync.Once
+			)
+			defer bInstalledOnce.Do(func() { close(bInstalled) })
+			// Raw conn.SetCloseHandler bypassing WSWire.SetCloseHandler gates
+			// deterministically on bInstalled before letting A return 4403.
 			conn.SetCloseHandler(func(c int, text string) error {
 				_ = conn.WriteControl(
 					websocket.CloseMessage,
@@ -2568,7 +2580,10 @@ func TestR16DetachedSessionLate4403IgnoredAfterNewerInstall(t *testing.T) {
 					time.Now().Add(time.Second),
 				)
 				enteredOnce.Do(func() { close(closeHandlerEntered) })
-				time.Sleep(100 * time.Millisecond)
+				select {
+				case <-bInstalled:
+				case <-time.After(5 * time.Second):
+				}
 				return nil
 			})
 
@@ -2608,8 +2623,8 @@ func TestR16DetachedSessionLate4403IgnoredAfterNewerInstall(t *testing.T) {
 				t.Fatal("installSessionWithReason(A) failed")
 			}
 
-			// Trigger 4403 on A -> concurrent Ping detaches A at 50ms while A is still
-			// sleeping in the 100ms raw close handler.
+			// Trigger 4403 on A -> concurrent Ping detaches A at 50ms while A is
+			// gated in the raw close handler waiting for B to install.
 			close(rejectCh)
 			select {
 			case <-closeHandlerEntered:
@@ -2635,7 +2650,9 @@ func TestR16DetachedSessionLate4403IgnoredAfterNewerInstall(t *testing.T) {
 				t.Fatalf("%s: expected new healthy LAN session B, got %p tier=%q", code, sessB, sessB.RouteLabel())
 			}
 
-			// Wait for A's 100ms raw close handler to finish and deliver late 4403.
+			// Release A's raw close handler deterministically after B is installed
+			// so A finishes decoding its late 4403.
+			bInstalledOnce.Do(func() { close(bInstalled) })
 			select {
 			case <-sessA.Closed():
 			case <-time.After(5 * time.Second):
