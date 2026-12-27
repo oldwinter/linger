@@ -71,6 +71,7 @@ import {
   type SpawnDaemonLaunchOptions,
 } from "./computer-daemon.js";
 import { ConfigStore } from "./config.js";
+import { DeferredBackgroundUpgradeCoordinator } from "./deferred-background-upgrade.js";
 import { LocalServerModule } from "./local-server.js";
 import { EventBus, type ModuleContext } from "./modules.js";
 import { openDaemonProxy } from "./system-proxy.js";
@@ -6216,6 +6217,27 @@ setInterval(() => {}, 10_000);
         readonly emitStatus: (gatewayState: string) => void;
       }> = [];
 
+      const warnEvents: string[] = [];
+      const warnWaiters: Array<() => void> = [];
+      const log = {
+        info: vi.fn(),
+        warn: vi.fn((event: string) => {
+          warnEvents.push(event);
+          for (const notify of warnWaiters.splice(0)) notify();
+        }),
+        error: vi.fn(),
+      };
+      const waitForWarnCount = async (
+        event: string,
+        count: number,
+      ): Promise<void> => {
+        while (warnEvents.filter((name) => name === event).length < count) {
+          await new Promise<void>((resolve) => {
+            warnWaiters.push(resolve);
+          });
+        }
+      };
+
       const daemon = new ComputerDaemonModule({
         directory: path.join(dir, "computer"),
         credentials,
@@ -6272,7 +6294,7 @@ setInterval(() => {}, 10_000);
       await daemon.start({
         config,
         bus,
-        log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+        log,
         get: () => {
           throw new Error("not used");
         },
@@ -6293,8 +6315,12 @@ setInterval(() => {}, 10_000);
       });
       bus.emit("computer.changed", "cmp_r3_p1_3");
 
-      // Wait past stopGraceMs + killFallbackMs so #terminate() hits exit timeout.
-      await new Promise((r) => setTimeout(r, 90));
+      // Deterministically await observed termination timeout and blocked-restart events.
+      await waitForWarnCount("computer_daemon.kill_timeout", 1);
+      await waitForWarnCount(
+        "computer_daemon.launch_blocked_unconfirmed_standalone",
+        1,
+      );
       // MUST NOT spawn a replacement managed daemon while old standalone is still alive!
       expect(spawned).toHaveLength(1);
       expect(daemon.isBridgeConnected()).toBe(false);
@@ -6302,11 +6328,14 @@ setInterval(() => {}, 10_000);
       // Explicit waitForManagedDaemonForUpgrade and repeated computer.changed MUST ALSO stay blocked.
       expect(await daemon.waitForManagedDaemonForUpgrade(60)).toBe("not_ready");
       bus.emit("computer.changed", "cmp_r3_p1_3");
-      await new Promise((r) => setTimeout(r, 40));
+      await waitForWarnCount(
+        "computer_daemon.launch_blocked_unconfirmed_standalone",
+        2,
+      );
       expect(spawned).toHaveLength(1);
 
       // Once old standalone confirms OS exit, stopStandaloneGateway succeeds and
-      // waitForManagedDaemonForUpgrade launches the replacement managed daemon cleanly.
+      // waitForManagedDaemonForUpgrade launches strictly a single replacement managed daemon.
       spawned[0]!.emitOsExit(0);
       await expect(
         daemon.stopStandaloneGateway("standalone_upgrade_complete"),
@@ -6317,6 +6346,8 @@ setInterval(() => {}, 10_000);
       expect(spawned[1]!.launchOptions?.standaloneGateway).toBeUndefined();
       spawned[1]!.emitStatus("connected");
       expect(await waitManaged).toBe("ready");
+      await new Promise((r) => setImmediate(r));
+      expect(spawned).toHaveLength(2);
 
       await daemon.stop("quit");
     } finally {
@@ -7164,6 +7195,478 @@ setInterval(() => {}, 10_000);
       });
       expect(await waitManagedB).toBe("ready");
       await daemonB.stop("quit");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps explicit binary rotation intact across readiness timeouts and rejects cancelled or skipped rotations without invoking deferred upgrade completion (R5 P1)", async () => {
+    const dir = mkdtempSync(
+      path.join(os.tmpdir(), "linger-r5-p1-rotation-isolation-"),
+    );
+    try {
+      // Part A: Explicit binary rotation stalled in resolveLingerHome after prior
+      // child exit must NOT be cancelled by a concurrent 75 ms readiness timeout,
+      // and must recover cleanly with a live replacement child once released.
+      const socketA = path.join(dir, "rot-a.sock");
+      const configA = new ConfigStore(path.join(dir, "config-a.json"), {
+        appMode: "full",
+        computerId: "cmp_r5_p1_a",
+        tenantId: "tenant_1",
+      });
+      const credsA = new CredentialStore(path.join(dir, "cred-a.json"));
+      credsA.write({
+        computerId: "cmp_r5_p1_a",
+        gatewayUrl: "wss://linger.example/v1/runner-gateway",
+        token: TOKEN,
+      });
+      const busA = new EventBus();
+      const attachedA = new FakeSocketChild("attached-a", {});
+      const spawnedA: FakeSocketChild[] = [];
+      let resolveHomeA!: (value: string | undefined) => void;
+      let resolveHomeEnteredA!: () => void;
+      const homeEnteredA = new Promise<void>((resolve) => {
+        resolveHomeEnteredA = resolve;
+      });
+      const homeGateA = new Promise<string | undefined>((resolve) => {
+        resolveHomeA = resolve;
+      });
+      const daemonA = new ComputerDaemonModule({
+        directory: path.join(dir, "computer-a"),
+        credentials: credsA,
+        env: {},
+        detachedSocket: true,
+        desktopSocketPath: socketA,
+        platform: "darwin",
+        expectedAppVersion: "0.6.0",
+        deferBinaryRotationToCoordinator: true,
+        attachSocket: async () => {
+          setImmediate(() =>
+            attachedA.status("connected", 0, 0, {
+              pid: 7101,
+              computer_id: "cmp_r5_p1_a",
+              app_version: "0.5.9",
+              bridge_protocol_version: 1,
+            }),
+          );
+          return attachedA;
+        },
+        resolveLingerHome: () => {
+          resolveHomeEnteredA();
+          return homeGateA;
+        },
+        spawn: (configFile, env, launchOptions) => {
+          const child = new FakeSocketChild(configFile, env, launchOptions);
+          spawnedA.push(child);
+          return child;
+        },
+      });
+      const commitSeedA = vi.fn(async () => {});
+      const onSwitchCompletedA = vi.fn(async () => {});
+      const coordinatorA = new DeferredBackgroundUpgradeCoordinator({
+        idleDebounceMs: 30_000,
+        rotateDaemonBinary: async () => {
+          await daemonA.rotateToExpectedBinaryNow();
+        },
+        commitDeferredSeed: commitSeedA,
+        onSwitchCompleted: onSwitchCompletedA,
+      });
+      const ctxA: ModuleContext = {
+        config: configA,
+        bus: busA,
+        log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+        get: <T>(name: string): T => {
+          if (name === "ComputerDaemon") return daemonA as unknown as T;
+          throw new Error(`unexpected module: ${name}`);
+        },
+      };
+      await daemonA.start(ctxA);
+      await vi.waitFor(() =>
+        expect(daemonA.pendingBinaryRotation()).toBe(true),
+      );
+      await coordinatorA.start(ctxA);
+      coordinatorA.registerPending({
+        component: "seed",
+        runningVersion: "0.5.9",
+        targetVersion: "0.6.0",
+      });
+
+      let switchSettledA = false;
+      const switchPromiseA = coordinatorA.forceSwitchNow().then((result) => {
+        switchSettledA = true;
+        return result;
+      });
+
+      await vi.waitFor(() => expect(attachedA.stopped).toBe(true));
+      await homeEnteredA;
+      expect(spawnedA).toHaveLength(0);
+      expect(daemonA.isBridgeConnected()).toBe(false);
+
+      // Concurrent bounded 75 ms readiness wait times out -> MUST NOT cancel rotation.
+      const t0 = Date.now();
+      const readinessA = await daemonA.waitForManagedDaemonForUpgrade(75);
+      expect(readinessA).toBe("not_ready");
+      expect(Date.now() - t0).toBeLessThan(350);
+
+      // Rotation must still be pending (neither cancelled nor prematurely resolved).
+      await new Promise((r) => setTimeout(r, 25));
+      expect(switchSettledA).toBe(false);
+      expect(commitSeedA).not.toHaveBeenCalled();
+      expect(onSwitchCompletedA).not.toHaveBeenCalled();
+      expect(coordinatorA.hasPendingUpgrade()).toBe(true);
+      expect(spawnedA).toHaveLength(0);
+
+      // Releasing resolveLingerHome allows explicit binary rotation to finish cleanly.
+      resolveHomeA(dir);
+      expect(await switchPromiseA).toBe(true);
+      expect(spawnedA).toHaveLength(1);
+      expect(daemonA.isBridgeConnected()).toBe(true);
+      expect(commitSeedA).toHaveBeenCalledTimes(1);
+      expect(onSwitchCompletedA).toHaveBeenCalledTimes(1);
+      expect(coordinatorA.hasPendingUpgrade()).toBe(false);
+      await coordinatorA.stop();
+      await daemonA.stop("quit");
+
+      // Part B1: When an explicit binary rotation IS genuinely cancelled (e.g., via
+      // daemon.stop), rotateToExpectedBinaryNow MUST reject so DeferredBackgroundUpgradeCoordinator
+      // fails cleanly WITHOUT calling seed/completion callbacks or clearing pending state.
+      const socketB = path.join(dir, "rot-b.sock");
+      const configB = new ConfigStore(path.join(dir, "config-b.json"), {
+        appMode: "full",
+        computerId: "cmp_r5_p1_b",
+        tenantId: "tenant_1",
+      });
+      const credsB = new CredentialStore(path.join(dir, "cred-b.json"));
+      credsB.write({
+        computerId: "cmp_r5_p1_b",
+        gatewayUrl: "wss://linger.example/v1/runner-gateway",
+        token: TOKEN,
+      });
+      const busB = new EventBus();
+      const attachedB = new FakeSocketChild("attached-b", {});
+      const spawnedB: FakeSocketChild[] = [];
+      let resolveHomeB!: (value: string | undefined) => void;
+      let resolveHomeEnteredB!: () => void;
+      const homeEnteredB = new Promise<void>((resolve) => {
+        resolveHomeEnteredB = resolve;
+      });
+      const homeGateB = new Promise<string | undefined>((resolve) => {
+        resolveHomeB = resolve;
+      });
+      const daemonB = new ComputerDaemonModule({
+        directory: path.join(dir, "computer-b"),
+        credentials: credsB,
+        env: {},
+        detachedSocket: true,
+        desktopSocketPath: socketB,
+        platform: "darwin",
+        expectedAppVersion: "0.6.0",
+        deferBinaryRotationToCoordinator: true,
+        attachSocket: async () => {
+          setImmediate(() =>
+            attachedB.status("connected", 0, 0, {
+              pid: 7102,
+              computer_id: "cmp_r5_p1_b",
+              app_version: "0.5.9",
+              bridge_protocol_version: 1,
+            }),
+          );
+          return attachedB;
+        },
+        resolveLingerHome: () => {
+          resolveHomeEnteredB();
+          return homeGateB;
+        },
+        spawn: (configFile, env, launchOptions) => {
+          const child = new FakeSocketChild(configFile, env, launchOptions);
+          spawnedB.push(child);
+          return child;
+        },
+      });
+      const commitSeedB = vi.fn(async () => {});
+      const onSwitchCompletedB = vi.fn(async () => {});
+      const coordinatorB = new DeferredBackgroundUpgradeCoordinator({
+        idleDebounceMs: 30_000,
+        rotateDaemonBinary: async () => {
+          await daemonB.rotateToExpectedBinaryNow();
+        },
+        commitDeferredSeed: commitSeedB,
+        onSwitchCompleted: onSwitchCompletedB,
+      });
+      const ctxB: ModuleContext = {
+        config: configB,
+        bus: busB,
+        log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+        get: <T>(name: string): T => {
+          if (name === "ComputerDaemon") return daemonB as unknown as T;
+          throw new Error(`unexpected module: ${name}`);
+        },
+      };
+      await daemonB.start(ctxB);
+      await vi.waitFor(() =>
+        expect(daemonB.pendingBinaryRotation()).toBe(true),
+      );
+      await coordinatorB.start(ctxB);
+      coordinatorB.registerPending({
+        component: "seed",
+        runningVersion: "0.5.9",
+        targetVersion: "0.6.0",
+      });
+
+      const switchPromiseB = coordinatorB.forceSwitchNow();
+      await vi.waitFor(() => expect(attachedB.stopped).toBe(true));
+      await homeEnteredB;
+
+      // Cancel rotation via daemon shutdown without stopping the coordinator first.
+      await daemonB.stop("quit");
+      expect(await switchPromiseB).toBe(false);
+      expect(commitSeedB).not.toHaveBeenCalled();
+      expect(onSwitchCompletedB).not.toHaveBeenCalled();
+      expect(coordinatorB.state().phase).toBe("failed");
+      expect(coordinatorB.hasPendingUpgrade()).toBe(true);
+      expect(coordinatorB.state().pendingComponents).toEqual([
+        "daemon",
+        "seed",
+      ]);
+      expect(spawnedB).toHaveLength(0);
+      expect(daemonB.isBridgeConnected()).toBe(false);
+
+      resolveHomeB(dir);
+      await new Promise((r) => setTimeout(r, 25));
+      expect(spawnedB).toHaveLength(0);
+      await coordinatorB.stop();
+
+      // Part B2: When an explicit binary rotation's #launch returns skipped without
+      // launching a replacement child (e.g., unenrolled mid-rotation), it MUST reject.
+      const configC = new ConfigStore(path.join(dir, "config-c.json"), {
+        appMode: "full",
+        computerId: "cmp_r5_p1_c",
+        tenantId: "tenant_1",
+      });
+      const credsC = new CredentialStore(path.join(dir, "cred-c.json"));
+      credsC.write({
+        computerId: "cmp_r5_p1_c",
+        gatewayUrl: "wss://linger.example/v1/runner-gateway",
+        token: TOKEN,
+      });
+      const spawnedC: FakeChild[] = [];
+      let homeCallsC = 0;
+      let resolveHomeC!: (value: string | undefined) => void;
+      let resolveHomeEnteredC!: () => void;
+      const homeEnteredC = new Promise<void>((resolve) => {
+        resolveHomeEnteredC = resolve;
+      });
+      const homeGateC = new Promise<string | undefined>((resolve) => {
+        resolveHomeC = resolve;
+      });
+      const daemonC = new ComputerDaemonModule({
+        directory: path.join(dir, "computer-c"),
+        credentials: credsC,
+        env: {},
+        resolveLingerHome: () => {
+          homeCallsC += 1;
+          if (homeCallsC === 1) return dir;
+          resolveHomeEnteredC();
+          return homeGateC;
+        },
+        spawn: (configFile, env, launchOptions) => {
+          const child = new FakeChild(configFile, env, launchOptions);
+          spawnedC.push(child);
+          return child;
+        },
+      });
+      await daemonC.start({
+        config: configC,
+        bus: new EventBus(),
+        log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+        get: () => {
+          throw new Error("not used");
+        },
+      });
+      await vi.waitFor(() => expect(spawnedC).toHaveLength(1));
+
+      const rotatePromiseC = daemonC.rotateToExpectedBinaryNow();
+      await homeEnteredC;
+      configC.update({ computerId: undefined, tenantId: undefined });
+      resolveHomeC(dir);
+
+      await expect(rotatePromiseC).rejects.toThrow(
+        /did not launch a replacement child/i,
+      );
+      expect(spawnedC).toHaveLength(1);
+      expect(daemonC.isBridgeConnected()).toBe(false);
+      await daemonC.stop("quit");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not stop a freshly created driver when an earlier stale launch attempt rejects asynchronously (R5 P3-1)", async () => {
+    const dir = mkdtempSync(
+      path.join(os.tmpdir(), "linger-r5-p3-1-driver-ownership-"),
+    );
+    try {
+      // Part A: Stale attempt rejects in resolveLingerHome (before creating a driver)
+      // AFTER a newer attempt created and started a fresh driver instance.
+      const configA = new ConfigStore(path.join(dir, "config-a.json"), {
+        appMode: "full",
+      });
+      const credsA = new CredentialStore(path.join(dir, "cred-a.json"));
+      const busA = new EventBus();
+      const spawnedA: FakeChild[] = [];
+      let rejectHome1!: (error: Error) => void;
+      const home1 = new Promise<string | undefined>((_resolve, reject) => {
+        rejectHome1 = reject;
+      });
+      let homeCallsA = 0;
+      const driversA: Array<{ starts: number; stops: number }> = [];
+
+      const daemonA = new ComputerDaemonModule({
+        directory: path.join(dir, "computer-a"),
+        credentials: credsA,
+        env: {},
+        resolveLingerHome: () => {
+          homeCallsA += 1;
+          return homeCallsA === 1 ? home1 : dir;
+        },
+        createEmbeddedDriver: () => {
+          const tracker = { starts: 0, stops: 0 };
+          driversA.push(tracker);
+          return {
+            socket: path.join(dir, `driver-a-${driversA.length}.sock`),
+            start: async () => {
+              tracker.starts += 1;
+            },
+            stop: async () => {
+              tracker.stops += 1;
+            },
+          };
+        },
+        spawn: (configFile, env, launchOptions) => {
+          const child = new FakeChild(configFile, env, launchOptions);
+          spawnedA.push(child);
+          return child;
+        },
+      });
+      await daemonA.start({
+        config: configA,
+        bus: busA,
+        log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+        get: () => {
+          throw new Error("not used");
+        },
+      });
+
+      credsA.write({
+        computerId: "cmp_r5_p3_1a",
+        gatewayUrl: "wss://linger.example/v1/runner-gateway",
+        token: TOKEN,
+      });
+      configA.update({ computerId: "cmp_r5_p3_1a", tenantId: "tenant_1" });
+      busA.emit("computer.changed", "cmp_r5_p3_1a");
+
+      // Attempt 1 stalls in resolveLingerHome and is invalidated on readiness timeout.
+      expect(await daemonA.waitForManagedDaemonForUpgrade(60)).toBe(
+        "not_ready",
+      );
+      expect(driversA).toHaveLength(0);
+      expect(spawnedA).toHaveLength(0);
+
+      // Attempt 2 creates a fresh driver and spawns the managed daemon cleanly.
+      const readyA = daemonA.waitForManagedDaemonForUpgrade(2_000);
+      await vi.waitFor(() => expect(spawnedA).toHaveLength(1));
+      spawnedA[0]!.status("connected", 0);
+      expect(await readyA).toBe("ready");
+      expect(driversA).toHaveLength(1);
+      expect(driversA[0]).toEqual({ starts: 1, stops: 0 });
+
+      // Stale Attempt 1 rejects asynchronously -> MUST NOT stop fresh driver2!
+      rejectHome1(new Error("stale resolveLingerHome failure"));
+      await new Promise((r) => setTimeout(r, 30));
+      expect(driversA[0]!.stops).toBe(0);
+      expect(daemonA.isBridgeConnected()).toBe(true);
+      expect(daemonA.state()).toBe("ready");
+
+      await daemonA.stop("quit");
+      expect(driversA[0]!.stops).toBe(1);
+
+      // Part B: Stale attempt rejects in driver1.start() AFTER a newer attempt
+      // replaced this.#driver with a fresh driver2 instance.
+      const configB = new ConfigStore(path.join(dir, "config-b.json"), {
+        appMode: "full",
+        computerId: "cmp_r5_p3_1b",
+        tenantId: "tenant_1",
+      });
+      const credsB = new CredentialStore(path.join(dir, "cred-b.json"));
+      credsB.write({
+        computerId: "cmp_r5_p3_1b",
+        gatewayUrl: "wss://linger.example/v1/runner-gateway",
+        token: TOKEN,
+      });
+      const busB = new EventBus();
+      const spawnedB: FakeChild[] = [];
+      let rejectDriver1Start!: (error: Error) => void;
+      const driver1StartPromise = new Promise<void>((_resolve, reject) => {
+        rejectDriver1Start = reject;
+      });
+      const driversB: Array<{ starts: number; stops: number }> = [];
+
+      const daemonB = new ComputerDaemonModule({
+        directory: path.join(dir, "computer-b"),
+        credentials: credsB,
+        env: {},
+        createEmbeddedDriver: () => {
+          const tracker = { starts: 0, stops: 0 };
+          const idx = driversB.push(tracker);
+          return {
+            socket: path.join(dir, `driver-b-${idx}.sock`),
+            start: async () => {
+              tracker.starts += 1;
+              if (idx === 1) {
+                await driver1StartPromise;
+              }
+            },
+            stop: async () => {
+              tracker.stops += 1;
+            },
+          };
+        },
+        spawn: (configFile, env, launchOptions) => {
+          const child = new FakeChild(configFile, env, launchOptions);
+          spawnedB.push(child);
+          return child;
+        },
+      });
+      await daemonB.start({
+        config: configB,
+        bus: busB,
+        log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+        get: () => {
+          throw new Error("not used");
+        },
+      });
+      await vi.waitFor(() => expect(driversB).toHaveLength(1));
+      expect(driversB[0]).toEqual({ starts: 1, stops: 0 });
+      expect(spawnedB).toHaveLength(0);
+
+      // Superseding restart stops driver1, installs fresh driver2, and spawns child.
+      busB.emit("computer.changed", "cmp_r5_p3_1b");
+      await vi.waitFor(() => expect(spawnedB).toHaveLength(1));
+      spawnedB[0]!.status("connected", 0);
+      await vi.waitFor(() => expect(daemonB.state()).toBe("ready"));
+      expect(driversB).toHaveLength(2);
+      expect(driversB[0]).toEqual({ starts: 1, stops: 1 });
+      expect(driversB[1]).toEqual({ starts: 1, stops: 0 });
+
+      // Stale driver1.start() rejects asynchronously -> MUST NOT stop fresh driver2!
+      rejectDriver1Start(new Error("stale driver1 start failed"));
+      await new Promise((r) => setTimeout(r, 30));
+      expect(driversB[1]!.stops).toBe(0);
+      expect(daemonB.isBridgeConnected()).toBe(true);
+      expect(daemonB.state()).toBe("ready");
+
+      await daemonB.stop("quit");
+      expect(driversB[1]!.stops).toBe(1);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
