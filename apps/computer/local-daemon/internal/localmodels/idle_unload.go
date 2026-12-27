@@ -3,6 +3,7 @@ package localmodels
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"math"
 	"strings"
@@ -73,18 +74,19 @@ func (l *Library) markUnloadingLocked(id string) {
 
 // reserveCorrectiveUnloadLocked increments the reference-counted unload barrier
 // and unload epoch for id without rejecting concurrent unload reservations,
-// cancels background prefetch, probes, and prefix warm-ups, and returns an
-// idempotent release callback plus any invalidated PiModel selectors.
+// cancels background prefetch and probes, detaches prefix warm-ups, and
+// returns an idempotent release callback, any invalidated PiModel selectors,
+// and warm-up cancellation callbacks to invoke AFTER releasing l.mu.
 // Caller holds l.mu.
-func (l *Library) reserveCorrectiveUnloadLocked(id string) (func(), []string) {
+func (l *Library) reserveCorrectiveUnloadLocked(id string) (func(), []string, []context.CancelFunc) {
 	id = strings.TrimSpace(id)
 	if id == "" {
-		return func() {}, nil
+		return func() {}, nil, nil
 	}
 	l.markUnloadingLocked(id)
 	l.cancelBackgroundPrefetchLocked()
 	l.cancelProbeLocked(id)
-	invalidated := l.cancelPrefixWarmupLocked(id)
+	invalidated, cancels := l.cancelPrefixWarmupLocked(id)
 	var once sync.Once
 	release := func() {
 		once.Do(func() {
@@ -93,7 +95,7 @@ func (l *Library) reserveCorrectiveUnloadLocked(id string) (func(), []string) {
 			l.mu.Unlock()
 		})
 	}
-	return release, invalidated
+	return release, invalidated, cancels
 }
 
 func (l *Library) notifyLifecycleWaitersLocked() {
@@ -408,8 +410,17 @@ func (l *Library) releasePrefetchPreemptionLocked() {
 	}
 }
 
+type deferredUpgradeReservationWait struct {
+	modelID   string
+	token     uint64
+	done      <-chan struct{}
+	launchCtx context.Context
+	stopGen   uint64
+}
+
 type leaseIdleHandoff struct {
 	deferred        []deferredEngineUpgradeLaunch
+	deferredWaits   []deferredUpgradeReservationWait
 	retryTargets    map[string]prefixWarmupFingerprint
 	retryStopGen    uint64
 	retryWGAdded    bool
@@ -431,13 +442,21 @@ func (l *Library) releaseLeasesLocked(leased []string, updateLastUsed bool) (han
 			handoff.retryWGAdded = false
 			l.wg.Done()
 		}
+		for _, wait := range handoff.deferredWaits {
+			if l.deferredUpgradeWaiters[wait.modelID] == wait.token {
+				delete(l.deferredUpgradeWaiters, wait.modelID)
+			}
+			l.wg.Done()
+		}
 		for _, item := range handoff.deferred {
 			if item.releaseSwapUnload != nil {
 				l.clearUnloadingLocked(item.action.Model)
 			}
 			if item.overlayID != 0 {
 				l.clearEngineUpgradeOverlayLocked(item.action.Model, item.overlayID)
-				delete(l.jobs, item.action.Model)
+				if item.jobPtr != nil && l.jobs[item.action.Model] == item.jobPtr {
+					delete(l.jobs, item.action.Model)
+				}
 				if l.jobEnded != nil {
 					l.jobEnded[item.action.Model] = l.commits
 				}
@@ -488,11 +507,17 @@ func (l *Library) releaseLeasesLocked(leased []string, updateLastUsed bool) (han
 			}
 		}
 		if pending, ok := l.pendingEngineUpgrades[id]; ok && !l.closed && l.stoppingCount == 0 {
-			delete(l.pendingEngineUpgrades, id)
-			if launch := l.prepareDeferredEngineUpgradeLocked(id, pending); launch != nil {
-				handoff.deferred = append(handoff.deferred, *launch)
+			if l.shouldDeferUpgradeForLoadReservationLocked(id) {
+				if wait, waitOK := l.takeDeferredUpgradeLoadWaitLocked(id); waitOK {
+					handoff.deferredWaits = append(handoff.deferredWaits, wait)
+				}
 			} else {
-				handoff.publishSnapshot = true
+				delete(l.pendingEngineUpgrades, id)
+				if launch := l.prepareDeferredEngineUpgradeLocked(id, pending); launch != nil {
+					handoff.deferred = append(handoff.deferred, *launch)
+				} else {
+					handoff.publishSnapshot = true
+				}
 			}
 		} else if fp, ok := l.takeIdleDeferredPrefixWarmupRetryLocked(id, releasedAt); ok {
 			if handoff.retryTargets == nil {
@@ -512,15 +537,27 @@ func (l *Library) releaseLeasesLocked(leased []string, updateLastUsed bool) (han
 
 // dispatchIdleHandoff launches post-idle follow-ups prepared by
 // releaseLeasesLocked after l.mu has been released, rolling back any unstarted
-// reservations if snapshot publication panics.
+// reservations if snapshot publication or cancellation callbacks panic.
 func (l *Library) dispatchIdleHandoff(handoff leaseIdleHandoff) {
-	if !handoff.retryWGAdded && !handoff.publishSnapshot && len(handoff.deferred) == 0 {
+	if !handoff.retryWGAdded && !handoff.publishSnapshot && len(handoff.deferred) == 0 && len(handoff.deferredWaits) == 0 {
 		return
 	}
 	retryStarted := false
 	var deferredStarted []bool
+	var waitStarted []bool
 	defer func() {
 		if handoff.retryWGAdded && !retryStarted {
+			l.wg.Done()
+		}
+		for i, wait := range handoff.deferredWaits {
+			if i < len(waitStarted) && waitStarted[i] {
+				continue
+			}
+			l.mu.Lock()
+			if l.deferredUpgradeWaiters[wait.modelID] == wait.token {
+				delete(l.deferredUpgradeWaiters, wait.modelID)
+			}
+			l.mu.Unlock()
 			l.wg.Done()
 		}
 		for i, item := range handoff.deferred {
@@ -531,7 +568,7 @@ func (l *Library) dispatchIdleHandoff(handoff leaseIdleHandoff) {
 				item.releaseSwapUnload()
 			}
 			if item.overlayID != 0 {
-				l.releasePreclaimedEngineUpgrade(item.action.Model, item.overlayID)
+				l.releasePreclaimedEngineUpgrade(item.action.Model, item.overlayID, item.jobPtr)
 			}
 			if item.holdsModelSlot {
 				l.releaseUpgradeModel(item.action.Model)
@@ -543,12 +580,28 @@ func (l *Library) dispatchIdleHandoff(handoff leaseIdleHandoff) {
 		}
 	}()
 
+	// Invoke all detached warm-up cancellations before starting any deferred
+	// upgrade goroutines so a panicking cancellation rolls back the entire
+	// batch cleanly without leaving l.mu locked or half-started upgrades.
+	var batchCancels []context.CancelFunc
+	for _, item := range handoff.deferred {
+		batchCancels = append(batchCancels, item.cancels...)
+	}
+	invokeCancelFuncs(batchCancels)
+
 	if len(handoff.retryTargets) > 0 {
 		retryStarted = true
 		go func(targets map[string]prefixWarmupFingerprint, stopGen uint64) {
 			defer l.wg.Done()
 			l.reconcileIdleDeferredPrefixWarmupRetries(targets, stopGen)
 		}(handoff.retryTargets, handoff.retryStopGen)
+	}
+	if len(handoff.deferredWaits) > 0 {
+		waitStarted = make([]bool, len(handoff.deferredWaits))
+		for i, wait := range handoff.deferredWaits {
+			waitStarted[i] = true
+			go l.waitDeferredEngineUpgradeForLoadReservation(wait)
+		}
 	}
 	if handoff.publishSnapshot {
 		l.publishEngineUpgradeSnapshot(true)
@@ -564,6 +617,87 @@ func (l *Library) dispatchIdleHandoff(handoff leaseIdleHandoff) {
 		}
 		deferredStarted[i] = true
 		l.launchPreparedDeferredEngineUpgrade(item)
+	}
+}
+
+func (l *Library) waitDeferredEngineUpgradeForLoadReservation(wait deferredUpgradeReservationWait) {
+	defer l.wg.Done()
+	defer func() {
+		if r := recover(); r != nil {
+			slog.Error("local_models.engine_upgrade_deferred_wait_panic", "model", wait.modelID, "panic", lmredact.Text(fmt.Sprint(r)))
+		}
+	}()
+	defer func() {
+		l.mu.Lock()
+		if l.deferredUpgradeWaiters[wait.modelID] == wait.token {
+			delete(l.deferredUpgradeWaiters, wait.modelID)
+		}
+		l.mu.Unlock()
+	}()
+
+	done := wait.done
+	for {
+		var launchDone <-chan struct{}
+		if wait.launchCtx != nil {
+			launchDone = wait.launchCtx.Done()
+		}
+		select {
+		case <-done:
+		case <-launchDone:
+			return
+		case <-l.ctx.Done():
+			return
+		}
+
+		var (
+			handoff  leaseIdleHandoff
+			nextDone <-chan struct{}
+		)
+		l.mu.Lock()
+		if l.closed || l.ctx.Err() != nil || l.stoppingCount > 0 || l.stopGen != wait.stopGen {
+			if l.deferredUpgradeWaiters[wait.modelID] == wait.token {
+				delete(l.deferredUpgradeWaiters, wait.modelID)
+			}
+			l.mu.Unlock()
+			return
+		}
+		pending, ok := l.pendingEngineUpgrades[wait.modelID]
+		if !ok {
+			if l.deferredUpgradeWaiters[wait.modelID] == wait.token {
+				delete(l.deferredUpgradeWaiters, wait.modelID)
+			}
+			l.mu.Unlock()
+			return
+		}
+		// Keep the deferred upgrade pending if a new inference lease arrived
+		// while waiting on the load reservation; its 1 -> 0 release will
+		// dispatch it.
+		if l.hasActiveLeasesLocked(wait.modelID) {
+			if l.deferredUpgradeWaiters[wait.modelID] == wait.token {
+				delete(l.deferredUpgradeWaiters, wait.modelID)
+			}
+			l.mu.Unlock()
+			return
+		}
+		if l.shouldDeferUpgradeForLoadReservationLocked(wait.modelID) {
+			nextDone = l.loadReservations[wait.modelID].done
+			l.mu.Unlock()
+			done = nextDone
+			continue
+		}
+		delete(l.pendingEngineUpgrades, wait.modelID)
+		if launch := l.prepareDeferredEngineUpgradeLocked(wait.modelID, pending); launch != nil {
+			handoff.deferred = append(handoff.deferred, *launch)
+		} else {
+			handoff.publishSnapshot = true
+		}
+		if l.deferredUpgradeWaiters[wait.modelID] == wait.token {
+			delete(l.deferredUpgradeWaiters, wait.modelID)
+		}
+		l.mu.Unlock()
+
+		l.dispatchIdleHandoff(handoff)
+		return
 	}
 }
 
@@ -1128,8 +1262,9 @@ func (l *Library) UnloadIdleModels(ctx context.Context, targetModelID string) Id
 			}
 
 			l.mu.Lock()
-			invalidated := l.cancelPrefixWarmupLocked(modelID)
+			invalidated, warmupCancels := l.cancelPrefixWarmupLocked(modelID)
 			l.mu.Unlock()
+			invokeCancelFuncs(warmupCancels)
 			l.notifyBeforeModelTeardown()
 			l.notifyPrefixWarmupInvalidatedModels(invalidated)
 

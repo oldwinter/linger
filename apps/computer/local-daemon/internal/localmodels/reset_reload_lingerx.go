@@ -333,22 +333,34 @@ func (l *Library) runSupervisedReload(ctx, budget context.Context, id string, si
 
 		refreshOnRefusal := false
 		const forceBypassLeases = false
-		l.mu.Lock()
-		if l.hasPendingOrActiveEngineUpgradeLocked(action.Model) || l.jobs[action.Model] != nil {
-			l.mu.Unlock()
-			finish(&LocalModelLoadError{Code: CodeModelBusy, ModelID: id})
+		var (
+			needsReset        bool
+			releaseReload     func()
+			reloadInvalidated []string
+			reloadCancels     []context.CancelFunc
+			busyErr           error
+		)
+		func() {
+			l.mu.Lock()
+			defer l.mu.Unlock()
+			if l.hasPendingOrActiveEngineUpgradeLocked(action.Model) || l.jobs[action.Model] != nil {
+				busyErr = &LocalModelLoadError{Code: CodeModelBusy, ModelID: id}
+				return
+			}
+			needsReset = l.needsUnloadBeforeLoadLocked(action.Model)
+			var reserveErr error
+			releaseReload, reserveErr = l.tryReserveUnloadLocked([]string{action.Model}, forceBypassLeases)
+			if reserveErr != nil {
+				busyErr = &LocalModelLoadError{Code: CodeModelBusy, ModelID: id}
+				return
+			}
+			l.cancelProbeLocked(action.Model)
+			reloadInvalidated, reloadCancels = l.cancelPrefixWarmupLocked(action.Model)
+		}()
+		if busyErr != nil {
+			finish(busyErr)
 			return
 		}
-		needsReset := l.needsUnloadBeforeLoadLocked(action.Model)
-		releaseReload, reserveErr := l.tryReserveUnloadLocked([]string{action.Model}, forceBypassLeases)
-		if reserveErr != nil {
-			l.mu.Unlock()
-			finish(&LocalModelLoadError{Code: CodeModelBusy, ModelID: id})
-			return
-		}
-		l.cancelProbeLocked(action.Model)
-		reloadInvalidated := l.cancelPrefixWarmupLocked(action.Model)
-		l.mu.Unlock()
 
 		reloadTransitionTransferred := false
 		clearReloadTransition := func() {
@@ -364,6 +376,7 @@ func (l *Library) runSupervisedReload(ctx, budget context.Context, id string, si
 			}
 		}()
 
+		invokeCancelFuncs(reloadCancels)
 		l.notifyBeforeModelTeardown()
 		l.notifyPrefixWarmupInvalidatedModels(reloadInvalidated)
 
@@ -603,18 +616,73 @@ func (l *Library) superviseReloadJob(
 			fn()
 		}
 	}
-	var jobPtr *job
+	releaseReservation := func() {
+		if reservation != nil {
+			res := reservation
+			reservation = nil
+			l.releaseLoadReservation(res)
+		}
+	}
+	var (
+		jobPtr           *job
+		reaped           bool
+		callbackPanicked bool
+		finalErr         error
+	)
+	clearOwnedJobLocked := func() {
+		if jobPtr == nil {
+			return
+		}
+		if l.jobs[action.Model] == jobPtr {
+			delete(l.jobs, action.Model)
+			l.jobEnded[action.Model] = l.commits
+		}
+		jobPtr = nil
+	}
+	// Defer #1 (runs LAST): release owned job, reload lease barrier, load
+	// reservation, and notify finish ONLY AFTER Defer #2 has drained child
+	// events, reaped the child, and committed final post-reap Refresh.
 	defer func() {
 		if jobPtr != nil {
 			l.mu.Lock()
-			if l.jobs[action.Model] == jobPtr {
-				delete(l.jobs, action.Model)
-				l.jobEnded[action.Model] = l.commits
-			}
+			clearOwnedJobLocked()
 			l.mu.Unlock()
 		}
 		clearReloadTransition()
-		l.releaseLoadReservation(reservation)
+		releaseReservation()
+		if finalErr != nil {
+			finish(finalErr)
+		}
+	}()
+	// Defer #2 (runs FIRST on any unexpected panic): keep the reload lease
+	// barrier held while draining events, reaping the child, clearing ONLY the
+	// owned job, and running the final post-reap Refresh so leases never reopen
+	// while the child is running or against stale cached state.
+	defer func() {
+		r := recover()
+		if r == nil {
+			return
+		}
+		slog.Error("local_models.reload_supervisor_panic", "model", action.Model, "panic", redact.Text(fmt.Sprint(r)))
+		if !reaped {
+			for range events {
+			}
+			<-ended
+			reaped = true
+		}
+		l.mu.Lock()
+		clearOwnedJobLocked()
+		l.downloadTracker.clear(action.Model)
+		l.jobEnded[action.Model] = l.commits
+		l.evictThinkingControlsForModelLocked(action.Model)
+		l.cancelProbeLocked(action.Model)
+		l.mu.Unlock()
+		if l.ctx.Err() == nil {
+			invokeHookSafely("local_models.reload_panic_refresh_panic", action.Model, func() {
+				l.refreshAfterModelTransition(l.ctx, action.Model)
+			})
+		}
+		finalErr = &LocalModelLoadError{Code: CodeLoadFailed, ModelID: action.Model}
 	}()
 	answered := false
 	accepted := false
@@ -627,17 +695,21 @@ func (l *Library) superviseReloadJob(
 		accepted = refusal == nil
 		initialRefusal = refusal
 		if accepted {
-			jobPtr = &job{action: action}
+			candidate := &job{action: action}
 			l.mu.Lock()
 			l.cancelProbeLocked(action.Model)
-			l.cancelPrefixWarmupLocked(action.Model)
+			_, warmupCancels := l.cancelPrefixWarmupLocked(action.Model)
 			if l.jobs[action.Model] == nil {
-				l.jobs[action.Model] = jobPtr
-			} else {
-				jobPtr = nil
+				l.jobs[action.Model] = candidate
+				jobPtr = candidate
 			}
 			delete(l.causes, action.Model)
 			l.mu.Unlock()
+			if invokeHookSafely("local_models.reload_cancel_panic", action.Model, func() {
+				invokeCancelFuncs(warmupCancels)
+			}) {
+				callbackPanicked = true
+			}
 		}
 	}
 
@@ -651,9 +723,17 @@ func (l *Library) superviseReloadJob(
 			nextGroup := libraryEventPhaseGroup(event)
 			if nextGroup != phaseGroup {
 				phaseGroup = nextGroup
-				l.phaseStarted(event)
+				if invokeHookSafely("local_models.reload_phase_panic", action.Model, func() {
+					l.phaseStarted(event)
+				}) {
+					callbackPanicked = true
+				}
 			} else {
-				l.progress(event)
+				if invokeHookSafely("local_models.reload_progress_panic", action.Model, func() {
+					l.progress(event)
+				}) {
+					callbackPanicked = true
+				}
 			}
 		case "result":
 			ev := event
@@ -681,9 +761,10 @@ func (l *Library) superviseReloadJob(
 	}
 
 	tailRes := <-ended
+	reaped = true
 	exitCode := tailRes.exitCode
 	if l.ctx.Err() != nil {
-		finish(errLibraryClosed)
+		finalErr = errLibraryClosed
 		return
 	}
 	if !answered {
@@ -715,6 +796,8 @@ func (l *Library) superviseReloadJob(
 		default:
 			jobErr = &LocalModelLoadError{Code: CodeToolFailed, ModelID: action.Model}
 		}
+	} else if callbackPanicked {
+		jobErr = &LocalModelLoadError{Code: CodeLoadFailed, ModelID: action.Model}
 	}
 
 	outcome := "failed"
@@ -740,21 +823,21 @@ func (l *Library) superviseReloadJob(
 
 	if !accepted {
 		if refreshOnRefusal {
-			l.refreshAfterModelTransition(l.ctx, action.Model)
+			invokeHookSafely("local_models.reload_refresh_panic", action.Model, func() {
+				l.refreshAfterModelTransition(l.ctx, action.Model)
+			})
 		}
 		clearReloadTransition()
+		releaseReservation()
 		if refreshOnRefusal {
-			l.runtimeChanged()
+			invokeHookSafely("local_models.reload_runtime_changed_panic", action.Model, l.runtimeChanged)
 		}
 		finish(jobErr)
 		return
 	}
 
 	l.mu.Lock()
-	if jobPtr != nil && l.jobs[action.Model] == jobPtr {
-		delete(l.jobs, action.Model)
-		jobPtr = nil
-	}
+	clearOwnedJobLocked()
 	l.downloadTracker.clear(action.Model)
 	l.jobEnded[action.Model] = l.commits
 	l.evictThinkingControlsForModelLocked(action.Model)
@@ -785,19 +868,30 @@ func (l *Library) superviseReloadJob(
 			}
 		}
 	}
-	snap := l.refreshAfterModelTransition(l.ctx, action.Model)
+	var snap wire.LocalModelsSnapshot
+	if invokeHookSafely("local_models.reload_refresh_panic", action.Model, func() {
+		snap = l.refreshAfterModelTransition(l.ctx, action.Model)
+	}) {
+		callbackPanicked = true
+		if jobErr == nil {
+			jobErr = &LocalModelLoadError{Code: CodeLoadFailed, ModelID: action.Model}
+		}
+	}
 	clearReloadTransition()
+	releaseReservation()
 	// Explicit reload success resets the crash breaker only after the
 	// settled refresh confirms "loaded" (the helper re-checks under mu).
-	if succeeded {
+	if succeeded && jobErr == nil {
 		l.mu.Lock()
 		resetLogs := l.crashAutoRestartOnManualLoadSuccessLocked(action.Model)
 		l.mu.Unlock()
 		emitCrashLogEntries(resetLogs)
 		if snap.Available {
-			l.reconcilePostTransitionPrefixWarmup(action.Model)
+			invokeHookSafely("local_models.reload_warmup_panic", action.Model, func() {
+				l.reconcilePostTransitionPrefixWarmup(action.Model)
+			})
 		}
 	}
-	l.runtimeChanged()
+	invokeHookSafely("local_models.reload_runtime_changed_panic", action.Model, l.runtimeChanged)
 	finish(jobErr)
 }

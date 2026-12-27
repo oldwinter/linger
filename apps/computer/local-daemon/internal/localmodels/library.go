@@ -353,6 +353,11 @@ type Library struct {
 	// from admission through settled completion. Guarded by mu.
 	loadReservations      map[string]*loadReservation
 	nextLoadReservationID uint64
+	// deferredUpgradeWaiters tracks active per-model waiter tokens waiting for
+	// a blocking loadReservation to release before dispatching a queued
+	// deferred engine upgrade. Guarded by mu.
+	deferredUpgradeWaiters   map[string]uint64
+	deferredUpgradeWaiterSeq uint64
 	// crashFailureKinds holds producer-typed failure classifications by
 	// model, and carriedRows marks rows preserved from cache after a
 	// backend read failure (stale: excluded from promotion/stability).
@@ -432,24 +437,25 @@ func New(options Options) *Library {
 		installerLockWait: defaultInstallerLockWait, installerLockRetry: defaultInstallerLockRetry, settledCh: make(chan struct{}),
 		changed: make(chan struct{}), leaseChanged: make(chan struct{}), idlePreempt: make(map[string][]*idleWarmupHandle), jobEnded: make(map[string]uint64), ensures: make(map[string]*ensureLoad),
 		activity: make(map[string]*modelActivity), unloading: make(map[string]int),
-		unloadEpoch:           make(map[string]uint64),
-		unloadConfirmedEpoch:  make(map[string]uint64),
-		loadCommitEpoch:       make(map[string]uint64),
-		piInstances:           make(map[string]*PiModelInstance),
-		pendingEngineUpgrades: make(map[string]pendingEngineUpgrade),
-		engineUpgrades:        make(map[string]*engineUpgradeOverlay),
-		engineUpgradeNotices:  make(map[string]*engineUpgradeNotice),
-		activeUpgradeModels:   make(map[string]int),
-		healthURLs:            make(map[string]cachedHealthEndpoint),
-		diskEngines:           make(map[string]string),
-		thinkingControls:      make(map[string]string),
-		bgRefreshDelay:        250 * time.Millisecond,
-		launchCtx:             launchCtx,
-		launchCancel:          launchCancel,
-		crashRestart:          newCrashAutoRestartManager(),
-		loadReservations:      make(map[string]*loadReservation),
-		crashFailureKinds:     make(map[string]crashFailureKind),
-		carriedRows:           make(map[string]bool),
+		unloadEpoch:            make(map[string]uint64),
+		unloadConfirmedEpoch:   make(map[string]uint64),
+		loadCommitEpoch:        make(map[string]uint64),
+		piInstances:            make(map[string]*PiModelInstance),
+		pendingEngineUpgrades:  make(map[string]pendingEngineUpgrade),
+		engineUpgrades:         make(map[string]*engineUpgradeOverlay),
+		engineUpgradeNotices:   make(map[string]*engineUpgradeNotice),
+		activeUpgradeModels:    make(map[string]int),
+		healthURLs:             make(map[string]cachedHealthEndpoint),
+		diskEngines:            make(map[string]string),
+		thinkingControls:       make(map[string]string),
+		bgRefreshDelay:         250 * time.Millisecond,
+		launchCtx:              launchCtx,
+		launchCancel:           launchCancel,
+		crashRestart:           newCrashAutoRestartManager(),
+		loadReservations:       make(map[string]*loadReservation),
+		deferredUpgradeWaiters: make(map[string]uint64),
+		crashFailureKinds:      make(map[string]crashFailureKind),
+		carriedRows:            make(map[string]bool),
 	}
 	// Managed oMLX runtime restarts (tuning, rollback, reset-to-defaults)
 	// fence and drain crash auto-restart through this Library for the
@@ -626,7 +632,7 @@ func (l *Library) ManagedPythonPath() string {
 // directory afterwards. Running jobs (the tool's download and load
 // processes) continue.
 func (l *Library) Close() {
-	l.notifyBeforeModelTeardown()
+	invokeHookSafely("local_models.close_teardown_hook_panic", "", l.notifyBeforeModelTeardown)
 	l.stop()
 	l.mu.Lock()
 	l.closed = true
@@ -635,16 +641,20 @@ func (l *Library) Close() {
 		l.progressTimer.Stop()
 		l.progressTimer = nil
 	}
-	l.stopAllPrefixWarmupsLocked()
+	warmupCancels := l.stopAllPrefixWarmupsLocked()
 	l.cancelStartupRestoreLocked()
 	l.cancelBackgroundPrefetchLocked()
 	clear(l.pendingEngineUpgrades)
+	clear(l.deferredUpgradeWaiters)
 	closeCrashLogs := l.crashAutoRestartCancelAllLocked("close")
 	if l.launchCancel != nil {
 		l.launchCancel()
 		l.launchCancel = nil
 	}
 	l.mu.Unlock()
+	invokeHookSafely("local_models.close_cancel_panic", "", func() {
+		invokeCancelFuncs(warmupCancels)
+	})
 	emitCrashLogEntries(closeCrashLogs)
 	l.wg.Wait()
 	if len(l.backends) > 0 {
@@ -780,11 +790,16 @@ func (l *Library) beginStopAll() func() {
 	l.cancelStartupRestoreLocked()
 	l.cancelBackgroundPrefetchLocked()
 	clear(l.pendingEngineUpgrades)
+	clear(l.deferredUpgradeWaiters)
+	var warmupCancels []context.CancelFunc
 	for id, active := range l.prefixWarmups {
 		delete(l.prefixWarmups, id)
 		if active.cancel != nil {
-			active.cancel()
+			warmupCancels = append(warmupCancels, active.cancel)
 		}
+	}
+	for id := range l.idlePreempt {
+		warmupCancels = append(warmupCancels, l.takeIdlePreemptLocked(id)...)
 	}
 	for id := range l.prefixWarmupRetries {
 		l.clearPrefixWarmupRetryLocked(id)
@@ -801,6 +816,9 @@ func (l *Library) beginStopAll() func() {
 		l.launchCtx, l.launchCancel = context.WithCancel(l.ctx)
 	}
 	l.mu.Unlock()
+	invokeHookSafely("local_models.stop_all_cancel_panic", "", func() {
+		invokeCancelFuncs(warmupCancels)
+	})
 	emitCrashLogEntries(stopCrashLogs)
 
 	var once sync.Once
@@ -2142,10 +2160,12 @@ func (l *Library) finishRefreshLocked(
 				syncProfile()
 			}
 		}
-		l.reconcilePrefixWarmupsForRefresh(&snapshot, startStopGen, unloadFence)
+		invokeHookSafely("local_models.refresh_warmup_reconcile_panic", "", func() {
+			l.reconcilePrefixWarmupsForRefresh(&snapshot, startStopGen, unloadFence)
+		})
 	} else {
 		l.cancelAllProbes()
-		l.cancelAllPrefixWarmups()
+		invokeHookSafely("local_models.refresh_warmup_cancel_panic", "", l.cancelAllPrefixWarmups)
 		l.mu.Lock()
 		clear(l.thinkingControls)
 		l.mu.Unlock()
@@ -2426,9 +2446,10 @@ func (l *Library) UnloadAllLoaded(ctx context.Context) {
 					targetRow = *row
 				}
 			}
-			invalidated := l.cancelPrefixWarmupLocked(modelID)
+			invalidated, warmupCancels := l.cancelPrefixWarmupLocked(modelID)
 			l.mu.Unlock()
 			defer releaseUnload()
+			invokeCancelFuncs(warmupCancels)
 			l.cancelProbe(modelID)
 			l.notifyBeforeModelTeardown()
 			l.notifyPrefixWarmupInvalidatedModels(invalidated)
@@ -3368,7 +3389,7 @@ func (l *Library) RemoveModelIfIdle(ctx context.Context, modelID string, deadlin
 			Detail: "model has active inference requests or an unload in progress",
 		}, true
 	}
-	if active := l.jobs[id]; active != nil {
+	if active := l.jobs[id]; active != nil || l.loadReservationHeldLocked(id) {
 		l.mu.Unlock()
 		return &wire.LocalModelActionRefusal{
 			Code:   CodeModelBusy,
@@ -3523,8 +3544,16 @@ func (l *Library) runAction(ctx context.Context, action Action, deadline time.Ti
 		if marksUnloading {
 			force := action.Force || action.ForceTerminate || (action.Name == ActionRemove && !action.RespectLeases)
 			l.mu.Lock()
+			if l.loadReservationHeldLocked(action.Model) || (l.jobs[action.Model] != nil && l.jobs[action.Model].action.Name == ActionLoad) {
+				l.mu.Unlock()
+				answer.give(&wire.LocalModelActionRefusal{
+					Code:   CodeModelBusy,
+					Detail: "model has a load in progress",
+				})
+				return
+			}
 			if action.RespectLeases {
-				if l.jobs[action.Model] != nil || l.loadReservationHeldLocked(action.Model) {
+				if l.jobs[action.Model] != nil {
 					l.mu.Unlock()
 					answer.give(&wire.LocalModelActionRefusal{
 						Code:   CodeModelBusy,
@@ -3555,10 +3584,11 @@ func (l *Library) runAction(ctx context.Context, action Action, deadline time.Ti
 			unloadLoadEpoch = l.loadCommitEpoch[action.Model]
 			delete(l.pendingEngineUpgrades, action.Model)
 			delete(l.engineUpgradeNotices, action.Model)
-			invalidated := l.cancelPrefixWarmupLocked(action.Model)
+			invalidated, warmupCancels := l.cancelPrefixWarmupLocked(action.Model)
 			l.evictThinkingControlsForModelLocked(action.Model)
 			l.mu.Unlock()
 			defer releaseUnload()
+			invokeCancelFuncs(warmupCancels)
 			l.notifyBeforeModelTeardown()
 			l.notifyPrefixWarmupInvalidatedModels(invalidated)
 			cancelledProbe = l.cancelProbe(action.Model)
@@ -3745,9 +3775,10 @@ func (l *Library) drainFencedBackendLoad(backend LoadableBackend, modelID string
 		l.mu.Unlock()
 		return
 	}
-	releaseCorrectiveUnload, reservedInvalidated := l.reserveCorrectiveUnloadLocked(modelID)
+	releaseCorrectiveUnload, reservedInvalidated, reservedCancels := l.reserveCorrectiveUnloadLocked(modelID)
 	l.mu.Unlock()
 	defer releaseCorrectiveUnload()
+	invokeCancelFuncs(reservedCancels)
 
 	if !waitOwnership() {
 		return
@@ -3765,8 +3796,9 @@ func (l *Library) drainFencedBackendLoad(backend LoadableBackend, modelID string
 		}
 		l.unloadEpoch[modelID]++
 		l.cancelProbeLocked(modelID)
-		moreInvalidated := l.cancelPrefixWarmupLocked(modelID)
+		moreInvalidated, moreCancels := l.cancelPrefixWarmupLocked(modelID)
 		l.mu.Unlock()
+		invokeCancelFuncs(moreCancels)
 		if notifiedTeardown {
 			return
 		}
@@ -4302,9 +4334,10 @@ func (l *Library) runBackendUnloadAction(
 		unloadLoadEpoch := l.loadCommitEpoch[modelID]
 		delete(l.pendingEngineUpgrades, modelID)
 		delete(l.engineUpgradeNotices, modelID)
-		invalidated := l.cancelPrefixWarmupLocked(modelID)
+		invalidated, warmupCancels := l.cancelPrefixWarmupLocked(modelID)
 		l.mu.Unlock()
 		defer releaseUnload()
+		invokeCancelFuncs(warmupCancels)
 		l.notifyBeforeModelTeardown()
 		l.notifyPrefixWarmupInvalidatedModels(invalidated)
 		cancelledProbe := l.cancelProbe(modelID)
@@ -4589,11 +4622,15 @@ func (l *Library) startLoadWithOptions(ctx context.Context, action Action, deadl
 				return
 			}
 			var invalidated []string
+			var warmupCancels []context.CancelFunc
 			for _, unloadID := range action.UnloadFirst {
-				invalidated = append(invalidated, l.cancelPrefixWarmupLocked(unloadID)...)
+				inv, cancels := l.cancelPrefixWarmupLocked(unloadID)
+				invalidated = append(invalidated, inv...)
+				warmupCancels = append(warmupCancels, cancels...)
 			}
 			l.mu.Unlock()
 			releaseUnloadFirst = release
+			invokeCancelFuncs(warmupCancels)
 			l.notifyBeforeModelTeardown()
 			l.notifyPrefixWarmupInvalidatedModels(invalidated)
 			for _, unloadID := range action.UnloadFirst {
@@ -4611,6 +4648,7 @@ func (l *Library) startLoadWithOptions(ctx context.Context, action Action, deadl
 		needsReset := l.needsUnloadBeforeLoadLocked(action.Model)
 		var releaseReset func()
 		var resetInvalidated []string
+		var resetCancels []context.CancelFunc
 		if needsReset {
 			if !slices.Contains(action.UnloadFirst, action.Model) {
 				var reserveErr error
@@ -4624,13 +4662,14 @@ func (l *Library) startLoadWithOptions(ctx context.Context, action Action, deadl
 					return
 				}
 			}
-			resetInvalidated = l.cancelPrefixWarmupLocked(action.Model)
+			resetInvalidated, resetCancels = l.cancelPrefixWarmupLocked(action.Model)
 		}
 		l.mu.Unlock()
 		if needsReset {
 			if releaseReset != nil {
 				defer releaseReset()
 			}
+			invokeCancelFuncs(resetCancels)
 			l.notifyBeforeModelTeardown()
 			l.notifyPrefixWarmupInvalidatedModels(resetInvalidated)
 			l.cancelProbe(action.Model)
@@ -5017,15 +5056,77 @@ type jobSuperviseOptions struct {
 
 func (l *Library) superviseJobWithMode(action Action, events <-chan libraryEvent, ended <-chan jobTailResult, answer *pendingAnswer, refreshOnRefusal bool, opts jobSuperviseOptions) {
 	autoRestart := opts.autoRestart
+	var (
+		ownedJob     *job
+		presetGen    uint64
+		reaped       bool
+		panicRefusal *wire.LocalModelActionRefusal
+	)
+	clearOwnedJobLocked := func() {
+		if ownedJob == nil {
+			return
+		}
+		if l.jobs[action.Model] == ownedJob {
+			delete(l.jobs, action.Model)
+			l.jobEnded[action.Model] = l.commits
+		}
+		ownedJob = nil
+	}
+	// Defer #1 (runs LAST): clear ONLY the owned job, release the load
+	// reservation, and report any recovered panic refusal AFTER child drain,
+	// reap, and final Refresh have completed.
 	defer func() {
+		if ownedJob != nil {
+			l.mu.Lock()
+			clearOwnedJobLocked()
+			l.downloadTracker.clear(action.Model)
+			l.mu.Unlock()
+		}
 		if opts.handle != nil {
 			opts.handle.closeDone()
 		}
 		l.releaseLoadReservation(opts.reservation)
+		if panicRefusal != nil {
+			answer.giveNonBlocking(panicRefusal)
+		}
+	}()
+	// Defer #2 (runs FIRST on any panic): drain remaining events, reap the
+	// spawned child, clear ONLY the owned job, and refresh real tool state
+	// BEFORE Defer #1 releases occupancy or signals an error.
+	defer func() {
+		r := recover()
+		if r == nil {
+			return
+		}
+		slog.Error("local_models.supervise_job_panic", "action", action.Name, "model", action.Model, "panic", redact.Text(fmt.Sprint(r)))
+		if !reaped {
+			for range events {
+			}
+			<-ended
+			reaped = true
+		}
+		l.mu.Lock()
+		clearOwnedJobLocked()
+		l.downloadTracker.clear(action.Model)
+		if action.Name == ActionLoad {
+			l.evictThinkingControlsForModelLocked(action.Model)
+		}
+		l.mu.Unlock()
+		if action.Name == ActionLoad && presetGen != 0 {
+			l.InvalidatePresetGenerationIf(action.Model, presetGen)
+		}
+		if l.ctx.Err() == nil {
+			invokeHookSafely("local_models.supervise_job_panic_refresh_panic", action.Model, func() {
+				l.Refresh(l.ctx)
+			})
+		}
+		panicRefusal = &wire.LocalModelActionRefusal{
+			Code:   CodeToolFailed,
+			Detail: "model job supervisor panicked",
+		}
 	}()
 	answered := false
 	accepted := false
-	var presetGen uint64
 	reply := func(refusal *wire.LocalModelActionRefusal) {
 		if !answered {
 			answered, accepted = true, refusal == nil
@@ -5033,20 +5134,34 @@ func (l *Library) superviseJobWithMode(action Action, events <-chan libraryEvent
 			// accepted job must find it running.
 			if accepted {
 				var invalidated []string
+				var warmupCancels []context.CancelFunc
+				candidate := &job{action: action, autoRestart: autoRestart, ensureOrigin: opts.ensureOrigin, autoHandle: opts.handle}
 				l.mu.Lock()
 				if action.Name == ActionLoad {
 					presetGen = l.nextPresetGenerationLocked(action.Model)
 					l.cancelProbeLocked(action.Model)
-					invalidated = append(invalidated, l.cancelPrefixWarmupLocked(action.Model)...)
+					inv, cancels := l.cancelPrefixWarmupLocked(action.Model)
+					invalidated = append(invalidated, inv...)
+					warmupCancels = append(warmupCancels, cancels...)
 					for _, unloadModel := range action.UnloadFirst {
 						l.cancelProbeLocked(unloadModel)
-						invalidated = append(invalidated, l.cancelPrefixWarmupLocked(unloadModel)...)
+						inv, cancels := l.cancelPrefixWarmupLocked(unloadModel)
+						invalidated = append(invalidated, inv...)
+						warmupCancels = append(warmupCancels, cancels...)
 					}
 				}
-				l.jobs[action.Model] = &job{action: action, autoRestart: autoRestart, ensureOrigin: opts.ensureOrigin, autoHandle: opts.handle}
+				if l.jobs[action.Model] == nil {
+					l.jobs[action.Model] = candidate
+					ownedJob = candidate
+				}
 				delete(l.causes, action.Model)
 				l.mu.Unlock()
-				l.notifyPrefixWarmupInvalidatedModels(invalidated)
+				invokeHookSafely("local_models.job_cancel_panic", action.Model, func() {
+					invokeCancelFuncs(warmupCancels)
+				})
+				invokeHookSafely("local_models.job_invalidation_panic", action.Model, func() {
+					l.notifyPrefixWarmupInvalidatedModels(invalidated)
+				})
 			}
 			answer.give(refusal)
 		}
@@ -5086,11 +5201,17 @@ func (l *Library) superviseJobWithMode(action Action, events <-chan libraryEvent
 					// Publish downloading right away so refreshes do not see the
 					// stale absent state while library status runs. Loads wait for
 					// phaseStarted so pool reservations and unloads appear atomically.
-					l.progress(event)
+					invokeHookSafely("local_models.job_progress_panic", action.Model, func() {
+						l.progress(event)
+					})
 				}
-				l.phaseStarted(event)
+				invokeHookSafely("local_models.job_phase_panic", action.Model, func() {
+					l.phaseStarted(event)
+				})
 			} else {
-				l.progress(event)
+				invokeHookSafely("local_models.job_progress_panic", action.Model, func() {
+					l.progress(event)
+				})
 			}
 		case "result":
 			reply(nil)
@@ -5101,6 +5222,7 @@ func (l *Library) superviseJobWithMode(action Action, events <-chan libraryEvent
 		}
 	}
 	tailRes := <-ended
+	reaped = true
 	exitCode := tailRes.exitCode
 	if l.ctx.Err() != nil {
 		return
@@ -5139,15 +5261,17 @@ func (l *Library) superviseJobWithMode(action Action, events <-chan libraryEvent
 		if answer.missed() || refreshOnRefusal {
 			// Nobody heard the refusal, or a reset-unload already moved the
 			// model to idle; publish a fresh snapshot so state stays current.
-			l.Refresh(l.ctx)
+			invokeHookSafely("local_models.job_refresh_panic", action.Model, func() {
+				l.Refresh(l.ctx)
+			})
 			if refreshOnRefusal {
-				l.runtimeChanged()
+				invokeHookSafely("local_models.job_runtime_changed_panic", action.Model, l.runtimeChanged)
 			}
 		}
 		return
 	}
 	l.mu.Lock()
-	delete(l.jobs, action.Model)
+	clearOwnedJobLocked()
 	wasCancelledDownload := l.cancelledDownloads[action.Model]
 	delete(l.cancelledDownloads, action.Model)
 	l.downloadTracker.clear(action.Model)
@@ -5217,7 +5341,9 @@ func (l *Library) superviseJobWithMode(action Action, events <-chan libraryEvent
 	} else if action.Name == ActionLoad && presetGen != 0 {
 		l.InvalidatePresetGenerationIf(action.Model, presetGen)
 	}
-	l.Refresh(l.ctx)
+	invokeHookSafely("local_models.job_refresh_panic", action.Model, func() {
+		l.Refresh(l.ctx)
+	})
 	// Reset the crash breaker only now: an explicit manual (never ensure,
 	// never automatic) load whose settled refresh confirms "loaded". The
 	// reset helper itself re-checks the settled row under mu.
@@ -5234,7 +5360,7 @@ func (l *Library) superviseJobWithMode(action Action, events <-chan libraryEvent
 		l.mu.Unlock()
 	}
 	if action.Name == ActionLoad {
-		l.runtimeChanged()
+		invokeHookSafely("local_models.job_runtime_changed_panic", action.Model, l.runtimeChanged)
 	}
 }
 
@@ -5401,8 +5527,8 @@ func (l *Library) publishThrottledLocked() {
 		return
 	}
 	l.mu.Unlock()
+	defer l.mu.Lock()
 	l.publish(*toPublish)
-	l.mu.Lock()
 }
 
 // prepareThrottledPublishLocked returns a cloned snapshot to publish now if
@@ -6833,10 +6959,11 @@ func (l *Library) idleUnloadOne(id string, ensure *ensureLoad) {
 		return
 	}
 	unloadLoadEpoch := l.loadCommitEpoch[id]
-	invalidated := l.cancelPrefixWarmupLocked(id)
+	invalidated, warmupCancels := l.cancelPrefixWarmupLocked(id)
 	idleDisarmLogs := l.crashAutoRestartDisarmModelLocked(id, "idle_unload")
 	l.mu.Unlock()
 	defer releaseUnload()
+	invokeCancelFuncs(warmupCancels)
 	emitCrashLogEntries(idleDisarmLogs)
 	l.notifyBeforeModelTeardown()
 	l.notifyPrefixWarmupInvalidatedModels(invalidated)
