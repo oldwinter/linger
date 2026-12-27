@@ -1,6 +1,5 @@
 import { lazy, Suspense, useCallback } from "react";
 
-import { ApprovalUxCardProvider } from "./approval-ux-lingerx/approval-ux-card-context";
 import {
   makeApprovalUxScopeKey,
   recordApprovalRejectionHint,
@@ -14,6 +13,11 @@ import {
 } from "./room-message-card-contract";
 
 export { knownRoomMessageCard } from "./room-message-card-contract";
+
+const LazyApprovalUxCardProvider = lazy(async () => ({
+  default: (await import("./approval-ux-lingerx/approval-ux-card-context"))
+    .ApprovalUxCardProvider,
+}));
 const GuardedDecision = lazy(async () => ({
   default: (await import("./decision-card")).DecisionCard,
 }));
@@ -118,17 +122,17 @@ export function RoomMessageCard(props: RoomMessageCardProps) {
       ? `${card.decision_id}:${card.version}`
       : card.decision_id;
   return (
-    <ApprovalUxCardProvider
-      card={card}
-      currentActorId={props.currentActorId}
-      guardedSurface={guardedSurface}
-      roomId={props.roomId}
-      roomMemberDecisionAllowed={props.roomMemberDecisionAllowed}
-      tenantId={props.tenantId}
-    >
-      <Suspense key={viewKey} fallback={null}>
+    <Suspense key={viewKey} fallback={null}>
+      <LazyApprovalUxCardProvider
+        card={card}
+        currentActorId={props.currentActorId}
+        guardedSurface={guardedSurface}
+        roomId={props.roomId}
+        roomMemberDecisionAllowed={props.roomMemberDecisionAllowed}
+        tenantId={props.tenantId}
+      >
         <View {...props} card={card} onDecision={handleDecision} />
-      </Suspense>
-    </ApprovalUxCardProvider>
+      </LazyApprovalUxCardProvider>
+    </Suspense>
   );
 }

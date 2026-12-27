@@ -1,9 +1,9 @@
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import type { TeamHubExternalConnection } from "@/features/teamhub/teamhub-types";
-import { type Translate, translate } from "@/i18n/language";
 
-import { connectorMessages as m } from "./connectors.messages";
 import { desktopConnectorOAuth } from "@/lib/desktop-connector-oauth";
+
+export { accountIdentityText } from "./account-identity";
 
 const NEEDS_ATTENTION = new Set<TeamHubExternalConnection["status"]>([
   "expired",
@@ -135,18 +135,4 @@ export function reauthorizationConnectUrl(connection?: {
     connect_url: connection.reauthorization_connect_url,
     connect_expires_at: connection.reauthorization_connect_expires_at,
   });
-}
-
-/**
- * A connection's identity label as display text, or undefined when it has
- * none. An Outlook label is the Microsoft account's sign-in name, which can
- * belong to another mail provider, so it is never shown as the mailbox.
- */
-export function accountIdentityText(
-  provider: string,
-  label: string | null | undefined,
-  t: Translate = translate,
-): string | undefined {
-  if (!label) return undefined;
-  return provider === "outlook" ? t(m.signedInAs, { account: label }) : label;
 }
