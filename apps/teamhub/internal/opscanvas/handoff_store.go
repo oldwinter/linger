@@ -121,8 +121,8 @@ func (s *sidecarStore) wireLockChan(tenantID string) chan struct{} {
 
 // withWireLockCtx serializes both concurrent goroutines in this process and
 // concurrent TeamHub processes accessing tenantID's handoff-wire sidecar file
-// while honoring ctx cancellation and deadlines before and during in-process
-// lock acquisition.
+// while honoring ctx cancellation and deadlines across both in-process and OS
+// file lock acquisition.
 func (s *sidecarStore) withWireLockCtx(ctx context.Context, tenantID string, fn func() error) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -146,7 +146,12 @@ func (s *sidecarStore) withWireLockCtx(ctx context.Context, tenantID string, fn 
 	if s.root == "" {
 		return fn()
 	}
-	return withExclusiveFileLock(s.handoffWiresPath(tenantID), fn)
+	return withExclusiveFileLockCtx(ctx, s.handoffWiresPath(tenantID), func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return fn()
+	})
 }
 
 // withWireLock serializes both concurrent goroutines in this process and

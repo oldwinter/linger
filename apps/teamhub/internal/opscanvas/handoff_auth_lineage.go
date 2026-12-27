@@ -10,18 +10,36 @@ import (
 
 const inLockEndpointLookupTimeout = 5 * time.Second
 
+func withBoundedTimeout(ctx context.Context, limit time.Duration) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if limit <= 0 {
+		limit = inLockEndpointLookupTimeout
+	}
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= limit {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, limit)
+}
+
 // withBoundedInLockLookupTimeout ensures endpoint authorization lookups run
 // under a bounded deadline ceiling (<= inLockEndpointLookupTimeout) when
 // invoked inside per-tenant wire locks, while preserving any tighter caller
 // deadline.
 func withBoundedInLockLookupTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
-	if ctx == nil {
-		ctx = context.Background()
+	return withBoundedTimeout(ctx, inLockEndpointLookupTimeout)
+}
+
+func (e *handoffWireEngine) inLockLookupLimit() time.Duration {
+	if e != nil && e.inLockLookupTimeout > 0 {
+		return e.inLockLookupTimeout
 	}
-	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= inLockEndpointLookupTimeout {
-		return ctx, func() {}
-	}
-	return context.WithTimeout(ctx, inLockEndpointLookupTimeout)
+	return inLockEndpointLookupTimeout
+}
+
+func (e *handoffWireEngine) withInLockLookupTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	return withBoundedTimeout(ctx, e.inLockLookupLimit())
 }
 
 type endpointAuthorizerFn func(ctx context.Context, scope Scope, endpoints []HandoffEndpoint) (map[string]bool, error)
@@ -97,7 +115,7 @@ func (e *handoffWireEngine) authorizeEndpoints(
 	if len(unique) == 0 {
 		return map[string]bool{}, nil
 	}
-	lookupCtx, cancel := withBoundedInLockLookupTimeout(ctx)
+	lookupCtx, cancel := e.withInLockLookupTimeout(ctx)
 	defer cancel()
 	if authorizer != nil {
 		authMap, err := authorizer(lookupCtx, scope, unique)

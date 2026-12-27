@@ -49,16 +49,25 @@ func (r *postgresReader) AuthorizeHandoffEndpoints(
 	}
 
 	if len(roomIDs) > 0 {
+		if err := lookupCtx.Err(); err != nil {
+			return nil, fmt.Errorf("authorize ops canvas rooms by id: %w", err)
+		}
 		if err := r.authorizeRoomsByID(lookupCtx, scope, roomIDs, authorized); err != nil {
 			return nil, fmt.Errorf("authorize ops canvas rooms by id: %w", err)
 		}
 	}
 	if len(agentIDs) > 0 {
+		if err := lookupCtx.Err(); err != nil {
+			return nil, fmt.Errorf("authorize ops canvas agents by id: %w", err)
+		}
 		if err := r.authorizeAgentsByID(lookupCtx, scope, agentIDs, authorized); err != nil {
 			return nil, fmt.Errorf("authorize ops canvas agents by id: %w", err)
 		}
 	}
 	if len(taskIDs) > 0 {
+		if err := lookupCtx.Err(); err != nil {
+			return nil, fmt.Errorf("authorize ops canvas tasks by id: %w", err)
+		}
 		if err := r.authorizeTasksByID(lookupCtx, scope, taskIDs, authorized); err != nil {
 			return nil, fmt.Errorf("authorize ops canvas tasks by id: %w", err)
 		}
