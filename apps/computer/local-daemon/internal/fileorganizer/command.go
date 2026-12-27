@@ -92,9 +92,11 @@ func (r request) execute(root *os.Root, id string, storageRoot, stateRoot *os.Ro
 		}
 		save := func() error { return writeToRoot(stateRoot, b.ID, b) }
 		err := b.apply(root, r.Action == "undo", save)
-		// A failed resume preflight must retire the stale forward plan.
+		// A failed resume preflight must retire the stale forward plan and
+		// clear Creating/CreatingToken so persisted state remains valid.
 		// A new preview can still organize the files left at the top level.
 		if r.Action == "resume" && errors.Is(err, errChanged) {
+			b.retireCreating()
 			b.Stale = true
 			if saveErr := save(); saveErr != nil {
 				return saveErr
