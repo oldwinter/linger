@@ -76,6 +76,70 @@ func TestUploadAgentSkillPackageRejectsAgentPrincipalAndBearerTokenFailClosed(t 
 			t.Fatalf("missing human session status = %d body=%s, want %d", rec.Code, rec.Body.String(), http.StatusForbidden)
 		}
 	})
+
+	t.Run("multiple Authorization headers with Basic then Bearer rejected with 403 even alongside valid human session cookie", func(t *testing.T) {
+		rawToken := bytes.Repeat([]byte{0x43}, 32)
+		cookieVal := hex.EncodeToString(rawToken)
+		handlerReached := false
+		appWithSession := &App{
+			cfg: config.Config{CookieName: "teamhub_session"},
+			sessionLoaderOverride: func(_ context.Context, _ []byte) (store.GetActiveSessionRow, error) {
+				return store.GetActiveSessionRow{
+					AccountID:     "acct_sponsor_1",
+					HumanActorID:  "actor_sponsor_1",
+					HumanTenantID: "tenant_1",
+				}, nil
+			},
+		}
+
+		// 1. Full middleware stack rejects multi-header bypass with 403 before session/handler runs.
+		r := gin.New()
+		r.POST(
+			"/v0/tenants/:tenantId/agents/:agentId/skill-packages",
+			appWithSession.forbidAgentCredentialOnHumanRoute(),
+			appWithSession.requireSession(),
+			func(c *gin.Context) {
+				handlerReached = true
+				appWithSession.uploadAgentSkillPackage(c)
+			},
+		)
+		req := httptest.NewRequest(http.MethodPost, "/v0/tenants/tenant_1/agents/agent_1/skill-packages", bytes.NewReader([]byte("zip")))
+		req.Header.Add("Authorization", "Basic human-placeholder")
+		req.Header.Add("Authorization", "Bearer th_agent_valid")
+		req.AddCookie(&http.Cookie{Name: "teamhub_session", Value: cookieVal})
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("multi-header middleware status = %d body=%s, want %d", rec.Code, rec.Body.String(), http.StatusForbidden)
+		}
+		if handlerReached {
+			t.Fatal("upload handler must not execute when multiple Authorization headers are sent")
+		}
+
+		// 2. Direct handler defense-in-depth ALSO rejects multi-header request with 403.
+		direct := gin.New()
+		direct.POST("/v0/tenants/:tenantId/agents/:agentId/skill-packages", func(c *gin.Context) {
+			c.Set(principalKey, principal{
+				Session: store.GetActiveSessionRow{
+					AccountID:     "acct_sponsor_1",
+					HumanActorID:  "actor_sponsor_1",
+					HumanTenantID: "tenant_1",
+				},
+			})
+			appWithSession.uploadAgentSkillPackage(c)
+		})
+		directReq := httptest.NewRequest(http.MethodPost, "/v0/tenants/tenant_1/agents/agent_1/skill-packages", bytes.NewReader([]byte("zip")))
+		directReq.Header.Add("Authorization", "Basic human-placeholder")
+		directReq.Header.Add("Authorization", "Bearer th_agent_valid")
+		directReq.AddCookie(&http.Cookie{Name: "teamhub_session", Value: cookieVal})
+		directRec := httptest.NewRecorder()
+		direct.ServeHTTP(directRec, directReq)
+
+		if directRec.Code != http.StatusForbidden {
+			t.Fatalf("multi-header direct handler status = %d body=%s, want %d", directRec.Code, directRec.Body.String(), http.StatusForbidden)
+		}
+	})
 }
 
 func TestUploadAgentSkillPackageAllowsAuthenticatedHumanSponsor(t *testing.T) {

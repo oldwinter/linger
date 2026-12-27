@@ -19,20 +19,29 @@ import (
 
 const agentSkillUploadConfirmationRequiredMessage = "Agents must publish or install Skills through the owner-confirmed Agent Skill publish endpoint"
 
-func isNonHumanBearerCredential(header string) bool {
-	trimmed := strings.TrimSpace(header)
-	if trimmed == "" {
+func hasForbiddenAuthorizationHeader(c *gin.Context) bool {
+	if c == nil || c.Request == nil {
 		return false
 	}
-	return len(trimmed) >= 7 && strings.EqualFold(trimmed[:7], "Bearer ")
+	values := c.Request.Header.Values("Authorization")
+	if len(values) > 1 {
+		return true
+	}
+	for _, value := range values {
+		if strings.TrimSpace(value) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // forbidAgentCredentialOnHumanRoute fails closed with 403 Forbidden whenever
-// an Agent principal or bearer token attempts to bypass the confirmation-gated
-// Agent Skill publish route by hitting a human-only Skill upload endpoint.
+// an Agent principal or any Authorization header attempts to bypass the
+// confirmation-gated Agent Skill publish route by hitting a human-only Skill
+// upload endpoint.
 func (a *App) forbidAgentCredentialOnHumanRoute() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		if _, isAgent := agentcredential.PrincipalFromContext(c.Request.Context()); isAgent || isNonHumanBearerCredential(c.GetHeader("Authorization")) {
+		if _, isAgent := agentcredential.PrincipalFromContext(c.Request.Context()); isAgent || hasForbiddenAuthorizationHeader(c) {
 			a.writeError(c, http.StatusForbidden, "FORBIDDEN", agentSkillUploadConfirmationRequiredMessage)
 			c.Abort()
 			return
@@ -42,7 +51,7 @@ func (a *App) forbidAgentCredentialOnHumanRoute() gin.HandlerFunc {
 }
 
 func (a *App) requireHumanSkillUploadSponsor(c *gin.Context) (string, bool) {
-	if _, isAgent := agentcredential.PrincipalFromContext(c.Request.Context()); isAgent || isNonHumanBearerCredential(c.GetHeader("Authorization")) {
+	if _, isAgent := agentcredential.PrincipalFromContext(c.Request.Context()); isAgent || hasForbiddenAuthorizationHeader(c) {
 		a.writeError(c, http.StatusForbidden, "FORBIDDEN", agentSkillUploadConfirmationRequiredMessage)
 		return "", false
 	}

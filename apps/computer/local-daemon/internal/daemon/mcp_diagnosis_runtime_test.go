@@ -439,6 +439,57 @@ func TestPrepareMCPErrorCapturesAndEmitsSanitizedDiagnosisAndClosesProxies(t *te
 	}
 }
 
+type mcpDiagFailingResolver struct {
+	err error
+}
+
+func (r mcpDiagFailingResolver) Resolve(context.Context, protocol.Command, json.RawMessage) (provider.OperationSpec, error) {
+	return provider.OperationSpec{}, r.err
+}
+
+func TestNonMCPPreparationFailureDoesNotEmitFalseMCPDiagnosis(t *testing.T) {
+	t.Parallel()
+
+	backend := &prepareBackend{}
+	d, stream, command := prepareDaemonFixture(t, backend, true)
+	d.mcpDiagnosis.Store(true)
+	d.mcpDiagnosisPostExitGrace = 500 * time.Millisecond
+	d.operationResolver = mcpDiagFailingResolver{err: errors.New("reload unavailable")}
+
+	prepareCtx, cancel := context.WithCancel(t.Context())
+	prepared := &preparedOperation{
+		identity:       operationIdentity(command),
+		command:        command,
+		startedAt:      time.Now(),
+		expiryTimer:    time.NewTimer(time.Minute),
+		stopConnection: func() bool { return true },
+		done:           make(chan struct{}),
+		cleanupDone:    make(chan struct{}),
+		cancelled:      prepareCtx.Done(),
+		cancel:         cancel,
+	}
+	defer prepared.expiryTimer.Stop()
+
+	d.runOperationPrepare(prepareCtx, stream, prepared)
+
+	if diag := prepared.diagnosis(); diag != nil {
+		t.Fatalf("non-MCP preparation failure must NOT synthesize MCP diagnosis, got %+v", diag)
+	}
+
+	var mu sync.Mutex
+	var emitted []protocol.Event
+	emit := func(_ context.Context, ev protocol.Event) error {
+		mu.Lock()
+		emitted = append(emitted, ev)
+		mu.Unlock()
+		return nil
+	}
+	d.emitPreflightMCPDiagnosis(t.Context(), nil, prepared, false, errors.New("reload unavailable"), emit)
+	if len(emitted) != 0 {
+		t.Fatalf("non-MCP preparation failure must NOT emit status.changed MCP diagnosis, got %d events", len(emitted))
+	}
+}
+
 func TestNegotiatedMcpDiagnosisStripsWhenFeatureDisabled(t *testing.T) {
 	t.Parallel()
 

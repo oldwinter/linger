@@ -335,6 +335,7 @@ func (d *Daemon) runOperationPrepare(ctx context.Context, stream transport.Strea
 			BeforeToolCall: prepared.requireActivation,
 		})
 	}
+	mcpPrepareFailed := false
 	if err == nil {
 		spec.MCPConfig = proxies.Config()
 		spec.TrustedLocalMCPTools = proxies.LocalToolNames()
@@ -344,16 +345,20 @@ func (d *Daemon) runOperationPrepare(ctx context.Context, stream transport.Strea
 		prepared.nativeResume = result.NativeResume
 		prepared.resumeMu.Unlock()
 		err = prepareErr
+		mcpPrepareFailed = prepareErr != nil
 	}
 	if err == nil {
 		err = d.ledger.CompletePreparation(ctx, prepared.identity, command)
 	}
 	if err != nil {
 		// Snapshot bounded sanitized MCP failure diagnosis BEFORE canceling and
-		// closing preflight proxies so downstream operation failure can surface
-		// the exact unavailable servers to the active chat room.
-		if diag := d.collectPreflightMCPDiagnosis(proxies, err); diag != nil {
-			prepared.setDiagnosis(diag)
+		// closing preflight proxies only when PrepareMCP itself failed (not on
+		// unrelated prep errors or speculative cancellation) and the peer
+		// advertised mcp_diagnosis support.
+		if d.mcpDiagnosis.Load() && mcpPrepareFailed && !errors.Is(err, context.Canceled) {
+			if diag := d.collectPreflightMCPDiagnosis(proxies, err, true); diag != nil {
+				prepared.setDiagnosis(diag)
+			}
 		}
 		prepared.cancel()
 		closeErr := proxies.Close()

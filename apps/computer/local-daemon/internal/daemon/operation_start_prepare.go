@@ -344,11 +344,11 @@ func (d *Daemon) observeOperationMCPReadiness(ctx context.Context, proxies *mcpp
 }
 
 // collectPreflightMCPDiagnosis snapshots bounded, closed-template sanitized MCP
-// failure details before preflight proxies are closed. When proxies have not
-// been opened yet (or do not report a degraded server) and a non-cancellation
-// preflight MCP error occurred, it falls back to a closed-template degraded
-// summary derived from the structured error classification.
-func (d *Daemon) collectPreflightMCPDiagnosis(proxies *mcpproxy.Set, causeErr error) *mcpproxy.DiagnosisSummary {
+// failure details before preflight proxies are closed. When proxies report
+// genuinely degraded servers it surfaces those servers; it synthesizes a
+// fallback mcp_server diagnosis from causeErr ONLY when mcpPrepareFailed is
+// true so unrelated preparation failures never emit false missing-MCP banners.
+func (d *Daemon) collectPreflightMCPDiagnosis(proxies *mcpproxy.Set, causeErr error, mcpPrepareFailed bool) *mcpproxy.DiagnosisSummary {
 	if proxies != nil && proxies.HasServers() {
 		diagCtx, cancel := context.WithTimeout(context.Background(), d.mcpDiagnosisGracePeriod())
 		defer cancel()
@@ -357,7 +357,7 @@ func (d *Daemon) collectPreflightMCPDiagnosis(proxies *mcpproxy.Set, causeErr er
 			return &summary
 		}
 	}
-	if causeErr == nil || errors.Is(causeErr, context.Canceled) {
+	if !mcpPrepareFailed || causeErr == nil || errors.Is(causeErr, context.Canceled) {
 		return nil
 	}
 	diag := mcpproxy.ClassifyServerError("mcp_server", "MCP Server", causeErr)
@@ -381,7 +381,7 @@ func (d *Daemon) emitPreflightMCPDiagnosis(
 		return
 	}
 	if proxies != nil && proxies.HasServers() {
-		if summary := d.collectPreflightMCPDiagnosis(proxies, nil); summary != nil {
+		if summary := d.collectPreflightMCPDiagnosis(proxies, nil, false); summary != nil {
 			emitMCPDiagnosisEvent(ctx, *summary, emit)
 			return
 		}
@@ -393,7 +393,7 @@ func (d *Daemon) emitPreflightMCPDiagnosis(
 		}
 	}
 	if mcpProxiesFailed {
-		if summary := d.collectPreflightMCPDiagnosis(nil, causeErr); summary != nil {
+		if summary := d.collectPreflightMCPDiagnosis(nil, causeErr, true); summary != nil {
 			emitMCPDiagnosisEvent(ctx, *summary, emit)
 		}
 	}
