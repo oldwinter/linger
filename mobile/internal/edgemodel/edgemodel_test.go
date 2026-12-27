@@ -27,6 +27,7 @@ func (f fixedTelemetry) ReadTelemetry() edgemodel.DeviceTelemetry {
 }
 
 func TestCatalogAndGuardrails(t *testing.T) {
+	t.Parallel()
 	em := edgemodel.New(config.EdgeAIPreferences{
 		Enabled:           true,
 		Backend:           "auto",
@@ -109,6 +110,7 @@ func TestCatalogAndGuardrails(t *testing.T) {
 }
 
 func TestLoopbackBridgeSecurityProbeAndFallback(t *testing.T) {
+	t.Parallel()
 	// Reject non-loopback remote hosts so private on-device data never leaks.
 	if _, err := edgemodel.ValidateLoopbackBridgeURL("https://evil.example.com:8080"); err == nil {
 		t.Fatal("expected remote non-loopback bridge URL to be rejected")
@@ -186,6 +188,7 @@ func TestLoopbackBridgeSecurityProbeAndFallback(t *testing.T) {
 }
 
 func TestScenarioA_StructurePocketNote(t *testing.T) {
+	t.Parallel()
 	em := edgemodel.New(config.EdgeAIPreferences{Enabled: true, Backend: "builtin"})
 	raw := "Um, uh, quick sync after the release meeting, you know, we talked about iOS TLS pinning. Remember to rotate the staging API token tomorrow, and follow up with Maya on the TestFlight build #release"
 	res, err := em.StructurePocketNote(context.Background(), raw)
@@ -207,6 +210,7 @@ func TestScenarioA_StructurePocketNote(t *testing.T) {
 }
 
 func TestScenarioB_EmbeddingAndInt8Quantization(t *testing.T) {
+	t.Parallel()
 	em := edgemodel.New(config.EdgeAIPreferences{Enabled: true, Backend: "builtin"})
 	vecs, err := em.EmbedTexts(context.Background(), []string{
 		"deployment rollout steps for production release",
@@ -239,6 +243,7 @@ func TestScenarioB_EmbeddingAndInt8Quantization(t *testing.T) {
 }
 
 func TestScenarioC_DecisionCardRiskTriageUnder500ms(t *testing.T) {
+	t.Parallel()
 	em := edgemodel.New(config.EdgeAIPreferences{Enabled: true, Backend: "builtin"})
 	ctx := context.Background()
 
@@ -380,6 +385,7 @@ func TestScenarioC_DecisionCardRiskTriageUnder500ms(t *testing.T) {
 }
 
 func TestScenarioD_GuardAndPolishDraft(t *testing.T) {
+	t.Parallel()
 	em := edgemodel.New(config.EdgeAIPreferences{Enabled: true, Backend: "builtin", SecretGuardMode: "block"})
 	ctx := context.Background()
 
@@ -419,6 +425,7 @@ func TestScenarioD_GuardAndPolishDraft(t *testing.T) {
 }
 
 func TestScenarioE_OfflineEmergencyAssistantGroundingAndHandoff(t *testing.T) {
+	t.Parallel()
 	em := edgemodel.New(config.EdgeAIPreferences{Enabled: true, Backend: "builtin"})
 	ctx := context.Background()
 
@@ -448,6 +455,7 @@ func TestScenarioE_OfflineEmergencyAssistantGroundingAndHandoff(t *testing.T) {
 }
 
 func TestConcurrentEdgeModelAccessRaceSafe(t *testing.T) {
+	t.Parallel()
 	em := edgemodel.New(config.EdgeAIPreferences{Enabled: true, Backend: "builtin"})
 	var wg sync.WaitGroup
 	for i := 0; i < 6; i++ {
@@ -509,6 +517,7 @@ func (b *blockingProbeEngine) Embed(_ context.Context, _ []string) ([][]float32,
 }
 
 func TestValidateLoopbackBridgeURLRejectsControlQueryAndFragment(t *testing.T) {
+	t.Parallel()
 	bad := []string{
 		"http://127.0.0.1:11435?foo=bar",
 		"http://127.0.0.1:11435#frag",
@@ -524,6 +533,7 @@ func TestValidateLoopbackBridgeURLRejectsControlQueryAndFragment(t *testing.T) {
 }
 
 func TestLocalBridgeEmbedValidationAndFallback(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name string
 		body string
@@ -585,6 +595,7 @@ func TestLocalBridgeEmbedValidationAndFallback(t *testing.T) {
 }
 
 func TestStaleProbeAndDiscoverDoNotClobberConcurrentConfigure(t *testing.T) {
+	t.Parallel()
 	em := edgemodel.New(config.EdgeAIPreferences{Enabled: true, Backend: "auto"})
 	staleBridge := &blockingProbeEngine{
 		name:    edgemodel.BackendMLXSwift,
@@ -648,6 +659,7 @@ func TestStaleProbeAndDiscoverDoNotClobberConcurrentConfigure(t *testing.T) {
 }
 
 func TestUTF8SafeTruncationAndNonFiniteVectorGuards(t *testing.T) {
+	t.Parallel()
 	// 1. BuiltinEngine.GenerateText must preserve valid UTF-8 across multi-byte CJK runes.
 	be := edgemodel.NewBuiltinEngine(edgemodel.DefaultEmbeddingDim)
 	gen, err := be.GenerateText(context.Background(), edgemodel.TextRequest{
@@ -743,6 +755,7 @@ func (b *delayedTriageBridge) GenerateText(ctx context.Context, _ edgemodel.Text
 }
 
 func TestTriageDecisionCardHonorsExplicitCallerDeadline(t *testing.T) {
+	t.Parallel()
 	em := edgemodel.New(config.EdgeAIPreferences{Enabled: true, Backend: "auto"})
 	em.SetBridgeEngine(&delayedTriageBridge{
 		delay: 420 * time.Millisecond,

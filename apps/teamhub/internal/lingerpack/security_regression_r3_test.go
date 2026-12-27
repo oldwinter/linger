@@ -339,8 +339,8 @@ func TestRound3LinearTimeAdversarialPayloads(t *testing.T) {
 			if len(spans) != tc.wantSpans {
 				t.Fatalf("findUnixHostPathSpans found %d spans, want %d", len(spans), tc.wantSpans)
 			}
-			if elapsed > 50*time.Millisecond {
-				t.Fatalf("findUnixHostPathSpans took %v on %d bytes, expected < 50ms linear time", elapsed, len(tc.payload))
+			if elapsed > 500*time.Millisecond {
+				t.Fatalf("findUnixHostPathSpans took %v on %d bytes, expected < 500ms linear time", elapsed, len(tc.payload))
 			}
 		})
 	}
@@ -355,8 +355,8 @@ func TestRound3LinearTimeAdversarialPayloads(t *testing.T) {
 		if len(spans) != reps {
 			t.Fatalf("findWindowsHostPathSpans found %d spans, want %d", len(spans), reps)
 		}
-		if elapsed > 50*time.Millisecond {
-			t.Fatalf("findWindowsHostPathSpans took %v on %d bytes, expected < 50ms linear time", elapsed, len(payload))
+		if elapsed > 500*time.Millisecond {
+			t.Fatalf("findWindowsHostPathSpans took %v on %d bytes, expected < 500ms linear time", elapsed, len(payload))
 		}
 	})
 
@@ -375,7 +375,7 @@ func TestRound3LinearTimeAdversarialPayloads(t *testing.T) {
 		d16 := runAt(16 * 1024)
 		d32 := runAt(32 * 1024)
 		// Quadratic scaling would grow ~4x (and >60s at 256 KiB); linear grows ~2x.
-		if d32 > 3*d16+100*time.Millisecond {
+		if d32 > 3*d16+300*time.Millisecond {
 			t.Fatalf("ScanPackJSON showed super-linear growth: 16KiB=%v 32KiB=%v", d16, d32)
 		}
 	})

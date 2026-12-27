@@ -1,21 +1,8 @@
 import { describe, expect, it } from "vitest";
 
-import {
-  INKLING_2_MINI_ANNOUNCEMENT_URL,
-  INKLING_2_MINI_HF_URL,
-  isInkling2MiniModelId,
-} from "./featured-models.js";
+import { isInkling2MiniModelId } from "./featured-models.js";
 
 describe("featured-models", () => {
-  it("exports HTTPS partner URLs for Inkling 2 Mini", () => {
-    expect(INKLING_2_MINI_ANNOUNCEMENT_URL).toBe(
-      "https://thinkingmachines.ai/news/inkling-2-mini/",
-    );
-    expect(INKLING_2_MINI_HF_URL).toBe(
-      "https://huggingface.co/thinkingmachines/Inkling-2-Mini",
-    );
-  });
-
   it("matches structured Inkling 2 Mini model IDs across case, tags, siblings, and org prefixes", () => {
     for (const id of [
       "inkling-2-mini",

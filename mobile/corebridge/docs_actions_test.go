@@ -107,6 +107,7 @@ func (f *fakeDocsDetailClient) ListDocumentCommentThreads(_ context.Context, _ s
 }
 
 func TestFetchDocDetailConcurrentlyReportsPartialErrors(t *testing.T) {
+	t.Parallel()
 	client := &fakeDocsDetailClient{
 		doc: api.Document{
 			ID: "doc_1", Title: "Guide.md", Format: "markdown", RepresentationFormat: "markdown", Status: "active",
@@ -146,6 +147,7 @@ func TestFetchDocDetailConcurrentlyReportsPartialErrors(t *testing.T) {
 }
 
 func TestValidateDocPreviewURLSecurityPolicy(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name      string
 		preview   string
@@ -184,6 +186,7 @@ func TestValidateDocPreviewURLSecurityPolicy(t *testing.T) {
 }
 
 func TestClassifyDocKind(t *testing.T) {
+	t.Parallel()
 	if got := classifyDocKind(api.Document{Title: "notes.md", Format: "markdown"}, "notes.md", "text/markdown", []byte("# hi")); got != "markdown" {
 		t.Fatalf("markdown got %q", got)
 	}
@@ -205,6 +208,7 @@ func TestClassifyDocKind(t *testing.T) {
 }
 
 func TestDocsActionsEndToEndAgainstFakeServer(t *testing.T) {
+	t.Parallel()
 	rt, srv, _, cacheDir := startAuthenticatedDocsRuntime(t)
 
 	// 1. docs.tree (my, shared, room, invalid)
@@ -481,6 +485,7 @@ func TestDocsActionsEndToEndAgainstFakeServer(t *testing.T) {
 }
 
 func TestDocsActionsDemoModeFullFlow(t *testing.T) {
+	t.Parallel()
 	cacheDir := t.TempDir()
 	cfg, _ := json.Marshal(StartConfig{
 		DataDir:  t.TempDir(),
@@ -652,6 +657,7 @@ func TestDocsActionsDemoModeFullFlow(t *testing.T) {
 }
 
 func TestDocsSaveContentAndEditableCreateConnected(t *testing.T) {
+	t.Parallel()
 	baseSrv, err := testutil.NewFakeServer(false)
 	if err != nil {
 		t.Fatalf("NewFakeServer: %v", err)

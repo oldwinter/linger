@@ -80,6 +80,7 @@ func TestCodexNamesNewThreadAfterTurnStart(t *testing.T) {
 }
 
 func TestCodexResumeKeepsName(t *testing.T) {
+	t.Parallel()
 	fake := newCodexFake(t, []codexFakeTurn{{Status: "completed", DelayMs: 100}}, nil)
 	rt := fake.runtime(nil)
 	spec := fake.spec()
@@ -102,6 +103,7 @@ func TestCodexResumeKeepsName(t *testing.T) {
 }
 
 func TestCodexPrepareNamesBeforeReturning(t *testing.T) {
+	t.Parallel()
 	for mode, status := range map[string]string{"normal": statusCompleted, "reject_name": statusFailed} {
 		t.Run(mode, func(t *testing.T) {
 			fake := newCodexFake(t, nil, map[string]string{"FAKE_MODES": mode})
@@ -134,6 +136,7 @@ func (s *codexStuckStdin) Close() error {
 }
 
 func TestCodexBestEffortRequestKeepsStdin(t *testing.T) {
+	t.Parallel()
 	for _, bestEffort := range []bool{true, false} {
 		stdin := &codexStuckStdin{closed: make(chan struct{})}
 		transport := newCodexTransport(stdin)
@@ -158,6 +161,7 @@ func TestCodexBestEffortRequestKeepsStdin(t *testing.T) {
 }
 
 func TestCodexTransportClosedInputMarksServerGoneAndCanceledWriteIsUnsent(t *testing.T) {
+	t.Parallel()
 	stdin := &codexStuckStdin{closed: make(chan struct{})}
 	transport := newCodexTransport(stdin)
 	server := &codexModelServer{

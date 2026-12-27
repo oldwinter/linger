@@ -16,6 +16,7 @@ import (
 )
 
 func TestWriteFenceMiddlewareRejectsNonProbesAndAllowsExemptRoutes(t *testing.T) {
+	t.Parallel()
 	fenceFile := filepath.Join(t.TempDir(), "upgrade-write-fence")
 
 	a := &App{
@@ -125,6 +126,7 @@ func TestWriteFenceMiddlewareRejectsNonProbesAndAllowsExemptRoutes(t *testing.T)
 }
 
 func TestWaitForWriteFenceDefersUntilClearedAndRespectsContextCancel(t *testing.T) {
+	t.Parallel()
 	t.Run("starts workers once fence file is removed", func(t *testing.T) {
 		fenceFile := filepath.Join(t.TempDir(), "upgrade-write-fence")
 		if err := os.WriteFile(fenceFile, []byte("1"), 0o600); err != nil {

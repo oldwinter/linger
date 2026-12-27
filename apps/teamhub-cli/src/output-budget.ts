@@ -1,5 +1,10 @@
-import type { CommandOption } from "./command-definition.js";
+import type {
+  CommandOption,
+  OutputBudgetOptions,
+} from "./command-definition.js";
 import { echo, invalidFlag } from "./input-issues.js";
+
+export type { OutputBudgetOptions };
 
 export const GLOBAL_OUTPUT_OPTIONS: Readonly<Record<string, CommandOption>> = {
   "--fields": {
@@ -14,12 +19,6 @@ export const GLOBAL_OUTPUT_OPTIONS: Readonly<Record<string, CommandOption>> = {
       "Bound JSON output to an estimated token budget (integer >= 64).",
   },
 };
-
-export interface OutputBudgetOptions {
-  readonly fields?: readonly (readonly string[])[];
-  readonly compact?: boolean;
-  readonly maxTokens?: number;
-}
 
 export interface BudgetTruncationMeta {
   readonly truncated: true;

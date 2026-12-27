@@ -23,6 +23,7 @@ func (emptyResponseHostBridge) CallHost([]byte) ([]byte, error) {
 }
 
 func TestMediaFetchMimeExtensionNoSelfOverwriteAndLockReclaim(t *testing.T) {
+	t.Parallel()
 	payload := []byte("0123456789abcdef-report-mime-exact-41byte")
 	if len(payload) != 41 {
 		t.Fatalf("expected 41-byte payload, got %d", len(payload))
@@ -60,6 +61,7 @@ func TestMediaFetchMimeExtensionNoSelfOverwriteAndLockReclaim(t *testing.T) {
 }
 
 func TestMediaFetchRejectsCrossOriginAndRedirects(t *testing.T) {
+	t.Parallel()
 	evil := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		t.Errorf("evil server must never be contacted by media.fetch")
 		w.WriteHeader(http.StatusOK)
@@ -96,6 +98,7 @@ func TestMediaFetchRejectsCrossOriginAndRedirects(t *testing.T) {
 }
 
 func TestDisconnectCacheClearAndUnpairClearHTTPClientAndMediaDisk(t *testing.T) {
+	t.Parallel()
 	srv, err := testutil.NewFakeServer(false)
 	if err != nil {
 		t.Fatalf("NewFakeServer: %v", err)
@@ -194,6 +197,7 @@ func TestDisconnectCacheClearAndUnpairClearHTTPClientAndMediaDisk(t *testing.T) 
 }
 
 func TestInvokeHostOpRejectsEmptyResponse(t *testing.T) {
+	t.Parallel()
 	sec := hostSecretsBackend{host: emptyResponseHostBridge{}}
 	if err := sec.Set("host_token_1", []byte("secret")); err == nil {
 		t.Fatal("expected error when HostBridge returns empty response on secrets.set")
@@ -208,6 +212,7 @@ func TestInvokeHostOpRejectsEmptyResponse(t *testing.T) {
 }
 
 func TestFailedPairingPreservesDemoMode(t *testing.T) {
+	t.Parallel()
 	cfg, _ := json.Marshal(StartConfig{
 		DataDir:  t.TempDir(),
 		CacheDir: t.TempDir(),
@@ -237,6 +242,7 @@ func TestFailedPairingPreservesDemoMode(t *testing.T) {
 }
 
 func TestVoiceRefreshTokenValidatesLiveKitEndpoint(t *testing.T) {
+	t.Parallel()
 	srv, err := testutil.NewFakeServer(false)
 	if err != nil {
 		t.Fatalf("NewFakeServer: %v", err)
@@ -287,6 +293,7 @@ func TestVoiceRefreshTokenValidatesLiveKitEndpoint(t *testing.T) {
 }
 
 func TestDemoDecideCardAcceptsApproveDenyVerbs(t *testing.T) {
+	t.Parallel()
 	cfg, _ := json.Marshal(StartConfig{
 		DataDir:  t.TempDir(),
 		CacheDir: t.TempDir(),

@@ -17,6 +17,7 @@ import (
 )
 
 func TestParseLSAppInfoExtractsBundleAndName(t *testing.T) {
+	t.Parallel()
 	raw := `"CFBundleIdentifier"="com.apple.Safari"
 "LSDisplayName"="Safari"
 `
@@ -393,6 +394,7 @@ func TestResolveAppTargetForAgentBrowserAlwaysUsesRealBundle(t *testing.T) {
 }
 
 func TestGuardedScriptEnforcesApprovedAppsNamesAndReroutes(t *testing.T) {
+	t.Parallel()
 	script := guardedScript("{}", "return cua.getApp('Google Chrome');", 0, 10, 10, &scriptAppAllowlist{
 		PIDs:    []int{10, 11},
 		Bundles: []string{"com.google.chrome"},

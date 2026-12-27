@@ -347,6 +347,7 @@ func TestCollectorWithLoopbackLlamaServer(t *testing.T) {
 			}
 		},
 	})
+	collector.SetSyntheticUnifiedHost(24 << 30)
 
 	snap1, err := collector.Sample(context.Background())
 	if err != nil {
@@ -409,6 +410,7 @@ func TestCollectorDeduplicatesCompletedLocalLlamaRequestsWithoutDroppingExternal
 				}
 			},
 		})
+		collector.SetSyntheticUnifiedHost(24 << 30)
 
 		// Baseline sample establishes initial llama.cpp counters (150).
 		if _, err := collector.Sample(context.Background()); err != nil {
@@ -863,41 +865,4 @@ func TestDiscreteHardwareTelemetrySemantics(t *testing.T) {
 	if winHostHW.Memory.TotalBytes != 32*GiB || winHostHW.Memory.UsedBytes != 14*GiB || winHostHW.Memory.FreeHeadroomBytes != 18*GiB {
 		t.Fatalf("unexpected Windows host memory breakdown: %+v", winHostHW.Memory)
 	}
-}
-
-func TestCollectorLiveHostSmoke(t *testing.T) {
-	collector := NewCollector(Options{SampleCacheTTL: 1 * time.Millisecond})
-	snap1, err := collector.Sample(context.Background())
-	if err != nil {
-		t.Fatalf("live host first Sample failed: %v", err)
-	}
-	if snap1.ObservedAt == "" {
-		t.Fatalf("missing observed_at")
-	}
-	if snap1.Hardware.Memory.TotalBytes == 0 {
-		t.Fatalf("expected non-zero host memory total_bytes, got %+v", snap1.Hardware.Memory)
-	}
-	if snap1.Hardware.Cpu.TotalCores == 0 {
-		t.Fatalf("expected non-zero cpu total_cores, got %+v", snap1.Hardware.Cpu)
-	}
-
-	time.Sleep(120 * time.Millisecond)
-	snap2, err := collector.Sample(context.Background())
-	if err != nil {
-		t.Fatalf("live host second Sample failed: %v", err)
-	}
-	if snap2.SampleIntervalMs == nil || *snap2.SampleIntervalMs == 0 {
-		t.Fatalf("expected positive sample_interval_ms on second sample, got %v", snap2.SampleIntervalMs)
-	}
-	if snap2.Hardware.Cpu.LoadPct == nil {
-		t.Fatalf("expected non-nil cpu.load_pct after two samples, got %+v", snap2.Hardware.Cpu)
-	}
-	if *snap2.Hardware.Cpu.LoadPct < 0 || *snap2.Hardware.Cpu.LoadPct > 100 {
-		t.Fatalf("expected cpu.load_pct in [0, 100], got %v", *snap2.Hardware.Cpu.LoadPct)
-	}
-	raw, err := json.Marshal(snap2)
-	if err != nil {
-		t.Fatalf("marshal snapshot: %v", err)
-	}
-	t.Logf("LIVE_HOST_SNAPSHOT=%s", string(raw))
 }

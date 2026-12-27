@@ -382,11 +382,11 @@ widgetsDelete:
             $ref: "../components/agent-studio-alchemy-widgets.yaml#/components/schemas/AgentWidgetDeleteRequest"
     responses:
       "200":
-        description: Sponsor confirmation card created or reused; CLI exits with code 6.
+        description: Sponsor confirmation card created or reused (CLI exits with code 6), or canonical dry-run plan when dry_run is true.
         content:
           application/json:
             schema:
-              $ref: "../components/agent-cli-confirmation.yaml#/components/schemas/AgentCliPendingConfirmationResponse"
+              $ref: "../components/agent-studio-alchemy-widgets.yaml#/components/schemas/AgentWidgetDeleteResponse"
       "400":
         $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
       "401":

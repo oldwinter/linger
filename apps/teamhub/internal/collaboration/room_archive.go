@@ -22,130 +22,93 @@ var ErrRoomArchived = errors.New("restore this Room before sending messages")
 // ErrSideChatMembershipRequired prevents detaching a Room the caller cannot own.
 var ErrSideChatMembershipRequired = errors.New("cannot keep a Side Chat without an existing membership")
 
+type roomArchiveTarget struct {
+	room               store.Room
+	authority          store.GetRoomOwnerAuthorityRow
+	directPeer         *store.Actor
+	directPeerActive   bool
+	directPeerArchived bool
+}
+
+// PreflightSetRoomArchive verifies without mutating state that accountID owns
+// roomID inside tenantID and that roomID satisfies every Room archive
+// precondition (allowing inactive revoked-peer Direct and Channel Rooms while
+// rejecting Threads, active Direct/Channel Rooms, Group Side Chats, and Work
+// Rooms).
+func (s *Service) PreflightSetRoomArchive(ctx context.Context, accountID, tenantID, roomID string) (httpapi.Room, error) {
+	return preflightSetRoomArchiveWithQueries(ctx, s.queries, accountID, tenantID, roomID)
+}
+
+func preflightSetRoomArchiveWithQueries(ctx context.Context, queries *store.Queries, accountID, tenantID, roomID string) (httpapi.Room, error) {
+	target, err := checkRoomArchivePreconditions(ctx, queries, accountID, tenantID, roomID)
+	if err != nil {
+		return httpapi.Room{}, err
+	}
+	return buildRoomArchiveModel(ctx, queries, target.room, target.directPeer, target.directPeerActive, target.directPeerArchived)
+}
+
 // SetRoomArchive archives or restores a Room for its owner. Repeating the
 // current archive state keeps the existing archived_at timestamp and returns
 // the Room without emitting another event.
 func (s *Service) SetRoomArchive(ctx context.Context, accountID, roomID string, archived, keepChildSideChats bool) (httpapi.Room, error) {
+	return s.SetRoomArchiveWithExpectedVersion(ctx, accountID, "", roomID, archived, keepChildSideChats, "")
+}
+
+// SetRoomArchiveWithExpectedVersion archives or restores a Room for its owner,
+// optionally scoping by tenantID and enforcing expectedStateVersion atomically
+// inside the locked write transaction.
+func (s *Service) SetRoomArchiveWithExpectedVersion(
+	ctx context.Context,
+	accountID, tenantID, roomID string,
+	archived, keepChildSideChats bool,
+	expectedStateVersion string,
+) (httpapi.Room, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return httpapi.Room{}, err
 	}
 	defer tx.Rollback(ctx)
-	queries := s.queries.WithTx(tx)
+	model, err := s.setRoomArchiveInTx(ctx, tx, accountID, tenantID, roomID, archived, keepChildSideChats, expectedStateVersion)
+	if err != nil {
+		return httpapi.Room{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return httpapi.Room{}, err
+	}
+	return model, nil
+}
+
+func (s *Service) setRoomArchiveInTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	accountID, tenantID, roomID string,
+	archived, keepChildSideChats bool,
+	expectedStateVersion string,
+) (httpapi.Room, error) {
+	queries := store.New(tx)
+	if s != nil && s.queries != nil {
+		queries = s.queries.WithTx(tx)
+	}
 	if err := roomcreation.LockMembership(ctx, queries, roomID); err != nil {
 		return httpapi.Room{}, err
 	}
-	room, err := queries.GetRoomForAccount(ctx, store.GetRoomForAccountParams{
-		ID: roomID, AccountID: textValue(accountID),
-	})
+	target, err := checkRoomArchivePreconditions(ctx, queries, accountID, tenantID, roomID)
 	if err != nil {
 		return httpapi.Room{}, err
 	}
-	if room.DeletionStartedAt.Valid {
-		return httpapi.Room{}, pgx.ErrNoRows
-	}
-	if isThread, err := queries.IsThreadRoom(ctx, roomID); err != nil {
-		return httpapi.Room{}, err
-	} else if isThread {
-		return httpapi.Room{}, ErrThreadImmutable
-	}
-	authority, err := queries.GetRoomOwnerAuthority(ctx, store.GetRoomOwnerAuthorityParams{
-		ID: roomID, AccountID: textValue(accountID),
-	})
-	if err != nil {
-		return httpapi.Room{}, err
-	}
-	if authority.Role != string(httpapi.Owner) {
-		return httpapi.Room{}, ErrRoomOwnerRequired
-	}
-	var (
-		directPeer         *store.Actor
-		directPeerActive   bool
-		directPeerArchived bool
-	)
-	if isDirect, err := queries.IsDirectRoom(ctx, roomID); err != nil {
-		return httpapi.Room{}, err
-	} else if isDirect {
-		// Mirror Room deletion policy: active and archived Direct Rooms, plus
-		// Human-Human Direct Rooms, remain immutable; an owner may archive an
-		// inactive Direct Room only after its peer Agent is permanently revoked.
-		peerNotRevoked, peerErr := queries.DirectRoomPeerIsNotRevoked(ctx, roomID)
-		if peerErr != nil {
-			return httpapi.Room{}, peerErr
+	room := target.room
+	authority := target.authority
+	if expectedStateVersion != "" {
+		currentVersion := RoomArchiveStateVersion(roomModel(room, store.Actor{}))
+		if !matchesExpectedStateVersion(expectedStateVersion, currentVersion) {
+			return httpapi.Room{}, ErrRoomVersionConflict
 		}
-		if peerNotRevoked {
-			return httpapi.Room{}, ErrDirectRoomImmutable
-		}
-		if room.SideChatOfRoomID.Valid {
-			peer, peerErr := queries.GetSideChatDirectPeerForAccount(ctx, store.GetSideChatDirectPeerForAccountParams{
-				RoomID: roomID, AccountID: accountID,
-			})
-			if peerErr != nil {
-				return httpapi.Room{}, internal("resolve Side Chat peer", peerErr)
-			}
-			actor := store.Actor{
-				ID: peer.ID, TenantID: peer.TenantID, Kind: peer.Kind, DisplayName: peer.DisplayName,
-				AccountID: peer.AccountID, Handle: peer.Handle, CreatedAt: peer.CreatedAt,
-			}
-			directPeer = &actor
-			directPeerActive = peer.Active
-			directPeerArchived = peer.Archived
-		} else {
-			peer, peerErr := queries.GetDirectRoomPeerForAccount(ctx, store.GetDirectRoomPeerForAccountParams{
-				RoomID: roomID, AccountID: accountID,
-			})
-			if peerErr != nil {
-				return httpapi.Room{}, internal("resolve Direct Room peer", peerErr)
-			}
-			actor := store.Actor{
-				ID: peer.ID, TenantID: peer.TenantID, Kind: peer.Kind, DisplayName: peer.DisplayName,
-				AccountID: peer.AccountID, Handle: peer.Handle, CreatedAt: peer.CreatedAt,
-			}
-			directPeer = &actor
-			directPeerActive = peer.Active
-			directPeerArchived = peer.Archived
-		}
-	} else if room.SideChatOfRoomID.Valid {
-		// Group Side Chats and /btw cabins are archived via the Side Chat
-		// endpoint rather than the top-level Room archive endpoint.
-		return httpapi.Room{}, ErrDirectRoomImmutable
-	} else if isChannel, err := queries.IsChannelRoom(ctx, roomID); err != nil {
-		return httpapi.Room{}, err
-	} else if isChannel {
-		// Mirror Room deletion policy: active external Channel Rooms (e.g.
-		// iMessage) cannot be archived while their peer Agent is not revoked.
-		peerNotRevoked, peerErr := queries.DirectRoomPeerIsNotRevoked(ctx, roomID)
-		if peerErr != nil {
-			return httpapi.Room{}, peerErr
-		}
-		if peerNotRevoked {
-			return httpapi.Room{}, ErrDirectRoomImmutable
-		}
-	}
-	if managed, err := queries.HasWorkRoomLink(ctx, roomID); err != nil {
-		return httpapi.Room{}, err
-	} else if managed {
-		return httpapi.Room{}, ErrRoomIsWorkRoom
-	}
-
-	buildModel := func(current store.Room) (httpapi.Room, error) {
-		creator, err := queries.GetActor(ctx, store.GetActorParams{ID: current.CreatedByActorID, TenantID: current.TenantID})
-		if err != nil {
-			return httpapi.Room{}, internal("resolve room creator", err)
-		}
-		if directPeer != nil {
-			if current.SideChatOfRoomID.Valid {
-				return sideChatRoomModel(current, creator, *directPeer, directPeerActive, directPeerArchived), nil
-			}
-			return directRoomModel(current, creator, *directPeer, directPeerActive, directPeerArchived), nil
-		}
-		return roomModel(current, creator), nil
 	}
 
 	snapshotRoomSeq := room.NextRoomSeq
 	var model httpapi.Room
 	if room.ArchivedAt.Valid == archived {
-		model, err = buildModel(room)
+		model, err = buildRoomArchiveModel(ctx, queries, room, target.directPeer, target.directPeerActive, target.directPeerArchived)
 		if err != nil {
 			return httpapi.Room{}, err
 		}
@@ -161,7 +124,7 @@ func (s *Service) SetRoomArchive(ctx context.Context, accountID, roomID string, 
 		}
 		// Group Side Chat creation and membership mirroring also take the
 		// parent membership lock before acquiring the sorted child locks.
-		if archived && keepChildSideChats && directPeer == nil && !room.ChannelKind.Valid {
+		if archived && keepChildSideChats && target.directPeer == nil && !room.ChannelKind.Valid {
 			if err := detachGroupSideChats(ctx, queries, room, authority.CallerActorID); err != nil {
 				return httpapi.Room{}, err
 			}
@@ -194,7 +157,7 @@ func (s *Service) SetRoomArchive(ctx context.Context, accountID, roomID string, 
 		if err != nil {
 			return httpapi.Room{}, err
 		}
-		model, err = buildModel(room)
+		model, err = buildRoomArchiveModel(ctx, queries, room, target.directPeer, target.directPeerActive, target.directPeerArchived)
 		if err != nil {
 			return httpapi.Room{}, err
 		}
@@ -217,10 +180,133 @@ func (s *Service) SetRoomArchive(ctx context.Context, accountID, roomID string, 
 	}
 	model.Participation = &participation
 	model.SnapshotRoomSeq = &snapshotRoomSeq
-	if err := tx.Commit(ctx); err != nil {
-		return httpapi.Room{}, err
-	}
 	return model, nil
+}
+
+func checkRoomArchivePreconditions(
+	ctx context.Context,
+	queries *store.Queries,
+	accountID, tenantID, roomID string,
+) (roomArchiveTarget, error) {
+	room, err := queries.GetRoomForAccount(ctx, store.GetRoomForAccountParams{
+		ID: roomID, AccountID: textValue(accountID),
+	})
+	if err != nil {
+		return roomArchiveTarget{}, err
+	}
+	if room.DeletionStartedAt.Valid || (tenantID != "" && room.TenantID != tenantID) {
+		return roomArchiveTarget{}, pgx.ErrNoRows
+	}
+	if isThread, err := queries.IsThreadRoom(ctx, roomID); err != nil {
+		return roomArchiveTarget{}, err
+	} else if isThread {
+		return roomArchiveTarget{}, ErrThreadImmutable
+	}
+	authority, err := queries.GetRoomOwnerAuthority(ctx, store.GetRoomOwnerAuthorityParams{
+		ID: roomID, AccountID: textValue(accountID),
+	})
+	if err != nil {
+		return roomArchiveTarget{}, err
+	}
+	if authority.Role != string(httpapi.Owner) {
+		return roomArchiveTarget{}, ErrRoomOwnerRequired
+	}
+	var (
+		directPeer         *store.Actor
+		directPeerActive   bool
+		directPeerArchived bool
+	)
+	if isDirect, err := queries.IsDirectRoom(ctx, roomID); err != nil {
+		return roomArchiveTarget{}, err
+	} else if isDirect {
+		// Mirror Room deletion policy: active and archived Direct Rooms, plus
+		// Human-Human Direct Rooms, remain immutable; an owner may archive an
+		// inactive Direct Room only after its peer Agent is permanently revoked.
+		peerNotRevoked, peerErr := queries.DirectRoomPeerIsNotRevoked(ctx, roomID)
+		if peerErr != nil {
+			return roomArchiveTarget{}, peerErr
+		}
+		if peerNotRevoked {
+			return roomArchiveTarget{}, ErrDirectRoomImmutable
+		}
+		if room.SideChatOfRoomID.Valid {
+			peer, peerErr := queries.GetSideChatDirectPeerForAccount(ctx, store.GetSideChatDirectPeerForAccountParams{
+				RoomID: roomID, AccountID: accountID,
+			})
+			if peerErr != nil {
+				return roomArchiveTarget{}, internal("resolve Side Chat peer", peerErr)
+			}
+			actor := store.Actor{
+				ID: peer.ID, TenantID: peer.TenantID, Kind: peer.Kind, DisplayName: peer.DisplayName,
+				AccountID: peer.AccountID, Handle: peer.Handle, CreatedAt: peer.CreatedAt,
+			}
+			directPeer = &actor
+			directPeerActive = peer.Active
+			directPeerArchived = peer.Archived
+		} else {
+			peer, peerErr := queries.GetDirectRoomPeerForAccount(ctx, store.GetDirectRoomPeerForAccountParams{
+				RoomID: roomID, AccountID: accountID,
+			})
+			if peerErr != nil {
+				return roomArchiveTarget{}, internal("resolve Direct Room peer", peerErr)
+			}
+			actor := store.Actor{
+				ID: peer.ID, TenantID: peer.TenantID, Kind: peer.Kind, DisplayName: peer.DisplayName,
+				AccountID: peer.AccountID, Handle: peer.Handle, CreatedAt: peer.CreatedAt,
+			}
+			directPeer = &actor
+			directPeerActive = peer.Active
+			directPeerArchived = peer.Archived
+		}
+	} else if room.SideChatOfRoomID.Valid {
+		// Group Side Chats and /btw cabins are archived via the Side Chat
+		// endpoint rather than the top-level Room archive endpoint.
+		return roomArchiveTarget{}, ErrDirectRoomImmutable
+	} else if isChannel, err := queries.IsChannelRoom(ctx, roomID); err != nil {
+		return roomArchiveTarget{}, err
+	} else if isChannel {
+		// Mirror Room deletion policy: active external Channel Rooms (e.g.
+		// iMessage) cannot be archived while their peer Agent is not revoked.
+		peerNotRevoked, peerErr := queries.DirectRoomPeerIsNotRevoked(ctx, roomID)
+		if peerErr != nil {
+			return roomArchiveTarget{}, peerErr
+		}
+		if peerNotRevoked {
+			return roomArchiveTarget{}, ErrDirectRoomImmutable
+		}
+	}
+	if managed, err := queries.HasWorkRoomLink(ctx, roomID); err != nil {
+		return roomArchiveTarget{}, err
+	} else if managed {
+		return roomArchiveTarget{}, ErrRoomIsWorkRoom
+	}
+	return roomArchiveTarget{
+		room:               room,
+		authority:          authority,
+		directPeer:         directPeer,
+		directPeerActive:   directPeerActive,
+		directPeerArchived: directPeerArchived,
+	}, nil
+}
+
+func buildRoomArchiveModel(
+	ctx context.Context,
+	queries *store.Queries,
+	current store.Room,
+	directPeer *store.Actor,
+	directPeerActive, directPeerArchived bool,
+) (httpapi.Room, error) {
+	creator, err := queries.GetActor(ctx, store.GetActorParams{ID: current.CreatedByActorID, TenantID: current.TenantID})
+	if err != nil {
+		return httpapi.Room{}, internal("resolve room creator", err)
+	}
+	if directPeer != nil {
+		if current.SideChatOfRoomID.Valid {
+			return sideChatRoomModel(current, creator, *directPeer, directPeerActive, directPeerArchived), nil
+		}
+		return directRoomModel(current, creator, *directPeer, directPeerActive, directPeerArchived), nil
+	}
+	return roomModel(current, creator), nil
 }
 
 // Detach before enumerating inherited archives so pending wakes stay with

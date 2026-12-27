@@ -19,6 +19,7 @@ import (
 
 // The child exits without Stop. A process-local registry cannot satisfy this test.
 func TestOfflineOutboxColdStart(t *testing.T) {
+	t.Parallel()
 	if dir := os.Getenv("LINGER_TEST_OUTBOX_DIR"); dir != "" {
 		cfg, _ := json.Marshal(StartConfig{DataDir: dir, Platform: "android"})
 		rt, err := Start(cfg, newFakeHostBridge())
@@ -67,7 +68,7 @@ func TestOfflineOutboxColdStart(t *testing.T) {
 	defer srv.Close()
 	dir := t.TempDir()
 	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestOfflineOutboxColdStart$")
-	cmd.Env = append(os.Environ(), "LINGER_TEST_OUTBOX_DIR="+dir, "LINGER_TEST_HOST_URL="+srv.URL)
+	cmd.Env = append(os.Environ(), "GORACE=atexit_sleep_ms=0", "LINGER_TEST_OUTBOX_DIR="+dir, "LINGER_TEST_HOST_URL="+srv.URL)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("writer: %v: %s", err, out)
 	}
@@ -134,6 +135,7 @@ func TestOfflineOutboxColdStart(t *testing.T) {
 }
 
 func TestOfflineOutboxOpenFailure(t *testing.T) {
+	t.Parallel()
 	srv, err := testutil.NewFakeServer(false)
 	if err != nil {
 		t.Fatal(err)
@@ -161,6 +163,7 @@ func TestOfflineOutboxOpenFailure(t *testing.T) {
 }
 
 func TestOfflineOutboxWriteFailure(t *testing.T) {
+	t.Parallel()
 	rt, _ := startConnectedWorkFakeRuntime(t)
 	rt.store.SetOnline(false)
 	if err := rt.store.Cache().Close(); err != nil {
@@ -218,6 +221,7 @@ func TestPocketQueueCountsFollowOfflineReplacementAndReplay(t *testing.T) {
 }
 
 func TestPocketRepeatedConflictsPreserveDraft(t *testing.T) {
+	t.Parallel()
 	rt, srv := startConnectedWorkFakeRuntime(t)
 	baseline := dispatchWorkTestAction[WorkPocketListResultDTO](t, rt, "work.pocket.list", nil)
 	rt.store.SetOnline(false)
@@ -233,6 +237,7 @@ func TestPocketRepeatedConflictsPreserveDraft(t *testing.T) {
 }
 
 func TestPocketMidnightKeepsPreviousDraft(t *testing.T) {
+	t.Parallel()
 	rt, srv := startConnectedWorkFakeRuntime(t)
 	today := dispatchWorkTestAction[WorkPocketListResultDTO](t, rt, "work.pocket.list", nil)
 	rt.store.SetOnline(false)
@@ -255,6 +260,7 @@ func TestPocketMidnightKeepsPreviousDraft(t *testing.T) {
 }
 
 func TestPocketReplayRejectsDifferentDayReceipt(t *testing.T) {
+	t.Parallel()
 	rt, srv := startConnectedWorkFakeRuntime(t)
 	srv.SetBeforeServe(func(w http.ResponseWriter, r *http.Request) bool {
 		switch {
@@ -283,6 +289,7 @@ func TestPocketReplayRejectsDifferentDayReceipt(t *testing.T) {
 }
 
 func TestOfflineOutboxSkipsOtherTenants(t *testing.T) {
+	t.Parallel()
 	rt, srv := startConnectedWorkFakeRuntime(t)
 	cs := rt.store.Cache()
 	ctx := t.Context()
@@ -304,6 +311,7 @@ func TestOfflineOutboxSkipsOtherTenants(t *testing.T) {
 }
 
 func TestQuickAskTransientFailuresKeepOriginalKey(t *testing.T) {
+	t.Parallel()
 	rt, srv := startConnectedWorkFakeRuntime(t)
 	srv.ConfigureHandoff(func(st *testutil.HandoffServerState) { st.FailQuickAskStatus = http.StatusServiceUnavailable })
 	queued := dispatchWorkTestAction[QuickTalkSubmitResultDTO](t, rt, "quicktalk.submit", map[string]any{"utterance": "keep asking", "include_audio": true, "timeout_ms": 12000})

@@ -62,6 +62,7 @@ func seedTestAudioEngineAndModel(t *testing.T, baseDir, toolsDir, modelID string
 }
 
 func TestDaemonAudioProviderMergesSnapshotsAndRoutesLxModels(t *testing.T) {
+	t.Parallel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v1/asr/transcribe":
@@ -223,6 +224,7 @@ func TestDaemonAudioProviderMergesSnapshotsAndRoutesLxModels(t *testing.T) {
 }
 
 func TestP1_3_DaemonSharesSingleMemoryArbiterBetweenLocalMediaAndAudioProvider(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	d, err := newTestDaemon(t, Options{
 		ComputerID:        "comp_shared_arb",
@@ -271,6 +273,7 @@ func TestP1_3_DaemonSharesSingleMemoryArbiterBetweenLocalMediaAndAudioProvider(t
 }
 
 func TestP1_4_UpstreamConfigureRefusalPreservesLxSelectionAndSnapshotNeverDualActive(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	baseDir := t.TempDir()
 	toolsDir := t.TempDir()

@@ -41,6 +41,7 @@ type Service struct {
 	now                 func() time.Time
 	feishuMail          FeishuMailFeed
 	precheck            PrecheckRunner
+	quotaGuard          QuotaGuardEvaluator
 	quotaTaskResumer    QuotaTaskResumer
 	runCanceler         RunCanceler
 	externalDeliverer   ExternalDeliveryDispatcher
@@ -194,6 +195,27 @@ func (s *Service) getPrecheck() PrecheckRunner {
 	runner := s.precheck
 	s.mu.RUnlock()
 	return runner
+}
+
+// SetQuotaGuard configures the lock-free high-quota guard evaluated before a
+// scheduled Routine wakes an Agent.
+func (s *Service) SetQuotaGuard(guard QuotaGuardEvaluator) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.quotaGuard = guard
+	s.mu.Unlock()
+}
+
+func (s *Service) getQuotaGuard() QuotaGuardEvaluator {
+	if s == nil {
+		return nil
+	}
+	s.mu.RLock()
+	guard := s.quotaGuard
+	s.mu.RUnlock()
+	return guard
 }
 
 func (s *Service) getFeishuMail() FeishuMailFeed {

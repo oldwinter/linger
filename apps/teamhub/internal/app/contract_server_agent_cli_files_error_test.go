@@ -18,6 +18,7 @@ import (
 )
 
 func TestAgentCLIFileErrorReportsOutagesWithoutRetryHint(t *testing.T) {
+	t.Parallel()
 	for _, scenario := range []struct {
 		name string
 		err  error
@@ -47,6 +48,7 @@ func TestAgentCLIFileErrorReportsOutagesWithoutRetryHint(t *testing.T) {
 }
 
 func TestLatestDownloadErrorsAreRetryableWithoutContent(t *testing.T) {
+	t.Parallel()
 	for _, human := range []bool{true, false} {
 		response := httptest.NewRecorder()
 		ctx, _ := gin.CreateTestContext(response)

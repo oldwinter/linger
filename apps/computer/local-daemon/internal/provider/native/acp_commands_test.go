@@ -12,6 +12,7 @@ import (
 )
 
 func TestParseACPAvailableCommands(t *testing.T) {
+	t.Parallel()
 	t.Run("keeps_valid_commands_beside_a_malformed_record", func(t *testing.T) {
 		raw := json.RawMessage(`[{"name":"plan"},{"name":"broken","input":42},{"name":"goal"}]`)
 		want := []RuntimeCommand{{Name: "plan"}, {Name: "goal"}}
@@ -264,6 +265,7 @@ func TestBYORACPProbeWaitsForSessionCommandsAfterUsage(t *testing.T) {
 }
 
 func TestBYORACPProbePopulatesAvailableCommands(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
