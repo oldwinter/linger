@@ -33,6 +33,11 @@ import {
   WATCH_PIP_MIN_WIDTH,
 } from "../shared/watch-pip-api.js";
 import {
+  DEFAULT_GLOBAL_DICTATION_ACCELERATOR,
+  DEFAULT_GLOBAL_DICTATION_MODE,
+  GLOBAL_DICTATION_MODES,
+} from "../shared/global-dictation-api.js";
+import {
   DEFAULT_POINT_CHAT_ACCELERATOR,
   DEFAULT_POINT_CHAT_QUICK_ACTIONS,
   POINT_CHAT_AUTO_CLOSE_MODES,
@@ -762,6 +767,37 @@ export type CompanionConfig = z.infer<typeof companionConfigStrict>;
 const desktopHideDockOnCloseField = z.boolean().default(false);
 const desktopHapticsModeField = z.enum(HAPTICS_MODES).optional();
 
+const globalDictationConfigStrict = z.object({
+  enabled: z.boolean().default(false),
+  mode: z.enum(GLOBAL_DICTATION_MODES).default(DEFAULT_GLOBAL_DICTATION_MODE),
+  shortcut: z
+    .string()
+    .trim()
+    .min(1)
+    .max(64)
+    .default(DEFAULT_GLOBAL_DICTATION_ACCELERATOR),
+  livePreviewEnabled: z.boolean().default(true),
+  autoInject: z.boolean().default(true),
+});
+
+const globalDictationConfigTolerant = z.object({
+  enabled: z.boolean().default(false).catch(false),
+  mode: z
+    .enum(GLOBAL_DICTATION_MODES)
+    .default(DEFAULT_GLOBAL_DICTATION_MODE)
+    .catch(DEFAULT_GLOBAL_DICTATION_MODE),
+  shortcut: z
+    .string()
+    .trim()
+    .min(1)
+    .max(64)
+    .default(DEFAULT_GLOBAL_DICTATION_ACCELERATOR)
+    .catch(DEFAULT_GLOBAL_DICTATION_ACCELERATOR),
+  livePreviewEnabled: z.boolean().default(true).catch(true),
+  autoInject: z.boolean().default(true).catch(true),
+});
+export type GlobalDictationConfig = z.infer<typeof globalDictationConfigStrict>;
+
 const desktopConfigSharedStrictFields = {
   serverUrl: z.string().url().optional(),
   // Whether serverUrl points to a local server installed by this app, used to
@@ -833,6 +869,7 @@ export const strictDesktopConfig = z.object({
   hudIsland: hudIslandConfig.optional(),
   watchPip: watchPipConfigStrict.optional(),
   pointChat: pointChatConfigStrict.optional(),
+  globalDictation: globalDictationConfigStrict.optional(),
   shortcuts: desktopShortcutsStrictField,
   companionEndpoint: desktopCompanionEndpointField,
   companionAutoSync: desktopCompanionAutoSyncField,
@@ -938,6 +975,9 @@ export const desktopConfig = z.object({
   hudIsland: hudIslandConfig.optional().catch(undefined),
   watchPip: watchPipConfigTolerant.optional().catch(undefined),
   pointChat: pointChatConfig.optional().catch(undefined),
+  // System-wide offline global dictation preferences (default disabled; never
+  // stores dictated text or custom vocabulary on disk).
+  globalDictation: globalDictationConfigTolerant.optional().catch(undefined),
   // Global keyboard shortcut preferences; omitted on older configs so the
   // non-conflicting default applies cleanly.
   shortcuts: desktopShortcutsTolerantField,
