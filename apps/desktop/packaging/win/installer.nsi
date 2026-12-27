@@ -362,36 +362,54 @@ Function StopEarlierLinger
   done:
 FunctionEnd
 
-; Doubles every "%" in the string on top of the stack ("%" -> "%%") so cmd.exe
-; batch wrappers preserve literal "%" characters in $INSTDIR instead of
-; expanding %VAR% or stripping lone "%".
-Function EscapeCmdPercent
+; Writes a cmd.exe CLI wrapper to an open file handle, streaming the install
+; directory with every "%" doubled to "%%" so cmd.exe treats the path literally
+; without assembling a >NSIS_MAX_STRLEN (1024-char) string buffer.
+; Usage:
+;   Push $0          ; open file handle
+;   Push "$INSTDIR"  ; install directory to escape
+;   Call WriteCliCmdWrapper
+Function WriteCliCmdWrapper
+  Exch $1
+  Exch
   Exch $0
-  Push $1
   Push $2
   Push $3
   Push $4
-  StrCpy $1 ""
-  StrLen $2 $0
+  Push $5
+  Push $6
+  FileWrite $0 '@echo off$\r$\n"'
+  StrLen $2 $1
   StrCpy $3 0
+  StrCpy $5 0
   loop:
-  IntCmp $3 $2 done 0 done
-  StrCpy $4 $0 1 $3
-  StrCmpS $4 "%" 0 copy_char
-  StrCpy $1 "$1%%"
-  Goto next_char
-  copy_char:
-  StrCpy $1 "$1$4"
+  IntCmp $3 $2 flush_tail 0 flush_tail
+  StrCpy $4 $1 1 $3
+  StrCmpS $4 "%" 0 next_char
+  IntOp $6 $3 - $5
+  IntCmp $6 0 write_percent write_percent 0
+  StrCpy $4 $1 $6 $5
+  FileWrite $0 "$4"
+  write_percent:
+  FileWrite $0 "%%"
+  IntOp $5 $3 + 1
   next_char:
   IntOp $3 $3 + 1
   Goto loop
-  done:
-  StrCpy $0 $1
+  flush_tail:
+  IntOp $6 $2 - $5
+  IntCmp $6 0 write_footer write_footer 0
+  StrCpy $4 $1 $6 $5
+  FileWrite $0 "$4"
+  write_footer:
+  FileWrite $0 '\resources\computer\linger-computer-daemon.exe" cli %*$\r$\n'
+  Pop $6
+  Pop $5
   Pop $4
   Pop $3
   Pop $2
+  Pop $0
   Pop $1
-  Exch $0
 FunctionEnd
 
 Section "LingerX"
@@ -450,17 +468,18 @@ Section "LingerX"
   WriteRegStr HKCU "Software\Classes\linger\DefaultIcon" "" "$INSTDIR\LingerX.exe,0"
   WriteRegStr HKCU "Software\Classes\linger\shell\open\command" "" '"$INSTDIR\LingerX.exe" -- "%1"'
   ; Install lightweight CLI wrappers forwarding to linger-computer-daemon.exe multi-call CLI.
-  ; Escape "%" in $INSTDIR to "%%" so cmd.exe does not expand %VAR% or strip lone "%",
-  ; while keeping trailing "%*" intact for argument forwarding.
+  ; Stream $INSTDIR with "%" doubled to "%%" so cmd.exe does not expand %VAR% or strip lone "%",
+  ; avoiding NSIS_MAX_STRLEN buffer truncation while keeping trailing "%*" intact.
   CreateDirectory "$INSTDIR\bin"
-  Push "$INSTDIR"
-  Call EscapeCmdPercent
-  Pop $1
   FileOpen $0 "$INSTDIR\bin\linger.cmd" w
-  FileWrite $0 '@echo off$\r$\n"$1\resources\computer\linger-computer-daemon.exe" cli %*$\r$\n'
+  Push $0
+  Push "$INSTDIR"
+  Call WriteCliCmdWrapper
   FileClose $0
   FileOpen $0 "$INSTDIR\bin\lingerx.cmd" w
-  FileWrite $0 '@echo off$\r$\n"$1\resources\computer\linger-computer-daemon.exe" cli %*$\r$\n'
+  Push $0
+  Push "$INSTDIR"
+  Call WriteCliCmdWrapper
   FileClose $0
   ; Idempotently append $INSTDIR\bin to HKCU\Environment\Path as REG_EXPAND_SZ
   ; without expanding %VAR% tokens or truncating PATH values longer than 1024 bytes.

@@ -641,6 +641,12 @@ it("registers and cleans up $INSTDIR\\bin in HKCU user PATH as REG_EXPAND_SZ wit
   );
 });
 
+const NSIS_MAX_STRLEN = 1024;
+const NSIS_MAX_STRING_CHARS = NSIS_MAX_STRLEN - 1;
+
+const truncateNsisString = (value: string): string =>
+  value.slice(0, NSIS_MAX_STRING_CHARS);
+
 const tokenizeNsisLine = (line: string): string[] => {
   const tokens: string[] = [];
   let index = 0;
@@ -709,14 +715,19 @@ const expandNsisTemplate = (
       );
     }
   }
-  return out;
+  return truncateNsisString(out);
 };
 
-const runNsisEscapeFunction = (functionSource: string, input: string) => {
+interface CompiledNsisBlock {
+  readonly instructions: ReadonlyArray<ReadonlyArray<string>>;
+  readonly labels: ReadonlyMap<string, number>;
+}
+
+const compileNsisBlock = (source: string): CompiledNsisBlock => {
   const instructions: string[][] = [];
   const labels = new Map<string, number>();
 
-  for (const rawLine of functionSource.split(/\r?\n/)) {
+  for (const rawLine of source.split(/\r?\n/)) {
     const trimmed = rawLine.trim();
     if (
       !trimmed ||
@@ -735,6 +746,36 @@ const runNsisEscapeFunction = (functionSource: string, input: string) => {
       instructions.push(tokens);
     }
   }
+  return { instructions, labels };
+};
+
+const parseNsisFunctions = (
+  nsisSource: string,
+): ReadonlyMap<string, CompiledNsisBlock> => {
+  const functions = new Map<string, CompiledNsisBlock>();
+  const re =
+    /^Function\s+([A-Za-z_.][A-Za-z0-9_.]*)\r?\n([\s\S]*?)^FunctionEnd$/gm;
+  for (const match of nsisSource.matchAll(re)) {
+    const name = match[1];
+    const body = match[2];
+    if (name !== undefined && body !== undefined) {
+      functions.set(name, compileNsisBlock(body));
+    }
+  }
+  return functions;
+};
+
+const runNsisBlockWithVfs = (options: {
+  readonly entryBlock: CompiledNsisBlock;
+  readonly functions: ReadonlyMap<string, CompiledNsisBlock>;
+  readonly instDir: string;
+  readonly initialStack?: readonly string[];
+  readonly preOpenedHandles?: ReadonlyMap<string, string>;
+}) => {
+  expect(
+    options.instDir.length,
+    "test $INSTDIR must fit within NSIS_MAX_STRLEN - 1 (1023 chars)",
+  ).toBeLessThanOrEqual(NSIS_MAX_STRING_CHARS);
 
   const sentinelRegs = new Map<string, string>([
     ["$0", "caller-$0"],
@@ -742,183 +783,308 @@ const runNsisEscapeFunction = (functionSource: string, input: string) => {
     ["$2", "caller-$2"],
     ["$3", "caller-$3"],
     ["$4", "caller-$4"],
+    ["$5", "caller-$5"],
+    ["$6", "caller-$6"],
   ]);
   const vars = new Map<string, string>(sentinelRegs);
-  const stack: string[] = ["caller-stack-sentinel", input];
+  vars.set("$INSTDIR", truncateNsisString(options.instDir));
 
-  const resolveJump = (target: string | undefined, pc: number): number => {
-    if (target === undefined || target === "" || target === "0") {
-      return pc + 1;
+  const stack: string[] = [
+    "caller-stack-sentinel",
+    ...(options.initialStack ?? []),
+  ];
+  const createdDirs = new Set<string>();
+  const files = new Map<string, string>();
+  const writeChunks = new Map<string, string[]>();
+  const openHandles = new Map<string, string>();
+  let nextHandleId = 1;
+
+  if (options.preOpenedHandles) {
+    for (const [handleId, filePath] of options.preOpenedHandles) {
+      openHandles.set(handleId, filePath);
+      files.set(filePath, "");
+      writeChunks.set(filePath, []);
     }
-    if (/^[+-]\d+$/.test(target)) {
-      return pc + Number.parseInt(target, 10);
+  }
+
+  let totalSteps = 0;
+  const maxSteps = 200_000;
+  const maxCallDepth = 16;
+
+  const executeBlock = (compiled: CompiledNsisBlock, depth: number): void => {
+    if (depth > maxCallDepth) {
+      throw new Error(`NSIS call depth exceeded ${maxCallDepth}`);
     }
-    const labelTarget = labels.get(target);
-    if (labelTarget === undefined) {
-      throw new Error(`Unknown NSIS jump target: ${target}`);
+
+    const resolveJump = (target: string | undefined, pc: number): number => {
+      if (target === undefined || target === "" || target === "0") {
+        return pc + 1;
+      }
+      if (/^[+-]\d+$/.test(target)) {
+        return pc + Number.parseInt(target, 10);
+      }
+      const labelTarget = compiled.labels.get(target);
+      if (labelTarget === undefined) {
+        throw new Error(`Unknown NSIS jump target: ${target}`);
+      }
+      return labelTarget;
+    };
+
+    let pc = 0;
+    while (pc < compiled.instructions.length) {
+      totalSteps += 1;
+      if (totalSteps > maxSteps) {
+        throw new Error(
+          `NSIS VM exceeded ${maxSteps} steps (possible infinite loop)`,
+        );
+      }
+      const inst = compiled.instructions[pc];
+      if (!inst) break;
+      const [op, a1, a2, a3, a4] = inst;
+      switch (op) {
+        case "CreateDirectory": {
+          if (a1 === undefined) {
+            throw new Error("CreateDirectory requires path operand");
+          }
+          createdDirs.add(expandNsisTemplate(a1, vars));
+          pc += 1;
+          break;
+        }
+        case "FileOpen": {
+          if (!a1 || a2 === undefined || !a3) {
+            throw new Error("FileOpen requires handle var, path, and mode");
+          }
+          if (a3 !== "w") {
+            throw new Error(`Unsupported FileOpen mode in wrapper VM: ${a3}`);
+          }
+          const targetPath = expandNsisTemplate(a2, vars);
+          const handleId = `fh-${nextHandleId}`;
+          nextHandleId += 1;
+          openHandles.set(handleId, targetPath);
+          files.set(targetPath, "");
+          writeChunks.set(targetPath, []);
+          vars.set(a1, handleId);
+          pc += 1;
+          break;
+        }
+        case "FileWrite": {
+          if (a1 === undefined || a2 === undefined) {
+            throw new Error("FileWrite requires handle and text operands");
+          }
+          const handleId = expandNsisTemplate(a1, vars);
+          const targetPath = openHandles.get(handleId);
+          if (targetPath === undefined) {
+            throw new Error(
+              `FileWrite to closed or unknown handle: ${JSON.stringify(handleId)}`,
+            );
+          }
+          const chunk = expandNsisTemplate(a2, vars);
+          files.set(targetPath, (files.get(targetPath) ?? "") + chunk);
+          writeChunks.get(targetPath)?.push(chunk);
+          pc += 1;
+          break;
+        }
+        case "FileClose": {
+          if (a1 === undefined) {
+            throw new Error("FileClose requires handle operand");
+          }
+          const handleId = expandNsisTemplate(a1, vars);
+          if (!openHandles.delete(handleId)) {
+            throw new Error(
+              `FileClose on closed or unknown handle: ${JSON.stringify(handleId)}`,
+            );
+          }
+          pc += 1;
+          break;
+        }
+        case "Call": {
+          if (!a1) throw new Error("Call requires function name");
+          const callee = options.functions.get(a1);
+          if (!callee) {
+            throw new Error(`Unknown NSIS function in Call: ${a1}`);
+          }
+          executeBlock(callee, depth + 1);
+          pc += 1;
+          break;
+        }
+        case "Exch": {
+          if (a1 === undefined) {
+            if (stack.length < 2) {
+              throw new Error("NSIS stack underflow on 0-arg Exch");
+            }
+            const top = stack.pop();
+            const second = stack.pop();
+            if (top === undefined || second === undefined) {
+              throw new Error("NSIS stack underflow on 0-arg Exch");
+            }
+            stack.push(top, second);
+          } else if (/^\d+$/.test(a1)) {
+            const offset = Number.parseInt(a1, 10);
+            const targetIndex = stack.length - 1 - offset;
+            if (targetIndex < 0 || targetIndex >= stack.length) {
+              throw new Error(`NSIS stack underflow on Exch ${offset}`);
+            }
+            const topIndex = stack.length - 1;
+            const topVal = stack[topIndex];
+            const otherVal = stack[targetIndex];
+            if (topVal === undefined || otherVal === undefined) {
+              throw new Error(`NSIS stack underflow on Exch ${offset}`);
+            }
+            stack[topIndex] = otherVal;
+            stack[targetIndex] = topVal;
+          } else {
+            const top = stack.pop();
+            if (top === undefined) {
+              throw new Error(`NSIS stack underflow on Exch ${a1}`);
+            }
+            const prev = vars.get(a1) ?? "";
+            vars.set(a1, truncateNsisString(top));
+            stack.push(truncateNsisString(prev));
+          }
+          pc += 1;
+          break;
+        }
+        case "Push": {
+          if (a1 === undefined) throw new Error("Push requires operand");
+          stack.push(expandNsisTemplate(a1, vars));
+          pc += 1;
+          break;
+        }
+        case "Pop": {
+          if (!a1) throw new Error("Pop requires register operand");
+          const top = stack.pop();
+          if (top === undefined) throw new Error("NSIS stack underflow on Pop");
+          vars.set(a1, truncateNsisString(top));
+          pc += 1;
+          break;
+        }
+        case "StrCpy": {
+          if (!a1 || a2 === undefined) {
+            throw new Error("StrCpy requires dest and src operands");
+          }
+          const value = expandNsisTemplate(a2, vars);
+          let start = 0;
+          if (a4 !== undefined && a4 !== "") {
+            const parsedOffset = Number.parseInt(
+              expandNsisTemplate(a4, vars),
+              10,
+            );
+            start =
+              parsedOffset < 0
+                ? Math.max(0, value.length + parsedOffset)
+                : parsedOffset;
+          }
+          let sliced = value.slice(start);
+          if (a3 !== undefined && a3 !== "") {
+            const parsedMaxLen = Number.parseInt(
+              expandNsisTemplate(a3, vars),
+              10,
+            );
+            sliced =
+              parsedMaxLen < 0
+                ? sliced.slice(0, Math.max(0, sliced.length + parsedMaxLen))
+                : sliced.slice(0, parsedMaxLen);
+          }
+          vars.set(a1, truncateNsisString(sliced));
+          pc += 1;
+          break;
+        }
+        case "StrLen": {
+          if (!a1 || a2 === undefined) {
+            throw new Error("StrLen requires dest and src operands");
+          }
+          vars.set(a1, String(expandNsisTemplate(a2, vars).length));
+          pc += 1;
+          break;
+        }
+        case "StrCmp":
+        case "StrCmpS": {
+          if (a1 === undefined || a2 === undefined) {
+            throw new Error(`${op} requires two string operands`);
+          }
+          const lhs = expandNsisTemplate(a1, vars);
+          const rhs = expandNsisTemplate(a2, vars);
+          const equal =
+            op === "StrCmpS"
+              ? lhs === rhs
+              : lhs.toLowerCase() === rhs.toLowerCase();
+          pc = resolveJump(equal ? a3 : a4, pc);
+          break;
+        }
+        case "IntCmp": {
+          if (a1 === undefined || a2 === undefined) {
+            throw new Error("IntCmp requires two integer operands");
+          }
+          const lhs = Number.parseInt(expandNsisTemplate(a1, vars), 10);
+          const rhs = Number.parseInt(expandNsisTemplate(a2, vars), 10);
+          const target = lhs === rhs ? a3 : lhs < rhs ? a4 : inst[5];
+          pc = resolveJump(target, pc);
+          break;
+        }
+        case "IntOp": {
+          if (!a1 || a2 === undefined || !a3 || a4 === undefined) {
+            throw new Error("IntOp requires dest, lhs, op, and rhs");
+          }
+          const lhs = Number.parseInt(expandNsisTemplate(a2, vars), 10);
+          const rhs = Number.parseInt(expandNsisTemplate(a4, vars), 10);
+          if (a3 === "+") {
+            vars.set(a1, String(Math.trunc(lhs + rhs)));
+          } else if (a3 === "-") {
+            vars.set(a1, String(Math.trunc(lhs - rhs)));
+          } else {
+            throw new Error(`Unsupported IntOp operator: ${a3}`);
+          }
+          pc += 1;
+          break;
+        }
+        case "Goto": {
+          pc = resolveJump(a1, pc);
+          break;
+        }
+        default:
+          throw new Error(`Unsupported NSIS instruction in wrapper VM: ${op}`);
+      }
     }
-    return labelTarget;
   };
 
-  let pc = 0;
-  let steps = 0;
-  const maxSteps = 50_000;
-  while (pc < instructions.length) {
-    steps += 1;
-    if (steps > maxSteps) {
-      throw new Error(
-        `NSIS EscapeCmdPercent exceeded ${maxSteps} steps (possible infinite loop)`,
-      );
-    }
-    const inst = instructions[pc];
-    if (!inst) break;
-    const [op, a1, a2, a3, a4] = inst;
-    switch (op) {
-      case "Exch": {
-        if (!a1) throw new Error("Exch requires register operand");
-        const top = stack.pop();
-        if (top === undefined) throw new Error("NSIS stack underflow on Exch");
-        const prev = vars.get(a1) ?? "";
-        vars.set(a1, top);
-        stack.push(prev);
-        pc += 1;
-        break;
-      }
-      case "Push": {
-        if (a1 === undefined) throw new Error("Push requires operand");
-        stack.push(expandNsisTemplate(a1, vars));
-        pc += 1;
-        break;
-      }
-      case "Pop": {
-        if (!a1) throw new Error("Pop requires register operand");
-        const top = stack.pop();
-        if (top === undefined) throw new Error("NSIS stack underflow on Pop");
-        vars.set(a1, top);
-        pc += 1;
-        break;
-      }
-      case "StrCpy": {
-        if (!a1 || a2 === undefined) {
-          throw new Error("StrCpy requires dest and src operands");
-        }
-        const value = expandNsisTemplate(a2, vars);
-        let start = 0;
-        if (a4 !== undefined && a4 !== "") {
-          const parsedOffset = Number.parseInt(
-            expandNsisTemplate(a4, vars),
-            10,
-          );
-          start =
-            parsedOffset < 0
-              ? Math.max(0, value.length + parsedOffset)
-              : parsedOffset;
-        }
-        let sliced = value.slice(start);
-        if (a3 !== undefined && a3 !== "") {
-          const parsedMaxLen = Number.parseInt(
-            expandNsisTemplate(a3, vars),
-            10,
-          );
-          sliced =
-            parsedMaxLen < 0
-              ? sliced.slice(0, Math.max(0, sliced.length + parsedMaxLen))
-              : sliced.slice(0, parsedMaxLen);
-        }
-        vars.set(a1, sliced);
-        pc += 1;
-        break;
-      }
-      case "StrLen": {
-        if (!a1 || a2 === undefined) {
-          throw new Error("StrLen requires dest and src operands");
-        }
-        vars.set(a1, String(expandNsisTemplate(a2, vars).length));
-        pc += 1;
-        break;
-      }
-      case "StrCmp":
-      case "StrCmpS": {
-        if (a1 === undefined || a2 === undefined) {
-          throw new Error(`${op} requires two string operands`);
-        }
-        const lhs = expandNsisTemplate(a1, vars);
-        const rhs = expandNsisTemplate(a2, vars);
-        const equal =
-          op === "StrCmpS"
-            ? lhs === rhs
-            : lhs.toLowerCase() === rhs.toLowerCase();
-        pc = resolveJump(equal ? a3 : a4, pc);
-        break;
-      }
-      case "IntCmp": {
-        if (a1 === undefined || a2 === undefined) {
-          throw new Error("IntCmp requires two integer operands");
-        }
-        const lhs = Number.parseInt(expandNsisTemplate(a1, vars), 10);
-        const rhs = Number.parseInt(expandNsisTemplate(a2, vars), 10);
-        const target = lhs === rhs ? a3 : lhs < rhs ? a4 : inst[5];
-        pc = resolveJump(target, pc);
-        break;
-      }
-      case "IntOp": {
-        if (!a1 || a2 === undefined || !a3 || a4 === undefined) {
-          throw new Error("IntOp requires dest, lhs, op, and rhs");
-        }
-        const lhs = Number.parseInt(expandNsisTemplate(a2, vars), 10);
-        const rhs = Number.parseInt(expandNsisTemplate(a4, vars), 10);
-        if (a3 === "+") {
-          vars.set(a1, String(Math.trunc(lhs + rhs)));
-        } else if (a3 === "-") {
-          vars.set(a1, String(Math.trunc(lhs - rhs)));
-        } else {
-          throw new Error(`Unsupported IntOp operator: ${a3}`);
-        }
-        pc += 1;
-        break;
-      }
-      case "Goto": {
-        pc = resolveJump(a1, pc);
-        break;
-      }
-      default:
-        throw new Error(
-          `Unsupported NSIS instruction in EscapeCmdPercent: ${op}`,
-        );
-    }
-  }
+  executeBlock(options.entryBlock, 0);
 
-  const output = stack.pop();
-  if (output === undefined) {
-    throw new Error("EscapeCmdPercent returned with an empty stack");
-  }
   return {
-    output,
+    createdDirs,
+    files,
+    writeChunks,
+    openHandles,
     remainingStack: stack,
     registers: vars,
     sentinelRegs,
   };
 };
 
-const extractBatchFileWrites = (nsisSource: string) => {
-  const wrappers: Array<{ targetPath: string; writes: string[] }> = [];
-  let current: { targetPath: string; writes: string[] } | null = null;
-
+const extractBatchFileOpenTargets = (nsisSource: string): string[] => {
+  const targets: string[] = [];
   for (const rawLine of nsisSource.split(/\r?\n/)) {
     const trimmed = rawLine.trim();
     if (!trimmed || trimmed.startsWith(";")) continue;
     const tokens = tokenizeNsisLine(trimmed);
     const [op, , arg2] = tokens;
     if (op === "FileOpen" && arg2 && /\.(?:cmd|bat)$/i.test(arg2)) {
-      current = { targetPath: arg2, writes: [] };
-      wrappers.push(current);
-    } else if (op === "FileWrite" && current && arg2 !== undefined) {
-      current.writes.push(arg2);
-    } else if (op === "FileClose" && current) {
-      current = null;
+      targets.push(arg2);
     }
   }
-  return wrappers;
+  return targets;
+};
+
+const extractCliWrapperCallerBlock = (nsisSource: string): string => {
+  const installSection = block('Section "LingerX"', "SectionEnd");
+  const startMarker = 'CreateDirectory "$INSTDIR\\bin"';
+  const endMarker =
+    'System::Call \'Kernel32::SetEnvironmentVariable(t "LINGERX_BIN_DIR"';
+  const start = installSection.indexOf(startMarker);
+  expect(start).toBeGreaterThanOrEqual(0);
+  const end = installSection.indexOf(endMarker, start);
+  expect(end).toBeGreaterThan(start);
+  expect(nsisSource).toContain(installSection.slice(start, end));
+  return installSection.slice(start, end);
 };
 
 const expandCmdBatchLine = (
@@ -963,73 +1129,66 @@ const expandCmdBatchLine = (
   return out;
 };
 
-it("escapes % in $INSTDIR via EscapeCmdPercent before writing linger.cmd and lingerx.cmd wrappers (#2827)", () => {
-  const escapeFn = block("Function EscapeCmdPercent", "FunctionEnd");
-  expect(script.indexOf("Function EscapeCmdPercent")).toBeLessThan(
+const hasBoundarySplitSurrogate = (chunk: string): boolean => {
+  if (chunk.length === 0) return false;
+  const first = chunk.charCodeAt(0);
+  const last = chunk.charCodeAt(chunk.length - 1);
+  const startsWithLowSurrogate = first >= 0xdc00 && first <= 0xdfff;
+  const endsWithHighSurrogate = last >= 0xd800 && last <= 0xdbff;
+  return startsWithLowSurrogate || endsWithHighSurrogate;
+};
+
+it("streams escaped $INSTDIR via WriteCliCmdWrapper for every .cmd/.bat wrapper in installer.nsi (#2827)", () => {
+  expect(script.indexOf("Function WriteCliCmdWrapper")).toBeGreaterThanOrEqual(
+    0,
+  );
+  expect(script.indexOf("Function WriteCliCmdWrapper")).toBeLessThan(
     script.indexOf('Section "LingerX"'),
   );
-  order(
-    escapeFn,
-    "Exch $0",
-    "Push $1",
-    "Push $2",
-    "Push $3",
-    "Push $4",
-    'StrCpy $1 ""',
-    "StrLen $2 $0",
-    "StrCpy $3 0",
-    "IntCmp $3 $2 done 0 done",
-    "StrCpy $4 $0 1 $3",
-    'StrCmpS $4 "%" 0 copy_char',
-    'StrCpy $1 "$1%%"',
-    'StrCpy $1 "$1$4"',
-    "IntOp $3 $3 + 1",
-    "StrCpy $0 $1",
-    "Pop $4",
-    "Pop $3",
-    "Pop $2",
-    "Pop $1",
-    "Exch $0",
-  );
 
-  const installSection = block('Section "LingerX"', "SectionEnd");
-  order(
-    installSection,
-    'CreateDirectory "$INSTDIR\\bin"',
-    'Push "$INSTDIR"',
-    "Call EscapeCmdPercent",
-    "Pop $1",
-    'FileOpen $0 "$INSTDIR\\bin\\linger.cmd" w',
-    "FileWrite $0 '@echo off$\\r$\\n\"$1\\resources\\computer\\linger-computer-daemon.exe\" cli %*$\\r$\\n'",
-    "FileClose $0",
-    'FileOpen $0 "$INSTDIR\\bin\\lingerx.cmd" w',
-    "FileWrite $0 '@echo off$\\r$\\n\"$1\\resources\\computer\\linger-computer-daemon.exe\" cli %*$\\r$\\n'",
-    "FileClose $0",
-  );
-
-  const wrappers = extractBatchFileWrites(script);
-  expect(wrappers.map((wrapper) => wrapper.targetPath)).toEqual([
+  const callerBlock = extractCliWrapperCallerBlock(script);
+  expect(extractBatchFileOpenTargets(script)).toEqual([
     "$INSTDIR\\bin\\linger.cmd",
     "$INSTDIR\\bin\\lingerx.cmd",
   ]);
-  for (const wrapper of wrappers) {
-    expect(wrapper.writes.length).toBeGreaterThan(0);
-    const joined = wrapper.writes.join("");
-    expect(joined).not.toContain("$INSTDIR");
-    expect(joined).toContain("$1");
-    expect(joined).toContain(" cli %*$\\r$\\n");
-    expect(joined).not.toContain("%%*");
-  }
+  expect(extractBatchFileOpenTargets(callerBlock)).toEqual([
+    "$INSTDIR\\bin\\linger.cmd",
+    "$INSTDIR\\bin\\lingerx.cmd",
+  ]);
+
+  const wrapperFn = block("Function WriteCliCmdWrapper", "FunctionEnd");
+  expect(wrapperFn).not.toContain("$INSTDIR");
+  expect(wrapperFn).toContain(" cli %*$\\r$\\n");
+  expect(wrapperFn).not.toContain("%%*");
 });
 
-it("executes EscapeCmdPercent from installer.nsi across percent edge cases with clean stack hygiene and cmd.exe round-trip (#2827)", () => {
-  const escapeFn = block("Function EscapeCmdPercent", "FunctionEnd");
-  const wrappers = extractBatchFileWrites(script);
-  expect(wrappers).toHaveLength(2);
+it("executes the real installer.nsi CLI wrapper caller block under the 1024-char NSIS_MAX_STRLEN limit across edge and overflow paths (#2827)", () => {
+  const functions = parseNsisFunctions(script);
+  const wrapperFn = functions.get("WriteCliCmdWrapper");
+  expect(wrapperFn).toBeDefined();
 
-  const longSegment = "nested_directory_segment_with_%OS%_token";
-  const longPath = `C:\\Users\\Alice\\${Array.from({ length: 7 }, () => longSegment).join("\\")}`;
-  expect(longPath.length).toBeGreaterThan(280);
+  const callerBlock = compileNsisBlock(extractCliWrapperCallerBlock(script));
+
+  // 482-char path with 476 "%" chars: escaped dir is 958 chars and full wrapper is
+  // 1027 chars (> NSIS_MAX_STRLEN - 1 = 1023), which truncates `cli %*` under
+  // single-buffer concatenation.
+  const overflow482Path = `C:\\a\\${"%".repeat(476)}z`;
+  expect(overflow482Path).toHaveLength(482);
+  expect(overflow482Path.split("%").length - 1).toBe(476);
+
+  // 900-char path with 900 "%" chars -> 1800 escaped "%" bytes (1869 chars total).
+  const overflow900Path = "%".repeat(900);
+  expect(overflow900Path).toHaveLength(900);
+
+  // Maximum $INSTDIR that can still form "$INSTDIR\bin\lingerx.cmd" inside
+  // NSIS_MAX_STRLEN - 1 (1023 - 16 = 1007 chars), producing 1076-char plain and
+  // 2083-char all-"%" wrapper files (> 2x NSIS_MAX_STRLEN).
+  const maxCallerInstDirChars =
+    NSIS_MAX_STRING_CHARS - "\\bin\\lingerx.cmd".length;
+  const maxPlainCallerPath = `C:\\${"a".repeat(maxCallerInstDirChars - 3)}`;
+  expect(maxPlainCallerPath).toHaveLength(maxCallerInstDirChars);
+  const maxPercentCallerPath = "%".repeat(maxCallerInstDirChars);
+  expect(maxPercentCallerPath).toHaveLength(maxCallerInstDirChars);
 
   const cases: ReadonlyArray<{
     readonly label: string;
@@ -1038,33 +1197,40 @@ it("executes EscapeCmdPercent from installer.nsi across percent edge cases with 
   }> = [
     {
       label: "plain path without percent",
-      instDir: "C:\\Users\\Alice\\AppData\\Local\\Programs\\LingerX",
-      escaped: "C:\\Users\\Alice\\AppData\\Local\\Programs\\LingerX",
+      instDir: "C:\\Users\\Alice\\AppData\\Local\\LingerX",
+      escaped: "C:\\Users\\Alice\\AppData\\Local\\LingerX",
     },
     {
-      label: "single percent",
-      instDir: "C:\\dir_100%_test",
-      escaped: "C:\\dir_100%%_test",
+      label: "spaces, parens, ampersand, CJK user dir, and %OS%",
+      instDir:
+        "C:\\Program Files (x86)\\Acme&Co\\\u7528\u6237\\dir_100%OS%_test",
+      escaped:
+        "C:\\Program Files (x86)\\Acme&Co\\\u7528\u6237\\dir_100%%OS%%_test",
     },
     {
-      label: "paired env var token %OS%",
-      instDir: "C:\\Users\\Alice\\dir_100%OS%_test",
-      escaped: "C:\\Users\\Alice\\dir_100%%OS%%_test",
+      label: "bang, dollar, emoji surrogate pair, and %OS%",
+      instDir: "C:\\Tools\\!demo$0\\\uD83D\uDD25\\100%OS%",
+      escaped: "C:\\Tools\\!demo$0\\\uD83D\uDD25\\100%%OS%%",
     },
     {
-      label: "multiple percents and positional arg tokens",
-      instDir: "C:\\a%1%b%2%c",
-      escaped: "C:\\a%%1%%b%%2%%c",
+      label: "leading percent",
+      instDir: "%lead",
+      escaped: "%%lead",
+    },
+    {
+      label: "trailing percent",
+      instDir: "trail%",
+      escaped: "trail%%",
     },
     {
       label: "consecutive percents",
-      instDir: "C:\\dir%%test",
-      escaped: "C:\\dir%%%%test",
+      instDir: "a%%b",
+      escaped: "a%%%%b",
     },
     {
-      label: "only double percent",
-      instDir: "%%",
-      escaped: "%%%%",
+      label: "multiple percents and positional arg tokens",
+      instDir: "a%1%b%2%",
+      escaped: "a%%1%%b%%2%%",
     },
     {
       label: "only single percent",
@@ -1072,9 +1238,9 @@ it("executes EscapeCmdPercent from installer.nsi across percent edge cases with 
       escaped: "%%",
     },
     {
-      label: "leading and trailing percents",
-      instDir: "%prefix\\LingerX%",
-      escaped: "%%prefix\\LingerX%%",
+      label: "only double percent",
+      instDir: "%%",
+      escaped: "%%%%",
     },
     {
       label: "empty string",
@@ -1082,15 +1248,24 @@ it("executes EscapeCmdPercent from installer.nsi across percent edge cases with 
       escaped: "",
     },
     {
-      label: "spaces, parens, ampersand, bang, dollar, Unicode CJK, and %OS%",
-      instDir: "C:\\Program Files (x86)\\Acme&Co\\100%OS%!demo$0 \u4e2d\u6587",
-      escaped:
-        "C:\\Program Files (x86)\\Acme&Co\\100%%OS%%!demo$0 \u4e2d\u6587",
+      label: "482-char overflow stress path with 476 percents",
+      instDir: overflow482Path,
+      escaped: overflow482Path.replaceAll("%", "%%"),
     },
     {
-      label: "long path with repeated %OS% tokens",
-      instDir: longPath,
-      escaped: longPath.replaceAll("%", "%%"),
+      label: "900-char overflow stress path with 900 percents",
+      instDir: overflow900Path,
+      escaped: "%".repeat(1800),
+    },
+    {
+      label: "max caller-representable plain path (1007 chars)",
+      instDir: maxPlainCallerPath,
+      escaped: maxPlainCallerPath,
+    },
+    {
+      label: "max caller-representable all-percent path (1007 chars)",
+      instDir: maxPercentCallerPath,
+      escaped: "%".repeat(maxCallerInstDirChars * 2),
     },
   ];
 
@@ -1100,7 +1275,8 @@ it("executes EscapeCmdPercent from installer.nsi across percent edge cases with 
     positional: ["linger.cmd", "status", "--json"],
   };
 
-  // Sanity-check that the cmd.exe model reproduces the original bug without escaping.
+  // Sanity-check that the cmd.exe model catches unescaped %OS% expansion AND that
+  // the NSIS VM buffer cap reproduces single-FileWrite truncation on overflow482Path.
   expect(
     expandCmdBatchLine(
       '"dir_100%OS%_test\\resources\\computer\\linger-computer-daemon.exe" cli %*',
@@ -1110,36 +1286,94 @@ it("executes EscapeCmdPercent from installer.nsi across percent edge cases with 
   ).toBe(
     '"dir_100Windows_NT_test\\resources\\computer\\linger-computer-daemon.exe" cli status --json',
   );
+  const singleBufferOverflow = expandNsisTemplate(
+    '@echo off$\\r$\\n"$1\\resources\\computer\\linger-computer-daemon.exe" cli %*$\\r$\\n',
+    new Map([["$1", overflow482Path.replaceAll("%", "%%")]]),
+  );
+  expect(singleBufferOverflow).toHaveLength(NSIS_MAX_STRING_CHARS);
+  expect(singleBufferOverflow.endsWith("cli %*\r\n")).toBe(false);
+
+  // Verify direct WriteCliCmdWrapper invocation restores ALL 7 caller registers ($0-$6),
+  // leaves stack depth unchanged, and streams a full 1023-char all-"%" input (2046 "%").
+  if (wrapperFn) {
+    const directMaxPercent = "%".repeat(NSIS_MAX_STRING_CHARS);
+    const directRun = runNsisBlockWithVfs({
+      entryBlock: wrapperFn,
+      functions,
+      instDir: "C:\\unused",
+      initialStack: ["fh-direct", directMaxPercent],
+      preOpenedHandles: new Map([["fh-direct", "direct.cmd"]]),
+    });
+    expect(directRun.remainingStack).toEqual(["caller-stack-sentinel"]);
+    for (const [reg, sentinel] of directRun.sentinelRegs) {
+      expect(directRun.registers.get(reg), `direct ${reg}`).toBe(sentinel);
+    }
+    expect(directRun.files.get("direct.cmd")).toBe(
+      `@echo off\r\n"${"%".repeat(NSIS_MAX_STRING_CHARS * 2)}\\resources\\computer\\linger-computer-daemon.exe" cli %*\r\n`,
+    );
+  }
 
   for (const testCase of cases) {
-    const result = runNsisEscapeFunction(escapeFn, testCase.instDir);
-    expect(result.output, testCase.label).toBe(testCase.escaped);
-    expect(result.remainingStack, `${testCase.label} stack hygiene`).toEqual([
+    const run = runNsisBlockWithVfs({
+      entryBlock: callerBlock,
+      functions,
+      instDir: testCase.instDir,
+    });
+
+    const expectedBinDir = `${testCase.instDir}\\bin`;
+    expect(
+      run.createdDirs.has(expectedBinDir),
+      `${testCase.label} bin dir`,
+    ).toBe(true);
+    expect(run.openHandles.size, `${testCase.label} closed handles`).toBe(0);
+    expect(run.remainingStack, `${testCase.label} stack hygiene`).toEqual([
       "caller-stack-sentinel",
     ]);
-    expect(result.registers, `${testCase.label} caller registers`).toEqual(
-      result.sentinelRegs,
+    for (const reg of ["$1", "$2", "$3", "$4", "$5", "$6"]) {
+      expect(run.registers.get(reg), `${testCase.label} preserves ${reg}`).toBe(
+        run.sentinelRegs.get(reg),
+      );
+    }
+
+    const expectedWrapperPaths = [
+      `${expectedBinDir}\\linger.cmd`,
+      `${expectedBinDir}\\lingerx.cmd`,
+    ];
+    expect([...run.files.keys()], `${testCase.label} written wrappers`).toEqual(
+      expectedWrapperPaths,
     );
 
-    const renderVars = new Map<string, string>([
-      ["$INSTDIR", testCase.instDir],
-      ["$1", result.output],
-    ]);
-    for (const wrapper of wrappers) {
-      const rendered = wrapper.writes
-        .map((template) => expandNsisTemplate(template, renderVars))
-        .join("");
-      const expectedContent = `@echo off\r\n"${testCase.escaped}\\resources\\computer\\linger-computer-daemon.exe" cli %*\r\n`;
-      expect(rendered, `${testCase.label} (${wrapper.targetPath})`).toBe(
+    const expectedContent = `@echo off\r\n"${testCase.escaped}\\resources\\computer\\linger-computer-daemon.exe" cli %*\r\n`;
+    for (const wrapperPath of expectedWrapperPaths) {
+      const actualContent = run.files.get(wrapperPath) ?? "";
+      expect(actualContent, `${testCase.label} (${wrapperPath})`).toBe(
         expectedContent,
       );
+      expect(
+        actualContent.endsWith(
+          '\\resources\\computer\\linger-computer-daemon.exe" cli %*\r\n',
+        ),
+        `${testCase.label} (${wrapperPath}) preserves untruncated footer`,
+      ).toBe(true);
 
-      const lines = rendered.split("\r\n");
+      const chunks = run.writeChunks.get(wrapperPath) ?? [];
+      for (const chunk of chunks) {
+        expect(
+          chunk.length,
+          `${testCase.label} chunk fits NSIS_MAX_STRLEN`,
+        ).toBeLessThanOrEqual(NSIS_MAX_STRING_CHARS);
+        expect(
+          hasBoundarySplitSurrogate(chunk),
+          `${testCase.label} chunk preserves UTF-16 surrogate pairs`,
+        ).toBe(false);
+      }
+
+      const lines = actualContent.split("\r\n");
       expect(lines[0]).toBe("@echo off");
       const commandLine = lines[1] ?? "";
       expect(
         expandCmdBatchLine(commandLine, env, args),
-        `${testCase.label} cmd.exe expansion (${wrapper.targetPath})`,
+        `${testCase.label} cmd.exe expansion (${wrapperPath})`,
       ).toBe(
         `"${testCase.instDir}\\resources\\computer\\linger-computer-daemon.exe" cli status --json`,
       );
