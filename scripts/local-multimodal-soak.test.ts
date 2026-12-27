@@ -1,6 +1,10 @@
 import { EventEmitter } from "node:events";
 import { execFile } from "node:child_process";
-import { createServer } from "node:http";
+import {
+  createServer,
+  type IncomingMessage,
+  type ServerResponse,
+} from "node:http";
 import {
   mkdir,
   mkdtemp,
@@ -1182,19 +1186,53 @@ describe("soak probe error budget", () => {
       }
       return typeof err.code === "string" ? err.code : undefined;
     };
+    const expectedDisconnectCodes = new Set([
+      "ECONNRESET",
+      "ERR_STREAM_PREMATURE_CLOSE",
+      "ABORT_ERR",
+      "EPIPE",
+      "ERR_SOCKET_CLOSED",
+      "ECONNABORTED",
+    ]);
+    const isExpectedClientDisconnect = (
+      err: unknown,
+      req: IncomingMessage,
+      res: ServerResponse,
+    ): boolean => {
+      const code = getErrorCode(err);
+      if (code === undefined || !expectedDisconnectCodes.has(code)) {
+        return false;
+      }
+      return Boolean(
+        req.aborted ||
+        res.destroyed ||
+        req.socket?.destroyed ||
+        res.socket?.destroyed,
+      );
+    };
+    const pendingWrites = new Set<Promise<void>>();
+    const trackWrite = (fn: (done: () => void) => void) => {
+      const p = new Promise<void>((resolve) => {
+        let settled = false;
+        const done = () => {
+          if (settled) return;
+          settled = true;
+          resolve();
+        };
+        fn(done);
+      });
+      pendingWrites.add(p);
+      void p.finally(() => {
+        pendingWrites.delete(p);
+      });
+    };
     const srv = createServer(async (req, res) => {
       try {
         for await (const _chunk of req) {
           // Drain request body before replying.
         }
       } catch (err) {
-        const code = getErrorCode(err);
-        const isExpectedClientDisconnect =
-          code === "ECONNRESET" ||
-          code === "ERR_STREAM_PREMATURE_CLOSE" ||
-          code === "ABORT_ERR" ||
-          (req.aborted && err instanceof Error && err.message === "aborted");
-        if (!isExpectedClientDisconnect) {
+        if (!isExpectedClientDisconnect(err, req, res)) {
           unexpectedServerErrors.push(err);
           if (!res.destroyed && !res.writableEnded) {
             res.writeHead(500);
@@ -1224,6 +1262,7 @@ describe("soak probe error budget", () => {
         return;
       }
       let active: "big-header" | "big-trailer" | "zstd" | "br" | "redirect";
+      let rotatedMode: "big-header" | "zstd" | "br" | null = null;
       if (mode === "rotate") {
         const idx = rotateIdx++;
         if (idx >= 3) {
@@ -1242,45 +1281,107 @@ describe("soak probe error budget", () => {
           });
           if (res.destroyed || res.writableEnded) return;
         }
-        const rotated = (["big-header", "zstd", "br"] as const)[idx % 3];
-        rotateEmittedCounts[rotated] += 1;
-        active = rotated;
+        rotatedMode = (["big-header", "zstd", "br"] as const)[idx % 3];
+        active = rotatedMode;
       } else {
         active = mode;
       }
-      emittedCounts[active] += 1;
-      if (active === "big-header") {
-        res.socket?.write(
-          `HTTP/1.1 200 OK\r\nX-Big: ${"a".repeat(40_000)}\r\nContent-Length: 2\r\n\r\n{}`,
-        );
-        res.socket?.end();
+      const recordEmitted = () => {
+        if (rotatedMode !== null) {
+          rotateEmittedCounts[rotatedMode] += 1;
+        }
+        emittedCounts[active] += 1;
+      };
+      const sock = res.socket;
+      if (
+        !sock ||
+        res.destroyed ||
+        res.writableEnded ||
+        sock.destroyed ||
+        !sock.writable
+      ) {
         return;
       }
-      if (active === "big-trailer") {
-        res.socket?.write(
-          `HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\nX-Big: ${"a".repeat(40_000)}\r\n\r\n`,
-        );
-        res.socket?.end();
-        return;
-      }
-      if (active === "zstd") {
-        res.writeHead(200, {
-          "Content-Type": "application/json",
-          "Content-Encoding": "zstd",
+      const bytesBefore = sock.bytesWritten;
+      if (active === "big-header" || active === "big-trailer") {
+        const payload =
+          active === "big-header"
+            ? `HTTP/1.1 200 OK\r\nX-Big: ${"a".repeat(40_000)}\r\nContent-Length: 2\r\n\r\n{}`
+            : `HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\nX-Big: ${"a".repeat(40_000)}\r\n\r\n`;
+        trackWrite((done) => {
+          sock.once("close", done);
+          sock.write(payload, (err) => {
+            sock.off("close", done);
+            if (err) {
+              if (!isExpectedClientDisconnect(err, req, res)) {
+                unexpectedServerErrors.push(err);
+              }
+              done();
+              return;
+            }
+            if (!sock.destroyed && sock.bytesWritten > bytesBefore) {
+              recordEmitted();
+            }
+            if (!sock.destroyed) {
+              sock.end();
+            }
+            done();
+          });
         });
-        res.end(Buffer.from("not-valid-zstd-payload"));
         return;
       }
-      if (active === "br") {
-        res.writeHead(200, {
-          "Content-Type": "application/json",
-          "Content-Encoding": "br",
-        });
-        res.end(Buffer.from("not-valid-brotli-payload-xyz-1234567890"));
-        return;
-      }
-      res.writeHead(302, { Location: "http://127.0.0.1:1/exfil" });
-      res.end();
+      trackWrite((done) => {
+        let writeErrored = false;
+        const onError = (err: Error) => {
+          writeErrored = true;
+          if (!isExpectedClientDisconnect(err, req, res)) {
+            unexpectedServerErrors.push(err);
+          }
+          res.off("close", onClose);
+          done();
+        };
+        const onClose = () => {
+          res.off("error", onError);
+          done();
+        };
+        const onFinish = () => {
+          res.off("error", onError);
+          res.off("close", onClose);
+          if (
+            !writeErrored &&
+            !res.destroyed &&
+            res.writableFinished &&
+            !sock.destroyed &&
+            sock.bytesWritten > bytesBefore
+          ) {
+            recordEmitted();
+          }
+          done();
+        };
+        res.once("error", onError);
+        res.once("close", onClose);
+        if (active === "zstd") {
+          res.writeHead(200, {
+            "Content-Type": "application/json",
+            "Content-Encoding": "zstd",
+          });
+          res.end(Buffer.from("not-valid-zstd-payload"), onFinish);
+          return;
+        }
+        if (active === "br") {
+          res.writeHead(200, {
+            "Content-Type": "application/json",
+            "Content-Encoding": "br",
+          });
+          res.end(
+            Buffer.from("not-valid-brotli-payload-xyz-1234567890"),
+            onFinish,
+          );
+          return;
+        }
+        res.writeHead(302, { Location: "http://127.0.0.1:1/exfil" });
+        res.end(onFinish);
+      });
     });
     await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", resolve));
     const addr = srv.address();
@@ -1289,6 +1390,44 @@ describe("soak probe error budget", () => {
     }
     const baseUrl = `http://127.0.0.1:${addr.port}`;
     const dir = await mkdtemp(path.join(os.tmpdir(), "soak-loopback-wire-"));
+    const observedAsrCauses: unknown[] = [];
+    const realFetch = globalThis.fetch;
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async (input, init) => {
+        const urlStr =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        const isAsr = urlStr.endsWith("/v1/audio/transcriptions");
+        try {
+          const resp = await realFetch(input, init);
+          if (!isAsr) return resp;
+          const origJson = resp.json.bind(resp);
+          resp.json = async () => {
+            try {
+              return await origJson();
+            } catch (err) {
+              if (!init?.signal?.aborted) {
+                observedAsrCauses.push(
+                  err instanceof Error ? err.cause : undefined,
+                );
+              }
+              throw err;
+            }
+          };
+          return resp;
+        } catch (err) {
+          if (isAsr && !init?.signal?.aborted) {
+            observedAsrCauses.push(
+              err instanceof Error ? err.cause : undefined,
+            );
+          }
+          throw err;
+        }
+      });
     const probe = () =>
       runAsrProbe(
         baseUrl,
@@ -1337,7 +1476,7 @@ describe("soak probe error budget", () => {
         mode = wireMode;
         let rawErr: unknown;
         try {
-          const resp = await fetch(`${baseUrl}/v1/audio/transcriptions`, {
+          const resp = await realFetch(`${baseUrl}/v1/audio/transcriptions`, {
             method: "POST",
             redirect: "error",
           });
@@ -1347,7 +1486,11 @@ describe("soak probe error budget", () => {
         }
         expect(rawErr).toBeInstanceOf(TypeError);
         assertCause(rawErr instanceof Error ? rawErr.cause : undefined);
+        observedAsrCauses.length = 0;
         expect(await probe()).toMatchObject({ ok: false, wer: null });
+        await Promise.all(pendingWrites);
+        expect(observedAsrCauses).toHaveLength(1);
+        assertCause(observedAsrCauses[0]);
         expect(unexpectedServerErrors).toEqual([]);
         expect(emittedCounts[wireMode]).toBeGreaterThanOrEqual(2);
       }
@@ -1355,6 +1498,7 @@ describe("soak probe error budget", () => {
       // Live soak counts real wire/decompression faults against the 2% budget
       // and still writes its ledger rather than aborting uncaught.
       mode = "rotate";
+      observedAsrCauses.length = 0;
       const jsonOut = path.join(dir, "wire-report.json");
       const opts = parseArgs([
         "--mode",
@@ -1369,6 +1513,7 @@ describe("soak probe error budget", () => {
       const { report } = await runMultimodalSoak(opts, {
         sampleVmStat: () => null,
       });
+      await Promise.all(pendingWrites);
       expect(unexpectedServerErrors).toEqual([]);
       expect(report.metrics.asr.total).toBeGreaterThanOrEqual(3);
       expect(report.metrics.asr.ok).toBe(0);
@@ -1378,6 +1523,16 @@ describe("soak probe error budget", () => {
       expect(rotateEmittedCounts["big-header"]).toBeGreaterThanOrEqual(1);
       expect(rotateEmittedCounts.zstd).toBeGreaterThanOrEqual(1);
       expect(rotateEmittedCounts.br).toBeGreaterThanOrEqual(1);
+      const rotateCauseCodes = observedAsrCauses.map(getErrorCode);
+      expect(rotateCauseCodes).toContain("UND_ERR_HEADERS_OVERFLOW");
+      expect(rotateCauseCodes).toContain("ZSTD_error_prefix_unknown");
+      expect(
+        rotateCauseCodes.some(
+          (code) =>
+            typeof code === "string" && /^ERR__ERROR_FORMAT_/u.test(code),
+        ),
+      ).toBe(true);
+      expect(rotateCauseCodes).not.toContain("UND_ERR_SOCKET");
 
       // HTTP redirect refusal remains an intentional fail-closed security abort.
       mode = "redirect";
@@ -1410,9 +1565,11 @@ describe("soak probe error budget", () => {
       await expect(readFile(redirectOut)).rejects.toMatchObject({
         code: "ENOENT",
       });
+      await Promise.all(pendingWrites);
       expect(emittedCounts.redirect).toBeGreaterThanOrEqual(2);
       expect(unexpectedServerErrors).toEqual([]);
     } finally {
+      fetchSpy.mockRestore();
       srv.closeAllConnections();
       await new Promise<void>((resolve) => srv.close(() => resolve()));
       await rm(dir, { recursive: true, force: true });

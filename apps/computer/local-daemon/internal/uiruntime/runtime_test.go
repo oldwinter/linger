@@ -9048,8 +9048,15 @@ return "ok";
 		t.Fatalf("expected >=450 KiB fixture, got %d", len(hugeWrapperText))
 	}
 
+	var hugeWarmDone bool
 	var hugeNoChangeHits int
 	rFiveHuge := nodeRuntime(t, func(_ context.Context, c Call) (json.RawMessage, error) {
+		if !hugeWarmDone {
+			return json.Marshal(map[string]any{
+				"structuredContent": map[string]any{"snapshot_id": "warm"},
+				"content":           []map[string]string{{"type": "text", "text": "window_id=9 pid=42 snapshot_id=warm\n- [1] AXButton \"Warm\""}},
+			})
+		}
 		var args struct {
 			Since string `json:"since"`
 		}
@@ -9066,7 +9073,16 @@ return "ok";
 			"structuredContent": map[string]any{"snapshot_id": "s1"},
 			"content":           []map[string]string{{"type": "text", "text": hugeWrapperText}},
 		})
-	}, Limits{PumpTimeout: 250 * time.Millisecond})
+	}, Limits{})
+
+	// Warm the desktop window compaction path before feeding the 475 KiB
+	// fixture so cold JS/WASI JIT does not consume the production 100ms
+	// PumpTimeout budget.
+	execute(t, rFiveHuge, `await ui.window(42, 9).observe(); return "warmed";`)
+	if err := rFiveHuge.Reset(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	hugeWarmDone = true
 
 	execute(t, rFiveHuge, `await ui.window(42, 9).observe(); return "primed";`)
 	fiveOut := execute(t, rFiveHuge, `
