@@ -3677,24 +3677,19 @@ describe.skipIf(!runGoLocalDaemonE2E)(
         ).toEqual([]);
 
         // Step 2: Verify ready Codex resumes immediately with ZERO blocking from gated Antigravity!
-        // Regression guard (#2836): deterministically verify the initial
-        // diagnostics barrier is genuinely active for unscoped and Antigravity
-        // waits while already-ready Codex bypasses it without hitting the 10s
-        // runtime_diagnostics_sync_timeout barrier.
-        const codexBarrierStartedAtMs = Date.now();
+        // Regression guard (#2836): use pure causal ordering and live barrier
+        // state (not a fragile wall-clock readback budget) to prove ready Codex
+        // bypasses gated Antigravity's initial diagnostics barrier and completes
+        // before PROBE_GATE is released without triggering runtime_diagnostics_sync_timeout.
+        expect(existsSync(probeGateFile)).toBe(false);
         await stack.gateway.awaitInitialRuntimeDiagnostics(
           enrolled.computerId,
           AbortSignal.timeout(1_000),
           "codex",
         );
-        expect(
-          Date.now() - codexBarrierStartedAtMs,
-          "ready Codex must not wait behind gated Antigravity's initial diagnostics barrier",
-        ).toBeLessThan(1_000);
         await assertBarrierPending();
         await assertBarrierPending("antigravity");
 
-        const codexTurnStartedAtMs = Date.now();
         const codexMsg = await stack.postHumanRoomMessage({
           roomId: codexRoomId,
           text: "TURN_TOKEN=s4_codex_unblocked Resume Codex while Antigravity probe gate is closed",
@@ -3704,14 +3699,10 @@ describe.skipIf(!runGoLocalDaemonE2E)(
           sourceMessageId: codexMsg.messageId,
           daemonStderr: daemon.getStderr,
         });
-        const codexTurnElapsedMs = Date.now() - codexTurnStartedAtMs;
+        expect(existsSync(probeGateFile)).toBe(false);
         expect(codexRun.status, JSON.stringify(codexRun.terminal)).toBe(
           "succeeded",
         );
-        expect(
-          codexTurnElapsedMs,
-          `ready Codex turn stalled (${codexTurnElapsedMs}ms) behind the 10s initial diagnostics sync barrier`,
-        ).toBeLessThan(8_000);
         expect(
           observedWarnings.some((line) =>
             line.includes("runner.connection.runtime_diagnostics_sync_timeout"),

@@ -120,10 +120,7 @@ export class AgentRunnerLifecycle {
           options.placement.runtimeType,
         );
       options.signal?.throwIfAborted();
-      if (
-        !connection.connected ||
-        this.owners.connections().getConnection(computerId) !== connection
-      ) {
+      if (!this.#isSameConnectedInstance(computerId, connection)) {
         throw new LocalAgentRunnerReadinessError("Local Computer disconnected");
       }
       const timeoutMs = this.context.agentRunnerReadyTimeoutMs;
@@ -137,10 +134,7 @@ export class AgentRunnerLifecycle {
         );
         options.signal?.throwIfAborted();
       }
-      if (
-        !connection.connected ||
-        this.owners.connections().getConnection(computerId) !== connection
-      ) {
+      if (!this.#isActiveTargetConnection(computerId, connection)) {
         throw new LocalAgentRunnerReadinessError("Local Computer disconnected");
       }
       this.owners
@@ -152,6 +146,12 @@ export class AgentRunnerLifecycle {
         );
       await this.#leaveOtherComputers(options.agentId, computerId);
       options.signal?.throwIfAborted();
+      // Target computer may have disconnected or reconnected to a newer epoch
+      // (possibly mid-welcome) while awaiting removal on another computer.
+      // Bail out cleanly so the replacement connection's handshake drives ensure.
+      if (!this.#isActiveTargetConnection(computerId, connection)) {
+        throw new LocalAgentRunnerReadinessError("Local Computer disconnected");
+      }
       this.#setRawPlacement(options.placement.computerId, {
         agentId: options.agentId,
         tenantId: options.placement.tenantId,
@@ -178,12 +178,11 @@ export class AgentRunnerLifecycle {
         changed,
         timeoutMs,
         options.signal,
+        connection,
       );
       options.signal?.throwIfAborted();
       if (
-        !connection.connected ||
-        this.owners.connections().getConnection(record.computerId) !==
-          connection ||
+        !this.#isActiveTargetConnection(record.computerId, connection) ||
         this.#agentRunners.observedState(record).state !== "matched"
       ) {
         throw new LocalAgentRunnerReadinessError(
@@ -219,15 +218,21 @@ export class AgentRunnerLifecycle {
     this.#deleteRawPlacement(agentId, computerId);
     for (const record of this.#agentRunners.recordsForAgent(agentId)) {
       if (record.computerId === computerId) continue;
-      if (
-        !this.owners.connections().getConnection(record.computerId)?.connected
-      ) {
+      const otherConnection = this.owners
+        .connections()
+        .getConnection(record.computerId);
+      if (!otherConnection?.connected) {
         this.#agentRunners.forget(record);
+        continue;
+      }
+      if (!this.#isActiveTargetConnection(record.computerId, otherConnection)) {
+        // Other computer is still in its initial welcome handshake; its own
+        // start() will reconcile removals once handshake finishes.
         continue;
       }
       const removal = this.#agentRunners.remove(record);
       this.owners.operations().wakeCapacityWaiters();
-      if (removal) await this.#apply(removal);
+      if (removal) await this.#apply(removal, otherConnection);
     }
   }
 
@@ -524,18 +529,52 @@ export class AgentRunnerLifecycle {
     };
   }
 
+  #isSameConnectedInstance(
+    computerId: string,
+    expectedConnection: ConnectedRunner,
+  ): boolean {
+    const live = this.owners.connections().getConnection(computerId);
+    return (
+      expectedConnection.connected &&
+      live?.connected === true &&
+      live === expectedConnection &&
+      live.connectionEpoch === expectedConnection.connectionEpoch
+    );
+  }
+
+  #isActiveTargetConnection(
+    computerId: string,
+    expectedConnection: ConnectedRunner,
+  ): boolean {
+    if (!this.#isSameConnectedInstance(computerId, expectedConnection)) {
+      return false;
+    }
+    const connections = this.owners.connections();
+    if (
+      typeof connections.isInitialHandshakeComplete === "function" &&
+      !connections.isInitialHandshakeComplete(expectedConnection)
+    ) {
+      return false;
+    }
+    return true;
+  }
+
   async #apply(
     record: AgentRunnerDesiredRecord,
     expectedConnection?: ConnectedRunner,
   ): Promise<void> {
-    const connection = this.owners
-      .connections()
-      .getConnection(record.computerId);
+    const connections = this.owners.connections();
+    const connection = connections.getConnection(record.computerId);
     if (!connection?.connected) return;
     if (
       expectedConnection !== undefined &&
-      (connection !== expectedConnection ||
-        connection.connectionEpoch !== expectedConnection.connectionEpoch)
+      !this.#isSameConnectedInstance(record.computerId, expectedConnection)
+    ) {
+      return;
+    }
+    if (
+      typeof connections.isInitialHandshakeComplete === "function" &&
+      !connections.isInitialHandshakeComplete(connection)
     ) {
       return;
     }
@@ -579,11 +618,7 @@ export class AgentRunnerLifecycle {
     this.owners.cli().observeAgentRunnerOutcome(connection, outcome);
     try {
       await connection.agentRunnerReconciliation.receive(outcome);
-      if (
-        connection.connected &&
-        this.owners.connections().getConnection(outcome.runner_id) ===
-          connection
-      ) {
+      if (this.#isSameConnectedInstance(outcome.runner_id, connection)) {
         this.#settleAgentRunnerStateWaiters(outcome);
         this.context.runtimeDiagnosticsWaiters.notify(
           connection.runnerId,
@@ -603,6 +638,7 @@ export class AgentRunnerLifecycle {
     changed: boolean,
     timeoutMs: number,
     signal?: AbortSignal,
+    expectedConnection?: ConnectedRunner,
   ): Promise<void> {
     signal?.throwIfAborted();
     const runnerRevision = record.runnerRevision;
@@ -651,7 +687,7 @@ export class AgentRunnerLifecycle {
       }
       // Register before sending. A valid outcome confirms delivery even if
       // the write callback stalls. A failed write disconnects its own peer.
-      if (changed) void this.#apply(record).catch(reject);
+      if (changed) void this.#apply(record, expectedConnection).catch(reject);
     });
   }
 
