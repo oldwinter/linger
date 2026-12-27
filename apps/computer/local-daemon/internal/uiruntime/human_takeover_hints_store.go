@@ -268,6 +268,18 @@ func (s *CUAHintsStore) List() ([]CUAHintEntry, error) {
 // Remember persists an explicitly user-confirmed hint with privacy re-checks,
 // deduplication, and strict 50-entry LRU eviction.
 func (s *CUAHintsStore) Remember(entry CUAHintEntry, exclusions []PrivacyExclusionRule) (CUAHintEntry, error) {
+	return s.RememberWithGuard(entry, exclusions, nil)
+}
+
+// RememberWithGuard persists an explicitly user-confirmed hint like Remember,
+// invoking beforeCommit (when non-nil) inside the workspace-locked critical
+// section immediately before writing to disk. If beforeCommit returns a
+// non-nil error, RememberWithGuard aborts with zero disk writes.
+func (s *CUAHintsStore) RememberWithGuard(
+	entry CUAHintEntry,
+	exclusions []PrivacyExclusionRule,
+	beforeCommit func() error,
+) (CUAHintEntry, error) {
 	if s == nil || s.filePath == "" {
 		return CUAHintEntry{}, ErrCUAHintUnsafePath
 	}
@@ -279,16 +291,42 @@ func (s *CUAHintsStore) Remember(entry CUAHintEntry, exclusions []PrivacyExclusi
 		return CUAHintEntry{}, ErrCUAHintInvalid
 	}
 
-	// Fail-closed privacy re-check right before persistence.
+	// Fail-closed privacy re-check right before persistence on both the raw
+	// untruncated fields (so exclusion keywords or secrets past truncation caps
+	// cannot slip through) and the normalized values.
+	rawProbe := &TakeoverBoundarySnapshot{
+		AppBundleID: entry.AppBundleID,
+		AppName:     entry.AppName,
+		WindowTitle: entry.WindowTitlePattern,
+		Elements: []TakeoverAXElementSummary{
+			{Role: "AXStaticText", Title: entry.ConciseHint},
+		},
+	}
+	if d := EvaluateTakeoverSnapshotPrivacy(rawProbe, exclusions); d.Sensitive {
+		return CUAHintEntry{}, ErrCUAHintSensitive
+	}
+	if d := evaluateTakeoverSummaryTextPrivacy(entry.ConciseHint); d.Sensitive {
+		return CUAHintEntry{}, ErrCUAHintSensitive
+	}
+	if matchesPrivacyExclusionText(entry.ConciseHint, exclusions) {
+		return CUAHintEntry{}, ErrCUAHintSensitive
+	}
+
 	probe := &TakeoverBoundarySnapshot{
 		AppBundleID: bundleID,
 		AppName:     appName,
 		WindowTitle: windowPat,
+		Elements: []TakeoverAXElementSummary{
+			{Role: "AXStaticText", Title: hint},
+		},
 	}
 	if d := EvaluateTakeoverSnapshotPrivacy(probe, exclusions); d.Sensitive {
 		return CUAHintEntry{}, ErrCUAHintSensitive
 	}
 	if d := evaluateTakeoverSummaryTextPrivacy(hint); d.Sensitive {
+		return CUAHintEntry{}, ErrCUAHintSensitive
+	}
+	if matchesPrivacyExclusionText(hint, exclusions) {
 		return CUAHintEntry{}, ErrCUAHintSensitive
 	}
 
@@ -341,6 +379,11 @@ func (s *CUAHintsStore) Remember(entry CUAHintEntry, exclusions []PrivacyExclusi
 	}
 
 	existing = evictCUAHintsLRU(existing, MaxCUAHintsPerWorkspace)
+	if beforeCommit != nil {
+		if err := beforeCommit(); err != nil {
+			return CUAHintEntry{}, err
+		}
+	}
 	if err := s.saveLocked(existing); err != nil {
 		return CUAHintEntry{}, err
 	}
@@ -469,7 +512,8 @@ func (s *CUAHintsStore) MatchForWindow(
 		if !strings.EqualFold(strings.TrimSpace(item.AppBundleID), normBundle) {
 			continue
 		}
-		if evaluateTakeoverSummaryTextPrivacy(item.ConciseHint).Sensitive {
+		if evaluateTakeoverSummaryTextPrivacy(item.ConciseHint).Sensitive ||
+			matchesPrivacyExclusionText(item.ConciseHint, exclusions) {
 			continue
 		}
 		if EvaluateTakeoverSnapshotPrivacy(&TakeoverBoundarySnapshot{

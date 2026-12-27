@@ -573,14 +573,16 @@ internal class BiometricDeferredLaunchController(
  *   Biometric App Lock enabled and not yet locked, EVEN when a voice call is active, so
  *   workspace data and live captions are scrubbed immediately and returning from launcher or
  *   recents always requires biometric authentication.
- * - [shouldSuspendCore] keeps the Go/media core awake while a voice call is active in the
- *   background and immediately suspends once the call ends while still backgrounded.
+ * - [shouldSuspendCore] keeps the Go/media core awake while a voice call or active foreground
+ *   briefing playback is running in the background and immediately suspends once playback/call
+ *   pauses or ends while still backgrounded.
  */
 object AppSuspendPolicy {
     fun shouldSuspendCore(
         appInBackground: Boolean,
         hasActiveVoiceCall: Boolean,
-    ): Boolean = appInBackground && !hasActiveVoiceCall
+        hasActiveBriefingPlayback: Boolean = false,
+    ): Boolean = appInBackground && !hasActiveVoiceCall && !hasActiveBriefingPlayback
 
     fun shouldEngageBiometricLockOnBackground(
         appInBackground: Boolean,

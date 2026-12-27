@@ -10,14 +10,26 @@ export function roomAgreedMessage(
   messages: readonly TeamHubMessage[],
   humanIds: readonly string[],
 ): TeamHubMessage | undefined {
-  if (humanIds.length < 2) return;
+  if (
+    !Array.isArray(messages) ||
+    !Array.isArray(humanIds) ||
+    humanIds.length < 2
+  ) {
+    return;
+  }
   const people = new Set(humanIds);
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index];
     if (!message || !messageSupportsReactions(message)) continue;
-    if (!message.raw_message.trim()) continue;
+    if (typeof message.raw_message !== "string" || !message.raw_message.trim())
+      continue;
+    const reactions: readonly NonNullable<
+      TeamHubMessage["reactions"]
+    >[number][] = Array.isArray(message.reactions) ? message.reactions : [];
     const reacted = new Set(
-      message.reactions?.flatMap((reaction) => reaction.actor_ids) ?? [],
+      reactions.flatMap((reaction) =>
+        Array.isArray(reaction?.actor_ids) ? reaction.actor_ids : [],
+      ),
     );
     if ([...people].every((id) => reacted.has(id))) return message;
   }

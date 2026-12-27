@@ -2540,6 +2540,80 @@ func TestStreamAgentEventsInitialStoreCallsHonorStreamDeadline(t *testing.T) {
 		}
 	})
 
+	t.Run("streamWorkDeadline exact wall-clock boundary during SetWriteDeadline returns 503 never 200", func(t *testing.T) {
+		t.Parallel()
+
+		// Spin right up to streamWorkDeadline (streamDeadline - 10ms) and return
+		// immediately without yielding for context.WithDeadline's async timer
+		// goroutine; the synchronous clock guard must still return HTTP 503.
+		for attempt := range 10 {
+			reader := newStubAgentEventStreamReader()
+			reader.allow("tenant_1", "actor_agent_1", "room_1")
+			a := &App{
+				broker:                          realtime.NewBroker(16),
+				agentEventStreamReader:          reader,
+				agentEventStreamTimeoutOverride: 25 * time.Millisecond,
+				agentAuth:                       testAgentEventAuthorizer(),
+			}
+			var once sync.Once
+			rw := &hookedDeadlineResponseWriter{
+				propSSEResponseWriter: newPropSSEResponseWriter(),
+				onSetWriteDeadline: func(deadline time.Time) error {
+					once.Do(func() {
+						workDeadline := deadline.Add(-min(agentEventStreamWriteCutoff, 25*time.Millisecond/5))
+						if rem := time.Until(workDeadline) - 500*time.Microsecond; rem > 0 {
+							time.Sleep(rem)
+						}
+						for time.Now().Before(workDeadline) {
+						}
+					})
+					return nil
+				},
+			}
+			c, _ := gin.CreateTestContext(rw)
+			c.Request = httptest.NewRequest(http.MethodGet, "/api/agent/v1/events/stream?room_id=room_1&timeout_seconds=1&heartbeat_seconds=30", nil)
+			c.Request.Header.Set("Authorization", "Bearer th_agent_events_owner_123456")
+			roomID := "room_1"
+			timeoutSec := 1
+			hbSec := 30
+			c.Set(contractParamsKey, teamhubagentapi.StreamAgentEventsParams{
+				RoomId:           &roomID,
+				TimeoutSeconds:   &timeoutSec,
+				HeartbeatSeconds: &hbSec,
+			})
+
+			a.streamAgentEvents(c)
+			if rw.status != http.StatusServiceUnavailable {
+				t.Fatalf("attempt %d: status=%d, want 503 when wall clock reaches streamWorkDeadline during SetWriteDeadline", attempt, rw.status)
+			}
+			if gotCT := rw.header.Get("Content-Type"); strings.Contains(gotCT, "application/x-ndjson") {
+				t.Fatalf("attempt %d: NDJSON header must not be staged on 503: Content-Type=%q", attempt, gotCT)
+			}
+		}
+	})
+
+	t.Run("agentEventStreamWorkExpired honors wall clock even when context Err is nil", func(t *testing.T) {
+		t.Parallel()
+
+		deadline := time.Now().Add(50 * time.Millisecond)
+		liveCtx := context.Background()
+		if agentEventStreamWorkExpired(liveCtx, deadline, deadline.Add(-time.Nanosecond)) {
+			t.Fatal("expected work deadline not expired 1ns before deadline with live context")
+		}
+		if !agentEventStreamWorkExpired(liveCtx, deadline, deadline) {
+			t.Fatal("expected work deadline expired at exact deadline even while context.Err() is nil")
+		}
+		if !agentEventStreamWorkExpired(liveCtx, deadline, deadline.Add(time.Millisecond)) {
+			t.Fatal("expected work deadline expired after deadline even while context.Err() is nil")
+		}
+
+		canceledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if !agentEventStreamWorkExpired(canceledCtx, deadline, deadline.Add(-time.Second)) {
+			t.Fatal("expected canceled context to report expired before deadline")
+		}
+	})
+
 	t.Run("client cancel during entry auth exits silently without 503 or auth_error log", func(t *testing.T) {
 		t.Parallel()
 

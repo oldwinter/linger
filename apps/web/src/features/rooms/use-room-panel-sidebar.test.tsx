@@ -4,7 +4,7 @@ import { MemoryRouter, useSearchParams } from "react-router";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import type { TenantFailedRoomRun } from "./use-room-activity";
-import { openFailedRunActivityTab } from "./runtime-status/failure-diagnostics-card";
+import { openFailedRunActivityTab } from "./runtime-status/open-failed-run-activity-tab";
 import {
   openPanelTabAndReveal,
   readPanelTabState,

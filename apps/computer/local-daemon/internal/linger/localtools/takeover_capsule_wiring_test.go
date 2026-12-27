@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -444,8 +445,13 @@ func TestTakeoverCapsule_DefaultPathFreshObservationAndLivePrivacySwitch(t *test
 		`{"text":"[4] AXSecureTextField [focused]"}`,
 		`{"text":"[9] PasswordField [secure]"}`,
 	} {
-		_, secure := parseObservedAXElementsFromResult(json.RawMessage(sample))
-		if !secure {
+		parsed := parseObservedToolCallPayload(nil, json.RawMessage(sample))
+		snap := buildObservedTakeoverBoundaryFromBody(uiruntime.TakeoverBoundarySnapshot{
+			WindowTitle:      parsed.title,
+			IsSecureFocused:  parsed.isSecureFocused,
+			HasSecureElement: parsed.isSecureFocused,
+		}, parsed.body, nil)
+		if !snap.IsSecureFocused {
 			t.Fatalf("expected untitled secure AX row %s to set isSecureFocused=true", sample)
 		}
 	}
@@ -477,10 +483,14 @@ func TestTakeoverReadsRetainedWindowContent(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		title, _, _, _ := extractWindowTitleFromToolCall(nil, retained)
-		rows, secure := parseObservedAXElementsFromResult(retained)
-		if title != "Inventory" || secure || len(rows) != 1 || rows[0].Title != "Refresh" {
-			t.Fatalf("lost window observation: %q %+v", title, rows)
+		parsed := parseObservedToolCallPayload(nil, retained)
+		snap := buildObservedTakeoverBoundaryFromBody(uiruntime.TakeoverBoundarySnapshot{
+			WindowTitle:      parsed.title,
+			IsSecureFocused:  parsed.isSecureFocused,
+			HasSecureElement: parsed.isSecureFocused,
+		}, parsed.body, nil)
+		if parsed.title != "Inventory" || snap.IsSecureFocused || len(snap.Elements) != 1 || snap.Elements[0].Title != "Refresh" {
+			t.Fatalf("lost window observation: %q %+v", parsed.title, snap.Elements)
 		}
 	}
 }
@@ -746,16 +756,20 @@ func TestTakeoverCapsule_P1_2_EmptyWindowTitleSameAppProbeFailsClosed(t *testing
 func TestTakeoverCapsule_P2_1_WindowsAXTreeWindowHeaderParsed(t *testing.T) {
 	t.Parallel()
 	fixture := json.RawMessage(`{"text":"window_id=111477510 pid=4242\n- Window \"Save As\"\n  - [53] ComboBox \"File name:\""}`)
-	title, _, _, _ := extractWindowTitleFromToolCall(nil, fixture)
-	if title != "Save As" {
-		t.Fatalf("expected Windows AX tree WindowTitle=%q, got %q", "Save As", title)
+	parsed := parseObservedToolCallPayload(nil, fixture)
+	if parsed.title != "Save As" {
+		t.Fatalf("expected Windows AX tree WindowTitle=%q, got %q", "Save As", parsed.title)
 	}
-	rows, secure := parseObservedAXElementsFromResult(fixture)
-	if secure {
+	snap := buildObservedTakeoverBoundaryFromBody(uiruntime.TakeoverBoundarySnapshot{
+		WindowTitle:      parsed.title,
+		IsSecureFocused:  parsed.isSecureFocused,
+		HasSecureElement: parsed.isSecureFocused,
+	}, parsed.body, nil)
+	if snap.IsSecureFocused {
 		t.Fatalf("expected non-secure Windows Save As dialog")
 	}
-	if len(rows) != 1 || rows[0].Role != "ComboBox" || rows[0].Title != "File name:" {
-		t.Fatalf("expected ComboBox File name: control row without duplicating Window header, got %+v", rows)
+	if len(snap.Elements) != 1 || snap.Elements[0].Role != "ComboBox" || snap.Elements[0].Title != "File name:" {
+		t.Fatalf("expected ComboBox File name: control row without duplicating Window header, got %+v", snap.Elements)
 	}
 }
 
@@ -1024,4 +1038,279 @@ func TestTakeoverCapsule_P2_6_LockScreenAndAirgapFailClosed(t *testing.T) {
 			})
 		})
 	})
+}
+
+func TestTakeoverCapsule_EmptyBundleIDDoesNotOverwriteLiveSensitiveAppName(t *testing.T) {
+	stateDir := t.TempDir()
+	wsDir := t.TempDir()
+
+	var currentLive atomic.Value
+	currentLive.Store(uiruntime.TakeoverBoundarySnapshot{
+		AppBundleID: "com.google.chrome",
+		AppName:     "Google Chrome",
+		WindowTitle: "Analytics Dashboard",
+	})
+	restoreProbe := setTakeoverLiveForegroundProbeForTest(func(_ context.Context) (uiruntime.TakeoverBoundarySnapshot, bool) {
+		v, ok := currentLive.Load().(uiruntime.TakeoverBoundarySnapshot)
+		return v, ok
+	})
+	defer restoreProbe()
+
+	m, err := New(Options{
+		StateDirectory:       stateDir,
+		HumanTakeoverMonitor: noopTakeoverMonitor{},
+	})
+	if err != nil {
+		t.Fatalf("Manager New failed: %v", err)
+	}
+	defer m.Close()
+
+	ht := m.HumanTakeover()
+	op := &operation{manager: m, htOpID: "op-empty-bundle"}
+	_, release := ht.AcquireOperationLease(uiruntime.HumanTakeoverOperation{
+		OperationID:  op.humanTakeoverOpID(),
+		RoomID:       "room-empty-bundle",
+		AgentID:      "agent-empty-bundle",
+		WorkspaceDir: wsDir,
+	})
+	defer release()
+
+	m.recordObservedTakeoverBoundary(op.humanTakeoverOpID(), uiruntime.TakeoverBoundarySnapshot{
+		AppBundleID: "com.google.chrome",
+		AppName:     "Google Chrome",
+		WindowTitle: "Analytics Dashboard",
+		Elements:    []uiruntime.TakeoverAXElementSummary{{Role: "AXButton", Title: "Refresh"}},
+	})
+
+	// Foreground probe returns empty AppBundleID with sensitive live AppName "1Password".
+	currentLive.Store(uiruntime.TakeoverBoundarySnapshot{
+		AppBundleID: "",
+		AppName:     "1Password",
+		WindowTitle: "Main Vault",
+	})
+
+	captured, err := m.captureTakeoverBoundarySnapshot(context.Background(), uiruntime.HumanTakeoverOperation{
+		OperationID: op.humanTakeoverOpID(),
+		RoomID:      "room-empty-bundle",
+	})
+	if err != nil {
+		t.Fatalf("captureTakeoverBoundarySnapshot failed: %v", err)
+	}
+	if captured.AppName != "1Password" {
+		t.Fatalf("expected live AppName \"1Password\" to be preserved, got %+v", captured)
+	}
+	if captured.AppBundleID != "" {
+		t.Fatalf("expected empty live AppBundleID not to be overwritten by cached Chrome bundle, got %+v", captured)
+	}
+	if d := uiruntime.EvaluateTakeoverSnapshotPrivacy(&captured, nil); !d.Sensitive {
+		t.Fatalf("expected EvaluateTakeoverSnapshotPrivacy Sensitive=true for live 1Password, got %+v (snap=%+v)", d, captured)
+	}
+
+	// Full takeover cycle: pause on benign Chrome, switch to empty-bundle 1Password, resume.
+	currentLive.Store(uiruntime.TakeoverBoundarySnapshot{
+		AppBundleID: "com.google.chrome",
+		AppName:     "Google Chrome",
+		WindowTitle: "Analytics Dashboard",
+	})
+	ht.HandleSignal(uiruntime.InputSignal{Kind: uiruntime.InputKindKeyboard})
+	waitCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := ht.WaitCapsuleIdle(waitCtx); err != nil {
+		t.Fatal(err)
+	}
+	currentLive.Store(uiruntime.TakeoverBoundarySnapshot{
+		AppBundleID: "",
+		AppName:     "1Password",
+		WindowTitle: "Main Vault",
+	})
+	ht.ResumeNow()
+	if err := ht.WaitCapsuleIdle(waitCtx); err != nil {
+		t.Fatal(err)
+	}
+	snap := ht.Snapshot()
+	if snap.PendingCapsule != nil {
+		t.Fatalf("expected nil PendingCapsule when foreground is empty-bundle 1Password, got %+v", snap.PendingCapsule)
+	}
+	if snap.LastCapsuleOutcome == nil || !snap.LastCapsuleOutcome.SensitiveSkipped {
+		t.Fatalf("expected SensitiveSkipped=true, got %+v", snap.LastCapsuleOutcome)
+	}
+	if ht.SensitiveSkippedCount() != 1 {
+		t.Fatalf("expected SensitiveSkippedCount=1, got %d", ht.SensitiveSkippedCount())
+	}
+}
+
+func TestTakeoverCapsule_ObservedAXParserPreservesPrivacyBeyondLimits(t *testing.T) {
+	t.Parallel()
+
+	var treeLines strings.Builder
+	longWindowTitle := strings.Repeat("Quarterly Operations Report ", 7) + " - Google Chrome - Incognito"
+	treeLines.WriteString("Window \"" + longWindowTitle + "\"\n")
+	for i := 0; i < 20; i++ {
+		treeLines.WriteString("  - [1] AXButton \"Toolbar Item\"\n")
+	}
+	treeLines.WriteString("  - [21] AXStaticText \"Enter 2FA OTP verification code\"\n")
+	treeLines.WriteString("  - [22] AXStaticText \"Master Password sk-proj-secret1234567890\"\n")
+
+	payload, err := json.Marshal(map[string]any{"text": treeLines.String()})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	parsed := parseObservedToolCallPayload(nil, payload)
+	if !strings.Contains(parsed.title, "Incognito") {
+		t.Fatalf("expected full window title containing Incognito, got %q", parsed.title)
+	}
+
+	snap := buildObservedTakeoverBoundaryFromBody(uiruntime.TakeoverBoundarySnapshot{
+		AppBundleID:      "com.google.chrome",
+		AppName:          "Google Chrome",
+		WindowTitle:      "Operations Dashboard",
+		IsSecureFocused:  parsed.isSecureFocused,
+		HasSecureElement: parsed.isSecureFocused,
+	}, parsed.body, nil)
+	if d := uiruntime.EvaluateTakeoverSnapshotPrivacy(&snap, nil); !d.Sensitive {
+		t.Fatalf("expected parsed AX elements beyond index 20 to trip privacy fuse, got %+v (len=%d, secure=%v)", d, len(snap.Elements), snap.IsSecureFocused)
+	}
+}
+
+func TestTakeoverCapsule_SinglePassCaptureBoundedAndPrivacyPreserved(t *testing.T) {
+	t.Parallel()
+
+	var providerCalls atomic.Int32
+	m, err := New(Options{
+		StateDirectory:       t.TempDir(),
+		HumanTakeoverMonitor: noopTakeoverMonitor{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+
+	ht := uiruntime.NewHumanTakeoverController(uiruntime.HumanTakeoverOptions{
+		Monitor: noopTakeoverMonitor{},
+		PrivacyExclusionsProvider: func() []uiruntime.PrivacyExclusionRule {
+			providerCalls.Add(1)
+			return []uiruntime.PrivacyExclusionRule{
+				{ID: "excl-payroll", Pattern: "AcmePayroll", Policy: uiruntime.PrivacyExclusionBlockAll},
+			}
+		},
+	})
+	defer ht.Close()
+	m.humanTakeover.Close()
+	m.humanTakeover = ht
+
+	op := &operation{manager: m, htOpID: "op-single-pass"}
+	_, release := ht.AcquireOperationLease(uiruntime.HumanTakeoverOperation{
+		OperationID: op.humanTakeoverOpID(),
+		RoomID:      "room-single-pass",
+		AgentID:     "agent-single-pass",
+	})
+	defer release()
+
+	u := &uiExecution{
+		manager:         m,
+		humanTakeover:   ht,
+		humanTakeoverOp: op,
+		goos:            "darwin",
+	}
+	callArgs := json.RawMessage(`{"bundle_id":"com.acme.bi","app_name":"BI Studio","window_title":"Quarterly Operations Dashboard"}`)
+
+	// 1. Benign 1000-row AX payload: single-pass capture retains <=20 display elements,
+	// attaches a precomputed verdict, and invokes PrivacyExclusionsProvider only ONCE
+	// (recordObservedTakeoverBoundary + idle CompleteTakeoverCapsuleWithObservation do not re-scan).
+	benignPayload := makeBenignAXObservationPayload(t, 1000)
+	u.observeAppHint(context.Background(), callArgs, benignPayload)
+	if got := providerCalls.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 PrivacyExclusionsProvider call for single-pass idle observeAppHint, got %d", got)
+	}
+	m.takeoverBoundaryMu.Lock()
+	cached := m.takeoverBoundaries[op.humanTakeoverOpID()]
+	m.takeoverBoundaryMu.Unlock()
+	if len(cached.Elements) != uiruntime.MaxTakeoverBoundaryElements {
+		t.Fatalf("expected bounded %d cached elements, got %d", uiruntime.MaxTakeoverBoundaryElements, len(cached.Elements))
+	}
+	if cached.PrivacyVerdict == nil || cached.PrivacyVerdict.Sensitive {
+		t.Fatalf("expected precomputed non-sensitive verdict on cached boundary, got %+v", cached.PrivacyVerdict)
+	}
+
+	// 2. Sensitive user-excluded row at line 1000 must still trip hard privacy and drop elements.
+	var exclTree strings.Builder
+	exclTree.WriteString("Window \"Quarterly Operations Dashboard\"\n")
+	for i := 0; i < 999; i++ {
+		exclTree.WriteString("  - [1] AXButton \"Toolbar Item\" [enabled]\n")
+	}
+	exclTree.WriteString("  - [1000] AXStaticText \"AcmePayroll Export\"\n")
+	exclPayload, err := json.Marshal(map[string]any{"text": exclTree.String()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	u.observeAppHint(context.Background(), callArgs, exclPayload)
+
+	m.takeoverBoundaryMu.Lock()
+	cachedExcl := m.takeoverBoundaries[op.humanTakeoverOpID()]
+	m.takeoverBoundaryMu.Unlock()
+	if !cachedExcl.IsSecureFocused || len(cachedExcl.Elements) != 0 {
+		t.Fatalf("expected 1000th-row exclusion to fail closed and clear Elements, got %+v", cachedExcl)
+	}
+	if d := uiruntime.EvaluateTakeoverSnapshotPrivacy(&cachedExcl, nil); !d.Sensitive {
+		t.Fatalf("expected cached boundary to stay sensitive downstream, got %+v", d)
+	}
+}
+
+func makeBenignAXObservationPayload(tb testing.TB, rowCount int) json.RawMessage {
+	tb.Helper()
+	var b strings.Builder
+	b.WriteString("Window \"Quarterly Operations Dashboard\"\n")
+	for i := 0; i < rowCount; i++ {
+		b.WriteString("  - [")
+		b.WriteString(strings.Repeat("1", 1))
+		b.WriteString("] AXButton \"Toolbar Item ")
+		b.WriteString(string(rune('A' + (i % 26))))
+		b.WriteString("\" [enabled]\n")
+	}
+	payload, err := json.Marshal(map[string]any{"text": b.String()})
+	if err != nil {
+		tb.Fatal(err)
+	}
+	return payload
+}
+
+func BenchmarkObserveAppHintTakeoverBoundary(b *testing.B) {
+	for _, rowCount := range []int{200, 1000} {
+		b.Run(fmt.Sprintf("rows_%d", rowCount), func(b *testing.B) {
+			stateDir := b.TempDir()
+			m, err := New(Options{
+				StateDirectory:       stateDir,
+				HumanTakeoverMonitor: noopTakeoverMonitor{},
+			})
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer m.Close()
+
+			ht := m.HumanTakeover()
+			op := &operation{manager: m, htOpID: "op-bench-observe"}
+			_, release := ht.AcquireOperationLease(uiruntime.HumanTakeoverOperation{
+				OperationID: op.humanTakeoverOpID(),
+				RoomID:      "room-bench-observe",
+				AgentID:     "agent-bench-observe",
+			})
+			defer release()
+
+			u := &uiExecution{
+				manager:         m,
+				humanTakeover:   ht,
+				humanTakeoverOp: op,
+				goos:            "darwin",
+			}
+			callArgs := json.RawMessage(`{"bundle_id":"com.acme.bi","app_name":"BI Studio","window_title":"Quarterly Operations Dashboard"}`)
+			obsResult := makeBenignAXObservationPayload(b, rowCount)
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				u.observeAppHint(context.Background(), callArgs, obsResult)
+			}
+		})
+	}
 }

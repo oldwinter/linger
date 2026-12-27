@@ -28,6 +28,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/kitpolicy"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
@@ -4489,7 +4490,7 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 			TokensPerSecond:       genTPS,
 			PromptTokensPerSecond: promptTPS,
 		}
-		sanitizeModel(&row)
+		sanitizeModel(&row, kitpolicy.Current().Catalog)
 		if err := checkModel(row); err != nil {
 			continue
 		}

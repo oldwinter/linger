@@ -1,11 +1,13 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
+  act,
   cleanup,
   fireEvent,
   render,
   screen,
   waitFor,
 } from "@testing-library/react";
+import { StrictMode } from "react";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, describe, expect, it } from "vitest";
 
@@ -15,13 +17,15 @@ import {
   setExperimentalFeatureEnabled,
 } from "@/features/labs/experimental-features-store";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
-import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import { resetLanguageForTest, setLanguage, translate } from "@/i18n/language";
 import zhCN from "@/i18n/locales/zh-CN.json";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
+import { GoalsPage } from "./goals-page";
 import { IdeasPage } from "./ideas-page";
 import { MomentsPage } from "./moments-page";
+import { personalPulseMessages as m } from "./personal-pulse.messages";
 import type {
   PersonalMomentFeedbackResponse,
   PersonalMomentsEdition,
@@ -30,6 +34,7 @@ import type {
 function renderRoute(
   runtime: ReturnType<typeof createTestTeamHubRuntime>,
   initialPath: string,
+  options?: { strict?: boolean },
 ) {
   const queryClient = new QueryClient({
     defaultOptions: {
@@ -37,18 +42,20 @@ function renderRoute(
       queries: { retry: false },
     },
   });
-  return render(
+  const tree = (
     <QueryClientProvider client={queryClient}>
       <TeamHubRuntimeProvider runtime={runtime}>
         <MemoryRouter initialEntries={[initialPath]}>
           <Routes>
             <Route element={<IdeasPage />} path="/t/:tenantId/ideas" />
+            <Route element={<GoalsPage />} path="/t/:tenantId/goals" />
             <Route element={<MomentsPage />} path="/t/:tenantId/moments" />
           </Routes>
         </MemoryRouter>
       </TeamHubRuntimeProvider>
-    </QueryClientProvider>,
+    </QueryClientProvider>
   );
+  return render(options?.strict ? <StrictMode>{tree}</StrictMode> : tree);
 }
 
 afterEach(() => {
@@ -520,5 +527,237 @@ describe("Personal Pulse Ideas & Moments chaos resilience (#967)", () => {
           link.getAttribute("href") === `/t/${tenantId}/library/life-alchemy`,
       ),
     ).toBe(true);
+  });
+
+  it("filters null entries in IdeasPage items and enforces single-POST sync useRef locks on Quick Spark and Distill with clean error retry (#2753)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+
+    let createCalls = 0;
+    let distillCalls = 0;
+    let resolveCreate!: (res: unknown) => void;
+    let resolveDistill!: (res: unknown) => void;
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/ideas",
+      () => ({
+        counts: null,
+        items: [
+          null,
+          {
+            confidence: 86,
+            created_at: "2026-12-27T08:00:00Z",
+            evidence: [
+              null,
+              { date: "2026-12-27", kind: "wiki", label: "Doc" },
+            ],
+            id: "idea_valid_2753",
+            origin_kind: "manual",
+            owner_actor_id: "act_human",
+            status: "fresh",
+            suggested_first_step: "Draft checklist",
+            summary: "Valid spark surviving null sibling",
+            tags: ["ops"],
+            tenant_id: tenantId,
+            title: "Resilient Spark 2753",
+            updated_at: "2026-12-27T08:00:00Z",
+            why_now: "Needs attention",
+          },
+        ],
+      }),
+    );
+
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/personal-pulse/ideas",
+      async () => {
+        createCalls += 1;
+        if (createCalls === 1) {
+          return await new Promise((resolve) => {
+            resolveCreate = resolve;
+          });
+        }
+        return {
+          confidence: 80,
+          created_at: "2026-12-27T09:00:00Z",
+          evidence: [],
+          id: `idea_created_${createCalls}`,
+          origin_kind: "manual",
+          owner_actor_id: "act_human",
+          status: "fresh",
+          tags: [],
+          tenant_id: tenantId,
+          title: "New Spark Retry",
+          updated_at: "2026-12-27T09:00:00Z",
+        };
+      },
+    );
+
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/personal-pulse/ideas/distill",
+      async () => {
+        distillCalls += 1;
+        if (distillCalls === 1) {
+          return await new Promise((resolve) => {
+            resolveDistill = resolve;
+          });
+        }
+        return {
+          created_count: 1,
+          scanned_sources: ["work_items"],
+          updated_count: 0,
+        };
+      },
+    );
+
+    renderRoute(runtime, `/t/${tenantId}/ideas`, { strict: true });
+
+    // Null element in items array must not crash and valid item renders with accurate Fresh (1) tab count.
+    expect(await screen.findByText("Resilient Spark 2753")).toBeVisible();
+    expect(screen.getByRole("tab", { name: "Fresh (1)" })).toBeVisible();
+
+    // Quick Spark synchronous double-click in same tick -> strictly 1 POST.
+    const captureInput = screen.getByPlaceholderText(
+      translate(m.capturePlaceholder),
+    );
+    fireEvent.change(captureInput, { target: { value: "New Spark Retry" } });
+    const captureSubmit = screen.getByRole("button", {
+      name: translate(m.captureSubmit),
+    });
+    act(() => {
+      captureSubmit.click();
+      captureSubmit.click();
+    });
+    await waitFor(() => expect(createCalls).toBe(1));
+
+    // Failure releases ref lock cleanly so user can retry.
+    await act(async () => {
+      resolveCreate(teamHubErrorResponse(500, "internal_error", "boom"));
+      await Promise.resolve();
+    });
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      translate(m.captureFailed),
+    );
+    fireEvent.click(captureSubmit);
+    await waitFor(() => expect(createCalls).toBe(2));
+
+    // Distill synchronous double-click in same tick -> strictly 1 POST.
+    const distillBtn = screen.getByRole("button", {
+      name: translate(m.distillButton),
+    });
+    act(() => {
+      distillBtn.click();
+      distillBtn.click();
+    });
+    await waitFor(() => expect(distillCalls).toBe(1));
+
+    // Failure releases ref lock cleanly so user can retry distill.
+    await act(async () => {
+      resolveDistill(teamHubErrorResponse(500, "internal_error", "boom"));
+      await Promise.resolve();
+    });
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      translate(m.distillFailed),
+    );
+    fireEvent.click(distillBtn);
+    await waitFor(() => expect(distillCalls).toBe(2));
+  });
+
+  it("enforces single-POST sync useRef lock on GoalsPage CreateGoalModal submit and releases on failure for retry (#2753)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+
+    let goalPostCalls = 0;
+    let resolveGoalPost!: (res: unknown) => void;
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/goals",
+      () => ({
+        items: [],
+        recommendations: [],
+        summary: {
+          achieved: 0,
+          active: 0,
+          locked_contracts: 0,
+          total_checkpoints: 0,
+          verified_checkpoints: 0,
+        },
+      }),
+    );
+
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/personal-pulse/goals",
+      async () => {
+        goalPostCalls += 1;
+        if (goalPostCalls === 1) {
+          return await new Promise((resolve) => {
+            resolveGoalPost = resolve;
+          });
+        }
+        return {
+          boundaries: {
+            quiet_hours: "22:00-08:00",
+            write_policy: "Ask before external writes",
+          },
+          cadence: "weekly",
+          checkpoints: [],
+          contract_locked: true,
+          contract_revision: 1,
+          created_at: "2026-12-27T09:00:00Z",
+          health: "on_track",
+          id: "goal_created_2753",
+          linked_work_item_ids: [],
+          outcome: "Outcome",
+          owner_actor_id: "act_human",
+          progress_percent: 0,
+          status: "active",
+          tenant_id: tenantId,
+          title: "Lock Single Goal Submit",
+          updated_at: "2026-12-27T09:00:00Z",
+        };
+      },
+    );
+
+    renderRoute(runtime, `/t/${tenantId}/goals`, { strict: true });
+
+    const newGoalButton = await screen.findByRole("button", {
+      name: translate(m.newGoalButton),
+    });
+    fireEvent.click(newGoalButton);
+
+    const dialog = await screen.findByRole("dialog");
+    const titleInput = dialog.querySelector('input[type="text"]')!;
+    fireEvent.change(titleInput, {
+      target: { value: "Lock Single Goal Submit" },
+    });
+
+    const submitButton = screen.getByRole("button", {
+      name: translate(m.createGoalSubmit),
+    });
+    act(() => {
+      submitButton.click();
+      submitButton.click();
+    });
+    await waitFor(() => expect(goalPostCalls).toBe(1));
+
+    // Reject first POST and verify ref lock releases so retry succeeds with 2nd POST.
+    await act(async () => {
+      resolveGoalPost(teamHubErrorResponse(500, "internal_error", "boom"));
+      await Promise.resolve();
+    });
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: translate(m.createGoalSubmit) }),
+      ).not.toBeDisabled(),
+    );
+
+    fireEvent.click(
+      screen.getByRole("button", { name: translate(m.createGoalSubmit) }),
+    );
+    await waitFor(() => expect(goalPostCalls).toBe(2));
   });
 });

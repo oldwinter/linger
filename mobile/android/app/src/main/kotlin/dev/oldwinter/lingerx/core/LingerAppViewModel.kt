@@ -14,6 +14,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.oldwinter.lingerx.BuildConfig
 import dev.oldwinter.lingerx.R
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -100,7 +101,39 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             AttachmentImageLoader.trimMemory(ComponentCallbacks2.TRIM_MEMORY_BACKGROUND)
         }
     }
-    private val drafts = ScopedDrafts.encrypted(application, viewModelScope)
+    private val draftTouchRegistry = DraftEditorTouchRegistry()
+    // A: Single serial IO dispatcher shared by BOTH ScopedDrafts writes and cold share disk reads
+    // so queued LRU eviction flushes strictly complete before any cold share read executes.
+    private val draftIoDispatcher: CoroutineDispatcher = Dispatchers.IO.limitedParallelism(1)
+    private val draftStoreReader by lazy {
+        KeystoreSecretStore(
+            context = application.applicationContext,
+            prefsFile = KeystoreSecretStore.DRAFTS_PREFS_FILE,
+            keyAlias = KeystoreSecretStore.DRAFTS_KEY_ALIAS,
+            syncCommit = false,
+        )
+    }
+    private val legacyDraftStore by lazy { KeystoreSecretStore(application.applicationContext) }
+    // P2-3 + A: Wrap ScopedDrafts persistence adapter directly in LingerAppViewModel (0 bytes diff
+    // on ScopedDrafts.kt) on draftIoDispatcher so completed disk writes/deletes retire pending entries!
+    private val drafts = ScopedDrafts(
+        scope = viewModelScope,
+        read = { key -> draftStoreReader.get(key)?.decodeToString() },
+        write = { key, text ->
+            if (text.isEmpty()) {
+                draftStoreReader.delete(key)
+            } else {
+                draftStoreReader.set(key, text.encodeToByteArray())
+            }
+            draftTouchRegistry.onPersisted(key, text)
+        },
+        io = draftIoDispatcher,
+        deletePrefix = { prefix -> draftStoreReader.deleteByPrefix(prefix) },
+        clearStorage = {
+            draftStoreReader.clearAll()
+            legacyDraftStore.deleteByPrefix("draft.")
+        },
+    )
 
     fun beginAction(action: AdvancedAction): ActionReceipt? {
         val session = modes.current ?: return null
@@ -668,8 +701,18 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             startupReconnectInFlight.set(false)
             NotificationActionBridge.actionLedger.clear()
             pendingReplyTap = null
+            stashedSystemShare = null
             _voiceCleanupForcePrivate.value = false
-            _uiState.update { it.copy(pendingDirectReplyConfirmation = null) }
+            _briefingForcePrivate.value = false
+            briefingTrackSyncCoordinator.reset()
+            _uiState.update {
+                it.copy(
+                    pendingDirectReplyConfirmation = null,
+                    pendingSystemShare = null,
+                    pendingShareOverflow = null,
+                )
+            }
+            BriefingPlaybackService.stop(getApplication())
             appShortcutsManager.clear()
             workspaceAlertTracker.reset()
             PushBridgeHost.cancelAllWorkspaceAlerts(getApplication(), clearAuth = true)
@@ -683,41 +726,77 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             val current = _uiState.value
             val unpairedActiveHost = current.core.activeHost?.id?.trim() == hostId
             pendingReplyTap = if (unpairedActiveHost) null else pendingReplyTap?.takeUnless { it.hostKey == hostId }
+            if (unpairedActiveHost) {
+                stashedSystemShare = null
+            }
             _uiState.update { st ->
                 val pending = st.pendingDirectReplyConfirmation
-                if (pending != null && (unpairedActiveHost || pending.hostId == hostId)) {
-                    st.copy(pendingDirectReplyConfirmation = null)
+                val nextReply = if (pending != null && (unpairedActiveHost || pending.hostId == hostId)) {
+                    null
+                } else {
+                    pending
+                }
+                val nextShare = if (unpairedActiveHost) null else st.pendingSystemShare
+                val nextOverflow = if (unpairedActiveHost) null else st.pendingShareOverflow
+                if (nextReply != st.pendingDirectReplyConfirmation ||
+                    nextShare != st.pendingSystemShare ||
+                    nextOverflow != st.pendingShareOverflow
+                ) {
+                    st.copy(
+                        pendingDirectReplyConfirmation = nextReply,
+                        pendingSystemShare = nextShare,
+                        pendingShareOverflow = nextOverflow,
+                    )
                 } else {
                     st
                 }
             }
             if (unpairedActiveHost) {
                 _voiceCleanupForcePrivate.value = false
+                _briefingForcePrivate.value = false
+                briefingTrackSyncCoordinator.reset()
                 _lockedVoiceContinuation.value = null
                 voiceClient.endCall()
                 VoiceCallForegroundService.stop(getApplication())
+                BriefingPlaybackService.stop(getApplication())
                 PushBridgeHost.cancelAllWorkspaceAlerts(getApplication(), clearAuth = true)
             } else {
-                // P2-4: Unpairing inactive host B clears notifications without revoking active host A,
-                // AND forces private/redacted reconciliation on any surviving active call A!
+                // P2-4 + P2-8: Unpairing inactive host B clears notifications without revoking active host A,
+                // AND forces private/redacted reconciliation on any surviving active voice call AND briefing!
                 PushBridgeHost.cancelAllForPrivacyTightening(getApplication())
+                _briefingForcePrivate.value = true
+                BriefingPlaybackBridge.refreshPrivacyNotification()
                 if (isVoiceCallActive()) {
                     _voiceCleanupForcePrivate.value = true
                     forceVoiceCallReconcile()
                 }
             }
+            draftTouchRegistry.clearPrefix(hostDraftPrefix(hostId))
             drafts.clearPrefix(hostDraftPrefix(hostId))
         },
         onBiometricLocked = {
             biometricPromptGeneration.incrementAndGet()
             pendingReplyTap = null
-            _uiState.update { it.copy(pendingDirectReplyConfirmation = null) }
+            val openShare = _uiState.value.pendingSystemShare
+            if (openShare != null) {
+                stashedSystemShare = openShare
+            }
+            _uiState.update {
+                it.copy(
+                    pendingDirectReplyConfirmation = null,
+                    pendingSystemShare = null,
+                    pendingShareOverflow = null,
+                )
+            }
+            BriefingPlaybackBridge.refreshPrivacyNotification()
             appShortcutsManager.clear()
             _lockedVoiceContinuation.value = null
             revokeHostWork()
             voiceClient.endCall()
         },
         onBiometricUnlocked = {
+            BriefingPlaybackBridge.refreshPrivacyNotification()
+            reconcilePendingSystemShare(_uiState.value)
             val cont = _lockedVoiceContinuation.value
             if (cont != null && _uiState.value.core.demoMode) {
                 val voice = voiceController.state.value
@@ -771,7 +850,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
 
     val chatActions: ChatActionsController
         get() {
-            val target = modes.current?.target
+            val target = SystemShareIntentPolicy.canonicalDraftTarget(_uiState.value.core) ?: modes.current?.target
             chatController?.takeIf { target == chatTarget }?.let { return it }
             chatScope?.cancel()
             chatTarget = target
@@ -856,6 +935,85 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         )
     }
 
+    // In-memory-only hold for external ACTION_SEND shares arriving while biometric-locked or booting.
+    @Volatile private var stashedSystemShare: PendingSystemShare? = null
+    private val shareConfirmInFlight = AtomicBoolean(false)
+    private val _briefingForcePrivate = MutableStateFlow(false)
+    private val briefingTrackSyncCoordinator = BriefingTrackSyncCoordinator()
+    private val workspaceEntrySeq = java.util.concurrent.atomic.AtomicLong(0L)
+    private var workspaceControllerKey: Pair<String, Boolean>? = null
+    private var workspaceControllerInstance: WorkspaceController? = null
+
+    private val briefingPlaybackCallbacks = object : BriefingPlaybackBridgeCallbacks {
+        override fun isBriefingSessionSignedIn(): Boolean {
+            val st = _uiState.value
+            if (st.workspaceBlocked || st.restricted || st.core.pairingEnded) return false
+            return st.core.demoMode || st.core.activeHost != null || isStartupReconnectPending(st)
+        }
+
+        override fun isBriefingLockScreenPrivate(): Boolean =
+            uxPrefs.state.value.lockScreenPrivateNotifications
+
+        override fun isBriefingBiometricLocked(): Boolean =
+            _uiState.value.core.biometricLocked
+
+        override fun isBriefingBiometricLockEnabled(): Boolean =
+            _uiState.value.core.prefs.biometricLock
+
+        override fun isBriefingForcePrivate(): Boolean = _briefingForcePrivate.value
+
+        override fun isBriefingAutoPlayRequested(): Boolean = companion.briefing.value.autoPlayRequested
+
+        override fun activeBriefingChapterIndex(): Int? =
+            companion.briefing.value.takeIf { it.manifest != null }?.chapterIndex
+
+        override fun currentBriefingPlayRequestGen(): Long = companion.currentPlayRequestGen()
+
+        override fun onBriefingExplicitPlayRequestedFromService(): Long = companion.requestExplicitPlay()
+
+        override fun onBriefingReloadCurrentChapterForPlayFromService() {
+            companion.loadBriefingChapterAudio(
+                chapterIndex = companion.briefing.value.chapterIndex,
+                autoPlay = true,
+            )
+        }
+
+        override fun onBriefingPlayingChangedFromService(playing: Boolean) {
+            companion.setBriefingPlaying(playing)
+        }
+
+        override fun onBriefingNextChapterFromService(): Boolean {
+            val cur = companion.briefing.value
+            val runtimePhase = BriefingPlaybackBridge.runtime.value.snapshot.phase
+            val shouldAutoPlay = BriefingPlaybackPolicy.shouldAutoPlayOnChapterNavigation(
+                runtimePhase = runtimePhase,
+                controllerPlaying = cur.isPlaying,
+                controllerAutoPlayRequested = cur.autoPlayRequested,
+            )
+            return companion.nextBriefingChapter(autoPlay = shouldAutoPlay)
+        }
+
+        override fun onBriefingPreviousChapterFromService(currentPositionMs: Long) {
+            val cur = companion.briefing.value
+            val runtimePhase = BriefingPlaybackBridge.runtime.value.snapshot.phase
+            val shouldAutoPlay = BriefingPlaybackPolicy.shouldAutoPlayOnChapterNavigation(
+                runtimePhase = runtimePhase,
+                controllerPlaying = cur.isPlaying,
+                controllerAutoPlayRequested = cur.autoPlayRequested,
+            )
+            companion.previousBriefingChapter(
+                currentChapterPosMs = currentPositionMs,
+                autoPlay = shouldAutoPlay,
+            )
+        }
+
+        override fun onBriefingStoppedFromService() {
+            _briefingForcePrivate.value = false
+            briefingTrackSyncCoordinator.onServiceStopped()
+            companion.stopBriefingPlayback()
+        }
+    }
+
     // P0: Placed strictly AFTER ALL class property initializers so ZERO fields are uninitialized
     // when viewModelScope.launch runs synchronously on Dispatchers.Main.immediate during cold boot!
     init {
@@ -866,9 +1024,36 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         runCatching { screenStateObserver.start() }
         runCatching { application.registerComponentCallbacks(memoryCallbacks) }
         VoiceCallControlBridge.register(voiceCallServiceCallbacks)
+        BriefingPlaybackBridge.register(briefingPlaybackCallbacks)
         NotificationActionBridge.register(notificationActionCallbacks)
         PushBridgeHost.setPrivacyEpochListener { epoch ->
             syncNotificationPrivacyEpochToNative(epoch)
+        }
+        // P1-5 + P1-6: Drive BriefingPlaybackService track transitions from ViewModel scope so
+        // off-screen chapter completion/Next/Prev advance cleanly, failed/blank chapter loads stop
+        // stale audio immediately, and one-shot play tokens are consumed strictly once.
+        viewModelScope.launch {
+            companion.briefing.collect { bState ->
+                reconcileBriefingBackgroundPlayback(bState)
+            }
+        }
+        // D3: Drive core suspension from combined (BriefingPlaybackBridge.runtime, companion.briefing)
+        // so pausing mid-load suspends immediately and background NEXT/PREV fetches never suspend prematurely.
+        viewModelScope.launch {
+            combine(
+                BriefingPlaybackBridge.runtime.map { it.snapshot.phase }.distinctUntilChanged(),
+                companion.briefing.map { it.audioLoading to it.autoPlayRequested }.distinctUntilChanged(),
+            ) { phase, (loading, autoPlay) ->
+                BriefingPlaybackPolicy.shouldKeepCoreActiveForBriefing(
+                    runtimePhase = phase,
+                    audioLoading = loading,
+                    autoPlayRequested = autoPlay,
+                )
+            }
+                .distinctUntilChanged()
+                .collect {
+                    reconcileCoreSuspension(fromLifecycleEdge = false)
+                }
         }
         // A deep link, native navigation event or lock can replace the call
         // without going through the voice screen's Back handler.
@@ -876,6 +1061,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             var lastDiscoveryEligible = false
             _uiState.collect { current ->
                 syncAuthGenerationFromState(current)
+                reconcilePendingSystemShare(current)
                 reconcileRunStopState(current)
                 reconcileWorkspaceAlerts(current)
                 val discoveryEligible = current.nativeCoreActive && current.allowsNativeAction("discovery.start")
@@ -1302,7 +1488,11 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         biometricPromptGeneration.incrementAndGet()
         NotificationActionBridge.actionLedger.clear()
         pendingReplyTap = null
+        stashedSystemShare = null
         _voiceCleanupForcePrivate.value = false
+        _briefingForcePrivate.value = false
+        briefingTrackSyncCoordinator.reset()
+        BriefingPlaybackService.stop(getApplication())
         startupHost.set(null)
         startupReconnectHost.set(null)
         startupReconnectInFlight.set(false)
@@ -1313,7 +1503,13 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         pendingShortcutAction = null
         pendingNotificationNavigation = null
         deepLinks.revoke()
-        _uiState.update { it.afterNativeDisconnect().copy(pendingDirectReplyConfirmation = null) }
+        _uiState.update {
+            it.afterNativeDisconnect().copy(
+                pendingDirectReplyConfirmation = null,
+                pendingSystemShare = null,
+                pendingShareOverflow = null,
+            )
+        }
         clearPerHostCaches()
     }
 
@@ -2130,11 +2326,13 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     fun openWorkspace(initialCwd: String? = null) {
         val current = _uiState.value.route
         val backRoute = if (current is AppRoute.Workspace) current.returnRoute else current
+        val token = workspaceEntrySeq.incrementAndGet()
         _uiState.update {
             it.copy(
                 route = AppRoute.Workspace(
                     initialCwd = initialCwd?.trim()?.takeIf { cwd -> cwd.isNotEmpty() },
                     returnRoute = backRoute,
+                    entryToken = token,
                 ),
             )
         }
@@ -2849,31 +3047,44 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    private fun draftId(roomId: String): String? {
-        val state = uiState.value
-        if (!state.nativeCoreActive || state.core.demoMode || !state.canWriteRoom(roomId) || isLocalDemoRoom(roomId)) return null
-        return modes.current?.let { draftKey(it.target, roomId, state.core.activeHost?.id.orEmpty()) }
+    private fun draftId(roomId: String, state: LingerUiState = _uiState.value): String? {
+        if (isLocalDemoRoom(roomId)) return null
+        return SystemShareIntentPolicy.canonicalDraftKey(state, roomId)
     }
 
     fun roomDraft(roomId: String) = draftId(roomId)?.let(drafts::open)
 
-    fun setDraft(roomId: String, text: String) {
-        val origin = _uiState.value
-        if (!origin.canWriteRoom(roomId)) return
-        draftId(roomId)?.let { drafts.edit(it, text) }
+    private fun updateRoomDetailDraftCopies(roomId: String, text: String) {
+        val bounded = SystemShareIntentPolicy.clampComposerDraft(text)
         roomDetailsCache[roomId]?.let { cached ->
-            roomDetailsCache[roomId] = cached.copy(draft = text)
+            roomDetailsCache[roomId] = cached.copy(draft = bounded)
         }
         _uiState.update { st ->
             val detail = st.activeRoomDetail?.takeIf { it.roomId == roomId } ?: return@update st
-            st.copy(activeRoomDetail = detail.copy(draft = text))
+            st.copy(activeRoomDetail = detail.copy(draft = bounded))
         }
+    }
+
+    fun setDraft(roomId: String, text: String) {
+        val origin = _uiState.value
+        if (!origin.canWriteRoom(roomId)) return
+        val key = draftId(roomId, origin)
+        val clamped = if (key != null) {
+            drafts.edit(key, text)
+            val editor = drafts.open(key)
+            val bounded = SystemShareIntentPolicy.clampComposerDraft(editor.value)
+            draftTouchRegistry.recordWrite(key, editor, bounded)
+            bounded
+        } else {
+            SystemShareIntentPolicy.clampComposerDraft(text)
+        }
+        updateRoomDetailDraftCopies(roomId, clamped)
         if (!_uiState.value.nativeCoreActive || isLocalDemoRoom(roomId)) {
             return
         }
         dispatchAsync("rooms.setDraft", buildJsonObject {
             put("room_id", roomId)
-            put("text", text)
+            put("text", clamped)
         }, allowed = { it.identityKey() == origin.identityKey() && it.canWriteRoom(roomId) })
     }
 
@@ -2974,8 +3185,44 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             }
             return
         }
-        val draftKeyForRoom = if (clearComposerDraft) draftId(roomId) else null
-        val onResult = draftKeyForRoom?.let(drafts::sending)
+        val draftKeyForRoom = if (clearComposerDraft) draftId(roomId, origin) else null
+        val editorAtSend = draftKeyForRoom?.let(drafts::open)
+        var sendToken: Long? = null
+        val onResult = draftKeyForRoom?.let { key ->
+            val handler = drafts.sending(key)
+            val editor = editorAtSend ?: drafts.open(key)
+            sendToken = draftTouchRegistry.beginSend(key, editor)
+            updateRoomDetailDraftCopies(roomId, "")
+            handler
+        }
+        // P1-1: Guarantee every in-flight sendToken settles EXACTLY ONCE on Main unconditionally
+        // using the raw native JNI disposition (before UI-level canAccessContent suspension filtering!)
+        // while strictly verifying runtime, owner, and canonical RoomAccess invariants.
+        val sendSettled = AtomicBoolean(false)
+        val settleSendDraft: (ActionResponseDto, Boolean) -> Unit = { result, settlementAllowed ->
+            if (sendSettled.compareAndSet(false, true)) {
+                val key = draftKeyForRoom
+                val activeToken = sendToken
+                if (key != null && activeToken != null) {
+                    settleInFlightSendDraft(
+                        draftKeyForRoom = key,
+                        roomId = roomId,
+                        sendToken = activeToken,
+                        result = result,
+                        origin = origin,
+                        current = _uiState.value,
+                        drafts = drafts,
+                        editorAtSend = editorAtSend,
+                        onResult = onResult,
+                        draftTouchRegistry = draftTouchRegistry,
+                        updateRoomDetailDraftCopies = ::updateRoomDetailDraftCopies,
+                        settlementAllowed = settlementAllowed,
+                    )
+                } else {
+                    onResult?.invoke(result)
+                }
+            }
+        }
         val cleanClientMsgId = clientMessageId?.trim()?.takeIf { it.isNotEmpty() }
         dispatchAsync("rooms.sendMessage", buildJsonObject {
             if (observe != null || observeAlways != null) put("observe_delivery", true)
@@ -2989,11 +3236,10 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         }, scopes = listOf("rooms", "room:$roomId"), allowed = {
             it.identityKey() == origin.identityKey() && it.canWriteRoom(roomId)
         }, observe = { result ->
-            onResult?.invoke(result)
             observe?.invoke(result)
         }, observeAlways = { result, dispatchedToCore ->
             observeAlways?.invoke(result, dispatchedToCore)
-        })
+        }, settleOnMain = if (draftKeyForRoom != null) settleSendDraft else null)
     }
 
     fun decideCard(roomId: String, decisionId: String, decision: String, expectedVersion: Long = 1L) {
@@ -3659,9 +3905,30 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    /** Hoists WorkspaceController per host key across foldable posture/width transitions (P1-7). */
+    fun workspaceController(hostKey: String, nativeCoreActive: Boolean): WorkspaceController {
+        val targetKey = hostKey to nativeCoreActive
+        val existing = workspaceControllerInstance
+        if (existing != null && workspaceControllerKey == targetKey) {
+            return existing
+        }
+        val created = WorkspaceController(
+            scope = workspaceJobs,
+            gateway = if (nativeCoreActive) NativeWorkspaceGateway else PreviewWorkspaceGateway,
+        )
+        workspaceControllerKey = targetKey
+        workspaceControllerInstance = created
+        return created
+    }
+
     private fun clearPerHostCaches(clearPersistedDrafts: Boolean = false) {
         sourceRequest.incrementAndGet()
         terminalsReturnTab = RootTab.LIVE
+        draftTouchRegistry.clear()
+        _briefingForcePrivate.value = false
+        briefingTrackSyncCoordinator.reset()
+        workspaceControllerKey = null
+        workspaceControllerInstance = null
         if (clearPersistedDrafts) drafts.clearAll() else drafts.clearMemory()
         toolReturn = null
         chatScope?.cancel()
@@ -3681,7 +3948,11 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     private fun resetToConnect() {
         NotificationActionBridge.actionLedger.clear()
         pendingReplyTap = null
+        stashedSystemShare = null
         _voiceCleanupForcePrivate.value = false
+        _briefingForcePrivate.value = false
+        briefingTrackSyncCoordinator.reset()
+        BriefingPlaybackService.stop(getApplication())
         startupHost.set(null)
         startupReconnectHost.set(null)
         startupReconnectInFlight.set(false)
@@ -3695,6 +3966,8 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             it.copy(
                 workspaceBlocked = false, unverifiedStore = false, conflictingHost = null, verifyingHost = null, roomAccess = null,
                 pendingDirectReplyConfirmation = null,
+                pendingSystemShare = null,
+                pendingShareOverflow = null,
                 core = it.core.copy(
                     phase = "disconnected", demoMode = false, relayPendingCode = "", activeHost = null,
                     identity = null, tenantId = null, offlineViewingCache = false,
@@ -4017,6 +4290,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         val shouldSuspend = AppSuspendPolicy.shouldSuspendCore(
             appInBackground = appInBackground,
             hasActiveVoiceCall = callActive,
+            hasActiveBriefingPlayback = isBriefingPlaybackActiveForCore(),
         )
         if (shouldSuspend != inputs.coreSuspended) {
             reconcileCoreSuspension(fromLifecycleEdge = false)
@@ -4161,6 +4435,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
 
     private fun triggerPrivacyTighteningCleanup() {
         PushBridgeHost.cancelAllForPrivacyTightening(getApplication())
+        BriefingPlaybackBridge.refreshPrivacyNotification()
         if (isVoiceCallActive()) {
             forceVoiceCallReconcile()
         }
@@ -4171,8 +4446,372 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         val app = getApplication<Application>()
         val wasPending = PushBridgeHost.isPendingCleanup(app)
         val cleaned = PushBridgeHost.retryPendingCleanupIfNeeded(app)
-        if (wasPending && cleaned && isVoiceCallActive()) {
-            forceVoiceCallReconcile()
+        if (wasPending && cleaned) {
+            BriefingPlaybackBridge.refreshPrivacyNotification()
+            if (isVoiceCallActive()) {
+                forceVoiceCallReconcile()
+            }
+        }
+    }
+
+    /**
+     * Handles an incoming external Android `ACTION_SEND` / `ACTION_SEND_MULTIPLE` share payload.
+     * Sanitizes and validates fail-closed, holds silently in memory while locked/reconnecting,
+     * rejects cleanly when signed out, and NEVER auto-sends without explicit room confirmation.
+     */
+    fun handleIncomingSystemShare(raw: RawSystemShareInput) {
+        val app = getApplication<Application>()
+        val ownAuthorities = setOf("${app.packageName}.updates")
+        when (val parsed = SystemShareIntentPolicy.parse(raw, ownPackageName = app.packageName, ownAuthorities = ownAuthorities)) {
+            is SystemShareParseResult.Rejected -> {
+                if (parsed.reason == SharePayloadRejectionReason.ALL_URIS_REJECTED) {
+                    val state = _uiState.value
+                    if (!state.core.biometricLocked && !state.restricted && !state.workspaceBlocked) {
+                        showToast(appString(R.string.share_target_all_uris_rejected_toast), isError = true)
+                    }
+                }
+            }
+
+            is SystemShareParseResult.Accepted -> {
+                val state = _uiState.value
+                val candidateHostId = if (state.core.demoMode) "demo" else (state.core.activeHost?.id ?: state.verifyingHost?.id)
+                val payload = SystemShareIntentPolicy.pinExpectedHost(parsed.payload, candidateHostId) ?: parsed.payload
+                when (evaluateSystemShareGate(state, pendingShare = payload)) {
+                    SystemShareGateDecision.HOLD_PENDING_LOCKED,
+                    SystemShareGateDecision.HOLD_PENDING_RECONNECT,
+                    -> {
+                        stashedSystemShare = payload
+                        if (state.pendingSystemShare != null || state.pendingShareOverflow != null) {
+                            _uiState.update { it.copy(pendingSystemShare = null, pendingShareOverflow = null) }
+                        }
+                    }
+
+                    SystemShareGateDecision.REJECT_SIGNED_OUT,
+                    SystemShareGateDecision.REJECT_HOST_MISMATCH,
+                    -> {
+                        stashedSystemShare = null
+                        if (state.pendingSystemShare != null || state.pendingShareOverflow != null) {
+                            _uiState.update { it.copy(pendingSystemShare = null, pendingShareOverflow = null) }
+                        }
+                        showToast(appString(R.string.share_target_sign_in_required), isError = true)
+                    }
+
+                    SystemShareGateDecision.SHOW_PICKER -> {
+                        val bound = SystemShareIntentPolicy.bindOrValidateOwner(payload, currentShareOwnerKey(state))
+                        if (bound == null) {
+                            stashedSystemShare = payload
+                            _uiState.update { it.copy(pendingSystemShare = null, pendingShareOverflow = null) }
+                        } else {
+                            stashedSystemShare = null
+                            _uiState.update { it.copy(pendingSystemShare = bound, pendingShareOverflow = null) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Explicitly confirms a pending system share into a writable [roomId]:
+     * - Strictly verifies [shareId], live `(hostId, nativeWorkspaceScope)` owner binding, and room writability (P1-2);
+     * - Restores the target room's persisted draft BEFORE merging so unsaved drafts are never overwritten (P1-1);
+     * - Checks the 32,768-char composer cap BEFORE clearing `pendingSystemShare` and surfaces explicit recovery
+     *   choices on overflow instead of silently truncating/dropping shared text (P1-1 + P2-3);
+     * - Synchronously registers pending shared attachments before opening the room so text cannot be sent
+     *   ahead of slow cloud ContentResolver copies (P2-2). NEVER auto-sends!
+     */
+    fun confirmSystemShareToRoom(
+        shareId: String,
+        roomId: String,
+        mode: SystemShareDraftMergeMode = SystemShareDraftMergeMode.APPEND,
+    ) {
+        val origin = _uiState.value
+        val pending = origin.pendingSystemShare ?: return
+        if (pending.id != shareId) return
+        val originOwnerKey = currentShareOwnerKey(origin)
+        if (origin.core.biometricLocked ||
+            origin.restricted ||
+            origin.workspaceBlocked ||
+            !origin.canWriteRoom(roomId) ||
+            SystemShareIntentPolicy.bindOrValidateOwner(pending, originOwnerKey) == null
+        ) {
+            return
+        }
+        if (!shareConfirmInFlight.compareAndSet(false, true)) return
+
+        // D1 + D2: Resolve draft key strictly from verified live core snapshot, consult
+        // authoritative in-process latest writes before IO, and recheck current live editor after IO.
+        val keyForDraft = draftId(roomId, origin)
+        val cachedFallback = roomDetailsCache[roomId]?.draft
+            ?: origin.activeRoomDetail?.takeIf { it.roomId == roomId }?.draft
+            ?: ""
+
+        viewModelScope.launch {
+            try {
+                // P1-1 + D1 + P1-2 + P1-3: Hydrate target room's persisted draft on serial draftIoDispatcher
+                // pinned by a non-evictable revision watch; never commit a known-stale read on conflict.
+                val hydration = SystemShareIntentPolicy.resolveHydratedShareDraftResult(
+                    draftKey = keyForDraft,
+                    openCurrentEditor = { keyForDraft?.let(drafts::open) },
+                    touchRegistry = draftTouchRegistry,
+                    cachedFallback = cachedFallback,
+                    readPersisted = { key ->
+                        // A: Execute cold share disk reads on the EXACT SAME serial draftIoDispatcher
+                        // as ScopedDrafts writes so queued LRU eviction flushes complete first.
+                        withContext(draftIoDispatcher) {
+                            runCatching { draftStoreReader.get(key)?.decodeToString() }.getOrNull()
+                        }
+                    },
+                )
+                val existingDraft = when (hydration) {
+                    is ShareDraftHydrationResult.Ready -> hydration.baseDraft
+                    ShareDraftHydrationResult.StaleConflict -> return@launch
+                }
+
+                // Re-verify live state, shareId, owner binding, draft key, and room writability after IO (P1-2 + D2).
+                val live = _uiState.value
+                val livePending = live.pendingSystemShare
+                val liveOwnerKey = currentShareOwnerKey(live)
+                if (livePending == null ||
+                    livePending.id != shareId ||
+                    live.core.biometricLocked ||
+                    live.restricted ||
+                    live.workspaceBlocked ||
+                    !live.canWriteRoom(roomId) ||
+                    draftId(roomId, live) != keyForDraft ||
+                    SystemShareIntentPolicy.bindOrValidateOwner(livePending, liveOwnerKey) == null
+                ) {
+                    return@launch
+                }
+
+                val sharedText = livePending.combinedComposerText
+                if (sharedText.isNotBlank()) {
+                    val eval = SystemShareIntentPolicy.evaluateDraftMerge(existingDraft, sharedText)
+                    if (eval.wouldOverflow && mode == SystemShareDraftMergeMode.APPEND) {
+                        // P1-1 + P2-3: Do NOT clear pendingSystemShare or drop shared text — prompt user!
+                        val roomLabel = live.roomsScope.rooms.firstOrNull { it.id == roomId }?.let { rm ->
+                            rm.name.ifBlank { rm.directPeer?.displayName.orEmpty().ifBlank { rm.id } }
+                        } ?: roomId
+                        _uiState.update {
+                            it.copy(
+                                pendingShareOverflow = SystemShareOverflowPrompt(
+                                    shareId = livePending.id,
+                                    roomId = roomId,
+                                    roomName = roomLabel,
+                                    existingLength = eval.existingLength,
+                                    sharedLength = eval.sharedLength,
+                                    overflowChars = eval.overflowChars,
+                                    sharedText = sharedText,
+                                ),
+                            )
+                        }
+                        return@launch
+                    }
+                    val chosenText = SystemShareIntentPolicy.resolveMergedTextForMode(eval, mode)
+                    setDraft(roomId, chosenText)
+                }
+
+                // P2-2: Synchronously register every shared attachment as UPLOADING BEFORE opening room.
+                val app = getApplication<Application>()
+                if (livePending.attachments.isNotEmpty()) {
+                    val tooLargeMsg = appString(R.string.chat_actions_upload_too_large)
+                    val readFailedMsg = appString(R.string.chat_actions_upload_read_failed)
+                    livePending.attachments.forEach { att ->
+                        chatActions.stageAndUploadUri(
+                            context = app,
+                            roomId = roomId,
+                            uri = Uri.parse(att.uriString),
+                            defaultMediaType = att.mimeType,
+                            tooLargeMessage = tooLargeMsg,
+                            readFailedMessage = readFailedMsg,
+                            onError = { err -> showToast(err, isError = true) },
+                            initialDisplayLabel = att.displayLabel,
+                        )
+                    }
+                }
+
+                stashedSystemShare = null
+                _uiState.update { it.copy(pendingSystemShare = null, pendingShareOverflow = null) }
+                openRoom(roomId)
+            } finally {
+                shareConfirmInFlight.set(false)
+            }
+        }
+    }
+
+    fun clearPendingShareOverflow() {
+        _uiState.update { it.copy(pendingShareOverflow = null) }
+    }
+
+    fun dismissPendingSystemShare() {
+        stashedSystemShare = null
+        _uiState.update { it.copy(pendingSystemShare = null, pendingShareOverflow = null) }
+    }
+
+    fun openBriefingFromNotification() {
+        val state = _uiState.value
+        if (state.core.biometricLocked || state.restricted || state.workspaceBlocked) return
+        if (!state.core.demoMode && state.core.activeHost == null) return
+        openBriefing()
+    }
+
+    private fun reconcileBriefingBackgroundPlayback(bState: BriefingUiState) {
+        val app = getApplication<Application>()
+        val runtime = BriefingPlaybackBridge.runtime.value
+        val decision = briefingTrackSyncCoordinator.plan(
+            BriefingTrackSyncInput(
+                manifestId = bState.manifest?.id,
+                chapterIndex = bState.chapterIndex,
+                audioPath = bState.audioPath,
+                audioReloadToken = bState.audioReloadToken,
+                autoPlayRequested = bState.autoPlayRequested,
+                audioLoading = bState.audioLoading,
+                audioError = bState.audioError,
+                playbackRate = bState.playbackRate,
+                bargeInSubmitting = bState.bargeInSubmitting,
+                serviceActive = runtime.isServiceActive,
+                serviceAudioPath = runtime.audioPath,
+                controllerEpoch = bState.controllerEpoch,
+            ),
+        )
+        when (decision.command) {
+            BriefingTrackSyncCommand.NO_OP -> Unit
+
+            BriefingTrackSyncCommand.START_OR_UPDATE_TRACK -> {
+                val manifest = bState.manifest ?: return
+                val path = bState.audioPath?.takeIf { it.isNotBlank() } ?: return
+                val dispatchTrackGen = BriefingPlaybackBridge.currentTrackRequestGen()
+                val started = BriefingPlaybackService.startOrUpdate(
+                    context = app,
+                    audioPath = path,
+                    briefingId = manifest.id,
+                    briefingTitle = manifest.title,
+                    chapterTitle = bState.currentChapter?.title.orEmpty(),
+                    chapterIndex = bState.chapterIndex,
+                    totalChapters = bState.chapters.size.coerceAtLeast(1),
+                    playbackRate = bState.playbackRate,
+                    autoPlay = bState.autoPlayRequested,
+                    restartIfSame = decision.restartIfSame,
+                    trackRequestGen = dispatchTrackGen,
+                )
+                if (!started) {
+                    briefingTrackSyncCoordinator.onServiceStopped()
+                    companion.stopBriefingPlayback()
+                }
+            }
+
+            BriefingTrackSyncCommand.APPLY_RATE -> {
+                BriefingPlaybackBridge.setPlaybackRate(bState.playbackRate)
+            }
+
+            BriefingTrackSyncCommand.PAUSE_FOR_BARGE_IN -> {
+                BriefingPlaybackService.sendControlAction(app, BriefingPlaybackPolicy.ACTION_PAUSE)
+                companion.setBriefingPlaying(false)
+            }
+
+            BriefingTrackSyncCommand.STOP_SERVICE -> {
+                BriefingPlaybackService.stop(app)
+                companion.stopBriefingPlayback()
+            }
+        }
+    }
+
+    private fun currentShareOwnerKey(state: LingerUiState): String? =
+        SystemShareIntentPolicy.buildShareOwnerKey(
+            demoMode = state.core.demoMode,
+            hostId = state.core.activeHost?.id,
+            nativeWorkspaceScope = state.core.workspaceScope,
+            tenantId = state.core.tenantId ?: state.core.activeHost?.tenantId,
+            accountId = state.core.identity?.account?.id ?: state.core.activeHost?.accountId,
+        )
+
+    private fun evaluateSystemShareGate(
+        state: LingerUiState,
+        pendingShare: PendingSystemShare? = null,
+    ): SystemShareGateDecision =
+        evaluateSystemShareGate(
+            state = state,
+            startupHostCandidate = startupHost.get(),
+            reconnectInFlight = startupReconnectInFlight.get(),
+            reconnectTargetHost = startupReconnectHost.get(),
+            pendingShare = pendingShare,
+        )
+
+    private fun reconcilePendingSystemShare(state: LingerUiState) {
+        val held = stashedSystemShare
+        val visible = state.pendingSystemShare
+        if (held == null && visible == null) return
+
+        // P1-2: Immediately invalidate any already-bound share on host or native workspaceScope switch!
+        val liveOwnerKey = currentShareOwnerKey(state)
+        if (held != null && SystemShareIntentPolicy.hasBoundOwnerMismatch(held, liveOwnerKey)) {
+            stashedSystemShare = null
+        }
+        if (visible != null && SystemShareIntentPolicy.hasBoundOwnerMismatch(visible, liveOwnerKey)) {
+            stashedSystemShare = null
+            _uiState.update { it.copy(pendingSystemShare = null, pendingShareOverflow = null) }
+            return
+        }
+
+        // P2-8: Pin expectedHostId as soon as active/verifying host becomes known; reject host mismatch!
+        val candidateHostId = if (state.core.demoMode) "demo" else (state.core.activeHost?.id ?: state.verifyingHost?.id)
+        val pinnedHeld = stashedSystemShare?.let { current ->
+            SystemShareIntentPolicy.pinExpectedHost(current, candidateHostId)
+        }
+        if (stashedSystemShare != null && pinnedHeld == null) {
+            stashedSystemShare = null
+            if (visible != null || state.pendingShareOverflow != null) {
+                _uiState.update { it.copy(pendingSystemShare = null, pendingShareOverflow = null) }
+            }
+            return
+        }
+        if (pinnedHeld != null && pinnedHeld != stashedSystemShare) {
+            stashedSystemShare = pinnedHeld
+        }
+
+        val activeHeld = stashedSystemShare
+        if (activeHeld == null && visible == null) return
+
+        when (evaluateSystemShareGate(state, pendingShare = visible ?: activeHeld)) {
+            SystemShareGateDecision.HOLD_PENDING_LOCKED,
+            SystemShareGateDecision.HOLD_PENDING_RECONNECT,
+            -> {
+                if (visible != null) {
+                    val pinned = SystemShareIntentPolicy.pinExpectedHost(visible, candidateHostId)
+                    stashedSystemShare = pinned
+                    _uiState.update { it.copy(pendingSystemShare = null, pendingShareOverflow = null) }
+                }
+            }
+
+            SystemShareGateDecision.REJECT_SIGNED_OUT,
+            SystemShareGateDecision.REJECT_HOST_MISMATCH,
+            -> {
+                stashedSystemShare = null
+                if (visible != null || state.pendingShareOverflow != null) {
+                    _uiState.update { it.copy(pendingSystemShare = null, pendingShareOverflow = null) }
+                }
+            }
+
+            SystemShareGateDecision.SHOW_PICKER -> {
+                if (visible != null) {
+                    val validated = SystemShareIntentPolicy.bindOrValidateOwner(visible, liveOwnerKey)
+                    if (validated == null) {
+                        stashedSystemShare = null
+                        _uiState.update { it.copy(pendingSystemShare = null, pendingShareOverflow = null) }
+                    } else if (validated != visible) {
+                        _uiState.update { it.copy(pendingSystemShare = validated) }
+                    }
+                } else if (activeHeld != null) {
+                    val bound = SystemShareIntentPolicy.bindOrValidateOwner(activeHeld, liveOwnerKey)
+                    if (bound != null) {
+                        stashedSystemShare = null
+                        _uiState.update { it.copy(pendingSystemShare = bound, pendingShareOverflow = null) }
+                    } else if (activeHeld.boundOwnerKey != null) {
+                        // Bound to a different workspace -> invalidate cleanly.
+                        stashedSystemShare = null
+                    }
+                }
+            }
         }
     }
 
@@ -4227,6 +4866,12 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             // (including ongoing progress slot 4213) atomically with dropping the outgoing
             // session & auth state so a delayed Go async Clear IPC never strands old progress cards!
             PushBridgeHost.cancelAllSensitiveNotificationsOnSessionDrop(app)
+            BriefingPlaybackBridge.syncAuthGeneration(null)
+            if (BriefingPlaybackBridge.runtime.value.isServiceActive) {
+                BriefingPlaybackService.stop(app)
+            } else {
+                BriefingPlaybackBridge.invalidateSession()
+            }
             pendingReplyTap = null
             pendingNotificationNavigation = null
             if (state.pendingDirectReplyConfirmation != null) {
@@ -4261,9 +4906,21 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             workspaceKey = workspaceKey,
             sessionProof = sessionProof,
         )
+        BriefingPlaybackBridge.syncAuthGeneration(activeGen)
         // R9 Fix #4: On native partition switch (G_A -> G_B), clean up outgoing workspace A
         // notifications immediately BEFORE publishing B (and never touch G_B posts)!
         if (previousGen.isNotBlank() && activeGen != previousGen) {
+            _briefingForcePrivate.value = false
+            briefingTrackSyncCoordinator.reset()
+            stashedSystemShare = null
+            if (state.pendingSystemShare != null || state.pendingShareOverflow != null) {
+                _uiState.update { it.copy(pendingSystemShare = null, pendingShareOverflow = null) }
+            }
+            if (BriefingPlaybackBridge.runtime.value.isServiceActive) {
+                BriefingPlaybackService.stop(app)
+            } else {
+                BriefingPlaybackBridge.invalidateSession()
+            }
             PushBridgeHost.cancelAllSlotsForAuthGeneration(app, previousGen)
             pendingReplyTap = null
             pendingNotificationNavigation = null
@@ -4856,10 +5513,26 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         )
     }
 
+    private fun isBriefingPlaybackActiveForCore(
+        state: LingerUiState = _uiState.value,
+        runtime: BriefingPlaybackRuntimeState = BriefingPlaybackBridge.runtime.value,
+        bState: BriefingUiState = companion.briefing.value,
+    ): Boolean {
+        if (state.workspaceBlocked || state.restricted || state.core.pairingEnded || state.core.biometricLocked) {
+            return false
+        }
+        return BriefingPlaybackPolicy.shouldKeepCoreActiveForBriefing(
+            runtimePhase = runtime.snapshot.phase,
+            audioLoading = bState.audioLoading,
+            autoPlayRequested = bState.autoPlayRequested,
+        )
+    }
+
     private fun reconcileCoreSuspension(fromLifecycleEdge: Boolean) {
         val state = _uiState.value
         val voiceState = voiceController.state.value
         val hasActiveVoice = isVoiceCallActive(state, voiceState)
+        val hasActiveBriefing = isBriefingPlaybackActiveForCore(state = state)
         val engageBiometricLock = AppSuspendPolicy.shouldEngageBiometricLockOnBackground(
             appInBackground = appInBackground,
             biometricLockEnabled = state.core.prefs.biometricLock,
@@ -4868,6 +5541,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         val shouldSuspend = AppSuspendPolicy.shouldSuspendCore(
             appInBackground = appInBackground,
             hasActiveVoiceCall = hasActiveVoice,
+            hasActiveBriefingPlayback = hasActiveBriefing && !engageBiometricLock,
         )
         val wasSuspended = state.core.suspended
 
@@ -5003,49 +5677,32 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         allowed: (LingerUiState) -> Boolean = { true },
         observe: ((ActionResponseDto) -> Unit)? = null,
         observeAlways: ((ActionResponseDto, Boolean) -> Unit)? = null,
+        settleOnMain: ((ActionResponseDto, Boolean) -> Unit)? = null,
     ) {
         val origin = _uiState.value
         if (!origin.nativeCoreActive) {
-            observeAlways?.invoke(ActionResponseDto(ok = false, code = "SEND_NOT_CONNECTED"), false)
+            val notConnected = ActionResponseDto(ok = false, code = "SEND_NOT_CONNECTED")
+            if (settleOnMain != null) runCatching { settleOnMain(notConnected, false) }
+            observeAlways?.invoke(notConnected, false)
             return
         }
         val content = workspaceAction(type)
         val jobs = if (content) workspaceJobs else viewModelScope
         jobs.launch(Dispatchers.IO) {
-            var settledResp: ActionResponseDto? = null
-            var dispatchedToCore = false
-            var alwaysInvoked = false
-            try {
-                val resp = if (allowed(_uiState.value)) {
-                    dispatchedToCore = true
-                    CoreBridge.dispatch(type, payload)
-                } else {
-                    ActionResponseDto(ok = false, code = "STALE_SCOPE")
-                }
-                settledResp = resp
-                if (observeAlways != null) {
-                    alwaysInvoked = true
-                    runCatching { observeAlways(resp, dispatchedToCore) }
-                }
-                fun current() = !content || _uiState.value.let {
-                    it.identityKey() == origin.identityKey() && it.canAccessContent(type)
-                }
-                if (!current()) return@launch
-                if (observe != null) withContext(Dispatchers.Main) { if (current()) observe(resp) }
-                if (!current()) return@launch
-                if (!resp.ok && !resp.message.isNullOrBlank()) {
-                    _uiState.update { it.copy(bannerError = sanitizeCoreErrorMessage(resp.message)) }
-                }
-                if (scopes.isNotEmpty()) {
-                    refreshScopes(scopes)
-                }
-            } finally {
-                // P2-I & #5: Guarantee background notification completion/ledger cleanup fires with exact
-                // pre-dispatch vs post-dispatch distinction even on cancellation/workspace change.
-                if (observeAlways != null && !alwaysInvoked) {
-                    runCatching { observeAlways(settledResp ?: ActionResponseDto(ok = false), dispatchedToCore) }
-                }
-            }
+            executeAsyncDispatch(
+                type = type,
+                payload = payload,
+                content = content,
+                scopes = scopes,
+                origin = origin,
+                currentState = { _uiState.value },
+                allowed = allowed,
+                observe = observe,
+                observeAlways = observeAlways,
+                settleOnMain = settleOnMain,
+                onBannerError = { msg -> _uiState.update { it.copy(bannerError = msg) } },
+                onRefreshScopes = { refreshScopes(it) },
+            )
         }
     }
 
@@ -5081,9 +5738,17 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         }
         runCatching { voiceSensorController.stop() }
         VoiceCallControlBridge.unregister(voiceCallServiceCallbacks)
+        BriefingPlaybackBridge.unregister(briefingPlaybackCallbacks)
         NotificationActionBridge.unregister(notificationActionCallbacks)
         PushBridgeHost.setPrivacyEpochListener(null)
         runCatching { VoiceCallForegroundService.stop(getApplication()) }
+        runCatching { BriefingPlaybackService.stop(getApplication()) }
+        _briefingForcePrivate.value = false
+        briefingTrackSyncCoordinator.reset()
+        workspaceControllerKey = null
+        workspaceControllerInstance = null
+        draftTouchRegistry.clear()
+        stashedSystemShare = null
         runCatching { screenStateObserver.stop() }
         runCatching { powerObserver.stop() }
         runCatching { networkObserver.stop() }
@@ -5109,6 +5774,168 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         private var pendingStop: Job? = null
 
         /**
+         * Compiled async dispatch pipeline shared by [dispatchAsync] and deterministic JVM tests (P1-1):
+         * preserves the raw native JNI disposition on [settleOnMain] before UI-level `canAccessContent`
+         * filtering maps plain background suspension to `STALE_SCOPE`, while keeping ordinary UI
+         * callbacks (`observe`, banners, `refreshScopes`) strictly gated by `canAccessContent`.
+         */
+        internal suspend fun executeAsyncDispatch(
+            type: String,
+            payload: JsonObject? = null,
+            content: Boolean = workspaceAction(type),
+            scopes: List<String> = emptyList(),
+            origin: LingerUiState,
+            currentState: () -> LingerUiState,
+            allowed: (LingerUiState) -> Boolean = { true },
+            dispatchUiOnly: (String, JsonObject?) -> ActionResponseDto = { t, p -> CoreBridge.dispatch(t, p) },
+            dispatchWithRaw: (String, JsonObject?) -> ContentDispatchOutcome = { t, p ->
+                CoreBridge.dispatchWithRawSettlement(t, p)
+            },
+            canSettleVisit: (WorkspaceVisit) -> Boolean = CoreBridge::canSettleVisit,
+            mainDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
+            observe: ((ActionResponseDto) -> Unit)? = null,
+            observeAlways: ((ActionResponseDto, Boolean) -> Unit)? = null,
+            settleOnMain: ((ActionResponseDto, Boolean) -> Unit)? = null,
+            onBannerError: (String?) -> Unit = {},
+            onRefreshScopes: (List<String>) -> Unit = {},
+        ) {
+            val visitAtDispatch = queuedVisit.get() ?: CoreBridge.visit()
+            var settledResp: ActionResponseDto? = null
+            var settlementAllowed = false
+            var dispatchedToCore = false
+            var alwaysInvoked = false
+            var mainSettled = false
+            try {
+                val resp: ActionResponseDto
+                if (allowed(currentState())) {
+                    if (content && settleOnMain != null) {
+                        val outcome = dispatchWithRaw(type, payload)
+                        dispatchedToCore = outcome.dispatchedToNative
+                        resp = outcome.uiResponse
+                        settledResp = outcome.settlementResponse
+                        settlementAllowed = outcome.settlementAllowed
+                    } else {
+                        dispatchedToCore = true
+                        resp = dispatchUiOnly(type, payload)
+                        settledResp = resp
+                        settlementAllowed = false
+                    }
+                } else {
+                    resp = ActionResponseDto(ok = false, code = "STALE_SCOPE")
+                    settledResp = resp
+                    settlementAllowed = false
+                }
+                if (settleOnMain != null) {
+                    mainSettled = true
+                    val rawForSettlement = settledResp
+                    val allowAfterIo = settlementAllowed
+                    withContext(mainDispatcher + NonCancellable) {
+                        val runtimeStillValid = allowAfterIo && (visitAtDispatch == null || canSettleVisit(visitAtDispatch))
+                        runCatching { settleOnMain(rawForSettlement, runtimeStillValid) }
+                    }
+                }
+                if (observeAlways != null) {
+                    alwaysInvoked = true
+                    runCatching { observeAlways(resp, dispatchedToCore) }
+                }
+                fun current() = !content || currentState().let {
+                    it.identityKey() == origin.identityKey() && it.canAccessContent(type)
+                }
+                if (!current()) return
+                if (observe != null) withContext(mainDispatcher) { if (current()) observe(resp) }
+                if (!current()) return
+                if (!resp.ok && !resp.message.isNullOrBlank()) {
+                    onBannerError(sanitizeCoreErrorMessage(resp.message))
+                }
+                if (scopes.isNotEmpty()) {
+                    onRefreshScopes(scopes)
+                }
+            } finally {
+                // P1-1: Unconditionally settle non-UI draft state/guards on Main even on cancellation
+                // or plain background suspension where canAccessContent(type) returns false.
+                if (settleOnMain != null && !mainSettled) {
+                    withContext(mainDispatcher + NonCancellable) {
+                        runCatching { settleOnMain(settledResp ?: ActionResponseDto(ok = false), false) }
+                    }
+                }
+                // P2-I & #5: Guarantee background notification completion/ledger cleanup fires with exact
+                // pre-dispatch vs post-dispatch distinction even on cancellation/workspace change.
+                if (observeAlways != null && !alwaysInvoked) {
+                    runCatching { observeAlways(settledResp ?: ActionResponseDto(ok = false), dispatchedToCore) }
+                }
+            }
+        }
+
+        /**
+         * Returns `true` iff [current] STILL owns the exact same live workspace as [origin] AND
+         * retains canonical write permission (`canWriteRoom` -> `roomForAccess` / `RoomAccess` /
+         * thread-parent / tenant / non-left / non-archived, P1-2) for non-UI draft persistence
+         * settlement — intentionally permitting plain background suspension (`core.suspended == true`
+         * with biometric lock OFF) regardless of whether [roomId] is listed or unlisted (P1-1 + P1-2).
+         */
+        internal fun isSameOwnerForDraftSettlement(
+            origin: LingerUiState,
+            current: LingerUiState,
+            roomId: String,
+        ): Boolean {
+            if (!origin.nativeCoreActive || !current.nativeCoreActive) return false
+            if (!current.canSettleContentVisit(origin.identityKey())) return false
+            return current.canWriteRoom(roomId)
+        }
+
+        /**
+         * Unconditional one-shot draft settlement executed on Main for every `sendMessage` outcome (P1-1 + P1-2):
+         * - Retires [sendToken] without touching drafts when [settlementAllowed] is `false` or the
+         *   workspace owner/room access was revoked/changed;
+         * - Settles disk, live/reopened editor, registry, and both room-detail caches cleanly using
+         *   the raw native JNI disposition even while [current] is plainly background-suspended.
+         */
+        internal fun settleInFlightSendDraft(
+            draftKeyForRoom: String,
+            roomId: String,
+            sendToken: Long,
+            result: ActionResponseDto,
+            origin: LingerUiState,
+            current: LingerUiState,
+            drafts: ScopedDrafts,
+            editorAtSend: androidx.compose.runtime.MutableState<String>?,
+            onResult: ((ActionResponseDto) -> Unit)?,
+            draftTouchRegistry: DraftEditorTouchRegistry,
+            updateRoomDetailDraftCopies: (roomId: String, text: String) -> Unit,
+            settlementAllowed: Boolean = true,
+        ): Boolean {
+            if (!settlementAllowed || !isSameOwnerForDraftSettlement(origin, current, roomId)) {
+                draftTouchRegistry.cancelSend(sendToken)
+                return false
+            }
+            val stillUnmodified = draftTouchRegistry.completeSend(
+                sendToken = sendToken,
+                succeeded = result.ok,
+            )
+            if (!stillUnmodified) return false
+            if (result.ok) {
+                onResult?.invoke(result)
+                updateRoomDetailDraftCopies(roomId, "")
+                val liveEditor = drafts.open(draftKeyForRoom)
+                if (liveEditor !== editorAtSend) {
+                    drafts.edit(draftKeyForRoom, "")
+                    draftTouchRegistry.markTouched(draftKeyForRoom, drafts.open(draftKeyForRoom))
+                }
+            } else {
+                onResult?.invoke(result)
+                val liveEditor = drafts.open(draftKeyForRoom)
+                if (liveEditor !== editorAtSend && editorAtSend != null) {
+                    drafts.edit(draftKeyForRoom, editorAtSend.value)
+                }
+                val restoredEditor = drafts.open(draftKeyForRoom)
+                val restoredBounded = SystemShareIntentPolicy.clampComposerDraft(restoredEditor.value)
+                draftTouchRegistry.recordWrite(draftKeyForRoom, restoredEditor, restoredBounded)
+                updateRoomDetailDraftCopies(roomId, restoredBounded)
+            }
+            return true
+        }
+
+        /**
          * Pure helper identifying the transient cold-start / saved-host async reconnect window
          * (`disconnected` with `canStartHost == true`, locked cold start with saved/verifying host,
          * OR `connecting`/`reconnecting`/`verifyingHost` with `reconnectInFlight == true` for the
@@ -5120,6 +5947,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             startupHostCandidate: HostProfileDto?,
             reconnectInFlight: Boolean,
             reconnectTargetHost: HostProfileDto? = startupHostCandidate,
+            allowWhileBiometricLocked: Boolean = false,
         ): Boolean {
             if (state.core.demoMode || state.workspaceBlocked ||
                 state.awaitingRelayApproval ||
@@ -5127,34 +5955,71 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             ) {
                 return false
             }
-            if (!state.nativeCoreActive) return true
             if (state.core.phase == "expired") return false
+            if (!state.nativeCoreActive) {
+                // P2-7: Reject known locked/hydrated unpaired disconnected snapshots immediately even
+                // before nativeCoreActive flips true, while still holding pre-snapshot boot placeholders.
+                val hasSavedReconnect = state.verifyingHost != null ||
+                    state.core.activeHost != null ||
+                    reconnectInFlight ||
+                    startupHostCandidate != null ||
+                    reconnectTargetHost != null ||
+                    state.settingsScope.hosts.isNotEmpty()
+                val knownDisconnectedNoHost = state.core.phase == "disconnected" &&
+                    !hasSavedReconnect &&
+                    (state.lastRev > 0L || state.core.biometricLocked)
+                return !knownDisconnectedNoHost
+            }
             if (state.core.activeHost != null && state.core.hasWorkspaceOwner()) return false
             val targetHost = reconnectTargetHost ?: startupHostCandidate
             if (state.core.biometricLocked) {
-                // R12 Fix #2: Go store.go:402-405 cold-starts into `disconnected + biometricLocked=true`
-                // when biometric lock is enabled with a saved host. Preserve G1 auth generation & queued
-                // taps until biometric unlock whenever a valid non-expired saved/verifying host exists,
-                // while still failing closed on real `expired` or `disconnected` with NO saved host!
+                // R12 Fix #2 + D8: Go store.go:402-405 cold-starts into `disconnected + biometricLocked=true`
+                // when biometric lock is enabled with a saved host. Preserve G1 auth generation, queued
+                // taps, and same-host cold-start shares until biometric unlock whenever a valid non-expired
+                // saved/verifying host matches targetHost, while still failing closed on foreign
+                // verifyingHost, real `expired`, or `disconnected` with NO saved host!
+                val activeSame = state.core.activeHost == null ||
+                    targetHost == null ||
+                    state.core.activeHost.hydratesTo(targetHost)
+                if (!activeSame) return false
+                val verifyingHost = state.verifyingHost
+                if (verifyingHost != null) {
+                    if (targetHost != null && !verifyingHost.hydratesTo(targetHost)) return false
+                    if (state.core.activeHost != null && !verifyingHost.hydratesTo(state.core.activeHost)) return false
+                    val hosts = state.settingsScope.hosts
+                    val hasExplicitSavedHost = if (targetHost != null) {
+                        hosts.singleOrNull { it.id == targetHost.id }?.hydratesTo(targetHost) == true
+                    } else {
+                        hosts.any { verifyingHost.hydratesTo(it) }
+                    }
+                    if (hosts.isNotEmpty() && !hasExplicitSavedHost) return false
+                    return when (state.core.phase) {
+                        "connecting", "reconnecting", "connected" -> true
+                        "disconnected" -> hasExplicitSavedHost
+                        else -> false
+                    }
+                }
                 val phaseAllowed = state.core.phase in setOf("disconnected", "connecting", "reconnecting", "connected")
                 if (!phaseAllowed) return false
-                val hasSavedHost = if (targetHost != null) {
-                    (state.verifyingHost != null && state.settingsScope.hosts.isEmpty()) ||
-                        state.settingsScope.hosts.singleOrNull { it.id == targetHost.id }
-                            ?.hydratesTo(targetHost) == true
+                return if (targetHost != null) {
+                    state.settingsScope.hosts.singleOrNull { it.id == targetHost.id }
+                        ?.hydratesTo(targetHost) == true
                 } else {
                     state.settingsScope.hosts.any { it.id.isNotBlank() }
                 }
-                val hasVerifyingHost = state.verifyingHost != null &&
-                    (targetHost == null || state.verifyingHost.hydratesTo(targetHost))
-                return hasSavedHost || hasVerifyingHost
             }
             if (state.core.activeHost == null && state.core.phase == "disconnected" && state.verifyingHost == null) {
                 if (reconnectInFlight) {
                     return targetHost == null || state.settingsScope.hosts.singleOrNull { it.id == targetHost.id }
                         ?.hydratesTo(targetHost) == true
                 }
-                return startupHostCandidate != null && state.canStartHost(startupHostCandidate)
+                return startupHostCandidate != null && (
+                    state.canStartHost(startupHostCandidate) ||
+                        (allowWhileBiometricLocked && state.core.biometricLocked &&
+                            !state.restricted && !state.busy &&
+                            state.settingsScope.hosts.singleOrNull { it.id == startupHostCandidate.id }
+                                ?.hydratesTo(startupHostCandidate) == true)
+                    )
             }
             if (reconnectInFlight && targetHost != null) {
                 // WorkspaceSnapshot strips settingsScope.hosts while restricted (verifyingHost != null)
@@ -5170,6 +6035,27 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 val activeSame = state.core.activeHost == null || state.core.activeHost.hydratesTo(targetHost)
                 val phaseAllowed = state.core.phase in setOf("connecting", "reconnecting", "connected")
                 return hostStillValid && verifyingSame && activeSame && phaseAllowed
+            }
+            // D8: Preserve a valid non-expired same-host verifyingHost across BOTH biometric-locked
+            // cold start AND the immediate post-unlock window before workspace hydration settles.
+            if (allowWhileBiometricLocked && state.verifyingHost != null) {
+                val phaseAllowed = state.core.phase in setOf("connecting", "reconnecting", "connected")
+                if (!phaseAllowed) return false
+                if (targetHost != null) {
+                    val matchingSavedHost = state.settingsScope.hosts.singleOrNull { it.id == targetHost.id }
+                    val hostStillValid = if (state.settingsScope.hosts.isEmpty()) {
+                        true
+                    } else {
+                        matchingSavedHost?.hydratesTo(targetHost) == true
+                    }
+                    val verifyingSame = state.verifyingHost.hydratesTo(targetHost)
+                    val activeSame = state.core.activeHost == null || state.core.activeHost.hydratesTo(targetHost)
+                    return hostStillValid && verifyingSame && activeSame
+                }
+                val hosts = state.settingsScope.hosts
+                val hostStillValid = hosts.isEmpty() || hosts.any { state.verifyingHost.hydratesTo(it) }
+                val activeSame = state.core.activeHost == null || state.verifyingHost.hydratesTo(state.core.activeHost)
+                return hostStillValid && activeSame
             }
             return false
         }
@@ -5202,6 +6088,76 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 state.verifyingHost == null &&
                 !state.core.biometricLocked &&
                 !state.busy
+        }
+
+        /**
+         * Pure share-gate evaluator (D8 + P2-7 + P2-8):
+         * - Preserves a valid same-host cold-start `verifyingHost` across lock (`HOLD_PENDING_LOCKED`)
+         *   AND immediately upon biometric unlock (`HOLD_PENDING_RECONNECT`) until hydration settles.
+         * - Immediately rejects known terminal `expired` or `unpaired` snapshots even when
+         *   `nativeCoreActive == false` or `biometricLocked == true` (`REJECT_SIGNED_OUT`).
+         * - Rejects fail-closed (`REJECT_HOST_MISMATCH`) if a share pinned to `expectedHostId` A
+         *   reconciles against a different ready/verifying host B!
+         */
+        internal fun evaluateSystemShareGate(
+            state: LingerUiState,
+            startupHostCandidate: HostProfileDto?,
+            reconnectInFlight: Boolean,
+            reconnectTargetHost: HostProfileDto? = startupHostCandidate,
+            pendingShare: PendingSystemShare? = null,
+        ): SystemShareGateDecision {
+            val activeNonExpiredHost = state.core.activeHost != null &&
+                !state.core.pairingEnded &&
+                state.core.phase != "expired"
+            val hasSavedReconnect = state.verifyingHost != null ||
+                activeNonExpiredHost ||
+                (reconnectInFlight && (reconnectTargetHost != null || startupHostCandidate != null)) ||
+                (startupHostCandidate != null && state.settingsScope.hosts.any {
+                    it.id == startupHostCandidate.id && it.hydratesTo(startupHostCandidate)
+                }) ||
+                (!state.nativeCoreActive && state.settingsScope.hosts.isNotEmpty())
+            val isKnownTerminalSignedOut = !state.core.demoMode && (
+                state.core.phase == "expired" ||
+                    (state.core.phase == "disconnected" &&
+                        !hasSavedReconnect &&
+                        (state.nativeCoreActive || state.lastRev > 0L || state.core.biometricLocked))
+                )
+            val reconnectPending = !state.core.demoMode && !isKnownTerminalSignedOut && isStartupReconnectPending(
+                state = state,
+                startupHostCandidate = startupHostCandidate,
+                reconnectInFlight = reconnectInFlight,
+                reconnectTargetHost = reconnectTargetHost,
+                allowWhileBiometricLocked = true,
+            )
+            val startupPending = !state.core.demoMode && !isKnownTerminalSignedOut && (
+                reconnectPending || (
+                    state.nativeCoreActive &&
+                        activeNonExpiredHost &&
+                        !state.roomsHydratedForAlerts
+                    )
+                )
+            val signedIn = state.core.demoMode || (
+                activeNonExpiredHost && (
+                    state.core.hasWorkspaceOwner() ||
+                        state.core.biometricLocked
+                    )
+                )
+            val readyHostId = if (state.core.demoMode) {
+                "demo"
+            } else {
+                (state.core.activeHost?.id ?: state.verifyingHost?.id)?.trim()?.takeIf { it.isNotEmpty() }
+            }
+            return SystemShareIntentPolicy.resolveGateDecision(
+                biometricLocked = state.core.biometricLocked,
+                restricted = state.restricted,
+                workspaceBlocked = state.workspaceBlocked,
+                isSignedIn = signedIn,
+                isStartupPending = startupPending,
+                isStartupReconnectPending = reconnectPending,
+                isKnownTerminalSignedOut = isKnownTerminalSignedOut,
+                expectedHostId = pendingShare?.expectedHostId,
+                readyHostId = readyHostId,
+            )
         }
 
         /**

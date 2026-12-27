@@ -10,6 +10,64 @@ import {
 
 const ISTANBUL = "\u0130stanbul";
 
+const BASELINE_PATHOLOGICAL_SCALE = 1;
+const FULL_PATHOLOGICAL_SCALE = 5;
+const LINEAR_TIMING_ITERATIONS = 5;
+const MAX_LINEAR_SCALING_RATIO = 12;
+const LINEAR_SCALING_NOISE_FLOOR_MS = 100;
+const MAX_CATASTROPHIC_BEST_MS = 1_500;
+
+interface PathologicalDiagnosticCorpus {
+  readonly unknownInputs: readonly string[];
+  readonly authInput: string;
+}
+
+function buildPathologicalDiagnosticCorpus(
+  scale: number,
+): PathologicalDiagnosticCorpus {
+  return {
+    unknownInputs: [
+      `source "GitHub" failed: ${"a b ".repeat(1_000 * scale)}`,
+      `/Users/${"segment ".repeat(500 * scale)}`,
+      `https://${"a:b".repeat(1_400 * scale)}`,
+      `-----BEGIN ${"A".repeat(4_000 * scale)}`,
+      "-----BEGIN ".repeat(400 * scale),
+      `${"A".repeat(64)}\n`.repeat(64 * scale),
+      `source "${"x".repeat(4_000 * scale)}`,
+      `no ${"word ".repeat(800 * scale)}`,
+      `no (HTTP 500, HTTP 401) ${"word ".repeat(800 * scale)}`,
+      `{"token":"${"a".repeat(4_000 * scale)}`,
+      `{"token":"${'\\"'.repeat(2_000 * scale)}`,
+      `${'{"token":"'.repeat(400 * scale)}`,
+      `token: ${"a".repeat(4_000 * scale)}`,
+      `https://example.invalid/feed?token=${"a".repeat(4_000 * scale)}`,
+    ],
+    authInput: "no valid token; ".repeat(250 * scale),
+  };
+}
+
+function runPathologicalDiagnosticCorpus(
+  corpus: PathologicalDiagnosticCorpus,
+): number {
+  let checksum = 0;
+  for (const sample of corpus.unknownInputs) {
+    checksum += sanitizeSourceDiagnosticDetail(sample).length;
+    checksum += parseAutomationSourceDiagnostic(sample).kind.length;
+  }
+  checksum += parseAutomationSourceDiagnostic(corpus.authInput).kind.length;
+  return checksum;
+}
+
+function measurePathologicalCorpusMs(
+  corpus: PathologicalDiagnosticCorpus,
+): number {
+  const startMs = performance.now();
+  const checksum = runPathologicalDiagnosticCorpus(corpus);
+  const elapsedMs = performance.now() - startMs;
+  expect(checksum).toBeGreaterThan(0);
+  return elapsedMs;
+}
+
 describe("source-diagnostic-model", () => {
   describe("classifySourceDiagnosticReason", () => {
     it.each([
@@ -405,35 +463,63 @@ describe("source-diagnostic-model", () => {
     });
 
     it("sanitizes and parses 20 KB pathological single-line and multi-line inputs in linear time", () => {
-      const pathologicalInputs = [
-        `source "GitHub" failed: ${"a b ".repeat(5_000)}`,
-        `/Users/${"segment ".repeat(2_500)}`,
-        `https://${"a:b".repeat(7_000)}`,
-        `-----BEGIN ${"A".repeat(20_000)}`,
-        "-----BEGIN ".repeat(2_000),
-        `${"A".repeat(64)}\n`.repeat(320),
-        `source "${"x".repeat(20_000)}`,
-        `no ${"word ".repeat(4_000)}`,
-        `no (HTTP 500, HTTP 401) ${"word ".repeat(4_000)}`,
-        `{"token":"${"a".repeat(20_000)}`,
-        `{"token":"${'\\"'.repeat(10_000)}`,
-        `${'{"token":"'.repeat(2_000)}`,
-        `token: ${"a".repeat(20_000)}`,
-        `https://example.invalid/feed?token=${"a".repeat(20_000)}`,
-      ];
+      const smallCorpus = buildPathologicalDiagnosticCorpus(
+        BASELINE_PATHOLOGICAL_SCALE,
+      );
+      const largeCorpus = buildPathologicalDiagnosticCorpus(
+        FULL_PATHOLOGICAL_SCALE,
+      );
 
-      const startMs = performance.now();
-      for (const sample of pathologicalInputs) {
+      for (const sample of largeCorpus.unknownInputs) {
         const sanitized = sanitizeSourceDiagnosticDetail(sample);
         expect(sanitized.length).toBeGreaterThan(0);
         const parsed = parseAutomationSourceDiagnostic(sample);
         expect(parsed.kind).toBe("unknown");
       }
-      expect(
-        parseAutomationSourceDiagnostic("no valid token; ".repeat(1_250)).kind,
-      ).toBe("auth_credential");
-      const elapsedMs = performance.now() - startMs;
-      expect(elapsedMs).toBeLessThan(250);
+      expect(parseAutomationSourceDiagnostic(largeCorpus.authInput).kind).toBe(
+        "auth_credential",
+      );
+
+      // Warm up V8 JIT on the baseline size after the 20 KB correctness pass.
+      expect(runPathologicalDiagnosticCorpus(smallCorpus)).toBeGreaterThan(0);
+
+      // Interleave 4 KB vs 20 KB (5x size) runs and take best-of-5 minimums so
+      // transient 4-vCPU scheduler preemptions and GC pauses are filtered out
+      // while genuine super-linear/ReDoS regressions still fail every sample.
+      let smallBestMs = Number.POSITIVE_INFINITY;
+      let largeBestMs = Number.POSITIVE_INFINITY;
+      for (let i = 0; i < LINEAR_TIMING_ITERATIONS; i += 1) {
+        if (i % 2 === 0) {
+          smallBestMs = Math.min(
+            smallBestMs,
+            measurePathologicalCorpusMs(smallCorpus),
+          );
+          largeBestMs = Math.min(
+            largeBestMs,
+            measurePathologicalCorpusMs(largeCorpus),
+          );
+        } else {
+          largeBestMs = Math.min(
+            largeBestMs,
+            measurePathologicalCorpusMs(largeCorpus),
+          );
+          smallBestMs = Math.min(
+            smallBestMs,
+            measurePathologicalCorpusMs(smallCorpus),
+          );
+        }
+      }
+
+      // Linear O(n) scaling across a 5x size increase stays near ~5x, whereas
+      // quadratic/exponential backtracking jumps >=25x; the 100 ms noise floor
+      // prevents sub-millisecond baseline jitter from tripping the ratio guard.
+      expect(largeBestMs).toBeLessThanOrEqual(
+        Math.max(
+          smallBestMs * MAX_LINEAR_SCALING_RATIO,
+          LINEAR_SCALING_NOISE_FLOOR_MS,
+        ),
+      );
+      expect(largeBestMs).toBeLessThan(MAX_CATASTROPHIC_BEST_MS);
     });
   });
 

@@ -212,7 +212,7 @@ func parseGitHubWebhook(endpoint Endpoint, headers http.Header, rawBody []byte, 
 	if rawBodyText != "" {
 		untrustedLines = append(untrustedLines, "Excerpt: "+sanitizeUntrusted(rawBodyText, maxExcerptRunes))
 	}
-	effectiveSummaryMap := RedactSensitiveTokenInMap(RedactPreviewMap(summaryMap), endpoint.ID)
+	effectiveSummaryMap := redactPreviewMapWithToken(summaryMap, endpoint.ID)
 	if isWorkflowRun {
 		effectiveSummaryMap = escapeBracketTokensInMap(effectiveSummaryMap)
 	}
@@ -385,7 +385,7 @@ func parseLinearWebhook(endpoint Endpoint, headers http.Header, rawBody []byte, 
 		untrustedLines = append(untrustedLines, "Excerpt: "+sanitizeLine(body, maxExcerptRunes))
 	}
 	hasMention := detectLinearMention(linearType, action, doc, body)
-	fenced := formatFencedWebhookSummary(headerLines, redactUntrustedLines(untrustedLines, endpoint.ID), RedactSensitiveTokenInMap(RedactPreviewMap(summaryMap), endpoint.ID))
+	fenced := formatFencedWebhookSummary(headerLines, redactUntrustedLines(untrustedLines, endpoint.ID), redactPreviewMapWithToken(summaryMap, endpoint.ID))
 
 	if teamKey != "" && number > 0 {
 		event, err := proactive.LinearEvent(proactive.LinearEventInput{
@@ -488,7 +488,7 @@ func parseGenericWebhook(endpoint Endpoint, headers http.Header, rawBody []byte,
 			untrustedLines = append(untrustedLines, "Subject: "+safeSubject)
 		}
 	}
-	fenced := formatFencedWebhookSummary(headerLines, redactUntrustedLines(untrustedLines, endpoint.ID), RedactSensitiveTokenInMap(RedactPreviewMap(summaryMap), endpoint.ID))
+	fenced := formatFencedWebhookSummary(headerLines, redactUntrustedLines(untrustedLines, endpoint.ID), redactPreviewMapWithToken(summaryMap, endpoint.ID))
 	actor := &proactive.EventActor{
 		Kind:        proactive.EventActorAutomated,
 		DisplayName: string(endpoint.Adapter) + " webhook",
@@ -589,12 +589,12 @@ func redactUntrustedLine(line, realHookID string) string {
 		if RedactAgentText(value, realHookID) == RedactedPreviewValue {
 			return label + ": " + RedactedPreviewValue
 		}
-		return label + ": " + RedactSensitiveToken(value, realHookID)
+		return label + ": " + value
 	}
 	if RedactAgentText(line, realHookID) == RedactedPreviewValue {
 		return RedactedPreviewValue
 	}
-	return RedactSensitiveToken(line, realHookID)
+	return line
 }
 
 func extractGitHubRepo(doc map[string]any) (string, string) {

@@ -80,10 +80,30 @@ internal val LocalExperimentalFeatures = compositionLocalOf<ExperimentalFeatures
 @Composable
 internal fun ModeHost(state: LingerUiState, viewModel: LingerAppViewModel, content: @Composable () -> Unit) {
     val core = state.core
-    val session = remember(core.identity, core.activeHost?.id, core.activeHost?.accountId, core.activeHost?.tenantId, core.tenantId, core.demoMode) {
+    val session = remember(
+        core.identity,
+        core.activeHost?.id,
+        core.activeHost?.accountId,
+        core.activeHost?.tenantId,
+        core.tenantId,
+        core.demoMode,
+        core.workspaceScope,
+        core.workspaceGeneration,
+        core.workspaceVerified,
+    ) {
         viewModel.modes.bind(core)
     }
-    val labsSession = remember(core.identity, core.activeHost?.id, core.activeHost?.accountId, core.activeHost?.tenantId, core.tenantId, core.demoMode) {
+    val labsSession = remember(
+        core.identity,
+        core.activeHost?.id,
+        core.activeHost?.accountId,
+        core.activeHost?.tenantId,
+        core.tenantId,
+        core.demoMode,
+        core.workspaceScope,
+        core.workspaceGeneration,
+        core.workspaceVerified,
+    ) {
         viewModel.experimentalFeatures.bind(core)
     }
     key(session.target) {

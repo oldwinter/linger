@@ -10,27 +10,35 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcredential"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/personalpulse"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
+	teamhubagentapi "github.com/simplexai-labs/linger/contracts-go/teamhubagentapi"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
 
 type stubPersonalPulseService struct {
-	getMomentsFn        func(ctx context.Context, tenantID, ownerActorID string, input personalpulse.MomentsEditionInput) (personalpulse.MomentsEditionResult, error)
-	markMomentsSeenFn   func(ctx context.Context, tenantID, ownerActorID string) (time.Time, error)
-	recordFeedbackFn    func(ctx context.Context, tenantID, ownerActorID string, input personalpulse.RecordMomentFeedbackInput) (personalpulse.RecordMomentFeedbackResult, error)
-	listIdeasFn         func(ctx context.Context, tenantID, ownerActorID, statusFilter string) (personalpulse.IdeaListResult, error)
-	createIdeaFn        func(ctx context.Context, tenantID, ownerActorID string, input personalpulse.CreateIdeaInput) (personalpulse.Idea, error)
-	distillIdeasFn      func(ctx context.Context, tenantID, ownerActorID string, input personalpulse.DistillIdeasInput) (personalpulse.DistillIdeasResult, error)
-	updateIdeaFn        func(ctx context.Context, tenantID, ownerActorID, ideaID string, input personalpulse.UpdateIdeaInput) (personalpulse.Idea, error)
-	deleteIdeaFn        func(ctx context.Context, tenantID, ownerActorID, ideaID string) error
-	promoteIdeaFn       func(ctx context.Context, tenantID, ownerActorID, ideaID string, input personalpulse.PromoteIdeaInput) (personalpulse.PromoteIdeaResult, error)
-	listGoalsFn         func(ctx context.Context, tenantID, ownerActorID string, input personalpulse.ListGoalsInput) (personalpulse.GoalListResult, error)
-	createGoalFn        func(ctx context.Context, tenantID, ownerActorID string, input personalpulse.CreateGoalInput) (personalpulse.Goal, error)
-	updateGoalFn        func(ctx context.Context, tenantID, ownerActorID, goalID string, input personalpulse.UpdateGoalInput) (personalpulse.Goal, error)
-	deleteGoalFn        func(ctx context.Context, tenantID, ownerActorID, goalID string) error
-	spawnGoalWorkItemFn func(ctx context.Context, accountID, tenantID, ownerActorID, goalID string, input personalpulse.SpawnGoalWorkItemInput) (personalpulse.SpawnGoalWorkItemResult, error)
-	reconcileHealthsFn  func(ctx context.Context) (int, error)
+	getMomentsFn          func(ctx context.Context, tenantID, ownerActorID string, input personalpulse.MomentsEditionInput) (personalpulse.MomentsEditionResult, error)
+	markMomentsSeenFn     func(ctx context.Context, tenantID, ownerActorID string) (time.Time, error)
+	recordFeedbackFn      func(ctx context.Context, tenantID, ownerActorID string, input personalpulse.RecordMomentFeedbackInput) (personalpulse.RecordMomentFeedbackResult, error)
+	listIdeasFn           func(ctx context.Context, tenantID, ownerActorID, statusFilter string) (personalpulse.IdeaListResult, error)
+	createIdeaFn          func(ctx context.Context, tenantID, ownerActorID string, input personalpulse.CreateIdeaInput) (personalpulse.Idea, error)
+	distillIdeasFn        func(ctx context.Context, tenantID, ownerActorID string, input personalpulse.DistillIdeasInput) (personalpulse.DistillIdeasResult, error)
+	updateIdeaFn          func(ctx context.Context, tenantID, ownerActorID, ideaID string, input personalpulse.UpdateIdeaInput) (personalpulse.Idea, error)
+	deleteIdeaFn          func(ctx context.Context, tenantID, ownerActorID, ideaID string) error
+	promoteIdeaFn         func(ctx context.Context, tenantID, ownerActorID, ideaID string, input personalpulse.PromoteIdeaInput) (personalpulse.PromoteIdeaResult, error)
+	listGoalsFn           func(ctx context.Context, tenantID, ownerActorID string, input personalpulse.ListGoalsInput) (personalpulse.GoalListResult, error)
+	createGoalFn          func(ctx context.Context, tenantID, ownerActorID string, input personalpulse.CreateGoalInput) (personalpulse.Goal, error)
+	updateGoalFn          func(ctx context.Context, tenantID, ownerActorID, goalID string, input personalpulse.UpdateGoalInput) (personalpulse.Goal, error)
+	deleteGoalFn          func(ctx context.Context, tenantID, ownerActorID, goalID string) error
+	spawnGoalWorkItemFn   func(ctx context.Context, accountID, tenantID, ownerActorID, goalID string, input personalpulse.SpawnGoalWorkItemInput) (personalpulse.SpawnGoalWorkItemResult, error)
+	reconcileHealthsFn    func(ctx context.Context) (int, error)
+	getCurationFn         func(ctx context.Context, tenantID, ownerActorID string) (personalpulse.Curation, error)
+	updateCurationFn      func(ctx context.Context, tenantID, ownerActorID string, input personalpulse.UpdateCurationInput) (personalpulse.Curation, error)
+	getDreamCurationFn    func(ctx context.Context, tenantID, ownerActorID string) (personalpulse.DreamCurationStatus, error)
+	synthesizeEditionFn   func(ctx context.Context, req personalpulse.SynthesisJobRequest) (personalpulse.SynthesisRunSummary, error)
+	enqueueDueSynthesisFn func(ctx context.Context) (int, error)
 }
 
 func (s *stubPersonalPulseService) GetMomentsEdition(ctx context.Context, tenantID, ownerActorID string, input personalpulse.MomentsEditionInput) (personalpulse.MomentsEditionResult, error) {
@@ -84,6 +92,36 @@ func (s *stubPersonalPulseService) SpawnGoalWorkItem(ctx context.Context, accoun
 func (s *stubPersonalPulseService) ReconcileActiveGoalHealths(ctx context.Context) (int, error) {
 	if s.reconcileHealthsFn != nil {
 		return s.reconcileHealthsFn(ctx)
+	}
+	return 0, nil
+}
+func (s *stubPersonalPulseService) GetCuration(ctx context.Context, tenantID, ownerActorID string) (personalpulse.Curation, error) {
+	if s.getCurationFn != nil {
+		return s.getCurationFn(ctx, tenantID, ownerActorID)
+	}
+	return personalpulse.Curation{AutoNightlyEnabled: true, LocalMorningHour: 7, Timezone: "UTC", MutedTopics: []string{}}, nil
+}
+func (s *stubPersonalPulseService) UpdateCuration(ctx context.Context, tenantID, ownerActorID string, input personalpulse.UpdateCurationInput) (personalpulse.Curation, error) {
+	if s.updateCurationFn != nil {
+		return s.updateCurationFn(ctx, tenantID, ownerActorID, input)
+	}
+	return personalpulse.Curation{AutoNightlyEnabled: true, LocalMorningHour: 7, Timezone: "UTC", MutedTopics: []string{}}, nil
+}
+func (s *stubPersonalPulseService) GetDreamCurationStatus(ctx context.Context, tenantID, ownerActorID string) (personalpulse.DreamCurationStatus, error) {
+	if s.getDreamCurationFn != nil {
+		return s.getDreamCurationFn(ctx, tenantID, ownerActorID)
+	}
+	return personalpulse.DreamCurationStatus{AutoNightlyEnabled: true, LocalMorningHour: 7, Timezone: "UTC"}, nil
+}
+func (s *stubPersonalPulseService) SynthesizeAndPersistEdition(ctx context.Context, req personalpulse.SynthesisJobRequest) (personalpulse.SynthesisRunSummary, error) {
+	if s.synthesizeEditionFn != nil {
+		return s.synthesizeEditionFn(ctx, req)
+	}
+	return personalpulse.SynthesisRunSummary{}, nil
+}
+func (s *stubPersonalPulseService) EnqueueDueSynthesisJobs(ctx context.Context) (int, error) {
+	if s.enqueueDueSynthesisFn != nil {
+		return s.enqueueDueSynthesisFn(ctx)
 	}
 	return 0, nil
 }
@@ -393,5 +431,168 @@ func TestPersonalPulseHandlersPropagateLocaleRefreshAndRecommendations(t *testin
 	}
 	if goalsResp.Recommendations == nil || len(*goalsResp.Recommendations) != 1 || goalsResp.Items[0].RecommendedNextStep == nil {
 		t.Fatalf("expected recommendations and recommended_next_step in goals response: %+v", goalsResp)
+	}
+}
+
+func TestPersonalPulseV2CurationAndDreamCurationStatusHandlers(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 27, 7, 0, 0, 0, time.UTC)
+	var gotUpdate personalpulse.UpdateCurationInput
+	app := &App{
+		personalPulse: &stubPersonalPulseService{
+			getCurationFn: func(_ context.Context, tenantID, ownerActorID string) (personalpulse.Curation, error) {
+				if tenantID != "ten_1" || ownerActorID != "actor_1" {
+					t.Fatalf("unexpected owner %s/%s", tenantID, ownerActorID)
+				}
+				return personalpulse.Curation{
+					FocusPrompt:        "Focus on Q1 launch blockers",
+					MutedTopics:        []string{"billing reminders"},
+					AutoNightlyEnabled: true,
+					LocalMorningHour:   8,
+					Timezone:           "Asia/Shanghai",
+					UpdatedAt:          &now,
+				}, nil
+			},
+			updateCurationFn: func(_ context.Context, _, _ string, input personalpulse.UpdateCurationInput) (personalpulse.Curation, error) {
+				gotUpdate = input
+				return personalpulse.Curation{
+					FocusPrompt:        *input.FocusPrompt,
+					MutedTopics:        *input.MutedTopics,
+					AutoNightlyEnabled: *input.AutoNightlyEnabled,
+					LocalMorningHour:   *input.LocalMorningHour,
+					Timezone:           *input.Timezone,
+					UpdatedAt:          &now,
+				}, nil
+			},
+			getDreamCurationFn: func(_ context.Context, _, _ string) (personalpulse.DreamCurationStatus, error) {
+				return personalpulse.DreamCurationStatus{
+					ActiveProactiveRules: 3,
+					ShadowProactiveRules: 1,
+					CluesCount:           4,
+					DreamingRules: []personalpulse.DreamingRuleView{
+						{ID: "rule_1", Text: "Urgent alerts -> Tell now", Status: "active", Source: "user"},
+					},
+					AutoNightlyEnabled: true,
+					LocalMorningHour:   7,
+					Timezone:           "UTC",
+					LastSynthesizedAt:  &now,
+					Generating:         false,
+				}, nil
+			},
+		},
+	}
+
+	// 1. GET /personal-pulse/curation
+	c, rec := newPersonalPulseTestContext(http.MethodGet, "/v0/tenants/ten_1/personal-pulse/curation", "", "ten_1", "", "", "ten_1", "actor_1")
+	app.getPersonalPulseCuration(c)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("get curation status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var cur httpapi.PersonalPulseCuration
+	if err := json.Unmarshal(rec.Body.Bytes(), &cur); err != nil {
+		t.Fatalf("unmarshal curation: %v", err)
+	}
+	if cur.FocusPrompt != "Focus on Q1 launch blockers" || cur.LocalMorningHour != 8 || cur.Timezone != "Asia/Shanghai" {
+		t.Fatalf("unexpected curation: %+v", cur)
+	}
+
+	// 2. PUT /personal-pulse/curation
+	c, rec = newPersonalPulseTestContext(http.MethodPut, "/v0/tenants/ten_1/personal-pulse/curation",
+		`{"focus_prompt":"Prioritize release notes","muted_topics":["old tickets"],"auto_nightly_enabled":true,"local_morning_hour":7,"timezone":"UTC"}`,
+		"ten_1", "", "", "ten_1", "actor_1")
+	app.updatePersonalPulseCuration(c)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("put curation status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if gotUpdate.FocusPrompt == nil || *gotUpdate.FocusPrompt != "Prioritize release notes" || gotUpdate.LocalMorningHour == nil || *gotUpdate.LocalMorningHour != 7 {
+		t.Fatalf("unexpected update input: %+v", gotUpdate)
+	}
+
+	// 3. GET /personal-pulse/dream-curation-status (lightweight Wiki home endpoint)
+	c, rec = newPersonalPulseTestContext(http.MethodGet, "/v0/tenants/ten_1/personal-pulse/dream-curation-status", "", "ten_1", "", "", "ten_1", "actor_1")
+	app.getPersonalPulseDreamCurationStatus(c)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("dream-curation-status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var status httpapi.PersonalPulseDreamCurationStatusResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &status); err != nil {
+		t.Fatalf("unmarshal dream curation status: %v", err)
+	}
+	if status.ActiveProactiveRules != 3 || status.ShadowProactiveRules != 1 || status.CluesCount != 4 || len(status.DreamingRules) != 1 {
+		t.Fatalf("unexpected dream curation status: %+v", status)
+	}
+}
+
+func TestQueryAgentPersonalGoalsBackwardsCompat(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 27, 9, 0, 0, 0, time.UTC)
+	app := &App{
+		agentAuth: stubCliFacadeAuthorizer{
+			auth: agentauth.Authorization{
+				Principal: &agentcredential.Principal{
+					TenantID:                 "ten_1",
+					AgentID:                  "agent_1",
+					AgentActorID:             "actor_agent_1",
+					AgentType:                "anotherme",
+					SponsorActorID:           "actor_owner_1",
+					UserArtifactOwnerActorID: "actor_owner_1",
+				},
+			},
+		},
+		personalPulse: &stubPersonalPulseService{
+			listGoalsFn: func(_ context.Context, tenantID, ownerActorID string, input personalpulse.ListGoalsInput) (personalpulse.GoalListResult, error) {
+				if tenantID != "ten_1" || ownerActorID != "actor_owner_1" || input.StatusFilter != "active" {
+					t.Fatalf("unexpected agent goals query args: tenant=%s owner=%s status=%s", tenantID, ownerActorID, input.StatusFilter)
+				}
+				return personalpulse.GoalListResult{
+					Items: []personalpulse.Goal{{
+						ID:               "goal_locked_1",
+						TenantID:         "ten_1",
+						OwnerActorID:     "actor_owner_1",
+						Title:            "Ship Personal Pulse v2",
+						Outcome:          "Zero contract drift",
+						Status:           "active",
+						Health:           "on_track",
+						Cadence:          "weekly",
+						ContractLocked:   true,
+						ContractRevision: 2,
+						ProgressPercent:  50,
+						Checkpoints: []personalpulse.GoalCheckpoint{
+							{ID: "cp_1", Title: "Migration applied", Kind: "manual", Verified: true},
+							{ID: "cp_2", Title: "Integration tests green", Kind: "work_item", Verified: false, ReadyToVerify: true, WorkItemID: "wi_1"},
+						},
+						Boundaries:        personalpulse.GoalBoundaries{WritePolicy: "no_web_edits"},
+						LinkedWorkItemIDs: []string{"wi_1"},
+						NextStepNudge:     "Run the PostgreSQL 17 integration suite next.",
+						CreatedAt:         now,
+						UpdatedAt:         now,
+					}},
+				}, nil
+			},
+		},
+	}
+
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	req := httptest.NewRequest(http.MethodPost, "/api/agent/v1/personal-pulse/goals/query", strings.NewReader(`{"status":"active"}`))
+	req.Header.Set("Authorization", "Bearer agtok_test")
+	req.Header.Set("Content-Type", "application/json")
+	c.Request = req
+
+	app.queryAgentPersonalGoals(c)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("agent-personal-pulse status=%d want 200 body=%s", rec.Code, rec.Body.String())
+	}
+	var resp teamhubagentapi.AgentPersonalGoalsQueryResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal agent goals response: %v", err)
+	}
+	if len(resp.Goals) != 1 || !resp.Goals[0].ContractLocked || resp.Goals[0].ContractRevision != 2 || len(resp.Goals[0].Checkpoints) != 2 {
+		t.Fatalf("agent-personal-pulse response contract regressed: %+v", resp.Goals)
+	}
+	if resp.Goals[0].Boundaries.WritePolicy == nil || *resp.Goals[0].Boundaries.WritePolicy != "no_web_edits" {
+		t.Fatalf("expected boundaries preserved in agent-personal-pulse: %+v", resp.Goals[0].Boundaries)
 	}
 }

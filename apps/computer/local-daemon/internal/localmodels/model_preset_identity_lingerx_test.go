@@ -18,7 +18,7 @@ func TestPresetIdentitySharedServedName(t *testing.T) {
 	}
 	for _, frozen := range []bool{false, true} {
 		state := t.TempDir()
-		lib := &Library{stateDir: state, specs: []DirectPiModelSpec{spec}, current: &wire.LocalModelsSnapshot{
+		lib := &Library{stateDirectory: state, specs: []DirectPiModelSpec{spec}, current: &wire.LocalModelsSnapshot{
 			Available: true, Models: []wire.LocalModel{
 				{ID: shared, PiModel: "localmodels-lib-synth/synth", Engine: "llama.cpp", State: "loaded"},
 				{ID: spec.ModelID, PiModel: spec.PiModel, Engine: spec.Engine, State: "loaded"},

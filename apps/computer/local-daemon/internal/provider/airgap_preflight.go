@@ -22,9 +22,20 @@ func airgapBlockedExecutionForEnvironment(spec OperationSpec, environment map[st
 		return nil
 	}
 	effectiveModel := cmp.Or(spec.Model, spec.DefaultModel)
-	isVerifiedLocalEngine := spec.ExternalGateway == nil &&
+	isRemoteKit := strings.HasPrefix(strings.TrimSpace(effectiveModel), "localmodels-lib-remote.")
+	isVerifiedLocalEngine := !isRemoteKit && spec.ExternalGateway == nil &&
 		(strings.TrimSpace(spec.LocalEngine) != "" ||
 			(spec.Provider == "pi" && spec.IsLocalPiProxy != nil && spec.IsLocalPiProxy(effectiveModel)))
+	if isVerifiedLocalEngine && spec.Provider == "pi" {
+		// Verify any concrete endpoints resolved in Pi's models.json are strictly
+		// loopback even when LocalEngine was populated from cached capabilities.
+		for _, ep := range modelEndpoints("pi", environment, effectiveModel) {
+			if netaddr.ValidateLoopbackHostSyntax(ep.Hostname()) != nil {
+				isVerifiedLocalEngine = false
+				break
+			}
+		}
+	}
 	if isVerifiedLocalEngine {
 		return nil
 	}

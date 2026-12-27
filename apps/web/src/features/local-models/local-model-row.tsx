@@ -527,7 +527,9 @@ export function ModelRow({
               }
             : status === "available"
               ? undefined
-              : statusTags[status];
+              : status === "loading" && model.concurrency_probing
+                ? { ...statusTags.loading, label: m.statusCheckingCapacity }
+                : statusTags[status];
   const progress = downloadPercent(steadyModel);
   // One recommendation pill: live-memory recommendation before download, and
   // the best fit for this computer once it is installed.

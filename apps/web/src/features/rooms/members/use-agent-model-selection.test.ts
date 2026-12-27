@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { renderHook, waitFor } from "@testing-library/react";
-import { createElement, type ReactNode } from "react";
+import { createElement, StrictMode, type ReactNode } from "react";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { resetLanguageForTest, setLanguage, translate } from "@/i18n/language";
@@ -31,6 +31,7 @@ import {
   isSameLocalPiModel,
   normalizeLocalPiModel,
   reasoningEffortLabel,
+  reasoningEffortShortLabel,
   useResolvedAgentModelDisplay,
   useResolvedAgentModelLabel,
 } from "./use-agent-model-selection";
@@ -63,6 +64,13 @@ describe("reasoningEffortLabel", () => {
     expect(reasoningEffortLabel("super_high")).toBe("Super high");
     expect(reasoningEffortLabel("tier-2")).toBe("Tier 2");
     expect(reasoningEffortLabel("toString")).toBe("ToString");
+  });
+
+  it("returns an empty string for null or non-string effort values (#2750)", () => {
+    expect(reasoningEffortLabel(null as unknown as string)).toBe("");
+    expect(reasoningEffortLabel(undefined as unknown as string)).toBe("");
+    expect(reasoningEffortShortLabel(null as unknown as string)).toBe("");
+    expect(reasoningEffortShortLabel(undefined as unknown as string)).toBe("");
   });
 });
 
@@ -464,6 +472,67 @@ describe("useResolvedAgentModelDisplay", () => {
       "Inkling 2 Mini · High-fidelity compact · UD-Q4_K_XL · PolyStrata · 128K",
     );
     expect(result.current.fullLabel).toBe("Inkling 2 Mini · PolyStrata");
+  });
+
+  it("resolves cleanly under React.StrictMode when computers, runtimes, models, and labels contain nulls (#2750)", async () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+    });
+    const malformedComputersPage = {
+      items: [
+        null,
+        {
+          computer_id: computerId,
+          display_name: "Mac Studio",
+          platform: "darwin",
+          runtimes: [
+            null,
+            {
+              models: [null, { id: "claude-sonnet-4-5", label: null }],
+              status: "ready",
+              type: "claude",
+            },
+          ],
+          status: "online",
+          workspace_grants: [
+            {
+              grant_id: "grant-1",
+              label: "Workspace",
+              mode: "workspace-write",
+            },
+          ],
+        },
+      ],
+    };
+    queryClient.setQueryData(
+      localComputersQueryKey(tenantId),
+      malformedComputersPage,
+    );
+    const client = {
+      listTenantLocalComputers: async () => malformedComputersPage,
+    } as unknown as TeamHubClient;
+    const strictWrapper = ({ children }: { children: ReactNode }) =>
+      createElement(
+        StrictMode,
+        null,
+        createElement(QueryClientProvider, { client: queryClient }, children),
+      );
+    const runtime: TeamHubTenantAgent["runtime"] = {
+      model: "claude-sonnet-4-5",
+      placement: {
+        computer_id: computerId,
+        runtime_type: "claude",
+        type: "local",
+        workspace_grant_id: "grant-1",
+      },
+    };
+
+    const { result } = renderHook(
+      () => useResolvedAgentModelDisplay(client, tenantId, runtime),
+      { wrapper: strictWrapper },
+    );
+
+    await waitFor(() => expect(result.current.label).toBe("Claude Sonnet 4.5"));
   });
 });
 
