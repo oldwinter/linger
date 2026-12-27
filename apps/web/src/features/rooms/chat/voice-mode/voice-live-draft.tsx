@@ -1,5 +1,6 @@
 import { use, useState } from "react";
 
+import { usePowerSavingMode } from "@/app/power-saving";
 import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
   TeamHubActorRef,
@@ -15,6 +16,7 @@ import {
   useOwnBotBubblePresentation,
 } from "../bot-bubble-theme";
 import { useT } from "@/i18n/use-translation";
+import { useThrottledStreamingValue } from "@/lib/use-throttled-streaming-value";
 import { isTimelineMessage } from "../message-grouping";
 import type { PendingRoomMessage } from "../message-row";
 import { voiceTurnEventIdFromKey } from "./voice-turn-key";
@@ -436,21 +438,34 @@ export function resolveRoomLiveReplies({
   return { finalizedUserTurnIds, replies, settledMessageIds };
 }
 
-function VoiceLiveParagraphs({ text }: { text: string }) {
+function VoiceLiveParagraphs({
+  streaming = false,
+  text,
+}: {
+  streaming?: boolean;
+  text: string;
+}) {
+  const powerSaving = usePowerSavingMode();
+  const renderedText = useThrottledStreamingValue(
+    text,
+    powerSaving && streaming,
+  );
   // Split blank-line paragraph breaks into separate <p> elements so spacing
   // matches MessageMarkdown's 8px paragraph margin instead of a full empty line.
-  const paragraphs = text.split(/\n[ \t]*\n+/u).filter((part) => part !== "");
-  const items = paragraphs.length > 0 ? paragraphs : [text];
+  const paragraphs = renderedText
+    .split(/\n[ \t]*\n+/u)
+    .filter((part) => part !== "");
+  const items = paragraphs.length > 0 ? paragraphs : [renderedText];
   return items.map((paragraph, index) => (
     <p
       className={
-        index > 0
+        index > 0 && !powerSaving
           ? "whitespace-pre-line voice-live-fade-in"
           : "whitespace-pre-line"
       }
       key={index}
     >
-      <FadingText text={paragraph} />
+      {powerSaving ? paragraph : <FadingText text={paragraph} />}
     </p>
   ));
 }
@@ -466,6 +481,7 @@ export function VoiceLiveReplyRow({
   startsGroup?: boolean;
 }) {
   const t = useT();
+  const powerSaving = usePowerSavingMode();
   if (!reply.text.trim()) return null;
   return (
     <article
@@ -500,13 +516,20 @@ export function VoiceLiveReplyRow({
         <div className="room-message-body-line flex min-w-0 items-end">
           <div className="room-message-body-main min-w-0">
             <MessageBubble
-              className="room-message-bubble voice-live-fade-in min-w-0"
+              className={
+                powerSaving
+                  ? "room-message-bubble min-w-0"
+                  : "room-message-bubble voice-live-fade-in min-w-0"
+              }
               contentKey={reply.text}
               streaming={reply.pending}
             >
               <div className="message-row-body text-app-ink">
                 <div className="message-markdown min-w-0 max-w-full [overflow-wrap:anywhere]">
-                  <VoiceLiveParagraphs text={reply.text} />
+                  <VoiceLiveParagraphs
+                    streaming={reply.pending}
+                    text={reply.text}
+                  />
                 </div>
               </div>
             </MessageBubble>
@@ -534,6 +557,7 @@ export function VoiceLiveDraftRow({
   tenantId?: string;
 }) {
   const t = useT();
+  const powerSaving = usePowerSavingMode();
   const botBubble = useOwnBotBubblePresentation(
     resolveTargetBotForMessage({ directAgentPeer }),
   );
@@ -578,7 +602,7 @@ export function VoiceLiveDraftRow({
             <div className="room-message-body-main min-w-0">
               <MessageBubble
                 className={
-                  animateEnter
+                  animateEnter && !powerSaving
                     ? "room-message-bubble voice-live-fade-in min-w-0"
                     : "room-message-bubble min-w-0"
                 }
@@ -590,7 +614,10 @@ export function VoiceLiveDraftRow({
               >
                 <div className="message-row-body text-app-ink">
                   <div className="message-markdown min-w-0 max-w-full [overflow-wrap:anywhere]">
-                    <VoiceLiveParagraphs text={draft.text} />
+                    <VoiceLiveParagraphs
+                      streaming={Boolean(draft.streaming ?? animateEnter)}
+                      text={draft.text}
+                    />
                   </div>
                 </div>
               </MessageBubble>

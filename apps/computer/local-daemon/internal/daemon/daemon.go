@@ -61,6 +61,9 @@ type Options struct {
 	ComputerPermissions ComputerPermissions
 	Owners              []ComputerOwner
 	CLICredentials      *clicredential.Store
+	// GitGateway is supplied only by the host Sponsor. The zero value grants
+	// no repository access and starts no listener.
+	GitGateway GitGatewayServiceOptions
 	// TeamHubCLIBin is the bundled TeamHub CLI directory; live voice cards
 	// post through it as the Agent.
 	TeamHubCLIBin string
@@ -476,6 +479,9 @@ type Daemon struct {
 	// serviceFeatureRuntimeHealth in its welcome.
 	runtimeHealth   atomic.Bool
 	runtimeCommands atomic.Bool
+	// sandboxPassport holds whether the current Agent Service declared
+	// serviceFeatureSandboxPassport in its welcome.
+	sandboxPassport atomic.Bool
 	// dshRuntime holds whether the current Agent Service declared
 	// serviceFeatureDSHRuntime in its welcome, allowing "dsh" in runtime
 	// diagnostics, registrations, and usage payloads.
@@ -577,6 +583,7 @@ type Daemon struct {
 	explicitAtlasVideos      *atlasvideos.Gateway
 	worldRadioAllowedOrigins []string
 	externalGateway          *ExternalGatewayService
+	gitGateway               *GitGatewayService
 	modelSource              ModelSourceManager
 	systemTelemetry          SystemTelemetryProvider
 	localAiControl           *LocalAiController
@@ -805,6 +812,7 @@ func New(options Options) (*Daemon, error) {
 		pinnedMinimalSkills:            options.PinnedMinimalSkills,
 		identityStore:                  options.IdentityStore,
 		executor:                       executor,
+		gitGateway:                     NewGitGatewayService(options.GitGateway),
 		antigravityInspector:           antigravityInspector,
 		antigravityEnv:                 options.AntigravityEnv,
 		antigravityRefresh:             options.OnAntigravityRefreshRequested,
@@ -1117,6 +1125,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 		d.modeMu.Unlock()
 		d.stopFullModeSubsystems(context.Background())
 		d.modeTransitionMu.Unlock()
+		d.gitGateway.Close()
 		if d.externalGateway != nil {
 			d.externalGateway.Close()
 		}

@@ -1094,7 +1094,7 @@ function ActionClusterRow({
       <button
         aria-controls={panelId}
         aria-expanded={open}
-        className="group -ml-0.5 inline-flex max-w-full cursor-pointer items-center gap-[7px] rounded-[6px] py-[3px] pr-1.5 pl-0.5 text-left text-[13.5px] leading-[21px] font-normal text-app-activity-muted transition-[background-color,color] duration-150 hover:bg-app-activity-hover hover:text-app-activity-muted-hover focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus"
+        className="group -ml-0.5 inline-flex max-w-full cursor-pointer items-center gap-[7px] rounded-[6px] py-[3px] pr-1.5 pl-0.5 text-left text-[13.5px] leading-[21px] font-normal text-app-activity-muted transition-colors duration-150 hover:bg-app-activity-hover hover:text-app-activity-muted-hover focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus"
         onClick={() => setOpen((current) => !current)}
         title={groupLabel}
         type="button"
@@ -1227,7 +1227,7 @@ function SettledStepRow({
         aria-controls={panelId}
         aria-expanded={open}
         className={cn(
-          "group -ml-0.5 inline-flex max-w-full cursor-pointer items-center gap-[7px] rounded-[6px] py-[3px] pr-1.5 pl-0.5 text-left text-[13.5px] leading-[21px] font-normal transition-[background-color,color] duration-150 hover:bg-app-activity-hover focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus",
+          "group -ml-0.5 inline-flex max-w-full cursor-pointer items-center gap-[7px] rounded-[6px] py-[3px] pr-1.5 pl-0.5 text-left text-[13.5px] leading-[21px] font-normal transition-colors duration-150 hover:bg-app-activity-hover focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus",
           messageDelivery
             ? "text-app-ink"
             : "text-app-activity-muted hover:text-app-activity-muted-hover",
@@ -1529,7 +1529,7 @@ function OutcomeRow({
               <button
                 aria-controls={technicalId}
                 aria-expanded={technicalOpen}
-                className="group -ml-0.5 inline-flex cursor-pointer items-center gap-1 rounded-[6px] py-0.5 pr-1 pl-0.5 text-[12px] leading-4 text-app-activity-muted transition-[background-color,color] duration-150 hover:bg-app-activity-hover hover:text-app-activity-muted-hover focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus"
+                className="group -ml-0.5 inline-flex cursor-pointer items-center gap-1 rounded-[6px] py-0.5 pr-1 pl-0.5 text-[12px] leading-4 text-app-activity-muted transition-colors duration-150 hover:bg-app-activity-hover hover:text-app-activity-muted-hover focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus"
                 onClick={() => setTechnicalOpen((current) => !current)}
                 type="button"
               >

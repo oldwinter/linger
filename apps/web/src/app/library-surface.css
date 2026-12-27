@@ -1,5 +1,60 @@
 /* Lazy-loaded library, workspace file list, and meetings styles. */
 
+/* A quiet pill for the one secondary action a panel header offers, such as
+   sharing a Room: hairline border and ink text at rest, a soft fill under the
+   pointer. */
+.panel-header-action-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid hsl(var(--town-border));
+  border-radius: 999px;
+  background: transparent;
+  color: hsl(var(--town-foreground));
+  font-size: 12px;
+  font-weight: 470;
+  letter-spacing: 0.02em;
+  line-height: 16px;
+  transition:
+    background-color var(--app-micro-duration) ease,
+    border-color var(--app-micro-duration) ease;
+}
+
+.panel-header-action-button:hover {
+  border-color: hsl(var(--town-foreground) / 0.15);
+  background: hsl(var(--town-accent));
+}
+
+.panel-header-action-button:focus-visible {
+  outline: 2px solid var(--app-focus);
+  outline-offset: 2px;
+}
+
+.workspace-view-tab {
+  position: relative;
+}
+.workspace-view-tab[aria-selected="true"] {
+  color: var(--app-ink);
+}
+.workspace-tab-indicator {
+  position: absolute;
+  bottom: 0;
+  height: 2px;
+  border-radius: 9999px;
+  background: var(--app-focus);
+  pointer-events: none;
+  transition:
+    left 0.3s cubic-bezier(0.16, 1, 0.3, 1),
+    width 0.3s cubic-bezier(0.16, 1, 0.3, 1);
+}
+@media (prefers-reduced-motion: reduce) {
+  .workspace-tab-indicator {
+    transition: none;
+  }
+}
+
 .workspace-file-browser {
   /* Centered column with side gutters, like the Town Library. */
   width: 100%;

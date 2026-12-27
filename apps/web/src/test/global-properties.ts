@@ -17,6 +17,22 @@ export function defineGlobalProperty(
   Object.defineProperty(target, key, { configurable: true, ...descriptor });
 }
 
+export function createMediaQueryList(
+  query: string,
+  matches = false,
+): MediaQueryList {
+  return {
+    addEventListener: () => undefined,
+    addListener: () => undefined,
+    dispatchEvent: () => false,
+    matches,
+    media: query,
+    onchange: null,
+    removeEventListener: () => undefined,
+    removeListener: () => undefined,
+  };
+}
+
 export function restoreGlobalProperties(): void {
   for (let restore = restores.pop(); restore; restore = restores.pop()) {
     restore();

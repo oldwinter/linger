@@ -12,7 +12,10 @@ import {
   teamHubErrorResponse,
   type TestRouteMethod,
 } from "@/test/teamhub-test-server";
-import { defineGlobalProperty } from "@/test/global-properties";
+import {
+  createMediaQueryList,
+  defineGlobalProperty,
+} from "@/test/global-properties";
 import {
   useQuery,
   useQueryClient,
@@ -6270,11 +6273,12 @@ function treeDocumentNode(
 }
 
 function stubTouchBrowser() {
-  const matchMedia = window.matchMedia.bind(window);
-  vi.stubGlobal("matchMedia", (media: string) => ({
-    ...matchMedia(media),
-    matches: media === "(pointer: coarse) and (hover: none)",
-  }));
+  vi.stubGlobal("matchMedia", (media: string) =>
+    createMediaQueryList(
+      media,
+      media === "(pointer: coarse) and (hover: none)",
+    ),
+  );
 }
 
 async function signedInRuntime() {

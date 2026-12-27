@@ -851,9 +851,13 @@ export function DebugPanelDrawer() {
     >
       <button
         aria-label={t(m.closeDrawer)}
-        className="fixed inset-0 cursor-default bg-(--app-overlay) backdrop-blur-[2px]"
+        className="fixed inset-0 cursor-default bg-(--app-overlay)"
         data-voice-close=""
         onClick={closeDebugPanel}
+        style={{
+          WebkitBackdropFilter: "blur(2px)",
+          backdropFilter: "blur(2px)",
+        }}
         tabIndex={-1}
         type="button"
       />
