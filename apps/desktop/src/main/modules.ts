@@ -5,6 +5,7 @@ import type {
   ConfiguredUpdateChannel,
   DesktopUpdateOpenPanelPayload,
   DockVisibilityStateSnapshot,
+  GlobalDictationStateSnapshot,
   HapticsStateSnapshot,
   IMessageStatus,
   PowerAwakeStateSnapshot,
@@ -159,6 +160,8 @@ export interface BusEvents {
   "world-radio.command": [command: WorldRadioCommand];
   "world-radio.power": [event: WorldRadioPowerEvent];
   "watch-pip.changed": [state: WatchPipDesktopState];
+  "global-dictation.changed": [state: GlobalDictationStateSnapshot];
+  "meeting-recording.changed": [active: boolean];
 }
 
 export class EventBus {

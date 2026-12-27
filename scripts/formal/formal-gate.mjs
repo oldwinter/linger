@@ -28,6 +28,7 @@ const ERROR_LINE_PATTERN = /^ERROR\b/m;
 const MUTATION_KILLED_PATTERN = /^KILLED\s+(\S+)\s+->\s+(\S+)/gm;
 const MUTATION_FAILED_PATTERN = /^FAILED\s+(\S+):\s*(.+)$/gm;
 const MUTATION_SUMMARY_PATTERN = /^Killed\s+([\d,]+)\/([\d,]+)\s+mutations\.$/m;
+const CROSSCHECK_REPORT_PATTERN = /^CROSSCHECK_REPORT\s+(.+)$/m;
 const TLA_TS_TOOL_PATTERN =
   /TLC2 Version\s+([0-9]+\.[0-9]+\.[0-9]+)\s+\(rev:\s*tla-ts\)/;
 const TLA_TS_STATE_PATTERN =
@@ -250,6 +251,112 @@ export function createMutationCommand(model) {
   return [process.execPath, path.resolve(ROOT, model.script), "--mutate"];
 }
 
+export function createCrosscheckCommand(model) {
+  return [process.execPath, path.resolve(ROOT, model.crosscheck.script)];
+}
+
+export function parseCrosscheckOutput(output) {
+  const reportMatch = String(output ?? "").match(CROSSCHECK_REPORT_PATTERN);
+  let report;
+  let parseError;
+  if (reportMatch) {
+    try {
+      report = JSON.parse(reportMatch[1]);
+    } catch (error) {
+      parseError = error instanceof Error ? error.message : String(error);
+    }
+  }
+  const verdictMatch = String(output ?? "").match(
+    /^Verdict:\s+(PASS|DISAGREES|ERROR)\s*$/m,
+  );
+  return {
+    verdict: verdictMatch ? verdictMatch[1] : report?.verdict,
+    report,
+    parseError,
+  };
+}
+
+export function validateCrosscheckResult(model, result, expectedToolVersion) {
+  const errors = [];
+  if (result.exitCode !== 0) {
+    errors.push(
+      `crosscheck child exited with ${result.exitCode ?? "no status"}`,
+    );
+  }
+  if (result.error) {
+    errors.push(`crosscheck child process error: ${result.error}`);
+  }
+  if (result.parseError) {
+    errors.push(`invalid CROSSCHECK_REPORT JSON: ${result.parseError}`);
+  }
+  if (!result.report || typeof result.report !== "object") {
+    errors.push("missing CROSSCHECK_REPORT metadata");
+    return errors;
+  }
+  const report = result.report;
+  if (result.verdict !== "PASS" || report.verdict !== "PASS") {
+    errors.push(
+      `crosscheck returned ${result.verdict ?? report.verdict ?? "unknown"} verdict`,
+    );
+  }
+  if (!report.tool || report.tool.name !== "TLC") {
+    errors.push(
+      `unexpected crosscheck tool: ${report.tool?.name ?? "missing"}`,
+    );
+  } else if (
+    expectedToolVersion &&
+    report.tool.version !== expectedToolVersion
+  ) {
+    errors.push(
+      `expected crosscheck TLC v${expectedToolVersion}, got v${report.tool.version}`,
+    );
+  }
+  const minTraces = model.crosscheck?.minTraces ?? 1;
+  if (
+    !Number.isSafeInteger(report.totalTraces) ||
+    report.totalTraces < minTraces
+  ) {
+    errors.push(
+      `insufficient crosscheck traces: got ${report.totalTraces ?? "missing"}, expected >= ${minTraces}`,
+    );
+  }
+  if (report.agrees !== report.totalTraces) {
+    errors.push(
+      `not all real traces agreed: ${report.agrees ?? 0}/${report.totalTraces ?? 0} AGREES`,
+    );
+  }
+  if ((report.disagrees ?? 0) > 0) {
+    errors.push(`crosscheck reported ${report.disagrees} DISAGREES trace(s)`);
+  }
+  if ((report.errors ?? 0) > 0) {
+    errors.push(`crosscheck reported ${report.errors} ERROR trace(s)`);
+  }
+  const neg = report.negativeProbes;
+  if (!neg || !Number.isSafeInteger(neg.total) || neg.total < 1) {
+    errors.push("missing anti-vacuity negative probe results");
+  } else {
+    if (neg.rejected !== neg.total) {
+      errors.push(
+        `only ${neg.rejected ?? 0}/${neg.total} negative probes rejected as DISAGREES`,
+      );
+    }
+    if ((neg.vacuous ?? 0) > 0) {
+      errors.push(
+        `vacuous trace spec: ${neg.vacuous} negative probe(s) returned AGREES`,
+      );
+    }
+    if ((neg.errors ?? 0) > 0) {
+      errors.push(`${neg.errors} negative probe(s) returned ERROR`);
+    }
+  }
+  if (Array.isArray(report.failureReasons)) {
+    for (const reason of report.failureReasons) {
+      errors.push(reason);
+    }
+  }
+  return errors;
+}
+
 export function createTlaTsCommand(model, manifest) {
   const binary = path.join(
     ROOT,
@@ -271,6 +378,7 @@ export function createTlaTsCommand(model, manifest) {
 
 function parseCliArgs(argv) {
   const mutateAll = argv.includes("--mutate");
+  const crosscheck = argv.includes("--crosscheck");
   const index = argv.indexOf("--report");
   let reportPath = process.env.FORMAL_GATE_REPORT;
   if (index !== -1) {
@@ -279,7 +387,7 @@ function parseCliArgs(argv) {
       throw new Error("--report requires a file path");
     }
   }
-  return { reportPath, mutateAll };
+  return { reportPath, mutateAll, crosscheck };
 }
 
 function appendBounded(chunks, chunk, state) {
@@ -375,6 +483,18 @@ async function runModelMutations(model) {
   return { command, output: child.output, expectedIds, result, errors };
 }
 
+async function runModelCrosscheck(model, expectedToolVersion) {
+  const command = createCrosscheckCommand(model);
+  const child = await spawnAsync(command);
+  const result = {
+    ...parseCrosscheckOutput(child.output),
+    exitCode: child.exitCode,
+    error: child.error,
+  };
+  const errors = validateCrosscheckResult(model, result, expectedToolVersion);
+  return { command, output: child.output, result, errors };
+}
+
 async function runTlaTsModel(model, manifest) {
   const command = createTlaTsCommand(model, manifest);
   const child = await spawnAsync(command);
@@ -419,9 +539,89 @@ export async function runFormalGate({
   manifest = loadManifest(),
   reportPath,
   mutateAll = false,
+  crosscheck = false,
 } = {}) {
   const startedAt = new Date().toISOString();
   const concurrency = Math.min(3, os.availableParallelism());
+
+  if (crosscheck) {
+    const crosscheckModels = manifest.models.filter((model) =>
+      Boolean(model.crosscheck?.script),
+    );
+    let hasErrors = crosscheckModels.length === 0;
+    console.log(
+      `Formal verification crosscheck gate (${crosscheckModels.length} suite(s), TLC v${manifest.checker.version})`,
+    );
+    if (crosscheckModels.length === 0) {
+      console.error(
+        "FAIL crosscheck: no models with crosscheck configuration in formal-gate.manifest.json",
+      );
+    }
+
+    // Run crosscheck suites sequentially at the outer level so each suite can use
+    // its own bounded TLC worker pool without oversubscribing Vitest + JVM.
+    const crosscheckChecks = [];
+    for (const model of crosscheckModels) {
+      const execution = await runModelCrosscheck(
+        model,
+        manifest.checker.version,
+      );
+      if (execution.errors.length > 0) hasErrors = true;
+      const summary = execution.result.report;
+      const record = {
+        id: model.id,
+        crosscheckManifest: model.crosscheck.manifest,
+        command: execution.command,
+        tool: summary?.tool ?? null,
+        minTraces: model.crosscheck.minTraces ?? summary?.minTraces ?? null,
+        totalTraces: summary?.totalTraces ?? 0,
+        agrees: summary?.agrees ?? 0,
+        disagrees: summary?.disagrees ?? 0,
+        errorsCount: summary?.errors ?? 0,
+        negativeProbes: summary?.negativeProbes ?? null,
+        durationMs: summary?.durationMs ?? null,
+        recorderDurationMs: summary?.recorderDurationMs ?? null,
+        replayDurationMs: summary?.replayDurationMs ?? null,
+        verdict: execution.errors.length === 0 ? "PASS" : "FAIL",
+        errors: execution.errors,
+        exitCode: execution.result.exitCode,
+      };
+      crosscheckChecks.push(record);
+      if (execution.errors.length === 0) {
+        const neg = record.negativeProbes;
+        console.log(
+          `PASS ${model.id}:crosscheck TLC@${record.tool.version} traces=${record.agrees}/${record.totalTraces} AGREES (0 DISAGREES, 0 ERROR) negative_probes=${neg.rejected}/${neg.total} DISAGREES timing=${record.durationMs}ms (recorder=${record.recorderDurationMs}ms, replay=${record.replayDurationMs}ms)`,
+        );
+      } else {
+        console.error(`FAIL ${model.id}:crosscheck`);
+        for (const error of execution.errors) console.error(`  ${error}`);
+        if (execution.output.trim()) console.error(execution.output.trim());
+      }
+    }
+
+    const report = {
+      schemaVersion: manifest.schemaVersion,
+      startedAt,
+      checker: manifest.checker,
+      tlaTs: manifest.tlaTs,
+      models: [],
+      tlaTsModels: [],
+      mutationChecks: [],
+      crosscheckChecks,
+    };
+    const serialized = JSON.stringify(report);
+    console.log(`FORMAL_GATE_REPORT ${serialized}`);
+    if (reportPath) {
+      const destination = path.resolve(ROOT, reportPath);
+      mkdirSync(path.dirname(destination), { recursive: true });
+      writeFileSync(destination, `${JSON.stringify(report, null, 2)}\n`);
+      console.log(
+        `Wrote formal gate report to ${path.relative(ROOT, destination)}`,
+      );
+    }
+    return { report, ok: !hasErrors };
+  }
+
   const selectedMutationModels = manifest.models.filter(
     (model) =>
       Boolean(model.mutations) &&
@@ -602,8 +802,10 @@ export async function runFormalGate({
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
   try {
-    const { reportPath, mutateAll } = parseCliArgs(process.argv.slice(2));
-    const { ok } = await runFormalGate({ reportPath, mutateAll });
+    const { reportPath, mutateAll, crosscheck } = parseCliArgs(
+      process.argv.slice(2),
+    );
+    const { ok } = await runFormalGate({ reportPath, mutateAll, crosscheck });
     process.exitCode = ok ? 0 : 1;
   } catch (error) {
     console.error(error instanceof Error ? error.message : String(error));
