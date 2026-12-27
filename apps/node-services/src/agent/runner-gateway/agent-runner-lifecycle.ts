@@ -314,8 +314,8 @@ export class AgentRunnerLifecycle {
         return undefined;
       }
       if (
-        typeof connections.isInitialHandshakeComplete === "function" &&
-        !connections.isInitialHandshakeComplete(live)
+        typeof connections.isReconciliationStarted === "function" &&
+        !connections.isReconciliationStarted(live)
       ) {
         return undefined;
       }
@@ -551,8 +551,8 @@ export class AgentRunnerLifecycle {
     }
     const connections = this.owners.connections();
     if (
-      typeof connections.isInitialHandshakeComplete === "function" &&
-      !connections.isInitialHandshakeComplete(expectedConnection)
+      typeof connections.isReconciliationStarted === "function" &&
+      !connections.isReconciliationStarted(expectedConnection)
     ) {
       return false;
     }
@@ -573,8 +573,8 @@ export class AgentRunnerLifecycle {
       return;
     }
     if (
-      typeof connections.isInitialHandshakeComplete === "function" &&
-      !connections.isInitialHandshakeComplete(connection)
+      typeof connections.isReconciliationStarted === "function" &&
+      !connections.isReconciliationStarted(connection)
     ) {
       return;
     }

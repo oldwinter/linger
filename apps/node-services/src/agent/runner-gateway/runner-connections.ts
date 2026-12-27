@@ -146,7 +146,9 @@ export class RunnerConnections {
     }
   >();
 
-  readonly #initialHandshakeComplete = new WeakSet<ConnectedRunner>();
+  readonly #reconciliationStarted = new WeakSet<ConnectedRunner>();
+
+  readonly #initialReconciliationComplete = new WeakSet<ConnectedRunner>();
 
   // Strictly monotonic across the lifetime of this RunnerConnections instance
   // (O(1) memory, never evicted or reset on TTL/LRU/remove/close) so a
@@ -262,10 +264,10 @@ export class RunnerConnections {
     return isRuntimeDiagnosticExecutionReady(diagnostic);
   }
 
-  isInitialHandshakeComplete(connection: ConnectedRunner): boolean {
+  isReconciliationStarted(connection: ConnectedRunner): boolean {
     return (
       this.#isActiveConnection(connection) &&
-      this.#initialHandshakeComplete.has(connection)
+      this.#reconciliationStarted.has(connection)
     );
   }
 
@@ -662,14 +664,21 @@ export class RunnerConnections {
         registrations,
       });
       this.assertCurrentConnection(connection);
+      const initialPlacements = this.owners
+        .lifecycle()
+        .connectionPlacements(connection.runnerId, placements);
+      // Mark reconciliation active right as start() begins (post-welcome and
+      // post-registration-snapshot). start() populates #pending synchronously
+      // before its first await, so concurrent remove/refresh calls serialize
+      // via #reconcileAgain instead of being dropped while initial ensure
+      // writes are in flight.
+      this.#reconciliationStarted.add(connection);
       await connection.agentRunnerReconciliation.start(
-        this.owners
-          .lifecycle()
-          .connectionPlacements(connection.runnerId, placements),
+        initialPlacements,
         hello.agent_runners,
       );
       this.assertCurrentConnection(connection);
-      this.#initialHandshakeComplete.add(connection);
+      this.#initialReconciliationComplete.add(connection);
       this.#finishAgentRunnerHandshake(connection);
       if (
         connection.connected &&
@@ -2028,7 +2037,13 @@ export class RunnerConnections {
   }
 
   #finishAgentRunnerHandshake(connection: ConnectedRunner): void {
-    if (connection.awaitingPostWelcomeDshSync) return;
+    if (
+      connection.connected &&
+      (connection.awaitingPostWelcomeDshSync ||
+        !this.#initialReconciliationComplete.has(connection))
+    ) {
+      return;
+    }
     const waiters = connection.agentRunnerHandshake;
     if (!waiters) return;
     delete connection.agentRunnerHandshake;
@@ -2042,7 +2057,8 @@ export class RunnerConnections {
     }
     connection.awaitingPostWelcomeDshSync = false;
     delete connection.deferredDshReconcileOperations;
-    this.#initialHandshakeComplete.delete(connection);
+    this.#reconciliationStarted.delete(connection);
+    this.#initialReconciliationComplete.delete(connection);
     connection.awaitingInitialRuntimeDiagnosticsSync = false;
     connection.initialRuntimeDiagnosticsPendingSeenTrue = false;
     this.#publishedReadyRuntimeTypes.delete(connection);

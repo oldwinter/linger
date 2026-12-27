@@ -3613,31 +3613,64 @@ describe.skipIf(!runGoLocalDaemonE2E)(
 
       await stack.restartTeamHubAndNodeServices();
 
-      const assertBarrierPending = async (
-        runtimeType?: "antigravity",
-      ): Promise<void> => {
-        const probe = new AbortController();
-        const marker = new Error("initial-diagnostics-barrier-still-pending");
-        const timer = setTimeout(() => probe.abort(marker), 50);
-        try {
-          await expect(
-            stack.gateway.awaitInitialRuntimeDiagnostics(
-              enrolled.computerId,
-              probe.signal,
-              runtimeType,
-            ),
-          ).rejects.toBe(marker);
-        } finally {
-          clearTimeout(timer);
-        }
-      };
-
-      const observedWarnings: string[] = [];
+      const observedWarnings: Array<{
+        readonly atMs: number;
+        readonly line: string;
+      }> = [];
       vi.stubEnv("AGENT_LOG_LEVEL", "warn");
       const warnSpy = vi
         .spyOn(console, "warn")
         .mockImplementation((...args) => {
-          observedWarnings.push(args.map((arg) => String(arg)).join(" "));
+          observedWarnings.push({
+            atMs: Date.now(),
+            line: args.map((arg) => String(arg)).join(" "),
+          });
+        });
+
+      const barrierAbort = new AbortController();
+      let unscopedBarrierReleasedAtMs: number | null = null;
+      let agyBarrierReleasedAtMs: number | null = null;
+      let unscopedBarrierPromise: Promise<void> = Promise.resolve();
+      let agyBarrierPromise: Promise<void> = Promise.resolve();
+
+      let codexOpStartedAtMs: number | null = null;
+      let codexOpCompletedAtMs: number | null = null;
+      let unscopedPendingAtCodexStart: boolean | null = null;
+      let agyPendingAtCodexStart: boolean | null = null;
+      let unscopedPendingAtCodexComplete: boolean | null = null;
+      let agyPendingAtCodexComplete: boolean | null = null;
+      let syncTimeoutBeforeCodexComplete: boolean | null = null;
+      let placementUnavailableBeforeCodexComplete: boolean | null = null;
+      let probeGateClosedAtCodexComplete: boolean | null = null;
+      const origStartOp = stack.gateway.startOperation.bind(stack.gateway);
+      const startOpSpy = vi
+        .spyOn(stack.gateway, "startOperation")
+        .mockImplementation(async (target) => {
+          const op = await origStartOp(target);
+          if (target.agentId === codexAgent.agentId) {
+            codexOpStartedAtMs = Date.now();
+            unscopedPendingAtCodexStart = unscopedBarrierReleasedAtMs === null;
+            agyPendingAtCodexStart = agyBarrierReleasedAtMs === null;
+            void op.result.then(
+              () => {
+                codexOpCompletedAtMs = Date.now();
+                unscopedPendingAtCodexComplete =
+                  unscopedBarrierReleasedAtMs === null;
+                agyPendingAtCodexComplete = agyBarrierReleasedAtMs === null;
+                syncTimeoutBeforeCodexComplete = observedWarnings.some((w) =>
+                  w.line.includes(
+                    "runner.connection.runtime_diagnostics_sync_timeout",
+                  ),
+                );
+                placementUnavailableBeforeCodexComplete = observedWarnings.some(
+                  (w) => w.line.includes("runner.placement.unavailable"),
+                );
+                probeGateClosedAtCodexComplete = !existsSync(probeGateFile);
+              },
+              () => undefined,
+            );
+          }
+          return op;
         });
 
       let daemon!: SpawnedDaemon;
@@ -3677,18 +3710,43 @@ describe.skipIf(!runGoLocalDaemonE2E)(
         ).toEqual([]);
 
         // Step 2: Verify ready Codex resumes immediately with ZERO blocking from gated Antigravity!
-        // Regression guard (#2836): use pure causal ordering and live barrier
-        // state (not a fragile wall-clock readback budget) to prove ready Codex
-        // bypasses gated Antigravity's initial diagnostics barrier and completes
-        // before PROBE_GATE is released without triggering runtime_diagnostics_sync_timeout.
+        // Regression guard (#2836): attach live unscoped and Antigravity barrier
+        // observers BEFORE posting codexMsg, and capture barrier/timeout state
+        // synchronously at Codex's exact operation start & completion events so
+        // delayed post-completion readback polling can never false-fail even if
+        // the 10s barrier later expires during readback.
         expect(existsSync(probeGateFile)).toBe(false);
+        unscopedBarrierPromise = stack.gateway
+          .awaitInitialRuntimeDiagnostics(
+            enrolled.computerId,
+            barrierAbort.signal,
+          )
+          .then(
+            () => {
+              unscopedBarrierReleasedAtMs = Date.now();
+            },
+            () => undefined,
+          );
+        agyBarrierPromise = stack.gateway
+          .awaitInitialRuntimeDiagnostics(
+            enrolled.computerId,
+            barrierAbort.signal,
+            "antigravity",
+          )
+          .then(
+            () => {
+              agyBarrierReleasedAtMs = Date.now();
+            },
+            () => undefined,
+          );
         await stack.gateway.awaitInitialRuntimeDiagnostics(
           enrolled.computerId,
           AbortSignal.timeout(1_000),
           "codex",
         );
-        await assertBarrierPending();
-        await assertBarrierPending("antigravity");
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        expect(unscopedBarrierReleasedAtMs).toBeNull();
+        expect(agyBarrierReleasedAtMs).toBeNull();
 
         const codexMsg = await stack.postHumanRoomMessage({
           roomId: codexRoomId,
@@ -3699,27 +3757,26 @@ describe.skipIf(!runGoLocalDaemonE2E)(
           sourceMessageId: codexMsg.messageId,
           daemonStderr: daemon.getStderr,
         });
+        await vi.waitFor(() => expect(codexOpCompletedAtMs).not.toBeNull());
         expect(existsSync(probeGateFile)).toBe(false);
         expect(codexRun.status, JSON.stringify(codexRun.terminal)).toBe(
           "succeeded",
         );
+        // Causal assertions captured synchronously at Codex start & completion:
+        // under the old computer-wide 10s barrier, syncTimeout fires BEFORE
+        // Codex can start/complete so every one of these fails deterministically.
+        expect(codexOpStartedAtMs).not.toBeNull();
+        expect(unscopedPendingAtCodexStart).toBe(true);
+        expect(agyPendingAtCodexStart).toBe(true);
+        expect(unscopedPendingAtCodexComplete).toBe(true);
+        expect(agyPendingAtCodexComplete).toBe(true);
+        expect(syncTimeoutBeforeCodexComplete).toBe(false);
+        expect(placementUnavailableBeforeCodexComplete).toBe(false);
+        expect(probeGateClosedAtCodexComplete).toBe(true);
         expect(
-          observedWarnings.some((line) =>
-            line.includes("runner.connection.runtime_diagnostics_sync_timeout"),
-          ),
-          `Codex must complete without triggering runtime_diagnostics_sync_timeout: ${observedWarnings.join("\n")}`,
-        ).toBe(false);
-        expect(
-          observedWarnings.some((line) =>
-            line.includes("runner.placement.unavailable"),
-          ),
-          `backfilling Antigravity must not emit false runner.placement.unavailable warnings: ${observedWarnings.join("\n")}`,
-        ).toBe(false);
-        // Deterministically confirm the barrier remained active throughout
-        // Codex's turn (impossible under a computer-wide barrier regardless of
-        // wall-clock timing).
-        await assertBarrierPending();
-        await assertBarrierPending("antigravity");
+          unscopedBarrierReleasedAtMs === null ||
+            unscopedBarrierReleasedAtMs >= codexOpCompletedAtMs!,
+        ).toBe(true);
         expect(codexRun.replyMessageIds).toHaveLength(1);
         const codexReply = await stack.getMessageViaApi(
           codexRoomId,
@@ -3732,6 +3789,9 @@ describe.skipIf(!runGoLocalDaemonE2E)(
           stack.gateway.runtimeModels(enrolled.computerId, "antigravity") ?? [],
         ).toEqual([]);
       } finally {
+        barrierAbort.abort();
+        await Promise.all([unscopedBarrierPromise, agyBarrierPromise]);
+        startOpSpy.mockRestore();
         warnSpy.mockRestore();
         vi.unstubAllEnvs();
       }
