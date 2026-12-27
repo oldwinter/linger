@@ -18,6 +18,11 @@ set -euo pipefail
 #   --verify-infer-pack <split.apk> [abi] [--require-uncompressed] [--allow-dsp-skels]
 #                            Verify infer_pack_base_arm64 Split APK native libs, 16 KB ELF alignment,
 #                            path-free DT_NEEDED, and zero libomp.so linkage (optional non-ARM64 DSP skel hook)
+#   --verify-hexagon-pack <split.apk> [abi] [--require-uncompressed]
+#                            Verify infer_pack_hexagon_arm64 Split APK libggml-hexagon.so (16 KB ELF),
+#                            assets/htp/ QDSP6 skels + manifest.json, and zero QDSP6 skels in lib/<abi>/
+#   --verify-manifest-fastrpc
+#                            Verify AndroidManifest.xml declares optional FastRPC native libs (libcdsprpc.so, libadsprpc.so)
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MOBILE_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -141,11 +146,22 @@ voice_libs = [
     f"{prefix}liblivekit_ffi.so",
     f"{prefix}libjnidispatch.so",
 ]
+forbidden_infer_libs = [
+    f"{prefix}liblinger_infer.so",
+    f"{prefix}liblinger_infer_jni.so",
+    f"{prefix}libggml-hexagon.so",
+]
 with zipfile.ZipFile(apk_path, "r") as zf:
     names = set(zf.namelist())
     for entry in required:
         if entry not in names:
             sys.exit(f"ERROR: Missing required native library in APK: {entry}")
+    leaked_infer = [entry for entry in forbidden_infer_libs if entry in names]
+    leaked_htp = sorted(n for n in names if "libggml-htp-" in n)
+    if leaked_infer or leaked_htp:
+        sys.exit(
+            f"ERROR: Base APK must stay slim and must not bundle inference/Hexagon native libs or HTP skels, found: {leaked_infer + leaked_htp}"
+        )
 
     present_voice = [entry for entry in voice_libs if entry in names]
     missing_voice = [entry for entry in voice_libs if entry not in names]
@@ -215,6 +231,7 @@ forbidden = [
     f"{prefix}liblingercore.so",
     f"{prefix}liblingercore_jni.so",
     f"{prefix}libomp.so",
+    f"{prefix}libggml-hexagon.so",
 ]
 with zipfile.ZipFile(apk_path, "r") as zf:
     names = set(zf.namelist())
@@ -223,6 +240,9 @@ with zipfile.ZipFile(apk_path, "r") as zf:
     for entry in forbidden:
         if entry in names:
             sys.exit(f"ERROR: Infer Pack Split APK contains forbidden library: {entry}")
+    misplaced_htp = sorted(n for n in names if n.startswith(prefix) and "libggml-htp-" in n)
+    if misplaced_htp:
+        sys.exit(f"ERROR: Base Infer Pack Split APK must not contain Hexagon HTP skels in {prefix}: {misplaced_htp}")
     for entry in required:
         if entry not in names:
             sys.exit(f"ERROR: Missing required inference native library in Infer Pack APK: {entry}")
@@ -249,20 +269,140 @@ with zipfile.ZipFile(apk_path, "r") as zf:
             f"OK: Infer Pack contains {mode} {entry} ({info.compress_size} / {info.file_size} bytes)"
         )
 
-    # Clean extension point for Phase 2 non-ARM64 Hexagon DSP skeleton binaries under assets/dsp/.
-    dsp_entries = sorted(n for n in names if n.startswith("assets/dsp/") and n.endswith(".so"))
+    dsp_entries = sorted(
+        n for n in names if (n.startswith("assets/dsp/") or n.startswith("assets/htp/")) and n.endswith(".so")
+    )
     if dsp_entries and not allow_dsp_skels:
         sys.exit(
-            f"ERROR: Unexpected DSP skeleton binaries in base infer pack without --allow-dsp-skels: {dsp_entries}"
+            f"ERROR: Unexpected DSP/HTP skeleton binaries in base infer pack without --allow-dsp-skels: {dsp_entries}"
         )
     if dsp_entries:
-        print(f"OK: Exempted {len(dsp_entries)} non-ARM64 DSP skeleton(s) under assets/dsp/ from AArch64 ELF check")
+        print(f"OK: Exempted {len(dsp_entries)} non-ARM64 DSP/HTP skeleton(s) from AArch64 ELF check")
 PY
 
   local so_file
   for so_file in "${tmp_dir}"/*.so; do
     verify_elf_16k "${so_file}" "true"
   done
+}
+
+verify_hexagon_pack_apk() {
+  local apk_path="$1"
+  local abi="${2:-arm64-v8a}"
+  local require_uncompressed="${3:-false}"
+  local tmp_dir
+  tmp_dir="$(mktemp -d)"
+  trap 'rm -rf "${tmp_dir}"' RETURN
+
+  python3 - "$apk_path" "$abi" "$tmp_dir" "$require_uncompressed" <<'PY'
+import json, os, sys, zipfile
+
+apk_path, abi, tmp_dir, req_uncomp_raw = sys.argv[1:5]
+require_uncompressed = req_uncomp_raw == "true"
+prefix = f"lib/{abi}/"
+required_libs = [
+    f"{prefix}libggml-hexagon.so",
+]
+forbidden_libs = [
+    f"{prefix}liblingercore.so",
+    f"{prefix}liblingercore_jni.so",
+    f"{prefix}liblinger_infer.so",
+    f"{prefix}liblinger_infer_jni.so",
+    f"{prefix}libomp.so",
+]
+required_htp_assets = [
+    "assets/htp/libggml-htp-v73.so",
+    "assets/htp/libggml-htp-v75.so",
+    "assets/htp/libggml-htp-v79.so",
+    "assets/htp/libggml-htp-v81.so",
+    "assets/htp/libggml-htp-v85.so",
+    "assets/htp/manifest.json",
+]
+
+with zipfile.ZipFile(apk_path, "r") as zf:
+    names = set(zf.namelist())
+    if "AndroidManifest.xml" not in names:
+        sys.exit("ERROR: Hexagon Pack Split APK is missing AndroidManifest.xml")
+    for entry in forbidden_libs:
+        if entry in names:
+            sys.exit(f"ERROR: Hexagon Pack Split APK contains forbidden library: {entry}")
+    misplaced_skels = sorted(n for n in names if n.startswith(prefix) and "libggml-htp-" in n)
+    if misplaced_skels:
+        sys.exit(
+            f"ERROR: Hexagon QDSP6 skels must reside in assets/htp/, NEVER in {prefix}: {misplaced_skels}"
+        )
+    for entry in required_libs:
+        if entry not in names:
+            sys.exit(f"ERROR: Missing required Hexagon plugin library in Split APK: {entry}")
+    for entry in required_htp_assets:
+        if entry not in names:
+            sys.exit(f"ERROR: Missing required signed Hexagon HTP asset in Split APK: {entry}")
+        info = zf.getinfo(entry)
+        if info.file_size == 0:
+            sys.exit(f"ERROR: Hexagon HTP asset is empty: {entry}")
+
+    manifest_raw = zf.read("assets/htp/manifest.json").decode("utf-8")
+    manifest_obj = json.loads(manifest_raw)
+    if manifest_obj.get("abi_version", 0) < 3:
+        sys.exit(f"ERROR: Hexagon assets/htp/manifest.json abi_version < 3: {manifest_obj}")
+
+    so_entries = sorted(n for n in names if n.startswith(prefix) and n.endswith(".so"))
+    for entry in so_entries:
+        info = zf.getinfo(entry)
+        if info.file_size == 0:
+            sys.exit(f"ERROR: {entry} is empty")
+        if require_uncompressed:
+            if info.compress_type != zipfile.ZIP_STORED:
+                sys.exit(
+                    f"ERROR: {entry} must be stored uncompressed (ZIP_STORED) when --require-uncompressed is set, got compress_type={info.compress_type}"
+                )
+        elif info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+            sys.exit(
+                f"ERROR: {entry} has unsupported ZIP compression type {info.compress_type}"
+            )
+        dst = os.path.join(tmp_dir, os.path.basename(entry))
+        with zf.open(info, "r") as src, open(dst, "wb") as out:
+            out.write(src.read())
+        mode = "uncompressed" if info.compress_type == zipfile.ZIP_STORED else "compressed"
+        print(
+            f"OK: Hexagon Pack contains {mode} {entry} ({info.compress_size} / {info.file_size} bytes)"
+        )
+    print(f"OK: Hexagon Pack contains all 5 QDSP6 skels + manifest.json under assets/htp/ (zero skels in {prefix})")
+PY
+
+  local so_file
+  for so_file in "${tmp_dir}"/*.so; do
+    verify_elf_16k "${so_file}" "true"
+  done
+}
+
+verify_manifest_fastrpc() {
+  local manifest_path="${MOBILE_DIR}/android/app/src/main/AndroidManifest.xml"
+  python3 - "$manifest_path" <<'PY'
+import sys
+import xml.etree.ElementTree as ET
+
+manifest_path = sys.argv[1]
+ns = {"android": "http://schemas.android.com/apk/res/android"}
+root = ET.parse(manifest_path).getroot()
+app = root.find("application")
+if app is None:
+    sys.exit(f"ERROR: {manifest_path} is missing <application>")
+
+libs = {}
+for el in app.findall("uses-native-library"):
+    name = el.attrib.get(f"{{{ns['android']}}}name", "")
+    req = el.attrib.get(f"{{{ns['android']}}}required", "")
+    libs[name] = req
+
+for required_name in ("libcdsprpc.so", "libadsprpc.so"):
+    if required_name not in libs:
+        sys.exit(f"ERROR: {manifest_path} is missing <uses-native-library android:name=\"{required_name}\" android:required=\"false\" />")
+    if libs[required_name].lower() != "false":
+        sys.exit(f"ERROR: {manifest_path} must declare {required_name} with android:required=\"false\" (got {libs[required_name]!r})")
+
+print("OK: AndroidManifest.xml declares optional FastRPC native libraries (libcdsprpc.so, libadsprpc.so, required=false)")
+PY
 }
 
 verify_voice_pack_apk() {
@@ -325,80 +465,6 @@ PY
   local so_file
   for so_file in "${tmp_dir}"/*.so; do
     verify_elf_16k "${so_file}"
-  done
-}
-
-verify_infer_pack_apk() {
-  local apk_path="$1"
-  local abi="${2:-arm64-v8a}"
-  local require_uncompressed="${3:-false}"
-  local allow_dsp_skels="${4:-false}"
-  local tmp_dir
-  tmp_dir="$(mktemp -d)"
-  trap 'rm -rf "${tmp_dir}"' RETURN
-
-  python3 - "$apk_path" "$abi" "$tmp_dir" "$require_uncompressed" "$allow_dsp_skels" <<'PY'
-import os, sys, zipfile
-
-apk_path, abi, tmp_dir, req_uncomp_raw, allow_dsp_raw = sys.argv[1:6]
-require_uncompressed = req_uncomp_raw == "true"
-allow_dsp_skels = allow_dsp_raw == "true"
-prefix = f"lib/{abi}/"
-required = [
-    f"{prefix}liblinger_infer.so",
-    f"{prefix}liblinger_infer_jni.so",
-]
-forbidden = [
-    f"{prefix}liblingercore.so",
-    f"{prefix}liblingercore_jni.so",
-    f"{prefix}libomp.so",
-]
-with zipfile.ZipFile(apk_path, "r") as zf:
-    names = set(zf.namelist())
-    if "AndroidManifest.xml" not in names:
-        sys.exit("ERROR: Infer Pack Split APK is missing AndroidManifest.xml")
-    for entry in forbidden:
-        if entry in names:
-            sys.exit(f"ERROR: Infer Pack Split APK contains forbidden library: {entry}")
-    for entry in required:
-        if entry not in names:
-            sys.exit(f"ERROR: Missing required inference native library in Infer Pack APK: {entry}")
-
-    so_entries = sorted(n for n in names if n.startswith(prefix) and n.endswith(".so"))
-    for entry in so_entries:
-        info = zf.getinfo(entry)
-        if info.file_size == 0:
-            sys.exit(f"ERROR: {entry} is empty")
-        if require_uncompressed:
-            if info.compress_type != zipfile.ZIP_STORED:
-                sys.exit(
-                    f"ERROR: {entry} must be stored uncompressed (ZIP_STORED) when --require-uncompressed is set, got compress_type={info.compress_type}"
-                )
-        elif info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
-            sys.exit(
-                f"ERROR: {entry} has unsupported ZIP compression type {info.compress_type}"
-            )
-        dst = os.path.join(tmp_dir, os.path.basename(entry))
-        with zf.open(info, "r") as src, open(dst, "wb") as out:
-            out.write(src.read())
-        mode = "uncompressed" if info.compress_type == zipfile.ZIP_STORED else "compressed"
-        print(
-            f"OK: Infer Pack contains {mode} {entry} ({info.compress_size} / {info.file_size} bytes)"
-        )
-
-    # Clean extension point for Phase 2 non-ARM64 Hexagon DSP skeleton binaries under assets/dsp/.
-    dsp_entries = sorted(n for n in names if n.startswith("assets/dsp/") and n.endswith(".so"))
-    if dsp_entries and not allow_dsp_skels:
-        sys.exit(
-            f"ERROR: Unexpected DSP skeleton binaries in base infer pack without --allow-dsp-skels: {dsp_entries}"
-        )
-    if dsp_entries:
-        print(f"OK: Exempted {len(dsp_entries)} non-ARM64 DSP skeleton(s) under assets/dsp/ from AArch64 ELF check")
-PY
-
-  local so_file
-  for so_file in "${tmp_dir}"/*.so; do
-    verify_elf_16k "${so_file}" "true"
   done
 }
 
@@ -473,6 +539,31 @@ if [[ "${1:-}" == "--verify-infer-pack" ]]; then
     shift
   done
   verify_infer_pack_apk "${apk_arg}" "${abi_arg}" "${req_uncomp}" "${allow_dsp}"
+  exit 0
+fi
+
+if [[ "${1:-}" == "--verify-hexagon-pack" ]]; then
+  if [[ $# -lt 2 || $# -gt 4 ]]; then
+    echo "Usage: $0 --verify-hexagon-pack <split.apk> [abi] [--require-uncompressed]" >&2
+    exit 2
+  fi
+  apk_arg="$2"
+  abi_arg="arm64-v8a"
+  req_uncomp="false"
+  shift 2
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --require-uncompressed) req_uncomp="true" ;;
+      *) abi_arg="$1" ;;
+    esac
+    shift
+  done
+  verify_hexagon_pack_apk "${apk_arg}" "${abi_arg}" "${req_uncomp}"
+  exit 0
+fi
+
+if [[ "${1:-}" == "--verify-manifest-fastrpc" ]]; then
+  verify_manifest_fastrpc
   exit 0
 fi
 
@@ -690,5 +781,8 @@ for name in canonical:
 
 print(f"OK: {len(canonical)} canonical music agent avatar VectorDrawables verified (0 retired .webp files)")
 PY
+
+echo "==> [6/6] Checking AndroidManifest.xml optional FastRPC native library declarations..."
+verify_manifest_fastrpc
 
 echo "All Mobile Hybrid v2 checks passed."
