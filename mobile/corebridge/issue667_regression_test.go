@@ -8,6 +8,7 @@ import (
 )
 
 func TestIssue667SnapshotAfterStopReturnsStopped(t *testing.T) {
+	t.Parallel()
 	cfg, err := json.Marshal(StartConfig{
 		DataDir:    t.TempDir(),
 		CacheDir:   t.TempDir(),
@@ -64,6 +65,7 @@ func TestIssue667SnapshotAfterStopReturnsStopped(t *testing.T) {
 }
 
 func TestIssue667ConcurrentDispatchSnapshotAndStopRaceFree(t *testing.T) {
+	t.Parallel()
 	for iter := 0; iter < 8; iter++ {
 		cfg, _ := json.Marshal(StartConfig{
 			DataDir:    t.TempDir(),

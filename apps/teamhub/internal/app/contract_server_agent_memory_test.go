@@ -9,6 +9,7 @@ import (
 )
 
 func TestValidAgentMemoryPendingSource(t *testing.T) {
+	t.Parallel()
 	source := `"source_key":"` + strings.Repeat("a", 64) + `","thread_id":"thread","through":3`
 	cases := []struct {
 		name    string

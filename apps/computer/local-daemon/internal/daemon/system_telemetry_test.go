@@ -45,6 +45,7 @@ func (f *fakeSystemTelemetry) Sample(_ context.Context) (wire.SystemTelemetrySna
 }
 
 func TestHandleSystemTelemetryCommand(t *testing.T) {
+	t.Parallel()
 	provider := &fakeSystemTelemetry{
 		snapshot: wire.SystemTelemetrySnapshot{
 			ObservedAt: "2026-11-27T01:00:00Z",
@@ -160,6 +161,7 @@ func (s *stubModelInvoker) Invoke(_ context.Context, _ provider.ModelInvokeReque
 func (s *stubModelInvoker) Close() {}
 
 func TestObserveOperationTelemetryComputesContextUsedPctAndCacheWrite(t *testing.T) {
+	t.Parallel()
 	tracker := telemetry.NewTracker(func() time.Time { return time.UnixMilli(10_000) })
 	d := &Daemon{
 		telemetryTracker: tracker,
@@ -221,6 +223,7 @@ func TestObserveOperationTelemetryComputesContextUsedPctAndCacheWrite(t *testing
 }
 
 func TestRunModelInvokeTelemetryUsesResolvedContextWindow(t *testing.T) {
+	t.Parallel()
 	tracker := telemetry.NewTracker(func() time.Time { return time.UnixMilli(20_000) })
 	d := &Daemon{
 		computerID:       "comp-1",
@@ -277,6 +280,7 @@ func TestRunModelInvokeTelemetryUsesResolvedContextWindow(t *testing.T) {
 }
 
 func TestTelemetryTrackerOmitsContextUsedPctForOverWindowAggregate(t *testing.T) {
+	t.Parallel()
 	now := time.UnixMilli(30_000)
 	tracker := telemetry.NewTracker(func() time.Time { return now })
 
@@ -298,6 +302,7 @@ func TestTelemetryTrackerOmitsContextUsedPctForOverWindowAggregate(t *testing.T)
 }
 
 func TestRunModelInvokeUsesLastUsageForContextOccupancyPct(t *testing.T) {
+	t.Parallel()
 	tracker := telemetry.NewTracker(func() time.Time { return time.UnixMilli(40_000) })
 	d := &Daemon{
 		computerID:       "comp-1",
@@ -369,6 +374,7 @@ func TestRunModelInvokeUsesLastUsageForContextOccupancyPct(t *testing.T) {
 }
 
 func TestOperationTerminalTelemetryCreditsCumulativeTokensWhenModelResponseOmitted(t *testing.T) {
+	t.Parallel()
 	now := time.UnixMilli(50_000)
 	tracker := telemetry.NewTracker(func() time.Time { return now })
 	d := &Daemon{
@@ -448,6 +454,7 @@ func TestOperationTerminalTelemetryCreditsCumulativeTokensWhenModelResponseOmitt
 }
 
 func TestRunModelInvokeCreditsTotalsWhenLastUsageUnavailable(t *testing.T) {
+	t.Parallel()
 	tracker := telemetry.NewTracker(func() time.Time { return time.UnixMilli(60_000) })
 	d := &Daemon{
 		computerID:       "comp-1",
@@ -502,6 +509,7 @@ func TestRunModelInvokeCreditsTotalsWhenLastUsageUnavailable(t *testing.T) {
 }
 
 func TestHandleSystemTelemetryCommandNegotiatesPinnedRetrievalSource(t *testing.T) {
+	t.Parallel()
 	pinned := uint64(750_000_000)
 	provider := &fakeSystemTelemetry{
 		snapshot: wire.SystemTelemetrySnapshot{
@@ -619,6 +627,7 @@ func TestHandleSystemTelemetryCommandNegotiatesPinnedRetrievalSource(t *testing.
 }
 
 func TestObserveOperationTelemetryPropagatesStructuredEngineToPerfRollup(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 25, 18, 0, 0, 0, time.UTC)
 	collector := telemetry.NewCollector(telemetry.Options{
 		Now:            func() time.Time { return now },

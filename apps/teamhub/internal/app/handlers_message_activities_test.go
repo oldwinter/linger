@@ -9,6 +9,7 @@ import (
 )
 
 func TestMessageActivitiesRequireSession(t *testing.T) {
+	t.Parallel()
 	response := httptest.NewRecorder()
 	context, _ := gin.CreateTestContext(response)
 	context.Request = httptest.NewRequest(http.MethodGet, "/v0/rooms/room-1/messages/message-1/activities", nil)
@@ -21,6 +22,7 @@ func TestMessageActivitiesRequireSession(t *testing.T) {
 }
 
 func TestRunActivitiesRequireSession(t *testing.T) {
+	t.Parallel()
 	response := httptest.NewRecorder()
 	context, _ := gin.CreateTestContext(response)
 	context.Request = httptest.NewRequest(http.MethodGet, "/v0/rooms/room-1/runs/run-1/activities", nil)

@@ -136,6 +136,7 @@ func buildScreenshotMultipartRequest(t *testing.T, metadata map[string]any, file
 }
 
 func TestPostAgentComputerProgressScreenshotSuccess(t *testing.T) {
+	t.Parallel()
 	jpegBytes := []byte{0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0x00}
 	sum := sha256.Sum256(jpegBytes)
 	digest := hex.EncodeToString(sum[:])
@@ -182,6 +183,7 @@ func TestPostAgentComputerProgressScreenshotSuccess(t *testing.T) {
 }
 
 func TestPostAgentComputerProgressScreenshotRejectsCaptionAndThreadFields(t *testing.T) {
+	t.Parallel()
 	jpegBytes := []byte{0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10}
 	sum := sha256.Sum256(jpegBytes)
 	digest := hex.EncodeToString(sum[:])
@@ -220,6 +222,7 @@ func TestPostAgentComputerProgressScreenshotRejectsCaptionAndThreadFields(t *tes
 }
 
 func TestPostAgentComputerProgressScreenshotRateLimited(t *testing.T) {
+	t.Parallel()
 	jpegBytes := []byte{0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10}
 	sum := sha256.Sum256(jpegBytes)
 	digest := hex.EncodeToString(sum[:])
@@ -254,6 +257,7 @@ func TestPostAgentComputerProgressScreenshotRateLimited(t *testing.T) {
 }
 
 func TestPostAgentComputerProgressScreenshotRejectsNonImageMagic(t *testing.T) {
+	t.Parallel()
 	htmlBytes := []byte("<html><script>alert(1)</script></html>")
 	sum := sha256.Sum256(htmlBytes)
 	digest := hex.EncodeToString(sum[:])
@@ -288,6 +292,7 @@ func TestPostAgentComputerProgressScreenshotRejectsNonImageMagic(t *testing.T) {
 }
 
 func TestPostAgentComputerProgressScreenshotCleansUpOnDigestMismatch(t *testing.T) {
+	t.Parallel()
 	jpegBytes := []byte{0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10}
 	wrongSum := sha256.Sum256([]byte("different"))
 	wrongDigest := hex.EncodeToString(wrongSum[:])
@@ -322,6 +327,7 @@ func TestPostAgentComputerProgressScreenshotCleansUpOnDigestMismatch(t *testing.
 }
 
 func TestPostAgentComputerProgressScreenshotPayloadTooLarge(t *testing.T) {
+	t.Parallel()
 	jpegBytes := []byte{0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10}
 	sum := sha256.Sum256(jpegBytes)
 	digest := hex.EncodeToString(sum[:])

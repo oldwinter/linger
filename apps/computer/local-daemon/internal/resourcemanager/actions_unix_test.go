@@ -15,6 +15,7 @@ import (
 )
 
 func TestResourceManagerHelperSleeper(t *testing.T) {
+	t.Parallel()
 	if os.Getenv("LINGERX_RM_TEST_SLEEPER") != "1" {
 		return
 	}
@@ -23,6 +24,7 @@ func TestResourceManagerHelperSleeper(t *testing.T) {
 }
 
 func TestLiveUnixScanAndSafeBirthTimeTermination(t *testing.T) {
+	t.Parallel()
 	// Spawn a benign child process tagged as an ended operation of the current
 	// test process (using a live owner PID so concurrent ReapStaleOrphans tests
 	// in sibling packages never reap this fixture mid-test, and using the test

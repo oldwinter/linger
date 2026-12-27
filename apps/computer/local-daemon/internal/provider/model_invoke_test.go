@@ -19,6 +19,7 @@ import (
 )
 
 func TestModelInvokeTimeoutAllowsWikiRefreshDeadline(t *testing.T) {
+	t.Parallel()
 	if got := modelInvokeTimeout(4 * time.Hour); got != 4*time.Hour {
 		t.Fatalf("four-hour invocation was shortened to %s", got)
 	}
@@ -51,6 +52,7 @@ func disabledFeatures(args []string) []string {
 }
 
 func TestCodexModelInvokeArgsPinEffortIsolationAndNoPrompt(t *testing.T) {
+	t.Parallel()
 	args := codexModelInvokeArgs(ModelInvokeStructured, "low", "", "/tmp/call/work", "/tmp/call/schema.json", "/tmp/call/last.txt")
 	if args[0] != "exec" || !slices.Contains(args, "--skip-git-repo-check") || !slices.Contains(args, "--ephemeral") ||
 		!slices.Contains(args, "--ignore-rules") || argValue(args, "--sandbox") != "read-only" ||
@@ -110,6 +112,7 @@ func TestCodexModelInvokeArgsPinEffortIsolationAndNoPrompt(t *testing.T) {
 }
 
 func TestCodexModelInvokeAvoidsUnknownDisableFlagsOnOlderCodex(t *testing.T) {
+	t.Parallel()
 	// Codex 0.150.1 rejects unknown --disable names (such as sleep_tool) at
 	// startup while ignoring unknown -c features.<name>=false overrides.
 	fixture := newCodexInvokeFixture(t, func(_ context.Context, command *exec.Cmd) error {
@@ -140,6 +143,7 @@ func TestCodexModelInvokeAvoidsUnknownDisableFlagsOnOlderCodex(t *testing.T) {
 }
 
 func TestClaudeModelInvokeArgsDisableToolsAndCustomizations(t *testing.T) {
+	t.Parallel()
 	schema := json.RawMessage(`{"type":"object"}`)
 	args := claudeModelInvokeArgs(ModelInvokeStructured, "low", "claude-sonnet-4-6", schema)
 	for _, flag := range []string{"-p", "--safe-mode", "--strict-mcp-config", "--no-session-persistence", "--disable-slash-commands"} {
@@ -245,6 +249,7 @@ func structuredRequest() ModelInvokeRequest {
 }
 
 func TestModelInvokerRunsCodexInATemporaryDirectoryWithPromptOnStdin(t *testing.T) {
+	t.Parallel()
 	var workDir, scratchDir, codexHome string
 	fixture := newCodexInvokeFixture(t, func(_ context.Context, command *exec.Cmd) error {
 		environment := environmentMap(command)
@@ -312,6 +317,7 @@ func TestModelInvokerRunsCodexInATemporaryDirectoryWithPromptOnStdin(t *testing.
 }
 
 func TestModelInvokerBoundsTheReply(t *testing.T) {
+	t.Parallel()
 	fixture := newCodexInvokeFixture(t, func(_ context.Context, command *exec.Cmd) error {
 		return os.WriteFile(argValue(command.Args, "-o"), make([]byte, ModelInvokeMaxTextBytes+1), 0o600)
 	})
@@ -327,6 +333,7 @@ func TestModelInvokerBoundsTheReply(t *testing.T) {
 }
 
 func TestModelInvokerClassifiesFailures(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		stderr, event, outcome string
 	}{
@@ -373,6 +380,7 @@ func TestModelInvokerClassifiesFailures(t *testing.T) {
 const modelNotFoundEvent = `{"type":"turn.failed","error":{"message":"{\"type\":\"error\",\"status\":400,\"error\":{\"type\":\"invalid_request_error\",\"message\":\"The 'gpt-builtin' model is not supported when using Codex with a ChatGPT account.\",\"code\":\"model_not_found\"}}"}}`
 
 func TestModelInvokerReportsAnUnavailableModelReadably(t *testing.T) {
+	t.Parallel()
 	fixture := newCodexInvokeFixture(t, func(_ context.Context, command *exec.Cmd) error {
 		_, _ = io.WriteString(command.Stdout, modelNotFoundEvent+"\n")
 		return errors.New("exit status 1")
@@ -403,6 +411,7 @@ func withDefaultModel(fixture *codexInvokeFixture, model string) {
 }
 
 func TestCodexModelInvokeRunsTheCatalogDefaultWhenConfigNamesNoModel(t *testing.T) {
+	t.Parallel()
 	// Without -m, Codex runs its built-in default, which this account rejects.
 	var args []string
 	fixture := newCodexInvokeFixture(t, func(_ context.Context, command *exec.Cmd) error {
@@ -459,6 +468,7 @@ func TestCodexModelInvokeRunsTheCatalogDefaultWhenConfigNamesNoModel(t *testing.
 }
 
 func TestModelInvokerReportsTimeoutAndCancellation(t *testing.T) {
+	t.Parallel()
 	block := func(ctx context.Context, _ *exec.Cmd) error {
 		<-ctx.Done()
 		return ctx.Err()
@@ -477,6 +487,7 @@ func TestModelInvokerReportsTimeoutAndCancellation(t *testing.T) {
 }
 
 func TestModelInvokerWorkspaceModeRoundTripsFiles(t *testing.T) {
+	t.Parallel()
 	fixture := newCodexInvokeFixture(t, func(_ context.Context, command *exec.Cmd) error {
 		input, err := os.ReadFile(filepath.Join(command.Dir, "raw", "notes.md"))
 		if err != nil || string(input) != "notes" {
@@ -545,6 +556,7 @@ func TestModelInvokerWorkspaceModeRoundTripsFiles(t *testing.T) {
 }
 
 func TestModelInvokerRejectsUnsupportedOrMissingRuntimes(t *testing.T) {
+	t.Parallel()
 	called := false
 	fixture := newCodexInvokeFixture(t, func(context.Context, *exec.Cmd) error { called = true; return nil })
 	request := structuredRequest()
@@ -568,6 +580,7 @@ func TestModelInvokerRejectsUnsupportedOrMissingRuntimes(t *testing.T) {
 }
 
 func TestClaudeInvokeOutputReadsStructuredResultAndUsage(t *testing.T) {
+	t.Parallel()
 	var output native.ClaudeStreamResult
 	encoded := `{"type":"result","is_error":false,"result":"","structured_output":{"answer":"ok"},` +
 		`"usage":{"input_tokens":30,"cache_read_input_tokens":5,"output_tokens":4},"modelUsage":{"claude-fixture":{}}}`
@@ -602,6 +615,7 @@ func TestClaudeInvokeOutputReadsStructuredResultAndUsage(t *testing.T) {
 }
 
 func TestCodexInvokeEventsSkipOversizedLines(t *testing.T) {
+	t.Parallel()
 	events := &codexInvokeEvents{}
 	long := `{"type":"item.completed","item":{"text":"` + strings.Repeat("x", modelInvokeMaxEventLineBytes) + `"}}`
 	for _, chunk := range []string{long[:100], long[100:] + "\n" + `{"type":"turn.completed","usage":{"input_tokens":1,`, `"output_tokens":2}}` + "\n"} {
@@ -615,6 +629,7 @@ func TestCodexInvokeEventsSkipOversizedLines(t *testing.T) {
 }
 
 func TestModelInvokerPreservesUsageAndModelOnFailures(t *testing.T) {
+	t.Parallel()
 	t.Run("codex_failed_after_turn_completed", func(t *testing.T) {
 		fixture := newCodexInvokeFixture(t, func(_ context.Context, command *exec.Cmd) error {
 			_, _ = io.WriteString(command.Stdout, `{"type":"turn.completed","usage":{"input_tokens":500,"cached_input_tokens":300,"output_tokens":40,"reasoning_output_tokens":15}}`+"\n")
@@ -680,6 +695,7 @@ func TestModelInvokerPreservesUsageAndModelOnFailures(t *testing.T) {
 }
 
 func TestCodexInvokeSandboxConfigKeepsWindowsUnelevated(t *testing.T) {
+	t.Parallel()
 	if args := codexInvokeSandboxConfig("windows"); !slices.Equal(args, []string{"--config", `windows.sandbox="unelevated"`}) {
 		t.Fatalf("windows args = %q", args)
 	}
@@ -689,6 +705,7 @@ func TestCodexInvokeSandboxConfigKeepsWindowsUnelevated(t *testing.T) {
 }
 
 func TestClaudeModelInvokeDisablesNonessentialTrafficAndPreservesOverride(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	claudeDir := filepath.Join(home, ".claude")
 	if err := os.MkdirAll(claudeDir, 0o700); err != nil {
@@ -754,6 +771,7 @@ func TestClaudeModelInvokeDisablesNonessentialTrafficAndPreservesOverride(t *tes
 }
 
 func TestModelInvokerClampsCodexNoneEffortAndKeepsSupported(t *testing.T) {
+	t.Parallel()
 	codexModels := []RuntimeModel{
 		{
 			ID:                     "gpt-with-none",
@@ -832,6 +850,7 @@ func TestModelInvokerClampsCodexNoneEffortAndKeepsSupported(t *testing.T) {
 }
 
 func TestModelInvokerNormalizesCodexEfforts(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name      string
 		model     RuntimeModel
@@ -912,6 +931,7 @@ func TestModelInvokerNormalizesCodexEfforts(t *testing.T) {
 }
 
 func TestModelInvokerRunsClaudeWithNoneEffort(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	claudeDir := filepath.Join(home, ".claude")
 	if err := os.MkdirAll(claudeDir, 0o700); err != nil {
@@ -952,6 +972,7 @@ func TestModelInvokerRunsClaudeWithNoneEffort(t *testing.T) {
 }
 
 func TestModelInvokerClampsClaudeEfforts(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	claudeDir := filepath.Join(home, ".claude")
 	if err := os.MkdirAll(claudeDir, 0o700); err != nil {
@@ -1108,6 +1129,7 @@ func TestModelInvokerClampsClaudeEfforts(t *testing.T) {
 }
 
 func TestModelInvokerStableWorkDirReusedOnlyForNonWorkspaceCalls(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	claudeDir := filepath.Join(home, ".claude")
 	if err := os.MkdirAll(claudeDir, 0o700); err != nil {
@@ -1162,6 +1184,7 @@ func TestModelInvokerStableWorkDirReusedOnlyForNonWorkspaceCalls(t *testing.T) {
 }
 
 func TestModelInvokerReusesFixedEmptyWorkDirAcrossConcurrentNonWorkspaceCalls(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	claudeDir := filepath.Join(home, ".claude")
 	if err := os.MkdirAll(claudeDir, 0o700); err != nil {
@@ -1253,6 +1276,7 @@ func TestModelInvokerReusesFixedEmptyWorkDirAcrossConcurrentNonWorkspaceCalls(t 
 }
 
 func TestModelInvokerPrepareTempRetainWithoutTempBase(t *testing.T) {
+	t.Parallel()
 	root, retain, cleanup, err := (ModelInvoker{}).prepareTemp()
 	if err != nil {
 		t.Fatalf("prepareTemp: %v", err)
@@ -1274,6 +1298,7 @@ func TestModelInvokerPrepareTempRetainWithoutTempBase(t *testing.T) {
 }
 
 func TestClaudeModelInvokeStreamingOnlyWhenOnDeltaProvided(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	claudeDir := filepath.Join(home, ".claude")
 	if err := os.MkdirAll(claudeDir, 0o700); err != nil {

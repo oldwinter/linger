@@ -505,6 +505,10 @@ func atomicWriteContainedFile(rootDir, relPath string, data []byte, perm os.File
 	return atomicWriteFileDirect(parentAbs, filepath.Base(fullTarget), data, perm)
 }
 
+var syncAtomicFile = func(f *os.File) error {
+	return f.Sync()
+}
+
 func atomicWriteFileDirect(parentDir, fileName string, data []byte, perm os.FileMode) error {
 	tmp, err := os.CreateTemp(parentDir, ".linger-tmp-*")
 	if err != nil {
@@ -524,7 +528,7 @@ func atomicWriteFileDirect(parentDir, fileName string, data []byte, perm os.File
 	if _, err := tmp.Write(data); err != nil {
 		return err
 	}
-	if err := tmp.Sync(); err != nil {
+	if err := syncAtomicFile(tmp); err != nil {
 		return err
 	}
 	if err := tmp.Close(); err != nil {

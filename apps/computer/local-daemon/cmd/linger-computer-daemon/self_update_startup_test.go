@@ -14,6 +14,7 @@ import (
 // An upgraded daemon that exits before it reads its confirmation marker must
 // still return to the previous bundle instead of crash-looping on the new one.
 func TestUnconfirmedUpgradeRollsBackBeforeDaemonInitialization(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("self-update is not supported on Windows")
 	}
@@ -39,6 +40,7 @@ func TestUnconfirmedUpgradeRollsBackBeforeDaemonInitialization(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			root := t.TempDir()
 			daemon := filepath.Join(root, "lib-new", "daemon", "linger-computer-daemon")
 			// Link rather than copy: macOS scans every new executable inode on

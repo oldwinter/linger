@@ -11,7 +11,7 @@ import {
 import { useEffect, useRef } from "react";
 import { createMemoryRouter, Outlet } from "react-router";
 import { RouterProvider } from "react-router/dom";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import {
@@ -32,15 +32,6 @@ import {
 import { RoomSurface } from "../room-surface";
 import "../task-sidebar/room-task-sidebar";
 import { shouldOverlayBtwCabin } from "./use-room-btw-cabin";
-
-vi.mock("@/features/teamhub/event-transport", async (importOriginal) => {
-  const actual =
-    await importOriginal<typeof import("@/features/teamhub/event-transport")>();
-  return {
-    ...actual,
-    subscribeRoomEvents: () => ({ close: () => {} }),
-  };
-});
 
 describe("RoomSurface /btw Side Cabin coordination (#938, #1193)", () => {
   const originalInnerWidth = window.innerWidth;

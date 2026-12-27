@@ -88,6 +88,7 @@ func fakeInstaller(mode string) func(string) *exec.Cmd {
 }
 
 func TestWindowsInstallerFixture(t *testing.T) {
+	t.Parallel()
 	for i, arg := range os.Args {
 		if arg != "--" {
 			continue
@@ -121,6 +122,7 @@ func TestWindowsInstallerFixture(t *testing.T) {
 }
 
 func TestWindowsStagerRunsTheRenderedInstallerOnDownloadedFiles(t *testing.T) {
+	t.Parallel()
 	release := serveWindowsRelease(t, nil)
 	stager := WindowsStager{Command: fakeInstaller("record")}
 	prepared, err := stager.Prepare(context.Background(), release.request)
@@ -144,6 +146,7 @@ func TestWindowsStagerRunsTheRenderedInstallerOnDownloadedFiles(t *testing.T) {
 }
 
 func TestWindowsStagerTreatsAnInstallerThatLeavesTheDaemonRunningAsFailure(t *testing.T) {
+	t.Parallel()
 	release := serveWindowsRelease(t, nil)
 	stager := WindowsStager{Command: fakeInstaller("success")}
 	prepared, err := stager.Prepare(context.Background(), release.request)
@@ -157,6 +160,7 @@ func TestWindowsStagerTreatsAnInstallerThatLeavesTheDaemonRunningAsFailure(t *te
 }
 
 func TestWindowsStagerRemovesDownloadsWhenInstallerCannotStart(t *testing.T) {
+	t.Parallel()
 	release := serveWindowsRelease(t, nil)
 	stager := WindowsStager{Command: func(string) *exec.Cmd { return exec.Command(filepath.Join(t.TempDir(), "missing-installer")) }}
 	prepared, err := stager.Prepare(context.Background(), release.request)
@@ -173,6 +177,7 @@ func TestWindowsStagerRemovesDownloadsWhenInstallerCannotStart(t *testing.T) {
 }
 
 func TestWindowsStagerLeavesTheInstallerRunningWhenTheDaemonStops(t *testing.T) {
+	t.Parallel()
 	release := serveWindowsRelease(t, nil)
 	stager := WindowsStager{Command: fakeInstaller("sleep")}
 	prepared, err := stager.Prepare(context.Background(), release.request)
@@ -190,6 +195,7 @@ func TestWindowsStagerLeavesTheInstallerRunningWhenTheDaemonStops(t *testing.T) 
 }
 
 func TestWindowsStagerRejectsAnInstallerForAnotherRelease(t *testing.T) {
+	t.Parallel()
 	cases := map[string]func(metadata map[string]any){
 		"other app": func(metadata map[string]any) {
 			metadata["targets"].(map[string]any)["win32-x64"].(map[string]map[string]any)["app"]["sha256"] = buildSHA("other")
@@ -216,6 +222,7 @@ func TestWindowsStagerRejectsAnInstallerForAnotherRelease(t *testing.T) {
 }
 
 func TestWindowsStagerExtractsVerifiedEmbeddedInstallerWithoutNetworkScriptFetch(t *testing.T) {
+	t.Parallel()
 	depsContent := []byte("deps archive")
 	depsSHA := buildSHAOf(depsContent)
 	depsName := "deps-win32-x64-" + depsSHA + ".tar.gz"

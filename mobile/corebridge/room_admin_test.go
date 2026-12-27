@@ -73,6 +73,7 @@ func (f *fakeRoomInspectClient) GetRoomContextTelemetry(_ context.Context, roomI
 }
 
 func TestInspectRoomConcurrentlyReportsPartialFailuresAndIgnores404TeamMd(t *testing.T) {
+	t.Parallel()
 	tok := "tok_abc"
 	client := &fakeRoomInspectClient{
 		baseURL: "https://teamhub.example.com:8443",
@@ -129,6 +130,7 @@ func TestInspectRoomConcurrentlyReportsPartialFailuresAndIgnores404TeamMd(t *tes
 }
 
 func TestInspectRoomConcurrentlyReportsNon404TeamMdError(t *testing.T) {
+	t.Parallel()
 	client := &fakeRoomInspectClient{
 		roomErr:   errors.New("room unavailable"),
 		teamMdErr: &api.APIError{StatusCode: http.StatusInternalServerError, Code: "INTERNAL", Message: "boom"},
@@ -143,6 +145,7 @@ func TestInspectRoomConcurrentlyReportsNon404TeamMdError(t *testing.T) {
 }
 
 func TestBuildRoomHistoryShareURL(t *testing.T) {
+	t.Parallel()
 	tok := "abc123"
 	if got := buildRoomHistoryShareURL("https://hub.linger.dev/api", api.RoomHistoryShare{Token: &tok}); got != "https://hub.linger.dev/shared-room-history#abc123" {
 		t.Fatalf("unexpected full url %q", got)
@@ -254,6 +257,7 @@ func startConnectedFakeServerRuntime(t *testing.T) (*Runtime, *testutil.FakeServ
 }
 
 func TestRoomAdminActionsAgainstFakeServer(t *testing.T) {
+	t.Parallel()
 	rt, srv, proxyEndpoints, proxyMu := startConnectedFakeServerRuntime(t)
 	roomID := srv.Rooms[0].ID
 
@@ -353,6 +357,7 @@ func TestRoomAdminActionsAgainstFakeServer(t *testing.T) {
 }
 
 func TestRoomSectionOrganizeActionsAndValidation(t *testing.T) {
+	t.Parallel()
 	rt := startDemoRuntime(t)
 
 	// Create two custom sections, first with an initial room.
@@ -482,6 +487,7 @@ func TestRoomSectionOrganizeActionsAndValidation(t *testing.T) {
 }
 
 func TestRoomAdminDemoModeRoundTrip(t *testing.T) {
+	t.Parallel()
 	rt := startDemoRuntime(t)
 
 	// Inspect demo room
@@ -532,6 +538,7 @@ func TestRoomAdminDemoModeRoundTrip(t *testing.T) {
 }
 
 func TestRoomAdminDisconnectedAndInvalidPayloads(t *testing.T) {
+	t.Parallel()
 	rt, err := Start(nil, nil)
 	if err != nil {
 		t.Fatalf("Start: %v", err)
