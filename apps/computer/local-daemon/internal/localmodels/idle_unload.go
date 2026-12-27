@@ -432,6 +432,9 @@ func (l *Library) releaseLeasesLocked(leased []string, updateLastUsed bool) (han
 			l.wg.Done()
 		}
 		for _, item := range handoff.deferred {
+			if item.releaseSwapUnload != nil {
+				l.clearUnloadingLocked(item.action.Model)
+			}
 			if item.overlayID != 0 {
 				l.clearEngineUpgradeOverlayLocked(item.action.Model, item.overlayID)
 				delete(l.jobs, item.action.Model)
@@ -524,6 +527,9 @@ func (l *Library) dispatchIdleHandoff(handoff leaseIdleHandoff) {
 			if i < len(deferredStarted) && deferredStarted[i] {
 				continue
 			}
+			if item.releaseSwapUnload != nil {
+				item.releaseSwapUnload()
+			}
 			if item.overlayID != 0 {
 				l.releasePreclaimedEngineUpgrade(item.action.Model, item.overlayID)
 			}
@@ -549,10 +555,12 @@ func (l *Library) dispatchIdleHandoff(handoff leaseIdleHandoff) {
 	}
 	deferredStarted = make([]bool, len(handoff.deferred))
 	for i, item := range handoff.deferred {
-		if item.overlayID != 0 {
+		if item.notifyTeardown || item.overlayID != 0 {
 			l.notifyBeforeModelTeardown()
 			l.notifyPrefixWarmupInvalidatedModels(item.invalidated)
-			l.publishEngineUpgradeSnapshot(true)
+			if item.overlayID != 0 {
+				l.publishEngineUpgradeSnapshot(true)
+			}
 		}
 		deferredStarted[i] = true
 		l.launchPreparedDeferredEngineUpgrade(item)
@@ -913,6 +921,9 @@ func (l *Library) idleUnloadBlockReasonLocked(id string) string {
 	if _, running := l.jobs[id]; running {
 		return "model_busy"
 	}
+	if l.loadReservationHeldLocked(id) {
+		return "model_busy"
+	}
 	if _, probing := l.probes[id]; probing {
 		return "model_busy"
 	}
@@ -1101,6 +1112,7 @@ func (l *Library) UnloadIdleModels(ctx context.Context, targetModelID string) Id
 				}
 				return false
 			}
+			unloadLoadEpoch := l.loadCommitEpoch[modelID]
 			l.mu.Unlock()
 			defer releaseUnload()
 
@@ -1142,7 +1154,7 @@ func (l *Library) UnloadIdleModels(ctx context.Context, targetModelID string) Id
 				// Retain l.unloading[modelID] AND ensure.turn across final state
 				// writeback and pi-profile sync so a concurrent EnsureLoaded cannot
 				// reload modelID and then be overwritten by stale unloaded state.
-				l.finalizeUnloadedModels(map[string]struct{}{modelID: {}})
+				l.finalizeUnloadedModelsWithLoadEpoch(map[string]uint64{modelID: unloadLoadEpoch})
 				unloadedIDs[modelID] = struct{}{}
 				report.Confirmed++
 				if targetRow.MemoryBytes <= math.MaxInt64 {

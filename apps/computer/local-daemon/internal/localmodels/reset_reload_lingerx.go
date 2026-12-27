@@ -83,6 +83,10 @@ func (l *Library) reloadAndWaitLoadedInternal(
 		l.mu.Unlock()
 		return PresetReloadResult{}, errLibraryClosed
 	}
+	if l.hasPendingOrActiveEngineUpgradeLocked(id) || (l.jobs[id] != nil && l.jobs[id].action.Name == ActionUpgradeEngine) {
+		l.mu.Unlock()
+		return PresetReloadResult{}, &LocalModelLoadError{Code: CodeModelBusy, ModelID: id}
+	}
 	since := l.commits
 	known := l.current != nil
 	// Explicit reload fences any pending automatic restart at admission.
@@ -216,7 +220,7 @@ func (l *Library) runSupervisedReload(ctx, budget context.Context, id string, si
 		GenAllocated: true,
 	}
 	l.mu.Lock()
-	reservation, reservationOK := l.tryAcquireLoadReservationLocked(id, "manual")
+	reservation, reservationOK := l.tryAcquireLoadReservationForModelLocked(id, "manual")
 	l.mu.Unlock()
 	reservationWait := !reservationOK
 	outcomeCh := make(chan error, 1)
@@ -244,6 +248,12 @@ func (l *Library) runSupervisedReload(ctx, budget context.Context, id string, si
 
 	go func() {
 		defer l.wg.Done()
+		defer func() {
+			if r := recover(); r != nil {
+				slog.Error("local_models.reload_worker_panic", "model", id, "panic", redact.Text(fmt.Sprint(r)))
+				finish(&LocalModelLoadError{Code: CodeLoadFailed, ModelID: id})
+			}
+		}()
 		defer l.leavePreLaunch()
 		reservationTransferred := false
 		defer func() {
@@ -252,7 +262,7 @@ func (l *Library) runSupervisedReload(ctx, budget context.Context, id string, si
 			}
 		}()
 		if reservationWait {
-			if !l.waitForLoadReservation(attemptCtx, id, "manual", &reservation) {
+			if !l.waitForLoadReservationAndUnload(attemptCtx, id, "manual", &reservation) {
 				if err := checkAttemptCancelled(); err != nil {
 					finish(err)
 					return
@@ -324,6 +334,11 @@ func (l *Library) runSupervisedReload(ctx, budget context.Context, id string, si
 		refreshOnRefusal := false
 		const forceBypassLeases = false
 		l.mu.Lock()
+		if l.hasPendingOrActiveEngineUpgradeLocked(action.Model) || l.jobs[action.Model] != nil {
+			l.mu.Unlock()
+			finish(&LocalModelLoadError{Code: CodeModelBusy, ModelID: id})
+			return
+		}
 		needsReset := l.needsUnloadBeforeLoadLocked(action.Model)
 		releaseReload, reserveErr := l.tryReserveUnloadLocked([]string{action.Model}, forceBypassLeases)
 		if reserveErr != nil {
@@ -369,10 +384,10 @@ func (l *Library) runSupervisedReload(ctx, budget context.Context, id string, si
 			slog.Info("local_models.action_finished", "action", ActionUnload, "model", action.Model,
 				"exit_code", exitCode, "refused", unloadRefusal != nil, "reason", "reset_before_reload")
 			if unloadRefusal != nil {
-				clearReloadTransition()
 				if attemptCtx.Err() == nil {
-					l.Refresh(attemptCtx)
+					l.refreshAfterModelTransition(attemptCtx, action.Model)
 				}
+				clearReloadTransition()
 				finish(l.reloadRefusalError(id, unloadRefusal))
 				return
 			}
@@ -392,9 +407,11 @@ func (l *Library) runSupervisedReload(ctx, budget context.Context, id string, si
 		output, err := l.jobOutput()
 		if err != nil {
 			slog.Warn("local_models.job_output_failed", "action", action.Name, "error", err)
+			if refreshOnRefusal && attemptCtx.Err() == nil {
+				l.refreshAfterModelTransition(attemptCtx, action.Model)
+			}
 			clearReloadTransition()
 			if refreshOnRefusal && attemptCtx.Err() == nil {
-				l.Refresh(attemptCtx)
 				l.runtimeChanged()
 			}
 			finish(&LocalModelLoadError{Code: CodeToolFailed, ModelID: id})
@@ -437,9 +454,11 @@ func (l *Library) runSupervisedReload(ctx, budget context.Context, id string, si
 			_ = output.Close()
 			_ = os.Remove(output.Name())
 			slog.Warn("local_models.job_start_failed", "action", action.Name, "error", err)
+			if refreshOnRefusal && attemptCtx.Err() == nil {
+				l.refreshAfterModelTransition(attemptCtx, action.Model)
+			}
 			clearReloadTransition()
 			if refreshOnRefusal && attemptCtx.Err() == nil {
-				l.Refresh(attemptCtx)
 				l.runtimeChanged()
 			}
 			finish(&LocalModelLoadError{Code: CodeToolFailed, ModelID: id})
@@ -483,6 +502,12 @@ func (l *Library) runSupervisedReload(ctx, budget context.Context, id string, si
 		reloadTransitionTransferred = true
 		go func() {
 			defer l.wg.Done()
+			defer func() {
+				if r := recover(); r != nil {
+					slog.Error("local_models.reload_supervisor_panic", "model", action.Model, "panic", redact.Text(fmt.Sprint(r)))
+					finish(&LocalModelLoadError{Code: CodeLoadFailed, ModelID: action.Model})
+				}
+			}()
 			l.superviseReloadJob(action, events, ended, refreshOnRefusal, finish, reservation, releaseReload, presetGen, validatedPreset)
 		}()
 	}()
@@ -578,14 +603,22 @@ func (l *Library) superviseReloadJob(
 			fn()
 		}
 	}
+	var jobPtr *job
 	defer func() {
+		if jobPtr != nil {
+			l.mu.Lock()
+			if l.jobs[action.Model] == jobPtr {
+				delete(l.jobs, action.Model)
+				l.jobEnded[action.Model] = l.commits
+			}
+			l.mu.Unlock()
+		}
 		clearReloadTransition()
 		l.releaseLoadReservation(reservation)
 	}()
 	answered := false
 	accepted := false
 	var initialRefusal *wire.LocalModelActionRefusal
-	var jobPtr *job
 	markOutcome := func(refusal *wire.LocalModelActionRefusal) {
 		if answered {
 			return
@@ -598,7 +631,11 @@ func (l *Library) superviseReloadJob(
 			l.mu.Lock()
 			l.cancelProbeLocked(action.Model)
 			l.cancelPrefixWarmupLocked(action.Model)
-			l.jobs[action.Model] = jobPtr
+			if l.jobs[action.Model] == nil {
+				l.jobs[action.Model] = jobPtr
+			} else {
+				jobPtr = nil
+			}
 			delete(l.causes, action.Model)
 			l.mu.Unlock()
 		}
@@ -702,9 +739,11 @@ func (l *Library) superviseReloadJob(
 	slog.Info("local_models.job_finished", attrs...)
 
 	if !accepted {
+		if refreshOnRefusal {
+			l.refreshAfterModelTransition(l.ctx, action.Model)
+		}
 		clearReloadTransition()
 		if refreshOnRefusal {
-			l.Refresh(l.ctx)
 			l.runtimeChanged()
 		}
 		finish(jobErr)
@@ -712,15 +751,19 @@ func (l *Library) superviseReloadJob(
 	}
 
 	l.mu.Lock()
-	if l.jobs[action.Model] == jobPtr {
+	if jobPtr != nil && l.jobs[action.Model] == jobPtr {
 		delete(l.jobs, action.Model)
+		jobPtr = nil
 	}
 	l.downloadTracker.clear(action.Model)
 	l.jobEnded[action.Model] = l.commits
 	l.evictThinkingControlsForModelLocked(action.Model)
+	l.cancelProbeLocked(action.Model)
+	prober := l.prober
 	if succeeded {
 		delete(l.piInstances, action.Model)
 		l.touchActivityLocked(action.Model)
+		l.bumpLoadCommitEpochLocked(action.Model)
 	}
 	if errorEvent != nil {
 		if cause := errorEvent.cause(); cause != nil {
@@ -728,6 +771,9 @@ func (l *Library) superviseReloadJob(
 		}
 	}
 	l.mu.Unlock()
+	if prober != nil && prober.cache != nil {
+		prober.cache.delete(action.Model)
+	}
 
 	if succeeded {
 		l.FreezeLoadedPresetIfGeneration(action.Model, presetGen, validatedPreset)
@@ -739,18 +785,17 @@ func (l *Library) superviseReloadJob(
 			}
 		}
 	}
-	snap := l.Refresh(l.ctx)
+	snap := l.refreshAfterModelTransition(l.ctx, action.Model)
 	clearReloadTransition()
 	// Explicit reload success resets the crash breaker only after the
 	// settled refresh confirms "loaded" (the helper re-checks under mu).
 	if succeeded {
 		l.mu.Lock()
 		resetLogs := l.crashAutoRestartOnManualLoadSuccessLocked(action.Model)
-		stopGen := l.stopGen
 		l.mu.Unlock()
 		emitCrashLogEntries(resetLogs)
 		if snap.Available {
-			l.reconcilePrefixWarmups(&snap, stopGen)
+			l.reconcilePostTransitionPrefixWarmup(action.Model)
 		}
 	}
 	l.runtimeChanged()

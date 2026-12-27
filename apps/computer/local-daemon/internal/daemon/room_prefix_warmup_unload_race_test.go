@@ -2,6 +2,10 @@ package daemon
 
 import (
 	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -679,4 +683,420 @@ func TestRoomPrefixWarmupDeniedAfterStaleRefreshLandsPostUnload(t *testing.T) {
 	if poisoned {
 		t.Fatalf("roomWarmupWarmed[%q] was poisoned after fenced stale Refresh", piModel)
 	}
+}
+
+func makeRoomWarmupUpgradeStatusJSON(modelID, piModel, state string, upgradeAvailable bool) []byte {
+	row := map[string]any{
+		"id":             modelID,
+		"name":           modelID,
+		"description":    "Test model.",
+		"quant":          "Q4_K_M",
+		"pi_model":       piModel,
+		"engine":         "polystrata",
+		"engine_label":   "PolyStrata 0.2.20 · CUDA",
+		"state":          state,
+		"context_tokens": 65536,
+		"download_bytes": uint64(4 << 30),
+		"memory_bytes":   uint64(4 << 30),
+		"concurrency":    1,
+		"pool":           "unified",
+		"fit":            "unified",
+		"availability":   map[string]any{"downloadable": true},
+		"engine_update": map[string]any{
+			"available":   upgradeAvailable,
+			"upgradeable": upgradeAvailable,
+		},
+	}
+	if state == "loaded" {
+		row["endpoint"] = map[string]any{
+			"base_url":      "http://127.0.0.1:18911/v1",
+			"gateway_model": "localmodels-library/" + modelID,
+		}
+	}
+	doc := map[string]any{
+		"schema":       "localmodels.library-status/v1",
+		"tool_version": "0.9.0",
+		"observed_at":  "2026-12-27T08:00:00Z",
+		"host": map[string]any{
+			"platform":        "linux",
+			"arch":            "x86_64",
+			"os_label":        "Ubuntu 24.04",
+			"engine_label":    "PolyStrata",
+			"ram_total_bytes": uint64(24 << 30),
+			"disk_free_bytes": uint64(500 << 30),
+			"gpus":            []any{},
+		},
+		"pools": []any{
+			map[string]any{"id": "unified", "kind": "unified", "total_bytes": uint64(24 << 30), "used_bytes": uint64(0), "holders": []any{}},
+		},
+		"models": []any{row},
+	}
+	raw, _ := json.Marshal(doc)
+	return raw
+}
+
+func newRoomWarmupFakeUpgradeTool(t *testing.T, modelID, mode string) (*localmodels.Tool, string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell upgrade fixture runs on Unix")
+	}
+	root := t.TempDir()
+	stateDir := filepath.Join(root, "state")
+	baseDir := filepath.Join(root, "models")
+	modDir := filepath.Join(root, "site")
+	for _, dir := range []string{stateDir, baseDir, modDir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	manifest := `{"schemaVersion":1,"version":"0.2.10","compatibility":{"cliContract":"3.2"},"capabilities":{"engineUpgrade":"1.0","library":"2.1"}}`
+	if err := os.WriteFile(filepath.Join(modDir, "tool.json"), []byte(manifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	scriptPath := filepath.Join(root, "fake-upgrade-localmodels.sh")
+	script := `#!/bin/sh
+state="$LOCALMODELS_STATE"
+verb="$6"
+case "$verb" in
+  status)
+    [ -f "$state/status.json" ] || exit 1
+    if [ -f "$state/status-hold" ]; then
+      printf '1' > "$state/status-read"
+      i=0
+      while [ -f "$state/status-hold" ] && [ "$i" -lt 1500 ]; do
+        sleep 0.01
+        i=$((i + 1))
+      done
+    fi
+    cat "$state/status.json"
+    exit 0
+    ;;
+  upgrade)
+    model="` + modelID + `"
+    mode="` + mode + `"
+    if [ "$mode" = "force_idle" ]; then
+      printf '{"schema":"localmodels.library-upgrade-event/v1","event":"plan","models":[{"model_id":"%s"}]}\n' "$model"
+      printf '{"schema":"localmodels.library-upgrade-event/v1","event":"stage_start","engine_tag":"polystrata-0.2.21","total_bytes":100}\n'
+      printf '1' > "$state/upgrade-staging"
+      i=0
+      while [ -f "$state/upgrade-hold" ] && [ "$i" -lt 1500 ]; do
+        sleep 0.01
+        i=$((i + 1))
+      done
+      printf '{"schema":"localmodels.library-upgrade-event/v1","event":"model_swap_start","model_id":"%s","was_loaded":true}\n' "$model"
+      printf '{"schema":"localmodels.library-upgrade-event/v1","event":"model_done","model_id":"%s","ok":true,"was_loaded":true,"rolled_back":false}\n' "$model"
+      printf '{"schema":"localmodels.library-upgrade-event/v1","event":"result","ok":true,"upgraded":["%s"],"failed":[],"rolled_back":[]}\n' "$model"
+      if [ -f "$state/status-after.json" ]; then
+        cp "$state/status-after.json" "$state/status.json"
+      fi
+      exit 0
+    fi
+    if [ "$mode" = "deferred_fail" ]; then
+      for arg in "$@"; do
+        if [ "$arg" = "--stage-only" ]; then
+          printf '{"schema":"localmodels.library-upgrade-event/v1","event":"stage_start","engine_tag":"polystrata-0.2.21","total_bytes":100}\n'
+          printf '{"schema":"localmodels.library-upgrade-event/v1","event":"stage_done","engine_tag":"polystrata-0.2.21","ok":true}\n'
+          printf '{"schema":"localmodels.library-upgrade-event/v1","event":"result","ok":true,"upgraded":[],"failed":[],"rolled_back":[]}\n'
+          exit 0
+        fi
+      done
+      printf '{"schema":"localmodels.library-upgrade-event/v1","event":"model_swap_start","model_id":"%s","was_loaded":true}\n' "$model"
+      printf '{"schema":"localmodels.library-upgrade-event/v1","event":"model_done","model_id":"%s","ok":false,"was_loaded":true,"rolled_back":false,"code":"ENGINE_START_FAILED","detail":"swap failed"}\n' "$model"
+      printf '{"schema":"localmodels.library-upgrade-event/v1","event":"result","ok":false,"upgraded":[],"failed":["%s"],"rolled_back":[]}\n' "$model"
+      if [ -f "$state/status-after.json" ]; then
+        cp "$state/status-after.json" "$state/status.json"
+      fi
+      exit 1
+    fi
+    exit 2
+    ;;
+  *)
+    exit 2
+    ;;
+esac
+`
+	if err := os.WriteFile(scriptPath, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return &localmodels.Tool{
+		Python:          scriptPath,
+		ModuleDirectory: modDir,
+		StateDirectory:  stateDir,
+		BaseDirectory:   baseDir,
+	}, stateDir
+}
+
+func TestRoomPrefixWarmupDeniedDuringForcedIdleUpgradeAndDeferredFailedSwap(t *testing.T) {
+	t.Run("forced_upgrade_from_idle_cached_state_blocks_real_room_warmup_during_staging", func(t *testing.T) {
+		const (
+			modelID = "poly-force-idle-room"
+			piModel = "local/poly-force-idle-room"
+		)
+		tool, stateDir := newRoomWarmupFakeUpgradeTool(t, modelID, "force_idle")
+		if err := os.WriteFile(filepath.Join(stateDir, "status.json"), makeRoomWarmupUpgradeStatusJSON(modelID, piModel, "idle", true), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(stateDir, "status-after.json"), makeRoomWarmupUpgradeStatusJSON(modelID, piModel, "loaded", false), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		holdPath := filepath.Join(stateDir, "upgrade-hold")
+		if err := os.WriteFile(holdPath, []byte("1"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		releaseHold := func() { _ = os.Remove(holdPath) }
+		t.Cleanup(releaseHold)
+
+		var (
+			teardownCalls    atomic.Int32
+			invalidatedCalls atomic.Int32
+			warmupCalls      atomic.Int32
+			daemonRef        atomic.Pointer[Daemon]
+		)
+		lib := localmodels.New(localmodels.Options{
+			Tool:             tool,
+			Environment:      map[string]string{"PATH": os.Getenv("PATH")},
+			JobDirectory:     filepath.Join(t.TempDir(), "jobs"),
+			ProgressInterval: 10 * time.Millisecond,
+			BeforeModelTeardown: func() {
+				teardownCalls.Add(1)
+				if d := daemonRef.Load(); d != nil {
+					d.InvalidateRoomPrefixWarmups()
+				}
+			},
+			OnPrefixWarmupInvalidated: func(got string) {
+				if got == piModel {
+					invalidatedCalls.Add(1)
+				}
+			},
+		})
+		t.Cleanup(lib.Close)
+
+		lib.Refresh(t.Context())
+		teardownCalls.Store(0)
+		invalidatedCalls.Store(0)
+
+		f := newPiRoomWarmupFixture(t, func(opts *Options) {
+			opts.LocalModels = lib
+			opts.WarmupRoomPrefix = func(_ context.Context, _ RoomPrefixWarmupRequest) (int, error) {
+				warmupCalls.Add(1)
+				return 1840, nil
+			}
+		})
+		daemonRef.Store(f.daemon)
+		f.daemon.roomWarmupDebounce = 5 * time.Millisecond
+		allCachedFalse := false
+		f.daemon.probeRoomWarmupCaps = func(context.Context, string) localmodels.PolyStrataWarmupCapabilities {
+			return localmodels.PolyStrataWarmupCapabilities{
+				Probed:                 true,
+				EphemeralTransactional: true,
+				AllCached:              &allCachedFalse,
+			}
+		}
+
+		refusal, answered := lib.Act(t.Context(), localmodels.Action{
+			Name:           localmodels.ActionUpgradeEngine,
+			Model:          modelID,
+			ForceTerminate: true,
+		}, time.Now().Add(5*time.Second))
+		if !answered || refusal != nil {
+			releaseHold()
+			t.Fatalf("Act(forced upgrade from idle cache) = (%+v, %v), want accepted", refusal, answered)
+		}
+		if teardownCalls.Load() < 1 || invalidatedCalls.Load() < 1 {
+			releaseHold()
+			t.Fatalf("pre-spawn hooks = (teardown=%d, invalidated=%d), want >= 1 each", teardownCalls.Load(), invalidatedCalls.Load())
+		}
+
+		// Flip status to loaded mid-staging and run a real Room warmup; the
+		// pre-spawn barrier must deny the lease and keep roomWarmupWarmed empty.
+		if err := os.WriteFile(filepath.Join(stateDir, "status.json"), makeRoomWarmupUpgradeStatusJSON(modelID, piModel, "loaded", true), 0o600); err != nil {
+			releaseHold()
+			t.Fatal(err)
+		}
+		lib.Refresh(t.Context())
+
+		spec := f.spec
+		spec.Model = piModel
+		spec.LocalEngine = "polystrata"
+		target := roomPrefixWarmupTarget{
+			agentID:     "agent-1",
+			roomID:      "room-force-idle",
+			contextKey:  `["meta","agent-1","room","room-force-idle"]`,
+			fingerprint: "fp-force-idle",
+			spec:        spec,
+			req: RoomPrefixWarmupRequest{
+				Model:        piModel,
+				Engine:       "polystrata",
+				WorkingDir:   f.workDir,
+				SystemPrompt: "Room instructions",
+			},
+		}
+		warmCtx, cancel, gen, ok := f.daemon.scheduleRoomPrefixWarmupSlot(target, 0, 1)
+		if !ok {
+			releaseHold()
+			t.Fatal("scheduleRoomPrefixWarmupSlot unexpectedly returned false")
+		}
+		go f.daemon.runRoomPrefixWarmup(warmCtx, cancel, gen, 0, target, f.daemon.warmupRoomPrefix)
+		f.daemon.roomWarmupWG.Wait()
+
+		if got := warmupCalls.Load(); got != 0 {
+			releaseHold()
+			t.Fatalf("WarmupRoomPrefix calls during forced staging = %d, want 0", got)
+		}
+		f.daemon.roomWarmupMu.Lock()
+		_, cached := f.daemon.roomWarmupWarmed[piModel]
+		f.daemon.roomWarmupMu.Unlock()
+		if cached {
+			releaseHold()
+			t.Fatalf("roomWarmupWarmed[%q] was cached during forced staging from idle state", piModel)
+		}
+
+		releaseHold()
+		deadline := time.Now().Add(5 * time.Second)
+		for lib.HasPendingUnload() && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if lib.HasPendingUnload() {
+			t.Fatal("HasPendingUnload remained true after forced upgrade completed")
+		}
+	})
+
+	t.Run("deferred_upgrade_failed_swap_blocks_real_room_warmup_until_idle_refresh_commits", func(t *testing.T) {
+		const (
+			modelID = "poly-deferred-fail-room"
+			piModel = "local/poly-deferred-fail-room"
+		)
+		tool, stateDir := newRoomWarmupFakeUpgradeTool(t, modelID, "deferred_fail")
+		if err := os.WriteFile(filepath.Join(stateDir, "status.json"), makeRoomWarmupUpgradeStatusJSON(modelID, piModel, "loaded", true), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(stateDir, "status-after.json"), makeRoomWarmupUpgradeStatusJSON(modelID, piModel, "idle", true), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		var (
+			warmupCalls atomic.Int32
+			daemonRef   atomic.Pointer[Daemon]
+		)
+		lib := localmodels.New(localmodels.Options{
+			Tool:             tool,
+			Environment:      map[string]string{"PATH": os.Getenv("PATH")},
+			JobDirectory:     filepath.Join(t.TempDir(), "jobs"),
+			ProgressInterval: 10 * time.Millisecond,
+			BeforeModelTeardown: func() {
+				if d := daemonRef.Load(); d != nil {
+					d.InvalidateRoomPrefixWarmups()
+				}
+			},
+		})
+		t.Cleanup(lib.Close)
+
+		snap := lib.Refresh(t.Context())
+		if !snap.Available || len(snap.Models) != 1 || snap.Models[0].State != "loaded" {
+			t.Fatalf("initial snapshot = %+v, want loaded", snap)
+		}
+
+		f := newPiRoomWarmupFixture(t, func(opts *Options) {
+			opts.LocalModels = lib
+			opts.WarmupRoomPrefix = func(_ context.Context, _ RoomPrefixWarmupRequest) (int, error) {
+				warmupCalls.Add(1)
+				return 1840, nil
+			}
+		})
+		daemonRef.Store(f.daemon)
+		f.daemon.roomWarmupDebounce = 5 * time.Millisecond
+		allCachedFalse := false
+		f.daemon.probeRoomWarmupCaps = func(context.Context, string) localmodels.PolyStrataWarmupCapabilities {
+			return localmodels.PolyStrataWarmupCapabilities{
+				Probed:                 true,
+				EphemeralTransactional: true,
+				AllCached:              &allCachedFalse,
+			}
+		}
+
+		// Hold an active lease so ActionUpgradeEngine with DeferUntilIdle queues.
+		_, releaseLease, ok := lib.AcquireUseChecked(piModel)
+		if !ok {
+			t.Fatal("AcquireUseChecked failed")
+		}
+		refusal, answered := lib.Act(t.Context(), localmodels.Action{
+			Name:           localmodels.ActionUpgradeEngine,
+			Model:          modelID,
+			DeferUntilIdle: true,
+		}, time.Now().Add(5*time.Second))
+		if !answered || refusal != nil {
+			releaseLease()
+			t.Fatalf("Act(deferred upgrade) = (%+v, %v), want accepted", refusal, answered)
+		}
+
+		// Hold the post-failed-swap Refresh BEFORE commit.
+		statusHold := filepath.Join(stateDir, "status-hold")
+		if err := os.WriteFile(statusHold, []byte("1"), 0o600); err != nil {
+			releaseLease()
+			t.Fatal(err)
+		}
+		releaseStatusHold := func() { _ = os.Remove(statusHold) }
+		t.Cleanup(releaseStatusHold)
+
+		releaseLease()
+
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			if _, err := os.Stat(filepath.Join(stateDir, "status-read")); err == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				releaseStatusHold()
+				t.Fatal("timed out waiting for post-failed-swap Refresh to reach status-hold")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+
+		// Drive a real Room warmup in the exact post-failure, pre-idle-commit
+		// window: the lease barrier MUST block it and prevent caching.
+		spec := f.spec
+		spec.Model = piModel
+		spec.LocalEngine = "polystrata"
+		target := roomPrefixWarmupTarget{
+			agentID:     "agent-1",
+			roomID:      "room-deferred-fail",
+			contextKey:  `["meta","agent-1","room","room-deferred-fail"]`,
+			fingerprint: "fp-deferred-fail",
+			spec:        spec,
+			req: RoomPrefixWarmupRequest{
+				Model:        piModel,
+				Engine:       "polystrata",
+				WorkingDir:   f.workDir,
+				SystemPrompt: "Room instructions",
+			},
+		}
+		warmCtx, cancel, gen, schedOK := f.daemon.scheduleRoomPrefixWarmupSlot(target, 0, 1)
+		if !schedOK {
+			releaseStatusHold()
+			t.Fatal("scheduleRoomPrefixWarmupSlot unexpectedly returned false")
+		}
+		go f.daemon.runRoomPrefixWarmup(warmCtx, cancel, gen, 0, target, f.daemon.warmupRoomPrefix)
+		f.daemon.roomWarmupWG.Wait()
+
+		if got := warmupCalls.Load(); got != 0 {
+			releaseStatusHold()
+			t.Fatalf("WarmupRoomPrefix calls before idle Refresh committed = %d, want 0", got)
+		}
+		f.daemon.roomWarmupMu.Lock()
+		_, cached := f.daemon.roomWarmupWarmed[piModel]
+		f.daemon.roomWarmupMu.Unlock()
+		if cached {
+			releaseStatusHold()
+			t.Fatalf("roomWarmupWarmed[%q] was cached after failed deferred swap before idle Refresh committed", piModel)
+		}
+
+		releaseStatusHold()
+		deadline = time.Now().Add(5 * time.Second)
+		for lib.HasPendingUnload() && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if lib.HasPendingUnload() {
+			t.Fatal("HasPendingUnload remained true after failed deferred swap settled")
+		}
+	})
 }

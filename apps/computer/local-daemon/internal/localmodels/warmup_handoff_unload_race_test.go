@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -2265,4 +2267,1443 @@ func TestResetReloadSupervisedFiresTeardownInvalidationAndDeniesLeasesBeforeSpaw
 			t.Fatal("HasPendingUnload() remained true after failed supervised reload")
 		}
 	})
+}
+
+type boundSettlementRaceBackend struct {
+	mu            sync.Mutex
+	modelID       string
+	piModel       string
+	loaded        bool
+	gen           uint64
+	exited        chan struct{}
+	unloadCalls   atomic.Int32
+	unloadEntered chan struct{}
+	unloadRelease chan struct{}
+	onUnload      func(modelID string, expectGen uint64) error
+}
+
+func (b *boundSettlementRaceBackend) Name() string { return EngineOMLX }
+
+func (b *boundSettlementRaceBackend) Snapshot(_ context.Context, now time.Time) (wire.LocalModelsSnapshot, []DirectPiModelSpec, error) {
+	b.mu.Lock()
+	loaded := b.loaded
+	modelID := b.modelID
+	piModel := b.piModel
+	b.mu.Unlock()
+
+	state := "idle"
+	var endpoint *wire.LocalModelEndpoint
+	if loaded {
+		state = "loaded"
+		endpoint = &wire.LocalModelEndpoint{BaseURL: "http://127.0.0.1:18821/v1"}
+	}
+	return wire.LocalModelsSnapshot{
+		Available:  true,
+		ObservedAt: now.UTC().Format(time.RFC3339Nano),
+		Models: []wire.LocalModel{
+			{
+				ID:            modelID,
+				Name:          modelID,
+				PiModel:       piModel,
+				Engine:        EngineOMLX,
+				State:         state,
+				ContextTokens: 65536,
+				MemoryBytes:   4 << 30,
+				Endpoint:      endpoint,
+			},
+		},
+	}, nil, nil
+}
+
+func (b *boundSettlementRaceBackend) Healthy(context.Context) bool                  { return true }
+func (b *boundSettlementRaceBackend) SupportsNativeJSONSchema(wire.LocalModel) bool { return true }
+func (b *boundSettlementRaceBackend) Close(context.Context) error                   { return nil }
+func (b *boundSettlementRaceBackend) HandlesModel(row wire.LocalModel) bool {
+	return row.ID == b.modelID
+}
+func (b *boundSettlementRaceBackend) IsModelPinned(string) bool               { return false }
+func (b *boundSettlementRaceBackend) LoadModel(context.Context, string) error { return nil }
+func (b *boundSettlementRaceBackend) ProcessGenerationAndExited() (uint64, chan struct{}) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.gen, b.exited
+}
+func (b *boundSettlementRaceBackend) UnloadModel(ctx context.Context, modelID string) error {
+	return b.UnloadModelForGeneration(ctx, modelID, 0, nil)
+}
+func (b *boundSettlementRaceBackend) UnloadModelForGeneration(ctx context.Context, modelID string, expectGen uint64, _ chan struct{}) error {
+	b.unloadCalls.Add(1)
+	if b.onUnload != nil {
+		if err := b.onUnload(modelID, expectGen); err != nil {
+			return err
+		}
+	}
+	if b.unloadEntered != nil {
+		select {
+		case <-b.unloadEntered:
+		default:
+			close(b.unloadEntered)
+		}
+	}
+	if b.unloadRelease != nil {
+		select {
+		case <-b.unloadRelease:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	b.mu.Lock()
+	if modelID == b.modelID {
+		b.loaded = false
+	}
+	b.mu.Unlock()
+	return nil
+}
+
+func TestCorrectiveUnloadBoundSettlementProtectsLiveLease(t *testing.T) {
+	t.Run("barrier_installed_before_bound_settlement_blocks_new_leases", func(t *testing.T) {
+		const (
+			modelID = "omlx-bound-settle-barrier"
+			piModel = "local/omlx-bound-settle-barrier"
+		)
+		exited := make(chan struct{})
+		expectDone := make(chan struct{})
+		backend := &boundSettlementRaceBackend{
+			modelID: modelID,
+			piModel: piModel,
+			loaded:  true,
+			gen:     7,
+			exited:  exited,
+		}
+		lib := New(Options{
+			StateDirectory: t.TempDir(),
+			ActionTimeout:  3 * time.Second,
+			Backends:       []LocalModelBackend{backend},
+		})
+		t.Cleanup(lib.Close)
+		lib.Refresh(t.Context())
+
+		lib.mu.Lock()
+		ownRes, ok := lib.tryAcquireLoadReservationLocked(modelID, "auto_restart")
+		lib.mu.Unlock()
+		if !ok {
+			t.Fatal("tryAcquireLoadReservationLocked failed")
+		}
+		defer lib.releaseLoadReservation(ownRes)
+
+		drainDone := make(chan struct{})
+		go func() {
+			defer close(drainDone)
+			lib.drainFencedBackendLoad(backend, modelID, ownRes, 7, exited, expectDone)
+		}()
+
+		waitFor(t, "corrective unload barrier active before settlement completes", func() bool {
+			return lib.HasPendingUnload()
+		})
+
+		// While expectDone is still open (bound settlement in flight), no new
+		// lease may enter and no unload call may fire yet.
+		var admitted atomic.Int32
+		for range 20 {
+			if _, rel, acquired := lib.AcquireUseChecked(piModel); acquired {
+				admitted.Add(1)
+				rel()
+			}
+			if _, rel, acquired := lib.AcquireUseChecked(""); acquired {
+				admitted.Add(1)
+				rel()
+			}
+		}
+		if got := admitted.Load(); got != 0 {
+			close(expectDone)
+			t.Fatalf("admitted %d leases during bound settlement, want 0", got)
+		}
+		if got := backend.unloadCalls.Load(); got != 0 {
+			close(expectDone)
+			t.Fatalf("UnloadModelForGeneration called %d times before settlement, want 0", got)
+		}
+
+		close(expectDone)
+		select {
+		case <-drainDone:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for bound-settlement corrective unload")
+		}
+		if got := backend.unloadCalls.Load(); got != 1 {
+			t.Fatalf("UnloadModelForGeneration calls = %d, want 1", got)
+		}
+		if lib.HasPendingUnload() {
+			t.Fatal("HasPendingUnload remained true after drain finished")
+		}
+		if row := modelState(*lib.Snapshot(), modelID); row == nil || row.State != "idle" {
+			t.Fatalf("post-drain row = %+v, want idle", row)
+		}
+	})
+
+	t.Run("already_active_lease_drains_before_corrective_teardown", func(t *testing.T) {
+		const (
+			modelID = "omlx-bound-settle-live-lease"
+			piModel = "local/omlx-bound-settle-live-lease"
+		)
+		exited := make(chan struct{})
+		expectDone := make(chan struct{})
+		close(expectDone)
+		var (
+			teardownCalls    atomic.Int32
+			sawLeaseAtUnload atomic.Int32
+			lib              *Library
+		)
+		backend := &boundSettlementRaceBackend{
+			modelID: modelID,
+			piModel: piModel,
+			loaded:  true,
+			gen:     9,
+			exited:  exited,
+			onUnload: func(string, uint64) error {
+				if lib.ActiveInferenceLeaseCount() > 0 {
+					sawLeaseAtUnload.Add(1)
+				}
+				return nil
+			},
+		}
+		lib = New(Options{
+			StateDirectory: t.TempDir(),
+			ActionTimeout:  3 * time.Second,
+			Backends:       []LocalModelBackend{backend},
+			BeforeModelTeardown: func() {
+				if lib.ActiveInferenceLeaseCount() > 0 {
+					sawLeaseAtUnload.Add(1)
+				}
+				teardownCalls.Add(1)
+			},
+		})
+		t.Cleanup(lib.Close)
+		lib.Refresh(t.Context())
+
+		// Hold a live inference lease BEFORE corrective drain starts.
+		_, releaseLiveLease, acquired := lib.AcquireUseChecked(piModel)
+		if !acquired {
+			t.Fatal("AcquireUseChecked failed")
+		}
+		defer releaseLiveLease()
+
+		lib.mu.Lock()
+		ownRes, ok := lib.tryAcquireLoadReservationLocked(modelID, "auto_restart")
+		lib.mu.Unlock()
+		if !ok {
+			t.Fatal("tryAcquireLoadReservationLocked failed")
+		}
+		defer lib.releaseLoadReservation(ownRes)
+
+		drainDone := make(chan struct{})
+		go func() {
+			defer close(drainDone)
+			lib.drainFencedBackendLoad(backend, modelID, ownRes, 9, exited, expectDone)
+		}()
+
+		waitFor(t, "corrective unload barrier active while waiting on live lease", func() bool {
+			return lib.HasPendingUnload()
+		})
+
+		// Wait long enough for refreshRow to observe "loaded" and hit the drain
+		// gate; teardown and unload must stay blocked while the live lease holds.
+		time.Sleep(120 * time.Millisecond)
+		if got := backend.unloadCalls.Load(); got != 0 {
+			t.Fatalf("corrective unload ran %d times while live lease was held, want 0", got)
+		}
+		if got := teardownCalls.Load(); got != 0 {
+			t.Fatalf("BeforeModelTeardown ran %d times while live lease was held, want 0", got)
+		}
+		if _, rel, extraOK := lib.AcquireUseChecked(piModel); extraOK {
+			rel()
+			t.Fatal("AcquireUseChecked admitted a second lease while corrective barrier was held")
+		}
+
+		// Releasing the live lease unblocks corrective teardown immediately.
+		releaseLiveLease()
+		select {
+		case <-drainDone:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for corrective unload after live lease released")
+		}
+		if got := sawLeaseAtUnload.Load(); got != 0 {
+			t.Fatalf("teardown/unload observed active leases %d times, want 0", got)
+		}
+		if got := backend.unloadCalls.Load(); got != 1 {
+			t.Fatalf("UnloadModelForGeneration calls = %d, want 1", got)
+		}
+		if got := teardownCalls.Load(); got != 1 {
+			t.Fatalf("BeforeModelTeardown calls = %d, want 1", got)
+		}
+		if lib.HasPendingUnload() {
+			t.Fatal("HasPendingUnload remained true after drain finished")
+		}
+	})
+
+	t.Run("library_close_with_active_lease_cancels_cleanly_and_rolls_back_barrier", func(t *testing.T) {
+		const (
+			modelID = "omlx-bound-settle-close"
+			piModel = "local/omlx-bound-settle-close"
+		)
+		exited := make(chan struct{})
+		expectDone := make(chan struct{})
+		close(expectDone)
+		backend := &boundSettlementRaceBackend{
+			modelID: modelID,
+			piModel: piModel,
+			loaded:  true,
+			gen:     11,
+			exited:  exited,
+		}
+		lib := New(Options{
+			StateDirectory: t.TempDir(),
+			ActionTimeout:  3 * time.Second,
+			Backends:       []LocalModelBackend{backend},
+		})
+		lib.Refresh(t.Context())
+
+		_, releaseLiveLease, acquired := lib.AcquireUseChecked(piModel)
+		if !acquired {
+			t.Fatal("AcquireUseChecked failed")
+		}
+		defer releaseLiveLease()
+
+		lib.mu.Lock()
+		ownRes, ok := lib.tryAcquireLoadReservationLocked(modelID, "auto_restart")
+		lib.mu.Unlock()
+		if !ok {
+			t.Fatal("tryAcquireLoadReservationLocked failed")
+		}
+		defer lib.releaseLoadReservation(ownRes)
+
+		drainDone := make(chan struct{})
+		go func() {
+			defer close(drainDone)
+			lib.drainFencedBackendLoad(backend, modelID, ownRes, 11, exited, expectDone)
+		}()
+
+		waitFor(t, "corrective barrier active before Close", func() bool {
+			return lib.HasPendingUnload()
+		})
+		time.Sleep(60 * time.Millisecond)
+
+		lib.Close()
+		select {
+		case <-drainDone:
+		case <-time.After(3 * time.Second):
+			t.Fatal("drainFencedBackendLoad did not exit on Library.Close")
+		}
+		if got := backend.unloadCalls.Load(); got != 0 {
+			t.Fatalf("UnloadModelForGeneration calls during shutdown with active lease = %d, want 0", got)
+		}
+		if lib.HasPendingUnload() {
+			t.Fatal("HasPendingUnload remained true after cancelled corrective drain")
+		}
+	})
+}
+
+func TestForcedUpgradeFromIdleCachedStateGuardsStagingAndFiresHooks(t *testing.T) {
+	const (
+		modelID = "m1-forced-idle-cache"
+		piModel = "local/m1-forced-idle-cache"
+	)
+	fake := newFakeTool(t)
+	writeEngineUpgradeCapableKit(t, fake)
+
+	// Cached snapshot initially reports "idle".
+	idleRow := modelWithEngineUpdate(modelID, "idle", true, "")
+	idleRow["pi_model"] = piModel
+	idleRow["engine"] = "polystrata"
+	idleRow["concurrency"] = 1
+	fake.write("status.json", status(idleRow))
+
+	loadedRow := modelWithEngineUpdate(modelID, "loaded", true, "")
+	loadedRow["pi_model"] = piModel
+	loadedRow["engine"] = "polystrata"
+	loadedRow["concurrency"] = 1
+
+	afterRow := model(modelID, "loaded")
+	afterRow["pi_model"] = piModel
+	afterRow["engine"] = "polystrata"
+	afterRow["concurrency"] = 1
+	afterRow["engine_update"] = map[string]any{"available": false, "upgradeable": false}
+	afterStatus, _ := json.Marshal(status(afterRow))
+
+	gate := filepath.Join(fake.state, "forced-idle-stage-hold")
+	if err := os.WriteFile(gate, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	releaseGate := func() { _ = os.Remove(gate) }
+	t.Cleanup(releaseGate)
+
+	fake.script("upgrade", fakeScript{
+		Lines: []fakeLine{
+			{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"plan","models":[{"model_id":"` + modelID + `"}]}`)},
+			{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"stage_start","engine_tag":"polystrata-0.2.22","total_bytes":100}`)},
+			{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"model_swap_start","model_id":"` + modelID + `","was_loaded":true}`), WaitFile: "forced-idle-stage-hold"},
+			{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"model_done","model_id":"` + modelID + `","ok":true,"was_loaded":true,"rolled_back":false}`)},
+			{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"result","ok":true,"upgraded":["` + modelID + `"],"failed":[],"rolled_back":[]}`)},
+		},
+		StatusAfter: afterStatus,
+	})
+
+	var (
+		mu                  sync.Mutex
+		events              []string
+		sawSpawnBeforeHooks atomic.Int32
+		admittedLeases      atomic.Int32
+		record              = &recorder{}
+		lib                 *Library
+	)
+	lib = New(Options{
+		Tool:             &fake.tool,
+		Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PATH": os.Getenv("PATH")},
+		JobDirectory:     filepath.Join(t.TempDir(), "jobs"),
+		Publish:          record.publish,
+		RuntimeChanged:   record.runtimeChanged,
+		ProgressInterval: 10 * time.Millisecond,
+		BeforeModelTeardown: func() {
+			mu.Lock()
+			if len(events) == 0 && len(callsWithPrefix(fake, "upgrade ")) > 0 {
+				sawSpawnBeforeHooks.Add(1)
+			}
+			events = append(events, "before_teardown")
+			mu.Unlock()
+		},
+		OnPrefixWarmupInvalidated: func(gotPiModel string) {
+			mu.Lock()
+			if len(events) <= 1 && len(callsWithPrefix(fake, "upgrade ")) > 0 {
+				sawSpawnBeforeHooks.Add(1)
+			}
+			events = append(events, "invalidated:"+gotPiModel)
+			mu.Unlock()
+		},
+	})
+	t.Cleanup(lib.Close)
+
+	lib.Refresh(t.Context())
+	mu.Lock()
+	events = nil
+	mu.Unlock()
+	sawSpawnBeforeHooks.Store(0)
+
+	refusal, answered := lib.Act(t.Context(), Action{
+		Name:           ActionUpgradeEngine,
+		Model:          modelID,
+		ForceTerminate: true,
+	}, soon())
+	if !answered || refusal != nil {
+		t.Fatalf("Act(forced upgrade from idle cache) = (%+v, %v), want accepted", refusal, answered)
+	}
+	if sawSpawnBeforeHooks.Load() != 0 {
+		releaseGate()
+		t.Fatal("forced upgrade spawned before pre-spawn hooks ran")
+	}
+	mu.Lock()
+	initialEvents := append([]string(nil), events...)
+	mu.Unlock()
+	if len(initialEvents) < 2 || initialEvents[0] != "before_teardown" || initialEvents[1] != "invalidated:"+piModel {
+		releaseGate()
+		t.Fatalf("initial hook events = %v, want [before_teardown invalidated:%s ...]", initialEvents, piModel)
+	}
+
+	// Simulate status flipping to "loaded" mid-staging; the pre-spawn barrier
+	// must still deny all leases throughout forced staging.
+	fake.write("status.json", status(loadedRow))
+	lib.Refresh(t.Context())
+	if !lib.HasPendingUnload() {
+		releaseGate()
+		t.Fatal("HasPendingUnload() = false during forced staging from idle cache")
+	}
+	for range 25 {
+		if _, rel, ok := lib.AcquireUseChecked(piModel); ok {
+			admittedLeases.Add(1)
+			rel()
+		}
+		if _, rel, ok := lib.AcquireUseChecked(""); ok {
+			admittedLeases.Add(1)
+			rel()
+		}
+	}
+	if got := admittedLeases.Load(); got != 0 {
+		releaseGate()
+		t.Fatalf("admitted %d leases during forced staging from idle cache, want 0", got)
+	}
+
+	releaseGate()
+	waitFor(t, "forced upgrade from idle cache completes", func() bool {
+		row := modelState(record.last(), modelID)
+		return !lib.HasPendingUnload() && row != nil && row.State == "loaded" && row.EngineUpdate != nil && !row.EngineUpdate.Available
+	})
+	_, rel, ok := lib.AcquireUseChecked(piModel)
+	if !ok {
+		t.Fatal("AcquireUseChecked failed after forced upgrade completed")
+	}
+	rel()
+}
+
+func TestDeferredEngineUpgradeFailedSwapHoldsBarrierUntilIdleRefreshCommits(t *testing.T) {
+	const (
+		modelID = "m1-deferred-failed-swap"
+		piModel = "local/m1-deferred-failed-swap"
+	)
+	fake := newFakeTool(t)
+	writeEngineUpgradeCapableKit(t, fake)
+
+	beforeRow := modelWithEngineUpdate(modelID, "loaded", true, "")
+	beforeRow["pi_model"] = piModel
+	beforeRow["engine"] = "polystrata"
+	beforeRow["concurrency"] = 1
+	fake.write("status.json", status(beforeRow))
+
+	idleAfterRow := modelWithEngineUpdate(modelID, "idle", true, "")
+	idleAfterRow["pi_model"] = piModel
+	idleAfterRow["engine"] = "polystrata"
+	idleAfterRow["concurrency"] = 1
+	idleAfterStatus, _ := json.Marshal(status(idleAfterRow))
+
+	fake.script("upgrade", fakeScript{
+		Lines: []fakeLine{
+			{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"model_swap_start","model_id":"` + modelID + `","was_loaded":true}`)},
+			{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"model_done","model_id":"` + modelID + `","ok":false,"was_loaded":true,"rolled_back":false,"code":"ENGINE_START_FAILED","detail":"swap failed"}`)},
+			{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"result","ok":false,"upgraded":[],"failed":["` + modelID + `"],"rolled_back":[]}`)},
+		},
+		Exit:        1,
+		StatusAfter: idleAfterStatus,
+	})
+
+	record := &recorder{}
+	lib := New(Options{
+		Tool:             &fake.tool,
+		Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PATH": os.Getenv("PATH")},
+		JobDirectory:     filepath.Join(t.TempDir(), "jobs"),
+		Publish:          record.publish,
+		RuntimeChanged:   record.runtimeChanged,
+		ProgressInterval: 10 * time.Millisecond,
+	})
+	t.Cleanup(lib.Close)
+
+	lib.Refresh(t.Context())
+	_, releaseLease, ok := lib.AcquireUseChecked(piModel)
+	if !ok {
+		t.Fatal("AcquireUseChecked failed")
+	}
+	lib.mu.Lock()
+	lib.pendingEngineUpgrades[modelID] = pendingEngineUpgrade{
+		action: Action{Name: ActionUpgradeEngine, Model: modelID, DeferUntilIdle: true},
+		staged: true,
+	}
+	lib.mu.Unlock()
+
+	// Hold the post-swap Refresh in status-hold so we observe the exact window
+	// AFTER overlay cleanup and BEFORE the final idle snapshot commits.
+	statusHold := filepath.Join(fake.state, "status-hold")
+	if err := os.WriteFile(statusHold, []byte("1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	releaseStatusHold := func() { _ = os.Remove(statusHold) }
+	t.Cleanup(releaseStatusHold)
+
+	releaseLease()
+
+	waitFor(t, "post-failed-swap Refresh reads idle status and waits at status-hold", func() bool {
+		_, err := os.Stat(filepath.Join(fake.state, "status-read"))
+		return err == nil
+	})
+
+	// At this exact point the swap subprocess has exited and l.engineUpgrades
+	// is cleared, yet l.current still holds the stale pre-swap "loaded" row.
+	// The swap lease barrier MUST remain held until the idle Refresh commits.
+	if !lib.HasPendingUnload() {
+		releaseStatusHold()
+		t.Fatal("HasPendingUnload() = false before final idle Refresh committed on failed deferred swap")
+	}
+	var admitted atomic.Int32
+	for range 25 {
+		if _, rel, acquired := lib.AcquireUseChecked(piModel); acquired {
+			admitted.Add(1)
+			rel()
+		}
+		if _, rel, acquired := lib.AcquireUseChecked(""); acquired {
+			admitted.Add(1)
+			rel()
+		}
+	}
+	if got := admitted.Load(); got != 0 {
+		releaseStatusHold()
+		t.Fatalf("admitted %d leases before final idle Refresh committed, want 0", got)
+	}
+
+	releaseStatusHold()
+	waitFor(t, "failed deferred swap commits idle state and releases barrier", func() bool {
+		row := modelState(record.last(), modelID)
+		return !lib.HasPendingUnload() && row != nil && row.State == "idle"
+	})
+	if _, rel, acquired := lib.AcquireUseChecked(piModel); acquired {
+		rel()
+		t.Fatal("AcquireUseChecked unexpectedly succeeded on idle model after failed deferred swap")
+	}
+}
+
+func TestPostTransitionReconciliationSkipsUnloadedPeerModel(t *testing.T) {
+	for _, mode := range []string{"forced_upgrade", "supervised_reload"} {
+		t.Run(mode, func(t *testing.T) {
+			const (
+				targetID = "m1-target"
+				targetPi = "local/m1-target"
+				peerID   = "m2-peer"
+				peerPi   = "local/m2-peer"
+			)
+			fake := newFakeTool(t)
+			writeEngineUpgradeCapableKit(t, fake)
+
+			targetLoaded := modelWithEngineUpdate(targetID, "loaded", true, "")
+			targetLoaded["pi_model"] = targetPi
+			targetLoaded["engine"] = "polystrata"
+			targetLoaded["concurrency"] = 1
+			targetLoaded["endpoint"] = map[string]any{"base_url": "http://127.0.0.1:18831/v1", "gateway_model": "localmodels-library/" + targetID}
+
+			peerLoaded := model(peerID, "loaded")
+			peerLoaded["pi_model"] = peerPi
+			peerLoaded["engine"] = "polystrata"
+			peerLoaded["concurrency"] = 1
+			peerLoaded["endpoint"] = map[string]any{"base_url": "http://127.0.0.1:18832/v1", "gateway_model": "localmodels-library/" + peerID}
+
+			fake.write("status.json", status(targetLoaded, peerLoaded))
+
+			targetAfter := model(targetID, "loaded")
+			targetAfter["pi_model"] = targetPi
+			targetAfter["engine"] = "polystrata"
+			targetAfter["engine_label"] = "PolyStrata 0.2.21 · CUDA"
+			targetAfter["concurrency"] = 1
+			targetAfter["endpoint"] = map[string]any{"base_url": "http://127.0.0.1:18833/v1", "gateway_model": "localmodels-library/" + targetID}
+			targetAfter["engine_update"] = map[string]any{"available": false, "upgradeable": false}
+
+			peerIdle := model(peerID, "idle")
+			peerIdle["pi_model"] = peerPi
+			peerIdle["engine"] = "polystrata"
+			peerIdle["concurrency"] = 1
+
+			// StatusAfter deliberately shows peer still loaded until peer
+			// unloads concurrently, then final status flips peer to idle.
+			afterBothLoaded, _ := json.Marshal(status(targetAfter, peerLoaded))
+			fake.script("upgrade", fakeScript{
+				Lines: []fakeLine{
+					{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"stage_start","engine_tag":"polystrata-0.2.21","total_bytes":10}`)},
+					{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"model_swap_start","model_id":"` + targetID + `","was_loaded":true}`)},
+					{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"model_done","model_id":"` + targetID + `","ok":true,"was_loaded":true,"rolled_back":false}`)},
+					{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"result","ok":true,"upgraded":["` + targetID + `"],"failed":[],"rolled_back":[]}`)},
+				},
+				StatusAfter: afterBothLoaded,
+			})
+			fake.script("load", fakeScript{
+				Lines: []fakeLine{
+					{Line: progressLine(targetID, "load", 0, 2)},
+					{Line: resultLine(targetID)},
+				},
+				StatusAfter: afterBothLoaded,
+			})
+			fake.script("unload", fakeScript{
+				Lines: []fakeLine{{Line: resultLine(peerID)}},
+			})
+
+			var (
+				targetWarmups atomic.Int32
+				peerWarmups   atomic.Int32
+				peerUnloaded  atomic.Bool
+				lib           *Library
+			)
+			lib = New(Options{
+				Tool:             &fake.tool,
+				Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PATH": os.Getenv("PATH")},
+				JobDirectory:     filepath.Join(t.TempDir(), "jobs"),
+				ProgressInterval: 10 * time.Millisecond,
+				Publish: func(snap wire.LocalModelsSnapshot) {
+					// Simulate peer unloading right as the post-transition
+					// snapshot commits (before post-transition warmup runs).
+					if row := modelState(snap, targetID); row != nil && row.Endpoint != nil && row.Endpoint.BaseURL == "http://127.0.0.1:18833/v1" {
+						if peerUnloaded.CompareAndSwap(false, true) {
+							fake.write("status.json", status(targetAfter, peerIdle))
+							lib.markModelsUnloaded(map[string]struct{}{peerID: {}})
+							lib.mu.Lock()
+							lib.cancelPrefixWarmupLocked(peerID)
+							lib.mu.Unlock()
+						}
+					}
+				},
+				WarmupPrefix: func(_ context.Context, target PrefixWarmupTarget) (bool, error) {
+					switch target.ModelID {
+					case targetID:
+						targetWarmups.Add(1)
+					case peerID:
+						peerWarmups.Add(1)
+					}
+					return true, nil
+				},
+			})
+			t.Cleanup(lib.Close)
+
+			lib.Refresh(t.Context())
+			if err := lib.awaitSettled(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			waitFor(t, "initial warmups for target and peer complete", func() bool {
+				return targetWarmups.Load() == 1 && peerWarmups.Load() == 1
+			})
+
+			if mode == "forced_upgrade" {
+				refusal, answered := lib.Act(t.Context(), Action{
+					Name:           ActionUpgradeEngine,
+					Model:          targetID,
+					ForceTerminate: true,
+				}, soon())
+				if !answered || refusal != nil {
+					t.Fatalf("Act(forced upgrade) = (%+v, %v), want accepted", refusal, answered)
+				}
+			} else {
+				if err := lib.ReloadAndWaitLoaded(t.Context(), targetID, 5*time.Second); err != nil {
+					t.Fatalf("ReloadAndWaitLoaded = %v, want nil", err)
+				}
+			}
+
+			waitFor(t, "target re-warms on new endpoint after transition", func() bool {
+				lib.mu.Lock()
+				defer lib.mu.Unlock()
+				fp, ok := lib.prefixWarmed[targetID]
+				return ok && fp.EndpointBaseURL == "http://127.0.0.1:18833/v1" && len(lib.prefixWarmups) == 0 && !lib.hasPendingLifecycleTransitionLocked()
+			})
+
+			if !peerUnloaded.Load() {
+				t.Fatal("test hook did not unload peer at post-transition commit")
+			}
+			if got := peerWarmups.Load(); got != 1 {
+				t.Fatalf("%s warmed already-unloaded peer %d times total, want 1", mode, got)
+			}
+			lib.mu.Lock()
+			_, peerMarkedWarmed := lib.prefixWarmed[peerID]
+			peerRow := lib.rowByIDLocked(peerID)
+			lib.mu.Unlock()
+			if peerMarkedWarmed {
+				t.Fatalf("%s marked unloaded idle peer %q as warmed", mode, peerID)
+			}
+			if peerRow == nil || peerRow.State != "idle" {
+				t.Fatalf("peer row = %+v, want idle", peerRow)
+			}
+		})
+	}
+}
+
+type loadUnloadRaceBackend struct {
+	mu            sync.Mutex
+	modelID       string
+	piModel       string
+	loaded        bool
+	unloadEntered chan struct{}
+	unloadRelease chan struct{}
+	loadCalls     atomic.Int32
+	events        []string
+}
+
+func (b *loadUnloadRaceBackend) Name() string { return EngineOMLX }
+
+func (b *loadUnloadRaceBackend) Snapshot(_ context.Context, now time.Time) (wire.LocalModelsSnapshot, []DirectPiModelSpec, error) {
+	b.mu.Lock()
+	loaded := b.loaded
+	modelID := b.modelID
+	piModel := b.piModel
+	b.mu.Unlock()
+	state := "idle"
+	var endpoint *wire.LocalModelEndpoint
+	if loaded {
+		state = "loaded"
+		endpoint = &wire.LocalModelEndpoint{BaseURL: "http://127.0.0.1:18841/v1"}
+	}
+	return wire.LocalModelsSnapshot{
+		Available:  true,
+		ObservedAt: now.UTC().Format(time.RFC3339Nano),
+		Models: []wire.LocalModel{
+			{
+				ID:            modelID,
+				Name:          modelID,
+				PiModel:       piModel,
+				Engine:        EngineOMLX,
+				State:         state,
+				ContextTokens: 65536,
+				MemoryBytes:   4 << 30,
+				Endpoint:      endpoint,
+			},
+		},
+	}, nil, nil
+}
+
+func (b *loadUnloadRaceBackend) Healthy(context.Context) bool                  { return true }
+func (b *loadUnloadRaceBackend) SupportsNativeJSONSchema(wire.LocalModel) bool { return true }
+func (b *loadUnloadRaceBackend) Close(context.Context) error                   { return nil }
+func (b *loadUnloadRaceBackend) HandlesModel(row wire.LocalModel) bool         { return row.ID == b.modelID }
+func (b *loadUnloadRaceBackend) IsModelPinned(string) bool                     { return false }
+
+func (b *loadUnloadRaceBackend) LoadModel(_ context.Context, modelID string) error {
+	b.loadCalls.Add(1)
+	b.mu.Lock()
+	if modelID == b.modelID {
+		b.loaded = true
+	}
+	b.events = append(b.events, "load:"+modelID)
+	b.mu.Unlock()
+	return nil
+}
+
+func (b *loadUnloadRaceBackend) UnloadModel(ctx context.Context, modelID string) error {
+	b.mu.Lock()
+	b.events = append(b.events, "unload_start:"+modelID)
+	entered := b.unloadEntered
+	release := b.unloadRelease
+	b.mu.Unlock()
+	if entered != nil {
+		select {
+		case <-entered:
+		default:
+			close(entered)
+		}
+	}
+	if release != nil {
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	b.mu.Lock()
+	if modelID == b.modelID {
+		b.loaded = false
+	}
+	b.events = append(b.events, "unload_done:"+modelID)
+	b.mu.Unlock()
+	return nil
+}
+
+func TestManualLoadSerializedBehindInFlightUnloadNeverOverwrittenIdle(t *testing.T) {
+	t.Run("manual_load_waits_for_unload_idle_models_ack_and_ends_loaded", func(t *testing.T) {
+		const (
+			modelID = "omlx-load-before-ack"
+			piModel = "local/omlx-load-before-ack"
+		)
+		backend := &loadUnloadRaceBackend{
+			modelID:       modelID,
+			piModel:       piModel,
+			loaded:        true,
+			unloadEntered: make(chan struct{}),
+			unloadRelease: make(chan struct{}),
+		}
+		var unloadFinalized atomic.Bool
+		lib := New(Options{
+			StateDirectory: t.TempDir(),
+			ActionTimeout:  3 * time.Second,
+			Backends:       []LocalModelBackend{backend},
+			OnModelUnloaded: func(id string) {
+				if id == modelID {
+					if backend.loadCalls.Load() != 0 {
+						t.Errorf("LoadModel ran before unload finalized")
+					}
+					unloadFinalized.Store(true)
+				}
+			},
+		})
+		t.Cleanup(lib.Close)
+		lib.Refresh(t.Context())
+
+		unloadDone := make(chan IdleModelUnloadReport, 1)
+		go func() {
+			unloadDone <- lib.UnloadIdleModels(t.Context(), modelID)
+		}()
+		select {
+		case <-backend.unloadEntered:
+		case <-time.After(3 * time.Second):
+			close(backend.unloadRelease)
+			t.Fatal("timed out waiting for UnloadIdleModels to enter backend")
+		}
+
+		// Trigger manual load while unload is in flight (before unload ack).
+		type actResult struct {
+			refusal  *wire.LocalModelActionRefusal
+			answered bool
+		}
+		loadDone := make(chan actResult, 1)
+		go func() {
+			ref, ans := lib.Act(t.Context(), Action{Name: ActionLoad, Model: modelID}, time.Now().Add(5*time.Second))
+			loadDone <- actResult{refusal: ref, answered: ans}
+		}()
+
+		// Give the manual load goroutine time to hit the serialization barrier;
+		// LoadModel MUST NOT execute before the unload finishes and acks.
+		time.Sleep(100 * time.Millisecond)
+		if got := backend.loadCalls.Load(); got != 0 {
+			close(backend.unloadRelease)
+			t.Fatalf("LoadModel called %d times while unload was still in flight, want 0", got)
+		}
+
+		close(backend.unloadRelease)
+		rep := <-unloadDone
+		if rep.Confirmed != 1 || rep.Failed != 0 {
+			t.Fatalf("UnloadIdleModels = %+v, want Confirmed=1 Failed=0", rep)
+		}
+		res := <-loadDone
+		if !res.answered || res.refusal != nil {
+			t.Fatalf("Act(manual load) = (%+v, %v), want (nil, true)", res.refusal, res.answered)
+		}
+		if !unloadFinalized.Load() {
+			t.Fatal("expected unload finalization before manual load ran")
+		}
+		backend.mu.Lock()
+		gotEvents := append([]string(nil), backend.events...)
+		backend.mu.Unlock()
+		wantEvents := []string{"unload_start:" + modelID, "unload_done:" + modelID, "load:" + modelID}
+		if !reflect.DeepEqual(gotEvents, wantEvents) {
+			t.Fatalf("backend call order = %v, want %v", gotEvents, wantEvents)
+		}
+		if row := modelState(*lib.Snapshot(), modelID); row == nil || row.State != "loaded" {
+			t.Fatalf("final snapshot row = %+v, want loaded", row)
+		}
+		_, rel, ok := lib.AcquireUseChecked(piModel)
+		if !ok {
+			t.Fatal("AcquireUseChecked failed after manual load serialized behind unload")
+		}
+		rel()
+	})
+
+	t.Run("stale_unload_epoch_cannot_overwrite_newer_load_commit", func(t *testing.T) {
+		const (
+			modelID = "omlx-stale-epoch-unload"
+			piModel = "local/omlx-stale-epoch-unload"
+		)
+		backend := &loadUnloadRaceBackend{
+			modelID: modelID,
+			piModel: piModel,
+			loaded:  true,
+		}
+		lib := New(Options{
+			StateDirectory: t.TempDir(),
+			ActionTimeout:  3 * time.Second,
+			Backends:       []LocalModelBackend{backend},
+		})
+		t.Cleanup(lib.Close)
+		lib.Refresh(t.Context())
+
+		lib.mu.Lock()
+		staleEpoch := lib.loadCommitEpoch[modelID]
+		lib.bumpLoadCommitEpochLocked(modelID)
+		lib.mu.Unlock()
+
+		// Stale finalize with pre-load epoch must NOT demote the newer load.
+		lib.finalizeUnloadedModelsWithLoadEpoch(map[string]uint64{modelID: staleEpoch})
+		if row := modelState(*lib.Snapshot(), modelID); row == nil || row.State != "loaded" {
+			t.Fatalf("row after stale-epoch finalize = %+v, want loaded", row)
+		}
+	})
+}
+
+func TestReloadAndWaitLoadedRejectsDuringActiveOrDeferredEngineUpgrade(t *testing.T) {
+	t.Run("rejects_immediately_when_deferred_upgrade_pending", func(t *testing.T) {
+		const (
+			modelID = "m1-reload-over-pending-deferred"
+			piModel = "local/m1-reload-over-pending-deferred"
+		)
+		fake := newFakeTool(t)
+		writeEngineUpgradeCapableKit(t, fake)
+		loadedRow := modelWithEngineUpdate(modelID, "loaded", true, "")
+		loadedRow["pi_model"] = piModel
+		loadedRow["concurrency"] = 1
+		fake.write("status.json", status(loadedRow))
+
+		lib := New(Options{
+			Tool:             &fake.tool,
+			Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PATH": os.Getenv("PATH")},
+			JobDirectory:     filepath.Join(t.TempDir(), "jobs"),
+			ProgressInterval: 10 * time.Millisecond,
+		})
+		t.Cleanup(lib.Close)
+		lib.Refresh(t.Context())
+
+		lib.mu.Lock()
+		lib.pendingEngineUpgrades[modelID] = pendingEngineUpgrade{
+			action: Action{Name: ActionUpgradeEngine, Model: modelID, DeferUntilIdle: true},
+			staged: true,
+		}
+		lib.mu.Unlock()
+
+		start := time.Now()
+		err := lib.ReloadAndWaitLoaded(t.Context(), modelID, 5*time.Second)
+		elapsed := time.Since(start)
+		var loadErr *LocalModelLoadError
+		if !errors.As(err, &loadErr) || loadErr.Code != CodeModelBusy {
+			t.Fatalf("ReloadAndWaitLoaded over pending deferred upgrade = %v, want LocalModelLoadError(%s)", err, CodeModelBusy)
+		}
+		if elapsed > time.Second {
+			t.Fatalf("ReloadAndWaitLoaded took %v, expected immediate fast-fail", elapsed)
+		}
+		if calls := callsWithPrefix(fake, "load "); len(calls) != 0 {
+			t.Fatalf("unexpected load spawns during pending deferred upgrade: %v", calls)
+		}
+	})
+
+	t.Run("rejects_immediately_when_deferred_upgrade_restarting_without_clobbering_upgrade", func(t *testing.T) {
+		const (
+			modelID = "m1-reload-over-active-deferred"
+			piModel = "local/m1-reload-over-active-deferred"
+		)
+		fake := newFakeTool(t)
+		writeEngineUpgradeCapableKit(t, fake)
+
+		beforeRow := modelWithEngineUpdate(modelID, "loaded", true, "")
+		beforeRow["pi_model"] = piModel
+		beforeRow["concurrency"] = 1
+		fake.write("status.json", status(beforeRow))
+
+		afterRow := model(modelID, "loaded")
+		afterRow["pi_model"] = piModel
+		afterRow["concurrency"] = 1
+		afterRow["engine_update"] = map[string]any{"available": false, "upgradeable": false}
+		afterStatus, _ := json.Marshal(status(afterRow))
+
+		swapGate := filepath.Join(fake.state, "deferred-swap-hold")
+		if err := os.WriteFile(swapGate, []byte("1"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		releaseSwapGate := func() { _ = os.Remove(swapGate) }
+		t.Cleanup(releaseSwapGate)
+
+		fake.script("upgrade", fakeScript{
+			Lines: []fakeLine{
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"model_swap_start","model_id":"` + modelID + `","was_loaded":true}`)},
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"model_done","model_id":"` + modelID + `","ok":true,"was_loaded":true,"rolled_back":false}`), WaitFile: "deferred-swap-hold"},
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"result","ok":true,"upgraded":["` + modelID + `"],"failed":[],"rolled_back":[]}`)},
+			},
+			StatusAfter: afterStatus,
+		})
+
+		record := &recorder{}
+		lib := New(Options{
+			Tool:             &fake.tool,
+			Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PATH": os.Getenv("PATH")},
+			JobDirectory:     filepath.Join(t.TempDir(), "jobs"),
+			Publish:          record.publish,
+			RuntimeChanged:   record.runtimeChanged,
+			ProgressInterval: 10 * time.Millisecond,
+		})
+		t.Cleanup(lib.Close)
+		lib.Refresh(t.Context())
+
+		_, releaseLease, ok := lib.AcquireUseChecked(piModel)
+		if !ok {
+			t.Fatal("AcquireUseChecked failed")
+		}
+		lib.mu.Lock()
+		lib.pendingEngineUpgrades[modelID] = pendingEngineUpgrade{
+			action: Action{Name: ActionUpgradeEngine, Model: modelID, DeferUntilIdle: true},
+			staged: true,
+		}
+		lib.mu.Unlock()
+		releaseLease()
+
+		waitFor(t, "deferred upgrade enters restarting swap", func() bool {
+			return len(callsWithPrefix(fake, "upgrade ")) == 1 && lib.HasPendingUnload()
+		})
+
+		start := time.Now()
+		err := lib.ReloadAndWaitLoaded(t.Context(), modelID, 5*time.Second)
+		elapsed := time.Since(start)
+		var loadErr *LocalModelLoadError
+		if !errors.As(err, &loadErr) || loadErr.Code != CodeModelBusy {
+			releaseSwapGate()
+			t.Fatalf("ReloadAndWaitLoaded over active deferred swap = %v, want LocalModelLoadError(%s)", err, CodeModelBusy)
+		}
+		if elapsed > time.Second {
+			releaseSwapGate()
+			t.Fatalf("ReloadAndWaitLoaded took %v, expected immediate fast-fail", elapsed)
+		}
+		if calls := callsWithPrefix(fake, "load "); len(calls) != 0 {
+			releaseSwapGate()
+			t.Fatalf("unexpected load spawns during active deferred swap: %v", calls)
+		}
+
+		releaseSwapGate()
+		waitFor(t, "deferred upgrade completes cleanly after rejected reload", func() bool {
+			row := modelState(record.last(), modelID)
+			return !lib.HasPendingUnload() && row != nil && row.EngineUpdate != nil && !row.EngineUpdate.Available
+		})
+	})
+}
+
+func TestPostUpgradeAndPostReloadPublishLiveServingSlotsBeforeLeaseRelease(t *testing.T) {
+	for _, mode := range []string{"forced_upgrade", "supervised_reload"} {
+		t.Run(mode, func(t *testing.T) {
+			const (
+				modelID = "m1-live-slots"
+				piModel = "local/m1-live-slots"
+			)
+			var servingSlots atomic.Int64
+			servingSlots.Store(4)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				slots := servingSlots.Load()
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"status": "ok",
+					"concurrency": map[string]any{
+						"serving": slots,
+					},
+					"total_slots": slots,
+				})
+			}))
+			defer server.Close()
+
+			fake := newFakeTool(t)
+			writeEngineUpgradeCapableKit(t, fake)
+
+			beforeRow := modelWithEngineUpdate(modelID, "loaded", true, "")
+			beforeRow["pi_model"] = piModel
+			beforeRow["engine"] = "polystrata"
+			beforeRow["concurrency"] = 4
+			beforeRow["endpoint"] = map[string]any{"base_url": server.URL + "/v1", "gateway_model": "localmodels-library/" + modelID}
+			fake.write("status.json", status(beforeRow))
+
+			// StatusAfter deliberately still advertises raw configured
+			// concurrency=4 while the live PolyStrata server serves 1 slot.
+			afterRow := model(modelID, "loaded")
+			afterRow["pi_model"] = piModel
+			afterRow["engine"] = "polystrata"
+			afterRow["concurrency"] = 4
+			afterRow["endpoint"] = map[string]any{"base_url": server.URL + "/v1", "gateway_model": "localmodels-library/" + modelID}
+			afterRow["engine_update"] = map[string]any{"available": false, "upgradeable": false}
+			afterStatus, _ := json.Marshal(status(afterRow))
+
+			gate := filepath.Join(fake.state, "slots-gate")
+			if err := os.WriteFile(gate, []byte("1"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			releaseGate := func() { _ = os.Remove(gate) }
+			t.Cleanup(releaseGate)
+
+			fake.script("upgrade", fakeScript{
+				Lines: []fakeLine{
+					{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"stage_start","engine_tag":"polystrata-0.2.21","total_bytes":10}`)},
+					{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"model_swap_start","model_id":"` + modelID + `","was_loaded":true}`), WaitFile: "slots-gate"},
+					{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"model_done","model_id":"` + modelID + `","ok":true,"was_loaded":true,"rolled_back":false}`)},
+					{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"result","ok":true,"upgraded":["` + modelID + `"],"failed":[],"rolled_back":[]}`)},
+				},
+				StatusAfter: afterStatus,
+			})
+			fake.script("load", fakeScript{
+				Lines: []fakeLine{
+					{Line: progressLine(modelID, "load", 0, 2)},
+					{Line: resultLine(modelID), WaitFile: "slots-gate"},
+				},
+				StatusAfter: afterStatus,
+			})
+
+			record := &recorder{}
+			lib := New(Options{
+				Tool:                &fake.tool,
+				Environment:         map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PATH": os.Getenv("PATH")},
+				JobDirectory:        filepath.Join(t.TempDir(), "jobs"),
+				ProbeCacheDirectory: filepath.Join(t.TempDir(), "probe-cache"),
+				Publish:             record.publish,
+				RuntimeChanged:      record.runtimeChanged,
+				ProgressInterval:    10 * time.Millisecond,
+			})
+			t.Cleanup(lib.Close)
+
+			initial := lib.Refresh(t.Context())
+			if err := lib.awaitSettled(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if row := modelState(initial, modelID); row == nil || row.Concurrency == nil || *row.Concurrency != 4 {
+				t.Fatalf("initial row concurrency = %+v, want 4", row)
+			}
+
+			reloadErrCh := make(chan error, 1)
+			if mode == "forced_upgrade" {
+				refusal, answered := lib.Act(t.Context(), Action{
+					Name:           ActionUpgradeEngine,
+					Model:          modelID,
+					ForceTerminate: true,
+				}, soon())
+				if !answered || refusal != nil {
+					releaseGate()
+					t.Fatalf("Act(forced upgrade) = (%+v, %v), want accepted", refusal, answered)
+				}
+			} else {
+				go func() {
+					reloadErrCh <- lib.ReloadAndWaitLoaded(t.Context(), modelID, 5*time.Second)
+				}()
+				waitFor(t, "supervised reload accepted", func() bool {
+					return lib.HasPendingUnload() && len(callsWithPrefix(fake, "load ")) == 1
+				})
+			}
+
+			// Switch live PolyStrata server from 4 slots to 1 slot before the
+			// transition finishes.
+			servingSlots.Store(1)
+
+			// Spin on AcquireUseChecked concurrently so we verify the VERY FIRST
+			// lease granted after the transition observes Concurrency == 1 (never 4).
+			firstLeaseSlots := make(chan uint64, 1)
+			stopSpin := make(chan struct{})
+			var spinWG sync.WaitGroup
+			spinWG.Add(1)
+			go func() {
+				defer spinWG.Done()
+				for {
+					select {
+					case <-stopSpin:
+						return
+					default:
+						if _, rel, ok := lib.AcquireUseChecked(piModel); ok {
+							snap := lib.Snapshot()
+							var got uint64
+							if snap != nil {
+								if row := modelState(*snap, modelID); row != nil && row.Concurrency != nil {
+									got = *row.Concurrency
+								}
+							}
+							rel()
+							firstLeaseSlots <- got
+							return
+						}
+						time.Sleep(time.Millisecond)
+					}
+				}
+			}()
+
+			releaseGate()
+			if mode == "supervised_reload" {
+				select {
+				case err := <-reloadErrCh:
+					if err != nil {
+						close(stopSpin)
+						spinWG.Wait()
+						t.Fatalf("ReloadAndWaitLoaded = %v, want nil", err)
+					}
+				case <-time.After(5 * time.Second):
+					close(stopSpin)
+					spinWG.Wait()
+					t.Fatal("timed out waiting for ReloadAndWaitLoaded")
+				}
+			}
+
+			select {
+			case got := <-firstLeaseSlots:
+				close(stopSpin)
+				spinWG.Wait()
+				if got != 1 {
+					t.Fatalf("%s first lease observed Concurrency = %d, want 1 (must never publish stale 4)", mode, got)
+				}
+			case <-time.After(5 * time.Second):
+				close(stopSpin)
+				spinWG.Wait()
+				t.Fatalf("%s timed out waiting for post-transition lease", mode)
+			}
+
+			if row := modelState(record.last(), modelID); row == nil || row.Concurrency == nil || *row.Concurrency != 1 {
+				t.Fatalf("%s published snapshot row = %+v, want Concurrency=1", mode, row)
+			}
+		})
+	}
+}
+
+func TestReloadAndWaitLoadedRecoversFromPanickingHooksWithoutCrash(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		panicTeardown   bool
+		panicInvalidate bool
+	}{
+		{name: "before_model_teardown_panic", panicTeardown: true},
+		{name: "on_prefix_warmup_invalidated_panic", panicInvalidate: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const (
+				modelID = "m1-reload-hook-panic"
+				piModel = "local/m1-reload-hook-panic"
+			)
+			fake := newFakeTool(t)
+			loadedRow := model(modelID, "loaded")
+			loadedRow["pi_model"] = piModel
+			loadedRow["engine"] = "polystrata"
+			fake.write("status.json", status(loadedRow))
+
+			var shouldPanic atomic.Bool
+			lib := New(Options{
+				Tool:             &fake.tool,
+				Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PATH": os.Getenv("PATH")},
+				JobDirectory:     filepath.Join(t.TempDir(), "jobs"),
+				ProgressInterval: time.Hour,
+				BeforeModelTeardown: func() {
+					if tc.panicTeardown && shouldPanic.Swap(false) {
+						panic("injected reload BeforeModelTeardown panic")
+					}
+				},
+				OnPrefixWarmupInvalidated: func(string) {
+					if tc.panicInvalidate && shouldPanic.Swap(false) {
+						panic("injected reload OnPrefixWarmupInvalidated panic")
+					}
+				},
+			})
+			t.Cleanup(lib.Close)
+			lib.Refresh(t.Context())
+			if err := lib.awaitSettled(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+
+			lib.mu.Lock()
+			lib.prefixWarmed[modelID] = prefixWarmupFingerprint{ModelID: modelID, PiModel: piModel, Engine: "polystrata"}
+			lib.mu.Unlock()
+			shouldPanic.Store(true)
+
+			// Must return an error cleanly without crashing the process!
+			err := lib.ReloadAndWaitLoaded(t.Context(), modelID, 5*time.Second)
+			var loadErr *LocalModelLoadError
+			if !errors.As(err, &loadErr) || loadErr.Code != CodeLoadFailed {
+				t.Fatalf("ReloadAndWaitLoaded on hook panic = %v, want LocalModelLoadError(%s)", err, CodeLoadFailed)
+			}
+
+			waitFor(t, "reload worker cleans up reservations after panic", func() bool {
+				lib.mu.Lock()
+				defer lib.mu.Unlock()
+				return !lib.hasPendingLifecycleTransitionLocked() &&
+					len(lib.loadReservations) == 0 &&
+					lib.activePreLaunch == 0 &&
+					len(lib.jobs) == 0
+			})
+			if calls := callsWithPrefix(fake, "load "); len(calls) != 0 {
+				t.Fatalf("load child spawned despite hook panic: %v", calls)
+			}
+			_, rel, ok := lib.AcquireUseChecked(piModel)
+			if !ok {
+				t.Fatal("AcquireUseChecked failed after recovered reload hook panic")
+			}
+			rel()
+		})
+	}
+}
+
+func TestFencedRefreshNeverReplaysStale4GiBMemoryAsFresh(t *testing.T) {
+	const (
+		modelID        = "m1-fence-4gib"
+		piModel        = "local/m1-fence-4gib"
+		fourGiB uint64 = 4 << 30
+	)
+	fake := newFakeTool(t)
+
+	loadedRow := model(modelID, "loaded")
+	loadedRow["pi_model"] = piModel
+	loadedRow["pool"] = "unified"
+	loadedRow["memory_bytes"] = fourGiB
+	loadedRow["endpoint"] = map[string]any{"base_url": "http://127.0.0.1:18851/v1", "gateway_model": "localmodels-library/" + modelID}
+	loadedDoc := status(loadedRow)
+	loadedDoc["pools"] = []any{
+		map[string]any{
+			"id":          "unified",
+			"kind":        "unified",
+			"total_bytes": uint64(24 << 30),
+			"used_bytes":  fourGiB,
+			"holders": []any{
+				map[string]any{"kind": "model", "id": modelID, "name": modelID, "bytes": fourGiB},
+			},
+		},
+	}
+	fake.write("status.json", loadedDoc)
+
+	idleRow := model(modelID, "idle")
+	idleRow["pi_model"] = piModel
+	idleRow["pool"] = "unified"
+	idleRow["memory_bytes"] = fourGiB
+	idleDoc := status(idleRow)
+	idleDoc["pools"] = []any{
+		map[string]any{
+			"id":          "unified",
+			"kind":        "unified",
+			"total_bytes": uint64(24 << 30),
+			"used_bytes":  uint64(0),
+			"holders":     []any{},
+		},
+	}
+	idleStatusRaw, _ := json.Marshal(idleDoc)
+	fake.script("unload", fakeScript{
+		Lines:       []fakeLine{{Line: resultLine(modelID)}},
+		StatusAfter: idleStatusRaw,
+	})
+
+	record := &recorder{}
+	lib := New(Options{
+		Tool:             &fake.tool,
+		Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PATH": os.Getenv("PATH")},
+		JobDirectory:     filepath.Join(t.TempDir(), "jobs"),
+		Publish:          record.publish,
+		RuntimeChanged:   record.runtimeChanged,
+		ProgressInterval: 10 * time.Millisecond,
+	})
+	t.Cleanup(lib.Close)
+
+	initial := lib.Refresh(t.Context())
+	if err := lib.awaitSettled(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if len(initial.Pools) != 1 || initial.Pools[0].UsedBytes != fourGiB {
+		t.Fatalf("initial pools = %+v, want UsedBytes=%d", initial.Pools, fourGiB)
+	}
+
+	// Start a slow Refresh that reads the 4 GiB loaded status BEFORE unload
+	// confirms, then waits on status-hold.
+	statusHold := filepath.Join(fake.state, "status-hold")
+	if err := os.WriteFile(statusHold, []byte("1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	releaseHold := func() { _ = os.Remove(statusHold) }
+	t.Cleanup(releaseHold)
+
+	staleRefreshDone := make(chan wire.LocalModelsSnapshot, 1)
+	go func() {
+		staleRefreshDone <- lib.Refresh(t.Context())
+	}()
+
+	waitFor(t, "slow Refresh captures 4 GiB pre-unload status", func() bool {
+		_, err := os.Stat(filepath.Join(fake.state, "status-read"))
+		return err == nil
+	})
+
+	// Complete UnloadIdleModels while the slow Refresh is held mid-read.
+	report := lib.UnloadIdleModels(t.Context(), modelID)
+	if report.Confirmed != 1 || report.Failed != 0 {
+		releaseHold()
+		t.Fatalf("UnloadIdleModels = %+v, want Confirmed=1 Failed=0", report)
+	}
+
+	// Release slow Refresh; finishRefreshLocked fences the row BEFORE commit.
+	// The committed snapshot MUST report 0 used bytes and MUST NOT be marked
+	// fresh for PublishCachedIfFresh replay!
+	releaseHold()
+	var committed wire.LocalModelsSnapshot
+	select {
+	case committed = <-staleRefreshDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for fenced Refresh")
+	}
+
+	if row := modelState(committed, modelID); row == nil || row.State != "idle" || row.Endpoint != nil {
+		t.Fatalf("fenced Refresh row = %+v, want idle with nil endpoint", row)
+	}
+	if len(committed.Pools) != 1 || committed.Pools[0].UsedBytes != 0 || len(committed.Pools[0].Holders) != 0 {
+		t.Fatalf("fenced Refresh pools = %+v, want UsedBytes=0 Holders=[]", committed.Pools)
+	}
+	if cur := lib.Snapshot(); cur == nil || len(cur.Pools) != 1 || cur.Pools[0].UsedBytes != 0 {
+		t.Fatalf("cached lib.Snapshot().Pools = %+v, want UsedBytes=0", cur)
+	}
+	lib.mu.Lock()
+	refreshAtZero := lib.lastRefreshAt.IsZero()
+	lib.mu.Unlock()
+	if !refreshAtZero {
+		t.Fatal("fenced Refresh stamped lastRefreshAt as fresh; want zero time")
+	}
+	if lib.PublishCachedIfFresh(t.Context()) {
+		t.Fatal("PublishCachedIfFresh replayed a fenced Refresh snapshot as fresh, want false")
+	}
 }
