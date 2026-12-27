@@ -4630,3 +4630,344 @@ func TestFailedUnloadAfterUnreachableOrReplacementRetainsResidentBudgetUntilReco
 		}
 	})
 }
+
+// nonComparableLifecycleBridge is passed by value (contains slice and func fields,
+// so reflect.TypeOf(b).Comparable() == false) to verify non-comparable Engine
+// identity, genuine eviction execution, and zero cross-instance key aliasing.
+type nonComparableLifecycleBridge struct {
+	kind     edgemodel.BackendKind
+	details  []edgemodel.BridgeModelInfo
+	probeFn  func(context.Context) (edgemodel.ProbeResult, error)
+	loadFn   func(context.Context, edgemodel.ModelID) error
+	unloadFn func(context.Context, edgemodel.ModelID) error
+}
+
+func (b nonComparableLifecycleBridge) Name() edgemodel.BackendKind {
+	if b.kind != "" {
+		return b.kind
+	}
+	return edgemodel.BackendAppleFM
+}
+
+func (b nonComparableLifecycleBridge) Probe(ctx context.Context) (edgemodel.ProbeResult, error) {
+	if b.probeFn != nil {
+		return b.probeFn(ctx)
+	}
+	ids := make([]string, 0, len(b.details))
+	loaded := make([]string, 0, len(b.details))
+	for _, d := range b.details {
+		ids = append(ids, d.ID)
+		if d.Status == edgemodel.ModelStateLoaded {
+			loaded = append(loaded, d.ID)
+		}
+	}
+	return edgemodel.ProbeResult{
+		Reachable:    true,
+		Backend:      b.Name(),
+		Models:       ids,
+		ModelDetails: append([]edgemodel.BridgeModelInfo(nil), b.details...),
+		Health: &edgemodel.BridgeHealth{
+			Status:       "ok",
+			Backend:      b.Name(),
+			ThermalState: edgemodel.ThermalNominal,
+			LoadedModels: loaded,
+		},
+	}, nil
+}
+
+func (b nonComparableLifecycleBridge) GenerateText(_ context.Context, _ edgemodel.TextRequest) (edgemodel.TextResponse, error) {
+	return edgemodel.TextResponse{Text: `{"title":"OK","cleaned_text":"ok"}`, Backend: b.Name()}, nil
+}
+
+func (b nonComparableLifecycleBridge) Embed(_ context.Context, texts []string) ([][]float32, error) {
+	out := make([][]float32, len(texts))
+	for i := range out {
+		out[i] = []float32{1, 0}
+	}
+	return out, nil
+}
+
+func (b nonComparableLifecycleBridge) LoadModel(ctx context.Context, id edgemodel.ModelID) error {
+	if b.loadFn != nil {
+		return b.loadFn(ctx, id)
+	}
+	return nil
+}
+
+func (b nonComparableLifecycleBridge) UnloadModel(ctx context.Context, id edgemodel.ModelID) error {
+	if b.unloadFn != nil {
+		return b.unloadFn(ctx, id)
+	}
+	return nil
+}
+
+func TestNonComparableBridgeEngineIdentityAndEvictionIsolation(t *testing.T) {
+	t.Parallel()
+
+	t.Run("UnloadModelUnloadAllAndRollbackInvokeNonComparableEngine", func(t *testing.T) {
+		t.Parallel()
+		const capMB = int64(600)
+		var unloadCalls atomic.Int64
+
+		bridgeA := nonComparableLifecycleBridge{
+			kind: edgemodel.BackendAppleFM,
+			details: []edgemodel.BridgeModelInfo{
+				{ID: string(edgemodel.ModelTinyText05B), MemoryMB: 600, Status: edgemodel.ModelStateReady},
+				{ID: string(edgemodel.ModelEdgeChat15B), MemoryMB: 600, Status: edgemodel.ModelStateReady},
+			},
+			unloadFn: func(_ context.Context, _ edgemodel.ModelID) error {
+				unloadCalls.Add(1)
+				return nil
+			},
+		}
+
+		em := edgemodel.New(config.EdgeAIPreferences{
+			Enabled:           true,
+			Backend:           "auto",
+			MaxMemoryMB:       int(capMB),
+			MinBatteryPercent: 20,
+			ThermalGuard:      "balanced",
+		})
+		em.SetTelemetryProvider(&dynamicTelemetry{tel: edgemodel.DeviceTelemetry{
+			BatteryPercent:    95,
+			AvailableMemoryMB: 4096,
+			Thermal:           edgemodel.ThermalNominal,
+		}})
+		em.SetBridgeEngine(bridgeA)
+		_ = em.ProbeBridge(context.Background())
+
+		if err := em.LoadModelContext(context.Background(), edgemodel.ModelTinyText05B); err != nil {
+			t.Fatalf("LoadModelContext(0.5B): %v", err)
+		}
+		if got := em.ResidentMemoryBytes(); got != 600*mb {
+			t.Fatalf("expected 600 MB resident, got %d", got)
+		}
+
+		// Explicit UnloadModelContext MUST genuinely invoke bridgeA.UnloadModel!
+		if err := em.UnloadModelContext(context.Background(), edgemodel.ModelTinyText05B); err != nil {
+			t.Fatalf("UnloadModelContext(0.5B): %v", err)
+		}
+		if got := unloadCalls.Load(); got != 1 {
+			t.Fatalf("expected bridgeA.UnloadModel invoked once, got %d", got)
+		}
+		if got := em.ResidentMemoryBytes(); got != 0 {
+			t.Fatalf("expected ResidentMemoryBytes() == 0 after unload, got %d", got)
+		}
+
+		// Subsequent 600 MB model loads and unloads cleanly via UnloadAllContext.
+		if err := em.LoadModelContext(context.Background(), edgemodel.ModelEdgeChat15B); err != nil {
+			t.Fatalf("LoadModelContext(1.5B): %v", err)
+		}
+		if err := em.UnloadAllContext(context.Background()); err != nil {
+			t.Fatalf("UnloadAllContext: %v", err)
+		}
+		if got := unloadCalls.Load(); got != 2 {
+			t.Fatalf("expected UnloadAllContext to invoke bridgeA.UnloadModel (total=2), got %d", got)
+		}
+		if got := em.ResidentMemoryBytes(); got != 0 {
+			t.Fatalf("expected ResidentMemoryBytes() == 0 after UnloadAllContext, got %d", got)
+		}
+
+		// Cancelled LoadModelContext rollback on a non-comparable engine MUST also invoke UnloadModel.
+		loadEntered := make(chan struct{})
+		releaseLoad := make(chan struct{})
+		var rollbackUnloads atomic.Int64
+		bridgeRollback := nonComparableLifecycleBridge{
+			kind: edgemodel.BackendAppleFM,
+			details: []edgemodel.BridgeModelInfo{
+				{ID: string(edgemodel.ModelTinyText05B), MemoryMB: 600, Status: edgemodel.ModelStateReady},
+			},
+			loadFn: func(_ context.Context, _ edgemodel.ModelID) error {
+				close(loadEntered)
+				<-releaseLoad
+				return nil
+			},
+			unloadFn: func(_ context.Context, _ edgemodel.ModelID) error {
+				rollbackUnloads.Add(1)
+				return nil
+			},
+		}
+		em.SetBridgeEngine(bridgeRollback)
+		_ = em.ProbeBridge(context.Background())
+
+		loadCtx, cancel := context.WithCancel(context.Background())
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- em.LoadModelContext(loadCtx, edgemodel.ModelTinyText05B)
+		}()
+		<-loadEntered
+		cancel()
+		close(releaseLoad)
+		if err := <-errCh; !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		if got := rollbackUnloads.Load(); got != 1 {
+			t.Fatalf("expected rollback to invoke non-comparable bridge.UnloadModel once, got %d", got)
+		}
+		if got := em.ResidentMemoryBytes(); got != 0 {
+			t.Fatalf("expected ResidentMemoryBytes() == 0 after rollback, got %d", got)
+		}
+	})
+
+	t.Run("DistinctSameTypeNonComparableEnginesNeverAliasRetainedEvictionsOrBarriers", func(t *testing.T) {
+		t.Parallel()
+		const capMB = int64(600)
+		var (
+			aUnloadCalls atomic.Int64
+			bLoadCalls   atomic.Int64
+		)
+
+		bridgeA := nonComparableLifecycleBridge{
+			kind: edgemodel.BackendAppleFM,
+			details: []edgemodel.BridgeModelInfo{
+				{ID: string(edgemodel.ModelTinyText05B), MemoryMB: 600, Status: edgemodel.ModelStateReady},
+			},
+			unloadFn: func(_ context.Context, _ edgemodel.ModelID) error {
+				aUnloadCalls.Add(1)
+				return errors.New("bridgeA native eviction failed")
+			},
+		}
+
+		// bridgeB has the EXACT same concrete non-comparable struct type as bridgeA,
+		// reporting ModelTinyText05B as Ready (absent from loaded models).
+		bridgeB := nonComparableLifecycleBridge{
+			kind: edgemodel.BackendAppleFM,
+			details: []edgemodel.BridgeModelInfo{
+				{ID: string(edgemodel.ModelTinyText05B), MemoryMB: 600, Status: edgemodel.ModelStateReady},
+				{ID: string(edgemodel.ModelEdgeChat15B), MemoryMB: 600, Status: edgemodel.ModelStateReady},
+			},
+			loadFn: func(_ context.Context, _ edgemodel.ModelID) error {
+				bLoadCalls.Add(1)
+				return nil
+			},
+		}
+
+		em := edgemodel.New(config.EdgeAIPreferences{
+			Enabled:           true,
+			Backend:           "auto",
+			MaxMemoryMB:       int(capMB),
+			MinBatteryPercent: 20,
+			ThermalGuard:      "balanced",
+		})
+		em.SetTelemetryProvider(&dynamicTelemetry{tel: edgemodel.DeviceTelemetry{
+			BatteryPercent:    95,
+			AvailableMemoryMB: 4096,
+			Thermal:           edgemodel.ThermalNominal,
+		}})
+		em.SetBridgeEngine(bridgeA)
+		_ = em.ProbeBridge(context.Background())
+
+		if err := em.LoadModelContext(context.Background(), edgemodel.ModelTinyText05B); err != nil {
+			t.Fatalf("bridgeA LoadModelContext(0.5B): %v", err)
+		}
+
+		// Failed unload on bridgeA MUST invoke bridgeA.UnloadModel and retain 600 MB!
+		if err := em.UnloadModelContext(context.Background(), edgemodel.ModelTinyText05B); err == nil {
+			t.Fatal("expected bridgeA UnloadModelContext to fail")
+		}
+		if got := aUnloadCalls.Load(); got != 1 {
+			t.Fatalf("expected bridgeA.UnloadModel called once, got %d", got)
+		}
+		if got := em.ResidentMemoryBytes(); got != 600*mb {
+			t.Fatalf("expected ResidentMemoryBytes() == 600 MB after bridgeA failed unload, got %d", got)
+		}
+
+		// Swap to distinct non-comparable instance bridgeB of the EXACT same concrete type
+		// and run a reachable ProbeBridge reporting ModelTinyText05B absent.
+		em.SetBridgeEngine(bridgeB)
+		stB := em.ProbeBridge(context.Background())
+		if !stB.BridgeReachable {
+			t.Fatal("expected bridgeB reachable")
+		}
+
+		// bridgeB's probe MUST NOT alias bridgeA's key or clear bridgeA's retained eviction!
+		if got := em.ResidentMemoryBytes(); got != 600*mb {
+			t.Fatalf("bridgeB probe aliased and cleared bridgeA retained eviction: got %d, want %d", got, 600*mb)
+		}
+		if err := em.LoadModelContext(context.Background(), edgemodel.ModelTinyText05B); !errors.Is(err, edgemodel.ErrMemoryBudgetExceeded) {
+			t.Fatalf("expected bridgeB LoadModel(0.5B) rejected under 600 MB cap while bridgeA retains 600 MB, got %v", err)
+		}
+		if err := em.LoadModelContext(context.Background(), edgemodel.ModelEdgeChat15B); !errors.Is(err, edgemodel.ErrMemoryBudgetExceeded) {
+			t.Fatalf("expected bridgeB LoadModel(1.5B) rejected under 600 MB cap while bridgeA retains 600 MB, got %v", err)
+		}
+		if got := bLoadCalls.Load(); got != 0 {
+			t.Fatalf("bridgeB.LoadModel must not have been invoked while over cap, got %d calls", got)
+		}
+
+		// Subcase: Blocked UnloadModel on non-comparable A + swap to same-type non-comparable B
+		// retains A's footprint until A's UnloadModel completes, without aliasing barriers.
+		aBlockedEntered := make(chan struct{})
+		releaseABlocked := make(chan struct{})
+		var b2LoadCalls atomic.Int64
+
+		bridgeA2 := nonComparableLifecycleBridge{
+			kind: edgemodel.BackendAppleFM,
+			details: []edgemodel.BridgeModelInfo{
+				{ID: string(edgemodel.ModelTinyText05B), MemoryMB: 600, Status: edgemodel.ModelStateLoaded},
+			},
+			unloadFn: func(_ context.Context, _ edgemodel.ModelID) error {
+				close(aBlockedEntered)
+				<-releaseABlocked
+				return nil
+			},
+		}
+		bridgeB2 := nonComparableLifecycleBridge{
+			kind: edgemodel.BackendAppleFM,
+			details: []edgemodel.BridgeModelInfo{
+				{ID: string(edgemodel.ModelTinyText05B), MemoryMB: 600, Status: edgemodel.ModelStateReady},
+			},
+			loadFn: func(_ context.Context, _ edgemodel.ModelID) error {
+				b2LoadCalls.Add(1)
+				return nil
+			},
+		}
+
+		em2 := edgemodel.New(config.EdgeAIPreferences{
+			Enabled:           true,
+			Backend:           "auto",
+			MaxMemoryMB:       int(capMB),
+			MinBatteryPercent: 20,
+			ThermalGuard:      "balanced",
+		})
+		em2.SetTelemetryProvider(&dynamicTelemetry{tel: edgemodel.DeviceTelemetry{
+			BatteryPercent:    95,
+			AvailableMemoryMB: 4096,
+			Thermal:           edgemodel.ThermalNominal,
+		}})
+		em2.SetBridgeEngine(bridgeA2)
+		_ = em2.ProbeBridge(context.Background())
+
+		u2ErrCh := make(chan error, 1)
+		go func() {
+			u2ErrCh <- em2.UnloadModelContext(context.Background(), edgemodel.ModelTinyText05B)
+		}()
+		<-aBlockedEntered
+
+		em2.SetBridgeEngine(bridgeB2)
+		_ = em2.ProbeBridge(context.Background())
+
+		// While bridgeA2's unload is blocked, bridgeB2 MUST fail immediately with budget error
+		// (not block on bridgeA2's unload barrier via key aliasing, and not bypass cap!).
+		if err := em2.LoadModelContext(context.Background(), edgemodel.ModelTinyText05B); !errors.Is(err, edgemodel.ErrMemoryBudgetExceeded) {
+			t.Fatalf("expected immediate ErrMemoryBudgetExceeded on bridgeB2 while bridgeA2 unload is blocked, got %v", err)
+		}
+		if got := b2LoadCalls.Load(); got != 0 {
+			t.Fatalf("bridgeB2.LoadModel must not run while bridgeA2 unload holds 600 MB, got %d", got)
+		}
+
+		// Once bridgeA2's unload finishes cleanly, residency drops to 0 and bridgeB2 load succeeds!
+		close(releaseABlocked)
+		if err := <-u2ErrCh; err != nil {
+			t.Fatalf("bridgeA2 UnloadModelContext: %v", err)
+		}
+		if got := em2.ResidentMemoryBytes(); got != 0 {
+			t.Fatalf("expected ResidentMemoryBytes() == 0 after bridgeA2 unload finished, got %d", got)
+		}
+		if err := em2.LoadModelContext(context.Background(), edgemodel.ModelTinyText05B); err != nil {
+			t.Fatalf("expected bridgeB2 LoadModel(0.5B) to succeed after bridgeA2 finished, got %v", err)
+		}
+		if got := b2LoadCalls.Load(); got != 1 {
+			t.Fatalf("expected bridgeB2.LoadModel called once, got %d", got)
+		}
+	})
+}
