@@ -55,9 +55,9 @@ function isUnresolvedRuntimeDefaultSentinel(
 
 function matchesVerifiedLocalCatalogEntry(
   normalizedSelector: string,
-  entry: VerifiedLocalModelCandidate,
+  entry: VerifiedLocalModelCandidate | null | undefined,
 ): boolean {
-  const id = entry.id.trim();
+  const id = typeof entry?.id === "string" ? entry.id.trim() : "";
   if (!id || !normalizedSelector) return false;
   const selLower = normalizedSelector.toLowerCase();
   const idLower = id.toLowerCase();
@@ -134,14 +134,17 @@ export function resolveVerifiedLocalModelMatch<
   const rt = input.runtimeType?.trim().toLowerCase() ?? "";
   const isPiRuntime = rt === "pi";
 
+  const localModels = Array.isArray(input.localModels) ? input.localModels : [];
   const byUsedBy = isPiRuntime
-    ? input.localModels.find((entry) =>
-        entry.usedByAgentIds?.some(
-          (id) =>
-            id === input.actorId ||
-            (Boolean(input.agentManagementId) &&
-              id === input.agentManagementId),
-        ),
+    ? localModels.find(
+        (entry) =>
+          Array.isArray(entry?.usedByAgentIds) &&
+          entry.usedByAgentIds.some(
+            (id: unknown) =>
+              id === input.actorId ||
+              (Boolean(input.agentManagementId) &&
+                id === input.agentManagementId),
+          ),
       )
     : undefined;
 
@@ -149,7 +152,7 @@ export function resolveVerifiedLocalModelMatch<
   // always routes through Local Daemon's managed local runtime.
   if (isManagedLocalPi) {
     const matchedLocal =
-      input.localModels.find((entry) =>
+      localModels.find((entry) =>
         matchesVerifiedLocalCatalogEntry(normalized, entry),
       ) ?? (normalized === LEGACY_LOCAL_AGENT_PI_MODEL ? byUsedBy : undefined);
     return { isLocal: true, matchedLocal };
@@ -159,7 +162,7 @@ export function resolveVerifiedLocalModelMatch<
   // computer's local-models catalog (never trust prefixes against an empty or
   // non-matching catalog, where a remote endpoint could be aliased).
   if (isOllamaOrLmStudio) {
-    const matchedLocal = input.localModels.find((entry) =>
+    const matchedLocal = localModels.find((entry) =>
       matchesVerifiedLocalCatalogEntry(normalized, entry),
     );
     if (!matchedLocal) {
@@ -277,7 +280,7 @@ function pickPreferred<T extends LocalPiRuntimeModelCandidate>(
 ): T | undefined {
   return (
     models.find(
-      ({ isDefault, is_default }) => isDefault === true || is_default === true,
+      (model) => model.isDefault === true || model.is_default === true,
     ) ?? models[0]
   );
 }
@@ -291,7 +294,7 @@ const DSH_DEFAULT_PROVIDER_ID = "deepseek-official";
 function decodeDshModelPair(
   modelId: string | null | undefined,
 ): { readonly provider: string; readonly model: string } | undefined {
-  const trimmed = modelId?.trim() ?? "";
+  const trimmed = typeof modelId === "string" ? modelId.trim() : "";
   if (!trimmed || trimmed.toLowerCase() === "dsh-default") return undefined;
   if (trimmed.startsWith("[")) {
     try {
@@ -339,7 +342,7 @@ function normalizeDshLegacyLeaf(model: string): string {
 export function normalizeDshModelId(
   modelId: string | null | undefined,
 ): string {
-  const trimmed = modelId?.trim() ?? "";
+  const trimmed = typeof modelId === "string" ? modelId.trim() : "";
   if (!trimmed) return "";
   if (trimmed.toLowerCase() === "dsh-default") return "dsh-default";
   const pair = decodeDshModelPair(trimmed);
@@ -362,31 +365,35 @@ export function findRuntimeModelMatch<T extends LocalPiRuntimeModelCandidate>(
   runtimeType: string,
   modelId: string,
 ): T | undefined {
-  if (!models || models.length === 0) return undefined;
-  const exact = models.find(({ id }) => id === modelId);
+  const validModels =
+    Array.isArray(models) && typeof modelId === "string"
+      ? models.filter((model): model is T => typeof model?.id === "string")
+      : [];
+  if (validModels.length === 0) return undefined;
+  const exact = validModels.find((model) => model.id === modelId);
   if (exact) return exact;
   if (modelId === `${runtimeType}-default`) {
-    return pickPreferred(models);
+    return pickPreferred(validModels);
   }
   if (runtimeType === "dsh") {
     const reqPair = decodeDshModelPair(modelId);
     const reqNormalized = normalizeDshModelId(modelId);
     if (!reqNormalized) return undefined;
-    const byNormalized = models.find(
-      ({ id }) => normalizeDshModelId(id) === reqNormalized,
+    const byNormalized = validModels.find(
+      (model) => normalizeDshModelId(model.id) === reqNormalized,
     );
     if (byNormalized) return byNormalized;
     if (!reqPair) {
-      const leafMatches = models.filter(({ id }) => {
-        const candidatePair = decodeDshModelPair(id);
+      const leafMatches = validModels.filter((model) => {
+        const candidatePair = decodeDshModelPair(model.id);
         const leaf = candidatePair
           ? normalizeDshLegacyLeaf(candidatePair.model).toLowerCase()
-          : normalizeDshLegacyLeaf(id).toLowerCase();
+          : normalizeDshLegacyLeaf(model.id).toLowerCase();
         return leaf === reqNormalized;
       });
       const official = leafMatches.find(
-        ({ id }) =>
-          decodeDshModelPair(id)?.provider.toLowerCase() ===
+        (model) =>
+          decodeDshModelPair(model.id)?.provider.toLowerCase() ===
           DSH_DEFAULT_PROVIDER_ID,
       );
       if (official) return official;
@@ -399,13 +406,13 @@ export function findRuntimeModelMatch<T extends LocalPiRuntimeModelCandidate>(
   }
   const normalized = normalizeLocalPiModel(modelId);
   if (!normalized) return undefined;
-  const byNormalized = models.find(
-    ({ id }) => normalizeLocalPiModel(id) === normalized,
+  const byNormalized = validModels.find(
+    (model) => normalizeLocalPiModel(model.id) === normalized,
   );
   if (byNormalized) return byNormalized;
   if (normalized === LEGACY_LOCAL_AGENT_PI_MODEL) {
-    const localModels = models.filter(({ id }) =>
-      normalizeLocalPiModel(id).startsWith(LOCAL_PI_PROVIDER_PREFIX),
+    const localModels = validModels.filter((model) =>
+      normalizeLocalPiModel(model.id).startsWith(LOCAL_PI_PROVIDER_PREFIX),
     );
     return pickPreferred(localModels);
   }
@@ -413,8 +420,8 @@ export function findRuntimeModelMatch<T extends LocalPiRuntimeModelCandidate>(
     normalized === LEGACY_BYOK_PI_MODEL ||
     normalized === LEGACY_BYOK_PI_PROVIDER
   ) {
-    const byokModels = models.filter(({ id }) =>
-      id.startsWith(BYOK_PI_PROVIDER_PREFIX),
+    const byokModels = validModels.filter((model) =>
+      model.id.startsWith(BYOK_PI_PROVIDER_PREFIX),
     );
     return pickPreferred(byokModels);
   }

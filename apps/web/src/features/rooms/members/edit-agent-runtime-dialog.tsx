@@ -142,10 +142,43 @@ export function EditAgentRuntimeDialog({
     chatAccountId !== undefined &&
     computers.error instanceof TeamHubError &&
     [401, 403, 404].includes(computers.error.status);
-  const computerItems =
-    !accessRevoked && Array.isArray(computers.data?.items)
-      ? computers.data.items
-      : undefined;
+  const computerItems = useMemo(() => {
+    if (accessRevoked || !Array.isArray(computers.data?.items)) {
+      return undefined;
+    }
+    const sanitized: LocalComputer[] = [];
+    for (const item of computers.data.items) {
+      if (item == null || typeof item !== "object") continue;
+      const runtimes: LocalComputer["runtimes"] = [];
+      if (Array.isArray(item.runtimes)) {
+        for (const rt of item.runtimes) {
+          if (rt == null || typeof rt !== "object") continue;
+          const models: LocalComputer["runtimes"][number]["models"] = [];
+          if (Array.isArray(rt.models)) {
+            for (const entry of rt.models) {
+              if (typeof entry?.id !== "string") continue;
+              models.push(
+                Array.isArray(entry.allowed_reasoning_effort)
+                  ? {
+                      ...entry,
+                      allowed_reasoning_effort:
+                        entry.allowed_reasoning_effort.filter(
+                          (effort) =>
+                            typeof effort === "string" &&
+                            effort.trim().length > 0,
+                        ),
+                    }
+                  : entry,
+              );
+            }
+          }
+          runtimes.push({ ...rt, models });
+        }
+      }
+      sanitized.push({ ...item, runtimes });
+    }
+    return sanitized;
+  }, [accessRevoked, computers.data?.items]);
   const selection = useAgentMoveTarget(registration, computerItems, tenantId);
   const {
     computer,
@@ -496,9 +529,7 @@ export function EditAgentRuntimeDialog({
                   ]
                 : undefined
             }
-            disabled={
-              modelLocked || (selection.modelOptions.length === 0 && !model)
-            }
+            disabled={modelLocked || (modelOptions.length === 0 && !model)}
             onValueChange={selection.selectModel}
             value={model}
             unavailableLabel={
@@ -594,7 +625,7 @@ export function EditAgentRuntimeDialog({
           !loading &&
           !unavailable &&
           localReady &&
-          selection.modelOptions.length > 0 ? (
+          modelOptions.length > 0 ? (
             <p className="pb-1 pl-[calc(7rem+1.5rem+1px)] text-xs text-muted-foreground">
               <RichMessage
                 message={createAgentMessages.manageModels}
@@ -653,7 +684,7 @@ export function EditAgentRuntimeDialog({
               computer={computer}
               computersLink={computersLink}
               error={error}
-              hasModelOptions={selection.modelOptions.length > 0}
+              hasModelOptions={modelOptions.length > 0}
               isLoadingLocalModels={localModels.isLoading}
               loading={loading}
               localModelsAvailable={localModels.data?.available}
@@ -1000,32 +1031,47 @@ function ReasoningSelect({
   value?: TeamHubAgentReasoningEffort;
 }) {
   const t = useT();
-  if (!allowed?.length) {
-    if (!savedUnavailableEffort) return null;
+  const validAllowed = Array.isArray(allowed)
+    ? allowed.filter(
+        (effort): effort is TeamHubAgentReasoningEffort =>
+          typeof effort === "string" && effort.trim().length > 0,
+      )
+    : [];
+  const validSavedUnavailable =
+    typeof savedUnavailableEffort === "string" &&
+    savedUnavailableEffort.trim().length > 0
+      ? savedUnavailableEffort
+      : undefined;
+  if (!validAllowed.length) {
+    if (!validSavedUnavailable) return null;
     return (
       <SettingSelect
         aria-label={t(agentRuntimeMessages.reasoningLabel)}
         disabled
         label={t(agentRuntimeMessages.reasoning)}
         onValueChange={() => {}}
-        value={savedUnavailableEffort}
+        value={validSavedUnavailable}
       >
-        <SelectItem disabled value={savedUnavailableEffort}>
+        <SelectItem disabled value={validSavedUnavailable}>
           {t(agentRuntimeMessages.unavailableOption, {
-            name: reasoningEffortLabel(savedUnavailableEffort, t),
+            name: reasoningEffortLabel(validSavedUnavailable, t),
           })}
         </SelectItem>
       </SettingSelect>
     );
   }
+  const safeValue =
+    typeof value === "string" && validAllowed.includes(value)
+      ? value
+      : (validAllowed[0] ?? "");
   return (
     <SettingSelect
       aria-label={t(agentRuntimeMessages.reasoningLabel)}
       label={t(agentRuntimeMessages.reasoning)}
       onValueChange={(next) => onChange(next)}
-      value={value ?? ""}
+      value={safeValue}
     >
-      {allowed.map((effort) => (
+      {validAllowed.map((effort) => (
         <SelectItem key={effort} value={effort}>
           {reasoningEffortLabel(effort, t)}
         </SelectItem>
