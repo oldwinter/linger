@@ -433,7 +433,7 @@ function writeJson(
   body: unknown,
   extraHeaders: OutgoingHttpHeaders = {},
 ): void {
-  if (res.headersSent) return;
+  if (res.headersSent || res.destroyed || res.writableEnded) return;
   const payload = JSON.stringify(body);
   res.writeHead(status, {
     "content-type": "application/json; charset=utf-8",
@@ -781,6 +781,7 @@ export class HerdrCoreLocalBridge {
   #resumeListener: (() => void) | undefined;
   #uxTickTimer: ReturnType<typeof setInterval> | undefined;
   #uxTickRunning = false;
+  #stopped = false;
 
   constructor(options: HerdrCoreLocalBridgeOptions = {}) {
     this.#options = options;
@@ -944,6 +945,7 @@ export class HerdrCoreLocalBridge {
     if (this.#server && this.#listenPort !== undefined) {
       return this.#listenPort;
     }
+    this.#stopped = false;
 
     const server = http.createServer((req, res) => {
       void this.#handleLoopbackHttp(req, res).catch((error: unknown) => {
@@ -1005,23 +1007,28 @@ export class HerdrCoreLocalBridge {
     return boundPort;
   }
 
-  #handleOsResume(): void {
-    this.#options.log?.info("herdr_core.os_resume_reconnect", {
-      active_sse_streams: this.#activeSseStreams.size,
-    });
+  #closeAllSseStreams(): void {
     for (const stream of [...this.#activeSseStreams]) {
       this.#activeSseStreams.delete(stream);
       try {
         stream.close();
       } catch {
-        // Ignore teardown errors on OS wake.
+        // Ignore teardown errors.
       }
     }
+  }
+
+  #handleOsResume(): void {
+    this.#options.log?.info("herdr_core.os_resume_reconnect", {
+      active_sse_streams: this.#activeSseStreams.size,
+    });
+    this.#closeAllSseStreams();
     void this.detect().catch(() => undefined);
     this.#options.onResume?.();
   }
 
   async stop(): Promise<void> {
+    this.#stopped = true;
     if (this.#resumeListener && this.#options.powerMonitor) {
       const listener = this.#resumeListener;
       this.#resumeListener = undefined;
@@ -1038,7 +1045,7 @@ export class HerdrCoreLocalBridge {
       this.#uxTickTimer = undefined;
     }
     this.#uxV3.dispose();
-    this.#activeSseStreams.clear();
+    this.#closeAllSseStreams();
     for (const session of [...this.#activeSessions]) {
       this.#activeSessions.delete(session);
       try {
@@ -1063,6 +1070,7 @@ export class HerdrCoreLocalBridge {
       }
       this.#sockets.clear();
     });
+    this.#closeAllSseStreams();
     this.#options.log?.info("herdr_core.bridge_stopped", {});
   }
 
@@ -1349,6 +1357,16 @@ export class HerdrCoreLocalBridge {
     search: string,
     extraHeaders: OutgoingHttpHeaders,
   ): Promise<void> {
+    if (this.#stopped) {
+      writeError(
+        res,
+        503,
+        "HERDR_CORE_UNAVAILABLE",
+        "Local herdr-core bridge is stopped.",
+        extraHeaders,
+      );
+      return;
+    }
     const method = (req.method ?? "GET").toUpperCase();
     const query = new URLSearchParams(search);
 
@@ -1516,6 +1534,16 @@ export class HerdrCoreLocalBridge {
     }
 
     if (subPath === "/terminal/conversation/stream" && method === "GET") {
+      if (this.#stopped) {
+        writeError(
+          res,
+          503,
+          "HERDR_CORE_UNAVAILABLE",
+          "Local herdr-core bridge is stopped.",
+          extraHeaders,
+        );
+        return;
+      }
       const address = validateIdentifier(query.get("address"));
       if (!address) {
         writeError(
@@ -1546,6 +1574,7 @@ export class HerdrCoreLocalBridge {
         extraHeaders,
         sseStreams: this.#activeSseStreams,
         requestDaemon: this.#options.requestDaemon,
+        writeError,
         ...(this.#options.conversationStreamIntervalMs !== undefined
           ? { pollIntervalMs: this.#options.conversationStreamIntervalMs }
           : {}),
@@ -1554,6 +1583,16 @@ export class HerdrCoreLocalBridge {
     }
 
     const { target, detection } = await this.#resolveDialTarget();
+    if (this.#stopped) {
+      writeError(
+        res,
+        503,
+        "HERDR_CORE_UNAVAILABLE",
+        "Local herdr-core bridge is stopped.",
+        extraHeaders,
+      );
+      return;
+    }
     if (!this.#options.dialTargetOverride && !detection.running) {
       writeError(
         res,
@@ -3974,6 +4013,10 @@ export class HerdrCoreLocalBridge {
     subPath: string,
     search: string,
   ): void {
+    if (this.#stopped) {
+      rejectUpgrade(socket, 503, "Service Unavailable");
+      return;
+    }
     if (subPath !== "/attach") {
       rejectUpgrade(socket, 404, "Not Found");
       return;
@@ -4398,6 +4441,10 @@ export class HerdrCoreLocalBridge {
     );
 
     if (!ws || tornDown) return;
+    if (this.#stopped) {
+      teardown();
+      return;
+    }
     this.#activeSessions.add(sessionHandle);
     unsubscribeDrain = ws.onDrain(() => {
       if (tornDown || !framedSession || activeChannel === null) return;
