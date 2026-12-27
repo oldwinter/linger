@@ -30201,10 +30201,10 @@ export interface components {
       handoffPromptTemplate: string;
       /** @default true */
       requireOwnerApproval: boolean;
-      /** @default false */
-      youReview: boolean;
-      /** @default 3 */
-      sendBackLimit: number;
+      /** @description Optional node-level owner review pause gate (defaults to false on server when omitted). */
+      youReview?: boolean;
+      /** @description Optional durable send-back circuit-breaker limit in 1..5 (defaults to 3 on server when omitted). */
+      sendBackLimit?: number;
       /** @default true */
       enabled: boolean;
       /** @default 5 */

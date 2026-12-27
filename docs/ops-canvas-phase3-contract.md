@@ -97,10 +97,10 @@ handoffs:
 
 ### Wire Configuration Extensions
 
-`CreateOpsCanvasHandoffWireRequest`, `UpdateOpsCanvasHandoffWireRequest`, and `OpsCanvasHandoffWire` add backward-compatible fields:
+`CreateOpsCanvasHandoffWireRequest`, `UpdateOpsCanvasHandoffWireRequest`, and `OpsCanvasHandoffWire` add backward-compatible optional fields (omitted by older Wave A2 clients without breaking TypeScript or wire compatibility):
 
-- `youReview` (`boolean`, default `false`): When `true`, completion of `source` pauses the run in `awaiting_review` instead of auto-dispatching downstream.
-- `sendBackLimit` (`integer`, default `3`, strict range `1..5`): Hard cap on owner send-backs per handoff run/chain. Values `< 1` or `> 5` are rejected with `400 INVALID_REQUEST` and server-clamped to `1..5` at runtime.
+- `youReview` (optional `boolean`, server default `false` when omitted): When `true`, completion of `source` pauses the run in `awaiting_review` instead of auto-dispatching downstream.
+- `sendBackLimit` (optional `integer`, server default `3` when omitted, strict range `1..5`): Hard cap on owner send-backs per handoff run/chain. Values `< 1` or `> 5` are rejected with `400 INVALID_REQUEST` and server-clamped to `1..5` at runtime.
 - Optional workflow provenance metadata on `OpsCanvasHandoffWire`: `workflowTemplateId`, `sourceStepId`, `targetStepId`, `handIn`.
 
 ### Run State Machine

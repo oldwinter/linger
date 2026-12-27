@@ -990,12 +990,12 @@ components:
           default: true
         youReview:
           type: boolean
-          default: false
+          description: Optional node-level owner review pause gate (defaults to false on server when omitted).
         sendBackLimit:
           type: integer
           minimum: 1
           maximum: 5
-          default: 3
+          description: Optional durable send-back circuit-breaker limit in 1..5 (defaults to 3 on server when omitted).
         enabled:
           type: boolean
           default: true
