@@ -6,7 +6,8 @@
 // Sharded mode activates ONLY when zero positional targets are passed and
 // every CLI flag belongs to the small verified safe allowlist. Any other flag,
 // value, or explicit target delegates directly to a single ESLint invocation
-// without modifying any cache files or directories.
+// after validating that no cache flag targets an existing file, symlink, or
+// non-empty directory.
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import { createRequire } from "node:module";
@@ -47,6 +48,8 @@ export const LINTABLE_EXTENSIONS = new Set([
   ".mts",
   ".cts",
 ]);
+
+const LINTABLE_EXTENSION_LIST = [...LINTABLE_EXTENSIONS];
 
 // Only directories ignored recursively across the repository (`**/dist/**` in
 // eslint.config.mjs plus ESLint's built-in `**/node_modules/**`). Root-anchored
@@ -113,7 +116,7 @@ const SAFE_SHARD_BOOLEAN_FLAGS = new Set([
 
 const SAFE_CACHE_STRATEGIES = new Set(["content", "metadata"]);
 
-const SHARD_CACHE_FILE_PATTERN = /^shard-\d{2,}\.eslintcache$/;
+const SHARD_CACHE_FILE_PATTERN = /^shard-(\d{2,})\.eslintcache$/;
 
 export class WebLintError extends Error {
   constructor(message, exitCode = 2) {
@@ -121,6 +124,17 @@ export class WebLintError extends Error {
     this.name = "WebLintError";
     this.exitCode = exitCode;
   }
+}
+
+/**
+ * Checks whether a file path ends with one of ESLint's lintable JS/TS
+ * extensions. Uses `path.basename` suffix matching instead of `path.extname`
+ * because `path.extname("src/.js")` returns `""`, whereas ESLint lints literal
+ * dotfiles such as `src/.js` and `.ts`.
+ */
+export function isLintableFilePath(filePath) {
+  const base = path.basename(filePath);
+  return LINTABLE_EXTENSION_LIST.some((ext) => base.endsWith(ext));
 }
 
 function splitFlagToken(token) {
@@ -179,9 +193,8 @@ function scanForDirectDelegation(argv) {
  * Parses ESLint CLI arguments with a strict allowlist for sharded mode.
  * Any positional target, `--` separator, non-zero `--max-warnings`, disabled
  * cache flag (`--no-cache`, `--cache=false`), `--cache-file`, `--cache-location`
- * without `--cache`, missing flag value or `-`-prefixed flag value, or any
- * non-allowlisted flag forces single-process delegation without touching any
- * cache paths.
+ * without `--cache`, empty/whitespace or missing/`-`-prefixed flag value, or
+ * any non-allowlisted flag forces single-process delegation.
  */
 export function parseLintArgs(argv) {
   const directInfo = scanForDirectDelegation(argv);
@@ -248,7 +261,7 @@ export function parseLintArgs(argv) {
         allowlisted = false;
         break;
       }
-      if (rawLoc.length === 0 || rawLoc.startsWith("-")) {
+      if (rawLoc.trim().length === 0 || rawLoc.startsWith("-")) {
         allowlisted = false;
         break;
       }
@@ -300,6 +313,79 @@ export function parseLintArgs(argv) {
   };
 }
 
+/**
+ * Validates every explicit `--cache-location` / `--cache-file` argument before
+ * single-process delegation so native ESLint can never overwrite or delete an
+ * existing file, symlink, or non-empty directory (managed or unmanaged), and
+ * whitespace-only paths fail closed with exit code 2 without creating dirs.
+ */
+export function validateDirectCacheArgs(cwd, argv) {
+  for (let i = 0; i < argv.length; i += 1) {
+    const token = argv[i];
+    if (token === "--") break;
+    if (!token.startsWith("-") || token === "-") continue;
+
+    const { name, inlineValue } = splitFlagToken(token);
+    if (name === "--cache-location" || name === "--cache-file") {
+      let rawPath;
+      if (inlineValue !== undefined) {
+        rawPath = inlineValue;
+      } else if (i + 1 < argv.length && !argv[i + 1].startsWith("-")) {
+        rawPath = argv[i + 1];
+        i += 1;
+      } else {
+        // Missing value or dash-prefixed separate token: leave for native
+        // ESLint CLI parsing to reject with exit code 2 without touching disk.
+        continue;
+      }
+
+      if (rawPath.trim().length === 0) {
+        throw new WebLintError(
+          `Invalid empty or whitespace-only ${name} value.`,
+          2,
+        );
+      }
+
+      const resolved = path.resolve(cwd, rawPath);
+      let stat;
+      try {
+        stat = fs.lstatSync(resolved);
+      } catch (error) {
+        if (error && error.code === "ENOENT") continue;
+        throw new WebLintError(
+          `Cannot inspect ${name} "${resolved}": ${error instanceof Error ? error.message : String(error)}`,
+          2,
+        );
+      }
+
+      if (stat.isSymbolicLink() || !stat.isDirectory()) {
+        throw new WebLintError(
+          `Refusing to pass existing non-directory path "${resolved}" via ${name} to ESLint.`,
+          2,
+        );
+      }
+
+      const entries = fs.readdirSync(resolved);
+      if (entries.length > 0) {
+        throw new WebLintError(
+          `Refusing to pass non-empty directory "${resolved}" via ${name} to single-process ESLint; pass a new path or empty directory.`,
+          2,
+        );
+      }
+      continue;
+    }
+
+    if (
+      ESLINT_VALUE_TAKING_FLAGS.has(name) &&
+      inlineValue === undefined &&
+      i + 1 < argv.length &&
+      !argv[i + 1].startsWith("-")
+    ) {
+      i += 1;
+    }
+  }
+}
+
 function toPosixPath(filePath) {
   return filePath.replaceAll("\\", "/");
 }
@@ -331,7 +417,7 @@ export function assertTargetsExist(cwd, targets = DEFAULT_TARGETS) {
 export function countLintableFiles(absPath) {
   const stat = fs.statSync(absPath);
   if (stat.isFile()) {
-    return LINTABLE_EXTENSIONS.has(path.extname(absPath)) ? 1 : 0;
+    return isLintableFilePath(absPath) ? 1 : 0;
   }
   if (!stat.isDirectory()) return 0;
 
@@ -340,10 +426,7 @@ export function countLintableFiles(absPath) {
     if (entry.isDirectory()) {
       if (RECURSIVE_IGNORED_DIRS.has(entry.name)) continue;
       total += countLintableFiles(path.join(absPath, entry.name));
-    } else if (
-      entry.isFile() &&
-      LINTABLE_EXTENSIONS.has(path.extname(entry.name))
-    ) {
+    } else if (entry.isFile() && isLintableFilePath(entry.name)) {
       total += 1;
     }
   }
@@ -360,7 +443,7 @@ export function collectLintableFiles(cwd, targets = DEFAULT_TARGETS) {
     const absPath = path.join(cwd, relPath);
     const stat = fs.statSync(absPath);
     if (stat.isFile()) {
-      if (LINTABLE_EXTENSIONS.has(path.extname(absPath))) {
+      if (isLintableFilePath(absPath)) {
         files.push(toPosixPath(relPath));
       }
       return;
@@ -388,7 +471,7 @@ function collectPathUnits(cwd, relPath, maxUnitFiles, out) {
   const absPath = path.join(cwd, relPath);
   const stat = fs.statSync(absPath);
   if (stat.isFile()) {
-    if (LINTABLE_EXTENSIONS.has(path.extname(absPath))) {
+    if (isLintableFilePath(absPath)) {
       out.push({ path: toPosixPath(relPath), fileCount: 1 });
     }
     return;
@@ -601,7 +684,23 @@ export function shardCacheFileName(shardIndex) {
   return `shard-${String(shardIndex).padStart(2, "0")}.eslintcache`;
 }
 
+function isCanonicalShardCacheFileName(name) {
+  if (typeof name !== "string" || name.includes("/") || name.includes("\\")) {
+    return false;
+  }
+  const match = SHARD_CACHE_FILE_PATTERN.exec(name);
+  if (!match) return false;
+  const index = Number.parseInt(match[1], 10);
+  return name === shardCacheFileName(index);
+}
+
 export function resolveShardCacheDir(cwd, cacheLocation) {
+  if (cacheLocation !== undefined && cacheLocation.trim().length === 0) {
+    throw new WebLintError(
+      "Invalid empty or whitespace-only --cache-location value.",
+      2,
+    );
+  }
   return cacheLocation
     ? path.resolve(cwd, cacheLocation)
     : path.resolve(cwd, DEFAULT_SHARD_CACHE_DIR_NAME);
@@ -645,15 +744,23 @@ function readVerifiedShardMarker(resolvedDir) {
     Array.isArray(parsed) ||
     parsed.schema !== SHARD_CACHE_SCHEMA ||
     parsed.managedBy !== SHARD_CACHE_MANAGED_BY ||
-    !Array.isArray(parsed.shards) ||
-    !parsed.shards.every(
-      (name) => typeof name === "string" && SHARD_CACHE_FILE_PATTERN.test(name),
-    )
+    !Array.isArray(parsed.shards)
   ) {
     throw new WebLintError(
       `Refusing to use directory "${resolvedDir}": ${SHARD_CACHE_MARKER} failed schema validation.`,
       2,
     );
+  }
+
+  const seen = new Set();
+  for (const name of parsed.shards) {
+    if (!isCanonicalShardCacheFileName(name) || seen.has(name)) {
+      throw new WebLintError(
+        `Refusing to use directory "${resolvedDir}": ${SHARD_CACHE_MARKER} contains invalid or duplicate shard entry.`,
+        2,
+      );
+    }
+    seen.add(name);
   }
 
   return parsed;
@@ -671,11 +778,13 @@ function writeShardMarker(resolvedDir, shardNames) {
 
 /**
  * Ensures the shard cache location is an owned directory.
+ * - Rejects empty or whitespace-only `--cache-location` values with exitCode 2.
  * - NEVER deletes or overwrites ANY existing regular file or symlink (fails
  *   closed immediately).
  * - Non-empty existing directories MUST carry a valid `.lint-web-shards.json`
- *   marker AND contain ONLY `.lint-web-shards.json` plus regular files listed
- *   in `marker.shards` (fails closed if any unowned file/symlink/subdir exists).
+ *   marker with unique canonical shard names AND contain ONLY
+ *   `.lint-web-shards.json` plus regular files listed in `marker.shards`
+ *   (fails closed if any unowned file/symlink/subdir exists).
  * - Only prunes stale filenames explicitly recorded in `prevMarker.shards`.
  */
 export function prepareShardCacheDir(cwd, cacheLocation, shardCount) {
@@ -778,8 +887,12 @@ function runDirectEslint({
       stdio: "inherit",
     });
 
+    let terminationSignal;
     let killTimer;
     const forwardSignal = (signal) => {
+      if (!terminationSignal) {
+        terminationSignal = signal;
+      }
       try {
         if (child.exitCode === null && child.signalCode === null) {
           child.kill(signal);
@@ -815,6 +928,10 @@ function runDirectEslint({
     });
     child.on("close", (code, signal) => {
       cleanup();
+      if (terminationSignal) {
+        resolve(signalExitCode(terminationSignal));
+        return;
+      }
       if (signal) {
         resolve(signalExitCode(signal));
         return;
@@ -953,6 +1070,16 @@ export async function runWebLint({
 } = {}) {
   const parsed = parseLintArgs(argv);
   if (parsed.delegateDirect) {
+    try {
+      validateDirectCacheArgs(cwd, argv);
+    } catch (error) {
+      if (error instanceof WebLintError) {
+        stderr.write(`${error.message}\n`);
+        return error.exitCode;
+      }
+      throw error;
+    }
+
     // Prepend default targets BEFORE raw args (matching `eslint <targets> <userArgs>`)
     // so missing-value trailing flags like `--cache-location` or `--ignore-pattern`
     // never swallow `src` and match native ESLint exit code 2.
