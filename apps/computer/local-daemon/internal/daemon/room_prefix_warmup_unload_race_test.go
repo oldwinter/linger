@@ -12,23 +12,49 @@ import (
 )
 
 type omlxRaceTestBackend struct {
-	mu          sync.Mutex
-	modelID     string
-	piModel     string
-	loaded      bool
-	unloadStart chan struct{}
-	unloadGate  chan struct{}
-	unloadOnce  sync.Once
+	mu               sync.Mutex
+	modelID          string
+	piModel          string
+	loaded           bool
+	snapshotCalls    int
+	gateSnapshotCall int
+	snapshotCaptured chan struct{}
+	snapshotRelease  chan struct{}
+	unloadStart      chan struct{}
+	unloadGate       chan struct{}
+	unloadOnce       sync.Once
 }
 
 func (b *omlxRaceTestBackend) Name() string { return "omlx" }
 
-func (b *omlxRaceTestBackend) Snapshot(_ context.Context, now time.Time) (wire.LocalModelsSnapshot, []localmodels.DirectPiModelSpec, error) {
+func (b *omlxRaceTestBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalModelsSnapshot, []localmodels.DirectPiModelSpec, error) {
 	b.mu.Lock()
+	b.snapshotCalls++
+	callNum := b.snapshotCalls
 	loaded := b.loaded
 	modelID := b.modelID
 	piModel := b.piModel
+	gateCall := b.gateSnapshotCall
+	capturedCh := b.snapshotCaptured
+	releaseCh := b.snapshotRelease
 	b.mu.Unlock()
+
+	if gateCall > 0 && callNum == gateCall {
+		if capturedCh != nil {
+			select {
+			case <-capturedCh:
+			default:
+				close(capturedCh)
+			}
+		}
+		if releaseCh != nil {
+			select {
+			case <-releaseCh:
+			case <-ctx.Done():
+				return wire.LocalModelsSnapshot{}, nil, ctx.Err()
+			}
+		}
+	}
 
 	state := "idle"
 	var endpoint *wire.LocalModelEndpoint
@@ -535,4 +561,122 @@ func (s *checkedLeaseSpyLibrary) AcquireUseChecked(piModel string) (string, func
 		s.onChecked()
 	}
 	return s.Library.AcquireUseChecked(piModel)
+}
+
+func TestRoomPrefixWarmupDeniedAfterStaleRefreshLandsPostUnload(t *testing.T) {
+	const (
+		modelID = "omlx-stale-refresh-daemon"
+		piModel = "local/omlx-stale-refresh-daemon"
+	)
+	backend := &omlxRaceTestBackend{
+		modelID:          modelID,
+		piModel:          piModel,
+		loaded:           true,
+		gateSnapshotCall: 2,
+		snapshotCaptured: make(chan struct{}),
+		snapshotRelease:  make(chan struct{}),
+	}
+	lib := localmodels.New(localmodels.Options{
+		StateDirectory: t.TempDir(),
+		ActionTimeout:  3 * time.Second,
+		Backends:       []localmodels.LocalModelBackend{backend},
+	})
+	t.Cleanup(lib.Close)
+
+	initial := lib.Refresh(t.Context())
+	if !initial.Available || len(initial.Models) != 1 || initial.Models[0].State != "loaded" {
+		t.Fatalf("unexpected initial oMLX snapshot: %+v", initial)
+	}
+
+	// Capture a slow Refresh reading loaded=true BEFORE UnloadIdleModels runs.
+	staleDone := make(chan wire.LocalModelsSnapshot, 1)
+	go func() {
+		staleDone <- lib.Refresh(t.Context())
+	}()
+
+	select {
+	case <-backend.snapshotCaptured:
+	case <-time.After(3 * time.Second):
+		close(backend.snapshotRelease)
+		t.Fatal("timed out waiting for slow Refresh to capture loaded state")
+	}
+
+	// Unload completes and flips backend.loaded=false while slow Refresh is held.
+	report := lib.UnloadIdleModels(t.Context(), modelID)
+	if report.Confirmed != 1 || report.Failed != 0 || report.SkippedBusy != 0 {
+		close(backend.snapshotRelease)
+		t.Fatalf("UnloadIdleModels = %+v, want Confirmed=1 Failed=0 SkippedBusy=0", report)
+	}
+
+	// Release slow Refresh; it must NOT overwrite confirmed idle back to loaded.
+	close(backend.snapshotRelease)
+	var staleCommitted wire.LocalModelsSnapshot
+	select {
+	case staleCommitted = <-staleDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for stale Refresh to finish")
+	}
+	if len(staleCommitted.Models) != 1 || staleCommitted.Models[0].State != "idle" {
+		t.Fatalf("stale Refresh committed models = %+v, want state=idle", staleCommitted.Models)
+	}
+	if _, rel, ok := lib.AcquireUseChecked(piModel); ok {
+		rel()
+		t.Fatalf("AcquireUseChecked(%q) = true after stale Refresh post-unload, want false", piModel)
+	}
+
+	// Now drive Layer-2 Room warmup against the unloaded library and prove
+	// AcquireUseChecked denies the lease and roomWarmupWarmed is never poisoned.
+	var (
+		warmupCalls       atomic.Int32
+		checkedLeaseCalls atomic.Int32
+	)
+	f := newPiRoomWarmupFixture(t, func(opts *Options) {
+		opts.LocalModels = &checkedLeaseSpyLibrary{
+			Library: lib,
+			onChecked: func() {
+				checkedLeaseCalls.Add(1)
+			},
+		}
+		opts.WarmupRoomPrefix = func(_ context.Context, _ RoomPrefixWarmupRequest) (int, error) {
+			warmupCalls.Add(1)
+			return 1840, nil
+		}
+	})
+	f.daemon.roomWarmupDebounce = 5 * time.Millisecond
+
+	checkedSpec := f.spec
+	checkedSpec.Model = piModel
+	checkedSpec.LocalEngine = localmodels.EngineOMLX
+	target := roomPrefixWarmupTarget{
+		agentID:     "agent-1",
+		roomID:      "room-stale-refresh",
+		contextKey:  `["meta","agent-1","room","room-stale-refresh"]`,
+		fingerprint: "fp-stale-refresh",
+		spec:        checkedSpec,
+		req: RoomPrefixWarmupRequest{
+			Model:        piModel,
+			Engine:       localmodels.EngineOMLX,
+			WorkingDir:   f.workDir,
+			SystemPrompt: "Room instructions",
+		},
+	}
+	warmCtx, cancel, gen, ok := f.daemon.scheduleRoomPrefixWarmupSlot(target, 0, 1)
+	if !ok {
+		t.Fatal("scheduleRoomPrefixWarmupSlot unexpectedly returned false")
+	}
+	go f.daemon.runRoomPrefixWarmup(warmCtx, cancel, gen, 0, target, f.daemon.warmupRoomPrefix)
+	f.daemon.roomWarmupWG.Wait()
+
+	if checkedLeaseCalls.Load() != 1 {
+		t.Fatalf("AcquireUseChecked calls = %d, want 1", checkedLeaseCalls.Load())
+	}
+	if warmupCalls.Load() != 0 {
+		t.Fatalf("WarmupRoomPrefix calls after fenced stale Refresh = %d, want 0", warmupCalls.Load())
+	}
+	f.daemon.roomWarmupMu.Lock()
+	_, poisoned := f.daemon.roomWarmupWarmed[piModel]
+	f.daemon.roomWarmupMu.Unlock()
+	if poisoned {
+		t.Fatalf("roomWarmupWarmed[%q] was poisoned after fenced stale Refresh", piModel)
+	}
 }

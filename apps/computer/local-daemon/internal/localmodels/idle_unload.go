@@ -65,6 +65,35 @@ func (l *Library) markUnloadingLocked(id string) {
 		l.unloading = make(map[string]int)
 	}
 	l.unloading[id]++
+	if l.unloadEpoch == nil {
+		l.unloadEpoch = make(map[string]uint64)
+	}
+	l.unloadEpoch[id]++
+}
+
+// reserveCorrectiveUnloadLocked increments the reference-counted unload barrier
+// and unload epoch for id without rejecting concurrent unload reservations,
+// cancels background prefetch, probes, and prefix warm-ups, and returns an
+// idempotent release callback plus any invalidated PiModel selectors.
+// Caller holds l.mu.
+func (l *Library) reserveCorrectiveUnloadLocked(id string) (func(), []string) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return func() {}, nil
+	}
+	l.markUnloadingLocked(id)
+	l.cancelBackgroundPrefetchLocked()
+	l.cancelProbeLocked(id)
+	invalidated := l.cancelPrefixWarmupLocked(id)
+	var once sync.Once
+	release := func() {
+		once.Do(func() {
+			l.mu.Lock()
+			l.clearUnloadingLocked(id)
+			l.mu.Unlock()
+		})
+	}
+	return release, invalidated
 }
 
 func (l *Library) notifyLifecycleWaitersLocked() {
@@ -131,8 +160,12 @@ func (l *Library) tryReserveUnloadLocked(modelIDs []string, force bool) (func(),
 	if l.unloading == nil {
 		l.unloading = make(map[string]int, len(unique))
 	}
+	if l.unloadEpoch == nil {
+		l.unloadEpoch = make(map[string]uint64, len(unique))
+	}
 	for _, id := range unique {
 		l.unloading[id]++
+		l.unloadEpoch[id]++
 	}
 	l.cancelBackgroundPrefetchLocked()
 	var once sync.Once

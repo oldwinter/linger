@@ -264,9 +264,14 @@ type Library struct {
 	piInstances map[string]*PiModelInstance
 	// unloading tracks per-model reference-counted unload reservations so
 	// concurrent unloads, load --unload, resets, and lease acquisition share
-	// one atomic barrier under mu.
-	unloading    map[string]int
-	unloadWaitCh chan struct{}
+	// one atomic barrier under mu. unloadEpoch and unloadConfirmedEpoch track
+	// per-model monotonic fences incremented when an unload reservation starts
+	// and when an unload is confirmed so a slow pre-unload Refresh never
+	// overwrites confirmed idle state back to loaded.
+	unloading            map[string]int
+	unloadEpoch          map[string]uint64
+	unloadConfirmedEpoch map[string]uint64
+	unloadWaitCh         chan struct{}
 	// pendingEngineUpgrades queues owner-requested in-place engine upgrades
 	// deferred until the last active inference lease for that model releases.
 	pendingEngineUpgrades map[string]pendingEngineUpgrade
@@ -426,6 +431,8 @@ func New(options Options) *Library {
 		installerLockWait: defaultInstallerLockWait, installerLockRetry: defaultInstallerLockRetry, settledCh: make(chan struct{}),
 		changed: make(chan struct{}), leaseChanged: make(chan struct{}), idlePreempt: make(map[string][]*idleWarmupHandle), jobEnded: make(map[string]uint64), ensures: make(map[string]*ensureLoad),
 		activity: make(map[string]*modelActivity), unloading: make(map[string]int),
+		unloadEpoch:           make(map[string]uint64),
+		unloadConfirmedEpoch:  make(map[string]uint64),
 		piInstances:           make(map[string]*PiModelInstance),
 		pendingEngineUpgrades: make(map[string]pendingEngineUpgrade),
 		engineUpgrades:        make(map[string]*engineUpgradeOverlay),
@@ -1736,10 +1743,11 @@ func (l *Library) Refresh(ctx context.Context) wire.LocalModelsSnapshot {
 	startStopGen := l.stopGen
 	startedJobs := l.jobsAtReadStartLocked()
 	readCrashGen := l.crashRestartGenerationLocked()
+	unloadFence := l.unloadFenceAtReadStartLocked()
 	l.mu.Unlock()
 	readAfterSettle := l.settled()
 	snapshot, parsedSpecs := l.read(ctx)
-	return l.finishRefreshLocked(ctx, l.currentTool(), snapshot, parsedSpecs, startStopGen, readAfterSettle, startedJobs, readCrashGen, true)
+	return l.finishRefreshLocked(ctx, l.currentTool(), snapshot, parsedSpecs, startStopGen, readAfterSettle, startedJobs, readCrashGen, true, unloadFence)
 }
 
 // refreshForKitSwap runs a single live `library status` against candidate
@@ -1770,6 +1778,7 @@ func (l *Library) refreshForKitSwap(
 	l.mu.Lock()
 	startedJobs := l.jobsAtReadStartLocked()
 	readCrashGen := l.crashRestartGenerationLocked()
+	unloadFence := l.unloadFenceAtReadStartLocked()
 	l.mu.Unlock()
 	readAfterSettle := l.settled()
 	stdout, exitCode, runErr := l.runOnceWithTool(verifyCtx, newTool, Action{Name: ActionRefresh})
@@ -1804,7 +1813,7 @@ func (l *Library) refreshForKitSwap(
 		onVerified()
 	}
 	newTool.CacheVersion(snapshot.ToolVersion)
-	l.finishRefreshLocked(verifyCtx, newTool, snapshot, parsedSpecs, stopGenBefore, readAfterSettle, startedJobs, readCrashGen, true)
+	l.finishRefreshLocked(verifyCtx, newTool, snapshot, parsedSpecs, stopGenBefore, readAfterSettle, startedJobs, readCrashGen, true, unloadFence)
 	if stoppingAfter, stopGenAfter := l.stopState(); stoppingAfter || stopGenAfter != stopGenBefore {
 		return &liveVerifyAbortError{code: "library_stopping", err: errors.New("local models library is stopping")}
 	}
@@ -1824,6 +1833,111 @@ func (l *Library) crashRestartGenerationLocked() uint64 {
 	return l.crashRestart.generation
 }
 
+type unloadFenceSnapshot struct {
+	active    bool
+	started   map[string]uint64
+	confirmed map[string]uint64
+}
+
+func (l *Library) unloadFenceAtReadStartLocked() unloadFenceSnapshot {
+	fence := unloadFenceSnapshot{active: true}
+	if len(l.unloadEpoch) > 0 {
+		fence.started = make(map[string]uint64, len(l.unloadEpoch))
+		for id, gen := range l.unloadEpoch {
+			fence.started[id] = gen
+		}
+	}
+	if len(l.unloadConfirmedEpoch) > 0 {
+		fence.confirmed = make(map[string]uint64, len(l.unloadConfirmedEpoch))
+		for id, gen := range l.unloadConfirmedEpoch {
+			fence.confirmed[id] = gen
+		}
+	}
+	return fence
+}
+
+func (l *Library) isUnloadConfirmedSinceLocked(id string, fence unloadFenceSnapshot) bool {
+	if !fence.active {
+		return false
+	}
+	return l.unloadConfirmedEpoch[id] != fence.confirmed[id]
+}
+
+func (l *Library) isUnloadStartedOrActiveSinceLocked(id string, fence unloadFenceSnapshot) bool {
+	if !fence.active {
+		return l.isUnloadingLocked(id)
+	}
+	return l.isUnloadingLocked(id) || l.unloadEpoch[id] != fence.started[id] || l.unloadConfirmedEpoch[id] != fence.confirmed[id]
+}
+
+// fenceStaleLoadedRowsAfterUnloadLocked demotes any "loaded" row in snapshot
+// whose model confirmed an unload after the status read started, preventing a
+// slow pre-unload Refresh from resurrecting stale "loaded" state after
+// confirmed idle. Caller holds l.mu.
+func (l *Library) fenceStaleLoadedRowsAfterUnloadLocked(snapshot *wire.LocalModelsSnapshot, fence unloadFenceSnapshot) (map[string]struct{}, map[string]struct{}) {
+	if snapshot == nil || !snapshot.Available {
+		return nil, nil
+	}
+	var fencedIDs map[string]struct{}
+	var fencedPiModels map[string]struct{}
+	for i := range snapshot.Models {
+		row := &snapshot.Models[i]
+		if row.State != "loaded" {
+			continue
+		}
+		if !l.isUnloadConfirmedSinceLocked(row.ID, fence) {
+			continue
+		}
+		if fencedIDs == nil {
+			fencedIDs = make(map[string]struct{})
+			fencedPiModels = make(map[string]struct{})
+		}
+		fencedIDs[row.ID] = struct{}{}
+		if norm := NormalizeLocalPiModel(row.PiModel); norm != "" {
+			fencedPiModels[norm] = struct{}{}
+		}
+		targetState := "idle"
+		if l.current != nil && l.current.Available {
+			if cur := l.rowByIDLocked(row.ID); cur != nil && cur.State != "loaded" {
+				targetState = cur.State
+			}
+		}
+		row.State = targetState
+		row.Endpoint = nil
+		row.ConcurrencyProbing = nil
+	}
+	return fencedIDs, fencedPiModels
+}
+
+func filterSpecsExcludingModels(specs []DirectPiModelSpec, excludedIDs, excludedPiModels map[string]struct{}) []DirectPiModelSpec {
+	if len(specs) == 0 || (len(excludedIDs) == 0 && len(excludedPiModels) == 0) {
+		return specs
+	}
+	excludedProviders := make(map[string]struct{}, len(excludedIDs)*2)
+	for id := range excludedIDs {
+		if pid := localPiProviderID(id); pid != "" {
+			excludedProviders[pid] = struct{}{}
+		}
+		if omlxPID := localPiProviderID("omlx-" + id); omlxPID != "" {
+			excludedProviders[omlxPID] = struct{}{}
+		}
+	}
+	remaining := make([]DirectPiModelSpec, 0, len(specs))
+	for _, spec := range specs {
+		if _, dropID := excludedIDs[spec.ModelID]; dropID {
+			continue
+		}
+		if _, dropProvider := excludedProviders[spec.Provider]; dropProvider {
+			continue
+		}
+		if _, dropModel := excludedPiModels[NormalizeLocalPiModel(spec.PiModel)]; dropModel {
+			continue
+		}
+		remaining = append(remaining, spec)
+	}
+	return remaining
+}
+
 func (l *Library) finishRefreshLocked(
 	ctx context.Context,
 	tool *Tool,
@@ -1834,23 +1948,56 @@ func (l *Library) finishRefreshLocked(
 	startedJobs map[string]*job,
 	readCrashGen uint64,
 	hasReadCrashGen bool,
+	unloadFence unloadFenceSnapshot,
 ) wire.LocalModelsSnapshot {
 	if ctx.Err() != nil {
 		// A read cut short by its caller says nothing about the library.
 		return snapshot
 	}
+	var activeUnloadIDs map[string]struct{}
 	l.mu.Lock()
 	if l.stoppingCount > 0 || l.stopGen != startStopGen {
 		current := l.currentSnapshotLocked()
 		l.mu.Unlock()
 		return current
 	}
+	if snapshot.Available {
+		fencedIDs, fencedPiModels := l.fenceStaleLoadedRowsAfterUnloadLocked(&snapshot, unloadFence)
+		parsedSpecs = filterSpecsExcludingModels(parsedSpecs, fencedIDs, fencedPiModels)
+		for _, row := range snapshot.Models {
+			if row.State == "loaded" && l.isUnloadStartedOrActiveSinceLocked(row.ID, unloadFence) {
+				if activeUnloadIDs == nil {
+					activeUnloadIDs = make(map[string]struct{})
+				}
+				activeUnloadIDs[row.ID] = struct{}{}
+			}
+		}
+	}
 	l.mu.Unlock()
 	var effectiveSpecs []DirectPiModelSpec
 	var refreshGen uint64
 	var toolStateDir string
 	if snapshot.Available {
-		l.reconcileProbes(ctx, &snapshot)
+		if len(activeUnloadIDs) == 0 {
+			l.reconcileProbes(ctx, &snapshot)
+		} else {
+			probeSnap := cloneSnapshot(snapshot)
+			for i := range probeSnap.Models {
+				if _, skip := activeUnloadIDs[probeSnap.Models[i].ID]; skip {
+					probeSnap.Models[i].State = "idle"
+					probeSnap.Models[i].Endpoint = nil
+					probeSnap.Models[i].ConcurrencyProbing = nil
+				}
+			}
+			l.reconcileProbes(ctx, &probeSnap)
+			for i := range snapshot.Models {
+				if _, skip := activeUnloadIDs[snapshot.Models[i].ID]; skip {
+					continue
+				}
+				snapshot.Models[i].Concurrency = probeSnap.Models[i].Concurrency
+				snapshot.Models[i].ConcurrencyProbing = probeSnap.Models[i].ConcurrencyProbing
+			}
+		}
 		if ctx.Err() != nil {
 			return snapshot
 		}
@@ -1862,6 +2009,8 @@ func (l *Library) finishRefreshLocked(
 			l.mu.Unlock()
 			return current
 		}
+		fencedIDs, fencedPiModels := l.fenceStaleLoadedRowsAfterUnloadLocked(&snapshot, unloadFence)
+		rawSpecs = filterSpecsExcludingModels(rawSpecs, fencedIDs, fencedPiModels)
 		l.pruneThinkingControlsLocked(rawSpecs)
 		l.mu.Unlock()
 		effectiveSpecs = l.enrichLocalSpecsThinkingControl(ctx, rawSpecs, startStopGen)
@@ -1871,6 +2020,8 @@ func (l *Library) finishRefreshLocked(
 			l.mu.Unlock()
 			return current
 		}
+		fencedIDs, fencedPiModels = l.fenceStaleLoadedRowsAfterUnloadLocked(&snapshot, unloadFence)
+		effectiveSpecs = filterSpecsExcludingModels(effectiveSpecs, fencedIDs, fencedPiModels)
 		l.specs = effectiveSpecs
 		l.specGen++
 		refreshGen = l.specGen
@@ -1893,7 +2044,7 @@ func (l *Library) finishRefreshLocked(
 				syncProfile()
 			}
 		}
-		l.reconcilePrefixWarmups(&snapshot, startStopGen)
+		l.reconcilePrefixWarmupsForRefresh(&snapshot, startStopGen, unloadFence)
 	} else {
 		l.cancelAllProbes()
 		l.cancelAllPrefixWarmups()
@@ -1924,6 +2075,14 @@ func (l *Library) finishRefreshLocked(
 		return current
 	}
 	if snapshot.Available {
+		fencedIDs, fencedPiModels := l.fenceStaleLoadedRowsAfterUnloadLocked(&snapshot, unloadFence)
+		if len(fencedIDs) > 0 {
+			for id := range fencedIDs {
+				delete(runtimeIndexHealth, id)
+				delete(l.healthURLs, id)
+			}
+			effectiveSpecs = filterSpecsExcludingModels(effectiveSpecs, fencedIDs, fencedPiModels)
+		}
 		if l.specGen == refreshGen {
 			l.specs = effectiveSpecs
 		}
@@ -1959,7 +2118,7 @@ func (l *Library) finishRefreshLocked(
 	}
 	l.unreadable = !snapshot.Available
 	l.mu.Unlock()
-	committed := l.commit(snapshot, readAfterSettle, startedJobs)
+	committed := l.commitWithUnloadFence(snapshot, readAfterSettle, startedJobs, unloadFence)
 	if committed.Available {
 		l.syncPiCompactionSettings(committed)
 	}
@@ -2247,9 +2406,17 @@ func (l *Library) loadedModelIDsWithoutRefresh() ([]string, bool) {
 func (l *Library) markModelsUnloaded(unloadedIDs map[string]struct{}) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.unloadEpoch == nil {
+		l.unloadEpoch = make(map[string]uint64, len(unloadedIDs))
+	}
+	if l.unloadConfirmedEpoch == nil {
+		l.unloadConfirmedEpoch = make(map[string]uint64, len(unloadedIDs))
+	}
 	unloadedProviders := make(map[string]struct{}, len(unloadedIDs)*2)
 	unloadedPiModels := make(map[string]struct{}, len(unloadedIDs))
 	for id := range unloadedIDs {
+		l.unloadEpoch[id]++
+		l.unloadConfirmedEpoch[id]++
 		delete(l.piInstances, id)
 		l.evictThinkingControlsForModelLocked(id)
 		if pid := localPiProviderID(id); pid != "" {
@@ -2289,8 +2456,8 @@ func (l *Library) markModelsUnloaded(unloadedIDs map[string]struct{}) {
 			remaining = append(remaining, spec)
 		}
 		l.specs = remaining
-		l.specGen++
 	}
+	l.specGen++
 	for id := range unloadedIDs {
 		delete(l.healthURLs, id)
 	}
@@ -2773,11 +2940,16 @@ func (l *Library) preserveSupervisedDownloadsLocked(snapshot *wire.LocalModelsSn
 }
 
 func (l *Library) commit(snapshot wire.LocalModelsSnapshot, postSettle bool, startedJobs map[string]*job) wire.LocalModelsSnapshot {
+	return l.commitWithUnloadFence(snapshot, postSettle, startedJobs, unloadFenceSnapshot{})
+}
+
+func (l *Library) commitWithUnloadFence(snapshot wire.LocalModelsSnapshot, postSettle bool, startedJobs map[string]*job, unloadFence unloadFenceSnapshot) wire.LocalModelsSnapshot {
 	l.publishMu.Lock()
 	defer l.publishMu.Unlock()
 	l.mu.Lock()
 	l.preserveSupervisedDownloadsLocked(&snapshot)
 	l.keepRowsForJobsChangedDuringReadLocked(&snapshot, startedJobs)
+	fencedAtCommit, _ := l.fenceStaleLoadedRowsAfterUnloadLocked(&snapshot, unloadFence)
 	l.applyEngineUpgradeOverlaysLocked(&snapshot)
 	activeDownloads := make(map[string]struct{})
 	for i := range snapshot.Models {
@@ -2789,7 +2961,18 @@ func (l *Library) commit(snapshot wire.LocalModelsSnapshot, postSettle bool, sta
 	l.current = &snapshot
 	var clearOMLXCtxIDs []string
 	if snapshot.Available {
-		l.lastRefreshAt = l.now()
+		if len(fencedAtCommit) > 0 {
+			for id := range fencedAtCommit {
+				delete(l.healthURLs, id)
+				delete(l.piInstances, id)
+				if act := l.activity[id]; act != nil && act.activeLeases == 0 {
+					delete(l.activity, id)
+				}
+			}
+			l.lastRefreshAt = time.Time{}
+		} else {
+			l.lastRefreshAt = l.now()
+		}
 		if postSettle {
 			l.postSettleSnapshot = true
 		}
@@ -2825,10 +3008,17 @@ func (l *Library) commit(snapshot wire.LocalModelsSnapshot, postSettle bool, sta
 		l.diskEngines = make(map[string]string)
 	}
 	l.signalLocked()
+	retryTargets, retryStopGen, retryWGAdded := l.collectReadyIdlePrefixWarmupRetriesLocked()
 	// Progress lines edit current in place; receivers get their own copy
 	// cloned before mu is released.
 	published := cloneSnapshot(snapshot)
 	l.mu.Unlock()
+	retryStarted := false
+	defer func() {
+		if retryWGAdded && !retryStarted {
+			l.wg.Done()
+		}
+	}()
 	if len(clearOMLXCtxIDs) > 0 {
 		for _, omlx := range l.OMLXBackends() {
 			for _, id := range clearOMLXCtxIDs {
@@ -2837,6 +3027,13 @@ func (l *Library) commit(snapshot wire.LocalModelsSnapshot, postSettle bool, sta
 		}
 	}
 	l.publish(published)
+	if retryWGAdded {
+		retryStarted = true
+		go func(targets map[string]prefixWarmupFingerprint, stopGen uint64) {
+			defer l.wg.Done()
+			l.reconcileIdleDeferredPrefixWarmupRetries(targets, stopGen)
+		}(retryTargets, retryStopGen)
+	}
 	return cloneSnapshot(published)
 }
 
@@ -3299,6 +3496,53 @@ func (l *Library) drainFencedBackendLoad(backend LoadableBackend, modelID string
 	if !waitOwnership() {
 		return
 	}
+	if genStale() {
+		return
+	}
+	l.mu.Lock()
+	if ownReservation != nil && (l.loadReservations == nil || l.loadReservations[modelID] != ownReservation) {
+		l.mu.Unlock()
+		return
+	}
+	releaseCorrectiveUnload, reservedInvalidated := l.reserveCorrectiveUnloadLocked(modelID)
+	l.mu.Unlock()
+	defer releaseCorrectiveUnload()
+
+	notifiedTeardown := false
+	didCorrectiveUnload := false
+	notifyCorrectiveTeardown := func() {
+		l.mu.Lock()
+		if l.unloadEpoch == nil {
+			l.unloadEpoch = make(map[string]uint64)
+		}
+		l.unloadEpoch[modelID]++
+		l.cancelProbeLocked(modelID)
+		moreInvalidated := l.cancelPrefixWarmupLocked(modelID)
+		l.mu.Unlock()
+		if notifiedTeardown {
+			return
+		}
+		notifiedTeardown = true
+		var invalidated []string
+		hasConcreteMore := false
+		for _, item := range moreInvalidated {
+			if item != "" {
+				hasConcreteMore = true
+				break
+			}
+		}
+		for _, item := range reservedInvalidated {
+			if item == "" && hasConcreteMore {
+				continue
+			}
+			invalidated = append(invalidated, item)
+		}
+		reservedInvalidated = nil
+		invalidated = append(invalidated, moreInvalidated...)
+		l.notifyBeforeModelTeardown()
+		l.notifyPrefixWarmupInvalidatedModels(invalidated)
+	}
+
 	refreshRow := func() (*wire.LocalModel, bool) {
 		refreshCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
@@ -3320,6 +3564,9 @@ func (l *Library) drainFencedBackendLoad(backend LoadableBackend, modelID string
 		if runner, ok := backend.(interface{ Running() bool }); ok && !runner.Running() {
 			// Original child confirmed exited: queued work can never
 			// commit on it, so settlement is confirmed by exit.
+			if didCorrectiveUnload && owns() && !genStale() {
+				l.finalizeUnloadedModelsWithDisarm(map[string]struct{}{modelID: {}}, false)
+			}
 			return
 		}
 		if l.ctx.Err() != nil {
@@ -3329,9 +3576,13 @@ func (l *Library) drainFencedBackendLoad(backend LoadableBackend, modelID string
 			row := l.rowByIDLocked(modelID)
 			l.mu.Unlock()
 			if row != nil && row.State == "loaded" && owns() {
+				notifyCorrectiveTeardown()
 				correctCtx, correctCancel := context.WithTimeout(context.Background(), 10*time.Second)
-				_ = unloadBackendModelForGeneration(correctCtx, backend, unloadable, modelID, expectGen, expectExited)
+				err := unloadBackendModelForGeneration(correctCtx, backend, unloadable, modelID, expectGen, expectExited)
 				correctCancel()
+				if err == nil {
+					l.finalizeUnloadedModelsWithDisarm(map[string]struct{}{modelID: {}}, false)
+				}
 			}
 			return
 		}
@@ -3351,13 +3602,34 @@ func (l *Library) drainFencedBackendLoad(backend LoadableBackend, modelID string
 					default:
 					}
 				}
+				notifyCorrectiveTeardown()
 				correctCtx, correctCancel := context.WithTimeout(context.Background(), 10*time.Second)
 				_ = unloadBackendModelForGeneration(correctCtx, backend, unloadable, modelID, expectGen, expectExited)
 				correctCancel()
+				didCorrectiveUnload = true
 				// Loop to confirm a FRESH idle row (carried loaded rows
 				// never confirm settlement).
 			case "idle", "failed", "absent":
 				if !carried {
+					if didCorrectiveUnload {
+						if row.State == "idle" {
+							l.finalizeUnloadedModelsWithDisarm(map[string]struct{}{modelID: {}}, false)
+						} else {
+							l.mu.Lock()
+							if l.unloadEpoch == nil {
+								l.unloadEpoch = make(map[string]uint64)
+							}
+							if l.unloadConfirmedEpoch == nil {
+								l.unloadConfirmedEpoch = make(map[string]uint64)
+							}
+							l.unloadEpoch[modelID]++
+							l.unloadConfirmedEpoch[modelID]++
+							delete(l.piInstances, modelID)
+							delete(l.healthURLs, modelID)
+							l.clearLoadedPresetLocked(modelID)
+							l.mu.Unlock()
+						}
+					}
 					// Fresh terminal row: load settled without landing
 					// (or failed server-side). Nothing remains.
 					return
@@ -3373,6 +3645,9 @@ func (l *Library) drainFencedBackendLoad(backend LoadableBackend, modelID string
 			case <-expectExited:
 				// Original child exited: corrective cleanup for it ends
 				// now — never POST against a replacement process.
+				if didCorrectiveUnload && owns() && !genStale() {
+					l.finalizeUnloadedModelsWithDisarm(map[string]struct{}{modelID: {}}, false)
+				}
 				return
 			case <-ticker.C:
 			}
@@ -4643,6 +4918,7 @@ func (l *Library) phaseStarted(event libraryEvent) {
 	readAfterSettle := l.settled()
 	l.mu.Lock()
 	startedJobs := l.jobsAtReadStartLocked()
+	unloadFence := l.unloadFenceAtReadStartLocked()
 	l.mu.Unlock()
 	snapshot, _ := l.read(l.ctx)
 	if l.ctx.Err() != nil {
@@ -4673,6 +4949,7 @@ func (l *Library) phaseStarted(event libraryEvent) {
 	}
 	l.preserveSupervisedDownloadsLocked(&snapshot)
 	l.keepRowsForJobsChangedDuringReadLocked(&snapshot, startedJobs)
+	l.fenceStaleLoadedRowsAfterUnloadLocked(&snapshot, unloadFence)
 	if event.Phase != "load" && event.Phase != "warm" {
 		applyProgressWithTracker(&snapshot, event, l.downloadTracker, l.now())
 	}
@@ -4685,6 +4962,7 @@ func (l *Library) phaseStarted(event libraryEvent) {
 		l.postSettleSnapshot = true
 	}
 	l.signalLocked()
+	retryTargets, retryStopGen, retryWGAdded := l.collectReadyIdlePrefixWarmupRetriesLocked()
 	var toPublish *wire.LocalModelsSnapshot
 	if event.Phase == "load" {
 		published := l.prepareProgressPublishLocked()
@@ -4694,10 +4972,25 @@ func (l *Library) phaseStarted(event libraryEvent) {
 	}
 	l.mu.Unlock()
 	l.refreshMu.Unlock()
-	if toPublish != nil {
-		l.publish(*toPublish)
+	retryStarted := false
+	defer func() {
+		if retryWGAdded && !retryStarted {
+			l.wg.Done()
+		}
+	}()
+	func() {
+		defer l.publishMu.Unlock()
+		if toPublish != nil {
+			l.publish(*toPublish)
+		}
+	}()
+	if retryWGAdded {
+		retryStarted = true
+		go func(targets map[string]prefixWarmupFingerprint, stopGen uint64) {
+			defer l.wg.Done()
+			l.reconcileIdleDeferredPrefixWarmupRetries(targets, stopGen)
+		}(retryTargets, retryStopGen)
 	}
-	l.publishMu.Unlock()
 	// A model unloaded first leaves Pi's catalog.
 	if changed {
 		l.runtimeChanged()

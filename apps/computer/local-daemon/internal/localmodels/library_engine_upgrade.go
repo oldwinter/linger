@@ -54,6 +54,7 @@ type engineUpgradeLaunchOpts struct {
 	preclaimedOverlayID uint64
 	holdsModelSlot      bool
 	holdsLaunchSlot     bool
+	releaseForcedUnload func()
 }
 
 func (l *Library) claimUpgradeModelLocked(modelID string) {
@@ -405,6 +406,7 @@ func (l *Library) startEngineUpgrade(ctx context.Context, action Action, deadlin
 	delete(l.engineUpgradeNotices, action.Model)
 
 	action.StageOnly = false
+	forceSwapLoaded := false
 	if row.State == "loaded" {
 		activeLeases := 0
 		if act := l.activity[action.Model]; act != nil {
@@ -439,6 +441,8 @@ func (l *Library) startEngineUpgrade(ctx context.Context, action Action, deadlin
 			// Stage engine binaries first while the loaded model keeps serving,
 			// then re-verify activeLeases atomically before swapping.
 			action.StageOnly = true
+		} else {
+			forceSwapLoaded = true
 		}
 	}
 	launchCtx, gen, refusal := l.enterPreLaunchLocked()
@@ -447,11 +451,48 @@ func (l *Library) startEngineUpgrade(ctx context.Context, action Action, deadlin
 		l.publishMu.Unlock()
 		return refusal, true
 	}
+	var releaseForcedUnload func()
+	var forcedInvalidated []string
+	if forceSwapLoaded {
+		var reserveErr error
+		releaseForcedUnload, reserveErr = l.tryReserveUnloadLocked([]string{action.Model}, true)
+		if reserveErr != nil {
+			l.leavePreLaunchLocked()
+			l.mu.Unlock()
+			l.publishMu.Unlock()
+			l.wg.Done()
+			return &wire.LocalModelActionRefusal{
+				Code:   "JOB_RUNNING",
+				Detail: "another operation is already running on this model",
+			}, true
+		}
+		l.cancelProbeLocked(action.Model)
+		forcedInvalidated = l.cancelPrefixWarmupLocked(action.Model)
+	}
 	l.claimUpgradeModelLocked(action.Model)
 	l.mu.Unlock()
 	l.publishMu.Unlock()
 
-	return l.startPreLaunchedEngineUpgradeJob(ctx, launchCtx, gen, action, deadline)
+	handedOff := false
+	defer func() {
+		if handedOff {
+			return
+		}
+		if releaseForcedUnload != nil {
+			releaseForcedUnload()
+		}
+		l.mu.Lock()
+		l.releaseUpgradeModelLocked(action.Model)
+		l.leavePreLaunchLocked()
+		l.mu.Unlock()
+		l.wg.Done()
+	}()
+	if forceSwapLoaded {
+		l.notifyBeforeModelTeardown()
+		l.notifyPrefixWarmupInvalidatedModels(forcedInvalidated)
+	}
+	handedOff = true
+	return l.startPreLaunchedEngineUpgradeJob(ctx, launchCtx, gen, action, deadline, releaseForcedUnload)
 }
 
 func (l *Library) cancelDeferredEngineUpgrade(modelID string) bool {
@@ -654,13 +695,15 @@ func (l *Library) startPreLaunchedEngineUpgradeJob(
 	gen uint64,
 	action Action,
 	deadline time.Time,
+	releaseForcedUnload func(),
 ) (*wire.LocalModelActionRefusal, bool) {
 	answer := newPendingAnswer()
 	go func() {
 		defer l.wg.Done()
 		defer l.leavePreLaunch()
 		l.launchEngineUpgradeJob(launchCtx, action, answer, gen, engineUpgradeLaunchOpts{
-			holdsModelSlot: true,
+			holdsModelSlot:      true,
+			releaseForcedUnload: releaseForcedUnload,
 		})
 	}()
 	return answer.await(ctx, deadline)
@@ -670,6 +713,11 @@ func (l *Library) launchEngineUpgradeJob(launchCtx context.Context, action Actio
 	handedOff := false
 	wgReserved := false
 	releaseReservation := func() {
+		if opts.releaseForcedUnload != nil {
+			fn := opts.releaseForcedUnload
+			opts.releaseForcedUnload = nil
+			fn()
+		}
 		if opts.preclaimedOverlayID != 0 {
 			overlayID := opts.preclaimedOverlayID
 			opts.preclaimedOverlayID = 0
@@ -857,6 +905,14 @@ func (l *Library) superviseEngineUpgrade(action Action, events <-chan upgradeEve
 	overlayID := opts.preclaimedOverlayID
 	launchSlotHeld := opts.holdsLaunchSlot
 	modelSlotHeld := opts.holdsModelSlot
+	releaseForcedUnload := opts.releaseForcedUnload
+	clearForcedUnload := func() {
+		if releaseForcedUnload != nil {
+			fn := releaseForcedUnload
+			releaseForcedUnload = nil
+			fn()
+		}
+	}
 	releaseLaunchSlotLocked := func() {
 		if launchSlotHeld {
 			launchSlotHeld = false
@@ -868,6 +924,7 @@ func (l *Library) superviseEngineUpgrade(action Action, events <-chan upgradeEve
 		}
 	}
 	defer func() {
+		clearForcedUnload()
 		if launchSlotHeld || modelSlotHeld {
 			l.mu.Lock()
 			releaseLaunchSlotLocked()
@@ -1031,6 +1088,7 @@ func (l *Library) superviseEngineUpgrade(action Action, events <-chan upgradeEve
 		reply(&wire.LocalModelActionRefusal{Code: CodeToolFailed, Detail: "localmodels exited without a result"})
 	}
 	if !accepted {
+		clearForcedUnload()
 		if opts.fromDeferred {
 			code := "UNKNOWN_ERROR"
 			detail := "the engine upgrade could not start"
@@ -1152,7 +1210,15 @@ func (l *Library) superviseEngineUpgrade(action Action, events <-chan upgradeEve
 	// Unconditionally refresh and notify runtimeChanged because loadedKey
 	// tracks model ID + context tokens and does not detect an in-place engine
 	// binary swap on the same loaded model.
-	l.Refresh(l.ctx)
+	snap := l.Refresh(l.ctx)
+	hadForcedUnload := releaseForcedUnload != nil
+	clearForcedUnload()
+	if hadForcedUnload && snap.Available {
+		l.mu.Lock()
+		stopGen := l.stopGen
+		l.mu.Unlock()
+		l.reconcilePrefixWarmups(&snap, stopGen)
+	}
 	l.runtimeChanged()
 }
 
