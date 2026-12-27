@@ -7,6 +7,7 @@ import (
 )
 
 func TestOperationSweepRequiresPublishedReleasedOwnership(t *testing.T) {
+	t.Parallel()
 	base := t.TempDir()
 	directory, err := os.MkdirTemp(base, TaskTempDirPrefix)
 	if err != nil {
@@ -40,6 +41,7 @@ func TestOperationSweepRequiresPublishedReleasedOwnership(t *testing.T) {
 }
 
 func TestOperationSweepIgnoresUnownedPaths(t *testing.T) {
+	t.Parallel()
 	base := t.TempDir()
 	for _, name := range []string{"other-project", TaskTempDirPrefix + "unpublished"} {
 		directory := filepath.Join(base, name)

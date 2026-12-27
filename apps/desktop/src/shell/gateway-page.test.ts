@@ -23,6 +23,7 @@ import { GatewayModeController } from "../main/gateway-mode-controller.js";
 import { EventBus, type ModuleContext } from "../main/modules.js";
 import { ResourceManagerBridge } from "../main/resource-manager.js";
 import { IPC } from "../shared/api.js";
+import { UnifiedGatewayBridge } from "../main/unified-gateway.js";
 import { gatewayMessages } from "./gateway.messages.js";
 
 const shellDir = import.meta.dirname;
@@ -146,6 +147,11 @@ async function mountGatewayConsoleScript(options: {
   networkSnapshot?: () => Promise<unknown[]>;
   resourcesSnapshot?: () => Promise<unknown>;
   exitGateway?: () => Promise<unknown>;
+  upgradeStandaloneToFull?: () => Promise<unknown>;
+  catalogSnapshot?: () => Promise<unknown>;
+  downloadModel?: (modelId: string) => Promise<unknown>;
+  cancelModelDownload?: (modelId: string) => Promise<unknown>;
+  removeModel?: (modelId: string) => Promise<unknown>;
   powerAwakeState?: Record<string, unknown>;
 }) {
   const lang = options.language ?? "en";
@@ -217,6 +223,18 @@ async function mountGatewayConsoleScript(options: {
     btn.setAttribute("data-power-awake-mode", mode);
     return btn;
   });
+  const presetButtons: FakeElement[] = [
+    "claude-code",
+    "codex",
+    "cursor",
+    "sdk",
+    "curl",
+  ].map((preset) => {
+    const btn = createFakeElement("button", `docs-preset-${preset}`);
+    btn.classList.add("seg-btn");
+    btn.setAttribute("data-preset", preset);
+    return btn;
+  });
   const documentElement = createFakeElement("html");
   const document = {
     documentElement,
@@ -238,6 +256,7 @@ async function mountGatewayConsoleScript(options: {
       if (selector === ".nav-item") return navItems;
       if (selector === ".section-panel") return sectionPanels;
       if (selector === "[data-power-awake-mode]") return powerAwakeModeButtons;
+      if (selector === "[data-preset]") return presetButtons;
       return [];
     },
     createElement: (tag: string) => createFakeElement(tag),
@@ -269,6 +288,13 @@ async function mountGatewayConsoleScript(options: {
           (async () => ({
             ok: true,
             state: { appMode: "full", phase: "full" },
+          })),
+      ),
+      upgradeStandaloneToFull: vi.fn(
+        options.upgradeStandaloneToFull ??
+          (async () => ({
+            ok: true,
+            state: { appMode: "gateway", phase: "gateway" },
           })),
       ),
       onState: vi.fn((cb: (next: Record<string, unknown>) => void) => {
@@ -329,6 +355,18 @@ async function mountGatewayConsoleScript(options: {
       rotateKey: vi.fn(),
       loadModel: vi.fn(),
       unloadModel: vi.fn(),
+      ...(options.catalogSnapshot
+        ? { getCatalog: vi.fn(options.catalogSnapshot) }
+        : {}),
+      ...(options.downloadModel
+        ? { downloadModel: vi.fn(options.downloadModel) }
+        : {}),
+      ...(options.cancelModelDownload
+        ? { cancelModelDownload: vi.fn(options.cancelModelDownload) }
+        : {}),
+      ...(options.removeModel
+        ? { removeModel: vi.fn(options.removeModel) }
+        : {}),
     },
     networkActivity: {
       getSnapshot: vi.fn(options.networkSnapshot ?? (async () => [])),
@@ -468,6 +506,7 @@ async function mountGatewayConsoleScript(options: {
   await new Promise((r) => setTimeout(r, 20));
   return {
     byId,
+    presetButtons,
     navItems: new Map(navItems.map((el) => [el.getAttribute("data-tab")!, el])),
     powerAwakeModeButtons,
     api,
@@ -1233,7 +1272,9 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
       });
 
       // 1. Healthy startup: 6/6 stopped, 720 MB saved in both resources page & topbar pill.
-      expect(mounted.byId.get("res-saved-mem")!.textContent).toBe("720 MB");
+      await vi.waitFor(() => {
+        expect(mounted.byId.get("res-saved-mem")!.textContent).toBe("720 MB");
+      });
       expect(mounted.byId.get("res-stopped-sub")!.textContent).toBe(
         zhCN.gatewayConsole.resourcesStoppedSummary.replace("{count}", "6"),
       );
@@ -2109,5 +2150,387 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
     expect(
       mounted.byId.get("panel-settings")!.classList.contains("active"),
     ).toBe(true);
+  });
+
+  it("renders honest Zero-DB standalone mode UI, direct catalog downloads, upgrade modal, and /v1/images/generations docs", async () => {
+    const upgradeStandaloneToFull = vi.fn(async () => ({
+      ok: true,
+      state: {
+        appMode: "gateway",
+        installKind: "standalone",
+        phase: "gateway",
+        stoppedServicesCount: 0,
+        stoppedServices: [],
+        estimatedSavedBytes: 0,
+        updatedAt: "2026-12-27T01:00:00Z",
+      },
+    }));
+    const downloadModel = vi.fn(async () => ({
+      ok: true,
+      data: {
+        available: true,
+        airgapBlocked: false,
+        models: [
+          {
+            id: "qwen3.5-9b:4bit",
+            name: "Qwen 3.5 9B",
+            engine: "omlx",
+            quant: "4bit",
+            downloadBytes: 5_800_000_000,
+            memoryBytes: 7_400_000_000,
+            fits: true,
+            recommended: true,
+            installed: false,
+            state: "downloading",
+            downloadPercent: 42,
+            speedBps: 52_000_000,
+          },
+        ],
+      },
+    }));
+    const cancelModelDownload = vi.fn(async () => ({
+      ok: true,
+      data: {
+        available: true,
+        airgapBlocked: false,
+        models: [
+          {
+            id: "qwen3.5-9b:4bit",
+            name: "Qwen 3.5 9B",
+            engine: "omlx",
+            quant: "4bit",
+            downloadBytes: 5_800_000_000,
+            memoryBytes: 7_400_000_000,
+            fits: true,
+            recommended: true,
+            installed: false,
+            state: "available",
+          },
+        ],
+      },
+    }));
+
+    const mounted = await mountGatewayConsoleScript({
+      language: "zh-CN",
+      gatewayModeState: {
+        appMode: "gateway",
+        installKind: "standalone",
+        phase: "gateway",
+        stoppedServicesCount: 0,
+        stoppedServices: [],
+        estimatedSavedBytes: 0,
+      },
+      upgradeStandaloneToFull,
+      catalogSnapshot: async () => ({
+        available: true,
+        airgapBlocked: false,
+        models: [
+          {
+            id: "qwen3.5-9b:4bit",
+            name: "Qwen 3.5 9B",
+            engine: "omlx",
+            quant: "4bit",
+            downloadBytes: 5_800_000_000,
+            memoryBytes: 7_400_000_000,
+            fits: true,
+            recommended: true,
+            installed: false,
+            state: "available",
+          },
+        ],
+      }),
+      downloadModel,
+      cancelModelDownload,
+      removeModel: async () => ({ ok: true }),
+      resourcesSnapshot: async () => ({
+        host: {
+          ramUsedBytes: 12 * 1024 ** 3,
+          ramTotalBytes: 64 * 1024 ** 3,
+          loadAvg: [0.85],
+          cpuCores: 16,
+          memoryPressure: "normal",
+        },
+        summary: {
+          totalLingerXMemoryBytes: 145 * 1024 ** 2,
+          totalProcessCount: 3,
+        },
+        coreServices: [],
+        processes: [],
+      }),
+    });
+
+    // Honest Zero-DB topbar & resources (no fake "6 services stopped" or "720 MB saved").
+    expect(mounted.byId.get("brand-badge-label")!.textContent).toBe(
+      zhCN.gatewayConsole.brandBadgeStandalone,
+    );
+    expect(mounted.byId.get("memory-capsule-text")!.textContent).toBe(
+      zhCN.gatewayConsole.memoryCapsuleStandalone.replace("{used}", "145 MB"),
+    );
+    expect(mounted.byId.get("memory-capsule-text")!.textContent).not.toBe(
+      zhCN.gatewayConsole.memoryCapsule
+        .replace("{used}", "145 MB")
+        .replace("{saved}", "720 MB")
+        .replace("{count}", "6"),
+    );
+    expect(mounted.byId.get("btn-return-full-label")!.textContent).toBe(
+      zhCN.gatewayConsole.upgradeToFull,
+    );
+    expect(
+      mounted.byId.get("stopped-services-card")!.classList.contains("hidden"),
+    ).toBe(true);
+    expect(
+      mounted.byId.get("standalone-runtime-card")!.classList.contains("hidden"),
+    ).toBe(false);
+    expect(mounted.byId.get("res-saved-mem")!.textContent).toBe(
+      zhCN.gatewayConsole.resourcesStandaloneModeValue,
+    );
+
+    // Endpoints list includes /v1/images/generations.
+    const endpointsText = collectText(mounted.byId.get("endpoint-list")!);
+    expect(endpointsText).toContain("/v1/images/generations");
+
+    // Docs modal includes previous_response_id and /v1/images/generations in curl preset.
+    await mounted.byId.get("btn-open-docs")!.dispatch("click");
+    const curlTab = mounted.presetButtons.find(
+      (el) => el.getAttribute("data-preset") === "curl",
+    )!;
+    await curlTab.dispatch("click");
+    const docsCode = mounted.byId.get("docs-code")!.textContent;
+    expect(docsCode).toContain("previous_response_id");
+    expect(docsCode).toContain("/images/generations");
+    await mounted.byId.get("btn-close-docs")!.dispatch("click");
+
+    // Local Models tab fetches installable catalog and starts download.
+    const modelsNav = mounted.navItems.get("models")!;
+    await modelsNav.dispatch("click");
+    await new Promise((r) => setTimeout(r, 10));
+    const catalogList = mounted.byId.get("catalog-models-list")!;
+    const catalogText = collectText(catalogList);
+    expect(catalogText).toContain("Qwen 3.5 9B");
+    expect(catalogText).toContain(zhCN.gatewayConsole.catalogRecommended);
+    const findByTestId = (
+      root: FakeElement,
+      target: string,
+    ): FakeElement | undefined => {
+      if (root.dataset.testid === target) return root;
+      for (const child of root.children) {
+        const found = findByTestId(child, target);
+        if (found) return found;
+      }
+      return undefined;
+    };
+    const installBtn = findByTestId(
+      catalogList,
+      "install-catalog-model-qwen3.5-9b:4bit",
+    )!;
+    expect(installBtn).toBeDefined();
+    await installBtn.dispatch("click");
+    await new Promise((r) => setTimeout(r, 10));
+    expect(downloadModel).toHaveBeenCalledWith("qwen3.5-9b:4bit");
+    // Catalog must remain populated with downloading progress after clicking Install (P1-1).
+    const afterInstallText = collectText(catalogList);
+    expect(afterInstallText).toContain("Qwen 3.5 9B");
+    expect(afterInstallText).toContain("42%");
+    expect(afterInstallText).toContain(zhCN.gatewayConsole.catalogFits);
+    expect(afterInstallText).not.toContain(
+      zhCN.gatewayConsole.catalogUnavailable,
+    );
+
+    // Topbar button opens upgrade confirmation modal; confirming invokes upgradeStandaloneToFull.
+    await mounted.byId.get("btn-return-full")!.dispatch("click");
+    expect(
+      mounted.byId.get("upgrade-full-modal")!.classList.contains("hidden"),
+    ).toBe(false);
+    await mounted.byId.get("btn-confirm-upgrade-full")!.dispatch("click");
+    expect(upgradeStandaloneToFull).toHaveBeenCalledTimes(1);
+    expect(
+      mounted.byId.get("upgrade-full-modal")!.classList.contains("hidden"),
+    ).toBe(true);
+  });
+
+  it("renders real Go control.sock catalog JSON through UnifiedGatewayBridge across install and cancel without clearing catalog (P1-1)", async () => {
+    const goCatalogIdle = {
+      available: true,
+      airgap_blocked: false,
+      models: [
+        {
+          id: "qwen3.5-9b:4bit",
+          name: "Qwen 3.5 9B",
+          kind: "llm",
+          capabilities: ["chat", "reasoning"],
+          state: "absent",
+          installed: false,
+          engine: "omlx",
+          quant: "4bit",
+          context_tokens: 32768,
+          download_bytes: 5_800_000_000,
+          memory_bytes: 7_400_000_000,
+          fit: "unified",
+          downloadable: true,
+          recommended: true,
+          best_for_host: true,
+          exposed: true,
+        },
+        {
+          id: "giant-72b:4bit",
+          name: "Giant 72B",
+          kind: "llm",
+          capabilities: ["chat"],
+          state: "failed",
+          installed: false,
+          engine: "omlx",
+          quant: "4bit",
+          fit: "none",
+          downloadable: true,
+          recommended: false,
+          best_for_host: false,
+          exposed: true,
+          error: {
+            code: "DOWNLOAD_FAILED",
+            detail: "Mirror timeout during weight download",
+          },
+        },
+      ],
+    };
+    const goCatalogDownloading = {
+      available: true,
+      airgap_blocked: false,
+      models: [
+        {
+          ...goCatalogIdle.models[0],
+          state: "downloading",
+          download: {
+            step: "downloading",
+            done_bytes: 2_900_000_000,
+            total_bytes: 5_800_000_000,
+            bytes_per_second: 84_000_000,
+            percent: 50,
+          },
+        },
+        goCatalogIdle.models[1],
+      ],
+    };
+
+    const bridge = new UnifiedGatewayBridge({
+      requestDaemon: async (method, reqPath) => {
+        if (
+          method === "GET" &&
+          reqPath.startsWith("/v1/unified-gateway/catalog")
+        ) {
+          return { status: 200, body: { ok: true, data: goCatalogIdle } };
+        }
+        if (
+          method === "POST" &&
+          reqPath === "/v1/unified-gateway/models/download"
+        ) {
+          return {
+            status: 200,
+            body: {
+              ok: true,
+              data: {
+                catalog: goCatalogDownloading,
+                models: [],
+                status: { running: true, port: 23333 },
+              },
+            },
+          };
+        }
+        if (
+          method === "POST" &&
+          reqPath === "/v1/unified-gateway/models/cancel-download"
+        ) {
+          return {
+            status: 200,
+            body: {
+              ok: true,
+              data: {
+                catalog: goCatalogIdle,
+                models: [],
+                status: { running: true, port: 23333 },
+              },
+            },
+          };
+        }
+        throw new Error(`unexpected daemon request ${method} ${reqPath}`);
+      },
+    });
+
+    const mounted = await mountGatewayConsoleScript({
+      language: "zh-CN",
+      gatewayModeState: {
+        appMode: "gateway",
+        installKind: "standalone",
+        phase: "gateway",
+        stoppedServicesCount: 0,
+        stoppedServices: [],
+        estimatedSavedBytes: 0,
+      },
+      catalogSnapshot: () => bridge.getCatalog(false),
+      downloadModel: (id) => bridge.downloadModel(id),
+      cancelModelDownload: (id) => bridge.cancelModelDownload(id),
+    });
+
+    await mounted.navItems.get("models")!.dispatch("click");
+    await new Promise((r) => setTimeout(r, 15));
+
+    const catalogList = mounted.byId.get("catalog-models-list")!;
+    const initialText = collectText(catalogList);
+    expect(initialText).toContain("Qwen 3.5 9B");
+    expect(initialText).toContain(zhCN.gatewayConsole.catalogFits);
+    expect(initialText).toContain("Giant 72B");
+    expect(initialText).toContain(zhCN.gatewayConsole.catalogTight);
+    expect(initialText).toContain("Mirror timeout during weight download");
+    expect(initialText).not.toContain("[object Object]");
+
+    const findByTestId = (
+      root: FakeElement,
+      target: string,
+    ): FakeElement | undefined => {
+      if (root.dataset.testid === target) return root;
+      for (const child of root.children) {
+        const found = findByTestId(child, target);
+        if (found) return found;
+      }
+      return undefined;
+    };
+    const findButtonByText = (
+      root: FakeElement,
+      label: string,
+    ): FakeElement | undefined => {
+      if (root.tagName === "BUTTON" && root.textContent === label) return root;
+      for (const child of root.children) {
+        const found = findButtonByText(child, label);
+        if (found) return found;
+      }
+      return undefined;
+    };
+
+    const installBtn = findByTestId(
+      catalogList,
+      "install-catalog-model-qwen3.5-9b:4bit",
+    )!;
+    await installBtn.dispatch("click");
+    await new Promise((r) => setTimeout(r, 15));
+
+    const downloadingText = collectText(catalogList);
+    expect(downloadingText).toContain("Qwen 3.5 9B");
+    expect(downloadingText).toContain("50%");
+    expect(downloadingText).toContain(zhCN.gatewayConsole.actionCancelDownload);
+    expect(downloadingText).not.toContain(
+      zhCN.gatewayConsole.catalogUnavailable,
+    );
+
+    const cancelBtn = findButtonByText(
+      catalogList,
+      zhCN.gatewayConsole.actionCancelDownload,
+    )!;
+    expect(cancelBtn).toBeDefined();
+    await cancelBtn.dispatch("click");
+    await new Promise((r) => setTimeout(r, 15));
+
+    const cancelledText = collectText(catalogList);
+    expect(cancelledText).toContain("Qwen 3.5 9B");
+    expect(cancelledText).toContain(zhCN.gatewayConsole.actionInstallModel);
+    expect(cancelledText).not.toContain(zhCN.gatewayConsole.catalogUnavailable);
   });
 });

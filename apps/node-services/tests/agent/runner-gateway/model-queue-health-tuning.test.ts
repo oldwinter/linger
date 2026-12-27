@@ -206,7 +206,7 @@ describe("ModelQueue foreground_quiet_ms hot tuning and queuedMs passthrough", (
       return { gateway, sent: peer.sent, connection };
     };
 
-    const modern = await connect("dev");
+    const modern = await connect("0.87.0");
     const legacy = await connect("0.82.0");
     try {
       // Queue two ModelInvoke calls on modern (concurrency=1): second waits 1750ms.

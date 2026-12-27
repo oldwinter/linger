@@ -29,12 +29,17 @@ import type {
   TeamHubVoiceMediaPolicy,
 } from "@/features/teamhub/teamhub-types";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
+import { defineGlobalProperty } from "@/test/global-properties";
+import {
+  setLivekitClientForTest,
+  type LiveKitClientModule,
+} from "./livekit-loader";
 
-const media = vi.hoisted(() => ({
+const media = {
   publish: vi.fn(async () => undefined),
   stop: vi.fn(),
-}));
-vi.mock("livekit-client", () => ({
+};
+const mockLivekit = {
   RoomEvent: {
     Reconnecting: "reconnecting",
     Reconnected: "reconnected",
@@ -57,12 +62,14 @@ vi.mock("livekit-client", () => ({
     async connect() {}
     async disconnect() {}
   },
-}));
+} as unknown as Partial<LiveKitClientModule>;
+
 beforeEach(() => {
+  setLivekitClientForTest(mockLivekit);
   vi.clearAllMocks();
   window.sessionStorage.clear();
   const values = new Map<string, string>();
-  Object.defineProperty(window, "localStorage", {
+  defineGlobalProperty(window, "localStorage", {
     configurable: true,
     value: {
       getItem: (k: string) => values.get(k) ?? null,

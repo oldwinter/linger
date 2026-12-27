@@ -1,0 +1,861 @@
+package dev.oldwinter.lingerx.ondevice
+
+import dev.oldwinter.lingerx.core.INFER_PACK_HEXAGON_PINNED_ENGINE_VERSION
+import dev.oldwinter.lingerx.core.INFER_PACK_HEXAGON_PINNED_UPSTREAM_ARCHIVE_SHA256
+import dev.oldwinter.lingerx.core.NativePackId
+import dev.oldwinter.lingerx.core.NativePackInstallSource
+import dev.oldwinter.lingerx.core.NativePackPhase
+import dev.oldwinter.lingerx.core.NativePackSpec
+import dev.oldwinter.lingerx.core.NativePackUiState
+import dev.oldwinter.lingerx.ondevice.nativebridge.LingerInferNative
+import dev.oldwinter.lingerx.ondevice.nativebridge.LingerInferNativeBridge
+import dev.oldwinter.lingerx.ondevice.nativebridge.NativeLibraryLoadResult
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
+import javax.xml.parsers.DocumentBuilderFactory
+
+class OnDevicePhase3B6HexagonAndEngramTest {
+
+    private fun gib(count: Long): Long = count * 1024L * 1024L * 1024L
+
+    private fun writeSyntheticGguf(file: File, tensorName: String, ggmlType: Int): File {
+        val out = ByteArrayOutputStream()
+        fun u32(v: Int) = out.write(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(v).array())
+        fun u64(v: Long) = out.write(ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putLong(v).array())
+        fun str(s: String) {
+            val bytes = s.toByteArray(Charsets.UTF_8)
+            u64(bytes.size.toLong())
+            out.write(bytes)
+        }
+        out.write("GGUF".toByteArray(Charsets.US_ASCII))
+        u32(3)
+        u64(1L)
+        u64(0L)
+        str(tensorName)
+        u32(2)
+        u64(128L)
+        u64(1024L)
+        u32(ggmlType)
+        u64(0L)
+        file.writeBytes(out.toByteArray())
+        return file
+    }
+
+    private fun writeZip(file: File, entries: Map<String, ByteArray>): File {
+        ZipOutputStream(FileOutputStream(file)).use { zos ->
+            for ((name, bytes) in entries) {
+                zos.putNextEntry(ZipEntry(name))
+                zos.write(bytes)
+                zos.closeEntry()
+            }
+        }
+        return file
+    }
+
+    private fun standardHexagonSplitEntries(versionTag: String = "0.3.0"): LinkedHashMap<String, ByteArray> {
+        val skel = "QDSP6-SKEL-$versionTag".toByteArray(StandardCharsets.UTF_8)
+        return linkedMapOf(
+            "assets/htp/libggml-htp-v73.so" to skel,
+            "assets/htp/libggml-htp-v75.so" to skel,
+            "assets/htp/libggml-htp-v79.so" to skel,
+            "assets/htp/libggml-htp-v81.so" to skel,
+            "assets/htp/libggml-htp-v85.so" to skel,
+            "assets/htp/manifest.json" to """{"version":"$versionTag","abi_version":3}""".toByteArray(StandardCharsets.UTF_8),
+        )
+    }
+
+    private class FakeV3NativeBridge(
+        var reportedAbiVersion: Int = LingerInferNative.ABI_VERSION_V3,
+        var simulateV3UnsatisfiedLink: Boolean = false,
+    ) : LingerInferNativeBridge {
+        val createV3Calls = AtomicInteger(0)
+        val createV2Calls = AtomicInteger(0)
+        val probeV3Calls = AtomicInteger(0)
+        val probeV2Calls = AtomicInteger(0)
+        val resetSafeModeCalls = AtomicInteger(0)
+        val destroyCalls = AtomicInteger(0)
+
+        var lastCreateHtpDir: String? = null
+        var lastProbeHtpDir: String? = null
+        var lastLoadHtpDir: String? = null
+        var lastLoadEngramPle: String? = null
+        var lastResetHtpDir: String? = null
+
+        var safeModeTripped: Boolean = false
+        var htpAvailableWhenNotTripped: Boolean = true
+        var vulkanAvailable: Boolean = true
+
+        override fun ensureAvailable(): NativeLibraryLoadResult =
+            NativeLibraryLoadResult(loaded = true, apiSupported = true)
+
+        override fun abiVersion(): Int = reportedAbiVersion
+
+        override fun engineVersion(): String =
+            if (reportedAbiVersion >= 3) INFER_PACK_HEXAGON_PINNED_ENGINE_VERSION else "0.2.0"
+
+        override fun probeHardware(blacklistPath: String?): String {
+            probeV2Calls.incrementAndGet()
+            return """{"cpu_isa":"i8mm asimddp bf16","vulkan_device":"Adreno 830","vulkan_available":${if (vulkanAvailable) 1 else 0},"vulkan_blacklisted":0,"recommended_cpu_threads":6}"""
+        }
+
+        override fun probeHardwareV3(blacklistPath: String?, htpRuntimeDir: String?): String? {
+            if (reportedAbiVersion < LingerInferNative.ABI_VERSION_V3 || simulateV3UnsatisfiedLink) {
+                return probeHardware(blacklistPath)
+            }
+            probeV3Calls.incrementAndGet()
+            lastProbeHtpDir = htpRuntimeDir
+            // Mirrors upstream v0.3.0: htp_available=1 when FastRPC works (even without htpRuntimeDir),
+            // while active_backend is "hexagon-htp" ONLY when htp_available && !safe_mode_tripped && skel present.
+            val htpAvail = htpAvailableWhenNotTripped && !safeModeTripped
+            val skelPresent = !htpRuntimeDir.isNullOrBlank()
+            val activeBackend = when {
+                htpAvail && skelPresent -> "hexagon-htp"
+                vulkanAvailable -> "vulkan"
+                else -> "kleidiai-cpu"
+            }
+            return """{
+                "cpu_isa":"i8mm asimddp bf16",
+                "vulkan_device":"Adreno 830",
+                "vulkan_available":${if (vulkanAvailable) 1 else 0},
+                "vulkan_blacklisted":0,
+                "recommended_cpu_threads":6,
+                "active_backend":"$activeBackend",
+                "htp_available":${if (htpAvail) 1 else 0},
+                "htp_safe_mode_tripped":$safeModeTripped,
+                "htp_arch_detected":"v79",
+                "htp_soc_name":"Snapdragon 8 Elite (Hexagon HTP v79)",
+                "htp_vtcm_mb":8,
+                "htp_hvx_count":8,
+                "htp_dma64_supported":true,
+                "htp_multi_session_supported":false
+            }""".trimIndent()
+        }
+
+        override fun resetHtpSafeMode(htpRuntimeDir: String?): Int {
+            if (reportedAbiVersion < LingerInferNative.ABI_VERSION_V3 || simulateV3UnsatisfiedLink) {
+                return -1
+            }
+            resetSafeModeCalls.incrementAndGet()
+            lastResetHtpDir = htpRuntimeDir
+            safeModeTripped = false
+            return 0
+        }
+
+        override fun create(kvCacheDir: String?, blacklistPath: String?): Long {
+            createV2Calls.incrementAndGet()
+            return 100L + createV2Calls.get()
+        }
+
+        override fun createV3(kvCacheDir: String?, blacklistPath: String?, htpRuntimeDir: String?): Long {
+            if (reportedAbiVersion < LingerInferNative.ABI_VERSION_V3 || simulateV3UnsatisfiedLink) {
+                return create(kvCacheDir, blacklistPath)
+            }
+            createV3Calls.incrementAndGet()
+            lastCreateHtpDir = htpRuntimeDir
+            return 300L + createV3Calls.get()
+        }
+
+        override fun loadModel(
+            handle: Long,
+            model: String,
+            mmproj: String?,
+            context: Int,
+            threads: Int,
+            accelerator: Int,
+            kvQuant: Int,
+            visionResolution: Int,
+        ): Int = 0
+
+        override fun loadModelV2(
+            handle: Long,
+            model: String,
+            mmproj: String?,
+            engramPle: String?,
+            draftModel: String?,
+            expertsDir: String?,
+            context: Int,
+            threads: Int,
+            accelerator: Int,
+            kvQuant: Int,
+            flashMoeRamBudgetMb: Int,
+            useMmap: Boolean,
+            speculativeMode: Int,
+            htpRuntimeDir: String?,
+            visionResolution: Int,
+        ): Int {
+            lastLoadEngramPle = engramPle
+            lastLoadHtpDir = htpRuntimeDir
+            return 0
+        }
+
+        override fun generateTurn(
+            handle: Long,
+            requestSeq: Long,
+            sessionId: String?,
+            prompt: String,
+            thinking: Int,
+            temperature: Float,
+            topP: Float,
+            maxTokens: Int,
+            modelFamily: String?,
+            callback: LingerInferNative.Callbacks,
+        ): Int = 0
+
+        override fun cancel(handle: Long, requestSeq: Long): Int = 0
+        override fun setVisionResolution(handle: Long, maxEdge: Int): Int = 0
+        override fun trimMemory(handle: Long, level: Int): Int = 0
+        override fun unload(handle: Long) = Unit
+        override fun destroy(handle: Long) {
+            destroyCalls.incrementAndGet()
+        }
+    }
+
+    @Test
+    fun `Qwen4 IQ4_NL split-2 shard activates native Engram offload on ABI v3 and falls back safely on ABI v2`() =
+        runBlocking {
+            val dir = Files.createTempDirectory("linger-b6-iq4nl-engram").toFile()
+            try {
+                val qwen4 = OnDeviceModelCatalog.findById(OnDeviceModelCatalog.QWEN4_35B_Q4_ID)!!
+                val split1 = File(dir, "Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf").apply {
+                    writeBytes(ByteArray(256) { 1 })
+                }
+                val split2Iq4Nl = writeSyntheticGguf(
+                    File(dir, "Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf"),
+                    tensorName = "per_layer_token_embd.weight",
+                    ggmlType = GgufEngramHeaderGuard.GGML_TYPE_IQ4_NL,
+                )
+
+                // Existing on-disk SHARD bundle on ABI v3 activates IQ4_NL Engram offload automatically.
+                val bridgeV3 = FakeV3NativeBridge(reportedAbiVersion = LingerInferNative.ABI_VERSION_V3)
+                val mgrV3 = LingerFastEngineManager(
+                    kvCacheDir = File(dir, "kv-v3"),
+                    blacklistSentinelFile = File(dir, "bl-v3.sentinel"),
+                    hardwareProvider = { DeviceHardwareProfile(totalRamBytes = gib(16)) },
+                    bridge = bridgeV3,
+                    sdkIntProvider = { 35 },
+                )
+                mgrV3.loadBundle(
+                    bundle = EngineModelBundle(
+                        spec = qwen4,
+                        primaryFile = split1,
+                        shardFiles = listOf(split2Iq4Nl),
+                    ),
+                    options = EngineLoadOptions(maxContextTokens = 32768, cpuThreads = 6),
+                )
+                assertEquals(
+                    "ABI v3 must activate IQ4_NL Engram offload directly on existing Qwen4 split-2 SHARD",
+                    split2Iq4Nl.absolutePath,
+                    bridgeV3.lastLoadEngramPle,
+                )
+                assertTrue("ABI v3 IQ4_NL Engram must mark elastic subsystem active", mgrV3.isElasticMoeLoaded())
+                mgrV3.close()
+
+                // Same on-disk SHARD bundle on older ABI v2 (v0.2.0) MUST fall back cleanly (engramPle = null).
+                val bridgeV2 = FakeV3NativeBridge(reportedAbiVersion = LingerInferNative.ABI_VERSION_V2)
+                val mgrV2 = LingerFastEngineManager(
+                    kvCacheDir = File(dir, "kv-v2"),
+                    blacklistSentinelFile = File(dir, "bl-v2.sentinel"),
+                    hardwareProvider = { DeviceHardwareProfile(totalRamBytes = gib(16)) },
+                    bridge = bridgeV2,
+                    sdkIntProvider = { 35 },
+                )
+                mgrV2.loadBundle(
+                    bundle = EngineModelBundle(
+                        spec = qwen4,
+                        primaryFile = split1,
+                        shardFiles = listOf(split2Iq4Nl),
+                    ),
+                    options = EngineLoadOptions(maxContextTokens = 32768, cpuThreads = 6),
+                )
+                assertNull(
+                    "ABI v2 must NOT pass IQ4_NL shard to engram_ple_path; llama.cpp loads it as sibling SHARD",
+                    bridgeV2.lastLoadEngramPle,
+                )
+                assertFalse(mgrV2.isElasticMoeLoaded())
+                mgrV2.close()
+
+                // Non-PLE shard (generic weights only) must NOT be misclassified as Engram even on ABI v3.
+                val regularShard = writeSyntheticGguf(
+                    File(dir, "regular-shard-00002.gguf"),
+                    tensorName = "blk.0.attn_q.weight",
+                    ggmlType = GgufEngramHeaderGuard.GGML_TYPE_Q4_0,
+                )
+                val bridgeV3Regular = FakeV3NativeBridge(reportedAbiVersion = LingerInferNative.ABI_VERSION_V3)
+                val mgrV3Regular = LingerFastEngineManager(
+                    kvCacheDir = File(dir, "kv-reg"),
+                    blacklistSentinelFile = File(dir, "bl-reg.sentinel"),
+                    hardwareProvider = { DeviceHardwareProfile(totalRamBytes = gib(16)) },
+                    bridge = bridgeV3Regular,
+                    sdkIntProvider = { 35 },
+                )
+                mgrV3Regular.loadBundle(
+                    bundle = EngineModelBundle(
+                        spec = qwen4,
+                        primaryFile = split1,
+                        shardFiles = listOf(regularShard),
+                    ),
+                    options = EngineLoadOptions(maxContextTokens = 8192, cpuThreads = 6),
+                )
+                assertNull(bridgeV3Regular.lastLoadEngramPle)
+                mgrV3Regular.close()
+            } finally {
+                dir.deleteRecursively()
+            }
+        }
+
+    @Test
+    fun `HexagonHtpRuntimeExtractor extracts atomically with stamp caching, upgrade refresh, traversal rejection, and Qualcomm gating`() {
+        val dir = Files.createTempDirectory("linger-b6-htp-extract").toFile()
+        try {
+            val splitApk = writeZip(File(dir, "split_hexagon_v1.apk"), standardHexagonSplitEntries("0.3.0"))
+            val cacheHtpDir = File(dir, "cache/htp")
+
+            // Non-Qualcomm device (e.g. MediaTek Dimensity) MUST skip extraction completely.
+            val skippedNonQcom = HexagonHtpRuntimeExtractor.extractIfEligible(
+                isQualcommDevice = false,
+                splitApkFile = splitApk,
+                targetDir = cacheHtpDir,
+            )
+            assertNull("Non-Qualcomm devices must never extract Hexagon skels", skippedNonQcom)
+            assertFalse(cacheHtpDir.exists())
+
+            // Qualcomm Snapdragon device extracts all 5 QDSP6 skels + manifest.json atomically.
+            val first = HexagonHtpRuntimeExtractor.extractIfEligible(
+                isQualcommDevice = true,
+                splitApkFile = splitApk,
+                targetDir = cacheHtpDir,
+                versionStamp = "vercode-100-v0.3.0",
+            )
+            assertNotNull(first)
+            assertFalse(first!!.skippedUpToDate)
+            assertEquals(6, first.extractedFiles.size)
+            for (name in HexagonHtpRuntimeExtractor.REQUIRED_SKEL_FILENAMES + "manifest.json") {
+                val extracted = File(cacheHtpDir, name)
+                assertTrue("Expected extracted file $name", extracted.isFile && extracted.length() > 0L)
+                assertTrue("$name must be readable by owner", extracted.canRead())
+                assertTrue("$name must be writable by owner", extracted.canWrite())
+                assertFalse("$name must not be executable (0600)", extracted.canExecute())
+            }
+
+            // Plant a simulated circuit-breaker sentinel and verify second call hits stamp cache.
+            val sentinel = File(cacheHtpDir, ".linger_htp_probe.sentinel").apply {
+                writeText("TRIPPED:test\n")
+            }
+            val second = HexagonHtpRuntimeExtractor.extractFromSplitApk(
+                splitApkFile = splitApk,
+                targetDir = cacheHtpDir,
+                versionStamp = "vercode-100-v0.3.0",
+            )
+            assertTrue("Unchanged version stamp must skip redundant re-extraction", second.skippedUpToDate)
+
+            // Truncated non-empty skel file MUST invalidate version-stamp cache and trigger re-extraction.
+            val v79Skel = File(cacheHtpDir, "libggml-htp-v79.so")
+            val originalLen = v79Skel.length()
+            v79Skel.writeBytes(byteArrayOf(0x7f, 0x45)) // non-empty but truncated
+            val afterTruncate = HexagonHtpRuntimeExtractor.extractFromSplitApk(
+                splitApkFile = splitApk,
+                targetDir = cacheHtpDir,
+                versionStamp = "vercode-100-v0.3.0",
+            )
+            assertFalse("Truncated skel file must invalidate cache and force re-extraction", afterTruncate.skippedUpToDate)
+            assertEquals("Re-extraction must restore full skel byte length", originalLen, v79Skel.length())
+
+            // Upgrade version stamp refreshes files, prunes stale skel & orphan .tmp.* files, and preserves sentinel.
+            val staleSkel = File(cacheHtpDir, "libggml-htp-v68.so").apply { writeBytes(ByteArray(32)) }
+            val orphanTmp = File(cacheHtpDir, ".libggml-htp-v79.so.tmp.dead").apply { writeBytes(ByteArray(16)) }
+            val upgradedApk = writeZip(File(dir, "split_hexagon_v2.apk"), standardHexagonSplitEntries("0.3.1"))
+            val upgraded = HexagonHtpRuntimeExtractor.extractFromSplitApk(
+                splitApkFile = upgradedApk,
+                targetDir = cacheHtpDir,
+                versionStamp = "vercode-101-v0.3.1",
+            )
+            assertFalse("Version stamp bump must re-extract", upgraded.skippedUpToDate)
+            assertFalse("Stale older skel must be pruned on upgrade", staleSkel.exists())
+            assertFalse("Orphan .tmp.* file must be pruned on extraction", orphanTmp.exists())
+            assertTrue("Circuit-breaker sentinel must survive split re-extraction", sentinel.isFile)
+            assertTrue(File(cacheHtpDir, "manifest.json").readText().contains("0.3.1"))
+
+            // Removing the Hexagon split clears skels + manifest + stamp + orphan tmp, while preserving sentinel.
+            val orphanTmp2 = File(cacheHtpDir, ".manifest.json.tmp.beef").apply { writeBytes(ByteArray(8)) }
+            HexagonHtpRuntimeExtractor.clearExtractedCache(cacheHtpDir)
+            for (name in HexagonHtpRuntimeExtractor.REQUIRED_SKEL_FILENAMES + "manifest.json") {
+                assertFalse("Cleared cache must delete $name", File(cacheHtpDir, name).exists())
+            }
+            assertFalse("Cleared cache must delete orphan tmp", orphanTmp2.exists())
+            assertFalse("Cleared cache must delete version stamp", File(cacheHtpDir, ".htp_extract_stamp.json").exists())
+            assertTrue("Cleared cache must preserve circuit-breaker sentinel", sentinel.isFile)
+
+            // Path traversal & disallowed filenames MUST fail closed with SecurityException.
+            val badEntries = listOf(
+                "assets/htp/../../evil.so",
+                "assets/htp/subdir/libggml-htp-v73.so",
+                "assets/htp/evil.sh",
+                "assets/htp/.hidden",
+            )
+            for (badName in badEntries) {
+                val evilApk = writeZip(
+                    File(dir, "evil_${badName.hashCode()}.apk"),
+                    standardHexagonSplitEntries() + (badName to "BAD".toByteArray()),
+                )
+                val err = runCatching {
+                    HexagonHtpRuntimeExtractor.extractFromSplitApk(
+                        splitApkFile = evilApk,
+                        targetDir = File(dir, "evil-out"),
+                        versionStamp = "evil",
+                    )
+                }.exceptionOrNull()
+                assertTrue(
+                    "Entry $badName must be rejected with SecurityException, got $err",
+                    err is SecurityException,
+                )
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `probeHardwareV3 parses all 8 HTP fields, wires htpRuntimeDir, handles ABI v2 fallback, and resets safe mode`() =
+        runBlocking {
+            val dir = Files.createTempDirectory("linger-b6-jni-v3").toFile()
+            try {
+                val htpDir = File(dir, "htp").apply { mkdirs() }
+                val bridgeV3 = FakeV3NativeBridge(reportedAbiVersion = LingerInferNative.ABI_VERSION_V3)
+                bridgeV3.safeModeTripped = true
+
+                // Parse all 8 ABI v3 JSON fields cleanly into NativeHardwareProbeInfo and DeviceHardwareProfile.
+                val trippedJson = bridgeV3.probeHardwareV3(File(dir, "bl").absolutePath, htpDir.absolutePath)
+                val trippedProbe = DeviceHardwareInspector.parseNativeHardwareProbe(trippedJson)
+                assertNotNull(trippedProbe)
+                assertFalse(trippedProbe!!.htpAvailable)
+                assertTrue(trippedProbe.htpSafeModeTripped)
+                assertEquals("v79", trippedProbe.htpArchDetected)
+                assertEquals("Snapdragon 8 Elite (Hexagon HTP v79)", trippedProbe.htpSocName)
+                assertEquals(8, trippedProbe.htpVtcmMb)
+                assertEquals(8, trippedProbe.htpHvxCount)
+                assertTrue(trippedProbe.htpDma64Supported)
+                assertFalse(trippedProbe.htpMultiSessionSupported)
+
+                // Controller resetHtpSafeMode() invokes native reset and re-probes hardware cleanly.
+                val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+                try {
+                    val fastMgr = LingerFastEngineManager(
+                        kvCacheDir = File(dir, "kv"),
+                        blacklistSentinelFile = File(dir, "bl.sentinel"),
+                        hardwareProvider = { DeviceHardwareProfile(socModel = "SM8750", isQualcomm = true) },
+                        bridge = bridgeV3,
+                        sdkIntProvider = { 35 },
+                        htpRuntimeDirProvider = { htpDir.absolutePath },
+                    )
+                    val hardwareReads = AtomicInteger(0)
+                    val ctrl = OnDeviceController(
+                        appContext = null,
+                        scope = scope,
+                        store = LocalChatStore(File(dir, "store")),
+                        storage = OnDeviceModelStorage(File(dir, "models"), enforceTwoGiBHeadroom = false),
+                        nativePackManager = null,
+                        hardwareProvider = {
+                            hardwareReads.incrementAndGet()
+                            val json = bridgeV3.probeHardwareV3(File(dir, "bl.sentinel").absolutePath, htpDir.absolutePath)
+                            val probe = DeviceHardwareInspector.parseNativeHardwareProbe(json)
+                            DeviceHardwareInspector.computeProfileV2(
+                                totalRamBytes = gib(16),
+                                availableRamBytes = gib(10),
+                                lowMemory = false,
+                                socModel = "SM8750",
+                                hardware = "qcom",
+                                deviceModel = "Snapdragon 8 Elite",
+                                cpuCores = 8,
+                                batteryPercent = 90,
+                                charging = false,
+                                thermalStatus = "nominal",
+                                nativeProbe = probe,
+                                androidApiLevel = 35,
+                            )
+                        },
+                        desktopNotesProvider = { emptyList() },
+                        engineOverride = fastMgr,
+                        openAiClient = LocalOpenAiLoopbackClient(),
+                        piClient = PhonePiBridgeClient(),
+                        downloadDispatcher = object : ModelDownloadDispatcher {
+                            override fun startDownload(modelId: String, mirror: DownloadMirrorSource) = Unit
+                            override fun cancelDownload(modelId: String) = Unit
+                            override fun discardDownload(modelId: String): Boolean = false
+                        },
+                        isMeteredNetworkProvider = { false },
+                        onShowToast = { _, _ -> },
+                        token = OnDeviceControllerInternalToken,
+                        ioDispatcher = Dispatchers.Unconfined,
+                    )
+
+                    // Initially tripped: htpSafeModeTripped=true, htpAvailable=false, hexagonPackRecommended=true.
+                    assertTrue(ctrl.state.value.htpSafeModeTripped)
+                    assertFalse(ctrl.state.value.htpAvailable)
+                    assertEquals("v79", ctrl.state.value.htpArchDetected)
+                    assertEquals("Snapdragon 8 Elite (Hexagon HTP v79)", ctrl.state.value.htpSocName)
+                    assertEquals(8, ctrl.state.value.htpVtcmMb)
+                    assertEquals(8, ctrl.state.value.htpHvxCount)
+                    assertTrue(ctrl.state.value.htpDma64Supported)
+                    assertFalse(ctrl.state.value.htpMultiSessionSupported)
+                    assertTrue(ctrl.state.value.hexagonPackRecommended)
+                    assertEquals(HexagonPackState.AVAILABLE, ctrl.state.value.hexagonPackState)
+
+                    val resetOk = ctrl.resetHtpSafeModeSync()
+                    assertTrue("resetHtpSafeModeSync must succeed on ABI v3", resetOk)
+                    assertEquals(1, bridgeV3.resetSafeModeCalls.get())
+                    assertEquals(htpDir.absolutePath, bridgeV3.lastResetHtpDir)
+                    assertFalse("Safe mode flag must clear after reset + re-probe", ctrl.state.value.htpSafeModeTripped)
+                    assertTrue("HTP must become available after safe-mode reset", ctrl.state.value.htpAvailable)
+
+                    // Loading a model wires htpRuntimeDir into createV3, loadModelV2, and probeHardwareV3.
+                    val spark = OnDeviceModelCatalog.findById(OnDeviceModelCatalog.SPARK_X2_6_4B_ID)!!
+                    val gguf = File(dir, "spark.gguf").apply { writeBytes(ByteArray(128) { 7 }) }
+                    val res = fastMgr.loadBundle(
+                        bundle = EngineModelBundle(spec = spark, primaryFile = gguf),
+                        options = EngineLoadOptions(accelerator = AcceleratorPreference.NPU),
+                    )
+                    assertEquals(htpDir.absolutePath, bridgeV3.lastCreateHtpDir)
+                    assertEquals(htpDir.absolutePath, bridgeV3.lastLoadHtpDir)
+                    assertEquals("Hexagon HTP (v79)", res.activeBackendLabel)
+
+                    // Changing htpRuntimeDir mid-session cleanly recreates the native handle.
+                    val htpDir2 = File(dir, "htp2").apply { mkdirs() }
+                    fastMgr.loadBundle(
+                        bundle = EngineModelBundle(spec = spark, primaryFile = gguf),
+                        options = EngineLoadOptions(
+                            accelerator = AcceleratorPreference.NPU,
+                            htpRuntimeDir = htpDir2.absolutePath,
+                        ),
+                    )
+                    assertEquals(1, bridgeV3.destroyCalls.get())
+                    assertEquals(htpDir2.absolutePath, bridgeV3.lastCreateHtpDir)
+                    ctrl.close()
+                } finally {
+                    scope.cancel()
+                }
+
+                // ABI v2 fallback: createV3 / probeHardwareV3 fall back to v2 symbols cleanly without crash.
+                val bridgeV2Fallback = FakeV3NativeBridge(
+                    reportedAbiVersion = LingerInferNative.ABI_VERSION_V2,
+                    simulateV3UnsatisfiedLink = true,
+                )
+                val mgrV2 = LingerFastEngineManager(
+                    kvCacheDir = File(dir, "kv-v2"),
+                    blacklistSentinelFile = File(dir, "bl-v2.sentinel"),
+                    hardwareProvider = { DeviceHardwareProfile(totalRamBytes = gib(12)) },
+                    bridge = bridgeV2Fallback,
+                    sdkIntProvider = { 35 },
+                )
+                val spark = OnDeviceModelCatalog.findById(OnDeviceModelCatalog.SPARK_X2_6_4B_ID)!!
+                val gguf = File(dir, "spark-v2.gguf").apply { writeBytes(ByteArray(128) { 3 }) }
+                val v2Res = mgrV2.loadBundle(
+                    bundle = EngineModelBundle(spec = spark, primaryFile = gguf),
+                    options = EngineLoadOptions(accelerator = AcceleratorPreference.AUTO),
+                )
+                assertEquals(1, bridgeV2Fallback.createV2Calls.get())
+                assertEquals(0, bridgeV2Fallback.createV3Calls.get())
+                assertEquals(1, bridgeV2Fallback.probeV2Calls.get())
+                assertEquals("Vulkan (Adreno 830)", v2Res.activeBackendLabel)
+                assertFalse("resetHtpSafeMode returns false safely on ABI v2", mgrV2.resetHtpSafeMode())
+                mgrV2.close()
+            } finally {
+                dir.deleteRecursively()
+            }
+        }
+
+    @Test
+    fun `HexagonPackState projects Snapdragon vs Dimensity states accurately and installHexagonPack guards non-Qualcomm`() {
+        val snapdragon = DeviceHardwareInspector.computeProfileV2(
+            totalRamBytes = gib(16),
+            availableRamBytes = gib(10),
+            lowMemory = false,
+            socModel = "SM8850",
+            hardware = "qcom",
+            deviceModel = "Snapdragon 8 Elite Gen 5",
+            cpuCores = 8,
+            batteryPercent = 85,
+            charging = false,
+            thermalStatus = "nominal",
+            androidApiLevel = 35,
+        )
+        val dimensity = DeviceHardwareInspector.computeProfileV2(
+            totalRamBytes = gib(16),
+            availableRamBytes = gib(10),
+            lowMemory = false,
+            socModel = "MT6993",
+            hardware = "mt6993",
+            deviceModel = "Dimensity 9500",
+            cpuCores = 8,
+            batteryPercent = 85,
+            charging = false,
+            thermalStatus = "nominal",
+            androidApiLevel = 36,
+        )
+
+        val basePackState = NativePackUiState.initial(NativePackSpec.INFER_PACK_HEXAGON_ARM64)
+
+        // Dimensity: NOT_APPLICABLE, not recommended.
+        val dimUi = OnDeviceUiState(hardware = dimensity, hexagonPack = basePackState)
+        assertFalse(dimUi.hexagonPackRecommended)
+        assertFalse(dimUi.hexagonPackInstalled)
+        assertEquals(HexagonPackState.NOT_APPLICABLE, dimUi.hexagonPackState)
+
+        // Snapdragon transitions across every lifecycle phase.
+        assertEquals(
+            HexagonPackState.AVAILABLE,
+            OnDeviceUiState(hardware = snapdragon, hexagonPack = basePackState.copy(phase = NativePackPhase.NOT_INSTALLED)).hexagonPackState,
+        )
+        assertEquals(
+            HexagonPackState.DOWNLOADING,
+            OnDeviceUiState(hardware = snapdragon, hexagonPack = basePackState.copy(phase = NativePackPhase.DOWNLOADING)).hexagonPackState,
+        )
+        assertEquals(
+            HexagonPackState.INSTALLING,
+            OnDeviceUiState(hardware = snapdragon, hexagonPack = basePackState.copy(phase = NativePackPhase.INSTALLING)).hexagonPackState,
+        )
+        val installedState = OnDeviceUiState(
+            hardware = snapdragon,
+            hexagonPack = basePackState.copy(
+                phase = NativePackPhase.READY,
+                installSource = NativePackInstallSource.SPLIT_INSTALLED,
+            ),
+        )
+        assertEquals(HexagonPackState.INSTALLED, installedState.hexagonPackState)
+        assertTrue(installedState.hexagonPackInstalled)
+        assertEquals(
+            HexagonPackState.FAILED,
+            OnDeviceUiState(hardware = snapdragon, hexagonPack = basePackState.copy(phase = NativePackPhase.ERROR)).hexagonPackState,
+        )
+
+        // Non-Qualcomm installHexagonPack() emits toast and skips without error.
+        val dir = Files.createTempDirectory("linger-b6-dim-guard").toFile()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val toastShown = AtomicBoolean(false)
+        try {
+            val ctrl = OnDeviceController(
+                appContext = null,
+                scope = scope,
+                store = LocalChatStore(File(dir, "store")),
+                storage = OnDeviceModelStorage(File(dir, "models"), enforceTwoGiBHeadroom = false),
+                nativePackManager = null,
+                hardwareProvider = { dimensity },
+                desktopNotesProvider = { emptyList() },
+                engineOverride = object : OnDeviceInferenceEngine {
+                    override val loadedModelId: String? = null
+                    override val loadedModelName: String? = null
+                    override val activeBackendLabel: String = ""
+                    override suspend fun loadModel(spec: OnDeviceModelSpec, modelFile: File, accelerator: AcceleratorPreference, maxContextTokens: Int, cpuThreads: Int) =
+                        EngineLoadResult(spec.id, spec.displayName, "CPU", false, 0L)
+                    override suspend fun generateChatTurn(sessionId: String, historyBeforePrompt: List<LocalChatMessage>, userPrompt: String, systemInstruction: String, enableThinking: Boolean, enableLocalTools: Boolean, callbacks: GenerationChunkCallbacks) =
+                        LocalInferenceMetrics()
+                    override suspend fun generateStatelessCompletion(messages: List<Pair<String, String>>, temperature: Double?, maxTokens: Int?, onDelta: (String) -> Unit) =
+                        LocalInferenceMetrics()
+                    override fun cancelActiveGeneration() = Unit
+                    override fun resetConversation(sessionId: String?) = Unit
+                    override suspend fun unload() = Unit
+                    override fun handleTrimMemory(level: Int) = Unit
+                    override fun close() = Unit
+                },
+                openAiClient = LocalOpenAiLoopbackClient(),
+                piClient = PhonePiBridgeClient(),
+                downloadDispatcher = object : ModelDownloadDispatcher {
+                    override fun startDownload(modelId: String, mirror: DownloadMirrorSource) = Unit
+                    override fun cancelDownload(modelId: String) = Unit
+                    override fun discardDownload(modelId: String): Boolean = false
+                },
+                isMeteredNetworkProvider = { false },
+                onShowToast = { _, _ -> toastShown.set(true) },
+                token = OnDeviceControllerInternalToken,
+                ioDispatcher = Dispatchers.Unconfined,
+            )
+            ctrl.installHexagonPack()
+            assertTrue("Non-Qualcomm installHexagonPack should inform user cleanly", toastShown.get())
+            assertEquals(HexagonPackState.NOT_APPLICABLE, ctrl.state.value.hexagonPackState)
+            ctrl.close()
+        } finally {
+            scope.cancel()
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `AndroidManifest declares libcdsprpc_so and libadsprpc_so with required=false`() {
+        val candidates = listOf(
+            File("src/main/AndroidManifest.xml"),
+            File("app/src/main/AndroidManifest.xml"),
+            File("mobile/android/app/src/main/AndroidManifest.xml"),
+        )
+        val manifest = candidates.firstOrNull { it.isFile }
+        assertNotNull("AndroidManifest.xml must be readable from unit test working dir", manifest)
+
+        val dbf = DocumentBuilderFactory.newInstance().apply { isNamespaceAware = true }
+        val doc = dbf.newDocumentBuilder().parse(manifest!!)
+        val androidNs = "http://schemas.android.com/apk/res/android"
+        val nodes = doc.getElementsByTagName("uses-native-library")
+        val declared = mutableMapOf<String, String>()
+        for (i in 0 until nodes.length) {
+            val attrs = nodes.item(i).attributes
+            val name = attrs.getNamedItemNS(androidNs, "name")?.nodeValue.orEmpty()
+            val req = attrs.getNamedItemNS(androidNs, "required")?.nodeValue.orEmpty()
+            if (name.isNotEmpty()) declared[name] = req
+        }
+
+        assertEquals("libcdsprpc.so must be declared with android:required=\"false\"", "false", declared["libcdsprpc.so"])
+        assertEquals("libadsprpc.so must be declared with android:required=\"false\"", "false", declared["libadsprpc.so"])
+    }
+
+    @Test
+    fun `MediaTek NeuroPilot NPU slot metadata is preserved with verified-hash requirement and zero unverified binaries`() {
+        val slots = OnDeviceModelCatalog.reservedMediaTekNeuroPilotSlots
+        assertTrue("Expected reserved MediaTek NeuroPilot AOT slots", slots.size >= 2)
+        for (slot in slots) {
+            assertEquals(OnDeviceEngineFamily.LITERT_LM, slot.engineFamily)
+            assertEquals(ModelArtifactFormat.LITERTLM, slot.expectedFormat)
+            assertTrue("NeuroPilot AOT slot ${slot.slotId} must require verified SHA-256", slot.requiresVerifiedSha256)
+            assertTrue(slot.targetSocTiers.containsAll(listOf("9300", "9400", "9500")))
+        }
+        // Every curated LiteRT-LM model must retain a valid 64-hex SHA-256 (zero unverified binaries).
+        val hexRegex = Regex("^[0-9a-f]{64}$")
+        for (spec in OnDeviceModelCatalog.curatedLiteRtModels) {
+            assertTrue(
+                "LiteRT model ${spec.id} must have a pinned 64-hex SHA-256",
+                hexRegex.matches(spec.sha256.lowercase()),
+            )
+        }
+        assertEquals(NativePackId.INFER_PACK_HEXAGON_ARM64, NativePackSpec.INFER_PACK_HEXAGON_ARM64.id)
+        assertEquals(INFER_PACK_HEXAGON_PINNED_UPSTREAM_ARCHIVE_SHA256, NativePackSpec.INFER_PACK_HEXAGON_ARM64.pinnedUpstreamArchiveSha256)
+    }
+
+    @Test
+    fun `resolveBackendLabel gates Hexagon HTP strictly on activeBackend hexagon-htp when Hexagon pack is absent`() =
+        runBlocking {
+            val dir = Files.createTempDirectory("linger-b6-backend-label").toFile()
+            try {
+                // Snapdragon with FastRPC working (htp_available=1) but Hexagon pack NOT installed (htpRuntimeDir=null).
+                val bridgeVulkan = FakeV3NativeBridge(reportedAbiVersion = LingerInferNative.ABI_VERSION_V3)
+                val probeNoPackVulkan = DeviceHardwareInspector.parseNativeHardwareProbe(
+                    bridgeVulkan.probeHardwareV3(File(dir, "bl").absolutePath, null),
+                )!!
+                assertTrue(probeNoPackVulkan.htpAvailable)
+                assertFalse(probeNoPackVulkan.htpSafeModeTripped)
+                assertEquals("vulkan", probeNoPackVulkan.activeBackend)
+                assertEquals(
+                    "Vulkan (Adreno 830)",
+                    LingerFastEngineManager.resolveBackendLabel(AcceleratorPreference.AUTO, probeNoPackVulkan),
+                )
+                assertEquals(
+                    "Vulkan (Adreno 830)",
+                    LingerFastEngineManager.resolveBackendLabel(AcceleratorPreference.NPU, probeNoPackVulkan),
+                )
+
+                // Same without Vulkan -> falls back to CPU (GGML), NEVER Hexagon HTP.
+                bridgeVulkan.vulkanAvailable = false
+                val probeNoPackCpu = DeviceHardwareInspector.parseNativeHardwareProbe(
+                    bridgeVulkan.probeHardwareV3(File(dir, "bl").absolutePath, null),
+                )!!
+                assertEquals("kleidiai-cpu", probeNoPackCpu.activeBackend)
+                assertEquals(
+                    "CPU (GGML)",
+                    LingerFastEngineManager.resolveBackendLabel(AcceleratorPreference.AUTO, probeNoPackCpu),
+                )
+                assertEquals(
+                    "CPU (GGML)",
+                    LingerFastEngineManager.resolveBackendLabel(AcceleratorPreference.NPU, probeNoPackCpu),
+                )
+
+                // With Hexagon pack installed (htpRuntimeDir non-null -> active_backend="hexagon-htp"), reports Hexagon HTP (v79).
+                val probeWithPack = DeviceHardwareInspector.parseNativeHardwareProbe(
+                    bridgeVulkan.probeHardwareV3(File(dir, "bl").absolutePath, File(dir, "htp").absolutePath),
+                )!!
+                assertEquals("hexagon-htp", probeWithPack.activeBackend)
+                assertEquals(
+                    "Hexagon HTP (v79)",
+                    LingerFastEngineManager.resolveBackendLabel(AcceleratorPreference.AUTO, probeWithPack),
+                )
+                assertEquals(
+                    "Hexagon HTP (v79)",
+                    LingerFastEngineManager.resolveBackendLabel(AcceleratorPreference.NPU, probeWithPack),
+                )
+            } finally {
+                dir.deleteRecursively()
+            }
+        }
+
+    @Test
+    fun `native htp_arch_detected sentinel none is normalized to blank on MediaTek and preserves SoC fallback on Snapdragon`() {
+        // Direct JSON parse normalizes "none" / "NONE" to "".
+        val parsedMediaTek = DeviceHardwareInspector.parseNativeHardwareProbe(
+            """{"cpu_isa":"sme2 i8mm","vulkan_device":"Immortalis-G925","vulkan_available":1,"vulkan_blacklisted":0,"active_backend":"vulkan","htp_available":0,"htp_safe_mode_tripped":false,"htp_arch_detected":"none","htp_soc_name":"","htp_vtcm_mb":0,"htp_hvx_count":0}""",
+        )!!
+        assertEquals("", parsedMediaTek.htpArchDetected)
+
+        val parsedUpperNone = DeviceHardwareInspector.parseNativeHardwareProbe(
+            """{"htp_arch_detected":"NONE","htp_available":0}""",
+        )!!
+        assertEquals("", parsedUpperNone.htpArchDetected)
+
+        // MediaTek Dimensity with raw "none" probe MUST NOT emit "none" in hexagonHtpGeneration or htpArchDetected.
+        val dimensity = DeviceHardwareInspector.computeProfileV2(
+            totalRamBytes = gib(16),
+            availableRamBytes = gib(10),
+            lowMemory = false,
+            socModel = "MT6993",
+            hardware = "mt6993",
+            deviceModel = "Dimensity 9500",
+            cpuCores = 8,
+            batteryPercent = 85,
+            charging = false,
+            thermalStatus = "nominal",
+            nativeProbe = NativeHardwareProbeInfo(
+                htpArchDetected = "none",
+                htpAvailable = false,
+            ),
+            androidApiLevel = 36,
+        )
+        assertEquals("", dimensity.htpArchDetected)
+        assertEquals("", dimensity.hexagonHtpGeneration)
+
+        // Snapdragon SM8750 when FastRPC probe fails/trips safe mode returning "none" preserves SoC fallback "v79".
+        val snapdragonFailed = DeviceHardwareInspector.computeProfileV2(
+            totalRamBytes = gib(16),
+            availableRamBytes = gib(10),
+            lowMemory = false,
+            socModel = "SM8750",
+            hardware = "qcom",
+            deviceModel = "Snapdragon 8 Elite",
+            cpuCores = 8,
+            batteryPercent = 85,
+            charging = false,
+            thermalStatus = "nominal",
+            nativeProbe = NativeHardwareProbeInfo(
+                htpArchDetected = "none",
+                htpAvailable = false,
+                htpSafeModeTripped = true,
+            ),
+            androidApiLevel = 35,
+        )
+        assertEquals("", snapdragonFailed.htpArchDetected)
+        assertEquals("v79", snapdragonFailed.hexagonHtpGeneration)
+        assertTrue(snapdragonFailed.htpSafeModeTripped)
+    }
+}

@@ -6,6 +6,7 @@ import (
 )
 
 func TestResolveMediaURLSecurityPolicy(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name     string
 		base     string
@@ -91,6 +92,7 @@ func TestResolveMediaURLSecurityPolicy(t *testing.T) {
 }
 
 func TestWorkspaceActionScopesSettings(t *testing.T) {
+	t.Parallel()
 	for _, action := range []string{
 		"settings.profile.get",
 		"settings.companion.status",
@@ -121,6 +123,7 @@ func TestWorkspaceActionScopesSettings(t *testing.T) {
 }
 
 func TestSameMediaOriginRejectsUserinfo(t *testing.T) {
+	t.Parallel()
 	base, err := url.Parse("https://hub.example.com/")
 	if err != nil {
 		t.Fatal(err)

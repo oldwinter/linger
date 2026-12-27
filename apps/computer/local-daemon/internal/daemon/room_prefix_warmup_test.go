@@ -265,6 +265,7 @@ func piProviderPrepareCmd(prepareID, agentID, roomID string, warmPrefix bool) pr
 }
 
 func TestRoomPrefixWarmupRequiresWarmPrefixFlag(t *testing.T) {
+	t.Parallel()
 	var calls atomic.Int32
 	f := newPiRoomWarmupFixture(t, func(opts *Options) {
 		opts.WarmupRoomPrefix = func(context.Context, RoomPrefixWarmupRequest) (int, error) {
@@ -289,6 +290,7 @@ func TestRoomPrefixWarmupRequiresWarmPrefixFlag(t *testing.T) {
 }
 
 func TestRoomPrefixWarmupSchedulesOnAllThreeComposePaths(t *testing.T) {
+	t.Parallel()
 	t.Run("cold prepare ready schedules warmup", func(t *testing.T) {
 		got := make(chan RoomPrefixWarmupRequest, 2)
 		f := newPiRoomWarmupFixture(t, func(opts *Options) {
@@ -384,6 +386,7 @@ func TestRoomPrefixWarmupSchedulesOnAllThreeComposePaths(t *testing.T) {
 }
 
 func TestRoomPrefixWarmupSkipsExistingPiSessionHistory(t *testing.T) {
+	t.Parallel()
 	var calls atomic.Int32
 	f := newPiRoomWarmupFixture(t, func(opts *Options) {
 		opts.WarmupRoomPrefix = func(context.Context, RoomPrefixWarmupRequest) (int, error) {
@@ -425,6 +428,7 @@ func TestRoomPrefixWarmupSkipsExistingPiSessionHistory(t *testing.T) {
 }
 
 func TestRoomPrefixWarmupHardwareGateAndCacheInvalidation(t *testing.T) {
+	t.Parallel()
 	boolPtr := func(v bool) *bool { return &v }
 	const gib = uint64(1024 * 1024 * 1024)
 
@@ -577,6 +581,7 @@ func TestRoomPrefixWarmupHardwareGateAndCacheInvalidation(t *testing.T) {
 }
 
 func TestRoomPrefixWarmupRequiresEphemeralTransactional(t *testing.T) {
+	t.Parallel()
 	t.Run("skips poly.16-style /v1/status advertising only ephemeral_non_evicting without calling warmupRoomPrefix", func(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path != "/v1/status" {
@@ -672,6 +677,7 @@ func TestRoomPrefixWarmupRequiresEphemeralTransactional(t *testing.T) {
 }
 
 func TestRoomPrefixWarmupImmediateCancellationAndDedup(t *testing.T) {
+	t.Parallel()
 	t.Run("cancels immediately on operation.start, model_invoke, agent stop, multi-agent fan-out, and invalidation", func(t *testing.T) {
 		triggers := []struct {
 			name    string
@@ -1365,6 +1371,7 @@ func TestRoomPrefixWarmupImmediateCancellationAndDedup(t *testing.T) {
 }
 
 func TestPrefixWarmupRunnerWarmupRoomPrefix(t *testing.T) {
+	t.Parallel()
 	workDir := t.TempDir()
 	skillsDir := filepath.Join(workDir, ".agents", "skills")
 	if err := os.MkdirAll(skillsDir, 0o700); err != nil {
@@ -1436,6 +1443,7 @@ func TestPrefixWarmupRunnerWarmupRoomPrefix(t *testing.T) {
 }
 
 func TestRoomPrefixWarmupParkedResidentIsTrackedAndReadOnly(t *testing.T) {
+	t.Parallel()
 	t.Run("skips ensureContextView and PrepareProvider and schedules PolyStrata warmup", func(t *testing.T) {
 		var viewFetches atomic.Int32
 		contentServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -1606,6 +1614,7 @@ func TestRoomPrefixWarmupParkedResidentIsTrackedAndReadOnly(t *testing.T) {
 }
 
 func TestRoomPrefixWarmupDefaultModelFallback(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name      string
 		specModel string
@@ -1656,6 +1665,7 @@ func TestRoomPrefixWarmupDefaultModelFallback(t *testing.T) {
 }
 
 func TestPrefixWarmupRunnerWarmupRoomPrefixCanceledContextBailsEarly(t *testing.T) {
+	t.Parallel()
 	t.Run("already canceled context skips scratch files, WarmupMCPServers, and RunRoomWarmup", func(t *testing.T) {
 		tempBase := filepath.Join(t.TempDir(), "should-not-be-created")
 		var mcpCalled, runCalled atomic.Int32
@@ -1763,6 +1773,7 @@ func (b blockingCompactSession) CompactWithPrepare(ctx context.Context, _ string
 }
 
 func TestRoomPrefixWarmupSessionCompactBlocksWarmup(t *testing.T) {
+	t.Parallel()
 	var calls atomic.Int32
 	f := newPiRoomWarmupFixture(t, func(opts *Options) {
 		opts.WarmupRoomPrefix = func(context.Context, RoomPrefixWarmupRequest) (int, error) {
@@ -1813,6 +1824,7 @@ func TestRoomPrefixWarmupSessionCompactBlocksWarmup(t *testing.T) {
 }
 
 func TestRoomPrefixWarmupConnectionLostCancelsWarmup(t *testing.T) {
+	t.Parallel()
 	device, err := transport.GenerateIdentity()
 	if err != nil {
 		t.Fatal(err)
@@ -1866,6 +1878,7 @@ func TestRoomPrefixWarmupConnectionLostCancelsWarmup(t *testing.T) {
 }
 
 func TestRoomPrefixWarmupStandbyDefaultModelAndUseLease(t *testing.T) {
+	t.Parallel()
 	t.Run("skips when DefaultModel fallback resolves to standby local model", func(t *testing.T) {
 		var calls atomic.Int32
 		f := newPiRoomWarmupFixture(t, func(opts *Options) {
@@ -1949,6 +1962,7 @@ func TestRoomPrefixWarmupStandbyDefaultModelAndUseLease(t *testing.T) {
 }
 
 func TestRoomPrefixWarmupParkedComposeNeverBlocksStartOrCompact(t *testing.T) {
+	t.Parallel()
 	t.Run("parkedOnly compose prepare never blocks real operation.start", func(t *testing.T) {
 		var warmupCalls atomic.Int32
 		resolver := &nonCooperativeComposeResolver{
@@ -2537,6 +2551,7 @@ func TestRoomPrefixWarmupParkedComposeNeverBlocksStartOrCompact(t *testing.T) {
 }
 
 func TestRoomPrefixWarmupReplacingParkedOnlyComposeNeverBlocksOperationStart(t *testing.T) {
+	t.Parallel()
 	const (
 		localModel = "localmodels/qwen3-32b"
 		byokModel  = "localmodels-byok/gpt-4o-mini"
@@ -2930,6 +2945,7 @@ func TestRoomPrefixWarmupReplacingParkedOnlyComposeNeverBlocksOperationStart(t *
 }
 
 func TestRoomPrefixWarmupRollbackWithinProbeWindow(t *testing.T) {
+	t.Parallel()
 	var rolledBack atomic.Bool
 	var probeHits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -3022,6 +3038,7 @@ func TestRoomPrefixWarmupRollbackWithinProbeWindow(t *testing.T) {
 }
 
 func TestRoomPrefixWarmupRefusedByPostSwapIsNonFatal(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name      string
 		warmupErr error
@@ -3098,6 +3115,7 @@ func TestRoomPrefixWarmupRefusedByPostSwapIsNonFatal(t *testing.T) {
 }
 
 func TestRoomPrefixWarmupBrowseInOtherRoomKeepsInFlightIntact(t *testing.T) {
+	t.Parallel()
 	t.Run("pi browse in other room", func(t *testing.T) {
 		warmupStarted := make(chan context.Context, 1)
 		releaseWarmup := make(chan struct{})
@@ -3415,6 +3433,7 @@ func newRuntimeSwitchFixture(
 }
 
 func TestRoomPrefixWarmupRuntimeSwitchDoesNotUpgradePiPrepare(t *testing.T) {
+	t.Parallel()
 	t.Run("compose prepare for another runtime cancels and replaces in-flight Pi browse prepare with zero Pi warmups", func(t *testing.T) {
 		for _, replacement := range runtimeSwitchReplacementCases() {
 			t.Run(replacement.runtimeType, func(t *testing.T) {
@@ -3731,6 +3750,7 @@ func TestRoomPrefixWarmupRuntimeSwitchDoesNotUpgradePiPrepare(t *testing.T) {
 }
 
 func TestRoomPrefixWarmupPiModelSwitchAndInvalidationEpoch(t *testing.T) {
+	t.Parallel()
 	const (
 		localModel = "localmodels/qwen3-32b"
 		byokModel  = "localmodels-byok/gpt-4o-mini"
@@ -4317,6 +4337,7 @@ func TestRoomPrefixWarmupPiModelSwitchAndInvalidationEpoch(t *testing.T) {
 }
 
 func TestRoomPrefixWarmupOlderComposeCannotCancelNewerRoom(t *testing.T) {
+	t.Parallel()
 	specForContext := func(base provider.OperationSpec, contextKey string) provider.OperationSpec {
 		spec := base
 		spec.SystemPrompt = base.SystemPrompt + "\nContext: " + contextKey
@@ -5183,5 +5204,232 @@ func TestRoomPrefixWarmupOlderComposeCannotCancelNewerRoom(t *testing.T) {
 		fpA := fingerprintForContext(f.daemon, baseSpec, roomAKey)
 		fpC := fingerprintForContext(f.daemon, baseSpec, roomCKey)
 		assertOnlyWarmedFingerprint(t, f.daemon, fpA, fpC)
+	})
+}
+
+func TestRoomPrefixWarmupOMLXColdRoomAndGDNForked(t *testing.T) {
+	t.Run("accepts oMLX engine, skips PolyStrata probe, caches real warmed tokens, and deduplicates", func(t *testing.T) {
+		const omlxModel = "localmodels-lib-omlx-qwen/Qwen3.5-9B-oQ4e"
+		var probeCalls atomic.Int32
+		var warmupCalls atomic.Int32
+		gotReqs := make(chan RoomPrefixWarmupRequest, 4)
+
+		f := newPiRoomWarmupFixture(t, func(opts *Options) {
+			opts.LocalModels = fakePolyStrataLibrary{engine: localmodels.EngineOMLX, contextWindow: 65536}
+			opts.ProbeRoomWarmupCapabilities = func(context.Context, string) localmodels.PolyStrataWarmupCapabilities {
+				probeCalls.Add(1)
+				return localmodels.PolyStrataWarmupCapabilities{}
+			}
+			opts.WarmupRoomPrefix = func(_ context.Context, req RoomPrefixWarmupRequest) (int, error) {
+				warmupCalls.Add(1)
+				gotReqs <- req
+				return 1840, nil
+			}
+		})
+		omlxSpec := f.spec
+		omlxSpec.Model = omlxModel
+		omlxSpec.LocalEngine = localmodels.EngineOMLX
+		omlxSpec.ThinkingLevel = "low"
+		omlxSpec.ContextWindow = 65536
+		f.daemon.operationResolver = piRoomWarmupResolver{spec: omlxSpec}
+
+		cmd1 := piProviderPrepareCmdWithModel("prep-omlx-1", "agent-1", "room-omlx-1", omlxModel, true)
+		if err := f.daemon.handleProviderPrepare(t.Context(), f.stream, cmd1); err != nil {
+			t.Fatal(err)
+		}
+		waitForProviderPrepared(t, f.stream, "prep-omlx-1")
+
+		select {
+		case req := <-gotReqs:
+			if req.Model != omlxModel || req.Engine != localmodels.EngineOMLX || req.Effort != "low" || req.ContextWindow != 65536 {
+				t.Fatalf("unexpected oMLX RoomPrefixWarmupRequest: %+v", req)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for oMLX Layer-2 Room warmup")
+		}
+		f.daemon.preparationWG.Wait()
+		f.daemon.roomWarmupWG.Wait()
+
+		if probeCalls.Load() != 0 {
+			t.Fatalf("PolyStrata capability probe called %d times for oMLX, want 0", probeCalls.Load())
+		}
+		f.daemon.roomWarmupMu.Lock()
+		entry, cached := f.daemon.roomWarmupWarmed[omlxModel]
+		f.daemon.roomWarmupMu.Unlock()
+		if !cached || entry.fingerprint == "" {
+			t.Fatalf("expected oMLX warmed fingerprint cached in roomWarmupWarmed, got cached=%t entry=%+v", cached, entry)
+		}
+
+		// Second compose for the identical cold Room must deduplicate on cached fingerprint.
+		f.daemon.touchParkedResident = func(string, string) bool { return true }
+		cmd2 := piProviderPrepareCmdWithModel("prep-omlx-2", "agent-1", "room-omlx-1", omlxModel, true)
+		if err := f.daemon.handleProviderPrepare(t.Context(), f.stream, cmd2); err != nil {
+			t.Fatal(err)
+		}
+		waitForProviderPrepared(t, f.stream, "prep-omlx-2")
+		f.daemon.preparationWG.Wait()
+		f.daemon.roomWarmupWG.Wait()
+		if warmupCalls.Load() != 1 {
+			t.Fatalf("warmupCalls = %d after identical Room compose, want 1 (deduped)", warmupCalls.Load())
+		}
+	})
+
+	t.Run("rejects unsupported non-PolyStrata non-oMLX engine", func(t *testing.T) {
+		var warmupCalls atomic.Int32
+		f := newPiRoomWarmupFixture(t, func(opts *Options) {
+			opts.LocalModels = fakePolyStrataLibrary{engine: "llama.cpp"}
+			opts.WarmupRoomPrefix = func(context.Context, RoomPrefixWarmupRequest) (int, error) {
+				warmupCalls.Add(1)
+				return 500, nil
+			}
+		})
+		llamaSpec := f.spec
+		llamaSpec.LocalEngine = "llama.cpp"
+		f.daemon.operationResolver = piRoomWarmupResolver{spec: llamaSpec}
+
+		cmd := piProviderPrepareCmd("prep-llama", "agent-1", "room-llama", true)
+		if err := f.daemon.handleProviderPrepare(t.Context(), f.stream, cmd); err != nil {
+			t.Fatal(err)
+		}
+		waitForProviderPrepared(t, f.stream, "prep-llama")
+		f.daemon.preparationWG.Wait()
+		f.daemon.roomWarmupWG.Wait()
+		if warmupCalls.Load() != 0 {
+			t.Fatalf("llama.cpp scheduled %d Room warmups, want 0", warmupCalls.Load())
+		}
+	})
+
+	t.Run("PrefixWarmupRunner routes oMLX GDN forked a/b turns and honors preemption", func(t *testing.T) {
+		workDir := t.TempDir()
+		skillsDir := filepath.Join(workDir, ".agents", "skills")
+		if err := os.MkdirAll(skillsDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		type omlxCall struct {
+			taskID      string
+			localEngine string
+			dir         string
+			model       string
+			content     string
+			opts        native.PiOMLXWarmupOptions
+		}
+		var calls []omlxCall
+		var polyCalls int
+		runner := &PrefixWarmupRunner{
+			ManagedMCPExtension: "/fake/pi-mcp.mjs",
+			TempBase:            t.TempDir(),
+			DisableMicroPrefix:  true,
+			PiInstallation: func() (lingercontext.ProviderInstallation, bool) {
+				return lingercontext.ProviderInstallation{ExecutablePath: "/fake/pi"}, true
+			},
+			RunRoomWarmup: func(context.Context, native.Profile, native.PiPrefixWarmupOptions, string, string, string, native.StrataPinSpec, json.RawMessage) (int, error) {
+				polyCalls++
+				return 100, nil
+			},
+			RunOMLXRoomWarmup: func(_ context.Context, profile native.Profile, dir, instructionsFile, model string, _ json.RawMessage, opts ...native.PiOMLXWarmupOptions) (int, error) {
+				raw, err := os.ReadFile(instructionsFile)
+				if err != nil {
+					return 0, err
+				}
+				var opt native.PiOMLXWarmupOptions
+				if len(opts) > 0 {
+					opt = opts[0]
+				}
+				calls = append(calls, omlxCall{
+					taskID:      profile.TaskID,
+					localEngine: profile.LocalEngine,
+					dir:         dir,
+					model:       model,
+					content:     string(raw),
+					opts:        opt,
+				})
+				if opt.Prompt == "b" {
+					return 1520, nil
+				}
+				return 1500, nil
+			},
+		}
+
+		// Hybrid GDN model runs two forked turns ("a" and "b") and returns max prompt tokens.
+		tokens, err := runner.WarmupRoomPrefix(t.Context(), RoomPrefixWarmupRequest{
+			Model:         "localmodels-lib-omlx-qwen/Qwen3.5-9B-oQ4e",
+			Effort:        "medium",
+			Engine:        localmodels.EngineOMLX,
+			ContextWindow: 65536,
+			WorkingDir:    workDir,
+			SkillsDir:     skillsDir,
+			SystemPrompt:  "Cold Room oMLX instructions",
+		})
+		if err != nil {
+			t.Fatalf("WarmupRoomPrefix(oMLX GDN): %v", err)
+		}
+		if tokens != 1520 {
+			t.Fatalf("tokens = %d, want 1520", tokens)
+		}
+		if polyCalls != 0 {
+			t.Fatalf("PolyStrata RunRoomWarmup called %d times for oMLX, want 0", polyCalls)
+		}
+		if len(calls) != 2 {
+			t.Fatalf("oMLX GDN calls = %d, want 2", len(calls))
+		}
+		if calls[0].opts.Prompt != "a" || calls[1].opts.Prompt != "b" ||
+			calls[0].taskID != "room-prefix-warmup:a" || calls[1].taskID != "room-prefix-warmup:b" {
+			t.Fatalf("unexpected GDN forked calls: %+v", calls)
+		}
+		for i, c := range calls {
+			if c.localEngine != localmodels.EngineOMLX || c.dir != workDir || c.content != "Cold Room oMLX instructions" ||
+				c.opts.Effort != "medium" || c.opts.ContextWindow != 65536 || !c.opts.DisableMicroPrefix ||
+				c.opts.SkillsDir != skillsDir || c.opts.ScratchDir == "" || c.opts.ScratchDir == workDir {
+				t.Fatalf("call[%d] mismatch: %+v", i, c)
+			}
+		}
+
+		// Preemption canceling ctx after turn "a" prevents turn "b" from running.
+		calls = nil
+		ctx, cancel := context.WithCancel(t.Context())
+		runner.RunOMLXRoomWarmup = func(_ context.Context, _ native.Profile, _, _, _ string, _ json.RawMessage, opts ...native.PiOMLXWarmupOptions) (int, error) {
+			var opt native.PiOMLXWarmupOptions
+			if len(opts) > 0 {
+				opt = opts[0]
+			}
+			calls = append(calls, omlxCall{opts: opt})
+			cancel()
+			return 1500, nil
+		}
+		tokens, err = runner.WarmupRoomPrefix(ctx, RoomPrefixWarmupRequest{
+			Model:        "localmodels-lib-omlx-qwen/Qwen3.5-9B-oQ4e",
+			Engine:       localmodels.EngineOMLX,
+			WorkingDir:   workDir,
+			SystemPrompt: "Cold Room oMLX instructions",
+		})
+		if !errors.Is(err, context.Canceled) || tokens != 0 {
+			t.Fatalf("preempted WarmupRoomPrefix = (%d, %v), want (0, context.Canceled)", tokens, err)
+		}
+		if len(calls) != 1 || calls[0].opts.Prompt != "a" {
+			t.Fatalf("preempted GDN calls = %+v, want only turn 'a'", calls)
+		}
+
+		// Non-GDN oMLX model runs a single turn.
+		calls = nil
+		runner.RunOMLXRoomWarmup = func(_ context.Context, profile native.Profile, _, _, _ string, _ json.RawMessage, opts ...native.PiOMLXWarmupOptions) (int, error) {
+			var opt native.PiOMLXWarmupOptions
+			if len(opts) > 0 {
+				opt = opts[0]
+			}
+			calls = append(calls, omlxCall{taskID: profile.TaskID, opts: opt})
+			return 980, nil
+		}
+		tokens, err = runner.WarmupRoomPrefix(t.Context(), RoomPrefixWarmupRequest{
+			Model:        "localmodels-lib-omlx-gemma/Gemma-4-26B-4bit",
+			Engine:       localmodels.EngineOMLX,
+			WorkingDir:   workDir,
+			SystemPrompt: "Cold Room Gemma instructions",
+		})
+		if err != nil || tokens != 980 {
+			t.Fatalf("non-GDN oMLX WarmupRoomPrefix = (%d, %v), want (980, nil)", tokens, err)
+		}
+		if len(calls) != 1 || calls[0].taskID != "room-prefix-warmup" || calls[0].opts.Prompt != "" {
+			t.Fatalf("non-GDN oMLX calls = %+v, want 1 default-prompt call", calls)
+		}
 	})
 }

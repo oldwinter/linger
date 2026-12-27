@@ -12,6 +12,7 @@ import { ModalDialog } from "@/components/ui/modal-dialog";
 import { Spinner } from "@/components/ui/spinner";
 import { showToast } from "@/components/ui/toast-store";
 import { ActorAvatar } from "@/features/rooms/members/actor-avatar";
+import { shellExtrasMessages } from "@/features/rooms/shell-extras.messages";
 import { teamHubData, teamHubDone } from "@/features/teamhub/teamhub-api";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import type {
@@ -62,6 +63,10 @@ function isTrashSnapshotConflict(cause: unknown): boolean {
   return record.status === 409 || record.code === "LIBRARY_TRASH_CHANGED";
 }
 
+function trashItemVersionKey(item: TeamHubLibraryTrashDocument): string {
+  return typeof item.trashed_at === "string" ? item.trashed_at : "";
+}
+
 interface EmptyTrashConfirmState {
   kind: "all";
   snapshotToken: string;
@@ -100,8 +105,12 @@ export function LibraryTrashDrawer({
     readonly [...ReturnType<typeof libraryTrashQueryKey>, "pages"],
     string | undefined
   >({
-    getNextPageParam: (lastPage) =>
-      lastPage.page.has_more ? lastPage.page.next_cursor : undefined,
+    getNextPageParam: (lastPage, _allPages, _lastPageParam, allPageParams) => {
+      const next = lastPage?.page?.has_more
+        ? lastPage.page.next_cursor
+        : undefined;
+      return next && !allPageParams.includes(next) ? next : undefined;
+    },
     initialPageParam: undefined,
     queryFn: ({ pageParam }): Promise<TeamHubLibraryTrashPage> =>
       teamHubData(
@@ -124,7 +133,16 @@ export function LibraryTrashDrawer({
     const seen = new Set<string>();
     const merged: TeamHubLibraryTrashDocument[] = [];
     for (const page of trash.data?.pages ?? []) {
-      for (const item of page.items ?? []) {
+      if (!Array.isArray(page?.items)) continue;
+      for (const item of page.items) {
+        if (
+          !item ||
+          typeof item !== "object" ||
+          typeof item.id !== "string" ||
+          item.id.length === 0
+        ) {
+          continue;
+        }
         if (!seen.has(item.id)) {
           seen.add(item.id);
           merged.push(item);
@@ -135,10 +153,22 @@ export function LibraryTrashDrawer({
   }, [trash.data?.pages]);
 
   const firstPage = trash.data?.pages[0];
-  const totalCount = firstPage?.total_count ?? items.length;
-  const totalSizeBytes = firstPage?.total_size_bytes ?? 0;
-  const logicalSizeBytes = firstPage?.logical_size_bytes ?? totalSizeBytes;
-  const snapshotToken = firstPage?.snapshot_token ?? "";
+  const totalCount =
+    typeof firstPage?.total_count === "number"
+      ? firstPage.total_count
+      : items.length;
+  const totalSizeBytes =
+    typeof firstPage?.total_size_bytes === "number"
+      ? firstPage.total_size_bytes
+      : 0;
+  const logicalSizeBytes =
+    typeof firstPage?.logical_size_bytes === "number"
+      ? firstPage.logical_size_bytes
+      : totalSizeBytes;
+  const snapshotToken =
+    typeof firstPage?.snapshot_token === "string"
+      ? firstPage.snapshot_token
+      : "";
 
   // Freeze trashed_at per selected document ID at selection time so a background
   // refresh cannot silently swap a restored-and-re-trashed newer generation
@@ -165,7 +195,7 @@ export function LibraryTrashDrawer({
       const next = new Map<string, string>();
       for (const [id, frozenTrashedAt] of selectedById) {
         const current = itemsById.get(id);
-        if (current && current.trashed_at === frozenTrashedAt) {
+        if (current && trashItemVersionKey(current) === frozenTrashedAt) {
           next.set(id, frozenTrashedAt);
         } else {
           driftedCount += 1;
@@ -181,7 +211,10 @@ export function LibraryTrashDrawer({
   }
 
   const selectedItems = useMemo(
-    () => items.filter((item) => selectedById.get(item.id) === item.trashed_at),
+    () =>
+      items.filter(
+        (item) => selectedById.get(item.id) === trashItemVersionKey(item),
+      ),
     [items, selectedById],
   );
 
@@ -205,10 +238,11 @@ export function LibraryTrashDrawer({
 
   function toggleItem(item: TeamHubLibraryTrashDocument) {
     setSelectionNotice(null);
+    const versionKey = trashItemVersionKey(item);
     setSelectedById((prev) => {
       const next = new Map(prev);
-      if (next.get(item.id) === item.trashed_at) next.delete(item.id);
-      else next.set(item.id, item.trashed_at);
+      if (next.get(item.id) === versionKey) next.delete(item.id);
+      else next.set(item.id, versionKey);
       return next;
     });
   }
@@ -603,7 +637,10 @@ export function LibraryTrashDrawer({
                       } else {
                         setSelectedById(
                           new Map(
-                            items.map((item) => [item.id, item.trashed_at]),
+                            items.map((item) => [
+                              item.id,
+                              trashItemVersionKey(item),
+                            ]),
                           ),
                         );
                       }
@@ -627,15 +664,35 @@ export function LibraryTrashDrawer({
               </div>
               <ul className="divide-y divide-border/70">
                 {items.map((item) => {
-                  const exactTitle = Number.isFinite(
-                    Date.parse(item.trashed_at),
-                  )
-                    ? formatDateTime(
-                        item.trashed_at,
-                        undefined,
-                        formatLocale(translation.language),
-                      )
-                    : undefined;
+                  const title =
+                    typeof item.title === "string" ? item.title : "";
+                  const trashedAt =
+                    typeof item.trashed_at === "string" ? item.trashed_at : "";
+                  const exactTitle =
+                    trashedAt && Number.isFinite(Date.parse(trashedAt))
+                      ? formatDateTime(
+                          trashedAt,
+                          undefined,
+                          formatLocale(translation.language),
+                        )
+                      : undefined;
+                  const owner =
+                    item.owner && typeof item.owner === "object"
+                      ? item.owner
+                      : null;
+                  const ownerName =
+                    typeof owner?.display_name === "string" &&
+                    owner.display_name.trim().length > 0
+                      ? owner.display_name
+                      : t(shellExtrasMessages.unknownActor);
+                  const ownerKind = owner?.kind === "agent" ? "agent" : "human";
+                  const ownerId =
+                    typeof owner?.id === "string" ? owner.id : undefined;
+                  const sizeBytes =
+                    typeof item.size_bytes === "number" &&
+                    Number.isFinite(item.size_bytes)
+                      ? item.size_bytes
+                      : 0;
                   const isRestoring = restoringId === item.id;
                   return (
                     <li
@@ -643,37 +700,40 @@ export function LibraryTrashDrawer({
                       key={item.id}
                     >
                       <input
-                        aria-label={t(m.selectFile, { fileName: item.title })}
-                        checked={selectedById.get(item.id) === item.trashed_at}
+                        aria-label={t(m.selectFile, { fileName: title })}
+                        checked={selectedById.get(item.id) === trashedAt}
                         className="size-4 shrink-0 accent-primary"
                         disabled={busy}
                         onChange={() => toggleItem(item)}
                         type="checkbox"
                       />
-                      <WorkspaceFileIcon filename={item.title} />
+                      <WorkspaceFileIcon filename={title} />
                       <div className="min-w-0 flex-1">
                         <p className="truncate text-sm font-medium text-app-ink">
-                          {item.title}
+                          {title}
                         </p>
                         <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-app-muted">
                           <span className="inline-flex items-center gap-1">
                             <ActorAvatar
-                              actorId={item.owner.id}
-                              kind={item.owner.kind}
-                              name={item.owner.display_name}
+                              actorId={ownerId}
+                              kind={ownerKind}
+                              name={ownerName}
                               size="micro"
                             />
-                            <span>{item.owner.display_name}</span>
+                            <span>{ownerName}</span>
                           </span>
                           <span aria-hidden="true">·</span>
                           <span className="tabular-nums">
-                            {formatBytes(item.size_bytes)}
+                            {formatBytes(sizeBytes)}
                           </span>
                           <span aria-hidden="true">·</span>
-                          <time dateTime={item.trashed_at} title={exactTitle}>
+                          <time
+                            dateTime={trashedAt || undefined}
+                            title={exactTitle}
+                          >
                             {t(m.trashDeletedAt, {
                               time: formatUpdatedAt(
-                                item.trashed_at,
+                                trashedAt || null,
                                 undefined,
                                 translation,
                               ),
@@ -683,7 +743,7 @@ export function LibraryTrashDrawer({
                       </div>
                       <Button
                         aria-label={t(a11y.restoreTrashDocumentTarget, {
-                          title: item.title,
+                          title,
                         })}
                         disabled={busy}
                         loading={isRestoring}

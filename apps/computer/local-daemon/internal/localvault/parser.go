@@ -613,42 +613,55 @@ func stripInlineCode(line string) string {
 	if !strings.ContainsRune(line, '`') {
 		return line
 	}
-	var out strings.Builder
-	out.Grow(len(line))
+	type tickRun struct {
+		start int
+		end   int
+	}
 	n := len(line)
+	var runs []tickRun
+	byLen := map[int][]int{}
 	for i := 0; i < n; {
 		if line[i] != '`' {
-			out.WriteByte(line[i])
 			i++
 			continue
 		}
-		openEnd := i
-		for openEnd < n && line[openEnd] == '`' {
-			openEnd++
+		end := i + 1
+		for end < n && line[end] == '`' {
+			end++
 		}
-		runLen := openEnd - i
-		closePos := -1
-		for j := openEnd; j < n; {
-			if line[j] != '`' {
-				j++
-				continue
-			}
-			cEnd := j
-			for cEnd < n && line[cEnd] == '`' {
-				cEnd++
-			}
-			if cEnd-j == runLen {
-				closePos = cEnd
-				break
-			}
-			j = cEnd
+		idx := len(runs)
+		runs = append(runs, tickRun{start: i, end: end})
+		byLen[end-i] = append(byLen[end-i], idx)
+		i = end
+	}
+
+	var out strings.Builder
+	out.Grow(n)
+	pos := 0
+	for runIdx := 0; runIdx < len(runs); {
+		r := runs[runIdx]
+		if pos < r.start {
+			out.WriteString(line[pos:r.start])
 		}
-		if closePos >= 0 {
-			i = closePos
+		runLen := r.end - r.start
+		list := byLen[runLen]
+		for len(list) > 0 && list[0] <= runIdx {
+			list = list[1:]
+		}
+		byLen[runLen] = list
+		if len(list) > 0 {
+			closeIdx := list[0]
+			byLen[runLen] = list[1:]
+			pos = runs[closeIdx].end
+			runIdx = closeIdx + 1
 			continue
 		}
-		out.WriteString(line[i:openEnd])
-		i = openEnd
+		out.WriteString(line[r.start:r.end])
+		pos = r.end
+		runIdx++
+	}
+	if pos < n {
+		out.WriteString(line[pos:])
 	}
 	return out.String()
 }
@@ -676,6 +689,17 @@ func isASCIILetter(r rune) bool {
 	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')
 }
 
+func htmlQuoteStateBit(q rune) uint8 {
+	switch q {
+	case '"':
+		return 1 << 1
+	case '\'':
+		return 1 << 2
+	default:
+		return 1 << 0
+	}
+}
+
 func excludedTagMask(runes []rune) []bool {
 	n := len(runes)
 	var mask []bool
@@ -689,33 +713,58 @@ func excludedTagMask(runes []rune) []bool {
 	}
 
 	// Mask Markdown inline link destinations `](...)` with nested/escaped paren support.
+	// Match unescaped parentheses in a single linear pass so repeated unclosed `](` runs
+	// cannot degrade to O(N^2).
+	firstLinkOpen := -1
 	for i := 0; i < n-1; i++ {
-		if runes[i] != ']' || runes[i+1] != '(' {
-			continue
+		if runes[i] == ']' && runes[i+1] == '(' {
+			firstLinkOpen = i
+			break
 		}
-		depth := 1
-		p := i + 2
-		for p < n && depth > 0 {
+	}
+	if firstLinkOpen >= 0 {
+		var openStack []int
+		var linkClose map[int]int
+		for p := firstLinkOpen; p < n; {
 			if runes[p] == '\\' && p+1 < n {
 				p += 2
 				continue
 			}
 			switch runes[p] {
 			case '(':
-				depth++
+				openStack = append(openStack, p)
 			case ')':
-				depth--
+				if len(openStack) > 0 {
+					openPos := openStack[len(openStack)-1]
+					openStack = openStack[:len(openStack)-1]
+					if openPos > firstLinkOpen && runes[openPos-1] == ']' {
+						if linkClose == nil {
+							linkClose = make(map[int]int)
+						}
+						linkClose[openPos-1] = p
+					}
+				}
 			}
 			p++
 		}
-		if depth == 0 {
-			markRange(i+2, p-1)
-			i = p - 1
+		if len(linkClose) > 0 {
+			for i := firstLinkOpen; i < n-1; i++ {
+				if runes[i] != ']' || runes[i+1] != '(' {
+					continue
+				}
+				if closePos, ok := linkClose[i]; ok {
+					markRange(i+2, closePos)
+					i = closePos
+				}
+			}
 		}
 	}
 
 	// Mask HTML tags and attributes (e.g. `<a href="#secret-section">`) while
 	// leaving bare comparisons like `x < 5 #tag` untouched.
+	// Memoize failed (position, quote-state) pairs so repeated unclosed tags
+	// (with or without trailing quoted `>`) stay strictly O(N).
+	var deadHTML []uint8
 	for i := 0; i < n-1; i++ {
 		if runes[i] != '<' {
 			continue
@@ -726,20 +775,52 @@ func excludedTagMask(runes []rune) []bool {
 		}
 		var quote rune
 		p := i + 2
+		matched := false
+		seenGT := false
 		for p < n {
+			if deadHTML != nil && deadHTML[p]&htmlQuoteStateBit(quote) != 0 {
+				break
+			}
 			ch := runes[p]
 			if quote != 0 {
 				if ch == quote {
 					quote = 0
+				} else if ch == '>' {
+					seenGT = true
 				}
 			} else if ch == '"' || ch == '\'' {
 				quote = ch
 			} else if ch == '>' {
 				markRange(i, p+1)
 				i = p
+				matched = true
 				break
 			}
 			p++
+		}
+		if matched {
+			continue
+		}
+		if p == n && !seenGT {
+			// No '>' remains anywhere in runes[i+2:n], so no later HTML opener can close.
+			break
+		}
+		if p > i+2 {
+			if deadHTML == nil {
+				deadHTML = make([]uint8, n)
+			}
+			var q rune
+			for k := i + 2; k < p; k++ {
+				deadHTML[k] |= htmlQuoteStateBit(q)
+				ch := runes[k]
+				if q != 0 {
+					if ch == q {
+						q = 0
+					}
+				} else if ch == '"' || ch == '\'' {
+					q = ch
+				}
+			}
 		}
 	}
 

@@ -156,14 +156,30 @@ export function CheckupExpertView({
       item.requires_reload ? Math.max(acc, item.estimated_reload_sec) : acc,
     0,
   );
-  const windowDays = overview.sampling_progress.window_days;
+  const samplingProgress = overview.sampling_progress;
+  const windowDays =
+    typeof samplingProgress?.window_days === "number" &&
+    Number.isFinite(samplingProgress.window_days) &&
+    samplingProgress.window_days > 0
+      ? samplingProgress.window_days
+      : 7;
   const sampleTurns =
-    report?.sample_turns ?? overview.sampling_progress.valid_turns;
+    report?.sample_turns ??
+    (typeof samplingProgress?.valid_turns === "number" &&
+    Number.isFinite(samplingProgress.valid_turns)
+      ? Math.max(0, samplingProgress.valid_turns)
+      : 0);
+  const minSampleTurns =
+    typeof samplingProgress?.min_sample_turns === "number" &&
+    Number.isFinite(samplingProgress.min_sample_turns) &&
+    samplingProgress.min_sample_turns > 0
+      ? samplingProgress.min_sample_turns
+      : 20;
   const bottleneckText = resolveBottleneckLabel(
     report?.primary_bottleneck_code || primaryFindings[0]?.bottleneck_code,
     t,
   );
-  const prioritizeVerification = overview.active_verification !== null;
+  const prioritizeVerification = Boolean(overview.active_verification);
   const bottleneckTone: "danger" | "neutral" | "success" | "warning" =
     overview.status === "critical" || overview.status === "regressed"
       ? "danger"
@@ -171,10 +187,11 @@ export function CheckupExpertView({
         ? "warning"
         : "success";
 
+  const policyMode = overview.policy?.mode ?? "recommend_only";
   const policyText =
-    overview.policy.mode === "auto_safe"
+    policyMode === "auto_safe"
       ? t(m.policyModeAutoSafe)
-      : overview.policy.mode === "disabled"
+      : policyMode === "disabled"
         ? t(m.policyModeDisabled)
         : t(m.policyModeRecommendOnly);
 
@@ -187,6 +204,18 @@ export function CheckupExpertView({
       finding.action_kind === "manual_guide";
     const commands = isExternalFinding
       ? buildExternalEngineCommands(finding)
+      : [];
+    const sparklinePoints = Array.isArray(finding.sparkline_points)
+      ? finding.sparkline_points
+      : [];
+    const evidenceMetrics = Array.isArray(finding.evidence_metrics)
+      ? finding.evidence_metrics
+      : [];
+    const externalHolders = Array.isArray(finding.external_holders)
+      ? finding.external_holders
+      : [];
+    const paramDiffs = Array.isArray(finding.param_diffs)
+      ? finding.param_diffs
       : [];
     const sparklineColor =
       finding.severity === "critical"
@@ -264,22 +293,22 @@ export function CheckupExpertView({
         </div>
 
         {/* Evidence micro-viz + metric chips */}
-        {finding.sparkline_points.length >= 2 ||
-        finding.evidence_metrics.length > 0 ||
-        finding.external_holders.length > 0 ? (
+        {sparklinePoints.length >= 2 ||
+        evidenceMetrics.length > 0 ||
+        externalHolders.length > 0 ? (
           <div className="mt-3 flex flex-wrap items-center gap-2 rounded-lg border border-border/70 bg-muted/30 px-2.5 py-2">
-            {finding.sparkline_points.length >= 2 ? (
+            {sparklinePoints.length >= 2 ? (
               <MicroSparkline
                 ariaLabel={t(m.evidenceSparklineAria)}
                 color={sparklineColor}
                 height={20}
                 thresholdValue={finding.sparkline_threshold ?? undefined}
-                values={finding.sparkline_points}
+                values={sparklinePoints}
                 width={84}
               />
             ) : null}
             <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
-              {finding.evidence_metrics.map((metric) => (
+              {evidenceMetrics.map((metric) => (
                 <span
                   className="rounded-md border border-border/80 bg-card px-2 py-0.5 font-mono text-[11px] tabular-nums text-foreground"
                   key={metric.key}
@@ -287,10 +316,10 @@ export function CheckupExpertView({
                   {formatEvidenceChip(metric, t, language)}
                 </span>
               ))}
-              {finding.external_holders.length > 0 ? (
+              {externalHolders.length > 0 ? (
                 <span className="text-[11px] tabular-nums text-muted-foreground">
                   {t(m.evidenceExternalHolders, {
-                    holders: finding.external_holders
+                    holders: externalHolders
                       .map((h) => `${h.name} (${h.memory_gb.toFixed(1)} GB)`)
                       .join(", "),
                   })}
@@ -301,13 +330,13 @@ export function CheckupExpertView({
         ) : null}
 
         {/* Before -> After Parameter Diff Table (owner only) */}
-        {overview.viewer_is_owner && finding.param_diffs.length > 0 ? (
+        {overview.viewer_is_owner && paramDiffs.length > 0 ? (
           <div className="mt-3 space-y-1.5" data-param-diff-list="">
             <div className="text-[11px] font-medium text-muted-foreground">
               {t(m.diffHeading)}
             </div>
             <div className="space-y-1">
-              {finding.param_diffs.map((diff) => {
+              {paramDiffs.map((diff) => {
                 const formatted = formatParamDiffDisplay(diff);
                 return (
                   <div
@@ -402,8 +431,8 @@ export function CheckupExpertView({
       rollbackConflict={rollbackConflict}
       rollbackError={rollbackError}
       rollbackPending={rollbackPending}
-      snapshots={overview.snapshots}
-      verification={overview.active_verification}
+      snapshots={Array.isArray(overview.snapshots) ? overview.snapshots : []}
+      verification={overview.active_verification ?? null}
       viewerIsOwner={overview.viewer_is_owner}
     />
   );
@@ -481,7 +510,7 @@ export function CheckupExpertView({
       {report?.low_sample_warning ? (
         <FormFeedback tone="info">
           {t(m.lowSampleWarningNote, {
-            min: overview.sampling_progress.min_sample_turns,
+            min: minSampleTurns,
           })}
         </FormFeedback>
       ) : null}
@@ -696,7 +725,7 @@ export function CheckupExpertView({
       {/* 5. Quiet Policy Evolution Notice (no fake disabled toggle) */}
       <div
         className="flex items-start gap-2 rounded-xl border border-border/70 bg-muted/35 px-3.5 py-2.5 text-xs text-muted-foreground"
-        data-policy-mode={overview.policy.mode}
+        data-policy-mode={policyMode}
         data-testid="checkup-policy-notice"
       >
         <Icon className="mt-0.5 shrink-0" icon={Shield01Icon} size={14} />

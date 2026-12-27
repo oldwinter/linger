@@ -238,4 +238,38 @@ describe("IntroductionPage", () => {
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     expect(await screen.findByText("This is Jenny Bin.")).toBeVisible();
   });
+
+  it("handles Go nil-slice items: null and null pagination on pocket-notes without crashing", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/me/pocket-notes", () => ({
+      items: null,
+      page: null,
+      today: "2026-11-14",
+    }));
+    const router = createMemoryRouter(
+      [
+        {
+          element: <IntroductionPage />,
+          path: "/t/:tenantId/library/introduction",
+        },
+      ],
+      { initialEntries: ["/t/tenant-northstar/library/introduction"] },
+    );
+    render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <RouterProvider router={router} />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText("This is Jenny Bin.")).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: "Leave this on today's note" }),
+    ).toBeEnabled();
+  });
 });

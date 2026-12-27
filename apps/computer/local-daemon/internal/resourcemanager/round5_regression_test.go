@@ -10,6 +10,7 @@ import (
 )
 
 func TestActionsProtectUntaggedActiveOpFromLineageRegistry(t *testing.T) {
+	t.Parallel()
 	const (
 		daemonPID = 500
 		instID    = "daemon-500-local"
@@ -213,6 +214,7 @@ func TestActionsProtectUntaggedActiveOpFromLineageRegistry(t *testing.T) {
 }
 
 func TestExecReapOrphansRetainsCacheOnRescanMissAndProbeUnknownUntilExited(t *testing.T) {
+	t.Parallel()
 	const (
 		daemonPID = 500
 		instID    = "daemon-500-local"

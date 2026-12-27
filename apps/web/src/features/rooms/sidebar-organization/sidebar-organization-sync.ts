@@ -45,17 +45,24 @@ function subscribeSidebarOrganizationInvalidation(
 export function fromWireSidebarOrganization(
   raw: WireRoomSidebarOrganization | undefined | null,
 ): RoomSidebarOrganization {
-  if (!raw || typeof raw !== "object") {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     return normalizeSidebarOrganization(undefined);
   }
   return normalizeSidebarOrganization({
     collapsedSections: raw.collapsed_sections,
     customSections: Array.isArray(raw.custom_sections)
-      ? raw.custom_sections.map((section) => ({
-          id: section.id,
-          name: section.name,
-          roomIds: section.room_ids,
-        }))
+      ? raw.custom_sections
+          .filter(
+            (section): section is NonNullable<typeof section> =>
+              Boolean(section) &&
+              typeof section === "object" &&
+              !Array.isArray(section),
+          )
+          .map((section) => ({
+            id: section.id,
+            name: section.name,
+            roomIds: section.room_ids,
+          }))
       : [],
     manualOrder: raw.manual_order,
     pinnedOrder: raw.pinned_order,

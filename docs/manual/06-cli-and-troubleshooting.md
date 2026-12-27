@@ -28,7 +28,7 @@
 ### 2. 在线安装器：`lingerx-installer`（源码保留）
 
 > [!NOTE]
-> 自统一单包发布策略起，GitHub Releases 不再附带独立 `LingerX-Installer` 产物；该工具源码仍保留在 `apps/web-installer/`，供自建部署、镜像测试或维护旧版安装环境时使用。
+> 自统一单包发布策略起，GitHub Releases 不再附带独立 `LingerX-Installer` 产物；日常桌面端一行命令安装请改用官方下载页脚本 `https://lingerx.oldwinter.top/install.sh`（macOS / Linux）与 `install.ps1`（Windows，全部通过 `LINGERX_DRY_RUN=1`、`LINGERX_VERSION`、`LINGERX_INSTALL_DIR`、`LINGERX_MIRROR_URL` 等环境变量定制，详见 [01 · 下载与安装方式](./01-quickstart.md#下载与安装方式)）。本工具源码仍保留在 `apps/web-installer/`，供自建部署、镜像测试或维护旧版安装环境时使用。
 
 用于桌面端签名在线安装、无头自动化部署、镜像测试与卸载（保留用户数据）：
 
@@ -65,10 +65,10 @@ lingerx-installer --uninstall
 
 `teamhub`（`apps/teamhub-cli`）是面向智能体与高级用户的工作区命令行接口，所有子命令均支持 `--help`（离线帮助）、`--schema`（离线 JSON Schema 输入输出定义）、`--json`（机器可读输出）以及写操作幂等恢复参数 `--operation-id <value>`。主要命令族包括：
 
-- **助手与工作区**：`agent`（`list / get / create / update / dispatch / templates / avatar / look-around / package export|import`）、`room`（`create / invite / members / collaborate / handoff / protocol`）、`side-chat`（`list / create / update / recap / compare / delete`，用于管理私聊与群聊侧聊线程；写操作仅限 Meta 聊天上下文，不支持在委派 Task 中修改）、`message`（`send / read / search / direct / ask-user / card / emoji`）、`task`（`create / check / send / stop / update`）、`work-item`（`list / get / create / update / close`）、`automation`（`list / create / update / enable / pause / run / runs / cancel-run / delete / watch-pr`，`routine` 仍为兼容别名）。
+- **助手与工作区**：`agent`（`list / get / create / update / dispatch / templates / avatar / look-around / package export|import`）、`room`（`create / invite / members / collaborate / handoff / protocol`）、`side-chat`（`list / create / update / recap / compare / delete`，用于管理私聊与群聊侧聊线程；写操作仅限 Meta 聊天上下文，不支持在委派 Task 中修改）、`message`（`send / read / search / direct / ask-user / card / emoji`——其中 `message send` 默认发往当前配置房间，支持 `--thread <id>` 发往房间线程、不支持位置参数或 `--inbox`，且**不能在 Task 上下文中发消息**，Task 应通过 `message read` 查阅历史并在最终回复中汇报；`message read` 支持 `--inbox` 读取 `room:` / `thread:` / `task:` / `meta:` / `taskmeta:` 地址）、`task`（`create / check / send / stop / update`）、`work-item`（`list / get / create / update / close`）、`automation`（`list / create / update / enable / pause / run / runs / cancel-run / delete / watch-pr`，`routine` 仍为兼容别名）。
 - **本地模型、离线 OCR 与隐私**：`models`（`list / status / download / cancel / load / unload / switch / remove / byok / mirror / magpie / kit / accel get|set / custom list|probe|install|import|remove`）、`ocr <image> [--model <id>] [--json]`（在已放置的 Local Computer 上通过 ONNX Runtime + PP-OCRv6 100% 离线识别 PNG/JPEG/WebP/BMP/TIFF 图片文字，上限 12 MiB）、`privacy`（`status / policy set / glossary / vault clear / savings`）、`system status`。
 - **终端与电脑控制**：`computer hc ...`（`status / machines / ls / run / exec / send / read / ask / keys / interrupt / kill / rm / file-read / file-write / file-edit / templates`）、`computer permissions status|request`、`browser connect`。
-- **知识、文档与记忆**：`docs`（文档读写、文件与图片存取、评论）、`wiki`（`sync / propose / export-garden`）、`knowledge`（`search / read`）、`memory forget`、`personal-profile`、`account-profile`、`tracking-items`。
+- **知识、会议、目标、文档与记忆**：`docs`（文档读写、文件与图片存取、评论）、`meetings`（`list [--cursor <cursor>] [--limit <1..100>]` 列出个人会议及摘要状态 `ready / pending / unavailable`；`regenerate <capture-id>` 幂等重新生成不可用的个人会议摘要）、`pulse goals [--status <all|active|paused|achieved|archived>]`（仅 Another Me 只读查询个人目标、已锁定验收检查点与执行边界，创建/编辑/删除目标仍严格仅限用户在界面操作）、`wiki`（`sync / propose / export-garden`）、`knowledge`（`search / read`）、`memory forget`、`personal-profile`、`account-profile`、`tracking-items`。
 - **连接器与外设**：`apps`（含 `connect / search / execute / auto-reminders list|set` 以及 **`cancel-confirmation <interaction-id>`**，用于撤回已不再需要审批的待决 `connector_write` 或 `connection_auth` 卡片并标记为 `withdrawn_by_agent`）、`channel`、`webhook`、`web`、`mcp list`、`github`、`gmail`、`outlook`、`feishu-mail`、`gcal`、`outlook-calendar`、`gdrive`、`slack`、`notion`、`figma`、`image-gen`、`video-gen`、`jury`（Labs）。
 
 自动化相关命令支持 `daily`、`weekly`、`every_n_minutes`、`once`、`cron`、`rrule`、`once_wait` 和 `event_listener` 类型。创建或更新时，`--on` 可以重复传入持久事件规则，单次等待可用 `--wait-source`、`--wait-key`、`--wait-run`、`--wait-kind` 和 `--wait-conclusion` 限定事件，`--work-item` 可关联工作项，`--runs-in` 选择原房间、新线程或全新会话，`--results-to` 选择房间、线程、无投递或受支持的外部目标。`--precheck` 返回非零时会跳过唤醒，默认 `--quiet` 只发布有变化的更新，必要时可使用 `--no-quiet` 或 `--fail-loud`。写入命令仍需遵守权限审核，尤其是 `--precheck` 和 Webhook 写入。
@@ -107,7 +107,7 @@ lingerx-installer --uninstall
 - **快速打开或复制日志**：
   - 托盘菜单点击 **Show Logs** 直接在系统文件管理器打开日志目录；
   - 托盘菜单点击 **Copy Recent Logs** 自动脱敏后复制最近日志到剪贴板；
-  - 前往 **Settings › About**（`/t/:tenantId/settings/about`）可点击 **Copy troubleshooting info** 一键复制结构化版本、渠道与运行态摘要。
+  - 前往 **Settings › About**（`/t/:tenantId/settings/about`）可展开 **技术信息与更新诊断明细（Technical & update diagnostics）** 查看已完整中文本地化的本地电脑运行时状态（运行态与桥接态）及最近检查错误分类，并一键点击 **保存诊断信息（Save Diagnostics）**、**复制排障信息（Copy troubleshooting info，复制的纯文本摘要保留英文以便提交 GitHub Issue）** 或 **反馈问题（Report a problem）**。
 
 ### 导出或发送脱敏诊断包（Diagnostics）
 
@@ -140,7 +140,7 @@ lingerx-installer --uninstall
 - **提示 NVIDIA CUDA 驱动过旧**：本地模型需要满足引擎最低 CUDA 版本的显卡驱动（无需安装完整 CUDA Toolkit）。请通过引导页提示的驱动更新入口或 NVIDIA App 升级显卡驱动，重启后点击 **Check again**。
 - **提示 AMD / Intel 显卡或未检测到受支持 GPU**：当前托管本地模型仅支持 Apple Silicon Mac 与 NVIDIA GPU。请改用 **Model API key（BYOK）**（可连接本机已有的 Ollama / LM Studio 服务）或 **Subscription** 订阅制运行时。
 - **提示显存/内存不足（`Not enough free memory` / `Other programs are using GPU memory`）**：关闭占用显存或内存的大型应用，或在 **Settings › Models** 中先停止其他已加载模型（或点击 **Start** 时的自动释放内存选项），再重新加载。
-- **下载缓慢或失败**：前往 **Settings › Models** 将下载源切换为 **ModelScope**（或配置自定义镜像），然后点击 **Resume** 断点续传。
+- **下载缓慢、外置卷空间误判或模型搬迁恢复**：前往 **Settings › Models** 将下载源切换为 **ModelScope**（或配置自定义镜像），然后点击 **Resume** 断点续传。oMLX 运行时现已精确探测所配置模型目录所在分区的真实剩余空间，不再在副盘/外置盘上误报空间不足。若模型目录搬迁中断或取消，恢复提示会保留在打开中的搬迁卡片内（不将本机原始路径写入浏览器持久化存储，刷新页面后仅保留最近一次搬迁记录；日常模式下请在本机切至工程模式查看保留文件位置）。
 
 ### 2. 端口冲突或服务健康检查失败
 
@@ -161,6 +161,7 @@ curl --fail http://localhost:4321/readyz    # 辅助运行时服务
 - 托盘状态显示 `Sign-in Expired · Reconnect This Computer` 或 `Computer Identity Conflict`：
   - 桌面端直接点击托盘菜单 **Reconnect This Computer**（若冲突提示指向重复设备注册，请先在 **Settings › Computers** 中移除重复条目）。
   - 命令行部署请执行 `linger-computer doctor` 检查配置、令牌与 Gateway 连通性（该命令默认**不会**重置设备身份），必要时再执行 `linger-computer login` 重新授权。
+- **Antigravity 令牌/限流冷却与 Cursor 发现**：Linux 或无系统钥匙环环境下已自动兼容新版统一 OAuth 文件令牌（`antigravity-oauth-token-unified*`）并同步至隔离目录；当 Antigravity 处于限流冷却期且本地缓存配额过期或缺失时，守护进程会自动探测 `agy usage --json`（或在 Settings 刷新账号时同步探测），一旦确认新周期已有真实余量即自动解除冷却（飞行模式下跳过探测）。Cursor CLI 路径探测现已正确跳过 `agent-host*` 用户名家目录前缀，避免误判为外部隔离路径。
 
 ### 4. 全局快捷键无法触发或与其他软件冲突
 
@@ -170,7 +171,7 @@ curl --fail http://localhost:4321/readyz    # 辅助运行时服务
 ### 5. 更新卡住、等待空闲、3+1 热更新或需要回退
 
 - 当有正在运行的任务或语音会话时，自动更新会进入 `Waiting for Idle` 状态以防打断工作（LingerX 桌面端与本地守护进程已支持在 macOS、Linux 与 Windows 桌面壳更新期间保持后台运行时存活，待空闲后平滑切换）。你也可在托盘或 **Settings › About** 中选择等待自然空闲、点击 **Stop Tasks & Update Now**（桌面端会记录 `force_switch_update` 提示并通过多 Bot 重启恢复机制平滑暂挂活跃任务后再切换，多波次排队恢复按电脑持续在线时间计时，避免后序助手被误判过期），或点击 **Cancel Waiting** 暂缓更新。
-- **断点续传自动重试与就地检查反馈**：更新下载采用 `.part` 分块文件与 HTTP Range / ETag `If-Range` 断点续传，遇到网络或代理抖动时会自动重试（默认连续失败上限 **8 次**、总计最多 **64 次**、最长 **15 分钟**），失败后保留本地已下载的断点缓存以便再次点击重试继续续传；仅当校验和或 Ed25519 签名验证失败时才清除 `.part` 重新拉取干净包。在 **Settings › About** 或账户菜单执行检查更新时，会就地反馈检查时间、续传进度与失败分类；点击 **Settings › About** 中的 **更新日志（What's new）** 直接打开版本更新日志弹窗，不再误触发检查更新。
+- **断点续传自动重试、跨重启暂存复用与退出时安装更新**：更新下载采用 `.part` 分块文件与 HTTP Range / ETag `If-Range` 断点续传，遇到网络或代理抖动时会自动重试（默认连续失败上限 **8 次**、总计最多 **64 次**、最长 **15 分钟**，且 15 分钟总截止时限优先于单次空闲超时）；失败后保留本地已下载断点缓存，已验签的全量壳更新元数据会持久化至 `staged-update.json`，跨重启自动恢复 `ready` 状态且零字节重复下载（仅校验和或 Ed25519 验签失败时才清除重建）。当已验签壳更新处于等待态时，用户主动退出桌面端（含 macOS `⌘Q`、应用菜单、Dock 退出与托盘退出）会弹出 **退出并安装更新（Quit and Install Update）** 确认框，安全停止本地服务后原地完成安装，下次打开即为新版本。后台静默检查的网络错误不再频繁弹窗打扰；点击 **Settings › About** 中的 **更新日志（What's new）** 直接打开版本更新日志弹窗，不再误触发检查更新。
 - 仅涉及本地模型引擎或 Python 运行时（`localmodels`）的增量更新采用 **3+1 双轨后台静默热切换**，不会弹窗也不重启主服务；若某版引擎包切换失败，桌面端会自动写入本地 `localmodels-denylist.json` 并独立回退，不会连带回滚 Web 或后端。
 - 若主应用更新后启动异常，LingerX 桌面端具备自动回滚机制，并在 **Settings › About** 中展示回滚提示与原因。
 - 若身处代理计费或限流网络，可在 **Settings › About** 关闭 **Download updates automatically**，并按需配置 **GitHub download mirror**（如 `https://gh-proxy.org`，Ed25519 签名与 SHA-256 校验仍强制生效）。
@@ -180,13 +181,14 @@ curl --fail http://localhost:4321/readyz    # 辅助运行时服务
 - 若提示 `herdr-core is not installed`：请先在该电脑安装 `herdr-core`（`hc`），安装后点击 **Check again**，并运行 `linger-computer doctor` 核验。
 - 若提示 `herdr-core is not running`：点击面板中的 **Start herdr-core** 或复制页面给出的本地启动命令在终端中启动。
 - 若提示 Worktree 功能仅限本地终端：隔离 Git Worktree 需要本机可访问的本地仓库路径，请将启动对话框中的 **Machine** 切换为 **Local** 并填入绝对路径。
+- macOS Aqua 图形会话修复异常：重启交接失败时会同时保留 `server.restart` 与 `server start` 两阶段报错信息，便于结合日志精准定位问题。
 
 ### 7. 模型队列拥堵、并发不足或后台命令长时间无响应
 
 - 云端与外部代理模型通道现已切换为**零排队直通**；本机受保护的 Bot 模型队列默认目标并发为 3，自托管环境可在 Agent Service 启动前设置 `LINGER_AGENT_MODEL_QUEUE_CONCURRENCY=<正整数>`（例如 `4`）并重启服务。
 - 单个执行助手同时运行的并发委派任务上限默认已提升至 **30**，如需调低或进一步放宽，可在 TeamHub 环境变量中设置 `TEAMHUB_MAX_RUNNING_TASKS`（有效范围 `1..100`）。
 - 若状态仍显示等待，先查看健康摘要中的活跃租约、等待项、阻塞原因和恢复条件。主机内存压力闸门可能主动减少可接纳的工作者，调高目标值不会绕过该安全闸门。登录订阅运行时和本地模型也可能受各自的协商上限影响。
-- **`waiting_background` 后台命令空闲超时看门狗**：当运行状态处于 **等待后台命令（Waiting for background command）** 且长时间无任何新输出或活动进展时，看门狗默认在 **15 分钟**（`900000 ms`）后自动中止卡死运行并记录失败原因，避免无限挂起；自托管或特殊长任务场景可通过环境变量 `AGENT_WAITING_BACKGROUND_IDLE_TIMEOUT_MS` 在 `30000`（30 秒）至 `86400000`（24 小时）之间调整。
+- **`waiting_background` 后台命令空闲超时看门狗**：当运行状态处于 **等待后台命令（Waiting for background command）** 且长时间无任何新输出或活动进展时，看门狗默认在 **15 分钟**（`900000 ms`）后自动中止卡死运行并记录失败原因（Antigravity **`/goal` 目标模式**下自动放宽至 **30 分钟**），避免无限挂起；自托管或特殊长任务场景可通过环境变量 `AGENT_WAITING_BACKGROUND_IDLE_TIMEOUT_MS` 在 `30000`（30 秒）至 `86400000`（24 小时）之间调整。
 
 ### 8. 外部 IM 通道或移动端配对失败
 
@@ -209,16 +211,16 @@ curl --fail http://localhost:4321/readyz    # 辅助运行时服务
 
 - **统一网关无法启动（端口占用 `GATEWAY_PORT_IN_USE`）或外部客户端返回 `401` / `403`**：默认监听 `127.0.0.1:23333`，若端口冲突请在 **Settings › 统一网关 › 高级设置** 更换为 `1024–65535` 间的空闲端口；开启 **局域网共享** 后强制要求 `sk-lx-` API 密钥（`Authorization: Bearer` 或 `x-api-key`）且不可免密，重置密钥后须同步更新外部客户端配置；浏览器跨源请求、非白名单 `Host` 头与远程图片 URL（视觉输入须改传 `base64 data URI`）会被网关安全策略拒绝；开启 **Air-Gapped Mode** 时局域网监听会自动暂停，本机 `127.0.0.1` 仍可用。
 - **安装 / 升级 / 切换运行时后出现健康告警**：前往 **Settings › Computers** 点开对应电脑，核对 **Runtime health** 的 5 项探针（Model / Communication / Execution / Files / Permissions）给出的下一步指引，修复后点击 **Re-check health**（或在终端运行 `linger-computer runtime check <name> --live`）。
-- **本地磁盘空间不足或缓存膨胀**：前往 **Settings › System › 存储与文件**（`?tab=storage`）查看 6 类存储分布，勾选可安全释放的缓存分类与 **清空资料库回收站**（运行中的助手目录已自动加锁保护，绝不误删），清理后可从回执核对实际释放体积；大体积闲置本地模型可点 **前往模型管理** 卸载清理（删除默认先移入系统回收站，也可一键搬迁整个模型目录至另一块磁盘）。
+- **本地磁盘空间不足或缓存膨胀**：前往 **Settings › System › 存储与文件**（`?tab=storage`）查看 6 类存储分布，勾选 Tier 1 可安全释放的缓存分类与 **清空资料库回收站**，或使用 **历史任务安全整理（Tier 2）** 按 `7 / 14 / 30 天` 闲置阈值先预演再整理历史临时缓存、归档任务（默认移入废纸篓或 7 天安全回收区）与旧工作区可重建缓存（运行中、10 分钟内活跃及含未保存/未推送 Git 改动的任务均自动受保护跳过；若扫描受限会诚实隐藏局部可回收估算并记录跳过项）；大体积闲置本地模型可点 **前往模型管理** 卸载清理（删除默认先移入系统回收站，也可一键搬迁整个模型目录至另一块磁盘）。
 
 ### 11. 冷启动异常、PostgreSQL 磁盘耗尽与浏览器网站数据受限
 
-- **桌面端冷启动超时或启动中断**：不再停留白屏，会自动呈现独立恢复页（**Local Service Recovery**），完整保留所有对话、设置与本地文件。发生可恢复的启动故障（如超时）时，系统默认最多自动重试两次，第一次等待 2 秒，第二次等待 5 秒。磁盘写满、需要手动恢复或重新规划安装时不会自动重试。要手动重试，请按 `Enter` 或点击 **Restart Local Service**。展开 **View diagnostic details** 可查看脱敏阶段和错误码，并可点击 **Open Logs** / **Save Diagnostics**。仅在反复重启仍无法启动时再使用 **Set Up Again** 复查配置（绝不删除数据）。
-- **本机 PostgreSQL 磁盘写满（`SQLSTATE 53100`）**：当系统盘或工作区磁盘剩余空间耗尽导致本地数据库暂停时，启动恢复页会明确显示 **Your disk is full（磁盘空间已满）** 并阻止误触发重置向导。**请保持 LingerX 数据目录原位不动**，将其他大文件移至外部磁盘或清理出足够可用空间后，点击 **Restart Local Service** 即可安全恢复。
+- **桌面端冷启动超时或启动中断**：不再停留白屏，会自动呈现独立恢复页（**Local Service Recovery / 本地服务恢复**），完整保留所有对话、设置与本地文件。发生可恢复的启动故障（如超时）时，系统默认最多自动重试两次，第一次等待 2 秒，第二次等待 5 秒。磁盘写满、需要手动恢复或重新规划安装时不会自动重试。要手动重试，请按 `Enter` 或点击 **Restart Local Service（重新启动本地服务）**。展开 **View diagnostic details（查看诊断详情）** 可查看脱敏阶段和错误码，并可使用 **Copy redacted diagnostics（复制脱敏诊断信息）**、**Open Logs（打开日志目录）** 与 **Save Diagnostics（保存诊断包）**（可用时亦提供 **Send Diagnostics（发送诊断信息）**）。仅在反复重启仍无法启动时再使用 **Set Up Again（重新设置）** 复查配置（绝不删除数据）。
+- **本机 PostgreSQL 磁盘写满（`SQLSTATE 53100`）**：当系统盘或工作区磁盘剩余空间耗尽导致本地数据库暂停时，启动恢复页会明确显示 **Your disk is full（磁盘空间不足）** 并阻止误触发重置向导。**请保持 LingerX 数据目录原位不动**，将其他大文件移至外部磁盘或清理出足够可用空间后，点击 **Restart Local Service（重新启动本地服务）** 即可安全恢复。
 - **浏览器提示“网站数据已被阻止”**：独立浏览器访问 Web 端若禁用了站点 Cookie 或本地存储，登录与文档会话将无法持久化。请在浏览器地址栏/隐私设置中允许该站点使用 Cookie 和网站数据后刷新重试（文档本地存储异常时也会自动尝试安全恢复会话）。
 
 ### 12. VPN TUN Fake-IP 联网搜索、弱网停止与模型故障原地恢复
 
-- **代理软件 TUN Fake-IP 模式下内置搜索异常**：内置 RustXNG 联网搜索已通过加固本机回环代理原生兼容 TUN Fake-IP 虚拟网段，无需手动退出代理；若仍无法搜索，请先确认未开启 **Air-Gapped Mode**，并前往 **Settings › System › Network activity** 查看拦截记录。
+- **代理软件 TUN Fake-IP 模式下内置搜索或 WSS 中继异常**：内置 RustXNG 联网搜索与公共 `wss://` 移动端/Companion 中继连接均已通过加固本机回环代理原生兼容 TUN Fake-IP 虚拟网段（优先遵循 `HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY` 及 macOS/Windows 系统代理设置，且系统代理例外规则严格按 `host:port` 精确匹配，例如针对 `8443` 端口的例外不会误绕过 `443` 端口），无需手动退出代理；若仍无法连接，请先确认未开启 **Air-Gapped Mode**，并前往 **Settings › System › Network activity** 查看拦截记录。
 - **弱网下点击停止无响应或上下文压缩期间想中断**：点击停止后若 **8 秒**内未收到服务端确认，按钮会给出超时反馈并切换为 **Retry stop（重试停止）** 供安全重发；上下文压缩期间会继续保留停止按钮，不会消失（Web / Android / iOS 一致）。
 - **本地模型崩溃或云端限流/凭证失效**：托管本地模型配备有界崩溃自动重启与熔断器防止无限重启；对话中遇到云端限流、服务繁忙、凭证无效、离线或飞行模式阻断时，可直接通过聊天区原地浮现的**备选模型恢复条**切换可用模型并决定是否重发，排队消息也会安全暂停防连环报错。

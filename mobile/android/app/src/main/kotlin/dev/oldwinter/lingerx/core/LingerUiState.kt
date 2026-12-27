@@ -96,6 +96,7 @@ data class LingerUiState(
     val discovered: List<DiscoveredHostDto> = emptyList(),
     val roomsScope: RoomsScopeDto = RoomsScopeDto(),
     val activeRoomDetail: RoomDetailScopeDto? = null,
+    internal val hydratedRoomIds: Set<String> = emptySet(),
     internal val roomAccess: RoomAccess? = null,
     val liveScope: LiveScopeDto = LiveScopeDto(),
     val libraryScope: LibraryScopeDto = LibraryScopeDto(),
@@ -121,6 +122,10 @@ data class LingerUiState(
         "dark" -> true
         else -> osIsDark
     }
+
+    /** True once a live `room:<id>` detail payload (or offline/demo detail) has hydrated for [roomId]. */
+    internal fun isRoomDetailHydrated(roomId: String): Boolean =
+        !nativeCoreActive || (activeRoomDetail?.roomId == roomId && roomId in hydratedRoomIds)
 }
 
 internal fun AppRoute.chatSourceTab() = when (this) {

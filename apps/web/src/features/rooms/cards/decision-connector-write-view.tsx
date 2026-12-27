@@ -16,6 +16,7 @@ import { cn } from "@/lib/cn";
 import { MessageMarkdown } from "../chat/message-markdown";
 import { ConnectedAppIcon } from "./connected-app-identity";
 import { connectedAppDisplayName } from "./connected-app-names";
+import { useOptionalApprovalUxCard } from "./approval-ux-lingerx/approval-ux-card-context";
 import {
   CardRowDetails,
   FullCallBlock,
@@ -184,6 +185,14 @@ export function EmailDecisionView({
   message: ConnectorWriteMessage;
 }) {
   const t = useT();
+  const approvalUx = useOptionalApprovalUxCard();
+  useEffect(() => {
+    if (!approvalUx) return;
+    approvalUx.reportExpanded({
+      open,
+      triggerExpand: () => onOpenChange(true),
+    });
+  }, [approvalUx, onOpenChange, open]);
   const previewId = useId();
   const subjectText = message.subject?.trim() || t(cardsMessages.noSubject);
   const recipientLine = message.to?.length

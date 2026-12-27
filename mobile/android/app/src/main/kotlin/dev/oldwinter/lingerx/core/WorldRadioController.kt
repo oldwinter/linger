@@ -94,6 +94,7 @@ class WorldRadioController(
                     networkMode = WorldRadioNetworkMode.IDLE,
                 )
             }
+            syncTimersLoop()
         }
     }
 
@@ -112,7 +113,6 @@ class WorldRadioController(
         }
         registerNetworkMonitor()
         refreshNetworkStatus()
-        startTimersLoop()
 
         scope.launch(Dispatchers.IO) {
             val loadedPrefs = loadPreferencesFromCore(isSystemDark)
@@ -172,6 +172,7 @@ class WorldRadioController(
                 if (decision.reason == WorldRadioPlaybackReason.NON_HTTPS_BLOCKED) {
                     showToast(strings(R.string.world_radio_err_non_https), true)
                 }
+                syncTimersLoop()
             }
 
             is WorldRadioPlaybackMachine.PlaybackGateDecision.AllowHttps -> {
@@ -203,6 +204,7 @@ class WorldRadioController(
                 )
                 startBufferingWatchdog(station)
                 dispatchToMediaController(station)
+                syncTimersLoop()
             }
         }
     }
@@ -224,6 +226,7 @@ class WorldRadioController(
                     networkMode = WorldRadioNetworkMode.IDLE,
                 )
             }
+            syncTimersLoop()
             return
         }
         val target = st.currentStation ?: st.filteredStations.firstOrNull() ?: st.allStations.firstOrNull()
@@ -301,6 +304,7 @@ class WorldRadioController(
                     networkMode = WorldRadioNetworkMode.LOCAL_AMBIENT,
                 )
             }
+            syncTimersLoop()
         }
     }
 
@@ -313,6 +317,7 @@ class WorldRadioController(
                 networkMode = WorldRadioNetworkMode.IDLE,
             )
         }
+        syncTimersLoop()
     }
 
     fun setAirGappedMode(enabled: Boolean) {
@@ -332,6 +337,7 @@ class WorldRadioController(
                     networkMode = WorldRadioNetworkMode.OFFLINE_BLOCKED,
                 )
             }
+            syncTimersLoop()
         }
     }
 
@@ -637,6 +643,7 @@ class WorldRadioController(
                         networkMode = netMode,
                     )
                 }
+                syncTimersLoop()
             }
         }
 
@@ -706,6 +713,7 @@ class WorldRadioController(
                         networkMode = WorldRadioNetworkMode.IDLE,
                     )
                 }
+                syncTimersLoop()
             }
         }
     }
@@ -772,30 +780,44 @@ class WorldRadioController(
         }
     }
 
+    private fun isPlayingAny(status: WorldRadioPlaybackStatus): Boolean =
+        status == WorldRadioPlaybackStatus.PLAYING ||
+            status == WorldRadioPlaybackStatus.AMBIENT_LOCAL
+
+    private fun syncTimersLoop() {
+        if (isPlayingAny(_state.value.playbackStatus)) {
+            if (tickerJob?.isActive != true) {
+                startTimersLoop()
+            }
+        } else {
+            tickerJob?.cancel()
+            tickerJob = null
+        }
+    }
+
     private fun startTimersLoop() {
         tickerJob?.cancel()
         tickerJob = scope.launch(Dispatchers.Main) {
-            while (true) {
+            while (isPlayingAny(_state.value.playbackStatus)) {
                 delay(1_000L)
                 val st = _state.value
-                val playingAny = st.playbackStatus == WorldRadioPlaybackStatus.PLAYING ||
-                    st.playbackStatus == WorldRadioPlaybackStatus.AMBIENT_LOCAL
+                val playingAny = isPlayingAny(st.playbackStatus)
+                if (!playingAny) break
 
-                if (playingAny) {
-                    activeListenSeconds += 1
-                    if (activeListenSeconds >= 60) {
-                        activeListenSeconds = 0
-                        recordListenMinute(st.currentStation?.countryCode.orEmpty())
-                    }
+                activeListenSeconds += 1
+                if (activeListenSeconds >= 60) {
+                    activeListenSeconds = 0
+                    recordListenMinute(st.currentStation?.countryCode.orEmpty())
                 }
 
                 // Break timer countdown
-                if (st.breakTimerRemainingSec > 0 && playingAny) {
+                if (st.breakTimerRemainingSec > 0) {
                     val nextBreak = st.breakTimerRemainingSec - 1
                     if (nextBreak <= 0) {
                         _state.update { it.copy(breakTimerRemainingSec = 0, breakTimerTotalMinutes = 0) }
                         if (st.ambientPlaying) stopAmbient() else togglePlayPause()
                         showToast(strings(R.string.world_radio_break_done_toast), false)
+                        break
                     } else {
                         _state.update { it.copy(breakTimerRemainingSec = nextBreak) }
                     }
@@ -812,6 +834,7 @@ class WorldRadioController(
                     }
                 }
             }
+            tickerJob = null
         }
     }
 

@@ -44,7 +44,8 @@ export function assignableLocalModelAgents(
 ): AssignableLocalModelAgent[] {
   if (
     !input.currentActorId ||
-    !input.agents?.length ||
+    !Array.isArray(input.agents) ||
+    !input.agents.length ||
     input.computer?.upgrade_required
   ) {
     return [];
@@ -67,9 +68,10 @@ export function assignableLocalModelAgents(
   );
   const result: AssignableLocalModelAgent[] = [];
   for (const agent of input.agents) {
-    if (agent.created_by.id !== input.currentActorId) continue;
+    if (!agent || agent.created_by?.id !== input.currentActorId) continue;
+    if (!agent.actor?.id) continue;
     const placement =
-      agent.runtime.placement?.type === "local"
+      agent.runtime?.placement?.type === "local"
         ? agent.runtime.placement
         : undefined;
     let grantId: string | undefined;
@@ -89,14 +91,14 @@ export function assignableLocalModelAgents(
       busy: busyByActorId.get(agent.actor.id) ?? false,
       configurationRevision: agent.configuration_revision,
       currentComputerId: placement?.computer_id,
-      currentModel: agent.runtime.model,
-      currentReasoningEffort: agent.runtime.reasoning_effort,
+      currentModel: agent.runtime?.model ?? "",
+      currentReasoningEffort: agent.runtime?.reasoning_effort,
       currentRuntimeType: placement?.runtime_type,
       grantId,
       isAnotherMe:
         agent.actor.id === input.anotherMeActorId ||
         agent.agent_type === "anotherme",
-      name: agent.actor.display_name,
+      name: agent.actor.display_name ?? "",
     });
   }
   result.sort((a, b) => {
@@ -172,7 +174,9 @@ export function buildLocalModelRuntimeUpdate(
     : undefined;
   let reasoningEffort: TeamHubAgentReasoningEffort | undefined;
   if (catalogModel) {
-    const allowed = catalogModel.allowed_reasoning_effort ?? [];
+    const allowed = Array.isArray(catalogModel.allowed_reasoning_effort)
+      ? catalogModel.allowed_reasoning_effort
+      : [];
     if (
       agent.currentRuntimeType === "pi" &&
       agent.currentReasoningEffort &&

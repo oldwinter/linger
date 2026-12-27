@@ -358,4 +358,162 @@ describe("LocalModelCheckupStrip", () => {
     const dangerPills = strip.querySelectorAll(".town-badge.town-badge-danger");
     expect(dangerPills).toHaveLength(1);
   });
+
+  it("renders gracefully when collecting/healthy/advisory overviews carry null nested objects or Go nil-slices", async () => {
+    const collectingClient = createMockCheckupClient({
+      onGetOverview: () =>
+        ({
+          ...makeOverview({ latest_report: null, status: "collecting" }),
+          sampling_progress: null,
+          snapshots: null,
+        }) as unknown as ReturnType<typeof makeOverview>,
+    });
+    const first = renderWithQuery(
+      <LocalModelCheckupStrip
+        client={collectingClient}
+        computerId="cmp-1"
+        tenantId="tenant-1"
+      />,
+    );
+    const collectingStrip = await first.findByTestId(
+      "local-model-checkup-strip",
+    );
+    expect(
+      collectingStrip.querySelector('[data-checkup-state="collecting"]'),
+    ).not.toBeNull();
+    expect(first.getByText(/0\/1 turns/)).toBeInTheDocument();
+    first.unmount();
+
+    const healthyClient = createMockCheckupClient({
+      onGetOverview: () =>
+        ({
+          ...makeOverview({ latest_report: null, status: "healthy" }),
+          current_metrics: null,
+          sampling_progress: null,
+          snapshots: null,
+        }) as unknown as ReturnType<typeof makeOverview>,
+    });
+    const second = renderWithQuery(
+      <LocalModelCheckupStrip
+        client={healthyClient}
+        computerId="cmp-1"
+        tenantId="tenant-1"
+      />,
+    );
+    const healthyStrip = await second.findByTestId("local-model-checkup-strip");
+    expect(
+      healthyStrip.querySelector('[data-checkup-state="healthy"]'),
+    ).not.toBeNull();
+    second.unmount();
+  });
+
+  it("prevents duplicate POSTs on rapid double-click for Try checkup and Remind in 7 days and releases lock after settlement", async () => {
+    let resolveRun: (() => void) | null = null;
+    const onRun = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          resolveRun = () =>
+            resolve({
+              overview: makeOverview({
+                latest_report: null,
+                status: "collecting",
+              }),
+              report: makeReport({ low_sample_warning: true }),
+            });
+        }),
+    );
+    const collectingClient = createMockCheckupClient({
+      onGetOverview: () =>
+        makeOverview({
+          latest_report: null,
+          status: "collecting",
+        }),
+      onRun,
+    });
+
+    const first = renderWithQuery(
+      <LocalModelCheckupStrip
+        client={collectingClient}
+        computerId="cmp-1"
+        tenantId="tenant-1"
+      />,
+    );
+    const tryBtn = await first.findByTestId("strip-try-checkup-button");
+    // Fire two synchronous clicks in the same tick before React disables the button.
+    fireEvent.click(tryBtn);
+    fireEvent.click(tryBtn);
+    await waitFor(() => {
+      expect(onRun).toHaveBeenCalledTimes(1);
+      expect(resolveRun).not.toBeNull();
+    });
+
+    resolveRun!();
+    await waitFor(() => {
+      expect(first.getByTestId("strip-try-checkup-button")).not.toBeDisabled();
+    });
+
+    // Lock released after settlement: a subsequent click fires a second POST (and releases on rejection too).
+    let rejectRun: ((reason: Error) => void) | null = null;
+    onRun.mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectRun = reject;
+        }),
+    );
+    fireEvent.click(first.getByTestId("strip-try-checkup-button"));
+    fireEvent.click(first.getByTestId("strip-try-checkup-button"));
+    await waitFor(() => {
+      expect(onRun).toHaveBeenCalledTimes(2);
+      expect(rejectRun).not.toBeNull();
+    });
+    rejectRun!(new Error("network timeout"));
+    await waitFor(() => {
+      expect(first.getByTestId("strip-try-checkup-button")).not.toBeDisabled();
+    });
+    fireEvent.click(first.getByTestId("strip-try-checkup-button"));
+    await waitFor(() => {
+      expect(onRun).toHaveBeenCalledTimes(3);
+    });
+    resolveRun!();
+    first.unmount();
+
+    let resolveDismiss: (() => void) | null = null;
+    const onDismiss = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          resolveDismiss = () =>
+            resolve({ ok: true, report_status: "snoozed" });
+        }),
+    );
+    const advisoryClient = createMockCheckupClient({
+      onDismiss,
+      onGetOverview: () => makeOverview({ status: "advisory" }),
+    });
+
+    const second = renderWithQuery(
+      <LocalModelCheckupStrip
+        client={advisoryClient}
+        computerId="cmp-1"
+        tenantId="tenant-1"
+      />,
+    );
+    const snoozeBtn = await second.findByTestId("strip-snooze-button");
+    fireEvent.click(snoozeBtn);
+    fireEvent.click(snoozeBtn);
+    await waitFor(() => {
+      expect(onDismiss).toHaveBeenCalledTimes(1);
+      expect(resolveDismiss).not.toBeNull();
+    });
+
+    resolveDismiss!();
+    await waitFor(() => {
+      expect(second.getByTestId("strip-snooze-button")).not.toBeDisabled();
+    });
+
+    fireEvent.click(second.getByTestId("strip-snooze-button"));
+    await waitFor(() => {
+      expect(onDismiss).toHaveBeenCalledTimes(2);
+    });
+    resolveDismiss!();
+  });
 });

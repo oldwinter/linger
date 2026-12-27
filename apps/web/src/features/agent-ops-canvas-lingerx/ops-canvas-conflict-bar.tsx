@@ -9,94 +9,18 @@ import { Icon } from "@/components/ui/icon";
 import { CalmStatusDot } from "@/features/rooms/calm-status-lingerx/calm-status-dot";
 import { useT } from "@/i18n/use-translation";
 
-type Translator = ReturnType<typeof useT>;
-
+import {
+  formatConflictReason,
+  formatOpsCanvasError,
+} from "./ops-canvas-handoff-model";
 import { isCompletableNodeKind, truncateCodePoints } from "./ops-canvas-model";
 import { opsCanvasMessages as m } from "./ops-canvas.messages";
 import type {
   OpsCanvasActionError,
   OpsCanvasConflict,
-  OpsCanvasConflictReasonKind,
   OpsCanvasPendingWire,
   OpsCanvasProjectedNode,
 } from "./ops-canvas-types";
-
-/** Maps all 14 Track B1 error codes strictly by `error.code`. */
-export function formatOpsCanvasError(
-  error: OpsCanvasActionError,
-  t: Translator,
-  simple = true,
-): string {
-  switch (error.code) {
-    case "OPS_CANVAS_NON_COMPLETABLE_SOURCE":
-      return t(
-        simple
-          ? m.noticeNonCompletableSourceEveryday
-          : m.noticeNonCompletableSourceEngineering,
-      );
-    case "OPS_CANVAS_SELF_DEPENDENCY":
-      return t(m.errSelfDependency);
-    case "OPS_CANVAS_DEPENDENCY_CYCLE":
-      return error.detailReason
-        ? t(m.errDependencyCycleWithDetail, { detail: error.detailReason })
-        : t(m.errDependencyCycle);
-    case "IDEMPOTENCY_KEY_REUSED":
-      return t(m.errIdempotencyKeyReused);
-    case "OPS_CANVAS_DUPLICATE_QUEUE_RULE":
-      return t(m.errDuplicateQueueRule);
-    case "OPS_CANVAS_RULE_ALREADY_DISPATCHED":
-      return t(m.errRuleAlreadyDispatched);
-    case "OPS_CANVAS_QUEUE_LIMIT_EXCEEDED":
-      return t(m.errQueueLimitExceeded);
-    case "OPS_CANVAS_NODE_NOT_FOUND":
-      return t(m.errNodeNotFound);
-    case "OPS_CANVAS_RULE_NOT_FOUND":
-      return t(m.errRuleNotFound);
-    case "OPS_CANVAS_PAYLOAD_TOO_LARGE":
-      return t(m.errPayloadTooLarge);
-    case "OPS_CANVAS_LAYOUT_LIMIT_EXCEEDED":
-      return t(m.errLayoutLimitExceeded);
-    case "INVALID_REQUEST":
-      return t(m.errInvalidRequest);
-    case "UNAUTHENTICATED":
-      return t(m.errUnauthenticated);
-    case "NOT_FOUND":
-      return t(m.errNotFound);
-    case "OPS_CANVAS_UNAVAILABLE":
-      return t(m.errUnavailable);
-    default:
-      return t(m.errGeneric);
-  }
-}
-
-export function formatConflictReason(
-  reasonKind: OpsCanvasConflictReasonKind,
-  simple: boolean,
-  t: Translator,
-): string {
-  if (simple) {
-    switch (reasonKind) {
-      case "workspace_overlap":
-        return t(m.conflictReasonWorkspaceEveryday);
-      case "worktree_overlap":
-        return t(m.conflictReasonWorktreeEveryday);
-      case "branch_overlap":
-        return t(m.conflictReasonBranchEveryday);
-      case "resource_lock":
-        return t(m.conflictReasonResourceEveryday);
-    }
-  }
-  switch (reasonKind) {
-    case "workspace_overlap":
-      return t(m.conflictReasonWorkspaceEngineering);
-    case "worktree_overlap":
-      return t(m.conflictReasonWorktreeEngineering);
-    case "branch_overlap":
-      return t(m.conflictReasonBranchEngineering);
-    case "resource_lock":
-      return t(m.conflictReasonResourceEngineering);
-  }
-}
 
 export interface OpsCanvasConflictBarProps {
   readonly conflicts: readonly OpsCanvasConflict[];

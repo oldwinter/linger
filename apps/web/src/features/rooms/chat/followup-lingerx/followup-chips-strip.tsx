@@ -1,5 +1,5 @@
 import { ArrowRight01Icon, Tick02Icon } from "@hugeicons/core-free-icons";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import { Icon } from "@/components/ui/icon";
 import { useT } from "@/i18n/use-translation";
@@ -16,9 +16,9 @@ export interface FollowupChipsStripProps {
 }
 
 /**
- * Restrained post-run follow-up chip strip mounted inside completed Agent
- * reply bubbles in Expert and Detailed modes. Clicking a chip only fills and
- * focuses the composer draft — it never sends a message automatically.
+ * Restrained post-run follow-up chip strip mounted on the latest completed
+ * Agent reply bubble in Expert and Detailed modes. Clicking a chip only fills
+ * and focuses the composer draft — it never sends a message automatically.
  */
 export function FollowupChipsStrip({
   body,
@@ -26,11 +26,40 @@ export function FollowupChipsStrip({
 }: FollowupChipsStripProps) {
   const t = useT();
   const chips = useMemo(() => extractFollowupChips(body), [body]);
+  const anchorRef = useRef<HTMLDivElement | null>(null);
+  const [isLatestInTimeline, setIsLatestInTimeline] = useState(true);
   const [staged, setStaged] = useState<{
     readonly chipId: string;
     readonly bodyKey: string;
   } | null>(null);
   const timerRef = useRef<number | null>(null);
+
+  useLayoutEffect(() => {
+    const anchor = anchorRef.current;
+    if (!anchor) return;
+    const timeline = anchor.closest<HTMLElement>(
+      "[data-latest-agent-message-id]",
+    );
+    if (!timeline) {
+      setIsLatestInTimeline(true);
+      return;
+    }
+    const rowId =
+      anchor.closest("[data-message-id]")?.getAttribute("data-message-id") ??
+      null;
+    const sync = () => {
+      const latestId = timeline.getAttribute("data-latest-agent-message-id");
+      setIsLatestInTimeline(Boolean(rowId && latestId && rowId === latestId));
+    };
+    sync();
+    if (typeof MutationObserver === "undefined") return;
+    const observer = new MutationObserver(sync);
+    observer.observe(timeline, {
+      attributeFilter: ["data-latest-agent-message-id"],
+      attributes: true,
+    });
+    return () => observer.disconnect();
+  }, [body, chips.length]);
 
   useEffect(() => {
     if (timerRef.current !== null) {
@@ -46,6 +75,10 @@ export function FollowupChipsStrip({
   }, [body]);
 
   if (chips.length === 0) return null;
+
+  if (!isLatestInTimeline) {
+    return <div aria-hidden="true" className="hidden" ref={anchorRef} />;
+  }
 
   const activeStagedId = staged?.bodyKey === body ? staged.chipId : null;
 
@@ -69,6 +102,7 @@ export function FollowupChipsStrip({
     <div
       className="mt-2.5 min-w-0 max-w-full border-t border-app-border/60 pt-2"
       data-testid="followup-chips-strip"
+      ref={anchorRef}
     >
       <div className="mb-1.5 flex items-center justify-between gap-2">
         <span className="text-[11px] font-medium leading-4 text-app-muted">

@@ -314,6 +314,41 @@ function desktopBadge(): DesktopBadge | undefined {
  * a notification raises and focuses the Desktop window (even when hidden to
  * the tray) before opening its Room or Action Center.
  */
+export interface MentionNotificationObservedProps {
+  readonly failedRoomIds?: readonly string[];
+  readonly needsYouInbox?: TeamHubNeedsYouInbox;
+  readonly open: (roomId: string, messageId?: string) => void;
+  readonly runningTasks?: readonly TenantRunningTask[];
+  readonly subsessionCompletionNotifications?: boolean;
+  readonly subsessionOriginsByRoomId?: ReadonlyMap<string, SubsessionOrigin>;
+}
+
+let mentionNotificationOpenObserverForTest:
+  | ((
+      open: (roomId: string, messageId?: string) => void,
+      props: MentionNotificationObservedProps,
+    ) => void)
+  | null = null;
+
+export function setMentionNotificationOpenObserverForTest(
+  observer:
+    | ((
+        open: (roomId: string, messageId?: string) => void,
+        props: MentionNotificationObservedProps,
+      ) => void)
+    | null,
+): void {
+  mentionNotificationOpenObserverForTest = observer;
+}
+
+if (import.meta.env.MODE === "test") {
+  (globalThis as { [key: symbol]: Set<() => void> | undefined })[
+    Symbol.for("linger.test.resetRegistry")
+  ]?.add(() => {
+    mentionNotificationOpenObserverForTest = null;
+  });
+}
+
 export function useRoomMentionNotifications({
   accountId,
   failedRoomIds,
@@ -337,6 +372,16 @@ export function useRoomMentionNotifications({
   subsessionCompletionNotifications?: boolean;
   subsessionOriginsByRoomId?: ReadonlyMap<string, SubsessionOrigin>;
 }) {
+  if (import.meta.env.MODE === "test") {
+    mentionNotificationOpenObserverForTest?.(open, {
+      failedRoomIds,
+      needsYouInbox,
+      open,
+      runningTasks,
+      subsessionCompletionNotifications,
+      subsessionOriginsByRoomId,
+    });
+  }
   // undefined until the first reading, which is the baseline.
   const seen = useRef<RoomMentionMessages | undefined>(undefined);
   const seenNeedsYou = useRef<Set<string> | undefined>(undefined);

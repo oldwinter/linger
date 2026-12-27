@@ -48,53 +48,11 @@ func propAssertAgentAPIError(t *rapid.T, rec *httptest.ResponseRecorder, wantCod
 }
 
 func propReadOnlyAllowlistSet() map[string]struct{} {
-	routes := []string{
-		http.MethodGet + " /api/agent/v1/files",
-		http.MethodGet + " /api/agent/v1/files/:documentId/content",
-		http.MethodGet + " /api/agent/v1/files/:documentId/assets/:assetId/content",
-		http.MethodGet + " /api/agent/v1/skills/packages/:manifestId",
-		http.MethodGet + " /api/agent/v1/mcp-servers",
-		http.MethodGet + " /api/agent/v1/look-around/config",
-		http.MethodGet + " /api/agent/v1/look-around/suggestions",
-		http.MethodPost + " /api/agent/v1/look-around/suggestions",
-		http.MethodGet + " /api/agent/v1/computer/local-media/artifacts/:artifactId",
-		http.MethodPost + " /api/agent/v1/messages/read",
-		http.MethodPost + " /api/agent/v1/messages/search",
-		http.MethodPost + " /api/agent/v1/knowledge/read",
-		http.MethodPost + " /api/agent/v1/knowledge/search",
-		http.MethodPost + " /api/agent/v1/tracking-items/list",
-		http.MethodPost + " /api/agent/v1/room-members/query",
-		http.MethodPost + " /api/agent/v1/team-md/query",
-		http.MethodPost + " /api/agent/v1/routines/query",
-		http.MethodPost + " /api/agent/v1/agents/get",
-		http.MethodPost + " /api/agent/v1/agents/templates",
-		http.MethodPost + " /api/agent/v1/available-agents",
-		http.MethodPost + " /api/agent/v1/apps/connections",
-		http.MethodPost + " /api/agent/v1/apps/tools/search",
-		http.MethodPost + " /api/agent/v1/apps/auto-reminders/list",
-		http.MethodPost + " /api/agent/v1/personal-profile/query",
-		http.MethodPost + " /api/agent/v1/account-profile/query",
-		http.MethodPost + " /api/agent/v1/computer/permissions/status",
-		http.MethodPost + " /api/agent/v1/computer/herdr-core/call",
-		http.MethodPost + " /api/agent/v1/computer/local-media/models",
-		http.MethodPost + " /api/agent/v1/computer/local-media/jobs/:jobId",
-		http.MethodPost + " /api/agent/v1/computer/local-ocr",
-		http.MethodPost + " /api/agent/v1/proactive/subscriptions/list",
-		http.MethodPost + " /api/agent/v1/webhooks/query",
-		http.MethodPost + " /api/agent/v1/webhooks/get",
-		http.MethodPost + " /api/agent/v1/webhooks/deliveries",
-		http.MethodPost + " /api/agent/v1/external-channels/askers/query",
-		http.MethodPost + " /api/agent/v1/external-channels/bindings/query",
-		http.MethodPost + " /api/agent/v1/external-channels/threads/query",
-		http.MethodPost + " /api/agent/v1/document-comments/thread",
-		http.MethodPost + " /api/agent/v1/web/backends/query",
-		http.MethodPost + " /api/agent/v1/web/search",
-		http.MethodPost + " /api/agent/v1/web/open",
-	}
-	routes = append(append(append(append(append(append(routes, crewReadOnlyAllowlistRoutes...), sidebarReadOnlyAllowlistRoutes...), roomInboxPinsReadOnlyAllowlistRoutes...), wikiPersonalReadOnlyAllowlistRoutes...), append(studioAlchemyWidgetsReadOnlyAllowlistRoutes, http.MethodPost+" /api/agent/v1/routines/runs/query")...), briefingReadOnlyAllowlistRoutes...)
-	set := make(map[string]struct{}, len(routes))
-	for _, r := range routes {
-		set[r] = struct{}{}
+	set := make(map[string]struct{}, len(agentAPIRoutePolicyTable))
+	for routeKey, entry := range agentAPIRoutePolicyTable {
+		if entry.allowsReadOnlySweep() {
+			set[routeKey] = struct{}{}
+		}
 	}
 	return set
 }
@@ -402,6 +360,9 @@ func TestPropertyAgentAPIRunTokenBindingAndReadOnlySweepRoutes(t *testing.T) {
 
 			runID := "run_" + rapid.StringMatching(`[a-z0-9]{4,12}`).Draw(t, "runID")
 			ctxID := "ctx_" + rapid.StringMatching(`[a-z0-9]{4,12}`).Draw(t, "ctxID")
+			if contextKind == agentcredential.ContextKindDocument && rapid.Bool().Draw(t, "matchDoc1") {
+				ctxID = "doc_1"
+			}
 			participantTaskID := ""
 			if contextKind == agentcredential.ContextKindTask {
 				participantTaskID = ctxID
@@ -504,6 +465,13 @@ func TestPropertyAgentAPIRunTokenBindingAndReadOnlySweepRoutes(t *testing.T) {
 			if policyMode == agentcredential.PolicyModeReadOnlySweep && !isAllowedRoute {
 				if rec.Code != http.StatusForbidden || handlerReached {
 					t.Fatalf("disallowed read_only_sweep route %s %s: status=%d reached=%v, want 403 & false", method, pattern, rec.Code, handlerReached)
+				}
+				return
+			}
+
+			if strings.Contains(pattern, ":documentId") && !claims.AllowsDocumentTarget("doc_1") {
+				if rec.Code != http.StatusForbidden || handlerReached {
+					t.Fatalf("cross-document run token (%s/%s) on %s %s: status=%d reached=%v, want 403 & false", contextKind, ctxID, method, pattern, rec.Code, handlerReached)
 				}
 				return
 			}

@@ -5,6 +5,8 @@ import { fileURLToPath } from "node:url";
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { createMediaQueryList } from "@/test/global-properties";
+
 import { resampleMonoTo16k } from "./sunday-zine-audio";
 import { SundayZineSection } from "./sunday-zine-section";
 import {
@@ -22,12 +24,12 @@ const TENANT_ID = "ten_zine";
 const FEATURE_DIR = path.dirname(fileURLToPath(import.meta.url));
 
 function mockMatchMedia(reducedMotion: boolean) {
-  const baseMatchMedia = window.matchMedia.bind(window);
-  vi.spyOn(window, "matchMedia").mockImplementation((query: string) => ({
-    ...baseMatchMedia(query),
-    matches: reducedMotion && query.includes("prefers-reduced-motion: reduce"),
-    media: query,
-  }));
+  vi.spyOn(window, "matchMedia").mockImplementation((query: string) =>
+    createMediaQueryList(
+      query,
+      reducedMotion && query.includes("prefers-reduced-motion: reduce"),
+    ),
+  );
 }
 
 function restoreOwnProperty(

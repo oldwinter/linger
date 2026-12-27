@@ -97,6 +97,7 @@ import {
   showScopedRoutineProvisioningToast,
 } from "./routine-provisioning-store";
 import { RoutineQuietAndUpgradeSection } from "./routine-quiet-contract-fields";
+import { routinesGuardrailsMessages as gm } from "../../routines/routines-guardrails.messages";
 import { RRULE_PRESET_EXPRESSIONS, stripRRulePrefix } from "./routine-rrule";
 import { RoutineRRuleEditor } from "./routine-rrule-editor";
 import { routinesMessages as m } from "./routines.messages";
@@ -1238,6 +1239,15 @@ function RoutineDialogForm({
             routine={baselineRoutine}
             tenantId={tenantId}
           />
+
+          {!isEventListenerMode ? (
+            <p
+              className="rounded-lg border border-border/70 bg-app-surface-soft/60 px-3 py-2 text-[11px] leading-4 text-muted-foreground"
+              data-testid="routine-quota-guard-note"
+            >
+              {t(gm.quotaGuardDialogNote)}
+            </p>
+          ) : null}
 
           {/* Collapsible Advanced options disclosure */}
           <div className="rounded-lg border border-border/80 bg-app-surface-soft/50">

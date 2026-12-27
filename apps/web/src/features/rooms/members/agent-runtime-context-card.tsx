@@ -31,6 +31,7 @@ import type {
   TeamHubTenantAgent,
   TeamHubTenantUsageRecentRun,
 } from "@/features/teamhub/teamhub-types";
+import { normalizeRecentRuns } from "@/features/usage-telemetry/usage-telemetry-normalize";
 import { tenantUsageSummaryQueryOptions as agentUsageSummaryQuery } from "@/features/usage-telemetry/usage-telemetry-queries";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
@@ -141,9 +142,7 @@ export function AgentRuntimeContextCard({
   );
 
   const recentRuns = useMemo(() => {
-    const runs = Array.isArray(usageSummaryQuery.data?.recent_runs)
-      ? usageSummaryQuery.data.recent_runs
-      : [];
+    const runs = normalizeRecentRuns(usageSummaryQuery.data?.recent_runs);
     // Backend returns newest first; render chronologically left → right.
     return [...runs].slice(0, 10).reverse();
   }, [usageSummaryQuery.data?.recent_runs]);
@@ -518,7 +517,7 @@ function AgentRecentRunsSparkline({
             <g
               data-run-status={run.status}
               data-testid="agent-recent-run-bar"
-              key={run.run_id}
+              key={`${run.run_id}-${index}`}
             >
               <title>{titleText}</title>
               {prompt > 0 && promptHeight > 0 ? (

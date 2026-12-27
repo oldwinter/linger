@@ -7,6 +7,7 @@ import (
 )
 
 func TestMatchSuggestedAndFallbackRuntimePrefersInheritedOverGenericPriority(t *testing.T) {
+	t.Parallel()
 	isDefault := true
 	allowedPi := []string{"none", "low"}
 	defPi := "low"
@@ -89,6 +90,7 @@ func TestMatchSuggestedAndFallbackRuntimePrefersInheritedOverGenericPriority(t *
 }
 
 func TestImportRuntimeGateExemptsOfflineMergeAndOverwrite(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name         string
 		rtErr        error
@@ -153,6 +155,7 @@ func TestImportRuntimeGateExemptsOfflineMergeAndOverwrite(t *testing.T) {
 }
 
 func TestBuildOverwriteRuntimeUpdateAndPlacementValidation(t *testing.T) {
+	t.Parallel()
 	cfg, err := buildValidatedRuntimeConfig("comp_new", "grant_new", "codex", "openai/gpt-5.4", "high")
 	if err != nil {
 		t.Fatalf("buildValidatedRuntimeConfig: %v", err)

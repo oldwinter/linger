@@ -102,7 +102,10 @@ func reconcileTaskAttempt(
 		return false, err
 	}
 
-	timedOut := current.DeadlineAt.Valid && !now.Time.Before(current.DeadlineAt.Time)
+	timedOut, err := reconcileAttemptHumanApprovalDeadlineTx(ctx, tx, snapshot, current, now.Time)
+	if err != nil {
+		return false, err
+	}
 	if outcome, stopped := classifyAttemptStopAt(timedOut, runs, now.Time); stopped {
 		return false, stopTaskAttempt(ctx, tx, queries, lease, snapshot, input, current, inputs, outcome, now.Time, quotaWaitScheduler)
 	}

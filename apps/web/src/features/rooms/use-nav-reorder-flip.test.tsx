@@ -2,6 +2,8 @@ import { cleanup, render } from "@testing-library/react";
 import { useRef } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { defineGlobalProperty } from "@/test/global-properties";
+
 import { useNavReorderFlip } from "./use-nav-reorder-flip";
 
 interface RowItem {
@@ -70,19 +72,12 @@ function TestList({
 }
 
 describe("useNavReorderFlip (#1655)", () => {
-  const originalMatchMedia = window.matchMedia;
-
   afterEach(() => {
     cleanup();
-    Object.defineProperty(window, "matchMedia", {
-      configurable: true,
-      value: originalMatchMedia,
-      writable: true,
-    });
   });
 
   function setReducedMotion(matches: boolean) {
-    Object.defineProperty(window, "matchMedia", {
+    defineGlobalProperty(window, "matchMedia", {
       configurable: true,
       value: vi.fn().mockImplementation((query: string) => ({
         addEventListener: vi.fn(),

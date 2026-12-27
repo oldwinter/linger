@@ -11,6 +11,7 @@ import (
 )
 
 func TestInstantReplayUsesOnlySurrogatesAndDoesNotNotify(t *testing.T) {
+	t.Parallel()
 	host := newFakeHostBridge()
 	rt, err := Start([]byte(`{"app_version":"1.0.2","auto_connect":false,"start_discovery":false}`), host)
 	if err != nil {
@@ -46,6 +47,7 @@ func TestInstantReplayUsesOnlySurrogatesAndDoesNotNotify(t *testing.T) {
 }
 
 func TestObservedSendCodeRequiresStructuredEvidence(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		err  error
 		want string

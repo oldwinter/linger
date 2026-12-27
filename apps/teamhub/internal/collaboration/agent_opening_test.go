@@ -9,6 +9,7 @@ import (
 )
 
 func TestBlankAgentQuestionSamplesDistinctOptions(t *testing.T) {
+	t.Parallel()
 	allowed := make(map[string]string, len(blankAgentOptions))
 	for _, option := range blankAgentOptions {
 		allowed[option.id] = option.label
@@ -45,6 +46,7 @@ func TestBlankAgentQuestionSamplesDistinctOptions(t *testing.T) {
 }
 
 func TestGreetingName(t *testing.T) {
+	t.Parallel()
 	for input, want := range map[string]string{
 		"Alice Chen":        "Alice",
 		"alice@example.com": "alice",

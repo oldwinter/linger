@@ -464,6 +464,16 @@ func (a *App) writeOpsCanvasError(c *gin.Context, operation string, err error) {
 		a.writeError(c, http.StatusConflict, "OPS_CANVAS_HANDOFF_RUN_IN_FLIGHT", err.Error())
 	case errors.Is(err, opscanvas.ErrMaxHopsExceeded):
 		a.writeError(c, http.StatusConflict, "OPS_CANVAS_MAX_HOPS_EXCEEDED", err.Error())
+	case errors.Is(err, opscanvas.ErrZoneNotFound):
+		a.writeError(c, http.StatusNotFound, "OPS_CANVAS_ZONE_NOT_FOUND", err.Error())
+	case errors.Is(err, opscanvas.ErrZoneArchived):
+		a.writeError(c, http.StatusConflict, "OPS_CANVAS_ZONE_ARCHIVED", err.Error())
+	case errors.Is(err, opscanvas.ErrZonePaused):
+		a.writeError(c, http.StatusConflict, "OPS_CANVAS_ZONE_PAUSED", err.Error())
+	case errors.Is(err, opscanvas.ErrZoneLimitExceeded):
+		a.writeError(c, http.StatusConflict, "OPS_CANVAS_ZONE_LIMIT_EXCEEDED", err.Error())
+	case errors.Is(err, opscanvas.ErrWikiRefNotFound):
+		a.writeError(c, http.StatusNotFound, "OPS_CANVAS_WIKI_REF_NOT_FOUND", err.Error())
 	case errors.Is(err, opscanvas.ErrWakeUnauthorized):
 		a.writeError(c, http.StatusForbidden, "OPS_CANVAS_TARGET_UNAUTHORIZED", err.Error())
 	case errors.Is(err, opscanvas.ErrWakeTargetUnavailable):
@@ -647,6 +657,11 @@ func toPublicOpsCanvasSnapshot(snap opscanvas.Snapshot) httpapi.OpsCanvasSnapsho
 		handoffWires = append(handoffWires, toPublicOpsCanvasHandoffWire(w))
 	}
 
+	zones := make([]httpapi.OpsCanvasProjectZone, 0, len(snap.Zones))
+	for _, z := range snap.Zones {
+		zones = append(zones, toPublicOpsCanvasProjectZone(z))
+	}
+
 	return httpapi.OpsCanvasSnapshotResponse{
 		GeneratedAt:  snap.GeneratedAt.UTC(),
 		Revision:     snap.Revision,
@@ -655,6 +670,7 @@ func toPublicOpsCanvasSnapshot(snap opscanvas.Snapshot) httpapi.OpsCanvasSnapsho
 		Conflicts:    conflicts,
 		QueueRules:   queueRules,
 		HandoffWires: &handoffWires,
+		Zones:        &zones,
 		Layout:       toPublicOpsCanvasLayout(snap.Layout),
 	}
 }
