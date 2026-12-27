@@ -133,13 +133,12 @@ func applyPlatform(_ *exec.Cmd, policy Policy, opts ApplyOptions) (Applied, erro
 			return fmt.Errorf("inspect %s: %w", clean, statErr)
 		}
 		// Reject unsafe ancestor junctions/symlinks and inspect target reparse tag.
+		// Never skip on ERROR_ACCESS_DENIED here: skipping before FileAttributeTagInfo
+		// and descendant traversal could hide a reparse point or writable child behind
+		// an unreadable directory (reachable via SeChangeNotifyPrivilege).
 		key, skip, inspectErr := inspectPinnedCandidate(clean)
 		if inspectErr != nil {
 			if errors.Is(inspectErr, os.ErrNotExist) {
-				return nil
-			}
-			if isTargetAccessDenied(inspectErr) &&
-				isAlreadyNonWritable(win32SealPath(clean), info.IsDir()) {
 				return nil
 			}
 			return fmt.Errorf("inspect %s: %w", clean, inspectErr)

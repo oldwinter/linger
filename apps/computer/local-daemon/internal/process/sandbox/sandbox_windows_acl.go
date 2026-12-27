@@ -408,9 +408,6 @@ func collectProtectedDescendants(dirPath string) ([]protectedDescendant, error) 
 		if isWindowsNotFoundError(err) {
 			return nil, nil
 		}
-		if isTargetAccessDenied(err) && isAlreadyNonWritable(win32SealPath(cleanRoot), true) {
-			return nil, nil
-		}
 		return nil, err
 	}
 	defer func() { _ = windows.CloseHandle(rootHandle) }()
@@ -437,9 +434,6 @@ func collectProtectedDescendants(dirPath string) ([]protectedDescendant, error) 
 			childHandle, childInfo, skip, openErr := openChildHandleUnderPinnedParent(childPath, entry.IsDir(), parentHandle, currentDir, windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES)
 			if openErr != nil {
 				if isWindowsNotFoundError(openErr) {
-					continue
-				}
-				if isTargetAccessDenied(openErr) && isAlreadyNonWritable(win32SealPath(childPath), entry.IsDir()) {
 					continue
 				}
 				return openErr

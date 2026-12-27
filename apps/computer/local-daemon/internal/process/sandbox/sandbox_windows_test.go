@@ -805,3 +805,104 @@ func TestWindowsSandboxConcurrentIdentityMismatchUnlockDoesNotDrainLiveAlias(t *
 		t.Fatalf("expected f1 writable after final UnlockPath(f1): %v", err)
 	}
 }
+
+func TestWindowsSandboxUnreadableDirectoryWithWritableChildFailsClosed(t *testing.T) {
+	sid, err := privatefs.CurrentSID()
+	if err != nil {
+		t.Fatalf("CurrentSID: %v", err)
+	}
+	sidStr := sid.String()
+	root := t.TempDir()
+
+	// 1. Top-level ReadOnlyPaths directory that denies current user
+	// FILE_READ_ATTRIBUTES and writes while containing a writable child file
+	// reachable via SeChangeNotifyPrivilege. Apply must fail closed instead of
+	// skipping inspection and reporting Enforced: true.
+	unreadableDir := filepath.Join(root, "unreadable-top")
+	if err := os.MkdirAll(unreadableDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writableChild := filepath.Join(unreadableDir, "writable.txt")
+	if err := os.WriteFile(writableChild, []byte("initial"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = restoreTestFullControl(unreadableDir, sidStr, true)
+		_ = restoreTestFullControl(writableChild, sidStr, false)
+	})
+	// Protect writableChild first so sealing unreadableDir does not strip its access.
+	childSDDL := "O:" + sidStr + "D:P(A;;FA;;;" + sidStr + ")(A;;FA;;;SY)"
+	if err := applyWindowsSDDL(win32SealPath(writableChild), childSDDL, windows.PROTECTED_DACL_SECURITY_INFORMATION); err != nil {
+		t.Fatalf("seed writableChild DACL: %v", err)
+	}
+	// Strip all current-user rights from unreadableDir (keeping owner so
+	// t.Cleanup can restore DACL cleanly).
+	denyUserSDDL := "O:" + sidStr + "D:P(A;OICI;FA;;;SY)"
+	if err := applyWindowsSDDL(win32SealPath(unreadableDir), denyUserSDDL, windows.PROTECTED_DACL_SECURITY_INFORMATION); err != nil {
+		t.Fatalf("seed unreadableDir DACL: %v", err)
+	}
+
+	// Confirm the child file is still writable through the unreadable directory.
+	if err := os.WriteFile(writableChild, []byte("still-writable"), 0o600); err != nil {
+		t.Fatalf("expected writableChild to remain writable via traverse: %v", err)
+	}
+
+	applied, err := Apply(exec.Command("cmd.exe", "/c", "exit", "0"), Policy{
+		ReadOnlyPaths: []string{unreadableDir},
+	}, ApplyOptions{RequireEnforcement: false})
+	if err != nil {
+		t.Fatalf("Apply(RequireEnforcement=false) unexpected error: %v", err)
+	}
+	if applied.Enforced || applied.Backend != BackendNone {
+		if applied.Cleanup != nil {
+			applied.Cleanup()
+		}
+		t.Fatalf("expected fail-closed non-Enforced result for unreadable directory, got %+v", applied)
+	}
+	if _, reqErr := Apply(exec.Command("cmd.exe", "/c", "exit", "0"), Policy{
+		ReadOnlyPaths: []string{unreadableDir},
+	}, ApplyOptions{RequireEnforcement: true}); !errors.Is(reqErr, ErrSandboxUnavailable) {
+		t.Fatalf("Apply(RequireEnforcement=true) on unreadable directory = %v, want ErrSandboxUnavailable", reqErr)
+	}
+
+	// 2. Unreadable subdirectory nested inside a readable ReadOnlyPaths parent
+	// must also fail closed during collectProtectedDescendants rather than
+	// skipping the subtree and reporting Enforced: true.
+	parentDir := filepath.Join(root, "readable-parent")
+	nestedUnreadable := filepath.Join(parentDir, "unreadable-sub")
+	if err := os.MkdirAll(nestedUnreadable, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	nestedWritable := filepath.Join(nestedUnreadable, "writable.txt")
+	if err := os.WriteFile(nestedWritable, []byte("nested"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = restoreTestFullControl(nestedUnreadable, sidStr, true)
+		_ = restoreTestFullControl(nestedWritable, sidStr, false)
+	})
+	if err := applyWindowsSDDL(win32SealPath(nestedWritable), childSDDL, windows.PROTECTED_DACL_SECURITY_INFORMATION); err != nil {
+		t.Fatalf("seed nestedWritable DACL: %v", err)
+	}
+	if err := applyWindowsSDDL(win32SealPath(nestedUnreadable), denyUserSDDL, windows.PROTECTED_DACL_SECURITY_INFORMATION); err != nil {
+		t.Fatalf("seed nestedUnreadable DACL: %v", err)
+	}
+
+	appliedNested, errNested := Apply(exec.Command("cmd.exe", "/c", "exit", "0"), Policy{
+		ReadOnlyPaths: []string{parentDir},
+	}, ApplyOptions{RequireEnforcement: false})
+	if errNested != nil {
+		t.Fatalf("Apply(nested unreadable, RequireEnforcement=false) unexpected error: %v", errNested)
+	}
+	if appliedNested.Enforced || appliedNested.Backend != BackendNone {
+		if appliedNested.Cleanup != nil {
+			appliedNested.Cleanup()
+		}
+		t.Fatalf("expected fail-closed non-Enforced result for nested unreadable subdir, got %+v", appliedNested)
+	}
+	if _, reqErr := Apply(exec.Command("cmd.exe", "/c", "exit", "0"), Policy{
+		ReadOnlyPaths: []string{parentDir},
+	}, ApplyOptions{RequireEnforcement: true}); !errors.Is(reqErr, ErrSandboxUnavailable) {
+		t.Fatalf("Apply(nested unreadable, RequireEnforcement=true) = %v, want ErrSandboxUnavailable", reqErr)
+	}
+}
