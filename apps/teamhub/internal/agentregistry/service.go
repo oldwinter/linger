@@ -53,16 +53,17 @@ type ZoneContextProvider func(ctx context.Context, tenantID, accountID, agentAct
 
 // Service runs Agent registration commands and reads.
 type Service struct {
-	pool                *pgxpool.Pool
-	queries             *store.Queries
-	artifacts           artifactstore.ObjectStore
-	collaboration       *collaboration.Service
-	agentManagement     roomagent.AgentManagement
-	workItems           HelperWorkItemService
-	logger              *slog.Logger
-	anotherMeState      anotherMePlacementState
-	zoneContextMu       sync.RWMutex
-	zoneContextProvider ZoneContextProvider
+	pool                 *pgxpool.Pool
+	queries              *store.Queries
+	artifacts            artifactstore.ObjectStore
+	collaboration        *collaboration.Service
+	agentManagement      roomagent.AgentManagement
+	workItems            HelperWorkItemService
+	logger               *slog.Logger
+	anotherMeState       anotherMePlacementState
+	zoneContextMu        sync.RWMutex
+	zoneContextProvider  ZoneContextProvider
+	agentSharedRoomCheck func(ctx context.Context, tenantID, agentActorID, ownerActorID string) (bool, error)
 }
 
 // SetZoneContextProvider attaches a live read-only Project Context Zone

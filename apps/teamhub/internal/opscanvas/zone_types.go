@@ -108,6 +108,8 @@ type ProjectZone struct {
 	MemberAgentIDs   []string      `json:"memberAgentIds"`
 	Paused           bool          `json:"paused"`
 	PausedAt         *time.Time    `json:"pausedAt,omitempty"`
+	LastPausedAt     *time.Time    `json:"-"`
+	PauseEpoch       uint64        `json:"-"`
 	ArchivedAt       *time.Time    `json:"archivedAt,omitempty"`
 	MountedSlotCount int           `json:"mountedSlotCount"`
 	CreatedAt        time.Time     `json:"createdAt"`

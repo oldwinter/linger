@@ -109,9 +109,9 @@ func TestProjectContextZoneAndMobileOutlineEndToEndPostgres(t *testing.T) {
 		($7,$4,'agent','Agent A2',NULL,'agent-'||$7)`,
 		ownerA, otherInA, ownerB, tenantA, tenantB, agentA1, agentA2)
 
-	exec(`INSERT INTO agent_registrations(actor_id,tenant_id,agent_management_id,status,instructions,runtime_model,created_by_actor_id,computer_id,local_runtime_type,workspace_grant_id) VALUES
-		($1,$3,$1,'active','Zone Agent A1','test-model',$4,'comp_1','codex','grant_1'),
-		($2,$3,$2,'active','Zone Agent A2','test-model',$4,'comp_1','codex','grant_1')`,
+	exec(`INSERT INTO agent_registrations(actor_id,tenant_id,agent_management_id,status,instructions,runtime_model,created_by_actor_id,computer_id,local_runtime_type,workspace_grant_id,visibility_scope) VALUES
+		($1,$3,$1,'active','Zone Agent A1','test-model',$4,'comp_1','codex','grant_1','workspace'),
+		($2,$3,$2,'active','Zone Agent A2','test-model',$4,'comp_1','codex','grant_1','sponsor')`,
 		agentA1, agentA2, tenantA, ownerA)
 
 	exec(`INSERT INTO rooms(id,tenant_id,name,created_by_actor_id) VALUES
@@ -272,36 +272,33 @@ func TestProjectContextZoneAndMobileOutlineEndToEndPostgres(t *testing.T) {
 		_, _ = ocSvc.DeleteZone(ctx, scopeOtherInA, otherZoneRes.Zone.ZoneID)
 	}()
 
-	// 3. REAL AgentIdentity Drag-In -> Cross-Zone Isolation -> Drag-Out Zero-Residue Verification!
-	idBefore, err := agentSvc.AgentIdentity(ctx, agentA1)
-	if err != nil {
-		t.Fatalf("AgentIdentity before drag-in: %v", err)
-	}
-	if idBefore.KnowledgeSources != nil && len(*idBefore.KnowledgeSources) != 0 {
-		t.Fatalf("expected 0 knowledge sources before ownerA drag-in (otherInA zone must be isolated), got %+v", *idBefore.KnowledgeSources)
-	}
-
-	// Drag-in agentA1 to Zone A -> AgentIdentity immediately includes BOTH docAlpha & projects/alpha!
+	// 3a. Workspace-shared agent (agentA1, visibility_scope='workspace') MUST fail closed
+	// in caller-less AgentIdentity and return 0 personal zone sources even when ownerA and
+	// otherInA both mount private zones onto it; explicit caller-scoped resolution isolates
+	// each caller's own authorized context.
 	if _, err := ocSvc.AddZoneMember(ctx, scopeA, zoneA.ZoneID, ZoneMemberMutationInput{
 		Kind: ZoneMemberKindAgent,
 		ID:   agentA1,
 	}); err != nil {
 		t.Fatalf("AddZoneMember agentA1 -> Zone A: %v", err)
 	}
-	idInA, err := agentSvc.AgentIdentity(ctx, agentA1)
+	sharedIdentity, err := agentSvc.AgentIdentity(ctx, agentA1)
 	if err != nil {
-		t.Fatalf("AgentIdentity in Zone A: %v", err)
+		t.Fatalf("AgentIdentity on workspace-shared agentA1: %v", err)
 	}
-	rawInA, _ := json.Marshal(idInA)
-	if !strings.Contains(string(rawInA), "PG_ALPHA_DOC_SECRET_111") ||
-		!strings.Contains(string(rawInA), "PG_ALPHA_WIKI_SECRET_333") {
-		t.Fatalf("expected Zone A excerpts in AgentIdentity, got %s", string(rawInA))
+	if sharedIdentity.KnowledgeSources != nil && len(*sharedIdentity.KnowledgeSources) != 0 {
+		t.Fatalf("WORKSPACE-SHARED AGENT LEAK: AgentIdentity returned personal zone sources on workspace-shared agentA1: %+v", *sharedIdentity.KnowledgeSources)
 	}
-	if strings.Contains(string(rawInA), "PG_BETA_DOC_SECRET_222") {
-		t.Fatalf("CROSS-ZONE LEAKAGE: Agent A1 in Zone A saw Zone B doc: %s", string(rawInA))
+	ownerSharedSlots, err := ocSvc.ResolveMountedZoneContextForAgent(ctx, tenantA, ownerA, agentA1)
+	if err != nil {
+		t.Fatalf("ResolveMountedZoneContextForAgent ownerA on shared agentA1: %v", err)
 	}
-	if strings.Contains(string(rawInA), "OTHER_USER_PRIVATE_444") {
-		t.Fatalf("CROSS-ACCOUNT PROMPT INJECTION: ownerA AgentIdentity saw otherInA doc: %s", string(rawInA))
+	ownerSharedRendered := renderMountedZoneContextBlock(ownerSharedSlots)
+	if !strings.Contains(ownerSharedRendered, "PG_ALPHA_DOC_SECRET_111") || !strings.Contains(ownerSharedRendered, "PG_ALPHA_WIKI_SECRET_333") {
+		t.Fatalf("expected ownerA own zone content via explicit caller-scoped resolution, got %s", ownerSharedRendered)
+	}
+	if strings.Contains(ownerSharedRendered, "OTHER_USER_PRIVATE_444") {
+		t.Fatalf("CROSS-ACCOUNT PROMPT INJECTION: ownerA saw otherInA doc: %s", ownerSharedRendered)
 	}
 
 	// Resolving for otherInA MUST NOT leak ownerA's private docs or wiki page.
@@ -323,14 +320,54 @@ func TestProjectContextZoneAndMobileOutlineEndToEndPostgres(t *testing.T) {
 		t.Fatalf("expected 0 slots for empty accountID, got %+v err=%v", blankSlots, err)
 	}
 
-	// Drag-in agentA1 to Zone B too -> sees BOTH Zone A and Zone B.
-	if _, err := ocSvc.AddZoneMember(ctx, scopeA, zoneB.ZoneID, ZoneMemberMutationInput{
+	if _, err := ocSvc.RemoveZoneMember(ctx, scopeA, zoneA.ZoneID, ZoneMemberMutationInput{
 		Kind: ZoneMemberKindAgent,
 		ID:   agentA1,
 	}); err != nil {
-		t.Fatalf("AddZoneMember agentA1 -> Zone B: %v", err)
+		t.Fatalf("RemoveZoneMember agentA1 from Zone A: %v", err)
 	}
-	idInBoth, err := agentSvc.AgentIdentity(ctx, agentA1)
+
+	// 3b. Strictly personal sponsor agent (agentA2, visibility_scope='sponsor', only ownerA in room2):
+	// REAL AgentIdentity Drag-In -> Cross-Zone Isolation -> Shared-Room Fail-Closed -> Drag-Out Zero-Residue!
+	idBefore, err := agentSvc.AgentIdentity(ctx, agentA2)
+	if err != nil {
+		t.Fatalf("AgentIdentity before drag-in: %v", err)
+	}
+	if idBefore.KnowledgeSources != nil && len(*idBefore.KnowledgeSources) != 0 {
+		t.Fatalf("expected 0 knowledge sources before ownerA drag-in, got %+v", *idBefore.KnowledgeSources)
+	}
+
+	// Drag-in agentA2 to Zone A -> AgentIdentity immediately includes BOTH docAlpha & projects/alpha!
+	if _, err := ocSvc.AddZoneMember(ctx, scopeA, zoneA.ZoneID, ZoneMemberMutationInput{
+		Kind: ZoneMemberKindAgent,
+		ID:   agentA2,
+	}); err != nil {
+		t.Fatalf("AddZoneMember agentA2 -> Zone A: %v", err)
+	}
+	idInA, err := agentSvc.AgentIdentity(ctx, agentA2)
+	if err != nil {
+		t.Fatalf("AgentIdentity in Zone A: %v", err)
+	}
+	rawInA, _ := json.Marshal(idInA)
+	if !strings.Contains(string(rawInA), "PG_ALPHA_DOC_SECRET_111") ||
+		!strings.Contains(string(rawInA), "PG_ALPHA_WIKI_SECRET_333") {
+		t.Fatalf("expected Zone A excerpts in AgentIdentity, got %s", string(rawInA))
+	}
+	if strings.Contains(string(rawInA), "PG_BETA_DOC_SECRET_222") {
+		t.Fatalf("CROSS-ZONE LEAKAGE: Agent A2 in Zone A saw Zone B doc: %s", string(rawInA))
+	}
+	if strings.Contains(string(rawInA), "OTHER_USER_PRIVATE_444") {
+		t.Fatalf("CROSS-ACCOUNT PROMPT INJECTION: ownerA AgentIdentity saw otherInA doc: %s", string(rawInA))
+	}
+
+	// Drag-in agentA2 to Zone B too -> sees BOTH Zone A and Zone B.
+	if _, err := ocSvc.AddZoneMember(ctx, scopeA, zoneB.ZoneID, ZoneMemberMutationInput{
+		Kind: ZoneMemberKindAgent,
+		ID:   agentA2,
+	}); err != nil {
+		t.Fatalf("AddZoneMember agentA2 -> Zone B: %v", err)
+	}
+	idInBoth, err := agentSvc.AgentIdentity(ctx, agentA2)
 	if err != nil {
 		t.Fatalf("AgentIdentity in Zone A+B: %v", err)
 	}
@@ -340,14 +377,27 @@ func TestProjectContextZoneAndMobileOutlineEndToEndPostgres(t *testing.T) {
 		t.Fatalf("expected both Zone A and Zone B excerpts in AgentIdentity, got %s", string(rawBoth))
 	}
 
-	// Drag-out agentA1 from Zone A -> IMMEDIATELY revokes ONLY Zone A (0 bytes / 0 refs) while keeping Zone B!
+	// Inviting another human into room2 makes sponsor-scoped agentA2 multi-account accessible
+	// so caller-less AgentIdentity MUST immediately fail closed with 0 personal zone sources.
+	exec(`INSERT INTO room_members(room_id,tenant_id,actor_id,role,added_by_actor_id) VALUES ($1,$2,$3,'member',$4)`,
+		room2, tenantA, otherInA, ownerA)
+	idWhenRoomShared, err := agentSvc.AgentIdentity(ctx, agentA2)
+	if err != nil {
+		t.Fatalf("AgentIdentity when sponsor agent shares room with another human: %v", err)
+	}
+	if idWhenRoomShared.KnowledgeSources != nil && len(*idWhenRoomShared.KnowledgeSources) != 0 {
+		t.Fatalf("ROOM-SHARED SPONSOR AGENT LEAK: AgentIdentity returned personal zone sources while otherInA is in room2: %+v", *idWhenRoomShared.KnowledgeSources)
+	}
+	exec(`DELETE FROM room_members WHERE room_id=$1 AND tenant_id=$2 AND actor_id=$3`, room2, tenantA, otherInA)
+
+	// Drag-out agentA2 from Zone A -> IMMEDIATELY revokes ONLY Zone A (0 bytes / 0 refs) while keeping Zone B!
 	if _, err := ocSvc.RemoveZoneMember(ctx, scopeA, zoneA.ZoneID, ZoneMemberMutationInput{
 		Kind: ZoneMemberKindAgent,
-		ID:   agentA1,
+		ID:   agentA2,
 	}); err != nil {
-		t.Fatalf("RemoveZoneMember agentA1 from Zone A: %v", err)
+		t.Fatalf("RemoveZoneMember agentA2 from Zone A: %v", err)
 	}
-	idOnlyB, err := agentSvc.AgentIdentity(ctx, agentA1)
+	idOnlyB, err := agentSvc.AgentIdentity(ctx, agentA2)
 	if err != nil {
 		t.Fatalf("AgentIdentity after Zone A drag-out: %v", err)
 	}
@@ -362,14 +412,14 @@ func TestProjectContextZoneAndMobileOutlineEndToEndPostgres(t *testing.T) {
 		t.Fatalf("Zone B context wrongly lost after Zone A drag-out: %s", string(rawOnlyB))
 	}
 
-	// Drag-out agentA1 from Zone B -> 0 knowledge sources total!
+	// Drag-out agentA2 from Zone B -> 0 knowledge sources total!
 	if _, err := ocSvc.RemoveZoneMember(ctx, scopeA, zoneB.ZoneID, ZoneMemberMutationInput{
 		Kind: ZoneMemberKindAgent,
-		ID:   agentA1,
+		ID:   agentA2,
 	}); err != nil {
-		t.Fatalf("RemoveZoneMember agentA1 from Zone B: %v", err)
+		t.Fatalf("RemoveZoneMember agentA2 from Zone B: %v", err)
 	}
-	idAfterAll, err := agentSvc.AgentIdentity(ctx, agentA1)
+	idAfterAll, err := agentSvc.AgentIdentity(ctx, agentA2)
 	if err != nil {
 		t.Fatalf("AgentIdentity after full drag-out: %v", err)
 	}

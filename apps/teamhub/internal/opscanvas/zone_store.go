@@ -24,6 +24,8 @@ type persistedProjectZone struct {
 	MemberAgentIDs []string      `json:"memberAgentIds"`
 	Paused         bool          `json:"paused"`
 	PausedAt       *time.Time    `json:"pausedAt,omitempty"`
+	LastPausedAt   *time.Time    `json:"lastPausedAt,omitempty"`
+	PauseEpoch     uint64        `json:"pause_epoch,omitempty"`
 	ArchivedAt     *time.Time    `json:"archivedAt,omitempty"`
 	CreatedAt      time.Time     `json:"createdAt"`
 	UpdatedAt      time.Time     `json:"updatedAt"`
@@ -166,12 +168,20 @@ func (p persistedProjectZone) toDomain(tenantID string) ProjectZone {
 		MemberRoomIDs:  rooms,
 		MemberAgentIDs: agents,
 		Paused:         p.Paused,
+		PauseEpoch:     p.PauseEpoch,
 		CreatedAt:      p.CreatedAt.UTC(),
 		UpdatedAt:      p.UpdatedAt.UTC(),
 	}
 	if p.PausedAt != nil {
 		ts := p.PausedAt.UTC()
 		z.PausedAt = &ts
+	}
+	if p.LastPausedAt != nil {
+		ts := p.LastPausedAt.UTC()
+		z.LastPausedAt = &ts
+	} else if p.PausedAt != nil {
+		ts := p.PausedAt.UTC()
+		z.LastPausedAt = &ts
 	}
 	if p.ArchivedAt != nil {
 		ts := p.ArchivedAt.UTC()

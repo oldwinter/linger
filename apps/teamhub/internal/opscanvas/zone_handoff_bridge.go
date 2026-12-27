@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 )
 
 type preparedZoneUpdate struct {
@@ -175,24 +176,21 @@ func (e *projectZoneEngine) ApplyUpdate(
 	return updated, removedRoomIDs, removedAgentIDs, nil
 }
 
-// ActiveZoneBindingsForHandoff returns the sorted, deduplicated active
-// non-archived Project Context Zone IDs owned by accountID covering source or
-// target, together with the matched canonical endpoint keys per zone.
+// ActiveZoneBindingsForHandoff returns sorted per-zone bindings for every
+// active non-archived Project Context Zone owned by accountID covering source
+// or target, recording the exact matched room/agent IDs and current PauseEpoch.
 func (e *projectZoneEngine) ActiveZoneBindingsForHandoff(
 	tenantID, accountID string,
 	source, target HandoffEndpoint,
-) ([]string, map[string][]string, error) {
+) ([]persistedHandoffZoneBinding, error) {
 	tenantID = strings.TrimSpace(tenantID)
 	accountID = strings.TrimSpace(accountID)
 	if e == nil || e.store == nil || tenantID == "" || accountID == "" {
-		return nil, nil, nil
+		return nil, nil
 	}
 	srcNorm := source.Normalize()
 	tgtNorm := target.Normalize()
-	var (
-		zoneIDs       []string
-		membersByZone map[string][]string
-	)
+	var bindings []persistedHandoffZoneBinding
 	err := e.store.withZoneLock(tenantID, func() error {
 		state, readErr := e.store.readZonesStateUnlocked(tenantID)
 		if readErr != nil {
@@ -202,51 +200,62 @@ func (e *projectZoneEngine) ActiveZoneBindingsForHandoff(
 			if z.ArchivedAt != nil || strings.TrimSpace(z.AccountID) != accountID {
 				continue
 			}
-			var matched []string
-			if zoneContainsEndpoint(z, srcNorm) {
-				matched = appendUnique(matched, srcNorm.CanonicalNodeID())
+			var roomIDs, agentIDs []string
+			for _, ep := range []HandoffEndpoint{srcNorm, tgtNorm} {
+				if !zoneContainsEndpoint(z, ep) {
+					continue
+				}
+				switch ep.Kind {
+				case HandoffEndpointKindRoom:
+					roomIDs = appendUnique(roomIDs, ep.ID)
+				case HandoffEndpointKindAgent:
+					agentIDs = appendUnique(agentIDs, ep.ID)
+				}
 			}
-			if zoneContainsEndpoint(z, tgtNorm) {
-				matched = appendUnique(matched, tgtNorm.CanonicalNodeID())
-			}
-			if len(matched) == 0 {
+			if len(roomIDs) == 0 && len(agentIDs) == 0 {
 				continue
 			}
-			sort.Strings(matched)
-			zoneIDs = appendUnique(zoneIDs, z.ZoneID)
-			if membersByZone == nil {
-				membersByZone = make(map[string][]string)
-			}
-			membersByZone[z.ZoneID] = matched
+			sort.Strings(roomIDs)
+			sort.Strings(agentIDs)
+			bindings = append(bindings, persistedHandoffZoneBinding{
+				ZoneID:     z.ZoneID,
+				RoomIDs:    roomIDs,
+				AgentIDs:   agentIDs,
+				PauseEpoch: z.PauseEpoch,
+			})
 		}
 		return nil
 	})
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	sort.Strings(zoneIDs)
-	return zoneIDs, membersByZone, nil
+	sort.Slice(bindings, func(i, j int) bool {
+		return bindings[i].ZoneID < bindings[j].ZoneID
+	})
+	return bindings, nil
 }
 
 // ValidateHandoffZoneAttribution re-verifies before handoff dispatch or
-// approval that every attributed zone in zoneIDs is still active, unpaused,
-// owned by accountID, and still contains the bound member endpoints.
+// approval that every recorded zone binding is still active, unpaused, at the
+// same PauseEpoch, owned by accountID, and still contains every bound member.
 func (e *projectZoneEngine) ValidateHandoffZoneAttribution(
 	tenantID, accountID string,
-	zoneIDs []string,
-	membersByZone map[string][]string,
+	bindings []persistedHandoffZoneBinding,
 	source, target HandoffEndpoint,
-) (invalidZoneID, reasonCode string, err error) {
-	if len(zoneIDs) == 0 {
-		return "", "", nil
+) (invalidZoneID, reasonCode string, currentlyPaused bool, err error) {
+	if len(bindings) == 0 {
+		return "", "", false, nil
 	}
 	tenantID = strings.TrimSpace(tenantID)
 	accountID = strings.TrimSpace(accountID)
 	if e == nil || e.store == nil || tenantID == "" || accountID == "" {
-		return strings.TrimSpace(zoneIDs[0]), "zone_deleted", nil
+		return strings.TrimSpace(bindings[0].ZoneID), "zone_deleted", false, nil
 	}
 
-	sortedZoneIDs := sortUnique(zoneIDs)
+	sorted := append([]persistedHandoffZoneBinding(nil), bindings...)
+	sort.Slice(sorted, func(i, j int) bool {
+		return sorted[i].ZoneID < sorted[j].ZoneID
+	})
 	srcNorm := source.Normalize()
 	tgtNorm := target.Normalize()
 
@@ -261,34 +270,47 @@ func (e *projectZoneEngine) ValidateHandoffZoneAttribution(
 				byID[z.ZoneID] = z
 			}
 		}
-		for _, zid := range sortedZoneIDs {
-			z, exists := byID[zid]
+		for _, b := range sorted {
+			z, exists := byID[b.ZoneID]
 			if !exists {
-				invalidZoneID = zid
+				invalidZoneID = b.ZoneID
 				reasonCode = "zone_deleted"
 				return nil
 			}
 			if z.ArchivedAt != nil {
-				invalidZoneID = zid
+				invalidZoneID = b.ZoneID
 				reasonCode = "zone_archived"
 				return nil
 			}
 			if z.Paused {
-				invalidZoneID = zid
+				invalidZoneID = b.ZoneID
 				reasonCode = "zone_paused"
+				currentlyPaused = true
 				return nil
 			}
-			boundMembers := membersByZone[zid]
-			if len(boundMembers) > 0 {
-				for _, canonical := range boundMembers {
-					if !zoneContainsCanonicalEndpoint(z, canonical) {
-						invalidZoneID = zid
+			if z.PauseEpoch != b.PauseEpoch {
+				invalidZoneID = b.ZoneID
+				reasonCode = "zone_paused"
+				currentlyPaused = false
+				return nil
+			}
+			if len(b.RoomIDs) > 0 || len(b.AgentIDs) > 0 {
+				for _, rid := range b.RoomIDs {
+					if !containsString(z.MemberRoomIDs, rid) {
+						invalidZoneID = b.ZoneID
+						reasonCode = "zone_member_removed"
+						return nil
+					}
+				}
+				for _, aid := range b.AgentIDs {
+					if !containsString(z.MemberAgentIDs, aid) {
+						invalidZoneID = b.ZoneID
 						reasonCode = "zone_member_removed"
 						return nil
 					}
 				}
 			} else if !zoneContainsEndpoint(z, srcNorm) && !zoneContainsEndpoint(z, tgtNorm) {
-				invalidZoneID = zid
+				invalidZoneID = b.ZoneID
 				reasonCode = "zone_member_removed"
 				return nil
 			}
@@ -296,17 +318,77 @@ func (e *projectZoneEngine) ValidateHandoffZoneAttribution(
 		return nil
 	})
 	if err != nil {
-		return "", "", err
+		return "", "", false, err
 	}
-	return invalidZoneID, reasonCode, nil
+	return invalidZoneID, reasonCode, currentlyPaused, nil
 }
 
-func zoneContainsCanonicalEndpoint(z persistedProjectZone, canonical string) bool {
-	kind, id, ok := strings.Cut(strings.TrimSpace(canonical), ":")
-	if !ok || id == "" {
-		return false
+// HasStalePausedZoneForLegacyRun reports whether any active zone owned by
+// accountID touching source or target was paused at or after createdAt, so
+// pre-upgrade unattributed runs cannot resurrect after a PauseZone + ResumeZone.
+func (e *projectZoneEngine) HasStalePausedZoneForLegacyRun(
+	tenantID, accountID string,
+	createdAt time.Time,
+	source, target HandoffEndpoint,
+) (zoneID string, currentlyPaused bool, err error) {
+	tenantID = strings.TrimSpace(tenantID)
+	accountID = strings.TrimSpace(accountID)
+	if e == nil || e.store == nil || tenantID == "" || accountID == "" {
+		return "", false, nil
 	}
-	return zoneContainsEndpoint(z, HandoffEndpoint{Kind: HandoffEndpointKind(kind), ID: id})
+	err = e.store.withZoneLock(tenantID, func() error {
+		state, readErr := e.store.readZonesStateUnlocked(tenantID)
+		if readErr != nil {
+			return readErr
+		}
+		for _, z := range state.Zones {
+			if z.ArchivedAt != nil || strings.TrimSpace(z.AccountID) != accountID {
+				continue
+			}
+			if !zoneContainsEndpoint(z, source) && !zoneContainsEndpoint(z, target) {
+				continue
+			}
+			if z.Paused {
+				zoneID = z.ZoneID
+				currentlyPaused = true
+				return nil
+			}
+			pausedTs := z.LastPausedAt
+			if pausedTs == nil {
+				pausedTs = z.PausedAt
+			}
+			if z.PauseEpoch > 0 && (pausedTs == nil || !createdAt.After(*pausedTs)) {
+				zoneID = z.ZoneID
+				currentlyPaused = false
+				return nil
+			}
+		}
+		return nil
+	})
+	return zoneID, currentlyPaused, err
+}
+
+func summarizeZoneBindings(bindings []persistedHandoffZoneBinding) ([]string, map[string][]string) {
+	if len(bindings) == 0 {
+		return nil, nil
+	}
+	zoneIDs := make([]string, 0, len(bindings))
+	members := make(map[string][]string, len(bindings))
+	for _, b := range bindings {
+		zoneIDs = append(zoneIDs, b.ZoneID)
+		var canonical []string
+		for _, rid := range b.RoomIDs {
+			canonical = append(canonical, RoomNodeID(rid))
+		}
+		for _, aid := range b.AgentIDs {
+			canonical = append(canonical, AgentNodeID(aid))
+		}
+		sort.Strings(canonical)
+		if len(canonical) > 0 {
+			members[b.ZoneID] = canonical
+		}
+	}
+	return zoneIDs, members
 }
 
 func unionStrings(a, b []string) []string {
@@ -464,6 +546,44 @@ func (s *Service) pauseZoneWithHandoffRevocation(ctx context.Context, scope Scop
 		CancelledPendingHandoffCount: cancelledPre + cancelledPost,
 		PausedRoutineCount:           pausedRoutines,
 		UntouchedRunningCount:        untouchedRunning,
+	}, nil
+}
+
+func (s *Service) resumeZoneWithHandoffSweep(ctx context.Context, scope Scope, zoneID string) (ProjectZoneResumeResult, error) {
+	cur, err := s.zones.GetOwnedZone(scope, zoneID)
+	if err != nil {
+		return ProjectZoneResumeResult{}, err
+	}
+	if cur.IsArchived() {
+		return ProjectZoneResumeResult{}, ErrZoneArchived
+	}
+	if cur.Paused || cur.PauseEpoch > 0 || cur.LastPausedAt != nil {
+		effectiveEpoch := cur.PauseEpoch
+		if cur.Paused && effectiveEpoch == 0 {
+			effectiveEpoch = 1
+		}
+		if _, err := s.handoff.CancelStalePausedRunsForZone(
+			ctx, scope, cur.ZoneID, effectiveEpoch, cur.LastPausedAt, cur.MemberRoomIDs, cur.MemberAgentIDs,
+		); err != nil {
+			return ProjectZoneResumeResult{}, err
+		}
+	}
+	zone, err := s.zones.SetPaused(ctx, scope, zoneID, false)
+	if err != nil {
+		return ProjectZoneResumeResult{}, err
+	}
+	resumedWires, err := s.handoff.CountWiresForZone(scope, zone.MemberRoomIDs, zone.MemberAgentIDs)
+	if err != nil {
+		return ProjectZoneResumeResult{}, err
+	}
+	resumedRoutines := 0
+	if raw, loadErr := s.reader.LoadRawState(ctx, scope, s.now().UTC()); loadErr == nil {
+		resumedRoutines = countEnabledRoutinesInZone(raw.Automations, scope.AccountID, zone.MemberRoomIDs, zone.MemberAgentIDs)
+	}
+	return ProjectZoneResumeResult{
+		Zone:                    zone,
+		ResumedHandoffWireCount: resumedWires,
+		ResumedRoutineCount:     resumedRoutines,
 	}, nil
 }
 

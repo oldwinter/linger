@@ -396,7 +396,16 @@ func (e *projectZoneEngine) SetPaused(ctx context.Context, scope Scope, zoneID s
 			z.Paused = paused
 			if paused {
 				z.PausedAt = &now
+				z.LastPausedAt = &now
+				z.PauseEpoch++
 			} else {
+				if z.LastPausedAt == nil && z.PausedAt != nil {
+					ts := z.PausedAt.UTC()
+					z.LastPausedAt = &ts
+				}
+				if z.PauseEpoch == 0 {
+					z.PauseEpoch = 1
+				}
 				z.PausedAt = nil
 			}
 			z.UpdatedAt = now

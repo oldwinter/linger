@@ -82,6 +82,7 @@ func New(cfg Config) *Service {
 	handoff.SetZonePauseChecker(zones.IsHandoffPausedByZone)
 	handoff.SetActiveZonesResolver(zones.ActiveZoneBindingsForHandoff)
 	handoff.SetZoneAttributionValidator(zones.ValidateHandoffZoneAttribution)
+	handoff.SetLegacyPauseEpochChecker(zones.HasStalePausedZoneForLegacyRun)
 	return &Service{
 		reader:    reader,
 		store:     store,
@@ -386,8 +387,9 @@ func (s *Service) PauseZone(ctx context.Context, scope Scope, zoneID string) (Pr
 	return s.pauseZoneWithHandoffRevocation(ctx, scope, zoneID)
 }
 
-// ResumeZone clears paused state on an active non-archived zone so handoff wires
-// and scheduled routines inside the zone can execute again.
+// ResumeZone sweeps any stale pre-pause pending runs and clears paused state
+// on an active non-archived zone so handoff wires and scheduled routines inside
+// the zone can execute again.
 func (s *Service) ResumeZone(ctx context.Context, scope Scope, zoneID string) (ProjectZoneResumeResult, error) {
 	if s == nil || s.zones == nil || s.handoff == nil || s.reader == nil {
 		return ProjectZoneResumeResult{}, ErrUnavailable
@@ -395,23 +397,7 @@ func (s *Service) ResumeZone(ctx context.Context, scope Scope, zoneID string) (P
 	if err := validateScope(scope); err != nil {
 		return ProjectZoneResumeResult{}, err
 	}
-	zone, err := s.zones.SetPaused(ctx, scope, zoneID, false)
-	if err != nil {
-		return ProjectZoneResumeResult{}, err
-	}
-	resumedWires, err := s.handoff.CountWiresForZone(scope, zone.MemberRoomIDs, zone.MemberAgentIDs)
-	if err != nil {
-		return ProjectZoneResumeResult{}, err
-	}
-	resumedRoutines := 0
-	if raw, loadErr := s.reader.LoadRawState(ctx, scope, s.now().UTC()); loadErr == nil {
-		resumedRoutines = countEnabledRoutinesInZone(raw.Automations, scope.AccountID, zone.MemberRoomIDs, zone.MemberAgentIDs)
-	}
-	return ProjectZoneResumeResult{
-		Zone:                    zone,
-		ResumedHandoffWireCount: resumedWires,
-		ResumedRoutineCount:     resumedRoutines,
-	}, nil
+	return s.resumeZoneWithHandoffSweep(ctx, scope, zoneID)
 }
 
 // ArchiveZone non-destructively archives a zone, cancelling attributed pending
