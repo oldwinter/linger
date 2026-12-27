@@ -257,3 +257,113 @@ func TestExpiredActiveSubscriptionDowngradesToFreeInsteadOfPerpetualRenewal(t *t
 		t.Fatalf("in-grace grace_until=%d, want %d", inGraceIssued.Claims.GraceUntil, graceEnd.Unix())
 	}
 }
+
+func TestActiveSubscriptionWithoutPeriodEndDowngradesToFree(t *testing.T) {
+	ctx := context.Background()
+	db, err := storage.Open(ctx, "sqlite://:memory:")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer db.Close()
+	if err := db.Migrate(ctx); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+
+	ring := NewKeyRing()
+	if _, err := ring.Rotate("k1-unbounded"); err != nil {
+		t.Fatalf("rotate: %v", err)
+	}
+	cfg := config.DefaultConfig()
+	cfg.Mode = config.ModeCloud
+	authSvc := auth.NewService(db, cfg)
+	reg, err := authSvc.Register(ctx, auth.RegisterRequest{
+		Email:    "unbounded-ent@example.com",
+		Password: "strong-password-123",
+	})
+	if err != nil {
+		t.Fatalf("register: %v", err)
+	}
+
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	nowStr := now.Format(time.RFC3339Nano)
+	if _, err := db.Exec(ctx, `UPDATE users SET plan = ? WHERE id = ?`, config.PlanCompanionSync, reg.User.ID); err != nil {
+		t.Fatalf("update user plan: %v", err)
+	}
+	if _, err := db.Exec(ctx,
+		`INSERT INTO subscriptions (id, user_id, provider, external_id, plan, status, current_period_end, grace_until, created_at, updated_at)
+		 VALUES ('sub_unbounded_ent', ?, 'stripe', 'ext_unbounded_ent', ?, 'active', NULL, NULL, ?, ?)`,
+		reg.User.ID, config.PlanCompanionSync, nowStr, nowStr,
+	); err != nil {
+		t.Fatalf("insert unbounded sub: %v", err)
+	}
+
+	entSvc := NewService(db, cfg, ring)
+	entSvc.SetClock(func() time.Time { return now })
+	issued, err := entSvc.IssueForUser(ctx, reg.User.ID)
+	if err != nil {
+		t.Fatalf("issue now: %v", err)
+	}
+	if issued.Claims.Plan != config.PlanFree {
+		t.Fatalf("unbounded active subscription minted plan = %q, want %q", issued.Claims.Plan, config.PlanFree)
+	}
+
+	entSvc.SetClock(func() time.Time { return now.AddDate(10, 0, 0) })
+	futureIssued, err := entSvc.IssueForUser(ctx, reg.User.ID)
+	if err != nil {
+		t.Fatalf("issue +10y: %v", err)
+	}
+	if futureIssued.Claims.Plan != config.PlanFree {
+		t.Fatalf("unbounded active subscription (+10y) minted plan = %q, want %q", futureIssued.Claims.Plan, config.PlanFree)
+	}
+}
+
+func TestOutOfHorizonPeriodEndAndGraceCappedAtEntitlement(t *testing.T) {
+	ctx := context.Background()
+	db, err := storage.Open(ctx, "sqlite://:memory:")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer db.Close()
+	if err := db.Migrate(ctx); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+
+	ring := NewKeyRing()
+	if _, err := ring.Rotate("k1-horizon"); err != nil {
+		t.Fatalf("rotate: %v", err)
+	}
+	cfg := config.DefaultConfig()
+	cfg.Mode = config.ModeCloud
+	authSvc := auth.NewService(db, cfg)
+	reg, err := authSvc.Register(ctx, auth.RegisterRequest{
+		Email:    "horizon-ent@example.com",
+		Password: "strong-password-123",
+	})
+	if err != nil {
+		t.Fatalf("register: %v", err)
+	}
+
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	nowStr := now.Format(time.RFC3339Nano)
+	if _, err := db.Exec(ctx,
+		`INSERT INTO subscriptions (id, user_id, provider, external_id, plan, status, current_period_end, grace_until, created_at, updated_at)
+		 VALUES ('sub_ent_2999', ?, 'stripe', 'ext_ent_2999', ?, 'active', '2999-01-01T00:00:00Z', '2999-02-01T00:00:00Z', ?, ?)`,
+		reg.User.ID, config.PlanCompanionPro, nowStr, nowStr,
+	); err != nil {
+		t.Fatalf("insert 2999 sub: %v", err)
+	}
+
+	entSvc := NewService(db, cfg, ring)
+	entSvc.SetClock(func() time.Time { return now })
+	issued, err := entSvc.IssueForUser(ctx, reg.User.ID)
+	if err != nil || issued.Claims.Plan != config.PlanFree {
+		t.Fatalf("year 2999 period must mint PlanFree, got issued=%+v err=%v", issued, err)
+	}
+
+	// Even in year 2050, far-future row must still resolve strictly to PlanFree.
+	entSvc.SetClock(func() time.Time { return time.Date(2050, 1, 1, 0, 0, 0, 0, time.UTC) })
+	issued2050, err := entSvc.IssueForUser(ctx, reg.User.ID)
+	if err != nil || issued2050.Claims.Plan != config.PlanFree {
+		t.Fatalf("year 2050 check must mint PlanFree, got issued=%+v err=%v", issued2050, err)
+	}
+}
