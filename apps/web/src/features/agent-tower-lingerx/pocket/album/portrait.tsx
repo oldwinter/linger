@@ -75,14 +75,25 @@ export function Portrait({ seat, dark }: { seat: Seat; dark: boolean }) {
   }
   return (
     <div className="relative flex h-full min-h-0 min-w-0 flex-col items-center">
-      <div className="relative min-h-0 w-full flex-1">
+      <div className="relative min-h-0 w-full flex-1 [container-type:size]">
         <div
           className="pointer-events-none absolute inset-0 rounded-full"
-          style={{
-            backgroundImage: dark
-              ? "radial-gradient(ellipse, #f7d7a444, transparent 70%)"
-              : "radial-gradient(ellipse, #fffcee99, transparent 69%)",
-          }}
+          style={
+            dark
+              ? {
+                  backgroundImage:
+                    "radial-gradient(ellipse, #f7d7a444, transparent 70%)",
+                }
+              : {
+                  // Match the turntable's framing on the shorter side, even
+                  // when the enlarged canvas is much wider than the figure.
+                  backgroundImage:
+                    "radial-gradient(ellipse 42% 12% at 54% 84%, #493b3080, #70533644 50%, transparent), radial-gradient(ellipse 48% 39% at 52% 61%, #315d58ca, #46756bb3 53%, #789b8661 79%, transparent)",
+                  backgroundSize: "min(100cqw, 100cqh) min(100cqw, 100cqh)",
+                  backgroundPosition: "center",
+                  backgroundRepeat: "no-repeat",
+                }
+          }
         />
         {!active && (
           <svg

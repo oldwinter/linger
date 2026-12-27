@@ -110,11 +110,19 @@ export default function PocketAlbum({
   const t = useT();
   const dark = useTheme().resolved === "dark";
   const sleeve = useRef<HTMLElement>(null);
-  const [short, setShort] = useState(false);
+  const [layout, setLayout] = useState<"wide" | "tall" | "short">("wide");
+  const short = layout === "short";
   useLayoutEffect(() => {
     const el = sleeve.current!;
     function measure() {
-      setShort(el.clientWidth >= 610 && el.clientHeight < 570);
+      const width = el.clientWidth;
+      setLayout(
+        width >= 610 && el.clientHeight < 570
+          ? "short"
+          : width < 700
+            ? "tall"
+            : "wide",
+      );
     }
     measure();
     if (typeof ResizeObserver === "undefined") return;
@@ -134,6 +142,14 @@ export default function PocketAlbum({
     owner >= 0 ? owner : cast.findIndex((s) => s.id === lead),
   );
   const seat = cast[index]!;
+  const caption = (
+    <>
+      <span>
+        {number(index)} / {cast.length}
+      </span>
+      {owner === index && <span>{t(m.mine)}</span>}
+    </>
+  );
 
   function closeRoster() {
     setRoster(false);
@@ -263,37 +279,28 @@ export default function PocketAlbum({
                 onClick={() => setExpanded(!expanded)}
               />
             </div>
-            <div
-              className={
-                (short
-                  ? "hidden "
-                  : expanded
-                    ? "hidden absolute top-5 left-5 @[700px]:flex "
-                    : "hidden pr-8 @[700px]:flex ") +
-                "items-center gap-3 text-xs font-medium tabular-nums"
-              }
-            >
-              <span>
-                {number(index)} / {cast.length}
-              </span>
-              {owner === index && <span>{t(m.mine)}</span>}
-              <span
-                className="h-px flex-1"
-                style={{ backgroundColor: "#b99353aa" }}
-              />
-            </div>
+            {layout === "wide" && (
+              <div
+                className={
+                  (expanded ? "absolute top-5 left-5 " : "pr-8 ") +
+                  "flex items-center gap-3 text-xs font-medium tabular-nums"
+                }
+              >
+                {caption}
+                <span
+                  className="h-px flex-1"
+                  style={{ backgroundColor: "#b99353aa" }}
+                />
+              </div>
+            )}
             <Portrait seat={seat} dark={dark} />
             <div className="min-w-0 text-center">
               <div aria-live="polite" aria-atomic="true">
-                <div
-                  className={
-                    short
-                      ? "text-[11px] tabular-nums"
-                      : "text-[11px] tabular-nums @[700px]:hidden"
-                  }
-                >
-                  {number(index)} / {cast.length}
-                </div>
+                {layout !== "wide" && (
+                  <div className="flex items-center justify-center gap-2 text-[11px] tabular-nums">
+                    {caption}
+                  </div>
+                )}
                 <h3 className="my-1 font-serif text-xl leading-tight font-medium text-balance @[900px]:text-2xl @[1150px]:text-3xl">
                   {t(players[seat.id])}
                 </h3>
