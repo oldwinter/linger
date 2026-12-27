@@ -416,7 +416,7 @@ func (c *Client) PreviewChatAgentPackage(ctx context.Context, tenantID string, r
 	defer resp.Body.Close()
 
 	c.mu.Lock()
-	c.lastRTT = rtt
+	c.recordRTTLocked(rtt)
 	mode := c.mode
 	c.mu.Unlock()
 

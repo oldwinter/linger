@@ -356,6 +356,19 @@ class AndroidHapticDriver(context: Context) {
                 }
                 composeHaptics.performHapticFeedback(fallbackType)
             }
+            return
+        }
+        // Headless triggers (such as Flip-to-Mute while face-down or screen-off) have
+        // neither a View nor Compose HapticFeedback; fall back to default-amplitude pulse.
+        if (!handledByView && composeHaptics == null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val vib = vibrator ?: return
+            runCatching {
+                val effect = VibrationEffect.createOneShot(
+                    spec.fallbackDurationMs.coerceAtLeast(10L),
+                    VibrationEffect.DEFAULT_AMPLITUDE,
+                )
+                vibrateEffect(vib, effect)
+            }
         }
     }
 
