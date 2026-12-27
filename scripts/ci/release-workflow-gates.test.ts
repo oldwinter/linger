@@ -1646,8 +1646,12 @@ describe("Release workflow & packaging static gates", () => {
     const releasePruneRun = releasePruneStep?.run ?? "";
     const packPruneRun = packPruneStep?.run ?? "";
 
+    // Verify Loop 1 restricts same-tag prior runs strictly to `event == "push"` (both API query and jq).
+    expect(releasePruneRun).toContain("-f event=push");
+    expect(releasePruneRun).toContain('.event == "push"');
+
     const releaseJqMatch =
-      /--arg version "\$match_version"[\s\S]*?--arg preserve_name "\$preserve_name" '([\s\S]*?)'/.exec(
+      /jq -rs[\s\S]*?--arg version "\$match_version"[\s\S]*?--arg preserve_name "\$preserve_name" '([\s\S]*?)'/.exec(
         releasePruneRun,
       );
     expect(
@@ -1664,10 +1668,10 @@ describe("Release workflow & packaging static gates", () => {
     ).toBeTruthy();
     const packJqFilter = packJqMatch?.[1] ?? "";
 
-    // Two concatenated JSON pages mimic `gh api --paginate` output, including compound prereleases.
-    const paginatedArtifactsJson = [
+    // Two concatenated JSON pages mimic `gh api --paginate` output, including compound prereleases & unversioned checksums.
+    const mixedPaginatedArtifactsJson = [
       JSON.stringify({
-        total_count: 19,
+        total_count: 21,
         artifacts: [
           { id: 101, name: "LingerX-0.15.0-macos-arm64.dmg", expired: false },
           {
@@ -1698,10 +1702,12 @@ describe("Release workflow & packaging static gates", () => {
             name: "android-infer-pack-base-arm64-1.2.3-0.15.0",
             expired: false,
           },
+          { id: 113, name: "macos-arm64.sha256", expired: false },
+          { id: 114, name: "linux-x64.sha256", expired: false },
         ],
       }),
       JSON.stringify({
-        total_count: 19,
+        total_count: 21,
         artifacts: [
           {
             id: 110,
@@ -1749,9 +1755,65 @@ describe("Release workflow & packaging static gates", () => {
       }),
     ].join("\n");
 
-    const runJqIds = (filter: string, args: string[]): number[] => {
-      const result = spawnSync("jq", ["-r", ...args, filter], {
-        input: paginatedArtifactsJson,
+    // Pure 0.15.0 run spread across two pages (page 1 has unversioned checksums; page 2 has 0.15.0 deliverables)
+    // proves slurped cross-page ownership verification cleans all 10/10 artifacts (7 versioned + 3 unversioned checksums).
+    const pure0150PaginatedJson = [
+      JSON.stringify({
+        total_count: 10,
+        artifacts: [
+          { id: 311, name: "macos-arm64.sha256", expired: false },
+          { id: 312, name: "linux-x64.sha256", expired: false },
+          { id: 313, name: "windows-setup.sha256", expired: false },
+          { id: 314, name: "LingerX-0.15.0-macos-arm64.dmg", expired: false },
+          {
+            id: 315,
+            name: "LingerX-0.15.0-macos-arm64.app.tar.gz",
+            expired: false,
+          },
+        ],
+      }),
+      JSON.stringify({
+        total_count: 10,
+        artifacts: [
+          { id: 316, name: "LingerX-0.15.0-linux-x64.tar.gz", expired: false },
+          {
+            id: 317,
+            name: "LingerX-0.15.0-windows-x64-setup.exe",
+            expired: false,
+          },
+          {
+            id: 318,
+            name: "LingerX-0.15.0-windows-x64-portable.zip",
+            expired: false,
+          },
+          { id: 319, name: "LingerX-0.15.0-android-arm64.apk", expired: false },
+          {
+            id: 320,
+            name: "android-infer-pack-base-arm64-0.15.0",
+            expired: false,
+          },
+        ],
+      }),
+    ].join("\n");
+
+    const checksumOnlyJson = JSON.stringify({
+      total_count: 3,
+      artifacts: [
+        { id: 331, name: "macos-arm64.sha256", expired: false },
+        { id: 332, name: "linux-x64.sha256", expired: false },
+        { id: 333, name: "windows-setup.sha256", expired: false },
+      ],
+    });
+
+    const runJqIds = (
+      filter: string,
+      args: string[],
+      input = mixedPaginatedArtifactsJson,
+      slurp = false,
+    ): number[] => {
+      const flags = slurp ? ["-rs"] : ["-r"];
+      const result = spawnSync("jq", [...flags, ...args, filter], {
+        input,
         encoding: "utf8",
       });
       expect(result.error).toBeUndefined();
@@ -1765,69 +1827,89 @@ describe("Release workflow & packaging static gates", () => {
 
     // 2a. Current run on real publish: preserve exact android-infer-pack-base-arm64-0.15.0 (108) and dry-run summary (110).
     expect(
-      runJqIds(releaseJqFilter, [
-        "--arg",
-        "version",
-        "",
-        "--arg",
-        "preserve_name",
-        "android-infer-pack-base-arm64-0.15.0",
-      ]),
+      runJqIds(
+        releaseJqFilter,
+        [
+          "--arg",
+          "version",
+          "",
+          "--arg",
+          "preserve_name",
+          "android-infer-pack-base-arm64-0.15.0",
+        ],
+        mixedPaginatedArtifactsJson,
+        true,
+      ),
     ).toEqual([
-      101, 102, 103, 104, 105, 106, 107, 109, 201, 202, 203, 204, 205, 206, 207,
+      101, 102, 103, 104, 105, 106, 107, 109, 113, 114, 201, 202, 203, 204, 205,
+      206, 207,
     ]);
 
-    // 2b. Current run on dry-run (or same-tag prior completed run): prune all non-expired including 108.
+    // 2b. Current run on dry-run (or same-tag push prior run): prune all non-expired including 108 and 3 checksums.
     expect(
-      runJqIds(releaseJqFilter, [
-        "--arg",
-        "version",
-        "",
-        "--arg",
-        "preserve_name",
-        "",
-      ]),
+      runJqIds(
+        releaseJqFilter,
+        ["--arg", "version", "", "--arg", "preserve_name", ""],
+        mixedPaginatedArtifactsJson,
+        true,
+      ),
     ).toEqual([
-      101, 102, 103, 104, 105, 106, 107, 108, 109, 201, 202, 203, 204, 205, 206,
-      207,
+      101, 102, 103, 104, 105, 106, 107, 108, 109, 113, 114, 201, 202, 203, 204,
+      205, 206, 207,
     ]);
 
-    // 2c. Prior completed run (version-scoped Loop 2) for 0.15.0:
-    //     MUST delete 0.15.0 deliverables + 108, and MUST NOT touch compound prerelease 1.2.3-0.15.0 (109, 206) or 0.15.0-macos-1 (207)!
+    // 2c. Mixed-version prior run for 0.15.0: deletes ONLY exact 0.15.0 versioned artifacts,
+    //     MUST NOT touch compound prerelease 1.2.3-0.15.0 (109, 206), 0.15.0-macos-1 (207), or unowned checksums (107, 113, 114)!
     expect(
-      runJqIds(releaseJqFilter, [
-        "--arg",
-        "version",
-        "0.15.0",
-        "--arg",
-        "preserve_name",
-        "",
-      ]),
+      runJqIds(
+        releaseJqFilter,
+        ["--arg", "version", "0.15.0", "--arg", "preserve_name", ""],
+        mixedPaginatedArtifactsJson,
+        true,
+      ),
     ).toEqual([101, 102, 103, 104, 105, 106, 108]);
 
-    // 2d. Version-scoped Loop 2 for compound prerelease 1.2.3-0.15.0: matches ONLY 109 & 206, never 0.15.0.
+    // 2d. Pure 0.15.0 prior run across paginated pages: version ownership verified -> cleans all 10/10 including 3 unversioned checksums!
     expect(
-      runJqIds(releaseJqFilter, [
-        "--arg",
-        "version",
-        "1.2.3-0.15.0",
-        "--arg",
-        "preserve_name",
-        "",
-      ]),
+      runJqIds(
+        releaseJqFilter,
+        ["--arg", "version", "0.15.0", "--arg", "preserve_name", ""],
+        pure0150PaginatedJson,
+        true,
+      ),
+    ).toEqual([311, 312, 313, 314, 315, 316, 317, 318, 319, 320]);
+
+    // 2e. Checksum-only run with no versioned ownership proof: strictly skips all 3 unversioned checksums!
+    expect(
+      runJqIds(
+        releaseJqFilter,
+        ["--arg", "version", "0.15.0", "--arg", "preserve_name", ""],
+        checksumOnlyJson,
+        true,
+      ),
+    ).toEqual([]);
+
+    // 2f. Version-scoped Loop 2 for compound prerelease 1.2.3-0.15.0: matches ONLY 109 & 206, never 0.15.0.
+    expect(
+      runJqIds(
+        releaseJqFilter,
+        ["--arg", "version", "1.2.3-0.15.0", "--arg", "preserve_name", ""],
+        mixedPaginatedArtifactsJson,
+        true,
+      ),
     ).toEqual([109, 206]);
 
-    // 2e. publish-android-infer-pack post-publish cleanup for 0.15.0: deletes ONLY 108, never 1.2.3-0.15.0 (109).
+    // 2g. publish-android-infer-pack post-publish cleanup for 0.15.0: deletes ONLY 108, never 1.2.3-0.15.0 (109).
     expect(runJqIds(packJqFilter, ["--arg", "version", "0.15.0"])).toEqual([
       108,
     ]);
 
-    // 2f. publish-android-infer-pack post-publish cleanup for 1.2.3-0.15.0: deletes ONLY 109, never 0.15.0 (108).
+    // 2h. publish-android-infer-pack post-publish cleanup for 1.2.3-0.15.0: deletes ONLY 109, never 0.15.0 (108).
     expect(
       runJqIds(packJqFilter, ["--arg", "version", "1.2.3-0.15.0"]),
     ).toEqual([109]);
 
-    // 2g. publish-android-infer-pack fails closed when version is empty.
+    // 2i. publish-android-infer-pack fails closed when version is empty.
     expect(runJqIds(packJqFilter, ["--arg", "version", ""])).toEqual([]);
 
     // 3. Execute the REAL bash prune & cleanup steps end-to-end with stubbed gh/timeout/rm + real jq.
@@ -1861,6 +1943,7 @@ describe("Release workflow & packaging static gates", () => {
       string,
       Array<{ id: number; name: string; expired: boolean }>
     > = {
+      // Current run 500 (push tag v0.15.0)
       "500": [
         { id: 501, name: "LingerX-0.15.0-macos-arm64.dmg", expired: false },
         { id: 502, name: "LingerX-0.15.0-android-arm64.apk", expired: false },
@@ -1881,6 +1964,7 @@ describe("Release workflow & packaging static gates", () => {
           expired: true,
         },
       ],
+      // Prior same-tag push run 400 (event=push on v0.15.0) -> fully cleaned including 3 checksums
       "400": [
         { id: 401, name: "LingerX-0.15.0-android-arm64.apk", expired: false },
         {
@@ -1893,31 +1977,68 @@ describe("Release workflow & packaging static gates", () => {
           name: "release-dry-run-verification-0.15.0",
           expired: false,
         },
+        { id: 404, name: "macos-arm64.sha256", expired: false },
+        { id: 405, name: "linux-x64.sha256", expired: false },
+        { id: 406, name: "windows-setup.sha256", expired: false },
       ],
+      // Prior same-tag workflow_dispatch run 450 (ref=v0.15.0, event=workflow_dispatch, version=1.2.3-0.15.0!) -> MUST have 0 deletions!
+      "450": [
+        {
+          id: 451,
+          name: "LingerX-1.2.3-0.15.0-macos-arm64.dmg",
+          expired: false,
+        },
+        {
+          id: 452,
+          name: "android-infer-pack-base-arm64-1.2.3-0.15.0",
+          expired: false,
+        },
+        { id: 453, name: "macos-arm64.sha256", expired: false },
+        { id: 454, name: "linux-x64.sha256", expired: false },
+        { id: 455, name: "windows-setup.sha256", expired: false },
+      ],
+      // Prior cross-ref workflow_dispatch run 300 exclusively for 0.15.0 -> cleans ALL 10/10 (7 versioned + 3 checksums)!
       "300": [
         { id: 301, name: "LingerX-0.15.0-macos-arm64.dmg", expired: false },
         {
           id: 302,
+          name: "LingerX-0.15.0-macos-arm64.app.tar.gz",
+          expired: false,
+        },
+        { id: 303, name: "LingerX-0.15.0-linux-x64.tar.gz", expired: false },
+        {
+          id: 304,
+          name: "LingerX-0.15.0-windows-x64-setup.exe",
+          expired: false,
+        },
+        {
+          id: 305,
+          name: "LingerX-0.15.0-windows-x64-portable.zip",
+          expired: false,
+        },
+        { id: 306, name: "LingerX-0.15.0-android-arm64.apk", expired: false },
+        {
+          id: 307,
           name: "android-infer-pack-base-arm64-0.15.0",
           expired: false,
         },
-        {
-          id: 303,
-          name: "android-infer-pack-base-arm64-0.15.0-rc.1",
-          expired: false,
-        },
-        { id: 304, name: "LingerX-0.14.9-android-arm64.apk", expired: false },
-        {
-          id: 305,
-          name: "android-infer-pack-base-arm64-1.2.3-0.15.0",
-          expired: false,
-        },
-        {
-          id: 306,
-          name: "LingerX-1.2.3-0.15.0-macos-arm64.dmg",
-          expired: false,
-        },
+        { id: 308, name: "macos-arm64.sha256", expired: false },
+        { id: 309, name: "linux-x64.sha256", expired: false },
+        { id: 310, name: "windows-setup.sha256", expired: false },
       ],
+      // Prior workflow_dispatch run 350 for 0.14.9 + unversioned checksum -> 0 deletions!
+      "350": [
+        { id: 351, name: "LingerX-0.14.9-android-arm64.apk", expired: false },
+        {
+          id: 352,
+          name: "android-infer-pack-base-arm64-0.14.9",
+          expired: false,
+        },
+        { id: 353, name: "windows-setup.sha256", expired: false },
+      ],
+      // Prior run 360 with only unversioned checksum (no version ownership proof) -> 0 deletions!
+      "360": [{ id: 361, name: "windows-setup.sha256", expired: false }],
+      // Dry-run 600
       "600": [
         {
           id: 601,
@@ -1935,6 +2056,7 @@ describe("Release workflow & packaging static gates", () => {
           expired: false,
         },
       ],
+      // Non-publish 700
       "700": [
         { id: 701, name: "LingerX-0.15.0-android-arm64.apk", expired: false },
         {
@@ -1970,12 +2092,14 @@ describe("Release workflow & packaging static gates", () => {
         'fail_runs_rc="${FAKE_GH_FAIL_RUNS_RC:-0}"',
         "is_delete=0",
         "has_tag_branch=0",
+        "has_push_event=0",
         'endpoint=""',
         'for arg in "$@"; do',
         '  endpoint="$arg"',
         '  case "$arg" in',
         "    DELETE) is_delete=1 ;;",
         "    branch=v0.15.0) has_tag_branch=1 ;;",
+        "    event=push) has_push_event=1 ;;",
         "  esac",
         "done",
         'if [ "$is_delete" -eq 1 ]; then',
@@ -2011,11 +2135,13 @@ describe("Release workflow & packaging static gates", () => {
         '      exit "$fail_runs_rc"',
         "    fi",
         '    if [ "$has_tag_branch" -eq 1 ]; then',
-        '      printf "RUNS:tag\\n" >>"$log_path"',
-        '      printf \'{"workflow_runs":[{"id":500},{"id":400}]}\\n\'',
+        '      printf "RUNS:tag:event_push=%s\\n" "$has_push_event" >>"$log_path"',
+        // Intentionally return BOTH push (400) AND workflow_dispatch (450) on branch=v0.15.0
+        // to prove jq defense-in-depth rejects workflow_dispatch (450) from Loop 1 even if an API response included it!
+        '      printf \'{"workflow_runs":[{"id":500,"event":"push"},{"id":400,"event":"push"},{"id":450,"event":"workflow_dispatch"}]}\\n\'',
         "    else",
         '      printf "RUNS:all\\n" >>"$log_path"',
-        '      printf \'{"workflow_runs":[{"id":500},{"id":400},{"id":300}]}\\n\'',
+        '      printf \'{"workflow_runs":[{"id":500,"event":"push"},{"id":400,"event":"push"},{"id":450,"event":"workflow_dispatch"},{"id":300,"event":"workflow_dispatch"},{"id":350,"event":"workflow_dispatch"},{"id":360,"event":"workflow_dispatch"}]}\\n\'',
         "    fi",
         "    ;;",
         "  *)",
@@ -2073,8 +2199,12 @@ describe("Release workflow & packaging static gates", () => {
         .map((e) => Number(e.slice("DELETE:".length)))
         .sort((a, b) => a - b);
 
-    // 3a. Real push release: preserves current run's infer-pack (504), prunes prior runs' stale 0.15.0 artifacts (401, 402, 301, 302),
-    //     and leaves compound prerelease 1.2.3-0.15.0 (305, 306), 0.15.0-rc.1 (303), and 0.14.9 (304) untouched!
+    // 3a. Real push release:
+    //     - Run 500 (current): deletes 501-503, preserves infer-pack (504) & dry-run summary (505).
+    //     - Run 400 (same-tag push): deletes 401, 402, 404, 405, 406 (including 3 checksums), preserves 403.
+    //     - Run 450 (same-tag workflow_dispatch for 1.2.3-0.15.0!): strictly 0 deletions (451-455 ALL untouched!).
+    //     - Run 300 (cross-ref workflow_dispatch exclusively for 0.15.0): deletes ALL 10/10 (301-310 including 3 checksums!).
+    //     - Run 350 (0.14.9) & Run 360 (unowned checksum): strictly 0 deletions!
     const realReleaseRes = runStepScript(releasePruneRun, {
       EVENT_NAME: "push",
       RELEASE_TAG: "v0.15.0",
@@ -2084,17 +2214,24 @@ describe("Release workflow & packaging static gates", () => {
       RUN_ID: "500",
     });
     expect(realReleaseRes.status, realReleaseRes.stderr).toBe(0);
+    expect(realReleaseRes.events).toContain("RUNS:tag:event_push=1");
     expect(deletedIds(realReleaseRes.events)).toEqual([
-      301, 302, 401, 402, 501, 502, 503,
+      301, 302, 303, 304, 305, 306, 307, 308, 309, 310, 401, 402, 404, 405, 406,
+      501, 502, 503,
     ]);
-    expect(deletedIds(realReleaseRes.events)).not.toContain(504);
-    expect(deletedIds(realReleaseRes.events)).not.toContain(505);
-    expect(deletedIds(realReleaseRes.events)).not.toContain(303);
-    expect(deletedIds(realReleaseRes.events)).not.toContain(304);
-    expect(deletedIds(realReleaseRes.events)).not.toContain(305);
-    expect(deletedIds(realReleaseRes.events)).not.toContain(306);
+    for (const preserved of [
+      351, 352, 353, 361, 403, 451, 452, 453, 454, 455, 504, 505, 506,
+    ]) {
+      expect(
+        deletedIds(realReleaseRes.events),
+        `artifact ${preserved} must NOT be deleted`,
+      ).not.toContain(preserved);
+    }
     expect(realReleaseRes.stdout).toContain(
       "Pruned 3/3 staging artifact(s) from run 500.",
+    );
+    expect(realReleaseRes.stdout).toContain(
+      "Pruned 10/10 staging artifact(s) from run 300.",
     );
 
     // 3b. Dry-run release: prunes current run's infer-pack (602) and skips prior-run cleanup.
@@ -2237,10 +2374,10 @@ describe("Release workflow & packaging static gates", () => {
       "::warning::Failed to delete staging artifact 502 from run 500 (exit 124)",
     );
     expect(releasePartialDeleteRes.stdout).toContain(
-      "::warning::Pruned 2/3 staging artifact(s) from run 500 (1 failed).",
+      "::warning::Pruned 2/3 staging artifact(s) from run 500 (1 failed, 0 skipped).",
     );
     expect(releasePartialDeleteRes.stdout).toContain(
-      "::warning::Failed to list prior completed runs for tag v0.15.0 (exit 124).",
+      "::warning::Failed to list prior completed push runs for tag v0.15.0 (exit 124).",
     );
     expect(releasePartialDeleteRes.stdout).toContain(
       "::warning::Failed to list prior completed workflow runs (exit 124).",
@@ -2258,7 +2395,192 @@ describe("Release workflow & packaging static gates", () => {
       "::warning::Failed to delete staging artifact 504 from run 500 (exit 124)",
     );
     expect(packPruneWarnRes.stdout).toContain(
-      "::warning::Pruned 0/1 android-infer-pack staging artifact(s) from run 500 (1 failed).",
+      "::warning::Pruned 0/1 android-infer-pack staging artifact(s) from run 500 (1 failed, 0 skipped).",
     );
   });
+
+  it(
+    "executes release staging artifact DELETEs with bounded parallelism and enforces the best-effort time budget",
+    { timeout: 15_000 },
+    () => {
+      const releaseYml = readWorkflow(".github/workflows/release.yml");
+      const releasePruneRun =
+        (releaseYml.jobs?.release?.steps ?? []).find(
+          (step) => step.name === "Prune published staging artifacts",
+        )?.run ?? "";
+      expect(releasePruneRun).toBeTruthy();
+
+      const simRoot = makeTempDir("linger-release-prune-parallel-");
+      const fakeBinDir = path.join(simRoot, "bin");
+      const fixturesDir = path.join(simRoot, "fixtures");
+      mkdirSync(fakeBinDir, { recursive: true });
+      mkdirSync(fixturesDir, { recursive: true });
+      const bashBin = existsSync("/bin/bash") ? "/bin/bash" : "bash";
+
+      const fakeTimeoutPath = path.join(fakeBinDir, "timeout");
+      writeFileSync(fakeTimeoutPath, '#!/bin/sh\nshift\nexec "$@"\n', "utf8");
+      chmodSync(fakeTimeoutPath, 0o755);
+
+      // Run 800 has 16 deletable artifacts (mirrors 9 current + 7 prior slow DELETEs).
+      const slowArtifacts = Array.from({ length: 16 }, (_, idx) => ({
+        id: 801 + idx,
+        name: `LingerX-0.15.0-macos-arm64.dmg`,
+        expired: false,
+      }));
+      writeFileSync(
+        path.join(fixturesDir, "800.json"),
+        `${JSON.stringify({ artifacts: slowArtifacts })}\n`,
+        "utf8",
+      );
+
+      // Run 850 has 8 artifacts to exercise graceful time-budget cutoff.
+      const budgetArtifacts = Array.from({ length: 8 }, (_, idx) => ({
+        id: 851 + idx,
+        name: `LingerX-0.15.0-linux-x64.tar.gz`,
+        expired: false,
+      }));
+      writeFileSync(
+        path.join(fixturesDir, "850.json"),
+        `${JSON.stringify({ artifacts: budgetArtifacts })}\n`,
+        "utf8",
+      );
+
+      // Fake gh sleeps on DELETE and tracks active inflight markers to prove bounded concurrency <= 4 and >= 2.
+      const fakeGhPath = path.join(fakeBinDir, "gh");
+      writeFileSync(
+        fakeGhPath,
+        [
+          "#!/bin/sh",
+          "set -eu",
+          'log_path="$FAKE_GH_LOG"',
+          'active_dir="$FAKE_GH_ACTIVE_DIR"',
+          'delay="${FAKE_GH_DELETE_DELAY:-0.25}"',
+          'fail_csv="${FAKE_GH_FAIL_IDS:-}"',
+          "is_delete=0",
+          'endpoint=""',
+          'for arg in "$@"; do',
+          '  endpoint="$arg"',
+          '  if [ "$arg" = "DELETE" ]; then is_delete=1; fi',
+          "done",
+          'if [ "$is_delete" -eq 1 ]; then',
+          '  id="${endpoint##*/}"',
+          '  marker="$active_dir/$id.$$"',
+          '  : >"$marker"',
+          '  inflight=$(ls -1 "$active_dir" 2>/dev/null | wc -l | tr -d " ")',
+          '  printf "INFLIGHT:%s:%s\\n" "$id" "$inflight" >>"$log_path"',
+          '  sleep "$delay"',
+          '  rm -f "$marker"',
+          '  printf "DELETE:%s\\n" "$id" >>"$log_path"',
+          '  case ",$fail_csv," in',
+          '    *",$id,"*) exit 124 ;;',
+          "  esac",
+          "  exit 0",
+          "fi",
+          'case "$endpoint" in',
+          "  */actions/runs/*/artifacts*)",
+          '    run_part="${endpoint#*/actions/runs/}"',
+          '    run_id="${run_part%%/artifacts*}"',
+          '    cat "$FAKE_GH_FIXTURES_DIR/$run_id.json"',
+          "    ;;",
+          "  *)",
+          '    printf "unexpected gh endpoint: %s\\n" "$endpoint" >&2',
+          "    exit 1",
+          "    ;;",
+          "esac",
+        ].join("\n"),
+        "utf8",
+      );
+      chmodSync(fakeGhPath, 0o755);
+
+      // 1. 16 slow DELETEs (0.25s each => 4.0s serial) finish in ~1.0s under default bounded parallelism (4),
+      //    never exceed concurrency 4, run concurrently (>= 2), and report exact 14/16 (2 failed, 0 skipped).
+      const parallelActiveDir = path.join(simRoot, "active-800");
+      mkdirSync(parallelActiveDir, { recursive: true });
+      const parallelLog = path.join(simRoot, "parallel-800.log");
+      writeFileSync(parallelLog, "", "utf8");
+      const startedAt = Date.now();
+      const parallelRes = spawnSync(bashBin, ["-c", releasePruneRun], {
+        cwd: simRoot,
+        encoding: "utf8",
+        env: {
+          PATH: `${fakeBinDir}:${process.env.PATH ?? "/usr/bin:/bin"}`,
+          GITHUB_REPOSITORY: "oldwinter/linger",
+          GH_TOKEN: "dummy",
+          EVENT_NAME: "workflow_dispatch",
+          RELEASE_TAG: "v0.15.0",
+          RELEASE_VERSION: "0.15.0",
+          RELEASE_PUBLISH: "false",
+          RELEASE_DRY_RUN: "true",
+          RUN_ID: "800",
+          FAKE_GH_LOG: parallelLog,
+          FAKE_GH_ACTIVE_DIR: parallelActiveDir,
+          FAKE_GH_FIXTURES_DIR: fixturesDir,
+          FAKE_GH_DELETE_DELAY: "0.25",
+          FAKE_GH_FAIL_IDS: "805,812",
+        },
+      });
+      const elapsedMs = Date.now() - startedAt;
+      expect(parallelRes.status, parallelRes.stderr).toBe(0);
+      // 16 * 250ms serial would be >= 4000ms; 4-way bounded parallel runs in 4 waves (~1000ms).
+      expect(elapsedMs).toBeLessThan(3000);
+      const parallelEvents = readFileSync(parallelLog, "utf8")
+        .split(/\r?\n/)
+        .filter(Boolean);
+      const maxInflight = Math.max(
+        ...parallelEvents
+          .filter((line) => line.startsWith("INFLIGHT:"))
+          .map((line) => Number(line.split(":")[2] ?? 0)),
+      );
+      expect(maxInflight).toBeGreaterThanOrEqual(2);
+      expect(maxInflight).toBeLessThanOrEqual(4);
+      expect(parallelRes.stdout).toContain(
+        "::warning::Failed to delete staging artifact 805 from run 800 (exit 124)",
+      );
+      expect(parallelRes.stdout).toContain(
+        "::warning::Failed to delete staging artifact 812 from run 800 (exit 124)",
+      );
+      expect(parallelRes.stdout).toContain(
+        "::warning::Pruned 14/16 staging artifact(s) from run 800 (2 failed, 0 skipped).",
+      );
+
+      // 2. Time-budget guard stops gracefully BEFORE hitting the step timeout and still exits 0.
+      const budgetActiveDir = path.join(simRoot, "active-850");
+      mkdirSync(budgetActiveDir, { recursive: true });
+      const budgetLog = path.join(simRoot, "budget-850.log");
+      writeFileSync(budgetLog, "", "utf8");
+      const budgetRes = spawnSync(bashBin, ["-c", releasePruneRun], {
+        cwd: simRoot,
+        encoding: "utf8",
+        env: {
+          PATH: `${fakeBinDir}:${process.env.PATH ?? "/usr/bin:/bin"}`,
+          GITHUB_REPOSITORY: "oldwinter/linger",
+          GH_TOKEN: "dummy",
+          EVENT_NAME: "workflow_dispatch",
+          RELEASE_TAG: "v0.15.0",
+          RELEASE_VERSION: "0.15.0",
+          RELEASE_PUBLISH: "false",
+          RELEASE_DRY_RUN: "true",
+          RUN_ID: "850",
+          PRUNE_MAX_PARALLEL: "2",
+          PRUNE_BUDGET_SECONDS: "1",
+          FAKE_GH_LOG: budgetLog,
+          FAKE_GH_ACTIVE_DIR: budgetActiveDir,
+          FAKE_GH_FIXTURES_DIR: fixturesDir,
+          FAKE_GH_DELETE_DELAY: "0.6",
+        },
+      });
+      expect(budgetRes.status, budgetRes.stderr).toBe(0);
+      const budgetDeletes = readFileSync(budgetLog, "utf8")
+        .split(/\r?\n/)
+        .filter((line) => line.startsWith("DELETE:"));
+      expect(budgetDeletes.length).toBeGreaterThanOrEqual(2);
+      expect(budgetDeletes.length).toBeLessThan(8);
+      expect(budgetRes.stdout).toContain(
+        "::warning::Staging artifact cleanup reached 1s time budget during run 850; skipped ",
+      );
+      expect(budgetRes.stdout).toMatch(
+        /::warning::Pruned \d+\/8 staging artifact\(s\) from run 850 \(0 failed, [1-9]\d* skipped\)\./,
+      );
+    },
+  );
 });

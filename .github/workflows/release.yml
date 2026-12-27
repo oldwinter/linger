@@ -793,14 +793,48 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          budget_seconds="${PRUNE_BUDGET_SECONDS:-210}"
+          if ! [[ "$budget_seconds" =~ ^[1-9][0-9]*$ ]]; then
+            budget_seconds=210
+          fi
+          max_parallel="${PRUNE_MAX_PARALLEL:-4}"
+          if ! [[ "$max_parallel" =~ ^[1-9][0-9]*$ ]]; then
+            max_parallel=4
+          fi
+
+          remaining_budget_seconds() {
+            local rem=$((budget_seconds - SECONDS))
+            if [ "$rem" -lt 0 ]; then
+              rem=0
+            fi
+            printf '%s\n' "$rem"
+          }
+
+          call_timeout_seconds() {
+            local rem="$1"
+            if [ "$rem" -lt 30 ]; then
+              printf '%s\n' "$rem"
+            else
+              printf '30\n'
+            fi
+          }
+
           prune_run_artifacts() {
             local target_run_id="$1"
             local match_version="${2:-}"
             local preserve_name="${3:-}"
+            local rem
+            rem="$(remaining_budget_seconds)"
+            if [ "$rem" -le 0 ]; then
+              echo "::warning::Staging artifact cleanup reached ${budget_seconds}s time budget before run $target_run_id; skipping remaining cleanup."
+              return 0
+            fi
+            local list_timeout
+            list_timeout="$(call_timeout_seconds "$rem")"
             local artifacts_json=""
             local list_rc=0
             artifacts_json="$(
-              timeout 30s gh api --paginate \
+              timeout "${list_timeout}s" gh api --paginate \
                 "repos/$GITHUB_REPOSITORY/actions/runs/$target_run_id/artifacts?per_page=100"
             )" || list_rc=$?
             if [ "$list_rc" -ne 0 ]; then
@@ -810,28 +844,52 @@ jobs:
             local ids_output=""
             local jq_rc=0
             ids_output="$(
-              printf '%s\n' "$artifacts_json" | jq -r \
+              printf '%s\n' "$artifacts_json" | jq -rs \
                 --arg version "$match_version" \
                 --arg preserve_name "$preserve_name" '
-                  .artifacts[]?
+                  def is_target_versioned($v):
+                    .name == ("LingerX-" + $v + "-macos-arm64.dmg")
+                    or .name == ("LingerX-" + $v + "-macos-arm64.app.tar.gz")
+                    or .name == ("LingerX-" + $v + "-macos-arm64.app.tar.zst")
+                    or .name == ("LingerX-" + $v + "-macos-arm64-offline-full.dmg")
+                    or .name == ("LingerX-" + $v + "-linux-x64.tar.gz")
+                    or .name == ("LingerX-" + $v + "-linux-x64.tar.zst")
+                    or .name == ("LingerX-" + $v + "-linux-x64-offline-full.tar.zst")
+                    or .name == ("LingerX-" + $v + "-windows-x64-setup.exe")
+                    or .name == ("LingerX-" + $v + "-windows-x64-portable.zip")
+                    or .name == ("LingerX-" + $v + "-windows-x64-offline-full-setup.exe")
+                    or .name == ("LingerX-" + $v + "-android-arm64.apk")
+                    or .name == ("android-infer-pack-base-arm64-" + $v);
+                  def is_known_versioned:
+                    (.name | startswith("LingerX-"))
+                    or (.name | startswith("android-infer-pack-"))
+                    or (.name | startswith("release-dry-run-verification-"));
+                  def is_unversioned_checksum:
+                    .name == "macos-arm64.sha256"
+                    or .name == "linux-x64.sha256"
+                    or .name == "windows-setup.sha256";
+                  [ .[] | .artifacts[]? ] as $all
+                  | (
+                      $version != ""
+                      and ($all | any(is_target_versioned($version)))
+                      and (
+                        $all
+                        | all(
+                            (is_known_versioned | not)
+                            or is_target_versioned($version)
+                            or .name == ("release-dry-run-verification-" + $version)
+                          )
+                      )
+                    ) as $run_owned_by_version
+                  | $all[]
                   | select(
                       .expired == false
                       and (.name | startswith("release-dry-run-verification-") | not)
                       and ($preserve_name == "" or .name != $preserve_name)
                       and (
                         $version == ""
-                        or .name == ("LingerX-" + $version + "-macos-arm64.dmg")
-                        or .name == ("LingerX-" + $version + "-macos-arm64.app.tar.gz")
-                        or .name == ("LingerX-" + $version + "-macos-arm64.app.tar.zst")
-                        or .name == ("LingerX-" + $version + "-macos-arm64-offline-full.dmg")
-                        or .name == ("LingerX-" + $version + "-linux-x64.tar.gz")
-                        or .name == ("LingerX-" + $version + "-linux-x64.tar.zst")
-                        or .name == ("LingerX-" + $version + "-linux-x64-offline-full.tar.zst")
-                        or .name == ("LingerX-" + $version + "-windows-x64-setup.exe")
-                        or .name == ("LingerX-" + $version + "-windows-x64-portable.zip")
-                        or .name == ("LingerX-" + $version + "-windows-x64-offline-full-setup.exe")
-                        or .name == ("LingerX-" + $version + "-android-arm64.apk")
-                        or .name == ("android-infer-pack-base-arm64-" + $version)
+                        or is_target_versioned($version)
+                        or ($run_owned_by_version and is_unversioned_checksum)
                       )
                     )
                   | .id
@@ -848,23 +906,73 @@ jobs:
               ids+=("$artifact_id")
             done <<< "$ids_output"
             if [ "${#ids[@]}" -gt 0 ]; then
-              local deleted=0
-              local failed=0
-              local delete_rc
-              for artifact_id in "${ids[@]}"; do
-                delete_rc=0
-                timeout 30s gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact_id" >/dev/null || delete_rc=$?
-                if [ "$delete_rc" -eq 0 ]; then
-                  deleted=$((deleted + 1))
-                else
-                  failed=$((failed + 1))
-                  echo "::warning::Failed to delete staging artifact $artifact_id from run $target_run_id (exit $delete_rc)"
+              local result_dir
+              result_dir="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/linger-prune-XXXXXX")"
+              local batch_pids=()
+              local total="${#ids[@]}"
+              local idx=0
+              local skipped_budget=0
+              while [ "$idx" -lt "$total" ]; do
+                rem="$(remaining_budget_seconds)"
+                if [ "$rem" -le 0 ]; then
+                  skipped_budget=$((total - idx))
+                  break
+                fi
+                local del_timeout
+                del_timeout="$(call_timeout_seconds "$rem")"
+                batch_pids=()
+                local launched=0
+                while [ "$idx" -lt "$total" ] && [ "$launched" -lt "$max_parallel" ]; do
+                  artifact_id="${ids[$idx]}"
+                  (
+                    delete_rc=0
+                    timeout "${del_timeout}s" gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact_id" >/dev/null || delete_rc=$?
+                    if [ "$delete_rc" -eq 0 ]; then
+                      printf 'ok %s\n' "$artifact_id" >"$result_dir/$idx.res"
+                    else
+                      printf 'fail %s %s\n' "$artifact_id" "$delete_rc" >"$result_dir/$idx.res"
+                    fi
+                  ) &
+                  batch_pids+=("$!")
+                  idx=$((idx + 1))
+                  launched=$((launched + 1))
+                done
+                if [ "${#batch_pids[@]}" -gt 0 ]; then
+                  local pid
+                  for pid in "${batch_pids[@]}"; do
+                    wait "$pid" || true
+                  done
                 fi
               done
-              if [ "$failed" -gt 0 ]; then
-                echo "::warning::Pruned $deleted/${#ids[@]} staging artifact(s) from run $target_run_id ($failed failed)."
+              local deleted=0
+              local failed=0
+              local i res_file status res_id res_rc
+              for ((i = 0; i < idx; i++)); do
+                res_file="$result_dir/$i.res"
+                if [ -f "$res_file" ]; then
+                  status=""
+                  res_id=""
+                  res_rc=""
+                  read -r status res_id res_rc <"$res_file" || true
+                  if [ "$status" = "ok" ]; then
+                    deleted=$((deleted + 1))
+                  else
+                    failed=$((failed + 1))
+                    echo "::warning::Failed to delete staging artifact ${res_id:-${ids[$i]}} from run $target_run_id (exit ${res_rc:-1})"
+                  fi
+                else
+                  failed=$((failed + 1))
+                  echo "::warning::Failed to delete staging artifact ${ids[$i]} from run $target_run_id (no status recorded)"
+                fi
+              done
+              rm -rf "$result_dir"
+              if [ "$skipped_budget" -gt 0 ]; then
+                echo "::warning::Staging artifact cleanup reached ${budget_seconds}s time budget during run $target_run_id; skipped $skipped_budget remaining artifact(s)."
+              fi
+              if [ "$failed" -gt 0 ] || [ "$skipped_budget" -gt 0 ]; then
+                echo "::warning::Pruned $deleted/$total staging artifact(s) from run $target_run_id ($failed failed, $skipped_budget skipped)."
               else
-                echo "Pruned $deleted/${#ids[@]} staging artifact(s) from run $target_run_id."
+                echo "Pruned $deleted/$total staging artifact(s) from run $target_run_id."
               fi
             fi
           }
@@ -880,10 +988,16 @@ jobs:
             exit 0
           fi
 
+          rem="$(remaining_budget_seconds)"
+          if [ "$rem" -le 0 ]; then
+            echo "::warning::Staging artifact cleanup reached ${budget_seconds}s time budget; skipping prior-run artifact cleanup."
+            exit 0
+          fi
+          meta_timeout="$(call_timeout_seconds "$rem")"
           run_meta_json=""
           run_meta_rc=0
           run_meta_json="$(
-            timeout 30s gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID"
+            timeout "${meta_timeout}s" gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID"
           )" || run_meta_rc=$?
           if [ "$run_meta_rc" -ne 0 ]; then
             echo "::warning::Failed to fetch run metadata for run $RUN_ID (exit $run_meta_rc); skipping prior-run artifact cleanup."
@@ -901,30 +1015,42 @@ jobs:
 
           pruned_runs=" $RUN_ID "
           if [ "$EVENT_NAME" = push ]; then
+            rem="$(remaining_budget_seconds)"
+            if [ "$rem" -le 0 ]; then
+              echo "::warning::Staging artifact cleanup reached ${budget_seconds}s time budget; skipping prior-run artifact cleanup."
+              exit 0
+            fi
+            tag_runs_timeout="$(call_timeout_seconds "$rem")"
             tag_runs_json=""
             tag_runs_rc=0
             tag_runs_json="$(
-              timeout 30s gh api -X GET \
+              timeout "${tag_runs_timeout}s" gh api -X GET \
                 -f branch="$RELEASE_TAG" \
+                -f event=push \
                 -f status=completed \
                 -f per_page=20 \
                 "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow_id/runs"
             )" || tag_runs_rc=$?
             if [ "$tag_runs_rc" -ne 0 ]; then
-              echo "::warning::Failed to list prior completed runs for tag $RELEASE_TAG (exit $tag_runs_rc)."
+              echo "::warning::Failed to list prior completed push runs for tag $RELEASE_TAG (exit $tag_runs_rc)."
             else
               tag_run_ids=""
               tag_runs_jq_rc=0
               tag_run_ids="$(
                 printf '%s\n' "$tag_runs_json" \
                   | jq -r --arg run_id "$RUN_ID" \
-                    '.workflow_runs[]? | select((.id | tostring) != $run_id) | .id'
+                    '.workflow_runs[]? | select((.id | tostring) != $run_id and .event == "push") | .id'
               )" || tag_runs_jq_rc=$?
               if [ "$tag_runs_jq_rc" -ne 0 ]; then
-                echo "::warning::Failed to parse prior completed runs for tag $RELEASE_TAG (jq exit $tag_runs_jq_rc)."
+                echo "::warning::Failed to parse prior completed push runs for tag $RELEASE_TAG (jq exit $tag_runs_jq_rc)."
               else
                 while IFS= read -r prior_run_id; do
                   [ -n "$prior_run_id" ] || continue
+                  rem="$(remaining_budget_seconds)"
+                  if [ "$rem" -le 0 ]; then
+                    echo "::warning::Staging artifact cleanup reached ${budget_seconds}s time budget; skipping remaining prior-run cleanup."
+                    exit 0
+                  fi
                   prune_run_artifacts "$prior_run_id" "" ""
                   pruned_runs+="$prior_run_id "
                 done <<< "$tag_run_ids"
@@ -932,10 +1058,16 @@ jobs:
             fi
           fi
 
+          rem="$(remaining_budget_seconds)"
+          if [ "$rem" -le 0 ]; then
+            echo "::warning::Staging artifact cleanup reached ${budget_seconds}s time budget; skipping remaining prior-run cleanup."
+            exit 0
+          fi
+          all_runs_timeout="$(call_timeout_seconds "$rem")"
           all_runs_json=""
           all_runs_rc=0
           all_runs_json="$(
-            timeout 30s gh api -X GET \
+            timeout "${all_runs_timeout}s" gh api -X GET \
               -f status=completed \
               -f per_page=20 \
               "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow_id/runs"
@@ -958,6 +1090,11 @@ jobs:
                 case "$pruned_runs" in
                   *" $prior_run_id "*) continue ;;
                 esac
+                rem="$(remaining_budget_seconds)"
+                if [ "$rem" -le 0 ]; then
+                  echo "::warning::Staging artifact cleanup reached ${budget_seconds}s time budget; skipping remaining prior-run cleanup."
+                  exit 0
+                fi
                 prune_run_artifacts "$prior_run_id" "$RELEASE_VERSION" ""
               done <<< "$all_run_ids"
             fi
@@ -1063,10 +1200,42 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          budget_seconds="${PRUNE_BUDGET_SECONDS:-210}"
+          if ! [[ "$budget_seconds" =~ ^[1-9][0-9]*$ ]]; then
+            budget_seconds=210
+          fi
+          max_parallel="${PRUNE_MAX_PARALLEL:-4}"
+          if ! [[ "$max_parallel" =~ ^[1-9][0-9]*$ ]]; then
+            max_parallel=4
+          fi
+
+          remaining_budget_seconds() {
+            local rem=$((budget_seconds - SECONDS))
+            if [ "$rem" -lt 0 ]; then
+              rem=0
+            fi
+            printf '%s\n' "$rem"
+          }
+
+          call_timeout_seconds() {
+            local rem="$1"
+            if [ "$rem" -lt 30 ]; then
+              printf '%s\n' "$rem"
+            else
+              printf '30\n'
+            fi
+          }
+
+          rem="$(remaining_budget_seconds)"
+          if [ "$rem" -le 0 ]; then
+            echo "::warning::android-infer-pack cleanup reached ${budget_seconds}s time budget; skipping cleanup."
+            exit 0
+          fi
+          list_timeout="$(call_timeout_seconds "$rem")"
           artifacts_json=""
           list_rc=0
           artifacts_json="$(
-            timeout 30s gh api --paginate \
+            timeout "${list_timeout}s" gh api --paginate \
               "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts?per_page=100"
           )" || list_rc=$?
           if [ "$list_rc" -ne 0 ]; then
@@ -1096,22 +1265,69 @@ jobs:
             ids+=("$artifact_id")
           done <<< "$ids_output"
           if [ "${#ids[@]}" -gt 0 ]; then
-            deleted=0
-            failed=0
-            for artifact_id in "${ids[@]}"; do
-              delete_rc=0
-              timeout 30s gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact_id" >/dev/null || delete_rc=$?
-              if [ "$delete_rc" -eq 0 ]; then
-                deleted=$((deleted + 1))
-              else
-                failed=$((failed + 1))
-                echo "::warning::Failed to delete staging artifact $artifact_id from run $RUN_ID (exit $delete_rc)"
+            result_dir="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/linger-infer-prune-XXXXXX")"
+            batch_pids=()
+            total="${#ids[@]}"
+            idx=0
+            skipped_budget=0
+            while [ "$idx" -lt "$total" ]; do
+              rem="$(remaining_budget_seconds)"
+              if [ "$rem" -le 0 ]; then
+                skipped_budget=$((total - idx))
+                break
+              fi
+              del_timeout="$(call_timeout_seconds "$rem")"
+              batch_pids=()
+              launched=0
+              while [ "$idx" -lt "$total" ] && [ "$launched" -lt "$max_parallel" ]; do
+                artifact_id="${ids[$idx]}"
+                (
+                  delete_rc=0
+                  timeout "${del_timeout}s" gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact_id" >/dev/null || delete_rc=$?
+                  if [ "$delete_rc" -eq 0 ]; then
+                    printf 'ok %s\n' "$artifact_id" >"$result_dir/$idx.res"
+                  else
+                    printf 'fail %s %s\n' "$artifact_id" "$delete_rc" >"$result_dir/$idx.res"
+                  fi
+                ) &
+                batch_pids+=("$!")
+                idx=$((idx + 1))
+                launched=$((launched + 1))
+              done
+              if [ "${#batch_pids[@]}" -gt 0 ]; then
+                for pid in "${batch_pids[@]}"; do
+                  wait "$pid" || true
+                done
               fi
             done
-            if [ "$failed" -gt 0 ]; then
-              echo "::warning::Pruned $deleted/${#ids[@]} android-infer-pack staging artifact(s) from run $RUN_ID ($failed failed)."
+            deleted=0
+            failed=0
+            for ((i = 0; i < idx; i++)); do
+              res_file="$result_dir/$i.res"
+              if [ -f "$res_file" ]; then
+                status=""
+                res_id=""
+                res_rc=""
+                read -r status res_id res_rc <"$res_file" || true
+                if [ "$status" = "ok" ]; then
+                  deleted=$((deleted + 1))
+                else
+                  failed=$((failed + 1))
+                  echo "::warning::Failed to delete staging artifact ${res_id:-${ids[$i]}} from run $RUN_ID (exit ${res_rc:-1})"
+                fi
+              else
+                failed=$((failed + 1))
+                echo "::warning::Failed to delete staging artifact ${ids[$i]} from run $RUN_ID (no status recorded)"
+              fi
+            done
+            rm -rf "$result_dir"
+            if [ "$skipped_budget" -gt 0 ]; then
+              echo "::warning::android-infer-pack cleanup reached ${budget_seconds}s time budget during run $RUN_ID; skipped $skipped_budget remaining artifact(s)."
+            fi
+            if [ "$failed" -gt 0 ] || [ "$skipped_budget" -gt 0 ]; then
+              echo "::warning::Pruned $deleted/$total android-infer-pack staging artifact(s) from run $RUN_ID ($failed failed, $skipped_budget skipped)."
             else
-              echo "Pruned $deleted/${#ids[@]} android-infer-pack staging artifact(s) from run $RUN_ID."
+              echo "Pruned $deleted/$total android-infer-pack staging artifact(s) from run $RUN_ID."
             fi
           fi
 
