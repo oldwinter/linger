@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import {
   closeSync,
@@ -40,6 +40,8 @@ import {
   isPathWithinRoot,
   normalizePlatformPath,
 } from "../local-models-storage.js";
+import { normalizeWorkspacePath } from "../workspace-grants.js";
+import { planWindowsAppLaunch } from "./windows-app-launcher.js";
 import type {
   HerdrCoreWorktreePort,
   WorktreeCreateInput,
@@ -299,15 +301,29 @@ interface LedgerState {
   entries: Record<string, WorktreeInfo>;
 }
 
+export interface WorktreeRunAppCommandOptions {
+  readonly windowsVerbatimArguments?: boolean;
+}
+
+export interface HerdrCoreWorktreeFs {
+  readonly realpathSync?: (filePath: string) => string;
+  readonly statSync?: (filePath: string) => {
+    readonly isDirectory: () => boolean;
+    readonly isFile: () => boolean;
+  };
+}
+
 export interface HerdrCoreWorktreeServiceOptions {
   readonly stateDir?: string;
   readonly platform?: NodeJS.Platform;
   readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly fs?: HerdrCoreWorktreeFs;
   readonly openPath?: (directoryPath: string) => Promise<string>;
   readonly openWithXdg?: (directoryPath: string) => Promise<void>;
   readonly runAppCommand?: (
     command: string,
     args: readonly string[],
+    options?: WorktreeRunAppCommandOptions,
   ) => Promise<void>;
   readonly detectPr?: (dirReal: string) => Promise<WorktreePRInfo | null>;
   readonly getAllowedOpenRoots?: () => Promise<readonly string[]>;
@@ -631,16 +647,72 @@ async function defaultDetectPr(
   }
 }
 
+async function spawnDetachedWindowsExe(
+  command: string,
+  args: readonly string[],
+  env: NodeJS.ProcessEnv,
+): Promise<void> {
+  // detached: true sets DETACHED_PROCESS so console shims do not allocate a
+  // console window, while omitting windowsHide avoids forcing SW_HIDE onto
+  // the GUI editor's initial ShowWindow call.
+  await new Promise<void>((resolve, reject) => {
+    let settled = false;
+    const child = spawn(command, [...args], {
+      detached: true,
+      stdio: "ignore",
+      shell: false,
+      env,
+    });
+    const cleanup = (): void => {
+      child.off("error", onError);
+      child.off("spawn", onSpawn);
+    };
+    const onError = (error: Error): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(error);
+    };
+    const onSpawn = (): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      child.unref();
+      resolve();
+    };
+    child.once("error", onError);
+    child.once("spawn", onSpawn);
+  });
+}
+
 async function defaultRunAppCommand(
   command: string,
   args: readonly string[],
   env?: Readonly<Record<string, string | undefined>>,
+  options?: WorktreeRunAppCommandOptions,
+  platform: NodeJS.Platform = process.platform,
 ): Promise<void> {
+  const effectiveEnv: NodeJS.ProcessEnv = env ? { ...env } : process.env;
+  // Direct Windows GUI executables (Code.exe / Cursor.exe) stay open until the
+  // user closes the editor, so spawn them detached instead of waiting for exit
+  // under LAUNCH_TIMEOUT_MS (which would terminate the freshly opened window).
+  if (
+    platform === "win32" &&
+    !options?.windowsVerbatimArguments &&
+    command.toLowerCase().endsWith(".exe")
+  ) {
+    await spawnDetachedWindowsExe(command, args, effectiveEnv);
+    return;
+  }
   await execFileAsync(command, [...args], {
     timeout: LAUNCH_TIMEOUT_MS,
     maxBuffer: 64 * 1024,
-    env: env ?? process.env,
+    env: effectiveEnv,
     windowsHide: true,
+    shell: false,
+    ...(options?.windowsVerbatimArguments
+      ? { windowsVerbatimArguments: true }
+      : {}),
   });
 }
 
@@ -653,6 +725,22 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+function formatAppLaunchFailureDetail(error: unknown): string {
+  const stderr =
+    typeof error === "object" &&
+    error !== null &&
+    "stderr" in error &&
+    typeof error.stderr === "string"
+      ? error.stderr.trim()
+      : "";
+  const raw = stderr || errorMessage(error).trim();
+  const singleLine = raw.replace(/\s+/gu, " ").trim();
+  if (!singleLine) return "";
+  return singleLine.length > 240
+    ? `${singleLine.slice(0, 237)}...`
+    : singleLine;
+}
+
 /**
  * Manages Git worktrees, confined workspace/diff inspection (reusing
  * `workspace-inspector` primitives), and allowlisted local IDE/Finder opening
@@ -662,11 +750,17 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
   readonly #stateDir: string | undefined;
   readonly #platform: NodeJS.Platform;
   readonly #env: Readonly<Record<string, string | undefined>>;
+  readonly #realpathSync: (filePath: string) => string;
+  readonly #statSync: (filePath: string) => {
+    readonly isDirectory: () => boolean;
+    readonly isFile: () => boolean;
+  };
   readonly #openPath: ((directoryPath: string) => Promise<string>) | undefined;
   readonly #openWithXdg: ((directoryPath: string) => Promise<void>) | undefined;
   readonly #runAppCommand: (
     command: string,
     args: readonly string[],
+    options?: WorktreeRunAppCommandOptions,
   ) => Promise<void>;
   readonly #detectPr: (dirReal: string) => Promise<WorktreePRInfo | null>;
   readonly #getAllowedOpenRoots: (() => Promise<readonly string[]>) | undefined;
@@ -676,16 +770,42 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
     this.#stateDir = options.stateDir?.trim() || undefined;
     this.#platform = options.platform ?? process.platform;
     this.#env = options.env ?? process.env;
+    this.#realpathSync = options.fs?.realpathSync ?? realpathSync;
+    this.#statSync = options.fs?.statSync ?? statSync;
     this.#openPath = options.openPath;
     this.#openWithXdg = options.openWithXdg;
     this.#runAppCommand =
       options.runAppCommand ??
-      ((command, args) => defaultRunAppCommand(command, args, this.#env));
+      ((command, args, runOptions) =>
+        defaultRunAppCommand(
+          command,
+          args,
+          this.#env,
+          runOptions,
+          this.#platform,
+        ));
     this.#detectPr =
       options.detectPr ??
       ((dirReal) => defaultDetectPr(dirReal, this.#env, this.#platform));
     this.#getAllowedOpenRoots = options.getAllowedOpenRoots;
     this.#now = options.now ?? (() => new Date());
+  }
+
+  #tryRealpathForPlatform(rawPath: string): string {
+    try {
+      return this.#realpathSync(rawPath);
+    } catch {
+      const pathApi = this.#platform === "win32" ? path.win32 : path.posix;
+      return pathApi.resolve(rawPath);
+    }
+  }
+
+  #isFile(candidatePath: string): boolean {
+    try {
+      return this.#statSync(candidatePath).isFile();
+    } catch {
+      return false;
+    }
   }
 
   async #runGit(
@@ -1820,7 +1940,10 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
 
     let realPath: string;
     try {
-      realPath = normalizePlatformPath(realpathSync(rawPath), this.#platform);
+      realPath = normalizePlatformPath(
+        this.#realpathSync(rawPath),
+        this.#platform,
+      );
     } catch {
       return {
         ok: false,
@@ -1840,7 +1963,7 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
       };
     }
     try {
-      if (!statSync(realPath).isDirectory()) {
+      if (!this.#statSync(realPath).isDirectory()) {
         return {
           ok: false,
           code: "INVALID_PATH",
@@ -1873,7 +1996,7 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
       };
     }
 
-    const cleanDir = normalizePlatformPath(realPath, this.#platform);
+    const cleanDir = normalizeWorkspacePath(realPath, this.#platform);
     return this.#launchAllowedApp(request.app, cleanDir);
   }
 
@@ -1885,7 +2008,7 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
         return;
       }
       const resolved = normalizePlatformPath(
-        tryRealpath(trimmed),
+        this.#tryRealpathForPlatform(trimmed),
         this.#platform,
       );
       // Never allow broad system/home/tmp/credential roots (such as a terminal
@@ -1994,6 +2117,46 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
             message: `${macAppName} is not installed or could not open the folder.`,
           };
         }
+      }
+    }
+
+    if (this.#platform === "win32") {
+      const plan = planWindowsAppLaunch(app, cleanDir, {
+        env: this.#env,
+        isFile: (candidate) => this.#isFile(candidate),
+      });
+      if (!plan.ok) {
+        return {
+          ok: false,
+          code: plan.code === "APP_NOT_FOUND" ? "APP_NOT_FOUND" : "OPEN_FAILED",
+          message: plan.message,
+        };
+      }
+      try {
+        if (plan.kind === "batch") {
+          await this.#runAppCommand(plan.command, plan.args, {
+            windowsVerbatimArguments: true,
+          });
+        } else {
+          await this.#runAppCommand(plan.command, plan.args);
+        }
+        return { ok: true };
+      } catch (error) {
+        if (isCommandMissingError(error)) {
+          return {
+            ok: false,
+            code: "APP_NOT_FOUND",
+            message: `${macAppName} (${cliBin}) is not installed or could not open the folder.`,
+          };
+        }
+        const detail = formatAppLaunchFailureDetail(error);
+        return {
+          ok: false,
+          code: "OPEN_FAILED",
+          message: detail
+            ? `${macAppName} (${cliBin}) could not open the folder: ${detail}`
+            : `${macAppName} (${cliBin}) could not open the folder.`,
+        };
       }
     }
 
