@@ -394,7 +394,7 @@ describe("LingerX release.yml lightweight control runner routing & hygiene", () 
   it("verifies tools and cleans infer-pack staging in publish-android-infer-pack, prepare, and prune-caches", () => {
     const { parsed } = readReleaseWorkflow();
 
-    // publish-android-infer-pack preflight + always() cleanup
+    // publish-android-infer-pack preflight + post-publish prune + always() cleanup
     const packSteps = parsed.jobs?.["publish-android-infer-pack"]?.steps ?? [];
     const packPreflightIdx = packSteps.findIndex(
       (step) => step.name === "Verify release runner tools and clean staging",
@@ -402,13 +402,104 @@ describe("LingerX release.yml lightweight control runner routing & hygiene", () 
     const packDownloadIdx = packSteps.findIndex((step) =>
       String(step.uses ?? "").startsWith("actions/download-artifact@"),
     );
+    const packPublishIdx = packSteps.findIndex(
+      (step) =>
+        step.name ===
+        "Publish signed infer_pack_base_arm64 Split APK to companion packs tag",
+    );
+    const packPruneIdx = packSteps.findIndex(
+      (step) =>
+        step.name === "Prune published android-infer-pack staging artifact",
+    );
     const packCleanupIdx = packSteps.findIndex(
       (step) => step.name === "Clean up infer-pack staging artifacts",
     );
     expect(packPreflightIdx).toBe(0);
     expect(packDownloadIdx).toBeGreaterThan(packPreflightIdx);
+    expect(packPublishIdx).toBeGreaterThan(packDownloadIdx);
+    expect(packPruneIdx).toBeGreaterThan(packPublishIdx);
+    expect(packSteps[packPruneIdx]?.if).toBeUndefined();
     expect(packCleanupIdx).toBe(packSteps.length - 1);
+    expect(packCleanupIdx).toBeGreaterThan(packPruneIdx);
     expect(packSteps[packCleanupIdx]?.if).toBe("always()");
+
+    const bashBin = existsSync("/bin/bash") ? "/bin/bash" : "bash";
+    const packPreflightScript = packSteps[packPreflightIdx]?.run ?? "";
+
+    // Missing jq fails fast in publish-android-infer-pack preflight.
+    const packMissingJqRoot = makeTempDir("linger-infer-pack-missing-jq-");
+    const packMissingJqBin = createFakeBinDir(packMissingJqRoot, {
+      gh: "#!/bin/sh\nexit 0\n",
+      sha256sum: "#!/bin/sh\nexit 0\n",
+      timeout: "#!/bin/sh\nexit 0\n",
+      rm: "#!/bin/sh\nexit 0\n",
+    });
+    const packMissingJqResult = spawnSync(
+      bashBin,
+      ["-c", packPreflightScript],
+      {
+        cwd: packMissingJqRoot,
+        encoding: "utf8",
+        env: {
+          PATH: packMissingJqBin,
+          RUNNER_NAME: "linger-185-01",
+        },
+      },
+    );
+    expect(packMissingJqResult.error).toBeUndefined();
+    expect(packMissingJqResult.status).toBe(1);
+    expect(packMissingJqResult.stdout).toContain("::error::");
+    expect(packMissingJqResult.stdout).toContain("jq");
+
+    // Missing timeout fails fast in publish-android-infer-pack preflight.
+    const packMissingTimeoutRoot = makeTempDir(
+      "linger-infer-pack-missing-timeout-",
+    );
+    const packMissingTimeoutBin = createFakeBinDir(packMissingTimeoutRoot, {
+      gh: "#!/bin/sh\nexit 0\n",
+      jq: "#!/bin/sh\nexit 0\n",
+      sha256sum: "#!/bin/sh\nexit 0\n",
+      rm: "#!/bin/sh\nexit 0\n",
+    });
+    const packMissingTimeoutResult = spawnSync(
+      bashBin,
+      ["-c", packPreflightScript],
+      {
+        cwd: packMissingTimeoutRoot,
+        encoding: "utf8",
+        env: {
+          PATH: packMissingTimeoutBin,
+          RUNNER_NAME: "linger-185-01",
+        },
+      },
+    );
+    expect(packMissingTimeoutResult.error).toBeUndefined();
+    expect(packMissingTimeoutResult.status).toBe(1);
+    expect(packMissingTimeoutResult.stdout).toContain("::error::");
+    expect(packMissingTimeoutResult.stdout).toContain("timeout");
+
+    // All required tools present: preflight succeeds and cleans stale infer-pack/.
+    const packOkRoot = makeTempDir("linger-infer-pack-preflight-ok-");
+    mkdirSync(path.join(packOkRoot, "infer-pack"), { recursive: true });
+    writeFileSync(path.join(packOkRoot, "infer-pack", "stale.apk"), "old");
+    const packOkBin = createFakeBinDir(packOkRoot, {
+      gh: "#!/bin/sh\nexit 0\n",
+      jq: "#!/bin/sh\nexit 0\n",
+      sha256sum: "#!/bin/sh\nexit 0\n",
+      timeout: "#!/bin/sh\nexit 0\n",
+      rm: '#!/bin/sh\nexec /bin/rm "$@"\n',
+    });
+    const packOkResult = spawnSync(bashBin, ["-c", packPreflightScript], {
+      cwd: packOkRoot,
+      encoding: "utf8",
+      env: {
+        PATH: packOkBin,
+        RUNNER_NAME: "linger-185-01",
+      },
+    });
+    expect(packOkResult.error).toBeUndefined();
+    expect(packOkResult.status, packOkResult.stderr).toBe(0);
+    expect(existsSync(path.join(packOkRoot, "infer-pack"))).toBe(false);
 
     const packRoot = makeTempDir("linger-infer-pack-cleanup-");
     mkdirSync(path.join(packRoot, "infer-pack"), { recursive: true });

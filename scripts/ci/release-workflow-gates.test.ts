@@ -59,6 +59,7 @@ interface WorkflowJob {
   uses?: string;
   "runs-on"?: unknown;
   needs?: string | string[];
+  permissions?: Record<string, string>;
   outputs?: Record<string, string>;
   env?: Record<string, unknown>;
   services?: Record<string, Record<string, unknown>>;
@@ -1452,5 +1453,525 @@ describe("Release workflow & packaging static gates", () => {
       PR_NUMBER: "${{ github.event.pull_request.number || '' }}",
       GH_TOKEN: "${{ github.token }}",
     });
+  });
+
+  it("preserves android-infer-pack staging artifact across release pruning until publish-android-infer-pack completes", () => {
+    const releaseYml = readWorkflow(".github/workflows/release.yml");
+    const buildAndroidJob = releaseYml.jobs?.["build-android"];
+    const releaseJob = releaseYml.jobs?.release;
+    const publishPackJob = releaseYml.jobs?.["publish-android-infer-pack"];
+
+    expect(buildAndroidJob).toBeDefined();
+    expect(releaseJob).toBeDefined();
+    expect(publishPackJob).toBeDefined();
+
+    // 1. Verify upload/download artifact name parity and job dependency/permissions contracts.
+    const inferPackUpload = (buildAndroidJob?.steps ?? []).find(
+      (step) =>
+        step.uses?.startsWith("actions/upload-artifact@") &&
+        String(step.with?.name ?? "").startsWith(
+          "android-infer-pack-base-arm64-",
+        ),
+    );
+    expect(inferPackUpload?.with?.name).toBe(
+      "android-infer-pack-base-arm64-${{ env.RELEASE_VERSION }}",
+    );
+
+    const releasePruneStep = (releaseJob?.steps ?? []).find(
+      (step) => step.name === "Prune published staging artifacts",
+    );
+    expect(releasePruneStep).toBeDefined();
+    expect(releasePruneStep?.env).toMatchObject({
+      GH_TOKEN: "${{ github.token }}",
+      RELEASE_VERSION: "${{ needs.prepare.outputs.version }}",
+      RELEASE_PUBLISH: "${{ needs.prepare.outputs.publish }}",
+      RELEASE_DRY_RUN: "${{ needs.prepare.outputs.dry_run }}",
+      RUN_ID: "${{ github.run_id }}",
+    });
+
+    expect(publishPackJob?.needs).toEqual([
+      "prepare",
+      "build-android",
+      "release",
+    ]);
+    expect(publishPackJob?.if).toBe(
+      "needs.prepare.outputs.publish == 'true' && needs.prepare.outputs.dry_run != 'true'",
+    );
+    expect(publishPackJob?.permissions).toEqual({
+      contents: "write",
+      actions: "write",
+    });
+
+    const packSteps = publishPackJob?.steps ?? [];
+    const packPreflightIdx = packSteps.findIndex(
+      (step) => step.name === "Verify release runner tools and clean staging",
+    );
+    const packDownloadIdx = packSteps.findIndex(
+      (step) =>
+        step.uses?.startsWith("actions/download-artifact@") &&
+        step.with?.name ===
+          "android-infer-pack-base-arm64-${{ needs.prepare.outputs.version }}",
+    );
+    const packPublishIdx = packSteps.findIndex(
+      (step) =>
+        step.name ===
+        "Publish signed infer_pack_base_arm64 Split APK to companion packs tag",
+    );
+    const packPruneIdx = packSteps.findIndex(
+      (step) =>
+        step.name === "Prune published android-infer-pack staging artifact",
+    );
+    const packCleanupIdx = packSteps.findIndex(
+      (step) => step.name === "Clean up infer-pack staging artifacts",
+    );
+
+    expect(packPreflightIdx).toBe(0);
+    expect(packDownloadIdx).toBeGreaterThan(packPreflightIdx);
+    expect(packPublishIdx).toBeGreaterThan(packDownloadIdx);
+    expect(packPruneIdx).toBeGreaterThan(packPublishIdx);
+    expect(packCleanupIdx).toBe(packSteps.length - 1);
+    expect(packCleanupIdx).toBeGreaterThan(packPruneIdx);
+
+    const packPreflightRun = packSteps[packPreflightIdx]?.run ?? "";
+    expect(packPreflightRun).toMatch(
+      /for tool in(?=.*\bgh\b)(?=.*\bjq\b)(?=.*\bsha256sum\b)(?=.*\btimeout\b)[^;]+;/,
+    );
+
+    const packPruneStep = packSteps[packPruneIdx];
+    expect(
+      packPruneStep?.if,
+      "publish-android-infer-pack artifact pruning must run only on success(), not if: always()",
+    ).toBeUndefined();
+    expect(packPruneStep?.env).toMatchObject({
+      GH_TOKEN: "${{ github.token }}",
+      RELEASE_VERSION: "${{ needs.prepare.outputs.version }}",
+      RUN_ID: "${{ github.run_id }}",
+    });
+
+    const packCleanupStep = packSteps[packCleanupIdx];
+    expect(packCleanupStep?.if).toBe("always()");
+    expect(packCleanupStep?.run ?? "").toContain("rm -rf infer-pack");
+
+    // 2. Extract and execute the REAL jq filter expressions against synthetic paginated artifact JSON.
+    const releasePruneRun = releasePruneStep?.run ?? "";
+    const packPruneRun = packPruneStep?.run ?? "";
+
+    const releaseJqMatch =
+      /jq -r --arg version "\$match_version" --arg keep_infer_pack "\$keep_infer_pack" '([\s\S]*?)'/.exec(
+        releasePruneRun,
+      );
+    expect(
+      releaseJqMatch?.[1],
+      "Could not extract release prune jq filter from release.yml",
+    ).toBeTruthy();
+    const releaseJqFilter = releaseJqMatch?.[1] ?? "";
+
+    const packJqMatch =
+      /jq -r --arg version "\$RELEASE_VERSION" '([\s\S]*?)'/.exec(packPruneRun);
+    expect(
+      packJqMatch?.[1],
+      "Could not extract publish-android-infer-pack prune jq filter from release.yml",
+    ).toBeTruthy();
+    const packJqFilter = packJqMatch?.[1] ?? "";
+
+    // Two concatenated JSON pages mimic `gh api --paginate` output.
+    const paginatedArtifactsJson = [
+      JSON.stringify({
+        total_count: 17,
+        artifacts: [
+          { id: 101, name: "LingerX-0.15.0-macos-arm64.dmg", expired: false },
+          {
+            id: 102,
+            name: "LingerX-0.15.0-macos-arm64.app.tar.gz",
+            expired: false,
+          },
+          { id: 103, name: "LingerX-0.15.0-linux-x64.tar.gz", expired: false },
+          {
+            id: 104,
+            name: "LingerX-0.15.0-windows-x64-setup.exe",
+            expired: false,
+          },
+          {
+            id: 105,
+            name: "LingerX-0.15.0-windows-x64-portable.zip",
+            expired: false,
+          },
+          { id: 106, name: "LingerX-0.15.0-android-arm64.apk", expired: false },
+          { id: 107, name: "windows-setup.sha256", expired: false },
+          {
+            id: 108,
+            name: "android-infer-pack-base-arm64-0.15.0",
+            expired: false,
+          },
+          {
+            id: 109,
+            name: "android-infer-pack-hexagon-arm64-0.15.0",
+            expired: false,
+          },
+        ],
+      }),
+      JSON.stringify({
+        total_count: 17,
+        artifacts: [
+          {
+            id: 110,
+            name: "release-dry-run-verification-0.15.0",
+            expired: false,
+          },
+          { id: 111, name: "LingerX-0.15.0-macos-arm64.dmg", expired: true },
+          {
+            id: 112,
+            name: "android-infer-pack-base-arm64-0.15.0",
+            expired: true,
+          },
+          {
+            id: 201,
+            name: "LingerX-0.15.0-rc.1-macos-arm64.dmg",
+            expired: false,
+          },
+          {
+            id: 202,
+            name: "android-infer-pack-base-arm64-0.15.0-rc.1",
+            expired: false,
+          },
+          {
+            id: 203,
+            name: "android-infer-pack-base-arm64-10.15.0",
+            expired: false,
+          },
+          {
+            id: 204,
+            name: "android-infer-pack-base-arm64-0.14.9",
+            expired: false,
+          },
+          { id: 205, name: "LingerX-0.14.9-android-arm64.apk", expired: false },
+        ],
+      }),
+    ].join("\n");
+
+    const runJqIds = (filter: string, args: string[]): number[] => {
+      const result = spawnSync("jq", ["-r", ...args, filter], {
+        input: paginatedArtifactsJson,
+        encoding: "utf8",
+      });
+      expect(result.error).toBeUndefined();
+      expect(result.status, result.stderr).toBe(0);
+      return result.stdout
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean)
+        .map((line) => Number(line));
+    };
+
+    // 2a. Current run on real publish: preserve android-infer-pack-* and dry-run summary.
+    expect(
+      runJqIds(releaseJqFilter, [
+        "--arg",
+        "version",
+        "",
+        "--arg",
+        "keep_infer_pack",
+        "true",
+      ]),
+    ).toEqual([101, 102, 103, 104, 105, 106, 107, 201, 205]);
+
+    // 2b. Current run on dry-run / non-publish (or same-tag prior completed run): prune android-infer-pack-*.
+    expect(
+      runJqIds(releaseJqFilter, [
+        "--arg",
+        "version",
+        "",
+        "--arg",
+        "keep_infer_pack",
+        "false",
+      ]),
+    ).toEqual([
+      101, 102, 103, 104, 105, 106, 107, 108, 109, 201, 202, 203, 204, 205,
+    ]);
+
+    // 2c. Prior completed run (version-scoped Loop 2): prune LingerX-0.15.0-* and android-infer-pack-*-0.15.0 only.
+    expect(
+      runJqIds(releaseJqFilter, [
+        "--arg",
+        "version",
+        "0.15.0",
+        "--arg",
+        "keep_infer_pack",
+        "false",
+      ]),
+    ).toEqual([101, 102, 103, 104, 105, 106, 108, 109]);
+
+    // 2d. publish-android-infer-pack post-publish cleanup: prune ONLY non-expired android-infer-pack-*-0.15.0.
+    expect(runJqIds(packJqFilter, ["--arg", "version", "0.15.0"])).toEqual([
+      108, 109,
+    ]);
+
+    // 2e. publish-android-infer-pack fails closed when version is empty.
+    expect(runJqIds(packJqFilter, ["--arg", "version", ""])).toEqual([]);
+
+    // 3. Execute the REAL bash prune steps end-to-end with stubbed gh/timeout + real jq.
+    const simRoot = makeTempDir("linger-release-prune-e2e-");
+    const fakeBinDir = path.join(simRoot, "bin");
+    mkdirSync(fakeBinDir, { recursive: true });
+    const bashBin = existsSync("/bin/bash") ? "/bin/bash" : "bash";
+
+    // Fake timeout strips the duration argument and execs the wrapped command.
+    const fakeTimeoutPath = path.join(fakeBinDir, "timeout");
+    writeFileSync(fakeTimeoutPath, '#!/bin/sh\nshift\nexec "$@"\n', "utf8");
+    chmodSync(fakeTimeoutPath, 0o755);
+
+    const runArtifactMap: Record<
+      string,
+      Array<{ id: number; name: string; expired: boolean }>
+    > = {
+      "500": [
+        { id: 501, name: "LingerX-0.15.0-macos-arm64.dmg", expired: false },
+        { id: 502, name: "LingerX-0.15.0-android-arm64.apk", expired: false },
+        { id: 503, name: "windows-setup.sha256", expired: false },
+        {
+          id: 504,
+          name: "android-infer-pack-base-arm64-0.15.0",
+          expired: false,
+        },
+        {
+          id: 505,
+          name: "release-dry-run-verification-0.15.0",
+          expired: false,
+        },
+        {
+          id: 506,
+          name: "android-infer-pack-base-arm64-0.15.0",
+          expired: true,
+        },
+      ],
+      "400": [
+        { id: 401, name: "LingerX-0.15.0-android-arm64.apk", expired: false },
+        {
+          id: 402,
+          name: "android-infer-pack-base-arm64-0.15.0",
+          expired: false,
+        },
+        {
+          id: 403,
+          name: "release-dry-run-verification-0.15.0",
+          expired: false,
+        },
+      ],
+      "300": [
+        { id: 301, name: "LingerX-0.15.0-macos-arm64.dmg", expired: false },
+        {
+          id: 302,
+          name: "android-infer-pack-base-arm64-0.15.0",
+          expired: false,
+        },
+        {
+          id: 303,
+          name: "android-infer-pack-base-arm64-0.15.0-rc.1",
+          expired: false,
+        },
+        { id: 304, name: "LingerX-0.14.9-android-arm64.apk", expired: false },
+      ],
+      "600": [
+        {
+          id: 601,
+          name: "LingerX-0.0.0-dryrun.b97d1b-android-arm64.apk",
+          expired: false,
+        },
+        {
+          id: 602,
+          name: "android-infer-pack-base-arm64-0.0.0-dryrun.b97d1b",
+          expired: false,
+        },
+        {
+          id: 603,
+          name: "release-dry-run-verification-0.0.0-dryrun.b97d1b",
+          expired: false,
+        },
+      ],
+      "700": [
+        { id: 701, name: "LingerX-0.15.0-android-arm64.apk", expired: false },
+        {
+          id: 702,
+          name: "android-infer-pack-base-arm64-0.15.0",
+          expired: false,
+        },
+      ],
+    };
+
+    const fixturesDir = path.join(simRoot, "fixtures");
+    mkdirSync(fixturesDir, { recursive: true });
+    for (const [runId, artifacts] of Object.entries(runArtifactMap)) {
+      writeFileSync(
+        path.join(fixturesDir, `${runId}.json`),
+        `${JSON.stringify({ artifacts })}\n`,
+        "utf8",
+      );
+    }
+
+    const fakeGhPath = path.join(fakeBinDir, "gh");
+    writeFileSync(
+      fakeGhPath,
+      [
+        "#!/bin/sh",
+        "set -eu",
+        'log_path="$FAKE_GH_LOG"',
+        'fail_id="${FAKE_GH_FAIL_DELETE_ID:-}"',
+        "is_delete=0",
+        "has_tag_branch=0",
+        'endpoint=""',
+        'for arg in "$@"; do',
+        '  endpoint="$arg"',
+        '  case "$arg" in',
+        "    DELETE) is_delete=1 ;;",
+        "    branch=v0.15.0) has_tag_branch=1 ;;",
+        "  esac",
+        "done",
+        'if [ "$is_delete" -eq 1 ]; then',
+        '  id="${endpoint##*/}"',
+        '  printf "DELETE:%s\\n" "$id" >>"$log_path"',
+        '  if [ -n "$fail_id" ] && [ "$id" = "$fail_id" ]; then',
+        "    exit 1",
+        "  fi",
+        "  exit 0",
+        "fi",
+        'case "$endpoint" in',
+        "  */actions/runs/*/artifacts*)",
+        '    run_part="${endpoint#*/actions/runs/}"',
+        '    run_id="${run_part%%/artifacts*}"',
+        '    printf "LIST:%s\\n" "$run_id" >>"$log_path"',
+        '    cat "$FAKE_GH_FIXTURES_DIR/$run_id.json"',
+        "    ;;",
+        "  */actions/runs/*)",
+        '    run_id="${endpoint##*/}"',
+        '    printf "RUN:%s\\n" "$run_id" >>"$log_path"',
+        "    printf '{\"workflow_id\":999}\\n'",
+        "    ;;",
+        "  */actions/workflows/999/runs)",
+        '    if [ "$has_tag_branch" -eq 1 ]; then',
+        '      printf "RUNS:tag\\n" >>"$log_path"',
+        '      printf \'{"workflow_runs":[{"id":500},{"id":400}]}\\n\'',
+        "    else",
+        '      printf "RUNS:all\\n" >>"$log_path"',
+        '      printf \'{"workflow_runs":[{"id":500},{"id":400},{"id":300}]}\\n\'',
+        "    fi",
+        "    ;;",
+        "  *)",
+        '    printf "unexpected gh endpoint: %s\\n" "$endpoint" >&2',
+        "    exit 1",
+        "    ;;",
+        "esac",
+      ].join("\n"),
+      "utf8",
+    );
+    chmodSync(fakeGhPath, 0o755);
+
+    const runPruneScript = (
+      script: string,
+      extraEnv: Record<string, string>,
+    ): {
+      status: number | null;
+      stdout: string;
+      stderr: string;
+      events: string[];
+    } => {
+      const logPath = path.join(
+        simRoot,
+        `gh-${Math.random().toString(36).slice(2)}.log`,
+      );
+      writeFileSync(logPath, "", "utf8");
+      const res = spawnSync(bashBin, ["-c", script], {
+        cwd: simRoot,
+        encoding: "utf8",
+        env: {
+          PATH: `${fakeBinDir}:${process.env.PATH ?? "/usr/bin:/bin"}`,
+          GITHUB_REPOSITORY: "oldwinter/linger",
+          GH_TOKEN: "dummy",
+          FAKE_GH_LOG: logPath,
+          FAKE_GH_FIXTURES_DIR: fixturesDir,
+          ...extraEnv,
+        },
+      });
+      const events = readFileSync(logPath, "utf8")
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean);
+      return {
+        status: res.status,
+        stdout: res.stdout,
+        stderr: res.stderr,
+        events,
+      };
+    };
+
+    const deletedIds = (events: string[]): number[] =>
+      events
+        .filter((e) => e.startsWith("DELETE:"))
+        .map((e) => Number(e.slice("DELETE:".length)))
+        .sort((a, b) => a - b);
+
+    // 3a. Real push release: preserves current run's infer-pack (504), prunes prior runs' stale infer-packs (402, 302).
+    const realReleaseRes = runPruneScript(releasePruneRun, {
+      EVENT_NAME: "push",
+      RELEASE_TAG: "v0.15.0",
+      RELEASE_VERSION: "0.15.0",
+      RELEASE_PUBLISH: "true",
+      RELEASE_DRY_RUN: "false",
+      RUN_ID: "500",
+    });
+    expect(realReleaseRes.status, realReleaseRes.stderr).toBe(0);
+    expect(deletedIds(realReleaseRes.events)).toEqual([
+      301, 302, 401, 402, 501, 502, 503,
+    ]);
+    expect(deletedIds(realReleaseRes.events)).not.toContain(504);
+    expect(deletedIds(realReleaseRes.events)).not.toContain(505);
+    expect(deletedIds(realReleaseRes.events)).not.toContain(303);
+    expect(deletedIds(realReleaseRes.events)).not.toContain(304);
+
+    // 3b. Dry-run release: prunes current run's infer-pack (602) and skips prior-run cleanup.
+    const dryRunRes = runPruneScript(releasePruneRun, {
+      EVENT_NAME: "workflow_dispatch",
+      RELEASE_TAG: "v0.0.0-dryrun.b97d1b",
+      RELEASE_VERSION: "0.0.0-dryrun.b97d1b",
+      RELEASE_PUBLISH: "false",
+      RELEASE_DRY_RUN: "true",
+      RUN_ID: "600",
+    });
+    expect(dryRunRes.status, dryRunRes.stderr).toBe(0);
+    expect(deletedIds(dryRunRes.events)).toEqual([601, 602]);
+    expect(dryRunRes.events.some((e) => e.startsWith("RUNS:"))).toBe(false);
+
+    // 3c. Non-publish release: prunes current run's infer-pack (702) and skips prior-run cleanup.
+    const nonPublishRes = runPruneScript(releasePruneRun, {
+      EVENT_NAME: "workflow_dispatch",
+      RELEASE_TAG: "v0.15.0",
+      RELEASE_VERSION: "0.15.0",
+      RELEASE_PUBLISH: "false",
+      RELEASE_DRY_RUN: "false",
+      RUN_ID: "700",
+    });
+    expect(nonPublishRes.status, nonPublishRes.stderr).toBe(0);
+    expect(deletedIds(nonPublishRes.events)).toEqual([701, 702]);
+    expect(nonPublishRes.events.some((e) => e.startsWith("RUNS:"))).toBe(false);
+
+    // 3d. publish-android-infer-pack post-publish cleanup: deletes ONLY 504 on run 500.
+    const packPruneOkRes = runPruneScript(packPruneRun, {
+      RELEASE_VERSION: "0.15.0",
+      RUN_ID: "500",
+    });
+    expect(packPruneOkRes.status, packPruneOkRes.stderr).toBe(0);
+    expect(deletedIds(packPruneOkRes.events)).toEqual([504]);
+    expect(packPruneOkRes.stdout).toContain("Pruned 1/1");
+
+    // 3e. publish-android-infer-pack delete failure emits warning and remains non-fatal.
+    const packPruneWarnRes = runPruneScript(packPruneRun, {
+      RELEASE_VERSION: "0.15.0",
+      RUN_ID: "500",
+      FAKE_GH_FAIL_DELETE_ID: "504",
+    });
+    expect(packPruneWarnRes.status, packPruneWarnRes.stderr).toBe(0);
+    expect(packPruneWarnRes.stdout).toContain(
+      "::warning::Failed to delete staging artifact 504 from run 500",
+    );
+    expect(packPruneWarnRes.stdout).toContain("Pruned 0/1");
   });
 });

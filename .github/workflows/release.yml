@@ -771,8 +771,12 @@ jobs:
       # Published installers now live permanently on the GitHub Release, so
       # prune staging artifacts for this run and (on real releases) any prior
       # completed attempts of the same release to avoid exhausting the Actions
-      # storage quota. Dry-runs prune only this run's heavy staging artifacts
-      # and keep the short-retention verification summary artifact.
+      # storage quota. When `publish-android-infer-pack` will still run
+      # (`publish == true && dry_run != true`), preserve the current run's
+      # `android-infer-pack-*` staging artifact until that job finishes
+      # publishing `packs-v<version>` and prunes it. Dry-runs prune all of this
+      # run's heavy staging artifacts (including `android-infer-pack-*`) and
+      # keep the short-retention verification summary artifact.
       - name: Prune published staging artifacts
         timeout-minutes: 5
         env:
@@ -780,6 +784,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          RELEASE_PUBLISH: ${{ needs.prepare.outputs.publish }}
           RELEASE_DRY_RUN: ${{ needs.prepare.outputs.dry_run }}
           RUN_ID: ${{ github.run_id }}
         shell: bash
@@ -787,7 +792,8 @@ jobs:
           set -euo pipefail
           prune_run_artifacts() {
             local target_run_id="$1"
-            local match_prefix="${2:-}"
+            local match_version="${2:-}"
+            local keep_infer_pack="${3:-false}"
             local ids=()
             local artifact_id
             while IFS= read -r artifact_id; do
@@ -797,17 +803,25 @@ jobs:
               (
                 timeout 30s gh api --paginate \
                   "repos/$GITHUB_REPOSITORY/actions/runs/$target_run_id/artifacts?per_page=100" \
-                  | jq -r --arg prefix "$match_prefix" '
+                  | jq -r --arg version "$match_version" --arg keep_infer_pack "$keep_infer_pack" '
                       .artifacts[]?
                       | select(
                           .expired == false
                           and (.name | startswith("release-dry-run-verification-") | not)
                           and (
-                            $prefix == ""
-                            or (.name | startswith($prefix + "macos-"))
-                            or (.name | startswith($prefix + "linux-"))
-                            or (.name | startswith($prefix + "windows-"))
-                            or (.name | startswith($prefix + "android-"))
+                            $keep_infer_pack != "true"
+                            or (.name | startswith("android-infer-pack-") | not)
+                          )
+                          and (
+                            $version == ""
+                            or (.name | startswith("LingerX-" + $version + "-macos-"))
+                            or (.name | startswith("LingerX-" + $version + "-linux-"))
+                            or (.name | startswith("LingerX-" + $version + "-windows-"))
+                            or (.name | startswith("LingerX-" + $version + "-android-"))
+                            or (
+                              (.name | startswith("android-infer-pack-"))
+                              and (.name | endswith("-" + $version))
+                            )
                           )
                         )
                       | .id
@@ -833,10 +847,14 @@ jobs:
             fi
           }
 
-          prune_run_artifacts "$RUN_ID"
+          keep_current_infer_pack="false"
+          if [ "$RELEASE_PUBLISH" = "true" ] && [ "$RELEASE_DRY_RUN" != "true" ]; then
+            keep_current_infer_pack="true"
+          fi
+          prune_run_artifacts "$RUN_ID" "" "$keep_current_infer_pack"
 
-          if [ "$RELEASE_DRY_RUN" = "true" ]; then
-            echo "Dry-run mode: skipped prior-run staging artifact cleanup."
+          if [ "$RELEASE_DRY_RUN" = "true" ] || [ "$RELEASE_PUBLISH" != "true" ]; then
+            echo "Dry-run or non-publish mode: skipped prior-run staging artifact cleanup."
             exit 0
           fi
 
@@ -854,7 +872,7 @@ jobs:
           if [ "$EVENT_NAME" = push ]; then
             while IFS= read -r prior_run_id; do
               [ -n "$prior_run_id" ] || continue
-              prune_run_artifacts "$prior_run_id"
+              prune_run_artifacts "$prior_run_id" "" "false"
               pruned_runs+="$prior_run_id "
             done < <(
               (
@@ -874,7 +892,7 @@ jobs:
             case "$pruned_runs" in
               *" $prior_run_id "*) continue ;;
             esac
-            prune_run_artifacts "$prior_run_id" "LingerX-${RELEASE_VERSION}-"
+            prune_run_artifacts "$prior_run_id" "$RELEASE_VERSION" "false"
           done < <(
             (
               timeout 30s gh api -X GET \
@@ -911,13 +929,14 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write
+      actions: write
     steps:
       - name: Verify release runner tools and clean staging
         shell: bash
         run: |
           set -euo pipefail
           missing_tools=()
-          for tool in gh sha256sum; do
+          for tool in gh jq sha256sum timeout; do
             if ! command -v "$tool" >/dev/null 2>&1; then
               missing_tools+=("$tool")
             fi
@@ -965,6 +984,50 @@ jobs:
               "infer-pack/LingerX-${RELEASE_VERSION}-android-arm64-infer-pack-hexagon.apk" \
               "infer-pack/infer-pack-hexagon-manifest-arm64-v8a.json" \
               "infer-pack/SHA256SUMS.txt"
+          fi
+      # The companion packs tag now holds the published Split APKs, so prune
+      # the preserved android-infer-pack-* staging artifact from this run.
+      # Runs on default success() (not always()) so a transient publish failure
+      # keeps the artifact available for `gh run rerun --failed`.
+      - name: Prune published android-infer-pack staging artifact
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          RUN_ID: ${{ github.run_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ids=()
+          while IFS= read -r artifact_id; do
+            [ -n "$artifact_id" ] || continue
+            ids+=("$artifact_id")
+          done < <(
+            (
+              timeout 30s gh api --paginate \
+                "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts?per_page=100" \
+                | jq -r --arg version "$RELEASE_VERSION" '
+                    .artifacts[]?
+                    | select(
+                        .expired == false
+                        and $version != ""
+                        and (.name | startswith("android-infer-pack-"))
+                        and (.name | endswith("-" + $version))
+                      )
+                    | .id
+                  '
+            ) || true
+          )
+          if [ "${#ids[@]}" -gt 0 ]; then
+            deleted=0
+            for artifact_id in "${ids[@]}"; do
+              if timeout 30s gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact_id" >/dev/null; then
+                deleted=$((deleted + 1))
+              else
+                echo "::warning::Failed to delete staging artifact $artifact_id from run $RUN_ID"
+              fi
+            done
+            echo "Pruned $deleted/${#ids[@]} android-infer-pack staging artifact(s) from run $RUN_ID."
           fi
       - name: Clean up infer-pack staging artifacts
         if: always()
