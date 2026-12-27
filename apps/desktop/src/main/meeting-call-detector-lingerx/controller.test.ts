@@ -1,4 +1,6 @@
+import { EventEmitter } from "node:events";
 import path from "node:path";
+import type { ChildProcess } from "node:child_process";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -9,17 +11,27 @@ import {
   type MeetingCallDetectorPlatformCapability,
 } from "../../shared/meeting-call-detector-api.js";
 import { ConfigStore } from "../config.js";
+import { DefaultGlobalDictationAsrClient } from "../global-dictation-lingerx/asr-client.js";
 import type { Logger } from "../log.js";
-import { EventBus, ModuleHost } from "../modules.js";
+import {
+  EventBus,
+  ModuleHost,
+  type BusEvents,
+  type ModuleContext,
+} from "../modules.js";
 import { tempDirectory } from "../test-support.js";
 import {
   MeetingCallDetectorController,
   type MeetingCallScreenMonitor,
   type TranscriptionRouteResolver,
 } from "./controller.js";
-import type {
-  MeetingCallPlatformProbe,
-  MeetingCallProbeResult,
+import {
+  CallProbeAbortedError,
+  createBoundedCommandRunner,
+  createDefaultMeetingCallProbe,
+  type MeetingCallPlatformProbe,
+  type MeetingCallProbeResult,
+  type ProbeSpawnFn,
 } from "./platform-probes.js";
 
 const ZOOM: DetectedMeetingApp = {
@@ -922,5 +934,828 @@ describe("MeetingCallDetectorController state machine", () => {
     expect(triggersB[0]!.transcription_destination).toBe("local");
     expect(triggersB[0]!.providerLabel).toBe("Local ASR (SenseVoice)");
     await hB.host.stop("quit");
+  });
+
+  it("pauses polling and aborts in-flight probes on lock-screen/suspend, handles overlapping pause events, and blocks enabling while locked", async () => {
+    vi.useFakeTimers();
+
+    const probeSignals: AbortSignal[] = [];
+    let releaseBlockedProbe: (() => void) | undefined;
+    let blockNextProbe = false;
+
+    const config = new ConfigStore(path.join(tempDirectory(), "config.json"));
+    const bus = new EventBus();
+    const log: Logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    const screenListeners = new Set<
+      (event: "lock-screen" | "unlock-screen" | "suspend" | "resume") => void
+    >();
+
+    const probeFn = vi.fn(
+      async (signal?: AbortSignal): Promise<MeetingCallProbeResult> => {
+        if (signal) probeSignals.push(signal);
+        if (blockNextProbe) {
+          blockNextProbe = false;
+          return await new Promise<MeetingCallProbeResult>(
+            (resolve, reject) => {
+              const onAbort = (): void => {
+                reject(new CallProbeAbortedError());
+              };
+              if (signal?.aborted) {
+                onAbort();
+                return;
+              }
+              signal?.addEventListener("abort", onAbort, { once: true });
+              releaseBlockedProbe = () => {
+                signal?.removeEventListener("abort", onAbort);
+                resolve({
+                  micActive: true,
+                  activeApps: [ZOOM],
+                  dndActive: false,
+                  rawClientCount: 1,
+                });
+              };
+            },
+          );
+        }
+        return {
+          micActive: false,
+          activeApps: [],
+          dndActive: false,
+          rawClientCount: 0,
+        };
+      },
+    );
+
+    const controller = new MeetingCallDetectorController({
+      probe: {
+        platform: "linux",
+        getCapability: async () => ({
+          supported: true,
+          platform: "linux",
+          mode: "linux_pipewire_pulse_probe",
+        }),
+        probe: probeFn,
+        dispose: async () => undefined,
+      },
+      screenMonitor: {
+        subscribe: (listener) => {
+          screenListeners.add(listener);
+          return () => screenListeners.delete(listener);
+        },
+      },
+      pollIntervalMs: 2_000,
+      now: () => Date.now(),
+    });
+    const host = new ModuleHost([controller], { config, log, bus });
+    const emitScreen = (
+      event: "lock-screen" | "unlock-screen" | "suspend" | "resume",
+    ): void => {
+      for (const listener of screenListeners) listener(event);
+    };
+
+    await host.start();
+    controller.updateSettings({ enabled: true, detectDelaySeconds: 15 });
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(probeFn.mock.calls.length).toBeGreaterThanOrEqual(2);
+
+    // 1. In-flight probe is immediately aborted on lock-screen, and 60s locked produces 0 polls.
+    blockNextProbe = true;
+    const inFlightPoll = controller.pollNow();
+    const activeSignal = probeSignals[probeSignals.length - 1]!;
+    expect(activeSignal.aborted).toBe(false);
+
+    emitScreen("lock-screen");
+    expect(activeSignal.aborted).toBe(true);
+    await inFlightPoll;
+    expect(controller.getState().state).toBe("suppressed");
+    expect(controller.getState().reason).toBe("screen_locked");
+    expect(controller.getState().screenLocked).toBe(true);
+
+    const pollsAtLock = probeFn.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(probeFn.mock.calls.length - pollsAtLock).toBe(0);
+
+    // 2. Overlapping lock-screen + suspend + resume keeps polling paused until unlock-screen too.
+    emitScreen("suspend");
+    emitScreen("resume");
+    expect(controller.getState().screenLocked).toBe(true);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(probeFn.mock.calls.length - pollsAtLock).toBe(0);
+
+    // 3. Leaving pause (unlock-screen) plus redundant unlock/resume starts strictly 1 polling timer.
+    emitScreen("unlock-screen");
+    emitScreen("unlock-screen");
+    emitScreen("resume");
+    expect(controller.getState().screenLocked).toBe(false);
+    expect(controller.getState().state).toBe("idle");
+
+    const pollsAtUnlock = probeFn.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(probeFn.mock.calls.length - pollsAtUnlock).toBe(1);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(probeFn.mock.calls.length - pollsAtUnlock).toBe(2);
+
+    // 4. Pure suspend -> 60s -> 0 polls -> resume restarts single polling timer.
+    emitScreen("suspend");
+    const pollsAtSuspend = probeFn.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(probeFn.mock.calls.length - pollsAtSuspend).toBe(0);
+    emitScreen("resume");
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(probeFn.mock.calls.length - pollsAtSuspend).toBe(1);
+
+    // 5. Enabling detector while locked/suspended does NOT start polling until unlock/resume.
+    controller.updateSettings({ enabled: false });
+    emitScreen("lock-screen");
+    controller.updateSettings({ enabled: true });
+    expect(controller.getState().state).toBe("suppressed");
+    expect(controller.getState().reason).toBe("screen_locked");
+
+    const pollsWhileEnabledLocked = probeFn.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(probeFn.mock.calls.length - pollsWhileEnabledLocked).toBe(0);
+
+    emitScreen("unlock-screen");
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(probeFn.mock.calls.length - pollsWhileEnabledLocked).toBe(1);
+
+    releaseBlockedProbe?.();
+    await host.stop("quit");
+  });
+
+  it("resets continuous mic debounce window across a 20s lock so unlock waits the full detectDelaySeconds fresh", async () => {
+    vi.useFakeTimers();
+    const h = createHarness({
+      resolveTranscriptionRoute: async () => ({
+        destination: "local",
+        providerLabel: "Local ASR (SenseVoice)",
+      }),
+    });
+    await h.host.start();
+    await h.controller.reportMeetingNoteContext({
+      meetingId: "meeting-lock-debounce",
+      isRecording: false,
+      isUnrecordedNote: true,
+      transcriptionDestination: "local",
+    });
+    h.setProbe({
+      micActive: true,
+      activeApps: [ZOOM],
+      dndActive: false,
+      rawClientCount: 1,
+    });
+    h.controller.updateSettings({ enabled: true, detectDelaySeconds: 15 });
+
+    // Mic detected continuously for 10s before lock.
+    await h.controller.pollNow();
+    expect(h.controller.getState().state).toBe("debouncing");
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(h.controller.getState().state).toBe("debouncing");
+
+    // Lock screen for 20s (exceeding the 15s detectDelaySeconds) with continuous active mic.
+    h.emitScreen("lock-screen");
+    const callsAtLock = h.probeFn.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(h.probeFn.mock.calls.length - callsAtLock).toBe(0);
+
+    // Unlock: first post-unlock poll MUST NOT enter countdown immediately!
+    h.emitScreen("unlock-screen");
+    await h.controller.pollNow();
+    expect(h.controller.getState().state).toBe("debouncing");
+    expect(h.controller.getState().countdown).toBeNull();
+    expect(h.events.filter((e) => e.kind === "countdown_started")).toHaveLength(
+      0,
+    );
+
+    // After 14s post-unlock, still debouncing (full fresh 15s required).
+    await vi.advanceTimersByTimeAsync(14_000);
+    expect(h.controller.getState().state).toBe("debouncing");
+    expect(h.events.filter((e) => e.kind === "countdown_started")).toHaveLength(
+      0,
+    );
+
+    // At 15s post-unlock, now enters the 5-second countdown cleanly.
+    await vi.advanceTimersByTimeAsync(1_000);
+    await h.controller.pollNow();
+    expect(h.controller.getState().state).toBe("countdown");
+    expect(h.controller.getState().countdown_seconds).toBe(5);
+
+    // Lock screen during active 5s countdown -> cancels countdown, pauses polling,
+    // and unlocking requires another full fresh 15s debounce window.
+    h.emitScreen("lock-screen");
+    expect(h.controller.getState().countdown).toBeNull();
+    expect(h.controller.getState().state).toBe("suppressed");
+    expect(h.controller.getState().reason).toBe("screen_locked");
+    const callsAtSecondLock = h.probeFn.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(h.probeFn.mock.calls.length - callsAtSecondLock).toBe(0);
+
+    h.emitScreen("unlock-screen");
+    await h.controller.pollNow();
+    expect(h.controller.getState().state).toBe("debouncing");
+    await vi.advanceTimersByTimeAsync(14_000);
+    expect(h.controller.getState().state).toBe("debouncing");
+    await vi.advanceTimersByTimeAsync(1_000);
+    await h.controller.pollNow();
+    expect(h.controller.getState().state).toBe("countdown");
+
+    await h.host.stop("quit");
+  });
+
+  it("aborts hanging DefaultGlobalDictationAsrClient voice-settings fetch immediately on all 5 state transitions plus startNow/tickCountdown controls", async () => {
+    const createHangingAsrHarness = (options?: {
+      readonly fastFirstResolve?: boolean;
+    }) => {
+      let fetchCalls = 0;
+      const capturedSignals: AbortSignal[] = [];
+      let resolveFetchStarted!: () => void;
+      let fetchStartedPromise = new Promise<void>((res) => {
+        resolveFetchStarted = res;
+      });
+
+      const resetFetchBarrier = (): void => {
+        fetchStartedPromise = new Promise<void>((res) => {
+          resolveFetchStarted = res;
+        });
+      };
+
+      const hangingFetch: typeof fetch = (_input, init) => {
+        fetchCalls += 1;
+        const signal = init?.signal;
+        if (options?.fastFirstResolve && fetchCalls === 1) {
+          return Promise.resolve(
+            new Response(JSON.stringify({ speech_provider: "local" }), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            }),
+          );
+        }
+        if (signal) capturedSignals.push(signal);
+        resolveFetchStarted();
+        return new Promise<Response>((_resolve, reject) => {
+          const abortError = (): Error =>
+            new DOMException("The operation was aborted.", "AbortError");
+          if (signal?.aborted) {
+            reject(abortError());
+            return;
+          }
+          signal?.addEventListener(
+            "abort",
+            () => {
+              reject(abortError());
+            },
+            { once: true },
+          );
+        });
+      };
+
+      const asrClient = new DefaultGlobalDictationAsrClient({
+        getServerUrl: () => "https://linger.example.test",
+        getTenantId: () => "tenant-1",
+        getSessionCookie: async () => "session=test",
+        isAirgapEnabled: () => false,
+        discoverLocalSidecar: () => null,
+        fetchImpl: hangingFetch,
+      });
+
+      let nowMs = 1_000_000;
+      const config = new ConfigStore(path.join(tempDirectory(), "config.json"));
+      const bus = new EventBus();
+      const log: Logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+      const screenListeners = new Set<
+        (event: "lock-screen" | "unlock-screen" | "suspend" | "resume") => void
+      >();
+      let recordingActive = false;
+
+      const controller = new MeetingCallDetectorController({
+        probe: {
+          platform: "linux",
+          getCapability: async () => ({
+            supported: true,
+            platform: "linux",
+            mode: "linux_pipewire_pulse_probe",
+          }),
+          probe: async () => ({
+            micActive: true,
+            activeApps: [ZOOM],
+            dndActive: false,
+            rawClientCount: 1,
+          }),
+          dispose: async () => undefined,
+        },
+        screenMonitor: {
+          subscribe: (listener) => {
+            screenListeners.add(listener);
+            return () => screenListeners.delete(listener);
+          },
+        },
+        recordingMonitor: {
+          isMeetingRecordingActive: () => recordingActive,
+        },
+        resolveTranscriptionRoute: async (signal) => {
+          const route = await asrClient.resolveRoute(signal);
+          return {
+            destination: route.transcriptionDestination,
+            providerLabel: route.providerLabel,
+          };
+        },
+        pollIntervalMs: 60_000,
+        now: () => nowMs,
+      });
+
+      const events: MeetingCallDetectorEvent[] = [];
+      controller.subscribeEvents((event) => events.push(event));
+      const host = new ModuleHost([controller], { config, log, bus });
+
+      return {
+        controller,
+        host,
+        events,
+        capturedSignals,
+        advanceNow: (ms: number) => {
+          nowMs += ms;
+        },
+        waitForHangingFetch: () => fetchStartedPromise,
+        resetFetchBarrier,
+        emitScreen: (
+          event: "lock-screen" | "unlock-screen" | "suspend" | "resume",
+        ) => {
+          for (const listener of screenListeners) listener(event);
+        },
+        setRecordingActive: (active: boolean) => {
+          recordingActive = active;
+          bus.emit("meeting-recording.changed", active);
+        },
+      };
+    };
+
+    const transitions = [
+      "dispose",
+      "stop",
+      "lock_screen",
+      "suspend",
+      "note_switched",
+      "disabled",
+      "already_recording_bus",
+      "already_recording_context",
+    ] as const;
+
+    for (const transition of transitions) {
+      const h = createHangingAsrHarness();
+      await h.host.start();
+      await h.controller.reportMeetingNoteContext({
+        meetingId: "note-hang",
+        isRecording: false,
+        isUnrecordedNote: true,
+      });
+      h.controller.updateSettings({ enabled: true, detectDelaySeconds: 5 });
+
+      // First poll establishes active call at t=0.
+      await h.controller.pollNow();
+      expect(h.controller.getState().state).toBe("debouncing");
+
+      // Advance logical clock past detectDelaySeconds and trigger attribution lookup.
+      h.advanceNow(5_000);
+      const pollPromise = h.controller.pollNow();
+      await h.waitForHangingFetch();
+
+      const activeSignal = h.capturedSignals[h.capturedSignals.length - 1]!;
+      expect(activeSignal.aborted).toBe(false);
+
+      const t0 = performance.now();
+      if (transition === "dispose") {
+        await h.controller.dispose();
+        const disposeMs = performance.now() - t0;
+        // Previously stalled 4,999-5,000ms waiting on VOICE_SETTINGS_TIMEOUT_MS.
+        expect(disposeMs).toBeLessThan(200);
+      } else if (transition === "stop") {
+        await h.controller.stop();
+        expect(performance.now() - t0).toBeLessThan(200);
+      } else if (transition === "lock_screen") {
+        h.emitScreen("lock-screen");
+      } else if (transition === "suspend") {
+        h.emitScreen("suspend");
+      } else if (transition === "note_switched") {
+        await h.controller.reportMeetingNoteContext({
+          meetingId: "note-other",
+          isRecording: false,
+          isUnrecordedNote: false,
+        });
+      } else if (transition === "disabled") {
+        h.controller.updateSettings({ enabled: false });
+      } else if (transition === "already_recording_bus") {
+        h.setRecordingActive(true);
+      } else if (transition === "already_recording_context") {
+        await h.controller.reportMeetingNoteContext({
+          meetingId: "note-hang",
+          isRecording: true,
+          isUnrecordedNote: false,
+        });
+      }
+
+      expect(activeSignal.aborted).toBe(true);
+      await pollPromise;
+      expect(performance.now() - t0).toBeLessThan(200);
+      expect(h.controller.getState().countdown).toBeNull();
+      expect(
+        h.events.filter((e) => e.kind === "countdown_started"),
+      ).toHaveLength(0);
+
+      await h.controller.dispose();
+    }
+
+    // Control 1: startNow hanging voice-settings fetch aborts immediately on dispose().
+    {
+      const h = createHangingAsrHarness({ fastFirstResolve: true });
+      await h.host.start();
+      await h.controller.reportMeetingNoteContext({
+        meetingId: "note-startnow-abort",
+        isRecording: false,
+        isUnrecordedNote: true,
+      });
+      h.controller.updateSettings({ enabled: true, detectDelaySeconds: 5 });
+      await h.controller.pollNow();
+      h.advanceNow(5_000);
+      await h.controller.pollNow();
+
+      const countdownId = h.controller.getState().countdown!.countdownId;
+      h.resetFetchBarrier();
+      const startNowPromise = h.controller.startNow(countdownId);
+      await h.waitForHangingFetch();
+      const startNowSignal = h.capturedSignals[h.capturedSignals.length - 1]!;
+      expect(startNowSignal.aborted).toBe(false);
+
+      const t0 = performance.now();
+      await h.controller.dispose();
+      const result = await startNowPromise;
+      expect(startNowSignal.aborted).toBe(true);
+      expect(performance.now() - t0).toBeLessThan(200);
+      expect(result.ok).toBe(false);
+      expect(
+        h.events.filter((e) => e.kind === "auto_capture_triggered"),
+      ).toHaveLength(0);
+    }
+
+    // Control 2: tickCountdown hanging voice-settings fetch aborts immediately on note_switched.
+    {
+      vi.useFakeTimers();
+      const h = createHangingAsrHarness({ fastFirstResolve: true });
+      await h.host.start();
+      await h.controller.reportMeetingNoteContext({
+        meetingId: "note-tick-abort",
+        isRecording: false,
+        isUnrecordedNote: true,
+      });
+      h.controller.updateSettings({ enabled: true, detectDelaySeconds: 5 });
+      await h.controller.pollNow();
+      h.advanceNow(5_000);
+      await h.controller.pollNow();
+      expect(h.controller.getState().state).toBe("countdown");
+
+      h.resetFetchBarrier();
+      vi.advanceTimersByTime(1_000);
+      await h.waitForHangingFetch();
+      const tickSignal = h.capturedSignals[h.capturedSignals.length - 1]!;
+      expect(tickSignal.aborted).toBe(false);
+
+      await h.controller.reportMeetingNoteContext({
+        meetingId: "note-switched-away",
+        isRecording: false,
+        isUnrecordedNote: false,
+      });
+      expect(tickSignal.aborted).toBe(true);
+      expect(h.controller.getState().countdown).toBeNull();
+      expect(
+        h.events.filter((e) => e.kind === "auto_capture_triggered"),
+      ).toHaveLength(0);
+      await h.controller.dispose();
+    }
+  });
+
+  it("enforces start() idempotency, zero-leak aborted start(), reversible stop()->start(), terminal dispose()->start(), and normal host teardown", async () => {
+    const createTrackedSubscriptions = () => {
+      const counts = {
+        recording: 0,
+        dictation: 0,
+        screen: 0,
+        busRecording: 0,
+        busDictation: 0,
+      };
+      const total = (): number =>
+        counts.recording +
+        counts.dictation +
+        counts.screen +
+        counts.busRecording +
+        counts.busDictation;
+
+      const bus = new EventBus();
+      const origOn = bus.on.bind(bus);
+      bus.on = <K extends keyof BusEvents>(
+        event: K,
+        listener: (...args: BusEvents[K]) => void,
+      ) => {
+        const off = origOn(event, listener);
+        if (event === "meeting-recording.changed") counts.busRecording += 1;
+        if (event === "global-dictation.changed") counts.busDictation += 1;
+        let removed = false;
+        return () => {
+          if (removed) return;
+          removed = true;
+          if (event === "meeting-recording.changed") counts.busRecording -= 1;
+          if (event === "global-dictation.changed") counts.busDictation -= 1;
+          off();
+        };
+      };
+
+      const screenMonitor: MeetingCallScreenMonitor = {
+        subscribe: () => {
+          counts.screen += 1;
+          let removed = false;
+          return () => {
+            if (removed) return;
+            removed = true;
+            counts.screen -= 1;
+          };
+        },
+      };
+      const recordingMonitor = {
+        isMeetingRecordingActive: () => false,
+        subscribe: () => {
+          counts.recording += 1;
+          let removed = false;
+          return () => {
+            if (removed) return;
+            removed = true;
+            counts.recording -= 1;
+          };
+        },
+      };
+      const dictationMonitor = {
+        isGlobalDictationActive: () => false,
+        subscribe: () => {
+          counts.dictation += 1;
+          let removed = false;
+          return () => {
+            if (removed) return;
+            removed = true;
+            counts.dictation -= 1;
+          };
+        },
+      };
+
+      const config = new ConfigStore(path.join(tempDirectory(), "config.json"));
+      const log: Logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+
+      const makeCtx = (signal?: AbortSignal): ModuleContext => ({
+        config,
+        log,
+        bus,
+        ...(signal ? { signal } : {}),
+        get: () => {
+          throw new Error("Unused in test");
+        },
+      });
+
+      return {
+        counts,
+        total,
+        bus,
+        config,
+        log,
+        screenMonitor,
+        recordingMonitor,
+        dictationMonitor,
+        makeCtx,
+      };
+    };
+
+    // 1. start() called twice (concurrently AND sequentially) keeps subscription count at 5 (never 10).
+    {
+      const env = createTrackedSubscriptions();
+      const getCapability = vi.fn(async () => ({
+        supported: true,
+        platform: "linux" as const,
+        mode: "linux_pipewire_pulse_probe" as const,
+      }));
+      const controller = new MeetingCallDetectorController({
+        probe: {
+          platform: "linux",
+          getCapability,
+          probe: async () => ({
+            micActive: false,
+            activeApps: [],
+            dndActive: false,
+            rawClientCount: 0,
+          }),
+          dispose: async () => undefined,
+        },
+        screenMonitor: env.screenMonitor,
+        recordingMonitor: env.recordingMonitor,
+        dictationMonitor: env.dictationMonitor,
+      });
+
+      const ctx = env.makeCtx();
+      await Promise.all([controller.start(ctx), controller.start(ctx)]);
+      expect(env.total()).toBe(5);
+      expect(getCapability).toHaveBeenCalledTimes(1);
+
+      await controller.start(ctx);
+      expect(env.total()).toBe(5);
+      expect(getCapability).toHaveBeenCalledTimes(1);
+
+      await controller.dispose();
+      expect(env.total()).toBe(0);
+    }
+
+    // 2. Aborted/cancelled start() WITHOUT calling dispose() leaves strictly 0 leaked subscriptions.
+    {
+      const env = createTrackedSubscriptions();
+      let seenSignal: AbortSignal | undefined;
+      let releaseCapability!: () => void;
+      const controller = new MeetingCallDetectorController({
+        probe: {
+          platform: "linux",
+          getCapability: (signal) => {
+            seenSignal = signal;
+            return new Promise<MeetingCallDetectorPlatformCapability>(
+              (resolve, reject) => {
+                const onAbort = (): void => reject(new CallProbeAbortedError());
+                signal?.addEventListener("abort", onAbort, { once: true });
+                releaseCapability = () => {
+                  signal?.removeEventListener("abort", onAbort);
+                  resolve({
+                    supported: true,
+                    platform: "linux",
+                    mode: "linux_pipewire_pulse_probe",
+                  });
+                };
+              },
+            );
+          },
+          probe: async () => ({
+            micActive: false,
+            activeApps: [],
+            dndActive: false,
+            rawClientCount: 0,
+          }),
+          dispose: async () => undefined,
+        },
+        screenMonitor: env.screenMonitor,
+        recordingMonitor: env.recordingMonitor,
+        dictationMonitor: env.dictationMonitor,
+      });
+
+      // Pre-aborted signal registers 0 subscriptions.
+      const preAborted = new AbortController();
+      preAborted.abort();
+      await controller.start(env.makeCtx(preAborted.signal));
+      expect(env.total()).toBe(0);
+
+      // Mid-flight abort rolls back all 5 subscriptions with NO dispose() call.
+      const midAbort = new AbortController();
+      const startPromise = controller.start(env.makeCtx(midAbort.signal));
+      expect(env.total()).toBe(5);
+
+      midAbort.abort();
+      expect(seenSignal?.aborted).toBe(true);
+      expect(env.total()).toBe(0);
+      await startPromise;
+      expect(env.total()).toBe(0);
+
+      // A subsequent fresh start() still works cleanly after an aborted start().
+      const freshPromise = controller.start(env.makeCtx());
+      releaseCapability();
+      await freshPromise;
+      expect(env.total()).toBe(5);
+      await controller.dispose();
+      expect(env.total()).toBe(0);
+    }
+
+    // 3. Reversible stop()->start() keeps real Linux probe+runner alive, while terminal dispose()->start() rejects cleanly.
+    {
+      const env = createTrackedSubscriptions();
+      const spawnFakeLinux: ProbeSpawnFn = (file, args) => {
+        const stdout = new EventEmitter();
+        const stderr = new EventEmitter();
+        const child = Object.assign(new EventEmitter(), {
+          pid: 5151,
+          stdout,
+          stderr,
+          exitCode: null as number | null,
+          signalCode: null as NodeJS.Signals | null,
+          kill: vi.fn(() => true),
+        });
+        queueMicrotask(() => {
+          if (file === "pactl" && args[0] === "info") {
+            stdout.emit("data", Buffer.from("Server Name: PulseAudio\n"));
+            child.exitCode = 0;
+            child.emit("close", 0);
+            return;
+          }
+          if (file === "pactl" && args[0] === "list") {
+            stdout.emit(
+              "data",
+              Buffer.from(
+                'Source Output #1\nCorked: no\napplication.name = "Zoom"\n',
+              ),
+            );
+            child.exitCode = 0;
+            child.emit("close", 0);
+            return;
+          }
+          child.exitCode = 1;
+          child.emit("close", 1);
+        });
+        return child as unknown as ChildProcess;
+      };
+
+      const runner = createBoundedCommandRunner({
+        platform: "linux",
+        spawnImpl: spawnFakeLinux,
+      });
+      const probe = createDefaultMeetingCallProbe({
+        platform: "linux",
+        runner,
+      });
+      const controller = new MeetingCallDetectorController({
+        probe,
+        screenMonitor: env.screenMonitor,
+        recordingMonitor: env.recordingMonitor,
+        dictationMonitor: env.dictationMonitor,
+      });
+
+      const ctx = env.makeCtx();
+      await controller.start(ctx);
+      expect(env.total()).toBe(5);
+      controller.updateSettings({ enabled: true, detectDelaySeconds: 15 });
+      const beforeStop = await controller.pollNow();
+      expect(beforeStop.state).toBe("debouncing");
+      expect(beforeStop.detected_app?.id).toBe("zoom");
+
+      // stop() tears down subscriptions reversibly without disposing the Linux probe/runner.
+      await controller.stop();
+      expect(env.total()).toBe(0);
+      expect(controller.getState().state).toBe("disabled");
+
+      // start() after stop() restarts cleanly with 5 subscriptions and a working Linux probe.
+      await controller.start(ctx);
+      expect(env.total()).toBe(5);
+      expect(controller.getCapability().supported).toBe(true);
+      const afterRestart = await controller.pollNow();
+      expect(afterRestart.state).toBe("debouncing");
+      expect(afterRestart.detected_app?.id).toBe("zoom");
+
+      // dispose() is terminal: clears subscriptions, disposes runner/probe, and rejects future start().
+      await controller.dispose();
+      expect(env.total()).toBe(0);
+      expect(controller.getState().reason).toBe("disposed");
+
+      await expect(controller.start(ctx)).rejects.toThrow(/disposed/i);
+      expect(env.total()).toBe(0);
+      await expect(probe.getCapability()).rejects.toBeInstanceOf(
+        CallProbeAbortedError,
+      );
+    }
+
+    // 4. Normal host shutdown control: prepareQuit dispose() + ModuleHost.stop("quit") leaves 0 subscriptions.
+    {
+      const env = createTrackedSubscriptions();
+      const disposeProbe = vi.fn(async () => undefined);
+      const controller = new MeetingCallDetectorController({
+        probe: {
+          platform: "linux",
+          getCapability: async () => ({
+            supported: true,
+            platform: "linux",
+            mode: "linux_pipewire_pulse_probe",
+          }),
+          probe: async () => ({
+            micActive: false,
+            activeApps: [],
+            dndActive: false,
+            rawClientCount: 0,
+          }),
+          dispose: disposeProbe,
+        },
+        screenMonitor: env.screenMonitor,
+        recordingMonitor: env.recordingMonitor,
+        dictationMonitor: env.dictationMonitor,
+      });
+      const host = new ModuleHost([controller], {
+        config: env.config,
+        log: env.log,
+        bus: env.bus,
+      });
+
+      await host.start();
+      expect(env.total()).toBe(5);
+
+      const disposePromise = controller.dispose();
+      await host.stop("quit");
+      await disposePromise;
+
+      expect(env.total()).toBe(0);
+      expect(disposeProbe).toHaveBeenCalledTimes(1);
+    }
   });
 });
