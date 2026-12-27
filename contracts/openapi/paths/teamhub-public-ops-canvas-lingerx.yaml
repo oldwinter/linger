@@ -873,3 +873,234 @@ tenantOpsCanvasMobileOutline:
         $ref: "../components/common.yaml#/components/responses/NotFound"
       "503":
         $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+tenantOpsCanvasHandoffWireSendBack:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: wireId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [OpsCanvas]
+    operationId: sendBackOpsCanvasHandoffWire
+    summary: Send a deliverable paused at a you_review gate back to the upstream step with structured feedback.
+    description: >-
+      Human-owner-only review decision. Atomically increments durable
+      sendBackCount under per-tenant locking, dispatches revision feedback to
+      the upstream step, supports idempotent replay via sendBackOperationId or
+      Idempotency-Key (including while a zone is paused), and trips the hard
+      circuit breaker into needs_you_escalated (409
+      OPS_CANVAS_SEND_BACK_LIMIT_REACHED) once sendBackLimit (default 3, hard
+      ceiling 5) is reached.
+    parameters:
+      - name: Idempotency-Key
+        in: header
+        required: false
+        description: Optional client-generated idempotency key equivalent to request body sendBackOperationId.
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 128
+          pattern: "^[A-Za-z0-9][A-Za-z0-9._:-]*$"
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/ops-canvas-lingerx.yaml#/components/schemas/OpsCanvasHandoffWireSendBackRequest"
+    responses:
+      "200":
+        description: Revision feedback dispatched upstream or idempotently replayed.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/ops-canvas-lingerx.yaml#/components/schemas/OpsCanvasHandoffWireSendBackResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+tenantOpsCanvasWorkflowExport:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [OpsCanvas]
+    operationId: exportOpsCanvasWorkflow
+    summary: Export the signed-in owner's Ops Canvas workflow as a deterministic .linger-workflow.yaml document.
+    description: >-
+      Exports an everyday-collaboration .linger-workflow.yaml document (<= 256
+      KiB) capturing the caller's active workflow steps, you_review gates,
+      send_back_limit settings, and live handoff wires with deterministic
+      round-trip safe formatting and strict secret/path redaction.
+    responses:
+      "200":
+        description: Deterministic exported .linger-workflow.yaml payload and parsed template.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/ops-canvas-lingerx.yaml#/components/schemas/OpsCanvasWorkflowExportResponse"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+tenantOpsCanvasWorkflowValidate:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [OpsCanvas]
+    operationId: validateOpsCanvasWorkflow
+    summary: Strictly validate a .linger-workflow.yaml template without mutating Ops Canvas state.
+    description: >-
+      Validates YAML size (<= 256 KiB), rejects anchors/aliases/merge keys/bombs,
+      rejects unknown or non-everyday fields, enforces tool/permission
+      allowlists, checks send_back_limit (1..5), checks DAG acyclicity and
+      chain depth (<= 5 hops), and returns structured validation errors.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/ops-canvas-lingerx.yaml#/components/schemas/OpsCanvasWorkflowValidateRequest"
+    responses:
+      "200":
+        description: Validation result containing normalized template or structured validation errors.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/ops-canvas-lingerx.yaml#/components/schemas/OpsCanvasWorkflowValidateResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "413":
+        $ref: "../components/common.yaml#/components/responses/PayloadTooLarge"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+tenantOpsCanvasWorkflowImport:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [OpsCanvas]
+    operationId: importOpsCanvasWorkflow
+    summary: Validate and atomically instantiate a .linger-workflow.yaml template onto Ops Canvas wires.
+    description: >-
+      Parses and validates the declarative workflow template fail-closed,
+      authorizes all bound room/agent/task endpoints against caller visibility,
+      checks tenant-wide DAG acyclicity atomically before mutating any wire,
+      instantiates live handoff wires with you_review and send_back_limit
+      metadata, and supports idempotency via operationId or Idempotency-Key.
+    parameters:
+      - name: Idempotency-Key
+        in: header
+        required: false
+        description: Optional client-generated idempotency key equivalent to request body operationId.
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 128
+          pattern: "^[A-Za-z0-9][A-Za-z0-9._:-]*$"
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/ops-canvas-lingerx.yaml#/components/schemas/OpsCanvasWorkflowImportRequest"
+    responses:
+      "200":
+        description: Dry-run preview or idempotent replay of an imported workflow template.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/ops-canvas-lingerx.yaml#/components/schemas/OpsCanvasWorkflowImportResponse"
+      "201":
+        description: Newly instantiated Ops Canvas workflow template and wires.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/ops-canvas-lingerx.yaml#/components/schemas/OpsCanvasWorkflowImportResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "413":
+        $ref: "../components/common.yaml#/components/responses/PayloadTooLarge"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+tenantOpsCanvasWorkflowDiff:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [OpsCanvas]
+    operationId: diffOpsCanvasWorkflow
+    summary: Compute a risk-tiered diff between two .linger-workflow.yaml templates (or current canvas vs proposed update).
+    description: >-
+      Compares previousYaml (or the signed-in owner's exported Ops Canvas
+      workflow when previousYaml is omitted) against nextYaml. Forces riskLevel
+      elevated whenever any you_review gate is removed, any tool or permission
+      is added, privilege scope increases, send_back_limit or max_hops rises,
+      an unreviewed handoff is added, or an external URI is added to a prompt;
+      harmless wording/description/prompt-only edits yield riskLevel low.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/ops-canvas-lingerx.yaml#/components/schemas/OpsCanvasWorkflowDiffRequest"
+    responses:
+      "200":
+        description: Risk-tiered workflow diff result with structured reasons and changes.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/ops-canvas-lingerx.yaml#/components/schemas/OpsCanvasWorkflowDiffResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "413":
+        $ref: "../components/common.yaml#/components/responses/PayloadTooLarge"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"

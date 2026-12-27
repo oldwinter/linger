@@ -702,6 +702,30 @@ func opsCanvasHandoffMessageID(tenantID, wireID, operationID string) string {
 	return "message_" + hex.EncodeToString(digest[:16])
 }
 
+func opsCanvasSendBackMessageID(tenantID, wireID, operationID string, attempt int) string {
+	t := strings.TrimSpace(tenantID)
+	w := strings.TrimSpace(wireID)
+	o := strings.TrimSpace(operationID)
+	if t == "" || w == "" || o == "" {
+		return ""
+	}
+	digest := sha256.Sum256([]byte(fmt.Sprintf("opscanvas-handoff-sendback\x00%s\x00%s\x00%s\x00%d", t, w, o, max(1, attempt))))
+	return "message_" + hex.EncodeToString(digest[:16])
+}
+
+func handoffDispatchIdempotencyKeys(event HandoffDispatchEvent) (lockOpKey, deterministicMsgID string) {
+	opID := strings.TrimSpace(event.OperationID)
+	if opID == "" {
+		return "", ""
+	}
+	if event.IsSendBack {
+		attempt := max(1, event.SendBackAttempt)
+		return fmt.Sprintf("sendback|%s|%d", opID, attempt),
+			opsCanvasSendBackMessageID(event.TenantID, event.WireID, opID, attempt)
+	}
+	return opID, opsCanvasHandoffMessageID(event.TenantID, event.WireID, opID)
+}
+
 func queryCommittedHandoffMessage(
 	ctx context.Context,
 	q committedMessageQuerier,

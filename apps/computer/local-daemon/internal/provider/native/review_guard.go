@@ -165,7 +165,7 @@ func isPowerShellToolName(toolName string) bool {
 
 func isFileMutationTool(call acpUpdate, toolName string) bool {
 	switch strings.ToLower(strings.TrimSpace(call.Kind)) {
-	case "edit", "delete", "move":
+	case "edit", "delete", "move", "write":
 		return true
 	}
 	return fileMutationToolNames[strings.ToLower(strings.TrimSpace(toolName))]
@@ -603,6 +603,40 @@ func prepareToolReview(
 	transcript []permission.TranscriptEntry,
 ) preparedToolReview {
 	input := normalizeToolInput(rawInput)
+	var locationPaths []string
+	for _, loc := range call.Locations {
+		if trimmed := strings.TrimSpace(loc.Path); trimmed != "" {
+			locationPaths = append(locationPaths, trimmed)
+		}
+	}
+	if len(locationPaths) > 0 {
+		if _, hasLocations := input["locations"]; !hasLocations {
+			input["locations"] = locationPaths
+		}
+	}
+	if len(rawInput) == 0 {
+		if trimmedRaw := strings.TrimSpace(string(call.RawInput)); trimmedRaw != "" {
+			var decodedRaw any
+			if json.Unmarshal(call.RawInput, &decodedRaw) != nil {
+				input["raw_input"] = trimmedRaw
+			} else if decodedRaw != nil {
+				if obj, isObj := decodedRaw.(map[string]any); !isObj || len(obj) > 0 {
+					input["raw_input"] = decodedRaw
+				}
+			}
+		}
+	}
+	// Always strip any caller-supplied acp_kind (including case variants) so
+	// untrusted rawInput can never inject or shadow the authoritative ACP kind,
+	// even when call.Kind is empty.
+	for key := range input {
+		if strings.EqualFold(key, "acp_kind") {
+			delete(input, key)
+		}
+	}
+	if acpKind := strings.ToLower(strings.TrimSpace(call.Kind)); acpKind != "" {
+		input["acp_kind"] = acpKind
+	}
 	encoded, _ := json.Marshal(input)
 	trimmedTranscript := permission.Trim(transcript)
 
@@ -613,14 +647,21 @@ func prepareToolReview(
 		}
 		evidence := permission.RunScriptEvidence(toolName, input)
 		if surface == "file_edit" {
+			hasPathKey := false
+			for _, key := range fileToolPathKeys {
+				if raw, exists := input[key]; exists && raw != nil {
+					hasPathKey = true
+					break
+				}
+			}
 			paths, valid := extractFileToolPaths(input)
-			if !valid {
+			allPaths := append(slices.Clone(paths), locationPaths...)
+			if (hasPathKey && !valid) || len(allPaths) == 0 {
 				evidence = appendMissingEvidence(evidence, "target file path is missing or invalid")
-			} else {
-				for _, p := range paths {
-					if !ordinaryWorkspaceMutationPath(p, workspace, nil) {
-						evidence = appendMissingEvidence(evidence, fmt.Sprintf("target path %q is outside the workspace or targets a protected location", p))
-					}
+			}
+			for _, p := range allPaths {
+				if !ordinaryWorkspaceMutationPath(p, workspace, nil) {
+					evidence = appendMissingEvidence(evidence, fmt.Sprintf("target path %q is outside the workspace or targets a protected location", p))
 				}
 			}
 		}

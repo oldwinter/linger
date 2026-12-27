@@ -230,6 +230,8 @@ func (a *App) createOpsCanvasHandoffWire(c *gin.Context) {
 		Trigger:               opscanvas.HandoffTrigger(req.Trigger),
 		HandoffPromptTemplate: req.HandoffPromptTemplate,
 		RequireOwnerApproval:  req.RequireOwnerApproval,
+		YouReview:             req.YouReview,
+		SendBackLimit:         req.SendBackLimit,
 		Enabled:               req.Enabled,
 		MaxHops:               req.MaxHops,
 	})
@@ -262,6 +264,8 @@ func (a *App) updateOpsCanvasHandoffWire(c *gin.Context) {
 	input := opscanvas.UpdateHandoffWireInput{
 		HandoffPromptTemplate: req.HandoffPromptTemplate,
 		RequireOwnerApproval:  req.RequireOwnerApproval,
+		YouReview:             req.YouReview,
+		SendBackLimit:         req.SendBackLimit,
 		Enabled:               req.Enabled,
 		MaxHops:               req.MaxHops,
 	}
@@ -376,6 +380,42 @@ func (a *App) rejectOpsCanvasHandoffWire(c *gin.Context) {
 }
 
 func (a *App) writeOpsCanvasError(c *gin.Context, operation string, err error) {
+	var circuitErr *opscanvas.SendBackCircuitBreakerError
+	if errors.As(err, &circuitErr) {
+		code := "circuit_breaker_tripped"
+		a.writeErrorWithDetails(
+			c,
+			http.StatusConflict,
+			"OPS_CANVAS_SEND_BACK_LIMIT_REACHED",
+			circuitErr.Error(),
+			[]httpapi.ErrorDetail{{
+				Field:  "sendBackCount",
+				Code:   &code,
+				Reason: circuitErr.Error(),
+			}},
+		)
+		return
+	}
+	var wfValErr *opscanvas.WorkflowValidationError
+	if errors.As(err, &wfValErr) {
+		details := make([]httpapi.ErrorDetail, 0, len(wfValErr.Issues))
+		for _, issue := range wfValErr.Issues {
+			code := issue.Code
+			details = append(details, httpapi.ErrorDetail{
+				Field:  issue.Field,
+				Code:   &code,
+				Reason: issue.Message,
+			})
+		}
+		a.writeErrorWithDetails(
+			c,
+			http.StatusBadRequest,
+			"OPS_CANVAS_WORKFLOW_INVALID",
+			wfValErr.Error(),
+			details,
+		)
+		return
+	}
 	var wireCycleErr *opscanvas.WireCycleError
 	if errors.As(err, &wireCycleErr) {
 		detailCode := "wire_cycle"
@@ -458,6 +498,10 @@ func (a *App) writeOpsCanvasError(c *gin.Context, operation string, err error) {
 		a.writeError(c, http.StatusNotFound, "OPS_CANVAS_HANDOFF_RUN_NOT_FOUND", err.Error())
 	case errors.Is(err, opscanvas.ErrHandoffRunNotAwaitingReview):
 		a.writeError(c, http.StatusConflict, "OPS_CANVAS_HANDOFF_RUN_NOT_AWAITING_APPROVAL", err.Error())
+	case errors.Is(err, opscanvas.ErrHandoffRunNotReviewGate):
+		a.writeError(c, http.StatusConflict, "OPS_CANVAS_HANDOFF_RUN_NOT_AWAITING_REVIEW", err.Error())
+	case errors.Is(err, opscanvas.ErrSendBackLimitReached):
+		a.writeError(c, http.StatusConflict, "OPS_CANVAS_SEND_BACK_LIMIT_REACHED", err.Error())
 	case errors.Is(err, opscanvas.ErrHandoffRunAlreadyDispatched):
 		a.writeError(c, http.StatusConflict, "OPS_CANVAS_HANDOFF_RUN_ALREADY_DISPATCHED", err.Error())
 	case errors.Is(err, opscanvas.ErrHandoffRunInFlight):
@@ -478,6 +522,21 @@ func (a *App) writeOpsCanvasError(c *gin.Context, operation string, err error) {
 		a.writeError(c, http.StatusForbidden, "OPS_CANVAS_TARGET_UNAUTHORIZED", err.Error())
 	case errors.Is(err, opscanvas.ErrWakeTargetUnavailable):
 		a.writeError(c, http.StatusConflict, "OPS_CANVAS_TARGET_UNAVAILABLE", err.Error())
+	case errors.Is(err, opscanvas.ErrWorkflowPayloadTooLarge):
+		limit := int64(opscanvas.MaxWorkflowYAMLBytes)
+		code := "too_large"
+		a.writeErrorWithDetails(
+			c,
+			http.StatusRequestEntityTooLarge,
+			"OPS_CANVAS_PAYLOAD_TOO_LARGE",
+			err.Error(),
+			[]httpapi.ErrorDetail{{
+				Field:      "yaml",
+				Code:       &code,
+				Reason:     "workflow YAML exceeds maximum allowed 256 KiB byte size",
+				LimitBytes: &limit,
+			}},
+		)
 	case errors.Is(err, opscanvas.ErrPayloadTooLarge):
 		limit := int64(opscanvas.MaxLayoutBodyBytes)
 		code := "too_large"
@@ -698,6 +757,46 @@ func toPublicOpsCanvasHandoffRunReceipt(r opscanvas.HandoffRunReceipt) httpapi.O
 		v := r.ApprovalRequestID
 		out.ApprovalRequestId = &v
 	}
+	if r.SendBackCount > 0 {
+		v := r.SendBackCount
+		out.SendBackCount = &v
+	}
+	if r.SendBackLimit > 0 {
+		v := r.SendBackLimit
+		out.SendBackLimit = &v
+	}
+	if r.CircuitBreakerTripped {
+		v := true
+		out.CircuitBreakerTripped = &v
+	}
+	if r.LastSendBackFeedback != "" {
+		v := r.LastSendBackFeedback
+		out.LastSendBackFeedback = &v
+	}
+	if r.LastSendBackReason != "" {
+		v := r.LastSendBackReason
+		out.LastSendBackReason = &v
+	}
+	if len(r.SendBackHistory) > 0 {
+		hist := make([]httpapi.OpsCanvasHandoffSendBackRecord, 0, len(r.SendBackHistory))
+		for _, item := range r.SendBackHistory {
+			rec := httpapi.OpsCanvasHandoffSendBackRecord{
+				Attempt:  item.Attempt,
+				Feedback: item.Feedback,
+				SentAt:   item.SentAt.UTC(),
+			}
+			if item.SendBackOperationID != "" {
+				v := item.SendBackOperationID
+				rec.SendBackOperationId = &v
+			}
+			if item.Reason != "" {
+				v := item.Reason
+				rec.Reason = &v
+			}
+			hist = append(hist, rec)
+		}
+		out.SendBackHistory = &hist
+	}
 	return out
 }
 
@@ -705,6 +804,11 @@ func toPublicOpsCanvasHandoffWire(w opscanvas.HandoffWire) httpapi.OpsCanvasHand
 	pending := make([]httpapi.OpsCanvasHandoffRunReceipt, 0, len(w.PendingRuns))
 	for _, r := range w.PendingRuns {
 		pending = append(pending, toPublicOpsCanvasHandoffRunReceipt(r))
+	}
+	youReview := w.YouReview
+	sendBackLimit := w.SendBackLimit
+	if sendBackLimit <= 0 {
+		sendBackLimit = opscanvas.DefaultSendBackLimit
 	}
 	out := httpapi.OpsCanvasHandoffWire{
 		WireId: w.WireID,
@@ -719,11 +823,29 @@ func toPublicOpsCanvasHandoffWire(w opscanvas.HandoffWire) httpapi.OpsCanvasHand
 		Trigger:               httpapi.OpsCanvasHandoffTrigger(w.Trigger),
 		HandoffPromptTemplate: w.HandoffPromptTemplate,
 		RequireOwnerApproval:  w.RequireOwnerApproval,
+		YouReview:             &youReview,
+		SendBackLimit:         &sendBackLimit,
 		Enabled:               w.Enabled,
 		MaxHops:               w.MaxHops,
 		PendingRuns:           pending,
 		CreatedAt:             w.CreatedAt.UTC(),
 		UpdatedAt:             w.UpdatedAt.UTC(),
+	}
+	if w.WorkflowTemplateID != "" {
+		v := w.WorkflowTemplateID
+		out.WorkflowTemplateId = &v
+	}
+	if w.SourceStepID != "" {
+		v := w.SourceStepID
+		out.SourceStepId = &v
+	}
+	if w.TargetStepID != "" {
+		v := w.TargetStepID
+		out.TargetStepId = &v
+	}
+	if w.HandIn != "" {
+		v := w.HandIn
+		out.HandIn = &v
 	}
 	if w.OperationID != "" {
 		v := w.OperationID

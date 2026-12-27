@@ -493,7 +493,7 @@ func TestPrepareBoundsOversizedLinesAndPreservesTerminalEventOverTrailingProgres
 	t.Parallel()
 	fake := newFakeTool(t)
 	fake.write("status.json", status(model(testModel, "absent")))
-	oversizedNoise := json.RawMessage(`"` + strings.Repeat("x", maxPrepareLineBytes+4096) + `"`)
+	oversizedNoise := json.RawMessage(`"` + strings.Repeat("x", maxEventLine+4096) + `"`)
 	fake.script("download", fakeScript{Lines: []fakeLine{
 		{Line: oversizedNoise},
 		{Line: json.RawMessage(`{"schema":"localmodels.library-event/v1","event":"progress","phase":"download","done":500,"total":1000}`)},

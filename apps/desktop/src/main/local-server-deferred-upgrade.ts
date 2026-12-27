@@ -259,6 +259,9 @@ export async function prestageBundledToolAndRuntime<
     | undefined
   >;
   readonly readPublishedTool: (file: string) => Promise<TTool | undefined>;
+  readonly shouldPrepareTool?: () => Promise<boolean>;
+  readonly requirePublishedTool?: boolean;
+  readonly onPrepareToolError?: (error: unknown) => Promise<void> | void;
   readonly ensureTool: (
     home: string,
     source: TTool,
@@ -282,19 +285,33 @@ export async function prestageBundledToolAndRuntime<
         options.preStagedNativeComponentKeys.add(key);
       }
     }
-    const source = await options.readPublishedTool(distributionFile);
-    if (!source) return;
-    const startedAt = Date.now();
-    await options.ensureTool(
-      options.home,
-      source,
-      distributionFile,
-      options.signal,
-    );
-    options.ctx?.log.info("local_server.update_tool_prepared", {
-      sha256: source.sha256.slice(0, 12),
-      ms: Date.now() - startedAt,
-    });
+    if (options.shouldPrepareTool && !(await options.shouldPrepareTool())) {
+      return;
+    }
+    try {
+      const source = await options.readPublishedTool(distributionFile);
+      if (!source) {
+        if (options.requirePublishedTool) {
+          throw new Error("Missing LocalModels distribution");
+        }
+        return;
+      }
+      const startedAt = Date.now();
+      await options.ensureTool(
+        options.home,
+        source,
+        distributionFile,
+        options.signal,
+      );
+      options.ctx?.log.info("local_server.update_tool_prepared", {
+        sha256: source.sha256.slice(0, 12),
+        ms: Date.now() - startedAt,
+      });
+    } catch (error) {
+      options.signal.throwIfAborted();
+      await options.onPrepareToolError?.(error);
+      throw error;
+    }
   };
   const results = await Promise.allSettled([
     prepareTool(),

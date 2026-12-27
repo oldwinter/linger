@@ -1281,11 +1281,11 @@ func loadModelPresetsMapStrict(stateDir string) (map[string]ModelPreset, error) 
 
 // A served name can also be a different model's catalog ID. Only legacy
 // specs without a catalog ID need the served name and Pi selector aliases.
-func (s DirectPiModelSpec) presetModelID() string {
-	if id := strings.TrimSpace(s.ModelID); id != "" {
+func (spec DirectPiModelSpec) presetModelID() string {
+	if id := strings.TrimSpace(spec.ModelID); id != "" {
 		return id
 	}
-	return strings.TrimSpace(s.Model)
+	return strings.TrimSpace(spec.Model)
 }
 
 func presetKeysForSpec(spec DirectPiModelSpec) []string {

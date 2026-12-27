@@ -24,12 +24,12 @@ func TestAntigravityTransientModelSelectionAndEmptyCatalog(t *testing.T) {
 		dir := t.TempDir()
 		rt := newAntigravityRuntime(Profile{
 			Program: program,
-			Env: map[string]string{
+			Env: withFakeGoRace(map[string]string{
 				agyFakeEnv:           "turn",
 				agyFakeNoDefaultsEnv: "1",
 				agyFakeFailModelEnv:  "gemini-4-neon",
 				"HOME":               dir,
-			},
+			}),
 			Logger: logger,
 		})
 		run, err := rt.Start(t.Context(), "hi", RunSpec{

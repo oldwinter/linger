@@ -286,6 +286,20 @@ func (s *Service) RejectHandoffWireRun(ctx context.Context, scope Scope, wireID,
 	return s.handoff.RejectRun(ctx, scope, wireID, operationID, reason)
 }
 
+// SendBackHandoffWireRun sends a deliverable paused at a node-level you_review
+// gate back to the upstream source step with structured owner revision feedback,
+// enforcing durable send_back_limit (default 3, hard ceiling 5) and tripping
+// the circuit breaker into needs_you_escalated once exhausted.
+func (s *Service) SendBackHandoffWireRun(ctx context.Context, scope Scope, wireID string, input SendBackHandoffInput) (HandoffSendBackResult, error) {
+	if s == nil || s.handoff == nil {
+		return HandoffSendBackResult{}, ErrUnavailable
+	}
+	if err := validateScope(scope); err != nil {
+		return HandoffSendBackResult{}, err
+	}
+	return s.handoff.SendBackRun(ctx, scope, wireID, input)
+}
+
 // TriggerHandoff evaluates all enabled handoff wires matching event inside event.TenantID.
 func (s *Service) TriggerHandoff(ctx context.Context, event HandoffTriggerEvent) ([]HandoffRunReceipt, error) {
 	if s == nil || s.handoff == nil {

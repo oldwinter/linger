@@ -246,6 +246,7 @@ type activeOpLease struct {
 	pauseCapture           *pauseCaptureSlot
 	capsulePauseID         string
 	capsuleFreshObsPending bool
+	capsuleSynthesis       *inFlightCapsuleSynthesis
 	lastInputKind          InputKind
 	pausedAtWall           time.Time
 	resumeAtMono           time.Duration
@@ -288,6 +289,11 @@ type HumanTakeoverController struct {
 	// prefsMu serializes UpdatePrefs read -> merge -> persist -> apply.
 	// Lock order: prefsMu -> mu (never reversed).
 	prefsMu sync.Mutex
+
+	// capsulePersistMu serializes RememberTakeoverCapsule disk writes against
+	// concurrent privacy exclusion updates and capsule dismissals.
+	// Lock order: capsulePersistMu -> mu (never reversed).
+	capsulePersistMu sync.Mutex
 
 	mu                     sync.Mutex
 	closed                 bool
@@ -2843,6 +2849,7 @@ func (c *HumanTakeoverController) Snapshot() HumanTakeoverSnapshot {
 	if c == nil {
 		return HumanTakeoverSnapshot{Status: HumanTakeoverStatusIdle}
 	}
+	c.reconcilePendingCapsulesAgainstProvider()
 	c.mu.Lock()
 	snap := c.snapshotLocked(c.clock.NowMono())
 	c.mu.Unlock()

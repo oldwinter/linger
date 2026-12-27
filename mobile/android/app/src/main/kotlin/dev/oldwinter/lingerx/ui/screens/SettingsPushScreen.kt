@@ -423,6 +423,7 @@ fun SettingsPushScreen(
                             title = testNotifTitle,
                             body = testNotifBody,
                             deepLinkUri = PushBridgeHost.DEFAULT_APPROVAL_DEEP_LINK,
+                            isLocalTestAlert = true,
                         )
                         if (sent) {
                             onShowToast(testSentToast, false)

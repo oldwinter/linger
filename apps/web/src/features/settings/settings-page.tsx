@@ -498,7 +498,12 @@ export function SettingsLayout() {
   const everydayItems = everydayGroups
     .flatMap((group) => group.items)
     .filter(visible);
-  const searchableItems = isEverydaySettings ? everydayItems : engineeringItems;
+  const everydaySearchExtras = engineeringItems.filter(
+    (item) => item.to === "data",
+  );
+  const searchableItems = isEverydaySettings
+    ? [...everydayItems, ...everydaySearchExtras]
+    : engineeringItems;
   const results = searchSettings(searchableItems, term, t, {
     includeNestedSystemRoutes: !isEverydaySettings,
     isToolVisible: (tool) =>
@@ -532,6 +537,9 @@ export function SettingsLayout() {
   const isPhoneChannelsActive =
     isEverydaySettings &&
     (sectionSegment === "channels" || sectionSegment === "phones");
+  const isAboutSectionActive =
+    isEverydaySettings &&
+    (sectionSegment === "about" || sectionSegment === "data");
 
   const link = (
     item: SettingsNavItem,
@@ -544,7 +552,8 @@ export function SettingsLayout() {
     <SettingsLink
       forceActive={
         (item.to === "system" && isSystemSectionActive) ||
-        (item.to === "channels" && isPhoneChannelsActive)
+        (item.to === "channels" && isPhoneChannelsActive) ||
+        (item.to === "about" && isAboutSectionActive)
       }
       highlighted={options?.highlighted}
       key={item.to}

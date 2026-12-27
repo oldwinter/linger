@@ -2082,55 +2082,163 @@ WHERE local_run_id=sqlc.arg(local_run_id)::text;
 -- for 7 days (matching sidebar failed-room retention, including early-failed
 -- Meta Runs whose status_room_id was never set) until the same Agent has a
 -- newer Run there. Succeeded Runs leave.
-SELECT run.run_id,run.status,run.created_at,run.updated_at,run.finished_at,run.attempt_count,run.terminal,run.usage,
-       context.agent_actor_id,actor.kind AS agent_kind,actor.display_name AS agent_display_name,
+WITH room_auth AS MATERIALIZED (
+  SELECT room.id AS room_id,
+         room.tenant_id
+  FROM rooms room
+  JOIN actors caller
+    ON caller.tenant_id = room.tenant_id
+   AND caller.account_id = sqlc.arg(account_id)::text
+   AND caller.kind = 'human'
+  JOIN active_room_members membership
+    ON membership.room_id = collaboration_membership_room_id(room.id)
+   AND membership.actor_id = caller.id
+   AND room_actor_participating(room.id, caller.id)
+  WHERE room.id = sqlc.arg(room_id)::text
+    AND room.deleted_at IS NULL
+    AND room.deletion_started_at IS NULL
+),
+-- Two strictly disjoint candidate sets: runs pinned to status_room_id = room
+-- (indexed by agent_local_runs_status_room_idx) and early-failed Meta runs
+-- with status_room_id IS NULL (only the latest non-thread run per Room Meta
+-- context via agent_local_runs_recent_context_idx can be unsuperseded).
+candidates AS MATERIALIZED (
+  SELECT run.run_id,
+         run.status,
+         run.created_at,
+         run.updated_at,
+         run.finished_at,
+         run.attempt_count,
+         run.terminal,
+         run.usage,
+         run.visibility_kind,
+         run.visibility_title,
+         context.agent_actor_id,
+         context.tenant_id,
+         ra.room_id
+  FROM room_auth ra
+  JOIN agent_local_runs run
+    ON run.status_room_id = ra.room_id
+   AND run.status_room_id IS NOT NULL
+  JOIN agent_execution_contexts context
+    ON context.context_key = run.context_key
+   AND context.tenant_id = ra.tenant_id
+  WHERE (context.context_kind <> 'meta' OR EXISTS (
+          SELECT 1
+          FROM active_room_members agent_member
+          WHERE agent_member.room_id = context.room_id
+            AND agent_member.actor_id = context.agent_actor_id
+            AND agent_member.membership_epoch_id = context.membership_epoch_id
+        ))
+    AND (
+      run.status IN ('queued', 'running')
+      OR (run.status = 'canceled' AND run.finished_at > clock_timestamp() - interval '24 hours')
+      OR (run.status = 'failed' AND run.finished_at > clock_timestamp() - interval '7 days')
+    )
+  UNION ALL
+  SELECT latest_run.run_id,
+         latest_run.status,
+         latest_run.created_at,
+         latest_run.updated_at,
+         latest_run.finished_at,
+         latest_run.attempt_count,
+         latest_run.terminal,
+         latest_run.usage,
+         latest_run.visibility_kind,
+         latest_run.visibility_title,
+         context.agent_actor_id,
+         context.tenant_id,
+         ra.room_id
+  FROM room_auth ra
+  JOIN active_room_members agent_member
+    ON agent_member.room_id = ra.room_id
+  JOIN agent_execution_contexts context
+    ON context.context_kind = 'meta'
+   AND context.room_id = ra.room_id
+   AND context.room_id IS NOT NULL
+   AND context.agent_actor_id = agent_member.actor_id
+   AND context.membership_epoch_id = agent_member.membership_epoch_id
+   AND context.tenant_id = ra.tenant_id
+  CROSS JOIN LATERAL (
+    SELECT run.run_id,
+           run.status,
+           run.created_at,
+           run.updated_at,
+           run.finished_at,
+           run.attempt_count,
+           run.terminal,
+           run.usage,
+           run.visibility_kind,
+           run.visibility_title,
+           run.status_room_id
+    FROM agent_local_runs run
+    WHERE run.context_key = context.context_key
+      AND (run.status_room_id IS NULL OR run.status_room_id = ra.room_id)
+    ORDER BY run.created_at DESC, run.run_id DESC
+    LIMIT 1
+  ) latest_run
+  WHERE latest_run.status = 'failed'
+    AND latest_run.status_room_id IS NULL
+    AND latest_run.finished_at > clock_timestamp() - interval '7 days'
+)
+SELECT candidate.run_id,
+       candidate.status,
+       candidate.created_at,
+       candidate.updated_at,
+       candidate.finished_at,
+       candidate.attempt_count,
+       candidate.terminal,
+       candidate.usage,
+       candidate.agent_actor_id,
+       actor.kind AS agent_kind,
+       actor.display_name AS agent_display_name,
        coalesce((SELECT max(event.event_ordinal) FROM agent_runtime_status_events event
-                 WHERE event.local_run_id=run.run_id),0)::bigint AS event_ordinal,
-       COALESCE(CASE WHEN run.status='canceled' THEN left(run.terminal->>'reason',1000) END,'')::text AS stop_reason,
-       agent_local_run_replied(run.run_id)::boolean AS replied,
-       coalesce(agent_local_run_effective_visibility_kind(run.run_id,run.visibility_kind),'')::text AS visibility_kind,
-       coalesce(agent_local_run_queue_ahead(run.run_id),-1)::integer AS queue_ahead,
-       coalesce(run.visibility_title,'')::text AS visibility_title
-FROM rooms room
-JOIN actors caller ON caller.tenant_id=room.tenant_id
- AND caller.account_id=sqlc.arg(account_id)::text AND caller.kind='human'
-JOIN active_room_members membership
-  ON membership.room_id=collaboration_membership_room_id(room.id) AND membership.actor_id=caller.id
- AND room_actor_participating(room.id,caller.id)
-JOIN agent_execution_contexts context ON context.tenant_id=room.tenant_id
-JOIN agent_local_runs run ON run.context_key=context.context_key
- AND (
-   run.status_room_id=room.id
-   OR (run.status='failed' AND run.status_room_id IS NULL AND context.context_kind='meta' AND context.room_id=room.id)
- )
-JOIN actors actor ON actor.id=context.agent_actor_id AND actor.tenant_id=context.tenant_id
-WHERE room.id=sqlc.arg(room_id)::text
-  AND room.deleted_at IS NULL
-  AND room.deletion_started_at IS NULL
-  AND (context.context_kind <> 'meta' OR EXISTS (
-    SELECT 1 FROM active_room_members agent_member
-    WHERE agent_member.room_id=context.room_id
-      AND agent_member.actor_id=context.agent_actor_id
-      AND agent_member.membership_epoch_id=context.membership_epoch_id
-  ))
-  AND (run.status IN ('queued','running')
-    OR (run.status='canceled'
-      AND run.finished_at>clock_timestamp()-interval '24 hours'
-      AND NOT EXISTS (
-        SELECT 1 FROM agent_local_runs newer
-        JOIN agent_execution_contexts newer_context ON newer_context.context_key=newer.context_key
-        WHERE newer.status_room_id=run.status_room_id
-          AND newer_context.agent_actor_id=context.agent_actor_id
-          AND (newer.created_at,newer.run_id)>(run.created_at,run.run_id)))
-    OR (run.status='failed'
-      AND run.finished_at>clock_timestamp()-interval '7 days'
-      AND NOT EXISTS (
-        SELECT 1 FROM agent_local_runs newer
-        JOIN agent_execution_contexts newer_context ON newer_context.context_key=newer.context_key
-        WHERE COALESCE(newer.status_room_id, CASE WHEN newer_context.context_kind='meta' THEN newer_context.room_id END)=COALESCE(run.status_room_id, context.room_id)
-          AND newer_context.agent_actor_id=context.agent_actor_id
-          AND (newer.created_at,newer.run_id)>(run.created_at,run.run_id))))
-ORDER BY run.created_at,run.run_id;
+                 WHERE event.local_run_id = candidate.run_id), 0)::bigint AS event_ordinal,
+       COALESCE(CASE WHEN candidate.status = 'canceled' THEN left(candidate.terminal->>'reason', 1000) END, '')::text AS stop_reason,
+       agent_local_run_replied(candidate.run_id)::boolean AS replied,
+       coalesce(agent_local_run_effective_visibility_kind(candidate.run_id, candidate.visibility_kind), '')::text AS visibility_kind,
+       coalesce(agent_local_run_queue_ahead(candidate.run_id), -1)::integer AS queue_ahead,
+       coalesce(candidate.visibility_title, '')::text AS visibility_title
+FROM candidates candidate
+JOIN actors actor
+  ON actor.id = candidate.agent_actor_id
+ AND actor.tenant_id = candidate.tenant_id
+WHERE candidate.status IN ('queued', 'running')
+   OR (candidate.status = 'canceled'
+     AND NOT EXISTS (
+       SELECT 1
+       FROM agent_local_runs newer
+       JOIN agent_execution_contexts newer_context
+         ON newer_context.context_key = newer.context_key
+       WHERE newer.status_room_id = candidate.room_id
+         AND newer.status_room_id IS NOT NULL
+         AND newer_context.agent_actor_id = candidate.agent_actor_id
+         AND (newer.created_at, newer.run_id) > (candidate.created_at, candidate.run_id)
+     ))
+   OR (candidate.status = 'failed'
+     AND NOT EXISTS (
+       SELECT 1
+       FROM agent_local_runs newer
+       JOIN agent_execution_contexts newer_context
+         ON newer_context.context_key = newer.context_key
+       WHERE newer.status_room_id = candidate.room_id
+         AND newer.status_room_id IS NOT NULL
+         AND newer_context.agent_actor_id = candidate.agent_actor_id
+         AND (newer.created_at, newer.run_id) > (candidate.created_at, candidate.run_id)
+     )
+     AND NOT EXISTS (
+       SELECT 1
+       FROM agent_execution_contexts newer_context
+       JOIN agent_local_runs newer
+         ON newer.context_key = newer_context.context_key
+       WHERE newer_context.context_kind = 'meta'
+         AND newer_context.room_id = candidate.room_id
+         AND newer_context.room_id IS NOT NULL
+         AND newer_context.agent_actor_id = candidate.agent_actor_id
+         AND newer.status_room_id IS NULL
+         AND (newer.created_at, newer.run_id) > (candidate.created_at, candidate.run_id)
+     ))
+ORDER BY candidate.created_at, candidate.run_id;
 
 -- name: GetRoomRunStatusForAccount :one
 SELECT run.run_id,run.context_key,run.status,run.created_at,run.updated_at,run.finished_at,run.attempt_count,run.terminal,

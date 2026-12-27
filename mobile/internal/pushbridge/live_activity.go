@@ -100,14 +100,38 @@ type LiveHandoffState struct {
 	UpdatedAt   time.Time
 }
 
-// AndroidProgressNotification carries the sanitized payload and deep-link target
-// for Android's ongoing progress notification fallback when iOS Live Activities
-// are not available.
+// LiveActivitySessionStamp captures the authoritative Go workspace session identity
+// and producer privacy epoch at the exact authorization site before progress IPC dispatch.
+type LiveActivitySessionStamp struct {
+	WorkspaceGeneration uint64 `json:"workspace_generation"`
+	WorkspaceScope      string `json:"workspace_scope"`
+	HostProfileID       string `json:"host_profile_id"`
+	PrivacyEpoch        uint64 `json:"privacy_epoch"`
+}
+
+// AndroidProgressNotification carries the sanitized payload, source-captured session stamp,
+// and deep-link target for Android's ongoing progress notification fallback when iOS Live
+// Activities are not available.
 type AndroidProgressNotification struct {
-	Payload     LiveActivityPushPayload
-	DeepLinkURI string
-	Ongoing     bool
-	ChannelID   string
+	Payload        LiveActivityPushPayload `json:"Payload"`
+	DeepLinkURI    string                  `json:"DeepLinkURI"`
+	Ongoing        bool                    `json:"Ongoing"`
+	ChannelID      string                  `json:"ChannelID"`
+	SessionEpoch   uint64                  `json:"session_epoch,omitempty"`
+	WorkspaceScope string                  `json:"workspace_scope,omitempty"`
+	HostProfileID  string                  `json:"host_profile_id,omitempty"`
+	PrivacyEpoch   uint64                  `json:"privacy_epoch"`
+}
+
+// AndroidProgressCancelRequest carries the host ID together with the source-captured
+// session stamp so stale cancels from a prior workspace or privacy epoch cannot cancel
+// a newer active session's ongoing progress notification.
+type AndroidProgressCancelRequest struct {
+	HostID         string `json:"host_id"`
+	SessionEpoch   uint64 `json:"session_epoch,omitempty"`
+	WorkspaceScope string `json:"workspace_scope,omitempty"`
+	HostProfileID  string `json:"host_profile_id,omitempty"`
+	PrivacyEpoch   uint64 `json:"privacy_epoch"`
 }
 
 // AndroidProgressNotifier abstracts Android's ongoing progress notification bar
@@ -117,6 +141,23 @@ type AndroidProgressNotifier interface {
 	Cancel(hostID string) error
 }
 
+// AndroidProgressStampedCanceller is optionally implemented by AndroidProgressNotifier
+// sinks that validate full source-captured session tuples on cancel IPC.
+type AndroidProgressStampedCanceller interface {
+	CancelStamped(req AndroidProgressCancelRequest) error
+}
+
+func dispatchAndroidProgressCancel(notifier AndroidProgressNotifier, req AndroidProgressCancelRequest) {
+	if notifier == nil {
+		return
+	}
+	if stamped, ok := notifier.(AndroidProgressStampedCanceller); ok {
+		_ = stamped.CancelStamped(req)
+		return
+	}
+	_ = notifier.Cancel(req.HostID)
+}
+
 // HandoffProgressTracker tracks active Pocket Handoff Live Activity / Android FCM
 // progress state across hosts in a thread-safe manner and drives AndroidProgressNotifier.
 type HandoffProgressTracker struct {
@@ -124,7 +165,9 @@ type HandoffProgressTracker struct {
 	mu              sync.RWMutex
 	notifier        AndroidProgressNotifier
 	onChange        func(*LiveHandoffState)
+	stampProvider   func(hostID string) (LiveActivitySessionStamp, bool)
 	states          map[string]LiveHandoffState
+	stamps          map[string]LiveActivitySessionStamp
 	activeID        string
 	resetEpoch      uint64
 	minWorkspaceGen uint64
@@ -137,6 +180,7 @@ func NewHandoffProgressTracker(notifier AndroidProgressNotifier, onChange func(*
 		notifier: notifier,
 		onChange: onChange,
 		states:   map[string]LiveHandoffState{},
+		stamps:   map[string]LiveActivitySessionStamp{},
 		now:      time.Now,
 	}
 }
@@ -152,6 +196,14 @@ func (t *HandoffProgressTracker) SetNotifier(n AndroidProgressNotifier) {
 func (t *HandoffProgressTracker) SetOnChange(fn func(*LiveHandoffState)) {
 	t.mu.Lock()
 	t.onChange = fn
+	t.mu.Unlock()
+}
+
+// SetSessionStampProvider configures a producer-side authorizer used to stamp untracked
+// Clear(hostID) cancel requests with the active session tuple and privacy epoch.
+func (t *HandoffProgressTracker) SetSessionStampProvider(fn func(hostID string) (LiveActivitySessionStamp, bool)) {
+	t.mu.Lock()
+	t.stampProvider = fn
 	t.mu.Unlock()
 }
 
@@ -203,7 +255,7 @@ func (t *HandoffProgressTracker) FenceWorkspace(generation uint64) {
 // updates active state, dispatches ShowOrUpdate or Cancel to AndroidProgressNotifier,
 // and returns the resulting active state (or nil when ended).
 func (t *HandoffProgressTracker) Apply(payload LiveActivityPushPayload) *LiveHandoffState {
-	active, _ := t.applyInternal(payload, false, 0, 0, nil)
+	active, _ := t.applyInternal(payload, false, 0, LiveActivitySessionStamp{}, nil)
 	return active
 }
 
@@ -216,17 +268,36 @@ func (t *HandoffProgressTracker) ApplyFenced(
 	workspaceGen uint64,
 	verify func() bool,
 ) (*LiveHandoffState, bool) {
-	return t.applyInternal(payload, true, expectedResetEpoch, workspaceGen, verify)
+	return t.applyInternal(
+		payload,
+		true,
+		expectedResetEpoch,
+		LiveActivitySessionStamp{WorkspaceGeneration: workspaceGen},
+		verify,
+	)
+}
+
+// ApplyFencedWithStamp applies payload carrying a full source-captured session stamp
+// (workspace generation, workspace scope, host profile ID) through AndroidProgressNotifier
+// so Android never re-stamps decoded IPC payloads with receiver-side state.
+func (t *HandoffProgressTracker) ApplyFencedWithStamp(
+	payload LiveActivityPushPayload,
+	expectedResetEpoch uint64,
+	stamp LiveActivitySessionStamp,
+	verify func() bool,
+) (*LiveHandoffState, bool) {
+	return t.applyInternal(payload, true, expectedResetEpoch, stamp, verify)
 }
 
 func (t *HandoffProgressTracker) applyInternal(
 	payload LiveActivityPushPayload,
 	fenced bool,
 	expectedResetEpoch uint64,
-	workspaceGen uint64,
+	stamp LiveActivitySessionStamp,
 	verify func() bool,
 ) (*LiveHandoffState, bool) {
 	key := hostTrackerKey(payload.HostID)
+	workspaceGen := stamp.WorkspaceGeneration
 
 	t.notifierMu.Lock()
 	if fenced && verify != nil && !verify() {
@@ -255,22 +326,35 @@ func (t *HandoffProgressTracker) applyInternal(
 	onChange := t.onChange
 	appliedEpoch := t.resetEpoch
 	prevState, hadPrev := t.states[key]
+	prevStamp, hadPrevStamp := t.stamps[key]
 	prevActiveID := t.activeID
 
 	shouldEnd := payload.Event == LiveActivityEventEnd ||
 		(payload.ActiveCount <= 0 && payload.NeedsYouCount <= 0)
 
 	var (
-		notif      *AndroidProgressNotification
-		cancelHost bool
+		notif     *AndroidProgressNotification
+		cancelReq *AndroidProgressCancelRequest
 	)
 
 	if shouldEnd {
 		delete(t.states, key)
+		delete(t.stamps, key)
 		if t.activeID == key {
 			t.recomputeActiveLocked()
 		}
-		cancelHost = true
+		effectiveStamp := stamp
+		if effectiveStamp.WorkspaceGeneration == 0 && hadPrevStamp {
+			effectiveStamp = prevStamp
+		}
+		req := AndroidProgressCancelRequest{
+			HostID:         payload.HostID,
+			SessionEpoch:   effectiveStamp.WorkspaceGeneration,
+			WorkspaceScope: effectiveStamp.WorkspaceScope,
+			HostProfileID:  effectiveStamp.HostProfileID,
+			PrivacyEpoch:   effectiveStamp.PrivacyEpoch,
+		}
+		cancelReq = &req
 	} else {
 		uri := payload.DeepLinkURI()
 		st := LiveHandoffState{
@@ -280,12 +364,17 @@ func (t *HandoffProgressTracker) applyInternal(
 			UpdatedAt:   t.now().UTC(),
 		}
 		t.states[key] = st
+		t.stamps[key] = stamp
 		t.activeID = key
 		n := AndroidProgressNotification{
-			Payload:     payload,
-			DeepLinkURI: uri,
-			Ongoing:     true,
-			ChannelID:   AndroidProgressChannelID,
+			Payload:        payload,
+			DeepLinkURI:    uri,
+			Ongoing:        true,
+			ChannelID:      AndroidProgressChannelID,
+			SessionEpoch:   stamp.WorkspaceGeneration,
+			WorkspaceScope: stamp.WorkspaceScope,
+			HostProfileID:  stamp.HostProfileID,
+			PrivacyEpoch:   stamp.PrivacyEpoch,
 		}
 		notif = &n
 	}
@@ -300,6 +389,11 @@ func (t *HandoffProgressTracker) applyInternal(
 			} else {
 				delete(t.states, key)
 			}
+			if hadPrevStamp {
+				t.stamps[key] = prevStamp
+			} else {
+				delete(t.stamps, key)
+			}
 			t.activeID = prevActiveID
 		}
 		t.mu.Unlock()
@@ -308,8 +402,8 @@ func (t *HandoffProgressTracker) applyInternal(
 	}
 
 	if notifier != nil {
-		if cancelHost {
-			_ = notifier.Cancel(payload.HostID)
+		if cancelReq != nil {
+			dispatchAndroidProgressCancel(notifier, *cancelReq)
 		} else if notif != nil {
 			_ = notifier.ShowOrUpdate(*notif)
 		}
@@ -332,21 +426,39 @@ func (t *HandoffProgressTracker) Clear(hostID string) {
 	t.mu.Lock()
 	notifier := t.notifier
 	onChange := t.onChange
-	var cancelIDs []string
+	stampProvider := t.stampProvider
+	var cancelReqs []AndroidProgressCancelRequest
+	untrackedHostID := ""
 	if strings.TrimSpace(hostID) == "" {
-		for _, st := range t.states {
-			cancelIDs = append(cancelIDs, st.Payload.HostID)
+		for k, st := range t.states {
+			stamp := t.stamps[k]
+			cancelReqs = append(cancelReqs, AndroidProgressCancelRequest{
+				HostID:         st.Payload.HostID,
+				SessionEpoch:   stamp.WorkspaceGeneration,
+				WorkspaceScope: stamp.WorkspaceScope,
+				HostProfileID:  stamp.HostProfileID,
+				PrivacyEpoch:   stamp.PrivacyEpoch,
+			})
 		}
 		t.states = map[string]LiveHandoffState{}
+		t.stamps = map[string]LiveActivitySessionStamp{}
 		t.activeID = ""
 	} else {
 		key := hostTrackerKey(hostID)
+		stamp := t.stamps[key]
 		if st, ok := t.states[key]; ok {
-			cancelIDs = append(cancelIDs, st.Payload.HostID)
+			cancelReqs = append(cancelReqs, AndroidProgressCancelRequest{
+				HostID:         st.Payload.HostID,
+				SessionEpoch:   stamp.WorkspaceGeneration,
+				WorkspaceScope: stamp.WorkspaceScope,
+				HostProfileID:  stamp.HostProfileID,
+				PrivacyEpoch:   stamp.PrivacyEpoch,
+			})
 		} else {
-			cancelIDs = append(cancelIDs, hostID)
+			untrackedHostID = strings.TrimSpace(hostID)
 		}
 		delete(t.states, key)
+		delete(t.stamps, key)
 		if t.activeID == key {
 			t.recomputeActiveLocked()
 		}
@@ -354,9 +466,25 @@ func (t *HandoffProgressTracker) Clear(hostID string) {
 	active := t.activeCopyLocked()
 	t.mu.Unlock()
 
+	if untrackedHostID != "" {
+		if stampProvider != nil {
+			if stamp, ok := stampProvider(untrackedHostID); ok && stamp.WorkspaceGeneration > 0 {
+				cancelReqs = append(cancelReqs, AndroidProgressCancelRequest{
+					HostID:         untrackedHostID,
+					SessionEpoch:   stamp.WorkspaceGeneration,
+					WorkspaceScope: stamp.WorkspaceScope,
+					HostProfileID:  stamp.HostProfileID,
+					PrivacyEpoch:   stamp.PrivacyEpoch,
+				})
+			}
+		} else {
+			cancelReqs = append(cancelReqs, AndroidProgressCancelRequest{HostID: untrackedHostID})
+		}
+	}
+
 	if notifier != nil {
-		for _, id := range cancelIDs {
-			_ = notifier.Cancel(id)
+		for _, req := range cancelReqs {
+			dispatchAndroidProgressCancel(notifier, req)
 		}
 	}
 	t.notifierMu.Unlock()
@@ -369,28 +497,47 @@ func (t *HandoffProgressTracker) Clear(hostID string) {
 // so callers holding another mutex (such as AppStore.mu) can wipe stale states
 // safely and cancel any Android ongoing notifications outside locks.
 func (t *HandoffProgressTracker) ResetSilent() ([]string, AndroidProgressNotifier) {
-	t.mu.Lock()
-	t.resetEpoch++
-	notifier := t.notifier
-	var cancelIDs []string
-	for _, st := range t.states {
-		cancelIDs = append(cancelIDs, st.Payload.HostID)
+	reqs, notifier := t.ResetSilentStamped()
+	cancelIDs := make([]string, 0, len(reqs))
+	for _, r := range reqs {
+		cancelIDs = append(cancelIDs, r.HostID)
 	}
-	t.states = map[string]LiveHandoffState{}
-	t.activeID = ""
-	t.mu.Unlock()
 	return cancelIDs, notifier
 }
 
-func (t *HandoffProgressTracker) cancelAsync(cancelIDs []string, notifier AndroidProgressNotifier) {
-	if notifier == nil || len(cancelIDs) == 0 {
+// ResetSilentStamped clears all tracked Live Activity states and returns source-stamped
+// Android cancel requests so stale workspace cancels cannot touch a newer session.
+func (t *HandoffProgressTracker) ResetSilentStamped() ([]AndroidProgressCancelRequest, AndroidProgressNotifier) {
+	t.mu.Lock()
+	t.resetEpoch++
+	notifier := t.notifier
+	var cancelReqs []AndroidProgressCancelRequest
+	for k, st := range t.states {
+		stamp := t.stamps[k]
+		cancelReqs = append(cancelReqs, AndroidProgressCancelRequest{
+			HostID:         st.Payload.HostID,
+			SessionEpoch:   stamp.WorkspaceGeneration,
+			WorkspaceScope: stamp.WorkspaceScope,
+			HostProfileID:  stamp.HostProfileID,
+			PrivacyEpoch:   stamp.PrivacyEpoch,
+		})
+	}
+	t.states = map[string]LiveHandoffState{}
+	t.stamps = map[string]LiveActivitySessionStamp{}
+	t.activeID = ""
+	t.mu.Unlock()
+	return cancelReqs, notifier
+}
+
+func (t *HandoffProgressTracker) cancelStampedAsync(cancelReqs []AndroidProgressCancelRequest, notifier AndroidProgressNotifier) {
+	if notifier == nil || len(cancelReqs) == 0 {
 		return
 	}
 	go func() {
 		t.notifierMu.Lock()
 		defer t.notifierMu.Unlock()
-		for _, id := range cancelIDs {
-			_ = notifier.Cancel(id)
+		for _, req := range cancelReqs {
+			dispatchAndroidProgressCancel(notifier, req)
 		}
 	}()
 }

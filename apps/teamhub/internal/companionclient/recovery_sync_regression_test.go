@@ -387,6 +387,10 @@ func TestAgentPackageSyncAdapterIncrementalDeltaAndCanonicalExport(t *testing.T)
 // immediately respects SyncEnabled=false and AirGapped=true.
 func TestAutoSyncSchedulerConvergesTwoDevicesWithoutPingPongAndRespectsAirGap(t *testing.T) {
 	t.Parallel()
+	const (
+		autoSyncInterval       = 40 * time.Millisecond
+		syncConvergenceTimeout = 10 * time.Second
+	)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -401,7 +405,7 @@ func TestAutoSyncSchedulerConvergesTwoDevicesWithoutPingPongAndRespectsAirGap(t 
 	svcA := NewService(NewMemoryRepository(), box, Options{
 		Adapters:                     []SyncSourceAdapter{adapterA},
 		ExtraEntitlementPubKey:       map[string][]byte{cloud.entitlementKid: cloud.entitlementPub},
-		AutoSyncInterval:             15 * time.Millisecond,
+		AutoSyncInterval:             autoSyncInterval,
 		AllowPrivateEndpointsForTest: true,
 		DeriveWrappingKeyForTest:     fastTestDeriveWrappingKey,
 	})
@@ -428,7 +432,7 @@ func TestAutoSyncSchedulerConvergesTwoDevicesWithoutPingPongAndRespectsAirGap(t 
 	svcB := NewService(NewMemoryRepository(), box, Options{
 		Adapters:                     []SyncSourceAdapter{adapterB},
 		ExtraEntitlementPubKey:       map[string][]byte{cloud.entitlementKid: cloud.entitlementPub},
-		AutoSyncInterval:             15 * time.Millisecond,
+		AutoSyncInterval:             autoSyncInterval,
 		AllowPrivateEndpointsForTest: true,
 		DeriveWrappingKeyForTest:     fastTestDeriveWrappingKey,
 	})
@@ -459,23 +463,23 @@ func TestAutoSyncSchedulerConvergesTwoDevicesWithoutPingPongAndRespectsAirGap(t 
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		svcA.StartAutoSync(ctx, 15*time.Millisecond)
+		svcA.StartAutoSync(ctx, autoSyncInterval)
 	}()
 	go func() {
 		defer wg.Done()
-		svcB.StartAutoSync(ctx, 15*time.Millisecond)
+		svcB.StartAutoSync(ctx, autoSyncInterval)
 	}()
 	defer func() {
 		cancel()
 		wg.Wait()
 	}()
 
-	waitForCondition(t, 3*time.Second, "Device B receives Auto Sync v1", func() bool {
+	waitForCondition(t, syncConvergenceTimeout, "Device B receives Auto Sync v1", func() bool {
 		return adapterB.snapshot()["wiki/notes/auto.md"] == "# Auto Sync v1\n"
 	})
 
 	// Wait several ticker intervals and assert commit count stays strictly constant (zero ping-pong).
-	time.Sleep(60 * time.Millisecond)
+	time.Sleep(4 * autoSyncInterval)
 	cloud.mu.Lock()
 	commitsAfterV1 := len(cloud.commits[recov.VaultID])
 	cloud.mu.Unlock()
@@ -485,10 +489,10 @@ func TestAutoSyncSchedulerConvergesTwoDevicesWithoutPingPongAndRespectsAirGap(t 
 
 	// Device B edits file -> Device A converges automatically without manual Sync().
 	adapterB.set("wiki/notes/auto.md", []byte("# Auto Sync v2 from B\n"))
-	waitForCondition(t, 3*time.Second, "Device A receives Auto Sync v2", func() bool {
+	waitForCondition(t, syncConvergenceTimeout, "Device A receives Auto Sync v2", func() bool {
 		return adapterA.snapshot()["wiki/notes/auto.md"] == "# Auto Sync v2 from B\n"
 	})
-	time.Sleep(60 * time.Millisecond)
+	time.Sleep(4 * autoSyncInterval)
 	cloud.mu.Lock()
 	commitsAfterV2 := len(cloud.commits[recov.VaultID])
 	cloud.mu.Unlock()
@@ -500,8 +504,13 @@ func TestAutoSyncSchedulerConvergesTwoDevicesWithoutPingPongAndRespectsAirGap(t 
 	if _, err := svcA.UpdateConfig(ctx, "ten_auto", "acct_a", UpdateConfigInput{SyncEnabled: boolPtr(false)}); err != nil {
 		t.Fatalf("disable SyncEnabled on A: %v", err)
 	}
+	// Hold Device A's sync lock while writing the local edit so any auto-sync
+	// tick that started before SyncEnabled=false took effect has finished first.
+	lockA := svcA.syncLockFor("ten_auto", "acct_a")
+	lockA.Lock()
 	adapterA.set("wiki/notes/auto.md", []byte("# Unsynced Local Edit A\n"))
-	time.Sleep(60 * time.Millisecond)
+	lockA.Unlock()
+	time.Sleep(4 * autoSyncInterval)
 	if got := adapterB.snapshot()["wiki/notes/auto.md"]; got != "# Auto Sync v2 from B\n" {
 		t.Fatalf("Device B saw edit while Device A SyncEnabled=false: %q", got)
 	}

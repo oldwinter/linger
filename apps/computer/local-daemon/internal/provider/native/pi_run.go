@@ -30,7 +30,7 @@ type piTurn struct {
 	// prefillOnly marks a prefill-only prefix warm-up turn so stopReason=length
 	// is accepted when the backend stops immediately after prefix prefill.
 	prefillOnly        bool
-	strataPinActive    bool
+	progressEnabled    bool
 	localEngine        string
 	omlxController     OMLXRequestController
 	omlxPrefillEnabled bool
@@ -445,7 +445,7 @@ func (t *piTurn) observePrefillProgress(payload string) {
 	}
 	t.mu.Lock()
 	eligible := t.active && !t.stopping && t.prefillPending && len(t.openExecutions) == 0 &&
-		!t.strataPinActive && normalizePiLocalEngine(t.localEngine) == "polystrata"
+		!t.prefillOnly && t.progressEnabled
 	if eligible {
 		t.prefillActive = meta.Stage == "prefilling"
 	}

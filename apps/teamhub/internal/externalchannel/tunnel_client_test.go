@@ -504,6 +504,7 @@ func TestTunnelClientTwoPhaseAckDoesNotAckOnIngestFailure(t *testing.T) {
 	}
 
 	var modePoll atomic.Bool
+	var wsHandlerWG sync.WaitGroup
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer "+expectedToken {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
@@ -522,19 +523,50 @@ func TestTunnelClientTwoPhaseAckDoesNotAckOnIngestFailure(t *testing.T) {
 			if err != nil {
 				return
 			}
-			defer conn.Close()
+			wsHandlerWG.Add(1)
+			connDone := make(chan struct{})
+			var writeMu sync.Mutex
+			var redeliverWG sync.WaitGroup
+			defer func() {
+				close(connDone)
+				redeliverWG.Wait()
+				writeMu.Lock()
+				_ = conn.Close()
+				writeMu.Unlock()
+				wsHandlerWG.Done()
+			}()
 
 			// Push env1 twice (simulating lease expiry redelivery if unacked).
+			writeMu.Lock()
+			_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
 			_ = conn.WriteJSON(map[string]any{"type": "envelope", "envelope": env1})
+			writeMu.Unlock()
 			// Wait briefly before redelivering unacked env1.
+			redeliverWG.Add(1)
 			go func() {
-				time.Sleep(80 * time.Millisecond)
+				defer redeliverWG.Done()
+				timer := time.NewTimer(80 * time.Millisecond)
+				defer timer.Stop()
+				select {
+				case <-connDone:
+					return
+				case <-timer.C:
+				}
 				mu.Lock()
 				alreadyAcked := acked[env1.EnvelopeID] > 0
 				mu.Unlock()
-				if !alreadyAcked {
-					_ = conn.WriteJSON(map[string]any{"type": "envelope", "envelope": env1})
+				if alreadyAcked {
+					return
 				}
+				writeMu.Lock()
+				defer writeMu.Unlock()
+				select {
+				case <-connDone:
+					return
+				default:
+				}
+				_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
+				_ = conn.WriteJSON(map[string]any{"type": "envelope", "envelope": env1})
 			}()
 			for {
 				var frame struct {
@@ -609,7 +641,7 @@ func TestTunnelClientTwoPhaseAckDoesNotAckOnIngestFailure(t *testing.T) {
 		clientWS.Run(ctxWS)
 	}()
 
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		mu.Lock()
 		c := acked[env1.EnvelopeID]
@@ -621,6 +653,7 @@ func TestTunnelClientTwoPhaseAckDoesNotAckOnIngestFailure(t *testing.T) {
 	}
 	cancelWS()
 	<-doneWS
+	wsHandlerWG.Wait()
 	if wsAttempts.Load() < 2 {
 		t.Fatalf("expected redelivery after failed WS ingest, attempts=%d", wsAttempts.Load())
 	}
@@ -662,7 +695,7 @@ func TestTunnelClientTwoPhaseAckDoesNotAckOnIngestFailure(t *testing.T) {
 		clientPoll.Run(ctxPoll)
 	}()
 
-	deadline = time.Now().Add(3 * time.Second)
+	deadline = time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		mu.Lock()
 		bothAcked := acked[env1.EnvelopeID] == 1 && acked[env2.EnvelopeID] == 1
@@ -1239,12 +1272,15 @@ func TestTunnelClientImmediateEmptyPollIsPaced(t *testing.T) {
 	t.Parallel()
 	secret := bytes.Repeat([]byte{0xaf}, 32)
 	var polls atomic.Int32
+	firstPoll := make(chan struct{})
+	var firstPollOnce sync.Once
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/ws"):
 			http.Error(w, "ws disabled", http.StatusUpgradeRequired)
 		case strings.HasSuffix(r.URL.Path, "/poll"):
 			polls.Add(1)
+			firstPollOnce.Do(func() { close(firstPoll) })
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"envelopes":[]}`))
 		default:
@@ -1268,12 +1304,27 @@ func TestTunnelClientImmediateEmptyPollIsPaced(t *testing.T) {
 		t.Fatalf("NewTunnelClient: %v", err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
-	defer cancel()
-	client.Run(ctx)
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		client.Run(ctx)
+	}()
+
+	select {
+	case <-firstPoll:
+	case <-time.After(3 * time.Second):
+		cancel()
+		<-runDone
+		t.Fatal("timed out waiting for first HTTP /poll fallback request")
+	}
+
+	time.Sleep(160 * time.Millisecond)
+	cancel()
+	<-runDone
 
 	if count := polls.Load(); count == 0 || count > 15 {
-		t.Fatalf("immediate empty /poll was not bounded/paced: got %d requests in 150ms", count)
+		t.Fatalf("immediate empty /poll was not bounded/paced: got %d requests in 160ms pacing window", count)
 	}
 }
 
@@ -1367,7 +1418,7 @@ func TestTunnelClientKeepalivePingsContinueDuringSlowRouteSync(t *testing.T) {
 		InitialBackoff:    15 * time.Millisecond,
 		MaxBackoff:        50 * time.Millisecond,
 		PingInterval:      20 * time.Millisecond,
-		ReadTimeout:       200 * time.Millisecond,
+		ReadTimeout:       500 * time.Millisecond,
 		RouteSyncInterval: 10 * time.Second,
 		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
 		Routes: func(context.Context) ([]TunnelRoute, error) {

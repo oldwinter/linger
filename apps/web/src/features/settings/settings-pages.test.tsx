@@ -87,9 +87,7 @@ afterEach(() => {
 const EXPECTED_EXPERT_HREFS = [
   "/t/tenant-northstar/settings/general",
   "/t/tenant-northstar/settings/models",
-  "/t/tenant-northstar/settings/system-models",
   "/t/tenant-northstar/settings/voice",
-  "/t/tenant-northstar/settings/gateway",
   "/t/tenant-northstar/settings/mcp",
   "/t/tenant-northstar/settings/skills",
   "/t/tenant-northstar/settings/tools",
@@ -106,7 +104,6 @@ const EXPECTED_EXPERT_HREFS = [
   "/t/tenant-northstar/settings/system",
   "/t/tenant-northstar/settings/data",
   "/t/tenant-northstar/settings/recovery",
-  "/t/tenant-northstar/settings/team-bots",
   "/t/tenant-northstar/settings/about",
 ];
 
@@ -783,6 +780,7 @@ describe("Browser preferences", () => {
       "Pinned command palette actions",
       "Sidebar view mode and visible sections",
       "Remembered thinking depth per Agent and model",
+      "Last-viewed artifact versions",
     ]);
     expect(
       within(section).getByRole("button", { name: "Clear" }),
@@ -1383,7 +1381,7 @@ describe("Account API keys", () => {
     expect(viewport.scrollTop).toBe(0);
   });
 
-  it("places Unified Gateway at the end of the core group above Extensions and resolves bilingual Settings search", async () => {
+  it("consolidates Background models and Unified Gateway under Models in the core group while preserving bilingual Settings search", async () => {
     const runtime = await testRuntime();
     renderSettings(runtime);
 
@@ -1401,27 +1399,32 @@ describe("Account API keys", () => {
     ).toEqual([
       "/t/tenant-northstar/settings/general",
       "/t/tenant-northstar/settings/models",
-      "/t/tenant-northstar/settings/system-models",
       "/t/tenant-northstar/settings/voice",
-      "/t/tenant-northstar/settings/gateway",
     ]);
 
     const box = screen.getByRole("searchbox", { name: "Find settings" });
     fireEvent.change(box, { target: { value: "anthropic" } });
-    expect(
-      within(nav).getByRole("link", { name: "Unified Gateway" }),
-    ).toHaveAttribute("href", "/t/tenant-northstar/settings/gateway");
+    expect(within(nav).getByRole("link", { name: "Models" })).toHaveAttribute(
+      "href",
+      "/t/tenant-northstar/settings/models",
+    );
+
+    fireEvent.change(box, { target: { value: "\u540e\u53f0\u6a21\u578b" } });
+    expect(within(nav).getByRole("link", { name: "Models" })).toHaveAttribute(
+      "href",
+      "/t/tenant-northstar/settings/models",
+    );
 
     fireEvent.change(box, { target: { value: "\u7edf\u4e00\u7f51\u5173" } });
-    const zhMatch = within(nav).getByRole("link", { name: "Unified Gateway" });
+    const zhMatch = within(nav).getByRole("link", { name: "Models" });
     expect(zhMatch).toHaveAttribute(
       "href",
-      "/t/tenant-northstar/settings/gateway",
+      "/t/tenant-northstar/settings/models",
     );
     fireEvent.click(zhMatch);
     await waitFor(() => {
       expect(screen.getByTestId("location")).toHaveTextContent(
-        "/t/tenant-northstar/settings/gateway",
+        "/t/tenant-northstar/settings/models",
       );
     });
   });

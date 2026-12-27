@@ -27,7 +27,14 @@ export function AgentChangeFields({
   changes: readonly AgentFieldChange[];
 }) {
   const t = useT();
-  const safeChanges = Array.isArray(changes) ? changes : [];
+  const safeChanges = Array.isArray(changes)
+    ? changes.filter(
+        (item): item is AgentFieldChange =>
+          item !== null &&
+          typeof item === "object" &&
+          typeof item.field === "string",
+      )
+    : [];
   return (
     <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1.5 rounded-lg border border-app-border bg-app-surface px-3 py-2 text-xs leading-5">
       {safeChanges.map((change, index) => {

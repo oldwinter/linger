@@ -110,6 +110,11 @@ describe("Phase 3 Voice Engines UI", () => {
             },
           ],
         }),
+      )
+      .on(
+        "POST",
+        "/v0/tenants/{tenantId}/local-computers/{computerId}/local-speech/actions",
+        () => Response.json({ accepted: true }, { status: 202 }),
       );
 
     render(

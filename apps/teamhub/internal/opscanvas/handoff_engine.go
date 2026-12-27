@@ -17,7 +17,7 @@ import (
 
 type visibleNodesLoaderFn func(ctx context.Context, scope Scope) (map[string]Node, error)
 
-type handoffZonePauseChecker func(tenantID, accountID string, source, target HandoffEndpoint) (bool, string)
+type handoffZonePauseChecker func(tenantID, accountID string, source, target HandoffEndpoint) (bool, string, error)
 type handoffActiveZonesResolver func(tenantID, accountID string, source, target HandoffEndpoint) ([]persistedHandoffZoneBinding, error)
 type handoffZoneAttributionValidator func(tenantID, accountID string, bindings []persistedHandoffZoneBinding, source, target HandoffEndpoint) (string, string, bool, error)
 type handoffLegacyPauseEpochChecker func(tenantID, accountID string, createdAt time.Time, source, target HandoffEndpoint) (string, bool, error)
@@ -198,7 +198,9 @@ func wireConfigMatchesCandidate(w persistedHandoffWire, cand queuedHandoffCandid
 		w.Target.Normalize() == cand.wire.Target.Normalize() &&
 		w.Trigger == cand.wire.Trigger &&
 		SanitizeMultiline(w.HandoffPromptTemplate, MaxHandoffPromptRunes) == cand.renderedPrompt &&
-		w.RequireOwnerApproval == cand.wire.RequireOwnerApproval
+		w.RequireOwnerApproval == cand.wire.RequireOwnerApproval &&
+		w.YouReview == cand.wire.YouReview &&
+		clampSendBackLimit(w.SendBackLimit) == clampSendBackLimit(cand.wire.SendBackLimit)
 }
 
 func validateHandoffPrompt(raw string) (string, error) {
@@ -229,6 +231,35 @@ func validateHandoffMaxHops(maxHops *int, defaultValue int) (int, error) {
 		return 0, fmt.Errorf("%w: maxHops must be between %d and %d", ErrInvalidInput, MinHandoffHops, MaxHandoffHops)
 	}
 	return *maxHops, nil
+}
+
+func validateSendBackLimit(limit *int, defaultValue int) (int, error) {
+	if limit == nil {
+		return defaultValue, nil
+	}
+	if *limit < MinSendBackLimit || *limit > MaxSendBackLimit {
+		return 0, fmt.Errorf("%w: sendBackLimit must be between %d and %d", ErrInvalidInput, MinSendBackLimit, MaxSendBackLimit)
+	}
+	return *limit, nil
+}
+
+func validateSendBackFeedback(raw string) (string, error) {
+	if !utf8.ValidString(raw) {
+		return "", fmt.Errorf("%w: feedback must be valid UTF-8", ErrInvalidInput)
+	}
+	for _, r := range raw {
+		if r == 0 || (unicode.IsControl(r) && r != '\n' && r != '\r' && r != '\t') {
+			return "", fmt.Errorf("%w: feedback contains illegal control characters", ErrInvalidInput)
+		}
+	}
+	trimmed := strings.TrimSpace(strings.ReplaceAll(raw, "\r\n", "\n"))
+	if trimmed == "" {
+		return "", fmt.Errorf("%w: feedback is required for send-back", ErrInvalidInput)
+	}
+	if utf8.RuneCountInString(trimmed) > MaxSendBackFeedbackRunes {
+		return "", fmt.Errorf("%w: feedback exceeds %d runes", ErrInvalidInput, MaxSendBackFeedbackRunes)
+	}
+	return SanitizeMultiline(trimmed, MaxSendBackFeedbackRunes), nil
 }
 
 func resolveVisibleEndpointNode(visibleNodes map[string]Node, ep HandoffEndpoint) (Node, bool) {
@@ -395,9 +426,17 @@ func (e *handoffWireEngine) Create(
 	if err != nil {
 		return HandoffWireCreateResult{}, err
 	}
+	sendBackLimit, err := validateSendBackLimit(input.SendBackLimit, DefaultSendBackLimit)
+	if err != nil {
+		return HandoffWireCreateResult{}, err
+	}
 	requireApproval := true
 	if input.RequireOwnerApproval != nil {
 		requireApproval = *input.RequireOwnerApproval
+	}
+	youReview := false
+	if input.YouReview != nil {
+		youReview = *input.YouReview
 	}
 	enabled := true
 	if input.Enabled != nil {
@@ -465,6 +504,8 @@ func (e *handoffWireEngine) Create(
 					existing.Trigger == trigger &&
 					existing.HandoffPromptTemplate == prompt &&
 					existing.RequireOwnerApproval == requireApproval &&
+					existing.YouReview == youReview &&
+					clampSendBackLimit(existing.SendBackLimit) == sendBackLimit &&
 					existing.Enabled == enabled &&
 					clampHandoffHops(existing.MaxHops) == maxHops {
 					result = HandoffWireCreateResult{
@@ -520,6 +561,12 @@ func (e *handoffWireEngine) Create(
 			Trigger:               trigger,
 			HandoffPromptTemplate: prompt,
 			RequireOwnerApproval:  requireApproval,
+			YouReview:             youReview,
+			SendBackLimit:         sendBackLimit,
+			WorkflowTemplateID:    SanitizeSingleLine(input.WorkflowTemplateID, 128),
+			SourceStepID:          SanitizeSingleLine(input.SourceStepID, 64),
+			TargetStepID:          SanitizeSingleLine(input.TargetStepID, 64),
+			HandIn:                SanitizeSingleLine(input.HandIn, 32),
 			Enabled:               enabled,
 			MaxHops:               maxHops,
 			CreatedAt:             now,
@@ -568,6 +615,8 @@ func (e *handoffWireEngine) Update(
 		input.Trigger == nil &&
 		input.HandoffPromptTemplate == nil &&
 		input.RequireOwnerApproval == nil &&
+		input.YouReview == nil &&
+		input.SendBackLimit == nil &&
 		input.Enabled == nil &&
 		input.MaxHops == nil {
 		return HandoffWireUpdateResult{}, fmt.Errorf("%w: at least one field must be provided for update", ErrInvalidInput)
@@ -616,6 +665,14 @@ func (e *handoffWireEngine) Update(
 		}
 		nextMaxHops = &mh
 	}
+	var nextSendBackLimit *int
+	if input.SendBackLimit != nil {
+		sbl, err := validateSendBackLimit(input.SendBackLimit, DefaultSendBackLimit)
+		if err != nil {
+			return HandoffWireUpdateResult{}, err
+		}
+		nextSendBackLimit = &sbl
+	}
 
 	aliases := buildTargetCompletionAliases(raw)
 	var result HandoffWireUpdateResult
@@ -655,6 +712,12 @@ func (e *handoffWireEngine) Update(
 		}
 		if input.RequireOwnerApproval != nil {
 			candidate.RequireOwnerApproval = *input.RequireOwnerApproval
+		}
+		if input.YouReview != nil {
+			candidate.YouReview = *input.YouReview
+		}
+		if nextSendBackLimit != nil {
+			candidate.SendBackLimit = *nextSendBackLimit
 		}
 		if input.Enabled != nil {
 			candidate.Enabled = *input.Enabled
@@ -883,7 +946,10 @@ func cutWirePendingRuns(wire *persistedHandoffWire, liveRunningTargetCount int, 
 	for i := range wire.Runs {
 		r := &wire.Runs[i]
 		switch r.Status {
-		case HandoffRunStatusQueued, HandoffRunStatusAwaitingApproval:
+		case HandoffRunStatusQueued,
+			HandoffRunStatusAwaitingApproval,
+			HandoffRunStatusAwaitingReview,
+			HandoffRunStatusNeedsYouEscalated:
 			r.Status = HandoffRunStatusCancelled
 			r.ReasonCode = "wire_cut"
 			r.Message = "Cancelled because handoff wire was cut or disabled"
@@ -928,17 +994,19 @@ func cutWirePendingRuns(wire *persistedHandoffWire, liveRunningTargetCount int, 
 	return cancelledPending, untouchedDownstream
 }
 
-// invalidateAwaitingApprovalRuns cancels pending awaiting_approval runs when
-// dispatch-defining wire fields (source, target, trigger, or prompt) change so
-// ApproveRun can never suffer a target/prompt bait-and-switch.
+// invalidateAwaitingApprovalRuns cancels pending awaiting_approval and
+// awaiting_review runs when dispatch-defining wire fields (source, target,
+// trigger, or prompt) change so ApproveRun and SendBackRun can never suffer a
+// target/prompt bait-and-switch.
 func invalidateAwaitingApprovalRuns(wire *persistedHandoffWire, now time.Time) int {
 	var (
-		cancelled int
-		lastRec   *HandoffRunReceipt
+		cancelled      int
+		lastRec        *HandoffRunReceipt
+		cancelledOpIDs []string
 	)
 	for i := range wire.Runs {
 		r := &wire.Runs[i]
-		if r.Status != HandoffRunStatusAwaitingApproval {
+		if r.Status != HandoffRunStatusAwaitingApproval && r.Status != HandoffRunStatusAwaitingReview {
 			continue
 		}
 		r.Status = HandoffRunStatusCancelled
@@ -946,13 +1014,14 @@ func invalidateAwaitingApprovalRuns(wire *persistedHandoffWire, now time.Time) i
 		r.Message = "Cancelled because handoff wire source, target, trigger, or prompt changed while awaiting approval"
 		r.CancelledAt = &now
 		r.UpdatedAt = now
-		r.ClaimToken = ""
-		r.ClaimOwner = ""
-		r.ClaimExpiresAt = nil
 		clearQueuedRunMetadata(r)
 		rec := r.toReceipt()
 		lastRec = &rec
+		cancelledOpIDs = append(cancelledOpIDs, r.OperationID)
 		cancelled++
+	}
+	for _, opID := range cancelledOpIDs {
+		wire.Runs = stripQueuedLeaseSupersededSentinels(wire.Runs, opID)
 	}
 	if lastRec != nil {
 		wire.LastRunReceipt = lastRec
@@ -1366,8 +1435,30 @@ func (e *handoffWireEngine) TriggerHandoffEvents(ctx context.Context, events []H
 
 				// Honor paused Project Context Zones cleanly: halt new dispatches
 				// originating from or targeting any paused zone without firing.
+				// Fail closed on read/lock errors so paused zones can never be bypassed.
 				if pauseChecker := e.getZonePauseChecker(); pauseChecker != nil {
-					if zonePaused, pausedZoneID := pauseChecker(tenantID, w.AccountID, w.Source, w.Target); zonePaused {
+					zonePaused, pausedZoneID, pauseErr := pauseChecker(tenantID, w.AccountID, w.Source, w.Target)
+					if pauseErr != nil {
+						run := persistedHandoffRun{
+							OperationID:   opID,
+							SourceEventID: event.SourceEventID,
+							Status:        HandoffRunStatusFailed,
+							HopCount:      0,
+							ReasonCode:    "zone_pause_check_failed",
+							Message:       "Handoff halted: unable to verify project zone pause state",
+							CreatedAt:     now,
+							UpdatedAt:     now,
+						}
+						rec := run.toReceipt()
+						w.Runs = stripQueuedLeaseSupersededSentinels(w.Runs, opID)
+						w.Runs = trimPersistedHandoffRuns(append(w.Runs, run), MaxTerminalHandoffRunsRetained)
+						w.LastRunReceipt = &rec
+						w.UpdatedAt = now
+						immediateReceipts = append(immediateReceipts, rec)
+						mutatedInPhase1 = true
+						continue
+					}
+					if zonePaused {
 						msg := fmt.Sprintf("Handoff paused because project zone %s is paused", pausedZoneID)
 						cancelledAt := now
 						run := persistedHandoffRun{
@@ -1503,8 +1594,49 @@ func (e *handoffWireEngine) TriggerHandoffEvents(ctx context.Context, events []H
 					continue
 				}
 
+				// Defense-in-depth send-back circuit breaker guard across automated
+				// upstream regenerations on the same chain: if a prior run on this
+				// wire & chain already tripped the breaker, refuse infinite loops
+				// without consuming upstream lineage markers.
+				// Preserve the snapshotted run-level sendBackLimit across regenerations
+				// on the same chain so mutating the wire cannot expand an in-flight cap.
+				effectiveSendBackLimit := clampSendBackLimit(w.SendBackLimit)
+				priorSendBackCount, priorLimit, priorTripped, priorHistory := carryForwardSendBackState(w.Runs, lineage.ChainID)
+				if priorLimit >= MinSendBackLimit && priorLimit <= MaxSendBackLimit {
+					effectiveSendBackLimit = priorLimit
+				}
+				if priorTripped || (w.YouReview && priorSendBackCount >= effectiveSendBackLimit && priorSendBackCount > 0 && hasTrippedChainRun(w.Runs, lineage.ChainID)) {
+					recordBlockedLineage()
+					msg := fmt.Sprintf("Handoff halted: send-back circuit breaker already tripped (%d/%d) on chain %s", priorSendBackCount, effectiveSendBackLimit, lineage.ChainID)
+					run := persistedHandoffRun{
+						OperationID:           opID,
+						SourceEventID:         event.SourceEventID,
+						Status:                HandoffRunStatusNeedsYouEscalated,
+						ChainID:               lineage.ChainID,
+						HopCount:              nextHop,
+						VisitedNodeIDs:        visited,
+						ApprovalRequestID:     newRandomHexID("hwrev"),
+						ReasonCode:            "send_back_circuit_breaker_tripped",
+						Message:               SanitizeSingleLine(msg, MaxSummaryRunes),
+						SendBackCount:         priorSendBackCount,
+						SendBackLimit:         effectiveSendBackLimit,
+						CircuitBreakerTripped: true,
+						SendBackHistory:       priorHistory,
+						CreatedAt:             now,
+						UpdatedAt:             now,
+					}
+					rec := run.toReceipt()
+					w.Runs = stripQueuedLeaseSupersededSentinels(w.Runs, opID)
+					w.Runs = trimPersistedHandoffRuns(append(w.Runs, run), MaxTerminalHandoffRunsRetained)
+					w.LastRunReceipt = &rec
+					w.UpdatedAt = now
+					immediateReceipts = append(immediateReceipts, rec)
+					mutatedInPhase1 = true
+					continue
+				}
+
 				// Only mark matched upstream lineage for consumption once this
-				// wire actually clears cycle and maxHops guards and queues.
+				// wire actually clears cycle, maxHops, and send-back breaker guards and queues.
 				capture := candidateLineageCapture{}
 				switch {
 				case event.Lineage != nil:
@@ -1593,6 +1725,9 @@ func (e *handoffWireEngine) TriggerHandoffEvents(ctx context.Context, events []H
 					SnapshotDigest:          computeHandoffSnapshotDigest(normSrc, normDst, w.Trigger, renderedPrompt),
 					PromptRendered:          renderedPrompt,
 					Message:                 "Queued for risk evaluation and handoff dispatch",
+					SendBackCount:           priorSendBackCount,
+					SendBackLimit:           effectiveSendBackLimit,
+					SendBackHistory:         priorHistory,
 					CreatedAt:               runCreatedAt,
 					UpdatedAt:               runCreatedAt,
 					ClaimToken:              queuedAttemptID,
@@ -1891,7 +2026,13 @@ func (e *handoffWireEngine) TriggerHandoffEvents(ctx context.Context, events []H
 					if validator := e.getZoneAttributionValidator(); validator != nil {
 						invalidZoneID, reasonCode, _, valErr := validator(tenantID, w.AccountID, r.ZoneBindings, dispatchSource, dispatchTarget)
 						if valErr != nil {
-							return valErr
+							rec := failRunForZoneCheckErrorInPlace(w, r, now)
+							if writeErr := e.store.writeHandoffStateUnlocked(tenantID, state); writeErr != nil {
+								return writeErr
+							}
+							finalReceipts = append(finalReceipts, rec)
+							publishedAny = true
+							return nil
 						}
 						if invalidZoneID != "" {
 							rec := cancelRunForZoneInPlace(w, r, invalidZoneID, reasonCode, now)
@@ -1903,11 +2044,33 @@ func (e *handoffWireEngine) TriggerHandoffEvents(ctx context.Context, events []H
 							return nil
 						}
 					}
+				} else if pauseChecker := e.getZonePauseChecker(); pauseChecker != nil {
+					// Fail closed if the zone store itself is unreadable; ignore
+					// pauses on unrelated later zones for 0-binding attributed runs.
+					if _, _, pauseErr := pauseChecker(tenantID, w.AccountID, dispatchSource, dispatchTarget); pauseErr != nil {
+						rec := failRunForZoneCheckErrorInPlace(w, r, now)
+						if writeErr := e.store.writeHandoffStateUnlocked(tenantID, state); writeErr != nil {
+							return writeErr
+						}
+						finalReceipts = append(finalReceipts, rec)
+						publishedAny = true
+						return nil
+					}
 				}
 			} else {
 				// Legacy unattributed run: fail closed on wire-level zone pause checks.
 				if pauseChecker := e.getZonePauseChecker(); pauseChecker != nil {
-					if zonePaused, pausedZoneID := pauseChecker(tenantID, w.AccountID, dispatchSource, dispatchTarget); zonePaused {
+					zonePaused, pausedZoneID, pauseErr := pauseChecker(tenantID, w.AccountID, dispatchSource, dispatchTarget)
+					if pauseErr != nil {
+						rec := failRunForZoneCheckErrorInPlace(w, r, now)
+						if writeErr := e.store.writeHandoffStateUnlocked(tenantID, state); writeErr != nil {
+							return writeErr
+						}
+						finalReceipts = append(finalReceipts, rec)
+						publishedAny = true
+						return nil
+					}
+					if zonePaused {
 						rec := cancelRunForZoneInPlace(w, r, pausedZoneID, "zone_paused", now)
 						if writeErr := e.store.writeHandoffStateUnlocked(tenantID, state); writeErr != nil {
 							return writeErr
@@ -1919,7 +2082,13 @@ func (e *handoffWireEngine) TriggerHandoffEvents(ctx context.Context, events []H
 				}
 				if legacyChecker := e.getLegacyPauseEpochChecker(); legacyChecker != nil {
 					if staleZoneID, _, staleErr := legacyChecker(tenantID, w.AccountID, r.CreatedAt, dispatchSource, dispatchTarget); staleErr != nil {
-						return staleErr
+						rec := failRunForZoneCheckErrorInPlace(w, r, now)
+						if writeErr := e.store.writeHandoffStateUnlocked(tenantID, state); writeErr != nil {
+							return writeErr
+						}
+						finalReceipts = append(finalReceipts, rec)
+						publishedAny = true
+						return nil
 					} else if staleZoneID != "" {
 						rec := cancelRunForZoneInPlace(w, r, staleZoneID, "zone_paused", now)
 						if writeErr := e.store.writeHandoffStateUnlocked(tenantID, state); writeErr != nil {
@@ -1983,6 +2152,43 @@ func (e *handoffWireEngine) TriggerHandoffEvents(ctx context.Context, events []H
 					rolledBackInPhase3 = true
 				}
 				return cancelErr
+			}
+
+			if w.YouReview {
+				reviewID := newRandomHexID("hwrev")
+				reason := "you_review_required"
+				if cand.risk.ReasonCode != "" && cand.risk.ReasonCode != "owner_approval_required" {
+					reason = cand.risk.ReasonCode
+				}
+				r.Status = HandoffRunStatusAwaitingReview
+				r.ApprovalRequestID = reviewID
+				if r.SendBackLimit < MinSendBackLimit || r.SendBackLimit > MaxSendBackLimit {
+					r.SendBackLimit = clampSendBackLimit(w.SendBackLimit)
+				}
+				r.ReasonCode = reason
+				r.Message = "Awaiting owner review: approve to advance downstream or send back for revision"
+				if len(cand.risk.Flags) > 0 {
+					r.RiskFlags = append([]string(nil), cand.risk.Flags...)
+				}
+				r.WireConfigRevision = cand.configRevision
+				r.SnapshotSource = dispatchSource
+				r.SnapshotTarget = dispatchTarget
+				r.SnapshotTrigger = dispatchTrigger
+				r.PromptRendered = dispatchPrompt
+				r.SnapshotDigest = computeHandoffSnapshotDigest(dispatchSource, dispatchTarget, dispatchTrigger, dispatchPrompt)
+				r.UpdatedAt = now
+				clearQueuedRunMetadata(r)
+				rec := r.toReceipt()
+				w.LastRunReceipt = &rec
+				w.UpdatedAt = now
+				w.Runs = stripQueuedLeaseSupersededSentinels(w.Runs, cand.operationID)
+				w.Runs = trimPersistedHandoffRuns(w.Runs, MaxTerminalHandoffRunsRetained)
+				if writeErr := e.store.writeHandoffStateUnlocked(tenantID, state); writeErr != nil {
+					return writeErr
+				}
+				finalReceipts = append(finalReceipts, rec)
+				publishedAny = true
+				return nil
 			}
 
 			if cand.risk.RequiresOwnerApproval {
@@ -2765,90 +2971,39 @@ func (e *handoffWireEngine) ApproveRun(
 			}
 			return nil
 		}
-
 		switch r.Status {
 		case HandoffRunStatusCancelled:
-			if r.ReasonCode == "zone_paused" {
-				if r.ZoneAttributionRecorded {
-					if len(r.ZoneBindings) > 0 {
-						if validator := e.getZoneAttributionValidator(); validator != nil {
-							invalidZoneID, _, currentlyPaused, valErr := validator(scope.TenantID, scope.AccountID, r.ZoneBindings, w.Source, w.Target)
-							if valErr != nil {
-								return valErr
-							}
-							if currentlyPaused {
-								return fmt.Errorf("%w: project zone %s is paused", ErrZonePaused, invalidZoneID)
-							}
-						}
-					}
-				} else if pauseChecker := e.getZonePauseChecker(); pauseChecker != nil {
-					if zonePaused, pausedZoneID := pauseChecker(scope.TenantID, scope.AccountID, w.Source, w.Target); zonePaused {
-						return fmt.Errorf("%w: project zone %s is paused", ErrZonePaused, pausedZoneID)
-					}
-				}
+			return e.checkCancelledZonePauseError(scope, *w, *r)
+		case HandoffRunStatusFailed:
+			if err := e.checkFailedZoneCheckError(scope, *w, *r); err != nil {
+				return err
 			}
-			return ErrWireCut
-		case HandoffRunStatusAwaitingApproval:
+			return ErrHandoffRunNotAwaitingReview
+		case HandoffRunStatusNeedsYouEscalated:
+			return &SendBackCircuitBreakerError{
+				WireID:        w.WireID,
+				OperationID:   r.OperationID,
+				SendBackCount: r.SendBackCount,
+				SendBackLimit: effectiveRunSendBackLimit(r.SendBackLimit, w.SendBackLimit),
+				Status:        r.Status,
+			}
+		case HandoffRunStatusAwaitingApproval, HandoffRunStatusAwaitingReview:
 			// proceed
 		default:
 			return ErrHandoffRunNotAwaitingReview
 		}
 
+		wasAwaitingReview := r.Status == HandoffRunStatusAwaitingReview
+
 		// Fail-closed revalidation of zone attribution and pause epochs before
-		// snapshot/dispatch checks so paused zones consistently surface
-		// ErrZonePaused even for pre-upgrade legacy pending runs.
-		if r.ZoneAttributionRecorded {
-			if len(r.ZoneBindings) > 0 {
-				if validator := e.getZoneAttributionValidator(); validator != nil {
-					invalidZoneID, reasonCode, currentlyPaused, valErr := validator(scope.TenantID, scope.AccountID, r.ZoneBindings, currentSource, currentTarget)
-					if valErr != nil {
-						return valErr
-					}
-					if invalidZoneID != "" {
-						cancelRunForZoneInPlace(w, r, invalidZoneID, reasonCode, now)
-						if writeErr := e.store.writeHandoffStateUnlocked(scope.TenantID, state); writeErr != nil {
-							return writeErr
-						}
-						if currentlyPaused {
-							returnedErr = fmt.Errorf("%w: project zone %s is paused", ErrZonePaused, invalidZoneID)
-						} else {
-							returnedErr = ErrWireCut
-						}
-						shouldPublish = true
-						return nil
-					}
-				}
-			}
-		} else {
-			// Legacy unattributed run: cancel fail-closed if a touching zone is paused or was paused since enqueue.
-			if pauseChecker := e.getZonePauseChecker(); pauseChecker != nil {
-				if zonePaused, pausedZoneID := pauseChecker(scope.TenantID, scope.AccountID, currentSource, currentTarget); zonePaused {
-					cancelRunForZoneInPlace(w, r, pausedZoneID, "zone_paused", now)
-					if writeErr := e.store.writeHandoffStateUnlocked(scope.TenantID, state); writeErr != nil {
-						return writeErr
-					}
-					returnedErr = fmt.Errorf("%w: project zone %s is paused", ErrZonePaused, pausedZoneID)
-					shouldPublish = true
-					return nil
-				}
-			}
-			if legacyChecker := e.getLegacyPauseEpochChecker(); legacyChecker != nil {
-				if staleZoneID, currentlyPaused, staleErr := legacyChecker(scope.TenantID, scope.AccountID, r.CreatedAt, currentSource, currentTarget); staleErr != nil {
-					return staleErr
-				} else if staleZoneID != "" {
-					cancelRunForZoneInPlace(w, r, staleZoneID, "zone_paused", now)
-					if writeErr := e.store.writeHandoffStateUnlocked(scope.TenantID, state); writeErr != nil {
-						return writeErr
-					}
-					if currentlyPaused {
-						returnedErr = fmt.Errorf("%w: project zone %s is paused", ErrZonePaused, staleZoneID)
-					} else {
-						returnedErr = ErrWireCut
-					}
-					shouldPublish = true
-					return nil
-				}
-			}
+		// snapshot/dispatch checks so paused zones and zone store failures
+		// consistently surface before legacy snapshot checks.
+		if halted, zoneRetErr, zoneLockErr := e.revalidatePendingRunZoneInPlace(scope, &state, w, r, now); zoneLockErr != nil {
+			return zoneLockErr
+		} else if halted {
+			returnedErr = zoneRetErr
+			shouldPublish = true
+			return nil
 		}
 
 		// Fail closed if the pending run lacks a complete immutable approval
@@ -2884,12 +3039,11 @@ func (e *handoffWireEngine) ApproveRun(
 			}
 			r.CancelledAt = &now
 			r.UpdatedAt = now
-			r.ClaimToken = ""
-			r.ClaimOwner = ""
-			r.ClaimExpiresAt = nil
+			clearQueuedRunMetadata(r)
 			rec := r.toReceipt()
 			w.LastRunReceipt = &rec
 			w.UpdatedAt = now
+			w.Runs = stripQueuedLeaseSupersededSentinels(w.Runs, operationID)
 			w.Runs = trimPersistedHandoffRuns(w.Runs, MaxTerminalHandoffRunsRetained)
 			if writeErr := e.store.writeHandoffStateUnlocked(scope.TenantID, state); writeErr != nil {
 				return writeErr
@@ -2911,12 +3065,11 @@ func (e *handoffWireEngine) ApproveRun(
 			r.ReasonCode = "source_unauthorized"
 			r.Message = SanitizeSingleLine("Source room, agent, or task is no longer authorized for this owner", MaxSummaryRunes)
 			r.UpdatedAt = now
-			r.ClaimToken = ""
-			r.ClaimOwner = ""
-			r.ClaimExpiresAt = nil
+			clearQueuedRunMetadata(r)
 			rec := r.toReceipt()
 			w.LastRunReceipt = &rec
 			w.UpdatedAt = now
+			w.Runs = stripQueuedLeaseSupersededSentinels(w.Runs, operationID)
 			w.Runs = trimPersistedHandoffRuns(w.Runs, MaxTerminalHandoffRunsRetained)
 			if writeErr := e.store.writeHandoffStateUnlocked(scope.TenantID, state); writeErr != nil {
 				return writeErr
@@ -2930,12 +3083,11 @@ func (e *handoffWireEngine) ApproveRun(
 			r.ReasonCode = "target_unauthorized"
 			r.Message = SanitizeSingleLine("Target room or agent is no longer authorized for this owner", MaxSummaryRunes)
 			r.UpdatedAt = now
-			r.ClaimToken = ""
-			r.ClaimOwner = ""
-			r.ClaimExpiresAt = nil
+			clearQueuedRunMetadata(r)
 			rec := r.toReceipt()
 			w.LastRunReceipt = &rec
 			w.UpdatedAt = now
+			w.Runs = stripQueuedLeaseSupersededSentinels(w.Runs, operationID)
 			w.Runs = trimPersistedHandoffRuns(w.Runs, MaxTerminalHandoffRunsRetained)
 			if writeErr := e.store.writeHandoffStateUnlocked(scope.TenantID, state); writeErr != nil {
 				return writeErr
@@ -3020,6 +3172,9 @@ func (e *handoffWireEngine) ApproveRun(
 			reasonCode, msg := classifyHandoffDispatchError(dispatchErr)
 			if errors.Is(dispatchErr, ErrWakeUnauthorized) || errors.Is(dispatchErr, ErrWakeTargetUnavailable) {
 				r.Status = HandoffRunStatusFailed
+			} else if wasAwaitingReview || w.YouReview {
+				// Preserve awaiting_review on transient errors so owner can retry safely.
+				r.Status = HandoffRunStatusAwaitingReview
 			} else {
 				// Preserve awaiting_approval on transient errors so owner can retry safely.
 				r.Status = HandoffRunStatusAwaitingApproval
@@ -3161,7 +3316,10 @@ func (e *handoffWireEngine) RejectRun(
 			return nil
 		case HandoffRunStatusDispatched:
 			return ErrHandoffRunAlreadyDispatched
-		case HandoffRunStatusAwaitingApproval, HandoffRunStatusQueued:
+		case HandoffRunStatusAwaitingApproval,
+			HandoffRunStatusAwaitingReview,
+			HandoffRunStatusNeedsYouEscalated,
+			HandoffRunStatusQueued:
 			// Safe to cancel directly because dispatch runs under withWireLock.
 		default:
 			return ErrHandoffRunNotAwaitingReview
@@ -3197,6 +3355,454 @@ func (e *handoffWireEngine) RejectRun(
 		e.publishUpdate(ctx, scope.TenantID)
 	}
 	return result, nil
+}
+
+// SendBackRun sends a deliverable paused at a node-level you_review gate back
+// to the upstream source step with structured owner revision feedback.
+// Every transition runs atomically under the per-tenant cross-process wire lock
+// so concurrent send-back / approve calls can never bypass sendBackLimit or
+// double-advance downstream. Idempotent replay of an already-recorded
+// sendBackOperationId succeeds even while a zone is paused; new send-backs
+// while paused are refused with ErrZonePaused. Attempting to send back once
+// sendBackCount reaches sendBackLimit (default 3, hard ceiling 5) trips the
+// circuit breaker, transitions the run into needs_you_escalated with zero
+// upstream dispatches, and returns SendBackCircuitBreakerError.
+func (e *handoffWireEngine) SendBackRun(
+	ctx context.Context,
+	scope Scope,
+	wireID string,
+	input SendBackHandoffInput,
+) (HandoffSendBackResult, error) {
+	wireID = strings.TrimSpace(wireID)
+	if !validOpaqueID(wireID, 128) {
+		return HandoffSendBackResult{}, fmt.Errorf("%w: wireId is invalid", ErrInvalidInput)
+	}
+	operationID := strings.TrimSpace(input.OperationID)
+	if operationID == "" || len(operationID) > MaxOperationIDLength || !operationIDPattern.MatchString(operationID) {
+		return HandoffSendBackResult{}, fmt.Errorf("%w: operationId is invalid", ErrInvalidInput)
+	}
+	sendBackOpID := strings.TrimSpace(input.SendBackOperationID)
+	if sendBackOpID != "" && (len(sendBackOpID) > MaxOperationIDLength || !operationIDPattern.MatchString(sendBackOpID)) {
+		return HandoffSendBackResult{}, fmt.Errorf("%w: sendBackOperationId is invalid", ErrInvalidInput)
+	}
+	feedback, err := validateSendBackFeedback(input.Feedback)
+	if err != nil {
+		return HandoffSendBackResult{}, err
+	}
+	cleanReason := SanitizeSingleLine(input.Reason, MaxHandoffReasonRunes)
+
+	dispatchCB := e.getDispatchCallback()
+	if !e.hasEndpointVerifier() {
+		return HandoffSendBackResult{}, fmt.Errorf("%w: endpoint visibility verifier is not configured", ErrUnavailable)
+	}
+	var (
+		finalResult   HandoffSendBackResult
+		returnedErr   error
+		shouldPublish bool
+	)
+
+	lockErr := e.store.withWireLockCtx(ctx, scope.TenantID, func() error {
+		lookupCtx, cancelLookup := e.withInLockLookupTimeout(ctx)
+		defer cancelLookup()
+
+		state, readErr := e.store.readHandoffStateUnlocked(scope.TenantID)
+		if readErr != nil {
+			return readErr
+		}
+		now := e.now().UTC()
+
+		wireIdx := -1
+		for i := range state.Wires {
+			if state.Wires[i].WireID == wireID && state.Wires[i].AccountID == scope.AccountID {
+				wireIdx = i
+				break
+			}
+		}
+		if wireIdx < 0 {
+			if hasDeletedWireTombstone(state.DeletedTombstones, wireID, scope.AccountID) {
+				return ErrWireCut
+			}
+			return ErrWireNotFound
+		}
+
+		w := &state.Wires[wireIdx]
+		if !w.Enabled {
+			return ErrWireDisabled
+		}
+		runIdx := findRunIndexByOpID(w.Runs, operationID)
+		if runIdx < 0 {
+			return ErrHandoffRunNotFound
+		}
+		r := &w.Runs[runIdx]
+
+		currentSource := w.Source.Normalize()
+		currentTarget := w.Target.Normalize()
+		currentTrigger := w.Trigger
+		currentPrompt := SanitizeMultiline(w.HandoffPromptTemplate, MaxHandoffPromptRunes)
+
+		// Always enforce the run's persisted snapshotted SendBackLimit (clamped
+		// 1..5); only fall back to the wire/default limit for legacy pre-Phase-3
+		// runs that lack a snapshotted cap.
+		limit := effectiveRunSendBackLimit(r.SendBackLimit, w.SendBackLimit)
+		if r.SendBackLimit < MinSendBackLimit || r.SendBackLimit > MaxSendBackLimit {
+			r.SendBackLimit = limit
+		}
+
+		// Idempotent replay of an already-recorded sendBackOperationId runs BEFORE
+		// zone pause checks so retries remain safe even after pauseZone, while still
+		// enforcing live by-ID endpoint authorization inside withWireLockCtx.
+		if sendBackOpID != "" {
+			for _, rec := range r.SendBackHistory {
+				if rec.SendBackOperationID != sendBackOpID {
+					continue
+				}
+				replaySource := currentSource
+				if r.SnapshotSource.ValidSource() {
+					replaySource = r.SnapshotSource.Normalize()
+				}
+				replayTarget := currentTarget
+				if r.SnapshotTarget.ValidTarget() {
+					replayTarget = r.SnapshotTarget.Normalize()
+				}
+				replayAuth, authErr := e.authorizeEndpoints(lookupCtx, scope, replaySource, replayTarget)
+				if authErr != nil {
+					return authErr
+				}
+				if !replayAuth[replaySource.CanonicalNodeID()] || !replayAuth[replayTarget.CanonicalNodeID()] {
+					return fmt.Errorf("%w: handoff endpoints are no longer authorized for this owner", ErrWakeUnauthorized)
+				}
+				if rec.Feedback == feedback && rec.Reason == cleanReason {
+					remaining := max(0, limit-r.SendBackCount)
+					finalResult = HandoffSendBackResult{
+						Wire:                  w.toDomain(scope.TenantID),
+						Receipt:               r.toReceipt(),
+						SendBackCount:         r.SendBackCount,
+						SendBackLimit:         limit,
+						RemainingSendBacks:    remaining,
+						CircuitBreakerTripped: r.CircuitBreakerTripped,
+						IdempotentReplay:      true,
+					}
+					return nil
+				}
+				return ErrIdempotencyConflict
+			}
+		}
+
+		switch r.Status {
+		case HandoffRunStatusDispatched:
+			return ErrHandoffRunAlreadyDispatched
+		case HandoffRunStatusCancelled:
+			return e.checkCancelledZonePauseError(scope, *w, *r)
+		case HandoffRunStatusFailed:
+			if err := e.checkFailedZoneCheckError(scope, *w, *r); err != nil {
+				return err
+			}
+			return ErrHandoffRunNotReviewGate
+		case HandoffRunStatusNeedsYouEscalated:
+			return &SendBackCircuitBreakerError{
+				WireID:        w.WireID,
+				OperationID:   r.OperationID,
+				SendBackCount: r.SendBackCount,
+				SendBackLimit: limit,
+				Status:        r.Status,
+			}
+		case HandoffRunStatusAwaitingReview:
+			// proceed
+		default:
+			return ErrHandoffRunNotReviewGate
+		}
+
+		// Fail-closed revalidation of zone attribution and pause epochs before
+		// snapshot/authorization/send-back checks so paused zones and zone store
+		// failures consistently surface first.
+		if halted, zoneRetErr, zoneLockErr := e.revalidatePendingRunZoneInPlace(scope, &state, w, r, now); zoneLockErr != nil {
+			return zoneLockErr
+		} else if halted {
+			returnedErr = zoneRetErr
+			shouldPublish = true
+			return nil
+		}
+
+		// Fail closed if the pending review run lacks a complete immutable snapshot
+		// or if the wire's dispatch-defining fields changed while awaiting review
+		// (source/target/prompt bait-and-switch defense).
+		hasCompleteSnapshot := r.SnapshotDigest != "" &&
+			r.WireConfigRevision > 0 &&
+			r.SnapshotSource.ValidSource() &&
+			r.SnapshotTarget.ValidTarget() &&
+			ValidHandoffTrigger(r.SnapshotTrigger)
+		approvedSource := r.SnapshotSource.Normalize()
+		approvedTarget := r.SnapshotTarget.Normalize()
+		approvedTrigger := r.SnapshotTrigger
+		approvedPrompt := r.PromptRendered
+
+		snapshotDigest := computeHandoffSnapshotDigest(approvedSource, approvedTarget, approvedTrigger, approvedPrompt)
+		currentDigest := computeHandoffSnapshotDigest(currentSource, currentTarget, currentTrigger, currentPrompt)
+		snapshotMismatch := !hasCompleteSnapshot ||
+			r.SnapshotDigest != snapshotDigest ||
+			r.SnapshotDigest != currentDigest ||
+			approvedSource != currentSource ||
+			approvedTarget != currentTarget ||
+			approvedTrigger != currentTrigger ||
+			approvedPrompt != currentPrompt
+		if snapshotMismatch {
+			r.Status = HandoffRunStatusCancelled
+			r.ReasonCode = "approval_snapshot_mismatch"
+			if !hasCompleteSnapshot {
+				r.Message = "Review send-back cancelled because pending run lacks a complete immutable approval snapshot"
+			} else {
+				r.Message = "Review send-back cancelled because handoff wire source, target, trigger, or prompt changed"
+			}
+			r.CancelledAt = &now
+			r.UpdatedAt = now
+			clearQueuedRunMetadata(r)
+			rec := r.toReceipt()
+			w.LastRunReceipt = &rec
+			w.UpdatedAt = now
+			w.Runs = stripQueuedLeaseSupersededSentinels(w.Runs, operationID)
+			w.Runs = trimPersistedHandoffRuns(w.Runs, MaxTerminalHandoffRunsRetained)
+			if writeErr := e.store.writeHandoffStateUnlocked(scope.TenantID, state); writeErr != nil {
+				return writeErr
+			}
+			returnedErr = ErrWireCut
+			shouldPublish = true
+			return nil
+		}
+
+		// Re-verify live endpoint authorization by ID INSIDE withWireLockCtx so
+		// revoked upstream/downstream endpoints fail closed with 0 dispatches.
+		authMap, authErr := e.authorizeEndpoints(lookupCtx, scope, approvedSource, approvedTarget)
+		if authErr != nil {
+			return authErr
+		}
+		if !authMap[approvedSource.CanonicalNodeID()] {
+			r.Status = HandoffRunStatusFailed
+			r.ReasonCode = "source_unauthorized"
+			r.Message = SanitizeSingleLine("Source room, agent, or task is no longer authorized for this owner", MaxSummaryRunes)
+			r.UpdatedAt = now
+			clearQueuedRunMetadata(r)
+			rec := r.toReceipt()
+			w.LastRunReceipt = &rec
+			w.UpdatedAt = now
+			w.Runs = stripQueuedLeaseSupersededSentinels(w.Runs, operationID)
+			w.Runs = trimPersistedHandoffRuns(w.Runs, MaxTerminalHandoffRunsRetained)
+			if writeErr := e.store.writeHandoffStateUnlocked(scope.TenantID, state); writeErr != nil {
+				return writeErr
+			}
+			returnedErr = fmt.Errorf("%w: source %s is no longer authorized for this owner", ErrWakeUnauthorized, approvedSource.CanonicalNodeID())
+			shouldPublish = true
+			return nil
+		}
+		if !authMap[approvedTarget.CanonicalNodeID()] {
+			r.Status = HandoffRunStatusFailed
+			r.ReasonCode = "target_unauthorized"
+			r.Message = SanitizeSingleLine("Target room or agent is no longer authorized for this owner", MaxSummaryRunes)
+			r.UpdatedAt = now
+			clearQueuedRunMetadata(r)
+			rec := r.toReceipt()
+			w.LastRunReceipt = &rec
+			w.UpdatedAt = now
+			w.Runs = stripQueuedLeaseSupersededSentinels(w.Runs, operationID)
+			w.Runs = trimPersistedHandoffRuns(w.Runs, MaxTerminalHandoffRunsRetained)
+			if writeErr := e.store.writeHandoffStateUnlocked(scope.TenantID, state); writeErr != nil {
+				return writeErr
+			}
+			returnedErr = fmt.Errorf("%w: target %s is no longer authorized for this owner", ErrWakeUnauthorized, approvedTarget.CanonicalNodeID())
+			shouldPublish = true
+			return nil
+		}
+
+		// Hard circuit breaker: once sendBackCount reaches sendBackLimit (default 3,
+		// hard ceiling 5), refuse further send-back dispatches and transition into
+		// escalated needs_you pause state.
+		if r.SendBackCount >= limit {
+			r.CircuitBreakerTripped = true
+			r.Status = HandoffRunStatusNeedsYouEscalated
+			r.SendBackLimit = limit
+			r.ReasonCode = "send_back_circuit_breaker_tripped"
+			r.Message = SanitizeSingleLine(
+				fmt.Sprintf("Send-back limit (%d/%d) reached; escalated to needs_you pause state", r.SendBackCount, limit),
+				MaxSummaryRunes,
+			)
+			r.UpdatedAt = now
+			clearQueuedRunMetadata(r)
+			rec := r.toReceipt()
+			w.LastRunReceipt = &rec
+			w.UpdatedAt = now
+			w.Runs = stripQueuedLeaseSupersededSentinels(w.Runs, operationID)
+			w.Runs = trimPersistedHandoffRuns(w.Runs, MaxTerminalHandoffRunsRetained)
+			if writeErr := e.store.writeHandoffStateUnlocked(scope.TenantID, state); writeErr != nil {
+				return writeErr
+			}
+			returnedErr = &SendBackCircuitBreakerError{
+				WireID:        w.WireID,
+				OperationID:   r.OperationID,
+				SendBackCount: r.SendBackCount,
+				SendBackLimit: limit,
+				Status:        r.Status,
+			}
+			shouldPublish = true
+			return nil
+		}
+
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
+		nextAttempt := r.SendBackCount + 1
+		var (
+			dispatchReceipt HandoffDispatchReceipt
+			dispatchErr     error
+		)
+		if dispatchCB == nil {
+			dispatchErr = fmt.Errorf("%w: handoff dispatch callback is not configured", ErrUnavailable)
+		} else {
+			dispatchReceipt, dispatchErr = dispatchCB(ctx, HandoffDispatchEvent{
+				TenantID:        scope.TenantID,
+				AccountID:       scope.AccountID,
+				HumanActorID:    scope.HumanActorID,
+				WireID:          w.WireID,
+				OperationID:     r.OperationID,
+				Source:          approvedTarget,
+				Target:          approvedSource,
+				Trigger:         approvedTrigger,
+				Prompt:          feedback,
+				ChainID:         r.ChainID,
+				HopCount:        r.HopCount,
+				MaxHops:         clampHandoffHops(w.MaxHops),
+				VisitedNodeIDs:  append([]string(nil), r.VisitedNodeIDs...),
+				IsSendBack:      true,
+				SendBackAttempt: nextAttempt,
+				SendBackLimit:   limit,
+				SendBackReason:  cleanReason,
+				TriggeredAt:     now,
+			})
+		}
+
+		r.UpdatedAt = now
+		clearQueuedRunMetadata(r)
+		if dispatchErr != nil {
+			reasonCode, msg := classifyHandoffDispatchError(dispatchErr)
+			if errors.Is(dispatchErr, ErrWakeUnauthorized) || errors.Is(dispatchErr, ErrWakeTargetUnavailable) {
+				r.Status = HandoffRunStatusFailed
+			} else {
+				r.Status = HandoffRunStatusAwaitingReview
+			}
+			r.ReasonCode = reasonCode
+			r.Message = msg
+			rec := r.toReceipt()
+			w.LastRunReceipt = &rec
+			w.UpdatedAt = now
+			w.Runs = stripQueuedLeaseSupersededSentinels(w.Runs, operationID)
+			w.Runs = trimPersistedHandoffRuns(w.Runs, MaxTerminalHandoffRunsRetained)
+			if writeErr := e.store.writeHandoffStateUnlocked(scope.TenantID, state); writeErr != nil {
+				return writeErr
+			}
+			returnedErr = dispatchErr
+			shouldPublish = true
+			return nil
+		}
+
+		if sendBackOpID == "" {
+			sendBackOpID = newRandomHexID("hwsb")
+		}
+		r.SendBackCount = nextAttempt
+		r.SendBackLimit = limit
+		r.SendBackHistory = append(r.SendBackHistory, HandoffSendBackRecord{
+			SendBackOperationID: sendBackOpID,
+			Attempt:             nextAttempt,
+			Feedback:            feedback,
+			Reason:              cleanReason,
+			SentAt:              now,
+		})
+		r.Status = HandoffRunStatusAwaitingReview
+		r.ReasonCode = "sent_back_for_revision"
+		r.Message = SanitizeSingleLine(
+			fmt.Sprintf("Sent back to %s for revision (%d/%d)", approvedSource.CanonicalNodeID(), nextAttempt, limit),
+			MaxSummaryRunes,
+		)
+
+		rec := r.toReceipt()
+		w.LastRunReceipt = &rec
+		w.UpdatedAt = now
+		w.Runs = stripQueuedLeaseSupersededSentinels(w.Runs, operationID)
+		w.Runs = trimPersistedHandoffRuns(w.Runs, MaxTerminalHandoffRunsRetained)
+		if writeErr := e.store.writeHandoffStateUnlocked(scope.TenantID, state); writeErr != nil {
+			return writeErr
+		}
+		finalResult = HandoffSendBackResult{
+			Wire:                  w.toDomain(scope.TenantID),
+			Receipt:               rec,
+			SendBackCount:         r.SendBackCount,
+			SendBackLimit:         limit,
+			RemainingSendBacks:    max(0, limit-r.SendBackCount),
+			CircuitBreakerTripped: r.CircuitBreakerTripped,
+			IdempotentReplay:      dispatchReceipt.AlreadyDispatched,
+		}
+		shouldPublish = true
+		return nil
+	})
+	if shouldPublish {
+		e.publishUpdate(ctx, scope.TenantID)
+	}
+	if lockErr != nil {
+		return HandoffSendBackResult{}, lockErr
+	}
+	if returnedErr != nil {
+		return HandoffSendBackResult{}, returnedErr
+	}
+	return finalResult, nil
+}
+
+func effectiveRunSendBackLimit(runLimit, wireLimit int) int {
+	if runLimit >= MinSendBackLimit && runLimit <= MaxSendBackLimit {
+		return runLimit
+	}
+	return clampSendBackLimit(wireLimit)
+}
+
+func carryForwardSendBackState(runs []persistedHandoffRun, chainID string) (int, int, bool, []HandoffSendBackRecord) {
+	if strings.TrimSpace(chainID) == "" {
+		return 0, 0, false, nil
+	}
+	var (
+		maxCount int
+		minLimit int
+		tripped  bool
+		bestHist []HandoffSendBackRecord
+	)
+	for _, run := range runs {
+		if isQueuedLeaseSupersededSentinel(run) || run.ChainID != chainID {
+			continue
+		}
+		if run.SendBackLimit >= MinSendBackLimit && run.SendBackLimit <= MaxSendBackLimit {
+			if minLimit == 0 || run.SendBackLimit < minLimit {
+				minLimit = run.SendBackLimit
+			}
+		}
+		if run.CircuitBreakerTripped || run.Status == HandoffRunStatusNeedsYouEscalated {
+			tripped = true
+		}
+		if run.SendBackCount > maxCount {
+			maxCount = run.SendBackCount
+			if len(run.SendBackHistory) > 0 {
+				bestHist = append([]HandoffSendBackRecord(nil), run.SendBackHistory...)
+			}
+		}
+	}
+	return maxCount, minLimit, tripped, bestHist
+}
+
+func hasTrippedChainRun(runs []persistedHandoffRun, chainID string) bool {
+	if strings.TrimSpace(chainID) == "" {
+		return false
+	}
+	for _, run := range runs {
+		if !isQueuedLeaseSupersededSentinel(run) && run.ChainID == chainID && (run.CircuitBreakerTripped || run.Status == HandoffRunStatusNeedsYouEscalated) {
+			return true
+		}
+	}
+	return false
 }
 
 func (e *handoffWireEngine) publishUpdate(ctx context.Context, tenantID string) {
@@ -3787,7 +4393,9 @@ func (e *handoffWireEngine) CancelPendingForZoneWithReason(
 			var cancelledOpIDs []string
 			for j := range w.Runs {
 				r := &w.Runs[j]
-				if r.Status != HandoffRunStatusQueued && r.Status != HandoffRunStatusAwaitingApproval {
+				if r.Status != HandoffRunStatusQueued &&
+					r.Status != HandoffRunStatusAwaitingApproval &&
+					r.Status != HandoffRunStatusAwaitingReview {
 					continue
 				}
 				if !runMatchesZoneCancellation(*r, zoneID, memberScoped, touches, roomIDs, agentIDs) {
@@ -3905,7 +4513,9 @@ func (e *handoffWireEngine) CancelStalePausedRunsForZone(
 			var cancelledOpIDs []string
 			for j := range w.Runs {
 				r := &w.Runs[j]
-				if r.Status != HandoffRunStatusQueued && r.Status != HandoffRunStatusAwaitingApproval {
+				if r.Status != HandoffRunStatusQueued &&
+					r.Status != HandoffRunStatusAwaitingApproval &&
+					r.Status != HandoffRunStatusAwaitingReview {
 					continue
 				}
 				stale := false
@@ -3981,6 +4591,168 @@ func cancelRunForZoneInPlace(w *persistedHandoffWire, r *persistedHandoffRun, zo
 	w.Runs = stripQueuedLeaseSupersededSentinels(w.Runs, opID)
 	w.Runs = trimPersistedHandoffRuns(w.Runs, MaxTerminalHandoffRunsRetained)
 	return rec
+}
+
+func failRunForZoneCheckErrorInPlace(w *persistedHandoffWire, r *persistedHandoffRun, now time.Time) HandoffRunReceipt {
+	opID := r.OperationID
+	r.Status = HandoffRunStatusFailed
+	r.ReasonCode = "zone_pause_check_failed"
+	r.Message = "Handoff halted: unable to verify project zone pause state"
+	r.UpdatedAt = now
+	clearQueuedRunMetadata(r)
+	rec := r.toReceipt()
+	w.LastRunReceipt = &rec
+	w.UpdatedAt = now
+	w.Runs = stripQueuedLeaseSupersededSentinels(w.Runs, opID)
+	w.Runs = trimPersistedHandoffRuns(w.Runs, MaxTerminalHandoffRunsRetained)
+	return rec
+}
+
+func wrapZoneCheckUnavailable(err error) error {
+	if err == nil || errors.Is(err, ErrUnavailable) {
+		return err
+	}
+	return fmt.Errorf("%w: verify project zone state: %w", ErrUnavailable, err)
+}
+
+func (e *handoffWireEngine) checkFailedZoneCheckError(scope Scope, w persistedHandoffWire, r persistedHandoffRun) error {
+	if r.ReasonCode != "zone_pause_check_failed" {
+		return nil
+	}
+	if r.ZoneAttributionRecorded {
+		if len(r.ZoneBindings) > 0 {
+			if validator := e.getZoneAttributionValidator(); validator != nil {
+				if _, _, _, valErr := validator(scope.TenantID, scope.AccountID, r.ZoneBindings, w.Source, w.Target); valErr != nil {
+					return wrapZoneCheckUnavailable(valErr)
+				}
+			}
+			return nil
+		}
+		if pauseChecker := e.getZonePauseChecker(); pauseChecker != nil {
+			if _, _, pauseErr := pauseChecker(scope.TenantID, scope.AccountID, w.Source, w.Target); pauseErr != nil {
+				return wrapZoneCheckUnavailable(pauseErr)
+			}
+		}
+		return nil
+	}
+	if pauseChecker := e.getZonePauseChecker(); pauseChecker != nil {
+		if _, _, pauseErr := pauseChecker(scope.TenantID, scope.AccountID, w.Source, w.Target); pauseErr != nil {
+			return wrapZoneCheckUnavailable(pauseErr)
+		}
+	}
+	if legacyChecker := e.getLegacyPauseEpochChecker(); legacyChecker != nil {
+		if _, _, staleErr := legacyChecker(scope.TenantID, scope.AccountID, r.CreatedAt, w.Source, w.Target); staleErr != nil {
+			return wrapZoneCheckUnavailable(staleErr)
+		}
+	}
+	return nil
+}
+
+func (e *handoffWireEngine) checkCancelledZonePauseError(scope Scope, w persistedHandoffWire, r persistedHandoffRun) error {
+	if r.ReasonCode != "zone_paused" {
+		return ErrWireCut
+	}
+	if r.ZoneAttributionRecorded {
+		if len(r.ZoneBindings) > 0 {
+			if validator := e.getZoneAttributionValidator(); validator != nil {
+				invalidZoneID, _, currentlyPaused, valErr := validator(scope.TenantID, scope.AccountID, r.ZoneBindings, w.Source, w.Target)
+				if valErr != nil {
+					return wrapZoneCheckUnavailable(valErr)
+				}
+				if currentlyPaused {
+					return fmt.Errorf("%w: project zone %s is paused", ErrZonePaused, invalidZoneID)
+				}
+			}
+		}
+		return ErrWireCut
+	}
+	if pauseChecker := e.getZonePauseChecker(); pauseChecker != nil {
+		zonePaused, pausedZoneID, pauseErr := pauseChecker(scope.TenantID, scope.AccountID, w.Source.Normalize(), w.Target.Normalize())
+		if pauseErr != nil {
+			return wrapZoneCheckUnavailable(pauseErr)
+		}
+		if zonePaused {
+			return fmt.Errorf("%w: project zone %s is paused", ErrZonePaused, pausedZoneID)
+		}
+	}
+	return ErrWireCut
+}
+
+func (e *handoffWireEngine) revalidatePendingRunZoneInPlace(
+	scope Scope,
+	state *persistedHandoffWiresState,
+	w *persistedHandoffWire,
+	r *persistedHandoffRun,
+	now time.Time,
+) (halted bool, returnedErr error, lockErr error) {
+	src := w.Source.Normalize()
+	dst := w.Target.Normalize()
+	failOnZoneCheckError := func(checkErr error) (bool, error, error) {
+		failRunForZoneCheckErrorInPlace(w, r, now)
+		if writeErr := e.store.writeHandoffStateUnlocked(scope.TenantID, *state); writeErr != nil {
+			return false, nil, writeErr
+		}
+		return true, wrapZoneCheckUnavailable(checkErr), nil
+	}
+	if r.ZoneAttributionRecorded {
+		if len(r.ZoneBindings) > 0 {
+			if validator := e.getZoneAttributionValidator(); validator != nil {
+				invalidZoneID, reasonCode, currentlyPaused, valErr := validator(scope.TenantID, scope.AccountID, r.ZoneBindings, src, dst)
+				if valErr != nil {
+					return failOnZoneCheckError(valErr)
+				}
+				if invalidZoneID != "" {
+					cancelRunForZoneInPlace(w, r, invalidZoneID, reasonCode, now)
+					if writeErr := e.store.writeHandoffStateUnlocked(scope.TenantID, *state); writeErr != nil {
+						return false, nil, writeErr
+					}
+					if currentlyPaused {
+						return true, fmt.Errorf("%w: project zone %s is paused", ErrZonePaused, invalidZoneID), nil
+					}
+					return true, ErrWireCut, nil
+				}
+			}
+			return false, nil, nil
+		}
+		if pauseChecker := e.getZonePauseChecker(); pauseChecker != nil {
+			if _, _, pauseErr := pauseChecker(scope.TenantID, scope.AccountID, src, dst); pauseErr != nil {
+				return failOnZoneCheckError(pauseErr)
+			}
+		}
+		return false, nil, nil
+	}
+
+	// Legacy unattributed run: cancel fail-closed if a touching zone is paused or was paused since enqueue.
+	if pauseChecker := e.getZonePauseChecker(); pauseChecker != nil {
+		zonePaused, pausedZoneID, pauseErr := pauseChecker(scope.TenantID, scope.AccountID, src, dst)
+		if pauseErr != nil {
+			return failOnZoneCheckError(pauseErr)
+		}
+		if zonePaused {
+			cancelRunForZoneInPlace(w, r, pausedZoneID, "zone_paused", now)
+			if writeErr := e.store.writeHandoffStateUnlocked(scope.TenantID, *state); writeErr != nil {
+				return false, nil, writeErr
+			}
+			return true, fmt.Errorf("%w: project zone %s is paused", ErrZonePaused, pausedZoneID), nil
+		}
+	}
+	if legacyChecker := e.getLegacyPauseEpochChecker(); legacyChecker != nil {
+		staleZoneID, currentlyPaused, staleErr := legacyChecker(scope.TenantID, scope.AccountID, r.CreatedAt, src, dst)
+		if staleErr != nil {
+			return failOnZoneCheckError(staleErr)
+		}
+		if staleZoneID != "" {
+			cancelRunForZoneInPlace(w, r, staleZoneID, "zone_paused", now)
+			if writeErr := e.store.writeHandoffStateUnlocked(scope.TenantID, *state); writeErr != nil {
+				return false, nil, writeErr
+			}
+			if currentlyPaused {
+				return true, fmt.Errorf("%w: project zone %s is paused", ErrZonePaused, staleZoneID), nil
+			}
+			return true, ErrWireCut, nil
+		}
+	}
+	return false, nil, nil
 }
 
 func findRunZoneBinding(r persistedHandoffRun, zoneID string) (persistedHandoffZoneBinding, bool) {

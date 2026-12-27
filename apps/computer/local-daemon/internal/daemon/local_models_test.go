@@ -37,7 +37,9 @@ type fakeLocalModels struct {
 	effectiveWindow  int
 	nativeJSONSchema map[string]bool
 	engines          map[string]string
+	progress         map[string]string
 	piSpecs          map[string]localmodels.DirectPiModelSpec
+	countPrompt      func(context.Context, string, string) uint64
 }
 
 func (f *fakeLocalModels) Act(_ context.Context, action localmodels.Action, _ time.Time) (*wire.LocalModelActionRefusal, bool) {
@@ -101,11 +103,26 @@ func (f *fakeLocalModels) AcquireUse(piModel string) func() {
 	}
 }
 
-func (f *fakeLocalModels) PiSpecForModel(piModel string) (localmodels.DirectPiModelSpec, bool) {
+func (f *fakeLocalModels) ResolvePiModel(model string) localmodels.PiModelBinding {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	spec, ok := f.piSpecs[piModel]
-	return spec, ok
+	var caps localmodels.PiCapabilities
+	if spec, ok := f.piSpecs[model]; ok {
+		caps = spec.PiCapabilities()
+	}
+	caps.Engine = f.engines[model]
+	caps.PrefillProgress = f.progress[model]
+	caps.NativeSchema = f.nativeJSONSchema[model]
+	// The PolyStrata fixture advertises constrained decoding with buffered output.
+	caps.StreamingSchema = caps.NativeSchema && caps.Engine != "polystrata"
+	b := localmodels.PiModelBinding{PiCapabilities: caps, RoomWarmup: caps.Engine == "polystrata", Directory: f.managedPiDir, CatalogWindow: f.nominalWindow, LoadedWindow: f.effectiveWindow}
+	if spec, ok := f.piSpecs[model]; ok && f.countPrompt != nil {
+		spec.ContextTokens = uint64(b.RunContextWindow(int(spec.ContextTokens)))
+		b.PromptExceedsContext = func(ctx context.Context, system, input string) bool {
+			return spec.ContextTokens > 0 && f.countPrompt(ctx, system, input) >= spec.ContextTokens
+		}
+	}
+	return b
 }
 
 func TestLocalModelsCommandAnswersAcceptedOrRefused(t *testing.T) {
@@ -373,14 +390,6 @@ func TestLocalModelsFramesFollowTheWelcomeServiceFeatures(t *testing.T) {
 			}
 		})
 	}
-}
-
-func (f *fakeLocalModels) PiModelContextWindow(string) int {
-	return f.nominalWindow
-}
-
-func (f *fakeLocalModels) PiModelEffectiveContextWindow(string) int {
-	return f.effectiveWindow
 }
 
 func TestPublishLocalModelsDowngradesDiagnosticsForOlderServices(t *testing.T) {
@@ -1140,6 +1149,25 @@ func TestPublishLocalModelsUsesBoundedSendTimeout(t *testing.T) {
 	}
 }
 
+func TestPublishLocalModelsGatesInactiveKit(t *testing.T) {
+	stream := &browserEventStream{}
+	d := &Daemon{computerID: "computer", protocolVersion: protocol.Version, localModelsStream: stream}
+	snapshot := wire.LocalModelsSnapshot{Reason: &wire.LocalModelsUnavailableReason{Code: localmodels.CodeToolInactive}}
+	for i, want := range []string{localmodels.CodeToolNotInstalled, localmodels.CodeToolInactive} {
+		d.localModelsInactive.Store(i == 1)
+		d.PublishLocalModels(snapshot)
+		var frame struct {
+			LocalModels wire.LocalModelsSnapshot `json:"local_models"`
+		}
+		if err := json.Unmarshal(stream.events[i].Payload, &frame); err != nil || frame.LocalModels.Reason == nil || frame.LocalModels.Reason.Code != want {
+			t.Fatalf("want %s: %s", want, stream.events[i].Payload)
+		}
+	}
+	d.clearDiagnosticsStream(stream)
+	if d.localModelsInactive.Load() {
+		t.Fatal("model capabilities survived disconnect without a speech stream")
+	}
+}
 func TestPublishLocalModelsGatesEngineUpdate(t *testing.T) {
 	t.Parallel()
 	dl := uint64(120_000_000)

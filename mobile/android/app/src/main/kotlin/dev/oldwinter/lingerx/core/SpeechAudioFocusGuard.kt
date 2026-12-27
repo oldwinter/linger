@@ -48,8 +48,9 @@ class SpeechAudioFocusGuard(context: Context) {
 
         val am = audioManager
         if (am == null) {
-            registerNoisyReceiver()
-            return true
+            // D5: Fail-closed when AudioManager is unavailable — never grant audio focus blindly.
+            onPauseCallback = null
+            return false
         }
 
         val focusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
@@ -68,9 +69,7 @@ class SpeechAudioFocusGuard(context: Context) {
             )
             .build()
 
-        val granted = runCatching {
-            am.requestAudioFocus(focusRequest) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
-        }.getOrDefault(true)
+        val granted = evaluateFocusRequest(am) { mgr -> mgr.requestAudioFocus(focusRequest) }
 
         if (!granted) {
             onPauseCallback = null
@@ -80,6 +79,23 @@ class SpeechAudioFocusGuard(context: Context) {
         activeFocusRequest = focusRequest
         registerNoisyReceiver()
         return true
+    }
+
+    companion object {
+        /**
+         * Fail-closed audio-focus request evaluator (D5): returns `true` ONLY when [audioManager]
+         * is non-null AND [requestBlock] returns [AudioManager.AUDIOFOCUS_REQUEST_GRANTED] without
+         * throwing.
+         */
+        internal fun evaluateFocusRequest(
+            audioManager: AudioManager?,
+            requestBlock: (AudioManager) -> Int,
+        ): Boolean {
+            if (audioManager == null) return false
+            return runCatching {
+                requestBlock(audioManager) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+            }.getOrDefault(false)
+        }
     }
 
     fun abandon() {

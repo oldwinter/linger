@@ -44,6 +44,8 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.ContentTransform
 import androidx.compose.animation.Crossfade
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.tween
@@ -102,6 +104,13 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import dev.oldwinter.lingerx.core.AppRoute
+import dev.oldwinter.lingerx.core.AppShortcutsPolicy
+import dev.oldwinter.lingerx.core.BriefingPlaybackService
+import dev.oldwinter.lingerx.core.LaunchIntentGuard
+import dev.oldwinter.lingerx.core.NotificationActionBridge
+import dev.oldwinter.lingerx.core.NotificationActionPolicy
+import dev.oldwinter.lingerx.core.PredictiveBackPolicy
+import dev.oldwinter.lingerx.core.SystemShareIntentPolicy
 import dev.oldwinter.lingerx.core.connectBackDestination
 import dev.oldwinter.lingerx.core.BiometricDeferredLaunchController
 import dev.oldwinter.lingerx.core.BiometricLock
@@ -135,6 +144,8 @@ import dev.oldwinter.lingerx.ui.components.DeepLinkPairConfirmSheet
 import dev.oldwinter.lingerx.ui.components.GlobalUpdateBannerHost
 import dev.oldwinter.lingerx.ui.components.MinimizedVoiceBar
 import dev.oldwinter.lingerx.ui.components.ModeHost
+import dev.oldwinter.lingerx.ui.components.PredictiveBackContainer
+import dev.oldwinter.lingerx.ui.components.ShareTargetSheet
 import dev.oldwinter.lingerx.core.openHelpers
 import dev.oldwinter.lingerx.core.openLocalChat
 import dev.oldwinter.lingerx.core.openOnDeviceSettings
@@ -190,7 +201,7 @@ private sealed interface TopLevelDestination {
     data class RunWatch(val roomId: String, val runId: String) : TopLevelDestination
     data class Search(val initialQuery: String) : TopLevelDestination
     data class DocumentReader(val docId: String, val initialTitle: String) : TopLevelDestination
-    data class Workspace(val initialCwd: String? = null) : TopLevelDestination
+    data class Workspace(val initialCwd: String? = null, val entryToken: Long = 0L) : TopLevelDestination
     data object Terminals : TopLevelDestination
     data class TerminalDetail(val address: String, val computerId: String) : TopLevelDestination
     data object Briefing : TopLevelDestination
@@ -490,7 +501,13 @@ class MainActivity : FragmentActivity() {
             true
         }.getOrDefault(false)
         PushBridgeHost.ensureChannels(this)
-        handleIncomingIntent(intent)
+        if (LaunchIntentGuard.shouldConsumeLaunchIntent(
+                isRestoredInstance = savedInstanceState != null,
+                intentFlags = intent?.flags ?: 0,
+            )
+        ) {
+            handleIncomingIntent(intent)
+        }
         syncLockScreenVoiceWindowFlags()
 
         // Observe voice/route/lock changes continuously (even while stopped / screen-off)
@@ -883,6 +900,38 @@ class MainActivity : FragmentActivity() {
                                 onDismiss = { viewModel.cancelPendingPair() },
                             )
                         }
+
+                        val pendingShare = state.pendingSystemShare
+                        if (pendingShare != null && !state.core.biometricLocked && !state.restricted) {
+                            val writableRooms = remember(
+                                state.roomsScope.rooms,
+                                state.roomAccess,
+                                state.core,
+                                state.busy,
+                                state.nativeCoreActive,
+                                state.restricted,
+                            ) {
+                                SystemShareIntentPolicy.selectWritableRoomsForState(state)
+                            }
+                            @Suppress("DEPRECATION")
+                            val shareClipboard = androidx.compose.ui.platform.LocalClipboardManager.current
+                            val copiedMsg = stringResource(R.string.common_copied)
+                            ShareTargetSheet(
+                                pending = pendingShare,
+                                writableRooms = writableRooms,
+                                actorAvatars = state.roomsScope.actorAvatars + state.libraryScope.actorAvatars,
+                                overflowPrompt = state.pendingShareOverflow?.takeIf { it.shareId == pendingShare.id },
+                                onConfirmRoom = { roomId, mode ->
+                                    viewModel.confirmSystemShareToRoom(pendingShare.id, roomId, mode)
+                                },
+                                onClearOverflow = { viewModel.clearPendingShareOverflow() },
+                                onCopySharedText = { text ->
+                                    shareClipboard.setText(androidx.compose.ui.text.AnnotatedString(text))
+                                    viewModel.showToast(copiedMsg)
+                                },
+                                onDismiss = { viewModel.dismissPendingSystemShare() },
+                            )
+                        }
                     }
                 }
             }
@@ -891,7 +940,6 @@ class MainActivity : FragmentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        setIntent(intent)
         handleIncomingIntent(intent)
     }
 
@@ -915,10 +963,57 @@ class MainActivity : FragmentActivity() {
             }
             return
         }
+        if (intent == null) return
+        if (SystemShareIntentPolicy.isShareAction(intent.action)) {
+            val rawShare = SystemShareIntentPolicy.extractRawInput(intent, isRestoredInstance = false)
+            // Clear share intent immediately so config changes or Recents restore never replay it.
+            setIntent(Intent(Intent.ACTION_MAIN))
+            viewModel.handleIncomingSystemShare(rawShare)
+            return
+        }
+        val openBriefingFromNotification = BriefingPlaybackService.hasValidOpenBriefingIntent(intent)
         val resumeVoiceRoomId = VoicePackInstallReceiver.consumeResumeRoomId(intent)
+        val shortcutRaw = intent.getStringExtra(AppShortcutsPolicy.EXTRA_SHORTCUT_ACTION)
+        val shortcutHostId = intent.getStringExtra(NotificationActionPolicy.EXTRA_HOST_ID)
+        val shortcutWorkspaceKey = intent.getStringExtra(NotificationActionPolicy.EXTRA_WORKSPACE_KEY)
+        intent.removeExtra(AppShortcutsPolicy.EXTRA_SHORTCUT_ACTION)
+        val shortcutTarget = AppShortcutsPolicy.parseShortcutAction(
+            rawAction = shortcutRaw,
+            rawHostKey = shortcutHostId,
+            rawWorkspaceKey = shortcutWorkspaceKey,
+        )
+        val trustedInternalTap = PushBridgeHost.hasValidInternalTapNonce(intent)
         val tap = PushBridgeHost.extractNotificationTap(intent)
-        if (tap.pushPayloadJson != null) viewModel.notifyPushOpened(tap.pushPayloadJson)
-        else tap.deepLinkUri?.let(viewModel::handleDeepLink)
+        // Strip consumed extras and data URI so configuration changes or Recents restore never replay.
+        setIntent(Intent(Intent.ACTION_MAIN))
+
+        when {
+            openBriefingFromNotification -> {
+                viewModel.openBriefingFromNotification()
+            }
+            tap.prefillRoomId != null && tap.prefillReplyText != null -> {
+                viewModel.handleNotificationReplyFallback(
+                    roomId = tap.prefillRoomId,
+                    replyText = tap.prefillReplyText,
+                    authGeneration = tap.authGeneration,
+                    hostId = tap.prefillHostId,
+                    workspaceKey = tap.prefillWorkspaceKey,
+                    pendingReplyId = tap.pendingReplyId,
+                    notificationTag = tap.pendingNotificationTag,
+                    notificationId = tap.pendingNotificationId,
+                    roomTitle = tap.prefillRoomTitle,
+                    recoveryDisposition = tap.recoveryDisposition,
+                )
+            }
+            shortcutTarget != null -> {
+                viewModel.handleShortcutAction(shortcutTarget)
+            }
+            trustedInternalTap && (tap.pushPayloadJson != null || tap.deepLinkUri != null) -> {
+                viewModel.handleTrustedNotificationTap(tap)
+            }
+            tap.pushPayloadJson != null -> viewModel.notifyPushOpened(tap.pushPayloadJson)
+            tap.deepLinkUri != null -> viewModel.handleDeepLink(tap.deepLinkUri)
+        }
         resumeVoiceRoomId?.let(viewModel::handleVoicePackResume)
     }
 
@@ -1276,6 +1371,7 @@ class MainActivity : FragmentActivity() {
     override fun onResume() {
         refreshCameraPermission(); biometricAvailable = BiometricLock.isAvailable(this)
         refreshKeyguardLockedState()
+        viewModel.retryPendingNotificationCleanup()
         viewModel.setVoiceForeground(true)
         if (viewModel.biometricPromptTracker.isAwaitingCredentialReturn()) {
             val awaitingAttemptId = viewModel.biometricPromptTracker.activeAttemptId
@@ -1467,7 +1563,7 @@ private fun AppRoute.toTopLevelDestination(): TopLevelDestination = when (this) 
     is AppRoute.RunWatch -> TopLevelDestination.RunWatch(roomId = roomId, runId = runId)
     is AppRoute.Search -> TopLevelDestination.Search(initialQuery = initialQuery)
     is AppRoute.DocumentReader -> TopLevelDestination.DocumentReader(docId = docId, initialTitle = initialTitle)
-    is AppRoute.Workspace -> TopLevelDestination.Workspace(initialCwd = initialCwd)
+    is AppRoute.Workspace -> TopLevelDestination.Workspace(initialCwd = initialCwd, entryToken = entryToken)
     is AppRoute.Terminals -> TopLevelDestination.Terminals
     is AppRoute.TerminalDetail -> TopLevelDestination.TerminalDetail(address = address, computerId = computerId)
     is AppRoute.Briefing -> TopLevelDestination.Briefing
@@ -1543,6 +1639,7 @@ private fun WorkspaceRouter(
     onRequestCameraPermission: () -> Unit,
 ) {
     val adaptive = TownTheme.adaptive
+    val reduceMotion = TownTheme.powerState.reduceMotion
     var lastMainTab by remember { mutableStateOf(RootTab.FEED) }
     val currentMainTab = (state.route as? AppRoute.Main)?.tab
     if (currentMainTab != null) {
@@ -1571,6 +1668,13 @@ private fun WorkspaceRouter(
             val from = initialState
             val to = targetState
             val z = to.layerZIndex()
+            if (PredictiveBackPolicy.shouldUseInstantRouteTransition(reduceMotion)) {
+                return@AnimatedContent ContentTransform(
+                    targetContentEnter = EnterTransition.None,
+                    initialContentExit = ExitTransition.None,
+                    targetContentZIndex = z,
+                )
+            }
             when {
                 // Vertical modal presentation for Voice & Connect
                 to is TopLevelDestination.Voice || to is TopLevelDestination.Connect -> {
@@ -1732,24 +1836,51 @@ private fun WorkspaceRouter(
                 )
             }
 
-            is TopLevelDestination.RoomInspector -> RenderRoomInspectorDestination(
-                state = state,
-                viewModel = viewModel,
-                roomId = dest.roomId,
-            )
+            is TopLevelDestination.RoomInspector -> PredictiveBackContainer(
+                enabled = PredictiveBackPolicy.shouldEnableForSurface(
+                    canNavigateBack = true,
+                    isBiometricLocked = state.core.biometricLocked,
+                    isRestricted = state.restricted,
+                ),
+                onBack = { viewModel.navigateBack() },
+            ) {
+                RenderRoomInspectorDestination(
+                    state = state,
+                    viewModel = viewModel,
+                    roomId = dest.roomId,
+                )
+            }
 
-            is TopLevelDestination.RunWatch -> RenderRunWatchDestination(
-                state = state,
-                viewModel = viewModel,
-                roomId = dest.roomId,
-                runId = dest.runId,
-            )
+            is TopLevelDestination.RunWatch -> PredictiveBackContainer(
+                enabled = PredictiveBackPolicy.shouldEnableForSurface(
+                    canNavigateBack = true,
+                    isBiometricLocked = state.core.biometricLocked,
+                    isRestricted = state.restricted,
+                ),
+                onBack = { viewModel.navigateBack() },
+            ) {
+                RenderRunWatchDestination(
+                    state = state,
+                    viewModel = viewModel,
+                    roomId = dest.roomId,
+                    runId = dest.runId,
+                )
+            }
 
-            is TopLevelDestination.Search -> RenderSearchDestination(
-                state = state,
-                viewModel = viewModel,
-                initialQuery = dest.initialQuery,
-            )
+            is TopLevelDestination.Search -> PredictiveBackContainer(
+                enabled = PredictiveBackPolicy.shouldEnableForSurface(
+                    canNavigateBack = true,
+                    isBiometricLocked = state.core.biometricLocked,
+                    isRestricted = state.restricted,
+                ),
+                onBack = { viewModel.navigateBack() },
+            ) {
+                RenderSearchDestination(
+                    state = state,
+                    viewModel = viewModel,
+                    initialQuery = dest.initialQuery,
+                )
+            }
 
             is TopLevelDestination.DocumentReader -> RenderDocumentReaderDestination(
                 viewModel = viewModel,
@@ -1757,37 +1888,101 @@ private fun WorkspaceRouter(
                 initialTitle = dest.initialTitle,
             )
 
-            is TopLevelDestination.Workspace -> RenderWorkspaceDestination(
-                state = state,
-                viewModel = viewModel,
-                initialCwd = dest.initialCwd,
-            )
+            is TopLevelDestination.Workspace -> PredictiveBackContainer(
+                enabled = PredictiveBackPolicy.shouldEnableForSurface(
+                    canNavigateBack = true,
+                    isBiometricLocked = state.core.biometricLocked,
+                    isRestricted = state.restricted,
+                ),
+                onBack = { viewModel.navigateBack() },
+            ) {
+                RenderWorkspaceDestination(
+                    state = state,
+                    viewModel = viewModel,
+                    initialCwd = dest.initialCwd,
+                    entryToken = dest.entryToken,
+                )
+            }
 
-            is TopLevelDestination.Terminals -> RenderTerminalsDestination(
-                viewModel = viewModel,
-                selectedAddress = null,
-                showBackButton = true,
-            )
+            is TopLevelDestination.Terminals -> PredictiveBackContainer(
+                enabled = PredictiveBackPolicy.shouldEnableForSurface(
+                    canNavigateBack = true,
+                    isBiometricLocked = state.core.biometricLocked,
+                    isRestricted = state.restricted,
+                ),
+                onBack = { viewModel.navigateBack() },
+            ) {
+                RenderTerminalsDestination(
+                    viewModel = viewModel,
+                    selectedAddress = null,
+                    showBackButton = true,
+                )
+            }
 
-            is TopLevelDestination.TerminalDetail -> RenderTerminalDetailDestination(
-                viewModel = viewModel,
-                address = dest.address,
-                computerId = dest.computerId,
-                showBackButton = true,
-            )
+            is TopLevelDestination.TerminalDetail -> PredictiveBackContainer(
+                enabled = PredictiveBackPolicy.shouldEnableForSurface(
+                    canNavigateBack = true,
+                    isBiometricLocked = state.core.biometricLocked,
+                    isRestricted = state.restricted,
+                ),
+                onBack = { viewModel.navigateBack() },
+            ) {
+                RenderTerminalDetailDestination(
+                    viewModel = viewModel,
+                    address = dest.address,
+                    computerId = dest.computerId,
+                    showBackButton = true,
+                )
+            }
 
-            is TopLevelDestination.Briefing -> RenderBriefingDestination(viewModel = viewModel)
+            is TopLevelDestination.Briefing -> PredictiveBackContainer(
+                enabled = PredictiveBackPolicy.shouldEnableForSurface(
+                    canNavigateBack = true,
+                    isBiometricLocked = state.core.biometricLocked,
+                    isRestricted = state.restricted,
+                ),
+                onBack = { viewModel.navigateBack() },
+            ) {
+                RenderBriefingDestination(viewModel = viewModel)
+            }
 
-            is TopLevelDestination.WorldRadio -> RenderWorldRadioDestination(viewModel = viewModel, isDark = isDark)
+            is TopLevelDestination.WorldRadio -> PredictiveBackContainer(
+                enabled = PredictiveBackPolicy.shouldEnableForSurface(
+                    canNavigateBack = true,
+                    isBiometricLocked = state.core.biometricLocked,
+                    isRestricted = state.restricted,
+                ),
+                onBack = { viewModel.navigateBack() },
+            ) {
+                RenderWorldRadioDestination(viewModel = viewModel, isDark = isDark)
+            }
 
-            is TopLevelDestination.PinnedCards -> RenderPinnedCardsDestination(state = state, viewModel = viewModel)
+            is TopLevelDestination.PinnedCards -> PredictiveBackContainer(
+                enabled = PredictiveBackPolicy.shouldEnableForSurface(
+                    canNavigateBack = true,
+                    isBiometricLocked = state.core.biometricLocked,
+                    isRestricted = state.restricted,
+                ),
+                onBack = { viewModel.navigateBack() },
+            ) {
+                RenderPinnedCardsDestination(state = state, viewModel = viewModel)
+            }
 
-            is TopLevelDestination.SettingsDetail -> RenderSettingsDetailDestination(
-                state = state,
-                viewModel = viewModel,
-                section = dest.section,
-                showBackButton = true,
-            )
+            is TopLevelDestination.SettingsDetail -> PredictiveBackContainer(
+                enabled = PredictiveBackPolicy.shouldEnableForSurface(
+                    canNavigateBack = true,
+                    isBiometricLocked = state.core.biometricLocked,
+                    isRestricted = state.restricted,
+                ),
+                onBack = { viewModel.navigateBack() },
+            ) {
+                RenderSettingsDetailDestination(
+                    state = state,
+                    viewModel = viewModel,
+                    section = dest.section,
+                    showBackButton = true,
+                )
+            }
 
             is TopLevelDestination.LocalChat -> RenderLocalChatDestination(
                 state = state,
@@ -1820,7 +2015,7 @@ private fun WorkspaceRouter(
                     )
                     Crossfade(
                         targetState = activeMainTab,
-                        animationSpec = tween(durationMillis = 150),
+                        animationSpec = tween(durationMillis = if (reduceMotion) 0 else 150),
                         label = "main_tab_crossfade",
                         modifier = Modifier
                             .weight(1f)
@@ -1903,6 +2098,7 @@ private fun FoldableWorkspaceRouter(
 
     val railTab = resolveNavigationRailTab(route, activeMainTab)
     val colors = TownTheme.colors
+    val reduceMotion = TownTheme.powerState.reduceMotion
     var updateBannerVisible by remember { mutableStateOf(false) }
 
     Row(modifier = Modifier.fillMaxSize()) {
@@ -1966,7 +2162,11 @@ private fun FoldableWorkspaceRouter(
                                 AnimatedContent(
                                     targetState = route,
                                     transitionSpec = {
-                                        fadeIn(tween(150)) togetherWith fadeOut(tween(120))
+                                        if (PredictiveBackPolicy.shouldUseInstantRouteTransition(reduceMotion)) {
+                                            EnterTransition.None togetherWith ExitTransition.None
+                                        } else {
+                                            fadeIn(tween(150)) togetherWith fadeOut(tween(120))
+                                        }
                                     },
                                     contentKey = { r ->
                                         when (r) {
@@ -2025,7 +2225,7 @@ private fun FoldableWorkspaceRouter(
                             detailPane = {
                                 Crossfade(
                                     targetState = activeSection,
-                                    animationSpec = tween(durationMillis = 150),
+                                    animationSpec = tween(durationMillis = if (reduceMotion) 0 else 150),
                                     label = "fold_more_detail",
                                 ) { sec ->
                                     if (sec != null) {
@@ -2113,7 +2313,7 @@ private fun FoldableWorkspaceRouter(
                         when (route) {
                             is AppRoute.Main -> Crossfade(
                                 targetState = route.tab,
-                                animationSpec = tween(durationMillis = 150),
+                                animationSpec = tween(durationMillis = if (reduceMotion) 0 else 150),
                                 label = "fold_single_tab",
                             ) { tab ->
                                 RenderMainTabContent(
@@ -2157,6 +2357,7 @@ private fun FoldableWorkspaceRouter(
                                 state = state,
                                 viewModel = viewModel,
                                 initialCwd = route.initialCwd,
+                                entryToken = route.entryToken,
                             )
                             is AppRoute.Terminals -> RenderTerminalsDestination(
                                 viewModel = viewModel,
@@ -2269,8 +2470,31 @@ private fun RenderRoomChatDestination(
             }
         }
         val stopControl = if (state.canViewRoomStopControl(roomId)) rememberRunStopControl(detail, state, viewModel) else null
+        val currentAuthGen = NotificationActionBridge.currentAuthGeneration(LocalContext.current)
+        val currentHostId = state.core.activeHost?.id?.trim()
+        val currentWorkspaceKey = NotificationActionPolicy.buildAuthoritativeWorkspaceKey(
+            nativeWorkspaceScope = state.core.workspaceScope,
+            tenantId = state.core.tenantId ?: state.core.activeHost?.tenantId,
+            accountId = state.core.identity?.account?.id ?: state.core.activeHost?.accountId,
+        )
+        val visiblePendingDirectReply = if (writable) {
+            state.pendingDirectReplyConfirmation?.takeIf { pending ->
+                pending.matchesRoom(
+                    currentAuthGeneration = currentAuthGen,
+                    currentHostId = currentHostId,
+                    currentWorkspaceScope = currentWorkspaceKey,
+                    currentRoomId = roomId,
+                    biometricLocked = state.core.biometricLocked,
+                )
+            }
+        } else {
+            null
+        }
         RoomChatScreen(
             detail = detail,
+            pendingDirectReply = visiblePendingDirectReply,
+            onConfirmDirectReply = { replyId -> viewModel.confirmSendPendingDirectReply(replyId) },
+            onDiscardDirectReply = { replyId -> viewModel.discardPendingDirectReply(replyId) },
             onStopRun = stopControl?.takeIf { it.enabled }?.let { ctrl ->
                 when (ctrl.phase) {
                     dev.oldwinter.lingerx.core.RunStopPhase.STOPPING,
@@ -2405,6 +2629,7 @@ private fun RenderLiveDestination(
     state: LingerUiState,
     viewModel: LingerAppViewModel,
 ) {
+    val approvalFocus by viewModel.liveApprovalFocus.collectAsState()
     LocalTabStates.current.SaveableStateProvider("live") {
         LiveApprovalsScreen(
             onHost = { viewModel.openConnect(returnTo = state.route) },
@@ -2438,6 +2663,11 @@ private fun RenderLiveDestination(
             errorMessage = state.core.statusMessage?.takeIf {
                 !state.core.demoMode && (!state.core.online || state.core.phase == "error")
             },
+            liveHydrated = state.liveHydratedForAlerts || state.core.demoMode,
+            liveHydrationRevision = if (state.core.demoMode) Long.MAX_VALUE else state.liveHydrationRevision,
+            focusRequest = approvalFocus,
+            onFocusConsumed = { token -> viewModel.consumeLiveApprovalFocus(token) },
+            onActiveFilterChanged = { filter -> viewModel.onLiveSubTabChanged(filter) },
         )
     }
 }
@@ -2622,11 +2852,16 @@ private fun RenderWorkspaceDestination(
     state: LingerUiState,
     viewModel: LingerAppViewModel,
     initialCwd: String?,
+    entryToken: Long = 0L,
 ) {
+    val hostKey = "${state.core.activeHost?.id.orEmpty()}:${state.identityKey().workspaceScope.orEmpty()}:${state.core.demoMode}:${state.core.phase}"
+    val controller = viewModel.workspaceController(hostKey, state.nativeCoreActive)
     WorkspaceScreen(
         initialCwd = initialCwd,
-        hostKey = "${state.core.activeHost?.id.orEmpty()}:${state.core.demoMode}:${state.core.phase}",
+        entryToken = entryToken,
+        hostKey = hostKey,
         nativeCoreActive = state.nativeCoreActive,
+        controller = controller,
         onBack = { viewModel.navigateBack() },
         onOpenConnect = { viewModel.openConnect() },
         onShowToast = { msg, isError -> viewModel.showToast(message = msg, isError = isError) },
