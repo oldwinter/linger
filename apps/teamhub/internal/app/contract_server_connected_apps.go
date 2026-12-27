@@ -21,6 +21,7 @@ import (
 const agentConnectedAppsRequestMaxBytes = 1 << 20
 
 func (a *App) listAgentConnectedApps(c *gin.Context) {
+	startedAt := time.Now()
 	token, ok := a.agentCommandBearer(c)
 	if !ok {
 		return
@@ -30,7 +31,7 @@ func (a *App) listAgentConnectedApps(c *gin.Context) {
 		return
 	}
 	result, err := a.agentConnectedApps.List(c.Request.Context(), token)
-	if a.writeAgentConnectedAppsError(c, "list_connected_apps", err) {
+	if a.writeAgentConnectedAppsErrorWithDuration(c, "list_connected_apps", err, time.Since(startedAt)) {
 		return
 	}
 	c.JSON(http.StatusOK, agentListConnectedAppsResponse(result))
@@ -45,6 +46,7 @@ func agentListConnectedAppsResponse(result []agentconnectedapps.ConnectedApp) te
 }
 
 func (a *App) searchAgentConnectedAppTools(c *gin.Context) {
+	startedAt := time.Now()
 	token, ok := a.agentCommandBearer(c)
 	if !ok {
 		return
@@ -64,7 +66,7 @@ func (a *App) searchAgentConnectedAppTools(c *gin.Context) {
 		input.Limit = int(*request.Limit)
 	}
 	if err := agentconnectedapps.ValidateSearchInput(input); err != nil {
-		a.writeAgentConnectedAppsError(c, "search_app_tools", err)
+		a.writeAgentConnectedAppsErrorWithDuration(c, "search_app_tools", err, time.Since(startedAt))
 		return
 	}
 	trimmedAppKey := strings.TrimSpace(input.AppKey)
@@ -72,7 +74,6 @@ func (a *App) searchAgentConnectedAppTools(c *gin.Context) {
 		return
 	}
 	searchCtx := agentauth.WithConnectedAppKey(c.Request.Context(), trimmedAppKey)
-	startedAt := time.Now()
 	result, err := a.agentConnectedApps.Search(searchCtx, token, input)
 	if a.askForProviderKey(c, token, trimmedAppKey, err) || a.writeAgentConnectedAppsErrorWithDuration(c, "search_app_tools", err, time.Since(startedAt)) {
 		return
@@ -123,6 +124,7 @@ func agentSearchAppToolsResponse(result []agentconnectedapps.AppTool) teamhubage
 }
 
 func (a *App) executeAgentConnectedAppTool(c *gin.Context) {
+	startedAt := time.Now()
 	token, ok := a.agentCommandBearer(c)
 	if !ok {
 		return
@@ -139,7 +141,7 @@ func (a *App) executeAgentConnectedAppTool(c *gin.Context) {
 		return
 	}
 	result, err := a.agentConnectedApps.Execute(connectorCallContext(c), token, input)
-	if a.askForProviderKey(c, token, "", err) || a.writeAgentConnectedAppsError(c, "execute_app_tool", err) {
+	if a.askForProviderKey(c, token, "", err) || a.writeAgentConnectedAppsErrorWithDuration(c, "execute_app_tool", err, time.Since(startedAt)) {
 		return
 	}
 	a.writeConnectedAppResult(c, token, input, result)

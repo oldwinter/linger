@@ -675,6 +675,7 @@ type concurrentSearchProvider struct {
 	fakeToolProvider
 	statusDelay    time.Duration
 	searchDelay    time.Duration
+	minConcurrent  int32
 	statusByConn   map[string]composio.ConnectionStatus
 	statusErrByID  map[string]error
 	searchErrByApp map[string]error
@@ -684,9 +685,14 @@ type concurrentSearchProvider struct {
 	statusMaxInFlight atomic.Int32
 	searchInFlight    atomic.Int32
 	searchMaxInFlight atomic.Int32
+
+	statusBarrierOnce sync.Once
+	statusBarrier     chan struct{}
+	searchBarrierOnce sync.Once
+	searchBarrier     chan struct{}
 }
 
-func trackPeak(curPtr, maxPtr *atomic.Int32) func() {
+func trackPeak(curPtr, maxPtr *atomic.Int32) (int32, func()) {
 	cur := curPtr.Add(1)
 	for {
 		prev := maxPtr.Load()
@@ -694,11 +700,23 @@ func trackPeak(curPtr, maxPtr *atomic.Int32) func() {
 			break
 		}
 	}
-	return func() { curPtr.Add(-1) }
+	return cur, func() { curPtr.Add(-1) }
 }
 
 func (p *concurrentSearchProvider) GetConnectionStatusForToolkit(ctx context.Context, upstreamID, _ string) (composio.ConnectionStatus, error) {
-	defer trackPeak(&p.statusInFlight, &p.statusMaxInFlight)()
+	cur, done := trackPeak(&p.statusInFlight, &p.statusMaxInFlight)
+	defer done()
+	if p.statusBarrier != nil && p.minConcurrent > 1 {
+		if cur >= p.minConcurrent {
+			p.statusBarrierOnce.Do(func() { close(p.statusBarrier) })
+		}
+		select {
+		case <-p.statusBarrier:
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-time.After(2 * time.Second):
+		}
+	}
 	if p.statusDelay > 0 {
 		timer := time.NewTimer(p.statusDelay)
 		select {
@@ -718,7 +736,19 @@ func (p *concurrentSearchProvider) GetConnectionStatusForToolkit(ctx context.Con
 }
 
 func (p *concurrentSearchProvider) SearchTools(ctx context.Context, input composio.ToolSearchRequest) ([]composio.Tool, error) {
-	defer trackPeak(&p.searchInFlight, &p.searchMaxInFlight)()
+	cur, done := trackPeak(&p.searchInFlight, &p.searchMaxInFlight)
+	defer done()
+	if p.searchBarrier != nil && p.minConcurrent > 1 {
+		if cur >= p.minConcurrent {
+			p.searchBarrierOnce.Do(func() { close(p.searchBarrier) })
+		}
+		select {
+		case <-p.searchBarrier:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(2 * time.Second):
+		}
+	}
 	if p.searchDelay > 0 {
 		timer := time.NewTimer(p.searchDelay)
 		select {
@@ -746,7 +776,9 @@ func TestFilterActiveConnectionsRunsConcurrentlyWithOrderAndFailClosedAuth(t *te
 		}
 		authority := &fakeConnectionAuthority{}
 		provider := &concurrentSearchProvider{
-			statusDelay: 60 * time.Millisecond,
+			statusDelay:   15 * time.Millisecond,
+			minConcurrent: 2,
+			statusBarrier: make(chan struct{}),
 			statusByConn: map[string]composio.ConnectionStatus{
 				"ca_1": composio.ConnectionActive,
 				"ca_2": composio.ConnectionExpired,
@@ -777,12 +809,11 @@ func TestFilterActiveConnectionsRunsConcurrentlyWithOrderAndFailClosedAuth(t *te
 		if !reflect.DeepEqual(gotIDs, wantIDs) {
 			t.Fatalf("active order mismatch: got=%v want=%v", gotIDs, wantIDs)
 		}
-		if peak := provider.statusMaxInFlight.Load(); peak < 2 {
-			t.Fatalf("expected concurrent status probes (peak >= 2), got %d", peak)
+		if peak := provider.statusMaxInFlight.Load(); peak < 2 || peak > defaultSearchConcurrency {
+			t.Fatalf("expected concurrent status probes in [2, %d], got %d", defaultSearchConcurrency, peak)
 		}
-		// Serial 6 * 60ms = 360ms; concurrent should finish well under 250ms.
-		if elapsed >= 250*time.Millisecond {
-			t.Fatalf("filterActiveConnections too slow: elapsed=%v peak=%d", elapsed, provider.statusMaxInFlight.Load())
+		if elapsed >= 5*time.Second {
+			t.Fatalf("filterActiveConnections exceeded hang guard: elapsed=%v peak=%d", elapsed, provider.statusMaxInFlight.Load())
 		}
 		authority.mu.Lock()
 		reconciled := slices.Clone(authority.calls)
@@ -846,7 +877,9 @@ func TestSearchToolsRunsConcurrentlyAcrossAppsWithDeterministicOrder(t *testing.
 		}
 
 		provider := &concurrentSearchProvider{
-			searchDelay:    60 * time.Millisecond,
+			searchDelay:    15 * time.Millisecond,
+			minConcurrent:  2,
+			searchBarrier:  make(chan struct{}),
 			toolsByToolkit: toolsByToolkit,
 		}
 		svc := &Service{provider: provider}
@@ -868,12 +901,11 @@ func TestSearchToolsRunsConcurrentlyAcrossAppsWithDeterministicOrder(t *testing.
 		if !reflect.DeepEqual(gotSlugs, wantSlugs) {
 			t.Fatalf("interleaving order mismatch:\ngot:  %v\nwant: %v", gotSlugs, wantSlugs)
 		}
-		if peak := provider.searchMaxInFlight.Load(); peak < 2 {
-			t.Fatalf("expected concurrent app searches (peak >= 2), got %d", peak)
+		if peak := provider.searchMaxInFlight.Load(); peak < 2 || peak > defaultSearchConcurrency {
+			t.Fatalf("expected concurrent app searches in [2, %d], got %d", defaultSearchConcurrency, peak)
 		}
-		// Serial 6 * 60ms = 360ms; concurrent should finish well under 250ms.
-		if elapsed >= 250*time.Millisecond {
-			t.Fatalf("multi-app searchTools too slow: elapsed=%v peak=%d", elapsed, provider.searchMaxInFlight.Load())
+		if elapsed >= 5*time.Second {
+			t.Fatalf("multi-app searchTools exceeded hang guard: elapsed=%v peak=%d", elapsed, provider.searchMaxInFlight.Load())
 		}
 	})
 

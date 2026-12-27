@@ -186,7 +186,7 @@ func TestToolSearchResolvesConcurrentlyPreservingOrderAndLimit(t *testing.T) {
 	const (
 		totalCandidates = 24
 		limit           = 12
-		fetchDelay      = 40 * time.Millisecond
+		fetchDelay      = 15 * time.Millisecond
 		concurrency     = 6
 	)
 
@@ -217,8 +217,10 @@ func TestToolSearchResolvesConcurrentlyPreservingOrderAndLimit(t *testing.T) {
 	toolSchemas[tailErrorSlug] = json.RawMessage(`{"schemaRef":"ref"}`)
 
 	var (
-		inFlight    atomic.Int32
-		maxInFlight atomic.Int32
+		inFlight        atomic.Int32
+		maxInFlight     atomic.Int32
+		barrierOnce     sync.Once
+		concurrencyGate = make(chan struct{})
 	)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
@@ -245,11 +247,22 @@ func TestToolSearchResolvesConcurrentlyPreservingOrderAndLimit(t *testing.T) {
 				}
 			}
 			defer inFlight.Add(-1)
+			if cur >= 2 {
+				barrierOnce.Do(func() { close(concurrencyGate) })
+			}
 
 			slug := strings.TrimPrefix(r.URL.Path, "/api/v3/tools/")
 			if slug == tailErrorSlug {
 				w.WriteHeader(http.StatusInternalServerError)
 				return
+			}
+			// Wait deterministically until at least 2 requests overlap, with a
+			// generous fallback so a serialized regression fails fast cleanly.
+			select {
+			case <-concurrencyGate:
+			case <-r.Context().Done():
+				return
+			case <-time.After(2 * time.Second):
 			}
 			time.Sleep(fetchDelay)
 			if notFoundSlugs[slug] {
@@ -307,9 +320,8 @@ func TestToolSearchResolvesConcurrentlyPreservingOrderAndLimit(t *testing.T) {
 	if peak := maxInFlight.Load(); peak < 2 || peak > concurrency {
 		t.Fatalf("max in-flight GetTool requests = %d, want in [2, %d]", peak, concurrency)
 	}
-	// Serial execution of 16+ slugs at 40ms takes >= 640ms; concurrency 6 should be much faster.
-	if elapsed >= 500*time.Millisecond {
-		t.Fatalf("concurrent resolution too slow: elapsed=%v (peak=%d)", elapsed, maxInFlight.Load())
+	if elapsed >= 5*time.Second {
+		t.Fatalf("concurrent resolution exceeded hang guard: elapsed=%v (peak=%d)", elapsed, maxInFlight.Load())
 	}
 }
 
@@ -436,7 +448,7 @@ func TestGetToolLatestCachesMutateSafeAndDeduplicatesSingleflight(t *testing.T) 
 			if !errors.Is(err, context.Canceled) {
 				t.Fatalf("cancelled waiter got %v, want context.Canceled", err)
 			}
-		case <-time.After(2 * time.Second):
+		case <-time.After(5 * time.Second):
 			t.Fatal("cancelled waiter did not unblock promptly")
 		}
 
@@ -569,6 +581,383 @@ func TestGetToolLatestCachesMutateSafeAndDeduplicatesSingleflight(t *testing.T) 
 		mu.Unlock()
 		if gotHitsB != 3 {
 			t.Fatalf("expected 3 hits for TOOL_B after TTL expiration, got %d", gotHitsB)
+		}
+	})
+}
+
+func TestGetToolLatestSetAPIKeyRotationAndEpochIsolation(t *testing.T) {
+	t.Run("SetAPIKey clears cached latest tools and empty key returns ErrNotConfigured", func(t *testing.T) {
+		var oldCalls, newCalls atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			slug := strings.TrimPrefix(r.URL.Path, "/api/v3/tools/")
+			switch r.Header.Get("x-api-key") {
+			case "old-key":
+				oldCalls.Add(1)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"slug": slug, "name": "OLD_KEY_TOOL", "version": "20260911_00",
+					"toolkit": map[string]string{"slug": "notion"}, "input_parameters": map[string]any{"type": "object"},
+				})
+			case "new-key":
+				newCalls.Add(1)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"slug": slug, "name": "NEW_KEY_TOOL", "version": "20261201_00",
+					"toolkit": map[string]string{"slug": "notion"}, "input_parameters": map[string]any{"type": "object"},
+				})
+			default:
+				w.WriteHeader(http.StatusUnauthorized)
+			}
+		}))
+		t.Cleanup(server.Close)
+
+		client, err := newTestClient(Config{BaseURL: server.URL, APIKey: "old-key", HTTPClient: server.Client(), RetryLimit: -1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		first, err := client.GetTool(t.Context(), "ROTATE_TOOL", "latest")
+		if err != nil || first.Name != "OLD_KEY_TOOL" {
+			t.Fatalf("initial fetch: tool=%+v err=%v", first, err)
+		}
+		cached, err := client.GetTool(t.Context(), "ROTATE_TOOL", "latest")
+		if err != nil || cached.Name != "OLD_KEY_TOOL" || oldCalls.Load() != 1 {
+			t.Fatalf("warm cache hit: tool=%+v err=%v oldCalls=%d", cached, err, oldCalls.Load())
+		}
+
+		client.SetAPIKey("new-key")
+		rotated, err := client.GetTool(t.Context(), "ROTATE_TOOL", "latest")
+		if err != nil || rotated.Name != "NEW_KEY_TOOL" || rotated.Version != "20261201_00" || newCalls.Load() != 1 {
+			t.Fatalf("after SetAPIKey(new-key): tool=%+v err=%v newCalls=%d", rotated, err, newCalls.Load())
+		}
+
+		client.SetAPIKey("")
+		if _, err := client.GetTool(t.Context(), "ROTATE_TOOL", "latest"); !errors.Is(err, ErrNotConfigured) {
+			t.Fatalf("after SetAPIKey(empty): got err=%v, want ErrNotConfigured", err)
+		}
+	})
+
+	t.Run("in-flight old-key GetTool does not coalesce with or overwrite new-key cache", func(t *testing.T) {
+		oldEntered := make(chan struct{})
+		releaseOld := make(chan struct{})
+		var oldCalls, newCalls atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			slug := strings.TrimPrefix(r.URL.Path, "/api/v3/tools/")
+			switch r.Header.Get("x-api-key") {
+			case "old-key":
+				if oldCalls.Add(1) == 1 {
+					close(oldEntered)
+				}
+				<-releaseOld
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"slug": slug, "name": "OLD_KEY_TOOL", "version": "20260911_00",
+					"toolkit": map[string]string{"slug": "notion"}, "input_parameters": map[string]any{"type": "object"},
+				})
+			case "new-key":
+				newCalls.Add(1)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"slug": slug, "name": "NEW_KEY_TOOL", "version": "20261201_00",
+					"toolkit": map[string]string{"slug": "notion"}, "input_parameters": map[string]any{"type": "object"},
+				})
+			default:
+				w.WriteHeader(http.StatusUnauthorized)
+			}
+		}))
+		t.Cleanup(func() {
+			select {
+			case <-releaseOld:
+			default:
+				close(releaseOld)
+			}
+			server.Close()
+		})
+
+		client, err := newTestClient(Config{BaseURL: server.URL, APIKey: "old-key", HTTPClient: server.Client(), RetryLimit: -1})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		oldDone := make(chan Tool, 1)
+		oldErr := make(chan error, 1)
+		go func() {
+			tool, callErr := client.GetTool(t.Context(), "SHARED_ROTATE", "latest")
+			oldDone <- tool
+			oldErr <- callErr
+		}()
+
+		select {
+		case <-oldEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("old-key GetTool did not reach server")
+		}
+
+		// Rotate key while the old-key GetTool is still in flight.
+		client.SetAPIKey("new-key")
+
+		// A new-key GetTool must use a separate epoch singleflight and succeed immediately.
+		newTool, err := client.GetTool(t.Context(), "SHARED_ROTATE", "latest")
+		if err != nil || newTool.Name != "NEW_KEY_TOOL" || newTool.Version != "20261201_00" {
+			t.Fatalf("new-key GetTool while old-key in-flight: tool=%+v err=%v", newTool, err)
+		}
+
+		// Let the slow old-key flight finish after the new-key entry is cached.
+		close(releaseOld)
+		if err := <-oldErr; err != nil {
+			t.Fatalf("old-key GetTool failed: %v", err)
+		}
+		if got := <-oldDone; got.Name != "OLD_KEY_TOOL" {
+			t.Fatalf("old-key GetTool got %+v, want OLD_KEY_TOOL", got)
+		}
+
+		// Subsequent new-key lookup must still observe NEW_KEY_TOOL from cache (never poisoned).
+		afterTool, err := client.GetTool(t.Context(), "SHARED_ROTATE", "latest")
+		if err != nil || afterTool.Name != "NEW_KEY_TOOL" || afterTool.Version != "20261201_00" {
+			t.Fatalf("post-completion new-key GetTool was poisoned: tool=%+v err=%v", afterTool, err)
+		}
+		if oldCalls.Load() != 1 || newCalls.Load() != 1 {
+			t.Fatalf("unexpected upstream call counts: old=%d new=%d", oldCalls.Load(), newCalls.Load())
+		}
+	})
+
+	t.Run("in-flight old-key GetTool finishing before new-key call does not repopulate cache", func(t *testing.T) {
+		oldEntered := make(chan struct{})
+		releaseOld := make(chan struct{})
+		var oldCalls, newCalls atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			slug := strings.TrimPrefix(r.URL.Path, "/api/v3/tools/")
+			switch r.Header.Get("x-api-key") {
+			case "old-key":
+				if oldCalls.Add(1) == 1 {
+					close(oldEntered)
+				}
+				<-releaseOld
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"slug": slug, "name": "OLD_KEY_TOOL", "version": "20260911_00",
+					"toolkit": map[string]string{"slug": "notion"}, "input_parameters": map[string]any{"type": "object"},
+				})
+			case "new-key":
+				newCalls.Add(1)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"slug": slug, "name": "NEW_KEY_TOOL", "version": "20261201_00",
+					"toolkit": map[string]string{"slug": "notion"}, "input_parameters": map[string]any{"type": "object"},
+				})
+			default:
+				w.WriteHeader(http.StatusUnauthorized)
+			}
+		}))
+		t.Cleanup(func() {
+			select {
+			case <-releaseOld:
+			default:
+				close(releaseOld)
+			}
+			server.Close()
+		})
+
+		client, err := newTestClient(Config{BaseURL: server.URL, APIKey: "old-key", HTTPClient: server.Client(), RetryLimit: -1})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		oldDone := make(chan error, 1)
+		go func() {
+			_, callErr := client.GetTool(t.Context(), "LATE_ROTATE", "latest")
+			oldDone <- callErr
+		}()
+		select {
+		case <-oldEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("old-key GetTool did not reach server")
+		}
+
+		client.SetAPIKey("new-key")
+		close(releaseOld)
+		if err := <-oldDone; err != nil {
+			t.Fatalf("old-key GetTool failed: %v", err)
+		}
+
+		// Cache must remain empty for the new epoch so this call fetches NEW_KEY_TOOL.
+		got, err := client.GetTool(t.Context(), "LATE_ROTATE", "latest")
+		if err != nil || got.Name != "NEW_KEY_TOOL" || got.Version != "20261201_00" {
+			t.Fatalf("new-key GetTool got stale cached metadata: tool=%+v err=%v", got, err)
+		}
+		if oldCalls.Load() != 1 || newCalls.Load() != 1 {
+			t.Fatalf("expected 1 old call and 1 new call, got old=%d new=%d", oldCalls.Load(), newCalls.Load())
+		}
+	})
+}
+
+func TestGetToolLatestEnforcesRequestAuthorizationFailClosed(t *testing.T) {
+	t.Run("warm cache hit denies unauthorized caller and allows authorized caller", func(t *testing.T) {
+		var upstreamCalls atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			upstreamCalls.Add(1)
+			_, _ = w.Write([]byte(`{"slug":"AUTH_WARM","name":"Warm Tool","version":"20260911_00","toolkit":{"slug":"notion"},"input_parameters":{"type":"object"}}`))
+		}))
+		t.Cleanup(server.Close)
+
+		client, err := newTestClient(Config{BaseURL: server.URL, APIKey: "key", HTTPClient: server.Client(), RetryLimit: -1})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Warm the cache.
+		got, err := client.GetTool(t.Context(), "AUTH_WARM", "latest")
+		if err != nil || got.Slug != "AUTH_WARM" || upstreamCalls.Load() != 1 {
+			t.Fatalf("warm fetch: tool=%+v err=%v calls=%d", got, err, upstreamCalls.Load())
+		}
+
+		// Denied caller must fail closed on warm cache hit.
+		deniedErr := errors.New("request authorization denied")
+		var deniedChecks atomic.Int32
+		deniedCtx := WithRequestAuthorization(t.Context(), func(context.Context) error {
+			deniedChecks.Add(1)
+			return deniedErr
+		})
+		deniedTool, err := client.GetTool(deniedCtx, "AUTH_WARM", "latest")
+		if !errors.Is(err, deniedErr) {
+			t.Fatalf("warm cache hit for denied caller: err=%v, want %v", err, deniedErr)
+		}
+		if deniedTool.Slug != "" || deniedTool.Name != "" {
+			t.Fatalf("warm cache hit leaked metadata to denied caller: %+v", deniedTool)
+		}
+		if deniedChecks.Load() != 1 || upstreamCalls.Load() != 1 {
+			t.Fatalf("expected 1 auth check and 1 upstream call, got checks=%d calls=%d", deniedChecks.Load(), upstreamCalls.Load())
+		}
+
+		// Authorized caller still receives cached metadata without another upstream fetch.
+		var allowedChecks atomic.Int32
+		allowedCtx := WithRequestAuthorization(t.Context(), func(context.Context) error {
+			allowedChecks.Add(1)
+			return nil
+		})
+		allowedTool, err := client.GetTool(allowedCtx, "AUTH_WARM", "latest")
+		if err != nil || allowedTool.Slug != "AUTH_WARM" || allowedChecks.Load() != 1 || upstreamCalls.Load() != 1 {
+			t.Fatalf("authorized warm hit: tool=%+v err=%v checks=%d calls=%d", allowedTool, err, allowedChecks.Load(), upstreamCalls.Load())
+		}
+	})
+
+	t.Run("coalesced singleflight flight denies unauthorized caller without leaking metadata", func(t *testing.T) {
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var upstreamCalls atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if upstreamCalls.Add(1) == 1 {
+				close(entered)
+			}
+			<-release
+			_, _ = w.Write([]byte(`{"slug":"AUTH_COALESCE","name":"Coalesced Tool","version":"20260911_00","toolkit":{"slug":"notion"},"input_parameters":{"type":"object"}}`))
+		}))
+		t.Cleanup(func() {
+			select {
+			case <-release:
+			default:
+				close(release)
+			}
+			server.Close()
+		})
+
+		client, err := newTestClient(Config{BaseURL: server.URL, APIKey: "key", HTTPClient: server.Client(), RetryLimit: -1})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		leaderCtx := WithRequestAuthorization(t.Context(), func(context.Context) error { return nil })
+		leaderDone := make(chan Tool, 1)
+		leaderErr := make(chan error, 1)
+		go func() {
+			tool, callErr := client.GetTool(leaderCtx, "AUTH_COALESCE", "latest")
+			leaderDone <- tool
+			leaderErr <- callErr
+		}()
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("leader GetTool did not reach upstream server")
+		}
+
+		// While the leader is in-flight, a denied caller must fail closed immediately.
+		deniedErr := errors.New("coalesced authorization denied")
+		var deniedChecks atomic.Int32
+		deniedCtx := WithRequestAuthorization(t.Context(), func(context.Context) error {
+			deniedChecks.Add(1)
+			return deniedErr
+		})
+		deniedTool, err := client.GetTool(deniedCtx, "AUTH_COALESCE", "latest")
+		if !errors.Is(err, deniedErr) {
+			t.Fatalf("coalesced denied caller: err=%v, want %v", err, deniedErr)
+		}
+		if deniedTool.Slug != "" || deniedTool.Name != "" {
+			t.Fatalf("coalesced flight leaked metadata to denied caller: %+v", deniedTool)
+		}
+		if deniedChecks.Load() != 1 {
+			t.Fatalf("expected 1 authorization check for denied coalesced caller, got %d", deniedChecks.Load())
+		}
+
+		// An authorized concurrent waiter coalesces onto the in-flight request.
+		var waiterChecks atomic.Int32
+		waiterCtx := WithRequestAuthorization(t.Context(), func(context.Context) error {
+			waiterChecks.Add(1)
+			return nil
+		})
+		waiterDone := make(chan Tool, 1)
+		waiterErr := make(chan error, 1)
+		go func() {
+			tool, callErr := client.GetTool(waiterCtx, "AUTH_COALESCE", "latest")
+			waiterDone <- tool
+			waiterErr <- callErr
+		}()
+
+		close(release)
+		if err := <-leaderErr; err != nil {
+			t.Fatalf("leader GetTool failed: %v", err)
+		}
+		if got := <-leaderDone; got.Slug != "AUTH_COALESCE" {
+			t.Fatalf("leader got %+v", got)
+		}
+		if err := <-waiterErr; err != nil {
+			t.Fatalf("authorized coalesced waiter failed: %v", err)
+		}
+		if got := <-waiterDone; got.Slug != "AUTH_COALESCE" {
+			t.Fatalf("authorized coalesced waiter got %+v", got)
+		}
+		if waiterChecks.Load() < 1 || upstreamCalls.Load() != 1 {
+			t.Fatalf("expected >=1 waiter auth check and 1 upstream call, got checks=%d calls=%d", waiterChecks.Load(), upstreamCalls.Load())
+		}
+	})
+
+	t.Run("detached 429 retry inside singleflight enforces request authorization", func(t *testing.T) {
+		var upstreamCalls atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if upstreamCalls.Add(1) == 1 {
+				w.Header().Set("Retry-After", "0")
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+			_, _ = w.Write([]byte(`{"slug":"AUTH_RETRY","name":"Retry Tool","version":"20260911_00","toolkit":{"slug":"notion"},"input_parameters":{"type":"object"}}`))
+		}))
+		t.Cleanup(server.Close)
+
+		client, err := newTestClient(Config{
+			BaseURL:       server.URL,
+			APIKey:        "key",
+			HTTPClient:    server.Client(),
+			RetryLimit:    1,
+			MaxRetryAfter: time.Millisecond,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		revokedErr := errors.New("revoked before retry")
+		ctx := WithRequestAuthorization(t.Context(), func(context.Context) error {
+			if upstreamCalls.Load() > 0 {
+				return revokedErr
+			}
+			return nil
+		})
+		tool, err := client.GetTool(ctx, "AUTH_RETRY", "latest")
+		if !errors.Is(err, revokedErr) {
+			t.Fatalf("revoked retry got err=%v, want %v", err, revokedErr)
+		}
+		if tool.Slug != "" || upstreamCalls.Load() != 1 {
+			t.Fatalf("revoked retry leaked tool=%+v or retried calls=%d", tool, upstreamCalls.Load())
 		}
 	})
 }

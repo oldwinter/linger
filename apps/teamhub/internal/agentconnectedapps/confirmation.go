@@ -395,7 +395,7 @@ func providerErrorText(raw json.RawMessage) string {
 func (s *Service) checkConnectionActive(ctx context.Context, connection externalsource.AgentToolConnection) error {
 	status, err := s.liveConnectionStatus(ctx, connection)
 	if err != nil {
-		return mapToolError(&providerOperationError{phase: "connection_status", err: err}, "execute")
+		return attachSearchDiagnostics(mapToolError(&providerOperationError{phase: "connection_status", err: err}, "execute"), "connection_status", 1, 1)
 	}
 	if status != composio.ConnectionActive {
 		return mapToolError(externalsource.ErrNotActive, "execute")

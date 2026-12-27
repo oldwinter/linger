@@ -3,6 +3,7 @@ package app
 import (
 	"errors"
 	"net/http"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentconnectedapps"
@@ -30,8 +31,9 @@ func (a *App) saveConnectorGmailCanvasDraft(c *gin.Context) {
 		return
 	}
 	// The connection's mail app names the canvas target: Gmail or Feishu Mail.
+	targetStartedAt := time.Now()
 	target, err := a.agentConnectedApps.MailCanvasTargetOf(ctx, token, input.ConnectionId)
-	if a.writeAgentConnectedAppsError(c, "save mail canvas draft", err) {
+	if a.writeAgentConnectedAppsErrorWithDuration(c, "save mail canvas draft", err, time.Since(targetStartedAt)) {
 		return
 	}
 	built, err := a.canvas.MailCanvasDraftRaw(ctx, target, auth.TenantID, auth.AgentID, input.DocumentId, input.To, input.Cc, input.Subject)
@@ -52,8 +54,9 @@ func (a *App) saveConnectorGmailCanvasDraft(c *gin.Context) {
 	if input.DraftId != nil {
 		draftID = *input.DraftId
 	}
+	saveStartedAt := time.Now()
 	draft, err := a.agentConnectedApps.SaveMailCanvasDraft(connectorCallContext(c), token, input.ConnectionId, target, draftID, built)
-	if a.writeAgentConnectedAppsError(c, "save Gmail canvas draft", err) {
+	if a.writeAgentConnectedAppsErrorWithDuration(c, "save Gmail canvas draft", err, time.Since(saveStartedAt)) {
 		return
 	}
 	c.Header("Cache-Control", "no-store")

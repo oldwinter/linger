@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
@@ -31,8 +32,9 @@ func (a *App) prepareConnectorFileUpload(c *gin.Context) {
 		a.writeAgentAPIError(c, 400, api.AgentApiErrorCodeInvalidInput, "Invalid file upload metadata")
 		return
 	}
+	startedAt := time.Now()
 	target, err := a.agentConnectedApps.PrepareFileUpload(connectorCallContext(c), token, input)
-	if a.writeAgentConnectedAppsError(c, "prepare connector file upload", err) {
+	if a.writeAgentConnectedAppsErrorWithDuration(c, "prepare connector file upload", err, time.Since(startedAt)) {
 		return
 	}
 	c.Header("Cache-Control", "no-store")
@@ -83,8 +85,9 @@ func (a *App) resolveConnectorAccount(c *gin.Context) {
 			return
 		}
 	}
+	startedAt := time.Now()
 	connections, err := a.listConnectorAccounts(c.Request.Context(), token)
-	if a.writeAgentConnectedAppsError(c, "resolve connector account", err) {
+	if a.writeAgentConnectedAppsErrorWithDuration(c, "resolve connector account", err, time.Since(startedAt)) {
 		return
 	}
 	selected, candidates := selectConnectorAccount(connections, input.AppKey, selector)
@@ -289,8 +292,9 @@ func (a *App) bindConnectorTools(c *gin.Context) {
 		a.writeAgentAPIError(c, 400, api.AgentApiErrorCodeInvalidInput, "Invalid fixed tool bindings")
 		return
 	}
+	startedAt := time.Now()
 	result, err := a.bindConnectedAppTools(c.Request.Context(), token, input)
-	if a.askForProviderKey(c, token, "", err) || a.writeAgentConnectedAppsError(c, "bind connector tools", err) {
+	if a.askForProviderKey(c, token, "", err) || a.writeAgentConnectedAppsErrorWithDuration(c, "bind connector tools", err, time.Since(startedAt)) {
 		return
 	}
 	tools := make([]gin.H, 0, len(result))

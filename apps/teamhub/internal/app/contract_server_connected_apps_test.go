@@ -489,33 +489,125 @@ func TestSearchAppToolsLogsRedactedWarnOn503AndTimeout(t *testing.T) {
 		}
 	})
 
-	t.Run("503 wrapping DeadlineExceeded logs timeout classification and stage counts", func(t *testing.T) {
+	t.Run("list and execute endpoints emit redacted WARN with explicit stage on 503", func(t *testing.T) {
+		fixedNow := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+		fixture := newZeroComposioConnectorFixture(t, fixedNow, nil)
 		var logBuf bytes.Buffer
-		app := &App{logger: slog.New(slog.NewJSONHandler(&logBuf, nil))}
-		rec := httptest.NewRecorder()
-		c, _ := gin.CreateTestContext(rec)
-		c.Set("request_id", "req_503_timeout")
+		fixture.app.logger = slog.New(slog.NewJSONHandler(&logBuf, nil))
 
-		err := errors.Join(&agentconnectedapps.Error{
-			Code:            "provider_unavailable",
-			Message:         "The connected app provider is unavailable",
-			Retryable:       true,
-			Stage:           "connection_status",
-			ConnectionCount: 5,
-			AppCount:        4,
-		}, context.DeadlineExceeded)
-		app.writeAgentConnectedAppsError(c, "search_app_tools", err)
+		listRec := fixture.post(t, "/api/agent/v1/apps/connections", map[string]any{})
+		if listRec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("list status=%d body=%s, want 503", listRec.Code, listRec.Body.String())
+		}
+		var listEntry map[string]any
+		if err := json.Unmarshal(bytes.TrimSpace(logBuf.Bytes()), &listEntry); err != nil {
+			t.Fatalf("decode list log: %v raw=%q", err, logBuf.String())
+		}
+		if listEntry["level"] != "WARN" || listEntry["operation"] != "list_connected_apps" ||
+			listEntry["stage"] != "service_unavailable" || listEntry["status"] != float64(http.StatusServiceUnavailable) {
+			t.Fatalf("unexpected list WARN log: %+v", listEntry)
+		}
+		if _, ok := listEntry["duration_ms"].(float64); !ok {
+			t.Fatalf("expected numeric duration_ms in list WARN log: %+v", listEntry)
+		}
+		if strings.Contains(logBuf.String(), fixture.token) || strings.Contains(logBuf.String(), "Bearer") {
+			t.Fatalf("list WARN log leaked credential material: %s", logBuf.String())
+		}
+
+		logBuf.Reset()
+		const secretArg = "secret-execute-payload-774411"
+		execRec := fixture.post(t, "/api/agent/v1/apps/tools/execute", map[string]any{
+			"connection_id": "conn_1",
+			"tool_slug":     "GMAIL_LIST_MESSAGES",
+			"tool_version":  "20260911_00",
+			"arguments":     map[string]any{"query": secretArg},
+		})
+		if execRec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("execute status=%d body=%s, want 503", execRec.Code, execRec.Body.String())
+		}
+		if strings.Contains(logBuf.String(), secretArg) || strings.Contains(logBuf.String(), fixture.token) {
+			t.Fatalf("execute WARN log leaked arguments or credential material: %s", logBuf.String())
+		}
+		var execEntry map[string]any
+		if err := json.Unmarshal(bytes.TrimSpace(logBuf.Bytes()), &execEntry); err != nil {
+			t.Fatalf("decode execute log: %v raw=%q", err, logBuf.String())
+		}
+		if execEntry["level"] != "WARN" || execEntry["operation"] != "execute_app_tool" ||
+			execEntry["stage"] != "service_unavailable" || execEntry["status"] != float64(http.StatusServiceUnavailable) {
+			t.Fatalf("unexpected execute WARN log: %+v", execEntry)
+		}
+		if _, ok := execEntry["duration_ms"].(float64); !ok {
+			t.Fatalf("expected numeric duration_ms in execute WARN log: %+v", execEntry)
+		}
+	})
+
+	t.Run("resolve connector account logs actual elapsed duration_ms and virtual_connections stage on 503", func(t *testing.T) {
+		fixedNow := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+		fixture := newZeroComposioConnectorFixture(t, fixedNow, nil)
+		var logBuf bytes.Buffer
+		fixture.app.logger = slog.New(slog.NewJSONHandler(&logBuf, nil))
+		fixture.app.connectorAccountList = func(context.Context, string) ([]agentconnectedapps.ConnectedApp, error) {
+			time.Sleep(25 * time.Millisecond)
+			return nil, errors.Join(&agentconnectedapps.Error{
+				Code:            "provider_unavailable",
+				Message:         "The connected app provider is unavailable",
+				Retryable:       true,
+				Stage:           "virtual_connections",
+				ConnectionCount: 2,
+				AppCount:        2,
+			}, context.DeadlineExceeded)
+		}
+
+		rec := fixture.post(t, "/api/agent/v1/apps/account", map[string]any{
+			"app_key": externalsource.FeishuMailAppKey,
+		})
 		if rec.Code != http.StatusServiceUnavailable {
-			t.Fatalf("status=%d want 503", rec.Code)
+			t.Fatalf("resolve-account status=%d body=%s, want 503", rec.Code, rec.Body.String())
 		}
 		var entry map[string]any
-		if decodeErr := json.Unmarshal(bytes.TrimSpace(logBuf.Bytes()), &entry); decodeErr != nil {
-			t.Fatalf("decode log: %v raw=%q", decodeErr, logBuf.String())
+		if err := json.Unmarshal(bytes.TrimSpace(logBuf.Bytes()), &entry); err != nil {
+			t.Fatalf("decode resolve-account log: %v raw=%q", err, logBuf.String())
 		}
-		if entry["level"] != "WARN" || entry["request_id"] != "req_503_timeout" ||
-			entry["stage"] != "connection_status" || entry["error_kind"] != "deadline_exceeded" ||
-			entry["timeout"] != true || entry["connection_count"] != float64(5) || entry["app_count"] != float64(4) {
-			t.Fatalf("unexpected timeout WARN log: %+v", entry)
+		durMs, ok := entry["duration_ms"].(float64)
+		if !ok || durMs < 15 {
+			t.Fatalf("expected elapsed duration_ms >= 15, got %+v", entry)
+		}
+		if entry["stage"] != "virtual_connections" || entry["error_kind"] != "deadline_exceeded" ||
+			entry["timeout"] != true || entry["connection_count"] != float64(2) || entry["app_count"] != float64(2) {
+			t.Fatalf("unexpected resolve-account WARN log: %+v", entry)
+		}
+	})
+
+	t.Run("503 wrapping DeadlineExceeded logs timeout classification, elapsed duration, and stage counts across operations", func(t *testing.T) {
+		for _, op := range []string{"list_connected_apps", "search_app_tools", "execute_app_tool"} {
+			var logBuf bytes.Buffer
+			app := &App{logger: slog.New(slog.NewJSONHandler(&logBuf, nil))}
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Set("request_id", "req_503_"+op)
+
+			err := errors.Join(&agentconnectedapps.Error{
+				Code:            "provider_unavailable",
+				Message:         "The connected app provider is unavailable",
+				Retryable:       true,
+				Stage:           "virtual_connections",
+				ConnectionCount: 5,
+				AppCount:        4,
+			}, context.DeadlineExceeded)
+			app.writeAgentConnectedAppsErrorWithDuration(c, op, err, 37*time.Millisecond)
+			if rec.Code != http.StatusServiceUnavailable {
+				t.Fatalf("%s status=%d want 503", op, rec.Code)
+			}
+			var entry map[string]any
+			if decodeErr := json.Unmarshal(bytes.TrimSpace(logBuf.Bytes()), &entry); decodeErr != nil {
+				t.Fatalf("%s decode log: %v raw=%q", op, decodeErr, logBuf.String())
+			}
+			if entry["level"] != "WARN" || entry["operation"] != op || entry["request_id"] != "req_503_"+op ||
+				entry["stage"] != "virtual_connections" || entry["error_kind"] != "deadline_exceeded" ||
+				entry["timeout"] != true || entry["connection_count"] != float64(5) ||
+				entry["app_count"] != float64(4) || entry["duration_ms"] != float64(37) {
+				t.Fatalf("%s unexpected timeout WARN log: %+v", op, entry)
+			}
 		}
 	})
 

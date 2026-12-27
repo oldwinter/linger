@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -49,7 +50,11 @@ type Client struct {
 	connectionAuthority ConnectionAuthority
 	baseURL             string
 	// apiKey can be set after start, when a deployment saves its key in the product.
-	apiKey           atomic.Pointer[string]
+	// apiKeyMu synchronizes apiKey and apiKeyEpoch so key rotations atomically
+	// invalidate cached latest-tool metadata and fence in-flight fetches.
+	apiKeyMu         sync.RWMutex
+	apiKey           string
+	apiKeyEpoch      uint64
 	callbackURL      string
 	httpClient       *http.Client
 	retryLimit       int
@@ -276,7 +281,7 @@ func WithRequestAuthorization(ctx context.Context, authorize func(context.Contex
 // CheckRequestAuthorization invokes any per-request authorization callback
 // attached to ctx via WithRequestAuthorization before an outbound HTTP call.
 func CheckRequestAuthorization(ctx context.Context) error {
-	if authorize, ok := ctx.Value(requestAuthorizationKey{}).(func(context.Context) error); ok {
+	if authorize, ok := ctx.Value(requestAuthorizationKey{}).(func(context.Context) error); ok && authorize != nil {
 		return authorize(ctx)
 	}
 	return nil
@@ -434,20 +439,27 @@ func New(cfg Config) (*Client, error) {
 // ErrNotConfigured is returned by every request while the client has no API key.
 var ErrNotConfigured = errors.New("Composio API key is not configured")
 
+// SetAPIKey updates the Composio API key, advances the key epoch, and clears
+// cached latest-tool metadata so stale entries from a prior key are never served.
 func (c *Client) SetAPIKey(key string) {
 	key = strings.TrimSpace(key)
-	c.apiKey.Store(&key)
+	c.apiKeyMu.Lock()
+	c.apiKey = key
+	c.apiKeyEpoch++
+	c.latestTools.clear()
+	c.apiKeyMu.Unlock()
 }
 
+// Configured reports whether the client holds a non-empty Composio API key.
 func (c *Client) Configured() bool {
 	return c.key() != ""
 }
 
 func (c *Client) key() string {
-	if key := c.apiKey.Load(); key != nil {
-		return *key
-	}
-	return ""
+	c.apiKeyMu.RLock()
+	key := c.apiKey
+	c.apiKeyMu.RUnlock()
+	return key
 }
 
 // WithAPIKey returns a copy that uses key, so a candidate key can be checked
@@ -567,6 +579,8 @@ func (c *Client) RevokeConnection(ctx context.Context, connectedAccountID string
 	return c.requestJSON(ctx, http.MethodDelete, endpoint, nil, &response, "revoke connection")
 }
 
+// GetTool fetches metadata for toolSlug at version, caching short-lived
+// "latest" lookups per API key epoch.
 func (c *Client) GetTool(ctx context.Context, toolSlug, version string) (Tool, error) {
 	if version == "latest" {
 		return c.getLatestToolCached(ctx, toolSlug)
@@ -575,11 +589,15 @@ func (c *Client) GetTool(ctx context.Context, toolSlug, version string) (Tool, e
 }
 
 func (c *Client) fetchToolUncached(ctx context.Context, toolSlug, version string) (Tool, error) {
+	return c.fetchToolUncachedWithAPIKey(ctx, c.key(), toolSlug, version)
+}
+
+func (c *Client) fetchToolUncachedWithAPIKey(ctx context.Context, apiKey, toolSlug, version string) (Tool, error) {
 	parameters := url.Values{}
 	parameters.Set("version", version)
 	var response Tool
 	endpoint := "/api/v3/tools/" + url.PathEscape(toolSlug) + "?" + parameters.Encode()
-	if err := c.requestJSON(ctx, http.MethodGet, endpoint, nil, &response, "get tool"); err != nil {
+	if err := c.requestJSONWithAPIKey(ctx, apiKey, http.MethodGet, endpoint, nil, &response, "get tool"); err != nil {
 		return Tool{}, err
 	}
 	return response, nil
@@ -753,7 +771,10 @@ func (c *Client) proxyWithHeaders(ctx context.Context, request proxyRequest, tar
 }
 
 func (c *Client) requestJSON(ctx context.Context, method, endpoint string, input, output any, operation string) error {
-	apiKey := c.key()
+	return c.requestJSONWithAPIKey(ctx, c.key(), method, endpoint, input, output, operation)
+}
+
+func (c *Client) requestJSONWithAPIKey(ctx context.Context, apiKey, method, endpoint string, input, output any, operation string) error {
 	if apiKey == "" {
 		return ErrNotConfigured
 	}

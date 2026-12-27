@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -349,18 +350,63 @@ func (cache *latestToolCache) set(slug string, tool Tool) {
 	}
 }
 
+func (cache *latestToolCache) clear() {
+	cache.mu.Lock()
+	cache.entries = nil
+	cache.order = nil
+	cache.mu.Unlock()
+}
+
+func (c *Client) latestToolSnapshot(slug string) (apiKey string, epoch uint64, tool Tool, ok bool) {
+	c.apiKeyMu.RLock()
+	apiKey = c.apiKey
+	epoch = c.apiKeyEpoch
+	if apiKey != "" {
+		tool, ok = c.latestTools.get(slug)
+	}
+	c.apiKeyMu.RUnlock()
+	return apiKey, epoch, tool, ok
+}
+
+func (c *Client) latestToolForEpoch(slug string, epoch uint64) (Tool, bool) {
+	c.apiKeyMu.RLock()
+	var tool Tool
+	var ok bool
+	if c.apiKey != "" && c.apiKeyEpoch == epoch {
+		tool, ok = c.latestTools.get(slug)
+	}
+	c.apiKeyMu.RUnlock()
+	return tool, ok
+}
+
+func (c *Client) setLatestToolForEpoch(slug string, epoch uint64, tool Tool) {
+	c.apiKeyMu.RLock()
+	if c.apiKey != "" && c.apiKeyEpoch == epoch {
+		c.latestTools.set(slug, tool)
+	}
+	c.apiKeyMu.RUnlock()
+}
+
 func (c *Client) getLatestToolCached(ctx context.Context, toolSlug string) (Tool, error) {
 	if err := ctx.Err(); err != nil {
 		return Tool{}, err
 	}
-	if c.key() == "" {
+	if !c.Configured() {
 		return Tool{}, ErrNotConfigured
 	}
-	if tool, ok := c.latestTools.get(toolSlug); ok {
-		return tool, nil
+	if err := CheckRequestAuthorization(ctx); err != nil {
+		return Tool{}, err
 	}
-	ch := c.latestTools.group.DoChan(toolSlug, func() (any, error) {
-		if tool, ok := c.latestTools.get(toolSlug); ok {
+	apiKey, fetchedEpoch, cachedTool, hit := c.latestToolSnapshot(toolSlug)
+	if apiKey == "" {
+		return Tool{}, ErrNotConfigured
+	}
+	if hit {
+		return cachedTool, nil
+	}
+	flightKey := fmt.Sprintf("%d:%s", fetchedEpoch, toolSlug)
+	ch := c.latestTools.group.DoChan(flightKey, func() (any, error) {
+		if tool, ok := c.latestToolForEpoch(toolSlug, fetchedEpoch); ok {
 			return tool, nil
 		}
 		timeout := defaultSingleflightTimeout
@@ -369,11 +415,11 @@ func (c *Client) getLatestToolCached(ctx context.Context, toolSlug string) (Tool
 		}
 		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 		defer cancel()
-		tool, err := c.fetchToolUncached(fetchCtx, toolSlug, "latest")
+		tool, err := c.fetchToolUncachedWithAPIKey(fetchCtx, apiKey, toolSlug, "latest")
 		if err != nil {
 			return Tool{}, err
 		}
-		c.latestTools.set(toolSlug, tool)
+		c.setLatestToolForEpoch(toolSlug, fetchedEpoch, tool)
 		return tool, nil
 	})
 	select {
