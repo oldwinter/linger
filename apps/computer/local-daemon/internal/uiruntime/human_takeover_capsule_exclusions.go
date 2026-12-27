@@ -138,7 +138,7 @@ func (c *HumanTakeoverController) purgePendingCapsulesAgainstExclusionsLocked(
 			return false
 		}
 		return failClosed ||
-			(rec.lossy && rec.exclusionDigest != digest) ||
+			rec.exclusionDigest != digest ||
 			c.capsuleTripsPrivacyLocked(rec.capsule, exclusions)
 	}
 	if shouldPurge(c.pendingCapsule) {
@@ -249,7 +249,7 @@ func (c *HumanTakeoverController) RememberTakeoverCapsule(
 	c.pruneExpiredCapsulesLocked(c.clock.NowMono())
 	recNow := c.findPendingCapsuleLocked(cid, rid)
 	if c.privacyFailClosed || rec.privacyPurged || capsule.SensitiveSkipped ||
-		(rec.lossy && rec.exclusionDigest != currentDigest) ||
+		rec.exclusionDigest != currentDigest ||
 		c.capsuleTripsPrivacyLocked(capsule, c.privacyExclusions) ||
 		c.capsuleTripsPrivacyLocked(capsule, exclusions) {
 		if recNow != nil && recNow == rec {

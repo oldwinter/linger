@@ -372,7 +372,6 @@ type HumanTakeoverController struct {
 	lastCapsuleOutcome    *TakeoverCapsuleOutcome
 	roomCapsuleOutcomes   map[string]*TakeoverCapsuleOutcome
 	sensitiveSkippedCount uint64
-	nextSynthesisGen      uint64
 }
 
 // NewHumanTakeoverController constructs a HumanTakeoverController with

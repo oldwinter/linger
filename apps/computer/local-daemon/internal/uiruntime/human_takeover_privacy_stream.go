@@ -97,40 +97,13 @@ func appendDigestString(buf []byte, s string) []byte {
 	return append(buf, s...)
 }
 
-func computePrivacyExclusionsDigest(rules []PrivacyExclusionRule) privacyExclusionDigest {
-	if len(rules) == 0 {
-		return emptyPrivacyExclusionDigest
-	}
-	var stackBuf [512]byte
-	buf := append(stackBuf[:0], "linger-privacy-exclusions-v1"...)
-	countPos := len(buf)
-	buf = append(buf, 0, 0, 0, 0)
-	var activeCount uint32
-	for _, rule := range rules {
-		pat := strings.ToLower(strings.TrimSpace(rule.Pattern))
-		if pat == "" {
-			continue
-		}
-		activeCount++
-		id := strings.TrimSpace(rule.ID)
-		pol := strings.ToLower(strings.TrimSpace(string(rule.Policy)))
-		buf = appendDigestString(buf, id)
-		buf = appendDigestString(buf, pat)
-		buf = appendDigestString(buf, pol)
-	}
-	if activeCount == 0 {
-		return emptyPrivacyExclusionDigest
-	}
-	binary.BigEndian.PutUint32(buf[countPos:countPos+4], activeCount)
-	return sha256.Sum256(buf)
-}
-
-func compilePrivacyExclusions(rules []PrivacyExclusionRule) compiledPrivacyExclusions {
+func compilePrivacyExclusionsInternal(rules []PrivacyExclusionRule, collectPatterns bool) compiledPrivacyExclusions {
 	if len(rules) == 0 {
 		return compiledPrivacyExclusions{digest: emptyPrivacyExclusionDigest}
 	}
-	out := compiledPrivacyExclusions{
-		patterns: make([]string, 0, len(rules)),
+	var out compiledPrivacyExclusions
+	if collectPatterns {
+		out.patterns = make([]string, 0, len(rules))
 	}
 	var stackBuf [512]byte
 	buf := append(stackBuf[:0], "linger-privacy-exclusions-v1"...)
@@ -148,16 +121,16 @@ func compilePrivacyExclusions(rules []PrivacyExclusionRule) compiledPrivacyExclu
 		buf = appendDigestString(buf, id)
 		buf = appendDigestString(buf, pat)
 		buf = appendDigestString(buf, pol)
-		if pat == "*" {
-			out.blockAll = true
-		} else if !out.blockAll {
-			out.patterns = append(out.patterns, pat)
+		if collectPatterns {
+			if pat == "*" {
+				out.blockAll = true
+			} else if !out.blockAll {
+				out.patterns = append(out.patterns, pat)
+			}
 		}
 	}
 	if activeCount == 0 {
-		out.digest = emptyPrivacyExclusionDigest
-		out.patterns = nil
-		return out
+		return compiledPrivacyExclusions{digest: emptyPrivacyExclusionDigest}
 	}
 	binary.BigEndian.PutUint32(buf[countPos:countPos+4], activeCount)
 	out.digest = sha256.Sum256(buf)
@@ -165,6 +138,14 @@ func compilePrivacyExclusions(rules []PrivacyExclusionRule) compiledPrivacyExclu
 		out.patterns = nil
 	}
 	return out
+}
+
+func computePrivacyExclusionsDigest(rules []PrivacyExclusionRule) privacyExclusionDigest {
+	return compilePrivacyExclusionsInternal(rules, false).digest
+}
+
+func compilePrivacyExclusions(rules []PrivacyExclusionRule) compiledPrivacyExclusions {
+	return compilePrivacyExclusionsInternal(rules, true)
 }
 
 func (e compiledPrivacyExclusions) empty() bool {

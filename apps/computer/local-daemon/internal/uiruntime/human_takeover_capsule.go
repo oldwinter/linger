@@ -92,16 +92,9 @@ type pauseCaptureSlot struct {
 	sensitive bool
 }
 
-type capsulePrivacyBinding struct {
-	lossy           bool
-	exclusionDigest privacyExclusionDigest
-}
-
 type inFlightCapsuleSynthesis struct {
-	gen         uint64
 	opID        string
 	pauseID     string
-	roomID      string
 	ctx         context.Context
 	cancel      context.CancelFunc
 	invalidated bool
@@ -113,7 +106,6 @@ type pendingCapsuleRecord struct {
 	expiresMono     time.Duration
 	dismissed       bool
 	privacyPurged   bool
-	lossy           bool
 	exclusionDigest privacyExclusionDigest
 }
 
@@ -156,7 +148,7 @@ func (c *HumanTakeoverController) capsuleCurrentLocked(opID, pauseID string) boo
 }
 
 func (c *HumanTakeoverController) beginCapsuleSynthesisLocked(
-	opID, pauseID, roomID string,
+	opID, pauseID string,
 ) *inFlightCapsuleSynthesis {
 	if !c.capsuleCurrentLocked(opID, pauseID) {
 		return nil
@@ -169,13 +161,10 @@ func (c *HumanTakeoverController) beginCapsuleSynthesisLocked(
 		}
 		lease.capsuleSynthesis = nil
 	}
-	c.nextSynthesisGen++
 	ctx, cancel := context.WithCancel(c.capsuleCtx)
 	synth := &inFlightCapsuleSynthesis{
-		gen:     c.nextSynthesisGen,
 		opID:    opID,
 		pauseID: pauseID,
-		roomID:  roomID,
 		ctx:     ctx,
 		cancel:  cancel,
 	}
@@ -398,7 +387,7 @@ func (c *HumanTakeoverController) CompleteTakeoverCapsuleWithObservation(
 		c.recordSensitiveSkipped(slot.pauseID, slot.meta)
 		return
 	}
-	synth := c.beginCapsuleSynthesisLocked(key, slot.pauseID, slot.meta.RoomID)
+	synth := c.beginCapsuleSynthesisLocked(key, slot.pauseID)
 	if synth == nil {
 		c.mu.Unlock()
 		return
@@ -550,7 +539,7 @@ func (c *HumanTakeoverController) runResumeCapsuleSynthesis(job takeoverResumeCa
 			if lease := c.activeOpMap[opKey]; lease != nil && lease.capsulePauseID == job.pauseID {
 				lease.capsuleFreshObsPending = false
 			}
-			earlySynth = c.beginCapsuleSynthesisLocked(opKey, job.pauseID, job.meta.RoomID)
+			earlySynth = c.beginCapsuleSynthesisLocked(opKey, job.pauseID)
 		}
 		c.mu.Unlock()
 	}
@@ -564,11 +553,7 @@ func (c *HumanTakeoverController) runResumeCapsuleSynthesis(job takeoverResumeCa
 			if earlySynth == nil {
 				return
 			}
-			binding := capsulePrivacyBinding{
-				lossy:           (hasBefore && beforeSnap.lossy) || earlyObs.lossy,
-				exclusionDigest: exclDigest,
-			}
-			c.synthesizeAndPublishCapsule(earlySynth, job.pauseID, job.meta, req, binding)
+			c.synthesizeAndPublishCapsule(earlySynth, job.pauseID, job.meta, req, exclDigest)
 			return
 		}
 		c.finishCapsuleSynthesis(earlySynth)
@@ -586,16 +571,12 @@ func (c *HumanTakeoverController) runResumeCapsuleSynthesis(job takeoverResumeCa
 			if lease := c.activeOpMap[opKey]; lease != nil && lease.capsulePauseID == job.pauseID {
 				lease.capsuleFreshObsPending = false
 			}
-			synth := c.beginCapsuleSynthesisLocked(opKey, job.pauseID, job.meta.RoomID)
+			synth := c.beginCapsuleSynthesisLocked(opKey, job.pauseID)
 			c.mu.Unlock()
 			if synth == nil {
 				return
 			}
-			binding := capsulePrivacyBinding{
-				lossy:           (hasBefore && beforeSnap.lossy) || afterSnap.lossy,
-				exclusionDigest: exclDigest,
-			}
-			c.synthesizeAndPublishCapsule(synth, job.pauseID, job.meta, req, binding)
+			c.synthesizeAndPublishCapsule(synth, job.pauseID, job.meta, req, exclDigest)
 			return
 		}
 	}
@@ -624,7 +605,7 @@ func (c *HumanTakeoverController) runResumeCapsuleSynthesis(job takeoverResumeCa
 					lease.capsuleFreshObsPending = false
 				}
 				if !slot.earlySensitive {
-					lateSynth = c.beginCapsuleSynthesisLocked(opKey, slot.pauseID, slot.meta.RoomID)
+					lateSynth = c.beginCapsuleSynthesisLocked(opKey, slot.pauseID)
 				}
 			} else {
 				slot.resumeDone = true
@@ -650,31 +631,24 @@ func (c *HumanTakeoverController) finalizeCapsuleWithFreshObservation(
 	freshSnap TakeoverBoundarySnapshot,
 	synth *inFlightCapsuleSynthesis,
 ) {
-	defer c.finishCapsuleSynthesis(synth)
 	if slot == nil || synth == nil || synth.ctx.Err() != nil {
+		c.finishCapsuleSynthesis(synth)
 		return
 	}
 	exclusions := c.EffectivePrivacyExclusions()
 	exclDigest := computePrivacyExclusionsDigest(exclusions)
-	if slot.hasBefore {
-		if d := EvaluateTakeoverSnapshotPrivacy(&slot.beforeSnap, exclusions); d.Sensitive {
-			c.recordSensitiveSkipped(slot.pauseID, slot.meta)
-			return
-		}
-	}
-	if d := EvaluateTakeoverSnapshotPrivacy(&freshSnap, exclusions); d.Sensitive {
+	if (slot.hasBefore && EvaluateTakeoverSnapshotPrivacy(&slot.beforeSnap, exclusions).Sensitive) ||
+		EvaluateTakeoverSnapshotPrivacy(&freshSnap, exclusions).Sensitive {
+		c.finishCapsuleSynthesis(synth)
 		c.recordSensitiveSkipped(slot.pauseID, slot.meta)
 		return
 	}
 	req, ok := buildTakeoverSummaryRequest(slot.beforeSnap, slot.hasBefore, freshSnap)
 	if !ok {
+		c.finishCapsuleSynthesis(synth)
 		return
 	}
-	binding := capsulePrivacyBinding{
-		lossy:           (slot.hasBefore && slot.beforeSnap.lossy) || freshSnap.lossy,
-		exclusionDigest: exclDigest,
-	}
-	c.synthesizeAndPublishCapsule(synth, slot.pauseID, slot.meta, req, binding)
+	c.synthesizeAndPublishCapsule(synth, slot.pauseID, slot.meta, req, exclDigest)
 }
 
 func (c *HumanTakeoverController) synthesizeAndPublishCapsule(
@@ -682,7 +656,7 @@ func (c *HumanTakeoverController) synthesizeAndPublishCapsule(
 	pauseID string,
 	meta HumanTakeoverOperation,
 	req TakeoverSummaryRequest,
-	binding capsulePrivacyBinding,
+	exclusionDigest privacyExclusionDigest,
 ) {
 	defer c.finishCapsuleSynthesis(synth)
 	if synth == nil || synth.ctx.Err() != nil {
@@ -751,8 +725,7 @@ func (c *HumanTakeoverController) synthesizeAndPublishCapsule(
 		capsule:         capsule,
 		workspaceDir:    workspaceDir,
 		expiresMono:     nowMono + ttl,
-		lossy:           binding.lossy,
-		exclusionDigest: binding.exclusionDigest,
+		exclusionDigest: exclusionDigest,
 	}
 	outcome := &TakeoverCapsuleOutcome{
 		PauseID:          pauseID,
@@ -764,7 +737,9 @@ func (c *HumanTakeoverController) synthesizeAndPublishCapsule(
 
 	// Serialize publication against SetPrivacyExclusionsWithFailClosed and
 	// re-verify both in-flight synthesis validity and current effective
-	// exclusion digest / fail-closed state before publishing.
+	// exclusion digest / fail-closed state before publishing. Because a
+	// synthesized capsule drops original AX rows, URLs, and full titles, any
+	// effective exclusion digest change fails closed unconditionally.
 	c.capsulePersistMu.Lock()
 	effectiveExclusions := c.EffectivePrivacyExclusions()
 	currentDigest := computePrivacyExclusionsDigest(effectiveExclusions)
@@ -775,7 +750,7 @@ func (c *HumanTakeoverController) synthesizeAndPublishCapsule(
 		return
 	}
 	if c.privacyFailClosed ||
-		(binding.lossy && currentDigest != binding.exclusionDigest) ||
+		currentDigest != exclusionDigest ||
 		c.capsuleTripsPrivacyLocked(capsule, effectiveExclusions) ||
 		c.capsuleTripsPrivacyLocked(capsule, c.privacyExclusions) {
 		c.mu.Unlock()
