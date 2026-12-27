@@ -137,34 +137,74 @@ class CompanionSurfacesController(
     private var pinnedLoad: Job? = null
     private val localPreviewSeq = AtomicLong(10L)
 
-    // D3: Owner-scoped next-chapter audio prefetch cache, wiped atomically on reset/manifest change.
+    // D3 + D: Manifest-generation-fenced next-chapter audio prefetch cache, wiped atomically on reset/manifest change.
     private data class PrefetchedChapterAudio(
         val hostEpoch: Long,
+        val manifestCacheGen: Long,
         val path: String,
         val mime: String,
     )
     private val prefetchLock = Any()
+    private var manifestCacheGen: Long = 0L
     private val prefetchedChapterAudio = HashMap<Pair<String, Int>, PrefetchedChapterAudio>()
     private val prefetchInFlight = HashSet<Pair<String, Int>>()
+    private val prefetchJobs = HashMap<Pair<String, Int>, Job>()
+    // G: Monotonic generation fencing explicit user Play requests against subsequent Pause/Stop/FocusLoss.
+    private val playRequestGen = AtomicLong(0L)
+
+    fun currentPlayRequestGen(): Long = playRequestGen.get()
+
+    /**
+     * Explicitly arms `autoPlayRequested = true` and advances [playRequestGen] SYNCHRONOUSLY
+     * BEFORE dispatching `ACTION_PLAY` or starting `BriefingPlaybackService` from Screen Play or
+     * Notification Play (G). Any later Pause/Stop/Reset clears `autoPlayRequested = false` and
+     * bumps [playRequestGen] so stale `onPrepared` callbacks never auto-start.
+     */
+    fun requestExplicitPlay(): Long {
+        val nextGen = playRequestGen.incrementAndGet()
+        _briefing.update { cur ->
+            cur.copy(autoPlayRequested = true, audioError = null)
+        }
+        return nextGen
+    }
+
+    private fun currentManifestCacheGen(): Long = synchronized(prefetchLock) { manifestCacheGen }
 
     private fun clearPrefetchedAudioCache() {
+        val jobsToCancel: List<Job>
         synchronized(prefetchLock) {
+            manifestCacheGen += 1L
             prefetchedChapterAudio.clear()
             prefetchInFlight.clear()
+            jobsToCancel = prefetchJobs.values.toList()
+            prefetchJobs.clear()
         }
+        jobsToCancel.forEach { it.cancel() }
     }
 
     private fun getPrefetchedAudio(manifestId: String, chapterIndex: Int, epoch: Long): PrefetchedChapterAudio? =
         synchronized(prefetchLock) {
-            prefetchedChapterAudio[manifestId to chapterIndex]?.takeIf { it.hostEpoch == epoch && it.path.isNotBlank() }
+            prefetchedChapterAudio[manifestId to chapterIndex]?.takeIf {
+                it.hostEpoch == epoch &&
+                    it.manifestCacheGen == manifestCacheGen &&
+                    it.path.isNotBlank()
+            }
         }
 
-    private fun cachePrefetchedAudio(manifestId: String, chapterIndex: Int, epoch: Long, path: String, mime: String) {
+    private fun cachePrefetchedAudio(
+        manifestId: String,
+        chapterIndex: Int,
+        epoch: Long,
+        capturedManifestGen: Long,
+        path: String,
+        mime: String,
+    ) {
         if (manifestId.isBlank() || path.isBlank()) return
         synchronized(prefetchLock) {
-            if (hostEpoch.get() != epoch) return
+            if (hostEpoch.get() != epoch || manifestCacheGen != capturedManifestGen) return
             prefetchedChapterAudio[manifestId to chapterIndex] = PrefetchedChapterAudio(
                 hostEpoch = epoch,
+                manifestCacheGen = capturedManifestGen,
                 path = path,
                 mime = mime.ifBlank { "audio/wav" },
             )
@@ -175,9 +215,11 @@ class CompanionSurfacesController(
         if (!manifest.hasSynthesizedAudio || !isNativeCoreActive()) return
         val nextIdx = BriefingPlaybackHelpers.resolveNextChapterIndex(currentIndex, manifest.chapters.size) ?: return
         val cacheKey = manifest.id to nextIdx
+        var capturedGen = 0L
         val shouldFetch = synchronized(prefetchLock) {
+            capturedGen = manifestCacheGen
             val existing = prefetchedChapterAudio[cacheKey]
-            if (existing != null && existing.hostEpoch == epoch) {
+            if (existing != null && existing.hostEpoch == epoch && existing.manifestCacheGen == capturedGen) {
                 false
             } else {
                 prefetchInFlight.add(cacheKey)
@@ -189,20 +231,30 @@ class CompanionSurfacesController(
             put("chapter_index", nextIdx)
             put("force_refresh", false)
         }
-        scope.launch(ioDispatcher) {
+        val job = scope.launch(ioDispatcher) {
             try {
                 val resp = gateway.dispatch("briefing.chapterAudio", payload)
-                if (hostEpoch.get() != epoch || _briefing.value.manifest?.id != manifest.id || !resp.ok) return@launch
+                if (hostEpoch.get() != epoch || !resp.ok) return@launch
                 val parsed = resp.data?.let {
                     runCatching { CoreBridgeJson.decodeFromJsonElement<BriefingChapterAudioDto>(it) }.getOrNull()
                 }
                 if (parsed != null && parsed.path.isNotBlank()) {
-                    cachePrefetchedAudio(manifest.id, nextIdx, epoch, parsed.path, parsed.mime)
+                    cachePrefetchedAudio(manifest.id, nextIdx, epoch, capturedGen, parsed.path, parsed.mime)
                 }
             } finally {
                 synchronized(prefetchLock) {
-                    prefetchInFlight.remove(cacheKey)
+                    if (manifestCacheGen == capturedGen) {
+                        prefetchInFlight.remove(cacheKey)
+                        prefetchJobs.remove(cacheKey)
+                    }
                 }
+            }
+        }
+        synchronized(prefetchLock) {
+            if (manifestCacheGen == capturedGen && cacheKey in prefetchInFlight) {
+                prefetchJobs[cacheKey] = job
+            } else {
+                job.cancel()
             }
         }
     }
@@ -210,6 +262,7 @@ class CompanionSurfacesController(
     fun reset() {
         val nextEpoch = hostEpoch.incrementAndGet()
         clearPrefetchedAudioCache()
+        playRequestGen.incrementAndGet()
         pinnedLoad?.cancel()
         pinnedLoad = null
         briefingGen.incrementAndGet()
@@ -268,11 +321,7 @@ class CompanionSurfacesController(
                 val chapterCount = session?.manifest?.chapters?.size ?: 0
                 val prevManifest = _briefing.value.manifest
                 val nextManifest = session?.manifest
-                val sameManifest = prevManifest != null &&
-                    nextManifest != null &&
-                    prevManifest.id == nextManifest.id &&
-                    prevManifest.createdAt == nextManifest.createdAt &&
-                    prevManifest.chapters.map { it.index to it.title } == nextManifest.chapters.map { it.index to it.title }
+                val sameManifest = isSameBriefingManifest(prevManifest, nextManifest)
                 val nextChapterIdx = when {
                     chapterCount == 0 -> 0
                     sameManifest -> _briefing.value.chapterIndex.coerceIn(0, chapterCount - 1)
@@ -504,6 +553,7 @@ class CompanionSurfacesController(
         }
 
         val gen = audioGen.incrementAndGet()
+        val capturedManifestGen = currentManifestCacheGen()
         // D3: Atomically clear stale audioPath AND set audioLoading=true in the SAME StateFlow update!
         _briefing.update {
             it.copy(
@@ -559,7 +609,7 @@ class CompanionSurfacesController(
                         return@withContext
                     }
                     val mime = parsed.mime.ifBlank { "audio/wav" }
-                    cachePrefetchedAudio(manifest.id, targetIdx, epoch, parsed.path, mime)
+                    cachePrefetchedAudio(manifest.id, targetIdx, epoch, capturedManifestGen, parsed.path, mime)
                     _briefing.update {
                         it.copy(
                             audioLoading = false,
@@ -613,10 +663,14 @@ class CompanionSurfacesController(
 
     fun setBriefingPlaying(playing: Boolean) {
         val prev = _briefing.value.isPlaying
+        if (!playing) {
+            playRequestGen.incrementAndGet()
+        }
         _briefing.update { cur ->
             cur.copy(
                 isPlaying = playing,
-                // P1-6: Clear autoPlayRequested on pause/stop so re-entering BriefingScreen never restarts.
+                // P1-6 + G: Clear autoPlayRequested on pause/stop so re-entering BriefingScreen never restarts
+                // and late onPrepared callbacks from an earlier play request are cancelled.
                 autoPlayRequested = if (!playing) false else cur.autoPlayRequested,
             )
         }
@@ -633,6 +687,7 @@ class CompanionSurfacesController(
 
     fun stopBriefingPlayback() {
         val prev = _briefing.value.isPlaying
+        playRequestGen.incrementAndGet()
         _briefing.update {
             it.copy(
                 isPlaying = false,
@@ -1528,4 +1583,24 @@ class CompanionSurfacesController(
             desktopPinned = false,
         ),
     )
+
+    companion object {
+        /**
+         * Content-aware manifest equality (D): returns `true` ONLY when manifest ID, timestamp,
+         * style, audio format, title, duration, and full chapter metadata match exactly.
+         */
+        internal fun isSameBriefingManifest(
+            prev: BriefingManifestDto?,
+            next: BriefingManifestDto?,
+        ): Boolean {
+            if (prev == null || next == null) return false
+            return prev.id == next.id &&
+                prev.createdAt == next.createdAt &&
+                prev.style == next.style &&
+                prev.audioFormat == next.audioFormat &&
+                prev.title == next.title &&
+                prev.totalDurationMs == next.totalDurationMs &&
+                prev.chapters == next.chapters
+        }
+    }
 }

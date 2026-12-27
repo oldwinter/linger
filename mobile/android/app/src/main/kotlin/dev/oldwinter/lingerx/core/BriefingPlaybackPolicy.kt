@@ -403,6 +403,23 @@ object BriefingPlaybackPolicy {
         currentPhase == BriefingPlaybackPhase.PLAYING
 
     /**
+     * Guards auto-starting playback inside `onPrepared` (G): allows start ONLY when the caller
+     * requested `autoPlay`, runtime is not paused/stopped, controller still has
+     * `autoPlayRequested == true`, and no subsequent Pause/Stop/FocusLoss bumped `playRequestGen`.
+     */
+    fun shouldAutoStartOnPrepared(
+        requestedAutoPlay: Boolean,
+        currentPhase: BriefingPlaybackPhase,
+        controllerAutoPlayRequested: Boolean,
+        capturedPlayRequestGen: Long,
+        currentPlayRequestGen: Long,
+    ): Boolean = requestedAutoPlay &&
+        currentPhase != BriefingPlaybackPhase.PAUSED &&
+        currentPhase != BriefingPlaybackPhase.STOPPED &&
+        controllerAutoPlayRequested &&
+        currentPlayRequestGen == capturedPlayRequestGen
+
+    /**
      * Returns `true` when the playback notification should expose a `PAUSE` action (playing OR
      * loading a chapter with `autoPlayRequested == true`, P2-5).
      */

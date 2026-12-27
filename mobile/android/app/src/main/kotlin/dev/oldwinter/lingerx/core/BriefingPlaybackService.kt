@@ -8,6 +8,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.media.AudioAttributes
 import android.media.MediaPlayer
 import android.media.PlaybackParams
 import android.os.Build
@@ -46,10 +47,579 @@ interface BriefingPlaybackBridgeCallbacks {
     fun isBriefingBiometricLockEnabled(): Boolean
     fun isBriefingForcePrivate(): Boolean = false
     fun isBriefingAutoPlayRequested(): Boolean = false
+    fun currentBriefingPlayRequestGen(): Long = 0L
+    fun onBriefingExplicitPlayRequestedFromService(): Long = 0L
+    fun onBriefingReloadCurrentChapterForPlayFromService() {}
     fun onBriefingPlayingChangedFromService(playing: Boolean)
     fun onBriefingNextChapterFromService(): Boolean
     fun onBriefingPreviousChapterFromService(currentPositionMs: Long)
     fun onBriefingStoppedFromService()
+}
+
+/** Internal seam over Android [MediaPlayer] enabling deterministic JVM lifecycle tests for E/F/G. */
+internal interface BriefingMediaPlayerHandle {
+    val isPlaying: Boolean
+    val duration: Int
+    val currentPosition: Int
+    fun setAudioAttributes(attrs: AudioAttributes)
+    fun setDataSource(path: String)
+    fun setOnPreparedListener(listener: ((BriefingMediaPlayerHandle) -> Unit)?)
+    fun setOnCompletionListener(listener: ((BriefingMediaPlayerHandle) -> Unit)?)
+    fun setOnErrorListener(listener: ((BriefingMediaPlayerHandle, Int, Int) -> Boolean)?)
+    fun prepareAsync()
+    fun start()
+    fun pause()
+    fun stop()
+    fun reset()
+    fun release()
+    fun seekTo(msec: Int)
+    fun setPlaybackSpeed(speed: Float)
+}
+
+private class AndroidBriefingMediaPlayerHandle(
+    private val mp: MediaPlayer = MediaPlayer(),
+) : BriefingMediaPlayerHandle {
+    override val isPlaying: Boolean get() = mp.isPlaying
+    override val duration: Int get() = mp.duration
+    override val currentPosition: Int get() = mp.currentPosition
+    override fun setAudioAttributes(attrs: AudioAttributes) {
+        mp.setAudioAttributes(attrs)
+    }
+    override fun setDataSource(path: String) {
+        mp.setDataSource(path)
+    }
+    override fun setOnPreparedListener(listener: ((BriefingMediaPlayerHandle) -> Unit)?) {
+        if (listener == null) mp.setOnPreparedListener(null)
+        else mp.setOnPreparedListener { listener(this) }
+    }
+    override fun setOnCompletionListener(listener: ((BriefingMediaPlayerHandle) -> Unit)?) {
+        if (listener == null) mp.setOnCompletionListener(null)
+        else mp.setOnCompletionListener { listener(this) }
+    }
+    override fun setOnErrorListener(listener: ((BriefingMediaPlayerHandle, Int, Int) -> Boolean)?) {
+        if (listener == null) mp.setOnErrorListener(null)
+        else mp.setOnErrorListener { _, what, extra -> listener(this, what, extra) }
+    }
+    override fun prepareAsync() = mp.prepareAsync()
+    override fun start() = mp.start()
+    override fun pause() = mp.pause()
+    override fun stop() = mp.stop()
+    override fun reset() = mp.reset()
+    override fun release() = mp.release()
+    override fun seekTo(msec: Int) = mp.seekTo(msec)
+    override fun setPlaybackSpeed(speed: Float) {
+        mp.playbackParams = PlaybackParams().setSpeed(speed)
+    }
+}
+
+/**
+ * Pure-Kotlin playback controller owned by [BriefingPlaybackService] (and testable directly on JVM)
+ * enforcing epoch-fenced completion callbacks (P2-4 + E), synchronous UI chapter detach (E),
+ * final-chapter replay (F), explicit-Play autoPlayRequest generation fencing (G), fail-closed
+ * audio focus (D5), and safe `setPlaybackParams` gating (P1-4).
+ */
+internal class BriefingPlaybackEngine(
+    private val playerFactory: () -> BriefingMediaPlayerHandle = { AndroidBriefingMediaPlayerHandle() },
+    private val audioAttributesProvider: () -> AudioAttributes? = { null },
+    private val requestAudioFocus: (onBecomingNoisy: () -> Unit) -> Boolean,
+    private val abandonAudioFocus: () -> Unit,
+    private val publishNotification: () -> Boolean,
+    private val stopService: (startId: Int?, notifyController: Boolean) -> Unit,
+    private val errorFallbackMessage: () -> String = { "Audio unavailable" },
+    private val onStartPositionPolling: () -> Unit = {},
+    private val onStopPositionPolling: () -> Unit = {},
+) {
+    internal var mediaPlayer: BriefingMediaPlayerHandle? = null
+        private set
+    internal var prepared: Boolean = false
+        private set
+    internal var hasAudioFocus: Boolean = false
+        private set
+    internal var currentAudioPath: String? = null
+        private set
+    internal var currentSnapshot: BriefingPlaybackSnapshot = BriefingPlaybackSnapshot()
+        private set
+    internal var playbackEpoch: Long = 0L
+        private set
+
+    fun handleStartOrUpdate(
+        audioPath: String,
+        briefingId: String,
+        briefingTitle: String,
+        chapterTitle: String,
+        chapterIndex: Int,
+        totalChapters: Int,
+        playbackRate: Float,
+        autoPlay: Boolean,
+        restartIfSame: Boolean,
+        epoch: Long,
+        token: String,
+        startId: Int? = null,
+    ) {
+        if (audioPath.isEmpty() || briefingId.isEmpty() || epoch <= 0L || token.isBlank()) {
+            stopService(startId, true)
+            return
+        }
+
+        val sameSource = currentAudioPath == audioPath && mediaPlayer != null
+        currentSnapshot = BriefingPlaybackSnapshot(
+            phase = if (autoPlay) BriefingPlaybackPhase.LOADING else BriefingPlaybackPhase.PAUSED,
+            briefingId = briefingId,
+            briefingTitle = briefingTitle,
+            chapterTitle = chapterTitle,
+            chapterIndex = chapterIndex,
+            totalChapters = totalChapters,
+            playbackRate = playbackRate,
+            sessionEpoch = epoch,
+            sessionToken = token,
+        )
+
+        if (!publishNotification()) {
+            stopService(startId, true)
+            return
+        }
+
+        if (sameSource && prepared) {
+            val mp = mediaPlayer
+            if (mp != null) {
+                if (restartIfSame) {
+                    runCatching {
+                        mp.seekTo(0)
+                        BriefingPlaybackBridge.updateRuntime { it.copy(positionMs = 0) }
+                    }
+                }
+                if (autoPlay) {
+                    startMediaPlayerWithFocus(mp)
+                } else {
+                    pauseMediaPlayer(abandonFocus = true)
+                }
+            }
+            return
+        }
+
+        prepareNewAudioSource(audioPath, autoPlay)
+    }
+
+    fun prepareNewAudioSource(path: String, autoPlay: Boolean) {
+        onStopPositionPolling()
+        releaseMediaPlayer()
+        hasAudioFocus = false
+        currentAudioPath = path
+        prepared = false
+        BriefingPlaybackBridge.updateRuntime {
+            it.copy(
+                snapshot = currentSnapshot,
+                audioPath = path,
+                prepared = false,
+                positionMs = 0,
+                durationMs = 0,
+                errorMessage = null,
+            )
+        }
+
+        val capturedPlayGen = BriefingPlaybackBridge.currentCallbacks()?.currentBriefingPlayRequestGen() ?: 0L
+        val mp = playerFactory()
+        mediaPlayer = mp
+        val sourceEpoch = ++playbackEpoch
+        val attrs = audioAttributesProvider()
+        val initResult = runCatching {
+            if (attrs != null) {
+                mp.setAudioAttributes(attrs)
+            }
+            mp.setDataSource(path)
+            mp.setOnPreparedListener { ready ->
+                if (mediaPlayer !== ready || sourceEpoch != playbackEpoch) return@setOnPreparedListener
+                prepared = true
+                val dur = runCatching { ready.duration.coerceAtLeast(0) }.getOrDefault(0)
+                // P1-4: NEVER invoke ready.setPlaybackSpeed before verifying shouldPlay && audio focus!
+                BriefingPlaybackBridge.updateRuntime {
+                    it.copy(
+                        prepared = true,
+                        positionMs = 0,
+                        durationMs = dur,
+                        errorMessage = null,
+                    )
+                }
+                val cb = BriefingPlaybackBridge.currentCallbacks()
+                val latestPlayGen = cb?.currentBriefingPlayRequestGen() ?: capturedPlayGen
+                val stillAutoPlay = BriefingPlaybackPolicy.shouldAutoStartOnPrepared(
+                    requestedAutoPlay = autoPlay,
+                    currentPhase = currentSnapshot.phase,
+                    controllerAutoPlayRequested = cb?.isBriefingAutoPlayRequested() ?: true,
+                    capturedPlayRequestGen = capturedPlayGen,
+                    currentPlayRequestGen = latestPlayGen,
+                )
+                if (stillAutoPlay) {
+                    startMediaPlayerWithFocus(ready)
+                } else {
+                    runCatching { if (ready.isPlaying) ready.pause() }
+                    hasAudioFocus = false
+                    currentSnapshot = currentSnapshot.copy(phase = BriefingPlaybackPhase.PAUSED)
+                    BriefingPlaybackBridge.updateRuntime { it.copy(snapshot = currentSnapshot) }
+                    if (!publishNotification()) {
+                        stopService(null, true)
+                    }
+                }
+            }
+            mp.setOnCompletionListener { ready ->
+                if (mediaPlayer !== ready ||
+                    !BriefingPlaybackPolicy.shouldHandlePlaybackCompletion(
+                        callbackEpoch = sourceEpoch,
+                        activeEpoch = playbackEpoch,
+                        currentPhase = currentSnapshot.phase,
+                    )
+                ) {
+                    return@setOnCompletionListener
+                }
+                val dur = runCatching { ready.duration.coerceAtLeast(0) }.getOrDefault(0)
+                val completedPath = currentAudioPath
+                // P2-4: Detach outgoing player and bump playbackEpoch BEFORE advancing chapter.
+                detachOutgoingPlayerForChapterSwitch()
+                val cb = BriefingPlaybackBridge.currentCallbacks()
+                val advanced = cb?.onBriefingNextChapterFromService() ?: false
+                if (!advanced) {
+                    // F: Preserve replayable final-chapter path while publishing prepared=false
+                    // so BOTH Notification Play and Screen Play cleanly re-prepare & replay!
+                    currentAudioPath = completedPath
+                    abandonAudioFocus()
+                    hasAudioFocus = false
+                    currentSnapshot = currentSnapshot.copy(phase = BriefingPlaybackPhase.PAUSED)
+                    BriefingPlaybackBridge.updateRuntime {
+                        it.copy(
+                            snapshot = currentSnapshot,
+                            audioPath = completedPath,
+                            prepared = false,
+                            positionMs = dur,
+                        )
+                    }
+                    BriefingPlaybackBridge.dispatchOnMain { it.onBriefingPlayingChangedFromService(false) }
+                    if (!publishNotification()) {
+                        stopService(null, true)
+                    }
+                } else if (mediaPlayer == null && currentAudioPath == null) {
+                    val nextIdx = (currentSnapshot.chapterIndex + 1).coerceAtMost(
+                        (currentSnapshot.totalChapters - 1).coerceAtLeast(0),
+                    )
+                    currentSnapshot = currentSnapshot.copy(
+                        chapterIndex = nextIdx,
+                        phase = BriefingPlaybackPhase.LOADING,
+                    )
+                    BriefingPlaybackBridge.updateRuntime {
+                        it.copy(
+                            snapshot = currentSnapshot,
+                            audioPath = null,
+                            prepared = false,
+                            positionMs = 0,
+                            durationMs = 0,
+                        )
+                    }
+                    if (!publishNotification()) {
+                        stopService(null, true)
+                    }
+                }
+            }
+            mp.setOnErrorListener { ready, _, _ ->
+                if (mediaPlayer !== ready || sourceEpoch != playbackEpoch) return@setOnErrorListener true
+                prepared = false
+                hasAudioFocus = false
+                onStopPositionPolling()
+                abandonAudioFocus()
+                currentSnapshot = currentSnapshot.copy(phase = BriefingPlaybackPhase.PAUSED)
+                val errText = errorFallbackMessage()
+                BriefingPlaybackBridge.updateRuntime {
+                    it.copy(
+                        snapshot = currentSnapshot,
+                        prepared = false,
+                        errorMessage = errText,
+                    )
+                }
+                BriefingPlaybackBridge.dispatchOnMain { it.onBriefingPlayingChangedFromService(false) }
+                if (!publishNotification()) {
+                    stopService(null, true)
+                }
+                true
+            }
+            mp.prepareAsync()
+        }
+        if (initResult.isFailure) {
+            val errMsg = initResult.exceptionOrNull()?.localizedMessage ?: errorFallbackMessage()
+            releaseMediaPlayer()
+            abandonAudioFocus()
+            hasAudioFocus = false
+            currentSnapshot = currentSnapshot.copy(phase = BriefingPlaybackPhase.PAUSED)
+            BriefingPlaybackBridge.updateRuntime {
+                it.copy(snapshot = currentSnapshot, prepared = false, errorMessage = errMsg)
+            }
+            BriefingPlaybackBridge.dispatchOnMain { it.onBriefingPlayingChangedFromService(false) }
+            if (!publishNotification()) {
+                stopService(null, true)
+            }
+        }
+    }
+
+    fun startMediaPlayerWithFocus(mp: BriefingMediaPlayerHandle) {
+        val granted = runCatching {
+            requestAudioFocus {
+                applyCommand(BriefingPlaybackCommand.AUDIO_BECOMING_NOISY)
+            }
+        }.getOrDefault(false)
+        if (!granted) {
+            hasAudioFocus = false
+            runCatching { if (mp.isPlaying) mp.pause() }
+            currentSnapshot = currentSnapshot.copy(phase = BriefingPlaybackPhase.PAUSED)
+            BriefingPlaybackBridge.updateRuntime { it.copy(snapshot = currentSnapshot) }
+            BriefingPlaybackBridge.dispatchOnMain { it.onBriefingPlayingChangedFromService(false) }
+            if (!publishNotification()) {
+                stopService(null, true)
+            }
+            return
+        }
+        hasAudioFocus = true
+        val started = runCatching {
+            mp.start()
+            if (BriefingPlaybackPolicy.shouldApplyActivePlaybackParams(
+                    phase = BriefingPlaybackPhase.PLAYING,
+                    focusGranted = hasAudioFocus,
+                    requestedRate = currentSnapshot.playbackRate,
+                )
+            ) {
+                mp.setPlaybackSpeed(currentSnapshot.playbackRate)
+            }
+            true
+        }.getOrDefault(false)
+        if (started) {
+            currentSnapshot = currentSnapshot.copy(phase = BriefingPlaybackPhase.PLAYING)
+            BriefingPlaybackBridge.updateRuntime { it.copy(snapshot = currentSnapshot, errorMessage = null) }
+            BriefingPlaybackBridge.dispatchOnMain { it.onBriefingPlayingChangedFromService(true) }
+            onStartPositionPolling()
+            if (!publishNotification()) {
+                stopService(null, true)
+            }
+        } else {
+            abandonAudioFocus()
+            hasAudioFocus = false
+            runCatching { if (mp.isPlaying) mp.pause() }
+            currentSnapshot = currentSnapshot.copy(phase = BriefingPlaybackPhase.PAUSED)
+            BriefingPlaybackBridge.updateRuntime {
+                it.copy(
+                    snapshot = currentSnapshot,
+                    errorMessage = errorFallbackMessage(),
+                )
+            }
+            BriefingPlaybackBridge.dispatchOnMain { it.onBriefingPlayingChangedFromService(false) }
+            if (!publishNotification()) {
+                stopService(null, true)
+            }
+        }
+    }
+
+    fun pauseMediaPlayer(abandonFocus: Boolean) {
+        onStopPositionPolling()
+        val mp = mediaPlayer
+        if (mp != null && prepared) {
+            runCatching { if (mp.isPlaying) mp.pause() }
+        }
+        if (abandonFocus) {
+            abandonAudioFocus()
+            hasAudioFocus = false
+        }
+        // D3 + G: Clear controller autoPlayRequested & bump playRequestGen synchronously BEFORE
+        // updating runtime to PAUSED so pausing during uncached load or prepare immediately takes effect.
+        BriefingPlaybackBridge.currentCallbacks()?.let { cb ->
+            runCatching { cb.onBriefingPlayingChangedFromService(false) }
+        }
+        currentSnapshot = currentSnapshot.copy(phase = BriefingPlaybackPhase.PAUSED)
+        BriefingPlaybackBridge.updateRuntime { it.copy(snapshot = currentSnapshot) }
+        if (!publishNotification()) {
+            stopService(null, true)
+        }
+    }
+
+    fun applyCommand(command: BriefingPlaybackCommand, startId: Int? = null) {
+        val transition = BriefingPlaybackPolicy.reduce(currentSnapshot, command)
+        when (transition.effect) {
+            BriefingTransitionEffect.NONE -> {
+                if (command == BriefingPlaybackCommand.PAUSE ||
+                    command == BriefingPlaybackCommand.AUDIO_BECOMING_NOISY ||
+                    command == BriefingPlaybackCommand.AUDIO_FOCUS_LOST
+                ) {
+                    BriefingPlaybackBridge.currentCallbacks()?.let { cb ->
+                        runCatching { cb.onBriefingPlayingChangedFromService(false) }
+                    }
+                }
+            }
+
+            BriefingTransitionEffect.START_OR_RESUME_AUDIO -> {
+                // G: Arm autoPlayRequested=true & bump playRequestGen synchronously BEFORE starting/re-preparing.
+                BriefingPlaybackBridge.currentCallbacks()?.let { cb ->
+                    runCatching { cb.onBriefingExplicitPlayRequestedFromService() }
+                }
+                val mp = mediaPlayer
+                if (mp != null && prepared) {
+                    startMediaPlayerWithFocus(mp)
+                } else {
+                    // F: Re-prepare & auto-play from currentAudioPath after final chapter completion or detach.
+                    val replayPath = currentAudioPath?.takeIf { it.isNotBlank() }
+                        ?: BriefingPlaybackBridge.runtime.value.audioPath?.takeIf { it.isNotBlank() }
+                    if (replayPath != null) {
+                        currentSnapshot = currentSnapshot.copy(phase = BriefingPlaybackPhase.LOADING)
+                        if (!publishNotification()) {
+                            stopService(startId, true)
+                            return
+                        }
+                        prepareNewAudioSource(replayPath, autoPlay = true)
+                    } else {
+                        BriefingPlaybackBridge.currentCallbacks()?.let { cb ->
+                            runCatching { cb.onBriefingReloadCurrentChapterForPlayFromService() }
+                        }
+                    }
+                }
+            }
+
+            BriefingTransitionEffect.PAUSE_AUDIO -> {
+                pauseMediaPlayer(abandonFocus = true)
+            }
+
+            BriefingTransitionEffect.ADVANCE_NEXT_CHAPTER -> {
+                // P2-4 + D3: Immediately stop & detach outgoing player and bump playbackEpoch
+                // BEFORE invoking controller chapter advance (while runtime phase is still PLAYING).
+                detachOutgoingPlayerForChapterSwitch()
+                val advanced = BriefingPlaybackBridge.currentCallbacks()?.onBriefingNextChapterFromService() ?: false
+                if (!advanced) {
+                    pauseMediaPlayer(abandonFocus = true)
+                } else if (mediaPlayer == null && currentAudioPath == null) {
+                    currentSnapshot = transition.next
+                    BriefingPlaybackBridge.updateRuntime {
+                        it.copy(snapshot = currentSnapshot, audioPath = null, prepared = false, positionMs = 0, durationMs = 0)
+                    }
+                    if (!publishNotification()) {
+                        stopService(startId, true)
+                    }
+                }
+            }
+
+            BriefingTransitionEffect.REWIND_OR_PREVIOUS_CHAPTER -> {
+                val posMs = runCatching { mediaPlayer?.currentPosition?.toLong() ?: 0L }.getOrDefault(0L)
+                val switchingChapter = posMs <= 3_000L && currentSnapshot.chapterIndex > 0
+                if (switchingChapter) {
+                    detachOutgoingPlayerForChapterSwitch()
+                }
+                BriefingPlaybackBridge.currentCallbacks()?.let { cb ->
+                    runCatching { cb.onBriefingPreviousChapterFromService(posMs) }
+                }
+                if (switchingChapter && mediaPlayer == null && currentAudioPath == null) {
+                    val nextPhase = if (currentSnapshot.phase == BriefingPlaybackPhase.PAUSED) {
+                        BriefingPlaybackPhase.PAUSED
+                    } else {
+                        BriefingPlaybackPhase.LOADING
+                    }
+                    currentSnapshot = transition.next.copy(phase = nextPhase)
+                    BriefingPlaybackBridge.updateRuntime {
+                        it.copy(snapshot = currentSnapshot, audioPath = null, prepared = false, positionMs = 0, durationMs = 0)
+                    }
+                    if (!publishNotification()) {
+                        stopService(startId, true)
+                    }
+                }
+            }
+
+            BriefingTransitionEffect.STOP_AND_RELEASE -> {
+                stopService(startId, true)
+            }
+        }
+    }
+
+    /**
+     * Synchronously detaches the outgoing chapter player and bumps [playbackEpoch] when the user
+     * switches chapters from [BriefingScreen] UI buttons (E) so late `OnCompletion` callbacks from
+     * the outgoing player can NEVER advance past the target chapter!
+     */
+    fun detachForChapterChangeFromUi(
+        targetChapterIndex: Int? = null,
+        autoPlay: Boolean = false,
+    ) {
+        detachOutgoingPlayerForChapterSwitch()
+        if (currentSnapshot.isActive) {
+            val maxIdx = (currentSnapshot.totalChapters - 1).coerceAtLeast(0)
+            val nextIdx = targetChapterIndex?.coerceIn(0, maxIdx) ?: currentSnapshot.chapterIndex
+            val nextPhase = if (autoPlay) BriefingPlaybackPhase.LOADING else BriefingPlaybackPhase.PAUSED
+            currentSnapshot = currentSnapshot.copy(
+                chapterIndex = nextIdx,
+                phase = nextPhase,
+            )
+            BriefingPlaybackBridge.updateRuntime {
+                it.copy(
+                    snapshot = currentSnapshot,
+                    audioPath = null,
+                    prepared = false,
+                    positionMs = 0,
+                    durationMs = 0,
+                )
+            }
+            if (!publishNotification()) {
+                stopService(null, true)
+            }
+        }
+    }
+
+    fun seekTo(targetMs: Long) {
+        val mp = mediaPlayer ?: return
+        if (!prepared) return
+        val maxDur = runCatching { mp.duration.coerceAtLeast(0) }.getOrDefault(0).toLong()
+        val clamped = if (maxDur > 0L) targetMs.coerceIn(0L, maxDur) else targetMs.coerceAtLeast(0L)
+        runCatching {
+            mp.seekTo(clamped.toInt())
+            BriefingPlaybackBridge.updateRuntime { it.copy(positionMs = clamped.toInt()) }
+        }
+    }
+
+    fun setPlaybackRate(rate: Float) {
+        val clamped = BriefingPlaybackHelpers.clampPlaybackRate(rate)
+        currentSnapshot = currentSnapshot.copy(playbackRate = clamped)
+        val mp = mediaPlayer
+        // P1-4: NEVER call setPlaybackSpeed while paused or without audio focus!
+        if (mp != null && prepared && mp.isPlaying &&
+            BriefingPlaybackPolicy.shouldApplyActivePlaybackParams(
+                phase = currentSnapshot.phase,
+                focusGranted = hasAudioFocus,
+                requestedRate = clamped,
+            )
+        ) {
+            runCatching { mp.setPlaybackSpeed(clamped) }
+        }
+        BriefingPlaybackBridge.updateRuntime { it.copy(snapshot = currentSnapshot) }
+    }
+
+    fun detachOutgoingPlayerForChapterSwitch() {
+        onStopPositionPolling()
+        currentAudioPath = null
+        releaseMediaPlayer()
+    }
+
+    fun releaseMediaPlayer() {
+        playbackEpoch += 1L
+        val mp = mediaPlayer ?: return
+        mediaPlayer = null
+        prepared = false
+        runCatching { mp.setOnCompletionListener(null) }
+        runCatching { mp.setOnPreparedListener(null) }
+        runCatching { mp.setOnErrorListener(null) }
+        runCatching { if (mp.isPlaying) mp.pause() }
+        runCatching { mp.stop() }
+        runCatching { mp.reset() }
+        runCatching { mp.release() }
+    }
+
+    fun resetOnStop() {
+        onStopPositionPolling()
+        releaseMediaPlayer()
+        abandonAudioFocus()
+        hasAudioFocus = false
+        currentAudioPath = null
+        prepared = false
+        BriefingPlaybackBridge.invalidateSession()
+        currentSnapshot = BriefingPlaybackBridge.runtime.value.snapshot
+    }
 }
 
 /**
@@ -61,6 +631,7 @@ object BriefingPlaybackBridge {
     private val callbacksRef = AtomicReference<WeakReference<BriefingPlaybackBridgeCallbacks>?>(null)
     private val epochCounter = AtomicLong(0L)
     private val activeServiceRef = AtomicReference<WeakReference<BriefingPlaybackService>?>(null)
+    private val activeEngineRef = AtomicReference<WeakReference<BriefingPlaybackEngine>?>(null)
 
     private val _runtime = MutableStateFlow(BriefingPlaybackRuntimeState())
     val runtime: StateFlow<BriefingPlaybackRuntimeState> = _runtime.asStateFlow()
@@ -83,6 +654,7 @@ object BriefingPlaybackBridge {
 
     internal fun attachService(service: BriefingPlaybackService) {
         activeServiceRef.set(WeakReference(service))
+        activeEngineRef.set(WeakReference(service.engine))
     }
 
     internal fun detachService(service: BriefingPlaybackService) {
@@ -90,6 +662,14 @@ object BriefingPlaybackBridge {
         if (current?.get() === service) {
             activeServiceRef.compareAndSet(current, null)
         }
+        val curEngine = activeEngineRef.get()
+        if (curEngine?.get() === service.engine) {
+            activeEngineRef.compareAndSet(curEngine, null)
+        }
+    }
+
+    internal fun attachEngineForTests(engine: BriefingPlaybackEngine?) {
+        activeEngineRef.set(engine?.let(::WeakReference))
     }
 
     fun syncAuthGeneration(authGeneration: String?) {
@@ -121,11 +701,36 @@ object BriefingPlaybackBridge {
     }
 
     fun seekTo(targetMs: Long) {
-        activeServiceRef.get()?.get()?.seekToFromUi(targetMs)
+        val svc = activeServiceRef.get()?.get()
+        if (svc != null) {
+            svc.seekToFromUi(targetMs)
+        } else {
+            activeEngineRef.get()?.get()?.seekTo(targetMs)
+        }
     }
 
     fun setPlaybackRate(rate: Float) {
-        activeServiceRef.get()?.get()?.setPlaybackRateFromUi(rate)
+        val svc = activeServiceRef.get()?.get()
+        if (svc != null) {
+            svc.setPlaybackRateFromUi(rate)
+        } else {
+            activeEngineRef.get()?.get()?.setPlaybackRate(rate)
+        }
+    }
+
+    /**
+     * Synchronously detaches the outgoing chapter's [MediaPlayer] and bumps `playbackEpoch`
+     * BEFORE [CompanionSurfacesController] changes chapters from [BriefingScreen] UI controls (E).
+     */
+    fun detachForChapterChangeFromUi(
+        targetChapterIndex: Int? = null,
+        autoPlay: Boolean = false,
+    ) {
+        val engine = activeServiceRef.get()?.get()?.engine ?: activeEngineRef.get()?.get()
+        engine?.detachForChapterChangeFromUi(
+            targetChapterIndex = targetChapterIndex,
+            autoPlay = autoPlay,
+        )
     }
 
     fun refreshPrivacyNotification() {
@@ -156,6 +761,7 @@ object BriefingPlaybackBridge {
     internal fun resetForTests() {
         callbacksRef.set(null)
         activeServiceRef.set(null)
+        activeEngineRef.set(null)
         activeAuthGeneration = null
         _runtime.value = BriefingPlaybackRuntimeState()
     }
@@ -177,19 +783,34 @@ class BriefingPlaybackService : Service() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var focusGuard: SpeechAudioFocusGuard? = null
-    private var mediaPlayer: MediaPlayer? = null
-    private var prepared: Boolean = false
-    private var hasAudioFocus: Boolean = false
-    private var currentAudioPath: String? = null
-    private var currentSnapshot: BriefingPlaybackSnapshot = BriefingPlaybackSnapshot()
     private var inForeground: Boolean = false
     private var lastPositionPollScheduled: Boolean = false
-    private var playbackEpoch: Long = 0L
+
+    internal val engine: BriefingPlaybackEngine = BriefingPlaybackEngine(
+        playerFactory = { AndroidBriefingMediaPlayerHandle() },
+        audioAttributesProvider = { focusGuard?.audioAttributes },
+        requestAudioFocus = { onBecomingNoisy ->
+            val fg = focusGuard
+            BriefingPlaybackPolicy.resolveAudioFocusGrant(
+                hasGuard = fg != null,
+                requestResult = runCatching { fg?.request(onBecomingNoisy) ?: false },
+            )
+        },
+        abandonAudioFocus = { focusGuard?.abandon() },
+        publishNotification = { publishOrUpdateForegroundNotification() },
+        stopService = { startId, notifyController -> stopPlaybackService(startId, notifyController) },
+        errorFallbackMessage = { getString(R.string.companion_briefing_err_audio) },
+        onStartPositionPolling = { schedulePositionPolling() },
+        onStopPositionPolling = { stopPositionPolling() },
+    )
+
+    private val currentSnapshot: BriefingPlaybackSnapshot
+        get() = engine.currentSnapshot
 
     private val positionPollRunnable = object : Runnable {
         override fun run() {
-            val mp = mediaPlayer
-            if (mp != null && prepared && currentSnapshot.phase == BriefingPlaybackPhase.PLAYING) {
+            val mp = engine.mediaPlayer
+            if (mp != null && engine.prepared && engine.currentSnapshot.phase == BriefingPlaybackPhase.PLAYING) {
                 val pos = runCatching { mp.currentPosition.coerceAtLeast(0) }.getOrNull()
                 if (pos != null) {
                     BriefingPlaybackBridge.updateRuntime { it.copy(positionMs = pos) }
@@ -264,13 +885,13 @@ class BriefingPlaybackService : Service() {
             BriefingPlaybackPolicy.ACTION_STOP -> BriefingPlaybackCommand.STOP
             else -> return START_NOT_STICKY
         }
-        applyCommand(command, startId)
+        engine.applyCommand(command, startId)
         return START_NOT_STICKY
     }
 
     override fun onDestroy() {
         stopPositionPolling()
-        releaseMediaPlayer()
+        engine.releaseMediaPlayer()
         focusGuard?.abandon()
         BriefingPlaybackBridge.detachService(this)
         inForeground = false
@@ -278,38 +899,11 @@ class BriefingPlaybackService : Service() {
     }
 
     internal fun seekToFromUi(targetMs: Long) {
-        mainHandler.post {
-            val mp = mediaPlayer ?: return@post
-            if (!prepared) return@post
-            val maxDur = runCatching { mp.duration.coerceAtLeast(0) }.getOrDefault(0).toLong()
-            val clamped = if (maxDur > 0L) targetMs.coerceIn(0L, maxDur) else targetMs.coerceAtLeast(0L)
-            runCatching {
-                mp.seekTo(clamped.toInt())
-                BriefingPlaybackBridge.updateRuntime { it.copy(positionMs = clamped.toInt()) }
-            }
-        }
+        mainHandler.post { engine.seekTo(targetMs) }
     }
 
     internal fun setPlaybackRateFromUi(rate: Float) {
-        val clamped = BriefingPlaybackHelpers.clampPlaybackRate(rate)
-        mainHandler.post {
-            currentSnapshot = currentSnapshot.copy(playbackRate = clamped)
-            val mp = mediaPlayer
-            // P1-4: NEVER call MediaPlayer.setPlaybackParams(nonZeroSpeed) while paused or without
-            // audio focus — Android's setPlaybackParams implicitly calls start() on a prepared player!
-            if (mp != null && prepared && mp.isPlaying &&
-                BriefingPlaybackPolicy.shouldApplyActivePlaybackParams(
-                    phase = currentSnapshot.phase,
-                    focusGranted = hasAudioFocus,
-                    requestedRate = clamped,
-                )
-            ) {
-                runCatching {
-                    mp.playbackParams = PlaybackParams().setSpeed(clamped)
-                }
-            }
-            BriefingPlaybackBridge.updateRuntime { it.copy(snapshot = currentSnapshot) }
-        }
+        mainHandler.post { engine.setPlaybackRate(rate) }
     }
 
     internal fun refreshNotificationPrivacy() {
@@ -342,329 +936,20 @@ class BriefingPlaybackService : Service() {
         val epoch = intent.getLongExtra(BriefingPlaybackPolicy.EXTRA_SESSION_EPOCH, 0L)
         val token = intent.getStringExtra(BriefingPlaybackPolicy.EXTRA_SESSION_TOKEN).orEmpty()
 
-        if (audioPath.isEmpty() || briefingId.isEmpty() || epoch <= 0L || token.isBlank()) {
-            stopPlaybackService(startId, notifyController = true)
-            return
-        }
-
-        val sameSource = currentAudioPath == audioPath && mediaPlayer != null
-        currentSnapshot = BriefingPlaybackSnapshot(
-            phase = if (autoPlay) BriefingPlaybackPhase.LOADING else BriefingPlaybackPhase.PAUSED,
+        engine.handleStartOrUpdate(
+            audioPath = audioPath,
             briefingId = briefingId,
             briefingTitle = briefingTitle,
             chapterTitle = chapterTitle,
             chapterIndex = chapterIndex,
             totalChapters = totalChapters,
             playbackRate = playbackRate,
-            sessionEpoch = epoch,
-            sessionToken = token,
+            autoPlay = autoPlay,
+            restartIfSame = restartIfSame,
+            epoch = epoch,
+            token = token,
+            startId = startId,
         )
-
-        if (!publishOrUpdateForegroundNotification()) {
-            stopPlaybackService(startId, notifyController = true)
-            return
-        }
-
-        if (sameSource && prepared) {
-            val mp = mediaPlayer
-            if (mp != null) {
-                if (restartIfSame) {
-                    runCatching {
-                        mp.seekTo(0)
-                        BriefingPlaybackBridge.updateRuntime { it.copy(positionMs = 0) }
-                    }
-                }
-                if (autoPlay) {
-                    startMediaPlayerWithFocus(mp)
-                } else {
-                    pauseMediaPlayer(abandonFocus = true)
-                }
-            }
-            return
-        }
-
-        prepareNewAudioSource(audioPath, autoPlay)
-    }
-
-    private fun prepareNewAudioSource(path: String, autoPlay: Boolean) {
-        stopPositionPolling()
-        releaseMediaPlayer()
-        hasAudioFocus = false
-        currentAudioPath = path
-        prepared = false
-        BriefingPlaybackBridge.updateRuntime {
-            it.copy(
-                snapshot = currentSnapshot,
-                audioPath = path,
-                prepared = false,
-                positionMs = 0,
-                durationMs = 0,
-                errorMessage = null,
-            )
-        }
-
-        val mp = MediaPlayer()
-        mediaPlayer = mp
-        val sourceEpoch = ++playbackEpoch
-        val fg = focusGuard
-        val initResult = runCatching {
-            if (fg != null) {
-                mp.setAudioAttributes(fg.audioAttributes)
-            }
-            mp.setDataSource(path)
-            mp.setOnPreparedListener { ready ->
-                if (mediaPlayer !== ready || sourceEpoch != playbackEpoch) return@setOnPreparedListener
-                prepared = true
-                val dur = ready.duration.coerceAtLeast(0)
-                // P1-4: NEVER invoke ready.playbackParams before verifying shouldPlay && audio focus!
-                BriefingPlaybackBridge.updateRuntime {
-                    it.copy(
-                        prepared = true,
-                        positionMs = 0,
-                        durationMs = dur,
-                        errorMessage = null,
-                    )
-                }
-                val stillAutoPlay = autoPlay &&
-                    currentSnapshot.phase != BriefingPlaybackPhase.PAUSED &&
-                    currentSnapshot.phase != BriefingPlaybackPhase.STOPPED &&
-                    (BriefingPlaybackBridge.currentCallbacks()?.isBriefingAutoPlayRequested() != false)
-                if (stillAutoPlay) {
-                    startMediaPlayerWithFocus(ready)
-                } else {
-                    runCatching { if (ready.isPlaying) ready.pause() }
-                    hasAudioFocus = false
-                    currentSnapshot = currentSnapshot.copy(phase = BriefingPlaybackPhase.PAUSED)
-                    BriefingPlaybackBridge.updateRuntime { it.copy(snapshot = currentSnapshot) }
-                    if (!publishOrUpdateForegroundNotification()) {
-                        stopPlaybackService(notifyController = true)
-                    }
-                }
-            }
-            mp.setOnCompletionListener { ready ->
-                if (mediaPlayer !== ready ||
-                    !BriefingPlaybackPolicy.shouldHandlePlaybackCompletion(
-                        callbackEpoch = sourceEpoch,
-                        activeEpoch = playbackEpoch,
-                        currentPhase = currentSnapshot.phase,
-                    )
-                ) {
-                    return@setOnCompletionListener
-                }
-                val dur = runCatching { ready.duration.coerceAtLeast(0) }.getOrDefault(0)
-                BriefingPlaybackBridge.updateRuntime { it.copy(positionMs = dur) }
-                // P2-4: Detach outgoing player and bump playbackEpoch BEFORE advancing chapter.
-                detachOutgoingPlayerForChapterSwitch()
-                val cb = BriefingPlaybackBridge.currentCallbacks()
-                val advanced = cb?.onBriefingNextChapterFromService() ?: false
-                if (!advanced) {
-                    focusGuard?.abandon()
-                    hasAudioFocus = false
-                    currentSnapshot = currentSnapshot.copy(phase = BriefingPlaybackPhase.PAUSED)
-                    BriefingPlaybackBridge.updateRuntime { it.copy(snapshot = currentSnapshot) }
-                    BriefingPlaybackBridge.dispatchOnMain { it.onBriefingPlayingChangedFromService(false) }
-                    if (!publishOrUpdateForegroundNotification()) {
-                        stopPlaybackService(notifyController = true)
-                    }
-                }
-            }
-            mp.setOnErrorListener { ready, _, _ ->
-                if (mediaPlayer !== ready || sourceEpoch != playbackEpoch) return@setOnErrorListener true
-                prepared = false
-                hasAudioFocus = false
-                stopPositionPolling()
-                focusGuard?.abandon()
-                currentSnapshot = currentSnapshot.copy(phase = BriefingPlaybackPhase.PAUSED)
-                val errText = getString(R.string.companion_briefing_err_audio)
-                BriefingPlaybackBridge.updateRuntime {
-                    it.copy(
-                        snapshot = currentSnapshot,
-                        prepared = false,
-                        errorMessage = errText,
-                    )
-                }
-                BriefingPlaybackBridge.dispatchOnMain { it.onBriefingPlayingChangedFromService(false) }
-                if (!publishOrUpdateForegroundNotification()) {
-                    stopPlaybackService(notifyController = true)
-                }
-                true
-            }
-            mp.prepareAsync()
-        }
-        if (initResult.isFailure) {
-            val errMsg = initResult.exceptionOrNull()?.localizedMessage
-                ?: getString(R.string.companion_briefing_err_audio)
-            releaseMediaPlayer()
-            focusGuard?.abandon()
-            hasAudioFocus = false
-            currentSnapshot = currentSnapshot.copy(phase = BriefingPlaybackPhase.PAUSED)
-            BriefingPlaybackBridge.updateRuntime {
-                it.copy(snapshot = currentSnapshot, prepared = false, errorMessage = errMsg)
-            }
-            BriefingPlaybackBridge.dispatchOnMain { it.onBriefingPlayingChangedFromService(false) }
-            if (!publishOrUpdateForegroundNotification()) {
-                stopPlaybackService(notifyController = true)
-            }
-        }
-    }
-
-    private fun startMediaPlayerWithFocus(mp: MediaPlayer) {
-        val fg = focusGuard
-        // D5: Fail-closed when focusGuard is absent or focus request throws/denies.
-        val granted = BriefingPlaybackPolicy.resolveAudioFocusGrant(
-            hasGuard = fg != null,
-            requestResult = runCatching {
-                fg?.request {
-                    applyCommand(BriefingPlaybackCommand.AUDIO_BECOMING_NOISY)
-                } ?: false
-            },
-        )
-        if (!granted) {
-            hasAudioFocus = false
-            runCatching { if (mp.isPlaying) mp.pause() }
-            currentSnapshot = currentSnapshot.copy(phase = BriefingPlaybackPhase.PAUSED)
-            BriefingPlaybackBridge.updateRuntime { it.copy(snapshot = currentSnapshot) }
-            BriefingPlaybackBridge.dispatchOnMain { it.onBriefingPlayingChangedFromService(false) }
-            if (!publishOrUpdateForegroundNotification()) {
-                stopPlaybackService(notifyController = true)
-            }
-            return
-        }
-        hasAudioFocus = true
-        val started = runCatching {
-            mp.start()
-            if (BriefingPlaybackPolicy.shouldApplyActivePlaybackParams(
-                    phase = BriefingPlaybackPhase.PLAYING,
-                    focusGranted = hasAudioFocus,
-                    requestedRate = currentSnapshot.playbackRate,
-                )
-            ) {
-                mp.playbackParams = PlaybackParams().setSpeed(currentSnapshot.playbackRate)
-            }
-            true
-        }.getOrDefault(false)
-        if (started) {
-            currentSnapshot = currentSnapshot.copy(phase = BriefingPlaybackPhase.PLAYING)
-            BriefingPlaybackBridge.updateRuntime { it.copy(snapshot = currentSnapshot, errorMessage = null) }
-            BriefingPlaybackBridge.dispatchOnMain { it.onBriefingPlayingChangedFromService(true) }
-            schedulePositionPolling()
-            if (!publishOrUpdateForegroundNotification()) {
-                stopPlaybackService(notifyController = true)
-            }
-        } else {
-            fg?.abandon()
-            hasAudioFocus = false
-            runCatching { if (mp.isPlaying) mp.pause() }
-            currentSnapshot = currentSnapshot.copy(phase = BriefingPlaybackPhase.PAUSED)
-            BriefingPlaybackBridge.updateRuntime {
-                it.copy(
-                    snapshot = currentSnapshot,
-                    errorMessage = getString(R.string.companion_briefing_err_audio),
-                )
-            }
-            BriefingPlaybackBridge.dispatchOnMain { it.onBriefingPlayingChangedFromService(false) }
-            if (!publishOrUpdateForegroundNotification()) {
-                stopPlaybackService(notifyController = true)
-            }
-        }
-    }
-
-    private fun pauseMediaPlayer(abandonFocus: Boolean) {
-        stopPositionPolling()
-        val mp = mediaPlayer
-        if (mp != null && prepared) {
-            runCatching { if (mp.isPlaying) mp.pause() }
-        }
-        if (abandonFocus) {
-            focusGuard?.abandon()
-            hasAudioFocus = false
-        }
-        // D3: Clear controller autoPlayRequested & isPlaying synchronously on Main BEFORE updating
-        // runtime to PAUSED so pausing during an uncached load immediately allows core suspension.
-        BriefingPlaybackBridge.currentCallbacks()?.let { cb ->
-            runCatching { cb.onBriefingPlayingChangedFromService(false) }
-        }
-        currentSnapshot = currentSnapshot.copy(phase = BriefingPlaybackPhase.PAUSED)
-        BriefingPlaybackBridge.updateRuntime { it.copy(snapshot = currentSnapshot) }
-        if (!publishOrUpdateForegroundNotification()) {
-            stopPlaybackService(notifyController = true)
-        }
-    }
-
-    private fun applyCommand(command: BriefingPlaybackCommand, startId: Int? = null) {
-        val transition = BriefingPlaybackPolicy.reduce(currentSnapshot, command)
-        when (transition.effect) {
-            BriefingTransitionEffect.NONE -> {
-                if (command == BriefingPlaybackCommand.PAUSE ||
-                    command == BriefingPlaybackCommand.AUDIO_BECOMING_NOISY ||
-                    command == BriefingPlaybackCommand.AUDIO_FOCUS_LOST
-                ) {
-                    BriefingPlaybackBridge.currentCallbacks()?.let { cb ->
-                        runCatching { cb.onBriefingPlayingChangedFromService(false) }
-                    }
-                }
-            }
-
-            BriefingTransitionEffect.START_OR_RESUME_AUDIO -> {
-                val mp = mediaPlayer
-                if (mp != null && prepared) {
-                    startMediaPlayerWithFocus(mp)
-                }
-            }
-
-            BriefingTransitionEffect.PAUSE_AUDIO -> {
-                pauseMediaPlayer(abandonFocus = true)
-            }
-
-            BriefingTransitionEffect.ADVANCE_NEXT_CHAPTER -> {
-                // P2-4 + D3: Immediately stop & detach outgoing player and bump playbackEpoch
-                // BEFORE invoking controller chapter advance (while runtime phase is still PLAYING)
-                // so outgoing OnCompletion can NEVER double-advance chapters AND companion.briefing
-                // atomically publishes (audioLoading=true, autoPlayRequested=true) before LOADING!
-                detachOutgoingPlayerForChapterSwitch()
-                val advanced = BriefingPlaybackBridge.currentCallbacks()?.onBriefingNextChapterFromService() ?: false
-                if (!advanced) {
-                    pauseMediaPlayer(abandonFocus = true)
-                } else {
-                    currentSnapshot = transition.next
-                    BriefingPlaybackBridge.updateRuntime {
-                        it.copy(snapshot = currentSnapshot, audioPath = null, prepared = false, positionMs = 0, durationMs = 0)
-                    }
-                    if (!publishOrUpdateForegroundNotification()) {
-                        stopPlaybackService(startId, notifyController = true)
-                    }
-                }
-            }
-
-            BriefingTransitionEffect.REWIND_OR_PREVIOUS_CHAPTER -> {
-                val posMs = runCatching { mediaPlayer?.currentPosition?.toLong() ?: 0L }.getOrDefault(0L)
-                val switchingChapter = posMs <= 3_000L && currentSnapshot.chapterIndex > 0
-                if (switchingChapter) {
-                    detachOutgoingPlayerForChapterSwitch()
-                }
-                BriefingPlaybackBridge.currentCallbacks()?.let { cb ->
-                    runCatching { cb.onBriefingPreviousChapterFromService(posMs) }
-                }
-                if (switchingChapter) {
-                    val nextPhase = if (currentSnapshot.phase == BriefingPlaybackPhase.PAUSED) {
-                        BriefingPlaybackPhase.PAUSED
-                    } else {
-                        BriefingPlaybackPhase.LOADING
-                    }
-                    currentSnapshot = transition.next.copy(phase = nextPhase)
-                    BriefingPlaybackBridge.updateRuntime {
-                        it.copy(snapshot = currentSnapshot, audioPath = null, prepared = false, positionMs = 0, durationMs = 0)
-                    }
-                    if (!publishOrUpdateForegroundNotification()) {
-                        stopPlaybackService(startId, notifyController = true)
-                    }
-                }
-            }
-
-            BriefingTransitionEffect.STOP_AND_RELEASE -> {
-                stopPlaybackService(startId, notifyController = true)
-            }
-        }
     }
 
     private fun publishOrUpdateForegroundNotification(): Boolean {
@@ -830,14 +1115,7 @@ class BriefingPlaybackService : Service() {
      * the controller so UI state never desyncs from a stopped service.
      */
     private fun stopPlaybackService(startId: Int? = null, notifyController: Boolean = true) {
-        stopPositionPolling()
-        releaseMediaPlayer()
-        focusGuard?.abandon()
-        hasAudioFocus = false
-        currentAudioPath = null
-        prepared = false
-        BriefingPlaybackBridge.invalidateSession()
-        currentSnapshot = BriefingPlaybackBridge.runtime.value.snapshot
+        engine.resetOnStop()
         if (inForeground) {
             inForeground = false
             runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
@@ -854,30 +1132,6 @@ class BriefingPlaybackService : Service() {
         } else {
             stopSelf()
         }
-    }
-
-    /**
-     * Immediately detaches and releases the outgoing chapter's [MediaPlayer] and bumps
-     * [playbackEpoch] so no late `OnCompletion` callback can double-advance chapters (P2-4).
-     */
-    private fun detachOutgoingPlayerForChapterSwitch() {
-        stopPositionPolling()
-        currentAudioPath = null
-        releaseMediaPlayer()
-    }
-
-    private fun releaseMediaPlayer() {
-        playbackEpoch += 1L
-        val mp = mediaPlayer ?: return
-        mediaPlayer = null
-        prepared = false
-        runCatching { mp.setOnCompletionListener(null) }
-        runCatching { mp.setOnPreparedListener(null) }
-        runCatching { mp.setOnErrorListener(null) }
-        runCatching { if (mp.isPlaying) mp.pause() }
-        runCatching { mp.stop() }
-        runCatching { mp.reset() }
-        runCatching { mp.release() }
     }
 
     private fun schedulePositionPolling() {

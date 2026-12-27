@@ -5,6 +5,7 @@ import android.net.Uri
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.MutableState
 import androidx.core.content.IntentCompat
+import java.lang.ref.ReferenceQueue
 import java.lang.ref.WeakReference
 import java.net.URI
 import java.util.Locale
@@ -151,19 +152,56 @@ class DraftEditorTouchRegistry(
         val version: Long,
     )
 
+    private data class InFlightSendGuard(
+        val key: String,
+        var invalidated: Boolean = false,
+    )
+
+    private class KeyedEditorWeakRef(
+        val key: String,
+        referent: MutableState<String>,
+        queue: ReferenceQueue<MutableState<String>>,
+    ) : WeakReference<MutableState<String>>(referent, queue)
+
     private val lock = Any()
-    private val refs = HashMap<String, WeakReference<MutableState<String>>>()
+    private val refQueue = ReferenceQueue<MutableState<String>>()
+    private val refs = HashMap<String, KeyedEditorWeakRef>()
     private val latestKnownDrafts = LinkedHashMap<String, TrackedDraft>(16, 0.75f, true)
     private val latestVersionByKey = LinkedHashMap<String, Long>(16, 0.75f, true)
+    // B: Independent, non-evictable in-flight send guards so editing 512+ other keys never evicts a pending send.
+    private val inFlightSends = HashMap<Long, InFlightSendGuard>()
     private val maxVersionEntries: Int = maxOf(maxEntries * 4, 512)
+    private val refSweepThreshold: Int = maxOf(maxEntries, 128)
     private var totalChars: Long = 0L
     private var nextVersion: Long = 0L
+    private var nextSendToken: Long = 0L
 
-    private fun clampDraft(text: String): String {
-        if (maxDraftChars <= 0 || text.length <= maxDraftChars) return text
-        var end = maxDraftChars
-        if (end > 0 && Character.isHighSurrogate(text[end - 1])) end--
-        return text.substring(0, end)
+    private fun clampDraft(text: String): String =
+        SystemShareIntentPolicy.clampComposerDraft(text, maxDraftChars)
+
+    private fun drainDeadRefsLocked(forceSweep: Boolean = false) {
+        while (true) {
+            val polled = refQueue.poll() as? KeyedEditorWeakRef ?: break
+            if (refs[polled.key] === polled) {
+                refs.remove(polled.key)
+            }
+        }
+        if (forceSweep || refs.size > refSweepThreshold) {
+            val iter = refs.entries.iterator()
+            while (iter.hasNext()) {
+                if (iter.next().value.get() == null) {
+                    iter.remove()
+                }
+            }
+        }
+    }
+
+    private fun invalidateInFlightSendsForKeyLocked(key: String) {
+        for (guard in inFlightSends.values) {
+            if (guard.key == key) {
+                guard.invalidated = true
+            }
+        }
     }
 
     private fun putEntryLocked(key: String, text: String): Long {
@@ -200,14 +238,17 @@ class DraftEditorTouchRegistry(
     fun markTouched(key: String, editorState: MutableState<String>) {
         if (key.isBlank()) return
         synchronized(lock) {
-            refs[key] = WeakReference(editorState)
+            drainDeadRefsLocked()
+            refs[key] = KeyedEditorWeakRef(key, editorState, refQueue)
         }
     }
 
     fun recordWrite(key: String, editorState: MutableState<String>, text: String): Long {
         if (key.isBlank()) return 0L
         synchronized(lock) {
-            refs[key] = WeakReference(editorState)
+            drainDeadRefsLocked()
+            invalidateInFlightSendsForKeyLocked(key)
+            refs[key] = KeyedEditorWeakRef(key, editorState, refQueue)
             return putEntryLocked(key, text)
         }
     }
@@ -215,7 +256,68 @@ class DraftEditorTouchRegistry(
     fun recordWrite(key: String, text: String): Long {
         if (key.isBlank()) return 0L
         synchronized(lock) {
+            drainDeadRefsLocked()
+            invalidateInFlightSendsForKeyLocked(key)
             return putEntryLocked(key, text)
+        }
+    }
+
+    /**
+     * Registers an independent, non-evictable in-flight send guard for [key] (B).
+     * Editing 512+ OTHER keys never evicts this guard, while any subsequent write to [key],
+     * [clearPrefix], or [clear] immediately invalidates it so fresh typing is never wiped.
+     */
+    fun beginSend(key: String, editorState: MutableState<String>): Long {
+        if (key.isBlank()) return 0L
+        synchronized(lock) {
+            drainDeadRefsLocked()
+            invalidateInFlightSendsForKeyLocked(key)
+            refs[key] = KeyedEditorWeakRef(key, editorState, refQueue)
+            putEntryLocked(key, "")
+            val token = ++nextSendToken
+            inFlightSends[token] = InFlightSendGuard(key = key, invalidated = false)
+            return token
+        }
+    }
+
+    /**
+     * Completes an in-flight send registered via [beginSend] (B).
+     * Returns `true` iff no newer edit/clear invalidated this send before completion.
+     * When [succeeded] is `true`, updates `latestKnownDrafts[key] = ""` and clears any untouched
+     * reopened [liveEditorState] so stale sent text cannot resurface.
+     */
+    fun completeSend(
+        sendToken: Long,
+        succeeded: Boolean,
+        liveEditorState: MutableState<String>? = null,
+    ): Boolean {
+        if (sendToken <= 0L) return false
+        var shouldClearUntouchedEditor = false
+        synchronized(lock) {
+            drainDeadRefsLocked()
+            val guard = inFlightSends.remove(sendToken) ?: return false
+            if (guard.invalidated) return false
+            if (succeeded) {
+                putEntryLocked(guard.key, "")
+                if (liveEditorState != null) {
+                    val trackedLive = refs[guard.key]?.get()
+                    if (trackedLive !== liveEditorState) {
+                        shouldClearUntouchedEditor = true
+                        refs[guard.key] = KeyedEditorWeakRef(guard.key, liveEditorState, refQueue)
+                    }
+                }
+            }
+        }
+        if (shouldClearUntouchedEditor && liveEditorState != null) {
+            liveEditorState.value = ""
+        }
+        return true
+    }
+
+    fun cancelSend(sendToken: Long) {
+        if (sendToken <= 0L) return
+        synchronized(lock) {
+            inFlightSends.remove(sendToken)
         }
     }
 
@@ -241,6 +343,7 @@ class DraftEditorTouchRegistry(
         if (key.isBlank() || expectedVersion <= 0L) return false
         var shouldClearUntouchedEditor = false
         synchronized(lock) {
+            drainDeadRefsLocked()
             val curVersion = latestVersionByKey[key]
             if (curVersion != expectedVersion) {
                 return false
@@ -250,7 +353,7 @@ class DraftEditorTouchRegistry(
                 val trackedLive = refs[key]?.get()
                 if (trackedLive !== liveEditorState) {
                     shouldClearUntouchedEditor = true
-                    refs[key] = WeakReference(liveEditorState)
+                    refs[key] = KeyedEditorWeakRef(key, liveEditorState, refQueue)
                 }
             }
         }
@@ -268,6 +371,7 @@ class DraftEditorTouchRegistry(
         if (key.isBlank()) return
         val bounded = clampDraft(persistedText)
         synchronized(lock) {
+            drainDeadRefsLocked()
             val cur = latestKnownDrafts[key] ?: return
             if (cur.text == bounded) {
                 latestKnownDrafts.remove(key)
@@ -286,16 +390,26 @@ class DraftEditorTouchRegistry(
     fun isTouched(key: String, editorState: MutableState<String>): Boolean {
         if (key.isBlank()) return false
         synchronized(lock) {
+            drainDeadRefsLocked()
             val live = refs[key]?.get() ?: return false
             return live === editorState
         }
     }
 
+    /** Explicitly drains [refQueue] and removes any dead strong keys from [refs] (H). */
+    fun pruneDeadRefs(): Int = synchronized(lock) {
+        val before = refs.size
+        drainDeadRefsLocked(forceSweep = true)
+        (before - refs.size).coerceAtLeast(0)
+    }
+
     fun clearPrefix(prefix: String) {
         if (prefix.isBlank()) return
         synchronized(lock) {
+            drainDeadRefsLocked()
             refs.keys.removeAll { it.startsWith(prefix) }
             latestVersionByKey.keys.removeAll { it.startsWith(prefix) }
+            inFlightSends.values.removeAll { it.key.startsWith(prefix) }
             val iter = latestKnownDrafts.entries.iterator()
             while (iter.hasNext()) {
                 val entry = iter.next()
@@ -310,14 +424,23 @@ class DraftEditorTouchRegistry(
     fun clear() {
         synchronized(lock) {
             refs.clear()
+            while (refQueue.poll() != null) {
+                // Drain queue cleanly.
+            }
             latestKnownDrafts.clear()
             latestVersionByKey.clear()
+            inFlightSends.clear()
             totalChars = 0L
         }
     }
 
     internal fun retainedEntryCount(): Int = synchronized(lock) { latestKnownDrafts.size }
     internal fun retainedCharCount(): Long = synchronized(lock) { totalChars }
+    internal fun refsSizeForTest(): Int = synchronized(lock) {
+        drainDeadRefsLocked(forceSweep = true)
+        refs.size
+    }
+    internal fun inFlightSendCountForTest(): Int = synchronized(lock) { inFlightSends.size }
 
     companion object {
         const val MAX_DRAFT_CHARS: Int = ScopedDrafts.DEFAULT_MAX_DRAFT_CHARS
@@ -749,13 +872,29 @@ object SystemShareIntentPolicy {
     }
 
     /**
-     * Hydrates the target room's persisted draft before merging a system share (D1 + P1-1):
+     * Clamps [text] safely to at most [maxDraftChars] (`32,768` by default) without splitting a
+     * UTF-16 surrogate pair, matching [ScopedDrafts] byte-for-byte (C).
+     */
+    fun clampComposerDraft(
+        text: String,
+        maxDraftChars: Int = MAX_COMPOSER_DRAFT_CHARS,
+    ): String {
+        if (maxDraftChars <= 0 || text.length <= maxDraftChars) return text
+        var end = maxDraftChars
+        if (end > 0 && Character.isHighSurrogate(text[end - 1])) end--
+        return text.substring(0, end)
+    }
+
+    /**
+     * Hydrates the target room's persisted draft before merging a system share (D1 + P1-1 + C):
      * - Priority 1: If the current live editor was explicitly touched by the user, return its value.
      * - Priority 2: Otherwise, if [touchRegistry] holds an authoritative in-process `latestKnownDraft`
      *   (INCLUDING empty string `""` after send completion!), return it — never letting an untouched
      *   stale hydrated editor override `""` or letting disk reads overtake a queued LRU flush.
      * - Priority 3: Otherwise use non-empty untouched `liveEditorValue`, or fall back to cold IO read
-     *   with post-IO re-verification against live editor touches, authoritative writes, and replacement editors.
+     *   (serialized on the same IO dispatcher as [ScopedDrafts] writes) with post-IO re-verification
+     *   against live editor touches, authoritative writes, and replacement editors.
+     * - Every returned base value (live, registry, disk, or fallback) is surrogate-safe clamped to `<= 32,768` chars (C).
      */
     suspend fun resolveHydratedShareDraft(
         draftKey: String?,
@@ -764,8 +903,9 @@ object SystemShareIntentPolicy {
         cachedFallback: String = "",
         readPersisted: suspend (String) -> String?,
     ): String {
+        val boundedFallback = clampComposerDraft(cachedFallback)
         val initialEditor = openCurrentEditor()
-        val beforeIoValue = initialEditor?.value.orEmpty()
+        val beforeIoValue = clampComposerDraft(initialEditor?.value.orEmpty())
         val touchedBeforeIo = draftKey != null && initialEditor != null && touchRegistry.isTouched(draftKey, initialEditor)
         if (touchedBeforeIo) {
             return beforeIoValue
@@ -773,29 +913,29 @@ object SystemShareIntentPolicy {
         if (draftKey != null) {
             val knownBeforeIo = touchRegistry.latestKnownDraft(draftKey)
             if (knownBeforeIo != null) {
-                return knownBeforeIo
+                return clampComposerDraft(knownBeforeIo)
             }
         }
         if (beforeIoValue.isNotEmpty()) {
             return beforeIoValue
         }
         if (draftKey == null) {
-            return cachedFallback
+            return boundedFallback
         }
 
-        val persisted = runCatching { readPersisted(draftKey) }.getOrNull().orEmpty()
+        val persisted = clampComposerDraft(runCatching { readPersisted(draftKey) }.getOrNull().orEmpty())
 
         // Post-IO recheck: touched live editor -> authoritative in-process write -> concurrent typing.
         val currentEditor = openCurrentEditor()
         if (currentEditor != null && touchRegistry.isTouched(draftKey, currentEditor)) {
-            return currentEditor.value
+            return clampComposerDraft(currentEditor.value)
         }
         val knownAfterIo = touchRegistry.latestKnownDraft(draftKey)
         if (knownAfterIo != null) {
-            return knownAfterIo
+            return clampComposerDraft(knownAfterIo)
         }
         if (currentEditor != null) {
-            val afterIoValue = currentEditor.value
+            val afterIoValue = clampComposerDraft(currentEditor.value)
             if (currentEditor !== initialEditor) {
                 if (afterIoValue.isNotEmpty()) {
                     return afterIoValue
@@ -804,7 +944,7 @@ object SystemShareIntentPolicy {
                 return afterIoValue
             }
         }
-        return persisted.ifEmpty { cachedFallback }
+        return persisted.ifEmpty { boundedFallback }
     }
 
     /**

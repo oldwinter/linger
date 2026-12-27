@@ -6,9 +6,11 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.encodeToJsonElement
@@ -21,6 +23,10 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 class SystemShareIntentPolicyTest {
 
@@ -1436,5 +1442,260 @@ class SystemShareIntentPolicyTest {
         val boundA = SystemShareIntentPolicy.bindOrValidateOwner(pinnedToA, ownerKeyA)
         assertNotNull(boundA)
         assertEquals(ownerKeyA, boundA!!.boundOwnerKey)
+    }
+
+    @Test
+    fun a_r6_coldShareDiskReadSerializedOnSameDispatcherBeatsQueuedLruFlushAfterRegistryCapEviction(): Unit = runBlocking {
+        // Exact Codex R5 counterexample [A]:
+        // Persist "old" in A -> block ScopedDrafts's serial IO dispatcher -> edit A to "unsent" ->
+        // write 64 distinct 32,768-char drafts (evicting A from BOTH ScopedDrafts LRU AND registry's
+        // 2 MiB char cap, while queueing A's "unsent" LRU flush on the serial dispatcher) ->
+        // start cold share "share" to A BEFORE unblocking writes -> unblock serial dispatcher ->
+        // cold share read runs strictly AFTER queued "unsent" flush -> merged result is "unsent\n\nshare"!
+        val disk = ConcurrentHashMap<String, String>()
+        val keyA = "draft.h.host1.roomA"
+        disk[keyA] = "old"
+
+        val serialExec = Executors.newSingleThreadExecutor()
+        val serialDispatcher = serialExec.asCoroutineDispatcher()
+        val gateEntered = CountDownLatch(1)
+        val releaseGate = CountDownLatch(1)
+        val registry = DraftEditorTouchRegistry()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+
+        try {
+            val drafts = ScopedDrafts(
+                scope = scope,
+                read = { key -> disk[key] },
+                write = { key, text ->
+                    if (text.isEmpty()) disk.remove(key) else disk[key] = text
+                    registry.onPersisted(key, text)
+                },
+                io = serialDispatcher,
+                debounceMs = 60_000L, // keep debounced edits pending until LRU eviction flush
+                maxEditors = 64,
+            )
+
+            // Block the single serial draft IO dispatcher before editing A and triggering 64-editor eviction.
+            scope.launch(serialDispatcher) {
+                gateEntered.countDown()
+                releaseGate.await(5, TimeUnit.SECONDS)
+            }
+            assertTrue("Serial dispatcher blocker must enter promptly", gateEntered.await(5, TimeUnit.SECONDS))
+
+            // Edit A to "unsent"
+            drafts.edit(keyA, "unsent")
+            val editorA = drafts.open(keyA)
+            registry.recordWrite(keyA, editorA, "unsent")
+
+            // Write 64 distinct 32,768-char drafts -> evicts A from ScopedDrafts 64-LRU (queueing
+            // A="unsent" flush onto serialDispatcher) AND evicts A from registry's 2 MiB char cap!
+            val bigDraft = "z".repeat(32_768)
+            for (i in 1..64) {
+                val otherKey = "draft.h.host1.big_$i"
+                drafts.edit(otherKey, bigDraft)
+                registry.recordWrite(otherKey, drafts.open(otherKey), bigDraft)
+            }
+            // Confirm A was evicted from registry's 2 MiB char cap AND disk still holds "old" while blocked!
+            assertNull("A must be evicted from 2 MiB char cap before cold share starts", registry.latestKnownDraft(keyA))
+            assertEquals("old", disk[keyA])
+
+            // Start cold share resolution BEFORE unblocking serialDispatcher, reading on the SAME serialDispatcher!
+            val reopenedA = drafts.open(keyA)
+            assertTrue(reopenedA !== editorA)
+            val resolvedBaseDeferred = async(Dispatchers.Default) {
+                SystemShareIntentPolicy.resolveHydratedShareDraft(
+                    draftKey = keyA,
+                    openCurrentEditor = { reopenedA },
+                    touchRegistry = registry,
+                    cachedFallback = "",
+                    readPersisted = { key ->
+                        withContext(serialDispatcher) { disk[key] }
+                    },
+                )
+            }
+
+            // Give async coroutine a brief moment to enqueue onto serialDispatcher behind the queued LRU flush
+            Thread.sleep(40)
+            releaseGate.countDown()
+
+            val resolvedBase = resolvedBaseDeferred.await()
+            assertEquals("unsent", resolvedBase)
+            assertEquals(
+                "unsent\n\nshare",
+                SystemShareIntentPolicy.mergeSharedTextIntoDraft(resolvedBase, "share"),
+            )
+        } finally {
+            releaseGate.countDown()
+            serialDispatcher.close()
+            serialExec.shutdownNow()
+        }
+    }
+
+    @Test
+    fun b_r6_independentInFlightSendGuardSurvives512OtherEditsAndClearsRoomDetailCacheAfterSecondEviction(): Unit = runBlocking {
+        // Sub-case (a): Send "sent" -> 64-room eviction -> reopen -> complete send (clearing BOTH
+        // disk, reopened editor, AND room-detail fallback caches) -> drain deletion -> evict reopened
+        // editor a SECOND time before fresh snapshot -> share "share" MUST yield "share"!
+        val disk = LinkedHashMap<String, String>()
+        val keyA = "draft.h.host1.roomA"
+        disk[keyA] = "sent"
+        var roomDetailsCacheDraft = "sent"
+        var activeRoomDetailDraft = "sent"
+
+        val registry = DraftEditorTouchRegistry()
+        val scope = CoroutineScope(Dispatchers.Unconfined)
+        val drafts = ScopedDrafts(
+            scope = scope,
+            read = { key -> disk[key] },
+            write = { key, text ->
+                if (text.isEmpty()) disk.remove(key) else disk[key] = text
+                registry.onPersisted(key, text)
+            },
+            io = Dispatchers.Unconfined,
+            debounceMs = 0L,
+            maxEditors = 64,
+        )
+
+        val editorA1 = drafts.open(keyA)
+        val onResultA = drafts.sending(keyA)
+        val sendTokenA = registry.beginSend(keyA, editorA1)
+        roomDetailsCacheDraft = ""
+        activeRoomDetailDraft = ""
+
+        // Evict A (first time) and reopen untouched editorA2 hydrating stale "sent" from disk
+        for (i in 1..64) drafts.open("draft.h.host1.evict1_$i")
+        val editorA2 = drafts.open(keyA)
+        assertEquals("sent", editorA2.value)
+
+        // Sub-case (b) simultaneously: edit 512 OTHER keys while A's send is STILL in flight!
+        for (i in 1..512) {
+            registry.recordWrite("draft.h.host1.other_edit_$i", "other_$i")
+        }
+        assertEquals(1, registry.inFlightSendCountForTest())
+
+        // Send on A succeeds -> non-evictable inFlightSend guard MUST still return true despite 512 other edits!
+        assertTrue(
+            "Editing 512+ other keys MUST NOT evict A's in-flight send guard",
+            registry.completeSend(sendTokenA, succeeded = true),
+        )
+        assertEquals(0, registry.inFlightSendCountForTest())
+        onResultA(ActionResponseDto(ok = true))
+        roomDetailsCacheDraft = ""
+        activeRoomDetailDraft = ""
+        drafts.edit(keyA, "")
+        registry.markTouched(keyA, drafts.open(keyA))
+
+        // Disk deletion retired latestKnownDrafts[A]; evict A a SECOND time before any fresh room snapshot!
+        assertNull(disk[keyA])
+        assertNull(registry.latestKnownDraft(keyA))
+        for (i in 1..64) drafts.open("draft.h.host1.evict2_$i")
+        val editorA3 = drafts.open(keyA)
+        assertFalse(registry.isTouched(keyA, editorA3))
+
+        val baseAfterSecondEviction = SystemShareIntentPolicy.resolveHydratedShareDraft(
+            draftKey = keyA,
+            openCurrentEditor = { editorA3 },
+            touchRegistry = registry,
+            cachedFallback = roomDetailsCacheDraft.ifEmpty { activeRoomDetailDraft },
+            readPersisted = { key -> disk[key] },
+        )
+        assertEquals("", baseAfterSecondEviction)
+        assertEquals("share", SystemShareIntentPolicy.mergeSharedTextIntoDraft(baseAfterSecondEviction, "share"))
+
+        // Verify typing "fresh" on A BEFORE send completes STILL invalidates A's guard and preserves "fresh"!
+        val keyB = "draft.h.host1.roomB"
+        disk[keyB] = "oldB"
+        val editorB1 = drafts.open(keyB)
+        drafts.sending(keyB)
+        val sendTokenB = registry.beginSend(keyB, editorB1)
+        drafts.edit(keyB, "fresh")
+        registry.recordWrite(keyB, drafts.open(keyB), "fresh")
+        assertFalse(
+            "Typing 'fresh' on same key MUST invalidate in-flight send guard",
+            registry.completeSend(sendTokenB, succeeded = true),
+        )
+        assertEquals("fresh", drafts.open(keyB).value)
+    }
+
+    @Test
+    fun c_r6_clamps40kDraftOnceAcrossRoomDetailCachesAndMergeBoundaryAfterEviction(): Unit = runBlocking {
+        // Exact Codex R5 counterexample [C]:
+        // Seed room cache -> setDraft with 40,000 chars -> evict A from editor & registry via 64 x 32k writes ->
+        // room-detail cache AND merge base MUST both be strictly <= 32,768 chars (surrogate-safe)!
+        val raw40k = "a".repeat(32_767) + "\uD83D\uDE80" + "b".repeat(7_232)
+        assertTrue(raw40k.length > 40_000)
+
+        // Single surrogate-safe clamp matches ScopedDrafts (drops dangling high surrogate at 32,767)
+        val clamped = SystemShareIntentPolicy.clampComposerDraft(raw40k)
+        assertEquals(32_767, clamped.length)
+        assertFalse(Character.isHighSurrogate(clamped.last()))
+
+        // Even if an external/unclamped 40k fallback or disk value reaches resolveHydratedShareDraft
+        // after 64-key eviction from editor & registry, resolveHydratedShareDraft clamps strictly <= 32,768!
+        val registry = DraftEditorTouchRegistry()
+        val keyA = "draft.h.host1.roomOversized"
+        registry.recordWrite(keyA, raw40k)
+        val big = "x".repeat(32_768)
+        for (i in 1..64) {
+            registry.recordWrite("draft.h.host1.fill_$i", big)
+        }
+        assertNull(registry.latestKnownDraft(keyA))
+
+        val evictedEditor = mutableStateOf("")
+        val baseFromFallback = SystemShareIntentPolicy.resolveHydratedShareDraft(
+            draftKey = keyA,
+            openCurrentEditor = { evictedEditor },
+            touchRegistry = registry,
+            cachedFallback = raw40k, // even unclamped legacy fallback is bounded at merge boundary!
+            readPersisted = { null },
+        )
+        assertEquals(32_767, baseFromFallback.length)
+
+        val baseFromDisk = SystemShareIntentPolicy.resolveHydratedShareDraft(
+            draftKey = keyA,
+            openCurrentEditor = { evictedEditor },
+            touchRegistry = registry,
+            cachedFallback = "",
+            readPersisted = { raw40k },
+        )
+        assertEquals(32_767, baseFromDisk.length)
+    }
+
+    @Test
+    fun h_r6_referenceQueuePrunesDeadEditorKeysSoRefsDoesNotRetain1024Keys() {
+        // Exact Codex R5 counterexample [H]:
+        // Write 1,024 distinct editors, keeping only the last 64 live, drain persistence and run GC ->
+        // refs map MUST prune dead keys via ReferenceQueue and stay bounded to live editors (<= 64)!
+        val registry = DraftEditorTouchRegistry()
+        val liveEditors = ArrayList<androidx.compose.runtime.MutableState<String>>(64)
+        for (i in 0 until 1_024) {
+            val key = "draft.h.host1.gc_$i"
+            val editor = mutableStateOf("text_$i")
+            registry.recordWrite(key, editor, "text_$i")
+            registry.onPersisted(key, "text_$i")
+            if (i >= 1_024 - 64) {
+                liveEditors.add(editor)
+            }
+        }
+        assertEquals(0, registry.retainedEntryCount())
+
+        // Trigger GC until weak refs for the 960 unreachable editors are collected & enqueued
+        var prunedSize = registry.refsSizeForTest()
+        for (attempt in 0 until 12) {
+            if (prunedSize <= 64) break
+            System.gc()
+            System.runFinalization()
+            Thread.sleep(25)
+            registry.pruneDeadRefs()
+            prunedSize = registry.refsSizeForTest()
+        }
+        assertTrue(
+            "Expected dead refs to be pruned down to <= 64 live editors (not 1,024!), got $prunedSize",
+            prunedSize <= 64,
+        )
+        // Confirm live editors are still tracked accurately after pruning
+        assertEquals(64, liveEditors.size)
+        assertTrue(registry.isTouched("draft.h.host1.gc_1023", liveEditors.last()))
     }
 }

@@ -61,7 +61,10 @@ import dev.oldwinter.lingerx.core.BriefingPlaybackBridge
 import dev.oldwinter.lingerx.core.BriefingPlaybackHelpers
 import dev.oldwinter.lingerx.core.BriefingPlaybackPhase
 import dev.oldwinter.lingerx.core.BriefingPlaybackPolicy
+import dev.oldwinter.lingerx.core.BriefingPlaybackRuntimeState
 import dev.oldwinter.lingerx.core.BriefingPlaybackService
+import dev.oldwinter.lingerx.core.BriefingPrimaryControlAction
+import dev.oldwinter.lingerx.core.BriefingUiState
 import dev.oldwinter.lingerx.core.CompanionSurfacesController
 import dev.oldwinter.lingerx.ui.components.PullToRefreshThresholdHaptic
 import dev.oldwinter.lingerx.ui.components.TownBadge
@@ -77,6 +80,146 @@ import dev.oldwinter.lingerx.ui.components.TownSecondaryButton
 import dev.oldwinter.lingerx.ui.components.TownTextField
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 import dev.oldwinter.lingerx.ui.theme.tabular
+
+/**
+ * Compiled UI-layer transport helpers for [BriefingScreen] (E, F, G):
+ * - Synchronously detach outgoing [MediaPlayer] & bump `playbackEpoch` BEFORE advancing/switching
+ *   chapters so outgoing `OnCompletion` callbacks can NEVER double-skip chapters (E);
+ * - Arm `autoPlayRequested = true` & `playRequestGen` SYNCHRONOUSLY BEFORE dispatching `ACTION_PLAY`
+ *   or `startOrUpdate(..., autoPlay = true)` so explicit user Play after cancelled load or final
+ *   chapter completion plays cleanly (F + G).
+ */
+internal fun handleBriefingScreenNextChapter(
+    controller: CompanionSurfacesController,
+    autoPlay: Boolean,
+): Boolean {
+    val state = controller.briefing.value
+    val nextIdx = BriefingPlaybackHelpers.resolveNextChapterIndex(
+        currentIndex = state.chapterIndex,
+        totalChapters = state.chapters.size,
+    ) ?: return false
+    if (autoPlay) {
+        controller.requestExplicitPlay()
+    }
+    BriefingPlaybackBridge.detachForChapterChangeFromUi(
+        targetChapterIndex = nextIdx,
+        autoPlay = autoPlay,
+    )
+    return controller.nextBriefingChapter(autoPlay = autoPlay)
+}
+
+internal fun handleBriefingScreenPreviousChapter(
+    controller: CompanionSurfacesController,
+    positionMs: Long,
+    autoPlay: Boolean,
+) {
+    val state = controller.briefing.value
+    val total = state.chapters.size
+    if (total == 0) return
+    val targetIdx = BriefingPlaybackHelpers.resolvePreviousChapterIndex(
+        currentIndex = state.chapterIndex,
+        chapterPositionMs = positionMs,
+        totalChapters = total,
+    )
+    if (autoPlay) {
+        controller.requestExplicitPlay()
+    }
+    if (targetIdx != state.chapterIndex) {
+        BriefingPlaybackBridge.detachForChapterChangeFromUi(
+            targetChapterIndex = targetIdx,
+            autoPlay = autoPlay,
+        )
+    } else {
+        BriefingPlaybackBridge.seekTo(0L)
+    }
+    controller.previousBriefingChapter(positionMs, autoPlay = autoPlay)
+}
+
+internal fun handleBriefingScreenSelectChapter(
+    controller: CompanionSurfacesController,
+    index: Int,
+    autoPlay: Boolean = true,
+) {
+    val state = controller.briefing.value
+    if (state.chapters.isEmpty()) return
+    val clamped = index.coerceIn(0, state.chapters.lastIndex)
+    if (autoPlay) {
+        controller.requestExplicitPlay()
+    }
+    if (clamped != state.chapterIndex) {
+        BriefingPlaybackBridge.detachForChapterChangeFromUi(
+            targetChapterIndex = clamped,
+            autoPlay = autoPlay,
+        )
+    }
+    controller.selectBriefingChapter(clamped, autoPlay = autoPlay)
+}
+
+internal fun handleBriefingScreenTogglePlayPause(
+    state: BriefingUiState,
+    playbackRuntime: BriefingPlaybackRuntimeState,
+    effectiveIsPlaying: Boolean,
+    effectiveAudioLoading: Boolean,
+    sameSourceActive: Boolean,
+    prepared: Boolean,
+    controller: CompanionSurfacesController,
+    sendControlAction: (String) -> Unit,
+    startOrUpdate: (
+        audioPath: String,
+        briefingId: String,
+        briefingTitle: String,
+        chapterTitle: String,
+        chapterIndex: Int,
+        totalChapters: Int,
+        playbackRate: Float,
+        autoPlay: Boolean,
+        restartIfSame: Boolean,
+    ) -> Boolean,
+    onStartFailed: () -> Unit,
+) {
+    val primaryControl = BriefingPlaybackPolicy.resolveScreenPrimaryControl(
+        isPlaying = effectiveIsPlaying,
+        audioLoading = effectiveAudioLoading,
+        autoPlayRequested = state.autoPlayRequested,
+    )
+    if (!primaryControl.enabled) return
+    if (primaryControl.action == BriefingPrimaryControlAction.PAUSE) {
+        // P2-5 + G: Tapping Pause during loading/prepare clears autoPlayRequested & bumps playRequestGen
+        // immediately and pauses service (never re-triggering chapter fetch or starting stale audio).
+        controller.setBriefingPlaying(false)
+        if (playbackRuntime.snapshot.isActive) {
+            sendControlAction(BriefingPlaybackPolicy.ACTION_PAUSE)
+        }
+        return
+    }
+    // G + F: Arm autoPlayRequested=true & bump playRequestGen SYNCHRONOUSLY BEFORE dispatching Play
+    // or starting BriefingPlaybackService so explicit user Play after cancelled load or final
+    // chapter completion immediately prepares & starts cleanly!
+    controller.requestExplicitPlay()
+    val path = state.audioPath
+    val manifest = state.manifest
+    if (!path.isNullOrBlank() && manifest != null && sameSourceActive && prepared) {
+        sendControlAction(BriefingPlaybackPolicy.ACTION_PLAY)
+    } else if (!path.isNullOrBlank() && manifest != null) {
+        val started = startOrUpdate(
+            path,
+            manifest.id,
+            manifest.title,
+            state.currentChapter?.title.orEmpty(),
+            state.chapterIndex,
+            state.chapters.size.coerceAtLeast(1),
+            state.playbackRate,
+            true,
+            true,
+        )
+        if (!started) {
+            controller.setBriefingPlaying(false)
+            onStartFailed()
+        }
+    } else {
+        controller.loadBriefingChapterAudio(chapterIndex = state.chapterIndex, autoPlay = true)
+    }
+}
 
 /**
  * Commute Briefing player screen: latest briefing context, Solo/Duo generator,
@@ -109,7 +252,9 @@ fun BriefingScreen(
     val positionMs = if (sameSourceActive) playbackRuntime.positionMs else 0
     val durationMs = if (sameSourceActive) playbackRuntime.durationMs else 0
     val servicePlaying = sameSourceActive && playbackRuntime.snapshot.phase == BriefingPlaybackPhase.PLAYING
+    val servicePreparing = sameSourceActive && playbackRuntime.snapshot.phase == BriefingPlaybackPhase.LOADING
     val effectiveIsPlaying = servicePlaying || state.isPlaying
+    val effectiveAudioLoading = state.audioLoading || servicePreparing
 
     LaunchedEffect(Unit) {
         if (!state.loaded && !state.loading) {
@@ -123,43 +268,31 @@ fun BriefingScreen(
 
     fun togglePlayPause() {
         haptics?.tick()
-        val primaryControl = BriefingPlaybackPolicy.resolveScreenPrimaryControl(
-            isPlaying = effectiveIsPlaying,
-            audioLoading = state.audioLoading,
-            autoPlayRequested = state.autoPlayRequested,
+        handleBriefingScreenTogglePlayPause(
+            state = state,
+            playbackRuntime = playbackRuntime,
+            effectiveIsPlaying = effectiveIsPlaying,
+            effectiveAudioLoading = effectiveAudioLoading,
+            sameSourceActive = sameSourceActive,
+            prepared = prepared,
+            controller = controller,
+            sendControlAction = { action -> BriefingPlaybackService.sendControlAction(context, action) },
+            startOrUpdate = { audioPath, briefingId, briefingTitle, chapterTitle, chapterIndex, totalChapters, playbackRate, autoPlay, restartIfSame ->
+                BriefingPlaybackService.startOrUpdate(
+                    context = context,
+                    audioPath = audioPath,
+                    briefingId = briefingId,
+                    briefingTitle = briefingTitle,
+                    chapterTitle = chapterTitle,
+                    chapterIndex = chapterIndex,
+                    totalChapters = totalChapters,
+                    playbackRate = playbackRate,
+                    autoPlay = autoPlay,
+                    restartIfSame = restartIfSame,
+                )
+            },
+            onStartFailed = { localPlaybackError = audioErrFallback },
         )
-        if (!primaryControl.enabled) return
-        if (primaryControl.action == dev.oldwinter.lingerx.core.BriefingPrimaryControlAction.PAUSE) {
-            // P2-5: Tapping Pause during loading clears autoPlayRequested immediately and pauses
-            // service (never re-triggering chapter fetch or starting stale audio).
-            controller.setBriefingPlaying(false)
-            if (playbackRuntime.snapshot.isActive) {
-                BriefingPlaybackService.sendControlAction(context, BriefingPlaybackPolicy.ACTION_PAUSE)
-            }
-            return
-        }
-        val path = state.audioPath
-        val manifest = state.manifest
-        if (!path.isNullOrBlank() && manifest != null && sameSourceActive && prepared) {
-            BriefingPlaybackService.sendControlAction(context, BriefingPlaybackPolicy.ACTION_PLAY)
-        } else if (!path.isNullOrBlank() && manifest != null) {
-            val started = BriefingPlaybackService.startOrUpdate(
-                context = context,
-                audioPath = path,
-                briefingId = manifest.id,
-                briefingTitle = manifest.title,
-                chapterTitle = state.currentChapter?.title.orEmpty(),
-                chapterIndex = state.chapterIndex,
-                totalChapters = state.chapters.size.coerceAtLeast(1),
-                playbackRate = state.playbackRate,
-                autoPlay = true,
-            )
-            if (!started) {
-                localPlaybackError = audioErrFallback
-            }
-        } else {
-            controller.loadBriefingChapterAudio(chapterIndex = state.chapterIndex, autoPlay = true)
-        }
     }
 
     fun seekToPosition(targetMs: Long) {
@@ -380,7 +513,7 @@ fun BriefingScreen(
                         positionMs = positionMs.toLong(),
                         durationMs = effectiveDuration,
                         isPlaying = effectiveIsPlaying,
-                        audioLoading = state.audioLoading,
+                        audioLoading = effectiveAudioLoading,
                         autoPlayRequested = state.autoPlayRequested,
                         playbackRate = state.playbackRate,
                         audioError = state.audioError ?: localPlaybackError ?: playbackRuntime.errorMessage,
@@ -392,12 +525,19 @@ fun BriefingScreen(
                         },
                         onPrevious = {
                             haptics?.tick()
-                            controller.previousBriefingChapter(positionMs.toLong(), autoPlay = effectiveIsPlaying)
+                            handleBriefingScreenPreviousChapter(
+                                controller = controller,
+                                positionMs = positionMs.toLong(),
+                                autoPlay = effectiveIsPlaying || (effectiveAudioLoading && state.autoPlayRequested),
+                            )
                         },
                         onTogglePlayPause = { togglePlayPause() },
                         onNext = {
                             haptics?.tick()
-                            controller.nextBriefingChapter(autoPlay = effectiveIsPlaying)
+                            handleBriefingScreenNextChapter(
+                                controller = controller,
+                                autoPlay = effectiveIsPlaying || (effectiveAudioLoading && state.autoPlayRequested),
+                            )
                         },
                         onCycleSpeed = {
                             haptics?.tick()
@@ -430,7 +570,7 @@ fun BriefingScreen(
                                 isPlaying = idx == state.chapterIndex && effectiveIsPlaying,
                                 onClick = {
                                     haptics?.tick()
-                                    controller.selectBriefingChapter(idx, autoPlay = true)
+                                    handleBriefingScreenSelectChapter(controller = controller, index = idx, autoPlay = true)
                                 },
                             )
                         }

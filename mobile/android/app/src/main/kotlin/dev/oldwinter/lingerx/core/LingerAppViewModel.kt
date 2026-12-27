@@ -14,6 +14,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.oldwinter.lingerx.BuildConfig
 import dev.oldwinter.lingerx.R
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -101,6 +102,9 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
     private val draftTouchRegistry = DraftEditorTouchRegistry()
+    // A: Single serial IO dispatcher shared by BOTH ScopedDrafts writes and cold share disk reads
+    // so queued LRU eviction flushes strictly complete before any cold share read executes.
+    private val draftIoDispatcher: CoroutineDispatcher = Dispatchers.IO.limitedParallelism(1)
     private val draftStoreReader by lazy {
         KeystoreSecretStore(
             context = application.applicationContext,
@@ -110,8 +114,8 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         )
     }
     private val legacyDraftStore by lazy { KeystoreSecretStore(application.applicationContext) }
-    // P2-3: Wrap ScopedDrafts persistence adapter directly in LingerAppViewModel (0 bytes diff
-    // on ScopedDrafts.kt) so completed disk writes/deletes retire pending entries in draftTouchRegistry!
+    // P2-3 + A: Wrap ScopedDrafts persistence adapter directly in LingerAppViewModel (0 bytes diff
+    // on ScopedDrafts.kt) on draftIoDispatcher so completed disk writes/deletes retire pending entries!
     private val drafts = ScopedDrafts(
         scope = viewModelScope,
         read = { key -> draftStoreReader.get(key)?.decodeToString() },
@@ -123,6 +127,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             }
             draftTouchRegistry.onPersisted(key, text)
         },
+        io = draftIoDispatcher,
         deletePrefix = { prefix -> draftStoreReader.deleteByPrefix(prefix) },
         clearStorage = {
             draftStoreReader.clearAll()
@@ -958,6 +963,17 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         override fun isBriefingForcePrivate(): Boolean = _briefingForcePrivate.value
 
         override fun isBriefingAutoPlayRequested(): Boolean = companion.briefing.value.autoPlayRequested
+
+        override fun currentBriefingPlayRequestGen(): Long = companion.currentPlayRequestGen()
+
+        override fun onBriefingExplicitPlayRequestedFromService(): Long = companion.requestExplicitPlay()
+
+        override fun onBriefingReloadCurrentChapterForPlayFromService() {
+            companion.loadBriefingChapterAudio(
+                chapterIndex = companion.briefing.value.chapterIndex,
+                autoPlay = true,
+            )
+        }
 
         override fun onBriefingPlayingChangedFromService(playing: Boolean) {
             companion.setBriefingPlaying(playing)
@@ -3035,27 +3051,37 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun roomDraft(roomId: String) = draftId(roomId)?.let(drafts::open)
 
-    fun setDraft(roomId: String, text: String) {
-        val origin = _uiState.value
-        if (!origin.canWriteRoom(roomId)) return
-        draftId(roomId, origin)?.let { key ->
-            drafts.edit(key, text)
-            val editor = drafts.open(key)
-            draftTouchRegistry.recordWrite(key, editor, editor.value)
-        }
+    private fun updateRoomDetailDraftCopies(roomId: String, text: String) {
+        val bounded = SystemShareIntentPolicy.clampComposerDraft(text)
         roomDetailsCache[roomId]?.let { cached ->
-            roomDetailsCache[roomId] = cached.copy(draft = text)
+            roomDetailsCache[roomId] = cached.copy(draft = bounded)
         }
         _uiState.update { st ->
             val detail = st.activeRoomDetail?.takeIf { it.roomId == roomId } ?: return@update st
-            st.copy(activeRoomDetail = detail.copy(draft = text))
+            st.copy(activeRoomDetail = detail.copy(draft = bounded))
         }
+    }
+
+    fun setDraft(roomId: String, text: String) {
+        val origin = _uiState.value
+        if (!origin.canWriteRoom(roomId)) return
+        val key = draftId(roomId, origin)
+        val clamped = if (key != null) {
+            drafts.edit(key, text)
+            val editor = drafts.open(key)
+            val bounded = SystemShareIntentPolicy.clampComposerDraft(editor.value)
+            draftTouchRegistry.recordWrite(key, editor, bounded)
+            bounded
+        } else {
+            SystemShareIntentPolicy.clampComposerDraft(text)
+        }
+        updateRoomDetailDraftCopies(roomId, clamped)
         if (!_uiState.value.nativeCoreActive || isLocalDemoRoom(roomId)) {
             return
         }
         dispatchAsync("rooms.setDraft", buildJsonObject {
             put("room_id", roomId)
-            put("text", text)
+            put("text", clamped)
         }, allowed = { it.identityKey() == origin.identityKey() && it.canWriteRoom(roomId) })
     }
 
@@ -3158,11 +3184,12 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         }
         val draftKeyForRoom = if (clearComposerDraft) draftId(roomId, origin) else null
         val editorAtSend = draftKeyForRoom?.let(drafts::open)
-        var sendDraftVersion: Long? = null
+        var sendToken: Long? = null
         val onResult = draftKeyForRoom?.let { key ->
             val handler = drafts.sending(key)
             val editor = editorAtSend ?: drafts.open(key)
-            sendDraftVersion = draftTouchRegistry.recordWrite(key, editor, "")
+            sendToken = draftTouchRegistry.beginSend(key, editor)
+            updateRoomDetailDraftCopies(roomId, "")
             handler
         }
         val cleanClientMsgId = clientMessageId?.trim()?.takeIf { it.isNotEmpty() }
@@ -3179,31 +3206,36 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             it.identityKey() == origin.identityKey() && it.canWriteRoom(roomId)
         }, observe = { result ->
             if (draftKeyForRoom != null) {
-                val expectedVer = sendDraftVersion
-                if (result.ok && expectedVer != null) {
-                    val stillUnmodified = draftTouchRegistry.recordClearIfVersion(
-                        key = draftKeyForRoom,
-                        expectedVersion = expectedVer,
+                val activeToken = sendToken
+                if (activeToken != null) {
+                    val stillUnmodified = draftTouchRegistry.completeSend(
+                        sendToken = activeToken,
+                        succeeded = result.ok,
                     )
                     if (stillUnmodified) {
-                        onResult?.invoke(result)
-                        val liveEditor = drafts.open(draftKeyForRoom)
-                        if (liveEditor !== editorAtSend) {
-                            // Evicted editor was reopened before send finished; bump revision so
-                            // any pending stale disk hydration cannot overwrite it back to "sent".
-                            drafts.edit(draftKeyForRoom, "")
-                            draftTouchRegistry.markTouched(draftKeyForRoom, drafts.open(draftKeyForRoom))
+                        if (result.ok) {
+                            onResult?.invoke(result)
+                            // B: Clear BOTH room-detail draft copies on send success so a second
+                            // editor eviction never resurfaces stale "sent" text via cache fallback.
+                            updateRoomDetailDraftCopies(roomId, "")
+                            val liveEditor = drafts.open(draftKeyForRoom)
+                            if (liveEditor !== editorAtSend) {
+                                // Evicted editor was reopened before send finished; bump revision so
+                                // any pending stale disk hydration cannot overwrite it back to "sent".
+                                drafts.edit(draftKeyForRoom, "")
+                                draftTouchRegistry.markTouched(draftKeyForRoom, drafts.open(draftKeyForRoom))
+                            }
+                        } else {
+                            onResult?.invoke(result)
+                            val liveEditor = drafts.open(draftKeyForRoom)
+                            if (liveEditor !== editorAtSend && editorAtSend != null) {
+                                drafts.edit(draftKeyForRoom, editorAtSend.value)
+                            }
+                            val restoredEditor = drafts.open(draftKeyForRoom)
+                            val restoredBounded = SystemShareIntentPolicy.clampComposerDraft(restoredEditor.value)
+                            draftTouchRegistry.recordWrite(draftKeyForRoom, restoredEditor, restoredBounded)
+                            updateRoomDetailDraftCopies(roomId, restoredBounded)
                         }
-                    }
-                } else if (!result.ok && expectedVer != null) {
-                    if (draftTouchRegistry.isCurrentVersion(draftKeyForRoom, expectedVer)) {
-                        onResult?.invoke(result)
-                        val liveEditor = drafts.open(draftKeyForRoom)
-                        if (liveEditor !== editorAtSend && editorAtSend != null) {
-                            drafts.edit(draftKeyForRoom, editorAtSend.value)
-                        }
-                        val restoredEditor = drafts.open(draftKeyForRoom)
-                        draftTouchRegistry.recordWrite(draftKeyForRoom, restoredEditor, restoredEditor.value)
                     }
                 }
             } else {
@@ -4530,7 +4562,9 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                     touchRegistry = draftTouchRegistry,
                     cachedFallback = cachedFallback,
                     readPersisted = { key ->
-                        withContext(Dispatchers.IO) {
+                        // A: Execute cold share disk reads on the EXACT SAME serial draftIoDispatcher
+                        // as ScopedDrafts writes so queued LRU eviction flushes complete first.
+                        withContext(draftIoDispatcher) {
                             runCatching { draftStoreReader.get(key)?.decodeToString() }.getOrNull()
                         }
                     },
