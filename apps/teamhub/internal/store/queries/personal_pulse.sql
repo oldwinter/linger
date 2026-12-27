@@ -1101,14 +1101,25 @@ VALUES (
     sqlc.arg(now_at)::timestamptz
 )
 ON CONFLICT (tenant_id, owner_actor_id, topic_key) DO UPDATE
-SET entity_anchors = excluded.entity_anchors,
+SET entity_anchors = CASE
+        WHEN excluded.reason = 'curation_mute'
+             AND personal_pulse_suppressions.reason IN ('dismissed', 'exposure_fatigue', 'muted', 'not_interested')
+        THEN personal_pulse_suppressions.entity_anchors
+        ELSE excluded.entity_anchors
+    END,
     reason = CASE
-        WHEN personal_pulse_suppressions.reason = 'dismissed' AND excluded.reason = 'curation_mute'
+        WHEN excluded.reason = 'curation_mute'
+             AND personal_pulse_suppressions.reason IN ('dismissed', 'exposure_fatigue', 'muted', 'not_interested')
         THEN personal_pulse_suppressions.reason
         ELSE excluded.reason
     END,
     exposure_count = GREATEST(personal_pulse_suppressions.exposure_count, excluded.exposure_count),
-    suppressed_until = GREATEST(personal_pulse_suppressions.suppressed_until, excluded.suppressed_until),
+    suppressed_until = CASE
+        WHEN excluded.reason = 'curation_mute'
+             AND personal_pulse_suppressions.reason IN ('dismissed', 'exposure_fatigue', 'muted', 'not_interested')
+        THEN personal_pulse_suppressions.suppressed_until
+        ELSE GREATEST(personal_pulse_suppressions.suppressed_until, excluded.suppressed_until)
+    END,
     updated_at = excluded.updated_at
 RETURNING
     id,

@@ -1219,6 +1219,74 @@ func TestV2EngineRound2ClosureMatrixPostgres(t *testing.T) {
 		t.Fatalf("P2-3 violation: unmuted topic still suppressed (reason=%q)", reason)
 	}
 
+	// --- [R3 P2-1] Preserves active 2-edition exposure_fatigue (7-day cooldown) across UpdateCuration mute -> unmute ---
+	fatigueTopic := "Quarterly Capacity Review"
+	fatigueSig := computeSemanticTopicSignature(fatigueTopic, nil, nil)
+	fatigueCard := []MomentItem{{
+		Key:            "moment:fatigue_r3",
+		Title:          fatigueTopic,
+		TopicSignature: fatigueSig,
+		EntityAnchors:  []string{"topic:capacity_r3"},
+	}}
+	// Two consecutive editions with zero interaction -> exposure_count=2, reason='exposure_fatigue', ~7-day cooldown.
+	svc.recordEditionTopicExposures(ctx, tenantID, actorID, fatigueCard, exhaustedAt)
+	svc.recordEditionTopicExposures(ctx, tenantID, actorID, fatigueCard, exhaustedAt.Add(time.Minute))
+
+	var origReason string
+	var origCount int
+	var origUntil time.Time
+	if err := pool.QueryRow(ctx, `SELECT reason, exposure_count, suppressed_until FROM public.personal_pulse_suppressions
+		WHERE tenant_id = $1 AND owner_actor_id = $2 AND topic_key = $3`,
+		tenantID, actorID, fatigueSig).Scan(&origReason, &origCount, &origUntil); err != nil {
+		t.Fatalf("R3 setup query exposure_fatigue row failed: %v", err)
+	}
+	if origReason != "exposure_fatigue" || origCount != 2 || !origUntil.After(exhaustedAt.AddDate(0, 0, 5)) {
+		t.Fatalf("R3 setup expected active 7-day exposure_fatigue row, got reason=%q count=%d until=%v", origReason, origCount, origUntil)
+	}
+
+	// Mute the fatigued topic in curation -> row MUST stay exposure_fatigue with its original 7-day suppressed_until!
+	muteFatigued := []string{fatigueTopic}
+	if _, err := svc.UpdateCuration(ctx, tenantID, actorID, UpdateCurationInput{MutedTopics: &muteFatigued}); err != nil {
+		t.Fatalf("R3 UpdateCuration(mute fatigued topic) failed: %v", err)
+	}
+	var afterMuteReason string
+	var afterMuteCount int
+	var afterMuteUntil time.Time
+	if err := pool.QueryRow(ctx, `SELECT reason, exposure_count, suppressed_until FROM public.personal_pulse_suppressions
+		WHERE tenant_id = $1 AND owner_actor_id = $2 AND topic_key = $3`,
+		tenantID, actorID, fatigueSig).Scan(&afterMuteReason, &afterMuteCount, &afterMuteUntil); err != nil {
+		t.Fatalf("R3 query after mute failed: %v", err)
+	}
+	if afterMuteReason != "exposure_fatigue" || afterMuteCount != 2 || !afterMuteUntil.Equal(origUntil) {
+		t.Fatalf("R3 P2-1 violation: UpdateCuration mute mutated exposure_fatigue row! got reason=%q count=%d until=%v want reason=exposure_fatigue count=2 until=%v",
+			afterMuteReason, afterMuteCount, afterMuteUntil, origUntil)
+	}
+
+	// Unmute the fatigued topic -> DeleteStalePersonalPulseCurationMutes MUST NOT delete the exposure_fatigue row!
+	if _, err := svc.UpdateCuration(ctx, tenantID, actorID, UpdateCurationInput{MutedTopics: &emptyMute}); err != nil {
+		t.Fatalf("R3 UpdateCuration(unmute fatigued topic) failed: %v", err)
+	}
+	var afterUnmuteReason string
+	var afterUnmuteCount int
+	var afterUnmuteUntil time.Time
+	if err := pool.QueryRow(ctx, `SELECT reason, exposure_count, suppressed_until FROM public.personal_pulse_suppressions
+		WHERE tenant_id = $1 AND owner_actor_id = $2 AND topic_key = $3`,
+		tenantID, actorID, fatigueSig).Scan(&afterUnmuteReason, &afterUnmuteCount, &afterUnmuteUntil); err != nil {
+		t.Fatalf("R3 P2-1 violation: unmuting erased exposure_fatigue row! err=%v", err)
+	}
+	if afterUnmuteReason != "exposure_fatigue" || afterUnmuteCount != 2 || !afterUnmuteUntil.Equal(origUntil) {
+		t.Fatalf("R3 P2-1 violation: exposure_fatigue row altered after unmute! got reason=%q count=%d until=%v want reason=exposure_fatigue count=2 until=%v",
+			afterUnmuteReason, afterUnmuteCount, afterUnmuteUntil, origUntil)
+	}
+	r3Fabric, err := svc.loadContextFabric(ctx, tenantID, actorID, "en", "", refDay, refDay.Add(24*time.Hour), exhaustedAt.Add(2*time.Minute))
+	if err != nil {
+		t.Fatalf("R3 loadContextFabric after unmute failed: %v", err)
+	}
+	r3Gate := buildSuppressionGate(r3Fabric, exhaustedAt.Add(2*time.Minute))
+	if sup, reason := r3Gate.IsSuppressed(fatigueSig, nil, fatigueTopic, "", ""); !sup || reason != "exposure_fatigue" {
+		t.Fatalf("R3 P2-1 violation: expected active exposure_fatigue suppression preserved after unmute, got sup=%v reason=%q", sup, reason)
+	}
+
 	// --- [P1-4] Honest error propagation on enqueue failure and feedback suppression DB failure ---
 	svc.SetSynthesisEnqueuer(&failingEnqueuer{err: errors.New("river queue unavailable")})
 	if err := svc.enqueueOwnerSynthesis(ctx, SynthesisJobRequest{
