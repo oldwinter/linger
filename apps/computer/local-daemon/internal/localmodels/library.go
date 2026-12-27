@@ -186,8 +186,12 @@ type Library struct {
 	publishMu sync.Mutex
 	// wg counts the goroutines Close waits for. Every Add happens under mu
 	// after checking closed, so none races with Close's Wait.
-	wg        sync.WaitGroup
-	mu        sync.Mutex
+	wg sync.WaitGroup
+	mu sync.Mutex
+	// closing is set atomically at the entry of Close before acquiring mu so
+	// pre-start critical sections holding mu observe an incoming close before
+	// spawning a subprocess.
+	closing   atomic.Bool
 	closed    bool
 	closeDone chan struct{}
 	current   *wire.LocalModelsSnapshot
@@ -636,6 +640,7 @@ func (l *Library) Close() {
 	if l == nil {
 		return
 	}
+	l.closing.Store(true)
 	l.mu.Lock()
 	if l.closed {
 		done := l.closeDone
@@ -714,7 +719,7 @@ func (l *Library) hasAnySource() bool {
 func (l *Library) track(n int) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.closed {
+	if l.closed || l.closing.Load() {
 		return false
 	}
 	l.wg.Add(n)
@@ -728,7 +733,7 @@ var closedRefusal = wire.LocalModelActionRefusal{Code: CodeToolFailed, Detail: "
 var stoppingRefusal = wire.LocalModelActionRefusal{Code: CodeToolFailed, Detail: "local models are stopping"}
 
 func (l *Library) launchRefusalLocked(gen uint64) *wire.LocalModelActionRefusal {
-	if l.closed {
+	if l.closed || l.closing.Load() {
 		refusal := closedRefusal
 		return &refusal
 	}
@@ -746,7 +751,7 @@ func (l *Library) checkLaunchAllowed(gen uint64) *wire.LocalModelActionRefusal {
 }
 
 func (l *Library) enterPreLaunchLocked() (context.Context, uint64, *wire.LocalModelActionRefusal) {
-	if l.closed {
+	if l.closed || l.closing.Load() {
 		refusal := closedRefusal
 		return nil, 0, &refusal
 	}
@@ -3597,7 +3602,7 @@ func (l *Library) waitForLoadReservationAndUnload(ctx context.Context, modelID, 
 			return false
 		}
 		l.mu.Lock()
-		if l.closed {
+		if l.closed || l.closing.Load() {
 			l.mu.Unlock()
 			return false
 		}

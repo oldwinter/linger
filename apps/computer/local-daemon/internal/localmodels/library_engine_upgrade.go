@@ -325,7 +325,7 @@ func (l *Library) publishEngineUpgradeSnapshot(immediate bool) {
 	func() {
 		l.mu.Lock()
 		defer l.mu.Unlock()
-		if l.closed || l.current == nil || !l.current.Available {
+		if l.closed || l.closing.Load() || l.current == nil || !l.current.Available {
 			return
 		}
 		l.advanceObservedAtLocked()
@@ -857,8 +857,22 @@ func (l *Library) invokeEngineUpgradeAfterCmdPrepareHook(action Action) {
 	}
 }
 
+// engineUpgradeAfterFinalScanHooks lets package tests synchronously run a
+// callback while launchEngineUpgradeJob holds l.mu right after its final
+// pre-start row scan and immediately before the final closing/context check
+// and cmd.Start(). Callbacks must not acquire l.mu.
+var engineUpgradeAfterFinalScanHooks sync.Map
+
+func (l *Library) invokeEngineUpgradeAfterFinalScanHook(action Action) {
+	if raw, ok := engineUpgradeAfterFinalScanHooks.Load(l); ok {
+		if hook, ok := raw.(func(Action)); ok && hook != nil {
+			hook(action)
+		}
+	}
+}
+
 func (l *Library) engineUpgradePreStartRefusalLocked(launchCtx context.Context, modelID string, gen uint64) (refusal *wire.LocalModelActionRefusal, blockedReason string, blocked bool) {
-	if l.closed {
+	if l.closed || l.closing.Load() {
 		r := closedRefusal
 		return &r, "", false
 	}
@@ -875,10 +889,22 @@ func (l *Library) engineUpgradePreStartRefusalLocked(launchCtx context.Context, 
 	}
 	if l.current != nil && l.current.Available {
 		if row := l.rowLocked(func(model wire.LocalModel) bool { return model.ID == modelID }); row != nil {
+			if l.closed || l.closing.Load() || (l.ctx != nil && l.ctx.Err() != nil) {
+				r := closedRefusal
+				return &r, "", false
+			}
 			if r := engineUpgradeBlockedRefusal(row); r != nil {
 				return r, row.EngineUpdate.BlockedReason, true
 			}
 		}
+	}
+	if l.closed || l.closing.Load() || (l.ctx != nil && l.ctx.Err() != nil) {
+		r := closedRefusal
+		return &r, "", false
+	}
+	if launchCtx != nil && launchCtx.Err() != nil {
+		r := stoppingRefusal
+		return &r, "", false
 	}
 	return nil, "", false
 }
@@ -1052,18 +1078,18 @@ func (l *Library) launchEngineUpgradeJob(launchCtx context.Context, action Actio
 	l.mu.Lock()
 	earlyRefusal, earlyBlockedReason, earlyBlocked := l.engineUpgradePreStartRefusalLocked(launchCtx, action.Model, gen)
 	if earlyRefusal != nil {
-		if earlyBlocked && opts.fromDeferred {
+		if earlyBlocked && opts.fromDeferred && !l.closed && !l.closing.Load() {
 			l.recordEngineUpgradeFailureLocked(action.Model, earlyRefusal.Code, earlyRefusal.Detail)
 		}
 		releaseOwnedLocked()
-		if opts.fromDeferred && !l.closed && l.current != nil && l.current.Available {
+		if opts.fromDeferred && !l.closed && !l.closing.Load() && l.current != nil && l.current.Available {
 			l.applyEngineUpgradeOverlaysLocked(l.current)
 			l.signalLocked()
 		}
 	}
 	l.mu.Unlock()
 	if earlyRefusal != nil {
-		if opts.fromDeferred {
+		if opts.fromDeferred && !l.closing.Load() {
 			l.publishEngineUpgradeSnapshot(true)
 		}
 		answer.give(earlyRefusal)
@@ -1085,12 +1111,12 @@ func (l *Library) launchEngineUpgradeJob(launchCtx context.Context, action Actio
 	if tool == nil || !tool.installed() {
 		l.mu.Lock()
 		releaseOwnedLocked()
-		if opts.fromDeferred && !l.closed && l.current != nil && l.current.Available {
+		if opts.fromDeferred && !l.closed && !l.closing.Load() && l.current != nil && l.current.Available {
 			l.applyEngineUpgradeOverlaysLocked(l.current)
 			l.signalLocked()
 		}
 		l.mu.Unlock()
-		if opts.fromDeferred {
+		if opts.fromDeferred && !l.closing.Load() {
 			l.publishEngineUpgradeSnapshot(true)
 		}
 		answer.give(&wire.LocalModelActionRefusal{Code: CodeToolNotInstalled})
@@ -1100,17 +1126,17 @@ func (l *Library) launchEngineUpgradeJob(launchCtx context.Context, action Actio
 	if err != nil {
 		refusal := &wire.LocalModelActionRefusal{Code: CodeToolFailed, Detail: "the Computer could not start localmodels"}
 		l.mu.Lock()
-		if opts.fromDeferred {
+		if opts.fromDeferred && !l.closed && !l.closing.Load() {
 			l.recordEngineUpgradeFailureLocked(action.Model, "UNKNOWN_ERROR", refusal.Detail)
 		}
 		releaseOwnedLocked()
-		if opts.fromDeferred && !l.closed && l.current != nil && l.current.Available {
+		if opts.fromDeferred && !l.closed && !l.closing.Load() && l.current != nil && l.current.Available {
 			l.applyEngineUpgradeOverlaysLocked(l.current)
 			l.signalLocked()
 		}
 		l.mu.Unlock()
 		slog.Warn("local_models.engine_upgrade_output_failed", "model", action.Model, "error", err)
-		if opts.fromDeferred {
+		if opts.fromDeferred && !l.closing.Load() {
 			l.publishEngineUpgradeSnapshot(true)
 		}
 		answer.give(refusal)
@@ -1135,23 +1161,37 @@ func (l *Library) launchEngineUpgradeJob(launchCtx context.Context, action Actio
 	)
 	l.mu.Lock()
 	finalRefusal, finalBlockedReason, finalBlocked = l.engineUpgradePreStartRefusalLocked(launchCtx, action.Model, gen)
+	l.invokeEngineUpgradeAfterFinalScanHook(action)
+	if finalRefusal == nil {
+		// Re-check atomic closing and cancellation right after the row scan and
+		// immediately before cmd.Start() so a Close() already blocked on l.mu
+		// never lets this launch spawn a subprocess.
+		switch {
+		case l.closing.Load() || l.closed || (l.ctx != nil && l.ctx.Err() != nil):
+			r := closedRefusal
+			finalRefusal = &r
+		case launchCtx != nil && launchCtx.Err() != nil:
+			r := stoppingRefusal
+			finalRefusal = &r
+		}
+	}
 	if finalRefusal != nil {
-		if finalBlocked && opts.fromDeferred {
+		if finalBlocked && opts.fromDeferred && !l.closed && !l.closing.Load() {
 			l.recordEngineUpgradeFailureLocked(action.Model, finalRefusal.Code, finalRefusal.Detail)
 		}
 		releaseOwnedLocked()
-		if opts.fromDeferred && !l.closed && l.current != nil && l.current.Available {
+		if opts.fromDeferred && !l.closed && !l.closing.Load() && l.current != nil && l.current.Available {
 			l.applyEngineUpgradeOverlaysLocked(l.current)
 			l.signalLocked()
 		}
 	} else {
 		startErr = cmd.Start()
 		if startErr != nil {
-			if opts.fromDeferred {
+			if opts.fromDeferred && !l.closed && !l.closing.Load() {
 				l.recordEngineUpgradeFailureLocked(action.Model, "UNKNOWN_ERROR", "the Computer could not start localmodels")
 			}
 			releaseOwnedLocked()
-			if opts.fromDeferred && !l.closed && l.current != nil && l.current.Available {
+			if opts.fromDeferred && !l.closed && !l.closing.Load() && l.current != nil && l.current.Available {
 				l.applyEngineUpgradeOverlaysLocked(l.current)
 				l.signalLocked()
 			}
@@ -1172,7 +1212,7 @@ func (l *Library) launchEngineUpgradeJob(launchCtx context.Context, action Actio
 
 	if finalRefusal != nil {
 		cleanupOutput()
-		if opts.fromDeferred {
+		if opts.fromDeferred && !l.closing.Load() {
 			l.publishEngineUpgradeSnapshot(true)
 		}
 		answer.give(finalRefusal)
@@ -1191,7 +1231,7 @@ func (l *Library) launchEngineUpgradeJob(launchCtx context.Context, action Actio
 		cleanupOutput()
 		slog.Warn("local_models.engine_upgrade_start_failed", "model", action.Model, "error", startErr)
 		refusal := &wire.LocalModelActionRefusal{Code: CodeToolFailed, Detail: "the Computer could not start localmodels"}
-		if opts.fromDeferred {
+		if opts.fromDeferred && !l.closing.Load() {
 			l.publishEngineUpgradeSnapshot(true)
 		}
 		answer.give(refusal)

@@ -734,12 +734,10 @@ func (l *Library) superviseReloadJob(
 				}) {
 					callbackPanicked = true
 				}
-			} else {
-				if invokeHookSafely("local_models.reload_progress_panic", action.Model, func() {
-					l.progress(event)
-				}) {
-					callbackPanicked = true
-				}
+			} else if invokeHookSafely("local_models.reload_progress_panic", action.Model, func() {
+				l.progress(event)
+			}) {
+				callbackPanicked = true
 			}
 		case "result":
 			ev := event
