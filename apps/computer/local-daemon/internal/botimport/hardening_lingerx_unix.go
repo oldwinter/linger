@@ -17,9 +17,23 @@ func isSymlinkLoopErr(err error) bool {
 }
 
 func hasMultipleHardLinks(info os.FileInfo) bool {
+	if info == nil {
+		return true
+	}
 	st, ok := info.Sys().(*syscall.Stat_t)
 	if !ok || st == nil {
 		return true
 	}
 	return st.Nlink > 1
+}
+
+func hasMultipleHardLinksPreOpen(info os.FileInfo) bool {
+	return hasMultipleHardLinks(info)
+}
+
+func verifyOpenedFileHandle(_ *os.File, info os.FileInfo) error {
+	if hasMultipleHardLinks(info) {
+		return ErrHardlinkBlocked
+	}
+	return nil
 }

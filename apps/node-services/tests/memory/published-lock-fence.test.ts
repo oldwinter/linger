@@ -76,10 +76,18 @@ it.each(["retire", "rename case"])(
   "does not %s a page after losing the directory lock",
   async (operation) => {
     const { root, file } = await fixture("guide.md");
-    const access = fs.access.bind(fs);
+    const readdir = fs.readdir.bind(fs);
     let compromised = false;
-    vi.spyOn(fs, "access").mockImplementation(async (target, mode) => {
-      await access(target, mode);
+    vi.spyOn(fs, "readdir").mockImplementation((async (
+      target: Parameters<typeof fs.readdir>[0],
+      options?: Parameters<typeof fs.readdir>[1],
+    ) => {
+      const entries = await (
+        readdir as (
+          dir: Parameters<typeof fs.readdir>[0],
+          opts?: Parameters<typeof fs.readdir>[1],
+        ) => Promise<unknown>
+      )(target, options);
       if (
         !compromised &&
         String(target) === path.join(root, "alice/memory/knowledge")
@@ -87,7 +95,8 @@ it.each(["retire", "rename case"])(
         compromised = true;
         locks.compromised(new Error("lock ownership lost"));
       }
-    });
+      return entries;
+    }) as typeof fs.readdir);
     const pages = operation === "retire" ? [] : [replacement];
     await expect(
       publishMemoryWiki(root, "alice", pages, new Map()),

@@ -581,7 +581,16 @@ func (l *Library) scrapeEngineTelemetry(ctx context.Context, selected *OMLXBacke
 	sort.Slice(merged, func(i, j int) bool { return merged[i].ID < merged[j].ID })
 	snapshot.Models = merged
 
-	snapshot.OMLX = aggregateOMLXRuntimeStatus(backendStatuses, merged)
+	var omlxStallTimeout time.Duration
+	for _, backend := range omlxBackends {
+		if backend != nil {
+			if st := backend.Config().StallTimeout; st > 0 {
+				omlxStallTimeout = st
+				break
+			}
+		}
+	}
+	snapshot.OMLX = aggregateOMLXRuntimeStatus(backendStatuses, merged, omlxStallTimeout)
 	if l != nil {
 		snapshot.HostMemory = l.collectHostMemoryTelemetry(omlxBackends, merged)
 	}
@@ -672,7 +681,7 @@ func ProbeOMLXEngineTelemetry(ctx context.Context, cfg OMLXConfig) (EngineOMLXRu
 	if cfg.HTTPClient == nil {
 		defer client.CloseIdleConnections()
 	}
-	return probeOMLXEndpointTelemetry(ctx, client, status, baseURL, apiKey, guard)
+	return probeOMLXEndpointTelemetry(ctx, client, status, baseURL, apiKey, guard, cfg.StallTimeout)
 }
 
 func probeOMLXBackendTelemetry(ctx context.Context, backend *OMLXBackend, sharedClient *http.Client) (EngineOMLXRuntimeStatus, []EngineModelTelemetry) {
@@ -698,7 +707,7 @@ func probeOMLXBackendTelemetry(ctx context.Context, backend *OMLXBackend, shared
 	if cfg.HTTPClient != nil {
 		client = wrapEngineTelemetryClient(cfg.HTTPClient)
 	}
-	return probeOMLXEndpointTelemetry(ctx, client, status, backend.BaseURL(), backend.apiKey, guard)
+	return probeOMLXEndpointTelemetry(ctx, client, status, backend.BaseURL(), backend.apiKey, guard, cfg.StallTimeout)
 }
 
 func probeOMLXEndpointTelemetry(
@@ -707,6 +716,7 @@ func probeOMLXEndpointTelemetry(
 	status EngineOMLXRuntimeStatus,
 	baseURL, apiKey string,
 	guard OMLXMemoryGuard,
+	stallTimeout time.Duration,
 ) (EngineOMLXRuntimeStatus, []EngineModelTelemetry) {
 	if validatedLoopbackURL(baseURL) == "" {
 		status.Reason = OMLXHealthReasonInvalidEndpoint
@@ -799,9 +809,13 @@ func probeOMLXEndpointTelemetry(
 	wg.Wait()
 
 	if slotsPiece.omlxActivity != nil {
-		copied := *slotsPiece.omlxActivity
-		status.Activity = &copied
-		if copied.ActiveRequests > 0 && copied.OldestActiveSeconds >= defaultOMLXStallTimeout.Seconds() {
+		copied := cloneOMLXActivitySnapshot(slotsPiece.omlxActivity)
+		status.Activity = copied
+		// Single-scrape telemetry must only flag a stall from explicit
+		// executing-request idle age; wall-clock OldestActiveSeconds is
+		// informational elapsed duration and must not false-trigger on healthy
+		// >60s generations.
+		if isOMLXActivityExplicitlyStalled(*copied, stallTimeout) {
 			status.Stalled = true
 			status.Healthy = false
 			status.Reason = OMLXHealthReasonActivityStalled
@@ -1023,7 +1037,7 @@ func (l *Library) collectHostMemoryTelemetry(omlxBackends []*OMLXBackend, models
 	}
 }
 
-func aggregateOMLXRuntimeStatus(statuses []EngineOMLXRuntimeStatus, models []EngineModelTelemetry) *EngineOMLXRuntimeStatus {
+func aggregateOMLXRuntimeStatus(statuses []EngineOMLXRuntimeStatus, models []EngineModelTelemetry, stallTimeout time.Duration) *EngineOMLXRuntimeStatus {
 	for i := range statuses {
 		if statuses[i].Healthy {
 			copied := statuses[i]
@@ -1039,6 +1053,9 @@ func aggregateOMLXRuntimeStatus(statuses []EngineOMLXRuntimeStatus, models []Eng
 	if len(statuses) > 0 {
 		copied := statuses[0]
 		return &copied
+	}
+	if stallTimeout <= 0 {
+		stallTimeout = defaultOMLXStallTimeout
 	}
 	var summary *EngineOMLXRuntimeStatus
 	for i := range models {
@@ -1061,8 +1078,7 @@ func aggregateOMLXRuntimeStatus(statuses []EngineOMLXRuntimeStatus, models []Eng
 				summary.Stats = &copied
 			}
 			if summary.Activity == nil && m.OMLX.Activity != nil {
-				copied := *m.OMLX.Activity
-				summary.Activity = &copied
+				summary.Activity = cloneOMLXActivitySnapshot(m.OMLX.Activity)
 			}
 		}
 		if m.SlotsAvailable || m.MetricsAvailable {
@@ -1070,6 +1086,11 @@ func aggregateOMLXRuntimeStatus(statuses []EngineOMLXRuntimeStatus, models []Eng
 			summary.Healthy = true
 			summary.Reason = OMLXHealthReasonOK
 		}
+	}
+	if summary != nil && summary.Healthy && summary.Activity != nil && isOMLXActivityExplicitlyStalled(*summary.Activity, stallTimeout) {
+		summary.Stalled = true
+		summary.Healthy = false
+		summary.Reason = OMLXHealthReasonActivityStalled
 	}
 	return summary
 }
@@ -1703,8 +1724,7 @@ func buildOMLXModelTelemetry(
 		}
 	}
 	if activity != nil {
-		copied := *activity
-		meta.Activity = &copied
+		meta.Activity = cloneOMLXActivitySnapshot(activity)
 	}
 	return meta
 }

@@ -2,7 +2,7 @@ import { weeklySourceCatalog } from "./report-source-references.js";
 import { weeklyReportSchema } from "./weekly-report.js";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { writeJsonFile, writeTextFile } from "./fs-utils.js";
+import { writeAtomicJsonFile, writeTextFile } from "./fs-utils.js";
 import { weeklyUpdateDir, type CliOptions } from "./options.js";
 import { promptRoot } from "./paths.js";
 import {
@@ -102,7 +102,7 @@ export async function writeWeeklyPrompt(
   const outputPath = weeklyLlmOutputPath(options, collection.memorySubjectKey);
   const rendered = await renderWeeklyPrompt(collection, subject);
   await writeTextFile(promptPath, rendered.prompt);
-  await writeJsonFile(schemaPath, weeklyReportSchema());
+  await writeAtomicJsonFile(schemaPath, weeklyReportSchema());
   return {
     promptPath,
     schemaPath,

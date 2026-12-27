@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
 )
 
 // windowsWindowIdentity captures OS-level process, class, owner, and hosted
@@ -36,6 +38,7 @@ type windowsWindowIdentity struct {
 var (
 	windowsInspectWindow           = windowsInspectWindowOS
 	windowsProcessExeBase          = windowsProcessExeBaseOS
+	windowsProcessAUMID            = windowsProcessAUMIDOS
 	windowsPostDialogOK            = windowsPostDialogOKOS
 	windowsSystemDirectory         = windowsSystemDirectoryOS
 	windowsEnumerateVisibleWindows = windowsEnumerateVisibleWindowsOS
@@ -272,12 +275,23 @@ func normalizeWindowsAppToken(raw string) string {
 	if s == "" {
 		return ""
 	}
-	if strings.ContainsAny(s, `/\`) {
-		s = strings.ToLower(filepath.Base(strings.ReplaceAll(s, `\`, `/`)))
+	if base := permission.NormalizeWindowsAppPathBase(s); base != "" {
+		s = strings.ToLower(base)
 	}
 	s = strings.TrimSuffix(s, ":")
-	s = strings.TrimSuffix(s, ".exe")
-	s = strings.TrimSuffix(s, ".app")
+	for {
+		trimmed := strings.TrimRight(s, ". \t")
+		switch {
+		case strings.HasSuffix(trimmed, ".exe"):
+			s = strings.TrimSuffix(trimmed, ".exe")
+		case strings.HasSuffix(trimmed, ".app"):
+			s = strings.TrimSuffix(trimmed, ".app")
+		default:
+			s = trimmed
+			goto stripSeparators
+		}
+	}
+stripSeparators:
 	var b strings.Builder
 	b.Grow(len(s))
 	for _, r := range s {
@@ -290,9 +304,12 @@ func normalizeWindowsAppToken(raw string) string {
 }
 
 func resolveCanonicalWindowsAppSpec(raw string) *canonicalWindowsAppSpec {
-	trimmed := strings.TrimSpace(raw)
+	trimmed := strings.Trim(strings.TrimSpace(raw), `"'`)
 	if trimmed == "" {
 		return nil
+	}
+	if aumid := permission.ExtractWindowsShellAppsFolderAUMID(trimmed); aumid != "" {
+		trimmed = aumid
 	}
 	lowerRaw := strings.ToLower(trimmed)
 	// Strip URI path/query suffixes for scheme invocations such as ms-settings:about.
@@ -314,6 +331,45 @@ func resolveCanonicalWindowsAppSpec(raw string) *canonicalWindowsAppSpec {
 		}
 	}
 	return nil
+}
+
+// windowsCanonicalSpecDesktopCandidates returns the canonical AUMIDs and
+// executable targets associated with spec so blocklist checks share the same
+// alias table as buildWindowsLaunchAttempts.
+func windowsCanonicalSpecDesktopCandidates(spec *canonicalWindowsAppSpec) []*permission.Desktop {
+	if spec == nil {
+		return nil
+	}
+	var out []*permission.Desktop
+	for _, aumid := range []string{spec.aumid, spec.fallbackAUMID} {
+		if trimmed := strings.TrimSpace(aumid); trimmed != "" {
+			out = append(out, &permission.Desktop{
+				AUMID:          trimmed,
+				SkipPerAppGate: true,
+			})
+		}
+	}
+	if winPath := strings.TrimSpace(spec.resolveWin32Path()); winPath != "" {
+		if base := permission.NormalizeWindowsAppPathBase(winPath); base != "" {
+			out = append(out, &permission.Desktop{
+				App:            base,
+				ProcessName:    base,
+				ExeBase:        base,
+				SkipPerAppGate: true,
+			})
+		}
+	}
+	for _, exe := range spec.exeNames {
+		if trimmed := strings.TrimSpace(exe); trimmed != "" {
+			out = append(out, &permission.Desktop{
+				App:            trimmed,
+				ProcessName:    trimmed,
+				ExeBase:        trimmed,
+				SkipPerAppGate: true,
+			})
+		}
+	}
+	return out
 }
 
 func isApplicationFrameHostName(name string) bool {
@@ -703,6 +759,15 @@ func (c *cuaSession) listVisibleWindowsSnapshot(ctx context.Context, pid int64, 
 func (c *cuaSession) callWindowsLaunchApp(ctx context.Context, arguments map[string]any) (json.RawMessage, error) {
 	selector := windowsLaunchSelector(arguments)
 	spec := resolveCanonicalWindowsAppSpec(selector)
+	attempts := buildWindowsLaunchAttempts(arguments, spec)
+
+	if c.op != nil {
+		// Defense-in-depth: verify both the caller payload and every expanded
+		// launch attempt before touching list_windows or dispatching launch_app.
+		if blockErr := c.op.checkBlockedWindowsLaunchAttempts(ctx, arguments, attempts); blockErr != nil {
+			return nil, blockErr
+		}
+	}
 
 	preExisting := map[int64]bool{}
 	if selector != "" {
@@ -715,7 +780,6 @@ func (c *cuaSession) callWindowsLaunchApp(ctx context.Context, arguments map[str
 		}
 	}
 
-	attempts := buildWindowsLaunchAttempts(arguments, spec)
 	var result json.RawMessage
 	var err error
 	for _, attempt := range attempts {

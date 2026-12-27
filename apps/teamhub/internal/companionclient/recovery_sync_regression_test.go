@@ -511,6 +511,12 @@ func TestAutoSyncSchedulerConvergesTwoDevicesWithoutPingPongAndRespectsAirGap(t 
 	adapterA.set("wiki/notes/auto.md", []byte("# Unsynced Local Edit A\n"))
 	lockA.Unlock()
 	time.Sleep(4 * autoSyncInterval)
+	cloud.mu.Lock()
+	commitsAfterDisable := len(cloud.commits[recov.VaultID])
+	cloud.mu.Unlock()
+	if commitsAfterDisable != 2 {
+		t.Fatalf("expected commits to stay at 2 while Device A SyncEnabled=false, got %d", commitsAfterDisable)
+	}
 	if got := adapterB.snapshot()["wiki/notes/auto.md"]; got != "# Auto Sync v2 from B\n" {
 		t.Fatalf("Device B saw edit while Device A SyncEnabled=false: %q", got)
 	}
@@ -521,6 +527,227 @@ func TestAutoSyncSchedulerConvergesTwoDevicesWithoutPingPongAndRespectsAirGap(t 
 	}
 	if n := svcB.RunAutoSyncOnce(ctx); n != 0 {
 		t.Fatalf("RunAutoSyncOnce under AirGapped synced %d accounts, want 0", n)
+	}
+}
+
+type blockingAutoSyncTargetRepo struct {
+	*MemoryRepository
+	mu            sync.Mutex
+	onListTargets func([]SyncTarget)
+}
+
+func (r *blockingAutoSyncTargetRepo) setOnListTargets(fn func([]SyncTarget)) {
+	r.mu.Lock()
+	r.onListTargets = fn
+	r.mu.Unlock()
+}
+
+func (r *blockingAutoSyncTargetRepo) ListAutoSyncTargets(ctx context.Context) ([]SyncTarget, error) {
+	targets, err := r.MemoryRepository.ListAutoSyncTargets(ctx)
+	if err != nil {
+		return nil, err
+	}
+	r.mu.Lock()
+	hook := r.onListTargets
+	r.mu.Unlock()
+	if hook != nil {
+		hook(targets)
+	}
+	return targets, nil
+}
+
+// TestAutoSyncDisableRaceAfterTargetListingIssuesZeroRequests reproduces the
+// race where RunAutoSyncOnce lists an eligible account before acquiring the
+// per-account sync lock, and UpdateConfig disables SyncEnabled (or enables
+// AirGapped) plus a local edit lands before the waiting pass acquires the lock.
+// The locked pass must re-check live state and emit zero outbound requests,
+// zero commit advances, and never upload the post-disable edit to Device B.
+func TestAutoSyncDisableRaceAfterTargetListingIssuesZeroRequests(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name           string
+		disableInput   UpdateConfigInput
+		wantLockedErr  error
+		postDisableVal string
+	}{
+		{
+			name:           "SyncEnabled=false after target listing",
+			disableInput:   UpdateConfigInput{SyncEnabled: boolPtr(false)},
+			wantLockedErr:  nil,
+			postDisableVal: "# Post-Disable Local Edit A\n",
+		},
+		{
+			name:           "AirGapped=true after target listing",
+			disableInput:   UpdateConfigInput{AirGapped: boolPtr(true)},
+			wantLockedErr:  ErrAirGapped,
+			postDisableVal: "# Post-AirGap Local Edit A\n",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			cloud := newMockCompanionCloud(t)
+			box := testBox(t)
+
+			repoA := &blockingAutoSyncTargetRepo{MemoryRepository: NewMemoryRepository()}
+			adapterA := newMemorySyncAdapter("wiki", SyncFile{
+				Path:      "wiki/notes/auto.md",
+				Content:   []byte("# Auto Sync v1\n"),
+				UpdatedAt: time.Now().UTC(),
+			})
+			svcA := NewService(repoA, box, Options{
+				Adapters:                     []SyncSourceAdapter{adapterA},
+				ExtraEntitlementPubKey:       map[string][]byte{cloud.entitlementKid: cloud.entitlementPub},
+				AllowPrivateEndpointsForTest: true,
+				DeriveWrappingKeyForTest:     fastTestDeriveWrappingKey,
+			})
+			if _, err := svcA.UpdateConfig(ctx, "ten_race", "acct_a", UpdateConfigInput{
+				EndpointURL: strPtr(cloud.server.URL),
+				Mode:        strPtr(ModeSelfHosted),
+				SyncEnabled: boolPtr(true),
+			}); err != nil {
+				t.Fatalf("Device A UpdateConfig: %v", err)
+			}
+			if _, err := svcA.Authenticate(ctx, "ten_race", "acct_a", AuthInput{
+				Action:   "login",
+				Email:    "race@example.com",
+				Password: "password1234",
+			}); err != nil {
+				t.Fatalf("Device A Authenticate: %v", err)
+			}
+			recov, err := svcA.SetupRecoveryPhrase(ctx, "ten_race", "acct_a", RecoveryPhraseInput{Action: "generate"})
+			if err != nil {
+				t.Fatalf("Device A generate: %v", err)
+			}
+
+			adapterB := newMemorySyncAdapter("wiki")
+			svcB := NewService(NewMemoryRepository(), box, Options{
+				Adapters:                     []SyncSourceAdapter{adapterB},
+				ExtraEntitlementPubKey:       map[string][]byte{cloud.entitlementKid: cloud.entitlementPub},
+				AllowPrivateEndpointsForTest: true,
+				DeriveWrappingKeyForTest:     fastTestDeriveWrappingKey,
+			})
+			if _, err := svcB.UpdateConfig(ctx, "ten_race", "acct_b", UpdateConfigInput{
+				EndpointURL: strPtr(cloud.server.URL),
+				Mode:        strPtr(ModeSelfHosted),
+				SyncEnabled: boolPtr(true),
+			}); err != nil {
+				t.Fatalf("Device B UpdateConfig: %v", err)
+			}
+			if _, err := svcB.Authenticate(ctx, "ten_race", "acct_b", AuthInput{
+				Action:   "login",
+				Email:    "race@example.com",
+				Password: "password1234",
+			}); err != nil {
+				t.Fatalf("Device B Authenticate: %v", err)
+			}
+			if _, err := svcB.SetupRecoveryPhrase(ctx, "ten_race", "acct_b", RecoveryPhraseInput{
+				Action:   "unlock",
+				Mnemonic: recov.Mnemonic,
+			}); err != nil {
+				t.Fatalf("Device B unlock: %v", err)
+			}
+
+			// Converge both devices through commit 2 (v1 from A, v2 from B).
+			if n := svcA.RunAutoSyncOnce(ctx); n != 1 {
+				t.Fatalf("Device A initial RunAutoSyncOnce = %d, want 1", n)
+			}
+			if n := svcB.RunAutoSyncOnce(ctx); n != 1 {
+				t.Fatalf("Device B pull v1 RunAutoSyncOnce = %d, want 1", n)
+			}
+			adapterB.set("wiki/notes/auto.md", []byte("# Auto Sync v2 from B\n"))
+			if n := svcB.RunAutoSyncOnce(ctx); n != 1 {
+				t.Fatalf("Device B push v2 RunAutoSyncOnce = %d, want 1", n)
+			}
+			if n := svcA.RunAutoSyncOnce(ctx); n != 1 {
+				t.Fatalf("Device A pull v2 RunAutoSyncOnce = %d, want 1", n)
+			}
+			cloud.mu.Lock()
+			commitsBefore := len(cloud.commits[recov.VaultID])
+			cloud.mu.Unlock()
+			if commitsBefore != 2 {
+				t.Fatalf("commits before disable race = %d, want 2", commitsBefore)
+			}
+
+			// Pause Device A's RunAutoSyncOnce right after ListAutoSyncTargets
+			// returns acct_a and before it acquires acct_a's per-account lock.
+			listedCh := make(chan struct{}, 1)
+			releaseCh := make(chan struct{})
+			var pauseOnce sync.Once
+			repoA.setOnListTargets(func(targets []SyncTarget) {
+				for _, target := range targets {
+					if target.TenantID == "ten_race" && target.AccountID == "acct_a" {
+						pauseOnce.Do(func() {
+							listedCh <- struct{}{}
+							<-releaseCh
+						})
+					}
+				}
+			})
+
+			syncedCh := make(chan int, 1)
+			go func() {
+				syncedCh <- svcA.RunAutoSyncOnce(ctx)
+			}()
+
+			select {
+			case <-listedCh:
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for RunAutoSyncOnce to list acct_a")
+			}
+
+			// Disable sync on Device A and write a post-disable local edit under
+			// Device A's sync lock before releasing the already-listed pass.
+			if _, err := svcA.UpdateConfig(ctx, "ten_race", "acct_a", tc.disableInput); err != nil {
+				t.Fatalf("UpdateConfig disable on A: %v", err)
+			}
+			lockA := svcA.syncLockFor("ten_race", "acct_a")
+			lockA.Lock()
+			adapterA.set("wiki/notes/auto.md", []byte(tc.postDisableVal))
+			lockA.Unlock()
+
+			requestsBeforeRelease := cloud.requests.Load()
+			close(releaseCh)
+
+			select {
+			case syncedCount := <-syncedCh:
+				if syncedCount != 0 {
+					t.Fatalf("already-listed RunAutoSyncOnce synced %d accounts after disable, want 0", syncedCount)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for paused RunAutoSyncOnce to complete")
+			}
+
+			if gotReq := cloud.requests.Load(); gotReq != requestsBeforeRelease {
+				t.Fatalf("Device A issued %d outbound cloud requests after disable, want 0", gotReq-requestsBeforeRelease)
+			}
+			cloud.mu.Lock()
+			commitsAfter := len(cloud.commits[recov.VaultID])
+			cloud.mu.Unlock()
+			if commitsAfter != commitsBefore {
+				t.Fatalf("vault commits advanced %d -> %d after disable, want no advance", commitsBefore, commitsAfter)
+			}
+
+			// Direct locked path must also honor live disabled/air-gapped state with 0 requests.
+			lockA.Lock()
+			_, didSync, lockedErr := svcA.autoSyncWithLockHeld(ctx, "ten_race", "acct_a")
+			lockA.Unlock()
+			if didSync || !errors.Is(lockedErr, tc.wantLockedErr) {
+				t.Fatalf("autoSyncWithLockHeld after disable = (didSync=%v, err=%v), want (false, %v)", didSync, lockedErr, tc.wantLockedErr)
+			}
+			if gotReq := cloud.requests.Load(); gotReq != requestsBeforeRelease {
+				t.Fatalf("direct autoSyncWithLockHeld issued %d requests after disable, want 0", gotReq-requestsBeforeRelease)
+			}
+
+			// Device B syncing afterwards must never see Device A's post-disable edit.
+			_ = svcB.RunAutoSyncOnce(ctx)
+			if got := adapterB.snapshot()["wiki/notes/auto.md"]; got != "# Auto Sync v2 from B\n" {
+				t.Fatalf("Device B received Device A post-disable edit: got %q, want %q", got, "# Auto Sync v2 from B\n")
+			}
+		})
 	}
 }
 
