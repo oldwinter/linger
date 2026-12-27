@@ -1172,3 +1172,111 @@ describe("ArtifactFolders ZIP download & reveal", () => {
     expect(b).toEqual(a);
   });
 });
+
+describe("ArtifactFiles offline export & session-scoped reveal", () => {
+  it("saves exported bytes atomically without clobbering and reveals only session-saved paths", async () => {
+    const root = await makeTempDir("linger-artifact-export-");
+    const downloadsDir = path.join(root, "downloads");
+    const showItemInFolder = vi.fn();
+    const renderHtmlToPdf = vi.fn(
+      async () =>
+        new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x34]),
+    );
+    const host = new ArtifactFiles({
+      cacheRoot: path.join(root, "cache"),
+      downloadsDir,
+      platform: "darwin",
+      resolveServerUrl: () => "http://127.0.0.1:3000",
+      fetchFile: async () => new Response("unused", { status: 200 }),
+      openPath: async () => "",
+      renderHtmlToPdf,
+      showItemInFolder,
+    });
+
+    const first = await host.saveExportedFile({
+      bytes: new TextEncoder().encode("PK\x03\x04docx-payload"),
+      filename: "../../report.docx",
+      format: "docx",
+    });
+    expect(first.ok).toBe(true);
+    if (!first.ok) throw new Error("expected ok");
+    expect(path.basename(first.path)).toBe("report.docx");
+
+    // Second save with same name must not clobber the first file.
+    const second = await host.saveExportedFile({
+      bytes: new TextEncoder().encode("PK\x03\x04docx-payload-2"),
+      filename: "report.docx",
+      format: "docx",
+    });
+    expect(second.ok).toBe(true);
+    if (!second.ok) throw new Error("expected ok");
+    expect(path.basename(second.path)).toBe("report (1).docx");
+
+    // Revealing a newly exported file succeeds via showItemInFolder.
+    const revealed = await host.revealExportedFile(first.path);
+    expect(revealed).toEqual({
+      ok: true,
+      path: first.path,
+      redownloaded: false,
+    });
+    expect(showItemInFolder).toHaveBeenCalledWith(first.path);
+
+    // Arbitrary paths never saved in this session MUST be rejected.
+    const outsideFile = path.join(root, "secret.txt");
+    await fs.writeFile(outsideFile, "secret", "utf8");
+    const rejected = await host.revealExportedFile(outsideFile);
+    expect(rejected).toEqual({ code: "INVALID_REQUEST", ok: false });
+
+    // Offline HTML-to-PDF uses injected network-blocked renderer and saves .pdf.
+    const pdfRes = await host.exportHtmlToPdf({
+      filename: "summary.pdf",
+      html: "<!doctype html><html><body><h1>Summary</h1></body></html>",
+    });
+    expect(pdfRes.ok).toBe(true);
+    if (!pdfRes.ok) throw new Error("expected ok");
+    expect(path.basename(pdfRes.path)).toBe("summary.pdf");
+    expect(renderHtmlToPdf).toHaveBeenCalledOnce();
+    expect(await host.revealExportedFile(pdfRes.path)).toEqual({
+      ok: true,
+      path: pdfRes.path,
+      redownloaded: false,
+    });
+  });
+
+  it("rejects empty payloads, unknown formats, and disposed hosts on export", async () => {
+    const root = await makeTempDir("linger-artifact-export-invalid-");
+    const host = new ArtifactFiles({
+      cacheRoot: path.join(root, "cache"),
+      downloadsDir: path.join(root, "downloads"),
+      platform: "darwin",
+      resolveServerUrl: () => "http://127.0.0.1:3000",
+      fetchFile: async () => new Response("unused", { status: 200 }),
+      openPath: async () => "",
+      showItemInFolder: vi.fn(),
+    });
+
+    expect(
+      await host.saveExportedFile({
+        bytes: new Uint8Array(0),
+        filename: "empty.md",
+        format: "md",
+      }),
+    ).toEqual({ code: "INVALID_REQUEST", ok: false });
+
+    expect(
+      await host.exportHtmlToPdf({
+        filename: "no-renderer.pdf",
+        html: "<p>hello</p>",
+      }),
+    ).toEqual({ code: "NOT_AVAILABLE", ok: false });
+
+    host.dispose();
+    expect(
+      await host.saveExportedFile({
+        bytes: new Uint8Array([1, 2, 3]),
+        filename: "after-dispose.md",
+        format: "md",
+      }),
+    ).toEqual({ code: "NOT_AVAILABLE", ok: false });
+  });
+});
