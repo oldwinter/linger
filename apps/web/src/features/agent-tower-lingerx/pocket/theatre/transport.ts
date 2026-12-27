@@ -438,16 +438,20 @@ export function transport(
   const observer = new ResizeObserver(resize);
   if (stage) observer.observe(canvas);
   else film.src = filmUrl;
-  const visibility = () => {
-    if (!canPlay()) lose();
-    else paint();
-  };
+  function syncVisibility(entries: IntersectionObserverEntry[] = []) {
+    if (signal.aborted) return;
+    // A single delivery can contain a whole trip offscreen and back.
+    // Preserve the interruption, then redraw at the final visibility without
+    // restarting playback or accepting a pending wake from the previous run.
+    visible = entries.at(-1)?.isIntersecting ?? visible;
+    const active = canPlay();
+    if (!active || entries.some((entry) => !entry.isIntersecting)) lose();
+    if (active) paint();
+  }
+  const visibility = () => syncVisibility();
   const intersection =
     typeof IntersectionObserver === "function"
-      ? new IntersectionObserver(([entry]) => {
-          visible = !!entry?.isIntersecting;
-          visibility();
-        })
+      ? new IntersectionObserver(syncVisibility)
       : undefined;
   intersection?.observe(stage ? canvas : film);
   window.addEventListener("blur", lose, { signal });
