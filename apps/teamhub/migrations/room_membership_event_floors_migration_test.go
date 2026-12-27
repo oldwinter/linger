@@ -9,17 +9,17 @@ import (
 func TestRoomMembershipEventFloorsMigrationUpAndDown(t *testing.T) {
 	t.Parallel()
 
-	raw, err := os.ReadFile("01049_room_membership_event_floors.sql")
+	raw, err := os.ReadFile("01050_room_membership_event_floors.sql")
 	if err != nil {
-		t.Fatalf("read 01049_room_membership_event_floors.sql: %v", err)
+		t.Fatalf("read 01050_room_membership_event_floors.sql: %v", err)
 	}
 	content := string(raw)
 	upPart, downPart, ok := strings.Cut(content, "-- +goose Down")
 	if !ok {
-		t.Fatal("01049_room_membership_event_floors.sql missing -- +goose Down section")
+		t.Fatal("01050_room_membership_event_floors.sql missing -- +goose Down section")
 	}
 	if !strings.Contains(upPart, "-- +goose Up") {
-		t.Fatal("01049_room_membership_event_floors.sql missing -- +goose Up header")
+		t.Fatal("01050_room_membership_event_floors.sql missing -- +goose Up header")
 	}
 
 	for _, needle := range []string{

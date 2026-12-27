@@ -11,7 +11,7 @@ import (
 	"github.com/pressly/goose/v3"
 )
 
-// TestRoomMembershipEventFloorsMigration verifies migration 01049 against real
+// TestRoomMembershipEventFloorsMigration verifies migration 01050 against real
 // PostgreSQL data:
 //   - One-time backfill records the conservative upgrade watermark
 //     coalesce(max(room_seq), 0) for pre-upgrade direct Rooms and live
@@ -20,9 +20,9 @@ import (
 //   - Post-upgrade INSERT into room_members automatically snapshots live
 //     direct + child Thread floors via room_members_record_event_floors, and
 //     DELETE cascades cleanly.
-//   - goose DownTo 1048 cleanly removes table, trigger, and function while
+//   - goose DownTo 1049 cleanly removes table, trigger, and function while
 //     keeping lock_room_member_write_scope functional.
-//   - goose UpTo 1049 reapplies cleanly and idempotently.
+//   - goose UpTo 1050 reapplies cleanly and idempotently.
 func TestRoomMembershipEventFloorsMigration(t *testing.T) {
 	ctx := context.Background()
 	databaseURL := newEmptyDatabase(t, "room_membership_event_floors")
@@ -31,8 +31,8 @@ func TestRoomMembershipEventFloorsMigration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := provider.UpTo(ctx, 1048); err != nil {
-		t.Fatalf("goose UpTo 1048: %v", err)
+	if _, err := provider.UpTo(ctx, 1049); err != nil {
+		t.Fatalf("goose UpTo 1049: %v", err)
 	}
 
 	pool, err := pgxpool.New(ctx, databaseURL)
@@ -45,16 +45,16 @@ func TestRoomMembershipEventFloorsMigration(t *testing.T) {
 	// Threads, pre-existing membership with an old joined_at, and Room Events
 	// whose occurred_at is AFTER joined_at (clock-inverted / post-join).
 	const (
-		tenantID       = "ten_mig_1049"
-		ownerID        = "act_owner_1049"
-		agentPreID     = "act_agent_pre_1049"
-		agentPostID    = "act_agent_post_1049"
-		parentRoomID   = "room_parent_1049"
-		childLiveID    = "room_child_live_1049"
-		childEmptyID   = "room_child_empty_1049"
-		childDeletedID = "room_child_deleted_1049"
-		epochPre       = "ep_pre_1049"
-		epochPost      = "ep_post_1049"
+		tenantID       = "ten_mig_1050"
+		ownerID        = "act_owner_1050"
+		agentPreID     = "act_agent_pre_1050"
+		agentPostID    = "act_agent_post_1050"
+		parentRoomID   = "room_parent_1050"
+		childLiveID    = "room_child_live_1050"
+		childEmptyID   = "room_child_empty_1050"
+		childDeletedID = "room_child_deleted_1050"
+		epochPre       = "ep_pre_1050"
+		epochPost      = "ep_post_1050"
 	)
 
 	mustExec := func(label, sql string, args ...any) {
@@ -68,8 +68,8 @@ func TestRoomMembershipEventFloorsMigration(t *testing.T) {
 		INSERT INTO public.actors (id, tenant_id, kind, display_name, handle)
 		VALUES
 			($1, $4, 'human', 'Owner', NULL),
-			($2, $4, 'agent', 'Agent Pre', 'agent_pre_1049'),
-			($3, $4, 'agent', 'Agent Post', 'agent_post_1049')
+			($2, $4, 'agent', 'Agent Pre', 'agent_pre_1050'),
+			($3, $4, 'agent', 'Agent Post', 'agent_post_1050')
 	`, ownerID, agentPreID, agentPostID, tenantID)
 
 	mustExec("seed parent room", `
@@ -80,17 +80,17 @@ func TestRoomMembershipEventFloorsMigration(t *testing.T) {
 	mustExec("seed root messages", `
 		INSERT INTO public.messages (id, tenant_id, room_id, author_actor_id, body, segments)
 		VALUES
-			('msg_root_live_1049', $1, $2, $3, 'root live', '[{"type":"text","content":"root live"}]'::jsonb),
-			('msg_root_empty_1049', $1, $2, $3, 'root empty', '[{"type":"text","content":"root empty"}]'::jsonb),
-			('msg_root_del_1049', $1, $2, $3, 'root del', '[{"type":"text","content":"root del"}]'::jsonb)
+			('msg_root_live_1050', $1, $2, $3, 'root live', '[{"type":"text","content":"root live"}]'::jsonb),
+			('msg_root_empty_1050', $1, $2, $3, 'root empty', '[{"type":"text","content":"root empty"}]'::jsonb),
+			('msg_root_del_1050', $1, $2, $3, 'root del', '[{"type":"text","content":"root del"}]'::jsonb)
 	`, tenantID, parentRoomID, ownerID)
 
 	mustExec("seed child threads", `
 		INSERT INTO public.rooms (id, tenant_id, name, created_by_actor_id, next_room_seq, parent_room_id, root_message_id)
 		VALUES
-			($1, $4, 'Live Child Thread', $5, 2, $6, 'msg_root_live_1049'),
-			($2, $4, 'Empty Child Thread', $5, 0, $6, 'msg_root_empty_1049'),
-			($3, $4, 'Deleted Child Thread', $5, 1, $6, 'msg_root_del_1049')
+			($1, $4, 'Live Child Thread', $5, 2, $6, 'msg_root_live_1050'),
+			($2, $4, 'Empty Child Thread', $5, 0, $6, 'msg_root_empty_1050'),
+			($3, $4, 'Deleted Child Thread', $5, 1, $6, 'msg_root_del_1050')
 	`, childLiveID, childEmptyID, childDeletedID, tenantID, ownerID, parentRoomID)
 
 	mustExec("soft-delete deleted child thread", `
@@ -189,12 +189,12 @@ func TestRoomMembershipEventFloorsMigration(t *testing.T) {
 		return out
 	}
 
-	assertSchema(false, "at 1048 before UpTo 1049")
+	assertSchema(false, "at 1049 before UpTo 1050")
 
-	if _, err := provider.UpTo(ctx, 1049); err != nil {
-		t.Fatalf("goose UpTo 1049: %v", err)
+	if _, err := provider.UpTo(ctx, 1050); err != nil {
+		t.Fatalf("goose UpTo 1050: %v", err)
 	}
-	assertSchema(true, "after UpTo 1049")
+	assertSchema(true, "after UpTo 1050")
 
 	// Backfill MUST use conservative upgrade watermark (parent=3, childLive=2,
 	// childEmpty=0) regardless of occurred_at > joined_at, and exclude soft-deleted child.
@@ -243,27 +243,27 @@ func TestRoomMembershipEventFloorsMigration(t *testing.T) {
 	}
 
 	// Down migration must cleanly drop schema and restore lock_room_member_write_scope.
-	if _, err := provider.DownTo(ctx, 1048); err != nil {
-		t.Fatalf("goose DownTo 1048: %v", err)
+	if _, err := provider.DownTo(ctx, 1049); err != nil {
+		t.Fatalf("goose DownTo 1049: %v", err)
 	}
-	assertSchema(false, "after DownTo 1048")
+	assertSchema(false, "after DownTo 1049")
 
 	// Verify restored lock_room_member_write_scope still succeeds on INSERT/DELETE.
-	mustExec("insert membership after DownTo 1048", `
+	mustExec("insert membership after DownTo 1049", `
 		INSERT INTO public.room_members (
 			room_id, tenant_id, actor_id, role, added_by_actor_id, membership_epoch_id
 		)
-		VALUES ($1, $2, $3, 'member', $4, 'ep_down_check_1049')
+		VALUES ($1, $2, $3, 'member', $4, 'ep_down_check_1050')
 	`, parentRoomID, tenantID, agentPostID, ownerID)
-	mustExec("delete membership after DownTo 1048", `
+	mustExec("delete membership after DownTo 1049", `
 		DELETE FROM public.room_members WHERE room_id = $1 AND actor_id = $2
 	`, parentRoomID, agentPostID)
 
-	// Reapplying UpTo 1049 must be idempotent and backfill the latest watermarks.
-	if _, err := provider.UpTo(ctx, 1049); err != nil {
-		t.Fatalf("reapply goose UpTo 1049: %v", err)
+	// Reapplying UpTo 1050 must be idempotent and backfill the latest watermarks.
+	if _, err := provider.UpTo(ctx, 1050); err != nil {
+		t.Fatalf("reapply goose UpTo 1050: %v", err)
 	}
-	assertSchema(true, "after reapply UpTo 1049")
+	assertSchema(true, "after reapply UpTo 1050")
 
 	reappliedFloors := readFloors(epochPre)
 	if len(reappliedFloors) != 3 ||
