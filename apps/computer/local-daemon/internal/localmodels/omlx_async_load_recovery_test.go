@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -4959,5 +4960,678 @@ func TestOMLXReconciliationSharesSingleFlightPollCapOnUncooperativeTransport(t *
 		waitFor(t, "blocked unload drain GET exited after release", func() bool {
 			return activeBlockedGets.Load() == 0
 		})
+	})
+}
+
+func TestOMLXManagedSamePortRestartCarriesUnsettledCancelUnloadFence(t *testing.T) {
+	t.Run("http_202_unsettled_cancel_unload_fences_replacement_until_restart", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+		defer cancel()
+
+		b := startFakeManagedOMLXBackendEnv(t, map[string]string{
+			"LINGER_FAKE_OMLX_TWO_MODELS": "1",
+			"LINGER_FAKE_OMLX_HOLD_LOAD":  "2",
+			"GORACE":                      "atexit_sleep_ms=0",
+		})
+		b.mu.Lock()
+		b.cfg.AsyncLoadTimeout = 80 * time.Millisecond
+		b.loadPollInterval = 10 * time.Millisecond
+		b.mu.Unlock()
+
+		snap, _, err := b.Snapshot(ctx, time.Now())
+		if err != nil || len(snap.Models) != 2 {
+			t.Fatalf("initial snapshot: err=%v models=%+v", err, snap.Models)
+		}
+		modelA := snap.Models[0].ID
+		modelB := snap.Models[1].ID
+		if err := b.UnloadModel(ctx, modelA); err != nil {
+			t.Fatalf("initial unload A: %v", err)
+		}
+		if err := b.UnloadModel(ctx, modelB); err != nil {
+			t.Fatalf("initial unload B: %v", err)
+		}
+		gen1, _ := b.ProcessGenerationAndExited()
+		if gen1 != 1 {
+			t.Fatalf("initial generation = %d, want 1", gen1)
+		}
+
+		var (
+			emulateDualUnsupported atomic.Bool
+			holdCancelUnload       atomic.Bool
+		)
+		emulateDualUnsupported.Store(true)
+		holdCancelUnload.Store(true)
+		cancelUnloadEntered := make(chan struct{})
+		cancelUnloadRelease := make(chan struct{})
+		commitQueuedUnload := make(chan struct{})
+		queuedUnloadCommitted := make(chan struct{})
+		markCancelEntered := sync.OnceFunc(func() { close(cancelUnloadEntered) })
+		releaseCancelUnload := sync.OnceFunc(func() { close(cancelUnloadRelease) })
+		commitQueuedUnloadOnce := sync.OnceFunc(func() { close(commitQueuedUnload) })
+		markQueuedUnloadCommitted := sync.OnceFunc(func() { close(queuedUnloadCommitted) })
+		defer func() {
+			releaseCancelUnload()
+			commitQueuedUnloadOnce()
+		}()
+
+		baseTransport := b.client.Transport
+		if baseTransport == nil {
+			baseTransport = http.DefaultTransport
+		}
+		b.client = &http.Client{
+			Timeout: 10 * time.Second,
+			Transport: r12RoundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if emulateDualUnsupported.Load() {
+					switch r.URL.Path {
+					case "/v1/models/status", "/admin/api/models":
+						return &http.Response{
+							Request:    r,
+							StatusCode: http.StatusNotFound,
+							Body:       http.NoBody,
+						}, nil
+					case "/v1/models":
+						return &http.Response{
+							Request:    r,
+							StatusCode: http.StatusOK,
+							Body:       io.NopCloser(bytes.NewBufferString(`{"data":[]}`)),
+						}, nil
+					}
+				}
+				if strings.HasSuffix(r.URL.Path, "/unload") && holdCancelUnload.CompareAndSwap(true, false) {
+					markCancelEntered()
+					<-cancelUnloadRelease
+					// Emulate the same-port replacement server queueing the delayed
+					// gen-1 cancel-unload asynchronously and replying HTTP 202.
+					fwdReq := r.Clone(context.Background())
+					go func() {
+						defer markQueuedUnloadCommitted()
+						<-commitQueuedUnload
+						resp, rtErr := baseTransport.RoundTrip(fwdReq)
+						if rtErr == nil && resp != nil && resp.Body != nil {
+							_, _ = io.Copy(io.Discard, resp.Body)
+							_ = resp.Body.Close()
+						}
+					}()
+					return &http.Response{
+						Request:    r,
+						StatusCode: http.StatusAccepted,
+						Body:       io.NopCloser(bytes.NewBufferString(`{}`)),
+					}, nil
+				}
+				return baseTransport.RoundTrip(r)
+			}),
+		}
+
+		// Trigger gen-1 HTTP 202 async load + dual-unsupported cancel-unload POST.
+		if err := b.LoadModel(ctx, modelA); !errors.Is(err, errOMLXStatusUnsupported) {
+			t.Fatalf("gen-1 LoadModel(A) = %v, want errOMLXStatusUnsupported", err)
+		}
+		select {
+		case <-cancelUnloadEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("gen-1 cancel-unload POST never entered transport")
+		}
+
+		// Managed same-port restart (gen 1 -> 2 -> 3) while gen-1 cancel-unload is in flight.
+		emulateDualUnsupported.Store(false)
+		if err := b.Stop(ctx); err != nil {
+			t.Fatalf("Stop gen 1: %v", err)
+		}
+		b.mu.Lock()
+		delete(b.startEnv, "LINGER_FAKE_OMLX_HOLD_LOAD")
+		env := b.startEnv
+		b.mu.Unlock()
+		if err := b.Start(ctx, env); err != nil {
+			t.Fatalf("Start gen 3 on same port: %v", err)
+		}
+		waitFor(t, "gen 3 healthy on same port", func() bool {
+			c, cCancel := context.WithTimeout(ctx, time.Second)
+			defer cCancel()
+			return b.Healthy(c)
+		})
+		gen3, _ := b.ProcessGenerationAndExited()
+		if gen3 != 3 {
+			t.Fatalf("restarted generation = %d, want 3", gen3)
+		}
+		waitForZeroAsyncLoadTrackers(t)
+
+		b.mu.Lock()
+		cancelSeqBefore := b.latestCancelUnloadSeqLocked(modelA, modelA)
+		b.mu.Unlock()
+
+		// Hammer concurrent gen-3 LoadModel(modelA) calls right across the HTTP 202
+		// return to prove zero window between releasing inflightCancelUnloads and
+		// recording the unsettled cancel fence on gen 3.
+		var (
+			stopHammer atomic.Bool
+			wg         sync.WaitGroup
+		)
+		hammerErrCh := make(chan string, 64)
+		for range 4 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for !stopHammer.Load() {
+					if loadErr := b.LoadModel(ctx, modelA); !errors.Is(loadErr, ErrOMLXAsyncLoadUnconfirmed) {
+						select {
+						case hammerErrCh <- fmt.Sprintf("concurrent gen-3 LoadModel(A) = %v, want ErrOMLXAsyncLoadUnconfirmed", loadErr):
+						default:
+						}
+						return
+					}
+				}
+			}()
+		}
+
+		releaseCancelUnload()
+		waitFor(t, "in-flight cancel-unload HTTP 202 returned", func() bool {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			return len(b.inflightCancelUnloads) == 0
+		})
+		stopHammer.Store(true)
+		wg.Wait()
+		select {
+		case hammerErr := <-hammerErrCh:
+			t.Fatal(hammerErr)
+		default:
+		}
+
+		// Gen 3 MUST keep modelA fenced after HTTP 202 returned, with 0 load POSTs.
+		b.mu.Lock()
+		stillFenced := b.hasPendingCancelUnloadLocked(modelA, modelA, gen3)
+		cancelSeqAfter := b.latestCancelUnloadSeqLocked(modelA, modelA)
+		b.mu.Unlock()
+		if !stillFenced {
+			t.Fatal("gen-3 cancel-unload fence dropped after HTTP 202 return")
+		}
+		if cancelSeqAfter <= cancelSeqBefore {
+			t.Fatalf("cancelUnloadSeq did not advance: before=%d after=%d", cancelSeqBefore, cancelSeqAfter)
+		}
+		if err := b.LoadModel(ctx, modelA); !errors.Is(err, ErrOMLXAsyncLoadUnconfirmed) {
+			t.Fatalf("gen-3 LoadModel(A) after HTTP 202 = %v, want ErrOMLXAsyncLoadUnconfirmed", err)
+		}
+		if err := b.UnloadModel(ctx, modelA); !errors.Is(err, ErrOMLXAsyncLoadUnconfirmed) {
+			t.Fatalf("gen-3 UnloadModel(A) after HTTP 202 = %v, want ErrOMLXAsyncLoadUnconfirmed", err)
+		}
+		if got := fakeOMLXLoadPosts(t, b); got != 0 {
+			t.Fatalf("gen-3 load POSTs while modelA fenced after HTTP 202 = %d, want 0", got)
+		}
+		if _, _, err := b.Snapshot(ctx, time.Now()); err != nil {
+			t.Fatalf("gen-3 Snapshot while modelA fenced: %v", err)
+		}
+		if err := b.LoadModel(ctx, modelA); !errors.Is(err, ErrOMLXAsyncLoadUnconfirmed) {
+			t.Fatalf("gen-3 LoadModel(A) after Snapshot = %v, want ErrOMLXAsyncLoadUnconfirmed", err)
+		}
+		if got := fakeOMLXLoadPosts(t, b); got != 0 {
+			t.Fatalf("gen-3 load POSTs after Snapshot while modelA fenced = %d, want 0", got)
+		}
+
+		// Sibling model on gen 3 MUST remain unblocked.
+		if err := b.UnloadModel(ctx, modelB); err != nil {
+			t.Fatalf("gen-3 UnloadModel(B) blocked by modelA HTTP 202 fence: %v", err)
+		}
+		if err := b.LoadModel(ctx, modelB); err != nil {
+			t.Fatalf("gen-3 LoadModel(B) blocked by modelA HTTP 202 fence: %v", err)
+		}
+		loadsAfterModelB := fakeOMLXLoadPosts(t, b)
+
+		// Let the queued unload commit on gen 3 and verify modelA flips idle while
+		// remaining fenced for gen 3's lifetime (zero extra load POSTs).
+		commitQueuedUnloadOnce()
+		select {
+		case <-queuedUnloadCommitted:
+		case <-time.After(5 * time.Second):
+			t.Fatal("queued HTTP 202 unload never committed on gen 3")
+		}
+		afterCommitSnap, _, err := b.Snapshot(ctx, time.Now())
+		if err != nil {
+			t.Fatalf("gen-3 Snapshot after queued unload committed: %v", err)
+		}
+		if row := modelState(afterCommitSnap, modelA); row == nil || row.State != "idle" {
+			t.Fatalf("gen-3 modelA state after queued unload committed = %+v, want idle", row)
+		}
+		if err := b.LoadModel(ctx, modelA); !errors.Is(err, ErrOMLXAsyncLoadUnconfirmed) {
+			t.Fatalf("gen-3 LoadModel(A) after queued unload committed = %v, want ErrOMLXAsyncLoadUnconfirmed", err)
+		}
+		if got := fakeOMLXLoadPosts(t, b); got != loadsAfterModelB {
+			t.Fatalf("unexpected gen-3 load POST while fenced: before=%d after=%d", loadsAfterModelB, got)
+		}
+
+		// Replacement process restart (gen 3 -> 4 -> 5) cleanly clears gen 3's
+		// unsettled cancel-unload fence so modelA loads and stays loaded.
+		if err := b.Stop(ctx); err != nil {
+			t.Fatalf("Stop gen 3: %v", err)
+		}
+		if err := b.Start(ctx, env); err != nil {
+			t.Fatalf("Start gen 5 on same port: %v", err)
+		}
+		waitFor(t, "gen 5 healthy on same port", func() bool {
+			c, cCancel := context.WithTimeout(ctx, time.Second)
+			defer cCancel()
+			return b.Healthy(c)
+		})
+		gen5, _ := b.ProcessGenerationAndExited()
+		if gen5 != 5 {
+			t.Fatalf("post-recovery generation = %d, want 5", gen5)
+		}
+		b.mu.Lock()
+		fencedGen5 := b.hasPendingCancelUnloadLocked(modelA, modelA, gen5)
+		remainingCancels := len(b.cancelUnloads)
+		b.mu.Unlock()
+		if fencedGen5 || remainingCancels != 0 {
+			t.Fatalf("gen 5 unexpectedly retained cancel-unload fence: fenced=%v remaining=%d", fencedGen5, remainingCancels)
+		}
+		if err := b.UnloadModel(ctx, modelA); err != nil {
+			t.Fatalf("gen-5 UnloadModel(A) = %v, want nil", err)
+		}
+		if err := b.LoadModel(ctx, modelA); err != nil {
+			t.Fatalf("gen-5 LoadModel(A) = %v, want nil", err)
+		}
+		if got := fakeOMLXLoadPosts(t, b); got != 1 {
+			t.Fatalf("gen-5 load POSTs = %d, want 1", got)
+		}
+		finalSnap, _, err := b.Snapshot(ctx, time.Now())
+		if err != nil {
+			t.Fatalf("final gen-5 Snapshot: %v", err)
+		}
+		if row := modelState(finalSnap, modelA); row == nil || row.State != "loaded" {
+			t.Fatalf("final gen-5 modelA state = %+v, want loaded", row)
+		}
+	})
+
+	t.Run("eof_lost_response_cancel_unload_fences_replacement_until_process_exit", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+		defer cancel()
+
+		b := startFakeManagedOMLXBackendEnv(t, map[string]string{
+			"LINGER_FAKE_OMLX_TWO_MODELS": "1",
+			"LINGER_FAKE_OMLX_HOLD_LOAD":  "2",
+			"GORACE":                      "atexit_sleep_ms=0",
+		})
+		b.mu.Lock()
+		b.cfg.AsyncLoadTimeout = 80 * time.Millisecond
+		b.loadPollInterval = 10 * time.Millisecond
+		b.mu.Unlock()
+
+		snap, _, err := b.Snapshot(ctx, time.Now())
+		if err != nil || len(snap.Models) != 2 {
+			t.Fatalf("initial snapshot: err=%v models=%+v", err, snap.Models)
+		}
+		modelA := snap.Models[0].ID
+		modelB := snap.Models[1].ID
+		if err := b.UnloadModel(ctx, modelA); err != nil {
+			t.Fatalf("initial unload A: %v", err)
+		}
+		if err := b.UnloadModel(ctx, modelB); err != nil {
+			t.Fatalf("initial unload B: %v", err)
+		}
+		gen1, _ := b.ProcessGenerationAndExited()
+		if gen1 != 1 {
+			t.Fatalf("initial generation = %d, want 1", gen1)
+		}
+
+		var (
+			emulateDualUnsupported atomic.Bool
+			holdCancelUnload       atomic.Bool
+		)
+		emulateDualUnsupported.Store(true)
+		holdCancelUnload.Store(true)
+		cancelUnloadEntered := make(chan struct{})
+		cancelUnloadRelease := make(chan struct{})
+		commitQueuedUnload := make(chan struct{})
+		queuedUnloadCommitted := make(chan struct{})
+		markCancelEntered := sync.OnceFunc(func() { close(cancelUnloadEntered) })
+		releaseCancelUnload := sync.OnceFunc(func() { close(cancelUnloadRelease) })
+		commitQueuedUnloadOnce := sync.OnceFunc(func() { close(commitQueuedUnload) })
+		markQueuedUnloadCommitted := sync.OnceFunc(func() { close(queuedUnloadCommitted) })
+		defer func() {
+			releaseCancelUnload()
+			commitQueuedUnloadOnce()
+		}()
+
+		baseTransport := b.client.Transport
+		if baseTransport == nil {
+			baseTransport = http.DefaultTransport
+		}
+		b.client = &http.Client{
+			Timeout: 10 * time.Second,
+			Transport: r12RoundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if emulateDualUnsupported.Load() {
+					switch r.URL.Path {
+					case "/v1/models/status", "/admin/api/models":
+						return &http.Response{
+							Request:    r,
+							StatusCode: http.StatusNotFound,
+							Body:       http.NoBody,
+						}, nil
+					case "/v1/models":
+						return &http.Response{
+							Request:    r,
+							StatusCode: http.StatusOK,
+							Body:       io.NopCloser(bytes.NewBufferString(`{"data":[]}`)),
+						}, nil
+					}
+				}
+				if strings.HasSuffix(r.URL.Path, "/unload") && holdCancelUnload.CompareAndSwap(true, false) {
+					markCancelEntered()
+					<-cancelUnloadRelease
+					// Emulate the same-port replacement server queueing the delayed
+					// gen-1 cancel-unload and dropping the connection (EOF / lost response).
+					fwdReq := r.Clone(context.Background())
+					go func() {
+						defer markQueuedUnloadCommitted()
+						<-commitQueuedUnload
+						resp, rtErr := baseTransport.RoundTrip(fwdReq)
+						if rtErr == nil && resp != nil && resp.Body != nil {
+							_, _ = io.Copy(io.Discard, resp.Body)
+							_ = resp.Body.Close()
+						}
+					}()
+					return nil, io.EOF
+				}
+				return baseTransport.RoundTrip(r)
+			}),
+		}
+
+		// Trigger gen-1 HTTP 202 async load + dual-unsupported cancel-unload POST.
+		if err := b.LoadModel(ctx, modelA); !errors.Is(err, errOMLXStatusUnsupported) {
+			t.Fatalf("gen-1 LoadModel(A) = %v, want errOMLXStatusUnsupported", err)
+		}
+		select {
+		case <-cancelUnloadEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("gen-1 cancel-unload POST never entered transport")
+		}
+
+		// Managed same-port restart (gen 1 -> 2 -> 3) while gen-1 cancel-unload is in flight.
+		emulateDualUnsupported.Store(false)
+		if err := b.Stop(ctx); err != nil {
+			t.Fatalf("Stop gen 1: %v", err)
+		}
+		b.mu.Lock()
+		delete(b.startEnv, "LINGER_FAKE_OMLX_HOLD_LOAD")
+		env := b.startEnv
+		b.mu.Unlock()
+		if err := b.Start(ctx, env); err != nil {
+			t.Fatalf("Start gen 3 on same port: %v", err)
+		}
+		waitFor(t, "gen 3 healthy on same port", func() bool {
+			c, cCancel := context.WithTimeout(ctx, time.Second)
+			defer cCancel()
+			return b.Healthy(c)
+		})
+		gen3, _ := b.ProcessGenerationAndExited()
+		if gen3 != 3 {
+			t.Fatalf("restarted generation = %d, want 3", gen3)
+		}
+		waitForZeroAsyncLoadTrackers(t)
+
+		b.mu.Lock()
+		cancelSeqBefore := b.latestCancelUnloadSeqLocked(modelA, modelA)
+		b.mu.Unlock()
+
+		// Hammer concurrent gen-3 LoadModel(modelA) calls right across the EOF return
+		// to prove zero window between clearing inflightCancelUnloads and carrying
+		// the unsettled cancel fence into gen 3.
+		var (
+			stopHammer atomic.Bool
+			wg         sync.WaitGroup
+		)
+		hammerErrCh := make(chan string, 64)
+		for range 4 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for !stopHammer.Load() {
+					if loadErr := b.LoadModel(ctx, modelA); !errors.Is(loadErr, ErrOMLXAsyncLoadUnconfirmed) {
+						select {
+						case hammerErrCh <- fmt.Sprintf("concurrent gen-3 LoadModel(A) = %v, want ErrOMLXAsyncLoadUnconfirmed", loadErr):
+						default:
+						}
+						return
+					}
+				}
+			}()
+		}
+
+		releaseCancelUnload()
+		waitFor(t, "in-flight cancel-unload EOF returned", func() bool {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			return len(b.inflightCancelUnloads) == 0
+		})
+		stopHammer.Store(true)
+		wg.Wait()
+		select {
+		case hammerErr := <-hammerErrCh:
+			t.Fatal(hammerErr)
+		default:
+		}
+
+		// Gen 3 MUST keep modelA fenced after EOF returned, with 0 load POSTs.
+		b.mu.Lock()
+		stillFenced := b.hasPendingCancelUnloadLocked(modelA, modelA, gen3)
+		cancelSeqAfter := b.latestCancelUnloadSeqLocked(modelA, modelA)
+		b.mu.Unlock()
+		if !stillFenced {
+			t.Fatal("gen-3 cancel-unload fence dropped after EOF return")
+		}
+		if cancelSeqAfter <= cancelSeqBefore {
+			t.Fatalf("cancelUnloadSeq did not advance: before=%d after=%d", cancelSeqBefore, cancelSeqAfter)
+		}
+		if err := b.LoadModel(ctx, modelA); !errors.Is(err, ErrOMLXAsyncLoadUnconfirmed) {
+			t.Fatalf("gen-3 LoadModel(A) after EOF = %v, want ErrOMLXAsyncLoadUnconfirmed", err)
+		}
+		if err := b.UnloadModel(ctx, modelA); !errors.Is(err, ErrOMLXAsyncLoadUnconfirmed) {
+			t.Fatalf("gen-3 UnloadModel(A) after EOF = %v, want ErrOMLXAsyncLoadUnconfirmed", err)
+		}
+		if got := fakeOMLXLoadPosts(t, b); got != 0 {
+			t.Fatalf("gen-3 load POSTs while modelA fenced after EOF = %d, want 0", got)
+		}
+		if _, _, err := b.Snapshot(ctx, time.Now()); err != nil {
+			t.Fatalf("gen-3 Snapshot while modelA fenced: %v", err)
+		}
+		if err := b.LoadModel(ctx, modelA); !errors.Is(err, ErrOMLXAsyncLoadUnconfirmed) {
+			t.Fatalf("gen-3 LoadModel(A) after Snapshot = %v, want ErrOMLXAsyncLoadUnconfirmed", err)
+		}
+		if got := fakeOMLXLoadPosts(t, b); got != 0 {
+			t.Fatalf("gen-3 load POSTs after Snapshot while modelA fenced = %d, want 0", got)
+		}
+
+		// Sibling model on gen 3 MUST remain unblocked.
+		if err := b.UnloadModel(ctx, modelB); err != nil {
+			t.Fatalf("gen-3 UnloadModel(B) blocked by modelA EOF fence: %v", err)
+		}
+		if err := b.LoadModel(ctx, modelB); err != nil {
+			t.Fatalf("gen-3 LoadModel(B) blocked by modelA EOF fence: %v", err)
+		}
+		loadsAfterModelB := fakeOMLXLoadPosts(t, b)
+
+		// Commit the queued unload on gen 3 and verify modelA flips idle while
+		// staying fenced for gen 3's lifetime.
+		commitQueuedUnloadOnce()
+		select {
+		case <-queuedUnloadCommitted:
+		case <-time.After(5 * time.Second):
+			t.Fatal("queued EOF unload never committed on gen 3")
+		}
+		afterCommitSnap, _, err := b.Snapshot(ctx, time.Now())
+		if err != nil {
+			t.Fatalf("gen-3 Snapshot after queued unload committed: %v", err)
+		}
+		if row := modelState(afterCommitSnap, modelA); row == nil || row.State != "idle" {
+			t.Fatalf("gen-3 modelA state after queued unload committed = %+v, want idle", row)
+		}
+		if err := b.LoadModel(ctx, modelA); !errors.Is(err, ErrOMLXAsyncLoadUnconfirmed) {
+			t.Fatalf("gen-3 LoadModel(A) after queued unload committed = %v, want ErrOMLXAsyncLoadUnconfirmed", err)
+		}
+		if got := fakeOMLXLoadPosts(t, b); got != loadsAfterModelB {
+			t.Fatalf("unexpected gen-3 load POST while fenced: before=%d after=%d", loadsAfterModelB, got)
+		}
+
+		// Unexpected replacement process exit clears gen 3's fence automatically,
+		// and LoadModel(modelA) auto-restarts gen 4 and loads cleanly.
+		b.mu.Lock()
+		gen3Cmd := b.cmd
+		b.mu.Unlock()
+		if err := killOMLXGroup(gen3Cmd); err != nil {
+			t.Fatalf("kill gen 3 process: %v", err)
+		}
+		waitFor(t, "gen 3 exited and cleared cancel-unload fence", func() bool {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			return !b.running && !b.hasPendingCancelUnloadLocked(modelA, modelA, 0) && len(b.cancelUnloads) == 0
+		})
+		if err := b.LoadModel(ctx, modelA); err != nil {
+			t.Fatalf("post-exit auto-restart LoadModel(A) = %v, want nil", err)
+		}
+		gen4, _ := b.ProcessGenerationAndExited()
+		if gen4 != 4 {
+			t.Fatalf("auto-restarted generation = %d, want 4", gen4)
+		}
+		if got := fakeOMLXLoadPosts(t, b); got != 1 {
+			t.Fatalf("gen-4 load POSTs after auto-restart = %d, want 1", got)
+		}
+		if err := b.UnloadModel(ctx, modelA); err != nil {
+			t.Fatalf("gen-4 UnloadModel(A) = %v, want nil", err)
+		}
+		if err := b.LoadModel(ctx, modelA); err != nil {
+			t.Fatalf("gen-4 reload LoadModel(A) = %v, want nil", err)
+		}
+		if got := fakeOMLXLoadPosts(t, b); got != 2 {
+			t.Fatalf("gen-4 load POSTs after reload = %d, want 2", got)
+		}
+		finalSnap, _, err := b.Snapshot(ctx, time.Now())
+		if err != nil {
+			t.Fatalf("final gen-4 Snapshot: %v", err)
+		}
+		if row := modelState(finalSnap, modelA); row == nil || row.State != "loaded" {
+			t.Fatalf("final gen-4 modelA state = %+v, want loaded", row)
+		}
+	})
+
+	t.Run("conn_refused_before_replacement_does_not_stick_fence", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+
+		b := startFakeManagedOMLXBackendEnv(t, map[string]string{
+			"LINGER_FAKE_OMLX_HOLD_LOAD": "2",
+			"GORACE":                     "atexit_sleep_ms=0",
+		})
+		b.mu.Lock()
+		b.cfg.AsyncLoadTimeout = 80 * time.Millisecond
+		b.loadPollInterval = 10 * time.Millisecond
+		b.mu.Unlock()
+
+		snap, _, err := b.Snapshot(ctx, time.Now())
+		if err != nil || len(snap.Models) != 1 {
+			t.Fatalf("initial snapshot: err=%v models=%+v", err, snap.Models)
+		}
+		modelA := snap.Models[0].ID
+		if err := b.UnloadModel(ctx, modelA); err != nil {
+			t.Fatalf("initial unload A: %v", err)
+		}
+
+		var (
+			emulateDualUnsupported atomic.Bool
+			holdCancelUnload       atomic.Bool
+		)
+		emulateDualUnsupported.Store(true)
+		holdCancelUnload.Store(true)
+		cancelUnloadEntered := make(chan struct{})
+		cancelUnloadRelease := make(chan struct{})
+		markCancelEntered := sync.OnceFunc(func() { close(cancelUnloadEntered) })
+		releaseCancelUnload := sync.OnceFunc(func() { close(cancelUnloadRelease) })
+		defer releaseCancelUnload()
+
+		baseTransport := b.client.Transport
+		if baseTransport == nil {
+			baseTransport = http.DefaultTransport
+		}
+		b.client = &http.Client{
+			Timeout: 10 * time.Second,
+			Transport: r12RoundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if emulateDualUnsupported.Load() {
+					switch r.URL.Path {
+					case "/v1/models/status", "/admin/api/models":
+						return &http.Response{
+							Request:    r,
+							StatusCode: http.StatusNotFound,
+							Body:       http.NoBody,
+						}, nil
+					case "/v1/models":
+						return &http.Response{
+							Request:    r,
+							StatusCode: http.StatusOK,
+							Body:       io.NopCloser(bytes.NewBufferString(`{"data":[]}`)),
+						}, nil
+					}
+				}
+				if strings.HasSuffix(r.URL.Path, "/unload") && holdCancelUnload.CompareAndSwap(true, false) {
+					markCancelEntered()
+					<-cancelUnloadRelease
+					return nil, fmt.Errorf("dial tcp: %w", syscall.ECONNREFUSED)
+				}
+				return baseTransport.RoundTrip(r)
+			}),
+		}
+
+		if err := b.LoadModel(ctx, modelA); !errors.Is(err, errOMLXStatusUnsupported) {
+			t.Fatalf("gen-1 LoadModel(A) = %v, want errOMLXStatusUnsupported", err)
+		}
+		select {
+		case <-cancelUnloadEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("gen-1 cancel-unload POST never entered transport")
+		}
+
+		// Restart gen 3 on the same port while gen-1 cancel-unload fails with
+		// connection refused (never reached any listener).
+		emulateDualUnsupported.Store(false)
+		if err := b.Stop(ctx); err != nil {
+			t.Fatalf("Stop gen 1: %v", err)
+		}
+		b.mu.Lock()
+		delete(b.startEnv, "LINGER_FAKE_OMLX_HOLD_LOAD")
+		env := b.startEnv
+		b.mu.Unlock()
+		if err := b.Start(ctx, env); err != nil {
+			t.Fatalf("Start gen 3 on same port: %v", err)
+		}
+		waitFor(t, "gen 3 healthy on same port", func() bool {
+			c, cCancel := context.WithTimeout(ctx, time.Second)
+			defer cCancel()
+			return b.Healthy(c)
+		})
+		gen3, _ := b.ProcessGenerationAndExited()
+		if gen3 != 3 {
+			t.Fatalf("restarted generation = %d, want 3", gen3)
+		}
+		waitForZeroAsyncLoadTrackers(t)
+
+		releaseCancelUnload()
+		waitFor(t, "connection-refused cancel-unload cleaned up without sticking fence", func() bool {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			return len(b.inflightCancelUnloads) == 0 && len(b.cancelUnloads) == 0 && !b.hasPendingCancelUnloadLocked(modelA, modelA, gen3)
+		})
+
+		if err := b.UnloadModel(ctx, modelA); err != nil {
+			t.Fatalf("gen-3 UnloadModel(A) after connection refused = %v, want nil", err)
+		}
+		if err := b.LoadModel(ctx, modelA); err != nil {
+			t.Fatalf("gen-3 LoadModel(A) after connection refused = %v, want nil", err)
+		}
+		if got := fakeOMLXLoadPosts(t, b); got != 1 {
+			t.Fatalf("gen-3 load POSTs = %d, want 1", got)
+		}
+		finalSnap, _, err := b.Snapshot(ctx, time.Now())
+		if err != nil {
+			t.Fatalf("final gen-3 Snapshot: %v", err)
+		}
+		if row := modelState(finalSnap, modelA); row == nil || row.State != "loaded" {
+			t.Fatalf("final gen-3 modelA state = %+v, want loaded", row)
+		}
 	})
 }

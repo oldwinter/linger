@@ -778,14 +778,14 @@ type OMLXBackend struct {
 	// marker appeared and vanished while an unload was in flight.
 	unconfirmedModelSeqs map[string]uint64
 	// cancelUnloads tracks unsettled post-return cancellation unload POSTs
-	// issued on dual-unsupported async loads so a lost-response or HTTP 202
-	// cancel-unload can never outlive the unconfirmed marker and tear down a
-	// subsequent same-model load retry. inflightCancelUnloads tracks every
-	// currently executing cancel-unload transport call keyed by
+	// issued on dual-unsupported async loads so a lost-response, HTTP 202,
+	// or non-terminal cancel-unload can never outlive the unconfirmed marker
+	// and tear down a subsequent same-model load retry. inflightCancelUnloads
+	// tracks every currently executing cancel-unload transport call keyed by
 	// (canonicalEndpoint, wireID) across process generations — including
-	// managed same-port restarts — and decrements strictly when the transport
-	// call returns so a delayed POST cannot tear down a freshly loaded model
-	// on the replacement server.
+	// managed same-port restarts — and atomically hands off any unsettled
+	// return into cancelUnloads for the live generation serving that endpoint
+	// before decrementing.
 	cancelUnloads         map[omlxCancelUnloadGenKey]*omlxCancelUnloadState
 	inflightCancelUnloads map[omlxCancelUnloadEndpointKey]int
 	cancelUnloadSeq       uint64
@@ -1590,9 +1590,11 @@ func (b *OMLXBackend) Stop(ctx context.Context) error {
 	b.advanceGenerationLocked()
 	b.externalStopGen = b.processGeneration
 	b.cancelInflightRequestsLocked()
-	if managed && (!running || cmd == nil || cmd.Process == nil) {
-		clear(b.unconfirmedAsyncTimeouts)
+	if managed {
 		b.pruneManagedCancelUnloadsLocked()
+		if !running || cmd == nil || cmd.Process == nil {
+			clear(b.unconfirmedAsyncTimeouts)
+		}
 	}
 	gracefulTimeout := b.cfg.EffectiveGracefulShutdownTimeout()
 	b.mu.Unlock()
@@ -1625,9 +1627,9 @@ func (b *OMLXBackend) stopForRecovery(ctx context.Context, expectGen uint64) (ui
 	b.advanceGenerationLocked()
 	b.recoveryStopGen = b.processGeneration
 	b.cancelInflightRequestsLocked()
+	b.pruneManagedCancelUnloadsLocked()
 	if !running || cmd == nil || cmd.Process == nil {
 		clear(b.unconfirmedAsyncTimeouts)
-		b.pruneManagedCancelUnloadsLocked()
 	}
 	genAfter := b.processGeneration
 	gracefulTimeout := b.cfg.EffectiveGracefulShutdownTimeout()
@@ -2320,36 +2322,109 @@ func (b *OMLXBackend) beginCancelUnload(op *omlxAsyncLoadOp) (omlxCancelUnloadKe
 	return key, true
 }
 
+func (b *OMLXBackend) managedProcessDeadLocked(gen uint64, exited chan struct{}) bool {
+	return gen != b.processGeneration ||
+		exitedClosed(exited) ||
+		b.deliberateStop ||
+		(!b.running && b.unexpectedExit) ||
+		b.backendClosedLocked()
+}
+
+func (b *OMLXBackend) liveEndpointServingLocked(endpoint string) bool {
+	if b.backendClosedLocked() {
+		return false
+	}
+	if endpoint == "" || b.canonicalEndpointLocked() != endpoint {
+		return false
+	}
+	if !b.isManagedLocked() {
+		return true
+	}
+	return !b.managedProcessDeadLocked(b.processGeneration, b.exited)
+}
+
 func (b *OMLXBackend) finishCancelUnload(key omlxCancelUnloadKey, settledOnServer bool) {
 	if b == nil || key.wireID == "" {
 		return
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	managed := b.isManagedLocked()
+	gKey := key.genKey()
+	st := b.cancelUnloads[gKey]
+	if st != nil && st.inflight > 0 {
+		st.inflight--
+	}
+	origProcessAlive := !b.backendClosedLocked() &&
+		(!managed || (st != nil && !b.managedProcessDeadLocked(st.gen, st.exited)))
+	endpointAlive := b.liveEndpointServingLocked(key.endpoint)
+
+	// Record any unsettled cancel-unload against the LIVE generation serving
+	// key.endpoint BEFORE decrementing inflightCancelUnloads so there is zero
+	// window where a same-port replacement (or external server) can admit a
+	// load or unload while a queued/lost cancel-unload may still commit.
+	var (
+		recordedTargetKey omlxCancelUnloadGenKey
+		recordedTarget    bool
+	)
+	if !settledOnServer && (origProcessAlive || endpointAlive) {
+		targetGen := key.gen
+		var targetExited chan struct{}
+		if st != nil {
+			targetExited = st.exited
+		}
+		if endpointAlive {
+			targetGen = b.processGeneration
+			targetExited = b.exited
+		}
+		targetKey := omlxCancelUnloadGenKey{gen: targetGen, wireID: key.wireID}
+		if b.cancelUnloads == nil {
+			b.cancelUnloads = make(map[omlxCancelUnloadGenKey]*omlxCancelUnloadState)
+		}
+		targetSt := b.cancelUnloads[targetKey]
+		if targetSt == nil {
+			targetSt = &omlxCancelUnloadState{
+				gen:      targetGen,
+				wireID:   key.wireID,
+				endpoint: key.endpoint,
+				exited:   targetExited,
+			}
+			b.cancelUnloads[targetKey] = targetSt
+		} else {
+			if targetSt.endpoint == "" {
+				targetSt.endpoint = key.endpoint
+			}
+			if targetExited != nil && targetSt.exited == nil {
+				targetSt.exited = targetExited
+			}
+		}
+		targetSt.unconfirmed = true
+		recordedTargetKey = targetKey
+		recordedTarget = true
+	}
+
+	if origProcessAlive || endpointAlive || (!b.backendClosedLocked() && b.canonicalEndpointLocked() == key.endpoint) {
+		b.bumpCancelUnloadSeqLocked(key.wireID)
+	}
+
+	if st != nil && st.inflight == 0 {
+		switch {
+		case recordedTarget && recordedTargetKey == gKey:
+			// Keep gKey: we just recorded targetSt.unconfirmed = true on it.
+		case recordedTarget && recordedTargetKey != gKey:
+			// Unsettled cancel state was carried forward into targetKey on the
+			// live generation serving key.endpoint.
+			delete(b.cancelUnloads, gKey)
+		case !st.unconfirmed || !origProcessAlive:
+			delete(b.cancelUnloads, gKey)
+		}
+	}
+
 	epKey := key.endpointKey()
 	if cur := b.inflightCancelUnloads[epKey]; cur > 1 {
 		b.inflightCancelUnloads[epKey] = cur - 1
 	} else {
 		delete(b.inflightCancelUnloads, epKey)
-	}
-	gKey := key.genKey()
-	st := b.cancelUnloads[gKey]
-	managed := b.isManagedLocked()
-	processAlive := false
-	if st != nil {
-		if st.inflight > 0 {
-			st.inflight--
-		}
-		processAlive = !b.backendClosedLocked() && (!managed || (b.processGeneration == st.gen && !exitedClosed(st.exited) && !b.deliberateStop))
-		if !settledOnServer && processAlive {
-			st.unconfirmed = true
-		}
-		if st.inflight == 0 && (!st.unconfirmed || !processAlive) {
-			delete(b.cancelUnloads, gKey)
-		}
-	}
-	if processAlive || (!b.backendClosedLocked() && b.canonicalEndpointLocked() == key.endpoint) {
-		b.bumpCancelUnloadSeqLocked(key.wireID)
 	}
 }
 
@@ -2358,7 +2433,7 @@ func (b *OMLXBackend) pruneManagedCancelUnloadsLocked() {
 		return
 	}
 	for key, st := range b.cancelUnloads {
-		if st == nil || (st.inflight == 0 && (st.gen != b.processGeneration || exitedClosed(st.exited) || b.deliberateStop || b.backendClosedLocked())) {
+		if st == nil || (st.inflight == 0 && b.managedProcessDeadLocked(st.gen, st.exited)) {
 			delete(b.cancelUnloads, key)
 		}
 	}
@@ -2402,7 +2477,7 @@ func (b *OMLXBackend) hasPendingCancelUnloadLocked(modelID, served string, expec
 			continue
 		}
 		if managed {
-			if st.gen != b.processGeneration || exitedClosed(st.exited) || b.deliberateStop {
+			if b.managedProcessDeadLocked(st.gen, st.exited) {
 				if st.inflight == 0 {
 					delete(b.cancelUnloads, key)
 				}
@@ -4338,6 +4413,9 @@ func (b *OMLXBackend) postModelLifecycle(ctx context.Context, client *http.Clien
 		if dispatched.Load() {
 			return 0, true, err
 		}
+		if isConnectionRefused(err) {
+			return 0, false, err
+		}
 		if client.Transport == nil {
 			return 0, false, err
 		}
@@ -4353,15 +4431,39 @@ func (b *OMLXBackend) postModelLifecycle(ctx context.Context, client *http.Clien
 	return resp.StatusCode, true, nil
 }
 
+// isSettledCancelUnloadStatus reports whether an HTTP response to a
+// cancellation unload POST proves no asynchronous unload remains queued on
+// the server (confirmed synchronous terminal unload or pre-execution
+// rejection). HTTP 202 Accepted and ambiguous 408/409/429/5xx statuses return
+// false so callers keep the model fenced until settlement or process exit.
+func isSettledCancelUnloadStatus(statusCode int) bool {
+	switch statusCode {
+	case http.StatusOK,
+		http.StatusNoContent,
+		http.StatusBadRequest,
+		http.StatusUnauthorized,
+		http.StatusForbidden,
+		http.StatusNotFound,
+		http.StatusMethodNotAllowed,
+		http.StatusUnprocessableEntity,
+		http.StatusNotImplemented:
+		return true
+	default:
+		return false
+	}
+}
+
 // postModelUnloadBounded issues one bounded, generation-fenced unload
 // POST to cancel a queued async load whose status endpoints are
 // unsupported. It bypasses UnloadModel's settlement wait (which would
 // wait on this very operation): the POST is only a cancellation attempt —
 // it never releases ownership; the tracker releases only on a later
 // terminal signal (confirmed loaded), termination, or timeout expiry.
-// It returns true when no unload POST remains unsettled on the server
-// (never dispatched, or the server replied synchronously with a non-202
-// status) and false when a dispatched POST's server outcome is unconfirmed.
+// It returns true only when no unload POST remains unsettled on the server
+// (never dispatched, connection refused before dispatch, or the server
+// replied synchronously with a terminal non-202 status) and false when a
+// dispatched POST's server outcome is unconfirmed (EOF/transport error,
+// HTTP 202 Accepted, or ambiguous server error).
 func (b *OMLXBackend) postModelUnloadBounded(parentCtx context.Context, op *omlxAsyncLoadOp, baseURL string) bool {
 	if op == nil {
 		return true
@@ -4393,11 +4495,8 @@ func (b *OMLXBackend) postModelUnloadBounded(parentCtx context.Context, op *omlx
 	if err != nil {
 		return !dispatched
 	}
-	if statusCode == http.StatusAccepted {
-		return false
-	}
 	if statusCode != http.StatusUnauthorized && statusCode != http.StatusNotFound {
-		return true
+		return isSettledCancelUnloadStatus(statusCode)
 	}
 	if b.terminationCause(op.gen, op.exited) != nil || parentCtx.Err() != nil {
 		return true
@@ -4417,7 +4516,7 @@ func (b *OMLXBackend) postModelUnloadBounded(parentCtx context.Context, op *omlx
 	if err != nil {
 		return !dispatched
 	}
-	return statusCode != http.StatusAccepted
+	return isSettledCancelUnloadStatus(statusCode)
 }
 
 // UnloadModel requests oMLX to unload model weights from unified RAM while
