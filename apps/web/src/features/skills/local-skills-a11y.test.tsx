@@ -12,6 +12,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import uxA11yW2ZhCN from "@/i18n/locales/lingerx/ux-a11y-w2.zh-CN.json";
+import zhCN from "@/i18n/locales/zh-CN.json";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import { AgentSkillsManager } from "./agent-skills-manager";
@@ -596,6 +598,169 @@ describe("LocalSkillsPanel metadata honesty, source localization, and Library pi
         `${visibleBindText} /impeccable`,
       );
       resolvePut();
+    },
+  );
+
+  it.each(["en", "zh-CN"] as const)(
+    "gives repeated LocalSkillsPanel Import/Update and Preview SKILL.md buttons unique target-scoped aria-labels with safe blank-name fallbacks (%s)",
+    async (language) => {
+      await setLanguage(language);
+      const zh = language === "zh-CN";
+      const runtime = createTestTeamHubRuntime();
+      runtime.seed.localComputers = [
+        {
+          ...runtime.seed.localComputers[0]!,
+          computer_id: "comp-studio-mac",
+          display_name: "Studio Mac",
+          runtimes: [{ models: [], status: "ready", type: "antigravity" }],
+          status: "online",
+        },
+      ];
+      runtime.seed.skillManifests = [
+        {
+          access_scope: "owner",
+          availability: "active",
+          config_schema: {},
+          created_at: "2026-12-22T00:00:00Z",
+          created_by_actor_id: "actor-jenny",
+          description: "Owned skill.",
+          file_count: 1,
+          manifest_version: "1.0.0",
+          name: "owned-skill",
+          owner_actor_id: "actor-jenny",
+          package_name: "owned-skill",
+          package_sha256: "a".repeat(64),
+          size_bytes: 1024,
+          skill_id: "skill-owned",
+          tenant_id: "tenant-northstar",
+          updated_at: "2026-12-22T00:00:00Z",
+          updated_by_actor_id: "actor-jenny",
+        },
+      ];
+      runtime.server.on(
+        "POST",
+        "/v0/tenants/{tenantId}/local-computers/{computerId}/skill-scans",
+        ({ params }) => ({
+          computer_id: params.computerId,
+          expires_at: "2026-12-27T00:00:00Z",
+          items: [
+            {
+              candidate_ref: "cand-alpha",
+              description: "Alpha skill",
+              file_count: 2,
+              importability: "ready" as const,
+              manifest_excerpt: "---\nname: alpha-skill\n---",
+              name: "alpha-skill",
+              native_enabled: true,
+              native_source: "user",
+              normalizations: [],
+              package_sha256: "1".repeat(64),
+              risk_flags: [],
+              size_bytes: 1200,
+            },
+            {
+              candidate_ref: "cand-owned",
+              description: "Owned update skill",
+              file_count: 2,
+              importability: "ready" as const,
+              manifest_excerpt: "---\nname: owned-skill\n---",
+              name: "owned-skill",
+              native_enabled: true,
+              native_source: "user",
+              normalizations: [],
+              package_sha256: "2".repeat(64),
+              risk_flags: [],
+              size_bytes: 1400,
+            },
+            {
+              candidate_ref: "cand-blank",
+              description: "Unnamed fallback skill",
+              file_count: 1,
+              importability: "ready" as const,
+              manifest_excerpt: "---\nname: blank\n---",
+              name: "   ",
+              native_enabled: true,
+              native_source: "user",
+              normalizations: [],
+              package_sha256: "3".repeat(64),
+              risk_flags: [],
+              size_bytes: 800,
+            },
+          ],
+          runtime_type: "antigravity" as const,
+          scan_id: "scan-a11y",
+        }),
+      );
+
+      render(
+        <QueryClientProvider client={createQueryClient()}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <LocalSkillsPanel
+              fixedComputerId="comp-studio-mac"
+              fixedRuntimeType="antigravity"
+              tenantId="tenant-northstar"
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+
+      const alphaRow = (await screen.findByText("/alpha-skill")).closest("li")!;
+      const ownedRow = screen.getByText("/owned-skill").closest("li")!;
+      const blankRow = screen
+        .getByText("Unnamed fallback skill")
+        .closest("li")!;
+
+      const visibleImport = zh
+        ? zhCN.skills.localImportButton
+        : "Import to Library";
+      const visibleUpdate = zh
+        ? zhCN.skills.localUpdateLibraryButton
+        : "Update version";
+      const visibleShow = zh ? zhCN.skills.showExcerpt : "Preview SKILL.md";
+      const visibleHide = zh ? zhCN.skills.hideExcerpt : "Hide preview";
+
+      const formatActionTarget = (action: string, target: string) =>
+        zh
+          ? uxA11yW2ZhCN.uxA11yW2.actionOnTarget
+              .replace("{action}", action)
+              .replace("{target}", target)
+          : `${action}: ${target}`;
+
+      const alphaImport = within(alphaRow).getByRole("button", {
+        name: formatActionTarget(visibleImport, "/alpha-skill"),
+      });
+      const alphaPreview = within(alphaRow).getByRole("button", {
+        name: formatActionTarget(visibleShow, "/alpha-skill"),
+      });
+      expect(alphaImport.textContent?.trim()).toBe(visibleImport);
+      expect(alphaPreview.textContent?.trim()).toBe(visibleShow);
+
+      // Toggling preview updates aria-label to Hide preview scoped to /alpha-skill.
+      fireEvent.click(alphaPreview);
+      expect(alphaPreview).toHaveAttribute(
+        "aria-label",
+        formatActionTarget(visibleHide, "/alpha-skill"),
+      );
+      expect(alphaPreview.textContent?.trim()).toBe(visibleHide);
+
+      const ownedUpdate = within(ownedRow).getByRole("button", {
+        name: formatActionTarget(visibleUpdate, "/owned-skill"),
+      });
+      const ownedPreview = within(ownedRow).getByRole("button", {
+        name: formatActionTarget(visibleShow, "/owned-skill"),
+      });
+      expect(ownedUpdate.textContent?.trim()).toBe(visibleUpdate);
+      expect(ownedPreview.textContent?.trim()).toBe(visibleShow);
+
+      // Blank skill name falls back safely to base button label without dangling "/" or ": ".
+      const blankImport = within(blankRow).getByRole("button", {
+        name: visibleImport,
+      });
+      const blankPreview = within(blankRow).getByRole("button", {
+        name: visibleShow,
+      });
+      expect(blankImport.getAttribute("aria-label")).toBeNull();
+      expect(blankPreview.getAttribute("aria-label")).toBeNull();
     },
   );
 });

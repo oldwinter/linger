@@ -440,7 +440,7 @@ func (c *Client) GetBriefingChapterAudio(ctx context.Context, briefingID string,
 	defer resp.Body.Close()
 
 	c.mu.Lock()
-	c.lastRTT = rtt
+	c.recordRTTLocked(rtt)
 	c.mu.Unlock()
 
 	data, err := io.ReadAll(io.LimitReader(resp.Body, MaxBriefingChapterAudioBytes+1))

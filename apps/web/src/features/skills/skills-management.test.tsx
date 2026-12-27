@@ -305,7 +305,9 @@ describe("SkillsSettingsPage", () => {
     expect(screen.queryByText("/pi-helper")).not.toBeInTheDocument();
 
     // Preview SKILL.md excerpt on the scanned Antigravity skill.
-    fireEvent.click(screen.getByRole("button", { name: "Preview SKILL.md" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "Preview SKILL.md: /architect" }),
+    );
     expect(screen.getByText(/name: architect/)).toBeVisible();
   });
 
@@ -994,7 +996,7 @@ describe("SkillsSettingsPage", () => {
     expect(screen.queryByText("Codex")).toBeNull();
     expect(screen.queryByText("Package-ready")).toBeNull();
     expect(
-      screen.getAllByRole("button", { name: "Import to Library" }),
+      screen.getAllByRole("button", { name: /^Import to Library: \// }),
     ).toHaveLength(2);
 
     // Filtering displays m / n count.

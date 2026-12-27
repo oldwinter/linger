@@ -106,6 +106,19 @@ func NewPrecheckRunner(cfg PrecheckRunnerConfig) PrecheckRunner {
 }
 
 func runPrecheckCommand(ctx context.Context, command string, timeout time.Duration, hostVars []string) (PrecheckResult, error) {
+	procVars, workDir := buildPrecheckProcessVars(hostVars)
+	if clauses, err := parsePrecheckClauses(command); err == nil {
+		return runValidatedPrecheckClauses(ctx, clauses, timeout, procVars, workDir)
+	}
+	if hasUnsafeRawGitInvocation(command) {
+		return PrecheckResult{
+			Passed:           false,
+			ExitCode:         -1,
+			RejectedByPolicy: true,
+			Detail:           "precheck git command rejected by read-only policy",
+		}, nil
+	}
+
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
@@ -126,7 +139,6 @@ func runPrecheckCommand(ctx context.Context, command string, timeout time.Durati
 	defer closeRead()
 
 	cmd := buildPrecheckCommand(command)
-	procVars, workDir := buildPrecheckProcessVars(hostVars)
 	cmd.Env = procVars
 	if workDir != "" {
 		cmd.Dir = workDir
@@ -411,6 +423,7 @@ func buildPrecheckProcessVars(hostVars []string) ([]string, string) {
 	if normalizedPath := normalizePrecheckPath(hostPath); normalizedPath != "" {
 		kept["PATH"] = normalizedPath
 	}
+	applyHardenedGitPrecheckEnv(kept)
 
 	keys := make([]string, 0, len(kept))
 	for k := range kept {

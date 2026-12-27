@@ -47,7 +47,6 @@ import {
 } from "react-router";
 
 import type { ActionMenuItem } from "@/components/ui/action-menu";
-import { BackgroundCardSlot } from "@/features/helpers/background-card-lingerx/background-card-slot";
 import type { HelperPurpose } from "@/features/helpers/profile";
 import {
   buildAgentIdentityMenuSections,
@@ -993,13 +992,6 @@ function RoomSurfaceContent({
                 />
               ) : null}
 
-              <BackgroundCardSlot
-                accountId={identity.account.id}
-                currentActorId={currentActorId}
-                directAgent={directAgent}
-                room={presentationRoom}
-                tenantId={tenantId}
-              />
               <RoomHelperWorkspaceSlot
                 accountId={identity.account.id}
                 currentActorId={currentActorId}

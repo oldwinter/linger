@@ -53,7 +53,7 @@ func NewMailbox(call Caller, downloads *http.Client) Mailbox {
 // first call checks that this is still address and every call fails with
 // ErrMailboxChanged when it is not.
 func (m Mailbox) BoundTo(address string) Mailbox {
-	m.identity = &mailboxIdentity{address: strings.ToLower(strings.TrimSpace(address))}
+	m.identity = &mailboxIdentity{address: strings.ToLower(strings.Trim(address, " \t"))}
 	return m
 }
 

@@ -28,11 +28,13 @@ export default function BackgroundCard({
   agentId,
   accountId,
   sponsor,
+  embedded = false,
 }: {
   tenantId: string;
   agentId: string;
   accountId: string;
   sponsor: boolean;
+  embedded?: boolean;
 }) {
   const t = useT();
   const { client } = useTeamHubRuntime();
@@ -87,16 +89,31 @@ export default function BackgroundCard({
   const editable = sponsor && card.data?.can_edit;
   const count = Array.from(draft?.content ?? "").length;
   return (
-    <section className="mx-3 my-1 max-h-[45dvh] shrink-0 overflow-y-auto rounded-xl border border-app-border bg-app-surface text-xs text-app-body">
+    <section
+      data-background-card-embedded={embedded ? "true" : undefined}
+      className={
+        embedded
+          ? "rounded-xl border border-app-border bg-app-surface text-xs text-app-body"
+          : "mx-3 my-1 max-h-[45dvh] shrink-0 overflow-y-auto rounded-xl border border-app-border bg-app-surface text-xs text-app-body"
+      }
+    >
       <button
         type="button"
         aria-controls={id}
         aria-expanded={open}
         data-voice-close={open ? "" : undefined}
         onClick={() => setOpen(!open)}
-        className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left text-app-ink hover:bg-app-hover focus-visible:ring-2 focus-visible:ring-ring"
+        className={
+          embedded
+            ? "flex min-h-11 w-full items-center gap-3 rounded-xl px-4 py-3 text-left text-app-ink transition-colors duration-150 hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            : "flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left text-app-ink hover:bg-app-hover focus-visible:ring-2 focus-visible:ring-ring"
+        }
       >
-        <Icon icon={BookOpen01Icon} size={15} className="text-app-muted" />
+        <Icon
+          icon={BookOpen01Icon}
+          size={embedded ? 16 : 15}
+          className="shrink-0 text-app-muted"
+        />
         <span className="font-medium">{t(m.title)}</span>
         {(!sponsor || card.data?.can_edit === false) && (
           <span className="rounded-md bg-muted px-1.5 text-app-muted">
@@ -104,12 +121,16 @@ export default function BackgroundCard({
           </span>
         )}
         <Icon
-          className="ml-auto text-app-muted"
+          className="ml-auto shrink-0 text-app-muted"
           icon={open ? ArrowDown01Icon : ArrowRight01Icon}
-          size={14}
+          size={embedded ? 16 : 14}
         />
       </button>
-      <div id={id} hidden={!open} className="px-3 pb-3">
+      <div
+        id={id}
+        hidden={!open}
+        className={embedded ? "px-4 pb-3.5" : "px-3 pb-3"}
+      >
         {open &&
           (card.isError ? (
             <div

@@ -39,9 +39,7 @@ type RedeemCodeProvider struct {
 
 // NewRedeemCodeProvider constructs a RedeemCodeProvider backed by db.
 func NewRedeemCodeProvider(db *storage.DB, gracePeriod time.Duration) *RedeemCodeProvider {
-	if gracePeriod <= 0 {
-		gracePeriod = config.DefaultGraceDays * 24 * time.Hour
-	}
+	gracePeriod = config.EffectiveGracePeriod(gracePeriod)
 	return &RedeemCodeProvider{
 		db:          db,
 		gracePeriod: gracePeriod,
@@ -118,10 +116,10 @@ func (p *RedeemCodeProvider) CreateBatch(ctx context.Context, req BatchCreateReq
 	}
 
 	codes := make([]string, 0, req.Count)
-	nowStr := p.now().UTC().Format(time.RFC3339Nano)
+	nowStr := formatSQLTimestamp(p.now())
 	var expiresVal any
 	if req.ExpiresAt != nil {
-		expiresVal = req.ExpiresAt.UTC().Format(time.RFC3339Nano)
+		expiresVal = formatSQLTimestamp(*req.ExpiresAt)
 	}
 
 	err := p.db.WithTx(ctx, func(tx *storage.Tx) error {
@@ -158,7 +156,7 @@ func (p *RedeemCodeProvider) RedeemCode(ctx context.Context, req RedeemRequest) 
 	}
 	codeHash := hashRedeemCode(normalized)
 	now := p.now().UTC()
-	nowStr := now.Format(time.RFC3339Nano)
+	nowStr := formatSQLTimestamp(now)
 
 	var result *RedeemResult
 	err := p.db.WithTx(ctx, func(tx *storage.Tx) error {
@@ -254,8 +252,8 @@ func (p *RedeemCodeProvider) RedeemCode(ctx context.Context, req RedeemRequest) 
 			ExternalID:       externalID,
 			Plan:             plan,
 			Status:           "active",
-			CurrentPeriodEnd: periodEnd.Format(time.RFC3339Nano),
-			GraceUntil:       graceUntil.Format(time.RFC3339Nano),
+			CurrentPeriodEnd: formatSQLTimestamp(periodEnd),
+			GraceUntil:       formatSQLTimestamp(graceUntil),
 			MetadataJSON:     "{}",
 			Now:              nowStr,
 		}); err != nil {

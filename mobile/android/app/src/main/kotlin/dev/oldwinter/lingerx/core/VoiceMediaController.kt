@@ -90,6 +90,7 @@ interface VoiceMediaController {
     fun connect(session: VoicePreparedSessionDto)
     fun setMuted(muted: Boolean)
     fun setSpeakerOn(enabled: Boolean)
+    fun setProximityEarpieceOverride(forceEarpiece: Boolean) {}
     fun setCaptionsVisible(visible: Boolean)
     fun setMeterActive(active: Boolean) {}
     fun disconnect()

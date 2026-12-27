@@ -11,7 +11,6 @@ import {
   SESSION_SECTIONS,
 } from "@linger/knowledge-format/sections";
 import { isRecordingIdTitle } from "../meeting-title.js";
-import type { LlmWikiGenerateRequest } from "./backend.js";
 import { validateOkfFrontmatter } from "openwiki/dist/okf/frontmatter.js";
 
 import {
@@ -869,7 +868,7 @@ export function renderWikiPage(
   references: ReadonlyMap<string, string>,
   previous?: string,
   now = new Date(),
-  newPageLanguage?: LlmWikiGenerateRequest["outputLanguage"],
+  newPageLanguage?: string,
   compilerModel?: string,
   deletedRefs?: readonly string[],
 ): string {

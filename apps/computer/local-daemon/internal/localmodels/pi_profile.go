@@ -2047,7 +2047,10 @@ func syncLocalPiProfileInternalWithPresets(stateDir, userHomeDir string, specs [
 			contextWindow = defaultLocalContext
 		}
 		specManaged := isSpecManagedForPresets(spec)
-		specCaps := ResolveModelPresetCapabilities(spec.Engine, specManaged, 0, nativeContext, spec.ModelID)
+		specCaps := ApplyModelVisionCapability(
+			ResolveModelPresetCapabilities(spec.Engine, specManaged, 0, nativeContext, spec.ModelID),
+			spec.Vision,
+		)
 		var (
 			preset    ModelPreset
 			hasPreset bool

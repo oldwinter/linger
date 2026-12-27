@@ -143,6 +143,8 @@ func TestReadOnlySweepRoutePolicyMatchesActionPolicyTable(t *testing.T) {
 		{http.MethodPost, "/api/agent/v1/webhooks/check"},
 		{http.MethodPost, "/api/agent/v1/meetings/list"},
 		{http.MethodPost, "/api/agent/v1/personal-pulse/goals/query"},
+		{http.MethodGet, "/api/agent/v1/brief/today"},
+		{http.MethodGet, "/api/agent/v1/rooms/:roomId/catchup"},
 	} {
 		if !readOnlySweepAllowedRoute(tc.method, tc.path, tc.path) {
 			t.Errorf("expected fixed read_only_sweep route %s %s to be allowed", tc.method, tc.path)

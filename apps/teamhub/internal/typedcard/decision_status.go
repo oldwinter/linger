@@ -35,6 +35,177 @@ type AgentConfirmationStatus struct {
 	Summary         string
 }
 
+// AgentPendingConfirmationsFilter scopes pending Tier C confirmation reads to
+// the exact authenticated Agent identity, Tenant, Sponsor, Task, and optional
+// Room context.
+type AgentPendingConfirmationsFilter struct {
+	TenantID       string
+	AgentActorID   string
+	SponsorActorID string
+	AlterEgoTaskID string
+	RoomID         string
+	Limit          int
+}
+
+// AgentPendingConfirmationSummary is one sanitized pending confirmation card
+// owned by the authenticated Agent.
+type AgentPendingConfirmationSummary struct {
+	RequestID string
+	Action    string
+	RoomID    string
+	Status    string
+	Summary   string
+	CreatedAt time.Time
+	ExpiresAt *time.Time
+}
+
+// AgentPendingConfirmationsPage holds bounded pending confirmation summaries
+// plus exact total count and truncation state.
+type AgentPendingConfirmationsPage struct {
+	Items      []AgentPendingConfirmationSummary
+	TotalCount int
+	Truncated  bool
+}
+
+type agentConfirmationsListQuerier interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+}
+
+// ListAgentPendingConfirmations lists unexpired pending confirmation cards
+// strictly owned by the authenticated Agent, Tenant, Sponsor, Task, and
+// optional Room scope. Never returns another Agent's or Tenant's cards.
+func (s *Service) ListAgentPendingConfirmations(
+	ctx context.Context,
+	filter AgentPendingConfirmationsFilter,
+) (AgentPendingConfirmationsPage, error) {
+	if s == nil || s.pool == nil {
+		return AgentPendingConfirmationsPage{Items: []AgentPendingConfirmationSummary{}}, nil
+	}
+	return listAgentPendingConfirmations(ctx, s.pool, time.Now().UTC(), filter)
+}
+
+func listAgentPendingConfirmations(
+	ctx context.Context,
+	q agentConfirmationsListQuerier,
+	now time.Time,
+	filter AgentPendingConfirmationsFilter,
+) (AgentPendingConfirmationsPage, error) {
+	empty := AgentPendingConfirmationsPage{Items: []AgentPendingConfirmationSummary{}}
+	filter.TenantID = strings.TrimSpace(filter.TenantID)
+	filter.AgentActorID = strings.TrimSpace(filter.AgentActorID)
+	filter.SponsorActorID = strings.TrimSpace(filter.SponsorActorID)
+	filter.AlterEgoTaskID = strings.TrimSpace(filter.AlterEgoTaskID)
+	filter.RoomID = strings.TrimSpace(filter.RoomID)
+	if q == nil || filter.TenantID == "" || filter.AgentActorID == "" || filter.SponsorActorID == "" {
+		return empty, nil
+	}
+	limit := filter.Limit
+	if limit <= 0 {
+		limit = 10
+	}
+	if limit > 25 {
+		limit = 25
+	}
+
+	rows, err := q.Query(ctx, `SELECT id, room_id, kind, status, request, view, result,
+       created_at, expires_at, COUNT(*) OVER()::integer AS total_count
+  FROM decisions
+ WHERE tenant_id = $1
+   AND requested_by_actor_id = $2
+   AND decider_actor_id = $3
+   AND coalesce(alter_ego_task_id, '') = $4
+   AND ($5 = '' OR room_id = $5)
+   AND kind IN ('cli_action_confirmation', 'connector_write', 'agent_change')
+   AND status IN ('pending', 'authorizing')
+   AND (expires_at IS NULL OR expires_at > $6)
+   AND (kind <> 'cli_action_confirmation' OR coalesce(request->>'sponsor_actor_id', '') = $3)
+ ORDER BY created_at DESC, id DESC
+ LIMIT $7`,
+		filter.TenantID,
+		filter.AgentActorID,
+		filter.SponsorActorID,
+		filter.AlterEgoTaskID,
+		filter.RoomID,
+		now,
+		limit,
+	)
+	if err != nil {
+		return empty, err
+	}
+	defer rows.Close()
+
+	items := make([]AgentPendingConfirmationSummary, 0, min(limit, 16))
+	totalCount := 0
+	for rows.Next() {
+		var (
+			id          string
+			roomID      string
+			kind        string
+			rawStatus   string
+			requestJSON []byte
+			viewJSON    []byte
+			resultJSON  []byte
+			createdAt   pgtype.Timestamptz
+			expiresAt   pgtype.Timestamptz
+			rowTotal    int
+		)
+		if scanErr := rows.Scan(
+			&id, &roomID, &kind, &rawStatus, &requestJSON, &viewJSON, &resultJSON,
+			&createdAt, &expiresAt, &rowTotal,
+		); scanErr != nil {
+			return empty, scanErr
+		}
+		if rowTotal > totalCount {
+			totalCount = rowTotal
+		}
+		if !decisionRuns(kind) {
+			continue
+		}
+		if kind == DecisionKindCliActionConfirmation {
+			var cliReq CliActionConfirmationRequest
+			if json.Unmarshal(requestJSON, &cliReq) != nil ||
+				strings.TrimSpace(cliReq.SponsorActorID) == "" ||
+				subtle.ConstantTimeCompare([]byte(cliReq.SponsorActorID), []byte(filter.SponsorActorID)) != 1 {
+				continue
+			}
+		}
+		var expiresPtr *time.Time
+		if expiresAt.Valid {
+			ts := expiresAt.Time.UTC()
+			expiresPtr = &ts
+		}
+		created := now
+		if createdAt.Valid {
+			created = createdAt.Time.UTC()
+		}
+		status, _, outcome := normalizeAgentConfirmationStatus(rawStatus, resultJSON, expiresPtr, now)
+		if status != "pending" {
+			continue
+		}
+		action, summary := extractAgentConfirmationSummary(kind, requestJSON, viewJSON, outcome)
+		items = append(items, AgentPendingConfirmationSummary{
+			RequestID: id,
+			Action:    action,
+			RoomID:    roomID,
+			Status:    status,
+			Summary:   summary,
+			CreatedAt: created,
+			ExpiresAt: expiresPtr,
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return empty, err
+	}
+	if totalCount < len(items) {
+		totalCount = len(items)
+	}
+	return AgentPendingConfirmationsPage{
+		Items:      items,
+		TotalCount: totalCount,
+		Truncated:  totalCount > len(items),
+	}, nil
+}
+
 // GetAgentConfirmationStatus reads one confirmation decision strictly scoped
 // to the initiating Agent's Tenant, Actor, Sponsor, and Task context. Any
 // ownership or scope mismatch fails closed with ErrNotFound so cross-tenant or

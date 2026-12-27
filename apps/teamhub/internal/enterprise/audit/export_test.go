@@ -206,6 +206,11 @@ func TestExportCSVFormulaInjectionSanitizationAndRFC4180(t *testing.T) {
 
 func TestExportHTMLZeroExternalResourcesPrintStylesAndXSSEscaping(t *testing.T) {
 	events := buildSampleAirgapChain(t, 2)
+	clean := BuildComplianceReport(ReportMeta{}, events, EvaluateOptions{})
+	cleanHTML, err := ExportHTML(clean, HTMLExportOptions{})
+	if err != nil || !bytes.Contains(cleanHTML, []byte(VerdictZeroExfiltrationVerified)) {
+		t.Fatalf("valid airgap certificate missing its verdict: %v", err)
+	}
 	// Inject hostile XSS payloads into rendered metadata and event fields.
 	xssScript := `<script>alert("xss")</script>`
 	xssImg := `"><img src=x onerror=alert(1)>`
@@ -214,7 +219,7 @@ func TestExportHTMLZeroExternalResourcesPrintStylesAndXSSEscaping(t *testing.T) 
 	events[0].ActorID = xssScript
 	events[0].Action = xssImg
 	events[0].Outcome = xssAttr
-	// Recompute valid hashes so the report renders cleanly as ZERO_EXFILTRATION_VERIFIED.
+	// Matching hashes cannot certify a structurally invalid outcome.
 	h1, err := ComputeEventHash(events[0])
 	if err != nil {
 		t.Fatalf("ComputeEventHash(0): %v", err)
@@ -243,6 +248,9 @@ func TestExportHTMLZeroExternalResourcesPrintStylesAndXSSEscaping(t *testing.T) 
 	}
 	html := string(rawHTML)
 	lower := strings.ToLower(html)
+	if report.Summary.ChainVerified || strings.Contains(html, string(VerdictZeroExfiltrationVerified)) {
+		t.Fatal("invalid outcome received a zero-exfiltration certificate")
+	}
 
 	// 1. Strict XSS escaping assertions: verify raw tags are escaped AND parse the
 	// real HTML DOM to prove zero injected elements or event-handler attributes exist.
@@ -314,7 +322,7 @@ func TestExportHTMLZeroExternalResourcesPrintStylesAndXSSEscaping(t *testing.T) 
 	for _, required := range []string{
 		"@media print",
 		"print-color-adjust: exact",
-		string(VerdictZeroExfiltrationVerified),
+		string(VerdictChainIntegrityViolation),
 		report.IntegrityProof.FirstPrevHash,
 		report.IntegrityProof.HeadHash,
 		"lingerx-license-tool verify-audit --file &lt;report.json&gt;",

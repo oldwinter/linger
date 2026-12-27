@@ -132,6 +132,33 @@ func (s *AppStore) outboxSessionLocked() OutboxSession {
 	return v
 }
 
+// ClientForActiveVoice returns the active API client, endpoint, and connection
+// lifetime context strictly for an already-established voice session lease while
+// biometric lock is active or across same-owner workspace generation increments
+// (e.g. G7 -> G9), failing closed if scope is empty or if the host disconnected,
+// expired, or switched accounts/workspaces.
+func (s *AppStore) ClientForActiveVoice(scope, hostID string, expectedClient *api.Client) (*api.Client, string, context.Context, bool) {
+	if expectedClient == nil || strings.TrimSpace(hostID) == "" || strings.TrimSpace(scope) == "" {
+		return nil, "", nil, false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.client == nil || s.client != expectedClient || s.phase == PhaseExpired {
+		return nil, "", nil, false
+	}
+	if s.cfg == nil {
+		return nil, "", nil, false
+	}
+	h, ok := s.cfg.ActiveHost()
+	if !ok || h.ID != hostID {
+		return nil, "", nil, false
+	}
+	if s.workspaceScope != scope {
+		return nil, "", nil, false
+	}
+	return s.client, s.activeEndpoint, s.connSessionCtx, true
+}
+
 func (s *AppStore) openWorkspace(ctx context.Context, scope, tenant string) (*cache.Store, error) {
 	if scope == "" {
 		return nil, errors.New("state: workspace owner unavailable")

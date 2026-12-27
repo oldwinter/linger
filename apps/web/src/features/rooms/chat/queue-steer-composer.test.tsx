@@ -163,16 +163,14 @@ describe("Universal Queue / Steer Composer", () => {
     expect(onSend.mock.calls[0]![0]).not.toHaveProperty("deliveryMode");
   });
 
-  it("defaults to Steer while working, supports manual Queue toggle with post-send reset, and resets on idle", async () => {
+  it("defaults to Steer while working, hides Queue toggle on empty composer, supports manual Queue toggle with post-send reset, and resets on idle", async () => {
     const onSend = vi.fn().mockResolvedValue(undefined);
     const { rerender } = renderWithQuery(
       <MessageComposer agentWorking onSend={onSend} />,
     );
 
-    const toggle = screen.getByTestId("composer-delivery-mode-toggle");
-    expect(toggle).toBeVisible();
-    expect(toggle).toHaveAttribute("data-delivery-mode", "steer");
-    expect(toggle).toHaveAttribute("aria-pressed", "false");
+    // Empty composer while working hides the Queue/Steer toggle pill.
+    expect(screen.queryByTestId("composer-delivery-mode-toggle")).toBeNull();
 
     const sendButton = screen.getByTestId("composer-send-button");
     expect(sendButton).toHaveAttribute("data-delivery-mode", "steer");
@@ -181,11 +179,21 @@ describe("Universal Queue / Steer Composer", () => {
 
     const input = screen.getByRole("textbox", { name: "Message Room" });
     fireEvent.change(input, { target: { value: "Default steer via click" } });
+    const toggle = screen.getByTestId("composer-delivery-mode-toggle");
+    expect(toggle).toBeVisible();
+    expect(toggle).toHaveAttribute("data-delivery-mode", "steer");
+    expect(toggle).toHaveAttribute("aria-pressed", "false");
+
     fireEvent.click(sendButton);
     await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
     expect(onSend.mock.calls[0]![0]).toMatchObject({
       body: "Default steer via click",
       deliveryMode: "steer",
+    });
+
+    // After sending, empty composer hides the toggle again.
+    await waitFor(() => {
+      expect(screen.queryByTestId("composer-delivery-mode-toggle")).toBeNull();
     });
 
     // Plain Enter also steers by default.
@@ -198,14 +206,15 @@ describe("Universal Queue / Steer Composer", () => {
     });
 
     // Manual toggle switches to Queue and resets back to Steer after send.
-    fireEvent.click(toggle);
-    expect(toggle).toHaveAttribute("data-delivery-mode", "queue");
-    expect(toggle).toHaveAttribute("aria-pressed", "true");
+    fireEvent.change(input, { target: { value: "Manually queued follow-up" } });
+    const toggleForQueue = screen.getByTestId("composer-delivery-mode-toggle");
+    fireEvent.click(toggleForQueue);
+    expect(toggleForQueue).toHaveAttribute("data-delivery-mode", "queue");
+    expect(toggleForQueue).toHaveAttribute("aria-pressed", "true");
     expect(sendButton).toHaveAttribute("data-delivery-mode", "queue");
     expect(sendButton).toHaveAttribute("aria-label", "Queue message");
     expect(sendButton).toHaveTextContent("Queue");
 
-    fireEvent.change(input, { target: { value: "Manually queued follow-up" } });
     fireEvent.click(sendButton);
     await waitFor(() => expect(onSend).toHaveBeenCalledTimes(3));
     expect(onSend.mock.calls[2]![0]).toMatchObject({
@@ -214,11 +223,12 @@ describe("Universal Queue / Steer Composer", () => {
     });
     await waitFor(() => {
       expect(sendButton).toHaveAttribute("data-delivery-mode", "steer");
-      expect(toggle).toHaveAttribute("aria-pressed", "false");
+      expect(screen.queryByTestId("composer-delivery-mode-toggle")).toBeNull();
     });
 
     // Selecting Queue then becoming idle hides controls and resets to Steer on next run.
-    fireEvent.click(toggle);
+    fireEvent.change(input, { target: { value: "Pending queue draft" } });
+    fireEvent.click(screen.getByTestId("composer-delivery-mode-toggle"));
     expect(sendButton).toHaveAttribute("data-delivery-mode", "queue");
     rerender(<MessageComposer agentWorking={false} onSend={onSend} />);
     expect(screen.queryByTestId("composer-delivery-mode-toggle")).toBeNull();

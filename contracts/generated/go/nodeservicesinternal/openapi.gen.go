@@ -4437,8 +4437,9 @@ type LocalAsrTranscribeRequest struct {
 	AudioWavBase64 string `json:"audio_wav_base64"`
 
 	// ComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
-	ComputerId        Id   `json:"computer_id"`
-	KeepLoadedSeconds *int `json:"keep_loaded_seconds,omitempty"`
+	ComputerId        Id        `json:"computer_id"`
+	CustomVocabulary  *[]string `json:"custom_vocabulary,omitempty"`
+	KeepLoadedSeconds *int      `json:"keep_loaded_seconds,omitempty"`
 
 	// Language Speech recognition language: auto (default) or an ISO-639-1 / BCP-47 language tag such as zh, en, ja, ko, or yue.
 	Language *LocalSpeechLanguage `json:"language,omitempty"`
@@ -4447,7 +4448,8 @@ type LocalAsrTranscribeRequest struct {
 	ModelId *LocalSpeechModelId `json:"model_id,omitempty"`
 
 	// OwnerActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
-	OwnerActorId Id `json:"owner_actor_id"`
+	OwnerActorId    Id                     `json:"owner_actor_id"`
+	SpokenLanguages *[]LocalSpokenLanguage `json:"spoken_languages,omitempty"`
 
 	// TenantId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	TenantId Id    `json:"tenant_id"`
@@ -4937,6 +4939,9 @@ type LocalSpeechModelId = string
 
 // LocalSpeechRequestedDevice defines model for LocalSpeechRequestedDevice.
 type LocalSpeechRequestedDevice string
+
+// LocalSpokenLanguage Strict ordered spoken-language hint for multi-language ASR (lowercase ISO-639-1/3 primary tag with optional BCP-47 subtags; never "auto").
+type LocalSpokenLanguage = string
 
 // LocalTtsActionAck defines model for LocalTtsActionAck.
 type LocalTtsActionAck struct {

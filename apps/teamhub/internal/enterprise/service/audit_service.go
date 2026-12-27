@@ -532,19 +532,8 @@ func (s *Service) ExportComplianceReport(ctx context.Context, tenantID string, i
 		evIn := projectDBAuditToEventInput(row, pol.AirgapZeroEgress)
 		built, buildErr := builder.Append(evIn)
 		if buildErr != nil {
-			// Fallback minimal valid representation if any attribute didn't satisfy strict input rules.
-			built, _ = builder.Append(audit.EventInput{
-				TenantID:     row.TenantID,
-				EventID:      row.ID,
-				EventType:    mapCategoryActionToEventType(row.Category, row.Action),
-				OccurredAt:   row.OccurredAt,
-				ActorID:      firstNonEmptyString(row.ActorActorID, row.ActorAccountID, "system"),
-				ActorRole:    row.ActorRole,
-				Action:       row.Action,
-				Outcome:      row.Outcome,
-				DomainClass:  audit.DomainClassNone,
-				AirgapLocked: pol.AirgapZeroEgress,
-			})
+			// A replacement event would discard the original traffic counters.
+			return ComplianceExportOutput{}, fmt.Errorf("project compliance event: %w", buildErr)
 		}
 		projected = append(projected, built)
 	}
@@ -583,7 +572,7 @@ func (s *Service) ExportComplianceReport(ctx context.Context, tenantID string, i
 		report.Summary.VerificationError = verifyRes.Reason
 		report.Summary.Verdict = audit.VerdictChainIntegrityViolation
 		report.Summary.VerdictReasons = []string{"chain_integrity_violation:" + verifyRes.Reason}
-	} else {
+	} else if report.Summary.ChainVerified {
 		var reasons []string
 		if report.Summary.InternetBytesSent != 0 {
 			reasons = append(reasons, "internet_bytes_sent_nonzero")

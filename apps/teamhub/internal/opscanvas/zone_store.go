@@ -24,6 +24,8 @@ type persistedProjectZone struct {
 	MemberAgentIDs []string      `json:"memberAgentIds"`
 	Paused         bool          `json:"paused"`
 	PausedAt       *time.Time    `json:"pausedAt,omitempty"`
+	LastPausedAt   *time.Time    `json:"lastPausedAt,omitempty"`
+	PauseEpoch     uint64        `json:"pause_epoch,omitempty"`
 	ArchivedAt     *time.Time    `json:"archivedAt,omitempty"`
 	CreatedAt      time.Time     `json:"createdAt"`
 	UpdatedAt      time.Time     `json:"updatedAt"`
@@ -94,35 +96,15 @@ func (s *sidecarStore) writeZonesStateUnlocked(tenantID string, state persistedP
 		state.Zones = []persistedProjectZone{}
 	}
 
-	// Retain all active zones plus at most MaxArchivedZonesRetained newest archived zones.
-	active := make([]persistedProjectZone, 0, len(state.Zones))
-	archived := make([]persistedProjectZone, 0)
-	for _, z := range state.Zones {
-		if z.ArchivedAt == nil {
-			active = append(active, z)
-		} else {
-			archived = append(archived, z)
+	sorted := make([]persistedProjectZone, len(state.Zones))
+	copy(sorted, state.Zones)
+	sort.Slice(sorted, func(i, j int) bool {
+		if !sorted[i].CreatedAt.Equal(sorted[j].CreatedAt) {
+			return sorted[i].CreatedAt.Before(sorted[j].CreatedAt)
 		}
-	}
-	if len(archived) > MaxArchivedZonesRetained {
-		sort.Slice(archived, func(i, j int) bool {
-			if !archived[i].UpdatedAt.Equal(archived[j].UpdatedAt) {
-				return archived[i].UpdatedAt.After(archived[j].UpdatedAt)
-			}
-			return archived[i].ZoneID > archived[j].ZoneID
-		})
-		archived = archived[:MaxArchivedZonesRetained]
-	}
-	combined := make([]persistedProjectZone, 0, len(active)+len(archived))
-	combined = append(combined, active...)
-	combined = append(combined, archived...)
-	sort.Slice(combined, func(i, j int) bool {
-		if !combined[i].CreatedAt.Equal(combined[j].CreatedAt) {
-			return combined[i].CreatedAt.Before(combined[j].CreatedAt)
-		}
-		return combined[i].ZoneID < combined[j].ZoneID
+		return sorted[i].ZoneID < sorted[j].ZoneID
 	})
-	state.Zones = combined
+	state.Zones = sorted
 
 	encoded, err := json.MarshalIndent(state, "", "  ")
 	if err != nil {
@@ -130,6 +112,37 @@ func (s *sidecarStore) writeZonesStateUnlocked(tenantID string, state persistedP
 	}
 	encoded = append(encoded, '\n')
 	return writeFileAtomic0600(s.projectZonesPath(tenantID), encoded)
+}
+
+// pruneArchivedZonesForAccount bounds archived zone retention strictly for
+// accountID without mutating or evicting any other account's archived zones.
+func pruneArchivedZonesForAccount(zones []persistedProjectZone, accountID string, capPerAccount int) []persistedProjectZone {
+	if capPerAccount <= 0 || accountID == "" {
+		return zones
+	}
+	other := make([]persistedProjectZone, 0, len(zones))
+	ownArchived := make([]persistedProjectZone, 0)
+	for _, z := range zones {
+		if z.ArchivedAt != nil && z.AccountID == accountID {
+			ownArchived = append(ownArchived, z)
+		} else {
+			other = append(other, z)
+		}
+	}
+	if len(ownArchived) <= capPerAccount {
+		return zones
+	}
+	sort.Slice(ownArchived, func(i, j int) bool {
+		if !ownArchived[i].UpdatedAt.Equal(ownArchived[j].UpdatedAt) {
+			return ownArchived[i].UpdatedAt.After(ownArchived[j].UpdatedAt)
+		}
+		return ownArchived[i].ZoneID > ownArchived[j].ZoneID
+	})
+	ownArchived = ownArchived[:capPerAccount]
+	out := make([]persistedProjectZone, 0, len(other)+len(ownArchived))
+	out = append(out, other...)
+	out = append(out, ownArchived...)
+	return out
 }
 
 func (p persistedProjectZone) toDomain(tenantID string) ProjectZone {
@@ -155,12 +168,20 @@ func (p persistedProjectZone) toDomain(tenantID string) ProjectZone {
 		MemberRoomIDs:  rooms,
 		MemberAgentIDs: agents,
 		Paused:         p.Paused,
+		PauseEpoch:     p.PauseEpoch,
 		CreatedAt:      p.CreatedAt.UTC(),
 		UpdatedAt:      p.UpdatedAt.UTC(),
 	}
 	if p.PausedAt != nil {
 		ts := p.PausedAt.UTC()
 		z.PausedAt = &ts
+	}
+	if p.LastPausedAt != nil {
+		ts := p.LastPausedAt.UTC()
+		z.LastPausedAt = &ts
+	} else if p.PausedAt != nil {
+		ts := p.PausedAt.UTC()
+		z.LastPausedAt = &ts
 	}
 	if p.ArchivedAt != nil {
 		ts := p.ArchivedAt.UTC()
