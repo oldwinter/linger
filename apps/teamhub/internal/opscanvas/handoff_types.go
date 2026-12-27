@@ -60,6 +60,8 @@ const (
 	MaxTerminalHandoffRunsRetained = 200
 	MaxDeletedWireTombstones       = 200
 	MaxDispatchedHandoffMessages   = 1000
+	MaxActiveLineagePerNode        = 32
+	MaxActiveLineageEntries        = 1000
 	MaxHandoffEndpointIDLength     = 128
 	MaxHandoffReasonRunes          = 240
 	DefaultHandoffLineageTTL       = 24 * time.Hour
@@ -361,4 +363,12 @@ type RunCompletionInspector interface {
 // so Cut-to-Cancel can refresh live downstream counts after acquiring the wire lock.
 type LiveTargetRunCounter interface {
 	CountLiveRunningOnTarget(ctx context.Context, tenantID string, target HandoffEndpoint) (int, error)
+}
+
+// EndpointAuthorizer is an optional Reader extension that verifies live tenant,
+// account, and actor authorization for specific handoff endpoints by ID directly
+// against the authoritative store without display-window recency cutoffs or
+// snapshot LIMIT truncation.
+type EndpointAuthorizer interface {
+	AuthorizeHandoffEndpoints(ctx context.Context, scope Scope, endpoints []HandoffEndpoint) (map[string]bool, error)
 }

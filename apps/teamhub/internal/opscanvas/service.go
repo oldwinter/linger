@@ -90,7 +90,7 @@ func New(cfg Config) *Service {
 		logger:    logger,
 		now:       nowFn,
 	}
-	handoff.SetVisibleNodesLoader(svc.loadVisibleNodes)
+	handoff.SetEndpointAuthorizer(svc.authorizeHandoffEndpoints)
 	return svc
 }
 
@@ -878,6 +878,42 @@ func (s *Service) loadVisibleState(ctx context.Context, scope Scope) (RawState, 
 func (s *Service) loadVisibleNodes(ctx context.Context, scope Scope) (map[string]Node, error) {
 	_, visible, err := s.loadVisibleState(ctx, scope)
 	return visible, err
+}
+
+func (s *Service) authorizeHandoffEndpoints(
+	ctx context.Context,
+	scope Scope,
+	endpoints []HandoffEndpoint,
+) (map[string]bool, error) {
+	if s == nil || s.reader == nil {
+		return nil, ErrUnavailable
+	}
+	if err := validateScope(scope); err != nil {
+		return nil, err
+	}
+	unique := dedupeHandoffEndpoints(endpoints)
+	if len(unique) == 0 {
+		return map[string]bool{}, nil
+	}
+	if authorizer, ok := s.reader.(EndpointAuthorizer); ok {
+		authMap, err := authorizer.AuthorizeHandoffEndpoints(ctx, scope, unique)
+		if err != nil {
+			return nil, err
+		}
+		if authMap == nil {
+			return map[string]bool{}, nil
+		}
+		return authMap, nil
+	}
+	visible, err := s.loadVisibleNodes(ctx, scope)
+	if err != nil {
+		return nil, err
+	}
+	authorized := make(map[string]bool, len(unique))
+	for _, ep := range unique {
+		authorized[ep.CanonicalNodeID()] = isEndpointAuthorized(visible, ep)
+	}
+	return authorized, nil
 }
 
 func validateScope(scope Scope) error {
